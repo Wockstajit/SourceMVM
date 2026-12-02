@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -209,14 +210,19 @@ type playerSnap struct {
 	team         int
 	x, y, z      float64
 	pitch, yaw   float32
+	bodyYaw      float32
 	vx, vy, vz   float32
 	health       int
 	armor        int
 	helmet       bool
 	defuser      bool
 	duckAmount   float32
+	viewHeight   float32
+	ducked       bool
+	ducking      bool
 	scoped       bool
 	walking      bool
+	cameraZoom   cameraZoom
 	airborne     bool
 	flags        uint32
 	weaponClass  string
@@ -224,6 +230,8 @@ type playerSnap struct {
 	weaponClip   int
 	weaponIndex  int32
 	weaponSerial int32
+	weaponItem   weaponItem
+	grenade      grenadeState
 	kills        int
 	deaths       int
 	assists      int
@@ -238,17 +246,153 @@ type projSnap struct {
 	vx, vy, vz float32
 }
 
+type droppedWeapon struct {
+	index, serial    int32
+	class            string
+	definition, clip int
+	item             weaponItem
+	origin           [3]float64
+	angles           [3]float32
+}
+
+func (weapon droppedWeapon) equal(other droppedWeapon) bool {
+	return weapon.index == other.index && weapon.serial == other.serial && weapon.class == other.class &&
+		weapon.definition == other.definition && weapon.clip == other.clip && weapon.item.equal(other.item) &&
+		weapon.origin == other.origin && weapon.angles == other.angles
+}
+
 type capturedEvent struct {
 	name string
 	keys map[string]any
 }
 
 type fireBulletEvent struct {
-	slot     int
-	x, y, z  float32
-	pitch    float32
-	yaw      float32
-	weaponID uint32
+	slot         int
+	x, y, z      float32
+	pitch        float32
+	yaw          float32
+	weaponID     uint32
+	weaponIndex  int32
+	weaponSerial int32
+	clip         uint32
+	recoil       float32
+	scoped       bool
+	airborne     bool
+	impact       *[3]float32
+}
+
+type weaponItem struct {
+	weaponItemIdentity
+	attributes []weaponAttribute
+}
+
+type weaponItemIdentity struct {
+	ownerLow, ownerHigh        uint32
+	account, itemLow, itemHigh uint32
+	quality                    int32
+	name                       string
+	paintKit, seed, statTrak   int32
+	wear                       float32
+}
+
+type weaponAttribute struct {
+	definition uint32
+	raw        uint32
+}
+
+func (item weaponItem) equal(other weaponItem) bool {
+	return item.weaponItemIdentity == other.weaponItemIdentity && slices.Equal(item.attributes, other.attributes)
+}
+
+type cameraZoom struct {
+	fov, start       uint32
+	changeTime, rate float32
+}
+
+type grenadeState struct {
+	held, pin, redraw   bool
+	throwTime, strength float32
+}
+
+func readGrenadeState(entity st3.Entity) grenadeState {
+	held, _ := entity.PropertyValue("m_bIsHeldByPlayer")
+	pin, _ := entity.PropertyValue("m_bPinPulled")
+	redraw, _ := entity.PropertyValue("m_bRedraw")
+	throwTime, _ := entity.PropertyValue("m_fThrowTime")
+	strength, _ := entity.PropertyValue("m_flThrowStrength")
+	return grenadeState{held.IntVal != 0, pin.IntVal != 0, redraw.IntVal != 0, throwTime.FloatVal, strength.FloatVal}
+}
+
+func (g grenadeState) animation() uint32 {
+	const (
+		grenadePinPull = 200
+		grenadeThrow   = 202
+	)
+	if g.throwTime > 0 || g.redraw {
+		return grenadeThrow
+	}
+	if g.pin {
+		return grenadePinPull
+	}
+	return 0
+}
+
+func readCameraZoom(entity st3.Entity) cameraZoom {
+	fov, _ := entity.PropertyValue("m_iFOV")
+	start, hasStart := entity.PropertyValue("m_iFOVStart")
+	changed, _ := entity.PropertyValue("m_flFOVTime")
+	rate, _ := entity.PropertyValue("localdata.m_Local.m_flFOVRate")
+	if !hasStart || start.IntVal == 0 {
+		start.IntVal = 90
+	}
+	return cameraZoom{uint32(fov.IntVal), uint32(start.IntVal), changed.FloatVal, rate.FloatVal}
+}
+
+func readWeaponItem(entity st3.Entity) weaponItem {
+	read := func(path string) st3.PropertyValue {
+		value, _ := entity.PropertyValue(path)
+		return value
+	}
+	const item = "m_AttributeManager.m_Item."
+	statTrak, hasStatTrak := entity.PropertyValue("m_nFallbackStatTrak")
+	if !hasStatTrak {
+		statTrak.IntVal = -1
+	}
+	result := weaponItem{weaponItemIdentity: weaponItemIdentity{
+		ownerLow:  uint32(read("m_OriginalOwnerXuidLow").IntVal),
+		ownerHigh: uint32(read("m_OriginalOwnerXuidHigh").IntVal),
+		account:   uint32(read(item + "m_iAccountID").IntVal),
+		itemLow:   uint32(read(item + "m_iItemIDLow").IntVal),
+		itemHigh:  uint32(read(item + "m_iItemIDHigh").IntVal),
+		quality:   int32(read(item + "m_iEntityQuality").IntVal),
+		name:      read(item + "m_szCustomName").StringVal,
+		paintKit:  int32(read("m_nFallbackPaintKit").IntVal),
+		seed:      int32(read("m_nFallbackSeed").IntVal),
+		statTrak:  int32(statTrak.IntVal),
+		wear:      read("m_flFallbackWear").FloatVal,
+	}}
+	for _, list := range [...]string{
+		item + "m_NetworkedDynamicAttributesForDemos.m_Attributes.",
+		item + "m_NetworkedDynamicAttributes.m_Attributes.",
+	} {
+		count := read(list + "lengthproxy.lengthprop32").IntVal
+		if count <= 0 {
+			continue
+		}
+		result.attributes = make([]weaponAttribute, 0, min(count, 32))
+		for i := 0; i < min(count, 32); i++ {
+			prefix := fmt.Sprintf("%s%03d.", list, i)
+			definition := read(prefix + "m_iAttributeDefinitionIndex").IntVal
+			if definition > 0 {
+				result.attributes = append(result.attributes, weaponAttribute{
+					definition: uint32(definition),
+					raw:        uint32(read(prefix + "m_iRawValue32").IntVal),
+				})
+			}
+		}
+		break
+	}
+	return result
 }
 
 type deathSnap struct {
@@ -260,17 +404,18 @@ type deathSnap struct {
 }
 
 type tickFrame struct {
-	srcTick     int
-	roundNum    int
-	tScore      int
-	ctScore     int
-	freeze      bool
-	bombPlanted bool
-	players     [10]playerSnap
-	projectiles []projSnap
-	events      []capturedEvent
-	bullets     []fireBulletEvent
-	deaths      map[int]deathSnap
+	srcTick        int
+	roundNum       int
+	tScore         int
+	ctScore        int
+	freeze         bool
+	bombPlanted    bool
+	players        [10]playerSnap
+	projectiles    []projSnap
+	droppedWeapons []droppedWeapon
+	events         []capturedEvent
+	bullets        []fireBulletEvent
+	deaths         map[int]deathSnap
 }
 
 func murmurHash2(s string, seed uint32) uint32 {
@@ -343,6 +488,38 @@ func knifeModel(definition int) string {
 		return ""
 	}
 	return "weapons/models/knife/knife_" + name + "/weapon_knife_" + name + ".vmdl"
+}
+
+func weaponModel(class string, definition int) string {
+	switch class {
+	case "CKnife":
+		return knifeModel(definition)
+	case "CWeaponHKP2000", "CWeaponUSPSilencer":
+		switch definition {
+		case 32:
+			return "weapons/models/hkp2000/weapon_pist_hkp2000.vmdl"
+		case 61:
+			return "weapons/models/usp_silencer/weapon_pist_usp_silencer.vmdl"
+		}
+	}
+	return ""
+}
+
+func recordedWeaponDefinition(weapon *common3.Equipment, team common3.Team, classes map[string]int32) (string, int) {
+	class, definition := csgoEquipToCs2Class(weapon.Type, classes)
+	if weapon.Type == common3.EqKnife && team == common3.TeamTerrorists {
+		definition = 59
+	}
+	if weapon.Entity != nil {
+		item, found := weapon.Entity.PropertyValue("m_AttributeManager.m_Item.m_iItemDefinitionIndex")
+		if !found {
+			item, found = weapon.Entity.PropertyValue("m_iItemDefinitionIndex")
+		}
+		if found && weaponModel(class, item.IntVal) != "" {
+			definition = item.IntVal
+		}
+	}
+	return class, definition
 }
 
 func csgoEquipToCs2Class(t common3.EquipmentType, available map[string]int32) (string, int) {
@@ -513,11 +690,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 	if tickRate <= 0 {
 		tickRate = 128
 	}
-	stride := int(math.Round(tickRate / 64.0))
-	if stride < 1 {
-		stride = 1
-	}
-	fmt.Printf("CS:GO source: map=%q rate=%.1fHz stride=%d ticks=%d\n", hdr.MapName, tickRate, stride, hdr.PlaybackTicks)
+	fmt.Printf("CS:GO source: map=%q rate=%.1fHz ticks=%d\n", hdr.MapName, tickRate, hdr.PlaybackTicks)
 
 	slotBySteam := map[uint64]int{}
 	var metas []playerMeta
@@ -640,20 +813,50 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			name: "weapon_fire",
 			keys: map[string]any{"userid": int32(s), "weapon": wname, "silenced": false},
 		})
+		if e.Weapon == nil || e.Weapon.Entity == nil || e.Weapon.Class() < common3.EqClassPistols ||
+			e.Weapon.Class() > common3.EqClassRifle {
+			return
+		}
 		pos := e.Shooter.PositionEyes()
 		pitch := e.Shooter.ViewDirectionY()
 		if pitch > 180 {
 			pitch -= 360
 		}
 		pendingBullets = append(pendingBullets, fireBulletEvent{
-			slot:     s,
-			x:        float32(pos.X),
-			y:        float32(pos.Y),
-			z:        float32(pos.Z),
-			pitch:    pitch,
-			yaw:      e.Shooter.ViewDirectionX(),
-			weaponID: wdef,
+			slot:         s,
+			x:            float32(pos.X),
+			y:            float32(pos.Y),
+			z:            float32(pos.Z),
+			pitch:        pitch,
+			yaw:          e.Shooter.ViewDirectionX(),
+			weaponID:     wdef,
+			weaponIndex:  401 + int32(e.Weapon.Entity.ID()),
+			weaponSerial: 1 + int32(e.Weapon.Entity.SerialNum()),
+			clip:         uint32(max(0, e.Weapon.AmmoInMagazine())),
+			scoped:       e.Shooter.IsScoped(),
+			airborne:     e.Shooter.IsAirborne(),
 		})
+		if recoil, ok := e.Weapon.Entity.PropertyValue("m_flRecoilIndex"); ok {
+			pendingBullets[len(pendingBullets)-1].recoil = recoil.FloatVal
+		}
+	})
+	p.RegisterEventHandler(func(e events3.GenericGameEvent) {
+		if e.Name != "bullet_impact" || !inWindow() {
+			return
+		}
+		shooter := p.GameState().Participants().ByUserID()[int(e.Data["userid"].GetValShort())]
+		if shooter == nil {
+			return
+		}
+		slot := getSlot(shooter)
+		for i := len(pendingBullets) - 1; i >= 0; i-- {
+			if pendingBullets[i].slot == slot && pendingBullets[i].impact == nil {
+				pendingBullets[i].impact = &[3]float32{
+					e.Data["x"].GetValFloat(), e.Data["y"].GetValFloat(), e.Data["z"].GetValFloat(),
+				}
+				break
+			}
+		}
 	})
 	p.RegisterEventHandler(func(e events3.PlayerHurt) {
 		if !inWindow() {
@@ -797,7 +1000,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 	})
 
 	var frames []tickFrame
-	frameCounter := 0
+	firstSourceTick := 0
 	p.RegisterEventHandler(func(e events3.FrameDone) {
 		gs := p.GameState()
 		// Register players even before window so slots stay consistent
@@ -809,12 +1012,16 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 		if !inWindow() {
 			return
 		}
-		frameCounter++
-		if stride > 1 && (frameCounter%stride) != 1 && len(pendingEvents) == 0 && len(pendingBullets) == 0 && len(pendingDeaths) == 0 {
-			return
+		sourceTick := gs.IngameTick()
+		if len(frames) == 0 {
+			firstSourceTick = sourceTick
+			if rate := p.TickRate(); rate > 0 {
+				tickRate = rate
+			}
 		}
+		targetTick := max(0, int(math.Floor(float64(sourceTick-firstSourceTick)*64/tickRate)))
 		tf := tickFrame{
-			srcTick:     gs.IngameTick(),
+			srcTick:     sourceTick,
 			roundNum:    curRound,
 			tScore:      gs.TeamTerrorists().Score(),
 			ctScore:     gs.TeamCounterTerrorists().Score(),
@@ -830,7 +1037,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 
 		for _, pl := range gs.Participants().Playing() {
 			s := getSlot(pl)
-			if s < 0 || s >= 10 {
+			if s < 0 || s >= 10 || pl.Entity == nil {
 				continue
 			}
 			pos := pl.Position()
@@ -840,6 +1047,10 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				pitch -= 360
 			}
 			yaw := pl.ViewDirectionX()
+			bodyYaw := yaw
+			if lowerBodyYaw, ok := pl.Entity.PropertyValue("m_flLowerBodyYawTarget"); ok {
+				bodyYaw = lowerBodyYaw.FloatVal
+			}
 			var flags uint32 = 65664
 			if !pl.IsAirborne() {
 				flags |= 1 // FL_ONGROUND
@@ -849,22 +1060,17 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			}
 			wcls, wdef, wclip := "CKnife", 42, 0
 			var weaponIndex, weaponSerial int32
+			var item weaponItem
+			var grenade grenadeState
 			if aw := pl.ActiveWeapon(); aw != nil {
-				wcls, wdef = csgoEquipToCs2Class(aw.Type, ds.baselineClasses)
-				if aw.Type == common3.EqKnife && pl.Team == common3.TeamTerrorists {
-					wdef = 59
-				}
+				wcls, wdef = recordedWeaponDefinition(aw, pl.Team, ds.baselineClasses)
 				if aw.Entity != nil {
 					// Keep slots 1..400 reserved for players, map entities and projectiles.
 					weaponIndex = 401 + int32(aw.Entity.ID())
 					weaponSerial = 1 + int32(aw.Entity.SerialNum())
-					definition, found := aw.Entity.PropertyValue("m_AttributeManager.m_Item.m_iItemDefinitionIndex")
-					if !found {
-						definition, found = aw.Entity.PropertyValue("m_iItemDefinitionIndex")
-					}
-					if found && ((wcls == "CKnife" && knifeModel(definition.IntVal) != "") ||
-						(wcls == "CWeaponHKP2000" && (definition.IntVal == 32 || definition.IntVal == 61))) {
-						wdef = definition.IntVal
+					item = readWeaponItem(aw.Entity)
+					if aw.Class() == common3.EqClassGrenade {
+						grenade = readGrenadeState(aw.Entity)
 					}
 				}
 				wclip = aw.AmmoInMagazine()
@@ -872,11 +1078,10 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 					wclip = 0
 				}
 			}
-			var duck float32
-			if pl.IsDucking() {
-				duck = 1.0
-			} else if pl.IsDuckingInProgress() {
-				duck = 0.5
+			viewHeight := float32(pl.PositionEyes().Z - pos.Z)
+			duck := max(float32(0), min(float32(1), (64-viewHeight)/18))
+			if amount, ok := pl.Entity.PropertyValue("m_flDuckAmount"); ok {
+				duck = amount.FloatVal
 			}
 			tf.players[s] = playerSnap{
 				valid:        true,
@@ -887,6 +1092,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				z:            pos.Z,
 				pitch:        pitch,
 				yaw:          yaw,
+				bodyYaw:      bodyYaw,
 				vx:           float32(vel.X),
 				vy:           float32(vel.Y),
 				vz:           float32(vel.Z),
@@ -895,8 +1101,12 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				helmet:       pl.HasHelmet(),
 				defuser:      pl.HasDefuseKit(),
 				duckAmount:   duck,
+				viewHeight:   viewHeight,
+				ducked:       pl.IsDucking(),
+				ducking:      pl.IsDuckingInProgress(),
 				scoped:       pl.IsScoped(),
 				walking:      pl.IsWalking(),
+				cameraZoom:   readCameraZoom(pl.Entity),
 				airborne:     pl.IsAirborne(),
 				flags:        flags,
 				weaponClass:  wcls,
@@ -904,6 +1114,8 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				weaponClip:   wclip,
 				weaponIndex:  weaponIndex,
 				weaponSerial: weaponSerial,
+				weaponItem:   item,
+				grenade:      grenade,
 				kills:        pl.Kills(),
 				deaths:       pl.Deaths(),
 				assists:      pl.Assists(),
@@ -911,6 +1123,34 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				mvps:         pl.MVPs(),
 			}
 		}
+
+		for _, weapon := range gs.Weapons() {
+			if weapon == nil || weapon.Entity == nil || weapon.Owner != nil ||
+				weapon.Class() < common3.EqClassPistols || weapon.Class() > common3.EqClassRifle {
+				continue
+			}
+			entity := weapon.Entity
+			if gs.Entities()[entity.ID()] != entity {
+				continue
+			}
+			owner, ownerOK := entity.PropertyValue("m_hOwnerEntity")
+			if !ownerOK || owner.IntVal != 0x1fffff {
+				continue
+			}
+			class, definition := recordedWeaponDefinition(weapon, common3.TeamUnassigned, ds.baselineClasses)
+			if _, ok := ds.baselineClasses[class]; !ok {
+				continue
+			}
+			pos := entity.Position()
+			angles, _ := entity.PropertyValue("m_angRotation")
+			tf.droppedWeapons = append(tf.droppedWeapons, droppedWeapon{
+				index: 401 + int32(entity.ID()), serial: 1 + int32(entity.SerialNum()),
+				class: class, definition: definition, clip: weapon.AmmoInMagazine(), item: readWeaponItem(entity),
+				origin: [3]float64{pos.X, pos.Y, pos.Z},
+				angles: [3]float32{float32(angles.VectorVal.X), float32(angles.VectorVal.Y), float32(angles.VectorVal.Z)},
+			})
+		}
+		sort.Slice(tf.droppedWeapons, func(i, j int) bool { return tf.droppedWeapons[i].index < tf.droppedWeapons[j].index })
 
 		// Active grenade projectiles
 		for _, gp := range gs.GrenadeProjectiles() {
@@ -946,6 +1186,27 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 
 		// Sort projectiles deterministically by entity ID
 		sort.Slice(tf.projectiles, func(i, j int) bool { return tf.projectiles[i].id < tf.projectiles[j].id })
+		if targetTick < len(frames) {
+			// Two 128 Hz source updates may share a 64 Hz output tick. Keep the
+			// newest entity state and all events in their recorded order.
+			last := &frames[len(frames)-1]
+			tf.events = append(last.events, tf.events...)
+			tf.bullets = append(last.bullets, tf.bullets...)
+			if last.deaths != nil {
+				for slot, death := range tf.deaths {
+					last.deaths[slot] = death
+				}
+				tf.deaths = last.deaths
+			}
+			*last = tf
+			return
+		}
+		for len(frames) < targetTick {
+			// An absent source snapshot leaves the most recently recorded state in force.
+			last := frames[len(frames)-1]
+			last.events, last.bullets, last.deaths = nil, nil, nil
+			frames = append(frames, last)
+		}
 		frames = append(frames, tf)
 	})
 
@@ -1402,9 +1663,13 @@ func main() {
 	pawnWalking := optRes("CCSPlayerPawn", "m_bIsWalking")
 	pawnDuck := optRes("CCSPlayerPawn", "m_pMovementServices.m_flDuckAmount")
 	pawnDucked := optRes("CCSPlayerPawn", "m_pMovementServices.m_bDucked")
+	pawnDucking := optRes("CCSPlayerPawn", "m_pMovementServices.m_bDucking")
 	pawnActiveWep := mustRes("CCSPlayerPawn", "m_pWeaponServices.m_hActiveWeapon")
 	pawnLastWep := optRes("CCSPlayerPawn", "m_pWeaponServices.m_hLastWeapon")
-	pawnCamFOV := optRes("CCSPlayerPawn", "m_pCameraServices.m_iFOVStart")
+	pawnCamFOV := optRes("CCSPlayerPawn", "m_pCameraServices.m_iFOV")
+	pawnCamFOVStart := optRes("CCSPlayerPawn", "m_pCameraServices.m_iFOVStart")
+	pawnCamFOVTime := optRes("CCSPlayerPawn", "m_pCameraServices.m_flFOVTime")
+	pawnCamFOVRate := optRes("CCSPlayerPawn", "m_pCameraServices.m_flFOVRate")
 	pawnDeathTime := optRes("CCSPlayerPawn", "m_flDeathTime")
 	pawnClientRagdoll := optRes("CCSPlayerPawn", "m_bClientSideRagdoll")
 	pawnRagdollClientSide := optRes("CCSPlayerPawn", "m_bRagdollClientSide")
@@ -1465,14 +1730,17 @@ func main() {
 	if sky.Surface != nil {
 		resources = append(resources, sky.Surface.Material)
 	}
-	seenModels := make(map[int]bool)
+	seenModels := make(map[string]bool)
 	for _, frame := range frames {
 		for _, player := range frame.players {
-			if player.weaponClass != "CKnife" || seenModels[player.weaponDef] {
-				continue
+			if model := weaponModel(player.weaponClass, player.weaponDef); model != "" && !seenModels[model] {
+				seenModels[model] = true
+				resources = append(resources, model)
 			}
-			seenModels[player.weaponDef] = true
-			if model := knifeModel(player.weaponDef); model != "" {
+		}
+		for _, weapon := range frame.droppedWeapons {
+			if model := weaponModel(weapon.class, weapon.definition); model != "" && !seenModels[model] {
+				seenModels[model] = true
 				resources = append(resources, model)
 			}
 		}
@@ -1601,13 +1869,19 @@ func main() {
 
 	// Track recorded weapon identities across deploys, holsters and pickups.
 	type weaponState struct {
-		class  string
-		serial int32
-		owner  uint32
-		clip   int
+		class   string
+		serial  int32
+		owner   uint32
+		clip    int
+		item    weaponItem
+		grenade grenadeState
 	}
 	weapons := make(map[int32]weaponState)
 	var activeWeapons [10]uint32
+	const (
+		weaponAnimHolster = uint32(10)
+		weaponAnimDeploy  = uint32(11)
+	)
 	var prevFrame tickFrame
 	activeProjs := map[int]struct {
 		entIdx int32
@@ -1621,6 +1895,72 @@ func main() {
 		if rf != nil {
 			*list = append(*list, fieldUpdate{path: rf.path, spec: rf.spec, val: v})
 		}
+	}
+
+	setWeaponAnimation := func(updates *[]fieldUpdate, class string, state uint32, tick uint32) {
+		addField(updates, optRes(class, "m_iWeaponGameplayAnimState"), state)
+		addField(updates, optRes(class, "m_flWeaponGameplayAnimStateTimestamp"), float32(tick)/64)
+	}
+
+	setWeaponBase := func(updates *[]fieldUpdate, class string, definition int) {
+		addField(updates, optRes(class, "m_nSubclassID"), weaponSubclassID(definition))
+		addField(updates, optRes(class, "CBodyComponent.m_flScale"), float32(1))
+		addField(updates, optRes(class, "CBodyComponent.m_MeshGroupMask"), ^uint64(0))
+		addField(updates, optRes(class, "m_iItemDefinitionIndex"), uint32(definition))
+		if model := weaponModel(class, definition); model != "" {
+			addField(updates, optRes(class, "CBodyComponent.m_hModel"), resourceID(model))
+		}
+	}
+	setWeaponItem := func(updates *[]fieldUpdate, class string, item weaponItem) {
+		addField(updates, optRes(class, "m_OriginalOwnerXuidLow"), item.ownerLow)
+		addField(updates, optRes(class, "m_OriginalOwnerXuidHigh"), item.ownerHigh)
+		addField(updates, optRes(class, "m_iAccountID"), item.account)
+		addField(updates, optRes(class, "m_iItemIDLow"), item.itemLow)
+		addField(updates, optRes(class, "m_iItemIDHigh"), item.itemHigh)
+		addField(updates, optRes(class, "m_iEntityQuality"), item.quality)
+		addField(updates, optRes(class, "m_szCustomName"), item.name)
+		addField(updates, optRes(class, "m_nFallbackPaintKit"), item.paintKit)
+		addField(updates, optRes(class, "m_nFallbackSeed"), item.seed)
+		addField(updates, optRes(class, "m_flFallbackWear"), item.wear)
+		addField(updates, optRes(class, "m_nFallbackStatTrak"), item.statTrak)
+
+		// The flattened serializer lists the local attributes first and the demo's
+		// networked dynamic attributes second. Replace both donor lists at creation.
+		lists := ds.resolveAllTopLevel(class, "m_Attributes")
+		if len(lists) != 2 {
+			return
+		}
+		list := lists[1]
+		attributeSchema := ds.serializers[serKey{name: list.spec.subSerName, ver: list.spec.subSerVer}]
+		if attributeSchema == nil {
+			return
+		}
+		definitionIndex, hasDefinition := attributeSchema.byName["m_iAttributeDefinitionIndex"]
+		valueIndex, hasValue := attributeSchema.byName["m_iRawValue32"]
+		if !hasDefinition || !hasValue {
+			return
+		}
+		addField(updates, lists[0], uint32(0))
+		addField(updates, list, uint32(len(item.attributes)))
+		for i, attribute := range item.attributes {
+			definition := &resolvedField{path: []int{list.path[0], i, definitionIndex}, spec: attributeSchema.fields[definitionIndex]}
+			value := &resolvedField{path: []int{list.path[0], i, valueIndex}, spec: attributeSchema.fields[valueIndex]}
+			addField(updates, definition, attribute.definition)
+			// Integers such as sticker IDs and StatTrak are float-sized raw bits on the wire.
+			addField(updates, value, math.Float32frombits(attribute.raw))
+		}
+	}
+	setWeaponOwner := func(updates *[]fieldUpdate, class string, pawnHandle uint32, effects uint32) {
+		addField(updates, optRes(class, "m_hOwnerEntity"), pawnHandle)
+		addField(updates, optRes(class, "CBodyComponent.m_hParent"), pawnHandle)
+		addField(updates, optRes(class, "m_fEffects"), effects)
+	}
+
+	setCameraZoom := func(updates *[]fieldUpdate, zoom cameraZoom, tick uint32) {
+		addField(updates, pawnCamFOV, zoom.fov)
+		addField(updates, pawnCamFOVStart, zoom.start)
+		addField(updates, pawnCamFOVTime, float32(tick)/64)
+		addField(updates, pawnCamFOVRate, zoom.rate)
 	}
 
 	applyDeath := func(updates *[]fieldUpdate, player playerSnap, death deathSnap, tick uint32) {
@@ -1661,30 +2001,49 @@ func main() {
 		index := player.weaponIndex
 		serial := player.weaponSerial
 		handle := makeEHandle(index, serial)
-		state := weaponState{class: player.weaponClass, serial: serial, owner: pawnHandle, clip: player.weaponClip}
+		state := weaponState{class: player.weaponClass, serial: serial, owner: pawnHandle, clip: player.weaponClip, item: player.weaponItem, grenade: player.grenade}
 		prior, existed := weapons[index]
 		created := !existed || prior.serial != serial || prior.class != state.class
 		deployed := activeWeapons[slot] != handle
 		cls := state.class
 		var u []fieldUpdate
 		if created {
-			addField(&u, optRes(cls, "m_nSubclassID"), weaponSubclassID(player.weaponDef))
-			addField(&u, optRes(cls, "CBodyComponent.m_flScale"), float32(1.0))
-			addField(&u, optRes(cls, "CBodyComponent.m_MeshGroupMask"), ^uint64(0))
-			addField(&u, optRes(cls, "m_iItemDefinitionIndex"), uint32(player.weaponDef))
-			if cls == "CKnife" {
-				if model := knifeModel(player.weaponDef); model != "" {
-					addField(&u, optRes(cls, "CBodyComponent.m_hModel"), resourceID(model))
-				}
-			}
+			setWeaponBase(&u, cls, player.weaponDef)
 		}
 		if created || prior.owner != pawnHandle {
-			addField(&u, optRes(cls, "m_hOwnerEntity"), pawnHandle)
-			addField(&u, optRes(cls, "CBodyComponent.m_hParent"), pawnHandle)
+			setWeaponOwner(&u, cls, pawnHandle, 32) // EF_NODRAW applies to the server weapon entity when carried.
+		}
+		if created || !prior.item.equal(state.item) {
+			setWeaponItem(&u, cls, state.item)
+		}
+		grenadeAnimation := state.grenade.animation()
+		if created || deployed || prior.grenade.animation() != grenadeAnimation {
+			// An instance baseline can describe a holstered weapon. Native GOTV
+			// deploys carry the equipped animation state and its server time.
+			if grenadeAnimation == 0 {
+				grenadeAnimation = weaponAnimDeploy
+			}
+			setWeaponAnimation(&u, cls, grenadeAnimation, tick)
 		}
 		if created || deployed {
 			addField(&u, optRes(cls, "m_iState"), uint32(2)) // WEAPON_IS_ACTIVE
 			addField(&u, optRes(cls, "m_nDeployTick"), uint32(tick<<1))
+		}
+		if created || state.grenade != prior.grenade {
+			grenade := state.grenade
+			addField(&u, optRes(cls, "m_bIsHeldByPlayer"), grenade.held)
+			addField(&u, optRes(cls, "m_bPinPulled"), grenade.pin)
+			addField(&u, optRes(cls, "m_bRedraw"), grenade.redraw)
+			addField(&u, optRes(cls, "m_bThrowAnimating"), grenade.throwTime > 0 || grenade.redraw)
+			addField(&u, optRes(cls, "m_flThrowStrength"), grenade.strength)
+			if created || grenade.throwTime != prior.grenade.throwTime {
+				var throwTime float32
+				if grenade.throwTime > 0 {
+					// Native CS2 schedules the spawn 100 ms after releasing the pin.
+					throwTime = float32(tick)/64 + 0.1
+				}
+				addField(&u, optRes(cls, "m_fThrowTime"), throwTime)
+			}
 		}
 		if created || prior.clip != state.clip {
 			addField(&u, optRes(cls, "m_iClip1"), int32(state.clip))
@@ -1698,6 +2057,59 @@ func main() {
 			weapons[index] = state
 		}
 		return handle
+	}
+
+	visibleDrops := make(map[int32]droppedWeapon)
+	syncDroppedWeapons := func(ops *[]entityOp, drops []droppedWeapon, owned map[int32]bool, tick uint32) {
+		const weaponAnimDropped = 50
+		next := make(map[int32]droppedWeapon, len(drops))
+		for _, drop := range drops {
+			if owned[drop.index] {
+				continue
+			}
+			next[drop.index] = drop
+			if prior, visible := visibleDrops[drop.index]; visible && prior.equal(drop) {
+				continue
+			}
+			class := drop.class
+			prior, exists := weapons[drop.index]
+			created := !exists || prior.serial != drop.serial || prior.class != class
+			var u []fieldUpdate
+			var cmd uint32
+			if created {
+				cmd = 2
+				setWeaponBase(&u, class, drop.definition)
+			}
+			if created || !prior.item.equal(drop.item) {
+				setWeaponItem(&u, class, drop.item)
+			}
+			if created || prior.clip != drop.clip {
+				addField(&u, optRes(class, "m_iClip1"), int32(drop.clip))
+			}
+			if before, visible := visibleDrops[drop.index]; created || !visible || before.serial != drop.serial {
+				setWeaponOwner(&u, class, cs2InvalidHandle, 0)
+				setWeaponAnimation(&u, class, weaponAnimDropped, tick)
+			}
+			for axis, name := range []string{"X", "Y", "Z"} {
+				cell, offset := worldToCellVec(drop.origin[axis])
+				addField(&u, optRes(class, "CBodyComponent.m_cell"+name), cell)
+				addField(&u, optRes(class, "CBodyComponent.m_vec"+name), offset)
+			}
+			addField(&u, optRes(class, "CBodyComponent.m_angRotation"), drop.angles)
+			*ops = append(*ops, entityOp{index: drop.index, cmd: cmd, classID: ds.baselineClasses[class], serial: drop.serial, updates: u})
+			weapons[drop.index] = weaponState{class: class, serial: drop.serial, owner: cs2InvalidHandle, clip: drop.clip, item: drop.item}
+		}
+		for index, drop := range visibleDrops {
+			if _, stillVisible := next[index]; stillVisible || owned[index] {
+				continue
+			}
+			var u []fieldUpdate
+			addField(&u, optRes(drop.class, "m_fEffects"), uint32(32))
+			if len(u) != 0 {
+				*ops = append(*ops, entityOp{index: index, cmd: 0, updates: u})
+			}
+		}
+		visibleDrops = next
 	}
 
 	serverTick0 := ds.startServerTick
@@ -1740,6 +2152,13 @@ func main() {
 		}
 
 		var ops []entityOp
+		activeIndices := make(map[int32]bool, len(metas))
+		for _, player := range tf.players {
+			if player.valid && player.alive && player.weaponIndex != 0 {
+				activeIndices[player.weaponIndex] = true
+			}
+		}
+		syncDroppedWeapons(&ops, tf.droppedWeapons, activeIndices, srvTick)
 		if fi == 0 {
 			ops = append(ops, skyEntities...)
 			// Ent 0: CWorld
@@ -1921,7 +2340,7 @@ func main() {
 				addField(&u, pawnClrRender, uint32(0xFFFFFFFF))
 				addField(&u, pawnEffects, uint32(0))
 				addField(&u, pawnRenderMode, uint32(0))
-				addField(&u, pawnAngRot, [3]float32{0, ps.yaw, 0})
+				addField(&u, pawnAngRot, [3]float32{0, ps.bodyYaw, 0})
 				addField(&u, pawnEye, [3]float32{ps.pitch, ps.yaw, 0})
 				addField(&u, pawnHP, int32(max(0, ps.health)))
 				addField(&u, pawnMaxHP, int32(100))
@@ -1934,11 +2353,12 @@ func main() {
 				addField(&u, pawnScoped, ps.scoped)
 				addField(&u, pawnWalking, ps.walking)
 				addField(&u, pawnDuck, ps.duckAmount)
-				addField(&u, pawnDucked, ps.duckAmount > 0.5)
+				addField(&u, pawnDucked, ps.ducked)
+				addField(&u, pawnDucking, ps.ducking)
 				addField(&u, pawnActiveWep, wepHandle)
 				addField(&u, pawnLastWep, cs2InvalidHandle)
-				addField(&u, pawnCamFOV, uint32(90))
-				addField(&u, pawnViewOffZ, float32(64.0-18.0*ps.duckAmount))
+				setCameraZoom(&u, ps.cameraZoom, srvTick)
+				addField(&u, pawnViewOffZ, ps.viewHeight)
 				addField(&u, pawnVelX, ps.vx)
 				addField(&u, pawnVelY, ps.vy)
 				addField(&u, pawnVelZ, ps.vz)
@@ -2028,7 +2448,9 @@ func main() {
 				}
 				if ps.pitch != pp.pitch || ps.yaw != pp.yaw {
 					addField(&pu, pawnEye, [3]float32{ps.pitch, ps.yaw, 0})
-					addField(&pu, pawnAngRot, [3]float32{0, ps.yaw, 0})
+				}
+				if ps.bodyYaw != pp.bodyYaw {
+					addField(&pu, pawnAngRot, [3]float32{0, ps.bodyYaw, 0})
 				}
 				if ps.alive && (!pp.alive || ps.vx != pp.vx || ps.vy != pp.vy || ps.vz != pp.vz) {
 					addField(&pu, pawnVelX, ps.vx)
@@ -2062,17 +2484,40 @@ func main() {
 				if ps.scoped != pp.scoped {
 					addField(&pu, pawnScoped, ps.scoped)
 				}
+				if ps.cameraZoom != pp.cameraZoom {
+					setCameraZoom(&pu, ps.cameraZoom, srvTick)
+				}
 				if ps.walking != pp.walking {
 					addField(&pu, pawnWalking, ps.walking)
 				}
 				if ps.duckAmount != pp.duckAmount {
 					addField(&pu, pawnDuck, ps.duckAmount)
-					addField(&pu, pawnDucked, ps.duckAmount > 0.5)
-					addField(&pu, pawnViewOffZ, float32(64.0-18.0*ps.duckAmount))
+				}
+				if ps.ducked != pp.ducked {
+					addField(&pu, pawnDucked, ps.ducked)
+				}
+				if ps.ducking != pp.ducking {
+					addField(&pu, pawnDucking, ps.ducking)
+				}
+				if ps.viewHeight != pp.viewHeight {
+					addField(&pu, pawnViewOffZ, ps.viewHeight)
 				}
 				if wepChanged {
 					addField(&pu, pawnActiveWep, wepHandle)
 					addField(&pu, pawnLastWep, lastWeapon)
+					if lastWeapon != cs2InvalidHandle {
+						index := int32(lastWeapon & 0x3fff)
+						_, onGround := visibleDrops[index]
+						if old, ok := weapons[index]; ok && old.serial == int32(lastWeapon>>14) && !onGround &&
+							!activeIndices[index] && old.owner == pawnHandle {
+							var holster []fieldUpdate
+							setWeaponAnimation(&holster, old.class, weaponAnimHolster, srvTick)
+							addField(&holster, optRes(old.class, "m_iIronSightMode"), uint32(0))
+							if len(holster) != 0 {
+								ops = append(ops, entityOp{index: index, cmd: 0, updates: holster})
+							}
+						}
+					}
 				}
 				if len(pu) > 0 {
 					ops = append(ops, entityOp{index: pawnEnt, cmd: 0, updates: pu})
@@ -2139,18 +2584,39 @@ func main() {
 		}
 		// Fire bullets temp entities (sound + tracer + recoil)
 		for _, b := range tf.bullets {
+			weapon, exists := weapons[b.weaponIndex]
+			if !exists || weapon.serial != b.weaponSerial {
+				continue
+			}
+			shooter := tf.players[b.slot]
+			pitch, yaw := b.pitch, b.yaw
+			if b.impact != nil {
+				dx := float64(b.impact[0] - b.x)
+				dy := float64(b.impact[1] - b.y)
+				dz := float64(b.impact[2] - b.z)
+				if horizontal := math.Hypot(dx, dy); horizontal > 0 {
+					pitch = float32(-math.Atan2(dz, horizontal) * 180 / math.Pi)
+					yaw = float32(math.Atan2(dy, dx) * 180 / math.Pi)
+				}
+			}
 			fb := &msg.CMsgTEFireBullets{
-				Origin:       &msg.CMsgVector{X: proto.Float32(b.x), Y: proto.Float32(b.y), Z: proto.Float32(b.z)},
-				Angles:       &msg.CMsgQAngle{X: proto.Float32(b.pitch), Y: proto.Float32(b.yaw), Z: proto.Float32(0)},
-				WeaponId:     proto.Uint32(b.weaponID),
-				Mode:         proto.Uint32(0),
-				Seed:         proto.Uint32(uint32(fi)),
-				Player:       proto.Uint32(uint32(b.slot)),
-				Inaccuracy:   proto.Float32(0.01),
-				RecoilIndex:  proto.Float32(0),
-				Spread:       proto.Float32(0.005),
-				SoundType:    proto.Int32(12),
-				ItemDefIndex: proto.Uint32(b.weaponID),
+				Origin:              &msg.CMsgVector{X: proto.Float32(b.x), Y: proto.Float32(b.y), Z: proto.Float32(b.z)},
+				Angles:              &msg.CMsgQAngle{X: proto.Float32(pitch), Y: proto.Float32(yaw), Z: proto.Float32(0)},
+				WeaponId:            proto.Uint32(makeEHandle(b.weaponIndex, b.weaponSerial)),
+				Mode:                proto.Uint32(0),
+				Seed:                proto.Uint32(0),
+				Player:              proto.Uint32(makeEHandle(int32(101+b.slot), int32(100+b.slot))),
+				Inaccuracy:          proto.Float32(0),
+				RecoilIndex:         proto.Float32(b.recoil),
+				Spread:              proto.Float32(0),
+				SoundType:           proto.Int32(2),
+				ItemDefIndex:        proto.Uint32(b.weaponID),
+				EntOrigin:           &msg.CMsgVector{X: proto.Float32(float32(shooter.x)), Y: proto.Float32(float32(shooter.y)), Z: proto.Float32(float32(shooter.z))},
+				NumBulletsRemaining: proto.Uint32(b.clip),
+				AttackType:          proto.Uint32(0),
+				PlayerInair:         proto.Bool(b.airborne),
+				PlayerScoped:        proto.Bool(b.scoped),
+				Tick:                proto.Int32(int32(srvTick)),
 			}
 			if err := pkt.addMsg(uint32(msg.ECsgoGameEvents_GE_FireBulletsId), fb); err != nil {
 				panic(err)
