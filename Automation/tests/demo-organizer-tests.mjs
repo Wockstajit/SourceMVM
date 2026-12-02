@@ -671,3 +671,19 @@ test("relative last-played text degrades sensibly", () => {
   assert.match(orgAgo(now - 7200), /hr ago$/);
   assert.match(orgAgo(now - 400000), /days ago$/);
 });
+
+test("pre-AG2 legacy demos upgrade automatically into the repaired cache and chain decal repair", () => {
+  assert.match(demoRepairHeader, /bool DemoRepair_UpgradeHelperAvailable\(\);/);
+  assert.match(demoRepairSource, /constexpr int kMinUpgradeableProtocol = 13948;/);
+  assert.match(demoRepairSource, /FindUpgradeExe\(\)/);
+  assert.match(demoRepairSource, /networkProtocol >= kMinUpgradeableProtocol && DemoRepair_UpgradeHelperAvailable\(\)/);
+  assert.match(demoRepairSource, /upgradedTmp = repaired \+ L"\.upgraded\.tmp"/);
+  assert.match(demoRepairSource, /--force --json/);
+  assert.match(demoRepairSource, /requireProtocolUpgrade && out\.networkProtocol > 0 && out\.networkProtocol <= kRejectedAtOrBelowProtocol/);
+  const goRepair = fs.readFileSync(
+    path.join(repositoryRoot, "FilmmakerDemoRepairGo", "main.go"),
+    "utf8",
+  );
+  assert.match(goRepair, /func repairWithWorkers\(/);
+  assert.match(goRepair, /sync\.WaitGroup/);
+});

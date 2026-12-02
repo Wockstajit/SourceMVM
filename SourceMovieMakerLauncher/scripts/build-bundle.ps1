@@ -217,6 +217,9 @@ Copy-Item -LiteralPath $license -Destination (Join-Path $dlss 'ReShade-LICENSE.m
 # ---- FFmpeg: runtime dependency, never Python/Node/build tools on a user's PC ---------------------
 & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'stage-bundled-ffmpeg.ps1') -Destination (Join-Path $runtime 'ffmpeg')
 if ($LASTEXITCODE -ne 0) { throw 'Staging bundled FFmpeg failed.' }
+# ---- Pre-AG2 legacy demo upgrader: standalone GPL-3.0 CLI helper with its LICENSE beside it -------
+& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'stage-bundled-demo-upgrade.ps1') -Destination (Join-Path $runtime 'x64\FilmmakerDemoUpgrade')
+if ($LASTEXITCODE -ne 0) { throw 'Staging bundled demo upgrade helper failed.' }
 $unfinished = Get-ChildItem -LiteralPath $bundle -Recurse -File | Where-Object { $_.FullName.Substring($bundle.Length) -match '(?i)deadlock' }
 if ($unfinished) { throw 'The complete installer must not contain unfinished Deadlock files.' }
 

@@ -76,9 +76,13 @@ RepairState DemoRepair_State();
 std::string DemoRepair_StatusText();
 std::wstring DemoRepair_ActiveDemo();
 
-// True once the helper executable has been located (FilmmakerDemoRepair.exe next to the DLL,
-// or MIRV_FILMMAKER_DEMOREPAIR).
+// True once the decal-repair helper executable has been located (FilmmakerDemoRepair.exe next to
+// the DLL, or MIRV_FILMMAKER_DEMOREPAIR).
 bool DemoRepair_HelperAvailable();
+
+// True once the pre-AG2 demo upgrade helper executable has been located
+// (FilmmakerDemoUpgrade\cs2-demo-upgrade.exe next to the DLL, or MIRV_FILMMAKER_DEMOUPGRADE).
+bool DemoRepair_UpgradeHelperAvailable();
 
 // Drops any in-flight work (demo change / shutdown).
 void DemoRepair_Reset();
