@@ -56,3 +56,53 @@ func TestLoadDonorSchemaWithRecoveryWorld(t *testing.T) {
 		t.Fatalf("first server tick = %d, want 11638", ds.startServerTick)
 	}
 }
+
+func TestWeaponAppearanceResolvesPrefabModelAndPaintFlag(t *testing.T) {
+	const schema = `"items_game" {
+		"prefabs" {
+			"weapon_fiveseven_prefab" {
+				"model_world" "weapons/models/fiveseven/weapon_pist_fiveseven.vmdl"
+			}
+		}
+		"items" {
+			"3" { "prefab" "weapon_fiveseven_prefab" }
+		}
+		"paint_kits" {
+			"585" { "use_legacy_model" "1" }
+			"415" { "name" "modern_finish" }
+		}
+	}`
+	appearance, err := parseWeaponAppearance([]byte(schema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if appearance.models[3] != "weapons/models/fiveseven/weapon_pist_fiveseven.vmdl" {
+		t.Fatalf("wrong model for definition 3: %q", appearance.models[3])
+	}
+	if !appearance.legacyKits[585] || appearance.legacyKits[415] || len(appearance.legacyKits) != 2 {
+		t.Fatalf("wrong paint mesh flags: %v", appearance.legacyKits)
+	}
+}
+
+func TestPacketEntitiesCombinesPickupAndEquipUpdates(t *testing.T) {
+	donor := &donorSchema{classIDBits: 8}
+	field := &fieldSpec{name: "m_hOwnerEntity", baseType: "uint32"}
+	first := entityOp{index: 549, cmd: 2, classID: 150, serial: 91, updates: []fieldUpdate{
+		{path: []int{2}, spec: field, val: uint32(1)},
+	}}
+	second := entityOp{index: 549, cmd: 0, updates: []fieldUpdate{
+		{path: []int{2}, spec: field, val: uint32(2)},
+	}}
+	actual, err := buildPacketEntities(donor, []entityOp{first, second}, 4096, true, 50, 51, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.updates = second.updates
+	expected, err := buildPacketEntities(donor, []entityOp{first}, 4096, true, 50, 51, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(actual, expected) {
+		t.Fatal("pickup and equip must produce one entity operation with the final owner")
+	}
+}

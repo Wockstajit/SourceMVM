@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/golang/snappy"
@@ -70,6 +72,33 @@ type donorSchema struct {
 	ctModelHash      uint64
 	tModelHash       uint64
 	startServerTick  uint32
+}
+
+func (ds *donorSchema) compatibleWeaponBaseline(class string, baselines map[int32][]byte) []byte {
+	target := ds.latestSer[class]
+	if target == nil {
+		return nil
+	}
+	// These classes are native gun baselines. Only reuse one when every
+	// serialized field has the same layout, including nested serializers.
+	for _, name := range []string{"CWeaponHKP2000", "CWeaponGlock", "CWeaponP250", "CDEagle", "CAK47", "CWeaponM4A1"} {
+		exemplar := ds.latestSer[name]
+		data := baselines[ds.classIDByName[name]]
+		if len(data) != 0 && exemplar != nil && reflect.DeepEqual(target.fields, exemplar.fields) {
+			return data
+		}
+	}
+	return nil
+}
+
+func (ds *donorSchema) nativeBaselinesByID() map[int32][]byte {
+	byID := make(map[int32][]byte, len(ds.finalBaselines))
+	for _, entry := range ds.finalBaselines {
+		if id, err := strconv.ParseInt(entry.GetStr(), 10, 32); err == nil {
+			byID[int32(id)] = entry.GetData()
+		}
+	}
+	return byID
 }
 
 func extractBaseType(varType string) string {
@@ -291,6 +320,9 @@ func (ds *donorSchema) parseSendTables(raw []byte) error {
 				highValue:  f.GetHighValue(),
 				subSerName: sub,
 				subSerVer:  f.GetFieldSerializerVersion(),
+			}
+			if fn == "m_flSimulationTime" || fn == "m_flAnimTime" {
+				spec.encoder = "simtime"
 			}
 			if (spec.baseType == "CNetworkedQuantizedFloat" || spec.baseType == "float32") &&
 				spec.encoder == "" && spec.bitCount > 0 && spec.bitCount < 32 {

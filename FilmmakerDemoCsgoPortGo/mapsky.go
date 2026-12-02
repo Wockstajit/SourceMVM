@@ -79,7 +79,7 @@ func resourceManifest(resources []string) ([]byte, error) {
 	for _, resource := range resources {
 		directory, file := path.Split(resource)
 		extension := path.Ext(file)
-		if directory == "" || (extension != ".vmat" && extension != ".vmdl") {
+		if directory == "" || (extension != ".vmat" && extension != ".vmdl" && extension != ".vpcf") {
 			return nil, fmt.Errorf("invalid map resource %q", resource)
 		}
 		directory = strings.TrimSuffix(directory, "/")
