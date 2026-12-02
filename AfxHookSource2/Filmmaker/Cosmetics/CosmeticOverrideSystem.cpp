@@ -3,10 +3,13 @@
 #include "CosmeticCatalog.h"
 #include "CosmeticModelSwap.h"
 #include "CosmeticDirectComposite.h"
+#include "CosmeticDebugInternal.h"
 #include "../Debug/MvmDebugLog.h"
 #include "CosmeticEntityAccess.h" // SEH-guarded entity reads/writes (was this file's anon namespace)
 
 #include "../Demo/PlayingDemoPath.h"
+#include "../Demo/DemoHeaderReader.h"
+#include "../Movie/MovieMode.h"
 #include "../../hlaeFolder.h"          // the retired global profile file, removed at startup
 
 #include "../../ClientEntitySystem.h" // CEntityInstance, entity-list globals, CBaseHandle, AfxGetLocalObserverState
@@ -134,6 +137,8 @@ void CosmeticOverrideSystem::ResetSessionOverrides(const char* reason) {
 	m_store.ClearAll();
 	m_store.SetEnabled(true);
 	m_armed = true;
+	m_portedDemo = false;
+	m_refreshedPortedWeapon = 0;
 	m_agentState.clear();
 	m_botAgents.clear();
 	m_gloveState.clear();
@@ -548,6 +553,7 @@ void CosmeticOverrideSystem::AdvanceFrameClocks() {
 			if (curDemo != m_lastDemoPath) {
 				m_lastDemoPath = curDemo;
 				ResetSessionOverrides("demo path changed");
+			m_portedDemo = ReadDemoHeader(curDemo).isCsgoPort;
 				LoadDemoProfiles();
 			}
 		}
@@ -624,6 +630,50 @@ void CosmeticOverrideSystem::LogApplyEvent() const {
 		s.agentsApplied, s.attrValuesWritten);
 }
 
+void CosmeticOverrideSystem::RefreshPortedWeaponFinish() {
+	if (!m_portedDemo || !g_cosmeticsOffsetsOk) return;
+	if (MovieModeRef().GetMode() != MovieMode::Mode::Default || !m_meshSwapStable) {
+		m_refreshedPortedWeapon = 0;
+		return;
+	}
+	const int pawnIndex = CurrentSpectatedPawnIndex();
+	CEntityInstance* pawn = pawnIndex >= 0 ? CosmeticEntFromIndex(pawnIndex) : nullptr;
+	if (!pawn || !pawn->IsPlayerPawn() || pawn->GetHealth() <= 0) {
+		m_refreshedPortedWeapon = 0;
+		return;
+	}
+	const auto active = pawn->GetActiveWeaponHandle();
+	if (active.IsValid() && active.ToInt() == m_refreshedPortedWeapon) return;
+	m_refreshedPortedWeapon = 0;
+	if (!active.IsValid()) return;
+	CEntityInstance* weapon = CosmeticEntFromIndex(active.GetEntryIndex());
+	if (!weapon || weapon->GetHandle().ToInt() != active.ToInt()) return;
+	auto* bytes = reinterpret_cast<unsigned char*>(weapon);
+	const auto& o = g_clientDllOffsets;
+	WeaponEconRead econ;
+	if (!CosmeticTryReadWeaponEconInfo(bytes, o.C_EconEntity.m_OriginalOwnerXuidLow, o.C_EconEntity.m_OriginalOwnerXuidHigh,
+		o.C_EconEntity.m_AttributeManager, o.C_AttributeContainer.m_Item, o.C_EconItemView.m_iItemDefinitionIndex, &econ)) return;
+	const uint64_t mesh = ReadEntityMeshGroupMask(weapon);
+	if (mesh != 2) return;
+	if (m_store.Enabled() && !m_store.Empty()) {
+		const auto* profile = m_store.Find(econ.xuid);
+		if (!profile && econ.xuid == 0)
+			profile = m_store.Find(CurrentSpectatedSteamId());
+		if (profile && profile->FindWeapon(econ.liveDef)) return;
+	}
+	CosmeticDebugRead::AttrListDump attrs;
+	CosmeticDebugRead::ReadAttrList(econ.itemView, o.C_EconItemView.m_NetworkedDynamicAttributes, &attrs);
+	float paint = 0;
+	if (!CosmeticDebugRead::AttrValueForDef(attrs, 6, &paint) || paint <= 0) return;
+	// A port carries the recorded legacy mesh and paint in the packet. Rebind
+	// the deployed viewmodel after the native scene graph has been built.
+	m_refreshedPortedWeapon = active.ToInt();
+	const bool refreshed = ApplyWeaponMeshMask(bytes, mesh, reinterpret_cast<unsigned char*>(pawn), active.GetEntryIndex());
+	if (MvmDebugLog_Active())
+		MvmDebugLog_LinefAlways("cosmetics.ported", "weapon=%d paint=%.0f mesh=%llu refreshed=%d",
+			active.GetEntryIndex(), paint, (unsigned long long)mesh, refreshed ? 1 : 0);
+}
+
 void CosmeticOverrideSystem::RunFrame() {
 	// A pass that closes the apply gate must also discard the preceding pass's
 	// pointers. Cancellation/unload otherwise kept replaying the old theme masks.
@@ -637,6 +687,7 @@ void CosmeticOverrideSystem::RunFrame() {
 	m_meshSwapStable = m_framesSinceSeek >= kKnifeSwapStableFrames;
 	RunRecordedWeaponRestores();
 	RunThemePawnRestores();
+	RefreshPortedWeaponFinish();
 
 
 	if (!ApplyGateOpen()) {

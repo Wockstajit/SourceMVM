@@ -81,6 +81,13 @@ func TestWeaponAppearanceResolvesPrefabModel(t *testing.T) {
 	}
 }
 
+func TestFiveSevenHasModelWithoutTargetEconSchema(t *testing.T) {
+	const nativeModel = "weapons/models/fiveseven/weapon_pist_fiveseven.vmdl"
+	if got := weaponModel("CWeaponFiveSeven", 3); got != nativeModel {
+		t.Fatalf("Five-SeveN model = %q, want %q for donors without its instance baseline", got, nativeModel)
+	}
+}
+
 func TestRecordedWeaponMeshSelectsLegacyGeometry(t *testing.T) {
 	for _, def := range []int{3, 7, 9, 32, 60, 61} {
 		if got := recordedWeaponMesh(def); got != 2 {

@@ -583,6 +583,10 @@ func weaponModel(class string, definition int) string {
 	switch class {
 	case "CKnife":
 		return knifeModel(definition)
+	case "CWeaponFiveSeven":
+		if definition == 3 {
+			return "weapons/models/fiveseven/weapon_pist_fiveseven.vmdl"
+		}
 	case "CWeaponHKP2000", "CWeaponUSPSilencer":
 		switch definition {
 		case 32:
