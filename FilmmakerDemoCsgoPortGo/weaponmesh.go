@@ -187,7 +187,12 @@ func parseWeaponAppearance(data []byte) (weaponAppearance, error) {
 	return appearance, nil
 }
 
-func recordedWeaponMesh(definition int) uint64 {
+func recordedWeaponMesh(definition int, item weaponItem) uint64 {
+	// In CS2 the stock AWP's olive factory material is on the modern mesh.
+	// Its legacy mesh carries the unpainted substrate for legacy finishes.
+	if definition == 9 && item.recordedPaintKit() == 0 {
+		return 1
+	}
 	// These CS:GO firearm models expose body_hd at bit 0 and body_legacy
 	// at bit 1 in CS2. A replay preserves the original geometry regardless
 	// of the CS2 paint kit's preferred mesh.

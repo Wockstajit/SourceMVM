@@ -252,6 +252,7 @@ type playerSnap struct {
 	assists   int
 	score     int
 	mvps      int
+	money     int
 }
 
 type weaponSnap struct {
@@ -349,6 +350,15 @@ type weaponAttribute struct {
 
 func (item weaponItem) equal(other weaponItem) bool {
 	return item.weaponItemIdentity == other.weaponItemIdentity && slices.Equal(item.attributes, other.attributes)
+}
+
+func (item weaponItem) recordedPaintKit() int32 {
+	for _, attribute := range item.attributes {
+		if attribute.definition == 6 {
+			return int32(math.Float32frombits(attribute.raw))
+		}
+	}
+	return item.paintKit
 }
 
 type cameraZoom struct {
@@ -1297,6 +1307,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				assists:    pl.Assists(),
 				score:      pl.Score(),
 				mvps:       pl.MVPs(),
+				money:      pl.Money(),
 			}
 			if tf.players[s].alive {
 				if simulation, ok := pl.Entity.PropertyValue("m_flSimulationTime"); ok {
@@ -1918,6 +1929,7 @@ func main() {
 	ctrlColor := optRes("CCSPlayerController", "m_iCompTeammateColor")
 	ctrlScore := optRes("CCSPlayerController", "m_iScore")
 	ctrlMVPs := optRes("CCSPlayerController", "m_iMVPs")
+	ctrlMoney := optRes("CCSPlayerController", "m_pInGameMoneyServices.m_iAccount")
 	ctrlKills := optRes("CCSPlayerController", "m_pActionTrackingServices.m_iKills")
 	ctrlDeaths := optRes("CCSPlayerController", "m_pActionTrackingServices.m_iDeaths")
 	ctrlAssists := optRes("CCSPlayerController", "m_pActionTrackingServices.m_iAssists")
@@ -2238,7 +2250,6 @@ func main() {
 		addField(updates, optRes(class, "m_nSubclassID"), weaponSubclassID(definition))
 		addField(updates, optRes(class, "CBodyComponent.m_flScale"), float32(1))
 		addField(updates, optRes(class, "m_iItemDefinitionIndex"), uint32(definition))
-		addField(updates, optRes(class, "CBodyComponent.m_MeshGroupMask"), recordedWeaponMesh(definition))
 		if syntheticWeaponBaselines[class] {
 			addField(updates, optRes(class, "CBodyComponent.m_nAnimationAlgorithm"), uint32(6))
 			addField(updates, optRes(class, "m_bAnimGraphUpdateEnabled"), true)
@@ -2392,6 +2403,10 @@ func main() {
 			}
 		}
 		if created || !prior.item.equal(state.item) {
+			mesh := recordedWeaponMesh(player.weaponDef, state.item)
+			if created || mesh != recordedWeaponMesh(player.weaponDef, prior.item) {
+				addField(&u, optRes(cls, "CBodyComponent.m_MeshGroupMask"), mesh)
+			}
 			setWeaponItem(&u, cls, state.item)
 		}
 		grenadeAnimation := state.grenade.animation()
@@ -2491,6 +2506,10 @@ func main() {
 				setWeaponBase(&u, class, drop.definition, tick)
 			}
 			if created || !prior.item.equal(drop.item) {
+				mesh := recordedWeaponMesh(drop.definition, drop.item)
+				if created || mesh != recordedWeaponMesh(drop.definition, prior.item) {
+					addField(&u, optRes(class, "CBodyComponent.m_MeshGroupMask"), mesh)
+				}
 				setWeaponItem(&u, class, drop.item)
 			}
 			if created || prior.clip != drop.clip {
@@ -2608,6 +2627,7 @@ func main() {
 				addField(&u, ctrlColor, int32(m.slot%5))
 				addField(&u, ctrlScore, int32(ps.score))
 				addField(&u, ctrlMVPs, int32(ps.mvps))
+				addField(&u, ctrlMoney, int32(ps.money))
 				addField(&u, ctrlKills, int32(ps.kills))
 				addField(&u, ctrlDeaths, int32(ps.deaths))
 				addField(&u, ctrlAssists, int32(ps.assists))
@@ -2844,6 +2864,9 @@ func main() {
 				}
 				if ps.score != pp.score {
 					addField(&cu, ctrlScore, int32(ps.score))
+				}
+				if ps.money != pp.money {
+					addField(&cu, ctrlMoney, int32(ps.money))
 				}
 				if len(cu) > 0 {
 					ops = append(ops, entityOp{index: int32(m.slot + 1), cmd: 0, updates: cu})

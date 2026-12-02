@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -89,15 +90,25 @@ func TestFiveSevenHasModelWithoutTargetEconSchema(t *testing.T) {
 }
 
 func TestRecordedWeaponMeshSelectsLegacyGeometry(t *testing.T) {
-	for _, def := range []int{3, 7, 9, 32, 60, 61} {
-		if got := recordedWeaponMesh(def); got != 2 {
+	for _, def := range []int{3, 7, 32, 60, 61} {
+		if got := recordedWeaponMesh(def, weaponItem{}); got != 2 {
 			t.Errorf("definition %d uses mesh %d, want legacy mesh", def, got)
 		}
 	}
 	for _, def := range []int{31, 42, 45, 508} {
-		if got := recordedWeaponMesh(def); got != ^uint64(0) {
+		if got := recordedWeaponMesh(def, weaponItem{}); got != ^uint64(0) {
 			t.Errorf("single-body definition %d uses mesh %d", def, got)
 		}
+	}
+}
+
+func TestRecordedAWPUsesStockMaterialOnlyWithoutPaint(t *testing.T) {
+	if got := recordedWeaponMesh(9, weaponItem{}); got != 1 {
+		t.Fatalf("stock AWP mask = %d, want the factory mesh", got)
+	}
+	painted := weaponItem{attributes: []weaponAttribute{{definition: 6, raw: math.Float32bits(389)}}}
+	if got := recordedWeaponMesh(9, painted); got != 2 {
+		t.Fatalf("painted AWP mask = %d, want the legacy mesh", got)
 	}
 }
 
