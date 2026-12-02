@@ -82,7 +82,7 @@ bool RenderGpuMemory_Sample(RenderGpuMemory& out);
 
 // Starts/ends the recorder exactly like `mirv_streams record start|end`. Returns whether
 // recording actually started (directory creation can fail).
-bool AfxStreams_RecordStart();
+bool AfxStreams_RecordStart(bool waitOnPresent = false);
 void AfxStreams_RecordEnd();
 // Number of source frames that entered HLAE's recording scheduler since RecordStart. Unlike the
 // UI/render pump this advances exactly once per scheduled source frame.

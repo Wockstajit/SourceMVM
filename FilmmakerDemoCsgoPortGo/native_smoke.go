@@ -132,16 +132,20 @@ func smokeOrigin(entity st5.Entity) ([3]float32, bool) {
 }
 
 func findNativeSmoke(tracks []nativeSmoke, origin [3]float32) *nativeSmoke {
-	bestDistance := float32(1)
+	// The native projectile may settle a few units higher or lower on the
+	// remake's floor. Match the horizontal location and keep the captured
+	// detonation height so the voxels stay aligned with their own collision.
+	var bestDistance float32
 	var closest *nativeSmoke
 	for i := range tracks {
-		delta := tracks[i].origin
-		var distance float32
-		for axis := range origin {
-			difference := delta[axis] - origin[axis]
-			distance += difference * difference
+		point := tracks[i].origin
+		dx, dy, dz := point[0]-origin[0], point[1]-origin[1], point[2]-origin[2]
+		horizontal := dx*dx + dy*dy
+		if horizontal >= 1 || dz < -4 || dz > 4 {
+			continue
 		}
-		if distance < bestDistance {
+		distance := horizontal + dz*dz
+		if closest == nil || distance < bestDistance {
 			bestDistance = distance
 			closest = &tracks[i]
 		}

@@ -418,34 +418,38 @@ func readWeaponItem(entity st3.Entity) weaponItem {
 		statTrak:  int32(statTrak.IntVal),
 		wear:      read("m_flFallbackWear").FloatVal,
 	}}
+	// Demo attributes are authoritative. Older recordings can carry additional
+	// paint, sticker, or wear attributes in either of the other replicated lists.
+	seen := make(map[uint32]bool)
 	for _, list := range [...]string{
 		item + "m_NetworkedDynamicAttributesForDemos.m_Attributes.",
 		item + "m_NetworkedDynamicAttributes.m_Attributes.",
+		item + "m_AttributeList.m_Attributes.",
 	} {
 		count := read(list + "lengthproxy.lengthprop32").IntVal
-		if count <= 0 {
-			continue
-		}
-		result.attributes = make([]weaponAttribute, 0, min(count, 32))
 		for i := 0; i < min(count, 32); i++ {
 			prefix := fmt.Sprintf("%s%03d.", list, i)
 			definition := read(prefix + "m_iAttributeDefinitionIndex").IntVal
-			if definition > 0 {
-				current := read(prefix + "m_iRawValue32")
-				initial, recorded := entity.PropertyValue(prefix + "m_iRawInitialValue32")
-				if !recorded {
-					initial = current
-				}
-				result.attributes = append(result.attributes, weaponAttribute{
-					definition: uint32(definition),
-					raw:        uint32(current.IntVal),
-					initial:    uint32(initial.IntVal),
-					refundable: uint32(read(prefix + "m_nRefundableCurrency").IntVal),
-					setBonus:   read(prefix+"m_bSetBonus").IntVal != 0,
-				})
+			if definition <= 0 || seen[uint32(definition)] {
+				continue
 			}
+			current, recorded := entity.PropertyValue(prefix + "m_iRawValue32")
+			if !recorded {
+				continue
+			}
+			initial, hasInitial := entity.PropertyValue(prefix + "m_iRawInitialValue32")
+			if !hasInitial {
+				initial = current
+			}
+			seen[uint32(definition)] = true
+			result.attributes = append(result.attributes, weaponAttribute{
+				definition: uint32(definition),
+				raw:        uint32(current.IntVal),
+				initial:    uint32(initial.IntVal),
+				refundable: uint32(read(prefix + "m_nRefundableCurrency").IntVal),
+				setBonus:   read(prefix+"m_bSetBonus").IntVal != 0,
+			})
 		}
-		break
 	}
 	return result
 }
@@ -499,6 +503,7 @@ type tickFrame struct {
 	droppedWeapons []droppedWeapon
 	events         []capturedEvent
 	bullets        []fireBulletEvent
+	blood          []impactEffect
 	deaths         map[int]deathSnap
 }
 
@@ -766,7 +771,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 	}
 	defer f.Close()
 
-	shotTable := readSourceShotTable(io.NewSectionReader(f, 0, math.MaxInt64))
+	sourceTables := readSourceTables(io.NewSectionReader(f, 0, math.MaxInt64))
 	config := dem3.DefaultParserConfig
 	config.AdditionalNetMessageCreators = map[int]dem3.NetMessageCreator{
 		int(msg3.NET_Messages_net_PlayerAvatarData): func() proto.Message { return &msg3.CNETMsg_PlayerAvatarData{} },
@@ -839,9 +844,18 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 	var pendingEvents []capturedEvent
 	var pendingBullets []fireBulletEvent
 	var pendingSourceShots []sourceShot
+	var pendingBlood []impactEffect
 	var shotSchema sourceShotSchema
+	var effectSchema sourceEffectSchema
+	var effectNames map[uint32]string
+	p.RegisterNetMessageHandler(func(table *msg3.CSVCMsg_CreateStringTable) {
+		if table.GetName() == "EffectDispatch" {
+			effectNames = sourceStringTable(table)
+		}
+	})
 	p.RegisterEventHandler(func(events3.DataTablesParsed) {
-		shotSchema = resolveSourceShotSchema(shotTable, p.ServerClasses())
+		shotSchema = resolveSourceShotSchema(sourceTables["DT_TEFireBullets"], p.ServerClasses())
+		effectSchema = resolveSourceEffects(sourceTables, p.ServerClasses())
 	})
 	var pendingDetonations []grenadeDetonation
 	var pendingSmokeExpired []int
@@ -970,6 +984,11 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 	p.RegisterNetMessageHandler(func(packet *msg3.CSVCMsg_TempEntities) {
 		if inWindow() {
 			pendingSourceShots = append(pendingSourceShots, shotSchema.read(packet)...)
+			for _, effect := range effectSchema.read(packet) {
+				if strings.EqualFold(effectNames[effect.name], "csblood") && !effect.relative {
+					pendingBlood = append(pendingBlood, effect)
+				}
+			}
 		}
 	})
 	p.RegisterEventHandler(func(e events3.GenericGameEvent) {
@@ -1169,6 +1188,20 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 		pendingSmokeExpired = nil
 		pendingDeaths = nil
 
+		for _, effect := range pendingBlood {
+			for _, player := range gs.Participants().Playing() {
+				if player.Entity == nil || uint32(player.Entity.ID()) != effect.entity {
+					continue
+				}
+				if slot := getSlot(player); slot >= 0 {
+					effect.entity = makeEHandle(int32(101+slot), int32(100+slot))
+					tf.blood = append(tf.blood, effect)
+				}
+				break
+			}
+		}
+		pendingBlood = nil
+
 		for _, pl := range gs.Participants().Playing() {
 			s := getSlot(pl)
 			if s < 0 || s >= 10 || pl.Entity == nil {
@@ -1337,6 +1370,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			last := &frames[len(frames)-1]
 			tf.events = append(last.events, tf.events...)
 			tf.bullets = append(last.bullets, tf.bullets...)
+			tf.blood = append(last.blood, tf.blood...)
 			tf.detonations = append(last.detonations, tf.detonations...)
 			tf.smokeExpired = append(last.smokeExpired, tf.smokeExpired...)
 			if last.deaths != nil {
@@ -1352,6 +1386,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			// An absent source snapshot leaves the most recently recorded state in force.
 			last := frames[len(frames)-1]
 			last.events, last.bullets, last.deaths = nil, nil, nil
+			last.blood = nil
 			last.detonations = nil
 			last.smokeExpired = nil
 			frames = append(frames, last)
@@ -1668,6 +1703,7 @@ func main() {
 	smokeCapture := flag.String("native-smoke-demo", "", "Native CS2 capture of smoke detonations on the target map")
 	skyConfig := flag.String("map-sky", "", "JSON metadata for the target map's authored sky")
 	scenePath := flag.String("map-scene-file", "", "JSON file describing the target map's authored environment")
+	collisionPath := flag.String("map-collision", "", "Target map's MVMOCC01 physics mesh for wall blood decals")
 	offX := flag.Float64("ox", 0, "Alignment X offset")
 	offY := flag.Float64("oy", 0, "Alignment Y offset")
 	offZ := flag.Float64("oz", 0, "Alignment Z offset")
@@ -1813,6 +1849,10 @@ func main() {
 	}
 	if len(frames) == 0 {
 		fail("CS:GO demo produced 0 playable frames")
+	}
+	collision, err := loadBloodCollision(*collisionPath, *offX, *offY, *offZ, *offYaw)
+	if err != nil {
+		fail(fmt.Sprintf("read target map collision: %v", err))
 	}
 	var nativeSmokes []nativeSmoke
 	if *smokeCapture != "" {
@@ -2970,6 +3010,20 @@ func main() {
 			}
 			if err := pkt.addMsg(uint32(msg.ECsgoGameEvents_GE_FireBulletsId), fb); err != nil {
 				panic(err)
+			}
+		}
+		for _, blood := range tf.blood {
+			if id, known := ds.effectNames["csblood"]; known {
+				if err := pkt.addMsg(uint32(msg.ETEProtobufIds_TE_EffectDispatchId), nativeBlood(blood, id)); err != nil {
+					panic(err)
+				}
+			}
+			if collision != nil {
+				if decal := collision.decal(blood); decal != nil {
+					if err := pkt.addMsg(uint32(msg.EBaseGameEvents_GE_PlaceDecalEvent), decal); err != nil {
+						panic(err)
+					}
+				}
 			}
 		}
 

@@ -3,6 +3,7 @@ module filmmakerdemocsgoport
 go 1.24.0
 
 require (
+	github.com/golang/geo v0.0.0-20230421003525-6adc56603217
 	github.com/golang/snappy v1.0.0
 	github.com/markus-wa/demoinfocs-golang/v3 v3.3.0
 	github.com/markus-wa/demoinfocs-golang/v5 v5.3.0
@@ -10,7 +11,6 @@ require (
 )
 
 require (
-	github.com/golang/geo v0.0.0-20230421003525-6adc56603217 // indirect
 	github.com/markus-wa/go-unassert v0.1.3 // indirect
 	github.com/markus-wa/gobitread v0.2.5-0.20241202000432-3c3e0bc797c6 // indirect
 	github.com/markus-wa/godispatch v1.4.1 // indirect

@@ -8,6 +8,7 @@
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentOcclusion.h"
 #include "../MapData/MapEntities.h"
+#include "../MapData/MapPhysics.h"
 #include "../MapData/MapSources.h"
 #include "../Platform/JsonBuilder.h"
 #include "../Platform/JsonParser.h"
@@ -550,6 +551,9 @@ ConvertResult RunConvertJob(std::wstring original, std::string map, std::string 
 	const fs::path cs2Root = MapData::ResolveCs2Root();
 	auto scenePath = outPath;
 	scenePath.replace_extension(L".map-scene.json");
+	auto collisionPath = outPath;
+	collisionPath.replace_extension(L".map-collision");
+	bool hasCollision = false;
 	try {
 		auto sources = MapData::OpenMapSources(cs2Root, map, addon);
 		const auto sceneConfig = BuildMapSceneConfig(sources);
@@ -557,6 +561,15 @@ ConvertResult RunConvertJob(std::wstring original, std::string map, std::string 
 		scene << sceneConfig;
 		scene.close();
 		if (!scene) throw MapData::MapDataError("Could not write target map metadata");
+		try {
+			const auto raw = MapData::SerializeOcclusion(MapData::BuildOcclusionMesh(*sources.package, map));
+			std::ofstream collision(collisionPath, std::ios::binary | std::ios::trunc);
+			collision.write(reinterpret_cast<const char*>(raw.data()), raw.size());
+			collision.close();
+			hasCollision = static_cast<bool>(collision);
+		} catch (const std::exception& e) {
+			MvmDebugLog_LinefAlways("csgoport", "no map collision for blood decals: %s", e.what());
+		}
 	} catch (const std::exception& e) {
 		r.error = e.what();
 		return r;
@@ -569,6 +582,7 @@ ConvertResult RunConvertJob(std::wstring original, std::string map, std::string 
 		 << L" -json";
 	if (!addon.empty()) args << L" -addon " << QuoteArg(Utf8ToWide(addon));
 	args << L" -map-scene-file " << QuoteArg(scenePath.wstring());
+	if (hasCollision) args << L" -map-collision " << QuoteArg(collisionPath.wstring());
 	if (hasSmokeCapture) args << L" -native-smoke-demo " << QuoteArg(smokePath.wstring());
 	if (!cs2Root.empty()) args << L" -cs2-dir " << QuoteArg(cs2Root.wstring());
 	char num[128];
@@ -577,7 +591,9 @@ ConvertResult RunConvertJob(std::wstring original, std::string map, std::string 
 
 	std::string stdoutStr;
 	DWORD exitCode = 1;
-	if (!RunHelperProcess(exe, args.str(), stdoutStr, exitCode) || exitCode != 0 || !fs::exists(outPath, ec)) {
+	const bool helperRan = RunHelperProcess(exe, args.str(), stdoutStr, exitCode);
+	fs::remove(collisionPath, ec);
+	if (!helperRan || exitCode != 0 || !fs::exists(outPath, ec)) {
 		r.error = stdoutStr.empty() ? "CS:GO demo conversion failed" : stdoutStr.substr(0, 200);
 		return r;
 	}

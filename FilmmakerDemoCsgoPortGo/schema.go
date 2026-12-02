@@ -66,6 +66,7 @@ type donorSchema struct {
 	skyboxSpawnGroup *msg.CNETMsg_SpawnGroup_Load
 	recoveryWorld    bool
 	eventDescs       map[string]*msg.CMsgSource1LegacyGameEventListDescriptorT
+	effectNames      map[string]uint32
 	stringTableCount int32
 	avatarTableID    int32
 	avatarTable      *msg.CSVCMsg_CreateStringTable
@@ -208,6 +209,11 @@ func loadDonorSchema(path string) (*donorSchema, error) {
 				if err := proto.Unmarshal(payload, &dp); err == nil {
 					ds.scanNetMsgs(dp.GetData(), true)
 				}
+			case int32(msg.EDemoCommands_DEM_StringTables):
+				var tables msg.CDemoStringTables
+				if proto.Unmarshal(payload, &tables) == nil {
+					ds.readEffectNames(&tables)
+				}
 			case int32(msg.EDemoCommands_DEM_Recovery):
 				var recovery msg.CDemoRecovery
 				if err := proto.Unmarshal(payload, &recovery); err == nil {
@@ -241,6 +247,7 @@ func loadDonorSchema(path string) (*donorSchema, error) {
 			var fp msg.CDemoFullPacket
 			if err := proto.Unmarshal(payload, &fp); err == nil {
 				if fp.StringTable != nil {
+					ds.readEffectNames(fp.StringTable)
 					for _, t := range fp.StringTable.Tables {
 						if t.GetTableName() == "instancebaseline" && len(t.Items) >= len(ds.finalBaselines) {
 							ds.finalBaselines = t.Items
@@ -276,6 +283,18 @@ func loadDonorSchema(path string) (*donorSchema, error) {
 		return nil, fmt.Errorf("donor demo missing world CNETMsg_SpawnGroup_Load")
 	}
 	return ds, nil
+}
+
+func (ds *donorSchema) readEffectNames(tables *msg.CDemoStringTables) {
+	for _, table := range tables.GetTables() {
+		if table.GetTableName() != "EffectDispatch" {
+			continue
+		}
+		ds.effectNames = make(map[string]uint32, len(table.GetItems()))
+		for i, item := range table.GetItems() {
+			ds.effectNames[strings.ToLower(item.GetStr())] = uint32(i)
+		}
+	}
 }
 
 func (ds *donorSchema) parseSendTables(raw []byte) error {

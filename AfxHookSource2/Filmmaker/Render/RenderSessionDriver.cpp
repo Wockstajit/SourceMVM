@@ -834,15 +834,12 @@ void RenderSessionDriver_RunFrame() {
 		// Track it here as well as in the live-preview module so every job outcome restores the exact
 		// pre-job value, including a cancelled or failed warm-up.
 		s_guard->TrackCvar("r_drawviewmodel", ReadBoolCvar("r_drawviewmodel", "1").c_str());
-		// Blood off: none spawns during the job, so no pass has any to hide (the Players Only
-		// render could otherwise only tint what it cannot skip). Job-wide by nature -- the Beauty
-		// pass loses it too -- which is what the option says.
-		if (!s_job.passes.blood) {
-			s_guard->TrackCvar("violence_hblood", ReadBoolCvar("violence_hblood", "1").c_str());
-			s_guard->TrackCvar("violence_ablood", ReadBoolCvar("violence_ablood", "1").c_str());
-			DemoCmd("violence_hblood 0");
-			DemoCmd("violence_ablood 0");
-		}
+		// Native decals depend on these cvars. Apply the render job's Blood setting
+		// before pre-roll and restore the viewer's settings when the job ends.
+		s_guard->TrackCvar("violence_hblood", ReadBoolCvar("violence_hblood", "1").c_str());
+		s_guard->TrackCvar("violence_ablood", ReadBoolCvar("violence_ablood", "1").c_str());
+		DemoCmd(s_job.passes.blood ? "violence_hblood 1" : "violence_hblood 0");
+		DemoCmd(s_job.passes.blood ? "violence_ablood 1" : "violence_ablood 0");
 		// Isolation renders are extra renders of their own: the view the user sees (and the Main render
 		// every pass is taken from) stays the full scene. Drop any live workspace preview for the job;
 		// FinishJob / cancel re-apply it. Nothing here touches global scene state.
@@ -1076,7 +1073,9 @@ void RenderSessionDriver_RunFrame() {
 		s_awaitFirstFrame = true;
 		Probe("capture arming HELD tick=%d requested=%d recorderFrames=%d", tick,
 			s_job.range.startTick, AfxStreams_GetRecordedSourceFrameCount());
-		if (!AfxStreams_RecordStart()) {
+		// Playback advances on host frames. Wait for the swap chain so a slow Present
+		// cannot skip a capture frame while the demo clock continues to advance.
+		if (!AfxStreams_RecordStart(true)) {
 			FailJob("the recorder failed to start (output folder writable?)");
 			return;
 		}

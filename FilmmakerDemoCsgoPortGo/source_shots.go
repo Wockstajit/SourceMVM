@@ -46,9 +46,9 @@ type sourceShotSchema struct {
 	fields             []*msg3.CSVCMsg_SendTableSendpropT
 }
 
-// The Source 1 parser exposes flattened property names, but temp entity
-// decoding also needs their quantization flags from the DEM_DataTables command.
-func readSourceShotTable(r io.ReadSeeker) *msg3.CSVCMsg_SendTable {
+// Temp entities need field encodings from DEM_DataTables as well as the
+// flattened property names exposed by the parser.
+func readSourceTables(r io.ReadSeeker) map[string]*msg3.CSVCMsg_SendTable {
 	const demoHeaderSize = 1072
 	if _, err := r.Seek(demoHeaderSize, io.SeekStart); err != nil {
 		return nil
@@ -90,6 +90,7 @@ func readSourceShotTable(r io.ReadSeeker) *msg3.CSVCMsg_SendTable {
 		if _, err := io.ReadFull(r, data); err != nil {
 			return nil
 		}
+		tables := make(map[string]*msg3.CSVCMsg_SendTable)
 		for len(data) > 0 {
 			message, n := protowire.ConsumeVarint(data)
 			if n < 0 || message != uint64(msg3.SVC_Messages_svc_SendTable) {
@@ -100,15 +101,13 @@ func readSourceShotTable(r io.ReadSeeker) *msg3.CSVCMsg_SendTable {
 				return nil
 			}
 			data = data[n+length:]
-			var table msg3.CSVCMsg_SendTable
-			if proto.Unmarshal(payload, &table) != nil || table.GetIsEnd() {
-				return nil
+			table := new(msg3.CSVCMsg_SendTable)
+			if proto.Unmarshal(payload, table) != nil || table.GetIsEnd() {
+				break
 			}
-			if table.GetNetTableName() == "DT_TEFireBullets" {
-				return &table
-			}
+			tables[table.GetNetTableName()] = table
 		}
-		return nil
+		return tables
 	}
 }
 

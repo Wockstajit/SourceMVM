@@ -6119,7 +6119,7 @@ public:
 
     void Console_Edit_RenderCommands(std::list<std::list<std::string>> & commands, advancedfx::ICommandArgs* args);
 
-    void RecordStart();
+    void RecordStart(bool waitOnPresent = false);
     void RecordEnd();
 
     bool GetRecording() { return m_Recording; }
@@ -8259,7 +8259,7 @@ void AfxHookSourceRs_Engine_OnRecordStart(const char * take_folder_path);
 
 extern CamPath g_CamPath;
 
-void CAfxStreams::RecordStart()
+void CAfxStreams::RecordStart(bool waitOnPresent)
 {
 	RecordEnd();
 	m_RecordedSourceFrameCount.store(0, std::memory_order_release);
@@ -8313,7 +8313,7 @@ void CAfxStreams::RecordStart()
             // 2560x1351, 300 fps renders with the custom lighting off took 10.4 ms per output frame
             // waiting and 8.2 ms without (A/B/B/A, 900 frames each); with the lighting on, 60 fps
             // renders went from 36.6 to 33.3 ms. Every take wrote its full frame count.
-            if (g_RecordWaitOnPresent.load(std::memory_order_relaxed))
+            if (waitOnPresent || g_RecordWaitOnPresent.load(std::memory_order_relaxed))
                 handle_r_wait_on_present->m_Value.m_bValue = true;
         }
 
@@ -8531,8 +8531,8 @@ bool AfxStreams_RecordingCapturesAfterUi() {
 
 // --- Filmmaker render-job control surface (declared in RenderSystemDX11Hooks.h) ---
 
-bool AfxStreams_RecordStart() {
-    g_AfxStreams.RecordStart();
+bool AfxStreams_RecordStart(bool waitOnPresent) {
+    g_AfxStreams.RecordStart(waitOnPresent);
     return g_AfxStreams.GetRecording();
 }
 
