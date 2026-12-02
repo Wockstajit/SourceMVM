@@ -1147,6 +1147,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 	})
 
 	var frames []tickFrame
+	var sourceMotion [10][]sourceMotionSample
 	firstSourceTick := 0
 	p.RegisterEventHandler(func(e events3.FrameDone) {
 		gs := p.GameState()
@@ -1293,6 +1294,11 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				score:      pl.Score(),
 				mvps:       pl.MVPs(),
 			}
+			if tf.players[s].alive {
+				if simulation, ok := pl.Entity.PropertyValue("m_flSimulationTime"); ok {
+					sourceMotion[s] = addSourceMotion(sourceMotion[s], sourceTick, curRound, pl.Entity.ID(), simulation.IntVal, tf.players[s])
+				}
+			}
 		}
 
 		for _, weapon := range gs.Weapons() {
@@ -1404,6 +1410,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 	for i := range metas {
 		metas[i].avatarRGB = avatars[uint32(metas[i].steamID)]
 	}
+	resampleSourceMotion(frames, sourceMotion, firstSourceTick, tickRate)
 	return metas, frames, nil
 }
 
@@ -1930,6 +1937,7 @@ func main() {
 	pawnRenderMode := optRes("CCSPlayerPawn", "m_nRenderMode")
 	pawnAngRot := optRes("CCSPlayerPawn", "CBodyComponent.m_angRotation")
 	pawnEye := mustRes("CCSPlayerPawn", "m_angEyeAngles")
+	pawnSimulationTime := optRes("CCSPlayerPawn", "m_flSimulationTime")
 	pawnHP := mustRes("CCSPlayerPawn", "m_iHealth")
 	pawnMaxHP := optRes("CCSPlayerPawn", "m_iMaxHealth")
 	pawnArmor := mustRes("CCSPlayerPawn", "m_ArmorValue")
@@ -2733,6 +2741,7 @@ func main() {
 				addField(&u, pawnVecX, vx)
 				addField(&u, pawnVecY, vy)
 				addField(&u, pawnVecZ, vz)
+				addField(&u, pawnSimulationTime, float32(srvTick)/64)
 				addField(&u, pawnModel, modelHash)
 				addField(&u, pawnMeshMask, meshMask)
 				addField(&u, pawnScale, float32(1.0))
@@ -2855,6 +2864,7 @@ func main() {
 					addField(&pu, pawnVecX, vx)
 					addField(&pu, pawnVecY, vy)
 					addField(&pu, pawnVecZ, vz)
+					addField(&pu, pawnSimulationTime, float32(srvTick)/64)
 				}
 				if ps.pitch != pp.pitch || ps.yaw != pp.yaw {
 					addField(&pu, pawnEye, [3]float32{ps.pitch, ps.yaw, 0})

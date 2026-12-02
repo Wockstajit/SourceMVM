@@ -1,5 +1,6 @@
 #include "ViewFxVmInternal.h"
 
+#include "WeaponBobProbe.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../../MirvTime.h"
 #include "../../../Shared/AfxConsole.h"
@@ -49,6 +50,7 @@ void __fastcall Hook(void* player, float* eyeOrigin, float* eyeAngles, bool upda
 	const bool hasKickAng = kickPitch != 0.0 || kickYaw != 0.0 || kickRoll != 0.0;
 	if (!hasAim && !hasComp && !hasKickPos && !hasKickAng) {
 		g_original(player, eyeOrigin, eyeAngles, update);
+		WeaponBobProbe_OnViewmodel(g_povPawnIndex.load(std::memory_order_relaxed));
 		return;
 	}
 
@@ -92,6 +94,7 @@ void __fastcall Hook(void* player, float* eyeOrigin, float* eyeAngles, bool upda
 	}
 
 	g_original(player, eyeOrigin, eyeAngles, update);
+	WeaponBobProbe_OnViewmodel(g_povPawnIndex.load(std::memory_order_relaxed));
 
 	if (wroteOrigin || wroteAngles) {
 		__try {
