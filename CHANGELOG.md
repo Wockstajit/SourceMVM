@@ -9,7 +9,7 @@ and every change is one `- ` bullet under a `### ` group. Releases older than 0.
 
 ### CS2 update
 
-- Updated the kill-feed (death message) and shadow signatures for the CS2 1.42.0.1 update, removing
+- Updated the kill-feed (death message) and shadow signatures (thanks @SpasaevDonut, #213) for the CS2 1.42.0.1 update, removing
   the signature error popups at launch.
 
 ### Rendering
