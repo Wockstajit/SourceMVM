@@ -51,20 +51,25 @@ type demoFrame struct {
 }
 
 type donorSchema struct {
-	signonFrames    []demoFrame
-	fileHeader      *msg.CDemoFileHeader
-	classIDByName   map[string]int32
-	baselineClasses map[string]int32
-	classIDBits     uint32
-	maxClasses      int32
-	serializers     map[serKey]*serSpec
-	latestSer       map[string]*serSpec
-	finalBaselines  []*msg.CDemoStringTablesItemsT
-	worldSpawnGroup *msg.CNETMsg_SpawnGroup_Load
-	eventDescs      map[string]*msg.CMsgSource1LegacyGameEventListDescriptorT
-	ctModelHash     uint64
-	tModelHash      uint64
-	startServerTick uint32
+	signonFrames     []demoFrame
+	fileHeader       *msg.CDemoFileHeader
+	classIDByName    map[string]int32
+	baselineClasses  map[string]int32
+	classIDBits      uint32
+	maxClasses       int32
+	serializers      map[serKey]*serSpec
+	latestSer        map[string]*serSpec
+	finalBaselines   []*msg.CDemoStringTablesItemsT
+	worldSpawnGroup  *msg.CNETMsg_SpawnGroup_Load
+	skyboxSpawnGroup *msg.CNETMsg_SpawnGroup_Load
+	recoveryWorld    bool
+	eventDescs       map[string]*msg.CMsgSource1LegacyGameEventListDescriptorT
+	stringTableCount int32
+	avatarTableID    int32
+	avatarTable      *msg.CSVCMsg_CreateStringTable
+	ctModelHash      uint64
+	tModelHash       uint64
+	startServerTick  uint32
 }
 
 func extractBaseType(varType string) string {
@@ -126,7 +131,9 @@ func loadDonorSchema(path string) (*donorSchema, error) {
 
 		cmd := int32(cmdRaw &^ 0x40)
 		comp := (cmdRaw & 0x40) != 0
-		needDecode := !pastSync || !gotFirstPacket || cmd == int32(msg.EDemoCommands_DEM_FullPacket)
+		packetNeeded := cmd == int32(msg.EDemoCommands_DEM_Packet) && (!gotFirstPacket || ds.worldSpawnGroup == nil)
+		spawnFooterNeeded := cmd == int32(msg.EDemoCommands_DEM_SpawnGroups) && (ds.worldSpawnGroup == nil || ds.skyboxSpawnGroup == nil)
+		needDecode := !pastSync || packetNeeded || spawnFooterNeeded || cmd == int32(msg.EDemoCommands_DEM_FullPacket)
 		if !needDecode {
 			continue
 		}
@@ -170,7 +177,16 @@ func loadDonorSchema(path string) (*donorSchema, error) {
 			case int32(msg.EDemoCommands_DEM_SignonPacket):
 				var dp msg.CDemoPacket
 				if err := proto.Unmarshal(payload, &dp); err == nil {
-					ds.scanNetMsgs(dp.GetData())
+					ds.scanNetMsgs(dp.GetData(), true)
+				}
+			case int32(msg.EDemoCommands_DEM_Recovery):
+				var recovery msg.CDemoRecovery
+				if err := proto.Unmarshal(payload, &recovery); err == nil {
+					hadWorld := ds.worldSpawnGroup != nil
+					ds.scanNetMsgs(recovery.GetSpawnGroupMessage(), false)
+					if !hadWorld && ds.worldSpawnGroup != nil {
+						ds.recoveryWorld = true
+					}
 				}
 			case int32(msg.EDemoCommands_DEM_SyncTick):
 				pastSync = true
@@ -178,22 +194,32 @@ func loadDonorSchema(path string) (*donorSchema, error) {
 			continue
 		}
 
-		if !gotFirstPacket && cmd == int32(msg.EDemoCommands_DEM_Packet) {
-			gotFirstPacket = true
+		if packetNeeded {
 			var dp msg.CDemoPacket
 			if err := proto.Unmarshal(payload, &dp); err == nil {
-				ds.scanNetMsgs(dp.GetData())
+				ds.scanNetMsgs(dp.GetData(), !gotFirstPacket)
 			}
+			gotFirstPacket = true
+			continue
+		}
+
+		if spawnFooterNeeded {
+			ds.scanSpawnGroupsFooter(payload)
 			continue
 		}
 
 		if cmd == int32(msg.EDemoCommands_DEM_FullPacket) {
 			var fp msg.CDemoFullPacket
-			if err := proto.Unmarshal(payload, &fp); err == nil && fp.StringTable != nil {
-				for _, t := range fp.StringTable.Tables {
-					if t.GetTableName() == "instancebaseline" && len(t.Items) >= len(ds.finalBaselines) {
-						ds.finalBaselines = t.Items
+			if err := proto.Unmarshal(payload, &fp); err == nil {
+				if fp.StringTable != nil {
+					for _, t := range fp.StringTable.Tables {
+						if t.GetTableName() == "instancebaseline" && len(t.Items) >= len(ds.finalBaselines) {
+							ds.finalBaselines = t.Items
+						}
 					}
+				}
+				if ds.worldSpawnGroup == nil && fp.Packet != nil {
+					ds.scanNetMsgs(fp.Packet.GetData(), false)
 				}
 			}
 		}
@@ -218,7 +244,7 @@ func loadDonorSchema(path string) (*donorSchema, error) {
 		}
 	}
 	if ds.worldSpawnGroup == nil {
-		return nil, fmt.Errorf("donor demo missing CNETMsg_SpawnGroup_Load")
+		return nil, fmt.Errorf("donor demo missing world CNETMsg_SpawnGroup_Load")
 	}
 	return ds, nil
 }
@@ -328,7 +354,33 @@ func (ds *donorSchema) resolveAllTopLevel(className string, fieldName string) []
 	return out
 }
 
-func (ds *donorSchema) scanNetMsgs(pktData []byte) {
+func (ds *donorSchema) scanSpawnGroupsFooter(payload []byte) {
+	// The footer contains one field 3 per saved net packet. CDemoPacket's
+	// singular Data field would discard every packet except the last.
+	for len(payload) > 0 && (ds.worldSpawnGroup == nil || ds.skyboxSpawnGroup == nil) {
+		number, kind, n := protowire.ConsumeTag(payload)
+		if n < 0 {
+			return
+		}
+		payload = payload[n:]
+		if number == 3 && kind == protowire.BytesType {
+			packet, size := protowire.ConsumeBytes(payload)
+			if size < 0 {
+				return
+			}
+			ds.scanNetMsgs(packet, false)
+			payload = payload[size:]
+			continue
+		}
+		size := protowire.ConsumeFieldValue(number, kind, payload)
+		if size < 0 {
+			return
+		}
+		payload = payload[size:]
+	}
+}
+
+func (ds *donorSchema) scanNetMsgs(pktData []byte, collectSignon bool) {
 	bitPos := 0
 	totalBits := len(pktData) * 8
 	readBits := func(n int) uint32 {
@@ -373,11 +425,27 @@ func (ds *donorSchema) scanNetMsgs(pktData []byte) {
 		if bitPos+sz*8 > totalBits {
 			break
 		}
+		if !collectSignon && t != 8 {
+			bitPos += sz * 8
+			continue
+		}
 		mb := make([]byte, sz)
 		for j := 0; j < sz; j++ {
 			mb[j] = byte(readBits(8))
 		}
 		switch t {
+		case 44: // CSVCMsg_CreateStringTable
+			var table msg.CSVCMsg_CreateStringTable
+			if proto.Unmarshal(mb, &table) == nil {
+				if table.GetName() == "ServerAvatarOverrides" {
+					ds.avatarTableID = ds.stringTableCount
+					ds.avatarTable = &table
+				}
+				ds.stringTableCount++
+			}
+		case 51: // CSVCMsg_ClearAllStringTables
+			ds.stringTableCount = 0
+			ds.avatarTable = nil
 		case 40: // CSVCMsg_ServerInfo
 			var si msg.CSVCMsg_ServerInfo
 			if proto.Unmarshal(mb, &si) == nil {
@@ -393,8 +461,11 @@ func (ds *donorSchema) scanNetMsgs(pktData []byte) {
 		case 8: // CNETMsg_SpawnGroup_Load
 			var sg msg.CNETMsg_SpawnGroup_Load
 			if proto.Unmarshal(mb, &sg) == nil {
-				if ds.worldSpawnGroup == nil && sg.GetSpawngrouphandle() == 1 && sg.GetSpawngroupownerhandle() == 0 {
+				if ds.worldSpawnGroup == nil && sg.GetSpawngrouphandle() == 1 && sg.GetSpawngroupownerhandle() == 0 && sg.GetSpawngroupparenthandle() == 0 && sg.GetWorldname() != "" {
 					ds.worldSpawnGroup = &sg
+				}
+				if ds.skyboxSpawnGroup == nil && sg.GetSpawngroupparenthandle() == 1 && strings.HasPrefix(sg.GetWorldgroupname(), "skyboxWorldGroup") {
+					ds.skyboxSpawnGroup = &sg
 				}
 			}
 		case 4: // CNETMsg_Tick

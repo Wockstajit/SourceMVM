@@ -20,10 +20,10 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// The first line is "<original's size:mtime>|altenv-copy 1": DemoProjectPath.cpp maps a playing copy
+// The first line is "<original's size:mtime>|altenv-copy <version>": DemoProjectPath.cpp maps a playing copy
 // back to its demo only when its marker starts with the original's stamp and a '|', the same
 // convention the repaired and keyframed copies' markers follow.
-constexpr const char* kMarkerVersion = "altenv-copy 1";
+constexpr const char* kMarkerVersion = "altenv-copy 2";
 const ProjectGenerated kSlots[2] = { ProjectGenerated::Environment, ProjectGenerated::EnvironmentB };
 
 std::string FileStamp(const std::wstring& p) {

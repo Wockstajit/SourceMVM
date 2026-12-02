@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/golang/snappy"
@@ -17,6 +20,8 @@ import (
 	dem3 "github.com/markus-wa/demoinfocs-golang/v3/pkg/demoinfocs"
 	common3 "github.com/markus-wa/demoinfocs-golang/v3/pkg/demoinfocs/common"
 	events3 "github.com/markus-wa/demoinfocs-golang/v3/pkg/demoinfocs/events"
+	msg3 "github.com/markus-wa/demoinfocs-golang/v3/pkg/demoinfocs/msg"
+	st3 "github.com/markus-wa/demoinfocs-golang/v3/pkg/demoinfocs/sendtables"
 
 	dem5 "github.com/markus-wa/demoinfocs-golang/v5/pkg/demoinfocs"
 	events5 "github.com/markus-wa/demoinfocs-golang/v5/pkg/demoinfocs/events"
@@ -118,14 +123,15 @@ func writeEntityFields(w *bitWriter, updates []fieldUpdate) error {
 }
 
 type entityOp struct {
-	index   int32
-	cmd     uint32 // 0=update, 2=create, 3=delete
-	classID int32
-	serial  int32
-	updates []fieldUpdate
+	index      int32
+	cmd        uint32 // 0=update, 2=create, 3=delete
+	classID    int32
+	serial     int32
+	spawnGroup uint32
+	updates    []fieldUpdate
 }
 
-func buildPacketEntities(ds *donorSchema, ops []entityOp, maxEntries int32, isDelta bool, deltaFrom int32, serverTick int32) (*msg.CSVCMsg_PacketEntities, error) {
+func buildPacketEntities(ds *donorSchema, ops []entityOp, maxEntries int32, isDelta bool, deltaFrom int32, serverTick int32, spawnGroupSequence uint32) (*msg.CSVCMsg_PacketEntities, error) {
 	sort.Slice(ops, func(i, j int) bool { return ops[i].index < ops[j].index })
 	var w bitWriter
 	var serEnts []byte
@@ -139,7 +145,7 @@ func buildPacketEntities(ds *donorSchema, ops []entityOp, maxEntries int32, isDe
 		case 2: // Create
 			w.writeBits(uint64(op.classID), ds.classIDBits)
 			w.writeBits(uint64(op.serial), 17)
-			w.writeVarUint32(0)
+			w.writeVarUint32(op.spawnGroup)
 			b0 := w.bitLen()
 			if err := writeEntityFields(&w, op.updates); err != nil {
 				return nil, fmt.Errorf("create ent %d: %w", op.index, err)
@@ -158,7 +164,6 @@ func buildPacketEntities(ds *donorSchema, ops []entityOp, maxEntries int32, isDe
 	baseline := int32(0)
 	updBase := false
 	sgHandle := uint32(1)
-	maxSgSeq := uint32(1)
 	lastCmd := uint32(0)
 	srvTickU32 := uint32(serverTick)
 	zeroI32 := int32(0)
@@ -171,7 +176,7 @@ func buildPacketEntities(ds *donorSchema, ops []entityOp, maxEntries int32, isDe
 		Baseline:                      &baseline,
 		EntityData:                    w.bytes(),
 		ActiveSpawngroupHandle:        &sgHandle,
-		MaxSpawngroupCreationsequence: &maxSgSeq,
+		MaxSpawngroupCreationsequence: &spawnGroupSequence,
 		LastCmdNumberExecuted:         &lastCmd,
 		ServerTick:                    &srvTickU32,
 		SerializedEntities:            serEnts,
@@ -179,8 +184,8 @@ func buildPacketEntities(ds *donorSchema, ops []entityOp, maxEntries int32, isDe
 			HeaderCount: &zeroI32,
 			Data:        []byte{},
 		},
-		CqStarvedCommandTicks:         &zeroU32,
-		CqDiscardedCommandTicks:       &zeroU32,
+		CqStarvedCommandTicks:   &zeroU32,
+		CqDiscardedCommandTicks: &zeroU32,
 	}
 	if isDelta {
 		pe.DeltaFrom = &deltaFrom
@@ -191,43 +196,46 @@ func buildPacketEntities(ds *donorSchema, ops []entityOp, maxEntries int32, isDe
 // ---- Captured CS:GO match data ----
 
 type playerMeta struct {
-	slot    int // 0..9
-	steamID uint64
-	name    string
-	team    int // 2=T, 3=CT
+	slot      int // 0..9
+	steamID   uint64
+	name      string
+	team      int // 2=T, 3=CT
+	avatarRGB []byte
 }
 
 type playerSnap struct {
-	valid       bool
-	alive       bool
-	team        int
-	x, y, z     float64
-	pitch, yaw  float32
-	vx, vy, vz  float32
-	health      int
-	armor       int
-	helmet      bool
-	defuser     bool
-	duckAmount  float32
-	scoped      bool
-	walking     bool
-	airborne    bool
-	flags       uint32
-	weaponClass string
-	weaponDef   int
-	weaponClip  int
-	kills       int
-	deaths      int
-	assists     int
-	score       int
-	mvps        int
+	valid        bool
+	alive        bool
+	team         int
+	x, y, z      float64
+	pitch, yaw   float32
+	vx, vy, vz   float32
+	health       int
+	armor        int
+	helmet       bool
+	defuser      bool
+	duckAmount   float32
+	scoped       bool
+	walking      bool
+	airborne     bool
+	flags        uint32
+	weaponClass  string
+	weaponDef    int
+	weaponClip   int
+	weaponIndex  int32
+	weaponSerial int32
+	kills        int
+	deaths       int
+	assists      int
+	score        int
+	mvps         int
 }
 
 type projSnap struct {
-	id          int
-	className   string
-	x, y, z     float64
-	vx, vy, vz  float32
+	id         int
+	className  string
+	x, y, z    float64
+	vx, vy, vz float32
 }
 
 type capturedEvent struct {
@@ -243,6 +251,14 @@ type fireBulletEvent struct {
 	weaponID uint32
 }
 
+type deathSnap struct {
+	origin   [3]float32
+	force    [3]float32
+	velocity [3]float32
+	weapon   string
+	headshot bool
+}
+
 type tickFrame struct {
 	srcTick     int
 	roundNum    int
@@ -254,6 +270,7 @@ type tickFrame struct {
 	projectiles []projSnap
 	events      []capturedEvent
 	bullets     []fireBulletEvent
+	deaths      map[int]deathSnap
 }
 
 func murmurHash2(s string, seed uint32) uint32 {
@@ -293,6 +310,39 @@ func weaponSubclassID(defIdx int) uint32 {
 		defIdx = 42 // CT knife fallback
 	}
 	return murmurHash2(fmt.Sprintf("%d", defIdx), 0x31415926)
+}
+
+func knifeModel(definition int) string {
+	var name string
+	switch definition {
+	case 42:
+		name = "default_ct"
+	case 59:
+		name = "default_t"
+	case 500:
+		name = "bayonet"
+	case 505:
+		name = "flip"
+	case 506:
+		name = "gut"
+	case 507:
+		name = "karambit"
+	case 508:
+		name = "m9"
+	case 509:
+		name = "tactical"
+	case 512:
+		name = "falchion"
+	case 514:
+		name = "bowie"
+	case 515:
+		name = "butterfly"
+	case 516:
+		name = "push"
+	default:
+		return ""
+	}
+	return "weapons/models/knife/knife_" + name + "/weapon_knife_" + name + ".vmdl"
 }
 
 func csgoEquipToCs2Class(t common3.EquipmentType, available map[string]int32) (string, int) {
@@ -441,8 +491,19 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 	}
 	defer f.Close()
 
-	p := dem3.NewParser(f)
+	config := dem3.DefaultParserConfig
+	config.AdditionalNetMessageCreators = map[int]dem3.NetMessageCreator{
+		int(msg3.NET_Messages_net_PlayerAvatarData): func() proto.Message { return &msg3.CNETMsg_PlayerAvatarData{} },
+	}
+	p := dem3.NewParserWithConfig(f, config)
 	defer p.Close()
+	avatars := make(map[uint32][]byte)
+	p.RegisterNetMessageHandler(func(avatar *msg3.CNETMsg_PlayerAvatarData) {
+		rgb := avatar.GetRgb()
+		if avatar.GetAccountid() != 0 && len(rgb) == legacyAvatarSize*legacyAvatarSize*3 {
+			avatars[avatar.GetAccountid()] = rgb
+		}
+	})
 
 	hdr, err := p.ParseHeader()
 	if err != nil {
@@ -504,6 +565,13 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 
 	var pendingEvents []capturedEvent
 	var pendingBullets []fireBulletEvent
+	var pendingDeaths map[int]deathSnap
+	storeDeath := func(slot int, death deathSnap) {
+		if pendingDeaths == nil {
+			pendingDeaths = make(map[int]deathSnap)
+		}
+		pendingDeaths[slot] = death
+	}
 	bombPlanted := false
 	inFreeze := false
 
@@ -629,6 +697,21 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			wn = csgoEquipEventName(e.Weapon.Type)
 		}
 		noscope := e.NoScope
+		death, hasRagdoll := pendingDeaths[vs]
+		if !hasRagdoll {
+			pos := e.Victim.Position()
+			death.origin = [3]float32{float32(pos.X), float32(pos.Y), float32(pos.Z)}
+			velocity := e.Victim.Velocity()
+			death.velocity = [3]float32{float32(velocity.X), float32(velocity.Y), float32(velocity.Z)}
+			if e.Victim.Entity != nil {
+				if force, ok := e.Victim.Entity.PropertyValue("m_vecForce"); ok {
+					death.force = [3]float32{float32(force.VectorVal.X), float32(force.VectorVal.Y), float32(force.VectorVal.Z)}
+				}
+			}
+		}
+		death.weapon = wn
+		death.headshot = e.IsHeadshot
+		storeDeath(vs, death)
 		inair := false
 		if e.Killer != nil {
 			inair = e.Killer.IsAirborne()
@@ -650,6 +733,36 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				"attackerblind": e.AttackerBlind,
 				"attackerinair": inair,
 			},
+		})
+	})
+	p.RegisterEventHandler(func(events3.DataTablesParsed) {
+		class := p.ServerClasses().FindByName("CCSRagdoll")
+		if class == nil {
+			return
+		}
+		class.OnEntityCreated(func(entity st3.Entity) {
+			entity.OnCreateFinished(func() {
+				if !inWindow() {
+					return
+				}
+				player, hasPlayer := entity.PropertyValue("m_hPlayer")
+				origin, hasOrigin := entity.PropertyValue("m_vecRagdollOrigin")
+				force, hasForce := entity.PropertyValue("m_vecForce")
+				if !hasPlayer || !hasOrigin || !hasForce {
+					return
+				}
+				slot := getSlot(p.GameState().Participants().FindByHandle(player.IntVal))
+				if slot < 0 {
+					return
+				}
+				death := pendingDeaths[slot]
+				death.origin = [3]float32{float32(origin.VectorVal.X), float32(origin.VectorVal.Y), float32(origin.VectorVal.Z)}
+				death.force = [3]float32{float32(force.VectorVal.X), float32(force.VectorVal.Y), float32(force.VectorVal.Z)}
+				if velocity, ok := entity.PropertyValue("m_vecRagdollVelocity"); ok {
+					death.velocity = [3]float32{float32(velocity.VectorVal.X), float32(velocity.VectorVal.Y), float32(velocity.VectorVal.Z)}
+				}
+				storeDeath(slot, death)
+			})
 		})
 	})
 	p.RegisterEventHandler(func(e events3.SmokeStart) {
@@ -697,7 +810,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			return
 		}
 		frameCounter++
-		if stride > 1 && (frameCounter%stride) != 1 && len(pendingEvents) == 0 && len(pendingBullets) == 0 {
+		if stride > 1 && (frameCounter%stride) != 1 && len(pendingEvents) == 0 && len(pendingBullets) == 0 && len(pendingDeaths) == 0 {
 			return
 		}
 		tf := tickFrame{
@@ -709,9 +822,11 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			bombPlanted: bombPlanted,
 			events:      pendingEvents,
 			bullets:     pendingBullets,
+			deaths:      pendingDeaths,
 		}
 		pendingEvents = nil
 		pendingBullets = nil
+		pendingDeaths = nil
 
 		for _, pl := range gs.Participants().Playing() {
 			s := getSlot(pl)
@@ -733,8 +848,25 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				flags |= 2 // FL_DUCKING
 			}
 			wcls, wdef, wclip := "CKnife", 42, 0
+			var weaponIndex, weaponSerial int32
 			if aw := pl.ActiveWeapon(); aw != nil {
 				wcls, wdef = csgoEquipToCs2Class(aw.Type, ds.baselineClasses)
+				if aw.Type == common3.EqKnife && pl.Team == common3.TeamTerrorists {
+					wdef = 59
+				}
+				if aw.Entity != nil {
+					// Keep slots 1..400 reserved for players, map entities and projectiles.
+					weaponIndex = 401 + int32(aw.Entity.ID())
+					weaponSerial = 1 + int32(aw.Entity.SerialNum())
+					definition, found := aw.Entity.PropertyValue("m_AttributeManager.m_Item.m_iItemDefinitionIndex")
+					if !found {
+						definition, found = aw.Entity.PropertyValue("m_iItemDefinitionIndex")
+					}
+					if found && ((wcls == "CKnife" && knifeModel(definition.IntVal) != "") ||
+						(wcls == "CWeaponHKP2000" && (definition.IntVal == 32 || definition.IntVal == 61))) {
+						wdef = definition.IntVal
+					}
+				}
 				wclip = aw.AmmoInMagazine()
 				if wclip < 0 {
 					wclip = 0
@@ -747,34 +879,36 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				duck = 0.5
 			}
 			tf.players[s] = playerSnap{
-				valid:       true,
-				alive:       pl.IsAlive(),
-				team:        int(pl.Team),
-				x:           pos.X,
-				y:           pos.Y,
-				z:           pos.Z,
-				pitch:       pitch,
-				yaw:         yaw,
-				vx:          float32(vel.X),
-				vy:          float32(vel.Y),
-				vz:          float32(vel.Z),
-				health:      pl.Health(),
-				armor:       pl.Armor(),
-				helmet:      pl.HasHelmet(),
-				defuser:     pl.HasDefuseKit(),
-				duckAmount:  duck,
-				scoped:      pl.IsScoped(),
-				walking:     pl.IsWalking(),
-				airborne:    pl.IsAirborne(),
-				flags:       flags,
-				weaponClass: wcls,
-				weaponDef:   wdef,
-				weaponClip:  wclip,
-				kills:       pl.Kills(),
-				deaths:      pl.Deaths(),
-				assists:     pl.Assists(),
-				score:       pl.Score(),
-				mvps:        pl.MVPs(),
+				valid:        true,
+				alive:        pl.IsAlive(),
+				team:         int(pl.Team),
+				x:            pos.X,
+				y:            pos.Y,
+				z:            pos.Z,
+				pitch:        pitch,
+				yaw:          yaw,
+				vx:           float32(vel.X),
+				vy:           float32(vel.Y),
+				vz:           float32(vel.Z),
+				health:       pl.Health(),
+				armor:        pl.Armor(),
+				helmet:       pl.HasHelmet(),
+				defuser:      pl.HasDefuseKit(),
+				duckAmount:   duck,
+				scoped:       pl.IsScoped(),
+				walking:      pl.IsWalking(),
+				airborne:     pl.IsAirborne(),
+				flags:        flags,
+				weaponClass:  wcls,
+				weaponDef:    wdef,
+				weaponClip:   wclip,
+				weaponIndex:  weaponIndex,
+				weaponSerial: weaponSerial,
+				kills:        pl.Kills(),
+				deaths:       pl.Deaths(),
+				assists:      pl.Assists(),
+				score:        pl.Score(),
+				mvps:         pl.MVPs(),
 			}
 		}
 
@@ -822,10 +956,100 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 		}
 		fmt.Printf("ParseToEnd note (captured %d frames): %v\n", len(frames), err)
 	}
+	for i := range metas {
+		metas[i].avatarRGB = avatars[uint32(metas[i].steamID)]
+	}
 	return metas, frames, nil
 }
 
-func rewriteNetMsgs(pktData []byte, targetMap, addonID string) []byte {
+func buildUserInfo(metas []playerMeta) []*msg.CDemoStringTablesItemsT {
+	items := make([]*msg.CDemoStringTablesItemsT, 0, len(metas)+1)
+	for _, player := range metas {
+		raw, _ := proto.Marshal(&msg.CMsgPlayerInfo{
+			Name:       proto.String(player.name),
+			Xuid:       proto.Uint64(player.steamID),
+			Userid:     proto.Int32(int32(player.slot)),
+			Steamid:    proto.Uint64(player.steamID),
+			Fakeplayer: proto.Bool(false),
+			Ishltv:     proto.Bool(false),
+		})
+		items = append(items, &msg.CDemoStringTablesItemsT{
+			Str:  proto.String(strconv.Itoa(player.slot)),
+			Data: raw,
+		})
+	}
+	// Slot 10 matches the local spectator in ServerInfo and PacketEntities.
+	raw, _ := proto.Marshal(&msg.CMsgPlayerInfo{
+		Name:       proto.String("SourceTV"),
+		Xuid:       proto.Uint64(0),
+		Userid:     proto.Int32(10),
+		Steamid:    proto.Uint64(0),
+		Fakeplayer: proto.Bool(false),
+		Ishltv:     proto.Bool(true),
+	})
+	return append(items, &msg.CDemoStringTablesItemsT{Str: proto.String("10"), Data: raw})
+}
+
+func writeStringTable(table *msg.CSVCMsg_CreateStringTable, items []*msg.CDemoStringTablesItemsT) {
+	var data bitWriter
+	previous := -1
+	for index, item := range items {
+		if table.GetName() == "userinfo" {
+			index, _ = strconv.Atoi(item.GetStr())
+		}
+		data.writeBool(index == previous+1)
+		if index != previous+1 {
+			data.writeVarUint32(uint32(index - 1))
+		}
+		data.writeBool(true)  // key follows
+		data.writeBool(false) // full key, without history
+		data.writeString(item.GetStr())
+		previous = index
+		data.writeBool(len(item.Data) != 0)
+		if len(item.Data) == 0 {
+			continue
+		}
+		if table.GetFlags()&1 != 0 {
+			data.writeBool(false) // value is uncompressed
+		}
+		if table.GetUsingVarintBitcounts() {
+			data.writeUBitVar(uint32(len(item.Data)))
+		} else {
+			data.writeBits(uint64(len(item.Data)), 17)
+		}
+		data.writeBytes(item.Data)
+	}
+	table.NumEntries = proto.Int32(int32(len(items)))
+	table.UserDataFixedSize = proto.Bool(false)
+	table.DataCompressed = proto.Bool(false)
+	table.StringData = data.bytes()
+}
+
+const reliableAvatars = "sv_reliableavatardata"
+
+func enableReliableAvatars(packet *netPacketBuilder) {
+	_ = packet.addMsg(6, &msg.CNETMsg_SetConVar{Convars: &msg.CMsg_CVars{
+		Cvars: []*msg.CMsg_CVars_CVar{{Name: proto.String(reliableAvatars), Value: proto.String("true")}},
+	}})
+}
+
+func rewriteSessionMap(data []byte, sourceMap, targetMap string) []byte {
+	if len(data) < 8 || string(data[:4]) != "VBKV" || sourceMap == "" || sourceMap == targetMap ||
+		binary.LittleEndian.Uint32(data[4:8]) != crc32.ChecksumIEEE(data[8:]) {
+		return data
+	}
+	// Binary KeyValues type 1, a NUL-terminated key, and its NUL-terminated map name.
+	payload := data[8:]
+	for _, key := range []string{"levelname", "map"} {
+		prefix := "\x01" + key + "\x00"
+		payload = bytes.ReplaceAll(payload, []byte(prefix+sourceMap+"\x00"), []byte(prefix+targetMap+"\x00"))
+	}
+	rewritten := append(bytes.Clone(data[:8]), payload...)
+	binary.LittleEndian.PutUint32(rewritten[4:8], crc32.ChecksumIEEE(payload))
+	return rewritten
+}
+
+func rewriteNetMsgs(pktData []byte, targetMap, addonID string, hasAvatars bool) []byte {
 	bitPos := 0
 	totalBits := len(pktData) * 8
 	readBits := func(n int) uint32 {
@@ -876,25 +1100,56 @@ func rewriteNetMsgs(pktData []byte, targetMap, addonID string) []byte {
 			mb[j] = byte(readBits(8))
 		}
 		switch t {
+		case 6: // CNETMsg_SetConVar
+			if hasAvatars {
+				var cvars msg.CNETMsg_SetConVar
+				if proto.Unmarshal(mb, &cvars) == nil {
+					for _, variable := range cvars.GetConvars().GetCvars() {
+						if variable.GetName() == reliableAvatars {
+							variable.Value = proto.String("true")
+							mb, _ = proto.Marshal(&cvars)
+							break
+						}
+					}
+				}
+			}
+		case 7: // CNETMsg_SignonState
+			var signon msg.CNETMsg_SignonState
+			if proto.Unmarshal(mb, &signon) == nil && signon.GetMapName() != "" {
+				signon.MapName = proto.String(targetMap)
+				signon.Addons = proto.String(addonID)
+				mb, _ = proto.Marshal(&signon)
+			}
 		case 40: // CSVCMsg_ServerInfo
 			var si msg.CSVCMsg_ServerInfo
 			if proto.Unmarshal(mb, &si) == nil {
+				sourceMap := si.GetMapName()
 				si.MapName = proto.String(targetMap)
 				si.AddonName = proto.String(addonID)
 				si.PlayerSlot = proto.Int32(10) // Ent 11 (slot 10) is our local SourceTV spectator controller
 				if si.GameSessionConfig != nil {
+					si.GameSessionConfig.Data = rewriteSessionMap(si.GameSessionConfig.GetData(), sourceMap, targetMap)
 					si.GameSessionConfig.S1Mapname = proto.String(targetMap)
 				}
 				mb, _ = proto.Marshal(&si)
 			}
 		case 44: // CSVCMsg_CreateStringTable
 			var cst msg.CSVCMsg_CreateStringTable
-			if proto.Unmarshal(mb, &cst) == nil && cst.GetName() == "userinfo" {
-				// Clear donor players from signon CreateStringTable; DEM_StringTables populates our 10 CS:GO players.
-				cst.NumEntries = proto.Int32(0)
-				cst.StringData = nil
-				cst.DataCompressed = proto.Bool(false)
-				mb, _ = proto.Marshal(&cst)
+			if proto.Unmarshal(mb, &cst) == nil {
+				switch cst.GetName() {
+				case "userinfo":
+					// Demo string-table snapshots supply the replacement player records.
+					cst.NumEntries = proto.Int32(0)
+					cst.StringData = nil
+					cst.DataCompressed = proto.Bool(false)
+					mb, _ = proto.Marshal(&cst)
+				case "ServerAvatarOverrides":
+					if hasAvatars {
+						enableReliableAvatars(&out)
+					}
+					writeStringTable(&cst, nil)
+					mb, _ = proto.Marshal(&cst)
+				}
 			}
 		case 51: // CSVCMsg_ClearAllStringTables
 			var cst msg.CSVCMsg_ClearAllStringTables
@@ -1000,6 +1255,7 @@ func main() {
 	probeOut := flag.String("probe-paths", "", "Fast probe mode: write CS:GO walk paths & metadata JSON and exit")
 	targetMap := flag.String("map", "de_cache_d", "Target CS2 map name")
 	addonID := flag.String("addon", "", "Optional CS2 Workshop addon ID")
+	skyConfig := flag.String("map-sky", "", "JSON metadata for the target map's authored sky")
 	offX := flag.Float64("ox", 0, "Alignment X offset")
 	offY := flag.Float64("oy", 0, "Alignment Y offset")
 	offZ := flag.Float64("oz", 0, "Alignment Z offset")
@@ -1052,6 +1308,19 @@ func main() {
 	if err != nil {
 		fail(fmt.Sprintf("donor schema: %v", err))
 	}
+	var sky mapSky
+	if *skyConfig != "" {
+		if err := json.Unmarshal([]byte(*skyConfig), &sky); err != nil {
+			fail(fmt.Sprintf("target sky: %v", err))
+		}
+	}
+	if sky.World != "" && ds.skyboxSpawnGroup == nil {
+		fail("donor demo is missing a recorded 3D skybox spawn group")
+	}
+	skyEntities, err := sky.entityOps(ds, ds.skyboxSpawnGroup.GetWorldgroupid())
+	if err != nil {
+		fail(fmt.Sprintf("target sky entities: %v", err))
+	}
 	if !*jsonOut {
 		fmt.Printf("   Donor loaded: %d classes (classBits=%d), %d final baselines, %d game events, startTick=%d\n",
 			len(ds.classIDByName), ds.classIDBits, len(ds.finalBaselines), len(ds.eventDescs), ds.startServerTick)
@@ -1084,6 +1353,7 @@ func main() {
 	// Controller fields
 	ctrlName := mustRes("CCSPlayerController", "m_iszPlayerName")
 	ctrlSteam := mustRes("CCSPlayerController", "m_steamID")
+	ctrlFlags := mustRes("CCSPlayerController", "m_fFlags")
 	ctrlTeam := mustRes("CCSPlayerController", "m_iTeamNum")
 	ctrlPendingTeam := optRes("CCSPlayerController", "m_iPendingTeamNum")
 	ctrlConn := mustRes("CCSPlayerController", "m_iConnected")
@@ -1114,6 +1384,7 @@ func main() {
 	pawnGraphAG2 := optRes("CCSPlayerPawn", "CBodyComponent.m_hGraphDefinitionAG2")
 	pawnPrimaryGraph := optRes("CCSPlayerPawn", "CBodyComponent.m_primaryGraphId")
 	pawnAnimAlgo := optRes("CCSPlayerPawn", "CBodyComponent.m_nAnimationAlgorithm")
+	pawnMoveType := optRes("CCSPlayerPawn", "m_MoveType")
 	pawnClrRender := optRes("CCSPlayerPawn", "m_clrRender")
 	pawnEffects := optRes("CCSPlayerPawn", "m_fEffects")
 	pawnRenderMode := optRes("CCSPlayerPawn", "m_nRenderMode")
@@ -1132,7 +1403,20 @@ func main() {
 	pawnDuck := optRes("CCSPlayerPawn", "m_pMovementServices.m_flDuckAmount")
 	pawnDucked := optRes("CCSPlayerPawn", "m_pMovementServices.m_bDucked")
 	pawnActiveWep := mustRes("CCSPlayerPawn", "m_pWeaponServices.m_hActiveWeapon")
+	pawnLastWep := optRes("CCSPlayerPawn", "m_pWeaponServices.m_hLastWeapon")
 	pawnCamFOV := optRes("CCSPlayerPawn", "m_pCameraServices.m_iFOVStart")
+	pawnDeathTime := optRes("CCSPlayerPawn", "m_flDeathTime")
+	pawnClientRagdoll := optRes("CCSPlayerPawn", "m_bClientSideRagdoll")
+	pawnRagdollClientSide := optRes("CCSPlayerPawn", "m_bRagdollClientSide")
+	pawnRagdollEnabled := optRes("CCSPlayerPawn", "m_bRagdollEnabled")
+	pawnForce := optRes("CCSPlayerPawn", "m_vecForce")
+	pawnForceBone := optRes("CCSPlayerPawn", "m_nForceBone")
+	pawnRagdollOrigin := optRes("CCSPlayerPawn", "m_vRagdollServerOrigin")
+	pawnRagdollDamageForce := optRes("CCSPlayerPawn", "m_vRagdollDamageForce")
+	pawnRagdollDamageBone := optRes("CCSPlayerPawn", "m_nRagdollDamageBone")
+	pawnRagdollWeapon := optRes("CCSPlayerPawn", "m_szRagdollDamageWeaponName")
+	pawnRagdollHeadshot := optRes("CCSPlayerPawn", "m_bRagdollDamageHeadshot")
+	pawnDeathEyeAngles := optRes("CCSPlayerPawn", "m_qDeathEyeAngles")
 	// Velocity is the first m_vecX/Y/Z on CCSPlayerPawn (low=-16384..16384);
 	// the second m_vecX/Y/Z (low=-64..64) is m_vecViewOffset (eye height: 64 standing, 46 crouched).
 	pawnVelX := optRes("CCSPlayerPawn", "m_vecX")
@@ -1174,79 +1458,29 @@ func main() {
 	out.Write([]byte("PBDEMS2\x00"))
 	out.Write(make([]byte, 8)) // fileInfoOffset (4) + spawngroupsOffset (4)
 
-	// Emit signon frames from donor (with map/addon/baselines/userinfo updated!)
-	var builtStringTables *msg.CDemoStringTables
-	for _, sf := range ds.signonFrames {
-		payload := sf.payload
-		switch sf.cmd {
-		case int32(msg.EDemoCommands_DEM_FileHeader):
-			var fh msg.CDemoFileHeader
-			_ = proto.Unmarshal(payload, &fh)
-			fh.MapName = proto.String(*targetMap)
-			fh.Addons = proto.String(*addonID)
-			fh.ServerName = proto.String("SOURCE:MVM CS:GO Port")
-			fh.ClientName = proto.String("SourceTV Demo")
-			payload, _ = proto.Marshal(&fh)
-		case int32(msg.EDemoCommands_DEM_SignonPacket):
-			var dp msg.CDemoPacket
-			if proto.Unmarshal(payload, &dp) == nil {
-				dp.Data = rewriteNetMsgs(dp.GetData(), *targetMap, *addonID)
-				payload, _ = proto.Marshal(&dp)
-			}
-		case int32(msg.EDemoCommands_DEM_StringTables):
-			var st msg.CDemoStringTables
-			if proto.Unmarshal(payload, &st) == nil {
-				for _, t := range st.Tables {
-					if t.GetTableName() == "instancebaseline" && len(ds.finalBaselines) > 0 {
-						t.Items = ds.finalBaselines
-					}
-					if t.GetTableName() == "userinfo" {
-						// Replace donor userinfo cleanly with our 10 CS:GO players
-						newItems := make([]*msg.CDemoStringTablesItemsT, 0, len(metas))
-						for _, m := range metas {
-							pi := &msg.CMsgPlayerInfo{
-								Name:       proto.String(m.name),
-								Xuid:       proto.Uint64(m.steamID),
-								Userid:     proto.Int32(int32(m.slot)),
-								Steamid:    proto.Uint64(m.steamID),
-								Fakeplayer: proto.Bool(false),
-								Ishltv:     proto.Bool(false),
-							}
-							raw, _ := proto.Marshal(pi)
-							newItems = append(newItems, &msg.CDemoStringTablesItemsT{
-								Str:  proto.String(fmt.Sprintf("%d", m.slot)),
-								Data: raw,
-							})
-						}
-						// Add slot 10 = local SourceTV spectator (matches CSVCMsg_ServerInfo.player_slot = 10)
-						hltvPI := &msg.CMsgPlayerInfo{
-							Name:       proto.String("SourceTV"),
-							Xuid:       proto.Uint64(0),
-							Userid:     proto.Int32(10),
-							Steamid:    proto.Uint64(0),
-							Fakeplayer: proto.Bool(false),
-							Ishltv:     proto.Bool(true),
-						}
-						hltvRaw, _ := proto.Marshal(hltvPI)
-						newItems = append(newItems, &msg.CDemoStringTablesItemsT{
-							Str:  proto.String("10"),
-							Data: hltvRaw,
-						})
-						t.Items = newItems
-					}
-				}
-				builtStringTables = &st
-				payload, _ = proto.Marshal(&st)
-			}
-		}
-		compress := sf.cmd != int32(msg.EDemoCommands_DEM_FileHeader) && sf.cmd != int32(msg.EDemoCommands_DEM_SyncTick)
-		appendDemoFrame(&out, sf.cmd, sf.tick, payload, compress)
-	}
-
-	// Prepare world SpawnGroup_Load (inverse alignment offset matching AltEnvironmentMath.h WorldOffsetFor)
+	// Prepare the target world load (inverse Auto Align offset).
 	sg := proto.Clone(ds.worldSpawnGroup).(*msg.CNETMsg_SpawnGroup_Load)
 	sg.Worldname = proto.String(*targetMap)
-	sg.Spawngroupmanifest = nil
+	var resources []string
+	if sky.Surface != nil {
+		resources = append(resources, sky.Surface.Material)
+	}
+	seenModels := make(map[int]bool)
+	for _, frame := range frames {
+		for _, player := range frame.players {
+			if player.weaponClass != "CKnife" || seenModels[player.weaponDef] {
+				continue
+			}
+			seenModels[player.weaponDef] = true
+			if model := knifeModel(player.weaponDef); model != "" {
+				resources = append(resources, model)
+			}
+		}
+	}
+	sg.Spawngroupmanifest, err = resourceManifest(resources)
+	if err != nil {
+		fail(err.Error())
+	}
 	sg.Creationsequence = proto.Uint32(1)
 	sg.Manifestincomplete = proto.Bool(false)
 	if *offX != 0 || *offY != 0 || *offZ != 0 || *offYaw != 0 {
@@ -1259,13 +1493,121 @@ func main() {
 		sg.WorldOffsetPos = &msg.CMsgVector{X: proto.Float32(float32(wx)), Y: proto.Float32(float32(wyPos)), Z: proto.Float32(float32(wz))}
 		sg.WorldOffsetAngle = &msg.CMsgQAngle{X: proto.Float32(0), Y: proto.Float32(float32(wy)), Z: proto.Float32(0)}
 	}
-
-	// Track per-slot weapon entities & projectiles across ticks
-	var curWepClass [10]string
-	var curWepSerial [10]int32
-	for i := 0; i < 10; i++ {
-		curWepSerial[i] = int32(200 + i)
+	worldGroups := []*msg.CNETMsg_SpawnGroup_Load{sg}
+	if sky.World != "" {
+		group := proto.Clone(ds.skyboxSpawnGroup).(*msg.CNETMsg_SpawnGroup_Load)
+		group.Worldname = proto.String(sky.World)
+		group.Spawngroupmanifest = nil
+		if sky.SkyboxSurface != nil {
+			group.Spawngroupmanifest, err = resourceManifest([]string{sky.SkyboxSurface.Material})
+			if err != nil {
+				fail(err.Error())
+			}
+		}
+		group.Spawngrouphandle = proto.Uint32(2)
+		group.Creationsequence = proto.Uint32(2)
+		group.WorldOffsetPos = sg.WorldOffsetPos
+		group.WorldOffsetAngle = sg.WorldOffsetAngle
+		worldGroups = append(worldGroups, group)
 	}
+	worldPackets := make([][]byte, 0, len(worldGroups))
+	var spawnFooter []byte
+	for _, group := range worldGroups {
+		var packet netPacketBuilder
+		if err := packet.addMsg(8, group); err != nil {
+			fail(fmt.Sprintf("encode spawn group: %v", err))
+		}
+		worldPackets = append(worldPackets, packet.bytes())
+		if ds.recoveryWorld {
+			spawnFooter = protowire.AppendTag(spawnFooter, 3, protowire.BytesType)
+			spawnFooter = protowire.AppendBytes(spawnFooter, packet.bytes())
+		}
+	}
+
+	// Emit signon frames from donor (with map/addon/baselines/userinfo updated!)
+	var builtStringTables *msg.CDemoStringTables
+	userInfo := buildUserInfo(metas)
+	avatars := buildAvatarTable(metas)
+	var avatarUpdate *msg.CSVCMsg_UpdateStringTable
+	if len(avatars) != 0 && ds.avatarTable != nil {
+		table := proto.Clone(ds.avatarTable).(*msg.CSVCMsg_CreateStringTable)
+		writeStringTable(table, avatars)
+		avatarUpdate = &msg.CSVCMsg_UpdateStringTable{
+			TableId:           proto.Int32(ds.avatarTableID),
+			NumChangedEntries: table.NumEntries,
+			StringData:        table.StringData,
+		}
+	}
+	wroteRecovery := false
+	for _, sf := range ds.signonFrames {
+		payload := sf.payload
+		switch sf.cmd {
+		case int32(msg.EDemoCommands_DEM_Recovery):
+			// Recovery records carry the donor map and its child groups.
+			// Recreate just the synthetic demo's root in the same startup format.
+			if ds.recoveryWorld && !wroteRecovery {
+				for i, group := range worldGroups {
+					load, _ := proto.Marshal(&msg.CDemoRecovery{SpawnGroupMessage: worldPackets[i]})
+					created, _ := proto.Marshal(&msg.CDemoRecovery{InitialSpawnGroup: &msg.CDemoRecovery_DemoInitialSpawnGroupEntry{
+						Spawngrouphandle: group.Spawngrouphandle,
+						WasCreated:       proto.Bool(true),
+					}})
+					appendDemoFrame(&out, sf.cmd, sf.tick, load, true)
+					appendDemoFrame(&out, sf.cmd, sf.tick, created, true)
+				}
+				wroteRecovery = true
+			}
+			continue
+		case int32(msg.EDemoCommands_DEM_FileHeader):
+			var fh msg.CDemoFileHeader
+			_ = proto.Unmarshal(payload, &fh)
+			fh.MapName = proto.String(*targetMap)
+			fh.Addons = proto.String(*addonID)
+			fh.ServerName = proto.String("SOURCE:MVM CS:GO Port")
+			fh.ClientName = proto.String("SourceTV Demo")
+			payload, _ = proto.Marshal(&fh)
+		case int32(msg.EDemoCommands_DEM_SignonPacket):
+			var dp msg.CDemoPacket
+			if proto.Unmarshal(payload, &dp) == nil {
+				dp.Data = rewriteNetMsgs(dp.GetData(), *targetMap, *addonID, len(avatars) != 0)
+				payload, _ = proto.Marshal(&dp)
+			}
+		case int32(msg.EDemoCommands_DEM_StringTables):
+			var st msg.CDemoStringTables
+			if proto.Unmarshal(payload, &st) == nil {
+				for _, t := range st.Tables {
+					if t.GetTableName() == "instancebaseline" && len(ds.finalBaselines) > 0 {
+						t.Items = ds.finalBaselines
+					}
+					switch t.GetTableName() {
+					case "userinfo":
+						t.Items = userInfo
+						t.ItemsClientside = nil
+					case "ServerAvatarOverrides":
+						t.Items = avatars
+						t.ItemsClientside = nil
+					}
+				}
+				builtStringTables = &st
+				payload, _ = proto.Marshal(&st)
+			}
+		}
+		compress := sf.cmd != int32(msg.EDemoCommands_DEM_FileHeader) && sf.cmd != int32(msg.EDemoCommands_DEM_SyncTick)
+		appendDemoFrame(&out, sf.cmd, sf.tick, payload, compress)
+	}
+
+	// Stage 3 remaps the 1.41.4.x player models and their mesh masks to the AG2 skeleton.
+	legacyPlayerAnimation := ds.fileHeader.GetPatchVersion() == 14140 || ds.fileHeader.GetPatchVersion() == 14141
+
+	// Track recorded weapon identities across deploys, holsters and pickups.
+	type weaponState struct {
+		class  string
+		serial int32
+		owner  uint32
+		clip   int
+	}
+	weapons := make(map[int32]weaponState)
+	var activeWeapons [10]uint32
 	var prevFrame tickFrame
 	activeProjs := map[int]struct {
 		entIdx int32
@@ -1281,20 +1623,81 @@ func main() {
 		}
 	}
 
-	makeWeaponUpdates := func(cls string, pawnHandle uint32, defIdx int, clip int) []fieldUpdate {
-		if defIdx <= 0 {
-			defIdx = 42
+	applyDeath := func(updates *[]fieldUpdate, player playerSnap, death deathSnap, tick uint32) {
+		cx, vx := worldToCellVec(float64(death.origin[0]))
+		cy, vy := worldToCellVec(float64(death.origin[1]))
+		cz, vz := worldToCellVec(float64(death.origin[2]))
+		addField(updates, pawnCellX, cx)
+		addField(updates, pawnCellY, cy)
+		addField(updates, pawnCellZ, cz)
+		addField(updates, pawnVecX, vx)
+		addField(updates, pawnVecY, vy)
+		addField(updates, pawnVecZ, vz)
+		addField(updates, pawnVelX, death.velocity[0])
+		addField(updates, pawnVelY, death.velocity[1])
+		addField(updates, pawnVelZ, death.velocity[2])
+		addField(updates, pawnLife, uint32(1)) // LIFE_DYING signals the native client ragdoll.
+		addField(updates, pawnMoveType, uint32(0))
+		addField(updates, pawnDeathTime, float32(tick)/64)
+		addField(updates, pawnClientRagdoll, true)
+		addField(updates, pawnRagdollClientSide, true)
+		addField(updates, pawnRagdollEnabled, true)
+		addField(updates, pawnForce, death.force)
+		addField(updates, pawnRagdollDamageForce, death.force)
+		// Source 1's physics bone indices differ. CS2's unbound impulse uses -1.
+		addField(updates, pawnForceBone, int32(-1))
+		addField(updates, pawnRagdollDamageBone, int32(-1))
+		addField(updates, pawnRagdollOrigin, death.origin)
+		addField(updates, pawnRagdollWeapon, death.weapon)
+		addField(updates, pawnRagdollHeadshot, death.headshot)
+		addField(updates, pawnDeathEyeAngles, [3]float32{player.pitch, player.yaw, 0})
+	}
+
+	syncWeapon := func(ops *[]entityOp, slot int, player playerSnap, pawnHandle, tick uint32) uint32 {
+		classID, known := ds.baselineClasses[player.weaponClass]
+		if !player.alive || !known || player.weaponIndex == 0 {
+			return cs2InvalidHandle
 		}
+		index := player.weaponIndex
+		serial := player.weaponSerial
+		handle := makeEHandle(index, serial)
+		state := weaponState{class: player.weaponClass, serial: serial, owner: pawnHandle, clip: player.weaponClip}
+		prior, existed := weapons[index]
+		created := !existed || prior.serial != serial || prior.class != state.class
+		deployed := activeWeapons[slot] != handle
+		cls := state.class
 		var u []fieldUpdate
-		addField(&u, optRes(cls, "m_nSubclassID"), weaponSubclassID(defIdx))
-		addField(&u, optRes(cls, "m_hOwnerEntity"), pawnHandle)
-		addField(&u, optRes(cls, "CBodyComponent.m_hParent"), pawnHandle)
-		addField(&u, optRes(cls, "CBodyComponent.m_flScale"), float32(1.0))
-		addField(&u, optRes(cls, "CBodyComponent.m_MeshGroupMask"), uint64(0xFFFFFFFFFFFFFFFF))
-		addField(&u, optRes(cls, "m_iState"), uint32(2)) // WEAPON_IS_ACTIVE
-		addField(&u, optRes(cls, "m_iClip1"), int32(clip))
-		addField(&u, optRes(cls, "m_AttributeManager.m_Item.m_iItemDefinitionIndex"), uint32(defIdx))
-		return u
+		if created {
+			addField(&u, optRes(cls, "m_nSubclassID"), weaponSubclassID(player.weaponDef))
+			addField(&u, optRes(cls, "CBodyComponent.m_flScale"), float32(1.0))
+			addField(&u, optRes(cls, "CBodyComponent.m_MeshGroupMask"), ^uint64(0))
+			addField(&u, optRes(cls, "m_iItemDefinitionIndex"), uint32(player.weaponDef))
+			if cls == "CKnife" {
+				if model := knifeModel(player.weaponDef); model != "" {
+					addField(&u, optRes(cls, "CBodyComponent.m_hModel"), resourceID(model))
+				}
+			}
+		}
+		if created || prior.owner != pawnHandle {
+			addField(&u, optRes(cls, "m_hOwnerEntity"), pawnHandle)
+			addField(&u, optRes(cls, "CBodyComponent.m_hParent"), pawnHandle)
+		}
+		if created || deployed {
+			addField(&u, optRes(cls, "m_iState"), uint32(2)) // WEAPON_IS_ACTIVE
+			addField(&u, optRes(cls, "m_nDeployTick"), uint32(tick<<1))
+		}
+		if created || prior.clip != state.clip {
+			addField(&u, optRes(cls, "m_iClip1"), int32(state.clip))
+		}
+		if created || len(u) != 0 {
+			var cmd uint32
+			if created {
+				cmd = 2
+			}
+			*ops = append(*ops, entityOp{index: index, cmd: cmd, classID: classID, serial: serial, updates: u})
+			weapons[index] = state
+		}
+		return handle
 	}
 
 	serverTick0 := ds.startServerTick
@@ -1310,23 +1713,35 @@ func main() {
 		if fi == 0 {
 			// Emit server/demo sync header (msg 334) + target map world spawn group
 			pkt.addRaw(334, []byte{0x08, 0x00, 0x10, 0x18, 0x18, 0x00, 0x25, 0x00, 0x00, 0x00, 0x00})
-			if err := pkt.addMsg(8, sg); err != nil {
-				panic(err)
+			if !ds.recoveryWorld {
+				for _, group := range worldGroups {
+					if err := pkt.addMsg(8, group); err != nil {
+						panic(err)
+					}
+				}
 			}
 		}
 
 		// CNETMsg_Tick
 		if err := pkt.addMsg(4, &msg.CNETMsg_Tick{
-			Tick:                           proto.Uint32(srvTick),
-			HostComputationtime:            proto.Uint32(1500),
+			Tick:                            proto.Uint32(srvTick),
+			HostComputationtime:             proto.Uint32(1500),
 			HostComputationtimeStdDeviation: proto.Uint32(100),
-			HostUnfilteredFrametime:        proto.Uint32(15625),
+			HostUnfilteredFrametime:         proto.Uint32(15625),
 		}); err != nil {
 			panic(err)
+		}
+		if fi == 1 && avatarUpdate != nil {
+			// Deliver again after the initial entities, when the player avatars are registered.
+			enableReliableAvatars(&pkt)
+			if err := pkt.addMsg(45, avatarUpdate); err != nil {
+				fail(fmt.Sprintf("encode avatar table update: %v", err))
+			}
 		}
 
 		var ops []entityOp
 		if fi == 0 {
+			ops = append(ops, skyEntities...)
 			// Ent 0: CWorld
 			if cid, ok := ds.classIDByName["CWorld"]; ok {
 				ops = append(ops, entityOp{index: 0, cmd: 2, classID: cid, serial: 1})
@@ -1340,6 +1755,7 @@ func main() {
 				var u []fieldUpdate
 				addField(&u, ctrlName, m.name)
 				addField(&u, ctrlSteam, m.steamID)
+				addField(&u, ctrlFlags, uint32(0)) // The donor baseline can carry FL_CONTROLLER_FAKECLIENT.
 				team0 := ps.team
 				if team0 == 0 {
 					team0 = m.team
@@ -1455,16 +1871,11 @@ func main() {
 			pawnCID := ds.classIDByName["CCSPlayerPawn"]
 			for _, m := range metas {
 				ps := tf.players[m.slot]
-				wcls := ps.weaponClass
-				if wcls == "" {
-					wcls = "CKnife"
-				}
-				curWepClass[m.slot] = wcls
-				wepEnt := int32(201 + m.slot)
-				wepHandle := makeEHandle(wepEnt, curWepSerial[m.slot])
 				pawnEnt := int32(101 + m.slot)
 				pawnHandle := makeEHandle(pawnEnt, int32(100+m.slot))
 				ctrlHandle := makeEHandle(int32(m.slot+1), int32(10+m.slot))
+				wepHandle := syncWeapon(&ops, m.slot, ps, pawnHandle, srvTick)
+				activeWeapons[m.slot] = wepHandle
 
 				cx, vx := worldToCellVec(ps.x)
 				cy, vy := worldToCellVec(ps.y)
@@ -1476,6 +1887,14 @@ func main() {
 				modelHash := ds.tModelHash
 				if team0 == 3 {
 					modelHash = ds.ctModelHash
+				}
+				meshMask := uint64(1)
+				if legacyPlayerAnimation {
+					// Default T and CT agent resources observed in the 1.41.4.x schema.
+					modelHash, meshMask = 13181005211767972979, 5
+					if team0 == 3 {
+						modelHash, meshMask = 10254416614829638596, 13
+					}
 				}
 				life := uint32(0) // LIFE_ALIVE
 				if !ps.alive {
@@ -1489,11 +1908,16 @@ func main() {
 				addField(&u, pawnVecY, vy)
 				addField(&u, pawnVecZ, vz)
 				addField(&u, pawnModel, modelHash)
-				addField(&u, pawnMeshMask, uint64(1))
+				addField(&u, pawnMeshMask, meshMask)
 				addField(&u, pawnScale, float32(1.0))
-				addField(&u, pawnGraphAG2, uint64(9785864542908430973))
-				addField(&u, pawnPrimaryGraph, uint64(9785864542908430973))
-				addField(&u, pawnAnimAlgo, uint32(4))
+				if legacyPlayerAnimation {
+					addField(&u, pawnAnimAlgo, uint32(8))
+					addField(&u, pawnMoveType, uint32(2)) // MOVETYPE_WALK
+				} else {
+					addField(&u, pawnGraphAG2, uint64(9785864542908430973))
+					addField(&u, pawnPrimaryGraph, uint64(9785864542908430973))
+					addField(&u, pawnAnimAlgo, uint32(4))
+				}
 				addField(&u, pawnClrRender, uint32(0xFFFFFFFF))
 				addField(&u, pawnEffects, uint32(0))
 				addField(&u, pawnRenderMode, uint32(0))
@@ -1512,6 +1936,7 @@ func main() {
 				addField(&u, pawnDuck, ps.duckAmount)
 				addField(&u, pawnDucked, ps.duckAmount > 0.5)
 				addField(&u, pawnActiveWep, wepHandle)
+				addField(&u, pawnLastWep, cs2InvalidHandle)
 				addField(&u, pawnCamFOV, uint32(90))
 				addField(&u, pawnViewOffZ, float32(64.0-18.0*ps.duckAmount))
 				addField(&u, pawnVelX, ps.vx)
@@ -1519,18 +1944,9 @@ func main() {
 				addField(&u, pawnVelZ, ps.vz)
 				ops = append(ops, entityOp{index: pawnEnt, cmd: 2, classID: pawnCID, serial: int32(100 + m.slot), updates: u})
 
-				if wcid, ok := ds.classIDByName[wcls]; ok {
-					ops = append(ops, entityOp{
-						index:   wepEnt,
-						cmd:     2,
-						classID: wcid,
-						serial:  curWepSerial[m.slot],
-						updates: makeWeaponUpdates(wcls, pawnHandle, ps.weaponDef, ps.weaponClip),
-					})
-				}
 			}
 
-			pe, err := buildPacketEntities(ds, ops, 1024, false, 0, int32(srvTick))
+			pe, err := buildPacketEntities(ds, ops, 4096, false, 0, int32(srvTick), uint32(len(worldGroups)))
 			if err != nil {
 				panic(err)
 			}
@@ -1590,40 +2006,16 @@ func main() {
 					ops = append(ops, entityOp{index: int32(m.slot + 1), cmd: 0, updates: cu})
 				}
 
-				// Weapon switch check
 				pawnEnt := int32(101 + m.slot)
 				pawnHandle := makeEHandle(pawnEnt, int32(100+m.slot))
-				wepEnt := int32(201 + m.slot)
-				wepChanged := false
-				wcls := ps.weaponClass
-				if wcls == "" {
-					wcls = "CKnife"
-				}
-				if wcls != curWepClass[m.slot] {
-					if wcid, ok := ds.classIDByName[wcls]; ok {
-						curWepClass[m.slot] = wcls
-						curWepSerial[m.slot]++
-						wepChanged = true
-						// Recreate entity index with new class+serial (CS2 replaces entity on Create)
-						ops = append(ops, entityOp{
-							index:   wepEnt,
-							cmd:     2,
-							classID: wcid,
-							serial:  curWepSerial[m.slot],
-							updates: makeWeaponUpdates(wcls, pawnHandle, ps.weaponDef, ps.weaponClip),
-						})
-					}
-				} else if ps.weaponClip != pp.weaponClip {
-					var wu []fieldUpdate
-					addField(&wu, optRes(wcls, "m_iClip1"), int32(ps.weaponClip))
-					if len(wu) > 0 {
-						ops = append(ops, entityOp{index: wepEnt, cmd: 0, updates: wu})
-					}
-				}
+				wepHandle := syncWeapon(&ops, m.slot, ps, pawnHandle, srvTick)
+				lastWeapon := activeWeapons[m.slot]
+				wepChanged := lastWeapon != wepHandle
+				activeWeapons[m.slot] = wepHandle
 
 				// Pawn delta
 				var pu []fieldUpdate
-				if ps.x != pp.x || ps.y != pp.y || ps.z != pp.z {
+				if ps.alive && (!pp.alive || ps.x != pp.x || ps.y != pp.y || ps.z != pp.z) {
 					cx, vx := worldToCellVec(ps.x)
 					cy, vy := worldToCellVec(ps.y)
 					cz, vz := worldToCellVec(ps.z)
@@ -1638,7 +2030,7 @@ func main() {
 					addField(&pu, pawnEye, [3]float32{ps.pitch, ps.yaw, 0})
 					addField(&pu, pawnAngRot, [3]float32{0, ps.yaw, 0})
 				}
-				if ps.vx != pp.vx || ps.vy != pp.vy || ps.vz != pp.vz {
+				if ps.alive && (!pp.alive || ps.vx != pp.vx || ps.vy != pp.vy || ps.vz != pp.vz) {
 					addField(&pu, pawnVelX, ps.vx)
 					addField(&pu, pawnVelY, ps.vy)
 					addField(&pu, pawnVelZ, ps.vz)
@@ -1650,11 +2042,19 @@ func main() {
 					addField(&pu, pawnArmor, int32(max(0, ps.armor)))
 				}
 				if ps.alive != pp.alive {
-					life := uint32(0)
-					if !ps.alive {
-						life = 2
+					if ps.alive {
+						addField(&pu, pawnLife, uint32(0))
+						addField(&pu, pawnMoveType, uint32(2))
+						addField(&pu, pawnClientRagdoll, false)
+						addField(&pu, pawnRagdollClientSide, false)
+					} else {
+						death, ok := tf.deaths[m.slot]
+						if !ok {
+							death.origin = [3]float32{float32(ps.x), float32(ps.y), float32(ps.z)}
+							death.velocity = [3]float32{ps.vx, ps.vy, ps.vz}
+						}
+						applyDeath(&pu, ps, death, srvTick)
 					}
-					addField(&pu, pawnLife, life)
 				}
 				if ps.flags != pp.flags {
 					addField(&pu, pawnFlags, ps.flags)
@@ -1671,7 +2071,8 @@ func main() {
 					addField(&pu, pawnViewOffZ, float32(64.0-18.0*ps.duckAmount))
 				}
 				if wepChanged {
-					addField(&pu, pawnActiveWep, makeEHandle(wepEnt, curWepSerial[m.slot]))
+					addField(&pu, pawnActiveWep, wepHandle)
+					addField(&pu, pawnLastWep, lastWeapon)
 				}
 				if len(pu) > 0 {
 					ops = append(ops, entityOp{index: pawnEnt, cmd: 0, updates: pu})
@@ -1717,7 +2118,7 @@ func main() {
 			}
 
 			if len(ops) > 0 {
-				pe, err := buildPacketEntities(ds, ops, 1024, true, int32(lastEntTick), int32(srvTick))
+				pe, err := buildPacketEntities(ds, ops, 4096, true, int32(lastEntTick), int32(srvTick), uint32(len(worldGroups)))
 				if err != nil {
 					panic(err)
 				}
@@ -1778,7 +2179,7 @@ func main() {
 	appendDemoFrame(&out, int32(msg.EDemoCommands_DEM_Stop), lastTick, stopRaw, false)
 
 	spawngroupsOffset := out.Len()
-	appendDemoFrame(&out, int32(msg.EDemoCommands_DEM_SpawnGroups), lastTick, nil, false)
+	appendDemoFrame(&out, int32(msg.EDemoCommands_DEM_SpawnGroups), lastTick, spawnFooter, true)
 
 	fileInfoOffset := out.Len()
 	pbTime := float32(len(frames)) / 64.0

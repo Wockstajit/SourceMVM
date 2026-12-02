@@ -192,6 +192,24 @@ void TestReleaseLandsOnAWholeTick() {
 	CHECK(bp.now == 512.0);
 }
 
+void TestReleaseUsesPacketTickAfterRestore() {
+	ScrubInput in;
+	in.target = 2400.0;
+	in.now = 2407.459;
+	in.demoTick = 2392;
+	in.released = true;
+	in.settled = true;
+	const ScrubDecision playIn = DecideScrub(in);
+	CHECK(playIn.action == ScrubAction::Step && playIn.ticks == 8);
+	in.demoTick = 2400;
+	CHECK(DecideScrub(in).action == ScrubAction::Done);
+	CHECK(SeekNeedsResume(382, 5136, 2886, true, 2));
+	CHECK(SeekNeedsResume(6055, 5136, 2500, true, 2));
+	CHECK(!SeekNeedsResume(382, 5136, 382, true, 2));
+	CHECK(!SeekNeedsResume(5136, 382, 2886, true, 2));
+	CHECK(!SeekNeedsResume(382, 5136, 5135, true, 2));
+}
+
 void TestReleaseAcceptsOnePastAfterSettle() {
 	ScrubInput in; in.target = 500; in.now = 501; in.paused = true; in.released = true;
 	CHECK(DecideScrub(in).action == ScrubAction::Seek); // re-seek short and play in once...
@@ -348,6 +366,7 @@ int main() {
 	TestBackwardDragShowsOnlyPlayedFrames();
 	TestSmallOvershootHolds();
 	TestReleaseLandsOnAWholeTick();
+	TestReleaseUsesPacketTickAfterRestore();
 	TestReleaseAcceptsOnePastAfterSettle();
 	TestFarForwardSkipsThenGlides();
 	TestMediumForwardDragSeeks();

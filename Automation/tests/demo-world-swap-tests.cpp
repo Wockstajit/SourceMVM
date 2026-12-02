@@ -3,6 +3,7 @@
 // main world and skybox spawn groups in a packet (GOTV) and in the DEM_SpawnGroups index (client
 // demos), plus messages and frames that must come through untouched.
 #include "../../AfxHookSource2/Filmmaker/Demo/DemoWorldSwap.h"
+#include "../../AfxHookSource2/Filmmaker/Demo/DemoProjectFileMath.h"
 #include "../../AfxHookSource2/Filmmaker/Platform/SnappyDecode.h"
 
 #include <cstdio>
@@ -65,6 +66,14 @@ std::string Frame(uint64_t cmd, uint64_t tick, const std::string& payload) {
 
 const std::string kManifest = std::string("\x01\x02\x03\xff manifest bytes", 18);
 
+std::string SessionSettings(const std::string& map) {
+	std::string payload("\0\0\x01levelname\0", 13);
+	payload += map + '\0' + std::string("\x01map\0", 5) + map + '\0';
+	payload += std::string("\x02" "c_game_type\0\0\0\0\0\x02" "c_game_mode\0\x01\0\0\0\x0b\x0b", 36);
+	const uint32_t crc = ProjectFileCrc32(payload.data(), payload.size());
+	return std::string("VBKV").append(reinterpret_cast<const char*>(&crc), sizeof(crc)) + payload;
+}
+
 std::string MainWorld() {
 	return Str(1, "de_inferno") + Str(3, "mapload") + Num(4, 1) + Str(6, Vec(0, 0, 0)) + Str(7, Vec(0, 0, 0)) +
 		Str(8, kManifest) + Num(9, 152) + Num(16, 1) + Str(20, "default");
@@ -90,7 +99,8 @@ Built BuildDemo() {
 	Bits signon;
 	signon.Message(4, Num(1, 7) + Num(2, 9));
 	signon.Message(51, Str(1, "de_inferno") + Num(3, 0)); // svc_ClearAllStringTables
-	const std::string session = Num(1, 1) + Str(9, "host") + Str(11, "de_inferno") + Str(13, "1.2.3.4:0");
+	const std::string session = Num(1, 1) + Str(9, "host") + Str(11, "de_inferno") +
+		Str(13, "1.2.3.4:0") + Str(14, SessionSettings("de_inferno"));
 	signon.Message(40, Num(1, 14165) + Flt(13, 0.015625f) + Str(15, "de_inferno") + Str(16, "sky") + Str(18, "") + Str(19, session));
 	s += Frame(8 | 64, 0xffffffff, SnappyLiteral(Str(3, signon.out)));
 	// First game packet: the GOTV spawn groups, between unrelated messages.
@@ -263,6 +273,7 @@ void TestSwap() {
 		CHECK(Get(signon[2].body, 16) == "sky");
 		const std::string config = Get(signon[2].body, 19);
 		CHECK(Get(config, 11) == "de_inferno_night" && Get(config, 9) == "host" && Get(config, 13) == "1.2.3.4:0");
+		CHECK(Get(config, 14) == SessionSettings("de_inferno_night"));
 	}
 
 	const AltEnvironment::WorldOffset o = Spec().offset;

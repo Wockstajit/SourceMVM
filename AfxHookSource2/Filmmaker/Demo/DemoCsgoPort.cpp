@@ -7,6 +7,7 @@
 #include "../AltEnvironment/AltEnvironmentMath.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentOcclusion.h"
+#include "../MapData/MapEntities.h"
 #include "../MapData/MapSources.h"
 #include "../Platform/JsonBuilder.h"
 #include "../Platform/JsonParser.h"
@@ -446,6 +447,54 @@ struct ConvertResult {
 	std::string error;
 };
 
+std::string BuildMapSkyConfig(MapData::MapSources& sources) {
+	const auto entities = MapData::ReadMapEntities(*sources.package);
+	const auto skybox = MapData::FindSkyboxWorld(entities);
+	const auto writeVector = [](const std::array<float, 3>& values) {
+		return "[" + MapData::JsonNumber(values[0]) + "," + MapData::JsonNumber(values[1]) + "," + MapData::JsonNumber(values[2]) + "]";
+	};
+	const auto writeColor = [&](const std::array<float, 3>& values) {
+		return writeVector({
+			static_cast<float>(std::lround(std::clamp(values[0], 0.0f, 255.0f))),
+			static_cast<float>(std::lround(std::clamp(values[1], 0.0f, 255.0f))),
+			static_cast<float>(std::lround(std::clamp(values[2], 0.0f, 255.0f)))
+		});
+	};
+	std::ostringstream json;
+	json << "{\"World\":\"" << MapData::JsonEscape(skybox) << "\"";
+	const auto writeSurface = [&](const char* key, const std::vector<MapData::MapEntity>& group) {
+		for (const auto& entity : group) {
+			if (entity.String("classname") != "env_sky" || entity.Integer("startdisabled", 0)) continue;
+			const auto material = entity.String("skyname");
+			if (material.empty()) continue;
+			json << ",\"" << key << "\":{\"Material\":\"" << MapData::JsonEscape(material) << "\""
+				<< ",\"Brightness\":" << MapData::JsonNumber(entity.Float("brightnessscale", 1.0f))
+				<< ",\"Tint\":" << writeColor(entity.Vector("tint_color", {255, 255, 255}))
+				<< ",\"Origin\":" << writeVector(entity.Vector("origin")) << "}";
+			break;
+		}
+	};
+	writeSurface("Surface", entities);
+	if (!skybox.empty()) {
+		const auto package = MapData::OpenReferencedPackage(sources, skybox + ".vpk");
+		if (!package) throw MapData::MapDataError("Missing authored skybox package: " + skybox);
+		const auto skyEntities = MapData::ReadMapEntities(*package);
+		writeSurface("SkyboxSurface", skyEntities);
+		for (const auto& camera : skyEntities) {
+			if (camera.String("classname") != "sky_camera") continue;
+			json << ",\"Camera\":{\"Origin\":" << writeVector(camera.Vector("origin"))
+				<< ",\"Scale\":" << camera.Integer("scale", 16)
+				<< ",\"FogEnabled\":" << (camera.Integer("fogenable", 0) ? "true" : "false")
+				<< ",\"FogColor\":" << writeColor(camera.Vector("fogcolor", {255, 255, 255}))
+				<< ",\"FogEnd\":" << MapData::JsonNumber(camera.Float("fogend", 0.0f))
+				<< ",\"FogDensity\":" << MapData::JsonNumber(camera.Float("fogmaxdensity", 1.0f)) << "}";
+			break;
+		}
+	}
+	json << "}";
+	return json.str();
+}
+
 ConvertResult RunConvertJob(std::wstring original, std::string map, std::string addon, Alignment align) {
 	ConvertResult r;
 	r.original = original;
@@ -464,8 +513,9 @@ ConvertResult RunConvertJob(std::wstring original, std::string map, std::string 
 	std::error_code ec;
 	if (fs::exists(outPath, ec) && fs::file_size(outPath, ec) > 65536) {
 		const auto srcTime = fs::last_write_time(original, ec);
-		const auto dstTime = fs::last_write_time(outPath, ec);
-		if (!ec && dstTime >= srcTime) {
+		const auto dstTime = !ec ? fs::last_write_time(outPath, ec) : fs::file_time_type::min();
+		const auto helperTime = !ec ? fs::last_write_time(exe, ec) : fs::file_time_type::max();
+		if (!ec && dstTime >= srcTime && dstTime >= helperTime) {
 			r.ok = true;
 			r.ported = outPath.wstring();
 			return r;
@@ -473,12 +523,22 @@ ConvertResult RunConvertJob(std::wstring original, std::string map, std::string 
 	}
 
 	const fs::path cs2Root = MapData::ResolveCs2Root();
+	std::string skyConfig;
+	try {
+		auto sources = MapData::OpenMapSources(cs2Root, map, addon);
+		skyConfig = BuildMapSkyConfig(sources);
+	} catch (const std::exception& e) {
+		r.error = e.what();
+		return r;
+	}
+
 	std::wostringstream args;
 	args << L"-in " << QuoteArg(original)
 		 << L" -out " << QuoteArg(outPath.wstring())
 		 << L" -map " << QuoteArg(Utf8ToWide(map))
 		 << L" -json";
 	if (!addon.empty()) args << L" -addon " << QuoteArg(Utf8ToWide(addon));
+	args << L" -map-sky " << QuoteArg(Utf8ToWide(skyConfig));
 	if (!cs2Root.empty()) args << L" -cs2-dir " << QuoteArg(cs2Root.wstring());
 	char num[128];
 	snprintf(num, sizeof(num), " -ox %.2f -oy %.2f -oz %.2f -oyaw %.2f", align.x, align.y, align.z, align.yaw);
