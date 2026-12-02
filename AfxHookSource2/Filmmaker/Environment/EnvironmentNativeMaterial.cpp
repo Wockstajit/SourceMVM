@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -77,6 +78,7 @@ constexpr GUID SparseClusterInfoTag={0xf5c0c203,0x47a8,0x49e0,{0xb0,0x90,0xa4,0x
 constexpr GUID SparseClusterShaderTag={0x4ac1e69b,0x03cf,0x4eb0,{0x95,0x6d,0x81,0xfa,0x6c,0x45,0x7c,0x42}};
 struct Sun {float direction[4]{},radiance[4]{};};
 std::map<uint64_t,std::vector<uint8_t>>& programRecord(){static std::map<uint64_t,std::vector<uint8_t>> record;return record;}
+std::mutex& programRecordMutex(){static std::mutex lock;return lock;}
 struct MaterialTiming {
     // Every lit pass of a frame (about 900 at a busy view), so the report is the frame's whole
     // material cost rather than its first passes. Sampled once every three seconds.
@@ -1085,6 +1087,15 @@ namespace {
 // Set while this thread creates one of our derived programs: that creation passes through the
 // CreatePixelShader detour again and must not be derived from.
 thread_local bool creatingCoverage=false;
+struct ScopedCreatingCoverage {
+    bool previous;
+    ScopedCreatingCoverage():previous(creatingCoverage){creatingCoverage=true;}
+    ~ScopedCreatingCoverage(){creatingCoverage=previous;}
+};
+struct ScopedOwnShaderWork {
+    ScopedOwnShaderWork(){RenderShaderCost_OwnWork(true);}
+    ~ScopedOwnShaderWork(){RenderShaderCost_OwnWork(false);}
+};
 bool NativeSmokeAbi(const NativeSunAbiInfo& info){return info.cb3Count==1990&&!info.lightSlot&&info.flags==31;}
 // The lighting variants of one CS2 material program: atmosphere, dynamic irradiance, shared AO and
 // lighting, sparse cluster, coverage and smoke. Runs on the derivation worker below.
@@ -1093,7 +1104,8 @@ void DeriveNativeMaterialShaders(ID3D11PixelShader* shader,const void* code,size
         auto create=[&](const std::vector<uint8_t>& candidate,ComPtr<ID3D11PixelShader>& shared){
             std::vector<uint8_t> sharedCode;NativeSharedLightingInfo layout;
             if(!NativeSharedLightingProgram(candidate.data(),candidate.size(),sharedCode,layout))return false;
-            creatingCoverage=true;const auto hr=device->CreatePixelShader(sharedCode.data(),sharedCode.size(),nullptr,&shared);creatingCoverage=false;
+            HRESULT hr=E_FAIL;
+            {ScopedCreatingCoverage guard;hr=device->CreatePixelShader(sharedCode.data(),sharedCode.size(),nullptr,&shared);}
             if(FAILED(hr))return false;shared->SetPrivateData(SharedLightingInfoTag,sizeof(layout),&layout);return true;
         };
         ComPtr<ID3D11PixelShader> shared;
@@ -1113,8 +1125,8 @@ void DeriveNativeMaterialShaders(ID3D11PixelShader* shader,const void* code,size
             if(unchanged){const UINT valid=1;original->SetPrivateData(UnchangedAoViewTag,sizeof(valid),&valid);}
             shareLighting(device,original,program);return;
         }
-        ComPtr<ID3D11PixelShader> shared;creatingCoverage=true;
-        const auto hr=device->CreatePixelShader(sharedCode.data(),sharedCode.size(),nullptr,&shared);creatingCoverage=false;
+        ComPtr<ID3D11PixelShader> shared;HRESULT hr=E_FAIL;
+        {ScopedCreatingCoverage guard;hr=device->CreatePixelShader(sharedCode.data(),sharedCode.size(),nullptr,&shared);}
         if(SUCCEEDED(hr)){shareLighting(device,shared.Get(),sharedCode);::Filmmaker::SetOwnedInterface(original,SharedAoShaderTag,shared.Get());}
     };
     if(sunAbi||info.lightSlot){
@@ -1127,7 +1139,8 @@ void DeriveNativeMaterialShaders(ID3D11PixelShader* shader,const void* code,size
             MvmDebugLog_LinefAlways("relight.cube.unsupported","hash=%016llx: lights stay six face records",info.programHash);
         if(atmosphere){
             ComPtr<ID3D11Device> device;shader->GetDevice(&device);ComPtr<ID3D11PixelShader> owned;
-            creatingCoverage=true;const auto hr=device->CreatePixelShader(atmosphereCode.data(),atmosphereCode.size(),nullptr,&owned);creatingCoverage=false;
+            HRESULT hr=E_FAIL;
+            {ScopedCreatingCoverage guard;hr=device->CreatePixelShader(atmosphereCode.data(),atmosphereCode.size(),nullptr,&owned);}
             if(SUCCEEDED(hr)){shareAo(device.Get(),owned.Get(),atmosphereCode);::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),NativeAtmosphereTag,owned.Get());info.ownedCascades=ownedCascades;info.screenShadowSlot=screenShadowSlot;}
             MvmDebugLog_LinefAlways("relight.atmosphere.shader","hash=%016llx valid=%d hr=%08x",info.programHash,SUCCEEDED(hr),unsigned(hr));
         }
@@ -1136,9 +1149,8 @@ void DeriveNativeMaterialShaders(ID3D11PixelShader* shader,const void* code,size
             if(Relight::DynamicIrradianceProgram(atmosphere?atmosphereCode.data():code,
                 atmosphere?atmosphereCode.size():bytes,dynamicCode,&query,info.probeSlot)){
                 ComPtr<ID3D11Device> device;shader->GetDevice(&device);ComPtr<ID3D11PixelShader> dynamic;
-                creatingCoverage=true;
-                const auto hr=device->CreatePixelShader(dynamicCode.data(),dynamicCode.size(),nullptr,&dynamic);
-                creatingCoverage=false;
+                HRESULT hr=E_FAIL;
+                {ScopedCreatingCoverage guard;hr=device->CreatePixelShader(dynamicCode.data(),dynamicCode.size(),nullptr,&dynamic);}
                 if(SUCCEEDED(hr)){
                     info.ownedCascades=ownedCascades;info.screenShadowSlot=screenShadowSlot;
                     shareAo(device.Get(),dynamic.Get(),dynamicCode);
@@ -1152,17 +1164,15 @@ void DeriveNativeMaterialShaders(ID3D11PixelShader* shader,const void* code,size
         std::vector<uint8_t> coverageCode;
         if(NativeCoverageProgram(code,bytes,coverageCode)){
             ComPtr<ID3D11Device> device;shader->GetDevice(&device);ComPtr<ID3D11PixelShader> coverage;
-            creatingCoverage=true;
-            const auto hr=device->CreatePixelShader(coverageCode.data(),coverageCode.size(),nullptr,&coverage);
-            creatingCoverage=false;
+            HRESULT hr=E_FAIL;
+            {ScopedCreatingCoverage guard;hr=device->CreatePixelShader(coverageCode.data(),coverageCode.size(),nullptr,&coverage);}
             if(SUCCEEDED(hr)){
                 ::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),CoverageShaderTag,coverage.Get());
                 const UINT valid=1;shader->SetPrivateData(SunAbiTag,sizeof(valid),&valid);
             }
             if(NativeCoverageProgram(code,bytes,coverageCode,true)){
-                coverage.Reset();creatingCoverage=true;
-                const auto blackHr=device->CreatePixelShader(coverageCode.data(),coverageCode.size(),nullptr,&coverage);
-                creatingCoverage=false;
+                coverage.Reset();HRESULT blackHr=E_FAIL;
+                {ScopedCreatingCoverage guard;blackHr=device->CreatePixelShader(coverageCode.data(),coverageCode.size(),nullptr,&coverage);}
                 if(SUCCEEDED(blackHr))::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),BlackCoverageShaderTag,coverage.Get());
             }
         }
@@ -1178,16 +1188,17 @@ void DeriveNativeMaterialShaders(ID3D11PixelShader* shader,const void* code,size
             std::vector<uint8_t> patched;unsigned queries=0;
             if(NativeSmokeProgram(code,bytes,kernel->GetBufferPointer(),kernel->GetBufferSize(),patched,&queries)){
                 ComPtr<ID3D11Device> device;shader->GetDevice(&device);ComPtr<ID3D11PixelShader> smoke;
-                creatingCoverage=true;const auto hr=device->CreatePixelShader(patched.data(),patched.size(),nullptr,&smoke);creatingCoverage=false;
+                HRESULT hr=E_FAIL;
+                {ScopedCreatingCoverage guard;hr=device->CreatePixelShader(patched.data(),patched.size(),nullptr,&smoke);}
                 if(SUCCEEDED(hr))::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),NativeSmokeTag,smoke.Get());
                 MvmDebugLog_LinefAlways("environment.smoke.shader","hash=%016llx queries=%u hr=%08x",info.programHash,queries,unsigned(hr));
             }
         }else MvmDebugLog_LinefAlways("environment.smoke.shader","compile=%s",error?static_cast<const char*>(error->GetBufferPointer()):"failed");
     }
-    // Development aid: keep the bytecode of every clustered-light program so it can be written out
-    // and disassembled (mirv_relight dumpprograms). Capped, and only programs that carry the ABI.
-    if(info.lightSlot){
-        static std::mutex lock;std::lock_guard<std::mutex> guard(lock);
+    // Development aid: keep the bytecode of every clustered-light program only when mvm_debug is active
+    // so normal user sessions never pin up to 512 MiB of raw DXBC in process memory.
+    if(info.lightSlot&&MvmDebugLog_Active()){
+        std::lock_guard<std::mutex> guard(programRecordMutex());
         static size_t total=0;
         if(programRecord().size()<8192&&total<512u*1024*1024&&!programRecord().count(info.programHash)){
             programRecord()[info.programHash]=std::vector<uint8_t>(static_cast<const uint8_t*>(code),static_cast<const uint8_t*>(code)+bytes);
@@ -1218,15 +1229,36 @@ struct DerivationJob {
 struct DerivationQueue {
     std::mutex mutex;
     std::condition_variable wake;
+    std::condition_variable idle;
     std::deque<DerivationJob> jobs;
     bool started=false;
+    bool stopping=false;
+    unsigned activeWorkers=0;
     std::atomic<unsigned long long> done{0};
     std::atomic<long long> ticks{0};
 };
 // Never destroyed: the workers are still parked on it while statics are torn down at exit.
 DerivationQueue& Derivations(){static auto* queue=new DerivationQueue();return *queue;}
-// Half the logical processors, at most eight: below normal priority they yield to the game.
-unsigned DerivationWorkers(){return std::clamp(std::thread::hardware_concurrency()/2,1u,8u);}
+// Quarter of logical processors, at most four: keeps concurrent driver shader compiles from
+// spiking commit charge into OOM/bad_alloc on 16 GB PCs while still saturating cache warmup.
+unsigned DerivationWorkers(){return std::clamp(std::thread::hardware_concurrency()/4,1u,4u);}
+bool WaitForCommitHeadroom(DerivationQueue& queue){
+    constexpr ULONGLONG kMinAvailPageFile=512ull*1024*1024;
+    constexpr ULONGLONG kSkipAvailPageFile=256ull*1024*1024;
+    for(int attempt=0;attempt<20;++attempt){
+        {
+            std::lock_guard<std::mutex> lock(queue.mutex);
+            if(queue.stopping)return false;
+        }
+        MEMORYSTATUSEX mem{};mem.dwLength=sizeof(mem);
+        if(!GlobalMemoryStatusEx(&mem))return true;
+        if(mem.ullAvailPageFile>=kMinAvailPageFile)return true;
+        Sleep(250);
+    }
+    MEMORYSTATUSEX mem{};mem.dwLength=sizeof(mem);
+    if(GlobalMemoryStatusEx(&mem)&&mem.ullAvailPageFile<kSkipAvailPageFile)return false;
+    return true;
+}
 void DerivationWorker(){
     SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
     auto& queue=Derivations();
@@ -1234,38 +1266,82 @@ void DerivationWorker(){
         DerivationJob job;
         {
             std::unique_lock<std::mutex> lock(queue.mutex);
-            queue.wake.wait(lock,[&]{return !queue.jobs.empty();});
+            queue.wake.wait(lock,[&]{return queue.stopping||!queue.jobs.empty();});
+            if(queue.stopping)break;
             job=std::move(queue.jobs.front());queue.jobs.pop_front();
+            ++queue.activeWorkers;
         }
-        // Our reference is the last one: CS2 released the program while it waited (a map unloaded).
-        job.shader->AddRef();
-        if(job.shader->Release()>1){
-            LARGE_INTEGER t0,t1;QueryPerformanceCounter(&t0);
-            RenderShaderCost_OwnWork(true);
-            DeriveNativeMaterialShaders(job.shader.Get(),job.code.data(),job.code.size(),job.sunAbi,job.info);
-            RenderShaderCost_OwnWork(false);
-            QueryPerformanceCounter(&t1);queue.ticks.fetch_add(t1.QuadPart-t0.QuadPart,std::memory_order_relaxed);
+        struct ActiveGuard {
+            DerivationQueue& q;
+            ~ActiveGuard(){
+                std::lock_guard<std::mutex> lock(q.mutex);
+                if(q.activeWorkers>0)--q.activeWorkers;
+                if(q.activeWorkers==0)q.idle.notify_all();
+            }
+        } activeGuard{queue};
+        try{
+            // Our reference is the last one: CS2 released the program while it waited (a map unloaded).
+            if(job.shader){
+                job.shader->AddRef();
+                if(job.shader->Release()>1&&WaitForCommitHeadroom(queue)){
+                    LARGE_INTEGER t0,t1;QueryPerformanceCounter(&t0);
+                    {
+                        ScopedOwnShaderWork ownWork;
+                        DeriveNativeMaterialShaders(job.shader.Get(),job.code.data(),job.code.size(),job.sunAbi,job.info);
+                    }
+                    QueryPerformanceCounter(&t1);queue.ticks.fetch_add(t1.QuadPart-t0.QuadPart,std::memory_order_relaxed);
+                }
+            }
+        }catch(const std::bad_alloc&){
+            MvmDebugLog_LinefAlways("environment.derive.oom","skipped shader %016llx on bad_alloc",
+                static_cast<unsigned long long>(job.info.programHash));
+        }catch(...){
+            MvmDebugLog_LinefAlways("environment.derive.error","skipped shader %016llx on exception",
+                static_cast<unsigned long long>(job.info.programHash));
         }
         queue.done.fetch_add(1,std::memory_order_relaxed);
     }
 }
 }
-void NoteNativeMaterialPixelShader(ID3D11PixelShader* shader,const void* code,size_t bytes){
-    if(!shader||creatingCoverage)return;NativeSunAbiInfo info{};
-    if(NativePostUsesCompressedHdr(code,bytes)){const UINT encoded=1;shader->SetPrivateData(PostCompressionTag,sizeof(encoded),&encoded);nativePostCompressedHdr.store(true,std::memory_order_relaxed);}
-    const bool sunAbi=HasNativeSunMaterialAbi(code,bytes,&info);
-    if(!sunAbi&&!info.lightSlot&&!NativeSmokeAbi(info)){shader->SetPrivateData(SunAbiInfoTag,sizeof(info),&info);return;}
-    DerivationJob job;
-    job.shader=shader;job.sunAbi=sunAbi;job.info=info;
-    job.code.assign(static_cast<const uint8_t*>(code),static_cast<const uint8_t*>(code)+bytes);
+void ShutdownNativeMaterialDerivation(){
     auto& queue=Derivations();
     {
-        std::lock_guard<std::mutex> lock(queue.mutex);
-        queue.jobs.push_back(std::move(job));
-        if(!queue.started){queue.started=true;
-            for(unsigned i=0;i<DerivationWorkers();++i)std::thread(DerivationWorker).detach();}
+        std::unique_lock<std::mutex> lock(queue.mutex);
+        queue.stopping=true;
+        queue.jobs.clear();
+        queue.wake.notify_all();
+        queue.idle.wait_for(lock,std::chrono::milliseconds(1500),[&]{return queue.activeWorkers==0;});
     }
-    queue.wake.notify_one();
+    std::lock_guard<std::mutex> guard(programRecordMutex());
+    programRecord().clear();
+}
+void NoteNativeMaterialPixelShader(ID3D11PixelShader* shader,const void* code,size_t bytes){
+    if(!shader||creatingCoverage)return;
+    try{
+        NativeSunAbiInfo info{};
+        if(NativePostUsesCompressedHdr(code,bytes)){const UINT encoded=1;shader->SetPrivateData(PostCompressionTag,sizeof(encoded),&encoded);nativePostCompressedHdr.store(true,std::memory_order_relaxed);}
+        const bool sunAbi=HasNativeSunMaterialAbi(code,bytes,&info);
+        if(!sunAbi&&!info.lightSlot&&!NativeSmokeAbi(info)){shader->SetPrivateData(SunAbiInfoTag,sizeof(info),&info);return;}
+        auto& queue=Derivations();
+        {
+            std::lock_guard<std::mutex> lock(queue.mutex);
+            if(queue.stopping)return;
+        }
+        DerivationJob job;
+        job.shader=shader;job.sunAbi=sunAbi;job.info=info;
+        job.code.assign(static_cast<const uint8_t*>(code),static_cast<const uint8_t*>(code)+bytes);
+        {
+            std::lock_guard<std::mutex> lock(queue.mutex);
+            if(queue.stopping)return;
+            queue.jobs.push_back(std::move(job));
+            if(!queue.started){queue.started=true;
+                for(unsigned i=0;i<DerivationWorkers();++i)std::thread(DerivationWorker).detach();}
+        }
+        queue.wake.notify_one();
+    }catch(const std::bad_alloc&){
+        MvmDebugLog_LinefAlways("environment.derive.oom","dropped pixel shader note on bad_alloc");
+    }catch(...){
+    }
 }
 void PrioritizeNativeMaterial(ID3D11PixelShader* shader){
     UINT wanted=1,size=sizeof(wanted);
@@ -1288,6 +1364,7 @@ NativeMaterialDerivation NativeMaterialDerivationStatus(){
     return out;
 }
 unsigned DumpNativePrograms(const char* directory){
+    std::lock_guard<std::mutex> guard(programRecordMutex());
     unsigned written=0;
     for(const auto& entry:programRecord()){
         char path[512];sprintf_s(path,"%s/%016llx.dxbc",directory,static_cast<unsigned long long>(entry.first));

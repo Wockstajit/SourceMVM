@@ -16,13 +16,13 @@ using namespace Afx::BinUtils;
 namespace Filmmaker {
 namespace {
 
-// Recovered on scenesystem.dll ClientVersion 2000880 (module dated 2026-07-29).
+// Recovered on scenesystem.dll ClientVersion 2000950/2000951 (PatchVersion 1.42.0.1).
 // Durable re-derive: find "CopySSTDepthToCSM_PS", walk to enclosing function whose
 // prologue matches this shape. See Docs/effects/shadow-separation.md and
 // Automation/tools/re_sst_csm_boundary.py.
 constexpr const char* kCopySstBuilderPattern =
-	"48 89 5c 24 08 4c 89 4c 24 20 55 56 57 41 54 41 55 41 56 41 57 "
-	"48 8d 6c 24 80 48 81 ec 80 01 00 00";
+	"4c 89 4c 24 20 55 53 56 57 41 54 41 56 41 57 "
+	"48 8d 6c 24 ?? 48 81 ec ?? ?? ?? ?? 48 8b 02 48 8b f1";
 
 // (__fastcall)(this, a2, a3, a4...) — virtual method; returns a node pointer or null.
 typedef void* (__fastcall* CopySstBuilder_t)(void* self, void* a2, void* a3, void* a4);
