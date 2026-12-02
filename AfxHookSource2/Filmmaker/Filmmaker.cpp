@@ -2,6 +2,7 @@
 #include "FilmmakerHealth.h" // FilmmakerHealth_Heartbeat
 #include "Props/Props.h"
 #include "Environment/EnvironmentScene.h"
+#include "Environment/EnvironmentNativeMaterial.h"
 #include "../WrpConsole.h"
 
 #include "Demo/DemoLibrary.h"
@@ -1261,6 +1262,7 @@ void Shutdown() {
     WindowResize_Shutdown(); // destroys the resize readout window before the DLL goes away
 	SceneKeys_Flush();
 	Environment::FlushCommittedEdits();
+	Environment::ShutdownNativeMaterialDerivation();
 	FilmmakerSettings_Flush();
 	FollowCameraRef().Shutdown(); // cancel + join the background loadout-event loader
 	Heatmap::Shutdown(); // cancel + join the round paths scan and the grid build

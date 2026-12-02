@@ -111,19 +111,24 @@ unsigned PrepareGrowth(ID3D11DeviceContext* ctx,ID3D11Device* device,ID3D11Devic
 
 template<class Shader> void Note(Shader* shader,const void* code,size_t bytes,bool compute) {
     if(!shader||creating)return;
-    std::vector<uint8_t> patched;unsigned reads=0;ProgramInfo info;
-    const bool supported=Program(code,bytes,patched,&reads,&info);
-    if(info.smoke){shader->SetPrivateData(DiagnosticTag,sizeof(info),&info);}
-    if(!supported)return;
-    ComPtr<ID3D11Device> device;shader->GetDevice(&device);ComPtr<Shader> replacement;
-    creating=true;
-    HRESULT hr;
-    if constexpr(std::is_same_v<Shader,ID3D11PixelShader>)hr=device->CreatePixelShader(patched.data(),patched.size(),nullptr,&replacement);
-    else if constexpr(std::is_same_v<Shader,ID3D11VertexShader>)hr=device->CreateVertexShader(patched.data(),patched.size(),nullptr,&replacement);
-    else hr=device->CreateComputeShader(patched.data(),patched.size(),nullptr,&replacement);
-    creating=false;
-    if(SUCCEEDED(hr)){::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),AppearanceTag,replacement.Get());if(compute)++computes;else ++pixels;}
-    MvmDebugLog_LinefAlways("smoke.appearance.shader","stage=%s reads=%u geometry=%u samples=%u hr=%08x bytes=%zu",compute?"CS":std::is_same_v<Shader,ID3D11VertexShader>?"VS":"PS",reads,info.geometry,info.samples,unsigned(hr),bytes);
+    try {
+        std::vector<uint8_t> patched;unsigned reads=0;ProgramInfo info;
+        const bool supported=Program(code,bytes,patched,&reads,&info);
+        if(info.smoke){shader->SetPrivateData(DiagnosticTag,sizeof(info),&info);}
+        if(!supported)return;
+        ComPtr<ID3D11Device> device;shader->GetDevice(&device);ComPtr<Shader> replacement;
+        HRESULT hr=E_FAIL;
+        {
+            struct ScopedCreating { bool& flag; ScopedCreating(bool& f):flag(f){flag=true;} ~ScopedCreating(){flag=false;} } guard(creating);
+            if constexpr(std::is_same_v<Shader,ID3D11PixelShader>)hr=device->CreatePixelShader(patched.data(),patched.size(),nullptr,&replacement);
+            else if constexpr(std::is_same_v<Shader,ID3D11VertexShader>)hr=device->CreateVertexShader(patched.data(),patched.size(),nullptr,&replacement);
+            else hr=device->CreateComputeShader(patched.data(),patched.size(),nullptr,&replacement);
+        }
+        if(SUCCEEDED(hr)){::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),AppearanceTag,replacement.Get());if(compute)++computes;else ++pixels;}
+        MvmDebugLog_LinefAlways("smoke.appearance.shader","stage=%s reads=%u geometry=%u samples=%u hr=%08x bytes=%zu",compute?"CS":std::is_same_v<Shader,ID3D11VertexShader>?"VS":"PS",reads,info.geometry,info.samples,unsigned(hr),bytes);
+    } catch(const std::bad_alloc&) {
+        MvmDebugLog_LinefAlways("smoke.appearance.shader","stage=%s skipped due to low commit memory bytes=%zu",compute?"CS":std::is_same_v<Shader,ID3D11VertexShader>?"VS":"PS",bytes);
+    } catch(...) {}
 }
 }
 void NoteMap(ID3D11Resource* resource,D3D11_MAP mode,void* data){

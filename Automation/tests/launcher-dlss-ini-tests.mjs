@@ -197,3 +197,44 @@ test('an install that moves a ReShade.ini out of Steam keeps its preset and sear
     fs.rmSync(data, { recursive: true, force: true });
   }
 });
+
+test('mergeIni keeps .\\ in AddonPath and re-enables SOURCE:MVM if DisabledAddons listed it', () => {
+  const old = [
+    '[ADDON]',
+    'AddonPath=D:\\OtherAddons',
+    'DisabledAddons=Generic Depth@d3d11.dll,SOURCE:MVM@mvm_reshade_state.addon64,mvm_reshade_state.addon64',
+    'LoadFromDllMain=C:\\old\\renodx-dlss.addon64',
+    '',
+  ].join('\r\n');
+  const merged = mergeIni(old, template);
+  assert.equal(value(merged, 'ADDON', 'AddonPath'), 'D:\\OtherAddons,.\\');
+  assert.equal(value(merged, 'ADDON', 'DisabledAddons'), 'Generic Depth@d3d11.dll');
+  assert.equal(mergeIni(merged, template), merged, 'addon repair is idempotent');
+});
+
+test('refreshReShade upgrades stale d3d11.dll from bundle and removes stray ReShade dxgi.dll', () => {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'mvm-reshade-'));
+  try {
+    tool.init(data);
+    const bin = path.join(data, 'dlss5-cs2', 'game', 'bin', 'win64');
+    const bundle = path.join(data, 'bundle-dlss5');
+    fs.mkdirSync(bin, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const makePe = (tag) => Buffer.concat([Buffer.from('MZ'), Buffer.alloc(1100), Buffer.from(tag)]);
+    const bundledDll = makePe('ReShade 6.8.0 bundled');
+    const staleDll = makePe('ReShade 6.4.0 stale');
+    const strayDxgi = makePe('ReShade dxgi proxy');
+    fs.writeFileSync(path.join(bundle, 'ReShade64.dll'), bundledDll);
+    fs.writeFileSync(path.join(bin, 'd3d11.dll'), staleDll);
+    fs.writeFileSync(path.join(bin, 'dxgi.dll'), strayDxgi);
+
+    tool.refreshReShade(bundle);
+    assert.deepEqual(fs.readFileSync(path.join(bin, 'd3d11.dll')), bundledDll, 'stale d3d11.dll is replaced with bundled ReShade');
+    assert.ok(!fs.existsSync(path.join(bin, 'dxgi.dll')), 'stray ReShade dxgi.dll is removed');
+
+    tool.refreshStateAddon();
+    assert.ok(fs.existsSync(path.join(bin, 'mvm_reshade_state.addon64')), 'state add-on is installed into private bin');
+  } finally {
+    fs.rmSync(data, { recursive: true, force: true });
+  }
+});
