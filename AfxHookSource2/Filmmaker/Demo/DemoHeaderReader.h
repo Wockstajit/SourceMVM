@@ -15,6 +15,7 @@ namespace Filmmaker {
 
 struct DemoHeaderInfo {
 	bool ok = false;
+	bool isCsgo = false; // Source 1 HL2DEMO (CS:GO) demo: requires CS:GO -> CS2 port before playback
 	std::string map;
 	int durationSeconds = 0;
 	int playbackTicks = 0; // CDemoFileInfo playback_ticks (0 when the packet is missing/unparsable)

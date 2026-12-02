@@ -6,6 +6,7 @@
 #include "../Filmmaker.h"
 #include "../Demo/DemoLibrary.h"
 #include "../Demo/DemoRepair.h"
+#include "../Demo/DemoCsgoPort.h"
 #include "../Demo/DemoOrganizer.h"
 #include "../Community/ToolVersion.h" // What's new payload + its two commands
 
@@ -35,9 +36,11 @@ void FilmmakerMenu::BuildUi() {
 	m_symDemos = m_bridge.MakeSymbol("demos");
 	m_symOrg = m_bridge.MakeSymbol("org");
 	m_symWhatsNew = m_bridge.MakeSymbol("whatsnew");
+	m_symCsgoPort = m_bridge.MakeSymbol("csgoport");
 	m_built = (m_rootPanel != nullptr);
 	m_lastVersion = (uint64_t)-1; // force a data push
 	m_lastOrgVersion = (uint64_t)-1;
+	m_lastCsgoPortVersion = (uint64_t)-1;
 	m_whatsNewPushed = false;
 	m_lastRepairSignature.clear();
 
@@ -67,6 +70,17 @@ void FilmmakerMenu::PushOrganizer() {
 	const std::string json = DemoOrganizer_BuildJson();
 	m_bridge.SetAttributeString(m_rootPanel, m_symOrg, json.c_str());
 	m_bridge.RunScript("$.Filmmaker && $.Filmmaker.renderOrg();");
+}
+
+void FilmmakerMenu::PushCsgoPort() {
+	if (!m_rootPanel)
+		m_rootPanel = FindRootPanel();
+	if (!m_rootPanel || m_symCsgoPort < 0)
+		return;
+
+	const std::string json = DemoCsgoPort_BuildJson();
+	m_bridge.SetAttributeString(m_rootPanel, m_symCsgoPort, json.c_str());
+	m_bridge.RunScript("$.Filmmaker && $.Filmmaker.renderCsgoPort && $.Filmmaker.renderCsgoPort();");
 }
 
 void FilmmakerMenu::PushWhatsNew() {
@@ -104,6 +118,8 @@ void FilmmakerMenu::PollCommands(DemoLibrary& library) {
 			continue;
 		if (DemoOrganizer_HandleCommand(line)) {
 			// Sort mode / demo folders / collapse state. Owned by DemoOrganizer, not the library.
+		} else if (DemoCsgoPort_HandleCommand(line)) {
+			// Pre-launch CS:GO map picker & Auto Align modal. Owned by DemoCsgoPort.
 		} else if (line == "refresh") {
 			RequestRescan();
 		} else if (line == "addfolder") {
@@ -229,6 +245,12 @@ void FilmmakerMenu::RunFrame(DemoLibrary& library) {
 	if (orgVersion != m_lastOrgVersion) {
 		PushOrganizer();
 		m_lastOrgVersion = orgVersion;
+	}
+
+	const uint64_t csgoPortVersion = DemoCsgoPort_Version();
+	if (csgoPortVersion != m_lastCsgoPortVersion) {
+		PushCsgoPort();
+		m_lastCsgoPortVersion = csgoPortVersion;
 	}
 
 	if (!m_whatsNewPushed)

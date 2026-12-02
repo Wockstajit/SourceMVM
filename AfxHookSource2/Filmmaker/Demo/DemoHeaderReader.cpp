@@ -12,6 +12,7 @@ namespace Filmmaker {
 namespace {
 
 constexpr unsigned char k_DemoMagic[8] = { 'P','B','D','E','M','S','2','\0' };
+constexpr unsigned char k_CsgoDemoMagic[8] = { 'H','L','2','D','E','M','O','\0' };
 
 // Demo packet command ids (low 6 bits; bit 0x40 = compressed).
 constexpr uint32_t k_DemCompressedFlag = 0x40;
@@ -93,6 +94,39 @@ DemoHeaderInfo ReadDemoHeader(const std::wstring& path) {
 	f.read((char*)head, sizeof(head));
 	if (f.gcount() != (std::streamsize)sizeof(head))
 		return info;
+	if (0 == std::memcmp(head, k_CsgoDemoMagic, sizeof(k_CsgoDemoMagic))) {
+		// Source 1 HL2DEMO header (1072 bytes):
+		//   [8..11]    demo_protocol (int32, 4 for CS:GO)
+		//   [12..15]   network_protocol (int32)
+		//   [536..795] map_name (char[260])
+		//   [1056..1059] playback_time (float)
+		//   [1060..1063] playback_ticks (int32)
+		unsigned char s1[1072];
+		std::memcpy(s1, head, sizeof(head));
+		f.read((char*)(s1 + sizeof(head)), (std::streamsize)(sizeof(s1) - sizeof(head)));
+		if (f.gcount() != (std::streamsize)(sizeof(s1) - sizeof(head)))
+			return info;
+		int32_t demoProto = 0, netProto = 0, ticks = 0;
+		float pbTime = 0.0f;
+		std::memcpy(&demoProto, s1 + 8, sizeof(demoProto));
+		std::memcpy(&netProto, s1 + 12, sizeof(netProto));
+		std::memcpy(&pbTime, s1 + 1056, sizeof(pbTime));
+		std::memcpy(&ticks, s1 + 1060, sizeof(ticks));
+		if (demoProto != 4)
+			return info;
+		const char* mapPtr = (const char*)(s1 + 536);
+		size_t mapLen = 0;
+		while (mapLen < 260 && mapPtr[mapLen] != '\0') ++mapLen;
+		info.map.assign(mapPtr, mapLen);
+		info.networkProtocol = netProto;
+		if (pbTime >= 0.0f && pbTime <= 1.0e7f)
+			info.durationSeconds = (int)pbTime;
+		if (ticks > 0)
+			info.playbackTicks = ticks;
+		info.isCsgo = true;
+		info.ok = true;
+		return info;
+	}
 	if (0 != std::memcmp(head, k_DemoMagic, sizeof(k_DemoMagic)))
 		return info;
 

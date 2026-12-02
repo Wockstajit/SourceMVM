@@ -1,0 +1,576 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"strings"
+
+	"github.com/golang/snappy"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+
+	msg "github.com/markus-wa/demoinfocs-golang/v5/pkg/demoinfocs/msg"
+)
+
+type fieldSpec struct {
+	name       string
+	varType    string
+	baseType   string
+	encoder    string
+	bitCount   int32
+	flags      int32
+	lowValue   float32
+	highValue  float32
+	subSerName string
+	subSerVer  int32
+	qFloat     *qFloatSpec
+}
+
+type serKey struct {
+	name string
+	ver  int32
+}
+
+type serSpec struct {
+	name   string
+	ver    int32
+	fields []*fieldSpec
+	byName map[string]int
+}
+
+type resolvedField struct {
+	path []int
+	spec *fieldSpec
+}
+
+type demoFrame struct {
+	cmd     int32
+	tick    int32
+	payload []byte
+}
+
+type donorSchema struct {
+	signonFrames    []demoFrame
+	fileHeader      *msg.CDemoFileHeader
+	classIDByName   map[string]int32
+	baselineClasses map[string]int32
+	classIDBits     uint32
+	maxClasses      int32
+	serializers     map[serKey]*serSpec
+	latestSer       map[string]*serSpec
+	finalBaselines  []*msg.CDemoStringTablesItemsT
+	worldSpawnGroup *msg.CNETMsg_SpawnGroup_Load
+	eventDescs      map[string]*msg.CMsgSource1LegacyGameEventListDescriptorT
+	ctModelHash     uint64
+	tModelHash      uint64
+	startServerTick uint32
+}
+
+func extractBaseType(varType string) string {
+	t := strings.TrimSuffix(strings.TrimSpace(varType), "*")
+	if i := strings.IndexByte(t, '<'); i >= 0 {
+		t = strings.TrimSpace(t[:i])
+	}
+	if i := strings.IndexByte(t, '['); i >= 0 {
+		t = strings.TrimSpace(t[:i])
+	}
+	return t
+}
+
+func readDemoFrames(path string) ([]byte, error) {
+	return os.ReadFile(path)
+}
+
+func loadDonorSchema(path string) (*donorSchema, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) < 16 || string(data[:8]) != "PBDEMS2\x00" {
+		return nil, fmt.Errorf("donor is not a PBDEMS2 demo")
+	}
+
+	ds := &donorSchema{
+		classIDByName:   make(map[string]int32),
+		baselineClasses: make(map[string]int32),
+		serializers:     make(map[serKey]*serSpec),
+		latestSer:       make(map[string]*serSpec),
+		eventDescs:      make(map[string]*msg.CMsgSource1LegacyGameEventListDescriptorT),
+		ctModelHash:     16117112829760262417,
+		tModelHash:      14379379687539722497,
+		startServerTick: 0,
+	}
+
+	pos := 16
+	pastSync := false
+	gotFirstPacket := false
+	for pos < len(data) {
+		cmdRaw, n := protowire.ConsumeVarint(data[pos:])
+		if n < 0 {
+			break
+		}
+		pos += n
+		tickRaw, n := protowire.ConsumeVarint(data[pos:])
+		if n < 0 {
+			break
+		}
+		pos += n
+		sz, n := protowire.ConsumeVarint(data[pos:])
+		if n < 0 || pos+n+int(sz) > len(data) {
+			break
+		}
+		pos += n
+		payload := data[pos : pos+int(sz)]
+		pos += int(sz)
+
+		cmd := int32(cmdRaw &^ 0x40)
+		comp := (cmdRaw & 0x40) != 0
+		needDecode := !pastSync || !gotFirstPacket || cmd == int32(msg.EDemoCommands_DEM_FullPacket)
+		if !needDecode {
+			continue
+		}
+		if comp {
+			payload, err = snappy.Decode(nil, payload)
+			if err != nil {
+				return nil, fmt.Errorf("snappy decode frame cmd=%d: %w", cmd, err)
+			}
+		} else {
+			cp := make([]byte, len(payload))
+			copy(cp, payload)
+			payload = cp
+		}
+
+		if !pastSync {
+			ds.signonFrames = append(ds.signonFrames, demoFrame{
+				cmd:     cmd,
+				tick:    int32(tickRaw),
+				payload: payload,
+			})
+			switch cmd {
+			case int32(msg.EDemoCommands_DEM_FileHeader):
+				var fh msg.CDemoFileHeader
+				if err := proto.Unmarshal(payload, &fh); err == nil {
+					ds.fileHeader = &fh
+				}
+			case int32(msg.EDemoCommands_DEM_SendTables):
+				var st msg.CDemoSendTables
+				if err := proto.Unmarshal(payload, &st); err == nil {
+					if err := ds.parseSendTables(st.Data); err != nil {
+						return nil, err
+					}
+				}
+			case int32(msg.EDemoCommands_DEM_ClassInfo):
+				var ci msg.CDemoClassInfo
+				if err := proto.Unmarshal(payload, &ci); err == nil {
+					for _, c := range ci.Classes {
+						ds.classIDByName[c.GetNetworkName()] = c.GetClassId()
+					}
+				}
+			case int32(msg.EDemoCommands_DEM_SignonPacket):
+				var dp msg.CDemoPacket
+				if err := proto.Unmarshal(payload, &dp); err == nil {
+					ds.scanNetMsgs(dp.GetData())
+				}
+			case int32(msg.EDemoCommands_DEM_SyncTick):
+				pastSync = true
+			}
+			continue
+		}
+
+		if !gotFirstPacket && cmd == int32(msg.EDemoCommands_DEM_Packet) {
+			gotFirstPacket = true
+			var dp msg.CDemoPacket
+			if err := proto.Unmarshal(payload, &dp); err == nil {
+				ds.scanNetMsgs(dp.GetData())
+			}
+			continue
+		}
+
+		if cmd == int32(msg.EDemoCommands_DEM_FullPacket) {
+			var fp msg.CDemoFullPacket
+			if err := proto.Unmarshal(payload, &fp); err == nil && fp.StringTable != nil {
+				for _, t := range fp.StringTable.Tables {
+					if t.GetTableName() == "instancebaseline" && len(t.Items) >= len(ds.finalBaselines) {
+						ds.finalBaselines = t.Items
+					}
+				}
+			}
+		}
+	}
+
+	if ds.maxClasses == 0 {
+		ds.maxClasses = int32(len(ds.classIDByName))
+	}
+	ds.classIDBits = uint32(math.Log2(float64(ds.maxClasses))) + 1
+	// Record ONLY classes that actually have an instancebaseline entry so CS2 never hits
+	// "FATAL ERROR: GetClassBaseline: FindStringIndex(...) failed."
+	nameByID := make(map[int32]string, len(ds.classIDByName))
+	for name, cid := range ds.classIDByName {
+		nameByID[cid] = name
+	}
+	for _, it := range ds.finalBaselines {
+		var cid int32
+		if _, err := fmt.Sscanf(it.GetStr(), "%d", &cid); err == nil {
+			if name := nameByID[cid]; name != "" {
+				ds.baselineClasses[name] = cid
+			}
+		}
+	}
+	if ds.worldSpawnGroup == nil {
+		return nil, fmt.Errorf("donor demo missing CNETMsg_SpawnGroup_Load")
+	}
+	return ds, nil
+}
+
+func (ds *donorSchema) parseSendTables(raw []byte) error {
+	sz, n := protowire.ConsumeVarint(raw)
+	if n < 0 || n+int(sz) > len(raw) {
+		return fmt.Errorf("invalid sendtables varint")
+	}
+	var fs msg.CSVCMsg_FlattenedSerializer
+	if err := proto.Unmarshal(raw[n:n+int(sz)], &fs); err != nil {
+		return err
+	}
+	sym := fs.Symbols
+	for _, s := range fs.Serializers {
+		sname := sym[s.GetSerializerNameSym()]
+		sver := s.GetSerializerVersion()
+		ss := &serSpec{
+			name:   sname,
+			ver:    sver,
+			fields: make([]*fieldSpec, len(s.FieldsIndex)),
+			byName: make(map[string]int, len(s.FieldsIndex)),
+		}
+		for i, fi := range s.FieldsIndex {
+			f := fs.Fields[fi]
+			fn := sym[f.GetVarNameSym()]
+			ft := sym[f.GetVarTypeSym()]
+			enc := ""
+			if f.VarEncoderSym != nil {
+				enc = sym[f.GetVarEncoderSym()]
+			}
+			sub := ""
+			if f.FieldSerializerNameSym != nil {
+				sub = sym[f.GetFieldSerializerNameSym()]
+			}
+			spec := &fieldSpec{
+				name:       fn,
+				varType:    ft,
+				baseType:   extractBaseType(ft),
+				encoder:    enc,
+				bitCount:   f.GetBitCount(),
+				flags:      f.GetEncodeFlags(),
+				lowValue:   f.GetLowValue(),
+				highValue:  f.GetHighValue(),
+				subSerName: sub,
+				subSerVer:  f.GetFieldSerializerVersion(),
+			}
+			if (spec.baseType == "CNetworkedQuantizedFloat" || spec.baseType == "float32") &&
+				spec.encoder == "" && spec.bitCount > 0 && spec.bitCount < 32 {
+				spec.qFloat = newQFloatSpec(spec.bitCount, spec.flags, spec.lowValue, spec.highValue)
+			}
+			ss.fields[i] = spec
+			// Keep first occurrence if duplicate name (e.g. m_vecX appears twice on CCSPlayerPawn)
+			if _, exists := ss.byName[fn]; !exists {
+				ss.byName[fn] = i
+			}
+		}
+		ds.serializers[serKey{name: sname, ver: sver}] = ss
+		ds.latestSer[sname] = ss
+	}
+	return nil
+}
+
+func (ds *donorSchema) resolve(className string, dotPath string) (*resolvedField, error) {
+	parts := strings.Split(dotPath, ".")
+	ser := ds.latestSer[className]
+	if ser == nil {
+		return nil, fmt.Errorf("unknown serializer %q", className)
+	}
+	path := make([]int, 0, len(parts))
+	var leaf *fieldSpec
+	for i, part := range parts {
+		idx, ok := ser.byName[part]
+		if !ok {
+			return nil, fmt.Errorf("field %q not found in serializer %q (full=%q)", part, ser.name, dotPath)
+		}
+		path = append(path, idx)
+		leaf = ser.fields[idx]
+		if i < len(parts)-1 {
+			if leaf.subSerName == "" {
+				return nil, fmt.Errorf("field %q in %q has no sub-serializer", part, ser.name)
+			}
+			ser = ds.serializers[serKey{name: leaf.subSerName, ver: leaf.subSerVer}]
+			if ser == nil {
+				ser = ds.latestSer[leaf.subSerName]
+			}
+			if ser == nil {
+				return nil, fmt.Errorf("missing sub-serializer %q v%d", leaf.subSerName, leaf.subSerVer)
+			}
+		}
+	}
+	return &resolvedField{path: path, spec: leaf}, nil
+}
+
+// Resolve all occurrences of a field name (e.g. m_vecX appears twice on CCSPlayerPawn).
+func (ds *donorSchema) resolveAllTopLevel(className string, fieldName string) []*resolvedField {
+	ser := ds.latestSer[className]
+	if ser == nil {
+		return nil
+	}
+	var out []*resolvedField
+	for i, f := range ser.fields {
+		if f.name == fieldName {
+			out = append(out, &resolvedField{path: []int{i}, spec: f})
+		}
+	}
+	return out
+}
+
+func (ds *donorSchema) scanNetMsgs(pktData []byte) {
+	bitPos := 0
+	totalBits := len(pktData) * 8
+	readBits := func(n int) uint32 {
+		var out uint32
+		for i := 0; i < n; i++ {
+			bi := bitPos >> 3
+			bit := uint(bitPos & 7)
+			if bi < len(pktData) && (pktData[bi]&(1<<bit)) != 0 {
+				out |= 1 << uint(i)
+			}
+			bitPos++
+		}
+		return out
+	}
+	readUBV := func() uint32 {
+		ret := readBits(6)
+		switch ret & 0x30 {
+		case 16:
+			ret = (ret & 15) | (readBits(4) << 4)
+		case 32:
+			ret = (ret & 15) | (readBits(8) << 4)
+		case 48:
+			ret = (ret & 15) | (readBits(28) << 4)
+		}
+		return ret
+	}
+	readVU32 := func() uint32 {
+		var x, s uint32
+		for {
+			b := readBits(8)
+			x |= (b & 0x7F) << s
+			s += 7
+			if (b&0x80) == 0 || s == 35 {
+				break
+			}
+		}
+		return x
+	}
+	for totalBits-bitPos >= 8 {
+		t := readUBV()
+		sz := int(readVU32())
+		if bitPos+sz*8 > totalBits {
+			break
+		}
+		mb := make([]byte, sz)
+		for j := 0; j < sz; j++ {
+			mb[j] = byte(readBits(8))
+		}
+		switch t {
+		case 40: // CSVCMsg_ServerInfo
+			var si msg.CSVCMsg_ServerInfo
+			if proto.Unmarshal(mb, &si) == nil {
+				ds.maxClasses = si.GetMaxClasses()
+			}
+		case 205: // CMsgSource1LegacyGameEventList
+			var gl msg.CMsgSource1LegacyGameEventList
+			if proto.Unmarshal(mb, &gl) == nil {
+				for _, d := range gl.Descriptors {
+					ds.eventDescs[d.GetName()] = d
+				}
+			}
+		case 8: // CNETMsg_SpawnGroup_Load
+			var sg msg.CNETMsg_SpawnGroup_Load
+			if proto.Unmarshal(mb, &sg) == nil {
+				if ds.worldSpawnGroup == nil && sg.GetSpawngrouphandle() == 1 && sg.GetSpawngroupownerhandle() == 0 {
+					ds.worldSpawnGroup = &sg
+				}
+			}
+		case 4: // CNETMsg_Tick
+			var tk msg.CNETMsg_Tick
+			if proto.Unmarshal(mb, &tk) == nil && tk.GetTick() > ds.startServerTick {
+				ds.startServerTick = tk.GetTick()
+			}
+		}
+	}
+}
+
+// Encode a single field value according to its FlattenedSerializer metadata.
+func encodeFieldValue(w *bitWriter, spec *fieldSpec, val any) error {
+	// Special field-name encoder: m_iClip1 writes val+1
+	if spec.name == "m_iClip1" {
+		v := toInt64(val)
+		w.writeVarUint32(uint32(v + 1))
+		return nil
+	}
+	switch spec.baseType {
+	case "bool":
+		b, _ := val.(bool)
+		w.writeBool(b)
+	case "int8", "int16", "int32", "HSequence", "CEntityIndex", "NPC_STATE", "StanceType_t":
+		w.writeVarInt32(int32(toInt64(val)))
+	case "uint8", "uint16", "uint32", "CHandle", "EHandle", "CEntityHandle",
+		"CGameSceneNodeHandle", "Color", "CUtlStringToken", "MoveType_t",
+		"MoveCollide_t", "RenderMode_t", "RenderFx_t", "SolidType_t",
+		"WeaponState_t", "PlayerConnectedState", "item_definition_index_t",
+		"CSPlayerState", "CSWeaponMode", "CPlayerSlot":
+		w.writeVarUint32(uint32(toUint64(val)))
+	case "uint64", "CStrongHandle", "ResourceId_t", "itemid_t":
+		if spec.encoder == "fixed64" {
+			w.writeLeUint64(toUint64(val))
+		} else {
+			w.writeVarUint64(toUint64(val))
+		}
+	case "char", "CUtlString", "CUtlSymbolLarge", "CGlobalSymbol":
+		s, _ := val.(string)
+		w.writeString(s)
+	case "float32", "CNetworkedQuantizedFloat":
+		fv := toFloat32(val)
+		switch spec.encoder {
+		case "coord":
+			w.writeCoord(fv)
+		case "simtime":
+			w.writeVarUint32(uint32(math.Round(float64(fv) * 64.0)))
+		default:
+			if spec.qFloat != nil {
+				spec.qFloat.encode(w, fv)
+			} else {
+				w.writeFloat32(fv)
+			}
+		}
+	case "GameTime_t":
+		w.writeFloat32(toFloat32(val))
+	case "QAngle":
+		a, ok := val.([3]float32)
+		if !ok {
+			return fmt.Errorf("expected [3]float32 for QAngle %s", spec.name)
+		}
+		if spec.encoder == "qangle_precise" {
+			w.writeQAnglePrecise(a[0], a[1], a[2])
+		} else if spec.bitCount > 0 {
+			w.writeAngle(a[0], uint32(spec.bitCount))
+			w.writeAngle(a[1], uint32(spec.bitCount))
+			w.writeAngle(a[2], uint32(spec.bitCount))
+		} else {
+			w.writeBool(a[0] != 0)
+			w.writeBool(a[1] != 0)
+			w.writeBool(a[2] != 0)
+			if a[0] != 0 {
+				w.writeCoord(a[0])
+			}
+			if a[1] != 0 {
+				w.writeCoord(a[1])
+			}
+			if a[2] != 0 {
+				w.writeCoord(a[2])
+			}
+		}
+	case "Vector", "VectorWS":
+		v, ok := val.([3]float32)
+		if !ok {
+			return fmt.Errorf("expected [3]float32 for Vector %s", spec.name)
+		}
+		for i := 0; i < 3; i++ {
+			if spec.qFloat != nil {
+				spec.qFloat.encode(w, v[i])
+			} else if spec.encoder == "coord" {
+				w.writeCoord(v[i])
+			} else {
+				w.writeFloat32(v[i])
+			}
+		}
+	default:
+		// Default fallback: unsigned varint32 (covers enums like PlayerConnectedState, etc.)
+		w.writeVarUint32(uint32(toUint64(val)))
+	}
+	return nil
+}
+
+func toInt64(v any) int64 {
+	switch x := v.(type) {
+	case int:
+		return int64(x)
+	case int32:
+		return int64(x)
+	case int64:
+		return x
+	case uint32:
+		return int64(x)
+	case uint64:
+		return int64(x)
+	case uint8:
+		return int64(x)
+	case uint16:
+		return int64(x)
+	}
+	return 0
+}
+
+func toUint64(v any) uint64 {
+	switch x := v.(type) {
+	case int:
+		return uint64(x)
+	case int32:
+		return uint64(x)
+	case int64:
+		return uint64(x)
+	case uint32:
+		return uint64(x)
+	case uint64:
+		return x
+	case uint8:
+		return uint64(x)
+	case uint16:
+		return uint64(x)
+	}
+	return 0
+}
+
+func toFloat32(v any) float32 {
+	switch x := v.(type) {
+	case float32:
+		return x
+	case float64:
+		return float32(x)
+	case int:
+		return float32(x)
+	}
+	return 0
+}
+
+// Helper to build a netmessage stream inside CDemoPacket.Data
+type netPacketBuilder struct {
+	w bitWriter
+}
+
+func (b *netPacketBuilder) addMsg(msgType uint32, m proto.Message) error {
+	raw, err := proto.Marshal(m)
+	if err != nil {
+		return err
+	}
+	b.w.writeUBitVar(msgType)
+	b.w.writeVarUint32(uint32(len(raw)))
+	b.w.writeBytes(raw)
+	return nil
+}
+
+func (b *netPacketBuilder) addRaw(msgType uint32, raw []byte) {
+	b.w.writeUBitVar(msgType)
+	b.w.writeVarUint32(uint32(len(raw)))
+	b.w.writeBytes(raw)
+}
+
+func (b *netPacketBuilder) bytes() []byte {
+	return b.w.bytes()
+}
