@@ -314,7 +314,9 @@ std::string CameraTimelineHud::BuildStateJson() {
 	o << ",\"playing\":" << ((cp.IsPlaying() || cp.PlaybackPending()) ? "true" : "false");
 	// Chrome-out-of-capture: an active render job hides the timeline chrome exactly like the
 	// camera-path preview's Tab-hide does, riding the same JS gate.
-	o << ",\"previewHudHidden\":" << ((cp.PreviewHudHidden() || RenderSessionDriver_WantsChromeHidden()) ? "true" : "false");
+	const bool captureHud = RenderSessionDriver_WantsChromeHidden();
+	o << ",\"captureHud\":" << (captureHud ? "true" : "false");
+	o << ",\"previewHudHidden\":" << ((cp.PreviewHudHidden() || captureHud) ? "true" : "false");
 	// The SHARED cursor, not CameraPath's private scrub flag: the graph editor's ruler writes the
 	// same one, so dragging there moves this bar's readout and slider too (Movie/TimelinePlayhead.h).
 	o << ",\"scrubbing\":" << (TimelinePlayhead_Scrubbing() ? "true" : "false");
