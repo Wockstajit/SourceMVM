@@ -1,7 +1,11 @@
+<p align="center">
+  <img src="SourceMovieMakerLauncher/build-resources/icon.png" alt="SOURCE:MVM icon" width="128">
+</p>
+
 <h1 align="center">SOURCE:MVM</h1>
 
 <p align="center">
-  <strong>A Windows toolkit for cinematics, demo replays and camera work inside the game.</strong><br>
+  <strong>A movie-making, editing and demo toolkit for Counter-Strike 2, running inside the game.</strong><br>
   Built on <a href="https://github.com/advancedfx/advancedfx">HLAE / advancedfx</a>, with native Panorama UI drawn inside the running game.
 </p>
 
