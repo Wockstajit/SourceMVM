@@ -48,12 +48,16 @@ type grenadeEntity struct {
 	snapshot      projSnap
 	index, serial int32
 	until         uint32
+	smoke         *nativeSmoke
+	smokeStart    uint32
+	smokeFrame    int
 }
 
 type grenadeReplay struct {
-	active     map[int]grenadeEntity
-	nextSerial int32
-	round      int
+	active       map[int]grenadeEntity
+	nextSerial   int32
+	round        int
+	nativeSmokes []nativeSmoke
 }
 
 func (replay *grenadeReplay) sync(ds *donorSchema, frame tickFrame, tick uint32) []entityOp {
@@ -158,6 +162,8 @@ func (replay *grenadeReplay) sync(ds *donorSchema, frame tickFrame, tick uint32)
 				if !detonates {
 					set("m_bDidSmokeEffect", false)
 					set("m_nSmokeEffectTickBegin", int32(0))
+					set("m_nVoxelFrameDataSize", int32(0))
+					set("m_nVoxelUpdate", int32(0))
 				}
 				set("m_nRandomSeed", int32(0))
 				color := [3]float32{180, 129, 50}
@@ -174,7 +180,14 @@ func (replay *grenadeReplay) sync(ds *donorSchema, frame tickFrame, tick uint32)
 				entity.until = tick + 18*64
 				set("m_bDidSmokeEffect", true)
 				set("m_nSmokeEffectTickBegin", int32(tick))
-				set("m_vSmokeDetonationPos", effect.position)
+				entity.smoke = findNativeSmoke(replay.nativeSmokes, effect.position)
+				entity.smokeStart = tick
+				position := effect.position
+				if entity.smoke != nil {
+					position = entity.smoke.origin
+					set("m_nRandomSeed", entity.smoke.seed)
+				}
+				set("m_vSmokeDetonationPos", position)
 			} else {
 				// Native HE/flash entities stay around briefly after the effect is sent.
 				entity.until = tick + 16
@@ -187,6 +200,20 @@ func (replay *grenadeReplay) sync(ds *donorSchema, frame tickFrame, tick uint32)
 				set("m_vecExplodeEffectOrigin", effect.position)
 				set("m_fEffects", uint32(32))
 				set("CBodyComponent.m_MeshGroupMask", uint64(0))
+			}
+		}
+		if smoke := entity.smoke; smoke != nil && entity.smokeFrame < len(smoke.frames) {
+			frame := smoke.frames[entity.smokeFrame]
+			if tick-entity.smokeStart >= frame.elapsed {
+				var previous []byte
+				if entity.smokeFrame > 0 {
+					previous = smoke.frames[entity.smokeFrame-1].voxels
+				}
+				field, _ := ds.resolve(class, "m_VoxelFrameData")
+				updates = appendSmokeVoxels(updates, field, smoke.capacity, frame.voxels, previous)
+				set("m_nVoxelFrameDataSize", int32(len(frame.voxels)))
+				set("m_nVoxelUpdate", frame.update)
+				entity.smokeFrame++
 			}
 		}
 		if class == "CInferno" {

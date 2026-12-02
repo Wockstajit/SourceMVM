@@ -14,6 +14,16 @@ type mapSky struct {
 	Surface       *skySurface
 	SkyboxSurface *skySurface
 	Camera        *skyCamera
+	Brushes       []mapBrush
+}
+
+type mapBrush struct {
+	Model      string
+	Origin     [3]float32
+	Angles     [3]float32
+	Color      [3]uint8
+	Alpha      uint8
+	RenderMode uint32
 }
 
 type skySurface struct {
@@ -125,7 +135,7 @@ func (sky mapSky) entityOps(ds *donorSchema, worldGroupID uint32) ([]entityOp, e
 	add := func(class string, index int32, spawnGroup uint32, fields map[string]any) error {
 		id, ok := ds.baselineClasses[class]
 		if !ok {
-			return fmt.Errorf("donor is missing the %s baseline for the target sky", class)
+			return fmt.Errorf("donor is missing the %s baseline for the target map", class)
 		}
 		var updates []fieldUpdate
 		for name, value := range fields {
@@ -179,6 +189,30 @@ func (sky mapSky) entityOps(ds *donorSchema, worldGroupID uint32) ([]entityOp, e
 			"maxdensity":      camera.FogDensity,
 			"HDRColorScale":   float32(1),
 			"locallightscale": float32(1),
+		}); err != nil {
+			return nil, err
+		}
+	}
+	// Keep map-owned brush entities clear of actor, weapon, and grenade slots.
+	const firstBrushIndex, entityLimit = 3000, 4096
+	if len(sky.Brushes) > entityLimit-firstBrushIndex {
+		return nil, fmt.Errorf("too many authored brush entities: %d", len(sky.Brushes))
+	}
+	for i, brush := range sky.Brushes {
+		cx, x := worldToCellVec(float64(brush.Origin[0]))
+		cy, y := worldToCellVec(float64(brush.Origin[1]))
+		cz, z := worldToCellVec(float64(brush.Origin[2]))
+		if err := add("CFuncBrush", int32(firstBrushIndex+i), 1, map[string]any{
+			"CBodyComponent.m_cellX": cx, "CBodyComponent.m_vecX": x,
+			"CBodyComponent.m_cellY": cy, "CBodyComponent.m_vecY": y,
+			"CBodyComponent.m_cellZ": cz, "CBodyComponent.m_vecZ": z,
+			"CBodyComponent.m_angRotation":   brush.Angles,
+			"CBodyComponent.m_hModel":        resourceID(brush.Model),
+			"CBodyComponent.m_MeshGroupMask": ^uint64(0),
+			"CBodyComponent.m_flScale":       float32(1),
+			"m_clrRender":                    rgba(brush.Color)&0x00ffffff | uint32(brush.Alpha)<<24,
+			"m_nRenderMode":                  brush.RenderMode,
+			"m_fEffects":                     uint32(0),
 		}); err != nil {
 			return nil, err
 		}

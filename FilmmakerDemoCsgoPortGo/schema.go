@@ -528,7 +528,11 @@ func encodeFieldValue(w *bitWriter, spec *fieldSpec, val any) error {
 		"MoveCollide_t", "RenderMode_t", "RenderFx_t", "SolidType_t",
 		"WeaponState_t", "PlayerConnectedState", "item_definition_index_t",
 		"CSPlayerState", "CSWeaponMode", "CPlayerSlot":
-		w.writeVarUint32(uint32(toUint64(val)))
+		if spec.encoder == "fixed8" {
+			w.writeBits(toUint64(val), 8)
+		} else {
+			w.writeVarUint32(uint32(toUint64(val)))
+		}
 	case "uint64", "CStrongHandle", "ResourceId_t", "itemid_t":
 		if spec.encoder == "fixed64" {
 			w.writeLeUint64(toUint64(val))

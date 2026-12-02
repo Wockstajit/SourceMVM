@@ -92,6 +92,21 @@ int main() {
 		Check(Near(PhaseClockStep(s, 0.0, 0.009), 0.0), "a settled pause issues exactly nothing");
 	}
 
+	// At 15 FPS a render commonly covers four or five ticks. A 50 ms cap on every
+	// step would lose at least a quarter of the animation time.
+	{
+		PhaseClockState s;
+		double issued = 0, demo = 0;
+		for (int i = 0; i < 450; ++i) {
+			const double dt = i % 15 < 4 ? 5 * tick : 4 * tick;
+			const double step = PhaseClockStep(s, dt, 1.0 / 15.0);
+			Check(step > 0.06 && step < 0.074, "low-FPS phase follows rendered frames across several ticks");
+			issued += step;
+			demo += dt;
+		}
+		Check(std::fabs(issued - demo) < kPhaseClockMaxLead, "low-FPS playback keeps its animation phase");
+	}
+
 	// Slow motion is NOT a stall: ticks are far apart in wall time but they do keep arriving,
 	// which is exactly why the stall window is learned from the observed interval.
 	{

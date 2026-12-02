@@ -1665,7 +1665,9 @@ func main() {
 	probeOut := flag.String("probe-paths", "", "Fast probe mode: write CS:GO walk paths & metadata JSON and exit")
 	targetMap := flag.String("map", "de_cache_d", "Target CS2 map name")
 	addonID := flag.String("addon", "", "Optional CS2 Workshop addon ID")
+	smokeCapture := flag.String("native-smoke-demo", "", "Native CS2 capture of smoke detonations on the target map")
 	skyConfig := flag.String("map-sky", "", "JSON metadata for the target map's authored sky")
+	scenePath := flag.String("map-scene-file", "", "JSON file describing the target map's authored environment")
 	offX := flag.Float64("ox", 0, "Alignment X offset")
 	offY := flag.Float64("oy", 0, "Alignment Y offset")
 	offZ := flag.Float64("oz", 0, "Alignment Z offset")
@@ -1759,6 +1761,13 @@ func main() {
 		syntheticWeaponBaselines[class] = true
 	}
 	var sky mapSky
+	if *scenePath != "" {
+		data, err := os.ReadFile(*scenePath)
+		if err != nil {
+			fail(fmt.Sprintf("target map metadata: %v", err))
+		}
+		*skyConfig = string(data)
+	}
 	if *skyConfig != "" {
 		if err := json.Unmarshal([]byte(*skyConfig), &sky); err != nil {
 			fail(fmt.Sprintf("target sky: %v", err))
@@ -1766,6 +1775,28 @@ func main() {
 	}
 	if sky.World != "" && ds.skyboxSpawnGroup == nil {
 		fail("donor demo is missing a recorded 3D skybox spawn group")
+	}
+	var mapClasses []string
+	if sky.Surface != nil || sky.SkyboxSurface != nil {
+		mapClasses = append(mapClasses, "CEnvSky")
+	}
+	if sky.Camera != nil {
+		mapClasses = append(mapClasses, "CSkyCamera")
+	}
+	if len(sky.Brushes) > 0 {
+		mapClasses = append(mapClasses, "CFuncBrush")
+	}
+	for _, class := range mapClasses {
+		if _, present := ds.baselineClasses[class]; !present {
+			id, found := ds.classIDByName[class]
+			if !found {
+				fail(fmt.Sprintf("donor has no native %s map class", class))
+			}
+			ds.baselineClasses[class] = id
+			ds.finalBaselines = append(ds.finalBaselines, &msg.CDemoStringTablesItemsT{
+				Str: proto.String(strconv.Itoa(int(id))), Data: emptyBaseline.bytes(),
+			})
+		}
 	}
 	skyEntities, err := sky.entityOps(ds, ds.skyboxSpawnGroup.GetWorldgroupid())
 	if err != nil {
@@ -1782,6 +1813,25 @@ func main() {
 	}
 	if len(frames) == 0 {
 		fail("CS:GO demo produced 0 playable frames")
+	}
+	var nativeSmokes []nativeSmoke
+	if *smokeCapture != "" {
+		nativeSmokes, err = loadNativeSmoke(*smokeCapture, *targetMap, *addonID)
+		if err != nil {
+			fail(err.Error())
+		}
+		for _, name := range []string{"m_VoxelFrameData", "m_nVoxelFrameDataSize", "m_nVoxelUpdate"} {
+			if _, err := ds.resolve("CSmokeGrenadeProjectile", name); err != nil {
+				fail(fmt.Sprintf("native smoke requires %s: %v", name, err))
+			}
+		}
+		for _, frame := range frames {
+			for _, effect := range frame.detonations {
+				if effect.class == "CSmokeGrenadeProjectile" && findNativeSmoke(nativeSmokes, effect.position) == nil {
+					fail(fmt.Sprintf("native smoke capture is missing the detonation at %.3f %.3f %.3f", effect.position[0], effect.position[1], effect.position[2]))
+				}
+			}
+		}
 	}
 	if !*jsonOut {
 		fmt.Printf("   Captured %d players, %d 64Hz frames (%.1fs)\n", len(metas), len(frames), float64(len(frames))/64.0)
@@ -1930,6 +1980,9 @@ func main() {
 			seenResources[resource] = true
 			resources = append(resources, resource)
 		}
+	}
+	for _, brush := range sky.Brushes {
+		addResource(brush.Model)
 	}
 	for _, frame := range frames {
 		for _, effect := range frame.detonations {
@@ -2092,7 +2145,7 @@ func main() {
 		weaponAnimSecondary = uint32(101)
 	)
 	var prevFrame tickFrame
-	grenades := grenadeReplay{active: make(map[int]grenadeEntity)}
+	grenades := grenadeReplay{active: make(map[int]grenadeEntity), nativeSmokes: nativeSmokes}
 
 	addField := func(list *[]fieldUpdate, rf *resolvedField, v any) {
 		if rf != nil {
@@ -2133,6 +2186,7 @@ func main() {
 		addField(updates, optRes(class, "m_nSubclassID"), weaponSubclassID(definition))
 		addField(updates, optRes(class, "CBodyComponent.m_flScale"), float32(1))
 		addField(updates, optRes(class, "m_iItemDefinitionIndex"), uint32(definition))
+		addField(updates, optRes(class, "CBodyComponent.m_MeshGroupMask"), recordedWeaponMesh(definition))
 		if syntheticWeaponBaselines[class] {
 			addField(updates, optRes(class, "CBodyComponent.m_nAnimationAlgorithm"), uint32(6))
 			addField(updates, optRes(class, "m_bAnimGraphUpdateEnabled"), true)
@@ -2147,16 +2201,6 @@ func main() {
 		}
 	}
 	setWeaponItem := func(updates *[]fieldUpdate, class string, item weaponItem) {
-		meshMask := ^uint64(0)
-		if paintKit := item.paintKitID(); paintKit > 0 && class != "CKnife" {
-			if legacy, known := appearance.legacyKits[paintKit]; known {
-				meshMask = 1
-				if legacy {
-					meshMask = 2
-				}
-			}
-		}
-		addField(updates, optRes(class, "CBodyComponent.m_MeshGroupMask"), meshMask)
 		addField(updates, optRes(class, "m_bInitialized"), true)
 		addField(updates, optRes(class, "m_OriginalOwnerXuidLow"), item.ownerLow)
 		addField(updates, optRes(class, "m_OriginalOwnerXuidHigh"), item.ownerHigh)

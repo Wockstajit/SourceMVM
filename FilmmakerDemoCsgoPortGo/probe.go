@@ -166,11 +166,12 @@ func findDonorDemo(cs2Dir string) string {
 			continue
 		}
 		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".dem") {
+			name := strings.ToLower(e.Name())
+			if e.IsDir() || !strings.HasSuffix(name, ".dem") {
 				continue
 			}
-			// Skip our own generated csgo_port outputs
-			if strings.HasPrefix(strings.ToLower(e.Name()), "csgo_port_") {
+			// Converted demos and smoke captures are not schema donors.
+			if strings.HasPrefix(name, "csgo_port_") || strings.HasSuffix(name, ".native-smoke.dem") {
 				continue
 			}
 			full := filepath.Join(d, e.Name())

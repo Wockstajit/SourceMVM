@@ -57,7 +57,7 @@ func TestLoadDonorSchemaWithRecoveryWorld(t *testing.T) {
 	}
 }
 
-func TestWeaponAppearanceResolvesPrefabModelAndPaintFlag(t *testing.T) {
+func TestWeaponAppearanceResolvesPrefabModel(t *testing.T) {
 	const schema = `"items_game" {
 		"prefabs" {
 			"weapon_fiveseven_prefab" {
@@ -79,8 +79,18 @@ func TestWeaponAppearanceResolvesPrefabModelAndPaintFlag(t *testing.T) {
 	if appearance.models[3] != "weapons/models/fiveseven/weapon_pist_fiveseven.vmdl" {
 		t.Fatalf("wrong model for definition 3: %q", appearance.models[3])
 	}
-	if !appearance.legacyKits[585] || appearance.legacyKits[415] || len(appearance.legacyKits) != 2 {
-		t.Fatalf("wrong paint mesh flags: %v", appearance.legacyKits)
+}
+
+func TestRecordedWeaponMeshSelectsLegacyGeometry(t *testing.T) {
+	for _, def := range []int{3, 7, 9, 32, 60, 61} {
+		if got := recordedWeaponMesh(def); got != 2 {
+			t.Errorf("definition %d uses mesh %d, want legacy mesh", def, got)
+		}
+	}
+	for _, def := range []int{31, 42, 45, 508} {
+		if got := recordedWeaponMesh(def); got != ^uint64(0) {
+			t.Errorf("single-body definition %d uses mesh %d", def, got)
+		}
 	}
 }
 

@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,8 +13,7 @@ import (
 )
 
 type weaponAppearance struct {
-	legacyKits map[int]bool
-	models     map[int]string
+	models map[int]string
 }
 
 // Read the target version's econ schema without extracting or modifying the game install.
@@ -108,7 +106,7 @@ func parseWeaponAppearance(data []byte) (weaponAppearance, error) {
 	// Only braces, decimal IDs and fixed keys are used. Other quoted KV1 values
 	// can contain Valve-specific escapes that do not follow Go's string syntax.
 	scan.Error = func(*scanner.Scanner, string) {}
-	appearance := weaponAppearance{legacyKits: make(map[int]bool), models: make(map[int]string)}
+	appearance := weaponAppearance{models: make(map[int]string)}
 	type modelEntry struct{ prefab, world, player string }
 	items, prefabs := make(map[string]modelEntry), make(map[string]modelEntry)
 	var readBlock func([]string) error
@@ -132,16 +130,6 @@ func parseWeaponAppearance(data []byte) (weaponAppearance, error) {
 				continue
 			}
 			value := strings.Trim(scan.TokenText(), `"`)
-			if section[1] == "paint_kits" {
-				if id, err := strconv.Atoi(section[2]); err == nil {
-					if key == "use_legacy_model" {
-						appearance.legacyKits[id] = value == "1"
-					} else if _, seen := appearance.legacyKits[id]; !seen {
-						appearance.legacyKits[id] = false
-					}
-				}
-				continue
-			}
 			entries := items
 			switch section[1] {
 			case "prefabs":
@@ -193,17 +181,25 @@ func parseWeaponAppearance(data []byte) (weaponAppearance, error) {
 			appearance.models[id] = model
 		}
 	}
-	if len(appearance.legacyKits) == 0 {
-		return weaponAppearance{}, fmt.Errorf("no paint kits found in items_game.txt")
+	if len(appearance.models) == 0 {
+		return weaponAppearance{}, fmt.Errorf("no weapon models found in items_game.txt")
 	}
 	return appearance, nil
 }
 
-func (item weaponItem) paintKitID() int {
-	for _, attribute := range item.attributes {
-		if attribute.definition == 6 {
-			return int(math.Float32frombits(attribute.raw))
-		}
+func recordedWeaponMesh(definition int) uint64 {
+	// These CS:GO firearm models expose body_hd at bit 0 and body_legacy
+	// at bit 1 in CS2. A replay preserves the original geometry regardless
+	// of the CS2 paint kit's preferred mesh.
+	switch definition {
+	case 1, 2, 3, 4, 30, 32, 36, 61, 63, 64, // pistols
+		7, 8, 10, 13, 16, 39, 60, // rifles
+		9, 11, 38, 40, // sniper rifles
+		17, 19, 23, 24, 26, 33, 34, // SMGs
+		25, 27, 29, 35, // shotguns
+		14, 28: // machine guns
+		return 1 << 1
 	}
-	return int(item.paintKit)
+	// Knives, grenades, and equipment keep their single native body.
+	return ^uint64(0)
 }

@@ -447,7 +447,7 @@ struct ConvertResult {
 	std::string error;
 };
 
-std::string BuildMapSkyConfig(MapData::MapSources& sources) {
+std::string BuildMapSceneConfig(MapData::MapSources& sources) {
 	const auto entities = MapData::ReadMapEntities(*sources.package);
 	const auto skybox = MapData::FindSkyboxWorld(entities);
 	const auto writeVector = [](const std::array<float, 3>& values) {
@@ -491,6 +491,24 @@ std::string BuildMapSkyConfig(MapData::MapSources& sources) {
 			break;
 		}
 	}
+	json << ",\"Brushes\":[";
+	bool firstBrush = true;
+	for (const auto& entity : entities) {
+		if (entity.String("classname") != "func_brush" || entity.Integer("startdisabled", 0)) continue;
+		if (fs::path(entity.resource).filename() != "default_ents.vents_c") continue;
+		const auto model = entity.String("model");
+		const auto renderMode = entity.Integer("rendermode", 0);
+		if (fs::path(model).extension() != ".vmdl" || renderMode == 10) continue;
+		if (!firstBrush) json << ',';
+		firstBrush = false;
+		json << "{\"Model\":\"" << MapData::JsonEscape(model) << "\""
+			<< ",\"Origin\":" << writeVector(entity.Vector("origin"))
+			<< ",\"Angles\":" << writeVector(entity.Vector("angles"))
+			<< ",\"Color\":" << writeColor(entity.Vector("rendercolor", {255, 255, 255}))
+			<< ",\"Alpha\":" << std::clamp(entity.Integer("renderamt", 255), 0, 255)
+			<< ",\"RenderMode\":" << std::max(0, renderMode) << '}';
+	}
+	json << ']';
 	json << "}";
 	return json.str();
 }
@@ -504,18 +522,25 @@ ConvertResult RunConvertJob(std::wstring original, std::string map, std::string 
 		return r;
 	}
 	const std::wstring projDir = DemoProjectStore_EnsureProjectDirectory(ProjectGame::Cs2, original);
-	char tag[128];
-	snprintf(tag, sizeof(tag), "csgo_port_%s_%s_%d_%d_%d_%d.dem",
+	std::error_code ec;
+	auto smokePath = fs::path(original);
+	const auto smokeSuffix = "." + map + (addon.empty() ? "" : "." + addon) + ".native-smoke.dem";
+	smokePath.replace_extension(Utf8ToWide(smokeSuffix));
+	const bool hasSmokeCapture = fs::is_regular_file(smokePath, ec);
+
+	char tag[160];
+	snprintf(tag, sizeof(tag), "csgo_port_%s_%s_%d_%d_%d_%d%s.dem",
 		map.c_str(), addon.empty() ? "official" : addon.c_str(),
-		int(std::lround(align.x)), int(std::lround(align.y)), int(std::lround(align.z)), int(std::lround(align.yaw)));
+		int(std::lround(align.x)), int(std::lround(align.y)), int(std::lround(align.z)), int(std::lround(align.yaw)),
+		hasSmokeCapture ? "_smoke" : "");
 	const fs::path outPath = fs::path(projDir) / Utf8ToWide(tag);
 
-	std::error_code ec;
 	if (fs::exists(outPath, ec) && fs::file_size(outPath, ec) > 65536) {
 		const auto srcTime = fs::last_write_time(original, ec);
 		const auto dstTime = !ec ? fs::last_write_time(outPath, ec) : fs::file_time_type::min();
 		const auto helperTime = !ec ? fs::last_write_time(exe, ec) : fs::file_time_type::max();
-		if (!ec && dstTime >= srcTime && dstTime >= helperTime) {
+		const auto smokeTime = !ec && hasSmokeCapture ? fs::last_write_time(smokePath, ec) : fs::file_time_type::min();
+		if (!ec && dstTime >= srcTime && dstTime >= helperTime && dstTime >= smokeTime) {
 			r.ok = true;
 			r.ported = outPath.wstring();
 			return r;
@@ -523,10 +548,15 @@ ConvertResult RunConvertJob(std::wstring original, std::string map, std::string 
 	}
 
 	const fs::path cs2Root = MapData::ResolveCs2Root();
-	std::string skyConfig;
+	auto scenePath = outPath;
+	scenePath.replace_extension(L".map-scene.json");
 	try {
 		auto sources = MapData::OpenMapSources(cs2Root, map, addon);
-		skyConfig = BuildMapSkyConfig(sources);
+		const auto sceneConfig = BuildMapSceneConfig(sources);
+		std::ofstream scene(scenePath, std::ios::binary | std::ios::trunc);
+		scene << sceneConfig;
+		scene.close();
+		if (!scene) throw MapData::MapDataError("Could not write target map metadata");
 	} catch (const std::exception& e) {
 		r.error = e.what();
 		return r;
@@ -538,7 +568,8 @@ ConvertResult RunConvertJob(std::wstring original, std::string map, std::string 
 		 << L" -map " << QuoteArg(Utf8ToWide(map))
 		 << L" -json";
 	if (!addon.empty()) args << L" -addon " << QuoteArg(Utf8ToWide(addon));
-	args << L" -map-sky " << QuoteArg(Utf8ToWide(skyConfig));
+	args << L" -map-scene-file " << QuoteArg(scenePath.wstring());
+	if (hasSmokeCapture) args << L" -native-smoke-demo " << QuoteArg(smokePath.wstring());
 	if (!cs2Root.empty()) args << L" -cs2-dir " << QuoteArg(cs2Root.wstring());
 	char num[128];
 	snprintf(num, sizeof(num), " -ox %.2f -oy %.2f -oz %.2f -oyaw %.2f", align.x, align.y, align.z, align.yaw);
