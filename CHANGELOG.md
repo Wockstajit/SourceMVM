@@ -5,6 +5,34 @@ so every release heading keeps the form `## <version> - <date>` (a hotfix is `##
 and every change is one `- ` bullet under a `### ` group. Releases older than 0.2.0 are on the
 [releases page](https://github.com/Wockstajit/SourceMVM/releases).
 
+## 0.4.3 - 2026-12-01
+
+### CS2 update
+
+- Updated the kill-feed (death message) and shadow signatures for the CS2 1.42.0.1 update, removing
+  the signature error popups at launch.
+
+### Rendering
+
+- ReShade effects stay included in renders after updates or ReShade reinstalls. Starting CS2 with
+  Use DLSS 5 on now refreshes the bundled ReShade DLL, removes stray ReShade `dxgi.dll` proxies in
+  the private folder, keeps the private folder in `AddonPath`, and re-enables the SOURCE:MVM add-on
+  if it was disabled in `ReShade.ini`.
+
+### Crash fixes
+
+- Shader compilation no longer crashes CS2 with an out-of-memory abort on 16 GB PCs, caps parallel
+  background compiles, waits when commit memory is tight, stops keeping up to 512 MB of raw shader
+  bytecode unless debug logging is on, and drains worker threads cleanly when quitting CS2.
+- Fixed a crash during shutdown or window/swapchain teardown when `g_pSwapChain` was released.
+- Fixed a crash in sky orientation checks when loading or seeking a demo over non-spatial entities.
+- Bounds-checked smoke shader bytecode scanning so malformed shaders cannot crash compilation.
+
+### Demo playback
+
+- Fixed the demo bar scrub slider getting stuck when a mouse release was missed, which could stop
+  pause/play or seeks from working until the slider was clicked again.
+
 ## 0.4.2 - 2026-11-22
 
 ### CS2 update
