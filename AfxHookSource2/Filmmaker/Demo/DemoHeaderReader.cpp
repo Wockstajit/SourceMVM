@@ -37,18 +37,24 @@ bool ReadPacketFraming(ProtobufReader& r, uint32_t& cmd, const uint8_t*& payload
 // Extracts map_name (5), network_protocol (2) and build_num (13) from a CDemoFileHeader
 // payload. One pass: the protocol/build are what DemoRepair classifies on, and pulling them
 // here keeps that classification free -- this packet is read for the map regardless.
-void ParseFileHeader(const uint8_t* data, size_t len, std::string& outMap,
-		int& outProtocol, int& outBuild) {
+void ParseFileHeader(const uint8_t* data, size_t len, DemoHeaderInfo& out) {
 	ProtobufReader r(data, len);
 	uint32_t field; PbWire wire;
 	while (r.ReadTag(field, wire)) {
 		if (field == 5 && wire == PbWire::LengthDelimited) {
 			const uint8_t* p; size_t l;
-			if (r.ReadBytes(p, l)) { outMap.assign((const char*)p, l); continue; }
+			if (r.ReadBytes(p, l)) { out.map.assign((const char*)p, l); continue; }
 			return;
 		}
-		if (field == 2 && wire == PbWire::Varint) { outProtocol = (int)r.ReadVarint(); continue; }
-		if (field == 13 && wire == PbWire::Varint) { outBuild = (int)r.ReadVarint(); continue; }
+		if (field == 3 && wire == PbWire::LengthDelimited) {
+			const uint8_t* p; size_t l;
+			constexpr char converterName[] = "SOURCE:MVM CS:GO Port";
+			if (!r.ReadBytes(p, l)) return;
+			out.isCsgoPort = l == sizeof(converterName) - 1 && 0 == std::memcmp(p, converterName, l);
+			continue;
+		}
+		if (field == 2 && wire == PbWire::Varint) { out.networkProtocol = (int)r.ReadVarint(); continue; }
+		if (field == 13 && wire == PbWire::Varint) { out.buildNum = (int)r.ReadVarint(); continue; }
 		r.SkipField(wire);
 	}
 }
@@ -144,7 +150,7 @@ DemoHeaderInfo ReadDemoHeader(const std::wstring& path) {
 		if (ReadPacketFraming(r, cmd, payload, payloadLen)
 			&& (cmd & ~k_DemCompressedFlag) == k_DemFileHeader
 			&& 0 == (cmd & k_DemCompressedFlag)) {
-			ParseFileHeader(payload, payloadLen, info.map, info.networkProtocol, info.buildNum);
+			ParseFileHeader(payload, payloadLen, info);
 		}
 	}
 

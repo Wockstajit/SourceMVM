@@ -5,6 +5,7 @@
 #include "ScrubFrameCache.h"           // backward drags over played ticks are shown from the cache
 #include "TimelinePlayhead.h"          // auto-release also drops a stuck playhead scrub
 #include "../Debug/MvmDebugLog.h"
+#include "../Demo/DemoHeaderReader.h"
 #include "../Demo/PlayingDemoPath.h"
 #include "../Demo/DemoProjectStoreMath.h" // IsKeyframedCopyFileName: either slot of a keyframed copy
 #include "../AltEnvironment/AltEnvironment.h" // IsKeyframedCopy
@@ -41,6 +42,7 @@ namespace {
 // net far above any real landing.
 constexpr int kMinBusyFrames = 2;
 constexpr int kMaxBusyFrames = 1200;
+constexpr int kCsgoPortPlayInTicks = 64;
 
 enum class Pending { None, Pause, Resume, Step, Seek };
 
@@ -48,6 +50,7 @@ bool g_active = false;
 bool g_released = false;
 bool g_settled = false;      // released and the settle seek went out (DemoScrubMath.h)
 int g_releaseLeadTicks = kScrubSettleLeadTicks;
+int g_demoReleaseLeadTicks = kScrubSettleLeadTicks;
 double g_target = 0.0;
 bool g_draggingBack = false; // the drag's last move went backward (DemoScrubMath.h: hold, never glide forward)
 // The preview shows its last settled frame from a seek until the world has been played into and
@@ -136,6 +139,8 @@ void Begin() {
 	g_timescale = DemoTimescale_Get();
 	// Per scrub, not per frame: resolving the playing file is not free.
 	const std::wstring file = ResolvePlayingDemoPath();
+	g_demoReleaseLeadTicks = !file.empty() && ReadDemoHeader(file).isCsgoPort
+		? kCsgoPortPlayInTicks : kScrubSettleLeadTicks;
 	const size_t slash = file.find_last_of(L"\\/");
 	g_keyframed = IsKeyframedCopyFileName(slash == std::wstring::npos ? file : file.substr(slash + 1))
 		|| AltEnvironment::IsKeyframedCopy(file); // the other-map copy of a keyframed copy keeps its keyframes
@@ -201,7 +206,7 @@ void DemoScrub_Release(double tick, bool resume) {
 	g_released = true;
 	g_reaims = 0; // a new destination gets its own retries
 	g_releaseSeeks = 0;
-	g_releaseLeadTicks = kScrubSettleLeadTicks;
+	g_releaseLeadTicks = g_demoReleaseLeadTicks;
 }
 
 void DemoScrub_RestorePlayback(int tick, bool playing, int leadTicks) {
@@ -245,6 +250,7 @@ void DemoScrub_RunFrame() {
 		} else if (ShouldAutoReleaseDrag(g_dragSawMouseDown, false, ++g_dragMouseUpFrames)) {
 			Log("auto-release stuck drag at %.3f (sawDown=%d upFrames=%d)", g_target, g_dragSawMouseDown ? 1 : 0, g_dragMouseUpFrames);
 			g_released = true;
+			g_releaseLeadTicks = g_demoReleaseLeadTicks;
 			g_reaims = 0;
 			g_releaseSeeks = 0;
 			if (TimelinePlayhead_Scrubbing()) TimelinePlayhead_EndScrub();
