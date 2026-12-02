@@ -90,6 +90,7 @@ constexpr GUID ScaledColorShaderTag={0x8d71a2c5,0x3f0e,0x4b9a,{0x8e,0x52,0x16,0x
 constexpr GUID ScaledColorWantedTag={0x5e9c0a47,0xd2b3,0x4f18,{0xb4,0x0d,0x7a,0x61,0xe8,0x25,0xc3,0x9e}};
 struct Sun {float direction[4]{},radiance[4]{};};
 inline std::map<uint64_t,std::vector<uint8_t>>& programRecord(){static std::map<uint64_t,std::vector<uint8_t>> record;return record;}
+inline std::mutex& programRecordMutex(){static std::mutex lock;return lock;}
 struct MaterialTiming {
     // Every lit pass of a frame (about 900 at a busy view), so the report is the frame's whole
     // material cost rather than its first passes. Sampled once every three seconds.

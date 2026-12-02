@@ -89,3 +89,25 @@ test("a scheduled button repaint checks the panel is still alive", () => {
     );
   }
 });
+
+test("demo bar scrub and C++ DemoScrub recover when SliderReleased is missed", () => {
+  const js = read("AfxHookSource2/Filmmaker/Panorama/DemoBarScrubJs.h");
+  assert.match(js, /function watchRelease\(\)/);
+  assert.match(js, /!nativeSlider\.IsValid\(\) \|\| !nativeSlider\.visible \|\| !nativeSlider\.mousedown/);
+  const cpp = read("AfxHookSource2/Filmmaker/Movie/DemoScrub.cpp");
+  const frame = functionBody(cpp, "void DemoScrub_RunFrame");
+  assert.match(frame, /ShouldAutoReleaseDrag\(/);
+});
+
+test("shader derivation catches bad_alloc, gates dump cache, shuts down cleanly, and swapchain Release clears g_pSwapChain", () => {
+  const derive = read("AfxHookSource2/Filmmaker/Environment/EnvironmentNativeMaterialDerive.cpp");
+  assert.match(derive, /catch\s*\(\s*const std::bad_alloc&\s*\)/);
+  assert.match(derive, /WaitForCommitHeadroom\(/);
+  assert.match(derive, /info\.lightSlot\s*&&\s*MvmDebugLog_Active\(\)/);
+  assert.match(derive, /void ShutdownNativeMaterialDerivation\(\)/);
+  const filmmaker = read("AfxHookSource2/Filmmaker/Filmmaker.cpp");
+  assert.match(filmmaker, /Environment::ShutdownNativeMaterialDerivation\(\)/);
+  const dx11 = read("AfxHookSource2/RenderSystemDX11Hooks.cpp");
+  assert.match(dx11, /New_SwapChainRelease\(/);
+  assert.match(dx11, /refs == 0 && g_pSwapChain == \(IDXGISwapChain \*\)This/);
+});
