@@ -24,6 +24,7 @@
 #include "../Movie/CameraPath.h"
 #include "../Movie/CameraBridge.h"
 #include "../Movie/DemoTimescale.h"
+#include "../Movie/DemoScrub.h"
 #include "../Panorama/CameraEditorHud.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Platform/TextEncoding.h"
@@ -101,6 +102,7 @@ struct PrevRecorder {
 ULONGLONG s_ffmpegWaitStartMs = 0; // when PreparingOutput began waiting for the FFmpeg check
 int s_returnTick = -1;          // demo position to put back
 bool s_returnPaused = true;
+float s_returnTimescale = 1.0f;
 int s_seekTick = 0;             // pre-roll seek target
 bool s_seekIssued = false;
 int s_seekRetries = 0;         // pre-roll re-seeks after an overrun (see SeekingPreRoll)
@@ -356,19 +358,18 @@ void RestoreEverything() {
 		s_guard->Restore();
 		delete s_guard;
 		s_guard = nullptr;
+		DemoTimescale_Set(s_returnTimescale);
 	}
-
-	// Demo position last: gototick auto-pauses; resume only if the user was playing.
-	if (s_returnTick >= 0 && DemoPlayingOrPaused()) {
-		char cmd[64];
-		snprintf(cmd, sizeof(cmd), "demo_gototick %d", s_returnTick);
-		DemoCmd(cmd);
-		if (!s_returnPaused)
-			DemoCmd("demo_resume");
-	}
-	s_returnTick = -1;
 
 	Probe("restore done");
+}
+
+void RestoreDemoPlayback() {
+	// Play into the return point just as capture plays into its start. In particular, a
+	// seek directly past a deploy skips the updates that build the active first-person pose.
+	if (s_returnTick >= 0 && DemoPlayingOrPaused())
+		DemoScrub_RestorePlayback(s_returnTick, !s_returnPaused, s_job.warmupTicks);
+	s_returnTick = -1;
 }
 
 void FinishJob(S terminal, const char* status, const std::string& note) {
@@ -381,6 +382,7 @@ void FinishJob(S terminal, const char* status, const std::string& note) {
 	RestoreEverything();
 	Transition(terminal);
 	Render_SetJobActive(false);
+	RestoreDemoPlayback();
 	Render_ApplyLivePreview();
 	SetPhase(status);
 	Probe("job %s frames=%d/%d note='%s'", status, s_frameIndex, s_job.framesTotal, note.c_str());
@@ -424,6 +426,10 @@ bool RenderSessionDriver_Start(std::string& outError) {
 
 	if (!DemoPlayingOrPaused()) {
 		outError = "no demo is playing";
+		return false;
+	}
+	if (DemoScrub_Active()) {
+		outError = "waiting for the demo to finish seeking";
 		return false;
 	}
 
@@ -803,7 +809,8 @@ void RenderSessionDriver_RunFrame() {
 		SetPhase("saving state");
 		s_guard = new RenderStateRestoreGuard();
 		s_guard->Snapshot();
-		s_guard->TrackCvar("demo_timescale", ReadFloatCvar("demo_timescale", "1").c_str());
+		// demo_timescale is an engine command. The playback control owns the saved speed.
+		s_returnTimescale = DemoTimescale_Get();
 		// The warm-up drives host_framerate itself (tickRate for the deterministic approach, then
 		// captureFps), so the guard must own the user's original value: the recorder's own
 		// save/restore would otherwise put back OUR warm-up value on every outcome.
@@ -1256,6 +1263,7 @@ void RenderSessionDriver_RunFrame() {
 		RestoreEverything();
 		Transition(S::Canceled);
 		Render_SetJobActive(false);
+		RestoreDemoPlayback();
 		Render_ApplyLivePreview();
 		SetPhase("canceled");
 		advancedfx::Message("mirv_filmmaker render: job canceled (%d frame(s) kept in %s).\n",

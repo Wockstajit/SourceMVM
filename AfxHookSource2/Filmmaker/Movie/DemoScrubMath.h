@@ -115,6 +115,7 @@ struct ScrubInput {
 	bool settled = false;      // released, and the settle seek went out
 	bool draggingBack = false; // the drag's last move went backward
 	bool restoredNotPlayed = false; // a backward restore landed and nothing has been played since
+	int releaseLeadTicks = kScrubSettleLeadTicks;
 	double frameSeconds = 1.0 / 60.0;
 	double timescale = 1.0;    // demo_timescale while playing
 };
@@ -226,15 +227,17 @@ inline ScrubDecision DecideScrub(const ScrubInput& in) {
 			return d;
 		}
 		if (!in.paused) { d.action = ScrubAction::Pause; return d; }
-		if (gap > 0.0 && gap <= kScrubPlayAheadTicks) {
+		const bool longPlayIn = in.releaseLeadTicks > kScrubPlayAheadTicks;
+		const double playAhead = longPlayIn ? in.releaseLeadTicks + 1.0 : kScrubPlayAheadTicks;
+		if (gap > 0.0 && gap <= playAhead) {
 			// Step to the goal's whole tick: from a fractional position the step still lands on
 			// the next whole ticks, so ceil(gap) of them end exactly on the goal.
 			d.action = ScrubAction::Step;
 			d.ticks = (int)std::ceil(gap - 1e-6);
-			d.timescale = ScrubPlaySpeed(gap);
+			d.timescale = longPlayIn ? std::fmin(1.0, ScrubBackStepTimescale(in.frameSeconds)) : ScrubPlaySpeed(gap);
 			return d;
 		}
-		return ScrubSeekTo((int)goal - kScrubSettleLeadTicks);
+		return ScrubSeekTo((int)goal - in.releaseLeadTicks);
 	}
 
 	// Dragging.

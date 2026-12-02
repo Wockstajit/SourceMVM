@@ -12,6 +12,7 @@
 #include "../Debug/MvmDebugLog.h"
 #include "../Movie/CameraBridge.h"
 #include "../Movie/CameraPath.h"
+#include "../Movie/DemoScrub.h"
 #include "../Movie/KillFeed.h"
 #include "../Platform/JsonBuilder.h"
 #include "../../ClientEntitySystem.h"
@@ -307,6 +308,7 @@ void RenderQueue_RunFrame() {
 		if (g_frames < 15) return;
 		if (g_stopRequested) { Finish("stopped"); return; }
 		if (!Render_IsModalOpen()) { Finish("stopped: the Render workspace was closed"); return; }
+		if (DemoScrub_Active()) return;
 		if (!NextQueued()) { Finish("done"); return; }
 		Apply(g_entries[g_current]);
 		g_entries[g_current].status = "rendering";

@@ -47,6 +47,7 @@ enum class Pending { None, Pause, Resume, Step, Seek };
 bool g_active = false;
 bool g_released = false;
 bool g_settled = false;      // released and the settle seek went out (DemoScrubMath.h)
+int g_releaseLeadTicks = kScrubSettleLeadTicks;
 double g_target = 0.0;
 bool g_draggingBack = false; // the drag's last move went backward (DemoScrubMath.h: hold, never glide forward)
 // The preview shows its last settled frame from a seek until the world has been played into and
@@ -200,6 +201,14 @@ void DemoScrub_Release(double tick, bool resume) {
 	g_released = true;
 	g_reaims = 0; // a new destination gets its own retries
 	g_releaseSeeks = 0;
+	g_releaseLeadTicks = kScrubSettleLeadTicks;
+}
+
+void DemoScrub_RestorePlayback(int tick, bool playing, int leadTicks) {
+	DemoScrub_Release((double)tick, playing);
+	if (!g_active) return;
+	g_wasPlaying = playing;
+	g_releaseLeadTicks = leadTicks;
 }
 
 bool DemoScrub_Active() { return g_active; }
@@ -410,6 +419,7 @@ void DemoScrub_RunFrame() {
 	in.draggingBack = g_draggingBack && !g_released;
 	if (!in.draggingBack) g_needsPlayIn = false; // forward drags glide; a release settles by itself
 	in.restoredNotPlayed = g_needsPlayIn;
+	in.releaseLeadTicks = g_releaseLeadTicks;
 	const ScrubDecision d = DecideScrub(in);
 	// Hold from a seek through its play-in step and pauses; let go when the world glides (those
 	// frames are played) or when there is nothing left to do.

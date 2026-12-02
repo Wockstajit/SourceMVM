@@ -356,6 +356,24 @@ void TestStuckDragAutoReleases() {
 	CHECK(ShouldAutoReleaseDrag(false, false, kDragNeverPressedReleaseFrames));
 }
 
+void TestRenderRestorePlaysIntoTheReturnTick() {
+	ScrubInput in;
+	in.released = true;
+	in.releaseLeadTicks = 64;
+	in.target = 1000;
+	in.demoTick = 1200;
+	in.frameSeconds = 1.0 / 30.0;
+	const auto seek = DecideScrub(in);
+	CHECK(seek.action == ScrubAction::Seek && seek.seekTick == 936);
+	in.demoTick = seek.seekTick;
+	in.settled = true;
+	const auto step = DecideScrub(in);
+	CHECK(step.action == ScrubAction::Step && step.ticks == 64);
+	CHECK(step.timescale <= 1.0 && step.timescale * kScrubTickRate * in.frameSeconds <= 1.0);
+	in.demoTick += step.ticks;
+	CHECK(DecideScrub(in).action == ScrubAction::Done);
+}
+
 int main() {
 	TestSeekJudgedEveryFrame();
 	TestSeekReplayBelowItsStart();
@@ -368,6 +386,7 @@ int main() {
 	TestReleaseLandsOnAWholeTick();
 	TestReleaseUsesPacketTickAfterRestore();
 	TestReleaseAcceptsOnePastAfterSettle();
+	TestRenderRestorePlaysIntoTheReturnTick();
 	TestFarForwardSkipsThenGlides();
 	TestMediumForwardDragSeeks();
 	TestBusyWaits();
