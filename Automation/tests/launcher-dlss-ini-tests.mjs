@@ -198,18 +198,20 @@ test('an install that moves a ReShade.ini out of Steam keeps its preset and sear
   }
 });
 
-test('mergeIni keeps .\\ in AddonPath and re-enables SOURCE:MVM if DisabledAddons listed it', () => {
-  const old = [
-    '[ADDON]',
-    'AddonPath=D:\\OtherAddons',
-    'DisabledAddons=Generic Depth@d3d11.dll,SOURCE:MVM@mvm_reshade_state.addon64,mvm_reshade_state.addon64',
-    'LoadFromDllMain=C:\\old\\renodx-dlss.addon64',
-    '',
-  ].join('\r\n');
-  const merged = mergeIni(old, template);
-  assert.equal(value(merged, 'ADDON', 'AddonPath'), 'D:\\OtherAddons,.\\');
-  assert.equal(value(merged, 'ADDON', 'DisabledAddons'), 'Generic Depth@d3d11.dll');
-  assert.equal(mergeIni(merged, template), merged, 'addon repair is idempotent');
+test('mergeIni forces AddonPath to .\\ (single path, not a comma list) and re-enables SOURCE:MVM', () => {
+  for (const broken of ['D:\\OtherAddons', 'D:\\OtherAddons,.\\', '.', '.,.\\']) {
+    const old = [
+      '[ADDON]',
+      `AddonPath=${broken}`,
+      'DisabledAddons=Generic Depth@d3d11.dll,SOURCE:MVM@mvm_reshade_state.addon64,mvm_reshade_state.addon64',
+      'LoadFromDllMain=C:\\old\\renodx-dlss.addon64',
+      '',
+    ].join('\r\n');
+    const merged = mergeIni(old, template);
+    assert.equal(value(merged, 'ADDON', 'AddonPath'), '.\\', `AddonPath=${broken} must be reset to .\\`);
+    assert.equal(value(merged, 'ADDON', 'DisabledAddons'), 'Generic Depth@d3d11.dll');
+    assert.equal(mergeIni(merged, template), merged, 'addon repair is idempotent');
+  }
 });
 
 test('refreshReShade upgrades stale d3d11.dll from bundle and removes stray ReShade dxgi.dll', () => {
