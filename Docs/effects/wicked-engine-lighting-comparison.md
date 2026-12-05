@@ -74,7 +74,7 @@ under roofs. Neither this offset nor backface handling replaces Wicked's triangl
 
 Source: [DDGI layout and receiver query](https://github.com/turanszkij/WickedEngine/blob/df44c3db4c4927492bc9c791eac715d98d7ed091/WickedEngine/shaders/ShaderInterop_DDGI.h).
 Our [native receiver query](../../AfxHookSource2/Filmmaker/Relight/RelightIrradianceMath.h)
-and [GPU regressions](../../Automation/tests/relight-probe-gpu-tests.cpp) cover the current representation.
+and [probe math tests](../../Automation/tests/relight-probe-math-tests.cpp) cover the current representation.
 
 The static voxel grid dimensions are uploaded to the shader constants, so `RegionVoxel` accepts
 static cells and the runtime can bounce their material colour and use them as blockers. The driver

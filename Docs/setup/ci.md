@@ -24,7 +24,6 @@ is the source of truth for the path rules. In short:
 | --- | --- | --- |
 | `AfxHookSource2/Deadlock/`, `AfxHookSource2/Filmmaker/Deadlock/`, `Automation/tests/deadlock-*.cpp` only | `deadlock` | |
 | Any other hook, shared, dependency, shader, Rust, Go helper, CMake or native test input | `all` | |
-| `AfxHookSource2/Filmmaker/Panorama/`, the cosmetics catalog generator | `all` | `panorama-tests` |
 | `SourceMovieMakerLauncher/`, `Deps/release/injector`, `Automation/tests/launcher-*` | | `launcher-build` |
 | `.github/workflows/ci.yml`, `ci-change-scope.mjs` | `all` | every job |
 | Anything else (docs, website, FX tools, scripts, legacy HLAE trees) | `none` | |
@@ -75,15 +74,10 @@ preset with the Visual Studio generator, `/MP`, MSBuild `--parallel 3`, and no c
 cache. It catches anything the fast path could hide, such as a Visual Studio-only project problem.
 
 In fast mode the runner builds the shader bundle first with four workers, streams per-program
-timings and saves the verified bundle before the remaining native build. Fast runs also cache
-the WARP tests' compiled probe shaders. The tests still create the device, draw and check the
-results on every run. Full validation starts on a fresh runner with a three-hour job limit.
-On November 26 a hosted build spent 115 minutes preparing 118 shader programs (22 reused),
-and the receiver test took another 17 minutes.
+timings and saves the verified bundle before the remaining native build. Full validation starts on
+a fresh runner with a three-hour job limit.
 
-Both jobs build both hooks and run the same CTest suite. The four D3D11 render fixtures
-(`EnvironmentAtmosphereEdgeTests`, `EnvironmentRenderTests`, `RelightProbeGpuTests`,
-`EnvironmentVolumeCacheTests`) need a GPU and stay local checks.
+Both jobs build both hooks and run the full CTest suite (pure CPU, engine-free native tests).
 
 ### Debug information
 
