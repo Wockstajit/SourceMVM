@@ -17,10 +17,10 @@ test('Config helpers use the actual native eval verb',()=>{
  context.window.$={ConfigHud:{gotoTab:x=>calls.push(['tab',x]),
    card:(x,y)=>calls.push(['card',x,y]),cardPage:(x,y)=>calls.push(['page',x,y]),
    scrollTo:x=>calls.push(['scroll',x])}};
- for(const call of ["gotoTab('effects')","card('light.card',1)","cardPage('light.card',1)",'scrollTo(430)'])
+ for(const call of ["gotoTab('environment')","card('light.card',1)","cardPage('light.card',1)",'scrollTo(430)'])
    assert.equal(command('mirv_filmmaker config eval $.ConfigHud.'+call),true);
- assert.deepEqual(calls,[['tab','effects'],['card','light.card',1],['page','light.card',1],['scroll',430]]);
- assert.equal(command("mirv_filmmaker config ui_eval $.ConfigHud.gotoTab('effects')"),false);
+ assert.deepEqual(calls,[['tab','environment'],['card','light.card',1],['page','light.card',1],['scroll',430]]);
+ assert.equal(command("mirv_filmmaker config ui_eval $.ConfigHud.gotoTab('environment')"),false);
 });
 test('native light, lightmap and shadow switches are independent',()=>{
  const {s,run,world}=harness();

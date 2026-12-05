@@ -26,8 +26,21 @@ Config stays open behind it, and the button is live whenever there is a player t
 
 ## Layout and files
 
-The panel has four top-level tabs: **CAMERA**, **EFFECTS**, **ENVIRONMENT**, and **RAGDOLLS**. A private match adds
+The panel's top-level tabs are **CAMERA**, **LOOK**, **EFFECTS**, **NODES** and **RAGDOLLS**. A private match adds
 **BOTS** ([bot takes](bot-takes.md)), which a demo has no use for.
+
+Cards are grouped by what the user wants to change, not by which renderer drives them:
+
+- **LOOK** (page key `environment`) holds everything that changes how the scene looks: Looks;
+  Time & sky (SKY, and CS2's own SKYBOX & CLOUDS); Lighting (the Environment's LIGHTING, and CS2's
+  own SUN & EXPOSURE); Fog and Weather; Scene objects and the round heat map; Map.
+- **EFFECTS** holds what is added on top: Particle packs, Smoke & Tint, World effects, Event FX.
+
+The code stays split by renderer: SUN & EXPOSURE (`light.card`) and SKYBOX & CLOUDS
+(`weather.card`) still drive `mirv_filmmaker world ...`, the Environment cards drive
+`mirv_filmmaker environment ...`. Only where the cards sit changed. The rail groups are `CFG_RAIL`
+in `ConfigHudWidgetsJs.h`; a card's tab is the page it is built on. The Camera Editor's Scene Keys
+rail follows the same Camera / Look / Effects groups (`CameraEditorSceneKeysJs.h`).
 Each inspector uses a grouped rail and one selected pane. The rail is 180px wide with 52px rows;
 a row's title and summary wrap rather than being cut, and a card with a master switch carries it
 on its row and in its header. The pane takes the rest of the column (400px at the default width).
@@ -231,8 +244,11 @@ Consequences to preserve:
 
 ### Shared EFFECTS footer
 
-Both controls sit below the sub-tab pages and are therefore present on VFX, LIGHTING, ATMOSPHERE
-and WEATHER & SKY alike.
+Both controls sit below the cards. LOOK and EFFECTS share one **Keep between demos** flag
+(`effects`); each tab's RESET clears only its own cards: EFFECTS runs `mirv_filmmaker effects reset
+effects` plus the World effects and Event FX resets, LOOK runs the Environment reset plus
+`mirv_filmmaker effects reset look` (CS2's sun, exposure, skybox and clouds). A keep-off demo change
+runs both backend lists.
 
 **Keep between demos** decides what happens to the EFFECTS tab when you leave one demo and load
 another. It defaults to on.

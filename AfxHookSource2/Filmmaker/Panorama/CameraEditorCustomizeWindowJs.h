@@ -38,9 +38,19 @@ R"EDJS(
       custWin.style.horizontalAlign = 'left'; custWin.style.verticalAlign = 'top';
       custWin.style.position = custPos.x + 'px ' + custPos.y + 'px 0px';
     }
+    // Unplaced, the window centres over the PREVIEW in the workspace layout, not over the screen:
+    // screen-centred it hung across the editor column (UI audit E3, 2026-12). The shift is half
+    // the column's width, cut short so the window never leaves the screen's left edge. In the
+    // MODULAR layout there is no fixed column, so it centres on the screen.
     function custCentre() {
       custPos = null;
-      custWin.style.position = '0px 0px 0px';
+      var off = 0;
+      if (!(st && st.modular)) {
+        var insp = (typeof edInspW === 'number' && edInspW > 0) ? edInspW : INSPECTOR_W;
+        var scr = custScreen(), room = scr.w > 0 ? Math.max(0, (scr.w - custWinWidth()) / 2) : insp / 2;
+        off = -Math.round(Math.min(insp / 2, room));
+      }
+      custWin.style.position = off + 'px 0px 0px';
       custWin.style.horizontalAlign = 'center'; custWin.style.verticalAlign = 'center';
     }
     function custPublishLayout() {

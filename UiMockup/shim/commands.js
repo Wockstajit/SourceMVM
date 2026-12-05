@@ -943,7 +943,7 @@
       if (b === 'open' || b === 'menu') { st.marker.menuOpen = true; return true; }
       if (b === 'preview') { st.marker.mode = 'previewArmed'; st.marker.notice = ''; return true; }
       if (b === 'play') {
-        if (st.markers.length < 2) { st.marker.notice = 'Need at least 2 camera markers to play path.'; return true; }
+        if (st.markers.length < 2) { st.marker.notice = 'Need at least 2 camera keys to play the path.'; return true; }
         st.marker.mode = 'previewPlaying'; st.playing = true; st.paused = false; st.marker.notice = ''; return true;
       }
       if (b === 'previewstop') { st.marker.mode = 'editing'; return true; }

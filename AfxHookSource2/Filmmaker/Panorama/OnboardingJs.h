@@ -565,8 +565,13 @@ R"OBJS(
       // the camera with no cursor on screen. Never while he is being dragged.
       if (st.lmb && !onUs && !drag) held = true;
       if (held && !st.lmb) { held = false; workUntil = now + 1100; }
-      var working = !drag && (held || now < workUntil || (st.ctx === 'hud' && !st.cvis));
-      var target = working ? 0.2 : 1;
+      // Two strengths of fade (UI audit P4, 2026-12). Working another control: well back, at 0.3.
+      // No cursor on screen (a demo in game before any click): only slightly, at 0.8. At 0.2 that
+      // state was the first-run welcome itself, too faint to read before the user had done a thing.
+      var busy = !drag && (held || now < workUntil);
+      var noCursor = !drag && st.ctx === 'hud' && !st.cvis;
+      var working = busy || noCursor;
+      var target = busy ? 0.3 : (noCursor ? 0.8 : 1);
       opacity += (target - opacity) * Math.min(1, dt * 12);
       if (Math.abs(target - opacity) < 0.01) opacity = target;
       asst.style.opacity = opacity.toFixed(3);
