@@ -53,7 +53,7 @@ R"CFJS(
     // Effects > Lighting: neither switch reads or changes the other.
     var envExposurePage = envLightSec.__group(T('Exposure'));
     lw(envExposurePage, T('Auto exposure'), 'autoExposure',
-      T('Meters the relit scene and settles the exposure, so Environment lighting is never left too bright or too dark for the map. Separate from Auto exposure on Effects > Lighting.'));
+      T('Meters the relit scene and settles the exposure, so Environment lighting is never left too bright or too dark for the map. Separate from Auto exposure on Look > Sun & exposure.'));
     cs(envExposurePage, 'exposureBias');
     var envAdaptNote = envNote(envExposurePage, '');
     cs(envRelightPage, 'mapLightPower'); cs(envRelightPage, 'ambient'); cs(envRelightPage, 'playerFill');
@@ -171,7 +171,7 @@ R"CFJS(
         : (st.lightsOff ? TN(st.lightsOff, '{0} light switched off on this map.', '{0} lights switched off on this map.') : T('Every map light is on.'));
       // The Environment's own adaptation: live while its lighting has the map and nothing pins exposure.
       var envAdapting = !!(s.enabled && c.enabled && c.relighting && c.autoExposure), pinned = typeof st.exposure === 'number' && st.exposure > 0;
-      envAdaptNote.text = envAdapting && pinned ? T('Exposure is pinned on Effects > Lighting, so this is paused. Press Auto exposure there to release it.')
+      envAdaptNote.text = envAdapting && pinned ? T('Exposure is pinned on Look > Sun & exposure, so this is paused. Press Auto exposure there to release it.')
         : (envAdapting ? T('Adapting · exposure {0}', typeof st.exposureAdapted === 'number' && st.exposureAdapted > 0 ? st.exposureAdapted.toFixed(2) : '-') : '');
       envAdaptNote.visible = !!envAdaptNote.text;
       envPrepPaint(st);

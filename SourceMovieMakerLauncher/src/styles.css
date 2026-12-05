@@ -636,9 +636,14 @@ input:focus-visible {
 .advanced-drawer {
   position: absolute;
   z-index: 8;
-  inset: 0;
+  /* A sheet as tall as its tab's content, up to the full window (UI audit LA4): full height left
+     most tabs as a strip of settings over a large empty area. */
+  right: 0;
+  bottom: 0;
+  left: 0;
+  max-height: 100%;
   display: grid;
-  grid-template-rows: 48px 38px minmax(0, 1fr);
+  grid-template-rows: 48px 38px minmax(0, auto);
   background: rgba(12, 14, 18, 0.985);
   transform: translateY(100%);
   visibility: hidden;
@@ -1775,71 +1780,31 @@ input:focus-visible {
   pointer-events: none;
 }
 
-.wm-ghost {
-  top: 50%;
-  right: -10px;
-  margin-top: -24px;
-  font-size: 40px;
-  letter-spacing: 7px;
-  opacity: 0.055;
-  filter: blur(3px);
-}
-
-.wm-title,
-.wm-trail {
+.wm-title {
   bottom: 4px;
   left: 14px;
   font-size: 26px;
   letter-spacing: 6px;
 }
 
-.wm-title {
-  opacity: 0.4;
-  filter: blur(1.1px);
-  text-shadow: 0 0 10px rgba(240, 179, 35, 0.75);
+/* Streaks in once, then rests sharp (UI audit LA2). `both` holds the first frame off-card until
+   the intro is done and the last frame for good after it. */
+.launcher.is-ready .wm-title {
+  animation: wm-in 1.1s cubic-bezier(0.2, 0, 0, 1) both;
 }
 
-.wm-t1 { opacity: 0.14; filter: blur(3px); }
-.wm-t2 { opacity: 0.1; filter: blur(4px); }
-.wm-t3 { opacity: 0.07; filter: blur(5px); }
-
-.launcher.is-ready .wm-title,
-.launcher.is-ready .wm-trail {
-  animation: wm-sweep 8.3s cubic-bezier(0.2, 0, 0, 1) infinite;
-}
-
-.launcher.is-ready .wm-t1 { animation-delay: 0.035s; }
-.launcher.is-ready .wm-t2 { animation-delay: 0.075s; }
-.launcher.is-ready .wm-t3 { animation-delay: 0.13s; }
-
-.launcher.is-ready .wm-ghost {
-  animation: wm-ghost 8.3s ease-in-out infinite;
-}
-
-/* Seamless: the next sweep starts as the last one clears the card, so the loop never rests empty. */
-@keyframes wm-sweep {
-  0% { transform: translateX(-360px); filter: blur(9px); letter-spacing: 22px; }
-  15% { transform: translateX(0); filter: blur(1.1px); letter-spacing: 6px; }
-  90% { transform: translateX(2px); filter: blur(1.1px); letter-spacing: 6px; }
-  97%, 100% { transform: translateX(420px); filter: blur(12px); letter-spacing: 18px; }
-}
-
-@keyframes wm-ghost {
-  0%, 100% { transform: translateX(-14px); }
-  50% { transform: translateX(14px); }
+@keyframes wm-in {
+  0% { transform: translateX(-360px); filter: blur(9px); letter-spacing: 22px; opacity: 0; }
+  100% { transform: translateX(0); filter: none; letter-spacing: 6px; opacity: 0.85; }
 }
 
 /* Held while CS2 runs, the drawer is open or the window is behind something (App.tsx `quiet`). */
-.launcher.is-quiet .wm-title,
-.launcher.is-quiet .wm-trail,
-.launcher.is-quiet .wm-ghost {
+.launcher.is-quiet .wm-title {
   animation-play-state: paused;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .launcher.is-ready .wm-title,
-  .launcher.is-ready .wm-trail,
-  .launcher.is-ready .wm-ghost {
+  .launcher.is-ready .wm-title {
     animation: none;
   }
 }
@@ -1870,6 +1835,7 @@ input:focus-visible {
   background: rgba(255, 255, 255, 0.025);
 }
 
+  opacity: 0.85;
 .mode-option .mode-option-name {
   color: var(--label);
   font-size: 11px;

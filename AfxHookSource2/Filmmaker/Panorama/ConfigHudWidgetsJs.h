@@ -1179,9 +1179,9 @@ R"CFJS(
     // The CUSTOM mark (2026-10 sidebar cleanup): one diagonal line corner to corner, dark with a
     // light edge so it reads on any fill, over a chip or a colour bar that is a custom colour.
     // Two rotated panels, not a gradient: a transform is antialiased, a gradient hairline is not.
-    // `w` x `h` is the box the line crosses; the panels are centred and clipped by the box.
-    // Returns { line, edge, fit(w, h) }: fit() re-lays the mark for a box that changed size, so a
-    // colour bar that follows the inspector width keeps its corner-to-corner line.
+    // `w` x `h` is the box's outer size, its 2px border included; the line crosses the inside of
+    // the border and is clipped by the box.
+    // Returns { line, edge, fit(w, h) }: fit() re-lays the mark for a box that changed size.
     function cfgCustomMark(box, w, h) {
       box.style.overflow = 'clip';
       // ONE rotated panel (the light edge) with the dark line as its centred child: two siblings
@@ -1189,16 +1189,20 @@ R"CFJS(
       var edge = mk('Panel', box); edge.hittest = false;
       edge.style.height = '4px'; edge.style.borderRadius = '2px';
       edge.style.backgroundColor = '#ffffff99';
-      edge.style.horizontalAlign = 'center'; edge.style.verticalAlign = 'center';
+      edge.style.horizontalAlign = 'left'; edge.style.verticalAlign = 'top';
       edge.style.transformOrigin = '50% 50%';
       var line = mk('Panel', edge); line.hittest = false;
       line.style.width = '100%'; line.style.height = '2px'; line.style.borderRadius = '1px';
       line.style.backgroundColor = '#0c0e12ff';
       line.style.verticalAlign = 'center';
       function fit(bw, bh) {
-        var len = Math.ceil(Math.sqrt(bw * bw + bh * bh)) + 6;
-        var deg = -(Math.atan2(bh, bw) * 180 / Math.PI).toFixed(2);
+        var cw = Math.max(1, bw - 4), ch = Math.max(1, bh - 4);
+        var len = Math.ceil(Math.sqrt(cw * cw + ch * ch)) + 4;
+        var deg = -(Math.atan2(ch, cw) * 180 / Math.PI).toFixed(2);
         edge.style.width = len + 'px';
+        // Placed by position, not centre alignment: in game Panorama does not centre a child wider
+        // than its box, so a centred line drifted off the corners (UI audit C10).
+        edge.style.position = ((cw - len) / 2).toFixed(1) + 'px ' + ((ch - 4) / 2).toFixed(1) + 'px 0px';
         edge.style.transform = 'rotateZ(' + deg + 'deg)';
       }
       fit(w, h);
@@ -1216,8 +1220,12 @@ R"CFJS(
       camera: [[T('Motion'), ['config.section.smoothview', 'config.section.handheld']],
                [T('Weapon'), ['config.section.weaponrecoil', 'config.section.weaponbob', 'config.section.viewmodel']],
                [T('Lens'), ['config.section.dof', 'config.section.flare', 'config.section.rain']]],
-      effects: [[T('Particles'), ['fx.packs']], [T('World'), ['light.card', 'atmos.card', 'weather.card']]],
-      environment: [[T('Grade'), ['env.looks']], [T('Atmosphere'), ['env.sky', 'env.light', 'env.fog', 'env.wx']],
+      // LOOK and EFFECTS are grouped by what the user wants to change (UI audit C1): CS2's own
+      // sun, exposure and skybox sit with the clock and the lighting they compete with, and the
+      // things added on top of the scene sit on EFFECTS.
+      effects: [[T('Particles'), ['fx.packs', 'atmos.card']], [T('World'), ['fx.worldwarp', 'fx.eventfx']]],
+      environment: [[T('Grade'), ['env.looks']], [T('Time & sky'), ['env.sky', 'weather.card']],
+                    [T('Lighting'), ['env.light', 'light.card']], [T('Atmosphere'), ['env.fog', 'env.wx']],
                     [T('Scene'), ['env.scene', 'env.heat']], [T('World'), ['env.map']]],
       ragdolls: [[T('Bodies'), ['ragdoll.model', 'ragdoll.nervous', 'ragdoll.physics']], [T('Detail'), ['ragdoll.weapon', 'acting']]],
       bots: [[T('Scene'), ['bots.scene', 'bots.takes']],

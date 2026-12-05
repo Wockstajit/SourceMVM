@@ -185,7 +185,7 @@ R"TLJS(
       // --- header: what this is, which key, and the way out ---
       var head = mk('Panel', shakeMenu);
       head.style.flowChildren = 'right'; head.style.width = '100%'; head.style.marginBottom = '14px';
-      var ht = lbl(head, T('KEYFRAME'), S.value, 13);
+      var ht = lbl(head, T('CAMERA KEY'), S.value, 13);
       ht.style.fontWeight = 'bold'; ht.style.letterSpacing = '1.5px'; ht.style.verticalAlign = 'center';
 
       // The key number as a chip, not a sentence: it is an identifier, and the eye should find it
@@ -397,7 +397,8 @@ R"TLJS(
       if (!st || !st.markers || shakeKey >= st.markers.length) { closeShakeMenu(); return; }
 
       var s = shakeSettingFor(shakeKey);
-      shakeRefs.key.text = T('KEY {0}', shakeKey + 1);
+      // "#4", the way the timeline header numbers the selected key, beside the CAMERA KEY title.
+      shakeRefs.key.text = '#' + (shakeKey + 1);
       // Light the ease this key actually has. Per-key, straight off the marker -- the selected
       // key's ease is a different value and would be wrong for any key you right-click without
       // selecting first.

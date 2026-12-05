@@ -502,19 +502,16 @@ R"GEJS(
       b.__ws = ws; btnVisual(b);
       return b;
     }
-    var wsEditorBtn = wsBtn(T('CAM EDITOR'), 'editor', S.accent, '#4a3a10ff', '#6b5416ff',
-      T('The Camera Editor: camera paths, follow cameras and scene keys'));
-    var wsConfigBtn = wsBtn(T('CONFIG'), 'config', '#7fb6ffff', '#1c3552ff', '#28497aff',
-      T('Config: camera, effects, environment and scene objects'));
-    tourSet('tl.ws.editor', wsEditorBtn); tourSet('tl.ws.config', wsConfigBtn);
-    function paintWorkspaceBtns() {
-      [wsEditorBtn, wsConfigBtn].forEach(function (b) {
-        var on = !!(st && st.workspace === b.__ws);
-        b.visible = !!(st && st.workspace && st.workspace !== 'none');
-        if (b.__wsOn === on) return;
-        b.__wsOn = on; btnSel(b, on);
-        b.style.border = '1px solid ' + (on ? b.__fgBase : '#ffffff14');
-      });
+    // (No workspace switch here: the CAM EDITOR / CONFIG button lives on the playback bar alone,
+    // CameraTimelineJs.h ModeSwapBtn. A second copy in this header was two switches for one thing,
+    // UI audit T4, 2026-12.)
+    // The tools read as named groups, PLAY / CURVE / KEYS, so add and delete key are findable
+    // among twenty small controls (UI audit T1, 2026-12). A caption is a quiet label, not a button.
+    function toolCap(parent, text) {
+      var c = lbl(parent, text, S.hint, 9); c.hittest = false;
+      c.style.verticalAlign = 'center'; c.style.marginRight = '6px';
+      c.style.letterSpacing = '1.2px'; c.style.fontWeight = 'bold'; c.style.whiteSpace = 'nowrap';
+      return c;
     }
     var selInfo = lbl(midCol, '', S.hint, 11); selInfo.hittest = false;
     selInfo.style.letterSpacing = '0.5px'; selInfo.style.whiteSpace = 'nowrap';
@@ -523,6 +520,7 @@ R"GEJS(
     rightCol.style.flowChildren = 'down'; rightCol.style.verticalAlign = 'center';
     var rowTop = mk('Panel', rightCol); rowTop.hittest = false; rowTop.style.flowChildren = 'right';
     rowTop.style.horizontalAlign = 'right'; rowTop.style.marginBottom = '5px';
+    toolCap(rowTop, T('PLAY'));
     var prevKeyBtn = btn(rowTop, '|◀', function () { jumpKey(-1); }, S.value, T('Previous keyframe on the selected layer'));
     var playBtn = btn(rowTop, '▶', function () { togglePlay(); }, S.value, T('Play / pause ({0})', K('demo.pause', 'SPACE')));
     playBtn.style.width = '46px'; playBtn.__lbl.style.horizontalAlign = 'center';
@@ -546,6 +544,7 @@ R"GEJS(
     // The interpolation strip. With keys selected it shapes THOSE keys; with nothing selected Smooth /
     // Linear set the camera path's one interpolation (the eases need a selection).
     var EASE_ITEMS = [['smooth', T('Smooth')], ['linear', T('Linear')], ['in', T('Ease In')], ['out', T('Ease Out')], ['inout', T('In/Out')], ['hold', T('Hold')]];
+    toolCap(rowBot, T('CURVE'));
     var easeBar = mk('Panel', rowBot); easeBar.hittest = false; easeBar.style.flowChildren = 'right';
     easeBar.style.border = '1px solid ' + S.chip; easeBar.style.borderRadius = '3px';
     easeBar.style.marginRight = '9px'; easeBar.style.verticalAlign = 'center'; easeBar.style.overflow = 'clip clip';
@@ -580,6 +579,7 @@ R"GEJS(
         glyph(b.__gw, EASE_SIDES[b.__mode], 10, on ? S.accent : S.glyph, S.panelHex);
       }
     }
+    toolCap(rowBot, T('KEYS'));
     var snapBtn = btn(rowBot, T('SNAP'), function () { showSnapMenu(); }, S.value,
       T('Time snap: quantise the playhead and key placement to a tick grid'));
     var undoBtn = btn(rowBot, T('↺ Undo'), function () { undo(false); }, S.value, T('Undo (Ctrl+Z)'));
@@ -1148,7 +1148,11 @@ R"GEJS(
       return n;
     }
     function sceneLayerTitle(c) {
-      return (c.family === 'camera' ? T('CAMERA') : c.family === 'effects' ? T('EFFECTS') : c.family === 'environment' ? T('ENVIRONMENT') : c.family === 'objects' ? T('OBJECTS') : T('SCENE'))
+      // CONFIG's tab names (UI audit C1): CS2's sun, exposure and skybox sit on LOOK, only Smoke &
+      // Tint stays on EFFECTS.
+      return (c.family === 'camera' ? T('CAMERA')
+        : c.family === 'effects' ? (c.groupId === 'atmosphere' ? T('EFFECTS') : T('LOOK'))
+        : c.family === 'environment' ? T('LOOK') : c.family === 'objects' ? T('OBJECTS') : T('SCENE'))
         + (c.group ? ' · ' + ('' + c.group).toUpperCase() : '');
     }
     function buildTree() {
@@ -3415,7 +3419,6 @@ R"GEJS(
       setText(tcLbl, fmtTime(num(st.playhead)));
       setText(tickLbl, T('tick {0} · {1} tps', Math.round(num(st.playhead)), Math.round(tps())));
       styleTab(keysTab, viewMode === 'keys'); styleTab(graphTab, viewMode === 'graph');
-      paintWorkspaceBtns();
       var playingNow = (st.drive && st.pathPlaying) || st.playing;
       setText(playBtn.__lbl, playingNow ? 'II' : '▶'); btnSel(playBtn, playingNow);
       btnSel(cacheBtn, !!st.scrubCache);

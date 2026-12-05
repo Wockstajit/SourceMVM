@@ -191,20 +191,33 @@ R"EDJS(
         try { skGroups[oldId].card.__card.DeleteAsync(0); } catch (e) {}
       }
       skGroups = {}; skFields = {};
-      // CONFIG's tabs in their order: CAMERA (the lens), EFFECTS, ENVIRONMENT.
-      var SK_FAMILY = { camera: [T('Camera'), '#e6a44cff'], effects: [T('Effects'), '#d4b36aff'], environment: [T('Environment'), '#7fbdc7ff'] };
-      ['camera', 'effects', 'environment'].forEach(function (family) {
-        var fam = cat.filter(function (f) { return f.family === family; });
+      // CONFIG's tabs in their order: CAMERA (the lens), LOOK, EFFECTS (UI audit C1/C13). LOOK
+      // holds the Environment's cards and CS2's own sun, exposure and skybox, in CONFIG's rail
+      // order, so LIGHTING appears once; EFFECTS keeps Smoke & Tint. The card keys stay
+      // family.group, so a saved selection still finds its card.
+      var SK_EDGE = { camera: '#e6a44cff', effects: '#d4b36aff', environment: '#7fbdc7ff' };
+      var SK_LOOK_ORDER = ['environment.looks', 'environment.sky', 'effects.sky', 'effects.lighting', 'environment.lighting',
+        'environment.fog', 'environment.weather', 'environment.ground', 'environment.lightning'];
+      function skGid(f) { return f.family + '.' + (f.groupId || f.group); }
+      var SK_SECTIONS = [
+        [T('Camera'), function (f) { return f.family === 'camera'; }, []],
+        [T('Look'), function (f) { return f.family === 'environment' || (f.family === 'effects' && f.groupId !== 'atmosphere'); }, SK_LOOK_ORDER],
+        [T('Effects'), function (f) { return f.family === 'effects' && f.groupId === 'atmosphere'; }, []]];
+      SK_SECTIONS.forEach(function (sec) {
+        var fam = cat.filter(sec[1]);
         if (!fam.length) return;
-        // Both families carry a LIGHTING card, so the rail's group heading -- CONFIG's own tab
-        // name -- is what tells two identically named cards apart.
-        var groupName = SK_FAMILY[family][0];
+        var groupName = sec[0];
         var order = [];
-        fam.forEach(function (f) { var gid = family + '.' + (f.groupId || f.group); if (order.indexOf(gid) < 0) order.push(gid); });
+        fam.forEach(function (f) { var gid = skGid(f); if (order.indexOf(gid) < 0) order.push(gid); });
+        var rank = sec[2], first = order.slice();
+        order.sort(function (a, b) {
+          var ra = rank.indexOf(a), rb = rank.indexOf(b);
+          return ((ra < 0 ? 999 : ra) - (rb < 0 ? 999 : rb)) || (first.indexOf(a) - first.indexOf(b));
+        });
         order.forEach(function (groupId) {
-          var members = fam.filter(function (f) { return family + '.' + (f.groupId || f.group) === groupId; });
+          var members = fam.filter(function (f) { return skGid(f) === groupId; });
           var title = ('' + members[0].group).toUpperCase();
-          var card = edCard(inspectorBody, title, { edge: SK_FAMILY[family][1],
+          var card = edCard(inspectorBody, title, { edge: SK_EDGE[members[0].family] || SK_EDGE.environment,
             rail: { tab: 'scene', key: 'sk.' + groupId, group: groupName } });
           var g = skGroups[groupId] = { fields: [], title: title, card: card };
           try { mvmTourAdd('scene.rail.' + groupId, edRails.scene.items['sk.' + groupId].row); } catch (e) {}

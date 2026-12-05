@@ -176,8 +176,9 @@ test('our bar buttons sit in one group at the right end of the native row', () =
     'CameraButton', 'HighlightsButton', 'SettingsButton', 'EndPlayback', 'MvmBarButtons']);
   ui.render({});
   assert.deepEqual(ui.controls.children.map(p => p.id), rowIds, 're-rendering leaves the order alone');
+  // RENDER sits with the workspace buttons (UI audit R15), hidden only while Render is open.
   assert.deepEqual(group.children.filter(p => p.visible).map(p => p.id),
-    ['LoopBtn', 'CamEditorBtn', 'ConfigBtn']);
+    ['LoopBtn', 'RenderBarBtn', 'CamEditorBtn', 'ConfigBtn']);
   for (const id of ['EndPlayback', 'SettingsButton', 'HighlightsButton']) {
     assert.equal(ui.find(id).visible, false, `${id} is hidden`);
   }

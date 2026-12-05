@@ -17,7 +17,8 @@ test("Advanced Settings uses Game, Runtime, and Locations tabs", () => {
   assert.match(app, /advancedTab === 'runtime'/);
   assert.match(app, /advancedTab === 'locations'/);
   assert.match(css, /\.advanced-tabs\s*\{/);
-  assert.match(css, /grid-template-rows:\s*48px 38px minmax\(0, 1fr\)/);
+  // As tall as the open tab's content, up to the window (UI audit LA4).
+  assert.match(css, /grid-template-rows:\s*48px 38px minmax\(0, auto\)/);
 });
 
 test("Advanced Settings communicates autosave and has no Apply action", () => {

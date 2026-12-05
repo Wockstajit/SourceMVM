@@ -741,7 +741,7 @@ void CameraPath::CancelReposition() {
 void CameraPath::ArmPreview() {
 	const int n = m_data.Count();
 	if (n < 2) {
-		Notify("Need at least 2 camera markers to play path.");
+		Notify("Need at least 2 camera keys to play the path.");
 		advancedfx::Message("[campath] preview refused: need >=2 markers (have %d).\n", n);
 		return;
 	}
@@ -849,7 +849,7 @@ void CameraPath::PlayFromTimeline() {
 void CameraPath::PlayPath() {
 	const int n = m_data.Count();
 	if (n < 2) {
-		Notify("Need at least 2 camera markers to play path.");
+		Notify("Need at least 2 camera keys to play the path.");
 		advancedfx::Message("[campath] play refused: need >=2 markers (have %d).\n", n);
 		return;
 	}
@@ -890,7 +890,7 @@ void CameraPath::PlayFromEditor(int startTick) {
 	EndCurveValueEdit();
 	const int n = m_data.Count();
 	if (n < 2) {
-		Notify("Need at least 2 camera markers to play path.");
+		Notify("Need at least 2 camera keys to play the path.");
 		advancedfx::Message("[campath] editor play refused: need >=2 markers (have %d).\n", n);
 		return;
 	}

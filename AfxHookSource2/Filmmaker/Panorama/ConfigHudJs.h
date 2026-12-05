@@ -255,7 +255,9 @@ R"CFJS(
       pw = Math.floor(pw); ph = Math.floor(ph);
       if (!finitePositive(pw) || !finitePositive(ph)) { hideDemoWorkspace(); return; }
       var ox = Math.max(0, Math.floor((areaW - pw) / 2));
-      var oy = Math.max(0, Math.floor((areaH - ph) / 2));
+      // On the dock, not centred, as in the Camera Editor (UI audit P6, 2026-12): the spare height
+      // goes above the preview with the wordmark instead of leaving an empty band under it.
+      var oy = Math.max(0, Math.floor(areaH - ph));
       var right = ox + pw, bottom = oy + ph;
 
       // Catcher frame: ring the preview so empty-space clicks are swallowed (no spectator
@@ -486,13 +488,19 @@ R"CFJS(
       }
       // Scrollbar: the only affordance that the column HAS more content, now that the native
       // one is gone. Hidden entirely when everything fits.
-      if (maxY <= 0.5 || viewH <= 0 || contH <= 0) { scrollThumb.visible = false; return; }
+      if (maxY <= 0.5 || viewH <= 0 || contH <= 0) {
+        scrollThumb.visible = false; scrollTrack.visible = false; return;
+      }
       var th = Math.max(30, viewH * (viewH / contH));
       var ty = (viewH - th) * (cfgScrollY / maxY);
       scrollThumb.visible = true;
       scrollThumb.style.height = Math.round(th) + 'px';
       // The thumb tracks the SCROLL REGION, which now starts below the pinned chrome.
-      scrollThumb.style.marginTop = Math.round(cfgScrollTop() + ty) + 'px';
+      var sTop = cfgScrollTop();
+      scrollThumb.style.marginTop = Math.round(sTop + ty) + 'px';
+      scrollTrack.visible = true;
+      scrollTrack.style.height = Math.round(viewH) + 'px';
+      scrollTrack.style.marginTop = Math.round(sTop) + 'px';
     }
 
 )CFJS"
@@ -653,7 +661,10 @@ R"CFJS(
     // everything that drives a value CS2 ALREADY HAS; ENVIRONMENT is the added renderer drawn on
     // top of it. They sit next to each other because the split between them is the thing the
     // operator has to hold in their head -- see the note at the top of ConfigHudEffectsTabJs.h.
-    var TABS = [['camera', T('CAMERA')], ['effects', T('EFFECTS')], ['environment', T('ENVIRONMENT')], ['nodes', T('NODES')], ['ragdolls', T('RAGDOLLS')], ['bots', T('BOTS')]];
+    // LOOK is the `environment` page (UI audit C1, 2026-12): everything that changes how the scene
+    // looks, CS2's own lighting and sky included; EFFECTS keeps what is added on top of it. The key
+    // stays `environment` so saved tabs and commands keep working.
+    var TABS = [['camera', T('CAMERA')], ['environment', T('LOOK')], ['effects', T('EFFECTS')], ['nodes', T('NODES')], ['ragdolls', T('RAGDOLLS')], ['bots', T('BOTS')]];
     var activeTab = 'camera';
     var configUiHydrated = false;
     var configWasEnabled = false;   // drives the one-shot panel entrance
@@ -887,11 +898,20 @@ R"CFJS(
     // would end above the buttons and the live game would show through behind them.
     // Scrollbar thumb. Parented to root (it must not scroll with the content it reports on) and
     // z-ordered under the fade so it disappears into the cut-off rather than crossing it.
+    // A faint track under it shows how long the page is, and the thumb is bright enough to be seen
+    // at a glance: at #ffffff33 and 4px it went unnoticed, so settings below the fold of a long
+    // card (World effects, Weather, Sky) went unseen (UI audit C15, 2026-12).
+    var scrollTrack = mk('Panel', colHost); scrollTrack.hittest = false; scrollTrack.visible = false;
+    scrollTrack.style.horizontalAlign = 'right'; scrollTrack.style.verticalAlign = 'top';
+    scrollTrack.style.marginRight = '3px'; scrollTrack.style.width = '5px';
+    scrollTrack.style.borderRadius = '2px';
+    scrollTrack.style.backgroundColor = '#ffffff12';
+    scrollTrack.style.zIndex = '104';
     var scrollThumb = mk('Panel', colHost); scrollThumb.hittest = false; scrollThumb.visible = false;
     scrollThumb.style.horizontalAlign = 'right'; scrollThumb.style.verticalAlign = 'top';
-    scrollThumb.style.marginRight = '3px'; scrollThumb.style.width = '4px';
+    scrollThumb.style.marginRight = '3px'; scrollThumb.style.width = '5px';
     scrollThumb.style.borderRadius = '2px';
-    scrollThumb.style.backgroundColor = '#ffffff33';
+    scrollThumb.style.backgroundColor = '#ffffff73';
     scrollThumb.style.zIndex = '105';
 
     var footerBg = mk('Panel', colHost); footerBg.hittest = false; footerBg.visible = false;

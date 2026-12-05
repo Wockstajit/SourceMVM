@@ -66,7 +66,10 @@ test('the launcher holds its looping video and title sweep while CS2 runs or it 
   assert.match(css, /\.intro \{[^}]*pointer-events: auto;/, 'the intro takes the click that skips it');
   assert.match(app, /ref=\{linemapRef\}/);
   assert.match(app, /className=\{`launcher \$\{introDone \? 'is-ready' : ''\} \$\{quiet \? 'is-quiet' : ''\}`\}/);
-  assert.match(css, /\.launcher\.is-quiet \.wm-title,\s*\.launcher\.is-quiet \.wm-trail,\s*\.launcher\.is-quiet \.wm-ghost \{\s*animation-play-state: paused;/);
+  assert.match(css, /\.launcher\.is-quiet \.wm-title \{\s*animation-play-state: paused;/);
+  // One sharp wordmark that plays once (UI audit LA2): no blurred echo copies, no infinite loop.
+  assert.doesNotMatch(app, /wm-trail|wm-ghost/);
+  assert.doesNotMatch(css, /\.wm-title[^}]*infinite/);
   // The intro video is gone once it has played, and Space / Escape / a click skip it.
   assert.match(app, /\{!introDone && <video\s+className="intro-video"/);
   assert.match(app, /if \(event\.key === ' ' \|\| event\.key === 'Escape'\) finishIntro\(\);/);

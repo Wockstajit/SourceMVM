@@ -113,10 +113,17 @@ test('tab footers execute the owning backend reset lists', () => {
     assert.ok(camera.includes(command), 'Camera reset misses ' + command);
   const rag = keep.split('kRagdollReset[] = {')[1].split('};')[0];
   assert.ok(rag.includes('nervous reset'));
+  // EFFECTS keeps its own cards; CS2's sun, exposure, skybox and clouds sit on LOOK (UI audit C1),
+  // whose footer runs `effects reset look`. Keep-off runs both lists.
   const effects = keep.split('kEffectsReset[] = {')[1].split('};')[0];
-  for (const command of ['fx off','light reset','sun reset','shadows reset','customshadow reset',
-      'smoke appearance reset','modulate reset','sky default','skyorient reset','clouds reset'])
+  for (const command of ['fx off','smoke appearance reset','modulate reset'])
     assert.ok(effects.includes(command), 'Effects reset misses ' + command);
+  const look = keep.split('kLookEngineReset[] = {')[1].split('};')[0];
+  for (const command of ['light reset','sun reset','shadows reset','customshadow reset',
+      'sky default','skyorient reset','clouds reset'])
+    assert.ok(look.includes(command), 'Look reset misses ' + command);
+  assert.match(keep, /for \(const char\* c : kEffectsReset\) ExecCmd\(c\);\s*for \(const char\* c : kLookEngineReset\) ExecCmd\(c\);/);
+  assert.ok(read('ConfigHudEnvironmentStateJs.h').includes("'mirv_filmmaker effects reset look'"));
 });
 
 test('default tuning never disables Reset while a lens or bob switch is on', () => {
