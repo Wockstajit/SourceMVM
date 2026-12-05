@@ -83,6 +83,7 @@ $binRoot = Join-Path $StageRoot 'bin'
 $required = @(
     'x64\AfxHookSource2.dll', 'x64\injector.exe', 'x64\AfxHook.dat',
     'x64\FilmmakerDemoInfo\FilmmakerDemoInfo.exe',
+    'x64\FilmmakerDemoInfo\BlenderSmokeDemo.exe',
     'x64\FilmmakerDemoRepair\FilmmakerDemoRepair.exe',
     'x64\FilmmakerDemoKeyframes\FilmmakerDemoKeyframes.exe'
 )

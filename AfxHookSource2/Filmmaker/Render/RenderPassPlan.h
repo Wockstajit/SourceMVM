@@ -57,6 +57,7 @@ enum class VisibleElements : int {
 	OnlyPlayers,
 	OnlySelectedPlayer, // one picked player isolated from the crowd (RenderPlayerMatte)
 	OnlyWeapon,
+	WithoutEffects,    // render-layer particles, shells and smoke suppressed
 	Count
 };
 
@@ -65,6 +66,7 @@ enum class RenderKey : int {
 	Main = 0,
 	WorldOnly, // before NoGun: Players Only, taken from NoGun, compares against its depth
 	NoGun,
+	NoEffects,
 	Count
 };
 
@@ -116,6 +118,7 @@ inline const char* VisibleElementsToken(VisibleElements e) {
 	case VisibleElements::OnlyPlayers: return "players";
 	case VisibleElements::OnlySelectedPlayer: return "player";
 	case VisibleElements::OnlyWeapon: return "gun";
+	case VisibleElements::WithoutEffects: return "nofx";
 	default: return "?";
 	}
 }
@@ -128,6 +131,7 @@ inline const char* VisibleElementsLabel(VisibleElements e) {
 	case VisibleElements::OnlyPlayers: return "Players only";
 	case VisibleElements::OnlySelectedPlayer: return "Selected player";
 	case VisibleElements::OnlyWeapon: return "Gun only";
+	case VisibleElements::WithoutEffects: return "Without effects";
 	default: return "?";
 	}
 }
@@ -153,6 +157,7 @@ inline RenderKey RenderKeyFor(VisibleElements e) {
 	case VisibleElements::OnlyPlayers:
 	case VisibleElements::OnlySelectedPlayer: return RenderKey::NoGun;
 	case VisibleElements::OnlyWorld: return RenderKey::WorldOnly;
+	case VisibleElements::WithoutEffects: return RenderKey::NoEffects;
 	case VisibleElements::Everything:
 	default: return RenderKey::Main;
 	}
@@ -174,6 +179,7 @@ inline bool PassIsIsolated(VisibleElements e) {
 	return e == VisibleElements::OnlyPlayers || e == VisibleElements::OnlySelectedPlayer || e == VisibleElements::OnlyWeapon;
 }
 inline bool PassAllowed(const PassConfig& p) {
+	if (p.elements == VisibleElements::WithoutEffects) return p.type == PassType::Beauty;
 	if (p.type == PassType::Key || p.type == PassType::Matte) return PassIsIsolated(p.elements);
 	if (p.type == PassType::Beauty) return !PassIsIsolated(p.elements);
 	return true;
@@ -196,6 +202,7 @@ inline const char* PassFileStem(VisibleElements e) {
 	case VisibleElements::OnlyPlayers: return "players";
 	case VisibleElements::OnlySelectedPlayer: return "selected_player";
 	case VisibleElements::OnlyWeapon: return "gun";
+	case VisibleElements::WithoutEffects: return "without_effects";
 	default: return "pass";
 	}
 }

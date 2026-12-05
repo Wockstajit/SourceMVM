@@ -85,6 +85,8 @@ $requiredRuntimeFiles = @(
     @{ Path = 'x64\injector.exe';                                      Needed = 'injecting the hook' }
     @{ Path = 'x64\AfxHook.dat';                                       Needed = 'injection' }
     @{ Path = 'x64\FilmmakerDemoInfo\FilmmakerDemoInfo.exe';           Needed = 'demo names, sides, scoreboards and MVPs' }
+    @{ Path = 'x64\MapDataTool.exe';                                  Needed = 'baked map lighting for Blender exports' }
+    @{ Path = 'x64\FilmmakerDemoInfo\BlenderSmokeDemo.exe';           Needed = 'editable demo smoke in Blender' }
     @{ Path = 'x64\FilmmakerDemoRepair\FilmmakerDemoRepair.exe';       Needed = 'repairing legacy demos' }
     @{ Path = 'x64\FilmmakerDemoKeyframes\FilmmakerDemoKeyframes.exe'; Needed = 'one-frame backward seeks and scrubbing' }
 )

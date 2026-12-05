@@ -10,6 +10,7 @@
 #include "RenderOutput.h"
 #include "RenderValidation.h"
 #include "RenderManifest.h"
+#include "RenderSceneCapture.h"
 #include "RenderResolution.h"
 #include "RenderEncoderDetect.h"
 #include "RenderWriterFailureMath.h"
@@ -314,6 +315,7 @@ void RestoreEverything() {
 	if (AfxStreams_IsRcording())
 		AfxStreams_RecordEnd();
 	RenderFrameMap_Close();
+	RenderSceneCapture_Close();
 
 	// Disarm a still-armed HDR EXR sequence (cancel/failure paths). Success already ended it
 	// in PostProcessing; this second call is an idempotent no-op there.
@@ -460,6 +462,10 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	job.extension = Render_GetExtension();
 	job.out = RenderOutputSettingsRef();
 	job.passes = RenderPassesRef();
+	job.captureSceneData = RenderSceneCapture_Enabled();
+	if (g_pEngineToClient) {
+		if (const char* map = g_pEngineToClient->GetLevelNameShort()) job.mapName = map;
+	}
 	job.passes.passes = NormalizePasses(job.passes.passes);
 	if (job.passes.passes.empty()) {
 		outError = "no render pass selected";
@@ -1073,7 +1079,11 @@ void RenderSessionDriver_RunFrame() {
 			FailJob("the recorder failed to start (output folder writable?)");
 			return;
 		}
-		RenderFrameMap_Open(s_job.takeDir);
+		const bool cameraSidecar = RenderFrameMap_Open(s_job.takeDir);
+		if (s_job.captureSceneData && (!cameraSidecar || !RenderSceneCapture_Open(s_job.takeDir))) {
+			FailJob("could not open the Blender scene sidecar");
+			return;
+		}
 		s_cameraFrames.clear();
 		s_cameraFrames.reserve((size_t)(s_job.framesTotal > 0 ? s_job.framesTotal : 0));
 		// Release playback HERE, not after frame 0 is counted.
@@ -1119,6 +1129,10 @@ void RenderSessionDriver_RunFrame() {
 
 		if (s_frameIndex < s_job.framesTotal && recorderFrames > s_frameIndex) {
 			AppendFrameMetadata(s_frameIndex, tick);
+			if (s_job.captureSceneData && !RenderSceneCapture_Append(s_frameIndex, tick)) {
+				FailJob("could not write the Blender scene sidecar");
+				return;
+			}
 			s_frameIndex++;
 			// Progress is LOGICAL output frames (the same in every stream); the physical render count
 			// rides along because a four-pass take is honestly four renders per frame.
@@ -1150,6 +1164,10 @@ void RenderSessionDriver_RunFrame() {
 		if (countDone || tickDone) {
 			AfxStreams_RecordEnd();
 			RenderFrameMap_Close();
+			if (!RenderSceneCapture_Close()) {
+				FailJob("could not close the Blender scene sidecar");
+				return;
+			}
 			// Stop the world ON the out point rather than letting playback run on under the
 			// flush; RestoreEverything puts the demo back where the user was afterwards.
 			if (!DemoPaused())

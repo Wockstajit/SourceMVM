@@ -8,6 +8,7 @@
 
 #include "FxAlign.h"                       // Modern muzzle-FX alignment probe (fx align)
 #include "PerWeaponFx.h"                   // per-weapon overrides for shared flash systems
+#include "../Render/RenderSceneCapture.h"
 #include "../Debug/MvmDebugLog.h" // MvmDebugLog_* (thread-safe flight recorder)
 #include "../World/NightMode.h"            // NightMode_Exposure: auto vs pinned tonemap breadcrumb
 #include "../../../Shared/AfxConsole.h"    // advancedfx::Message/Warning
@@ -448,6 +449,8 @@ void* __fastcall Hook_CreateBody(unsigned long long thisOrFlag, void* handle, vo
 	bool alignNote = false;
 	char alignLow[260] = {};
 	std::string alignTarget;
+	std::string recordedParticle;
+	bool firstPersonParticle = false;
 	char raw[260];
 	if (handle && HandleName(handle, raw, sizeof(raw))) {
 		g_totalSeen.fetch_add(1, std::memory_order_relaxed);
@@ -683,6 +686,10 @@ void* __fastcall Hook_CreateBody(unsigned long long thisOrFlag, void* handle, vo
 			std::memcpy(alignLow, low, sizeof(alignLow));
 			alignTarget = target;
 		}
+		if (action != 'X' && RenderSceneCapture_WantsProjection() && ClassifyLower(low) >= 0) {
+			recordedParticle = action == '>' ? target : low;
+			firstPersonParticle = IsFirstPersonWeaponFxPath(low);
+		}
 
 		{
 			std::lock_guard<std::mutex> lock(g_mx);
@@ -706,6 +713,8 @@ void* __fastcall Hook_CreateBody(unsigned long long thisOrFlag, void* handle, vo
 	if (alignNote)
 		FxAlign_OnSwapCreate(alignLow, alignTarget.c_str(), inst,
 			g_demoTickNow.load(std::memory_order_relaxed));
+	if (inst && !recordedParticle.empty())
+		RenderSceneCapture_Particle(recordedParticle.c_str(), g_demoTickNow.load(std::memory_order_relaxed), firstPersonParticle);
 	return inst;
 }
 

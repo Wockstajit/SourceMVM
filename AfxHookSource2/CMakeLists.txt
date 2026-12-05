@@ -168,6 +168,20 @@ if(GO_EXECUTABLE)
 	add_custom_target(FilmmakerDemoInfoHelper ALL DEPENDS "${FILMMAKER_DEMOINFO_EXE}")
 	install(FILES "${FILMMAKER_DEMOINFO_EXE}" DESTINATION "bin/x64/FilmmakerDemoInfo" COMPONENT x64-source2)
 
+	set(BLENDER_SMOKE_DEMO_EXE "${CMAKE_CURRENT_BINARY_DIR}/FilmmakerDemoInfo/BlenderSmokeDemo.exe")
+	add_custom_command(
+		OUTPUT "${BLENDER_SMOKE_DEMO_EXE}"
+		COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/FilmmakerDemoInfo"
+		COMMAND "${GO_EXECUTABLE}" build -o "${BLENDER_SMOKE_DEMO_EXE}" ./blendersmoke
+		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../FilmmakerDemoInfoGo"
+		DEPENDS
+			"${CMAKE_CURRENT_SOURCE_DIR}/../FilmmakerDemoInfoGo/blendersmoke/main.go"
+			"${CMAKE_CURRENT_SOURCE_DIR}/../FilmmakerDemoInfoGo/go.mod"
+		COMMENT "Building Blender smoke journal reader"
+		VERBATIM)
+	add_custom_target(BlenderSmokeDemoHelper ALL DEPENDS "${BLENDER_SMOKE_DEMO_EXE}")
+	install(FILES "${BLENDER_SMOKE_DEMO_EXE}" DESTINATION "bin/x64/FilmmakerDemoInfo" COMPONENT x64-source2)
+
 	# Keyframed demo copies for one-frame backward seeks (Filmmaker/Demo/DemoKeyframes.h).
 	set(FILMMAKER_KEYFRAMES_EXE "${CMAKE_CURRENT_BINARY_DIR}/FilmmakerDemoKeyframes/FilmmakerDemoKeyframes.exe")
 	file(GLOB FILMMAKER_KEYFRAMES_SOURCES CONFIGURE_DEPENDS
@@ -1138,6 +1152,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Render/RenderEncoderDetect.cpp
     Filmmaker/Render/RenderEncoderDetect.h
     Filmmaker/Render/RenderSessionDriver.cpp
+    Filmmaker/Render/RenderSceneCapture.cpp
     Filmmaker/Render/RenderSessionDriver.h
     Filmmaker/Render/RenderDoneSound.cpp
     Filmmaker/Render/RenderDoneSound.h
@@ -1280,6 +1295,7 @@ add_library(MapData STATIC
     Filmmaker/MapData/MapMeshes.h
     Filmmaker/MapData/MapTextures.cpp
     Filmmaker/MapData/MapTextures.h
+    Filmmaker/Platform/JsonBuilder.cpp
     Filmmaker/Platform/JsonParser.cpp
     Filmmaker/MapData/MapPhysics.cpp
     Filmmaker/MapData/MapPhysics.h
@@ -1306,6 +1322,7 @@ target_link_libraries(AfxHookSource2 PRIVATE MapData)
 
 add_executable(MapDataTool ../Automation/tools/map-data-tool.cpp)
 target_link_libraries(MapDataTool PRIVATE MapData)
+install(TARGETS MapDataTool RUNTIME DESTINATION "bin/x64" COMPONENT x64-source2)
 
 # Cold-compiles every lighting variant the hook derives from dumped CS2 programs on the real GPU
 # (Docs/effects/whole-map-relighting.md, "Driver compiles of the owned variants").

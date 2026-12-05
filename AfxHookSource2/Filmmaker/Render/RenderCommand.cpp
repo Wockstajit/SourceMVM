@@ -15,6 +15,7 @@
 #include "RenderSupersample.h"
 #include "RenderEngineSize.h"
 #include "RenderHdrCapture.h"
+#include "RenderSceneCapture.h"
 #include "RenderWorldOnly.h"
 #include "RenderWorldPlayersNoGun.h"
 #include "RenderPlayersOnlyGreen.h"
@@ -514,8 +515,9 @@ static void PrintHelp(const char* cmd) {
 		"%s render sound on|off|toggle|volume <0..100>|test - the chime when a job finishes or fails.\n"
 		"%s render takes [refresh] - this demo's earlier takes in the output folder, newest first.\n"
 		"%s render import <n> - start from take n's settings: range, camera, passes, fps, format.\n"
+		"%s render scenedata 0|1 - capture evaluated model poses for Blender.\n"
 		"%s render waitpresent 0|1 - diagnostic: 1 forces r_wait_on_present while recording (the old behaviour).\n"
-		, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
+		, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
 }
 
 // The chime a job plays when it ends (RenderDoneSound.h): the workspace header's bell and volume.
@@ -974,7 +976,7 @@ static void RunPassCommand(int argc, advancedfx::ICommandArgs* args, const char*
 	if (argc < 4) {
 		PrintPasses(cmd);
 		advancedfx::Message(
-			"%s render pass add|remove|toggle <beauty|depth|normal|key> <all|worldplayers|world|players|gun>\n"
+			"%s render pass add|remove|toggle <beauty|depth|normal|key|matte> <all|worldplayers|world|players|player|gun|nofx>\n"
 			"%s render pass clear                   - no passes (a job needs at least one).\n"
 			"%s render pass key <r> <g> <b>         - isolation background colour, 0-255.\n"
 			"%s render pass depth <near> <far>      - depth: white at near, black at far (units).\n"
@@ -994,7 +996,7 @@ static void RunPassCommand(int argc, advancedfx::ICommandArgs* args, const char*
 	if (0 == _stricmp(sub, "add") || 0 == _stricmp(sub, "remove") || 0 == _stricmp(sub, "toggle")) {
 		PassConfig pc;
 		if (argc < 6 || !PassTypeFromToken(args->ArgV(4), pc.type) || !VisibleElementsFromToken(args->ArgV(5), pc.elements)) {
-			advancedfx::Warning("usage: %s render pass %s <beauty|depth|normal|key> <all|worldplayers|world|players|gun>\n", cmd, sub);
+			advancedfx::Warning("usage: %s render pass %s <beauty|depth|normal|key|matte> <all|worldplayers|world|players|player|gun|nofx>\n", cmd, sub);
 			return;
 		}
 		if (!PassAllowed(pc)) {
@@ -1037,6 +1039,9 @@ static void RunPassCommand(int argc, advancedfx::ICommandArgs* args, const char*
 			p.preview = PassConfig{};
 		} else if (argc < 6 || !PassTypeFromToken(val, pc.type) || !VisibleElementsFromToken(args->ArgV(5), pc.elements)) {
 			advancedfx::Warning("usage: %s render pass preview <beauty|depth|normal|key> <all|worldplayers|world|players> | off\n", cmd);
+			return;
+		} else if (pc.elements == VisibleElements::WithoutEffects) {
+			advancedfx::Warning("%s: Without effects is available during capture only.\n", cmd);
 			return;
 		} else if (pc != PassConfig{} && std::find(p.passes.begin(), p.passes.end(), pc) == p.passes.end()) {
 			// The live view only ever shows a pass the job renders.
@@ -1158,6 +1163,16 @@ void Render_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 		advancedfx::Message("%s", RenderStateRestoreGuard::CoverageReport().c_str());
 	} else if (0 == _stricmp(sub, "hdrgrab")) {
 		RenderHdrCapture_RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "scenedata")) {
+		if (argc >= 4) {
+			const char* value = args->ArgV(3);
+			if (argc != 4 || (strcmp(value, "0") && strcmp(value, "1"))) {
+				advancedfx::Warning("usage: %s render scenedata 0|1\n", cmd);
+				return;
+			}
+			RenderSceneCapture_SetEnabled(value[0] == '1');
+		}
+		advancedfx::Message("%s: scenedata=%d\n", cmd, RenderSceneCapture_Enabled() ? 1 : 0);
 	} else if (0 == _stricmp(sub, "waitpresent")) {
 		if (argc >= 4) {
 			const char* v = args->ArgV(3);

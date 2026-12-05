@@ -115,6 +115,9 @@ int main(){
         D3D11_SHADER_RESOURCE_VIEW_DESC sd{};sd.Format=DXGI_FORMAT_R32_FLOAT;sd.ViewDimension=ms?D3D11_SRV_DIMENSION_TEXTURE2DMS:D3D11_SRV_DIMENSION_TEXTURE2D;sd.Texture2D.MipLevels=1;
         Check(SUCCEEDED(device->CreateDepthStencilView(depth.Get(),&dd,&dsv))&&SUCCEEDED(device->CreateShaderResourceView(depth.Get(),&sd,&srv)),"Depth views");
         Check(!BindViewmodel(ctx.Get(),depth.Get()),"No fabricated snapshot before native pass");
+        // A bind asks for the hand's depth on the NEXT frame (EnvironmentViewmodel.cpp nextWanted),
+        // so the capture below happens one frame after the request, as it does live.
+        NextViewmodelFrame();
         ctx->ClearDepthStencilView(dsv.Get(),D3D11_CLEAR_DEPTH,.8f,0);ctx->OMSetRenderTargets(0,nullptr,dsv.Get());
         auto cb=nativeBuffer.Get();ctx->UpdateSubresource(cb,0,nullptr,nativeData.data(),0,0);ctx->VSSetConstantBuffers(3,1,&cb);ctx->VSSetShader(native.Get(),nullptr,0);
         D3D11_VIEWPORT vp{0,0,256,256,0,.95f};ctx->RSSetViewports(1,&vp);ObserveViewmodel(ctx.Get());
