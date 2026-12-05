@@ -192,6 +192,24 @@ void TestReleaseLandsOnAWholeTick() {
 	CHECK(bp.now == 512.0);
 }
 
+void TestReleaseUsesPacketTickAfterRestore() {
+	ScrubInput in;
+	in.target = 2400.0;
+	in.now = 2407.459;
+	in.demoTick = 2392;
+	in.released = true;
+	in.settled = true;
+	const ScrubDecision playIn = DecideScrub(in);
+	CHECK(playIn.action == ScrubAction::Step && playIn.ticks == 8);
+	in.demoTick = 2400;
+	CHECK(DecideScrub(in).action == ScrubAction::Done);
+	CHECK(SeekNeedsResume(382, 5136, 2886, true, 2));
+	CHECK(SeekNeedsResume(6055, 5136, 2500, true, 2));
+	CHECK(!SeekNeedsResume(382, 5136, 382, true, 2));
+	CHECK(!SeekNeedsResume(5136, 382, 2886, true, 2));
+	CHECK(!SeekNeedsResume(382, 5136, 5135, true, 2));
+}
+
 void TestReleaseAcceptsOnePastAfterSettle() {
 	ScrubInput in; in.target = 500; in.now = 501; in.paused = true; in.released = true;
 	CHECK(DecideScrub(in).action == ScrubAction::Seek); // re-seek short and play in once...
@@ -338,6 +356,24 @@ void TestStuckDragAutoReleases() {
 	CHECK(ShouldAutoReleaseDrag(false, false, kDragNeverPressedReleaseFrames));
 }
 
+void TestRenderRestorePlaysIntoTheReturnTick() {
+	ScrubInput in;
+	in.released = true;
+	in.releaseLeadTicks = 64;
+	in.target = 1000;
+	in.demoTick = 1200;
+	in.frameSeconds = 1.0 / 30.0;
+	const auto seek = DecideScrub(in);
+	CHECK(seek.action == ScrubAction::Seek && seek.seekTick == 936);
+	in.demoTick = seek.seekTick;
+	in.settled = true;
+	const auto step = DecideScrub(in);
+	CHECK(step.action == ScrubAction::Step && step.ticks == 64);
+	CHECK(step.timescale <= 1.0 && step.timescale * kScrubTickRate * in.frameSeconds <= 1.0);
+	in.demoTick += step.ticks;
+	CHECK(DecideScrub(in).action == ScrubAction::Done);
+}
+
 int main() {
 	TestSeekJudgedEveryFrame();
 	TestSeekReplayBelowItsStart();
@@ -348,7 +384,9 @@ int main() {
 	TestBackwardDragShowsOnlyPlayedFrames();
 	TestSmallOvershootHolds();
 	TestReleaseLandsOnAWholeTick();
+	TestReleaseUsesPacketTickAfterRestore();
 	TestReleaseAcceptsOnePastAfterSettle();
+	TestRenderRestorePlaysIntoTheReturnTick();
 	TestFarForwardSkipsThenGlides();
 	TestMediumForwardDragSeeks();
 	TestBusyWaits();

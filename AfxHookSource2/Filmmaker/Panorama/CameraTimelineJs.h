@@ -322,6 +322,22 @@ R"TLJS(
       if (ensureNative()) nativeContents.visible = !hide;
     }
 
+    var demoHudClasses = ['DemoControllerHidden', 'DemoControllerMinimal', 'DemoControllerFull'];
+    var demoHudBeforeCapture = null;
+    function setDemoHudForCapture(capturing) {
+      // The stock demo controller applies these layout classes when a demo loads.
+      // Its mode cvar does not update them during the current demo.
+      if (capturing) {
+        if (!demoHudBeforeCapture) demoHudBeforeCapture = demoHudClasses.map(function (name) { return ctx.BHasClass(name); });
+        demoHudClasses.forEach(function (name, index) {
+          if (ctx.BHasClass(name) !== (index === 0)) ctx.SetHasClass(name, index === 0);
+        });
+      } else if (demoHudBeforeCapture) {
+        demoHudClasses.forEach(function (name, index) { ctx.SetHasClass(name, demoHudBeforeCapture[index]); });
+        demoHudBeforeCapture = null;
+      }
+    }
+
 )TLJS"
 // Split for MSVC's ~16380-byte cap on a single raw string literal (C2026), not for any
 // semantic reason. Adjacent raw literals concatenate, so the seam is invisible to the script.
@@ -1966,7 +1982,7 @@ R"TLJS(
     // NOT revert the styles we wrote onto CS2's own demo bar, so without this the bar is orphaned
     // at its docked width with nothing left alive to restore it.
     api.restoreNative = function () {
-      try { setNativeHidden(false); nativeUndock(); applyHudView('full'); restoreHudViewport(); } catch (e) {}
+      try { setDemoHudForCapture(false); setNativeHidden(false); nativeUndock(); applyHudView('full'); restoreHudViewport(); } catch (e) {}
     };
     api.render = function () {
       var raw = root.GetAttributeString('state', '');
@@ -1975,7 +1991,7 @@ R"TLJS(
       // docked (narrowed to sit left of a workspace inspector) stayed short until some later render
       // happened to take the undock path -- the "timeline is smaller than the whole length, then
       // fixes itself after going in and out" report (2026-08-28).
-      if (!raw) { closeShakeMenu(); root.visible = false; setNativeHidden(false); nativeUndock(); applyHudView('full'); restoreHudViewport(); return; }
+      if (!raw) { closeShakeMenu(); root.visible = false; setDemoHudForCapture(false); setNativeHidden(false); nativeUndock(); applyHudView('full'); restoreHudViewport(); return; }
       if (raw !== lastRawState) {
         try { st = JSON.parse(raw); lastRawState = raw; } catch (e) { return; }
       }
@@ -2037,6 +2053,7 @@ R"TLJS(
 R"TLJS(
       setHudKeep(st); // the kill feed / radar the hidden views keep (CS2's own switches)
       var blackout = !!st.blackout;
+      setDemoHudForCapture(!!st.captureHud);
       killFeedApply(st.killFeed); // shown names and the watched-only filter (Movie/KillFeed.h)
       if (blackout) {
         applyHudView('hidden');

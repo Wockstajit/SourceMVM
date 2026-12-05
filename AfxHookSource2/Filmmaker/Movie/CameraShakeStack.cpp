@@ -88,9 +88,8 @@ void ResetTracker(double now, double x, double y, double z) {
 	PhaseClockReset(g_tracker.phaseClock);
 }
 
-// Wall-clock dt between Apply calls, for the modules' paused-demo test previews only (see
-// ShakeInput.wallDt). Clamped so an alt-tab or load stall never integrates as one huge step.
-double WallDtSeconds() {
+// Actual elapsed time between rendered poses, including frames slower than 20 FPS.
+double RenderDtSeconds() {
 	static LARGE_INTEGER s_freq = {};
 	static LARGE_INTEGER s_last = {};
 	if (s_freq.QuadPart == 0) {
@@ -102,16 +101,14 @@ double WallDtSeconds() {
 	QueryPerformanceCounter(&now);
 	double dt = (double)(now.QuadPart - s_last.QuadPart) / (double)s_freq.QuadPart;
 	s_last = now;
-	if (dt < 0.0) dt = 0.0;
-	if (dt > 0.05) dt = 0.05;
-	return dt;
+	return std::clamp(dt, 0.0, kTrackerMaxSampleGap);
 }
 
 // Builds this frame's ShakeInput. `fresh` means "do not integrate anything".
-ShakeInput Track(double now, double x, double y, double z, double pitch, double yaw, double roll) {
+ShakeInput Track(double now, double x, double y, double z, double pitch, double yaw, double roll, double renderDt) {
 	ShakeInput in;
 	in.demoTime = now;
-	in.wallDt = WallDtSeconds();
+	in.wallDt = (std::min)(renderDt, 0.05);
 	in.x = x; in.y = y; in.z = z;
 	in.pitch = pitch; in.yaw = yaw; in.roll = roll;
 
@@ -146,7 +143,7 @@ ShakeInput Track(double now, double x, double y, double z, double pitch, double 
 		// Oscillators are the exception. Holding their phase here is what made the viewmodel
 		// repeat a frame and then jump -- at 110 fps against a 64-tick demo that is ~40% of
 		// frames. They get a subdivided step instead, which still sums to this tick's own dt.
-		in.phaseDt = PhaseClockStep(g_tracker.phaseClock, 0.0, in.wallDt, AfxStreams_IsRcording());
+		in.phaseDt = PhaseClockStep(g_tracker.phaseClock, 0.0, renderDt, AfxStreams_IsRcording());
 		in.vx = g_tracker.velX; in.vy = g_tracker.velY;
 		in.vz = g_tracker.velZ;
 		in.speed = std::sqrt(g_tracker.velX * g_tracker.velX + g_tracker.velY * g_tracker.velY);
@@ -186,7 +183,7 @@ ShakeInput Track(double now, double x, double y, double z, double pitch, double 
 	in.dt = dt;
 	// Issue only what the held frames inside this tick have not already advanced, so the phase
 	// stays locked to demo time across every tick boundary.
-	in.phaseDt = PhaseClockStep(g_tracker.phaseClock, dt, in.wallDt, AfxStreams_IsRcording());
+	in.phaseDt = PhaseClockStep(g_tracker.phaseClock, dt, renderDt, AfxStreams_IsRcording());
 	in.vx = g_tracker.velX; in.vy = g_tracker.velY;
 	in.vz = g_tracker.velZ;
 	in.speed = std::sqrt(g_tracker.velX * g_tracker.velX + g_tracker.velY * g_tracker.velY);
@@ -559,16 +556,17 @@ bool CameraShake_Apply(
 		return false;
 	}
 
-	ShakeInput in = Track(curTime, x, y, z, pitch, yaw, roll);
+	const double renderDt = RenderDtSeconds();
+	ShakeInput in = Track(curTime, x, y, z, pitch, yaw, roll, renderDt);
     auto* demo=g_pEngineToClient?g_pEngineToClient->GetDemoFile():nullptr;
-    in.aimDt=WeaponBobAimInterval(in.dt,in.wallDt,demo?DemoTimescale_Get():1.0,
+    in.aimDt=WeaponBobAimInterval(in.dt,renderDt,demo?DemoTimescale_Get():1.0,
         AfxStreams_IsRcording(),demo&&demo->IsDemoPaused());
 	if (!in.fresh) SampleBody(in);
 	if (MvmDebugLog_Active()) {
 		// Every frame, not throttled: the clock jitter this diagnoses is a per-frame pattern.
 		MvmDebugLog_LinefAlways("camera.shake.clock",
-			"demo=%.4f dt=%.4f phase=%.4f wall=%.4f lead=%.4f rate=%.3f fresh=%d",
-			in.demoTime, in.dt, in.phaseDt, in.wallDt, g_tracker.phaseClock.lead,
+			"demo=%.4f dt=%.4f phase=%.4f wall=%.4f aim=%.4f lead=%.4f rate=%.3f fresh=%d",
+			in.demoTime, in.dt, in.phaseDt, renderDt, in.aimDt, g_tracker.phaseClock.lead,
 			g_tracker.phaseClock.rate, in.fresh ? 1 : 0);
 	}
 

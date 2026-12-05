@@ -232,6 +232,7 @@ void DemoLibrary::ScanWorker() {
 			e.durationSeconds = header.durationSeconds;
 			e.networkProtocol = header.networkProtocol;
 			e.buildNum = header.buildNum;
+			e.isCsgo = header.isCsgo;
 		}
 
 		DemoInfoResult info = ReadDemoInfo(DemoProjectStore_MatchInfoForLoad(ProjectGame::Cs2, file));
@@ -515,8 +516,10 @@ std::string DemoLibrary::BuildJson() const {
 		j.IntField("duration", e.durationSeconds);
 		j.IntField("networkProtocol", e.networkProtocol);
 		j.IntField("buildNum", e.buildNum);
+		j.BoolField("isCsgo", e.isCsgo);
 		const DemoCompatibility compatibility = DemoRepair_ClassifyProtocol(e.networkProtocol);
-		const char* compatibilityText = compatibility == DemoCompatibility::Supported ? "supported"
+		const char* compatibilityText = e.isCsgo ? "csgo"
+			: compatibility == DemoCompatibility::Supported ? "supported"
 			: compatibility == DemoCompatibility::LegacyCheck ? "legacy"
 			: compatibility == DemoCompatibility::Unsupported ? "unsupported" : "unknown";
 		j.StringField("compatibility", compatibilityText);

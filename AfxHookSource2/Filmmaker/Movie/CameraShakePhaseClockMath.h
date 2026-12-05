@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 
 namespace Filmmaker {
@@ -42,7 +43,7 @@ struct PhaseClockState {
 };
 
 // Bounds. A single bad sample must not run the phase away.
-inline constexpr double kPhaseClockMaxStep = 0.05;  // seconds, ~3 ticks at 64 Hz
+inline constexpr double kPhaseClockMaxStep = 0.05;  // speculative step bound, seconds
 inline constexpr double kPhaseClockMaxLead = 0.05;  // seconds
 inline constexpr double kPhaseClockMaxRate = 8.0;
 // Rate learning is slow on purpose: the wall time a tick spans alternates between one and two
@@ -74,7 +75,7 @@ inline bool PhaseClockStalled(const PhaseClockState &s) {
 }
 
 // The phase-time step this frame should advance. `demoDt` is ShakeInput::dt (0 on a same-tick
-// hold), `wallDt` is ShakeInput::wallDt, `locked` means the recorder owns the clock.
+// hold), `wallDt` is the render interval, `locked` means the recorder owns the clock.
 inline double PhaseClockStep(PhaseClockState &s, double demoDt, double wallDt, bool locked = false) {
 	if (!(demoDt > 0)) demoDt = 0;
 	if (!(wallDt > 0)) wallDt = 0;
@@ -101,12 +102,13 @@ inline double PhaseClockStep(PhaseClockState &s, double demoDt, double wallDt, b
 		// playback resumes from the phase it stopped at.
 		return 0;
 	}
-	if (s.lead < -kPhaseClockMaxLead) s.lead = -kPhaseClockMaxLead;
-	double step = wallDt * s.rate - s.lead * kPhaseClockCorrection;
-	if (step < 0) step = 0;
-	if (step > kPhaseClockMaxStep) step = kPhaseClockMaxStep;
-	s.lead += step;
-	if (s.lead > kPhaseClockMaxLead) s.lead = kPhaseClockMaxLead;
+	const double predicted = wallDt * s.rate;
+	const double projectedLead = std::clamp(s.lead + predicted, -kPhaseClockMaxLead, kPhaseClockMaxLead);
+	// A frame that actually crossed several demo ticks can advance by more than the
+	// speculation cap. Otherwise sustained low FPS permanently slows the oscillators.
+	const double maxStep = demoDt > kPhaseClockMaxStep ? demoDt + kPhaseClockMaxLead : kPhaseClockMaxStep;
+	const double step = std::clamp(predicted - projectedLead * kPhaseClockCorrection, 0.0, maxStep);
+	s.lead = std::clamp(s.lead + step, -kPhaseClockMaxLead, kPhaseClockMaxLead);
 	return step;
 }
 

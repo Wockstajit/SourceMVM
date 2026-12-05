@@ -15,6 +15,8 @@
 #include "Demo/DemoProjectPath.h"
 #include "Demo/DemoProjectStore.h"
 #include "Demo/DemoKeyframes.h"
+#include "Demo/DemoHeaderReader.h"
+#include "Demo/DemoCsgoPort.h"
 #include "Demo/DemoRepair.h"
 #include "Demo/DemoOrganizer.h"
 #include "Config/DemoOrganizerStore.h" // NormalizeDemoKey, for re-keying a renamed demo
@@ -524,6 +526,13 @@ void Watch(std::size_t index) {
 	}
 	if (!g_pEngineToClient) {
 		advancedfx::Warning("mirv_filmmaker: engine not ready, cannot play demo\n");
+		return;
+	}
+	// Source 1 HL2DEMO (CS:GO) demos cannot be loaded directly by CS2: open the compact
+	// pre-launch map picker & Auto Map Alignment modal so the user can choose a Workshop port
+	// or CS2 map and align it before converting & playing.
+	if (ReadDemoHeader(path).isCsgo) {
+		DemoCsgoPort_Open(path);
 		return;
 	}
 	// A keyframed copy (built from the repaired-or-original demo, see DemoKeyframes.h) is already
@@ -1329,6 +1338,7 @@ void RunMainThreadFrame() {
 	{ PanoramaPerf_Scope _p("heatmap"); Heatmap::RunMainThreadFrame(); }
 	// Alternative environment: its pictures, AUTO ALIGN and copy builds land here (inert while unused).
 	{ PanoramaPerf_Scope _p("altenv"); AltEnvironment::RunMainThreadFrame(); }
+	{ PanoramaPerf_Scope _p("csgoport"); DemoCsgoPort_Tick(); }
 	// Debounced persistence for reusable Config / Camera Editor preferences. Shot-specific
 	// camera, path and Follow/Attach state stays in its owning subsystem.
 	FilmmakerSettings_RunFrame();
@@ -1343,6 +1353,7 @@ void RunMainThreadFrame() {
 void Shutdown() {
     g_shuttingDown.store(true);
     DemoRepair_Reset(); // join before DLL-owned repair code/state can be torn down
+    DemoCsgoPort_Shutdown();
     DemoKeyframes_Reset();
     WindowResize_Shutdown(); // destroys the resize readout window before the DLL goes away
 	SceneKeys_Flush();

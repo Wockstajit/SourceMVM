@@ -1,4 +1,5 @@
 #include "DemoWorldSwap.h"
+#include "DemoProjectFileMath.h" // IEEE CRC-32 for binary KeyValues
 
 #include "../Platform/SnappyDecode.h"
 
@@ -15,10 +16,10 @@ namespace {
 
 constexpr char kMagic[8] = { 'P', 'B', 'D', 'E', 'M', 'S', '2', '\0' };
 constexpr uint64_t kCompressed = 64;
-enum : uint64_t { kFileHeader = 1, kPacket = 7, kSignonPacket = 8, kFullPacket = 13, kSpawnGroups = 15 };
-enum : uint32_t { kMsgSpawnGroupLoad = 8, kMsgServerInfo = 40, kMsgClearAllStringTables = 51 };
+enum : uint64_t { kFileHeader = 1, kPacket = 7, kSignonPacket = 8, kFullPacket = 13, kSpawnGroups = 15, kRecovery = 18 };
+enum : uint32_t { kMsgSignonState = 7, kMsgSpawnGroupLoad = 8, kMsgServerInfo = 40, kMsgClearAllStringTables = 51 };
 bool Rewritten(uint32_t type) {
-	return type == kMsgSpawnGroupLoad || type == kMsgServerInfo || type == kMsgClearAllStringTables;
+	return type == kMsgSignonState || type == kMsgSpawnGroupLoad || type == kMsgServerInfo || type == kMsgClearAllStringTables;
 }
 
 // ---- protobuf: a message as its raw fields, so untouched fields keep their exact bytes -----------
@@ -136,6 +137,28 @@ uint64_t VarintOf(const uint8_t* src, const Field* f) {
 	return v;
 }
 
+// Both level names also live inside the session's checksummed binary KeyValues.
+std::string RewriteSessionMap(std::string data, const std::string& source, const std::string& target) {
+	if (data.size() < 8 || data.compare(0, 4, "VBKV") != 0 || source.empty()) return {};
+	uint32_t checksum;
+	std::memcpy(&checksum, data.data() + 4, sizeof(checksum));
+	if (checksum != ProjectFileCrc32(data.data() + 8, data.size() - 8)) return {};
+	bool changed = false;
+	for (const char* key : { "levelname", "map" }) {
+		const std::string prefix = std::string(1, '\x01') + key + '\0';
+		const std::string from = prefix + source + '\0';
+		const std::string to = prefix + target + '\0';
+		for (size_t at = 8; (at = data.find(from, at)) != std::string::npos; at += to.size()) {
+			data.replace(at, from.size(), to);
+			changed = true;
+		}
+	}
+	if (!changed) return {};
+	checksum = ProjectFileCrc32(data.data() + 8, data.size() - 8);
+	std::memcpy(data.data() + 4, &checksum, sizeof(checksum));
+	return data;
+}
+
 // ---- the netmessage bit stream: ubitvar type, varuint32 size, payload, LSB first ----------------
 
 struct BitReader {
@@ -206,6 +229,10 @@ struct Swapper {
 	std::string RewriteMessage(uint32_t type, const uint8_t* body, size_t size) {
 		std::vector<Field> fields;
 		if (!ParseFields(body, size, fields)) return std::string();
+		if (type == kMsgSignonState) {
+			if (StringOf(body, Find(fields, 5)) != spec.sourceMap) return {};
+			return ApplyEdits(body, fields, { { 5, BytesField(5, spec.map) }, { 6, BytesField(6, spec.addon) } });
+		}
 		if (type == kMsgServerInfo) {
 			++result.serverInfos;
 			std::vector<Edit> edits = { { 15, BytesField(15, spec.map) }, { 18, BytesField(18, spec.addon) } };
@@ -213,8 +240,12 @@ struct Swapper {
 			const Field* session = Find(fields, 19);
 			std::vector<Field> inner;
 			if (session && session->wire == 2 &&
-				ParseFields(body + session->valueBegin, session->valueEnd - session->valueBegin, inner) && Find(inner, 11)) {
-				const std::string config = ApplyEdits(body + session->valueBegin, inner, { { 11, BytesField(11, spec.map) } });
+				ParseFields(body + session->valueBegin, session->valueEnd - session->valueBegin, inner)) {
+				const uint8_t* sessionBody = body + session->valueBegin;
+				std::vector<Edit> sessionEdits = { { 11, BytesField(11, spec.map) } };
+				const std::string data = RewriteSessionMap(StringOf(sessionBody, Find(inner, 14)), spec.sourceMap, spec.map);
+				if (!data.empty()) sessionEdits.push_back({ 14, BytesField(14, data) });
+				const std::string config = ApplyEdits(sessionBody, inner, sessionEdits);
 				edits.push_back({ 19, BytesField(19, config) });
 			}
 			return ApplyEdits(body, fields, edits);
@@ -323,6 +354,13 @@ struct Swapper {
 			out = ApplyEdits(p, fields, { { 2, BytesField(2, inner) } });
 			return true;
 		}
+		if (base == kRecovery) {
+			const Field* message = Find(fields, 2);
+			std::vector<uint8_t> stream;
+			if (!message || message->wire != 2 || !RewriteStream(p + message->valueBegin, message->valueEnd - message->valueBegin, stream)) return false;
+			out = ApplyEdits(p, fields, { { 2, BytesField(2, std::string(stream.begin(), stream.end())) } });
+			return true;
+		}
 		if (base == kSpawnGroups) {
 			// CDemoSpawnGroups.msgs (3): each entry is its own packed message stream.
 			std::string rebuilt;
@@ -414,7 +452,7 @@ DemoWorldSwapResult SwapDemoWorld(std::istream& in, std::ostream& out, const Dem
 
 		const uint64_t base = cmd & ~kCompressed;
 		bool replaced = false;
-		if (base == kFileHeader || base == kPacket || base == kSignonPacket || base == kFullPacket || base == kSpawnGroups) {
+		if (base == kFileHeader || base == kPacket || base == kSignonPacket || base == kFullPacket || base == kSpawnGroups || base == kRecovery) {
 			const uint8_t* p = payload.data();
 			size_t n = payload.size();
 			bool readable = true;

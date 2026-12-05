@@ -3,16 +3,17 @@
 // ALTERNATIVE ENVIRONMENT, the demo side: writes a copy of a CS2 demo that plays on another map.
 // Docs/features/alternative-environment.md owns the contract.
 //
-// A demo names its world in five places, all read and rewritten here:
+// The map name can appear in these demo records:
 //   * CDemoFileHeader.map_name / .addons (the first frame);
 //   * CSVCMsg_ServerInfo.map_name / .addon_name (net message 40, in the signon), and its
-//     game_session_config's s1_mapname;
+//     game_session_config's s1_mapname and its binary KeyValues levelname and map;
+//   * CNETMsg_SignonState.map_name / .addons when the signon identifies the level;
 //   * CSVCMsg_ClearAllStringTables.mapname (net message 51, in the signon): the level name the
 //     client reports (GetLevelNameShort). Without it the new world loads under the old name;
 //   * CNETMsg_SpawnGroup_Load (net message 8) for the main world: worldname is the map, its
 //     parent handle is 0; world_offset_pos / world_offset_angle place it. A GOTV demo sends these
-//     in its first packets; a client-recorded demo keeps them in the DEM_SpawnGroups index that
-//     CDemoPlayer::LoadSpawnGroups preloads, so both are rewritten;
+//     in its first packets; client recordings can also carry them in DEM_Recovery and the
+//     DEM_SpawnGroups index that CDemoPlayer::LoadSpawnGroups preloads;
 //   * the 3D skybox spawn group (worldgroupname "skyboxWorldGroup*"), renamed to the replacement
 //     map's skybox and given the same offset so it stays put around the moved sky_camera.
 // The players, weapons, grenades and networked props stay in the demo's coordinates; the

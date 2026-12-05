@@ -15,6 +15,8 @@ void DemoScrub_Drag(double tick);
 // The drag ended on `tick`: land exactly there, then put the user's speed and play state back.
 // resume=false lands paused even if the demo was playing.
 void DemoScrub_Release(double tick, bool resume = true);
+// Restore a render's return point with enough native playback to rebuild the viewmodel pose.
+void DemoScrub_RestorePlayback(int tick, bool playing, int leadTicks);
 // True from the first drag until the world has landed after the release.
 bool DemoScrub_Active();
 // Active and not yet released: the playhead is still being dragged.

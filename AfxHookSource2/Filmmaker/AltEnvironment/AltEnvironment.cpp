@@ -267,15 +267,7 @@ bool ResolveMap(MapInfo& info, std::string& error) {
 		// Found as a bare package in csgo/maps: the Workshop item it came from carries its materials.
 		else info.addon = WorkshopItemFor(info.map);
 		info.workshop = !info.addon.empty();
-		info.skybox.clear();
-		for (const MapData::MapEntity& e : MapData::ReadMapEntities(*sources.package)) {
-			if (e.String("classname") != "skybox_reference") continue;
-			std::string target = e.String("targetmapname");
-			for (char& c : target) if (c == '\\') c = '/';
-			if (target.size() > 5 && target.compare(target.size() - 5, 5, ".vmap") == 0) target.resize(target.size() - 5);
-			if (target.rfind("maps/", 0) == 0) info.skybox = target;
-			break;
-		}
+		info.skybox = MapData::FindSkyboxWorld(MapData::ReadMapEntities(*sources.package));
 		return true;
 	} catch (const std::exception& e) {
 		error = e.what();

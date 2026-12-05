@@ -220,7 +220,7 @@ ViewmodelMirrorResult MirrorWeaponCosmeticsToViewmodel(
 
 // Read-only snapshot of the active weapon's first-person viewmodel paint/mesh (for skin.live logging).
 bool ReadActiveViewmodelWeaponState(unsigned char* pawn, const char* wantWeaponClass,
-	int* outVmIndex, int* outPaint, uint64_t* outMeshMask);
+	int* outVmIndex, int* outPaint, uint64_t* outMeshMask, void** outViewmodel = nullptr);
 
 // FxAlign muzzle probe: resolve the first-person VIEWMODEL weapon entity index (the weapon-like child
 // of the pawn's HUD-arms) WITHOUT the class/paint match ReadActiveViewmodelWeaponState requires --
