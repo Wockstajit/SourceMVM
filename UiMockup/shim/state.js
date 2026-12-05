@@ -287,7 +287,7 @@
       wrOn: true, weaponRecoilDefault: false,
       wrAmount: 62, wrPunch: 48, wrRecovery: 55, wrSnap: 35,
       wrRot: 40, wrCamRot: 30, wrCamPos: 25, wrCamRoll: 15,
-      wrPivot: 'grip', wrPivotOrb: false, wrStyle: 'style1',
+      wrPivot: 'grip', wrPivotOrb: false, wrStyle: 'style3',
       wrScope: 'type', wrScopeKey: 'rifle', wrScopeOwn: true, wrScopeCovers: true,
       wrLive: 'weapon_ak47', wrLiveSlot: 'primary', wrLiveType: 'rifle',
       wrOverrides: [

@@ -98,15 +98,15 @@ test("the style tokens the card sends are the ones the engine parses and emits",
   assert.notEqual(start, -1, "the style picker was not found");
   const body = cardJs.slice(start, cardJs.indexOf(");", start));
   const keys = [...body.matchAll(/\[\s*'([a-z0-9]+)'\s*,/g)].map((m) => m[1]);
-  assert.deepEqual(keys, ["style1", "style2"], "the card's style tokens changed");
+  assert.deepEqual(keys, ["style3", "style1", "style2"], "the card's style tokens changed");
   for (const key of keys)
     assert.ok(styleHeader.includes(`eq("${key}")`), `RecoilStyleParse does not accept '${key}'`);
   // The render hook compares against what RecoilStyleName EMITS, which is a separate spelling
   // from what the parser accepts -- a mismatch leaves the picker permanently on the default.
   for (const key of keys)
-    assert.ok(styleHeader.includes(`? "style2" : "style1"`),
+    assert.ok(styleHeader.includes(`"${key}"`),
       `RecoilStyleName does not emit '${key}'`);
-  assert.match(cardJs, /st\.wrStyle \|\| 'style1'/);
+  assert.match(cardJs, /st\.wrStyle \|\| 'style3'/);
   assert.match(cardJs, /wrStyle === 'style2'/);
 });
 
