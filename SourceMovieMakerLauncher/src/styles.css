@@ -1785,6 +1785,7 @@ input:focus-visible {
   left: 14px;
   font-size: 26px;
   letter-spacing: 6px;
+  opacity: 0.85;
 }
 
 /* Streaks in once, then rests sharp (UI audit LA2). `both` holds the first frame off-card until
@@ -1835,7 +1836,6 @@ input:focus-visible {
   background: rgba(255, 255, 255, 0.025);
 }
 
-  opacity: 0.85;
 .mode-option .mode-option-name {
   color: var(--label);
   font-size: 11px;
