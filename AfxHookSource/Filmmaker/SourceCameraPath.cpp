@@ -675,7 +675,7 @@ void CameraPath_CancelReposition() {
 void CameraPath_Arm() {
 	const int n = g.markers.Count();
 	if (n < 2) {
-		Notify("Need at least 2 camera markers to play path.");
+		Notify("Need at least 2 camera keys to play the path.");
 		return;
 	}
 	g.markers.SetSelected(0);
