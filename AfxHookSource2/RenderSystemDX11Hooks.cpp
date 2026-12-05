@@ -6350,6 +6350,11 @@ public:
         settings.Capture = CStreamSettings::Capture_e::BeforeUi;
         settings.PassType = passType;
         settings.PassElements = passElements;
+        if (passElements == (int)Filmmaker::VisibleElements::WithoutEffects) {
+            settings.ParticlesAction = CStreamSettings::Action::NoDraw;
+            settings.ShellsAction = CStreamSettings::Action::NoDraw;
+            settings.SmokeAction = CStreamSettings::Action::NoDraw;
+        }
         settings.PassDepthNear = depthNear;
         settings.PassDepthFar = depthFar;
         if (keyOut) { settings.PassKeyOut[0] = keyOut[0]; settings.PassKeyOut[1] = keyOut[1]; settings.PassKeyOut[2] = keyOut[2]; }
@@ -6386,8 +6391,8 @@ public:
     // Engine thread, bracketing one extra render (BeginNextRenderPass .. EndNextRenderPass). The
     // extra render re-runs the client's render output on the SAME simulation state as the Main
     // render, so everything set here changes only what that render draws, never what happens.
-    //   * every extra render hides the first-person viewmodel (r_drawviewmodel is consulted by the
-    //     client's view setup, which the extra render re-runs; measured to work per pass);
+    //   * the World Only and No Gun renders hide the first-person viewmodel during view setup;
+    //   * Without Effects keeps the viewmodel and hides particles, shells and smoke in the draw filter;
     //   * World Only drops players and gear at the scene draw hook;
     //   * Players Only is the NoGun render, masked by depth against World Only (no repaint).
     // The draw-hook policies run on the render thread, so they are published through the reliable
@@ -6398,7 +6403,7 @@ public:
         // The one source of truth for what this render draws (see g_CurrentPassRenderKey): set
         // before its scene update, cleared after it has been waited for.
         g_CurrentPassRenderKey.store(key, std::memory_order_release);
-        if (key <= (int)Filmmaker::RenderKey::Main) return;
+        if (key != (int)Filmmaker::RenderKey::WorldOnly && key != (int)Filmmaker::RenderKey::NoGun) return;
         m_PassViewmodelSaved = SetBoolCvar("r_drawviewmodel", false, &m_PassViewmodelOld);
     }
 

@@ -155,7 +155,8 @@ std::pair<int16_t, int16_t> Octahedral(const Float3 &n) {
 
 } // namespace
 
-std::vector<uint8_t> BuildLightmapLayout(const Vpk &package, const PackageSet &resources, const std::string &map, LightmapStats &stats) {
+static std::vector<uint8_t> BuildLightmap(const Vpk &package, const PackageSet &resources, const std::string &map,
+    LightmapStats &stats, bool rawCoordinates) {
     std::vector<uint8_t> bytes;
     if (!package.Read("maps/" + map + "/world.vwrld_c", bytes)) throw MapDataError("map has no world resource");
     const Kv3 world = Resource(std::move(bytes)).Kv3Block("DATA");
@@ -226,6 +227,23 @@ std::vector<uint8_t> BuildLightmapLayout(const Vpk &package, const PackageSet &r
         atlasPages = std::max(1, size.depth);
     }
 
+    // Blender needs the original triangle positions and UVs, including triangles that
+    // the relighting format reduces to a point. Both paths use the same draw-call decoder.
+    if (rawCoordinates) {
+        ByteWriter writer;
+        writer.Bytes("MVMUV001", 8);
+        writer.Put(uint32_t(atlasWidth));
+        writer.Put(uint32_t(atlasHeight));
+        writer.Put(uint32_t(atlasPages));
+        writer.Put(uint32_t(b.positions.size()));
+        writer.Put(uint32_t(b.indices.size()));
+        writer.Bytes(b.positions.data(), b.positions.size() * sizeof(Float3));
+        writer.Bytes(b.uvs.data(), b.uvs.size() * sizeof(Float3));
+        writer.Bytes(b.indices.data(), b.indices.size() * sizeof(uint32_t));
+        stats = {b.indices.size() / 3, b.positions.size(), 0, atlasWidth, atlasHeight, atlasPages};
+        return std::move(writer.out);
+    }
+
     // Triangles under a quarter texel in atlas space become one point per texel.
     const Float3 lo{b.lo[0] - 1, b.lo[1] - 1, b.lo[2] - 1}, hi{b.hi[0] + 1, b.hi[1] + 1, b.hi[2] + 1};
     const Float3 extent{hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
@@ -293,6 +311,16 @@ std::vector<uint8_t> BuildLightmapLayout(const Vpk &package, const PackageSet &r
     w.Bytes(outIndices.data(), outIndices.size() * 4);
     stats = {outIndices.size() / 3, outVertices.size(), points.size(), atlasWidth, atlasHeight, atlasPages};
     return std::move(w.out);
+}
+
+std::vector<uint8_t> BuildLightmapLayout(const Vpk &package, const PackageSet &resources, const std::string &map,
+    LightmapStats &stats) {
+    return BuildLightmap(package, resources, map, stats, false);
+}
+
+std::vector<uint8_t> BuildLightmapCoordinates(const Vpk &package, const PackageSet &resources, const std::string &map,
+    LightmapStats &stats) {
+    return BuildLightmap(package, resources, map, stats, true);
 }
 
 } // namespace Filmmaker::MapData

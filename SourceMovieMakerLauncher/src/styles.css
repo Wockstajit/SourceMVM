@@ -840,6 +840,85 @@ input:focus-visible {
   cursor: default;
 }
 
+.blender-export .field-control {
+  grid-template-columns: minmax(0, 1fr) 30px;
+}
+
+.blender-export .blender-range {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.blender-ticks,
+.blender-paths {
+  display: grid;
+  gap: 10px;
+}
+
+.blender-ticks {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.blender-ticks label {
+  display: grid;
+  gap: 5px;
+}
+
+.blender-ticks input,
+.blender-export select {
+  font-variant-numeric: tabular-nums;
+}
+
+.blender-export select {
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  color: var(--text);
+  background: #11151b;
+}
+
+.blender-export input[type="range"] {
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--blue);
+}
+
+.blender-export :is(select, summary, input[type="range"]):focus-visible {
+  outline: 1px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.blender-export details .blender-paths {
+  margin-top: 9px;
+}
+
+.blender-export summary {
+  cursor: pointer;
+}
+
+.blender-export .blender-submit {
+  justify-self: start;
+}
+
+.blender-export p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.blender-export .blender-error {
+  color: var(--danger);
+  white-space: pre-wrap;
+}
+
 /* ---- Advanced drawer: grouping and resolved paths ---- */
 
 .field-group {
@@ -1791,6 +1870,7 @@ input:focus-visible {
   left: 14px;
   font-size: 26px;
   letter-spacing: 6px;
+  opacity: 0.85;
 }
 
 .wm-title {

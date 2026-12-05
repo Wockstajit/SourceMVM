@@ -598,6 +598,7 @@ add_executable(EnvironmentRenderTests
     Filmmaker/Environment/EnvironmentWeatherCover.cpp
     Filmmaker/Environment/EnvironmentFoliage.cpp
     Filmmaker/Environment/EnvironmentViewmodel.cpp
+    ../Automation/tests/environment-viewmodel-host-test-double.cpp
     Filmmaker/Environment/EnvironmentAnimatedCasters.cpp Filmmaker/Environment/EnvironmentParticleShadows.cpp
     Filmmaker/Environment/EnvironmentGi.cpp
     Filmmaker/Environment/EnvironmentGroundFog.cpp
@@ -616,7 +617,10 @@ add_executable(EnvironmentFoliageTests ../Automation/tests/environment-foliage-t
 target_compile_features(EnvironmentFoliageTests PRIVATE cxx_std_17)
 target_link_libraries(EnvironmentFoliageTests PRIVATE d3d11)
 add_test(NAME EnvironmentFoliageTests COMMAND EnvironmentFoliageTests)
-add_executable(EnvironmentReceiverTests ../Automation/tests/environment-receiver-tests.cpp Filmmaker/Environment/EnvironmentViewmodel.cpp)
+# The viewmodel pass reports to the render capture (engine-bound), so the fixtures that build it
+# link a double that records nothing.
+add_executable(EnvironmentReceiverTests ../Automation/tests/environment-receiver-tests.cpp Filmmaker/Environment/EnvironmentViewmodel.cpp
+    ../Automation/tests/environment-viewmodel-host-test-double.cpp)
 target_compile_features(EnvironmentReceiverTests PRIVATE cxx_std_17)
 target_link_libraries(EnvironmentReceiverTests PRIVATE d3d11)
 add_test(NAME EnvironmentReceiverTests COMMAND EnvironmentReceiverTests)

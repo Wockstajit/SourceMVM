@@ -160,6 +160,25 @@ interface DataLocation extends ResolvedPath {
   detail: string;
 }
 
+interface BlenderDemo {
+  demo: string;
+  map: string;
+  endTick: number;
+  players: { steamId: string; name: string }[];
+}
+
+interface BlenderTakeRequest {
+  demo: string;
+  steamId: string;
+  inTick: number;
+  outTick: number;
+  blender: string;
+  vrf: string;
+  cache: string;
+  output: string;
+  fullMap: boolean;
+}
+
 interface Window {
   sourceMvm: {
     minimizeWindow: () => void;
@@ -180,6 +199,12 @@ interface Window {
     installWorkshopTools: () => Promise<{ ok: boolean; appId: number }>;
     chooseFile: (kind?: 'game' | 'hook') => Promise<string>;
     chooseFolder: () => Promise<string>;
+    blenderExportAvailable: () => Promise<boolean>;
+    chooseBlenderDemo: () => Promise<BlenderDemo | null>;
+    chooseBlenderExecutable: (kind: 'blender' | 'vrf') => Promise<string>;
+    chooseBlenderOutput: () => Promise<string>;
+    exportBlenderTake: (request: BlenderTakeRequest) => Promise<string>;
+    onBlenderExportProgress: (callback: (message: string) => void) => () => void;
     launchCs2: (settings: LauncherSettings) => Promise<{ ok: boolean; output?: string; processId?: number }>;
     onCs2StartupExit: (callback: (status: { message: string }) => void) => () => void;
     getIntroVideoUrl: () => Promise<string>;

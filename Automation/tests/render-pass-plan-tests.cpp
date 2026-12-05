@@ -74,15 +74,22 @@ void TestRenderGrouping() {
 	CHECK(b.renders[(int)RenderKey::NoGun]);
 	CHECK(b.needsMainReference);
 
-	// Every combination needs at most three renders; Key exists for two groups only.
+	// All subject and clean-plate streams share four physical renders.
 	std::vector<PassConfig> all;
 	for (int t = 0; t < (int)PassType::Count; ++t)
 		for (int e = 0; e < (int)VisibleElements::Count; ++e) all.push_back(P((PassType)t, (VisibleElements)e));
 	PassPlan c = BuildPassPlan(all);
-	CHECK(c.PhysicalRendersPerFrame() == 3);
+	CHECK(c.PhysicalRendersPerFrame() == 4);
 	// 3 non-isolated groups x (Beauty, Depth, Normal) = 9
-	// 3 isolated groups (Players, SelectedPlayer, Gun) x (Depth, Normal, Key, Matte) = 12 => 21 total
-	CHECK(c.StreamCount() == 21);
+	// 3 isolated groups x (Depth, Normal, Key, Matte) = 12
+	// The clean plate contributes one Beauty stream.
+	CHECK(c.StreamCount() == 22);
+	PassPlan effects = BuildPassPlan({P(PassType::Beauty, VisibleElements::Everything),
+		P(PassType::Beauty, VisibleElements::WithoutEffects)});
+	CHECK(effects.PhysicalRendersPerFrame() == 2);
+	CHECK(effects.renders[(int)RenderKey::NoEffects] && !effects.renders[(int)RenderKey::NoGun]);
+	CHECK(PassIsDirectCapture(P(PassType::Beauty, VisibleElements::WithoutEffects)));
+	CHECK(!PassAllowed(P(PassType::Matte, VisibleElements::WithoutEffects)));
 	CHECK(PassAllowed(P(PassType::Key, VisibleElements::OnlyPlayers)));
 	CHECK(PassAllowed(P(PassType::Key, VisibleElements::OnlySelectedPlayer)));
 	CHECK(PassAllowed(P(PassType::Matte, VisibleElements::OnlySelectedPlayer)));

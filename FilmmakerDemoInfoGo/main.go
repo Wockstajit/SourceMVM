@@ -73,6 +73,7 @@ type result struct {
 	NamesOnly     bool        `json:"namesOnly"`
 	Map           string      `json:"map"`
 	DurationSecs  int         `json:"durationSeconds"`
+	DurationTicks int         `json:"durationTicks,omitempty"`
 	Rounds        int         `json:"rounds"`
 	TeamScore0    int         `json:"teamScore0"`
 	TeamScore1    int         `json:"teamScore1"`
@@ -386,6 +387,7 @@ func main() {
 		NamesOnly:     false,
 		Map:           mapName,
 		DurationSecs:  durationSeconds,
+		DurationTicks: lastTick,
 		Rounds:        ctScore + tScore,
 		TeamScore0:    ctScore,
 		TeamScore1:    tScore,

@@ -17,6 +17,16 @@ contextBridge.exposeInMainWorld('sourceMvm', {
   installWorkshopTools: () => ipcRenderer.invoke('cs2:install-workshop-tools'),
   chooseFile: (kind) => ipcRenderer.invoke('file:choose', kind),
   chooseFolder: () => ipcRenderer.invoke('folder:choose'),
+  blenderExportAvailable: () => ipcRenderer.invoke('blender:available'),
+  chooseBlenderDemo: () => ipcRenderer.invoke('blender:demo'),
+  chooseBlenderExecutable: (kind) => ipcRenderer.invoke('blender:choose-executable', kind),
+  chooseBlenderOutput: () => ipcRenderer.invoke('blender:choose-output'),
+  exportBlenderTake: (request) => ipcRenderer.invoke('blender:export', request),
+  onBlenderExportProgress: (callback) => {
+    const listener = (_event, message) => callback(message);
+    ipcRenderer.on('blender:progress', listener);
+    return () => ipcRenderer.removeListener('blender:progress', listener);
+  },
   launchCs2: (settings) => ipcRenderer.invoke('cs2:launch', settings),
   onCs2StartupExit: (callback) => {
     const listener = (_event, payload) => callback(payload);
