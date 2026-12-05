@@ -1225,12 +1225,37 @@ add_custom_command(OUTPUT "${MVM_RAY_HEADER}"
     COMMAND "${MVM_DXC}" -T cs_6_5 -E Main -O3 -Fh "${MVM_RAY_HEADER}" -Vn g_EnvironmentRayQuery
         "${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Environment/EnvironmentRayQuery.hlsl"
     DEPENDS Filmmaker/Environment/EnvironmentRayQuery.hlsl VERBATIM)
+set(MVM_RAY_SUN_TRACE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/EnvironmentRaySunTraceBytecode.h")
+add_custom_command(OUTPUT "${MVM_RAY_SUN_TRACE_HEADER}"
+    COMMAND "${MVM_DXC}" -T cs_6_5 -E Trace -O3 -Fh "${MVM_RAY_SUN_TRACE_HEADER}" -Vn g_EnvironmentRaySunTrace
+        "${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Environment/EnvironmentRaySun.hlsl"
+    DEPENDS Filmmaker/Environment/EnvironmentRaySun.hlsl VERBATIM)
+set(MVM_RAY_SUN_FILTER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/EnvironmentRaySunFilterBytecode.h")
+add_custom_command(OUTPUT "${MVM_RAY_SUN_FILTER_HEADER}"
+    COMMAND "${MVM_DXC}" -T cs_6_5 -E Filter -O3 -Fh "${MVM_RAY_SUN_FILTER_HEADER}" -Vn g_EnvironmentRaySunFilter
+        "${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Environment/EnvironmentRaySun.hlsl"
+    DEPENDS Filmmaker/Environment/EnvironmentRaySun.hlsl VERBATIM)
+set(MVM_RAY_SUN_UNPACK_HEADER "${CMAKE_CURRENT_BINARY_DIR}/EnvironmentRaySunUnpackBytecode.h")
+add_custom_command(OUTPUT "${MVM_RAY_SUN_UNPACK_HEADER}"
+    COMMAND "${MVM_DXC}" -T cs_6_5 -E UnpackDyn -O3 -Fh "${MVM_RAY_SUN_UNPACK_HEADER}" -Vn g_EnvironmentRaySunUnpack
+        "${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Environment/EnvironmentRaySun.hlsl"
+    DEPENDS Filmmaker/Environment/EnvironmentRaySun.hlsl VERBATIM)
 add_library(EnvironmentRayBackend STATIC Filmmaker/Environment/EnvironmentRayBackend.cpp "${MVM_RAY_HEADER}")
 target_include_directories(EnvironmentRayBackend PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(EnvironmentRayBackend PRIVATE cxx_std_17)
 target_link_libraries(EnvironmentRayBackend PUBLIC d3d12 dxgi)
+add_library(EnvironmentRaySun STATIC Filmmaker/Environment/EnvironmentRaySun.cpp "${MVM_RAY_SUN_TRACE_HEADER}" "${MVM_RAY_SUN_FILTER_HEADER}" "${MVM_RAY_SUN_UNPACK_HEADER}")
+target_include_directories(EnvironmentRaySun PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(EnvironmentRaySun PRIVATE cxx_std_17)
+target_link_libraries(EnvironmentRaySun PUBLIC d3d12 d3d11 dxgi d3dcompiler)
 target_sources(AfxHookSource2 PRIVATE Filmmaker/Environment/EnvironmentRayProbe.cpp)
-target_link_libraries(AfxHookSource2 PRIVATE EnvironmentRayBackend)
+target_link_libraries(AfxHookSource2 PRIVATE EnvironmentRayBackend EnvironmentRaySun)
+
+add_executable(EnvironmentRaySunTests ../Automation/tests/environment-ray-sun-tests.cpp)
+target_compile_features(EnvironmentRaySunTests PRIVATE cxx_std_17)
+target_link_libraries(EnvironmentRaySunTests PRIVATE EnvironmentRaySun d3d11 d3d12 dxgi)
+add_test(NAME EnvironmentRaySunTests COMMAND EnvironmentRaySunTests)
+set_tests_properties(EnvironmentRaySunTests PROPERTIES SKIP_RETURN_CODE 77)
 
 # Native material replay preserves authored weapon BRDF inputs for environment sun.
 target_sources(AfxHookSource2 PRIVATE Filmmaker/Environment/EnvironmentNativeMaterial.cpp Filmmaker/Environment/EnvironmentNativeMaterialDerive.cpp Filmmaker/Environment/EnvironmentNativeMaterialDraw.cpp)

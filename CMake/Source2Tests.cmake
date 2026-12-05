@@ -679,6 +679,7 @@ foreach(ao_target EnvironmentRenderTests EnvironmentNativeMaterialTests)
     target_sources(${ao_target} PRIVATE Filmmaker/Environment/EnvironmentAmbientOcclusion.cpp)
     target_sources(${ao_target} PRIVATE Filmmaker/Environment/EnvironmentSunVisibility.cpp)
     target_sources(${ao_target} PRIVATE Filmmaker/Environment/EnvironmentCasterBounds.cpp)
+    target_link_libraries(${ao_target} PRIVATE EnvironmentRaySun)
 endforeach()
 add_executable(EnvironmentCasterBoundsTests ../Automation/tests/environment-caster-bounds-tests.cpp
     Filmmaker/Environment/EnvironmentCasterBounds.cpp)

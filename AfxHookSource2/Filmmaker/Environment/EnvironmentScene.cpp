@@ -24,6 +24,7 @@
 #include "EnvironmentNativeRain.h"
 #include "EnvironmentNativeFog.h"
 #include "EnvironmentRayProbe.h"
+#include "EnvironmentRaySun.h"
 #include "EnvironmentGizmoMath.h"
 #include "../Panorama/ConfigHud.h"
 #include "EnvironmentBakedLighting.h"
@@ -1038,6 +1039,41 @@ void ReadLiveBody(CEntityInstance *pawn, CoatingActor &a) {
     a.body = bones;
     a.hasBody = true;
 }
+void CaptureFirstPersonHead(Frame &f) {
+    f.hasFirstPersonHead = false;
+    if (!f.active || !g_cameraValid) return;
+    __try {
+        const int specIdx = AfxGetSpectatedPawnIndex();
+        CEntityInstance *viewer = specIdx >= 0 ? CosmeticEntFromIndex(specIdx) : AfxGetLocalViewerPawn();
+        if (!viewer || !viewer->IsPlayerPawn() || viewer->GetHealth() == 0) return;
+        float ox = 0, oy = 0, oz = 0;
+        viewer->GetOrigin(ox, oy, oz);
+        if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz)) return;
+        CoatingActor a{};
+        a.origin = {ox, oy, oz};
+        ReadLiveBody(viewer, a);
+        if (a.hasBody && a.body.has[BB_head]) {
+            const Vec3 headBone = a.body.bone[BB_head];
+            const Vec3 d = f.camera - headBone;
+            const float distSq = d.x * d.x + d.y * d.y + d.z * d.z;
+            // Only in first person: eye camera sits inside/just in front of the head bone (<18 units).
+            // In third person or freecam, CS2 already draws the full third-person head mesh.
+            if (distSq < 18.f * 18.f) {
+                f.hasFirstPersonHead = true;
+                f.firstPersonHead = {headBone.x, headBone.y, headBone.z + 2.4f};
+                f.firstPersonNeck = a.body.has[BB_chest]
+                    ? Vec3{a.body.bone[BB_chest].x, a.body.bone[BB_chest].y, a.body.bone[BB_chest].z + 1.5f}
+                    : Vec3{headBone.x, headBone.y, headBone.z - 6.5f};
+            }
+        } else if (specIdx >= 0) {
+            f.hasFirstPersonHead = true;
+            f.firstPersonHead = {f.camera.x, f.camera.y, f.camera.z + 1.0f};
+            f.firstPersonNeck = {f.camera.x, f.camera.y, f.camera.z - 7.5f};
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        f.hasFirstPersonHead = false;
+    }
+}
 } // namespace
 // SEH-guarded and index-scanned for the same reason the cosmetics code is: a stale entity in the
 // list must read as "no actor", not take the render thread down. Failing to find anyone is not an
@@ -1274,6 +1310,7 @@ Frame CaptureFrame(const Matrix &projection, const Matrix &worldToClip) {
     }
     CaptureVfxLights(f.relight,f.time,map,f.active);
     CaptureCoatingActors(f);
+    CaptureFirstPersonHead(f);
     if (f.active)
         CaptureSmokeVolumes(f.smokes);
     f.snowHeat.clear();
@@ -1889,6 +1926,26 @@ void RunCommand(advancedfx::ICommandArgs *args) {
             return;
         }
         if (op == "trace-probe") { required(3); RequestHardwareRayProbe(CurrentMap()); g_message="Hardware ray probe queued; results in debug log"; return; }
+        if (op == "dxr-sun") {
+            const std::string sub = argc > 3 ? arg(3) : "status";
+            if (sub == "on" || sub == "1") {
+                SetDxrSunEnabled(true);
+            } else if (sub == "off" || sub == "0") {
+                SetDxrSunEnabled(false);
+            } else if (sub == "toggle") {
+                SetDxrSunEnabled(!DxrSunEnabled());
+            } else if (sub == "samples") {
+                required(5);
+                const int n = std::atoi(arg(4).c_str());
+                if (n < 1 || n > 16)
+                    throw std::runtime_error("dxr-sun samples must be 1..16");
+                SetDxrSunSamples(unsigned(n));
+            } else if (sub != "status") {
+                throw std::runtime_error("Usage: mirv_env dxr-sun [on|off|toggle|status|samples <1..16>]");
+            }
+            g_message = "DXR sun visibility: " + DxrSunStatus();
+            return;
+        }
         if (op == "reload-geometry") {
             required(3);
             ReloadMapOcclusion();
