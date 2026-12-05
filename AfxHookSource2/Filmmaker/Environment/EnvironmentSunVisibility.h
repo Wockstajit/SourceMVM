@@ -1,6 +1,7 @@
 #pragma once
-#include "EnvironmentMath.h"
+#include "EnvironmentShadowMath.h"
 #include <d3d11.h>
+#include <memory>
 
 namespace Filmmaker::Environment {
 void BeginSunVisibility(ID3D11Device*);
@@ -13,6 +14,7 @@ struct SunVisibilityInput {
     ID3D11ShaderResourceView* atlas=nullptr; // R32_FLOAT shadow atlas
     float atlasWidth=0,atlasHeight=0,tileSize=0;
     Vec3 camera{};
+    Vec3 sunDirection{};
     const Matrix* clipToWorld=nullptr;
     float tanHalfAngle=0;                    // tan(sun angular diameter / 2); 0 is a point sun
     float bias=0;                            // normalized depth bias
@@ -21,6 +23,10 @@ struct SunVisibilityInput {
     // null runs every pixel's full search and filter.
     ID3D11ShaderResourceView* summary=nullptr;
     unsigned summaryLevels=0;
+    std::shared_ptr<const OcclusionMesh> occlusion;
+    bool hasFirstPersonHead=false;
+    Vec3 firstPersonHead{};
+    Vec3 firstPersonNeck{};
 };
 // Per-pixel sun visibility for the main world pass: RGB is visibility, alpha is shared-footprint
 // validity. Ambiguous MSAA receivers keep the native filter unless all covered samples are shadowed.
