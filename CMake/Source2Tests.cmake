@@ -670,6 +670,7 @@ add_test(NAME EnvironmentGizmoMathTests COMMAND EnvironmentGizmoMathTests)
 target_sources(EnvironmentRenderTests PRIVATE Filmmaker/Environment/EnvironmentNativeMaterial.cpp Filmmaker/Environment/EnvironmentNativeMaterialDerive.cpp Filmmaker/Environment/EnvironmentNativeMaterialDraw.cpp Filmmaker/Render/RenderPixelStateLayer.cpp Filmmaker/Relight/RelightScreenGi.cpp Filmmaker/Relight/RelightProbes.cpp Filmmaker/Relight/RelightLiteGrid.cpp Filmmaker/Relight/RelightProbeGi.cpp Filmmaker/Relight/RelightReflectionFilter.cpp Filmmaker/Relight/RelightStainedGlass.cpp Filmmaker/Relight/RelightLightEditor.cpp Filmmaker/Relight/RelightLightmap.cpp)
 add_executable(EnvironmentNativeMaterialTests ../Automation/tests/environment-native-material-tests.cpp
     Filmmaker/Relight/RelightScreenGi.cpp Filmmaker/Relight/RelightProbes.cpp Filmmaker/Relight/RelightLiteGrid.cpp Filmmaker/Relight/RelightProbeGi.cpp Filmmaker/Relight/RelightReflectionFilter.cpp Filmmaker/Relight/RelightStainedGlass.cpp Filmmaker/Relight/RelightLightEditor.cpp Filmmaker/Relight/RelightLightmap.cpp
+    Filmmaker/Environment/EnvironmentAnimatedCasters.cpp Filmmaker/Environment/EnvironmentParticleShadows.cpp
     Filmmaker/Environment/EnvironmentNativeMaterial.cpp Filmmaker/Environment/EnvironmentNativeMaterialDerive.cpp Filmmaker/Environment/EnvironmentNativeMaterialDraw.cpp Filmmaker/Render/RenderPixelStateLayer.cpp Filmmaker/Relight/RelightNativeCluster.cpp)
 target_compile_features(EnvironmentNativeMaterialTests PRIVATE cxx_std_17)
 target_link_libraries(EnvironmentNativeMaterialTests PRIVATE d3d11 dxguid)
@@ -679,6 +680,7 @@ foreach(ao_target EnvironmentRenderTests EnvironmentNativeMaterialTests)
     target_sources(${ao_target} PRIVATE Filmmaker/Environment/EnvironmentAmbientOcclusion.cpp)
     target_sources(${ao_target} PRIVATE Filmmaker/Environment/EnvironmentSunVisibility.cpp)
     target_sources(${ao_target} PRIVATE Filmmaker/Environment/EnvironmentCasterBounds.cpp)
+    target_link_libraries(${ao_target} PRIVATE EnvironmentRaySun)
 endforeach()
 add_executable(EnvironmentCasterBoundsTests ../Automation/tests/environment-caster-bounds-tests.cpp
     Filmmaker/Environment/EnvironmentCasterBounds.cpp)
