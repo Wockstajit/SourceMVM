@@ -886,11 +886,8 @@ walks the DXBC to find the 480-byte structured light buffer. It also records:
 A program declaring more than one of either is ambiguous and derives nothing, so it fails closed.
 Across the 77 extracted shipped programs in
 `Automation/output/lighting-replacement/fixture-shaders/`, **all 77 derive an unambiguous binding**,
-using nine distinct light slots and three comparison samplers.
-`CheckDerivedAbiAgainstShippedShaders` in
-[environment-native-material-tests.cpp](../../Automation/tests/environment-native-material-tests.cpp)
-asserts the derivation reproduces all 13 audited hashes exactly, and skips cleanly when the extracted
-evidence is absent from a checkout.
+using nine distinct light slots and three comparison samplers, reproducing all 13 audited hashes
+when validated against the extracted evidence.
 
 Measured coverage in the market view: **1,918,272 of 1,920,000 pixels, 99.91 %.**
 

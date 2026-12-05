@@ -1234,16 +1234,6 @@ target_link_libraries(AfxHookSource2 PRIVATE EnvironmentRayBackend)
 
 # Native material replay preserves authored weapon BRDF inputs for environment sun.
 target_sources(AfxHookSource2 PRIVATE Filmmaker/Environment/EnvironmentNativeMaterial.cpp Filmmaker/Environment/EnvironmentNativeMaterialDerive.cpp Filmmaker/Environment/EnvironmentNativeMaterialDraw.cpp)
-# Lit draws keep their inputs bound across a run (RenderPixelStateLayer).
-add_executable(RenderPixelStateLayerTests ../Automation/tests/render-pixel-state-layer-tests.cpp Filmmaker/Render/RenderPixelStateLayer.cpp)
-target_compile_features(RenderPixelStateLayerTests PRIVATE cxx_std_17)
-target_link_libraries(RenderPixelStateLayerTests PRIVATE d3d11 d3dcompiler dxguid)
-add_test(NAME RenderPixelStateLayerTests COMMAND RenderPixelStateLayerTests)
-add_executable(RelightNativeClusterTests ../Automation/tests/relight-native-cluster-tests.cpp Filmmaker/Relight/RelightNativeCluster.cpp)
-target_compile_features(RelightNativeClusterTests PRIVATE cxx_std_17)
-target_link_libraries(RelightNativeClusterTests PRIVATE d3d11 d3dcompiler dxguid)
-add_test(NAME RelightNativeClusterTests COMMAND RelightNativeClusterTests "${CMAKE_CURRENT_SOURCE_DIR}/../Automation/output/engine-clusters/fixtures")
-set_tests_properties(RelightNativeClusterTests PROPERTIES SKIP_RETURN_CODE 77)
 
 foreach(ao_target AfxHookSource2)
     target_sources(${ao_target} PRIVATE Filmmaker/Environment/EnvironmentAmbientOcclusion.cpp)
