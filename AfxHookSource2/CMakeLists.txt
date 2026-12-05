@@ -1308,5 +1308,3 @@ target_compile_features(SampleThreadStacks PRIVATE cxx_std_17)
 target_link_libraries(SampleThreadStacks PRIVATE dbghelp psapi)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/../CMake/Source2Tests.cmake")
-
-target_sources(EnvironmentRenderTests PRIVATE Filmmaker/Relight/RelightNativeCluster.cpp)
