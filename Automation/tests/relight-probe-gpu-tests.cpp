@@ -1342,9 +1342,16 @@ void CheckSunSummary(ID3D11Device* device,ID3D11DeviceContext* ctx){
     ComPtr<ID3D11Texture2D> output,read;ComPtr<ID3D11UnorderedAccessView> uav;
     Check(SUCCEEDED(device->CreateTexture2D(&td,nullptr,&output))&&SUCCEEDED(device->CreateUnorderedAccessView(output.Get(),nullptr,&uav)),"sun summary output");
     td.Usage=D3D11_USAGE_STAGING;td.BindFlags=0;td.CPUAccessFlags=D3D11_CPU_ACCESS_READ;Check(SUCCEEDED(device->CreateTexture2D(&td,nullptr,&read)),"sun summary readback");
+    // The flat-receiver filter takes hardware 2x2 PCF through atlasCompare (s0), so the fixture
+    // binds the same comparison sampler EnvironmentSunVisibility.cpp binds live.
+    D3D11_SAMPLER_DESC compareDesc{};compareDesc.Filter=D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+    compareDesc.AddressU=compareDesc.AddressV=compareDesc.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
+    compareDesc.ComparisonFunc=D3D11_COMPARISON_LESS_EQUAL;compareDesc.MaxLOD=D3D11_FLOAT32_MAX;
+    ComPtr<ID3D11SamplerState> sunCompare;Check(SUCCEEDED(device->CreateSamplerState(&compareDesc,&sunCompare)),"sun summary comparison sampler");
     const auto run=[&](bool withSummary){
         rows[27][3]=withSummary?float(Levels):0.f;ctx->UpdateSubresource(cb.Get(),0,nullptr,rows.data(),0,0);
         auto c=cb.Get();ID3D11ShaderResourceView* views[2]{srv.Get(),withSummary?summary.View():nullptr};auto u=uav.Get();
+        auto sc=sunCompare.Get();ctx->CSSetSamplers(0,1,&sc);
         ctx->CSSetConstantBuffers(0,1,&c);ctx->CSSetShaderResources(1,2,views);ctx->CSSetUnorderedAccessViews(0,1,&u,nullptr);
         ctx->CSSetShader(cs.Get(),nullptr,0);ctx->Dispatch(Grid/8,Grid/8,1);ctx->ClearState();
         ctx->CopyResource(read.Get(),output.Get());D3D11_MAPPED_SUBRESOURCE mapped{};Check(SUCCEEDED(ctx->Map(read.Get(),0,D3D11_MAP_READ,0,&mapped)),"sun summary map");
