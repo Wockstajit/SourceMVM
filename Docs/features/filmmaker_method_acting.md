@@ -1,6 +1,6 @@
 # Method Acting
 
-Method Acting adds eye reactions to supported agents in offline CS2 demos. Its master switch is in **Config > Ragdolls > Method Acting**, separate from Advanced Ragdolls and body physics. The master defaults to off. The panel sets timing automatically. Console tuning is still available.
+Method Acting adds eye reactions to supported agents in offline CS2 demos. Its master switch is in **Config > Ragdolls > Method Acting**, separate from Death Animations and body physics. The master defaults to off. The panel sets timing automatically. Console tuning is still available.
 
 ## Controls
 

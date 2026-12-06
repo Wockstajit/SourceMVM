@@ -152,12 +152,12 @@ R"CFJS(
     var envResetAll = resetFooter(envFooter, function () {
       var mapCmds = typeof aeResetSpec !== 'undefined' ? aeResetSpec.cmds : [];
       // `reset environment`, not `reset all`: this tab only. LOOK also holds CS2's own sun,
-      // exposure, skybox and clouds (SUN & EXPOSURE, SKYBOX & CLOUDS), so their resets go too; the
-      // smoke and world tint stay with EFFECTS.
+      // exposure, skybox and clouds (SUN & EXPOSURE, SKYBOX & CLOUDS) and Event FX, so their resets
+      // go too; the smoke and world tint stay with EFFECTS.
       return { label: T('LOOK'), cmds: ['mirv_filmmaker environment reset environment',
                  'mirv_relight lighteditor off', 'mirv_relight lights reset', 'mirv_relight off',
                  'mirv_filmmaker props clear', 'mirv_filmmaker props wind 0',
-                 'mirv_filmmaker effects reset look'].concat(mapCmds),
+                 'mirv_filmmaker effects reset look', 'mirv_filmmaker eventfx reset'].concat(mapCmds),
                confirm: function () {
                  if (!envSceneCount) return null;
                  return { title: T('Reset the look?'),

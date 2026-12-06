@@ -1222,11 +1222,12 @@ R"CFJS(
                [T('Lens'), ['config.section.dof', 'config.section.flare', 'config.section.rain']]],
       // LOOK and EFFECTS are grouped by what the user wants to change (UI audit C1): CS2's own
       // sun, exposure and skybox sit with the clock and the lighting they compete with, and the
-      // things added on top of the scene sit on EFFECTS.
-      effects: [[T('Particles'), ['fx.packs', 'atmos.card']], [T('World'), ['fx.worldwarp', 'fx.eventfx']]],
+      // things added on top of the scene sit on EFFECTS. Event FX is placed in the map like a scene
+      // object, so it stays in LOOK's Scene group next to them (the props gizmo opens it there).
+      effects: [[T('Particles'), ['fx.packs', 'atmos.card']], [T('World'), ['fx.worldwarp']]],
       environment: [[T('Grade'), ['env.looks']], [T('Time & sky'), ['env.sky', 'weather.card']],
                     [T('Lighting'), ['env.light', 'light.card']], [T('Atmosphere'), ['env.fog', 'env.wx']],
-                    [T('Scene'), ['env.scene', 'env.heat']], [T('World'), ['env.map']]],
+                    [T('Scene'), ['env.scene', 'env.eventfx', 'env.heat']], [T('World'), ['env.map']]],
       ragdolls: [[T('Bodies'), ['ragdoll.model', 'ragdoll.nervous', 'ragdoll.physics']], [T('Detail'), ['ragdoll.weapon', 'acting']]],
       bots: [[T('Scene'), ['bots.scene', 'bots.takes']],
              [T('Performance'), ['bots.anims']],

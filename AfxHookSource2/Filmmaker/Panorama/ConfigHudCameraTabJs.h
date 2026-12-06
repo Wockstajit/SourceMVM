@@ -178,10 +178,11 @@ R"CFJS(
     }
     var wrScopeCol = wrTopCol(T('Applies to'), false);
     var wrStyleCol = wrTopCol(T('Style'), true);
-    // Captions match the words the card summary already uses; the keys stay style1/style2.
-    var wrStyleSeg = segmented(wrStyleCol, [['style1', T('Springy')], ['style2', T('Snappy')]], '100%',
+    // Captions match the words the card summary already uses; the keys stay style3/style1/style2.
+    var wrStyleSeg = segmented(wrStyleCol, [['style3', T('Grounded')], ['style1', T('Springy')], ['style2', T('Snappy')]], '100%',
       function (k) { wrStyleSeg.sync(k); cmd('mirv_filmmaker weaponrecoil style ' + k + ' quiet'); });
-    attachTip(wrStyleSeg.panel, T('Springy: a heavier punch-led kick that rides up and settles back. '
+    attachTip(wrStyleSeg.panel, T('Grounded: smooth cubic pullback, damped springs, and yaw-coupled roll that tightens over bursts. '
+      + 'Springy: a heavier punch-led kick that rides up and settles back. '
       + 'Snappy: a sharper kick that throws the gun wider and rolls it more.'));
 
     // ---- RECOIL APPLIES TO ----
@@ -567,7 +568,7 @@ R"CFJS(
       wrCamRot.sync(st.wrCamRot); wrCamPos.sync(st.wrCamPos); wrCamRoll.sync(st.wrCamRoll);
       wrAmount.sync(st.wrAmount); wrPunch.sync(st.wrPunch); wrRot.sync(st.wrRot);
       wrSnap.sync(st.wrSnap); wrRecovery.sync(st.wrRecovery);
-      var style = st.wrStyle || 'style1';
+      var style = st.wrStyle || 'style3';
       wrStyleSeg.sync(style);
       wrReset.setDisabled(!!st.weaponRecoilDefault);
       if (wrPresetIsDefault !== !!st.weaponRecoilDefault) {
@@ -713,7 +714,7 @@ R"CFJS(
            + ' · ' + T('lock {0}%', Math.round(st.hhCenterLock || 0)))
         : T('Off'));
       wrSec.__note(st.wrOn
-        ? (T('{0}% kick', Math.round(st.wrAmount || 0)) + ' · ' + ((st.wrStyle === 'style2') ? T('snappy') : T('springy'))
+        ? (T('{0}% kick', Math.round(st.wrAmount || 0)) + ' · ' + ((st.wrStyle === 'style2') ? T('snappy') : (st.wrStyle === 'style1') ? T('springy') : T('grounded'))
            + ' · ' + T('camera {0}%', Math.round(st.wrCamRot || 0)))
         : T('Off'));
       wbSec.__note(st.wbOn

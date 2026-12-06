@@ -317,9 +317,7 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
                     if(!set.lights[index].transient&&!set.lights[index].sceneObject&&
                        std::find(state.proofNearby.begin(),state.proofNearby.end(),index)==state.proofNearby.end()){outsider=distanceTo(index);break;}
                 for(unsigned k=0;k<Relight::ShadowBudgetLimit;++k){
-                    const bool steady=k>=state.proofNearby.size()||set.lights[state.proofNearby[k]].transient||set.lights[state.proofNearby[k]].sceneObject;
-                    const float distance=steady?0.f:distanceTo(state.proofNearby[k]);
-                    Relight::NearShadowKeeps[k]=steady?1.f:Relight::NearShadowProximity(distance)*Relight::NearShadowKeep(distance,outsider);
+                    Relight::NearShadowKeeps[k]=1.f;
                 }
             }
             state.proofCached=set.shadows&&(localEnergy||fillEnergy)?Relight::StaticShadowSet(set.lights,state.proofNearby,

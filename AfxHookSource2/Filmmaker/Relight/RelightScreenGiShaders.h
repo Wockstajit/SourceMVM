@@ -54,7 +54,9 @@ float3 Normal(int2 pixel,float3 p){
         float3 w=float3(offset.x==0?.75-fraction.x*fraction.x:.5*edge.x*edge.x,offset.y==0?.75-fraction.y*fraction.y:.5*edge.y*edge.y,offset.z==0?.75-fraction.z*fraction.z:.5*edge.z*edge.z);float trilinear=w.x*w.y*w.z,weight=trilinear*visibility*(facing*facing+.2);
         // Invalid probes hand their kernel share to the rest of the cage (see WorldQuery).
         total+=weight;validTotal+=trilinear*valid;
-        [unroll]for(uint b=0;b<6;++b)colors[b]+=weight*irradiance.Load(int4(cell.xy,cell.z+b*64,0)).rgb;
+        // Skip only probes that add nothing: a low-confidence cage is all small weights, and
+        // dropping those under a threshold cut its fade off instead of fading it.
+        if(weight>0){[unroll]for(uint b=0;b<6;++b)colors[b]+=weight*irradiance.Load(int4(cell.xy,cell.z+b*64,0)).rgb;}
     }
     float depth=mul(worldToClip,float4(position.xyz,1)).w;
     float confidence=saturate(total/max(validTotal,1e-4)*1e4);

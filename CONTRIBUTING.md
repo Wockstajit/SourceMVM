@@ -1,7 +1,7 @@
 # Contributing to SOURCE:MVM
 
-Thanks for helping. SOURCE:MVM is a Windows-only toolkit for offline Counter-Strike 2 and Deadlock
-movie work. Fixes, features, documentation, and tests are all welcome, including AI-assisted ones.
+Thanks for helping. SOURCE:MVM is a Windows-only toolkit for offline Counter-Strike 2, Deadlock,
+and Counter-Strike: Source movie work. Fixes, features, documentation, and tests are all welcome, including AI-assisted ones.
 
 ## Before you start
 

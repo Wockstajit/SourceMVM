@@ -10,14 +10,14 @@ and **LENS RAIN**. Everything is also a console command: `mirv_filmmaker lens he
 
 Each card's **Reset** switches that lens effect off and restores its tuning.
 `lens reset dof|flare|rain|all` does the same. Look presets keep the on/off choice. The bottom
-**RESET CAMERA** also disables both lens effects, along with the rest of the Camera tab.
+**RESET CAMERA** also disables all three lens effects, along with the rest of the Camera tab.
 
 ## The parameter table
 
 Every tunable is one row of `LENS_PARAMS` in [`LensFxMath.h`](../../AfxHookSource2/Filmmaker/Lens/LensFxMath.h)
 (key, range, default, integer or not). That one list drives the enum, the `lens set <key> <value>`
 command, the clamp on every write, the JSON the panel reads (`st.lens`) and the constant buffer the
-shaders see. A new knob is one row. Both effects ship **off**.
+shaders see. A new knob is one row. All three effects ship **off**.
 
 ```text
 mirv_filmmaker lens dof on

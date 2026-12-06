@@ -157,7 +157,7 @@ particles/
 ```
 
 These **11 files are the only ones our conversion pipeline touches**, through the `$effectPcfs` list in
-`convert-povarehok-source1.ps1`. `polished_weapons_fx.pcf` exists only in `classic updated`, not in
+`FX/tools/convert-fx-source1.ps1`. `polished_weapons_fx.pcf` exists only in `classic updated`, not in
 either `less_*` folder.
 
 The mod tree also ships extra content that the pipeline ignores entirely. Knowing this helps when
@@ -266,7 +266,7 @@ first.
 | Dark fringe or "black ring" around soft smoke edges | The original VMT uses `$DUALSEQUENCE` and blend-mode keys (`ALPHA_FROM0_RGB_FROM1`-style dual-frame sampling). The rebuilt `.mks` sheets are single-mode, so the dual-sample keys read the wrong frame at the edges. | Strip the dual-sequence combine keys from converted VPCFs entirely. This reverts to plain single-frame sampling. |
 | Flash or glow dims and gets a dark box around it, specifically in shaded areas | See section 9. The Source 1 `SpriteCard` is unlit. Converted renderers omit `m_flSelfIllumAmount`, so CS2's default scene lighting multiplies the sprite and its alpha halo toward black outside direct light. | Set `m_flSelfIllumAmount = 1.0` on every converted sprite, trail and rope renderer. Set `PARTICLE_OUTPUT_BLEND_MODE_ADD` wherever the original VMT said `$additive 1`. |
 | Debris and chunks float in mid-air at ledges and stairs | Converted `C_OP_WorldTraceConstraint` collision blocks default to a cached single-trace "infinite plane" mode. Near an edge, that plane extends past the real geometry. | Force `COLLISION_MODE_PER_PARTICLE_TRACE` (a real per-particle raycast, which is fine for an offline movie tool). |
-| A lingering smoke *ribbon* seems to hang in mid-air, disconnected from the muzzle | `C_OP_RenderRopes` (the rope renderer) draws one continuous ribbon across the emitter's **entire path** between two puffs. Ported as-is, it does not read as drifting smoke. | Convert rope renderers to sprite emitters (with frame blending), and shorten the particle lifetime. |
+| A lingering smoke *ribbon* stretches across rapid sweeps | `C_OP_RenderRopes` draws one continuous ribbon along the emitter's path. | Keep `C_OP_RenderRopes` for barrel-smoke trails with tuned lifetime/fade, or convert to sprites only where a continuous ribbon is undesired. |
 
 ## 11. Checklist for a texture that still looks wrong in CS2
 

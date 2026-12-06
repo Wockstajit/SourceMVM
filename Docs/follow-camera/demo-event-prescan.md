@@ -75,5 +75,5 @@ del "%APPDATA%\HLAE\source_mvm\demos\cs2\<demo>\scoreboard.fmjson"
 ```
 
 Use the freshly built helper. `build.bat` writes it to
-`build\staging-release\bin\x64\FilmmakerDemoInfo\FilmmakerDemoInfo.exe` during the `go build` step.
+`build\source2-release\bin\x64\FilmmakerDemoInfo\FilmmakerDemoInfo.exe` during the `go build` step.
 The Go helper always does a full parse, so the event list is always populated.
