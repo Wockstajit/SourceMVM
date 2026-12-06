@@ -1,6 +1,6 @@
 # Decals and media
 
-`CONFIG > ENVIRONMENT > SCENE OBJECTS > Decals & Media` projects pictures onto the map's surfaces
+`CONFIG > LOOK > SCENE OBJECTS > Decals & Media` projects pictures onto the map's surfaces
 using the scene depth, so they follow walls and floors.
 
 | Kind | What it shows |

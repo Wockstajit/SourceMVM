@@ -103,7 +103,8 @@ inline unsigned Geometry(Relight::IrradianceDxbc::Words& code,unsigned table,boo
     using namespace Relight::IrradianceDxbc;
     unsigned first=~0u;size_t temps=0;
     for(size_t at=2;at<code.size();){unsigned op=code[at]&2047;size_t length=(code[at]>>24)&127;
-        if(op==53)length=code[at+1];
+        if(op==53){if(at+1>=code.size())return 0;length=code[at+1];}
+        if(!length||length>code.size()-at)return 0;
         if(op==104){temps=at+1;first=code[temps];}at+=length;
     }
     if(first==~0u||first>4090)return 0;
@@ -129,15 +130,16 @@ inline unsigned Geometry(Relight::IrradianceDxbc::Words& code,unsigned table,boo
     auto relative=[&](const Operand& a){const size_t ix=a.start+1+((code[a.start]&0x80000000u)?1:0);
         const size_t from=ix+1+((((code[a.start]>>25)&7)==3)?1:0);return Words(code.begin()+from,code.begin()+a.end);};
     std::vector<Words> lower,upper;
-    for(size_t at=2;at<code.size();){unsigned op=code[at]&2047;size_t length=(code[at]>>24)&127;if(op==53)length=code[at+1];
-        size_t cursor=at+1;uint32_t ext=code[at];while(ext&0x80000000u)ext=code[cursor++];
+    for(size_t at=2;at<code.size();){unsigned op=code[at]&2047;size_t length=(code[at]>>24)&127;if(op==53){if(at+1>=code.size())return 0;length=code[at+1];}if(!length||length>code.size()-at)return 0;
+        size_t cursor=at+1;uint32_t ext=code[at];while(ext&0x80000000u){if(cursor>=at+length)return 0;ext=code[cursor++];}
         if(op<88&&op!=53)while(cursor<at+length){Operand a;if(!ReadOperand(code,cursor,at+length,a))return 0;unsigned row;
             if(cbRow(a,row)){if(row==0)lower.push_back(relative(a));if(row==16)upper.push_back(relative(a));}}
         at+=length;
     }
     Words out{code[0],0};unsigned changed=0;
     for(size_t at=2;at<code.size();){const unsigned op=code[at]&2047;size_t length=(code[at]>>24)&127;
-        if(op==53)length=code[at+1];size_t cursor=at+1;uint32_t ext=code[at];while(ext&0x80000000u)ext=code[cursor++];
+        if(op==53){if(at+1>=code.size())return 0;length=code[at+1];}if(!length||length>code.size()-at)return 0;
+        size_t cursor=at+1;uint32_t ext=code[at];while(ext&0x80000000u){if(cursor>=at+length)return 0;ext=code[cursor++];}
         std::vector<Operand> args;
         if(op<88&&op!=53)while(cursor<at+length){Operand a;if(!ReadOperand(code,cursor,at+length,a))return 0;args.push_back(a);}
         Words before,after;std::vector<std::pair<Operand,Words>> replacements;
@@ -247,13 +249,13 @@ inline constexpr unsigned WarpTextureSlot=119, WarpSamplerSlot=13;
 inline unsigned FilterAtlas(Relight::IrradianceDxbc::Words& code,const std::vector<unsigned>& slots,unsigned densitySlot) {
     using namespace Relight::IrradianceDxbc;
     unsigned first=~0u;size_t temps=0,lastResource=0,lastSampler=0;
-    for(size_t at=2;at<code.size();){unsigned op=code[at]&2047;size_t n=(code[at]>>24)&127;if(op==53)n=code[at+1];
+    for(size_t at=2;at<code.size();){unsigned op=code[at]&2047;size_t n=(code[at]>>24)&127;if(op==53){if(at+1>=code.size())return 0;n=code[at+1];}if(!n||n>code.size()-at)return 0;
         if(op==104){temps=at+1;first=code[temps];}if(op==88)lastResource=at;if(op==90)lastSampler=at;at+=n;}
     if(first==~0u||first>4078||!lastResource||!lastSampler||slots.empty())return 0;
     auto neg=[](Words v){v[0]|=0x80000000u;v.insert(v.begin()+1,0x41u);return v;};
     Words out{code[0],0};unsigned changed=0;
-    for(size_t at=2;at<code.size();){unsigned op=code[at]&2047;size_t n=(code[at]>>24)&127;if(op==53)n=code[at+1];
-        size_t cursor=at+1;uint32_t ext=code[at];while(ext&0x80000000u)ext=code[cursor++];const size_t operands=cursor;
+    for(size_t at=2;at<code.size();){unsigned op=code[at]&2047;size_t n=(code[at]>>24)&127;if(op==53){if(at+1>=code.size())return 0;n=code[at+1];}if(!n||n>code.size()-at)return 0;
+        size_t cursor=at+1;uint32_t ext=code[at];while(ext&0x80000000u){if(cursor>=at+n)return 0;ext=code[cursor++];}const size_t operands=cursor;
         std::vector<Operand> args;if(op==72)while(cursor<at+n){Operand a;if(!ReadOperand(code,cursor,at+n,a))return 0;args.push_back(a);}
         auto raw=[&](const Operand& a){return Words(code.begin()+a.start,code.begin()+a.end);};
         if(op==72&&args.size()==5&&args[0].type==0&&args[2].type==7&&std::find(slots.begin(),slots.end(),args[2].index)!=slots.end()){

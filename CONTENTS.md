@@ -10,6 +10,8 @@ Deadlock hooks.
   workshop map sorting, Panorama workspaces, camera systems, cosmetics, render preflight,
   effects, and settings. [`MapData/`](AfxHookSource2/Filmmaker/MapData) is the native map
   extractor (lights, collision, shadow casters). It also builds `MapDataTool.exe`.
+- [`CMake/`](CMake): build coordinators (`Source2Build.cmake`, `MultiBuild.cmake`) and native test
+  registrations (`Source2Tests.cmake`).
 - [`Automation/`](Automation): launchers, netcon clients, live verifiers, capture tools, and
   source-level tests. Native tests are registered in [`CMake/Source2Tests.cmake`](CMake/Source2Tests.cmake).
   Launch scripts share hook-build selection and staging through [`AutomationCommon.ps1`](Automation/lib/AutomationCommon.ps1).
@@ -17,7 +19,7 @@ Deadlock hooks.
   and bounded event deduplication, shared by CS2 and Deadlock. It is not cosmetics-specific.
 - [`UiMockup/`](UiMockup) and [`UiMockupDeadlock/`](UiMockupDeadlock): browser verification
   of the embedded Panorama scripts. Neither is an independent implementation or a design-handoff export.
-- [`Docs/`](Docs): maintained feature documentation, agent contracts, archived research, and
+- [`Docs/`](Docs): maintained feature contracts, setup/workflow guides, archived research, and
   inherited engine notes. Start at [`Docs/README.md`](Docs/README.md).
 - [`FX/`](FX): CS2 particle FX conversion tools, our own particles and render materials, and
   the death-animation metadata. The donor material, the compiled pack and the baked animation

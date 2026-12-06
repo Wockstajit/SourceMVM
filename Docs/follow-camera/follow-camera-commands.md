@@ -114,6 +114,7 @@ Framing and tracking values are remembered separately for Lock-on and Attached d
 | Command | Output |
 |---|---|
 | `follow debug <0\|1>` | Per-frame `[followcam][tick]` telemetry on or off. |
+| `follow rtsample [on\|off\|toggle]` | Toggle render-thread follow pose sampling (`FollowCommand.cpp`). |
 | `follow targetprobe` | Log the selected pawn's attachment availability and resolved positions. |
 | `follow campose` | `[followcam][campose] enabled=<0\|1> mode=<lockon\|attach> type=<…> pos=(x y z) ang=(p y r) fov=<f> target=(x y z).`: the **computed** camera pose and resolved target world position, for asserting that the camera is tracking or attached. |
 | `follow status` | `[followcam] enabled=… hasCamera=… type=… entity=… fov=… offset=(…) look=… pos=… …` |

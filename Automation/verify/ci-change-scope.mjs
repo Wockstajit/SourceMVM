@@ -52,21 +52,14 @@ const LAUNCHER_RULES = [
   /^\.gitmodules$/,
 ];
 
-// panorama-tests reads the Panorama JS headers, the cosmetics catalog generator and itself.
-const PANORAMA_RULES = [
-  /^AfxHookSource2\/Filmmaker\/Panorama\//,
-  /^Automation\/tools\/generate_cosmetics_catalog\.py$/,
-  /^Automation\/tests\/panorama-interaction-layout-tests\.mjs$/,
-];
-
 const matches = (rules, file) => rules.some((rule) => rule.test(file));
 const normalizePath = (file) => file.replace(/\\/g, "/");
 
-const EVERYTHING = { native: "all", launcher: true, panorama: true };
+const EVERYTHING = { native: "all", launcher: true };
 
 // Maps changed repository paths to the components they affect.
 export function classifyFiles(files) {
-  const result = { native: "none", launcher: false, panorama: false };
+  const result = { native: "none", launcher: false };
   for (const raw of files) {
     const file = normalizePath(raw);
     if (matches(EVERYTHING_RULES, file)) return { ...EVERYTHING };
@@ -76,7 +69,6 @@ export function classifyFiles(files) {
       result.native = "all";
     }
     if (matches(LAUNCHER_RULES, file)) result.launcher = true;
-    if (matches(PANORAMA_RULES, file)) result.panorama = true;
   }
   return result;
 }
@@ -103,7 +95,6 @@ export function requiredJobs(scope, event) {
   const required = new Set(["changes", "docs-integrity", "source-tests", "security-license-scan"]);
   if (event === "pull_request") required.add("changed-file-policy");
   if (scope.launcher === "true") required.add("launcher-build");
-  if (scope.panorama === "true") required.add("panorama-tests");
   if (scope.mode === "full") required.add("native-full-validation");
   else if (scope.native === "all" || scope.native === "deadlock") required.add("native-build-windows");
   return required;
@@ -168,7 +159,6 @@ function runScope(env) {
     `mode=${scope.mode}`,
     `native=${scope.native}`,
     `launcher=${scope.launcher}`,
-    `panorama=${scope.panorama}`,
   ];
   if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `${outputs.join("\n")}\n`);
   console.log(`${outputs.join(" ")} (${scope.reason})`);

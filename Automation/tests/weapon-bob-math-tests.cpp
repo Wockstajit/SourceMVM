@@ -418,6 +418,19 @@ int main() {
 			"a held or negative dt does not advance the timer");
 		Check(WeaponBobAirTimeAdvance(9.99, 5.0, false) <= 10.0, "the timer is bounded");
 	}
+	{
+		// Implicit damped strafe spring + elliptical sway clamp.
+		double pos = 0.0, vel = 0.0;
+		for (int i = 0; i < 60; ++i) WeaponBobSpringStep(pos, vel, 3.0, 55.0, 11.0, 1.0 / 60.0);
+		Check(std::fabs(pos - 3.0) < 0.05, "strafe spring settles to its target");
+		for (int i = 0; i < 120; ++i) WeaponBobSpringStep(pos, vel, 0.0, 55.0, 11.0, 1.0 / 60.0);
+		Check(pos == 0.0 && vel == 0.0, "strafe spring returns to exact rest");
+
+		double ex = 10.0, ey = 4.0;
+		WeaponBobEllipseClamp(ex, ey, 10.0, 4.0);
+		const double norm = (ex / 10.0) * (ex / 10.0) + (ey / 4.0) * (ey / 4.0);
+		Check(Near(norm, 1.0, 1e-6), "diagonal sway clamps onto the ellipse boundary");
+	}
 
 	std::cout << "WeaponBobMathTests: all checks passed\n";
 	return 0;

@@ -288,4 +288,18 @@ inline ScrubDecision DecideScrub(const ScrubInput& in) {
 	return d;
 }
 
+// Auto-release guard for a missed UI mouse-up / SliderReleased event (e.g., cursor released outside
+// the demo slider, demoui closed mid-drag, or Alt-Tab). Without it g_active && !g_released stays
+// latched forever and re-pauses / re-seeks the demo every time the user tries to resume playback.
+// Once the primary mouse button has been observed down and then up for kDragMouseUpReleaseFrames,
+// or if a drag sits idle with the mouse button never down for kDragNeverPressedReleaseFrames, the
+// driver releases cleanly onto the target tick.
+constexpr int kDragMouseUpReleaseFrames = 3;
+constexpr int kDragNeverPressedReleaseFrames = 12;
+
+inline bool ShouldAutoReleaseDrag(bool sawMouseDown, bool mouseDown, int mouseUpFrames) {
+	if (mouseDown) return false;
+	return mouseUpFrames >= (sawMouseDown ? kDragMouseUpReleaseFrames : kDragNeverPressedReleaseFrames);
+}
+
 } // namespace Filmmaker
