@@ -136,6 +136,12 @@ R"EDJS(
     var reposBtn = pathKeyActions.btns[0], retimeBtn = pathKeyActions.btns[1], delBtn = pathKeyActions.btns[2];
     mvmTourAdd('editor.repos', reposBtn);
     edNote(pathSelPage, T('Reposition: fly the free cam to where you want it, then click (or press {0}) to drop the camera there.', K('marker.edit', 'F')));
+    // Pause after capture (editor.timeline.pauseaftercapture, saved): placing a key while the demo
+    // plays pauses it, so the next one is lined up on a still frame. Same switch as the standalone
+    // timeline's "Pause on add".
+    var pathPauseTog = edSwitchTile(pathSelPage, T('Pause on add'),
+      T('Adding a camera key while the demo plays pauses it, so you can line up the next one.'),
+      function () { cmd('mirv_filmmaker camtl pausecapture toggle'); });
 
     edSubHead(pathSelPage, T('Lens'));
     var pathFovTile = edValueTile(pathSelPage, {
@@ -324,6 +330,7 @@ R"EDJS(
       btnEnable(retimeBtn, has);
       btnEnable(clearAllBtn, st.count > 0);
       btnEnable(reposBtn, has);
+      pathPauseTog.set(!!st.pauseAfterCapture);
       var pathDollyPlaying = !!st.pathLive;
       btnEnable(pathDollyActions.btns[0], !pathDollyPlaying);
       btnEnable(pathDollyActions.btns[1], !pathDollyPlaying);

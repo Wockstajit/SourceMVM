@@ -305,6 +305,12 @@ CameraPath& CameraPathRef();
 bool CameraPath_AutoPath();
 void CameraPath_SetAutoPath(bool on);
 
+// PAUSE AFTER CAPTURE (editor.timeline.pauseaftercapture, saved, off by default): placing or
+// re-posing a camera key while the demo plays pauses it, so the next key can be lined up on a frozen
+// frame. Main thread.
+bool CameraPath_PauseAfterCapture();
+void CameraPath_SetPauseAfterCapture(bool on);
+
 // The ticks of the camera markers saved with `demoPath` (its project.mvm campath section), read
 // without loading them -- for work that starts before the demo plays, such as the keyframed copy's
 // dense windows. Empty when there are none.

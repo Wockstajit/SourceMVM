@@ -3,6 +3,7 @@
 #include <algorithm>
 #include "RenderTypes.h"
 #include "RenderRange.h"
+#include "RenderJob.h"
 #include "RenderStateGuard.h"
 #include "RenderSession.h"
 #include "RenderSessionDriver.h"
@@ -369,6 +370,9 @@ std::string Render_BuildStateJson() {
 		<< ",\"fatalCount\":" << v.FatalCount()
 		<< ",\"warnCount\":" << v.WarningCount()
 		<< ",\"firstFatal\":" << JsonQuote(v.FirstFatal())
+		// The exact count the job will write (RenderSessionDriver: range.FrameCount at the job's 64-tick
+		// rate), so the JOB column's FRAMES and video length are what Start produces, not an estimate.
+		<< ",\"framesExact\":" << (resolvedOk && resolved.Valid() ? resolved.FrameCount(RenderCaptureFps(out.fps), RenderJob{}.tickRate) : 0)
 		<< ",\"out\":{"
 		<< "\"folder\":" << JsonQuote(WideToUtf8(out.folder))
 		<< ",\"folderPending\":" << (RenderOutput_PickFolderPending() ? "true" : "false")

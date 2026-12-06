@@ -1683,8 +1683,22 @@ R"TLJS(
     K.kLabel = lbl(keyFooter, T('KEYFRAME'), S.label, 12); K.kLabel.style.verticalAlign = 'center';
     K.kLabel.style.fontWeight = 'bold'; K.kLabel.style.letterSpacing = '1.6px';
     K.kLabel.style.marginRight = '10px'; K.kLabel.style.whiteSpace = 'nowrap';
+    // A footer button keeps its hover paint and also shows a hint above the bar.
+    function keyTip(b, text) {
+      b.SetPanelEvent('onmouseover', function () { b.__hot = true; btnVisual(b); barTip(text, b); });
+      b.SetPanelEvent('onmouseout', function () { b.__hot = false; b.__down = false; btnVisual(b); barTip(''); });
+    }
+    // Previous / Next camera key: jump the demo and the view to the nearest key before or after the
+    // playhead (gotoKey -> camtl select, which lands paused on the key with its camera).
+    K.prev = btn(keyFooter, '◀', function () { gotoKey(-1); }, S.value);
+    keyTip(K.prev, T('Go to the previous camera key'));
+    K.next = btn(keyFooter, '▶', function () { gotoKey(1); }, S.value);
+    keyTip(K.next, T('Go to the next camera key'));
     K.add = btn(keyFooter, T('+ Add'), function () { cmd('mirv_filmmaker camtl addkey'); }, S.accent);
-    K.del = btn(keyFooter, T('− Delete'), function () { if (st && st.selected >= 0) cmd('mirv_filmmaker camtl delkey ' + st.selected); }, S.value);
+    // Pause after capture (saved): adding a key while the demo plays pauses it.
+    K.pause = btn(keyFooter, T('Pause on add'), function () { cmd('mirv_filmmaker camtl pausecapture toggle'); }, S.value);
+    keyTip(K.pause, T('Adding a camera key while the demo plays pauses it, so you can line up the next one.'));
+    K.del =btn(keyFooter, T('− Delete'), function () { if (st && st.selected >= 0) cmd('mirv_filmmaker camtl delkey ' + st.selected); }, S.value);
     K.retime = btn(keyFooter, T('⟲ Tick→Here'), function () { if (st && st.selected >= 0) cmd('mirv_filmmaker camtl movekey ' + st.selected + ' ' + st.tick); }, S.value);
     K.ease = btn(keyFooter, T('Ease: {0}', EASE_LBL[0]), function () {
       if (!st || st.selected < 0) return;
@@ -1916,6 +1930,11 @@ R"TLJS(
       // the ribbon's meta, and a caption that changes width shifts every button beside it.
       K.kLabel.text = T('KEYFRAME');
       K.del.visible = K.retime.visible = K.ease.visible = has;
+      var cur = st ? st.tick : 0, before = false, after = false, mks = (st && st.markers) || [];
+      for (var mi = 0; mi < mks.length; mi++) { if (mks[mi].tick < cur) before = true; if (mks[mi].tick > cur) after = true; }
+      // Dimmed, not hidden, at the first or last key, so the row does not shift.
+      K.prev.style.opacity = before ? '1' : '0.35'; K.next.style.opacity = after ? '1' : '0.35';
+      btnSel(K.pause, !!(st && st.pauseAfterCapture));
       K.ease.__lbl.text = T('Ease: {0}', EASE_LBL[(st && st.selEase) || 0]);
       K.spdLbl.text = T('Seg x{0}', (st && st.selSpeedMul != null ? st.selSpeedMul.toFixed(2) : '1.00'));
       var perSeg = (st && st.speedMode === 'Per-Segment');

@@ -71,6 +71,7 @@ void CameraTimeline_RunCommand(int argc, advancedfx::ICommandArgs* args, const c
 			"%s camtl pause - pause camera-path playback at the current tick.\n"
 			"%s camtl stop - stop any lingering path playback and scrub.\n"
 			"%s camtl addkey | delkey <i> | movekey <i> <tick>.\n"
+			"%s camtl pausecapture [on|off|toggle] - adding a camera key pauses the demo (saved).\n"
 			"%s camtl setval <i> <ch 0..6> <v> - 0=x 1=y 2=z 3=pitch 4=yaw 5=tilt 6=fov.\n"
 			"%s camtl undo - undo the last curve value/retime edit (Ctrl+Z).\n"
 			"%s camtl ease <i> none|in|out|inout  |  speed <i> <0.2..1.0>.\n"
@@ -78,7 +79,7 @@ void CameraTimeline_RunCommand(int argc, advancedfx::ICommandArgs* args, const c
 			"%s camtl cursor on|off|toggle - UI-mouse mode in the Camera Editor and Config.\n"
 			"%s camtl clear - remove ALL keyframes.\n"
 			"%s camtl eval <panorama js>.\n",
-			cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
+			cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
 		return;
 	}
 
@@ -154,6 +155,17 @@ void CameraTimeline_RunCommand(int argc, advancedfx::ICommandArgs* args, const c
 		advancedfx::Message("mirv_filmmaker: AUTO %s -- %s\n", on ? "on" : "off", on
 			? "while the timeline plays, the view follows the camera path inside its keys."
 			: "Space plays the demo; J plays the camera path.");
+	}
+	else if (0 == _stricmp(a, "pausecapture")) { // the CAMERA KEY row's "Pause on add" switch
+		const char* how = (argc >= 4) ? args->ArgV(3) : "toggle";
+		bool on = false;
+		if (!ParseBoolArg(how, Filmmaker::CameraPath_PauseAfterCapture(), &on)) {
+			advancedfx::Warning("usage: %s camtl pausecapture [on|off|toggle]\n", cmd);
+			return;
+		}
+		Filmmaker::CameraPath_SetPauseAfterCapture(on);
+		advancedfx::Message("mirv_filmmaker: pause after capture %s.\n", on
+			? "on -- adding a camera key pauses the demo" : "off");
 	}
 	else if (0 == _stricmp(a, "addkey")) cp.PlaceMarker();
 	else if (0 == _stricmp(a, "delkey")) {

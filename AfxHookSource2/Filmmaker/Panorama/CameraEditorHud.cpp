@@ -337,6 +337,7 @@ std::string CameraEditorHud::BuildStateJson() {
 	o << ",\"keyTicks\":[";
 	for (int i = 0; i < n; ++i) { if (i) o << ','; o << mk[i].tick; }
 	o << "]";
+	o << ",\"pauseAfterCapture\":" << (CameraPath_PauseAfterCapture() ? "true" : "false");
 	o << ",\"interp\":\"" << cp.InterpName() << "\"";
 	o << ",\"timing\":\"" << cp.TimingName() << "\"";
 	o << ",\"speedMode\":\"" << cp.SpeedModeName() << "\"";

@@ -169,13 +169,27 @@ void AppendFrameMetadata(int frameIndex, int tick) {
 	CameraExport::Frame f;
 	for (int i = 0; i < 3; ++i) { f.origin[i] = origin[i]; f.angles[i] = angles[i]; }
 	f.fov = fov;
+	f.tick = tick;
+	f.time = demoTime;
 	s_cameraFrames.push_back(f);
 }
 
-// Writes <take>\camera_aftereffects.jsx: the take's camera as an After Effects comp. A failure is a
-// note in the manifest, not a failed take (the frames are fine).
-void WriteAfterEffectsCamera() {
-	if (!s_job.passes.cameraData || s_job.takeDir.empty() || s_cameraFrames.empty())
+bool WriteTakeFile(const std::wstring& path, const std::string& text) {
+	FILE* file = nullptr;
+	bool ok = false;
+	if (0 == _wfopen_s(&file, path.c_str(), L"wb") && file) {
+		ok = fwrite(text.data(), 1, text.size(), file) == text.size();
+		fclose(file);
+	}
+	return ok;
+}
+
+// Writes the take's camera files, only once the take completed, so a partial take never carries a
+// camera file that looks whole: <take>\camera.json (view and projection matrices per frame, always)
+// and <take>\camera_aftereffects.jsx (an After Effects comp, when the camera sidecar is on). A failure
+// is a note in the manifest, not a failed take (the frames are fine).
+void WriteTakeCameraFiles() {
+	if (s_job.takeDir.empty() || s_cameraFrames.empty())
 		return;
 	CameraExport::Take take;
 	take.frames = s_cameraFrames;
@@ -190,14 +204,14 @@ void WriteAfterEffectsCamera() {
 	const size_t slash = dir.find_last_of(L"\\/");
 	const std::wstring leaf = slash == std::wstring::npos ? dir : dir.substr(slash + 1);
 	if (!leaf.empty()) take.name = WideToUtf8(leaf);
-	const std::string script = CameraExport::AfterEffectsScript(take);
-	const std::wstring path = dir + L"\\camera_aftereffects.jsx";
-	FILE* file = nullptr;
-	bool ok = false;
-	if (0 == _wfopen_s(&file, path.c_str(), L"wb") && file) {
-		ok = fwrite(script.data(), 1, script.size(), file) == script.size();
-		fclose(file);
-	}
+	const bool jsonOk = WriteTakeFile(dir + L"\\camera.json",
+		CameraExport::CameraJson(take, s_job.passes.depthNear, s_job.passes.depthFar));
+	if (!jsonOk) s_manifestNotes += "camera.json could not be written; ";
+	Probe("camera.json: %d frame(s), %ux%u, near %.2f far %.2f, %s", (int)take.frames.size(), w, h,
+		s_job.passes.depthNear, s_job.passes.depthFar, jsonOk ? "written" : "write failed");
+	if (!s_job.passes.cameraData)
+		return;
+	const bool ok = WriteTakeFile(dir + L"\\camera_aftereffects.jsx", CameraExport::AfterEffectsScript(take));
 	if (!ok) s_manifestNotes += "camera_aftereffects.jsx could not be written; ";
 	Probe("after effects camera: %d frame(s), %ux%u, %d fps, scale %.3f origin %d, %s",
 		(int)take.frames.size(), w, h, s_job.out.fps, take.options.scale, take.options.recentre ? 1 : 0,
@@ -1231,7 +1245,7 @@ void RenderSessionDriver_RunFrame() {
 			snprintf(note, sizeof(note), "hdr/ holds %u pre-tonemap linear EXR frame(s); ", hdrWritten);
 			s_manifestNotes += note;
 		}
-		WriteAfterEffectsCamera();
+		WriteTakeCameraFiles();
 		s_cameraFrames.clear();
 		s_cameraFrames.shrink_to_fit();
 		RenderManifest_WriteFinal(s_job, s_demoPathUtf8, "completed", s_frameIndex, s_manifestNotes);

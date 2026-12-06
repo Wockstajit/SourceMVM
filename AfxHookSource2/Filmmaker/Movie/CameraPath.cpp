@@ -380,6 +380,17 @@ bool CameraPath::AutoWaiting() const {
 
 bool CameraPath_AutoPath() { return FilmmakerSettings_UiBool("editor.timeline.autopath", true); }
 void CameraPath_SetAutoPath(bool on) { FilmmakerSettings_SetUi("editor.timeline.autopath", on ? "1" : "0"); }
+bool CameraPath_PauseAfterCapture() { return FilmmakerSettings_UiBool("editor.timeline.pauseaftercapture", false); }
+void CameraPath_SetPauseAfterCapture(bool on) { FilmmakerSettings_SetUi("editor.timeline.pauseaftercapture", on ? "1" : "0"); }
+
+namespace {
+// demo_pause toggles, so it is only sent while the demo is actually playing.
+void PauseAfterCaptureIfAsked() {
+	if (!CameraPath_PauseAfterCapture() || !DemoIsPlaying() || DemoIsPaused()) return;
+	DemoCmd("demo_pause");
+	if (MvmDebugLog_Active()) MvmDebugLog_LinefAlways("campath.capture", "pause after capture: demo paused");
+}
+} // namespace
 
 void CameraPath::EndAutoPath(const char* why) {
 	if (!m_autoPlaying) return;
@@ -484,6 +495,7 @@ void CameraPath::PlaceMarker() {
 		MarkDirty();
 		advancedfx::Message("[campath] marker #%d re-posed @ tick %d (%.1f %.1f %.1f) fov %.1f -- one marker per tick.\n",
 			i, m.tick, m.x, m.y, m.z, m.fov);
+		PauseAfterCaptureIfAsked();
 		return;
 	}
 
@@ -497,6 +509,7 @@ void CameraPath::PlaceMarker() {
 	MarkDirty();
 	advancedfx::Message("[campath] marker #%d placed @ tick %d (%.1f %.1f %.1f) fov %.1f.\n",
 		idx, m.tick, m.x, m.y, m.z, m.fov);
+	PauseAfterCaptureIfAsked();
 }
 
 int CameraPath::PlaceMarkerAt(int tick, double x, double y, double z, double pitch, double yaw, double fov) {

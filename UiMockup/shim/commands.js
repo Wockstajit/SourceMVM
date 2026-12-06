@@ -1002,6 +1002,8 @@
       // it never moves the editor's bottom band. Routing it onto bottomMode left every hosted
       // timeline reading 'timeline' where the engine says 'camera'.
       if (b === 'view') return true;
+      // CAMERA KEY row's "Pause on add" (editor.timeline.pauseaftercapture, saved).
+      if (b === 'pausecapture') { st.pauseAfterCapture = c === 'on' || (c !== 'off' && !st.pauseAfterCapture); return true; }
       // CameraTimelineCommand.cpp: the standalone (floating) camera timeline. The docked one is
       // the editor's business (TimelineDock_Apply), so these only matter while nothing hosts it.
       if (b === 'open') { st.dock.tlVisible = true; return true; }
@@ -1011,7 +1013,8 @@
       if (b === 'speed') { st.speedMul = num(c, st.speedMul); return true; }
       if (b === 'select') {
         var i = Math.round(num(c, st.selected));
-        if (i >= 0 && i < st.markers.length) { st.selected = i; syncSel(st); }
+        // SelectForEditor lands the demo, paused, on the key's tick.
+        if (i >= 0 && i < st.markers.length) { st.selected = i; st.tick = st.markers[i].tick; st.playhead = st.tick; syncSel(st); }
         return true;
       }
       if (b === 'selectdelta') {
@@ -1028,6 +1031,7 @@
         st.selCount = st.markers.length; st.count = st.markers.length;
         st.selected = st.markers.findIndex(function (m) { return m.tick === Math.round(st.tick); });
         syncSel(st);
+        if (st.pauseAfterCapture && st.playing) { st.playing = false; st.paused = true; }
         return true;
       }
       if (b === 'delkey') {

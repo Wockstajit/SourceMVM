@@ -308,6 +308,7 @@ std::string CameraTimelineHud::BuildStateJson() {
 	o << ",\"interp\":\"" << cp.EffectiveInterpName() << "\"";
 	o << ",\"interpDegraded\":" << (cp.InterpDegraded() ? "true" : "false");
 	o << ",\"scrubCache\":" << (ScrubFrameCache_Enabled() ? "true" : "false");
+	o << ",\"pauseAfterCapture\":" << (CameraPath_PauseAfterCapture() ? "true" : "false");
 	o << ",\"timing\":\"" << cp.TimingName() << "\"";
 	o << ",\"speedMode\":\"" << cp.SpeedModeName() << "\"";
 	o << ",\"constSpeed\":" << r2(cp.ConstSpeed());
