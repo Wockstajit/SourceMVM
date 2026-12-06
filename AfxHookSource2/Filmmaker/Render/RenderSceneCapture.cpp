@@ -1,0 +1,441 @@
+#include "RenderSceneCapture.h"
+
+#include "../Cosmetics/CosmeticEntityAccess.h"
+#include "../Cosmetics/CosmeticModelSwap.h"
+#include "../Movie/FollowTargetProviders.h"
+#include "../Movie/ModelPoseAccess.h"
+#include "../Platform/JsonBuilder.h"
+#include "../Platform/JsonParser.h"
+#include "../../MirvTime.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string_view>
+#include <vector>
+
+namespace Filmmaker {
+namespace {
+
+constexpr int kMaxBones = 256;
+
+struct Transform {
+	float p[3];
+	float scale;
+	float q[4]; // Source quaternion order, xyzw
+};
+
+struct Asset {
+	int id;
+	std::vector<std::string> bones;
+};
+
+struct ViewmodelProjection {
+	float offsets[3]{};
+	float fov = 0;
+	int leftHanded = -1;
+	int matrixFrame = -1;
+	float inverse[16]{};
+	float worldOffset[3]{};
+};
+
+struct RenderedModels {
+	JsonBuilder assets;
+	JsonBuilder entities;
+	JsonBuilder events;
+	uint64_t viewer = 0;
+};
+
+FILE* s_file = nullptr;
+bool s_enabled = false;
+std::map<std::string, Asset> s_assets;
+std::map<int, RenderedModels> s_frames;
+std::atomic<bool> s_recording{false};
+std::mutex s_projectionMutex;
+ViewmodelProjection s_projection;
+std::mutex s_eventsMutex;
+std::vector<JsonBuilder> s_events;
+
+bool ReadSceneTransform(CEntityInstance* entity, Transform& out) {
+	const auto& offsets = g_clientDllOffsets;
+	if (!offsets.C_BaseEntity.m_pGameSceneNode || !offsets.CGameSceneNode.m_nodeToWorld)
+		return false;
+	__try {
+		const auto* node = *reinterpret_cast<const unsigned char* const*>(
+			reinterpret_cast<const unsigned char*>(entity) + offsets.C_BaseEntity.m_pGameSceneNode);
+		if (!node) return false;
+		out = *reinterpret_cast<const Transform*>(node + offsets.CGameSceneNode.m_nodeToWorld);
+		return true;
+	} __except (1) { return false; }
+}
+
+bool ValidTransform(const Transform& transform) {
+	for (float value : transform.p)
+		if (!std::isfinite(value) || std::fabs(value) > 1e6f) return false;
+	float norm = 0;
+	for (float value : transform.q) norm += value * value;
+	return norm > 0.5f && norm < 2.0f && std::isfinite(transform.scale);
+}
+
+void WriteTransform(JsonBuilder& json, const Transform* transform) {
+	json.BeginArray();
+	if (transform && ValidTransform(*transform)) {
+		for (float component : transform->p) json.ValueDouble(component);
+		for (float component : transform->q) json.ValueDouble(component);
+		json.ValueDouble(transform->scale);
+	}
+	json.EndArray();
+}
+
+const Asset& DefineAsset(JsonBuilder& definitions, const std::string& path, uint64_t mask,
+	const void* model) {
+	std::string maskText = std::to_string(mask);
+	const auto [entry, inserted] = s_assets.try_emplace(path + '|' + maskText,
+		Asset{ static_cast<int>(s_assets.size()), {} });
+	Asset& asset = entry->second;
+	if (!inserted) return asset;
+
+	const char* const* names = nullptr;
+	const int16_t* parents = nullptr;
+	if (model && ModelPoseAccess::ReadTablePointers(model, names, parents)) {
+		for (int i = 0; i < kMaxBones; ++i) {
+			char name[128];
+			int parent = 0;
+			if (!ModelPoseAccess::ReadBoneEntry(names, parents, i, name, sizeof(name), parent)
+				|| parent < -1 || parent >= i) break;
+			asset.bones.emplace_back(name);
+		}
+	}
+	definitions.BeginObject();
+	definitions.IntField("id", asset.id);
+	definitions.StringField("model", path);
+	definitions.StringField("meshMask", maskText);
+	definitions.Key("bones");
+	definitions.BeginArray();
+	for (const auto& bone : asset.bones) definitions.ValueString(bone);
+	definitions.EndArray();
+	definitions.EndObject();
+	return asset;
+}
+
+bool ReadWorldPose(const unsigned char* state, size_t count, Transform* transforms) {
+	constexpr ptrdiff_t kWorldPose = 0x80;
+	__try {
+		const auto* bones = *reinterpret_cast<const Transform* const*>(state + kWorldPose);
+		if (reinterpret_cast<uintptr_t>(bones) < 0x10000) return false;
+		for (size_t index = 0; index < count; ++index) transforms[index] = bones[index];
+		return true;
+	} __except (1) { return false; }
+}
+
+bool ReadAttachment(CEntityInstance* entity, const char* name, Transform& transform) {
+	__try {
+		const auto index = entity->LookupAttachment(name);
+		SOURCESDK::Vector point;
+		SOURCESDK::Quaternion orientation;
+		if (!index || !entity->GetAttachment(index, point, orientation)) return false;
+		transform = {{point.x, point.y, point.z}, 1.0f,
+			{orientation.x, orientation.y, orientation.z, orientation.w}};
+		return true;
+	} __except (1) { return false; }
+}
+
+void WriteEntity(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstance* entity,
+	const char* role, bool weapon = false, std::string_view label = {}) {
+	if (!entity) return;
+	const auto handle = entity->GetHandle();
+	if (!handle.IsValid()) return;
+	char path[320];
+	CosmeticReadEntityModelPath(entity, path, sizeof(path));
+	if (!path[0]) return;
+	Transform root{};
+	if (!ReadSceneTransform(entity, root) || !ValidTransform(root)) return;
+	auto* state = ModelPoseAccess::ModelStateOf(entity);
+	const void* model = ModelPoseAccess::ModelOf(state);
+	const Asset& asset = DefineAsset(definitions, path, ReadEntityMeshGroupMask(entity), model);
+
+	entities.BeginObject();
+	entities.IntField("handle", static_cast<uint32_t>(handle.ToInt()));
+	entities.IntField("asset", asset.id);
+	entities.StringField("role", role);
+	if (!label.empty()) entities.StringField("label", std::string(label));
+	entities.Key("world");
+	WriteTransform(entities, &root);
+	entities.Key("bones");
+	entities.BeginArray();
+	Transform poses[kMaxBones];
+	if (state && !asset.bones.empty() && ReadWorldPose(state, asset.bones.size(), poses)) {
+		for (size_t i = 0; i < asset.bones.size(); ++i) WriteTransform(entities, &poses[i]);
+	}
+	entities.EndArray();
+	if (weapon) {
+		Transform muzzle;
+		if (ReadAttachment(entity, "muzzle", muzzle) || ReadAttachment(entity, "muzzle_flash", muzzle)) {
+			entities.Key("muzzle");
+			WriteTransform(entities, &muzzle);
+		}
+	}
+	entities.EndObject();
+}
+
+CEntityInstance* WeaponFor(CEntityInstance* pawn) {
+	const auto handle = pawn->GetActiveWeaponHandle();
+	return handle.IsValid() ? EntityAt(handle.GetEntryIndex()) : nullptr;
+}
+
+int ReadChildOwners(CEntityInstance* entity, CEntityInstance** children, int capacity) {
+	const auto& offsets = g_clientDllOffsets;
+	if (!entity || !offsets.C_BaseEntity.m_pGameSceneNode || !offsets.CGameSceneNode.m_pChild ||
+		!offsets.CGameSceneNode.m_pNextSibling || !offsets.CGameSceneNode.m_pOwner) return 0;
+	int count = 0;
+	__try {
+		const auto* node = *reinterpret_cast<const unsigned char* const*>(
+			reinterpret_cast<const unsigned char*>(entity) + offsets.C_BaseEntity.m_pGameSceneNode);
+		if (!node) return 0;
+		const auto* child = *reinterpret_cast<const unsigned char* const*>(node + offsets.CGameSceneNode.m_pChild);
+		for (int guard = 0; child && guard < 64 && count < capacity; ++guard) {
+			auto* owner = *reinterpret_cast<CEntityInstance* const*>(child + offsets.CGameSceneNode.m_pOwner);
+			if (owner) children[count++] = owner;
+			child = *reinterpret_cast<const unsigned char* const*>(child + offsets.CGameSceneNode.m_pNextSibling);
+		}
+	} __except (1) {}
+	return count;
+}
+
+void WriteViewmodelAttachments(JsonBuilder& entities, JsonBuilder& definitions,
+	CEntityInstance* arms, CEntityInstance* weapon) {
+	constexpr int kMaxChildren = 32;
+	CEntityInstance* children[kMaxChildren];
+	int total = ReadChildOwners(arms, children, kMaxChildren);
+	total += ReadChildOwners(weapon, children + total, kMaxChildren - total);
+	std::set<CEntityInstance*> seen{arms, weapon};
+	for (int index = 0; index < total; ++index) {
+		CEntityInstance* child = children[index];
+		if (!seen.insert(child).second) continue;
+		WriteEntity(entities, definitions, child, "viewAttachment");
+		total += ReadChildOwners(child, children + total, kMaxChildren - total);
+	}
+}
+
+bool WriteLine(const std::string& line) {
+	return std::fwrite(line.data(), 1, line.size(), s_file) == line.size()
+		&& std::fputc('\n', s_file) != EOF;
+}
+
+} // namespace
+
+bool RenderSceneCapture_Enabled() { return s_enabled; }
+void RenderSceneCapture_SetEnabled(bool enabled) { s_enabled = enabled; }
+
+bool RenderSceneCapture_Open(const std::wstring& directory) {
+	RenderSceneCapture_Close();
+	if (_wfopen_s(&s_file, (directory + L"\\scene.jsonl").c_str(), L"wb") || !s_file) return false;
+	if (!WriteLine("{\"format\":\"SourceMVM scene\",\"version\":1}")) return false;
+	s_recording.store(true, std::memory_order_release);
+	return true;
+}
+
+void RenderSceneCapture_Collect(int frameIndex) {
+	if (frameIndex < 0 || !RenderSceneCapture_WantsProjection()) return;
+	auto [entry, inserted] = s_frames.try_emplace(frameIndex);
+	if (!inserted) return;
+	auto& sample = entry->second;
+	auto& definitions = sample.assets;
+	auto& entities = sample.entities;
+	definitions.BeginArray();
+	entities.BeginArray();
+	CEntityInstance* viewer = EntityAt(AfxGetSpectatedPawnIndexHeld());
+	if (!viewer) viewer = AfxGetLocalViewerPawn();
+	if (viewer && viewer->IsPlayerPawn()) {
+		const auto controllerHandle = viewer->GetPlayerControllerHandle();
+		if (auto* controller = controllerHandle.IsValid() ? EntityAt(controllerHandle.GetEntryIndex()) : nullptr)
+			sample.viewer = controller->GetSteamId();
+		CEntityInstance* weapon = WeaponFor(viewer);
+		const std::string weaponClass = DesignerClass(weapon);
+		void* firstPersonWeapon = nullptr;
+		void* firstPersonArms = nullptr;
+		ResolveViewmodelWeaponEntityIndex(reinterpret_cast<unsigned char*>(viewer), weaponClass.c_str(),
+			nullptr, 0, &firstPersonWeapon, &firstPersonArms);
+		auto* viewArms = static_cast<CEntityInstance*>(firstPersonArms);
+		auto* viewWeapon = static_cast<CEntityInstance*>(firstPersonWeapon);
+		WriteEntity(entities, definitions, viewArms, "viewArms");
+		WriteEntity(entities, definitions, viewWeapon, "viewWeapon", true);
+		WriteViewmodelAttachments(entities, definitions, viewArms, viewWeapon);
+	}
+	// Client controllers are the authoritative roster. Their pawns are replaced on respawn.
+	for (int index = 1, end = GetHighestEntityIndex(); index <= end; ++index) {
+		CEntityInstance* entity = EntityAt(index);
+		if (!entity) continue;
+		if (!entity->IsPlayerController()) {
+			const std::string designer = DesignerClass(entity);
+			if (IsGrenadeClass(designer)) WriteEntity(entities, definitions, entity, "projectile");
+			else if (designer.rfind("weapon_", 0) == 0 && IsDroppedWeapon(entity, designer))
+				WriteEntity(entities, definitions, entity, "droppedWeapon");
+			else if (designer == "planted_c4") WriteEntity(entities, definitions, entity, "plantedBomb");
+			continue;
+		}
+		const auto handle = entity->GetPlayerPawnHandle();
+		CEntityInstance* pawn = handle.IsValid() ? EntityAt(handle.GetEntryIndex()) : nullptr;
+		if (!pawn || pawn == viewer || !pawn->GetHealth()) continue;
+		const char* name = entity->GetPlayerName();
+		WriteEntity(entities, definitions, pawn, "player", false,
+			name ? std::string_view(name, strnlen_s(name, 128)) : std::string_view{});
+		WriteEntity(entities, definitions, WeaponFor(pawn), "weapon", true);
+	}
+	entities.EndArray();
+	definitions.EndArray();
+	sample.events.BeginArray();
+	{
+		std::lock_guard lock(s_eventsMutex);
+		for (const auto& event : s_events) sample.events.ValueJson(event);
+		s_events.clear();
+	}
+	sample.events.EndArray();
+}
+
+bool RenderSceneCapture_Append(int frameIndex, int demoTick) {
+	if (!s_file) return false;
+	const auto found = s_frames.find(frameIndex);
+	if (found == s_frames.end()) return false;
+	const auto& sample = found->second;
+	ViewmodelProjection projection;
+	{
+		std::lock_guard lock(s_projectionMutex);
+		projection = s_projection;
+	}
+	JsonBuilder timing;
+	timing.BeginObject();
+	timing.IntField("frame", frameIndex);
+	timing.IntField("tick", demoTick);
+	if (sample.viewer) timing.StringField("viewedSteamId", std::to_string(sample.viewer));
+	if (projection.fov > 0 && projection.fov < 180.0f) {
+		timing.DoubleField("viewFov", projection.fov);
+		timing.Key("viewOffsets");
+		timing.BeginArray();
+		for (float offset : projection.offsets) timing.ValueDouble(offset);
+		timing.EndArray();
+	}
+	if (projection.leftHanded >= 0) timing.BoolField("leftHanded", projection.leftHanded != 0);
+	if (projection.matrixFrame == frameIndex) {
+		timing.Key("viewProjectionToWorld");
+		timing.BeginArray();
+		for (float element : projection.inverse) timing.ValueDouble(element);
+		timing.EndArray();
+		timing.Key("viewWorldOffset");
+		timing.BeginArray();
+		for (float element : projection.worldOffset) timing.ValueDouble(element);
+		timing.EndArray();
+	}
+	timing.Key("assets");
+	timing.ValueJson(sample.assets);
+	timing.Key("entities");
+	timing.ValueJson(sample.entities);
+	timing.Key("events");
+	timing.ValueJson(sample.events);
+	timing.EndObject();
+	s_frames.erase(found);
+	return WriteLine(timing.Str());
+}
+
+bool RenderSceneCapture_Close() {
+	s_recording.store(false, std::memory_order_release);
+	{
+		std::lock_guard lock(s_projectionMutex);
+		s_projection = {};
+	}
+	s_assets.clear();
+	s_frames.clear();
+	{
+		std::lock_guard lock(s_eventsMutex);
+		s_events.clear();
+	}
+	const bool closed = !s_file || std::fclose(s_file) == 0;
+	s_file = nullptr;
+	return closed;
+}
+
+void RenderSceneCapture_ViewmodelProjection(const float* offsets, const float* fov) {
+	if (!s_recording.load(std::memory_order_acquire) || !offsets || !fov) return;
+	if (!std::isfinite(*fov)) return;
+	for (int i = 0; i < 3; ++i) if (!std::isfinite(offsets[i])) return;
+	std::lock_guard lock(s_projectionMutex);
+	s_projection.fov = *fov;
+	for (int i = 0; i < 3; ++i) s_projection.offsets[i] = offsets[i];
+}
+
+void RenderSceneCapture_ViewmodelHand(bool leftHanded) {
+	if (!s_recording.load(std::memory_order_acquire)) return;
+	std::lock_guard lock(s_projectionMutex);
+	s_projection.leftHanded = leftHanded;
+}
+
+bool RenderSceneCapture_WantsProjection() {
+	return s_recording.load(std::memory_order_acquire);
+}
+
+void RenderSceneCapture_ViewProjection(int frameIndex, const float* inverse, const float* offset) {
+	if (frameIndex < 0 || !RenderSceneCapture_WantsProjection()) return;
+	for (int i = 0; i < 16; ++i) if (!std::isfinite(inverse[i])) return;
+	for (int i = 0; i < 3; ++i) if (!std::isfinite(offset[i])) return;
+	std::lock_guard lock(s_projectionMutex);
+	for (int i = 0; i < 16; ++i) s_projection.inverse[i] = inverse[i];
+	for (int i = 0; i < 3; ++i) s_projection.worldOffset[i] = offset[i];
+	s_projection.matrixFrame = frameIndex;
+}
+
+bool RenderSceneCapture_WantsEvent(const char* name) {
+	if (!name || !s_recording.load(std::memory_order_acquire)) return false;
+	const std::string_view event = name;
+	for (const std::string_view wanted : {"weapon_fire", "weapon_reload", "bullet_impact", "grenade_thrown",
+		"hegrenade_detonate", "flashbang_detonate", "smokegrenade_detonate", "smokegrenade_expired",
+		"inferno_startburn", "inferno_expire", "decoy_started", "decoy_detonate", "bomb_exploded",
+		"player_hurt", "player_death", "player_blind"})
+		if (event == wanted) return true;
+	return false;
+}
+
+void RenderSceneCapture_Particle(const char* definition, int tick, bool firstPerson) {
+	JsonBuilder event;
+	event.BeginObject();
+	event.StringField("kind", "particle_spawn");
+	event.StringField("definition", definition);
+	event.IntField("eventTick", tick);
+	event.BoolField("firstPerson", firstPerson);
+	event.EndObject();
+	std::lock_guard lock(s_eventsMutex);
+	if (s_recording.load(std::memory_order_acquire)) s_events.push_back(std::move(event));
+}
+
+void RenderSceneCapture_GameEvent(const char* name, const char* eventData) {
+	JsonValue data;
+	if (!JsonParse(eventData, data) || data.type != JsonValue::Type::Object) return;
+	JsonBuilder event;
+	event.BeginObject();
+	event.StringField("kind", name);
+	double tick = 0;
+	if (g_MirvTime.GetFractionalDemoTick(tick)) event.DoubleField("eventTick", tick);
+	for (const char* field : {"userid", "attacker", "entityid"}) {
+		if (const auto* value = data.Find(field)) event.IntField(field, value->AsInt(-1));
+	}
+	if (const auto* weapon = data.Find("weapon"); weapon && weapon->type == JsonValue::Type::String)
+		event.StringField("weapon", weapon->str);
+	const auto* x = data.Find("x");
+	const auto* y = data.Find("y");
+	const auto* z = data.Find("z");
+	if (x && y && z) {
+		event.Key("position");
+		event.BeginArray();
+		for (const auto* component : { x, y, z }) event.ValueDouble(component->AsNumber(0.0));
+		event.EndArray();
+	}
+	event.EndObject();
+	std::lock_guard lock(s_eventsMutex);
+	if (s_recording.load(std::memory_order_acquire)) s_events.push_back(std::move(event));
+}
+
+} // namespace Filmmaker

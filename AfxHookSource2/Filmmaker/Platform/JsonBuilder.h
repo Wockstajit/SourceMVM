@@ -23,6 +23,7 @@ public:
 	void ValueInt(int64_t v);
 	void ValueDouble(double v);
 	void ValueBool(bool v);
+	void ValueJson(const JsonBuilder& value); // a completed object or array
 
 	// Convenience: key + value in one call.
 	void StringField(const char* name, const std::string& s);

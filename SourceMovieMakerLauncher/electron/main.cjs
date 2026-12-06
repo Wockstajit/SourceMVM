@@ -19,6 +19,7 @@ const dlssTool = require('./dlss-tool.cjs');
 const { createUpdateService } = require('./update-service.cjs');
 const { findCs2Processes, installBlocker } = require('./cs2-process.cjs');
 const { runLaunchHost } = require('./launch-host.cjs');
+const blender = require('./blender-export.cjs');
 const { resetSavesIfNeeded, SAVE_EPOCH } = require('./save-reset.cjs');
 
 const APP_NAME = 'SourceMovieMaker';
@@ -29,6 +30,7 @@ let settings = null;
 let launchedCs2ProcessId = 0;
 let startupWatchPending = false;
 let launchInProgress = false;
+let blenderExporting = false;
 let updateService = null;
 
 protocol.registerSchemesAsPrivileged([
@@ -793,6 +795,51 @@ function registerIpc() {
   });
   ipcMain.handle('cs2:detect', () => detectCs2Exe());
   ipcMain.handle('cs2:running', () => startupWatchPending || isProcessRunning(launchedCs2ProcessId));
+  const sourceRepo = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..', '..');
+  const blenderTools = () => app.isPackaged
+    ? blender.exportTools(sourceRepo, path.dirname(path.dirname(runtimeCandidate('x64/AfxHookSource2.dll', settings.runtimeRoot))),
+      hostPath(), startupMountCandidates(settings).find((candidate) => fs.existsSync(path.join(candidate, 'particles'))) || '')
+    : blender.exportTools(sourceRepo);
+  const blenderAvailable = () => {
+    const { script, demoInfo, hook, injector, host } = blenderTools();
+    return [script, demoInfo, hook, injector, ...(host ? [host] : [])].every(blender.fileExists);
+  };
+  ipcMain.handle('blender:available', () => blenderAvailable());
+  ipcMain.handle('blender:demo', async () => {
+    if (!blenderAvailable()) throw new Error('A staged SourceMVM checkout is required for Blender export.');
+    const picked = await showOpenDialog({ title: 'Choose a CS2 demo', properties: ['openFile'],
+      filters: [{ name: 'CS2 demo', extensions: ['dem'] }] });
+    if (picked.canceled) return null;
+    const demo = picked.filePaths[0];
+    return { demo, ...await blender.inspectDemo(blenderTools().demoInfo, demo) };
+  });
+  ipcMain.handle('blender:choose-executable', async (_event, kind) => {
+    const label = kind === 'blender' ? 'Blender' : 'Source 2 Viewer CLI';
+    const picked = await showOpenDialog({ title: `Choose the ${label} executable`, properties: ['openFile'],
+      filters: [{ name: label, extensions: ['exe'] }] });
+    return picked.canceled ? '' : picked.filePaths[0];
+  });
+  ipcMain.handle('blender:choose-output', async () => {
+    const options = { title: 'Save the Blender take', defaultPath: 'Replay take.blend',
+      filters: [{ name: 'Blender scene', extensions: ['blend'] }] };
+    const picked = await (mainWindow ? dialog.showSaveDialog(mainWindow, options) : dialog.showSaveDialog(options));
+    return picked.canceled ? '' : picked.filePath;
+  });
+  ipcMain.handle('blender:export', async (event, request) => {
+    if (!blenderAvailable()) throw new Error('A staged SourceMVM checkout is required for Blender export.');
+    if (blenderExporting || launchInProgress) throw new Error('SourceMVM is already launching or exporting.');
+    const cs2Exe = settings.cs2Exe || detectCs2Exe();
+    if (!cs2Exe || !blender.fileExists(cs2Exe)) throw new Error('Choose the CS2 executable in Game settings.');
+    blenderExporting = launchInProgress = true;
+    try {
+      const found = await findCs2Processes();
+      if (found.error || found.ids.length) throw new Error('Close CS2 before starting this offline export.');
+      const install = path.resolve(path.dirname(cs2Exe), '..', '..', '..');
+      return await blender.startExport(sourceRepo, blenderTools(), install, { ...request, width: 1920, height: 1080 }, (message) => {
+        if (!event.sender.isDestroyed()) event.sender.send('blender:progress', message);
+      });
+    } finally { blenderExporting = launchInProgress = false; }
+  });
   ipcMain.handle('cs2:workshop-tools', (_event, cs2Exe) => (
     workshopToolsStatus(cs2Exe || (settings && settings.cs2Exe) || '')
   ));
@@ -881,6 +928,7 @@ function registerIpc() {
     return { ...result, status: dlssTool.status(settings.cs2Exe) };
   });
   ipcMain.handle('cs2:launch', async (_event, next) => {
+    if (blenderExporting) throw new Error('A Blender take is being exported.');
     updateService.assertCanLaunch();
     launchInProgress = true;
     try {

@@ -276,6 +276,10 @@ test('the actual main-process launch IPC denies bypasses and launches only after
   const handlers = new Map(), f = fixture();
   let saves = 0, launches = 0;
   const context = vm.createContext({
+    app: { isPackaged: false },
+    path: { resolve: (...parts) => parts.join('/') },
+    __dirname: '.',
+    blenderExporting: false,
     ipcMain: { on() {}, handle: (name, fn) => handlers.set(name, fn) },
     updateService: f.service, settings: {}, launchInProgress: false,
     saveSettings: next => { saves++; return next; },

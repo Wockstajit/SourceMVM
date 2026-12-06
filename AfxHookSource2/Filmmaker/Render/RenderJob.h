@@ -42,6 +42,7 @@ struct RenderJob {
 	// settings preset registered for its beauty stream.
 	std::wstring takeDir;
 	std::string presetName;
+	std::string mapName;
 
 	// Game speed recorded for the take. Always 1.0: the timeline dial is preview-only and is
 	// forced off for the job so it cannot stretch the capture clock.
@@ -51,6 +52,7 @@ struct RenderJob {
 	int captureFps = 60;
 	// range.FrameCount(captureFps, tickRate), cached for progress math.
 	int framesTotal = 0;
+	bool captureSceneData = false;
 
 };
 

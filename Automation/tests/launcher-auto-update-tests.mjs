@@ -61,6 +61,10 @@ function service(overrides = {}) {
 function ipcContext(updateService, settings) {
   const handlers = new Map();
   const context = vm.createContext({
+    app: { isPackaged: false },
+    path: { resolve: (...parts) => parts.join('/') },
+    __dirname: '.',
+    blenderExporting: false,
     ipcMain: { on() {}, handle: (name, fn) => handlers.set(name, fn) },
     updateService, settings, launchInProgress: false, launches: 0,
     saveSettings: next => { context.settings = next; return next; },

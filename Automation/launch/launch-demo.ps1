@@ -23,7 +23,10 @@ param(
     [ValidateRange(10, 1000)]
     [int]$ReadPollMilliseconds = 50,
     [string]$FxAssetsGameDir = '',
+    [string]$NativeHostOverride = '',
+    [string]$RuntimeBinOverride = '',
     [string]$OutDir,
+    [switch]$RejectRunningGame,
     [switch]$NoLaunch,
     [switch]$FreeMouse,
     # live.bat: launch from whichever checkout of this repository has the newest hook build
@@ -230,6 +233,9 @@ try {
         if (-not [string]::IsNullOrWhiteSpace($FxAssetsGameDir)) {
             $launchArguments += @('-FxAssetsGameDir', $FxAssetsGameDir)
         }
+        if ($NativeHostOverride) { $launchArguments += @('-NativeHostOverride', $NativeHostOverride) }
+        if ($RuntimeBinOverride) { $launchArguments += @('-RuntimeBinOverride', $RuntimeBinOverride) }
+        if ($RejectRunningGame) { $launchArguments += '-RejectRunningGame' }
 
         & powershell.exe @launchArguments
         if ($LASTEXITCODE -ne 0) {

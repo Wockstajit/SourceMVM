@@ -21,6 +21,7 @@ they disagree, follow the intent, then update the implementation and the documen
 | Recording FPS (mux + host_framerate; dial preview-only) | [`filmmaker_render_fps.md`](features/filmmaker_render_fps.md) |
 | Render passes (Beauty / Depth / Normal / Matte × visibility, synchronized multipass) | [`filmmaker_render_passes.md`](features/filmmaker_render_passes.md) |
 | Render workspace: range nudges, the done sound, previous renders | [`filmmaker_render_workspace.md`](features/filmmaker_render_workspace.md) |
+| Blender take import and automatic map cropping | [`blender-take.md`](features/blender-take.md) |
 | Window resize and engine video mode | [`filmmaker_window_resize.md`](features/filmmaker_window_resize.md) |
 | Live demo scrubbing (the world follows timeline and demo-bar drags) | [`filmmaker_demo_scrubbing.md`](features/filmmaker_demo_scrubbing.md) |
 | Follow / Attach camera | [`follow-camera/README.md`](follow-camera/README.md) |
