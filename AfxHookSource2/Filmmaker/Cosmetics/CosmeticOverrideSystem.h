@@ -335,6 +335,7 @@ private:
 	// counters must decay even when the apply gate below returns early -- a seek with zero
 	// profiles used to leave m_seekSettleFrames stuck forever, permanently deferring every nudge.
 	void AdvanceFrameClocks();
+	void RefreshPortedWeaponFinish();
 
 	// True when the apply loop should run this frame. False for the cheap no-op cases (disabled,
 	// not armed, offsets unresolved, no profiles, no demo) and for the post-seek settle window.
@@ -486,6 +487,8 @@ private:
 	uint64_t m_totalNudges = 0;       // cumulative nudges completed (status/proof)
 	bool m_armed = false;             // start-clean: overrides apply only after reapplied this demo
 	std::wstring m_lastDemoPath;      // detect demo load/close (path change) -> clear the runtime store
+	bool m_portedDemo = false;
+	uint32_t m_refreshedPortedWeapon = 0;
 	std::wstring m_projectDemoPath;   // the demo whose project the store saves to (PlayingDemoPath)
 	bool m_profilesDirty = false;     // an edit since the last write
 	uint64_t m_profilesChangedFrame = 0; // m_frameCounter of that edit (quiet-period anchor)

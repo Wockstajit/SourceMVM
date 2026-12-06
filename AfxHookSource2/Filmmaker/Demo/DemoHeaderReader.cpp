@@ -12,6 +12,7 @@ namespace Filmmaker {
 namespace {
 
 constexpr unsigned char k_DemoMagic[8] = { 'P','B','D','E','M','S','2','\0' };
+constexpr unsigned char k_CsgoDemoMagic[8] = { 'H','L','2','D','E','M','O','\0' };
 
 // Demo packet command ids (low 6 bits; bit 0x40 = compressed).
 constexpr uint32_t k_DemCompressedFlag = 0x40;
@@ -36,18 +37,24 @@ bool ReadPacketFraming(ProtobufReader& r, uint32_t& cmd, const uint8_t*& payload
 // Extracts map_name (5), network_protocol (2) and build_num (13) from a CDemoFileHeader
 // payload. One pass: the protocol/build are what DemoRepair classifies on, and pulling them
 // here keeps that classification free -- this packet is read for the map regardless.
-void ParseFileHeader(const uint8_t* data, size_t len, std::string& outMap,
-		int& outProtocol, int& outBuild) {
+void ParseFileHeader(const uint8_t* data, size_t len, DemoHeaderInfo& out) {
 	ProtobufReader r(data, len);
 	uint32_t field; PbWire wire;
 	while (r.ReadTag(field, wire)) {
 		if (field == 5 && wire == PbWire::LengthDelimited) {
 			const uint8_t* p; size_t l;
-			if (r.ReadBytes(p, l)) { outMap.assign((const char*)p, l); continue; }
+			if (r.ReadBytes(p, l)) { out.map.assign((const char*)p, l); continue; }
 			return;
 		}
-		if (field == 2 && wire == PbWire::Varint) { outProtocol = (int)r.ReadVarint(); continue; }
-		if (field == 13 && wire == PbWire::Varint) { outBuild = (int)r.ReadVarint(); continue; }
+		if (field == 3 && wire == PbWire::LengthDelimited) {
+			const uint8_t* p; size_t l;
+			constexpr char converterName[] = "SOURCE:MVM CS:GO Port";
+			if (!r.ReadBytes(p, l)) return;
+			out.isCsgoPort = l == sizeof(converterName) - 1 && 0 == std::memcmp(p, converterName, l);
+			continue;
+		}
+		if (field == 2 && wire == PbWire::Varint) { out.networkProtocol = (int)r.ReadVarint(); continue; }
+		if (field == 13 && wire == PbWire::Varint) { out.buildNum = (int)r.ReadVarint(); continue; }
 		r.SkipField(wire);
 	}
 }
@@ -93,6 +100,39 @@ DemoHeaderInfo ReadDemoHeader(const std::wstring& path) {
 	f.read((char*)head, sizeof(head));
 	if (f.gcount() != (std::streamsize)sizeof(head))
 		return info;
+	if (0 == std::memcmp(head, k_CsgoDemoMagic, sizeof(k_CsgoDemoMagic))) {
+		// Source 1 HL2DEMO header (1072 bytes):
+		//   [8..11]    demo_protocol (int32, 4 for CS:GO)
+		//   [12..15]   network_protocol (int32)
+		//   [536..795] map_name (char[260])
+		//   [1056..1059] playback_time (float)
+		//   [1060..1063] playback_ticks (int32)
+		unsigned char s1[1072];
+		std::memcpy(s1, head, sizeof(head));
+		f.read((char*)(s1 + sizeof(head)), (std::streamsize)(sizeof(s1) - sizeof(head)));
+		if (f.gcount() != (std::streamsize)(sizeof(s1) - sizeof(head)))
+			return info;
+		int32_t demoProto = 0, netProto = 0, ticks = 0;
+		float pbTime = 0.0f;
+		std::memcpy(&demoProto, s1 + 8, sizeof(demoProto));
+		std::memcpy(&netProto, s1 + 12, sizeof(netProto));
+		std::memcpy(&pbTime, s1 + 1056, sizeof(pbTime));
+		std::memcpy(&ticks, s1 + 1060, sizeof(ticks));
+		if (demoProto != 4)
+			return info;
+		const char* mapPtr = (const char*)(s1 + 536);
+		size_t mapLen = 0;
+		while (mapLen < 260 && mapPtr[mapLen] != '\0') ++mapLen;
+		info.map.assign(mapPtr, mapLen);
+		info.networkProtocol = netProto;
+		if (pbTime >= 0.0f && pbTime <= 1.0e7f)
+			info.durationSeconds = (int)pbTime;
+		if (ticks > 0)
+			info.playbackTicks = ticks;
+		info.isCsgo = true;
+		info.ok = true;
+		return info;
+	}
 	if (0 != std::memcmp(head, k_DemoMagic, sizeof(k_DemoMagic)))
 		return info;
 
@@ -110,7 +150,7 @@ DemoHeaderInfo ReadDemoHeader(const std::wstring& path) {
 		if (ReadPacketFraming(r, cmd, payload, payloadLen)
 			&& (cmd & ~k_DemCompressedFlag) == k_DemFileHeader
 			&& 0 == (cmd & k_DemCompressedFlag)) {
-			ParseFileHeader(payload, payloadLen, info.map, info.networkProtocol, info.buildNum);
+			ParseFileHeader(payload, payloadLen, info);
 		}
 	}
 

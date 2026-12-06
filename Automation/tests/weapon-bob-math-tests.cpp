@@ -47,6 +47,14 @@ double PeakRot(double speed, double sprint, double sway = 100, double tilt = 100
 
 int main() {
 	{
+		Check(Near(WeaponBobApproach(0.25, 1.0, 0.0, 0.1), 0.25),
+			"a repeated demo sample preserves the smoothed weapon pose");
+		Check(Near(WeaponBobApproach(0.25, 1.0, -0.001, 0.1), 0.25),
+			"a backwards clock sample does not snap the pose to its target");
+		Check(Near(WeaponBobApproach(0.25, 1.0, 0.1, 0.1), 0.625),
+			"the next positive step resumes smoothing from the held pose");
+	}
+	{
 		WeaponBobAimState aim;
 		double p = 0, y = 0;
 		WeaponBobAimAdvance(aim, 0.0163, 10, 179, p, y);
