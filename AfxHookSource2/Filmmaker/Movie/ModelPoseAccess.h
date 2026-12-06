@@ -52,5 +52,21 @@ inline bool ReadTablePointers(const void* model, const char* const*& names, cons
 	} __except (1) { return false; }
 }
 
+// The pose the model is drawn with this frame, in world space: eight floats a bone, the position
+// first, then the rotation as a quaternion (x, y, z, w).
+constexpr ptrdiff_t kModelWorldPose = 0x80;
+constexpr ptrdiff_t kModelBoneStride = 32;
+inline bool ReadWorldBone(unsigned char* ms, int index, float pos[3], float q[4]) {
+	if (!ms || index < 0) return false;
+	__try {
+		const unsigned char* arr = *(const unsigned char**)(ms + kModelWorldPose);
+		if ((uintptr_t)arr < 0x10000) return false;
+		const float* r = (const float*)(arr + index * kModelBoneStride);
+		for (int k = 0; k < 3; ++k) pos[k] = r[k];
+		for (int k = 0; k < 4; ++k) q[k] = r[4 + k];
+		return true;
+	} __except (1) { return false; }
+}
+
 
 } }

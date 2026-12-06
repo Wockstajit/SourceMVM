@@ -6,6 +6,7 @@
 
 #include "Movie/FollowCamera.h"
 #include "Movie/FollowTargetProviders.h"
+#include "Movie/BonePicker.h"
 #include "Debug/MvmDebugLog.h"
 #include "FilmmakerCommandUtil.h"
 
@@ -13,8 +14,24 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace Filmmaker {
+
+namespace {
+// A mount name from argument 3 on. The console splits "bone:hand_R" at the colon into "bone", ":"
+// and "hand_R"; mount names have no spaces, so the pieces join back without one.
+std::string MountNameArg(int argc, advancedfx::ICommandArgs* args) {
+	std::string name;
+	for (int i = 3; i < argc; ++i) name += args->ArgV(i);
+	return name;
+}
+// A switch argument: 1 / on / true turn it on, anything else off. atoi alone read "on" as 0, so
+// `follow rtsample on` switched render-time sampling OFF.
+bool SwitchArg(const char* value) {
+	return atoi(value) != 0 || 0 == _stricmp(value, "on") || 0 == _stricmp(value, "true");
+}
+} // namespace
 
 void Follow_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 	using Filmmaker::FollowTargetType;
@@ -32,8 +49,9 @@ void Follow_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 			"%s follow look|position|prediction|deadzone|maxturn <value>.\n"
 			"%s follow autodead|switchweapon|switchbomb|hold <0|1>.\n"
 			"%s follow deathhold <seconds>  (follow the corpse before stop/retarget; autodead 0 keeps following).\n"
-			"%s follow attachment|bone <name> | campose | debug <0|1>.\n",
-			cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
+			"%s follow attachment|bone <name> (bone:<skeleton bone>, gun:<point of the held gun>) | levelaim [0|1] | clearance [0|1] | campose | debug <0|1>.\n"
+			"%s follow picker open|cancel|use|select <bone>|selectgun <point>|player <entity>|preview <0|1>|orbit <dx> <dy>|distance <u>|play|bones|state.\n",
+			cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
 		return;
 	}
 
@@ -99,7 +117,7 @@ void Follow_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 	else if (0 == _stricmp(action, "rotyaw")) follow.SetRotationAxis(1, atof(a3));
 	else if (0 == _stricmp(action, "rotroll")) follow.SetRotationAxis(2, atof(a3));
 	else if (0 == _stricmp(action, "fov")) follow.SetFov(atof(a3));
-	else if (0 == _stricmp(action, "bone")) follow.SetAttachmentName(a3);
+	else if (0 == _stricmp(action, "bone")) follow.SetAttachmentName(MountNameArg(argc, args));
 	else if (0 == _stricmp(action, "previewtick")) follow.PreviewTick();
 	else if (0 == _stricmp(action, "eventselect")) {
 		if (argc < 4) { advancedfx::Warning("usage: %s follow eventselect <index>\n", cmd); return; }
@@ -131,9 +149,12 @@ void Follow_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 	else if (0 == _stricmp(action, "switchweapon")) follow.SetSwitchToDroppedWeapon(atoi(a3) != 0);
 	else if (0 == _stricmp(action, "switchbomb")) follow.SetSwitchToDroppedBomb(atoi(a3) != 0);
 	else if (0 == _stricmp(action, "hold")) follow.SetHoldLastKnown(atoi(a3) != 0);
-	else if (0 == _stricmp(action, "attachment")) follow.SetAttachmentName(a3);
+	else if (0 == _stricmp(action, "attachment")) follow.SetAttachmentName(MountNameArg(argc, args));
+	else if (0 == _stricmp(action, "levelaim")) follow.SetLevelAim(argc >= 4 ? SwitchArg(a3) : !follow.State().levelAim);
+	else if (0 == _stricmp(action, "clearance")) follow.SetClearance(argc >= 4 ? SwitchArg(a3) : !follow.State().clearance);
+	else if (0 == _stricmp(action, "picker")) BonePicker_RunCommand(argc, args, cmd);
 	else if (0 == _stricmp(action, "debug")) follow.SetDebug(atoi(a3) != 0);
-	else if (0 == _stricmp(action, "rtsample")) follow.SetRenderTimeSample(argc >= 4 ? atoi(a3) != 0 : true);
+	else if (0 == _stricmp(action, "rtsample")) follow.SetRenderTimeSample(argc >= 4 ? SwitchArg(a3) : true);
 	else advancedfx::Warning("%s follow: unknown action '%s'\n", cmd, action);
 }
 

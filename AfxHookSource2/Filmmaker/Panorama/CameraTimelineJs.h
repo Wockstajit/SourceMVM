@@ -2054,7 +2054,8 @@ R"TLJS(
       // The MODULAR layout keeps the game HUD -- radar, player strip, money, weapons, ammo -- while
       // Config or the Camera Editor is open: the game stays full screen with the windows floating
       // over it, so hiding it on every open only took the match away (the owner's request).
-      var hudViewNow = ((hosted || cfgOpen) && !st.modular) ? (st.hudView || 'full') : 'full';
+      // The Bone Picker wants the player clear of the gameplay HUD while it is open.
+      var hudViewNow = st.bonePicker ? 'hidden' : ((hosted || cfgOpen) && !st.modular) ? (st.hudView || 'full') : 'full';
       applyHudView(hudViewNow);
       // Move the native CS2 gameplay HUD into the same preview rect as the rendered game.
       // This includes radar, score, player strip, health/ammo, inventory and death notices,
