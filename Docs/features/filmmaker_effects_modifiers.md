@@ -48,7 +48,7 @@ for aiming and shooting.
 
 The per-category controls match CONFIG → EFFECTS. Live play does not reseek a demo, so shoot to see swaps.
 
-Fresh runtime defaults are opt-in. The master switch and all six categories start **Off**. With no
+Fresh runtime defaults are opt-in. The master switch and all seven categories start **Off**. With no
 saved configuration, startup and demo entry do not arm the particle hook or load anything under
 `particles/filmmaker/`. Saved configurations load exactly as stored.
 
@@ -130,7 +130,7 @@ particles/filmmaker/modern/arc9_fas_explosions/...
 particles/filmmaker/modern/mw2019_tracer/...
 ```
 
-`ParticleFxRules.cpp` uses these namespaces in its variant tables. The launcher mounts the compiled output automatically via `USRLOCALCSGO`. It prefers the pack staged into the shipped build (`build/staging-release/fx/source_mvm_fx`) and falls back to the converter's working output (`build/fx/povarehok-source1import/source2/game/source_mvm_fx`). If the converted pack is not compiled and mounted into CS2's resource search path, the swap fails open and the original CS2 effect plays. This is intentional. Missing assets must not fall back to random placeholders.
+`ParticleFxRules.cpp` uses these namespaces in its variant tables. The launcher mounts the compiled output automatically via `USRLOCALCSGO`. It prefers the pack staged into the shipped build (`build/source2-release/fx/source_mvm_fx`) and falls back to the converter's working output (`build/fx/povarehok-source1import/source2/game/source_mvm_fx`). If the converted pack is not compiled and mounted into CS2's resource search path, the swap fails open and the original CS2 effect plays. This is intentional. Missing assets must not fall back to random placeholders.
 
 ## Categories
 
@@ -393,6 +393,7 @@ mirv_filmmaker fx rules                              list custom rules
 mirv_filmmaker fx test <name>                        dry-run the decision for one name
 mirv_filmmaker fx apply                              re-create the current moment's live effects now
 mirv_filmmaker fx moneyshot on|off                   event-gated money effect on headshot hits
+mirv_filmmaker fx flashblind on|off                  suppress white flashbang screen blindness
 mirv_filmmaker fx align on|off|report|clear          Modern muzzle-FX alignment probe (Source units)
 mirv_filmmaker fx align gate on|off                  spray-wisp heat gate (off = every shot wisps, TESTING ONLY)
 mirv_filmmaker fx align threshold <units>            per-sample pass distance (default 2.5)

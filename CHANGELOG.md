@@ -5,6 +5,16 @@ so every release heading keeps the form `## <version> - <date>` (a hotfix is `##
 and every change is one `- ` bullet under a `### ` group. Releases older than 0.2.0 are on the
 [releases page](https://github.com/Wockstajit/SourceMVM/releases).
 
+## 0.4.4 - 2026-12-02
+
+### Rendering
+
+- Fixed ReShade effects not showing up in renders when `ReShade.ini` already had a custom
+  `AddonPath` (or `.`). ReShade reads `AddonPath` as a single folder rather than a comma-separated
+  list, so appending `.\` stopped `mvm_reshade_state.addon64` from loading. The launcher now forces
+  `AddonPath=.\` on launch and reinstall and clears stray ReShade proxy DLLs. Hopefully this fixes
+  your issue. Sorry bro (@0002000B000A000).
+
 ## 0.4.3 - 2026-12-01
 
 ### CS2 update

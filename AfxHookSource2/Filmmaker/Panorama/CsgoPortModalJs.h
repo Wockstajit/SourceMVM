@@ -97,7 +97,7 @@ R"FMJS(
       badge.style.verticalAlign = 'center';
       badge.style.marginRight = '8px';
 
-      csgoPortHeaderTitle = mvmLabel(hdr, '', { text: 'CS:GO DEMO' });
+      csgoPortHeaderTitle = mvmLabel(hdr, '', { text: T('CS:GO DEMO') });
       csgoPortHeaderTitle.style.fontSize = '14px';
       csgoPortHeaderTitle.style.fontWeight = 'bold';
       csgoPortHeaderTitle.style.color = '#ffffffff';
@@ -143,7 +143,7 @@ R"FMJS(
       leftCol.style.flowChildren = 'down';
       leftCol.style.marginRight = '10px';
 
-      var mapHdr = mvmLabel(leftCol, '', { text: 'TARGET MAP' });
+      var mapHdr = mvmLabel(leftCol, '', { text: T('TARGET MAP') });
       mapHdr.style.fontSize = '11px';
       mapHdr.style.fontWeight = 'bold';
       mapHdr.style.letterSpacing = '0.8px';
@@ -171,7 +171,7 @@ R"FMJS(
       alignHdrRow.style.flowChildren = 'right';
       alignHdrRow.style.marginBottom = '5px';
 
-      var alignHdr = mvmLabel(alignHdrRow, '', { text: 'MAP ALIGNMENT' });
+      var alignHdr = mvmLabel(alignHdrRow, '', { text: T('MAP ALIGNMENT') });
       alignHdr.style.fontSize = '11px';
       alignHdr.style.fontWeight = 'bold';
       alignHdr.style.letterSpacing = '0.8px';
@@ -196,13 +196,13 @@ R"FMJS(
       csgoPortPreviewImg.style.height = '100%';
       csgoPortPreviewImg.visible = false;
 
-      csgoPortPreviewMsg = mvmLabel(previewBox, '', { text: 'Loading alignment preview...' });
+      csgoPortPreviewMsg = mvmLabel(previewBox, '', { text: T('Loading alignment preview…') });
       csgoPortPreviewMsg.style.fontSize = '11px';
       csgoPortPreviewMsg.style.color = '#8e99a6ff';
       csgoPortPreviewMsg.style.horizontalAlign = 'center';
       csgoPortPreviewMsg.style.verticalAlign = 'center';
 
-      csgoPortOffsetLabel = mvmLabel(rightCol, '', { text: 'Offset: 0, 0, 0  Yaw: 0' });
+      csgoPortOffsetLabel = mvmLabel(rightCol, '', { text: '' });
       csgoPortOffsetLabel.style.fontSize = '11px';
       csgoPortOffsetLabel.style.color = '#aab3beff';
       csgoPortOffsetLabel.style.marginBottom = '6px';
@@ -211,9 +211,9 @@ R"FMJS(
       alignBtns.style.width = '100%';
       alignBtns.style.flowChildren = 'right';
 
-      csgoPortAlignBtn = csgoPortMakeBtn(alignBtns, 'AUTO ALIGN', false, function () { csgoPortCmd('align'); });
+      csgoPortAlignBtn = csgoPortMakeBtn(alignBtns, T('AUTO ALIGN'), false, function () { csgoPortCmd('align'); });
       csgoPortAlignBtn.style.marginRight = '6px';
-      csgoPortResetBtn = csgoPortMakeBtn(alignBtns, 'RESET', false, function () { csgoPortCmd('reset'); });
+      csgoPortResetBtn = csgoPortMakeBtn(alignBtns, T('RESET'), false, function () { csgoPortCmd('reset'); });
 
       // Footer: status + Cancel + Port & Play
       var ftr = $.CreatePanel('Panel', card, '', {});
@@ -224,16 +224,16 @@ R"FMJS(
       ftr.style.padding = '0px 12px';
       ftr.style.flowChildren = 'right';
 
-      csgoPortStatusLabel = mvmLabel(ftr, '', { text: 'Ready' });
+      csgoPortStatusLabel = mvmLabel(ftr, '', { text: T('Ready') });
       csgoPortStatusLabel.style.fontSize = '11px';
       csgoPortStatusLabel.style.color = '#aab3beff';
       csgoPortStatusLabel.style.verticalAlign = 'center';
       csgoPortStatusLabel.style.width = 'fill-parent-flow(1.0)';
       csgoPortStatusLabel.style.textOverflow = 'ellipsis';
 
-      var cancelBtn = csgoPortMakeBtn(ftr, 'CANCEL', false, function () { csgoPortCmd('close'); });
+      var cancelBtn = csgoPortMakeBtn(ftr, T('CANCEL'), false, function () { csgoPortCmd('close'); });
       cancelBtn.style.marginRight = '6px';
-      csgoPortLaunchBtn = csgoPortMakeBtn(ftr, 'PORT & PLAY', true, function () { csgoPortCmd('launch'); });
+      csgoPortLaunchBtn = csgoPortMakeBtn(ftr, T('PORT & PLAY'), true, function () { csgoPortCmd('launch'); });
       csgoPortLaunchLbl = csgoPortLaunchBtn.__lbl;
 
       csgoPortBackdrop = bd;
@@ -250,12 +250,12 @@ R"FMJS(
 
       csgoPortMapList.RemoveAndDeleteChildren();
       if (!st.mapsScanned) {
-        var ld = mvmLabel(csgoPortMapList, '', { text: 'Scanning installed maps...' });
+        var ld = mvmLabel(csgoPortMapList, '', { text: T('Scanning installed maps…') });
         ld.style.fontSize = '11px'; ld.style.color = '#8e99a6ff'; ld.style.margin = '6px';
         return;
       }
       if (!maps.length) {
-        var em = mvmLabel(csgoPortMapList, '', { text: 'No CS2 maps found.' });
+        var em = mvmLabel(csgoPortMapList, '', { text: T('No CS2 maps found.') });
         em.style.fontSize = '11px'; em.style.color = '#e45b5bff'; em.style.margin = '6px';
         return;
       }
@@ -280,7 +280,7 @@ R"FMJS(
           nameLbl.style.textOverflow = 'ellipsis';
           nameLbl.hittest = false;
 
-          var tagText = m.recommended && m.workshop ? 'PORT' : (m.workshop ? 'WS' : 'CS2');
+          var tagText = m.recommended && m.workshop ? T('PORT') : (m.workshop ? 'WS' : 'CS2');
           var tag = mvmLabel(row, '', { text: tagText });
           tag.style.fontSize = '10px';
           tag.style.fontWeight = 'bold';
@@ -308,13 +308,12 @@ R"FMJS(
       var st = csgoPortState;
       csgoPortBackdrop.visible = true;
 
-      csgoPortHeaderTitle.text = 'CS:GO DEMO  ·  ' + (st.csgoMap || 'unknown');
+      var csgoMap = st.csgoMap || T('this map');
+      csgoPortHeaderTitle.text = st.csgoMap ? T('CS:GO DEMO') + '  ·  ' + st.csgoMap : T('CS:GO DEMO');
       if (st.hasMatchingPort) {
-        csgoPortNotice.text = 'This is a CS:GO demo. A matching Workshop port of ' + (st.csgoMap || 'this map') +
-          ' was found and selected — or pick any CS2 map below with Auto Align.';
+        csgoPortNotice.text = T('This is a CS:GO demo. A Workshop port of {0} was found and picked. You can also pick a CS2 map below and use Auto Align.', csgoMap);
       } else {
-        csgoPortNotice.text = 'This is a CS:GO demo. Recommend subscribing to a Workshop port of ' + (st.csgoMap || 'this map') +
-          ' for best geometry, or pick a CS2 map below and use Auto Align.';
+        csgoPortNotice.text = T('This is a CS:GO demo. A Workshop port of {0} gives the best match. Or pick a CS2 map below and use Auto Align.', csgoMap);
       }
 
       csgoPortRenderMaps(st);
@@ -327,18 +326,18 @@ R"FMJS(
       } else if (!st.previewUrl) {
         csgoPortPreviewImg.visible = false;
         csgoPortPreviewMsg.visible = true;
-        csgoPortPreviewMsg.text = st.loadingMap ? 'Loading map floor...' : (st.probing ? 'Scanning CS:GO paths...' : 'No preview');
+        csgoPortPreviewMsg.text = st.loadingMap ? T('Loading the map floor…') : (st.probing ? T('Reading the CS:GO demo paths…') : T('No preview'));
       }
 
       if (st.fitPercent >= 0) {
-        csgoPortFitLabel.text = st.fitPercent + '% ON FLOOR';
+        csgoPortFitLabel.text = T('{0}% ON FLOOR', st.fitPercent);
         csgoPortFitLabel.style.color = st.fitPercent >= 75 ? '#65d995ff' : (st.fitPercent >= 40 ? '#f0b323ff' : '#e45b5bff');
       } else {
-        csgoPortFitLabel.text = st.aligning ? 'ALIGNING...' : '';
+        csgoPortFitLabel.text = st.aligning ? T('ALIGNING…') : '';
       }
 
       var r1 = function (n) { return Math.round((n || 0) * 10) / 10; };
-      csgoPortOffsetLabel.text = 'Offset: ' + r1(st.ox) + ', ' + r1(st.oy) + ', ' + r1(st.oz) + '   Yaw: ' + r1(st.oyaw) + ' deg';
+      csgoPortOffsetLabel.text = T('Offset {0}, {1}, {2}  ·  Yaw {3}°', r1(st.ox), r1(st.oy), r1(st.oz), r1(st.oyaw));
 
       var busy = !!(st.converting || st.aligning);
       csgoPortAlignBtn.enabled = !busy && !st.probing && !st.loadingMap;
@@ -346,9 +345,9 @@ R"FMJS(
       csgoPortResetBtn.enabled = !busy;
       csgoPortLaunchBtn.enabled = !st.converting && st.selectedIndex >= 0;
       csgoPortLaunchBtn.style.opacity = csgoPortLaunchBtn.enabled ? '1' : '0.45';
-      csgoPortLaunchLbl.text = st.converting ? 'CONVERTING...' : 'PORT & PLAY';
+      csgoPortLaunchLbl.text = st.converting ? T('CONVERTING…') : T('PORT & PLAY');
 
-      csgoPortStatusLabel.text = st.error ? ('Error: ' + st.error) : (st.status || 'Ready');
+      csgoPortStatusLabel.text = st.error ? T('Error: {0}', st.error) : (st.status || T('Ready'));
       csgoPortStatusLabel.style.color = st.error ? '#e45b5bff' : '#aab3beff';
     }
 )FMJS"

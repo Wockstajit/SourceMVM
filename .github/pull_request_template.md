@@ -7,6 +7,7 @@ Closes #123 (or N/A)
 ## Scope and affected areas
 - [ ] CS2
 - [ ] Deadlock
+- [ ] CS:S / Source 1
 - [ ] Launcher
 - [ ] Website
 - [ ] Build or automation

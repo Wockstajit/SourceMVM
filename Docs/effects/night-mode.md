@@ -4,7 +4,7 @@ Exposure control over a demo, plus a preset row that makes exposure read as a ti
 Exposure alone only makes the same map darker.
 
 - Module: `AfxHookSource2/Filmmaker/World/NightMode.{cpp,h}`
-- UI: CONFIG → EFFECTS → Lighting (`Panorama/ConfigHudLightingTabJs.h`)
+- UI: CONFIG → LOOK → **SUN & EXPOSURE** (`Panorama/ConfigHudLightingTabJs.h`)
 - Command: `mirv_filmmaker world exposure …`
 - Status: SHIPPED, verified in-demo
 

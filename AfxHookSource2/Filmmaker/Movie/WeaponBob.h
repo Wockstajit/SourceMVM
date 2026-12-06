@@ -129,7 +129,8 @@ private:
 	double m_airborne = 0.0;    // ARC9 ViewModelNotOnGround, smoothed 0..1
 	double m_airTime = 0.0;     // seconds continuously off the ground (pawn state only)
 	double m_crouch = 0.0;      // smoothed 0..1
-	double m_sideMove = 0.0;    // ARC9 smoothsidemove
+	double m_sideMove = 0.0;    // strafe tilt spring position
+	double m_sideVel = 0.0;     // strafe tilt spring velocity
 	double m_jumpMove = 0.0;    // ARC9 smoothjumpmove
 	WeaponBobSwayState m_swayState;
 

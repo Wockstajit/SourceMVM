@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Only the latest release on the current `0.1.x` line receives security fixes. Older builds do not.
+Only the latest release receives security fixes. Older builds do not.
 Update the launcher through the in-app updater, or download the newest installer from the
 [project website](https://wockstajit.github.io/SourceMVM/).
 
@@ -26,7 +26,7 @@ We will reply as soon as we can, and we will keep you informed while we fix the 
 In scope:
 
 - the Electron launcher, the injection host, and the installer;
-- the injected CS2 and Deadlock DLLs;
+- the injected CS2, Deadlock, and Counter-Strike: Source DLLs;
 - the in-app updater and the public release downloads;
 - the project website.
 

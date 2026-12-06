@@ -17,10 +17,10 @@ inline std::atomic<bool> ShadowDrawRunMerging{true};
 inline std::atomic<bool> ShadowTileRefresh{true};
 // Diagnostic (mirv_relight movingactors): a cached lamp face earns its every-frame refresh from a
 // caster that moved since the last frame, or from any captured caster, parked props included.
-inline std::atomic<bool> ShadowMovingActors{true};
+inline std::atomic<bool> ShadowMovingActors{false};
 // Diagnostic (mirv_relight litbounds): the light lists bound each static-tier lamp by the box its
 // cached shadow depth lets it reach (Relight/RelightLitBoundsMath.h), or by its range sphere alone.
-inline std::atomic<bool> ShadowLitBounds{true};
+inline std::atomic<bool> ShadowLitBounds{false};
 // The lit bounds of static-tier lamp `slot` (the order of PrepareMapLightShadows' staticPositions),
 // for receivers compared with `shadowBias`. False until the tier is complete and its depth summary
 // has been read back, and whenever the tier's set of lights changes.

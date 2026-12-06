@@ -17,8 +17,7 @@ Choose the FPS and start the render. The dial does not need to be set for a take
 
 Shared clamp: [`RenderCaptureMath.h`](../../AfxHookSource2/Filmmaker/Render/RenderCaptureMath.h).  
 CS2 driver: [`RenderSessionDriver.cpp`](../../AfxHookSource2/Filmmaker/Render/RenderSessionDriver.cpp).  
-Deadlock: [`DeadlockRender.cpp`](../../AfxHookSource2/Filmmaker/Deadlock/DeadlockRender.cpp).  
-Tests: [`render-capture-math-tests.cpp`](../../Automation/tests/render-capture-math-tests.cpp).
+Deadlock: [`DeadlockRender.cpp`](../../AfxHookSource2/Filmmaker/Deadlock/DeadlockRender.cpp).
 
 ## Render speed
 

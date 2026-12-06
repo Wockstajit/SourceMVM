@@ -95,15 +95,14 @@ Since the volume cannot be recoloured, `SmokeFx_Reapply()` restarts it instead. 
 colour, then rewinds `m_nSmokeEffectTickBegin` to the current demo tick. The client treats the
 volume as newly spawned and rebuilds it with the colour already set.
 
-It deliberately does not clear `m_bDidSmokeEffect`. The reference thread reports a crash from
-writing that field (607639, post 12) and reports the tick field as safe, so the tick field is
-the lever used.
+It deliberately does not clear `m_bDidSmokeEffect` (writing that field crashes; rewinding
+`m_nSmokeEffectTickBegin` is safe).
 
-The cost: the smoke restarts its lifetime, so it lingers longer than it otherwise would. For a
-filmmaking tool, that is a fair trade, and the UI tooltip says so.
+The cost: the smoke restarts its lifetime, so it lingers longer than it otherwise would.
 
-Surfaced as "Apply to smoke already on screen" in the Atmosphere tab and
-`mirv_filmmaker world smoke reapply` on the console.
+`SmokeFx.cpp` automatically calls `SmokeFx_Reapply()` whenever a T or CT smoke colour changes on
+**CONFIG → EFFECTS → SMOKE & TINT** (there is no separate manual reapply button in the UI). On the
+console, `mirv_filmmaker world smoke reapply` triggers the same path explicitly.
 
 ## 3. Verification
 
