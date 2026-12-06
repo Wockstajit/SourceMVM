@@ -90,9 +90,11 @@ This installs the launcher npm dependencies, builds the React renderer, and buil
 .NET injection host. It does **not** configure CMake or build `AfxHookSource2`, shaders, Rust, or
 any other CS2 target.
 
-To create a Windows installer and unpacked app:
+To create an unpacked app (`-Dir`), a Windows installer + unpacked app (`-Package`), or a
+complete release bundle (`-Complete`):
 
 ```batch
+SourceMovieMakerLauncher\build-app.bat -Dir
 SourceMovieMakerLauncher\build-app.bat -Package
 ```
 
@@ -115,7 +117,7 @@ build.bat
 1. asks whether to rebuild particle assets;
 2. closes running `cs2.exe` and `hlae.exe` so staged files are not locked;
 3. runs the Source 2-only CMake coordinator (`CMake/Source2Build.cmake`) into `build/source2-release`;
-4. builds and stages `FilmmakerDemoInfo.exe`, `FilmmakerDemoRepair.exe` and `FilmmakerDemoKeyframes.exe`;
+4. builds and stages `FilmmakerDemoInfo.exe`, `FilmmakerDemoRepair.exe`, `FilmmakerDemoKeyframes.exe`, and `FilmmakerDemoCsgoPort.exe`;
 5. stages the local FX pack (`FX/compiled/source_mvm_fx`, not in the repository: see
    [FX/README.md](FX/README.md); without it CS2 shows its stock particles), the render materials
    and the SOURCE:MVM startup video;

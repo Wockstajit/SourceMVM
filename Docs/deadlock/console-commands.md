@@ -140,7 +140,7 @@ Lock-on keeps the camera's placed position fixed and only turns to aim. `place` 
 mirv_filmmaker overlay [on|off]
 ```
 
-In-world hero boxes over every hero pawn. The follow camera's current target is gold. Off by default. See [cameras.md](cameras.md#in-world-hero-boxes-mirv_filmmaker-overlay-off-by-default) for the full contract: when it draws, what it does not draw yet, and how it was verified. A bare `overlay` reports its ready and enabled state and draw counters without changing anything.
+In-world camera path trajectory, camera marker gizmos, keyframe index digits, and the selected follow-target hero box (cyan). **On by default.** See [cameras.md](cameras.md#in-world-overlay-mirv_filmmaker-overlay-on-by-default) for the full contract. A bare `overlay` reports its ready and enabled state and draw counters without changing anything.
 
 ## Director HUD and F8 blackout
 
@@ -174,7 +174,7 @@ The `citadel_camera_override_x_offset`, `citadel_camera_override_y_offset`, `cit
 
 ## Registration and verification
 
-Both games expose `VEngineCvar007`, but Deadlock's registrar is at slot 44, not CS2's 42. It also needs a creation descriptor and MSVC's hidden return buffer. See the [interface contract](signatures.md#native-console-registration).
+Both games expose `VEngineCvar007` with `RegisterConCommand` at slot 42 (`DeadlockIcvarSlots.h`). Deadlock also needs a creation descriptor and MSVC's hidden return buffer. See the [interface contract](signatures.md#native-console-registration).
 
 Start `mvm_debug` before reproducing. `-mvmDebug` starts it during client initialization, before registration. `mirv_filmmaker cvarprobe` reads the engine table. Netcon alone does not test registration, because it can dispatch DLL commands directly. To exercise the native engine callback from netcon, start a single-semicolon batch with an engine command:
 

@@ -12,7 +12,7 @@ CS2's launch intro is Panorama, not engine: `panorama/scripts/intromovie.vts` ru
 The CS2 install is never modified. The encoded override goes here:
 
 ```
-build/staging-release/fx/source_mvm_fx/ui_override/panorama/videos/intro.webm
+build/source2-release/fx/source_mvm_fx/ui_override/panorama/videos/intro.webm
 ```
 
 `AfxHookSource2` (`main.cpp`) registers that `ui_override` subtree with `PATH_ADD_TO_HEAD`.
@@ -30,9 +30,9 @@ We confirmed it appears in the `cs2.exe` command line, and build 2000879 ignores
 
 ## It is applied automatically
 
-`build.bat` step [8/8] runs `Automation/tools/set-startup-video.ps1 -Install` on every
-build. The step is idempotent. It re-encodes only when this master is newer than the installed
-override, so a normal build costs nothing, while a fresh clone or a wiped `build/` tree
+`build-source2.bat` (invoked by `build.bat`) runs `Automation/tools/set-startup-video.ps1 -Install`
+on every build. The step is idempotent. It re-encodes only when this master is newer than the
+installed override, so a normal build costs nothing, while a fresh clone or a wiped `build/` tree
 re-encodes once.
 
 ## Changing it
@@ -64,7 +64,8 @@ second variant gains nothing.
 Our resolution deliberately differs from Valve's 4K master: ours is 1080p. Force-upscaling
 would spend bitrate on pixels a scaler invented, and they would look no better.
 
-`build.bat`'s staging `robocopy /MIR` excludes `ui_override\` so the startup-video
+`build-source2.bat`'s staging `robocopy /MIR` excludes `ui_override\` so the startup-video
 override survives a particle-pack restage. Several features share this mount, and
-each owns only its own subtree. That exclusion only works with absolute paths (`build.bat` builds them from
-`%~dp0`). A relative path silently fails to match, and `/MIR` deletes the tree. We verified this.
+each owns only its own subtree. That exclusion only works with absolute paths (`build-source2.bat`
+builds them from `%~dp0`). A relative path silently fails to match, and `/MIR` deletes the tree. We
+verified this.

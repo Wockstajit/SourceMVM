@@ -46,8 +46,8 @@ RecoilTuning ReadTuningFields(const JsonValue& value) {
 	t.punch = number("punch", 100, 0, 150);
 	t.rotation = number("rotation", 100, 0, 150);
 	t.cameraRot = number("cameraRot", 20, 0, 100);
-	t.cameraPos = number("cameraPos", 8, 0, 100);
-	t.cameraRoll = number("cameraRoll", 20, 0, 100);
+	t.cameraPos = number("cameraPos", 4, 0, 100);
+	t.cameraRoll = number("cameraRoll", 12, 0, 100);
 	t.snap = number("snap", 100, 25, 400);
 	t.recovery = number("recovery", 100, 25, 400);
 	t.pivot = number("pivot", 10, 0, 30);
@@ -398,6 +398,7 @@ ShakePose WeaponRecoil::Advance(const ShakeInput& in) {
 	// Each shot is scaled by ITS OWN weapon's tuning, resolved here rather than at fire time so
 	// the override vector is only ever touched on this thread. A spray that spans a weapon
 	// switch therefore kicks correctly on both guns.
+	const bool isGrounded = (m_style == RecoilStyle::Grounded);
 	int fired = 0;
 	unsigned readIndex = m_pendingRead.load(std::memory_order_relaxed);
 	const unsigned writeIndex = m_pendingWrite.load(std::memory_order_acquire);
@@ -416,16 +417,14 @@ ShakePose WeaponRecoil::Advance(const ShakeInput& in) {
 		const double classMult = RecoilWeaponMultiplier(shotWeapon);
 		if (Rand01() < profile.flipChance) m_sideSign = -m_sideSign;
 		// Magnitude jitter on the SIGNED channels only. The main channels (back, up, pitch) stay
-		// exact so the core punch is repeatable shot to shot; MW2019 also runs a much tighter
-		// jitter than MW2022, which is part of why a burst reads as one motion.
+		// exact so the core punch is repeatable shot to shot.
 		const double jLo = 1.0 - profile.jitter, jSpan = 2.0 * profile.jitter;
 		const double jSide = jLo + jSpan * Rand01();
 		const double jYaw = jLo + jSpan * Rand01();
 		const double jRoll = jLo + jSpan * Rand01();
-		// Roll sign: MW2019 takes an independent coin flip every shot (ARC9's
-		// `VisualRecoilRoll * SharedRandom(-1, 1)`), so a burst reads as the gun torquing in the
-		// hands. MW2022 instead cants roll AWAY from the side shift deterministically -- the gun
-		// leans off the side it was pushed toward.
+		// Roll sign: legacy styles take an independent coin flip every shot. Grounded style
+		// couples roll to the yaw lean so a burst torques coherently instead of snapping
+		// opposite directions on every shot.
 		const double rollSign = profile.rollRandomSign
 			? (Rand01() < 0.5 ? -1.0 : 1.0)
 			: -m_sideSign;
@@ -434,15 +433,62 @@ ShakePose WeaponRecoil::Advance(const ShakeInput& in) {
 			rotation, rotation * m_sideSign * jYaw,
 			rotation * rollSign * jRoll,
 		};
-		for (int c = 0; c < 6; ++c) {
-			Spring& s = m_spring[c];
-			const double capScaled = profile.channel[c].cap * (amount > 1.0 ? amount : 1.0);
-			// Diminishing returns toward the cap; never below 15% so a long spray still ticks.
-			double room = 1.0 - std::fabs(s.offset) / capScaled;
-			if (room < 0.15) room = 0.15;
-			const double k = amount * classMult * chanScale[c] * room;
-			s.offset += profile.channel[c].instant * k;
-			s.vel += profile.channel[c].kick * k;
+
+		if (isGrounded) {
+			// Repeated-fire burst tightening: first shot gets full punch, consecutive rapid shots
+			// tighten in magnitude (1.0 -> 0.68) and stretch slightly in duration (0.82 -> 1.00).
+			const double heatMag = m_shotHeat.MagnitudeScale();
+			const double heatDur = m_shotHeat.DurationScale();
+			m_shotHeat.OnShot();
+
+			const double snapEff = (std::max)(0.25, tuning.snap / 100.0);
+			const double pullbackDur = (0.65 / std::sqrt(snapEff)) * heatDur;
+			const double backAmp = profile.channel[0].instant * amount * classMult * punch * heatMag;
+			const double upAmp = profile.channel[1].instant * amount * classMult * punch * heatMag;
+			m_pullbackBack.OnShot(backAmp, pullbackDur, 0.02);
+			m_pullbackUp.OnShot(upAmp, pullbackDur, 0.02);
+
+			// Pure velocity impulses on side/pitch/yaw/roll (zero frame-0 teleport) with soft
+			// bounded accumulation so sustained auto fire settles into a rhythmic bounce.
+			for (int c = 2; c < 6; ++c) {
+				Spring& s = m_spring[c];
+				const double sliderScale = amount * classMult * (c < 3 ? punch : rotation);
+				const double capScaled = profile.channel[c].cap * (sliderScale > 1.0 ? sliderScale : 1.0);
+				double room = 1.0 - std::fabs(s.offset) / capScaled;
+				if (room < 0.25) room = 0.25;
+				const double k = amount * classMult * chanScale[c] * heatMag * room;
+				s.vel += profile.channel[c].kick * k;
+
+				// Decoupled camera spring: softer/slower (~95 ms peak) than the weapon (~64 ms),
+				// receiving a proportional velocity impulse with zero frame-0 snap.
+				Spring& cs = m_camSpring[c];
+				double camRoom = 1.0 - std::fabs(cs.offset) / capScaled;
+				if (camRoom < 0.25) camRoom = 0.25;
+				const double ck = amount * classMult * chanScale[c] * heatMag * camRoom;
+				cs.vel += profile.channel[c].kick * 0.68 * ck;
+			}
+			// Camera positional kick (subtle, velocity-driven on its own softer spring).
+			m_camSpring[0].vel += (backAmp * 18.0);
+			m_camSpring[1].vel += (upAmp * 18.0);
+		} else {
+			for (int c = 0; c < 6; ++c) {
+				Spring& s = m_spring[c];
+				const double sliderScale = amount * classMult * (c < 3 ? punch : rotation);
+				const double capScaled = profile.channel[c].cap * (sliderScale > 1.0 ? sliderScale : 1.0);
+				// Diminishing returns toward the cap; never below 15% so a long spray still ticks.
+				double room = 1.0 - std::fabs(s.offset) / capScaled;
+				if (room < 0.15) room = 0.15;
+				const double k = amount * classMult * chanScale[c] * room;
+				// Prevent single-frame roll reversals when a mid-spray coin flip opposes current roll:
+				// convert the instant step into velocity so the barrel whips through smoothly instead
+				// of teleporting 5-7 deg across zero in one frame.
+				if (c == 5 && profile.rollRandomSign && s.offset * k < 0.0) {
+					s.vel += profile.channel[c].instant * k * 28.0 + profile.channel[c].kick * k;
+				} else {
+					s.offset += profile.channel[c].instant * k;
+					s.vel += profile.channel[c].kick * k;
+				}
+			}
 		}
 	}
 	// Consumer side of the ring: release the slots only once they are fully consumed.
@@ -458,31 +504,75 @@ ShakePose WeaponRecoil::Advance(const ShakeInput& in) {
 		m_testClock = false; // demo clock is live again; it owns the springs from here
 	} else if (m_testClock) {
 		stepDt = in.wallDt;
-		bool settled = true;
+		bool settled = !m_pullbackBack.active && !m_pullbackUp.active;
 		for (const Spring& s : m_spring)
 			if (std::fabs(s.offset) > kSettleOffset || std::fabs(s.vel) > kSettleVel) {
 				settled = false;
 				break;
 			}
+		if (settled) {
+			for (const Spring& cs : m_camSpring)
+				if (std::fabs(cs.offset) > kSettleOffset || std::fabs(cs.vel) > kSettleVel) {
+					settled = false;
+					break;
+				}
+		}
 		if (settled && PendingCount() <= 0) {
 			m_testClock = false;
 			stepDt = 0.0;
 		}
 	}
 
-	// Fixed-substep semi-implicit Euler over ARC9's return force:
-	//   accel = -x*|x|*kQuad - sign(x)*kMag - v*damp - v*|v|*kDrag
 	if (stepDt > 0.0) {
 		const RecoilStyleProfile& profile = RecoilStyleProfileFor(m_style);
 		const double snap = m_active.snap / 100.0;
 		const double recovery = m_active.recovery / 100.0;
-		double remaining = stepDt;
-		while (remaining > 0.0) {
-			const double h = remaining > kSubStep ? kSubStep : remaining;
-			remaining -= h;
-			for (int c = 0; c < 6; ++c) {
-				Spring& s = m_spring[c];
-				RecoilSpringStep(s.offset, s.vel, profile.channel[c], snap, recovery, h);
+		if (isGrounded) {
+			m_shotHeat.Advance(stepDt);
+			m_pullbackBack.Advance(stepDt);
+			m_pullbackUp.Advance(stepDt);
+			m_spring[0].offset = m_pullbackBack.current;
+			m_spring[0].vel = 0.0;
+			m_spring[1].offset = m_pullbackUp.current;
+			m_spring[1].vel = 0.0;
+
+			// Linear implicit damped harmonic spring (5 ms or smaller substeps). Camera springs
+			// run at a softer natural frequency (~95 ms peak).
+			double remaining = stepDt;
+			while (remaining > 0.0) {
+				const double h = remaining > 0.005 ? 0.005 : remaining;
+				remaining -= h;
+				for (int c = 2; c < 6; ++c) {
+					RecoilImplicitSpringStep(m_spring[c].offset, m_spring[c].vel,
+						profile.channel[c].kQuad, profile.channel[c].damp, snap, recovery, h);
+				}
+				for (int c = 0; c < 6; ++c) {
+					RecoilImplicitSpringStep(m_camSpring[c].offset, m_camSpring[c].vel,
+						145.0, 17.0, snap, recovery, h);
+				}
+			}
+		} else {
+			// Fixed-substep vector-magnitude quadratic spring (pos 0..2, rot 3..5) so axes
+			// peak and settle in lockstep, plus a critically-damped camera follower (~35 ms
+			// attack) so frame-0 weapon teleports never jolt the screen.
+			double remaining = stepDt;
+			while (remaining > 0.0) {
+				const double h = remaining > kSubStep ? kSubStep : remaining;
+				remaining -= h;
+				double posOff[3] = { m_spring[0].offset, m_spring[1].offset, m_spring[2].offset };
+				double posVel[3] = { m_spring[0].vel,    m_spring[1].vel,    m_spring[2].vel };
+				RecoilSpringStepVec3(posOff, posVel, &profile.channel[0], snap, recovery, h);
+				for (int i = 0; i < 3; ++i) { m_spring[i].offset = posOff[i]; m_spring[i].vel = posVel[i]; }
+
+				double rotOff[3] = { m_spring[3].offset, m_spring[4].offset, m_spring[5].offset };
+				double rotVel[3] = { m_spring[3].vel,    m_spring[4].vel,    m_spring[5].vel };
+				RecoilSpringStepVec3(rotOff, rotVel, &profile.channel[3], snap, recovery, h);
+				for (int i = 0; i < 3; ++i) { m_spring[3 + i].offset = rotOff[i]; m_spring[3 + i].vel = rotVel[i]; }
+
+				for (int c = 0; c < 6; ++c) {
+					RecoilImplicitFollowStep(m_camSpring[c].offset, m_camSpring[c].vel,
+						m_spring[c].offset, 450.0, 42.0, h);
+				}
 			}
 		}
 	}
@@ -494,12 +584,13 @@ ShakePose WeaponRecoil::Advance(const ShakeInput& in) {
 	const double rotShare = m_active.cameraRot / 100.0;
 	const double posShare = m_active.cameraPos / 100.0;
 	const double rollShare = m_active.cameraRoll / 100.0;
-	out.fwd = -m_spring[0].offset * posShare;
-	out.up = m_spring[1].offset * posShare;
-	out.right = m_spring[2].offset * posShare;
-	out.pitch = -m_spring[3].offset * rotShare; // muzzle up = engine pitch negative
-	out.yaw = -m_spring[4].offset * rotShare;   // kick right = engine yaw negative
-	out.roll = m_spring[5].offset * rollShare;
+	const Spring* camSrc = m_camSpring;
+	out.fwd = -camSrc[0].offset * posShare;
+	out.up = camSrc[1].offset * posShare;
+	out.right = camSrc[2].offset * posShare;
+	out.pitch = -camSrc[3].offset * rotShare; // muzzle up = engine pitch negative
+	out.yaw = -camSrc[4].offset * rotShare;   // kick right = engine yaw negative
+	out.roll = camSrc[5].offset * rollShare;
 
 	if (MvmDebugLog_Active()) {
 		static unsigned s_throttle = 0;
@@ -598,7 +689,7 @@ void WeaponRecoil::WeaponPose(double& fwd, double& right, double& up,
 void WeaponRecoil::ResetSettings() {
 	// Mirrors the member initialisers in WeaponRecoil.h -- keep the two in step.
 	m_enabled = false;
-	m_style = RecoilStyle::Mw2019;
+	m_style = RecoilStyle::Grounded;
 	m_all = RecoilTuning();
 	// Reset clears the per-weapon work too. Leaving overrides behind would mean "reset to
 	// defaults" produced a module that still behaves differently on eight weapons.
@@ -620,7 +711,7 @@ bool WeaponRecoil::SettingsAreDefault() const {
 	// Both are controls on this card, so both decide whether its Reset may dim.
 	if (!WeaponPivotRecoilRef().IsDefault()) return false;
 	if (RecoilPivotMarkerRef().Enabled(WeaponPivotOwner::Recoil)) return false;
-	return !m_enabled && m_style == RecoilStyle::Mw2019
+	return !m_enabled && m_style == RecoilStyle::Grounded
 		&& m_overrides.empty() && m_editScope == RecoilScope::All
 		&& m_editKey.empty() && eq(m_all.amount, defaults.amount)
 		&& eq(m_all.punch, defaults.punch) && eq(m_all.rotation, defaults.rotation)
@@ -632,6 +723,10 @@ bool WeaponRecoil::SettingsAreDefault() const {
 void WeaponRecoil::Reset() {
 	m_pendingRead.store(m_pendingWrite.load(std::memory_order_acquire), std::memory_order_relaxed);
 	for (Spring& s : m_spring) s = Spring{};
+	for (Spring& cs : m_camSpring) cs = Spring{};
+	m_pullbackBack.Reset();
+	m_pullbackUp.Reset();
+	m_shotHeat.Reset();
 	m_sideSign = 1.0;
 	m_testClock = false;
 	m_rngState = 0x9E3779B97F4A7C15ull;
@@ -887,7 +982,7 @@ void WeaponRecoil_RunCommand(int argc, advancedfx::ICommandArgs* args, const cha
 	if (0 == _stricmp(action, "style")) {
 		RecoilStyle style = wr.Style();
 		if (*value && !RecoilStyleParse(value, style)) {
-			advancedfx::Warning("mirv_filmmaker: unknown recoil style \"%s\". Use style1 or style2.\n",
+			advancedfx::Warning("mirv_filmmaker: unknown recoil style \"%s\". Use style3, style1 or style2.\n",
 				value);
 			return;
 		}
@@ -945,8 +1040,8 @@ void WeaponRecoil_RunCommand(int argc, advancedfx::ICommandArgs* args, const cha
 		"    also receives, split into aim rotation, positional punch and barrel roll.\n"
 		"%s weaponrecoil snap [<25-400>] - spring return strength (higher = harder snap back).\n"
 		"%s weaponrecoil recovery [<25-400>] - damping; lower = looser, more overshoot.\n"
-		"%s weaponrecoil style [style1|style2] - reference feel. style1 (default) is springy:\n"
-		"    vertically dominant, heavier, punch-led. style2 is snappier and more chaotic.\n"
+		"%s weaponrecoil style [style3|style1|style2] - reference feel. style3 (default) is grounded:\n"
+		"    cubic pullback, damped linear springs, yaw-coupled roll. style1 is springy, style2 is snappy.\n"
 		"%s weaponrecoil pivot [<0-30>] - rotation pivot distance in units (0 = camera, ~10 = grip).\n"
 		"%s weaponrecoil scope [all|slot|type] [<key>] - point the knobs above at a\n"
 		"    narrower set of weapons (slot: primary|secondary, type: pistol|smg|rifle|shotgun|\n"

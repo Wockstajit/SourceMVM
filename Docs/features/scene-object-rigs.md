@@ -37,7 +37,7 @@ objects themselves, and their authored world pose, stay in the map's Environment
 
 ## Using it
 
-Select a light, mesh or camera in **CONFIG > ENVIRONMENT > Scene Objects > Outliner**. Its card has a
+Select a light, mesh or camera in **CONFIG > LOOK > Scene Objects > Outliner**. Its card has a
 **RIG** section under the light or mesh inspector. **Camera** in the card's **+ Add** menu (beside
 the point, spot and area lights) adds a camera object 160 units ahead of the view, facing the same
 way, with the view's field of view.

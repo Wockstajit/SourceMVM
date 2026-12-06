@@ -13,8 +13,9 @@ immediately. With shadows enabled, overflow sources are omitted, which keeps wal
 Transparent particles are not automatically opaque casters. Check the linked verification notes
 before claiming casting shadows or that every VFX pack has been visually validated.
 
-Open **CONFIG → ENVIRONMENT** during an offline demo or local practice session. The shared Panorama
-implementation and browser mock expose six task-oriented cards:
+Open **CONFIG → LOOK** during an offline demo or local practice session. The shared Panorama
+implementation and browser mock expose the environment cards alongside CS2's own **SUN & EXPOSURE**
+and **SKYBOX & CLOUDS** cards:
 
 | Card | Controls and pages |
 | --- | --- |
@@ -23,7 +24,8 @@ implementation and browser mock expose six task-oriented cards:
 | Lighting | Map light power, ambient light, player fill, fill lights, bounce intensity, 1 to 3 bounce steps per frame, shadows and source sizes; Exposure: the Environment's own auto exposure and its bias |
 | Fog | Two pages. **Fog**: height fog density, start distance, height, variation and color, and Light shafts. **Ground fog**: starting looks, density, coverage, depth; shape; light (color, sun, shade, shadows); motion (push, refill time, swirl, drift speed and direction) and the sim view |
 | Weather | Type (Clear, Rain, Snow, Ash, Sand), intensity, fall speed, wind speed/direction, gusts, foliage wind; Ground drift: drift density, height, wisps, floor drift; Ground: wetness, puddles, snow, snow depth, sand, sand depth, sand texture (Dusty Mix/Cracked Crust/Pebbly Grit/Trampled), harmonize color, sand color, tumbleweeds, CS2 water beads; Lightning: enable, intensity, interval |
-| Scene Objects | **+ Add** in the header (point, spot and area lights, a camera object); Outliner: every placed thing in groups, with show/hide, in-renders and lock; Library: CS2 models and your OBJ meshes; the selected object's light or mesh editor and its RIG under the tree; Map lights: Edit lights and Turn all back on for the map's own lamps |
+| Map | Alternative environment map swap and alignment ([`alternative-environment.md`](alternative-environment.md)) |
+| Scene Objects | **+ Add** in the header (point, spot and area lights, a camera object); Outliner: every placed thing in groups, with show/hide, in-renders and lock; Library: CS2 models and your OBJ meshes; the selected object's light or mesh editor and its RIG under the tree; a placed effect's **Plays** setting (all the time, on a demo event, or at a tick: [`event-fx.md`](event-fx.md)); Map lights: Edit lights and Turn all back on for the map's own lamps |
 | Round heat map | Its own card: where the round's players walked ([`round-heatmap.md`](round-heatmap.md)) |
 
 Scene presets (save/load) are the menu in the **Looks** header. Looks, Sky, Lighting, Fog and
@@ -33,9 +35,8 @@ Bounce steps/frame is an experimental convergence control. 1 keeps the current G
 more indirect-light propagation work and may reduce FPS. The setting changes the number of
 iterations, not the total physical bounce depth. Particle field dimensions, camera following,
 shelter collision and particle detail use their defaults. Low-level renderer commands remain
-available. The engine's original
-visual controls stay on **EFFECTS**. Run offline sessions with `-insecure`. Added fog does not
-replace smoke.
+available. Particle/world FX, Event FX, Smoke & Tint, and World Effects stay on **EFFECTS**. Run
+offline sessions with `-insecure`. Added fog does not replace smoke.
 
 ## Creative controls and unified fog
 

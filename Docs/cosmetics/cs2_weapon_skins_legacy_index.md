@@ -13,7 +13,7 @@ The classification comes from the game itself. In `items_game.txt`, each paint k
 - Legacy: the paint kit still renders on the old CS:GO weapon model. Valve did not remaster it for CS2's new model. (`use_legacy_model = 1`)
 - CS2: the paint kit uses the modern CS2 weapon model. It was either made for CS2 or is a CS:GO skin remastered onto the new model. (no `use_legacy_model`)
 
-The cosmetics renderer in this project reads the same flag to pick the mesh group (`SetMeshGroupMask`). See the `weapon-legacy-vs-cs2-mesh` notes. A skin marked "Legacy" here must render on the legacy mesh, and a "CS2" skin on the modern mesh.
+The cosmetics renderer in this project reads the same flag to pick the mesh group (`SetMeshGroupMask`). See [`cosmetics-legacy-vs-cs2-models.md`](cosmetics-legacy-vs-cs2-models.md). A skin marked "Legacy" here must render on the legacy mesh, and a "CS2" skin on the modern mesh.
 
 > Note: a classification can look surprising. For example, AWP Dragon Lore is Legacy because Valve kept it on the old model. The label follows how the skin renders in-game, which is what matters for filmmaking.
 
@@ -47,7 +47,7 @@ Source2Viewer-CLI.exe -i ".../csgo/pak01_dir.vpk" -f "resource/csgo_english.txt"
 python Automation/tools/build_skins_legacy_index.py \
     <tmp>/scripts/items/items_game.txt \
     <tmp>/resource/csgo_english.txt \
-    docs
+    Docs/cosmetics
 ```
 
 Builder script: [`Automation/tools/build_skins_legacy_index.py`](../../Automation/tools/build_skins_legacy_index.py).

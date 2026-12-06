@@ -3,7 +3,7 @@
 Import any image or HDRI as a CS2 skybox, pick between yours and CS2's own, orient it live, and
 drive the cloud layer.
 
-- UI: CONFIG → EFFECTS → **Weather & Sky** (`Panorama/ConfigHudWeatherSkyTabJs.h`)
+- UI: CONFIG → LOOK → **SKYBOX & CLOUDS** (`Panorama/ConfigHudWeatherSkyTabJs.h`)
 - Library: `World/SkyboxLibrary.cpp`, the pickable list, with apply and delete
 - Import: `World/SkyboxBuilder.cpp` → `FX/tools/build-skybox.ps1`
 - Orientation: `World/SkyOrient.cpp` (state and commands) drives `World/SkyGpuRotation.cpp` (the
@@ -83,7 +83,9 @@ the renderer hook in `World/SkyGpuRotation.cpp` instead of writing entity angles
 2. The hook caches the engine's dynamic upload, clones the 128-byte matrix, composes yaw/pitch/
    mirror, and binds the clone only for the sky draw. The original buffer is restored immediately.
    The matrix is already Z-up: the engine's own value is a pure rotation about its third axis.
-   The yaw composes about that axis, so **Rotate** spins the sky with a level horizon.3. The map sun is a separate `csgo_effects.vfx` instanced draw. SceneSystem marks materials in the
+   The yaw composes about that axis, so **Rotate** spins the sky with a level horizon.
+   Sky and cubemap-fog transforms share one canonical quaternion (any fog-axis correction is internal).
+3. The map sun is a separate `csgo_effects.vfx` instanced draw. SceneSystem marks materials in the
    `sun_disc_glow` and `sun_glow` families before the draw hook runs, so both the bright disc halo
    and the lower-boost halo use the same billboard transform. The high pixel `g_flColorBoost`
    test remains a fallback for material names that are not exposed. Their vertex buffers are

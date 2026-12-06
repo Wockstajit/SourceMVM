@@ -10,7 +10,12 @@ import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-import bpy
+try:
+    import bpy
+except ImportError:
+    # Runs inside Blender (Docs/features/blender-take.md); plain Python, as in CI, skips it.
+    print("skipped: blender-take-tests.py needs Blender's Python")
+    sys.exit(0)
 import numpy as np
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Matrix, Vector

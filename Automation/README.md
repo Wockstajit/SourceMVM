@@ -137,16 +137,28 @@ Agents do not need the dashboard. It holds a long-lived netcon connection, so ke
   `capture-game-burst.ps1` for a one-frame glitch (N consecutive PNGs, and it can fire the console
   command that triggers the glitch from inside the capture loop); `capture-game-motion.ps1` for a
   video. `send-wheel.ps1` / `send-click.ps1` deliver real input to the window.
+- `cinematics/`: Blender take export and cinematic pipeline scripts.
 - `config/`: configs copied into CS2 for automation runs.
+- `data/`: static test and verification reference data.
+- `dlss/`: isolated ReShade + RenoDX DLSS 5 setup scripts ([dlss/README.md](dlss/README.md)).
 - `docs/`: automation hygiene and live UI editing notes.
-- `launch/`: supported CS2, demo, test, and dashboard entry points.
-- `lib/`: shared helpers. `AutomationCommon.ps1` (run folders + metadata) and
-  `Resolve-Cs2Dir.ps1` for PowerShell, `steam_paths.py` for Python.
-- `netcon/`: low-level command helpers.
-- `tests/`: C++ automation tests plus launcher integration tests.
+- `fixtures/`: regression test fixtures, including relighting visual checks.
+- `i18n/`: localization extraction and validation helpers.
+- `launch/`: supported CS2, Deadlock (`launch-deadlock.ps1`, `deadlock.bat`), CS:S
+  (`launch-css.ps1`), demo, test, tools, RenderDoc, and dashboard entry points.
+- `lib/`: shared helpers. `AutomationCommon.ps1` (run folders + metadata),
+  `Resolve-Cs2Dir.ps1` / `Resolve-DeadlockDir.ps1` for PowerShell, `steam_paths.py` for Python.
+- `livejs/`: live Panorama JS extraction and reload helpers.
+- `netcon/`: low-level command helpers (`cs2-netcon.ps1`, `deadlock-netcon.ps1`, `css-netcon.ps1`,
+  `hook-netcon.ps1`, `fm-eval.ps1`, `deadlock-fm-eval.ps1`).
+- `renderdoc/`: RenderDoc capture bridge and helpers ([renderdoc/README.md](renderdoc/README.md)).
+- `setup/`: portable runtime bootstrap scripts ([setup/README.md](setup/README.md)).
+- `symbols/`: PDB/symbol extraction helpers.
+- `tests/`: C++ automation tests, JS static/UI regression checks, and Python FX/Blender tests.
 - `tools/`: reusable generators and maintenance scripts. Run
   [sync-merged-branches.ps1](tools/sync-merged-branches.ps1) after every PR merge. It retires the
   merged local branches and worktrees and fast-forwards local `main`.
+- `ui/`: browser mockup preview launcher (`preview.mjs` for CS2, Deadlock, and CS:S).
 - `verify/`: live and static verification harnesses.
 - `runs/`: ignored, timestamped run artifacts and session files.
 - `output/`: ignored, temporary verifier output.

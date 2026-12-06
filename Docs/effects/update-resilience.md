@@ -94,8 +94,8 @@ writes in the reference research do not.
 
 ### Layer 4: byte patterns
 
-There should be none for these features. Every mechanism here was chosen to avoid patterns.
-A future change that adds one must:
+Avoid byte patterns when a schema field or convar exists. Where a pattern is required (such as
+`LightFx`, `SmokeFx`, `SunFx`, and `ShadowStageProbe`), every pattern must:
 
 - be anchored to a convar or string xref, with the anchor recorded in the feature's doc,
 - be registered in `Automation/verify/verify-cs2-signatures.py`,

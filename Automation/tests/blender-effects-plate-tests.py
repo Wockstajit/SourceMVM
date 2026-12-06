@@ -6,7 +6,12 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-import bpy
+try:
+    import bpy
+except ImportError:
+    # Runs inside Blender (Docs/features/blender-take.md); plain Python, as in CI, skips it.
+    print("skipped: blender-effects-plate-tests.py needs Blender's Python")
+    sys.exit(0)
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
