@@ -991,6 +991,9 @@
       if (b === 'autosnap') { st.autoSnap = boolWord(c, st.autoSnap); return true; }
     }
 
+    // ---- camera tracks: more cameras and the cuts between them ----------------
+    if (a === 'camtracks') return camTracksCommand(st, b, c, t[4]);
+
     // ---- camera timeline / path ------------------------------------------
     if (a === 'camtl') {
       if (b === 'play' || b === 'playtest') { st.playing = true; st.paused = false; return true; }
@@ -1429,10 +1432,97 @@
   }
 
   // The selected-keyframe mirror the inspectors read (st.sel + the flat selX fields).
+  // ---- camera tracks (Movie/CameraTracks.cpp) --------------------------------------------------
+  // The edited camera's keys are st.markers, as in game; the other cameras keep theirs here. The
+  // state the Path inspector reads is st.tracks, the shape CameraTracks_StateJson writes.
+  function camTracksModel(st) {
+    if (!st._camtracks) st._camtracks = { slots: [{ name: 'Cam A', markers: null }], active: 0, cuts: [], follow: true };
+    return st._camtracks;
+  }
+  function camCutsNormalize(cuts) {
+    cuts.sort(function (p, q) { return p.tick - q.tick; });
+    var out = [];
+    cuts.forEach(function (c) {
+      if (out.length && out[out.length - 1].tick === c.tick) out[out.length - 1] = c; else out.push(c);
+    });
+    return out.filter(function (c, i) { return i === 0 || out[i - 1].track !== c.track; });
+  }
+  function syncTracks(st) {
+    var m = camTracksModel(st);
+    var list = m.slots.map(function (s, i) {
+      var mk = i === m.active ? st.markers : (s.markers || []);
+      return { name: s.name, keys: mk.length, first: mk.length ? mk[0].tick : 0, last: mk.length ? mk[mk.length - 1].tick : 0 };
+    });
+    var program = m.follow && m.cuts.length > 0 && m.cuts.every(function (c) { return list[c.track] && list[c.track].keys >= 2; });
+    var first = -1, last = -1;
+    if (program) {
+      var end = m.cuts[m.cuts.length - 1];
+      first = m.cuts[0].tick; last = Math.max(end.tick, list[end.track].last);
+    }
+    st.tracks = { active: m.active, follow: m.follow, program: program, first: first, last: last, list: list,
+      cuts: m.cuts.map(function (c) { return { tick: c.tick, track: c.track }; }) };
+  }
+  function camTrackSwitch(st, i) {
+    var m = camTracksModel(st);
+    if (i < 0 || i >= m.slots.length || i === m.active) return;
+    m.slots[m.active].markers = st.markers;
+    st.markers = m.slots[i].markers || [];
+    m.slots[i].markers = null;
+    m.active = i;
+    st.selected = st.markers.length ? 0 : -1;
+    syncSel(st);
+  }
+  function camTracksCommand(st, b, c, d) {
+    var m = camTracksModel(st);
+    var idx = function (w, dflt) {
+      if (w === undefined || w === '') return dflt;
+      if (/^[A-Za-z]$/.test(w)) return w.toUpperCase().charCodeAt(0) - 65;
+      return Math.round(num(w, dflt));
+    };
+    if (b === 'add') {
+      var used = m.slots.map(function (s) { return s.name; }), n = 0;
+      while (used.indexOf('Cam ' + String.fromCharCode(65 + n)) >= 0) n++;
+      m.slots.push({ name: c ? String(c).substring(0, 32) : 'Cam ' + String.fromCharCode(65 + n), markers: [] });
+      camTrackSwitch(st, m.slots.length - 1);
+    } else if (b === 'edit' || b === 'select') {
+      camTrackSwitch(st, idx(c, -1));
+    } else if (b === 'remove') {
+      var r = idx(c, m.active);
+      if (m.slots.length > 1 && r >= 0 && r < m.slots.length) {
+        if (r === m.active) camTrackSwitch(st, r === 0 ? 1 : r - 1);
+        m.slots.splice(r, 1);
+        if (m.active > r) m.active--;
+        m.cuts = camCutsNormalize(m.cuts.filter(function (k) { return k.track !== r; })
+          .map(function (k) { return { tick: k.tick, track: k.track > r ? k.track - 1 : k.track }; }));
+      }
+    } else if (b === 'rename') {
+      var rn = idx(c, -1);
+      if (m.slots[rn] && d) m.slots[rn].name = String(d).substring(0, 32);
+    } else if (b === 'cut') {
+      var tick = (c !== undefined && c !== '') ? Math.round(num(c, st.tick)) : Math.round(st.tick);
+      var tr = idx(d, m.active);
+      if (tr >= 0 && tr < m.slots.length) { m.cuts.push({ tick: tick, track: tr }); m.cuts = camCutsNormalize(m.cuts); }
+    } else if (b === 'uncut') {
+      var u = Math.round(num(c, -1));
+      if (u >= 0 && u < m.cuts.length) { m.cuts.splice(u, 1); m.cuts = camCutsNormalize(m.cuts); }
+    } else if (b === 'movecut') {
+      var mc = Math.round(num(c, -1));
+      if (mc >= 0 && mc < m.cuts.length) { m.cuts[mc].tick = Math.round(num(d, m.cuts[mc].tick)); m.cuts = camCutsNormalize(m.cuts); }
+    } else if (b === 'clearcuts') {
+      m.cuts = [];
+    } else if (b === 'follow') {
+      m.follow = (c === undefined || c === '') ? !m.follow : boolWord(c, m.follow);
+    }
+    syncTracks(st);
+    return true;
+  }
+
   function syncSel(st) {
     var m = st.markers[st.selected];
     st.selCount = st.markers.length;
     st.count = st.markers.length;
+    st.keyTicks = st.markers.map(function (k) { return k.tick; });
+    syncTracks(st);
     if (!m) {
       st.sel = { tick: 0, fov: 90, roll: 0, ease: 2, speedMul: 1, isLast: false };
       st.selEase = 2; st.selSpeedMul = 1; st.selIsLast = false;

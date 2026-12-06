@@ -216,6 +216,15 @@ bool Render_GetDemoBounds(int& outStartTick, int& outEndTick) {
 	return true;
 }
 
+// The span a Camera Path render flies: the edited camera's keys, or the cut edit's span while
+// camera tracks are cut together (CameraTracks.h). False when nothing plays.
+static bool PathPlayRange(int& first, int& last) {
+	CameraPath& cp = CameraPathRef();
+	first = cp.PlayFirstTick();
+	last = cp.PlayLastTick();
+	return last > first;
+}
+
 static bool ResolveRangeForDisplayImpl(RenderRange& out) {
 	out = s_range;
 	switch (s_range.mode) {
@@ -227,10 +236,10 @@ static bool ResolveRangeForDisplayImpl(RenderRange& out) {
 		return true;
 	}
 	case RenderRangeMode::CameraPathBounds: {
-		CameraPath& cp = CameraPathRef();
-		if (cp.Count() < 2) return false;
-		out.startTick = cp.Markers().front().tick;
-		out.endTickExclusive = cp.Markers().back().tick + 1;
+		int first = 0, last = 0;
+		if (!PathPlayRange(first, last)) return false;
+		out.startTick = first;
+		out.endTickExclusive = last + 1;
 		return true;
 	}
 	case RenderRangeMode::SelectedCameraSegment: {
@@ -279,15 +288,11 @@ static RenderValidationResult ValidateCurrentJob() {
 	// Camera-path coverage is looked up HERE, not in RenderValidation -- that file is kept free of
 	// engine headers so it can be unit-tested standalone.
 	RenderCameraPathCoverage coverage;
-	{
-		CameraPath& cp = CameraPathRef();
-		coverage.resolved = true;
-		coverage.keyCount = cp.Count();
-		if (coverage.keyCount >= 2) {
-			coverage.firstTick = cp.FirstPathTick();
-			coverage.lastTick = cp.LastPathTick();
-		}
-	}
+	coverage.resolved = true;
+	coverage.keyCount = CameraPathRef().Count();
+	// A cut edit plays while the camera being edited has fewer than two keys: it still covers its span.
+	if (PathPlayRange(coverage.firstTick, coverage.lastTick) && coverage.keyCount < 2)
+		coverage.keyCount = 2;
 	// Validate against the capture rate (= output fps). Frame count is ticks * fps / tickRate.
 	RenderValidationResult result = RenderValidate(s_range, s_camera, s_extension,
 		RenderCaptureFps(out.fps), 64.0, coverage);
@@ -548,14 +553,14 @@ static void RunSoundCommand(int argc, advancedfx::ICommandArgs* args, const char
 
 // Range = the camera path's first key to its last. False (range untouched) without 2+ keys.
 static bool SetCameraPathRange(const char* cmd) {
-	CameraPath& cp = CameraPathRef();
-	if (cp.Count() < 2) {
+	int first = 0, last = 0;
+	if (!PathPlayRange(first, last)) {
 		advancedfx::Warning("%s: Camera Path Bounds needs 2+ camera keys (place them with K).\n", cmd);
 		return false;
 	}
 	s_range.mode = RenderRangeMode::CameraPathBounds;
-	s_range.startTick = cp.Markers().front().tick;
-	s_range.endTickExclusive = cp.Markers().back().tick + 1;
+	s_range.startTick = first;
+	s_range.endTickExclusive = last + 1;
 	advancedfx::Message("%s: range CameraPathBounds (%d .. %d).\n",
 		cmd, s_range.startTick, s_range.endTickExclusive - 1);
 	return true;
@@ -826,8 +831,9 @@ static void RunCameraCommand(int argc, advancedfx::ICommandArgs* args, const cha
 	Render_ApplyCameraSourceLive(s_camera, cmd);
 	advancedfx::Message("%s: camera source=%d\n", cmd, (int)s_camera);
 	// Playing the path renders the path's span, unless a piece of it is already chosen.
+	int pathFirst = 0, pathLast = 0;
 	if (s_camera == RenderCameraSource::CameraPath && PathCameraTakesPathRange(s_range.mode)
-		&& CameraPathRef().Count() >= 2)
+		&& PathPlayRange(pathFirst, pathLast))
 		SetCameraPathRange(cmd);
 }
 

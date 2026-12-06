@@ -16,6 +16,7 @@
 #include "MovieHud.h"
 #include "../Config/FilmmakerSettingsStore.h"
 #include "../Movie/CameraPath.h"
+#include "../Movie/CameraTracks.h"
 #include "../Movie/SceneKeys.h"
 #include "../Movie/TimelineDock.h"
 #include "../Movie/CameraBridge.h"
@@ -338,6 +339,8 @@ std::string CameraEditorHud::BuildStateJson() {
 	for (int i = 0; i < n; ++i) { if (i) o << ','; o << mk[i].tick; }
 	o << "]";
 	o << ",\"pauseAfterCapture\":" << (CameraPath_PauseAfterCapture() ? "true" : "false");
+	// The cameras (Cam A, Cam B, ...) and the cuts between them: the Path rail's CAMERAS card.
+	o << ",\"tracks\":" << CameraTracks_StateJson();
 	o << ",\"interp\":\"" << cp.InterpName() << "\"";
 	o << ",\"timing\":\"" << cp.TimingName() << "\"";
 	o << ",\"speedMode\":\"" << cp.SpeedModeName() << "\"";

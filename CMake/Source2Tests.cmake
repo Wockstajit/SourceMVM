@@ -329,3 +329,10 @@ add_executable(EnvironmentSunVisibilityMathTests
 )
 target_compile_features(EnvironmentSunVisibilityMathTests PRIVATE cxx_std_17)
 add_test(NAME EnvironmentSunVisibilityMathTests COMMAND EnvironmentSunVisibilityMathTests)
+
+add_executable(CameraCutsMathTests
+    ../Automation/tests/camera-cuts-math-tests.cpp
+    Filmmaker/Movie/CameraCutsMath.h
+)
+target_compile_features(CameraCutsMathTests PRIVATE cxx_std_17)
+add_test(NAME CameraCutsMathTests COMMAND CameraCutsMathTests)

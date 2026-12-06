@@ -296,18 +296,19 @@ void DrivePathCamera() {
 		return;
 	}
 	CameraPath& cp = CameraPathRef();
-	if (cp.Count() < 2) {
+	if (!cp.CanPlayPath()) {
 		g_renderPathTickValid.store(false, std::memory_order_release);
 		return;
 	}
-	const double first = (double)cp.FirstPathTick();
-	const double last = (double)cp.LastPathTick();
+	// With camera tracks and Follow cuts on, this is the cut edit: each tick takes the camera live there.
+	const double first = (double)cp.PlayFirstTick();
+	const double last = (double)cp.PlayLastTick();
 	// Validation already rejected out-of-coverage ranges unless an extension permits them, so
 	// clamping here implements HoldFirst/HoldLast (and is a no-op for covered ticks).
 	if (tick < first) tick = first;
 	if (tick > last) tick = last;
 	double pose[7] = {0};
-	if (cp.EvalPoseAtTick(tick, pose)) {
+	if (cp.PathPoseAtTick(tick, pose)) {
 		CameraBridge_SetFreeCamEnabled(true);
 		CameraBridge_SetCameraPose(pose[0], pose[1], pose[2], pose[3], pose[4], pose[5], pose[6]);
 		g_renderPathTick.store(tick, std::memory_order_relaxed);
@@ -484,12 +485,12 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	// extension explicitly permits overrun; Clamp adjusts the resolved ticks here, once.
 	if (job.camera == RenderCameraSource::CameraPath) {
 		CameraPath& cp = CameraPathRef();
-		if (cp.Count() < 2) {
+		if (!cp.CanPlayPath()) {
 			outError = "Camera Path needs 2+ camera keys";
 			return false;
 		}
-		const int first = cp.FirstPathTick();
-		const int last = cp.LastPathTick();
+		const int first = cp.PlayFirstTick();
+		const int last = cp.PlayLastTick();
 		const bool outside = job.range.startTick < first || job.range.endTickExclusive > last + 1;
 		if (outside) {
 			switch (job.extension) {

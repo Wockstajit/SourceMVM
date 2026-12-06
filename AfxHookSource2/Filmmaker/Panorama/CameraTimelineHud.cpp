@@ -17,6 +17,7 @@
 #include "../Movie/CamPathShake.h" // per-keyframe GTA V shake: state array + the style list push
 #include "../Movie/CameraBridge.h" // CameraBridge_GetUiCursor (raw drag input for the speed scrubber)
 #include "../Movie/CameraPath.h"
+#include "../Movie/CameraTracks.h"
 #include "../Movie/TimelinePlayhead.h" // the ONE cursor shared with the graph editor
 #include "../Movie/RageShake.h"    // RageShake_StyleName/Count for the one-time style list
 #include "../Movie/DemoTimescale.h" // one demo speed, shared by all three scrubbers
@@ -309,6 +310,7 @@ std::string CameraTimelineHud::BuildStateJson() {
 	o << ",\"interpDegraded\":" << (cp.InterpDegraded() ? "true" : "false");
 	o << ",\"scrubCache\":" << (ScrubFrameCache_Enabled() ? "true" : "false");
 	o << ",\"pauseAfterCapture\":" << (CameraPath_PauseAfterCapture() ? "true" : "false");
+	o << ",\"tracks\":" << CameraTracks_StateJson(); // the cuts lane under the camera keys
 	o << ",\"timing\":\"" << cp.TimingName() << "\"";
 	o << ",\"speedMode\":\"" << cp.SpeedModeName() << "\"";
 	o << ",\"constSpeed\":" << r2(cp.ConstSpeed());

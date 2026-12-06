@@ -11,6 +11,7 @@
 #include "../Config/FilmmakerSettingsStore.h" // editor.timeline.autopath: the layer's AUTO button
 #include "../Filmmaker.h"            // PlayingDemoPath()
 #include "../Demo/DemoProjectStore.h"
+#include "CameraTracks.h"         // the other cameras and the cuts between them
 #include "../Debug/MvmDebugLog.h" // MvmDebugLog_*
 #include "../Cosmetics/CosmeticOverrideSystem.h" // SeekHoldActive: a restart's pause that is not the seek's
 #include "../../MirvTime.h"
@@ -123,6 +124,64 @@ int CameraPath::LastPathTick() const {
 	return m_data.Empty() ? 0 : m_data.Back().tick;
 }
 
+int CameraPath::PlayFirstTick() const {
+	int first = 0, last = 0;
+	if (m_timing == Timing::Live && CameraTracks_ProgramRange(first, last)) return first;
+	return FirstPathTick();
+}
+
+int CameraPath::PlayLastTick() const {
+	int first = 0, last = 0;
+	if (m_timing == Timing::Live && CameraTracks_ProgramRange(first, last)) return last;
+	return LastPathTick();
+}
+
+bool CameraPath::CanPlayPath() const {
+	return (m_timing == Timing::Live && CameraTracks_ProgramActive()) || m_data.Count() >= 2;
+}
+
+bool CameraPath::PathPoseAtTick(double tick, double out[7]) const {
+	CamPathEval::Pose p;
+	if (m_timing == Timing::Live && CameraTracks_ProgramActive()) {
+		if (!CameraTracks_ProgramPose(tick, p)) return false;
+		out[0] = p.x; out[1] = p.y; out[2] = p.z;
+		out[3] = p.pitch; out[4] = p.yaw; out[5] = p.roll; out[6] = p.fov;
+		return true;
+	}
+	return EvalPoseAtTick(tick, out);
+}
+
+bool CameraPath::LoadPathPayload(const std::string& payload) {
+	m_curveUndo.clear(); m_curveRedo.clear();
+	PathSettings st; // a new camera starts from the defaults
+	int sel = -1;
+	bool ok = true;
+	if (payload.empty()) {
+		m_data.DeleteAll();
+	} else {
+		st = MakeSettings();
+		ok = m_data.Parse(payload, st, sel);
+	}
+	if (ok) {
+		m_speedMode = (SpeedMode)st.speedMode;
+		m_timing = (Timing)st.timing;
+		m_interp = (Interp)st.interp;
+		m_constSpeed = st.constSpeed;
+		m_autoSnap = st.autoSnap;
+	}
+	RebuildCamPath();
+	EnsureDrawState();
+	MarkDirty(); // the campath section holds the edited camera: it is this one now
+	return ok;
+}
+
+void CameraPath::StopForTrackSwitch() {
+	EndCurveValueEdit();
+	if (GetMode() != Mode::Editing || m_play.Playing()) StopPreview();
+	if (m_play.Scrubbing()) StopScrub();
+	m_editorPoseHoldFrames = 0;
+}
+
 int CameraPath::ClampToPathTick(int tick) const {
 	if (!HasPathRange())
 		return tick < 0 ? 0 : tick;
@@ -157,6 +216,12 @@ CamPlayback::Context CameraPath::MakeContext() const {
 	c.speedModeName = SpeedModeName();
 	c.constSpeed = m_constSpeed;
 	c.debug = m_debug;
+	int first = 0, last = 0;
+	if (m_timing == Timing::Live && CameraTracks_ProgramRange(first, last)) {
+		c.programPose = &CameraTracks_ProgramPose;
+		c.programFirst = first;
+		c.programLast = last;
+	}
 	return c;
 }
 
@@ -309,7 +374,7 @@ void CameraPath::HoldEditorAtMarker(int index) {
 // region. PlaybackLoop stands down entirely while a path is playing for the same reason: two
 // things seeking the same playhead would fight, and the dolly is the one that owns the shot.
 void CameraPath::RestartPathPlayback() {
-	const int firstTick = FirstPathTick();
+	const int firstTick = PlayFirstTick();
 	m_play.EndScrub();
 	if (m_timing == Timing::Live && firstTick >= 0) {
 		SeekDemoTick(firstTick);
@@ -323,8 +388,8 @@ void CameraPath::RestartPathPlayback() {
 }
 
 void CameraPath::FinishPlaybackAtLastKey() {
-	const int lastIndex = m_data.Count() - 1;
-	const int lastTick = LastPathTick();
+	const bool program = ProgramLive();
+	const int lastTick = PlayLastTick();
 	if (m_timing == Timing::Live) {
 		// Land on the last key the way a timeline release does (DemoScrub: restore 8 ticks short,
 		// play in, pause), not with a bare demo_gototick. On a keyframed copy the key's tick has its
@@ -335,6 +400,16 @@ void CameraPath::FinishPlaybackAtLastKey() {
 		DemoScrub_Release((double)lastTick, false);
 	}
 	StopPreview();
+	// The cut edit ends on the camera live there: that is the one to edit next.
+	if (program) CameraTracks_EditTrackAt(lastTick);
+	const int lastIndex = m_data.Count() - 1;
+	if (program && (lastIndex < 0 || m_data.At(lastIndex).tick != lastTick)) {
+		// It ends on a cut past that camera's last key: no key sits where the demo lands, so the view goes
+		// straight back to CS2's camera instead of waiting on a key tick it never reaches.
+		if (lastIndex >= 0) m_data.SetSelected(lastIndex);
+		HandBackAtLastKey();
+		return;
+	}
 	HoldEditorAtMarker(lastIndex);
 	// Once the last key has landed, the view goes back to CS2's own camera (HandBackAtLastKey).
 	m_handBackOnRelease = m_scrubReleasePending;
@@ -408,12 +483,12 @@ void CameraPath::EndAutoPath(const char* why) {
 void CameraPath::HintWhenPathIsNotPlaying() {
 	// AUTO only follows with the editor or the dock up, in Live timing (RunAutoPath).
 	const bool autoFollows = CameraPath_AutoPath() && (GraphEditorExperiment_Enabled() || CameraEditor_Active()) && m_timing == Timing::Live;
-	if (m_pathHintShown || autoFollows || m_data.Count() < 2 || GetMode() != Mode::Editing
+	if (m_pathHintShown || autoFollows || !CanPlayPath() || GetMode() != Mode::Editing
 		|| m_play.Scrubbing() || PlaybackPending() || !DemoIsPlaying() || DemoIsPaused()
 		|| Render_IsJobActive() || FollowCameraRef().OwnsView())
 		return;
 	int tick = -1;
-	if (!g_MirvTime.GetCurrentDemoTick(tick) || tick < FirstPathTick() || tick > LastPathTick())
+	if (!g_MirvTime.GetCurrentDemoTick(tick) || tick < PlayFirstTick() || tick > PlayLastTick())
 		return;
 	m_pathHintShown = true;
 	Notify(CameraPath_AutoPath()
@@ -433,7 +508,7 @@ void CameraPath::RunAutoPath() {
 		else m_autoStandDownPausedFrames = 0;
 		int standTick = -1;
 		if (!DemoIsPlaying() || m_autoStandDownPausedFrames >= 10 || !g_MirvTime.GetCurrentDemoTick(standTick)
-			|| standTick < FirstPathTick() || standTick >= LastPathTick()) {
+			|| standTick < PlayFirstTick() || standTick >= PlayLastTick()) {
 			m_autoStandDown = false;
 			m_autoStandDownPausedFrames = 0;
 		} else {
@@ -441,13 +516,13 @@ void CameraPath::RunAutoPath() {
 		}
 	}
 	const bool want = CameraPath_AutoPath() && (GraphEditorExperiment_Enabled() || CameraEditor_Active()) && m_timing == Timing::Live
-		&& m_data.Count() >= 2 && DemoIsPlaying() && !DemoIsPaused() && !Render_IsJobActive()
+		&& CanPlayPath() && DemoIsPlaying() && !DemoIsPaused() && !Render_IsJobActive()
 		&& !FollowCameraRef().OwnsView();
 	if (m_autoPlaying) {
 		// J, Esc, a pause or a seek ended it: that playback is not AUTO's any more.
 		if (GetMode() != Mode::PreviewPlaying) { m_autoPlaying = false; return; }
 		if (!want) EndAutoPath(!CameraPath_AutoPath() ? "AUTO off" : !(GraphEditorExperiment_Enabled() || CameraEditor_Active()) ? "the editor and the TIMELINE dock closed"
-			: m_timing != Timing::Live ? "Freeze timing" : m_data.Count() < 2 ? "under two camera keys"
+			: m_timing != Timing::Live ? "Freeze timing" : !CanPlayPath() ? "under two camera keys"
 			: !DemoIsPlaying() ? "the demo stopped" : DemoIsPaused() ? "the demo paused"
 			: Render_IsJobActive() ? "a render started" : "the Follow Camera owns the view");
 		return;
@@ -456,9 +531,9 @@ void CameraPath::RunAutoPath() {
 	int tick = -1;
 	// Inside the keys only. Starting earlier would take a free cam away from someone flying ahead of
 	// the path while the demo plays.
-	if (!g_MirvTime.GetCurrentDemoTick(tick) || tick < FirstPathTick() || tick >= LastPathTick()) return;
+	if (!g_MirvTime.GetCurrentDemoTick(tick) || tick < PlayFirstTick() || tick >= PlayLastTick()) return;
 	RebuildCamPath();
-	if (!m_eval.CanEval()) return;
+	if (!ProgramLive() && !m_eval.CanEval()) return; // the cut edit flies the other cameras' own splines
 	m_hudHidden = false;
 	m_editorPlay = false;
 	m_timelinePlayPending = false;
@@ -466,7 +541,8 @@ void CameraPath::RunAutoPath() {
 	SetMode(Mode::PreviewPlaying, "RunAutoPath");
 	m_autoPlaying = true;
 	if (MvmDebugLog_Active())
-		MvmDebugLog_Linef("campath.auto", "start at tick %d: the view follows the path inside %d..%d", tick, FirstPathTick(), LastPathTick());
+		MvmDebugLog_Linef("campath.auto", "start at tick %d: the view follows the path inside %d..%d%s", tick, PlayFirstTick(), PlayLastTick(),
+			ProgramLive() ? " (the cut edit)" : "");
 }
 
 // --- editing actions ---
@@ -751,7 +827,18 @@ void CameraPath::CancelReposition() {
 
 // --- camera-path playback ---
 
+// Playing the cuts while the camera being edited has no path of its own: edit the camera the cut edit
+// opens on, so every playback check below (two keys, a built spline) holds.
+void CameraPath::PrepareProgram() {
+	if (ProgramLive() && m_data.Count() < 2) CameraTracks_EditTrackAt(PlayFirstTick());
+}
+
+bool CameraPath::ProgramLive() const {
+	return m_timing == Timing::Live && CameraTracks_ProgramActive();
+}
+
 void CameraPath::ArmPreview() {
+	PrepareProgram();
 	const int n = m_data.Count();
 	if (n < 2) {
 		Notify("Need at least 2 camera markers to play path.");
@@ -778,15 +865,16 @@ void CameraPath::ArmPreview() {
 	// the seek pauses on its own, the toggle then resumed it, so the world ran on under a camera held
 	// at the first key, and the play that followed started mid-path or found the path already over
 	// (reproduced 2026-11-08: armed at 12000, world at 12281 five seconds later).
-	DemoScrub_Release((double)m_data.Front().tick, /*resume*/ false);
+	// With cuts, the start is the first cut (PlayFirstTick).
+	DemoScrub_Release((double)PlayFirstTick(), /*resume*/ false);
 
 	CameraBridge_SetFreeCamEnabled(true);
 	m_play.Reset();
 	SetMode(Mode::PreviewArmed, "ArmPreview");
 
 	advancedfx::Message(
-		"[campath] preview ARMED: jumped to first marker (tick %d). Press SPACE to play, Esc to cancel.\n",
-		m_data.Front().tick);
+		"[campath] preview ARMED: jumped to the start (tick %d%s). Press SPACE to play, Esc to cancel.\n",
+		PlayFirstTick(), ProgramLive() ? ", the first cut" : "");
 }
 
 void CameraPath::PlayFromFirstKey() {
@@ -860,6 +948,7 @@ void CameraPath::PlayFromTimeline() {
 // the first marker's tick (CamPlayback range-gating), so the camera isn't forced onto
 // the path before its first keyframe; in Freeze it glides on wall-clock as usual.
 void CameraPath::PlayPath() {
+	PrepareProgram();
 	const int n = m_data.Count();
 	if (n < 2) {
 		Notify("Need at least 2 camera markers to play path.");
@@ -901,6 +990,7 @@ void CameraPath::PlayPath() {
 // not jump to the first marker, and engages the dolly immediately (not range-gated).
 void CameraPath::PlayFromEditor(int startTick) {
 	EndCurveValueEdit();
+	PrepareProgram();
 	const int n = m_data.Count();
 	if (n < 2) {
 		Notify("Need at least 2 camera markers to play path.");
@@ -920,9 +1010,10 @@ void CameraPath::PlayFromEditor(int startTick) {
 	else if (scrubbing) tick = (int)(scrubTick + 0.5);
 	else { int dt = 0; demoTickOk = g_MirvTime.GetCurrentDemoTick(dt); if (demoTickOk) { demoTickRaw = dt; tick = dt; } }
 	const int tickBeforeClamp = tick;
-	tick = ClampToPathTick(tick);
-	const int firstTick = m_data.Front().tick;
-	const int lastTick = m_data.Back().tick;
+	// What plays: the cut edit's span while it is on, else this camera's keys.
+	const int firstTick = PlayFirstTick();
+	const int lastTick = PlayLastTick();
+	tick = tick < firstTick ? firstTick : (tick > lastTick ? lastTick : tick);
 	const bool wrappedFromEnd = startTick < 0 && tick >= lastTick;
 	// WHERE DID THE START TICK COME FROM? A second play after a pause was observed wrapping to
 	// the first keyframe as if the playhead were past the end, when it was in the middle -- and
@@ -1277,6 +1368,7 @@ void CameraPath::RunFrame() {
 		Load();              // no-op if the project has no campath section
 		RebuildCamPath();
 		EnsureDrawState();
+		CameraTracks_OnDemoLoaded(m_demoPath); // the other cameras and the cuts, around the one just loaded
 	}
 
 	// Count down the post-start pause guard so PausePreview() ignores the stray "camtl pause"
@@ -1351,12 +1443,17 @@ void CameraPath::RunFrame() {
 		}
 	}
 	if (mode == Mode::PreviewArmed && !m_data.Empty()) {
-		PushPose(m_data.Front()); // hold the camera at the start frame
+		// Hold the camera at the start frame: the first cut's camera while the cut edit plays.
+		double start[7];
+		if (ProgramLive() && PathPoseAtTick((double)PlayFirstTick(), start))
+			CameraBridge_SetCameraPose(start[0], start[1], start[2], start[3], start[4], start[5], start[6]);
+		else
+			PushPose(m_data.Front());
 		if (m_timelinePlayPending) {
 			++m_timelinePlayWaitFrames;
 			int tick = -1;
 			const bool atStart = g_MirvTime.GetCurrentDemoTick(tick)
-				&& std::abs(tick - m_data.Front().tick) <= 1;
+				&& std::abs(tick - PlayFirstTick()) <= 1;
 			// Wait for the seek to actually land before playing. The "Demo Skipping" stall
 			// can run for hundreds of ms (~20+ frames), so the blind fallback must be long
 			// enough not to fire mid-skip -- doing so unpaused the demo for a single tick
@@ -1486,6 +1583,8 @@ std::vector<int> CameraPath_SavedMarkerTicks(const std::wstring& demoPath) {
 	if (!markers.Parse(payload, settings, selected))
 		return ticks;
 	for (const CamMarker& m : markers.All()) ticks.push_back(m.tick);
+	// The other cameras' keys are this demo's camera keys too.
+	for (int t : CameraTracks_SavedOtherTicks(demoPath)) ticks.push_back(t);
 	return ticks;
 }
 
@@ -1497,6 +1596,7 @@ void CameraPath::Save() {
 void CameraPath::ReloadProject() {
 	m_dirty = false;      // the outgoing markers are not saved: RunFrame's flush finds nothing
 	m_demoPath.clear();   // RunFrame treats the playing demo as newly opened and loads it
+	CameraTracks_Reset();
 	m_speedMode = SpeedMode::Manual;
 	m_timing = Timing::Live;
 	m_interp = Interp::Linear;

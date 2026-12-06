@@ -192,6 +192,9 @@
       markers: clone(MARKERS),
       // Every camera key's tick, in order: the Path rail lists the cameras with their ticks.
       keyTicks: MARKERS.map(function (m) { return m.tick; }),
+      // CameraTracks_StateJson: one camera until `camtracks add`; the shim keeps it current.
+      tracks: { active: 0, follow: true, program: false, first: -1, last: -1,
+        list: [{ name: 'Cam A', keys: MARKERS.length, first: MARKERS[0].tick, last: MARKERS[MARKERS.length - 1].tick }], cuts: [] },
       // Per-keyframe shake is an ARRAY of {i, s} (marker index + style key), not a map -- the
       // timeline builds its "has a shake" dots by mapping over it.
       shakes: [{ i: 3, s: 'handheld' }],

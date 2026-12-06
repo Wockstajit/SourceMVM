@@ -35,6 +35,7 @@ enum class ProjectSection {
 	SceneKeys,
 	Cosmetics, // CS2 skin, knife, glove and agent picks per player (Cosmetics/CosmeticProfile.h)
 	Environment, // CS2: the other map the demo plays on and its alignment (AltEnvironment/AltEnvironment.h)
+	CameraTracks, // CS2: the camera tracks besides the edited one, and the cuts (Movie/CameraTracks.h)
 };
 
 inline const char* ProjectSectionTag(ProjectSection section) {
@@ -45,6 +46,7 @@ inline const char* ProjectSectionTag(ProjectSection section) {
 	case ProjectSection::SceneKeys: return "scenekeys";
 	case ProjectSection::Cosmetics: return "cosmetics";
 	case ProjectSection::Environment: return "environment";
+	case ProjectSection::CameraTracks: return "camtracks";
 	}
 	return "section";
 }

@@ -91,6 +91,94 @@ R"EDJS(
 
     var pathSelPage = selSec;
 
+    // ---- CAMERAS: more cameras per demo and the cuts between them (Movie/CameraTracks.h) ---------
+    // A strip of camera buttons: the lit one is being edited, and every key on this card is its key.
+    // + adds a camera and edits it. Under it the cut edit: cut to the edited camera at the playhead,
+    // the cuts so far (✕ removes one), and Follow cuts, which makes playback and Camera Path renders
+    // switch cameras at the cuts. Rows are rebuilt only when the cameras or the cuts change.
+    edSubHead(pathSelPage, T('Cameras'));
+    var pathTrackStrip = mk('Panel', pathSelPage); pathTrackStrip.hittest = false; pathTrackStrip.hittestchildren = true;
+    pathTrackStrip.style.flowChildren = 'right-wrap'; pathTrackStrip.style.width = '100%';
+    pathTrackStrip.style.marginTop = '4px';
+    edEndTileLine(pathSelPage);
+    var pathTrackSig = '', pathTrackBtns = [];
+    function pathTrackCell(caption, onClick, tip) {
+      var b = btn(pathTrackStrip, caption, onClick, S.label);
+      b.style.height = '30px'; b.style.minWidth = '64px';
+      b.style.paddingTop = '0px'; b.style.paddingBottom = '0px';
+      b.style.paddingLeft = '10px'; b.style.paddingRight = '10px';
+      b.style.marginRight = UI.line.cellGap + 'px'; b.style.marginBottom = UI.line.cellGap + 'px';
+      b.__lbl.style.fontSize = '12px'; b.__lbl.style.fontWeight = 'bold'; b.__lbl.style.whiteSpace = 'nowrap';
+      b.__lbl.style.horizontalAlign = 'center'; b.__lbl.style.verticalAlign = 'center';
+      edSegCell(b);
+      b.__brBase = '#ffffff1a'; b.__brSel = S.accent.substring(0, 7) + '99'; btnVisual(b);
+      if (tip) edTip(b, tip);
+      return b;
+    }
+    function pathTrackRebuild(tr) {
+      pathTrackStrip.RemoveAndDeleteChildren();
+      pathTrackBtns = [];
+      (tr.list || []).forEach(function (cam, idx) {
+        pathTrackBtns.push(pathTrackCell(cam.name, function () { cmd('mirv_filmmaker camtracks edit ' + idx); },
+          T('Edit this camera. Its keys show on this card, the timeline and the graph.')));
+      });
+      pathTrackCell('+', function () { cmd('mirv_filmmaker camtracks add'); }, T('Add a camera and edit it.'));
+    }
+    var pathCutActions = edEvenActions(pathSelPage, T('Cuts'), [
+      [T('Cut to it here'), function () {
+        if (st && st.tracks) cmd('mirv_filmmaker camtracks cut ' + Math.round(num(st.tick)) + ' ' + st.tracks.active);
+      }, 'primary'],
+      [T('Remove camera'), function () {
+        if (st && st.tracks && (st.tracks.list || []).length > 1) cmd('mirv_filmmaker camtracks remove ' + st.tracks.active);
+      }, 'danger']
+    ]);
+    edTip(pathCutActions.btns[0], T('From the playhead on, the cut edit shows the camera being edited.'));
+    edTip(pathCutActions.btns[1], T('Delete the camera being edited, its keys and its cuts.'));
+    var pathCutList = mk('Panel', pathSelPage); pathCutList.hittest = false; pathCutList.hittestchildren = true;
+    pathCutList.style.flowChildren = 'down'; pathCutList.style.width = '100%'; pathCutList.style.marginTop = '4px';
+    edEndTileLine(pathSelPage);
+    var pathCutSig = '';
+    function pathCutRebuild(tr) {
+      pathCutList.RemoveAndDeleteChildren();
+      var cuts = tr.cuts || [], names = tr.list || [];
+      if (!cuts.length) {
+        var none = edNote(pathCutList, T('No cuts yet. A cut switches the shot to a camera from its tick on.'));
+        none.style.marginTop = '0px';
+        return;
+      }
+      cuts.forEach(function (c, n) {
+        var row = mk('Panel', pathCutList); row.hittest = false; row.hittestchildren = true;
+        row.style.flowChildren = 'right'; row.style.width = '100%'; row.style.height = '28px';
+        row.style.marginBottom = '2px'; row.style.paddingLeft = UI.line.padH + 'px';
+        row.style.borderRadius = '3px'; row.style.backgroundColor = S.tileBg;
+        var name = names[c.track] ? names[c.track].name : '?';
+        var t = lbl(row, T('Tick {0}', c.tick) + '  →  ' + name, S.value, 12); t.hittest = false;
+        t.style.width = 'fill-parent-flow(1.0)'; t.style.verticalAlign = 'center'; t.style.fontFamily = S.fontMonodigit;
+        var x = btn(row, '✕', function () { cmd('mirv_filmmaker camtracks uncut ' + n); }, S.label);
+        x.style.width = '28px'; x.style.height = '24px'; x.style.verticalAlign = 'center';
+        x.style.paddingTop = '0px'; x.style.paddingBottom = '0px'; x.style.marginRight = '2px';
+        x.__lbl.style.horizontalAlign = 'center'; x.__lbl.style.verticalAlign = 'center'; x.__lbl.style.fontSize = '11px';
+        edTip(x, T('Remove this cut'));
+      });
+    }
+    var pathFollowCutsTog = edSwitchTile(pathSelPage, T('Follow cuts'),
+      T('Playback and Camera Path renders switch cameras at the cuts. Scrubbing still shows the camera being edited.'),
+      function () { cmd('mirv_filmmaker camtracks follow toggle'); });
+    function pathTracksSync(tr) {
+      if (!tr) return;
+      var sig = JSON.stringify(tr.list ? tr.list.map(function (c) { return c.name; }) : []);
+      if (sig !== pathTrackSig) { pathTrackSig = sig; pathTrackRebuild(tr); }
+      for (var i = 0; i < pathTrackBtns.length; i++) btnSel(pathTrackBtns[i], i === tr.active);
+      var csig = sig + JSON.stringify(tr.cuts || []);
+      if (csig !== pathCutSig) { pathCutSig = csig; pathCutRebuild(tr); }
+      btnEnable(pathCutActions.btns[1], (tr.list || []).length > 1);
+      pathFollowCutsTog.set(!!tr.follow);
+      pathFollowCutsTog.state(!(tr.cuts || []).length ? ''
+        : tr.program ? T('ticks {0}–{1}', tr.first, tr.last)
+        : (tr.follow ? T('every camera cut to needs 2 keys') : T('off')));
+    }
+
+    edSubHead(pathSelPage, T('Keys'));
     // The prev / next / which-one tile: ◀  Key #n / count + its tick  ▶
     var pathNavRow = mk('Panel', pathSelPage); pathNavRow.hittest = false; pathNavRow.hittestchildren = true;
     pathNavRow.style.flowChildren = 'right'; pathNavRow.style.width = '100%';
@@ -320,6 +408,7 @@ R"EDJS(
       var has = (st.selected >= 0 && !!st.sel);
 
       pathRailSync(st);
+      pathTracksSync(st.tracks);
       selLbl.text = has ? T('Key #{0} / {1}', st.selected + 1, st.count)
                         : (st.count > 0 ? '— / ' + st.count : T('No cameras'));
       var tickTxt = has ? T('tick {0}', Math.round(num(st.sel.tick))) : (st.count > 0 ? T('No key selected') : T('Press {0} to place one', K('marker.place', 'K')));
