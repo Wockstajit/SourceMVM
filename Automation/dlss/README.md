@@ -68,7 +68,8 @@ MP4 takes with No HUD and In-game HUD, and not in the Depth pass.
 
 Normal startup uses [launch.bat](../../launch.bat), [live.bat](../../live.bat), or
 [demo.bat](../../demo.bat). None requires DLSS files, checks the NVIDIA driver, or installs DLSS.
-GUI installation is future work. The feature and manual setup scripts are optional.
+DLSS 5 is optional and can be managed from **ADVANCED > DLSS 5** in the launcher or via the manual
+setup scripts below.
 
 For an explicit DLSS experiment, close CS2 and double-click:
 
@@ -181,11 +182,12 @@ That one fact determines the whole configuration:
   which processes the presented backbuffer on its own private D3D12 device. The add-on's help text
   says: *"On Present supports D3D9, D3D11, and D3D12 presentation. D3D9 and D3D11 use a same-adapter,
   device-only D3D12 endpoint."* That matches CS2's case.
-- `DirectNeuralRenderingHookStage=3` (Present). The 2026-10-04 build's Hook Method row is
-  `Off, Render, Upscaled, Present`. 0 is Off, the add-on's default, which disables it.
-  Present with dummy temporal inputs is the only stage that runs in a game that never calls
-  native DLSS. The launcher forces this value in both `ReShade.ini` and `ReShade2.ini` on every
-  install and every DLSS launch, and keeps the rest of what the overlay saved.
+- `DirectNeuralRenderingHookStage`: the 2026-10-04 build's Hook Method row is
+  `Off, Render, Upscaled, Present` (`0` = Off, `3` = Present). Present with dummy temporal inputs
+  is the only stage that runs in a game that never calls native DLSS. Both `ReShade.ini` and
+  `ReShade2.ini` are reset to `0` (Off) on every install and DLSS launch (matching
+  `ReShade.isolated.ini`), and the player selects **Present** in the ReShade overlay to enable
+  neural rendering for that session.
 - `renodx-dlss5.addon64` ("RenoDX DLSS5 Generic") cannot work alone here. It depends entirely
   on an existing game DLSS call.
 Changing the hook point **requires the add-on in `ADDON.LoadFromDllMain` and a game restart**. The

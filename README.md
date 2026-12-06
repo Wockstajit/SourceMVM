@@ -1,7 +1,11 @@
+<p align="center">
+  <img src="SourceMovieMakerLauncher/build-resources/icon.png" alt="SOURCE:MVM icon" width="128">
+</p>
+
 <h1 align="center">SOURCE:MVM</h1>
 
 <p align="center">
-  <strong>A Windows toolkit for cinematics, demo replays and camera work inside the game.</strong><br>
+  <strong>A movie-making, editing and demo toolkit for Counter-Strike 2, running inside the game.</strong><br>
   Built on <a href="https://github.com/advancedfx/advancedfx">HLAE / advancedfx</a>, with native Panorama UI drawn inside the running game.
 </p>
 
@@ -15,7 +19,8 @@
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT license">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d4?style=flat-square" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/Game-Counter--Strike%202-1b2838?style=flat-square" alt="Counter-Strike 2">
-  <img src="https://img.shields.io/badge/Deadlock-planned-lightgrey?style=flat-square" alt="Deadlock planned">
+  <img src="https://img.shields.io/badge/Deadlock-in%20development-2f528f?style=flat-square" alt="Deadlock in development">
+  <img src="https://img.shields.io/badge/CS%3AS-in%20development-2f528f?style=flat-square" alt="Counter-Strike: Source in development">
 </p>
 
 <p align="center">
@@ -84,8 +89,8 @@ VAC-protected servers.
 | Game | Status | Launcher |
 | --- | --- | --- |
 | Counter-Strike 2 | Active development. The main target today. | Electron launcher and CS2 automation scripts |
-| Deadlock | Planned. Work is on the roadmap, with a separate automation launcher today. | [Deadlock port notes](Docs/deadlock/README.md) |
-| Counter-Strike: Source, Counter-Strike 1.6 and other Source 1 games | Planned. Will eventually run through the SOURCE:MVM launcher. | Not yet available |
+| Deadlock | Active port (`AfxHookDeadlock.dll`). | Automation launcher today ([Deadlock port notes](Docs/deadlock/README.md)) |
+| Counter-Strike: Source, Counter-Strike 1.6 and other Source 1 games | Planned. | Not yet available |
 
 ## Getting started
 

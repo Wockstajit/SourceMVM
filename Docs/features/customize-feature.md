@@ -433,7 +433,7 @@ Source-level:
 ```batch
 node --test Automation/tests/panorama-interaction-layout-tests.mjs
 node --test Automation/tests/customize-player-picker-tests.mjs
-cmake --build --preset x64-release --parallel --target AfxHookSource2
+cmake --build --preset x64-source2-release --parallel --target AfxHookSource2
 ctest --test-dir build/x64-source2-release -C Release -R CustomizeTargetMathTests
 ```
 

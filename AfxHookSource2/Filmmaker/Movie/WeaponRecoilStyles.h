@@ -78,8 +78,9 @@
 namespace Filmmaker {
 
 enum class RecoilStyle {
-	Mw2019 = 0, // ARC9/MW19-derived: coherent springs, punch-led position, random roll -- default
-	Mw2022 = 1, // MW22 pack: softer springs, heavier damping, more roll and side
+	Mw2019 = 0,   // ARC9/MW19-derived: coherent springs, punch-led position, random roll
+	Mw2022 = 1,   // MW22 pack: softer springs, heavier damping, more roll and side
+	Grounded = 2, // Linear implicit damped spring, cubic pullback, burst tightening, yaw-coupled roll -- default
 };
 
 // One spring channel's reference constants. Indices: 0=back 1=up 2=side 3=muzzlePitch 4=yaw
@@ -169,22 +170,48 @@ inline const RecoilStyleProfile& RecoilStyleMw2022() {
 // left behind as a console knob nothing read any more -- `pivotorb offset` moved numbers that
 // had no consumer, which is worse than having no knob at all.
 
+// Grounded (default): uses a linear implicit damped harmonic spring (uniform frequency across
+// every channel regardless of amplitude), a smooth cubic pullback curve with 20 ms ease-in
+// (zero frame-0 teleport), repeated-fire burst tightening (magnitude tightens 1.0 -> 0.68 over
+// a burst while duration stretches 0.82 -> 1.00), yaw-coupled barrel roll instead of a 50/50
+// coin flip, and a softer decoupled camera kick spring (~95 ms peak vs ~64 ms on gun).
+//
+// In this profile:
+//   * channel[0] (back) and channel[1] (up) use `instant` as peak pullback amplitude (units);
+//   * channel[2..5] (side, pitch, yaw, roll) use `kick` as pure velocity impulse (units/s or deg/s),
+//     `kQuad` as linear spring stiffness k, and `damp` as linear damping c (zero instant teleport).
+inline const RecoilStyleProfile& RecoilStyleGrounded() {
+	static const RecoilStyleProfile k = {
+		{
+			//  instant  kick    kQuad  kMag  damp   cap
+			{ 1.35,   0.0, 320.0, 0.0, 22.0,  2.6 }, // 0 back         cubic pullback peak
+			{ 0.06,   0.0, 320.0, 0.0, 22.0,  0.3 }, // 1 up           subtle vertical bump
+			{ 0.00,   7.5, 320.0, 0.0, 22.0,  0.7 }, // 2 side         ~0.21 u peak at ~64 ms
+			{ 0.00,  85.0, 320.0, 0.0, 22.0,  5.5 }, // 3 muzzle pitch ~2.35 deg climb at ~64 ms
+			{ 0.00,  36.0, 320.0, 0.0, 22.0,  3.2 }, // 4 yaw          ~1.00 deg lateral swing
+			{ 0.00,  82.0, 320.0, 0.0, 22.0,  7.5 }, // 5 barrel roll  ~2.25 deg yaw-coupled torque
+		},
+		0.18,  // flipChance -- persistent lean with occasional directional shift
+		0.18,  // jitter     -- +/-18% on signed channels
+		false, // rollRandomSign -- yaw-coupled lean, no 50/50 coin-flip seizure
+	};
+	return k;
+}
+
 inline const RecoilStyleProfile& RecoilStyleProfileFor(RecoilStyle style) {
+	if (style == RecoilStyle::Grounded) return RecoilStyleGrounded();
 	return style == RecoilStyle::Mw2022 ? RecoilStyleMw2022() : RecoilStyleMw2019();
 }
 
-// The names the operator sees. Deliberately NOT the MW build years the numbers were derived
-// from: those are provenance for whoever retunes the tables above, not a promise to the user
-// that this is Modern Warfare, and "MW 2019 / MW 2022" in the card read as a version picker for
-// something the tool does not ship. The enum keeps the derivation in its name; the UI says
-// which of the two feels you are on and what it feels like.
+// The names the operator sees. Deliberately NOT the build years the legacy tables were derived
+// from: those are provenance for whoever retunes the tables above, not a promise to the user.
 inline const char* RecoilStyleName(RecoilStyle style) {
+	if (style == RecoilStyle::Grounded) return "style3";
 	return style == RecoilStyle::Mw2022 ? "style2" : "style1";
 }
 
 // Parses a style token; returns false (leaving `out` untouched) for anything unrecognised, so a
-// typo at the console cannot silently reset the feel. The mw2019/mw2022 spellings stay accepted
-// so anything already scripted against them keeps working.
+// typo at the console cannot silently reset the feel.
 inline bool RecoilStyleParse(const char* text, RecoilStyle& out) {
 	if (!text || !*text) return false;
 	auto eq = [text](const char* other) {
@@ -198,6 +225,7 @@ inline bool RecoilStyleParse(const char* text, RecoilStyle& out) {
 	};
 	if (eq("style1") || eq("1") || eq("mw2019") || eq("2019")) { out = RecoilStyle::Mw2019; return true; }
 	if (eq("style2") || eq("2") || eq("mw2022") || eq("2022")) { out = RecoilStyle::Mw2022; return true; }
+	if (eq("style3") || eq("3") || eq("grounded")) { out = RecoilStyle::Grounded; return true; }
 	return false;
 }
 

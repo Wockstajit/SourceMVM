@@ -252,12 +252,10 @@ much later and with a far less clear error.
 
 ## Updates
 
-The public website and download channel is [Wockstajit/SourceMVM][release-repo]. Application
-source stays in the private development repository. The public repo holds the static website, and
-installers and updater metadata belong in its GitHub Releases.
-The first public complete release is version 0.1.7. Checksums accompany the installer.
-The owner submits the build to VirusTotal. A report appears only when its hash matches the
-published installer. A pending scan is never shown as completed.
+[Wockstajit/SourceMVM][release-repo] is the single public repository for SOURCE:MVM: source,
+static website, installers, and updater metadata (GitHub Releases). Checksums accompany each
+installer. The owner submits the build to VirusTotal. A report appears only when its hash matches
+the published installer. A pending scan is never shown as completed.
 
 Automatic updates are opt-in. The switch is **ADVANCED > UPDATES > Check for updates
 automatically**, saved in `launcher.json` as `autoUpdate`. A fresh install, and an install whose
@@ -312,8 +310,8 @@ Pre-releases are accepted, but downgrades are disabled. Updates preserve launche
 5. Verify every uploaded asset and publish the complete draft. The website discovers the exe;
    installed launchers discover `latest.yml`. Public downloads need no GitHub sign-in or token.
 
-The existing private launcher CI builds artifacts only; it cannot silently publish the smaller
-launcher as a replacement for the complete setup. Publish a tested complete installer explicitly.
+CI builds artifacts only; it does not publish releases automatically. Publish a tested complete
+installer explicitly per [Docs/setup/publishing-releases.md](../Docs/setup/publishing-releases.md).
 For optional separate runtime updates, `npm run build:payload` reads the staged CS2 build and
 writes `payload-dist/`; it never compiles or launches CS2. It leaves out the staged FX pack's
 `cfg\` and `ui_override\ServerConfig.vdf`, which hold the build machine's own CS2 settings. Publish

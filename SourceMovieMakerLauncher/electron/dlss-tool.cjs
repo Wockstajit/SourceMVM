@@ -265,13 +265,21 @@ function loadReShade(payloadDir, reshadePath) {
 // the add-on load line and start with neural rendering off. Existing inis are repaired in place,
 // so overlay tuning (intensity, model, keys) survives: the load line and the hook
 // are forced, keys from older add-on builds are dropped, and missing template keys are added.
-const FORCED_KEYS = { ADDON: ['LoadFromDllMain'], 'RENODX-DLSS': ['DirectNeuralRenderingHookStage'] };
+// ReShade's [ADDON] AddonPath is a SINGLE directory (std::filesystem::path), NOT a comma-separated
+// list: appending `.\` with a comma turns any custom path (or even `.`) into an invalid path like
+// `E:\ReShade,.\` and stops ReShade from loading mvm_reshade_state.addon64 at all. Force it to `.\`
+// so ReShade always scans the private bin.
+const FORCED_KEYS = { ADDON: ['AddonPath', 'LoadFromDllMain'], 'RENODX-DLSS': ['DirectNeuralRenderingHookStage'] };
 // Settings the 2026-10-04 add-on no longer reads (its hook is HookStage, Require DLSS is gone).
 const OBSOLETE_KEYS = { 'RENODX-DLSS': ['DirectNeuralRenderingHookPoint', 'DirectNeuralRenderingRequireDlss', 'DirectNeuralRenderingForceNgxCore'] };
 // Search paths the template adds to whatever the user set. ReShade itself seeds `.\` when it writes
 // its ini, which does not reach the reshade-shaders folder its own installer lays out, so an install
 // copied into the private folder compiled nothing until the user found the setting.
-const LIST_KEYS = { GENERAL: ['EffectSearchPaths', 'TextureSearchPaths'] };
+const LIST_KEYS = {
+  GENERAL: ['EffectSearchPaths', 'TextureSearchPaths'],
+};
+// Entries in [ADDON] DisabledAddons that would block the SOURCE:MVM render add-on from loading.
+const REQUIRED_ADDON_RE = /(?:^|[@\\/])mvm_reshade_state\.addon64$|^source:mvm(?:@|$)/i;
 
 function parseIni(text) {
   const sections = []; // [{ name, lines: [raw] }], name '' = before the first header
@@ -308,6 +316,13 @@ function mergeIni(existing, template) {
     }
     const obsolete = (OBSOLETE_KEYS[tSection.name] || []).map((k) => k.toLowerCase());
     section.lines = section.lines.filter((line) => !obsolete.includes((keyOf(line) || '').toLowerCase()));
+    if (tSection.name.toUpperCase() === 'ADDON') {
+      const disabledAt = section.lines.findIndex((line) => (keyOf(line) || '').toLowerCase() === 'disabledaddons');
+      if (disabledAt >= 0) {
+        const kept = listOf(section.lines[disabledAt]).filter((entry) => !REQUIRED_ADDON_RE.test(entry));
+        section.lines[disabledAt] = `${keyOf(section.lines[disabledAt])}=${kept.join(',')}`;
+      }
+    }
     const forced = (FORCED_KEYS[tSection.name] || []).map((k) => k.toLowerCase());
     for (const tLine of tSection.lines) {
       const key = keyOf(tLine);
@@ -503,6 +518,35 @@ function adoptMovedReShade(movedIniFile, steamBin) {
   return preset;
 }
 
+// Keeps ReShade current on an existing install and clears stray ReShade proxy DLLs (such as
+// dxgi.dll dropped by ReShade Setup or copied in from another folder): mvm_reshade_state.addon64
+// targets the bundled ReShade's API version, so an older ReShade or a non-addon build rejects the
+// add-on and leaves ReShade effects out of renders.
+function removeStrayReShadeProxies(bin) {
+  for (const name of ['dxgi.dll', 'd3d12.dll', 'd3d9.dll', 'opengl32.dll']) {
+    const stray = path.join(bin, name);
+    try {
+      if (fs.existsSync(stray) && looksLikeReShade(fs.readFileSync(stray))) {
+        fs.rmSync(stray, { force: true });
+      }
+    } catch (_) { /* in use or unreadable: launch continues */ }
+  }
+}
+
+function refreshReShade(payloadDir = bundledPayloadDir()) {
+  const bin = privateBin();
+  if (!fs.existsSync(bin)) return;
+  removeStrayReShadeProxies(bin);
+  if (!payloadDir) return;
+  const from = path.join(payloadDir, 'ReShade64.dll');
+  const to = path.join(bin, 'd3d11.dll');
+  try {
+    if (fs.existsSync(from) && (!fs.existsSync(to) || sha256(from) !== sha256(to))) {
+      fs.copyFileSync(from, to);
+    }
+  } catch (_) { /* in use or unreadable: the existing ReShade still loads */ }
+}
+
 // Keeps the add-on current on an existing install: it is what puts ReShade's effects into a render,
 // and it has no other way to reach a machine that installed DLSS 5 before a launcher update.
 function refreshStateAddon() {
@@ -594,6 +638,7 @@ async function install({ cs2Exe, payloadDir, reshadePath, variant, onProgress })
   syncBinaries(cs2Exe);
   const bin = privateBin();
   say('Installing ReShade and DLSS 5...');
+  removeStrayReShadeProxies(bin);
   fs.writeFileSync(path.join(bin, 'd3d11.dll'), reshade);
   for (const [name, from] of Object.entries(sources)) {
     if (!sameFile(from, path.join(bin, name))) fs.copyFileSync(from, path.join(bin, name));
@@ -647,6 +692,7 @@ function prepareLaunch(cs2Exe) {
   const s = status(cs2Exe);
   if (!s.installed) throw new Error('DLSS 5 is switched on but not installed. Install it in ADVANCED > DLSS 5, or switch it off.');
   syncBinaries(cs2Exe);
+  refreshReShade();
   refreshStateAddon();
   ensureReShadeConfig();
   compressReShadeLog();
@@ -656,4 +702,5 @@ function prepareLaunch(cs2Exe) {
 module.exports = {
   init, status, install, uninstall, cleanSteam, steamLeftovers, prepareLaunch, VARIANTS,
   detectVariant, bundledPayloadDir, extractReShadeFromSetup, mergeIni, importReShade, adoptMovedReShade, reshadeInfo,
+  refreshReShade, refreshStateAddon,
 };

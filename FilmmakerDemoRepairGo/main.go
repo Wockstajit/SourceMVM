@@ -36,6 +36,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime"
+	"sync"
 
 	"github.com/golang/snappy"
 )
@@ -126,7 +128,25 @@ type stats struct {
 	framesTotal   int
 }
 
+type frameSpan struct {
+	start        int
+	end          int
+	payloadStart int
+	cmd          uint64
+	tick         uint64
+}
+
+type frameEdit struct {
+	index    int
+	messages int
+	encoded  []byte // full rewritten frame (cmd + tick + size + payload), nil when checkOnly
+}
+
 func repair(data []byte, checkOnly bool) ([]byte, stats, error) {
+	return repairWithWorkers(data, checkOnly, runtime.GOMAXPROCS(0))
+}
+
+func repairWithWorkers(data []byte, checkOnly bool, workers int) ([]byte, stats, error) {
 	var st stats
 	if len(data) < len(demoMagic)+8 {
 		return nil, st, errors.New("file too small to be a CS2 demo")
@@ -135,22 +155,14 @@ func repair(data []byte, checkOnly bool) ([]byte, stats, error) {
 		return nil, st, errors.New("not a PBDEMS2 demo (wrong magic)")
 	}
 
-	// Header: magic + two int32 offsets. Those offsets point at the fileinfo/spawngroups
-	// frames; we keep every frame (only shrinking packet payloads), so they stay valid only if
-	// nothing before them moved. They DO move, so they are rewritten at the end.
+	// Pass 1: index all container frame spans in one fast linear pass.
 	headerLen := len(demoMagic) + 8
-	out := make([]byte, 0, len(data))
-	out = append(out, data[:headerLen]...)
-
-	// Original absolute offsets recorded in the header, so we can remap them.
-	origFileInfo := int(int32(binary.LittleEndian.Uint32(data[len(demoMagic):])))
-	origSpawnGroups := int(int32(binary.LittleEndian.Uint32(data[len(demoMagic)+4:])))
-	newFileInfo, newSpawnGroups := origFileInfo, origSpawnGroups
+	frames := make([]frameSpan, 0, max(64, len(data)/2048))
+	packetIdxs := make([]int, 0, max(64, len(data)/2048))
 
 	pos := headerLen
 	for pos < len(data) {
 		frameStart := pos
-
 		cmd, n, err := readUvarint(data, pos)
 		if err != nil {
 			break // trailing garbage / clean EOF
@@ -169,62 +181,150 @@ func repair(data []byte, checkOnly bool) ([]byte, stats, error) {
 		if uint64(len(data)-pos) < size {
 			break
 		}
-		payload := data[pos : pos+int(size)]
+		payloadStart := pos
 		pos += int(size)
-		st.framesTotal++
 
-		// Remap the header offsets as frames shift.
-		if frameStart == origFileInfo {
-			newFileInfo = len(out)
-		}
-		if frameStart == origSpawnGroups {
-			newSpawnGroups = len(out)
-		}
-
-		compressed := cmd&demIsCompressed != 0
+		idx := len(frames)
+		frames = append(frames, frameSpan{
+			start:        frameStart,
+			end:          pos,
+			payloadStart: payloadStart,
+			cmd:          cmd,
+			tick:         tick,
+		})
 		baseCmd := cmd &^ demIsCompressed
-
-		if baseCmd != demPacket && baseCmd != demSignonPacket && baseCmd != demFullPacket {
-			out = append(out, data[frameStart:pos]...) // untouched, byte-for-byte
-			continue
+		if baseCmd == demPacket || baseCmd == demSignonPacket || baseCmd == demFullPacket {
+			packetIdxs = append(packetIdxs, idx)
 		}
+	}
+	st.framesTotal = len(frames)
+	if len(packetIdxs) == 0 {
+		return nil, st, nil
+	}
 
-		raw := payload
-		if compressed {
-			dec, err := snappy.Decode(nil, payload)
-			if err != nil {
-				out = append(out, data[frameStart:pos]...) // can't read it -> leave it alone
-				continue
+	// Pass 2: decompress & inspect packet-bearing frames in parallel with per-worker scratch buffers.
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > 8 {
+		workers = 8
+	}
+	if workers > len(packetIdxs) {
+		workers = len(packetIdxs)
+	}
+
+	perWorkerEdits := make([][]frameEdit, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		start := w * len(packetIdxs) / workers
+		end := (w + 1) * len(packetIdxs) / workers
+		go func(workerID, lo, hi int) {
+			defer wg.Done()
+			var decBuf []byte
+			var encBuf []byte
+			var edits []frameEdit
+			for _, fIdx := range packetIdxs[lo:hi] {
+				f := frames[fIdx]
+				payload := data[f.payloadStart:f.end]
+				compressed := f.cmd&demIsCompressed != 0
+				baseCmd := f.cmd &^ demIsCompressed
+
+				raw := payload
+				if compressed {
+					dec, err := snappy.Decode(decBuf, payload)
+					if err != nil {
+						continue // can't read it -> leave it alone
+					}
+					decBuf = dec
+					raw = dec
+				}
+
+				newRaw, found, err := stripFromFrame(raw, baseCmd)
+				if err != nil || found == 0 {
+					continue
+				}
+				edit := frameEdit{index: fIdx, messages: found}
+				if !checkOnly {
+					newPayload := newRaw
+					if compressed {
+						encBuf = snappy.Encode(encBuf, newRaw)
+						newPayload = encBuf
+					}
+					frameBytes := make([]byte, 0, len(newPayload)+30)
+					frameBytes = appendUvarint(frameBytes, f.cmd)
+					frameBytes = appendUvarint(frameBytes, f.tick)
+					frameBytes = appendUvarint(frameBytes, uint64(len(newPayload)))
+					frameBytes = append(frameBytes, newPayload...)
+					edit.encoded = frameBytes
+				}
+				edits = append(edits, edit)
 			}
-			raw = dec
-		}
+			perWorkerEdits[workerID] = edits
+		}(w, start, end)
+	}
+	wg.Wait()
 
-		newRaw, found, err := stripFromFrame(raw, baseCmd)
-		if err != nil || found == 0 {
-			out = append(out, data[frameStart:pos]...)
-			continue
+	// Collect ordered edits (workers processed disjoint contiguous ranges of packetIdxs).
+	totalEdits := 0
+	for _, list := range perWorkerEdits {
+		totalEdits += len(list)
+		for _, e := range list {
+			st.messages += e.messages
 		}
-		st.messages += found
-		st.framesTouched++
-		if checkOnly {
-			out = append(out, data[frameStart:pos]...)
-			continue
-		}
-
-		newPayload := newRaw
-		if compressed {
-			newPayload = snappy.Encode(nil, newRaw)
-		}
-		out = appendUvarint(out, cmd)
-		out = appendUvarint(out, tick)
-		out = appendUvarint(out, uint64(len(newPayload)))
-		out = append(out, newPayload...)
+	}
+	st.framesTouched = totalEdits
+	if st.messages == 0 || checkOnly {
+		return nil, st, nil
 	}
 
-	if !checkOnly && st.messages > 0 {
-		binary.LittleEndian.PutUint32(out[len(demoMagic):], uint32(int32(newFileInfo)))
-		binary.LittleEndian.PutUint32(out[len(demoMagic)+4:], uint32(int32(newSpawnGroups)))
+	allEdits := make([]frameEdit, 0, totalEdits)
+	for _, list := range perWorkerEdits {
+		allEdits = append(allEdits, list...)
 	}
+
+	// Pass 3: assemble output copying untouched contiguous byte runs verbatim and remapping
+	// the two absolute header offsets (fileinfo / spawngroups).
+	origFileInfo := int(int32(binary.LittleEndian.Uint32(data[len(demoMagic):])))
+	origSpawnGroups := int(int32(binary.LittleEndian.Uint32(data[len(demoMagic)+4:])))
+	newFileInfo, newSpawnGroups := origFileInfo, origSpawnGroups
+
+	out := make([]byte, 0, len(data))
+	out = append(out, data[:headerLen]...)
+
+	editCursor := 0
+	copyStart := headerLen
+	flushRun := func(runEnd int) {
+		if runEnd > copyStart {
+			out = append(out, data[copyStart:runEnd]...)
+		}
+		copyStart = runEnd
+	}
+
+	for i, f := range frames {
+		// Current output offset for frameStart = len(out) + (f.start - copyStart).
+		outPos := len(out) + (f.start - copyStart)
+		if f.start == origFileInfo {
+			newFileInfo = outPos
+		}
+		if f.start == origSpawnGroups {
+			newSpawnGroups = outPos
+		}
+
+		if editCursor < len(allEdits) && allEdits[editCursor].index == i {
+			flushRun(f.start)
+			out = append(out, allEdits[editCursor].encoded...)
+			copyStart = f.end
+			editCursor++
+		}
+	}
+	// Copy any remaining frames after the last edited frame.
+	if len(frames) > 0 {
+		flushRun(frames[len(frames)-1].end)
+	}
+
+	binary.LittleEndian.PutUint32(out[len(demoMagic):], uint32(int32(newFileInfo)))
+	binary.LittleEndian.PutUint32(out[len(demoMagic)+4:], uint32(int32(newSpawnGroups)))
 	return out, st, nil
 }
 
@@ -238,7 +338,7 @@ func stripFromFrame(raw []byte, baseCmd uint64) ([]byte, int, error) {
 
 	if baseCmd == demFullPacket {
 		// CDemoFullPacket.packet (field 2) wraps a CDemoPacket.
-		for i, f := range fields {
+		for _, f := range fields {
 			if f.num != fieldFullPacketPacket || f.wire != wireBytes {
 				continue
 			}
@@ -246,7 +346,6 @@ func stripFromFrame(raw []byte, baseCmd uint64) ([]byte, int, error) {
 			if err != nil || found == 0 {
 				return nil, 0, err
 			}
-			_ = i
 			return replaceBytesField(fields, fieldFullPacketPacket, inner), found, nil
 		}
 		return nil, 0, nil
@@ -266,11 +365,11 @@ func stripFromFrame(raw []byte, baseCmd uint64) ([]byte, int, error) {
 	return nil, 0, nil
 }
 
-// stripMessages walks the unaligned netmessage bitstream and copies every message through
-// except well-formed type-138 ones.
+// stripMessages walks the unaligned netmessage bitstream. It fast-scans without allocating a
+// bitWriter until a well-formed type-138 message is actually seen (99.98% of frames have none).
 func stripMessages(data []byte) ([]byte, int) {
 	r := newBitReader(data)
-	w := newBitWriter()
+	var w *bitWriter
 	dropped := 0
 
 	for {
@@ -286,8 +385,10 @@ func stripMessages(data []byte) ([]byte, int) {
 		payloadStart := r.pos
 		if r.bitsLeft() < int(size)*8 {
 			// Truncated tail: copy the remainder verbatim and stop.
-			r.pos = msgStart
-			w.copyBits(data, msgStart, r.bitsLeft())
+			if w != nil {
+				r.pos = msgStart
+				w.copyBits(data, msgStart, r.bitsLeft())
+			}
 			break
 		}
 		r.skipBits(int(size) * 8)
@@ -299,11 +400,17 @@ func stripMessages(data []byte) ([]byte, int) {
 			// corrupt the demo far worse than the original bug.
 			pl, ok := readBytesAt(data, payloadStart, int(size))
 			if ok && isWellFormed(pl) {
+				if w == nil {
+					w = newBitWriterCap(len(data))
+					w.copyBits(data, 0, msgStart)
+				}
 				dropped++
 				continue // skip: not copied to the output
 			}
 		}
-		w.copyBits(data, msgStart, msgEnd-msgStart)
+		if w != nil {
+			w.copyBits(data, msgStart, msgEnd-msgStart)
+		}
 	}
 
 	if dropped == 0 {

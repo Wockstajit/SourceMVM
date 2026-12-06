@@ -2112,11 +2112,13 @@ HRESULT STDMETHODCALLTYPE New_CreateVertexShader(ID3D11Device* This, const void*
     // Do not re-enable the old unsynchronized diagnostic bytecode map on compile workers.
     // The foliage observer only reflects verified bindings into shader-owned private data.
     if (SUCCEEDED(result) && ppVertexShader && *ppVertexShader){
-        if (!Filmmaker::SmokeAppearance::CreatingShader()) Filmmaker::SmokeAppearance::NoteVertexShader(*ppVertexShader, pBytecode, BytecodeLength);
-        if (!Filmmaker::WorldWarp::CreatingShader()) Filmmaker::WorldWarp::NoteVertexShader(*ppVertexShader, pBytecode, BytecodeLength);
-        Filmmaker::Environment::NoteFoliageShader(*ppVertexShader, pBytecode, BytecodeLength);
-        Filmmaker::Environment::NoteViewmodelShader(*ppVertexShader, pBytecode, BytecodeLength);
-        Filmmaker::Environment::NoteAnimatedCasterShader(*ppVertexShader, pBytecode, BytecodeLength);
+        try {
+            if (!Filmmaker::SmokeAppearance::CreatingShader()) Filmmaker::SmokeAppearance::NoteVertexShader(*ppVertexShader, pBytecode, BytecodeLength);
+            if (!Filmmaker::WorldWarp::CreatingShader()) Filmmaker::WorldWarp::NoteVertexShader(*ppVertexShader, pBytecode, BytecodeLength);
+            Filmmaker::Environment::NoteFoliageShader(*ppVertexShader, pBytecode, BytecodeLength);
+            Filmmaker::Environment::NoteViewmodelShader(*ppVertexShader, pBytecode, BytecodeLength);
+            Filmmaker::Environment::NoteAnimatedCasterShader(*ppVertexShader, pBytecode, BytecodeLength);
+        } catch (...) {}
     }
     return result;
 }
@@ -2129,9 +2131,11 @@ HRESULT STDMETHODCALLTYPE New_CreatePixelShader(ID3D11Device* This, const void* 
         pClassLinkage, ppPixelShader);
     timing.EngineDone();
     if (SUCCEEDED(result) && ppPixelShader && *ppPixelShader && !Filmmaker::SmokeAppearance::CreatingShader()) {
-        Filmmaker::Environment::NoteAnimatedCasterPixelShader(*ppPixelShader, pBytecode, BytecodeLength);
-        Filmmaker::Environment::NoteNativeMaterialPixelShader(*ppPixelShader, pBytecode, BytecodeLength);
-        Filmmaker::SmokeAppearance::NotePixelShader(*ppPixelShader, pBytecode, BytecodeLength);
+        try {
+            Filmmaker::Environment::NoteAnimatedCasterPixelShader(*ppPixelShader, pBytecode, BytecodeLength);
+            Filmmaker::Environment::NoteNativeMaterialPixelShader(*ppPixelShader, pBytecode, BytecodeLength);
+            Filmmaker::SmokeAppearance::NotePixelShader(*ppPixelShader, pBytecode, BytecodeLength);
+        } catch (...) {}
     }
     return result;
 }
@@ -2142,9 +2146,11 @@ HRESULT STDMETHODCALLTYPE New_CreateComputeShader(ID3D11Device* This, const void
     ID3D11ClassLinkage* linkage, ID3D11ComputeShader** shader) {
     const HRESULT result = g_Old_CreateComputeShader(This, code, bytes, linkage, shader);
     if (SUCCEEDED(result) && shader && *shader) {
-        Filmmaker::Relight::NoteNativeClusterShader(*shader, code, bytes);
-        if (!Filmmaker::SmokeAppearance::CreatingShader())
-            Filmmaker::SmokeAppearance::NoteComputeShader(*shader, code, bytes);
+        try {
+            Filmmaker::Relight::NoteNativeClusterShader(*shader, code, bytes);
+            if (!Filmmaker::SmokeAppearance::CreatingShader())
+                Filmmaker::SmokeAppearance::NoteComputeShader(*shader, code, bytes);
+        } catch (...) {}
     }
     return result;
 }
@@ -2198,7 +2204,6 @@ HRESULT STDMETHODCALLTYPE New_CreateRenderTargetView(  ID3D11Device * This,
                     Filmmaker::WorldWarp::EndDevice();
                     Filmmaker::WorldDecals::EndDevice();
                     Filmmaker::EffectNodes::EndDevice();
-                    Filmmaker::EventFx_EndDevice();
                     AfxContactShadow::EndDevice();
                     AfxRenderPass::EndDevice();
                     if (environmentDeviceChanged)
@@ -2226,7 +2231,6 @@ HRESULT STDMETHODCALLTYPE New_CreateRenderTargetView(  ID3D11Device * This,
                 Filmmaker::WorldWarp::BeginDevice(This);
                 Filmmaker::WorldDecals::BeginDevice(This);
                 Filmmaker::EffectNodes::BeginDevice(This);
-                Filmmaker::EventFx_BeginDevice(This);
                 AfxContactShadow::BeginDevice(This);
                 AfxRenderPass::BeginDevice(This);
                 if (environmentDeviceChanged)
@@ -3864,7 +3868,6 @@ public:
                                 eye, fwd, g_ViewPort.MinDepth, g_ViewPort.MaxDepth, f.time,
                                 pLensCommands ? pLensCommands->PassOrdinal : -1);
                         }
-                        Filmmaker::EventFx_RenderPost(pDeviceContext, pRenderTargetViews[0], f.time);
                         if (Filmmaker::WorldWarp_Active()) {
                             Filmmaker::WorldWarp::Render(pDeviceContext, pRenderTargetViews[0], g_pCurrentDepthStencilView,
                                 f.hasWorldToClip ? f.worldToClip.data() : nullptr,
@@ -5319,6 +5322,39 @@ typedef HRESULT (STDMETHODCALLTYPE * CreateSwapChain_t)( void * This,
 
 CreateSwapChain_t g_OldCreateSwapChain = nullptr;
 
+typedef ULONG (STDMETHODCALLTYPE * SwapChainRelease_t)(void * This);
+SwapChainRelease_t g_OldSwapChainRelease = nullptr;
+
+ULONG STDMETHODCALLTYPE New_SwapChainRelease(void * This) {
+    const bool tracked = (This != nullptr && g_pSwapChain == (IDXGISwapChain *)This);
+    const ULONG refs = g_OldSwapChainRelease(This);
+    if (tracked && refs == 0 && g_pSwapChain == (IDXGISwapChain *)This) {
+        g_pSwapChain = nullptr;
+    }
+    return refs;
+}
+
+void EnsureSwapChainHooks(IDXGISwapChain * pSwapChain) {
+    if (!pSwapChain) return;
+    static std::mutex s_swapChainHookMutex;
+    std::lock_guard<std::mutex> lock(s_swapChainHookMutex);
+    void **vtable = *(void***)pSwapChain;
+    const bool needPresent = (nullptr == g_OldPresent);
+    const bool needRelease = (nullptr == g_OldSwapChainRelease);
+    if (!needPresent && !needRelease) return;
+    if (needPresent) g_OldPresent = (Present_t)vtable[8];
+    if (needRelease) g_OldSwapChainRelease = (SwapChainRelease_t)vtable[2];
+    DetourTransactionBegin();
+    DetourUpdateThread(GetCurrentThread());
+    if (needPresent) DetourAttach(&(PVOID&)g_OldPresent, New_Present);
+    if (needRelease) DetourAttach(&(PVOID&)g_OldSwapChainRelease, New_SwapChainRelease);
+    if (NO_ERROR != DetourTransactionCommit()) {
+        if (needPresent) g_OldPresent = nullptr;
+        if (needRelease) g_OldSwapChainRelease = nullptr;
+        ErrorBox("Failed to detour IDXGISwapChain::Present/Release.");
+    }
+}
+
 HRESULT STDMETHODCALLTYPE New_CreateSwapChain( void * This,
             /* [annotation][in] */ 
             _In_  IUnknown *pDevice,
@@ -5362,14 +5398,7 @@ HRESULT STDMETHODCALLTYPE New_CreateSwapChain( void * This,
             g_pSwapChain = *ppSwapChain;
         else if(Filmmaker::MvmDebugLog_Active())
             Filmmaker::MvmDebugLog_LinefAlways("render.res", "CreateSwapChain from another window class '%ls' not adopted", windowClass);
-        if(nullptr == g_OldPresent) {
-            void **vtable = *(void***)*ppSwapChain;
-            g_OldPresent = (Present_t)vtable[8];
-            DetourTransactionBegin();
-            DetourUpdateThread(GetCurrentThread());
-            DetourAttach(&(PVOID&)g_OldPresent, New_Present);
-            if(NO_ERROR != DetourTransactionCommit()) ErrorBox("Failed to detour IDXGISwapChain::Present.");
-        }
+        EnsureSwapChainHooks(*ppSwapChain);
     }
 
     return result;

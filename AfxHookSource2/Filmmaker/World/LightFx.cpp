@@ -58,8 +58,8 @@ constexpr const char* kLightDirectionBuildPattern =
 // keeping the mutation at the smaller helper means the parent can be observed without
 // touching its large stack frame or persistent scene-light object.
 constexpr const char* kShadowBuildParentPattern =
-	"48 89 54 24 10 55 53 41 54 41 56 48 8d ac 24 ?? ?? ?? ?? "
-	"48 81 ec ?? ?? ?? ?? 48 8b da 4c 8b e1";
+	"48 89 54 24 10 55 41 54 41 56 48 8d ac 24 ?? ?? ?? ?? "
+	"48 81 ec ?? ?? ?? ?? 48 8b 05 ?? ?? ?? ?? 4d 8b f0 4c 8b e1";
 
 // Offsets into the scene light object (arg2). Read straight out of the disassembly.
 constexpr std::ptrdiff_t kOffColorR = 0xE4;

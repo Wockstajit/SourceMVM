@@ -21,6 +21,7 @@ float NativeExposureScale();
 // mips: its mip count. For the wet film's off-screen reflections (EnvironmentReflectionProbes.h).
 ID3D11ShaderResourceView* NativeLiveReflection(unsigned* mips);
 void NoteNativeMaterialPixelShader(ID3D11PixelShader*,const void*,size_t);
+void ShutdownNativeMaterialDerivation();
 // The lighting variants of CS2's material programs are built on a background worker, off CS2's
 // loader threads (EnvironmentNativeMaterial.cpp). For the heartbeat: programs handled, programs
 // still waiting, and the worker's total time.
