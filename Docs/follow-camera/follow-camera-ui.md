@@ -47,13 +47,20 @@ native muzzle point. If a drawn weapon has no such point (for example a knife), 
 rides the grip. Switching back restores the requested gun point. A saved point that is absent from the
 current model stays visible in the Mount dropdown.
 
-**Pick** beside the Mount row (attached player cameras) opens the Bone Picker. The demo pauses and the
-preview turns into an orbit around the player with their skeleton drawn over it: a dot for each common
-joint, lines for the whole skeleton, and every bone with **Show every bone**. Click a dot, or a joint chip
-on the picker's card, to select it; drag the view to circle the player and scroll to move in or out.
-**Camera view** shows the shot the follow camera will hold from that bone, and dragging there swings it
-around the bone. **Use this bone** keeps it and leaves the camera live; **Cancel** puts everything back.
-A bone picked this way shows in the Mount dropdown as `Bone: <joint>`.
+**Pick** beside the Mount row (attached player cameras) opens the Bone Picker. The demo pauses, CS2's
+own HUD leaves the preview, and the preview turns into an orbit around the player with their skeleton
+drawn over it: a round dot for each common joint, lines for the whole skeleton, and a cyan diamond for
+each point of the gun in their hands (the gun body, the muzzle, the shell eject and whatever else the
+model has). You pick in the view itself: click a dot or a diamond to select it, click the name tag over
+another player to switch to them, drag to circle the player and scroll to move in or out. There is no
+list of bones; the player is the list.
+
+One small bar along the top of the preview says who and what is picked, and holds **Overview** /
+**Camera view**, **All bones** (dots for every bone, fingers and twist bones included), **Play**,
+**Cancel** and **Use this bone**. Camera view shows the shot the follow camera will hold from that point,
+and dragging there swings it around the point. Use keeps it and leaves the camera live; Cancel puts
+everything back. A body bone picked this way shows in the Mount dropdown as `Bone: <joint>`, a gun point
+as `Gun: <point>`.
 
 **Lock vertical aim** (Attached) keeps the camera level: it turns with the player's heading but never
 tilts with the mount, which takes the nod and sway out of a head or hand camera.

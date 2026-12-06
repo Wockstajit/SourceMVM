@@ -2047,11 +2047,13 @@ R"TLJS(
         root.visible = false;
         return;
       }
-      applyHudView((hosted || cfgOpen) ? (st.hudView || 'full') : 'full');
+      // The Bone Picker wants the player clear of the gameplay HUD while it is open.
+      var hudView = st.bonePicker ? 'hidden' : (hosted || cfgOpen) ? (st.hudView || 'full') : 'full';
+      applyHudView(hudView);
       // Move the native CS2 gameplay HUD into the same preview rect as the rendered game.
       // This includes radar, score, player strip, health/ammo, inventory and death notices,
       // while excluding our editor/timeline chrome and the docked native demo bar.
-      applyGameHudViewport((hosted || cfgOpen) && !!st.hudScale && (st.hudView || 'full') !== 'hidden', st.previewRect);
+      applyGameHudViewport((hosted || cfgOpen) && !!st.hudScale && hudView !== 'hidden', st.previewRect);
       // Native demo bar visibility: SHOWN in Regular Timeline mode (and in normal play); hidden when
       // a camera/graph overlay is up, our standalone panel is open, or a clean preview frame is
       // needed. Done up here -- BEFORE the hosted-layout early-return below -- so it never flashes

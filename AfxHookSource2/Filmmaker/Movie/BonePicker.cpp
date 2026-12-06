@@ -39,6 +39,8 @@ const char* const kDefaultPivots[] = { "spine_2", "spine_1", "spine_3", "spine_0
 constexpr double kOpenYawFromEyes = 215.0;
 constexpr double kOpenPitch = 10.0;
 constexpr double kOpenDistance = 90.0;
+// A player's name tag floats this far above their head bone.
+constexpr double kTagAboveHead = 14.0;
 
 struct Picker {
 	bool open = false;
@@ -49,6 +51,7 @@ struct Picker {
 	int team = 0;
 	std::string name;
 	std::string selected;
+	bool gun = false;         // `selected` is a bone of the held gun, not of the player
 	FollowOrbit orbit;
 	double fov = 90.0;
 	FollowCameraState saved;
@@ -60,11 +63,16 @@ std::mutex g_mutex;
 Picker g_p;
 // mvm_debug: frames left to log the selected bone as the panel state and the view setup read it.
 std::atomic<int> g_poseProbeFrames{0};
-// The skeleton as view setup read it this frame, under g_mutex. That read matches the model on screen;
-// read again on the main thread, a paused player's bones come back as either of the last two ticks'
-// poses, and the dots jumped beside the body every few frames.
-std::vector<FollowVec3> g_viewPositions;
-std::vector<bool> g_viewValid;
+
+// A skeleton as view setup read it this frame. That read matches the model on screen; read again on
+// the main thread, a paused player's bones come back as either of the last two ticks' poses, and
+// the dots jumped beside the body every few frames.
+struct ViewRead {
+	std::vector<FollowVec3> positions;
+	std::vector<bool> valid;
+};
+// Under g_mutex: the player's skeleton and the held gun's.
+ViewRead g_viewBody, g_viewGun;
 
 bool DemoPlaying() {
 	if (!g_pEngineToClient) return false;
@@ -98,11 +106,40 @@ std::string FindBone(const std::vector<FollowBoneInfo>& bones, const std::string
 	return std::string();
 }
 
-bool OrbitCamera(const Picker& p, FollowVec3& pos, FollowAngles& ang) {
+// The gun point named `id` on this gun, matched without case; '' if the gun has none.
+std::string FindGunPoint(const std::vector<FollowGunPoint>& points, const std::string& id) {
+	for (const auto& point : points) if (0 == _stricmp(point.id.c_str(), id.c_str())) return point.id;
+	return std::string();
+}
+
+// Where the selected bone or gun point is this frame.
+bool ReadSelected(const Picker& p, FollowVec3& pos, FollowAngles& ang) {
 	CEntityInstance* pawn = PickerPawn(p.entity, p.handle);
+	if (!pawn) return false;
+	return p.gun ? FollowReadGunPoint(FollowHeldWeapon(pawn), p.selected, pos, ang) : FollowReadBone(pawn, p.selected, pos, ang);
+}
+
+// Every gun point's world position, in FollowGunPoints order.
+void ReadGunPositions(CEntityInstance* gun, const std::vector<FollowGunPoint>& points, std::vector<FollowVec3>& positions, std::vector<bool>& valid) {
+	positions.assign(points.size(), FollowVec3{});
+	valid.assign(points.size(), false);
+	for (size_t i = 0; i < points.size(); ++i) {
+		FollowAngles ang;
+		valid[i] = FollowReadGunPoint(gun, points[i].id, positions[i], ang);
+	}
+}
+
+std::string GunName(CEntityInstance* gun) {
+	if (!gun) return std::string();
+	const std::string designer = DesignerClass(gun);
+	const std::string cls = designer.empty() ? EntityClass(gun) : designer;
+	return cls.empty() ? std::string("Gun") : PrettyWeaponName(cls);
+}
+
+bool OrbitCamera(const Picker& p, FollowVec3& pos, FollowAngles& ang) {
 	FollowVec3 pivot;
 	FollowAngles boneAngles;
-	if (!pawn || !FollowReadBone(pawn, p.selected, pivot, boneAngles)) return false;
+	if (!ReadSelected(p, pivot, boneAngles)) return false;
 	FollowOrbitView(pivot, p.orbit, pos, ang);
 	return true;
 }
@@ -118,7 +155,7 @@ bool Snap(bool live) {
 	}
 	FollowCamera& follow = FollowCameraRef();
 	if (follow.State().mode != FollowMode::Attach) follow.SetMode(FollowMode::Attach);
-	follow.SetAttachmentName(std::string(kFollowBonePrefix) + g_p.selected);
+	follow.SetAttachmentName(std::string(g_p.gun ? kFollowGunPrefix : kFollowBonePrefix) + g_p.selected);
 	if (!follow.CaptureAttachPose(pos, ang, g_p.fov, false)) return false;
 	if (live && !follow.State().enabled) follow.Preview();
 	return true;
@@ -134,6 +171,37 @@ void SetPreview(bool on) {
 	}
 	std::lock_guard<std::mutex> lock(g_mutex);
 	g_p.preview = on;
+}
+
+// Fills in who `p` looks at and which bone it circles: `want` on the gun or the body when the
+// model has it, else the chest. The orbit opens on the player's front.
+void Aim(Picker& p, int index, CEntityInstance* pawn, const std::vector<FollowBoneInfo>& bones, const std::string& want, bool wantGun) {
+	p.entity = index;
+	p.name.clear();
+	p.team = 0;
+	for (const auto& player : FollowCameraRef().Players()) {
+		if (player.entityIndex != index) continue;
+		p.name = player.name;
+		p.team = player.team;
+	}
+	p.handle = HandleOf(pawn);
+	p.selected.clear();
+	p.gun = false;
+	if (wantGun && !want.empty()) {
+		p.selected = FindGunPoint(FollowGunPoints(FollowHeldWeapon(pawn)), want);
+		p.gun = !p.selected.empty();
+	}
+	if (p.selected.empty() && !want.empty()) p.selected = FindBone(bones, want);
+	for (const char* pivot : kDefaultPivots) {
+		if (!p.selected.empty()) break;
+		p.selected = FindBone(bones, pivot);
+	}
+	if (p.selected.empty()) p.selected = bones.front().name;
+	float eyes[3] = { 0, 0, 0 };
+	if (pawn->GetHealth() > 0) pawn->GetRenderEyeAngles(eyes);
+	p.orbit.yaw = std::isfinite(eyes[1]) ? eyes[1] + kOpenYawFromEyes : kOpenYawFromEyes;
+	p.orbit.pitch = kOpenPitch;
+	p.orbit = FollowOrbitClamp(p.orbit);
 }
 
 void Open() {
@@ -153,28 +221,12 @@ void Open() {
 
 	Picker p;
 	p.open = true;
-	p.entity = st.targetEntityIndex;
-	p.handle = HandleOf(pawn);
 	p.saved = follow.Snapshot();
 	p.fov = std::clamp(std::isfinite(st.fov) ? st.fov : 90.0, 20.0, 120.0);
-	const std::string current = FollowBoneMountName(st.attachmentName);
-	if (!current.empty()) p.selected = FindBone(bones, current);
-	for (const char* pivot : kDefaultPivots) {
-		if (!p.selected.empty()) break;
-		p.selected = FindBone(bones, pivot);
-	}
-	if (p.selected.empty()) p.selected = bones.front().name;
-	for (const auto& player : follow.Players()) {
-		if (player.entityIndex != p.entity) continue;
-		p.name = player.name;
-		p.team = player.team;
-	}
-	float eyes[3] = { 0, 0, 0 };
-	if (pawn->GetHealth() > 0) pawn->GetRenderEyeAngles(eyes);
-	p.orbit.yaw = std::isfinite(eyes[1]) ? eyes[1] + kOpenYawFromEyes : kOpenYawFromEyes;
-	p.orbit.pitch = kOpenPitch;
 	p.orbit.distance = kOpenDistance;
-	p.orbit = FollowOrbitClamp(p.orbit);
+	const bool onGun = FollowIsGunMount(st.attachmentName);
+	Aim(p, st.targetEntityIndex, pawn, bones,
+		onGun ? FollowGunMountName(st.attachmentName) : FollowBoneMountName(st.attachmentName), onGun);
 
 	if (st.enabled) follow.StopPreview("bone picker");
 	p.pausedByUs = DemoPlaying() && !DemoPaused();
@@ -183,10 +235,10 @@ void Open() {
 		std::lock_guard<std::mutex> lock(g_mutex);
 		g_p = p;
 	}
-	MvmDebugLog_Linef("bonepicker.open", "entity=%d handle=%llu bones=%d selected=%s paused=%d",
-		p.entity, (unsigned long long)p.handle, (int)bones.size(), p.selected.c_str(), p.pausedByUs ? 1 : 0);
-	advancedfx::Message("[bonepicker] open on %s (%d bones), circling '%s'.\n",
-		p.name.empty() ? "player" : p.name.c_str(), (int)bones.size(), p.selected.c_str());
+	MvmDebugLog_Linef("bonepicker.open", "entity=%d handle=%llu bones=%d selected=%s gun=%d paused=%d",
+		p.entity, (unsigned long long)p.handle, (int)bones.size(), p.selected.c_str(), p.gun ? 1 : 0, p.pausedByUs ? 1 : 0);
+	advancedfx::Message("[bonepicker] open on %s (%d bones), circling '%s'%s.\n",
+		p.name.empty() ? "player" : p.name.c_str(), (int)bones.size(), p.selected.c_str(), p.gun ? " on the gun" : "");
 }
 
 // `use` keeps the selected bone as the mount and leaves the follow camera live; otherwise the
@@ -201,32 +253,61 @@ void Close(bool use, const char* reason) {
 	}
 	const bool resume = g_p.pausedByUs && DemoPlaying() && DemoPaused();
 	const std::string bone = g_p.selected;
+	const bool gun = g_p.gun;
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);
 		g_p = Picker();
-		g_viewPositions.clear();
-		g_viewValid.clear();
+		g_viewBody = ViewRead();
+		g_viewGun = ViewRead();
 	}
 	if (resume) DemoCmd("demo_resume");
-	MvmDebugLog_Linef("bonepicker.close", "use=%d reason=%s bone=%s resume=%d", use ? 1 : 0, reason, bone.c_str(), resume ? 1 : 0);
-	if (use) advancedfx::Message("[bonepicker] follow camera mounted on bone '%s'.\n", bone.c_str());
+	MvmDebugLog_Linef("bonepicker.close", "use=%d reason=%s bone=%s gun=%d resume=%d", use ? 1 : 0, reason, bone.c_str(), gun ? 1 : 0, resume ? 1 : 0);
+	if (use) advancedfx::Message("[bonepicker] follow camera mounted on %s bone '%s'.\n", gun ? "gun" : "player", bone.c_str());
 	else advancedfx::Message("[bonepicker] closed (%s); follow camera restored.\n", reason);
 }
 
-void Select(const std::string& name) {
+void Select(const std::string& name, bool gun) {
 	if (!g_p.open || name.empty()) return;
 	CEntityInstance* pawn = PickerPawn(g_p.entity, g_p.handle);
 	std::vector<FollowBoneInfo> bones;
-	const std::string found = (pawn && FollowBoneTable(pawn, bones)) ? FindBone(bones, name) : std::string();
+	const std::string found = gun ? FindGunPoint(FollowGunPoints(FollowHeldWeapon(pawn)), name)
+		: (pawn && FollowBoneTable(pawn, bones)) ? FindBone(bones, name) : std::string();
 	if (found.empty()) {
-		advancedfx::Warning("[bonepicker] no bone named '%s'.\n", name.c_str());
+		advancedfx::Warning("[bonepicker] no %s named '%s'.\n", gun ? "gun point" : "player bone", name.c_str());
 		return;
 	}
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);
 		g_p.selected = found;
+		g_p.gun = gun;
 	}
 	if (g_p.preview) Snap(false);
+}
+
+// Moves the picker to another player. Cancel still restores what the follow camera was before the
+// picker opened, the first player included.
+void SwitchPlayer(int index) {
+	if (!g_p.open || index == g_p.entity) return;
+	CEntityInstance* pawn = PickerPawn(index, 0);
+	std::vector<FollowBoneInfo> bones;
+	if (!pawn || !FollowBoneTable(pawn, bones)) {
+		advancedfx::Warning("[bonepicker] no readable skeleton on entity %d.\n", index);
+		return;
+	}
+	const bool wasPreview = g_p.preview;
+	if (wasPreview) SetPreview(false);
+	Picker p = g_p;
+	Aim(p, index, pawn, bones, p.selected, p.gun);
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		g_p = p;
+		g_viewBody = ViewRead();
+		g_viewGun = ViewRead();
+	}
+	// The follow target moves with the picker, so RunFrame's "target changed" check holds.
+	FollowCameraRef().SelectEntity(index);
+	MvmDebugLog_Linef("bonepicker.player", "entity=%d name=%s selected=%s gun=%d", p.entity, p.name.c_str(), p.selected.c_str(), p.gun ? 1 : 0);
+	if (wasPreview) SetPreview(true);
 }
 
 void SetOrbit(const FollowOrbit& orbit) {
@@ -243,18 +324,46 @@ void TogglePlay() {
 	DemoCmd(DemoPaused() ? "demo_resume" : "demo_pause");
 }
 
-void PrintBones() {
-	CEntityInstance* pawn = g_p.open ? PickerPawn(g_p.entity, g_p.handle) : PickerPawn(FollowCameraRef().State().targetEntityIndex, 0);
+void PrintBones(const char* label, CEntityInstance* entity) {
 	std::vector<FollowBoneInfo> bones;
-	if (!pawn || !FollowBoneTable(pawn, bones)) {
-		advancedfx::Warning("[bonepicker] no readable skeleton.\n");
+	if (!entity || !FollowBoneTable(entity, bones)) {
+		advancedfx::Warning("[bonepicker] no readable %s skeleton.\n", label);
 		return;
 	}
 	for (size_t i = 0; i < bones.size(); ++i) {
 		const int parent = bones[i].parent;
-		advancedfx::Message("[bonepicker][bone] %3d %-28s parent=%s\n", (int)i, bones[i].name.c_str(),
+		advancedfx::Message("[bonepicker][%s] %3d %-28s parent=%s\n", label, (int)i, bones[i].name.c_str(),
 			parent >= 0 && parent < (int)bones.size() ? bones[parent].name.c_str() : "-");
 	}
+}
+
+// One skeleton as the panel draws it: [name, parent, x, y, visible] per bone, x and y as fractions
+// of the full frame (Y down), -1 when the bone does not project.
+void WriteSkeleton(std::ostringstream& o, CEntityInstance* entity, const ViewRead& cached, bool haveCamera,
+	const Environment::Matrix& vp, const char* probeWhere) {
+	std::vector<FollowBoneInfo> bones;
+	ViewRead read = cached;
+	// No view-setup read yet (the frame the picker opened or switched): read the bones here once.
+	if (!entity || !FollowBoneTable(entity, bones)) read = ViewRead();
+	else if (read.positions.size() != bones.size() && !FollowReadBonePositions(entity, read.positions, read.valid)) read = ViewRead();
+	if (probeWhere && MvmDebugLog_Active() && g_poseProbeFrames > 0) {
+		for (size_t i = 0; i < bones.size() && i < read.positions.size(); ++i) {
+			if (bones[i].name != g_p.selected) continue;
+			MvmDebugLog_Linef("bonepicker.pose", "where=%s bone=%s pos=(%.3f %.3f %.3f)", probeWhere,
+				bones[i].name.c_str(), read.positions[i].x, read.positions[i].y, read.positions[i].z);
+		}
+	}
+	o << '[';
+	for (size_t i = 0; i < bones.size(); ++i) {
+		Environment::GizmoPoint point;
+		if (haveCamera && i < read.positions.size() && read.valid[i])
+			point = Environment::GizmoProject(vp, { (float)read.positions[i].x, (float)read.positions[i].y, (float)read.positions[i].z });
+		const bool shown = point.visible && point.x >= 0.f && point.x <= 1.f && point.y >= 0.f && point.y <= 1.f;
+		if (i) o << ',';
+		o << "[\"" << JsonEscape(bones[i].name) << "\"," << bones[i].parent << ','
+			<< (shown ? point.x : -1.0f) << ',' << (shown ? point.y : -1.0f) << ',' << (shown ? 1 : 0) << ']';
+	}
+	o << ']';
 }
 
 } // namespace
@@ -266,7 +375,9 @@ void BonePicker_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*
 	if (0 == _stricmp(sub, "open")) Open();
 	else if (0 == _stricmp(sub, "cancel")) Close(false, "cancel");
 	else if (0 == _stricmp(sub, "use")) Close(true, "use");
-	else if (0 == _stricmp(sub, "select")) Select(a4);
+	else if (0 == _stricmp(sub, "select")) Select(a4, false);
+	else if (0 == _stricmp(sub, "selectgun")) Select(a4, true);
+	else if (0 == _stricmp(sub, "player")) SwitchPlayer(atoi(a4));
 	else if (0 == _stricmp(sub, "preview")) SetPreview(argc >= 5 ? atoi(a4) != 0 : !g_p.preview);
 	else if (0 == _stricmp(sub, "orbit")) {
 		if (argc < 6) { advancedfx::Warning("usage: %s follow picker orbit <dx> <dy>\n", cmd); return; }
@@ -276,9 +387,16 @@ void BonePicker_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*
 		orbit.distance = atof(a4);
 		SetOrbit(orbit);
 	} else if (0 == _stricmp(sub, "play")) TogglePlay();
-	else if (0 == _stricmp(sub, "bones")) PrintBones();
+	else if (0 == _stricmp(sub, "bones")) {
+		CEntityInstance* pawn = g_p.open ? PickerPawn(g_p.entity, g_p.handle) : PickerPawn(FollowCameraRef().State().targetEntityIndex, 0);
+		PrintBones("bone", pawn);
+		CEntityInstance* gun = FollowHeldWeapon(pawn);
+		PrintBones("gunbone", gun);
+		for (const auto& point : FollowGunPoints(gun))
+			advancedfx::Message("[bonepicker][gun] %-20s %s %s\n", point.id.c_str(), point.attachment ? "attachment" : "bone", point.label.c_str());
+	}
 	else if (0 == _stricmp(sub, "state")) advancedfx::Message("[bonepicker][state] %s\n", BonePicker_StateJson().c_str());
-	else advancedfx::Warning("usage: %s follow picker open|cancel|use|select <bone>|preview <0|1>|orbit <dx> <dy>|distance <u>|play|bones|state\n", cmd);
+	else advancedfx::Warning("usage: %s follow picker open|cancel|use|select <bone>|selectgun <bone>|player <entity>|preview <0|1>|orbit <dx> <dy>|distance <u>|play|bones|state\n", cmd);
 }
 
 void BonePicker_RunFrame(bool cameraEditorActive) {
@@ -292,48 +410,66 @@ bool BonePicker_IsOpen() { return g_p.open; }
 
 std::string BonePicker_StateJson() {
 	if (!g_p.open) return "{\"open\":false}";
+	CEntityInstance* pawn = PickerPawn(g_p.entity, g_p.handle);
+	CEntityInstance* gun = FollowHeldWeapon(pawn);
 	std::ostringstream o;
 	o << std::fixed << std::setprecision(1);
-	o << "{\"open\":true,\"name\":\"" << JsonEscape(g_p.name) << "\",\"team\":" << g_p.team
+	o << "{\"open\":true,\"entity\":" << g_p.entity << ",\"name\":\"" << JsonEscape(g_p.name) << "\",\"team\":" << g_p.team
 		<< ",\"selected\":\"" << JsonEscape(g_p.selected) << "\""
+		<< ",\"selectedGun\":" << (g_p.gun ? "true" : "false")
+		<< ",\"gunName\":\"" << JsonEscape(GunName(gun)) << "\""
 		<< ",\"distance\":" << g_p.orbit.distance
 		<< ",\"minDistance\":" << kFollowOrbitMinDistance << ",\"maxDistance\":" << kFollowOrbitMaxDistance
 		<< ",\"preview\":" << (g_p.preview ? "true" : "false")
 		<< ",\"playing\":" << (DemoPlaying() && !DemoPaused() ? "true" : "false");
 
-	// Every bone and where it sits on the frame rendered last: [name, parent, x, y, visible], x and
-	// y as fractions of the full frame (Y down), -1 when it does not project.
-	CEntityInstance* pawn = PickerPawn(g_p.entity, g_p.handle);
-	std::vector<FollowBoneInfo> bones;
-	std::vector<FollowVec3> positions;
-	std::vector<bool> valid;
 	Environment::Matrix vp{};
 	Environment::Vec3 eye{};
 	const bool haveCamera = Environment::RenderedCamera(vp, eye);
+	ViewRead body, gunRead;
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);
-		positions = g_viewPositions;
-		valid = g_viewValid;
+		body = g_viewBody;
+		gunRead = g_viewGun;
 	}
-	// No view-setup read yet (the frame the picker opened): read the bones here once.
-	if (!pawn || !FollowBoneTable(pawn, bones)) positions.clear();
-	else if (positions.size() != bones.size() && !FollowReadBonePositions(pawn, positions, valid)) positions.clear();
-	if (MvmDebugLog_Active() && g_poseProbeFrames > 0) {
-		for (size_t i = 0; i < bones.size() && i < positions.size(); ++i) {
-			if (bones[i].name != g_p.selected) continue;
-			MvmDebugLog_Linef("bonepicker.pose", "where=state bone=%s pos=(%.3f %.3f %.3f) eye=(%.3f %.3f %.3f)",
-				bones[i].name.c_str(), positions[i].x, positions[i].y, positions[i].z, eye.x, eye.y, eye.z);
-		}
-	}
-	o << std::setprecision(4) << ",\"bones\":[";
-	for (size_t i = 0; i < bones.size(); ++i) {
+	o << std::setprecision(4) << ",\"bones\":";
+	WriteSkeleton(o, pawn, body, haveCamera, vp, g_p.gun ? nullptr : "state");
+
+	// The gun's points: [id, parent, x, y, visible, label], as the bones plus an English label for
+	// attachments ('' for a bone).
+	const std::vector<FollowGunPoint> points = FollowGunPoints(gun);
+	if (gunRead.positions.size() != points.size()) ReadGunPositions(gun, points, gunRead.positions, gunRead.valid);
+	o << ",\"gun\":[";
+	for (size_t i = 0; i < points.size(); ++i) {
 		Environment::GizmoPoint point;
-		if (haveCamera && i < positions.size() && valid[i])
-			point = Environment::GizmoProject(vp, { (float)positions[i].x, (float)positions[i].y, (float)positions[i].z });
+		if (haveCamera && gunRead.valid[i])
+			point = Environment::GizmoProject(vp, { (float)gunRead.positions[i].x, (float)gunRead.positions[i].y, (float)gunRead.positions[i].z });
 		const bool shown = point.visible && point.x >= 0.f && point.x <= 1.f && point.y >= 0.f && point.y <= 1.f;
 		if (i) o << ',';
-		o << "[\"" << JsonEscape(bones[i].name) << "\"," << bones[i].parent << ','
-			<< (shown ? point.x : -1.0f) << ',' << (shown ? point.y : -1.0f) << ',' << (shown ? 1 : 0) << ']';
+		o << "[\"" << JsonEscape(points[i].id) << "\"," << points[i].parent << ','
+			<< (shown ? point.x : -1.0f) << ',' << (shown ? point.y : -1.0f) << ',' << (shown ? 1 : 0)
+			<< ",\"" << JsonEscape(points[i].label) << "\"]";
+	}
+	o << ']';
+
+	// Every player, for the list on the card, and where the others' name tags sit on the frame:
+	// [entity, name, team, alive, x, y], x and y -1 when the tag is off screen.
+	o << ",\"players\":[";
+	bool first = true;
+	for (const auto& player : FollowCameraRef().Players()) {
+		CEntityInstance* other = PickerPawn(player.entityIndex, 0);
+		if (!other) continue;
+		float x = -1.f, y = -1.f;
+		FollowVec3 head;
+		FollowAngles headAng;
+		if (haveCamera && player.entityIndex != g_p.entity && player.alive && FollowReadBone(other, "head_0", head, headAng)) {
+			const auto point = Environment::GizmoProject(vp, { (float)head.x, (float)head.y, (float)(head.z + kTagAboveHead) });
+			if (point.visible && point.x >= 0.f && point.x <= 1.f && point.y >= 0.f && point.y <= 1.f) { x = point.x; y = point.y; }
+		}
+		if (!first) o << ',';
+		first = false;
+		o << '[' << player.entityIndex << ",\"" << JsonEscape(player.name) << "\"," << player.team << ','
+			<< (player.alive ? 1 : 0) << ',' << x << ',' << y << ']';
 	}
 	o << "]}";
 	return o.str();
@@ -347,27 +483,28 @@ bool BonePicker_ViewSetup(double& x, double& y, double& z, double& pitch, double
 		p.entity = g_p.entity;
 		p.handle = g_p.handle;
 		p.selected = g_p.selected;
+		p.gun = g_p.gun;
 		p.orbit = g_p.orbit;
 		p.fov = g_p.fov;
 		p.preview = g_p.preview;
 	}
 	{
-		std::vector<FollowVec3> positions;
-		std::vector<bool> valid;
+		ViewRead body, gun;
 		CEntityInstance* pawn = PickerPawn(p.entity, p.handle);
-		if (!pawn || !FollowReadBonePositions(pawn, positions, valid)) positions.clear(), valid.clear();
+		if (!pawn || !FollowReadBonePositions(pawn, body.positions, body.valid)) body = ViewRead();
+		CEntityInstance* held = FollowHeldWeapon(pawn);
+		if (held) ReadGunPositions(held, FollowGunPoints(held), gun.positions, gun.valid);
 		std::lock_guard<std::mutex> lock(g_mutex);
-		g_viewPositions.swap(positions);
-		g_viewValid.swap(valid);
+		g_viewBody = std::move(body);
+		g_viewGun = std::move(gun);
 	}
 	if (MvmDebugLog_Active() && g_poseProbeFrames > 0) {
 		--g_poseProbeFrames;
 		FollowVec3 bonePos;
 		FollowAngles boneAng;
-		CEntityInstance* pawn = PickerPawn(p.entity, p.handle);
-		if (pawn && FollowReadBone(pawn, p.selected, bonePos, boneAng))
-			MvmDebugLog_Linef("bonepicker.pose", "where=viewsetup bone=%s pos=(%.3f %.3f %.3f) preview=%d",
-				p.selected.c_str(), bonePos.x, bonePos.y, bonePos.z, p.preview ? 1 : 0);
+		if (ReadSelected(p, bonePos, boneAng))
+			MvmDebugLog_Linef("bonepicker.pose", "where=viewsetup bone=%s gun=%d pos=(%.3f %.3f %.3f) preview=%d",
+				p.selected.c_str(), p.gun ? 1 : 0, bonePos.x, bonePos.y, bonePos.z, p.preview ? 1 : 0);
 	}
 	if (p.preview) return false;
 	FollowVec3 pos;

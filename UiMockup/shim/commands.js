@@ -518,29 +518,55 @@
     ['leg_upper_L', 0, 0, 4, 37], ['leg_lower_L', 19, 1, 4, 20], ['ankle_L', 20, 0, 4, 4], ['ball_L', 21, 5, 4, 1],
     ['leg_upper_R', 0, 0, -4, 37], ['leg_lower_R', 23, 1, -4, 20], ['ankle_R', 24, 0, -4, 4], ['ball_R', 25, 5, -4, 1]
   ];
+  // The held gun's points (FollowGunPoints): its root bone, then the attachments its model has,
+  // [id, parent, x, y, z, label]. In game an MP9 lists weapon, weapon_offset and its attachments.
+  var PICKER_GUN = [
+    ['weapon', -1, 10, -9, 40, ''], ['weapon_offset', 0, 12, -9, 41, ''],
+    ['muzzle_flash', 0, 30, -7, 44, 'Muzzle'], ['shell_eject', 0, 17, -10, 45, 'Shell eject']
+  ];
+  // Other players around the picked one, for the name tags: [entity, name, team, alive, x, y, z].
+  var PICKER_PLAYERS = [
+    [3, 'donk', 2, 1, 0, 0, 72], [5, 'ZywOo', 3, 1, -138, -169, 72], [7, 'm0NESY', 2, 1, -316, -123, 72],
+    [9, 'ropz', 3, 0, -200, 40, 0]
+  ];
   function pickerBoneAt(name) {
     for (var i = 0; i < PICKER_BONES.length; i++) if (PICKER_BONES[i][0] === name) return PICKER_BONES[i];
+    return null;
+  }
+  function pickerGunAt(name) {
+    for (var i = 0; i < PICKER_GUN.length; i++) if (PICKER_GUN[i][0] === name) return PICKER_GUN[i];
     return null;
   }
   // FollowOrbitView + Environment::GizmoProject: the orbit camera around the selected bone, every
   // bone projected into a 16:9 frame (fractions, Y down).
   function pickerProject(pk) {
-    var pivot = pickerBoneAt(pk.selected) || PICKER_BONES[3];
+    var pivot = (pk.selectedGun ? pickerGunAt(pk.selected) : pickerBoneAt(pk.selected)) || PICKER_BONES[3];
     var p = pk.pitch * Math.PI / 180, y = pk.yaw * Math.PI / 180;
     var fwd = [Math.cos(p) * Math.cos(y), Math.cos(p) * Math.sin(y), -Math.sin(p)];
     var right = [Math.sin(y), -Math.cos(y), 0];
     var up = [Math.sin(p) * Math.cos(y), Math.sin(p) * Math.sin(y), Math.cos(p)];
     var cam = [pivot[2] - fwd[0] * pk.distance, pivot[3] - fwd[1] * pk.distance, pivot[4] - fwd[2] * pk.distance];
     var tanX = Math.tan(45 * Math.PI / 180) * (16 / 9) / (4 / 3), tanY = 0.75;
-    pk.bones = PICKER_BONES.map(function (b) {
-      var v = [b[2] - cam[0], b[3] - cam[1], b[4] - cam[2]];
+    function project(x, yy, z) {
+      var v = [x - cam[0], yy - cam[1], z - cam[2]];
       var zc = v[0] * fwd[0] + v[1] * fwd[1] + v[2] * fwd[2];
       var xc = v[0] * right[0] + v[1] * right[1] + v[2] * right[2];
       var yc = v[0] * up[0] + v[1] * up[1] + v[2] * up[2];
-      if (zc <= 1) return [b[0], b[1], -1, -1, 0];
+      if (zc <= 1) return null;
       var fx = 0.5 + 0.5 * xc / (zc * tanX), fy = 0.5 - 0.5 * yc / (zc * tanY);
-      var shown = fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1;
-      return [b[0], b[1], shown ? +fx.toFixed(4) : -1, shown ? +fy.toFixed(4) : -1, shown ? 1 : 0];
+      return fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1 ? [+fx.toFixed(4), +fy.toFixed(4)] : null;
+    }
+    pk.bones = PICKER_BONES.map(function (b) {
+      var s = project(b[2], b[3], b[4]);
+      return [b[0], b[1], s ? s[0] : -1, s ? s[1] : -1, s ? 1 : 0];
+    });
+    pk.gun = PICKER_GUN.map(function (g) {
+      var s = project(g[2], g[3], g[4]);
+      return [g[0], g[1], s ? s[0] : -1, s ? s[1] : -1, s ? 1 : 0, g[5]];
+    });
+    pk.players = PICKER_PLAYERS.map(function (pl) {
+      var s = pl[0] !== pk.entity && pl[3] ? project(pl[4], pl[5], pl[6] + 14) : null;
+      return [pl[0], pl[1], pl[2], pl[3], s ? s[0] : -1, s ? s[1] : -1];
     });
   }
   function followCommand(st, t) {
@@ -556,34 +582,49 @@
       if (pk.open || f.type !== 0 || f.targetIndex < 0) return true;
       var saved = JSON.parse(JSON.stringify(f)); delete saved.picker;
       var current = f.attachment.indexOf('bone:') === 0 ? f.attachment.substring(5) : '';
-      f.picker = { open: true, name: f.targetName, team: 2, selected: pickerBoneAt(current) ? current : 'spine_2',
+      var currentGun = f.attachment.indexOf('gun:') === 0 ? f.attachment.substring(4) : '';
+      f.picker = { open: true, entity: f.targetIndex, name: f.targetName, team: 2,
+                   selected: pickerGunAt(currentGun) ? currentGun : pickerBoneAt(current) ? current : 'spine_2',
+                   selectedGun: !!pickerGunAt(currentGun), gunName: 'MP9',
                    distance: 90, minDistance: 12, maxDistance: 400, preview: false, playing: false,
                    yaw: 215, pitch: 10, saved: saved, pausedByUs: !!st.playing };
       f.enabled = false;
+      st.bonePicker = true; // CameraTimelineHud's "bonePicker": the timeline hides while it is open
       if (st.playing) { st.playing = false; st.paused = true; }
       pickerProject(f.picker);
       return true;
     }
     if (!pk.open) return true;
+    function mount() { return (pk.selectedGun ? 'gun:' : 'bone:') + pk.selected; }
     function close(use) {
-      if (use) { f.mode = 1; f.attachment = 'bone:' + pk.selected; f.enabled = true; }
+      if (use) { f.mode = 1; f.attachment = mount(); f.enabled = true; }
       else { var s = pk.saved; for (var k in s) if (s.hasOwnProperty(k)) f[k] = s[k]; }
       if (pk.pausedByUs && st.paused) { st.playing = true; st.paused = false; }
       f.picker = { open: false };
+      st.bonePicker = false;
     }
     if (c === 'cancel') { close(false); return true; }
     if (c === 'use') { close(true); return true; }
-    if (c === 'select' && pickerBoneAt(t[4])) pk.selected = t[4];
+    if (c === 'select' && pickerBoneAt(t[4])) { pk.selected = t[4]; pk.selectedGun = false; }
+    else if (c === 'selectgun' && pickerGunAt(t[4])) { pk.selected = t[4]; pk.selectedGun = true; }
+    else if (c === 'player') {
+      for (var pi = 0; pi < PICKER_PLAYERS.length; pi++) {
+        var pl = PICKER_PLAYERS[pi];
+        if (pl[0] !== num(t[4], -1) || !pl[3]) continue;
+        pk.entity = pl[0]; pk.name = pl[1]; pk.team = pl[2];
+        f.targetIndex = pl[0]; f.targetName = pl[1];
+      }
+    }
     else if (c === 'preview') {
       pk.preview = t.length > 4 ? num(t[4], 0) !== 0 : !pk.preview;
-      if (pk.preview) { f.mode = 1; f.attachment = 'bone:' + pk.selected; }
+      if (pk.preview) { f.mode = 1; f.attachment = mount(); }
       f.enabled = pk.preview;
     } else if (c === 'orbit') {
       pk.yaw = ((pk.yaw - num(t[4], 0) * 0.3) % 360 + 360) % 360;
       pk.pitch = Math.max(-80, Math.min(80, pk.pitch + num(t[5], 0) * 0.3));
     } else if (c === 'distance') pk.distance = Math.max(12, Math.min(400, num(t[4], pk.distance)));
     else if (c === 'play') { st.playing = !st.playing; st.paused = !st.playing; pk.playing = st.playing; }
-    if (pk.preview) f.attachment = 'bone:' + pk.selected;
+    if (pk.preview) f.attachment = mount();
     pickerProject(pk);
     return true;
   }

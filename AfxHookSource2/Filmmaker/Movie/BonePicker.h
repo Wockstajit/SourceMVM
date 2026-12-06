@@ -4,10 +4,12 @@
 //
 // Opened from the Follow inspector's Mount row on a player target. The demo pauses and the view
 // becomes an orbit camera around the player (FollowOrbit): drag to circle them, Distance to move in.
-// Every bone of the player's model is projected onto the view for the panel's dots, and listed by
-// name for its search list (Movie/FollowBones.h).
+// Every bone of the player's model, and of the gun they hold, is projected onto the view for the
+// panel's dots (Movie/FollowBones.h). The other players on screen get a name tag to switch to.
 //
-//   select   picks a bone, from a dot or the list
+//   select   picks a bone of the player, from a dot or the body map
+//   selectgun picks a bone of the gun the player holds ("gunbone:<name>" mounts)
+//   player   moves the picker to another player, keeping the joint when their model has it
 //   preview  shows the attached view: the camera snaps onto the bone with the framing the orbit
 //            shows now, so what you see in the overview is what the attached camera holds
 //   use      keeps that mount and closes, leaving the follow camera live

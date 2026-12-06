@@ -95,13 +95,21 @@ jump.
 
 The **Bone Picker** ([BonePicker.h](../../AfxHookSource2/Filmmaker/Movie/BonePicker.h)) snapshots the
 follow state, pauses the demo and owns the view from `main.cpp`'s view setup with an orbit around the
-selected bone (`FollowOrbitView`). Its state JSON (`st.follow.picker`) carries every bone, read during
-that view setup (the pose the model is drawn with) and projected through the last rendered camera
-(`Environment::RenderedCamera` + `GizmoProject`), which the overlay in
+selected bone (`FollowOrbitView`). Its state JSON (`st.follow.picker`) carries every bone, every point
+of the held gun (`FollowGunPoints`: the gun's own bones without the holder's hand bones, then the
+attachments its model answers to, aliases left out) and a name tag position over each other living
+player. Positions are read during that view setup (the pose the model is drawn with) and projected
+through the last rendered camera (`Environment::RenderedCamera` + `GizmoProject`), which the overlay in
 [CameraEditorBonePickerJs.h](../../AfxHookSource2/Filmmaker/Panorama/CameraEditorBonePickerJs.h) maps
-into the preview rect. Camera view and Use save the orbit pose as the attach framing through
-`CaptureAttachPose`, so the attached camera holds exactly what the orbit showed. Cancel restores the
-snapshot.
+into the preview rect. The overlay reads clicks from both the OS-cursor feed and Panorama's own click
+on its layer, since a quick click can start and end between two reads of the feed. While it is open
+CameraTimelineHud reports `bonePicker`, which hides CS2's gameplay HUD in the preview. Camera view and
+Use save the orbit pose as the attach framing through `CaptureAttachPose`, so the attached camera holds
+exactly what the orbit showed. Cancel restores the snapshot.
+
+A `gun:<point>` mount resolves on the pawn's active weapon (`FollowHeldWeapon`) every frame
+(`FollowReadGunPoint`: `LookupAttachment` and `GetAttachment`, else the gun's bone), so it follows a
+weapon switch to the new gun's point of the same name.
 
 Missing body mounts hold the last camera pose. A requested weapon attachment survives target changes and
 swaps. Native `muzzle`/`muzzle_flash` and `shell_eject`/`eject` aliases are retried. A drawn knife without

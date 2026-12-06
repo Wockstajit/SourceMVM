@@ -50,26 +50,29 @@ The Follow inspector only exists inside the camera editor workspace.
 | `follow mode lockon` / `attach` | Turret or ride-along. This is orthogonal to type. |
 | `follow weaponsource auto` / `held` / `dropped` | For Weapon targets: auto-pick, the player's active weapon, or the ground entity. |
 | `follow weaponplayer <pawnIndex>` | For Weapon targets: scope the candidate and held-weapon list to one player's pawn index. |
-| `follow bone <name>` / `follow attachment <name>` | Attach point name (e.g. `head`, `pelvis`, a weapon muzzle point). Only points the model actually exposes resolve. `bone:<skeleton bone>` (e.g. `bone:hand_R`; case does not matter) mounts on any bone of a player's skeleton, through death on the ragdoll. |
+| `follow bone <name>` / `follow attachment <name>` | Attach point name (e.g. `head`, `pelvis`, a weapon muzzle point). Only points the model actually exposes resolve. `bone:<skeleton bone>` (e.g. `bone:hand_R`; case does not matter) mounts on any bone of a player's skeleton, through death on the ragdoll. `gun:<point>` (e.g. `gun:muzzle_flash`, `gun:weapon`) mounts on a point of the gun the player is holding: an attachment of its model, else a bone of its skeleton. With nothing in their hands it reports `no-gun` and the lost-target policy applies. |
 | `follow levelaim [0\|1]` | Attached only: lock vertical aim. The mount keeps the player's heading but never pitches or rolls, so a head or hand mount does not nod or tilt. No argument toggles it. Turning it on or off keeps the camera where it is. |
 
 ## Bone Picker
 
 Opened from the Mount row's **Pick** button on an attached player camera. The demo pauses (if it was
 playing) and the view becomes an orbit camera around the selected bone, with every bone of the player's
-model drawn over the preview. Closing the Camera Editor, the player going away or another target cancels.
+model and every point of their gun drawn over the preview. Closing the Camera Editor, the player going
+away or another target cancels.
 
 | Command | Effect |
 |---|---|
 | `follow picker open` | Open on the current player target. Needs a readable skeleton. |
 | `follow picker select <bone>` | Select a bone by its skeleton name; the orbit turns around it. |
+| `follow picker selectgun <point>` | Select a point of the held gun (an id from the state's `gun` list); Use mounts `gun:<point>`. |
+| `follow picker player <entity>` | Switch the picker, and the follow target, to another living player. The selected bone carries over when their model has it. |
 | `follow picker orbit <dx> <dy>` | Circle the player by a drag of `dx`, `dy` screen pixels (0.3° a pixel). |
 | `follow picker distance <u>` | Orbit distance, 12 to 400 units. |
 | `follow picker preview <0\|1>` | Camera view: mounts the follow camera on the bone with the framing the orbit shows, and shows it. |
 | `follow picker play` | Play or pause the demo while the picker is open. |
 | `follow picker use` | Keep the bone and that framing, leave the follow camera live, and close. |
 | `follow picker cancel` | Put the follow camera back exactly as it was (mount, framing, Live state) and close. |
-| `follow picker bones` | Print the player's skeleton: index, name and parent. |
+| `follow picker bones` | Print the player's skeleton (index, name and parent), the held gun's skeleton and its points. |
 | `follow picker state` | Print the picker's state JSON (the panel's `st.follow.picker`). |
 
 Both ways out resume the demo if the picker paused it.
@@ -136,7 +139,7 @@ Framing and tracking values are remembered separately for Lock-on and Attached d
 | Command | Output |
 |---|---|
 | `follow debug <0\|1>` | Per-frame `[followcam][tick]` telemetry on or off. |
-| `follow rtsample [on\|off\|toggle]` | Toggle render-thread follow pose sampling (`FollowCommand.cpp`). |
+| `follow rtsample [on\|off\|toggle]` | Render-thread follow pose sampling (`FollowCommand.cpp`), on by default. `on`, `1` and `true` turn it on, `off` and `0` turn it off, no argument toggles. Off, the camera moves once a tick and the player shakes in the frame. |
 | `follow targetprobe` | Log the selected pawn's attachment availability and resolved positions. |
 | `follow campose` | `[followcam][campose] enabled=<0\|1> mode=<lockon\|attach> type=<…> pos=(x y z) ang=(p y r) fov=<f> target=(x y z).`: the **computed** camera pose and resolved target world position, for asserting that the camera is tracking or attached. |
 | `follow status` | `[followcam] enabled=… hasCamera=… type=… entity=… fov=… offset=(…) look=… pos=… …` |

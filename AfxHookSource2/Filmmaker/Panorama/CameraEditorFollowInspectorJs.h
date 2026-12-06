@@ -250,10 +250,13 @@ R"EDJS(
       var hasCurrent = false;
       for (var oi = 0; oi < options.length; oi++) if (options[oi].id === f.attachment) hasCurrent = true;
       if (f && f.attachment && !hasCurrent) {
-        // A bone picked on the body is not in the attachment list; it names its joint instead.
-        var folBone = folBoneMountName(f.attachment);
+        // A bone picked on the body, or a point of the held gun, is not in the attachment list; it
+        // names its joint or point instead.
+        var folBone = folBoneMountName(f.attachment), folGun = folGunMountName(f.attachment);
         options.unshift(folBone
           ? { id: f.attachment, label: T('Bone: {0}', folBoneLabel(folBone)), kind: '', valid: true }
+          : folGun
+          ? { id: f.attachment, label: T('Gun: {0}', folGunLabel(folGun)), kind: '', valid: true }
           : { id: f.attachment, label: T('{0} (saved; unavailable here)', f.attachment), kind: '', valid: false });
       }
       var opts = [];
