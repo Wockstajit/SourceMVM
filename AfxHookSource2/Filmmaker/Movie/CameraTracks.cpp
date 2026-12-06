@@ -3,6 +3,7 @@
 #include "CameraPath.h"
 #include "TimelinePlayhead.h"
 #include "../Demo/DemoProjectStore.h"
+#include "../Filmmaker.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../FilmmakerCommandUtil.h"
 #include "../Platform/JsonBuilder.h"
@@ -80,6 +81,7 @@ void KeyRange(int track, int& first, int& last) {
 }
 
 void Save() {
+	if (g_demo.empty()) g_demo = PlayingDemoPath();
 	if (g_demo.empty()) return;
 	// One track and no cuts is a plain camera path: the campath section says everything.
 	if (g_slots.size() <= 1 && g_cuts.empty()) {

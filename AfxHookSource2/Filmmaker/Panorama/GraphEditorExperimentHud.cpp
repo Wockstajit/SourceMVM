@@ -21,6 +21,7 @@
 #include "../Movie/DemoTimescale.h" // one demo speed, shared by all three scrubbers
 #include "../Movie/SceneKeys.h"
 #include "../Movie/CamPathShake.h" // the "Camera shake" rows (the path's and camera objects')
+#include "../Movie/CameraTracks.h" // CameraTracks_StateJson: cut markers on the ruler/overview
 #include "../Movie/SceneRig.h"     // SceneRig_ObjectName: a camera object's layer name
 #include "../Environment/EnvironmentScene.h" // ObjectSummaries: the camera objects
 #include "../Platform/JsonBuilder.h"         // JsonBuilder::Escape
@@ -463,6 +464,7 @@ std::string GraphEditorExperimentHud::BuildStateJson() {
 	// The camera path's own playback (Space / the toolbar's play), separate from the demo's.
 	o << ",\"scrubCache\":" << (ScrubFrameCache_Enabled() ? "true" : "false");
 	o << ",\"pathPlaying\":" << ((CameraPathRef().IsPlaying() || CameraPathRef().PlaybackPending()) ? "true" : "false");
+	o << ",\"tracks\":" << CameraTracks_StateJson();
 	// The render range (work area) the ruler draws and drags, RESOLVED (Full demo / Path / Round /
 	// Custom all become ticks here). Out is exclusive, the same convention `render range custom` takes.
 	{

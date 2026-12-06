@@ -1396,7 +1396,7 @@ R"TLJS(
       }
       var x0 = Number(rect[0]), y0 = Number(rect[1]), x1 = Number(rect[2]), y1 = Number(rect[3]);
       if (!(isFinite(x0) && isFinite(y0) && isFinite(x1) && isFinite(y1) && x1 > x0 && y1 > y0)) {
-        noteHudBreak('bad-rect', 'rect=' + rect.join(' '));
+        noteHudBreak('bad-rect', 'rect=' + (Array.isArray(rect) ? rect.join(' ') : JSON.stringify(rect)));
         restoreHudViewport(); return;
       }
       noteHudBreak('', '');
@@ -1673,6 +1673,126 @@ R"TLJS(
     }
 )TLJS"
 R"TLJS(
+    // ===================== ZOOM / SCROLL MINI-MAP ========================
+    // Maps the full camera path range [st.tickMin..st.tickMax] with key dots, cut ticks, playhead
+    // and a draggable view box [viewF0..viewF1]. Default 0..1 = whole path.
+    var viewF0 = 0, viewF1 = 1, mmDrag = null, mmWasDown = false, lastMmSig = '';
+    var MM_BTNS_W = 98;
+    var mmRow = mk('Panel', tl); mmRow.style.flowChildren = 'right'; mmRow.style.width = TLW + 'px';
+    mmRow.style.height = '18px'; mmRow.style.marginTop = '4px';
+    var mmTrack = mk('Panel', mmRow); mmTrack.hittest = true;
+    mmTrack.style.width = Math.max(120, TLW - MM_BTNS_W) + 'px'; mmTrack.style.height = '14px';
+    mmTrack.style.verticalAlign = 'center'; mmTrack.style.borderRadius = '3px';
+    mmTrack.style.backgroundColor = '#10141aff'; mmTrack.style.border = '1px solid #ffffff1a';
+    mmTrack.style.overflow = 'clip';
+    var mmDots = mk('Panel', mmTrack); mmDots.hittest = false;
+    mmDots.style.position = '0px 0px 0px'; mmDots.style.width = '100%'; mmDots.style.height = '100%';
+    var mmView = mk('Panel', mmTrack); mmView.hittest = false;
+    mmView.style.position = '0px 0px 0px'; mmView.style.height = '12px';
+    mmView.style.backgroundColor = '#f0b32322'; mmView.style.border = '1px solid #f0b32388';
+    mmView.style.borderRadius = '2px';
+    var mmPlay = mk('Panel', mmTrack); mmPlay.hittest = false;
+    mmPlay.style.position = '0px 0px 0px'; mmPlay.style.width = '1px'; mmPlay.style.height = '12px';
+    mmPlay.style.backgroundColor = '#ff5a5aee';
+    function mmMiniBtn(caption, onClick, w) {
+      var b = btn(mmRow, caption, onClick, S.label);
+      b.style.width = w + 'px'; b.style.height = '16px'; b.style.marginLeft = '4px'; b.style.marginRight = '0px';
+      b.style.paddingTop = '0px'; b.style.paddingBottom = '0px'; b.style.paddingLeft = '0px'; b.style.paddingRight = '0px';
+      b.__lbl.style.fontSize = '10px'; b.__lbl.style.width = '100%'; b.__lbl.style.textAlign = 'center';
+      b.__lbl.style.verticalAlign = 'center';
+      return b;
+    }
+    function zoomView(factor) {
+      var span = Math.max(0.04, Math.min(1, (viewF1 - viewF0) * factor));
+      var mid = (viewF0 + viewF1) * 0.5;
+      if (st && st.tickMax > st.tickMin) {
+        var pf = clamp01((activeTick() - st.tickMin) / (st.tickMax - st.tickMin));
+        if (pf >= viewF0 && pf <= viewF1) mid = pf;
+      }
+      var f0 = Math.max(0, Math.min(1 - span, mid - span * 0.5));
+      viewF0 = f0; viewF1 = f0 + span;
+      lastTlSig = ''; lastRenderRangeSig = ''; lastHeadPx = -1; lastMmSig = '';
+    }
+    var mmOutBtn = mmMiniBtn('−', function () { zoomView(1.5); }, 24);
+    var mmInBtn = mmMiniBtn('+', function () { zoomView(1 / 1.5); }, 24);
+    var mmFitBtn = mmMiniBtn(T('Fit'), function () {
+      viewF0 = 0; viewF1 = 1; lastTlSig = ''; lastRenderRangeSig = ''; lastHeadPx = -1; lastMmSig = '';
+    }, 38);
+    function viewSpan() {
+      var full0 = st ? st.tickMin : 0, full1 = st ? st.tickMax : 1;
+      if (full1 <= full0) full1 = full0 + 1;
+      var d = full1 - full0;
+      var t0 = full0 + viewF0 * d, t1 = full0 + viewF1 * d;
+      if (t1 <= t0) t1 = t0 + 1;
+      return { t0: t0, t1: t1, full0: full0, full1: full1 };
+    }
+    function pumpMiniMap(mx, my, lmb) {
+      var tw = Math.max(120, TLW - MM_BTNS_W);
+      if (lmb && !mmWasDown) {
+        var r = mmTrack.GetPositionWithinWindow && mmTrack.GetPositionWithinWindow();
+        var sx = mmTrack.actualuiscale_x || 1, sy = mmTrack.actualuiscale_y || 1;
+        var w = (mmTrack.actuallayoutwidth || tw * sx), h = (mmTrack.actuallayoutheight || 14 * sy);
+        if (r && mx >= r.x && mx <= r.x + w && my >= r.y - 3 && my <= r.y + h + 3) {
+          var f = clamp01((mx - r.x) / Math.max(1, w));
+          var span = viewF1 - viewF0;
+          if (span < 0.999) {
+            if (Math.abs(f - viewF0) * tw < 7) mmDrag = { mode: 'left', r: r, w: w };
+            else if (Math.abs(f - viewF1) * tw < 7) mmDrag = { mode: 'right', r: r, w: w };
+            else if (f >= viewF0 && f <= viewF1) mmDrag = { mode: 'pan', r: r, w: w, off: f - viewF0, span: span };
+            else {
+              var nf0 = clamp01(Math.min(1 - span, Math.max(0, f - span * 0.5)));
+              viewF0 = nf0; viewF1 = nf0 + span;
+              mmDrag = { mode: 'pan', r: r, w: w, off: span * 0.5, span: span };
+              lastTlSig = ''; lastRenderRangeSig = ''; lastHeadPx = -1; lastMmSig = '';
+            }
+          }
+        }
+      } else if (lmb && mmDrag) {
+        var f2 = clamp01((mx - mmDrag.r.x) / Math.max(1, mmDrag.w));
+        if (mmDrag.mode === 'pan') {
+          var p0 = Math.max(0, Math.min(1 - mmDrag.span, f2 - mmDrag.off));
+          if (Math.abs(p0 - viewF0) > 1e-4) {
+            viewF0 = p0; viewF1 = p0 + mmDrag.span;
+            lastTlSig = ''; lastRenderRangeSig = ''; lastHeadPx = -1; lastMmSig = '';
+          }
+        } else if (mmDrag.mode === 'left') {
+          var l0 = Math.max(0, Math.min(viewF1 - 0.04, f2));
+          if (Math.abs(l0 - viewF0) > 1e-4) { viewF0 = l0; lastTlSig = ''; lastRenderRangeSig = ''; lastHeadPx = -1; lastMmSig = ''; }
+        } else if (mmDrag.mode === 'right') {
+          var r1 = Math.min(1, Math.max(viewF0 + 0.04, f2));
+          if (Math.abs(r1 - viewF1) > 1e-4) { viewF1 = r1; lastTlSig = ''; lastRenderRangeSig = ''; lastHeadPx = -1; lastMmSig = ''; }
+        }
+      } else if (!lmb) {
+        mmDrag = null;
+      }
+      mmWasDown = !!lmb;
+    }
+    function renderMiniMap(shownTick) {
+      var tw = Math.max(120, TLW - MM_BTNS_W);
+      var sp = viewSpan();
+      var vx = Math.round(viewF0 * tw), vw = Math.max(8, Math.round((viewF1 - viewF0) * tw));
+      mmView.style.position = vx + 'px 0px 0px'; mmView.style.width = vw + 'px';
+      var px = Math.round(clamp01(frac(shownTick, sp.full0, sp.full1)) * tw);
+      mmPlay.style.position = px + 'px 0px 0px';
+      var cuts = (st && st.tracks && st.tracks.cuts) || [];
+      var mSig = tw + ':' + sp.full0 + ':' + sp.full1 + ':' + (st.markers ? st.markers.map(function (m) { return m.tick; }).join(',') : '')
+        + ':' + cuts.map(function (c) { return c.tick; }).join(',');
+      if (mSig === lastMmSig) return;
+      lastMmSig = mSig;
+      mmDots.RemoveAndDeleteChildren();
+      if (st.markers) for (var i = 0; i < st.markers.length; i++) {
+        var dx = Math.round(clamp01(frac(st.markers[i].tick, sp.full0, sp.full1)) * (tw - 3));
+        var d = mk('Panel', mmDots); d.hittest = false;
+        d.style.position = dx + 'px 4px 0px'; d.style.width = '3px'; d.style.height = '4px';
+        d.style.backgroundColor = S.accent;
+      }
+      for (var ci = 0; ci < cuts.length; ci++) {
+        var cx = Math.round(clamp01(frac(cuts[ci].tick, sp.full0, sp.full1)) * (tw - 2));
+        var cd = mk('Panel', mmDots); cd.hittest = false;
+        cd.style.position = cx + 'px 1px 0px'; cd.style.width = '2px'; cd.style.height = '10px';
+        cd.style.backgroundColor = '#59d1b5ee';
+      }
+    }
 )TLJS"
 R"TLJS(
     // ===================== SHARED KEYFRAME FOOTER =======================
@@ -1812,7 +1932,8 @@ R"TLJS(
     function rebuildTimelineDiamonds() {
       diamWrap.RemoveAndDeleteChildren();
       if (!st) return;
-      var t0 = st.tickMin, t1 = st.tickMax; if (t1 <= t0) t1 = t0 + 1;
+      var sp = viewSpan();
+      var t0 = sp.t0, t1 = sp.t1;
       // Half the rotated diagonal (14 * sqrt2 / 2) plus the border: the clamp margin that keeps
       // the first/last keys' full shape inside the strip instead of half a diamond off each end.
       var DIAM = 14, EDGE = DIAM * 0.7071 + 1;
@@ -1838,7 +1959,9 @@ R"TLJS(
       // right-clicking opens its shake menu on EVERY inspector tab: in SCENE KEYS they used to be
       // read-only, which read as "clicking the diamonds does nothing" whenever that tab was open.
       if (st.markers) for (var i = 0; i < st.markers.length; i++) (function (i) {
-        var x = frac(st.markers[i].tick, t0, t1) * TLW;
+        var mt = st.markers[i].tick;
+        if (mt < t0 - 0.5 || mt > t1 + 0.5) return;
+        var x = frac(mt, t0, t1) * TLW;
         var cx = Math.min(Math.max(x, EDGE), TLW - EDGE);
         var sel = (i === st.selected);
         diamond(diamWrap, cx, camCY, DIAM, sel, function () {
@@ -1855,6 +1978,26 @@ R"TLJS(
           d.style.backgroundColor = '#10141aee';
         }
       })(i);
+      // Camera cut markers (teal bar + camera tag, Movie/CameraTracks.h).
+      var trCuts = (st.tracks && st.tracks.cuts) || [];
+      var trList = (st.tracks && st.tracks.list) || [];
+      for (var ci = 0; ci < trCuts.length; ci++) (function (c) {
+        if (c.tick < t0 - 0.5 || c.tick > t1 + 0.5) return;
+        var kx = Math.min(Math.max(frac(c.tick, t0, t1) * TLW, 2), TLW - 2);
+        var cname = (trList[c.track] && trList[c.track].name) ? trList[c.track].name : '?';
+        var bar = mk('Panel', diamWrap); bar.hittest = false;
+        bar.style.position = (kx - 1).toFixed(1) + 'px 0px 0px';
+        bar.style.width = '2px'; bar.style.height = '22px';
+        bar.style.backgroundColor = '#59d1b5ee';
+        var tag = mk('Panel', diamWrap); tag.hittest = true;
+        tag.style.position = Math.max(0, Math.min(TLW - 48, kx + 3)).toFixed(1) + 'px 2px 0px';
+        tag.style.height = '14px'; tag.style.paddingLeft = '4px'; tag.style.paddingRight = '4px';
+        tag.style.borderRadius = '2px'; tag.style.backgroundColor = '#0f2421ee';
+        tag.style.border = '1px solid #59d1b588';
+        var tl2 = lbl(tag, cname, '#59d1b5ff', 9); tl2.hittest = false;
+        tl2.style.fontWeight = 'bold'; tl2.style.whiteSpace = 'nowrap'; tl2.style.verticalAlign = 'center';
+        tag.SetPanelEvent('onactivate', function () { cmd('mirv_filmmaker camtl scrub ' + c.tick); });
+      })(trCuts[ci]);
       if (!sceneMode) return;
       var events = (st.sceneKeys && st.sceneKeys.events) || [];
       var selEv = (st.sceneKeys && st.sceneKeys.selectedEvent != null) ? st.sceneKeys.selectedEvent : -1;
@@ -1874,7 +2017,8 @@ R"TLJS(
       if (!st) return;
       var active = !!(st.renderRangeActive && st.renderInTick < st.renderOutTickExclusive);
       if (!active && (!st.renderInTick || !st.renderOutTickExclusive || st.renderInTick >= st.renderOutTickExclusive)) return;
-      var t0 = st.tickMin, t1 = st.tickMax; if (t1 <= t0) t1 = t0 + 1;
+      var spR = viewSpan();
+      var t0 = spR.t0, t1 = spR.t1;
       // This bar now spans the CAMERA PATH, not the demo, so a render range set somewhere else in
       // the demo simply has no position here. Drawing it anyway put the flags off-panel (or
       // pinned to an edge, implying a boundary that is not there). No overlap = nothing to draw;
@@ -1975,7 +2119,9 @@ R"TLJS(
 	railWrap.style.width = contentW + 'px';
 	railBg.style.width = contentW + 'px';
 	headWrap.style.width = contentW + 'px';
-	lastTlSig = ''; lastRenderRangeSig = ''; // force relayout at new W
+	mmRow.style.width = contentW + 'px';
+	mmTrack.style.width = Math.max(120, contentW - MM_BTNS_W) + 'px';
+	lastTlSig = ''; lastRenderRangeSig = ''; lastMmSig = ''; // force relayout at new W
       } catch (e) { $.Msg('[camtl] applyLayout error: ' + e + '\n'); }
     }
 
@@ -2204,6 +2350,7 @@ R"TLJS(
       // The scrubber has no mouse-move event to work from (nothing in this HUD context does), so it
       // is driven from the raw cursor the C++ side publishes on our state, once per frame.
       speedScrub.pump(st.mx || 0, st.my || 0, !!st.lmb);
+      pumpMiniMap(st.mx || 0, st.my || 0, !!st.lmb);
 
       var freeze = (st.timing === 'Freeze');
       tl.visible = true;
@@ -2217,7 +2364,8 @@ R"TLJS(
       hInfo.text = st.selected >= 0 ? T('{0}  ·  #{1} selected', keysText, st.selected + 1) : keysText;
       if (!clearConfirm) { clearBtn.__lbl.text = T('Clear'); clearBtn.__lbl.style.color = S.value; }
 
-      var t0 = st.tickMin, t1 = st.tickMax; if (t1 <= t0) t1 = t0 + 1;
+      var spR = viewSpan();
+      var t0 = spR.t0, t1 = spR.t1;
       scrubT0 = t0; scrubT1 = t1;
       var shownTick = activeTick();
       var headFrac = clamp01((shownTick - t0) / (t1 - t0));
@@ -2258,12 +2406,15 @@ R"TLJS(
 	  ? st.sceneKeys.events.map(function (e) { return e.tick + '.' + ((e.fields && e.fields.length) || 0); }).join(',')
 	  : '';
 	var sceneSel = (st.sceneKeys && st.sceneKeys.selectedEvent != null) ? st.sceneKeys.selectedEvent : -1;
-	var sig = st.tickMin + ':' + st.tickMax + ':' + st.selected + ':'
+	var cutSig = ((st.tracks && st.tracks.cuts) || []).map(function (c) { return c.tick + '.' + c.track; }).join(',');
+	var viewSig = viewF0.toFixed(4) + ':' + viewF1.toFixed(4);
+	var sig = st.tickMin + ':' + st.tickMax + ':' + viewSig + ':' + st.selected + ':'
 	  + (st.markers ? st.markers.map(function (m) { return m.tick; }).join(',') : '')
-	  + ':' + shakeSig + ':' + (st.uiEditorInspector || '') + ':' + sceneEvSig + ':' + sceneSel;
+	  + ':' + shakeSig + ':' + cutSig + ':' + (st.uiEditorInspector || '') + ':' + sceneEvSig + ':' + sceneSel;
 	if (sig !== lastTlSig) { lastTlSig = sig; rebuildTimelineDiamonds(); }
-	var rSig = (st.renderInTick||0) + ':' + (st.renderOutTickExclusive||0) + ':' + (st.tickMin||0) + ':' + (st.tickMax||0);
+	var rSig = (st.renderInTick||0) + ':' + (st.renderOutTickExclusive||0) + ':' + (st.tickMin||0) + ':' + (st.tickMax||0) + ':' + viewSig;
 	if (rSig !== lastRenderRangeSig) { lastRenderRangeSig = rSig; rebuildRenderRangeHandles(); }
+      renderMiniMap(shownTick);
 
       updateKeys(freeze);
       renderShakeMenu(); // keeps the open menu in step with what the engine actually stored
@@ -2302,6 +2453,7 @@ R"TLJS(
       var n = parseInt(w, 10);
       dockInspWOverride = (isFinite(n) && n > 0) ? n : 0;
     };
+    api.closeShakeMenu = function () { closeShakeMenu(); return 'ok'; };
     api.wheel = function (notches) {
       var n = parseInt(notches, 10);
       if (!isFinite(n) || n === 0) return;

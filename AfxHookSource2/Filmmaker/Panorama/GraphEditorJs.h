@@ -3143,6 +3143,22 @@ R"GEJS(
           l.style.fontFamily = S.fontMonodigit; l.style.position = (x + 4).toFixed(0) + 'px 9px 0px';
         }
       }
+      // Camera cut markers (teal line + camera name chip, Movie/CameraTracks.h).
+      var trCuts = (st && st.tracks && st.tracks.cuts) || [];
+      var trList = (st && st.tracks && st.tracks.list) || [];
+      for (var ki = 0; ki < trCuts.length; ki++) {
+        var kc = trCuts[ki], kx = tickToX(kc.tick);
+        if (kx < -6 || kx > G.tw + 6) continue;
+        var kname = (trList[kc.track] && trList[kc.track].name) ? trList[kc.track].name : '?';
+        box(rulerLayer, kx - 1, 0, 2, RULER_H, '#59d1b5ee');
+        var chip = mk('Panel', rulerLayer); chip.hittest = false;
+        chip.style.position = Math.max(0, Math.min(G.tw - 48, kx + 3)).toFixed(0) + 'px 1px 0px';
+        chip.style.height = '13px'; chip.style.paddingLeft = '4px'; chip.style.paddingRight = '4px';
+        chip.style.borderRadius = '2px'; chip.style.backgroundColor = '#0f2421ee';
+        chip.style.border = '1px solid #59d1b588';
+        var cl = lbl(chip, kname, '#59d1b5ff', 9); cl.hittest = false;
+        cl.style.fontWeight = 'bold'; cl.style.whiteSpace = 'nowrap'; cl.style.verticalAlign = 'center';
+      }
     }
     function drawOverviewKeys() {
       ovKeyLayer.RemoveAndDeleteChildren();
@@ -3150,6 +3166,11 @@ R"GEJS(
       for (var i = 0; i < e.length; i++) {
         var x = domToX(e[i].t); if (x < 0 || x > G.ow) continue;
         box(ovKeyLayer, x, 5, 1, 4, e[i].sel ? S.sel : S.ovKey);
+      }
+      var trCuts = (st && st.tracks && st.tracks.cuts) || [];
+      for (var ci = 0; ci < trCuts.length; ci++) {
+        var cx = domToX(trCuts[ci].tick); if (cx < 0 || cx > G.ow) continue;
+        box(ovKeyLayer, cx, 1, 2, 12, '#59d1b5ee');
       }
     }
     var navSig = '', sbThumbX0 = 0, sbThumbW = 10;
@@ -3160,8 +3181,9 @@ R"GEJS(
       var frac = Math.max(0, Math.min(1, (view.t0 - d.t0) / domSpan)), thumbX = Math.min(trackW - thumbW, frac * trackW);
       var sbr = panelRect(sbTrack);
       if (sbr) { sbThumbX0 = sbr.x0 + thumbX; sbThumbW = thumbW; }
+      var cutSig = ((st && st.tracks && st.tracks.cuts) || []).map(function (c) { return c.tick + '.' + c.track; }).join(',');
       var sig = [vr.x0.toFixed(1), vr.x1.toFixed(1), px.toFixed(1), thumbX.toFixed(1), thumbW.toFixed(1), G.tw,
-                 rt ? rt.a + '-' + rt.b : '-', view.t0.toFixed(2), view.t1.toFixed(2)].join(',');
+                 rt ? rt.a + '-' + rt.b : '-', view.t0.toFixed(2), view.t1.toFixed(2), cutSig].join(',');
       if (sig === navSig) return;
       navSig = sig;
       ovLeftGrip.style.position = Math.max(0, Math.min(G.ow - 6, vr.x0 - 1)).toFixed(1) + 'px 1px 0px';
@@ -3186,7 +3208,7 @@ R"GEJS(
       setText(viewTxt, T('Showing {0} – {1} of {2}', fmtTimeShort(view.t0), fmtTimeShort(view.t1), fmtTimeShort(d.t1)));
       // The ruler's ticks only depend on the window and the width, not on the playhead: during
       // playback this block runs every frame, and rebuilding the ticks there is the expensive part.
-      var rsig = view.t0.toFixed(2) + ',' + view.t1.toFixed(2) + ',' + G.tw + ',' + tps();
+      var rsig = view.t0.toFixed(2) + ',' + view.t1.toFixed(2) + ',' + G.tw + ',' + tps() + ',' + cutSig;
       if (rsig !== rulerSig) { rulerSig = rsig; drawRuler(); }
     }
     var rulerSig = '';
@@ -3460,7 +3482,8 @@ R"GEJS(
         if (!gesture) refitRanges(graphChans());
         drawGraph();
       }
-      var osig = [st.rev, st.scene ? st.scene.rev : 0, G.tw, num(st.domainT0), num(st.domainT1)].join(':');
+      var ovCutSig = ((st && st.tracks && st.tracks.cuts) || []).map(function (c) { return c.tick + '.' + c.track; }).join(',');
+      var osig = [st.rev, st.scene ? st.scene.rev : 0, G.tw, num(st.domainT0), num(st.domainT1), ovCutSig].join(':');
       if (osig !== ovSig) { ovSig = osig; drawOverviewKeys(); }
       layoutNav();
       layoutRowsScroll();

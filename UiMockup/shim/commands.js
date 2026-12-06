@@ -1522,6 +1522,10 @@
     st.selCount = st.markers.length;
     st.count = st.markers.length;
     st.keyTicks = st.markers.map(function (k) { return k.tick; });
+    st.keys = st.markers.map(function (k) {
+      return { t: k.tick, fov: k.fov != null ? k.fov : 90, roll: k.roll != null ? k.roll : 0, ease: k.ease || 0 };
+    });
+    st.tickRate = window.MvmState ? window.MvmState.TICK_RATE : 64;
     syncTracks(st);
     if (!m) {
       st.sel = { tick: 0, fov: 90, roll: 0, ease: 2, speedMul: 1, isLast: false };
