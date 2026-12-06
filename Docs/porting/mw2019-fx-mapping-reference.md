@@ -161,10 +161,10 @@ single per-shot muzzle puff described in §3.
   The emitter is attached `PATTACH_POINT_FOLLOW` to the moving barrel, so the ribbon traces the
   gun's recent movement through the air for the ~5 seconds the segment stays alive. That is the
   visual described above: smoke hanging in space and "following" the barrel when you look around.
-- **Known CS2-port gotcha**: converting `C_OP_RenderRopes` as-is in Source 2 stretches a single
-  ribbon across the muzzle's _entire_ sweep between puffs, instead of reading as drifting smoke. It
-  needs to become a sprite emitter (with frame blending) and a shorter lifetime (~2 to 3s) to look
-  right. A literal 1:1 rope port does not work.
+- **CS2-port behavior**: `barrel_smoke_trail(_b)` keep `C_OP_RenderRopes` in CS2 (see §2 and
+  [`filmmaker_effects_modifiers.md`](../features/filmmaker_effects_modifiers.md)), with tuned
+  lifetime and fade so the ribbon tracks the barrel cleanly without stretching endlessly across
+  rapid camera/gun sweeps.
 
 ## 6c. First-person vs world muzzle-flash split (`_fp` twins)
 
@@ -198,12 +198,11 @@ settings are left intact. The `_fp` twins described above inherit the texture an
 from their world flashes only in the required viewmodel flag.
 
 Thrown-grenade smoke trails are a synthesized CS2-side composition, not a converted
-`mw2019_effects.pcf` system. The runtime swaps CS2's demo-only
-`particles/entity/spectator_utility_trail.vpcf` to `mvm_grenade_trail` in Modern mode only. Its two
-children use the `materials/effects/fas_dust_a.vtex` and `fas_dust_b.vtex` textures with their authored
-alpha, radius, lifetime, fade and growth values. A `PF_TYPE_CONTROL_POINT_SPEED`
-emit-rate gate stops the trail emitting when the grenade lands. The deployed smoke grenade cloud is
-still CS2's native volumetric system. This particle swap does not change it.
+`mw2019_effects.pcf` system. The runtime does **not** swap `particles/entity/spectator_utility_trail.vpcf`
+(`ParticleFxRules.cpp` leaves it untouched); instead, the Nade Trails feature attaches
+`mvm_nade_trail_smoke` directly to `smokegrenade_projectile` entities (see
+[`filmmaker_effects_modifiers.md`](../features/filmmaker_effects_modifiers.md)). The deployed smoke
+grenade cloud remains CS2's native volumetric system.
 
 ## 6e. Runtime resolve and precache pacing
 

@@ -201,10 +201,9 @@ struct Scene {
     bool tightClusters = true; // Conservative projected sphere bounds; false is the comparison path.
     unsigned clusters = 3; // 0 full mask, 1 native tiles+slices, 2 native slices, 3 owned tiles+slices
     // Visible reach (RelightClusterMath.h): a light stops at the distance where it can no longer
-    // change a dark pixel by this many display steps. 0 keeps every authored range. At 4 the
-    // lit world matched the authored ranges to capture noise (de_ancient, 2026-10-18) while
-    // frames were about 10% faster; up to 8 still matched there.
-    float reach = 4;
+    // change a dark pixel by this many display steps. 0 keeps every authored range without artificial
+    // falloff cutoffs.
+    float reach = 0;
     // Per frame, from `reach` and the exposure actually applied (0 while that exposure is unknown):
     // the radiance cutoff the light clusters use.
     float visibleRadiance = 0;
@@ -216,9 +215,10 @@ struct Scene {
     float shadowReach = 0;
     // Per frame, like visibleRadiance: the radiance at the shadow reach (0 = off or unknown).
     float shadowRadiance = 0;
-    // One record per shadowed omni light (ToCubeShadowRecord) instead of six face records; the
-    // same lookups and blend, a third of the light-loop work near lamps. False = face records.
-    bool cubeShadows = true;
+    // One record per shadowed omni light (ToCubeShadowRecord) instead of six face records.
+    // Disabled by default: cube records leave hard 45-degree cube-face cutoff seams on world
+    // materials (Docs/effects/whole-map-relighting.md). Six face records blend cleanly everywhere.
+    bool cubeShadows = false;
 
     // The map's own light_environment. Its angles and brightness seed the climate sun on
     // load, so the sun is edited with the ordinary sun controls rather than a second set.

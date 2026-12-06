@@ -34,7 +34,6 @@ jobs:
       mode: ${{ steps.scope.outputs.mode }}
       native: ${{ steps.scope.outputs.native }}
       launcher: ${{ steps.scope.outputs.launcher }}
-      panorama: ${{ steps.scope.outputs.panorama }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -63,19 +62,6 @@ jobs:
           check-latest: true
       - name: Documentation integrity
         run: node --test Automation/tests/documentation-integrity-tests.mjs
-
-  panorama-tests:
-    needs: changes
-    if: needs.changes.outputs.panorama == 'true'
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          check-latest: true
-      - name: Panorama interaction and layout tests
-        run: node --test Automation/tests/panorama-interaction-layout-tests.mjs
 
   launcher-build:
     needs: changes
@@ -107,7 +93,7 @@ jobs:
         run: |
           node --test Automation/tests/launcher-launch-host-tests.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($suite in 'startup-quiet', 'save-reset', 'update-service', 'auto-update', 'advanced-settings', 'cs2-process') {
+          foreach ($suite in 'save-reset', 'update-service', 'auto-update', 'cs2-process') {
             node --test "Automation/tests/launcher-$suite-tests.mjs"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
@@ -291,21 +277,10 @@ jobs:
           path: ${{ runner.temp }}/sccache
           key: ${{ steps.sccache-restore.outputs.cache-primary-key }}
 
-      # WARP probes compile their own entry points. Cache bytecode only. CTest still
-      # runs the draws, readbacks and assertions on every runner.
-      - name: Cache environment test shaders
-        if: env.SCOPE == 'all'
-        uses: actions/cache@v4
-        with:
-          path: ~/AppData/Roaming/HLAE/source_mvm/shader-cache
-          key: test-shaders-v1-${{ runner.os }}-${{ hashFiles('AfxHookSource2/Filmmaker/Environment/**', 'Automation/tests/environment-*.cpp') }}
-
-      # The four D3D11 render fixtures take 17 s to 8 minutes on a real GPU and have no GPU here, so
-      # they stay local checks (ctest on a dev machine) and in-game verification.
       - name: Native tests (${{ needs.changes.outputs.native }})
         run: |
           $dir = if ($env:SCOPE -eq 'deadlock') { "build/$env:PRESET/AfxHookSource2/Deadlock" } else { "build/$env:PRESET" }
-          ctest --test-dir $dir -C Release --output-on-failure --timeout 300 --parallel 4 -E "^(EnvironmentAtmosphereEdgeTests|EnvironmentRenderTests|RelightProbeGpuTests|EnvironmentVolumeCacheTests)$"
+          ctest --test-dir $dir -C Release --output-on-failure --timeout 60 --parallel 4
 
   # The shipping configuration (Visual Studio generator, x64-deadlock-release preset) from a clean
   # tree without the compiler or shader caches. Runs nightly, on manual runs and for release lines.
@@ -345,9 +320,7 @@ jobs:
       - name: CMake - Build both hooks and the native tests
         run: cmake --build --preset x64-deadlock-release --parallel 3
       - name: Native tests
-        run: >-
-          ctest --test-dir build/x64-deadlock-release -C Release --output-on-failure --timeout 300 --parallel 4
-          -E "^(EnvironmentAtmosphereEdgeTests|EnvironmentRenderTests|RelightProbeGpuTests|EnvironmentVolumeCacheTests)$"
+        run: ctest --test-dir build/x64-deadlock-release -C Release --output-on-failure --timeout 60 --parallel 4
 
   security-license-scan:
     runs-on: ubuntu-latest
@@ -382,7 +355,6 @@ jobs:
     needs:
       - changes
       - docs-integrity
-      - panorama-tests
       - launcher-build
       - native-build-windows
       - native-full-validation

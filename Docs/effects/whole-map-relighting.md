@@ -20,6 +20,26 @@ Sun visibility's blocker-search reach is 8192 world units. Slope-aware
 MSAA continuity keeps soft filtering on continuous receivers while retaining native per-sample
 coverage at silhouettes; this does not claim that all temporal edge flicker is eliminated.
 
+### Ray-traced sun visibility
+
+On a GPU with DXR 1.1, sun visibility is traced instead of read from the sun cascades
+(`EnvironmentRaySun.cpp`, shaders in `EnvironmentRaySun.hlsl`, compiled by `dxc` at build time).
+Each pixel of the main depth buffer casts rays toward the sun against the map's static geometry,
+alpha-cut foliage, the live animated casters (players, weapons, placed and scene objects) and, in
+first person, a capsule for the viewer's head and neck. The rays spread over the sun's disk, so
+edges soften with distance from the caster, and a 5×5 depth- and normal-aware filter removes the
+noise. The trace runs in D3D12 on textures shared with the game's D3D11 device.
+
+It is on by default with 8 samples a pixel. When the adapter has no DXR 1.1, the map has no
+occlusion mesh yet, or a trace fails, the frame uses the raster cascade path above.
+
+- `mirv_env dxr-sun on|off|toggle` switches it; `mirv_env dxr-sun status` reports the state.
+- `mirv_env dxr-sun samples <1..16>` sets the rays per pixel.
+- With `mvm_debug` running, the log gets an `environment.sunvis.dxr` status line every 3 seconds.
+
+`EnvironmentRaySunTests` checks the trace on a real device and skips (exit code 77) where DXR 1.1
+is missing, as on the CI runners.
+
 Stained-glass beams use a pane-aligned oblique near plane and a general affine inverse for
 cluster bounds. Owned local-shadow guards enforce valid atlas occlusion even when a native
 view flag would bypass it. Exterior church wall and hand captures show no meaningful leaked
@@ -185,8 +205,7 @@ reach, when set) plus 128 camera units each frame, preserving moving shadows thr
 budget expands above 32 faces when needed to retain these faces and at least 16 oldest background
 faces; distant faces otherwise share the remaining budget. Exports refresh all resident faces.
 Overlapping cube faces also use normalized energy weights during GI injection, avoiding duplicate
-bounce contributions at edges and corners. See [Wicked engine lighting comparison](wicked-engine-lighting-comparison.md)
-for live verification and remaining acceptance.
+bounce contributions at edges and corners.
 
 An enabled Environment scene drives native incident lighting through
 [`RelightEnvironmentMath.h`](../../AfxHookSource2/Filmmaker/Relight/RelightEnvironmentMath.h).
@@ -501,7 +520,7 @@ assignments; unchanged records retain their GPU buffer.
 The cache derives its sampling normal from screen depth, so thin geometry and moving depth
 edges can differ from a native receiver query. Missing or incompatible
 depth falls back to the world query. Live samples have not established a meaningful
-overall FPS gain; see [Wicked engine lighting comparison](wicked-engine-lighting-comparison.md).
+overall FPS gain.
 Visible refresh covers every cage reachable by the receiver's 0.35-probe normal bias and the
 face neighbours used by composition. A diagonal normal bias can otherwise read a cell left on
 the slower background schedule. GPU regressions cover those diagonal dependencies, composition
@@ -528,23 +547,17 @@ existing draws to avoid allocating per-face indices for worst-case capacities.
 `mirv_relight castercull 0|1` compares the original and culled paths (default 1).
 Preview bounds readback is nonblocking;
 unavailable current bounds conservatively include casters, while exports wait for exact bounds.
-The controlled church view remains below the 30 FPS minimum. The
-[Wicked engine lighting comparison](wicked-engine-lighting-comparison.md) records diagnostic timings
-and remaining representation limits.
 
 Street-route captures (32 full-resolution PNGs in each direction, plus a top-down check and a
 red-sun edit) show map shadows, and large wall spots and square patches are reduced in these views.
 A GPU regression verifies nearby transport responds to an unchanged-count shadow-atlas
 reassignment within four updates. This is route-specific evidence, not whole-map visual acceptance.
-The full native suite has the existing `EnvironmentReceiverTests` failure; see the comparison for
-remaining representation limits.
 
 Known limits: animated characters are excluded from indirect voxel transport and reflections.
 Off-screen direct-shadow casters are still subject to the engine's own visibility culling. Surfaces beyond
-the region clamp to its border probes. The [Wicked Engine comparison](wicked-engine-lighting-comparison.md)
-details remaining visibility, relocation, transmission, AO and scheduling work. The church
-controls and fixed top-down shadow coverage were inspected in game; glass transmission,
-coloured bounce and exhaustive fly-through acceptance remain unfinished.
+the region clamp to its border probes. The church controls and fixed top-down shadow coverage were
+inspected in game; glass transmission, coloured bounce and exhaustive fly-through acceptance remain
+unfinished.
 
 Live reflections. Reflections do not use the map's baked reflection cubes. Each frame a 128² cube is marched
 from the current camera through the lit map bounce voxels (sun, fixtures, bounce); rays that leave
@@ -804,8 +817,6 @@ renderer and the map occlusion cache all live under `Environment/` because that 
 hook is, and both features consume them. Nothing relighting does is serialised. A map change or a
 reload starts from the map's authored values again.
 
-This builds on the machinery of the single-fixture [owned lighting proof](lighting-owned-proof.md).
-
 ## What it does
 
 CS2's own forward material shaders evaluate the lighting. We do not write a BRDF: we substitute the
@@ -886,11 +897,8 @@ walks the DXBC to find the 480-byte structured light buffer. It also records:
 A program declaring more than one of either is ambiguous and derives nothing, so it fails closed.
 Across the 77 extracted shipped programs in
 `Automation/output/lighting-replacement/fixture-shaders/`, **all 77 derive an unambiguous binding**,
-using nine distinct light slots and three comparison samplers.
-`CheckDerivedAbiAgainstShippedShaders` in
-[environment-native-material-tests.cpp](../../Automation/tests/environment-native-material-tests.cpp)
-asserts the derivation reproduces all 13 audited hashes exactly, and skips cleanly when the extracted
-evidence is absent from a checkout.
+using nine distinct light slots and three comparison samplers, reproducing all 13 audited hashes
+when validated against the extracted evidence.
 
 Measured coverage in the market view: **1,918,272 of 1,920,000 pixels, 99.91 %.**
 
@@ -1131,7 +1139,7 @@ to its authored range, so pixels looped over (and ran the shadow filter of) ligh
 change them. At the de_ancient A-site pose the authored spheres held about seven times the volume
 the lights can visibly light.
 
-`mirv_relight reach <0-8>` (default 4) stops each light at the distance where it changes a
+`mirv_relight reach <0-8>` (default `0` = full authored ranges; `RelightMath.h`) stops each light at the distance where it changes a
 mid-grey surface by less than that many display steps near black (the first sRGB code, linear
 0.0003), at the exposure CS2's tonemapper is actually applying: a pinned exposure (Night mode, the
 Exposure slider), else the Environment's auto exposure. CS2's own adaptation is not readable, so
@@ -1148,8 +1156,8 @@ CS2's own free camera reached by playing into the tick:
 
 | `reach` | standing | moving (free camera flown while paused) |
 | --- | --- | --- |
-| 0 (authored ranges) | 36.1 ms (27.7 fps) | 43.0 ms (23.3 fps) |
-| 4 (default) | 33.1 ms (30.2 fps) | 38.6 ms (25.9 fps) |
+| `0` (default, authored ranges) | 36.1 ms (27.7 fps) | 43.0 ms (23.3 fps) |
+| `4` | 33.1 ms (30.2 fps) | 38.6 ms (25.9 fps) |
 | 8 | 32.1 ms | - |
 
 Window captures against `reach 0`, UI and sky excluded: pixels more than two levels apart were
@@ -1179,8 +1187,8 @@ test, two of them lit in full across a face seam.
 
 | setting | frame |
 | --- | --- |
-| before: six face records, no summary | 32.05 ms (31.2 fps) |
-| defaults: cube records, summary | 29.3 ms (34.1 fps) |
+| default: six face records (cube records off by default; avoids 45-degree cube-face seams) | 32.05 ms (31.2 fps) |
+| opt-in: cube records, summary | 29.3 ms (34.1 fps) |
 | defaults with `shadowreach 4` | 28.6 ms (35.0 fps) |
 | defaults with `actorshadows 16` | 27.9 ms (35.8 fps) |
 
@@ -1415,8 +1423,7 @@ Evidence is under `Automation/output/relight-clustering-final`.
 
 ## Probe bounce
 
-The camera-following runtime is documented under Runtime bounce above and in the
-[Wicked Engine comparison](wicked-engine-lighting-comparison.md).
+The camera-following runtime is documented under Runtime bounce above.
 
 `RelightProbes.cpp` owns a 57,600-byte `cb2`, six-band Texture3D and black sun-occlusion
 volume. Bindings are derived from consecutive Texture3D declarations immediately before

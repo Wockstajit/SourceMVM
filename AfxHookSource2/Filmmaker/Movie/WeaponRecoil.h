@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CameraShakeTypes.h"
+#include "WeaponRecoilMath.h"
 #include "WeaponRecoilScope.h"
 #include "WeaponRecoilPresets.h"
 #include "WeaponRecoilStyles.h"
@@ -192,7 +193,7 @@ private:
 	void AfterEdit();
 
 	bool m_enabled = false;
-	RecoilStyle m_style = RecoilStyle::Mw2019;
+	RecoilStyle m_style = RecoilStyle::Grounded;
 
 	RecoilTuning m_all;                     // the All-weapons tuning: the base every scope inherits
 	std::vector<RecoilOverride> m_overrides;
@@ -242,6 +243,15 @@ private:
 
 	// Springs, indexed by channel: 0=back 1=up 2=side 3=muzzlePitch 4=yaw 5=roll.
 	Spring m_spring[6];
+
+	// Grounded style (style3) state:
+	//   * cubic pullback envelopes for back/up (20 ms ease-in, zero frame-0 teleport)
+	//   * repeated-fire burst tightening (magnitude tightens, duration stretches over bursts)
+	//   * softer, decoupled camera kick springs (~95 ms peak vs ~64 ms on the weapon)
+	RecoilPullbackState m_pullbackBack;
+	RecoilPullbackState m_pullbackUp;
+	RecoilShotHeatState m_shotHeat;
+	Spring m_camSpring[6];
 
 	// Deterministic per-shot direction state: the side kick keeps its lean and occasionally
 	// flips; yaw follows the side, roll cants the opposite way (gun leans off its shifted side).

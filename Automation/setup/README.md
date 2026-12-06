@@ -36,8 +36,8 @@ immutable. Copy the generated manifest to `Automation/setup/packages.json` only 
 are available. Test the download, then commit the manifest with the launcher changes.
 
 Updating C++ source alone does not update the prebuilt package. Publish a new package when you
-deliver hook changes to users who do not compile it. FX is not packaged: it travels with the
-repository.
+deliver hook changes to users who do not compile it. Converted FX (`FX/compiled/`) are not
+committed to Git and are staged separately from a local tree (see [FX/README.md](../../FX/README.md)).
 
 The manifest records the source revision and file hashes. ReShade, RenoDX and NVIDIA components use
 the versions described in the [DLSS setup](../dlss/README.md). Distribution is experimental.

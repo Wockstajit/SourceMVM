@@ -42,9 +42,9 @@ From the repo root:
 build.bat
 ```
 
-`build.bat` builds the win32 and x64 HLAE staging release to `build\staging-release\bin\HLAE.exe`. It also
+`build.bat` builds the Source 2 stack into `build\source2-release\bin\x64\AfxHookSource2.dll` and
 builds the `FilmmakerDemoInfo` helper (Go, using demoinfocs-golang, which pre-scans `.dem` files into
-scoreboard and event JSON) next to `AfxHookSource2.dll`. CMake
+scoreboard and event JSON) next to it. CMake
 also builds a standalone math test target, `FollowCameraMathTests` (driver:
 [Automation/tests/follow-camera-math-tests.cpp](../../Automation/tests/follow-camera-math-tests.cpp)),
 and registers it with CTest.

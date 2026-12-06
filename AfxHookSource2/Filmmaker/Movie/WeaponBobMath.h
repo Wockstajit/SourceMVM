@@ -435,6 +435,42 @@ inline double WeaponBobApproach(double cur, double target, double dt, double hal
 	return cur + (target - cur) * (1.0 - std::pow(0.5, dt / halfLife));
 }
 
+// Implicit damped harmonic spring for movement response.
+// Used for strafe tilt so lateral starts/stops carry real weight and crisp settle instead of
+// exponential ooze. Substepped at <= 5 ms for frame-rate independence.
+inline void WeaponBobSpringStep(double& pos, double& vel, double target,
+	double stiffness, double damping, double dt)
+{
+	if (!(dt > 0.0)) return;
+	double remaining = dt;
+	int guard = 0;
+	while (remaining > 0.0 && guard++ < 50) {
+		const double h = remaining > 0.005 ? 0.005 : remaining;
+		remaining -= h;
+		const double drag = damping * h;
+		const double kH = stiffness * h;
+		vel = (vel - (pos - target) * kH) / (1.0 + h * kH + drag);
+		pos += vel * h;
+	}
+	if (std::fabs(pos - target) < 1e-4 && std::fabs(vel) < 1e-3) {
+		pos = target;
+		vel = 0.0;
+	}
+}
+
+// Elliptical clamp: keeps cardinal limits exact while preventing diagonal flicks from
+// overshooting by sqrt(2).
+inline void WeaponBobEllipseClamp(double& x, double& y, double rx, double ry) {
+	if (!(rx > 0.0) || !(ry > 0.0)) { x = y = 0.0; return; }
+	const double nx = x / rx, ny = y / ry;
+	const double r2 = nx * nx + ny * ny;
+	if (r2 > 1.0) {
+		const double inv = 1.0 / std::sqrt(r2);
+		x *= inv;
+		y *= inv;
+	}
+}
+
 // ARC9 lerps with `clamp(ft * 24, 0.075, 1)`: a rate of 24/s. Half-life = ln2 / 24.
 constexpr double kWeaponBobSwayHalfLife = 0.6931 / 24.0;
 // The heavy overshoot's half-life. ~8x slower than the fast sway, so it is still swinging when
@@ -490,10 +526,12 @@ inline WeaponBobOffset WeaponBobSwayEvaluate(const WeaponBobSwayState& st,
 	// sightmult at the reference frame time: 0.5 + 1/(0.01*100) = 1.5, then lerp(sight, 1, 0.25).
 	const double sightmult = 1.5 * WeaponBobLerp(sight, 1.0, 0.25) * look;
 
-	// Clamps from GetViewModelSway. Roll's `(0.5 + clamp(ft*64, 0, 4))` is another fps term;
-	// at the reference rate it is 0.5 + 0.64 = 1.14.
-	const double p = WeaponBobClamp(st.pitch * 0.95, -10.0, 10.0);
-	const double y = WeaponBobClamp(st.yaw * 0.9, -4.0, 4.0);
+	// Clamps from GetViewModelSway, shaped onto an ellipse so cardinal limits stay exact
+	// (10 deg pitch / 4 deg yaw) while diagonal flicks stay bounded.
+	// Roll's `(0.5 + clamp(ft*64, 0, 4))` is another fps term; at the reference rate it is 1.14.
+	double p = st.pitch * 0.95;
+	double y = st.yaw * 0.9;
+	WeaponBobEllipseClamp(p, y, 10.0, 4.0);
 	const double r = WeaponBobClamp(st.roll * 1.14, -2.0, 2.0);
 
 	// Position lag first (ARC9 adds these before the rotate).

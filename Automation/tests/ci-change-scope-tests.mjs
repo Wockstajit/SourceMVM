@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { classifyFiles, decideScope, evaluateGate, requiredJobs } from "../verify/ci-change-scope.mjs";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
-const none = { native: "none", launcher: false, panorama: false };
+const none = { native: "none", launcher: false };
 
 test("documentation, website and script-only changes run no component jobs", () => {
   assert.deepEqual(
@@ -18,7 +18,7 @@ test("documentation, website and script-only changes run no component jobs", () 
       "README.md",
       "Website/index.html",
       "FX/tools/port-pack.py",
-      "Automation/tests/config-reset-tests.mjs",
+      "Automation/tests/localization-tests.mjs",
       "Automation/launch/launch-demo.ps1",
       "UiMockup/index.html",
     ]),
@@ -62,7 +62,7 @@ test("Deadlock-only changes build and test only the Deadlock targets", () => {
       "AfxHookSource2/Deadlock/DeadlockCommands.cpp",
       "AfxHookSource2/Deadlock/CMakeLists.txt",
       "AfxHookSource2/Filmmaker/Deadlock/DeadlockDock.cpp",
-      "Automation/tests/deadlock-view-math-tests.cpp",
+      "Automation/tests/deadlock-console-abi-tests.cpp",
     ]).native,
     "deadlock",
   );
@@ -79,19 +79,8 @@ test("a Deadlock change together with any shared change builds both games", () =
   );
 });
 
-test("Deadlock JS tests and Python tools are not native inputs", () => {
-  assert.equal(classifyFiles(["Automation/tests/deadlock-mockup-tests.mjs"]).native, "none");
+test("Deadlock Python tools are not native inputs", () => {
   assert.equal(classifyFiles(["Automation/tests/deadlock-view-chain-tests.py"]).native, "none");
-});
-
-test("Panorama headers run the Panorama tests and the native build", () => {
-  assert.deepEqual(classifyFiles(["AfxHookSource2/Filmmaker/Panorama/CameraEditorWidgetsJs.h"]), {
-    native: "all",
-    launcher: false,
-    panorama: true,
-  });
-  assert.equal(classifyFiles(["Automation/tools/generate_cosmetics_catalog.py"]).panorama, true);
-  assert.equal(classifyFiles(["Automation/tests/panorama-interaction-layout-tests.mjs"]).panorama, true);
 });
 
 test("launcher changes run only the launcher job", () => {
@@ -101,17 +90,17 @@ test("launcher changes run only the launcher job", () => {
     "Automation/tests/launcher-launch-host-tests.mjs",
     "Automation/tests/launcher-host-tests.ps1",
   ]) {
-    assert.deepEqual(classifyFiles([file]), { native: "none", launcher: true, panorama: false }, file);
+    assert.deepEqual(classifyFiles([file]), { native: "none", launcher: true }, file);
   }
 });
 
 test("the injector protocol submodule feeds the launcher and the native build", () => {
-  assert.deepEqual(classifyFiles(["Deps/release/injector"]), { native: "all", launcher: true, panorama: false });
-  assert.deepEqual(classifyFiles([".gitmodules"]), { native: "all", launcher: true, panorama: false });
+  assert.deepEqual(classifyFiles(["Deps/release/injector"]), { native: "all", launcher: true });
+  assert.deepEqual(classifyFiles([".gitmodules"]), { native: "all", launcher: true });
 });
 
 test("changes to the CI definition run every job", () => {
-  const everything = { native: "all", launcher: true, panorama: true };
+  const everything = { native: "all", launcher: true };
   assert.deepEqual(classifyFiles([".github/workflows/ci.yml"]), everything);
   assert.deepEqual(classifyFiles(["Docs/README.md", "Automation/verify/ci-change-scope.mjs"]), everything);
 });
@@ -130,19 +119,18 @@ test("nightly, manual and release runs use the full shipping build", () => {
     assert.equal(scope.mode, "full", scope.reason);
     assert.equal(scope.native, "all");
     assert.equal(scope.launcher, true);
-    assert.equal(scope.panorama, true);
   }
 });
 
 test("merge queue groups build and test everything on the cached path", () => {
   const scope = decideScope({ event: "merge_group", files: ["Docs/README.md"] });
   assert.equal(scope.mode, "fast");
-  assert.deepEqual([scope.native, scope.launcher, scope.panorama], ["all", true, true]);
+  assert.deepEqual([scope.native, scope.launcher], ["all", true]);
 });
 
 test("pull requests and main pushes are filtered by their changed files", () => {
   const pr = decideScope({ event: "pull_request", baseRef: "main", files: ["Docs/README.md"] });
-  assert.deepEqual([pr.mode, pr.native, pr.launcher, pr.panorama], ["fast", "none", false, false]);
+  assert.deepEqual([pr.mode, pr.native, pr.launcher], ["fast", "none", false]);
   const push = decideScope({
     event: "push",
     ref: "refs/heads/main",
@@ -154,7 +142,7 @@ test("pull requests and main pushes are filtered by their changed files", () => 
 test("an unknown change list falls back to running everything", () => {
   for (const event of ["push", "pull_request", "repository_dispatch"]) {
     const scope = decideScope({ event, ref: "refs/heads/main", files: null });
-    assert.deepEqual([scope.mode, scope.native, scope.launcher, scope.panorama], ["fast", "all", true, true], event);
+    assert.deepEqual([scope.mode, scope.native, scope.launcher], ["fast", "all", true], event);
   }
 });
 
@@ -162,13 +150,11 @@ const outputs = (overrides = {}) => ({
   mode: "fast",
   native: "none",
   launcher: "false",
-  panorama: "false",
   ...overrides,
 });
 const needsFor = (scope, results) => ({
   changes: { result: "success", outputs: scope },
   "docs-integrity": { result: "success" },
-  "panorama-tests": { result: "skipped" },
   "launcher-build": { result: "skipped" },
   "native-build-windows": { result: "skipped" },
   "native-full-validation": { result: "skipped" },
@@ -187,8 +173,8 @@ test("the gate fails a native change whose native job did not run", () => {
 });
 
 test("the gate fails on any failed or cancelled job, needed or not", () => {
-  assert.deepEqual(evaluateGate(needsFor(outputs(), { "panorama-tests": "failure" }), "pull_request"), [
-    "panorama-tests: failure",
+  assert.deepEqual(evaluateGate(needsFor(outputs(), { "launcher-build": "failure" }), "pull_request"), [
+    "launcher-build: failure",
   ]);
   assert.deepEqual(evaluateGate(needsFor(outputs(), { "docs-integrity": "cancelled" }), "push"), [
     "docs-integrity: cancelled",
@@ -196,8 +182,8 @@ test("the gate fails on any failed or cancelled job, needed or not", () => {
 });
 
 test("full runs require the shipping build instead of the cached one", () => {
-  const full = outputs({ mode: "full", native: "all", launcher: "true", panorama: "true" });
-  const passing = { "panorama-tests": "success", "launcher-build": "success" };
+  const full = outputs({ mode: "full", native: "all", launcher: "true" });
+  const passing = { "launcher-build": "success" };
   assert.deepEqual(
     evaluateGate(needsFor(full, { ...passing, "native-full-validation": "success" }), "schedule"),
     [],

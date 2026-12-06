@@ -5,9 +5,10 @@ A render job records one output per **pass**. A pass is an output **type** combi
 | Type | Output |
 | --- | --- |
 | Beauty | the colour image (groups that fill the frame) |
-| Key | the isolated subject in its own colour over the background colour, a green screen (Players only, Gun only). Built without depth of field and the lens flare, so the background stays keyable ([Lens effects](#lens-effects)) |
+| Key | the isolated subject in its own colour over the background colour, a green screen (Players only, Selected player, Gun only). Built without depth of field and the lens flare, so the background stays keyable ([Lens effects](#lens-effects)) |
 | Depth | linear grayscale camera depth (distance along the view axis): white at *near*, black at *far* (world units, default 8 / 4096) |
 | Normal | view-space surface normal reconstructed from depth, RGB = n·0.5+0.5 (+X right = red, +Y up = green, +Z toward the camera = blue) |
+| Matte | white-on-black alpha mask for isolated groups (Players only, Selected player, Gun only) |
 
 | Visible elements | What is drawn |
 | --- | --- |
@@ -15,9 +16,11 @@ A render job records one output per **pass**. A pass is an output **type** combi
 | World + Players | everything except the first-person weapon and its effects |
 | World only | the map: no players, player gear, weapons or viewmodel |
 | Players only | players and their gear over the background colour |
+| Selected player | one picked player isolated from the crowd (see [Selected player](#selected-player)) |
 | Gun only | the first-person weapon and everything it causes (muzzle flash, first-person particles) over the background colour |
+| Without effects (`nofx`) | Beauty pass without world/particle effects (used for clean plates and Blender exports) |
 
-Depth and Normal exist for every group. The colour pass is **Beauty** for the groups that fill the frame (Everything, World + players, World only). It is **Key** for the isolated groups (Players only, Gun only), which need a background to key out. That makes 15 passes in total (`PassAllowed`).
+Depth and Normal exist for every group except `nofx`. The colour pass is **Beauty** for the groups that fill the frame (Everything, World + players, World only, Without effects). It is **Key** (and **Matte**) for the isolated groups (Players only, Selected player, Gun only). That makes 22 passes in total (`PassAllowed` in `RenderPassPlan.h`).
 
 The take folder holds one folder per type. Each video pass is one file in its type folder, named for its group: `beauty\everything.mp4`, `beauty\world.mp4`, `beauty\world_players.mp4`, `depth\players.mp4`, `key\gun.mp4`. An image sequence keeps each group's frames in their own folder inside the type (`beauty\world\frame_000001.png`). `manifest.json` lists each stream's `folder` (and `file` for videos). The model and its rules live in [`RenderPassPlan.h`](../../AfxHookSource2/Filmmaker/Render/RenderPassPlan.h), and [`render-pass-plan-tests.cpp`](../../Automation/tests/render-pass-plan-tests.cpp) unit-tests them.
 
@@ -34,10 +37,11 @@ Passes that need the same scene share one render (`RenderKey`):
 | Render | Serves | How |
 | --- | --- | --- |
 | Main | every *Everything* pass | the normal view the user sees; always rendered |
-| WorldOnly | World only; the depth reference of Players only | viewmodel off + the World Only draw filter, active for that render only. Rendered before NoGun, output-less when only Players only needs it |
-| NoGun | World + Players, Gun only, Players only | `r_drawviewmodel` is written false for that render only (direct convar write with its change callback) and restored after |
+| WorldOnly | World only; the depth reference of Players only / Selected player | viewmodel off + the World Only draw filter, active for that render only. Rendered before NoGun, output-less when only Players only needs it |
+| NoGun | World + Players, Gun only, Players only, Selected player | `r_drawviewmodel` is written false for that render only (direct convar write with its change callback) and restored after |
+| NoEffects | Without effects (`nofx`) | renders the clean scene without particle/world effects |
 
-A job never needs more than three renders per output frame, whatever it records. Progress counts output frames, and the workspace shows the renders per frame alongside.
+A job never needs more than four renders per output frame, whatever it records. Progress counts output frames, and the workspace shows the renders per frame alongside.
 
 **Gun only** has no render of its own. Its subject is the first-person viewmodel (gun and arms) in Main, found by depth: CS2 draws the viewmodel at raw depth 0.1 or less, so that band is the gun whatever its colour. On top of that comes the per-pixel difference between Main and NoGun of the same frame, which adds what the viewmodel causes outside the band (muzzle flash, first-person particles). Colour and depth come from Main. The difference only works because both renders share one simulation state. The difference alone keyed out every part of the gun as bright as the background behind it: grey sleeve and barrel highlights over grey smoke came out key green (2026-10-17).
 
@@ -96,8 +100,9 @@ The Render workspace's **Passes** tab has a type × visibility grid, the backgro
 
 ```
 mirv_filmmaker render pass                                   status + help
-mirv_filmmaker render pass add|remove|toggle <beauty|key|depth|normal> <all|worldplayers|world|players|gun>
-                                                             beauty for all/worldplayers/world, key for players/gun
+mirv_filmmaker render pass add|remove|toggle <beauty|key|depth|normal|matte> <all|worldplayers|world|players|player|gun|nofx>
+                                                             beauty for all/worldplayers/world/nofx, key/matte for players/player/gun
+mirv_filmmaker render pass preset <beauty|composite|depth>
 mirv_filmmaker render pass clear
 mirv_filmmaker render pass key <r> <g> <b>                   0-255
 mirv_filmmaker render pass depth <near> <far>                world units

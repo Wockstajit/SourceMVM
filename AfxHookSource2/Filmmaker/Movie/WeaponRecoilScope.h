@@ -62,8 +62,8 @@ struct RecoilTuning {
 	// can be shaped instead of dialled as one lump. A single share meant you could not have, say,
 	// a firm muzzle rise on camera without also getting the barrel roll.
 	double cameraRot = 20.0;   // muzzle pitch + yaw, 0-100%
-	double cameraPos = 8.0;    // the positional punch (back/up/side), 0-100%
-	double cameraRoll = 20.0;  // barrel roll specifically, 0-100%
+	double cameraPos = 4.0;    // the positional punch (back/up/side), 0-100%
+	double cameraRoll = 12.0;  // barrel roll specifically, 0-100%
 	double snap = 100.0;     // spring return strength, 25-400%
 	double recovery = 100.0; // damping relative to snap, 25-400%
 	double pivot = 10.0;     // rotation pivot distance in front of the camera, 0-30 units
