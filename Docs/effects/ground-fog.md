@@ -204,7 +204,6 @@ relit smoke. Reference and tests: `SmokeRayShare` in
 ## Limits
 
 - The fluid is 2D. Players on an upper floor also push the fog on the floor below at the same spot.
-- Walls do not stop the flow. Fog flows through a wall in the fluid, but nobody can see that.
 - Living players, explosions, fires and smokes move the fog. Ragdolls and other particles do not.
 - A particle with no known position cannot be placed: it takes the fog of the surface behind it, or most
   of that if it is bright. The far end of a tracer is the usual case.
@@ -233,49 +232,3 @@ relit smoke. Reference and tests: `SmokeRayShare` in
   their own, and Light shafts off leaves the ground fog's shadows on; ground fog is held
   across a restart like the height fog; scenes saved before these controls still load.
 - `environment-ui-tests.mjs`: the Fog card's ground fog controls, reset and switch.
-
-## Changes of 2026-11-16
-
-- **Light that is not a flame does not cut the fog.** The mask of what transparent effects did to the
-  frame counted any added light alike, so a pale puff of muzzle smoke or a spent case cleared the fog
-  over itself and the ground showed through unfogged. Light now counts by how far it swamps what was
-  behind it (`FrontMask`), and squared in the composite: flames and tracers still stand out of the
-  fog, puffs and cases do not.
-- **No squares along a near outline.** The fog is marched at a lower resolution and fitted back to
-  the frame by depth. Where the coarse texels that match a pixel's depth weigh under a fifth (the
-  outline of a barrel a pace away), their value is one far corner's, and the fog was drawn in the
-  coarse squares. Those pixels are marched exactly, as pixels with no match already were.
-- **Exact walks are listed, then walked side by side.** Those exactly marched pixels lie in thin
-  lines along outlines, and a march with blown snow in it is long. Marched inside the composite, each
-  held up the GPU's whole group of neighbouring pixels, which had nothing to do: on a rainy Dust 2
-  stretch with gusts that was about 8.5 ms a frame. The composite now lists them first (up to two
-  per pixel, one for each depth its MSAA samples stand at, so samples on one surface share a walk),
-  marches the list packed side by side, and reads the results back. The listed sample is marched
-  exactly as before; a sample the list has no walk for still marches itself. Same Dust 2 stretch:
-  27 to 37 FPS, the same picture.
-- **Shade on the fog is soft and the same fog.** The sun's shadow is read at four points turned a
-  different way at every pixel, out to the layer's own depth, and shaded fog keeps a seventh of the
-  sun (it is lit by the sunlit fog beside it). Before, a roof's shade lay on the fog as a flat darker
-  shape with stepped edges.
-- **The height fog lies in front of it.** The ground layer is marched first; each piece of it is now
-  seen through the height fog between it and the eye and takes that fog's colour for the share it
-  hides, so the two read as one air and not white billows cut out of a blue haze.
-
-
-## Changes of 2026-11-17
-
-- **Thin layers no longer vanish at some angles.** No march step crosses more than an eighth of the
-  layer's depth up or down, so a Depth 8 layer is sampled several times on the way through.
-- **No crawling grain while the camera moves.** The live view jitters its march anew every frame and
-  blends each frame into the last ones, found through last frame's view. Last frame counts only where it
-  saw the same surface and only within the range of this frame's march, so nothing leaves a trail.
-- **Shadows of its own.** The Shadows slider replaces Light shafts for the ground fog. The map's shadow is
-  spread over a quarter of the layer's depth (4 to 16 units) instead of the whole depth, which had washed
-  buildings' shadows out of the fog, and shaded fog keeps a fifth of the sun.
-- **No checkerboard through cracks.** A pixel the coarse fog has no match for (a crack between crates,
-  a near outline) is marched on its own. It used the coarse texel's sample offset, the same for a 4 x 4
-  block and different for the next, so a thin layer seen through a crack came out as a row of fogged
-  and clear squares. Those pixels now sample each step at its middle.
-- **Fog under cover is not lit by the whole sky.** Fog inside covered rooms and crate stacks glowed
-  white in the dark; its sky light now follows the sky map and the cover volume.
-- **Players' shadows have their shape.** See the drawing section: the bones replace one capsule a player.

@@ -26,8 +26,21 @@ Config stays open behind it, and the button is live whenever there is a player t
 
 ## Layout and files
 
-The panel has four top-level tabs: **CAMERA**, **EFFECTS**, **ENVIRONMENT**, and **RAGDOLLS**. A private match adds
+The panel's top-level tabs are **CAMERA**, **LOOK**, **EFFECTS**, **NODES** and **RAGDOLLS**. A private match adds
 **BOTS** ([bot takes](bot-takes.md)), which a demo has no use for.
+
+Cards are grouped by what the user wants to change, not by which renderer drives them:
+
+- **LOOK** (page key `environment`) holds everything that changes how the scene looks: Looks;
+  Time & sky (SKY, and CS2's own SKYBOX & CLOUDS); Lighting (the Environment's LIGHTING, and CS2's
+  own SUN & EXPOSURE); Fog and Weather; Scene objects and the round heat map; Map.
+- **EFFECTS** holds what is added on top: Particle packs, Smoke & Tint, World effects, Event FX.
+
+The code stays split by renderer: SUN & EXPOSURE (`light.card`) and SKYBOX & CLOUDS
+(`weather.card`) still drive `mirv_filmmaker world ...`, the Environment cards drive
+`mirv_filmmaker environment ...`. Only where the cards sit changed. The rail groups are `CFG_RAIL`
+in `ConfigHudWidgetsJs.h`; a card's tab is the page it is built on. The Camera Editor's Scene Keys
+rail follows the same Camera / Look / Effects groups (`CameraEditorSceneKeysJs.h`).
 Each inspector uses a grouped rail and one selected pane. The rail is 180px wide with 52px rows;
 a row's title and summary wrap rather than being cut, and a card with a master switch carries it
 on its row and in its header. The pane takes the rest of the column (400px at the default width).
@@ -120,7 +133,7 @@ sliders mean.
 - **Stabilization Amount** is a straight wet/dry mix of that stabilized camera against the
   unstabilized one: 0% is the recorded aim exactly, 50% is exactly half the separation of 100%.
 
-**Fisheye Lens** on the Effects page toggles the standalone barrel-distortion D3D pass. It is
+**Fisheye Lens** on the CAMERA tab (under Smooth View) toggles the standalone barrel-distortion D3D pass. It is
 its own module and command; Smooth View's Reset switches it off along with the crosshair.
 
 Console: `mirv_filmmaker smoothview ...`, `mirv_filmmaker xhair ...` and
@@ -385,7 +398,7 @@ exponential ease-out) defined in `ConfigHudWidgetsJs.h`:
 - the card a rail click selects rises 4px as it arrives (`moEnter` from `cfgSelectCard`), once per
   real selection, never per frame;
 - a pressed button dips to 97% for the press flash (`makeInteractive`), and switch knobs slide;
-- top-level tabs (CAMERA/EFFECTS/ENVIRONMENT/RAGDOLLS) and sub-tab pages fade and rise on a tab change (`moTabSwap`);
+- top-level tabs (CAMERA/LOOK/EFFECTS/NODES/RAGDOLLS) and sub-tab pages fade and rise on a tab change (`moTabSwap`);
 - collapsible card bodies fade and rise open, and reverse out before hiding, with the chevron
   rotating rather than swapping glyphs;
 - tooltips fade in after a short hover-intent delay and fade back out.
@@ -426,7 +439,7 @@ restoring five cards at once on panel open does not convulse.
   `mirv_filmmaker settings preset save|load|delete "<name>" | list`.
 - **The panel chrome is pinned. Only the tab bodies scroll.** Title/Exit, the mouse + Game UI
   row and the tab strip are direct children of the inspector; `scrollView`
-  (`height: fill-parent-flow(1.0)`, clip) holds `scrollWrap` with the three tab pages. Scrolling
+  (`height: fill-parent-flow(1.0)`, clip) holds `scrollWrap` with the tab pages. Scrolling
   the chrome away would hide the tab strip and Exit button as soon as you moved down a page.
 - **A page that already fits must not scroll at all, and the readable viewport is the viewport
   minus the fade.** `cfgApplyScroll` computes `usableH = viewH - FADE_H` and leaves `maxY` at 0

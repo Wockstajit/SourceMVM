@@ -1,6 +1,6 @@
 # Event FX
 
-`CONFIG > ENVIRONMENT > EVENT FX`, beside Scene Objects, spawns CS2's own particle effects when
+`CONFIG > EFFECTS > EVENT FX` spawns CS2's own particle effects when
 something happens in the demo. Nothing plays until you add an effect: **Add effect** is a dropdown
 of templates (HE bigger blast, bomb huge blast, molotov fireball, kill blood burst, headshot blood
 spray, flash spark burst, smoke debris puff, marker fireworks), and picking one places it where the

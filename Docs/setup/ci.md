@@ -120,59 +120,8 @@ node --test Automation/tests/ci-change-scope-tests.mjs
 Set `CMAKE_C_COMPILER_LAUNCHER` and `CMAKE_CXX_COMPILER_LAUNCHER` to `sccache` before the first
 configure to use a local compiler cache.
 
-## Measured effect
+## Caching & timeout notes
 
-Measured in October 2026 on GitHub-hosted `windows-2022` runners (4 vCPUs, 16 GB) while this
-workflow was introduced. Hosted runners mix CPU generations, so the table names the CPU, and only
-rows on the same CPU compare directly.
-
-**Before.** Across the 18 successful runs with a native build in the previous configuration, the
-run took a median of 28.6 minutes (21.8 to 32.6). The shader bundle took 417 to 908 s of each
-build and reused nothing.
-
-**Native build step**, environment shader bundle and Rust crate already cached:
-
-| Configuration | C++ objects | Build step | CPU |
-| --- | --- | --- | --- |
-| Previous: Visual Studio, `/MP`, MSBuild `--parallel 3` | rebuilt | 654 s | EPYC 7763 |
-| Ninja `--parallel 4` | rebuilt | 640 s | EPYC 7763 |
-| Ninja `--parallel 6` | rebuilt | 674 s, 634 s | EPYC 7763 |
-| Ninja `--parallel 8` | rebuilt | 649 s, 641 s | EPYC 7763 |
-| Ninja `--parallel 4` with sccache, empty cache | rebuilt and stored | 791 s | EPYC 7763 |
-| Same, warm cache, unchanged sources | 813 of 814 from cache | 205 s, 218 s | EPYC 7763 |
-| Same, one `.cpp` edited | 811 of 814 from cache | 220 s | EPYC 7763 |
-| Same, `Filmmaker.h` edited (32 objects) | 782 of 814 from cache | 243 s | EPYC 7763 |
-
-The job count does not matter on this runner, so CI keeps 4. An empty sccache adds about a quarter
-to the C++ time, paid once per cache scope. A warm build is limited by sccache running the
-preprocessor for every object, and by the Rust workspace crate (about 110 s, in parallel), which
-cargo rebuilds because a fresh checkout has new file times. `main.cpp` embeds `__DATE__` and
-`__TIME__` in the console banner, so it always recompiles.
-
-**Whole run**, the `pull_request` runs of pull request #15 (the workflow does not record the CPU
-model, so these rows are indicative):
-
-| Run | Shader bundle | sccache | Native build step | Native job | Run wall time |
-| --- | --- | --- | --- | --- | --- |
-| First push, no caches | 0 of 67 reused | 0 of 814 hits | 1475 s | 1708 s | 28.8 min |
-| Second push | not restored (save-path bug, fixed in the third push) | 813 of 814 hits | 1035 s | 1209 s | cancelled by the third push after its tests passed |
-| Third push | 0 of 67 reused, 1014 s | 813 of 814 hits | 1099 s | 1322 s | 23.0 min |
-| Re-run of the third push, every cache warm | 67 of 67 reused, 47 ms | 813 of 814 hits | 179 s | 409 s | 7.3 min |
-
-With every cache warm and no source change, the run takes about a quarter of the previous median
-(7.3 min against 28.6 min). The native job then splits into configure 41 s, build 179 s and tests
-125 s, so the tests are now a third of it. The benchmark table above places a typical edit between
-the warm rows: one changed `.cpp` adds about 15 s to the build step and a widely included header
-about 40 s. The shader bundle dominates whenever it is not restored (1014 s of the third push's
-1099 s build step), which is why its cache has a test that fails when the save path and the
-restore path differ. A pull request's first run pays only for what `main` has not cached yet;
-after one push to `main` with this workflow, new pull requests start from `main`'s shader bundle
-and sccache entries.
-
-The bundle has grown since these measurements. In November 2026, a run that reused only 22 of 98
-programs (the first run after the compile key changed to the source each entry point reaches)
-spent 63 minutes on the shader bundle, and its tests started 74 minutes into the job. The native
-job's timeout is 180 minutes so that such a run, and the first push to `main` after it, can finish.
-It was 120 until a pull request that edited the climate shader header on top of an uncached `main`
-spent over 105 minutes on the bundle and was cancelled before its build ended. A cancelled job saves
-no bundle, so the next run started cold again.
+- `windows-2022` runners use `Ninja --parallel 4` with `sccache` and a cached environment shader bundle. With both caches warm, unchanged-source builds finish in ~7–8 minutes instead of ~28+ minutes cold (`main.cpp` always recompiles because it embeds `__DATE__`/`__TIME__`, and Cargo rebuilds the Rust crate due to checkout timestamps).
+- A cold shader-bundle rebuild (e.g. after editing shared shader headers) can take over an hour, so the native job timeout is set to 180 minutes; cancelled jobs do not save the shader cache.
+- Keep the shader bundle cache save and restore paths identical (covered by CI tests).

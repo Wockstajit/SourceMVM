@@ -9,12 +9,12 @@ takeover and the demo browser are out of scope.
 
 | Document | What it covers |
 | --- | --- |
-| [camera-editor-port-plan.md](camera-editor-port-plan.md) | The plan for the camera editor port: measured ground truth, workstreams, gates, and the debugging and automation parity checklist |
 | [signatures.md](signatures.md) | Every version-coupled address, how it was derived, and what is still unresolved |
 | [ui-style.md](ui-style.md) | Deadlock's design tokens, chrome conventions, and its native replay HUD |
 | [reference-extraction.md](reference-extraction.md) | Rebuilding the local Panorama reference after a Deadlock update |
 | [cameras.md](cameras.md) | The three camera systems, how they take turns, and how to verify them |
 | [console-commands.md](console-commands.md) | Native F7 commands, shared names, camera IO and Deadlock alternatives |
+| [audit-backlog.md](audit-backlog.md) | Deferred bugs, performance bottlenecks, cross-game consolidation, and parity work |
 
 ## Build
 
@@ -355,9 +355,6 @@ view struct. `mirv_deadlock view offsets` changes them without a rebuild.
 a hypothesis, which is why they are runtime data: `mirv_deadlock engine probe 35 55` against a
 loaded demo finds the right one.
 
-**Tick rate says ASSUMED.** It is CS2's 1/64 carried over, which is wrong for Deadlock. It paces the
-render output, so measure it and set it before trusting a capture's frame timing.
-
 Then instrument. A console reply only shows the instant it was typed; ordering, throttled per-frame
 probes and "what did this look like two hundred frames ago" exist only in the log.
 
@@ -371,7 +368,7 @@ Reproduce, then read `%APPDATA%\HLAE\debuglogs\mvm_debug_*.log`. The hook logs u
 ## Tests
 
 ```batch
-ctest --test-dir build/x64-deadlock-release -C Release --output-on-failure
+ctest --test-dir build/x64-deadlock-release -C Release -R "^Deadlock" --output-on-failure
 ```
 
 ```batch
@@ -398,8 +395,8 @@ owns.
 browser, so the UI can be looked at, clicked through and edited without launching Deadlock. Double-
 click `UiMockupDeadlock\deadlock-mockup.bat`.
 
-It is not a drawing of the UI: `extract-deadlock-ui.mjs` pulls the twelve macros out of the C++ in
-the order `DeadlockWorkspaces.cpp` pushes them, the browser executes them unmodified, and
+It is not a drawing of the UI: `extract-deadlock-ui.mjs` pulls the embedded JS fragments out of the
+C++ in the order `DeadlockWorkspaces.cpp` pushes them, the browser executes them unmodified, and
 `apply-deadlock-ui.mjs` writes an edit back into the macro it came from. The CS2 equivalent is
 [`UiMockup/`](../../UiMockup/README.md) (`cs2-mockup.bat`); the two share no code and run on
 different ports.
@@ -423,24 +420,3 @@ mirv_deadlock livejs load <abs>/Automation/livejs/deadlock-dump-ui-geometry.js
 ```batch
 node UiMockupDeadlock/compare-geometry.mjs <captured console output> --view camera-native
 ```
-
-## What is verified and what is not
-
-**Proven in game, read out of the boot trace:**
-
-- the DLL loads and every required address resolves;
-- the render pump runs;
-- the view hook fires, and its main-view gate passes for the real view and rejects everything else;
-- the main-thread pump runs from the signature-checked frame-stage dispatcher on build 6774;
-- netcon binds, accepts connections, executes received commands, and delivers output back over the
-  socket.
-
-**Still open:** with every hook enabled the process survives startup and the first frames, then
-exits cleanly some seconds later. With `-mvmNoViewHook -mvmNoPresentHook -mvmNoUi` it stays up
-indefinitely, so it is one of the three, and the bisect flags exist to say which. Nothing has yet
-been watched on screen, and no demo has been loaded.
-
-**Not yet measured at all:** whether the camera visibly moves, whether the engine demo-interface
-slot indices are right, the real tick rate, and whether the panels render as intended. The first
-three are runtime-settable precisely because they are unverified. See
-`mirv_deadlock view`, `engine probe` and `engine tickinterval`.

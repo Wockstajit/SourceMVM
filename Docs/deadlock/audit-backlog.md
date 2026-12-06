@@ -43,7 +43,7 @@ This document records verified bugs, performance bottlenecks, cross-game consoli
 1. **Startup syscall storm**: `DeadlockSchema.cpp:106-117` calls `VirtualQuery()` per character on every class/field name (~1M+ syscalls), and `DeadlockFrame.cpp:55-64` retries `Schema_Init()` pattern scans up to 600 frames.
 2. **Closed-workspace per-frame work**: `DeadlockWorkspaces.cpp:626-752`, `DeadlockGraph.cpp:926-1070` (672 Bezier samples + 1,344 `snprintf`s/frame), `DeadlockRender.cpp:579` (`SHGetKnownFolderPath(FOLDERID_Videos)` every frame), and `DeadlockPathShake.cpp:207-216` run unconditionally even when the workspace is closed.
 3. **290+ Win32 `GetAsyncKeyState` syscalls/frame**: `DeadlockInput.cpp:137-157` loops `0..255` every frame plus calls `GetCommandLineW()` every frame.
-4. **Render-thread heap churn & redundant projection**: `DeadlockOverlayDrawer.cpp:445-589` allocates 6+ unreserved `std::vector`s/frame and re-projects gizmos 5× and hero boxes 3× for glow passes.
+4. **Redundant overlay projection**: `DeadlockOverlayDrawer.cpp` re-projects gizmos 5× and hero boxes 3× for glow passes (scratch vectors are now pre-allocated on the render thread).
 5. **Render capture stalls**: `DeadlockRender.cpp:172-223` allocates/frees a staging texture per frame, performs scalar CPU RGBA->BGRA swizzle + 1,080 `WriteFile` calls on the render thread, and adds FFmpeg `lanczos` scale/pad even at native resolution.
 6. **Netcon & boot log overhead**: `DeadlockNetcon.cpp:215-229` wakes `WriteThread` at 200 Hz (`Sleep(5)`) with no `condition_variable`, and `DeadlockBoot.h:33-55` opens/writes/closes `%TEMP%\afxhookdeadlock_boot.log` on every netcon command.
 
@@ -61,4 +61,4 @@ This document records verified bugs, performance bottlenecks, cross-game consoli
 
 - Wire Deadlock (`--steam-appid 1422450`, already supported in `SourceMovieMakerLauncher/host/Program.cs`) into the Electron launcher + add `build-deadlock.bat` / staged release layout (`launch-deadlock.ps1` currently hardcodes `build/x64-deadlock-release/...` and borrows CS2's `injector.exe`).
 - Reuse `Filmmaker/Render/RenderEncoderDetect.cpp` so Deadlock's `auto` render encoder uses GPU encoders instead of hardcoding CPU (`DeadlockRenderEncoder.cpp:82-83`).
-- Port customizable keybinds, `DemoKeyframes` backward-seek helper, live bone transforms for Follow Attach, and clean up stale sections in [README.md](README.md) and [console-commands.md](console-commands.md).
+- Port customizable keybinds, `DemoKeyframes` backward-seek helper, live bone transforms for Follow Attach, and remaining diagnostic/parity helpers (`replay doctor`, `selftest`, cvar unlocker).
