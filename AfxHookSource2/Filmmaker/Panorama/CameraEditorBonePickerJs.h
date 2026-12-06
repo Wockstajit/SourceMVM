@@ -212,10 +212,13 @@ R"EDJS(
       p.style.transformOrigin = '0% 50%';
       p.style.transform = 'rotateZ(' + (Math.atan2(dy, dx) * 180 / Math.PI).toFixed(2) + 'deg)';
     }
+    // A name tag's size: it stands centred on top of its anchor point.
+    var FOL_PK_TAG_H = 24;
+    function folPkTagW(name) { return Math.min(180, name.length * 7.5 + 22); }
     // A clickable name tag over another player. Returns its box for the pointer test.
     function folPkPlaceTag(i, x, y, name, team, hot) {
       var p = folPkPooled(folPkTagPool, folPkTags, i, 'Label');
-      var w = Math.min(180, name.length * 7.5 + 22), h = 24;
+      var w = folPkTagW(name), h = FOL_PK_TAG_H;
       var bx = x - w / 2, by = y - h;
       var k = bx.toFixed(1) + ',' + by.toFixed(1) + name + team + (hot ? 'h' : '');
       p.visible = true;
@@ -290,13 +293,25 @@ R"EDJS(
 
       function shownBody(b) { return b[4] && (folPkShowAll || folBoneIsCommon(b[0]) || (!pk.selectedGun && b[0] === pk.selected)); }
 
-      // Name tags over the other players: drawn first so the hover test can use their boxes.
+      // Name tags over the other players: drawn first so the hover test can use their boxes. Players
+      // far off stand close together on screen, so a tag that would cover one already placed goes
+      // up above it: every name stays readable and clickable.
       var tagBoxes = [], nt = 0;
       for (var pi = 0; pi < players.length; pi++) {
         var pl = players[pi];
         if (pl[0] === pk.entity || pl[4] < 0) continue;
+        var tx = pl[4] * g.w, ty = pl[5] * g.h, tw = folPkTagW(pl[1]);
+        for (var lift = 0; lift < players.length; lift++) {
+          var hit = false;
+          for (var tb0 = 0; tb0 < tagBoxes.length && !hit; tb0++) {
+            var ob = tagBoxes[tb0].box;
+            hit = tx - tw / 2 < ob.x1 + 2 && tx + tw / 2 > ob.x0 - 2 && ty - FOL_PK_TAG_H < ob.y1 + 2 && ty > ob.y0 - 2;
+          }
+          if (!hit) break;
+          ty -= FOL_PK_TAG_H + 3;
+        }
         var hotTag = !!(folPkHover && folPkHover.kind === 'player' && folPkHover.i === pi);
-        tagBoxes.push({ i: pi, box: folPkPlaceTag(nt++, pl[4] * g.w, pl[5] * g.h, pl[1], pl[2], hotTag) });
+        tagBoxes.push({ i: pi, box: folPkPlaceTag(nt++, tx, ty, pl[1], pl[2], hotTag) });
       }
       folPkHideFrom(folPkTagPool, nt);
 
