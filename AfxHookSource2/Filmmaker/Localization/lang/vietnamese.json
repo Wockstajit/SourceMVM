@@ -3607,5 +3607,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "Chấm cho mọi xương của model, gồm cả ngón tay và xương xoắn.",
  "Click a point": "Nhấp vào một điểm",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "Nhấp vào chấm trên người chơi hoặc súng  ·  nhấp vào tên để đổi người chơi  ·  kéo để quay quanh  ·  cuộn để zoom",
- "Gun: {0}": "Súng: {0}"
+ "Gun: {0}": "Súng: {0}",
+ "Keep clear of the body": "Giữ khoảng cách với cơ thể",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "Camera quá gần bộ phận cơ thể đang bám theo sẽ lùi hoặc tiến theo hướng nhìn cho đến khi thoáng."
 }

@@ -49,7 +49,7 @@ void Follow_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 			"%s follow look|position|prediction|deadzone|maxturn <value>.\n"
 			"%s follow autodead|switchweapon|switchbomb|hold <0|1>.\n"
 			"%s follow deathhold <seconds>  (follow the corpse before stop/retarget; autodead 0 keeps following).\n"
-			"%s follow attachment|bone <name> (bone:<skeleton bone>, gun:<point of the held gun>) | levelaim [0|1] | campose | debug <0|1>.\n"
+			"%s follow attachment|bone <name> (bone:<skeleton bone>, gun:<point of the held gun>) | levelaim [0|1] | clearance [0|1] | campose | debug <0|1>.\n"
 			"%s follow picker open|cancel|use|select <bone>|selectgun <point>|player <entity>|preview <0|1>|orbit <dx> <dy>|distance <u>|play|bones|state.\n",
 			cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
 		return;
@@ -151,6 +151,7 @@ void Follow_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 	else if (0 == _stricmp(action, "hold")) follow.SetHoldLastKnown(atoi(a3) != 0);
 	else if (0 == _stricmp(action, "attachment")) follow.SetAttachmentName(MountNameArg(argc, args));
 	else if (0 == _stricmp(action, "levelaim")) follow.SetLevelAim(argc >= 4 ? SwitchArg(a3) : !follow.State().levelAim);
+	else if (0 == _stricmp(action, "clearance")) follow.SetClearance(argc >= 4 ? SwitchArg(a3) : !follow.State().clearance);
 	else if (0 == _stricmp(action, "picker")) BonePicker_RunCommand(argc, args, cmd);
 	else if (0 == _stricmp(action, "debug")) follow.SetDebug(atoi(a3) != 0);
 	else if (0 == _stricmp(action, "rtsample")) follow.SetRenderTimeSample(argc >= 4 ? SwitchArg(a3) : true);

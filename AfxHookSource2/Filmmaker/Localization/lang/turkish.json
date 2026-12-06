@@ -3661,5 +3661,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "Modelin her kemiği için noktalar; parmaklar ve burulma kemikleri dahil.",
  "Click a point": "Bir noktaya tıkla",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "Oyuncunun veya silahın üzerindeki bir noktaya tıkla  ·  oyuncuyu değiştirmek için bir isme tıkla  ·  etrafında dönmek için sürükle  ·  yakınlaştırmak için kaydır",
- "Gun: {0}": "Silah: {0}"
+ "Gun: {0}": "Silah: {0}",
+ "Keep clear of the body": "Gövdeden uzak tut",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "İzlediği vücut parçasına fazla yakın olan kamera, temizlenene kadar bakış yönü boyunca ileri veya geri kayar."
 }

@@ -3607,5 +3607,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "손가락과 트위스트 본을 포함해 모델의 모든 본에 점을 표시합니다.",
  "Click a point": "지점 클릭",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "플레이어 또는 총의 점을 클릭  ·  이름을 클릭해 플레이어 전환  ·  드래그로 주위 회전  ·  스크롤로 확대/축소",
- "Gun: {0}": "총: {0}"
+ "Gun: {0}": "총: {0}",
+ "Keep clear of the body": "신체와 거리 유지",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "따라가는 신체 부위에 너무 가까운 카메라는 겹치지 않을 때까지 시선 방향으로 앞뒤로 이동합니다."
 }

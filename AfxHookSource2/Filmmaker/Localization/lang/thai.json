@@ -3607,5 +3607,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "จุดสำหรับทุกกระดูกของโมเดล รวมถึงนิ้วมือและกระดูกบิด",
  "Click a point": "คลิกจุดหนึ่ง",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "คลิกจุดบนผู้เล่นหรือปืน  ·  คลิกชื่อเพื่อสลับผู้เล่น  ·  ลากเพื่อวนรอบ  ·  เลื่อนลูกกลิ้งเพื่อซูม",
- "Gun: {0}": "ปืน: {0}"
+ "Gun: {0}": "ปืน: {0}",
+ "Keep clear of the body": "เว้นระยะจากลำตัว",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "กล้องที่อยู่ใกล้ส่วนของร่างกายที่ติดตามมากเกินไปจะเลื่อนไปข้างหน้าหรือข้างหลังตามแนวมุมมองจนพ้น"
 }

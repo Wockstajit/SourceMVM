@@ -3661,5 +3661,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "Pontos para cada osso do modelo, incluindo dedos e ossos de torção.",
  "Click a point": "Clique num ponto",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "Clique num ponto no jogador ou na arma  ·  clique num nome para mudar de jogador  ·  arraste para circundar  ·  role para ampliar",
- "Gun: {0}": "Arma: {0}"
+ "Gun: {0}": "Arma: {0}",
+ "Keep clear of the body": "Manter distância do corpo",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "Uma câmara demasiado perto da parte do corpo que segue move-se para a frente ou para trás até ficar livre."
 }

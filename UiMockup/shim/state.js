@@ -211,7 +211,7 @@
         targetName: 'donk', targetDistance: 412, distanceLevel: 0,
         offset: [0, 0, 0], rotation: [0, 0, 0], fov: 90, look: 0.1, position: 0.04, prediction: 0,
         deadzone: 0, maxTurn: 720, autoDead: true, deathHold: 3, switchWeapon: false, switchBomb: false,
-        holdLast: true, attachment: 'head', levelAim: false, picker: { open: false },
+        holdLast: true, attachment: 'head', levelAim: false, clearance: true, picker: { open: false },
         attachPoints: [
           { id: 'head', label: 'Head', kind: 'attachment', valid: true },
           { id: 'eyes', label: 'Eyes', kind: 'view', valid: true },

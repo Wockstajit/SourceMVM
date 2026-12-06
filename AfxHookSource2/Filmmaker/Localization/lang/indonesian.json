@@ -3607,5 +3607,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "Titik untuk setiap tulang model, termasuk jari dan tulang puntir.",
  "Click a point": "Klik sebuah titik",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "Klik titik pada pemain atau senjata  ·  klik nama untuk berganti pemain  ·  seret untuk mengitari  ·  gulir untuk zoom",
- "Gun: {0}": "Senjata: {0}"
+ "Gun: {0}": "Senjata: {0}",
+ "Keep clear of the body": "Jaga jarak dari tubuh",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "Kamera yang terlalu dekat dengan bagian tubuh yang diikuti bergeser maju atau mundur sepanjang arah pandang hingga bebas."
 }

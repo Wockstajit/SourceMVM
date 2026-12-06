@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cctype>
 #include <cmath>
+#include <string>
 
 namespace Filmmaker {
 
@@ -130,6 +132,42 @@ inline void FollowReframeMount(const FollowAngles& from, const FollowAngles& to,
 	const FollowAngles worldRotation = FollowComposeRotation(from, rotation);
 	offset = FollowInverseRotateVector(world, to);
 	rotation = FollowRelativeRotation(worldRotation, to);
+}
+
+// AUTOMATIC CLEARANCE. An attached camera keeps a minimum distance from the body point it rides, so a
+// close head or hand camera does not end up inside the model. The radius depends on the mount: the
+// head keeps at least 4 units, the neck 3, the torso 5, limbs and hands 2. The held gun's points, the
+// eye view and plain entities have no clearance: those cameras are meant to sit right on them.
+inline double FollowClearanceRadius(const std::string& mountName) {
+	std::string mount;
+	mount.reserve(mountName.size());
+	for (char c : mountName) mount.push_back((char)std::tolower((unsigned char)c));
+	if (mount.empty() || mount == "eyes" || mount == "entity" || mount.rfind("gun:", 0) == 0) return 0.0;
+	if (mount.rfind("bone:", 0) == 0) mount = mount.substr(5);
+	if (mount.find("head") != std::string::npos) return 4.0;
+	if (mount.find("neck") != std::string::npos) return 3.0;
+	if (mount.find("spine") != std::string::npos || mount.find("chest") != std::string::npos
+		|| mount.find("pelvis") != std::string::npos) return 5.0;
+	return 2.0;
+}
+
+// Moves the camera only along its own view axis, so the framing stays the same and the push reads as
+// a short dolly. A camera looking away from the mount is pushed forward until the mount point is the
+// radius behind it; a camera looking at the mount is pulled back until it is the radius away. Outside
+// the radius nothing moves, and the push is zero at the radius, so a camera crossing it does not jump.
+inline FollowVec3 FollowApplyClearance(const FollowVec3& mount, const FollowVec3& camera,
+	const FollowAngles& view, double radius) {
+	if (!(radius > 0.0) || !std::isfinite(radius)) return camera;
+	const FollowVec3 d{camera.x - mount.x, camera.y - mount.y, camera.z - mount.z};
+	const double dist2 = d.x * d.x + d.y * d.y + d.z * d.z;
+	const double r2 = radius * radius;
+	if (!std::isfinite(dist2) || dist2 >= r2) return camera;
+	const FollowVec3 fwd = FollowRotateVector({1.0, 0.0, 0.0}, view);
+	const double along = d.x * fwd.x + d.y * fwd.y + d.z * fwd.z;
+	const double root = std::sqrt(along * along - dist2 + r2);
+	// Facing away: travel t >= 0 forward with |d + t*fwd| = radius. Facing it: travel s >= 0 back.
+	const double t = along >= 0.0 ? root - along : -(root + along);
+	return {camera.x + fwd.x * t, camera.y + fwd.y * t, camera.z + fwd.z * t};
 }
 
 // BONE PICKER OVERVIEW. A camera that circles a pivot (the player's chest) and always looks at it.

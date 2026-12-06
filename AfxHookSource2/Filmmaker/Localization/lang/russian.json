@@ -3715,5 +3715,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "Точки для каждой кости модели, включая пальцы и скручивающие кости.",
  "Click a point": "Нажмите на точку",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "Нажмите на точку на игроке или оружии  ·  нажмите на имя, чтобы сменить игрока  ·  перетащите, чтобы обойти  ·  колесо мыши — масштаб",
- "Gun: {0}": "Оружие: {0}"
+ "Gun: {0}": "Оружие: {0}",
+ "Keep clear of the body": "Держать дистанцию от тела",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "Камера, оказавшаяся слишком близко к части тела, смещается вперёд или назад вдоль взгляда, пока не освободится."
 }

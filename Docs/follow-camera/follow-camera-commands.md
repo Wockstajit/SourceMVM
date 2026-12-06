@@ -52,6 +52,7 @@ The Follow inspector only exists inside the camera editor workspace.
 | `follow weaponplayer <pawnIndex>` | For Weapon targets: scope the candidate and held-weapon list to one player's pawn index. |
 | `follow bone <name>` / `follow attachment <name>` | Attach point name (e.g. `head`, `pelvis`, a weapon muzzle point). Only points the model actually exposes resolve. `bone:<skeleton bone>` (e.g. `bone:hand_R`; case does not matter) mounts on any bone of a player's skeleton, through death on the ragdoll. `gun:<point>` (e.g. `gun:muzzle_flash`, `gun:weapon`) mounts on a point of the gun the player is holding: an attachment of its model, else a bone of its skeleton. With nothing in their hands it reports `no-gun` and the lost-target policy applies. |
 | `follow levelaim [0\|1]` | Attached only: lock vertical aim. The mount keeps the player's heading but never pitches or rolls, so a head or hand mount does not nod or tilt. No argument toggles it. Turning it on or off keeps the camera where it is. |
+| `follow clearance [0\|1]` | Attached to a player: keep the camera clear of the body part it rides (head 4 units, neck 3, torso 5, other bones 2; gun points and Eyes are exempt). A camera inside that distance slides along its view until it is clear. On by default; no argument toggles it. |
 
 ## Bone Picker
 

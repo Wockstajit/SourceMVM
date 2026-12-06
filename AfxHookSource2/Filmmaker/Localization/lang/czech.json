@@ -3715,5 +3715,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "Body pro každou kost modelu včetně prstů a kostí pro zkrut.",
  "Click a point": "Klikni na bod",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "Klikni na bod na hráči nebo na zbrani  ·  kliknutím na jméno přepneš hráče  ·  tažením obkruž  ·  kolečkem přibliž",
- "Gun: {0}": "Zbraň: {0}"
+ "Gun: {0}": "Zbraň: {0}",
+ "Keep clear of the body": "Držet odstup od těla",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "Kamera příliš blízko sledované části těla se posune vpřed či vzad po směru pohledu, dokud není volná."
 }

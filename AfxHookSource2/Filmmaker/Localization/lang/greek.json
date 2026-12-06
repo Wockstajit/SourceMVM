@@ -3661,5 +3661,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "Κουκκίδες για κάθε οστό του μοντέλου, μαζί με τα δάχτυλα και τα οστά στρέψης.",
  "Click a point": "Κλικ σε σημείο",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "Κάντε κλικ σε μια κουκκίδα στον παίκτη ή στο όπλο  ·  κάντε κλικ σε ένα όνομα για να αλλάξετε παίκτη  ·  σύρετε για κύκλο  ·  κύλιση για ζουμ",
- "Gun: {0}": "Όπλο: {0}"
+ "Gun: {0}": "Όπλο: {0}",
+ "Keep clear of the body": "Μακριά από το σώμα",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "Μια κάμερα πολύ κοντά στο σημείο του σώματος που ακολουθεί μετακινείται εμπρός ή πίσω στον άξονα θέασης μέχρι να ελευθερωθεί."
 }

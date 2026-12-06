@@ -396,6 +396,11 @@ bool FollowCamera::ViewSetupAttachOverride(float curTime,
 		if (freshOriented && m_attachBaseOriented)
 			freshOutput = FollowComposeRotation(freshAng, m_attachAngleOffsetFromBase);
 	}
+	if (m_state.clearance && m_state.targetType == FollowTargetType::Player) {
+		const FollowVec3 cleared = FollowApplyClearance(freshTarget, {x, y, z}, freshOutput,
+			FollowClearanceRadius(m_state.attachmentName));
+		x = cleared.x; y = cleared.y; z = cleared.z;
+	}
 	pitch = freshOutput.pitch;
 	yaw = freshOutput.yaw;
 	roll = freshOutput.roll;
@@ -776,12 +781,14 @@ void FollowCamera::RunFrame(bool cameraEditorActive) {
 		}
 		m_baseAngles = baseAng; // remember the trim-free base for the next stationary hold
 		const FollowVec3 worldOffset = FollowRotateVector(m_state.offset, baseAng);
-		const FollowVec3 desiredPos{
+		FollowVec3 desiredPos{
 			rawTarget.x + worldOffset.x + m_targetVelocity.x * m_state.prediction,
 			rawTarget.y + worldOffset.y + m_targetVelocity.y * m_state.prediction,
 			rawTarget.z + worldOffset.z + m_targetVelocity.z * m_state.prediction
 		};
 		const FollowAngles desiredAng = FollowComposeRotation(baseAng, m_state.rotationOffset);
+		if (m_state.clearance && m_state.targetType == FollowTargetType::Player)
+			desiredPos = FollowApplyClearance(rawTarget, desiredPos, desiredAng, FollowClearanceRadius(m_state.attachmentName));
 		if (!m_motionInitialized) {
 			m_smoothedCamPos = desiredPos;
 			m_outputAngles = desiredAng;
@@ -1107,6 +1114,14 @@ void FollowCamera::SetLevelAim(bool value) {
 	}
 	m_lastMessage = value ? "Vertical aim locked: the camera turns with the player but never tilts."
 		: "Vertical aim unlocked: the camera follows the mount's full rotation.";
+	ResetMotion();
+}
+
+void FollowCamera::SetClearance(bool value) {
+	if (m_state.clearance == value) return;
+	m_state.clearance = value;
+	m_lastMessage = value ? "Clearance on: an attached camera stays clear of the body part it rides."
+		: "Clearance off: an attached camera sits exactly where its offset puts it.";
 	ResetMotion();
 }
 

@@ -65,12 +65,16 @@ as `Gun: <point>`.
 **Lock vertical aim** (Attached) keeps the camera level: it turns with the player's heading but never
 tilts with the mount, which takes the nod and sway out of a head or hand camera.
 
+**Keep clear of the body** (Attached, player targets, on by default) stops a close camera from ending up
+inside the model: a camera nearer the mount than the body part's size slides forward or back along its
+view until it is clear. The saved offset stays as you set it.
+
 ## Layout
 
 | Area | Controls |
 |---|---|
 | Persistent header | Live/Stop, Place/Replace and Clear (Lock-on), Reposition, mode selector, status |
-| Target | Type, candidate selection, Go To, player/source for weapons, mount for Attached (with Pick and Lock vertical aim), recorded events |
+| Target | Type, candidate selection, Go To, player/source for weapons, mount for Attached (with Pick, Lock vertical aim and Keep clear of the body), recorded events |
 | Framing & Tracking | One card with two sub-tabs and one Reset for both. FRAMING: seven value rows under Offset, Rotation and Lens, with the active mode's axes explained. TRACKING: the Aim rows, the On death policy and the lost-target policy |
 
 Reposition places the Lock-on camera, or captures the freecam pose relative to the current Attached

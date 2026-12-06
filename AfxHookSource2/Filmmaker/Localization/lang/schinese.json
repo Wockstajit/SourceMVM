@@ -3607,5 +3607,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "为模型的每根骨骼绘制圆点，包括手指和扭转骨骼。",
  "Click a point": "点击一个点",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "点击玩家或枪上的圆点  ·  点击名称切换玩家  ·  拖动可环绕  ·  滚轮缩放",
- "Gun: {0}": "枪：{0}"
+ "Gun: {0}": "枪：{0}",
+ "Keep clear of the body": "避开身体部位",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "镜头离跟随的身体部位过近时，会沿视线前后移开直至无穿模。"
 }

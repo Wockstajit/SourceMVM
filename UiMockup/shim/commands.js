@@ -573,6 +573,7 @@
     var f = st.follow, b = t[2], c = t[3];
     if (b === 'mode') { f.mode = c === 'attach' ? 1 : 0; return true; }
     if (b === 'levelaim') { f.levelAim = t.length > 3 ? num(c, 0) !== 0 : !f.levelAim; return true; }
+    if (b === 'clearance') { f.clearance = t.length > 3 ? num(c, 0) !== 0 : f.clearance === false; return true; }
     if (b === 'bone' || b === 'attachment') { if (c) f.attachment = c; return true; }
     if (b === 'preview' || b === 'play') { f.enabled = true; return true; }
     if (b === 'stop') { f.enabled = false; return true; }

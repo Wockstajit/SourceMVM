@@ -93,6 +93,13 @@ mount's own yaw while it is not pitched past 75°, then the last heading held. T
 the saved offset and rotation in the new mount frame (`FollowReframeMount`), so the camera does not
 jump.
 
+**Clearance** (`clearance`, on by default) runs on both attach outputs, the tick solve in `RunFrame` and
+the render-time rebase in `ViewSetupAttachOverride`, for player targets. `FollowClearanceRadius` picks
+the radius from the mount name (head 4 units, neck 3, torso 5, any other body bone 2; held-gun points,
+Eyes and entities 0). Inside that radius `FollowApplyClearance` slides the camera along its own view
+axis to the edge: forward when it looks away from the mount, back when it looks at it. The push is zero
+at the edge, so a camera crossing it does not jump, and the saved offset is never changed.
+
 The **Bone Picker** ([BonePicker.h](../../AfxHookSource2/Filmmaker/Movie/BonePicker.h)) snapshots the
 follow state, pauses the demo and owns the view from `main.cpp`'s view setup with an orbit around the
 selected bone (`FollowOrbitView`). Its state JSON (`st.follow.picker`) carries every bone, every point

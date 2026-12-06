@@ -3607,5 +3607,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "モデルのすべてのボーンに点を表示します（指やツイストボーンも含む）。",
  "Click a point": "ポイントをクリック",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "プレイヤーまたは銃の点をクリック  ·  名前をクリックでプレイヤー切替  ·  ドラッグで周囲を回る  ·  スクロールでズーム",
- "Gun: {0}": "銃: {0}"
+ "Gun: {0}": "銃: {0}",
+ "Keep clear of the body": "体から離す",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "追従する部位に近すぎるカメラは、重ならない位置まで視線に沿って前後に移動します。"
 }

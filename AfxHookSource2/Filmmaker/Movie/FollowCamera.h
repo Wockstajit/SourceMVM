@@ -112,6 +112,9 @@ struct FollowCameraSettings {
 	// Attach only: the mount frame is level (FollowLevelMount), so the camera follows the
 	// player's heading but never their pitch or roll.
 	bool levelAim = false;
+	// Attach only: keep the camera at least FollowClearanceRadius(mount) from the body point it
+	// rides (FollowApplyClearance), so a close camera does not end up inside the model.
+	bool clearance = true;
 };
 
 struct FollowCameraState : FollowCameraSettings {
@@ -205,6 +208,7 @@ public:
 	// Turns the vertical-aim lock on or off without moving an attached camera: its framing is
 	// re-expressed in the new mount frame (FollowReframeMount).
 	void SetLevelAim(bool value);
+	void SetClearance(bool value);
 	// Saves an attach framing from a given camera pose, relative to the current mount. The
 	// Reposition click passes the current view; the Bone Picker passes its orbit camera.
 	// `announce` off keeps a drag that re-saves every frame out of the console.

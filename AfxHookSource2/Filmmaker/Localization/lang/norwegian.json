@@ -3661,5 +3661,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "Prikker for hvert bein i modellen, også fingre og vribein.",
  "Click a point": "Klikk på et punkt",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "Klikk på en prikk på spilleren eller våpenet  ·  klikk på et navn for å bytte spiller  ·  dra for å gå rundt  ·  rull for å zoome",
- "Gun: {0}": "Våpen: {0}"
+ "Gun: {0}": "Våpen: {0}",
+ "Keep clear of the body": "Hold klar av kroppen",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "Et kamera for nær kroppsdelen det følger flytter seg frem eller tilbake langs siktelinjen til det er fritt."
 }

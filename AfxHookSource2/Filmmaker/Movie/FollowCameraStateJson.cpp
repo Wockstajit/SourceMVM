@@ -81,6 +81,7 @@ std::string FollowCamera::BuildStateJson() const {
 	o << ",\"holdLast\":" << (m_state.holdLastKnownPosition ? "true" : "false");
 	o << ",\"attachment\":\"" << JsonEscape(m_state.attachmentName) << "\"";
 	o << ",\"levelAim\":" << (m_state.levelAim ? "true" : "false");
+	o << ",\"clearance\":" << (m_state.clearance ? "true" : "false");
 	o << ",\"picker\":" << BonePicker_StateJson();
 	o << ",\"attachPoints\":[";
 	for (size_t ai = 0; ai < selectedAttachPoints.size(); ++ai) {

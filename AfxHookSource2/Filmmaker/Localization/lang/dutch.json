@@ -3661,5 +3661,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "Stippen voor elke bone van het model, vingers en twist-bones inbegrepen.",
  "Click a point": "Klik op een punt",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "Klik op een stip op de speler of het wapen  ·  klik op een naam om van speler te wisselen  ·  sleep om rond te draaien  ·  scroll om te zoomen",
- "Gun: {0}": "Wapen: {0}"
+ "Gun: {0}": "Wapen: {0}",
+ "Keep clear of the body": "Vrijhouden van het lichaam",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "Een camera die te dicht bij het gevolgde lichaamsdeel zit, schuift vooruit of achteruit langs de kijkrichting tot hij vrij is."
 }

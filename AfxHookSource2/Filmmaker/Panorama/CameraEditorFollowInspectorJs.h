@@ -228,6 +228,14 @@ R"EDJS(
         var f = st && st.follow;
         cmd('mirv_filmmaker follow levelaim ' + ((f && f.levelAim) ? 0 : 1));
       });
+    // Attached to a player only: a camera closer than the body part's radius slides along its own
+    // view axis to the edge of it (FollowApplyClearance), so it never ends up inside the model.
+    var folClearance = edSwitchTile(folTargetPage, T('Keep clear of the body'),
+      T('A camera too close to the body part it rides moves forward or back along its view until it is clear.'),
+      function () {
+        var f = st && st.follow;
+        cmd('mirv_filmmaker follow clearance ' + ((f && f.clearance !== false) ? 0 : 1));
+      });
     function renderAttachmentMenu(f) {
       var options = [];
       if (f && f.attachPoints && f.attachPoints.length) options = f.attachPoints;
@@ -516,6 +524,8 @@ R"EDJS(
       btnEnable(folPickBtn, f.type === 0 && f.targetIndex >= 0 && !(f.picker && f.picker.open));
       folLevelAim.row.visible = attachModeOn;
       folLevelAim.set(!!f.levelAim);
+      folClearance.row.visible = attachModeOn && f.type === 0;
+      folClearance.set(f.clearance !== false);
 
       var ad = f.attachDebug || {};
       attachDebugText.visible = !!(f.debug && attachModeOn && ad.active);

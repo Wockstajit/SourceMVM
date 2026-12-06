@@ -3661,5 +3661,7 @@
  "Dots for every bone of the model, fingers and twist bones included.": "Pisteet mallin jokaiselle luulle, sormet ja vääntöluut mukaan lukien.",
  "Click a point": "Napsauta pistettä",
  "Click a dot on the player or the gun  ·  click a name to switch player  ·  drag to circle  ·  scroll to zoom": "Napsauta pistettä pelaajassa tai aseessa  ·  vaihda pelaajaa napsauttamalla nimeä  ·  kierrä vetämällä  ·  zoomaa vierittämällä",
- "Gun: {0}": "Ase: {0}"
+ "Gun: {0}": "Ase: {0}",
+ "Keep clear of the body": "Pidä irti kehosta",
+ "A camera too close to the body part it rides moves forward or back along its view until it is clear.": "Liian lähellä seurattavaa kehonosaa oleva kamera siirtyy eteen- tai taaksepäin katsesuunnassa, kunnes se on vapaa."
 }
