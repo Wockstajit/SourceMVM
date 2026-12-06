@@ -2,6 +2,7 @@
 
 #include "FollowCameraHost.h"
 #include "FollowTargetProviders.h"
+#include "BonePicker.h"
 
 #include "CameraPath.h"
 #include "../Filmmaker.h"
@@ -147,6 +148,21 @@ std::unique_ptr<IFollowTargetProvider> FollowHost_MakeProvider(const FollowCamer
 		return std::make_unique<PlayerTargetProvider>(state.targetEntityIndex);
 	}
 }
+
+std::unique_ptr<IFollowTargetProvider> FollowHost_LevelAim(std::unique_ptr<IFollowTargetProvider> mount,
+	int headingPawn, double* heldYaw, bool* haveHeld) {
+	return std::make_unique<LevelMountProvider>(std::move(mount), headingPawn, heldYaw, haveHeld);
+}
+
+void FollowHost_PickerCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+	BonePicker_RunCommand(argc, args, cmd);
+}
+
+void FollowHost_PickerFrame(bool cameraEditorActive) { BonePicker_RunFrame(cameraEditorActive); }
+
+bool FollowHost_PickerOpen() { return BonePicker_IsOpen(); }
+
+std::string FollowHost_PickerStateJson() { return BonePicker_StateJson(); }
 
 std::vector<FollowTargetCandidate> FollowHost_FindTargets(FollowTargetType type, bool attachPoints, const FollowVec3& from) {
 	std::vector<FollowTargetCandidate> out;

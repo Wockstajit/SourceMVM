@@ -79,6 +79,7 @@ void FollowCamera::ResetMotion() {
 	m_attachBaseOriented = false;
 	m_attachOffsetIsLocal = false;
 	m_havePrevAttachFresh = false;
+	m_pausedHold.valid = false;
 	m_havePrevDebug = false;
 }
 
@@ -189,6 +190,12 @@ void FollowCamera::CancelReposition() {
 }
 
 bool FollowCamera::CaptureAttachPoseFromCurrentView() {
+	double pos[3] = {}, ang[3] = {}, fov = 90.0;
+	CameraBridge_GetCurrentCamera(pos, ang, fov);
+	return CaptureAttachPose({ pos[0], pos[1], pos[2] }, { ang[0], ang[1], ang[2] }, fov);
+}
+
+bool FollowCamera::CaptureAttachPose(const FollowVec3& camPos, const FollowAngles& camAngles, double fov, bool announce) {
 	if (m_state.mode != FollowMode::Attach) {
 		advancedfx::Warning("[followcam] attach capture refused: switch to Attach mode first.\n");
 		m_lastMessage = "Switch to Attach mode before saving a relative mount.";
@@ -211,10 +218,6 @@ bool FollowCamera::CaptureAttachPoseFromCurrentView() {
 		return false;
 	}
 
-	double pos[3] = {}, ang[3] = {}, fov = 90.0;
-	CameraBridge_GetCurrentCamera(pos, ang, fov);
-	const FollowVec3 camPos{ pos[0], pos[1], pos[2] };
-	const FollowAngles camAngles{ ang[0], ang[1], ang[2] };
 	if (!oriented)
 		baseAngles = camAngles;
 
@@ -237,7 +240,7 @@ bool FollowCamera::CaptureAttachPoseFromCurrentView() {
 	m_baseAngles = baseAngles;
 	ResetMotion();
 	m_lastMessage = "Attach mount saved relative to '" + m_state.attachmentName + "'.";
-	advancedfx::Message(
+	if (announce) advancedfx::Message(
 		"[followcam] attach mount saved: attach=%s offset=(%.2f %.2f %.2f) rotation=(%.2f %.2f %.2f) fov=%.1f.\n",
 		m_state.attachmentName.c_str(),
 		m_state.offset.x, m_state.offset.y, m_state.offset.z,
@@ -291,6 +294,7 @@ void FollowCamera::StopPreview(const char* reason) {
 	m_state.enabled = false;
 	m_attachRebaseValid = false;     // don't let a stale attach pose drive the view after stop
 	m_havePrevAttachFresh = false;
+	m_pausedHold.valid = false;
 	m_grenadeTrackPending = false;
 	m_grenadeSeekObserved = false;
 	m_grenadeResumeIssued = false;
@@ -310,9 +314,28 @@ bool FollowCamera::ViewSetupAttachOverride(float curTime,
 	auto provider = MakeProvider();
 	if (!provider || !provider->IsValid()) return false;
 	FollowVec3 freshTarget; FollowAngles freshAng;
-	const bool freshOriented = provider->GetWorldTransform(freshTarget, freshAng);
+	bool freshOriented = provider->GetWorldTransform(freshTarget, freshAng);
 	if (!IsFiniteOrigin(freshTarget))
 		return false;
+	// A paused demo keeps the first sample of its tick. Read again, the pose of a mounted bone comes
+	// back as either of the last two ticks' poses, and the camera riding it jumps between them every
+	// few frames (mvm_debug follow.attach.render: freshDelta flips between 0 and one tick's motion).
+	const bool paused = FollowHost_DemoPaused();
+	const int pausedTick = FollowHost_DemoTick();
+	if (paused && m_pausedHold.valid && m_pausedHold.tick == pausedTick
+		&& m_pausedHold.entity == provider->EntityIndex() && m_pausedHold.mount == m_state.attachmentName) {
+		freshTarget = m_pausedHold.target;
+		freshAng = m_pausedHold.angles;
+		freshOriented = m_pausedHold.oriented;
+	} else {
+		m_pausedHold.valid = paused;
+		m_pausedHold.tick = pausedTick;
+		m_pausedHold.entity = provider->EntityIndex();
+		m_pausedHold.mount = m_state.attachmentName;
+		m_pausedHold.target = freshTarget;
+		m_pausedHold.angles = freshAng;
+		m_pausedHold.oriented = freshOriented;
+	}
 	// Diagnostic: freshDelta is the frame-to-frame movement of the render-time sample. If the
 	// render-time sample is interpolated this is a small, smoothly-varying value EVERY frame; if it
 	// were still stepped it would read 0.000 then jump (the FrameStageNotify signature).
@@ -356,6 +379,11 @@ bool FollowCamera::ViewSetupAttachOverride(float curTime,
 		z = freshTarget.z + freshOffset.z;
 		if (freshOriented && m_attachBaseOriented)
 			freshOutput = FollowComposeRotation(freshAng, m_attachAngleOffsetFromBase);
+	}
+	if (m_state.clearance && m_state.targetType == FollowTargetType::Player) {
+		const FollowVec3 cleared = FollowApplyClearance(freshTarget, {x, y, z}, freshOutput,
+			FollowClearanceRadius(m_state.attachmentName));
+		x = cleared.x; y = cleared.y; z = cleared.z;
 	}
 	pitch = freshOutput.pitch;
 	yaw = freshOutput.yaw;
@@ -459,7 +487,12 @@ bool FollowCamera::GoToTarget() {
 }
 
 std::unique_ptr<IFollowTargetProvider> FollowCamera::MakeProvider() const {
-	return FollowHost_MakeProvider(m_state, &m_playerPose);
+	auto provider = FollowHost_MakeProvider(m_state, &m_playerPose);
+	if (!provider || m_state.mode != FollowMode::Attach || !m_state.levelAim) return provider;
+	// The heading comes from the player whose body or gun the camera rides.
+	const int headingPawn = m_state.targetType == FollowTargetType::Player ? m_state.targetEntityIndex
+		: m_state.targetType == FollowTargetType::Weapon ? m_state.weaponPlayerIndex : -1;
+	return FollowHost_LevelAim(std::move(provider), headingPawn, &m_levelYaw, &m_haveLevelYaw);
 }
 
 void FollowCamera::PublishTargetHighlight() {
@@ -469,8 +502,8 @@ void FollowCamera::PublishTargetHighlight() {
 	// actually driving the camera the user is watching the shot itself, and a selection box
 	// floating around the subject is exactly what they are trying to look past. Same rule the
 	// other editor helpers follow -- visible while you are choosing a target, gone once it is
-	// flying.
-	if (m_state.enabled) {
+	// flying. The Bone Picker draws the player's own skeleton, which already marks who is picked.
+	if (m_state.enabled || FollowHost_PickerOpen()) {
 		m_wantTargetHighlight = false;
 		CameraBridge_SetFollowTargetBox(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 		return;
@@ -503,6 +536,9 @@ void FollowCamera::PublishTargetHighlight() {
 }
 
 void FollowCamera::RunFrame(bool cameraEditorActive) {
+	// First, so a picker cancelled by the editor closing has restored the camera before the
+	// editor-closed stop below sees it.
+	FollowHost_PickerFrame(cameraEditorActive);
 	if (!cameraEditorActive) {
 		CameraBridge_SetFollowCameraMarker(false, 0, 0, 0, 0, 0, 0, 90);
 		m_wantTargetHighlight = false;
@@ -688,12 +724,14 @@ void FollowCamera::RunFrame(bool cameraEditorActive) {
 		}
 		m_baseAngles = baseAng; // remember the trim-free base for the next stationary hold
 		const FollowVec3 worldOffset = FollowRotateVector(m_state.offset, baseAng);
-		const FollowVec3 desiredPos{
+		FollowVec3 desiredPos{
 			rawTarget.x + worldOffset.x + m_targetVelocity.x * m_state.prediction,
 			rawTarget.y + worldOffset.y + m_targetVelocity.y * m_state.prediction,
 			rawTarget.z + worldOffset.z + m_targetVelocity.z * m_state.prediction
 		};
 		const FollowAngles desiredAng = FollowComposeRotation(baseAng, m_state.rotationOffset);
+		if (m_state.clearance && m_state.targetType == FollowTargetType::Player)
+			desiredPos = FollowApplyClearance(rawTarget, desiredPos, desiredAng, FollowClearanceRadius(m_state.attachmentName));
 		if (!m_motionInitialized) {
 			m_smoothedCamPos = desiredPos;
 			m_outputAngles = desiredAng;
@@ -725,46 +763,49 @@ void FollowCamera::RunFrame(bool cameraEditorActive) {
 		m_attachBaseOriented = rawOriented;
 		m_attachSteppedTarget = rawTarget;
 		m_attachRebaseValid = true;
-		const double pitchErr = FollowWrapDegrees(desiredAng.pitch - m_outputAngles.pitch);
-		const double yawErr = FollowWrapDegrees(desiredAng.yaw - m_outputAngles.yaw);
-		const FollowMountDescription resolved = FollowHost_DescribeMount(provider->EntityIndex(), m_state.targetType,
-			m_state.attachmentName, &m_playerPose, true);
-		m_attachDebug.active = true;
-		m_attachDebug.valid = validNow && resolved.valid;
-		m_attachDebug.oriented = rawOriented;
-		m_attachDebug.entityIndex = provider->EntityIndex();
-		m_attachDebug.entityHandle = resolved.entityHandle;
-		m_attachDebug.entityType = FollowTargetTypeName(m_state.targetType);
-		m_attachDebug.className = resolved.className;
-		m_attachDebug.modelName = resolved.modelName;
-		m_attachDebug.attachId = m_state.attachmentName;
-		m_attachDebug.attachKind = resolved.attachKind;
-		m_attachDebug.attachIndex = resolved.attachIndex;
-		m_attachDebug.source = resolved.source;
-		m_attachDebug.rawTarget = rawTarget;
-		m_attachDebug.rawAngles = rawAngles;
-		m_attachDebug.smoothedTarget = rawTarget;
-		m_attachDebug.smoothedAngles = m_outputAngles;
-		m_attachDebug.cameraPosition = m_smoothedCamPos;
-		m_attachDebug.cameraAngles = m_outputAngles;
-		m_attachDebug.distance = FollowDistance(m_smoothedCamPos, rawTarget);
-		m_attachDebug.cameraDelta = m_motionInitialized && m_havePrevDebug ? FollowDistance(m_prevDebugCamPos, m_smoothedCamPos) : 0.0;
-		m_attachDebug.targetDelta = m_havePrevDebug ? FollowDistance(m_prevDebugTargetPos, rawTarget) : 0.0;
-		m_attachDebug.angleDelta = m_havePrevDebug
-			? std::sqrt(std::pow(FollowWrapDegrees(m_outputAngles.pitch - m_prevDebugCamAng.pitch), 2.0)
-				+ std::pow(FollowWrapDegrees(m_outputAngles.yaw - m_prevDebugCamAng.yaw), 2.0))
-			: 0.0;
-		m_attachDebug.aimError = std::sqrt(pitchErr * pitchErr + yawErr * yawErr);
-		m_attachDebug.jitter = (m_attachDebug.cameraDelta > m_attachDebug.targetDelta + 0.01)
-			? (m_attachDebug.cameraDelta - m_attachDebug.targetDelta) : 0.0;
-		m_attachDebug.smoothing = m_state.positionSmoothing;
-		m_attachDebug.previewTick = frameTick;
-		m_attachDebug.demoTick = frameTick;
-		m_prevDebugCamPos = m_smoothedCamPos;
-		m_prevDebugTargetPos = rawTarget;
-		m_prevDebugCamAng = m_outputAngles;
-		m_havePrevDebug = true;
-		const bool sampleAttachDebug = ((m_debugFrame++ % 15) == 0);
+		const bool wantAttachDebug = m_debug || MvmDebugLog_Active();
+		const bool sampleAttachDebug = wantAttachDebug && ((m_debugFrame++ % 15) == 0);
+		if (wantAttachDebug) {
+			const double pitchErr = FollowWrapDegrees(desiredAng.pitch - m_outputAngles.pitch);
+			const double yawErr = FollowWrapDegrees(desiredAng.yaw - m_outputAngles.yaw);
+			const FollowMountDescription resolved = FollowHost_DescribeMount(provider->EntityIndex(), m_state.targetType,
+				m_state.attachmentName, &m_playerPose, true);
+			m_attachDebug.active = true;
+			m_attachDebug.valid = validNow && resolved.valid;
+			m_attachDebug.oriented = rawOriented;
+			m_attachDebug.entityIndex = provider->EntityIndex();
+			m_attachDebug.entityHandle = resolved.entityHandle;
+			m_attachDebug.entityType = FollowTargetTypeName(m_state.targetType);
+			m_attachDebug.className = resolved.className;
+			m_attachDebug.modelName = resolved.modelName;
+			m_attachDebug.attachId = m_state.attachmentName;
+			m_attachDebug.attachKind = resolved.attachKind;
+			m_attachDebug.attachIndex = resolved.attachIndex;
+			m_attachDebug.source = resolved.source;
+			m_attachDebug.rawTarget = rawTarget;
+			m_attachDebug.rawAngles = rawAngles;
+			m_attachDebug.smoothedTarget = rawTarget;
+			m_attachDebug.smoothedAngles = m_outputAngles;
+			m_attachDebug.cameraPosition = m_smoothedCamPos;
+			m_attachDebug.cameraAngles = m_outputAngles;
+			m_attachDebug.distance = FollowDistance(m_smoothedCamPos, rawTarget);
+			m_attachDebug.cameraDelta = m_motionInitialized && m_havePrevDebug ? FollowDistance(m_prevDebugCamPos, m_smoothedCamPos) : 0.0;
+			m_attachDebug.targetDelta = m_havePrevDebug ? FollowDistance(m_prevDebugTargetPos, rawTarget) : 0.0;
+			m_attachDebug.angleDelta = m_havePrevDebug
+				? std::sqrt(std::pow(FollowWrapDegrees(m_outputAngles.pitch - m_prevDebugCamAng.pitch), 2.0)
+					+ std::pow(FollowWrapDegrees(m_outputAngles.yaw - m_prevDebugCamAng.yaw), 2.0))
+				: 0.0;
+			m_attachDebug.aimError = std::sqrt(pitchErr * pitchErr + yawErr * yawErr);
+			m_attachDebug.jitter = (m_attachDebug.cameraDelta > m_attachDebug.targetDelta + 0.01)
+				? (m_attachDebug.cameraDelta - m_attachDebug.targetDelta) : 0.0;
+			m_attachDebug.smoothing = m_state.positionSmoothing;
+			m_attachDebug.previewTick = frameTick;
+			m_attachDebug.demoTick = frameTick;
+			m_prevDebugCamPos = m_smoothedCamPos;
+			m_prevDebugTargetPos = rawTarget;
+			m_prevDebugCamAng = m_outputAngles;
+			m_havePrevDebug = true;
+		}
 		if (MvmDebugLog_Active() && sampleAttachDebug)
 			MvmDebugLog_Linef("follow.attach.frame",
 				"tick=%d entity=%d owner=%d source=%d oriented=%d raw=(%.3f,%.3f,%.3f) desired=(%.3f,%.3f,%.3f) output=(%.3f,%.3f,%.3f) camDelta=%.4f targetDelta=%.4f jitter=%.4f",
@@ -992,9 +1033,52 @@ void FollowCamera::ResetTracking() {
 
 void FollowCamera::SetAttachmentName(const std::string& value) {
 	if (!value.empty()) {
-		m_state.attachmentName = value.substr(0, 64);
+		m_state.attachmentName = value.substr(0, 96);
+		m_haveLevelYaw = false;
 		ResetMotion();
 	}
+}
+
+void FollowCamera::SetLevelAim(bool value) {
+	if (m_state.levelAim == value) return;
+	FollowVec3 mountPos;
+	FollowAngles from, to;
+	bool haveFrom = false;
+	if (m_state.mode == FollowMode::Attach) {
+		auto before = MakeProvider();
+		haveFrom = before && before->IsValid() && before->GetWorldTransform(mountPos, from);
+	}
+	m_state.levelAim = value;
+	m_haveLevelYaw = false;
+	if (haveFrom) {
+		auto after = MakeProvider();
+		if (after && after->GetWorldTransform(mountPos, to))
+			FollowReframeMount(from, to, m_state.offset, m_state.rotationOffset);
+	}
+	m_lastMessage = value ? "Vertical aim locked: the camera turns with the player but never tilts."
+		: "Vertical aim unlocked: the camera follows the mount's full rotation.";
+	ResetMotion();
+}
+
+void FollowCamera::SetClearance(bool value) {
+	if (m_state.clearance == value) return;
+	m_state.clearance = value;
+	m_lastMessage = value ? "Clearance on: an attached camera stays clear of the body part it rides."
+		: "Clearance off: an attached camera sits exactly where its offset puts it.";
+	ResetMotion();
+}
+
+void FollowCamera::Restore(const FollowCameraState& state) {
+	if (state.mode != m_state.mode) SetMode(state.mode);
+	const bool wasEnabled = m_state.enabled;
+	m_state = state;
+	m_state.enabled = wasEnabled;
+	m_haveLevelYaw = false;
+	// Through the same entry points the Live button uses, so the free cam latch and the graph's
+	// drive end up exactly as a user toggle would leave them.
+	if (wasEnabled && !state.enabled) StopPreview();
+	else if (!wasEnabled && state.enabled) Preview();
+	ResetMotion();
 }
 
 void FollowCamera::PrintStatus() const {

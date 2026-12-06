@@ -70,6 +70,9 @@ builds the selectable list (players, grenades, held and dropped weapons, and C4)
 - **Attach**: `provider->GetWorldTransform()` gives `basePos,baseAng`. `finalPos = basePos + FollowRotateVector(offset, baseAng)`
   (local-space offset), and `finalAng = FollowComposeRotation(baseAng, rotationOffset)`. Smoothing and
   prediction stay at zero, and render-time sampling rebases the mount onto the interpolated body pose.
+  While the demo is paused, the first render-time sample of a tick is held until the tick, target or
+  mount changes. Read again, a paused player's pose comes back as either of the last two ticks' poses,
+  and the mounted camera jumped between them every few frames.
 
 Capture stores `inverse(mount) * camera` as a rigid rotation. Render-time rebase composes that local
 rotation with the fresh mount instead of adding Euler components. Position sliders use forward, right
@@ -78,6 +81,44 @@ world angles, not the direction of travel.
 
 Attached head, chest and pelvis mounts ride stock `clip_limit`, `c4` and `grenade0` bone attachments while
 alive and dead. Eyes is explicitly the render-eye mount. Hands use native attachments.
+
+A `bone:<name>` mount rides a skeleton bone itself ([FollowBones.h](../../AfxHookSource2/Filmmaker/Movie/FollowBones.h)):
+the model's bone names and parents are read once per model and checked against the model's tables on
+every use, and the bone's world position and rotation come from the pose the model is drawn with that
+frame ([ModelPoseAccess.h](../../AfxHookSource2/Filmmaker/Movie/ModelPoseAccess.h), 32 bytes a bone at
+model state + 0x80). A dead player's bones come from its client ragdoll. A bone that cannot be read
+reports `missing-bone` and falls under the lost-target policy like any missing mount.
+
+**Lock vertical aim** (`levelAim`) wraps the attached mount provider in `LevelMountProvider`: the mount
+keeps its position and takes only a heading (`FollowLevelMount`), the living pawn's eye yaw first, the
+mount's own yaw while it is not pitched past 75°, then the last heading held. Toggling it re-expresses
+the saved offset and rotation in the new mount frame (`FollowReframeMount`), so the camera does not
+jump.
+
+**Clearance** (`clearance`, on by default) runs on both attach outputs, the tick solve in `RunFrame` and
+the render-time rebase in `ViewSetupAttachOverride`, for player targets. `FollowClearanceRadius` picks
+the radius from the mount name (head 4 units, neck 3, torso 5, any other body bone 2; held-gun points,
+Eyes and entities 0). Inside that radius `FollowApplyClearance` slides the camera along its own view
+axis to the edge: forward when it looks away from the mount, back when it looks at it. The push is zero
+at the edge, so a camera crossing it does not jump, and the saved offset is never changed.
+
+The **Bone Picker** ([BonePicker.h](../../AfxHookSource2/Filmmaker/Movie/BonePicker.h)) snapshots the
+follow state, pauses the demo and owns the view from `main.cpp`'s view setup with an orbit around the
+selected bone (`FollowOrbitView`). Its state JSON (`st.follow.picker`) carries every bone, every point
+of the held gun (`FollowGunPoints`: the gun's own bones without the holder's hand bones, then the
+attachments its model answers to, aliases left out) and a name tag position over each other living
+player. Positions are read during that view setup (the pose the model is drawn with) and projected
+through the last rendered camera (`Environment::RenderedCamera` + `GizmoProject`), which the overlay in
+[CameraEditorBonePickerJs.h](../../AfxHookSource2/Filmmaker/Panorama/CameraEditorBonePickerJs.h) maps
+into the preview rect. The overlay reads clicks from both the OS-cursor feed and Panorama's own click
+on its layer, since a quick click can start and end between two reads of the feed. While it is open
+CameraTimelineHud reports `bonePicker`, which hides CS2's gameplay HUD in the preview. Camera view and
+Use save the orbit pose as the attach framing through `CaptureAttachPose`, so the attached camera holds
+exactly what the orbit showed. Cancel restores the snapshot.
+
+A `gun:<point>` mount resolves on the pawn's active weapon (`FollowHeldWeapon`) every frame
+(`FollowReadGunPoint`: `LookupAttachment` and `GetAttachment`, else the gun's bone), so it follows a
+weapon switch to the new gun's point of the same name.
 
 Missing body mounts hold the last camera pose. A requested weapon attachment survives target changes and
 swaps. Native `muzzle`/`muzzle_flash` and `shell_eject`/`eject` aliases are retried. A drawn knife without

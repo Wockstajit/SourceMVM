@@ -97,6 +97,9 @@ std::string FollowCamera::BuildStateJson() const {
 	o << ",\"switchBomb\":" << (m_state.switchToDroppedBombOnDeath ? "true" : "false");
 	o << ",\"holdLast\":" << (m_state.holdLastKnownPosition ? "true" : "false");
 	o << ",\"attachment\":\"" << JsonEscape(m_state.attachmentName) << "\"";
+	o << ",\"levelAim\":" << (m_state.levelAim ? "true" : "false");
+	o << ",\"clearance\":" << (m_state.clearance ? "true" : "false");
+	o << ",\"picker\":" << FollowHost_PickerStateJson();
 	o << ",\"attachPoints\":[";
 	for (size_t ai = 0; ai < selectedAttachPoints.size(); ++ai) {
 		if (ai) o << ",";

@@ -45,6 +45,19 @@ void FollowHost_ReturnViewToTimeline();
 
 // The target the camera follows: the provider for the state's type, mode and mount.
 std::unique_ptr<IFollowTargetProvider> FollowHost_MakeProvider(const FollowCameraState& state, FollowPlayerPose* playerPose);
+// Lock vertical aim: wraps an attached mount so it keeps the heading of `headingPawn` (a player's
+// entity index, -1 for none) and never pitches or rolls. *heldYaw / *haveHeld keep the last good
+// heading across frames. A game without the feature returns the mount unchanged.
+std::unique_ptr<IFollowTargetProvider> FollowHost_LevelAim(std::unique_ptr<IFollowTargetProvider> mount,
+	int headingPawn, double* heldYaw, bool* haveHeld);
+
+// The Bone Picker's per-frame work (it closes itself when the editor closes or its player goes
+// away) and its state JSON for the follow state. A game without the picker does nothing and
+// reports {"open":false}. "follow picker ..." routes to FollowHost_PickerCommand.
+void FollowHost_PickerCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd);
+void FollowHost_PickerFrame(bool cameraEditorActive);
+bool FollowHost_PickerOpen();
+std::string FollowHost_PickerStateJson();
 
 // Every player, or every weapon and C4, in the scene: not scoped or sorted, each with its distance
 // from `from` (a player's from its eyes). A player's entityIndex is the body the camera follows.

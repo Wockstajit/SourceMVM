@@ -159,6 +159,102 @@ int main() {
 	Check(FollowGrenadeFlightSeconds(launch, {600, 0, 400}, 320.0) < 0.0, "rising faster than thrown is no flight");
 	Check(FollowGrenadeFlightSeconds(launch, {600, 0, 0}, 0.0) < 0.0, "no gravity, no clock");
 
+	// Vertical-aim lock: a player aiming up or down, or rolling, leaves the camera frame level and
+	// turned the way the player faces.
+	{
+		double held = 0.0; bool haveHeld = false;
+		const FollowAngles aimingUp = FollowLevelMount({-55, 30, 12}, true, 32.0, held, haveHeld);
+		Check(Near(aimingUp.pitch, 0) && Near(aimingUp.roll, 0) && Near(aimingUp.yaw, 32.0),
+			"aim lock keeps the player's heading and drops pitch and roll");
+		const FollowAngles tilted = FollowLevelMount({40, -120, -30}, false, 0.0, held, haveHeld);
+		Check(Near(tilted.yaw, -120.0) && Near(tilted.pitch, 0), "aim lock uses the mount heading when no view yaw is known");
+		// A bone axis pointing straight up has no heading: keep the last one rather than spin.
+		const FollowAngles vertical = FollowLevelMount({-89, 75, 0}, false, 0.0, held, haveHeld);
+		Check(Near(vertical.yaw, -120.0), "aim lock holds the last heading on a near-vertical mount");
+		const FollowAngles wrapped = FollowLevelMount({0, 0, 0}, true, 530.0, held, haveHeld);
+		Check(Near(wrapped.yaw, 170.0), "aim lock wraps the heading");
+	}
+
+	// Changing the mount frame (lock on/off, a new bone) must not move the camera.
+	{
+		const FollowVec3 mountPos{50, -20, 64};
+		const FollowAngles before{-35, 70, 18}, after{0, 70, 0};
+		FollowVec3 offset{-40, 12, 9};
+		FollowAngles rotation{8, 175, -4};
+		const FollowVec3 camBefore = FollowRotateVector(offset, before);
+		const FollowAngles camAngBefore = FollowComposeRotation(before, rotation);
+		FollowReframeMount(before, after, offset, rotation);
+		const FollowVec3 camAfter = FollowRotateVector(offset, after);
+		const FollowAngles camAngAfter = FollowComposeRotation(after, rotation);
+		Check(FollowDistance({mountPos.x + camBefore.x, mountPos.y + camBefore.y, mountPos.z + camBefore.z},
+			{mountPos.x + camAfter.x, mountPos.y + camAfter.y, mountPos.z + camAfter.z}) < 1e-6,
+			"reframing keeps the camera position");
+		for (const FollowVec3 axis : {FollowVec3{1,0,0}, FollowVec3{0,0,1}})
+			Check(FollowDistance(FollowRotateVector(axis, camAngBefore), FollowRotateVector(axis, camAngAfter)) < 1e-6,
+				"reframing keeps the camera direction and roll");
+	}
+
+	// Automatic clearance: a camera inside a body part's radius moves along its own view axis to the
+	// edge of it, keeps its direction, and a camera outside it does not move at all.
+	{
+		Check(Near(FollowClearanceRadius("head"), 4.0) && Near(FollowClearanceRadius("bone:Head_0"), 4.0),
+			"head mounts keep 4 units");
+		Check(Near(FollowClearanceRadius("bone:neck_0"), 3.0) && Near(FollowClearanceRadius("chest"), 5.0)
+			&& Near(FollowClearanceRadius("bone:spine_2"), 5.0) && Near(FollowClearanceRadius("bone:hand_R"), 2.0),
+			"neck, torso and limb radii");
+		Check(FollowClearanceRadius("gun:muzzle_flash") == 0.0 && FollowClearanceRadius("eyes") == 0.0
+			&& FollowClearanceRadius("entity") == 0.0 && FollowClearanceRadius("") == 0.0,
+			"gun points, eyes and entities have no clearance");
+
+		const FollowVec3 head{100, 200, 64};
+		const FollowAngles view{20, 135, 10};
+		const FollowVec3 fwd = FollowRotateVector({1, 0, 0}, view);
+		const FollowVec3 onBone = FollowApplyClearance(head, head, view, 4.0);
+		Check(Near(onBone.x, head.x + fwd.x * 4) && Near(onBone.y, head.y + fwd.y * 4) && Near(onBone.z, head.z + fwd.z * 4),
+			"a camera on the head bone moves 4 units forward");
+		const FollowVec3 behind{head.x - fwd.x * 1.5, head.y - fwd.y * 1.5, head.z - fwd.z * 1.5};
+		const FollowVec3 pulled = FollowApplyClearance(head, behind, view, 4.0);
+		Check(Near(pulled.x, head.x - fwd.x * 4) && Near(pulled.y, head.y - fwd.y * 4) && Near(pulled.z, head.z - fwd.z * 4),
+			"a camera looking at the bone backs off to the radius");
+		const FollowVec3 side = FollowRotateVector({0.5, 3, 0}, view);
+		const FollowVec3 sideCam{head.x + side.x, head.y + side.y, head.z + side.z};
+		const FollowVec3 sideOut = FollowApplyClearance(head, sideCam, view, 4.0);
+		Check(Near(FollowDistance(sideOut, head), 4.0, 1e-9), "an off-axis camera ends on the radius");
+		const FollowVec3 moved{sideOut.x - sideCam.x, sideOut.y - sideCam.y, sideOut.z - sideCam.z};
+		const double movedLen = std::sqrt(moved.x * moved.x + moved.y * moved.y + moved.z * moved.z);
+		Check(movedLen > 0 && Near((moved.x * fwd.x + moved.y * fwd.y + moved.z * fwd.z) / movedLen, 1.0, 1e-9),
+			"the push runs along the view axis");
+		const FollowVec3 far{head.x + 30, head.y - 5, head.z + 2};
+		const FollowVec3 farOut = FollowApplyClearance(head, far, view, 4.0);
+		Check(Near(farOut.x, far.x) && Near(farOut.y, far.y) && Near(farOut.z, far.z), "a camera outside the radius stays put");
+		const FollowVec3 off = FollowApplyClearance(head, head, view, 0.0);
+		Check(Near(off.x, head.x) && Near(off.y, head.y) && Near(off.z, head.z), "radius 0 turns clearance off");
+		// Sliding a camera out through the radius has no jump at the edge.
+		const FollowVec3 justInside{head.x + side.x / FollowDistance(sideCam, head) * 3.999,
+			head.y + side.y / FollowDistance(sideCam, head) * 3.999, head.z + side.z / FollowDistance(sideCam, head) * 3.999};
+		Check(FollowDistance(FollowApplyClearance(head, justInside, view, 4.0), justInside) < 0.01,
+			"the push is near zero at the edge of the radius");
+	}
+
+	// Bone picker overview: the orbit camera always looks at the pivot from its distance, and a
+	// drag cannot flip it over the top of the player.
+	{
+		const FollowVec3 pivot{300, -50, 40};
+		for (const FollowOrbit orbit : {FollowOrbit{0, 12, 96}, FollowOrbit{-150, -40, 30}, FollowOrbit{95, 80, 400}}) {
+			FollowVec3 pos; FollowAngles ang;
+			FollowOrbitView(pivot, orbit, pos, ang);
+			Check(Near(FollowDistance(pos, pivot), orbit.distance, 1e-6), "orbit camera sits at its distance");
+			const FollowAngles look = FollowLookAt(pos, pivot);
+			Check(Near(FollowWrapDegrees(look.yaw - ang.yaw), 0, 1e-6) && Near(look.pitch, ang.pitch, 1e-6),
+				"orbit camera looks at the pivot");
+		}
+		FollowOrbit o{170, 70, 96};
+		o = FollowOrbitDrag(o, -100, 200);
+		Check(Near(o.pitch, kFollowOrbitMaxPitch) && Near(o.yaw, -160.0), "orbit drag clamps pitch and wraps yaw");
+		o.distance = 2.0;
+		Check(Near(FollowOrbitClamp(o).distance, kFollowOrbitMinDistance), "orbit distance has a floor");
+	}
+
 	std::cout << "FollowCameraMathTests: all checks passed\n";
 	return 0;
 }

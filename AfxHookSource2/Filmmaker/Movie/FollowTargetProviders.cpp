@@ -1,4 +1,5 @@
 #include "FollowTargetProviders.h"
+#include "FollowBones.h"
 
 #include "../../ClientEntitySystem.h"
 #include "../../SchemaSystem.h"
@@ -464,6 +465,34 @@ AttachTransformResult ResolveAttachTransform(CEntityInstance* entity, int entity
 	}
 
 	const bool deadPlayer = type == FollowTargetType::Player && entity->IsPlayerPawn() && entity->GetHealth() == 0;
+	// A skeleton bone picked in the Bone Picker ("bone:head_0"): the bone itself, from the pose
+	// drawn this frame, on the living model or its ragdoll. A bone that cannot be read is not the
+	// pawn's feet: the mount is invalid and the camera holds its last pose until it returns.
+	if (FollowIsBoneMount(out.attachId)) {
+		const std::string bone = FollowBoneMountName(out.attachId);
+		if (FollowReadBone(entity, bone, out.pos, out.ang)) {
+			out.valid = out.oriented = true;
+			out.attachKind = "bone";
+			out.source = std::string(deadPlayer ? "ragdoll-bone-" : "bone-") + bone;
+		} else {
+			out.source = "missing-bone";
+		}
+		return out;
+	}
+	// A point of the gun the player holds ("gun:muzzle_flash"). Once the player dies or holds
+	// nothing the mount is invalid and the camera holds its last pose, as for a missing bone.
+	if (FollowIsGunMount(out.attachId)) {
+		const std::string point = FollowGunMountName(out.attachId);
+		CEntityInstance* gun = FollowHeldWeapon(entity);
+		if (gun && FollowReadGunPoint(gun, point, out.pos, out.ang)) {
+			out.valid = out.oriented = true;
+			out.attachKind = "gun";
+			out.source = "gun-" + point;
+		} else {
+			out.source = gun ? "missing-gun-point" : "no-gun";
+		}
+		return out;
+	}
 	if (type == FollowTargetType::Player && entity->IsPlayerPawn()) {
 		// Stock player attachments verified in the model data: clip_limit -> head_0,
 		// c4 -> spine_3, grenade0 -> spine_0. These survive the transition to ragdoll;

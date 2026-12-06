@@ -524,6 +524,17 @@ std::unique_ptr<IFollowTargetProvider> FollowHost_MakeProvider(const FollowCamer
 	return std::make_unique<EntityProvider>(state.targetEntityIndex);
 }
 
+// Lock vertical aim and the Bone Picker are CS2 only for now.
+std::unique_ptr<IFollowTargetProvider> FollowHost_LevelAim(std::unique_ptr<IFollowTargetProvider> mount, int, double*, bool*) {
+	return mount;
+}
+void FollowHost_PickerCommand(int, advancedfx::ICommandArgs*, const char* cmd) {
+	advancedfx::Warning("%s follow picker: the Bone Picker is CS2 only.\n", cmd);
+}
+void FollowHost_PickerFrame(bool) {}
+bool FollowHost_PickerOpen() { return false; }
+std::string FollowHost_PickerStateJson() { return "{\"open\":false}"; }
+
 std::vector<FollowTargetCandidate> FollowHost_FindTargets(FollowTargetType type, bool attachPoints, const FollowVec3& from) {
 	std::vector<FollowTargetCandidate> out;
 	if (type == FollowTargetType::Grenade) return out;

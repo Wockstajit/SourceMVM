@@ -202,7 +202,30 @@
       timing: 'Live',
 
       // ---- follow / attach --------------------------------------------------
-      follow: { enabled: false, type: 'player' },
+      // FollowCamera::BuildStateJson. A player is selected so the Attached mode's Mount row and its
+      // Pick button (the Bone Picker, shim/commands.js followCommand) have something to work on.
+      follow: {
+        enabled: false, hasCamera: false, singleCamera: true, repositioning: false,
+        type: 0, typeName: 'Player', mode: 0, weaponSource: 0, weaponPlayerIndex: -1, weaponFilterPlayer: -1,
+        targetIndex: 3, targetHandle: 3145731, targetValid: true, targetDead: false, deathElapsed: 0,
+        targetName: 'donk', targetDistance: 412, distanceLevel: 0,
+        offset: [0, 0, 0], rotation: [0, 0, 0], fov: 90, look: 0.1, position: 0.04, prediction: 0,
+        deadzone: 0, maxTurn: 720, autoDead: true, deathHold: 3, switchWeapon: false, switchBomb: false,
+        holdLast: true, attachment: 'head', levelAim: false, clearance: true, picker: { open: false },
+        attachPoints: [
+          { id: 'head', label: 'Head', kind: 'attachment', valid: true },
+          { id: 'eyes', label: 'Eyes', kind: 'view', valid: true },
+          { id: 'chest', label: 'Chest', kind: 'attachment', valid: true },
+          { id: 'pelvis', label: 'Pelvis', kind: 'attachment', valid: true },
+          { id: 'weapon_hand_R', label: 'Right hand', kind: 'attachment', valid: true }
+        ],
+        candidates: [
+          { index: 3, handle: 3145731, name: 'donk', team: 'T', alive: true, distance: 412, distanceLevel: 0 },
+          { index: 5, handle: 5242885, name: 'ZywOo', team: 'CT', alive: true, distance: 980, distanceLevel: 0 }
+        ],
+        players: [{ index: 3, name: 'donk', team: 'T', alive: true }, { index: 5, name: 'ZywOo', team: 'CT', alive: true }],
+        message: '', events: [], eventStatus: 0, debug: false, attachDebug: { active: false }
+      },
       obsTarget: 'donk',
 
       // ---- surface visibility gates ----------------------------------------
