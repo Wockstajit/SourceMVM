@@ -158,8 +158,12 @@ void CameraTimeline_RunCommand(int argc, advancedfx::ICommandArgs* args, const c
 	}
 	else if (0 == _stricmp(a, "pausecapture")) { // the CAMERA KEY row's "Pause on add" switch
 		const char* how = (argc >= 4) ? args->ArgV(3) : "toggle";
-		bool on = false;
-		if (!ParseBoolArg(how, Filmmaker::CameraPath_PauseAfterCapture(), &on)) {
+		const bool cur = Filmmaker::CameraPath_PauseAfterCapture();
+		bool on = cur;
+		if (0 == _stricmp(how, "on") || 0 == _stricmp(how, "1") || 0 == _stricmp(how, "true")) on = true;
+		else if (0 == _stricmp(how, "off") || 0 == _stricmp(how, "0") || 0 == _stricmp(how, "false")) on = false;
+		else if (0 == _stricmp(how, "toggle")) on = !cur;
+		else {
 			advancedfx::Warning("usage: %s camtl pausecapture [on|off|toggle]\n", cmd);
 			return;
 		}
