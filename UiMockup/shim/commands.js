@@ -505,6 +505,89 @@
     return true;
   }
 
+  // ---- follow camera and its Bone Picker (FollowCommand.cpp, Movie/BonePicker.cpp) ---------------
+  // A stand-in player skeleton in model space (x forward, y left, z up, units), parents by index,
+  // named the way CS2's player models name their bones.
+  var PICKER_BONES = [
+    ['pelvis', -1, 0, 0, 38], ['spine_0', 0, 0, 0, 42], ['spine_1', 1, 0, 0, 47], ['spine_2', 2, 0, 0, 52],
+    ['spine_3', 3, 0, 0, 56], ['neck_0', 4, 1, 0, 61], ['head_0', 5, 2, 0, 65],
+    ['clavicle_L', 4, 1, 3, 58], ['arm_upper_L', 7, 0, 8, 57], ['arm_lower_L', 8, 3, 10, 46], ['hand_L', 9, 9, 9, 38],
+    ['clavicle_R', 4, 1, -3, 58], ['arm_upper_R', 11, 0, -8, 57], ['arm_lower_R', 12, 3, -10, 46], ['hand_R', 13, 9, -9, 38],
+    ['finger_index_0_R', 14, 12, -9, 37], ['finger_index_1_R', 15, 14, -9, 36], ['finger_thumb_0_R', 14, 10, -8, 38],
+    ['arm_upper_R_TWIST', 12, 1, -9, 52],
+    ['leg_upper_L', 0, 0, 4, 37], ['leg_lower_L', 19, 1, 4, 20], ['ankle_L', 20, 0, 4, 4], ['ball_L', 21, 5, 4, 1],
+    ['leg_upper_R', 0, 0, -4, 37], ['leg_lower_R', 23, 1, -4, 20], ['ankle_R', 24, 0, -4, 4], ['ball_R', 25, 5, -4, 1]
+  ];
+  function pickerBoneAt(name) {
+    for (var i = 0; i < PICKER_BONES.length; i++) if (PICKER_BONES[i][0] === name) return PICKER_BONES[i];
+    return null;
+  }
+  // FollowOrbitView + Environment::GizmoProject: the orbit camera around the selected bone, every
+  // bone projected into a 16:9 frame (fractions, Y down).
+  function pickerProject(pk) {
+    var pivot = pickerBoneAt(pk.selected) || PICKER_BONES[3];
+    var p = pk.pitch * Math.PI / 180, y = pk.yaw * Math.PI / 180;
+    var fwd = [Math.cos(p) * Math.cos(y), Math.cos(p) * Math.sin(y), -Math.sin(p)];
+    var right = [Math.sin(y), -Math.cos(y), 0];
+    var up = [Math.sin(p) * Math.cos(y), Math.sin(p) * Math.sin(y), Math.cos(p)];
+    var cam = [pivot[2] - fwd[0] * pk.distance, pivot[3] - fwd[1] * pk.distance, pivot[4] - fwd[2] * pk.distance];
+    var tanX = Math.tan(45 * Math.PI / 180) * (16 / 9) / (4 / 3), tanY = 0.75;
+    pk.bones = PICKER_BONES.map(function (b) {
+      var v = [b[2] - cam[0], b[3] - cam[1], b[4] - cam[2]];
+      var zc = v[0] * fwd[0] + v[1] * fwd[1] + v[2] * fwd[2];
+      var xc = v[0] * right[0] + v[1] * right[1] + v[2] * right[2];
+      var yc = v[0] * up[0] + v[1] * up[1] + v[2] * up[2];
+      if (zc <= 1) return [b[0], b[1], -1, -1, 0];
+      var fx = 0.5 + 0.5 * xc / (zc * tanX), fy = 0.5 - 0.5 * yc / (zc * tanY);
+      var shown = fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1;
+      return [b[0], b[1], shown ? +fx.toFixed(4) : -1, shown ? +fy.toFixed(4) : -1, shown ? 1 : 0];
+    });
+  }
+  function followCommand(st, t) {
+    var f = st.follow, b = t[2], c = t[3];
+    if (b === 'mode') { f.mode = c === 'attach' ? 1 : 0; return true; }
+    if (b === 'levelaim') { f.levelAim = t.length > 3 ? num(c, 0) !== 0 : !f.levelAim; return true; }
+    if (b === 'bone' || b === 'attachment') { if (c) f.attachment = c; return true; }
+    if (b === 'preview' || b === 'play') { f.enabled = true; return true; }
+    if (b === 'stop') { f.enabled = false; return true; }
+    if (b !== 'picker') return false;
+    var pk = f.picker || { open: false };
+    if (c === 'open') {
+      if (pk.open || f.type !== 0 || f.targetIndex < 0) return true;
+      var saved = JSON.parse(JSON.stringify(f)); delete saved.picker;
+      var current = f.attachment.indexOf('bone:') === 0 ? f.attachment.substring(5) : '';
+      f.picker = { open: true, name: f.targetName, team: 2, selected: pickerBoneAt(current) ? current : 'spine_2',
+                   distance: 90, minDistance: 12, maxDistance: 400, preview: false, playing: false,
+                   yaw: 215, pitch: 10, saved: saved, pausedByUs: !!st.playing };
+      f.enabled = false;
+      if (st.playing) { st.playing = false; st.paused = true; }
+      pickerProject(f.picker);
+      return true;
+    }
+    if (!pk.open) return true;
+    function close(use) {
+      if (use) { f.mode = 1; f.attachment = 'bone:' + pk.selected; f.enabled = true; }
+      else { var s = pk.saved; for (var k in s) if (s.hasOwnProperty(k)) f[k] = s[k]; }
+      if (pk.pausedByUs && st.paused) { st.playing = true; st.paused = false; }
+      f.picker = { open: false };
+    }
+    if (c === 'cancel') { close(false); return true; }
+    if (c === 'use') { close(true); return true; }
+    if (c === 'select' && pickerBoneAt(t[4])) pk.selected = t[4];
+    else if (c === 'preview') {
+      pk.preview = t.length > 4 ? num(t[4], 0) !== 0 : !pk.preview;
+      if (pk.preview) { f.mode = 1; f.attachment = 'bone:' + pk.selected; }
+      f.enabled = pk.preview;
+    } else if (c === 'orbit') {
+      pk.yaw = ((pk.yaw - num(t[4], 0) * 0.3) % 360 + 360) % 360;
+      pk.pitch = Math.max(-80, Math.min(80, pk.pitch + num(t[5], 0) * 0.3));
+    } else if (c === 'distance') pk.distance = Math.max(12, Math.min(400, num(t[4], pk.distance)));
+    else if (c === 'play') { st.playing = !st.playing; st.paused = !st.playing; pk.playing = st.playing; }
+    if (pk.preview) f.attachment = 'bone:' + pk.selected;
+    pickerProject(pk);
+    return true;
+  }
+
   function run(st, raw) {
     var cmd = String(raw).trim().replace(/\s+quiet$/, '');
     var t = cmd.split(/\s+/);
@@ -1193,6 +1276,7 @@
       }
     }
 
+    if (a === 'follow' && followCommand(st, t)) return true;
     if (a === 'follow' && b === 'select') { st.follow.enabled = true; return true; }
     // DemoScrub.cpp: the demo WORLD follows a drag and lands on the release tick. The mockup's
     // world is st.tick; the playhead reads the scrub tick while a drag is open.

@@ -1,5 +1,6 @@
 #include "FollowCamera.h"
 #include "FollowTargetProviders.h"
+#include "BonePicker.h"
 
 #include "CameraBridge.h"
 #include "CameraPath.h"
@@ -88,6 +89,7 @@ void FollowCamera::ResetMotion() {
 	m_attachBaseOriented = false;
 	m_attachOffsetIsLocal = false;
 	m_havePrevAttachFresh = false;
+	m_pausedHold.valid = false;
 	m_havePrevDebug = false;
 }
 
@@ -198,6 +200,12 @@ void FollowCamera::CancelReposition() {
 }
 
 bool FollowCamera::CaptureAttachPoseFromCurrentView() {
+	double pos[3] = {}, ang[3] = {}, fov = 90.0;
+	CameraBridge_GetCurrentCamera(pos, ang, fov);
+	return CaptureAttachPose({ pos[0], pos[1], pos[2] }, { ang[0], ang[1], ang[2] }, fov);
+}
+
+bool FollowCamera::CaptureAttachPose(const FollowVec3& camPos, const FollowAngles& camAngles, double fov, bool announce) {
 	if (m_state.mode != FollowMode::Attach) {
 		advancedfx::Warning("[followcam] attach capture refused: switch to Attach mode first.\n");
 		m_lastMessage = "Switch to Attach mode before saving a relative mount.";
@@ -220,10 +228,6 @@ bool FollowCamera::CaptureAttachPoseFromCurrentView() {
 		return false;
 	}
 
-	double pos[3] = {}, ang[3] = {}, fov = 90.0;
-	CameraBridge_GetCurrentCamera(pos, ang, fov);
-	const FollowVec3 camPos{ pos[0], pos[1], pos[2] };
-	const FollowAngles camAngles{ ang[0], ang[1], ang[2] };
 	if (!oriented)
 		baseAngles = camAngles;
 
@@ -246,7 +250,7 @@ bool FollowCamera::CaptureAttachPoseFromCurrentView() {
 	m_baseAngles = baseAngles;
 	ResetMotion();
 	m_lastMessage = "Attach mount saved relative to '" + m_state.attachmentName + "'.";
-	advancedfx::Message(
+	if (announce) advancedfx::Message(
 		"[followcam] attach mount saved: attach=%s offset=(%.2f %.2f %.2f) rotation=(%.2f %.2f %.2f) fov=%.1f.\n",
 		m_state.attachmentName.c_str(),
 		m_state.offset.x, m_state.offset.y, m_state.offset.z,
@@ -302,6 +306,7 @@ void FollowCamera::StopPreview(const char* reason) {
 	m_state.enabled = false;
 	m_attachRebaseValid = false;     // don't let a stale attach pose drive the view after stop
 	m_havePrevAttachFresh = false;
+	m_pausedHold.valid = false;
 	m_grenadeTrackPending = false;
 	m_grenadeSeekObserved = false;
 	m_grenadeResumeIssued = false;
@@ -322,9 +327,31 @@ bool FollowCamera::ViewSetupAttachOverride(float curTime,
 	auto provider = MakeProvider();
 	if (!provider || !provider->IsValid()) return false;
 	FollowVec3 freshTarget; FollowAngles freshAng;
-	const bool freshOriented = provider->GetWorldTransform(freshTarget, freshAng);
+	bool freshOriented = provider->GetWorldTransform(freshTarget, freshAng);
 	if (!IsFiniteOrigin(freshTarget))
 		return false;
+	// A paused demo keeps the first sample of its tick. Read again, the pose of a mounted bone comes
+	// back as either of the last two ticks' poses, and the camera riding it jumps between them every
+	// few frames (mvm_debug follow.attach.render: freshDelta flips between 0 and one tick's motion).
+	bool paused = false;
+	if (g_pEngineToClient) {
+		if (auto demo = g_pEngineToClient->GetDemoFile()) paused = demo->IsDemoPaused();
+	}
+	int pausedTick = 0; g_MirvTime.GetCurrentDemoTick(pausedTick);
+	if (paused && m_pausedHold.valid && m_pausedHold.tick == pausedTick
+		&& m_pausedHold.entity == provider->EntityIndex() && m_pausedHold.mount == m_state.attachmentName) {
+		freshTarget = m_pausedHold.target;
+		freshAng = m_pausedHold.angles;
+		freshOriented = m_pausedHold.oriented;
+	} else {
+		m_pausedHold.valid = paused;
+		m_pausedHold.tick = pausedTick;
+		m_pausedHold.entity = provider->EntityIndex();
+		m_pausedHold.mount = m_state.attachmentName;
+		m_pausedHold.target = freshTarget;
+		m_pausedHold.angles = freshAng;
+		m_pausedHold.oriented = freshOriented;
+	}
 	// Diagnostic: freshDelta is the frame-to-frame movement of the render-time sample. If the
 	// render-time sample is interpolated this is a small, smoothly-varying value EVERY frame; if it
 	// were still stepped it would read 0.000 then jump (the FrameStageNotify signature).
@@ -473,6 +500,15 @@ bool FollowCamera::GoToTarget() {
 }
 
 std::unique_ptr<IFollowTargetProvider> FollowCamera::MakeProvider() const {
+	auto provider = MakeMountProvider();
+	if (!provider || m_state.mode != FollowMode::Attach || !m_state.levelAim) return provider;
+	// The heading comes from the player whose body or gun the camera rides.
+	const int headingPawn = m_state.targetType == FollowTargetType::Player ? m_state.targetEntityIndex
+		: m_state.targetType == FollowTargetType::Weapon ? m_state.weaponPlayerIndex : -1;
+	return std::make_unique<LevelMountProvider>(std::move(provider), headingPawn, &m_levelYaw, &m_haveLevelYaw);
+}
+
+std::unique_ptr<IFollowTargetProvider> FollowCamera::MakeMountProvider() const {
 	const bool attach = m_state.mode == FollowMode::Attach;
 	switch (m_state.targetType) {
 	case FollowTargetType::Player:
@@ -540,6 +576,9 @@ void FollowCamera::PublishTargetHighlight() {
 }
 
 void FollowCamera::RunFrame(bool cameraEditorActive) {
+	// First, so a picker cancelled by the editor closing has restored the camera before the
+	// editor-closed stop below sees it.
+	BonePicker_RunFrame(cameraEditorActive);
 	if (!cameraEditorActive) {
 		CameraBridge_SetFollowCameraMarker(false, 0, 0, 0, 0, 0, 0, 90);
 		m_wantTargetHighlight = false;
@@ -1044,9 +1083,44 @@ void FollowCamera::ResetTracking() {
 
 void FollowCamera::SetAttachmentName(const std::string& value) {
 	if (!value.empty()) {
-		m_state.attachmentName = value.substr(0, 64);
+		m_state.attachmentName = value.substr(0, 96);
+		m_haveLevelYaw = false;
 		ResetMotion();
 	}
+}
+
+void FollowCamera::SetLevelAim(bool value) {
+	if (m_state.levelAim == value) return;
+	FollowVec3 mountPos;
+	FollowAngles from, to;
+	bool haveFrom = false;
+	if (m_state.mode == FollowMode::Attach) {
+		auto before = MakeProvider();
+		haveFrom = before && before->IsValid() && before->GetWorldTransform(mountPos, from);
+	}
+	m_state.levelAim = value;
+	m_haveLevelYaw = false;
+	if (haveFrom) {
+		auto after = MakeProvider();
+		if (after && after->GetWorldTransform(mountPos, to))
+			FollowReframeMount(from, to, m_state.offset, m_state.rotationOffset);
+	}
+	m_lastMessage = value ? "Vertical aim locked: the camera turns with the player but never tilts."
+		: "Vertical aim unlocked: the camera follows the mount's full rotation.";
+	ResetMotion();
+}
+
+void FollowCamera::Restore(const FollowCameraState& state) {
+	if (state.mode != m_state.mode) SetMode(state.mode);
+	const bool wasEnabled = m_state.enabled;
+	m_state = state;
+	m_state.enabled = wasEnabled;
+	m_haveLevelYaw = false;
+	// Through the same entry points the Live button uses, so the free cam latch and the graph's
+	// drive end up exactly as a user toggle would leave them.
+	if (wasEnabled && !state.enabled) StopPreview();
+	else if (!wasEnabled && state.enabled) Preview();
+	ResetMotion();
 }
 
 void FollowCamera::PrintStatus() const {

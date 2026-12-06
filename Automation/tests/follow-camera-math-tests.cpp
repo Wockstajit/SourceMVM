@@ -151,6 +151,60 @@ int main() {
 	const FollowAngles frozenAngles = FollowSmoothAngles({4, 5, 6}, {40, 50, 60}, 0.0, 0.25, 0.0, 0.0);
 	Check(Near(frozenAngles.pitch, 4.0) && Near(frozenAngles.yaw, 5.0), "zero-dt angle hold");
 
+	// Vertical-aim lock: a player aiming up or down, or rolling, leaves the camera frame level and
+	// turned the way the player faces.
+	{
+		double held = 0.0; bool haveHeld = false;
+		const FollowAngles aimingUp = FollowLevelMount({-55, 30, 12}, true, 32.0, held, haveHeld);
+		Check(Near(aimingUp.pitch, 0) && Near(aimingUp.roll, 0) && Near(aimingUp.yaw, 32.0),
+			"aim lock keeps the player's heading and drops pitch and roll");
+		const FollowAngles tilted = FollowLevelMount({40, -120, -30}, false, 0.0, held, haveHeld);
+		Check(Near(tilted.yaw, -120.0) && Near(tilted.pitch, 0), "aim lock uses the mount heading when no view yaw is known");
+		// A bone axis pointing straight up has no heading: keep the last one rather than spin.
+		const FollowAngles vertical = FollowLevelMount({-89, 75, 0}, false, 0.0, held, haveHeld);
+		Check(Near(vertical.yaw, -120.0), "aim lock holds the last heading on a near-vertical mount");
+		const FollowAngles wrapped = FollowLevelMount({0, 0, 0}, true, 530.0, held, haveHeld);
+		Check(Near(wrapped.yaw, 170.0), "aim lock wraps the heading");
+	}
+
+	// Changing the mount frame (lock on/off, a new bone) must not move the camera.
+	{
+		const FollowVec3 mountPos{50, -20, 64};
+		const FollowAngles before{-35, 70, 18}, after{0, 70, 0};
+		FollowVec3 offset{-40, 12, 9};
+		FollowAngles rotation{8, 175, -4};
+		const FollowVec3 camBefore = FollowRotateVector(offset, before);
+		const FollowAngles camAngBefore = FollowComposeRotation(before, rotation);
+		FollowReframeMount(before, after, offset, rotation);
+		const FollowVec3 camAfter = FollowRotateVector(offset, after);
+		const FollowAngles camAngAfter = FollowComposeRotation(after, rotation);
+		Check(FollowDistance({mountPos.x + camBefore.x, mountPos.y + camBefore.y, mountPos.z + camBefore.z},
+			{mountPos.x + camAfter.x, mountPos.y + camAfter.y, mountPos.z + camAfter.z}) < 1e-6,
+			"reframing keeps the camera position");
+		for (const FollowVec3 axis : {FollowVec3{1,0,0}, FollowVec3{0,0,1}})
+			Check(FollowDistance(FollowRotateVector(axis, camAngBefore), FollowRotateVector(axis, camAngAfter)) < 1e-6,
+				"reframing keeps the camera direction and roll");
+	}
+
+	// Bone picker overview: the orbit camera always looks at the pivot from its distance, and a
+	// drag cannot flip it over the top of the player.
+	{
+		const FollowVec3 pivot{300, -50, 40};
+		for (const FollowOrbit orbit : {FollowOrbit{0, 12, 96}, FollowOrbit{-150, -40, 30}, FollowOrbit{95, 80, 400}}) {
+			FollowVec3 pos; FollowAngles ang;
+			FollowOrbitView(pivot, orbit, pos, ang);
+			Check(Near(FollowDistance(pos, pivot), orbit.distance, 1e-6), "orbit camera sits at its distance");
+			const FollowAngles look = FollowLookAt(pos, pivot);
+			Check(Near(FollowWrapDegrees(look.yaw - ang.yaw), 0, 1e-6) && Near(look.pitch, ang.pitch, 1e-6),
+				"orbit camera looks at the pivot");
+		}
+		FollowOrbit o{170, 70, 96};
+		o = FollowOrbitDrag(o, -100, 200);
+		Check(Near(o.pitch, kFollowOrbitMaxPitch) && Near(o.yaw, -160.0), "orbit drag clamps pitch and wraps yaw");
+		o.distance = 2.0;
+		Check(Near(FollowOrbitClamp(o).distance, kFollowOrbitMinDistance), "orbit distance has a floor");
+	}
+
 	std::cout << "FollowCameraMathTests: all checks passed\n";
 	return 0;
 }

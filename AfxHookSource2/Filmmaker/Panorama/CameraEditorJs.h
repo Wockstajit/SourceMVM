@@ -722,6 +722,7 @@ R"EDJS(
 
 )EDJS"
 #include "CameraEditorFollowInspectorJs.h"
+#include "CameraEditorBonePickerJs.h"
 #include "CameraEditorPathInspectorJs.h"
 #include "CameraEditorSceneKeysJs.h"
 #include "CameraEditorDebugJs.h"
@@ -1495,6 +1496,8 @@ R"EDJS(
       // The PATH tab fills itself: syncPathInspector lives in CameraEditorPathInspectorJs.h,
       // beside the controls it writes, so render() has nothing to say about what that tab holds.
       syncPathInspector();
+      // The Bone Picker layer reads the previewrect published above (CameraEditorBonePickerJs.h).
+      folPickerFrame();
 
 	updateDebug(st); // viewport/HUD debug overlay (no-op unless st.debug)
 	renderRender();
@@ -1509,6 +1512,8 @@ R"EDJS(
       // for that, so a tooltip opened before the scroll would hang over controls it no longer
       // belongs to. Drop it with the first notch.
       hideTip();
+      // The Bone Picker's view takes the wheel as its distance while the pointer is over it.
+      if (folPickerWheel(n)) return;
       // The graph dock gets first refusal: with SCENE KEYS open it stacks one strip per property
       // and that stack is what the wheel has to move when the pointer is over it. It answers false
       // everywhere else, so the column keeps the wheel in every other case.

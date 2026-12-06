@@ -47,12 +47,23 @@ native muzzle point. If a drawn weapon has no such point (for example a knife), 
 rides the grip. Switching back restores the requested gun point. A saved point that is absent from the
 current model stays visible in the Mount dropdown.
 
+**Pick** beside the Mount row (attached player cameras) opens the Bone Picker. The demo pauses and the
+preview turns into an orbit around the player with their skeleton drawn over it: a dot for each common
+joint, lines for the whole skeleton, and every bone with **Show every bone**. Click a dot, or a joint chip
+on the picker's card, to select it; drag the view to circle the player and scroll to move in or out.
+**Camera view** shows the shot the follow camera will hold from that bone, and dragging there swings it
+around the bone. **Use this bone** keeps it and leaves the camera live; **Cancel** puts everything back.
+A bone picked this way shows in the Mount dropdown as `Bone: <joint>`.
+
+**Lock vertical aim** (Attached) keeps the camera level: it turns with the player's heading but never
+tilts with the mount, which takes the nod and sway out of a head or hand camera.
+
 ## Layout
 
 | Area | Controls |
 |---|---|
 | Persistent header | Live/Stop, Place/Replace and Clear (Lock-on), Reposition, mode selector, status |
-| Target | Type, candidate selection, Go To, player/source for weapons, mount for Attached, recorded events |
+| Target | Type, candidate selection, Go To, player/source for weapons, mount for Attached (with Pick and Lock vertical aim), recorded events |
 | Framing & Tracking | One card with two sub-tabs and one Reset for both. FRAMING: seven value rows under Offset, Rotation and Lens, with the active mode's axes explained. TRACKING: the Aim rows, the On death policy and the lost-target policy |
 
 Reposition places the Lock-on camera, or captures the freecam pose relative to the current Attached
