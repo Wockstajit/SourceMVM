@@ -20,6 +20,26 @@ Sun visibility's blocker-search reach is 8192 world units. Slope-aware
 MSAA continuity keeps soft filtering on continuous receivers while retaining native per-sample
 coverage at silhouettes; this does not claim that all temporal edge flicker is eliminated.
 
+### Ray-traced sun visibility
+
+On a GPU with DXR 1.1, sun visibility is traced instead of read from the sun cascades
+(`EnvironmentRaySun.cpp`, shaders in `EnvironmentRaySun.hlsl`, compiled by `dxc` at build time).
+Each pixel of the main depth buffer casts rays toward the sun against the map's static geometry,
+alpha-cut foliage, the live animated casters (players, weapons, placed and scene objects) and, in
+first person, a capsule for the viewer's head and neck. The rays spread over the sun's disk, so
+edges soften with distance from the caster, and a 5×5 depth- and normal-aware filter removes the
+noise. The trace runs in D3D12 on textures shared with the game's D3D11 device.
+
+It is on by default with 8 samples a pixel. When the adapter has no DXR 1.1, the map has no
+occlusion mesh yet, or a trace fails, the frame uses the raster cascade path above.
+
+- `mirv_env dxr-sun on|off|toggle` switches it; `mirv_env dxr-sun status` reports the state.
+- `mirv_env dxr-sun samples <1..16>` sets the rays per pixel.
+- With `mvm_debug` running, the log gets an `environment.sunvis.dxr` status line every 3 seconds.
+
+`EnvironmentRaySunTests` checks the trace on a real device and skips (exit code 77) where DXR 1.1
+is missing, as on the CI runners.
+
 Stained-glass beams use a pane-aligned oblique near plane and a general affine inverse for
 cluster bounds. Owned local-shadow guards enforce valid atlas occlusion even when a native
 view flag would bypass it. Exterior church wall and hand captures show no meaningful leaked

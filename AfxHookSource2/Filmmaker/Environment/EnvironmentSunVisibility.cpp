@@ -1,5 +1,7 @@
 #define NOMINMAX
 #include "EnvironmentSunVisibility.h"
+#include "EnvironmentRaySun.h"
+#include "EnvironmentAnimatedCasters.h"
 #include "../Debug/GpuPassProfiler.h"
 #include "EnvironmentAmbientOcclusionMath.h"
 #include "EnvironmentSunVisibilityShaders.h"
@@ -27,6 +29,7 @@ struct State {
     ComPtr<ID3D11ShaderResourceView> resultSrv;
     ComPtr<ID3D11UnorderedAccessView> resultUav;
     ComPtr<ID3D11Texture2D> preparedDepth;
+    ID3D11ShaderResourceView* preparedResult=nullptr;
     D3D11_TEXTURE2D_DESC depthDesc{};
     UINT width=0,height=0;
     bool prepared=false,ready=false;
@@ -62,10 +65,11 @@ bool Targets(ID3D11Texture2D* input,const D3D11_TEXTURE2D_DESC& source) {
     state.width=source.Width;state.height=source.Height;state.depthDesc=source;return true;
 }
 }
-void EndSunVisibility(){state=State{};}
+void EndSunVisibility(){EndRaySun();state=State{};}
 void BeginSunVisibility(ID3D11Device* device){
     EndSunVisibility();if(!device)return;
     RenderPrivateTextureScope privateTextures;state.device=device;
+    BeginRaySun(device);
     for(unsigned i=0;i<4;++i)if(!Compile(device,1u<<i,state.visibility[i]))return;
     D3D11_BUFFER_DESC cb{};cb.ByteWidth=sizeof(Parameters);cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
     D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
@@ -73,11 +77,12 @@ void BeginSunVisibility(ID3D11Device* device){
     state.ready=SUCCEEDED(device->CreateBuffer(&cb,nullptr,&state.constants))&&
         SUCCEEDED(device->CreateSamplerState(&sd,&state.comparison));
 }
-void NextSunVisibilityFrame(){state.prepared=false;state.preparedDepth.Reset();state.provisional=false;}
+void NextSunVisibilityFrame(){state.prepared=false;state.preparedDepth.Reset();state.preparedResult=nullptr;state.provisional=false;}
 bool SunVisibilityProvisional(){return state.provisional;}
 ID3D11ShaderResourceView* SunVisibility(ID3D11DeviceContext* immediate,const D3D11_VIEWPORT& vp,const SunVisibilityInput& in){
     state.provisional=false;
-    if(!state.ready||!immediate||!in.cascades||!in.rects||!in.atlas||!in.clipToWorld||
+    const bool allowDxr=DxrSunEnabled()&&in.occlusion;
+    if(!state.ready||!immediate||!in.clipToWorld||(!allowDxr&&(!in.cascades||!in.rects||!in.atlas))||
        !AmbientViewport(vp.Width,vp.Height,vp.MinDepth,vp.MaxDepth))return nullptr;
     ComPtr<ID3D11DepthStencilView> dsv;immediate->OMGetRenderTargets(0,nullptr,&dsv);
     ComPtr<ID3D11Resource> resource;if(dsv)dsv->GetResource(&resource);
@@ -86,7 +91,7 @@ ID3D11ShaderResourceView* SunVisibility(ID3D11DeviceContext* immediate,const D3D
     // (glass, decals, particles) shades a different surface there, so it keeps the native filter.
     ComPtr<ID3D11BlendState> blend;FLOAT factor[4];UINT mask=0;immediate->OMGetBlendState(&blend,factor,&mask);
     if(blend){D3D11_BLEND_DESC bd{};blend->GetDesc(&bd);if(bd.RenderTarget[0].BlendEnable)return nullptr;}
-    if(state.prepared)return state.preparedDepth.Get()==depth.Get()?state.resultSrv.Get():nullptr;
+    if(state.prepared)return state.preparedDepth.Get()==depth.Get()?state.preparedResult:nullptr;
     D3D11_TEXTURE2D_DESC source{};depth->GetDesc(&source);
     if(source.ArraySize!=1||source.MipLevels!=1||source.Width!=UINT(vp.Width)||source.Height!=UINT(vp.Height)||vp.TopLeftX!=0||vp.TopLeftY!=0)
         return nullptr;
@@ -100,6 +105,26 @@ ID3D11ShaderResourceView* SunVisibility(ID3D11DeviceContext* immediate,const D3D
     if(!dd.DepthEnable||(dd.DepthWriteMask!=D3D11_DEPTH_WRITE_MASK_ZERO&&dd.DepthFunc!=D3D11_COMPARISON_EQUAL)){state.provisional=true;return nullptr;}
     const bool reversed=dd.DepthFunc==D3D11_COMPARISON_GREATER||dd.DepthFunc==D3D11_COMPARISON_GREATER_EQUAL;
     RenderPrivateTextureScope privateTextures;if(!Targets(depth.Get(),source))return nullptr;
+    if(allowDxr){
+        DepthReadScope depthReadScope(immediate,state.depthRead);
+        ID3D11ShaderResourceView* dxrSrv=nullptr;
+        const auto dynStreams=ActiveAnimatedCasterStreams();
+        {GPU_PASS_SCOPE(immediate,"sun visibility (dxr)");
+         dxrSrv=RaySunVisibility(immediate,state.depthRead.View(),source.Width,source.Height,samples,reversed,vp,
+                                 *in.clipToWorld,in.camera,in.sunDirection,in.tanHalfAngle,in.occlusion,dynStreams,
+                                 in.hasFirstPersonHead,in.firstPersonHead,in.firstPersonNeck);}
+        if(dxrSrv){
+            state.prepared=true;state.preparedDepth=depth;state.preparedResult=dxrSrv;
+            if(MvmDebugLog_Active()){
+                static ULONGLONG lastDxr=0;const auto now=GetTickCount64();
+                if(now-lastDxr>=3000){lastDxr=now;
+                    MvmDebugLog_LinefAlways("environment.sunvis.dxr","%s",DxrSunStatus().c_str());
+                }
+            }
+            return dxrSrv;
+        }
+        if(!in.cascades||!in.rects||!in.atlas)return nullptr;
+    }
     Parameters p{};p.clipToWorld=*in.clipToWorld;
     for(unsigned i=0;i<4;++i){p.cascade[i]=in.cascades[i];std::memcpy(&p.rect[i],in.rects+i*4,sizeof(Row));}
     p.thresholds={.985f,.985f,.985f,1.f};
@@ -141,7 +166,7 @@ ID3D11ShaderResourceView* SunVisibility(ID3D11DeviceContext* immediate,const D3D
     if(previousConstants)previousConstants->Release();
     if(previousSampler)previousSampler->Release();
     if(previousUav)previousUav->Release();
-    state.prepared=true;state.preparedDepth=depth;
+    state.prepared=true;state.preparedDepth=depth;state.preparedResult=state.resultSrv.Get();
     if(MvmDebugLog_Active()){
         static ULONGLONG last=0;const auto now=GetTickCount64();
         if(now-last>=3000){last=now;
