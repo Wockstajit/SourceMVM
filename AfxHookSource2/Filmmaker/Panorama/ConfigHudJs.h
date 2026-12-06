@@ -38,6 +38,9 @@ namespace Filmmaker {
 
 inline const char* kConfigHudJs = R"CFJS(
 (function () {
+)CFJS"
+#include "LocalizationJs.h"
+R"CFJS(
   try {
     var existing = $('#ConfigHudRoot'); if (existing) existing.DeleteAsync(0);
     // Top-level child of ctx (see EditorSettingsPopupJs.h), so a rebuild has to drop the old
@@ -45,6 +48,7 @@ inline const char* kConfigHudJs = R"CFJS(
     var existingSettings = $('#ConfigEditorSettingsRoot'); if (existingSettings) existingSettings.DeleteAsync(0);
     // The popover overlay is a top-level ctx child too (cfgOverlay in ConfigHudWidgetsJs.h).
     var existingOverlay = $('#ConfigHudOverlayRoot'); if (existingOverlay) existingOverlay.DeleteAsync(0);
+    var existingNodes = $('#NodesGraphOverlay'); if (existingNodes) existingNodes.DeleteAsync(0);
     var ctx = $.GetContextPanel();
 
     // Same theme tokens as CameraEditorJs.h, with the panel accent flipped to the theme's
@@ -122,6 +126,7 @@ inline const char* kConfigHudJs = R"CFJS(
 #include "TimelineDockRibbonJs.h"
 #include "EditorSettingsPopupJs.h"
 #include "InspectorResizeJs.h"
+#include "ModuleWindowJs.h"
 R"CFJS(
     // ---- root: full-screen, non-hittest. Only the right sidebar is interactive. ----
     var root = $.CreatePanel('Panel', ctx, 'ConfigHudRoot', {});
@@ -137,7 +142,7 @@ R"CFJS(
     // THE WORKSPACE SHELL -- catchers, PREVIEW tag, letterbox masks, frame and decor come from
     // the one shared builder (WorkspaceShellJs.h); this panel supplies its accent and wordmark.
     var shell = mvmWorkspaceShell(root, {
-      accent: S.accent, title: 'CONFIG / SYSTEM', code: 'SOURCE // MVM FILMMAKER',
+      accent: S.accent, title: T('CONFIG / SYSTEM'), code: 'SOURCE // MVM FILMMAKER',
       onCatcher: function () { /* swallow */ }
     });
     var catcherTop = shell.catchers.top, catcherBottom = shell.catchers.bottom;
@@ -168,6 +173,7 @@ R"CFJS(
     var settingsPopup = mvmEditorSettingsPopup(ctx, {
       id: 'ConfigEditorSettingsRoot',        // deleted by ConfigHud's teardown script, by id
       publish: root,
+      modular: function () { return !!(st && st.modular); },
       // Just above this band and left of the inspector -- the band's own right edge is the
       // inspector's left edge, so the card rises directly off the gear that opened it.
       marginRight: INSPECTOR_W + 16,
@@ -200,6 +206,32 @@ R"CFJS(
       cfgPreviewRect = null;
     }
 
+    // The screen in layout px, measured the way layoutDemoWorkspace measures it.
+    function cfgScreen() {
+      var sx = root.actualuiscale_x || ctx.actualuiscale_x || 1;
+      var sy = root.actualuiscale_y || ctx.actualuiscale_y || 1;
+      var rawW = root.actuallayoutwidth || 0, rawH = root.actuallayoutheight || 0;
+      if (rawW < 16) { rawW = ctx.actuallayoutwidth || 0; rawH = ctx.actuallayoutheight || 0; }
+      return { rw: rawW / sx, rh: rawH / sy };
+    }
+
+    // MODULAR layout (ModuleWindowJs.h): the game stays full screen and this column floats in its
+    // window, so there is no preview, no letterbox and no dock ribbon -- the header bar along the
+    // top switches the dock instead (WorkspaceHeaderJs.h). The MAP view of the alternative
+    // environment still needs an area of the screen to cover: the wider side beside the window,
+    // under the header bar.
+    function layoutModular(hostRect) {
+      hideDemoWorkspace();
+      var sc = cfgScreen();
+      if (!finitePositive(sc.rw) || !finitePositive(sc.rh)) return;
+      var top = MVM_WIN.headerH;
+      var leftW = Math.max(0, hostRect.x), rightX = hostRect.x + hostRect.dw;
+      var rightW = Math.max(0, sc.rw - rightX);
+      cfgPreviewRect = (rightW >= leftW)
+        ? { x: rightX, y: top, w: rightW, h: sc.rh - top }
+        : { x: 0, y: top, w: leftW, h: sc.rh - top };
+    }
+
     function layoutDemoWorkspace(cursorOn) {
       var sx = root.actualuiscale_x || ctx.actualuiscale_x || 1;
       var sy = root.actualuiscale_y || ctx.actualuiscale_y || 1;
@@ -211,7 +243,7 @@ R"CFJS(
       // Which editor is docked decides how tall the bottom is. Measured, not assumed -- the
       // same shared measurement the Camera Editor uses (mvmDockMeasure), so the preview stops
       // above the CAMERA / GRAPH overlays exactly as it stops above the native bar.
-      var dm = mvmDockMeasure(ctx, rh, sy, st && st.dockTab, { floor: BOTTOM_LIFT });
+      var dm = mvmDockMeasure(ctx, rh, sy, st && st.dockTab, { floor: BOTTOM_LIFT, dockH: st && st.dockH });
       var nativeH = dm.editorTop, nativeBarVisible = dm.nativeBottom;
       var bottomH = dm.bottomH;
       var bandY = dm.tabY;
@@ -301,12 +333,22 @@ R"CFJS(
     // here -- cfgApplyScroll already subtracts it from the readable viewport.
     var CFG_OVERSCROLL = 18;
 
+    // THE COLUMN'S HOST (ModuleWindowJs.h). Everything that belongs to the column -- its ground,
+    // the inspector, the fades, the scrollbar, the drag edge and RENDER / CUSTOMIZE PLAYER -- is
+    // built in `colHost` rather than in root. In the WORKSPACE layout the host is the whole screen,
+    // so nothing moves; in the MODULAR layout it is the body of a movable window. CONFIG opens on
+    // the left in MODULAR layout and the Camera Editor on the right, so both fit side by side.
+    var cfgWin = mvmModuleWindow(root, {
+      key: 'config', title: T('CONFIG'), accent: S.accent, side: 'left', z: 52,
+      onClose: function () { cmd('mirv_filmmaker config off'); }
+    });
+    var colHost = cfgWin.host;
     // The column's ground: the Render workspace's background (WorkspaceShellJs.h mvmColumnGround),
-    // tinted blue. Root-level, full height, built BEFORE the inspector so it paints under it; the
+    // tinted blue. Host-level, full height, built BEFORE the inspector so it paints under it; the
     // inspector and the footer band behind RENDER / CUSTOMIZE PLAYER are transparent over it.
-    var columnGround = mvmColumnGround(root, S.accent, INSPECTOR_W);
+    var columnGround = mvmColumnGround(colHost, S.accent, INSPECTOR_W);
     // Right inspector column, same chrome as the Camera Editor's.
-    var inspector = mk('Panel', root); inspector.hittest = false;
+    var inspector = mk('Panel', colHost); inspector.hittest = false;
     inspector.style.horizontalAlign = 'right'; inspector.style.verticalAlign = 'top';
     inspector.style.width = INSPECTOR_W + 'px'; inspector.style.height = '100%';
     inspector.style.backgroundColor = S.clear; inspector.style.borderLeft = '1px solid ' + S.clear;
@@ -341,9 +383,11 @@ R"CFJS(
     // so a resolution / uiscale change re-fits it; the cached compare keeps it to one style
     // write per actual change instead of one per frame.
     var _lastViewH = -1;
+    // The window's body in MODULAR layout, the screen otherwise (cfgWin.layout's return value).
+    var cfgHostH = 0;
     function syncInspectorHeight() {
       var vsy = root.actualuiscale_y || ctx.actualuiscale_y || 1;
-      var vrh = (root.actuallayoutheight || 0) / vsy;
+      var vrh = cfgHostH > 0 ? cfgHostH : (root.actuallayoutheight || 0) / vsy;
       if (!finitePositive(vrh)) return;
       var vh = Math.max(120, Math.round(vrh - ACTION_CLEAR));
       if (vh === _lastViewH) return;
@@ -401,13 +445,11 @@ R"CFJS(
       var vsy = inspector.actualuiscale_y || 1;
       return ((scrollView && scrollView.actuallayoutheight) || 0) / vsy;
     }
-    // Where the scroll region begins, in root-space css px (for placing the scrollbar thumb).
+    // Where the scroll region begins, in the column host's own px (for placing the scrollbar thumb
+    // and the top fade, which are host children). The host is the screen in the WORKSPACE layout
+    // and a scaled window body in the MODULAR one (ModuleWindowJs.h).
     function cfgScrollTop() {
-      try {
-        var vsy = root.actualuiscale_y || 1;
-        var p = scrollView.GetPositionWithinWindow();
-        return p && isFinite(p.y) ? p.y / vsy : 0;
-      } catch (e) { return 0; }
+      try { return cfgWin.hostTop(scrollView); } catch (e) { return 0; }
     }
     function cfgContentH() {
       var vsy = inspector.actualuiscale_y || 1;
@@ -468,10 +510,10 @@ R"CFJS(
     var head = mk('Panel', inspector); head.hittest = false; head.id = 'CfgHead';
     head.style.flowChildren = 'right'; head.style.width = '100%';
     head.style.zIndex = '80';
-    var hTitle = lbl(head, 'CONFIG', S.value, 18); hTitle.hittest = false;
+    var hTitle = lbl(head, T('CONFIG'), S.value, 18); hTitle.hittest = false;
     hTitle.style.fontWeight = 'bold';
     hTitle.style.letterSpacing = '2.5px'; hTitle.style.width = 'fill-parent-flow(1.0)';
-    hTitle.style.verticalAlign = 'center'; hTitle.style.whiteSpace = 'nowrap';
+    hTitle.style.verticalAlign = 'center'; hTitle.style.whiteSpace = 'nowrap'; hTitle.style.textOverflow = 'shrink';
     // A header chip. ONE definition for every workspace -- see WorkspaceChromeJs.h for why
     // this stopped being per-panel and why a chip carries no accent fill.
     function chromeChip(text, onClick) {
@@ -482,13 +524,125 @@ R"CFJS(
     // preview is GAME, everything else is UI.
     // Game-UI visibility: how much of CS2's own HUD shows behind the panel. Hide All = clean
     // plate, In-Game = radar + HP/ammo with no observer panel, Show All = the full spectator HUD.
-    var HUD_CYCLE = [['hidden', 'Hide All'], ['game', 'In-Game'], ['full', 'Show All']];
-    var hudCycle = chromeChip('GAME UI: SHOW ALL', function () {
+    var HUD_CYCLE = [['hidden', T('Hide All')], ['game', T('In-Game')], ['full', T('Show All')]];
+)CFJS"
+R"CFJS(
+    // ===================== CONFIG PRESETS ========================
+    // Left of Game UI: save everything set in CONFIG under a name and load it back with one click.
+    // A preset holds every tab (the camera, effects and ragdoll settings, the particle effects and
+    // the whole environment; `settings preset` in FilmmakerSettingsStore.cpp). The panel's own
+    // layout is not part of it. The menu floats on the dropdown layer like the scene preset menu
+    // (ConfigHudEnvironmentStateJs.h), so a press outside closes it.
+    var cfgPresetName = '', cfgPresetFocus = false, cfgPresetMenu = null, cfgPresetField = null, cfgPresetLabel = null;
+    var cfgPresetChip = chromeChip(T('PRESETS'), function () { if (cfgPresetMenu) cfgDropdownClose(); else cfgPresetOpen(); });
+    attachTip(cfgPresetChip, T('Config presets: save everything you have set on every CONFIG tab under a name, and load it back in one click.'));
+    function cfgPresetCommand(op, name) { cmd('mirv_filmmaker settings preset ' + op + ' "' + name + '"'); }
+    function cfgPresetPaint() {
+      if (!cfgPresetLabel || !cfgValid(cfgPresetLabel)) return;
+      cfgPresetLabel.text = (cfgPresetName + (cfgPresetFocus ? ' |' : '')) || T('Name this preset');
+      cfgPresetLabel.style.color = cfgPresetName ? S.value : S.muted;
+      cfgPresetField.style.border = '1px solid ' + (cfgPresetFocus ? S.accent : '#ffffff14');
+    }
+    var cfgPresetPrevBlur = configWindowBlur, cfgPresetPrevChars = configWindowChars;
+    configWindowBlur = function () { cfgPresetFocus = false; cfgPresetPaint(); cfgPresetPrevBlur(); };
+    configWindowChars = function (csv) {
+      if (!cfgPresetFocus) { cfgPresetPrevChars(csv); return; }
+      String(csv || '').split(',').forEach(function (part) {
+        var n = parseInt(part, 10);
+        if (n === 13) cfgPresetSave();
+        else if (n === 27) configWindowBlur();
+        else if (n === 8) cfgPresetName = cfgPresetName.slice(0, -1);
+        else if (cfgPresetName.length < 48 && ((n >= 48 && n <= 57) || (n >= 65 && n <= 90)
+                 || (n >= 97 && n <= 122) || n === 32 || n === 45 || n === 95)) {
+          cfgPresetName += String.fromCharCode(n);
+        }
+      });
+      cfgPresetPaint();
+    };
+    function cfgPresetSave() {
+      var name = cfgPresetName.replace(/^\s+|\s+$/g, '');
+      if (!name) return;
+      configWindowBlur(); cfgPresetCommand('save', name); cfgDropdownClose();
+    }
+    function cfgPresetRow(m, name) {
+      var current = st && st.configPreset === name;
+      var r = mk('Panel', m); r.style.width = '100%'; r.style.height = '30px'; r.style.flowChildren = 'right';
+      r.style.borderRadius = '3px';
+      var pick = mk('Panel', r); pick.hittest = true; pick.style.width = 'fill-parent-flow(1.0)'; pick.style.height = '100%';
+      pick.style.flowChildren = 'right'; pick.style.padding = '0px 6px'; pick.style.borderRadius = '3px';
+      var n = lbl(pick, name, current ? S.accent : S.label, 13); n.hittest = false;
+      n.style.width = 'fill-parent-flow(1.0)'; n.style.verticalAlign = 'center'; n.style.whiteSpace = 'nowrap'; n.style.textOverflow = 'ellipsis';
+      var l = lbl(pick, current ? T('Loaded') : T('Load'), S.muted, 11); l.hittest = false; l.style.verticalAlign = 'center';
+      pick.SetPanelEvent('onmouseover', function () { pick.style.backgroundColor = '#212833ff'; });
+      pick.SetPanelEvent('onmouseout', function () { pick.style.backgroundColor = S.clear; });
+      pick.SetPanelEvent('onactivate', function () { cfgPresetName = name; cfgPresetCommand('load', name); cfgDropdownClose(); });
+      var del = mk('Panel', r); del.hittest = true; del.style.width = '30px'; del.style.height = '100%'; del.style.borderRadius = '3px';
+      var x = lbl(del, '\u00d7', S.muted, 16); x.hittest = false; x.style.horizontalAlign = 'center'; x.style.verticalAlign = 'center';
+      del.SetPanelEvent('onmouseover', function () { del.style.backgroundColor = '#3a1d22ff'; x.style.color = '#ff8a8aff'; });
+      del.SetPanelEvent('onmouseout', function () { del.style.backgroundColor = S.clear; x.style.color = S.muted; });
+      attachTip(del, T('Delete this preset.'));
+      del.SetPanelEvent('onactivate', function () {
+        cfgDropdownClose();
+        cfgConfirm(T('Delete preset'), T('Delete the config preset “{0}”? This cannot be undone.', name), T('Delete'), function () {
+          cfgPresetCommand('delete', name);
+          if (cfgPresetName === name) cfgPresetName = '';
+        });
+      });
+    }
+    function cfgPresetOpen() {
+      cfgDropdownClose();
+      if (!cfgPresetName && st && st.configPreset) cfgPresetName = st.configPreset;
+      var m = mk('Panel', cfgDropLayer()); m.hittest = true; m.hittestchildren = true;
+      m.style.width = '280px'; m.style.flowChildren = 'down'; m.style.padding = '10px';
+      m.style.backgroundColor = '#14181eff'; m.style.border = '1px solid #ffffff1f'; m.style.borderRadius = '4px';
+      m.style.boxShadow = '#00000099 0px 6px 18px 0px';
+      m.SetPanelEvent('onactivate', function () {});
+      var t = lbl(m, T('CONFIG PRESETS'), S.muted, 11); t.style.fontWeight = 'bold'; t.style.letterSpacing = '1.5px';
+      var row = mk('Panel', m); row.style.width = '100%'; row.style.flowChildren = 'right'; row.style.marginTop = '8px';
+      cfgPresetField = mk('Panel', row); cfgPresetField.hittest = true;
+      cfgPresetField.style.width = 'fill-parent-flow(1.0)'; cfgPresetField.style.height = '30px';
+      cfgPresetField.style.backgroundColor = '#0c0e12ff'; cfgPresetField.style.borderRadius = '3px';
+      cfgPresetLabel = lbl(cfgPresetField, '', S.value, 13); cfgPresetLabel.hittest = false;
+      cfgPresetLabel.style.marginLeft = '8px'; cfgPresetLabel.style.verticalAlign = 'center';
+      cfgPresetField.SetPanelEvent('onactivate', function () {
+        configWindowBlur(); cfgPresetFocus = true; cfgTextOwner = cfgPresetField;
+        root.SetAttributeString('textcapture', '1'); cfgPresetPaint();
+      });
+      var save = btn(row, T('Save'), cfgPresetSave, S.accent);
+      save.style.marginRight = '0px'; save.style.marginLeft = '6px';
+      save.__bgBase = '#80bdff14'; save.__brBase = '#80bdff66'; paintBtn(save);
+      var hr = mk('Panel', m); hr.style.width = '100%'; hr.style.height = '1px'; hr.style.backgroundColor = '#ffffff12';
+      hr.style.marginTop = '8px'; hr.style.marginBottom = '4px';
+      var names = (st && st.configPresets) || [];
+      names.forEach(function (name) { cfgPresetRow(m, name); });
+      if (!names.length) { var none = lbl(m, T('No saved presets yet.'), S.muted, 12); none.style.marginTop = '4px'; }
+      var foot = lbl(m, T('Saves every CONFIG tab: camera, effects, environment and ragdolls. Saving under a name that exists replaces it.'), S.hint, 11);
+      foot.style.marginTop = '8px'; foot.style.whiteSpace = 'normal';
+      cfgPresetMenu = { field: cfgPresetChip, list: m, __menu: true, __lastLmb: true,
+        __setOpen: function (open) {
+          if (open) return;
+          try { m.DeleteAsync(0); } catch (e) {}
+          cfgPresetMenu = null; cfgPresetFocus = false; cfgPresetField = cfgPresetLabel = null;
+        } };
+      cfgDropOpen = cfgPresetMenu;
+      cfgPresetPaint();
+      // Right-aligned under the chip.
+      try {
+        var bp = cfgPresetChip.GetPositionWithinWindow(), rp = root.GetPositionWithinWindow();
+        var sx = root.actualuiscale_x || 1, sy = root.actualuiscale_y || 1;
+        var right = (bp.x - rp.x + cfgPresetChip.actuallayoutwidth) / sx;
+        var y = (bp.y - rp.y + cfgPresetChip.actuallayoutheight) / sy + 6;
+        m.style.position = Math.round(right - 280) + 'px ' + Math.round(y) + 'px 0px';
+      } catch (e) {}
+    }
+)CFJS"
+R"CFJS(
+    var hudCycle = chromeChip(T('GAME UI: {0}', T('Show All').toUpperCase()), function () {
       var cur = (st && st.hudView) || 'full', idx = 0;
       for (var i = 0; i < HUD_CYCLE.length; i++) if (HUD_CYCLE[i][0] === cur) idx = i;
       cmd('mirv_filmmaker editor hud ' + HUD_CYCLE[(idx + 1) % HUD_CYCLE.length][0]);
     });
-    var exitBtn = chromeChip('ESC EXIT', function () { cmd('mirv_filmmaker config close'); });
+    var exitBtn = chromeChip(T('ESC EXIT'), function () { cmd('mirv_filmmaker config close'); });
     exitBtn.id = 'CfgExit';
 
     // ===================== INSPECTOR TAB STRIP ==========================
@@ -499,7 +653,7 @@ R"CFJS(
     // everything that drives a value CS2 ALREADY HAS; ENVIRONMENT is the added renderer drawn on
     // top of it. They sit next to each other because the split between them is the thing the
     // operator has to hold in their head -- see the note at the top of ConfigHudEffectsTabJs.h.
-    var TABS = [['camera', 'CAMERA'], ['effects', 'EFFECTS'], ['environment', 'ENVIRONMENT'], ['ragdolls', 'RAGDOLLS']];
+    var TABS = [['camera', T('CAMERA')], ['effects', T('EFFECTS')], ['environment', T('ENVIRONMENT')], ['nodes', T('NODES')], ['ragdolls', T('RAGDOLLS')], ['bots', T('BOTS')]];
     var activeTab = 'camera';
     var configUiHydrated = false;
     var configWasEnabled = false;   // drives the one-shot panel entrance
@@ -534,14 +688,14 @@ R"CFJS(
     var tabSpacer = mk('Panel', tabStrip); tabSpacer.hittest = false;
     tabSpacer.style.width = 'fill-parent-flow(1.0)'; tabSpacer.style.height = '1px';
     var searchBox = mk('Panel', tabStrip); searchBox.hittest = true;
-    searchBox.style.flowChildren = 'right'; searchBox.style.width = '180px'; searchBox.style.height = '28px';
+    searchBox.style.flowChildren = 'right'; searchBox.style.width = '150px'; searchBox.style.height = '28px';
     searchBox.style.marginBottom = '7px'; searchBox.style.verticalAlign = 'bottom';
     searchBox.style.paddingLeft = '9px'; searchBox.style.paddingRight = '9px';
     searchBox.style.borderRadius = '3px'; searchBox.style.backgroundColor = '#0c0e12ff';
     trans(searchBox, 'border-color', 0.08);
     var searchIcon = lbl(searchBox, '⌕', S.muted, 15); searchIcon.hittest = false;
     searchIcon.style.verticalAlign = 'center'; searchIcon.style.marginRight = '7px';
-    var searchText = lbl(searchBox, 'Search all tabs', S.muted, 13); searchText.hittest = false;
+    var searchText = lbl(searchBox, T('Search all tabs'), S.muted, 13); searchText.hittest = false;
     searchText.style.width = 'fill-parent-flow(1.0)'; searchText.style.verticalAlign = 'center';
     searchText.style.whiteSpace = 'nowrap'; searchText.style.textOverflow = 'ellipsis';
     var searchClear = lbl(searchBox, '×', S.muted, 15); searchClear.hittest = true; searchClear.visible = false;
@@ -604,15 +758,20 @@ R"CFJS(
     pageEffects.style.flowChildren = 'down'; pageEffects.style.width = '100%';
     var pageRagdolls = mk('Panel', scrollWrap);
     pageRagdolls.style.flowChildren = 'down'; pageRagdolls.style.width = '100%';
+    var pageBots = mk('Panel', scrollWrap);
+    pageBots.style.flowChildren = 'down'; pageBots.style.width = '100%';
     var pageEnvironment = mk('Panel', scrollWrap);
     pageEnvironment.style.flowChildren = 'down'; pageEnvironment.style.width = '100%';
+    var pageNodes = mk('Panel', scrollWrap);
+    pageNodes.style.flowChildren = 'down'; pageNodes.style.width = '100%';
     // The search results replace the rail and the pane while a query is up.
     var pageSearch = mk('Panel', scrollWrap);
     pageSearch.style.flowChildren = 'down'; pageSearch.style.width = '100%';
     pageSearch.visible = false;
     pageCamera.__tabKey = 'camera'; pageEffects.__tabKey = 'effects';
-    pageEnvironment.__tabKey = 'environment'; pageRagdolls.__tabKey = 'ragdolls';
-    var pages = { camera: pageCamera, effects: pageEffects, environment: pageEnvironment, ragdolls: pageRagdolls };
+    pageEnvironment.__tabKey = 'environment'; pageNodes.__tabKey = 'nodes';
+    pageRagdolls.__tabKey = 'ragdolls'; pageBots.__tabKey = 'bots';
+    var pages = { camera: pageCamera, effects: pageEffects, environment: pageEnvironment, nodes: pageNodes, ragdolls: pageRagdolls, bots: pageBots };
 
     // ---- the pinned footer ------------------------------------------------------------------
     // "Keep between demos" and the tab's RESET are STUCK TO THE BOTTOM of the column
@@ -634,8 +793,10 @@ R"CFJS(
     var footerEffects = mk('Panel', pinnedFooter);
     var footerRagdolls = mk('Panel', pinnedFooter);
     var footerEnvironment = mk('Panel', pinnedFooter);
+    var footerNodes = mk('Panel', pinnedFooter);
+    var footerBots = mk('Panel', pinnedFooter);
     var pageFooters = { camera: footerCamera, effects: footerEffects,
-                        environment: footerEnvironment, ragdolls: footerRagdolls };
+                        environment: footerEnvironment, nodes: footerNodes, ragdolls: footerRagdolls, bots: footerBots };
     for (var fk in pageFooters) {
       pageFooters[fk].style.flowChildren = 'down';
       pageFooters[fk].style.width = '100%';
@@ -696,15 +857,20 @@ R"CFJS(
 #include "ConfigHudLightingTabJs.h"
 #include "ConfigHudAtmosphereTabJs.h"
 #include "ConfigHudWeatherSkyTabJs.h"
-// Shared EFFECTS footer (keep-between-demos toggle + per-sub-tab RESET). MUST follow all four
+#include "ConfigHudWorldWarpJs.h"
+#include "ConfigHudEventFxJs.h"
+// Shared EFFECTS footer (keep-between-demos toggle + per-sub-tab RESET). MUST follow all
 // sub-tab fragments: it parents to pageEffects, and Panorama flows siblings in creation order,
 // so this is what puts it BELOW whichever sub-page is showing.
 #include "ConfigHudEffectsResetJs.h"
 #include "ConfigHudRagdollsTabJs.h"
+#include "ConfigHudBotsTabJs.h"
 // The per-player death animation picker the Advanced Ragdolls card opens. Parents to root, so it
 // must follow the fragments that build the tabs underneath it.
 #include "ConfigHudDeathAnimPickerJs.h"
+#include "ConfigHudActorAnimPickerJs.h"
 #include "ConfigHudEnvironmentTabJs.h"
+#include "ConfigHudNodesTabJs.h"
 // Global search. MUST follow every tab fragment: the index fills as their widgets build.
 #include "ConfigHudSearchJs.h"
 R"CFJS(
@@ -721,14 +887,14 @@ R"CFJS(
     // would end above the buttons and the live game would show through behind them.
     // Scrollbar thumb. Parented to root (it must not scroll with the content it reports on) and
     // z-ordered under the fade so it disappears into the cut-off rather than crossing it.
-    var scrollThumb = mk('Panel', root); scrollThumb.hittest = false; scrollThumb.visible = false;
+    var scrollThumb = mk('Panel', colHost); scrollThumb.hittest = false; scrollThumb.visible = false;
     scrollThumb.style.horizontalAlign = 'right'; scrollThumb.style.verticalAlign = 'top';
     scrollThumb.style.marginRight = '3px'; scrollThumb.style.width = '4px';
     scrollThumb.style.borderRadius = '2px';
     scrollThumb.style.backgroundColor = '#ffffff33';
     scrollThumb.style.zIndex = '105';
 
-    var footerBg = mk('Panel', root); footerBg.hittest = false; footerBg.visible = false;
+    var footerBg = mk('Panel', colHost); footerBg.hittest = false; footerBg.visible = false;
     footerBg.style.horizontalAlign = 'right'; footerBg.style.verticalAlign = 'bottom';
     footerBg.style.width = INSPECTOR_W + 'px'; footerBg.style.height = ACTION_CLEAR + 'px';
     // Transparent over the column ground (see columnGround): a fill here was the flat strip
@@ -743,14 +909,14 @@ R"CFJS(
     // a clipping bug rather than as content continuing above.
     // Parented to root, like the bottom fade, so it does not scroll with what it is fading.
     var TOP_FADE_H = 20;
-    var topFade = mk('Panel', root); topFade.hittest = false; topFade.visible = false;
+    var topFade = mk('Panel', colHost); topFade.hittest = false; topFade.visible = false;
     topFade.style.horizontalAlign = 'right'; topFade.style.verticalAlign = 'top';
     topFade.style.width = INSPECTOR_W + 'px'; topFade.style.height = TOP_FADE_H + 'px';
     topFade.style.zIndex = '110';
     topFade.style.backgroundColor =
       'gradient( linear, 0% 0%, 0% 100%, from( #0f1114ff ), to( #0f111400 ) )';
 
-    var bottomFade = mk('Panel', root); bottomFade.hittest = false; bottomFade.visible = false;
+    var bottomFade = mk('Panel', colHost); bottomFade.hittest = false; bottomFade.visible = false;
     bottomFade.style.horizontalAlign = 'right'; bottomFade.style.verticalAlign = 'bottom';
     bottomFade.style.marginBottom = ACTION_CLEAR + 'px';
     bottomFade.style.width = INSPECTOR_W + 'px'; bottomFade.style.height = FADE_H + 'px';
@@ -783,7 +949,7 @@ R"CFJS(
       try { cfgApplyScroll(); } catch (e) {}
     }
     var cfgGrip = mvmInspectorGrip({
-      root: root,
+      root: colHost,
       colour: S.accent,
       screenW: function () {
         var sx = ctx.actualuiscale_x || root.actualuiscale_x || 1;
@@ -803,9 +969,9 @@ R"CFJS(
     // deliberate spacing; each action switches to the Camera workspace before opening.
     // RENDER / CUSTOMIZE PLAYER, from the one shared builder (WorkspaceChromeJs.h). This
     // panel's geometry is the spec the other workspaces now follow.
-    var dockActions = mvmActionRow(root, makeInteractive, [
-      { text: 'RENDER', width: 150, onClick: function () { cmd('mirv_filmmaker editor render'); } },
-      { text: '\u2726  CUSTOMIZE PLAYER', width: 'fill-parent-flow(1.0)',
+    var dockActions = mvmActionRow(colHost, makeInteractive, [
+      { text: T('RENDER'), width: 150, onClick: function () { cmd('mirv_filmmaker editor render'); } },
+      { text: '\u2726  ' + T('CUSTOMIZE PLAYER'), width: 'fill-parent-flow(1.0)',
         // The Camera Editor's own modal, opened OVER this panel (no workspace switch): one
         // implementation, one target source (Cosmetics/CustomizeTarget.h) for both panels.
         onClick: function () { cmd('mirv_filmmaker config customize'); } }
@@ -818,8 +984,12 @@ R"CFJS(
     // Raw `state` string the render hooks last ran against, and a slow heartbeat so a hook can
     // never stay stale indefinitely. See the gate in render().
     var lastHookRaw = null;
+    // The state text parsed last: the same text gives the same object, so it is not parsed again
+    // (about 27 KB a frame). Nothing in the panel writes into `st`.
+    var lastParsedRaw = null;
     var lastHookUi = null; // the selected tab and card at the last sweep
     var hookHeartbeat = 0;
+    var cfgRootZ = '52';
     var api = {};
     // The popover overlay (tooltips, dropdowns, menus) is a ctx child, so hiding `root` does not
     // hide it: it follows root here. Created lazily, so nothing to do until a popover first opens.
@@ -834,7 +1004,7 @@ R"CFJS(
       // Release the live mouse claim on every path that hides the panel, or the game stays
       // locked out of its own input after the panel is gone.
       if (!raw) { setLiveMouseCapture(false); if ($.ConfigHudDap && $.ConfigHudDap.isOpen()) $.ConfigHudDap.close(); root.visible = false; overlayFollowRoot(); inspector.visible = false; hideDemoWorkspace(); return; }
-      try { st = JSON.parse(raw); } catch (e) { return; }
+      if (raw !== lastParsedRaw) { try { st = JSON.parse(raw); lastParsedRaw = raw; } catch (e) { return; } }
       // Everything from hydration to the chrome labels runs in one guard, because an exception
       // ANYWHERE in it used to skip the per-tab render hooks below -- and those hooks are what
       // write the labels. That is the mechanism behind "the CONFIG text sometimes disappears":
@@ -861,9 +1031,14 @@ R"CFJS(
           applyTabs();
           configUiHydrated = true;
         }
-        root.visible = !!st.enabled;
+        // MODULAR layout: demo only (a live mvm_test map keeps its full-size sidebar). While the
+        // Render workspace is up it owns the whole screen, so this window steps aside.
+        var modularNow = !!st.modular && !!st.demo;
+        var renderOver = modularNow && !!st.renderOpen;
+        root.visible = !!st.enabled && !renderOver;
         overlayFollowRoot();
-        if (!st.enabled) {
+        if (!st.enabled || renderOver) {
+          cfgWin.hide(); cfgWin.publish(root);
           configWindowBlur();
           setLiveMouseCapture(false);
           inspector.visible = false;
@@ -906,7 +1081,7 @@ R"CFJS(
         // The inspector is deliberately NOT transformed on open: it owns both clipped
         // content and pinned text, and animating it flickers both.
         if (configJustOpened) { /* no entrance transform -- see the note above */ }
-        renderAction.__lbl.text = st.renderJobActive ? 'RENDER PROGRESS' : 'RENDER';
+        renderAction.__lbl.text = st.renderJobActive ? T('RENDER PROGRESS') : T('RENDER');
         // Through setBtnOn, never straight to style: these run every frame and would repaint
         // over the hover fill before it was ever seen (see paintBtn in ConfigHudWidgetsJs.h).
         setBtnOn(renderAction, !!st.renderJobActive, S.accent);
@@ -954,8 +1129,15 @@ R"CFJS(
         // The drag edge has to be pumped here too: it is what says whether the operator is
         // holding the edge right now, and a stored width must not fight a live drag. It still
         // runs before the value-tile pump below, which is the other thing that constraint needs.
+        // The window's title bar and bottom edge come first: a press that moves or resizes the
+        // window must not also start a column resize or a value drag.
+        var winBusy = false;
+        try { winBusy = cfgWin.pump(st); } catch (eWin) {}
+        // The column's width edge belongs to the docked layout: a window's one resize is its corner
+        // scale, which never reflows the column.
         var gripBusy = false;
-        try { gripBusy = cfgGrip.pump(st); } catch (eGrip) {}
+        cfgGrip.panel.visible = !modularNow;
+        if (!winBusy && !modularNow) { try { gripBusy = cfgGrip.pump(st); } catch (eGrip) {} }
         // Follow the stored width whenever the operator is not dragging -- this is what applies a
         // width set in another panel, or restored from the settings file on the first frame.
         if (!gripBusy && typeof st.inspW === 'number' && st.inspW > 0) {
@@ -972,12 +1154,22 @@ R"CFJS(
           if (wantW !== INSPECTOR_W) cfgApplyInspectorW(wantW);
         }
 
-        if (st.demo) layoutDemoWorkspace(cur);
+        var sc0 = cfgScreen();
+        var hostRect = cfgWin.layout(st, { modular: modularNow, rw: sc0.rw, rh: sc0.rh, w: INSPECTOR_W,
+                                           bottomClear: mvmWinDockClear(st.dockTab, st.dockH) });
+        cfgHostH = modularNow ? hostRect.h : 0;
+        syncInspectorHeight();
+        // The window pressed last draws on top of the other one (CamEditorRoot is z53).
+        var wantZ = cfgWin.zIndex();
+        if (wantZ !== cfgRootZ) { cfgRootZ = wantZ; root.style.zIndex = wantZ; }
+        if (modularNow) layoutModular(hostRect);
+        else if (st.demo) layoutDemoWorkspace(cur);
         else hideDemoWorkspace();
+        cfgWin.publish(root);
 
-        var hv = st.hudView || 'full', hudName = 'Show All';
+        var hv = st.hudView || 'full', hudName = T('Show All');
         for (var hb = 0; hb < HUD_CYCLE.length; hb++) if (HUD_CYCLE[hb][0] === hv) hudName = HUD_CYCLE[hb][1];
-        hudCycle.__lbl.text = 'GAME UI: ' + hudName.toUpperCase();
+        hudCycle.__lbl.text = T('GAME UI: {0}', hudName.toUpperCase());
       } catch (eChrome) {
         $.Msg('[confighud] chrome render failed: ' + eChrome + '\n');
       }
@@ -1045,6 +1237,8 @@ R"CFJS(
       // mouseout for that -- so a tooltip opened before the scroll would be left hanging over
       // controls it no longer belongs to. Drop it with the first notch.
       tipHide();
+      // Over an open dropdown's list the wheel scrolls that list (ten rows show at a time).
+      if (cfgDropWheel(n)) return;
       cfgDropdownClose();   // the popover is anchored to a field the wheel is about to move
       // Over the alternative environment's MAP VIEW the wheel zooms the map.
       if (typeof aeWheel === 'function' && aeWheel(n)) return;
@@ -1061,6 +1255,9 @@ R"CFJS(
       // pointer happened to be over ("wheel = 2% per notch" in the original design), which meant scrolling
       // past a slider silently edited it -- you cannot move through a tab without crossing tiles.
       // Values are changed by dragging them, which is deliberate and reversible; scrolling is not.
+      // In the MODULAR layout the column is one window among others over a live game: it scrolls
+      // only while the pointer is over it.
+      if (cfgWin.modular() && !(st && cfgWin.over(st.mx, st.my))) return;
       cfgScrollY -= n * 90;
       cfgApplyScroll();
     };
@@ -1163,6 +1360,12 @@ R"CFJS(
       cmd('mirv_filmmaker settings ui config.tab ' + key);
       return key;
     };
+    // Opens one bot's settings in the BOTS tab, or none with -1.
+    api.openTake = function (index) {
+      btOpen = parseInt(evalArg(index), 10);
+      btApplyOpen();
+      return btOpen;
+    };
     // Select one card by its persistKey ('env.sky', 'config.section.handheld', ...).
     api.card = function (persistKey, open) {
       persistKey = evalArg(persistKey);
@@ -1214,11 +1417,19 @@ R"CFJS(
     // Editor Settings, drivable from `mirv_filmmaker config eval` the way the Camera Editor's
     // own gear is drivable through $.CamEditor.toggleSettings(). Synthetic mouse input does not
     // reach CS2, so without this the gear on the timeline band could only be tested by hand.
+    api.selectTab = function (tabName) {
+      tabName = evalArg(tabName);
+      if (pages[tabName]) { activeTab = tabName; applyTabs(); }
+      return activeTab;
+    };
     api.editorSettings = function (want) {
       if (want === 'open') settingsPopup.open();
       else if (want === 'close') settingsPopup.close('eval');
       else settingsPopup.toggle();
       return settingsPopup.isOpen() ? 'open' : 'closed';
+    };
+    api.releaseDeny = function () {
+      setLiveMouseCapture(false);
     };
     $.ConfigHud = api;
     $.Msg('[confighud] panel built.\n');

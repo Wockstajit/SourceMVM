@@ -7,8 +7,8 @@ mode over the netconsole **without a physical mouse**. Drive it with `mirv_filmm
 ## Prerequisites
 
 1. **Build**: run `build.bat` from the repo root and check for `BUILD OK`. Confirm that these exist:
-   - `build\staging-release\bin\HLAE.exe` and `build\staging-release\bin\x64\AfxHookSource2.dll`
-   - `build\staging-release\bin\x64\FilmmakerDemoInfo\FilmmakerDemoInfo.exe` (the Go demo-info helper;
+   - `build\source2-release\bin\x64\AfxHookSource2.dll`
+   - `build\source2-release\bin\x64\FilmmakerDemoInfo\FilmmakerDemoInfo.exe` (the Go demo-info helper;
      the `go build` step must succeed, not just warn)
 2. **A demo** with players, grenades, weapon drops and a C4 (any competitive demo).
 3. PowerShell 5+ (the harness scripts are cross-version).
@@ -19,7 +19,7 @@ mode over the netconsole **without a physical mouse**. Drive it with `mirv_filmm
 powershell -ExecutionPolicy Bypass -File Automation\launch\launch-cs2-netcon.ps1 -Port 29010
 ```
 
-This launches CS2 windowed at 1600x1200 with the hook injected and `-netconport 29010`. It then waits
+This launches CS2 windowed at 854x480 by default (override with `-Width`/`-Height`) with the hook injected and `-netconport 29010`. It then waits
 for the window and port to respond. Counter-Strike 2 is located automatically from Steam's library list.
 Pass `-Cs2Dir <install root>` only to override that (see [Machine paths](../../BUILDING.md#machine-paths)).
 Then load and play or pause a demo (`playdemo <name>` over the netcon, or through the UI).

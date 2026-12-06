@@ -19,7 +19,15 @@ using Words=std::vector<uint32_t>;
 inline uint32_t Float(float x){uint32_t u;std::memcpy(&u,&x,4);return u;}
 inline Words Dest(unsigned r,unsigned mask=7){return {0x00100002u|(mask<<4),r};}
 inline Words Temp(unsigned r,unsigned swizzle=0xe4){return {0x00100006u|(swizzle<<4),r};}
-inline Words Input(unsigned r,unsigned swizzle=0xe4){return {0x00101006u|(swizzle<<4),r};}
+// The interpolated position/normal the queries read: float3 inputs, declared .xyz (the transform
+// requires xyz and does not require w). Their swizzle must name declared components only, as the
+// SM5 compiler's does (.xyzx). An .xyzw read of an .xyz input is never used by the math, but
+// NVIDIA 616.56 faults intermittently while compiling it, on its own threads, once relit draws
+// begin: Dynamic lighting crashed CS2 within seconds (measured 2026-11-07 with
+// Automation/tools/validate-native-variants.cpp: 41 of 300 cold compiles crashed, 0 of 160 with
+// .xyzx).
+inline constexpr unsigned InputXyz=0x24;
+inline Words Input(unsigned r,unsigned swizzle=InputXyz){return {0x00101006u|(swizzle<<4),r};}
 inline Words Cb(unsigned slot,unsigned row,unsigned swizzle=0xe4){return {0x00208006u|(swizzle<<4),slot,row};}
 inline Words Literal(float x,float y,float z,float w=0){return {0x00004002u,Float(x),Float(y),Float(z),Float(w)};}
 inline void Emit(Words& out,unsigned op,std::initializer_list<Words> operands){
@@ -60,12 +68,16 @@ inline void SimpleQuery(Words& out,unsigned first,const Words& position,const Wo
                    positive=first+4,negative=first+5,sum=first+6,coords=first+7;
     Emit(out,0,{Dest(uv),position,Cb(4,35)});
     Emit(out,50,{Dest(uv),Temp(uv),Cb(13,0),Cb(13,1)});
-    Emit(out,52,{Dest(uv),Temp(uv),Cb(13,2)});
-    Emit(out,51,{Dest(uv),Temp(uv),Cb(13,3)});
     Emit(out,16,{Dest(n,8),normal,normal});
     Emit(out,52,{Dest(n,8),Temp(n,255),Literal(IrradianceNormalEpsilon,IrradianceNormalEpsilon,IrradianceNormalEpsilon,IrradianceNormalEpsilon)});
     Emit(out,68,{Dest(n,8),Temp(n,255)});
     Emit(out,56,{Dest(n),normal,Temp(n,255)});
+    // cb13[8]: how far along its normal a receiver reads the volume, in volume units (zero for a
+    // volume that needs none). A coarse grid read at the surface blends in the probe behind a thin
+    // wall; read a cell out from the surface, it takes the probes on the receiver's own side.
+    Emit(out,50,{Dest(uv),Temp(n),Cb(13,8),Temp(uv)});
+    Emit(out,52,{Dest(uv),Temp(uv),Cb(13,2)});
+    Emit(out,51,{Dest(uv),Temp(uv),Cb(13,3)});
     Emit(out,56,{Dest(weights),Temp(n),Temp(n)});
     Emit(out,29,{Dest(sign),Temp(n),Literal(0,0,0)});
     Emit(out,54,{Dest(sum,15),Literal(0,0,0,1)});

@@ -8,11 +8,19 @@ A small panel on the middle-right of the screen shows the live camera state and 
 
 | Action | Control |
 | --- | --- |
-| Show / hide the HUD | **F8** |
+| Clear the whole screen, and bring it back | **F8** |
 | Show / hide the HUD (console) | `mirv_filmmaker hud [on\|off\|toggle]` |
 | Bind it to your own key | `bind "h" "mirv_filmmaker hud toggle"` |
 
 The HUD is display-only. It never blocks clicks, even where it is drawn.
+
+F8 clears the screen for a clean shot: our panels, the native demo bar and CS2's gameplay HUD all
+go, and so do the camera-path gizmos in the world and the camera-path card and its notices. The
+second press puts back exactly what was up. To keep the kill feed on the cleared
+screen, use CS2's own `cl_drawhud_force_deathnotices 1`; `cl_drawhud_force_radar 1` keeps the radar
+the same way. GAME UI: Hide All in the Camera Editor and Config keeps them too. The crosshair is a
+cvar, not a panel: F8 turns it off and puts it back afterwards, and `crosshair 1` shows it during a
+blackout.
 
 ## Camera modes (mouse wheel)
 
@@ -121,3 +129,19 @@ mirv_filmmaker mouse state
 | `mirv_filmmaker speedbar [on\|off\|toggle]` | Inline demo-bar speed buttons (off = native dropdown) |
 | `mirv_filmmaker mouse free\|click\|game\|toggle\|state` | Control free or click-to-capture mouse modes |
 | `mirv_filmmaker hud_eval <panorama js>` | Run Panorama JS in the HUD context (debug) |
+
+## Watching a camera path
+
+**J** plays the path from its first key: it lands the demo exactly there, starts the path once the
+world has landed, and the next **J** stops it. The path follows demo ticks in Live timing, so a key
+placed on a kill stays on the kill. **Space** plays the demo. With the Camera Editor or the TIMELINE dock up and **AUTO** on, which is the
+default, the view follows the path once the playhead is inside its keys and returns to CS2's camera at
+the last key. The switch is on the TIMELINE dock's camera path layer (`camtl autopath`). If you stop a
+path inside its keys (J, Esc, flying, the wheel), AUTO leaves the view alone until you pause or the
+playhead leaves the keys. With AUTO off or both panels closed, the first time a demo plays through its
+path a notice says so. In Freeze timing the world stands still while the camera flies, and a notice says that too.
+Stepping the camera with the wheel, or pressing W/A/S/D, ends a path that is playing.
+
+The two-step flow (J arms, Space plays) is gone from the keyboard. `marker preview` and `marker play`
+still do it from the console, and a play sent before the landing finishes waits for it
+(`mvm_debug`: `campath.play` logs the tick it really started on).

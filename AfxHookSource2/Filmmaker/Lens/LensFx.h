@@ -57,13 +57,17 @@ void LensFx_EndDevice();
 // found instead of chasing this render's own depth, so every Beauty plate of the frame shares one
 // focus and the extra renders do not drag the next frame's focus toward a scene without the gun
 // or the players.
+// `dir` is the fallback direction toward the sun (the sky shader's SolarPosition, or the
+// Environment's sun when its sky is on); `located` lets the disc CS2 drew this frame, found on the
+// GPU (LensSunLocator.h), take its place wherever there was one.
 struct LensSun {
 	bool have = false;
 	float dir[3] = {};
+	bool located = false;
 };
 
 bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 	ID3D11DepthStencilView* depth, const float* worldToClip, float depthMin, float depthMax,
-	const LensSmoke& smoke, const LensSun& sun, bool keyPass, bool holdFocus);
+	const LensSmoke& smoke, const LensSun& sun, bool keyPass, bool holdFocus, LensPreview preview);
 
 } // namespace Filmmaker

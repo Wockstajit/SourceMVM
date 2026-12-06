@@ -45,7 +45,10 @@ public:
 	// to UI mode and returns true: the caller hands this press (and its release) straight to the
 	// game window, skipping the camera's click handling. A click in the preview in UI mode switches
 	// to GAME mode and returns false, so the click carries on to the camera. UiClickMath.h.
-	bool OnUiClick(int x, int y);
+	bool OnUiClick(int button, int x, int y);
+	// MODULAR layout: (x, y) client px is on a floating panel (a window, the header bar, CS2's demo
+	// bar or the TIMELINE dock), not the game -- the same answer a click there gets. Any thread.
+	bool PointOnPanel(int x, int y) { return ClickInput(x, y).onPanel; }
 
 	// --- main thread ---
 	void FlushActions();
@@ -111,6 +114,7 @@ private:
 	// A right press in the ENVIRONMENT tab's preview took the mouse for looking around
 	// (UiClick::RightPressLooks); its release hands the mouse back to the editor.
 	std::atomic<bool> m_rightLook{ false };
+	std::atomic<bool> m_sceneEditorRmbLook{ false };
 	// A right press in the ENVIRONMENT view waits to see what it is. Let go within kRightLookHoldMs
 	// without moving more than kRightLookSlopPx (UiClickMath.h) and it is a click: the object under it gets its
 	// menu (the Outliner's, `config viewmenu`). Held or moved, it becomes the look

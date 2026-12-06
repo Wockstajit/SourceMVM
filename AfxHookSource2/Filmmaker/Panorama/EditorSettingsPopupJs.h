@@ -7,6 +7,7 @@
 // the engine rather than a cached UI value.
 //
 //   X-Ray                       -> spec_show_xray 0|1
+//   Modular windows             -> mirv_filmmaker layout modular|workspace (Panorama/UiLayout.h)
 //   True View                   -> cl_demo_predict 0 / 1 / 2
 //   Include DOA actions         -> cl_trueview_show_doa_predictions 0|1  (needs True View)
 //   Allow demo mismatch versions -> cl_demo_predict 1 <-> 2              (needs True View)
@@ -48,6 +49,12 @@ R"ESJS(
       overlay.style.width = '100%'; overlay.style.height = '100%';
       overlay.style.zIndex = (opts.zIndex || 221) + '';
       overlay.SetPanelEvent('onactivate', function () { close('bgClick'); });
+      // Full screen while it is up, over every MODULAR window: neither a press on the card nor the
+      // click beside it that closes it is a press on a window (ModuleWindowJs.h, $.MvmWinCovers).
+      if (!$.MvmWinCovers) $.MvmWinCovers = {};
+      $.MvmWinCovers['settings:' + (opts.id || 'MvmEditorSettingsRoot')] = function () {
+        return overlay.IsValid() && overlay.visible;
+      };
       var card = mk('Panel', overlay); card.hittest = true;
       card.style.width = '360px'; card.style.horizontalAlign = 'right'; card.style.verticalAlign = 'bottom';
       card.style.marginRight = (opts.marginRight == null ? 16 : opts.marginRight) + 'px';
@@ -59,7 +66,7 @@ R"ESJS(
       card.style.paddingTop = '14px'; card.style.paddingBottom = '16px';
       card.style.paddingLeft = '16px'; card.style.paddingRight = '16px';
       card.SetPanelEvent('onactivate', function () { /* swallow clicks inside */ });
-      var title = lbl(card, 'EDITOR SETTINGS', ACCENT, 12);
+      var title = lbl(card, T('EDITOR SETTINGS'), ACCENT, 12);
       title.style.fontWeight = 'bold'; title.style.letterSpacing = '2px'; title.style.marginBottom = '4px';
 )ESJS"
 R"ESJS(
@@ -87,23 +94,38 @@ R"ESJS(
         rec.row.style.opacity = enabled ? '1.0' : '0.4';
         rec.pill.hittest = enabled;
       }
-      var xrayTog = settingToggle('X-Ray', 'See players through walls (spec_show_xray).', function () {
+      var xrayTog = settingToggle(T('X-Ray'), T('See players through walls (spec_show_xray).'), function () {
         cmd('spec_show_xray ' + (rdInt('spec_show_xray') ? 0 : 1));
       });
-      var trueviewTog = settingToggle('True View', 'Render each POV as the player actually saw it.', function () {
+      var trueviewTog = settingToggle(T('True View'), T('Render each POV as the player actually saw it.'), function () {
         var p = rdInt('cl_demo_predict');
         if (p > 0) cmd('cl_demo_predict 0');
         else cmd('cl_demo_predict ' + (rdInt('cl_demo_predict') >= 2 ? 2 : 1));
       });
-      var doaTog = settingToggle('Include DOA actions', 'Predict dead-or-alive actions (needs True View).', function () {
+      var doaTog = settingToggle(T('Include DOA actions'), T('Predict dead-or-alive actions (needs True View).'), function () {
         if (rdInt('cl_demo_predict') <= 0) return;
         cmd('cl_trueview_show_doa_predictions ' + (rdInt('cl_trueview_show_doa_predictions') ? 0 : 1));
       });
-      var mismatchTog = settingToggle('Allow demo mismatch versions', 'Apply True View even on a mismatched demo build.', function () {
+      var mismatchTog = settingToggle(T('Allow demo mismatch versions'), T('Apply True View even on a mismatched demo build.'), function () {
         var p = rdInt('cl_demo_predict');
         if (p === 1) cmd('cl_demo_predict 2');
         else if (p === 2) cmd('cl_demo_predict 1');
       });
+      // The UI layout (Panorama/UiLayout.h): the docked workspaces, or CONFIG and the Camera
+      // Editor as movable windows opened from a bar along the top. Not a cvar, so the host says
+      // what is current (opts.modular); a click is shown at once and confirmed by the next state.
+      var layoutWant = null;
+      var layoutTog = settingToggle(T('Modular windows'), T('Open CONFIG and the Camera Editor as movable windows from a bar along the top.'), function () {
+        layoutWant = !layoutModular();
+        cmd('mirv_filmmaker layout ' + (layoutWant ? 'modular' : 'workspace'));
+      });
+      layoutTog.row.style.marginTop = '18px';
+      function layoutModular() {
+        var now = false;
+        try { now = !!(opts.modular && opts.modular()); } catch (e) { now = false; }
+        if (layoutWant !== null) { if (layoutWant === now) layoutWant = null; else return layoutWant; }
+        return now;
+      }
 )ESJS"
 R"ESJS(
       function refresh() {
@@ -113,6 +135,7 @@ R"ESJS(
         setToggle(trueviewTog, tvOn, true);
         setToggle(doaTog, rdInt('cl_trueview_show_doa_predictions') !== 0, tvOn);
         setToggle(mismatchTog, predict >= 2, tvOn);
+        setToggle(layoutTog, layoutModular(), true);
       }
       function dbgOn() { try { return !!(opts.debugOn && opts.debugOn()); } catch (e) { return false; } }
       function dbgTag() { return opts.debugTag || 'editorsettings'; }

@@ -1,8 +1,15 @@
 #include "Filmmaker.h"
 #include "FilmmakerHealth.h" // FilmmakerHealth_Heartbeat
 #include "Props/Props.h"
+#include "Lens/LensRain.h"
+#include "Takes/Takes.h"
+#include "Takes/ActorAnimations.h"
+#include "SceneEditor/SceneEditor.h"
+#include "SceneEditor/SceneEditorHud.h"
 #include "Environment/EnvironmentScene.h"
+#include "Environment/EnvironmentNativeMaterial.h"
 #include "../WrpConsole.h"
+#include "../ViewportScaler.h" // AfxViewportScaler::SetWorldReloading: no held preview over a loading screen
 
 #include "Demo/DemoLibrary.h"
 #include "Demo/DemoProjectPath.h"
@@ -15,7 +22,11 @@
 #include "Demo/DemoPathCacheMath.h"
 #include "Panorama/FilmmakerMenu.h"
 #include "Panorama/VideoSettingsResolution.h"
+#include "Localization/Localization.h"
+#include "Input/Keybinds.h"
 #include "Panorama/MovieHud.h"
+#include "Panorama/UiLayout.h"            // WORKSPACE / MODULAR layout and the floating windows' rects
+#include "Panorama/WorkspaceHeaderHud.h"  // the MODULAR layout's header bar
 #include "Panorama/MarkerHud.h"
 #include "Panorama/FxDebugHud.h"
 #include "Panorama/CameraTimelineHud.h"
@@ -28,6 +39,7 @@
 #include "EasterEggs/EasterEggs.h"
 #include "Panorama/ConfigHud.h"
 #include "Movie/HudBlackout.h"
+#include "Movie/GameplayHudLook.h"
 #include "Panorama/GraphEditorExperimentHud.h"
 #include "Panorama/DemoBarButtons.h"
 #include "Panorama/PanoramaPerfProbe.h" // main-thread UI cost probe (mvm_debug / `mirv_filmmaker perf`)
@@ -62,6 +74,7 @@
 #include "Movie/RagdollPhysics.h" // ragdoll gravity/friction/limit (convar-driven)
 #include "World/WorldCommand.h" // World_RunFrame: lighting / atmosphere / weather modules
 #include "World/SunFx.h"        // SunFx_RefreshVisibleSun: the lens flare's sun
+#include "Lens/LensSunLocator.h" // LensSunLocator_SetWanted: the flare's sun is the disc CS2 draws
 #include "Lens/LensFx.h"        // LensFx_FlareOn
 #include "Movie/RagdollWeapon.h"
 #include "Movie/DeathAnimations.h"
@@ -80,10 +93,15 @@
 #include "Movie/ScrubFrameCache.h"
 #include "Movie/WeaponBobProbe.h"
 #include "Render/RenderSessionDriver.h"
+#include "Render/RenderQueue.h"
 #include "Render/RenderEngineSize.h"
 #include "Render/RenderWorldOnly.h"
 #include "Render/RenderWorldPlayersNoGun.h"
 #include "Render/RenderPlayersOnlyGreen.h"
+#include "Render/RenderPlayerMatte.h"
+#include "WorldWarp/WorldWarp.h"
+#include "WorldDecals/WorldDecals.h"
+#include "EventFx/EventFx.h"
 #include "Window/WindowResize.h"
 #include "Window/UnfocusedRate.h"
 #include "../EngineLogQuiet.h"
@@ -529,6 +547,30 @@ bool EngineHasDemoLoaded() {
 	return false;
 }
 
+// A demo reload the hook started (a map switch, another demo): the workspace preview must not keep
+// the old world's last frame over the loading screen (AfxViewportScaler::SetWorldReloading). It
+// ends once the old demo has gone and the new one plays, or after two minutes whatever happens.
+ULONGLONG g_worldReloadAt = 0;
+bool g_worldReloadSawUnload = false;
+
+void BeginWorldReload() {
+	AfxViewportScaler::SetWorldReloading(true);
+	g_worldReloadAt = GetTickCount64();
+	g_worldReloadSawUnload = false;
+}
+
+void PumpWorldReload() {
+	if (!g_worldReloadAt) return;
+	const bool loaded = EngineHasDemoLoaded();
+	if (!loaded) g_worldReloadSawUnload = true;
+	int tick = -1;
+	const bool playing = g_worldReloadSawUnload && loaded && g_MirvTime.GetCurrentDemoTick(tick) && tick >= 1;
+	if (playing || GetTickCount64() - g_worldReloadAt > 120000) {
+		AfxViewportScaler::SetWorldReloading(false);
+		g_worldReloadAt = 0;
+	}
+}
+
 void IssuePlaydemo(const std::wstring& original, const std::wstring& playable) {
 	{
 		std::lock_guard<std::mutex> lock(g_demoPathMutex);
@@ -575,6 +617,7 @@ void PlayResolvedDemo(const std::wstring& original, const std::wstring& resolved
 			g_pendingSwitchPlayable = file;
 			g_pendingSwitchFrames = 0;
 		}
+		BeginWorldReload();
 		g_pEngineToClient->ExecuteClientCmd(0, "disconnect", true);
 		return;
 	}
@@ -683,6 +726,8 @@ bool SwitchPlayingCopy(const std::wstring& original, const std::wstring& file, b
 }
 
 bool SwitchingPlayingCopy() { return g_copySwitch.state != CopySwitch::State::Idle; }
+// Not while another switch is queued: the world that landed is the first map, not the one asked for.
+bool PlayingCopyLanded() { return g_copySwitch.state == CopySwitch::State::Settling && g_copySwitch.next.empty(); }
 
 // g_copySwitch, one step per main-thread frame (see the struct).
 void PumpCopySwitch() {
@@ -726,10 +771,11 @@ void PumpCopySwitch() {
 	}
 	case CopySwitch::State::Loading:
 		// The copy is loaded once the engine plays it and the clock runs. A few frames more let the
-		// HUD and our panels settle before the seek.
+		// HUD and our panels settle before the seek. It was 30 frames (about 0.5 s of every map
+		// switch); 8 were measured to land the seek the same way (2026-11-21).
 		if (++s.frames > 64 * 60) { log("gave up: the copy never started"); s = CopySwitch(); return; }
 		if (!sameFile(ResolvePlayingDemoPath(), s.copy) || !haveTick || tick < 1 || !(playing || paused)) { s.loadedFrames = 0; return; }
-		if (++s.loadedFrames < 30) return;
+		if (++s.loadedFrames < 8) return;
 		// A demo_gototick from a PAUSED demo lands paused on its tick (DemoScrubMath.h). One sent
 		// while the demo plays lands under a seek pause that the engine lifts about two seconds
 		// later, long after the switch has finished (measured 2026-10-24). So pause, then seek.
@@ -759,7 +805,8 @@ void PumpCopySwitch() {
 		return;
 	case CopySwitch::State::Settling: {
 		// Back the way it was: paused stays paused, playing goes on playing. A toggle takes effect a
-		// frame or more after it is sent, so the state is held until it has stayed right for 64 frames.
+		// frame or more after it is sent, so the state is held until it has stayed right for 24
+		// frames (it was 64: half a second more of "Loading" after the world was already there).
 		++s.frames;
 		const bool wantPaused = !s.resumePlaying;
 		const bool right = wantPaused ? paused : playing;
@@ -770,8 +817,8 @@ void PumpCopySwitch() {
 			s.lastToggle = s.frames;
 		}
 		s.stable = right ? s.stable + 1 : 0;
-		if (s.stable < 64 && s.frames < 64 * 5) return;
-		log(s.stable >= 64 ? "done" : "done, pause state unsettled");
+		if (s.stable < 24 && s.frames < 64 * 5) return;
+		log(s.stable >= 24 ? "done" : "done, pause state unsettled");
 		advancedfx::Message("mirv_filmmaker: the demo plays from %s (tick %d).\n", WideToUtf8(s.copy).c_str(), tick);
 		const std::wstring original = s.original, next = s.next;
 		const bool nextWaits = s.nextWaits;
@@ -797,9 +844,8 @@ void RunFrame() {
 	// Start a (re)scan on the render thread so scan lifetime is single-threaded.
 	bool wantScan = true;
 	if (g_rescanRequested.compare_exchange_strong(wantScan, false)) {
-		if (!g_library.IsScanning()) {
+		if (g_library.TryStartScan()) {
 			g_scansStarted.fetch_add(1, std::memory_order_relaxed);
-			g_library.StartScan();
 		}
 		else
 			g_rescanRequested.store(true); // retry next frame
@@ -830,6 +876,7 @@ void RunMainThreadLateFrame() {
 	// Config picker: the death clip on the player-model preview. Local-pose write, so it has to be the
 	// last write before the draw like the ones above. Own module: Panorama/DeathAnimPreview.h.
 	DeathAnimPreview_RunLateFrame(ConfigHud_Enabled());
+	Takes::RunMainThreadLateFrame(ConfigHud_Enabled() || SceneEditor::Enabled());
 	// SCENE OBJECTS > CS2 ASSETS preview: turns the browsed model (same late local-pose write).
 	PropPreview_RunLateFrame();
 	// Reassert the final facial weights and eye pose after the engine frame handler.
@@ -841,6 +888,7 @@ void RunMainThreadLateFrame() {
 void RunMainThreadPostFrame() {
 	// Publish the final hand target for independent read-only scene-draw diagnostics.
 	RagdollWeapon_RunPostFrame();
+	Takes::RunMainThreadPostFrame(ConfigHud_Enabled() || SceneEditor::Enabled());
 }
 
 void RunMainThreadFrame() {
@@ -874,9 +922,8 @@ void RunMainThreadFrame() {
 	{
 		bool wantScan = true;
 		if (g_rescanRequested.compare_exchange_strong(wantScan, false)) {
-			if (!g_library.IsScanning()) {
+			if (g_library.TryStartScan()) {
 				g_scansStarted.fetch_add(1, std::memory_order_relaxed);
-				g_library.StartScan();
 			} else {
 				g_rescanRequested.store(true);
 			}
@@ -918,6 +965,8 @@ void RunMainThreadFrame() {
 	}
 
 	// Panorama work (RunScript + panel IO) must run on the main/UI thread.
+	// The language table goes in first: a panel script that builds this frame reads it.
+	Localization_RunMainThreadFrame();
 	{ PanoramaPerf_Scope _p("menu"); g_menu.RunFrame(g_library); }
 
 	// Play-page takeover (main menu only): strips the page to Practice + Workshop Maps and
@@ -962,6 +1011,8 @@ void RunMainThreadFrame() {
 	// restore, one state step per frame. Cheap no-op while no job is running. Runs right after
 	// DemoEndHold so an end-of-demo pause is already applied when the driver reads the tick.
 	RenderSessionDriver_RunFrame();
+	// Render queue: lines the next shot up once a job has ended (inert while the queue is idle).
+	RenderQueue_RunFrame();
 
 	// Free window resizing: applies the resizable window style once SDL and the window exist (and
 	// removes it again for fullscreen), then runs the "did the engine follow the new size?" check
@@ -1047,6 +1098,10 @@ void RunMainThreadFrame() {
 	// reconciles live-preview state. The render job itself arms the policy through reliable pass
 	// commands, so this never paints the beauty pass while a capture is running.
 	RenderPlayersOnlyGreen_RunMainThreadFrame();
+	RenderPlayerMatte_RunMainThreadFrame();
+	WorldWarp_RunMainThreadFrame();
+	WorldDecals::RunMainThreadFrame();
+	EventFx_RunMainThreadFrame();
 	{ PanoramaPerf_Scope _p("moviehud"); MovieHudRef().RunFrame(); }
 
 	// Camera-marker / dolly path: hover picking, playback driver, auto-save, then
@@ -1113,6 +1168,7 @@ void RunMainThreadFrame() {
 		if (fire) IssuePlaydemo(original, playable);
 	}
 	PumpCopySwitch();
+	PumpWorldReload();
 	{ PanoramaPerf_Scope _p("markerhud"); MarkerHudRef().RunFrame(); }
 
 	// Offline demo skin-changer: re-assert any per-player weapon-skin overrides on this frame's
@@ -1138,6 +1194,8 @@ void RunMainThreadFrame() {
 	{ PanoramaPerf_Scope _p("world"); World_RunFrame(); }
 	// The lens flare's sun comes from the sky material (SunFx_VisibleSunDirection); keep it fresh while the flare is on.
 	if (LensFx_FlareOn()) SunFx_RefreshVisibleSun();
+	// ...and look for the sun disc CS2 draws (the sprite on Dust 2, Mirage and most maps), only then.
+	LensSunLocator_SetWanted(LensFx_SunFlares());
 	// Player-preview scene probe (read-only instrumentation, own module). No-op unless armed with
 	// `mvm_previewprobe watch`; exists to settle which clock the preview animgraph follows.
 	PreviewSceneProbe_RunFrame();
@@ -1148,13 +1206,17 @@ void RunMainThreadFrame() {
 	// Read-only evidence for the remaining black composition-layer bug. This does not invoke any
 	// render path or manipulate playback; it only observes engine-owned per-frame calls.
 	// The CS2 ASSETS preview (Props/PropPreview.h) is the same kind of panel and needs the same arming.
-	const bool assetPreview = ConfigHud_Enabled() && PropPreview_Active();
+	const bool assetPreview = ConfigHud_Enabled() && (PropPreview_Active() || ActorAnim::PreviewActive());
 	PreviewRenderProbe_RunFrame(CameraEditor_CustomizeModalOpen(), DeathAnimPreview_Active() || assetPreview);
 	// ...and the entity-side half of the same symptom: a preview pawn SPAWNED while the demo is
 	// paused never interpolates, so the renderer skips its body and only the held weapon shows.
 	// Sets the engine's own m_bRenderEvenWhenNotSuccessfullyInterpolated override on preview pawns.
 	// Own module -- see Panorama/PreviewRenderFlag.h.
 	PreviewRenderFlag_RunFrame(CameraEditor_CustomizeModalOpen() || DeathAnimPreview_Active() || assetPreview);
+
+	// Pick up a layout or dock height written straight to the settings store before any panel reads it.
+	UiLayout_MainThreadFrame();
+	TimelineDock_MainThreadFrame();
 
 	// Camera timeline / curve editor (native-styled scrubber + IWXMVM-style lanes).
 	{ PanoramaPerf_Scope _p("camtl"); CameraTimelineHudRef().RunFrame(); }
@@ -1172,6 +1234,7 @@ void RunMainThreadFrame() {
 	{ PanoramaPerf_Scope _p("aimxhair"); AimCrosshairHudRef().RunFrame(); }
 
 	{ PanoramaPerf_Scope _p("confighud"); ConfigHudRef().RunFrame(); }
+	{ PanoramaPerf_Scope _p("sceneeditorhud"); SceneEditorHudRef().RunFrame(); }
 
 	// Drops the F8 blackout when demo playback ends -- the toggle that clears it is itself one
 	// of the things it hides, so a stuck blackout would read as broken UI.
@@ -1180,6 +1243,18 @@ void RunMainThreadFrame() {
 	// Camera Editor Mode workspace shell. Runs LAST so its host orchestration (timeline
 	// hosting + gameplay-HUD hide) is applied on top of every other panel this frame.
 	{ PanoramaPerf_Scope _p("cameditor"); CameraEditorHudRef().RunFrame(); }
+
+	// The MODULAR layout's header bar. After both windows, so it knows what is open this frame and
+	// hosts the TIMELINE dock only when neither of them does.
+	{ PanoramaPerf_Scope _p("header"); WorkspaceHeaderHudRef().RunFrame(); }
+
+	// The In-game HUD view as the player saw it: round radar, spotted enemies only, their own
+	// crosshair (Movie/GameplayHudLook.h). Same condition the timeline JS uses to show that view.
+	{
+		const bool workspace = CameraTimelineHudRef().EditorHosted() || CameraEditor_Enabled() || ConfigHud_Enabled();
+		GameplayHudLook_RunFrame(EngineHasDemoLoaded() && workspace && !HudBlackout_Active()
+			&& CameraEditorHudRef().GetHudView() == CameraEditorHud::HudView::InGame);
+	}
 
 	// Easter eggs: rare hints, secret modes, Clippy, the Sony Vegas intervention. The overlay is
 	// the topmost root (z900) in whichever context is up, in-game HUD or main menu.
@@ -1204,7 +1279,12 @@ void RunMainThreadFrame() {
 	{
 		// Where the game preview is this frame: clicks and the wheel split on it (MovieMode, input thread).
 		float px0 = 0, py0 = 0, px1 = 0, py1 = 0;
-		const bool preview = WorkspacePreviewRef().Active(px0, py0, px1, py1);
+		bool preview = WorkspacePreviewRef().Active(px0, py0, px1, py1);
+		// MODULAR layout: no scaled preview, the game is the whole window and the windows float
+		// over it (MovieMode marks a point on one of them as a panel's).
+		if (!preview && UiLayout_Modular() && (ConfigHud_Enabled() || CameraEditor_Active())) {
+			preview = true; px0 = py0 = 0.f; px1 = py1 = 1.f;
+		}
 		MovieModeRef().SetUiClickRegions(preview, px0, py0, px1, py1);
 	}
 
@@ -1225,8 +1305,14 @@ void RunMainThreadFrame() {
 	// After the keys (their applied tick and the pose channels) and before the Environment reads
 	// where each rigged object is (scene-object-rigs.md).
 	{ PanoramaPerf_Scope _p("scenerig"); SceneRig_RunMainThreadFrame(); }
-	{ PanoramaPerf_Scope _p("environment"); Environment::RunMainThreadFrame(); }
+	float rainIntensity;
+	{ PanoramaPerf_Scope _p("environment"); rainIntensity = Environment::RunMainThreadFrame(); }
 	{ PanoramaPerf_Scope _p("props"); Props_RunMainThreadFrame(); }
+	// Lens rain: the drops on the glass follow the camera this frame (inert while off).
+	{ PanoramaPerf_Scope _p("lensrain"); LensRain_RunMainThreadFrame(rainIntensity); }
+	// Bot takes: the scene clock and bots of a private match (inert until someone uses them).
+	{ PanoramaPerf_Scope _p("takes"); Takes::RunMainThreadFrame(); }
+	{ PanoramaPerf_Scope _p("sceneeditor"); SceneEditor::RunMainThreadFrame(); }
 	// Round heat map: follows the demo to its round and the camera to its area (inert while off).
 	{ PanoramaPerf_Scope _p("heatmap"); Heatmap::RunMainThreadFrame(); }
 	// Alternative environment: its pictures, AUTO ALIGN and copy builds land here (inert while unused).
@@ -1249,18 +1335,29 @@ void Shutdown() {
     WindowResize_Shutdown(); // destroys the resize readout window before the DLL goes away
 	SceneKeys_Flush();
 	Environment::FlushCommittedEdits();
+	Environment::ShutdownNativeMaterialDerivation();
 	FilmmakerSettings_Flush();
 	FollowCameraRef().Shutdown(); // cancel + join the background loadout-event loader
 	Heatmap::Shutdown(); // cancel + join the round paths scan and the grid build
+	WorldDecals::Shutdown();
 	AltEnvironment::Shutdown(); // cancel + join the copy build, map pictures and AUTO ALIGN
+	SceneEditor::Shutdown();
 	g_library.Shutdown();
 }
 
 // --- Movie director input taps (forward to the MovieMode singleton) ---
-bool MovieInput_OnKey(int vkey, bool down) { return MovieModeRef().OnKey(vkey, down); }
+// The pressed key is translated to the key(s) the handler tests, which is how a rebound shortcut
+// reaches it (Input/KeybindsMath.h). A key carrying two actions is shown as each in turn until the
+// handler takes one.
+bool MovieInput_OnKey(int vkey, bool down) {
+	int keys[3];
+	const int count = Keybinds_Dispatch(vkey, keys);
+	for (int i = 0; i < count; ++i) if (MovieModeRef().OnKey(keys[i], down)) return true;
+	return false;
+}
 bool MovieInput_OnMouseButton(int button, bool down, int x, int y) { return MovieModeRef().OnMouseButton(button, down, x, y); }
 void MovieInput_ButtonUp(int button) { MovieModeRef().OnButtonUp(button); }
-bool MovieInput_OnUiClick(int x, int y) { return MovieModeRef().OnUiClick(x, y); }
+bool MovieInput_OnUiClick(int button, int x, int y) { return MovieModeRef().OnUiClick(button, x, y); }
 bool MovieInput_OnMouseWheel(int delta, bool shiftDown, bool ctrlDown, int x, int y) { return MovieModeRef().OnMouseWheel(delta, shiftDown, ctrlDown, x, y); }
 
 // --- HUD panel show/hide ---
@@ -1310,7 +1407,8 @@ bool CameraTimeline_Visible() { return CameraTimelineHudRef().Visible(); }
 // OFF -- so G could only ever take the mouse away, never hand it over. The live panel now owns
 // its own flag and the demo timeline is left alone.
 bool LiveFxMenu_WantsGameMouseReleased() {
-	return MvmTest_CanUseMenu() && ConfigHud_IsLive() && ConfigHud_LiveCursor();
+	return (MvmTest_CanUseMenu() && ConfigHud_IsLive() && ConfigHud_LiveCursor()) ||
+	       (SceneEditor::Enabled() && SceneEditor::WantsCursor());
 }
 
 // --- camera-path view ownership + debug gate (read by main.cpp's view-setup hook) ---
@@ -1327,7 +1425,9 @@ bool CampathDebug() { return CameraPathRef().Debug(); }
 // No recursion: only the ENABLE path closes the sibling, and the sibling's disable path does not
 // call back.
 void CameraEditor_Set(bool enabled) {
-	if (enabled && ConfigHud_Enabled())
+	// The docked workspaces share the screen, so one closes the other. MODULAR layout windows do
+	// not: both may stay open (Panorama/UiLayout.h).
+	if (enabled && ConfigHud_Enabled() && !UiLayout_Modular())
 		ConfigHudRef().SetEnabled(false);
 	CameraEditorHudRef().SetEnabled(enabled);
 }
@@ -1393,10 +1493,26 @@ bool CameraEditor_TextCaptureActive() { return CameraEditorHudRef().TextCaptureA
 // --- Camera-path preview: HUD masked (Tab) -> MovieHud hides itself this frame ---
 bool CameraPath_PreviewHudHidden() { return CameraPathRef().PreviewHudHidden(); }
 
+// --- Standalone 3D Scene Editor ---
+bool SceneEditor_Enabled() { return SceneEditor::Enabled(); }
+bool SceneEditor_WantsCursor() { return SceneEditor::WantsCursor(); }
+void SceneEditor_SetCursor(bool cursor) { SceneEditor::SetCursor(cursor); }
+void SceneEditor_ToggleCursor() { SceneEditor::ToggleCursor(); }
+void SceneEditor_PushWheel(int notches) { SceneEditorHudRef().PushWheel(notches); }
+void SceneEditor_PushChar(unsigned charCode) { SceneEditorHudRef().PushChar(charCode); }
+bool SceneEditor_TextCaptureActive() { return SceneEditor::Enabled() && SceneEditorHudRef().TextCaptureActive(); }
+bool SceneEditor_BusyEditing() { return SceneEditor::BusyEditing(); }
+bool SceneEditor_FlyCam() { return SceneEditor::FlyCam(); }
+
 // --- Experimental graph editor (isolated opt-in overlay) ---
 void GraphEditorExperiment_Set(bool enabled) { GraphEditorExperimentHudRef().SetEnabled(enabled); }
 void GraphEditorExperiment_Toggle() { GraphEditorExperimentHudRef().Toggle(); }
 bool GraphEditorExperiment_Enabled() { return GraphEditorExperimentHudRef().Enabled(); }
+void GraphEditorExperiment_PushWheel(int notches) { GraphEditorExperimentHudRef().PushWheel(notches); }
+bool GraphEditorExperiment_TextCaptureActive() {
+	return GraphEditorExperimentHudRef().Enabled() && GraphEditorExperimentHudRef().TextCaptureActive();
+}
+void GraphEditorExperiment_PushChar(unsigned charCode) { GraphEditorExperimentHudRef().PushChar(charCode); }
 bool GraphEditorExperiment_OwnsView() { return GraphEditorExperimentHudRef().OwnsView(); }
 bool GraphEditorExperiment_Drive() { return GraphEditorExperimentHudRef().Drive(); }
 bool GraphEditorExperiment_WantsCursor() {
@@ -1407,6 +1523,11 @@ bool GraphEditorExperiment_WantsCursor() {
 	// preview, and the ENVIRONMENT tab's right-hold look turn it off. Under CONFIG this used to
 	// return true whatever the flag said, which kept MirvInput suspended through the right-hold, so
 	// the fly cam never turned (mvm_debug, 2026-10-17: "camtl cursor off" then mirvActive=0).
+	// Hosted by the MODULAR layout's header bar (no window open): the dock is the standalone
+	// timeline and owns the cursor as it always has. The hosted flag means nothing here: closing
+	// the last window clears it, and nothing on screen could turn it back on.
+	if (TimelineDock_Host() == DockHost::Header)
+		return true;
 	if (TimelineDock_Host() != DockHost::None || CameraEditorHudRef().Enabled())
 		return CameraTimelineHudRef().Cursor();
 	return true;

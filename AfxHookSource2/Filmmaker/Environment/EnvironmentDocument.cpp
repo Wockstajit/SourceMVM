@@ -49,8 +49,13 @@ Vec3 Vector(const JsonValue &v, const char *key, float lo, float hi) {
 bool Boolean(const JsonValue &v, const char *key) { return Field(v, key, JsonValue::Type::Bool).boolean; }
 } // namespace
 void ResetScenePage(Scene &next, const std::string &resetPage) {
-    if (resetPage == "all") {
+    // "all" is the whole saved scene, the world look included (the skybox, tints, engine sun and
+    // exposure the Effects tab owns, which a scene preset also carries). "environment" is what the
+    // Environment tab's RESET means: everything on that tab, and the world look left exactly as it is.
+    if (resetPage == "all" || resetPage == "environment") {
+        const WorldLook world = next.world;
         next = Scene{};
+        if (resetPage == "environment") next.world = world;
         ResetClimatePage(next.climate, "all");
     }
     else {
@@ -226,6 +231,9 @@ bool ParseScene(const std::string &json, Scene &out, std::string &error) {
             throw std::runtime_error(error);
         const auto &values = Field(root, "climate", JsonValue::Type::Object);
         for (int i = 0; i < ClimateCount; ++i) {
+            // A scene saved before a control existed keeps that control at its default (Scene
+            // starts from the defaults), so adding a control never invalidates saved looks.
+            if (!values.Find(ClimateSpecs()[i].key)) continue;
             double n = Field(values, ClimateSpecs()[i].key, JsonValue::Type::Number).number;
             if (!ClimateValueValid(i, n))
                 throw std::runtime_error(std::string("Invalid climate value: ") + ClimateSpecs()[i].key);
@@ -233,6 +241,9 @@ bool ParseScene(const std::string &json, Scene &out, std::string &error) {
         }
         s.climate[CL_ssr] = 0;
         s.climate[CL_gi] = 0;
+        // A scene saved before the time of day kept only the sun's angles: the time that puts the
+        // sun there is worked out, and the moon placed from it. A newer one holds both, as saved.
+        if (!values.Find(ClimateSpecs()[CL_timeOfDay].key)) { TimeOfDayFromSun(s.climate); ApplyTimeOfDay(s.climate); }
         s.enabled = Boolean(root, "enabled");
         s.map = Field(root, "map", JsonValue::Type::String).str;
         if (s.map.size() > 128)
@@ -249,7 +260,7 @@ bool ParseScene(const std::string &json, Scene &out, std::string &error) {
                 if (h.second.type != JsonValue::Type::Number)
                     throw std::runtime_error("Invalid held value: " + h.first);
                 if (h.first == HeldWeatherTypeKey()) {
-                    if (h.second.number < 0 || h.second.number > 6 || std::floor(h.second.number) != h.second.number)
+                    if (h.second.number < 0 || h.second.number > 7 || std::floor(h.second.number) != h.second.number)
                         throw std::runtime_error("Invalid held weather type");
                 } else {
                     int field = -1;
@@ -263,7 +274,7 @@ bool ParseScene(const std::string &json, Scene &out, std::string &error) {
         }
         auto &v = Field(root, "weather", JsonValue::Type::Object);
         auto &w = s.weather;
-        w.type = Integer(v, "type", 0, 6);
+        w.type = Integer(v, "type", 0, 7);
         w.count = Integer(v, "count", 0, 6000);
         w.seed = Integer(v, "seed", 0, 65535);
         w.radius = Number(v, "radius", 64, 4096);

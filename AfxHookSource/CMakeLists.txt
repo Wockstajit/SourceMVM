@@ -36,10 +36,10 @@ add_shader("afx_depth_ps20" "ps_2_0") # SOURCE:MVM: HLAE depth is also used by C
 add_shader("afx_source_pass_vs30" "vs_3_0")
 add_shader("afx_source_fisheye_ps30" "ps_3_0") # SOURCE:MVM: shared barrel mapping.
 add_shader("afx_source_normal_ps30" "ps_3_0") # SOURCE:MVM: shares CS2's normal reconstruction.
+add_shader("afx_pgldraw_ps20" "ps_2_0") # SOURCE:MVM: d3d9Hooks.cpp (AfxDrawGuides) uses it on x64 too.
 
 if(CMAKE_GENERATOR_PLATFORM STREQUAL "Win32")
     add_shader("afx_pgldraw_vs20" "vs_2_0")
-    add_shader("afx_pgldraw_ps20" "ps_2_0")
 endif()
 
 ## END Shaders
@@ -743,6 +743,7 @@ if(CMAKE_GENERATOR_PLATFORM STREQUAL "x64")
             "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_source_normal_ps30.acs"
             "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_source_pass_vs30.acs"
             "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_source_fisheye_ps30.acs"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_pgldraw_ps20.acs"
         DESTINATION "bin/resources/shaders"
         COMPONENT x64-source1
     )

@@ -65,7 +65,8 @@ static bool ScalarProbe(GpuFixture& gpu,IDirect3DPixelShader9* pixel,const std::
     const float inverse[16]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,.001f};
     const float dims[4]={8,8,8,8},depthInfo[4]={0,1,0,0},dof[4]={0,400,2,1},smoke[4]={0,0,8,8};
     set("inverseViewProjection",inverse); set("dims",dims); set("depthInfo",depthInfo); set("dofA",dof); set("smokeInfo",smoke);
-    const float sunInfo[4]={.5f,.5f,1,0};set("sunInfo",sunInfo);
+    // w: the sun is the projected direction (SunInfoBits, kSunFromDirection).
+    const float sunInfo[4]={.5f,.5f,1,Filmmaker::Lens::SunInfoBits(true,false,false)};set("sunInfo",sunInfo);
     if(smokeMap) {
         float smokeInfo[4]={1,2,8,8},sphere[32]={0,0,300,100},camera[4]={};
         set("smokeInfo",smokeInfo);set("smokeSpheres",sphere);set("cameraPos",camera);

@@ -27,7 +27,7 @@ const Texture kTextures[] = {
     {"sourceTex","lowRes.xy",false}, {"source8Tex","lowRes.zw",false},
     {"sourceHTex","float2(lowRes.z,max(floor(dims.y/2),1))",false},
     {"smokeAbsorb","smokeInfo.zw",false}, {"worldMask","dims.xy",true},
-    {"sunVisTex","float2(1,1)",true}, {"tex","float2(1,1)",false}
+    {"sunVisTex","float2(1,1)",true}, {"sunLocTex","float2(1,1)",false}, {"tex","float2(1,1)",false}
 };
 
 // Rewrite balanced method calls; shader arguments themselves contain commas and nested calls.
@@ -136,6 +136,12 @@ std::string Source() {
     Replace(text,"uint tw, th; tex.GetDimensions(tw, th);","int tw = (int)texSize.x, th = (int)texSize.y;");
     Replace(text,"for (uint sx = 0; sx < tw; ++sx)","for (int sx = 0; sx < tw; ++sx)");
     Replace(text,"p >> 4","int2(floor(float2(p)/16))");
+    // SM3 has no integer bit operations. sunInfo.w holds small whole bit sets (SunInfoBits), so
+    // each bit is read exactly with float arithmetic. CS:S has no sun locator: bit 2 stays clear.
+    Replace(text,"uint bits = (uint)sunInfo.w;","float bits = sunInfo.w;");
+    Replace(text,"if (bits & 2u) {","if (fmod(floor(bits / 2), 2) >= 1) {");
+    Replace(text,"return (bits & 1u) != 0;","return fmod(bits, 2) >= 1;");
+    Replace(text,"((uint)sunInfo.w & 4u)","(fmod(floor(sunInfo.w / 4), 2) >= 1)");
     // All supported gather qualities have fewer than 256 taps. Arithmetic reversal of these
     // eight integer bits is exact in SM3 floats and preserves the custom iris sample positions.
     const size_t bits = text.find("uint b = idx;"), bitsEnd = text.find("q.y = float(b) * 2.3283064365386963e-10;",bits);

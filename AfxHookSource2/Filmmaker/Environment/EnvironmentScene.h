@@ -5,6 +5,8 @@
 #include "EnvironmentShadowMath.h"
 #include "EnvironmentWorld.h"
 #include "EnvironmentClimateMath.h"
+#include "EnvironmentGroundFogMath.h"
+#include "EnvironmentFootprintMath.h"
 #include "EnvironmentLightingProofMath.h"
 #include "../Relight/RelightMath.h"
 #include <filesystem>
@@ -60,6 +62,7 @@ struct Object {
     // given a material. Lights and cameras are not.
     bool IsProp() const { return !IsLight() && !IsCamera(); }
 };
+inline constexpr int kPrecipitationRain = 1;
 struct Weather {
     int type = 0, count = 1800, seed = 7;
     float radius = 900, height = 900, speed = 600, size = 1, windX = 40, windY = 0;
@@ -87,6 +90,21 @@ struct Scene {
 struct CoatingActor {
     Vec3 origin;      // pawn origin (feet), world space
     float radius = 0; // horizontal reach; the vertical extent is derived in the shader
+    int entity = 0;   // entity index: ground fog measures each pawn's speed across frames by it
+    // Its two feet, from its ankle and toe bones, for the marks they leave (EnvironmentFootprintMath.h):
+    // the middle of each boot, the height of its ankle and toe, and the way it points.
+    bool hasFeet = false, grounded = false;
+    Vec3 foot[2]{};
+    float ankleZ[2]{}, toeZ[2]{}, footYaw[2]{};
+    // Its trunk, head, arms and legs as drawn this frame, which shape its shadow on the ground fog
+    // (GroundFogBodyShadow). Without them the shadow is a plain upright capsule.
+    bool hasBody = false;
+    FallenBones body;
+};
+// A dead player's body, as the bones the snow is pressed by (EnvironmentFootprintMath.h).
+struct FallenBody {
+    int entity = 0;
+    FallenBones bones;
 };
 // A detonated CS2 smoke, as a sphere. Only its position ALONG the view ray is used (in front of or
 // behind an addition); how much it hides comes from CS2's own OIT absorbance.
@@ -104,6 +122,14 @@ struct Frame {
     // Bounded on purpose: this rides the frame constants, and a match is 10 players.
     static const int kMaxActors = 12;
     std::vector<CoatingActor> actors;
+    std::vector<FallenBody> fallen; // dead players, as many as kMaxActors
+    // What clears lying snow this frame: fires (radius, no age) and explosions (age in seconds).
+    struct SnowHeat { Vec3 position; float radius = 0, age = -1; };
+    std::vector<SnowHeat> snowHeat;
+    // What clears the ground fog this frame: explosions, burning fires and smokes.
+    std::vector<GroundFogBlast> fogBlasts;
+    // Where this frame's particle effects are, which says how much fog lies in front of them.
+    std::vector<FogEffectAnchor> fogEffects;
     std::shared_ptr<const OcclusionMesh> occlusion;
     Vec3 camera, angles;
     Matrix projection{};
@@ -141,13 +167,16 @@ void FlushCommittedEdits();
 // Whether the Environment scene is switched on (CONFIG > ENVIRONMENT, `environment on`). Its
 // lights, fog, sky and the scene keys' env.* channels only render while it is.
 bool SceneEnabled();
+// Whether the Lightning storm cell has been placed (CL_stormX/Y/Z not all 0).
+bool StormCentreSet();
 // A practice session (Clippy's tutorial, Config/PracticeSessionFlag.h). Begin writes the user's
 // pending edits; during the session no map gets its saved scene and nothing is saved. End drops
 // the session's scene and restores the current map's saved one, as on a level load.
 void BeginPractice();
 void EndPractice();
 std::map<std::string, std::vector<double>> CaptureAnimationValues();
-void RunMainThreadFrame();
+// Returns the effective rain intensity (0..1) for the lens on this frame.
+float RunMainThreadFrame();
 bool PositionEditing();
 // The last rendered camera: world-to-clip of the full frame and the eye. False until a frame
 // has rendered. Other in-world editors (Props) project their overlays with it.
@@ -161,6 +190,11 @@ uint64_t LastUndoStamp();
 uint64_t SceneGeneration();
 bool UndoLastEdit(std::string &error);
 void AppendStateJson(std::ostringstream &out);
+// A config preset (FilmmakerSettingsStore.cpp) carries the whole environment: the scene as a scene
+// preset holds it, and loading one back. Made on another map, it brings the look without what
+// belongs to that map (placed objects, local volumes). Main thread.
+std::string ConfigPresetSceneJson();
+bool LoadConfigPresetScene(const std::string &bytes, std::string &error);
 // Clicking in the view (Filmmaker/Props pick ranks these with the CS2 assets): the box of every
 // placed mesh, and a small handle box around every light, in world space. Enabled, unlocked
 // objects of the current map only.
@@ -197,6 +231,7 @@ struct ObjectSummary {
     float intensity = 1, range = 400, radius = 0; // also its keyable settings' rest values
 };
 std::vector<ObjectSummary> ObjectSummaries();
+bool ObjectWorldPose(int id, float outPos[3], float outAngles[3]);
 int SelectedObject();
 // Set a placed object's authored pose (one undo step, saved with the map's scene).
 bool SetObjectRestPose(int id, const Vec3 &position, const Vec3 &angles, float fov, std::string &error);

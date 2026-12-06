@@ -5,6 +5,108 @@ so every release heading keeps the form `## <version> - <date>` (a hotfix is `##
 and every change is one `- ` bullet under a `### ` group. Releases older than 0.2.0 are on the
 [releases page](https://github.com/Wockstajit/SourceMVM/releases).
 
+## 0.4.4 - 2026-12-02
+
+### Rendering
+
+- Fixed ReShade effects not showing up in renders when `ReShade.ini` already had a custom
+  `AddonPath` (or `.`). ReShade reads `AddonPath` as a single folder rather than a comma-separated
+  list, so appending `.\` stopped `mvm_reshade_state.addon64` from loading. The launcher now forces
+  `AddonPath=.\` on launch and reinstall and clears stray ReShade proxy DLLs. Hopefully this fixes
+  your issue. Sorry bro (@0002000B000A000).
+
+## 0.4.3 - 2026-12-01
+
+### CS2 update
+
+- Updated the kill-feed (death message) and shadow signatures (thanks @SpasaevDonut, #213) for the CS2 1.42.0.1 update, removing
+  the signature error popups at launch.
+
+### Rendering
+
+- ReShade effects stay included in renders after updates or ReShade reinstalls. Starting CS2 with
+  Use DLSS 5 on now refreshes the bundled ReShade DLL, removes stray ReShade `dxgi.dll` proxies in
+  the private folder, keeps the private folder in `AddonPath`, and re-enables the SOURCE:MVM add-on
+  if it was disabled in `ReShade.ini`.
+
+### Crash fixes
+
+- Shader compilation no longer crashes CS2 with an out-of-memory abort on 16 GB PCs, caps parallel
+  background compiles, waits when commit memory is tight, stops keeping up to 512 MB of raw shader
+  bytecode unless debug logging is on, and drains worker threads cleanly when quitting CS2.
+- Fixed a crash during shutdown or window/swapchain teardown when `g_pSwapChain` was released.
+- Fixed a crash in sky orientation checks when loading or seeking a demo over non-spatial entities.
+- Bounds-checked smoke shader bytecode scanning so malformed shaders cannot crash compilation.
+
+### Demo playback
+
+- Fixed the demo bar scrub slider getting stuck when a mouse release was missed, which could stop
+  pause/play or seeks from working until the slider was clicked again.
+
+## 0.4.2 - 2026-11-22
+
+### CS2 update
+
+- SOURCE:MVM works with the 20 November CS2 update. Every launch stopped on a "Problem in
+  ViewModel.cpp" box that came back each time it was closed.
+- Map data loads again after the same update. Inferno stopped with "unknown KV3 node type 27", which
+  left surface relighting, shadows and coatings off. Each map's data is read again once on its first
+  load, and shadow casters on maps like Train and Italy now get the material each draw uses.
+
+### Crash fixes
+
+- Dynamic lighting no longer crashes CS2 inside the NVIDIA driver a few seconds after it turns on.
+
+### Rendering
+
+- ReShade effects show up in renders. They used to be drawn after the recorder had already taken its
+  frame.
+- The Render tab shows the real capture size (the game window's size), warns when it is low, and has
+  buttons to set it.
+- When an FFmpeg render fails, the job names the reason, such as a missing encoder, and stops
+  instead of finishing the whole take and reporting only a failure count.
+- The launcher can import an existing ReShade setup and open its folder.
+
+### Camera paths
+
+- J jumps to the camera path and plays it in one press, lined up with the tick. A demo that was
+  playing used to start again in the middle of the jump.
+- AUTO is on by default, so Space plays a camera path. It starts only inside the path's keys, and it
+  no longer takes the view back right after you stop a path.
+
+### Weather
+
+- Rain, snow and ash move smoothly at a low demo timescale. They used to jump once per tick.
+- Snow follows the scene's light, so it no longer paints white flakes and a grey haze over a dark sky.
+
+## 0.4.1 - 2026-11-03
+
+### Crash fixes
+
+- Resetting the lighting after turning the sun could crash CS2 a moment later. The reset wrote into
+  lights the game had already removed. Loading a demo restores the lighting this way too.
+- CS2 no longer crashes while quitting when the ReShade overlay add-on is installed.
+- CS2 no longer crashes at startup on NVIDIA PCs with Ansel (photo mode) turned on.
+- The scrub keyframe builder uses about half the memory, starts only when the PC has room, and no
+  longer reruns on every marker change for a demo it already failed on. On 16 GB PCs it could push
+  CS2 out of memory.
+- When CS2 crashes during startup, the launcher now names the crash report to send, and that crash
+  also saves its dump file. It used to only say to verify the game files.
+
+### Rendering
+
+- START RENDER stays at the bottom of the job column. Previous renders show as many whole rows as fit,
+  and ◀ ▶ in their heading page through the rest. Before, a few renders pushed the button out of sight.
+
+### Timeline
+
+- Typing a value in the TIMELINE dock works: the first key replaces the number, Enter keeps it, Esc
+  cancels. Typed keys no longer reached it.
+- Weather type shows its name and changes from a menu of names. It could not be changed before.
+- A typed field of view stays what you typed, instead of snapping to the edge of the graph.
+- The dock's menus stay above its bottom edge in a small window. A long one, such as Sky, lists the
+  rest under More.
+
 ## 0.4.0 - 2026-10-25
 
 ### Play a demo on another map

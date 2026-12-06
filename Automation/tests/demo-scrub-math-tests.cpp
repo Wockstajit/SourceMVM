@@ -351,6 +351,20 @@ void TestCacheServesTheRecordedTake() {
 	CHECK(!ScrubServeFromCache(in));             // Cache off: today's behaviour
 }
 
+void TestStuckDragAutoReleases() {
+	// While the primary mouse button is still held, never auto-release.
+	CHECK(!ShouldAutoReleaseDrag(true, true, 0));
+	CHECK(!ShouldAutoReleaseDrag(true, true, 100));
+	CHECK(!ShouldAutoReleaseDrag(false, true, 100));
+	// After observing the button down, releasing it auto-releases once the debounce passes.
+	CHECK(!ShouldAutoReleaseDrag(true, false, kDragMouseUpReleaseFrames - 1));
+	CHECK(ShouldAutoReleaseDrag(true, false, kDragMouseUpReleaseFrames));
+	// A missed SliderReleased from a fast click where LMB was already up still auto-releases
+	// after the longer idle window instead of holding the demo paused forever.
+	CHECK(!ShouldAutoReleaseDrag(false, false, kDragNeverPressedReleaseFrames - 1));
+	CHECK(ShouldAutoReleaseDrag(false, false, kDragNeverPressedReleaseFrames));
+}
+
 int main() {
 	TestSeekJudgedEveryFrame();
 	TestSeekReplayBelowItsStart();
@@ -369,6 +383,7 @@ int main() {
 	TestBackStepNeverRunsPastAFrame();
 	TestSeeksThatLandAPacketLate();
 	TestCacheServesTheRecordedTake();
+	TestStuckDragAutoReleases();
 	if (g_failed) { std::cerr << g_failed << " check(s) failed\n"; return 1; }
 	std::cout << "demo scrub math tests passed\n";
 	return 0;

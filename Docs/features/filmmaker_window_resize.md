@@ -347,12 +347,8 @@ workspace's "Game res" picks the new size up like any other resolution change.
 
 - **Not persisted.** `resizable`, `overlay`, `commit` and `probe` reset to their defaults each
   launch. `FilmmakerSettingsStore` is where they would go.
-- **Config has exact size controls.** The Camera tab's Window Size card mirrors the live client
-  width/height, accepts typed values down to 640x360, and applies them through the same
-  `mirv_filmmaker window size` path documented above.
-- **Config has a draft aspect lock.** Enabling Lock Aspect captures the current Width:Height ratio.
-  Committing either field derives the other on the nearest even pixel grid before Apply. This
-  lock applies only to typed Config edits. Free edge-dragging is not locked. Shift-drag still snaps to the nearest
-  named ratio, and a future edge-drag latch could build on `SDL_SetWindowAspectRatio`.
+- **Exact size controls live in Render, not Config.** Typed resolution presets are exposed in the
+  Render workspace's Picture card (see [filmmaker_render_workspace.md](filmmaker_render_workspace.md));
+  `mirv_filmmaker window size` remains available on the console.
 - **The overlay is a topmost layered window.** It should sit correctly over a windowed game. It
   will not appear over exclusive fullscreen, which is fine because resizing is windowed-only.

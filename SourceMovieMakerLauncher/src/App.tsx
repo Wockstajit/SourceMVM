@@ -291,6 +291,42 @@ export default function App() {
     return () => window.clearTimeout(fallback);
   }, []);
 
+  // Space, Escape or a click skips the intro.
+  useEffect(() => {
+    const skip = (event: KeyboardEvent) => {
+      if (event.key === ' ' || event.key === 'Escape') finishIntro();
+    };
+    window.addEventListener('keydown', skip);
+    return () => window.removeEventListener('keydown', skip);
+  }, []);
+
+  // The launcher stays open while CS2 runs, often behind it. Its looping video and the title
+  // sweep (blur + letter-spacing, a relayout every frame) then cost GPU and CPU the game needs,
+  // so they pause while CS2 is running, the Advanced drawer covers them, or the window is not in
+  // front.
+  const [windowActive, setWindowActive] = useState(
+    () => document.hasFocus() && document.visibilityState === 'visible');
+  useEffect(() => {
+    const update = () => setWindowActive(document.hasFocus() && document.visibilityState === 'visible');
+    // Input means the window is in use even if no focus event arrived for it.
+    const events = ['focus', 'blur', 'pointerdown', 'keydown'];
+    for (const name of events) window.addEventListener(name, update);
+    document.addEventListener('visibilitychange', update);
+    return () => {
+      for (const name of events) window.removeEventListener(name, update);
+      document.removeEventListener('visibilitychange', update);
+    };
+  }, []);
+  const quiet = started || advanced || !windowActive;
+  const linemapRef = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const video = linemapRef.current;
+    if (!video) return;
+    if (quiet) video.pause();
+    else void video.play().catch(() => {});
+    // `ready`: the video only mounts once initialization finishes, possibly while already quiet.
+  }, [quiet, ready]);
+
   useEffect(() => {
     let active = true;
     window.sourceMvm.validateCs2(settings.cs2Exe).then((valid) => {
@@ -447,6 +483,16 @@ export default function App() {
     setDlssNote(result.moved.length
       ? `Moved ${result.moved.length} file(s) out of Steam's CS2 folder to ${result.backup}`
       : "Steam's CS2 folder is already clean.");
+  };
+  const importReShade = async () => {
+    try {
+      const result = await window.sourceMvm.importReShade();
+      if (!result) return;
+      setDlss(result.status);
+      setDlssNote(`Imported ${result.presets.length} preset(s)${result.preset ? `, using ${result.preset}` : ''}. It is in your renders from the next launch.`);
+    } catch (error) {
+      setDlssNote(error instanceof Error ? error.message : 'ReShade import failed.');
+    }
   };
   const steamLeftovers = dlss?.steamLeftovers ?? [];
 
@@ -714,13 +760,14 @@ export default function App() {
     ?? (busy ? { label: 'STARTING CS2', percent: -1 } : null);
 
   return (
-    <main className={`launcher ${introDone ? 'is-ready' : ''}`}>
+    <main className={`launcher ${introDone ? 'is-ready' : ''} ${quiet ? 'is-quiet' : ''}`}>
       <section
         className={`intro ${introPhase === 'fading' ? 'is-fading' : ''} ${introDone ? 'is-hidden' : ''}`}
         aria-hidden={introDone}
+        onClick={finishIntro}
       >
         <audio className="media-preload" ref={letsRollAudioRef} src={LETS_ROLL_SOUND} preload="auto" aria-hidden="true" />
-        <video
+        {!introDone && <video
           className="intro-video"
           src={introVideoUrl || './source-mvm-intro.mp4'}
           autoPlay
@@ -734,7 +781,7 @@ export default function App() {
           }}
           onEnded={finishIntro}
           onError={finishIntro}
-        />
+        />}
       </section>
 
       <header className="window-chrome mainmenu-top-navbar">
@@ -867,6 +914,7 @@ export default function App() {
           >
             <span className="play-menu__playbtn__bg" aria-hidden="true">
               <video
+                ref={linemapRef}
                 className="play-linemap-video"
                 src="./panorama/videos/linemap.webm"
                 autoPlay
@@ -1238,6 +1286,26 @@ export default function App() {
                 </button>
               )}
             </div>
+            {dlss?.installed && dlss.reshade && (
+              <div className="dlss-reshade">
+                <strong>ReShade</strong>
+                <span>
+                  Home opens it in game, and what you set up there is in your renders. SOURCE:MVM keeps its own ReShade folder, separate from Steam&apos;s CS2 folder, so presets and shaders go here.
+                </span>
+                <code title={dlss.reshade.folder}>{dlss.reshade.folder}</code>
+                <span className="dlss-reshade-state">
+                  {dlss.reshade.effects} EFFECTS · {dlss.reshade.activePreset ? `PRESET ${dlss.reshade.activePreset.toUpperCase()}` : `${dlss.reshade.presets.length} PRESETS`}
+                </span>
+                <div className="dlss-actions">
+                  <button type="button" className="utility-button is-primary" onClick={importReShade} disabled={dlssBusy}>
+                    <span>IMPORT MY RESHADE…</span>
+                  </button>
+                  <button type="button" className="utility-button" onClick={() => window.sourceMvm.openReShadeFolder()} disabled={dlssBusy}>
+                    <span>OPEN FOLDER</span>
+                  </button>
+                </div>
+              </div>
+            )}
             <p className="dlss-note" role="status">
               {dlssNote || 'INSTALL asks for your "dlss 5" folder, and for ReShade with add-on support if that folder has none. Nothing is downloaded.'}
             </p>

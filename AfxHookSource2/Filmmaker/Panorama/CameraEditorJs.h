@@ -28,6 +28,9 @@ namespace Filmmaker {
 
 inline const char* kCameraEditorJs = R"EDJS(
 (function () {
+)EDJS"
+#include "LocalizationJs.h"
+R"EDJS(
   try {
     var existing = $('#CamEditorRoot'); if (existing) existing.DeleteAsync(0);
     var existingDbg = $('#CamEditorDebugRoot'); if (existingDbg) existingDbg.DeleteAsync(0);
@@ -161,7 +164,10 @@ R"EDJS(
     confirmOverlay.visible = false; confirmOverlay.hittest = true;
     confirmOverlay.style.width = '100%'; confirmOverlay.style.height = '100%'; confirmOverlay.style.zIndex = '220';
     confirmOverlay.style.backgroundColor = 'rgba(0,0,0,0.72)';
-    confirmOverlay.SetPanelEvent('onactivate', function () { hideClearConfirm(); });
+    confirmOverlay.SetPanelEvent('onactivate', function () {}); // Only Cancel or the named action closes it.
+    // Full screen while it is up: no press under it reaches a MODULAR window (ModuleWindowJs.h).
+    if (!$.MvmWinCovers) $.MvmWinCovers = {};
+    $.MvmWinCovers.clearConfirm = function () { return confirmOverlay.IsValid() && confirmOverlay.visible; };
     var confirmBox = mk('Panel', confirmOverlay); confirmBox.hittest = true;
     confirmBox.style.width = '520px'; confirmBox.style.height = '230px';
     confirmBox.style.horizontalAlign = 'center'; confirmBox.style.verticalAlign = 'center';
@@ -172,31 +178,42 @@ R"EDJS(
     confirmBox.style.paddingTop = '26px'; confirmBox.style.paddingBottom = '24px';
     confirmBox.style.paddingLeft = '28px'; confirmBox.style.paddingRight = '28px';
     confirmBox.SetPanelEvent('onactivate', function () { /* keep clicks inside from dismissing */ });
-    var confirmTitle = lbl(confirmBox, 'CLEAR ALL CAMERA PATHS?', S.value, 22);
+    var confirmTitle = lbl(confirmBox, T('CLEAR ALL CAMERA PATHS?'), S.value, 22);
     confirmTitle.style.fontWeight = 'bold'; confirmTitle.style.letterSpacing = '2px';
     confirmTitle.style.horizontalAlign = 'center'; confirmTitle.style.marginBottom = '14px';
-    var confirmBody = lbl(confirmBox, 'This deletes every path camera/keyframe for this demo.', S.label, 14);
+    var confirmBody = lbl(confirmBox, T('This deletes every path camera/keyframe for this demo.'), S.label, 14);
     confirmBody.style.horizontalAlign = 'center'; confirmBody.style.marginBottom = '22px';
     var confirmActions = mk('Panel', confirmBox); confirmActions.style.flowChildren = 'right';
     confirmActions.style.horizontalAlign = 'center';
-    function hideClearConfirm() { confirmOverlay.visible = false; }
     var confirmAction = null;
-    function showClearConfirm() {
-      confirmTitle.text = 'CLEAR ALL CAMERA PATHS?';
-      confirmBody.text = 'This deletes every path camera/keyframe for this demo.';
-      // Restated because SCENE KEYS borrows this dialog and rewrites the verb (skConfirm).
-      confirmYes.__lbl.text = 'Yes, clear all';
-      confirmAction = null; confirmOverlay.visible = true;
+    function showEditorConfirm(action) {
+      confirmAction = action;
+      confirmOverlay.visible = true;
+      root.SetAttributeString('confirmopen', '1');
     }
-    var confirmNo = btn(confirmActions, 'No', function () { hideClearConfirm(); }, S.value);
+    function hideEditorConfirm() {
+      confirmOverlay.visible = false;
+      confirmAction = null;
+      root.SetAttributeString('confirmopen', '0');
+    }
+    function showClearConfirm() {
+      confirmTitle.text = T('CLEAR ALL CAMERA PATHS?');
+      confirmBody.text = T('This deletes every path camera/keyframe for this demo.');
+      // Restated because SCENE KEYS borrows this dialog and rewrites the verb (skConfirm).
+      confirmYes.__lbl.text = T('Yes, clear all');
+      showEditorConfirm(function () { cmd('mirv_filmmaker camtl clear'); });
+    }
+    var confirmNo = btn(confirmActions, T('Cancel'), hideEditorConfirm, S.value);
     confirmNo.style.width = '132px'; confirmNo.__lbl.style.textAlign = 'center'; confirmNo.__lbl.style.width = '100%';
-    var confirmYes = btnDanger(confirmActions, 'Yes, clear all', function () {
-      hideClearConfirm();
-      if (confirmAction) { var action = confirmAction; confirmAction = null; action(); }
-      else cmd('mirv_filmmaker camtl clear');
+    confirmNo.__lbl.style.whiteSpace = 'nowrap'; confirmNo.__lbl.style.textOverflow = 'shrink';
+    var confirmYes = btnDanger(confirmActions, T('Yes, clear all'), function () {
+      var action = confirmAction;
+      hideEditorConfirm();
+      if (action) action();
     });
     confirmYes.style.width = '172px'; confirmYes.style.marginRight = '0px';
     confirmYes.__lbl.style.textAlign = 'center'; confirmYes.__lbl.style.width = '100%';
+    confirmYes.__lbl.style.whiteSpace = 'nowrap'; confirmYes.__lbl.style.textOverflow = 'shrink';
 
     // Preview catcher FRAME: four panels ringing the preview rect (top/bottom/left/right).
     // Empty-space clicks land on the frame and are swallowed -- they must NOT switch spectator
@@ -208,7 +225,7 @@ R"EDJS(
     // decor the CONFIG panel uses; only the accent and the wordmark differ. The editor's tag
     // dot pulses like a recording light; the shell owns that too.
     var shell = mvmWorkspaceShell(root, {
-      accent: S.accent, title: 'CAMERA / EDITOR', code: 'SOURCE // MVM FILMMAKER',
+      accent: S.accent, title: T('CAMERA / EDITOR'), code: 'SOURCE // MVM FILMMAKER',
       onCatcher: function () { closeAllDrops(); }
     });
     shell.pulse(true);
@@ -256,6 +273,7 @@ R"EDJS(
 #include "TimelineDockRibbonJs.h"
 #include "InspectorResizeJs.h"
 #include "EditorSettingsPopupJs.h"
+#include "ModuleWindowJs.h"
 R"EDJS(
     // ---- EDITOR SETTINGS fly-out (shared with the Config panel) --------------------------
     // The card itself lives in EditorSettingsPopupJs.h so the Camera Editor and Config show the
@@ -268,6 +286,7 @@ R"EDJS(
     var settingsPopup = mvmEditorSettingsPopup(ctx, {
       id: 'CamEditorSettingsRoot',
       publish: root,
+      modular: function () { return !!(st && st.modular); },
       marginBottom: BOTTOM_H + 16,
       accent: S.freeze,          // Editor Settings owns the theme BLUE, not the editor's gold
       debugTag: 'camsettings',
@@ -290,9 +309,18 @@ R"EDJS(
     // CONFIG's geometry: the row spans the column and CUSTOMIZE PLAYER fills what RENDER leaves.
     // The CUSTOMIZE button used to be built 2000 lines away in CameraEditorCustomizeJs.h at a
     // hard 208px; openCustomize() is a hoisted declaration there, so it is reachable from here.
-    var dockActions = mvmActionRow(root, interactive, [
-      { text: 'RENDER', width: 150, onClick: function () { openRender(); } },
-      { text: '\u2726  CUSTOMIZE PLAYER', width: 'fill-parent-flow(1.0)',
+    // THE COLUMN'S HOST (ModuleWindowJs.h), shared with CONFIG. The column -- ground, inspector,
+    // fades, scrollbar, drag edge and RENDER / CUSTOMIZE PLAYER -- is built in `colHost`: the
+    // whole screen in the WORKSPACE layout, a movable window's body in the MODULAR one. The
+    // Camera Editor opens on the right in MODULAR layout and CONFIG on the left.
+    var edWin = mvmModuleWindow(root, {
+      key: 'editor', title: T('CAMERA EDITOR'), accent: S.accent, side: 'right', z: 53,
+      onClose: function () { cmd('mirv_filmmaker editor off'); }
+    });
+    var colHost = edWin.host;
+    var dockActions = mvmActionRow(colHost, interactive, [
+      { text: T('RENDER'), width: 150, onClick: function () { openRender(); } },
+      { text: T('\u2726  CUSTOMIZE PLAYER'), width: 'fill-parent-flow(1.0)',
         onClick: function () { openCustomize(); }, press: true }
     ]);
     var actionRow = dockActions.root;
@@ -306,9 +334,9 @@ R"EDJS(
     // The column's ground: the Render workspace's background (WorkspaceShellJs.h mvmColumnGround),
     // tinted gold. Root-level, full height, built BEFORE the inspector so it paints under it; the
     // inspector and the footer band behind RENDER / CUSTOMIZE PLAYER are transparent over it.
-    var columnGround = mvmColumnGround(root, S.accent, INSPECTOR_W);
+    var columnGround = mvmColumnGround(colHost, S.accent, INSPECTOR_W);
     // Right inspector column.
-    var inspector = mk('Panel', root); inspector.hittest = false;
+    var inspector = mk('Panel', colHost); inspector.hittest = false;
     inspector.style.horizontalAlign = 'right'; inspector.style.verticalAlign = 'top';
     inspector.style.width = INSPECTOR_W + 'px'; inspector.style.height = '100%';
     inspector.style.backgroundColor = S.clear; inspector.style.borderLeft = '1px solid ' + S.clear;
@@ -351,7 +379,7 @@ R"EDJS(
 
     // Scrollbar thumb -- the only affordance that the column HAS more content, now that the native
     // (undrivable) one is gone. Parented to `root`, not the inspector, so it never scrolls itself.
-    var scrollThumb = mk('Panel', root); scrollThumb.hittest = false; scrollThumb.visible = false;
+    var scrollThumb = mk('Panel', colHost); scrollThumb.hittest = false; scrollThumb.visible = false;
     scrollThumb.style.horizontalAlign = 'right'; scrollThumb.style.verticalAlign = 'top';
     scrollThumb.style.marginRight = '3px'; scrollThumb.style.width = '4px';
     scrollThumb.style.borderRadius = '2px';
@@ -360,7 +388,7 @@ R"EDJS(
 
     // Opaque band behind the floating action row, so scrolled content genuinely ends above the
     // buttons instead of showing through the gaps between them.
-    var footerBg = mk('Panel', root); footerBg.hittest = false; footerBg.visible = false;
+    var footerBg = mk('Panel', colHost); footerBg.hittest = false; footerBg.visible = false;
     footerBg.style.horizontalAlign = 'right'; footerBg.style.verticalAlign = 'bottom';
     footerBg.style.width = INSPECTOR_W + 'px'; footerBg.style.height = ACTION_CLEAR + 'px';
     // Transparent over the column ground: the inspector already ends above the buttons, so this
@@ -377,14 +405,14 @@ R"EDJS(
     // a clipping bug rather than as content continuing above.
     // Parented to root, like the bottom fade, so it does not scroll with what it is fading.
     var TOP_FADE_H = 20;
-    var topFade = mk('Panel', root); topFade.hittest = false; topFade.visible = false;
+    var topFade = mk('Panel', colHost); topFade.hittest = false; topFade.visible = false;
     topFade.style.horizontalAlign = 'right'; topFade.style.verticalAlign = 'top';
     topFade.style.width = INSPECTOR_W + 'px'; topFade.style.height = TOP_FADE_H + 'px';
     topFade.style.zIndex = '110';
     topFade.style.backgroundColor =
       'gradient( linear, 0% 0%, 0% 100%, from( #0f1114ff ), to( #0f111400 ) )';
 
-    var bottomFade = mk('Panel', root); bottomFade.hittest = false; bottomFade.visible = false;
+    var bottomFade = mk('Panel', colHost); bottomFade.hittest = false; bottomFade.visible = false;
     bottomFade.style.horizontalAlign = 'right'; bottomFade.style.verticalAlign = 'bottom';
     bottomFade.style.marginBottom = ACTION_CLEAR + 'px';
     bottomFade.style.width = INSPECTOR_W + 'px'; bottomFade.style.height = FADE_H + 'px';
@@ -397,7 +425,7 @@ R"EDJS(
     // bar and the scaled preview every frame, so the grip only has to move the value.
     var edGripBusy = false;
     var edGrip = mvmInspectorGrip({
-      root: root,
+      root: colHost,
       colour: S.accent,
       screenW: function () {
         var sx = ctx.actualuiscale_x || root.actualuiscale_x || 1;
@@ -419,12 +447,10 @@ R"EDJS(
       var vsy = inspector.actualuiscale_y || 1;
       return ((scrollView && scrollView.actuallayoutheight) || 0) / vsy;
     }
+    // Where the scroll region begins, in the column host's own px: the thumb and the top fade are
+    // host children, and the host is a scaled window body in the MODULAR layout (ModuleWindowJs.h).
     function edScrollTop() {
-      try {
-        var vsy = root.actualuiscale_y || 1;
-        var p = scrollView.GetPositionWithinWindow();
-        return p && isFinite(p.y) ? p.y / vsy : 0;
-      } catch (e) { return 0; }
+      try { return edWin.hostTop(scrollView); } catch (e) { return 0; }
     }
     function edContentH() {
       var vsy = inspector.actualuiscale_y || 1;
@@ -534,9 +560,9 @@ R"EDJS(
     var head = mk('Panel', inspector); head.hittest = false; head.id = 'EdHead';
     head.style.flowChildren = 'right'; head.style.width = '100%';
     head.style.zIndex = '80';
-    var hTitle = lbl(head, 'CAMERA EDITOR', S.value, 18); hTitle.style.fontWeight = 'bold';
+    var hTitle = lbl(head, T('CAMERA EDITOR'), S.value, 18); hTitle.style.fontWeight = 'bold';
     hTitle.style.letterSpacing = '2.5px'; hTitle.style.width = 'fill-parent-flow(1.0)';
-    hTitle.style.verticalAlign = 'center'; hTitle.style.whiteSpace = 'nowrap';
+    hTitle.style.verticalAlign = 'center'; hTitle.style.whiteSpace = 'nowrap'; hTitle.style.textOverflow = 'shrink';
     // Same chip as the CONFIG panel's, from the same definition -- see WorkspaceChromeJs.h.
     function edChip(text, onClick) {
       return mvmChromeChip(head, function (parent, t, f) { return btn(parent, t, f, S.label); },
@@ -546,12 +572,13 @@ R"EDJS(
     // GAME, everything else is UI.
     // Exit fully closes the editor and restores the native CS2 demo bar. The bottom-panel switch
     // (Camera Timeline / Graph) lives in the persistent bottom tab bar, not here.
-    var exitBtn = edChip('ESC EXIT', function () { cmd('mirv_filmmaker editor close'); });
+    var exitBtn = edChip(T('ESC EXIT'), function () { cmd('mirv_filmmaker editor close'); });
     exitBtn.id = 'EdExit';
     // (`mirv_filmmaker editor hud hidden|game|full` drives the Game-UI visibility cycle.)
 
     var inspectorMode = 'path';
     var renderWsSeen = false;    // drives the workspace-arrival entrance
+    var edRootZ = '53';          // raised to 54 while this is the front window (MODULAR layout)
     var inspectorTabSeen = '';   // last mode an entrance was played for (see the swap guard)
     var editorUiHydrated = false;
     // Inspector tab strip: TEXT TABS ON A RULE, uppercase and letterspaced, the active one
@@ -581,15 +608,15 @@ R"EDJS(
       b.__lbl.style.letterSpacing = UI.tabTop.ls + 'px';
       return b;
     }
-    var pathTab = edWorkspaceTab('PATH CAMERA', function () {
+    var pathTab = edWorkspaceTab(T('PATH CAMERA'), function () {
       inspectorMode = 'path';
       cmd('mirv_filmmaker settings ui editor.inspector path');
     });
-    var followTab = edWorkspaceTab('FOLLOW CAMERA', function () {
+    var followTab = edWorkspaceTab(T('FOLLOW CAMERA'), function () {
       inspectorMode = 'follow';
       cmd('mirv_filmmaker settings ui editor.inspector follow');
     });
-    var sceneTab = edWorkspaceTab('SCENE KEYS', function () {
+    var sceneTab = edWorkspaceTab(T('SCENE KEYS'), function () {
       inspectorMode = 'scene';
       cmd('mirv_filmmaker settings ui editor.inspector scene');
     }, true);
@@ -671,7 +698,7 @@ R"EDJS(
 
     // ---- the key strip (PATH tab) -----------------------------------------------------------
     // The shortcuts, pinned under the body above RENDER (2026-10 sidebar cleanup), in the order
-    // the work happens: K place, J arm the path, then the rest. Checked against MovieMode.cpp:
+    // the work happens: K place, J play the path, then the rest. Checked against MovieMode.cpp:
     // arrows skip kSkipSeconds (5), Shift+wheel is speed, Ctrl+wheel is FOV, X / Z roll.
     // Sized to be read at a glance from the game: 13px, key caps with real padding, the words in
     // the label tier. (The first cut was 11px and muted, and could barely be seen over the map.)
@@ -679,8 +706,8 @@ R"EDJS(
     edKeyStrip.style.flowChildren = 'right-wrap'; edKeyStrip.style.width = '100%';
     edKeyStrip.style.marginTop = '8px'; edKeyStrip.style.paddingTop = '10px'; edKeyStrip.style.paddingBottom = '2px';
     edKeyStrip.style.borderTop = '1px solid #ffffff14';
-    [['K', 'place'], ['J', 'arm path'], ['L', 'delete'], ['F', 'edit'], ['Space', 'play'], ['← →', '±5 s'],
-     ['Shift+Scroll', 'move speed'], ['Ctrl+Scroll', 'FOV'], ['X / Z', 'roll right / left']].forEach(function (d) {
+    [[K('marker.place', 'K'), T('place')], [K('path.play', 'J'), T('play path')], [K('marker.delete', 'L'), T('delete')], [K('marker.edit', 'F'), T('edit')], [K('demo.pause', 'SPACE'), T('play demo')], [K('demo.back', '←') + ' ' + K('demo.forward', '→'), '±5 s'],
+     ['Shift+Scroll', T('move speed')], ['Ctrl+Scroll', T('FOV')], [K('roll.right', 'X') + ' / ' + K('roll.left', 'Z'), T('roll right / left')]].forEach(function (d) {
       var item = mk('Panel', edKeyStrip); item.hittest = false;
       item.style.flowChildren = 'right'; item.style.marginRight = '16px'; item.style.marginBottom = '7px';
       var k = mk('Panel', item); k.hittest = false;
@@ -708,6 +735,7 @@ R"EDJS(
 
     var st = null;
     var api = {};
+    api.dollyResult = pathDollyResult;
     api.setInspectorMode = function (mode) {
       inspectorMode = (mode === 'follow') ? 'follow' : ((mode === 'scene') ? 'scene' : 'path');
     };
@@ -1080,11 +1108,13 @@ R"EDJS(
         // The customize modal and its confirm are their OWN roots (CameraEditorCustomizeJs.h), so
         // hiding the editor root no longer hides them -- they would bake straight into the capture.
         closeCustomize();
+        if (confirmOverlay.visible) hideEditorConfirm();
         return;
       }
 
       root.visible = !!(st.enabled || st.debug);
       if (!st.enabled) {
+        edWin.hide(); edWin.publish(root);
         // Customize Player opened from CONFIG (CameraEditorHud::RunCustomizeOverConfig): the editor's
         // workspace stays closed and hidden, and only the modal runs, over CONFIG.
         var custOverConfig = st.customizeHost === 'config' && !!st.cursor;
@@ -1095,7 +1125,7 @@ R"EDJS(
 	customizeBtn.visible = false;
 	renderBtnEl.visible = false;
 	actionRow.visible = false;
-        confirmOverlay.visible = false;
+        if (confirmOverlay.visible) hideEditorConfirm();
         catcherTop.hittest = catcherBottom.hittest = catcherLeft.hittest = catcherRight.hittest = false;
         tag.visible = false;
         backdrop.visible = false;
@@ -1136,7 +1166,15 @@ R"EDJS(
       custScrollMaintain();  // size + clamp the modal's manual-scroll viewports (right column + open dropdown)
       // The column's drag edge, before every other pointer consumer: while the edge owns the
       // pointer neither a preview pan nor an inspector slider may also claim it.
-      try { edGripBusy = edGrip.pump(st); } catch (e) { edGripBusy = false; }
+      // The window's title bar and bottom edge first (MODULAR layout): a press that moves or
+      // resizes the window must not also start a column resize, a preview pan or a value drag.
+      var edWinBusy = false;
+      try { edWinBusy = edWin.pump(st); } catch (e) { edWinBusy = false; }
+      // The column's width edge belongs to the docked layout; a window's one resize is its corner
+      // scale, which never reflows the column. (The Render workspace is always docked.)
+      var edWindowed = !!st.modular && !(st.render && st.render.open);
+      if (edWinBusy || edWindowed) edGripBusy = false;
+      else { try { edGripBusy = edGrip.pump(st); } catch (e) { edGripBusy = false; } }
       previewUpdateDrag();   // click-and-drag preview panning (reads the live OS-cursor pipe in st.mx/my/lmb)
       cursorSliderPump();    // inspector slider drags: relative, damped, survive leaving the panel
       publishCustomizeOpenState(); // safety net: covers visibility flips that skip open/closeCustomize
@@ -1161,7 +1199,7 @@ R"EDJS(
 	// hiding the inspector left it behind: in the Render workspace -- which has its own JOB and
 	// SETTINGS columns and no draggable inspector -- the editor's amber rule went on painting
 	// down the middle of the screen, over the preview, and could still be grabbed and dragged.
-	edGrip.panel.visible = !renderWorkspaceOpen;
+	edGrip.panel.visible = !renderWorkspaceOpen && !st.modular;
 	// Entering the Render workspace swaps the whole right-hand column and adds a left one; both
 	// slide in together so the change reads as ONE workspace arriving rather than two unrelated
 	// slabs appearing. Fired AFTER the visibility writes above on purpose -- an entrance written
@@ -1172,7 +1210,7 @@ R"EDJS(
 		else moSlideIn(inspector, 12);
 	}
 	if (st.render) {
-		renderBtnLbl.text = st.render.jobActive ? 'RENDER PROGRESS' : 'RENDER';
+		renderBtnLbl.text = st.render.jobActive ? T('RENDER PROGRESS') : T('RENDER');
 		btnSel(renderBtnEl, st.render.jobActive);
 	}
       var ff = st.follow || {};
@@ -1224,7 +1262,7 @@ R"EDJS(
 R"EDJS(
       // The LIVE / PREVIEW badge belongs to the workspace chrome, not to the follow card.
       var liveBadge = !!((st.follow && st.follow.enabled) || st.pathLive || (st.graphExp && st.graphDrive));
-      tagLbl.text = liveBadge ? 'LIVE' : 'PREVIEW';
+      tagLbl.text = liveBadge ? T('LIVE') : T('PREVIEW');
       // The FOLLOW tab fills itself: syncFollowInspector lives in
       // CameraEditorFollowInspectorJs.h, beside the controls it writes.
       syncFollowInspector();
@@ -1240,6 +1278,14 @@ R"EDJS(
       if (rawW < 16) { rawW = ctx.actuallayoutwidth || 0; rawH = ctx.actuallayoutheight || 0; }
       var rw = rawW / rsx, rh = rawH / rsy;
       var inspectorW = responsiveInspectorW(rw);
+      // MODULAR layout (ModuleWindowJs.h): the game stays full screen and the column floats in its
+      // window. The Render workspace keeps the docked layout: it is a full-screen job with its own
+      // preview of the final frame.
+      var modularNow = !!st.modular && !renderWorkspaceOpen;
+      var edHost = edWin.layout(st, { modular: modularNow, rw: rw, rh: rh, w: inspectorW,
+                                      bottomClear: mvmWinDockClear(st.bottomMode, st.dockH) });
+      var edWantZ = edWin.zIndex();
+      if (edWantZ !== edRootZ) { edRootZ = edWantZ; root.style.zIndex = edWantZ; }
       if (inspectorW !== edLayoutW) { edLayoutW = inspectorW; edRelayout(); }
       edGrip.place(inspectorW);
       inspector.style.width = inspectorW + 'px';
@@ -1263,7 +1309,7 @@ R"EDJS(
       // toggle sitting behind an opaque gold button, which reads as the panel being cut off.
       // Ending the viewport above the action row is the only thing that actually moves content up.
       if (finitePositive(rh)) {
-        var inspH = Math.max(160, Math.floor(rh - (actionRow.visible ? ACTION_CLEAR : 0)));
+        var inspH = Math.max(160, Math.floor(edHost.h - (actionRow.visible ? ACTION_CLEAR : 0)));
         if (inspH !== lastInspectorH) { lastInspectorH = inspH; inspector.style.height = inspH + 'px'; }
       }
       footerBg.visible = actionRow.visible && !renderWorkspaceOpen;
@@ -1275,7 +1321,13 @@ R"EDJS(
       topFade.style.marginTop = edScrollTop() + 'px';
       edApplyScroll();   // re-clamps + re-places the thumb as the column's content changes height
       edRailApplyScroll();   // same for the rail: fewer cameras means less travel
-      if (!finitePositive(rw) || !finitePositive(rh)) {
+      if (modularNow) {
+        // No preview, no letterbox, no dock ribbon: the header bar switches the dock instead.
+        hidePreviewLayout();
+        tabBar.visible = false;
+        backdrop.visible = false;
+        root.SetAttributeString('renderhit', 'off');
+      } else if (!finitePositive(rw) || !finitePositive(rh)) {
         hidePreviewLayout();
       } else {
       // editorTop = y-from-bottom of the TOP edge of whatever editor is docked below the tab bar.
@@ -1286,7 +1338,8 @@ R"EDJS(
 R"EDJS(
       // One shared measurement with CONFIG (mvmDockMeasure, TimelineDockRibbonJs.h): the
       // docked editor's real height, the band above it, and where the ribbon sits.
-      var dm = mvmDockMeasure(ctx, rh, rsy, bm, { floor: BOTTOM_LIFT });
+      var dm = mvmDockMeasure(ctx, rh, rsy, bm, { floor: BOTTOM_LIFT, dockH: st.dockH });
+      TIMELINE_DOCK_H = dm.editorTop;   // the debug overlay's dock rect follows the operator's height
       var editorTop = dm.editorTop, bottomH = dm.bottomH, dockTopY = dm.dockTopY, tabY = dm.tabY;
       tabBar.style.position = '0px 0px 0px';
       tabBar.style.marginTop = Math.floor(tabY) + 'px';
@@ -1414,7 +1467,7 @@ R"EDJS(
         shell.layout({ rw: rw, rh: rh, areaX0: areaX0, areaW: areaW, areaH: areaH,
                        ox: ox, oy: oy, pw: pw, ph: ph, cursorOn: cur, catcherBottom: cbBottom,
                        accent: workspaceAccent,
-                       title: renderWorkspaceOpen ? 'RENDER / OUTPUT' : 'CAMERA / EDITOR',
+                       title: renderWorkspaceOpen ? T('RENDER / OUTPUT') : T('CAMERA / EDITOR'),
                        code: renderWorkspaceOpen ? 'SOURCE // FINAL FRAME' : 'SOURCE // MVM FILMMAKER',
                        // Render's accent is near-white and the preview sits flush against two
                        // opaque columns, so a full-strength frame reads as a seam there.
@@ -1436,6 +1489,8 @@ R"EDJS(
         hidePreviewLayout();
       }
       }
+
+      edWin.publish(root);
 
       // The PATH tab fills itself: syncPathInspector lives in CameraEditorPathInspectorJs.h,
       // beside the controls it writes, so render() has nothing to say about what that tab holds.
@@ -1464,6 +1519,9 @@ R"EDJS(
       // A notch over a value tile was proposed to edit that tile (2% of its range, 0.4% with Shift)
       // rather than scroll -- the original design, superseded by Docs/panorama/panorama_ui_guide.md's
       // scroll-only wheel contract shared with the Config panel.
+      // In the MODULAR layout the column is one window among others over a live game: it scrolls
+      // only while the pointer is over it.
+      if (edWin.modular() && !(st && edWin.over(st.mx, st.my))) return;
       edScrollY -= n * 90;
       edApplyScroll();
     };

@@ -16,6 +16,8 @@
 
 #include <Windows.h>
 
+unsigned long long RenderCompletedPresents(); // RenderSystemDX11Hooks.cpp
+
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -56,8 +58,8 @@ constexpr const char* kLightDirectionBuildPattern =
 // keeping the mutation at the smaller helper means the parent can be observed without
 // touching its large stack frame or persistent scene-light object.
 constexpr const char* kShadowBuildParentPattern =
-	"48 89 54 24 10 55 53 41 54 41 56 48 8d ac 24 ?? ?? ?? ?? "
-	"48 81 ec ?? ?? ?? ?? 48 8b da 4c 8b e1";
+	"48 89 54 24 10 55 41 54 41 56 48 8d ac 24 ?? ?? ?? ?? "
+	"48 81 ec ?? ?? ?? ?? 48 8b 05 ?? ?? ?? ?? 4d 8b f0 4c 8b e1";
 
 // Offsets into the scene light object (arg2). Read straight out of the disassembly.
 constexpr std::ptrdiff_t kOffColorR = 0xE4;
@@ -153,9 +155,30 @@ std::atomic<unsigned long long> g_persistentRotationWrites{ 0 };
 
 // Fallback for maps/builds that do not enter the engine's optional shadow-builder path. The
 // scene-submit hook is guaranteed to receive the persistent light object; retain one authored
-// direction per live pointer so repeated submits do not compound the requested yaw/pitch.
+// direction per pointer so repeated submits do not compound the requested yaw/pitch.
+//
+// A remembered pointer is only ever written while the engine is submitting it, because only then is
+// it provably a live light. Lights the engine drops (dynamic lights, entities rebuilt by a seek) stay
+// in the table but are never written again. Restoring them all from LightFx_Reset wrote into freed
+// memory; float 1.0 at +4 of a reused interpolation slot matches four 0.2.0-0.4.0 crash reports.
+struct TrackedLightDirection {
+	SunRotationMath::Vec3 base{};
+	SunRotationMath::Vec3 written{};
+	bool hasWritten = false;
+};
+// Entries are never dropped before the next map: a light can sit unsubmitted (culled, dormant) for
+// any length of time, and forgetting its authored direction would make its next submit rotate our
+// already-rotated value a second time. When the table is full, a light it has never seen is left as
+// authored instead.
+constexpr size_t kTrackedLightCap = 16384;
+std::atomic<bool> g_trackedLightsFull{ false };
+std::atomic<unsigned long long> g_rotationRestores{ 0 };
+std::atomic<unsigned long long> g_rotationForeign{ 0 };
 std::mutex g_rotationObjectMutex;
-std::unordered_map<void*, SunRotationMath::Vec3> g_rotationObjectBases;
+std::unordered_map<void*, TrackedLightDirection> g_rotationObjectBases;
+// Mirrors g_rotationObjectBases.size() (written under g_rotationObjectMutex): the submit hook runs
+// once per light per frame and skips the lock outright while nothing is tracked.
+std::atomic<size_t> g_rotationTracked{ 0 };
 
 std::atomic<float> g_yaw{ 0.0f }, g_pitch{ 0.0f };
 std::atomic<float> g_referenceX{ 0.0f }, g_referenceY{ 0.0f }, g_referenceZ{ 0.0f };
@@ -174,8 +197,21 @@ bool AnyColorOverride() {
 }
 bool AnyRotation() { return float(WorldTransient::Number("lightDirection", g_yaw.load(), 0)) != 0.0f || float(WorldTransient::Number("lightDirection", g_pitch.load(), 1)) != 0.0f; }
 bool AnyOverride() { return AnyColorOverride() || AnyRotation(); }
+// The submit hook asks this once per light: six string-keyed WorldTransient lookups each time.
+// The answer only changes when a setting does, so it is worked out once per presented frame.
+bool AnyOverrideThisFrame() {
+	static std::atomic<unsigned long long> s_frame{ ~0ull };
+	static std::atomic<bool> s_value{ false };
+	const unsigned long long frame = RenderCompletedPresents();
+	if (s_frame.load(std::memory_order_acquire) != frame) {
+		s_value.store(AnyOverride(), std::memory_order_relaxed);
+		s_frame.store(frame, std::memory_order_release);
+	}
+	return s_value.load(std::memory_order_relaxed);
+}
 
 bool RotationObjectTracked(void* object) {
+	if (g_rotationTracked.load(std::memory_order_relaxed) == 0) return false;
 	std::lock_guard<std::mutex> lock(g_rotationObjectMutex);
 	return g_rotationObjectBases.find(object) != g_rotationObjectBases.end();
 }
@@ -320,42 +356,69 @@ static bool WriteUnitDirection(void* object, const SunRotationMath::Vec3& value)
 	}
 }
 
+// Runs inside the engine's submit of `object`, so the pointer is a live light here.
 static bool RotateSubmittedDirection(void* object, float yaw, float pitch,
 	SunRotationMath::Vec3* baseOut = nullptr, SunRotationMath::Vec3* rotatedOut = nullptr) {
-	SunRotationMath::Vec3 base{};
-	bool inserted = false;
+	SunRotationMath::Vec3 current{};
+	if (!ReadUnitDirection(object, &current)) return false;
+	SunRotationMath::Vec3 base = current;
 	{
 		std::lock_guard<std::mutex> lock(g_rotationObjectMutex);
 		auto found = g_rotationObjectBases.find(object);
+		// A field holding neither our value nor the remembered authored one belongs to a different
+		// light at a reused address (or the engine rewrote it): its current value is the authored one.
 		if (found != g_rotationObjectBases.end()) {
-			base = found->second;
-		} else {
-			if (!ReadUnitDirection(object, &base)) return false;
-			g_rotationObjectBases.emplace(object, base);
-			inserted = true;
+			if (SunRotationMath::ClassifyTrackedDirection(current, found->second.base, found->second.written,
+				found->second.hasWritten) != SunRotationMath::TrackedDirection::Foreign)
+				base = found->second.base;
+			else
+				g_rotationForeign.fetch_add(1, std::memory_order_relaxed);
+		} else if (g_rotationObjectBases.size() >= kTrackedLightCap) {
+			// Only reached when lights are created faster than the allocator reuses addresses.
+			if (!g_trackedLightsFull.exchange(true, std::memory_order_relaxed))
+				MvmDebugLog_LinefAlways("world.light.rotation",
+					"tracked light table full (%zu): new lights stay unrotated until the next map",
+					g_rotationObjectBases.size());
+			return false;
 		}
 	}
 	const SunRotationMath::Vec3 rotated = SunRotationMath::Rotate(base, yaw, pitch, SunReferenceFor(base));
 	if (baseOut) *baseOut = base;
 	if (rotatedOut) *rotatedOut = rotated;
-	if (WriteUnitDirection(object, rotated)) return true;
-	if (inserted) {
-		std::lock_guard<std::mutex> lock(g_rotationObjectMutex);
+	const bool wrote = WriteUnitDirection(object, rotated);
+	std::lock_guard<std::mutex> lock(g_rotationObjectMutex);
+	if (!wrote) {
 		g_rotationObjectBases.erase(object);
+		g_rotationTracked.store(g_rotationObjectBases.size(), std::memory_order_relaxed);
+		return false;
 	}
-	return false;
+	g_rotationObjectBases[object] = { base, rotated, true };
+	g_rotationTracked.store(g_rotationObjectBases.size(), std::memory_order_relaxed);
+	return true;
 }
 
+// Also runs inside the engine's submit of `object`. Puts the authored direction back only while the
+// field still holds the value we wrote; anything else is no longer ours to touch.
 static bool RestoreSubmittedDirection(void* object) {
-	SunRotationMath::Vec3 base{};
+	TrackedLightDirection entry{};
 	{
 		std::lock_guard<std::mutex> lock(g_rotationObjectMutex);
 		auto found = g_rotationObjectBases.find(object);
 		if (found == g_rotationObjectBases.end()) return false;
-		base = found->second;
+		entry = found->second;
 		g_rotationObjectBases.erase(found);
+		g_rotationTracked.store(g_rotationObjectBases.size(), std::memory_order_relaxed);
 	}
-	return WriteUnitDirection(object, base);
+	SunRotationMath::Vec3 current{};
+	if (!ReadUnitDirection(object, &current)) return false;
+	if (SunRotationMath::ClassifyTrackedDirection(current, entry.base, entry.written, entry.hasWritten)
+		!= SunRotationMath::TrackedDirection::Ours) {
+		g_rotationForeign.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	if (!WriteUnitDirection(object, entry.base)) return false;
+	g_rotationRestores.fetch_add(1, std::memory_order_relaxed);
+	return true;
 }
 
 void* __fastcall new_LightSubmit(void* a1, void* lightObject, void* a3) {
@@ -391,7 +454,7 @@ void* __fastcall new_LightSubmit(void* a1, void* lightObject, void* a3) {
         }
     }
 	const bool rotationTracked = RotationObjectTracked(lightObject);
-	if (!AnyOverride() && !rotationTracked) return g_original(a1, lightObject, a3);
+	if (!AnyOverrideThisFrame() && !rotationTracked) return g_original(a1, lightObject, a3);
 
 	const float amount = float(WorldTransient::Number("lightAmount", g_amount.load(std::memory_order_relaxed), 0));
 	const int tintR = float(WorldTransient::Number("lightColor", g_tintR.load(std::memory_order_relaxed), 0));
@@ -698,7 +761,8 @@ static void ReleaseRotationCvar() {
 }
 void LightFx_OnLevelInit() {
     // Scene objects are level-owned. Never reuse a prior map's pointer snapshot.
-    {std::lock_guard<std::mutex> lock(g_rotationObjectMutex);g_rotationObjectBases.clear();}
+    {std::lock_guard<std::mutex> lock(g_rotationObjectMutex);g_rotationObjectBases.clear();g_rotationTracked.store(0, std::memory_order_relaxed);}
+    g_trackedLightsFull.store(false, std::memory_order_relaxed);
     ReleaseRotationCvar();
     g_referenceValid.store(false, std::memory_order_relaxed); // the new map publishes its own sun
 }
@@ -707,11 +771,15 @@ void LightFx_Reset() {
 	g_tintR.store(255); g_tintG.store(255); g_tintB.store(255);
 	g_amount.store(1.0f); g_uniform.store(true);
     g_yaw.store(0.0f); g_pitch.store(0.0f);
+    // No writes here: each live tracked light gets its authored direction back at its next submit
+    // (RestoreSubmittedDirection). Lights the engine already freed are never touched.
+    size_t tracked = 0;
     {
         std::lock_guard<std::mutex> lock(g_rotationObjectMutex);
-        for(const auto& original:g_rotationObjectBases) WriteUnitDirection(original.first,original.second);
-        g_rotationObjectBases.clear();
+        tracked = g_rotationObjectBases.size();
     }
+    if (tracked)
+        MvmDebugLog_LinefAlways("world.light.rotation", "reset: %zu tracked lights restore on their next submit", tracked);
     ReleaseRotationCvar();
 	g_bakedIndexForceNone.store(false, std::memory_order_relaxed);
 	RestoreBakedIndexOriginals();
@@ -772,11 +840,15 @@ void LightFx_AppendStateJson(std::ostringstream& o) {
 	o << ",\"lightUniform\":" << (g_uniform.load() ? "true" : "false");
 	o << ",\"lightOk\":" << (g_installed ? "true" : "false");
 	o << ",\"lightRotationOk\":" << (g_rotationInstalled ? "true" : "false");
-	o << ",\"lightsSeen\":" << g_lightsSeen.load();
-	o << ",\"lightsRotated\":" << g_lightsRotated.load();
-	o << ",\"lightRotationBuilds\":" << g_rotationBuilds.load();
-	o << ",\"lightShadowBuildParents\":" << g_shadowBuildParents.load();
-	o << ",\"lightPersistentRotationWrites\":" << g_persistentRotationWrites.load();
+	// No running counters here (lights seen, rotations, builds): this is the Config panel's state,
+	// and a value that changes every frame made the panel re-render every frame. `world light`
+	// prints them.
+	{
+		std::lock_guard<std::mutex> lock(g_rotationObjectMutex);
+		o << ",\"lightTrackedRotations\":" << g_rotationObjectBases.size();
+	}
+	o << ",\"lightRotationRestores\":" << g_rotationRestores.load();
+	o << ",\"lightRotationForeign\":" << g_rotationForeign.load();
 	o << ",\"lightBakedIndexLog\":" << (g_bakedIndexLog.load() ? "true" : "false");
 	o << ",\"lightBakedIndexForceNone\":" << (g_bakedIndexForceNone.load() ? "true" : "false");
 	o << ",\"lightBakedIndexWrites\":" << g_bakedIndexWrites.load();
@@ -915,6 +987,11 @@ void LightFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cm
 	}
 
 	int r, g, b; LightFx_GetTint(&r, &g, &b);
+	size_t tracked = 0;
+	{
+		std::lock_guard<std::mutex> lock(g_rotationObjectMutex);
+		tracked = g_rotationObjectBases.size();
+	}
 	advancedfx::Message(
 		"mirv_filmmaker world light - tints every light the scene system submits.\n"
 		"Usage:\n"
@@ -927,12 +1004,15 @@ void LightFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cm
 		"  %s world light pitch <degrees>   - raise/lower the engine light (-90..90)\n"
 		"  %s world light reset\n"
 		"Both modes preserve the source light's HDR ceiling instead of adding glow.\n"
-		"Current: tint %d %d %d, amount %.2f, mode %s | yaw %.1f pitch %.1f | hook %s, %llu light submissions, %llu rotations.\n",
+		"Current: tint %d %d %d, amount %.2f, mode %s | yaw %.1f pitch %.1f | hook %s, %llu light submissions, %llu rotations"
+		" | %zu tracked lights, %llu restored, %llu foreign | rotation builds %llu, shadow build parents %llu,"
+		" persistent rotation writes %llu.\n",
 		cmd, cmd, cmd, cmd, cmd, cmd, cmd, r, g, b, LightFx_Amount(),
 		g_uniform.load() ? "uniform" : "filtered",
 		g_yaw.load(), g_pitch.load(),
 		g_installed ? "installed" : "NOT installed",
-		LightFx_LightsSeen(), g_lightsRotated.load());
+		LightFx_LightsSeen(), g_lightsRotated.load(), tracked, g_rotationRestores.load(), g_rotationForeign.load(),
+		g_rotationBuilds.load(), g_shadowBuildParents.load(), g_persistentRotationWrites.load());
 }
 
 } // namespace Filmmaker

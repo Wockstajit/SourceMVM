@@ -105,6 +105,9 @@ void PlayResolvedDemo(const std::wstring& original, const std::wstring& playable
 bool SwitchPlayingCopy(const std::wstring& original, const std::wstring& file, bool waitForQuiet);
 // A switch is waiting, reloading or landing.
 bool SwitchingPlayingCopy();
+// The copy switch has landed on its tick and is only settling the pause state: the world is there.
+// False while another switch is queued behind it, since that one loads a different world.
+bool PlayingCopyLanded();
 
 // --- Movie director (camera modes + in-game help HUD) ---
 // Input taps, called from the WndProc / input thread. Return true if the event
@@ -114,7 +117,7 @@ bool MovieInput_OnMouseButton(int button, bool down, int x, int y); // 0 = left,
 void MovieInput_ButtonUp(int button); // raw-input release, 0 = left, 1 = right (MovieMode::OnButtonUp)
 // Left press at client (x, y): true = a game-mode click on our UI, now switching to UI mode; the
 // caller passes the press and its release straight to the game window (MovieMode::OnUiClick).
-bool MovieInput_OnUiClick(int x, int y);
+bool MovieInput_OnUiClick(int button, int x, int y);
 bool MovieInput_OnMouseWheel(int delta, bool shiftDown, bool ctrlDown, int x = -1, int y = -1);
 
 // HUD panel show/hide (driven by the mirv_filmmaker hud console command).
@@ -249,6 +252,10 @@ bool GraphEditorExperiment_OwnsView();
 // The TIMELINE dock's CAMERA PATH layer switch: may scrubbing and Space fly the camera path.
 bool GraphEditorExperiment_Drive();
 bool GraphEditorExperiment_WantsCursor();
+// A TIMELINE dock value field is being typed into: WM_CHAR goes to it and the keys stay off the demo.
+bool GraphEditorExperiment_TextCaptureActive();
+void GraphEditorExperiment_PushChar(unsigned charCode); // WM_CHAR code unit, any thread
+void GraphEditorExperiment_PushWheel(int notches);      // the dock's own wheel (no window hosts it), any thread
 
 // --- mvm_test offline live-match FX testing ---
 bool MvmTest_Active();
@@ -257,5 +264,16 @@ bool MvmTest_CanUseMenu();
 // True when non-preview UI should be hidden: always during full path playback,
 // and while the armed preview has its background HUD toggled off with Tab.
 bool CameraPath_PreviewHudHidden();
+
+// --- Standalone 3D Scene Editor ---
+bool SceneEditor_Enabled();
+bool SceneEditor_WantsCursor();
+void SceneEditor_SetCursor(bool cursor);
+void SceneEditor_ToggleCursor();
+void SceneEditor_PushWheel(int notches);
+void SceneEditor_PushChar(unsigned charCode);
+bool SceneEditor_TextCaptureActive();
+bool SceneEditor_BusyEditing();
+bool SceneEditor_FlyCam();
 
 } // namespace Filmmaker

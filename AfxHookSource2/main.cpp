@@ -32,13 +32,16 @@
 #include "Filmmaker/Movie/MovieMode.h" // MovieMode_NativeCameraRoll: X / Z roll on CS2's free cam
 #include "Filmmaker/Movie/ViewFx.h"
 #include "Filmmaker/Movie/CameraShakeStack.h" // handheld / recoil shake layers
-#include "Filmmaker/Movie/CamPathShake.h"     // per-keyframe camera-path shake (frame shaker)
+#include "Filmmaker/Movie/CamPathShake.h"
+#include "Filmmaker/EventFx/EventFx.h"
+#include "Filmmaker/WorldWarp/WorldWarp.h"     // per-keyframe camera-path shake (frame shaker)
 #include "Filmmaker/Movie/ParticleFx.h"       // level-init handle-cache invalidation
 #include "Filmmaker/Movie/RagdollWeaponArmPhysics.h" // physical death-weapon recoil stage bridge
 #include "Filmmaker/Config/EffectsPersistence.h" // level-init: keep or drop EFFECTS state
 #include "Filmmaker/Movie/SmoothView.h"       // Smooth View 2 camera module
 #include "Filmmaker/Movie/ViewFxVm.h"         // true viewmodel angular steering
 #include "Filmmaker/Movie/CameraOwnership.h"    // who claimed the pose + shake-mode precedence
+namespace Filmmaker { namespace Environment { void Tumbleweeds_SetFilmmakerCamera(bool owned); } }
 #include "Filmmaker/Panorama/AimCrosshairHud.h"
 #include "Filmmaker/Movie/CameraRuntimeInternal.h"
 #include "Filmmaker/MouseCapture.h"
@@ -768,6 +771,26 @@ bool CS2_Client_CSetupView_Trampoline_IsPlayingDemo(void *ThisCViewSetup) {
 	if (pathShakeApplied)
 		originOrAnglesOverriden = true;
 
+	// Event FX camera shake. It jogs the frame on its way out, like the path shake above, and its
+	// offset is remembered so a free camera reading back the last view (GetLastCameraData) gets the
+	// pose without it -- else the shake accumulated into the camera and never settled.
+	{
+		const float preRx = Rx, preRy = Ry, preRz = Rz;
+		const bool shook = Filmmaker::EventFx_ApplyCameraImpulse(curTime, Rx, Ry, Rz, Fov);
+		g_MirvInputEx.ShakeAngles[0] = shook ? (double)Rx - preRx : 0.0;
+		g_MirvInputEx.ShakeAngles[1] = shook ? (double)Ry - preRy : 0.0;
+		g_MirvInputEx.ShakeAngles[2] = shook ? (double)Rz - preRz : 0.0;
+		if (shook) originOrAnglesOverriden = true;
+	}
+
+	// Little Planet 360 cubemap capture: cycle through the 6 cube faces in lock-step with BeforeUi.
+	if (Filmmaker::WorldWarp_WantsCubemap()) {
+		const float baseYaw = Ry;
+		const int cubeFace = Filmmaker::WorldWarp_PeekCubemapFace(baseYaw);
+		if (cubeFace >= 0 && Filmmaker::WorldWarp_OverrideCubemapFaceView(cubeFace, baseYaw, Rx, Ry, Rz, Fov))
+			originOrAnglesOverriden = true;
+	}
+
 	// Build one absolute camera-motion delta for CalcViewModelView. Its hook temporarily removes
 	// this delta from the viewmodel's eye inputs, then restores them after the engine has built
 	// the complete animated arms/weapon pose. Repeated calls therefore start from the same input.
@@ -796,6 +819,8 @@ bool CS2_Client_CSetupView_Trampoline_IsPlayingDemo(void *ThisCViewSetup) {
 	g_PendingPostDemoView.curTime = curTime;
 	g_PendingPostDemoView.povViewForAim = povViewForAim;
 	g_PendingPostDemoView.filmmakerCamera = owner.Any();
+	// Tumbleweeds come out in front of the player in first person, from any side for our cameras.
+	Filmmaker::Environment::Tumbleweeds_SetFilmmakerCamera(owner.Any());
 	g_PendingPostDemoView.valid = true;
 
 	if(originOrAnglesOverriden) {
@@ -906,7 +931,7 @@ bool CS2_Client_CSetupView_Trampoline_IsPlayingDemo(void *ThisCViewSetup) {
 	// the pose we just wrote. Range-gated playpath out-of-range remains unaffected because
 	// it releases free cam and stops pushing a path pose before this hook runs.
 	const bool pathOwnsView = Filmmaker::CameraPathOwnsView() || Filmmaker::GraphEditorExperiment_OwnsView();
-	const bool blockDemoViewOverride = inputOverride || pathOwnsView;
+	const bool blockDemoViewOverride = inputOverride || pathOwnsView || owner.Any();
 
 	if (Filmmaker::CampathDebug()) {
 		static unsigned s_ownerLogThrottle = 0;
@@ -1360,6 +1385,9 @@ void __fastcall New_CViewRender_UnkMakeMatrix(void* This) {
 	g_WorldToScreenMatrix.m[3][3] = proj[4*3+3];
 
 	g_CampathDrawer.OnEngineThread_SetupViewDone();
+	// Re-assert actor animation poses after view setup / entity interpolation so server-tick
+	// bone rebuilds between FrameStageNotify and RenderView cannot overwrite our pose.
+	Filmmaker::RunMainThreadPostFrame();
 }
 
 /*
@@ -1764,9 +1792,6 @@ int new_CCS2_Client_Init(void* This) {
 
 	if(!Hook_ClientEntitySystem2()) ErrorBox(MkErrStr(__FILE__, __LINE__));	
 
-	// Connect to reshade addon if present:
-	g_ReShadeAdvancedfx.Connect();
-
 	WrpRegisterCommands();
 
 	AfxHookSource2Rs_Engine_Init();
@@ -1909,7 +1934,12 @@ CON_COMMAND(mirv_skip, "for skipping through demos (uses demo_gototick)")
 #include "Filmmaker/Environment/EnvironmentWorld.h"
 extern void resetDefaultCloudColors();
 extern void resetCachedMaterials();
-namespace Filmmaker { void RenderPlayersOnlyGreen_OnLevelInit(); }
+namespace Filmmaker {
+	void RenderPlayersOnlyGreen_OnLevelInit();
+	void RenderPlayerMatte_OnLevelInit();
+	void EventFx_OnLevelInit();
+	namespace WorldDecals { void OnLevelInit(); }
+}
 
 static void *g_CS2_ClientIface = nullptr;
 static int g_ForceCommandReregisterFrames = 0;
@@ -1922,6 +1952,9 @@ void * new_CS2_Client_LevelInitPreEntity(void* This, void * pUnk1, void * pUnk2)
 	resetDefaultCloudColors();
 	resetCachedMaterials();
 	Filmmaker::RenderPlayersOnlyGreen_OnLevelInit();
+	Filmmaker::RenderPlayerMatte_OnLevelInit();
+	Filmmaker::WorldDecals::OnLevelInit();
+	Filmmaker::EventFx_OnLevelInit();
 	// Before the new level exists: drop cached particle-swap handles, which point into
 	// resources this teardown freed (see ParticleFx_OnLevelInit).
 	Filmmaker::ParticleFx_OnLevelInit();

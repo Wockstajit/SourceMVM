@@ -19,6 +19,13 @@
   var unhandled = {};
   var configResets = {}, climateDefaults = {}, climateResetOff = [];
 
+  function rainAtDefaults(lens) {
+    var defaults = global.MvmState.LENS_RAIN_DEFAULTS;
+    return !lens['rain.on'] && !lens.rainPreview && Object.keys(defaults).every(function (key) {
+      return lens[key] === defaults[key];
+    });
+  }
+
   // ---- alternative environment (mock) ----------------------------------------------------------
   var AE_PLAN = [[0, 0, 1200, 800, 0], [1200, 300, 2600, 500, 0], [2600, -600, 3400, 900, 96],
                  [400, 800, 600, 2400, -64], [-400, 2400, 1000, 3000, -64], [2800, 600, 3000, 800, 200]];
@@ -78,8 +85,41 @@
     pic.url = c.toDataURL('image/png');
     return pic;
   }
+  // The map list as C++ sends it: searched and sorted (AltEnvironmentMath.h SortMapList, mirrored
+  // loosely here: a name holding the demo map's name is a remake, a measured layout "l" counts too).
+  function aeBase(m) { m = String(m || '').toLowerCase(); var u = m.indexOf('_'); return u > 0 && u <= 3 ? m.slice(u + 1) : m; }
+  function aeWords(t) { return String(t || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean); }
+  function aeLike(demo, m) {
+    var base = aeBase(demo), other = aeBase(m.m), words = aeWords(other).concat(aeWords(m.t)), bw = aeWords(base);
+    var name = other === base ? 1 : bw.every(function (b) { return words.indexOf(b) >= 0; }) ? 0.9
+      : words.join('').indexOf(bw.join('')) >= 0 ? 0.8 : 0.1;
+    return Math.max(name, m.l !== undefined ? m.l / 100 : 0);
+  }
+  function aeList(s) {
+    if (!s.allMaps) s.allMaps = s.maps.slice();
+    var q = String(s.listQuery || '').toLowerCase().split(' ').filter(Boolean), sort = s.listSort || 'alike';
+    var out = s.allMaps.filter(function (m) {
+      var hay = (m.t + ' ' + m.m + ' ' + (m.a || '')).toLowerCase();
+      return q.every(function (w) { return hay.indexOf(w) >= 0; });
+    }).map(function (m) { var c = {}; for (var k in m) c[k] = m[k]; c.s = Math.round(aeLike(s.demoMap, m) * 100); return c; });
+    out.sort(function (a, b) {
+      if (sort === 'alike') { if (!!a.tiny !== !!b.tiny) return a.tiny ? 1 : -1; if (a.s !== b.s) return b.s - a.s; }
+      if (sort === 'recent' && a.d !== b.d) return (b.d || 0) - (a.d || 0);
+      var ta = a.t.toLowerCase(), tb = b.t.toLowerCase();
+      return ta < tb ? -1 : ta > tb ? 1 : a.m < b.m ? -1 : a.m > b.m ? 1 : 0;
+    });
+    s.maps = out;
+    s.listTotal = s.allMaps.length;
+  }
   function altenv(st, args) {
     var s = st.altenv, v = args[0], w = args[1];
+    if (v === 'list') {
+      if (w === 'sort' && args[2]) s.listSort = args[2];
+      else if (w === 'find') s.listQuery = args.slice(2).filter(function (x) { return x !== 'quiet'; }).join(' ');
+      aeList(s);
+      return true;
+    }
+    if (!s.allMaps) aeList(s);
     function nums(i) { return [+args[i] || 0, +args[i + 1] || 0, +args[i + 2] || 0, +args[i + 3] || 0]; }
     function find(m, a) { for (var i = 0; i < s.maps.length; i++) if (s.maps[i].m === m && (!a || s.maps[i].a === a)) return s.maps[i]; return null; }
     if (v === 'view') s.view = w === 'on' ? true : w === 'off' ? false : !s.view;
@@ -184,14 +224,17 @@
   // The two workspace switches. Mirrors the C++ command handlers, which are where the mutual
   // exclusion lives: `config on` closes the editor (ConfigHud_RunCommand), and CameraEditor_Set(true)
   // closes Config (Filmmaker.cpp). The per-frame yield in ConfigHud::RunFrame is in app.js.
+  // Panorama/UiLayout.h: the MODULAR layout's windows do not share a column, so neither closes
+  // the other; the docked workspaces do.
+  function modular(st) { return !!(st.ui && st.ui.layout === 'modular'); }
   function setConfig(st, on) {
     if (!on && st.envEditing) environment(st, "mirv_filmmaker environment edit stop");
     st.nav.configOpen = !!on;
-    if (st.nav.configOpen && st.nav.editorOpen) st.nav.editorOpen = false;
+    if (st.nav.configOpen && st.nav.editorOpen && !modular(st)) st.nav.editorOpen = false;
   }
   function setEditor(st, on) {
     st.nav.editorOpen = !!on;
-    if (st.nav.editorOpen && st.nav.configOpen) st.nav.configOpen = false;
+    if (st.nav.editorOpen && st.nav.configOpen && !modular(st)) st.nav.configOpen = false;
   }
 
 
@@ -224,6 +267,7 @@
     st.envGizmo = { origin: p(x, y), axes: [p(x + 0.067, y + 0.037), p(x - 0.045, y + 0.05), p(x, y - 0.09)], bounds: bounds };
   }
   function environment(st, raw) {
+    if (/ environment groundfog-view( toggle)?$/.test(raw)) { st.groundFogView = !st.groundFogView; return true; }
     var t = (raw.match(/"[^"]*"|\S+/g) || []).map(function (s) { return s.replace(/^"|"$/g, ''); }).slice(2);
     var op = t[0], s = st.environment;
     var copy = function (s) { return JSON.parse(JSON.stringify(s)); };
@@ -269,6 +313,12 @@
         o.scale = ['point', 'spot', 'area', 'camera'].indexOf(o.kind) >= 0 ? [1, 1, 1] : [48, 48, 48];
         o.intensity = 4; o.range = 1200;
         if (o.kind === 'camera') { o.fov = 90; o.angles = [0, 90, 0]; o.color = [1, 0.85, 0.3]; }
+        // `add <light> camera` (EnvironmentScene.cpp): the rig attaches it to the camera at the eye.
+        if (t[2] === 'camera' && ['point', 'spot', 'area'].indexOf(o.kind) >= 0 && st.sceneKeys) {
+          o.asset = '';
+          st.sceneKeys.attach[o.id] = { parent: 'camera', who: 'the camera', player: '', object: 0, mount: '', missing: 'hide', offset: [0, 0, 0, 0, 0, 0] };
+          if (st.rig) st.rig.message = 'It rides the camera, at the eye. Move it with Offset.';
+        }
       }
       // Environment.cpp: a light joins whichever lighting runs; only a mesh turns Environment on.
       s.objects.push(o); st.envSelected = o.id; st.envEditing = 0;
@@ -294,7 +344,21 @@
       push(before);
     } else if (op === 'climate') {
       if (!(t[1] in s.climate)) { st.envMessage = 'Unknown climate setting: ' + t[1]; return true; }
-      s.climate[t[1]] = +t[2]; s.enabled = true; push(before);
+      s.climate[t[1]] = +t[2]; s.enabled = true;
+      // ApplyTimeOfDay (EnvironmentClimateMath.h): the time of day places the sun and the moon.
+      if (['timeOfDay','sunPath','sunHeight'].indexOf(t[1]) >= 0) {
+        var arc = function (hours) {
+          var a = (hours - 6) / 12 * Math.PI, h = s.climate.sunPath * Math.PI / 180, e = s.climate.sunHeight * Math.PI / 180;
+          var x = Math.cos(h - Math.PI / 2) * Math.cos(a) + Math.cos(e) * Math.cos(h) * Math.sin(a);
+          var y = Math.sin(h - Math.PI / 2) * Math.cos(a) + Math.cos(e) * Math.sin(h) * Math.sin(a);
+          var z = Math.sin(e) * Math.sin(a);
+          return [((Math.atan2(y, x) * 180 / Math.PI) + 360) % 360, Math.max(-30, Math.asin(Math.max(-1, Math.min(1, z))) * 180 / Math.PI)];
+        };
+        var sun = arc(s.climate.timeOfDay), moon = arc(s.climate.timeOfDay - 12);
+        s.climate.sunAzimuth = sun[0]; s.climate.sunElevation = sun[1];
+        s.climate.moonAzimuth = moon[0]; s.climate.moonElevation = moon[1];
+      }
+      push(before);
     } else if (op === 'set') {
       var key = t[1], index = ['R','G','B'].indexOf(key.slice(-1));
       if (key.indexOf('fog') === 0 && index >= 0) s.fogColor[index] = +t[2];
@@ -304,7 +368,40 @@
     } else if (op === 'weather') {
       if (t[1] === 'set') s.weather[t[2]] = +t[3];
       else if (t[1] === 'wind') { s.weather.windX = +t[2] * Math.cos(+t[3]*Math.PI/180); s.weather.windY = +t[2] * Math.sin(+t[3]*Math.PI/180); }
-      else { s.weather.type = ['clear','rain','snow','ash','embers','motes','smoke'].indexOf(t[1]); }
+      else {
+        // Mirrors the weather command in EnvironmentScene.cpp: storm is rain, sandstorm is sand
+        // with yellow height and floor fog, and each brings its own air and ground; clear takes them away.
+        var wasSandstorm = s.weather.type === 7 && s.climate.groundFog > 0;
+        var mapped = t[1] === 'storm' ? 'rain' : (t[1] === 'sandstorm' ? 'sand' : t[1]);
+        s.weather.type = ['clear','rain','snow','ash','embers','motes','smoke','sand'].indexOf(mapped);
+        var looks = {clear:[0,0,climateDefaults.fogHeight,climateDefaults.fogNoise,null,climateDefaults.haze,0,0],
+          rain:[.55,.16,420,.6,[.50,.56,.64],.8,110,35], storm:[.85,.3,420,.6,[.50,.56,.64],1.1,220,70],
+          snow:[.75,.26,520,.7,[.86,.88,.91],1,55,20], ash:[.6,.3,620,.7,[.54,.51,.47],1.2,48,14],
+          sand:[.78,.24,520,.65,[.78,.68,.50],1.15,165,42],
+          sandstorm:[.95,.4,900,.72,[.84,.67,.34],1.6,235,58]};
+        var look = looks[t[1]];
+        if (look) {
+          s.climate.gusts = look[0]; s.climate.fogDensity = look[1]; s.climate.fogHeight = look[2];
+          s.climate.fogNoise = look[3]; s.climate.haze = look[5];
+          // The ground drift starts as each weather's own look.
+          s.climate.gustDensity = 1; s.climate.gustHeight = 1; s.climate.gustWisps = 1; s.climate.gustFloor = 1;
+          if (look[4]) s.fogColor = look[4].slice();
+          if (look[0] > 0 || look[1] > 0) s.climate.enabled = 1;
+          if (t[1] === 'sandstorm') {
+            s.climate.fogStart = 40; s.climate.groundFog = .3; s.climate.groundFogCoverage = .7;
+            s.climate.groundFogHeight = 40; s.climate.groundFogColorR = .88; s.climate.groundFogColorG = .72; s.climate.groundFogColorB = .38;
+            s.climate.tumbleweeds = Math.max(s.climate.tumbleweeds || 0, 5);
+          } else if (wasSandstorm) {
+            s.climate.fogStart = 0; s.climate.groundFog = 0;
+            s.climate.groundFogColorR = .93; s.climate.groundFogColorG = .91; s.climate.groundFogColorB = .87;
+          }
+          if (t[1] === 'clear') { s.fogColor = [.45,.5,.6]; s.climate.tumbleweeds = 0; }
+          // And its ground, replacing the last weather's.
+          var grounds = {rain:[0,0,.6,.25], storm:[0,0,.6,.25], snow:[.6,0,0,0], ash:[0,0,0,0], sand:[0,.65,0,0], sandstorm:[0,.85,0,0], clear:[0,0,0,0]}, g = grounds[t[1]];
+          if (g) { s.climate.snow = g[0]; s.climate.sand = g[1]; s.climate.wet = g[2]; s.climate.puddles = g[3]; }
+          if (t[1] !== 'clear') { s.weather.windX = look[6]; s.weather.windY = look[7]; }
+        }
+      }
       s.enabled = true; push(before);
     } else if (op === 'on' || op === 'off') { s.enabled = op === 'on'; push(before); }
     else if (op === 'save') {
@@ -315,8 +412,8 @@
       if (st.envStored && st.envStored[t[1]]) { st.environment = s = copy(st.envStored[t[1]]); push(before); }
       st.envSelected = st.envEditing = 0; st.envSaved = t[1];
     } else if (op === 'reset') {
-      if (t[1] === 'props' || t[1] === 'all') s.objects = [];
-      if (t[1] === 'all') {
+      if (t[1] === 'props' || t[1] === 'all' || t[1] === 'environment') s.objects = [];
+      if (t[1] === 'all' || t[1] === 'environment') {
         s.enabled = false; s.weather.type = 0; s.exposure = 1; s.tint = [1,1,1];
         s.climate = Object.assign({}, climateDefaults);
         climateResetOff.forEach(function(k){s.climate[k]=0;});
@@ -324,9 +421,16 @@
       st.envSelected = st.envEditing = 0; push(before);
     } else if (op === 'look') {
       s.enabled = true; s.climate.enabled = 1;
-      var looks = {storm:[215,18,0.8,0.85,0.4],winter:[200,22,1.8,0.65,0.25],sunset:[260,8,3,0.3,0.15],night:[210,-12,0,0.25,0.2]};
+      var looks = {storm:[215,18,0.8,0.85,0.4],winter:[200,22,1.8,0.65,0.25],sunset:[260,8,3,0.3,0.15],night:[210,-12,0,0.25,0.2],sandstorm:[135,20,1,0.7,0.4]};
       var look = looks[t[1]];
-      if (look) { ['sunAzimuth','sunElevation','sunPower','coverage','fogDensity'].forEach(function(k,i){s.climate[k]=look[i];}); push(before); }
+      if (look) {
+        ['sunAzimuth','sunElevation','sunPower','coverage','fogDensity'].forEach(function(k,i){s.climate[k]=look[i];});
+        if (t[1] === 'sandstorm') {
+          s.fogColor = [.84,.67,.34]; s.climate.groundFog = .3; s.climate.groundFogColorR = .88; s.climate.groundFogColorG = .72; s.climate.groundFogColorB = .38;
+          s.climate.sand = .85; s.climate.tumbleweeds = 5; s.climate.gusts = .95; s.weather.type = 7;
+        }
+        push(before);
+      }
     } else if (op === 'texture') {
       o = selected(t[1]); if (o) { o[t[2]+'Texture'] = t[3] === '-' ? '' : t[3]; push(before); }
     } else if (['rescan','folder','reload-geometry','status'].indexOf(op) < 0) return false;
@@ -496,13 +600,63 @@
       // The Lens cards write every control as `lens set <key> <value>`; the game clamps, the mockup only stores.
       st.lens = st.lens || {};
       st.lens[c] = +d;
-      st.lens[c.indexOf('dof.') === 0 ? 'dofDefault' : 'flareDefault'] = false;
+      if ((c === 'flare.debug' || c === 'dof.debug') && st.lens[c] > 0) {
+        st.lens[c === 'flare.debug' ? 'dof.debug' : 'flare.debug'] = 0;
+        st.lens.rainPreview = false;
+        st.lens.rainDefault = rainAtDefaults(st.lens);
+      }
+      if (c.indexOf('rain.') === 0) st.lens.rainDefault = rainAtDefaults(st.lens);
+      else st.lens[c.indexOf('dof.') === 0 ? 'dofDefault' : 'flareDefault'] = false;
       return true;
     }
     if (a === 'lens' && b === 'reset') {
       st.lens = st.lens || {};
-      if (c !== 'flare') {st.lens['dof.on']=0;st.lens.dofDefault=true;}
-      if (c !== 'dof') {st.lens['flare.on']=0;st.lens.flareDefault=true;}
+      if (c === 'dof' || !c || c === 'all') {st.lens['dof.on']=0;st.lens['dof.debug']=0;st.lens.dofDefault=true;}
+      if (c === 'flare' || !c || c === 'all') {st.lens['flare.on']=0;st.lens['flare.debug']=0;st.lens.flareDefault=true;}
+      if (c === 'rain' || !c || c === 'all') {
+        Object.assign(st.lens, global.MvmState.LENS_RAIN_DEFAULTS);
+        st.lens['rain.on'] = 0;
+        st.lens.rainPreview = false;
+        st.lens.rainDefault = rainAtDefaults(st.lens);
+      }
+      return true;
+    }
+    if (a === 'lens' && b === 'rain' && c === 'preview') {
+      st.lens.rainPreview = d === 'on' || (d !== 'off' && !st.lens.rainPreview);
+      if (st.lens.rainPreview) st.lens['dof.debug'] = st.lens['flare.debug'] = 0;
+      st.lens.rainDefault = rainAtDefaults(st.lens);
+      return true;
+    }
+    if (a === 'lens' && b === 'rain' && c === 'toggle') {
+      st.lens = st.lens || {};
+      st.lens['rain.on'] = st.lens['rain.on'] > 0.5 ? 0 : 1;
+      st.lens.rainDefault = rainAtDefaults(st.lens);
+      return true;
+    }
+    if (a === 'lens' && b === 'preset' && c === 'rain') {
+      var defaults = global.MvmState.LENS_RAIN_DEFAULTS;
+      var looks = {
+        drizzle: {'rain.amount': 17, 'rain.size': 0.56, 'rain.slide': 0.82, 'rain.trails': 0.20},
+        rain: {},
+        storm: {'rain.amount': 45, 'rain.size': 0.82, 'rain.slide': 1.18, 'rain.trails': 0.44, 'rain.impact': 0.52, 'rain.blur': 0.66},
+        windscreen: {'rain.amount': 30, 'rain.size': 0.72, 'rain.slide': 1.65, 'rain.trails': 0.62, 'rain.impact': 1.15, 'rain.blur': 0.35}
+      };
+      if (Object.hasOwn(looks, d)) {
+        Object.assign(st.lens, defaults, looks[d]);
+        st.lens.rainDefault = rainAtDefaults(st.lens);
+      }
+      return true;
+    }
+    if (a === 'killfeed') {
+      var kf = (st.render && st.render.killFeed) || null;
+      if (!kf) return true;
+      if (b === 'only') { kf.only = kf.only ? 0 : 1; return true; }
+      if (b === 'name') {
+        if (c === 'clear') { kf.players.forEach(function (p) { p[1] = ''; }); return true; }
+        var kp = kf.players[Math.round(num(c, 0)) - 1];
+        if (kp) kp[1] = t.slice(4).join(' ');
+        return true;
+      }
       return true;
     }
     if (a === 'world' && c === 'reset') {
@@ -589,6 +743,17 @@
       return true;
     }
 
+    // ---- config presets (FilmmakerSettingsStore.cpp `settings preset`) ------
+    if (a === 'settings' && b === 'preset') {
+      var pname = t.slice(4).join(' ').replace(/^"|"$/g, '');
+      st.configPresets = st.configPresets || [];
+      var at = st.configPresets.indexOf(pname);
+      if (c === 'save' && pname) { if (at < 0) st.configPresets.push(pname); st.configPresets.sort(); st.configPreset = pname; }
+      else if (c === 'load' && at >= 0) st.configPreset = pname;
+      else if (c === 'delete' && at >= 0) { st.configPresets.splice(at, 1); if (st.configPreset === pname) st.configPreset = ''; }
+      return true;
+    }
+
     // ---- persisted UI keys (tabs, collapsible cards) ----------------------
     if (a === 'settings' && b === 'ui') {
       var key = c, val = t.slice(4).join(' ');
@@ -643,7 +808,21 @@
     // the Camera Editor (they draw the same right-side column).
     // 'config customize': CONFIG stays open and the Camera Editor's modal opens over it
     // (CameraEditorHud::RequestOpenCustomizeOverConfig; app.js runs it like RunCustomizeOverConfig).
+    // UiLayout_RunCommand: mirv_filmmaker layout [workspace|modular|toggle].
+    if (a === 'layout') {
+      if (b === undefined) return true;
+      st.ui = st.ui || {};
+      var wantModular = (b === 'modular' || b === 'windows') ? true
+        : ((b === 'workspace' || b === 'docked') ? false : (b === 'toggle' ? !modular(st) : null));
+      if (wantModular === null) return false;
+      st.ui.layout = wantModular ? 'modular' : 'workspace';
+      // ConfigHud::RunFrame: back in the docked layout the editor outranks CONFIG.
+      if (!wantModular && st.nav.configOpen && st.nav.editorOpen) st.nav.configOpen = false;
+      return true;
+    }
     if (a === 'config' && b === 'customize') {
+      // MODULAR layout with the Camera Editor's window open: the editor's own modal.
+      if (modular(st) && st.nav.editorOpen) { st.nav.customizeOpen = true; return true; }
       setConfig(st, true); st.nav.customizeOverConfig = true; st.nav.customizeOpen = true; return true;
     }
     if (a === 'config' && (b === undefined || /^(on|open|1|off|close|0|toggle)$/.test(b))) {
@@ -892,6 +1071,17 @@
         else if (c === 'volume') sd.volume = Math.max(0, Math.min(100, Math.round(num(t[4], sd.volume))));
         return true;
       }
+      if (b === 'queue') {
+        var q = st.render.queue || (st.render.queue = { running: false, current: -1, items: [] });
+        if (c === 'add') q.items.push({ camera: ['current', 'pov', 'thirdperson', 'free', 'path', 'follow'][st.render.cameraSource || 0],
+          player: '', keys: 0, start: st.render.resStart, end: st.render.resEnd, fps: (st.render.out || {}).fps || 60,
+          format: (st.render.out || {}).format || 'mp4', passes: ((st.render.pass || {}).list || []).length, status: 'queued', note: '' });
+        else if (c === 'remove') q.items.splice(Math.round(num(t[4], 0)) - 1, 1);
+        else if (c === 'clear') q.items = [];
+        else if (c === 'start') q.running = true;
+        else if (c === 'stop') q.running = false;
+        return true;
+      }
       // RenderTakeHistory_Import: replays the take's range, camera, output and pass commands.
       if (b === 'import') {
         var tk = (st.render.takes || [])[Math.round(num(c, -1))];
@@ -963,7 +1153,7 @@
       // RenderCommand.cpp RunPassCommand: the Passes tab's grid, key colour, depth range, preview.
       if (b === 'pass') {
         if (!st.render.pass || typeof st.render.pass !== 'object' || !st.render.pass.list)
-          st.render.pass = { hud: 0, cameraData: true, blood: true, key: [0, 255, 0], depthNear: 8, depthFar: 4096, preview: { type: 'beauty', elements: 'all' },
+          st.render.pass = { hud: 0, cameraData: true, aeScale: 1, aeOrigin: true, blood: true, keySky: false, key: [0, 255, 0], depthNear: 8, depthFar: 4096, preview: { type: 'beauty', elements: 'all' },
             list: [{ type: 'beauty', elements: 'all', stream: 'beauty' }], rendersPerFrame: 1 };
         var ps = st.render.pass;
         var parts = cmd.split(/\s+/);
@@ -995,7 +1185,10 @@
         }
         if (op === 'hud') { ps.hud = { none: 0, game: 1, full: 2 }[parts[4]] || 0; return true; }
         if (op === 'cameradata') { ps.cameraData = num(parts[4], 1) !== 0; return true; }
+        if (op === 'aescale') { ps.aeScale = num(parts[4], 1); return true; }
+        if (op === 'aeorigin') { ps.aeOrigin = num(parts[4], 1) !== 0; return true; }
         if (op === 'blood') { ps.blood = num(parts[4], 1) !== 0; return true; }
+        if (op === 'keysky') { ps.keySky = num(parts[4], 0) !== 0; return true; }
         return true;
       }
     }
@@ -1308,9 +1501,10 @@
         if (kind === 'grenade') st.rig.grenades.forEach(function (g) { if (g.index === target) who = g.type + ' by ' + g.thrower; });
         if (kind === 'dropped') st.rig.dropped.forEach(function (d) { if (d.index === target) who = d.name; });
         if (kind === 'object') { var p = st.environment.objects.find(function (x) { return x.id === target; }); who = p ? rigName(p) : ''; }
+        if (kind === 'camera') who = 'the camera';
         var old = sk.attach[id];
         edit(function () { sk.attach[id] = { parent: kind, who: who, player: player, object: kind === 'object' ? target : 0,
-          mount: t[4] || (kind === 'player' ? 'head' : kind === 'held' ? 'muzzle' : 'entity'), missing: old ? old.missing : 'hide', offset: [20, 0, 8, 0, 0, 0] }; });
+          mount: kind === 'camera' ? '' : t[4] || (kind === 'player' ? 'head' : kind === 'held' ? 'muzzle' : 'entity'), missing: old ? old.missing : 'hide', offset: [20, 0, 8, 0, 0, 0] }; });
         st.rig.message = 'Attached to ' + who + '. It stays where it is.';
       }
     } else if (op === 'mount' && sk.attach[id]) edit(function () { sk.attach[id].mount = t[2]; });

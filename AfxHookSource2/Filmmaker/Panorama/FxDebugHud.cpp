@@ -1,4 +1,5 @@
 #include "FxDebugHud.h"
+#include "../Localization/Localization.h"
 
 #include "PanoramaFindPanel.h"
 
@@ -84,20 +85,25 @@ std::string FxDebugHud::BuildStateJson() {
 }
 
 void FxDebugHud::RunFrame() {
+	m_bridge.Init();
+
+	unsigned char* liveHud = AfxHookSource2_GetPanoramaHudPanel();
+	if (!liveHud || liveHud != m_hudPanel) {
+		m_bridge.SetContextPanel(nullptr);
+	}
+
 	if (!ParticleFx_DebugHudEnabled()) {
 		Teardown();
 		return;
 	}
 
-	m_bridge.Init();
-
 	bool playingDemo = false;
 	if (g_pEngineToClient) {
 		if (auto pDemo = g_pEngineToClient->GetDemoFile())
-			playingDemo = pDemo->IsPlayingDemo();
+			playingDemo = pDemo->IsPlayingDemo() || pDemo->IsDemoPaused();
 	}
 
-	unsigned char* hud = playingDemo ? AfxHookSource2_GetPanoramaHudPanel() : nullptr;
+	unsigned char* hud = playingDemo ? liveHud : nullptr;
 	if (!hud) {
 		Teardown();
 		return;
@@ -106,6 +112,8 @@ void FxDebugHud::RunFrame() {
 		m_hudPanel = hud;
 		m_built = false;
 	}
+	// A language change rebuilds the script, which is what re-reads its text (Localization.h).
+	{ static uint64_t uiEpoch = 0; if (Localization_TakeUiEpoch(uiEpoch)) { m_built = false; } }
 	m_bridge.SetContextPanel(hud);
 
 	if (!BuildIfNeeded())

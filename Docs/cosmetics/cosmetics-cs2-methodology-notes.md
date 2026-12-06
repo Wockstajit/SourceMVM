@@ -305,8 +305,8 @@ only when all of these hold:
 
 The world (third-person) model swap runs for holstered knives too. The first-person viewmodel mirror runs
 only for the deployed knife. Disable the knife-type swap live with
-`mirv_filmmaker cosmetics modelswap knife 0`. To VIEW body swaps, use a third-person camera
-(`mirv_filmmaker follow preset behind` and `follow place`). A first-person view shows only the viewmodel.
+`mirv_filmmaker cosmetics modelswap knife 0`. To view body swaps, use a third-person camera or the
+Follow camera (`mirv_filmmaker follow place`). A first-person view shows only the viewmodel.
 
 ## 7. Demo-playback caveats (the main unknowns for this tool)
 
@@ -388,7 +388,7 @@ reapplies to the right weapon, pawn, or viewmodel.
   pawn's gloves, the pawn's agent model, and the HUD item caches.
 - Gloves are pawn-level state (`m_EconGloves`, body groups, and arms), not weapon state.
 - An agent is a pawn model path swap, so paint, fallback, and composite logic do not apply to it.
-- Cosmetic profiles are runtime-only and clear when the demo path changes.
+- Cosmetic picks persist per demo in that demo's `project.mvm` (`cosmetics` section) and reload when reopened (see [`cosmetics-overview.md`](cosmetics-overview.md)).
 
 
 ### Verification checklist
@@ -416,17 +416,6 @@ diffs where possible. Check both paused and playing demo states.
    settle without touching half-rebuilt entities.
 10. **Clear and reset:** run `cosmetics clear`, close and reload the demo, and verify no prior cosmetics
     reappear unless commands are sent again.
-
-
-
-
-
-
-
-
-
-
-
 
 ## 10. Glove HUD arms
 

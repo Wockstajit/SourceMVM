@@ -21,6 +21,24 @@ inline float VfxPulseEnergy(double now, double start, double duration) {
 }
 inline constexpr double VfxExtinguishFade = .18;
 inline constexpr double VfxMuzzleDuration = .06;
+// WHERE A SHOT'S FLASH IS, so the fog knows it is close. The flash and its smoke outlast the light they
+// give (VfxMuzzleDuration) and are wider than the gun, so a shot counts for longer and over a wider area.
+// A first-person muzzle sits about at the lens, where any radius would take in every effect on screen, a
+// far fire included. So it is placed a little ahead along the same direction, with a radius that covers the
+// flash's share of the view.
+struct VfxShotPoint { Vec3 position{}; float radius = 0; };
+inline constexpr double VfxShotHold = .2, VfxShotEnd = .35;
+inline VfxShotPoint VfxShotPointAt(Vec3 camera, Vec3 muzzle, bool viewmodel, double age) {
+    constexpr float kWorldRadius = 96, kLensReach = 70, kLensRadius = 44;
+    if (!std::isfinite(age) || age < 0 || age >= VfxShotEnd) return {};
+    const float fade = std::min(1.f, float((VfxShotEnd - age) / (VfxShotEnd - VfxShotHold)));
+    if (!viewmodel) return {muzzle, kWorldRadius * fade};
+    const float x = muzzle.x - camera.x, y = muzzle.y - camera.y, z = muzzle.z - camera.z;
+    const float length = std::sqrt(x * x + y * y + z * z);
+    if (length < 1) return {};
+    const float scale = kLensReach / length;
+    return {{camera.x + x * scale, camera.y + y * scale, camera.z + z * scale}, kLensRadius * fade};
+}
 inline float VfxMuzzleEnergy(double now, double start, double duration) {
     if (!std::isfinite(now) || !std::isfinite(start) || !std::isfinite(duration) || duration <= 0)
         return 0;
@@ -30,6 +48,23 @@ inline float VfxMuzzleEnergy(double now, double start, double duration) {
     // A shot is an impulse, not a lamp held at full power until the next round.
     // Smooth endpoints avoid a hard light switch while keeping peak illumination.
     return 1 - t*t*(3-2*t);
+}
+// DID A BULLET LEAVE THE GUN. CS2 raises weapon_fire off the attack input, so a click on an empty
+// magazine raises it exactly as a shot does, and an empty gun lit the room with every click. The
+// event cannot tell them apart; the magazine can. `clip` is the rounds in the firing weapon read as
+// the event arrives (after a real shot took its round), -1 when it cannot be read.
+// A click is dry when the magazine is empty now AND was empty at this weapon's previous event: the
+// last round of a magazine also leaves it at 0, and that one is a shot. Unknown is never dry, and a
+// zero only counts once this weapon has been seen holding rounds (some never report any).
+// (The same test as the camera's recoil takes, CameraShakeStack.cpp, kept per player here.)
+struct VfxShotMemory { int weapon = -1, clip = -1; bool sawAmmo = false; };
+inline bool VfxDryFire(VfxShotMemory& memory, int weapon, int clip) {
+    if (weapon < 0 || clip < 0) return false;
+    if (memory.weapon != weapon) memory = {weapon, -1, false};
+    const bool dry = clip == 0 && memory.clip == 0 && memory.sawAmmo;
+    if (clip > 0) memory.sawAmmo = true;
+    memory.clip = clip;
+    return dry;
 }
 inline constexpr double VfxIgnitionFade = .18;
 inline float VfxFireFlicker(double time,unsigned seed) {

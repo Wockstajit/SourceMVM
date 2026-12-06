@@ -300,10 +300,8 @@ remains offline demo use only.
 
 ## Build / test
 
-1. `build.bat` (or `cmake --build --preset x64-release --target AfxHookSource2`).
-2. Stage: `cmake --install build/x64-release --config Release --prefix build/staging-release`.
-3. Launch CS2 through HLAE: open `build/staging-release/bin/HLAE.exe`, then choose Launch CS2.
-4. In the CS2 console: `mirv_filmmaker scan`, then `mirv_filmmaker list`, then `mirv_filmmaker watch 0`.
+Build and launch CS2 per [BUILDING.md](../../BUILDING.md) (`build.bat`, or fast hook-only iteration via `x64-source2-release` installed into `build/source2-release`).
+In the CS2 console: `mirv_filmmaker scan`, then `mirv_filmmaker list`, then `mirv_filmmaker watch 0`.
 
 ### Backend scan verification
 

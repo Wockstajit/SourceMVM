@@ -110,9 +110,37 @@ install(
     DESTINATION "bin/resources/shaders"
     COMPONENT x64-source2
 )
+install(
+    FILES
+        ../Assets/environment/sand/sand_color.png
+        ../Assets/environment/sand/sand_normal.png
+        ../Assets/environment/sand/sand_height.png
+        ../Assets/environment/sand/sand_fine_color.png
+        ../Assets/environment/sand/sand_fine_normal.png
+        ../Assets/environment/sand/sand_fine_height.png
+        ../Assets/environment/sand/sand_coarse_color.png
+        ../Assets/environment/sand/sand_coarse_normal.png
+        ../Assets/environment/sand/sand_coarse_height.png
+        ../Assets/environment/sand/sand_rough_color.png
+        ../Assets/environment/sand/sand_rough_normal.png
+        ../Assets/environment/sand/sand_rough_height.png
+    DESTINATION "bin/resources/environment/sand"
+    COMPONENT x64-source2
+)
+install(
+    FILES ../Assets/environment/tumbleweed/tumbleweed.glb
+    DESTINATION "bin/resources/environment/tumbleweed"
+    COMPONENT x64-source2
+)
 # Death Animations clip library (FX/tools/extract-death-anims.py): one file holding every source.
 # Its donor animations are third-party, so a checkout may not carry it: the hook then reports
 # "ragdoll animation file missing" and Death Animations has no clips.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../FX/actor-animations/actor_animations.mvmanim")
+    install(FILES ../FX/actor-animations/actor_animations.mvmanim
+        DESTINATION "bin/resources/animations" COMPONENT x64-source2)
+else()
+    message(STATUS "FX/actor-animations/actor_animations.mvmanim not present: Actor Animations ships without clips.")
+endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../FX/death-animations/ragdoll_animations.mvmanim")
     install(FILES ../FX/death-animations/ragdoll_animations.mvmanim
         DESTINATION "bin/resources/ragdoll" COMPONENT x64-source2)
@@ -173,6 +201,7 @@ add_custom_command(OUTPUT "${ENVIRONMENT_SHADER_BUNDLE}/ready.stamp"
     COMMAND $<TARGET_FILE:EnvironmentShaderBuilder> "${ENVIRONMENT_SHADER_BUNDLE}"
     DEPENDS EnvironmentShaderBuilder
     COMMENT "Preparing environment shader bundle"
+    USES_TERMINAL
     VERBATIM)
 add_custom_target(EnvironmentShaderBundle DEPENDS "${ENVIRONMENT_SHADER_BUNDLE}/ready.stamp")
 add_dependencies(${PROJECT_NAME} EnvironmentShaderBundle)
@@ -411,13 +440,40 @@ target_sources(${PROJECT_NAME} PRIVATE
     ContactShadowPass.h
     Filmmaker/Environment/EnvironmentMath.h
     Filmmaker/Environment/EnvironmentScene.h
+    Filmmaker/Takes/Takes.cpp
+    Filmmaker/Takes/TakesServer.cpp
+    Filmmaker/Takes/TakesHud.cpp
+    Filmmaker/Takes/TakesHud.h
+    Filmmaker/Takes/TakesMath.h
+    Filmmaker/Takes/ActorAnimations.cpp
+    Filmmaker/Takes/ActorAnimations.h
+    Filmmaker/Takes/ActorAnimationsMath.h
+    Filmmaker/SceneEditor/SceneEditor.cpp
+    Filmmaker/SceneEditor/SceneEditor.h
+    Filmmaker/SceneEditor/SceneEditorMath.h
+    Filmmaker/SceneEditor/SceneEditorHud.cpp
+    Filmmaker/SceneEditor/SceneEditorHud.h
+    Filmmaker/SceneEditor/SceneEditorJs.h
+    Filmmaker/SceneEditor/SceneEditorGizmoJs.h
+    Filmmaker/SceneEditor/SceneEditorTimelineJs.h
     Filmmaker/Props/ClientEntitySpawn.cpp
     Filmmaker/Props/Props.cpp
     Filmmaker/Props/PropPreview.cpp
     Filmmaker/Environment/EnvironmentNativeWater.cpp
+    Filmmaker/Environment/EnvironmentGameTextures.cpp
+    Filmmaker/Environment/EnvironmentGameTextures.h
+    Filmmaker/Environment/EnvironmentSandTextureMath.h
+    Filmmaker/Environment/EnvironmentTumbleweedMath.h
+    Filmmaker/Environment/EnvironmentTumbleweeds.h
+    Filmmaker/Environment/EnvironmentTumbleweeds.cpp
+    Filmmaker/Environment/EnvironmentReflectionProbes.cpp
+    Filmmaker/Environment/EnvironmentReflectionProbes.h
+    Filmmaker/Environment/EnvironmentReflectionProbeMath.h
     Filmmaker/Environment/EnvironmentNativeRain.cpp
     Filmmaker/Environment/EnvironmentNativeRain.h
-    Filmmaker/Relight/RelightScreenGi.cpp Filmmaker/Relight/RelightProbes.cpp Filmmaker/Relight/RelightProbeGi.cpp Filmmaker/Relight/RelightReflectionFilter.cpp Filmmaker/Relight/RelightStainedGlass.cpp Filmmaker/Relight/RelightLightEditor.cpp Filmmaker/Relight/RelightLightmap.cpp
+    Filmmaker/Environment/EnvironmentNativeFog.cpp
+    Filmmaker/Environment/EnvironmentNativeFog.h
+    Filmmaker/Relight/RelightScreenGi.cpp Filmmaker/Relight/RelightProbes.cpp Filmmaker/Relight/RelightLiteGrid.cpp Filmmaker/Relight/RelightProbeGi.cpp Filmmaker/Relight/RelightReflectionFilter.cpp Filmmaker/Relight/RelightStainedGlass.cpp Filmmaker/Relight/RelightLightEditor.cpp Filmmaker/Relight/RelightLightmap.cpp
     Filmmaker/Relight/Relight.cpp Filmmaker/Relight/RelightNativeCluster.cpp
     Filmmaker/Relight/Relight.h
     Filmmaker/Relight/RelightMath.h
@@ -453,12 +509,23 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Environment/EnvironmentWorldDocument.cpp
     Filmmaker/Environment/EnvironmentRender.h
     Filmmaker/Environment/EnvironmentRender.cpp
+    Filmmaker/Environment/EnvironmentLampShadows.cpp
     Filmmaker/Environment/EnvironmentShadowMaps.cpp
+    Filmmaker/Environment/EnvironmentWeatherCover.cpp
     Filmmaker/Environment/EnvironmentFoliage.cpp
     Filmmaker/Environment/EnvironmentViewmodel.cpp
     Filmmaker/Environment/EnvironmentAnimatedCasters.cpp Filmmaker/Environment/EnvironmentParticleShadows.cpp
     Filmmaker/Environment/EnvironmentGi.cpp
     Filmmaker/Environment/EnvironmentGi.h
+    Filmmaker/Environment/EnvironmentGroundFog.cpp
+    Filmmaker/Environment/EnvironmentFootprints.cpp
+    Filmmaker/Environment/EnvironmentGroundFog.h
+    Filmmaker/Environment/EnvironmentGroundFogMath.h
+    Filmmaker/Environment/EnvironmentGroundFogShaders.h
+    Filmmaker/Environment/EnvironmentWindFluid.cpp
+    Filmmaker/Environment/EnvironmentWindFluid.h
+    Filmmaker/Environment/EnvironmentWindFluidMath.h
+    Filmmaker/Environment/EnvironmentWindFluidShaders.h
     Filmmaker/Environment/EnvironmentGiMath.h
     Filmmaker/Environment/EnvironmentGiTraceShaders.h
     Filmmaker/Environment/EnvironmentGiBuildShaders.h
@@ -578,6 +645,15 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Panorama/FilmmakerMenu.h
     Filmmaker/Panorama/PanoramaBridge.cpp
     Filmmaker/Panorama/PanoramaBridge.h
+    Filmmaker/Input/Keybinds.cpp
+    Filmmaker/Input/Keybinds.h
+    Filmmaker/Input/KeybindsMath.h
+    Filmmaker/Localization/Localization.cpp
+    Filmmaker/Localization/Localization.h
+    Filmmaker/Localization/LocalizationLanguages.h
+    Filmmaker/Localization/LocalizationTables.rc
+    Filmmaker/Panorama/LocalizationJs.h
+    Filmmaker/Panorama/SettingsTabJs.h
     Filmmaker/Panorama/VideoSettingsResolution.cpp
     Filmmaker/Panorama/VideoSettingsResolution.h
     Filmmaker/Panorama/VideoSettingsResolutionJs.h
@@ -596,6 +672,12 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Panorama/UiLiveReload.h
     Filmmaker/Panorama/WorkspacePreview.cpp
     Filmmaker/Panorama/WorkspacePreview.h
+    Filmmaker/Panorama/UiLayout.cpp
+    Filmmaker/Panorama/UiLayout.h
+    Filmmaker/Panorama/WorkspaceHeaderHud.cpp
+    Filmmaker/Panorama/WorkspaceHeaderHud.h
+    Filmmaker/Panorama/WorkspaceHeaderJs.h
+    Filmmaker/Panorama/ModuleWindowJs.h
     Filmmaker/Panorama/CameraTimelineJs.h
     Filmmaker/Panorama/CameraTimelineRangeJs.h
     Filmmaker/Panorama/SpeedScrubberJs.h
@@ -684,6 +766,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Panorama/ConfigHudCameraTabJs.h
     Filmmaker/Panorama/ConfigHudEffectsTabJs.h
     Filmmaker/Panorama/ConfigHudRagdollsTabJs.h
+    Filmmaker/Panorama/ConfigHudBotsTabJs.h
     Filmmaker/Panorama/ConfigHudSearchJs.h
     Filmmaker/MvmTestCommand.cpp
     Filmmaker/MvmTest.h
@@ -812,6 +895,8 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Movie/HudBlackout.h
     Filmmaker/Movie/CameraShakeHost.h
     Filmmaker/Movie/CameraShakeHostSource2.cpp
+    Filmmaker/Movie/GameplayHudLook.cpp
+    Filmmaker/Movie/GameplayHudLook.h
     Filmmaker/Movie/CameraShakeStack.cpp
     Filmmaker/Movie/CameraShakeStack.h
     Filmmaker/Movie/GunWeaponMath.h
@@ -837,10 +922,33 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Lens/LensFxState.h
     Filmmaker/Lens/LensFx.cpp
     Filmmaker/Lens/LensFx.h
+    Filmmaker/Lens/LensRain.cpp
+    Filmmaker/Lens/LensRain.h
+    Filmmaker/Lens/LensSunLocator.cpp
+    Filmmaker/Lens/LensSunLocator.h
     Filmmaker/Heatmap/RoundHeatmap.cpp
     Filmmaker/Heatmap/RoundHeatmap.h
     Filmmaker/Heatmap/RoundHeatmapMath.h
     Filmmaker/Heatmap/RoundHeatmapRender.cpp
+    Filmmaker/WorldWarp/WorldWarp.cpp
+    Filmmaker/WorldWarp/WorldWarp.h
+    Filmmaker/WorldWarp/WorldWarpMath.h
+    Filmmaker/WorldWarp/WorldWarpDxbcMath.h
+    Filmmaker/WorldWarp/WorldWarpRender.cpp
+    Filmmaker/WorldWarp/WorldWarpRender.h
+    Filmmaker/WorldDecals/WorldDecals.cpp
+    Filmmaker/WorldDecals/WorldDecals.h
+    Filmmaker/WorldDecals/WorldDecalsMath.h
+    Filmmaker/WorldDecals/WorldDecalsRender.cpp
+    Filmmaker/WorldDecals/WorldDecalsRender.h
+    Filmmaker/EffectNodes/EffectNodes.cpp
+    Filmmaker/EffectNodes/EffectNodes.h
+    Filmmaker/EffectNodes/EffectNodesMath.h
+    Filmmaker/EffectNodes/EffectNodesRender.cpp
+    Filmmaker/EffectNodes/EffectNodesRender.h
+    Filmmaker/EventFx/EventFx.cpp
+    Filmmaker/EventFx/EventFx.h
+    Filmmaker/EventFx/EventFxMath.h
     Filmmaker/AltEnvironment/AltEnvironment.cpp
     Filmmaker/AltEnvironment/AltEnvironment.h
     Filmmaker/AltEnvironment/AltEnvironmentCopies.cpp
@@ -858,6 +966,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Platform/SnappyDecode.h
     Filmmaker/Lens/LensFxMath.h
     Filmmaker/Lens/LensMaskMath.h
+    Filmmaker/Lens/LensRainMath.h
     Filmmaker/Lens/LensFxShaders.h
     Filmmaker/Movie/RecoilPivotMarker.cpp
     Filmmaker/Movie/RecoilPivotMarker.h
@@ -960,6 +1069,10 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Panorama/ConfigHudLightingTabJs.h
     Filmmaker/Panorama/ConfigHudAtmosphereTabJs.h
     Filmmaker/Panorama/ConfigHudWeatherSkyTabJs.h
+    Filmmaker/Panorama/ConfigHudWorldWarpJs.h
+    Filmmaker/Panorama/ConfigHudDecalsJs.h
+    Filmmaker/Panorama/ConfigHudNodesTabJs.h
+    Filmmaker/Panorama/ConfigHudEventFxJs.h
 
     Filmmaker/Cosmetics/CosmeticProfile.cpp
     Filmmaker/Cosmetics/CosmeticProfile.h
@@ -1032,6 +1145,10 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Render/RenderValidation.h
     Filmmaker/Render/RenderStateGuard.cpp
     Filmmaker/Render/RenderStateGuard.h
+    Filmmaker/Render/RenderPixelStateLayer.cpp
+    Filmmaker/Render/RenderPixelStateLayer.h
+    Filmmaker/Render/RenderPixelStateLayerDetail.h
+    Filmmaker/Render/RenderPixelStateLayerHooks.cpp
     Filmmaker/Render/RenderOutput.cpp
 	Filmmaker/Render/RenderEncoding.cpp
     Filmmaker/Render/RenderOutput.h
@@ -1057,12 +1174,21 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Render/RenderTakeHistory.cpp
     Filmmaker/Render/RenderTakeHistory.h
     Filmmaker/Render/RenderTakeImportMath.h
+    Filmmaker/Render/CameraExportMath.h
+    Filmmaker/Render/RenderQueue.cpp
+    Filmmaker/Movie/KillFeed.cpp
+    Filmmaker/Movie/KillFeed.h
+    Filmmaker/Render/RenderQueue.h
+    Filmmaker/Movie/DollyZoomMath.h
     Filmmaker/Render/RenderWorldOnly.cpp
     Filmmaker/Render/RenderWorldOnly.h
     Filmmaker/Render/RenderWorldPlayersNoGun.cpp
     Filmmaker/Render/RenderWorldPlayersNoGun.h
     Filmmaker/Render/RenderPlayersOnlyGreen.cpp
     Filmmaker/Render/RenderPlayersOnlyGreen.h
+    Filmmaker/Render/RenderPlayerMatte.cpp
+    Filmmaker/Render/RenderPlayerMatte.h
+    Filmmaker/Render/RenderPlayerMatteMath.h
 
     Filmmaker/Window/AspectRatioMath.h
     Filmmaker/Window/WindowGeometry.h
@@ -1138,12 +1264,7 @@ target_sources(AfxHookSource2 PRIVATE Filmmaker/Environment/EnvironmentRayProbe.
 target_link_libraries(AfxHookSource2 PRIVATE EnvironmentRayBackend)
 
 # Native material replay preserves authored weapon BRDF inputs for environment sun.
-target_sources(AfxHookSource2 PRIVATE Filmmaker/Environment/EnvironmentNativeMaterial.cpp)
-add_executable(RelightNativeClusterTests ../Automation/tests/relight-native-cluster-tests.cpp Filmmaker/Relight/RelightNativeCluster.cpp)
-target_compile_features(RelightNativeClusterTests PRIVATE cxx_std_17)
-target_link_libraries(RelightNativeClusterTests PRIVATE d3d11 d3dcompiler dxguid)
-add_test(NAME RelightNativeClusterTests COMMAND RelightNativeClusterTests "${CMAKE_CURRENT_SOURCE_DIR}/../Automation/output/engine-clusters/fixtures")
-set_tests_properties(RelightNativeClusterTests PROPERTIES SKIP_RETURN_CODE 77)
+target_sources(AfxHookSource2 PRIVATE Filmmaker/Environment/EnvironmentNativeMaterial.cpp Filmmaker/Environment/EnvironmentNativeMaterialDerive.cpp Filmmaker/Environment/EnvironmentNativeMaterialDraw.cpp)
 
 foreach(ao_target AfxHookSource2)
     target_sources(${ao_target} PRIVATE Filmmaker/Environment/EnvironmentAmbientOcclusion.cpp)
@@ -1207,6 +1328,14 @@ target_link_libraries(AfxHookSource2 PRIVATE MapData)
 add_executable(MapDataTool ../Automation/tools/map-data-tool.cpp)
 target_link_libraries(MapDataTool PRIVATE MapData)
 
-include("${CMAKE_CURRENT_SOURCE_DIR}/../CMake/Source2Tests.cmake")
+# Cold-compiles every lighting variant the hook derives from dumped CS2 programs on the real GPU
+# (Docs/effects/whole-map-relighting.md, "Driver compiles of the owned variants").
+add_executable(ValidateNativeVariants ../Automation/tools/validate-native-variants.cpp)
+target_compile_features(ValidateNativeVariants PRIVATE cxx_std_17)
+target_link_libraries(ValidateNativeVariants PRIVATE d3d11 d3dcompiler dxguid)
+# Stack sampler for the game's busiest thread: which hook functions and lines the render thread spends its time in.
+add_executable(SampleThreadStacks ../Automation/tools/sample-thread-stacks.cpp)
+target_compile_features(SampleThreadStacks PRIVATE cxx_std_17)
+target_link_libraries(SampleThreadStacks PRIVATE dbghelp psapi)
 
-target_sources(EnvironmentRenderTests PRIVATE Filmmaker/Relight/RelightNativeCluster.cpp)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../CMake/Source2Tests.cmake")

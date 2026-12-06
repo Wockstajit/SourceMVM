@@ -6,6 +6,7 @@
 
 #include "DemoScrubMath.h"  // kScrubTickRate
 #include "DemoTimescale.h"
+#include "TimelinePlayhead.h" // ScrubHost_EndPlayheadScrub
 #include "../Demo/PlayingDemoPath.h"
 #include "../Demo/DemoProjectStoreMath.h" // IsKeyframedCopyFileName: either slot of a keyframed copy
 #include "../AltEnvironment/AltEnvironment.h" // IsKeyframedCopy
@@ -31,18 +32,11 @@ void Cmd(const char* c) {
 	if (g_pEngineToClient) g_pEngineToClient->ExecuteClientCmd(0, c, true);
 }
 
-// Offset between the client clock (curtime * 64) and the demo tick, learned whenever the demo is
-// paused on a whole tick (it is the demo's server start tick; 3173 in ragdolls.dem).
-bool g_haveClockOffset = false;
-double g_clockOffset = 0.0;
-
 } // namespace
 
 // The world's demo time in ticks, FRACTIONAL. A paused demo can rest between two ticks
-// (DemoScrubMath.h) and a slow drag has to see that. The client clock is the source: measured
-// 2026-09-27, curtime * 64 reads exactly tick + offset when paused on a whole tick, holds the
-// fraction when paused between ticks, and advances continuously while playing. (MirvTime's
-// interpolation_amount reads 0 in CS2 -- a CS:GO-era offset -- so it cannot be used.)
+// (DemoScrubMath.h) and a slow drag has to see that. The shared fractional clock reads it from the
+// client clock (Filmmaker/Movie/DemoClockMath.h).
 bool ScrubHost_DemoState(int& tick, double& now, bool& paused) {
 	tick = 0; now = 0.0; paused = true;
 	if (!g_pEngineToClient) return false;
@@ -50,23 +44,11 @@ bool ScrubHost_DemoState(int& tick, double& now, bool& paused) {
 	if (!demo || !(demo->IsPlayingDemo() || demo->IsDemoPaused())) return false;
 	paused = demo->IsDemoPaused();
 	if (!g_MirvTime.GetCurrentDemoTick(tick)) return false;
-	const double rel = (double)g_MirvTime.curtime_get() * kScrubTickRate - tick;
-	if (paused && std::fabs(rel - std::floor(rel + 0.5)) < 0.002) {
-		g_clockOffset = std::floor(rel + 0.5);
-		g_haveClockOffset = true;
-	}
-	// Before an offset is learned, tolerate the clock's small backward jitter at a tick boundary.
-	const double offset = g_haveClockOffset ? g_clockOffset : std::floor(rel + 0.02);
-	double frac = rel - offset;
-	if (!(frac >= 0.0)) frac = 0.0;
-	if (frac > 0.999) frac = 0.999;
-	now = tick + frac;
-	return true;
+	return g_MirvTime.GetFractionalDemoTick(now);
 }
 
-void ScrubHost_BeginScrub() {
-	g_haveClockOffset = false; // per demo: relearned on the first paused whole tick
-}
+// The shared fractional clock keeps its own offset, so CS2 has nothing to reset per scrub.
+void ScrubHost_BeginScrub() {}
 
 bool ScrubHost_FastRestores() {
 	const std::wstring file = ResolvePlayingDemoPath();
@@ -109,6 +91,10 @@ void ScrubHost_Seek(int tick) {
 double ScrubHost_FrameSeconds() { return (double)g_MirvTime.absoluteframetime_get(); }
 
 void ScrubHost_HoldPreview(bool hold) { AfxViewportScaler::SetHoldPreview(hold); }
+
+void ScrubHost_EndPlayheadScrub() {
+	if (TimelinePlayhead_Scrubbing()) TimelinePlayhead_EndScrub();
+}
 
 std::string ScrubHost_ClockText() {
 	int tick = 0;

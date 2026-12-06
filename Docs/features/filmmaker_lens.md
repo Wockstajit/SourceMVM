@@ -1,23 +1,23 @@
-# Lens: depth of field, bokeh and lens flare
+# Lens: depth of field, bokeh, lens flare and lens rain
 
 A post pass over the finished world frame. It reads the scene colour and the scene depth the engine
 already produced. It runs after the environment renderer and before the Panorama UI and clean movie
 capture, so it is in every recorded frame and never on the HUD. It is a module of its own
 (`AfxHookSource2/Filmmaker/Lens/`): nothing depends on the environment editor being enabled.
 
-Controls live on the CONFIG panel's **CAMERA** tab as two cards, **DEPTH OF FIELD** and **LENS FLARE**.
-Everything is also a console command: `mirv_filmmaker lens help`.
+Controls live on the CONFIG panel's **CAMERA** tab as three cards, **DEPTH OF FIELD**, **LENS FLARE**
+and **LENS RAIN**. Everything is also a console command: `mirv_filmmaker lens help`.
 
 Each card's **Reset** switches that lens effect off and restores its tuning.
-`lens reset dof|flare|all` does the same. Look presets keep the on/off choice. The bottom
-**RESET CAMERA** also disables both lens effects, along with the rest of the Camera tab.
+`lens reset dof|flare|rain|all` does the same. Look presets keep the on/off choice. The bottom
+**RESET CAMERA** also disables all three lens effects, along with the rest of the Camera tab.
 
 ## The parameter table
 
 Every tunable is one row of `LENS_PARAMS` in [`LensFxMath.h`](../../AfxHookSource2/Filmmaker/Lens/LensFxMath.h)
 (key, range, default, integer or not). That one list drives the enum, the `lens set <key> <value>`
 command, the clamp on every write, the JSON the panel reads (`st.lens`) and the constant buffer the
-shaders see. A new knob is one row. Both effects ship **off**.
+shaders see. A new knob is one row. All three effects ship **off**.
 
 ```text
 mirv_filmmaker lens dof on
@@ -25,6 +25,9 @@ mirv_filmmaker lens preset dof cinematic
 mirv_filmmaker lens dof.focus 350
 mirv_filmmaker lens dof.gamma 8
 mirv_filmmaker lens focus auto
+mirv_filmmaker lens dof.focalLength 135
+mirv_filmmaker lens dof.followFov 1
+mirv_filmmaker lens dof.foreground 0
 mirv_filmmaker lens iris shape polygon
 mirv_filmmaker lens iris mask crescent
 mirv_filmmaker lens iris file C:\shapes\star.png
@@ -45,10 +48,15 @@ case it counts as sitting 30 units from the lens.
 
 **Two ways to say what is sharp.**
 
-- *Lens* (Focus row: Manual or Auto): a thin-lens model of a fixed 50 mm lens. The circle of confusion
-  is `c = f² |d − s| / (N d (s − f))` in millimetres (world units are inches, 25.4 mm), turned into
-  pixels through a 36 mm sensor width, so a wider aperture (lower f-number) blurs more. There is no
-  focal-length setting. Blur strength is the f-stop. **Auto** eases toward whatever sits in the middle
+- *Lens* (Focus row: Manual or Auto): a thin-lens model. The circle of confusion is
+  `c = f² |d − s| / (N d (s − f))` in millimetres (world units are inches, 25.4 mm), turned into
+  pixels through a 36 mm sensor width, so a wider aperture (lower f-number) and a longer focal length
+  both blur more. The focal length `f` is the *Focal length* setting (`dof.focalLength`, 10 to 300 mm,
+  default 50), or with *Follow FOV* (`dof.followFov`) the camera's own (see below). *Foreground blur*
+  (`dof.foreground`, 0 to 100%, default 100) scales the blur in front of the focus distance after the
+  *Largest blur* cap, so 50% halves the foreground blur you see and 0 keeps everything in front of the
+  focus sharp while the background still blurs. It also applies to the weapon with *Blur the weapon*
+  on, since the weapon sits in front of the focus. **Auto** eases toward whatever sits in the middle
   of the screen (a 1×1 GPU pass, nine depth taps, nearest-cluster average, wall-clock so it also pulls
   while paused). *Focus speed* (`dof.focusSpeed`, 0.25 to 30 per second, default 6) is how fast:
   each frame moves `1 - exp(-speed × dt)` of the way (`AutofocusStep`), so a pull takes the same time at
@@ -57,11 +65,24 @@ case it counts as sitting 30 units from the lens.
   perfectly sharp. Past the band the blur grows as it would from the focus distance, moved out by the
   band (`SharpBandDistance`), so it starts from zero at the band's edge.
 - *Zones*: four absolute distances (fully blurred / sharp from / sharp until / fully blurred),
-  smooth-stepped between.
+  smooth-stepped between. The focal length and the foreground blur do not apply.
+
+**Focal length and Follow FOV.** A lens of focal length `f` on a sensor 36 mm wide sees
+`tan(hfov / 2) = 18 / f` across the frame. With *Follow FOV* on, `HorizontalFovDegrees` reads the
+frame's horizontal field of view from the world-to-clip matrix it was drawn with, and
+`FocalLengthForFov` turns it into `f = 18 / tan(hfov / 2)`, held to the 10 to 300 mm range. CS2 states
+`fov` for a 4:3 picture and widens it to the frame's aspect, and the matrix already carries that, so
+the default `fov 90` on a 16:9 frame is 106° across, a 13.5 mm lens with almost no blur. Zooming in
+lengthens the lens: `fov 20` at 16:9 is 26° across, about 77 mm. Because the blur is converted to
+pixels through the same 36 mm width, a followed focal length blurs exactly as much as a real lens
+with that view would. The looks keep the default lens (50 mm, not following, full foreground blur).
+`lens state` reports the last frame's view and lens as `hfov` and `focalNow`; the panel shows them
+next to the switch.
 
 Both cap at *Largest blur* (pixels on a 1080p frame, scaled with the resolution). *Show → Focus*
 paints the sharp region magenta, *Blur map* paints near blur orange and far blur blue, and *Zebra*
 draws diagonal stripes over whatever blurs less than half a pixel, on the finished picture.
+The **Show** control stays above the Focus and Bokeh tabs. Its diagnostic views are live previews.
 
 **Smoke.** CS2 draws smokes without depth, so the depth buffer under a smoke is the wall behind it. A
 smoke used to be blurred at the wall's distance, so the background's blur showed through it instead of
@@ -169,17 +190,19 @@ so they only look like hearts and hexagons once a disc is a few dozen pixels acr
 for example `dof.focus 25`, `dof.fstop 1`, `dof.maxBlur 90`, to get discs 150 px wide.
 
 **Settings.** `dof.on`, `dof.mode` (0 lens, 1 zones), `dof.auto`, `dof.focusSpeed`, `dof.focus`,
-`dof.fstop`, `dof.range`, `dof.maxBlur`, `dof.nearStart`, `dof.nearEnd`, `dof.farStart`, `dof.farEnd`,
+`dof.fstop`, `dof.range`, `dof.followFov`, `dof.focalLength`, `dof.foreground`, `dof.maxBlur`,
+`dof.nearStart`, `dof.nearEnd`, `dof.farStart`, `dof.farEnd`,
 `dof.shape` (0 circle, 1 polygon, 2 star, 3 heart, 4 ring, 5 custom), `dof.blades`, `dof.rotation`,
 `dof.roundness`, `dof.squeeze`, `dof.edge`, `dof.gamma`, `dof.quality` (48 / 96 / 192 taps),
-`dof.weapon`, `dof.debug` (1 blur map, 2 focus, 3 zebra). That is twenty-two settings. These are fixed
-in `LensFxMath.h` (and mirrored in the HLSL): the focal length (50 mm), the autofocus point (screen
-centre), the weapon distance (30 units), the rim width and the Ring hole. Settings are session-local.
+`dof.weapon`, `dof.debug` (1 blur map, 2 focus, 3 zebra). That is twenty-five settings. These are fixed
+in `LensFxMath.h` (and mirrored in the HLSL): the autofocus point (screen centre), the weapon distance
+(30 units), the rim width and the Ring hole. Settings are session-local.
 
-**Panel.** DEPTH OF FIELD has two pages, with at most eight controls on either. *Focus* holds the look,
-the Manual / Auto / Zones row, focus distance (Manual) or focus speed (Auto), aperture and sharp band
-(or the four zone distances), largest blur, blur the weapon (hidden in Zones to keep the page at eight),
-and *Show*. *Bokeh* starts with the gamma,
+**Panel.** DEPTH OF FIELD has two pages. *Focus* holds the look, the Manual / Auto / Zones row, focus
+distance (Manual) or focus speed (Auto), then the aperture, *Follow FOV* (with the lens it gives, for
+example "77 mm at 26°", while the effect runs), *Focal length* (hidden while Follow FOV is on),
+*Foreground blur* and the sharp band, or in Zones the four zone distances instead of all of those, then
+largest blur, blur the weapon (hidden in Zones) and *Show*. *Bokeh* starts with the gamma,
 then the shape and only the adjustments that mean something for it: blades for polygon and star, blade
 curve for polygon, rotation for anything with an orientation, and the custom-shape picker for Custom.
 Squeeze, rim and quality follow.
@@ -205,12 +228,31 @@ the composited picture instead.
 
 **The sun.** The rules below keep only small lights brighter than their surroundings and turn the
 flare down on a frame full of near-white, so a sun on a bright sky never flared. The sun is found
-from the sky instead: its direction is `SolarPosition` on the sky material (where sky.vfx draws its
-disc, read live by `SunFx_RefreshVisibleSun` while the flare is on), else the map's
-`light_environment`. It is projected onto the screen (`SunScreenUv`); a 1×1 pass (`SunPS`) checks
-how much of its disc is open sky (geometry and smoke in front block it); the sun is added to the
-source map past the isolation test (`SunSourceBlob`), and the budget is lifted while it shows.
-*Sun* (`flare.sun`, 0 to 2, default 1) is its strength.
+where it is drawn instead, in this order:
+
+1. With the Environment's sky on, its own sun is the one on screen (CS2's sun sprite is not shown
+   under it), so the flare takes the Environment's sun direction.
+2. Otherwise, the sun disc CS2 drew this frame. Most maps (Dust 2, Mirage and others) paint the sun
+   with a small `csgo_effects` sprite, and their sky material has no `SolarPosition`, so a direction
+   alone gave them no sun at all outside the Environment. Right after CS2 draws a sprite of the
+   disc's shape, `LensSunLocator` draws it again into a 256×128 float target with a pixel shader that
+   keeps only the disc (its `g_flColorBoost` is far above 1; the halo uses 1.0) and writes its screen
+   position. The target's mips average that, so the disc's centre is read on the GPU, with no
+   readback and no stall. A sun moved with the sun or Scene Lights controls is found where it is
+   drawn.
+3. Where no disc was drawn, `SolarPosition` on the sky material (Nuke-style maps draw the disc in
+   sky.vfx; read live by `SunFx_RefreshVisibleSun` while the flare is on), projected onto the screen
+   (`SunScreenUv`).
+
+A map with no sun at all (Office) gets no sun flare. A 1×1 pass (`SunPS`) checks how much of the
+disc is open sky (geometry and smoke in front block it); the sun is added to the source map past the
+isolation test (`SunSourceBlob`), and the budget is lifted while it shows. *Sun* (`flare.sun`, 0 to
+2, default 1) is its strength. `mvm_debug` logs which source the flare used under `lens.sun`.
+
+*Sun only* (`flare.sunOnly`, off by default) leaves the frame's lamps and hot spots out of the source
+map, so the sun is the only light that flares; with no sun on screen there is no flare. A look preset
+keeps it as it was (it says which lights flare, not what the flare looks like); the section's reset
+turns it off.
 
 The flare follows these rules:
 
@@ -273,7 +315,7 @@ The flare follows these rules:
 
 **Settings.** `flare.on`, `flare.intensity` (0 to 2), `flare.threshold` (0.75 to 1, default 0.85),
 `flare.ghosts` (0 to 8), `flare.halo`, `flare.streak`, `flare.streakLen`, `flare.star` (spikes),
-`flare.blades` (3 to 12: ghost shape and spike count), `flare.glow`, `flare.dirt`, `flare.tint`,
+`flare.blades` (3 to 12: ghost shape and spike count), `flare.glow`, `flare.sun`, `flare.sunOnly`, `flare.dirt`, `flare.tint`,
 `flare.streakTint`, `flare.debug` (1 flare only, on black; 2 the budget measure). The two tints are
 indices into palettes in `LensFxMath.h`. `FlareTintColor` holds warm, white, gold, cool, teal, rose,
 violet and ember. `StreakTintColor` holds blue, cyan, white, amber, red and magenta. The console also takes
@@ -284,10 +326,73 @@ rainbow, glow size, dirt scale, edge fade and warp. Settings are session-local.
 
 **Panel.** LENS FLARE has two pages, with at most eight controls on either. *Look* holds the look,
 intensity, source threshold, ghosts, halo, streak, spikes and glow. *Detail* holds streak length, aperture
-blades, lens dirt, the flare colour and streak colour swatches, and *Flare only*.
+blades, lens dirt, and the flare and streak colour swatches. **Flare only** stays above both tabs
+so you can tune either page while viewing the flare on black.
 
 Looks: Cinematic (the defaults), Anamorphic (a long cool streak), Classic (eight ghosts and a ring), Star
 (spikes only), and Dreamy (glow only, with a lower threshold). A look resets the group first.
+
+## Lens rain
+
+Enable **CONFIG → CAMERA → LENS RAIN** to put water on the glass when the scene’s
+**Environment → Weather** is set to Rain or Storm. The lens switch can be off while world rain
+continues. The lens clears outside a placed rain volume, under cover on prepared maps when
+weather shelter is enabled, and whenever rain stops. Scene Keys for weather type and intensity
+drive the same behavior. The Rain and Storm weather looks also set scene fog. Use **Clear** in
+**Environment → Weather & Sky** to remove that look, or lower **Density** under **Height fog**
+in the **Fog** card to keep the rain.
+
+Rain intensity controls how many drops land and how quickly they slide. Small beads can cling
+to the lens. Gravity follows the camera’s roll. Each drop has some sideways drift, and the variation
+increases as the camera moves or turns. Some drops leave irregular streaks along the paths they took.
+The water stays on the glass and thins over time, including after the drop runs off. Larger, diffuse spots soften the image under
+the water. Drops fade in and drain away with the demo clock, so pausing a demo also pauses the
+water. A seek starts a fresh lens for the new shot.
+
+| Control | Key | Range | Default |
+| --- | --- | --- | --- |
+| Enable lens rain | `rain.on` | 0 / 1 | 0 |
+| Amount | `rain.amount` | 0–100% | 26 |
+| Visibility | `rain.visibility` | 0–2× | 1 |
+| Drop size | `rain.size` | 0.3–3× | 0.7 |
+| Slide | `rain.slide` | 0–2× | 1 |
+| Trails | `rain.trails` | 0–1 | 0.3 |
+| Impact | `rain.impact` | 0–2× | 0.35 |
+| Refraction | `rain.refraction` | 0–2× | 0.75 |
+| Softness | `rain.blur` | 0–1 | 0.48 |
+
+**Amount** scales how many drops land. At zero, existing drops finish draining.
+**Visibility** controls the strength of the violet edge tint on droplets and trails. At zero, water
+still bends and softens the scene underneath. **Refraction** controls how far the water displaces
+the image, and **Softness** controls how much detail blurs through it.
+**Drop size** changes the size of water already on the lens. **Slide** controls how quickly water
+moves. **Trails** controls the length and persistence of the water left behind. **Impact** controls
+the extra drops that land as the camera moves forward. Use **Wipe the lens** to clear everything at
+once. The Drizzle, Rain, Storm and
+Windscreen looks set these controls together. Every setting except the switch can be animated
+under `lens.rain.*` in Scene Keys.
+
+**Rain only** shows the droplets and streaks against black. The game image remains visible through
+the water, and the preview makes subpixel droplets easier to inspect. It uses the same scene rain
+and Lens Rain switch as the normal picture. When there is no water on screen, the normal view
+returns automatically. The black surround of CS2's native scope stays dry. Lens preview modes
+suspend during recording.
+
+```text
+mirv_filmmaker environment weather storm
+mirv_filmmaker lens preset rain storm
+mirv_filmmaker lens rain on
+mirv_filmmaker lens rain preview toggle
+mirv_filmmaker lens rain.amount 30
+mirv_filmmaker lens rain clear
+```
+
+Lens rain draws after depth of field and flare, before Beauty capture. Key, Depth and Normal passes
+read the clean scene. The HUD and the console green screen stay clear. See
+[render passes](filmmaker_render_passes.md#lens-effects).
+
+`mvm_debug` reports effective rain intensity, visible drop count, runoff and speed under
+`lens.rain`. The lens rain math tests cover density, size, gravity, camera motion and opacity.
 
 ## Pass list
 
@@ -308,7 +413,9 @@ successful rebuild, and `lens.frame` includes the copied depth dimensions.
 ## Verification
 
 `Automation/tests/lens-fx-math-tests.cpp` pins the parameter table, circle
-of confusion (both lens types), iris boundaries, orientation and kernel, the bokeh-gamma lift and the
+of confusion (both lens types), the focal length (the field of view read from a CS2-style 4:3-widened
+projection, rotated, scaled and off-centre; `f = 18 / tan(hfov / 2)`; Follow FOV), the foreground blur,
+iris boundaries, orientation and kernel, the bokeh-gamma lift and the
 gather LOD, masks, presets and the flare math. The flare math covers the luminance gate and its
 monotonicity in the threshold, the isolation and border fade, the limiter and the bounded blend, ghost
 placement on the source-to-centre line, the halo and spike geometry, the palettes and the panel's
@@ -321,8 +428,10 @@ checks the real shared WIC path for 4,096-by-1 and 1-by-4,096 iris and dirt imag
 `python Automation/verify/compile-lens-shaders.py` compiles every shader entry with fxc exactly as the
 hook does (it parses `ShaderSource()` and `ShaderRequests()` from `LensFx.cpp`), one PASS/FAIL line each.
 A shader typo or constant-buffer slip shows up without launching the game. `mvm_debug` logs `lens.shader`
-(compile), `lens.frame` (target, depth, sample counts, formats, settings) and `lens.focus` (where autofocus
-is sitting). Live captures are under `Automation/runs/lens/`.
+(compile), `lens.frame` (target, depth, sample counts, formats, settings), `lens.focus` (where autofocus
+is sitting) and, in Manual and Auto, `lens.coc`: the frame's horizontal field of view, the focal length
+the shader was given, the foreground setting, and the blur `CircleOfConfusion` gives at 0.5, 0.75, 1, 2,
+4 and 10 times the focus distance and at the sky. Live captures are under `Automation/runs/lens/`.
 
 `LensFlareGpuTests` renders the real shaders against a one-pixel lamp and checks streak continuity, a single
 smooth peak across its width, and a filled ghost interior. Its real 4x MSAA composite cases cover sharp

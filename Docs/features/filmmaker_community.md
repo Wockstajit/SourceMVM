@@ -145,7 +145,7 @@ crash report and prints its first resolved SOURCE:MVM frame, for example
 archived builds resolve. CS2's own modules have no public symbols and stay module+offset.
 Nothing about symbols reaches the player's PC.
 
-### Diagnosing a render stall
+## Diagnosing a render stall
 
 The heartbeat includes `render phase`, its wall-clock `age`, `frameAge` since the last render
 pump boundary, and cumulative render/main `pumps`. Frame percentiles and average hook costs cover
@@ -181,13 +181,13 @@ stacks or identify the cause. A thread waiting in `ntdll` alone is not a diagnos
 analysis, use a debugger and the exact DLL/PDB from the captured build. Never map an older report's
 offset against a newer DLL.
 
-### Download counts
+## Download counts
 
 `python Automation\tools\discord-reports.py stats` prints installer downloads per release, from
 GitHub's public download counts. The launcher itself reports nothing: there is no install or launch
 counter.
 
-### Save reset
+## Save reset
 
 On its first start, a launcher whose `SAVE_EPOCH`
 ([`save-reset.cjs`](../../SourceMovieMakerLauncher/electron/save-reset.cjs)) is newer than
@@ -195,6 +195,7 @@ On its first start, a launcher whose `SAVE_EPOCH`
 (props, Environment scenes and presets, demo projects, caches) and the `filmmaker_*`,
 `cosmetic_profiles.json` and `easter_eggs.json` settings. `bugreports\`, `debuglogs\` and `osu\`
 are kept.
+
 ## The report
 
 The report is a single `.txt` file (not a zip) under 2 MB. It is written to
@@ -246,6 +247,13 @@ the file name and what the report holds, and offers **Show file**, **Don't send*
 **Send** posts the newest reports (at most three) as red **Crash report** cards, each with its
 minidump, and then deletes all of their files. **Don't send** renames them `.declined` and deletes
 their dump; the report text stays on the PC and is never offered again.
+
+**Crashes during startup.** A game that dies at every start never reaches the main menu, so it can
+never show the prompt. The hook still writes the report and its dump: it points the report folder at
+`%APPDATA%\HLAE\bugreports\` when it loads, and the dump writer looks up `dbghelp` at crash time when
+the session has not started yet. When the launcher's startup watch sees the game exit, its error names
+the newest crash report written since the launch, with the report's summary and the `.dmp` beside it,
+so the player has a file to send instead of only `launch.log`.
 
 **The minidump.** At crash time the worker also writes `<base>.dmp` through CS2's own `dbghelp`
 (`MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules`, typically under 1 MB).

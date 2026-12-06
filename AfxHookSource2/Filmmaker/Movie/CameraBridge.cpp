@@ -78,6 +78,11 @@ namespace Filmmaker {
 		g_MirvTime.GetCurrentDemoTick(outDemoTick);
 	}
 
+	bool CameraBridge_GetFractionalDemoTick(double& outTick) {
+		outTick = 0.0;
+		return g_MirvTime.GetFractionalDemoTick(outTick);
+	}
+
 	void CameraBridge_SetCameraPose(double x, double y, double z,
 		double pitch, double yaw, double roll, double fov) {
 		MirvInput* mi = g_MirvInputEx.m_MirvInput;

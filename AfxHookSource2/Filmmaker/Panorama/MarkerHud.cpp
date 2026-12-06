@@ -1,9 +1,11 @@
 #include "MarkerHud.h"
+#include "../Localization/Localization.h"
 
 #include "PanoramaFindPanel.h"
 
 #include "MarkerHudJs.h"
 #include "../Movie/CameraPath.h"
+#include "../Movie/HudBlackout.h"
 #include "../Render/RenderSessionDriver.h" // WantsChromeHidden (capture chrome gate)
 
 #include "../../DeathMsg.h" // AfxHookSource2_GetPanoramaHudPanel + PanoramaUIPanel offsets
@@ -85,7 +87,8 @@ std::string MarkerHud::BuildStateJson() {
 	// (the banner is transformed into the preview rect), so a before-present capture would bake
 	// "CAMERA PATH" / "REPOSITIONING CAMERA #n" straight into the recorded POV or free-cam
 	// frames. Projected per frame, so the UI returns the frame the job leaves the capture states.
-	o << "\"captureHide\":" << (RenderSessionDriver_WantsChromeHidden() ? "true" : "false");
+	// F8's cleared screen hides them the same way (its notices too, such as the AUTO-off hint).
+	o << "\"captureHide\":" << (RenderSessionDriver_WantsChromeHidden() || HudBlackout_Active() ? "true" : "false");
 	o << ",\"mode\":\"" << mode << "\"";
 	o << ",\"menuOpen\":" << (cp.MenuOpen() ? "true" : "false");
 	o << ",\"hudHidden\":" << (cp.HudHidden() ? "true" : "false");
@@ -112,10 +115,14 @@ void MarkerHud::RunFrame() {
 	bool playingDemo = false;
 	if (g_pEngineToClient) {
 		if (auto pDemo = g_pEngineToClient->GetDemoFile())
-			playingDemo = pDemo->IsPlayingDemo();
+			playingDemo = pDemo->IsPlayingDemo() || pDemo->IsDemoPaused();
 	}
 
-	unsigned char* hud = playingDemo ? AfxHookSource2_GetPanoramaHudPanel() : nullptr;
+	unsigned char* liveHud = AfxHookSource2_GetPanoramaHudPanel();
+	if (!liveHud || liveHud != m_hudPanel) {
+		m_bridge.SetContextPanel(nullptr);
+	}
+	unsigned char* hud = playingDemo ? liveHud : nullptr;
 	if (!hud) { // main menu / not playing a demo -> tear down + bail
 		Teardown();
 		return;
@@ -124,6 +131,8 @@ void MarkerHud::RunFrame() {
 		m_hudPanel = hud;
 		m_built = false;
 	}
+	// A language change rebuilds the script, which is what re-reads its text (Localization.h).
+	{ static uint64_t uiEpoch = 0; if (Localization_TakeUiEpoch(uiEpoch)) { m_built = false; } }
 	m_bridge.SetContextPanel(hud);
 
 	if (!BuildIfNeeded())

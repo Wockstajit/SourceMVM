@@ -62,6 +62,12 @@ void CameraBridge_GetDemoClock(double& outDemoTime, int& outDemoTick) {
 	GetCurrentDemoTime(outDemoTime);
 }
 
+// CS:S has no interpolated tick to read: playback uses the whole tick.
+bool CameraBridge_GetFractionalDemoTick(double& outTick) {
+	outTick = 0.0;
+	return false;
+}
+
 // The follow camera turns CS2's path gizmos off when it goes live. CS:S's path overlay hides itself
 // while the follow camera has the view (CameraPath_Overlay), so there is nothing to switch.
 void CameraBridge_SetPathDrawEnabled(bool) {}

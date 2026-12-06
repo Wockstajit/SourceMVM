@@ -18,6 +18,9 @@
 #include "Panorama/FilmmakerMenu.h"
 #include "Panorama/PanoramaBridge.h"
 #include "Panorama/CameraTimelineHud.h"
+#include "Panorama/UiLayout.h"
+#include "Localization/Localization.h"
+#include "Input/Keybinds.h"
 #include "Panorama/CameraEditorHud.h"
 #include "Panorama/ConfigHud.h"
 #include "Panorama/GraphEditorExperimentHud.h"
@@ -30,6 +33,8 @@
 #include "Movie/SceneKeys.h"
 #include "Movie/SceneRig.h"
 #include "Props/Props.h"
+#include "Takes/Takes.h" // "takes": bots that perform what you recorded, in a private match
+#include "SceneEditor/SceneEditor.h"
 #include "Movie/FollowCamera.h"
 #include "Movie/ViewFx.h"
 #include "Movie/SmoothView.h"
@@ -58,11 +63,16 @@
 #include "Demo/DemoKeyframes.h"
 #include "MouseCapture.h"
 #include "Movie/HudBlackout.h"
+#include "Movie/KillFeed.h"
 #include "Cosmetics/CosmeticOverrideSystem.h"
 #include "World/WorldCommand.h" // "world": lighting / atmosphere / weather + update-day health
 #include "Environment/EnvironmentScene.h"
 #include "Heatmap/RoundHeatmap.h" // "heatmap": where the round's players walked, on the floor
 #include "AltEnvironment/AltEnvironment.h" // "altenv": the demo plays on another map
+#include "WorldWarp/WorldWarp.h"
+#include "WorldDecals/WorldDecals.h"
+#include "EffectNodes/EffectNodes.h"
+#include "EventFx/EventFx.h"
 #include "Config/FilmmakerSettingsStore.h"
 #include "Config/EffectsPersistence.h" // "effects": carry EFFECTS settings across a demo change
 #include "Render/RenderCommand.h"
@@ -70,6 +80,7 @@
 #include "Panorama/UiLiveReload.h"
 
 #include "../ClientEntitySystem.h"
+#include "../RenderSystemDX11Hooks.h"
 #include "../WrpConsole.h"
 #include "../../Shared/AfxConsole.h"
 
@@ -150,7 +161,8 @@ void PrintHelp(const char* cmd) {
 		"%s editor [on|off|toggle] - dedicated CAMERA EDITOR workspace (preview + inspector + graph editor).\n"
 		"%s editor scale [on|off|toggle] - TRUE scaled preview viewport (whole frame shrunk, not a crop).\n"
 		"%s dock [native|timeline|toggle] - shared bottom dock: Regular timeline (CS2's bar) or TIMELINE (camera + scene keys).\n"
-		"%s editor hud [hidden|game|full|cycle] - game UI behind the editor: hide all, in-game (radar+HP/ammo, no spectator panel), or full.\n"
+		"%s layout [workspace|modular|toggle] - panels docked beside a scaled preview, or movable windows opened from a bar along the top.\n"
+		"%s editor hud [hidden|game|full|cycle] - game UI behind the editor: hide all, in-game (the player's own HUD: round radar, their crosshair, no spectator panels), or full.\n"
 		"%s editor debug [on|off|toggle] - viewport/HUD debug overlay (window/render-target/viewport numbers; compare vs normal game viewport).\n"
 		"%s config [on|off|toggle] - lightweight CONFIG panel (general UI / display settings, no camera tools).\n"
 		"%s viewfx sway|deadzone [<0-150>|off] - viewmodel-feel modifiers, as an intensity percent.\n"
@@ -174,7 +186,7 @@ void PrintHelp(const char* cmd) {
 		"%s render [...] - camera-editor render workflow (status, range, camera, start, cancel; run for sub-help).\n"
 		"%s window [...] - free window resizing + the live size/aspect-ratio readout (run for sub-help).\n"
 		"%s onboarding [...] - Clippy's onboarding tutorial prototype, also mvm_onboarding (run status for state).\n"
-		, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd
+		, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd
 	);
 }
 
@@ -327,6 +339,14 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 		Filmmaker::Heatmap::RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "altenv")) {
 		Filmmaker::AltEnvironment::RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "worldwarp")) {
+		Filmmaker::WorldWarp_RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "decals")) {
+		Filmmaker::WorldDecals::RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "nodes")) {
+		Filmmaker::EffectNodes::RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "eventfx")) {
+		Filmmaker::EventFx_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "ragdollphys")) {
 		Filmmaker::RagdollPhysics_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "deathanim")) {
@@ -438,6 +458,9 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 	} else if (0 == _stricmp(sub, "community")) {
 		// Main-menu HC Tracker badge and Report Bugs (writes a bug report to send on Discord).
 		Filmmaker::Community_RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "killfeed")) {
+		// The death notices for movies: players shown under other names, only the watched player's kills.
+		Filmmaker::KillFeed_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "blackout")) {
 		// F8's console twin: clear every overlay (ours, the gameplay HUD and the demo bar).
 		// NOT named "hud" -- that subcommand already exists above and toggles only the
@@ -487,8 +510,21 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 	} else if (0 == _stricmp(sub, "rig")) {
 		// Scene object rigs: attach placed lights / meshes / cameras, key their pose, look through.
 		Filmmaker::SceneRig_RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "takes")) {
+		Filmmaker::Takes::RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "props")) {
 		Filmmaker::Props_RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "layout")) {
+		// WORKSPACE (the panels docked beside a scaled preview) or MODULAR (a header bar along the
+		// top and the panels as movable windows over the full-screen game). Panorama/UiLayout.h.
+		Filmmaker::UiLayout_RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "keybind")) {
+		// Rebindable shortcuts (Input/Keybinds.h).
+		Filmmaker::Keybinds_RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "language")) {
+		// The language of the panels: a CS2 language id, or auto to follow the game
+		// (Localization/Localization.h).
+		Filmmaker::Localization_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "dock")) {
 		// The shared bottom dock (REGULAR TIMELINE / CAMERA / GRAPH). One verb, because one dock
 		// is shown by the Camera Editor, the CONFIG panel and the Render workspace.
@@ -570,6 +606,11 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 		Filmmaker::CamPathShake_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "render")) {
 		Filmmaker::Render_RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "sceneeditor")) {
+		Filmmaker::SceneEditor::RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "snapshot")) {
+		if (argc >= 3) RenderSystemDX11_RequestPresentSnapshot(args->ArgV(2));
+		else advancedfx::Warning("usage: %s snapshot <path.bmp>\n", cmd);
 	} else if (0 == _stricmp(sub, "livejs")) {
 		Filmmaker::UiLive_RunCommand(argc, args, cmd);
 	} else {

@@ -59,6 +59,18 @@ Read from `engine2.dll` (Ghidra) and measured:
 When a build fails, the console warning and the crash-report history carry the helper's own last line
 (`FAILED: <reason>`), read from `keyframed.dem.log` beside the copy. The log is deleted after each run.
 
+**Memory and retries.** The helper runs beside the game, so it is kept small and capped. It decodes one
+frame at a time and streams the copy to disk. A 445 MB demo peaks at about 1.05 GB, down from 2 GB.
+It starts only when the disk has about 2.5 times the demo free and the PC still has the helper's cap
+plus 2 GB of commit free. It runs in a job capped at about three times the demo (1 to 6 GB), and the
+job ends it if the game closes first. A failed build is not repeated on every marker change or reopen:
+
+- The helper's own verdict (exit 1, `FAILED: <reason>`) is stored in `keyframed.dem.failed` beside the
+  copies, with the demo and helper stamps. That demo is not rebuilt until one of them changes, or
+  until opening another demo clears its folder.
+- No room to run, a run that ran out of its cap, and a read or write that failed (exit 3, say a disk
+  that filled up after the check) are retried after 10 minutes in the same session.
+
 **One copy.** Only the demo you have open keeps a keyframed copy. Opening a demo deletes every other demo's copy, along with its marker, log and unfinished build. That happens whether or not the opened demo needs a build. A copy that is open in another game instance stays until it is free. `repaired.dem` copies are never pruned.
 
 ## Dense keyframes around the shot
@@ -113,7 +125,7 @@ During a seek the engine builds no scene frame for many presents, but it keeps p
 - **Other seeks:** CS2's own bar seeks on click and release, and other tools seek too. A seek in flight is judged every frame (`JudgeSeek`). If the world moved past the range between where the seek started and its target, or below it farther than a full packet's reach (or parked there 30 frames in a row), or the demo plays on away from the target for 12 frames in a row, or nothing moved for 20 frames on a keyframed copy (240 without keyframes), the seek is dropped. The controller then aims again from where the world is. A settle step that lands outside its range is dropped the same way.
 - One command is in flight at a time, and the newest drag position always wins. `demo_pause` is a toggle, so a pause is only ever sent while the demo is playing.
 
-**The fractional clock.** The world's demo time is `curtime × 64 − offset`. Paused on a whole tick, it reads exactly `tick + offset` (the demo's server start tick; 3173 in `ragdolls.dem`). Paused between ticks, it holds the fraction, and while playing it advances continuously. The offset is learned whenever the demo sits paused on a whole tick. MirvTime's `interpolation_amount` reads 0 in CS2, so it cannot be used. `mirv_filmmaker scrub` prints the raw clock.
+**The fractional clock.** The world's demo time is `curtime × 64 − offset`. Paused on a whole tick, it reads exactly `tick + offset` (the demo's server start tick; 3173 in `ragdolls.dem`). Paused between ticks, it holds the fraction, and while playing it advances continuously. The time is that clock minus the offset, not the tick plus a fraction: at full speed the demo tick runs up to a frame ahead of the interpolated clock (measured 2026-11-07, it sometimes moves two ticks in one frame), and tick-plus-fraction jittered by up to a tick. The tick only teaches the offset. Paused exactly on a whole tick it is exact; otherwise the first sample sets it, which can be a tick off while playing until the next pause on a whole tick. A clock more than a second of ticks off the learned offset is another demo and relearns. Between those, the time is as smooth as the client clock and never steps back while playing. MirvTime's `interpolation_amount` reads 0 in CS2, so it cannot be used. One clock serves the whole hook: `CMirvTime::GetFractionalDemoTick` (`AfxHookSource2/Filmmaker/Movie/DemoClockMath.h`, tested by `DemoClockMathTests`). The Environment draws weather, storm flashes and light cues on it too. `GetCurrentDemoTime` keeps whole ticks. `mirv_filmmaker scrub` prints the raw clock.
 
 The camera timeline sends its drag position with two decimals, so slow drags stay smooth instead of snapping tick by tick.
 

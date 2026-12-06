@@ -1,0 +1,2434 @@
+#define NOMINMAX
+#include "Takes.h"
+
+#include "ActorAnimations.h"
+#include "TakesHud.h"
+#include "TakesMath.h"
+#include "TakesServer.h"
+
+#include "../Debug/MvmDebugLog.h"
+#include "../Environment/MapCollisionGrid.h"
+#include "../Movie/CameraBridge.h"
+#include "../Panorama/PanoramaBridge.h"
+#include "../Platform/AtomicFile.h"
+#include "../Platform/JsonBuilder.h"
+#include "../Props/ClientEntitySpawn.h"
+#include "../Props/Props.h"
+#include "../Config/PracticeSessionFlag.h"
+#include "../../WrpConsole.h"
+#include "../../hlaeFolder.h"
+#include "../../../Shared/AfxConsole.h"
+#include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
+#include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
+#include "../../../Deps/release/prop/cs2/sdk_src/public/icvar.h" // sv_maxspeed, read before an animation overrides it
+
+#include <Windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+extern SOURCESDK::CS2::ISource2EngineToClient *g_pEngineToClient;
+
+namespace Filmmaker::SceneEditor { void OnRecordingFinished(int newTrackIdx); }
+
+namespace Filmmaker::Takes {
+namespace {
+
+enum class Phase {
+	Idle,       // nothing plays; bots, if any, stand still
+	WaitBots,   // bot_add was sent; waiting for them to join
+	WaitSpawn,  // bringing back whoever is dead; the match may also still be leaving warmup
+	Running,    // the scene clock runs
+	Finished,   // one pass played and looping is off; bots stand where their takes ended
+};
+
+const char *PhaseName(Phase p) {
+	switch (p) {
+	case Phase::Idle: return "idle";
+	case Phase::WaitBots: return "adding bots";
+	case Phase::WaitSpawn: return "spawning";
+	case Phase::Running: return "playing";
+	case Phase::Finished: return "finished";
+	}
+	return "?";
+}
+
+// Whether a bot is held to the recorded path, on top of replaying the input.
+enum class FollowMode { Auto, On, Off };
+
+struct Actor {
+	int track = -1;
+	uint32_t controllerHandle = 0xffffffffu;
+	void *pawn = nullptr; // refreshed every frame; compared, never dereferenced from the hooks
+	bool started = false;
+	size_t nextInventory = 0;
+	float lastPitch = 0, lastYaw = 0;
+	std::vector<std::string> pendingGive;
+	std::vector<uint32_t> heldWeapons; // every gun this bot has held this pass; what it dropped is cleared before the next one
+	std::string spawnModel;            // what it wore when it joined, for when a chosen model is taken off again
+	// How close the performance stays to the recording. Reset each pass; `takes status` prints them.
+	float maxDrift = 0;
+	float lastDrift = 0;
+	int corrections = 0;
+	int fed = 0;
+	int deaths = 0;
+	bool wasAlive = false;
+};
+
+struct RecordingState {
+	bool active = false;
+	bool armed = false; // starts with the scene, once the player and the bots are up
+	Track track;
+	std::vector<std::string> lastWeapons;
+	void *pawn = nullptr;
+	int startTick = 0;
+	std::vector<uint8_t> scratch;
+};
+
+struct State {
+	std::recursive_mutex mutex;
+	Scene scene;
+	Phase phase = Phase::Idle;
+	bool loop = false;
+	FollowMode follow = FollowMode::Auto;
+	bool noSpread = false;     // weapon_accuracy_nospread
+	int recoilRandom = 100;    // percent of each weapon's shipped recoil variance
+	bool recoilApplied = false;
+	bool settingsLoaded = false;
+	int housekeepingTick = -1000000;
+	bool setupDone = false;
+	bool trace = false;         // every bot command to the debug log
+	float driftLimit = 0.0f;   // units; off by default, a snap is visible and an unforced bot stays within 0.1 of its take
+	int tailTicks = 64;        // the scene holds its last moment this long before looping
+	std::vector<Actor> actors;
+	RecordingState rec;
+	int sceneStartTick = 0;
+	int phaseStartTick = 0;
+	int lastRespawnTick = -1000000;
+	int lastJoinTick = -1000000;
+	int passes = 0;
+	int botsRequested = 0;
+	std::string message;
+	std::string demoName;
+	bool demoRecording = false;
+	bool demoStopAtEnd = false;
+	bool demoPending = false;  // starts with the next pass
+	bool thirdPerson = false;  // third-person preview mode for live animation performance
+	std::string animGiven;     // the weapon Play-on-me last gave, so it is not given (and dropped) again
+	std::string animWeapon = "auto"; // what Play-on-me equips: auto (what the clip was posed for), keep, or a weapon
+	int appliedMaxSpeed = -1;  // last sv_maxspeed written (-1 = untouched; 0 = movement locked)
+	float savedMaxSpeed = 320.0f; // sv_maxspeed as it was before the first override, put back when playback ends
+	std::string lastMap;
+	bool scrubPreviewActive = false;
+	int scrubPreviewTick = 0;
+	bool reopenSceneEditorOnRecFinish = false;
+} g;
+
+std::filesystem::path SettingsFile() {
+	return std::filesystem::path(GetHlaeRoamingAppDataFolderW()) / L"source_mvm" / L"takes" / L"settings.txt";
+}
+
+const char *FollowName(FollowMode m) { return m == FollowMode::On ? "on" : m == FollowMode::Off ? "off" : "auto"; }
+
+void SaveSettings() {
+	if (PracticeSession_Active()) return;
+	std::error_code ec;
+	const std::filesystem::path file = SettingsFile();
+	std::filesystem::create_directories(file.parent_path(), ec);
+	std::ostringstream out;
+	out << "loop " << (g.loop ? 1 : 0) << "\nfollow " << FollowName(g.follow)
+	    << "\nnospread " << (g.noSpread ? 1 : 0) << "\nrecoilrandom " << g.recoilRandom << "\n";
+	WriteFileAtomic(file.wstring(), out.str());
+}
+
+void LoadSettings() {
+	if (g.settingsLoaded) return;
+	g.settingsLoaded = true;
+	std::ifstream in(SettingsFile());
+	std::string key, value;
+	while (in >> key >> value) {
+		if (key == "loop") g.loop = value != "0";
+		else if (key == "follow") g.follow = value == "on" ? FollowMode::On : value == "off" ? FollowMode::Off : FollowMode::Auto;
+		else if (key == "nospread") g.noSpread = value != "0";
+		else if (key == "recoilrandom") g.recoilRandom = (std::max)(0, (std::min)(100, atoi(value.c_str())));
+	}
+}
+
+void Exec(const char *cmd) {
+	if (g_pEngineToClient) g_pEngineToClient->ExecuteClientCmd(0, cmd, true);
+}
+
+void Execf(const char *fmt, ...) {
+	char buf[1024];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	Exec(buf);
+}
+
+// sv_maxspeed as the server has it now, so an animation that overrides it can put it back.
+float ReadMaxSpeedCvar() {
+	using namespace SOURCESDK::CS2;
+	if (!g_pCVar) return 320.0f;
+	ConVarHandle h = g_pCVar->FindConVar("sv_maxspeed", false);
+	if (!h.IsValid()) return 320.0f;
+	const Cvar_s *cv = g_pCVar->GetCvar(h.Get());
+	if (!cv || cv->m_eVarType != EConVarType_Float32) return 320.0f;
+	return cv->m_Value.m_flValue;
+}
+
+void ApplyMaxSpeed(int wantMax) {
+	if (g.appliedMaxSpeed < 0) g.savedMaxSpeed = ReadMaxSpeedCvar();
+	Execf("sv_maxspeed %d", wantMax);
+	g.appliedMaxSpeed = wantMax;
+}
+
+void RestoreMaxSpeed() {
+	if (g.appliedMaxSpeed < 0) return;
+	Execf("sv_maxspeed %g", g.savedMaxSpeed);
+	g.appliedMaxSpeed = -1;
+}
+
+// Which inventory slot (slotN) holds a weapon, so the one just given is the one drawn.
+int SlotForWeapon(const char *weapon) {
+	static const char *const kPistols[] = {"weapon_deagle", "weapon_revolver", "weapon_glock", "weapon_usp_silencer", "weapon_hkp2000",
+	                                       "weapon_p250", "weapon_fiveseven", "weapon_tec9", "weapon_cz75a", "weapon_elite"};
+	static const char *const kGrenades[] = {"weapon_hegrenade", "weapon_flashbang", "weapon_smokegrenade", "weapon_molotov",
+	                                        "weapon_incgrenade", "weapon_decoy"};
+	for (const char *p : kPistols) if (0 == _stricmp(weapon, p)) return 2;
+	for (const char *gr : kGrenades) if (0 == _stricmp(weapon, gr)) return 4;
+	if (0 == _strnicmp(weapon, "weapon_knife", 12) || 0 == _stricmp(weapon, "weapon_bayonet")) return 3;
+	return 1;
+}
+
+bool PlayingDemo() {
+	if (g_pEngineToClient) {
+		if (auto *demo = g_pEngineToClient->GetDemoFile()) return demo->IsPlayingDemo() || demo->IsDemoPaused();
+	}
+	return false;
+}
+
+// The map a match is on. The main menu is a real level with a local server of its own, called <empty>.
+std::string CurrentMap() {
+	const char *name = g_pEngineToClient ? g_pEngineToClient->GetLevelNameShort() : nullptr;
+	if (!name || 0 == strcmp(name, "<empty>")) return "";
+	return name;
+}
+
+void Say(const char *fmt, ...) {
+	char buf[512];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	g.message = buf;
+	advancedfx::Message("takes: %s\n", buf);
+	MvmDebugLog_Linef("takes", "%s", buf);
+}
+
+// The rules a recorded scene needs: rounds that never end by themselves, nobody kicked, money for
+// whatever the player buys, and damage from everyone so any bot can be the one who dies. Warmup ending
+// is the only restart this feature ever causes, and only when the match is still in warmup: a warmup
+// brings the dead back by itself, which would undo every kill.
+void ApplySetup() {
+	if (g.setupDone) return;
+	g.setupDone = true;
+	static const char *const kSetup[] = {
+		"mirv_cvar_unlock_sv_cheats",
+		"sv_cheats 1",
+		"mp_warmup_end",
+		"mp_ignore_round_win_conditions 1",
+		"mp_roundtime 60",
+		"mp_roundtime_defuse 60",
+		"mp_roundtime_hostage 60",
+		"mp_freezetime 0",
+		"mp_team_intro_time 0",
+		"mp_round_restart_delay 0",
+		"mp_join_grace_time 30", // its maximum; Server::Respawn relies on it
+		"mp_maxrounds 999", // 0 counts every round as the half: the restart that ends warmup would swap the teams
+		"mp_timelimit 0",
+		"mp_halftime 0",
+		"mp_match_can_clinch 0",
+		"mp_autokick 0",
+		"mp_tkpunish 0",
+		"mp_autoteambalance 0",
+		"mp_limitteams 0",
+		"mp_friendlyfire 1",
+		"mp_solid_teammates 0", // a performing bot must not be stopped by the player or another take
+		"mp_give_player_c4 0",
+		"mp_buy_anywhere 1",
+		"mp_buytime 99999",
+		"mp_startmoney 65535",
+		"mp_maxmoney 65535",
+		"mp_afterroundmoney 65535",
+		"ammo_grenade_limit_total 6",
+		"sv_hibernate_when_empty 0",
+		"bot_quota_mode normal",
+		"bot_quota 0",
+		"bot_join_after_player 0",
+		"bot_auto_vacate 0",
+		// What a recorded demo needs: nothing held back, and every tick written.
+		"tv_delay 0",
+		"tv_delaymapchange 0",
+		"tv_snapshotrate 64",
+		"tv_autorecord 0",
+		"tv_advertise_watchable 0",
+	};
+	for (const char *cmd : kSetup) Exec(cmd);
+	Execf("weapon_accuracy_nospread %d", g.noSpread ? 1 : 0);
+}
+
+Actor *ActorByPawn(void *pawn) {
+	for (Actor &a : g.actors)
+		if (a.pawn == pawn) return &a;
+	return nullptr;
+}
+
+// -- Recording ----------------------------------------------------------------------------------------
+
+void WeaponClasses(void *pawn, std::vector<std::string> &out) {
+	std::vector<void *> weapons;
+	Server::ListWeapons(pawn, weapons);
+	out.clear();
+	for (void *w : weapons) out.emplace_back(Server::ClassNameOf(w));
+	std::sort(out.begin(), out.end());
+}
+
+void BeginRecordingNow(void *hostPawn) {
+	RecordingState &r = g.rec;
+	r.armed = false;
+	r.active = true;
+	r.pawn = hostPawn;
+	r.startTick = Server::TickCount();
+	r.track.team = uint8_t(Server::Team(hostPawn));
+	r.track.health = Server::Health(hostPawn);
+	r.track.armor = Server::Armor(hostPawn);
+	r.track.helmet = Server::HasHelmet(hostPawn) ? 1 : 0;
+	WeaponClasses(hostPawn, r.lastWeapons);
+	r.track.startWeapons.clear();
+	for (const std::string &w : r.lastWeapons) r.track.startWeapons.push_back(InternName(r.track.names, w));
+	Say("recording %s", r.track.name.c_str());
+}
+
+// The server just ran one of the player's commands.
+void RecordCommand(void *pawn, void *cmd) {
+	RecordingState &r = g.rec;
+	if (!Server::SerializeCmd(cmd, r.scratch)) return;
+	Track &t = r.track;
+	TickSample s;
+	Server::Pose(pawn, s.pos, s.vel);
+	const CmdSummary summary = SummarizeCmd(r.scratch.data(), r.scratch.size());
+	s.pitch = summary.pitch;
+	s.yaw = summary.yaw;
+	s.flags = kTickAlive;
+	if (void *active = Server::ActiveWeapon(pawn)) s.activeWeapon = InternName(t.names, Server::ClassNameOf(active));
+	s.cmdOffset = uint32_t(t.cmds.size());
+	s.cmdSize = uint32_t(r.scratch.size());
+	t.cmds.insert(t.cmds.end(), r.scratch.begin(), r.scratch.end());
+	const uint32_t tick = uint32_t(t.ticks.size());
+	if (tick > 0 && MovedWithoutInput(t.ticks.back().pos, t.ticks.back().vel, s.pos, s.vel, g.scene.tickRate)) s.flags |= kTickJumped;
+	t.ticks.push_back(s);
+	// What the player picked up, bought, threw or dropped since the last command.
+	std::vector<std::string> now;
+	WeaponClasses(pawn, now);
+	if (now != r.lastWeapons) {
+		for (const std::string &w : now) {
+			const auto was = std::count(r.lastWeapons.begin(), r.lastWeapons.end(), w);
+			const auto is = std::count(now.begin(), now.end(), w);
+			for (auto i = was; i < is; ++i) t.inventory.push_back({tick, InternName(t.names, w), 1});
+		}
+		for (const std::string &w : r.lastWeapons) {
+			const auto was = std::count(r.lastWeapons.begin(), r.lastWeapons.end(), w);
+			const auto is = std::count(now.begin(), now.end(), w);
+			if (was > is && (&w == &r.lastWeapons.front() || *(&w - 1) != w))
+				for (auto i = is; i < was; ++i) t.inventory.push_back({tick, InternName(t.names, w), 0});
+		}
+		r.lastWeapons = std::move(now);
+	}
+}
+
+// -- Saving --------------------------------------------------------------------------------------------
+
+std::filesystem::path SceneFolder(const std::string &map) {
+	return std::filesystem::path(GetHlaeRoamingAppDataFolderW()) / L"source_mvm" / L"takes" /
+	       std::filesystem::u8path(SafeFileName(map));
+}
+
+bool SaveScene(const std::string &name) {
+	const std::string map = g.scene.map.empty() ? CurrentMap() : g.scene.map;
+	std::error_code ec;
+	const std::filesystem::path folder = SceneFolder(map);
+	std::filesystem::create_directories(folder, ec);
+	const std::filesystem::path file = folder / std::filesystem::u8path(SafeFileName(name) + ".mvmtakes");
+	const std::vector<uint8_t> bytes = SerializeScene(g.scene);
+	const std::string payload(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+	return WriteFileAtomic(file.wstring(), payload) == ERROR_SUCCESS;
+}
+
+bool LoadScene(const std::string &name, Scene &scene) {
+	const std::filesystem::path file = SceneFolder(CurrentMap()) / std::filesystem::u8path(SafeFileName(name) + ".mvmtakes");
+	std::ifstream in(file, std::ios::binary);
+	if (!in) return false;
+	const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	return ParseScene(bytes.data(), bytes.size(), scene);
+}
+
+void Autosave() {
+	if (!g.scene.tracks.empty() || !g.scene.objects.empty()) {
+		SaveScene("_last");
+		return;
+	}
+	// An emptied scene: the autosave goes too, or the next map load brings back what was just deleted.
+	// Only once this map's autosave was read (EnsureSceneForMap); before that an empty scene means
+	// "not loaded yet", and the file is the user's work.
+	const std::string map = CurrentMap();
+	if (map.empty() || map != g.lastMap) return;
+	std::error_code ec;
+	std::filesystem::remove(SceneFolder(map) / std::filesystem::u8path(SafeFileName("_last") + ".mvmtakes"), ec);
+}
+
+// -- Placed objects ------------------------------------------------------------------------------------
+
+// Everything this feature puts in the world through ent_create.
+struct WorldSpawn {
+	std::string key;   // stable: the scene object's name, or solid_<prop id>
+	std::string model;
+	float pos[3] = {0, 0, 0};
+	float ang[3] = {0, 0, 0};
+	float scale = 1.0f;
+	bool solid = true;
+	bool invisible = false; // a collider under a client-side prop, which is what gets drawn
+	std::string Signature() const {
+		char text[160];
+		snprintf(text, sizeof(text), "%.2f %.2f %.2f %.2f %.2f %.2f %.3f %d %d", pos[0], pos[1], pos[2], ang[0], ang[1], ang[2], scale, solid ? 1 : 0, invisible ? 1 : 0);
+		return model + " " + text;
+	}
+};
+
+WorldSpawn FromObject(const SceneObject &o) {
+	WorldSpawn w;
+	w.key = o.name;
+	w.model = o.model;
+	std::memcpy(w.pos, o.pos, sizeof(w.pos));
+	std::memcpy(w.ang, o.ang, sizeof(w.ang));
+	w.scale = o.scale;
+	w.solid = o.solid;
+	return w;
+}
+
+// What each thing is called in the world right now. ent_remove finds its target when the deferred
+// kill runs, so a new copy under the old name would die with the old one: every copy gets its own.
+struct LiveWorldSpawn {
+	std::string liveName;
+	std::string signature;
+};
+std::map<std::string, LiveWorldSpawn> g_live;
+int g_spawnGeneration = 0;
+// A model's first spawn can land before its load does, and the entity silently never appears. So
+// every spawn is checked a moment later and sent again if it is not there.
+struct SpawnCheck {
+	WorldSpawn spawn;
+	int checkAtTick = 0;
+	int tries = 0;
+};
+std::vector<SpawnCheck> g_spawnChecks;
+constexpr int kSpawnCheckTicks = 24;
+constexpr int kSpawnMaxTries = 8;
+
+void RemoveLive(const std::string &key) {
+	const auto it = g_live.find(key);
+	if (it == g_live.end()) return;
+	Execf("ent_remove %s", it->second.liveName.c_str());
+	g_live.erase(it);
+	g_spawnChecks.erase(std::remove_if(g_spawnChecks.begin(), g_spawnChecks.end(), [&](const SpawnCheck &c) { return c.spawn.key == key; }),
+	                    g_spawnChecks.end());
+}
+
+void SendSpawn(const WorldSpawn &w) {
+	// Resident first: the client draws the ERROR model for anything the level did not load, and the
+	// server has no physics hull for it. Both modules share this one resource system.
+	Props::PrecacheModel(w.model.c_str());
+	const auto old = g_live.find(w.key);
+	if (old != g_live.end()) Execf("ent_remove %s", old->second.liveName.c_str());
+	const std::string live = "mvm_" + w.key + "_" + std::to_string(++g_spawnGeneration);
+	g_live[w.key] = {live, w.Signature()};
+	// ent_create takes its keyvalues the way a map would give them, so there is no spawner to find.
+	// Solid 6 is SOLID_VPHYSICS: the model's own physics hull. Render mode is an enum taken by name.
+	Execf("ent_create prop_dynamic { \"targetname\" \"%s\" \"model\" \"%s\" \"solid\" \"%d\" "
+	      "\"origin\" \"%.3f %.3f %.3f\" \"angles\" \"%.3f %.3f %.3f\" \"modelscale\" \"%.3f\" \"rendermode\" \"%s\" }",
+	      live.c_str(), w.model.c_str(), w.solid ? 6 : 0, w.pos[0], w.pos[1], w.pos[2], w.ang[0], w.ang[1], w.ang[2], w.scale, w.invisible ? "kRenderNone" : "kRenderNormal");
+}
+
+void ArmSpawnCheck(const WorldSpawn &w, int tries) {
+	g_spawnChecks.erase(std::remove_if(g_spawnChecks.begin(), g_spawnChecks.end(), [&](const SpawnCheck &c) { return c.spawn.key == w.key; }),
+	                    g_spawnChecks.end());
+	g_spawnChecks.push_back({w, Server::TickCount() + kSpawnCheckTicks, tries});
+}
+
+void SpawnWorld(const WorldSpawn &w) {
+	SendSpawn(w);
+	ArmSpawnCheck(w, 0);
+}
+
+void PumpSpawnChecks() {
+	if (g_spawnChecks.empty()) return;
+	const int tick = Server::TickCount();
+	for (size_t i = 0; i < g_spawnChecks.size();) {
+		const SpawnCheck check = g_spawnChecks[i];
+		if (tick < check.checkAtTick && tick >= check.checkAtTick - kSpawnCheckTicks * 2) {
+			++i;
+			continue;
+		}
+		g_spawnChecks.erase(g_spawnChecks.begin() + i);
+		const auto live = g_live.find(check.spawn.key);
+		if (live == g_live.end() || Server::FindByTargetName(live->second.liveName.c_str())) continue;
+		if (check.tries + 1 >= kSpawnMaxTries) {
+			Say("could not place %s: it did not load", check.spawn.model.c_str());
+			continue;
+		}
+		MvmDebugLog_Linef("takes.object", "%s missing after try %d, spawning again", check.spawn.key.c_str(), check.tries + 1);
+		SendSpawn(check.spawn);
+		ArmSpawnCheck(check.spawn, check.tries + 1);
+	}
+}
+
+// Anything of ours a round restart took away comes back, from warmup ending or one the player sent.
+// Walks the entity list, so it is only called a few times a second, and only with something placed.
+void RestoreMissingWorld() {
+	if (g_live.empty()) return;
+	for (const auto &entry : g_live) {
+		bool pending = false;
+		for (const SpawnCheck &c : g_spawnChecks) pending = pending || c.spawn.key == entry.first;
+		if (pending || Server::FindByTargetName(entry.second.liveName.c_str())) continue;
+		for (const SceneObject &o : g.scene.objects) {
+			if (o.name == entry.first) {
+				SpawnWorld(FromObject(o));
+				return; // g_live changed under the loop
+			}
+		}
+		// A solid prop's collider: dropping the record makes SyncSolidProps send it again.
+		const std::string key = entry.first;
+		g_live.erase(key);
+		return;
+	}
+}
+
+// The scene's objects that are not in the world yet, such as after loading a saved scene.
+void SpawnMissingObjects() {
+	for (const SceneObject &o : g.scene.objects)
+		if (!g_live.count(o.name)) SpawnWorld(FromObject(o));
+}
+
+// Keeps one invisible collider under each solid placed prop, following its pose.
+void SyncSolidProps() {
+	std::vector<SolidProp> want;
+	Props_CollectSolid(want);
+	if (!want.empty()) {
+		// ent_create is a cheat command; a solid prop can be switched on before any take exists.
+		ApplySetup();
+	}
+	std::vector<std::string> keys;
+	for (const SolidProp &prop : want) {
+		WorldSpawn w;
+		w.key = "solid_" + std::to_string(prop.id);
+		w.model = prop.model;
+		std::memcpy(w.pos, prop.pos, sizeof(w.pos));
+		std::memcpy(w.ang, prop.ang, sizeof(w.ang));
+		w.scale = prop.scale;
+		w.invisible = true;
+		keys.push_back(w.key);
+		const auto live = g_live.find(w.key);
+		if (live == g_live.end() || live->second.signature != w.Signature()) SpawnWorld(w);
+	}
+	std::vector<std::string> gone;
+	for (const auto &entry : g_live) {
+		if (entry.first.rfind("solid_", 0) == 0 && std::find(keys.begin(), keys.end(), entry.first) == keys.end()) gone.push_back(entry.first);
+	}
+	for (const std::string &key : gone) RemoveLive(key);
+}
+
+// Gun randomness: scaled on every weapon the player and the bots hold. The weapon data blocks are
+// shared per class, so this only costs a walk over a few weapons now and then.
+void ApplyRecoilRandomness() {
+	if (g.recoilRandom != 100) g.recoilApplied = true;
+	// Once anything was scaled this keeps running at 100% too: each class goes back as it is next held.
+	if (!g.recoilApplied) return;
+	const float scale = g.recoilRandom / 100.0f;
+	auto apply = [&](void *pawn) {
+		std::vector<void *> weapons;
+		if (pawn) Server::ListWeapons(pawn, weapons);
+		for (void *w : weapons) Server::SetRecoilRandomness(w, scale);
+	};
+	void *host = Server::HostController();
+	apply(host ? Server::PawnOf(host) : nullptr);
+	for (const Actor &a : g.actors) apply(a.pawn);
+}
+
+// -- Playing -------------------------------------------------------------------------------------------
+
+void *ActorPawn(const Actor &a) {
+	void *controller = Server::EntityFromHandle(a.controllerHandle);
+	return controller ? Server::PawnOf(controller) : nullptr;
+}
+
+// Pairs each enabled take with a bot on its team. Returns how many takes still have none.
+int AssignBots() {
+	// Actors for takes that went away are dropped; their bots go back to the free pool.
+	g.actors.erase(std::remove_if(g.actors.begin(), g.actors.end(), [](const Actor &a) {
+		return a.track < 0 || a.track >= int(g.scene.tracks.size()) || !g.scene.tracks[a.track].enabled ||
+		       !Server::EntityFromHandle(a.controllerHandle);
+	}), g.actors.end());
+	int missing = 0;
+	const int maxClients = Server::MaxClients();
+	for (int ti = 0; ti < int(g.scene.tracks.size()); ++ti) {
+		const Track &t = g.scene.tracks[ti];
+		if (!t.enabled) continue;
+		bool assigned = false;
+		for (const Actor &a : g.actors) assigned = assigned || a.track == ti;
+		if (assigned) continue;
+		void *found = nullptr;
+		for (int slot = 0; slot < maxClients && !found; ++slot) {
+			void *c = Server::ControllerBySlot(slot);
+			if (!c || !Server::ControllerIsBot(c) || Server::Team(c) != t.team) continue;
+			const uint32_t handle = Server::HandleOf(c);
+			bool taken = false;
+			for (const Actor &a : g.actors) taken = taken || a.controllerHandle == handle;
+			if (!taken) found = c;
+		}
+		if (!found) {
+			++missing;
+			continue;
+		}
+		Actor a;
+		a.track = ti;
+		a.controllerHandle = Server::HandleOf(found);
+		a.pawn = Server::PawnOf(found); // from here on the AI skips it
+		g.actors.push_back(a);
+		Server::SetPlayerName(found, t.name.c_str());
+		MvmDebugLog_Linef("takes.assign", "track=%d name=%s controller=%p", ti, t.name.c_str(), found);
+	}
+	return missing;
+}
+
+int CountTeamBots(int team) {
+	int n = 0;
+	const int maxClients = Server::MaxClients();
+	for (int slot = 0; slot < maxClients; ++slot) {
+		void *c = Server::ControllerBySlot(slot);
+		if (c && Server::ControllerIsBot(c) && Server::Team(c) == team) ++n;
+	}
+	return n;
+}
+
+void RequestMissingBots() {
+	int wantT = 0, wantCt = 0;
+	for (const Track &t : g.scene.tracks) {
+		if (!t.enabled) continue;
+		(t.team == 2 ? wantT : wantCt)++;
+	}
+	const int haveT = CountTeamBots(2), haveCt = CountTeamBots(3);
+	// bot_add raises the quota by itself, so it starts from what is here now.
+	Execf("bot_quota %d", haveT + haveCt);
+	for (int i = haveT; i < wantT; ++i) Exec("bot_add_t");
+	for (int i = haveCt; i < wantCt; ++i) Exec("bot_add_ct");
+}
+
+// Only performers stay: an AI bot left over from the match would run through the shot.
+void KickExtraBots() {
+	const int maxClients = Server::MaxClients();
+	for (int slot = 0; slot < maxClients; ++slot) {
+		void *c = Server::ControllerBySlot(slot);
+		if (!c || !Server::ControllerIsBot(c) || Server::Team(c) < 2) continue; // SourceTV sits on no team
+		const uint32_t handle = Server::HandleOf(c);
+		bool performing = false;
+		for (const Actor &a : g.actors) performing = performing || a.controllerHandle == handle;
+		// Never bot_kick, even with a name: it kicks SourceTV along with the bot, and no demo can be
+		// recorded after that. A client's slot is its user id.
+		if (!performing) Execf("kickid %d", slot);
+	}
+	// Now exactly the performers: the quota neither adds to them nor picks one of them to kick.
+	Execf("bot_quota %d", int(g.actors.size()));
+}
+
+// Gives what is not already held. DestroyWeapons leaves a knife, and a pawn cannot carry two: the
+// spare would be dropped at its feet.
+void GiveMissing(void *pawn, const std::vector<std::string> &weapons, const std::string &active) {
+	for (const std::string &w : weapons) {
+		if (Server::FindWeapon(pawn, w.c_str())) continue;
+		void *item = Server::Give(pawn, w.c_str(), w == active);
+		MvmDebugLog_Linef("takes.equip", "pawn=%p weapon=%s item=%p", pawn, w.c_str(), item);
+	}
+}
+
+// What the take held on its first tick, with this bot's swaps.
+void EquipForStart(const Track &t, void *pawn) {
+	Server::DestroyWeapons(pawn);
+	std::string active;
+	if (!t.ticks.empty() && t.ticks[0].activeWeapon < t.names.size()) active = SwappedWeapon(t, t.names[t.ticks[0].activeWeapon]);
+	std::vector<std::string> weapons;
+	for (uint16_t n : t.startWeapons)
+		if (n < t.names.size()) weapons.push_back(SwappedWeapon(t, t.names[n]));
+	GiveMissing(pawn, weapons, active);
+	if (t.armor > 0) Server::Give(pawn, t.helmet ? "item_assaultsuit" : "item_kevlar", false);
+	Server::SetArmor(pawn, t.armor);
+}
+
+// Makes this bot look like a person to Customize in a demo: an id on the player, and on each gun.
+void StampIdentity(const Track &t, const Actor &a, void *pawn) {
+	const uint64_t id = PerformerSteamId(t.name);
+	if (void *controller = Server::EntityFromHandle(a.controllerHandle)) Server::SetSteamId(controller, id);
+	std::vector<void *> weapons;
+	Server::ListWeapons(pawn, weapons);
+	for (void *w : weapons) Server::SetOriginalOwner(w, id);
+}
+
+void ApplyAgentModel(const Track &t, const Actor &a, void *pawn) {
+	const std::string &model = t.agentModel.empty() ? a.spawnModel : t.agentModel;
+	if (model.empty() || model == Server::ModelOf(pawn)) return;
+	Props::PrecacheModel(model.c_str());
+	Server::SetModel(pawn, model.c_str());
+}
+
+void StartActor(Actor &a) {
+	const Track &t = g.scene.tracks[a.track];
+	void *pawn = ActorPawn(a);
+	a.pawn = pawn;
+	if (!pawn || t.ticks.empty()) return;
+	// The game refused to bring it back. Handing a corpse weapons and a position would help nothing.
+	if (!Server::Alive(pawn)) {
+		Say("%s could not come back, so it sits this one out", t.name.c_str());
+		return;
+	}
+	// Again each pass: a bot that was still joining when it was assigned took its profile's name back.
+	if (void *controller = Server::EntityFromHandle(a.controllerHandle)) Server::SetPlayerName(controller, t.name.c_str());
+	if (a.spawnModel.empty()) a.spawnModel = Server::ModelOf(pawn);
+	const TickSample &first = t.ticks[0];
+	float startPos[3], startVel[3], startYaw = first.yaw;
+	TransformTrackSample(t, first, startPos, startVel, startYaw);
+	const float angles[3] = {first.pitch, startYaw, 0};
+	// At the speed the take starts at. From a standstill, a take started on the move stays a whole
+	// acceleration behind the recording for its entire length: about 47 units at a run.
+	Server::Teleport(pawn, startPos, angles, startVel);
+	Server::SetHealth(pawn, t.health > 0 ? t.health : 100);
+	ApplyAgentModel(t, a, pawn);
+	EquipForStart(t, pawn);
+	StampIdentity(t, a, pawn);
+	a.started = true;
+	a.nextInventory = 0;
+	a.lastPitch = first.pitch;
+	a.lastYaw = startYaw;
+	a.pendingGive.clear();
+	a.maxDrift = 0;
+	a.lastDrift = 0;
+	a.corrections = 0;
+	a.fed = 0;
+	a.wasAlive = true;
+	MvmDebugLog_Linef("takes.start", "track=%s pawn=%p pos=(%.1f %.1f %.1f) ticks=%d", t.name.c_str(), pawn, startPos[0], startPos[1], startPos[2], int(t.ticks.size()));
+}
+
+// What the last pass left in the world: guns the bots dropped, and grenades still in the air or burning.
+// A gun a person picked up has an owner again, and stays theirs.
+void ClearLeftovers() {
+	for (Actor &a : g.actors) {
+		for (const uint32_t handle : a.heldWeapons) {
+			void *weapon = Server::EntityFromHandle(handle);
+			if (weapon && !Server::OwnerOf(weapon)) Server::RemoveEntity(weapon);
+		}
+		a.heldWeapons.clear();
+	}
+	static const char *const kThrown[] = {"smokegrenade_projectile", "molotov_projectile", "hegrenade_projectile", "flashbang_projectile", "decoy_projectile", "inferno"};
+	for (int i = 0; i < 16384; ++i) {
+		void *e = Server::EntityFromIndex(i);
+		if (!e) continue;
+		const char *name = Server::ClassNameOf(e);
+		for (const char *thrown : kThrown)
+			if (0 == strcmp(name, thrown)) Server::RemoveEntity(e);
+	}
+}
+
+// Brings back whoever a pass needs. A dead player comes back where they fell, so they stay in the area
+// they were working in. True when someone had to be respawned.
+bool BringBackTheDead() {
+	bool any = false;
+	for (Actor &a : g.actors) {
+		void *controller = Server::EntityFromHandle(a.controllerHandle);
+		void *pawn = controller ? Server::PawnOf(controller) : nullptr;
+		if (!controller || (pawn && Server::Alive(pawn))) continue;
+		any = true;
+		Server::Respawn(controller);
+	}
+	void *host = Server::HostController();
+	void *hostPawn = host ? Server::PawnOf(host) : nullptr;
+	if (host && Server::Team(host) >= 2 && !(hostPawn && Server::Alive(hostPawn))) {
+		float at[3], vel[3];
+		const bool known = hostPawn && Server::Pose(hostPawn, at, vel);
+		any = true;
+		if (Server::Respawn(host) && known) {
+			const float still[3] = {0, 0, 0};
+			Server::Teleport(Server::PawnOf(host), at, nullptr, still);
+		}
+	}
+	return any;
+}
+
+// The team menu's switch waits for the next round, and once takes are set up the round does not end. The
+// player would sit dead on their old team for the whole of it.
+void ApplyPendingTeamSwitch() {
+	if (!g.setupDone) return;
+	void *host = Server::HostController();
+	if (!host) return;
+	const int pending = Server::PendingTeam(host);
+	if (pending >= 2 && pending != Server::Team(host)) Server::JoinTeam(host, pending);
+}
+
+void WaitForSpawns() {
+	ApplyPendingTeamSwitch();
+	KickExtraBots();
+	ClearLeftovers();
+	for (Actor &a : g.actors) a.started = false;
+	g.phaseStartTick = Server::TickCount();
+	g.lastRespawnTick = g.phaseStartTick - 1000;
+	g.lastJoinTick = g.phaseStartTick - 1000;
+	g.phase = Phase::WaitSpawn;
+}
+
+void BeginPass() {
+	ApplySetup();
+	const int missing = AssignBots();
+	if (missing > 0) {
+		RequestMissingBots();
+		g.phase = Phase::WaitBots;
+		g.phaseStartTick = Server::TickCount();
+		return;
+	}
+	WaitForSpawns();
+}
+
+void SyncPerformersFromScene(ActorAnim::CompanionSequence *outComp = nullptr) {
+	ActorAnim::ClearPerformers();
+	for (size_t i = 0; i < g.scene.tracks.size(); ++i) {
+		const Track &t = g.scene.tracks[i];
+		if (!t.enabled || t.animCues.empty()) continue;
+		int ctrlSlot = -1;
+		for (const Actor &a : g.actors) {
+			if (a.track == int(i) && a.controllerHandle) { ctrlSlot = int(a.controllerHandle & 0x7fffu); break; }
+		}
+		const uint64_t sid = PerformerSteamId(t.name);
+		ActorAnim::SetPerformer(sid, t.delayTicks, t.placedActor, t.animCues, ctrlSlot);
+		if (outComp) {
+			ActorAnim::CompanionActor ca;
+			ca.steamId = sid;
+			ca.name = t.name;
+			ca.delayTicks = t.delayTicks;
+			ca.placedActor = t.placedActor;
+			ca.cues = t.animCues;
+			outComp->actors.push_back(std::move(ca));
+		}
+	}
+}
+
+void StartScene() {
+	++g.passes;
+	void *host = Server::HostController();
+	void *hostPawn = host ? Server::PawnOf(host) : nullptr;
+	for (Actor &a : g.actors) StartActor(a);
+	SpawnMissingObjects();
+	g.sceneStartTick = Server::TickCount() + 1;
+	g.phase = Phase::Running;
+	ActorAnim::CompanionSequence comp;
+	comp.demoStartTick = g.sceneStartTick;
+	SyncPerformersFromScene(&comp);
+	ActorAnim::SetSceneElapsed(0.0, true);
+	if (g.demoPending) {
+		g.demoPending = false;
+		g.demoRecording = true;
+		g.demoStopAtEnd = true;
+		Execf("tv_record %s", g.demoName.c_str());
+		if (!comp.actors.empty()) ActorAnim::SaveCompanionForDemo(g.demoName, comp);
+		Say("recording demo %s", g.demoName.c_str());
+	}
+	if (g.rec.armed) {
+		if (hostPawn && Server::Alive(hostPawn)) BeginRecordingNow(hostPawn);
+		else {
+			g.rec.armed = false;
+			g.phase = Phase::Idle;
+			Say("could not start recording: you are not in the round");
+			return;
+		}
+	}
+	MvmDebugLog_Linef("takes.pass", "pass %d: %d bots, %.1f seconds", g.passes, int(g.actors.size()), SceneLengthTicks(g.scene) / g.scene.tickRate);
+}
+
+void StopDemoIfAny() {
+	if (!g.demoRecording) return;
+	Exec("tv_stoprecord");
+	g.demoRecording = false;
+	g.demoStopAtEnd = false;
+	Say("demo saved: %s.dem", g.demoName.c_str());
+}
+
+bool GotvRunning() {
+	const int maxClients = Server::MaxClients();
+	for (int slot = 0; slot < maxClients; ++slot) {
+		void *c = Server::ControllerBySlot(slot);
+		if (c && Server::Team(c) < 2 && 0 == strcmp(Server::PlayerName(c), "SourceTV")) return true;
+	}
+	return false;
+}
+
+void FinishRecording() {
+	RecordingState &r = g.rec;
+	r.active = false;
+	r.armed = false;
+	int recordedIdx = -1;
+	if (r.track.ticks.size() < 8) {
+		Say("recording dropped: nothing was captured");
+	} else {
+		g.scene.map = CurrentMap();
+		g.scene.tracks.push_back(std::move(r.track));
+		recordedIdx = int(g.scene.tracks.size()) - 1;
+		const Track &t = g.scene.tracks.back();
+		Say("%s kept: %.1f seconds. Press Play to see it.", t.name.c_str(), t.ticks.size() / g.scene.tickRate);
+		Autosave();
+	}
+	r.track = Track{};
+	r.pawn = nullptr;
+	// F7 plays it. Any bot that played along stays where it is now.
+	g.phase = Phase::Idle;
+	if (g.reopenSceneEditorOnRecFinish) {
+		g.reopenSceneEditorOnRecFinish = false;
+		SceneEditor::OnRecordingFinished(recordedIdx);
+	}
+}
+
+// The bot's command for this tick. Runs on the server's frame.
+bool OnBotBuildCmd(void *pawn, void *cmd) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	Actor *a = ActorByPawn(pawn);
+	if (!a || a->track < 0 || a->track >= int(g.scene.tracks.size())) return false;
+	const Track &t = g.scene.tracks[a->track];
+	const int tick = Server::TickCount();
+	const uint32_t handle = Server::HandleOf(pawn);
+	TrackFrame frame;
+	if (g.phase == Phase::Running && a->started) frame = FrameForSceneTick(t, tick - g.sceneStartTick);
+	if (frame.kind != FrameKind::Playing) {
+		const std::vector<uint8_t> idle = BuildIdleCmd(tick, handle, a->lastPitch, a->lastYaw);
+		Server::ParseCmd(cmd, idle.data(), idle.size());
+		Server::SetCmdNumber(cmd, tick);
+		return true;
+	}
+	const TickSample &s = t.ticks[frame.index];
+	float sPos[3], sVel[3], sYaw = s.yaw;
+	TransformTrackSample(t, s, sPos, sVel, sYaw);
+	if (frame.index > 0) {
+		const TickSample &before = t.ticks[frame.index - 1];
+		float beforePos[3], beforeVel[3], beforeYaw = before.yaw;
+		TransformTrackSample(t, before, beforePos, beforeVel, beforeYaw);
+		float pos[3], vel[3];
+		if (before.flags & kTickJumped) {
+			// The recording itself moved here without walking, so this is the one 1-to-1 teleport.
+			const float angles[3] = {before.pitch, beforeYaw, 0};
+			Server::Teleport(pawn, beforePos, angles, beforeVel);
+		} else if (Server::Pose(pawn, pos, vel)) {
+			const float drift = Distance3(pos, beforePos);
+			a->lastDrift = drift;
+			a->maxDrift = (std::max)(a->maxDrift, drift);
+			// A different gun runs at a different speed, a placed actor has authored root motion, or the
+			// Scene Editor moved/rotated this take in 3D space, so move cleanly along the transformed path.
+			const bool follow = g.follow == FollowMode::On || t.placedActor || HasSpatialOffset(t) ||
+			                    (g.follow == FollowMode::Auto && !t.weaponSwaps.empty());
+			if (follow && drift > 0.01f) {
+				Server::SetAbsOrigin(pawn, beforePos);
+			} else if (ShouldCorrectDrift(drift, g.driftLimit)) {
+				Server::Teleport(pawn, beforePos, nullptr, beforeVel);
+				++a->corrections;
+				MvmDebugLog_Linef("takes.drift", "track=%s frame=%d drift=%.2f", t.name.c_str(), frame.index, drift);
+			}
+		}
+	}
+	CmdRewrite rewrite;
+	rewrite.clientTick = tick;
+	rewrite.pawnHandle = handle;
+	rewrite.stripAttack = t.holdFire;
+	rewrite.yawOffset = t.offsetYaw;
+	rewrite.hasEye = Server::EyePosition(pawn, rewrite.eye);
+	if (s.activeWeapon < t.names.size()) {
+		const std::string &wanted = SwappedWeapon(t, t.names[s.activeWeapon]);
+		void *active = Server::ActiveWeapon(pawn);
+		if (!active || wanted != Server::ClassNameOf(active)) {
+			// weaponselect is an entity index, as in the game's own bot_mimic copy.
+			if (void *owned = Server::FindWeapon(pawn, wanted.c_str())) rewrite.weaponSelect = int32_t(Server::HandleOf(owned) & 0x7fff);
+		}
+	}
+	const std::vector<uint8_t> bytes = s.cmdSize
+	    ? RewriteCmdForBot(t.cmds.data() + s.cmdOffset, s.cmdSize, rewrite)
+	    : BuildIdleCmd(tick, handle, s.pitch, sYaw);
+	if (bytes.empty()) return false;
+	Server::ParseCmd(cmd, bytes.data(), bytes.size());
+	Server::SetCmdNumber(cmd, tick);
+	a->lastPitch = s.pitch;
+	a->lastYaw = sYaw;
+	++a->fed;
+	return true;
+}
+
+// The server ran a command for this pawn.
+void OnCommandRan(void *pawn, void *cmd) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	if (g.rec.active && pawn == g.rec.pawn) {
+		RecordCommand(pawn, cmd);
+		return;
+	}
+	if (!g.trace || !MvmDebugLog_Active() || g.phase != Phase::Running) return;
+	Actor *a = ActorByPawn(pawn);
+	if (!a || a->track < 0 || a->track >= int(g.scene.tracks.size())) return;
+	const Track &t = g.scene.tracks[a->track];
+	const TrackFrame f = FrameForSceneTick(t, Server::TickCount() - g.sceneStartTick);
+	if (f.kind != FrameKind::Playing) return;
+	const TickSample &s = t.ticks[f.index];
+	float pos[3], vel[3];
+	if (!Server::Pose(pawn, pos, vel)) return;
+	std::vector<uint8_t> ran;
+	Server::SerializeCmd(cmd, ran);
+	const CmdSummary c = SummarizeCmd(ran.data(), ran.size());
+	const CmdSummary r = SummarizeCmd(t.cmds.data() + s.cmdOffset, s.cmdSize);
+	MvmDebugLog_LinefAlways("takes.trace",
+		"frame=%d bot pos=(%.2f %.2f %.2f) vel=(%.1f %.1f %.1f) take pos=(%.2f %.2f %.2f) vel=(%.1f %.1f %.1f) d=%.2f "
+		"btn=%llx/%llx fwd=%.2f/%.2f left=%.2f/%.2f up=%.2f/%.2f yaw=%.2f/%.2f sub=%d/%d hist=%d/%d weapon=%s/%s",
+		f.index, pos[0], pos[1], pos[2], vel[0], vel[1], vel[2], s.pos[0], s.pos[1], s.pos[2], s.vel[0], s.vel[1], s.vel[2], Distance3(pos, s.pos),
+		(unsigned long long)c.buttons, (unsigned long long)r.buttons, c.forward, r.forward, c.left, r.left, c.up, r.up, c.yaw, r.yaw,
+		c.subtickMoves, r.subtickMoves, c.historyEntries, r.historyEntries,
+		Server::ClassNameOf(Server::ActiveWeapon(pawn)), s.activeWeapon < t.names.size() ? t.names[s.activeWeapon].c_str() : "-");
+}
+
+bool OnSkipBotThink(void *pawn) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	return ActorByPawn(pawn) != nullptr;
+}
+
+bool EnsureHooks() {
+	if (!Server::Resolve()) {
+		Say("not available: %s", Server::ResolveError());
+		return false;
+	}
+	if (Server::HooksInstalled()) return true;
+	Server::Hooks hooks;
+	hooks.botBuildCmd = OnBotBuildCmd;
+	hooks.commandRan = OnCommandRan;
+	hooks.skipBotThink = OnSkipBotThink;
+	if (!Server::InstallHooks(hooks)) {
+		Say("could not hook the server: %s", Server::ResolveError());
+		return false;
+	}
+	return true;
+}
+
+// A scene belongs to one map. Arriving on another brings back what was last made there.
+void EnsureSceneForMap() {
+	const std::string map = CurrentMap();
+	if (map.empty() || map == g.lastMap) return;
+	const bool changed = !g.lastMap.empty();
+	g.lastMap = map;
+	g.setupDone = false;
+	if (changed) {
+		g.phase = Phase::Idle;
+		g.rec = RecordingState{};
+		g.actors.clear();
+		g.scene = Scene{};
+		g_live.clear();
+		g_spawnChecks.clear();
+	}
+	if (g.scene.tracks.empty() && g.scene.objects.empty()) {
+		Scene saved;
+		if (LoadScene("_last", saved)) g.scene = std::move(saved);
+	}
+	if (g.scene.map.empty()) g.scene.map = map;
+}
+
+// Private matches only. A demo has no server here, and anything online has none we own.
+bool CanUseHere(bool quiet = false) {
+	if (PlayingDemo()) {
+		if (!quiet) Say("takes work in a private match, not in demo playback");
+		return false;
+	}
+	if (CurrentMap().empty() || !Server::Active()) {
+		if (!quiet) Say("start a private match first");
+		return false;
+	}
+	return true;
+}
+
+void DoRecord(const char *name) {
+	if (!CanUseHere() || !EnsureHooks()) return;
+	EnsureSceneForMap();
+	if (g.rec.active) {
+		Say("already recording %s", g.rec.track.name.c_str());
+		return;
+	}
+	ApplySetup();
+	// Buying is part of a take, and nothing here starts a new round to hand out mp_startmoney.
+	if (void *host = Server::HostController()) Server::SetMoney(host, 65535);
+	g.rec = RecordingState{};
+	g.rec.track.name = (name && *name) ? name : NextTakeName(g.scene.tracks);
+	g.scene.map = CurrentMap();
+	// The player stays exactly where they are. Takes already recorded start over with this one, so
+	// they line up. Bots go to their own start points, which is why the player walks to the area first.
+	g.rec.armed = true;
+	BeginPass();
+}
+
+void DoStopRecording() {
+	if (g.rec.active || g.rec.armed) FinishRecording();
+}
+
+void DoPlay() {
+	if (!CanUseHere() || !EnsureHooks()) return;
+	EnsureSceneForMap();
+	if (g.scene.tracks.empty()) {
+		// A round never ends by itself once takes are set up, so nothing else would revive the player.
+		if (g.setupDone) ApplyPendingTeamSwitch();
+		if (g.setupDone && BringBackTheDead()) Say("You are back. Press Record for a take.");
+		else Say("nothing to play yet: record a take first");
+		return;
+	}
+	g.passes = 0;
+	BeginPass();
+}
+
+void DoStop() {
+	// A "Record demo" that never reached its pass is called off with it, or the next plain Play
+	// would start recording a demo nobody asked for.
+	g.demoPending = false;
+	if (g.rec.active || g.rec.armed) {
+		DoStopRecording();
+		return;
+	}
+	g.phase = Phase::Idle;
+	StopDemoIfAny();
+	Say("Stopped. Bots stay where they are, and Play starts over.");
+}
+
+void PumpActors(int frameTick) {
+	for (Actor &a : g.actors) {
+		void *pawn = ActorPawn(a);
+		a.pawn = pawn;
+		if (!pawn) continue;
+		const bool alive = Server::Alive(pawn);
+		if (a.wasAlive && !alive) ++a.deaths;
+		a.wasAlive = alive;
+		if (!alive || !a.started || a.track < 0 || a.track >= int(g.scene.tracks.size())) continue;
+		const Track &t = g.scene.tracks[a.track];
+		std::vector<void *> held;
+		Server::ListWeapons(pawn, held);
+		for (void *w : held) {
+			const uint32_t handle = Server::HandleOf(w);
+			if (std::find(a.heldWeapons.begin(), a.heldWeapons.end(), handle) == a.heldWeapons.end()) a.heldWeapons.push_back(handle);
+		}
+		// What the player picked up or bought in this take. Commands do not carry those, so the bot
+		// is handed them at the same moment. Thrown grenades leave by themselves.
+		const int local = frameTick - t.delayTicks;
+		while (a.nextInventory < t.inventory.size() && int(t.inventory[a.nextInventory].tick) <= local) {
+			const InventoryEvent &e = t.inventory[a.nextInventory++];
+			if (e.added && e.name < t.names.size()) {
+				const std::string &weapon = SwappedWeapon(t, t.names[e.name]);
+				if (!Server::FindWeapon(pawn, weapon.c_str())) {
+					void *item = Server::Give(pawn, weapon.c_str(), false);
+					MvmDebugLog_Linef("takes.give", "track=%s tick=%d weapon=%s item=%p", t.name.c_str(), local, weapon.c_str(), item);
+					StampIdentity(t, a, pawn);
+				}
+			}
+		}
+	}
+}
+
+} // namespace
+
+bool Recording() { return g.rec.active; }
+
+std::atomic<int> g_pendingKey{0};
+std::atomic<bool> g_keyRepeat{false}; // the WM_KEYDOWN being handled is an auto-repeat (NoteKeyRepeat)
+
+bool HandleKey(unsigned vkey, bool down) {
+	constexpr unsigned kF6 = 0x75, kF7 = 0x76;
+	if (vkey != kF6 && vkey != kF7) return false;
+	if (PlayingDemo() || CurrentMap().empty() || !Server::Active()) return false;
+	// One action per press. Windows repeats WM_KEYDOWN while a key is held, and each repeat used to
+	// count as a new press: holding F6 started, dropped and restarted the recording over and over.
+	// The repeat comes from the key message itself (NoteKeyRepeat), not from a held flag cleared on
+	// the release: a release that arrives while the pause menu or the ReShade overlay owns the input
+	// never reaches this function, and a flag left set would swallow every later press.
+	if (down && !g_keyRepeat.load(std::memory_order_relaxed)) g_pendingKey.store(int(vkey), std::memory_order_relaxed);
+	return true;
+}
+
+void NoteKeyRepeat(bool repeat) { g_keyRepeat.store(repeat, std::memory_order_relaxed); }
+
+std::string HudLine(bool &recording) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	recording = g.rec.active;
+	if (PlayingDemo()) return "";
+	char text[96];
+	const float rate = g.scene.tickRate > 0 ? g.scene.tickRate : 64.0f;
+	auto clock = [](float seconds, char *out, size_t size) {
+		const int s = (std::max)(0, int(seconds));
+		snprintf(out, size, "%d:%02d", s / 60, s % 60);
+	};
+	char a[16], b[16];
+	if (g.rec.active) {
+		clock(g.rec.track.ticks.size() / rate, a, sizeof(a));
+		snprintf(text, sizeof(text), "REC %s  F6 to stop", a);
+		return text;
+	}
+	if (g.phase == Phase::WaitBots) return "Adding bots...";
+	if (g.phase == Phase::WaitSpawn) return "Getting ready...";
+	// Rounds do not end once takes are set up, so being dead would otherwise look like being stuck.
+	if (g.setupDone && (g.phase == Phase::Idle || g.phase == Phase::Finished)) {
+		void *host = Server::HostController();
+		void *pawn = host ? Server::PawnOf(host) : nullptr;
+		if (host && Server::Team(host) >= 2 && !(pawn && Server::Alive(pawn)))
+			return g.scene.tracks.empty() ? "You are dead. F7 brings you back" : "You are dead. F7 plays and brings you back";
+	}
+	if (g.phase == Phase::Running) {
+		const int length = SceneLengthTicks(g.scene);
+		clock((std::min)(Server::TickCount() - g.sceneStartTick, length) / rate, a, sizeof(a));
+		clock(length / rate, b, sizeof(b));
+		snprintf(text, sizeof(text), g.demoRecording ? "DEMO %s / %s" : "PLAYING %s / %s  F7 to stop", a, b);
+		return text;
+	}
+	return "";
+}
+
+uint8_t ClassifyServerWeapon(void *weapon) {
+	const char *cls = weapon ? Server::ClassNameOf(weapon) : nullptr;
+	if (!cls || !cls[0]) return 0; // WeaponClass::None
+	if (std::strstr(cls, "knife") || std::strstr(cls, "bayonet") || 0 == strcmp(cls, "weapon_c4") || 0 == strcmp(cls, "weapon_taser"))
+		return 0; // None
+	if (0 == strcmp(cls, "weapon_hegrenade") || 0 == strcmp(cls, "weapon_flashbang") ||
+	    0 == strcmp(cls, "weapon_smokegrenade") || 0 == strcmp(cls, "weapon_molotov") ||
+	    0 == strcmp(cls, "weapon_incgrenade") || 0 == strcmp(cls, "weapon_decoy"))
+		return 3; // Grenade
+	if (0 == strcmp(cls, "weapon_deagle") || 0 == strcmp(cls, "weapon_glock") ||
+	    0 == strcmp(cls, "weapon_usp_silencer") || 0 == strcmp(cls, "weapon_hkp2000") ||
+	    0 == strcmp(cls, "weapon_p250") || 0 == strcmp(cls, "weapon_elite") ||
+	    0 == strcmp(cls, "weapon_fiveseven") || 0 == strcmp(cls, "weapon_tec9") ||
+	    0 == strcmp(cls, "weapon_cz75a") || 0 == strcmp(cls, "weapon_revolver"))
+		return 2; // Pistol
+	return 1; // Rifle
+}
+
+void RunMainThreadFrame() {
+	RunHudFrame();
+	if (ActorAnim::LocalActive() && Server::Resolve() && Server::Active()) {
+		void *hostCtrl = Server::HostController();
+		void *hostPawn = hostCtrl ? Server::PawnOf(hostCtrl) : nullptr;
+		float hp[3] = {}, hv[3] = {};
+		bool havePose = false;
+		if (hostPawn) {
+			ActorAnim::SetLocalEquippedWeaponClass(ClassifyServerWeapon(Server::ActiveWeapon(hostPawn)));
+			float pitch = 0.f, yaw = 0.f;
+			havePose = Server::Pose(hostPawn, hp, hv);
+			Server::EyeAngles(hostPawn, pitch, yaw);
+			const float rad = yaw * 0.0174532925f;
+			const float fx = std::cos(rad), fy = std::sin(rad);
+			const float rx = fy, ry = -fx;
+			ActorAnim::SetLocalMotion(hv[0] * fx + hv[1] * fy, hv[0] * rx + hv[1] * ry,
+			                          Server::IsWalking(hostPawn), Server::IsDucking(hostPawn));
+
+			// Drive world-space HL:A root motion (e.g. explosion stagger/dodge) into the physics pawn
+			// when a non-locomotion root-motion clip plays and the user isn't actively steering faster.
+			float rmLocal[2] = {};
+			if (havePose && ActorAnim::SampleLocalRootVelocity(rmLocal) &&
+			    (hv[0] * hv[0] + hv[1] * hv[1] < 2500.f)) {
+				const float wx = rmLocal[0] * fx - rmLocal[1] * fy;
+				const float wy = rmLocal[0] * fy + rmLocal[1] * fx;
+				const float rootVel[3] = {wx, wy, hv[2]};
+				Server::Teleport(hostPawn, nullptr, nullptr, rootVel);
+			}
+		}
+		const float wantMaxF = ActorAnim::DesiredLocalMaxSpeed();
+		if (wantMaxF > 0.f) {
+			const int wantMax = int(std::round(wantMaxF));
+			if (g.appliedMaxSpeed < 0 || std::abs(wantMax - g.appliedMaxSpeed) >= 2) ApplyMaxSpeed(wantMax);
+		} else {
+			RestoreMaxSpeed();
+		}
+	} else {
+		RestoreMaxSpeed();
+	}
+	// GOTV is what records every player at full rate, and its master only starts with a map. So it
+	// is asked for on the first frame, before any private match or workshop map loads. It costs a
+	// spectator slot on a local server and does nothing for demo playback.
+	static bool gotvAsked = false;
+	if (!gotvAsked && g_pEngineToClient) {
+		gotvAsked = true;
+		Exec("tv_enable 1");
+		Exec("tv_autorecord 0");
+	}
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	const int key = g_pendingKey.exchange(0, std::memory_order_relaxed);
+	if (key == 0x75) {
+		if (g.rec.active || g.rec.armed) DoStop();
+		else DoRecord("");
+	} else if (key == 0x76) {
+		// Pressed again after a take ended by itself, it plays from the start.
+		if (g.rec.active || g.rec.armed || (g.phase != Phase::Idle && g.phase != Phase::Finished)) DoStop();
+		else DoPlay();
+	}
+	// Solid props are the one thing that wants this pump with no take in sight, so they get a cheap
+	// test here: a demo or a match without them returns straight away.
+	const bool solid = !PlayingDemo() && Props_AnySolid();
+	if (g.phase == Phase::Idle && !g.setupDone && !g.rec.active && !g.rec.armed && g_spawnChecks.empty() && !solid && g_live.empty() && !g.recoilApplied && g.recoilRandom == 100 && !g.scrubPreviewActive) return;
+	if (PlayingDemo() || CurrentMap().empty() || !Server::Active()) {
+		// The map or the match went away under us.
+		g.rec = RecordingState{};
+		g.actors.clear();
+		g.phase = Phase::Idle;
+		g.setupDone = false;
+		g.demoRecording = false;
+		g.demoPending = false;
+		g_spawnChecks.clear();
+		g_live.clear();
+		return;
+	}
+	PumpSpawnChecks();
+	const int tick = Server::TickCount();
+	// A few times a second is plenty for things a person changes by hand.
+	if (tick < g.housekeepingTick || tick - g.housekeepingTick >= 20) {
+		g.housekeepingTick = tick;
+		EnsureSceneForMap();
+		ApplyPendingTeamSwitch();
+		RestoreMissingWorld();
+		SyncSolidProps();
+		ApplyRecoilRandomness();
+	}
+	void *host = Server::HostController();
+	void *hostPawn = host ? Server::PawnOf(host) : nullptr;
+	if (g.rec.active) {
+		// The pawn can be replaced under a recording (a respawn); dying ends the take where it is.
+		if (!hostPawn || !Server::Alive(hostPawn)) {
+			Say("you died: take ends here");
+			FinishRecording();
+			return;
+		}
+		g.rec.pawn = hostPawn;
+	}
+	switch (g.phase) {
+	case Phase::WaitBots: {
+		const int missing = AssignBots();
+		if (missing == 0) {
+			WaitForSpawns();
+		} else if (tick - g.phaseStartTick > 64 * 8) {
+			Say("could not add %d bot%s (is the server full?)", missing, missing == 1 ? "" : "s");
+			g.phase = Phase::Idle;
+			g.rec.armed = false;
+			g.demoPending = false;
+		}
+		break;
+	}
+	case Phase::WaitSpawn: {
+		// Still on the team screen, where a match with nobody on a team also sits in freeze time for
+		// good. The game can ignore this while it is loading, so it is sent again.
+		if (g.rec.armed && host && Server::Team(host) < 2 && tick - g.lastJoinTick >= 64) {
+			g.lastJoinTick = tick;
+			Exec("jointeam 3");
+		}
+		// Warmup ending restarts the round, which moves everyone. Nothing starts until that has passed.
+		if (Server::MatchSettling()) {
+			Server::HurryMatch();
+			if (tick - g.phaseStartTick <= 64 * 30) break;
+			Say("the match stayed in warmup, starting anyway");
+		}
+		// A bot from the old match may have been kicked under its assignment.
+		if (AssignBots() > 0) {
+			RequestMissingBots();
+			g.phase = Phase::WaitBots;
+			g.phaseStartTick = tick;
+			break;
+		}
+		if (tick - g.lastRespawnTick >= 16 && BringBackTheDead()) g.lastRespawnTick = tick;
+		bool ready = tick - g.lastRespawnTick >= 4; // the game hands out its own weapons right after a spawn
+		for (const Actor &a : g.actors) {
+			void *pawn = ActorPawn(a);
+			ready = ready && pawn && Server::Alive(pawn);
+		}
+		if (g.rec.armed) ready = ready && hostPawn && Server::Alive(hostPawn);
+		if (ready || tick - g.phaseStartTick > 64 * 10) StartScene();
+		break;
+	}
+	case Phase::Running: {
+		const int sceneTick = tick - g.sceneStartTick;
+		const float rate = g.scene.tickRate > 0 ? g.scene.tickRate : 64.0f;
+		ActorAnim::SetSceneElapsed(double(sceneTick) / double(rate), true);
+		PumpActors(sceneTick);
+		if (g.rec.active) break; // a take being recorded sets the length
+		const int length = SceneLengthTicks(g.scene);
+		// A loop or a demo holds the last moment for a beat. A plain pass is over when it is over.
+		if (g.demoRecording && g.demoStopAtEnd && sceneTick >= length + g.tailTicks) {
+			StopDemoIfAny();
+			g.phase = Phase::Finished;
+			break;
+		}
+		if (g.demoRecording) break;
+		// Hold only while at least one enabled take is a placed actor looping an animation. A scene with
+		// every take turned off has no length and finishes like any other.
+		bool allLoopingPlaced = !g.scene.tracks.empty();
+		bool anyEnabled = false;
+		for (const Track &t : g.scene.tracks) {
+			if (!t.enabled) continue;
+			anyEnabled = true;
+			if (!t.placedActor || t.animCues.empty() || !t.animCues[0].loop) { allLoopingPlaced = false; break; }
+		}
+		if (allLoopingPlaced && anyEnabled) break;
+		if (g.loop) {
+			if (sceneTick >= length + g.tailTicks) BeginPass();
+		} else if (sceneTick >= length) {
+			g.phase = Phase::Finished;
+			Say("Finished. Bots stay where their takes ended, and Play starts over.");
+		}
+		break;
+	}
+	case Phase::Finished:
+	case Phase::Idle:
+		if (g.scrubPreviewActive) {
+			const float rate = g.scene.tickRate > 0 ? g.scene.tickRate : 64.0f;
+			SyncPerformersFromScene();
+			ActorAnim::SetSceneElapsed(double(std::max(0, g.scrubPreviewTick)) / double(rate), true);
+			for (Actor &a : g.actors) {
+				void *pawn = ActorPawn(a);
+				a.pawn = pawn;
+				if (!pawn || !Server::Alive(pawn) || a.track < 0 || a.track >= int(g.scene.tracks.size())) continue;
+				const Track &t = g.scene.tracks[a.track];
+				if (!t.enabled || t.ticks.empty()) continue;
+				const TrackFrame f = FrameForSceneTick(t, g.scrubPreviewTick);
+				const TickSample &sample = (f.kind == FrameKind::BeforeStart) ? t.ticks.front() : t.ticks[f.index];
+				float pos[3], vel[3], yaw = sample.yaw;
+				TransformTrackSample(t, sample, pos, vel, yaw);
+				float curPos[3] = {}, curVel[3] = {};
+				float curPitch = 0.f, curYaw = 0.f;
+				const bool haveCur = Server::Pose(pawn, curPos, curVel);
+				Server::EyeAngles(pawn, curPitch, curYaw);
+				if (!haveCur || Distance3(curPos, pos) > 0.1f || std::fabs(WrapAngleDeg(curYaw - yaw)) > 0.5f) {
+					const float ang[3] = {sample.pitch, yaw, 0.f};
+					const float still[3] = {0.f, 0.f, 0.f};
+					Server::Teleport(pawn, pos, ang, still);
+				}
+				a.lastPitch = sample.pitch;
+				a.lastYaw = yaw;
+			}
+		} else {
+			ActorAnim::SetSceneElapsed(0.0, false);
+		}
+		PumpActors(g.scrubPreviewActive ? g.scrubPreviewTick : 0);
+		break;
+	}
+}
+
+namespace {
+
+// A placed actor holds what its animation was posed for, and walks where its animation walks.
+void ConfigureActorForClip(Track &t, const std::string &clipId, const float pos[3], float yawDeg, float tickRate) {
+	const auto *clip = ActorAnim::GetLibrary().Find(clipId);
+	if (!clip) return;
+	const char *weapon = "weapon_ak47";
+	if (0 != _stricmp(g.animWeapon.c_str(), "auto") && 0 != _stricmp(g.animWeapon.c_str(), "keep") &&
+	    0 == strncmp(g.animWeapon.c_str(), "weapon_", 7))
+		weapon = g.animWeapon.c_str();
+	else if (clip->weaponClass == 3) weapon = "weapon_hegrenade";
+	else if (clip->weaponClass == 2) weapon = "weapon_deagle";
+	else if (clip->weaponClass == 0) weapon = "weapon_knife";
+	t.names.clear();
+	const uint16_t wi = InternName(t.names, weapon);
+	t.startWeapons.assign(1, wi);
+	t.inventory.clear();
+	const ActorAnim::Cue &c = t.animCues.empty() ? ActorAnim::Cue() : t.animCues[0];
+	const double yaw = double(yawDeg) * 0.017453292519943295;
+	const double cs = std::cos(yaw), sn = std::sin(yaw);
+	for (size_t k = 0; k < t.ticks.size(); ++k) {
+		TickSample &s = t.ticks[k];
+		s.activeWeapon = wi;
+		float off[2] = {0.f, 0.f}, next[2] = {0.f, 0.f};
+		if (clip->rootSpeed > 1.f && !t.animCues.empty()) {
+			ActorAnim::RootMotionOffset(*clip, c, double(k) / double(tickRate), off);
+			ActorAnim::RootMotionOffset(*clip, c, double(k + 1) / double(tickRate), next);
+		}
+		s.pos[0] = pos[0] + float(off[0] * cs - off[1] * sn);
+		s.pos[1] = pos[1] + float(off[0] * sn + off[1] * cs);
+		s.pos[2] = pos[2];
+		s.vel[0] = float((next[0] - off[0]) * cs - (next[1] - off[1]) * sn) * tickRate;
+		s.vel[1] = float((next[0] - off[0]) * sn + (next[1] - off[1]) * cs) * tickRate;
+		s.vel[2] = 0.f;
+		s.yaw = float(yawDeg);
+	}
+}
+
+// The Alyx clips are posed with the hands on a rifle. Playing one on the player equips a gun that
+// matches, so the hands meet it: the clip's own weapon in Auto, or the one picked in the picker.
+void EquipForClip(const std::string &clipId) {
+	if (0 == _stricmp(g.animWeapon.c_str(), "keep")) return;
+	const auto *clip = ActorAnim::GetLibrary().Find(clipId);
+	if (!clip) return;
+	const char *weapon = "weapon_ak47";
+	int slot = 1;
+	if (0 == _stricmp(g.animWeapon.c_str(), "auto")) {
+		switch (clip->weaponClass) {
+		case 3: weapon = "weapon_hegrenade"; slot = 4; break;
+		case 2: weapon = "weapon_deagle"; slot = 2; break;
+		case 0: weapon = nullptr; slot = 3; break; // hands free: the knife
+		default: break;
+		}
+	} else {
+		weapon = g.animWeapon.c_str();
+		slot = SlotForWeapon(weapon);
+	}
+	Exec("mirv_cvar_unlock_sv_cheats");
+	Exec("sv_cheats 1");
+	bool alreadyHas = false;
+	if (weapon) {
+		void *host = Server::HostController();
+		void *pawn = host ? Server::PawnOf(host) : nullptr;
+		if (pawn) {
+			std::vector<void *> held;
+			Server::ListWeapons(pawn, held);
+			for (void *w : held) {
+				if (const char *cn = Server::ClassNameOf(w)) {
+					if (0 == _stricmp(cn, weapon)) {
+						alreadyHas = true;
+						break;
+					}
+				}
+			}
+		}
+	}
+	if (weapon && !alreadyHas && g.animGiven != weapon) {
+		Execf("give %s", weapon);
+		g.animGiven = weapon;
+	}
+	Execf("slot%d", slot);
+}
+
+// Finds the 3D surface under the player/camera crosshair so "Place actor here" drops the bot
+// right where you're looking instead of on top of your own feet.
+bool ResolveLookPlacePose(void *pawn, float outPos[3], float &outPitch, float &outYaw, bool &usedRaycast) {
+	usedRaycast = false;
+	float pPos[3] = {}, pVel[3] = {};
+	if (!Server::Pose(pawn, pPos, pVel)) return false;
+	float pPitch = 0.f, pYaw = 0.f;
+	Server::EyeAngles(pawn, pPitch, pYaw);
+
+	double camOrg[3] = {}, camAng[3] = {}, camFov = 90.0;
+	CameraBridge_GetCurrentCamera(camOrg, camAng, camFov);
+	const bool validCam = std::isfinite(camOrg[0]) && std::isfinite(camOrg[1]) && std::isfinite(camOrg[2]) &&
+	                      (std::fabs(camOrg[0]) + std::fabs(camOrg[1]) + std::fabs(camOrg[2]) > 1.0);
+	const float pitchDeg = validCam ? float(camAng[0]) : pPitch;
+	const float yawDeg = validCam ? float(camAng[1]) : pYaw;
+	const Environment::Vec3 eye = validCam
+	    ? Environment::Vec3{float(camOrg[0]), float(camOrg[1]), float(camOrg[2])}
+	    : Environment::Vec3{pPos[0], pPos[1], pPos[2] + 64.f};
+
+	constexpr float kDegToRad = 3.14159265358979323846f / 180.f;
+	const float pr = pitchDeg * kDegToRad, yr = yawDeg * kDegToRad;
+	const Environment::Vec3 fwd{std::cos(pr) * std::cos(yr), std::cos(pr) * std::sin(yr), -std::sin(pr)};
+
+	Environment::MapCollisionGrid_Pump();
+	Environment::SurfaceHit hit;
+	if (Environment::MapCollisionRaycast(eye, fwd, 4096.f, hit)) {
+		Environment::Vec3 placed = hit.position;
+		if (hit.normal.z < 0.6f) {
+			// Aimed at a wall/box side: step 24u into the open and drop to the floor below.
+			const Environment::Vec3 pull{placed.x + hit.normal.x * 24.f, placed.y + hit.normal.y * 24.f, placed.z + 36.f};
+			Environment::SurfaceHit floorHit;
+			if (Environment::MapCollisionRaycast(pull, Environment::Vec3{0.f, 0.f, -1.f}, 512.f, floorHit))
+				placed = floorHit.position;
+			else
+				placed = {pull.x, pull.y, pPos[2]};
+		}
+		outPos[0] = placed.x;
+		outPos[1] = placed.y;
+		outPos[2] = placed.z + 2.f;
+		usedRaycast = true;
+	} else {
+		float distAhead = 160.f;
+		if (fwd.z < -0.05f) {
+			distAhead = std::clamp((pPos[2] - eye.z) / fwd.z, 64.f, 420.f);
+			outPos[0] = eye.x + fwd.x * distAhead;
+			outPos[1] = eye.y + fwd.y * distAhead;
+			outPos[2] = pPos[2] + 2.f;
+		} else {
+			outPos[0] = pPos[0] + std::cos(yr) * distAhead;
+			outPos[1] = pPos[1] + std::sin(yr) * distAhead;
+			outPos[2] = pPos[2] + 2.f;
+		}
+		Environment::SurfaceHit floorHit;
+		if (Environment::MapCollisionRaycast(Environment::Vec3{outPos[0], outPos[1], pPos[2] + 48.f},
+		                                     Environment::Vec3{0.f, 0.f, -1.f}, 256.f, floorHit)) {
+			outPos[2] = floorHit.position.z + 2.f;
+			usedRaycast = true;
+		}
+	}
+	outPitch = 0.f;
+	outYaw = yawDeg + 180.f;
+	return true;
+}
+
+} // namespace
+
+void RunMainThreadPostFrame(bool panelOpen) {
+	ActorAnim::RunLateFrame(panelOpen);
+}
+
+void RunMainThreadLateFrame(bool panelOpen) {
+	ActorAnim::RunLateFrame(panelOpen);
+}
+
+namespace {
+
+int ParseTrackIndex(const char *text) {
+	const int n = atoi(text) - 1;
+	return (n >= 0 && n < int(g.scene.tracks.size())) ? n : -1;
+}
+
+void PrintStatus() {
+	Server::Resolve();
+	advancedfx::Message("takes: %s | map '%s' | %d take%s, %d object%s | loop %s, drift limit %.0f\n",
+	                    g.rec.active ? "RECORDING" : PhaseName(g.phase), CurrentMap().c_str(), int(g.scene.tracks.size()),
+	                    g.scene.tracks.size() == 1 ? "" : "s", int(g.scene.objects.size()), g.scene.objects.size() == 1 ? "" : "s",
+	                    g.loop ? "on" : "off", g.driftLimit);
+	advancedfx::Message("  match: %s\n", Server::DescribeMatch().c_str());
+	if (void *you = Server::HostController()) {
+		void *pawn = Server::PawnOf(you);
+		advancedfx::Message("  you: team %d, %s, pending %d\n", Server::Team(you), pawn ? (Server::Alive(pawn) ? "alive" : "dead") : "no pawn", Server::PendingTeam(you));
+	}
+	advancedfx::Message("  server: %s, hooks %s%s%s\n", Server::Active() ? "local" : "none", Server::HooksInstalled() ? "in" : "not in",
+	                    *Server::ResolveError() ? ", problem: " : "", Server::ResolveError());
+	if (g.rec.active) advancedfx::Message("  recording %s: %d ticks\n", g.rec.track.name.c_str(), int(g.rec.track.ticks.size()));
+	if (g.phase == Phase::Running) {
+		advancedfx::Message("  pass %d, scene tick %d of %d\n", g.passes, Server::TickCount() - g.sceneStartTick, SceneLengthTicks(g.scene));
+	}
+	for (size_t i = 0; i < g.scene.tracks.size(); ++i) {
+		const Track &t = g.scene.tracks[i];
+		const Actor *actor = nullptr;
+		for (const Actor &a : g.actors)
+			if (a.track == int(i)) actor = &a;
+		advancedfx::Message("  %zu | %s | %s | %.1fs | %s%s", i + 1, t.name.c_str(), t.team == 2 ? "T" : "CT", t.ticks.size() / g.scene.tickRate,
+		                    t.enabled ? "on" : "off", t.holdFire ? ", holds fire" : "");
+		if (actor) {
+			float at[3] = {0, 0, 0}, vel[3];
+			if (actor->pawn) Server::Pose(actor->pawn, at, vel);
+			void *held = actor->pawn ? Server::ActiveWeapon(actor->pawn) : nullptr;
+			advancedfx::Message(" | bot %s hp %d at (%.0f %.0f %.0f) holding %s clip %d, fed %d, drift now %.2f max %.2f, corrections %d, deaths %d", actor->pawn ? "in" : "gone",
+			                    actor->pawn ? Server::Health(actor->pawn) : 0, at[0], at[1], at[2], held ? Server::ClassNameOf(held) : "nothing", Server::ClipOf(held), actor->fed, actor->lastDrift, actor->maxDrift, actor->corrections, actor->deaths);
+		}
+		advancedfx::Message("\n");
+	}
+	for (size_t i = 0; i < g.scene.objects.size(); ++i) {
+		const SceneObject &o = g.scene.objects[i];
+		advancedfx::Message("  object %zu | %s | %s | %s | (%.0f %.0f %.0f)\n", i + 1, o.name.c_str(), o.model.c_str(), o.solid ? "solid" : "no collision",
+		                    o.pos[0], o.pos[1], o.pos[2]);
+	}
+}
+
+void PrintHelp(const char *cmd) {
+	advancedfx::Message(
+		"%s takes record [name]  - start recording yourself (bots already recorded play along)\n"
+		"%s takes stop           - end the recording, or stop playing\n"
+		"%s takes play           - play every take once as bots, from wherever you are; the dead come back\n"
+		"%s takes loop on|off    - play again after the last take ends (off by default)\n"
+		"%s takes status         - what is happening, and how close each bot stays to its take\n"
+		"%s takes delete <n> | enable <n> on|off | clear\n"
+		"%s takes team <n> t|ct | name <n> <text> | holdfire <n> on|off | delay <n> <seconds>\n"
+		"%s takes model <n> <characters/models/.../x.vmdl>\n"
+		"%s takes weapon <n> <weapon_ak47> <weapon_m4a1>  - hold another gun in that take\n"
+		"%s takes object add <model.vmdl> [nosolid] [scale] | move <n> x y z | remove <n> | list | clear\n"
+		"%s takes follow auto|on|off - hold bots to the recorded path (auto: only takes with a swapped gun)\n"
+		"%s takes drift <units>  - snap a bot back when it strays this far (0 = never, the default)\n"
+		"%s takes nospread on|off | recoilrandom <0-100>\n"
+		"%s takes demo [name]    - play one pass from the start and record it to a demo\n"
+		"%s takes save <name> | load <name>\n",
+		cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
+}
+
+void AddObjectAtCrosshair(const char *model, bool solid, float scale) {
+	void *host = Server::HostController();
+	void *pawn = host ? Server::PawnOf(host) : nullptr;
+	float pos[3] = {0, 0, 0}, vel[3];
+	if (!pawn || !Server::Pose(pawn, pos, vel)) {
+		Say("you need to be alive to place something");
+		return;
+	}
+	SceneObject o;
+	o.model = model;
+	o.solid = solid;
+	o.scale = scale;
+	// Far enough ahead that a big model does not swallow the player, on the floor they stand on.
+	float pitch = 0, yaw = 0;
+	Server::EyeAngles(pawn, pitch, yaw);
+	const float rad = yaw * 3.14159265f / 180.0f;
+	o.pos[0] = pos[0] + std::cos(rad) * 160.0f;
+	o.pos[1] = pos[1] + std::sin(rad) * 160.0f;
+	o.pos[2] = pos[2];
+	o.ang[1] = yaw + 180.0f;
+	char name[64];
+	for (int n = int(g.scene.objects.size()) + 1;; ++n) {
+		snprintf(name, sizeof(name), "mvm_obj_%d", n);
+		bool used = false;
+		for (const SceneObject &x : g.scene.objects) used = used || x.name == name;
+		if (!used) break;
+	}
+	o.name = name;
+	g.scene.objects.push_back(o);
+	g.scene.map = CurrentMap();
+	SpawnWorld(FromObject(o));
+	Autosave();
+	Say("placed %s", o.name.c_str());
+}
+
+} // namespace
+
+void RunCommand(int argc, advancedfx::ICommandArgs *args, const char *cmd) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	const char *sub = argc >= 3 ? args->ArgV(2) : "status";
+	auto arg = [&](int i) { return i < argc ? args->ArgV(i) : ""; };
+	LoadSettings();
+
+	if (0 == _stricmp(sub, "status")) {
+		PrintStatus();
+	} else if (0 == _stricmp(sub, "help")) {
+		PrintHelp(cmd);
+	} else if (0 == _stricmp(sub, "record")) {
+		DoRecord(arg(3));
+	} else if (0 == _stricmp(sub, "stop")) {
+		DoStop();
+	} else if (0 == _stricmp(sub, "play")) {
+		DoPlay();
+	} else if (0 == _stricmp(sub, "loop")) {
+		g.loop = 0 != _stricmp(arg(3), "off");
+		SaveSettings();
+		Say("loop %s", g.loop ? "on" : "off");
+	} else if (0 == _stricmp(sub, "follow")) {
+		const char *mode = arg(3);
+		g.follow = 0 == _stricmp(mode, "on") ? FollowMode::On : 0 == _stricmp(mode, "off") ? FollowMode::Off : FollowMode::Auto;
+		SaveSettings();
+		Say("stay on the path: %s", FollowName(g.follow));
+	} else if (0 == _stricmp(sub, "nospread")) {
+		g.noSpread = 0 != _stricmp(arg(3), "off");
+		SaveSettings();
+		Exec("mirv_cvar_unlock_sv_cheats");
+		Exec("sv_cheats 1");
+		Execf("weapon_accuracy_nospread %d", g.noSpread ? 1 : 0);
+		Say("random spread %s", g.noSpread ? "off" : "on");
+	} else if (0 == _stricmp(sub, "recoilrandom")) {
+		g.recoilRandom = (std::max)(0, (std::min)(100, atoi(arg(3))));
+		SaveSettings();
+		if (CanUseHere(true)) ApplyRecoilRandomness();
+		Say("recoil randomness %d%%", g.recoilRandom);
+	} else if (0 == _stricmp(sub, "ents")) {
+		// Development check: how many live entities have this in their class name.
+		const char *needle = arg(3);
+		int count = 0;
+		for (int i = 0; i < 16384; ++i) {
+			void *e = Server::EntityFromIndex(i);
+			if (!e) continue;
+			const char *name = Server::ClassNameOf(e);
+			if (*needle ? nullptr != strstr(name, needle) : false) {
+				++count;
+				float pos[3] = {0, 0, 0}, vel[3];
+				Server::Pose(e, pos, vel);
+				advancedfx::Message("  %d %s (%.0f %.0f %.0f) owner-team %d\n", i, name, pos[0], pos[1], pos[2], Server::Team(e));
+			}
+		}
+		advancedfx::Message("takes: %d live '%s'\n", count, needle);
+	} else if (0 == _stricmp(sub, "trace")) {
+		g.trace = 0 != _stricmp(arg(3), "off");
+		Say("trace %s", g.trace ? "on" : "off");
+	} else if (0 == _stricmp(sub, "drift")) {
+		g.driftLimit = float(atof(arg(3)));
+		Say("drift limit %.1f", g.driftLimit);
+	} else if (0 == _stricmp(sub, "clear")) {
+		// This map's scene first. A clear typed before the panel or a take ever touched this map
+		// would otherwise find nothing loaded, leave the autosave where it is (Autosave only removes
+		// it for a map it has read), and the scene would come back when CONFIG opened.
+		EnsureSceneForMap();
+		g.scene = Scene{};
+		g.actors.clear();
+		g.phase = Phase::Idle;
+		// Before setup these are somebody's ordinary match bots, and rounds can still end: kicking them
+		// would end this one.
+		if (g.setupDone) KickExtraBots();
+		Autosave();
+		Say("scene cleared");
+	} else if (0 == _stricmp(sub, "delete") || 0 == _stricmp(sub, "enable") || 0 == _stricmp(sub, "team") || 0 == _stricmp(sub, "name") ||
+	           0 == _stricmp(sub, "holdfire") || 0 == _stricmp(sub, "delay") || 0 == _stricmp(sub, "model") || 0 == _stricmp(sub, "weapon") ||
+	           0 == _stricmp(sub, "offset")) {
+		const int n = ParseTrackIndex(arg(3));
+		if (n < 0) {
+			Say("no take %s", arg(3));
+			return;
+		}
+		Track &t = g.scene.tracks[n];
+		if (0 == _stricmp(sub, "delete")) {
+			const std::string name = t.name;
+			// One owner for "a take went away": renumbers the actors, resets an emptied scene (an ordinary
+			// match's bots are left alone before setup, see `clear`), re-syncs the performers and autosaves.
+			DeleteTrack(n);
+			Say("%s deleted", name.c_str());
+		} else if (0 == _stricmp(sub, "enable")) {
+			t.enabled = 0 != _stricmp(arg(4), "off");
+		} else if (0 == _stricmp(sub, "team")) {
+			t.team = 0 == _stricmp(arg(4), "t") ? 2 : 3;
+			for (Actor &a : g.actors)
+				if (a.track == n) a.track = -1;
+		} else if (0 == _stricmp(sub, "name")) {
+			t.name = arg(4);
+			for (const Actor &a : g.actors)
+				if (a.track == n)
+					if (void *c = Server::EntityFromHandle(a.controllerHandle)) Server::SetPlayerName(c, t.name.c_str());
+		} else if (0 == _stricmp(sub, "holdfire")) {
+			t.holdFire = 0 != _stricmp(arg(4), "off");
+		} else if (0 == _stricmp(sub, "delay")) {
+			t.delayTicks = int32_t(atof(arg(4)) * g.scene.tickRate);
+		} else if (0 == _stricmp(sub, "model")) {
+			t.agentModel = 0 == strcmp(arg(4), "-") ? "" : arg(4);
+			for (const Actor &a : g.actors)
+				if (a.track == n)
+					if (void *pawn = ActorPawn(a)) ApplyAgentModel(t, a, pawn);
+			Say("%s now wears %s", t.name.c_str(), t.agentModel.empty() ? "the model its bot joined with" : t.agentModel.c_str());
+		} else if (0 == _stricmp(sub, "offset")) {
+			t.offsetPos[0] = float(atof(arg(4)));
+			t.offsetPos[1] = float(atof(arg(5)));
+			t.offsetPos[2] = float(atof(arg(6)));
+			if (argc > 7) t.offsetYaw = WrapAngleDeg(float(atof(arg(7))));
+			Say("%s offset (%.1f %.1f %.1f) yaw %.1f", t.name.c_str(), t.offsetPos[0], t.offsetPos[1], t.offsetPos[2], t.offsetYaw);
+		} else if (0 == _stricmp(sub, "weapon")) {
+			const std::string from = arg(4), to = arg(5);
+			t.weaponSwaps.erase(std::remove_if(t.weaponSwaps.begin(), t.weaponSwaps.end(), [&](const WeaponSwap &s) { return s.from == from; }),
+			                    t.weaponSwaps.end());
+			if (!to.empty() && to != "-" && from != to) t.weaponSwaps.push_back({from, to});
+			Say("%s: %s plays as %s from the next pass", t.name.c_str(), from.c_str(), to.empty() ? from.c_str() : to.c_str());
+		}
+		Autosave();
+	} else if (0 == _stricmp(sub, "object")) {
+		const char *what = arg(3);
+		if (0 == _stricmp(what, "add")) {
+			if (!CanUseHere()) return;
+			ApplySetup();
+			bool solid = true;
+			float scale = 1.0f;
+			for (int i = 5; i < argc; ++i) {
+				if (0 == _stricmp(arg(i), "nosolid")) solid = false;
+				else if (atof(arg(i)) > 0) scale = float(atof(arg(i)));
+			}
+			AddObjectAtCrosshair(arg(4), solid, scale);
+		} else if (0 == _stricmp(what, "move")) {
+			const int n = atoi(arg(4)) - 1;
+			if (n < 0 || n >= int(g.scene.objects.size())) {
+				Say("no object %s", arg(4));
+				return;
+			}
+			SceneObject &o = g.scene.objects[n];
+			o.pos[0] = float(atof(arg(5)));
+			o.pos[1] = float(atof(arg(6)));
+			o.pos[2] = float(atof(arg(7)));
+			if (argc > 8) o.ang[1] = float(atof(arg(8)));
+			SpawnWorld(FromObject(o));
+			Autosave();
+		} else if (0 == _stricmp(what, "remove")) {
+			const int n = atoi(arg(4)) - 1;
+			if (n < 0 || n >= int(g.scene.objects.size())) {
+				Say("no object %s", arg(4));
+				return;
+			}
+			RemoveLive(g.scene.objects[n].name);
+			g.scene.objects.erase(g.scene.objects.begin() + n);
+			Autosave();
+		} else if (0 == _stricmp(what, "clear")) {
+			for (const SceneObject &o : g.scene.objects) RemoveLive(o.name);
+			g.scene.objects.clear();
+			Autosave();
+		} else {
+			PrintStatus();
+		}
+	} else if (0 == _stricmp(sub, "demo")) {
+		if (!CanUseHere() || !EnsureHooks()) return;
+		if (g.scene.tracks.empty()) {
+			Say("nothing to play yet: record a take first");
+			return;
+		}
+		if (!GotvRunning()) {
+			// tv_enable only counts from the next map load.
+			Exec("tv_enable 1");
+			Say("demos need GOTV, which starts with a map: load this map again, then record the demo");
+			return;
+		}
+		if (argc > 3) {
+			g.demoName = arg(3);
+		} else {
+			char stamp[32];
+			SYSTEMTIME now;
+			GetLocalTime(&now);
+			snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+			g.demoName = "takes_" + SafeFileName(CurrentMap()) + "_" + stamp;
+		}
+		g.demoPending = true;
+		g.passes = 0;
+		BeginPass();
+		Say("demo starts with this pass");
+	} else if (0 == _stricmp(sub, "thirdperson")) {
+		const char *mode = argc > 3 ? arg(3) : "toggle";
+		if (0 == _stricmp(mode, "on") || 0 == _stricmp(mode, "1")) g.thirdPerson = true;
+		else if (0 == _stricmp(mode, "off") || 0 == _stricmp(mode, "0")) g.thirdPerson = false;
+		else g.thirdPerson = !g.thirdPerson;
+		if (g.thirdPerson) {
+			Exec("sv_cheats 1");
+			Exec("thirdperson");
+			// Zero cam_idealyaw so W always walks dead straight ahead; use Valve's shoulder offset 30 instead.
+			Exec("cam_idealyaw 0");
+			Exec("c_thirdpersonshoulder 1");
+			Exec("c_thirdpersonshoulderoffset 30");
+		} else {
+			Exec("firstperson");
+		}
+		Say("third-person preview %s", g.thirdPerson ? "on" : "off");
+	} else if (0 == _stricmp(sub, "actor")) {
+		const char *what = argc > 3 ? arg(3) : "";
+		if (0 == _stricmp(what, "place")) {
+			if (!CanUseHere() || !EnsureHooks()) return;
+			EnsureSceneForMap();
+			void *host = Server::HostController();
+			void *pawn = host ? Server::PawnOf(host) : nullptr;
+			if (!pawn || !Server::Alive(pawn)) {
+				Say("cannot place actor: you must be alive in the round");
+				return;
+			}
+			bool atSelf = false, noPlay = false;
+			int numArgEnd = argc;
+			for (int i = 4; i < argc; ++i) {
+				if (0 == _stricmp(arg(i), "atself")) { atSelf = true; numArgEnd = std::min(numArgEnd, i); }
+				else if (0 == _stricmp(arg(i), "noplay")) { noPlay = true; numArgEnd = std::min(numArgEnd, i); }
+			}
+			float pos[3] = {}, vel[3] = {};
+			float pitch = 0.f, yaw = 0.f;
+			bool usedRaycast = false;
+			if (atSelf) {
+				Server::Pose(pawn, pos, vel);
+				Server::EyeAngles(pawn, pitch, yaw);
+			} else {
+				ResolveLookPlacePose(pawn, pos, pitch, yaw, usedRaycast);
+			}
+			Track t;
+			t.name = NextTakeName(g.scene.tracks);
+			t.team = uint8_t(Server::Team(host) == 2 ? 2 : 3);
+			t.enabled = true;
+			t.holdFire = true;
+			t.placedActor = true;
+			t.health = 100;
+			t.agentModel = Server::ModelOf(pawn);
+			float durSec = 10.0f;
+			if (numArgEnd > 4 && arg(4)[0] && 0 != _stricmp(arg(4), "none") && 0 != _stricmp(arg(4), "-")) {
+				ActorAnim::Cue c;
+				c.startTick = 0;
+				c.clip = arg(4);
+				if (numArgEnd > 5) c.speed = std::clamp(float(atof(arg(5))), 0.1f, 3.0f);
+				if (numArgEnd > 6) c.loop = (atoi(arg(6)) != 0 || 0 == _stricmp(arg(6), "on") || 0 == _stricmp(arg(6), "true"));
+				if (numArgEnd > 7) c.startTime = std::max(0.f, float(atof(arg(7))));
+				if (numArgEnd > 8) c.duration = std::max(0.f, float(atof(arg(8))));
+				if (numArgEnd > 9) c.blendIn = std::clamp(float(atof(arg(9))), 0.f, 2.f);
+				if (numArgEnd > 10) c.blendOut = std::clamp(float(atof(arg(10))), 0.f, 2.f);
+				if (numArgEnd > 11) c.upperBodyOnly = (atoi(arg(11)) != 0 || 0 == _stricmp(arg(11), "on") || 0 == _stricmp(arg(11), "upper") || 0 == _stricmp(arg(11), "true"));
+				const auto &lib = ActorAnim::GetLibrary();
+				if (const auto *clip = lib.Find(c.clip)) {
+					if (numArgEnd <= 6) c.loop = clip->loopable;
+					if (!c.loop && c.duration <= 0.f)
+						durSec = std::max(2.0f, ActorAnim::CueEffectiveDuration(c, *clip) + 0.5f);
+					else if (c.duration > 0.f)
+						durSec = std::max(2.0f, c.duration + 0.5f);
+				}
+				t.animCues.push_back(std::move(c));
+			}
+			const int nTicks = std::max(64, int(std::ceil(durSec * (g.scene.tickRate > 0 ? g.scene.tickRate : 64.0f))));
+			t.ticks.resize(nTicks);
+			for (int k = 0; k < nTicks; ++k) {
+				TickSample &s = t.ticks[k];
+				for (int j = 0; j < 3; ++j) { s.pos[j] = pos[j]; s.vel[j] = 0.f; }
+				s.pitch = pitch;
+				s.yaw = yaw;
+				s.flags = uint16_t(kTickAlive | (k == 0 ? kTickJumped : 0));
+			}
+			if (!t.animCues.empty())
+				ConfigureActorForClip(t, t.animCues[0].clip, pos, yaw, g.scene.tickRate > 0 ? g.scene.tickRate : 64.0f);
+			g.scene.tracks.push_back(std::move(t));
+			Autosave();
+			Say("placed actor %s at (%.0f, %.0f, %.0f) (%s)", g.scene.tracks.back().name.c_str(), pos[0], pos[1], pos[2],
+			    atSelf ? "at self" : (usedRaycast ? "crosshair raycast" : "ahead"));
+			if (!noPlay && !g.rec.active) DoPlay();
+		} else {
+			Say("usage: %s takes actor place [clip] [speed] [loop] [start] [dur] [blendIn] [blendOut] [atself|noplay]", cmd);
+		}
+	} else if (0 == _stricmp(sub, "anim")) {
+		const char *what = argc > 3 ? arg(3) : "status";
+		if (0 == _stricmp(what, "catalog")) {
+			std::string js = "$.ConfigHudAap && $.ConfigHudAap.setCatalog(" + ActorAnim::CatalogJson() + ");";
+			ActorAnim::QueueScript(js);
+		} else if (0 == _stricmp(what, "view")) {
+			const char *clip = argc > 4 ? arg(4) : "off";
+			if (0 == _stricmp(clip, "off") || !clip[0]) {
+				ActorAnim::StopPreview();
+			} else {
+				const float speed = argc > 5 ? float(atof(arg(5))) : 1.0f;
+				const bool loop = argc > 6 ? (atoi(arg(6)) != 0 || 0 == _stricmp(arg(6), "on") || 0 == _stricmp(arg(6), "true")) : true;
+				const float startT = argc > 7 ? float(atof(arg(7))) : 0.0f;
+				const float dur = argc > 8 ? float(atof(arg(8))) : 0.0f;
+				ActorAnim::SetPreview(clip, speed, loop, startT, dur);
+			}
+		} else if (0 == _stricmp(what, "play")) {
+			if (argc < 5) { Say("usage: %s takes anim play <clip> [speed] [loop] [start] [dur] [blendIn] [blendOut] [upper]", cmd); return; }
+			ActorAnim::Cue c;
+			c.clip = arg(4);
+			if (argc > 5) c.speed = std::clamp(float(atof(arg(5))), 0.1f, 3.0f);
+			if (argc > 6) {
+				c.loop = (atoi(arg(6)) != 0 || 0 == _stricmp(arg(6), "on") || 0 == _stricmp(arg(6), "true"));
+			} else if (const auto *lc = ActorAnim::GetLibrary().Find(c.clip)) {
+				c.loop = lc->loopable;
+			}
+			if (argc > 7) c.startTime = std::max(0.f, float(atof(arg(7))));
+			if (argc > 8) c.duration = std::max(0.f, float(atof(arg(8))));
+			if (argc > 9) c.blendIn = std::clamp(float(atof(arg(9))), 0.f, 2.f);
+			if (argc > 10) c.blendOut = std::clamp(float(atof(arg(10))), 0.f, 2.f);
+			if (argc > 11) c.upperBodyOnly = (atoi(arg(11)) != 0 || 0 == _stricmp(arg(11), "on") || 0 == _stricmp(arg(11), "upper") || 0 == _stricmp(arg(11), "true"));
+			if (!ActorAnim::PlayLocal(c)) {
+				Say("unknown actor animation: %s", c.clip.c_str());
+				return;
+			}
+			if (g.rec.active) {
+				c.startTick = std::max(0, Server::TickCount() - g.rec.startTick);
+				g.rec.track.animCues.push_back(c);
+				Say("recorded animation %s at tick %d", c.clip.c_str(), c.startTick);
+			} else {
+				if (!g.thirdPerson) {
+					g.thirdPerson = true;
+					Exec("sv_cheats 1");
+					Exec("thirdperson");
+				}
+				Exec("cam_idealyaw 0");
+				Exec("c_thirdpersonshoulder 1");
+				Exec("c_thirdpersonshoulderoffset 30");
+				EquipForClip(c.clip);
+				Say("playing animation %s", c.clip.c_str());
+			}
+		} else if (0 == _stricmp(what, "speed")) {
+			if (argc < 5) { Say("usage: %s takes anim speed <0.1..3.0>", cmd); return; }
+			const float s = std::clamp(float(atof(arg(4))), 0.1f, 3.0f);
+			ActorAnim::SetLocalSpeedScale(s);
+			Say("actor animation speed: %.2fx", ActorAnim::LocalSpeedScale());
+		} else if (0 == _stricmp(what, "walkblend")) {
+			const char *mode = argc > 4 ? arg(4) : "toggle";
+			const bool next = (0 == _stricmp(mode, "toggle"))
+			                      ? !ActorAnim::LocalUpperBody()
+			                      : (atoi(mode) != 0 || 0 == _stricmp(mode, "on") || 0 == _stricmp(mode, "true"));
+			ActorAnim::SetLocalUpperBody(next);
+			Say("actor animation walk blend (upper body): %s", ActorAnim::LocalUpperBody() ? "on" : "off");
+		} else if (0 == _stricmp(what, "attach")) {
+			advancedfx::Message("%s\n", ActorAnim::DumpAttachments().c_str());
+		} else if (0 == _stricmp(what, "dbg")) {
+			ActorAnim::SetDebug(argc > 4 ? atoi(arg(4)) : 0, argc > 5 ? atoi(arg(5)) : 1, argc > 6 ? atoi(arg(6)) : 0);
+			Say("actor animation test switches set");
+		} else if (0 == _stricmp(what, "weapon")) {
+			const char *w = argc > 4 ? arg(4) : "auto";
+			if (0 == _stricmp(w, "auto") || 0 == _stricmp(w, "keep")) g.animWeapon = w;
+			else if (0 == strncmp(w, "weapon_", 7)) g.animWeapon = w;
+			else { Say("usage: %s takes anim weapon auto|keep|weapon_<name>", cmd); return; }
+			Say("animation weapon: %s", g.animWeapon.c_str());
+		} else if (0 == _stricmp(what, "stop")) {
+			ActorAnim::StopLocal();
+			RestoreMaxSpeed();
+			Say("stopped local animation");
+		} else if (0 == _stricmp(what, "assign")) {
+			if (argc < 6) { Say("usage: %s takes anim assign <track#> <clip|off> [speed] [loop] [start] [dur] [blendIn] [blendOut]", cmd); return; }
+			const int n = ParseTrackIndex(arg(4));
+			if (n < 0) { Say("no take %s", arg(4)); return; }
+			const char *clip = arg(5);
+			if (0 == _stricmp(clip, "off") || 0 == _stricmp(clip, "none") || 0 == _stricmp(clip, "-")) {
+				g.scene.tracks[n].animCues.clear();
+				// Same as `anim clear`: the performer keeps playing the old cue until it is told it has none.
+				ActorAnim::SetPerformer(PerformerSteamId(g.scene.tracks[n].name), g.scene.tracks[n].delayTicks,
+				                        g.scene.tracks[n].placedActor, {});
+				Autosave();
+				Say("cleared animation on %s", g.scene.tracks[n].name.c_str());
+				return;
+			}
+			ActorAnim::Cue c;
+			c.startTick = 0;
+			c.clip = clip;
+			if (argc > 6) c.speed = std::clamp(float(atof(arg(6))), 0.1f, 3.0f);
+			if (argc > 7) c.loop = (atoi(arg(7)) != 0 || 0 == _stricmp(arg(7), "on") || 0 == _stricmp(arg(7), "true"));
+			if (argc > 8) c.startTime = std::max(0.f, float(atof(arg(8))));
+			if (argc > 9) c.duration = std::max(0.f, float(atof(arg(9))));
+			if (argc > 10) c.blendIn = std::clamp(float(atof(arg(10))), 0.f, 2.f);
+			if (argc > 11) c.blendOut = std::clamp(float(atof(arg(11))), 0.f, 2.f);
+			if (argc > 12) c.upperBodyOnly = (atoi(arg(12)) != 0 || 0 == _stricmp(arg(12), "on") || 0 == _stricmp(arg(12), "upper") || 0 == _stricmp(arg(12), "true"));
+			if (!ActorAnim::GetLibrary().Find(c.clip)) {
+				Say("unknown actor animation: %s", c.clip.c_str());
+				return;
+			}
+			g.scene.tracks[n].animCues = {c};
+			if (g.scene.tracks[n].placedActor && !g.scene.tracks[n].ticks.empty()) {
+				const TickSample &s0 = g.scene.tracks[n].ticks[0];
+				ConfigureActorForClip(g.scene.tracks[n], c.clip, s0.pos, s0.yaw, g.scene.tickRate > 0 ? g.scene.tickRate : 64.0f);
+			}
+			Autosave();
+			{
+				int ctrlSlot = -1;
+				for (const Actor &a : g.actors) {
+					if (a.track == n && a.controllerHandle) { ctrlSlot = int(a.controllerHandle & 0x7fffu); break; }
+				}
+				const uint64_t sid = PerformerSteamId(g.scene.tracks[n].name);
+				ActorAnim::SetPerformer(sid, g.scene.tracks[n].delayTicks, g.scene.tracks[n].placedActor,
+				                        g.scene.tracks[n].animCues, ctrlSlot);
+				if (!g.rec.active) {
+					if (g.phase != Phase::Running || ctrlSlot < 0) DoPlay();
+					else {
+						g.sceneStartTick = Server::TickCount();
+						ActorAnim::SetSceneElapsed(0.0, true);
+					}
+				}
+			}
+			Say("assigned %s to %s", c.clip.c_str(), g.scene.tracks[n].name.c_str());
+		} else if (0 == _stricmp(what, "clear")) {
+			const int n = argc > 4 ? ParseTrackIndex(arg(4)) : -1;
+			if (n >= 0) {
+				g.scene.tracks[n].animCues.clear();
+				const uint64_t sid = PerformerSteamId(g.scene.tracks[n].name);
+				ActorAnim::SetPerformer(sid, g.scene.tracks[n].delayTicks, g.scene.tracks[n].placedActor, {});
+				Autosave();
+				Say("cleared animation on %s", g.scene.tracks[n].name.c_str());
+			}
+		} else if (0 == _stricmp(what, "load")) {
+			if (argc < 5) { Say("usage: %s takes anim load <demo_name>", cmd); return; }
+			const bool ok = ActorAnim::LoadCompanionForDemo(arg(4));
+			Say(ok ? "loaded demo animation companion for %s" : "no companion file found for %s", arg(4));
+		} else {
+			advancedfx::Message("%s\n", ActorAnim::StatusLine().c_str());
+		}
+	} else if (0 == _stricmp(sub, "save")) {
+		const std::string name = argc > 3 ? arg(3) : "scene";
+		Say(SaveScene(name) ? "saved %s" : "could not save %s", name.c_str());
+	} else if (0 == _stricmp(sub, "load")) {
+		const std::string name = argc > 3 ? arg(3) : "_last";
+		Scene scene;
+		if (!LoadScene(name, scene)) {
+			Say("could not load %s on this map", name.c_str());
+			return;
+		}
+		g.scene = std::move(scene);
+		g.actors.clear();
+		Say("loaded %s: %d takes", name.c_str(), int(g.scene.tracks.size()));
+	} else {
+		PrintHelp(cmd);
+	}
+}
+
+void AppendStateJson(std::ostringstream &out) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	LoadSettings();
+	const bool available = !PlayingDemo() && !CurrentMap().empty();
+	if (available) EnsureSceneForMap();
+	const float rate = g.scene.tickRate > 0 ? g.scene.tickRate : 64.0f;
+	std::vector<SolidProp> solid;
+	Props_CollectSolid(solid);
+	out << ",\"takes\":{\"available\":" << (available ? "true" : "false");
+	out << ",\"phase\":\"" << PhaseName(g.phase) << "\",\"recording\":" << (g.rec.active ? "true" : "false");
+	out << ",\"recSeconds\":" << g.rec.track.ticks.size() / rate;
+	out << ",\"sceneSeconds\":" << (g.phase == Phase::Running ? (Server::TickCount() - g.sceneStartTick) / rate : 0.0f);
+	out << ",\"lengthSeconds\":" << SceneLengthTicks(g.scene) / rate;
+	out << ",\"loop\":" << (g.loop ? "true" : "false");
+	out << ",\"follow\":\"" << FollowName(g.follow) << "\"";
+	out << ",\"noSpread\":" << (g.noSpread ? "true" : "false") << ",\"recoilRandom\":" << g.recoilRandom;
+	out << ",\"demoRecording\":" << (g.demoRecording ? "true" : "false");
+	out << ",\"thirdPerson\":" << (g.thirdPerson ? "true" : "false");
+	out << ",\"animWeapon\":\"" << JsonBuilder::Escape(g.animWeapon) << "\"";
+	out << ",\"localAnim\":\"" << JsonBuilder::Escape(ActorAnim::LocalClip()) << "\"";
+	out << ",\"localAnimSpeed\":" << ActorAnim::LocalSpeedScale();
+	out << ",\"localAnimUpper\":" << (ActorAnim::LocalUpperBody() ? "true" : "false");
+	out << ",\"solidNew\":" << (Props_SolidNew() ? "true" : "false") << ",\"solidCount\":" << solid.size();
+	out << ",\"message\":\"" << JsonBuilder::Escape(g.message) << "\"";
+	out << ",\"tracks\":[";
+	for (size_t i = 0; i < g.scene.tracks.size(); ++i) {
+		const Track &t = g.scene.tracks[i];
+		const Actor *actor = nullptr;
+		for (const Actor &a : g.actors)
+			if (a.track == int(i)) actor = &a;
+		if (i) out << ',';
+		out << "{\"name\":\"" << JsonBuilder::Escape(t.name) << "\",\"team\":" << int(t.team) << ",\"seconds\":" << t.ticks.size() / rate;
+		out << ",\"enabled\":" << (t.enabled ? "true" : "false") << ",\"holdFire\":" << (t.holdFire ? "true" : "false");
+		out << ",\"delay\":" << t.delayTicks / rate << ",\"agent\":\"" << JsonBuilder::Escape(t.agentModel) << "\"";
+		out << ",\"hasBot\":" << (actor ? "true" : "false") << ",\"maxDrift\":" << (actor ? actor->maxDrift : 0.0f) << ",\"deaths\":" << (actor ? actor->deaths : 0);
+		out << ",\"weapons\":[";
+		bool first = true;
+		for (const std::string &n : t.names) {
+			// Guns only: a knife or a grenade has no swap in this list.
+			if (n.find("knife") != std::string::npos || n.find("grenade") != std::string::npos || n == "weapon_molotov" || n == "weapon_incgrenade" ||
+			    n == "weapon_flashbang" || n == "weapon_decoy" || n == "weapon_c4" || n == "weapon_taser" || n.rfind("weapon_", 0) != 0)
+				continue;
+			out << (first ? "" : ",") << '"' << JsonBuilder::Escape(n) << '"';
+			first = false;
+		}
+		out << "],\"swaps\":[";
+		for (size_t w = 0; w < t.weaponSwaps.size(); ++w)
+			out << (w ? "," : "") << "[\"" << JsonBuilder::Escape(t.weaponSwaps[w].from) << "\",\"" << JsonBuilder::Escape(t.weaponSwaps[w].to) << "\"]";
+		out << "],\"placedActor\":" << (t.placedActor ? "true" : "false");
+		out << ",\"delayTicks\":" << t.delayTicks << ",\"durationTicks\":" << int(t.ticks.size());
+		out << ",\"offsetPos\":[" << t.offsetPos[0] << ',' << t.offsetPos[1] << ',' << t.offsetPos[2] << "]";
+		out << ",\"offsetYaw\":" << t.offsetYaw;
+		out << ",\"animCueCount\":" << t.animCues.size();
+		if (!t.animCues.empty()) {
+			const auto &c = t.animCues.front();
+			out << ",\"animClip\":\"" << JsonBuilder::Escape(c.clip) << "\""
+			    << ",\"animSpeed\":" << c.speed << ",\"animLoop\":" << (c.loop ? "true" : "false")
+			    << ",\"animStart\":" << c.startTime << ",\"animDuration\":" << c.duration
+			    << ",\"animBlendIn\":" << c.blendIn << ",\"animBlendOut\":" << c.blendOut;
+		} else {
+			out << ",\"animClip\":\"\",\"animSpeed\":1,\"animLoop\":false,\"animStart\":0,\"animDuration\":0,\"animBlendIn\":0.2,\"animBlendOut\":0.25";
+		}
+		out << "}";
+	}
+	out << "]}";
+}
+
+bool Available() {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	return CanUseHere(true);
+}
+
+bool SnapshotScene(Scene &outScene, int &outSceneTick, bool &outPlaying, bool &outRecording, bool &outLoop, std::string &outPhase) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	if (!CanUseHere(true)) {
+		outScene = Scene{};
+		outSceneTick = 0;
+		outPlaying = false;
+		outRecording = false;
+		outLoop = g.loop;
+		outPhase = PhaseName(g.phase);
+		return false;
+	}
+	EnsureSceneForMap();
+	outScene = g.scene;
+	outPlaying = (g.phase == Phase::Running);
+	outRecording = (g.rec.active || g.rec.armed);
+	outLoop = g.loop;
+	outPhase = PhaseName(g.phase);
+	if (outPlaying) outSceneTick = (std::max)(0, Server::TickCount() - g.sceneStartTick);
+	else if (g.scrubPreviewActive) outSceneTick = g.scrubPreviewTick;
+	else outSceneTick = 0;
+	return true;
+}
+
+bool SetTrackOffset(int trackIdx, const float offsetPos[3], float offsetYaw, bool save) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	if (trackIdx < 0 || trackIdx >= int(g.scene.tracks.size())) return false;
+	Track &t = g.scene.tracks[trackIdx];
+	for (int k = 0; k < 3; ++k) t.offsetPos[k] = std::isfinite(offsetPos[k]) ? offsetPos[k] : 0.f;
+	t.offsetYaw = WrapAngleDeg(offsetYaw);
+	if (save) Autosave();
+	return true;
+}
+
+bool ResetTrackOffset(int trackIdx) {
+	const float z[3] = {0.f, 0.f, 0.f};
+	return SetTrackOffset(trackIdx, z, 0.f, true);
+}
+
+bool SetTrackDelayTicks(int trackIdx, int32_t delayTicks) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	if (trackIdx < 0 || trackIdx >= int(g.scene.tracks.size())) return false;
+	g.scene.tracks[trackIdx].delayTicks = (std::max)(int32_t(0), delayTicks);
+	SyncPerformersFromScene();
+	Autosave();
+	return true;
+}
+
+bool SetTrackEnabled(int trackIdx, bool enabled) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	if (trackIdx < 0 || trackIdx >= int(g.scene.tracks.size())) return false;
+	g.scene.tracks[trackIdx].enabled = enabled;
+	SyncPerformersFromScene();
+	Autosave();
+	return true;
+}
+
+bool SetTrackTeam(int trackIdx, uint8_t team) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	if (trackIdx < 0 || trackIdx >= int(g.scene.tracks.size())) return false;
+	g.scene.tracks[trackIdx].team = (team == 2) ? 2 : 3;
+	for (Actor &a : g.actors)
+		if (a.track == trackIdx) a.track = -1;
+	Autosave();
+	return true;
+}
+
+bool SetTrackHoldFire(int trackIdx, bool holdFire) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	if (trackIdx < 0 || trackIdx >= int(g.scene.tracks.size())) return false;
+	g.scene.tracks[trackIdx].holdFire = holdFire;
+	Autosave();
+	return true;
+}
+
+bool DeleteTrack(int trackIdx) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	if (trackIdx < 0 || trackIdx >= int(g.scene.tracks.size())) return false;
+	g.scene.tracks.erase(g.scene.tracks.begin() + trackIdx);
+	for (Actor &a : g.actors) {
+		if (a.track == trackIdx) a.track = -1;
+		else if (a.track > trackIdx) --a.track;
+	}
+	if (g.scene.tracks.empty()) {
+		g.phase = Phase::Idle;
+		g.actors.clear();
+		if (g.setupDone) KickExtraBots();
+	}
+	SyncPerformersFromScene();
+	Autosave();
+	return true;
+}
+
+bool AddOrUpdateTrackCue(int trackIdx, int cueIdx, const ActorAnim::Cue &cue) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	if (trackIdx < 0 || trackIdx >= int(g.scene.tracks.size())) return false;
+	if (!ActorAnim::GetLibrary().Find(cue.clip)) return false;
+	Track &t = g.scene.tracks[trackIdx];
+	if (cueIdx >= 0 && cueIdx < int(t.animCues.size())) t.animCues[cueIdx] = cue;
+	else t.animCues.push_back(cue);
+	if (t.placedActor && !t.ticks.empty() && !t.animCues.empty()) {
+		const TickSample &s0 = t.ticks[0];
+		ConfigureActorForClip(t, t.animCues[0].clip, s0.pos, s0.yaw, g.scene.tickRate > 0 ? g.scene.tickRate : 64.0f);
+	}
+	SyncPerformersFromScene();
+	Autosave();
+	return true;
+}
+
+bool RemoveTrackCue(int trackIdx, int cueIdx) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	if (trackIdx < 0 || trackIdx >= int(g.scene.tracks.size())) return false;
+	Track &t = g.scene.tracks[trackIdx];
+	if (cueIdx < 0 || cueIdx >= int(t.animCues.size())) return false;
+	t.animCues.erase(t.animCues.begin() + cueIdx);
+	SyncPerformersFromScene();
+	Autosave();
+	return true;
+}
+
+void SetScrubPreview(bool active, int sceneTick) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	g.scrubPreviewActive = active;
+	g.scrubPreviewTick = (std::max)(0, sceneTick);
+	if (active && g.phase == Phase::Running && !g.rec.active && !g.rec.armed) {
+		g.phase = Phase::Idle;
+		StopDemoIfAny();
+	}
+	if (active && CanUseHere(true) && EnsureHooks()) {
+		EnsureSceneForMap();
+		ApplySetup();
+		if (AssignBots() > 0) RequestMissingBots();
+	}
+}
+
+void Play() {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	g.scrubPreviewActive = false;
+	DoPlay();
+}
+
+void Stop() {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	DoStop();
+}
+
+void SetLoop(bool loop) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	g.loop = loop;
+	SaveSettings();
+}
+
+void RecordForSceneEditor(const char *name) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	g.scrubPreviewActive = false;
+	g.reopenSceneEditorOnRecFinish = true;
+	DoRecord(name ? name : "");
+}
+
+bool PlaceActorForSceneEditor(const char *clipId, const float *optPos, float optYaw) {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	if (!CanUseHere() || !EnsureHooks()) return false;
+	EnsureSceneForMap();
+	ApplySetup();
+	void *host = Server::HostController();
+	void *pawn = host ? Server::PawnOf(host) : nullptr;
+	float pos[3] = {}, vel[3] = {};
+	float pitch = 0.f, yaw = optYaw;
+	if (optPos) {
+		for (int k = 0; k < 3; ++k) pos[k] = optPos[k];
+	} else if (pawn && Server::Alive(pawn)) {
+		bool usedRaycast = false;
+		ResolveLookPlacePose(pawn, pos, pitch, yaw, usedRaycast);
+	} else {
+		return false;
+	}
+	Track t;
+	t.name = NextTakeName(g.scene.tracks);
+	t.team = uint8_t((host && Server::Team(host) == 2) ? 2 : 3);
+	t.enabled = true;
+	t.holdFire = true;
+	t.placedActor = true;
+	t.health = 100;
+	if (pawn) t.agentModel = Server::ModelOf(pawn);
+	float durSec = 6.0f;
+	if (clipId && clipId[0] && 0 != _stricmp(clipId, "none") && 0 != _stricmp(clipId, "-")) {
+		ActorAnim::Cue c;
+		c.startTick = 0;
+		c.clip = clipId;
+		if (const auto *clip = ActorAnim::GetLibrary().Find(c.clip)) {
+			c.loop = clip->loopable;
+			if (!c.loop) durSec = (std::max)(2.0f, ActorAnim::CueEffectiveDuration(c, *clip) + 0.5f);
+		}
+		t.animCues.push_back(std::move(c));
+	}
+	const float rate = g.scene.tickRate > 0 ? g.scene.tickRate : 64.0f;
+	const int nTicks = (std::max)(64, int(std::ceil(durSec * rate)));
+	t.ticks.resize(nTicks);
+	for (int k = 0; k < nTicks; ++k) {
+		TickSample &s = t.ticks[k];
+		for (int j = 0; j < 3; ++j) { s.pos[j] = pos[j]; s.vel[j] = 0.f; }
+		s.pitch = 0.f;
+		s.yaw = yaw;
+		s.flags = uint16_t(kTickAlive | (k == 0 ? kTickJumped : 0));
+	}
+	if (!t.animCues.empty()) ConfigureActorForClip(t, t.animCues[0].clip, pos, yaw, rate);
+	g.scene.tracks.push_back(std::move(t));
+	Autosave();
+	if (AssignBots() > 0) RequestMissingBots();
+	SyncPerformersFromScene();
+	return true;
+}
+
+bool EnsureMapSceneAndBotsReady() {
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	if (!CanUseHere(true) || !EnsureHooks()) return false;
+	EnsureSceneForMap();
+	ApplySetup();
+	if (AssignBots() > 0) RequestMissingBots();
+	return true;
+}
+
+} // namespace Filmmaker::Takes

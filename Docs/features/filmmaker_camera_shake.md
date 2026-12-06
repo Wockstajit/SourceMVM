@@ -198,7 +198,8 @@ the selected style, so switching the style rescales all of them.
 3. **Barrel roll is random-signed every shot, and it is big.** ARC9 computes
    `VisualRecoilRoll * SharedRandom(-1, 1) * 0.1`, an independent coin flip that never keeps a lean.
    The MW2019 pack sets `VisualRecoilRoll = 35` on the Kilo 141, against an ARC9 base default of 0.23.
-   So Style 1 is a random-roll style.4. **The MW2019 pack puts no recoil on the camera** (`ViewRecoil = false`, `PhysicalVisualRecoil = true`).
+   So Style 1 is a random-roll style.
+4. **The MW2019 pack puts no recoil on the camera** (`ViewRecoil = false`, `PhysicalVisualRecoil = true`).
    The weapon moves, and the view is not thrown. The 20% Camera Kick default is already generous for
    this style.
 

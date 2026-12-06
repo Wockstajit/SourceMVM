@@ -1065,7 +1065,11 @@ and effect shaders ([parameter and behaviour contract](../features/filmmaker_len
 off. Config's CAMERA tab has DEPTH OF FIELD (Focus / Bokeh) and LENS FLARE (Look / Detail), with the
 same presets and conditional controls as CS2. Reset on a card disables that effect and restores
 its tuning; RESET CAMERA resets both. DOF and flare settings remain session-local, as in CS2;
-Keep between demos includes them, but they are not written to the camera-feel file.
+Keep between demos includes them, but they are not written to the camera-feel file. The focal
+length, Follow FOV and foreground blur work as in CS2: the D3D9 pass reads the view it draws for
+Follow FOV and reports it to the panel (`hfov`, `focalNow`). The CS2-only parts of the shared lens
+state answer through `LensFxState.h`'s host calls: CS:S has no Scene Keys, no lens rain (`lens rain
+clear` says so) and no sun-disc locator, so Sun only flares from the `DT_Sun` direction.
 
 Fisheye Lens is a separate row in Smooth View, independent of its motion toggle:
 `mirv_filmmaker fisheye on|off|toggle|state`. It uses the same corner-anchored radial mapping and

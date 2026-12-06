@@ -1,4 +1,5 @@
 #include "DemoBarButtons.h"
+#include "../Localization/Localization.h"
 
 #include "PanoramaFindPanel.h"
 
@@ -64,7 +65,7 @@ void DemoBarButtons::RunFrame() {
 	bool playingDemo = false;
 	if (g_pEngineToClient) {
 		if (auto pDemo = g_pEngineToClient->GetDemoFile())
-			playingDemo = pDemo->IsPlayingDemo();
+			playingDemo = pDemo->IsPlayingDemo() || pDemo->IsDemoPaused();
 	}
 	if (!playingDemo) {
 		// Demo gone -> the native bar is destroyed with the HUD; just drop state
@@ -87,6 +88,8 @@ void DemoBarButtons::RunFrame() {
 		m_injected = false;
 		m_anchor = nullptr;
 	}
+	// A language change rebuilds the script, which is what re-reads its text (Localization.h).
+	{ static uint64_t uiEpoch = 0; if (Localization_TakeUiEpoch(uiEpoch)) { m_injected = false; } }
 	m_bridge.SetContextPanel(hud);
 
 	if (!m_enabled) { // toggled off while a demo plays -> restore native dropdown

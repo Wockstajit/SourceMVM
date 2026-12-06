@@ -11,6 +11,10 @@
   'use strict';
 
   var TICK_RATE = 64;
+  var LENS_RAIN_DEFAULTS = {
+    'rain.amount': 26, 'rain.size': 0.7, 'rain.slide': 1, 'rain.trails': 0.3,
+    'rain.impact': 0.35, 'rain.refraction': 0.75, 'rain.blur': 0.48, 'rain.visibility': 1
+  };
 
   // The five camera keys every surface shares. Declared up front because the graph editor needs
   // the SAME keys expressed as per-channel curves, and two independent copies would drift.
@@ -113,7 +117,9 @@
         renderOpen: false,      // Render_IsModalOpen (a modal ON the editor)
         customizeOpen: false,   // the Customize Player modal was asked for
         customizeOverConfig: false, // ...over CONFIG ('config customize'), the editor workspace closed
-        blackout: false         // HudBlackout_Active (F8)
+        blackout: false,        // HudBlackout_Active (F8)
+        forceDeathNotices: 0,   // cl_drawhud_force_deathnotices: 1 keeps the kill feed through F8 / Hide All
+        forceRadar: 0           // cl_drawhud_force_radar: 1 keeps the radar the same way
       },
       // Movie/TimelineDock.cpp: the tab is remembered across closes; host/hosted/visible are what
       // Claim/Release/Apply write into CameraTimelineHud and GraphEditorExperimentHud.
@@ -227,6 +233,12 @@
         // The header's SOUND chip and OUTPUT > WHEN THE RENDER ENDS (RenderDoneSound.h).
         sound: { on: true, volume: 60 },
         // PREVIOUS RENDERS (RenderTakeHistory.cpp): this demo's earlier takes, newest first.
+        // Render/RenderQueue.cpp and Movie/KillFeed.cpp (RenderQueue_AppendStateJson, KillFeed_AppendStateJson).
+        queue: { running: false, current: -1, items: [
+          { camera: 'pov', player: 'ropz', keys: 0, start: 41200, end: 41520, fps: 60, format: 'mp4', passes: 1, status: 'queued', note: '' },
+          { camera: 'path', player: '', keys: 14, start: 41300, end: 41492, fps: 60, format: 'mp4', passes: 2, status: 'queued', note: '' }
+        ] },
+        killFeed: { only: 0, watched: 'ropz', players: [['ropz', ''], ['ZywOo', 'the GOAT'], ['donk', ''], ['m0NESY', ''], ['frozen', '']] },
         takes: [
           { name: 'match730_de_mirage_r12_2026-10-24_11-17-15', when: '2026-10-24T11:17:16', status: 'completed',
             start: 41800, end: 43900, fps: 60, frames: 1969, format: 'mp4', camera: 'path',
@@ -236,7 +248,7 @@
             passes: [['beauty', 'all']] }
         ],
         pass: {
-          hud: 0, cameraData: true, blood: true, key: [0, 255, 0], depthNear: 8, depthFar: 4096, preview: 'all',
+          hud: 0, cameraData: true, aeScale: 1, aeOrigin: true, blood: true, key: [0, 255, 0], depthNear: 8, depthFar: 4096, preview: 'all',
           list: [{ type: 'beauty', elements: 'all', stream: 'beauty' }], rendersPerFrame: 1
         },
         out: {
@@ -275,7 +287,7 @@
       wrOn: true, weaponRecoilDefault: false,
       wrAmount: 62, wrPunch: 48, wrRecovery: 55, wrSnap: 35,
       wrRot: 40, wrCamRot: 30, wrCamPos: 25, wrCamRoll: 15,
-      wrPivot: 'grip', wrPivotOrb: false, wrStyle: 'style1',
+      wrPivot: 'grip', wrPivotOrb: false, wrStyle: 'style3',
       wrScope: 'type', wrScopeKey: 'rifle', wrScopeOwn: true, wrScopeCovers: true,
       wrLive: 'weapon_ak47', wrLiveSlot: 'primary', wrLiveType: 'rifle',
       wrOverrides: [
@@ -344,27 +356,37 @@
       envAssets: ['barrel', 'crate_stack'],
       envTextures: ['concrete_albedo', 'concrete_normal'],
       envPresets: ['Dusk storm', 'Overcast morning'],
+      // FilmmakerSettingsStore.cpp FilmmakerSettings_AppendPresetJson: the PRESETS chip's list.
+      configPresets: ['Night match', 'Rainy B site'], configPreset: 'Night match',
       // Filmmaker/AltEnvironment: AltEnvironment.cpp AppendStateJson. The mock demo is on de_dust2; the
       // maps list mirrors a real install's mix of official maps and Workshop items (titles as published).
       altenv: { demo: true, demoMap: 'de_dust2', demoTitle: 'Dust2', pick: '', pickTitle: '', pickAddon: '',
         enabled: false, copy: false, applied: '', appliedTitle: '', draft: { x: 0, y: 0, z: 0, yaw: 0 },
         saved: { x: 0, y: 0, z: 0, yaw: 0 }, dirty: false, view: false, building: false, progress: 0, auto: false,
         autoProgress: 0, status: '', error: '', picStatus: '', feetStatus: '', feet: 0, mapsBusy: false,
+        listSort: 'alike', listQuery: '', listTotal: 0, measuring: 0,
         maps: [
-          { m: 'ar_shoots_night', t: 'Shoots Night' }, { m: 'cs_italy', t: 'Italy' }, { m: 'cs_office', t: 'Office' },
-          { m: 'de_ancient', t: 'Ancient' }, { m: 'de_ancient_night', t: 'Ancient Night' }, { m: 'de_anubis', t: 'Anubis' },
-          { m: 'de_inferno', t: 'Inferno' }, { m: 'de_mirage', t: 'Mirage' }, { m: 'de_nuke', t: 'Nuke' },
-          { m: 'de_overpass', t: 'Overpass' }, { m: 'de_train', t: 'Train' }, { m: 'de_vertigo', t: 'Vertigo' },
-          { m: 'de_dust2_n', t: 'Dust 2 Night', a: '3447707473' }, { m: 'dust_2_rain', t: 'Rainy Dust 2', a: '3415606747' },
-          { m: 'de_inferno_night', t: 'Inferno Night', a: '3124567099' }, { m: 'de_inferno_rain', t: 'Rainy Inferno', a: '3488478228' },
-          { m: 'mirage_night', t: 'MIRAGE NIGHT (Ночной мираж)', a: '3654981325', tiny: true },
-          { m: 'de_mirage_rain', t: 'Rainy Mirage', a: '3415616810' }, { m: 'de_overpass_night', t: 'Overpass Night', a: '3285124923' },
-          { m: 'anubis_night', t: 'Anubis Night', a: '3558688961' }, { m: 'cache_rain', t: 'Nightly Cache', a: '3761056512' },
-          { m: 'liminal2', t: 'Liminal 2', a: '3246090357' }, { m: 'cs_motel_night', t: 'Night Motel', a: '3720109255' },
-          { m: 'refrag_warmup', t: 'Refrag.gg - Aim, Movement, Crosshair, Prefire!', a: '3416003536' }
+          { m: 'ar_shoots_night', t: 'Shoots Night', d: 1794740800 }, { m: 'cs_italy', t: 'Italy', d: 1794136000 }, { m: 'cs_office', t: 'Office', d: 1794481600 },
+          { m: 'de_ancient', t: 'Ancient', d: 1793617600 }, { m: 'de_ancient_night', t: 'Ancient Night', d: 1794568000 }, { m: 'de_anubis', t: 'Anubis', d: 1793444800 },
+          { m: 'de_inferno', t: 'Inferno', d: 1791976000 }, { m: 'de_mirage', t: 'Mirage', d: 1793617600 }, { m: 'de_nuke', t: 'Nuke', d: 1791889600 },
+          { m: 'de_overpass', t: 'Overpass', d: 1794136000 }, { m: 'de_train', t: 'Train', d: 1792148800 }, { m: 'de_vertigo', t: 'Vertigo', d: 1789816000 },
+          { m: 'de_dust2_n', t: 'Dust 2 Night', a: '3447707473', l: 96, d: 1792753600 }, { m: 'dust_2_rain', t: 'Rainy Dust 2', a: '3415606747', d: 1790161600 },
+          { m: 'de_inferno_night', t: 'Inferno Night', a: '3124567099', d: 1793704000 }, { m: 'de_inferno_rain', t: 'Rainy Inferno', a: '3488478228', d: 1790852800 },
+          { m: 'mirage_night', t: 'MIRAGE NIGHT (Ночной мираж)', a: '3654981325', tiny: true, d: 1787656000 },
+          { m: 'de_mirage_rain', t: 'Rainy Mirage', a: '3415616810', d: 1791889600 }, { m: 'de_overpass_night', t: 'Overpass Night', a: '3285124923', d: 1788433600 },
+          { m: 'anubis_night', t: 'Anubis Night', a: '3558688961', d: 1793272000 }, { m: 'cache_rain', t: 'Nightly Cache', a: '3761056512', d: 1789556800 },
+          { m: 'liminal2', t: 'Liminal 2', a: '3246090357', d: 1785496000 }, { m: 'cs_motel_night', t: 'Night Motel', a: '3720109255', d: 1791025600 },
+          { m: 'refrag_warmup', t: 'Refrag.gg - Aim, Movement, Crosshair, Prefire!', a: '3416003536', d: 1786705600 }
         ] },
       // Filmmaker/Heatmap: RoundHeatmap.cpp AppendStateJson. players -1 = the grid is still building.
       heatmap: { on: false, radius: 1500, teams: 'all', state: 'off', round: 4, rounds: 18, players: 10, error: '' },
+      // Filmmaker/WorldDecals: WorldDecals.cpp AppendStateJson (the fields the Decals & Media page reads).
+      decals: { selected: 2, grab: -1, pickerPending: false, items: [
+        { id: 1, name: 'Team logo', kind: 'image', enabled: true, render: true, pos: [0, 0, 0], ang: [0, 90, 0], width: 128, height: 128, depth: 48, color: [1, 1, 1, 1], blend: 'alpha', normalFade: 0.3, skipPlayers: true, text: '', fontSize: 64, bold: true, outline: false, mediaPath: 'C:/pics/logo.png', videoSpeed: 1, videoStart: 0, videoLoop: true, arrowHead: 0.35, arrowShaft: 0.3, arrowDashed: false, arrowPulse: 0, routeCount: 0, routeWidth: 16, routeProgress: 1, routeAnimate: true, routeStart: 0, routeSpeed: 1, routeDashed: false, routeArrowCap: true, attachObjectId: -1 },
+        { id: 2, name: 'Round 9', kind: 'text', enabled: true, render: true, pos: [0, 0, 0], ang: [0, 90, 0], width: 160, height: 48, depth: 48, color: [1, 1, 1, 1], blend: 'alpha', normalFade: 0.3, skipPlayers: true, text: 'ROUND 9', fontSize: 64, bold: true, outline: true, mediaPath: '', videoSpeed: 1, videoStart: 0, videoLoop: true, arrowHead: 0.35, arrowShaft: 0.3, arrowDashed: false, arrowPulse: 0, routeCount: 0, routeWidth: 16, routeProgress: 1, routeAnimate: true, routeStart: 0, routeSpeed: 1, routeDashed: false, routeArrowCap: true, attachObjectId: -1 },
+        { id: 3, name: 'A site push', kind: 'arrow', enabled: true, render: true, pos: [0, 0, 0], ang: [90, 0, 0], width: 96, height: 192, depth: 64, color: [1, 0.8, 0.2, 1], blend: 'alpha', normalFade: 0.3, skipPlayers: true, text: '', fontSize: 64, bold: true, outline: false, mediaPath: '', videoSpeed: 1, videoStart: 0, videoLoop: true, arrowHead: 0.35, arrowShaft: 0.3, arrowDashed: false, arrowPulse: 0, routeCount: 0, routeWidth: 16, routeProgress: 1, routeAnimate: true, routeStart: 0, routeSpeed: 1, routeDashed: false, routeArrowCap: true, attachObjectId: -1 },
+        { id: 4, name: 'Intro clip', kind: 'video', enabled: false, render: true, pos: [0, 0, 0], ang: [0, 90, 0], width: 192, height: 108, depth: 48, color: [1, 1, 1, 1], blend: 'alpha', normalFade: 0.3, skipPlayers: true, text: '', fontSize: 64, bold: true, outline: false, mediaPath: 'C:/clips/intro.mp4', videoSpeed: 1, videoStart: 0, videoLoop: true, arrowHead: 0.35, arrowShaft: 0.3, arrowDashed: false, arrowPulse: 0, routeCount: 0, routeWidth: 16, routeProgress: 1, routeAnimate: true, routeStart: 0, routeSpeed: 1, routeDashed: false, routeArrowCap: true, attachObjectId: -1 }
+      ] },
       // Filmmaker/Props: Props_AppendStateJson. total -1 = catalog not loaded until the first search.
       props: { revision: 0, map: 'de_dust2', message: '', selected: 0, placed: [
         { id: 1, model: 'models/props/de_dust/hr_dust/dust_cart/dust_cart.vmdl', name: 'dust cart', folder: 'props/de_dust/hr_dust/dust_cart', pos: [0, 0, 0], ang: [0, 0, 0], scale: 1, visible: true, live: true, group: 'Market stalls', render: true, locked: false },
@@ -387,17 +409,26 @@
         fogColor: [0.45, 0.5, 0.6], tint: [1, 0.98, 0.94],
         climate: {
           sky: 1, clouds: 1, coverage: 0.45, density: 1, cloudBase: 2400, cloudDepth: 2600,
-          cloudScale: 0.0018, windSpeed: 40, sunAzimuth: 210, sunElevation: 32, sunPower: 3,
+          cloudScale: 0.0018, windSpeed: 40, timeOfDay: 15.25, sunPath: 68.68, sunHeight: 60, hideMapClouds: 0, sunAzimuth: 135, sunElevation: 34.82, sunPower: 3,
           haze: 0.6, stars: 0.5,
+          moon: 1, moonAzimuth: 315, moonElevation: -30, moonPhase: 0.5, moonSize: 1.5,
+          moonColorR: 0.75, moonColorG: 0.85, moonColorB: 1, cloudRain: 1, autoExposure: 1, exposureBias: 0, sunColorR: 1, sunColorG: 1, sunColorB: 1,
+          stormRadius: 1600, stormX: 0, stormY: 0, stormZ: 0, stormSeed: 13,
           fogDensity: 0.35, fogStart: 400, fogHeight: 600, fogBase: 0, fogNoise: 0.4, fogRange: 4000,
           scatter: 0.4, lightShafts: 1, localFogRadius: 0, fogX: 0, fogY: 0, fogZ: 0,
-          snow: 0.35, wet: 0.5, puddles: 0.4, puddleHeight: 0, puddleDepth: 40,
+          groundFogColorR: 0.93, groundFogColorG: 0.91, groundFogColorB: 0.87,
+          groundFog: 1, groundFogCoverage: 0.85, groundFogHeight: 56, groundFogDetail: 0.6, groundFogFlow: 1, groundFogRecovery: 8,
+          groundFogSwirl: 0.8, groundFogWind: 12, groundFogWindAngle: 30,
+          groundFogSoftness: 0.35, groundFogWisps: 0, groundFogWispSize: 36, groundFogStreak: 0.2,
+          groundFogBillowSize: 220, groundFogChurn: 1, groundFogSun: 1, groundFogShade: 1,
+          groundFogShadeR: 1, groundFogShadeG: 1, groundFogShadeB: 1, groundFogPushSize: 0.55, groundFogShadows: 1, rainTexture: 1, fillLights: 1,
+          snow: 0.35, snowDepth: 0.5, snowProps: 1, sand: 0, sandDepth: 0.5, sandProps: 1, sandStyle: 0, sandHarmonize: 1, sandColorR: 0.62, sandColorG: 0.51, sandColorB: 0.34, tumbleweeds: 0, wet: 0.5, puddles: 0.4, puddleHeight: 0, puddleDepth: 40,
           surfaceRadius: 0, surfaceX: 0, surfaceY: 0, maskScale: 0.02, ripple: 0.5,
           reflectionRoughness: 0.3,
           relight: 0.35, ambient: 0.6, sunRelight: 1, bakedSuppressed: 0, bakedFill: 0.6, contactShadows: 1,
           relighting: 1, shadowBias: 2, shadowRange: 3000,
-          mapLightPower: 1, sunAngle: 0.53, lampAngle: 1, shadowSoftness: 1, ao: 1, skyOcclusion: 1,
-          particleDetail: 0.5, turbulence: 1.5, particleOpacity: 0.7, softness: 8,
+          mapLightPower: 1, playerFill: 1.8, sunAngle: 0.53, lampAngle: 1, shadowSoftness: 1, ao: 1, skyOcclusion: 1,
+          particleDetail: 0.5, turbulence: 1.5, gusts: 0.5, gustDensity: 1, gustHeight: 1, gustWisps: 1, gustFloor: 1, particleOpacity: 0.7, softness: 8,
           streak: 12, particleLight: 1,
           bloom: 0.35, bloomThreshold: 1.2, saturation: 1.05, contrast: 1.1, vignette: 0.2,
           grain: 0.012, chromatic: 0,
@@ -442,6 +473,19 @@
       customizeLayout: '',
 
       // ---- persisted UI state (tabs + collapsible cards) --------------------
+      // Bot takes (Filmmaker/Takes/Takes.cpp AppendStateJson), for the BOTS tab.
+      takes: {
+        available: true, phase: 'idle', recording: false, recSeconds: 0, sceneSeconds: 0, lengthSeconds: 12.4,
+        loop: false, follow: 'auto', noSpread: false, recoilRandom: 100, demoRecording: false,
+        solidNew: false, solidCount: 1, message: 'Take 2 kept: 8.3 seconds. Press Play to see it.',
+        tracks: [
+          { name: 'Take 1', team: 3, seconds: 12.4, enabled: true, holdFire: false, delay: 0,
+            agent: 'agents/models/ctm_fbi/ctm_fbi.vmdl', hasBot: true, maxDrift: 0.02, deaths: 3,
+            weapons: ['weapon_ak47', 'weapon_hkp2000'], swaps: [['weapon_hkp2000', 'weapon_deagle']] },
+          { name: 'Take 2', team: 2, seconds: 8.3, enabled: true, holdFire: true, delay: 1.5, agent: '',
+            hasBot: true, maxDrift: 0.00, deaths: 0, weapons: ['weapon_glock'], swaps: [] }
+        ]
+      },
       uiConfigTab: 'camera',
       uiConfigFxTab: 'vfx',
       uiConfigSmoothTab: 'breathing',
@@ -465,16 +509,20 @@
       // LensFx_AppendStateJson). Without this block the cards render unsynced (every slider at its own
       // minimum). Defaults are the parameter table's in Lens/LensFxMath.h; both effects ship OFF.
       // dofDefault / flareDefault dim each card's Reset.
-      lens: {
-        'dof.on': 0, 'dof.mode': 0, 'dof.auto': 0, 'dof.focusSpeed': 6, 'dof.focus': 400, 'dof.fstop': 2, 'dof.range': 0, 'dof.maxBlur': 40,
+      lens: Object.assign({
+        'dof.on': 0, 'dof.mode': 0, 'dof.auto': 0, 'dof.focusSpeed': 6, 'dof.focus': 400, 'dof.fstop': 2, 'dof.range': 0,
+        'dof.followFov': 0, 'dof.focalLength': 50, 'dof.foreground': 100, 'dof.maxBlur': 40,
         'dof.nearStart': 60, 'dof.nearEnd': 180, 'dof.farStart': 600, 'dof.farEnd': 2400,
         'dof.shape': 0, 'dof.blades': 6, 'dof.rotation': 0, 'dof.roundness': 0.12, 'dof.squeeze': 1,
         'dof.edge': 0, 'dof.gamma': 6, 'dof.quality': 1, 'dof.weapon': 0, 'dof.debug': 0,
         'flare.on': 0, 'flare.intensity': 1, 'flare.threshold': 0.85, 'flare.ghosts': 5, 'flare.halo': 0.5,
         'flare.streak': 0.8, 'flare.streakLen': 0.6, 'flare.star': 0.5, 'flare.blades': 6, 'flare.glow': 0.5, 'flare.sun': 1,
-        'flare.dirt': 0.2, 'flare.tint': 0, 'flare.streakTint': 0, 'flare.debug': 0,
-        dofDefault: true, flareDefault: true, irisMask: 'diamond', dirtLoaded: false, status: 'Off', frames: 0
-      },
+        'flare.dirt': 0.2, 'flare.tint': 0, 'flare.streakTint': 0, 'flare.debug': 0, 'flare.sunOnly': 0,
+        'rain.on': 0, rainPreview: false,
+        dofDefault: true, flareDefault: true, rainDefault: true, irisMask: 'diamond', dirtLoaded: false, status: 'Off', frames: 0,
+        // The view and focal length of the last lens frame: CS2's default fov 90 on a 16:9 frame.
+        hfov: 106.26, focalNow: 13.5
+      }, LENS_RAIN_DEFAULTS),
 
       // ---- misc flags read by the HUD surfaces ------------------------------
       dbg: false, debug: false, debugbg: false, flashToken: 0, valid: true,
@@ -528,6 +576,7 @@
     make: makeState,
     advance: advance,
     TICK_RATE: TICK_RATE,
+    LENS_RAIN_DEFAULTS: LENS_RAIN_DEFAULTS,
     rebuildSceneDerived: rebuildSceneDerived,
     syncSceneResolved: syncSceneResolved,
     sceneFieldMeta: global.MvmSceneKeys.meta,

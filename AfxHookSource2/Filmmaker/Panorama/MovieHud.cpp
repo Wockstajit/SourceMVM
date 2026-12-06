@@ -1,4 +1,5 @@
 #include "MovieHud.h"
+#include "../Localization/Localization.h"
 
 #include "PanoramaFindPanel.h"
 
@@ -38,6 +39,13 @@ double r1(double v) { return std::floor(v * 10.0 + 0.5) / 10.0; }
 MovieHud& MovieHudRef() {
 	static MovieHud s_instance;
 	return s_instance;
+}
+
+void MovieHud::HideFor(Hider who, bool hide) {
+	const unsigned before = m_hiders;
+	m_hiders = hide ? (m_hiders | (unsigned)who) : (m_hiders & ~(unsigned)who);
+	if (!before && m_hiders) { m_visibleBeforeHide = m_visible; m_visible = false; }
+	else if (before && !m_hiders) m_visible = m_visibleBeforeHide;
 }
 
 void* MovieHud::FindRoot() {
@@ -175,7 +183,11 @@ void MovieHud::RunFrame() {
 			playingDemo = pDemo->IsPlayingDemo() || pDemo->IsDemoPaused();
 	}
 
-	unsigned char* hud = playingDemo ? AfxHookSource2_GetPanoramaHudPanel() : nullptr;
+	unsigned char* liveHud = AfxHookSource2_GetPanoramaHudPanel();
+	if (!liveHud || liveHud != m_hudPanel) {
+		m_bridge.SetContextPanel(nullptr);
+	}
+	unsigned char* hud = playingDemo ? liveHud : nullptr;
 	if (!hud) {           // main menu / not playing a demo -> tear down + bail
 		Teardown();
 		return;
@@ -184,6 +196,8 @@ void MovieHud::RunFrame() {
 		m_hudPanel = hud;
 		m_built = false;
 	}
+	// A language change rebuilds the script, which is what re-reads its text (Localization.h).
+	{ static uint64_t uiEpoch = 0; if (Localization_TakeUiEpoch(uiEpoch)) { m_built = false; } }
 	m_bridge.SetContextPanel(hud); // pin to the in-game HUD (not the main menu)
 
 	if (!BuildIfNeeded())

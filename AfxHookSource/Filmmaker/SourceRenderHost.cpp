@@ -141,6 +141,18 @@ int RenderHost_PhysicalRendersPerFrame(const std::vector<PassConfig>& passes) {
     return 1 + extra + (extra ? 1 : 0) + (reference ? 1 : 0) + (LensFx_Active() ? beauty+(extra ? 1 : 0) : 0);
 }
 
+// CS:S's own workspace shows the size it renders at itself, and has no render queue, kill feed or
+// selected-player matte yet.
+void RenderHost_PictureState(unsigned& sceneW, unsigned& sceneH, int& monitorW, int& monitorH, int& reshade) {
+	sceneW = sceneH = 0;
+	monitorW = monitorH = 0;
+	reshade = 0;
+}
+
+void RenderHost_AppendStateJson(std::ostringstream&) {}
+
+bool RenderHost_QueueRunning() { return false; }
+
 bool RenderHost_RunCommand(const char*, int, advancedfx::ICommandArgs*, const char*) { return false; }
 
 void RenderHost_PrintHelp(const char*) {}

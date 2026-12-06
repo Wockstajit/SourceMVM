@@ -1,4 +1,7 @@
 #include "GraphEditorExperimentHud.h"
+#include "../Localization/Localization.h"
+#include "UiLayout.h" // MODULAR layout: the dock runs full width
+#include "../Movie/TimelineDock.h" // the operator's dock height
 #include "../Movie/DemoScrub.h"
 #include "../Movie/ScrubFrameCache.h" // the camera flies the world's own tick while the world chases a drag
 #include "../Movie/ScrubFrameCache.h" // the camera flies the world's own tick while the world chases a drag
@@ -61,13 +64,10 @@ double r3(double v) {
 	double s = (v < 0) ? -1.0 : 1.0; return s * (long long)(v * s * 1000.0 + 0.5) / 1000.0;
 }
 
-bool PlayingDemo() {
-	if (g_pEngineToClient) {
-		if (auto pDemo = g_pEngineToClient->GetDemoFile())
-			return pDemo->IsPlayingDemo() || pDemo->IsDemoPaused();
-	}
-	return false;
-}
+// A demo is loaded: the camera timeline's reading, which pumps before this one each frame and
+// rides out the few frames a demo_gototick seek reports no demo. Taken raw, the seek a scrub
+// issues ended that scrub, deleted the dock's UI and dropped its model (Codex review on #137).
+bool PlayingDemo() { return CameraTimelineHudRef().DemoActive(); }
 
 // The demo is actually ADVANCING (loaded and not paused). The JS uses this to page the visible
 // window so the playhead stays on screen while playing; a scrub must not trigger that.
@@ -125,6 +125,11 @@ void* GraphEditorExperimentHud::FindRoot() {
 	return FindChildById(ctx, "GraphExpRoot");
 }
 
+void GraphEditorExperimentHud::PushChar(unsigned charCode) {
+	std::lock_guard<std::mutex> lock(m_charMutex);
+	if (m_chars.size() < 256) m_chars.push_back(charCode);
+}
+
 bool GraphEditorExperimentHud::BuildIfNeeded() {
 	if (m_built)
 		return true;
@@ -133,6 +138,7 @@ bool GraphEditorExperimentHud::BuildIfNeeded() {
 	if (!m_bridge.RunScript(kGraphEditorJs))
 		return false;
 	m_symState = m_bridge.MakeSymbol("state");
+	m_symTextCapture = m_bridge.MakeSymbol("textcapture");
 	m_root = FindRoot();
 	m_built = (m_root != nullptr);
 	m_lastState.clear();
@@ -385,6 +391,10 @@ std::string GraphEditorExperimentHud::BuildStateJson() {
 	o << "{";
 	o << "\"enabled\":" << (m_enabled ? "true" : "false");
 	o << ",\"renderOpen\":" << (Render_IsModalOpen() ? "true" : "false");
+	// MODULAR layout: the inspector is a floating window, so the dock spans the screen (UiLayout.h).
+	o << ",\"modular\":" << (UiLayout_Modular() ? "true" : "false");
+	// The operator's dock height (the grab strip along the top edge), Movie/TimelineDock.h.
+	o << ",\"dockBodyH\":" << TimelineDock_BodyHeight();
 	// The operator-dragged inspector width: the graph dock fills the screen LEFT of that column,
 	// so it needs the same number CONFIG and the editor lay out to. See InspectorWidth.h.
 	InspectorWidth_AppendJson(o);
@@ -526,7 +536,11 @@ std::string GraphEditorExperimentHud::BuildStateJson() {
 void GraphEditorExperimentHud::RunFrame() {
 	m_bridge.Init();
 
-	unsigned char* hud = PlayingDemo() ? AfxHookSource2_GetPanoramaHudPanel() : nullptr;
+	unsigned char* liveHud = AfxHookSource2_GetPanoramaHudPanel();
+	if (!liveHud || liveHud != m_hudPanel) {
+		m_bridge.SetContextPanel(nullptr);
+	}
+	unsigned char* hud = PlayingDemo() ? liveHud : nullptr;
 	if (!hud) {
 		if (m_wasEnabled) { m_enabled = false; OnExit(); m_wasEnabled = false; }
 		// Demo gone: drop the model so the NEXT demo/session seeds fresh instead of reconciling
@@ -537,6 +551,8 @@ void GraphEditorExperimentHud::RunFrame() {
 		return;
 	}
 	if (hud != m_hudPanel) { m_hudPanel = hud; m_built = false; }
+	// A language change rebuilds the script, which is what re-reads its text (Localization.h).
+	{ static uint64_t uiEpoch = 0; if (Localization_TakeUiEpoch(uiEpoch)) { m_built = false; } }
 	m_bridge.SetContextPanel(hud);
 
 	// Enter / exit edge transitions.
@@ -562,7 +578,20 @@ void GraphEditorExperimentHud::RunFrame() {
 	}
 
 	m_root = FindRoot();
-	if (!m_root) { m_built = false; return; }
+	if (!m_root) { m_built = false; m_textCapture = false; return; }
+
+	// Typed characters for a value field (see TextCaptureActive), in the order they were typed.
+	m_textCapture = m_bridge.GetAttributeString(m_root, m_symTextCapture, "0") == "1";
+	std::vector<unsigned> chars;
+	{
+		std::lock_guard<std::mutex> lock(m_charMutex);
+		chars.swap(m_chars);
+	}
+	if (!chars.empty() && m_textCapture) {
+		std::string js = "$.GraphExp && $.GraphExp.typeChars('";
+		for (size_t i = 0; i < chars.size(); ++i) js += (i ? "," : "") + std::to_string(chars[i]);
+		m_bridge.RunScript(js + "');");
+	}
 
 	std::string state = BuildStateJson();
 	if (state != m_lastState) {
@@ -574,9 +603,34 @@ void GraphEditorExperimentHud::RunFrame() {
 	// once actuallayoutwidth / actuallayoutheight settle, even while paused.
 	m_bridge.RunScriptCached("$.GraphExp && $.GraphExp.render();", "mvm/graphexp.render");
 
+	// The dock's own wheel notches (MODULAR layout, no window hosting it), after render() so the
+	// rows they scroll are laid out for this frame. $.GraphExp.wheel takes the notch only while
+	// the pointer is over the dock.
+	{
+		int notches = 0;
+		{
+			std::lock_guard<std::mutex> lk(m_charMutex);
+			notches = m_pendingWheel;
+			m_pendingWheel = 0;
+		}
+		if (notches != 0) {
+			char js[96];
+			_snprintf_s(js, sizeof(js), _TRUNCATE, "$.GraphExp && $.GraphExp.wheel && $.GraphExp.wheel(%d);", notches);
+			m_bridge.RunScript(js);
+		}
+	}
+
 	// Live-drive runs EVERY frame (independent of the render-on-change gate) so the camera
 	// keeps following the curves while the demo plays.
 	DriveCameraThisFrame();
+}
+
+void GraphEditorExperimentHud::PushWheel(int notches) {
+	std::lock_guard<std::mutex> lk(m_charMutex);
+	int next = m_pendingWheel + notches;
+	if (next > 32) next = 32;
+	if (next < -32) next = -32;
+	m_pendingWheel = next;
 }
 
 // ---- command surface --------------------------------------------------------

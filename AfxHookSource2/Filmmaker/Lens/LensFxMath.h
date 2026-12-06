@@ -31,6 +31,9 @@ namespace Filmmaker::Lens {
 	X(DofFocus,       "dof.focus",       10,    30000, 400,   false) /* world units */ \
 	X(DofFstop,       "dof.fstop",       0.7f,  32,    2.0f,  false) \
 	X(DofRange,       "dof.range",       0,     5000,  0,     false) /* units either side of the focus distance that stay perfectly sharp */ \
+	X(DofFollowFov,   "dof.followFov",   0,     1,     0,     true)  /* the focal length follows the camera's field of view (LensFocalLength) */ \
+	X(DofFocalLength, "dof.focalLength", 10,    300,   50,    false) /* mm on a 36 mm wide sensor, used while dof.followFov is off */ \
+	X(DofForeground,  "dof.foreground",  0,     100,   100,   false) /* % of the blur in front of the focus distance (Manual / Auto) */ \
 	X(DofMaxBlur,     "dof.maxBlur",     1,     90,    40,    false) /* px at 1080p, the largest disc */ \
 	/* ---- zone lens: absolute distances in world units ---- */ \
 	X(DofNearStart,   "dof.nearStart",   0,     20000, 60,    false) /* fully blurred at or closer than this */ \
@@ -61,10 +64,21 @@ namespace Filmmaker::Lens {
 	X(FlareBlades,    "flare.blades",    3,     12,    6,     true)  /* aperture blades: ghost shape and spike count */ \
 	X(FlareGlow,      "flare.glow",      0,     3,     0.5f,  false) /* veiling glare around each source */ \
 	X(FlareSun,       "flare.sun",       0,     2,     1,     false) /* how strongly the sun itself flares (found from the sky, not the frame) */ \
+	X(FlareSunOnly,   "flare.sunOnly",   0,     1,     0,     true)  /* only the sun flares: lamps and hot spots in the frame are left out */ \
 	X(FlareDirt,      "flare.dirt",      0,     1,     0.2f,  false) /* smudges on the front element */ \
 	X(FlareTint,      "flare.tint",      0,     7,     0,     true)  /* FlareTintColor palette index */ \
 	X(FlareStreakTint,"flare.streakTint",0,     5,     0,     true)  /* StreakTintColor palette index */ \
-	X(FlareDebug,     "flare.debug",     0,     2,     0,     true)  /* 1 flare only, no scene; 2 the flare budget (red = near-white area x 10, green = budget) */
+	X(FlareDebug,     "flare.debug",     0,     2,     0,     true)  /* 1 flare only, no scene; 2 the flare budget (red = near-white area x 10, green = budget) */ \
+	/* ---- LENS RAIN: water drops on the front element (Lens/LensRain.cpp, LensRainMath.h) ---- */ \
+	X(RainOn,         "rain.on",         0,     1,     0,     true)  \
+	X(RainAmount,     "rain.amount",     0,     100,   26,    false) /* how much rain reaches the lens */ \
+	X(RainSize,       "rain.size",       0.3f,  3,     0.7f,  false) /* drop size */ \
+	X(RainSlide,      "rain.slide",      0,     2,     1,     false) /* how easily motion and gravity move the drops */ \
+	X(RainTrails,     "rain.trails",     0,     1,     0.3f,  false) /* runoff length */ \
+	X(RainImpact,     "rain.impact",     0,     2,     0.35f, false) /* extra drops while the camera moves forward */ \
+	X(RainRefraction, "rain.refraction", 0,     2,     0.75f, false) /* how strongly a drop bends the picture behind it */ \
+	X(RainBlur,       "rain.blur",       0,     1,     0.48f, false) /* how far out of focus the drops are */ \
+	X(RainVisibility, "rain.visibility", 0,     2,     1,     false) /* tinted edge strength */
 
 enum Param : int {
 #define X(name, key, lo, hi, def, integer) name,
@@ -133,13 +147,12 @@ constexpr float kGoldenAngle = 2.39996322972865332f;
 
 // World units are inches (CS2), so one unit is 25.4 mm.
 constexpr float kMillimetresPerUnit = 25.4f;
-constexpr float kSensorWidthMm = 36.0f;    // full-frame; only sets how strong a given f-stop looks
+constexpr float kSensorWidthMm = 36.0f;    // full-frame, mapped onto the frame's width
 constexpr float kReferenceHeightPx = 1080; // dof.maxBlur is expressed at this height
 constexpr float kFarSky = 60000.0f;        // distance assigned to sky / the 3D skybox
 
 // Settings that used to be sliders and are now fixed. The HLSL carries the same numbers (a static
 // test in lens-fx-math-tests.cpp compares them), so change both or neither.
-constexpr float kFocalLengthMm = 50.0f;    // the lens is a 50 mm; blur strength is set by the f-stop
 constexpr float kAutofocusX = 0.5f;        // autofocus samples the middle of the screen ...
 constexpr float kAutofocusY = 0.5f;
 constexpr float kAutofocusInstant = 30.0f; // ... and eases toward it at dof.focusSpeed per second; this speed jumps in one frame
@@ -159,6 +172,50 @@ inline float AutofocusStep(float speed, float dt) {
 	return 1.0f - std::exp(-speed * dt);
 }
 
+// ---- focal length -------------------------------------------------------------------------
+//
+// The thin lens needs a focal length. A lens of focal length f on a sensor 36 mm wide sees
+// tan(hfov / 2) = 18 / f across the frame, and the circle of confusion is turned into pixels through
+// that same 36 mm, so a focal length taken from the frame's real field of view blurs exactly as a
+// real lens with that view would: a wide view keeps nearly everything sharp, a narrow one (zoomed
+// in) throws the background far out of focus.
+
+// The frame's horizontal field of view in degrees, from the engine's row-major world-to-clip matrix
+// (clip = M * v: row 0 is clip x, row 3 clip w). This is the view actually drawn, so it already holds
+// CS2's widening of its 4:3 `fov` to the frame's aspect (fov 90 is about 106 degrees across a 16:9
+// frame). 0 when the matrix has no perspective.
+//
+// Row 3 is the view's forward axis (times any homogeneous scale) and row 0 is P00 times the right
+// axis, plus an off-centre term along forward; that term is taken out before measuring P00.
+inline float HorizontalFovDegrees(const float* worldToClip) {
+	if (!worldToClip) return 0.0f;
+	const float* m = worldToClip;
+	const float fl = std::sqrt(m[12] * m[12] + m[13] * m[13] + m[14] * m[14]);
+	if (!(fl > 1e-12f)) return 0.0f;
+	const float ux = m[12] / fl, uy = m[13] / fl, uz = m[14] / fl;
+	const float along = m[0] * ux + m[1] * uy + m[2] * uz;
+	const float rx = m[0] - along * ux, ry = m[1] - along * uy, rz = m[2] - along * uz;
+	const float p00 = std::sqrt(rx * rx + ry * ry + rz * rz) / fl; // 1 / tan(hfov / 2)
+	if (!(p00 > 1e-6f) || !std::isfinite(p00)) return 0.0f;
+	return 2.0f * std::atan(1.0f / p00) * (float)(180.0 / kPi);
+}
+
+// The focal length (mm, 36 mm wide sensor) whose view is `hFovDeg` across, held to the
+// dof.focalLength range. An unknown view (0) gives the setting's default.
+inline float FocalLengthForFov(float hFovDeg) {
+	const ParamSpec& s = Specs()[DofFocalLength];
+	if (!(hFovDeg > 0.0f && hFovDeg < 180.0f)) return s.def;
+	const float f = 0.5f * kSensorWidthMm / std::tan(0.5f * hFovDeg * (float)(kPi / 180.0));
+	return (std::min)((std::max)(f, s.min), s.max);
+}
+
+// The focal length the lens uses this frame: the camera's own (from its field of view) with
+// dof.followFov on and a known view, else the dof.focalLength setting.
+inline float LensFocalLength(const Values& L, float hFovDeg) {
+	if (L[DofFollowFov] > 0.5f && hFovDeg > 0.0f) return FocalLengthForFov(hFovDeg);
+	return L[DofFocalLength];
+}
+
 // ---- circle of confusion ------------------------------------------------------------------
 
 // dof.range: a band either side of the focus distance that stays perfectly sharp, so a subject with
@@ -175,20 +232,24 @@ inline float SharpBandDistance(float distance, float focus, float range) {
 // Signed blur radius in PIXELS of an image `heightPx` tall for a surface `distance` units from
 // the camera (distance along the view axis, not radial). Positive = behind the focus (far
 // field), negative = in front of it (near field). Radius, not diameter: it is what the gather
-// loop compares an offset against.
+// loop compares an offset against. `hFovDeg` is the frame's horizontal field of view (0 when
+// unknown), which dof.followFov turns into the focal length.
 inline float CircleOfConfusion(const Values& L, float distance, float focus, float widthPx,
-	float heightPx) {
+	float heightPx, float hFovDeg = 0.0f) {
 	const float maxPx = L[DofMaxBlur] * heightPx / kReferenceHeightPx;
 	float signedPx = 0.0f;
 	if ((int)L[DofMode] == 0) {
 		// Thin lens: c = f^2 * |d - s| / (N * d * (s - f)), all in millimetres, c is the diameter
 		// on the sensor. That is turned into pixels through the sensor width and halved.
-		const float f = kFocalLengthMm;
+		const float f = LensFocalLength(L, hFovDeg);
 		const float s = (std::max)(focus * kMillimetresPerUnit, f * 1.05f);
 		const float d = (std::max)(SharpBandDistance(distance, focus, L[DofRange]) * kMillimetresPerUnit, 1.0f);
 		const float cMm = f * f * std::fabs(d - s) / (L[DofFstop] * d * (s - f));
-		const float radiusPx = 0.5f * cMm / kSensorWidthMm * widthPx;
-		signedPx = (d >= s) ? radiusPx : -radiusPx;
+		const float radiusPx = (std::min)(0.5f * cMm / kSensorWidthMm * widthPx, maxPx);
+		// dof.foreground scales what is in front of the focus AFTER the cap, so 50% is half the
+		// foreground blur you see even where the lens would blur far past the largest disc. At 0 the
+		// foreground is sharp and only the background blurs.
+		return (d >= s) ? radiusPx : -radiusPx * L[DofForeground] * 0.01f;
 	} else {
 		const float nearStart = L[DofNearStart];
 		const float nearEnd = (std::max)(L[DofNearEnd], nearStart + 1.0f);
@@ -686,6 +747,19 @@ constexpr float kSunMargin = 0.15f;            // projected this far past the fr
 // Where a DIRECTION (toward the sun, world space) lands on screen, from the row-major world-to-clip
 // matrix: a point at infinity, so w = 0 in the input. False when it is behind the camera or well off
 // the frame.
+// WHERE THE SUN IS DRAWN. A direction alone missed most maps: Dust 2 and Mirage paint the sun with a
+// csgo_effects sprite and their sky material has no SolarPosition, so outside the Environment the
+// flare had no sun there at all. The disc CS2 draws is found on the GPU (LensSunLocator.h) and takes
+// precedence; the projected direction is the fallback (the sky shader's own disc on Nuke-style maps,
+// or the Environment's sun when its sky is on, where CS2's sprite is not shown). sunInfo.w carries
+// these bits to the shaders.
+constexpr unsigned kSunFromDirection = 1u; // sunInfo.xy holds the projected direction
+constexpr unsigned kSunFromLocator = 2u;   // the disc CS2 drew this frame comes first (t23)
+constexpr unsigned kSunOnly = 4u;          // nothing but the sun is a source
+inline float SunInfoBits(bool direction, bool locator, bool sunOnly) {
+	return (float)((direction ? kSunFromDirection : 0u) | (locator ? kSunFromLocator : 0u) | (sunOnly ? kSunOnly : 0u));
+}
+
 inline bool SunScreenUv(const float* worldToClip, const float dir[3], float& u, float& v) {
 	const float* m = worldToClip;
 	const float x = m[0] * dir[0] + m[1] * dir[1] + m[2] * dir[2];
@@ -767,11 +841,15 @@ inline FlareConstants MakeFlareConstants(const Values& L, bool dirtLoaded) {
 
 // ---- groups and presets -----------------------------------------------------------------------
 
-enum class Group { Dof, Flare };
+enum class Group { Dof, Flare, Rain };
+
+inline const char* GroupName(Group g) { return g == Group::Dof ? "dof" : g == Group::Flare ? "flare" : "rain"; }
+inline int GroupSwitch(Group g) { return g == Group::Dof ? DofOn : g == Group::Flare ? FlareOn : RainOn; }
 
 inline bool InGroup(int p, Group g) {
 	const char* k = Specs()[p].key;
-	return g == Group::Dof ? 0 == std::strncmp(k, "dof.", 4) : 0 == std::strncmp(k, "flare.", 6);
+	const char* prefix = g == Group::Dof ? "dof." : g == Group::Flare ? "flare." : "rain.";
+	return 0 == std::strncmp(k, prefix, std::strlen(prefix));
 }
 
 // Put one group back to its defaults. The group's own on/off switch is left where it is: a reset is
@@ -779,7 +857,7 @@ inline bool InGroup(int p, Group g) {
 inline void ResetGroup(Values& L, Group g) {
 	for (int i = 0; i < ParamCount; ++i) {
 		if (!InGroup(i, g)) continue;
-		if (i == DofOn || i == FlareOn) continue;
+		if (i == GroupSwitch(g)) continue;
 		L[i] = Specs()[i].def;
 	}
 }
@@ -792,8 +870,8 @@ inline bool ApplyDofPreset(Values& L, const char* name) {
 	if (!name) return false;
 	ResetGroup(L, Group::Dof);
 	auto set = [&](int p, double v) { SetClamped(L, p, v); };
-	// The lens is a fixed 50 mm, so blur strength comes from the f-stop alone; the looks that used a
-	// longer lens before use a wider aperture now.
+	// The looks keep the default lens (50 mm, not following the FOV, full foreground blur), so their
+	// blur strength comes from the f-stop alone.
 	if (0 == std::strcmp(name, "cinematic")) {
 		set(DofMode, 0); set(DofFstop, 1.8); set(DofShape, IrisPolygon); set(DofBlades, 7);
 		set(DofRoundness, 0.55); set(DofGamma, 5); set(DofQuality, 2); set(DofEdge, 0.25);
@@ -819,9 +897,32 @@ inline bool ApplyDofPreset(Values& L, const char* name) {
 	return true;
 }
 
+inline bool ApplyRainPreset(Values& L, const char* name) {
+	if (!name) return false;
+	ResetGroup(L, Group::Rain);
+	auto set = [&](int p, double v) { SetClamped(L, p, v); };
+	if (0 == std::strcmp(name, "drizzle")) {
+		// A few small drops that cling.
+		set(RainAmount, 17); set(RainSize, 0.56); set(RainSlide, 0.82); set(RainTrails, 0.20);
+	} else if (0 == std::strcmp(name, "storm")) {
+		// Heavy runoff, with softer patches of water over the scene.
+		set(RainAmount, 45); set(RainSize, 0.82); set(RainSlide, 1.18); set(RainTrails, 0.44); set(RainImpact, 0.52);
+		set(RainBlur, 0.66);
+	} else if (0 == std::strcmp(name, "windscreen")) {
+		// Drops that run off at the first move, as on a car's glass.
+		set(RainAmount, 30); set(RainSize, 0.72); set(RainSlide, 1.65); set(RainTrails, 0.62); set(RainImpact, 1.15); set(RainBlur, 0.35);
+	} else if (0 != std::strcmp(name, "rain")) {
+		return false;
+	}
+	return true;
+}
+
 inline bool ApplyFlarePreset(Values& L, const char* name) {
 	if (!name) return false;
+	// A look says what the flare looks like, not which lights throw it: Sun only stays as it was.
+	const float sunOnly = L[FlareSunOnly];
 	ResetGroup(L, Group::Flare);
+	L[FlareSunOnly] = sunOnly;
 	auto set = [&](int p, double v) { SetClamped(L, p, v); };
 	if (0 == std::strcmp(name, "cinematic")) {
 		// The defaults are already this look; spelled out so a default change cannot move it.

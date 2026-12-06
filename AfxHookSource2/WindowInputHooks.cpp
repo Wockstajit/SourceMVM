@@ -9,10 +9,12 @@
 #include "Filmmaker/Movie/CameraRuntimeInternal.h"
 #include "Filmmaker/Panorama/ConfigHud.h"
 #include "Filmmaker/Window/WindowResize.h"
+#include "Filmmaker/Takes/Takes.h" // NoteKeyRepeat
 #include "Filmmaker/EasterEggs/EasterEggs.h"
 #include "Filmmaker/EasterEggs/Osu/OsuGame.h"
 #include "Filmmaker/EasterEggs/EasterEggSnake.h"
 #include "UiInputGate.h"
+#include "Filmmaker/Input/Keybinds.h"
 #include "Filmmaker/Movie/CameraBridge.h"
 #include "Filmmaker/Onboarding/Onboarding.h" // Onboarding_BlocksClick: linear tutorial steps
 
@@ -106,9 +108,9 @@ void WindowInputHooks_MainThreadFrame(bool directorOwnsWheel) {
 }
 
 AfxUiCursorProbe g_UiCursorProbe;
-// A left press went to the UI as a click-to-UI-mode click (MovieInput_OnUiClick): its release
+// A press went to the UI as a click-to-UI-mode click (MovieInput_OnUiClick): its release
 // follows it to the panel even though UI mode only switches on with the next frame.
-static bool s_uiClickHeld = false;
+static bool s_uiClickHeld = false, s_uiRightClickHeld = false;
 // Clippy's onboarding: a press outside the zones a locked step allows is swallowed, and so is its
 // release, even if the lock changes in between (Filmmaker::Onboarding_BlocksClick).
 static bool s_onboardingSwallowL = false, s_onboardingSwallowR = false;
@@ -228,6 +230,7 @@ LRESULT CALLBACK new_Afx_WindowProc(
 	if (uMsg == WM_KILLFOCUS
 		|| (uMsg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE)
 		|| (uMsg == WM_ACTIVATEAPP && !wParam)) {
+		s_uiClickHeld = s_uiRightClickHeld = false;
 		g_UiCursorProbe.lmb = g_UiCursorProbe.rmb = false;
 		g_UiCursorProbe.seq++;
 		Filmmaker::MouseCapture_OnActivate(false);
@@ -244,6 +247,10 @@ LRESULT CALLBACK new_Afx_WindowProc(
 		Filmmaker::MvmDebugLog_Linef("config.input", "wheel delta=%d gated=%d config=%d cursor=%d", GET_WHEEL_DELTA_WPARAM(wParam), int(Filmmaker::UiInputGate_Active()), int(Filmmaker::ConfigHud_Enabled()), int(Filmmaker::CameraTimeline_WantsCursor()));
 	if (uMsg == WM_KEYDOWN)
 		Filmmaker::UiInputGate_OnKeyDown((unsigned)wParam, (long long)lParam);
+	// The settings page is waiting for the key of a shortcut being rebound. Ahead of the menu
+	// gate, because that page is CS2's own menu, where every other director key stands down.
+	if (uMsg == WM_KEYDOWN && Filmmaker::Keybinds_OnKeyDown((int)wParam))
+		return 0;
 	switch (uMsg) {
 	case WM_KEYDOWN: case WM_KEYUP: case WM_CHAR: case WM_MOUSEWHEEL:
 	case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
@@ -297,8 +304,16 @@ LRESULT CALLBACK new_Afx_WindowProc(
 			Filmmaker::ConfigHud_PushChar((unsigned)wParam);
 			return 0;
 		}
+		if(Filmmaker::SceneEditor_TextCaptureActive()) {
+			Filmmaker::SceneEditor_PushChar((unsigned)wParam);
+			return 0;
+		}
 		if(Filmmaker::CameraEditor_TextCaptureActive()) {
 			Filmmaker::CameraEditor_CustomizePushChar((unsigned)wParam);
+			return 0;
+		}
+		if(Filmmaker::GraphEditorExperiment_TextCaptureActive()) {
+			Filmmaker::GraphEditorExperiment_PushChar((unsigned)wParam);
 			return 0;
 		}
 		if(g_MirvInputEx.m_MirvInput->Supply_CharEvent(wParam, lParam))
@@ -307,15 +322,16 @@ LRESULT CALLBACK new_Afx_WindowProc(
 	case WM_KEYDOWN:
 		// Typing in CS2's console is not a director key: Space there toggled the demo (user report
 		// 2026-10-13). The release still goes through below so held-key state stays balanced.
+		Filmmaker::Takes::NoteKeyRepeat(0 != (lParam & (1LL << 30))); // F6 / F7 act once per press
 		if(!(g_pGameUIService && g_pGameUIService->Con_IsVisible()) && Filmmaker::MovieInput_OnKey((int)wParam, true))
 			return 0;
-		if(g_MirvInputEx.m_MirvInput->Supply_KeyEvent(MirvInput::KS_DOWN, wParam, lParam))
+		if(g_MirvInputEx.m_MirvInput->Supply_KeyEvent(MirvInput::KS_DOWN, (WPARAM)Filmmaker::Keybinds_FreeCamKey((int)wParam), lParam))
 			return 0;
 		break;
 	case WM_KEYUP:
 		if(Filmmaker::MovieInput_OnKey((int)wParam, false))
 			return 0;
-		if(g_MirvInputEx.m_MirvInput->Supply_KeyEvent(MirvInput::KS_UP,wParam, lParam))
+		if(g_MirvInputEx.m_MirvInput->Supply_KeyEvent(MirvInput::KS_UP, (WPARAM)Filmmaker::Keybinds_FreeCamKey((int)wParam), lParam))
 			return 0;
 		break;
 	case WM_MOUSEWHEEL:
@@ -350,7 +366,7 @@ LRESULT CALLBACK new_Afx_WindowProc(
 		if (OnboardingAssistantPress(hwnd, lParam)) { s_uiClickHeld = true; break; }
 		// GAME mode, and the click is on our UI: switch to UI mode and let the
 		// panel have the click (press AND release) instead of the camera grabbing the mouse.
-		if (Filmmaker::MovieInput_OnUiClick((short)LOWORD(lParam), (short)HIWORD(lParam))) {
+		if (Filmmaker::MovieInput_OnUiClick(0, (short)LOWORD(lParam), (short)HIWORD(lParam))) {
 			s_uiClickHeld = true;
 			break;
 		}
@@ -368,6 +384,10 @@ LRESULT CALLBACK new_Afx_WindowProc(
 	case WM_RBUTTONDOWN:
 		if (OnboardingGateClick(hwnd, uMsg, lParam)) return 0;
 		g_UiCursorProbe.rmb = true; g_UiCursorProbe.x = (short)LOWORD(lParam); g_UiCursorProbe.y = (short)HIWORD(lParam); g_UiCursorProbe.seq++;
+		if (Filmmaker::MovieInput_OnUiClick(1, (short)LOWORD(lParam), (short)HIWORD(lParam))) {
+			s_uiRightClickHeld = true;
+			break;
+		}
 		if(Filmmaker::MovieInput_OnMouseButton(1, true, (short)LOWORD(lParam), (short)HIWORD(lParam))) return 0;
 		if (g_MirvInputEx.m_MirvInput->Supply_MouseEvent(uMsg, wParam, lParam)) return 0;
 		GameClick();
@@ -375,6 +395,7 @@ LRESULT CALLBACK new_Afx_WindowProc(
 	case WM_RBUTTONUP:
 		if (OnboardingGateClick(hwnd, uMsg, lParam)) return 0;
 		g_UiCursorProbe.rmb = false; g_UiCursorProbe.x = (short)LOWORD(lParam); g_UiCursorProbe.y = (short)HIWORD(lParam); g_UiCursorProbe.seq++;
+		if (s_uiRightClickHeld) { s_uiRightClickHeld = false; break; }
 		if(Filmmaker::MovieInput_OnMouseButton(1, false, (short)LOWORD(lParam), (short)HIWORD(lParam))) return 0;
 		if (g_MirvInputEx.m_MirvInput->Supply_MouseEvent(uMsg, wParam, lParam)) return 0;
 		break;
@@ -390,6 +411,10 @@ LRESULT CALLBACK new_Afx_WindowProc(
 		// a key (GraphEditorJs keyDoubleClick) and a fast second slider press both need it.
 		if (uMsg == WM_LBUTTONDBLCLK) { g_UiCursorProbe.lmb = true; g_UiCursorProbe.x = (short)LOWORD(lParam); g_UiCursorProbe.y = (short)HIWORD(lParam); g_UiCursorProbe.seq++; }
 		if (uMsg == WM_RBUTTONDBLCLK) { g_UiCursorProbe.rmb = true; g_UiCursorProbe.x = (short)LOWORD(lParam); g_UiCursorProbe.y = (short)HIWORD(lParam); g_UiCursorProbe.seq++; }
+		if (Filmmaker::CameraEditor_PopupOpen()) {
+			if (uMsg == WM_LBUTTONDBLCLK) { s_uiClickHeld = true; break; }
+			if (uMsg == WM_RBUTTONDBLCLK) { s_uiRightClickHeld = true; break; }
+		}
 		if (g_MirvInputEx.m_MirvInput->Supply_MouseEvent(uMsg, wParam, lParam))
 			return 0;
 		break;

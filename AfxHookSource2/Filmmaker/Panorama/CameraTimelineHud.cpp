@@ -1,4 +1,6 @@
 #include "CameraTimelineHud.h"
+#include "../Localization/Localization.h"
+#include "UiLayout.h" // MODULAR layout: the docked bar runs full width
 
 #include "InspectorWidth.h"
 
@@ -6,6 +8,7 @@
 #include "../Movie/PlaybackLoop.h"
 #include "../Movie/ScrubFrameCache.h" // the transport's Cache toggle
 #include "../Movie/HudBlackout.h" // F8: clear every overlay
+#include "../Movie/KillFeed.h" // the death notices' shown names and filter
 
 #include "PanoramaFindPanel.h"
 #include "PanoramaPerfProbe.h"
@@ -229,11 +232,23 @@ std::string CameraTimelineHud::BuildStateJson() {
 	}
 	o << ",\"hosted\":" << ((m_editorHosted || editorIntent) ? "true" : "false");
 	o << ",\"renderOpen\":" << (Render_IsModalOpen() ? "true" : "false");
+	// MODULAR layout: the panels float, so the docked bar spans the screen (UiLayout.h).
+	o << ",\"modular\":" << (UiLayout_Modular() ? "true" : "false");
 	o << ",\"configOpen\":" << (ConfigHud_Enabled() ? "true" : "false"); // Config panel wants the hudView applied too
 	// F8 blackout: the JS hides its own root, the native demo bar and the whole gameplay HUD
 	// off this one flag, so the clean screen is decided in one place.
 	o << ",\"blackout\":" << (HudBlackout_Active() ? "true" : "false");
 	o << ",\"hudView\":\"" << CameraEditor_HudViewName() << "\"";
+	// CS2's own "draw with the HUD off" switches (HudBlackout.h): the hidden views keep the kill feed
+	// or the radar while its switch is 1.
+	// A No HUD render with the Kill feed switch on keeps the feed the same way (RenderPasses::killFeed).
+	{
+		const int force = HudBlackout_ForceDrawSetting("cl_drawhud_force_deathnotices");
+		o << ",\"forceDeathNotices\":" << ((force != -1 && Render_KeepsKillFeed()) ? 1 : force);
+	}
+	// The feed's shown names and the watched-only filter (Movie/KillFeed.h).
+	KillFeed_AppendStateJson(o);
+	o << ",\"forceRadar\":" << HudBlackout_ForceDrawSetting("cl_drawhud_force_radar");
 	// The operator-dragged inspector width, so this panel and the other two lay out to the
 	// same column. One reader, one clamp -- see InspectorWidth.h.
 	InspectorWidth_AppendJson(o); // game-HUD visibility while hosted
@@ -379,9 +394,16 @@ void CameraTimelineHud::PushShakeStyles() {
 void CameraTimelineHud::RunFrame() {
 	m_bridge.Init();
 
-	unsigned char* hud = PlayingDemo() ? AfxHookSource2_GetPanoramaHudPanel() : nullptr;
+	m_demoActive = PlayingDemo();
+	unsigned char* liveHud = AfxHookSource2_GetPanoramaHudPanel();
+	if (!liveHud || liveHud != m_hudPanel) {
+		m_bridge.SetContextPanel(nullptr);
+	}
+	unsigned char* hud = m_demoActive ? liveHud : nullptr;
 	if (!hud) { Teardown(); return; }
 	if (hud != m_hudPanel) { m_hudPanel = hud; m_built = false; }
+	// A language change rebuilds the script, which is what re-reads its text (Localization.h).
+	{ static uint64_t uiEpoch = 0; if (Localization_TakeUiEpoch(uiEpoch)) { m_built = false; } }
 	m_bridge.SetContextPanel(hud);
 
 	if (!BuildIfNeeded())

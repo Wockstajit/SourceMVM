@@ -4,7 +4,7 @@ Exposure control over a demo, plus a preset row that makes exposure read as a ti
 Exposure alone only makes the same map darker.
 
 - Module: `AfxHookSource2/Filmmaker/World/NightMode.{cpp,h}`
-- UI: CONFIG → EFFECTS → Lighting (`Panorama/ConfigHudLightingTabJs.h`)
+- UI: CONFIG → LOOK → **SUN & EXPOSURE** (`Panorama/ConfigHudLightingTabJs.h`)
 - Command: `mirv_filmmaker world exposure …`
 - Status: SHIPPED, verified in-demo
 
@@ -172,6 +172,16 @@ State round-trips through `ConfigHud::BuildStateJson` as `exposure` alone. The p
 against each preset's value client-side, so a console change shows in the panel on the next frame.
 
 ---
+
+### The Environment's own auto exposure
+
+Environment lighting has a separate auto exposure (Environment > Lighting > Exposure; climate
+`autoExposure`, on by default, and `exposureBias`). It shares this module's meter and nothing
+else. While Environment lighting is on it drives the tonemapper with its own bias at the default
+speed, whatever the switch, speed and compensation here are set to, and it neither reads nor
+changes them. When Environment lighting goes off, this setting is in charge again as it was left.
+A pinned exposure wins over both. See
+[the environment editor](../features/environment-scene-editor.md).
 
 ## 7. Failure modes
 

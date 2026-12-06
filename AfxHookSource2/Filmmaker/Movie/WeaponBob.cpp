@@ -132,6 +132,7 @@ void WeaponBob::Reset() {
 	m_airTime = 0.0;
 	m_crouch = 0.0;
 	m_sideMove = 0.0;
+	m_sideVel = 0.0;
 	m_jumpMove = 0.0;
 	m_swayState = WeaponBobSwayState{};
 	m_aimState = {};
@@ -202,14 +203,15 @@ ShakePose WeaponBob::Advance(const ShakeInput& in) {
 	m_airborne = Approach(m_airborne, rawAir, dt, kAirborneHalfLife);
 	m_crouch = Approach(m_crouch, rawCrouch, dt, 0.10);
 
-	// ARC9 sidemove: (velocity . right / maxSpeed) * 4 * (1.5 - sightamount), then lerped at 8/s.
-	// sightamount for hipfire is -0.1 (see WeaponBobMath), so the factor is 1.6.
+	// Strafe tilt: implicit damped harmonic spring (stiffness 55, damping 11) targeting a
+	// grounded ~3 deg walk / ~4.5 deg run roll. Replaces the old first-order 0.2s lag that
+	// swung up to +-9.6 deg on counter-strafes.
 	const double yawRad = in.yaw * kDeg;
 	const double rightX = std::sin(yawRad);
 	const double rightY = -std::cos(yawRad);
 	const double lateral = (in.vx * rightX + in.vy * rightY) / kWeaponBobReferenceSpeed;
-	const double rawSide = Clamp(lateral, -1.0, 1.0) * 4.0 * 1.6;
-	m_sideMove = Approach(m_sideMove, rawSide, dt, kSideHalfLife);
+	const double rawSide = Clamp(lateral, -1.0, 1.0) * 3.0;
+	WeaponBobSpringStep(m_sideMove, m_sideVel, rawSide, 55.0, 11.0, dt);
 
 	const double rawJump = WeaponBobJumpMove(jumpVz);
 	m_jumpMove = Approach(m_jumpMove, rawJump, dt, kJumpHalfLife);
@@ -284,16 +286,17 @@ ShakePose WeaponBob::Advance(const ShakeInput& in) {
 		}
 	}
 
-	// The camera's share. Position gets a smaller share than rotation: moving the view ORIGIN
-	// is what reads as view bob and makes people sick.
+	// The camera's share: GAIT ONLY (`m_poseBob`). Look sway and idle breath belong to the
+	// carried weapon and must never feed back into the camera's own aim. Position gets a
+	// smaller share than rotation.
 	const double share = m_cameraShare / 100.0;
 	ShakePose cam;
-	cam.right = m_pose.right * share * 0.35;
-	cam.up = m_pose.up * share * 0.35;
-	cam.fwd = m_pose.fwd * share * 0.35;
-	cam.pitch = m_pose.pitch * share;
-	cam.yaw = m_pose.yaw * share;
-	cam.roll = m_pose.roll * share;
+	cam.right = m_poseBob.right * share * 0.35;
+	cam.up = m_poseBob.up * share * 0.35;
+	cam.fwd = m_poseBob.fwd * share * 0.35;
+	cam.pitch = m_poseBob.pitch * share;
+	cam.yaw = m_poseBob.yaw * share;
+	cam.roll = m_poseBob.roll * share;
 	return cam;
 }
 

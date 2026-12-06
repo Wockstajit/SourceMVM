@@ -14,6 +14,10 @@
 #include <cstring>
 #include <cwctype>
 #include <string>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 namespace Filmmaker {
 namespace {
@@ -68,6 +72,12 @@ int g_stillFrames = 0;
 constexpr int kMaxReaims = 3;
 int g_reaims = 0;
 bool g_serving = false;      // the last frame was shown from the scrub frame cache (for the log)
+bool g_dragSawMouseDown = false;
+int g_dragMouseUpFrames = 0;
+
+bool PrimaryMouseDown() {
+	return (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+}
 
 bool DemoState(int& tick, double& now, bool& paused) { return ScrubHost_DemoState(tick, now, paused); }
 
@@ -92,6 +102,8 @@ void Begin() {
 	g_seeks = g_steps = g_plays = 0;
 	g_reaims = 0;
 	g_stillFrames = 0; g_prevNow = -1.0;
+	g_dragSawMouseDown = PrimaryMouseDown();
+	g_dragMouseUpFrames = 0;
 	g_wasPlaying = !paused;
 	g_timescale = ScrubHost_UserTimescale();
 	g_keyframed = ScrubHost_FastRestores(); // per scrub, not per frame: resolving the playing file is not free
@@ -143,6 +155,8 @@ void DemoScrub_Drag(double tick) {
 	g_target = tick;
 	g_released = false;
 	g_settled = false;
+	if (PrimaryMouseDown()) g_dragSawMouseDown = true;
+	g_dragMouseUpFrames = 0;
 }
 
 void DemoScrub_Release(double tick, bool resume) {
@@ -173,12 +187,26 @@ void DemoScrub_Cancel() {
 	g_released = false;
 	g_settled = false;
 	g_pending = Pending::None;
+	g_dragSawMouseDown = false;
+	g_dragMouseUpFrames = 0;
 }
 
 void DemoScrub_RunFrame() {
 	// Published on every path out, including the early ones: a hold must never outlive the scrub.
 	struct PublishHold { ~PublishHold() { if (!g_active) g_hold = false; ScrubHost_HoldPreview(g_hold); } } publish;
 	if (!g_active) return;
+	if (!g_released) {
+		const bool mouseDown = PrimaryMouseDown();
+		if (mouseDown) {
+			g_dragSawMouseDown = true;
+			g_dragMouseUpFrames = 0;
+		} else if (ShouldAutoReleaseDrag(g_dragSawMouseDown, false, ++g_dragMouseUpFrames)) {
+			Log("auto-release stuck drag at %.3f (sawDown=%d upFrames=%d)", g_target, g_dragSawMouseDown ? 1 : 0, g_dragMouseUpFrames);
+			g_released = true;
+			g_reaims = 0;
+			ScrubHost_EndPlayheadScrub();
+		}
+	}
 	int tick = 0; double now = 0.0; bool paused = true;
 	if (!DemoState(tick, now, paused) || ScrubHost_RenderActive()) {
 		// The demo went away (or a render took the clock): drop the scrub without touching it.

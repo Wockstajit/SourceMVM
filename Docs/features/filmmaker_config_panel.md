@@ -26,7 +26,21 @@ Config stays open behind it, and the button is live whenever there is a player t
 
 ## Layout and files
 
-The panel has four top-level tabs: **CAMERA**, **EFFECTS**, **ENVIRONMENT**, and **RAGDOLLS**.
+The panel's top-level tabs are **CAMERA**, **LOOK**, **EFFECTS**, **NODES** and **RAGDOLLS**. A private match adds
+**BOTS** ([bot takes](bot-takes.md)), which a demo has no use for.
+
+Cards are grouped by what the user wants to change, not by which renderer drives them:
+
+- **LOOK** (page key `environment`) holds everything that changes how the scene looks: Looks;
+  Time & sky (SKY, and CS2's own SKYBOX & CLOUDS); Lighting (the Environment's LIGHTING, and CS2's
+  own SUN & EXPOSURE); Fog and Weather; Scene objects and the round heat map; Map.
+- **EFFECTS** holds what is added on top: Particle packs, Smoke & Tint, World effects, Event FX.
+
+The code stays split by renderer: SUN & EXPOSURE (`light.card`) and SKYBOX & CLOUDS
+(`weather.card`) still drive `mirv_filmmaker world ...`, the Environment cards drive
+`mirv_filmmaker environment ...`. Only where the cards sit changed. The rail groups are `CFG_RAIL`
+in `ConfigHudWidgetsJs.h`; a card's tab is the page it is built on. The Camera Editor's Scene Keys
+rail follows the same Camera / Look / Effects groups (`CameraEditorSceneKeysJs.h`).
 Each inspector uses a grouped rail and one selected pane. The rail is 180px wide with 52px rows;
 a row's title and summary wrap rather than being cut, and a card with a master switch carries it
 on its row and in its header. The pane takes the rest of the column (400px at the default width).
@@ -58,6 +72,7 @@ All paths below are under `AfxHookSource2/Filmmaker/`.
 | `Panorama/ConfigHudWeatherSkyTabJs.h` | EFFECTS weather and sky card |
 | `Panorama/ConfigHudEffectsResetJs.h` | EFFECTS reset footer |
 | `Panorama/ConfigHudRagdollsTabJs.h` | RAGDOLLS tab |
+| `Panorama/ConfigHudBotsTabJs.h` | BOTS tab, private matches only |
 | `Panorama/ConfigHudEnvironmentTabJs.h` | ENVIRONMENT: weather, props, extra lights and scene presets |
 | `Config/FilmmakerSettingsStore.{h,cpp}` | Persistent feature and UI preferences |
 | `Config/CameraFeelSettings.{h,cpp}` | The camera feel groups (Smooth View, Handheld, Weapon Recoil and its presets, Weapon Bob), written and read the same by CS2's store and the Source 1 hook's |
@@ -119,7 +134,7 @@ sliders mean.
 - **Stabilization Amount** is a straight wet/dry mix of that stabilized camera against the
   unstabilized one: 0% is the recorded aim exactly, 50% is exactly half the separation of 100%.
 
-**Fisheye Lens** on the Effects page toggles the standalone barrel-distortion D3D pass. It is
+**Fisheye Lens** on the CAMERA tab (under Smooth View) toggles the standalone barrel-distortion D3D pass. It is
 its own module and command; Smooth View's Reset switches it off along with the crosshair.
 
 Console: `mirv_filmmaker smoothview ...`, `mirv_filmmaker xhair ...` and
@@ -218,8 +233,13 @@ Consequences to preserve:
 - **The VFX mode controls share one fixed 224px column** (`FXSEG_W`) with cells splitting it
   evenly, joined into a single segmented control.
 - **`SHADOWS` and `SKY ORIENTATION` are separate cards.** The skybox card's inner strip is CUSTOM | CS2 only.
-- **ATMOSPHERE has one strip of sub-pages:** Smoke | Look | Volume | World tint, so the card fits
-  the column without scrolling.
+- **ATMOSPHERE has one strip of sub-pages:** Smoke | Look | World tint, so the card fits
+  the column without scrolling. Look carries the smoke's volume sliders (spread, voxel size, voxels
+  per side) as its last group; they used to be a fourth page with a second copy of Look's switch
+  and reset button.
+- **Every card with settings has a Reset** in its header, and it restores that card's defaults only.
+  At 1920 by 1080 every card and sub-page fits the column without scrolling except Environment >
+  Fog > Ground fog (22 controls, about a quarter page of scroll).
 - **Cloud shape sits behind a `Shape…` disclosure.** Density is the primary slider; size, drift and
   brightness open on demand.
 
@@ -379,7 +399,7 @@ exponential ease-out) defined in `ConfigHudWidgetsJs.h`:
 - the card a rail click selects rises 4px as it arrives (`moEnter` from `cfgSelectCard`), once per
   real selection, never per frame;
 - a pressed button dips to 97% for the press flash (`makeInteractive`), and switch knobs slide;
-- top-level tabs (CAMERA/EFFECTS/ENVIRONMENT/RAGDOLLS) and sub-tab pages fade and rise on a tab change (`moTabSwap`);
+- top-level tabs (CAMERA/LOOK/EFFECTS/NODES/RAGDOLLS) and sub-tab pages fade and rise on a tab change (`moTabSwap`);
 - collapsible card bodies fade and rise open, and reverse out before hiding, with the chevron
   rotating rather than swapping glyphs;
 - tooltips fade in after a short hover-intent delay and fade back out.
@@ -409,9 +429,18 @@ restoring five cards at once on panel open does not convulse.
   callback. It does not move the Windows cursor. Use it in an offline demo with Config open.
   `Automation/capture/capture-game-memory.ps1 -Out <file.json>` records per-process dedicated
   and shared GPU memory; unavailable readings are null rather than zero.
+- **Config presets** (the PRESETS chip, left of Game UI). Save everything set in CONFIG under a name
+  and load it back with one click; a row's × deletes it after a confirmation. A preset is a folder
+  under `%APPDATA%\HLAE\source_mvm\config_presets` with what each owner saves: `settings.json`
+  (`FilmmakerSettingsStore`: camera, effects lighting, ragdolls), `effects.json` (particle effects)
+  and `environment.json` (the environment scene, as a scene preset holds it). Loading puts the
+  defaults back first and the preset over them, so nothing from before it lingers. The panel's own
+  layout, the render output folder and the Bots tab's takes are not part of it; a preset made on
+  another map brings its look without that map's placed objects and local volumes. Console:
+  `mirv_filmmaker settings preset save|load|delete "<name>" | list`.
 - **The panel chrome is pinned. Only the tab bodies scroll.** Title/Exit, the mouse + Game UI
   row and the tab strip are direct children of the inspector; `scrollView`
-  (`height: fill-parent-flow(1.0)`, clip) holds `scrollWrap` with the three tab pages. Scrolling
+  (`height: fill-parent-flow(1.0)`, clip) holds `scrollWrap` with the tab pages. Scrolling
   the chrome away would hide the tab strip and Exit button as soon as you moved down a page.
 - **A page that already fits must not scroll at all, and the readable viewport is the viewport
   minus the fade.** `cfgApplyScroll` computes `usableH = viewH - FADE_H` and leaves `maxY` at 0
@@ -451,6 +480,9 @@ restoring five cards at once on panel open does not convulse.
 - Do not assign Panorama style properties to an empty string. Use a real transparent value or
   release the inline property with `null` where supported.
 - The native DropDown popup is unreliable in this host; cycling buttons are used where needed.
+- The panel's own dropdown shows at most ten rows. A longer list (player models, guns) scrolls inside
+  the popover with the wheel while the pointer is over it, three rows a notch, and opens with the
+  current choice in view. The wheel anywhere else closes it.
 - Live `mvm_test` cursor mode must release both the CS2 game-mouse path and relative input mode.
 
 ## What the panel costs per frame

@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { flatten, unflatten } from './lib/panorama-headers.mjs';
+import { flatten, unflatten, headerPath } from './lib/panorama-headers.mjs';
 import { publishExtraction, writeIfChanged } from '../Automation/lib/ui-source-sync.mjs';
 import { prepareMenu } from './prepare-menu.mjs';
 
@@ -35,6 +35,7 @@ export const SURFACES = [
   { id: 'render',         variantOf: 'cameraeditor',          api: 'CamEditor',    label: 'Render Workspace',        group: 'ingame', note: 'Range, output, passes, START RENDER, and the running-job state' },
   { id: 'keyeditor',      variantOf: 'cameraeditor',          api: 'CamEditor',    label: 'Key Editor',              group: 'ingame', note: 'Selected camera key: transform, lens, curve, speed and shortcuts' },
   { id: 'customize',      variantOf: 'cameraeditor',          api: 'CamEditor',    label: 'Customize Player',        group: 'ingame', note: 'Agent, weapon skin, knife and glove pickers for the selected player' },
+  { id: 'header',         file: 'WorkspaceHeaderJs.h',        api: 'MvmHeader',    cpp: 'WorkspaceHeaderHud.cpp', label: 'Header Bar (modular)',  group: 'ingame', note: 'MODULAR layout: CONFIG / CAMERA EDITOR / TIMELINE / RENDER / CUSTOMIZE, Editor Settings, layout switch' },
   { id: 'grapheditor',    file: 'GraphEditorJs.h',            api: 'GraphExp',     cpp: 'GraphEditorExperimentHud.cpp', label: 'Graph Editor',            group: 'ingame', note: 'Curve channels for the selected camera path' },
   { id: 'markerhud',      file: 'MarkerHudJs.h',              api: 'MarkerHud',    label: 'Marker HUD',              group: 'ingame', note: 'Camera-path marker overlay + guidance card' },
   { id: 'moviehud',       file: 'MovieHudJs.h',               api: 'MovieHud',     label: 'Movie HUD',               group: 'ingame', note: 'Reposition / edit-mode director card' },
@@ -75,12 +76,12 @@ export function extractAll(panoDir = PANO, outDir = OUT, log = console.log) {
       continue;
     }
     const sourceDir = s.sourceDir ? path.resolve(panoDir, s.sourceDir) : panoDir;
-    const code = (s.files || [s.file]).map(file => flatten(sourceDir, file)).join('');
+    const code = (s.files || [s.file]).map(file => flatten(sourceDir, file, [], panoDir)).join('');
     const lines = code.split('\n').length;
     totalLines += lines;
     entries.push({ name: `${s.id}.js`, code: code + `\n//# sourceURL=mvm/${s.id}.js\n`,
-      sources: Object.keys(unflatten(code)).map((file) => ({ path: path.join(sourceDir, file),
-        before: fs.readFileSync(path.join(sourceDir, file), 'utf8') })) });
+      sources: Object.keys(unflatten(code)).map((file) => ({ path: headerPath(sourceDir, panoDir, file),
+        before: fs.readFileSync(headerPath(sourceDir, panoDir, file), 'utf8') })) });
     const entry = { ...s, lines, src: `generated/${s.id}.js` };
     if (s.cpp) {
       entry.teardown = teardownOf(panoDir, s.cpp);
@@ -93,6 +94,17 @@ export function extractAll(panoDir = PANO, outDir = OUT, log = console.log) {
   }
   publishExtraction(outDir, entries, log);
   prepareMenu(outDir);
+  // Localization for ?lang=<id>: the runtime on its own (the page installs it before any surface
+  // builds) and the language tables, which live outside the folder the preview serves.
+  writeIfChanged(path.join(outDir, 'localization.js'),
+    '(function () {\n' + flatten(panoDir, 'LocalizationJs.h') + '\n})();\n');
+  const langDir = path.resolve(panoDir, '..', 'Localization', 'lang');
+  if (fs.existsSync(langDir)) {
+    fs.mkdirSync(path.join(outDir, 'lang'), { recursive: true });
+    for (const f of fs.readdirSync(langDir)) {
+      if (f.endsWith('.json')) writeIfChanged(path.join(outDir, 'lang', f), fs.readFileSync(path.join(langDir, f), 'utf8'));
+    }
+  }
   writeIfChanged(path.join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
   log(`\n${manifest.length} surfaces, ${totalLines} lines -> ${path.relative(process.cwd(), outDir) || '.'}`);
   return manifest;

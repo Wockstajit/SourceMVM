@@ -1083,7 +1083,8 @@ input:focus-visible {
   display: grid;
   place-items: center;
   overflow: hidden;
-  pointer-events: none;
+  /* Takes the clicks while it plays: a click skips it (App.tsx) instead of reaching GO beneath. */
+  pointer-events: auto;
   background: var(--bg);
   opacity: 1;
   transition: opacity 420ms ease-out, visibility 420ms ease-out;
@@ -1828,6 +1829,13 @@ input:focus-visible {
   50% { transform: translateX(14px); }
 }
 
+/* Held while CS2 runs, the drawer is open or the window is behind something (App.tsx `quiet`). */
+.launcher.is-quiet .wm-title,
+.launcher.is-quiet .wm-trail,
+.launcher.is-quiet .wm-ghost {
+  animation-play-state: paused;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .launcher.is-ready .wm-title,
   .launcher.is-ready .wm-trail,
@@ -2014,6 +2022,26 @@ input:focus-visible {
   color: var(--text);
   font: inherit;
   font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+.dlss-reshade {
+  display: grid;
+  gap: 6px;
+  padding: 8px 0 2px;
+  border-top: 1px solid var(--line, rgba(255, 255, 255, 0.1));
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.dlss-reshade code {
+  overflow-wrap: anywhere;
+  font-size: 9px;
+  color: var(--hint);
+}
+
+.dlss-reshade-state {
+  font-size: 9px;
   letter-spacing: 0.04em;
 }
 

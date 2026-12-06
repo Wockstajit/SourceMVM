@@ -1,6 +1,6 @@
 # Round heat map
 
-**CONFIG → ENVIRONMENT → Round heat map** (its own card under Scene) paints the floor red where the players
+**CONFIG → LOOK → Round heat map** (its own card under Scene) paints the floor red where the players
 walked during the round being watched. It covers the whole round, from its start to the next
 round's start, not just the part already played. It only paints around the camera and follows the
 camera as you move. A spot nobody stood on stays unpainted, so you can see where a placed object
@@ -10,6 +10,8 @@ visits: one walk-through is a clear dark red, and a choke point the whole team c
 red.
 
 It is a placement aid. Recordings never show it, and it is not part of a saved scene or preset.
+The card's **Reset** switches it off and puts the area back to 1500 units and the players to
+everyone.
 
 ## Controls
 

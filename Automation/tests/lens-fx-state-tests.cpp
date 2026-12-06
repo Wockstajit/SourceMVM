@@ -10,6 +10,12 @@
 
 // The decoder logs its dimensions; logging is outside this isolated state/decoder test.
 namespace Filmmaker { void MvmDebugLog_LinefAlways(const char*,const char*,...) {} }
+// The game's side of the lens state: a key on dof.fstop stands in for CS2's Scene Keys.
+static float s_keyedFstop = 0;
+namespace Filmmaker {
+void LensHost_ApplyKeys(Lens::Values& v) { if (s_keyedFstop > 0) v[Lens::DofFstop] = s_keyedFstop; }
+bool LensHost_ClearRain() { return false; }
+} // namespace Filmmaker
 using namespace Filmmaker;
 using namespace Filmmaker::Lens;
 static int failed = 0;
@@ -119,10 +125,36 @@ int main() {
     CHECK(changedPicture>beforeDiagnostics);
     LensFx_Set("dof.range",275);
     CHECK(LensFx_PictureRevision()==changedPicture);
-    std::ostringstream json;
+    std::ostringstream json, live;
     LensFx_AppendStateJson(json);
+    LensFx_AppendStateJson(live, true);
     CHECK(json.str().find("\"status\":\"Rendering\"") != std::string::npos);
-    CHECK(json.str().find("\"frames\":1") != std::string::npos);
+    // The frame counter changes every frame: only `lens state` asks for it, never the panel.
+    CHECK(json.str().find("\"frames\"") == std::string::npos);
+    CHECK(live.str().find("\"frames\":1") != std::string::npos);
+    LensFx_NoteLiveLens(90.0f, 18.0f);
+    std::ostringstream lensNow;
+    LensFx_AppendStateJson(lensNow);
+    CHECK(lensNow.str().find("\"hfov\":90.00,\"focalNow\":18.0") != std::string::npos);
+
+    // The game's keyed values reach the render and the keyed read, never the authored values.
+    s_keyedFstop = 4.0f;
+    CHECK(LensFx_GetKeyed()[DofFstop] == 4.0f && LensFx_ReadRenderState(0,0).values[DofFstop] == 4.0f);
+    CHECK(LensFx_Get()[DofFstop] != 4.0f);
+    s_keyedFstop = 0;
+
+    // One debug view at a time: the dof view, the flare view and the rain preview exclude each other.
+    Command({"dof","on"}); Command({"flare","on"});
+    LensFx_Set("dof.debug",1);
+    CHECK(LensFx_GetPreview() == LensPreview::Dof);
+    LensFx_Set("flare.debug",1);
+    CHECK(LensFx_GetPreview() == LensPreview::Flare && LensFx_Get()[DofDebug] == 0);
+    Command({"rain","preview","on"});
+    CHECK(LensFx_GetPreview() == LensPreview::Rain && LensFx_Get()[FlareDebug] == 0);
+    Command({"rain","on"});
+    CHECK(LensFx_RainOn());
+    Command({"reset","rain"});
+    CHECK(!LensFx_RainOn() && LensFx_GetPreview() == LensPreview::Picture);
     Command({"flare","on"});
     Command({"reset","all"});
     CHECK(!LensFx_Active());

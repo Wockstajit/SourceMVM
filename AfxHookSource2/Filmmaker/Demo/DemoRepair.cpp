@@ -27,9 +27,12 @@ std::wstring g_activeDemo;   // demo currently being checked/repaired
 std::wstring g_resolved;     // playable path once known
 std::thread g_worker;
 std::atomic<bool> g_busy{ false };
+std::atomic<bool> g_cancel{ false };
+HANDLE g_activeJob = nullptr; // guarded by g_mx while RunHelper waits
 
 constexpr int kDecalBugFixedFromProtocol = 14172;
 constexpr int kRejectedAtOrBelowProtocol = 14141;
+constexpr int kMinUpgradeableProtocol = 13948;
 
 bool FileExists(const std::wstring& p) {
 	const DWORD a = GetFileAttributesW(p.c_str());
@@ -88,31 +91,42 @@ std::wstring RepairedMarkerPath(const std::wstring& repairedPath) {
 }
 
 bool HasValidRepairedMarker(const std::wstring& demoPath, const std::wstring& repairedPath,
-		const std::wstring& exePath) {
+		const std::wstring& exePath, const std::wstring& upgradeExePath) {
 	const std::string demoStamp = FileStamp(demoPath);
 	if (demoStamp.empty()) return false;
 	FILE* f = _wfopen(RepairedMarkerPath(repairedPath).c_str(), L"rb");
 	if (!f) return false;
-	char buf[256]{};
+	char buf[384]{};
 	const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
 	fclose(f);
 	if (0 == n) return false;
 	const std::string stored(buf, n);
-	const size_t bar = stored.find('|');
-	if (std::string::npos == bar) return false;
-	if (stored.substr(0, bar) != demoStamp) return false;
+	const size_t bar1 = stored.find('|');
+	if (std::string::npos == bar1) return false;
+	if (stored.substr(0, bar1) != demoStamp) return false;
+	const size_t bar2 = stored.find('|', bar1 + 1);
+	const std::string storedRepair = bar2 == std::string::npos
+		? stored.substr(bar1 + 1)
+		: stored.substr(bar1 + 1, bar2 - bar1 - 1);
 	// The helper stamp only invalidates when a helper is actually resolvable NOW: with no
 	// helper on disk, replaying an existing repaired copy still beats refusing to play.
 	const std::string exeStamp = FileStamp(exePath);
-	if (exePath.empty() || exeStamp.empty()) return true;
-	return stored.substr(bar + 1) == exeStamp;
+	if (!exePath.empty() && !exeStamp.empty() && storedRepair != exeStamp) return false;
+	if (bar2 != std::string::npos) {
+		const std::string storedUpgrade = stored.substr(bar2 + 1);
+		const std::string upgradeStamp = FileStamp(upgradeExePath);
+		if (!upgradeExePath.empty() && !upgradeStamp.empty() && storedUpgrade != upgradeStamp)
+			return false;
+	}
+	return true;
 }
 
 void WriteRepairedMarker(const std::wstring& demoPath, const std::wstring& repairedPath,
-		const std::wstring& exePath) {
+		const std::wstring& exePath, const std::wstring& upgradeExePath = std::wstring()) {
 	const std::string demoStamp = FileStamp(demoPath);
 	if (demoStamp.empty()) return;
-	const std::string value = demoStamp + "|" + FileStamp(exePath);
+	std::string value = demoStamp + "|" + FileStamp(exePath);
+	if (!upgradeExePath.empty()) value += "|" + FileStamp(upgradeExePath);
 	FILE* f = _wfopen(RepairedMarkerPath(repairedPath).c_str(), L"wb");
 	if (!f) return;
 	fwrite(value.data(), 1, value.size(), f);
@@ -153,6 +167,26 @@ std::wstring FindRepairExe() {
 	return std::wstring();
 }
 
+// Pre-AG2 legacy demo upgrader lookup (env override, then staged beside AfxHookSource2.dll).
+std::wstring FindUpgradeExe() {
+	wchar_t over[MAX_PATH];
+	const DWORD n = GetEnvironmentVariableW(L"MIRV_FILMMAKER_DEMOUPGRADE", over, MAX_PATH);
+	if (n > 0 && n < MAX_PATH && FileExists(over)) return std::wstring(over, n);
+
+	const std::wstring dir = SelfModuleDir();
+	if (dir.empty()) return std::wstring();
+	const wchar_t* rels[] = {
+		L"\\FilmmakerDemoUpgrade\\cs2-demo-upgrade.exe",
+		L"\\cs2-demo-upgrade.exe",
+		L"\\..\\FilmmakerDemoUpgrade\\cs2-demo-upgrade.exe",
+	};
+	for (const wchar_t* rel : rels) {
+		std::wstring cand = dir + rel;
+		if (FileExists(cand)) return cand;
+	}
+	return std::wstring();
+}
+
 // Is the freshly written copy actually a demo? The helper reported success, but "os.WriteFile
 // returned nil" is not the same claim -- a truncated or half-written file passes that and then
 // fails in CS2, after we have cached it and told the user it was repaired. Cheap structural
@@ -161,10 +195,14 @@ std::wstring FindRepairExe() {
 // Catches the failure modes that actually happen -- empty, truncated, or a copy of the wrong
 // demo -- without doubling the repair time.
 bool RepairedCopyLooksValid(const std::wstring& demoPath, const std::wstring& repairedPath,
-		std::string& outWhy) {
+		bool requireProtocolUpgrade, std::string& outWhy) {
 	const DemoHeaderInfo src = ReadDemoHeader(demoPath);
 	const DemoHeaderInfo out = ReadDemoHeader(repairedPath);
 	if (!out.ok) { outWhy = "the repaired copy has no readable demo header"; return false; }
+	if (requireProtocolUpgrade && out.networkProtocol > 0 && out.networkProtocol <= kRejectedAtOrBelowProtocol) {
+		outWhy = "the upgraded copy still carries legacy protocol " + std::to_string(out.networkProtocol);
+		return false;
+	}
 	if (src.ok && !src.map.empty() && out.map != src.map) {
 		outWhy = "the repaired copy names map '" + out.map + "', the original names '" + src.map + "'";
 		return false;
@@ -174,7 +212,7 @@ bool RepairedCopyLooksValid(const std::wstring& demoPath, const std::wstring& re
 			&& GetFileAttributesExW(repairedPath.c_str(), GetFileExInfoStandard, &b)) {
 		const ULONGLONG srcSize = ((ULONGLONG)a.nFileSizeHigh << 32) | a.nFileSizeLow;
 		const ULONGLONG outSize = ((ULONGLONG)b.nFileSizeHigh << 32) | b.nFileSizeLow;
-		// Stripping a handful of decal messages removes kilobytes, not half the file.
+		// Stripping a handful of decal messages or upgrading schema keeps the bulk of the file.
 		if (srcSize > 0 && outSize < srcSize / 2) {
 			outWhy = "the repaired copy is less than half the size of the original";
 			return false;
@@ -197,8 +235,9 @@ void SetState(RepairState s, const std::string& text) {
 	g_status = text;
 }
 
-// Runs the helper and waits. Returns its exit code, or -1 if it could not be started.
+// Runs the helper and waits. Returns its exit code, or -1 if it could not be started or was cancelled.
 int RunHelper(const std::wstring& exe, const std::wstring& args) {
+	if (g_cancel.load()) return -1;
 	std::wstring cmd = L"\"" + exe + L"\" " + args;
 	std::vector<wchar_t> buf(cmd.begin(), cmd.end());
 	buf.push_back(L'\0');
@@ -209,14 +248,44 @@ int RunHelper(const std::wstring& exe, const std::wstring& args) {
 	si.wShowWindow = SW_HIDE;
 	PROCESS_INFORMATION pi{};
 	if (!CreateProcessW(exe.c_str(), buf.data(), nullptr, nullptr, FALSE,
-			CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+			CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED,
+			nullptr, nullptr, &si, &pi))
 		return -1;
+	HANDLE job = CreateJobObjectW(nullptr, nullptr);
+	if (job) {
+		JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
+		limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+		if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof(limit))
+			|| !AssignProcessToJobObject(job, pi.hProcess)) {
+			CloseHandle(job);
+			job = nullptr;
+		}
+	}
+	bool cancelled = false;
+	{
+		std::lock_guard<std::mutex> lock(g_mx);
+		cancelled = g_cancel.load();
+		if (!cancelled) g_activeJob = job ? job : pi.hProcess;
+	}
+	if (cancelled) {
+		if (job) { TerminateJobObject(job, 1); CloseHandle(job); }
+		else TerminateProcess(pi.hProcess, 1);
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+		return -1;
+	}
+	ResumeThread(pi.hThread);
 	WaitForSingleObject(pi.hProcess, INFINITE);
+	{
+		std::lock_guard<std::mutex> lock(g_mx);
+		g_activeJob = nullptr;
+	}
 	DWORD code = 1;
 	GetExitCodeProcess(pi.hProcess, &code);
 	CloseHandle(pi.hThread);
 	CloseHandle(pi.hProcess);
-	return (int)code;
+	if (job) CloseHandle(job);
+	return g_cancel.load() ? -1 : (int)code;
 }
 
 } // namespace
@@ -227,9 +296,15 @@ std::wstring DemoRepair_RepairedPathFor(const std::wstring& demoPath) {
 
 bool DemoRepair_HelperAvailable() { return !FindRepairExe().empty(); }
 
+bool DemoRepair_UpgradeHelperAvailable() { return !FindUpgradeExe().empty(); }
+
 DemoCompatibility DemoRepair_ClassifyProtocol(int networkProtocol) {
 	if (networkProtocol <= 0) return DemoCompatibility::Unknown;
-	if (networkProtocol <= kRejectedAtOrBelowProtocol) return DemoCompatibility::Unsupported;
+	if (networkProtocol <= kRejectedAtOrBelowProtocol) {
+		if (networkProtocol >= kMinUpgradeableProtocol && DemoRepair_UpgradeHelperAvailable())
+			return DemoCompatibility::LegacyCheck;
+		return DemoCompatibility::Unsupported;
+	}
 	if (networkProtocol < kDecalBugFixedFromProtocol) return DemoCompatibility::LegacyCheck;
 	return DemoCompatibility::Supported;
 }
@@ -238,7 +313,7 @@ DemoRepairCacheState DemoRepair_CacheState(const std::wstring& demoPath) {
 	if (demoPath.empty()) return DemoRepairCacheState::None;
 	const std::wstring repaired = DemoRepair_RepairedPathFor(demoPath);
 	if (repaired.empty()) return DemoRepairCacheState::None;
-	if (FileExists(repaired) && HasValidRepairedMarker(demoPath, repaired, FindRepairExe()))
+	if (FileExists(repaired) && HasValidRepairedMarker(demoPath, repaired, FindRepairExe(), FindUpgradeExe()))
 		return DemoRepairCacheState::Repaired;
 	if (HasValidCleanMarker(demoPath, repaired))
 		return DemoRepairCacheState::Clean;
@@ -247,9 +322,18 @@ DemoRepairCacheState DemoRepair_CacheState(const std::wstring& demoPath) {
 
 void DemoRepair_Reset() {
     // The worker executes code and touches globals owned by this DLL. Detaching here allows it
-    // to outlive module shutdown and resume inside unloaded code. Join outside g_mx: the worker's
-    // final state commit takes that mutex before it exits.
+    // to outlive module shutdown and resume inside unloaded code. Terminate any active helper so
+    // shutdown does not wait on a long repair pass, then join outside g_mx.
+    g_cancel.store(true);
+    {
+        std::lock_guard<std::mutex> lock(g_mx);
+        if (g_activeJob) {
+            if (!TerminateJobObject(g_activeJob, 1))
+                TerminateProcess(g_activeJob, 1);
+        }
+    }
     if (g_worker.joinable()) g_worker.join();
+    g_cancel.store(false);
     g_busy.store(false);
     std::lock_guard<std::mutex> lock(g_mx);
     ClearStateLocked();
@@ -269,10 +353,12 @@ std::wstring DemoRepair_ResolvePlayable(const std::wstring& demoPath) {
 	}
 
 	// Already repaired on a previous run? Use it straight away -- but only if the marker still
-	// matches this exact demo file AND the helper that produced it (see RepairedMarkerPath).
+	// matches this exact demo file AND the helper(s) that produced it (see RepairedMarkerPath).
+	const std::wstring exe = FindRepairExe();
+	const std::wstring upgradeExe = FindUpgradeExe();
 	const std::wstring repaired = DemoRepair_RepairedPathFor(demoPath);
 	if (!repaired.empty() && FileExists(repaired)
-			&& HasValidRepairedMarker(demoPath, repaired, FindRepairExe()))
+			&& HasValidRepairedMarker(demoPath, repaired, exe, upgradeExe))
 		return repaired;
 
 	// CLASSIFY BEFORE PARSING. Reading CDemoFileHeader is a few KB; the scan below is a full
@@ -280,18 +366,19 @@ std::wstring DemoRepair_ResolvePlayable(const std::wstring& demoPath) {
 	//
 	//   * At or above kDecalBugFixedFromProtocol the demo was recorded by a client that no
 	//     longer emits the legacy decal message the repair exists to strip, so it CANNOT need
-	//     repairing. Skipping the scan is what stops a current demo showing "Repairing Demo"
-	//     on its first play -- the tester complaint -- rather than merely remembering the
-	//     verdict afterwards.
-	//   * At or below kRejectedAtOrBelowProtocol this client refuses the demo outright, and
-	//     repair cannot change that: it strips messages, it does not rewrite the protocol.
-	//     Measured on the local library -- a 14141 demo and its repaired copy carry the same
-	//     protocol, and both are rejected with "Demo file is incompatible with this game
-	//     version". Say so instead of spending seconds pretending otherwise.
+	//     repairing.
+	//   * Between kMinUpgradeableProtocol and kRejectedAtOrBelowProtocol (1.39.4.8..=1.41.4.1),
+	//     the pre-AG2 demo can be upgraded automatically to post-AG2 format when the upgrade
+	//     helper is present, followed by the decal-stripping pass. Without the helper (or below
+	//     kMinUpgradeableProtocol), this client refuses the demo outright.
 	//
 	// Both constants are CS2-version-coupled; see Docs/agent/cs2-update-recovery.md. Between
 	// them the answer is genuinely unknown, so those demos still get the full scan.
 	const DemoHeaderInfo header = ReadDemoHeader(demoPath);
+	const bool needsProtocolUpgrade = header.ok
+		&& header.networkProtocol >= kMinUpgradeableProtocol
+		&& header.networkProtocol <= kRejectedAtOrBelowProtocol
+		&& !upgradeExe.empty();
 	if (header.ok && header.networkProtocol > 0) {
 		char note[192];
 		const DemoCompatibility compatibility = DemoRepair_ClassifyProtocol(header.networkProtocol);
@@ -321,7 +408,7 @@ std::wstring DemoRepair_ResolvePlayable(const std::wstring& demoPath) {
 
 	// Known clean from a previous session (marker matches the demo's current size+mtime): play
 	// the original immediately instead of re-parsing the whole file again.
-	if (!repaired.empty() && HasValidCleanMarker(demoPath, repaired))
+	if (!needsProtocolUpgrade && !repaired.empty() && HasValidCleanMarker(demoPath, repaired))
 		return demoPath;
 
 	{
@@ -334,8 +421,7 @@ std::wstring DemoRepair_ResolvePlayable(const std::wstring& demoPath) {
 			return std::wstring();
 	}
 
-	const std::wstring exe = FindRepairExe();
-	if (exe.empty()) {
+	if (!needsProtocolUpgrade && exe.empty()) {
 		// No helper: play the original. A demo that needs repair will still parse-error, but
 		// that is strictly better than refusing to play anything.
 		SetState(RepairState::Failed, "FilmmakerDemoRepair.exe not found; playing the demo unrepaired");
@@ -353,17 +439,16 @@ std::wstring DemoRepair_ResolvePlayable(const std::wstring& demoPath) {
 		std::lock_guard<std::mutex> lock(g_mx);
 		g_activeDemo = demoPath;
 		g_resolved.clear();
-		// Checking, not Repairing: the single -in/-out pass is a scan that only WRITES when
-		// something needs stripping, and most demos need nothing. Announcing "repairing" here
-		// told every user their clean demo was being repaired.
-		g_state = RepairState::Checking;
-		g_status = "checking demo for the CS2 14172 playback bug...";
+		g_state = needsProtocolUpgrade ? RepairState::Repairing : RepairState::Checking;
+		g_status = needsProtocolUpgrade
+			? "upgrading legacy demo format..."
+			: "checking demo for the CS2 14172 playback bug...";
 	}
     // compare_exchange above proved there is no active job. A joinable worker here is therefore
     // the completed previous job; reap it before assigning the next std::thread.
     if (g_worker.joinable()) g_worker.join();
 
-	g_worker = std::thread([exe, demoPath]() {
+	g_worker = std::thread([exe, upgradeExe, needsProtocolUpgrade, demoPath]() {
 		const std::wstring repaired = DemoProjectStore_GeneratedForSave(
 			ProjectGame::Cs2, demoPath, ProjectGenerated::Repaired);
 		if (repaired.empty()) {
@@ -373,19 +458,58 @@ std::wstring DemoRepair_ResolvePlayable(const std::wstring& demoPath) {
 			g_busy.store(false);
 			return;
 		}
-		SetState(RepairState::Checking, "checking demo for the CS2 playback bug...");
-		advancedfx::Message("mirv_filmmaker: checking demo for the CS2 playback bug...\n");
+
+		// Pre-AG2 legacy demos: upgrade schema/entities first, then run the fast decal stripper
+		// so the output plays cleanly on current CS2 builds (which reject legacy type-138 decals).
+		std::wstring scanInput = demoPath;
+		std::wstring upgradedTmp;
+		if (needsProtocolUpgrade) {
+			upgradedTmp = repaired + L".upgraded.tmp";
+			DeleteFileW(upgradedTmp.c_str());
+			DeleteFileW(repaired.c_str());
+			SetState(RepairState::Repairing, "upgrading legacy demo format...");
+			advancedfx::Message("mirv_filmmaker: upgrading legacy demo format...\n");
+			// --json selects headless NDJSON mode so the helper never blocks on an interactive
+			// "press Enter" exit prompt when spawned under CREATE_NO_WINDOW without a console.
+			const int upgradeCode = RunHelper(upgradeExe,
+				L"\"" + demoPath + L"\" -o \"" + upgradedTmp + L"\" --force --json");
+			if (upgradeCode != 0 || !FileExists(upgradedTmp)) {
+				DeleteFileW(upgradedTmp.c_str());
+				std::lock_guard<std::mutex> lock(g_mx);
+				g_resolved = demoPath;
+				g_state = RepairState::Failed;
+				g_status = "legacy demo upgrade failed; playing the demo unrepaired";
+				advancedfx::Warning("mirv_filmmaker: legacy demo upgrade failed (exit %d); playing unrepaired.\n", upgradeCode);
+				g_busy.store(false);
+				return;
+			}
+			scanInput = upgradedTmp;
+			SetState(RepairState::Repairing, "finishing demo repair...");
+		} else {
+			SetState(RepairState::Checking, "checking demo for the CS2 playback bug...");
+			advancedfx::Message("mirv_filmmaker: checking demo for the CS2 playback bug...\n");
+		}
+
 		// ONE pass: -out parses the whole demo and writes only when something was actually
-		// stripped (exit 0 either way; non-zero only on a real failure). The old flow ran a
-		// full -check pass first and then parsed the whole file AGAIN for -out -- two passes
-		// over a 300 MB demo. The check pass probed for exactly the failures -out already
-		// reports, so dropping it halves the repair wait.
-		const int repairCode = RunHelper(exe, L"-in \"" + demoPath + L"\" -out \"" + repaired + L"\"");
+		// stripped (exit 0 either way; non-zero only on a real failure).
+		int repairCode = 0;
+		if (!exe.empty()) {
+			repairCode = RunHelper(exe, L"-in \"" + scanInput + L"\" -out \"" + repaired + L"\"");
+		}
+		if (needsProtocolUpgrade) {
+			if (repairCode == 0 && !FileExists(repaired) && FileExists(upgradedTmp)) {
+				// No legacy decals needed stripping: promote the upgraded copy directly.
+				if (!MoveFileExW(upgradedTmp.c_str(), repaired.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+					repairCode = 1;
+				}
+			}
+			DeleteFileW(upgradedTmp.c_str());
+		}
 
 		std::lock_guard<std::mutex> lock(g_mx);
 		std::string invalidWhy;
 		if (repairCode == 0 && FileExists(repaired)
-				&& !RepairedCopyLooksValid(demoPath, repaired, invalidWhy)) {
+				&& !RepairedCopyLooksValid(demoPath, repaired, needsProtocolUpgrade, invalidWhy)) {
 			// Never cache or play a copy we could not verify. Delete it so the next attempt starts
 			// clean rather than trusting it on filename alone, and fall back to the original.
 			DeleteFileW(repaired.c_str());
@@ -398,12 +522,12 @@ std::wstring DemoRepair_ResolvePlayable(const std::wstring& demoPath) {
 			return;
 		}
 		if (repairCode == 0 && FileExists(repaired)) {
-			WriteRepairedMarker(demoPath, repaired, exe); // so the next session can trust this copy
+			WriteRepairedMarker(demoPath, repaired, exe, needsProtocolUpgrade ? upgradeExe : std::wstring());
 			g_resolved = repaired;
 			g_state = RepairState::Ready;
-			g_status = "demo repaired and validated";
-			advancedfx::Message("mirv_filmmaker: demo repaired -> %s\n", WideToUtf8(repaired).c_str());
-		} else if (repairCode == 0) {
+			g_status = needsProtocolUpgrade ? "legacy demo upgraded and validated" : "demo repaired and validated";
+			advancedfx::Message("mirv_filmmaker: %s -> %s\n", g_status.c_str(), WideToUtf8(repaired).c_str());
+		} else if (repairCode == 0 && !needsProtocolUpgrade) {
 			// No output written == nothing to strip == the demo is already fine. Remember that
 			// verdict on disk so the next session never re-scans this demo.
 			WriteCleanMarker(demoPath, repaired);

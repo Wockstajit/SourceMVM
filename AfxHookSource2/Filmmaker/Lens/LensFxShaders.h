@@ -35,11 +35,11 @@ cbuffer LensConstants : register(b0) {
     float4 tileInfo;    // xy tile grid size, z dilate radius (tiles), w unused
     float4 passInfo;    // xy source texel size for the current downsample step
     float4 modes;       // x dof active, y flare active, z aspect (w/h), w unused
-    float4 dofBand;     // x sharp band either side of the focus (units), yzw unused
+    float4 dofBand;     // x sharp band either side of the focus (units), y focal length (mm), z foreground blur (0..1), w unused
     float4 smokeInfo;   // x smoke spheres, y absorbance bound, zw absorbance size (px)
     float4 cameraPos;   // xyz camera position (world), w unused
     float4 smokeSpheres[8]; // xyz centre, w radius (kLensMaxSmokes)
-    float4 sunInfo;     // xy the sun's screen uv, z sun flare strength (0 = no sun), w unused
+    float4 sunInfo;     // xy the sun's screen uv (bit 1 of w), z sun flare strength (0 = no sun), w bits (SunInfoBits)
 };
 SamplerState linearClamp : register(s0);
 Texture2D<float4> colorTex : register(t0);
@@ -71,11 +71,11 @@ Texture2D<float4> sourceHTex : register(t19);  // the source map, eighth width x
 Texture2D<float4> smokeAbsorb : register(t20); // R: CS2 OIT b0, A: Source 1 transmittance
 Texture2D<float> worldMask : register(t21);    // 1 world, 0 the sharp first-person weapon; mips like cocTex
 Texture2D<float> sunVisTex : register(t22);    // 1x1: how much of the sun's disc is open sky (SunPS)
+Texture2D<float4> sunLocTex : register(t23);   // the disc CS2 drew (LensSunLocator.h): last mip, xy / z = its centre
 
 static const float kPi = 3.14159265;
 static const float kFarSky = 60000.0;
 // Fixed settings (mirrored in LensFxMath.h; lens-fx-math-tests.cpp compares the numbers).
-static const float kFocalMm = 50.0;         // kFocalLengthMm
 static const float2 kAutofocusPoint = float2(.5, .5); // kAutofocusX, kAutofocusY
 static const float kAutofocusInstant = 30.0; // kAutofocusInstant
 static const float kWeaponDist = 30.0;      // kWeaponDistance
@@ -144,23 +144,23 @@ float SharpBand(float dist, float focus) {
 }
 float CoC(float dist, float focus) {
     float maxPx = dofC.x;
-    float s;
     if (dofA.x < .5) {
-        float f = kFocalMm;
+        // The focal length (dofBand.y) is the camera's own with dof.followFov, else the setting
+        // (LensFocalLength); the foreground scale (dofBand.z) applies after the cap.
+        float f = dofBand.y;
         float sMm = max(focus * 25.4, f * 1.05);
         float d = max(SharpBand(dist, focus) * 25.4, 1.0);
         float cMm = f * f * abs(d - sMm) / (dofA.z * d * (sMm - f));
-        float r = .5 * cMm / 36.0 * dims.x;
-        s = d >= sMm ? r : -r;
-    } else {
-        float nearStart = dofB.x;
-        float nearEnd = max(dofB.y, nearStart + 1);
-        float farStart = max(dofB.z, nearEnd);
-        float farEnd = max(dofB.w, farStart + 1);
-        s = 0;
-        if (dist < nearEnd) s = -smoothstep(0, 1, (nearEnd - dist) / (nearEnd - nearStart)) * maxPx;
-        else if (dist > farStart) s = smoothstep(0, 1, (dist - farStart) / (farEnd - farStart)) * maxPx;
+        float r = min(.5 * cMm / 36.0 * dims.x, maxPx);
+        return d >= sMm ? r : -r * dofBand.z;
     }
+    float nearStart = dofB.x;
+    float nearEnd = max(dofB.y, nearStart + 1);
+    float farStart = max(dofB.z, nearEnd);
+    float farEnd = max(dofB.w, farStart + 1);
+    float s = 0;
+    if (dist < nearEnd) s = -smoothstep(0, 1, (nearEnd - dist) / (nearEnd - nearStart)) * maxPx;
+    else if (dist > farStart) s = smoothstep(0, 1, (dist - farStart) / (farEnd - farStart)) * maxPx;
     return clamp(s, -maxPx, maxPx);
 }
 
@@ -261,9 +261,23 @@ float FocusPS(VOut i) : SV_Target {
 }
 
 // ---- the sun's visibility: a 1x1 target, how much of its disc is open sky (SunScreenUv) ------
+// Where the sun is on screen: the disc CS2 drew this frame when there was one (kSunFromLocator), else
+// the projected direction (kSunFromDirection). False when neither has a sun.
+bool SunUv(out float2 uv) {
+    uint bits = (uint)sunInfo.w;
+    uv = sunInfo.xy;
+    if (bits & 2u) {
+        float4 s = sunLocTex.SampleLevel(linearClamp, float2(.5, .5), 16);
+        if (s.z > 1e-9) { uv = s.xy / s.z; return true; }
+    }
+    return (bits & 1u) != 0;
+}
+
 float SunPS(VOut i) : SV_Target {
     if (sunInfo.z <= 0) return 0;
-    float2 c = sunInfo.xy * dims.xy;
+    float2 sunUv;
+    if (!SunUv(sunUv)) return 0;
+    float2 c = sunUv * dims.xy;
     float r = max(kSunVisibilityRadius * dims.y, 1.5);
     float vis = 0;
     [unroll] for (int y = -1; y <= 1; ++y)
@@ -281,7 +295,7 @@ float SunPS(VOut i) : SV_Target {
             vis += open;
         }
     // Fades in from kSunMargin past the frame edge, so a sun entering the frame does not pop.
-    float2 edge = min(sunInfo.xy, 1 - sunInfo.xy);
+    float2 edge = min(sunUv, 1 - sunUv);
     return vis / 9 * saturate(1 + min(edge.x, edge.y) / kSunMargin);
 }
 
@@ -669,10 +683,12 @@ float4 SourcePS(VOut i) : SV_Target {
     iso *= 1 - smoothstep(kFlareWideIsoLo, kFlareWideIsoHi, wideRing / 16);
     // Specks a few pixels wide (sparkles on a brick wall) are not lights: they fade out below a size floor.
     float floorW = smoothstep(kFlareMinLo, kFlareMinHi, Luma(s));
-    float3 outc = s * iso * floorW * BorderFade(i.uv);
+    // Sun only: the frame's lamps and hot spots are left out, the sun below is the only source.
+    float3 outc = ((uint)sunInfo.w & 4u) ? 0 : s * iso * floorW * BorderFade(i.uv);
     // The sun, found from the sky (SunPS): never dropped as part of a bright area. Mirrors SunSourceBlob.
-    if (sunInfo.z > 0) {
-        float2 d = (i.uv - sunInfo.xy) * float2(modes.z, 1);
+    float2 sunUv;
+    if (sunInfo.z > 0 && SunUv(sunUv)) {
+        float2 d = (i.uv - sunUv) * float2(modes.z, 1);
         float vis = sunVisTex.Load(int3(0, 0, 0));
         outc += float3(1, .96, .9) * exp(-dot(d, d) / (2 * kSunSourceRadius * kSunSourceRadius)) * vis * sunInfo.z;
     }

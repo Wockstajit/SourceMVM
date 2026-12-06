@@ -9,6 +9,7 @@
 #include "RenderTypes.h"
 
 #include <cstddef>
+#include <sstream>
 #include <string>
 
 namespace advancedfx {
@@ -57,10 +58,20 @@ const char* RenderHost_FormatUnavailable(RenderOutputFormat format);
 const char* RenderHost_PassUnavailable(const PassConfig& pass);
 // Physical scene draws, including any final Beauty redraw, for these logical output streams.
 int RenderHost_PhysicalRendersPerFrame(const std::vector<PassConfig>& passes);
+// The picture a take gets: the size of the frame the game draws, the monitor's size, and ReShade
+// (0 not running, 1 running without the SOURCE:MVM add-on, 2 in the render). Zeros where the game
+// does not report them.
+void RenderHost_PictureState(unsigned& sceneW, unsigned& sceneH, int& monitorW, int& monitorH, int& reshade);
+// This game's own blocks of the workspace state JSON (CS2: the render queue, the kill feed and the
+// selected player), each written as ,"name":{...}.
+void RenderHost_AppendStateJson(std::ostringstream& o);
+// A render queue is running between its shots, so a manual start must wait.
+bool RenderHost_QueueRunning();
 
 // ---- the console --------------------------------------------------------------------------------
 
-// Subcommands only this game has (CS2's diagnostics). True when sub was one of them.
+// Subcommands only this game has (CS2's render queue, selected player and diagnostics). True when
+// sub was one of them.
 bool RenderHost_RunCommand(const char* sub, int argc, advancedfx::ICommandArgs* args, const char* cmd);
 // Their help lines.
 void RenderHost_PrintHelp(const char* cmd);

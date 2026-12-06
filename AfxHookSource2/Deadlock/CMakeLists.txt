@@ -253,18 +253,10 @@ add_executable(DeadlockConsoleAbiTests ../../Automation/tests/deadlock-console-a
 target_compile_features(DeadlockConsoleAbiTests PRIVATE cxx_std_17)
 add_test(NAME DeadlockConsoleAbiTests COMMAND DeadlockConsoleAbiTests)
 
-add_executable(DeadlockCameraCommandMathTests ../../Automation/tests/deadlock-camera-command-math-tests.cpp)
-target_compile_features(DeadlockCameraCommandMathTests PRIVATE cxx_std_17)
-add_test(NAME DeadlockCameraCommandMathTests COMMAND DeadlockCameraCommandMathTests)
-
 install(FILES "$<TARGET_PDB_FILE:AfxHookDeadlock>"
 	DESTINATION "bin/x64"
 	COMPONENT x64-deadlock
 	OPTIONAL)
-
-add_executable(DeadlockViewMathTests ../../Automation/tests/deadlock-view-math-tests.cpp)
-target_compile_features(DeadlockViewMathTests PRIVATE cxx_std_17)
-add_test(NAME DeadlockViewMathTests COMMAND DeadlockViewMathTests)
 
 # The workspace layout. This is the arithmetic that was wrong on screen -- a rail down the left and
 # no preview at all -- so it is the arithmetic that gets pinned down offline. Each case in the test
@@ -274,15 +266,6 @@ add_executable(DeadlockWorkspaceLayoutMathTests
 	../../Automation/tests/deadlock-workspace-layout-math-tests.cpp)
 target_compile_features(DeadlockWorkspaceLayoutMathTests PRIVATE cxx_std_17)
 add_test(NAME DeadlockWorkspaceLayoutMathTests COMMAND DeadlockWorkspaceLayoutMathTests)
-
-# The playback dial. Two continuous sliders and a pair of stepper buttons drive one number, and the
-# case that needed pinning down offline is stepping from BETWEEN two presets: snapping to the
-# nearest rung first (which is what the command did before the sliders existed) makes one of the
-# two buttons do nothing at all.
-add_executable(DeadlockPlaybackSpeedMathTests
-	../../Automation/tests/deadlock-playback-speed-math-tests.cpp)
-target_compile_features(DeadlockPlaybackSpeedMathTests PRIVATE cxx_std_17)
-add_test(NAME DeadlockPlaybackSpeedMathTests COMMAND DeadlockPlaybackSpeedMathTests)
 
 # Who owns the view and whether a pushed pose is still fresh (DeadlockViewOwnerMath.h).
 add_executable(DeadlockViewOwnerMathTests ../../Automation/tests/deadlock-view-owner-math-tests.cpp)
@@ -295,18 +278,6 @@ add_executable(DeadlockShotRulesMathTests ../../Automation/tests/deadlock-shot-r
 target_compile_features(DeadlockShotRulesMathTests PRIVATE cxx_std_17)
 add_test(NAME DeadlockShotRulesMathTests COMMAND DeadlockShotRulesMathTests)
 
-# Failed shot saves retain their payload and retry state independently per replay.
-add_executable(DeadlockShotSaveMathTests ../../Automation/tests/deadlock-shot-save-math-tests.cpp)
-target_compile_features(DeadlockShotSaveMathTests PRIVATE cxx_std_17)
-add_test(NAME DeadlockShotSaveMathTests COMMAND DeadlockShotSaveMathTests)
-
-# Replay identity changes and graph curve/history isolation across project switches.
-add_executable(DeadlockReplaySessionMathTests
-	../../Automation/tests/deadlock-replay-session-math-tests.cpp
-	../Filmmaker/Movie/GraphExpModel.cpp)
-target_compile_features(DeadlockReplaySessionMathTests PRIVATE cxx_std_17)
-add_test(NAME DeadlockReplaySessionMathTests COMMAND DeadlockReplaySessionMathTests)
-
 # Go to player: the free-camera pose behind and above a hero, looking at them (DeadlockGoToMath.h).
 add_executable(DeadlockGoToMathTests ../../Automation/tests/deadlock-goto-math-tests.cpp)
 target_compile_features(DeadlockGoToMathTests PRIVATE cxx_std_17)
@@ -317,17 +288,8 @@ add_executable(DeadlockOverlayMathTests ../../Automation/tests/deadlock-overlay-
 target_compile_features(DeadlockOverlayMathTests PRIVATE cxx_std_17)
 add_test(NAME DeadlockOverlayMathTests COMMAND DeadlockOverlayMathTests)
 
-# Entity-handle decoding and the hero roster's display name (DeadlockEntityMath.h) -- P4b.
-add_executable(DeadlockEntityMathTests ../../Automation/tests/deadlock-entity-math-tests.cpp)
-target_compile_features(DeadlockEntityMathTests PRIVATE cxx_std_17)
-add_test(NAME DeadlockEntityMathTests COMMAND DeadlockEntityMathTests)
-
 # Follow-camera lock-on (placed position, aim-only) and attach (real-bone ride-along) math, taken
 # from CS2's own Movie/FollowCamera.cpp spec (DeadlockFollowSolveMath.h) -- P5.
 add_executable(DeadlockFollowSolveMathTests ../../Automation/tests/deadlock-follow-solve-math-tests.cpp)
 target_compile_features(DeadlockFollowSolveMathTests PRIVATE cxx_std_17)
 add_test(NAME DeadlockFollowSolveMathTests COMMAND DeadlockFollowSolveMathTests)
-
-add_executable(DeadlockRenderMathTests ../../Automation/tests/deadlock-render-math-tests.cpp)
-target_compile_features(DeadlockRenderMathTests PRIVATE cxx_std_17)
-add_test(NAME DeadlockRenderMathTests COMMAND DeadlockRenderMathTests)

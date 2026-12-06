@@ -51,8 +51,10 @@ public:
 		return m_LastBlitRan;
 	}
 
-private:
+	// Frees the full-backbuffer temp copy while scaling is off (the preview closed). Render thread.
 	void ReleaseTemp();
+
+private:
 	// viewFormat is the TYPED format used for the temp texture + SRV (the backbuffer itself may
 	// be TYPELESS, which cannot back an SRV); it comes from the render-target view's format.
 	bool EnsureTemp(const D3D11_TEXTURE2D_DESC& backbufferDesc, DXGI_FORMAT viewFormat);
@@ -121,6 +123,13 @@ namespace AfxViewportScaler {
 	// a missed blit never reach the screen. Only the preview rect is held: the panels around it stay
 	// live. Capped at kMaxHoldMs so a seek that never settles cannot freeze the preview.
 	void SetHoldPreview(bool hold);
+
+	// Main thread: the hook is reloading the demo (a map switch, another demo): the old world is
+	// going away and a loading screen follows. Until it ends, a missed scale blit is NOT covered
+	// with the held preview -- every present of a level load misses, and the last preview frame
+	// stayed pasted over the whole loading screen -- and the held frame is dropped, so the old
+	// world never shows in the preview of the new one.
+	void SetWorldReloading(bool reloading);
 
 	// Any thread: breaks of the scaled preview since the game started, per reason
 	// (VpScaleBreakMath.h), and the reasons of the break open right now (0 = healthy).

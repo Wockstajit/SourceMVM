@@ -20,6 +20,9 @@ namespace Filmmaker {
 inline const char* kDemoBarScrubJs =
 R"DBSJS(
 (function () {
+)DBSJS"
+#include "LocalizationJs.h"
+R"DBSJS(
   try {
     var ctx = $.GetContextPanel();
     var nativeSlider = ctx.FindChildTraverse('Slider');
@@ -27,15 +30,36 @@ R"DBSJS(
     if (nativeSlider.GetAttributeString('mirvscrub', '') === '1') return;
     nativeSlider.SetAttributeString('mirvscrub', '1');
     var dragged = false;
+    var lastVal = 0;
+    var watching = false;
+    function finishDrag() {
+      if (!dragged) return;
+      dragged = false;
+      watching = false;
+      try { GameInterfaceAPI.ConsoleCommand('mirv_filmmaker scrub release ' + Math.floor(lastVal)); } catch (e) {}
+    }
+    function watchRelease() {
+      if (!dragged) { watching = false; return; }
+      if (!nativeSlider || !nativeSlider.IsValid() || !nativeSlider.visible || !nativeSlider.mousedown) {
+        finishDrag();
+        return;
+      }
+      $.Schedule(0.05, watchRelease);
+    }
     $.RegisterEventHandler('SliderValueChanged', nativeSlider, function (panel, v) {
       if (!nativeSlider.mousedown) return;
       dragged = true;
+      lastVal = v;
+      if (!watching) {
+        watching = true;
+        $.Schedule(0.05, watchRelease);
+      }
       try { GameInterfaceAPI.ConsoleCommand('mirv_filmmaker scrub drag ' + v.toFixed(2)); } catch (e) {}
     });
     $.RegisterEventHandler('SliderReleased', nativeSlider, function (panel, v) {
       if (!dragged) return;
-      dragged = false;
-      try { GameInterfaceAPI.ConsoleCommand('mirv_filmmaker scrub release ' + Math.floor(v)); } catch (e) {}
+      lastVal = v;
+      finishDrag();
     });
     $.Msg('[scrub] live scrubbing attached to the demo bar.\n');
   } catch (err) {

@@ -22,7 +22,15 @@ namespace Filmmaker {
 
 inline const char* kCameraTimelineJs = R"TLJS(
 (function () {
+)TLJS"
+#include "LocalizationJs.h"
+R"TLJS(
   try {
+    // The previous instance owns the list of native HUD panels it hid. A rebuild (language
+    // change) can land while a workspace still hides the HUD; the old instance keeps rendering
+    // until this point, so it must hand everything back now or this instance would find those
+    // panels already invisible, never track them, and leave the game HUD hidden for good.
+    if ($.CamTimeline && $.CamTimeline.restoreNative) { try { $.CamTimeline.restoreNative(); } catch (eOld) {} }
     var existing = $('#CamTimelineRoot'); if (existing) existing.DeleteAsync(0);
     var existingRange = $('#CamTimelineRangeRoot'); if (existingRange) existingRange.DeleteAsync(0);
     var ctx = $.GetContextPanel();
@@ -82,7 +90,7 @@ inline const char* kCameraTimelineJs = R"TLJS(
                                   // BOTTOM_LIFT and GraphEditorJs BOTTOM_LIFT (see the note there)
     var HUD_INSET_X = 14, HUD_INSET_TOP = 12; // keep scaled CS2 HUD clear of the preview frame
     var EASE = ['none','in','out','inout'];
-    var EASE_LBL = ['None','Ease In','Ease Out','Ease In/Out'];
+    var EASE_LBL = [T('None'),T('Ease In'),T('Ease Out'),T('Ease In/Out')];
 
 
     // ---- dock motion -----------------------------------------------------
@@ -142,7 +150,7 @@ inline const char* kCameraTimelineJs = R"TLJS(
     function disarmClear() {
       clearConfirm = false;
       if (clearBtn && clearBtn.__lbl) {
-        clearBtn.__lbl.text = 'Clear';
+        clearBtn.__lbl.text = T('Clear');
         clearBtn.__lbl.style.color = S.value;
       }
     }
@@ -154,7 +162,7 @@ inline const char* kCameraTimelineJs = R"TLJS(
     }
 
     // ---- small builders -------------------------------------------------
-    function mk(type, parent, props) { return $.CreatePanel(type, parent, '', props || {}); }
+    function mk(type, parent, props) { var p = $.CreatePanel(type, parent, '', props || {}); return type === 'Label' ? mvmFit(p) : p; }
     function lbl(parent, text, color, size) {
       var l = mk('Label', parent); l.text = text || '';
       if (color) l.style.color = color; if (size) l.style.fontSize = size + 'px';
@@ -811,7 +819,7 @@ R"TLJS(
         r = $.CreatePanel('Panel', ctx, 'MvmBarTipRoot', {});
         r.hittest = false;
         r.style.width = '100%'; r.style.height = '100%'; r.style.zIndex = '270';
-        var l = $.CreatePanel('Label', r, 'MvmBarTipLabel', {});
+        var l = mvmLabel(r, 'MvmBarTipLabel', {});
         l.hittest = false;
         l.style.fontSize = '14px'; l.style.color = '#e3e8eeff';
         l.style.backgroundColor = '#0b0f14f2'; l.style.border = '1px solid #ffffff22';
@@ -902,6 +910,8 @@ R"TLJS(
       var players = rows.join(';');
       if (players !== lastDemoPlayers) { lastDemoPlayers = players; try { root.SetAttributeString('demoplayers', players); } catch (e4) {} }
     }
+)TLJS"
+R"TLJS(
     // CS2's own "spectate this player", what its player list does on a click. The engine refuses a
     // dead player, so Customize puts the free cam on a dead player's body instead (CustomizeTarget).
     function spectateNative(controller) {
@@ -964,11 +974,12 @@ R"TLJS(
           b.style.verticalAlign = 'center'; b.style.marginLeft = BAR_BTN_GAP + 'px';
           b.style.borderRadius = '2px';
           b.style.border = '1px solid #ffffff12';
-          var l = $.CreatePanel('Label', b, '', {});
+          var l = mvmLabel(b, '', {});
           b.__lbl = l;
           b.SetPanelEvent('onactivate', onactivate);
-        } else if (!b.__lbl) {
-          b.__lbl = (b.GetChildCount && b.GetChildCount() > 0) ? b.GetChild(0) : $.CreatePanel('Label', b, '', {});
+        } else if (!b.__lbl || (b.__lbl.IsValid && !b.__lbl.IsValid())) {
+          b.__lbl = (b.GetChildCount && b.GetChildCount() > 0) ? b.GetChild(0) : mvmLabel(b, '', {});
+          b.__geom = 0;
         }
         // Fixed geometry, written ONCE: the bar buttons must never resize when a label changes
         // (ModeSwapBtn flips CAM EDITOR <-> CONFIG) and the text must stay centered -- fit-to-text
@@ -981,11 +992,16 @@ R"TLJS(
           b.style.height = BAR_BTN_H + 'px'; b.style.width = BAR_BTN_W + 'px';
           b.style.paddingLeft = '0px'; b.style.paddingRight = '0px';
           b.__lbl.style.fontWeight = 'bold'; b.__lbl.style.fontSize = '13px';
+          // The LABEL is centred, sized to its text: a full-width label with text-align: center drew
+          // its text in the top-left corner in game (measured 2026-11-21: label 94x24 at 1,6 in a
+          // 96x36 button, text 3 px from its left edge). max-width keeps a long translation
+          // inside the button, where `shrink` scales it down.
           b.__lbl.style.verticalAlign = 'center'; b.__lbl.style.horizontalAlign = 'center';
-          b.__lbl.style.width = '100%'; b.__lbl.style.textAlign = 'center';
+          b.__lbl.style.maxWidth = (BAR_BTN_W - 6) + 'px'; b.__lbl.style.textAlign = 'center';
           // CS2's `#ControlRow Label { padding: 5px }` reaches into our buttons and pushes the text
           // off centre; the button box does the spacing here.
           b.__lbl.style.padding = '0px';
+          b.__lbl.style.whiteSpace = 'nowrap'; b.__lbl.style.textOverflow = 'shrink';
         }
         if (b.__lbl.text !== text) b.__lbl.text = text;
         return b;
@@ -1013,7 +1029,7 @@ R"TLJS(
         lpBtn.__icon.style.horizontalAlign = 'center'; lpBtn.__icon.style.verticalAlign = 'center';
         lpBtn.SetPanelEvent('onactivate', function () { cmd('mirv_filmmaker loop toggle quiet'); });
         var lpRef = lpBtn;
-        lpBtn.SetPanelEvent('onmouseover', function () { barTip('Loop playback', lpRef); });
+        lpBtn.SetPanelEvent('onmouseover', function () { barTip(T('Loop playback'), lpRef); });
         lpBtn.SetPanelEvent('onmouseout', function () { barTip(''); });
       }
       var LOOP_ON_FG = '#7be08eff';
@@ -1034,7 +1050,7 @@ R"TLJS(
       if (hosted || cfgOpenBar) {
         try { if (oldEditor) oldEditor.visible = false; } catch (he) {}
         try { if (oldConfig) oldConfig.visible = false; } catch (hc) {}
-        var sb = nativeBtn('ModeSwapBtn', cfgOpenBar ? 'CAM EDITOR' : 'CONFIG', function () {
+        var sb = nativeBtn('ModeSwapBtn', cfgOpenBar ? T('CAM EDITOR') : T('CONFIG'), function () {
           // Read the CURRENT state at click time (one shared handler for both directions).
           if (st && st.configOpen) cmd('mirv_filmmaker editor on');
           else cmd('mirv_filmmaker config on');
@@ -1045,13 +1061,13 @@ R"TLJS(
         return;
       }
       try { if (oldSwap) oldSwap.visible = false; } catch (hsw) {}
-      var cb = nativeBtn('CamEditorBtn', 'CAM EDITOR', function () { cmd('mirv_filmmaker editor toggle'); });
+      var cb = nativeBtn('CamEditorBtn', T('CAM EDITOR'), function () { cmd('mirv_filmmaker editor toggle'); });
       cb.style.backgroundColor = BAR_BTN.editor;
       cb.__lbl.style.color = S.accent;
       cb.visible = true;
       // CONFIG: the lightweight UI/display settings panel (ConfigHud), BLUE so the two
       // workspaces read as distinct siblings.
-      var gb = nativeBtn('ConfigBtn', 'CONFIG', function () { cmd('mirv_filmmaker config toggle'); });
+      var gb = nativeBtn('ConfigBtn', T('CONFIG'), function () { cmd('mirv_filmmaker config toggle'); });
       gb.style.backgroundColor = BAR_BTN.config;
       gb.__lbl.style.color = S.freeze;
       gb.visible = true;
@@ -1067,7 +1083,7 @@ R"TLJS(
     // also makes them direct ctx children like CamEditorRoot, so they must be whitelisted here too
     // or this "Hide All" sweep force-hides them the instant they open (no visible symptom besides
     // the popup silently vanishing -- it never goes through closeSettings(), so nothing logs it).
-    var OURS = { 'CamTimelineRoot': 1, 'CamTimelineRangeRoot': 1, 'MarkerHudRoot': 1, 'MovieHudRoot': 1, 'CamEditorRoot': 1, 'GraphExpRoot': 1, 'CamEditorConfirmRoot': 1, 'CamEditorSettingsRoot': 1, 'CamEditorRenderRoot': 1, 'ConfigHudRoot': 1, 'ConfigHudOverlayRoot': 1, 'CamEditorCustomizeRoot': 1, 'CamEditorCustomizeConfirmRoot': 1, 'MvmBarTipRoot': 1,
+    var OURS = { 'CamTimelineRoot': 1, 'CamTimelineRangeRoot': 1, 'MarkerHudRoot': 1, 'MovieHudRoot': 1, 'CamEditorRoot': 1, 'GraphExpRoot': 1, 'CamEditorConfirmRoot': 1, 'CamEditorSettingsRoot': 1, 'CamEditorRenderRoot': 1, 'ConfigHudRoot': 1, 'ConfigHudOverlayRoot': 1, 'CamEditorCustomizeRoot': 1, 'CamEditorCustomizeConfirmRoot': 1, 'MvmBarTipRoot': 1, 'SceneEditorRoot': 1,
       // The easter-egg overlay: never part of the gameplay HUD the view modes hide.
       'MvmEggRoot': 1,
       // Clippy's onboarding tutorial: it has to stay up while it explains the hidden-HUD views.
@@ -1084,6 +1100,10 @@ R"TLJS(
       'HudCompass': 1,
       'HudChat': 1,
       'HudRadar': 1,
+      'HudReticle': 1,
+      'HudAlerts': 1,
+      'HudProgressBar': 1,
+      'HudDamageIndicator': 1,
       'HudMoney': 1,
       'HudHealthArmor': 1,
       'jsHudHealthArmorAmmoMore': 1,
@@ -1108,17 +1128,98 @@ R"TLJS(
     var hiddenNatives = null; // [{p, v, id}] captured while ANY panel is hidden; null while fully shown
     var hiddenNativeIds = {};
     var curHudView = 'full';
+    // CS2'S OWN "KEEP THIS WITH THE HUD OFF" SWITCHES (cl_drawhud_force_deathnotices / _radar = 1, read
+    // in C++, never written). The hidden view hides whole top-level groups, and the kill feed and the
+    // radar each sit inside one (HudTopRight, HudTopLeft), so a kept panel's group stays up and only
+    // the group's other children are hidden. hudKeepKey is part of what applyHudView compares, so
+    // flipping a switch while F8 is on restores and re-applies at once.
+    var hudKeepIn = {}, hudKeepKey = '', curHudKeepKey = '';
+    function setHudKeep(state) {
+      hudKeepIn = {}; hudKeepKey = '';
+      if (state && state.forceDeathNotices === 1) { hudKeepIn.HudTopRight = 'HudDeathNotice'; hudKeepKey += 'k'; }
+      if (state && state.forceRadar === 1) { hudKeepIn.HudTopLeft = 'HudRadar'; hudKeepKey += 'r'; }
+    }
+    // THE KILL FEED FOR MOVIES (Movie/KillFeed.h). CS2 builds every notice from its DeathNotice snippet
+    // (huddeathnotice.xml): #Attacker, #Assister and #Victim labels inside HudDeathNotice >
+    // #VisibleNotices. A name typed for a player replaces theirs on every notice with them. Nothing can
+    // be stored on a label: Panorama hands back a new JS object for a panel on every lookup, so an
+    // expando set one frame is gone the next. Instead every name written is remembered here with the
+    // real name it stands for, so a label already showing it still reads as that player, and clearing
+    // a name puts the real one back. "Only the watched player" hides the notices the watched player
+    // is not in.
+    var KF_LABELS = ['Attacker', 'Assister', 'Victim'];
+    var kfTouched = false;
+    var kfShownToReal = {};
+    var kfDemo = -1;
+    function killFeedApply(kf) {
+      // A new demo: its players are other people, so the aliases learned on the last one go.
+      var demo = kf && kf.demo !== undefined ? kf.demo : kfDemo;
+      if (demo !== kfDemo) { kfDemo = demo; kfShownToReal = {}; kfTouched = false; }
+      var feed = null;
+      try { feed = findNative('HudDeathNotice'); } catch (e) {}
+      var list = null;
+      try { list = feed && feed.FindChildTraverse ? feed.FindChildTraverse('VisibleNotices') : null; } catch (e1) {}
+      if (!list) return;
+      var names = {}, any = false;
+      var players = (kf && kf.players) || [];
+      for (var i = 0; i < players.length; i++) if (players[i][1]) {
+        names[players[i][0]] = players[i][1]; any = true;
+        kfShownToReal[players[i][1]] = players[i][0];
+      }
+      var only = !!(kf && kf.only) && !!(kf && kf.watched);
+      if (!any && !only && !kfTouched) return;
+      kfTouched = any || only;
+      var n = 0;
+      try { n = list.GetChildCount(); } catch (e2) { return; }
+      for (var c = 0; c < n; c++) {
+        var notice = null;
+        try { notice = list.GetChild(c); } catch (e3) {}
+        if (!notice) continue;
+        var involved = false, filled = false;
+        for (var k = 0; k < KF_LABELS.length; k++) {
+          var l = null;
+          try { l = notice.FindChildTraverse(KF_LABELS[k]); } catch (e4) {}
+          if (!l) continue;
+          var text = '';
+          try { text = l.text || ''; } catch (e5) {}
+          var real = kfShownToReal.hasOwnProperty(text) ? kfShownToReal[text] : text;
+          var shown = names.hasOwnProperty(real) ? names[real] : real;
+          if (text !== shown) { try { l.text = shown; } catch (e6) {} }
+          if (real && real === kf.watched) involved = true;
+          if (real) filled = true;
+        }
+        // CS2 keeps a pool of notice panels and shows or hides them itself, so their visibility is
+        // never touched (a collapsed pool slot did not come back). A notice left out is folded to no
+        // height and no opacity instead. An empty slot gets CS2's own values back, so a slot folded
+        // for one notice is whole again when CS2 fills it with the next.
+        var want = !filled || !only || involved;
+        try {
+          notice.style.height = want ? null : '0px';
+          notice.style.opacity = want ? null : '0';
+        } catch (e7) {}
+      }
+    }
+    // Hands a spectator panel's visibility back to the game. Its stylesheet collapses these panels and
+    // a class opens them while spectating, so `visible = true` would pin them on for good: in a live
+    // match the bottom of the screen then shows the last player spectated, on top of your own HUD.
+    function releaseSpecPanel(p) {
+      if (p && p.style.visibility) p.style.visibility = null;
+    }
+    function restoreNativePanel(p, h) {
+      if (h.spec) releaseSpecPanel(p);
+      else p.visible = h.v;
+    }
     function restoreGameHud() {
       if (hiddenNatives) {
         for (var j = 0; j < hiddenNatives.length; j++) {
           var h = hiddenNatives[j];
-          try { if (h.p && !(h.p.IsValid && !h.p.IsValid())) h.p.visible = h.v; } catch (e2) {}
+          try { if (h.p && !(h.p.IsValid && !h.p.IsValid())) restoreNativePanel(h.p, h); } catch (e2) {}
           // The native HUD can rebuild while the editor is open. Restore by id too so panels hidden
           // by an older JS closure do not stay hidden after leaving the camera editor.
           try {
             if (h.id) {
               var cur = ctx.FindChildTraverse && ctx.FindChildTraverse(h.id);
-              if (cur) cur.visible = h.v;
+              if (cur) restoreNativePanel(cur, h);
             }
           } catch (e3) {}
         }
@@ -1131,20 +1232,19 @@ R"TLJS(
       // rebuilt while those panels were already hidden, hiddenNatives may not contain them.
       for (var i = 0; i < SPEC_PANELS.length; i++) {
         try {
-          var p = findNative(SPEC_PANELS[i]);
-          if (p) p.visible = true;
+          releaseSpecPanel(findNative(SPEC_PANELS[i]));
         } catch (e) {}
       }
     }
-    function hidePanel(c, forceRestoreVisible) {
+    function hidePanel(c, isSpecPanel) {
       if (!c) return;
       var id = '';
       try { id = c.id || ''; } catch (eid) {}
       if (!hiddenNatives) hiddenNatives = [];
       var key = id || ('__panel_' + hiddenNatives.length);
-      if ((forceRestoreVisible || c.visible) && !hiddenNativeIds[key]) {
+      if ((isSpecPanel || c.visible) && !hiddenNativeIds[key]) {
         hiddenNativeIds[key] = 1;
-        hiddenNatives.push({ p: c, v: forceRestoreVisible ? true : !!c.visible, id: id });
+        hiddenNatives.push({ p: c, v: !!c.visible, id: id, spec: !!isSpecPanel });
       }
       try { c.visible = false; } catch (e) {}
     }
@@ -1152,7 +1252,8 @@ R"TLJS(
     // radar + HP/ammo, drop the spectator observer panel). Called every frame so a panel the
     // game re-shows (round start, etc.) gets re-hidden; a mode change restores the baseline first.
     function applyHudView(view) {
-      if (view !== curHudView) { restoreGameHud(); curHudView = view; }
+      var keyNow = view === 'hidden' ? hudKeepKey : '';
+      if (view !== curHudView || keyNow !== curHudKeepKey) { restoreGameHud(); curHudView = view; curHudKeepKey = keyNow; }
       if (view === 'full') { forceFullHudPanels(); return; }
       if (!hiddenNatives) hiddenNatives = [];
       if (view === 'hidden') {
@@ -1161,6 +1262,15 @@ R"TLJS(
           var c = ctx.GetChild(i);
           if (!c || OURS[c.id]) continue;
           if ((c.FindChildTraverse && (c.FindChildTraverse('SliderRow') || c.FindChildTraverse('ControlRow')))) continue;
+          var kept = hudKeepIn[c.id];
+          if (kept) {
+            var gk = c.GetChildCount ? c.GetChildCount() : 0;
+            for (var g = 0; g < gk; g++) {
+              var gc = c.GetChild(g);
+              if (gc && gc.id !== kept && gc.visible) hidePanel(gc, false);
+            }
+            continue;
+          }
           if (c.visible) hidePanel(c, false);
         }
       } else { // 'game'
@@ -1338,6 +1448,14 @@ R"TLJS(
     catcher.SetPanelEvent('onactivate', function () { /* swallow stray clicks */ });
 
     var panel = $.CreatePanel('Panel', root, 'CamTimelineBar', {}); panel.hittest = true;
+    // This bar draws over the MODULAR windows (z55 over 52-54): a press on it is not a press on a
+    // window's corner underneath (ModuleWindowJs.h, $.MvmWinCovers).
+    if (!$.MvmWinCovers) $.MvmWinCovers = {};
+    $.MvmWinCovers.timelineBar = function (px, py) {
+      if (!root.IsValid() || !root.visible || !panel.visible) return false;
+      var r = panel.GetPositionWithinWindow();
+      return !!r && px >= r.x && px < r.x + (panel.actuallayoutwidth || 0) && py >= r.y && py < r.y + (panel.actuallayoutheight || 0);
+    };
     var ps = panel.style;
     ps.horizontalAlign = 'center'; ps.verticalAlign = 'bottom'; ps.marginBottom = '0px';
     ps.width = (LABELW + W + 28) + 'px';
@@ -1349,7 +1467,7 @@ R"TLJS(
     // ===================== HEADER =======================================
     var header = mk('Panel', panel); header.style.flowChildren = 'right'; header.style.width = '100%';
     header.style.marginBottom = '8px';
-    var hTitle = lbl(header, 'CAMERA TIMELINE', S.value, 15); hTitle.style.fontWeight = 'bold';
+    var hTitle = lbl(header, T('CAMERA TIMELINE'), S.value, 15); hTitle.style.fontWeight = 'bold';
     hTitle.style.letterSpacing = '2px'; hTitle.style.verticalAlign = 'center';
     var hInfo = lbl(header, '', S.hint, 11); hInfo.style.marginLeft = '14px';
     hInfo.style.width = 'fill-parent-flow(1.0)'; hInfo.style.verticalAlign = 'center';
@@ -1357,9 +1475,9 @@ R"TLJS(
     var mouseLbl = lbl(header, '', S.accent, 12); mouseLbl.style.verticalAlign = 'center';
     mouseLbl.style.marginRight = '10px'; mouseLbl.style.whiteSpace = 'nowrap';
     var clearConfirm = false;
-    var clearBtn = btn(header, 'Clear', function () {
-      if (!clearConfirm) { clearConfirm = true; clearBtn.__lbl.text = 'Clear — sure?'; clearBtn.__lbl.style.color = S.accent; return; }
-      clearConfirm = false; clearBtn.__lbl.text = 'Clear'; clearBtn.__lbl.style.color = S.value;
+    var clearBtn = btn(header, T('Clear'), function () {
+      if (!clearConfirm) { clearConfirm = true; clearBtn.__lbl.text = T('Clear — sure?'); clearBtn.__lbl.style.color = S.accent; return; }
+      clearConfirm = false; clearBtn.__lbl.text = T('Clear'); clearBtn.__lbl.style.color = S.value;
       cmd('mirv_filmmaker camtl clear');
     }, S.value);
     // ("Curve Editor" view toggle removed: the graph editor is the curve editor now.)
@@ -1428,9 +1546,9 @@ R"TLJS(
     // so the camera timeline had no way to say what the graph's Smooth button says. Both surfaces
     // now drive the same CameraPath::Interp (and the graph's handles mirror it), so this pair and
     // the graph's Smooth/Linear can never disagree. The '∿' matches the graph's own button.
-    var interpLin = btn(trow, 'Linear', function () { cmd('mirv_filmmaker camtl interp linear'); }, S.value);
+    var interpLin = btn(trow, T('Linear'), function () { cmd('mirv_filmmaker camtl interp linear'); }, S.value);
     interpLin.style.marginLeft = '12px'; interpLin.style.marginRight = '2px';
-    var interpSmooth = btn(trow, '∿ Smooth', function () { cmd('mirv_filmmaker camtl interp cubic'); }, S.value);
+    var interpSmooth = btn(trow, T('∿ Smooth'), function () { cmd('mirv_filmmaker camtl interp cubic'); }, S.value);
     var tReadout = lbl(trow, '', S.value, 13); tReadout.style.verticalAlign = 'center';
     // Original design: Stratum2Mono 15/700, takes the slack between the segmented pair and the dial.
     tReadout.style.marginLeft = '14px'; tReadout.style.width = 'fill-parent-flow(1.0)';
@@ -1448,7 +1566,7 @@ R"TLJS(
     // Cache: keep the preview of every frame the world plays, so dragging back over it is shown at
     // frame rate instead of restoring the demo on every move (Movie/ScrubFrameCache.h). Lit while
     // on. Sits right before the speed it shares the transport with.
-    var cacheBtn = btn(trow, 'Cache', function () {
+    var cacheBtn = btn(trow, T('Cache'), function () {
       cmd('mirv_filmmaker scrub cache ' + (st && st.scrubCache ? 'off' : 'on'));
     }, S.value);
     cacheBtn.style.marginLeft = TROW_GAP + 'px';
@@ -1562,18 +1680,19 @@ R"TLJS(
     keyFooter.style.marginTop = '8px'; keyFooter.style.verticalAlign = 'middle';
     var K = {};
     // Original design: `KEYFRAME`, 12/700, letter-spacing 1.6, #c8d3df.
-    K.kLabel = lbl(keyFooter, 'KEYFRAME', S.label, 12); K.kLabel.style.verticalAlign = 'center';
+    K.kLabel = lbl(keyFooter, T('KEYFRAME'), S.label, 12); K.kLabel.style.verticalAlign = 'center';
     K.kLabel.style.fontWeight = 'bold'; K.kLabel.style.letterSpacing = '1.6px';
     K.kLabel.style.marginRight = '10px'; K.kLabel.style.whiteSpace = 'nowrap';
-    K.add = btn(keyFooter, '+ Add', function () { cmd('mirv_filmmaker camtl addkey'); }, S.accent);
-    K.del = btn(keyFooter, '− Delete', function () { if (st && st.selected >= 0) cmd('mirv_filmmaker camtl delkey ' + st.selected); }, S.value);
-    K.retime = btn(keyFooter, '⟲ Tick→Here', function () { if (st && st.selected >= 0) cmd('mirv_filmmaker camtl movekey ' + st.selected + ' ' + st.tick); }, S.value);
-    K.ease = btn(keyFooter, 'Ease: None', function () {
+    K.add = btn(keyFooter, T('+ Add'), function () { cmd('mirv_filmmaker camtl addkey'); }, S.accent);
+    K.del = btn(keyFooter, T('− Delete'), function () { if (st && st.selected >= 0) cmd('mirv_filmmaker camtl delkey ' + st.selected); }, S.value);
+    K.retime = btn(keyFooter, T('⟲ Tick→Here'), function () { if (st && st.selected >= 0) cmd('mirv_filmmaker camtl movekey ' + st.selected + ' ' + st.tick); }, S.value);
+    K.ease = btn(keyFooter, T('Ease: {0}', EASE_LBL[0]), function () {
       if (!st || st.selected < 0) return;
       var nx = ((st.selEase || 0) + 1) % 4; cmd('mirv_filmmaker camtl ease ' + st.selected + ' ' + EASE[nx]);
     }, S.value);
     K.spdMinus = btn(keyFooter, '−', function () { stepSpeed(-1); }, S.accent);
-    K.spdLbl = lbl(keyFooter, 'Seg x1.00', S.value, 13); K.spdLbl.style.verticalAlign = 'center'; K.spdLbl.style.width = '92px'; K.spdLbl.style.textAlign = 'center';
+    K.spdLbl = lbl(keyFooter, T('Seg x{0}', '1.00'), S.value, 13); K.spdLbl.style.verticalAlign = 'center'; K.spdLbl.style.width = '92px'; K.spdLbl.style.textAlign = 'center';
+    K.spdLbl.style.whiteSpace = 'nowrap'; K.spdLbl.style.textOverflow = 'shrink';
     K.spdPlus = btn(keyFooter, '+', function () { stepSpeed(1); }, S.accent);
     // (The old footer "Curve:" button moved to the transport row as the Linear|Smooth pair --
     // the footer is hidden in hosted mode, which left the editor with no interp control at all.)
@@ -1595,9 +1714,9 @@ R"TLJS(
       };
       return out;
     }
-    K.smSeg = segRow([['manual', 'Manual'], ['persegment', 'Per-Seg'], ['constant', 'Constant']],
+    K.smSeg = segRow([['manual', T('Manual')], ['persegment', T('Per-Seg')], ['constant', T('Constant')]],
       function (k) { cmd('mirv_filmmaker marker speedmode ' + k); });
-    K.tmSeg = segRow([['live', 'Live'], ['freeze', 'Freeze']],
+    K.tmSeg = segRow([['live', T('Live')], ['freeze', T('Freeze')]],
       function (k) { cmd('mirv_filmmaker marker timing ' + k); });
     // Aliases so the rest of the render hook's existing writes keep working.
     K.sm = K.smSeg.btns.manual;
@@ -1663,7 +1782,7 @@ R"TLJS(
       // Fractional on purpose: a slow drag moves the world BETWEEN ticks (Movie/DemoScrubMath.h),
       // which a rounded tick would turn back into tick-by-tick snapping. Release still lands whole.
       var tf = scrubT0 + v * (scrubT1 - scrubT0);
-      tReadout.text = 'tick ' + Math.round(tf);
+      tReadout.text = T('tick {0}', Math.round(tf));
       // While the experiment owns the curve zone, the scrubber previews ITS curves (not the stable
       // path's) so the two never fight for the camera -- same commands the experiment's own ruler uses.
       if (graphExpActive) cmd('mirv_filmmaker grapheditor playhead ' + tf.toFixed(2));
@@ -1795,10 +1914,10 @@ R"TLJS(
       // The original design's caption is the constant word KEYFRAME -- it names the row, it is not a
       // readout. Which key is selected is already on the timeline (the lit diamond) and in
       // the ribbon's meta, and a caption that changes width shifts every button beside it.
-      K.kLabel.text = 'KEYFRAME';
+      K.kLabel.text = T('KEYFRAME');
       K.del.visible = K.retime.visible = K.ease.visible = has;
-      K.ease.__lbl.text = 'Ease: ' + EASE_LBL[(st && st.selEase) || 0];
-      K.spdLbl.text = 'Seg x' + (st && st.selSpeedMul != null ? st.selSpeedMul.toFixed(2) : '1.00');
+      K.ease.__lbl.text = T('Ease: {0}', EASE_LBL[(st && st.selEase) || 0]);
+      K.spdLbl.text = T('Seg x{0}', (st && st.selSpeedMul != null ? st.selSpeedMul.toFixed(2) : '1.00'));
       var perSeg = (st && st.speedMode === 'Per-Segment');
       K.spdMinus.visible = K.spdPlus.visible = K.spdLbl.visible = (perSeg && has && !st.selIsLast);
       // Segmented now: light the segment that IS the current value instead of relabelling a
@@ -1916,7 +2035,9 @@ R"TLJS(
 // SPLIT for MSVC's ~16380-byte cap on a single string literal, not for any semantic reason.
 // Adjacent raw literals concatenate, so the seam is invisible to the script.
 R"TLJS(
+      setHudKeep(st); // the kill feed / radar the hidden views keep (CS2's own switches)
       var blackout = !!st.blackout;
+      killFeedApply(st.killFeed); // shown names and the watched-only filter (Movie/KillFeed.h)
       if (blackout) {
         applyHudView('hidden');
         applyGameHudViewport(false, null);
@@ -1955,7 +2076,9 @@ R"TLJS(
         // settles. Only restyle once we actually have a sane full-screen width.
         // ctx-first via hudSizeCss(): root lags a window resize (see the helper).
         var rw = hudSizeCss().w;
-        var barW = renderWorkspace
+        // Full width in the Render workspace, and in the MODULAR layout, where the panels are
+        // floating windows and nothing is docked beside the bar (Panorama/UiLayout.h).
+        var barW = (renderWorkspace || st.modular)
           ? Math.floor(rw)
           : ((rw > editorInspectorW(rw)) ? Math.floor(rw - editorInspectorW(rw)) : 0);
         if (barW <= 0) return; // no valid width yet: hold last-good layout, retry next frame
@@ -1997,7 +2120,7 @@ R"TLJS(
         // Config panel open (not hosted): dock the native demo bar to fit left of the Config
         // inspector (same width as the editor's Regular Timeline mode); otherwise restore the
         // native demo bar to full width / centre (pixel-perfect on exit).
-        if (cfgOpen) {
+        if (cfgOpen && !st.modular) {
           // ctx-first via hudSizeCss(): reading root here is what froze the bar at its old
           // width after a window resize until a dock-tab switch relaid root out.
           var crw = hudSizeCss().w;
@@ -2051,7 +2174,7 @@ R"TLJS(
       // workspace header carries the MOUSE chip, and Clear All lives on the SELECTED CAMERA card.
       // Docked, this row was three restatements competing with the rows that own them.
       header.visible = !hosted;
-      mouseLbl.text = forcedCur ? 'Mouse: UI  ·  editor cursor forced' : (cur ? 'Mouse: UI' : 'Mouse: GAME');
+      mouseLbl.text = forcedCur ? T('Mouse: UI  ·  editor cursor forced') : (cur ? T('Mouse: UI') : T('Mouse: GAME'));
       mouseLbl.style.color = cur ? S.accent : S.label;
       // ONE SPEED, THREE BARS. st.timescale is the engine's demo_timescale, pushed by C++
       // (Movie/DemoTimescale.h). This used to read ctx.GetDemoControllerState().fTimeScale, which
@@ -2065,15 +2188,15 @@ R"TLJS(
 
       var freeze = (st.timing === 'Freeze');
       tl.visible = true;
-      hTitle.text = 'CAMERA TIMELINE';
+      hTitle.text = T('CAMERA TIMELINE');
       // Deliberately SHORT. This used to read "tick 41230 · 6 keys · sel #2 · seg 3 · Linear",
       // which repeated the tick the transport readout already shows a row below it, and spent the
       // header on two fields (segment, interp) the curve editor owns. What is left is the only
       // thing the header can say that nothing else does: how much is on this timeline, and which
       // one you have hold of.
-      hInfo.text = st.count + (st.count === 1 ? ' key' : ' keys')
-        + (st.selected >= 0 ? ('  ·  #' + (st.selected + 1) + ' selected') : '');
-      if (!clearConfirm) { clearBtn.__lbl.text = 'Clear'; clearBtn.__lbl.style.color = S.value; }
+      var keysText = TN(st.count, '{0} key', '{0} keys');
+      hInfo.text = st.selected >= 0 ? T('{0}  ·  #{1} selected', keysText, st.selected + 1) : keysText;
+      if (!clearConfirm) { clearBtn.__lbl.text = T('Clear'); clearBtn.__lbl.style.color = S.value; }
 
       var t0 = st.tickMin, t1 = st.tickMax; if (t1 <= t0) t1 = t0 + 1;
       scrubT0 = t0; scrubT1 = t1;
@@ -2097,8 +2220,8 @@ R"TLJS(
       // slot, so it wrapped to a second line and made the whole transport row taller -- then the
       // row snapped back the moment a second marker existed. A row that changes height from its
       // own text jitters while you work, so this stays on one line.
-      if (st.count < 2 && st.uiEditorInspector !== 'scene') tReadout.text = 'Add 2 camera keys (K)';
-      else if (!scrub.mousedown) tReadout.text = 'tick ' + shownTick + '   time ' + (st.time != null ? st.time.toFixed(2) : '?') + 's';
+      if (st.count < 2 && st.uiEditorInspector !== 'scene') tReadout.text = T('Add 2 camera keys ({0})', $.MvmI18n.key('marker.place', 'K'));
+      else if (!scrub.mousedown) tReadout.text = T('tick {0}   time {1}s', shownTick, (st.time != null ? st.time.toFixed(2) : '?'));
       syncTransportButton();
       // Segmented Linear|Smooth reflects the path's EFFECTIVE mode, so a change made in the graph
       // shows here the same frame -- and a Smooth that the path cannot actually run says so
@@ -2106,7 +2229,7 @@ R"TLJS(
       btnSel(interpLin, st.interp === 'Linear');
       btnSel(interpSmooth, st.interp !== 'Linear');
       btnSel(cacheBtn, !!st.scrubCache);
-      interpSmooth.__lbl.text = '∿ Smooth';
+      interpSmooth.__lbl.text = T('∿ Smooth');
       interpSmooth.__lbl.style.color = st.interpDegraded ? S.hint
         : (interpSmooth.__sel ? S.accent : S.value);
 	// The shake set is part of the signature: the diamonds carry the "has a shake" dot, so adding

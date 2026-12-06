@@ -46,6 +46,9 @@ double ScrubHost_FrameSeconds();
 // The preview shows its last settled frame while a restore and its play-in are in flight.
 void ScrubHost_HoldPreview(bool hold);
 
+// A drag whose mouse-up was lost is released: the game's timeline playhead stops scrubbing too.
+void ScrubHost_EndPlayheadScrub();
+
 // "tick=... curtime=..." for `mirv_filmmaker scrub status`.
 std::string ScrubHost_ClockText();
 

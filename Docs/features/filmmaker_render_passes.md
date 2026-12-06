@@ -5,9 +5,10 @@ A render job records one output per **pass**. A pass is an output **type** combi
 | Type | Output |
 | --- | --- |
 | Beauty | the colour image (groups that fill the frame) |
-| Key | the isolated subject in its own colour over the background colour, a green screen (Players only, Gun only). Built without depth of field and the lens flare, so the background stays keyable ([Lens effects](#lens-effects)) |
+| Key | the isolated subject in its own colour over the background colour, a green screen (Players only, Selected player, Gun only). Built without depth of field and the lens flare, so the background stays keyable ([Lens effects](#lens-effects)) |
 | Depth | linear grayscale camera depth (distance along the view axis): white at *near*, black at *far* (world units, default 8 / 4096) |
 | Normal | view-space surface normal reconstructed from depth, RGB = n·0.5+0.5 (+X right = red, +Y up = green, +Z toward the camera = blue) |
+| Matte | white-on-black alpha mask for isolated groups (Players only, Selected player, Gun only) |
 
 | Visible elements | What is drawn |
 | --- | --- |
@@ -15,9 +16,11 @@ A render job records one output per **pass**. A pass is an output **type** combi
 | World + Players | everything except the first-person weapon and its effects |
 | World only | the map: no players, player gear, weapons or viewmodel |
 | Players only | players and their gear over the background colour |
+| Selected player | one picked player isolated from the crowd (see [Selected player](#selected-player)) |
 | Gun only | the first-person weapon and everything it causes (muzzle flash, first-person particles) over the background colour |
+| Without effects (`nofx`) | Beauty pass without world/particle effects (used for clean plates and Blender exports) |
 
-Depth and Normal exist for every group. The colour pass is **Beauty** for the groups that fill the frame (Everything, World + players, World only). It is **Key** for the isolated groups (Players only, Gun only), which need a background to key out. That makes 15 passes in total (`PassAllowed`).
+Depth and Normal exist for every group except `nofx`. The colour pass is **Beauty** for the groups that fill the frame (Everything, World + players, World only, Without effects). It is **Key** (and **Matte**) for the isolated groups (Players only, Selected player, Gun only). That makes 22 passes in total (`PassAllowed` in `RenderPassPlan.h`).
 
 The take folder holds one folder per type. Each video pass is one file in its type folder, named for its group: `beauty\everything.mp4`, `beauty\world.mp4`, `beauty\world_players.mp4`, `depth\players.mp4`, `key\gun.mp4`. An image sequence keeps each group's frames in their own folder inside the type (`beauty\world\frame_000001.png`). `manifest.json` lists each stream's `folder` (and `file` for videos). The model and its rules live in [`RenderPassPlan.h`](../../AfxHookSource2/Filmmaker/Render/RenderPassPlan.h), and [`render-pass-plan-tests.cpp`](../../Automation/tests/render-pass-plan-tests.cpp) unit-tests them.
 
@@ -34,10 +37,11 @@ Passes that need the same scene share one render (`RenderKey`):
 | Render | Serves | How |
 | --- | --- | --- |
 | Main | every *Everything* pass | the normal view the user sees; always rendered |
-| WorldOnly | World only; the depth reference of Players only | viewmodel off + the World Only draw filter, active for that render only. Rendered before NoGun, output-less when only Players only needs it |
-| NoGun | World + Players, Gun only, Players only | `r_drawviewmodel` is written false for that render only (direct convar write with its change callback) and restored after |
+| WorldOnly | World only; the depth reference of Players only / Selected player | viewmodel off + the World Only draw filter, active for that render only. Rendered before NoGun, output-less when only Players only needs it |
+| NoGun | World + Players, Gun only, Players only, Selected player | `r_drawviewmodel` is written false for that render only (direct convar write with its change callback) and restored after |
+| NoEffects | Without effects (`nofx`) | renders the clean scene without particle/world effects |
 
-A job never needs more than three renders per output frame, whatever it records. Progress counts output frames, and the workspace shows the renders per frame alongside.
+A job never needs more than four renders per output frame, whatever it records. Progress counts output frames, and the workspace shows the renders per frame alongside.
 
 **Gun only** has no render of its own. Its subject is the first-person viewmodel (gun and arms) in Main, found by depth: CS2 draws the viewmodel at raw depth 0.1 or less, so that band is the gun whatever its colour. On top of that comes the per-pixel difference between Main and NoGun of the same frame, which adds what the viewmodel causes outside the band (muzzle flash, first-person particles). Colour and depth come from Main. The difference only works because both renders share one simulation state. The difference alone keyed out every part of the gun as bright as the background behind it: grey sleeve and barrel highlights over grey smoke came out key green (2026-10-17).
 
@@ -64,6 +68,20 @@ Every pass other than a direct Beauty capture goes through [`RenderPassComposito
 
 The compositor applies the background colour (`render pass key`), so any colour works.
 
+**Green-screen sky** (`render pass keysky 1`, the switch under the background colour). The sky, its
+clouds and the 3D skybox are painted the background colour, so the sky can be keyed out in an
+editor and another one put in; every surface of the map keeps its colour. It is the compositor's
+`SkySwap` mask (5): everything past the sky cutoff by depth is background. It is applied in place at
+the BeforeUi boundary of every render, after the Environment's sky, fog, clouds and weather and
+before the lens and the captures, so Beauty has it and Key is built from a scene that has it. Depth
+and Normal are worked out from depth, not from the painted colour, so while the switch is on the
+compositor paints their sky (past the same cutoff) the background colour itself. It shows live while the Render workspace is open, and in every recording.
+EXR output gets it too: those frames are read from the HDR scene target, and the key is drawn into
+that copy after the Environment, as in the 8-bit frame.
+The depth it keys by is bound for this mask as for the players and live gun masks. A take's
+`manifest.json` records the switch (`keySky`), so **Use** on a previous render sets it the way that
+take had it; a take written before the switch existed turns it off.
+
 ## Lens effects
 
 Depth of field and the lens flare ([Lens](filmmaker_lens.md)) are Beauty effects. The lens runs over each render at its BeforeUi boundary, before the captures, so the job decides per render what it gets (`CRenderPassCommands::SkipLens`, `KeepCleanColor`, `HoldLensFocus`, set when the render begins):
@@ -82,15 +100,21 @@ The Render workspace's **Passes** tab has a type × visibility grid, the backgro
 
 ```
 mirv_filmmaker render pass                                   status + help
-mirv_filmmaker render pass add|remove|toggle <beauty|depth|normal> <all|worldplayers|world|players|gun>
+mirv_filmmaker render pass add|remove|toggle <beauty|key|depth|normal|matte> <all|worldplayers|world|players|player|gun|nofx>
+                                                             beauty for all/worldplayers/world/nofx, key/matte for players/player/gun
+mirv_filmmaker render pass preset <beauty|composite|depth>
 mirv_filmmaker render pass clear
 mirv_filmmaker render pass key <r> <g> <b>                   0-255
 mirv_filmmaker render pass depth <near> <far>                world units
 mirv_filmmaker render pass keytolerance <0..1>               players-only background match
 mirv_filmmaker render pass preview <type> <elements> | off   live view in the workspace
 mirv_filmmaker render pass hud none|game|full
-mirv_filmmaker render pass cameradata 0|1
+mirv_filmmaker render pass cameradata 0|1                    camera sidecar + camera_aftereffects.jsx
+mirv_filmmaker render pass aescale <0.01..100>               After Effects pixels per Source unit
+mirv_filmmaker render pass aeorigin 0|1                      1: the first frame's camera at AE's origin
+mirv_filmmaker render pass killfeed 0|1                      1: No HUD keeps the kill feed
 mirv_filmmaker render pass blood 0|1                         0: no blood during the job
+mirv_filmmaker render pass keysky 0|1                        1: the sky in the background colour
 ```
 
 **Live view.** The Passes tab lists exactly the passes the job renders (`Normal · World only`, `Depth · Players only`, ...). It shows the chosen one on the camera view while the workspace is open. The view uses the visibility group through the same scene draw policies a job uses. For Depth, Normal and Key, it runs the same pass compositor (`AfxRenderPass::ComposeInto`) over the scene before the UI, with the current depth range and key colour, and without the lens, like the job. Turning a pass off drops it from the view. A running job stands the live view down.
@@ -99,7 +123,20 @@ Only Beauty + Everything can carry the game HUD, so the live view of every other
 
 **HUD none** hides the Panorama HUD and also sets `crosshair 0` for the job. CS2's crosshair is not a Panorama panel, so it would otherwise stay in the plate. The job's state guard restores the viewer's `crosshair` value on every outcome. Game and Full keep the crosshair as part of the HUD.
 
+**HUD game** (In-game) records the watched player's HUD the way they saw it while playing: the round radar with only the enemies their team spotted, their own crosshair, and no spectator name bar, avatar or vignette. It is the same In-game view the editor and Config show, described in [player-pov.md](player-pov.md).
+
 EXR output (pre-tonemap HDR) records only the Beauty + Everything plate. `render pass depthdebug 1` records the raw depth sample in Depth passes (r + g/255 + b/65025), which helps diagnose depth decoding.
+
+## Selected player
+
+`Selected player` isolates one picked player from the crowd, and its Matte column records that
+player's matte. The player is picked in the `PER-PLAYER MATTE` card or with
+`mirv_filmmaker render player pick <controller> | spectated | clear`; the card can also highlight
+the pick in the scene. The same pick drives Player Matte nodes in [Effect Nodes](effect-nodes.md).
+
+A queued shot keeps the player it was queued with: queueing a shot needs a pick when it has a
+Selected player pass, each shot picks its own player again before it renders, and the pick from
+before the queue comes back when the queue ends.
 
 ## Known limits
 

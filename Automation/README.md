@@ -137,16 +137,28 @@ Agents do not need the dashboard. It holds a long-lived netcon connection, so ke
   `capture-game-burst.ps1` for a one-frame glitch (N consecutive PNGs, and it can fire the console
   command that triggers the glitch from inside the capture loop); `capture-game-motion.ps1` for a
   video. `send-wheel.ps1` / `send-click.ps1` deliver real input to the window.
+- `cinematics/`: Blender take export and cinematic pipeline scripts.
 - `config/`: configs copied into CS2 for automation runs.
+- `data/`: static test and verification reference data.
+- `dlss/`: isolated ReShade + RenoDX DLSS 5 setup scripts ([dlss/README.md](dlss/README.md)).
 - `docs/`: automation hygiene and live UI editing notes.
-- `launch/`: supported CS2, demo, test, and dashboard entry points.
-- `lib/`: shared helpers. `AutomationCommon.ps1` (run folders + metadata) and
-  `Resolve-Cs2Dir.ps1` for PowerShell, `steam_paths.py` for Python.
-- `netcon/`: low-level command helpers.
-- `tests/`: C++ automation tests plus launcher integration tests.
+- `fixtures/`: regression test fixtures, including relighting visual checks.
+- `i18n/`: localization extraction and validation helpers.
+- `launch/`: supported CS2, Deadlock (`launch-deadlock.ps1`, `deadlock.bat`), CS:S
+  (`launch-css.ps1`), demo, test, tools, RenderDoc, and dashboard entry points.
+- `lib/`: shared helpers. `AutomationCommon.ps1` (run folders + metadata),
+  `Resolve-Cs2Dir.ps1` / `Resolve-DeadlockDir.ps1` for PowerShell, `steam_paths.py` for Python.
+- `livejs/`: live Panorama JS extraction and reload helpers.
+- `netcon/`: low-level command helpers (`cs2-netcon.ps1`, `deadlock-netcon.ps1`, `css-netcon.ps1`,
+  `hook-netcon.ps1`, `fm-eval.ps1`, `deadlock-fm-eval.ps1`).
+- `renderdoc/`: RenderDoc capture bridge and helpers ([renderdoc/README.md](renderdoc/README.md)).
+- `setup/`: portable runtime bootstrap scripts ([setup/README.md](setup/README.md)).
+- `symbols/`: PDB/symbol extraction helpers.
+- `tests/`: C++ automation tests, JS static/UI regression checks, and Python FX/Blender tests.
 - `tools/`: reusable generators and maintenance scripts. Run
   [sync-merged-branches.ps1](tools/sync-merged-branches.ps1) after every PR merge. It retires the
   merged local branches and worktrees and fast-forwards local `main`.
+- `ui/`: browser mockup preview launcher (`preview.mjs` for CS2, Deadlock, and CS:S).
 - `verify/`: live and static verification harnesses.
 - `runs/`: ignored, timestamped run artifacts and session files.
 - `output/`: ignored, temporary verifier output.
@@ -157,6 +169,26 @@ frame-name alignment, and resolution) with:
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File Automation\verify\verify-render-streams.ps1 -TakeDir "C:\path\to\mvm_render_take"
 ```
+
+## Check a camera position before moving there
+
+With `noclip` on, nothing stops the camera entering a wall, and a camera inside a wall still draws a
+frame, because back faces are culled. Run [camera-clear.py](verify/camera-clear.py) on the eye
+position, where the camera will be, before every move. `setpos` places the player's feet, 64 units
+under the eye (`getpos` reports the eye), so send the `setpos` line the check prints, not the eye
+coordinates:
+
+```powershell
+python Automation/verify/camera-clear.py de_mirage -1969 -443 -104 --sees -2216 28 -9 --nearest
+```
+
+It fills the map's open space from the open sky, through doorways, and never through a surface. A
+point passes when it lies in that space and at least 16 units from any surface. The inside of a wall,
+a sealed room, and the hollow inside of a building shell all fail. `--sees` reports whether the
+subject is in view and the pitch and yaw to it, `--nearest` names the closest eye position that passes
+(with its own `setpos` line), and `--stand` turns a floor spot into a standing eye position. The map must have been loaded once with the
+hook so its map data is cached. Ground outside the play area still passes, so look at the first
+capture before taking a series.
 
 ## Continuous Relight motion verification
 

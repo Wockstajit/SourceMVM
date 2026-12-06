@@ -76,8 +76,8 @@ R"CLRJS(
       now.style.width = 'fill-parent-flow(2.0)'; now.style.height = '100%';
       var vHead = mk('Panel', col); vHead.hittest = false;
       vHead.style.flowChildren = 'right'; vHead.style.width = '100%'; vHead.style.marginTop = '9px';
-      var vCap = lbl(vHead, 'Brightness', S.muted, 11); vCap.hittest = false;
-      vCap.style.textTransform = 'uppercase';
+      var vCap = lbl(vHead, T('Brightness'), S.muted, 11); vCap.hittest = false;
+      vCap.style.textTransform = 'uppercase'; vCap.style.whiteSpace = 'nowrap'; vCap.style.textOverflow = 'shrink';
       vCap.style.fontWeight = 'bold'; vCap.style.letterSpacing = '1.2px'; vCap.style.width = 'fill-parent-flow(1.0)';
       var vText = lbl(vHead, '', S.value, 12); vText.hittest = false;
       vText.style.fontWeight = 'bold'; vText.style.fontFamily = S.fontMonodigit;
@@ -127,7 +127,7 @@ R"CLRJS(
       acts.style.horizontalAlign = 'right'; acts.style.marginTop = '4px';
       // "Revert", not "Reset": every card header's Reset restores DEFAULTS; this goes back to
       // the colour the picker opened with.
-      var reset = btn(acts, 'Revert', function () {
+      var reset = btn(acts, T('Revert'), function () {
         owner.hsv = mvmRgbToHsv(owner.orig, owner.hsv[0]);
         cfgColorCommit(owner);
       }, S.label);
@@ -136,7 +136,7 @@ R"CLRJS(
       done.style.borderRadius = '3px';
       done.style.paddingTop = '5px'; done.style.paddingBottom = '5px';
       done.style.paddingLeft = '13px'; done.style.paddingRight = '13px';
-      var dl = lbl(done, 'Done', '#0c0e12ff', 12); dl.hittest = false; dl.style.fontWeight = 'bold';
+      var dl = lbl(done, T('Done'), '#0c0e12ff', 12); dl.hittest = false; dl.style.fontWeight = 'bold';
       hoverable(done, function (p) {
         p.style.backgroundColor = p.__hot ? (S.accent.substring(0, 7) + 'e6') : S.accent;
       });
@@ -236,7 +236,7 @@ R"CLRJS(
     // The closed field: the label column, then a full-width strip filled with the current colour,
     // its HEX code and a chevron. Clicking it opens the picker inline below.
     var cfgColorFields = {};   // by title, for the $.ConfigHud.color() automation helper
-    function colorField(parent, title, read, write, scale) {
+    function colorField(parent, title, read, write, scale, tip) {
       var rgb = [255, 255, 255], max = scale || 1, identity, hasIdentity = false;
       // A COLOUR BAR (2026-10 sidebar cleanup): in the one-line row grammar, the whole control
       // column IS the colour, crossed by the custom mark, with the hex in the value column. A
@@ -279,6 +279,8 @@ R"CLRJS(
       cfgColorFields[title] = picker;
       hoverable(line, paint);
       line.SetPanelEvent('onactivate', function () { picker.show(); });
+      // An explanation is hover text on the row (optional), like every slider's.
+      if (tip) attachTip(line, tip);
       renderHooks.push(function () {
         var data = read(); if (!data) { picker.hide(); return; }
         if (!hasIdentity) { identity = data.id; hasIdentity = true; }
@@ -286,6 +288,7 @@ R"CLRJS(
         if (!picker.visible()) for (var i = 0; i < 3; i++) rgb[i] = Math.round(clamp01(data.rgb[i] / max) * 255);
         paint();
       });
+      picker.row = line; // the whole row, so a card can show or hide it
       return picker;
     }
 )CLRJS"

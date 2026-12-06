@@ -3,10 +3,13 @@
 #include "../Debug/GpuPassProfiler.h"
 #include "LensFxShaders.h"
 #include "LensFxConstants.h"
+#include "LensSunLocator.h"
+#include "LensRain.h"
 
 #include "../Environment/EnvironmentShaderCompiler.h"
 #include "../Environment/EnvironmentMath.h"
 #include "../Debug/MvmDebugLog.h"
+#include "../World/WorldTransient.h" // lens.<key>: values keyed in Scene Keys
 #include "../../../Shared/AfxConsole.h"
 
 #include <d3dcompiler.h>
@@ -156,6 +159,7 @@ struct Gpu {
 	std::chrono::steady_clock::time_point lastFrame;
 	bool haveLastFrame = false;
 	unsigned probeCounter = 0;
+	float probedFocus = 0.0f;   // the last autofocus distance read back for mvm_debug (lens.coc)
 } g;
 
 std::vector<PreparedShader> g_prepared;
@@ -433,20 +437,23 @@ void LensFx_BeginDevice(ID3D11Device* device) {
 }
 
 void LensFx_EndDevice() {
+	LensSunLocator_EndDevice();
 	g = Gpu{};
 	g_devicePending = false;
 }
 
 bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target, ID3D11DepthStencilView* depth,
 	const float* worldToClip, float depthMin, float depthMax, const LensSmoke& smoke, const LensSun& sun,
-	bool keyPass, bool holdFocus) {
+	bool keyPass, bool holdFocus, LensPreview preview) {
 	const LensRenderState state = LensFx_ReadRenderState(g.irisUploaded,g.dirtUploaded);
-    const Values& L = state.values;
+    Values L = state.values;
     const MaskImage& irisPending = state.iris;
     const MaskImage& dirtPending = state.dirt;
     const bool irisChanged = state.irisChanged, dirtChanged = state.dirtChanged;
-	bool dofOn = L[DofOn] > 0.5f;
-	const bool flareWanted = L[FlareOn] > 0.5f;
+	if (preview != LensPreview::Dof) L[DofDebug] = 0;
+	if (preview != LensPreview::Flare) L[FlareDebug] = 0;
+	bool dofOn = L[DofOn] > 0.5f && preview != LensPreview::Flare;
+	const bool flareWanted = L[FlareOn] > 0.5f && preview != LensPreview::Dof;
 	// A key (green screen) frame keeps its chroma clean: the flare is additive light over the
 	// whole picture, so it would tint the background and the subject's edges (seen as a green
 	// halo around a scoped rifle, 2026-10-20). It comes back on the next non-key frame.
@@ -522,8 +529,13 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 	const UINT hw = g.halfBright.w, hh = g.halfBright.h, qw = g.quarterBright.w, qh = g.quarterBright.h;
 	const UINT ew = g.eighthBright.w, eh = g.eighthBright.h;
 
+	// The lens: the view actually drawn (CS2's 4:3 fov already widened to this frame) gives the focal
+	// length with dof.followFov on (MakeGpuConstants).
+	const float hFov = HorizontalFovDegrees(worldToClip);
+	const float focalMm = LensFocalLength(L, hFov);
+	LensFx_NoteLiveLens(hFov, focalMm);
     Constants k=MakeGpuConstants(L,td.Width,td.Height,dd.Width,dd.Height,inv.data(),dt,g.focusValid,
-        g.irisLoaded,g.dirtLoaded,dofOn,flareOn,autoFocus);
+        g.irisLoaded,g.dirtLoaded,dofOn,flareOn,autoFocus,hFov);
     k.depthInfo = { depthMin, depthMax, 0, 0 };
     const UINT gw=g.tile[0].w,gh=g.tile[0].h;
     const float maxPx=k.dofC.x;
@@ -535,11 +547,14 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 	for (int i = 0; i < smokeCount; ++i)
 		k.smokeSpheres[i] = { smoke.spheres[i * 4], smoke.spheres[i * 4 + 1], smoke.spheres[i * 4 + 2], smoke.spheres[i * 4 + 3] };
 	ID3D11ShaderResourceView* smokeSrv = smokeCount > 0 ? smoke.absorbance : nullptr;
-	// The sun, from the sky (LensFxMath.h): on screen, above the horizon, and depth to test it against.
+	// The sun (LensFxMath.h, "where the sun is drawn"): the disc CS2 drew this frame when the locator saw
+	// one, else the direction projected on screen (above the horizon). Depth tests it either way.
 	float sunU = 0, sunV = 0;
-	const bool sunOn = flareOn && haveDepth && sun.have && L[FlareSun] > 0.0f && sun.dir[2] > -0.05f
-		&& SunScreenUv(worldToClip, sun.dir, sunU, sunV);
-	k.sunInfo = { sunU, sunV, sunOn ? L[FlareSun] : 0.0f, 0 };
+	const bool sunDirection = sun.have && sun.dir[2] > -0.05f && SunScreenUv(worldToClip, sun.dir, sunU, sunV);
+	ID3D11ShaderResourceView* sunLocated = sun.located ? LensSunLocator_Result() : nullptr;
+	const bool sunOn = flareOn && haveDepth && L[FlareSun] > 0.0f && (sunDirection || sunLocated);
+	const bool sunOnly = L[FlareSunOnly] > 0.5f;
+	k.sunInfo = { sunU, sunV, sunOn ? L[FlareSun] : 0.0f, SunInfoBits(sunDirection, sunLocated != nullptr, sunOnly) };
 
 	ID3D11DeviceContext* c = g.ctx.Get();
 	c->ClearState();
@@ -623,8 +638,10 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 		// The flare reads the SHARP frame, blurred or not: a lifted bokeh disc is a huge white shape, and a flare cast
 		// from it would be a wash. Light sources flare where they are, in focus or not.
 		ID3D11ShaderResourceView* flareSrc = g.srcRes.srv.Get();
-		if (sunOn)
-			pass(g.sunPS[dms].Get(), g.sunVis.rtv.Get(), 1, 1, { { 1, g.depthCopy.srv.Get() }, { 20, smokeSrv } });
+		if (sunOn) {
+			if (sunLocated) { c->OMSetRenderTargets(0, nullptr, nullptr); LensSunLocator_Resolve(c); }
+			pass(g.sunPS[dms].Get(), g.sunVis.rtv.Get(), 1, 1, { { 1, g.depthCopy.srv.Get() }, { 20, smokeSrv }, { 23, sunLocated } });
+		}
 		pass(g.brightPS.Get(), g.halfBright.rtv.Get(), hw, hh, { { 8, flareSrc } });
 		setPassSource(hw, hh);
 		pass(g.down13PS.Get(), g.quarterBright.rtv.Get(), qw, qh, { { 9, g.halfBright.srv.Get() } });
@@ -633,7 +650,7 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 		// The source map: the bright pass kept only where the source is small (a bright ring around it drops
 		// it) and faded at the frame edge. Everything after this reads the source map, never the bright pass.
 		pass(g.sourcePS.Get(), g.sourceQ.rtv.Get(), qw, qh,
-			{ { 8, flareSrc }, { 9, g.quarterBright.srv.Get() }, { 14, g.eighthBright.srv.Get() }, { 22, g.sunVis.srv.Get() } });
+			{ { 8, flareSrc }, { 9, g.quarterBright.srv.Get() }, { 14, g.eighthBright.srv.Get() }, { 22, g.sunVis.srv.Get() }, { 23, sunLocated } });
 		pass(g.down13PS.Get(), g.sourceE.rtv.Get(), ew, eh, { { 9, g.sourceQ.srv.Get() } });
 		// Each aperture tap reads its full footprint, preventing sparse ghost dots.
 		c->OMSetRenderTargets(0, nullptr, nullptr);
@@ -653,6 +670,8 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 		  { 13, msaa ? g.msaaCopy.srv.Get() : nullptr }, { 15, g.dirtTex.srv.Get() },
 		  { 14, flareOn ? g.eighthBright.srv.Get() : nullptr }, { 22, sunOn ? g.sunVis.srv.Get() : nullptr } });
 	c->ClearState();
+	// The disc found for this render is used up: the next render finds its own.
+	if (sun.located) LensSunLocator_Clear(c);
 
 	ComPtr<ID3D11CommandList> list;
 	if (FAILED(c->FinishCommandList(FALSE, &list))) {
@@ -667,12 +686,13 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 		if (autoFocus && g.focusStaging) {
 			D3D11_MAPPED_SUBRESOURCE map{};
 			if (g.probeCounter > 0 && SUCCEEDED(immediate->Map(g.focusStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map))) {
-				MvmDebugLog_Linef("lens.focus", "autofocus distance=%.2f units", *(const float*)map.pData);
+				g.probedFocus = *(const float*)map.pData;
+				MvmDebugLog_Linef("lens.focus", "autofocus distance=%.2f units", g.probedFocus);
 				immediate->Unmap(g.focusStaging.Get(), 0);
 			}
 			immediate->CopyResource(g.focusStaging.Get(), g.focus[g.focusCur].tex.Get());
 		}
-		if ((g.probeCounter++ % 120) == 0)
+		if ((g.probeCounter++ % 120) == 0) {
 			MvmDebugLog_Linef("lens.frame",
 				"dof=%d flare=%d target=%ux%u samples=%u fmt=%d depth=%ux%u depthSamples=%u depthFmt=%d mode=%d shape=%d "
 				"depthCopy=%ux%u focus=%.1f fstop=%.2f band=%.0f maxBlurPx=%.1f taps=%d auto=%d iris=%d ghosts=%d streak=%.2f star=%.2f threshold=%.2f "
@@ -682,8 +702,38 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 				TapCount(L), (int)autoFocus, (int)g.irisLoaded, (int)L[FlareGhosts], L[FlareStreak], L[FlareStar], L[FlareThreshold],
 				smoke.absorbance ? smoke.width : 0u, smoke.absorbance ? smoke.height : 0u, smoke.count, (int)smoke.haveCamera, smokeCount,
 				(int)sun.have, sun.dir[0], sun.dir[1], sun.dir[2], (int)sunOn, sunU, sunV);
+			// The lens the shader was handed this frame and the blur it gives (CircleOfConfusion, the C++
+			// mirror of CoC) at the focus distance in use and at multiples of it, so a log shows how the
+			// background grows with distance and what dof.foreground leaves of the foreground.
+			if (dofOn && (int)L[DofMode] == 0) {
+				const float s = (autoFocus && g.probedFocus > 0) ? g.probedFocus : L[DofFocus];
+				auto coc = [&](float d) { return CircleOfConfusion(L, d, s, W, H, hFov); };
+				MvmDebugLog_Linef("lens.coc",
+					"hfov=%.2f deg follow=%d focal=%.1f mm (setting %.1f) fstop=%.2f foreground=%.0f%% focus=%.1f units%s "
+					"px: 0.5x=%.2f 0.75x=%.2f 1x=%.2f 2x=%.2f 4x=%.2f 10x=%.2f sky=%.2f (max %.1f)",
+					hFov, (int)(L[DofFollowFov] > 0.5f), focalMm, L[DofFocalLength], L[DofFstop], L[DofForeground], s,
+					autoFocus ? " (auto)" : "", coc(0.5f * s), coc(0.75f * s), coc(s), coc(2.0f * s), coc(4.0f * s), coc(10.0f * s),
+					coc(kFarSky), maxPx);
+			}
+		}
 	}
 	LensFx_SetRenderStatus("Rendering");
+	return true;
+}
+
+// CS2's answers to the shared lens state (LensFxState.h).
+// Scene Keys' `lens.<key>` values (Movie/SceneKeyframeCatalog.cpp) over the authored ones.
+void LensHost_ApplyKeys(Values& v) {
+	const auto state = WorldTransient::Read();
+	if (state->fields.empty()) return;
+	for (int p = 0; p < ParamCount; ++p) {
+		const auto f = state->fields.find(std::string("lens.") + Specs()[p].key);
+		if (f != state->fields.end() && !f->second.empty()) v[p] = ClampParam(p, f->second[0]);
+	}
+}
+
+bool LensHost_ClearRain() {
+	LensRain_Clear();
 	return true;
 }
 

@@ -256,8 +256,11 @@ void RenderLens(const float* worldToClip,const float* sunDirection,bool holdFocu
     const bool advance=autoFocus && !(holdFocus && g.focusValid);
     const float dt=g.haveLast ? std::clamp(std::chrono::duration<float>(now-g.last).count(),0.f,.25f) : 0.f;
     if(!holdFocus || advance) { g.last=now;g.haveLast=true; }
+    // The view actually drawn gives the focal length with dof.followFov on.
+    const float hFov=worldToClip ? HorizontalFovDegrees(worldToClip) : 0.f;
+    LensFx_NoteLiveLens(hFov,LensFocalLength(L,hFov));
     auto k=MakeGpuConstants(L,g.w,g.h,g.w,g.h,inverse.data(),dt,g.focusValid,
-        bool(g.iris.texture),bool(g.dirt.texture),dof,flare,autoFocus);
+        bool(g.iris.texture),bool(g.dirt.texture),dof,flare,autoFocus,hFov);
     if(g.smokeDraws && g.smokeFrame.count) {
         k.smokeInfo={(float)g.smokeFrame.count,2,(float)g.w,(float)g.h};
         k.cameraPos={g.smokeFrame.camera[0],g.smokeFrame.camera[1],g.smokeFrame.camera[2],0};
@@ -268,7 +271,7 @@ void RenderLens(const float* worldToClip,const float* sunDirection,bool holdFocu
     float sunU=0,sunV=0;
     const bool sunOn=flare && depthValid && sunDirection && sunDirection[2]>-.05f && L[FlareSun]>0
         && SunScreenUv(worldToClip,sunDirection,sunU,sunV);
-    k.sunInfo={sunU,sunV,sunOn ? L[FlareSun] : 0.f,0};
+    k.sunInfo={sunU,sunV,sunOn ? L[FlareSun] : 0.f,SunInfoBits(sunOn,false,L[FlareSunOnly]>.5f)};
     g_frameResult=S_OK;
     TargetsGuard guard(g.device);
     if(FAILED(g.device->StretchRect(guard.rt[0].Get(),nullptr,g.source.surface.Get(),nullptr,D3DTEXF_NONE))) {

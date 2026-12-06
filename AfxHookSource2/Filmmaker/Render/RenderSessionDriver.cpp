@@ -12,6 +12,7 @@
 #include "RenderManifest.h"
 #include "RenderResolution.h"
 #include "RenderEncoderDetect.h"
+#include "RenderWriterFailureMath.h"
 #include "RenderHdrCapture.h"
 #include "RenderWorldOnly.h"
 #include "RenderWorldPlayersNoGun.h"
@@ -19,6 +20,7 @@
 #include "RenderPassPlan.h"
 #include "RenderDoneSound.h"
 #include "RenderTakeHistory.h"
+#include "CameraExportMath.h"
 #include "../Movie/CameraPath.h"
 #include "../Movie/CameraBridge.h"
 #include "../Movie/DemoTimescale.h"
@@ -40,6 +42,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include "../EasterEggs/EasterEggs.h"
+#include "../WorldWarp/WorldWarp.h"
 
 #include <string>
 #include <vector>
@@ -95,6 +98,7 @@ struct PrevRecorder {
 	bool valid = false;
 } s_prevRec;
 
+ULONGLONG s_ffmpegWaitStartMs = 0; // when PreparingOutput began waiting for the FFmpeg check
 int s_returnTick = -1;          // demo position to put back
 bool s_returnPaused = true;
 int s_seekTick = 0;             // pre-roll seek target
@@ -153,12 +157,51 @@ int CurTick() {
 	return tick;
 }
 
+// The camera of every captured output frame, for camera_aftereffects.jsx.
+std::vector<CameraExport::Frame> s_cameraFrames;
+
 void AppendFrameMetadata(int frameIndex, int tick) {
 	double origin[3] = {0}, angles[3] = {0}, fov = 90.0;
 	CameraBridge_GetCurrentCamera(origin, angles, fov);
 	double demoTime = 0.0;
 	g_MirvTime.GetCurrentDemoTime(demoTime);
 	RenderFrameMap_Append(frameIndex, tick, demoTime, origin, angles, fov);
+	CameraExport::Frame f;
+	for (int i = 0; i < 3; ++i) { f.origin[i] = origin[i]; f.angles[i] = angles[i]; }
+	f.fov = fov;
+	s_cameraFrames.push_back(f);
+}
+
+// Writes <take>\camera_aftereffects.jsx: the take's camera as an After Effects comp. A failure is a
+// note in the manifest, not a failed take (the frames are fine).
+void WriteAfterEffectsCamera() {
+	if (!s_job.passes.cameraData || s_job.takeDir.empty() || s_cameraFrames.empty())
+		return;
+	CameraExport::Take take;
+	take.frames = s_cameraFrames;
+	unsigned w = 0, h = 0;
+	RenderResolution_SwapChainSize(w, h);
+	if (w && h) { take.width = (int)w; take.height = (int)h; }
+	take.fps = s_job.out.fps > 0 ? (double)s_job.out.fps : 30.0;
+	take.options.scale = s_job.passes.aeScale;
+	take.options.recentre = s_job.passes.aeOrigin;
+	std::wstring dir = s_job.takeDir;
+	while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+	const size_t slash = dir.find_last_of(L"\\/");
+	const std::wstring leaf = slash == std::wstring::npos ? dir : dir.substr(slash + 1);
+	if (!leaf.empty()) take.name = WideToUtf8(leaf);
+	const std::string script = CameraExport::AfterEffectsScript(take);
+	const std::wstring path = dir + L"\\camera_aftereffects.jsx";
+	FILE* file = nullptr;
+	bool ok = false;
+	if (0 == _wfopen_s(&file, path.c_str(), L"wb") && file) {
+		ok = fwrite(script.data(), 1, script.size(), file) == script.size();
+		fclose(file);
+	}
+	if (!ok) s_manifestNotes += "camera_aftereffects.jsx could not be written; ";
+	Probe("after effects camera: %d frame(s), %ux%u, %d fps, scale %.3f origin %d, %s",
+		(int)take.frames.size(), w, h, s_job.out.fps, take.options.scale, take.options.recentre ? 1 : 0,
+		ok ? "written" : "write failed");
 }
 
 std::string ReadFloatCvar(const char* name, const char* fallback) {
@@ -350,6 +393,12 @@ void FinishJob(S terminal, const char* status, const std::string& note) {
 	RenderTakeHistory_Refresh();
 }
 
+// The first writer failure of this recording, with what FFmpeg last said (RenderWriterFailureMath.h).
+std::string WriterFailureText() {
+	const auto failure = AfxStreams_GetWriterFailure();
+	return RenderWriterFailureText(AfxStreams_GetWriterFailureCount(), failure.reason, failure.ffmpegTail);
+}
+
 void FailJob(const std::string& reason) {
 	s_progress.lastError = reason;
 	advancedfx::Warning("mirv_filmmaker render: FAILED: %s\n", reason.c_str());
@@ -382,6 +431,14 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	// second check keeps the invariant even if a future caller bypasses the console grammar.
 	if (!Render_IsModalOpen()) {
 		outError = "the Render workspace is not open";
+		return false;
+	}
+
+	// Little Planet builds each picture from six views of one demo moment, rendered on six frames
+	// while the demo is held. A render job owns playback and records every frame, so it cannot hold
+	// the demo for the five extra views: the planet would stop updating for the whole take.
+	if (WorldWarp_WantsCubemap()) {
+		outError = "Little Planet cannot be rendered yet: it needs six views of each moment; turn World Effects off to render";
 		return false;
 	}
 
@@ -475,7 +532,7 @@ bool RenderSessionDriver_Start(std::string& outError) {
 
 	// Snapshot the return position before anything moves.
 	s_returnTick = CurTick();
-	s_returnPaused = DemoPaused();
+	s_returnPaused = CosmeticsRef().UserPauseState(DemoPaused());
 	s_demoPathUtf8 = WideToUtf8(ResolvePlayingDemoPath());
 	s_job = job;
 	s_plan = BuildPassPlan(job.passes.passes);
@@ -503,6 +560,9 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	SetPhase("starting");
 
 	RenderEncoderDetect_EnsureProbe();
+	if (RenderFormatUsesFfmpeg(job.out.format))
+		RenderEncoderDetect_RetryIfFfmpegFailed();
+	s_ffmpegWaitStartMs = 0;
 
 	if (!Transition(S::Validating)) {
 		outError = "session refused to leave Idle";
@@ -546,7 +606,7 @@ bool RenderSessionDriver_WantsChromeHidden() {
 	//
 	// HUD Game/Full capture at BeforePresent, which is AFTER our chrome draws, so there the
 	// chrome genuinely must be hidden for the capture window.
-	if (s_job.passes.hud == RenderHudMode::None)
+	if (!HudPlate(s_job.passes))
 		return false;
 	const S s = RenderSessionRef().State();
 	return s == S::WarmingUp || s == S::Capturing || s == S::FlushingGpu;
@@ -569,6 +629,15 @@ void RenderSessionDriver_RunFrame() {
 			demo && demo->IsPlayingDemo() ? 1 : 0, demo && demo->IsDemoPaused() ? 1 : 0,
 			s_progress.curTick);
 		FailJob("demo playback ended while the job was running");
+		return;
+	}
+
+	// A stream that cannot write ends the job at once, with its cause. Waiting for the take to
+	// end rendered every frame first and then refused it (the manifest check below stays).
+	if ((state == S::Capturing || state == S::FlushingGpu) && AfxStreams_GetWriterFailureCount() > 0) {
+		Probe("writer failure count=%d reason='%s'", AfxStreams_GetWriterFailureCount(),
+			AfxStreams_GetWriterFailure().reason.c_str());
+		FailJob(WriterFailureText());
 		return;
 	}
 
@@ -596,9 +665,9 @@ void RenderSessionDriver_RunFrame() {
 			// frame" event when the beauty stream itself rides BeforeUi -- which is the HUD
 			// None configuration. Refuse anything else rather than guess frame alignment.
 			if (s_job.out.format == RenderOutputFormat::Exr) {
-				if (s_job.passes.hud != RenderHudMode::None) {
-					FailJob("EXR output requires HUD mode None (the pre-tonemap HDR capture is "
-						"aligned to the clean-plate BeforeUi boundary)");
+				if (HudPlate(s_job.passes)) {
+					FailJob("EXR output requires HUD mode None and the kill feed off (the pre-tonemap HDR "
+						"capture is aligned to the clean-plate BeforeUi boundary)");
 					return;
 				}
 				const std::wstring hdrDir = s_job.takeDir + L"\\hdr";
@@ -609,6 +678,29 @@ void RenderSessionDriver_RunFrame() {
 				RenderHdrCapture_BeginSequence(hdrDir.c_str());
 			}
 			return;
+		}
+
+		// Every format but TGA, BMP and EXR encodes through FFmpeg. Wait for the probe (it also
+		// says whether NVENC works, which the presets below read), then refuse a missing or broken
+		// FFmpeg now, with its path: before this check a job rendered the whole take and only then
+		// refused it, with a count of failures and no cause (viewer report, 2026-11-18).
+		if (RenderFormatUsesFfmpeg(s_job.out.format)) {
+			if (RenderEncoderDetect_Probing()) {
+				SetPhase("checking FFmpeg");
+				if (!s_ffmpegWaitStartMs) s_ffmpegWaitStartMs = GetTickCount64();
+				if (GetTickCount64() - s_ffmpegWaitStartMs > 30000) {
+					FailJob("the FFmpeg check did not finish within 30 seconds");
+					return;
+				}
+				return;
+			}
+			const std::string ffmpegProblem = RenderEncoderDetect_FfmpegProblem();
+			Probe("ffmpeg check problem='%s' waitedMs=%llu", ffmpegProblem.c_str(),
+				s_ffmpegWaitStartMs ? (unsigned long long)(GetTickCount64() - s_ffmpegWaitStartMs) : 0ull);
+			if (!ffmpegProblem.empty()) {
+				FailJob(ffmpegProblem);
+				return;
+			}
 		}
 
 		// One recorder preset per pass: the preset carries the pass's file name (beauty\world.mp4).
@@ -677,7 +769,7 @@ void RenderSessionDriver_RunFrame() {
 			// The game HUD can only appear in the plate the user sees: Beauty + Everything taken
 			// before present. Every other pass is a clean BeforeUi capture of its own render.
 			const bool hudPlate = pass.type == PassType::Beauty && pass.elements == VisibleElements::Everything
-				&& s_job.passes.hud != RenderHudMode::None;
+				&& HudPlate(s_job.passes);
 			const bool added = hudPlate
 				? AfxStreams_AddNormalStream(streamName.c_str(), false, streamPreset.c_str())
 				: AfxStreams_AddPassStream(streamName.c_str(), (int)pass.type, (int)pass.elements,
@@ -988,6 +1080,8 @@ void RenderSessionDriver_RunFrame() {
 			return;
 		}
 		RenderFrameMap_Open(s_job.takeDir);
+		s_cameraFrames.clear();
+		s_cameraFrames.reserve((size_t)(s_job.framesTotal > 0 ? s_job.framesTotal : 0));
 		// Release playback HERE, not after frame 0 is counted.
 		//
 		// MEASURED 2026-08-10: resuming once frame 0 had been counted put the resume a frame too
@@ -1113,13 +1207,8 @@ void RenderSessionDriver_RunFrame() {
 
 	case S::PostProcessing: {
 		SetPhase("writing manifest");
-		const int writerFailures = AfxStreams_GetWriterFailureCount();
-		if (writerFailures > 0) {
-			char reason[160];
-			snprintf(reason, sizeof(reason),
-				"capture writer reported %d output failure(s); refusing a completed manifest",
-				writerFailures);
-			FailJob(reason);
+		if (AfxStreams_GetWriterFailureCount() > 0) {
+			FailJob(WriterFailureText() + "; refusing a completed manifest");
 			return;
 		}
 		// The tick-authoritative end can legitimately finish one frame short (the last output
@@ -1148,6 +1237,9 @@ void RenderSessionDriver_RunFrame() {
 			snprintf(note, sizeof(note), "hdr/ holds %u pre-tonemap linear EXR frame(s); ", hdrWritten);
 			s_manifestNotes += note;
 		}
+		WriteAfterEffectsCamera();
+		s_cameraFrames.clear();
+		s_cameraFrames.shrink_to_fit();
 		RenderManifest_WriteFinal(s_job, s_demoPathUtf8, "completed", s_frameIndex, s_manifestNotes);
 		s_stateFrames = 0;
 		Transition(S::RestoringState);

@@ -18,7 +18,7 @@ static_assert(sizeof(GpuConstants) % 16 == 0, "D3D constant buffers are 16-byte 
 // Common parameter packing for D3D11 and D3D9; host-specific depth, smoke and sun follow.
 inline GpuConstants MakeGpuConstants(const Values& L, unsigned width, unsigned height,
     unsigned depthWidth, unsigned depthHeight, const float* inverse, float dt, bool focusValid,
-    bool irisLoaded, bool dirtLoaded, bool dofOn, bool flareOn, bool autoFocus) {
+    bool irisLoaded, bool dirtLoaded, bool dofOn, bool flareOn, bool autoFocus, float hFovDeg) {
     const float W=(float)width,H=(float)height,rad=(float)(kPi/180.0);
 	GpuConstants k{};
 	for (int i = 0; i < 16; ++i) k.inverseViewProjection[i] = inverse[i];
@@ -41,7 +41,9 @@ inline GpuConstants MakeGpuConstants(const Values& L, unsigned width, unsigned h
 	const unsigned gw = (width + 15) / 16, gh = (height + 15) / 16;
 	k.tileInfo = { (float)gw, (float)gh, std::ceil(maxPx / 16.0f) + 1.0f, 0 };
 	k.modes = { dofOn ? 1.f : 0.f, flareOn ? 1.f : 0.f, W / H, 0 };
-	k.dofBand = { L[DofRange], 0, 0, 0 };
+	// hFovDeg is the view actually drawn: with dof.followFov on it sets the focal length
+	// (LensFocalLength); the foreground scale goes to the shader as a fraction.
+	k.dofBand = { L[DofRange], LensFocalLength(L, hFovDeg), L[DofForeground] * 0.01f, 0 };
     return k;
 }
 } // namespace Filmmaker::Lens

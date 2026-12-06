@@ -10,6 +10,7 @@
 
 #include "SourceDemoRewind.h"
 #include "SourceEngine.h"
+#include "SourceTimelinePlayhead.h" // ScrubHost_EndPlayheadScrub
 
 #include "MirvTime.h"
 #include "RenderView.h"
@@ -114,6 +115,8 @@ void ScrubHost_Seek(int tick) {
 }
 
 double ScrubHost_FrameSeconds() { return (double)g_MirvTime.GetAbsoluteFrameTime(); }
+
+void ScrubHost_EndPlayheadScrub() { SourceFilmmaker::TimelinePlayhead_EndScrub(); } // no-op unless dragging
 
 std::string ScrubHost_ClockText() {
 	const SourceFilmmaker::DemoState demo = SourceFilmmaker::Demo_State();

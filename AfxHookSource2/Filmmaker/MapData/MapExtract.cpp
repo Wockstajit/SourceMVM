@@ -34,7 +34,7 @@ void WriteAtomic(const fs::path &path, const void *data, size_t size) {
         out.write(static_cast<const char *>(data), std::streamsize(size));
         if (!out) throw MapDataError("cannot write " + tmp.u8string());
     }
-    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) // a rebuildable cache: no disk sync on the extraction thread
         throw MapDataError("cannot publish " + path.u8string());
 }
 
@@ -53,7 +53,7 @@ std::string Bounds(const std::array<float, 3> &low, const std::array<float, 3> &
 
 std::string VisualJson(const CasterStats &s) {
     std::ostringstream o;
-    o << "{\"batches\":" << s.batches << ",\"cutoutBatches\":" << s.cutoutBatches << ",\"stainedGlassBatches\":" << s.stainedGlassBatches
+    o << "{\"batches\":" << s.batches << ",\"cutoutBatches\":" << s.cutoutBatches << ",\"stainedGlassBatches\":" << s.stainedGlassBatches << ",\"waterTriangles\":" << s.waterTriangles
       << ",\"rigidVertices\":" << s.rigidVertices << ",\"rigidTriangles\":" << s.rigidTriangles << ",\"triangles\":" << s.triangles
       << ",\"bytes\":" << s.bytes << ",\"bounds\":" << Bounds(s.low, s.high) << "}";
     return o.str();

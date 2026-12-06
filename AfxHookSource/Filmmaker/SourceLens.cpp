@@ -158,3 +158,9 @@ void Lens_PrintHealth() {
         g_paint ? "hooked" : "not hooked",g_boundaries,g_renderBoundaries.load());
 }
 } // namespace SourceFilmmaker
+
+// CS:S's answers to the shared lens state (LensFxState.h): no Scene Keys and no lens rain yet.
+namespace Filmmaker {
+void LensHost_ApplyKeys(Lens::Values&) {}
+bool LensHost_ClearRain() { return false; }
+} // namespace Filmmaker
