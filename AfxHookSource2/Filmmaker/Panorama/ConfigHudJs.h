@@ -264,8 +264,14 @@ R"CFJS(
       // spectator targets natively. The bottom panel stops at the native demo bar's top edge
       // (when it is visible) so the bar keeps its own clicks.
       var cbBottom = nativeBarVisible ? Math.max(0, rh - nativeH) : rh;
+      var cfgPillText = (st && st.demo)
+        ? ((st.renderJobActive ? T('Rendering') : (st.paused ? T('Paused') : T('Playing')))
+          + (typeof st.tick === 'number' ? ('  ·  ' + T('Tick {0}', Math.round(st.tick))) : ''))
+        : '';
+      var cfgPillColor = (st && st.renderJobActive) ? '#ff5a5aff' : ((st && st.paused) ? '#9aa5b3ff' : '#7be08eff');
       shell.layout({ rw: rw, rh: rh, areaX0: 0, areaW: areaW, areaH: areaH,
-                     ox: ox, oy: oy, pw: pw, ph: ph, catcherBottom: cbBottom, cursorOn: cursorOn });
+                     ox: ox, oy: oy, pw: pw, ph: ph, catcherBottom: cbBottom, cursorOn: cursorOn,
+                     statusText: cfgPillText, statusColor: cfgPillColor });
       backdrop.visible = true; backdrop.style.position = '0px ' + Math.floor(rh - bottomH) + 'px 0px';
       backdrop.style.width = Math.floor(areaW) + 'px'; backdrop.style.height = Math.floor(bottomH - nativeH) + 'px';
       timelineBand.visible = true; timelineBand.style.position = '0px ' + Math.floor(bandY) + 'px 0px';
@@ -1456,6 +1462,14 @@ R"CFJS(
     };
     api.releaseDeny = function () {
       setLiveMouseCapture(false);
+    };
+    // Close ONLY the topmost open overlay/popup inside Config (Escape one-layer-at-a-time).
+    api.dismissTop = function () {
+      try { if (settingsPopup && settingsPopup.isOpen()) { settingsPopup.close('escape'); return 'settings'; } } catch (e) {}
+      try { if ($.ConfigHudDap && $.ConfigHudDap.isOpen()) { $.ConfigHudDap.close(); return 'dap'; } } catch (e) {}
+      try { if ($.ConfigHudAap && $.ConfigHudAap.isOpen && $.ConfigHudAap.isOpen()) { $.ConfigHudAap.close(); return 'aap'; } } catch (e) {}
+      try { cfgConfirmClose(); cfgDropdownClose(); } catch (e) {}
+      return '';
     };
     // A workspace switch HIDES the built panel instead of deleting it (ConfigHud::Park). Rebuilding
     // compiles and creates the whole panel in one frame (~250 ms measured), which was the hitch and

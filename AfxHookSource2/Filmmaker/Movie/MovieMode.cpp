@@ -753,8 +753,11 @@ bool MovieMode::OnKey(int vkey, bool down) {
 	// WM_CHAR to the modal JS (CameraEditor_CustomizePushChar), because CS2 does not give an in-game
 	// HUD Panorama TextEntry real keyboard focus -- so we drive the search boxes ourselves rather
 	// than hoping the keystroke reaches Panorama. Consumed with NO game action here.
-	if (CameraEditor_CustomizeModalOpen())
+	if (CameraEditor_CustomizeModalOpen()) {
+		if (vkey == kVK_ESC && down)
+			EnqueueCmd("mirv_filmmaker editor eval $.CamEditor&&$.CamEditor.dismissTop()");
 		return true;
+	}
 
 	// A running render owns the keyboard: any key reaching CS2 can draw into the capture (Shift+F2
 	// opened the native demo bar over a render, user report 2026-10-13; Tab, binds, ...). The job's
@@ -889,21 +892,29 @@ bool MovieMode::OnKey(int vkey, bool down) {
 			if (down) EnqueueCmd("mirv_filmmaker marker close");
 			return true;
 		}
-		// Esc leaves the movie-making UI (Config, Camera Editor, Render) for the plain game view and
-		// is consumed, so CS2's pause menu does not open on the same press; the next Esc reaches CS2
-		// and opens it as usual (user request 2026-10-13). Both edges are held so the release of a
-		// consumed press never reaches the game either. A running render keeps its workspace: the
-		// job's own Cancel is the way out, so a stray Esc cannot tear the UI down mid-capture.
+		// Esc closes ONE layer at a time, from topmost popup/modal inward, and is consumed so CS2's
+		// pause menu does not open on the same press; once no filmmaker UI is open, the next Esc
+		// reaches CS2 as usual. Both edges are held so the release never leaks to the game either.
+		// A running render keeps its workspace: its own Cancel button is the way out.
 		static bool uiEscapeHeld = false;
 		if (!down && uiEscapeHeld) {
 			uiEscapeHeld = false;
 			return true;
 		}
-		if (down && (Render_IsModalOpen() || CameraEditor_Enabled() || ConfigHud_Enabled())) {
+		const bool anyUi = CameraTimeline_MenuOpen()
+			|| CameraEditor_PopupOpen() || CameraEditor_CustomizeModalOpen()
+			|| ConfigHud_PopupOpen()
+			|| Render_IsModalOpen() || CameraEditor_Enabled() || ConfigHud_Enabled()
+			|| CameraTimeline_Visible();
+		if (down && anyUi) {
 			if (!uiEscapeHeld && !Render_IsJobActive()) {
-				if (Render_IsModalOpen()) EnqueueCmd("mirv_filmmaker render close");
-				if (CameraEditor_Enabled()) EnqueueCmd("mirv_filmmaker editor close");
-				if (ConfigHud_Enabled()) EnqueueCmd("mirv_filmmaker config close");
+				if (CameraTimeline_MenuOpen()) EnqueueCmd("mirv_filmmaker camtl eval $.CamTimeline&&$.CamTimeline.closeShakeMenu()");
+				else if (CameraEditor_PopupOpen() || CameraEditor_CustomizeModalOpen()) EnqueueCmd("mirv_filmmaker editor eval $.CamEditor&&$.CamEditor.dismissTop()");
+				else if (ConfigHud_PopupOpen()) EnqueueCmd("mirv_filmmaker config eval $.ConfigHud&&$.ConfigHud.dismissTop()");
+				else if (Render_IsModalOpen()) EnqueueCmd("mirv_filmmaker render close");
+				else if (CameraEditor_Enabled()) EnqueueCmd("mirv_filmmaker editor close");
+				else if (ConfigHud_Enabled()) EnqueueCmd("mirv_filmmaker config close");
+				else if (CameraTimeline_Visible()) EnqueueCmd("mirv_filmmaker camtl close");
 			}
 			uiEscapeHeld = true;
 			return true;

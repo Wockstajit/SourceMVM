@@ -1545,11 +1545,22 @@ R"EDJS(
         // editorTop IS the measured native bar height in Regular Timeline mode (mvmDockMeasure),
         // which is what the old local natH held before the measurement moved into the shell.
         var cbBottom = nativeBottom ? Math.max(0, rh - editorTop) : rh;
+        var stStateText = (st.render && st.render.jobActive) ? T('Rendering')
+          : st.pathLive ? T('Playing path')
+          : st.paused ? T('Paused') : T('Playing');
+        var stStateColor = (st.render && st.render.jobActive) ? '#ff5a5aff'
+          : st.pathLive ? S.accent
+          : st.paused ? '#9aa5b3ff' : '#7be08eff';
+        var stTrackName = (st.tracks && st.tracks.list && st.tracks.list[st.tracks.active])
+          ? st.tracks.list[st.tracks.active].name : '';
+        var stPillText = stStateText + '  ·  ' + T('Tick {0}', Math.round(num(st.tick)))
+          + ((st.tracks && st.tracks.list && st.tracks.list.length > 1 && stTrackName) ? ('  ·  ' + stTrackName) : '');
         shell.layout({ rw: rw, rh: rh, areaX0: areaX0, areaW: areaW, areaH: areaH,
                        ox: ox, oy: oy, pw: pw, ph: ph, cursorOn: cur, catcherBottom: cbBottom,
                        accent: workspaceAccent,
                        title: renderWorkspaceOpen ? T('RENDER / OUTPUT') : T('CAMERA / EDITOR'),
                        code: renderWorkspaceOpen ? 'SOURCE // FINAL FRAME' : 'SOURCE // MVM FILMMAKER',
+                       statusText: stPillText, statusColor: stStateColor,
                        // Render's accent is near-white and the preview sits flush against two
                        // opaque columns, so a full-strength frame reads as a seam there.
                        frameColor: renderWorkspaceOpen ? (S.render.substring(0, 7) + '66') : workspaceAccent });
@@ -1652,6 +1663,13 @@ R"EDJS(
         return title + '#' + index;
       }
       return 'unknown:' + title;
+    };
+    // Close ONLY the topmost open overlay/popup inside the editor (Escape one-layer-at-a-time).
+    api.dismissTop = function () {
+      if (confirmOverlay && confirmOverlay.visible) { hideEditorConfirm(); return 'confirm'; }
+      if (settingsOverlay && settingsOverlay.visible) { closeSettings('escape'); return 'settings'; }
+      if (typeof custOverlay !== 'undefined' && custOverlay && custOverlay.visible) { closeCustomize(); return 'customize'; }
+      return '';
     };
     // The marker card's Remove All asks with this same dialog (UI audit E4: one confirm style).
     api.confirmClear = function () { showClearConfirm(); confirmFromHud = true; return 'open'; };

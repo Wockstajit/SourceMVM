@@ -1890,11 +1890,16 @@ R"EDJS(
       renderPrevious(r.takes);
       jobRange.text = ticks > 0 ? (start + '  →  ' + (endExcl - 1)) : T('not set');
       jobRange.style.color = ticks > 0 ? S.value : RENDER_ERROR_TEXT;
-      jobLength.text = ticks > 0 ? (fmtDuration(renderTicksToSeconds(ticks)) + '   ·   ' + TN(ticks, '{0} tick', '{0} ticks')) : '—';
       // Recording FPS is both mux and sample rate. Dial is preview-only (forced to 1 on render).
+      // FRAMES is the count the job will write (r.framesExact, RenderRange::FrameCount -- it rounds
+      // up, so the old Math.round here could read one frame short), and LENGTH is the finished
+      // video's running time at that count, with the demo ticks it covers.
       var sampleFps = (out.captureFps > 0) ? out.captureFps : out.fps;
-      var frames = (ticks > 0 && sampleFps > 0) ? Math.round(renderTicksToSeconds(ticks) * sampleFps) : 0;
-      jobFrames.text = frames > 0 ? (frames + '   ·   ' + out.fps + ' fps') : '—';
+      var frames = (typeof r.framesExact === 'number' && r.framesExact > 0) ? r.framesExact
+        : ((ticks > 0 && sampleFps > 0) ? Math.ceil(renderTicksToSeconds(ticks) * sampleFps - 1e-6) : 0);
+      jobLength.text = (ticks > 0 && frames > 0 && out.fps > 0)
+        ? (fmtDuration(frames / out.fps) + '   ·   ' + TN(ticks, '{0} tick', '{0} ticks')) : '—';
+      jobFrames.text = frames > 0 ? (TN(frames, '{0} frame', '{0} frames') + '   ·   ' + out.fps + ' fps') : '—';
       jobCamera.text = (CAM_SOURCES[camSrc] || ['', '?'])[1];
       var HUD_LABELS = [T('No HUD'), T('In-game HUD'), T('Full HUD')];
       var rpNames = [];

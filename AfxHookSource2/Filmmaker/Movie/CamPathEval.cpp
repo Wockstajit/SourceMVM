@@ -35,9 +35,18 @@ namespace {
 	}
 }
 
+void CamPathEval::UsePrivatePath() {
+	if (!m_own) m_own = std::make_shared<CamPath>();
+}
+
+CamPath& CamPathEval::Path() const {
+	return m_own ? *m_own : g_CamPath;
+}
+
 void CamPathEval::Rebuild(const CamMarkers& mk, const PathSettings& st) {
-	g_CamPath.Enabled_set(false);
-	g_CamPath.Clear();
+	CamPath& path = Path();
+	path.Enabled_set(false);
+	path.Clear();
 
 	const int n = mk.Count();
 	const bool wantCubic = (st.interp == kInterpSmooth);
@@ -47,9 +56,9 @@ void CamPathEval::Rebuild(const CamMarkers& mk, const PathSettings& st) {
 	m_paceSlopes.clear();
 	const CamPath::DoubleInterp di = cubicOk ? CamPath::DI_CUBIC : CamPath::DI_LINEAR;
 	const CamPath::QuaternionInterp qi = cubicOk ? CamPath::QI_SCUBIC : CamPath::QI_SLINEAR;
-	g_CamPath.PositionInterpMethod_set(di);
-	g_CamPath.RotationInterpMethod_set(qi);
-	g_CamPath.FovInterpMethod_set(di);
+	path.PositionInterpMethod_set(di);
+	path.RotationInterpMethod_set(qi);
+	path.FovInterpMethod_set(di);
 
 	m_duration = 0.0;
 	m_keyT.assign(n, 0.0);
@@ -99,7 +108,7 @@ void CamPathEval::Rebuild(const CamMarkers& mk, const PathSettings& st) {
 		const CamMarker& m = mk.At(i);
 		CamPathValue v(m.x, m.y, m.z, m.pitch, m.yaw, m.roll, m.fov);
 		v.Selected = false; // Clear() only fully empties when nothing is Selected
-		g_CamPath.Add(s, v); // key by SHAPE so the curve never moves when speed changes
+		path.Add(s, v); // key by SHAPE so the curve never moves when speed changes
 	}
 	m_duration = t;
 	if (m_smoothPace) m_paceSlopes = CamPathPchipSlopes(m_keyT, m_shapeS);
@@ -139,7 +148,7 @@ bool CamPathEval::CurvePointAtShape(const CamMarkers& mk, double s, double outPo
 }
 
 bool CamPathEval::CanEval() const {
-	return g_CamPath.CanEval();
+	return Path().CanEval();
 }
 
 CamPathEval::Pose CamPathEval::EvalSegP(const CamMarkers& mk, int seg, double p) const {
@@ -165,8 +174,9 @@ CamPathEval::Pose CamPathEval::EvalSegP(const CamMarkers& mk, int seg, double p)
 		? CamPathPchipAt(m_keyT, m_shapeS, m_paceSlopes, seg, pe)
 		: m_shapeS[seg] + pe * (m_shapeS[seg + 1] - m_shapeS[seg]);
 
-	if (g_CamPath.CanEval() && g_CamPath.GetLowerBound() <= s && s <= g_CamPath.GetUpperBound()) {
-		CamPathValue v = g_CamPath.Eval(s);
+	CamPath& path = Path();
+	if (path.CanEval() && path.GetLowerBound() <= s && s <= path.GetUpperBound()) {
+		CamPathValue v = path.Eval(s);
 		QEulerAngles ang = v.R.ToQREulerAngles().ToQEulerAngles();
 		out.x = v.X; out.y = v.Y; out.z = v.Z;
 		out.pitch = ang.Pitch; out.yaw = ang.Yaw; out.roll = ang.Roll;

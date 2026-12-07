@@ -16,6 +16,7 @@
 #include "MovieHud.h"
 #include "../Config/FilmmakerSettingsStore.h"
 #include "../Movie/CameraPath.h"
+#include "../Movie/CameraTracks.h"
 #include "../Movie/SceneKeys.h"
 #include "../Movie/TimelineDock.h"
 #include "../Movie/CameraBridge.h"
@@ -363,6 +364,23 @@ std::string CameraEditorHud::BuildStateJson() {
 	o << ",\"keyTicks\":[";
 	for (int i = 0; i < n; ++i) { if (i) o << ','; o << mk[i].tick; }
 	o << "]";
+	// Per-key summary rows for the Path inspector's camera keys table (tick, FOV, roll, ease).
+	o << ",\"keys\":[";
+	for (int i = 0; i < n; ++i) {
+		if (i) o << ',';
+		o << "{\"t\":" << mk[i].tick
+		  << ",\"fov\":" << r2(mk[i].fov)
+		  << ",\"roll\":" << r2(mk[i].roll)
+		  << ",\"ease\":" << (int)mk[i].ease << "}";
+	}
+	o << "]";
+	{
+		const float ipt = g_MirvTime.interval_per_tick_get();
+		o << ",\"tickRate\":" << r2((ipt > 0.0f) ? 1.0 / (double)ipt : 64.0);
+	}
+	o << ",\"pauseAfterCapture\":" << (CameraPath_PauseAfterCapture() ? "true" : "false");
+	// The cameras (Cam A, Cam B, ...) and the cuts between them: the Path rail's CAMERAS card.
+	o << ",\"tracks\":" << CameraTracks_StateJson();
 	o << ",\"interp\":\"" << cp.InterpName() << "\"";
 	o << ",\"timing\":\"" << cp.TimingName() << "\"";
 	o << ",\"speedMode\":\"" << cp.SpeedModeName() << "\"";

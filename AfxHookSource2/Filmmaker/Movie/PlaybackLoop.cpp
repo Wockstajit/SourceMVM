@@ -138,9 +138,9 @@ void SeekToLoopStartIfOutside() {
 // is where you were looking.
 void SeedDefaultRegion() {
 	const CameraPath& path = CameraPathRef();
-	const int first = path.FirstPathTick();
-	const int last = path.LastPathTick();
-	if (path.Count() >= 2 && first >= 0 && last >= first + kMinLoopTicks) {
+	const int first = path.PlayFirstTick(); // the cut edit's span when camera tracks are cut together
+	const int last = path.PlayLastTick();
+	if (path.CanPlayPath() && first >= 0 && last >= first + kMinLoopTicks) {
 		s_inTick = first;
 		s_outTick = last;
 		return;

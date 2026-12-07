@@ -166,8 +166,22 @@ public:
 	bool SelectedIsLast() const { return m_data.SelectedIsLast(); }
 	int PlaySegment() const { return m_play.Segment(); } // current segment while playing (0-based)
 	bool HasPathRange() const { return m_data.Count() >= 2; }
-	int FirstPathTick() const;
+	int FirstPathTick() const;   // the edited camera's keys (editing, the graph, the scrub cache)
 	int LastPathTick() const;
+	// What PLAYS: the cut program's span while it is active (CameraTracks.h), else the edited
+	// camera's keys. Playback, AUTO, loop restarts and Camera Path renders use these.
+	int PlayFirstTick() const;
+	int PlayLastTick() const;
+	// Play has something to fly: a playable cut program, or 2+ keys on the edited camera.
+	bool CanPlayPath() const;
+	// The pose playback and renders show at a tick: the cut program's camera while it is active
+	// (CameraTracks_ProgramPose), else the edited camera (EvalPoseAtTick).
+	bool PathPoseAtTick(double tick, double out[7]) const;
+
+	// CAMERA TRACKS (CameraTracks.h) swap the edited camera in and out as a whole path.
+	// LoadPathPayload: a campath JSON payload (empty = no keys, default settings) becomes the path.
+	bool LoadPathPayload(const std::string& payload);
+	void StopForTrackSwitch(); // stop playback and scrub before the keys change under them
 	int ClampToPathTick(int tick) const;
 	const char* Notice() const;                     // transient on-screen message ("" if none)
 	void ShowNotice(const char* msg) { Notify(msg); } // raise one from outside the path (main thread)
@@ -208,6 +222,8 @@ private:
 	void HoldEditorAtMarker(int index);
 	void FinishPlaybackAtLastKey();
 	void HandBackAtLastKey();
+	bool ProgramLive() const;  // Live timing and a playable cut edit (CameraTracks_ProgramActive)
+	void PrepareProgram();     // before a play: edit the cut edit's first camera when this one has no path
 	// AUTO (the camera path layer's button): follow the path while the timeline plays through it.
 	void RunAutoPath();
 	void EndAutoPath(const char* why);
@@ -304,6 +320,12 @@ CameraPath& CameraPathRef();
 // the view follows the path inside its keys (CameraPath::RunAutoPath). Main thread.
 bool CameraPath_AutoPath();
 void CameraPath_SetAutoPath(bool on);
+
+// PAUSE AFTER CAPTURE (editor.timeline.pauseaftercapture, saved, off by default): placing or
+// re-posing a camera key while the demo plays pauses it, so the next key can be lined up on a frozen
+// frame. Main thread.
+bool CameraPath_PauseAfterCapture();
+void CameraPath_SetPauseAfterCapture(bool on);
 
 // The ticks of the camera markers saved with `demoPath` (its project.mvm campath section), read
 // without loading them -- for work that starts before the demo plays, such as the keyframed copy's

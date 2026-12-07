@@ -32,6 +32,8 @@ struct Frame {
 	double origin[3] = { 0, 0, 0 };
 	double angles[3] = { 0, 0, 0 }; // pitch, yaw, roll in degrees, as CS2 reports them
 	double fov = 90.0;              // CS2's 4:3 horizontal FOV in degrees
+	int tick = 0;                   // demo tick and time the frame was captured at (camera.json)
+	double time = 0.0;
 };
 
 struct Options {
@@ -225,6 +227,77 @@ comp.openInViewer();
 app.endUndoGroup();
 })();
 )JS";
+	return s;
+}
+
+// CAMERA.JSON: the take's camera as matrices, for Blender, Nuke, USD or any tool that is not After
+// Effects. One entry per written frame, in frame order, built from the same pose and FOV each frame
+// was rendered with.
+//
+// `view` maps Source world points (units, x forward, y left, z up) into camera space in the OpenGL
+// convention: +x right, +y up, the camera looking down -z. `projection` is an OpenGL perspective
+// matrix (clip z -1 at `near`, +1 at `far`) using the picture's real horizontal FOV and aspect, with
+// the depth pass's near and far, so it lines up with the depth frames. Both are row-major 4x4:
+// clip = projection * view * [x, y, z, 1].
+struct Mat4 { double m[4][4]; };
+
+inline Mat4 ViewMatrix(const Frame& f) {
+	const Mat3 R = SourceRotation(f.angles[0], f.angles[1], f.angles[2]); // columns forward, left, up
+	const double right[3] = { -R.m[0][1], -R.m[1][1], -R.m[2][1] };
+	const double up[3] = { R.m[0][2], R.m[1][2], R.m[2][2] };
+	const double back[3] = { -R.m[0][0], -R.m[1][0], -R.m[2][0] };
+	const double* rows[3] = { right, up, back };
+	Mat4 v{};
+	for (int r = 0; r < 3; ++r) {
+		for (int c = 0; c < 3; ++c) v.m[r][c] = rows[r][c];
+		v.m[r][3] = -(rows[r][0] * f.origin[0] + rows[r][1] * f.origin[1] + rows[r][2] * f.origin[2]);
+	}
+	v.m[3][3] = 1.0;
+	return v;
+}
+
+inline Mat4 ProjectionMatrix(const Frame& f, int width, int height, double nearZ, double farZ) {
+	Mat4 p{};
+	const double aspect = (width > 0 && height > 0) ? (double)width / height : 16.0 / 9.0;
+	const double fx = 1.0 / std::tan(Rad(HorizontalFovDeg(f.fov, width, height)) * 0.5);
+	if (!(nearZ > 0.0)) nearZ = 1.0;
+	if (!(farZ > nearZ)) farZ = nearZ * 1000.0;
+	p.m[0][0] = fx;
+	p.m[1][1] = fx * aspect;
+	p.m[2][2] = (farZ + nearZ) / (nearZ - farZ);
+	p.m[2][3] = 2.0 * farZ * nearZ / (nearZ - farZ);
+	p.m[3][2] = -1.0;
+	return p;
+}
+
+inline std::string JsonMatrix(const Mat4& a) {
+	std::string s = "[";
+	for (int r = 0; r < 4; ++r)
+		for (int c = 0; c < 4; ++c) s += (r || c ? "," : "") + Num(a.m[r][c], 9);
+	return s + "]";
+}
+
+inline std::string CameraJson(const Take& t, double nearZ, double farZ) {
+	std::string s;
+	s += "{\n\"format\":\"sourcemvm-camera\",\"version\":1,\n";
+	s += "\"name\":" + Quoted(t.name) + ",\"width\":" + std::to_string(t.width) + ",\"height\":" + std::to_string(t.height)
+		+ ",\"fps\":" + Num(t.fps, 6) + ",\"frameCount\":" + std::to_string(t.frames.size()) + ",\n";
+	s += "\"near\":" + Num(nearZ, 4) + ",\"far\":" + Num(farZ, 4) + ",\n";
+	s += "\"world\":\"Source units; x forward, y left, z up\",\n";
+	s += "\"camera\":\"OpenGL: +x right, +y up, looking down -z\",\n";
+	s += "\"matrices\":\"row-major 4x4; clip = projection * view * [x, y, z, 1]\",\n";
+	s += "\"frames\":[\n";
+	for (size_t i = 0; i < t.frames.size(); ++i) {
+		const Frame& f = t.frames[i];
+		s += "{\"frame\":" + std::to_string(i) + ",\"tick\":" + std::to_string(f.tick) + ",\"time\":" + Num(f.time, 6)
+			+ ",\"origin\":[" + Num(f.origin[0], 4) + "," + Num(f.origin[1], 4) + "," + Num(f.origin[2], 4) + "]"
+			+ ",\"angles\":[" + Num(f.angles[0], 4) + "," + Num(f.angles[1], 4) + "," + Num(f.angles[2], 4) + "]"
+			+ ",\"fov\":" + Num(f.fov, 4) + ",\"horizontalFov\":" + Num(HorizontalFovDeg(f.fov, t.width, t.height), 4)
+			+ ",\"view\":" + JsonMatrix(ViewMatrix(f))
+			+ ",\"projection\":" + JsonMatrix(ProjectionMatrix(f, t.width, t.height, nearZ, farZ)) + "}"
+			+ (i + 1 < t.frames.size() ? ",\n" : "\n");
+	}
+	s += "]\n}\n";
 	return s;
 }
 

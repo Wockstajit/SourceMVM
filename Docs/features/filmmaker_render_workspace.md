@@ -137,6 +137,21 @@ mirv_filmmaker render pass aescale <0.01..100>
 mirv_filmmaker render pass aeorigin 0|1
 ```
 
+## camera.json
+
+Every completed take also holds `camera.json`, for Blender, Nuke, USD and other tools that are not
+After Effects. It is written only when the take completes, so a cancelled or failed take has none. It
+lists every written frame in order with its demo tick and time, the camera position, angles and FOV, and
+two row-major 4x4 matrices: `view` maps Source world points (x forward, y left, z up) into OpenGL camera
+space (+x right, +y up, looking down -z), and `projection` is an OpenGL perspective with the picture's
+real horizontal FOV and aspect, and the depth pass's near and far, so it lines up with the depth frames.
+`clip = projection * view * [x, y, z, 1]`. The header carries the size, frame rate, frame count, near and
+far. Both matrices come from `Render/CameraExportMath.h` (`ViewMatrix`, `ProjectionMatrix`), and the
+manifest names the file as `cameraMatrices`.
+
+The JOB column's FRAMES row reads the count the job will write (`framesExact` in the render state,
+`RenderRange::FrameCount`), and LENGTH is the finished video's running time at that count.
+
 ## The render queue
 
 The JOB column's **+ QUEUE** copies every setting on screen into a queued shot: the In / Out as ticks,

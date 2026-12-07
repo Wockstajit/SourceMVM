@@ -40,6 +40,7 @@ double CamPlayback::WallDt() {
 void CamPlayback::Reset() {
 	m_playT = 0.0;
 	m_playSeg = 0;
+	m_programTrack = -1;
 	m_lastLogSeg = -1;
 	m_logAccum = 0.0;
 	m_wallLastQpc = 0;
@@ -87,14 +88,15 @@ bool CamPlayback::TickPlay(const CamMarkers& mk, const CamPathEval& eval, const 
 		return false;
 	}
 	const int n = mk.Count();
-	if (n < 2 || m_duration <= 0.0) {
+	const bool freeze = (ctx.timing == kTimingFreeze);
+	const bool program = !freeze && ctx.programPose && ctx.programLast > ctx.programFirst;
+	if (!program && (n < 2 || m_duration <= 0.0)) {
 		if (ctx.debug)
 			advancedfx::Message("[campath][tick] invalid playback data: markers=%d duration=%.3f.\n", n, m_duration);
 		return true; // nothing sensible to play -> signal "end" so the facade stops
 	}
 
 	const double wallDt = WallDt();
-	const bool freeze = (ctx.timing == kTimingFreeze);
 
 	double demoNow = 0.0; g_MirvTime.GetCurrentDemoTime(demoNow);
 	int demoTickInt = 0; g_MirvTime.GetCurrentDemoTick(demoTickInt);
@@ -146,7 +148,8 @@ bool CamPlayback::TickPlay(const CamMarkers& mk, const CamPathEval& eval, const 
 			}
 		}
 		const double clk = m_liveClock; // predicted demo TICK
-		const double tFirst = (double)mk.Front().tick, tLast = (double)mk.Back().tick;
+		const double tFirst = program ? ctx.programFirst : (double)mk.Front().tick;
+		const double tLast = program ? ctx.programLast : (double)mk.Back().tick;
 		atEnd = (demoTick >= tLast - 0.5) || (clk >= tLast - 0.5);
 		if (atEnd) m_liveEndSettling = true;
 		else { m_liveEndSettling = false; m_liveEndSettleFrames = 0; }
@@ -180,7 +183,16 @@ bool CamPlayback::TickPlay(const CamMarkers& mk, const CamPathEval& eval, const 
 		}
 
 		shakeTick = atEnd ? tLast : clk;
-		pose = eval.EvalAtTick(mk, shakeTick);
+		if (program) {
+			pose = CamPathEval::Pose();
+			int track = -1;
+			if (!ctx.programPose(shakeTick, pose, &track)) pose.valid = false;
+			// A cut is a hard cut: the output low-pass must not glide from one camera to the next.
+			if (track != m_programTrack) { m_programTrack = track; m_poseSmoothInit = false; }
+			pose.seg = -1; // the live camera's segments are not these markers'
+		} else {
+			pose = eval.EvalAtTick(mk, shakeTick);
+		}
 	} else {
 		// Freeze: advance along the speed-mode TIMING axis on wall-clock.
 		m_playT += wallDt;
@@ -260,12 +272,13 @@ bool CamPlayback::TickPlay(const CamMarkers& mk, const CamPathEval& eval, const 
 	// trails the raw playhead. Freeze: camClk is the wall-clock timing cursor (s).
 	const double camClk = freeze ? m_playT : m_liveClock;
 	const double behind = freeze ? 0.0 : (demoTick - camClk);
-	const int tgtSeg = (seg + 1 < n) ? seg + 1 : n - 1;
-	const float segSpeed = (ctx.speedMode == 1 /*Constant*/) ? ctx.constSpeed
-		: (ctx.speedMode == 2 /*PerSegment*/ ? mk.At(seg).speedMul : 1.0f);
 	bool segChanged = (seg != m_lastLogSeg);
 	m_logAccum += 1.0;
-	if (ctx.debug && (segChanged || m_logAccum >= 15.0 || atEnd || !pushedPose)) {
+	// The cut program's segments belong to whichever camera is live, not to these markers.
+	if (ctx.debug && !program && seg >= 0 && seg < n && (segChanged || m_logAccum >= 15.0 || atEnd || !pushedPose)) {
+		const int tgtSeg = (seg + 1 < n) ? seg + 1 : n - 1;
+		const float segSpeed = (ctx.speedMode == 1 /*Constant*/) ? ctx.constSpeed
+			: (ctx.speedMode == 2 /*PerSegment*/ ? mk.At(seg).speedMul : 1.0f);
 		advancedfx::Message(
 			"[campath][tick] clock=%s seg=%d/%d prog=%.0f%% mk #%d->#%d interp=%s speed=%s x%.2f "
 			"camClk=%.2f demoTime=%.2f behind=%+.2f target(tick=%d time=%.2f) "
