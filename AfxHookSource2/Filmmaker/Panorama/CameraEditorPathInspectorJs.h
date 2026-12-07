@@ -29,7 +29,7 @@ R"EDJS(
     // ===================== SELECTED CAMERA ==============================
     // ONE card (Docs/features/camera-editor-feature.md): the old SELECTED CAMERA and PATH cards merged into pages Camera /
     // Curve / Speed, so everything about the path is one rail item.
-    var selSec = edCard(inspectorBody, T('SELECTED CAMERA'), { titleKey: 'SELECTED CAMERA', edge: S.accent, rail: { tab: 'path', key: 'selcam', group: T('Keys') } });
+    var selSec = edCard(inspectorBody, T('SELECTED CAMERA KEY'), { titleKey: 'SELECTED CAMERA', edge: S.accent, rail: { tab: 'path', key: 'selcam', group: T('Keys') } });
     var pathSec = selSec;   // the merged card answers to both names
     // Clear all lives in the header beside + Add (2026-10 sidebar cleanup): it is about the whole
     // path, not this camera. showClearConfirm is a hoisted declaration below.
@@ -53,7 +53,7 @@ R"EDJS(
       for (i = 0; i < n; i++) (function (idx) {
         var key = count > 0 ? ('key' + idx) : 'selcam';
         // The rail shows/hides the CARD panel (selSec.__card), not the body selSec is.
-        var it = edRailAdd('path', key, T('Keys'), count > 0 ? T('Camera {0}', idx + 1) : T('No cameras'), S.accent, selSec.__card);
+        var it = edRailAdd('path', key, T('Keys'), count > 0 ? T('Camera key {0}', idx + 1) : T('No camera keys'), S.accent, selSec.__card);
         if (count > 0) {
           it.row.SetPanelEvent('onactivate', function () {
             cmd('mirv_filmmaker camtl select ' + idx);
@@ -111,7 +111,7 @@ R"EDJS(
     var pathNavMid = mk('Panel', pathNavRow); pathNavMid.hittest = false;
     pathNavMid.style.flowChildren = 'down'; pathNavMid.style.width = 'fill-parent-flow(1.0)';
     pathNavMid.style.verticalAlign = 'center';
-    var selLbl = lbl(pathNavMid, T('No cameras'), S.value, 15);
+    var selLbl = lbl(pathNavMid, T('No camera keys'), S.value, 15);
     // Centred by ALIGNMENT, not text-align: in game a 100%-wide label in this column kept its
     // text at the left edge.
     selLbl.hittest = false; selLbl.style.fontWeight = 'bold';
@@ -135,12 +135,11 @@ R"EDJS(
     ]);
     var reposBtn = pathKeyActions.btns[0], retimeBtn = pathKeyActions.btns[1], delBtn = pathKeyActions.btns[2];
     mvmTourAdd('editor.repos', reposBtn);
-    edNote(pathSelPage, T('Reposition: fly the free cam to where you want it, then click (or press {0}) to drop the camera there.', K('marker.edit', 'F')));
 
     edSubHead(pathSelPage, T('Lens'));
     var pathFovTile = edValueTile(pathSelPage, {
       label: T('FOV'), min: 1, max: 170, decimals: 1, unit: '', fill: S.axis[6],
-      tip: T('Field of view on the selected camera.'),
+      tip: '',
       onChange: function (v) {
         if (st && st.selected >= 0) {
           cmd('mirv_filmmaker camtl setvalpreview ' + st.selected + ' ' + CH_FOV + ' ' + v.toFixed(3));
@@ -152,7 +151,7 @@ R"EDJS(
     mvmTourAdd('editor.fov', pathFovTile.tile);
     var pathRollTile = edValueTile(pathSelPage, {
       label: T('Roll'), min: -180, max: 180, decimals: 1, unit: '°', fill: S.axis[5],
-      tip: T('Camera roll on the selected camera.'),
+      tip: '',
       onChange: function (v) {
         if (st && st.selected >= 0) {
           cmd('mirv_filmmaker camtl setvalpreview ' + st.selected + ' ' + CH_ROLL + ' ' + v.toFixed(3));
@@ -187,8 +186,6 @@ R"EDJS(
       },
       T('Ease on the SELECTED key — the same value the timeline’s Ease button and its right-click '
       + 'menu write.'));
-    edNote(pathCurvePage, T('Ease belongs to the selected key; Curve is the whole path. Both mirror onto '
-      + 'the graph editor and the timeline.'));
 
     var pathSpeedPage = selSec.__group(T('Speed'));
     var SPEEDMODE = [['Manual', T('Manual')], ['Per-Segment', T('Per-Seg')], ['Constant', T('Constant')]];
@@ -256,12 +253,11 @@ R"EDJS(
     var pathTimingRow = edModeRow(pathSpeedPage, T('Timing'), TIMING, null, function (which) {
       if (!st || st.timing !== which) cmd('mirv_filmmaker marker timing toggle');
     }, T('Live plays the demo along the path; Freeze holds the tick.'));
-    var pathHint = edNote(pathSpeedPage, '');
 
     var dollyPage = selSec.__group(T('Dolly zoom'));
-    var pathDollyHelp = T('Aim at a player. Each button creates camera keys from this view and playhead, even while paused.');
-    var pathDollyNote = edNote(dollyPage, pathDollyHelp);
-    pathDollyNote.style.minHeight = '30px';
+    // Shows only a dolly result or error, and that the path is playing; nothing while idle.
+    var pathDollyNote = edNote(dollyPage, '');
+    pathDollyNote.visible = false;
     var dollySeconds = 3, dollyShare = 50;
     var dollyLenTile = edValueTile(dollyPage, { label: T('Duration'), min: 0.5, max: 12, decimals: 1, unit: 's', fill: S.value,
       tip: T('How long the shot lasts, from the current tick.'),
@@ -315,7 +311,7 @@ R"EDJS(
 
       pathRailSync(st);
       selLbl.text = has ? T('Key #{0} / {1}', st.selected + 1, st.count)
-                        : (st.count > 0 ? '— / ' + st.count : T('No cameras'));
+                        : (st.count > 0 ? '— / ' + st.count : T('No camera keys'));
       var tickTxt = has ? T('tick {0}', Math.round(num(st.sel.tick))) : (st.count > 0 ? T('No key selected') : T('Press {0} to place one', K('marker.place', 'K')));
       if (selTickLbl.text !== tickTxt) selTickLbl.text = tickTxt;
       // DISABLED, not hidden: hiding these changed the action grid's width budget under the user
@@ -329,7 +325,8 @@ R"EDJS(
       btnEnable(pathDollyActions.btns[1], !pathDollyPlaying);
       var pathDollyHasResult = Date.now() < pathDollyUntil;
       var pathDollyCurrent = pathDollyPlaying ? T('Camera path playing')
-        : (pathDollyHasResult ? pathDollyMessage : pathDollyHelp);
+        : (pathDollyHasResult ? pathDollyMessage : '');
+      pathDollyNote.visible = pathDollyCurrent !== '';
       if (pathDollyNote.text !== pathDollyCurrent) {
         pathDollyNote.text = pathDollyCurrent;
         pathDollyNote.style.color = pathDollyPlaying ? S.value
@@ -338,8 +335,9 @@ R"EDJS(
 
       pathFovTile.sync(has ? num(st.sel.fov) : 1);
       pathRollTile.sync(has ? num(st.sel.roll) : 0);
-      lensHint.text = has ? T('FOV and roll belong to the selected camera and are keyed with it.')
-                          : T('Select a camera to edit its lens.');
+      // Only the empty state: with a camera selected the lens rows speak for themselves.
+      lensHint.text = has ? '' : T('Select a camera to edit its lens.');
+      lensHint.visible = !has;
 
       var interpName = st.interp || 'Linear';
       pathInterpRow.sync(interpName);
@@ -366,13 +364,10 @@ R"EDJS(
         : (constMode ? T('Constant  x{0}', st.constSpeed != null ? st.constSpeed.toFixed(2) : '1.00')
                      : T('not used in Manual'));
       mulLbl.style.color = mulUsable ? S.value : S.inactive;
-      pathHint.text = perSeg ? T('Per-Segment: each key carries its own speed into the next one.')
-                    : (constMode ? T('Constant: one speed for the whole path.')
-                                 : T('Manual: the path follows the demo timeline.'));
 
       // ---- the card summary: what the path is doing, for the pane header and the rail ----
-      selSec.__note((has ? T('Camera {0} of {1}', st.selected + 1, st.count)
-                         : (st.count > 0 ? TN(st.count, '{0} camera', '{0} cameras') : T('No cameras')))
+      selSec.__note((has ? T('Camera key {0} of {1}', st.selected + 1, st.count)
+                         : (st.count > 0 ? TN(st.count, '{0} camera key', '{0} camera keys') : T('No camera keys')))
         + ' · ' + (interpName === 'Linear' ? T('linear') : T('smooth')) + ' · '
         + (has ? ({ none: T('no ease'), in: T('ease in'), out: T('ease out'), inout: T('ease in/out') }[EASE[easeIdx]])
                : T('no key')) + ' · '

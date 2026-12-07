@@ -13,10 +13,24 @@
 
 R"CFJS(
     var cfgQuery = '', cfgSearchFocus = false;
-    var CFG_TAB_NAMES = { camera: T('CAMERA'), effects: T('EFFECTS'), environment: T('ENVIRONMENT'), ragdolls: T('RAGDOLLS') };
+    var CFG_TAB_NAMES = { camera: T('CAMERA'), effects: T('EFFECTS'), environment: T('LOOK'), ragdolls: T('RAGDOLLS') };
+    // With the BOTS tab showing (the offline test map) the strip has no room for the full box: it
+    // sat over the BOTS caption (UI audit C12, 2026-12). There it folds to its icon and opens to
+    // full width only while it is in use.
+    var cfgSearchCompact = null;
+    function cfgSearchFit(active) {
+      var compact = !!(tabBtns.bots && tabBtns.bots.visible) && !active && !cfgQuery;
+      if (compact === cfgSearchCompact) return;
+      cfgSearchCompact = compact;
+      searchBox.style.width = compact ? '30px' : '150px';
+      searchBox.style.paddingRight = compact ? '0px' : '9px';
+      searchText.visible = !compact;
+      if (compact) attachTip(searchBox, T('Search all tabs')); else searchBox.__tipText = null;
+    }
     function cfgSearchPaint() {
       var hot = searchBox.__hot;
       var active = cfgSearchFocus || cfgSearchActive;
+      cfgSearchFit(active);
       searchBox.style.border = '1px solid ' + (active ? '#80bdff80' : (hot ? '#ffffff40' : '#ffffff1f'));
       var t = cfgQuery ? (cfgQuery + (cfgSearchFocus ? '|' : '')) : (cfgSearchFocus ? '|' : T('Search all tabs'));
       if (searchText.text !== t) searchText.text = t;

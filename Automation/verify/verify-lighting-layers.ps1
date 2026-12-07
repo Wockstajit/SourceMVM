@@ -34,7 +34,7 @@ try {
         'mirv_filmmaker environment climate bakedSuppressed 0')
     Shot 'environment-no-baked' @('mirv_filmmaker environment climate bakedSuppressed 1')
     [void](Send-Netcon @('mirv_filmmaker config on') .2)
-    Shot 'ui-sun-owned' @("mirv_filmmaker config eval $.ConfigHud.gotoTab('effects')",
+    Shot 'ui-sun-owned' @("mirv_filmmaker config eval $.ConfigHud.gotoTab('environment')",
         "mirv_filmmaker config eval $.ConfigHud.card('light.card',1)",
         "mirv_filmmaker config eval $.ConfigHud.cardPage('light.card',1)",
         'mirv_filmmaker config eval $.ConfigHud.scrollTo(430)')

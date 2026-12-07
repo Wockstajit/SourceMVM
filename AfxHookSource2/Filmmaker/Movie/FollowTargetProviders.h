@@ -3,7 +3,9 @@
 #include "FollowCamera.h"
 #include "../../ClientEntitySystem.h"
 
+#include <cmath>
 #include <cstdint>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -259,6 +261,44 @@ public:
 private:
 	int m_playerIndex;
 	std::string m_attachment;
+};
+
+// LOCK VERTICAL AIM (FollowLevelMount): the wrapped mount keeps its position and loses its pitch
+// and roll. A living player's view yaw is the heading, so a head, hand or gun camera turns with the
+// player but never tilts as they aim; anything else (a ragdoll, a dropped gun) uses the mount's
+// own heading. The held heading lives in the FollowCamera, because providers are made per call.
+class LevelMountProvider final : public IFollowTargetProvider {
+public:
+	LevelMountProvider(std::unique_ptr<IFollowTargetProvider> inner, int headingPawn, double* heldYaw, bool* haveHeld)
+		: m_inner(std::move(inner)), m_headingPawn(headingPawn), m_heldYaw(heldYaw), m_haveHeld(haveHeld) {}
+	bool IsValid() override { return m_inner->IsValid(); }
+	FollowVec3 GetWorldPosition() override { return m_inner->GetWorldPosition(); }
+	bool GetWorldTransform(FollowVec3& pos, FollowAngles& ang) override {
+		FollowAngles mount{};
+		const bool oriented = m_inner->GetWorldTransform(pos, mount);
+		double heading = 0.0;
+		bool haveHeading = false;
+		CEntityInstance* pawn = m_headingPawn >= 0 ? EntityAt(m_headingPawn) : nullptr;
+		if (pawn && pawn->IsPlayerPawn() && pawn->GetHealth() > 0) {
+			float a[3] = {};
+			pawn->GetRenderEyeAngles(a);
+			heading = a[1];
+			haveHeading = std::isfinite(heading);
+		}
+		if (!oriented && !haveHeading && !*m_haveHeld) return false;
+		// Without an orientation the mount offers no heading of its own: a vertical stand-in
+		// makes FollowLevelMount fall through to the held one.
+		ang = FollowLevelMount(oriented ? mount : FollowAngles{90.0, 0.0, 0.0}, haveHeading, heading, *m_heldYaw, *m_haveHeld);
+		return true;
+	}
+	std::string GetDisplayName() override { return m_inner->GetDisplayName(); }
+	FollowTargetStatus GetStatus() override { return m_inner->GetStatus(); }
+	int EntityIndex() const override { return m_inner->EntityIndex(); }
+private:
+	std::unique_ptr<IFollowTargetProvider> m_inner;
+	int m_headingPawn;
+	double* m_heldYaw;
+	bool* m_haveHeld;
 };
 
 

@@ -49,7 +49,7 @@ using Tick = std::int32_t; // demo ticks; kept distinct from plain ints/frame-co
 constexpr int kMinMarkersToPlay = 2;   // CameraPath.cpp:469-474 (ArmPreview) / :549-554 (PlayPath) / :590-595 (PlayFromEditor)
 constexpr int kMinMarkersToScrub = 2;  // CameraPath.cpp:692-695 (ScrubToTick)
 
-constexpr const char* kNeedMarkersToPlayMessage   = "Need at least 2 camera markers to play path.";
+constexpr const char* kNeedMarkersToPlayMessage   = "Need at least 2 camera keys to play the path.";
 constexpr const char* kNeedMarkersToScrubMessage  = "Need at least 2 markers to scrub the path.";
 constexpr const char* kPathNotEvaluableMessage    = "Camera path could not be built.";
 constexpr const char* kLastMarkerNoSegmentMessage = "Last marker has no outgoing segment.";

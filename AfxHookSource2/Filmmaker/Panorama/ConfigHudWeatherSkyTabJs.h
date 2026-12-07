@@ -5,7 +5,8 @@
 // ConfigHudJs.h -- not a standalone script. Shares scope with the root IIFE and appends to
 // `fxPageWeather` / `renderHooks`, both created in ConfigHudEffectsTabJs.h (included first).
 //
-// LAYOUT: four cards -- SKYBOX, SKY ORIENTATION, SKY TINT, CLOUDS -- and a tile grid three across.
+// LAYOUT: one card, three pages -- SKYBOX, ORIENTATION (with the sky tint below it), CLOUDS -- and
+// a tile grid three across.
 // Orientation used to be a third page of a tab strip INSIDE the skybox card, which put four levels
 // of paging between you and a yaw slider and made that strip mean two things at once. The strip now
 // only chooses which half of the library you are looking at (CUSTOM | CS2).
@@ -51,7 +52,9 @@ R"CFJS(
     // ENVIRONMENT tab, which put CS2's own skybox library on the added-renderer tab -- the
     // split the original design drew is by WHAT A CONTROL DRIVES, and every control here drives a
     // value the game already has.
-    var wsSec = section(pageEffects, T('WEATHER & SKY'), true, false, 'weather.card', '#80bdffff');
+    // On LOOK under Time & sky (UI audit C1). Named SKYBOX & CLOUDS: WEATHER & SKY sat next to the
+    // Environment's WEATHER card and read as a second one.
+    var wsSec = section(pageEnvironment, T('SKYBOX & CLOUDS'), true, false, 'weather.card', '#80bdffff');
     var wsReset = wsSec.__headerReset([
       'mirv_filmmaker world sky default',
       'mirv_filmmaker world skyorient reset',
@@ -112,6 +115,11 @@ R"CFJS(
     // Both libraries use the same centered three-column grid, including incomplete final rows.
     var SKY_TILE_W = 126, SKY_TILE_IMG_H = 54;
 
+    // A skybox name as ONE console argument: quoted, so a name with spaces reaches the command
+    // whole (unquoted, "my sky" applied or deleted the skybox named "my"); quote characters and line
+    // breaks cannot be part of a file name and are dropped so the quoting cannot be broken.
+    function skyNameArg(name) { return '"' + String(name).replace(/["\r\n]/g, '') + '"'; }
+
     function skyTile(rowPanel, entry, isLast) {
       var t = mk('Panel', rowPanel);
       t.style.flowChildren = 'down';
@@ -168,7 +176,7 @@ R"CFJS(
 
       t.SetPanelEvent('onactivate', function () {
         if (skyPendingDelete === entry.name) return; // armed for delete; the X is the target now
-        cmd('mirv_filmmaker world sky apply ' + entry.name);
+        cmd('mirv_filmmaker world sky apply ' + skyNameArg(entry.name));
       });
 
       // Right-click deletes, but only your own skyboxes -- CS2's are not yours to remove, and a
@@ -192,7 +200,7 @@ R"CFJS(
         delLbl.style.fontWeight = 'bold';
         delLbl.hittest = false;
         delOverlay.SetPanelEvent('onactivate', function () {
-          cmd('mirv_filmmaker world sky delete ' + entry.name);
+          cmd('mirv_filmmaker world sky delete ' + skyNameArg(entry.name));
           skyPendingDelete = '';
         });
 
@@ -302,7 +310,7 @@ R"CFJS(
     var skyPitchSlider = sliderRow(orientSec, {
       label: T('Tilt'), cmd: 'mirv_filmmaker world skyorient pitch',
       min: -180, max: 180, decimals: 0, unit: '°',
-      tip: T('Tilts the active skybox up or down while you drag.')
+      tip: ''
     });
 
     // Mirroring belongs WITH yaw and tilt: it is a third way to orient the same sky, not a
@@ -359,7 +367,12 @@ R"CFJS(
     // ===================== SKY TINT =====================================
     // Drives `mirv_sky color`, which tints the sky dome itself (env_sky) -- distinct from the
     // cloud tint below, which is a material override on the cloud layer.
-    var skyTintSec = wsSec.__page(T('Sky tint'));
+    // A group at the foot of the Orientation page, not a page of its own: alone it was a page turn
+    // for one swatch row and a slider (UI audit C14, 2026-12).
+    subHead(orientSec, T('Sky tint'));
+    var skyTintSec = mk('Panel', orientSec); skyTintSec.hittest = false; skyTintSec.hittestchildren = true;
+    skyTintSec.style.flowChildren = 'down'; skyTintSec.style.width = '100%';
+    skyTintSec.__note = function () {};
 
     var SKY_TINTS = [
       ['default', '#00000000', ''],
@@ -491,7 +504,7 @@ R"CFJS(
     var cloudBright = sliderRow(cloudSec, {
       label: T('Cloud brightness'), cmd: 'mirv_filmmaker world clouds brightness',
       min: 0, max: 3, decimals: 2, unit: 'x',
-      tip: T('Dims or lifts the clouds without touching their colour.')
+      tip: ''
     });
 
     var cloudActions = actionRowEnd(cloudSec, 10);

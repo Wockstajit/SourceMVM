@@ -37,7 +37,6 @@ R"CFJS(
     envPresetBtn.SetPanelEvent('onmouseover', function () { envPresetBtnPaint(true); });
     envPresetBtn.SetPanelEvent('onmouseout', function () { envPresetBtnPaint(false); });
     envPresetBtn.SetPanelEvent('onactivate', function () { if (envPresetMenu) cfgDropdownClose(); else envPresetOpen(); });
-    attachTip(envPresetBtn, T('Scene presets: save the whole environment under a name, or load one.'));
 
     var envNameField = null, envNameLabel = null;
     function envNamePaint() {
@@ -99,8 +98,6 @@ R"CFJS(
         r.SetPanelEvent('onactivate', function () { envName = name; envCommand('load "' + name + '"'); cfgDropdownClose(); });
       });
       if (!((st && st.envPresets) || []).length) envNote(m, T('No saved presets yet.'));
-      var foot = lbl(m, T('Stores the complete environment. Placed objects belong to the map they were placed on.'), S.hint, 11);
-      foot.style.marginTop = '8px'; foot.style.whiteSpace = 'normal';
       var tools = actionRowEnd(m, 8);
       actionBtn(tools, T('Refresh list'), function () { envCommand('rescan'); cfgDropdownClose(); });
       actionBtn(tools, T('Reload map geometry'), function () { envCommand('reload-geometry'); });
@@ -140,7 +137,7 @@ R"CFJS(
     // The EFFECTS tab's flag, shared: one "Keep between demos" covers both tabs (EffectsPersistence).
     // It read a state key nothing published (`envKeep`), so it always showed ON and a click could
     // only ever turn the flag OFF.
-    var envKeep = keepToggle(envFooter, 'effects', 'fxKeep', T('environment and VFX overrides'));
+    var envKeep = keepToggle(envFooter, 'effects', 'fxKeep', T('Look and Effects settings'));
     // Undo is NOT in the footer. The footer is pinned, so anything in it costs column height on
     // every tab for the whole session -- and the original design's footer is the keep row and the tab
     // RESET, nothing else. Undo lives with the objects it steps back through, on SCENE OBJECTS.
@@ -151,14 +148,16 @@ R"CFJS(
     // never the map it plays on.
     var envResetAll = resetFooter(envFooter, function () {
       var mapCmds = typeof aeResetSpec !== 'undefined' ? aeResetSpec.cmds : [];
-      // `reset environment`, not `reset all`: this tab only. The skybox, tints, engine sun and
-      // exposure on the Effects tab stay as they are (that tab has its own RESET).
-      return { label: T('ENVIRONMENT'), cmds: ['mirv_filmmaker environment reset environment',
+      // `reset environment`, not `reset all`: this tab only. LOOK also holds CS2's own sun,
+      // exposure, skybox and clouds (SUN & EXPOSURE, SKYBOX & CLOUDS) and Event FX, so their resets
+      // go too; the smoke and world tint stay with EFFECTS.
+      return { label: T('LOOK'), cmds: ['mirv_filmmaker environment reset environment',
                  'mirv_relight lighteditor off', 'mirv_relight lights reset', 'mirv_relight off',
-                 'mirv_filmmaker props clear', 'mirv_filmmaker props wind 0'].concat(mapCmds),
+                 'mirv_filmmaker props clear', 'mirv_filmmaker props wind 0',
+                 'mirv_filmmaker effects reset look', 'mirv_filmmaker eventfx reset'].concat(mapCmds),
                confirm: function () {
                  if (!envSceneCount) return null;
-                 return { title: T('Reset the environment?'),
+                 return { title: T('Reset the look?'),
                           text: TN(envSceneCount,
                             'This also removes your {0} scene object (CS2 assets, lights and meshes). Undo brings back the lights and meshes, not the CS2 assets.',
                             'This also removes your {0} scene objects (CS2 assets, lights and meshes). Undo brings back the lights and meshes, not the CS2 assets.'),
@@ -167,6 +166,8 @@ R"CFJS(
                local: function () {
                  envName = ''; envNamePaint(); envWeatherMemo = null;
                  for (var r = 0; r < envPassResetters.length; r++) envPassResetters[r](null);
+                 if (fxResetLocal.lighting) fxResetLocal.lighting();
+                 if (fxResetLocal.sky) fxResetLocal.sky();
                } };
     }, 'environment');
 )CFJS"
