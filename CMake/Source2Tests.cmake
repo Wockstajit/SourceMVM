@@ -167,6 +167,13 @@ add_executable(RenderWriterFailureMathTests
 target_compile_features(RenderWriterFailureMathTests PRIVATE cxx_std_17)
 add_test(NAME RenderWriterFailureMathTests COMMAND RenderWriterFailureMathTests)
 
+add_executable(RenderCaptureMathTests
+    ../Automation/tests/render-capture-math-tests.cpp
+    Filmmaker/Render/RenderCaptureMath.h
+)
+target_compile_features(RenderCaptureMathTests PRIVATE cxx_std_17)
+add_test(NAME RenderCaptureMathTests COMMAND RenderCaptureMathTests)
+
 add_executable(CameraExportMathTests
     ../Automation/tests/camera-export-math-tests.cpp
 )
