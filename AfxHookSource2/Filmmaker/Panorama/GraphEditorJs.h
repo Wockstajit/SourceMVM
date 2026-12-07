@@ -3134,11 +3134,24 @@ R"GEJS(
     function drawRuler() {
       rulerLayer.RemoveAndDeleteChildren();
       var s = rulerSteps();
+      // A time label that would sit under a cut's camera chip is left out; the chip names that spot.
+      var chipSpans = [];
+      var chipCuts = (st && st.tracks && st.tracks.cuts) || [], chipList = (st && st.tracks && st.tracks.list) || [];
+      for (var ci = 0; ci < chipCuts.length; ci++) {
+        var cnm = (chipList[chipCuts[ci].track] && chipList[chipCuts[ci].track].name) || '?';
+        var cx0 = Math.max(0, Math.min(G.tw - 48, tickToX(chipCuts[ci].tick) + 3));
+        chipSpans.push([cx0 - 4, cx0 + 10 + cnm.length * 7]);
+      }
+      function underChip(lx, text) {
+        var lx1 = lx + text.length * 7;
+        for (var k = 0; k < chipSpans.length; k++) if (lx < chipSpans[k][1] && lx1 > chipSpans[k][0]) return true;
+        return false;
+      }
       for (var t = Math.ceil(view.t0 / s.minor) * s.minor; t <= view.t1; t += s.minor) {
         var x = tickToX(t); if (x < 0 || x > G.tw) continue;
         var major = Math.abs(t / s.major - Math.round(t / s.major)) < 1e-6;
         box(rulerLayer, x, RULER_H - (major ? 10 : 5), 1, major ? 10 : 5, major ? '#ffffff55' : '#ffffff26');
-        if (major) {
+        if (major && !underChip(x + 4, fmtTimeShort(t))) {
           var l = lbl(rulerLayer, fmtTimeShort(t), S.hint, 11); l.hittest = false;
           l.style.fontFamily = S.fontMonodigit; l.style.position = (x + 4).toFixed(0) + 'px 9px 0px';
         }
