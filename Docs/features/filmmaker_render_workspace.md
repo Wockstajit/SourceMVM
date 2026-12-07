@@ -149,6 +149,19 @@ real horizontal FOV and aspect, and the depth pass's near and far, so it lines u
 far. Both matrices come from `Render/CameraExportMath.h` (`ViewMatrix`, `ProjectionMatrix`), and the
 manifest names the file as `cameraMatrices`.
 
+## Frame timing
+
+A frame's time in `frames.csv` and `camera.json` is the demo position the frame is drawn at: the
+fractional demo clock (`Movie/DemoClockMath.h`) the engine moves players with, divided by the tick rate.
+Its tick is the whole tick that position is in. A Camera Path render evaluates its camera on the same
+clock, which is also the one live path playback follows, so a cut or a key lands on the frame whose
+world reaches its tick, as it does in the preview (`Render/RenderCaptureMath.h`).
+
+The recorder does not keep every engine frame. It counts a frame when the render thread prepares it,
+one main-thread frame after the camera was set, and now and then it skips one (38 of 40 in the
+2026-12-06 measurement). Each row is written when the count grows, with the previous frame's camera and
+demo position, so the rows match the video frame for frame, skips included.
+
 The JOB column's FRAMES row reads the count the job will write (`framesExact` in the render state,
 `RenderRange::FrameCount`), and LENGTH is the finished video's running time at that count.
 

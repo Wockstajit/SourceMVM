@@ -21,6 +21,7 @@
 #include "RenderDoneSound.h"
 #include "RenderTakeHistory.h"
 #include "CameraExportMath.h"
+#include "RenderCaptureMath.h"
 #include "../Movie/CameraPath.h"
 #include "../Movie/CameraBridge.h"
 #include "../Movie/DemoTimescale.h"
@@ -160,11 +161,40 @@ int CurTick() {
 // The camera of every captured output frame, for camera_aftereffects.jsx.
 std::vector<CameraExport::Frame> s_cameraFrames;
 
-void AppendFrameMetadata(int frameIndex, int tick) {
+// The demo position the frame being set up now is drawn at, in fractional ticks: the clock the
+// world is drawn at, which a Camera Path render must evaluate its camera at (RenderCaptureMath.h).
+// Outside capture with no demo clock yet, the whole demo tick.
+double FrameClockTick() {
+	double demoClock = 0.0;
+	const bool haveDemoClock = g_MirvTime.GetFractionalDemoTick(demoClock);
+	if (RenderSessionRef().State() != S::Capturing)
+		return haveDemoClock && std::isfinite(demoClock) ? demoClock : (double)CurTick();
+	RenderCaptureClock clock;
+	clock.startTick = s_job.range.startTick;
+	if (s_job.captureFps > 0 && s_job.tickRate > 0.0)
+		clock.ticksPerFrame = s_job.tickRate / (double)s_job.captureFps;
+	return RenderCaptureCameraTick(clock, haveDemoClock, demoClock, s_frameIndex);
+}
+
+// FrameClockTick of this pump's frame and of the previous one. The recorder's count grows at a
+// pump for the PREVIOUS frame (RenderSessionDriver.h), so its row carries s_prevFrameTick.
+double s_thisFrameTick = 0.0;
+double s_prevFrameTick = 0.0;
+
+// Called at the pump where the recorder's count grows. The camera read here (LastCameraOrigin) is
+// still the previous frame's view, shake included: the frame the recorder counted.
+void AppendFrameMetadata(int frameIndex, double frameTick) {
 	double origin[3] = {0}, angles[3] = {0}, fov = 90.0;
 	CameraBridge_GetCurrentCamera(origin, angles, fov);
+	const int tick = RenderCaptureRowTick(frameTick);
 	double demoTime = 0.0;
-	g_MirvTime.GetCurrentDemoTime(demoTime);
+	if (s_job.tickRate > 0.0)
+		demoTime = frameTick / s_job.tickRate;
+	else
+		g_MirvTime.GetCurrentDemoTime(demoTime);
+	if (MvmDebugLog_Active() && (frameIndex < 8 || (s_stateFrames % 30) == 0))
+		MvmDebugLog_LinefAlways("render.meta", "fi=%d tick=%d frameTick=%.3f pos=%.2f,%.2f,%.2f yaw=%.2f",
+			frameIndex, tick, frameTick, origin[0], origin[1], origin[2], angles[1]);
 	RenderFrameMap_Append(frameIndex, tick, demoTime, origin, angles, fov);
 	CameraExport::Frame f;
 	for (int i = 0; i < 3; ++i) { f.origin[i] = origin[i]; f.angles[i] = angles[i]; }
@@ -279,17 +309,12 @@ void DrivePathCamera() {
 	// frames carried only 17 distinct camera poses, each held ~15 frames. Everything else in the
 	// frame (animation, particles) does advance per frame, so the camera was the one stepping thing.
 	//
-	// A camera path is a continuous curve, and a capture is a deterministic frame->time mapping:
-	// output frame i sits exactly i/fps seconds after the range start. Evaluating at that position
-	// gives smooth sub-tick motion at any output rate. Falls back to the demo clock outside capture
-	// (warm-up, seeking), where no frame index is meaningful yet.
-	double tick = (double)CurTick();
-	if (RenderSessionRef().State() == S::Capturing
-		&& s_job.captureFps > 0 && s_job.tickRate > 0.0) {
-		const double ticksPerFrame = s_job.tickRate / (double)s_job.captureFps;
-		// s_frameIndex is the index of the NEXT frame this pump renders.
-		tick = (double)s_job.range.startTick + (double)s_frameIndex * ticksPerFrame;
-	}
+	// The curve is evaluated at the fractional demo clock this frame is drawn at, the same clock live
+	// path playback uses, so a take frames the world exactly as the preview did (RenderCaptureMath.h
+	// has why a count of recorded frames trailed it). That includes the warm-up frame that arms the
+	// recorder: the render thread draws it while the first capture pump runs, so it is frame 0.
+	double tick = FrameClockTick();
+	s_thisFrameTick = tick;
 	SceneKeys_ApplyCaptureTick(tick);
 	if (s_job.camera != RenderCameraSource::CameraPath) {
 		g_renderPathTickValid.store(false, std::memory_order_release);
@@ -309,6 +334,12 @@ void DrivePathCamera() {
 	if (tick > last) tick = last;
 	double pose[7] = {0};
 	if (cp.PathPoseAtTick(tick, pose)) {
+		// The camera's demo position next to the engine's whole tick, dense at the head of a take.
+		if (MvmDebugLog_Active() && RenderSessionRef().State() == S::Capturing
+			&& (s_frameIndex < 8 || (s_stateFrames % 30) == 0))
+			MvmDebugLog_LinefAlways("render.pathcam", "fi=%d rec=%d engineTick=%d camTick=%.3f pos=%.2f,%.2f,%.2f yaw=%.2f",
+				s_frameIndex, AfxStreams_GetRecordedSourceFrameCount(), CurTick(), tick,
+				pose[0], pose[1], pose[2], pose[4]);
 		CameraBridge_SetFreeCamEnabled(true);
 		CameraBridge_SetCameraPose(pose[0], pose[1], pose[2], pose[3], pose[4], pose[5], pose[6]);
 		g_renderPathTick.store(tick, std::memory_order_relaxed);
@@ -552,6 +583,8 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	s_job = job;
 	s_plan = BuildPassPlan(job.passes.passes);
 	s_frameIndex = 0;
+	s_thisFrameTick = 0.0;
+	s_prevFrameTick = 0.0;
 	s_seekIssued = false;
 	s_seekRetries = 0;
 	s_preRollPaused = false;
@@ -1105,6 +1138,8 @@ void RenderSessionDriver_RunFrame() {
 		// RecordStart runs at BeforePresent, after the current frame was scheduled. HLAE begins
 		// recording on the next EngineThread_Prepare; do not invent a row for this uncaptured tick.
 		s_frameIndex = 0;
+		// This frame is the recorder's frame 0: its row is written at the next pump.
+		s_prevFrameTick = s_thisFrameTick;
 		s_progress.framesDone = s_frameIndex;
 		s_progress.percent = 0.0;
 		s_stateFrames = 0;
@@ -1132,8 +1167,11 @@ void RenderSessionDriver_RunFrame() {
 				s_frameIndex, s_job.framesTotal, recorderFrames, DemoPaused() ? 1 : 0,
 				s_awaitFirstFrame ? 1 : 0);
 
+		// The count grew for the PREVIOUS frame (RenderSessionDriver.h): its camera and its clock.
+		const double countedFrameTick = s_prevFrameTick;
+		s_prevFrameTick = s_thisFrameTick;
 		if (s_frameIndex < s_job.framesTotal && recorderFrames > s_frameIndex) {
-			AppendFrameMetadata(s_frameIndex, tick);
+			AppendFrameMetadata(s_frameIndex, countedFrameTick);
 			s_frameIndex++;
 			// Progress is LOGICAL output frames (the same in every stream); the physical render count
 			// rides along because a four-pass take is honestly four renders per frame.
