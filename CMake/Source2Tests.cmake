@@ -317,6 +317,13 @@ add_executable(LensFxMathTests
 target_compile_features(LensFxMathTests PRIVATE cxx_std_17)
 add_test(NAME LensFxMathTests COMMAND LensFxMathTests)
 
+add_executable(EffectNodesMathTests
+    ../Automation/tests/effect-nodes-math-tests.cpp
+    Filmmaker/EffectNodes/EffectNodesMath.h
+)
+target_compile_features(EffectNodesMathTests PRIVATE cxx_std_17)
+add_test(NAME EffectNodesMathTests COMMAND EffectNodesMathTests)
+
 add_executable(EnvironmentGroundFogMathTests
     ../Automation/tests/environment-ground-fog-math-tests.cpp
     Filmmaker/Environment/EnvironmentGroundFogMath.h
