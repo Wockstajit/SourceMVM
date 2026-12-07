@@ -11,6 +11,7 @@
 #include "CameraPath.h"
 #include "TimelineDock.h"          // TimelineDock_Height: a right-click on CONFIG's column above the dock
 #include "FollowCamera.h"
+#include "BonePicker.h"            // BonePicker_IsOpen: the picker's view takes the wheel as its distance
 #include "../Filmmaker.h"            // CameraTimeline_Visible()
 #include "../MvmTest.h"              // mvm_test offline FX menu
 #include "HudBlackout.h"          // F8: clear every overlay while directing
@@ -249,6 +250,13 @@ bool MovieMode::OnMouseWheel(int delta, bool shiftDown, bool ctrlDown, int x, in
 	// wherever it likes: it is the game's, whatever is under the parked pointer.
 	const bool cycle = (x < 0 && y < 0) || UiClick::WheelCyclesCamera(where);
 	const bool modifier = ctrlDown || shiftDown;
+	// The Bone Picker's orbit is the preview while it is open: a plain notch over it moves the orbit
+	// in or out (the editor's wheel pipe, $.CamEditor.wheel -> folPickerWheel), never CS2's camera,
+	// and the dock does not swallow it.
+	if (BonePicker_IsOpen() && where.preview.valid && !modifier && CameraEditor_Active()) {
+		CameraEditor_PushWheel(delta > 0 ? +1 : -1);
+		return true;
+	}
 	// With the dock up, a notch over the preview steps the camera only once you have clicked into
 	// the preview (GAME mode): before that it is ignored, so scrolling near the dock never flips
 	// the view by accident (user request 2026-10-17).

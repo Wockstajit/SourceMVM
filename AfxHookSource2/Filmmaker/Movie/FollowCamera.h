@@ -109,6 +109,12 @@ struct FollowCameraSettings {
 	bool switchToDroppedBombOnDeath = false;
 	bool holdLastKnownPosition = true;
 	std::string attachmentName = "head";
+	// Attach only: the mount frame is level (FollowLevelMount), so the camera follows the
+	// player's heading but never their pitch or roll.
+	bool levelAim = false;
+	// Attach only: keep the camera at least FollowClearanceRadius(mount) from the body point it
+	// rides (FollowApplyClearance), so a close camera does not end up inside the model.
+	bool clearance = true;
 };
 
 struct FollowCameraState : FollowCameraSettings {
@@ -199,6 +205,17 @@ public:
 	void SetMaxTurnSpeed(double value);
 	void ResetTracking();
 	void SetAttachmentName(const std::string& value);
+	// Turns the vertical-aim lock on or off without moving an attached camera: its framing is
+	// re-expressed in the new mount frame (FollowReframeMount).
+	void SetLevelAim(bool value);
+	void SetClearance(bool value);
+	// Saves an attach framing from a given camera pose, relative to the current mount. The
+	// Reposition click passes the current view; the Bone Picker passes its orbit camera.
+	// `announce` off keeps a drag that re-saves every frame out of the console.
+	bool CaptureAttachPose(const FollowVec3& camPos, const FollowAngles& camAngles, double fov, bool announce = true);
+	// The Bone Picker saves and restores the whole camera around a preview it may cancel.
+	FollowCameraState Snapshot() const { return m_state; }
+	void Restore(const FollowCameraState& state);
 	void SetAutoDisableOnDeath(bool value) { m_state.autoDisableOnDeath = value; }
 	void SetDeathHoldSeconds(double value) { if (std::isfinite(value)) m_state.deathHoldSeconds = value < 0.0 ? 0.0 : value; }
 	void SetSwitchToDroppedWeapon(bool value) { m_state.switchToDroppedWeaponOnDeath = value; }
@@ -233,6 +250,7 @@ public:
 
 private:
 	std::unique_ptr<IFollowTargetProvider> MakeProvider() const;
+	std::unique_ptr<IFollowTargetProvider> MakeMountProvider() const;
 	bool SelectCandidate(const FollowTargetCandidate& candidate);
 	bool TryDeathRetarget();
 	bool ResolvePendingGrenade(int currentTick);
@@ -262,6 +280,9 @@ private:
 
 	FollowCameraState m_state;
 	mutable FollowPlayerPose m_playerPose;
+	// The vertical-aim lock's last heading, held through moments the mount has none.
+	mutable double m_levelYaw = 0.0;
+	mutable bool m_haveLevelYaw = false;
 	FollowCameraSettings m_modeSettings[2];
 	bool m_haveModeSettings[2] = { false, false };
 	FollowAngles m_outputAngles;
@@ -291,6 +312,16 @@ private:
 	FollowVec3 m_attachSteppedTarget;      // tick-stepped target RunFrame used (diagnostics)
 	FollowVec3 m_prevAttachFresh;          // previous render-time sample (frame-to-frame smoothness check)
 	bool m_havePrevAttachFresh = false;
+	// The render-time sample held while the demo is paused on one tick (ViewSetupAttachOverride).
+	struct PausedHold {
+		bool valid = false;
+		int tick = 0;
+		int entity = -1;
+		std::string mount;
+		FollowVec3 target;
+		FollowAngles angles;
+		bool oriented = false;
+	} m_pausedHold;
 	unsigned m_debugViewFrame = 0;
 	unsigned m_lockOnProbeFrame = 0;
 	FollowRenderClock m_lockOnClock;
