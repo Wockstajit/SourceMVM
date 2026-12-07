@@ -1471,10 +1471,9 @@ R"EDJS(
         // Centre the shrunk preview in the available area so the black letterbox is even on
         // all sides instead of pinned to one edge with one fat gap.
         var ox = areaX0 + Math.floor((areaW - pw) / 2); if (ox < areaX0) ox = areaX0;
-        // Vertically the preview sits ON the dock, not centred (UI audit P6, 2026-12): centred, the
-        // spare height split into a band above, where the wordmark lives, and an empty band below
-        // it. Now all of it is above, with the wordmark. The Render workspace stays centred.
-        var oy = renderWorkspaceOpen ? Math.floor((areaH - ph) / 2) : Math.floor(areaH - ph); if (oy < 0) oy = 0;
+        // Centred vertically too, in every workspace. Pinning it to the dock (tried in the UI
+        // audit) pushed a tall window's whole spare height into one band above the preview.
+        var oy = Math.floor((areaH - ph) / 2); if (oy < 0) oy = 0;
         var rgt = ox + pw, bot = oy + ph; // preview right / bottom edges (root space)
         if (renderWorkspaceOpen) {
           layoutRenderWorkspace(tabY, rw, cur, ox, oy, rgt, bot);

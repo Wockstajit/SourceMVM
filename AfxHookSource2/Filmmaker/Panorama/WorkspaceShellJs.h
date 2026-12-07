@@ -145,6 +145,9 @@ R"SHELLJS(
       var decorRule = mk('Panel', decor); decorRule.style.width = '96px'; decorRule.style.height = '1px';
       decorRule.style.marginLeft = '24px'; decorRule.style.marginTop = '18px'; decorRule.style.backgroundColor = accent;
       var decorCode = lbl(decor, opts.code || '', accent, 10);
+      // Pinned top-left beside the rule. A Label left to the default alignment centres vertically,
+      // which put this row on top of the bottom-anchored title in a short letterbox band.
+      decorCode.style.horizontalAlign = 'left'; decorCode.style.verticalAlign = 'top';
       decorCode.style.marginLeft = '132px'; decorCode.style.marginTop = '11px';
       decorCode.style.fontWeight = 'bold'; decorCode.style.letterSpacing = '3px';
       // Panorama clips a panel's blur and text-shadow to the panel's OWN box, so a label that

@@ -255,9 +255,8 @@ R"CFJS(
       pw = Math.floor(pw); ph = Math.floor(ph);
       if (!finitePositive(pw) || !finitePositive(ph)) { hideDemoWorkspace(); return; }
       var ox = Math.max(0, Math.floor((areaW - pw) / 2));
-      // On the dock, not centred, as in the Camera Editor (UI audit P6, 2026-12): the spare height
-      // goes above the preview with the wordmark instead of leaving an empty band under it.
-      var oy = Math.max(0, Math.floor(areaH - ph));
+      // Centred both ways, as in the Camera Editor and Render workspaces.
+      var oy = Math.max(0, Math.floor((areaH - ph) / 2));
       var right = ox + pw, bottom = oy + ph;
 
       // Catcher frame: ring the preview so empty-space clicks are swallowed (no spectator
