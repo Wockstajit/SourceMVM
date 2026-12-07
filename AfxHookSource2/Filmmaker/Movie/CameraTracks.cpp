@@ -382,8 +382,12 @@ void CameraTracks_RunCommand(int argc, advancedfx::ICommandArgs* args, const cha
 		g_cuts.clear();
 		Save();
 	} else if (0 == _stricmp(a, "follow")) {
+		const char* how = argc >= 4 ? a3 : "toggle";
 		bool on = g_follow;
-		if (!ParseBoolArg(argc >= 4 ? a3 : "toggle", g_follow, &on)) { advancedfx::Warning("usage: %s camtracks follow [on|off|toggle]\n", cmd); return; }
+		if (0 == _stricmp(how, "on") || 0 == _stricmp(how, "1") || 0 == _stricmp(how, "true")) on = true;
+		else if (0 == _stricmp(how, "off") || 0 == _stricmp(how, "0") || 0 == _stricmp(how, "false")) on = false;
+		else if (0 == _stricmp(how, "toggle")) on = !g_follow;
+		else { advancedfx::Warning("usage: %s camtracks follow [on|off|toggle]\n", cmd); return; }
 		g_follow = on;
 		Save();
 		advancedfx::Message("[camtracks] follow cuts %s.\n", on ? "on: playback and Camera Path renders switch cameras at the cuts" : "off: the camera being edited plays alone");

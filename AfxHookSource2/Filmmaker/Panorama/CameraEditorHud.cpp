@@ -343,14 +343,14 @@ std::string CameraEditorHud::BuildStateJson() {
 	for (int i = 0; i < n; ++i) {
 		if (i) o << ',';
 		o << "{\"t\":" << mk[i].tick
-		  << ",\"fov\":" << Round2(mk[i].fov)
-		  << ",\"roll\":" << Round2(mk[i].roll)
+		  << ",\"fov\":" << r2(mk[i].fov)
+		  << ",\"roll\":" << r2(mk[i].roll)
 		  << ",\"ease\":" << (int)mk[i].ease << "}";
 	}
 	o << "]";
 	{
 		const float ipt = g_MirvTime.interval_per_tick_get();
-		o << ",\"tickRate\":" << Round2((ipt > 0.0f) ? 1.0 / (double)ipt : 64.0);
+		o << ",\"tickRate\":" << r2((ipt > 0.0f) ? 1.0 / (double)ipt : 64.0);
 	}
 	o << ",\"pauseAfterCapture\":" << (CameraPath_PauseAfterCapture() ? "true" : "false");
 	// The cameras (Cam A, Cam B, ...) and the cuts between them: the Path rail's CAMERAS card.
