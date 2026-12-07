@@ -8,6 +8,69 @@ This page covers the UI contract. The native mechanisms and reverse-engineering 
 in [cosmetics-overview.md](../cosmetics/cosmetics-overview.md) and
 [cosmetics-cs2-methodology-notes.md](../cosmetics/cosmetics-cs2-methodology-notes.md).
 
+The native Dear ImGui UI ([native-ui.md](../ui/native-ui.md)) has its own design of the same
+feature, **Camera › Customize player**, described in [Native UI section](#native-ui-section). It
+sends the same console lines as the modal. The rest of this page describes the Panorama modal.
+
+## Native UI section
+
+The section is one flow, top to bottom: pick a player, read their loadout, pick a slot, pick what
+goes in it, set its wear, and apply. It is written once and drawn by both layouts: in Studio the
+player list is the outliner column and the rest is the inspector; in Viewfinder the list is the
+flyout beside the inspector card.
+
+**Player list.** The players are grouped by side (Terrorists, then Counter-Terrorists, each with a
+count). A row shows a second line only when something sets the player apart: **Watching** (the
+player CS2 spectates), **Dead**, **Bot**, or **Changed** (this section applied a change to their
+loadout in this session, including the owner of a picked-up weapon). Dead players have a dimmed
+marker. Picking a row makes the player the target and puts the view on them, as in the modal.
+
+**Loadout.** Five compact rows (Agent, Primary, Secondary, Knife, Gloves), all visible at 1080p.
+Each row shows the slot, a small rarity dot (a ring for a stock item), the item with its weapon or
+family quiet and its finish strong ("AK-47 | **Redline**"), and the float. A row with a change that
+is not applied yet carries an accent dot. The selected row is the slot the picker below edits. A
+firearm slot the player does not carry says **Not carried** and cannot be selected. When the target
+holds a weapon picked up from another player, that row explains it in place: "Picked up from Juno.
+A new finish goes to Juno's loadout."
+
+**Picker.** Titled for the slot ("AK-47 finish", "Knife", "Gloves", "Agent"). A search that filters
+as you type sits beside one calm filter: rarity for a firearm, the family (Karambit, Sport Gloves,
+FBI, Default) for a knife, gloves or an agent. A search reaches every family, so the family filter
+rests while there is one. The list scrolls inside its own box and takes the room the rest of the
+inspector leaves. A row shows the rarity dot, the name, the rarity name (agents use their own
+ladder: Distinguished to Master), and a **Current** tag on what the player has in the demo now. The
+staged pick is highlighted. While the search has the keyboard, the up and down arrows step through
+the list. With nothing to show, the box says so and offers **Clear search** or **Show all
+rarities**. Esc clears the search.
+
+**Wear.** Shown for a finish (agents have none; a stock item says so). The row holds the named tier
+(a dropdown of only the tiers this finish reaches) and the exact float, which can be typed (Enter
+sets it). Below it is a slider across the finish's float range with the tier boundaries marked, and
+a lock at its end. Locked (the default) keeps the float within the finish's range; its tooltip
+names the range. Unlocked, it shows in the accent colour and the float can use the whole 0 to 1
+range.
+
+**Apply bar.** Under the wear, where the flow ends. It always says the state:
+
+| State | Bar |
+| --- | --- |
+| Nothing staged | "Nothing to apply", with **Reset to demo** |
+| Changes staged | "N changes not applied", with **Discard** and **Apply** |
+| Just applied | "Applied to the demo" for a few seconds, then "Your changes are in the demo" |
+| Reset asked | "Reset {player} to the demo's loadout?", with **Cancel** and **Reset** |
+
+The status line (Studio's viewer toolbar, Viewfinder's status card) shows a **Not applied** badge
+while changes are staged. Staged changes are dropped when the target or its loadout changes and
+when the section stops showing.
+
+**Bots.** A bot has no profile, so its loadout cannot be written. Its rows are shown dimmed with a
+note, and the picker and the apply bar are hidden. **All players** (Randomize agents, Apply agent
+to all players) still reaches bots; those actions write at once, and the group says so.
+
+The section's code is `AfxHookSource2/Filmmaker/Ui/Sections/Customize*.cpp`. The read model is
+`Ui/Model/CustomizeModel.h`, filled in game by `Ui/Host/ModelCustomize.cpp` and in the browser
+mockup by `UiMockupNative/standins/CustomizeStandin.cpp`.
+
 ## Current status
 
 Implemented:
@@ -71,7 +134,7 @@ the model they had while alive; new choices apply when the pawn is alive again.
 **Customize Player** button (`customizeReady`). The rules are engine-free in
 `Cosmetics/CustomizeTargetMath.h` and tested by `Automation/tests/customize-target-math-tests.cpp`.
 
-- **Who is watched comes from CS2's demo bar.** `CameraTimelineJs.h` reads
+- **Who is watched comes from CS2's demo bar.** `Movie/NativeDemoBar.h` reads
   `GetDemoControllerState()` and `GetDemoPlayers()` from the `HudDemoController` panel every frame
   and publishes them (`specstate`, `demoplayers`). In a GOTV demo the local observer reads mode 0
   and no target, and matching the camera against a pawn's eye only works in first person. That is
@@ -99,7 +162,7 @@ the model they had while alive; new choices apply when the pawn is alive again.
 
 ## The window
 
-`Panorama/CameraEditorCustomizeWindowJs.h` owns size, position and dragging.
+The retired Panorama modal described below was replaced by the native UI's Camera > Customize section (`Ui/Sections/`); its sizes and drag rules are kept here as the record of the old window, and the native section owns the current layout.
 
 | Size | Width | What shows |
 | --- | --- | --- |
@@ -111,9 +174,7 @@ the model they had while alive; new choices apply when the pawn is alive again.
   destroy it, and returning to full builds it again (`custShowsPreview()`).
 - Drag the window by its title bar (the grip dots or the title), never by the player button.
   `custClampPos()` keeps the 56px title bar on screen; the body may hang below the bottom edge.
-- Position and size last the session: the script publishes them as `custlayout`,
-  `CameraEditorHud` keeps them (`m_customizeLayout`), and every rebuild and both panels read them
-  back from the state (`customizeLayout`).
+- Position and size last the session.
 - The player menu hangs under the title. One column per team, full names, T in gold and CT in
   blue, dead players at 45% opacity with a `Dead` tag on the title when one is picked.
 - At full size the menu drops over the 3D preview, a native composition-layer panel that took the
@@ -138,8 +199,7 @@ splits each reseed into its parts.
 
 ## Wear control
 
-`wearSliderBlock()` in
-`AfxHookSource2/Filmmaker/Panorama/CameraEditorCustomizeJs.h` owns the float UI.
+The native Customize section (`Ui/Sections/`) owns the float UI.
 
 - The generated catalog carries `wearMin` and `wearMax` from the paint kit's
   `wear_remap_min/max`.
@@ -151,8 +211,7 @@ splits each reseed into its parts.
 - **CAP ON** enforces the finish's legal range. **CAP OFF** exposes the full 0..1 range.
 - The cap flag and float are stored per slot and selected finish in `custItemWear`, so switching
   away and back restores the staged value.
-- The bar is driven by the editor's OS-cursor pipe (`attachCursorDrag` in `CameraEditorWidgetsJs.h`),
-  like the inspector sliders: a click jumps to the point under the pointer and a drag maps the
+- The bar works like the inspector sliders: a click jumps to the point under the pointer and a drag maps the
   pointer across the rail. The native Slider is only value storage and the fallback drag when the
   pipe is unavailable. While Customize is open, only its own bars (`__modal`) can claim a press,
   so a click on a wear bar cannot also move an inspector slider hidden under the modal.
@@ -167,7 +226,7 @@ The mapping and interaction invariants are exercised by
 Source data:
 
 - `AfxHookSource2/Filmmaker/Data/cosmetics.json`
-- `AfxHookSource2/Filmmaker/Panorama/CameraEditorCosmeticsCatalog.inc`
+- `AfxHookSource2/Filmmaker/Cosmetics/CosmeticsCatalog.inc`
 
 Regenerate from current CS2 game data:
 
@@ -190,13 +249,9 @@ All paths below are under `AfxHookSource2/Filmmaker/`.
 
 | Surface | Owner |
 | --- | --- |
-| Modal, slot list, picker panes, staged state, wear UI | `Panorama/CameraEditorCustomizeJs.h` |
-| 3D preview wiring and fallback | `Panorama/CameraEditorCustomizePreviewJs.h` |
-| Player menu, target chrome, the per-frame pass both panels run (`customizeFrame()`) | `Panorama/CameraEditorCustomizePlayersJs.h` |
-| Window sizes, drag, session layout | `Panorama/CameraEditorCustomizeWindowJs.h` |
-| Modal input/state bridge; the modal over Config (`RunCustomizeOverConfig`) | `Panorama/CameraEditorHud.{h,cpp}` |
-| Config's button and `config customize` | `Panorama/ConfigHud.cpp`, `ConfigHudJs.h` |
-| Demo bar read and native spectate | `Panorama/CameraTimelineJs.h`, `CameraTimelineHud.{h,cpp}` |
+| Customize section: slot list, picker panes, staged state, wear UI, player menu | `Ui/Sections/` (Camera > Customize), models in `Ui/Host/ModelCustomize.cpp` |
+| Config's button and `editor customize` | `CameraEditorCommand.cpp`, `Ui/Host/NativeUiHost.cpp` |
+| Demo bar read and native spectate | `Movie/NativeDemoBar.h` |
 | Target, roster, picks, last-alive loadouts | `Cosmetics/CustomizeTarget.{h,cpp}`, rules in `CustomizeTargetMath.h` |
 | Loadout reads | `Cosmetics/CosmeticUiQueries.{h,cpp}` |
 | Console grammar | `Cosmetics/CosmeticCommands.cpp` |
@@ -207,9 +262,7 @@ All paths below are under `AfxHookSource2/Filmmaker/`.
 | Paused preview: pawn visibility | `Panorama/PreviewRenderFlag.{h,cpp}` (`mvm_previewvis`) |
 | Preview instrumentation | `Panorama/PreviewSceneProbe.{h,cpp}` (`mvm_previewprobe`), `PreviewAnimClock.{h,cpp}` (disproven clock harness) |
 
-Panorama runs on the main/UI thread. While the modal is open, the native input path captures raw
-keyboard characters and wheel input, queues them, and dispatches them to the Panorama helpers from
-`CameraEditorHud`. They must never reach demo controls.
+While the section is open, keyboard and wheel input go to the native UI and must never reach demo controls.
 
 ## Layout (design 7b, "always-open picker")
 
@@ -309,7 +362,7 @@ and the handle.
 
 ## Type
 
-Named steps live in the `TYPE` scale in `CameraEditorCustomizeJs.h`; the 7b layout writes its own
+Named steps live in the native UI's type scale; the 7b layout (the retired Panorama modal) wrote its own
 design sizes inline (10px captions, 12-13px names). Glyphs (`›`, `✔`, `✕`) are icons sized by their box.
 
 Copy is stored in **natural case** and uppercased with `text-transform`. `custTitleName` and
@@ -365,7 +418,7 @@ trust it. Trusting it would show two visible bugs:
 
 Contraband is tier 7 and CS2 spells it `immortal` in `paint_kits_rarity`; the M4A4 | Howl is the
 only one, and it reaches tier 7 through that fallback because it ships in no rarity-suffixed list.
-`RARITY` in `CameraEditorCustomizeJs.h` and `RARITY_MAP` in the generator must stay in sync.
+The rarity table in the native Customize section and `RARITY_MAP` in the generator must stay in sync.
 
 `Automation/tests/panorama-interaction-layout-tests.mjs` asserts all of this against the *generated*
 catalog, so a regeneration that reintroduces either bug fails there rather than in-game.

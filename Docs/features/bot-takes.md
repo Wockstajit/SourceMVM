@@ -63,6 +63,28 @@ keeps those per SteamID and a bot has none, so each performer gets a made-up one
 (`PerformerSteamId`). It is written to the player and to each gun, so it is in the demo. The same take
 keeps the same id, so its Customize choices stay with it.
 
+## The Bots section and the private-match layout
+
+The native **Config → Bots** section has five cards, in the order a test goes:
+
+- **Takes**: what the bots are doing (a dot, the state, a clock and a progress bar), then Record, Stop
+  and Play with their keys (the next move is the accent one), Loop, one row per take with a switch that
+  leaves it out of the next pass, **Only this take** and **Turn all on**, and the selected take: rename
+  (Enter or **Rename**), delete (the bin asks in place first), team, delay, **Never fires**, player
+  model, a gun swap per recorded gun, and its animation.
+- **Playback**: Loop, Stay on the path, **Save** and **Load** for the scene file, **Clear all takes**
+  (asks first, runs `takes clear`, so the bots leave) and **Record demo**.
+- **Actors and animations**: Place actor where looking, Third-person preview, then the animation picker.
+- **Solid objects** and **Gun randomness**.
+
+In a private match the UI is a test layout of cards you can drag by their empty space (a double click puts
+one back). The test bar names the map and shows what the bots are doing, Record, Stop and Play, **Loop**,
+a **Takes** chip that shows or hides the takes card, who has the mouse (**G**), the display menu and
+**Exit** (**Insert** opens the menu again). The takes card sits beside whichever section is open, so a
+change in Effects or Look and the take it affects are on screen together. The Bots entry in the dock wears
+a dot while a take records or a pass plays. A number that changes (the clock, the take count, the page
+number) is drawn in tabular figures inside a slot sized for its widest reading, so it moves nothing else.
+
 ## Solid objects
 
 In **ENVIRONMENT → Scene objects**, select a placed CS2 asset and turn on **Solid**. You and the bots
@@ -76,8 +98,8 @@ removes it, it is sent again. Effects have no hull and cannot be solid.
 ## Gun randomness
 
 **BOTS → Gun randomness** applies to you and the bots. The card's **Reset** turns No random spread
-off and puts Recoil randomness back to 100%. Record and play's Reset is Loop off and Stay on the
-path Auto, and Solid objects' Reset is New props are solid off; none of them touches a take or a
+off and puts Recoil randomness back to 100%. Playback's Reset is Loop off and Stay on the path
+Auto, and Solid objects' Reset is New props are solid off; none of them touches a take or a
 prop that is already placed.
 
 - **No random spread** is `weapon_accuracy_nospread`. Bullets go exactly where the gun points. Recoil
@@ -127,8 +149,9 @@ Everything in the panel is `mirv_filmmaker takes ...`. `mirv_filmmaker takes hel
 | `Filmmaker/Takes/TakesMath.h` | Engine-free: the command rewrite, the scene clock, the file format. `Automation/tests/takes-math-tests.cpp` |
 | `Filmmaker/Takes/TakesServer.cpp` | The only door into `server.dll`: signatures, detours, entities |
 | `Filmmaker/Takes/Takes.cpp` | Recording, the pass state machine, objects, settings, commands, panel state |
-| `Filmmaker/Takes/TakesHud.cpp` | The status line at the top of the screen |
-| `Filmmaker/Panorama/ConfigHudBotsTabJs.h` | The BOTS tab |
+| `Filmmaker/Ui/Huds/TakesLineHud.cpp` | The status line at the top of the screen (native UI) |
+| `Filmmaker/Takes/TakesHud.cpp` | Switches CS2's HudAlerts banner off while the line shows (no panel of its own) |
+| `Filmmaker/Ui/Sections/` (the Bots section, `BotsPicker.cpp`) | The BOTS tab |
 
 Commands are stored as `CSGOUserCmdPB` wire bytes, not as C++ structs. The wire format survives game
 updates, and `RewriteCmdForBot` changes what must change (tick, pawn, weapon, shoot position) without

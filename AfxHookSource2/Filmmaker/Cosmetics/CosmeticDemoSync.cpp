@@ -8,6 +8,9 @@
 #include "CosmeticOverrideSystem.h"
 
 #include "../Debug/MvmDebugLog.h"
+
+#include <algorithm>
+#include <iterator>
 #include "../Movie/DemoScrub.h"               // a scrub owns the play state: no seek hold
 #include "../Render/RenderSessionDriver.h"    // a render holds its own landing: no seek hold
 
@@ -197,7 +200,58 @@ void CosmeticOverrideSystem::DetectDemoSeekEarly() {
 	m_demoPlayingLastFrame = !DemoIsPaused(); // read by the NEXT detection: was the seek made while playing?
 }
 
+void CosmeticOverrideSystem::ScopeNextNudgeTo(uint64_t steamId) {
+	if (steamId == 0) return;
+	if (std::find(m_nudgeScope.begin(), m_nudgeScope.end(), steamId) == m_nudgeScope.end())
+		m_nudgeScope.push_back(steamId);
+	m_scopeArmed = true;
+}
+
+// Takes the pending scope for the nudge that fires now.
+static void TakeScope(std::vector<uint64_t>& pending, bool& pendingAll, std::vector<uint64_t>& active, bool& activeAll) {
+	active = std::move(pending);
+	activeAll = pendingAll || active.empty();
+	pending.clear();
+	pendingAll = false;
+}
+
+void CosmeticOverrideSystem::ForgetNudgeApplyState(bool gloves, bool knives, bool meshes) {
+	if (m_activeNudgeScopeAll) {
+		InvalidateAgentStates();
+		if (gloves) {
+			m_gloveState.clear();
+			m_lastGloveSpectatedSid = 0;
+		}
+		if (knives) m_knifeSwapState.clear();
+		if (meshes) m_weaponMeshState.clear();
+	} else {
+		for (uint64_t sid : m_activeNudgeScope) {
+			m_agentState.erase(sid);
+			if (gloves) {
+				m_gloveState.erase(sid);
+				if (m_lastGloveSpectatedSid == sid) m_lastGloveSpectatedSid = 0;
+			}
+			if (knives) m_knifeSwapState.erase(sid);
+		}
+		if (meshes)
+			for (auto it = m_weaponMeshState.begin(); it != m_weaponMeshState.end();) {
+				const uint64_t owner = it->second.owner;
+				const bool ours = owner == 0
+					|| std::find(m_activeNudgeScope.begin(), m_activeNudgeScope.end(), owner) != m_activeNudgeScope.end();
+				it = ours ? m_weaponMeshState.erase(it) : std::next(it);
+			}
+	}
+	if (MvmDebugLog_Active())
+		MvmDebugLog_Linef("cosmetics.nudge.scope", "forget all=%d players=%d gloves=%d knives=%d meshes=%d meshLeft=%d",
+			m_activeNudgeScopeAll ? 1 : 0, (int)m_activeNudgeScope.size(), gloves ? 1 : 0, knives ? 1 : 0, meshes ? 1 : 0,
+			(int)m_weaponMeshState.size());
+}
+
 void CosmeticOverrideSystem::RequestApplyNudge() {
+	// A request that named no player (clear all, agents for everyone, a composite retry) widens the
+	// pending nudge to everyone.
+	if (!m_scopeArmed) m_nudgeScopeAll = true;
+	m_scopeArmed = false;
 	RequestCompositeRefresh();
 	// A seek hold is already pausing for a composite pass and resumes into live frames afterwards;
 	// the burst armed above extends it (SeekRefreshPending). A second pause after it would be noise.
@@ -259,17 +313,21 @@ void CosmeticOverrideSystem::CommitLivePicks() {
 	const bool recording = RecorderOwnsPlayback();
 	if (!paused && (recording || !timedOut))
 		return;
-	for (const PendingLivePick& pick : m_livePicks)
+	std::vector<uint64_t> pickedBy;
+	for (const PendingLivePick& pick : m_livePicks) {
 		if (pick.knife)
 			SetKnife(pick.steamId, pick.defIndex, pick.paintKit, pick.wear, pick.seed);
 		else
 			SetWeapon(pick.steamId, pick.defIndex, pick.paintKit, pick.wear, pick.seed, pick.statTrak);
+		if (std::find(pickedBy.begin(), pickedBy.end(), pick.steamId) == pickedBy.end()) pickedBy.push_back(pick.steamId);
+	}
 	const int committed = (int)m_livePicks.size();
 	m_livePicks.clear();
 	m_livePickRequestFrame = 0;
 	if (!paused) {
 		m_nudgePhase = 0;
 		// The pause never took (e.g. playback was stopped meanwhile): fall back to the nudge path.
+		for (uint64_t sid : pickedBy) ScopeNextNudgeTo(sid);
 		RequestApplyNudge();
 		if (MvmDebugLog_Active())
 			MvmDebugLog_LinefAlways("cosmetics.livepick", "COMMIT without pause (timed out) picks=%d", committed);
@@ -277,7 +335,10 @@ void CosmeticOverrideSystem::CommitLivePicks() {
 	}
 	// This paused frame applies attributes, the native mesh selection and the direct composite together
 	// (RunFrame, right after this); MaybeFireTickNudge phase 2 then settles the material and resumes.
-	m_weaponMeshState.clear();
+	// Only the picking players' guns go back through the native mesh selection.
+	m_activeNudgeScope = pickedBy;
+	m_activeNudgeScopeAll = pickedBy.empty();
+	ForgetNudgeApplyState(/*gloves=*/false, /*knives=*/false, /*meshes=*/true);
 	m_postNudgeMeshRefreshPending = true;
 	m_pauseCompositeDoneFrame = 0;
 	m_nudgePlayStartFrame = m_frameCounter;
@@ -403,11 +464,7 @@ void CosmeticOverrideSystem::MaybeFireTickNudge() {
 			// Re-assert the override onto whatever entities the play-out left us with. Do NOT re-arm a
 			// composite burst here: demo_pause is queued from a frame that can still report "playing",
 			// and UpdateComposite on that frame hangs CS2. The burst is consumed during the play-out.
-			InvalidateAgentStates();
-			m_gloveState.clear();
-			m_lastGloveSpectatedSid = 0;
-			m_knifeSwapState.clear();
-			m_weaponMeshState.clear();
+			ForgetNudgeApplyState(/*gloves=*/true, /*knives=*/true, /*meshes=*/true);
 			m_compositeBurstRemaining = 0;
 			if (m_nudgeWasPaused && !paused && g_pEngineToClient)
 				g_pEngineToClient->ExecuteClientCmd(0, "demo_pause", true);
@@ -464,10 +521,9 @@ void CosmeticOverrideSystem::MaybeFireTickNudge() {
 		// gets its mesh switched and never its texture: the direct composite is paused-only (it hung
 		// CS2 during live packets in July 2026), so the gun kept the old look until a seek (measured
 		// 2026-09-28). Pause, let one paused frame composite onto the new mesh, then resume.
-		InvalidateAgentStates();
-		m_gloveState.clear();
-		m_lastGloveSpectatedSid = 0;
-		m_weaponMeshState.clear();          // re-run the native mesh selection onto the paused frame
+		TakeScope(m_nudgeScope, m_nudgeScopeAll, m_activeNudgeScope, m_activeNudgeScopeAll);
+		// Re-run the native mesh selection onto the paused frame, for the changed players only.
+		ForgetNudgeApplyState(/*gloves=*/true, /*knives=*/false, /*meshes=*/true);
 		m_postNudgeMeshRefreshPending = true; // RunFrame: mesh write + composite on the paused frame
 		m_pauseCompositeDoneFrame = 0;
 		m_nudgePlayStartFrame = m_frameCounter;
@@ -482,10 +538,9 @@ void CosmeticOverrideSystem::MaybeFireTickNudge() {
 	// Paused: briefly resume so the engine renders real frames (the only thing that makes a body
 	// model / glove / mesh swap re-evaluate), then re-pause after ~m_tickNudgeTicks ticks -- exactly
 	// "let the game play ~10 ticks" done automatically. Clear the per-pawn apply gates so the
-	// override re-fires onto any entities the play-out recreates.
-	InvalidateAgentStates();
-	m_gloveState.clear();
-	m_lastGloveSpectatedSid = 0;
+	// override re-fires onto any entities the play-out recreates (the changed players' only).
+	TakeScope(m_nudgeScope, m_nudgeScopeAll, m_activeNudgeScope, m_activeNudgeScopeAll);
+	ForgetNudgeApplyState(/*gloves=*/true, /*knives=*/false, /*meshes=*/false);
 	m_nudgeWasPaused = true;
 	m_nudgeSawResume = false;
 	m_nudgePauseIssued = false;

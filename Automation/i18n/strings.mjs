@@ -169,6 +169,183 @@ export function collect(files = scriptFiles()) {
   return { keys, problems };
 }
 
+// ---- The native UI (C++ / Dear ImGui) --------------------------------------------------------
+//
+// AfxHookSource2/Filmmaker/Ui/** writes T("..."), TF("...", args), TN(n, "one", "other") and the
+// identity marker TX("...") (UiText.h). TX marks a literal that is translated later: a struct
+// table's label, a helper's tooltip argument. The collector reads the literals of all four. A call
+// whose first argument is not a literal (T(var), T(row.label)) is legal in C++, because the text
+// reached the variable through a TX literal, so it is skipped and is not a problem.
+//
+// It is a scanner, not a parser: it skips comments and character literals, joins adjacent string
+// literals ("a" "b"), and decodes escapes the way the compiler does. \xNN is one byte, so a run
+// such as "\xC2\xB7" is decoded as UTF-8 (the middle dot), not as two characters.
+export const NATIVE_DIRS = ['AfxHookSource2/Filmmaker/Ui'];
+
+// Files outside Ui/ whose English text the native UI shows. CameraPath.cpp raises the on-screen
+// path notices with Notify("..."); MarkerHud draws them through T(), so each literal is a key.
+export const NATIVE_EXTRA_FILES = [
+  'AfxHookSource2/Filmmaker/Movie/CameraPath.cpp',
+  'AfxHookSource2/Filmmaker/Movie/SceneKeyframeCatalog.cpp',   // the Scene keys labels and group titles (TX)
+  'AfxHookSource2/Filmmaker/EffectNodes/EffectNodesMath.h',    // the Nodes graph's refused-wire reasons (TX)
+];
+
+export function nativeFiles() {
+  const files = [];
+  const walk = (dir) => {
+    const abs = path.join(REPO, dir);
+    if (!fs.existsSync(abs)) return;
+    for (const ent of fs.readdirSync(abs, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      const rel = dir + '/' + ent.name;
+      if (ent.isDirectory()) walk(rel);
+      else if (/\.(cpp|h)$/.test(ent.name)) files.push(rel);
+    }
+  };
+  for (const dir of NATIVE_DIRS) walk(dir);
+  for (const f of NATIVE_EXTRA_FILES) if (fs.existsSync(path.join(REPO, f))) files.push(f);
+  return files;
+}
+
+// One C++ string literal starting at src[at] === '"'. -> { value, end } or null. Bytes come from
+// \xNN and octal escapes; everything else is appended as UTF-8 text, then the whole run is decoded.
+function readCppString(src, at) {
+  const bytes = [];
+  const push = (text) => { for (const b of Buffer.from(text, 'utf8')) bytes.push(b); };
+  let i = at + 1;
+  for (; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '"') return { value: Buffer.from(bytes).toString('utf8'), end: i + 1 };
+    if (ch === '\n') return null;
+    if (ch !== '\\') { push(ch === '\r' ? '' : src.codePointAt(i) > 0xFFFF ? src.slice(i, ++i + 1) : ch); continue; }
+    const next = src[++i];
+    if (next === 'n') bytes.push(0x0A);
+    else if (next === 't') bytes.push(0x09);
+    else if (next === 'r') bytes.push(0x0D);
+    else if (next === 'x') {
+      let hex = '';
+      while (/[0-9a-fA-F]/.test(src[i + 1] || '')) hex += src[++i];
+      bytes.push(parseInt(hex || '0', 16) & 0xFF);
+    } else if (next === 'u') { push(String.fromCodePoint(parseInt(src.substr(i + 1, 4), 16))); i += 4; }
+    else if (next === 'U') { push(String.fromCodePoint(parseInt(src.substr(i + 1, 8), 16))); i += 8; }
+    else if (/[0-7]/.test(next)) {
+      let oct = next;
+      while (oct.length < 3 && /[0-7]/.test(src[i + 1] || '')) oct += src[++i];
+      bytes.push(parseInt(oct, 8) & 0xFF);
+    } else push(next);
+  }
+  return null;
+}
+
+// "a" "b" (with comments or blank space between) is one literal. -> { value, end } or null.
+function readCppLiteralRun(src, at) {
+  let i = skipCppSpace(src, at);
+  if (src[i] !== '"') return null;
+  let value = '';
+  for (;;) {
+    const lit = readCppString(src, i);
+    if (!lit) return null;
+    value += lit.value;
+    i = skipCppSpace(src, lit.end);
+    if (src[i] !== '"') break;
+  }
+  return { value, end: i };
+}
+
+function skipCppSpace(src, i) {
+  for (;;) {
+    while (i < src.length && /\s/.test(src[i])) i++;
+    if (src[i] === '/' && src[i + 1] === '/') { const nl = src.indexOf('\n', i); i = nl < 0 ? src.length : nl; continue; }
+    if (src[i] === '/' && src[i + 1] === '*') { const e = src.indexOf('*/', i + 2); i = e < 0 ? src.length : e + 2; continue; }
+    return i;
+  }
+}
+
+// Skips the count argument of TN up to its top-level comma. -> index of the comma, or -1.
+function skipCppExpression(src, at) {
+  let depth = 0;
+  for (let i = at; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '"') { const lit = readCppString(src, i); if (!lit) return -1; i = lit.end - 1; continue; }
+    if (ch === "'") { i = skipCharLiteral(src, i) - 1; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') { if (depth === 0) return -1; depth--; }
+    else if (ch === ',' && depth === 0) return i;
+  }
+  return -1;
+}
+
+function skipCharLiteral(src, at) {
+  for (let i = at + 1; i < src.length; i++) {
+    if (src[i] === '\\') { i++; continue; }
+    if (src[i] === "'" || src[i] === '\n') return i + 1;
+  }
+  return src.length;
+}
+
+// -> { keys: Map(key -> { plural, files:Set }), problems: [{file, line, text}] }
+export function collectNative(files = nativeFiles()) {
+  const keys = new Map();
+  const problems = [];
+  for (const file of files) {
+    const src = fs.readFileSync(path.join(REPO, file), 'utf8');
+    const add = (key, plural) => {
+      if (!keys.has(key)) keys.set(key, { plural, files: new Set() });
+      keys.get(key).files.add(file);
+    };
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '/' && src[i + 1] === '/') { i = src.indexOf('\n', i); if (i < 0) break; continue; }
+      if (ch === '/' && src[i + 1] === '*') { i = src.indexOf('*/', i + 2) + 1; if (i <= 0) break; continue; }
+      if (ch === '"') { const lit = readCppString(src, i); if (lit) i = lit.end - 1; continue; }
+      if (ch === "'") { i = skipCharLiteral(src, i) - 1; continue; }
+      if (ch !== 'T' && ch !== 'P' && ch !== 'N') continue;
+      if (i > 0 && /[\w$.>:]/.test(src[i - 1])) continue;   // a name, a member (v.T, p->T) or a scope (Ui::T is the call)
+      // Plural(n, one, other) in the render section is a thin wrapper over TN, so it reads like TN.
+      // Notify("...") is CameraPath's on-screen notice, drawn through T() by MarkerHud.
+      // PN(idx, "label", ...) and PB(idx, "label") are the Nodes parameter rows (NodesData.cpp); the label is
+      // the second argument and Info() translates it.
+      const name = ch === 'P' ? (src.startsWith('Plural', i) ? 'Plural' : src.startsWith('PN', i) ? 'PN' : src.startsWith('PB', i) ? 'PB' : '')
+        : ch === 'N' ? (src.startsWith('Notify', i) ? 'Notify' : '')
+        : src.startsWith('TN', i) ? 'TN' : src.startsWith('TF', i) ? 'TF' : src.startsWith('TX', i) ? 'TX' : 'T';
+      if (!name) continue;
+      const open = skipCppSpace(src, i + name.length);
+      if (src[open] !== '(') continue;
+      if (name === 'PN' || name === 'PB') {
+        const comma = skipCppExpression(src, open + 1);
+        const label = comma >= 0 ? readCppLiteralRun(src, comma + 1) : null;
+        if (!label || !/[,)]/.test(src[label.end])) continue;   // the macro's own definition line
+        add(label.value, false);
+        i = label.end - 1;
+      } else if (name !== 'TN' && name !== 'Plural') {
+        const arg = readCppLiteralRun(src, open + 1);
+        if (!arg || !/[,)]/.test(src[arg.end])) continue;   // T(var): the text came from a TX literal
+        add(arg.value, false);
+        i = arg.end - 1;
+      } else {
+        const comma = skipCppExpression(src, open + 1);
+        const one = comma >= 0 ? readCppLiteralRun(src, comma + 1) : null;
+        const other = one && src[one.end] === ',' ? readCppLiteralRun(src, one.end + 1) : null;
+        if (!other || !/[,)]/.test(src[other.end])) continue;   // TN(n, oneVar, otherVar)
+        add(pluralKey(one.value, other.value), true);
+        i = other.end - 1;
+      }
+    }
+  }
+  return { keys, problems };
+}
+
+// The whole catalog: the Panorama scripts plus the native UI. A key both use is one entry.
+export function collectAll() {
+  const pano = collect();
+  const native = collectNative();
+  const keys = new Map(pano.keys);
+  for (const [key, info] of native.keys) {
+    if (!keys.has(key)) keys.set(key, { plural: info.plural, files: new Set() });
+    for (const f of info.files) keys.get(key).files.add(f);
+  }
+  return { keys, problems: [...pano.problems, ...native.problems], native: native.keys };
+}
+
 export function placeholders(text) {
   return [...new Set(String(text).match(/\{\d\}/g) || [])].sort();
 }

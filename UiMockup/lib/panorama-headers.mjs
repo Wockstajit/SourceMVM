@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const RAW_OPEN = /R"([A-Za-z0-9_]*)\(/g;
-// A fragment is a *Js.h header or a generated *.inc data file. CameraEditorCosmeticsCatalog.inc is
+// A fragment is a *Js.h header or a generated *.inc data file. ../Cosmetics/CosmeticsCatalog.inc is
 // the catalog the Customize modal is built from; skipping it left the browser on the 5-item stub.
 // A script outside Panorama/ (PlayMenu) reaches a shared fragment with one `../Dir/` step. File
 // names are unique across those folders, so the markers below carry the name alone.
@@ -70,11 +70,20 @@ export const INC_OPEN_RE = /\/\* >>> ([A-Za-z0-9_]+(?:Js\.h|\.inc)) \*\//g;
 export const INC_CLOSE_RE = /\/\* <<< ([A-Za-z0-9_]+(?:Js\.h|\.inc)) \*\//g;
 export const TRAILER_RE = /\n?\/\/# sourceURL=mvm\/[A-Za-z0-9_-]+\.js\n?$/;
 
-// Where a header named in a marker lives: beside the surface's own scripts, or in Panorama/ when
-// it is a shared fragment a PlayMenu script included from there.
+// Where a header named in a marker lives: beside the surface's own scripts, in Panorama/ when it is
+// a shared fragment a PlayMenu script included from there, or in a folder beside Panorama/ (the
+// generated Cosmetics/CosmeticsCatalog.inc).
 export function headerPath(sourceDir, panoDir, file) {
   const own = path.join(sourceDir, file);
-  return sourceDir === panoDir || fs.existsSync(own) ? own : path.join(panoDir, file);
+  if (fs.existsSync(own)) return own;
+  const shared = path.join(panoDir, file);
+  if (fs.existsSync(shared)) return shared;
+  const parent = path.dirname(panoDir);
+  for (const d of fs.readdirSync(parent, { withFileTypes: true })) {
+    const p = path.join(parent, d.name, file);
+    if (d.isDirectory() && fs.existsSync(p)) return p;
+  }
+  return own;
 }
 
 export function segMarker(file, n) { return `/* @mvm:seg ${file}#${n} */\n`; }
@@ -100,7 +109,10 @@ export function flatten(panoDir, file, stack = [], sharedDir = null) {
       out.push(src.slice(t.bodyStart, t.bodyEnd).replace(/\r\n/g, '\n'));
     } else {
       out.push(`/* >>> ${t.name} */`);
-      const dir = t.rel ? (sharedDir || path.join(panoDir, t.rel)) : panoDir;
+      // A `../Dir/` include is read from that folder when it is there (Cosmetics/CosmeticsCatalog.inc),
+      // otherwise from sharedDir.
+      const relDir = t.rel ? path.join(panoDir, t.rel) : panoDir;
+      const dir = t.rel && sharedDir && !fs.existsSync(path.join(relDir, t.name)) ? sharedDir : relDir;
       out.push(flatten(dir, t.name, [...stack, file], sharedDir));
       out.push(`/* <<< ${t.name} */`);
     }

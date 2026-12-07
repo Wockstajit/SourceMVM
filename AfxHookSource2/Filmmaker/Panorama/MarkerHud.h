@@ -1,15 +1,13 @@
 #pragma once
 
-// MarkerHud: the BO2-inspired "CAMERA MARKER #N" edit menu, rendered with CS2's
-// native Panorama in the in-game HUD context. Same proven pattern as MovieHud:
-// pin a PanoramaBridge to the HUD panel, build the panel once, push a small state
-// JSON each frame, and let JS buttons drive actions via console commands
-// (mirv_filmmaker marker ...). Visibility follows CameraPath::MenuOpen() (opened
-// by F when aiming at a marker; closed by the Done button / ESC hint).
+// MarkerHud: the camera path preview's clean frame in CS2's own HUD. The marker card and prompt banner
+// are drawn by the native UI (Ui/Huds/MarkerHud.cpp). What is left here: while a path preview has
+// the HUD hidden (Tab, CameraPath::PreviewHudHidden), every panel in CS2's HUD context is switched off,
+// and switched back on when it ends. Those are Panorama panels, and no engine switch clears all of
+// them (the HUD views live in the timeline's Panorama script), so this stays a small Panorama script
+// with nothing of its own on screen.
 
 #include "PanoramaBridge.h"
-
-#include <string>
 
 namespace Filmmaker {
 
@@ -19,17 +17,9 @@ public:
 	void RunFrame();
 
 private:
-	void* FindRoot();
-	bool BuildIfNeeded();
-	void Teardown();
-	std::string BuildStateJson();
-
 	PanoramaBridge m_bridge;
-	void* m_hudPanel = nullptr; // HUD context we built against (rebuild if it changes)
-	void* m_root = nullptr;     // #MarkerHudRoot
-	short m_symState = -1;
-	bool m_built = false;
-	std::string m_lastJson;
+	void* m_hudPanel = nullptr; // HUD context the panels were hidden in
+	bool m_hidden = false;      // the panels are hidden there now
 };
 
 MarkerHud& MarkerHudRef();

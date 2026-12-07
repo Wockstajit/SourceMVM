@@ -2,7 +2,6 @@
 #include "SceneEditor.h"
 #include "SceneEditorMath.h"
 
-#include "../Panorama/ConfigHud.h"
 #include "../MvmTest.h"
 #include "../Environment/EnvironmentScene.h"
 #include "../Environment/EnvironmentGizmoMath.h"
@@ -58,7 +57,8 @@ struct State {
 	bool dragging = false;
 	bool dragTurn = false;
 	int dragTrack = -1;
-	bool catalogRequested = false;
+	bool catalogRequested = false;     // the Panorama editor's one-shot (TakeCatalogRequested)
+	bool catalogAsked = false;         // stays set (CatalogRequested): the native UI keeps the catalog
 	Environment::GizmoDrag gizmoDrag;
 	float dragBeforePos[3] = {0.f, 0.f, 0.f};
 	float dragBeforeYaw = 0.f;
@@ -208,7 +208,7 @@ void SetEnabled(bool enabled) {
 			advancedfx::Warning("sceneeditor: start a private match first\n");
 			return;
 		}
-		if (ConfigHud_Enabled()) ConfigHudRef().SetEnabled(false);
+		// Its UI is the native Config > Scene section: nothing to close or open here.
 		MvmTest_EnsureArmed();
 		g.enabled = true;
 		g.cursor = true;
@@ -319,6 +319,8 @@ bool TakeCatalogRequested() {
 	return true;
 }
 
+bool CatalogRequested() { return g.catalogAsked; }
+
 void RunMainThreadFrame() {
 	if (!g.enabled) return;
 	if (!Takes::Available()) {
@@ -345,45 +347,142 @@ void Shutdown() {
 	if (g.enabled) SetEnabled(false);
 }
 
-std::string BuildStateJson() {
+void Snapshot(View &v) {
 	Takes::Scene sc;
 	int liveTick = 0; bool playing = false, rec = false, loop = false; std::string phase;
 	Takes::SnapshotScene(sc, liveTick, playing, rec, loop, phase);
 	const float rate = sc.tickRate > 0.f ? sc.tickRate : 64.f;
-	const int lengthTicks = (std::max)(1, Takes::SceneLengthTicks(sc));
 	const int effTick = playing ? liveTick : g.scrubTick;
 
 	Environment::Matrix vp{};
 	Environment::Vec3 eye{};
 	const bool haveCam = Environment::RenderedCamera(vp, eye);
 	const ActorAnim::Library &lib = ActorAnim::GetLibrary();
+	auto P = [](const auto &q) { View::Pt p; p.x = float(q.x); p.y = float(q.y); p.visible = bool(q.visible); return p; };
 
+	v = View();
+	v.enabled = g.enabled;
+	v.streamRecording = AfxStreams_RecordingCapturesAfterUi();
+	v.cursor = g.cursor;
+	v.flyCam = g.flyCam;
+	v.playing = playing;
+	v.recording = rec;
+	v.loop = loop;
+	v.phase = phase;
+	v.status = g.statusMsg;
+	v.tickRate = rate;
+	v.playheadTick = effTick;
+	v.lengthTicks = (std::max)(1, Takes::SceneLengthTicks(sc));
+	v.scrubActive = g.scrubActive;
+	v.rotate = g.gizmoMode == GizmoMode::Rotate;
+	v.graphView = g.viewMode == ViewMode::Graph;
+	v.channel = View::Channel(int(g.channel));
+	v.selKind = g.selKind == SelKind::Track ? View::Sel::Track : (g.selKind == SelKind::Prop ? View::Sel::Prop : View::Sel::None);
+	v.selTrack = g.selTrack;
+	v.selProp = g.selPropId;
+	v.dragging = g.dragging;
+	v.dragTurn = g.dragTurn;
+
+	v.tracks.reserve(sc.tracks.size());
+	for (const Takes::Track &t : sc.tracks) {
+		const TrackVisualPath vpPath = BuildTrackVisualPath(t, rate, &lib, effTick, 48);
+		View::Track k;
+		k.name = t.name;
+		k.team = int(t.team);
+		k.enabled = t.enabled;
+		k.holdFire = t.holdFire;
+		k.placedActor = t.placedActor;
+		k.delayTicks = t.delayTicks;
+		k.durationTicks = int(t.ticks.size());
+		for (int a = 0; a < 3; ++a) k.offsetPos[a] = t.offsetPos[a];
+		k.offsetYaw = t.offsetYaw;
+		k.startYaw = vpPath.startYaw;
+		k.hasAirborneArc = vpPath.hasAirborneArc;
+		if (haveCam && vpPath.valid) {
+			k.projected = true;
+			k.startScreen = P(Environment::GizmoProject(vp, {vpPath.scrubPos[0], vpPath.scrubPos[1], vpPath.scrubPos[2] + 74.f}));
+			k.scrubScreen = P(Environment::GizmoProject(vp, {vpPath.scrubPos[0], vpPath.scrubPos[1], vpPath.scrubPos[2] + 34.f}));
+			k.endScreen = P(Environment::GizmoProject(vp, {vpPath.endPos[0], vpPath.endPos[1], vpPath.endPos[2] + 32.f}));
+		}
+		k.cues.reserve(t.animCues.size());
+		for (const auto &c : t.animCues) {
+			const ActorAnim::Clip *clip = lib.Find(c.clip);
+			const float durSec = clip ? ActorAnim::CueEffectiveDuration(c, *clip) : (c.duration > 0.f ? c.duration : 2.f);
+			View::Cue q;
+			q.startTick = c.startTick;
+			q.durationTicks = (std::max)(8, int(std::round(durSec * rate)));
+			q.clip = c.clip;
+			q.display = clip ? clip->displayName : c.clip;
+			q.speed = c.speed;
+			q.loop = c.loop;
+			q.upper = c.upperBodyOnly;
+			q.blendIn = c.blendIn;
+			q.blendOut = c.blendOut;
+			q.duration = c.duration;
+			k.cues.push_back(std::move(q));
+		}
+		v.tracks.push_back(std::move(k));
+	}
+
+	if (g.selKind == SelKind::Track && g.selTrack >= 0 && g.selTrack < int(sc.tracks.size())) {
+		const Takes::Track &selT = sc.tracks[g.selTrack];
+		const TrackVisualPath vpSel = BuildTrackVisualPath(selT, rate, &lib, effTick, 48);
+		if (haveCam && vpSel.valid) {
+			const Environment::Vec3 org{vpSel.scrubPos[0], vpSel.scrubPos[1], vpSel.scrubPos[2] + 24.f};
+			const float gsz = Environment::GizmoWorldSize(vp, org);
+			v.gizmoValid = true;
+			v.gizmoOrigin = P(Environment::GizmoProject(vp, org));
+			for (int a = 0; a < 3; ++a) v.gizmoAxes[a] = P(Environment::GizmoProject(vp, org + Environment::GizmoAxis(a) * gsz));
+			constexpr int kRingPts = 32;
+			v.gizmoYawRing.reserve(kRingPts);
+			for (int k = 0; k < kRingPts; ++k) {
+				const float a = float(k) * (6.2831853f / float(kRingPts));
+				const Environment::Vec3 rp{org.x + std::cos(a) * gsz * 0.85f, org.y + std::sin(a) * gsz * 0.85f, org.z};
+				v.gizmoYawRing.push_back(P(Environment::GizmoProject(vp, rp)));
+			}
+		}
+		const GraphCurve curve = BuildTrackGraphCurve(selT, rate, &lib, g.channel, 128);
+		v.graphValid = true;
+		v.graphStart = curve.startTick;
+		v.graphEnd = curve.endTick;
+		v.graphMin = curve.minVal;
+		v.graphMax = curve.maxVal;
+		v.graphSamples.reserve(curve.samples.size());
+		for (const auto &pt : curve.samples) v.graphSamples.push_back({pt.sceneTick, float(pt.value)});
+	}
+}
+
+// The Panorama editor's state: the Snapshot as JSON, then the Props state.
+std::string BuildStateJson() {
+	View v;
+	Snapshot(v);
 	int cmx = 0, cmy = 0; bool clmb = false, crmb = false, cshift = false; unsigned cseq = 0;
 	CameraBridge_GetUiCursor(cmx, cmy, clmb, crmb, cshift, cseq);
+	auto Pt = [](JsonBuilder &j, const View::Pt &p) { j.BeginArray(); j.ValueDouble(p.x); j.ValueDouble(p.y); j.ValueBool(p.visible); j.EndArray(); };
 
 	JsonBuilder j;
 	j.BeginObject();
-	j.BoolField("enabled", g.enabled);
-	j.BoolField("streamRecording", AfxStreams_RecordingCapturesAfterUi());
-	j.BoolField("cursor", g.cursor);
-	j.BoolField("flyCam", g.flyCam);
-	j.BoolField("playing", playing);
-	j.BoolField("recording", rec);
-	j.BoolField("loop", loop);
-	j.StringField("phase", phase);
-	j.StringField("status", g.statusMsg);
-	j.DoubleField("tickRate", rate);
-	j.IntField("playheadTick", effTick);
-	j.IntField("lengthTicks", lengthTicks);
-	j.BoolField("scrubActive", g.scrubActive);
-	j.StringField("gizmoMode", g.gizmoMode == GizmoMode::Rotate ? "rotate" : "move");
-	j.StringField("viewMode", g.viewMode == ViewMode::Graph ? "graph" : "timeline");
+	j.BoolField("enabled", v.enabled);
+	j.BoolField("streamRecording", v.streamRecording);
+	j.BoolField("cursor", v.cursor);
+	j.BoolField("flyCam", v.flyCam);
+	j.BoolField("playing", v.playing);
+	j.BoolField("recording", v.recording);
+	j.BoolField("loop", v.loop);
+	j.StringField("phase", v.phase);
+	j.StringField("status", v.status);
+	j.DoubleField("tickRate", v.tickRate);
+	j.IntField("playheadTick", v.playheadTick);
+	j.IntField("lengthTicks", v.lengthTicks);
+	j.BoolField("scrubActive", v.scrubActive);
+	j.StringField("gizmoMode", v.rotate ? "rotate" : "move");
+	j.StringField("viewMode", v.graphView ? "graph" : "timeline");
 	j.StringField("graphChannel", ChannelName(g.channel));
-	j.StringField("selKind", g.selKind == SelKind::Track ? "track" : (g.selKind == SelKind::Prop ? "prop" : "none"));
-	j.IntField("selTrack", g.selTrack);
-	j.IntField("selProp", g.selPropId);
-	j.BoolField("dragging", g.dragging);
-	j.StringField("dragKind", g.dragTurn ? "turn" : (g.dragging ? "axis" : ""));
+	j.StringField("selKind", v.selKind == View::Sel::Track ? "track" : (v.selKind == View::Sel::Prop ? "prop" : "none"));
+	j.IntField("selTrack", v.selTrack);
+	j.IntField("selProp", v.selProp);
+	j.BoolField("dragging", v.dragging);
+	j.StringField("dragKind", v.dragTurn ? "turn" : (v.dragging ? "axis" : ""));
 	j.IntField("mx", cmx);
 	j.IntField("my", cmy);
 	j.BoolField("lmb", clmb);
@@ -391,46 +490,40 @@ std::string BuildStateJson() {
 	j.BoolField("shift", cshift);
 
 	j.Key("tracks"); j.BeginArray();
-	for (size_t i = 0; i < sc.tracks.size(); ++i) {
-		const Takes::Track &t = sc.tracks[i];
-		const TrackVisualPath vpPath = BuildTrackVisualPath(t, rate, &lib, effTick, 48);
+	for (size_t i = 0; i < v.tracks.size(); ++i) {
+		const View::Track &t = v.tracks[i];
 		j.BeginObject();
 		j.IntField("index", int(i));
 		j.StringField("name", t.name);
-		j.IntField("team", int(t.team));
+		j.IntField("team", t.team);
 		j.BoolField("enabled", t.enabled);
 		j.BoolField("holdFire", t.holdFire);
 		j.BoolField("placedActor", t.placedActor);
 		j.IntField("delayTicks", t.delayTicks);
-		j.IntField("durationTicks", int(t.ticks.size()));
+		j.IntField("durationTicks", t.durationTicks);
 		j.Key("offsetPos"); j.BeginArray();
 		j.ValueDouble(t.offsetPos[0]); j.ValueDouble(t.offsetPos[1]); j.ValueDouble(t.offsetPos[2]);
 		j.EndArray();
 		j.DoubleField("offsetYaw", t.offsetYaw);
-		j.DoubleField("startYaw", vpPath.startYaw);
-		j.BoolField("hasAirborneArc", vpPath.hasAirborneArc);
-		if (haveCam && vpPath.valid) {
-			const auto pBadge = Environment::GizmoProject(vp, {vpPath.scrubPos[0], vpPath.scrubPos[1], vpPath.scrubPos[2] + 74.f});
-			const auto pScrub = Environment::GizmoProject(vp, {vpPath.scrubPos[0], vpPath.scrubPos[1], vpPath.scrubPos[2] + 34.f});
-			const auto pEnd = Environment::GizmoProject(vp, {vpPath.endPos[0], vpPath.endPos[1], vpPath.endPos[2] + 32.f});
-			j.Key("startScreen"); j.BeginArray(); j.ValueDouble(pBadge.x); j.ValueDouble(pBadge.y); j.ValueBool(pBadge.visible); j.EndArray();
-			j.Key("scrubScreen"); j.BeginArray(); j.ValueDouble(pScrub.x); j.ValueDouble(pScrub.y); j.ValueBool(pScrub.visible); j.EndArray();
-			j.Key("endScreen"); j.BeginArray(); j.ValueDouble(pEnd.x); j.ValueDouble(pEnd.y); j.ValueBool(pEnd.visible); j.EndArray();
+		j.DoubleField("startYaw", t.startYaw);
+		j.BoolField("hasAirborneArc", t.hasAirborneArc);
+		if (t.projected) {
+			j.Key("startScreen"); Pt(j, t.startScreen);
+			j.Key("scrubScreen"); Pt(j, t.scrubScreen);
+			j.Key("endScreen"); Pt(j, t.endScreen);
 		}
 		j.Key("cues"); j.BeginArray();
-		for (size_t ci = 0; ci < t.animCues.size(); ++ci) {
-			const auto &c = t.animCues[ci];
-			const ActorAnim::Clip *clip = lib.Find(c.clip);
-			const float durSec = clip ? ActorAnim::CueEffectiveDuration(c, *clip) : (c.duration > 0.f ? c.duration : 2.f);
+		for (size_t ci = 0; ci < t.cues.size(); ++ci) {
+			const View::Cue &c = t.cues[ci];
 			j.BeginObject();
 			j.IntField("index", int(ci));
 			j.IntField("startTick", c.startTick);
-			j.IntField("durationTicks", (std::max)(8, int(std::round(durSec * rate))));
+			j.IntField("durationTicks", c.durationTicks);
 			j.StringField("clip", c.clip);
-			j.StringField("display", clip ? clip->displayName : c.clip);
+			j.StringField("display", c.display);
 			j.DoubleField("speed", c.speed);
 			j.BoolField("loop", c.loop);
-			j.BoolField("upper", c.upperBodyOnly);
+			j.BoolField("upper", c.upper);
 			j.DoubleField("blendIn", c.blendIn);
 			j.DoubleField("blendOut", c.blendOut);
 			j.DoubleField("duration", c.duration);
@@ -441,42 +534,27 @@ std::string BuildStateJson() {
 	}
 	j.EndArray();
 
-	if (g.selKind == SelKind::Track && g.selTrack >= 0 && g.selTrack < int(sc.tracks.size())) {
-		const Takes::Track &selT = sc.tracks[g.selTrack];
-		const TrackVisualPath vpSel = BuildTrackVisualPath(selT, rate, &lib, effTick, 48);
-		if (haveCam && vpSel.valid) {
-			const Environment::Vec3 org{vpSel.scrubPos[0], vpSel.scrubPos[1], vpSel.scrubPos[2] + 24.f};
-			const float gsz = Environment::GizmoWorldSize(vp, org);
-			const auto qOrg = Environment::GizmoProject(vp, org);
-			j.Key("trackGizmo"); j.BeginObject();
-			j.Key("origin"); j.BeginArray(); j.ValueDouble(qOrg.x); j.ValueDouble(qOrg.y); j.ValueBool(qOrg.visible); j.EndArray();
-			j.Key("axes"); j.BeginArray();
-			for (int a = 0; a < 3; ++a) {
-				const auto qt = Environment::GizmoProject(vp, org + Environment::GizmoAxis(a) * gsz);
-				j.BeginArray(); j.ValueDouble(qt.x); j.ValueDouble(qt.y); j.ValueBool(qt.visible); j.EndArray();
-			}
-			j.EndArray();
-			j.Key("yawRing"); j.BeginArray();
-			constexpr int kRingPts = 32;
-			for (int k = 0; k < kRingPts; ++k) {
-				const float a = float(k) * (6.2831853f / float(kRingPts));
-				const Environment::Vec3 rp{org.x + std::cos(a) * gsz * 0.85f, org.y + std::sin(a) * gsz * 0.85f, org.z};
-				const auto qr = Environment::GizmoProject(vp, rp);
-				j.BeginArray(); j.ValueDouble(qr.x); j.ValueDouble(qr.y); j.ValueBool(qr.visible); j.EndArray();
-			}
-			j.EndArray();
-			j.EndObject();
-		}
-		const GraphCurve curve = BuildTrackGraphCurve(selT, rate, &lib, g.channel, 128);
+	if (v.gizmoValid) {
+		j.Key("trackGizmo"); j.BeginObject();
+		j.Key("origin"); Pt(j, v.gizmoOrigin);
+		j.Key("axes"); j.BeginArray();
+		for (int a = 0; a < 3; ++a) Pt(j, v.gizmoAxes[a]);
+		j.EndArray();
+		j.Key("yawRing"); j.BeginArray();
+		for (const View::Pt &p : v.gizmoYawRing) Pt(j, p);
+		j.EndArray();
+		j.EndObject();
+	}
+	if (v.graphValid) {
 		j.Key("graph"); j.BeginObject();
 		j.StringField("channel", ChannelName(g.channel));
-		j.IntField("startTick", curve.startTick);
-		j.IntField("endTick", curve.endTick);
-		j.DoubleField("minVal", curve.minVal);
-		j.DoubleField("maxVal", curve.maxVal);
+		j.IntField("startTick", v.graphStart);
+		j.IntField("endTick", v.graphEnd);
+		j.DoubleField("minVal", v.graphMin);
+		j.DoubleField("maxVal", v.graphMax);
 		j.Key("samples"); j.BeginArray();
-		for (const auto &pt : curve.samples) {
-			j.BeginArray(); j.ValueInt(pt.sceneTick); j.ValueDouble(pt.value); j.EndArray();
+		for (const View::Sample &pt : v.graphSamples) {
+			j.BeginArray(); j.ValueInt(pt.tick); j.ValueDouble(pt.value); j.EndArray();
 		}
 		j.EndArray();
 		j.EndObject();
@@ -761,6 +839,7 @@ void RunCommand(int argc, advancedfx::ICommandArgs *args, const char *cmd) {
 	}
 	if (0 == _stricmp(sub, "catalog")) {
 		g.catalogRequested = true;
+		g.catalogAsked = true;
 		return;
 	}
 	if (0 == _stricmp(sub, "status")) {

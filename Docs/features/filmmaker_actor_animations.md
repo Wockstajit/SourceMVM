@@ -9,7 +9,7 @@ shipped from there, never committed.
 Code: `AfxHookSource2/Filmmaker/Takes/ActorAnimations.{h,cpp}` (engine side) and
 `ActorAnimationsMath.h` (pack loader, cue timeline, retarget, leg IK, root motion; tests in
 `Automation/tests/actor-animations-math-tests.cpp`). The picker is
-`Panorama/ConfigHudActorAnimPickerJs.h`, opened from the BOTS tab.
+`Ui/Sections/BotsPicker.cpp` in the native UI, opened from the BOTS tab.
 
 ## Building the pack
 

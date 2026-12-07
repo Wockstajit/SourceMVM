@@ -31,7 +31,7 @@ they disagree, follow the intent, then update the implementation and the documen
 | Method Acting (ragdoll pose and behavior overrides) | [`filmmaker_method_acting.md`](features/filmmaker_method_acting.md) |
 | Lens: depth of field, bokeh iris, lens flare, lens rain | [`filmmaker_lens.md`](features/filmmaker_lens.md) |
 | Cosmetics / Customize | [`cosmetics-overview.md`](cosmetics/cosmetics-overview.md), [`customize-feature.md`](features/customize-feature.md) |
-| Workspace or modular layout (header bar, movable and scalable windows, `mirv_filmmaker layout`) | [`modular-layout.md`](panorama/modular-layout.md) |
+| The in-demo editor: the native UI (workspaces, layouts, `mirv_filmmaker layout`) | [`native-ui.md`](ui/native-ui.md) |
 | SOURCE:MVM settings tab, languages, rebindable shortcuts (`mirv_filmmaker language`, `mirv_filmmaker keybind`) | [`localization.md`](panorama/localization.md) |
 | Panorama architecture and mockup-first workflow | [`panorama_ui_guide.md`](panorama/panorama_ui_guide.md), [`mockup-first-workflow.md`](panorama/mockup-first-workflow.md), [`panorama-player-preview-summary.md`](panorama/panorama-player-preview-summary.md) |
 | Particle FX | [`filmmaker_effects_modifiers.md`](features/filmmaker_effects_modifiers.md), [`../FX/README.md`](../FX/README.md) |
@@ -39,6 +39,7 @@ they disagree, follow the intent, then update the implementation and the documen
 | Effects index (night mode, sun, skybox, smoke, world modulation, ragdoll physics) | [`effects/README.md`](effects/README.md) |
 | Ground fog (low fog players push aside), fog light shafts, transparents in fog | [`ground-fog.md`](effects/ground-fog.md) |
 | Bot takes: record yourself in a private match, bots perform it, kill them, record the demo | [`bot-takes.md`](features/bot-takes.md) |
+| Scene editor (Config > Scene): place recorded takes and actors, move them with the gizmo or numbers, set when they start and what they animate, play and save the scene (`mirv_filmmaker sceneeditor`) | [`scene-editor.md`](features/scene-editor.md) |
 | Round heat map (where the round's players walked, on the floor) | [`round-heatmap.md`](features/round-heatmap.md) |
 | Alternative environment (play a demo on another map, alignment and AUTO ALIGN) | [`alternative-environment.md`](features/alternative-environment.md) |
 | World Effects: Little Planet and the vertex-shader warps (`mirv_filmmaker worldwarp`) | [`world-warp.md`](features/world-warp.md) |

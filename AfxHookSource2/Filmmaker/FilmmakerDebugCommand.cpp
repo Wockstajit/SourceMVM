@@ -11,9 +11,10 @@
 #include "Movie/CameraPath.h"
 #include "Movie/FollowCamera.h"
 #include "Movie/ParticleFx.h"
-#include "Panorama/CameraTimelineHud.h"
-#include "Panorama/CameraEditorHud.h"
-#include "Panorama/GraphEditorExperimentHud.h"
+#include "Filmmaker.h"                // CameraEditor_Active: the native Camera / Render workspace
+#include "Movie/GameHudView.h"
+#include "MouseCapture.h" // MouseCapture_IsFree
+#include "Movie/GraphExpHost.h"
 #include "Render/RenderCommand.h"
 
 #include "../WrpConsole.h"
@@ -69,21 +70,19 @@ MvmCommandTrace::~MvmCommandTrace() {
 		|| 0 == _stricmp(m_sub.c_str(), "camtl")
 		|| 0 == _stricmp(m_sub.c_str(), "editor")) {
 		const Filmmaker::CameraPath& path = Filmmaker::CameraPathRef();
-		const Filmmaker::CameraEditorHud& editor = Filmmaker::CameraEditorHudRef();
 		const std::vector<Filmmaker::CamMarker>& markers = path.Markers();
 		const int selected = path.Selected();
 		const Filmmaker::CamMarker* marker = selected >= 0 && selected < (int)markers.size()
 			? &markers[(size_t)selected] : nullptr;
 		Filmmaker::MvmDebugLog_Linef("state.camera",
-			"editor=%d scale=%d bottom=%d hud=%d timeline=%d cursor=%d "
+			"editor=%d scale=%d hud=%d cursorFree=%d "
 			"count=%d selected=%d mode=%s playing=%d pending=%d scrubbing=%d scrubTick=%.3f "
 			"speedMode=%s timing=%s curve=%s constSpeed=%.3f autoSnap=%d "
 			"keyTick=%d pos=%.3f,%.3f,%.3f angles=%.3f,%.3f,%.3f fov=%.3f "
 			"keySpeed=%.3f ease=%d notice='%s'",
-			editor.Enabled() ? 1 : 0, editor.ScaleEnabled() ? 1 : 0,
-			(int)Filmmaker::TimelineDock_Tab(), (int)editor.GetHudView(),
-			Filmmaker::CameraTimelineHudRef().Visible() ? 1 : 0,
-			Filmmaker::CameraTimelineHudRef().Cursor() ? 1 : 0,
+			Filmmaker::CameraEditor_Active() ? 1 : 0, Filmmaker::GameHudView_ScaledPreview() ? 1 : 0,
+			(int)Filmmaker::GameHudView_Get(),
+			Filmmaker::MouseCapture_IsFree() ? 1 : 0,
 			path.Count(), selected, path.ModeName(), path.IsPlaying() ? 1 : 0,
 			path.PlaybackPending() ? 1 : 0, path.IsScrubbing() ? 1 : 0, path.ScrubTick(),
 			path.SpeedModeName(), path.TimingName(), path.InterpName(), path.ConstSpeed(),
@@ -99,7 +98,7 @@ MvmCommandTrace::~MvmCommandTrace() {
 		// Full model + gate dump: the graph now bakes back into the camera path, so three
 		// booleans could not answer "did the edit land, and on what". See DebugStateLine().
 		Filmmaker::MvmDebugLog_Linef("state.graph", "%s",
-			Filmmaker::GraphEditorExperimentHudRef().DebugStateLine().c_str());
+			Filmmaker::GraphExpHostRef().DebugStateLine().c_str());
 	} else if (0 == _stricmp(m_sub.c_str(), "render")) {
 		Filmmaker::MvmDebugLog_Linef("state.render", "%s", Filmmaker::Render_DebugStateLine().c_str());
 	} else if (0 == _stricmp(m_sub.c_str(), "cosmetics")) {

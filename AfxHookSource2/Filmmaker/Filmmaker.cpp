@@ -5,7 +5,6 @@
 #include "Takes/Takes.h"
 #include "Takes/ActorAnimations.h"
 #include "SceneEditor/SceneEditor.h"
-#include "SceneEditor/SceneEditorHud.h"
 #include "Environment/EnvironmentScene.h"
 #include "Environment/EnvironmentNativeMaterial.h"
 #include "../WrpConsole.h"
@@ -17,6 +16,7 @@
 #include "Demo/DemoKeyframes.h"
 #include "Demo/DemoRepair.h"
 #include "Demo/DemoOrganizer.h"
+#include "Demo/DemoScan.h"
 #include "Config/DemoOrganizerStore.h" // NormalizeDemoKey, for re-keying a renamed demo
 #include "Demo/PlayingDemoPath.h"
 #include "Demo/DemoPathCacheMath.h"
@@ -25,22 +25,21 @@
 #include "Localization/Localization.h"
 #include "Input/Keybinds.h"
 #include "Panorama/MovieHud.h"
-#include "Panorama/UiLayout.h"            // WORKSPACE / MODULAR layout and the floating windows' rects
-#include "Panorama/WorkspaceHeaderHud.h"  // the MODULAR layout's header bar
+#include "Ui/Host/UiLayoutSetting.h"      // the native UI's Studio / Viewfinder choice
 #include "Panorama/MarkerHud.h"
-#include "Panorama/FxDebugHud.h"
-#include "Panorama/CameraTimelineHud.h"
-#include "Panorama/CameraEditorHud.h"
-#include "Panorama/WorkspacePreview.h"
+#include "Render/WorkspacePreview.h"
+#include "Ui/Host/NativeUiHost.h"        // CS2's native UI: the in-demo filmmaker workspaces
+#include "Ui/Host/UiInput.h"             // NativeUiInput_SetCameraGrab: a Reposition flies with the game's input
 #include "Panorama/UiLiveReload.h"
 #include "Panorama/AimCrosshairHud.h"
 #include "Panorama/EasterEggOverlayHud.h"
 #include "Panorama/OnboardingHud.h"
 #include "EasterEggs/EasterEggs.h"
-#include "Panorama/ConfigHud.h"
 #include "Movie/HudBlackout.h"
 #include "Movie/GameplayHudLook.h"
-#include "Panorama/GraphEditorExperimentHud.h"
+#include "Movie/GameHudView.h"        // the Game UI view (hidden / in game / full)
+#include "Movie/GameplayHudPatch.h"   // what the filmmaker changes on CS2's own HUD in a demo
+#include "Movie/GraphExpHost.h"        // the camera graph's model, Drive and view ownership
 #include "Panorama/DemoBarButtons.h"
 #include "Panorama/PanoramaPerfProbe.h" // main-thread UI cost probe (mvm_debug / `mirv_filmmaker perf`)
 #include "PlayMenu/PlayMenuHud.h"
@@ -90,6 +89,7 @@
 #include "Movie/DemoEndHold.h"
 #include "Movie/PlaybackLoop.h"
 #include "Movie/DemoScrub.h"
+#include "Movie/NativeDemoBar.h"
 #include "Movie/ScrubFrameCache.h"
 #include "Movie/WeaponBobProbe.h"
 #include "Render/RenderSessionDriver.h"
@@ -107,6 +107,7 @@
 #include "../EngineLogQuiet.h"
 #include "../FisheyePass.h" // AfxFisheye::SetRequest â€” fisheye lens D3D pass (decoupled from deleted ActionCam)
 #include "Cosmetics/CosmeticOverrideSystem.h"
+#include "Cosmetics/CosmeticModelSwap.h"   // WarmSwapModels_*: load swap models ahead of a pick
 #include "Cosmetics/CosmeticUiQueries.h"
 #include "Cosmetics/CustomizeTarget.h"
 #include "Config/FilmmakerSettingsStore.h"
@@ -886,8 +887,8 @@ void RunMainThreadLateFrame() {
 	DeathAnimations_RunLateFrame();
 	// Config picker: the death clip on the player-model preview. Local-pose write, so it has to be the
 	// last write before the draw like the ones above. Own module: Panorama/DeathAnimPreview.h.
-	DeathAnimPreview_RunLateFrame(ConfigHud_Enabled());
-	Takes::RunMainThreadLateFrame(ConfigHud_Enabled() || SceneEditor::Enabled());
+	DeathAnimPreview_RunLateFrame(NativeUi_ConfigUp());
+	Takes::RunMainThreadLateFrame(NativeUi_ConfigUp() || SceneEditor::Enabled());
 	// SCENE OBJECTS > CS2 ASSETS preview: turns the browsed model (same late local-pose write).
 	PropPreview_RunLateFrame();
 	// Reassert the final facial weights and eye pose after the engine frame handler.
@@ -899,7 +900,7 @@ void RunMainThreadLateFrame() {
 void RunMainThreadPostFrame() {
 	// Publish the final hand target for independent read-only scene-draw diagnostics.
 	RagdollWeapon_RunPostFrame();
-	Takes::RunMainThreadPostFrame(ConfigHud_Enabled() || SceneEditor::Enabled());
+	Takes::RunMainThreadPostFrame(NativeUi_ConfigUp() || SceneEditor::Enabled());
 }
 
 void RunMainThreadFrame() {
@@ -914,6 +915,11 @@ void RunMainThreadFrame() {
 	// Alt-tab must not throttle the game (one-shot; inert once applied).
 	UnfocusedRate_MainThreadTick();
 
+	// A Reposition (the follow camera's, or a path key's) flies the free cam: the native UI hands the
+	// mouse and keys to the game until it is placed or cancelled. Read from the camera systems every
+	// frame, so however a reposition ends (place, Esc, a mode change) the UI gets its input back.
+	NativeUiInput_SetCameraGrab(FollowCameraRef().Repositioning() || CameraPathRef().GetMode() == CameraPath::Mode::Reposition);
+
 	// Silence the per-frame RenderSystem/SceneSystem console spam (one-shot; inert once applied).
 	EngineLogQuiet_RunMainThreadFrame();
 
@@ -923,6 +929,9 @@ void RunMainThreadFrame() {
 	// Effects > Flash blindness off: zero every pawn's flash so flashbangs never blind anyone
 	// (the demo re-networks it each detonation, so it is cleared every frame).
 	if (!ParticleFxRef().FlashBlind()) CustomizeSuppressFlashTick();
+
+	// The playing demo's rounds and kills (the timeline and the render range's Round mode read them).
+	DemoScan_Frame();
 
 	// Safety net: the demo scan is normally started by RunFrame() on the render thread, but
 	// that pump depends on the Present/scenesystem hooks being installed. If those ever fail
@@ -1113,7 +1122,17 @@ void RunMainThreadFrame() {
 	WorldWarp_RunMainThreadFrame();
 	WorldDecals::RunMainThreadFrame();
 	EventFx_RunMainThreadFrame();
-	{ PanoramaPerf_Scope _p("moviehud"); MovieHudRef().RunFrame(); }
+	// The native UI replaces the Panorama editor, which hid the Movie Director card while it was
+	// open. Keep doing that with the editor's own hider bit while the native UI is open (the
+	// Panorama editor is forced off, so nothing else drives that bit).
+	{
+		static bool s_nativeHidesMovieHud = false;
+		const bool hide = NativeUi_IsOpen();
+		if (hide != s_nativeHidesMovieHud) {
+			MovieHudRef().HideFor(MovieHud::HiderEditor, hide);
+			s_nativeHidesMovieHud = hide;
+		}
+	}
 
 	// Camera-marker / dolly path: hover picking, playback driver, auto-save, then
 	// the BO2-style marker-edit menu. Both run on this (main/UI) thread.
@@ -1125,7 +1144,7 @@ void RunMainThreadFrame() {
 	// Follow camera treats EITHER workspace as "the editor is up": opening Config closes the
 	// Camera Editor (they share the right column), but that swap must not kill a running
 	// Follow Live preview -- Config's scaled workspace shows the same follow-driven camera.
-	{ PanoramaPerf_Scope _p("follow"); FollowCameraRef().RunFrame(CameraEditorHudRef().Enabled() || ConfigHud_Enabled()); }
+	{ PanoramaPerf_Scope _p("follow"); FollowCameraRef().RunFrame(CameraEditor_Active() || NativeUi_ConfigUp()); }
 	// Fisheye lens D3D pass â€” publish the current toggle state every main-thread frame.
 	PublishFisheye();
 	// ViewFxVm write-site 2 (main-thread pump; viewmodel-rotation experiment).
@@ -1213,60 +1232,66 @@ void RunMainThreadFrame() {
 	PreviewSceneProbe_RunFrame();
 	// Customize player preview: run the client's own animgraph tick for the preview pawns while the
 	// demo is paused, so the character renders and keeps idling WITHOUT the old resume/re-pause of
-	// playback. Armed purely by the modal being open. Own module -- see Panorama/PreviewAnimTick.h.
-	PreviewAnimTick_RunFrame(CameraEditor_CustomizeModalOpen());
+	// playback. Armed purely by the native UI's Customize player section being up (it replaced the
+	// Panorama modal). Own module -- see Panorama/PreviewAnimTick.h.
+	const bool customizeUp = NativeUi_CustomizeUp();
+	PreviewAnimTick_RunFrame(customizeUp);
+	// While Customize is up, load the knife (and catalog agent) models a pick can swap to, one a frame,
+	// so an Apply does not pay a blocking load (Cosmetics/CosmeticModelSwap.h, WarmSwapModels_*).
+	if (customizeUp) {
+		static bool s_knivesQueued = false;
+		if (!s_knivesQueued) {
+			s_knivesQueued = true;
+			WarmSwapModels_AddKnives();
+		}
+		WarmSwapModels_Step();
+	}
+	// A flashbang's whiteout covers the UI too: none while a player is being customized.
+	if (customizeUp && ParticleFxRef().FlashBlind()) CustomizeSuppressFlashTick();
 	// Read-only evidence for the remaining black composition-layer bug. This does not invoke any
 	// render path or manipulate playback; it only observes engine-owned per-frame calls.
 	// The CS2 ASSETS preview (Props/PropPreview.h) is the same kind of panel and needs the same arming.
-	const bool assetPreview = ConfigHud_Enabled() && (PropPreview_Active() || ActorAnim::PreviewActive());
-	PreviewRenderProbe_RunFrame(CameraEditor_CustomizeModalOpen(), DeathAnimPreview_Active() || assetPreview);
+	const bool assetPreview = NativeUi_ConfigUp() && (PropPreview_Active() || ActorAnim::PreviewActive());
+	PreviewRenderProbe_RunFrame(customizeUp, DeathAnimPreview_Active() || assetPreview);
 	// ...and the entity-side half of the same symptom: a preview pawn SPAWNED while the demo is
 	// paused never interpolates, so the renderer skips its body and only the held weapon shows.
 	// Sets the engine's own m_bRenderEvenWhenNotSuccessfullyInterpolated override on preview pawns.
 	// Own module -- see Panorama/PreviewRenderFlag.h.
-	PreviewRenderFlag_RunFrame(CameraEditor_CustomizeModalOpen() || DeathAnimPreview_Active() || assetPreview);
+	PreviewRenderFlag_RunFrame(customizeUp || DeathAnimPreview_Active() || assetPreview);
 
-	// Pick up a layout or dock height written straight to the settings store before any panel reads it.
+	// Pick up a layout written straight to the settings store before any panel reads it.
 	UiLayout_MainThreadFrame();
-	TimelineDock_MainThreadFrame();
-
-	// Camera timeline / curve editor (native-styled scrubber + IWXMVM-style lanes).
-	{ PanoramaPerf_Scope _p("camtl"); CameraTimelineHudRef().RunFrame(); }
 
 	// Native demo-bar inline speed buttons (replaces the timescale dropdown).
 	{ PanoramaPerf_Scope _p("speedbar"); DemoBarButtonsRef().RunFrame(); }
 
-	// Customize Player's target and roster, from what the timeline just read off CS2's demo bar.
-	// Before CONFIG and the Camera Editor, which both publish it this frame.
-	{ PanoramaPerf_Scope _p("customize"); CustomizeTarget_RunFrame(ConfigHud_Enabled() || CameraEditor_Enabled() || CameraEditor_CustomizeModalOpen()); }
+	// CS2's own demo bar, read for the engine side: spectated player, observer mode, roster, camera
+	// label, on-screen rect (Movie/NativeDemoBar.h). Non-visual.
+	{ PanoramaPerf_Scope _p("demobar"); NativeDemoBar_MainThreadFrame(); }
 
-	// Lightweight CONFIG panel (general UI/display settings; no camera tools). Runs before the
-	// Camera Editor so the editor's host orchestration still wins the frame if both got toggled
-	// in the same tick (they are mutually exclusive -- each closes the other on open).
+	// What the filmmaker changes on CS2's own HUD in a demo -- the demo bar hidden under the native UI
+	// and decluttered, the Game UI view and its HUD scaling, the F8 blackout, the kill feed -- is
+	// Movie/GameplayHudPatch.h, after NativeDemoBar (its debounced demo flag).
+	{ PanoramaPerf_Scope _p("hudpatch"); GameplayHudPatch_MainThreadFrame(); }
+
+	// Customize Player's target and roster, from what NativeDemoBar just read off CS2's demo bar.
+	{ PanoramaPerf_Scope _p("customize"); CustomizeTarget_RunFrame(NativeUi_ConfigUp() || CameraEditor_Enabled() || customizeUp); }
+
 	{ PanoramaPerf_Scope _p("aimxhair"); AimCrosshairHudRef().RunFrame(); }
 
-	{ PanoramaPerf_Scope _p("confighud"); ConfigHudRef().RunFrame(); }
-	{ PanoramaPerf_Scope _p("sceneeditorhud"); SceneEditorHudRef().RunFrame(); }
+	// The Scene Editor's UI is the native Config > Scene section (Ui/Sections/SceneSection.cpp).
+	// SceneEditor::RunMainThreadFrame still runs the feature whenever it is on.
 
 	// Drops the F8 blackout when demo playback ends -- the toggle that clears it is itself one
 	// of the things it hides, so a stuck blackout would read as broken UI.
 	HudBlackout_RunFrame();
 
-	// Camera Editor Mode workspace shell. Runs LAST so its host orchestration (timeline
-	// hosting + gameplay-HUD hide) is applied on top of every other panel this frame.
-	{ PanoramaPerf_Scope _p("cameditor"); CameraEditorHudRef().RunFrame(); }
-
-	// The MODULAR layout's header bar. After both windows, so it knows what is open this frame and
-	// hosts the TIMELINE dock only when neither of them does.
-	{ PanoramaPerf_Scope _p("header"); WorkspaceHeaderHudRef().RunFrame(); }
-
 	// The In-game HUD view as the player saw it: round radar, spotted enemies only, their own
-	// crosshair (Movie/GameplayHudLook.h). Same condition the timeline JS uses to show that view.
-	{
-		const bool workspace = CameraTimelineHudRef().EditorHosted() || CameraEditor_Enabled() || ConfigHud_Enabled();
-		GameplayHudLook_RunFrame(EngineHasDemoLoaded() && workspace && !HudBlackout_Active()
-			&& CameraEditorHudRef().GetHudView() == CameraEditorHud::HudView::InGame);
-	}
+	// crosshair (Movie/GameplayHudLook.h). The native UI's "Game UI: In game" (its display popup sends
+	// `mirv_filmmaker editor hud game`, kept by Movie/GameHudView.h); Movie/GameplayHudPatch.h applies
+	// the same view to CS2's panels while the native UI is up.
+	GameplayHudLook_RunFrame(EngineHasDemoLoaded() && NativeUi_Up() && !HudBlackout_Active()
+		&& GameHudView_Get() == GameHudView::InGame);
 
 	// Easter eggs: rare hints, secret modes, Clippy, the Sony Vegas intervention. The overlay is
 	// the topmost root (z900) in whichever context is up, in-game HUD or main menu.
@@ -1277,37 +1302,29 @@ void RunMainThreadFrame() {
 	// follows whichever context is up, like the egg overlay.
 	{ PanoramaPerf_Scope _p("onboarding"); OnboardingHudRef().RunFrame(); }
 
-	// Experimental After-Effects-style graph editor (opt-in overlay; default OFF). Runs after
-	// everything else so, while enabled, its full-screen overlay sits on top; when disabled it
-	// is a cheap no-op and the regular editor is untouched.
-	// Every workspace has now submitted whether it wants the viewport scaled; decide and issue
-	// the ONE render-layer request for this frame. Must stay after CameraEditorHud (the highest
-	// precedence owner) and before nothing in particular -- see Panorama/WorkspacePreview.h.
 	// Development hot-reload: re-runs a watched Panorama JS file when it changes on disk.
 	// No-op unless "mirv_filmmaker livejs watch <path>" is active.
 	UiLive_PumpMainThread();
+
+	// CS2's native UI (Ui/Host/NativeUiHost.h): input in, model filled, the shell drawn, the draw data
+	// handed to the render thread, its queued commands run. Before the commit: Studio submits the viewer.
+	{ PanoramaPerf_Scope _p("nativeui"); NativeUi_MainThreadFrame(); }
 
 	{ PanoramaPerf_Scope _p("previewcommit"); WorkspacePreviewRef().Commit(); }
 	{
 		// Where the game preview is this frame: clicks and the wheel split on it (MovieMode, input thread).
 		float px0 = 0, py0 = 0, px1 = 0, py1 = 0;
-		bool preview = WorkspacePreviewRef().Active(px0, py0, px1, py1);
-		// MODULAR layout: no scaled preview, the game is the whole window and the windows float
-		// over it (MovieMode marks a point on one of them as a panel's).
-		if (!preview && UiLayout_Modular() && (ConfigHud_Enabled() || CameraEditor_Active())) {
-			preview = true; px0 = py0 = 0.f; px1 = py1 = 1.f;
-		}
+		const bool preview = WorkspacePreviewRef().Active(px0, py0, px1, py1);
 		MovieModeRef().SetUiClickRegions(preview, px0, py0, px1, py1);
 	}
 
-	{ PanoramaPerf_Scope _p("graphexp"); GraphEditorExperimentHudRef().RunFrame(); }
+	// The camera graph's model (Movie/GraphExpHost.h): after the native UI host, which says whether
+	// its timeline shows the Graph view.
+	{ PanoramaPerf_Scope _p("graphhost"); GraphExpHostRef().RunFrame(); }
 
 	// Particle-effect modifiers: lazy hook-arm and one-resource-per-frame resolver. Fresh
 	// defaults are fully Off, so startup/demo entry performs no custom particle loading.
 	ParticleFxRef().PumpMainThread();
-	// Debug squares proving the barrel-smoke wisp's parent swap actually fires, distinctly for
-	// Modern vs On/Insurgency (opt-in; 'mirv_filmmaker fx debughud on|off'). No-op when off.
-	{ PanoramaPerf_Scope _p("fxdebughud"); FxDebugHudRef().RunFrame(); }
 	// A demo change tears down the level-owned half of the EFFECTS settings (sky precache, cloud
 	// and sun material parameters). Re-assert them onto the new level, or -- when the operator
 	// turned the carry-over off -- reset every EFFECTS group to the map default. No-op unless a
@@ -1376,9 +1393,6 @@ bool MovieInput_OnMouseWheel(int delta, bool shiftDown, bool ctrlDown, int x, in
 void MovieHud_Set(bool visible) { MovieHudRef().SetVisible(visible); }
 void MovieHud_Toggle() { MovieHudRef().Toggle(); }
 bool MovieHud_Visible() { return MovieHudRef().Visible(); }
-void MovieHud_SetReadoutRate(unsigned hz) { MovieHudRef().SetReadoutRate(hz); }
-unsigned MovieHud_ReadoutRate() { return MovieHudRef().ReadoutRate(); }
-void MovieHud_Eval(const std::string& js) { MovieHudRef().RequestEval(js); }
 
 // --- Native demo-bar speed buttons on/off ---
 void DemoSpeedBar_Set(bool enabled) { DemoBarButtonsRef().SetEnabled(enabled); }
@@ -1388,38 +1402,18 @@ bool DemoSpeedBar_Enabled() { return DemoBarButtonsRef().Enabled(); }
 // --- Camera-marker menu: cursor/suspend hook for main.cpp ---
 bool MarkerMenu_WantsCursor() { return CameraPathRef().WantsCursor(); }
 
-// --- Camera timeline panel: cursor/suspend hook for main.cpp ---
-bool CameraTimeline_WantsCursor() {
-	auto& tl = CameraTimelineHudRef();
-	// UI-mouse mode belongs to the workspaces (the Camera Editor, Config, the standalone camera
-	// timeline). Plain demo viewing has none (`camtl cursor` refuses it there). A flag left on after
-	// the editor closed suspended the fly cam and made WindowInputHooks skip every game click, so
-	// looking around was dead after joining a demo until Config was opened and closed (its exit
-	// clears the flag; 2026-10-17).
-	return tl.Cursor() && (tl.EditorHosted() || tl.CursorForced() || ConfigHud_Enabled());
-}
-bool CameraTimeline_DemoBarContains(int x, int y) { return CameraTimelineHudRef().BarContains(x, y); }
-bool CameraTimeline_Visible() { return CameraTimelineHudRef().Visible(); }
-
 // --- Live-match FX test menu: release the GAME mouse so the cursor drives the panel ---
 // main.cpp detours CCSGOInput::MouseInputEnabled and returns false while this is true, so
 // the engine stops consuming the mouse for player aim and shows the cursor on a LIVE map
 // (GetSuspendMirvInput only suspends HLAE's own free-cam look, which does nothing about the
 // live player's aim capture). Gated on:
 //   - MvmTest_CanUseMenu(): an offline live match with a map loaded and NOT demo playback --
-//     the FX menu is a private-match-only harness and must never touch demo playback (the
-//     camera timeline reuses CameraTimelineHudRef().Cursor() during demos, so this explicit
-//     demo exclusion keeps the mouse hook from ever firing there); and
-//   - the live Insert panel actually open in UI-cursor mode -- pressing G (MOUSE: GAME) drops
-//     ITS OWN cursor flag so aiming/shooting returns.
-//
-// This used to read CameraTimelineHudRef().Cursor(), i.e. the DEMO camera timeline's flag. That
-// was the bug behind "I have a cursor but clicking shoots": G routed to `camtl cursor`, which on
-// a live map fails the timeline's third-person/free-cam gate and answers by forcing the cursor
-// OFF -- so G could only ever take the mouse away, never hand it over. The live panel now owns
-// its own flag and the demo timeline is left alone.
+//     the FX menu is a private-match-only harness and must never touch demo playback; and
+//   - the live UI actually open with the mouse on it -- the native UI's private-match layout
+//     (NativeUi_LiveWantsMouse, Ui/Host/NativeUiHost.h): G (Mouse: Game) drops its flag so
+//     aiming/shooting returns. While the Scene Editor is on, its own cursor flag decides.
 bool LiveFxMenu_WantsGameMouseReleased() {
-	return (MvmTest_CanUseMenu() && ConfigHud_IsLive() && ConfigHud_LiveCursor()) ||
+	return (MvmTest_CanUseMenu() && NativeUi_LiveWantsMouse()) ||
 	       (SceneEditor::Enabled() && SceneEditor::WantsCursor());
 }
 
@@ -1427,28 +1421,18 @@ bool LiveFxMenu_WantsGameMouseReleased() {
 bool CameraPathOwnsView() { return CameraPathRef().OwnsView() || FollowCameraRef().OwnsView(); }
 bool CampathDebug() { return CameraPathRef().Debug(); }
 
-// --- Camera Editor Mode (dedicated editor workspace) ---
-// The two workspaces are mutually exclusive: they draw the SAME right-hand column area. Config
-// already closed the editor on open (ConfigHud.cpp), but the reverse was missing, so pressing
-// "CAM EDITOR" from Config left both enabled -- two opaque columns stacked in one place, which is
-// what produced the blue bleed-through and the flicker while switching. Closing the other one
-// here makes the swap atomic within a single frame, so no frame ever shows both.
-//
-// No recursion: only the ENABLE path closes the sibling, and the sibling's disable path does not
-// call back.
+// --- Camera Editor Mode (CS2's native UI, Camera and Render workspaces) ---
+// Every command and key that opened the old editor opens the native shell on its Camera workspace
+// (Ui/Host/NativeUiHost.h).
 void CameraEditor_Set(bool enabled) {
-	// The docked workspaces share the screen, so one closes the other. MODULAR layout windows do
-	// not: both may stay open (Panorama/UiLayout.h).
-	if (enabled && ConfigHud_Enabled() && !UiLayout_Modular())
-		ConfigHudRef().SetEnabled(false);
-	CameraEditorHudRef().SetEnabled(enabled);
+	if (enabled) NativeUi_Open(NativeUiWorkspace::Camera);
+	else if (NativeUi_IsOpen() && NativeUi_CurrentWorkspace() == NativeUiWorkspace::Camera) NativeUi_Close();
 }
-bool CameraEditor_Enabled() { return CameraEditorHudRef().Enabled(); }
-void CameraEditor_FlashInspector() { CameraEditorHudRef().FlashInspector(); }
-void CameraEditor_Toggle() { CameraEditor_Set(!CameraEditorHudRef().Enabled()); }
-bool CameraEditor_Active() { return CameraEditorHudRef().Enabled(); }
+// "The editor is up" is the native UI's Camera or Render workspace (NativeUi_EditorUp).
+bool CameraEditor_Enabled() { return NativeUi_EditorUp(); }
+void CameraEditor_Toggle() { NativeUi_Toggle(NativeUiWorkspace::Camera); }
+bool CameraEditor_Active() { return NativeUi_EditorUp(); }
 void CameraEditor_SetCursorMode(bool uiCursor) {
-	CameraTimelineHudRef().SetCursor(uiCursor);
 	// ONE-DIRECTIONAL on purpose. "Does the user hold the UI cursor?" was being used to mean
 	// "may the graph fly the camera?" as well, so EVERY path that handed the cursor back to
 	// Panorama -- placing or cancelling a reposition in either camera system, closing Render,
@@ -1459,7 +1443,7 @@ void CameraEditor_SetCursorMode(bool uiCursor) {
 	// Taking free-look still disarms it, which is what the user means by grabbing the camera.
 	// Arming stays explicit: `mirv_filmmaker graph drive on`, or a follow/attach preview.
 	if (!uiCursor) {
-		GraphEditorExperimentHudRef().SetDrive(false);
+		GraphExpHostRef().SetDrive(false);
 		CameraPathRef().StopScrub();
 	} else {
 		// The cursor is the panel's now, so the mouse is too. Without this, one click into the game
@@ -1469,38 +1453,13 @@ void CameraEditor_SetCursorMode(bool uiCursor) {
 	}
 }
 
-// Scaled-preview viewport (render-layer): scales the whole frame into the preview rect
-// instead of showing a crop. Only renders while the editor is open and not recording.
-void CameraEditor_SetScale(bool enabled) { CameraEditorHudRef().SetScale(enabled); }
-void CameraEditor_ToggleScale() { CameraEditorHudRef().ToggleScale(); }
-bool CameraEditor_ScaleActive() { return CameraEditorHudRef().ScaleEnabled(); }
-void CameraEditor_SetNativeTimeline() { TimelineDock_SetTab(DockTab::Native); }
-const char* CameraEditor_HudViewName() {
-	switch (CameraEditorHudRef().GetHudView()) {
-	case CameraEditorHud::HudView::ShowAll: return "full";
-	case CameraEditorHud::HudView::InGame: return "game";
-	default: return "hidden";
-	}
-}
-bool CameraEditor_ScaledHud(float& x0, float& y0, float& x1, float& y1) {
-	// Both this and ConfigHud_ScaledHud now answer from the SAME committed state, so the bridges
-	// that scale the native game HUD can never follow a different workspace than the world blit
-	// did -- which they could when each asked its own panel in a fixed order.
-	return WorkspacePreviewRef().Active(x0, y0, x1, y1);
-}
-bool CameraEditor_CustomizeModalOpen() { return CameraEditorHudRef().CustomizeModalOpen(); }
-void CameraEditor_OpenCustomizeOverConfig() { CameraEditorHudRef().RequestOpenCustomizeOverConfig(); }
-bool CameraEditor_PopupOpen() { return CameraEditorHudRef().PopupOpen(); }
-bool CameraTimeline_MenuOpen() { return CameraTimelineHudRef().MenuOpen(); }
-int CameraTimeline_NativeCameraMode() { return CameraTimelineHudRef().NativeCameraMode(); }
-int CameraTimeline_NativeSpectatedPawn() { return CameraTimelineHudRef().NativeSpectatedPawn(); }
-int CameraTimeline_NativeObserverMode() { return CameraTimelineHudRef().NativeObserverMode(); }
-const std::string& CameraTimeline_NativeDemoPlayers() { return CameraTimelineHudRef().NativeDemoPlayers(); }
-void CameraTimeline_RequestNativeSpectate(int controllerIndex) { CameraTimelineHudRef().RequestNativeSpectate(controllerIndex); }
-void CameraTimeline_PushWheel(int notches) { CameraTimelineHudRef().PushWheel(notches); }
-void CameraEditor_CustomizePushWheel(int notches, int x, int y) { CameraEditorHudRef().PushCustomizeWheel(notches, x, y); }
-void CameraEditor_CustomizePushChar(unsigned charCode) { CameraEditorHudRef().PushCustomizeChar(charCode); }
-bool CameraEditor_TextCaptureActive() { return CameraEditorHudRef().TextCaptureActive(); }
+// The old scaled-preview preference (`editor scale`, saved as editor.scale). Scaling is not optional
+// any more (Render/WorkspacePreview.h); the flag lives in Movie/GameHudView.h so the verb and the
+// setting still answer.
+void CameraEditor_SetScale(bool enabled) { GameHudView_SetScaledPreview(enabled); }
+void CameraEditor_ToggleScale() { GameHudView_ToggleScaledPreview(); }
+bool CameraEditor_ScaleActive() { return GameHudView_ScaledPreview(); }
+const char* CameraEditor_HudViewName() { return GameHudView_Name(); }
 
 // --- Camera-path preview: HUD masked (Tab) -> MovieHud hides itself this frame ---
 bool CameraPath_PreviewHudHidden() { return CameraPathRef().PreviewHudHidden(); }
@@ -1510,40 +1469,12 @@ bool SceneEditor_Enabled() { return SceneEditor::Enabled(); }
 bool SceneEditor_WantsCursor() { return SceneEditor::WantsCursor(); }
 void SceneEditor_SetCursor(bool cursor) { SceneEditor::SetCursor(cursor); }
 void SceneEditor_ToggleCursor() { SceneEditor::ToggleCursor(); }
-void SceneEditor_PushWheel(int notches) { SceneEditorHudRef().PushWheel(notches); }
-void SceneEditor_PushChar(unsigned charCode) { SceneEditorHudRef().PushChar(charCode); }
-bool SceneEditor_TextCaptureActive() { return SceneEditor::Enabled() && SceneEditorHudRef().TextCaptureActive(); }
 bool SceneEditor_BusyEditing() { return SceneEditor::BusyEditing(); }
 bool SceneEditor_FlyCam() { return SceneEditor::FlyCam(); }
 
-// --- Experimental graph editor (isolated opt-in overlay) ---
-void GraphEditorExperiment_Set(bool enabled) { GraphEditorExperimentHudRef().SetEnabled(enabled); }
-void GraphEditorExperiment_Toggle() { GraphEditorExperimentHudRef().Toggle(); }
-bool GraphEditorExperiment_Enabled() { return GraphEditorExperimentHudRef().Enabled(); }
-void GraphEditorExperiment_PushWheel(int notches) { GraphEditorExperimentHudRef().PushWheel(notches); }
-bool GraphEditorExperiment_TextCaptureActive() {
-	return GraphEditorExperimentHudRef().Enabled() && GraphEditorExperimentHudRef().TextCaptureActive();
-}
-void GraphEditorExperiment_PushChar(unsigned charCode) { GraphEditorExperimentHudRef().PushChar(charCode); }
-bool GraphEditorExperiment_OwnsView() { return GraphEditorExperimentHudRef().OwnsView(); }
-bool GraphEditorExperiment_Drive() { return GraphEditorExperimentHudRef().Drive(); }
-bool GraphEditorExperiment_WantsCursor() {
-	if (!GraphEditorExperimentHudRef().Enabled())
-		return false;
-	// Standalone graph-editor mode owns the cursor. Docked in a workspace (the Camera Editor or
-	// CONFIG), the hosted timeline flag decides, as it does with the dock down: G, a click into the
-	// preview, and the ENVIRONMENT tab's right-hold look turn it off. Under CONFIG this used to
-	// return true whatever the flag said, which kept MirvInput suspended through the right-hold, so
-	// the fly cam never turned (mvm_debug, 2026-10-17: "camtl cursor off" then mirvActive=0).
-	// Hosted by the MODULAR layout's header bar (no window open): the dock is the standalone
-	// timeline and owns the cursor as it always has. The hosted flag means nothing here: closing
-	// the last window clears it, and nothing on screen could turn it back on.
-	if (TimelineDock_Host() == DockHost::Header)
-		return true;
-	if (TimelineDock_Host() != DockHost::None || CameraEditorHudRef().Enabled())
-		return CameraTimelineHudRef().Cursor();
-	return true;
-}
+// --- Camera graph: the model's owner (Movie/GraphExpHost.h) ---
+bool GraphEditorExperiment_OwnsView() { return GraphExpHostRef().OwnsView(); }
+bool GraphEditorExperiment_Drive() { return GraphExpHostRef().Drive(); }
 
 // --- Fisheye lens (barrel-distortion D3D pass, decoupled from deleted ActionCam) ---
 bool Fisheye_Enabled() { return s_fisheyeEnabled; }

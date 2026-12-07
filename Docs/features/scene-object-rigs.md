@@ -225,8 +225,7 @@ CampathDrawer.cpp                     the solid markers: triangles through the l
 Filmmaker/Movie/SceneKeys.cpp         object layers in the dock state, Hold, the rig's edit API
 Filmmaker/Environment/EnvironmentScene.*  camera objects, never-reused ids, rig overlay, rig-aware
                                       gizmo and pose edits
-Panorama/ConfigHudRigJs.h             the RIG card
-Panorama/GraphEditorJs.h              OBJECTS layers, grouped rows, hold glyphs and steps, Hold
+Filmmaker/Ui/Sections/                the RIG card and the OBJECTS layers (native UI)
 ```
 
 ### Data
@@ -309,9 +308,8 @@ chains, loops, the depth limit, the missing policy, channel ids and numbers, the
 `scene-keyframe-track-tests.cpp` (linear keys, holds cleared by a re-pose, clamped ends, re-keying,
 hold and attach round trips, undo of an attach, the overlay's sampled paths and key dots) and
 `scene-marker-math-tests.cpp` (the palette's kinds stay apart in hue, shading, the view frame, near
-faces, a spot light's beam, the screen size). JS: `scene-rig-ui-tests.mjs` checks that the RIG card, the dock, the mock and
-the native command surface agree. Mockup views: `env_rig`, `env_rig_light`, `grapheditor_rig` and
-`grapheditor_rig_graph` in `UiMockup/capture-mock.mjs`.
+faces, a spot light's beam, the screen size). The rig UI is reviewed in the
+[native UI mockup](../../UiMockupNative/README.md).
 
 Live check (de_dust2, `replays\yashfartt.dem`), with `mvm_debug start` first:
 

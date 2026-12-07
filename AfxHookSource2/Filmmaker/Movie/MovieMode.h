@@ -18,8 +18,6 @@
 // (ApplyXrayDefault), because CS2's own default of 1 paints through-wall silhouettes over every
 // shot. X and the Camera Editor's X-Ray setting still turn it back on for that demo.
 
-#include "UiClickMath.h"
-
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -44,11 +42,8 @@ public:
 	// Left button down at client (x, y) inside a workspace. A click on a panel in GAME mode switches
 	// to UI mode and returns true: the caller hands this press (and its release) straight to the
 	// game window, skipping the camera's click handling. A click in the preview in UI mode switches
-	// to GAME mode and returns false, so the click carries on to the camera. UiClickMath.h.
+	// to GAME mode and returns false, so the click carries on to the camera.
 	bool OnUiClick(int button, int x, int y);
-	// MODULAR layout: (x, y) client px is on a floating panel (a window, the header bar, CS2's demo
-	// bar or the TIMELINE dock), not the game -- the same answer a click there gets. Any thread.
-	bool PointOnPanel(int x, int y) { return ClickInput(x, y).onPanel; }
 
 	// --- main thread ---
 	void FlushActions();
@@ -65,6 +60,8 @@ public:
 	// player stepping keep it right.
 	Mode GetMode();
 	bool GetXray();
+	// The editor's X-ray chip: writes spec_show_xray and keeps the X key's state in step with it.
+	void SetXray(bool on);
 	const char* ModeName();
 	// CS2's free-cam fly speed as a multiple of its default (`sv_noclipspeed` / 1200), 0 when it
 	// cannot be read. Main thread.
@@ -84,7 +81,7 @@ private:
 	// main thread only: Shift/Ctrl+wheel and held X / Z for CS2's own cameras
 	void ApplyNativeCameraControls(Mode current, int speedSteps, int fovSteps, int roll);
 	void EnqueueCmd(const std::string& c);  // any thread (locks)
-	UiClick::Input ClickInput(int x, int y); // any thread (locks)
+	bool PreviewContains(int x, int y);      // any thread (locks): (x, y) client px is in the preview
 
 	std::mutex m_mutex;
 	Mode m_mode = Mode::Default;
@@ -108,25 +105,8 @@ private:
 	// The workspace preview (guarded by m_mutex; written by SetUiClickRegions).
 	bool m_uiPreviewValid = false;
 	float m_uiPreview[4] = {};
-	// A press swallowed because a camera path was playing (UiClick::PathPlaybackSwallowsPress) or the
-	// MAP view had it; its release is swallowed too, even if that ended in between. Input thread only.
-	bool m_swallowedPress[2] = { false, false };
-	// A right press in the ENVIRONMENT tab's preview took the mouse for looking around
-	// (UiClick::RightPressLooks); its release hands the mouse back to the editor.
-	std::atomic<bool> m_rightLook{ false };
 	std::atomic<bool> m_sceneEditorRmbLook{ false };
-	// A right press in the ENVIRONMENT view waits to see what it is. Let go within kRightClickHoldMs
-	// without moving more than kRightClickSlopPx and it is a click: the object under it gets its
-	// menu (the Outliner's, `config viewmenu`). Held or moved, it becomes the look
-	// (StartRightLookIfHeld). Guarded by m_rightMutex: written on the input thread, read on the main.
-	struct RightPress { bool pending = false; int x = 0, y = 0; std::chrono::steady_clock::time_point at; };
-	std::mutex m_rightMutex;
-	RightPress m_rightPress;
-	void StartRightLookIfHeld();      // main thread (FlushActions)
-	bool OnConfigColumn(int x, int y); // any thread: CONFIG's column, above the dock and off the view
-	bool PointerOverDock();            // any thread: the UI cursor is over the TIMELINE dock
-	// The button whose press took the mouse for our free cam outside every workspace (Config, the
-	// Camera Editor, Render), or -1. That free cam is steered only while the button is held, like
+	// The button whose press took the mouse for our free cam outside every workspace, or -1. That free cam is steered only while the button is held, like
 	// CS2's own hold-to-look: the release gives the mouse back (OnButtonUp). Before, the press
 	// captured the mouse until Esc -- the free cam a right-hold look in Config left on took the
 	// mouse on the first click after Config closed (mvm_debug 2026-10-17: "freecam click", then

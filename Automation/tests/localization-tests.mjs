@@ -9,14 +9,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  LANG_DIR, LANGUAGES, LOCALIZATION_DIR, REPO, collect, placeholders, readTable,
+  LANG_DIR, LANGUAGES, LOCALIZATION_DIR, REPO, collectAll, nativeFiles, placeholders, readTable,
 } from '../i18n/strings.mjs';
 
-const catalog = collect();
+// The catalog is the Panorama scripts' T() / TN() literals plus the native UI's (Ui/**) T / TF / TN /
+// TX literals, so a table that misses a native key fails here like a missing script key does.
+const catalog = collectAll();
 
 test('every T() and TN() call has literal text the catalog can read', () => {
   const lines = catalog.problems.map((p) => `${p.file}:${p.line} ${p.text}`);
   assert.deepEqual(lines, []);
+});
+
+test('the native UI collector finds the TX marker, T and TF calls', () => {
+  const header = fs.readFileSync(path.join(REPO, 'AfxHookSource2', 'Filmmaker', 'Ui', 'UiText.h'), 'utf8');
+  assert.match(header, /#define\s+TX\(\s*s\s*\)\s+s\b/);
+  assert.ok(nativeFiles().length > 20, 'the native UI files are scanned');
+  assert.ok(catalog.native.size > 500, `the native UI contributes keys (found ${catalog.native.size})`);
+  const sample = [...catalog.native.keys()];
+  assert.ok(sample.some((k) => k.includes('·') || !/\\x/.test(k)), 'escapes are decoded');
+  assert.ok(!sample.some((k) => /\\x[0-9A-Fa-f]{2}/.test(k)), 'no raw \\xNN escape reaches a key');
 });
 
 test('the runtime fragment can be spliced into several scripts of one file', () => {

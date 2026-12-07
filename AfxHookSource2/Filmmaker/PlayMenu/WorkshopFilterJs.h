@@ -49,7 +49,7 @@ R"FMJS(
     // ---- state ---------------------------------------------------------------------------
     var data = { sort: 'name', hideTraining: false, words: [], items: {} };
     var bar = null;                 // our sidebar root
-    var hideBtn = null, hideMark = null, sortDrop = null;
+    var hideBtn = null, hideMark = null, hideKnob = null, sortDrop = null;
     var lastOrderSig = '';          // sort mode + tile count; reordering is not free
     var searchHooked = false;
 
@@ -200,7 +200,18 @@ R"FMJS(
     function syncControls() {
       try { if (sortDrop) sortDrop.SetSelected('mvmws_' + (data.sort || 'name')); } catch (e) {}
       try { if (hideBtn) hideBtn.checked = !!data.hideTraining; } catch (e) {}
-      try { if (hideMark) hideMark.style.backgroundColor = data.hideTraining ? '#398aab' : '#ffffff08'; } catch (e) {}
+      try { if (hideMark) paintSwitch(!!data.hideTraining); } catch (e) {}
+    }
+    // Studio switch, 32x18: green #34c26b with the white knob right when on; #2a2e35 with a grey
+    // knob left when off.
+    function paintSwitch(on) {
+      var TK = M.TK;
+      hideMark.style.backgroundColor = on ? TK.on : TK.seg;
+      hideMark.style.border = '1px solid ' + (on ? TK.on : TK.btnLine);
+      if (hideKnob) {
+        hideKnob.style.marginLeft = on ? '15px' : '2px';
+        hideKnob.style.backgroundColor = on ? '#ffffff' : TK.knob;
+      }
     }
 
     function buildBar() {
@@ -223,14 +234,16 @@ R"FMJS(
       // sidebar, so the two map-narrowing controls read as one group.
       try { parent.MoveChildAfter(bar, search); } catch (e) {}
 
-      var sortTitle = mvmLabel(bar, 'MvmWsSortTitle', {
+      // Studio look on CS2's own sidebar: a tracked caption, a #0f1114 field for the sort
+      // dropdown, a switch row and 28 px buttons (tokens: M.TK in PlayMenuStripJs).
+      var TK = M.TK;
+      var sortTitle = M.styleCaption(mvmLabel(bar, 'MvmWsSortTitle', {
         text: T('SORT BY')
-      });
+      }));
       sortTitle.style.horizontalAlign = 'left';
-      sortTitle.style.fontFamily = 'Stratum2';
-      sortTitle.style.fontSize = '14px';
-      sortTitle.style.color = '#c4c9cd';
-      sortTitle.style.marginBottom = '8px';
+      sortTitle.style.width = '100%';
+      sortTitle.style.whiteSpace = 'normal';
+      sortTitle.style.marginBottom = '6px';
 
       sortDrop = $.CreatePanel('DropDown', bar, 'MvmWsSort', {
         class: 'content-navbar__tabs__dropdown', menuclass: 'DropDownMenu'
@@ -238,10 +251,13 @@ R"FMJS(
       sortDrop.style.horizontalAlign = 'left';
       sortDrop.style.marginLeft = '0px';
       sortDrop.style.width = '200px';
-      sortDrop.style.height = '36px';
-      sortDrop.style.marginBottom = '18px';
-      sortDrop.style.backgroundColor = '#ffffff08';
-      sortDrop.style.border = '1px solid #ffffff30';
+      sortDrop.style.height = '30px';
+      sortDrop.style.marginBottom = '12px';
+      sortDrop.style.backgroundColor = TK.field;
+      sortDrop.style.border = '1px solid ' + TK.line;
+      sortDrop.style.borderRadius = '4px';
+      sortDrop.SetPanelEvent('onmouseover', function () { sortDrop.style.border = '1px solid ' + TK.fieldHot; });
+      sortDrop.SetPanelEvent('onmouseout', function () { sortDrop.style.border = '1px solid ' + TK.line; });
       var sorts = [['name', T('Name')], ['installed', T('Recently installed')], ['played', T('Recently played')]];
       for (var s = 0; s < sorts.length; ++s) {
         // Text set in the creation props, not afterwards: the DropDown shows the selected
@@ -249,8 +265,7 @@ R"FMJS(
         var opt = mvmLabel(sortDrop, 'mvmws_' + sorts[s][0], {
           class: 'DropDownMenu', text: sorts[s][1]
         });
-        opt.style.fontFamily = 'Stratum2';
-        opt.style.fontSize = '16px';
+        M.styleText(opt, 13, TK.label, 'normal');
         sortDrop.AddOption(opt);
       }
       sortDrop.SetPanelEvent('oninputsubmit', function () {
@@ -264,24 +279,42 @@ R"FMJS(
         apply();
       });
 
+      // The switch row: label left (wraps in a long language), 32x18 switch right. The whole row is
+      // the hit target, with a hover wash like a Studio row.
       hideBtn = $.CreatePanel('Button', bar, 'MvmWsHide', {});
-      hideBtn.style.width = '200px';
-      hideBtn.style.height = '30px';
-      var hideText = mvmLabel(hideBtn, 'MvmWsHideLabel', { text: T('Hide training maps') });
-      hideText.style.fontFamily = 'Stratum2';
-      hideText.style.fontSize = '16px';
-      hideText.style.color = '#e2e5e7';
+      hideBtn.style.width = '212px';   // 200 of content inside the 6 px hover inset
+      hideBtn.style.height = 'fit-children';
+      hideBtn.style.minHeight = '30px';
+      hideBtn.style.flowChildren = 'right';
+      hideBtn.style.padding = '0px 6px';
+      hideBtn.style.borderRadius = '4px';
+      hideBtn.style.backgroundColor = 'rgba(0,0,0,0)';
+      var hideText = M.styleText(mvmLabel(hideBtn, 'MvmWsHideLabel', { text: T('Hide training maps') }), 13, TK.label, 'normal');
+      hideText.style.width = 'fill-parent-flow(1.0)';
+      hideText.style.whiteSpace = 'normal';
       hideText.style.verticalAlign = 'center';
+      hideText.style.margin = '7px 8px 6px 0px';
       hideMark = $.CreatePanel('Panel', hideBtn, 'MvmWsHideMark', {});
-      hideMark.style.horizontalAlign = 'right';
       hideMark.style.verticalAlign = 'center';
-      hideMark.style.width = '18px'; hideMark.style.height = '18px';
-      hideMark.style.border = '1px solid #ffffff50';
-      hideMark.style.borderRadius = '2px';
+      hideMark.style.width = '32px'; hideMark.style.height = '18px';
+      hideMark.style.borderRadius = '9px';
+      hideKnob = $.CreatePanel('Panel', hideMark, 'MvmWsHideKnob', {});
+      hideKnob.style.width = '12px'; hideKnob.style.height = '12px';
+      hideKnob.style.borderRadius = '6px';
+      hideKnob.style.verticalAlign = 'center';
+      hideKnob.style.horizontalAlign = 'left';
+      hideKnob.style.transitionProperty = 'margin-left';
+      hideKnob.style.transitionDuration = '0.12s';
+      paintSwitch(!!data.hideTraining);
       hideBtn.checked = !!data.hideTraining;
       hideBtn.style.marginTop = '0px';
+      hideBtn.style.marginLeft = '-6px';
       hideBtn.style.horizontalAlign = 'left';
+      hideBtn.SetPanelEvent('onmouseover', function () { hideBtn.style.backgroundColor = TK.btnHot; });
+      hideBtn.SetPanelEvent('onmouseout', function () { hideBtn.style.backgroundColor = 'rgba(0,0,0,0)'; });
       hideBtn.SetPanelEvent('onactivate', function () {
+        hideBtn.style.backgroundColor = TK.btnDown;
+        $.Schedule(0.09, function () { try { if (hideBtn && hideBtn.IsValid()) hideBtn.style.backgroundColor = TK.btnHot; } catch (e) {} });
         var on = false;
         try { on = !data.hideTraining; } catch (e) {}
         data.hideTraining = on;
@@ -290,33 +323,20 @@ R"FMJS(
         apply();
       });
 
+      // Wraps: two buttons that do not fit side by side in a long language stack instead.
       var row = $.CreatePanel('Panel', bar, 'MvmWsButtons', {});
-      row.style.flowChildren = 'right';
-      row.style.marginTop = '14px';
+      row.style.flowChildren = 'right-wrap';
+      row.style.marginTop = '10px';
       row.style.width = '200px';
       row.style.horizontalAlign = 'left';
 
-      function toolButton(id, caption) {
-        var b = $.CreatePanel('Button', row, id, {});
-        b.style.width = '96px'; b.style.height = '32px';
-        b.style.backgroundColor = '#ffffff08';
-        b.style.border = '1px solid #ffffff20';
-        b.style.borderRadius = '2px';
-        var l = mvmLabel(b, id + 'Label', { text: caption });
-        l.style.fontFamily = 'Stratum2'; l.style.fontSize = '16px'; l.style.color = '#d0d6da';
-        l.style.horizontalAlign = 'center'; l.style.verticalAlign = 'center';
-        b.SetPanelEvent('onmouseover', function () { b.style.backgroundColor = '#ffffff18'; });
-        b.SetPanelEvent('onmouseout', function () { b.style.backgroundColor = '#ffffff08'; });
-        return b;
-      }
-      var editBtn = toolButton('MvmWsEdit', T('Keywords'));
-      editBtn.SetPanelEvent('onactivate', function () {
+      var editBtn = M.button(row, 'MvmWsEdit', T('Keywords'), 'plain', function () {
         if (M.wsToggleEditor) M.wsToggleEditor();
       });
+      editBtn.style.margin = '0px 8px 6px 0px';
 
-      var rescanBtn = toolButton('MvmWsRescan', T('Rescan'));
-      rescanBtn.style.marginLeft = '8px';
-      rescanBtn.SetPanelEvent('onactivate', function () { M.cmd('ws rescan'); });
+      var rescanBtn = M.button(row, 'MvmWsRescan', T('Rescan'), 'plain', function () { M.cmd('ws rescan'); });
+      rescanBtn.style.margin = '0px 0px 6px 0px';
 
       // The payload almost always arrives BEFORE these controls exist (C++ pushes it as soon as
       // the script is injected; the sidebar is not built until the play page appears), so the
@@ -386,7 +406,7 @@ inline const char* kWorkshopFilterJsTail = R"FMJS(
       var alive = false;
       try { alive = !!(bar && bar.IsValid()); } catch (e) { alive = false; }
       if (!alive) {
-        bar = null; hideBtn = null; hideMark = null; sortDrop = null; lastOrderSig = ''; searchHooked = false;
+        bar = null; hideBtn = null; hideMark = null; hideKnob = null; sortDrop = null; lastOrderSig = ''; searchHooked = false;
         if (search) buildBar();
       }
       // Our controls belong to the workshop tab only; native owns that decision for its own

@@ -6,7 +6,16 @@
 //   MapDataTool entities <map> [--cs2 <root>]               print the authored lights document
 //   MapDataTool lightmap <map> --out <file> [--cs2 <root>]  write the lightmap layout (MVMLMAP2)
 //                                                           for `mirv_relight lightmap <file>`
+//   MapDataTool thumbs <list> --out <dir> [--cs2 <root>]    the Customize grid's econ pictures for the
+//                                                           native UI mockup: one key a line ("<img>", or
+//                                                           "agent:<img>" for the square crop), each
+//                                                           written as <key with / and : as _>.rgba
+//                                                           (uint32 width, uint32 height, RGBA8 rows)
+//   MapDataTool skythumbs <list> --out <dir> [--cs2 <root>] the Skybox picker's thumbnails: one sky material
+//                                                           a line (from pak01 or the loose game files),
+//                                                           written the same way
 #include "../../AfxHookSource2/Filmmaker/MapData/MapEntities.h"
+#include "../../AfxHookSource2/Filmmaker/MapData/MapTextures.h"
 #include "../../AfxHookSource2/Filmmaker/MapData/MapExtract.h"
 #include "../../AfxHookSource2/Filmmaker/MapData/MapLightmap.h"
 #include "../../AfxHookSource2/Filmmaker/MapData/MapSources.h"
@@ -36,7 +45,68 @@ int main(int argc, char **argv) {
         if (cs2.empty()) cs2 = ResolveCs2Root();
         if (cs2.empty()) throw MapDataError("Counter-Strike 2 not found; pass --cs2 <root>");
         const auto start = std::chrono::steady_clock::now();
-        if (command == "entities") {
+        if (command == "thumbs") {
+            if (out.empty()) throw MapDataError("thumbs needs --out <dir>");
+            std::filesystem::create_directories(out);
+            const Vpk pak(EconPackagePath(cs2));
+            std::ifstream list(std::filesystem::u8path(map));
+            if (!list) throw MapDataError("cannot read the key list " + map);
+            int written = 0, missing = 0;
+            for (std::string key; std::getline(list, key);) {
+                while (!key.empty() && (key.back() == '\r' || key.back() == ' ')) key.pop_back();
+                if (key.empty()) continue;
+                const bool agent = key.rfind("agent:", 0) == 0;
+                Image img;
+                if (!ReadEconImage(pak, agent ? key.substr(6) : key, agent, 192, img)) {
+                    std::fprintf(stderr, "  missing: %s\n", key.c_str());
+                    ++missing;
+                    continue;
+                }
+                std::string name = key;
+                for (char &ch : name)
+                    if (ch == '/' || ch == ':') ch = '_';
+                std::ofstream f(out / std::filesystem::u8path(name + ".rgba"), std::ios::binary);
+                const uint32_t wh[2] = { (uint32_t)img.width, (uint32_t)img.height };
+                f.write((const char *)wh, sizeof(wh));
+                f.write((const char *)img.rgba.data(), (std::streamsize)img.rgba.size());
+                ++written;
+            }
+            std::printf("thumbs: %d written, %d missing\n", written, missing);
+        } else if (command == "skythumbs") {
+            if (out.empty()) throw MapDataError("skythumbs needs --out <dir>");
+            std::filesystem::create_directories(out);
+            const Vpk pak(EconPackagePath(cs2));
+            const auto loose = cs2 / "game" / "csgo";
+            const auto read = [&](const std::string &path, std::vector<uint8_t> &bytes) {
+                if (pak.Read(path, bytes)) return true;
+                std::ifstream f(loose / std::filesystem::u8path(path), std::ios::binary);
+                if (!f) return false;
+                bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+                return !bytes.empty();
+            };
+            std::ifstream list(std::filesystem::u8path(map));
+            if (!list) throw MapDataError("cannot read the material list " + map);
+            int written = 0, missing = 0;
+            for (std::string material; std::getline(list, material);) {
+                while (!material.empty() && (material.back() == '\r' || material.back() == ' ')) material.pop_back();
+                if (material.empty()) continue;
+                Image img;
+                if (!ReadSkyThumbnail(read, material, 192, img)) {
+                    std::fprintf(stderr, "  missing: %s\n", material.c_str());
+                    ++missing;
+                    continue;
+                }
+                std::string name = material;
+                for (char &ch : name)
+                    if (ch == '/' || ch == ':') ch = '_';
+                std::ofstream f(out / std::filesystem::u8path(name + ".rgba"), std::ios::binary);
+                const uint32_t wh[2] = { (uint32_t)img.width, (uint32_t)img.height };
+                f.write((const char *)wh, sizeof(wh));
+                f.write((const char *)img.rgba.data(), (std::streamsize)img.rgba.size());
+                ++written;
+            }
+            std::printf("skythumbs: %d written, %d missing\n", written, missing);
+        } else if (command == "entities") {
             MapSources sources = OpenMapSources(cs2, map);
             const std::string json = BuildLightsJson(map, ReadMapEntities(*sources.package));
             std::fwrite(json.data(), 1, json.size(), stdout);

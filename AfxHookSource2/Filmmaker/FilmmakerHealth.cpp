@@ -19,6 +19,7 @@
 #include "../ViewportScaler.h"                 // AfxViewportScaler::BreakCounts: scaled-preview breaks
 #include "Movie/ScrubFrameCache.h"             // ScrubFrameCache_PrintHealth
 #include "AltEnvironment/AltEnvironment.h"     // HealthLine: which map the demo plays on
+#include "Ui/Host/NativeUiHost.h"              // NativeUi_PumpCounts: the native UI's line
 #include <chrono>
 #include <cstdio>
 #include "../WrpConsole.h"
@@ -95,6 +96,14 @@ void Filmmaker_RunHealthCommand(int argc, advancedfx::ICommandArgs* args, const 
 	// -- render pump: the one silent-catastrophic failure ------------------------------------
 	advancedfx::Message("  render pump (Before_Present) : %llu\n", (unsigned long long)renderCalls);
 	advancedfx::Message("  main pump                    : %llu\n", (unsigned long long)mainCalls);
+	{
+		// CS2's native UI (Ui/Host/NativeUiHost.h): its main-thread frames and the frames it drew.
+		uint64_t uiMain = 0, uiDrawn = 0, uiCalls = 0;
+		NativeUi_PumpCounts(uiMain, uiDrawn, uiCalls);
+		advancedfx::Message("  ui                           : main %llu, render %llu drawn of %llu calls, %s\n",
+			(unsigned long long)uiMain, (unsigned long long)uiDrawn, (unsigned long long)uiCalls,
+			NativeUi_Visible() ? "visible" : "hidden");
+	}
 	{
 		// The hook's own share of the frame. If these are small the frame rate is the game's.
         const auto timing=RenderFrameTiming_Sample();

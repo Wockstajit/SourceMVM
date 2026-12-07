@@ -449,11 +449,6 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/SceneEditor/SceneEditor.cpp
     Filmmaker/SceneEditor/SceneEditor.h
     Filmmaker/SceneEditor/SceneEditorMath.h
-    Filmmaker/SceneEditor/SceneEditorHud.cpp
-    Filmmaker/SceneEditor/SceneEditorHud.h
-    Filmmaker/SceneEditor/SceneEditorJs.h
-    Filmmaker/SceneEditor/SceneEditorGizmoJs.h
-    Filmmaker/SceneEditor/SceneEditorTimelineJs.h
     Filmmaker/Props/ClientEntitySpawn.cpp
     Filmmaker/Props/Props.cpp
     Filmmaker/Props/PropPreview.cpp
@@ -499,7 +494,6 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Environment/EnvironmentOcclusion.cpp
     Filmmaker/Environment/MapCollisionGrid.h
     Filmmaker/Environment/MapCollisionGrid.cpp
-    Filmmaker/Panorama/ConfigHudClimateJs.h
     Filmmaker/Environment/EnvironmentWorld.h
     Filmmaker/Environment/EnvironmentDocument.cpp
     Filmmaker/Environment/EnvironmentObj.cpp
@@ -528,9 +522,6 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Environment/EnvironmentGiTraceShaders.h
     Filmmaker/Environment/EnvironmentGiBuildShaders.h
     Filmmaker/Environment/EnvironmentShaders.h
-    Filmmaker/Panorama/ConfigHudEnvironmentTabJs.h
-    Filmmaker/Panorama/ConfigHudEnvironmentStateJs.h
-    Filmmaker/Panorama/ConfigHudEnvironmentNavJs.h
 
     ReShadeAdvancedfx.cpp
     ReShadeAdvancedfx.h
@@ -594,6 +585,8 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Demo/DemoLibrary.h
     Filmmaker/Demo/DemoOrganizer.cpp
     Filmmaker/Demo/DemoOrganizer.h
+    Filmmaker/Demo/DemoScan.cpp
+    Filmmaker/Demo/DemoScan.h
     Filmmaker/Demo/DemoScanner.cpp
     Filmmaker/Demo/DemoScanner.h
     Filmmaker/Demo/PlayingDemoPath.cpp
@@ -655,39 +648,23 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Panorama/VideoSettingsResolutionJs.h
     Filmmaker/Panorama/MovieHud.cpp
     Filmmaker/Panorama/MovieHud.h
-    Filmmaker/Panorama/MovieHudJs.h
     Filmmaker/Panorama/MarkerHud.cpp
     Filmmaker/Panorama/MarkerHud.h
-    Filmmaker/Panorama/MarkerHudJs.h
-    Filmmaker/Panorama/FxDebugHud.cpp
-    Filmmaker/Panorama/FxDebugHud.h
-    Filmmaker/Panorama/FxDebugHudJs.h
-    Filmmaker/Panorama/CameraTimelineHud.cpp
-    Filmmaker/Panorama/CameraTimelineHud.h
     Filmmaker/Panorama/UiLiveReload.cpp
     Filmmaker/Panorama/UiLiveReload.h
-    Filmmaker/Panorama/WorkspacePreview.cpp
-    Filmmaker/Panorama/WorkspacePreview.h
-    Filmmaker/Panorama/UiLayout.cpp
-    Filmmaker/Panorama/UiLayout.h
-    Filmmaker/Panorama/WorkspaceHeaderHud.cpp
-    Filmmaker/Panorama/WorkspaceHeaderHud.h
-    Filmmaker/Panorama/WorkspaceHeaderJs.h
-    Filmmaker/Panorama/ModuleWindowJs.h
-    Filmmaker/Panorama/CameraTimelineJs.h
-    Filmmaker/Panorama/CameraTimelineRangeJs.h
-    Filmmaker/Panorama/SpeedScrubberJs.h
     Filmmaker/Movie/DemoTimescale.cpp
+    Filmmaker/Movie/NativeDemoBar.cpp
+    Filmmaker/Movie/NativeDemoBar.h
+    Filmmaker/Movie/GameplayHudPatch.cpp
+    Filmmaker/Movie/GameplayHudPatch.h
+    Filmmaker/Movie/GameplayHudPatchJs.h
     Filmmaker/Movie/DemoScrub.cpp
     Filmmaker/Movie/ScrubFrameCache.cpp
     Filmmaker/Movie/ScrubFrameCache.h
     Filmmaker/Movie/ScrubFrameCacheMath.h
     Filmmaker/Movie/DemoTimescale.h
-    Filmmaker/Panorama/CameraEditorHud.cpp
-    Filmmaker/Panorama/CameraEditorHud.h
     Filmmaker/Panorama/AimCrosshairHud.cpp
     Filmmaker/Panorama/AimCrosshairHud.h
-    Filmmaker/Panorama/AimCrosshairHudJs.h
     Filmmaker/Panorama/EasterEggOverlayHud.cpp
     Filmmaker/Panorama/EasterEggOverlayHud.h
     Filmmaker/Panorama/EasterEggOverlayJs.h
@@ -749,21 +726,12 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Panorama/EasterEggOsuMenusJs.h
     Filmmaker/Panorama/EasterEggOsuScreensJs.h
     Filmmaker/Panorama/EasterEggWorldJs.h
-    Filmmaker/Panorama/InspectorWidth.cpp
-    Filmmaker/Panorama/ConfigHud.cpp
-    Filmmaker/Panorama/ConfigHud.h
-    Filmmaker/Panorama/ConfigHudJs.h
-    Filmmaker/Panorama/EditorSettingsPopupJs.h
-    Filmmaker/Panorama/ConfigHudWidgetsJs.h
-    Filmmaker/Panorama/ConfigHudCameraTabJs.h
-    Filmmaker/Panorama/ConfigHudEffectsTabJs.h
-    Filmmaker/Panorama/ConfigHudRagdollsTabJs.h
-    Filmmaker/Panorama/ConfigHudBotsTabJs.h
-    Filmmaker/Panorama/ConfigHudSearchJs.h
     Filmmaker/MvmTestCommand.cpp
     Filmmaker/MvmTest.h
     Filmmaker/Cosmetics/CosmeticUiQueries.cpp
     Filmmaker/Cosmetics/CosmeticUiQueries.h
+    Filmmaker/Cosmetics/CosmeticsCatalogText.cpp
+    Filmmaker/Cosmetics/CosmeticsCatalogText.h
     Filmmaker/Cosmetics/CustomizeTarget.cpp
     Filmmaker/Cosmetics/CustomizeTarget.h
     Filmmaker/Cosmetics/CustomizeTargetMath.h
@@ -774,12 +742,6 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Panorama/PanoramaFindPanel.cpp
     Filmmaker/Panorama/PanoramaPerfProbe.cpp
     Filmmaker/Panorama/PanoramaFindPanel.h
-    Filmmaker/Panorama/CameraEditorJs.h
-    Filmmaker/Panorama/CameraEditorWidgetsJs.h
-    Filmmaker/Panorama/CameraEditorCustomizeJs.h
-    Filmmaker/Panorama/CameraEditorCustomizePreviewJs.h
-    Filmmaker/Panorama/CameraEditorCustomizePlayersJs.h
-    Filmmaker/Panorama/CameraEditorCustomizeWindowJs.h
     Filmmaker/Panorama/DeathAnimPreview.cpp
     Filmmaker/Panorama/DeathAnimPreview.h
     Filmmaker/Panorama/PreviewSceneProbe.cpp
@@ -792,13 +754,6 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Panorama/PreviewRenderProbe.h
     Filmmaker/Panorama/PreviewRenderFlag.cpp
     Filmmaker/Panorama/PreviewRenderFlag.h
-    Filmmaker/Panorama/CameraEditorFollowInspectorJs.h
-    Filmmaker/Panorama/CameraEditorPathInspectorJs.h
-    Filmmaker/Panorama/CameraEditorDebugJs.h
-    Filmmaker/Panorama/CameraEditorRenderJs.h
-    Filmmaker/Panorama/GraphEditorExperimentHud.cpp
-    Filmmaker/Panorama/GraphEditorExperimentHud.h
-    Filmmaker/Panorama/GraphEditorJs.h
     Filmmaker/Panorama/DemoBarButtons.cpp
     Filmmaker/Panorama/DemoBarButtons.h
     Filmmaker/Panorama/DemoBarButtonsJs.h
@@ -806,7 +761,6 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Movie/CameraBridge.h
     Filmmaker/Movie/CamMarkers.cpp
     Filmmaker/Movie/CamMarkers.h
-    Filmmaker/Movie/TimelineDock.cpp
     Filmmaker/Movie/TimelinePlayhead.cpp
     Filmmaker/Movie/TimelinePlayhead.h
     Filmmaker/Movie/CamPathShake.cpp
@@ -835,6 +789,8 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Movie/SceneKeyframeMath.h
     Filmmaker/Movie/GraphExpModel.cpp
     Filmmaker/Movie/GraphExpModel.h
+    Filmmaker/Movie/GraphExpHost.cpp
+    Filmmaker/Movie/GraphExpHost.h
     Filmmaker/Movie/FollowCamera.cpp
     Filmmaker/Movie/FollowCamera.h
     Filmmaker/Movie/FollowBones.cpp
@@ -854,6 +810,8 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Movie/DemoEndHold.h
     Filmmaker/Movie/PlaybackLoop.cpp
     Filmmaker/Movie/PlaybackLoop.h
+    Filmmaker/Movie/TimelineCues.cpp
+    Filmmaker/Movie/TimelineCues.h
     Filmmaker/Movie/SmoothView.cpp
     Filmmaker/Movie/SmoothView.h
     Filmmaker/Movie/DemoAimResampler.cpp
@@ -885,6 +843,8 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Movie/HudBlackout.h
     Filmmaker/Movie/GameplayHudLook.cpp
     Filmmaker/Movie/GameplayHudLook.h
+    Filmmaker/Movie/GameHudView.cpp
+    Filmmaker/Movie/GameHudView.h
     Filmmaker/Movie/CameraShakeStack.cpp
     Filmmaker/Movie/CameraShakeStack.h
     Filmmaker/Movie/GunWeaponMath.h
@@ -998,7 +958,6 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Movie/FxAlign.h
     Filmmaker/Movie/MovieMode.cpp
     Filmmaker/Movie/MovieMode.h
-    Filmmaker/Movie/UiClickMath.h
 
     Filmmaker/World/WorldSchema.cpp
     Filmmaker/World/WorldSchema.h
@@ -1047,13 +1006,6 @@ target_sources(${PROJECT_NAME} PRIVATE
 	Filmmaker/World/SkyGpuRotation.h
     Filmmaker/World/SkyGpuProbe.cpp
     Filmmaker/World/SkyGpuProbe.h
-    Filmmaker/Panorama/ConfigHudLightingTabJs.h
-    Filmmaker/Panorama/ConfigHudAtmosphereTabJs.h
-    Filmmaker/Panorama/ConfigHudWeatherSkyTabJs.h
-    Filmmaker/Panorama/ConfigHudWorldWarpJs.h
-    Filmmaker/Panorama/ConfigHudDecalsJs.h
-    Filmmaker/Panorama/ConfigHudNodesTabJs.h
-    Filmmaker/Panorama/ConfigHudEventFxJs.h
 
     Filmmaker/Cosmetics/CosmeticProfile.cpp
     Filmmaker/Cosmetics/CosmeticProfile.h
@@ -1146,6 +1098,9 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Render/RenderEncoderDetect.h
     Filmmaker/Render/RenderSessionDriver.cpp
     Filmmaker/Render/RenderSessionDriver.h
+    Filmmaker/Render/WorkspacePreview.cpp
+    Filmmaker/Render/WorkspacePreview.h
+    Filmmaker/Render/VpScaleBreakMath.h
     Filmmaker/Render/RenderDoneSound.cpp
     Filmmaker/Render/RenderDoneSound.h
     Filmmaker/Render/RenderTakeHistory.cpp
@@ -1249,6 +1204,31 @@ foreach(ao_target AfxHookSource2)
 endforeach()
 
 install(FILES ../Resources/LICENSES/DxilHash/LICENSE.txt DESTINATION "bin/resources/LICENSES/DxilHash" COMPONENT x64-source2)
+
+# CS2's native UI (Docs/ui/native-ui.md): Dear ImGui, the engine-free UI core and its sections, and
+# the CS2 host (Filmmaker/Ui/Host). Globbed, so a new section or host file needs no edit here.
+# AfxHookDeadlock keeps Panorama and compiles none of it.
+file(GLOB AFX_NATIVE_UI_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Ui/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Ui/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Ui/Model/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Ui/Sections/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Ui/Sections/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Ui/Huds/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Ui/Huds/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Ui/Host/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Ui/Host/*.h")
+target_sources(AfxHookSource2 PRIVATE
+    ${AFX_NATIVE_UI_SOURCES}
+    ../Deps/release/imgui/imgui.cpp
+    ../Deps/release/imgui/imgui.h
+    ../Deps/release/imgui/imgui_draw.cpp
+    ../Deps/release/imgui/imgui_tables.cpp
+    ../Deps/release/imgui/imgui_widgets.cpp)
+target_include_directories(AfxHookSource2 PRIVATE ../Deps/release/imgui)
+target_compile_definitions(AfxHookSource2 PRIVATE IMGUI_USER_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/Filmmaker/Ui/UiImConfig.h")
+source_group("Deps/release/imgui" REGULAR_EXPRESSION "/Deps/release/imgui/")
+install(FILES ../Deps/release/imgui/LICENSE.txt DESTINATION "bin/resources/LICENSES/DearImGui" COMPONENT x64-source2)
 
 # The What's new popup (the top bar's WHAT'S NEW button) reads the changelog beside the hook (Community/ToolVersion.cpp).
 install(FILES ../CHANGELOG.md DESTINATION "bin/resources" COMPONENT x64-source2)

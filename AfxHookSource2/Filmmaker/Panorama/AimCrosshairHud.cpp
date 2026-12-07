@@ -1,13 +1,5 @@
 #include "AimCrosshairHud.h"
-#include "../Localization/Localization.h"
 
-#include "PanoramaFindPanel.h"
-#include "../Movie/HudBlackout.h" // F8: clear every overlay
-#include "AimCrosshairHudJs.h"
-#include "ConfigHud.h"
-
-#include "../../DeathMsg.h" // AfxHookSource2_GetPanoramaHudPanel
-#include "../Filmmaker.h"
 #include "../MvmTest.h"
 #include "../Movie/SmoothView.h" // reticle only owns the crosshair while Smooth View is on
 #include "../Debug/MvmDebugLog.h"
@@ -57,12 +49,6 @@ bool PlayingDemo() {
 	return false;
 }
 
-} // namespace
-
-void AimCrosshair_Invalidate() {
-	g_valid.store(false, std::memory_order_relaxed);
-}
-
 // The reticle only means anything while Smooth View is actually displacing the camera off the
 // recorded aim. With Smooth View off, camera == aim, so this would draw a second reticle exactly
 // on top of the native one AND hide the native one for no benefit -- which is how the crosshair
@@ -70,6 +56,12 @@ void AimCrosshair_Invalidate() {
 // take over the crosshair only when true-aim AND Smooth View are both on.
 bool SupportedAimView() {
 	return (PlayingDemo() || MvmTest_CanUseMenu()) && SmoothViewRef().Enabled();
+}
+
+} // namespace
+
+void AimCrosshair_Invalidate() {
+	g_valid.store(false, std::memory_order_relaxed);
 }
 
 void AimCrosshair_Publish(
@@ -123,6 +115,7 @@ AimCrosshairHud& AimCrosshairHudRef() {
 }
 
 void AimCrosshairHud::SetEnabled(bool v) { m_enabled = v; }
+bool AimCrosshairHud::Active() const { return m_enabled && SupportedAimView(); }
 void AimCrosshairHud::SetSize(double v) { m_size = v < 0.0 ? 0.0 : (v > 60.0 ? 60.0 : v); }
 void AimCrosshairHud::SetGap(double v) { m_gap = v < 0.0 ? 0.0 : (v > 60.0 ? 60.0 : v); }
 void AimCrosshairHud::SetThickness(double v) { m_thickness = v < 1.0 ? 1.0 : (v > 10.0 ? 10.0 : v); }
@@ -132,64 +125,38 @@ void AimCrosshairHud::SetColor(int r, int g, int b, int a) {
 	m_r = c(r); m_g = c(g); m_b = c(b); m_a = c(a);
 }
 
-void* AimCrosshairHud::FindRoot() {
-	void* ctx = m_bridge.ContextPanel();
-	if (!ctx) return nullptr;
-	return FindChildById(ctx, "AimXhairRoot");
+void AimCrosshairHud::GetColor(uint8_t& r, uint8_t& g, uint8_t& b, uint8_t& a) const {
+	r = (uint8_t)m_r; g = (uint8_t)m_g; b = (uint8_t)m_b; a = (uint8_t)m_a;
 }
 
-bool AimCrosshairHud::BuildIfNeeded() {
-	if (m_built) return true;
-	if (!m_bridge.CanRunScript() || !m_bridge.ContextPanel()) return false;
-	if (!m_bridge.RunScript(kAimCrosshairHudJs)) return false;
-	m_symState = m_bridge.MakeSymbol("state");
-	m_root = FindRoot();
-	m_built = (m_root != nullptr);
-	m_lastJson.clear();
-	return m_built;
+AimCrosshairHud::Aim AimCrosshairHud::GetAim() const {
+	Aim out;
+	out.valid = g_valid.load(std::memory_order_acquire);
+	out.front = g_front.load(std::memory_order_relaxed);
+	out.sx = g_screenX.load(std::memory_order_relaxed);
+	out.sy = g_screenY.load(std::memory_order_relaxed);
+	return out;
 }
 
-void AimCrosshairHud::Teardown() {
-	if (m_built && m_hudPanel && m_bridge.ContextPanel()) {
-		m_bridge.RunScript(
-			"(function(){var e=$('#AimXhairRoot'); if(e) e.DeleteAsync(0); $.AimXhair=null;})();");
-	}
-	m_built = false;
-	m_root = nullptr;
-	m_hudPanel = nullptr;
-	m_lastJson.clear();
-}
-
-std::string AimCrosshairHud::BuildStateJson() {
-	float x0 = 0.0f, y0 = 0.0f, x1 = 1.0f, y1 = 1.0f;
-	bool hudScale = CameraEditor_ScaledHud(x0, y0, x1, y1);
-	if (!hudScale)
-		hudScale = ConfigHud_ScaledHud(x0, y0, x1, y1);
-
+std::string AimCrosshairHud::DebugStateJson() const {
+	const Aim aim = GetAim();
 	std::ostringstream o;
-	// F8 blackout hides the aim reticle with everything else. It is our overlay, not the game's,
-	// so applyHudView() cannot reach it -- without this a green cross is left floating in the
-	// middle of an otherwise clean frame.
-	o << "{\"on\":" << ((m_enabled && !HudBlackout_Active()) ? "true" : "false");
-	o << ",\"valid\":" << (g_valid.load(std::memory_order_relaxed) ? "true" : "false");
-	o << ",\"front\":" << (g_front.load(std::memory_order_relaxed) ? "true" : "false");
-	// Normalised SCREEN fractions in [0,1]; sy=1 is UP. See the range note on g_screenX.
-	o << ",\"sx\":" << g_screenX.load(std::memory_order_relaxed);
-	o << ",\"sy\":" << g_screenY.load(std::memory_order_relaxed);
-	o << ",\"hudScale\":" << (hudScale ? "true" : "false");
-	o << ",\"view\":[" << x0 << "," << y0 << "," << x1 << "," << y1 << "]";
+	o << "{\"on\":" << (m_enabled ? "true" : "false");
+	o << ",\"active\":" << (Active() ? "true" : "false");
+	o << ",\"valid\":" << (aim.valid ? "true" : "false");
+	o << ",\"front\":" << (aim.front ? "true" : "false");
+	// Normalised SCREEN fractions in [0,1]; sy=1 is UP.
+	o << ",\"sx\":" << aim.sx << ",\"sy\":" << aim.sy;
 	o << ",\"size\":" << m_size << ",\"gap\":" << m_gap << ",\"thick\":" << m_thickness;
 	o << ",\"dot\":" << (m_dot ? "true" : "false");
 	o << ",\"centre\":" << (m_showCentre ? "true" : "false");
 	o << ",\"debugbg\":" << (m_debugBg ? "true" : "false");
-	o << ",\"col\":\"rgba(" << m_r << "," << m_g << "," << m_b << "," << (m_a / 255.0) << ")\"";
+	o << ",\"rgba\":[" << m_r << "," << m_g << "," << m_b << "," << m_a << "]";
 	o << "}";
 	return o.str();
 }
 
 void AimCrosshairHud::RunFrame() {
-	m_bridge.Init();
-
 	// Hide/restore CS2's own centre reticle. Two reticles on screen at once is the whole
 	// problem this feature exists to solve -- the native one still sits at centre, which is
 	// exactly where the shots are NOT going. Driven through the engine's console because
@@ -202,39 +169,13 @@ void AimCrosshairHud::RunFrame() {
 	// crosshair stays gone forever. Force the restore once per session on the first inactive
 	// frame as well, then fall back to edge-only so the user's own `crosshair` setting is
 	// respected from that point on.
-	const bool active = m_enabled && SupportedAimView();
+	const bool active = Active();
 	if (active != m_wasEnabled || (!active && !m_restoredNativeOnce)) {
 		if (!active) m_restoredNativeOnce = true;
 		if (m_hideNative && g_pEngineToClient)
 			g_pEngineToClient->ExecuteClientCmd(0, active ? "crosshair 0" : "crosshair 1", true);
 		m_wasEnabled = active;
 	}
-
-	unsigned char* liveHud = AfxHookSource2_GetPanoramaHudPanel();
-	if (!liveHud || liveHud != m_hudPanel) {
-		m_bridge.SetContextPanel(nullptr);
-	}
-	unsigned char* hud = active ? liveHud : nullptr;
-	if (!hud) { Teardown(); return; }
-	if (hud != m_hudPanel) { m_hudPanel = hud; m_built = false; }
-	// A language change rebuilds the script, which is what re-reads its text (Localization.h).
-	{ static uint64_t uiEpoch = 0; if (Localization_TakeUiEpoch(uiEpoch)) { m_built = false; } }
-	m_bridge.SetContextPanel(hud);
-
-	if (!BuildIfNeeded()) return;
-
-	m_root = FindRoot();
-	if (!m_root) { m_built = false; return; }
-
-	// Unlike the other HUDs this one MUST re-render every frame even when the JSON is unchanged:
-	// the reticle position is the payload, and it changes continuously while the camera moves.
-	// Only the attribute write is skipped when nothing changed.
-	std::string json = BuildStateJson();
-	if (json != m_lastJson) {
-		m_bridge.SetAttributeString(m_root, m_symState, json.c_str());
-		m_lastJson = json;
-	}
-	m_bridge.RunScriptCached("$.AimXhair && $.AimXhair.render();", "mvm/aimxhair.render");
 }
 
 void AimCrosshair_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {

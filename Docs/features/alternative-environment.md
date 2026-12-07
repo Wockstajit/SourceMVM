@@ -99,11 +99,10 @@ the same distance, which is hard to see for small offsets.
 
 ### The map view
 
-**CHOOSE MAP** or **SHOW MAP VIEW** opens the map view over the preview area. It shows while the
+**Choose map** or **Show map view** opens the map view over the preview area. It shows while the
 MAP card is selected; another card or tab gets the preview back, and closing CONFIG closes it.
 
-While it is open, the view owns the mouse over the preview. It publishes `mapviewopen` on CONFIG's
-root, and C++ treats that like an open popup (`ConfigHud_PopupOpen`): the wheel zooms the view
+While it is open, the view owns the mouse over the preview: the wheel zooms the view
 instead of cycling CS2's camera, a right press never becomes the ENVIRONMENT tab's look-around, and
 `MovieMode::OnMouseButton` swallows the right button there so CS2's spectator does not step to the
 previous player. The scene-object picker and the light and mesh arrows ignore the preview under it.
@@ -324,8 +323,6 @@ the copy is playing.
   alignment, the walked feet by where they land, and the milliseconds it took (about 30 on
   Inferno's 58,000 feet). `altenv status` repeats the last shares.
 - `image.server`: each picture Panorama downloads from the hook, with its version and size.
-  `mirv_filmmaker config eval $.Msg(JSON.stringify($.ConfigHudMapView.stats()))` prints the map
-  view's side: pictures asked for, shown, failed, shown after the 1.5 s fallback, and load times.
 - `environment.occlusion`: extraction for the map view, and `held:` when map data is off.
 - `altenv.props`: each scan of the demo map's props (how many hidden, how many from its own
   package, and how many draw batches mixed hidden and shown draws, of which only the shown ones
@@ -348,7 +345,7 @@ the copy is playing.
 | The copies on disk: slots, `.src` markers, clean-up (the only side that reads the raw playing file) | [`AltEnvironmentCopies.cpp`](../../AfxHookSource2/Filmmaker/AltEnvironment/AltEnvironmentCopies.cpp) |
 | The demo copy | [`DemoWorldSwap.cpp`](../../AfxHookSource2/Filmmaker/Demo/DemoWorldSwap.cpp), [`SnappyDecode.h`](../../AfxHookSource2/Filmmaker/Platform/SnappyDecode.h) |
 | Reopening the demo from a copy on the same tick | `SwitchPlayingCopy` in [`Filmmaker.cpp`](../../AfxHookSource2/Filmmaker/Filmmaker.cpp) |
-| Card and map view | [`ConfigHudAltEnvironmentJs.h`](../../AfxHookSource2/Filmmaker/Panorama/ConfigHudAltEnvironmentJs.h) |
+| Card and map view | the native UI's Environment section (`Ui/Sections/`, see [native-ui.md](../ui/native-ui.md)) |
 | Hiding the demo map's props | [`AltEnvironmentProps.cpp`](../../AfxHookSource2/Filmmaker/AltEnvironment/AltEnvironmentProps.cpp) |
 | Scene-object research probe | [`AltEnvironmentSceneProbe.cpp`](../../AfxHookSource2/Filmmaker/AltEnvironment/AltEnvironmentSceneProbe.cpp) |
 | Pictures over http | [`LocalImageServer.cpp`](../../AfxHookSource2/Filmmaker/Platform/LocalImageServer.cpp), [`PngWrite.h`](../../AfxHookSource2/Filmmaker/Platform/PngWrite.h) |
@@ -374,8 +371,6 @@ ctest --test-dir build/x64-source2-release -C Release -R "AltEnvironmentMathTest
   spawn groups and a `DEM_SpawnGroups` index; every rewritten field, the untouched bytes, the
   header offsets, a missing skybox, and refusals.
 
-The UI is reviewed in the [CS2 mockup](../../UiMockup/README.md) with the `altenv_card`,
-`altenv_view`, `altenv_aligned` and `altenv_other_card` captures
-(`node UiMockup/capture-mock.mjs altenv_view`). In game,
+The UI is reviewed in the [native UI mockup](../../UiMockupNative/README.md). In game,
 check with `mvm_debug` running: pick a Workshop remake, apply, and read the `world loaded` line and
 the probe through a seek and a pause.

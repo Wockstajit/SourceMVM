@@ -1,0 +1,733 @@
+// The timeline's Graph view: the camera path's curves for the row picked in the tracks column
+// (Camera path: all seven channels; Position: x y z; Rotation: pitch yaw roll; Field of view: fov),
+// each normalized to its own value range, with the keys, the Bezier handles of the selected keys,
+// key drags (time and value), handle drags and box select. A native port of the TIMELINE dock's
+// GRAPH mode (Panorama/GraphEditorJs.h: fitCamRange, segPts, handleEndpoint, dragKeys, the 'handle'
+// gesture, selectMembers).
+//
+// While the graph model runs (TimelineModel::graphLive) every edit goes to it through
+// `grapheditor ...`, as the old dock's did. Without it the curves are read from the camera keys and
+// a drag commits on release through `camtl setval` / `camtl movekey`; handles need the graph model.
+//
+// Engine-free.
+
+#include "UiTimelineInternal.h"
+
+#include <imgui_internal.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+namespace Filmmaker {
+namespace Ui {
+namespace Tl {
+
+namespace {
+
+using GKey = TimelineModel::GraphKey;
+constexpr int kCh = TimelineModel::kChannels;
+
+// A channel's value range, refitted between gestures and frozen during one, or the axis would move
+// under the pointer (the old dock's `ranges`).
+struct Range { double lo = 0.0, hi = 1.0; };
+Range g_range[kCh];
+
+// The keys as drawn this frame (a drag's preview applied), per channel. Reused: sized by the key
+// count, never by the demo's length.
+std::vector<GKey> g_keys[kCh];
+std::vector<int> g_pick;       // box select: camera key indices
+std::vector<int> g_pickCh;     // box select (graph model): ch, id pairs
+
+double MinSpan(int ch) { return ch < 3 ? 50.0 : (ch < 6 ? 10.0 : 5.0); }
+
+// The tick and value a key's handle ends at; span is the segment it reaches into.
+struct HandleEnd { double t, v, span; };
+HandleEnd HandleEndpoint(const std::vector<GKey>& keys, size_t i, int side, const View& v) {
+	const GKey& k = keys[i];
+	const double defSpan = v.Span() * 0.06;
+	if (side > 0) {
+		const double span = i + 1 < keys.size() ? keys[i + 1].tick - k.tick : defSpan;
+		const double tx = k.out.active ? std::clamp(k.out.tx, 0.0, 1.0) : 1.0 / 3.0;
+		return { k.tick + tx * span, k.value + (k.out.active ? k.out.dv : 0.0), span };
+	}
+	const double span = i > 0 ? k.tick - keys[i - 1].tick : defSpan;
+	const double tx = k.in.active ? std::clamp(k.in.tx, 0.0, 1.0) : 1.0 / 3.0;
+	return { k.tick - tx * span, k.value + (k.in.active ? k.in.dv : 0.0), span };
+}
+
+// The segment a..b as a cubic in (tick, value): the handles when either side has one, otherwise
+// Catmull-Rom through the neighbours for a smooth path, a straight line for a linear one.
+struct Seg { double t[4], v[4]; bool line; };
+Seg SegPts(const std::vector<GKey>& keys, size_t i, bool smooth) {
+	const GKey& a = keys[i];
+	const GKey& b = keys[i + 1];
+	const double dt = b.tick - a.tick;
+	Seg s;
+	s.t[0] = a.tick; s.v[0] = a.value;
+	s.t[3] = b.tick; s.v[3] = b.value;
+	s.line = false;
+	if (a.out.active || b.in.active) {
+		s.t[1] = a.tick + (a.out.active ? std::clamp(a.out.tx, 0.0, 1.0) : 1.0 / 3.0) * dt;
+		s.v[1] = a.out.active ? a.value + a.out.dv : a.value + (b.value - a.value) / 3.0;
+		s.t[2] = b.tick - (b.in.active ? std::clamp(b.in.tx, 0.0, 1.0) : 1.0 / 3.0) * dt;
+		s.v[2] = b.in.active ? b.value + b.in.dv : b.value - (b.value - a.value) / 3.0;
+		return s;
+	}
+	if (smooth && dt > 0.0) {
+		const double lin = (b.value - a.value) / dt;
+		const double ma = i > 0 && b.tick > keys[i - 1].tick ? (b.value - keys[i - 1].value) / (b.tick - keys[i - 1].tick) : lin;
+		const double mb = i + 2 < keys.size() && keys[i + 2].tick > a.tick ? (keys[i + 2].value - a.value) / (keys[i + 2].tick - a.tick) : lin;
+		s.t[1] = a.tick + dt / 3.0; s.v[1] = a.value + ma * dt / 3.0;
+		s.t[2] = b.tick - dt / 3.0; s.v[2] = b.value - mb * dt / 3.0;
+		return s;
+	}
+	s.line = true;
+	s.t[1] = s.t[0]; s.v[1] = s.v[0];
+	s.t[2] = s.t[3]; s.v[2] = s.v[3];
+	return s;
+}
+
+double Bez(double a, double b, double c, double d, double u) {
+	const double w = 1.0 - u;
+	return w * w * w * a + 3.0 * w * w * u * b + 3.0 * w * u * u * c + u * u * u * d;
+}
+
+// Fits a channel's range around its keys, the curve between them and the selected keys' handles,
+// never narrower than the channel's minimum span.
+void FitRange(int ch, const std::vector<GKey>& keys, bool smooth, const View& v, Range& out) {
+	double a = 1e300, b = -1e300;
+	auto take = [&](double x) { if (std::isfinite(x)) { a = std::min(a, x); b = std::max(b, x); } };
+	for (size_t i = 0; i < keys.size(); ++i) {
+		take(keys[i].value);
+		if (keys[i].sel) {
+			take(HandleEndpoint(keys, i, -1, v).v);
+			take(HandleEndpoint(keys, i, 1, v).v);
+		}
+		if (i + 1 < keys.size()) {
+			const Seg s = SegPts(keys, i, smooth);
+			if (!s.line)
+				for (int q = 1; q < 16; ++q) take(Bez(s.v[0], s.v[1], s.v[2], s.v[3], q / 16.0));
+		}
+	}
+	if (a > b) { a = b = 0.0; }
+	const double mid = (a + b) * 0.5;
+	const double span = std::max(b - a, MinSpan(ch));
+	const double pad = span * 0.12;
+	out.lo = mid - span * 0.5 - pad;
+	out.hi = mid + span * 0.5 + pad;
+}
+
+bool PathKeySelected(const CameraPathModel& p, const GKey& k) {
+	const int idx = KeyAtTick(p, (int)std::lround(k.tick));
+	return idx >= 0 && KeySelected(p, idx);
+}
+
+// The Tracks menu's "Camera path": off hides all seven channels whatever the chips say.
+bool& CamHidden(PanelCtx& c) { return c.Flag("tl.graph.hideCam", false); }
+
+// The row's channels, and which of them show: the graph model's flags while it runs, else this
+// view's own.
+int RowState(PanelCtx& c, int row, int* chs, bool* visible) {
+	const int n = RowChannels(row, chs);
+	for (int ch = 0; ch < kCh; ++ch) {
+		char key[24];
+		std::snprintf(key, sizeof key, "tl.graph.hide%d", ch);
+		visible[ch] = !CamHidden(c) && (c.m.timeline.graphLive ? c.m.timeline.channels[ch].visible : !c.Flag(key, false));
+	}
+	return n;
+}
+
+// ---- the other keyed values (TimelineModel::curves): drawn beside the camera path, not edited here.
+
+using Curve = TimelineModel::Curve;
+
+// Kept clear of the seven channel colours (kChannelColor), so a scene curve never reads as X or Yaw.
+const ImU32 kCurvePalette[] = {
+	Rgb(0xff8fc7), Rgb(0xe6e6e6), Rgb(0xc98d5a), Rgb(0x8fa3b8), Rgb(0xd4c4a0), Rgb(0xe07be0),
+};
+
+// The shake's two keep the old dock's colours; the rest take the palette in list order (the list is
+// sorted by property id, so a curve keeps its colour while the same set is keyed, and the first six
+// never share one).
+ImU32 CurveColor(const Curve& cv, size_t index) {
+	if (cv.id == "shake.intensity") return Rgb(0xffb347);
+	if (cv.id == "shake.speed") return Rgb(0x80bdff);
+	const size_t n = sizeof kCurvePalette / sizeof kCurvePalette[0];
+	return kCurvePalette[(index >= 2 ? index - 2 : index) % n];
+}
+
+bool& CurveHidden(PanelCtx& c, const Curve& cv) {
+	char key[160];
+	std::snprintf(key, sizeof key, "tl.graph.hide.%s", cv.id.c_str());
+	return c.Flag(key, false);
+}
+
+bool CurveShown(PanelCtx& c, const Curve& cv) { return !cv.keyTick.empty() && !CurveHidden(c, cv); }
+
+// "Fog density", "Sun colour · Red" in the active language, into the text ring.
+const char* CurveName(const Curve& cv) {
+	return cv.part.empty() ? T(cv.label.c_str()) : Fmt("%s \xC2\xB7 %s", T(cv.label.c_str()), T(cv.part.c_str()));
+}
+
+// Each curve's value range, refitted between gestures like the camera channels' (by index into curves).
+std::vector<Range> g_curveRange;
+
+void FitCurve(const Curve& cv, Range& out) {
+	double a = 1e300, b = -1e300;
+	auto take = [&](double x) { if (std::isfinite(x)) { a = std::min(a, x); b = std::max(b, x); } };
+	for (double x : cv.keyValue) take(x);
+	for (double x : cv.sampleValue) take(x);
+	if (a > b) { a = cv.lo; b = cv.hi; }
+	const double mid = (a + b) * 0.5;
+	const double span = std::max(b - a, std::max(1e-6, (cv.hi - cv.lo) * 0.02));
+	const double pad = span * 0.12;
+	out.lo = mid - span * 0.5 - pad;
+	out.hi = mid + span * 0.5 + pad;
+}
+
+// The Tracks menu: every value the graph can draw, the camera path first, with a show/hide check.
+// Values without keys are listed greyed, so you can see what could be graphed.
+void TracksMenu(PanelCtx& c) {
+	const ImGuiID id = ImHashStr("tl.graph.tracks");
+	if (!ImGui::IsPopupOpen(id, ImGuiPopupFlags_None)) return;
+	const std::vector<Curve>& curves = c.m.timeline.curves;
+	static std::vector<MenuItem> items;
+	static std::vector<std::string> names; // the labels outlive the text ring while the menu draws
+	items.clear();
+	names.clear();
+	names.reserve(curves.size() * 2 + 4);
+	float w = S(240.0f);
+	auto widen = [&](const char* label, const char* hint) {
+		const float hw = hint ? TextSize(FontRole::Small, hint).x + S(16.0f) : 0.0f;
+		w = std::max(w, std::ceil(TextSize(FontRole::Body, label).x + hw + S(48.0f)));
+	};
+	MenuItem cap;
+	cap.kind = MenuItem::Caption;
+	cap.label = T("Show on the graph");
+	items.push_back(cap);
+	const bool camKeys = !c.m.timeline.channels[0].keys.empty();
+	MenuItem cam;
+	cam.label = T("Camera path");
+	cam.check = !CamHidden(c);
+	cam.keep = true;
+	cam.id = 1;
+	cam.hint = camKeys ? nullptr : T("No keys");
+	widen(cam.label, cam.hint);
+	items.push_back(cam);
+	const std::string* group = nullptr;
+	for (size_t i = 0; i < curves.size(); ++i) {
+		const Curve& cv = curves[i];
+		if (!group || *group != cv.group) {
+			group = &cv.group;
+			MenuItem g;
+			g.kind = MenuItem::Caption;
+			names.push_back(T(cv.group.c_str()));
+			g.label = names.back().c_str();
+			items.push_back(g);
+		}
+		MenuItem it;
+		names.push_back(CurveName(cv));
+		it.label = names.back().c_str();
+		it.check = CurveShown(c, cv);
+		it.enabled = !cv.keyTick.empty();
+		it.hint = cv.keyTick.empty() ? T("No keys") : nullptr;
+		it.keep = true;
+		it.id = 100 + (int)i;
+		widen(it.label, it.hint);
+		items.push_back(it);
+	}
+	// names never reallocates past its reserve, so the labels above stay valid.
+	int clicked = -1;
+	if (BeginMenu(id, items.data(), (int)items.size(), w, &clicked)) EndMenu();
+	if (clicked == 1) { bool& h = CamHidden(c); h = !h; }
+	else if (clicked >= 100 && clicked - 100 < (int)curves.size()) { bool& h = CurveHidden(c, curves[(size_t)(clicked - 100)]); h = !h; }
+}
+
+// The legend's band along the top of the graph.
+float LegendBottom(const Rect& r) { return r.min.y + S(6.0f) + S(20.0f); }
+
+// The legend: one chip per channel of the row, its name and the live value, in the channel's colour.
+// A click shows or hides the channel (the graph model's `grapheditor chan`, or this view's own flag
+// while it is off).
+//
+// Each value sits right-aligned in a slot as wide as the channel's longest value (tabular figures: a
+// map coordinate never passes five digits, an angle four with its tenth), so the chips hold still
+// while the camera moves.
+void Legend(PanelCtx& c, const Rect& r, const int* chs, int n, const bool* visible, float xLimit) {
+	const TimelineModel& tl = c.m.timeline;
+	const Surface& s = Surf();
+	ImDrawList* dl = DL();
+	float x = r.min.x + S(10.0f);
+	const float y0 = r.min.y + S(6.0f), h = LegendBottom(r) - y0;
+	if (CamHidden(c)) n = 0; // the Tracks menu turned the camera path off: its chips go with it
+	for (int i = 0; i < n; ++i) {
+		const int ch = chs[i];
+		const int decimals = ch < 3 ? 0 : 1;
+		const char* unit = ch < 3 ? "" : "\xC2\xB0";
+		const char* name = T(kChannelName[ch]);
+		const float nameW = TextSize(FontRole::Small, name).x;
+		char value[48];
+		std::snprintf(value, sizeof value, "%s", Num(tl.live[ch], decimals, unit));
+		const float slotW = std::max(TextSize(FontRole::NumSmall, Num(ch < 3 ? -88888.0 : -8888.8, decimals, unit)).x,
+			TextSize(FontRole::NumSmall, value).x);
+		const float w = std::ceil(S(18.0f) + nameW + S(6.0f) + slotW + S(8.0f));
+		if (x + w > xLimit) break;
+		const Rect chip(x, y0, x + w, y0 + h);
+		bool hov, held;
+		ImGuiID iid;
+		char id[16];
+		std::snprintf(id, sizeof id, "legend%d", ch);
+		if (Hit(id, chip, &hov, &held, &iid) && PressedButton() == 0) {
+			if (tl.graphLive) c.act.Run("mirv_filmmaker grapheditor chan %d %s", ch, visible[ch] ? "hide" : "show");
+			else {
+				char key[24];
+				std::snprintf(key, sizeof key, "tl.graph.hide%d", ch);
+				bool& hidden = c.Flag(key, false);
+				hidden = !hidden;
+			}
+		}
+		const bool on = visible[ch];
+		dl->AddRectFilled(chip.min, chip.max, hov ? s.controlHover : Fade(s.field, 0.85f), h * 0.5f);
+		dl->AddCircleFilled(ImVec2(chip.min.x + S(10.0f), chip.Center().y), S(3.5f), on ? kChannelColor[ch] : Fade(kChannelColor[ch], 0.3f));
+		const ImU32 ink = on ? Ink::Body : Ink::Faint;
+		TextIn(dl, FontRole::Small, Rect(chip.min.x + S(18.0f), chip.min.y, chip.max.x, chip.max.y), ink, name, 0.0f);
+		TextIn(dl, FontRole::NumSmall, Rect(chip.max.x - S(8.0f) - slotW, chip.min.y, chip.max.x - S(8.0f), chip.max.y), ink, value, 1.0f);
+		if (hov) Tooltip(T(on ? TX("Hide this curve") : TX("Show this curve")));
+		x += w + S(6.0f);
+	}
+	// The other curves shown: a chip each, its name in its colour's dot; a click hides it (the Tracks
+	// menu brings it back). A chip that would run into the menu button is left out, never cut.
+	const std::vector<Curve>& curves = tl.curves;
+	for (size_t i = 0; i < curves.size(); ++i) {
+		const Curve& cv = curves[i];
+		if (!CurveShown(c, cv)) continue;
+		const char* name = CurveName(cv);
+		const float w = std::ceil(S(18.0f) + TextSize(FontRole::Small, name).x + S(10.0f));
+		if (x + w > xLimit) break;
+		const Rect chip(x, y0, x + w, y0 + h);
+		bool hov, held;
+		ImGuiID iid;
+		ImGui::PushID((int)i);
+		if (Hit("curvechip", chip, &hov, &held, &iid) && PressedButton() == 0) CurveHidden(c, cv) = true;
+		ImGui::PopID();
+		dl->AddRectFilled(chip.min, chip.max, hov ? s.controlHover : Fade(s.field, 0.85f), h * 0.5f);
+		dl->AddCircleFilled(ImVec2(chip.min.x + S(10.0f), chip.Center().y), S(3.5f), CurveColor(cv, i));
+		TextIn(dl, FontRole::Small, Rect(chip.min.x + S(18.0f), chip.min.y, chip.max.x, chip.max.y), Ink::Body, name, 0.0f);
+		if (hov) Tooltip(T("Hide this curve"));
+		x += w + S(6.0f);
+	}
+}
+
+} // namespace
+
+void GraphLegend(PanelCtx& c, const Rect& r, int row) {
+	int chs[kCh];
+	bool visible[kCh];
+	const int n = RowState(c, row, chs, visible);
+	ImDrawList* dl = DL();
+	// "Tracks ▾" at the right end of the legend's band: what the graph draws.
+	const char* label = T("Tracks");
+	const float bw = MenuButtonWidth(label);
+	const float y0 = r.min.y + S(6.0f);
+	const Rect btn(r.max.x - S(10.0f) - bw, y0, r.max.x - S(10.0f), LegendBottom(r));
+	dl->PushClipRect(r.min, r.max, true);
+	Legend(c, r, chs, n, visible, btn.min.x - S(8.0f));
+	dl->AddRectFilled(btn.min, btn.max, Surf().panel, S(Surf().controlRadius));
+	if (MenuButton("tracks", btn, label)) OpenMenuAt(ImHashStr("tl.graph.tracks"), ImVec2(btn.max.x - S(260.0f), btn.max.y + S(4.0f)));
+	Tooltip(T("Choose which keyed values the graph draws"));
+	dl->PopClipRect();
+	TracksMenu(c);
+}
+
+void Graph(PanelCtx& c, const Rect& r, View& v, int row) {
+	const DemoModel& d = c.m.demo;
+	const CameraPathModel& p = c.m.path;
+	const TimelineModel& tl = c.m.timeline;
+	const Surface& s = Surf();
+	const bool live = tl.graphLive;
+	ImDrawList* dl = DL();
+	Gesture& g = G();
+	const ImGuiIO& io = ImGui::GetIO();
+	const ImVec2 m = io.MousePos;
+
+	int chs[kCh];
+	bool visible[kCh];
+	const int n = RowState(c, row, chs, visible);
+
+	dl->PushClipRect(r.min, r.max, true);
+	// The legend goes on top later (GraphLegend, after the playhead); its band stays clear here.
+	const float legendBottom = LegendBottom(r);
+	// The value band under the legend.
+	const float by0 = legendBottom + S(10.0f), by1 = r.max.y - S(10.0f);
+	const float bh = std::max(S(20.0f), by1 - by0);
+	for (int q = 0; q <= 4; ++q) {
+		const float y = std::floor(by0 + bh * (float)q / 4.0f) + 0.5f;
+		dl->AddLine(ImVec2(r.min.x, y), ImVec2(r.max.x, y), q == 2 ? s.line : s.lineFaint, 1.0f);
+	}
+
+	// The keys as drawn: a camera-key drag (graph model off) shows its preview until the release.
+	const bool previewKeys = !live && g.type == Gesture::GraphKeys && g.moved;
+	const bool gestureRunning = g.type == Gesture::GraphKeys || g.type == Gesture::Handle;
+	bool anyKeys = false;
+	for (int i = 0; i < n; ++i) {
+		const int ch = chs[i];
+		std::vector<GKey>& keys = g_keys[ch];
+		keys = tl.channels[ch].keys; // reuses the capacity
+		for (GKey& k : keys) {
+			if (!live) k.sel = PathKeySelected(p, k);
+			if (previewKeys && k.sel) {
+				k.tick += g.dt;
+				if (ch == g.ch) k.value += g.gdv;
+			}
+		}
+		if (previewKeys && g.dt != 0)
+			std::stable_sort(keys.begin(), keys.end(), [](const GKey& a, const GKey& b) { return a.tick < b.tick; });
+		if (!gestureRunning) FitRange(ch, keys, p.smooth, v, g_range[ch]);
+		anyKeys = anyKeys || !keys.empty();
+	}
+	auto Y = [&](int ch, double val) {
+		const Range& rg = g_range[ch];
+		const double span = rg.hi - rg.lo != 0.0 ? rg.hi - rg.lo : 1.0;
+		return by0 + (float)(1.0 - (val - rg.lo) / span) * bh;
+	};
+	auto ValPerPx = [&](int ch) { return (g_range[ch].hi - g_range[ch].lo) / (double)bh; };
+
+	// The other curves: ranges refit between gestures, as the channels'.
+	const std::vector<Curve>& curves = tl.curves;
+	if (g_curveRange.size() != curves.size()) g_curveRange.resize(curves.size());
+	bool anyCurveKeys = false, anyShown = false;
+	for (size_t i = 0; i < curves.size(); ++i) {
+		anyCurveKeys = anyCurveKeys || !curves[i].keyTick.empty();
+		if (!CurveShown(c, curves[i])) continue;
+		anyShown = true;
+		if (!gestureRunning) FitCurve(curves[i], g_curveRange[i]);
+	}
+	auto CY = [&](size_t i, double val) {
+		const Range& rg = g_curveRange[i];
+		const double span = rg.hi - rg.lo != 0.0 ? rg.hi - rg.lo : 1.0;
+		return by0 + (float)(1.0 - (val - rg.lo) / span) * bh;
+	};
+	bool camShown = false;
+	for (int i = 0; i < n && !camShown; ++i) camShown = visible[chs[i]];
+	camShown = camShown && anyKeys;
+
+	if (!anyKeys && !anyCurveKeys)
+		TextIn(dl, FontRole::Body, Rect(r.min.x, by0, r.max.x, by1), Ink::Faint,
+			T("Nothing is keyed yet: add a camera key, or key a setting in Scene keys"), 0.5f);
+	else if (!camShown && !anyShown)
+		TextIn(dl, FontRole::Body, Rect(r.min.x, by0, r.max.x, by1), Ink::Faint, T("Pick what to show in Tracks"), 0.5f);
+
+	// Drawn under the camera path's curves: a polyline through the samples, broken at gaps, and a dot
+	// per key.
+	for (size_t i = 0; i < curves.size(); ++i) {
+		const Curve& cv = curves[i];
+		if (!CurveShown(c, cv)) continue;
+		const ImU32 col = CurveColor(cv, i);
+		for (size_t k = 0; k + 1 < cv.sampleTick.size(); ++k) {
+			const double ta = cv.sampleTick[k], tb = cv.sampleTick[k + 1];
+			const double va = cv.sampleValue[k], vb = cv.sampleValue[k + 1];
+			if (!std::isfinite(va) || !std::isfinite(vb) || tb < v.t0 || ta > v.t1) continue;
+			dl->AddLine(ImVec2(v.X(ta), CY(i, va)), ImVec2(v.X(tb), CY(i, vb)), col, S(1.6f));
+		}
+		for (size_t k = 0; k < cv.keyTick.size(); ++k) {
+			if (!v.Visible(cv.keyTick[k], S(6.0f))) continue;
+			const ImVec2 at(v.X(cv.keyTick[k]), CY(i, cv.keyValue[k]));
+			dl->AddCircleFilled(at, S(3.5f), col);
+			dl->AddCircle(at, S(3.5f), Ink::OnFill, 12, 1.0f);
+		}
+	}
+
+	// Curves, then keys and handles on top. Segments wholly outside the window are skipped.
+	const float thick = S(1.6f);
+	for (int i = 0; i < n; ++i) {
+		const int ch = chs[i];
+		if (!visible[ch]) continue;
+		const std::vector<GKey>& keys = g_keys[ch];
+		if (keys.empty()) continue;
+		const ImU32 col = kChannelColor[ch];
+		// Before the first key and after the last the value holds.
+		const float yFirst = Y(ch, keys.front().value), yLast = Y(ch, keys.back().value);
+		if (v.X(keys.front().tick) > v.x0) dl->AddLine(ImVec2(v.x0, yFirst), ImVec2(v.X(keys.front().tick), yFirst), Fade(col, 0.35f), 1.0f);
+		if (v.X(keys.back().tick) < v.x1) dl->AddLine(ImVec2(v.X(keys.back().tick), yLast), ImVec2(v.x1, yLast), Fade(col, 0.35f), 1.0f);
+		for (size_t k = 0; k + 1 < keys.size(); ++k) {
+			if (keys[k + 1].tick < v.t0 || keys[k].tick > v.t1) continue;
+			const Seg sg = SegPts(keys, k, p.smooth);
+			const ImVec2 p0(v.X(sg.t[0]), Y(ch, sg.v[0])), p3(v.X(sg.t[3]), Y(ch, sg.v[3]));
+			if (sg.line) dl->AddLine(p0, p3, col, thick);
+			else dl->AddBezierCubic(p0, ImVec2(v.X(sg.t[1]), Y(ch, sg.v[1])), ImVec2(v.X(sg.t[2]), Y(ch, sg.v[2])), p3, col, thick);
+		}
+	}
+
+	// Hover: the handle, then the key, nearest the pointer within reach.
+	struct Pick { int ch = -1; int i = -1; int side = 0; };
+	const bool inBand = r.Contains(m) && m.y >= by0 - S(8.0f);
+	Pick hover;
+	if (inBand && g.type == Gesture::None) {
+		float best = S(7.0f);
+		for (int i = 0; i < n; ++i) {
+			const int ch = chs[i];
+			if (!visible[ch]) continue;
+			const std::vector<GKey>& keys = g_keys[ch];
+			for (size_t k = 0; k < keys.size(); ++k) {
+				if (!v.Visible(keys[k].tick, S(60.0f))) continue;
+				if (live && keys[k].sel)
+					for (int side = -1; side <= 1; side += 2) {
+						const HandleEnd e = HandleEndpoint(keys, k, side, v);
+						const float dx = v.X(e.t) - m.x, dy = Y(ch, e.v) - m.y;
+						const float dd = std::sqrt(dx * dx + dy * dy);
+						if (dd <= best) { best = dd; hover = { ch, (int)k, side }; }
+					}
+				const float dx = v.X(keys[k].tick) - m.x, dy = Y(ch, keys[k].value) - m.y;
+				const float dd = std::sqrt(dx * dx + dy * dy);
+				if (dd < best || (dd <= best && hover.side != 0)) { best = dd; hover = { ch, (int)k, 0 }; }
+			}
+		}
+	}
+
+	// A key of the other curves under the pointer (when no camera key is): its tooltip, and a click
+	// moves the playhead to it.
+	int curveHover = -1;
+	size_t curveHoverKey = 0;
+	if (inBand && g.type == Gesture::None && hover.ch < 0) {
+		float best = S(7.0f);
+		for (size_t i = 0; i < curves.size(); ++i) {
+			const Curve& cv = curves[i];
+			if (!CurveShown(c, cv)) continue;
+			for (size_t k = 0; k < cv.keyTick.size(); ++k) {
+				const float dx = v.X(cv.keyTick[k]) - m.x, dy = CY(i, cv.keyValue[k]) - m.y;
+				const float dd = std::sqrt(dx * dx + dy * dy);
+				if (dd <= best) { best = dd; curveHover = (int)i; curveHoverKey = k; }
+			}
+		}
+	}
+
+	const float ks = S(4.0f);
+	for (int i = 0; i < n; ++i) {
+		const int ch = chs[i];
+		if (!visible[ch]) continue;
+		const std::vector<GKey>& keys = g_keys[ch];
+		const ImU32 col = kChannelColor[ch];
+		for (size_t k = 0; k < keys.size(); ++k) {
+			const GKey& key = keys[k];
+			if (!v.Visible(key.tick, S(60.0f))) continue;
+			const ImVec2 at(v.X(key.tick), Y(ch, key.value));
+			if (live && key.sel)
+				for (int side = -1; side <= 1; side += 2) {
+					if ((side < 0 && k == 0) || (side > 0 && k + 1 == keys.size())) continue;
+					const HandleEnd e = HandleEndpoint(keys, k, side, v);
+					const ImVec2 h(v.X(e.t), Y(ch, e.v));
+					const bool hot = hover.ch == ch && hover.i == (int)k && hover.side == side;
+					dl->AddLine(at, h, Fade(Ink::Strong, 0.55f), 1.0f);
+					dl->AddCircleFilled(h, hot ? S(4.0f) : S(3.0f), hot ? Ink::Strong : col);
+					dl->AddCircle(h, hot ? S(4.0f) : S(3.0f), Ink::OnFill, 12, 1.0f);
+				}
+			const bool hot = hover.ch == ch && hover.i == (int)k && hover.side == 0;
+			const float e = hot ? ks + S(1.0f) : ks;
+			dl->AddRectFilled(ImVec2(at.x - e, at.y - e), ImVec2(at.x + e, at.y + e), key.sel ? Ink::Strong : col, S(1.0f));
+			dl->AddRect(ImVec2(at.x - e, at.y - e), ImVec2(at.x + e, at.y + e), key.sel ? col : Ink::OnFill, S(1.0f), 0, 1.0f);
+		}
+	}
+	DrawBox(Rect(r.min.x, by0 - S(8.0f), r.max.x, r.max.y));
+	dl->PopClipRect();
+
+	if (hover.ch >= 0 && hover.side == 0 && g.type == Gesture::None) {
+		const GKey& k = g_keys[hover.ch][(size_t)hover.i];
+		const int decimals = hover.ch < 3 ? 1 : 2;
+		Tooltip(Fmt("%s %s \xC2\xB7 %s", T(kChannelName[hover.ch]), Num(k.value, decimals, hover.ch < 3 ? "" : "\xC2\xB0"),
+			TF("tick {0}", (int)std::lround(k.tick))));
+	} else if (curveHover >= 0) {
+		const Curve& cv = curves[(size_t)curveHover];
+		const double val = cv.keyValue[curveHoverKey];
+		const double range = cv.hi - cv.lo;
+		Tooltip(Fmt("%s %s \xC2\xB7 %s", CurveName(cv), Num(val, range > 20.0 ? 0 : 2),
+			TF("tick {0}", (int)std::lround(cv.keyTick[curveHoverKey]))));
+	}
+
+	// ---- input: one hit target over the graph, under the legend's band (the chips have their own).
+	bool hov, held;
+	ImGuiID iid;
+	const bool pressed = Hit("graph", Rect(r.min.x, by0 - S(8.0f), r.max.x, r.max.y), &hov, &held, &iid);
+	if (pressed) {
+		const int b = PressedButton();
+		if (b == 2) {
+			Gesture& ng = Begin(Gesture::Pan, iid);
+			ng.t0 = v.t0;
+			ng.t1 = v.t1;
+			ng.key = 2; // the middle button: its click clears nothing
+		} else if (hover.ch >= 0) {
+			const GKey& k = g_keys[hover.ch][(size_t)hover.i];
+			const int idx = KeyAtTick(p, (int)std::lround(k.tick));
+			const bool add = io.KeyShift;
+			if (b == 1) {
+				// The camera key menu for the key's camera key.
+				if (live && !k.sel) c.act.Run("mirv_filmmaker grapheditor select %d %d", hover.ch, k.id);
+				if (idx >= 0) {
+					if (!KeySelected(p, idx)) SelectKey(c, idx, false);
+					OpenKeyMenu(idx, m);
+				}
+			} else if (hover.side != 0 && live) {
+				c.act.Run("mirv_filmmaker grapheditor editbegin");
+				Gesture& ng = Begin(Gesture::Handle, iid);
+				ng.ch = hover.ch;
+				ng.id = k.id;
+				ng.side = hover.side;
+				ng.gdt = -1.0; // the last tx sent
+			} else {
+				const bool already = k.sel;
+				if (live) {
+					if (!already || add) c.act.Run("mirv_filmmaker grapheditor select %d %d%s", hover.ch, k.id, add ? " add" : "");
+				} else if (idx >= 0 && (!already || add)) {
+					SelectKey(c, idx, add);
+				}
+				Gesture& ng = Begin(Gesture::GraphKeys, iid);
+				ng.ch = hover.ch;
+				ng.id = k.id;
+				ng.key = idx;
+				ng.tick = k.tick;
+				ng.narrow = already && !add;
+				if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) SeekTo(c, k.tick);
+			}
+		} else if (b == 0 && curveHover >= 0) {
+			SeekTo(c, curves[(size_t)curveHover].keyTick[curveHoverKey]);
+		} else if (b == 0) {
+			// Empty space: drag scrolls; Ctrl or Shift draws a selection box; a click clears.
+			Gesture& ng = Begin(io.KeyCtrl || io.KeyShift ? Gesture::Box : Gesture::Pan, iid);
+			ng.t0 = v.t0;
+			ng.t1 = v.t1;
+		}
+	}
+
+	if (Owns(iid) && held) {
+		Gesture& gg = G();
+		if (gg.type == Gesture::GraphKeys && Moved(gg)) {
+			const double raw = v.T(std::clamp(m.x, v.x0, v.x1)) - v.T(gg.start.x);
+			double dt = SnapTick(tl, v, gg.tick + raw) - gg.tick;
+			// Shift: timing only, the value delta stays where it was.
+			const double vpp = ValPerPx(gg.ch);
+			if (io.KeyShift) gg.start.y = m.y + (float)(gg.gdv / (vpp != 0.0 ? vpp : 1.0));
+			const double dv = -(double)(m.y - gg.start.y) * vpp;
+			if (live) {
+				dt = std::round(dt * 1000.0) / 1000.0;
+				if (gg.lastTick < 0.0) { c.act.Run("mirv_filmmaker grapheditor editbegin"); gg.lastTick = 0.0; }
+				if (dt != gg.gdt || std::fabs(dv - gg.gdv) > 1e-6) {
+					c.act.Run("mirv_filmmaker grapheditor movesel %.3f %.3f", dt - gg.gdt, dv - gg.gdv);
+					gg.gdt = dt;
+					gg.gdv = dv;
+				}
+			} else {
+				gg.dt = ClampKeyShift(p, d.firstTick, (int)std::lround(dt));
+				gg.gdv = dv;
+			}
+		} else if (gg.type == Gesture::Handle && Moved(gg)) {
+			const std::vector<GKey>& keys = g_keys[gg.ch];
+			size_t ki = keys.size();
+			for (size_t k = 0; k < keys.size(); ++k)
+				if (keys[k].id == gg.id) { ki = k; break; }
+			if (ki < keys.size()) {
+				const GKey& k = keys[ki];
+				const HandleEnd e = HandleEndpoint(keys, ki, gg.side, v);
+				const double span = e.span > 1e-9 ? e.span : 1.0;
+				const double th = v.T(m.x);
+				const double vh = g_range[gg.ch].lo + (1.0 - (double)(m.y - by0) / (double)bh) * (g_range[gg.ch].hi - g_range[gg.ch].lo);
+				double tx = std::clamp(gg.side > 0 ? (th - k.tick) / span : (k.tick - th) / span, 0.0, 1.0);
+				double dv = io.KeyShift ? 0.0 : vh - k.value; // Shift straightens: level with its key
+				// Keep the handle outside the key's square, or it could not be grabbed again.
+				const double spanPx = span / v.Span() * (double)(v.x1 - v.x0);
+				const double hpx = tx * spanPx, vpx = dv / ValPerPx(gg.ch);
+				const double dist = std::sqrt(hpx * hpx + vpx * vpx), minPx = (double)S(15.0f);
+				if (dist < minPx) {
+					if (dist < 1e-3) { tx = std::clamp(minPx / (spanPx > 0.0 ? spanPx : 1.0), 0.0, 1.0); dv = 0.0; }
+					else { const double sc = minPx / dist; tx = std::clamp(tx * sc, 0.0, 1.0); dv *= sc; }
+				}
+				tx = std::round(tx * 1000.0) / 1000.0;
+				dv = std::round(dv * 1000.0) / 1000.0;
+				if (tx != gg.gdt || dv != gg.gdv) {
+					c.act.Run("mirv_filmmaker grapheditor handle %d %d %s %.3f %.3f 0", gg.ch, gg.id, gg.side > 0 ? "right" : "left", tx, dv);
+					gg.gdt = tx;
+					gg.gdv = dv;
+				}
+			}
+		} else if (gg.type == Gesture::Pan && Moved(gg)) {
+			const double dt = (double)(m.x - gg.start.x) * (gg.t1 - gg.t0) / std::max(1.0f, v.x1 - v.x0);
+			v.t0 = gg.t0 - dt;
+			v.t1 = gg.t1 - dt;
+			Clamp(c, v);
+			StoreView(c, v);
+		} else if (gg.type == Gesture::Box) Moved(gg);
+	}
+
+	if (Released(iid, held)) {
+		const Gesture gg = G();
+		End();
+		if (gg.type == Gesture::GraphKeys) {
+			if (!gg.moved) {
+				if (gg.narrow) {
+					if (live) c.act.Run("mirv_filmmaker grapheditor select %d %d", gg.ch, gg.id);
+					else if (gg.key >= 0) SelectKey(c, gg.key, false);
+				}
+			} else if (!live && (gg.dt != 0 || gg.gdv != 0.0)) {
+				// One edit: the dragged channel's values on the selected keys, then the retime.
+				c.act.Run("mirv_filmmaker camtl editbegin");
+				if (gg.gdv != 0.0 && gg.ch >= 0)
+					for (const GKey& k : tl.channels[gg.ch].keys) {
+						const int idx = KeyAtTick(p, (int)std::lround(k.tick));
+						if (idx >= 0 && KeySelected(p, idx))
+							c.act.Run("mirv_filmmaker camtl setval %d %d %.4f", idx, gg.ch, k.value + gg.gdv);
+					}
+				c.act.Run("mirv_filmmaker camtl editend");
+				if (gg.dt != 0) MoveSelectedKeys(c, gg.dt);
+			}
+		} else if (gg.type == Gesture::Pan && !gg.moved && gg.key != 2) {
+			ClearSelection(c);
+		} else if (gg.type == Gesture::Box) {
+			if (!gg.moved) { if (!gg.add) ClearSelection(c); }
+			else {
+				const double ta = v.T(std::min(gg.start.x, m.x)), tb = v.T(std::max(gg.start.x, m.x));
+				const float ya = std::min(gg.start.y, m.y), yb = std::max(gg.start.y, m.y);
+				g_pick.clear();
+				g_pickCh.clear();
+				for (int i = 0; i < n; ++i) {
+					const int ch = chs[i];
+					if (!visible[ch]) continue;
+					for (const GKey& k : g_keys[ch]) {
+						if (k.tick < ta || k.tick > tb) continue;
+						const float y = Y(ch, k.value);
+						if (y < ya || y > yb) continue;
+						if (live) { g_pickCh.push_back(ch); g_pickCh.push_back(k.id); }
+						else {
+							const int idx = KeyAtTick(p, (int)std::lround(k.tick));
+							if (idx >= 0 && std::find(g_pick.begin(), g_pick.end(), idx) == g_pick.end()) g_pick.push_back(idx);
+						}
+					}
+				}
+				if (live) {
+					const int count = (int)g_pickCh.size() / 2;
+					if (count == 0) { if (!gg.add) c.act.Run("mirv_filmmaker grapheditor selclear"); }
+					else if (!gg.add && count <= 16) {
+						// One selset is atomic; a console line has a length limit, so a big box goes out as a
+						// clear plus one additive select per key (the old dock's selectMembers).
+						char line[512];
+						int len = std::snprintf(line, sizeof line, "mirv_filmmaker grapheditor selset");
+						for (int q = 0; q < count && len > 0 && len < (int)sizeof line - 16; ++q)
+							len += std::snprintf(line + len, sizeof line - (size_t)len, " %d %d", g_pickCh[(size_t)q * 2], g_pickCh[(size_t)q * 2 + 1]);
+						c.act.Run("%s", line);
+					} else {
+						if (!gg.add) c.act.Run("mirv_filmmaker grapheditor selclear");
+						for (int q = 0; q < count; ++q)
+							c.act.Run("mirv_filmmaker grapheditor select %d %d add", g_pickCh[(size_t)q * 2], g_pickCh[(size_t)q * 2 + 1]);
+					}
+				} else {
+					std::sort(g_pick.begin(), g_pick.end());
+					if (!g_pick.empty()) SelectKeys(c, g_pick, gg.add);
+					else if (!gg.add) ClearSelection(c);
+				}
+			}
+		}
+	}
+}
+
+} // namespace Tl
+} // namespace Ui
+} // namespace Filmmaker

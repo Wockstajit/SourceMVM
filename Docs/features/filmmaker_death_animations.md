@@ -249,7 +249,7 @@ along with the size of the pool.
 
 ## Per-player animations
 
-The card's **PER-PLAYER ANIMATIONS** button opens a picker over the Config panel (design 8c,
+The card's **Choose per-player animations** button opens a picker over the Config panel (design 8c,
 "body map"): the filters on the left, ten clip cards per page in the middle, and on the right a
 looping preview of the selected clip above the players to assign it to. T is always on the left, and CT
 is always on the right. Players are never interleaved. **Assign to <player>** makes every death of that

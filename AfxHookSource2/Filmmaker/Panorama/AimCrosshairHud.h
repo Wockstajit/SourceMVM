@@ -1,7 +1,7 @@
 #pragma once
 
-// AimCrosshairHud: draws a crosshair at where the spectated player is ACTUALLY aiming,
-// instead of at screen centre.
+// AimCrosshairHud: a crosshair at where the spectated player is ACTUALLY aiming, instead of at
+// screen centre.
 //
 // WHY THIS EXISTS. Every camera effect we apply -- Smooth View's free-aim cone and smoothing
 // lag, the handheld/recoil shake, breathing -- moves the RENDERED camera away from the angles
@@ -16,15 +16,11 @@
 // see [[smoothview-port]] for why re-aiming the bullets, which is the mod's other half, is
 // impossible here.
 //
-// Standalone by the repo's coupling rule: its own module, its own JS, its own console command
-// ("mirv_filmmaker xhair"), its own enable flag. It reads one published struct and nothing else;
-// no camera module knows it exists.
-//
-//   C++ -> JS : attribute "state" (JSON), then $.AimXhair.render().
-//   JS  -> C++: none. Display only.
+// This module owns the projection, the settings and CS2's own centre reticle (`crosshair 0/1`).
+// The reticle is drawn by the native UI (Ui/Huds/AimCrosshairHud.cpp), which reads the accessors
+// below. It stays in Panorama/ only for its old include path; nothing here uses Panorama.
 
-#include "PanoramaBridge.h"
-
+#include <cstdint>
 #include <string>
 
 namespace advancedfx { class ICommandArgs; }
@@ -33,25 +29,28 @@ namespace Filmmaker {
 
 // Projects the true recorded aim into the final rendered camera. This deliberately uses the
 // two directions directly instead of depending on an engine world-to-screen matrix whose
-// storage convention and lifetime vary between view passes.
+// storage convention and lifetime vary between view passes. Render thread.
 void AimCrosshair_Publish(
 	double truePitch, double trueYaw,
 	double camPitch, double camYaw, double camRoll,
 	double horizontalFovDegrees,
 	int viewportWidth, int viewportHeight);
 
-// Marks the aim geometry stale (no demo / not spectating a player). The HUD hides itself rather
-// than drawing a reticle frozen wherever the last valid frame left it.
+// Marks the aim geometry stale (no demo / not spectating a player). The reticle hides itself
+// rather than drawing frozen wherever the last valid frame left it.
 void AimCrosshair_Invalidate();
 
 class AimCrosshairHud {
 public:
-	// Main/UI thread, once per frame from Filmmaker::RunMainThreadFrame.
+	// Main/UI thread, once per frame from Filmmaker::RunMainThreadFrame: hides CS2's own reticle
+	// while ours is up and puts it back after.
 	void RunFrame();
 
 	void SetEnabled(bool v);
 	void Toggle() { SetEnabled(!m_enabled); }
 	bool Enabled() const { return m_enabled; }
+	// Enabled, in a view it supports (a demo or the bot practice match, with Smooth View on).
+	bool Active() const;
 
 	// Hide CS2's own centre crosshair while ours is up, so there are not two reticles. Off means
 	// both are drawn, which is genuinely useful for verifying the offset is doing something.
@@ -67,28 +66,26 @@ public:
 	void SetDot(bool v) { m_dot = v; }
 	bool Dot() const { return m_dot; }
 	void SetColor(int r, int g, int b, int a);
+	void GetColor(uint8_t& r, uint8_t& g, uint8_t& b, uint8_t& a) const;
 	// Draws a faint marker at screen centre too, so the drift between "where the camera points"
 	// and "where the shots go" is directly visible while tuning.
 	void SetShowCentre(bool v) { m_showCentre = v; }
 	bool ShowCentre() const { return m_showCentre; }
 	// Paints the whole overlay translucent red. Answers the one question a reticle that is
-	// "positioned correctly but invisible" cannot: is the container reaching the screen at all?
+	// "positioned correctly but invisible" cannot: is the overlay reaching the screen at all?
 	void SetDebugBg(bool v) { m_debugBg = v; }
 	bool DebugBg() const { return m_debugBg; }
 
-	std::string DebugStateJson() { return BuildStateJson(); }
+	// The last projection (AimCrosshair_Publish). Valid: published since the last Invalidate.
+	// Front: the aim points into the camera's half-space. sx, sy: screen fractions in [0,1],
+	// sy = 1 is UP; only meaningful while front.
+	struct Aim { bool valid = false, front = false; double sx = 0.5, sy = 0.5; };
+	Aim GetAim() const;
+
+	// `mirv_filmmaker xhair state`.
+	std::string DebugStateJson() const;
 
 private:
-	void* FindRoot();
-	bool BuildIfNeeded();
-	void Teardown();
-	std::string BuildStateJson();
-
-	PanoramaBridge m_bridge;
-	void* m_hudPanel = nullptr;
-	void* m_root = nullptr;
-	short m_symState = -1;
-	bool m_built = false;
 	bool m_enabled = false;
 	bool m_wasEnabled = false; // actually active in a supported game/demo view; owns native reticle
 	// One-shot guard: `crosshair` is persisted, so the native reticle is force-restored once per
@@ -102,7 +99,6 @@ private:
 	double m_gap = 4.0;
 	double m_thickness = 2.0;
 	int m_r = 0, m_g = 255, m_b = 120, m_a = 255;
-	std::string m_lastJson;
 };
 
 AimCrosshairHud& AimCrosshairHudRef();

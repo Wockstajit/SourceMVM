@@ -1,5 +1,7 @@
 #include "DemoScrub.h"
 
+#include <cmath>
+
 #include "DemoScrubMath.h"
 #include "DemoTimescale.h"
 #include "ScrubFrameCache.h"           // backward drags over played ticks are shown from the cache
@@ -82,6 +84,11 @@ int g_stillFrames = 0;
 // looping: a tick or two off beats replaying the same ticks over and over.
 constexpr int kMaxReaims = 3;
 int g_reaims = 0;
+// A released scrub that keeps sending the SAME seek is looping (whatever the reason): after
+// kMaxSameSeeks it lands where it is. The 2026-12-07 log has 6626 seeks to one tick in 2.5 minutes.
+constexpr int kMaxSameSeeks = 4;
+int g_lastSeekTick = -1;
+int g_sameSeeks = 0;
 bool g_serving = false;      // the last frame was shown from the scrub frame cache (for the log)
 bool g_dragSawMouseDown = false;
 int g_dragMouseUpFrames = 0;
@@ -104,7 +111,14 @@ bool DemoState(int& tick, double& now, bool& paused) {
 	if (!demo || !(demo->IsPlayingDemo() || demo->IsDemoPaused())) return false;
 	paused = demo->IsDemoPaused();
 	if (!g_MirvTime.GetCurrentDemoTick(tick)) return false;
-	return g_MirvTime.GetFractionalDemoTick(now);
+	if (!g_MirvTime.GetFractionalDemoTick(now)) return false;
+	// Right after a seek the client clock can still read where the world was before it: the log of
+	// 2026-12-07 shows tick 99078 with the clock at 99089.344 for 2.5 minutes. Judged by the clock,
+	// every landing looked past the goal (99086) and the scrub sought back to 99078 again, thousands
+	// of times: playback kept jumping back to the clicked tick. A clock more than two ticks off the
+	// tick is stale; the tick is the truth then.
+	if (std::fabs(now - (double)tick) > 2.0) now = (double)tick;
+	return true;
 }
 
 void Log(const char* fmt, ...) {
@@ -126,6 +140,7 @@ void Begin() {
 	g_busyFrames = 0;
 	g_seeks = g_steps = g_plays = 0;
 	g_reaims = 0;
+	g_lastSeekTick = -1; g_sameSeeks = 0;
 	g_stillFrames = 0; g_prevNow = -1.0;
 	g_dragSawMouseDown = PrimaryMouseDown();
 	g_dragMouseUpFrames = 0;
@@ -195,6 +210,7 @@ void DemoScrub_Release(double tick, bool resume) {
 	g_target = tick;
 	g_released = true;
 	g_reaims = 0; // a new destination gets its own retries
+	g_lastSeekTick = -1; g_sameSeeks = 0;
 }
 
 bool DemoScrub_Active() { return g_active; }
@@ -427,6 +443,17 @@ void DemoScrub_RunFrame() {
 		Log("step %d ticks at %.2fx from %.3f target=%.3f released=%d", d.ticks, d.timescale, now, g_target, g_released ? 1 : 0);
 		break;
 	case ScrubAction::Seek:
+		if (g_released) {
+			g_sameSeeks = d.seekTick == g_lastSeekTick ? g_sameSeeks + 1 : 0;
+			g_lastSeekTick = d.seekTick;
+			if (g_sameSeeks >= kMaxSameSeeks) {
+				if (!paused) Cmd("demo_pause");
+				Log("same seek %d sent %d times (now %.3f tick %d target %.3f): landing here", d.seekTick, g_sameSeeks,
+					now, tick, g_target);
+				Finish(now);
+				return;
+			}
+		}
 		// Always from a paused demo (DecideScrub pauses first), and a paused seek lands paused on
 		// its tick either way (DemoScrubMath.h). A forward seek used to resume first; the world
 		// then played on past every click, the seek was judged lost two ticks past its target,

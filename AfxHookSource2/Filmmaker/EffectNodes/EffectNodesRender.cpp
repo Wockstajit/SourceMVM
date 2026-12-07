@@ -18,6 +18,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace Filmmaker::EffectNodes {
@@ -1605,11 +1606,30 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 	const float camera[3], const float forward[3],
 	float depthMin, float depthMax, double demoTime,
 	int historyKey) {
-	if (!Active() || !immediate || !target || !depth || !worldToClip || !g_gpu.ctx || !EnsureShaders())
+	// mvm_debug: why a frame drew nothing, or that it ran, at most every 2 s.
+	static double s_probeAt = 0.0;
+	const auto probe = [&](const char* what) {
+		if (!MvmDebugLog_Active()) return;
+		const double now = (double)GetTickCount64() / 1000.0;
+		if (now - s_probeAt < 2.0) return;
+		s_probeAt = now;
+		MvmDebugLog_Linef("effectnodes", "render %s: active=%d target=%p depth=%p w2c=%p ctx=%p", what, Active() ? 1 : 0,
+			(void*)target, (void*)depth, (void*)worldToClip, (void*)g_gpu.ctx.Get());
+	};
+	if (!Active() || !immediate || !target || !depth || !worldToClip || !g_gpu.ctx) {
+		probe("skipped (inputs)");
 		return false;
+	}
+	if (!EnsureShaders()) {
+		probe("skipped (shaders)");
+		return false;
+	}
 
 	const CompiledPlan plan = SnapshotPlan();
-	if (!plan.enabled || plan.steps.empty()) return false;
+	if (!plan.enabled || plan.steps.empty()) {
+		probe(plan.enabled ? "skipped (no steps)" : "skipped (plan off)");
+		return false;
+	}
 
 	ComPtr<ID3D11Resource> res; target->GetResource(&res);
 	ComPtr<ID3D11Texture2D> src; if (!res || FAILED(res.As(&src))) return false;
@@ -1630,7 +1650,12 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 	UINT dw = W, dh = H;
 	if (!EnsureDepthCopy(c, depth, isMsaa, dw, dh)) {
 		ComPtr<ID3D11CommandList> drop; c->FinishCommandList(FALSE, &drop);
+		probe("skipped (depth copy)");
 		return false;
+	}
+	if (MvmDebugLog_Active()) {
+		const std::string why = "runs " + std::to_string(plan.steps.size()) + " steps " + std::to_string(W) + "x" + std::to_string(H);
+		probe(why.c_str());
 	}
 
 	if (sd.SampleDesc.Count > 1) {

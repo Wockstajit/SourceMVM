@@ -19,7 +19,7 @@
 #include "Filmmaker/Community/BugReport.h"
 #include "Filmmaker/Community/CrashReport.h"
 #include "Filmmaker/Platform/RawMouse.h"
-#include "Filmmaker/Panorama/ConfigHud.h" // ConfigHud_Enabled: is the workspace preview owning the view?
+#include "Filmmaker/Ui/Host/NativeUiHost.h" // NativeUi_ConfigUp: the Config workspace is up (shake log)
 #include "Filmmaker/Render/RenderEngineSize.h"
 #include "Filmmaker/Movie/CameraBridge.h"
 #include "Filmmaker/Movie/DeathAnimations.h"
@@ -762,7 +762,7 @@ bool CS2_Client_CSetupView_Trampoline_IsPlayingDemo(void *ThisCViewSetup) {
 			Filmmaker::MvmDebugLog_LinefAlways("camera.shake.pose",
 				"dPos=%.4f dAng=%.4f overridden=%d configOpen=%d",
 				dPos, dAng, originOrAnglesOverriden ? 1 : 0,
-				Filmmaker::ConfigHud_Enabled() ? 1 : 0);
+				Filmmaker::NativeUi_ConfigUp() ? 1 : 0);
 		}
 	}
 
@@ -2088,8 +2088,7 @@ void  new_CS2_Client_FrameStageNotify(void* This, SOURCESDK::CS2::ClientFrameSta
 			const int sig = (hWnd == probeHwnd ? 1 : 0)
 				| (NULL != hWnd ? 2 : 0)
 				| (g_MirvInputEx.m_MirvInput->GetCameraControlMode() ? 4 : 0)
-				| (Filmmaker::CameraTimeline_WantsCursor() ? 16 : 0)
-				| (Filmmaker::CameraEditor_Active() ? 32 : 0)
+					| (Filmmaker::CameraEditor_Active() ? 32 : 0)
 				| (bCursorHidden ? 64 : 0);
 			if (sig != s_sig) {
 				s_sig = sig;
@@ -2097,11 +2096,10 @@ void  new_CS2_Client_FrameStageNotify(void* This, SOURCESDK::CS2::ClientFrameSta
 				if (probeHwnd) GetClientRect(probeHwnd, &probeRect);
 				if (hWnd) GetClientRect(hWnd, &activeRect);
 				Filmmaker::MvmDebugLog_LinefAlways("input.park",
-					"ACTIVE active=%p probe=%p same=%d camCtl=%d tlCursor=%d editor=%d"
+					"ACTIVE active=%p probe=%p same=%d camCtl=%d editor=%d"
 					" activeClient=%ldx%ld probeClient=%ldx%ld hidden=%d",
 					(void*)hWnd, (void*)probeHwnd, hWnd == probeHwnd ? 1 : 0,
 					g_MirvInputEx.m_MirvInput->GetCameraControlMode() ? 1 : 0,
-					Filmmaker::CameraTimeline_WantsCursor() ? 1 : 0,
 					Filmmaker::CameraEditor_Active() ? 1 : 0,
 					activeRect.right - activeRect.left, activeRect.bottom - activeRect.top,
 					probeRect.right - probeRect.left, probeRect.bottom - probeRect.top,
@@ -2147,8 +2145,7 @@ void  new_CS2_Client_FrameStageNotify(void* This, SOURCESDK::CS2::ClientFrameSta
 		// exactly which frames owned the cursor.
 		if (Filmmaker::MvmDebugLog_Active())
 			Filmmaker::MvmDebugLog_LinefAlways("input.park",
-				"RELEASED (MirvInput inactive) tlCursor=%d editor=%d",
-				Filmmaker::CameraTimeline_WantsCursor() ? 1 : 0,
+				"RELEASED (MirvInput inactive) editor=%d",
 				Filmmaker::CameraEditor_Active() ? 1 : 0);
 	}
 	}

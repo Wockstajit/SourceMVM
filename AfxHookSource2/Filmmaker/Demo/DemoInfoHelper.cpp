@@ -21,7 +21,8 @@ namespace {
 // v7: per-round MVP is now attributed to the round that actually ended (the
 //     m_iMVPs delta is read AFTER the round commits), fixing stars that were
 //     shifted one round too early on the round-performance timeline.
-constexpr int kSchemaVersion = 10;
+// v11: weapon_drop (a death) carries killer, weapon and hs for the timeline's kill markers.
+constexpr int kSchemaVersion = 11;
 
 // Directory containing this DLL (HLAE's bin\x64 when injected from staging).
 std::wstring SelfModuleDir() {
@@ -95,10 +96,24 @@ std::string ReadFileUtf8(const std::wstring& path) {
 	return ss.str();
 }
 
+// Writes a temporary file next to path, then moves it over path in one step. Two scans of the same
+// demo (the UI's round list and the heat map) can finish together: each writes its own temporary
+// file, and a reader never sees a half-written cache.
 void WriteFileUtf8(const std::wstring& path, const std::string& data) {
-	std::ofstream f(path, std::ios::binary | std::ios::trunc);
-	if (f)
+	const std::wstring tmp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+	{
+		std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+		if (!f)
+			return;
 		f.write(data.data(), (std::streamsize)data.size());
+		if (!f) {
+			f.close();
+			DeleteFileW(tmp.c_str());
+			return;
+		}
+	}
+	if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		DeleteFileW(tmp.c_str());
 }
 
 // Runs exe with one or two arguments, returns its stdout. Empty on failure.
@@ -271,6 +286,9 @@ bool ParseJson(const std::string& json, DemoHelperResult& out) {
 			if (const JsonValue* v = ej.Find("type")) e.type = v->AsString();
 			if (const JsonValue* v = ej.Find("item")) e.item = v->AsString();
 			if (const JsonValue* v = ej.Find("accountId")) e.accountId = (uint32_t)v->AsNumber();
+			if (const JsonValue* v = ej.Find("killer")) e.killerAccountId = (uint32_t)v->AsNumber();
+			if (const JsonValue* v = ej.Find("weapon")) e.weapon = v->AsString();
+			if (const JsonValue* v = ej.Find("hs")) e.headshot = v->AsBool();
 			out.events.push_back(std::move(e));
 		}
 	}

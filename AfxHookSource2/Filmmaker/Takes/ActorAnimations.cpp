@@ -764,16 +764,6 @@ const Library &GetLibrary() {
 	return g.lib;
 }
 
-namespace {
-std::string g_pendingScript;
-}
-void QueueScript(const std::string &js) { g_pendingScript = js; }
-bool TakeScript(std::string &js) {
-	if (g_pendingScript.empty()) return false;
-	js.swap(g_pendingScript);
-	g_pendingScript.clear();
-	return true;
-}
 
 std::string CatalogJson() {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);

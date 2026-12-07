@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Local, read-only preview server + source watcher. Never builds, launches, or controls a game.
-// node Automation/ui/preview.mjs cs2|deadlock [--port 8823] [--open]
+// node Automation/ui/preview.mjs cs2|deadlock|native [--port 8823] [--open]
+// `native` builds (incrementally) and serves the CS2 native ImGui UI mockup (UiMockupNative).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,11 +11,12 @@ import { digest } from '../lib/ui-source-sync.mjs';
 import { extractAll } from '../../UiMockup/extract-ui.mjs';
 import { extract } from '../../UiMockupDeadlock/extract-deadlock-ui.mjs';
 import { agentModelExporter } from '../../UiMockup/lib/vrf.mjs';
+import { build as buildNativeMockup, OUT as NATIVE_MOCKUP_OUT, SOURCE_DIRS as NATIVE_SOURCE_DIRS } from '../../UiMockupNative/build-mockup.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..', '..');
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
   '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg',
-  '.svg': 'image/svg+xml', '.glb': 'model/gltf-binary', '.otf': 'font/otf', '.ttf': 'font/ttf', '.woff2': 'font/woff2', '.webm': 'video/webm' };
+  '.svg': 'image/svg+xml', '.glb': 'model/gltf-binary', '.otf': 'font/otf', '.ttf': 'font/ttf', '.woff2': 'font/woff2', '.webm': 'video/webm', '.wasm': 'application/wasm' };
 
 // `missing(rel)` may produce a file the tree does not hold yet (a path, or a promise of one). It is
 // only asked about a path that already passed the traversal checks and does not exist.
@@ -90,9 +92,43 @@ export function watchSources({ stamp, refresh, log = console.log, interval = 100
   return () => clearInterval(timer);
 }
 
-export async function startPreview(game, { port = game === 'cs2' ? 8823 : 8824, open = false } = {}) {
-  if (!['cs2', 'deadlock'].includes(game)) throw new Error('Usage: node Automation/ui/preview.mjs cs2|deadlock [--port N] [--open]');
+// CS2's native ImGui UI: the engine-free UI C++ (Ui/, never Ui/Host) and the stand-ins are rebuilt to
+// WebAssembly when they change. The build output holds the whole site, so it is the served folder.
+async function watchNativeMockup({ log = console.log, interval = 1000 } = {}) {
+  const stamp = () => digest(inputStamp(NATIVE_SOURCE_DIRS) + fs.readFileSync(path.join(ROOT, 'UiMockupNative', 'index.html')));
+  let built, busy = false;
+  const rebuild = async () => {
+    if (busy) return;
+    const current = stamp();
+    if (current === built) return;
+    busy = true;
+    try { await buildNativeMockup({ log }); }
+    catch (e) { log(`Mockup build failed; fix the source and save again.\n${e.message}`); }
+    finally { built = current; busy = false; }
+  };
+  await rebuild();
+  const timer = setInterval(() => { rebuild().catch(() => {}); }, interval);
+  return { dir: NATIVE_MOCKUP_OUT, stopWatch: () => clearInterval(timer) };
+}
+
+export async function startPreview(game, { port = { cs2: 8823, deadlock: 8824, native: 8826 }[game], open = false } = {}) {
+  if (!['cs2', 'deadlock', 'native'].includes(game)) throw new Error('Usage: node Automation/ui/preview.mjs cs2|deadlock|native [--port N] [--open]');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid preview port.');
+  if (game === 'native') {
+    const { dir, stopWatch } = await watchNativeMockup();
+    const server = createPreviewServer(dir);
+    try {
+      await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
+    } catch (e) { stopWatch(); throw e; }
+    const url = `http://127.0.0.1:${server.address().port}/`;
+    console.log(`\nNATIVE mockup: ${url}\nSource changes rebuild the WebAssembly; reload the page to see them.\nClose this window or press Ctrl+C to stop.`);
+    if (open && process.platform === 'win32') {
+      const child = spawn('cmd.exe', ['/d', '/c', 'start', '', url], { windowsHide: true, stdio: 'ignore' });
+      child.on('error', (e) => console.error(`Open ${url} in your browser (${e.message})`));
+    }
+    server.on('close', stopWatch);
+    return server;
+  }
   const dir = path.join(ROOT, game === 'cs2' ? 'UiMockup' : 'UiMockupDeadlock');
   const sources = [path.join(ROOT, 'AfxHookSource2', 'Filmmaker', game === 'cs2' ? 'Panorama' : 'Deadlock')];
   if (game === 'cs2') sources.push(path.join(ROOT, 'AfxHookSource2', 'Filmmaker', 'PlayMenu'));

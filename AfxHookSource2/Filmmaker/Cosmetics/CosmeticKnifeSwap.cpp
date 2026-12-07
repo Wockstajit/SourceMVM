@@ -11,6 +11,9 @@
 #include "../../SceneSystem.h"          // g_pCResourceSystem (precache breadcrumb)
 
 #include <cstdio>
+#include <deque>
+#include <string>
+#include <unordered_set>
 
 namespace Filmmaker {
 namespace modelswap {
@@ -58,6 +61,33 @@ const char* KnifeModelForDef(int def) {
 } // namespace modelswap
 
 using namespace modelswap;
+
+namespace {
+std::deque<std::string> g_warmQueue;
+std::unordered_set<std::string> g_warmSeen;
+} // namespace
+
+void WarmSwapModels_Add(const char* modelPath) {
+	if (!modelPath || !*modelPath) return;
+	if (!g_warmSeen.insert(modelPath).second) return;
+	g_warmQueue.emplace_back(modelPath);
+}
+
+void WarmSwapModels_AddKnives() {
+	for (const KnifeModel& k : kKnifeModels) WarmSwapModels_Add(k.model);
+}
+
+bool WarmSwapModels_Step() {
+	if (g_warmQueue.empty()) return false;
+	const std::string path = std::move(g_warmQueue.front());
+	g_warmQueue.pop_front();
+	const bool fired = SafePrecacheModel(path.c_str());
+	if (MvmDebugLog_Active())
+		MvmDebugLog_Linef("cosmetics.warm", "precache fired=%d left=%d model='%s'", fired ? 1 : 0, (int)g_warmQueue.size(), path.c_str());
+	return true;
+}
+
+int WarmSwapModels_Pending() { return (int)g_warmQueue.size(); }
 
 bool ResolveKnifeModelPath(int targetDef, unsigned char* itemView, char* out, size_t outSize) {
 	if (!out || outSize == 0)

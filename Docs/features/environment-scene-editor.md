@@ -1230,8 +1230,7 @@ An effect has no model, so it is picked by a 32×32×48 handle box at its base. 
   precached first, so it never draws as the ERROR placeholder.
 - With Scene Objects open, a click on a prop in the view selects it, and a click on empty ground
   deselects it. On the ENVIRONMENT tab the left button is the editor's and never moves the camera:
-  hold the right button in the view to look around (`UiClick::RightPressLooks` in
-  [`UiClickMath.h`](../../AfxHookSource2/Filmmaker/Movie/UiClickMath.h)). The hold switches to
+  hold the right button in the view to look around (`MovieMode`'s scene-editor look). The hold switches to
   the fly cam (HLAE's camera mode) at the current view first, because CS2's own demo cameras
   mostly never started their drag-look from a press under the Config panel. The look works with
   the TIMELINE dock up too: docked in Config, the dock claims the mouse only while the shared
@@ -1323,7 +1322,7 @@ Placed models come from Assets.
 ## Outliner
 
 **Outliner** is the first page. It lists every placed thing (CS2 assets, your meshes, lights) in one
-tree of groups, Blender-style. Code: [`ConfigHudOutlinerJs.h`](../../AfxHookSource2/Filmmaker/Panorama/ConfigHudOutlinerJs.h).
+tree of groups, Blender-style. Code: the native UI's Environment section (see [native-ui.md](../ui/native-ui.md)).
 
 - Each row has an **eye** (shown in the view), a **camera** (kept in renders: off leaves it in the
   live view but out of what is recorded) and a **lock** (cannot be picked or dragged in the view).
@@ -1571,7 +1570,7 @@ Shadow probes report map triangle counts, updated faces, active shadow lights an
 
 Implementation: [`Environment`](../../AfxHookSource2/Filmmaker/Environment/EnvironmentScene.h),
 [`renderer`](../../AfxHookSource2/Filmmaker/Environment/EnvironmentRender.cpp),
-[`Panorama tab`](../../AfxHookSource2/Filmmaker/Panorama/ConfigHudEnvironmentTabJs.h).
+the native UI's Environment section ([native-ui.md](../ui/native-ui.md)).
 Native `EnvironmentMathTests` covers transforms, time reconstruction, preset validation and OBJ
 parsing. `EnvironmentRenderTests` uses the real shaders and WARP to check pixels, occlusion,
 lights, fog, mixed MSAA coverage, partitioned viewport depth and D3D state restoration.

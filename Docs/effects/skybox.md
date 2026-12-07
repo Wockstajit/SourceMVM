@@ -3,7 +3,7 @@
 Import any image or HDRI as a CS2 skybox, pick between yours and CS2's own, orient it live, and
 drive the cloud layer.
 
-- UI: CONFIG → LOOK → **SKYBOX & CLOUDS** (`Panorama/ConfigHudWeatherSkyTabJs.h`)
+- UI: CONFIG → LOOK → **SKYBOX & CLOUDS** (native UI, `Ui/Sections/`)
 - Library: `World/SkyboxLibrary.cpp`, the pickable list, with apply and delete
 - Import: `World/SkyboxBuilder.cpp` → `FX/tools/build-skybox.ps1`
 - Orientation: `World/SkyOrient.cpp` (state and commands) drives `World/SkyGpuRotation.cpp` (the

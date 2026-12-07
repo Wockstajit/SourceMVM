@@ -55,11 +55,12 @@ struct RenderOutputSettings {
 
 	// -- video quality (MP4; AVI stays lossless HuffYUV) --
 	RenderEncoder encoder = RenderEncoder::Auto;
-	RenderEncodeSpeed speed = RenderEncodeSpeed::Balanced;
+	RenderEncodeSpeed speed = RenderEncodeSpeed::Quality;
 	// Constant-quality factor when bitrateKbps == 0. x264 CRF / NVENC CQ; lower = better.
-	// 16 by default: renders are editing masters, and at 18 NVENC footage showed blocking in
-	// smoke, foliage and dark corners (player reports, 2026-10).
-	int crf = 16;
+	// 14 by default, the editor's "Highest" step: renders are editing masters, and at 18 NVENC
+	// footage showed blocking in smoke, foliage and dark corners (player reports, 2026-10). The
+	// owner asked for the highest quality as the default (2026-12-07).
+	int crf = 14;
 	// > 0 switches to target-bitrate mode at this rate (delivery-size control).
 	int bitrateKbps = 0;
 };

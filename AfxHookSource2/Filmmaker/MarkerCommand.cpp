@@ -12,7 +12,7 @@
 #include "Movie/FollowCamera.h"
 #include "Cosmetics/CosmeticEntityAccess.h" // CosmeticEntFromIndex: the players a dolly zoom can hold
 #include "Debug/MvmDebugLog.h"
-#include "Panorama/CameraEditorHud.h"
+#include "Ui/Host/NativeUiHost.h"
 
 #include "../ClientEntitySystem.h"
 #include "../MirvTime.h"
@@ -32,12 +32,8 @@ namespace Filmmaker {
 namespace {
 
 void ReportDollyZoom(const std::string& reason, int count = 0, int first = 0, int last = 0, bool fallback = false) {
-	auto& editor = CameraEditorHudRef();
-	if (!editor.Enabled()) return;
-	std::ostringstream js;
-	js << "$.CamEditor && $.CamEditor.dollyResult(" << count << ',' << first << ',' << last << ','
-		<< (fallback ? "true" : "false") << ',' << std::quoted(reason) << ");";
-	editor.RequestEval(js.str());
+	// The native Path section shows it. (The Panorama editor's copy went: that editor never opens.)
+	NativeUi_NoteDollyResult(count, first, last, fallback, reason.c_str());
 }
 
 // The nearest live player near the middle of the frame, measured at the chest (48 units over the

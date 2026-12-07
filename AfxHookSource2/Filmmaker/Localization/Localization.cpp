@@ -7,7 +7,7 @@
 #include "../Panorama/PanoramaBridge.h"
 #include "../Panorama/PanoramaFindPanel.h"
 #include "../Panorama/SettingsTabJs.h"
-#include "../Panorama/UiLayout.h"
+#include "../Ui/Host/UiLayoutSetting.h"
 
 #include "../../DeathMsg.h"
 #include "../../../Shared/AfxConsole.h"
@@ -189,8 +189,8 @@ void PumpContext(Context& context, void* panel) {
 // its own, and the late epoch rebuilt it a second time straight into the same race.
 // The ids are the ones each driver looks its root up by.
 const char* const kRebuildRoots[] = {
-	"AimXhairRoot", "CamEditorRoot", "CamTimelineRoot", "ConfigHudRoot", "MvmEggRoot", "FxDebugHudRoot",
-	"GraphExpRoot", "MarkerHudRoot", "MovieHudRoot", "MvmOnboardingRoot", "MvmHeaderRoot",
+	"CamEditorRoot", "CamTimelineRoot", "ConfigHudRoot", "MvmEggRoot",
+	"GraphExpRoot", "MvmOnboardingRoot", "MvmHeaderRoot",
 	"FilmmakerMenuTab", "MvmPlayMenuHost", "MvmCommunityHost",
 	"CamEditorDebugRoot", "CamEditorConfirmRoot", "CamEditorSettingsRoot", "CamEditorRenderRoot",
 	"CamEditorCustomizeRoot", "CamEditorCustomizeConfirmRoot", "ConfigEditorSettingsRoot",
@@ -234,7 +234,7 @@ void PumpRebuild() {
 std::string TabStateJson() {
 	std::string json = "{\"language\":\"" + g_setting + "\",\"gameLanguage\":\""
 		+ (LocalizationLanguage_Find(g_gameLanguage.c_str()) ? LocalizationLanguage_Find(g_gameLanguage.c_str())->id : "english")
-		+ "\",\"layout\":\"" + (UiLayout_Modular() ? "modular" : "workspace") + "\",\"binds\":" + Keybinds_PageJson()
+		+ "\",\"layout\":\"" + (UiLayout_Viewfinder() ? "viewfinder" : "studio") + "\",\"binds\":" + Keybinds_PageJson()
 		+ ",\"languages\":[";
 	for (size_t i = 0; i < kLocalizationLanguageCount; ++i) {
 		if (i) json += ',';

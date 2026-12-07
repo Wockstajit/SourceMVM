@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"sort"
 
 	dem "github.com/markus-wa/demoinfocs-golang/v5/pkg/demoinfocs"
@@ -34,7 +35,8 @@ import (
 //
 //	v6: parser switched to demoinfocs-golang; "team" is the real end-of-match side
 //	    (CT/T), MVPs and per-round MVP/side are populated for ALL parsed demos.
-const schemaVersion = 10
+//	v11: weapon_drop (a death) carries killer, weapon and hs for the timeline's kill markers.
+const schemaVersion = 11
 
 const steamID64Base uint64 = 76561197960265728
 
@@ -65,6 +67,11 @@ type eventOut struct {
 	Type      string `json:"type"`
 	Item      string `json:"item"`
 	AccountID uint32 `json:"accountId"`
+	// A death (weapon_drop): who killed the player (accountId), with what, and whether it was a
+	// headshot. The timeline's kill markers read them.
+	Killer   uint32 `json:"killer,omitempty"`
+	Weapon   string `json:"weapon,omitempty"`
+	Headshot bool   `json:"hs,omitempty"`
 }
 
 type result struct {
@@ -137,6 +144,12 @@ func main() {
 		fail("usage: FilmmakerDemoInfo <demo.dem> [accountIds]")
 		os.Exit(2)
 	}
+	// The parse makes a lot of short-lived garbage. Collecting at 5x the live heap instead of 2x makes a pass
+	// about a fifth faster while the game runs (a 466 MB demo: peak 117 -> 243 MB); the limit keeps a huge
+	// demo from growing past 1 GiB.
+	debug.SetGCPercent(400)
+	debug.SetMemoryLimit(1 << 30)
+
 	path := os.Args[1]
 	if len(os.Args) >= 3 && os.Args[2] == "-paths" {
 		runPaths(path) // paths.go: the round heat map's player paths
@@ -246,7 +259,17 @@ func main() {
 				attacker.curHS++
 			}
 		}
-		addEvent("weapon_drop", e.Victim, "")
+		ev := eventOut{Tick: p.GameState().IngameTick(), Type: "weapon_drop", Headshot: e.IsHeadshot}
+		if e.Victim != nil {
+			ev.AccountID = accountID(e.Victim.SteamID64)
+		}
+		if e.Killer != nil && e.Killer != e.Victim {
+			ev.Killer = accountID(e.Killer.SteamID64)
+		}
+		if e.Weapon != nil {
+			ev.Weapon = e.Weapon.String()
+		}
+		evs = append(evs, ev)
 	})
 
 	// round_mvp (when a demo emits it) marks the player who earned MVP this round;

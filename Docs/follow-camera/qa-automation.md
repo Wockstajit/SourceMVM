@@ -179,5 +179,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Automation\capture\capture-m
 ```
 
 `verify-followcam.ps1` already does this for the Path-camera and Follow-camera UIs. It uses
-`mirv_filmmaker editor eval "$.CamEditor.setInspectorMode('follow')"` and `setAttachmentMenuOpen(true)` to
-frame the panel first.
+`mirv_filmmaker ui open camera.follow` to frame the panel first.

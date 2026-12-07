@@ -11,8 +11,7 @@
 | Demo event index | `FollowEventIndex.{h,cpp}` | `EnsureEventsLoaded` / `EventsSnapshot` / `SelectEvent`, the background `.fmjson` load, and the Preview-Tick seek. |
 | State JSON | `FollowCameraStateJson.cpp` | `BuildStateJson`: the payload the Camera Editor's Follow inspector reads. |
 | Commands | `FollowCommand.cpp` `Follow_RunCommand` | The `mirv_filmmaker follow ...` console surface (the automation API; routed from the `FilmmakerCommand.cpp` dispatcher). |
-| UI | `CameraEditorFollowInspectorJs.h` (Panorama JS, `#include`d into `CameraEditorJs.h`'s script body) | The editor's Follow inspector. Reads the pushed state JSON, issues console commands back. |
-| State bridge | `CameraEditorHud.cpp` | Embeds the follow state JSON into the editor's `state` attribute each frame and calls `render()`. |
+| UI | `Ui/Sections/FollowSection.cpp`, `FollowPicker.cpp` (native UI) | The editor's Follow section. Reads the follow state and issues console commands back. |
 | Pose application | `CameraBridge.h` | `CameraBridge_SetCameraPose` pushes an absolute pose; `CameraBridge_GetCurrentCamera` reads the free cam. |
 | Demo pre-scan | `FilmmakerDemoInfoGo/main.go` (Go), then `DemoInfoHelper.{h,cpp}` (C++) | Writes and reads `scoreboard.fmjson` (v10) in the demo's source_mvm project folder, including the weapon/C4 event list. |
 
@@ -107,10 +106,8 @@ of the held gun (`FollowGunPoints`: the gun's own bones without the holder's han
 attachments its model answers to, aliases left out) and a name tag position over each other living
 player. Positions are read during that view setup (the pose the model is drawn with) and projected
 through the last rendered camera (`Environment::RenderedCamera` + `GizmoProject`), which the overlay in
-[CameraEditorBonePickerJs.h](../../AfxHookSource2/Filmmaker/Panorama/CameraEditorBonePickerJs.h) maps
-into the preview rect. The overlay reads clicks from both the OS-cursor feed and Panorama's own click
-on its layer, since a quick click can start and end between two reads of the feed. While it is open
-CameraTimelineHud reports `bonePicker`, which hides CS2's gameplay HUD in the preview. Camera view and
+the native UI's follow picker (`Ui/Sections/FollowPicker.cpp`) maps
+into the preview rect. While it is open the gameplay HUD patch hides CS2's gameplay HUD in the preview. Camera view and
 Use save the orbit pose as the attach framing through `CaptureAttachPose`, so the attached camera holds
 exactly what the orbit showed. Cancel restores the snapshot.
 
@@ -160,12 +157,11 @@ up vectors must stay constant through animation and weapon-return cycles.
         └──────────────────────────────────┘
                               │ state JSON (every frame)
                               ▼
-   CameraEditorHud::BuildStateJson() embeds it as  "follow": { … }
-        (CameraEditorHud.cpp:315) ──► SetAttributeString(root,"state",…) (CameraEditorHud.cpp:461)
+   the native UI reads it each frame
                               │
                               ▼
         ┌──────────────────────────────────┐
-        │ CameraEditorJs render()           │  reads st.follow, updates controls
+        │ Ui/Sections/FollowSection.cpp     │  reads the follow state, updates controls
         │  buttons / sliders ──────────────────► issue mirv_filmmaker follow … (loop back)
         └──────────────────────────────────┘
 ```
@@ -192,13 +188,8 @@ serialization each have their own translation unit (see the Components table abo
 | [FollowCameraStateJson.cpp](../../AfxHookSource2/Filmmaker/Movie/FollowCameraStateJson.cpp) | 25 `BuildStateJson` | state to JSON |
 | [FollowCameraMath.h](../../AfxHookSource2/Filmmaker/Movie/FollowCameraMath.h) / [.cpp](../../AfxHookSource2/Filmmaker/Movie/FollowCameraMath.cpp) | `FollowQuatToAngles` (.cpp:47), `FollowRotateVector` (.cpp:62), `FollowInverseRotateVector` (.cpp:77) | math helpers |
 | [FollowCommand.cpp](../../AfxHookSource2/Filmmaker/FollowCommand.cpp) | `Follow_RunCommand` (whole file; routed from `FilmmakerCommand.cpp`) | command surface |
-| [CameraEditorFollowInspectorJs.h](../../AfxHookSource2/Filmmaker/Panorama/CameraEditorFollowInspectorJs.h) | n/a | Follow inspector UI: one card with a persistent mode selector and Target, Framing and Tracking pages. Lock-on aim controls are hidden in Attached. Both modes expose death/lost-target behavior. |
-| [CameraEditorJs.h](../../AfxHookSource2/Filmmaker/Panorama/CameraEditorJs.h) | `render()` follow block ~1210–1343 | reads `st.follow`, drives the inspector built above |
-| [CameraEditorHud.cpp](../../AfxHookSource2/Filmmaker/Panorama/CameraEditorHud.cpp) | `BuildStateJson` 205, embeds follow 315, push 461 | state bridge |
+| [FollowSection.cpp](../../AfxHookSource2/Filmmaker/Ui/Sections/FollowSection.cpp) | n/a | Follow inspector UI: one card with a persistent mode selector and Target, Framing and Tracking pages. Lock-on aim controls are hidden in Attached. Both modes expose death/lost-target behavior. |
+| [FollowPicker.cpp](../../AfxHookSource2/Filmmaker/Ui/Sections/FollowPicker.cpp) | n/a | the target and bone pickers |
 | [DemoEntry.h](../../AfxHookSource2/Filmmaker/Demo/DemoEntry.h) | `DemoEvent` 38 | event record |
 | [DemoInfoHelper.cpp](../../AfxHookSource2/Filmmaker/Demo/DemoInfoHelper.cpp) | `kSchemaVersion=10` 24, parse `events` 246 | reader |
 | [main.go](../../FilmmakerDemoInfoGo/main.go) | `schemaVersion=10` 36, `addEvent` 181, event handlers 230–309, emit 387 | writer |
-
-> Raw-string note: the embedded Panorama JS in `CameraEditorJs.h` is split into adjacent `R"EDJS(…)EDJS"`
-> literals because MSVC caps a single string literal at ~16 KB (error C2026). Keep each chunk under that
-> cap. If a chunk grows too large, add another `)EDJS"` / `R"EDJS(` split at a line boundary.

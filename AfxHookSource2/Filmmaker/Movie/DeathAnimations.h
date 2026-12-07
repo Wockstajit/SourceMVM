@@ -18,6 +18,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace advancedfx { class ICommandArgs; }
 namespace SOURCESDK { namespace CS2 { class CGameEvent; } }
@@ -71,9 +72,26 @@ void DeathAnimations_SetSolid(bool on);
 const std::map<std::string, std::string>& DeathAnimations_PlayerClips();
 void DeathAnimations_SetPlayerClip(const std::string& playerKey, const std::string& clip);
 
-// A script the Config panel should run (the picker's clip catalog), queued by the `catalog`
-// command. Returns false when nothing is waiting.
-bool DeathAnimations_TakeScript(std::string& script);
+// The clip library as the Config picker lists it, read directly. Empty until the library has been
+// read: the `catalog` command reads it, and so does the first death that plays a clip. The words are
+// the library's own: source "MW2019" | "Classic CoD" | "Extra" | "HL: Alyx"; stance standing |
+// crouched | prone | running; area the hit category (head, torso, explosion, ...); side any | front |
+// back | left | right; weapon any | shotgun | sniper | heavy. frames at 30 fps.
+struct DeathAnimCatalogClip {
+	std::string name;
+	const char* source = "";
+	const char* stance = "";
+	const char* area = "";
+	const char* side = "";
+	const char* weapon = "";
+	int frames = 0;
+};
+// True once the library has been read, whether or not it held clips (DeathAnimations_AppendStateJson's
+// daStatus says why not).
+bool DeathAnimations_LibraryRead();
+void DeathAnimations_Catalog(std::vector<DeathAnimCatalogClip>& out);
+// Clips in one source: 0 Modern Warfare 2019, 1 Classic CoD, 2 Extra, 3 Half-Life: Alyx. 0 until read.
+int DeathAnimations_ClipCount(int source);
 
 // One clip for the picker's 3D preview: its frame-0 body layout (kBodies * 3 floats, clip space,
 // floor at z = 0), its length in seconds, and the fifteen clip-space body poses at `seconds`

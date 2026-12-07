@@ -79,7 +79,7 @@ One responsibility per file. Public headers are the `*.h` without "Internal" in 
 | `CosmeticCatalog.{h,cpp}` | Item-definition classifier (which slot a def index belongs to) for the native backend. |
 | `CosmeticGloveSkinTable.cpp` | Generated glove paint-to-def table (`Misc/gen_glove_skin_table.py`). Do not hand-edit. |
 | `CosmeticGloveLabels.{h,cpp}` | Glove display-name tables. |
-| `../Panorama/CameraEditorCosmeticsCatalog.inc` | The generated user-facing skin catalog compiled into the UI (not read at runtime by the backend). |
+| `CosmeticsCatalog.inc` | The generated user-facing skin catalog. `CosmeticsCatalogText.{h,cpp}` compiles it once for the native Customize and Bots sections (not read by the backend). |
 | `../Data/cosmetics.json` | Source data for the generated catalog. |
 
 The legacy-vs-CS2 classification behind the mesh-group selection is tabulated per weapon×skin in

@@ -17,15 +17,11 @@ The native player-preview route is:
 - Enable `player`, `mouse_rotate`, `sync_spawn_addons`, `transparent-background`, and `pin-fov`.
 - Pair `require-composition-layer` with `composition-layer-texture-name`.
 
-The Customize modal's 3D-preview fragment is `AfxHookSource2/Filmmaker/Panorama/CameraEditorCustomizePreviewJs.h`, split out of `CameraEditorCustomizeJs.h`.
+The Panorama Customize modal that first used this route is retired. The native UI's Customize section reuses the same engine-side gates (`PreviewRenderProbe`, `PreviewAnimTick`, `PreviewRenderFlag`), so the findings below still hold.
 
 ### 2. Current preview implementation
 
-The customize modal creates a native `MapPlayerPreviewPanel` in:
-
-`AfxHookSource2/Filmmaker/Panorama/CameraEditorCustomizePreviewJs.h` (preview wiring; modal in `CameraEditorCustomizeJs.h`)
-
-Key pieces:
+The retired Panorama customize modal created a native `MapPlayerPreviewPanel`. Key pieces of that wiring, kept as the record of what worked:
 
 - `createPreview3d()` sets `require-composition-layer` and `composition-layer-texture-name`.
 - It uses `map: ui/buy_menu`, `cam_vanityloadout` / `cam_loadoutmenu_ct`, `player`, `sync_spawn_addons`, and `csm_split_plane0_distance_override`.

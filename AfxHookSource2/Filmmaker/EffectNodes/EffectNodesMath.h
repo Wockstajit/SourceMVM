@@ -555,15 +555,19 @@ inline Node MakeDefaultNode(int id, NodeType type, float x, float y) {
 //   Masks other than Combine take no input; Output has no output.
 enum class ConnectCheck { Ok, SameNode, MissingNode, NoSuchPort, MaskIntoImage, ImageIntoMask, Cycle };
 
+// TX marks English the native UI translates (Ui/UiText.h); the graph editor shows the refusal through T().
+#ifndef TX
+#define TX(s) s
+#endif
 inline const char* ConnectCheckText(ConnectCheck c) {
 	switch (c) {
 	case ConnectCheck::Ok: return "ok";
-	case ConnectCheck::SameNode: return "a node cannot feed itself";
-	case ConnectCheck::MissingNode: return "no such node";
-	case ConnectCheck::NoSuchPort: return "that node has no such input";
-	case ConnectCheck::MaskIntoImage: return "a mask cannot be the image input";
-	case ConnectCheck::ImageIntoMask: return "an image cannot be a mask input";
-	case ConnectCheck::Cycle: return "that wire would make a loop";
+	case ConnectCheck::SameNode: return TX("a node cannot feed itself");
+	case ConnectCheck::MissingNode: return TX("no such node");
+	case ConnectCheck::NoSuchPort: return TX("that node has no such input");
+	case ConnectCheck::MaskIntoImage: return TX("a mask cannot be the image input");
+	case ConnectCheck::ImageIntoMask: return TX("an image cannot be a mask input");
+	case ConnectCheck::Cycle: return TX("that wire would make a loop");
 	}
 	return "?";
 }
@@ -957,7 +961,7 @@ inline NodeGraph BuildPreset(const std::string& name, bool enableNow = true) {
 	};
 
 	if (name == "color_subject_desat_world") {
-		Node& pmWorld = addNode(NodeType::PlayerMatte, 40, 60, "World (Inv Player)");
+		Node& pmWorld = addNode(NodeType::PlayerMatte, 40, 60, "World Without Players");
 		// The picked player (everyone while nobody is picked), inverted -> selects world
 		pmWorld.p[0] = 1.0f; pmWorld.p[2] = 1.0f;
 		const int pmWorldId = pmWorld.id;

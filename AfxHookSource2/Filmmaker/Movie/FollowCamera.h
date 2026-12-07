@@ -248,6 +248,12 @@ public:
 	void PrintStatus() const;
 	void PrintCamPose() const;   // instrumentation: dump computed pose + target world pos
 
+	// Background load of the current demo's loadout events (.fmjson v5). Kicks off a
+	// detached worker the first time the events are needed for a given demo path. Public: the
+	// timeline reads the scanned bomb plants from the same snapshot.
+	void EnsureEventsLoaded() const;
+	std::vector<FollowEventRecord> EventsSnapshot() const;
+
 private:
 	std::unique_ptr<IFollowTargetProvider> MakeProvider() const;
 	std::unique_ptr<IFollowTargetProvider> MakeMountProvider() const;
@@ -260,11 +266,6 @@ private:
 	void ResetTrackingState();
 	void ApplyAttachTrackingDefaults();
 	double WallDt();
-
-	// Background load of the current demo's loadout events (.fmjson v5). Kicks off a
-	// detached worker the first time the events are needed for a given demo path.
-	void EnsureEventsLoaded() const;
-	std::vector<FollowEventRecord> EventsSnapshot() const;
 
 	struct GrenadeRecord {
 		uint64_t handle = 0;

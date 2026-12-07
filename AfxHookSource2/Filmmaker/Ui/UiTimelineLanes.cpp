@@ -1,0 +1,756 @@
+// The timeline's ruler, keyframe lanes and playhead, and the camera key and camera shake menus. A
+// native port of the TIMELINE dock's ruler and dope sheet (Panorama/GraphEditorJs.h: pressRuler,
+// pressTrackKeys, dragKeys, releaseGesture, showKeyMenu, shakeItems) driving the camera path through
+// `camtl ...` and the path shake through `pathshake ...`.
+//
+// Engine-free.
+
+#include "UiTimelineInternal.h"
+
+#include <imgui_internal.h>
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+namespace Filmmaker {
+namespace Ui {
+namespace Tl {
+
+namespace {
+
+double Rate(const DemoModel& d) { return d.tickRate > 1.0 ? d.tickRate : 64.0; }
+
+const char* SecondsText(double s, bool tenths) {
+	if (s < 0.0) s = 0.0;
+	if (tenths) {
+		const long long t = std::llround(s * 10.0);
+		return Fmt("%lld:%02lld.%lld", t / 600, (t / 10) % 60, t % 10);
+	}
+	const long long w = std::llround(s);
+	return Fmt("%lld:%02lld", w / 60, w % 60);
+}
+
+// Edge-scroll while a drag is held past the side of the track: faster the further out (capped).
+bool EdgeScroll(const PanelCtx& c, View& v, float mx) {
+	const float over = mx > v.x1 ? mx - v.x1 : (mx < v.x0 ? mx - v.x0 : 0.0f);
+	if (over == 0.0f) return false;
+	const double step = (over > 0.0f ? 1.0 : -1.0) * v.Span() * std::min(0.012, std::fabs((double)over) * 0.00012) * 0.6;
+	PanBy(c, v, step);
+	return true;
+}
+
+std::vector<int> g_boxPick;
+
+} // namespace
+
+bool WheelZoom(PanelCtx& c, View& v, const Rect& r) {
+	ImGuiIO& io = ImGui::GetIO();
+	if (!r.Contains(io.MousePos) || !ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) return false;
+	if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return false;
+	const float wy = io.MouseWheel, wx = io.MouseWheelH;
+	if (wy == 0.0f && wx == 0.0f) return false;
+	if (io.KeyShift || wx != 0.0f) {
+		const float n = wx != 0.0f ? -wx : -wy;
+		PanBy(c, v, (double)n * v.Span() * 0.1);
+	} else {
+		ZoomAt(c, v, v.T(io.MousePos.x), std::pow(0.85, (double)wy));
+	}
+	return true;
+}
+
+void DrawBox(const Rect& r) {
+	const Gesture& g = G();
+	if (g.type != Gesture::Box || !g.moved) return;
+	const ImVec2 m = ImGui::GetIO().MousePos;
+	const ImVec2 a(std::max(r.min.x, std::min(g.start.x, m.x)), std::max(r.min.y, std::min(g.start.y, m.y)));
+	const ImVec2 b(std::min(r.max.x, std::max(g.start.x, m.x)), std::min(r.max.y, std::max(g.start.y, m.y)));
+	DL()->AddRectFilled(a, b, Fade(Acc().base, 0.10f));
+	DL()->AddRect(a, b, Fade(Acc().base, 0.7f), 0.0f, 0, 1.0f);
+}
+
+void Playhead(const PanelCtx& c, const View& v, float top, float bottom, bool head) {
+	const double ph = PlayheadTick(c);
+	if (!v.Visible(ph)) return;
+	const float x = std::floor(v.X(ph)) + 0.5f;
+	ImDrawList* dl = DL();
+	dl->AddLine(ImVec2(x, top), ImVec2(x, bottom), kPlayheadRed, S(2.0f));
+	if (head) {
+		const float hw = S(8.0f), hh = S(10.0f);
+		dl->AddTriangleFilled(ImVec2(x - hw, top), ImVec2(x + hw, top), ImVec2(x, top + hh), kPlayheadRed);
+	}
+}
+
+// ============================================================================================ ruler
+
+void Ruler(PanelCtx& c, const Rect& r, View& v) {
+	const DemoModel& d = c.m.demo;
+	const TimelineModel& tl = c.m.timeline;
+	const double rate = Rate(d);
+	ImDrawList* dl = DL();
+	dl->PushClipRect(r.min, r.max, true);
+
+	// Time labels on a step that leaves room for them.
+	static const double kSteps[] = { 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1200, 1800 };
+	const double pxPerSec = (double)(v.x1 - v.x0) / std::max(1e-6, v.Span() / rate);
+	double step = kSteps[14];
+	for (double s : kSteps)
+		if (s * pxPerSec >= (double)S(80.0f)) { step = s; break; }
+	const double s0 = (v.t0 - d.firstTick) / rate;
+	const double first = std::floor(s0 / step) * step;
+	const double minor = step / 5.0;
+	const bool drawMinor = minor * pxPerSec >= (double)S(6.0f);
+	// A cue's flag and name share the labels' row: a time label under one steps aside (is not drawn).
+	float cueSpan[32][2];
+	int cueSpans = 0;
+	for (const TimelineModel::Cue& cue : tl.cues) {
+		if (cueSpans == 32) break;
+		if (!v.Visible(cue.tick, S(60.0f))) continue;
+		const float x = v.X(cue.tick);
+		const float w = cue.name.empty() ? S(8.0f) : S(9.0f) + TextSize(FontRole::Small, cue.name.c_str()).x;
+		cueSpan[cueSpans][0] = x - S(2.0f);
+		cueSpan[cueSpans][1] = x + w + S(4.0f);
+		++cueSpans;
+	}
+	for (int i = 0; i < 400; ++i) {
+		const double sec = first + step * (double)i;
+		const double t = d.firstTick + sec * rate;
+		if (t > v.t1 + step * rate) break;
+		const float x = v.X(t);
+		dl->AddLine(ImVec2(x, r.max.y - S(6.0f)), ImVec2(x, r.max.y), Wash(0x30), 1.0f);
+		if (sec >= -1e-9) {
+			const char* label = SecondsText(sec, step < 1.0);
+			const float lx0 = x + S(3.0f), lx1 = lx0 + TextSize(FontRole::NumSmall, label).x;
+			bool underCue = false;
+			for (int k = 0; k < cueSpans && !underCue; ++k) underCue = lx1 > cueSpan[k][0] && lx0 < cueSpan[k][1];
+			if (!underCue) Text(dl, FontRole::NumSmall, ImVec2(lx0, r.min.y + S(4.0f)), Ink::Faint, label);
+		}
+		if (drawMinor)
+			for (int k = 1; k < 5; ++k) {
+				const float mx = v.X(t + minor * k * rate);
+				dl->AddLine(ImVec2(mx, r.max.y - S(3.0f)), ImVec2(mx, r.max.y), Wash(0x18), 1.0f);
+			}
+	}
+
+	// The render range (the work area): a band along the top, its edges drag.
+	Gesture& g = G();
+	const bool rangeDrag = g.type == Gesture::RangeIn || g.type == Gesture::RangeOut || g.type == Gesture::RangeMove;
+	const bool hasRange = rangeDrag || (tl.renderRange && tl.renderOut > tl.renderIn);
+	const int ra = rangeDrag ? g.r0 : tl.renderIn, rb = rangeDrag ? g.r1 : tl.renderOut;
+	if (hasRange) {
+		const float xa = v.X(ra), xb = v.X(rb);
+		dl->AddRectFilled(ImVec2(xa, r.min.y), ImVec2(xb, r.max.y), Fade(kRangeGrey, 0.06f));
+		dl->AddRectFilled(ImVec2(xa, r.min.y), ImVec2(xb, r.min.y + S(4.0f)), Fade(kRangeGrey, 0.55f));
+		dl->AddLine(ImVec2(xa, r.min.y), ImVec2(xa, r.max.y), Fade(kRangeGrey, 0.8f), S(1.5f));
+		dl->AddLine(ImVec2(xb, r.min.y), ImVec2(xb, r.max.y), Fade(kRangeGrey, 0.8f), S(1.5f));
+	}
+	// The playback loop: a line along the bottom.
+	if (tl.loopOn && tl.loopOut > tl.loopIn)
+		dl->AddRectFilled(ImVec2(v.X(tl.loopIn), r.max.y - S(3.0f)), ImVec2(v.X(tl.loopOut), r.max.y),
+			Fade(kLoopGreen, tl.loopReady ? 0.9f : 0.4f));
+	// Camera cuts and cues.
+	for (const CameraPathModel::Cut& cut : c.m.path.cuts) {
+		if (!v.Visible(cut.tick, S(6.0f))) continue;
+		const float x = v.X(cut.tick);
+		dl->AddTriangleFilled(ImVec2(x - S(4.0f), r.max.y), ImVec2(x + S(4.0f), r.max.y), ImVec2(x, r.max.y - S(6.0f)), kCutTeal);
+	}
+	for (const TimelineModel::Cue& cue : tl.cues) {
+		if (!v.Visible(cue.tick, S(60.0f))) continue;
+		const float x = v.X(cue.tick);
+		dl->AddLine(ImVec2(x, r.min.y + S(4.0f)), ImVec2(x, r.max.y), Ink::Warn, S(1.5f));
+		dl->AddTriangleFilled(ImVec2(x, r.min.y + S(4.0f)), ImVec2(x + S(7.0f), r.min.y + S(7.0f)), ImVec2(x, r.min.y + S(10.0f)), Ink::Warn);
+		if (!cue.name.empty()) Text(dl, FontRole::Small, ImVec2(x + S(9.0f), r.min.y + S(3.0f)), Ink::Warn, cue.name.c_str());
+	}
+	dl->PopClipRect();
+	dl->AddLine(ImVec2(r.min.x, r.max.y - 0.5f), ImVec2(r.max.x, r.max.y - 0.5f), Wash(0x0d), 1.0f);
+
+	// Press: the range's edges and body, a cue, or a scrub.
+	bool hov, held;
+	ImGuiID iid;
+	const bool pressed = Hit("ruler", r, &hov, &held, &iid);
+	const ImVec2 m = ImGui::GetIO().MousePos;
+	auto cueAt = [&](float x) -> const TimelineModel::Cue* {
+		for (const TimelineModel::Cue& cue : tl.cues)
+			if (std::fabs(v.X(cue.tick) - x) <= S(5.0f)) return &cue;
+		return nullptr;
+	};
+	if (pressed) {
+		const int b = PressedButton();
+		if (b == 2) {
+			Gesture& ng = Begin(Gesture::Pan, iid);
+			ng.t0 = v.t0;
+			ng.t1 = v.t1;
+			ng.key = 2; // the middle button: its click clears nothing
+		} else if (b == 1) {
+			if (const TimelineModel::Cue* cue = cueAt(m.x)) c.act.Run("mirv_filmmaker cue remove %d", cue->tick);
+		} else {
+			const float xa = v.X(ra), xb = v.X(rb);
+			if (hasRange && m.y < r.min.y + S(10.0f) && std::fabs(m.x - xa) <= S(6.0f)) {
+				Gesture& ng = Begin(Gesture::RangeIn, iid);
+				ng.r0 = ra; ng.r1 = rb;
+				ng.t0 = ra; ng.t1 = rb;
+			} else if (hasRange && m.y < r.min.y + S(10.0f) && std::fabs(m.x - xb) <= S(6.0f)) {
+				Gesture& ng = Begin(Gesture::RangeOut, iid);
+				ng.r0 = ra; ng.r1 = rb;
+				ng.t0 = ra; ng.t1 = rb;
+			} else if (hasRange && m.y < r.min.y + S(10.0f) && m.x > xa && m.x < xb) {
+				Gesture& ng = Begin(Gesture::RangeMove, iid);
+				ng.r0 = ra; ng.r1 = rb;
+				ng.t0 = ra; ng.t1 = rb;
+			} else {
+				Begin(Gesture::Scrub, iid);
+				const TimelineModel::Cue* cue = cueAt(m.x);
+				Scrub(c, cue ? (double)cue->tick : SnapTick(tl, v, v.T(std::clamp(m.x, v.x0, v.x1))));
+			}
+		}
+	}
+	if (hov && !held) {
+		const float xa = v.X(ra), xb = v.X(rb);
+		if (hasRange && m.y < r.min.y + S(10.0f) && (std::fabs(m.x - xa) <= S(6.0f) || std::fabs(m.x - xb) <= S(6.0f)))
+			ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+	}
+	if (Owns(iid) && held) {
+		Gesture& gg = G();
+		double d0, d1;
+		Domain(c, d0, d1);
+		switch (gg.type) {
+		case Gesture::Scrub:
+			// No auto-scroll inside the track; past its edge the window creeps, the playhead pinned to it.
+			if (EdgeScroll(c, v, m.x)) { StoreView(c, v); Scrub(c, SnapTick(tl, v, m.x > v.x1 ? v.t1 : v.t0)); }
+			else Scrub(c, SnapTick(tl, v, v.T(m.x)));
+			break;
+		case Gesture::Pan: {
+			const double dt = (double)(m.x - gg.start.x) * (gg.t1 - gg.t0) / std::max(1.0f, v.x1 - v.x0);
+			v.t0 = gg.t0 - dt;
+			v.t1 = gg.t1 - dt;
+			Clamp(c, v);
+			StoreView(c, v);
+			break;
+		}
+		// Shift drags an edge at an eighth of the speed (the old dock's fine drag): on a long demo one
+		// pixel is dozens of ticks. An edge may come within one tick of the other, so a short clip can be set.
+		case Gesture::RangeIn:
+		case Gesture::RangeOut: {
+			const double fine = ImGui::GetIO().KeyShift ? 0.125 : 1.0;
+			const double moved = (v.T(m.x) - v.T(gg.start.x)) * fine;
+			if (gg.type == Gesture::RangeIn) gg.r0 = (int)std::max(d0, std::min((double)gg.r1 - 1.0, std::round(gg.t0 + moved)));
+			else gg.r1 = (int)std::min(d1, std::max((double)gg.r0 + 1.0, std::round(gg.t1 + moved)));
+			Tooltip(Fmt("%s %d%s", gg.type == Gesture::RangeIn ? T("IN") : T("OUT"), gg.type == Gesture::RangeIn ? gg.r0 : gg.r1,
+				fine < 1.0 ? " \xC2\xB7 FINE" : ""));
+			break;
+		}
+		case Gesture::RangeMove: {
+			const int len = (int)(gg.t1 - gg.t0);
+			const double fine = ImGui::GetIO().KeyShift ? 0.125 : 1.0;
+			const int dt = (int)std::lround((v.T(m.x) - v.T(gg.start.x)) * fine);
+			gg.r0 = (int)std::max(d0, std::min(d1 - len, gg.t0 + dt));
+			gg.r1 = gg.r0 + len;
+			break;
+		}
+		default: break;
+		}
+	}
+	if (Released(iid, held)) {
+		const Gesture gg = G();
+		End();
+		if (gg.type == Gesture::Scrub) SeekTo(c, gg.tick);
+		else if (gg.type == Gesture::RangeIn || gg.type == Gesture::RangeOut || gg.type == Gesture::RangeMove)
+			c.act.Run("mirv_filmmaker render range custom %d %d", gg.r0, gg.r1);
+	}
+}
+
+// ============================================================================================ lanes
+
+void EventMark(ImDrawList* dl, const DemoModel& d, const DemoModel::Event& e, ImVec2 at, float r) {
+	const bool kill = e.kind == DemoModel::EventKind::Kill || e.kind == DemoModel::EventKind::Headshot;
+	const bool hs = e.kind == DemoModel::EventKind::Headshot;
+	if (!kill) {
+		if (e.kind == DemoModel::EventKind::RoundEnd) return;
+		const float h = r * 0.8f;
+		if (e.kind == DemoModel::EventKind::BombPlant) dl->AddRectFilled(ImVec2(at.x - h, at.y - h), ImVec2(at.x + h, at.y + h), Ink::Warn, S(1.0f));
+		else dl->AddRect(ImVec2(at.x - h, at.y - h), ImVec2(at.x + h, at.y + h), Ink::Warn, S(1.0f), 0, S(1.5f));
+		return;
+	}
+	const int role = d.WatchedRole(e);
+	if (role > 0) {
+		// The watched player's kill.
+		dl->AddCircleFilled(at, r + S(1.5f), Ink::OnFill, 20);
+		dl->AddCircleFilled(at, r, Ink::Ok, 20);
+		if (hs) dl->AddCircleFilled(at, r * 0.42f, Ink::OnFill, 12);
+	} else if (role < 0) {
+		// The watched player's death: a red cross on a dark disc.
+		dl->AddCircleFilled(at, r + S(1.5f), Ink::OnFill, 20);
+		dl->AddCircleFilled(at, r + S(0.5f), Fade(Ink::Danger, 0.22f), 20);
+		const float k = r * 0.62f;
+		dl->AddLine(ImVec2(at.x - k, at.y - k), ImVec2(at.x + k, at.y + k), Ink::Danger, S(1.8f));
+		dl->AddLine(ImVec2(at.x - k, at.y + k), ImVec2(at.x + k, at.y - k), Ink::Danger, S(1.8f));
+	} else {
+		dl->AddCircle(at, r, Ink::Muted, 20, S(1.5f));
+		if (hs) dl->AddCircleFilled(at, r * 0.4f, Ink::Muted, 12);
+	}
+}
+
+const char* EventText(const DemoModel::Event& e) {
+	switch (e.kind) {
+	case DemoModel::EventKind::BombPlant: return T("Bomb planted");
+	case DemoModel::EventKind::BombDefuse: return T("Bomb defused");
+	case DemoModel::EventKind::BombExplode: return T("Bomb exploded");
+	case DemoModel::EventKind::RoundEnd: return nullptr;
+	default: break;
+	}
+	const bool hs = e.kind == DemoModel::EventKind::Headshot;
+	const std::string who = e.killer.empty() ? std::string(TF("{0} died", e.victim.c_str()))
+		: e.killer + " \xE2\x86\x92 " + e.victim;
+	if (e.weapon.empty() && !hs) return Fmt("%s", who.c_str());
+	if (e.weapon.empty()) return Fmt("%s (%s)", who.c_str(), T("headshot"));
+	return hs ? Fmt("%s (%s, %s)", who.c_str(), e.weapon.c_str(), T("headshot")) : Fmt("%s (%s)", who.c_str(), e.weapon.c_str());
+}
+
+const DemoModel::Event* EventNear(const DemoModel& d, const View& v, float x, float reach) {
+	// The watched player's marks first: they are the big ones, and a click near one goes to it even
+	// when someone else's small mark sits closer.
+	const float scale = std::max(1.0f, reach / S(6.0f));
+	for (int pass = 0; pass < 2; ++pass) {
+		const DemoModel::Event* near = nullptr;
+		float best = pass == 0 ? std::max(reach, S(8.0f) * scale) : reach;
+		for (const DemoModel::Event& e : d.events) {
+			if (e.kind == DemoModel::EventKind::RoundEnd || (d.WatchedRole(e) != 0) != (pass == 0)) continue;
+			const float dx = std::fabs(v.X(e.tick) - x);
+			if (dx <= best) { best = dx; near = &e; }
+		}
+		if (near) return near;
+	}
+	return nullptr;
+}
+
+float KillMarkScale(PanelCtx& c) { return std::clamp(c.Value(kKillMarkKey, 1.0f), 0.5f, 2.5f); }
+
+float KillMarkRadius(PanelCtx& c, const DemoModel& d, const DemoModel::Event& e) {
+	const bool kill = e.kind == DemoModel::EventKind::Kill || e.kind == DemoModel::EventKind::Headshot;
+	if (!kill) return S(4.5f) * KillMarkScale(c);
+	return (d.WatchedRole(e) != 0 ? S(6.0f) : S(3.0f)) * KillMarkScale(c);
+}
+
+void Lanes(PanelCtx& c, const Rect& r, View& v, const Rows& rows) {
+	const DemoModel& d = c.m.demo;
+	const CameraPathModel& p = c.m.path;
+	const TimelineModel& tl = c.m.timeline;
+	const SceneKeysModel& sk = c.m.sceneKeys;
+	const Surface& s = Surf();
+	ImDrawList* dl = DL();
+	Gesture& g = G();
+	const int shift = (g.type == Gesture::Keys && !g.slim) ? g.dt : 0;
+	const float kd = S(5.5f); // a key diamond's half diagonal
+
+	dl->PushClipRect(ImVec2(r.min.x, rows.clipY0), ImVec2(r.max.x, rows.clipY1), true);
+	for (int i = 0; i < rows.count; ++i) {
+		const float y1 = rows.Y(i) + rows.h;
+		if (y1 < rows.clipY0 || rows.Y(i) > rows.clipY1) continue;
+		dl->AddLine(ImVec2(r.min.x, y1 - 0.5f), ImVec2(r.max.x, y1 - 0.5f), s.lineFaint, 1.0f);
+	}
+	auto cy = [&](int row) { return rows.Y(row) + rows.h * 0.5f; };
+	auto keyTick = [&](int idx) {
+		const int t = p.keys[(size_t)idx].tick;
+		return (double)t + (KeySelected(p, idx) ? shift : 0);
+	};
+
+	// Kills, deaths, bombs and round ends, culled to the window. Everyone else's first, so the watched
+	// player's kills and deaths sit on top where they overlap. The watched player's are the big ones
+	// (and win a click, below); everyone else's are small. The Kills row's name sets the size.
+	const float markScale = KillMarkScale(c);
+	for (int pass = 0; pass < 2; ++pass)
+		for (const DemoModel::Event& e : d.events) {
+			if (!v.Visible(e.tick, S(9.0f) * markScale) || (d.WatchedRole(e) != 0) != (pass == 1)) continue;
+			const ImVec2 at(v.X(e.tick), cy(kRowKills));
+			if (e.kind == DemoModel::EventKind::RoundEnd)
+				dl->AddLine(ImVec2(at.x, rows.Y(kRowKills) + S(4.0f)), ImVec2(at.x, rows.Y(kRowKills) + rows.h - S(4.0f)), Wash(0x40), S(1.0f));
+			else EventMark(dl, d, e, at, KillMarkRadius(c, d, e));
+		}
+
+	// The camera path: its range and its keys; the cuts between cameras.
+	if (!p.keys.empty()) {
+		const double a = keyTick(0), b = keyTick((int)p.keys.size() - 1);
+		if (b > a) {
+			const ImVec2 b0(v.X(a), cy(kRowPath) - S(6.0f)), b1(v.X(b), cy(kRowPath) + S(6.0f));
+			dl->AddRectFilled(b0, b1, Fade(Acc().base, 0.15f), S(3.0f));
+			dl->AddRect(b0, b1, Fade(Acc().base, 0.4f), S(3.0f), 0, 1.0f);
+		}
+	}
+	for (const CameraPathModel::Cut& cut : p.cuts) {
+		if (!v.Visible(cut.tick)) continue;
+		const float x = v.X(cut.tick);
+		dl->AddLine(ImVec2(x, rows.Y(kRowPath) + S(3.0f)), ImVec2(x, rows.Y(kRowPath) + rows.h - S(3.0f)), kCutTeal, S(2.0f));
+	}
+	for (size_t i = 0; i < p.keys.size(); ++i) {
+		const double t = keyTick((int)i);
+		if (!v.Visible(t, kd)) continue;
+		Diamond(dl, ImVec2(v.X(t), cy(kRowPath)), kd, KeySelected(p, (int)i) ? Acc().base : Ink::Strong);
+	}
+	// Position, Rotation, Field of view: their channels' keys.
+	for (int row = kRowPos; row <= kRowFov; ++row) {
+		int chs[7];
+		const int n = RowChannels(row, chs);
+		for (int ci = 0; ci < n; ++ci)
+			for (const TimelineModel::GraphKey& k : tl.channels[chs[ci]].keys) {
+				const int idx = KeyAtTick(p, (int)std::lround(k.tick));
+				const bool sel = idx >= 0 && KeySelected(p, idx);
+				const double t = k.tick + (sel ? shift : 0);
+				if (!v.Visible(t, kd)) continue;
+				Diamond(dl, ImVec2(v.X(t), cy(row)), kd, sel ? Acc().base : Ink::Strong);
+			}
+	}
+	// Camera shake: each shake runs from its key to the next key (or the path's last key).
+	{
+		const int lastKey = p.keys.empty() ? 0 : p.keys.back().tick;
+		for (size_t i = 0; i < tl.shakes.size(); ++i) {
+			const TimelineModel::Shake& sh = tl.shakes[i];
+			const int next = i + 1 < tl.shakes.size() ? tl.shakes[i + 1].tick : lastKey;
+			const float x0 = v.X(sh.tick), x1 = v.X(std::max(next, sh.tick));
+			const float y = cy(kRowShake);
+			if (sh.style >= 0 && x1 > v.x0 && x0 < v.x1 && x1 - x0 > S(2.0f)) {
+				dl->AddRectFilled(ImVec2(x0, y - S(6.0f)), ImVec2(x1, y + S(6.0f)), Fade(Acc().base, 0.16f), S(3.0f));
+				dl->AddRect(ImVec2(x0, y - S(6.0f)), ImVec2(x1, y + S(6.0f)), Fade(Acc().base, 0.4f), S(3.0f), 0, 1.0f);
+				const char* label = tl.ShakeLabel(sh.style);
+				if (label) {
+					const float lw = TextSize(FontRole::Small, label).x;
+					const float lx = std::max(x0, v.x0) + S(10.0f);
+					if (lx + lw + S(6.0f) < x1) TextIn(dl, FontRole::Small, Rect(lx, y - S(8.0f), x1, y + S(8.0f)), Ink::Body, label, 0.0f);
+				}
+			}
+			if (!v.Visible(sh.tick, kd)) continue;
+			if (sh.style == TimelineModel::kShakeStop)
+				dl->AddRectFilled(ImVec2(x0 - S(4.0f), y - S(4.0f)), ImVec2(x0 + S(4.0f), y + S(4.0f)), Ink::Danger, S(1.0f));
+			else Diamond(dl, ImVec2(x0, y), kd, Acc().base, false, S(1.5f));
+		}
+	}
+	// Scene keys: every armed property's keys on the summary row, and each property on its own row.
+	for (int row = kRowScene; row < rows.count; ++row) {
+		const float y = cy(row);
+		if (y + rows.h < rows.clipY0 || y - rows.h > rows.clipY1) continue;
+		const int pi = rows.SceneProp(row);
+		for (size_t q = 0; q < sk.props.size(); ++q) {
+			const SceneKeysModel::Property& pr = sk.props[q];
+			if (!pr.on || (pi >= 0 && (int)q != pi) || (row > kRowScene && pi < 0)) continue;
+			for (int t : pr.keys) {
+				if (!v.Visible(t, kd)) continue;
+				if (row == kRowScene) Diamond(dl, ImVec2(v.X(t), y), S(3.5f), Ink::Muted);
+				else Diamond(dl, ImVec2(v.X(t), y), kd, Ink::Soft);
+			}
+		}
+	}
+	DrawBox(r);
+	dl->PopClipRect();
+
+	// ---- input: one hit target over the lanes; what is under the pointer decides.
+	bool hov, held;
+	ImGuiID iid;
+	const bool pressed = Hit("lanes", Rect(r.min.x, rows.clipY0, r.max.x, rows.clipY1), &hov, &held, &iid);
+	const ImVec2 m = ImGui::GetIO().MousePos;
+	const int row = rows.At(m.y);
+	// The key (or mark) nearest the pointer on the row, within reach.
+	auto nearestTick = [&](int rw, double* out) -> bool {
+		float best = S(7.0f);
+		bool found = false;
+		auto consider = [&](double t) {
+			const float dx = std::fabs(v.X(t) - m.x);
+			if (dx <= best) { best = dx; *out = t; found = true; }
+		};
+		if (rw == kRowKills) {
+			if (const DemoModel::Event* e = EventNear(d, v, m.x, S(6.0f) * KillMarkScale(c))) { *out = e->tick; found = true; }
+		}
+		else if (rw == kRowPath) { for (const CameraPathModel::Key& k : p.keys) consider(k.tick); }
+		else if (rw >= kRowPos && rw <= kRowFov) {
+			int chs[7];
+			const int n = RowChannels(rw, chs);
+			for (int ci = 0; ci < n; ++ci)
+				for (const TimelineModel::GraphKey& k : tl.channels[chs[ci]].keys) consider(k.tick);
+		} else if (rw == kRowShake) { for (const TimelineModel::Shake& sh : tl.shakes) consider(sh.tick); }
+		else if (rw >= kRowScene) {
+			const int pi = rows.SceneProp(rw);
+			for (size_t q = 0; q < sk.props.size(); ++q)
+				if (sk.props[q].on && (pi < 0 || (int)q == pi))
+					for (int t : sk.props[q].keys) consider(t);
+		}
+		return found;
+	};
+
+	if (hov && !held && row == kRowKills)
+		if (const DemoModel::Event* near = EventNear(d, v, m.x, S(6.0f) * KillMarkScale(c))) Tooltip(EventText(*near));
+
+	if (pressed) {
+		const int b = PressedButton();
+		double t = 0.0;
+		const bool onKey = row >= 0 && nearestTick(row, &t);
+		const bool camRow = row >= kRowPath && row <= kRowFov;
+		const int idx = onKey && camRow ? KeyAtTick(p, (int)std::lround(t)) : -1;
+		if (b == 2) {
+			Gesture& ng = Begin(Gesture::Pan, iid);
+			ng.t0 = v.t0;
+			ng.t1 = v.t1;
+			ng.key = 2; // the middle button: its click clears nothing
+		} else if (b == 1) {
+			if (idx >= 0) {
+				if (!KeySelected(p, idx)) SelectKey(c, idx, false);
+				OpenKeyMenu(idx, m);
+			} else if (row == kRowShake) {
+				// On a mark: that key's shake. Anywhere else: the camera key under the playhead, else
+				// the one whose shake runs here.
+				int at = onKey ? (int)std::lround(t) : -1;
+				if (at < 0) {
+					const int k = KeyAtTick(p, (int)std::lround(PlayheadTick(c)));
+					if (k >= 0) at = p.keys[(size_t)k].tick;
+					else
+						for (const TimelineModel::Shake& sh : tl.shakes)
+							if (sh.tick <= PlayheadTick(c) + 0.5) at = sh.tick;
+				}
+				if (at >= 0 && KeyAtTick(p, at) >= 0) OpenShakeMenu(at, m);
+			}
+		} else if (idx >= 0) {
+			const bool already = KeySelected(p, idx);
+			const bool add = ImGui::GetIO().KeyShift;
+			if (!already || add) SelectKey(c, idx, add);
+			if (camRow) SetGraphRow(c, row);
+			Gesture& ng = Begin(Gesture::Keys, iid);
+			ng.key = idx;
+			ng.tick = p.keys[(size_t)idx].tick;
+			// Pressing a key that is part of a selection keeps it for a drag; a plain click narrows to it.
+			ng.narrow = already && !add;
+			if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) SeekTo(c, ng.tick);
+		} else if (onKey) {
+			// Kills, shake marks and scene keys: clicking one goes to it.
+			SeekTo(c, t);
+		} else {
+			// Empty space: drag scrolls; Ctrl or Shift draws a selection box; a click clears.
+			const ImGuiIO& io = ImGui::GetIO();
+			Gesture& ng = Begin(io.KeyCtrl || io.KeyShift ? Gesture::Box : Gesture::Pan, iid);
+			ng.t0 = v.t0;
+			ng.t1 = v.t1;
+		}
+	}
+	if (Owns(iid) && held) {
+		Gesture& gg = G();
+		if (gg.type == Gesture::Keys && Moved(gg)) {
+			// The lead key snaps to the grid; the rest move by the same delta, short of their neighbours.
+			if (EdgeScroll(c, v, m.x)) StoreView(c, v);
+			const double raw = v.T(std::clamp(m.x, v.x0, v.x1)) - v.T(gg.start.x);
+			const int want = (int)std::lround(SnapTick(tl, v, gg.tick + raw) - gg.tick);
+			gg.dt = ClampKeyShift(p, d.firstTick, want);
+		} else if (gg.type == Gesture::Pan && Moved(gg)) {
+			const double dt = (double)(m.x - gg.start.x) * (gg.t1 - gg.t0) / std::max(1.0f, v.x1 - v.x0);
+			v.t0 = gg.t0 - dt;
+			v.t1 = gg.t1 - dt;
+			Clamp(c, v);
+			StoreView(c, v);
+		} else if (gg.type == Gesture::Box) Moved(gg);
+	}
+	if (Released(iid, held)) {
+		const Gesture gg = G();
+		End();
+		if (gg.type == Gesture::Keys) {
+			if (gg.moved && gg.dt != 0) MoveSelectedKeys(c, gg.dt);
+			else if (!gg.moved && gg.narrow) SelectKey(c, gg.key, false);
+		} else if (gg.type == Gesture::Pan && !gg.moved && gg.key != 2) {
+			ClearSelection(c);
+		} else if (gg.type == Gesture::Box) {
+			if (!gg.moved) { if (!gg.add) ClearSelection(c); }
+			else {
+				const double ta = v.T(std::min(gg.start.x, m.x)), tb = v.T(std::max(gg.start.x, m.x));
+				const float ya = std::min(gg.start.y, m.y), yb = std::max(gg.start.y, m.y);
+				const bool overKeys = yb >= rows.Y(kRowPath) && ya <= rows.Y(kRowFov) + rows.h;
+				g_boxPick.clear();
+				if (overKeys)
+					for (size_t i = 0; i < p.keys.size(); ++i)
+						if (p.keys[i].tick >= ta && p.keys[i].tick <= tb) g_boxPick.push_back((int)i);
+				if (!g_boxPick.empty()) SelectKeys(c, g_boxPick, gg.add);
+				else if (!gg.add) ClearSelection(c);
+			}
+		}
+	}
+}
+
+// ============================================================================================ menus
+
+namespace {
+
+int g_keyMenuTick = -1;
+int g_shakeMenuTick = -1;
+std::vector<MenuItem> g_items, g_shakeItems;
+
+ImGuiID KeyMenuId() { return ImHashStr("tl.keymenu"); }
+ImGuiID KeyShakeId() { return ImHashStr("tl.keymenu.shake"); }
+ImGuiID ShakeMenuId() { return ImHashStr("tl.shakemenu"); }
+
+constexpr int kShakeStyleBase = 100;
+enum : int { kGoTo = 1, kDelete, kEaseInOut, kEaseIn, kEaseOut, kSmooth, kLinear, kShakeSub,
+	kStronger = 10, kWeaker, kFaster, kSlower, kStop, kApplyAll, kRemove };
+
+MenuItem Item(const char* label, int id, const char* hint = nullptr, bool enabled = true, bool check = false) {
+	MenuItem it;
+	it.label = label;
+	it.id = id;
+	it.hint = hint;
+	it.enabled = enabled;
+	it.check = check;
+	return it;
+}
+MenuItem Sep() { MenuItem it; it.kind = MenuItem::Sep; return it; }
+MenuItem Cap(const char* label) { MenuItem it; it.kind = MenuItem::Caption; it.label = label; return it; }
+
+// The shake menu for the camera key at tick t (CamPathShake keys sit on camera keys): every shake on
+// the menu, the Rockstar Editor's own set first, the rest under More shakes; the strength and speed
+// steps; Stop, Use on every camera key, Remove.
+void BuildShakeItems(const PanelCtx& c, int t, std::vector<MenuItem>& out) {
+	const TimelineModel& tl = c.m.timeline;
+	const CameraPathModel& p = c.m.path;
+	out.clear();
+	const TimelineModel::Shake* s = tl.ShakeAt(t);
+	const bool active = s && s->style >= 0;
+	const TimelineModel::Shake* running = nullptr;
+	for (const TimelineModel::Shake& sh : tl.shakes)
+		if (sh.tick < t && (!running || sh.tick > running->tick)) running = &sh;
+	const bool runningIn = running && running->style >= 0;
+	MenuItem head;
+	head.kind = MenuItem::Head;
+	head.label = s ? (s->style == TimelineModel::kShakeStop ? T("Stop") : (tl.ShakeLabel(s->style) ? tl.ShakeLabel(s->style) : "")) : T("No shake key");
+	head.hint = active ? TF("Strength {0} of 10 \xC2\xB7 speed {1}", s->intensity, s->speed) : TF("Camera key {0}", KeyAtTick(p, t) + 1);
+	out.push_back(head);
+	out.push_back(Sep());
+	const int ess = std::min((int)tl.shakeMenu.size(), tl.shakeEssentials > 0 ? tl.shakeEssentials : 5);
+	for (int i = 0; i < (int)tl.shakeMenu.size(); ++i) {
+		if (i == ess) out.push_back(Cap(T("More shakes")));
+		const int style = tl.shakeMenu[(size_t)i];
+		const char* label = tl.ShakeLabel(style);
+		if (!label) continue;
+		MenuItem it = Item(label, kShakeStyleBase + style, nullptr, true, s && s->style == style);
+		it.keep = true;
+		out.push_back(it);
+	}
+	out.push_back(Sep());
+	const int n = active ? s->intensity : 5, sp = active ? s->speed : 50;
+	MenuItem st = Item(T("Stronger"), kStronger, TF("strength {0} of 10", std::min(10, n + 1)), active && n < 10);
+	MenuItem wk = Item(T("Weaker"), kWeaker, TF("strength {0} of 10", std::max(1, n - 1)), active && n > 1);
+	MenuItem fa = Item(T("Faster"), kFaster, TF("speed {0}", std::min(100, sp + 10)), active && sp < 100);
+	MenuItem sl = Item(T("Slower"), kSlower, TF("speed {0}", std::max(10, sp - 10)), active && sp > 10);
+	st.keep = wk.keep = fa.keep = sl.keep = true;
+	out.push_back(st);
+	out.push_back(wk);
+	out.push_back(fa);
+	out.push_back(sl);
+	out.push_back(Sep());
+	out.push_back(Item(T("Stop the shake here"), kStop, nullptr, runningIn || active, s && s->style == TimelineModel::kShakeStop));
+	out.push_back(Item(T("Use on every camera key"), kApplyAll, nullptr, active));
+	MenuItem rm = Item(T("Remove this shake key"), kRemove, nullptr, s != nullptr);
+	rm.danger = true;
+	out.push_back(rm);
+}
+
+void PickShake(PanelCtx& c, int t, int id) {
+	const TimelineModel& tl = c.m.timeline;
+	const TimelineModel::Shake* s = tl.ShakeAt(t);
+	const bool active = s && s->style >= 0;
+	const int n = active ? s->intensity : 5, sp = active ? s->speed : 50, style = active ? s->style : -1;
+	if (id >= kShakeStyleBase) c.act.Run("mirv_filmmaker pathshake set @%d %d %d %d", t, id - kShakeStyleBase, n, sp);
+	else if (id == kStronger && active) c.act.Run("mirv_filmmaker pathshake set @%d %d %d %d", t, style, std::min(10, n + 1), sp);
+	else if (id == kWeaker && active) c.act.Run("mirv_filmmaker pathshake set @%d %d %d %d", t, style, std::max(1, n - 1), sp);
+	else if (id == kFaster && active) c.act.Run("mirv_filmmaker pathshake set @%d %d %d %d", t, style, n, std::min(100, sp + 10));
+	else if (id == kSlower && active) c.act.Run("mirv_filmmaker pathshake set @%d %d %d %d", t, style, n, std::max(10, sp - 10));
+	else if (id == kStop) c.act.Run("mirv_filmmaker pathshake stop @%d", t);
+	else if (id == kApplyAll) c.act.Run("mirv_filmmaker pathshake applyall @%d", t);
+	else if (id == kRemove) c.act.Run("mirv_filmmaker pathshake clear @%d", t);
+}
+
+} // namespace
+
+void OpenKeyMenu(int keyIndex, ImVec2 at) {
+	if (keyIndex < 0) return;
+	OpenMenuAt(KeyMenuId(), at);
+	g_keyMenuTick = -2 - keyIndex; // resolved to the key's tick on the next draw, where the model is at hand
+}
+
+void OpenShakeMenu(int tick, ImVec2 at) {
+	g_shakeMenuTick = tick;
+	OpenMenuAt(ShakeMenuId(), at);
+}
+
+void KeyMenus(PanelCtx& c) {
+	const CameraPathModel& p = c.m.path;
+	// ---- the camera key menu
+	if (g_keyMenuTick <= -2) {
+		const int idx = -2 - g_keyMenuTick;
+		g_keyMenuTick = (idx >= 0 && idx < (int)p.keys.size()) ? p.keys[(size_t)idx].tick : -1;
+	}
+	if (ImGui::IsPopupOpen(KeyMenuId(), ImGuiPopupFlags_None)) {
+		const int t = g_keyMenuTick;
+		const int idx = KeyAtTick(p, t);
+		if (idx < 0) {
+			// The key went away (deleted, moved by another panel): nothing to show.
+			ImGui::ClosePopupToLevel(0, true);
+		} else {
+			const CameraPathModel::Key& k = p.keys[(size_t)idx];
+			g_items.clear();
+			MenuItem head;
+			head.kind = MenuItem::Head;
+			head.label = TF("Camera key {0}", idx + 1);
+			head.hint = Fmt("%s \xC2\xB7 %s", TimeText(c.m.demo, t, true), TF("tick {0}", t));
+			g_items.push_back(head);
+			g_items.push_back(Sep());
+			g_items.push_back(Item(T("Go to this key"), kGoTo, T("Double-click")));
+			g_items.push_back(Item(T("Delete Keyframe"), kDelete, "Del"));
+			g_items.push_back(Sep());
+			g_items.push_back(Cap(T("Keyframe Assistant")));
+			g_items.push_back(Item(T("Easy Ease"), kEaseInOut, "F9", true, k.ease == CameraPathModel::Ease::InOut));
+			g_items.push_back(Item(T("Easy Ease In"), kEaseIn, "Shift+F9", true, k.ease == CameraPathModel::Ease::In));
+			g_items.push_back(Item(T("Easy Ease Out"), kEaseOut, "Ctrl+Shift+F9", true, k.ease == CameraPathModel::Ease::Out));
+			g_items.push_back(Item(T("Smooth"), kSmooth, nullptr, true, p.smooth));
+			g_items.push_back(Item(T("Linear"), kLinear, nullptr, true, !p.smooth));
+			g_items.push_back(Sep());
+			MenuItem shake = Item(T("Camera Shake"), kShakeSub);
+			shake.sub = true;
+			g_items.push_back(shake);
+			int clicked = -1, sub = -1;
+			Rect subRow;
+			if (BeginMenu(KeyMenuId(), g_items.data(), (int)g_items.size(), S(250.0f), &clicked, &sub, &subRow)) {
+				if (sub == kShakeSub && !ImGui::IsPopupOpen(KeyShakeId(), ImGuiPopupFlags_None))
+					OpenMenuAt(KeyShakeId(), ImVec2(subRow.max.x + S(2.0f), subRow.min.y - S(4.0f)));
+				BuildShakeItems(c, t, g_shakeItems);
+				int sc = -1;
+				if (BeginMenu(KeyShakeId(), g_shakeItems.data(), (int)g_shakeItems.size(), S(250.0f), &sc)) {
+					EndMenu();
+					if (sc >= 0) {
+						PickShake(c, t, sc);
+						bool keep = false;
+						for (const MenuItem& it : g_shakeItems)
+							if (it.kind == MenuItem::Item && it.id == sc) keep = it.keep;
+						if (!keep) ImGui::CloseCurrentPopup();
+					}
+				}
+				EndMenu();
+			}
+			switch (clicked) {
+			case kGoTo: SeekTo(c, t); break;
+			case kDelete: DeleteSelection(c); break;
+			case kEaseInOut: EaseSelection(c, "inout"); break;
+			case kEaseIn: EaseSelection(c, "in"); break;
+			case kEaseOut: EaseSelection(c, "out"); break;
+			case kSmooth: InterpSelection(c, true); break;
+			case kLinear: InterpSelection(c, false); break;
+			default: break;
+			}
+		}
+	}
+	// ---- the shake menu on its own (the Camera shake row)
+	if (ImGui::IsPopupOpen(ShakeMenuId(), ImGuiPopupFlags_None)) {
+		const int t = g_shakeMenuTick;
+		if (KeyAtTick(p, t) < 0) ImGui::ClosePopupToLevel(0, true);
+		else {
+			BuildShakeItems(c, t, g_shakeItems);
+			int sc = -1;
+			if (BeginMenu(ShakeMenuId(), g_shakeItems.data(), (int)g_shakeItems.size(), S(250.0f), &sc)) EndMenu();
+			if (sc >= 0) PickShake(c, t, sc);
+		}
+	}
+}
+
+} // namespace Tl
+} // namespace Ui
+} // namespace Filmmaker

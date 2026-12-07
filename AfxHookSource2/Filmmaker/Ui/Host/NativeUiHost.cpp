@@ -1,0 +1,742 @@
+// CS2's native UI host. See NativeUiHost.h and Docs/ui/native-ui.md.
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include "NativeUiHost.h"
+
+#include "UiEconImages.h"
+#include "UiFontFiles.h"
+#include "UiInput.h"
+#include "UiLanguageTable.h"
+#include "UiModelFill.h"
+#include "UiRenderDx11.h"
+#include "UiLayoutSetting.h"
+#include "UiShellSettings.h"
+
+#include "../UiActions.h"
+#include "../UiDraw.h"
+#include "../UiFonts.h"
+#include "../UiSection.h"   // kGameViewWindow
+#include "../UiShell.h"
+#include "../UiText.h"
+#include "../UiTheme.h"
+#include "../UiWidgets.h"
+
+#include "../../Debug/MvmDebugLog.h"
+#include "../../Localization/Localization.h"
+#include "../../MouseCapture.h"
+#include "../../MvmTest.h"                   // MvmTest_CanUseMenu: the Live context
+#include "../../SceneEditor/SceneEditor.h"   // its own cursor while it is on (G flies)
+#include "../../Movie/GraphExpHost.h"    // the graph model for the timeline's Graph view
+#include "../../Render/WorkspacePreview.h"
+#include "../../Window/WindowResize.h"
+#include "../../../WindowInputHooks.h"
+
+#include "../../../../Shared/AfxConsole.h"
+#include "../../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
+#include "../../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
+
+#include <imgui.h>
+#include <imgui_internal.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
+
+namespace Filmmaker {
+
+namespace {
+
+struct Host {
+	ImGuiContext* context = nullptr;
+	Ui::Shell shell;
+	Ui::ShellState state;
+	Ui::Model model;
+	Ui::Actions actions;
+
+	bool stateLoaded = false;
+	Ui::Layout syncedLayout = Ui::Layout::Studio;
+
+	Ui::FontSources fonts;
+	std::string fontFolder;
+	bool fontsRead = false;
+	bool fontsDirty = true;
+	bool atlasBuilt = false;
+	int atlasBuilds = 0;
+
+	uint64_t languageEpoch = 0;
+	bool languageLoaded = false;
+	std::string language;
+
+	LARGE_INTEGER lastQpc = {};
+	uint64_t mainFrames = 0;
+	uint32_t lastVertices = 0, lastCmds = 0;
+	float scale = 1.0f;
+
+	unsigned savedRevision = 0;
+	unsigned long long changedMs = 0;
+
+	bool lastVisible = false;
+	bool lastFramed = false;
+	std::vector<Ui::PanelRect> panels;
+	std::string clipboard;
+};
+
+Host& H() {
+	static Host h;
+	return h;
+}
+
+std::atomic<bool> g_visible{ false };
+// The answers to NativeUi_Up / EditorUp / ConfigUp for the other threads (see NativeUiHost.h).
+std::atomic<bool> g_open{ false };
+std::atomic<bool> g_inDemo{ false };
+// The Live context (an offline private match, MvmTest_CanUseMenu) and its mouse: the UI holds it
+// (true) or the mouse aims the player (false). Live shows Config's sections only, whatever workspace
+// was last picked in a demo.
+std::atomic<bool> g_inLive{ false };
+std::atomic<bool> g_liveCursor{ false };
+std::atomic<bool> g_openWhenLive{ false }; // `mvm_test start <map>`: open once the match is up
+std::atomic<int> g_workspace{ 0 };
+
+void SyncFlags() {
+	const Host& h = H();
+	g_open.store(h.state.open, std::memory_order_relaxed);
+	g_workspace.store((int)h.state.workspace, std::memory_order_relaxed);
+}
+
+bool DemoPlaying() {
+	if (!g_pEngineToClient) return false;
+	if (auto demo = g_pEngineToClient->GetDemoFile()) return demo->IsPlayingDemo() || demo->IsDemoPaused();
+	return false;
+}
+
+Ui::ShellModel::Context CurrentContext() {
+	if (DemoPlaying()) return Ui::ShellModel::Context::Demo;
+	if (MvmTest_CanUseMenu()) return Ui::ShellModel::Context::Live;
+	return Ui::ShellModel::Context::None;
+}
+
+// Live: who has the mouse. The Scene Editor keeps its own flag while it is on (G there switches
+// between its cursor and flying), so the two never disagree.
+bool LiveCursorEffective() {
+	if (SceneEditor::Enabled()) return SceneEditor::WantsCursor();
+	return g_liveCursor.load(std::memory_order_relaxed);
+}
+
+const char* LayoutName(Ui::Layout l) { return l == Ui::Layout::Viewfinder ? "viewfinder" : "studio"; }
+
+void EnsureStateLoaded() {
+	Host& h = H();
+	if (h.stateLoaded) return;
+	h.stateLoaded = true;
+	Ui::LoadShellState(h.state);
+	h.state.layout = UiLayout_Viewfinder() ? Ui::Layout::Viewfinder : Ui::Layout::Studio;
+	h.syncedLayout = h.state.layout;
+	h.savedRevision = h.state.revision;
+	SyncFlags();
+	MvmDebugLog_LinefAlways("nativeui", "state loaded: open=%d workspace=%s layout=%s uiSize=%.2f", h.state.open ? 1 : 0,
+		Ui::WorkspaceId(h.state.workspace), LayoutName(h.state.layout), h.state.uiSize);
+}
+
+// ---- clipboard (IMGUI_DISABLE_WIN32_FUNCTIONS: the host provides it)
+
+const char* GetClipboard(ImGuiContext*) {
+	Host& h = H();
+	h.clipboard.clear();
+	if (!OpenClipboard(nullptr)) return "";
+	if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+		if (const wchar_t* w = static_cast<const wchar_t*>(GlobalLock(data))) {
+			const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+			if (n > 1) {
+				h.clipboard.resize((size_t)n);
+				WideCharToMultiByte(CP_UTF8, 0, w, -1, &h.clipboard[0], n, nullptr, nullptr);
+				h.clipboard.resize((size_t)n - 1);
+			}
+			GlobalUnlock(data);
+		}
+	}
+	CloseClipboard();
+	return h.clipboard.c_str();
+}
+
+void SetClipboard(ImGuiContext*, const char* text) {
+	if (!text || !OpenClipboard(nullptr)) return;
+	EmptyClipboard();
+	const int n = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
+	if (n > 0) {
+		if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (size_t)n * sizeof(wchar_t))) {
+			if (wchar_t* w = static_cast<wchar_t*>(GlobalLock(mem))) {
+				MultiByteToWideChar(CP_UTF8, 0, text, -1, w, n);
+				GlobalUnlock(mem);
+				if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+			} else {
+				GlobalFree(mem);
+			}
+		}
+	}
+	CloseClipboard();
+}
+
+void EnsureContext() {
+	Host& h = H();
+	if (h.context) {
+		ImGui::SetCurrentContext(h.context);
+		return;
+	}
+	IMGUI_CHECKVERSION();
+	h.context = ImGui::CreateContext();
+	ImGui::SetCurrentContext(h.context);
+	ImGuiIO& io = ImGui::GetIO();
+	io.IniFilename = nullptr;
+	io.LogFilename = nullptr;
+	io.BackendPlatformName = "sourcemvm_cs2";
+	io.BackendRendererName = "sourcemvm_dx11";
+	io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+	ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+	pio.Platform_GetClipboardTextFn = &GetClipboard;
+	pio.Platform_SetClipboardTextFn = &SetClipboard;
+	QueryPerformanceCounter(&h.lastQpc);
+	Ui::EconImages_Install();
+	MvmDebugLog_LinefAlways("nativeui", "ImGui %s context created", IMGUI_VERSION);
+}
+
+// The active language's table and the atlas seed, on the first frame and on every language change.
+void PumpLanguage() {
+	Host& h = H();
+	const bool changed = Localization_TakeUiEpoch(h.languageEpoch);
+	if (h.languageLoaded && !changed) return;
+	h.languageLoaded = true;
+	const char* id = Localization_ActiveLanguage();
+	h.language = id ? id : "english";
+	Ui::LoadLanguageTable(h.language.c_str());
+	Ui::GlobalFonts().SetSeedText(Ui::TableText());
+	h.fontsDirty = true;
+}
+
+// Builds the atlas for the scale when it changed, when the seed changed, or when text noted glyphs
+// the atlas lacked; hands the pixels to the renderer.
+void PumpFonts(float scale) {
+	Host& h = H();
+	if (!h.fontsRead) {
+		h.fontsRead = true;
+		Ui::LoadFontSources(h.fonts, h.fontFolder);
+	}
+	Ui::Fonts& f = Ui::GlobalFonts();
+	const bool scaleChanged = !h.atlasBuilt || std::fabs(f.BuiltScale() - scale) > 1e-4f;
+	if (!scaleChanged && !h.fontsDirty && !f.WantsRebuild()) return;
+	const bool wanted = f.WantsRebuild();
+	ImGuiIO& io = ImGui::GetIO();
+	const unsigned long long t0 = GetTickCount64();
+	const bool ok = f.Build(io.Fonts, h.fonts, scale);
+	io.Fonts->SetTexID((ImTextureID)(uintptr_t)Ui::kTexFont);
+	unsigned char* pixels = nullptr;
+	int w = 0, hgt = 0;
+	io.Fonts->GetTexDataAsAlpha8(&pixels, &w, &hgt);
+	Ui::RendererRef().SetFont(pixels, w, hgt);
+	h.atlasBuilt = true;
+	h.fontsDirty = false;
+	++h.atlasBuilds;
+	if (MvmDebugLog_Active() || h.atlasBuilds <= 2)
+		MvmDebugLog_LinefAlways("nativeui.fonts", "atlas #%d built at scale %.3f: %dx%d, %s fonts, %llu ms%s", h.atlasBuilds, scale, w,
+			hgt, ok ? "game" : "default", GetTickCount64() - t0, wanted ? " (new glyphs)" : "");
+}
+
+// Deep copy of this frame's draw data for the render thread.
+void Snapshot(ImDrawData* data, float displayW, float displayH) {
+	Host& h = H();
+	Ui::Renderer& renderer = Ui::RendererRef();
+	Ui::DrawSnapshot& s = renderer.WriteBuffer();
+	s.Clear();
+	s.displayW = displayW;
+	s.displayH = displayH;
+	s.frame = h.mainFrames;
+	const Ui::Rect game = h.shell.GameRect();
+	// The blurred copy shows the game picture: Studio's viewer, or the whole screen.
+	if (h.shell.GameFramed() && game.Valid()) {
+		s.backdropRect[0] = game.min.x; s.backdropRect[1] = game.min.y; s.backdropRect[2] = game.max.x; s.backdropRect[3] = game.max.y;
+	} else {
+		s.backdropRect[0] = 0.0f; s.backdropRect[1] = 0.0f; s.backdropRect[2] = displayW; s.backdropRect[3] = displayH;
+	}
+	if (data && data->Valid && data->TotalVtxCount > 0) {
+		s.vertices.reserve((size_t)data->TotalVtxCount);
+		s.indices.reserve((size_t)data->TotalIdxCount);
+		// Studio's shell draws its backdrop around the viewer only (UiShell.cpp), so every list is
+		// copied as it is: nothing here needs to keep off the scaled game picture.
+		for (int n = 0; n < data->CmdListsCount; ++n) {
+			const ImDrawList* list = data->CmdLists[n];
+			const uint32_t vbase = (uint32_t)s.vertices.size();
+			const uint32_t ibase = (uint32_t)s.indices.size();
+			s.vertices.insert(s.vertices.end(), list->VtxBuffer.Data, list->VtxBuffer.Data + list->VtxBuffer.Size);
+			s.indices.insert(s.indices.end(), list->IdxBuffer.Data, list->IdxBuffer.Data + list->IdxBuffer.Size);
+			for (const ImDrawCmd& cmd : list->CmdBuffer) {
+				if (cmd.UserCallback) continue; // the UI core uses none; a reset callback needs nothing here
+				if (cmd.ElemCount == 0) continue;
+				Ui::DrawSnapshot::Cmd c;
+				c.clip[0] = cmd.ClipRect.x - data->DisplayPos.x;
+				c.clip[1] = cmd.ClipRect.y - data->DisplayPos.y;
+				c.clip[2] = cmd.ClipRect.z - data->DisplayPos.x;
+				c.clip[3] = cmd.ClipRect.w - data->DisplayPos.y;
+				c.texture = (uint64_t)cmd.GetTexID();
+				c.vertexOffset = vbase + cmd.VtxOffset;
+				c.indexOffset = ibase + cmd.IdxOffset;
+				c.indexCount = cmd.ElemCount;
+				if (c.texture == Ui::kTexBackdrop) s.backdrop = true;
+				s.cmds.push_back(c);
+			}
+		}
+	}
+	h.lastVertices = (uint32_t)s.vertices.size();
+	h.lastCmds = (uint32_t)s.cmds.size();
+	renderer.Publish();
+}
+
+// The rects of every ImGui window drawn this frame: what the window thread hit-tests presses against.
+void CollectPanels(std::vector<Ui::PanelRect>& out) {
+	out.clear();
+	ImGuiContext& g = *GImGui;
+	for (ImGuiWindow* w : g.Windows) {
+		if (!w || !w->Active || w->Hidden || w->IsFallbackWindow) continue;
+		if (w->Flags & ImGuiWindowFlags_Tooltip) continue; // a tooltip follows the pointer; it never takes a press
+		if (w->Flags & ImGuiWindowFlags_ChildWindow) continue; // inside its parent
+		const ImRect r = w->Rect();
+		if (r.GetWidth() < 1.0f || r.GetHeight() < 1.0f) continue;
+		const bool lookThrough = w->Name && !strncmp(w->Name, Ui::kGameViewWindow, sizeof(Ui::kGameViewWindow) - 1);
+		out.push_back({ r.Min.x, r.Min.y, r.Max.x, r.Max.y, lookThrough });
+	}
+}
+
+void RunActions() {
+	Host& h = H();
+	std::vector<std::string> lines = h.actions.Take();
+	for (const std::string& line : lines) {
+		if (MvmDebugLog_Active()) MvmDebugLog_Linef("nativeui.action", "%s", line.c_str());
+		if (g_pEngineToClient) g_pEngineToClient->ExecuteClientCmd(0, line.c_str(), true);
+	}
+}
+
+void PersistState() {
+	Host& h = H();
+	// The layout is the settings store's own `layout` key (UiLayout), shared with the command.
+	if (h.state.layout != h.syncedLayout) {
+		UiLayout_SetViewfinder(h.state.layout == Ui::Layout::Viewfinder);
+		h.syncedLayout = h.state.layout;
+		MvmDebugLog_LinefAlways("nativeui", "layout -> %s (the UI's switch)", LayoutName(h.state.layout));
+	}
+	if (h.state.revision == h.savedRevision) { h.changedMs = 0; return; }
+	const unsigned long long now = GetTickCount64();
+	if (!h.changedMs) h.changedMs = now;
+	if (now - h.changedMs < 400) return; // a drag writes once it settles
+	Ui::SaveShellState(h.state);
+	h.savedRevision = h.state.revision;
+	h.changedMs = 0;
+	if (MvmDebugLog_Active()) MvmDebugLog_Linef("nativeui", "state saved (revision %u)", h.state.revision);
+}
+
+void ApplyOpen(bool open, NativeUiWorkspace workspace, const char* why) {
+	Host& h = H();
+	EnsureStateLoaded();
+	const bool wasOpen = h.state.open;
+	h.state.open = open;
+	if (open && workspace != NativeUiWorkspace::Keep) h.state.workspace = (Ui::Workspace)(int)workspace;
+	h.state.Touch();
+	SyncFlags();
+	// The pointer is the UI's while it is up (the default click-to-capture mode; explicit mouse modes stay).
+	if (open && !wasOpen) MouseCapture_ReleaseForUi("native ui open");
+	// Live: the UI opens holding the mouse, so its cards are clickable at once; closing hands the
+	// mouse back to the player.
+	if (open != wasOpen) g_liveCursor.store(open, std::memory_order_relaxed);
+	MvmDebugLog_LinefAlways("nativeui", "%s: open=%d workspace=%s", why, open ? 1 : 0, Ui::WorkspaceId(h.state.workspace));
+}
+
+NativeUiWorkspace ParseWorkspace(const char* s, bool& ok) {
+	ok = true;
+	if (!s || !*s) return NativeUiWorkspace::Keep;
+	if (0 == _stricmp(s, "camera") || 0 == _stricmp(s, "editor")) return NativeUiWorkspace::Camera;
+	if (0 == _stricmp(s, "config")) return NativeUiWorkspace::Config;
+	if (0 == _stricmp(s, "render")) return NativeUiWorkspace::Render;
+	ok = false;
+	return NativeUiWorkspace::Keep;
+}
+
+} // namespace
+
+// ------------------------------------------------------------------------------------- main thread
+
+void NativeUi_MainThreadFrame() {
+	Host& h = H();
+	EnsureStateLoaded();
+	EnsureContext();
+
+	// The layout written by `mirv_filmmaker layout` or a settings load since the last frame.
+	{
+		const Ui::Layout stored = UiLayout_Viewfinder() ? Ui::Layout::Viewfinder : Ui::Layout::Studio;
+		if (stored != h.syncedLayout) {
+			h.state.layout = stored;
+			h.syncedLayout = stored;
+			MvmDebugLog_LinefAlways("nativeui", "layout -> %s (settings)", LayoutName(stored));
+		}
+	}
+
+	int clientW = 0, clientH = 0;
+	if (!WindowResize_GetClientSize(clientW, clientH) || clientW < 64 || clientH < 64) {
+		// No window yet: nothing to draw, nothing to take.
+		Ui::RendererRef().WriteBuffer().Clear();
+		Ui::RendererRef().Publish();
+		Ui::InputPublish(false, false, false, {});
+		g_visible.store(false);
+		return;
+	}
+
+	ImGuiIO& io = ImGui::GetIO();
+	LARGE_INTEGER now, freq;
+	QueryPerformanceCounter(&now);
+	QueryPerformanceFrequency(&freq);
+	float dt = (float)((double)(now.QuadPart - h.lastQpc.QuadPart) / (double)freq.QuadPart);
+	h.lastQpc = now;
+	if (!(dt > 0.0f)) dt = 1.0f / 60.0f;
+	if (dt > 0.25f) dt = 0.25f;
+
+	PumpLanguage();
+	h.scale = Ui::ScaleFor((float)clientH, h.state.uiSize);
+	PumpFonts(h.scale);
+
+	io.DisplaySize = ImVec2((float)clientW, (float)clientH);
+	io.DeltaTime = dt;
+	Ui::SetScale(h.scale);
+	Ui::SetFrameTime(dt);
+
+	// Where the UI runs: a demo (the editor), an offline private match (the test layout, Config's
+	// sections only) or neither (the shell is told nothing is open; the HUDs still draw). A UI left
+	// open in one context does not carry into the other: the user opens the one they want there.
+	const Ui::ShellModel::Context ctx = CurrentContext();
+	const bool demo = ctx == Ui::ShellModel::Context::Demo;
+	const bool live = ctx == Ui::ShellModel::Context::Live;
+	{
+		static Ui::ShellModel::Context s_lastReal = Ui::ShellModel::Context::None;
+		if (ctx != Ui::ShellModel::Context::None) {
+			if (s_lastReal != Ui::ShellModel::Context::None && s_lastReal != ctx && h.state.open)
+				ApplyOpen(false, NativeUiWorkspace::Keep, demo ? "context: demo" : "context: private match");
+			s_lastReal = ctx;
+		}
+		if (live && g_openWhenLive.exchange(false)) ApplyOpen(true, NativeUiWorkspace::Keep, "private match up (mvm_test start)");
+		else if (demo) g_openWhenLive.store(false);
+	}
+	const bool liveCursor = live && LiveCursorEffective();
+
+	// The camera holds the mouse (free cam steered with it), or in a private match the mouse aims the
+	// player (G): no pointer for the UI.
+	Ui::InputApply(io, !WindowInputHooks_MouseSteersCamera() && (!live || liveCursor));
+
+	// Live always shows Config (its sections are the ones that work in a match); the workspace picked
+	// in a demo is kept for the next demo.
+	const Ui::Workspace userWorkspace = h.state.workspace;
+	if (live) h.state.workspace = Ui::Workspace::Config;
+	{
+		const int ws = (int)h.state.workspace;
+		const bool shows = (demo || live) && h.state.open && ws >= 0 && ws < Ui::kWorkspaceCount;
+		Ui::FillModel(h.model, shows ? h.state.section[ws].c_str() : nullptr);
+	}
+	h.model.shell.context = ctx;
+	h.model.shell.liveCursor = liveCursor;
+	g_inDemo.store(demo, std::memory_order_relaxed);
+	g_inLive.store(live, std::memory_order_relaxed);
+	const bool userOpen = h.state.open;
+	if (!demo && !live) h.state.open = false;
+
+	// The timeline's Graph view reads the graph model (Host/ModelTimeline.cpp): it runs while that
+	// view is up (Movie/GraphExpHost.h).
+	GraphExpHostRef().SetUiModel(demo && userOpen && h.model.timeline.view == Ui::TimelineModel::View::Graph);
+
+	ImGui::NewFrame();
+	h.shell.Frame(h.model, h.actions, h.state);
+	ImGui::Render();
+
+	if (!demo && !live) h.state.open = userOpen;
+	if (live) h.state.workspace = userWorkspace;
+
+	const bool visible = h.shell.Visible();
+	CollectPanels(h.panels);
+	const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+	// In a private match with the mouse on the player, the cards stay drawn but take nothing: every
+	// press, the wheel and Esc are the game's.
+	Ui::InputPublish(visible && (!live || liveCursor), io.WantTextInput, popup, h.panels);
+	g_visible.store(visible);
+
+	Snapshot(ImGui::GetDrawData(), (float)clientW, (float)clientH);
+
+	// Studio frames the game: the engine viewport is scaled into the viewer.
+	const bool framed = visible && h.shell.GameFramed();
+	if (framed) {
+		const Ui::Rect r = h.shell.GameRect();
+		WorkspacePreviewRef().Submit(WorkspacePreview::Owner::NativeUi, r.min.x / (float)clientW, r.min.y / (float)clientH,
+			r.max.x / (float)clientW, r.max.y / (float)clientH);
+	} else {
+		WorkspacePreviewRef().Release(WorkspacePreview::Owner::NativeUi);
+	}
+
+	if (visible != h.lastVisible || framed != h.lastFramed) {
+		const Ui::InputState in = Ui::InputStatus();
+		MvmDebugLog_LinefAlways("nativeui", "visible=%d framed=%d layout=%s workspace=%s scale=%.3f client=%dx%d panels=%d",
+			visible ? 1 : 0, framed ? 1 : 0, LayoutName(h.state.layout), Ui::WorkspaceId(h.state.workspace), h.scale, clientW,
+			clientH, in.panels);
+		h.lastVisible = visible;
+		h.lastFramed = framed;
+	}
+	if (MvmDebugLog_Active()) {
+		static int s_lastCapture = -1;
+		const Ui::InputState in = Ui::InputStatus();
+		const int capture = (in.visible ? 1 : 0) | (in.wantText ? 2 : 0) | (in.popupOpen ? 4 : 0) | (in.pressOnUi ? 8 : 0)
+			| (in.pressOnGame ? 16 : 0);
+		if (capture != s_lastCapture) {
+			s_lastCapture = capture;
+			MvmDebugLog_Linef("nativeui.input", "capture visible=%d text=%d popup=%d pressUi=%d pressGame=%d (consumed %llu, passed %llu)",
+				in.visible ? 1 : 0, in.wantText ? 1 : 0, in.popupOpen ? 1 : 0, in.pressOnUi ? 1 : 0, in.pressOnGame ? 1 : 0,
+				in.consumed, in.passed);
+		}
+	}
+
+	RunActions();
+	PersistState();
+	SyncFlags(); // the shell's own Exit button and workspace switch change state.open / workspace
+	++h.mainFrames;
+}
+
+void NativeUi_Open(NativeUiWorkspace workspace) { ApplyOpen(true, workspace, "open"); }
+
+void NativeUi_Close() { ApplyOpen(false, NativeUiWorkspace::Keep, "close"); }
+
+void NativeUi_Toggle(NativeUiWorkspace workspace) {
+	Host& h = H();
+	EnsureStateLoaded();
+	const bool onIt = h.state.open && (workspace == NativeUiWorkspace::Keep || (int)h.state.workspace == (int)workspace);
+	ApplyOpen(!onIt, workspace, "toggle");
+}
+
+bool NativeUi_IsOpen() {
+	EnsureStateLoaded();
+	return H().state.open;
+}
+
+NativeUiWorkspace NativeUi_CurrentWorkspace() {
+	EnsureStateLoaded();
+	return (NativeUiWorkspace)(int)H().state.workspace;
+}
+
+void NativeUi_OpenSection(NativeUiWorkspace workspace, const char* sectionId) {
+	Host& h = H();
+	EnsureStateLoaded();
+	const int ws = (int)workspace;
+	if (ws >= 0 && ws < Ui::kWorkspaceCount && sectionId && *sectionId) h.state.section[ws] = sectionId;
+	ApplyOpen(true, workspace, "open section");
+}
+
+bool NativeUi_ShowsSection(const char* sectionId) {
+	if (!sectionId || !NativeUi_Up()) return false;
+	const Host& h = H();
+	// A private match always shows Config (see NativeUi_MainThreadFrame).
+	const int ws = g_inLive.load(std::memory_order_relaxed) ? (int)Ui::Workspace::Config : (int)h.state.workspace;
+	return ws >= 0 && ws < Ui::kWorkspaceCount && h.state.section[ws] == sectionId;
+}
+
+bool NativeUi_CustomizeUp() {
+	return NativeUi_ShowsSection("camera.customize") || NativeUi_ShowsSection("config.customize");
+}
+
+std::string NativeUi_StateText() {
+	Host& h = H();
+	EnsureStateLoaded();
+	if (!h.state.open) return "closed";
+	const Ui::ShellModel::Context ctx = CurrentContext();
+	if (ctx == Ui::ShellModel::Context::Live)
+		return std::string("open (private match, config, mouse ") + (LiveCursorEffective() ? "ui" : "game") + ")";
+	std::string s = std::string("open (") + Ui::WorkspaceId(h.state.workspace) + ", " + LayoutName(h.state.layout);
+	if (ctx == Ui::ShellModel::Context::None) s += ", no demo or private match: not drawn";
+	return s + ")";
+}
+
+bool NativeUi_HandleConfigVerb(const char* arg) {
+	if (!arg) return false;
+	const Ui::ShellModel::Context ctx = CurrentContext();
+	if (ctx == Ui::ShellModel::Context::None) return false;
+	// In a private match the UI is Config whatever workspace a demo left picked.
+	const bool live = ctx == Ui::ShellModel::Context::Live;
+	const bool onConfig = NativeUi_IsOpen() && (live || NativeUi_CurrentWorkspace() == NativeUiWorkspace::Config);
+	if (0 == _stricmp(arg, "on") || 0 == _stricmp(arg, "open") || 0 == _stricmp(arg, "1")) {
+		if (!onConfig) NativeUi_Open(live ? NativeUiWorkspace::Keep : NativeUiWorkspace::Config);
+	} else if (0 == _stricmp(arg, "off") || 0 == _stricmp(arg, "close") || 0 == _stricmp(arg, "0")) {
+		if (onConfig) NativeUi_Close();
+	} else if (0 == _stricmp(arg, "toggle")) {
+		if (onConfig) NativeUi_Close();
+		else NativeUi_Open(live ? NativeUiWorkspace::Keep : NativeUiWorkspace::Config);
+	} else return false;
+	advancedfx::Message("mirv_filmmaker: native UI %s (%s).\n", NativeUi_IsOpen() ? "open" : "closed",
+		Ui::WorkspaceId(H().state.workspace));
+	return true;
+}
+
+bool NativeUi_HandleEditorVerb(const char* arg) {
+	if (!arg) return false;
+	if (0 == _stricmp(arg, "render")) {
+		// The shell sends `render open` itself once the Render workspace shows.
+		NativeUi_Open(NativeUiWorkspace::Render);
+		advancedfx::Message("mirv_filmmaker: native UI open (render).\n");
+		return true;
+	}
+	return false;
+}
+
+void NativeUi_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+	const char* verb = argc >= 3 ? args->ArgV(2) : "status";
+	const char* a3 = argc >= 4 ? args->ArgV(3) : "";
+	bool ok = true;
+	if (0 == _stricmp(verb, "open") && strchr(a3, '.')) {
+		// A section by key ("config.look"), as the mockup's capture opens one.
+		const Ui::Section* sec = Ui::FindSection(a3);
+		if (!sec) { advancedfx::Warning("%s ui open: unknown section \"%s\".\n", cmd, a3); return; }
+		NativeUi_OpenSection((NativeUiWorkspace)(int)sec->Space(), sec->Key());
+	} else if (0 == _stricmp(verb, "open")) {
+		const NativeUiWorkspace ws = ParseWorkspace(a3, ok);
+		if (!ok) { advancedfx::Warning("%s ui open: unknown workspace \"%s\" (camera|config|render).\n", cmd, a3); return; }
+		NativeUi_Open(ws);
+	} else if ((0 == _stricmp(verb, "flag") || 0 == _stricmp(verb, "value")) && argc >= 5) {
+		// A panel flag or value by id (PanelCtx::Flag / Value): opens a group, picks a card
+		// ("config.look.card" 5), the way the mockup's capture --flag / --value do.
+		Host& h = H();
+		EnsureStateLoaded();
+		if (0 == _stricmp(verb, "flag")) h.state.flags[a3] = atoi(args->ArgV(4)) != 0;
+		else h.state.values[a3] = (float)atof(args->ArgV(4));
+		h.state.Touch();
+		advancedfx::Message("native UI: %s %s = %s\n", verb, a3, args->ArgV(4));
+		return;
+	} else if (0 == _stricmp(verb, "mouse")) {
+		// A private match: who has the mouse, the UI or the player (G does the same; the test bar's
+		// Mouse chip sends `ui mouse game`). The Scene Editor's own cursor while it is on.
+		if (!NativeUi_LiveUp()) { advancedfx::Warning("%s ui mouse: only in a private match with the UI open.\n", cmd); return; }
+		const bool cur = LiveCursorEffective();
+		bool next = !cur;
+		if (0 == _stricmp(a3, "ui")) next = true;
+		else if (0 == _stricmp(a3, "game")) next = false;
+		else if (*a3 && 0 != _stricmp(a3, "toggle")) { advancedfx::Warning("%s ui mouse ui|game|toggle\n", cmd); return; }
+		if (SceneEditor::Enabled()) {
+			SceneEditor::SetCursor(next);
+			if (next) MouseCapture_ReleaseForUi("native ui live: mouse ui (scene editor)");
+			else MouseCapture_TakeForCamera("native ui live: mouse game (scene editor)");
+		} else {
+			NativeUi_SetLiveCursor(next);
+		}
+		advancedfx::Message("native UI: private match, mouse %s\n", next ? "ui" : "game");
+		return;
+	} else if (0 == _stricmp(verb, "close")) {
+		NativeUi_Close();
+	} else if (0 == _stricmp(verb, "toggle")) {
+		const NativeUiWorkspace ws = ParseWorkspace(a3, ok);
+		if (!ok) { advancedfx::Warning("%s ui toggle: unknown workspace \"%s\" (camera|config|render).\n", cmd, a3); return; }
+		NativeUi_Toggle(ws);
+	} else if (0 != _stricmp(verb, "status")) {
+		advancedfx::Warning("usage: %s ui open [camera|config|render|<section key>] | close | toggle [camera|config|render] | status\n"
+			"       %s ui flag <id> 0|1 | value <id> <number>   (panel state: open a group, pick a card)\n"
+			"       %s ui mouse ui|game|toggle   (private match: the mouse on the UI or on the player)\n", cmd, cmd, cmd);
+		return;
+	}
+	Host& h = H();
+	EnsureStateLoaded();
+	const Ui::RendererStats r = Ui::RendererRef().Stats();
+	const Ui::InputState in = Ui::InputStatus();
+	const int ws = (int)h.state.workspace;
+	advancedfx::Message("native UI: %s%s, layout %s, workspace %s, section \"%s\"\n", h.state.open ? "open" : "closed",
+		g_visible.load() ? (g_inLive.load() ? (LiveCursorEffective() ? " (visible, private match, mouse ui)" : " (visible, private match, mouse game)") : " (visible)")
+			: (h.state.open && CurrentContext() == Ui::ShellModel::Context::None ? " (no demo or private match: not drawn)" : ""),
+		LayoutName(h.state.layout),
+		Ui::WorkspaceId(h.state.workspace), (ws >= 0 && ws < Ui::kWorkspaceCount) ? h.state.section[ws].c_str() : "");
+	advancedfx::Message("  scale %.3f (ui size %.2f), language %s, fonts %s (%d atlas builds)\n", h.scale, h.state.uiSize,
+		h.language.c_str(), h.fontFolder.empty() ? "default" : h.fontFolder.c_str(), h.atlasBuilds);
+	advancedfx::Message("  main frames %llu, last frame %u vertices in %u commands\n", (unsigned long long)h.mainFrames,
+		h.lastVertices, h.lastCmds);
+	advancedfx::Message("  render pump: %llu drawn of %llu calls, last %u vertices, back buffer %ux%u fmt %d, shaders %s, backdrop %ux%u\n",
+		(unsigned long long)r.frames, (unsigned long long)r.calls, r.lastVertices, r.backBufferW, r.backBufferH, r.backBufferFormat,
+		r.shadersFailed ? "FAILED" : (r.shadersReady ? "ready" : "pending"), r.backdropW, r.backdropH);
+	advancedfx::Message("  input: %d panels, text %d, popup %d, held ui %d game %d, consumed %llu passed %llu\n", in.panels,
+		in.wantText ? 1 : 0, in.popupOpen ? 1 : 0, in.pressOnUi ? 1 : 0, in.pressOnGame ? 1 : 0, in.consumed, in.passed);
+	// The HUD model as last filled (Host/ModelHud.cpp, Host/ModelShell.cpp): the MOVIE DIRECTOR card's
+	// readout and the camera, for scripts (Automation/verify/verify-moviecam.ps1).
+	{
+		const Ui::HudModel::Movie& mv = h.model.hud.movie;
+		const Ui::ShellModel& sh = h.model.shell;
+		const char* mode = mv.mode == Ui::HudModel::Movie::Mode::FreeCam ? "free"
+			: mv.mode == Ui::HudModel::Movie::Mode::Chase ? "chase" : "first";
+		advancedfx::Message("  hud movie: shown %d mode %s ownFreeCam %d playing %d paused %d tick %d speed %.3f\n",
+			mv.shown ? 1 : 0, mode, mv.ownFreeCam ? 1 : 0, mv.playing ? 1 : 0, mv.paused ? 1 : 0,
+			mv.haveTick ? mv.tick : -1, mv.speed);
+		advancedfx::Message("  camera: pos %.2f %.2f %.2f ang %.2f %.2f %.2f fov %.2f\n",
+			sh.camX, sh.camY, sh.camZ, sh.camPitch, sh.camYaw, sh.camRoll, sh.camFov);
+	}
+}
+
+void NativeUi_PumpCounts(uint64_t& mainFrames, uint64_t& renderFrames, uint64_t& renderCalls) {
+	const Ui::RendererStats r = Ui::RendererRef().Stats();
+	mainFrames = H().mainFrames;
+	renderFrames = r.frames;
+	renderCalls = r.calls;
+}
+
+// ------------------------------------------------------------------------------------- any thread
+
+bool NativeUi_Visible() { return g_visible.load(std::memory_order_relaxed); }
+
+bool NativeUi_Up() {
+	return g_open.load(std::memory_order_relaxed)
+		&& (g_inDemo.load(std::memory_order_relaxed) || g_inLive.load(std::memory_order_relaxed));
+}
+
+// A private match shows Config only: the Camera and Render workspaces are a demo's.
+bool NativeUi_EditorUp() {
+	const int ws = g_workspace.load(std::memory_order_relaxed);
+	return NativeUi_Up() && !g_inLive.load(std::memory_order_relaxed)
+		&& (ws == (int)NativeUiWorkspace::Camera || ws == (int)NativeUiWorkspace::Render);
+}
+
+bool NativeUi_ConfigUp() {
+	return NativeUi_Up()
+		&& (g_inLive.load(std::memory_order_relaxed) || g_workspace.load(std::memory_order_relaxed) == (int)NativeUiWorkspace::Config);
+}
+
+bool NativeUi_LiveUp() { return NativeUi_Up() && g_inLive.load(std::memory_order_relaxed); }
+
+bool NativeUi_LiveWantsMouse() { return NativeUi_LiveUp() && LiveCursorEffective(); }
+
+void NativeUi_ToggleLiveCursor() {
+	if (!NativeUi_LiveUp()) return;
+	// The Scene Editor's own flag while it is on (its G path in MovieMode handles that case first).
+	const bool next = !g_liveCursor.load(std::memory_order_relaxed);
+	g_liveCursor.store(next, std::memory_order_relaxed);
+	if (next) MouseCapture_ReleaseForUi("native ui live: G -> mouse ui");
+	MvmDebugLog_LinefAlways("nativeui", "private match: mouse %s (G)", next ? "ui" : "game");
+}
+
+void NativeUi_OpenWhenLive() { g_openWhenLive.store(true); }
+
+void NativeUi_SetLiveCursor(bool ui) {
+	if (g_liveCursor.load(std::memory_order_relaxed) == ui) return;
+	g_liveCursor.store(ui, std::memory_order_relaxed);
+	if (ui) MouseCapture_ReleaseForUi("native ui live: mouse ui");
+	MvmDebugLog_LinefAlways("nativeui", "private match: mouse %s", ui ? "ui" : "game");
+}
+
+bool NativeUi_WantsKeyboard() { return Ui::InputStatus().wantText; }
+
+// ----------------------------------------------------------------------------------- render thread
+
+void NativeUi_RenderFrame(ID3D11Device* device, IDXGISwapChain* swapChain) { Ui::RendererRef().Render(device, swapChain); }
+
+void NativeUi_EndDevice() { Ui::RendererRef().EndDevice(); }
+
+} // namespace Filmmaker

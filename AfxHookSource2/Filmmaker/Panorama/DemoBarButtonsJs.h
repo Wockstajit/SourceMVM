@@ -269,6 +269,32 @@ R"DBBJS(
       zoneLabels.push(zlab);
     }
 
+    // The way back into the editor: once it is closed, CS2's own bar is all that shows. `ui open`
+    // reopens the workspace and section it was left on.
+    var openBtn = $.CreatePanel('Panel', row, 'MirvOpenEditor', {});
+    openBtn.hittest = true;
+    openBtn.style.height = (H - 6) + 'px';
+    openBtn.style.marginLeft = '8px';
+    openBtn.style.verticalAlign = 'center';
+    openBtn.style.paddingLeft = '12px';
+    openBtn.style.paddingRight = '12px';
+    openBtn.style.borderRadius = '4px';
+    var OPEN_IDLE = ['#0b0f14d9', '1px solid #ffffff2e'], OPEN_HOT = ['#1c222ae6', '1px solid #f5b041a6'];
+    function paintOpen(c) { openBtn.style.backgroundColor = c[0]; openBtn.style.border = c[1]; }
+    paintOpen(OPEN_IDLE);
+    var openLbl = mvmLabel(openBtn, '', {});
+    openLbl.hittest = false;
+    openLbl.text = T('Open editor');
+    openLbl.style.verticalAlign = 'center';
+    openLbl.style.fontSize = '13px';
+    openLbl.style.fontWeight = 'bold';
+    openLbl.style.color = '#eef2f6ff';
+    openBtn.SetPanelEvent('onmouseover', function () { paintOpen(OPEN_HOT); });
+    openBtn.SetPanelEvent('onmouseout', function () { paintOpen(OPEN_IDLE); });
+    openBtn.SetPanelEvent('onactivate', function () {
+      try { GameInterfaceAPI.ConsoleCommand('mirv_filmmaker ui open'); } catch (e) {}
+    });
+
     // ---- state ----
     var curV = 0.5, hot = false, dragging = false;
     var pressX = 0, pressMoved = false;   // click-vs-drag discrimination for the zones

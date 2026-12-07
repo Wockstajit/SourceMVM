@@ -2,15 +2,14 @@
 // editor ...". Bind it to a key, e.g. bind "F9" "mirv_filmmaker editor toggle".
 //
 // Split out of FilmmakerCommand.cpp per the Cosmetics_RunCommand file-per-feature pattern
-// (the RunCommand entry point is declared in the owning system's header -- here,
-// Panorama/CameraEditorHud.h).
+// (the RunCommand entry point is declared in Filmmaker.h).
+//
+// The hud / debug / scale verbs write Movie/GameHudView.h.
 
 #include "Filmmaker.h"
-#include "Movie/TimelineDock.h"
-#include "FilmmakerCommandUtil.h"
-#include "Panorama/CameraEditorHud.h"
-#include "Panorama/CameraTimelineHud.h"
+#include "Movie/GameHudView.h"
 #include "Render/RenderCommand.h"
+#include "Ui/Host/NativeUiHost.h" // the editor is CS2's native UI: customize, state
 
 #include "../../Shared/AfxConsole.h"
 
@@ -21,22 +20,10 @@ namespace Filmmaker {
 
 void CameraEditor_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 	const char* arg = (argc >= 3) ? args->ArgV(2) : "toggle";
-	if (0 == _stricmp(arg, "state")) {
-		advancedfx::Message("[cameraeditor][state] %s\n",
-			Filmmaker::CameraEditorHudRef().DebugStateJson().c_str());
-	} else if (0 == _stricmp(arg, "state64")) {
-		PrintEncodedState("[cameraeditor][state64]",
-			Filmmaker::CameraEditorHudRef().DebugStateJson());
-	} else if (0 == _stricmp(arg, "eval")) {
-		if (argc < 4) { advancedfx::Warning("usage: %s editor eval <panorama js>\n", cmd); return; }
-		std::string js;
-		for (int i = 3; i < argc; ++i) { if (i > 3) js += ' '; js += args->ArgV(i); }
-		Filmmaker::CameraEditorHudRef().RequestEval(js);
-	} else if (0 == _stricmp(arg, "customize")) {
-		Filmmaker::CameraEditorHudRef().RequestOpenCustomize();
-		Filmmaker::CameraEditor_Set(true);
-	} else if (0 == _stricmp(arg, "flashinspector")) {
-		Filmmaker::CameraEditor_FlashInspector();
+	if (0 == _stricmp(arg, "customize")) {
+		// The native UI's Camera > Customize player section.
+		Filmmaker::NativeUi_OpenSection(Filmmaker::NativeUiWorkspace::Camera, "camera.customize");
+		advancedfx::Message("mirv_filmmaker: native UI %s, section camera.customize.\n", Filmmaker::NativeUi_StateText().c_str());
 	} else if (0 == _stricmp(arg, "render")) {
 		Filmmaker::Render_SetModalOpen(true);
 		Filmmaker::CameraEditor_Set(true);
@@ -51,31 +38,32 @@ void CameraEditor_RunCommand(int argc, advancedfx::ICommandArgs* args, const cha
 	} else if (0 == _stricmp(arg, "hud")) {
 		// Game-HUD visibility behind the editor: hide all / in-game (radar + HP/ammo, no
 		// spectator observer panel) / show all (full spectator HUD).
-		using HV = Filmmaker::CameraEditorHud::HudView;
+		using HV = Filmmaker::GameHudView;
 		const char* a2 = (argc >= 4) ? args->ArgV(3) : "cycle";
 		if (0 == _stricmp(a2, "hidden") || 0 == _stricmp(a2, "hideall") || 0 == _stricmp(a2, "hide") || 0 == _stricmp(a2, "none"))
-			Filmmaker::CameraEditorHudRef().SetHudView(HV::HideAll);
+			Filmmaker::GameHudView_Set(HV::HideAll);
 		else if (0 == _stricmp(a2, "game") || 0 == _stricmp(a2, "ingame") || 0 == _stricmp(a2, "in-game"))
-			Filmmaker::CameraEditorHudRef().SetHudView(HV::InGame);
+			Filmmaker::GameHudView_Set(HV::InGame);
 		else if (0 == _stricmp(a2, "full") || 0 == _stricmp(a2, "showall") || 0 == _stricmp(a2, "show") || 0 == _stricmp(a2, "all"))
-			Filmmaker::CameraEditorHudRef().SetHudView(HV::ShowAll);
-		else Filmmaker::CameraEditorHudRef().CycleHudView();
+			Filmmaker::GameHudView_Set(HV::ShowAll);
+		else Filmmaker::GameHudView_Cycle();
 		advancedfx::Message("mirv_filmmaker: editor game-HUD = %s.\n", Filmmaker::CameraEditor_HudViewName());
 	} else if (0 == _stricmp(arg, "debug")) {
 		// Viewport/HUD debug overlay: on-screen window/render-target/viewport readout so the
 		// custom editor viewport can be compared 1:1 against the normal game viewport.
 		const char* a2 = (argc >= 4) ? args->ArgV(3) : "toggle";
-		if (0 == _stricmp(a2, "on") || 0 == _stricmp(a2, "1")) Filmmaker::CameraEditorHudRef().SetDebugOverlay(true);
-		else if (0 == _stricmp(a2, "off") || 0 == _stricmp(a2, "0")) Filmmaker::CameraEditorHudRef().SetDebugOverlay(false);
-		else Filmmaker::CameraEditorHudRef().ToggleDebugOverlay();
+		if (0 == _stricmp(a2, "on") || 0 == _stricmp(a2, "1")) Filmmaker::GameHudView_SetDebugOverlay(true);
+		else if (0 == _stricmp(a2, "off") || 0 == _stricmp(a2, "0")) Filmmaker::GameHudView_SetDebugOverlay(false);
+		else Filmmaker::GameHudView_ToggleDebugOverlay();
 		advancedfx::Message("mirv_filmmaker: editor debug overlay %s.\n",
-			Filmmaker::CameraEditorHudRef().DebugOverlay() ? "ON" : "off");
+			Filmmaker::GameHudView_DebugOverlay() ? "ON" : "off");
 	} else {
 		if (0 == _stricmp(arg, "on") || 0 == _stricmp(arg, "open") || 0 == _stricmp(arg, "1")) Filmmaker::CameraEditor_Set(true);
 		else if (0 == _stricmp(arg, "off") || 0 == _stricmp(arg, "close") || 0 == _stricmp(arg, "0")) Filmmaker::CameraEditor_Set(false);
 		else Filmmaker::CameraEditor_Toggle();
-		advancedfx::Message("mirv_filmmaker: camera editor mode %s (must be in a demo).\n",
-			Filmmaker::CameraEditor_Active() ? "ON" : "off");
+		// The editor is CS2's native UI now (Ui/Host/NativeUiHost.h).
+		advancedfx::Message("mirv_filmmaker: native UI %s; camera editor %s (must be in a demo).\n",
+			Filmmaker::NativeUi_StateText().c_str(), Filmmaker::CameraEditor_Active() ? "ON" : "off");
 	}
 }
 

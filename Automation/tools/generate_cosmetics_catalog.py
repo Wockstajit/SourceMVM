@@ -5,8 +5,8 @@ Reads scripts/items/items_game.txt + resource/csgo_english.txt straight out of t
 CS2 pak01_dir.vpk and emits:
 
   * AfxHookSource2/Filmmaker/Data/cosmetics.json          (full catalog, for reference/tooling)
-  * AfxHookSource2/Filmmaker/Panorama/CameraEditorCosmeticsCatalog.inc
-        (the COSMETICS = {...} JS object the cam-editor modal #includes)
+  * AfxHookSource2/Filmmaker/Cosmetics/CosmeticsCatalog.inc
+        (the COSMETICS = {...} JS object; compiled once by Cosmetics/CosmeticsCatalogText.cpp)
 
 Every released weapon|skin combination is enumerated from the loot lists (the same source
 CS2 itself uses), so the catalog contains *every* skin in the game -- not a hand-picked stub.
@@ -378,7 +378,7 @@ def build():
     _installs = cs2_install_dirs()
     ap.add_argument("--cs2-root", default=str(_installs[0]) if _installs else "")
     ap.add_argument("--json-out", default=r"AfxHookSource2\Filmmaker\Data\cosmetics.json")
-    ap.add_argument("--js-out", default=r"AfxHookSource2\Filmmaker\Panorama\CameraEditorCosmeticsCatalog.inc")
+    ap.add_argument("--js-out", default=r"AfxHookSource2\Filmmaker\Cosmetics\CosmeticsCatalog.inc")
     args = ap.parse_args()
 
     root = Path(args.cs2_root)

@@ -481,8 +481,8 @@ void CameraPath::EndAutoPath(const char* why) {
 // on purpose, but to someone who just made a path it reads as a path that does not play. Say how to
 // watch it, once per demo.
 void CameraPath::HintWhenPathIsNotPlaying() {
-	// AUTO only follows with the editor or the dock up, in Live timing (RunAutoPath).
-	const bool autoFollows = CameraPath_AutoPath() && (GraphEditorExperiment_Enabled() || CameraEditor_Active()) && m_timing == Timing::Live;
+	// AUTO only follows with the editor up, in Live timing (RunAutoPath).
+	const bool autoFollows = CameraPath_AutoPath() && CameraEditor_Active() && m_timing == Timing::Live;
 	if (m_pathHintShown || autoFollows || !CanPlayPath() || GetMode() != Mode::Editing
 		|| m_play.Scrubbing() || PlaybackPending() || !DemoIsPlaying() || DemoIsPaused()
 		|| Render_IsJobActive() || FollowCameraRef().OwnsView())
@@ -491,9 +491,10 @@ void CameraPath::HintWhenPathIsNotPlaying() {
 	if (!g_MirvTime.GetCurrentDemoTick(tick) || tick < PlayFirstTick() || tick > PlayLastTick())
 		return;
 	m_pathHintShown = true;
-	Notify(CameraPath_AutoPath()
-		? "The demo is playing, not your camera path. Press J to play the path from its first key, or open the Camera Editor so it follows by itself."
-		: "The demo is playing, not your camera path. Press J to play the path from its first key, or turn on AUTO in the TIMELINE dock.");
+	if (CameraPath_AutoPath())
+		Notify("The demo is playing, not your camera path. Press J to play the path from its first key, or open the Camera Editor so it follows by itself.");
+	else
+		Notify("The demo is playing, not your camera path. Press J to play the path from its first key, or turn on AUTO in the TIMELINE dock.");
 	m_noticeExpireSec = NowSec() + 7.0; // two sentences to read while the shot plays
 	if (MvmDebugLog_Active()) MvmDebugLog_LinefAlways("campath.hint", "demo playing through the path at tick %d, not following it (AUTO %d)", tick, CameraPath_AutoPath() ? 1 : 0);
 }
@@ -515,13 +516,13 @@ void CameraPath::RunAutoPath() {
 			return;
 		}
 	}
-	const bool want = CameraPath_AutoPath() && (GraphEditorExperiment_Enabled() || CameraEditor_Active()) && m_timing == Timing::Live
+	const bool want = CameraPath_AutoPath() && CameraEditor_Active() && m_timing == Timing::Live
 		&& CanPlayPath() && DemoIsPlaying() && !DemoIsPaused() && !Render_IsJobActive()
 		&& !FollowCameraRef().OwnsView();
 	if (m_autoPlaying) {
 		// J, Esc, a pause or a seek ended it: that playback is not AUTO's any more.
 		if (GetMode() != Mode::PreviewPlaying) { m_autoPlaying = false; return; }
-		if (!want) EndAutoPath(!CameraPath_AutoPath() ? "AUTO off" : !(GraphEditorExperiment_Enabled() || CameraEditor_Active()) ? "the editor and the TIMELINE dock closed"
+		if (!want) EndAutoPath(!CameraPath_AutoPath() ? "AUTO off" : !CameraEditor_Active() ? "the editor closed"
 			: m_timing != Timing::Live ? "Freeze timing" : !CanPlayPath() ? "under two camera keys"
 			: !DemoIsPlaying() ? "the demo stopped" : DemoIsPaused() ? "the demo paused"
 			: Render_IsJobActive() ? "a render started" : "the Follow Camera owns the view");
@@ -746,7 +747,7 @@ void CameraPath::SetSelectedSpeedMul(float mul) {
 	int sel = m_data.Selected();
 	if (!m_data.ValidIndex(sel)) return;
 	if (m_data.SelectedIsLast()) {
-		Notify("Last marker has no outgoing segment.");
+		Notify("The last camera key has no speed of its own.");
 		advancedfx::Message("[campath] marker #%d is the last marker: no outgoing segment.\n", sel);
 		return;
 	}
@@ -927,7 +928,7 @@ void CameraPath::StartPreviewPlay() {
 	if (m_timing == Timing::Live) { DemoCmd("demo_resume"); m_liveResumeGuard = 120; }
 	// Freeze flies the path over a still world, so nothing lines up with the demo's ticks. Say so:
 	// to the person looking for the kill it reads as a path that plays at the wrong time.
-	else Notify("FREEZE timing: the camera flies while the demo stays still. Switch to LIVE to play it with the action.");
+	else Notify("Freeze timing: the camera flies while the demo stays still. Switch to Live to play it with the action.");
 
 	advancedfx::Message(
 		"[campath] PLAY: %d markers, speedMode=%s, interp=%s, timing=%s, duration=%.2fs.\n",
@@ -1112,7 +1113,7 @@ void CameraPath::TogglePreviewHud() {
 
 void CameraPath::ScrubToTick(double tick, bool seek) {
 	if (m_data.Count() < 2) {
-		Notify("Need at least 2 markers to scrub the path.");
+		Notify("Need at least 2 camera keys to scrub the path.");
 		return;
 	}
 	tick = (double)ClampToPathTick((int)(tick + 0.5));
@@ -1321,7 +1322,7 @@ void CameraPath::SetEaseIndex(int index, Ease e) {
 void CameraPath::SetSpeedMulIndex(int index, float mul) {
 	if (!m_data.ValidIndex(index)) return;
 	if (index == m_data.Count() - 1) {
-		Notify("Last marker has no outgoing segment.");
+		Notify("The last camera key has no speed of its own.");
 		return;
 	}
 	if (mul < 0.2f) mul = 0.2f; else if (mul > 1.0f) mul = 1.0f;

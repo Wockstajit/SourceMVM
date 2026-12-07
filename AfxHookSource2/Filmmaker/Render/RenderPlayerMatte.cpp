@@ -3,8 +3,8 @@
 #include <windows.h>
 #include "RenderPlayerMatte.h"
 
-#include "../Filmmaker.h"
 #include "../Movie/CameraBridge.h"
+#include "../Movie/NativeDemoBar.h" // the roster and the spectated player, from CS2's own demo bar
 #include "../Movie/ModelPoseAccess.h"
 #include "../Movie/RagdollBodies.h"
 #include "../Cosmetics/CustomizeTargetMath.h"
@@ -167,7 +167,7 @@ void RefreshRoster() {
 	g_roster.clear();
 	g_spectatedController = -1;
 	namespace TM = CustomizeTargetMath;
-	const std::vector<TM::DemoPlayer> rows = TM::ParseDemoPlayers(CameraTimeline_NativeDemoPlayers());
+	const std::vector<TM::DemoPlayer> rows = TM::ParseDemoPlayers(NativeDemoBar_Players());
 	if (!rows.empty()) {
 		for (const TM::DemoPlayer& row : rows) {
 			CEntityInstance* ctrl = SafeEnt(row.controller);
@@ -182,7 +182,7 @@ void RefreshRoster() {
 			p.name = (nm && *nm) ? nm : ("Player " + std::to_string(p.controller));
 			g_roster.push_back(p);
 		}
-		const int specPawn = CameraTimeline_NativeSpectatedPawn();
+		const int specPawn = NativeDemoBar_SpectatedPawn();
 		if (specPawn >= 0) {
 			for (const RosterPlayer& p : g_roster) {
 				if (p.alive && p.pawn == specPawn) { g_spectatedController = p.controller; break; }

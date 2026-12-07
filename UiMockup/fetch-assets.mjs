@@ -40,7 +40,7 @@ execFileSync(CLI, ['-i', PAK, '-o', OUT, '-d', '-f', FILTERS, '--threads', '4'],
 // thumbnail (applySwatch in CameraEditorCustomizeJs.h). The catalog names exactly which ones, so
 // only those are extracted: the whole econ tree is several GB of variants nothing references.
 // Paths are batched to keep each command line well under the Windows limit.
-const CATALOG = path.resolve(HERE, '..', 'AfxHookSource2', 'Filmmaker', 'Panorama', 'CameraEditorCosmeticsCatalog.inc');
+const CATALOG = path.resolve(HERE, '..', 'AfxHookSource2', 'Filmmaker', 'Cosmetics', 'CosmeticsCatalog.inc');
 const econ = [...new Set([...fs.readFileSync(CATALOG, 'utf8').matchAll(/"img":"([^"]+)"/g)].map((m) => m[1]))]
   .map((img) => `panorama/images/${img}_png.vtex_c`)
   .filter((vpkPath) => !fs.existsSync(path.join(OUT, vpkPath.replace(/\.vtex_c$/, '.png'))));

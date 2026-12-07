@@ -12,7 +12,7 @@ This is a **separate additive layer over the camera path**. It is not part of th
 | The 86-style table | `AfxHookSource2/Filmmaker/Movie/RageShakeStyles.cpp` |
 | Per-keyframe store, project.mvm section, blending, apply | `AfxHookSource2/Filmmaker/Movie/CamPathShake.{h,cpp}` |
 | Console surface | `AfxHookSource2/Filmmaker/CamPathShakeCommand.cpp` |
-| Timeline right-click menu | `AfxHookSource2/Filmmaker/Panorama/CameraTimelineShakeMenuJs.h` |
+| Timeline right-click menu | the native UI's timeline (`Ui/Sections/`) |
 | Source material, provenance, `cameras.ymt` extraction recipe | Not in the repository |
 
 ## Not to be confused with `camshake`

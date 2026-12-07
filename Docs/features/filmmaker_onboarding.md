@@ -166,12 +166,13 @@ Each step in `OnboardingScriptJs.h` can name:
   it offers to load the practice demo; in a demo it offers to skip the menu-only part.
 - **target**, what to spotlight. A panel id, `Parent>Child` for an id inside another panel,
   `tour:<name>` for a control registered in `$.MvmTour`, or `cfg:<card>:<part>` for a Config card
-  part from `$.ConfigHud.cardPanel()`. Everything outside it is dimmed and a gold ring pulses
+  part. The editor is the native UI now, so no panel registers `tour:` or `cfg:` targets any more:
+  those steps show with no spotlight until a native tour replaces them. Everything outside it is dimmed and a gold ring pulses
   around it. Nothing in the overlay takes clicks, so the real control works through the hole. The
   bubble moves next to the target unless the user has dragged it.
 - **enter()**, run once when the step starts: seek the demo (`demo_resume` first, because a forward
   `demo_gototick` is ignored while paused), open a Config card, select the practice demo.
-- **needs**, what the step is taught in: `editor`, `config`, `render`, `renderTab`, `dock`, `insp`,
+- **needs**, what the step is taught in: `editor`, `config`, `render`, `renderTab`, `insp`,
   `tlView` (the TIMELINE dock's KEYFRAMES or GRAPH), `freecam`, `pov` (first person through the practice demo's player, for the weapon
   lessons: `onboarding pov` sets it the way the demo bar does, dropping our free cam), `camKeys`,
   `sel` (a key selected on the path), `graphSel` (camera keys selected on the timeline; all of
@@ -180,23 +181,16 @@ Each step in `OnboardingScriptJs.h` can name:
   `menu` (`watch` or
   `downloaded`). A step about one camera key (`showKey`) selects it again once its needs are in
   place, which jumps the demo and the view to that key whatever camera was up.
-  A timeline step (`fitGraph`) frames the keys with the dock's own FIT once the demo is paused:
-  while the demo plays, the dock pages its window to the playhead, and right after a load that
-  left the keys off screen. Timeline steps also let clicks into the whole dock
-  (`clickArea: 'tour:tl.dock'`), so FIT, the toolbar and the right-click menus work.
   Entering the step puts the game there, whatever the user had open (retried every 600 ms for up to
   8 s, because the editor takes a frame to exist). Once they are in place the step stops enforcing
   them, because changing them is often the step's job (clicking RENDER). A step whose needs do not
-  include Render closes the Render workspace. CAM EDITOR, CONFIG and the swap button are on CS2's
-  demo bar, so the steps that point at them need `dock: 'native'`: with the CAMERA or GRAPH dock up
-  the bar is not on screen.
+  include Render closes the Render workspace.
 - **Never trapped.** A step whose lit control is still missing 3 s after its needs settled lets
   every click through and logs `[onboarding] step <route> <n>: its control is not on screen`.
   Skip always does the step.
 - **done(app)**, checked every frame against the game state C++ sends (in the menu: whether a
   button was clicked, through an extra listener on its own `Activated` event, or whether the
-  Downloaded list is on screen): editor or Config open, dock
-  tab, inspector tab, camera-key count, path playing, scene-key revision, recoil and bob on.
+  Downloaded list is on screen): editor or Config open, inspector tab, camera-key count, path playing, scene-key revision, recoil and bob on.
   When it turns true, Clippy hops and the lesson moves on.
 - **markers**, points in the map. Each is drawn as a ring with its name and distance, pinned to the
   edge of the visible world when off screen, and turns gold with "Press K" within 56 units of the
@@ -204,16 +198,8 @@ Each step in `OnboardingScriptJs.h` can name:
   or CONFIG open the world is drawn shrunk into the workspace's preview box, so markers are
   projected into that box (`WorkspacePreviewRef().Active`), not onto the full screen.
 
-Most editor controls are created without an id, so the scripts that own the ones a lesson points
-at register them by name in `$.MvmTour`: the dock tabs (`dock.native`, `dock.timeline`), the
-inspector tabs (`editor.tab.path|follow|scene`), `editor.addkey`, `editor.fov`, `editor.render`,
-`scene.keyall`, `scene.opengraph` (Open Timeline), and the TIMELINE dock's `tl.dock`, `tl.play`,
-`tl.view.keys|graph`, `tl.ease.<smooth|linear|in|out|inout>`, `tl.rows`, `tl.graph` and one
-`tl.row.<id>` per row (`tl.row.cam`, `tl.row.cam.rot`, `tl.row.s:exposure`). The dock rebuilds its
-rows, so it replaces those entries rather than adding to them. Config cards answer `$.ConfigHud.cardPanel(key, part)` with `header`, `rail`,
-`test` (Weapon Recoil's Test Shot) or `pivot` (the hinge drawer). The demo bar buttons already have
-ids: `CamEditorBtn`, `ConfigBtn` and `ModeSwapBtn`. A docked demo bar is drawn scaled by
-`$.MirvBarFitK`, which the spotlight applies to anything inside `ControlRow`.
+The editor panels that registered `tour:` and `cfg:` targets and the demo bar's CAM EDITOR, CONFIG and
+swap buttons are gone, so lessons that pointed at them now explain the step without a spotlight.
 
 ## Look and feel
 
@@ -235,7 +221,7 @@ ids: `CamEditorBtn`, `ConfigBtn` and `ModeSwapBtn`. A docked demo bar is drawn s
   drawn with gradients on unrotated squares instead. Every gradient is a plain `from()` to `to()`:
   a first draft with about 28 `color-stop()`s crashed CS2 in `panorama.dll` the first frame it drew.
 - He hides during a render capture that hides UI, and stays up when the editor hides the game HUD
-  (`MvmOnboardingRoot` is in that list in `CameraTimelineJs.h`).
+  (`MvmOnboardingRoot` is in that list in `Movie/GameplayHudPatchJs.h`).
 
 ## Where it lives
 

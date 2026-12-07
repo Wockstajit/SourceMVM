@@ -100,6 +100,14 @@ void GetAnimGraphResetOffsets(uint32_t* instOff, uint32_t* varsOff);
 // resource system is unavailable. Default ON; toggle via "cosmetics precache 0|1". Returns true if the
 // blocking load fired. A "knife.swap step=precache" breadcrumb records whether it ran for each swap.
 bool PrecacheModelResource(const char* modelPath);
+
+// Warming: the models a Customize pick can swap to are loaded ahead of the pick, one blocking load per
+// main-thread frame while the Customize section is up, so an Apply finds them resident instead of
+// paying the load inside the swap (the skin-change stall). Each path is loaded once per process.
+void WarmSwapModels_AddKnives();                 // every knife type in the built-in table
+void WarmSwapModels_Add(const char* modelPath);  // one more model (an agent from the catalog)
+bool WarmSwapModels_Step();                      // loads the next queued model; false when none was left
+int WarmSwapModels_Pending();
 void SetPrecacheModels(bool enabled);
 bool PrecacheModels();
 

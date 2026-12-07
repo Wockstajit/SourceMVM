@@ -25,7 +25,7 @@
 #include "EnvironmentNativeFog.h"
 #include "EnvironmentRayProbe.h"
 #include "EnvironmentGizmoMath.h"
-#include "../Panorama/ConfigHud.h"
+#include "../Ui/Host/NativeUiHost.h" // NativeUi_ConfigUp
 #include "EnvironmentBakedLighting.h"
 #include "EnvironmentOcclusion.h"
 #include "../AltEnvironment/AltEnvironment.h" // WorldMoved: the map data no longer matches the world
@@ -1710,7 +1710,7 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                 const int id=Id(args->ArgV(4));
                 auto it=std::find_if(g_scene.objects.begin(),g_scene.objects.end(),[&](const Object &o){return o.id==id;});
                 if(it==g_scene.objects.end())throw std::runtime_error("Object no longer exists");
-                if(!ConfigHud_Enabled() || !g_cameraValid)throw std::runtime_error("Open Config and wait for a rendered camera");
+                if(!NativeUi_ConfigUp() || !g_cameraValid)throw std::runtime_error("Open Config and wait for a rendered camera");
                 if(!g_scene.map.empty() && g_scene.map!=CurrentMap())throw std::runtime_error("Object belongs to another map");
                 if(g_drag.active) g_scene=g_dragBefore;
                 g_drag={};g_selected=g_editing=id;++g_editRevision;
@@ -1919,6 +1919,23 @@ void RunCommand(advancedfx::ICommandArgs *args) {
             g_savedJson = bytes;
             Scan();
             g_message = "Saved " + name;
+            return;
+        }
+        if (op == "delete") {
+            // Removes a saved preset file. The scene on screen stays; when it was saved as that preset
+            // it reads as unsaved from here on.
+            required(4);
+            auto name = arg(3);
+            if (!ValidName(name)) throw std::runtime_error("No preset by that name");
+            std::error_code ec;
+            if (!std::filesystem::remove(Root() / "presets" / (name + ".json"), ec) || ec)
+                throw std::runtime_error("Could not delete preset " + name);
+            if (g_savedName == name) {
+                g_savedName.clear();
+                g_savedJson.clear();
+            }
+            Scan();
+            g_message = "Deleted " + name;
             return;
         }
         if (op == "select") {

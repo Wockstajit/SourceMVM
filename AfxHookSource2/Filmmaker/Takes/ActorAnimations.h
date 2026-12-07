@@ -49,10 +49,6 @@ std::string CompanionStatus();
 // Late-frame skeleton pose pass: runs on main thread AFTER AnimGraph2 (Filmmaker::RunMainThreadLateFrame).
 void RunLateFrame(bool panelOpen);
 
-// Script for the Config panel (picker catalog), queued by `takes anim catalog`.
-void QueueScript(const std::string &js);
-bool TakeScript(std::string &js);
-
 // How fast the local player really moves along the ground (inches per second), fed every frame by Takes.
 // A locomotion clip played on the player runs at that speed over the clip's own root speed, so the
 // feet do not slide. DesiredLocalMaxSpeed returns >0 for locomotion speed cap, 0 to lock stationary

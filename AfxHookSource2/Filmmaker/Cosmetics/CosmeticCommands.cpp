@@ -69,10 +69,13 @@ uint64_t ResolveWeaponSteamIdArg(const char* cmd, const char* token, int defInde
 // auto-play + re-pause so the engine actually renders the frames needed for the change to visually
 // take -- weapon paint (the first-person viewmodel mirror) and agent/glove/knife/body swaps all need
 // this; only bare composite-refresh-only paths should pass false.
-void AfterMutation(const char* cmd, bool scheduleTickNudge) {
+// steamId: the one player changed, so the nudge re-fires only that player's swaps; 0 = many players.
+void AfterMutation(const char* cmd, bool scheduleTickNudge, uint64_t steamId = 0) {
 	CosmeticsRef().Arm();
-	if (scheduleTickNudge)
+	if (scheduleTickNudge) {
+		CosmeticsRef().ScopeNextNudgeTo(steamId);
 		CosmeticsRef().RequestApplyNudge();
+	}
 	else
 		CosmeticsRef().RequestCompositeRefresh();
 	if (!CosmeticsRef().OffsetsAvailable())
@@ -193,6 +196,7 @@ void DoClearPlayer(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 	if (id == 0)
 		return;
 	CosmeticsRef().ClearPlayer(id);
+	CosmeticsRef().ScopeNextNudgeTo(id);
 	CosmeticsRef().RequestApplyNudge();
 	advancedfx::Message("%s cosmetics: cleared profile for steamId %llu.\n", cmd, (unsigned long long)id);
 }
@@ -207,6 +211,7 @@ void DoClearWeapon(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 	if (id == 0)
 		return;
 	CosmeticsRef().ClearWeapon(id, defIndex);
+	CosmeticsRef().ScopeNextNudgeTo(id);
 	CosmeticsRef().RequestApplyNudge();
 	advancedfx::Message("%s cosmetics: cleared weapon def=%d for steamId %llu.\n",
 		cmd, defIndex, (unsigned long long)id);
@@ -282,7 +287,7 @@ void DoPlayer(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 		// showed no change at all until a manual tick-skip advanced a few frames, after which it rendered
 		// correctly. The nudge (auto play ~10 ticks, then re-pause) is the existing, already-proven fix
 		// for this exact class of "needs real frames" problem (used by agent/glove/knife swaps below).
-		AfterMutation(cmd, true);
+		AfterMutation(cmd, true, id);
 		MvmCrashWatch_Arm(-1, "weapon-paint-apply");
 		CosmeticsRef().RebuildOnce(); // apply the override to live weapons NOW so the change shows immediately
 		Cosmetics_LogWeaponSnapshot(cmd, "after", id, defIndex);
@@ -310,7 +315,7 @@ void DoPlayer(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 		CosmeticsRef().SetKnife(id, defIndex, paintKit, wear, seed);
 		advancedfx::Message("%s cosmetics: knife steamId=%llu def=%d paint=%d wear=%.4f seed=%d.\n",
 			cmd, (unsigned long long)id, defIndex, paintKit, wear, seed);
-		AfterMutation(cmd, true);
+		AfterMutation(cmd, true, id);
 		CosmeticsRef().RebuildOnce(); // apply NOW so the knife change shows immediately
 		Cosmetics_LogWeaponSnapshot(cmd, "after", id, 0);
 	} else if (TokenIs(slot, "gloves")) {
@@ -334,7 +339,7 @@ void DoPlayer(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 		}
 		advancedfx::Message("%s cosmetics: gloves steamId=%llu def=%d paint=%d wear=%.4f seed=%d.\n",
 			cmd, (unsigned long long)id, defIndex, paintKit, wear, seed);
-		AfterMutation(cmd, true);
+		AfterMutation(cmd, true, id);
 	} else if (TokenIs(slot, "agent")) {
 		const char* model = args->ArgV(5);
 		if (0 != _stricmp(model, "default") && !IsValidAgentModelPath(model)) {
@@ -343,7 +348,7 @@ void DoPlayer(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 		}
 		CosmeticsRef().SetAgent(id, model, 0);
 		advancedfx::Message("%s cosmetics: agent steamId=%llu model='%s'.\n", cmd, (unsigned long long)id, model);
-		AfterMutation(cmd, true);
+		AfterMutation(cmd, true, id);
 	} else {
 		advancedfx::Warning("%s cosmetics player: unknown slot '%s' (expected weapon|knife|gloves|agent).\n", cmd, slot);
 	}

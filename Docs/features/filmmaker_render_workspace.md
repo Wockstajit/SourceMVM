@@ -81,7 +81,7 @@ to six in `render takes`). Each row shows when it was written, its status, its t
 rate, format and passes. **Use** starts the next job from that render's settings, to render a shot
 again with one change or to add a pass for exactly the same In and Out.
 
-The column shows only rows that fit whole above START RENDER. When they do not all fit (at 480p
+The column shows only rows that fit whole above Start render. When they do not all fit (at 480p
 with the TIMELINE dock up, one does), the heading says which are showing, such as `1-2 OF 3`, and
 its ◀ ▶ buttons page through the rest, so every listed take stays usable. With no room for even one row, the heading still says
 how many there are. The count comes from the room the rest of the summary leaves, not from the rows
@@ -110,7 +110,7 @@ mirv_filmmaker render import <n>         start from take n's settings
 ```
 
 The workspace state JSON carries `sound` (`on`, `volume`) and `takes` (the listed rows) for the
-panel (`CameraEditorRenderJs.h`).
+native Render workspace.
 
 ## The After Effects camera
 
@@ -173,7 +173,7 @@ mirv_filmmaker render queue start | stop
 ## The kill feed
 
 CS2 draws the kill feed (its death notices). The Output tab's **KILL FEED** section shapes it for a
-movie, live and in renders (`Movie/KillFeed.cpp`, applied to CS2's notices in `CameraTimelineJs.h`):
+movie, live and in renders (`Movie/KillFeed.cpp`, applied to CS2's notices in `Movie/GameplayHudPatchJs.h`):
 
 - **A name per player.** Each player of the demo has a field: type a name and press Enter, and every
   notice with them shows it. × puts the real name back. Quotes, semicolons and angle brackets are left

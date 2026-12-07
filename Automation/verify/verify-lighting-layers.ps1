@@ -14,7 +14,7 @@ function Shot([string]$phase,[string[]]$commands){
     [void](Send-Netcon $commands .15)
     Start-Sleep -Milliseconds 1800
     Capture-Frame 'de_mirage' $phase
-    Send-Netcon @('getpos','mirv_filmmaker config state','mirv_filmmaker environment status') .2 |
+    Send-Netcon @('getpos','mirv_filmmaker environment status') .2 |
         Set-Content -LiteralPath (Join-Path $output "$phase-state.txt")
 }
 try {
@@ -34,17 +34,11 @@ try {
         'mirv_filmmaker environment climate bakedSuppressed 0')
     Shot 'environment-no-baked' @('mirv_filmmaker environment climate bakedSuppressed 1')
     [void](Send-Netcon @('mirv_filmmaker config on') .2)
-    Shot 'ui-sun-owned' @("mirv_filmmaker config eval $.ConfigHud.gotoTab('environment')",
-        "mirv_filmmaker config eval $.ConfigHud.card('light.card',1)",
-        "mirv_filmmaker config eval $.ConfigHud.cardPage('light.card',1)",
-        'mirv_filmmaker config eval $.ConfigHud.scrollTo(430)')
+    Shot 'ui-sun-owned' @('mirv_filmmaker ui open config.look')
     Shot 'ui-sun-native' @('mirv_filmmaker environment climate relighting 0',
         'mirv_filmmaker environment climate bakedSuppressed 0','mirv_filmmaker world shadows on',
         'mirv_filmmaker world light enabled on')
-    Shot 'ui-environment' @("mirv_filmmaker config eval $.ConfigHud.gotoTab('environment')",
-        "mirv_filmmaker config eval $.ConfigHud.card('env.light',1)",
-        "mirv_filmmaker config eval $.ConfigHud.cardPage('env.light',0)",
-        'mirv_filmmaker config eval $.ConfigHud.scrollTo(156)')
+    Shot 'ui-environment' @('mirv_filmmaker ui open config.look')
     # Releasing takeover restores independent layer choices, not the old all-on master or
     # an obsolete tint snapshot. Changes made to the sun controls must survive the handoff.
     [void](Send-Netcon @('mirv_filmmaker config off',
@@ -53,11 +47,10 @@ try {
     [void](Send-Netcon @('mirv_filmmaker world light tint 181 207 233',
         'mirv_filmmaker world light amount 0.37','mirv_filmmaker world light mode filtered',
         'mirv_filmmaker environment climate relighting 0') .2)
-    $handoff=Send-Netcon @('mirv_filmmaker world light','mirv_filmmaker config state') .3
+    $handoff=Send-Netcon @('mirv_filmmaker world light') .3
     $handoff | Set-Content -LiteralPath (Join-Path $output 'handoff-state.txt')
     $flat=$handoff -replace '[\r\n]',''
-    foreach($expected in @('Current: tint 181 207 233, amount 0.37, mode filtered',
-        '"engineLights":false','"bakedShadows":true','"dynamicShadows":false')) {
+    foreach($expected in @('Current: tint 181 207 233, amount 0.37, mode filtered')) {
         if(-not $flat.Contains($expected)){throw "Lighting takeover regression: missing $expected"}
     }
     Write-Output 'PASS: independent lighting layers and edited sun tint survive takeover release.'

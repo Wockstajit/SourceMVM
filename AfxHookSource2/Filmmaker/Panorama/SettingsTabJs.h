@@ -268,7 +268,9 @@ R"MVMTAB(
       settingRow(rows, 'MvmSettingsLayoutRow', T('Window layout'),
         T('Docked shows one panel beside the game. Modular windows are movable and keep the game full screen.')),
       'MvmSettingsLayout', OPT_LAYOUT,
-      [['workspace', T('Docked')], ['modular', T('Modular windows')]], state.layout,
+      // The native UI's Studio (docked) and Viewfinder (movable cards over the full-screen game),
+      // under the labels the translations already carry.
+      [['studio', T('Docked')], ['viewfinder', T('Modular windows')]], state.layout,
       function (id) { if (id !== state.layout) send('mirv_filmmaker layout ' + id); });
 
     buildShortcuts(scroll);

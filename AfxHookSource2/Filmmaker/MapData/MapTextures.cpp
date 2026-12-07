@@ -6,6 +6,7 @@
 #include "../../../Deps/release/lz4/lz4.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace Filmmaker::MapData {
@@ -305,6 +306,223 @@ GameSurfaceTextures ReadGameSurfaceTextures(const std::filesystem::path &root) {
         out.status = std::string("failed: ") + e.what();
     }
     return out;
+}
+
+std::filesystem::path EconPackagePath(const std::filesystem::path &cs2Root) {
+    return cs2Root.empty() ? std::filesystem::path() : cs2Root / "game" / "csgo" / "pak01_dir.vpk";
+}
+
+bool ReadEconImage(const Vpk &pak, const std::string &img, bool square, int maxW, Image &out) {
+    out = Image();
+    if (img.empty()) return false;
+    std::vector<uint8_t> bytes;
+    const std::string base = "panorama/images/" + img;
+    if (!(square && pak.Read(base + "_square_png.vtex_c", bytes)) && !pak.Read(base + "_png.vtex_c", bytes)) return false;
+    Image full;
+    try {
+        full = DecodeTexture(bytes);
+    } catch (...) {
+        return false;
+    }
+    if (full.width <= 0 || full.height <= 0) return false;
+    if (maxW <= 0 || full.width <= maxW) {
+        out = std::move(full);
+        return true;
+    }
+    // Area average: each output pixel is the mean of the source pixels it covers (whole and partial),
+    // with colour weighted by alpha so the transparent edge of a cut-out does not darken it.
+    const int w = maxW, h = std::max(1, (int)std::lround((double)full.height * maxW / full.width));
+    out.width = w;
+    out.height = h;
+    out.rgba.assign((size_t)w * h * 4, 0);
+    const double sx = (double)full.width / w, sy = (double)full.height / h;
+    for (int y = 0; y < h; ++y) {
+        const double y0 = y * sy, y1 = y0 + sy;
+        for (int x = 0; x < w; ++x) {
+            const double x0 = x * sx, x1 = x0 + sx;
+            double acc[4] = {}, area = 0.0;
+            for (int py = (int)y0; py < (int)std::ceil(y1) && py < full.height; ++py) {
+                const double wy = std::min(y1, py + 1.0) - std::max(y0, (double)py);
+                for (int px = (int)x0; px < (int)std::ceil(x1) && px < full.width; ++px) {
+                    const double wgt = wy * (std::min(x1, px + 1.0) - std::max(x0, (double)px));
+                    const uint8_t *p = &full.rgba[((size_t)py * full.width + px) * 4];
+                    const double a = p[3] / 255.0;
+                    acc[0] += p[0] * a * wgt;
+                    acc[1] += p[1] * a * wgt;
+                    acc[2] += p[2] * a * wgt;
+                    acc[3] += a * wgt;
+                    area += wgt;
+                }
+            }
+            uint8_t *q = &out.rgba[((size_t)y * w + x) * 4];
+            if (acc[3] > 1e-6) {
+                q[0] = (uint8_t)std::clamp(acc[0] / acc[3], 0.0, 255.0);
+                q[1] = (uint8_t)std::clamp(acc[1] / acc[3], 0.0, 255.0);
+                q[2] = (uint8_t)std::clamp(acc[2] / acc[3], 0.0, 255.0);
+            }
+            q[3] = (uint8_t)std::clamp(area > 0.0 ? acc[3] / area * 255.0 : 0.0, 0.0, 255.0);
+        }
+    }
+    return true;
+}
+
+namespace {
+
+// The first "<...>.vtex" path in a compiled material that names a sky texture (the external
+// reference list holds them as plain text), preferring one with "sky" in it.
+std::string SkyTexturePath(const std::vector<uint8_t> &vmat) {
+    std::string best;
+    const char *b = reinterpret_cast<const char *>(vmat.data());
+    const size_t n = vmat.size();
+    for (size_t i = 0; i + 5 <= n; ++i) {
+        if (std::memcmp(b + i, ".vtex", 5) != 0 || (i + 5 < n && b[i + 5] != 0 && b[i + 5] != '"')) continue;
+        size_t s = i;
+        while (s > 0 && b[s - 1] >= 0x20 && b[s - 1] < 0x7f && b[s - 1] != '"' && b[s - 1] != ':') --s;
+        std::string path(b + s, i + 5 - s);
+        if (path.find("materials/") != 0) continue;
+        if (path.find("sky") != std::string::npos) return path;
+        if (best.empty()) best = path;
+    }
+    return best;
+}
+
+float LinearToSrgb(float v) {
+    v = std::clamp(v, 0.0f, 1.0f);
+    return v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+}
+
+} // namespace
+
+bool ReadSkyThumbnail(const std::function<bool(const std::string &, std::vector<uint8_t> &)> &read, const std::string &material, int width,
+    Image &out) {
+    out = Image();
+    if (material.empty() || width < 8) return false;
+    std::vector<uint8_t> bytes;
+    std::string vmat = material;
+    if (vmat.size() < 2 || vmat.compare(vmat.size() - 2, 2, "_c") != 0) vmat += "_c";
+    if (!read(vmat, bytes)) return false;
+    const std::string tex = SkyTexturePath(bytes);
+    if (tex.empty() || !read(tex + "_c", bytes)) return false;
+    try {
+        const Resource resource(bytes);
+        const ResourceBlock *data = resource.Block("DATA");
+        if (!data) return false;
+        const Header h = ParseHeader(bytes, data->offset);
+        const bool cube = (h.flags & kCube) != 0;
+        if (h.width <= 0 || h.height <= 0 || h.mips == 0) return false;
+        if (h.format != BC6H && h.format != BC7 && h.format != DXT1 && h.format != DXT5 && h.format != RGBA8888 && h.format != BGRA8888)
+            return false;
+        // The smallest mip with faces at least 64 px (or the top one): plenty for a thumbnail.
+        int level = 0;
+        while (level + 1 < h.mips && MipSize(h.width, level + 1) >= 64) ++level;
+        size_t at = size_t(data->offset) + data->size;
+        auto stored = [&](int l) {
+            int size = h.BufferSize(l);
+            if (h.compressedMips && size_t(l) < h.compressedMipSizes.size()) size = std::min(size, h.compressedMipSizes[size_t(l)]);
+            return size;
+        };
+        for (int l = h.mips - 1; l > level; --l) at += size_t(stored(l));
+        const int size = h.BufferSize(level), packed = stored(level);
+        if (at > bytes.size() || size_t(packed) > bytes.size() - at) return false;
+        std::vector<uint8_t> mip(static_cast<size_t>(size));
+        if (packed >= size) std::memcpy(mip.data(), bytes.data() + at, size_t(size));
+        else if (LZ4_decompress_safe(reinterpret_cast<const char *>(bytes.data() + at), reinterpret_cast<char *>(mip.data()), packed, size) != size)
+            return false;
+
+        // Every face (one for a plain 2D sky) to linear RGB floats.
+        const int fw = MipSize(h.width, level), fh = MipSize(h.height, level), faces = cube ? 6 : 1;
+        const bool blocks = BlockCompressed(h.format);
+        const int bx = (fw + 3) / 4, by = (fh + 3) / 4, blockBytes = BlockSize(h.format);
+        const size_t faceBytes = blocks ? size_t(bx) * by * blockBytes : size_t(fw) * fh * 4;
+        if (faceBytes * faces > mip.size()) return false;
+        std::vector<float> px(size_t(fw) * fh * 3 * faces, 0.0f);
+        for (int f = 0; f < faces; ++f) {
+            const uint8_t *face = mip.data() + faceBytes * f;
+            float *dst = px.data() + size_t(fw) * fh * 3 * f;
+            if (!blocks) {
+                for (int p = 0; p < fw * fh; ++p) {
+                    const uint8_t *s = face + p * 4;
+                    const bool bgra = h.format == BGRA8888;
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const float v = s[bgra ? 2 - ch : ch] / 255.0f;
+                        dst[p * 3 + ch] = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+                    }
+                }
+                continue;
+            }
+            for (int y = 0; y < by; ++y)
+                for (int x = 0; x < bx; ++x) {
+                    const uint8_t *src = face + (size_t(y) * bx + x) * blockBytes;
+                    float blockF[16 * 3];
+                    if (h.format == BC6H) bcdec_bc6h_float(src, blockF, 4 * 3, 0);
+                    else {
+                        uint8_t block[16 * 4] = {};
+                        if (h.format == DXT1) bcdec_bc1(src, block, 16);
+                        else if (h.format == DXT5) bcdec_bc3(src, block, 16);
+                        else bcdec_bc7(src, block, 16);
+                        for (int p = 0; p < 16; ++p)
+                            for (int ch = 0; ch < 3; ++ch) {
+                                const float v = block[p * 4 + ch] / 255.0f;
+                                blockF[p * 3 + ch] = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+                            }
+                    }
+                    for (int py = 0; py < 4; ++py)
+                        for (int pxx = 0; pxx < 4; ++pxx) {
+                            const int ox = x * 4 + pxx, oy = y * 4 + py;
+                            if (ox >= fw || oy >= fh) continue;
+                            std::memcpy(dst + (size_t(oy) * fw + ox) * 3, blockF + (py * 4 + pxx) * 3, sizeof(float) * 3);
+                        }
+                }
+        }
+
+        // The view a thumbnail wants: the horizon band of the panorama, all the way round, from a bit under
+        // the horizon to high up the sky (a cube sky is sampled by direction; a 2D sky is taken as it is).
+        const int w = width, hgt = std::max(4, width / 2);
+        std::vector<float> lin(size_t(w) * hgt * 3, 0.0f);
+        for (int y = 0; y < hgt; ++y) {
+            const float lat = (75.0f - 90.0f * (y + 0.5f) / hgt) * 3.14159265f / 180.0f; // +75 deg .. -15 deg
+            for (int x = 0; x < w; ++x) {
+                float *o = &lin[(size_t(y) * w + x) * 3];
+                if (!cube) {
+                    const int sx = std::clamp(int((x + 0.5f) / w * fw), 0, fw - 1);
+                    const int sy = std::clamp(int((y + 0.5f) / hgt * fh), 0, fh - 1);
+                    std::memcpy(o, &px[(size_t(sy) * fw + sx) * 3], sizeof(float) * 3);
+                    continue;
+                }
+                const float lon = (0.5f - (x + 0.5f) / w) * 2.0f * 3.14159265f;
+                const float wx = std::cos(lat) * std::cos(lon), wy = std::cos(lat) * std::sin(lon), wz = std::sin(lat);
+                const float dx = wx, dy = wy, dz = wz;
+                const float ax = std::fabs(dx), ay = std::fabs(dy), az = std::fabs(dz);
+                int f;
+                float sc, tc, ma;
+                if (ax >= ay && ax >= az) { ma = ax; f = dx > 0 ? 0 : 1; sc = dx > 0 ? -dz : dz; tc = -dy; }
+                else if (ay >= az) { ma = ay; f = dy > 0 ? 2 : 3; sc = dx; tc = dy > 0 ? dz : -dz; }
+                else { ma = az; f = dz > 0 ? 4 : 5; sc = dz > 0 ? dx : -dx; tc = -dy; }
+                const int sx = std::clamp(int((sc / ma + 1.0f) * 0.5f * fw), 0, fw - 1);
+                const int sy = std::clamp(int((tc / ma + 1.0f) * 0.5f * fh), 0, fh - 1);
+                std::memcpy(o, &px[(size_t(f) * fh * fw + size_t(sy) * fw + sx) * 3], sizeof(float) * 3);
+            }
+        }
+        // Exposure from the band's own average brightness, then a soft shoulder, so a dim night sky and a
+        // blazing noon one both read.
+        double sum = 0.0;
+        for (size_t i = 0; i < lin.size(); i += 3) sum += 0.2126 * lin[i] + 0.7152 * lin[i + 1] + 0.0722 * lin[i + 2];
+        const float avg = float(sum / (lin.size() / 3));
+        const float k = avg > 1e-6f ? 0.35f / avg : 1.0f;
+        out.width = w;
+        out.height = hgt;
+        out.rgba.resize(size_t(w) * hgt * 4);
+        for (size_t p = 0; p < size_t(w) * hgt; ++p) {
+            for (int ch = 0; ch < 3; ++ch) {
+                const float v = std::max(0.0f, lin[p * 3 + ch]) * k;
+                out.rgba[p * 4 + ch] = (uint8_t)std::lround(LinearToSrgb(v / (1.0f + v * 0.5f)) * 255.0f);
+            }
+            out.rgba[p * 4 + 3] = 255;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 } // namespace Filmmaker::MapData

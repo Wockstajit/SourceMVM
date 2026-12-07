@@ -1,6 +1,6 @@
 // Does a Panorama surface actually BUILD and RENDER, or does it die halfway through?
 //
-//   node UiMockup/build-check.mjs confighud cameraeditor
+//   node UiMockup/build-check.mjs onboarding demobar
 //
 // It runs extract-ui.mjs, then executes the surface against a throwaway Panorama stub and calls
 // its render() three times against the mockup's own state feed. This catches the failure mode a
@@ -15,12 +15,10 @@ import fs from 'node:fs';
 
 execFileSync('node', ['UiMockup/extract-ui.mjs'], { stdio: 'pipe' });
 
-// DEFAULT TO EVERY SURFACE, not just confighud. The old default checked one panel, so a whole
-// session's worth of Camera Editor breakage passed a green `build-check` and was only found by
-// launching the game: a shared fragment (WorkspaceShellJs.h / WorkspaceChromeJs.h) is spliced
-// into SEVERAL scripts, so checking one of them proves nothing about the others. Naming
-// surfaces explicitly still works for a quick single-panel loop.
-const ALL = ['confighud', 'cameraeditor', 'cameratimeline', 'grapheditor', 'demobar', 'markerhud', 'moviehud', 'aimcrosshair', 'fxdebug', 'eastereggs', 'filmmakergui'];
+// DEFAULT TO EVERY SURFACE. A shared fragment is spliced into several scripts, so checking one of
+// them proves nothing about the others. Naming surfaces explicitly still works for a quick
+// single-panel loop.
+const ALL = ['demobar', 'eastereggs', 'onboarding', 'filmmakergui'];
 const names = process.argv.slice(2);
 if (!names.length) names.push(...ALL.filter((n) => fs.existsSync('UiMockup/generated/' + n + '.js')));
 

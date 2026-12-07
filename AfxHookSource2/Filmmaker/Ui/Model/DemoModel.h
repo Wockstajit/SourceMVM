@@ -1,0 +1,69 @@
+#pragma once
+
+// The demo being played, as every workspace shows it: clock, rounds, events, who is watched.
+// Filled by the host from CS2 (Host/ModelDemo.cpp) and by the mockup from its stand-in demo.
+//
+// Engine-free.
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace Filmmaker {
+namespace Ui {
+
+struct DemoModel {
+	bool loaded = false;          // a demo is playing (or paused)
+	bool paused = true;
+	std::string map;              // "de_mirage"
+	int tick = 0;                 // current tick
+	int firstTick = 0;            // first and last tick of the demo
+	int lastTick = 0;
+	double tickRate = 64.0;
+	double timescale = 1.0;       // demo_timescale
+
+	struct Round {
+		int number = 0;           // 1-based
+		int startTick = 0;
+		int endTick = 0;
+	};
+	std::vector<Round> rounds;
+	int round = 0;                // the round the playhead is in, 0 before the first
+
+	enum class EventKind : uint8_t { Kill, Headshot, BombPlant, BombDefuse, BombExplode, RoundEnd };
+	struct Event {
+		int tick = 0;
+		EventKind kind = EventKind::Kill;
+		std::string killer;       // Kill / Headshot: player names ("" for the world)
+		std::string victim;
+		std::string weapon;       // Kill / Headshot: the weapon's display name ("AK-47"), may be empty
+	};
+	std::vector<Event> events;    // by tick; kills cover the whole demo once its scan is in
+	bool killsComplete = false;   // false while kills are only the ones played so far
+
+	// The watched player's part in a kill: +1 they got it, -1 they died, 0 neither (or not a kill).
+	int WatchedRole(const Event& e) const {
+		if (spectated.empty() || (e.kind != EventKind::Kill && e.kind != EventKind::Headshot)) return 0;
+		if (e.victim == spectated) return -1;
+		if (e.killer == spectated) return 1;
+		return 0;
+	}
+
+	// Who CS2's demo view follows, and how.
+	std::string spectated;        // player name
+	enum class View : uint8_t { FirstPerson, ThirdPerson, FreeCam, Path, Follow };
+	View view = View::FirstPerson;
+	std::vector<std::string> players; // the demo's players, for pickers (watched, transition, customize)
+
+	double Seconds(int t) const { return tickRate > 0.0 ? (double)(t - firstTick) / tickRate : 0.0; }
+	double Now() const { return Seconds(tick); }
+	double Length() const { return Seconds(lastTick); }
+	const Round* RoundAt(int t) const {
+		for (const Round& r : rounds)
+			if (t >= r.startTick && t <= r.endTick) return &r;
+		return nullptr;
+	}
+};
+
+} // namespace Ui
+} // namespace Filmmaker

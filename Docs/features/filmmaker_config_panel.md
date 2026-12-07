@@ -1,32 +1,22 @@
 # Config panel
 
-The lightweight **CONFIG** Panorama panel exposes general camera, effects, and ragdoll settings
-without opening the full Camera Editor. Toggle it with:
+The **CONFIG** workspace of the native UI ([native-ui.md](../ui/native-ui.md)) exposes general camera,
+effects, and ragdoll settings without opening the full Camera Editor. Toggle it with:
 
 ```text
 mirv_filmmaker config on|off|toggle
 ```
 
-Config is a workspace, not a bare overlay. In a demo it scales the world into a preview rect, the same
-way the Camera Editor does. Both use the same owner (`Panorama/WorkspacePreview.{h,cpp}`) and the same
-`previewrect` attribute, which its JS publishes each frame. Config does not host a timeline or edit
-camera paths.
-
-A full-screen world behind the panel is a bug. The cause is always the same: a JS exception inside
-`render()` aborts before `layoutDemoWorkspace()` publishes `previewrect`, so the scaler is never asked
-for a rect. Watch for
-`[confighud] chrome render failed:` in the console and the `confighud.previewrect` `mvm_debug`
-channel. The same throw also kills `cfgApplyScroll()`, so "cards vanish while scrolling" and "no
-preview" are one symptom. When a card changes, update its references in BOTH
-`ConfigHudCameraTabJs.h` and the hydration block in `ConfigHudJs.h`. The header keeps mouse-ownership
-and game-HUD controls available from every tab. The bottom actions open Render or Customize Player.
-Customize Player opens the Camera Editor's modal over Config (`mirv_filmmaker config customize`);
-Config stays open behind it, and the button is live whenever there is a player to customize
-([customize-feature.md](customize-feature.md)).
+It opens in a demo or a private match. Elsewhere the command answers with one line saying so.
+In a demo it scales the world into a preview rect, the same way the Camera Editor does, through
+`Render/WorkspacePreview.{h,cpp}`. Config does not host a timeline or edit camera paths. The
+bottom actions open Render or Customize Player. Customize Player opens the Camera workspace's
+Customize section (`mirv_filmmaker editor customize`), and the button is live whenever there is a
+player to customize ([customize-feature.md](customize-feature.md)).
 
 ## Layout and files
 
-The panel's top-level tabs are **CAMERA**, **LOOK**, **EFFECTS**, **NODES** and **RAGDOLLS**. A private match adds
+The workspace's top-level tabs are **CAMERA**, **LOOK**, **EFFECTS**, **NODES** and **RAGDOLLS**. A private match adds
 **BOTS** ([bot takes](bot-takes.md)), which a demo has no use for.
 
 Cards are grouped by what the user wants to change, not by which renderer drives them:
@@ -36,44 +26,17 @@ Cards are grouped by what the user wants to change, not by which renderer drives
   own SUN & EXPOSURE); Fog and Weather; Scene objects, Event FX and the round heat map; Map.
 - **EFFECTS** holds what is added on top: Particle packs, Smoke & Tint, World effects.
 
-The code stays split by renderer: SUN & EXPOSURE (`light.card`) and SKYBOX & CLOUDS
-(`weather.card`) still drive `mirv_filmmaker world ...`, the Environment cards drive
-`mirv_filmmaker environment ...`. Only where the cards sit changed. The rail groups are `CFG_RAIL`
-in `ConfigHudWidgetsJs.h`; a card's tab is the page it is built on. The Camera Editor's Scene Keys
-rail follows the same Camera / Look / Effects groups (`CameraEditorSceneKeysJs.h`).
-Each inspector uses a grouped rail and one selected pane. The rail is 180px wide with 52px rows;
-a row's title and summary wrap rather than being cut, and a card with a master switch carries it
-on its row and in its header. The pane takes the rest of the column (400px at the default width).
-A card is **one page with group headings as dividers**; sub-tabs stay only where one page would
-not fit the pane (Depth of Field, Weather & Sky, Scene Objects). Every control is one row in the
-same box: a 130px label column, the control, a 66px value column. Booleans are square switches in
-that row, never chips. Nothing truncates: a segment whose widest caption, times its cell count,
-does not fit beside the label drops under it at full width (`cfgCaptionsFit` in
-`ConfigHudWidgetsJs.h`), option grids pick their column count from the pane width, both re-fit
-when the inspector column is dragged (`cfgRelayout`), and labels wrap. When a tab's rail rows
-outgrow a short window, the wheel scrolls the rail while the cursor is over it
-(`$.ConfigHud.railWheel(n)` from the console), so every row stays selectable. A single colour field is a full-width bar of its colour, crossed by the custom mark;
-on a palette that allows a custom colour, the custom chip is wider and carries the same mark.
-The tab-row search indexes controls across all tabs. Rail selection persists independently per tab,
-and hidden cards retain their state and render hooks. See the
-[shared workspace contract](../panorama/panorama_ui_guide.md#shared-workspace-contract).
+The code stays split by renderer: SUN & EXPOSURE and SKYBOX & CLOUDS still drive
+`mirv_filmmaker world ...`, the Environment cards drive `mirv_filmmaker environment ...`. The
+Camera Editor's Scene Keys rail follows the same Camera / Look / Effects groups. The cards are the
+native sections in `Ui/Sections/`; how the rail, rows and tooltips behave is in
+[native-ui.md](../ui/native-ui.md).
 
 All paths below are under `AfxHookSource2/Filmmaker/`.
 
 | File | Responsibility |
 | --- | --- |
-| `Panorama/ConfigHud.{h,cpp}` | Main-thread bridge and state JSON |
-| `Panorama/ConfigHudJs.h` | Shell, chrome, tab strip, Render/Customize actions |
-| `Panorama/ConfigHudWidgetsJs.h` | Shared controls and interaction painters |
-| `Panorama/ConfigHudCameraTabJs.h` | CAMERA tab |
-| `Panorama/ConfigHudEffectsTabJs.h` | EFFECTS tab and the VFX card |
-| `Panorama/ConfigHudLightingTabJs.h` | EFFECTS lighting card |
-| `Panorama/ConfigHudAtmosphereTabJs.h` | EFFECTS atmosphere card |
-| `Panorama/ConfigHudWeatherSkyTabJs.h` | EFFECTS weather and sky card |
-| `Panorama/ConfigHudEffectsResetJs.h` | EFFECTS reset footer |
-| `Panorama/ConfigHudRagdollsTabJs.h` | RAGDOLLS tab |
-| `Panorama/ConfigHudBotsTabJs.h` | BOTS tab, private matches only |
-| `Panorama/ConfigHudEnvironmentTabJs.h` | ENVIRONMENT: weather, props, extra lights and scene presets |
+| `Ui/Sections/`, `Ui/Host/` | The native sections and the models the host fills each frame |
 | `Config/FilmmakerSettingsStore.{h,cpp}` | Persistent feature and UI preferences |
 | `Config/EffectsPersistence.{h,cpp}` | Carrying EFFECTS state across a demo change |
 
@@ -287,8 +250,8 @@ onto the current level by hand. Progress is logged to the `effects.keep` `mvm_de
 the first click arms, the second commits, switching sub-tab disarms, and it auto-disarms after four
 seconds. It never touches the CAMERA or RAGDOLLS tabs.
 
-The command list lives twice, and the two copies must be kept in step: `FX_RESET` in
-`Panorama/ConfigHudEffectsResetJs.h` (the button) and `kResetCommands` in
+The command list lives twice, and the two copies must be kept in step: the reset footer in
+the native Effects section (`Ui/Sections/`, the button) and `kResetCommands` in
 `Config/EffectsPersistence.cpp` (what a demo change replays when the carry-over is off). Anything
 that lives only in JS, such as an open colour picker, sky brightness, or the hide-clouds latch, is
 cleared by a per-sub-tab closure registered in `fxResetLocal`.
@@ -383,54 +346,12 @@ footer reset/carry-over behavior.
 ## Explanations are hover tooltips
 
 Control explanations live on hover, not as printed subtext. Every slider, toggle, effect
-category, and handheld preset row explains itself through a tooltip that appears only when the
-pointer is over the control's **name label** (never the track, pill, or value). The tooltip is a
-single custom fading panel in `ConfigHudWidgetsJs.h` (`attachTip`/`tipShow`/`tipHide`). It lives
-in `ConfigHudOverlayRoot` (`cfgOverlay`), a full-screen child of the HUD context at `z-index: 280`,
-together with the dropdown lists and menus. Panorama compares z-index between siblings only, so as
-children of ConfigHudRoot (z 52) they drew behind the docked demo bar (z 58). `render()` shows and
-hides the overlay with ConfigHudRoot. Do not add persistent hint lines under controls; dynamic status lines (e.g. "Effects
+category, and handheld preset row explains itself through a tooltip over the control's **name
+label**. Do not add persistent hint lines under controls; dynamic status lines (e.g. "Effects
 are still loading.") are the only standing text allowed.
 
-## Motion
+## Presets and contracts
 
-Nothing in the panel appears by hard cut. All entrances share one curve (`MO_ARRIVE`, a strong
-exponential ease-out) defined in `ConfigHudWidgetsJs.h`:
-
-- the panel itself slides in when Config opens (`moSlideIn`);
-- the card a rail click selects rises 4px as it arrives (`moEnter` from `cfgSelectCard`), once per
-  real selection, never per frame;
-- a pressed button dips to 97% for the press flash (`makeInteractive`), and switch knobs slide;
-- top-level tabs (CAMERA/LOOK/EFFECTS/NODES/RAGDOLLS) and sub-tab pages fade and rise on a tab change (`moTabSwap`);
-- collapsible card bodies fade and rise open, and reverse out before hiding, with the chevron
-  rotating rather than swapping glyphs;
-- tooltips fade in after a short hover-intent delay and fade back out.
-
-Two rules govern all of it. **Entrances fire only on a real state change.** `applyTabs`,
-`applySvTabs`, and `applyHhTabs` run every frame from the render hooks, so each
-keeps a `…TabSeen` variable and animates only when the active key actually changed. Firing
-unconditionally restarts the animation forever and the page never settles. **Deferred hides are
-token-guarded.** A close schedules `visible = false` for after its fade, so a token counter
-cancels stale schedules that would otherwise blank a re-opened card or leave a stale tooltip.
-Card open/close animates on click only; the settings-hydration path passes `apply(false)` so
-restoring five cards at once on panel open does not convulse.
-
-## Panorama contracts
-
-- `width: 100%` resolves against the parent's **border** box in this host, so a full-width child
-  of a padded card overflows by the padding and drags its rows past the card edge. Use
-  `width: fill-parent-flow(1.0)` for a card's body or wrapper. Check with
-  `Automation/livejs/probe-overflow.js`, loaded via `mirv_filmmaker livejs load <abs path>`; it
-  expands every card and reports any panel whose right edge passes its parent's.
-- Drive diagnostic UI JS with `livejs load`, not `ui_eval`. The console tokenizer rewrites an
-  inline script and injects spaces, including inside string literals.
-- `$.ConfigHud.togglePass('env.sky')` invokes the actual header/rail pass-switch callback.
-  Wait for the native state mirror before toggling again; normal confirmation dialogs still apply.
-  `Automation/livejs/probe-preview-press.js` temporarily substitutes only preview input fields,
-  logs the real backend selection/grab and visible hint, then releases and restores the render
-  callback. It does not move the Windows cursor. Use it in an offline demo with Config open.
-  `Automation/capture/capture-game-memory.ps1 -Out <file.json>` records per-process dedicated
-  and shared GPU memory; unavailable readings are null rather than zero.
 - **Config presets** (the PRESETS chip, left of Game UI). Save everything set in CONFIG under a name
   and load it back with one click; a row's × deletes it after a confirmation. A preset is a folder
   under `%APPDATA%\HLAE\source_mvm\config_presets` with what each owner saves: `settings.json`
@@ -440,84 +361,4 @@ restoring five cards at once on panel open does not convulse.
   layout, the render output folder and the Bots tab's takes are not part of it; a preset made on
   another map brings its look without that map's placed objects and local volumes. Console:
   `mirv_filmmaker settings preset save|load|delete "<name>" | list`.
-- **The panel chrome is pinned. Only the tab bodies scroll.** Title/Exit, the mouse + Game UI
-  row and the tab strip are direct children of the inspector; `scrollView`
-  (`height: fill-parent-flow(1.0)`, clip) holds `scrollWrap` with the tab pages. Scrolling
-  the chrome away would hide the tab strip and Exit button as soon as you moved down a page.
-- **A page that already fits must not scroll at all, and the readable viewport is the viewport
-  minus the fade.** `cfgApplyScroll` computes `usableH = viewH - FADE_H` and leaves `maxY` at 0
-  whenever `contH <= usableH`. Only real overflow gets `contH - usableH + CFG_OVERSCROLL` of
-  travel, so the last control can still be brought clear of the fade.
-- **The wheel hides any open tooltip** (`api.wheel` calls `tipHide`). Scrolling moves content out
-  from under a stationary cursor and Panorama fires no `onmouseout` for that, so the popup would
-  otherwise hang over controls it has moved away from. Its label is `hittest = false` as well as
-  the panel's. A Label is hit-testable by default, which would make the tooltip text a live click
-  target over whatever it covered.
-- **The TIMELINE dock under Config shares the wheel.** `MovieMode::OnMouseWheel` sends a plain
-  notch over a panel to the hosting workspace while the dock is up, and `api.wheel` offers it to
-  `$.GraphExp.wheel` first: over the dock it moves the dock's rows (Ctrl zooms, Shift pans),
-  anywhere else it scrolls the column. Over the game it does nothing while the dock is up. The
-  router used to swallow every notch while the dock was up, so Config could not scroll at all.
-  A posted test wheel (`send-wheel.ps1 -Post`) does not move the cursor, and the dock reads the
-  cursor from its own mouse stream, so only a real mouse proves the over-the-dock half.
-- **The floating action row needs a shortened viewport, not padding.**
-  RENDER / CUSTOMIZE PLAYER are parented to `root` at `z-index: 120`, so they float over the
-  scroll column. `padding-bottom` on the inspector only extends the scrollable *range*; it never
-  moves content up, so whenever a tab's content already fit the viewport (Effects measured 1151px
-  in a 1200px viewport) its last row still rendered underneath the buttons. `syncInspectorHeight()`
-  therefore sets a real pixel height of `rootHeight - ACTION_CLEAR`.
-  `footerBg` (z 100) fills the freed strip so the game does not show through behind the buttons,
-  and `bottomFade` (z 110) is the gradient cut-off just above them.
-- `scrolloffset_y` is **read-only** here (assignment is silently ignored) and
-  `RegisterEventHandler('OnMouseWheel', ...)` is not a valid event type. To verify scrolling,
-  measure a child's `GetPositionWithinWindow()` before/after `ScrollToBottom()`.
-- Synthetic mouse input (`SendInput`/`mouse_event` wheel) never reaches Panorama, because CS2 reads
-  raw input. So UI wheel behaviour cannot be tested by simulating a wheel. Note also that Panorama's
-  surface is not the Win32 client rect (measured 1600x1200 surface vs a 1280x960 client under
-  125% display scaling); see `Automation/capture/send-wheel.ps1` for that coordinate trap.
-- Panorama calls run on the main/UI thread.
-- Programmatic Slider writes also raise `SliderValueChanged`; keep the value guards in
-  `ConfigHudWidgetsJs.h` and the `quiet` command arguments.
-- The HUD context has no mouse-move event; dragging controls must use native Slider panels.
-- Do not assign Panorama style properties to an empty string. Use a real transparent value or
-  release the inline property with `null` where supported.
-- The native DropDown popup is unreliable in this host; cycling buttons are used where needed.
-- The panel's own dropdown shows at most ten rows. A longer list (player models, guns) scrolls inside
-  the popover with the wheel while the pointer is over it, three rows a notch, and opens with the
-  current choice in view. The wheel anywhere else closes it.
 - Live `mvm_test` cursor mode must release both the CS2 game-mouse path and relative input mode.
-
-## What the panel costs per frame
-
-Measured at 2560x1440 on a paused demo frame, comparing the render pump rate with the
-panel open and closed and verifying `mirv_filmmaker config state` at every sample:
-
-| | frame time |
-| --- | --- |
-| Panel closed | 3.44 ms |
-| Panel open | 7.15 ms |
-| Panel open, `render()` stubbed out | 6.11 ms |
-
-So the panel costs about **3.7 ms**, of which roughly **1 ms is the script** and **2.7 ms is
-Panorama compositing the surface** plus the scaled-preview blit and the C++ frame work. Even
-deleting `render()` entirely would leave most of it, so painting less is the lever. Trimming the
-script alone will not do much. Closing the panel during playback is the only large win available today.
-
-These are not the cost:
-
-- **Collapsing every card changes nothing** (78 vs 79 fps). Collapsing hides panels but the render
-  hooks still run, and the cost is not in what they write.
-- **The per-frame value writes in `sliderRow`** are not the cost. Identical writes are skipped through a cache shared by drag and sync, so the cache cannot go stale.
-
-`render()` runs every hook for every tab each frame, not just the visible one, so the sweep is
-gated on the published `state` string actually changing (`ConfigHudJs.h`). Every hook is a pure
-function of that state. None reads the clock, a frame counter or anything random, and the C++
-side only republishes the attribute when it changes, so the comparison is exact. A 30-frame
-heartbeat refreshes anyway as insurance. While a control is being dragged the state changes every
-frame and the sweep runs on every frame.
-
-**Measuring this yourself:** do not leave `mvm_debug` running. A per-frame probe that flushes each
-line to disk dominates the frame and will make any reading meaningless. It can produce a bogus
-59 fps reading. Compare render-pump counts from `mirv_filmmaker pumpstatus` on a
-PAUSED frame, so every sample renders identical content, and check the panel's own state between
-samples rather than trusting a toggle to have landed.

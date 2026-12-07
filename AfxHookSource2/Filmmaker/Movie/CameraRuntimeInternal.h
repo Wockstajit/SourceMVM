@@ -67,16 +67,8 @@ private:
 		return (g_pGameUIService && g_pGameUIService->Con_IsVisible())
 			|| Filmmaker::MouseCapture_IsFree()
 			|| Filmmaker::MarkerMenu_WantsCursor()
-			|| Filmmaker::CameraTimeline_WantsCursor()
-			|| Filmmaker::GraphEditorExperiment_WantsCursor()
-			|| Filmmaker::CameraEditor_CustomizeModalOpen()
-			// The LIVE Insert panel, and the reason its buttons and tabs were dead while its
-			// sliders worked. WM_LBUTTONDOWN records the cursor probe FIRST (that is what drives
-			// the sliders, which are read from our own OS-cursor pipe) and only then offers the
-			// event to MirvInput -- and an unsuspended MirvInput CONSUMES it, so the click never
-			// reaches Panorama and every real button/tab is inert. In a demo the timeline's
-			// WantsCursor above covers this; on a live map nothing did, because the live panel
-			// owns its own cursor flag and nothing else on a live map asked for it.
+			// The LIVE Insert panel: the mouse is released while it is up, so its buttons and tabs
+			// work. (In a demo the native UI's own presses never reach MirvInput.)
 			|| Filmmaker::LiveFxMenu_WantsGameMouseReleased();
 	}
 

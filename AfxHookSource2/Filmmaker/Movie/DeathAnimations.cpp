@@ -184,7 +184,6 @@ int g_traceBody = -1;
 int g_bodyProbeFrames = 0;
 std::string g_forcedClip;        // every death plays this clip (testing)
 std::map<std::string, std::string> g_playerClips; // player key -> clip (per-player animations)
-std::string g_pendingScript;     // for the Config panel: catalog / preview data
 std::vector<std::string> g_queue; // the next deaths play these, in order (testing)
 int g_recent[kRecent] = {-1, -1, -1, -1, -1, -1, -1, -1};
 int g_recentAt = 0;
@@ -1376,12 +1375,6 @@ bool DeathAnimations_ClipPose(const char* name, double seconds, float* poses7x15
 	return true;
 }
 
-bool DeathAnimations_TakeScript(std::string& script) {
-	if (g_pendingScript.empty()) return false;
-	script.swap(g_pendingScript);
-	g_pendingScript.clear();
-	return true;
-}
 
 namespace {
 
@@ -1399,22 +1392,31 @@ const char* SourceLabel(Source s) {
 	return s == Source::Mw2019 ? "MW2019" : s == Source::Classic ? "Classic CoD" : s == Source::Alyx ? "HL: Alyx" : "Extra";
 }
 
-// Every clip, compact, for the picker's list: [name, source, stance, area, side, weapon, frames].
-std::string CatalogScript() {
-	std::ostringstream o;
-	o << "$.ConfigHudDap && $.ConfigHudDap.setCatalog([";
-	for (size_t i = 0; i < g_lib.clips.size(); ++i) {
-		const Clip& c = g_lib.clips[i];
-		if (i) o << ',';
-		o << '[';
-		JsonString(o, c.name.c_str());
-		o << ",\"" << SourceLabel(c.tags.source) << "\",\"" << kStanceNames[(int)c.tags.stance]
-		  << "\",\"" << kCategoryNames[(int)c.tags.category] << "\",\"" << kSideNames[(int)c.tags.side]
-		  << "\",\"" << kWeaponNames[(int)c.tags.weapon] << "\"," << c.frames << ']';
+} // namespace
+
+bool DeathAnimations_LibraryRead() { return g_lib.attempted; }
+
+void DeathAnimations_Catalog(std::vector<DeathAnimCatalogClip>& out) {
+	out.clear();
+	out.reserve(g_lib.clips.size());
+	for (const Clip& c : g_lib.clips) {
+		DeathAnimCatalogClip e;
+		e.name = c.name;
+		e.source = SourceLabel(c.tags.source);
+		e.stance = kStanceNames[(int)c.tags.stance];
+		e.area = kCategoryNames[(int)c.tags.category];
+		e.side = kSideNames[(int)c.tags.side];
+		e.weapon = kWeaponNames[(int)c.tags.weapon];
+		e.frames = c.frames;
+		out.push_back(std::move(e));
 	}
-	o << "]);";
-	return o.str();
 }
+
+int DeathAnimations_ClipCount(int source) {
+	return source >= 0 && source < (int)Source::Count ? ClipCount((Source)source) : 0;
+}
+
+namespace {
 
 CEntityInstance* ControllerPawn(CEntityInstance* controller) {
 	if (!controller) return nullptr;
@@ -1532,8 +1534,9 @@ void DeathAnimations_RunCommand(int argc, advancedfx::ICommandArgs* args, const 
 		return;
 	}
 	if (!_stricmp(sub, "catalog")) {
+		// The native picker (Ui/Sections/RagdollsPicker.cpp) asks for the clip library to be read; it
+		// lists the clips from DeathAnimations_ClipCount and the catalog readers.
 		LoadLibrary();
-		g_pendingScript = CatalogScript();
 		return;
 	}
 	{

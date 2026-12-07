@@ -19,6 +19,7 @@
 #include "Filmmaker/Movie/WeaponBobProbe.h"
 #include "Filmmaker/EasterEggs/EasterEggs.h"
 #include "Filmmaker/EventFx/EventFx.h"
+#include "Filmmaker/Ui/Host/NativeUiHost.h"
 
 #include <Windows.h>
 #include "../Deps/release/Detours/src/detours.h"
@@ -91,6 +92,7 @@ bool New_CGameEventManager_FireEvent( void * This, SOURCESDK::CS2::CGameEvent *e
     Filmmaker::WeaponBobProbe_OnGameEvent(event);  // Phase 0 research probe: weapon_reload / player_footstep arrival
     Filmmaker::EasterEggs_OnGameEvent(event);      // player_death -> Michael Bay, round_start -> Wes chapter
     Filmmaker::EventFx_OnGameEvent(event);         // event-driven FX presets (kill, grenade pops, bomb)
+    Filmmaker::NativeUi_OnGameEvent(event);        // the native timeline's kill and bomb markers
 
     return g_Old_CGameEventManager_FireEvent(This, event, bDontBroadcast);
 }
@@ -109,6 +111,7 @@ bool New_CGameEventManager_FireEventClientSide( void * This, SOURCESDK::CS2::CGa
     Filmmaker::WeaponBobProbe_OnGameEvent(event);  // Phase 0 research probe: weapon_reload / player_footstep arrival
     Filmmaker::EasterEggs_OnGameEvent(event);      // deduped per userid / per chapter
     Filmmaker::EventFx_OnGameEvent(event);         // deduped per trigger / tick
+    Filmmaker::NativeUi_OnGameEvent(event);        // deduped by tick, kind and text
 
     if(g_b_on_game_event) SendGameEvent(event);
 

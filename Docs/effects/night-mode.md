@@ -4,7 +4,7 @@ Exposure control over a demo, plus a preset row that makes exposure read as a ti
 Exposure alone only makes the same map darker.
 
 - Module: `AfxHookSource2/Filmmaker/World/NightMode.{cpp,h}`
-- UI: CONFIG → LOOK → **SUN & EXPOSURE** (`Panorama/ConfigHudLightingTabJs.h`)
+- UI: CONFIG → LOOK → **SUN & EXPOSURE** (native UI, `Ui/Sections/`)
 - Command: `mirv_filmmaker world exposure …`
 - Status: SHIPPED, verified in-demo
 
@@ -168,8 +168,8 @@ CONFIG → EFFECTS → Lighting, card `TIME OF DAY`:
 - The tooltip on the Exposure label explains that it pins the tonemapper and does not dim the
   screen. That distinction explains why it composites correctly in a render.
 
-State round-trips through `ConfigHud::BuildStateJson` as `exposure` alone. The panel matches it
-against each preset's value client-side, so a console change shows in the panel on the next frame.
+The native UI reads the state as `exposure` alone and matches it against each preset's value, so a
+console change shows in the panel on the next frame.
 
 ---
 

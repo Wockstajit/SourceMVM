@@ -1,0 +1,250 @@
+// Fills Ui::RenderModel from the render workspace's own state document, Render_BuildStateJson(): the
+// one the Panorama page read every frame. Reading it here keeps the native Render section equal to the
+// old page by construction, and reaches the parts the features keep private (the queue, the earlier takes,
+// the kill feed names and the matte roster) through the same JSON they already publish.
+//
+// Called on the main thread once a frame, like every Model fill. The document is rebuilt each time: a
+// control reads the value it just wrote back on the next frame, so a cached copy would make a dragged
+// slider jump. It is parsed only when its text changed, which on most frames it has not: the parse and
+// the model's strings cost more than building the text.
+
+#include "UiModelFill.h"
+
+#include "../../Config/FilmmakerSettingsStore.h"
+#include "../../Platform/JsonParser.h"
+#include "../../Render/RenderCommand.h"
+#include "../../Render/RenderResolution.h"
+
+#include <cstdlib>
+#include <string>
+#include <utility>
+
+namespace Filmmaker {
+namespace Ui {
+
+namespace {
+
+int Int(const JsonValue& o, const char* key, int def = 0) {
+	const JsonValue* v = o.Find(key);
+	return v ? v->AsInt(def) : def;
+}
+
+float Flt(const JsonValue& o, const char* key, float def = 0.0f) {
+	const JsonValue* v = o.Find(key);
+	return v ? (float)v->AsNumber((double)def) : def;
+}
+
+// The state document writes some flags as true / false and some as 0 / 1.
+bool Flag(const JsonValue& o, const char* key, bool def = false) {
+	const JsonValue* v = o.Find(key);
+	if (!v) return def;
+	if (v->type == JsonValue::Type::Number) return v->number != 0.0;
+	return v->AsBool(def);
+}
+
+std::string Str(const JsonValue& o, const char* key, const char* def = "") {
+	const JsonValue* v = o.Find(key);
+	return v ? v->AsString(def) : std::string(def);
+}
+
+} // namespace
+
+// What the document does not carry: the remembered range mode and the window's size.
+static void FillOutside(RenderModel& r) {
+	{
+		// The mode chosen last time (`settings ui render.range`), restored once by the section.
+		const std::string kept = FilmmakerSettings_UiString("render.range", "");
+		r.rememberedRange = kept.empty() ? -1 : std::atoi(kept.c_str());
+	}
+	// The window the game is drawn in: what a render is the size of. The Panorama page measured its own
+	// root panel; the swap chain is the same size as the window the native UI is drawn over.
+	unsigned w = 0, h = 0;
+	if (RenderResolution_SwapChainSize(w, h) && w > 16 && h > 16) {
+		r.out.windowW = (int)w;
+		r.out.windowH = (int)h;
+	}
+}
+
+void FillRenderModel(RenderModel& out) {
+	static std::string s_last;
+	std::string text = Render_BuildStateJson();
+	if (text == s_last) {
+		FillOutside(out);
+		return;
+	}
+	JsonValue root;
+	if (!JsonParse(text, root)) {
+		s_last.clear();
+		out = RenderModel();
+		return;
+	}
+	s_last = std::move(text);
+	RenderModel r;
+
+	// ---- the job and the range
+	r.jobActive = Flag(root, "jobActive");
+	r.sessionState = Int(root, "sessionState");
+	r.fatalCount = Int(root, "fatalCount");
+	r.warnCount = Int(root, "warnCount");
+	r.firstFatal = Str(root, "firstFatal");
+	r.framesExact = Int(root, "framesExact");
+	r.rangeMode = Int(root, "rangeMode");
+	r.startTick = Int(root, "startTick");
+	r.endTickExclusive = Int(root, "endTickExclusive");
+	r.resOk = Flag(root, "resOk");
+	r.resStart = Int(root, "resStart");
+	r.resEnd = Int(root, "resEnd");
+	r.demoStart = Int(root, "demoStart", -1);
+	r.demoEnd = Int(root, "demoEnd", -1);
+
+	// ---- the camera
+	r.cameraSource = Int(root, "cameraSource");
+	r.extension = Int(root, "extension");
+	if (const JsonValue* a = root.Find("avail")) {
+		r.avail.pathKeys = Int(*a, "pathKeys");
+		r.avail.pathSel = Int(*a, "pathSel", -1);
+		r.avail.followReady = Flag(*a, "followReady");
+		r.avail.spectating = Flag(*a, "spectating");
+	}
+
+	// ---- the output
+	if (const JsonValue* o = root.Find("out")) {
+		r.out.folder = Str(*o, "folder");
+		r.out.folderPending = Flag(*o, "folderPending");
+		r.out.project = Str(*o, "project", "mvm_render");
+		r.out.format = Str(*o, "format", "mp4");
+		r.out.formatName = Str(*o, "formatName");
+		r.out.formatNote = Str(*o, "formatNote");
+		r.out.formatOk = Flag(*o, "formatOk", true);
+		r.out.fps = Int(*o, "fps", 60);
+		r.out.captureFps = Int(*o, "captureFps", r.out.fps);
+		r.out.encoder = Int(*o, "encoder", 2);
+		r.out.speed = Int(*o, "speed", 0);
+		r.out.crf = Int(*o, "crf", 14);
+		r.out.bitrateKbps = Int(*o, "bitrateKbps");
+		r.out.nvenc = Int(*o, "nvenc", 2);
+		r.out.nvencNote = Str(*o, "nvencNote");
+		r.out.reshade = Int(*o, "reshade");
+		r.out.sceneW = Int(*o, "sceneW");
+		r.out.sceneH = Int(*o, "sceneH");
+		r.out.monitorW = Int(*o, "monitorW");
+		r.out.monitorH = Int(*o, "monitorH");
+	}
+	// ---- the passes
+	if (const JsonValue* p = root.Find("pass")) {
+		r.pass.hud = Int(*p, "hud");
+		r.pass.cameraData = Flag(*p, "cameraData", true);
+		r.pass.aeScale = Flt(*p, "aeScale", 1.0f);
+		r.pass.aeOrigin = Flag(*p, "aeOrigin", true);
+		r.pass.killFeed = Flag(*p, "killFeed");
+		r.pass.blood = Flag(*p, "blood", true);
+		r.pass.keySky = Flag(*p, "keySky");
+		if (const JsonValue* k = p->Find("key"))
+			for (size_t i = 0; i < 3 && i < k->arr.size(); ++i) r.pass.key[i] = k->arr[i].AsInt();
+		r.pass.depthNear = Flt(*p, "depthNear", 8.0f);
+		r.pass.depthFar = Flt(*p, "depthFar", 4096.0f);
+		if (const JsonValue* pv = p->Find("preview")) {
+			r.pass.previewType = Str(*pv, "type", "beauty");
+			r.pass.previewElements = Str(*pv, "elements", "all");
+		}
+		if (const JsonValue* list = p->Find("list"))
+			for (const JsonValue& e : list->arr) {
+				RenderModel::Pass pass;
+				pass.type = Str(e, "type");
+				pass.elements = Str(e, "elements");
+				pass.stream = Str(e, "stream");
+				r.pass.list.push_back(std::move(pass));
+			}
+		r.pass.rendersPerFrame = Int(*p, "rendersPerFrame");
+	}
+
+	// ---- the running job
+	if (const JsonValue* g = root.Find("prog")) {
+		r.prog.curTick = Int(*g, "curTick");
+		r.prog.framesDone = Int(*g, "framesDone");
+		r.prog.framesTotal = Int(*g, "framesTotal");
+		r.prog.percent = Int(*g, "percent");
+		r.prog.passes = Int(*g, "passes");
+		r.prog.rendersPerFrame = Int(*g, "rendersPerFrame");
+		r.prog.phase = Str(*g, "phase");
+		r.prog.lastError = Str(*g, "lastError");
+		r.prog.takeDir = Str(*g, "takeDir");
+	}
+
+	// ---- the chime, the queue and the earlier takes
+	if (const JsonValue* s = root.Find("sound")) {
+		r.soundOn = Flag(*s, "on", true);
+		r.soundVolume = Int(*s, "volume", 60);
+	}
+	if (const JsonValue* q = root.Find("queue")) {
+		r.queueRunning = Flag(*q, "running");
+		if (const JsonValue* items = q->Find("items"))
+			for (const JsonValue& e : items->arr) {
+				RenderModel::QueueItem it;
+				it.camera = Str(e, "camera");
+				it.player = Str(e, "player");
+				it.keys = Int(e, "keys");
+				it.start = Int(e, "start");
+				it.end = Int(e, "end");
+				it.fps = Int(e, "fps", 60);
+				it.format = Str(e, "format");
+				it.passes = Int(e, "passes");
+				it.status = Str(e, "status");
+				it.note = Str(e, "note");
+				r.queue.push_back(std::move(it));
+			}
+	}
+	if (const JsonValue* takes = root.Find("takes"))
+		for (const JsonValue& e : takes->arr) {
+			RenderModel::Take t;
+			t.when = Str(e, "when");
+			t.status = Str(e, "status");
+			t.start = Int(e, "start");
+			t.end = Int(e, "end");
+			t.fps = Int(e, "fps", 60);
+			t.frames = Int(e, "frames");
+			t.format = Str(e, "format");
+			if (const JsonValue* ps = e.Find("passes")) t.passes = (int)ps->arr.size();
+			r.takes.push_back(std::move(t));
+		}
+
+	// ---- the kill feed: [real name, shown name] per player
+	if (const JsonValue* k = root.Find("killFeed")) {
+		r.killFeedOnlyWatched = Flag(*k, "only");
+		r.killFeedWatched = Str(*k, "watched");
+		if (const JsonValue* players = k->Find("players"))
+			for (const JsonValue& e : players->arr) {
+				if (e.arr.size() < 2) continue;
+				RenderModel::KillFeedPlayer p;
+				p.name = e.arr[0].AsString();
+				p.shown = e.arr[1].AsString();
+				r.killFeedPlayers.push_back(std::move(p));
+				if ((int)r.killFeedPlayers.size() >= RenderModel::kKillFeedRows) break;
+			}
+	}
+
+	// ---- the per-player matte
+	if (const JsonValue* m = root.Find("playerMatte")) {
+		r.matteController = Int(*m, "controller", -1);
+		r.matteName = Str(*m, "name");
+		r.matteHighlight = Flag(*m, "highlight");
+		r.matteDim = Flt(*m, "dimWorld");
+		r.matteDesat = Flt(*m, "desatWorld");
+		r.matteOutline = Flt(*m, "outline");
+		if (const JsonValue* players = m->Find("players"))
+			for (const JsonValue& e : players->arr) {
+				RenderModel::MattePlayer p;
+				p.controller = Int(e, "controller", -1);
+				p.team = Int(e, "team");
+				p.alive = Flag(e, "alive", true);
+				p.name = Str(e, "name");
+				r.mattePlayers.push_back(std::move(p));
+			}
+	}
+
+	FillOutside(r);
+	out = std::move(r);
+}
+
+} // namespace Ui
+} // namespace Filmmaker

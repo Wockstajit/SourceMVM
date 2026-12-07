@@ -1,7 +1,7 @@
 # Follow / Attached camera UI
 
 The Follow inspector is in the camera editor (`mirv_filmmaker editor on`). Its implementation is
-[CameraEditorFollowInspectorJs.h](../../AfxHookSource2/Filmmaker/Panorama/CameraEditorFollowInspectorJs.h).
+[FollowSection.cpp](../../AfxHookSource2/Filmmaker/Ui/Sections/FollowSection.cpp) in the native UI.
 
 ## Modes and settings
 
@@ -87,6 +87,5 @@ complete JSON state in encoded chunks, including active-mode settings, `targetDe
 `deathElapsed`, and attachment diagnostics. Player rows include `userId` for pairing a target with demo
 death events.
 
-The editor exposes `$.CamEditor.setInspectorMode('follow')` and `$.CamEditor.setAttachmentMenuOpen(true)`
-for UI inspection. Runtime evidence is written by `mvm_debug start`: `follow.sample`, `follow.deathhold`,
+`mirv_filmmaker ui open camera.follow` opens the Follow section for UI inspection. Runtime evidence is written by `mvm_debug start`: `follow.sample`, `follow.deathhold`,
 and `follow.attach.render`.

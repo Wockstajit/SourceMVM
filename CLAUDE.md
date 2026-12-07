@@ -136,12 +136,14 @@ Deadlock has its own pumps in `AfxHookSource2/Deadlock/DeadlockFrame.cpp`. Panor
 
 ## Panorama UI is JavaScript embedded in C++ headers
 
-Each in-game panel is a `*Hud.cpp` driver plus one or more `*Js.h` headers. Each `*Js.h` body is a raw
-string literal (`R"CFJS( ... )CFJS"`) of Panorama JS, sent through `PanoramaBridge::RunScript`. Large
-panels split into several `Js.h` fragments, for example `ConfigHud.cpp` with `ConfigHudJs.h`,
-`ConfigHudCameraTabJs.h`, and `ConfigHudEffectsTabJs.h`, so each file stays readable.
+CS2's in-demo editor is the native Dear ImGui UI in `AfxHookSource2/Filmmaker/Ui/` (see
+[Docs/ui/native-ui.md](Docs/ui/native-ui.md)). Panorama still draws the main menu, onboarding, the easter
+eggs, the Community header and Deadlock's whole UI. Each of those panels is a `*Hud.cpp` driver plus one
+or more `*Js.h` headers. Each `*Js.h` body is a raw string literal (`R"CFJS( ... )CFJS"`) of Panorama JS,
+sent through `PanoramaBridge::RunScript`. Large panels split into several `Js.h` fragments, for example
+`OnboardingHud.cpp` with `OnboardingJs.h` and `OnboardingScriptJs.h`, so each file stays readable.
 
-- The JS stays ES5-style and registers itself on `$.<Name>`, so C++ can call `$.CamEditor.render()`
+- The JS stays ES5-style and registers itself on `$.<Name>`, so C++ can call `$.MvmOnboarding.render()`
   and similar functions.
 - These headers hold user-visible text. For mojibake, check the source encoding and confirm the
   running DLL includes the latest headers. A stale `.obj` is one possible cause.

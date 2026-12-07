@@ -35,9 +35,11 @@
 #include "../Movie/DemoTimescale.h"
 #include "../Movie/FollowCamera.h"
 #include "../Movie/MovieMode.h"
-#include "../Panorama/CameraEditorHud.h"
-#include "../Panorama/GraphEditorExperimentHud.h"
+#include "../Movie/GameHudView.h" // a live non-Beauty plate hides the game HUD (override)
+#include "../Movie/GraphExpHost.h" // graph drive, released when a source takes the camera
+#include "../Ui/Host/NativeUiHost.h" // NativeUi_IsOpen (the Render workspace of the native shell)
 #include "../Demo/DemoHeaderReader.h"
+#include "../Demo/DemoScan.h"
 #include "../Demo/PlayingDemoPath.h"
 
 #include "../../ClientEntitySystem.h" // AfxGetSpectatedPawnIndex (POV source availability)
@@ -50,6 +52,8 @@
 
 #include <sstream>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <string>
 
 extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
@@ -126,8 +130,8 @@ bool Render_IsModalOpen() { return s_modalOpen; }
 void Render_SetModalOpen(bool open) {
 	// Render is an all-UI workspace. A completed job can restore a camera mode that normally
 	// returns the mouse to CS2; opening (or re-opening) Render must always hand it back to
-	// Panorama so dropdowns and output controls are physically clickable.
-	if (open && CameraEditor_Active())
+	// the UI so dropdowns and output controls are physically clickable.
+	if (open && (CameraEditor_Active() || NativeUi_IsOpen()))
 		CameraEditor_SetCursorMode(true);
 	if (s_modalOpen == open)
 		return;
@@ -175,9 +179,9 @@ void Render_ApplyLivePreview() {
 	// live view of any other plate hides it as well. The HUD's own bottom shading laid a dark gradient
 	// over the white gun of a live Depth + Gun only view, which the render never had (tester report).
 	if (live.type != PassType::Beauty || e != VisibleElements::Everything)
-		CameraEditorHudRef().SetHudViewOverride(CameraEditorHud::HudView::HideAll);
+		GameHudView_SetOverride(GameHudView::HideAll);
 	else
-		CameraEditorHudRef().ClearHudViewOverride();
+		GameHudView_ClearOverride();
 }
 
 bool Render_IsCancelRequested() { return RenderSessionRef().IsCancelRequested(); }
@@ -250,11 +254,16 @@ static bool ResolveRangeForDisplayImpl(RenderRange& out) {
 		out.endTickExclusive = cp.Markers()[sel + 1].tick + 1;
 		return true;
 	}
-	case RenderRangeMode::CurrentRound:
-		// Round boundaries live in the native demo bar's round markers; the timeline JS
-		// resolves the span and pushes it back through "render setrange". Until then the
-		// stored ticks are whatever was last pushed (invalid while still 0/0).
-		return s_range.Valid();
+	case RenderRangeMode::CurrentRound: {
+		// The round the playhead is in (between two rounds, the one that just ended), from the
+		// demo scan (Demo/DemoScan.h). A job copies the ticks when it starts.
+		int tick = 0;
+		DemoRound round;
+		if (!g_MirvTime.GetCurrentDemoTick(tick) || !DemoScan_RoundAt(tick, round)) return false;
+		out.startTick = round.startTick;
+		out.endTickExclusive = round.endTick + 1;
+		return true;
+	}
 	case RenderRangeMode::CustomTicks:
 		return s_range.Valid();
 	}
@@ -339,21 +348,85 @@ const char* Render_GetValidationString() {
 	return result.Token();
 }
 
+namespace {
+
+// While `mvm_debug` runs, times each piece of Render_BuildStateJson and logs the average and worst per
+// piece every 5 seconds ("ui.render.state"), plus one line at once for any call over 8 ms, so a slow
+// piece is named in the log instead of guessed at.
+struct StateProbe {
+	static constexpr int kPieces = 9;
+	static constexpr const char* kNames[kPieces] = { "range", "bounds", "sizes", "validate", "core", "takes",
+		"queue", "killfeed", "matte" };
+	bool on = false;
+	std::chrono::steady_clock::time_point start, last;
+	double lap[kPieces] = {};
+
+	void Begin() {
+		on = MvmDebugLog_Active();
+		if (on) start = last = std::chrono::steady_clock::now();
+	}
+	void Lap(int i) {
+		if (!on) return;
+		const auto now = std::chrono::steady_clock::now();
+		lap[i] = std::chrono::duration<double, std::micro>(now - last).count();
+		last = now;
+	}
+	void End() {
+		if (!on) return;
+		static double s_sum[kPieces] = {}, s_worst[kPieces] = {};
+		static int s_calls = 0;
+		static auto s_since = std::chrono::steady_clock::now();
+		static auto s_slowAt = std::chrono::steady_clock::time_point();
+		const double total = std::chrono::duration<double, std::micro>(last - start).count();
+		std::string pieces;
+		char buf[48];
+		for (int i = 0; i < kPieces; ++i) {
+			s_sum[i] += lap[i];
+			if (lap[i] > s_worst[i]) s_worst[i] = lap[i];
+			snprintf(buf, sizeof(buf), " %s=%.0f", kNames[i], lap[i]);
+			pieces += buf;
+		}
+		++s_calls;
+		if (total > 8000.0 && last - s_slowAt > std::chrono::seconds(1)) {
+			s_slowAt = last;
+			MvmDebugLog_LinefAlways("ui.render.state.slow", "total=%.0fus%s", total, pieces.c_str());
+		}
+		if (last - s_since < std::chrono::seconds(5)) return;
+		pieces.clear();
+		for (int i = 0; i < kPieces; ++i) {
+			snprintf(buf, sizeof(buf), " %s=%.0f/%.0f", kNames[i], s_sum[i] / s_calls, s_worst[i]);
+			pieces += buf;
+			s_sum[i] = s_worst[i] = 0.0;
+		}
+		MvmDebugLog_LinefAlways("ui.render.state", "%d calls, avg/worst us:%s", s_calls, pieces.c_str());
+		s_calls = 0;
+		s_since = last;
+	}
+};
+
+} // namespace
+
 // The whole render-workspace state as one JSON object, for the Camera Editor state bridge.
 // Lives here rather than in CameraEditorHud so the HUD file does not have to know the render
 // model's field set (it already carries camera path, follow, cosmetics and debug blocks).
 std::string Render_BuildStateJson() {
+	StateProbe probe;
+	probe.Begin();
 	RenderRange resolved;
 	const bool resolvedOk = Render_ResolveRangeForDisplay(resolved);
+	probe.Lap(0);
 	int demoStart = -1, demoEnd = -1;
 	Render_GetDemoBounds(demoStart, demoEnd);
+	probe.Lap(1);
 	const RenderOutputSettings& out = RenderOutputSettingsRef();
 	unsigned sceneW = 0, sceneH = 0;
 	RenderResolution_SceneTargetSize(sceneW, sceneH);
 	int monitorW = 0, monitorH = 0;
 	RenderResolution_MonitorSize(monitorW, monitorH);
+	probe.Lap(2);
 	const RenderPasses& passes = RenderPassesRef();
 	const RenderValidationResult v = ValidateCurrentJob();
+	probe.Lap(3);
 
 	std::ostringstream o;
 	o << "{"
@@ -462,10 +535,16 @@ std::string Render_BuildStateJson() {
 		// The header's SOUND chip and the OUTPUT tab's volume (RenderDoneSound.h).
 		<< ",\"sound\":{\"on\":" << (RenderDoneSound_Enabled() ? "true" : "false")
 		<< ",\"volume\":" << RenderDoneSound_Volume() << "}";
+	probe.Lap(4);
 	RenderTakeHistory_AppendJson(o);
+	probe.Lap(5);
 	RenderQueue_AppendStateJson(o);
+	probe.Lap(6);
 	KillFeed_AppendStateJson(o); // the Passes tab's KILL FEED names and filter
+	probe.Lap(7);
 	RenderPlayerMatte_AppendStateJson(o);
+	probe.Lap(8);
+	probe.End();
 	o << "}";
 	return o.str();
 }
@@ -509,7 +588,6 @@ static void PrintHelp(const char* cmd) {
 		"%s render range full|round|path|segment|custom <start> <endExcl>\n"
 		"%s render in <tick> - set render in point.\n"
 		"%s render out <tick> - set render out point.\n"
-		"%s render setrange <start> <endExcl> - store resolved ticks without changing the mode.\n"
 		"%s render clearrange - clear render range.\n"
 		"%s render validate  - validate current render job.\n"
 		"%s render camera current|pov|thirdperson|free|path|follow\n"
@@ -524,7 +602,7 @@ static void PrintHelp(const char* cmd) {
 		"%s render takes [refresh] - this demo's earlier takes in the output folder, newest first.\n"
 		"%s render import <n> - start from take n's settings: range, camera, passes, fps, format.\n"
 		"%s render waitpresent 0|1 - diagnostic: 1 forces r_wait_on_present while recording (the old behaviour).\n"
-		, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
+		, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
 }
 
 // The chime a job plays when it ends (RenderDoneSound.h): the workspace header's bell and volume.
@@ -587,12 +665,18 @@ static void RunRangeCommand(int argc, advancedfx::ICommandArgs* args, const char
 		}
 	} else if (0 == _stricmp(mode, "round")) {
 		s_range.mode = RenderRangeMode::CurrentRound;
-		// Zero the ticks: the timeline JS resolves the current round from the native round
-		// markers and pushes it back via "render setrange" (see CameraTimelineJs). Starting
-		// invalid keeps stale ticks from another mode posing as the round span.
-		s_range.startTick = 0;
-		s_range.endTickExclusive = 0;
-		advancedfx::Message("%s: range CurrentRound (resolves from the timeline round markers).\n", cmd);
+		// The span resolves from the playhead and the demo scan's rounds whenever it is read;
+		// the stored ticks only show the round it is in now.
+		RenderRange now;
+		if (ResolveRangeForDisplayImpl(now)) {
+			s_range.startTick = now.startTick;
+			s_range.endTickExclusive = now.endTickExclusive;
+			advancedfx::Message("%s: range CurrentRound (%d .. %d).\n", cmd, now.startTick, now.endTickExclusive - 1);
+		} else {
+			s_range.startTick = 0;
+			s_range.endTickExclusive = 0;
+			advancedfx::Warning("%s: range CurrentRound: the playhead is not in a round yet (or the round scan is still running).\n", cmd);
+		}
 	} else if (0 == _stricmp(mode, "path")) {
 		if (SetCameraPathRange(cmd) && s_camera != RenderCameraSource::CameraPath) {
 			// Rendering the path's span means rendering the path.
@@ -738,7 +822,7 @@ static void RunStatusCommand(const char* cmd) {
 // UI cursor on so the workspace stays clickable.
 void Render_ApplyCameraSourceLive(RenderCameraSource src, const char* cmd) {
 	FollowCamera& fc = FollowCameraRef();
-	GraphEditorExperimentHud& ge = GraphEditorExperimentHudRef();
+	GraphExpHost& ge = GraphExpHostRef();
 	MovieMode& mm = MovieModeRef();
 	CameraPath& cp = CameraPathRef();
 
@@ -1147,10 +1231,11 @@ void Render_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 	const char* sub = args->ArgV(2);
 
 	if (0 == _stricmp(sub, "open")) {
-		// The workspace lives inside the Camera Editor; "open" outside it would set state for a
-		// UI that does not exist and make the console path diverge from what a user can see.
-		if (!CameraEditor_Active()) {
-			advancedfx::Warning("%s: open the Camera Editor first (\"%s editor on\"), then Render.\n", cmd, cmd);
+		// The workspace lives inside the editor (the native shell's Render workspace); "open" outside
+		// it would set state for a UI that does not exist and make the console path diverge from what
+		// a user can see.
+		if (!CameraEditor_Active() && !NativeUi_IsOpen()) {
+			advancedfx::Warning("%s: open the editor first (\"%s ui open render\"), then Render.\n", cmd, cmd);
 			return;
 		}
 		// Through the setter, not the flag: Render_SetModalOpen also arms the NVENC probe, and
@@ -1188,27 +1273,6 @@ void Render_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 		s_customInTick = -1;
 		s_customOutTickExclusive = -1;
 		advancedfx::Message("%s: render range cleared.\n", cmd);
-	} else if (0 == _stricmp(sub, "setrange")) {
-		// Store concrete ticks WITHOUT changing the mode. The timeline JS uses this to push
-		// the CurrentRound span it resolved from the native round markers back into C++ state.
-		if (argc < 5) {
-			advancedfx::Warning("usage: %s render setrange <startTick> <endTickExclusive>\n", cmd);
-			return;
-		}
-		s_range.startTick = atoi(args->ArgV(3));
-		s_range.endTickExclusive = atoi(args->ArgV(4));
-		// CameraTimelineJs re-pushes this while the round highlight is live, so log only real
-		// changes. A round span that never lands, or lands then gets overwritten by a stale
-		// push, is exactly what this line is for.
-		if (MvmDebugLog_Active()) {
-			static int s_lastStart = -999, s_lastEnd = -999;
-			if (s_range.startTick != s_lastStart || s_range.endTickExclusive != s_lastEnd) {
-				s_lastStart = s_range.startTick; s_lastEnd = s_range.endTickExclusive;
-				MvmDebugLog_Linef("ui.render.setrange", "pushback mode=%d ticks=%d..%d valid=%d",
-					(int)s_range.mode, s_range.startTick, s_range.endTickExclusive,
-					s_range.Valid() ? 1 : 0);
-			}
-		}
 	} else if (0 == _stricmp(sub, "validate")) {
 		RunValidateCommand(cmd);
 	} else if (0 == _stricmp(sub, "camera")) {

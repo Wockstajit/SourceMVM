@@ -6,12 +6,13 @@
   Drives the live build over the CS2 netcon REPL to verify:
     * Free cam moves while the demo is PAUSED, and the demo
       tick does NOT advance (Feature 1).
-    * The native Panorama director HUD panel shows/hides and
+    * The native UI's MOVIE DIRECTOR card shows/hides and
       reports the right mode/pause state (Feature 2).
 
-  It reads the director HUD's own state JSON (camera pos + demo
-  tick) via 'mirv_filmmaker hud_eval', so the only manual part
-  is physically moving the camera during a short wait window -
+  It reads the native UI's HUD model through
+  'mirv_filmmaker ui status' (the "hud movie:" and "camera:"
+  lines, Ui/Host/NativeUiHost.cpp), so the only manual part is
+  physically moving the camera during a short wait window -
   the assertions (pos changed / tick frozen) are automated.
 
   PREREQ:
@@ -62,19 +63,35 @@ function Send([string]$cmd, [double]$sec = 1.0) {
     return Drain $sec
 }
 
-# Read the director HUD state JSON (set on #MovieHudRoot by C++) from the HUD JS context.
-$readStateJs = "var p=`$('#MovieHudRoot');`$.Msg('[MV] '+(p?p.GetAttributeString('state','none'):'nopanel')+'\n');"
+# Read the HUD model from 'mirv_filmmaker ui status':
+#   hud movie: shown 1 mode free ownFreeCam 1 playing 1 paused 0 tick 1234 speed 1.000
+#   camera: pos 1.00 2.00 3.00 ang 4.00 5.00 6.00 fov 90.00
+$num = '(-?[0-9.]+)'
 function ReadState() {
-    $txt = Send ('mirv_filmmaker hud_eval "' + $readStateJs + '"') 1.4
-    $m = [regex]::Match($txt, '\[MV\]\s+(\{.*\})')
+    $txt = Send 'mirv_filmmaker ui status' 1.4
+    $m = [regex]::Match($txt, 'hud movie: shown (\d) mode (\w+) ownFreeCam (\d) playing (\d) paused (\d) tick (-?\d+) speed ' + $num)
     if (-not $m.Success) { return $null }
-    try { return ($m.Groups[1].Value | ConvertFrom-Json) } catch { return $null }
+    $c = [regex]::Match($txt, "camera: pos $num $num $num ang $num $num $num fov $num")
+    if (-not $c.Success) { return $null }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    return [pscustomobject]@{
+        shown   = ($m.Groups[1].Value -eq '1')
+        mode    = $m.Groups[2].Value
+        freecam = ($m.Groups[3].Value -eq '1') -or ($m.Groups[2].Value -eq 'free')
+        playing = ($m.Groups[4].Value -eq '1')
+        paused  = ($m.Groups[5].Value -eq '1')
+        tick    = [int]$m.Groups[6].Value
+        speed   = [double]::Parse($m.Groups[7].Value, $inv)
+        ox      = [double]::Parse($c.Groups[1].Value, $inv)
+        oy      = [double]::Parse($c.Groups[2].Value, $inv)
+        oz      = [double]::Parse($c.Groups[3].Value, $inv)
+        pitch   = [double]::Parse($c.Groups[4].Value, $inv)
+        yaw     = [double]::Parse($c.Groups[5].Value, $inv)
+    }
 }
 function ReadVisible() {
-    $js = "var p=`$('#MovieHudRoot');`$.Msg('[MVVIS] '+(p&&p.visible?1:0)+'\n');"
-    $txt = Send ('mirv_filmmaker hud_eval "' + $js + '"') 1.4
-    $m = [regex]::Match($txt, '\[MVVIS\]\s+(\d)')
-    if ($m.Success) { return ($m.Groups[1].Value -eq '1') } else { return $null }
+    $s = ReadState
+    if ($s) { return $s.shown } else { return $null }
 }
 function Shot([string]$name) {
     $out = Join-Path $OutDir $name
@@ -96,7 +113,7 @@ Send 'mirv_input camera 1' 0.8 | Out-Null
 Start-Sleep -Milliseconds 500
 $s0 = ReadState
 if (-not $s0) {
-    Write-Host '[FAIL] Could not read director HUD state. Is a demo loaded and the HUD built? (mirv_filmmaker hud on while in a demo)' -ForegroundColor Red
+    Write-Host '[FAIL] Could not read the HUD model from "mirv_filmmaker ui status". Is a demo loaded?' -ForegroundColor Red
     $client.Close(); exit 1
 }
 Check 'Director HUD reports a demo is playing' ([bool]$s0.playing)
@@ -124,7 +141,7 @@ if ($p0 -and $p1) {
     Write-Host ("      pos/ang delta = {0:N2}; tick {1} -> {2}" -f $d, $p0.tick, $p1.tick)
 }
 Check 'Free cam MOVED while paused (pos/angles changed)' $moved
-Check 'Demo tick did NOT advance while paused' ($p0.tick -eq $p1.tick)
+Check 'Demo tick did NOT advance while paused' ($p0 -and $p1 -and $p0.tick -ge 0 -and $p0.tick -eq $p1.tick)
 Check 'Still paused after moving (not unpaused)' ([bool]$p1.paused)
 if (-not $moved) { Write-Host '      (If this failed: did you actually move WASD/mouse during the wait?)' -ForegroundColor DarkYellow }
 
@@ -148,7 +165,7 @@ Check 'HUD shows on "hud on"' ($visOn -eq $true)
 Write-Host "`n>>> Scroll DOWN to leave free cam (Free -> Third -> Default), ~3s <<<" -ForegroundColor Yellow
 Start-Sleep -Seconds 3
 $m1 = ReadState
-Check 'Camera mode changed via scroll' ($m1 -and ($m1.mode -ne 'Free cam'))
+Check 'Camera mode changed via scroll' ($m1 -and ($m1.mode -ne 'free'))
 Write-Host ("      mode now: {0}; freecam={1}" -f $m1.mode, $m1.freecam)
 
 $client.Close()
@@ -157,11 +174,7 @@ Write-Host "`n=== SUMMARY ===" -ForegroundColor Cyan
 $results | ForEach-Object { Write-Host "  $_" }
 Write-Host "Screenshots in: $OutDir"
 Write-Host "`nManual checks to eyeball: LMB/RMB next/prev player, X = X-ray (free cam OFF)," -ForegroundColor DarkGray
-Write-Host "G = cursor/UI, panel placement (middle-right), and repeat at a larger resolution." -ForegroundColor DarkGray
+Write-Host "G = cursor/UI, panel placement, and repeat at a larger resolution." -ForegroundColor DarkGray
 $fail = ($results | Where-Object { $_ -like 'FAIL*' }).Count
 if ($fail -eq 0) { Write-Host "`nALL AUTOMATED CHECKS PASSED" -ForegroundColor Green; exit 0 }
 else { Write-Host "`n$fail CHECK(S) FAILED" -ForegroundColor Red; exit 1 }
-
-
-
-

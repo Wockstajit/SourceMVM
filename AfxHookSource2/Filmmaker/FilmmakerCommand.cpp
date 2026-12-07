@@ -8,7 +8,6 @@
 #include "EasterEggs/EasterEggs.h"
 #include "EasterEggs/Osu/OsuGame.h"
 #include "Onboarding/Onboarding.h"
-#include "Movie/TimelineDock.h"
 #include "Demo/DemoLibrary.h"
 #include "Demo/DemoEntry.h"
 #include "Demo/DemoProjectStore.h"
@@ -17,13 +16,11 @@
 #include "../hlaeFolder.h"
 #include "Panorama/FilmmakerMenu.h"
 #include "Panorama/PanoramaBridge.h"
-#include "Panorama/CameraTimelineHud.h"
-#include "Panorama/UiLayout.h"
+#include "Ui/Host/UiLayoutSetting.h" // "layout": the native UI's Studio / Viewfinder choice
+#include "Ui/Host/NativeUiHost.h"// "ui": CS2's native UI; "editor" / "config" open its workspaces
 #include "Localization/Localization.h"
 #include "Input/Keybinds.h"
-#include "Panorama/CameraEditorHud.h"
-#include "Panorama/ConfigHud.h"
-#include "Panorama/GraphEditorExperimentHud.h"
+#include "Movie/GraphExpHost.h" // GraphEditor_RunCommand
 #include "PlayMenu/PlayMenuHud.h"
 #include "Community/CommunityHud.h"
 #include "Community/ToolVersion.h"
@@ -57,8 +54,10 @@
 #include "Movie/NervousSystem.h" // "nervous": post-death reactions on the ground
 #include "Movie/MethodActing.h"   // "methodacting": fire squint + idle blinking on living players
 #include "Movie/MovieMode.h"
+#include "Debug/MvmDebugLog.h"
 #include "Movie/DemoEndHold.h"
 #include "Movie/PlaybackLoop.h"
+#include "Movie/TimelineCues.h"   // "cue": named marks on the native timeline's ruler
 #include "Movie/DemoTimescale.h"
 #include "Movie/DemoScrub.h"
 #include "Demo/DemoKeyframes.h"
@@ -162,11 +161,13 @@ void PrintHelp(const char* cmd) {
 		"mirv_filmmaker camtracks [...] - more cameras per demo (Cam A, Cam B, ...) and the cuts between them (run for sub-help).\n"
 		"%s editor [on|off|toggle] - dedicated CAMERA EDITOR workspace (preview + inspector + graph editor).\n"
 		"%s editor scale [on|off|toggle] - TRUE scaled preview viewport (whole frame shrunk, not a crop).\n"
-		"%s dock [native|timeline|toggle] - shared bottom dock: Regular timeline (CS2's bar) or TIMELINE (camera + scene keys).\n"
-		"%s layout [workspace|modular|toggle] - panels docked beside a scaled preview, or movable windows opened from a bar along the top.\n"
+		"%s layout [studio|viewfinder|toggle] - the UI's panels docked around the framed game (Studio), or glass cards over the full-screen game (Viewfinder).\n"
+		"mirv_filmmaker ui open [camera|config|render|<section key>] | close | toggle [..] | status - the native filmmaker UI in a demo.\n"
+		"mirv_filmmaker ui flag <id> 0|1 | value <id> <n> - set a native panel's state (open a group, pick a card: value config.look.card 5).\n"
+		"mirv_filmmaker cue add <tick> [name] | remove <tick> | rename <tick> [name] | clear | list - named marks on the timeline ruler.\n"
 		"%s editor hud [hidden|game|full|cycle] - game UI behind the editor: hide all, in-game (the player's own HUD: round radar, their crosshair, no spectator panels), or full.\n"
 		"%s editor debug [on|off|toggle] - viewport/HUD debug overlay (window/render-target/viewport numbers; compare vs normal game viewport).\n"
-		"%s config [on|off|toggle] - lightweight CONFIG panel (general UI / display settings, no camera tools).\n"
+		"%s config [on|off|toggle] - the native UI's CONFIG workspace (a demo or a private match).\n"
 		"%s viewfx sway|deadzone [<0-150>|off] - viewmodel-feel modifiers, as an intensity percent.\n"
 		"%s smoothview [...] - Smooth View camera module: aim follow, breathing, tilt, fall/jump (run for sub-help).\n"
 		"%s aimresample [on|off|lag|state] - rebuild the demo's recorded aim into a continuous per-frame signal (fixes viewmodel/crosshair jitter).\n"
@@ -188,7 +189,7 @@ void PrintHelp(const char* cmd) {
 		"%s render [...] - camera-editor render workflow (status, range, camera, start, cancel; run for sub-help).\n"
 		"%s window [...] - free window resizing + the live size/aspect-ratio readout (run for sub-help).\n"
 		"%s onboarding [...] - Clippy's onboarding tutorial prototype, also mvm_onboarding (run status for state).\n"
-		, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd
+		, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd
 	);
 }
 
@@ -393,6 +394,9 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 		const size_t n = Filmmaker::Library().UnhideAll();
 		advancedfx::Message("mirv_filmmaker: restored %zu removed demo(s).\n", n);
 		Filmmaker::RequestRescan();
+	} else if (0 == _stricmp(sub, "ui") && argc >= 3) {
+		// CS2's native UI: open [camera|config|render] | close | toggle | status (Ui/Host/NativeUiHost.h).
+		Filmmaker::NativeUi_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "ui")) {
 		Filmmaker::Menu().RequestShow();
 		advancedfx::Message("mirv_filmmaker: opening demos page (must be in a demo/map).\n");
@@ -422,18 +426,6 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 		Filmmaker::Menu().RequestEval(js);
 		advancedfx::Message("mirv_filmmaker: queued ui_eval (%zu chars).\n", js.size());
 	} else if (0 == _stricmp(sub, "hud")) {
-		if (argc >= 3 && 0 == _stricmp(args->ArgV(2), "rate")) {
-			if (argc >= 4) {
-				char* end = nullptr;
-				const long hz = strtol(args->ArgV(3), &end, 10);
-				if (!end || end == args->ArgV(3) || *end || hz < 0 || hz > 60) {
-					advancedfx::Warning("usage: %s hud rate <0..60 Hz; 0 = every frame>\n", cmd); return;
-				}
-				Filmmaker::MovieHud_SetReadoutRate((unsigned)hz);
-			}
-			advancedfx::Message("mirv_filmmaker: HUD readouts %u Hz (0 = every frame); input and visibility remain immediate.\n", Filmmaker::MovieHud_ReadoutRate());
-			return;
-		}
 		// Show/hide the in-game movie-director help/status panel.
 		// Bind it to a key, e.g.  bind "h" "mirv_filmmaker hud toggle"
 		const char* arg = (argc >= 3) ? args->ArgV(2) : "toggle";
@@ -441,12 +433,6 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 		else if (0 == _stricmp(arg, "off") || 0 == _stricmp(arg, "0")) Filmmaker::MovieHud_Set(false);
 		else Filmmaker::MovieHud_Toggle();
 		advancedfx::Message("mirv_filmmaker: movie HUD %s.\n", Filmmaker::MovieHud_Visible() ? "shown" : "hidden");
-	} else if (0 == _stricmp(sub, "hud_eval")) {
-		if (argc < 3) { advancedfx::Warning("usage: %s hud_eval <panorama js>\n", cmd); return; }
-		std::string js;
-		for (int i = 2; i < argc; ++i) { if (i > 2) js += ' '; js += args->ArgV(i); }
-		Filmmaker::MovieHud_Eval(js);
-		advancedfx::Message("mirv_filmmaker: queued hud_eval (%zu chars).\n", js.size());
 	} else if (0 == _stricmp(sub, "speedbar")) {
 		// Inline demo-bar speed buttons; off restores the native timescale dropdown.
 		const char* arg = (argc >= 3) ? args->ArgV(2) : "toggle";
@@ -468,6 +454,15 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 		// NOT named "hud" -- that subcommand already exists above and toggles only the
 		// movie-director CONTROLS card, so a second "hud" branch here was simply unreachable.
 		Filmmaker::HudBlackout_RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "xray")) {
+		// The X-ray chip: on / off / toggle. Goes through MovieMode so the X key and the chip share one state
+		// (a bare spec_show_xray left the chip reading "off" forever, so it could only ever turn X-ray on).
+		Filmmaker::MovieMode& mm = Filmmaker::MovieModeRef();
+		const char* how = argc >= 3 ? args->ArgV(2) : "toggle";
+		const bool on = 0 == _stricmp(how, "on") || 0 == strcmp(how, "1") ? true
+			: 0 == _stricmp(how, "off") || 0 == strcmp(how, "0") ? false : !mm.GetXray();
+		mm.SetXray(on);
+		if (Filmmaker::MvmDebugLog_Active()) Filmmaker::MvmDebugLog_Linef("movie.xray", "chip -> %s", on ? "on" : "off");
 	} else if (0 == _stricmp(sub, "mouse")) {
 		Filmmaker::MouseCapture_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "window")) {
@@ -497,6 +492,8 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 	} else if (0 == _stricmp(sub, "loop")) {
 		// Playback loop region. Deliberately NOT the render or export range -- see PlaybackLoop.h.
 		Filmmaker::PlaybackLoop_RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "cue")) {
+		Filmmaker::TimelineCues_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "marker")) {
 		Filmmaker::Marker_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "camtl")) {
@@ -519,8 +516,8 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 	} else if (0 == _stricmp(sub, "props")) {
 		Filmmaker::Props_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "layout")) {
-		// WORKSPACE (the panels docked beside a scaled preview) or MODULAR (a header bar along the
-		// top and the panels as movable windows over the full-screen game). Panorama/UiLayout.h.
+		// The native UI's Studio (docked around the framed game) or Viewfinder (glass cards over the
+		// full-screen game). Ui/Host/UiLayoutSetting.h keeps the stored choice.
 		Filmmaker::UiLayout_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "keybind")) {
 		// Rebindable shortcuts (Input/Keybinds.h).
@@ -529,17 +526,24 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 		// The language of the panels: a CS2 language id, or auto to follow the game
 		// (Localization/Localization.h).
 		Filmmaker::Localization_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "dock")) {
-		// The shared bottom dock (REGULAR TIMELINE / CAMERA / GRAPH). One verb, because one dock
-		// is shown by the Camera Editor, the CONFIG panel and the Render workspace.
-		Filmmaker::TimelineDock_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "editor")) {
 		// Dedicated camera-editor workspace. Bind it to a key, e.g.
 		//   bind "F9" "mirv_filmmaker editor toggle"
-		Filmmaker::CameraEditor_RunCommand(argc, args, cmd);
+		// `editor render` opens the native UI's Render workspace (on/off/toggle reach it through
+		// CameraEditor_Set).
+		if (!Filmmaker::NativeUi_HandleEditorVerb(argc >= 3 ? args->ArgV(2) : nullptr))
+			Filmmaker::CameraEditor_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "config")) {
-		// Lightweight CONFIG panel: general UI / game-display settings only (no camera tools).
-		Filmmaker::ConfigHud_RunCommand(argc, args, cmd);
+		// In a demo or a private match, on/off/toggle open the native UI's Config workspace.
+		const char* what = argc >= 3 ? args->ArgV(2) : "toggle";
+		if (!Filmmaker::NativeUi_HandleConfigVerb(what)) {
+			if (0 == _stricmp(what, "on") || 0 == _stricmp(what, "open") || 0 == _stricmp(what, "1")
+				|| 0 == _stricmp(what, "off") || 0 == _stricmp(what, "close") || 0 == _stricmp(what, "0")
+				|| 0 == _stricmp(what, "toggle") || 0 == _stricmp(what, "customize"))
+				advancedfx::Message("mirv_filmmaker: the editor opens in a demo or a private match.\n");
+			else
+				advancedfx::Warning("%s config: unknown action '%s' (on|off|toggle).\n", cmd, what);
+		}
 	} else if (0 == _stricmp(sub, "settings")) {
 		Filmmaker::FilmmakerSettings_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "viewfx")) {
