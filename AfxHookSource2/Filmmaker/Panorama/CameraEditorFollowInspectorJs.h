@@ -217,8 +217,25 @@ R"EDJS(
       function (value) { if (value) cmd('mirv_filmmaker follow bone ' + value); },
       T('Bone or attachment the camera mounts to. Read off the selected entity, so the list '
       + 'changes with the target. Head follows the skull bone; Eyes follows the view. '
-      + 'Weapon switches keep your saved mount and retry it when the gun returns.'));
-    var attachDrop = folAttachRow.drop, attachRow = folAttachRow.row;
+      + 'Weapon switches keep your saved mount and retry it when the gun returns.'),
+      T('Pick'), function () { cmd('mirv_filmmaker follow picker open'); });
+    var attachDrop = folAttachRow.drop, attachRow = folAttachRow.row, folPickBtn = folAttachRow.side;
+    // Attached only: the mount's heading without its pitch and roll (FollowLevelMount), so a
+    // camera on the head or a hand turns with the player but never nods or tilts with them.
+    var folLevelAim = edSwitchTile(folTargetPage, T('Lock vertical aim'),
+      T('The camera turns with the player but never tilts up, down or sideways with the mount.'),
+      function () {
+        var f = st && st.follow;
+        cmd('mirv_filmmaker follow levelaim ' + ((f && f.levelAim) ? 0 : 1));
+      });
+    // Attached to a player only: a camera closer than the body part's radius slides along its own
+    // view axis to the edge of it (FollowApplyClearance), so it never ends up inside the model.
+    var folClearance = edSwitchTile(folTargetPage, T('Keep clear of the body'),
+      T('A camera too close to the body part it rides moves forward or back along its view until it is clear.'),
+      function () {
+        var f = st && st.follow;
+        cmd('mirv_filmmaker follow clearance ' + ((f && f.clearance !== false) ? 0 : 1));
+      });
     function renderAttachmentMenu(f) {
       var options = [];
       if (f && f.attachPoints && f.attachPoints.length) options = f.attachPoints;
@@ -241,7 +258,14 @@ R"EDJS(
       var hasCurrent = false;
       for (var oi = 0; oi < options.length; oi++) if (options[oi].id === f.attachment) hasCurrent = true;
       if (f && f.attachment && !hasCurrent) {
-        options.unshift({ id: f.attachment, label: T('{0} (saved; unavailable here)', f.attachment), kind: '', valid: false });
+        // A bone picked on the body, or a point of the held gun, is not in the attachment list; it
+        // names its joint or point instead.
+        var folBone = folBoneMountName(f.attachment), folGun = folGunMountName(f.attachment);
+        options.unshift(folBone
+          ? { id: f.attachment, label: T('Bone: {0}', folBoneLabel(folBone)), kind: '', valid: true }
+          : folGun
+          ? { id: f.attachment, label: T('Gun: {0}', folGunLabel(folGun)), kind: '', valid: true }
+          : { id: f.attachment, label: T('{0} (saved; unavailable here)', f.attachment), kind: '', valid: false });
       }
       var opts = [];
       for (var j = 0; j < options.length; j++) {
@@ -495,6 +519,13 @@ R"EDJS(
       // Attach point (attach mode only).
       attachRow.visible = attachModeOn;
       if (attachModeOn) renderAttachmentMenu(f);
+      // The Bone Picker reads a player's skeleton, so it is offered on player mounts only.
+      folPickBtn.visible = attachModeOn && f.type === 0;
+      btnEnable(folPickBtn, f.type === 0 && f.targetIndex >= 0 && !(f.picker && f.picker.open));
+      folLevelAim.row.visible = attachModeOn;
+      folLevelAim.set(!!f.levelAim);
+      folClearance.row.visible = attachModeOn && f.type === 0;
+      folClearance.set(f.clearance !== false);
 
       var ad = f.attachDebug || {};
       attachDebugText.visible = !!(f.debug && attachModeOn && ad.active);

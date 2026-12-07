@@ -9,6 +9,7 @@
 #include "../Movie/ScrubFrameCache.h" // the transport's Cache toggle
 #include "../Movie/HudBlackout.h" // F8: clear every overlay
 #include "../Movie/KillFeed.h" // the death notices' shown names and filter
+#include "../Movie/BonePicker.h" // the picker clears the gameplay HUD while open
 
 #include "PanoramaFindPanel.h"
 #include "PanoramaPerfProbe.h"
@@ -240,6 +241,9 @@ std::string CameraTimelineHud::BuildStateJson() {
 	// off this one flag, so the clean screen is decided in one place.
 	o << ",\"blackout\":" << (HudBlackout_Active() ? "true" : "false");
 	o << ",\"hudView\":\"" << CameraEditor_HudViewName() << "\"";
+	// The Bone Picker clears the gameplay HUD while it is open, so the player and the dots on them
+	// are not covered by the health bar, the inventory or the radar.
+	o << ",\"bonePicker\":" << (BonePicker_IsOpen() ? "true" : "false");
 	// CS2's own "draw with the HUD off" switches (HudBlackout.h): the hidden views keep the kill feed
 	// or the radar while its switch is 1.
 	// A No HUD render with the Kill feed switch on keeps the feed the same way (RenderPasses::killFeed).
