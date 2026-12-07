@@ -182,6 +182,13 @@ add_test(NAME TakesMathTests COMMAND TakesMathTests)
 
 # --- Camera, keyframes, graph & animation core ---
 
+add_executable(CamMarkerPickMathTests
+    ../Automation/tests/cam-marker-pick-math-tests.cpp
+    Filmmaker/Movie/CamMarkerPickMath.h
+)
+target_compile_features(CamMarkerPickMathTests PRIVATE cxx_std_17)
+add_test(NAME CamMarkerPickMathTests COMMAND CamMarkerPickMathTests)
+
 add_executable(FollowCameraMathTests
     ../Automation/tests/follow-camera-math-tests.cpp
     Filmmaker/Movie/FollowCameraMath.cpp

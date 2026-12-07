@@ -53,6 +53,7 @@ they disagree, follow the intent, then update the implementation and the documen
 | Map lights, collision and shadow casters (native extraction on map load) | [`map-data-extraction.md`](effects/map-data-extraction.md) |
 | Deadlock port | [`deadlock/README.md`](deadlock/README.md) |
 | Deadlock deferred audit backlog | [`deadlock/audit-backlog.md`](deadlock/audit-backlog.md) |
+| Counter-Strike: Source port (Source 1 hook) | [`source/README.md`](source/README.md), [`source/port-plan.md`](source/port-plan.md) |
 
 ## Document classes
 
@@ -70,6 +71,8 @@ Every document lives in exactly one of these folders. Nothing but this index sit
 - `Docs/effects/`: ragdolls, world/atmosphere effects, map lighting, and map data extraction.
 - `Docs/deadlock/`: the Deadlock port, with resolved signatures and offsets, the UI style contract,
   and how the Panorama reference is extracted.
+- `Docs/source/`: the Source 1 port, starting with Counter-Strike: Source: build, launch, the hook's
+  command port, and the ordered port plan.
 
 **Rules and operations**
 

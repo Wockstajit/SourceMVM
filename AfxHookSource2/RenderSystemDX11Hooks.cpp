@@ -130,8 +130,8 @@ CRenderCommands g_RenderCommands;
 // g_CampathDrawer; driven through the AfxViewportScaler bridge at the bottom of this file.
 CViewportScaler g_ViewportScaler;
 
-// Standalone fisheye barrel-distortion post-process. Same lifecycle as g_ViewportScaler; driven
-// through the AfxFisheye bridge at the bottom of this file.
+// Standalone fisheye barrel-distortion post-process, applied before the recorder snapshot.
+// Shares the controls and UV mapping with Source 1; device lifecycle matches g_ViewportScaler.
 CFisheyePass g_FisheyePass;
 
 bool g_bEnableReShade = true;
@@ -3698,9 +3698,10 @@ public:
                 const bool lensRuns = beautyEffects && !rainOnly && Filmmaker::LensFx_Active();
                 const bool rainRuns = rainHasWater && (rainOnly || picture);
                 const bool reshadeRuns = beautyEffects && picture && g_ReShadeAdvancedfx.IsConnected() && g_bEnableReShade;
-                // This render also feeds the pass compositor: it reads the scene from before the lens
-                // and before ReShade. Either one alone changes the scene, so either one needs the copy.
-                if ((lensRuns || rainRuns || reshadeRuns) && pLensCommands && pLensCommands->KeepCleanColor) {
+                const bool fisheyeRuns = beautyEffects && Filmmaker::Fisheye_Enabled();
+                // This render also feeds the pass compositor: it reads the scene from before the lens,
+                // the fisheye and ReShade. Any one alone changes the scene, so any one needs the copy.
+                if ((lensRuns || rainRuns || reshadeRuns || fisheyeRuns) && pLensCommands && pLensCommands->KeepCleanColor) {
                     ID3D11Resource* pSceneResource = nullptr;
                     pRenderTargetViews[0]->GetResource(&pSceneResource);
                     if (pSceneResource) {
@@ -3803,6 +3804,10 @@ public:
                         eye, g_ViewPort.MinDepth, g_ViewPort.MaxDepth,
                         actorFeet, actN, f.time, AfxStreams_IsRcording());
                 }
+                // Fisheye is a Beauty effect too. This must precede OnBeforeUi's movie snapshot;
+                // the old BeforeUi2 queue changed only the preview after the recorder had copied it.
+                if(fisheyeRuns)
+                    g_FisheyePass.Apply(pDeviceContext,pRenderTargetViews[0],1.f);
                 // Round heat map: a placement aid painted on the floor after the lens, so it stays
                 // sharp. It sits out recordings (the scene objects tab is where it is switched on).
                 {
@@ -9207,45 +9212,6 @@ namespace AfxViewportScaler {
 
 } // namespace AfxViewportScaler
 
-// --- Fisheye bridge --------------------------------------------------------------------------
-// Same request/push contract as AfxViewportScaler above: the Filmmaker module on the main/UI
-// thread only publishes a request; the BeforeUi2 push happens on the engine
-// thread. Runs BEFORE the viewport-scaler push (see RenderSystemDX11_EngineThread_Prepare) so
-// a scaled Config/editor preview shows the distortion inside the preview rect. Unlike the
-// scaler, this pass is NOT gated on recording: the fisheye is a look effect that should bake
-// into captures.
-namespace AfxFisheye {
-
-    static std::mutex s_RequestMutex;
-    static bool s_Active = false;
-    static float s_Strength = 1.0f;
-
-    void SetRequest(bool active, float strength) {
-        std::unique_lock<std::mutex> lock(s_RequestMutex);
-        s_Active = active;
-        s_Strength = strength;
-    }
-
-    void EngineThread_RunFrame() {
-        bool active; float strength;
-        {
-            std::unique_lock<std::mutex> lock(s_RequestMutex);
-            active = s_Active;
-            strength = s_Strength;
-        }
-
-        if (!active || !g_FisheyePass.Ready())
-            return;
-
-        CFisheyePass* pass = &g_FisheyePass;
-        g_RenderCommands.EngineThread_GetCommands().BeforeUi2.Push(
-            [pass, strength](ID3D11DeviceContext* pDeviceContext, ID3D11RenderTargetView* pTarget) {
-                pass->Apply(pDeviceContext, pTarget, strength);
-            });
-    }
-
-} // namespace AfxFisheye
-
 const wchar_t * AfxStreams_GetTakeDir() {
     return g_AfxStreams.GetTakeDir();
 }
@@ -9311,10 +9277,6 @@ void RenderSystemDX11_EngineThread_Prepare() {
             }
         }
     }
-
-    // Queue this frame's fisheye pass next, so a scaled
-    // Config/editor preview blit below snapshots the already-distorted frame.
-    AfxFisheye::EngineThread_RunFrame();
 
     // Queue this frame's camera-editor scaled-preview blit (if requested + not recording).
     AfxViewportScaler::EngineThread_RunFrame();

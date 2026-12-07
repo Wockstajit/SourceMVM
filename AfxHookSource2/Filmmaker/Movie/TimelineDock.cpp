@@ -25,8 +25,8 @@ DockHost g_host = DockHost::None;
 
 // Design dock heights (Docs/panorama/panorama_ui_guide.md), ribbon included: the dock is
 // bottom-anchored and its height changes per tab. TIMELINE is the 440px dock under the 36px ribbon.
-constexpr int kHeightNative = 126;
-constexpr int kRibbonHeight = 36;
+constexpr int kHeightNative = kTimelineDockHeightNative;
+constexpr int kRibbonHeight = kTimelineDockRibbonHeight;
 std::atomic<int> g_bodyHeight{ kTimelineDockBodyMax };
 
 // The Camera Editor outranks CONFIG: it is the workspace that owns the whole screen, and opening

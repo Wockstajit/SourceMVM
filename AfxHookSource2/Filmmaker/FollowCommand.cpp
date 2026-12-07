@@ -5,9 +5,7 @@
 // Movie/FollowCamera.h).
 
 #include "Movie/FollowCamera.h"
-#include "Movie/FollowTargetProviders.h"
-#include "Movie/BonePicker.h"
-#include "Debug/MvmDebugLog.h"
+#include "Movie/FollowCameraHost.h"
 #include "FilmmakerCommandUtil.h"
 
 #include "../../Shared/AfxConsole.h"
@@ -26,10 +24,12 @@ std::string MountNameArg(int argc, advancedfx::ICommandArgs* args) {
 	for (int i = 3; i < argc; ++i) name += args->ArgV(i);
 	return name;
 }
-// A switch argument: 1 / on / true turn it on, anything else off. atoi alone read "on" as 0, so
-// `follow rtsample on` switched render-time sampling OFF.
-bool SwitchArg(const char* value) {
-	return atoi(value) != 0 || 0 == _stricmp(value, "on") || 0 == _stricmp(value, "true");
+bool ParseBoolArg(const char* raw, bool current, bool* out) {
+	if (!raw || !out) return false;
+	if (0 == _stricmp(raw, "1") || 0 == _stricmp(raw, "on") || 0 == _stricmp(raw, "true")) { *out = true; return true; }
+	if (0 == _stricmp(raw, "0") || 0 == _stricmp(raw, "off") || 0 == _stricmp(raw, "false")) { *out = false; return true; }
+	if (0 == _stricmp(raw, "toggle")) { *out = !current; return true; }
+	return false;
 }
 } // namespace
 
@@ -124,37 +124,71 @@ void Follow_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 		follow.SelectEvent(atoi(a3));
 	}
 	else if (0 == _stricmp(action, "campose")) follow.PrintCamPose();
-	else if (0 == _stricmp(action, "targetprobe")) {
-		const auto& state = follow.State();
-		auto* pawn = EntityAt(state.targetEntityIndex);
-		const char* points[] = { "entity", "eyes", "head", "chest", "pelvis", "feet",
-			"forward", "facemask", "primary", "c4", "pistol", "weapon_hand_R", "weapon_hand_L", "leg_L", "leg_R" };
-		for (const char* point : points) {
-			const auto resolved = ResolveAttachTransform(pawn, state.targetEntityIndex, FollowTargetType::Player, point);
-			const unsigned index = pawn ? pawn->LookupAttachment(point) : 0;
-			advancedfx::Message("[followcam][probe] entity=%d health=%u point=%s index=%u source=%s pos=(%.3f %.3f %.3f)\n",
-				state.targetEntityIndex, pawn ? pawn->GetHealth() : 0, point, index, resolved.source.c_str(), resolved.pos.x, resolved.pos.y, resolved.pos.z);
-			MvmDebugLog_Linef("follow.targetprobe", "entity=%d ptr=%p health=%u point=%s index=%u source=%s valid=%d pos=(%.3f %.3f %.3f)",
-				state.targetEntityIndex, pawn, pawn ? pawn->GetHealth() : 0, point, index, resolved.source.c_str(), resolved.valid,
-				resolved.pos.x, resolved.pos.y, resolved.pos.z);
-		}
-	}
+	else if (0 == _stricmp(action, "targetprobe")) FollowHost_PrintTargetProbe(follow.State().targetEntityIndex);
 	else if (0 == _stricmp(action, "look")) follow.SetLookSmoothing(atof(a3));
 	else if (0 == _stricmp(action, "position")) follow.SetPositionSmoothing(atof(a3));
 	else if (0 == _stricmp(action, "prediction")) follow.SetPrediction(atof(a3));
 	else if (0 == _stricmp(action, "deadzone")) follow.SetDeadzone(atof(a3));
 	else if (0 == _stricmp(action, "maxturn")) follow.SetMaxTurnSpeed(atof(a3));
-	else if (0 == _stricmp(action, "autodead")) follow.SetAutoDisableOnDeath(atoi(a3) != 0);
+	else if (0 == _stricmp(action, "autodead")) {
+		bool v = false;
+		if (!ParseBoolArg(a3, follow.State().autoDisableOnDeath, &v)) {
+			advancedfx::Warning("usage: %s follow autodead on|off|toggle\n", cmd); return;
+		}
+		follow.SetAutoDisableOnDeath(v);
+	}
 	else if (0 == _stricmp(action, "deathhold")) follow.SetDeathHoldSeconds(atof(a3));
-	else if (0 == _stricmp(action, "switchweapon")) follow.SetSwitchToDroppedWeapon(atoi(a3) != 0);
-	else if (0 == _stricmp(action, "switchbomb")) follow.SetSwitchToDroppedBomb(atoi(a3) != 0);
-	else if (0 == _stricmp(action, "hold")) follow.SetHoldLastKnown(atoi(a3) != 0);
+	else if (0 == _stricmp(action, "switchweapon")) {
+		bool v = false;
+		if (!ParseBoolArg(a3, follow.State().switchToDroppedWeaponOnDeath, &v)) {
+			advancedfx::Warning("usage: %s follow switchweapon on|off|toggle\n", cmd); return;
+		}
+		follow.SetSwitchToDroppedWeapon(v);
+	}
+	else if (0 == _stricmp(action, "switchbomb")) {
+		bool v = false;
+		if (!ParseBoolArg(a3, follow.State().switchToDroppedBombOnDeath, &v)) {
+			advancedfx::Warning("usage: %s follow switchbomb on|off|toggle\n", cmd); return;
+		}
+		follow.SetSwitchToDroppedBomb(v);
+	}
+	else if (0 == _stricmp(action, "hold")) {
+		bool v = false;
+		if (!ParseBoolArg(a3, follow.State().holdLastKnownPosition, &v)) {
+			advancedfx::Warning("usage: %s follow hold on|off|toggle\n", cmd); return;
+		}
+		follow.SetHoldLastKnown(v);
+	}
 	else if (0 == _stricmp(action, "attachment")) follow.SetAttachmentName(MountNameArg(argc, args));
-	else if (0 == _stricmp(action, "levelaim")) follow.SetLevelAim(argc >= 4 ? SwitchArg(a3) : !follow.State().levelAim);
-	else if (0 == _stricmp(action, "clearance")) follow.SetClearance(argc >= 4 ? SwitchArg(a3) : !follow.State().clearance);
-	else if (0 == _stricmp(action, "picker")) BonePicker_RunCommand(argc, args, cmd);
-	else if (0 == _stricmp(action, "debug")) follow.SetDebug(atoi(a3) != 0);
-	else if (0 == _stricmp(action, "rtsample")) follow.SetRenderTimeSample(argc >= 4 ? SwitchArg(a3) : true);
+	else if (0 == _stricmp(action, "levelaim")) {
+		bool v = !follow.State().levelAim;
+		if (argc >= 4 && !ParseBoolArg(a3, follow.State().levelAim, &v)) {
+			advancedfx::Warning("usage: %s follow levelaim [on|off|toggle]\n", cmd); return;
+		}
+		follow.SetLevelAim(v);
+	}
+	else if (0 == _stricmp(action, "clearance")) {
+		bool v = !follow.State().clearance;
+		if (argc >= 4 && !ParseBoolArg(a3, follow.State().clearance, &v)) {
+			advancedfx::Warning("usage: %s follow clearance [on|off|toggle]\n", cmd); return;
+		}
+		follow.SetClearance(v);
+	}
+	else if (0 == _stricmp(action, "picker")) FollowHost_PickerCommand(argc, args, cmd);
+	else if (0 == _stricmp(action, "debug")) {
+		bool v = false;
+		if (!ParseBoolArg(a3, follow.Debug(), &v)) {
+			advancedfx::Warning("usage: %s follow debug on|off|toggle\n", cmd); return;
+		}
+		follow.SetDebug(v);
+	}
+	else if (0 == _stricmp(action, "rtsample")) {
+		bool v = true;
+		if (argc >= 4 && !ParseBoolArg(a3, follow.RenderTimeSample(), &v)) {
+			advancedfx::Warning("usage: %s follow rtsample [on|off|toggle]\n", cmd); return;
+		}
+		follow.SetRenderTimeSample(v);
+	}
 	else advancedfx::Warning("%s follow: unknown action '%s'\n", cmd, action);
 }
 

@@ -7,7 +7,7 @@
 //
 // Every control here writes one lens parameter through `mirv_filmmaker lens set <key> <value>`; the
 // keys, ranges and defaults live in one table in Lens/LensFxMath.h and the current values arrive as
-// `st.lens` (Lens/LensFx.cpp, LensFx_AppendStateJson). Nothing in this file knows a range twice:
+// `st.lens` (Lens/LensFxState.cpp, LensFx_AppendStateJson). Nothing in this file knows a range twice:
 // the sliders below repeat the min/max only so the bar has something to draw against -- the
 // backend clamps regardless.
 

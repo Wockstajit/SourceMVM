@@ -4,6 +4,11 @@ The parts of the Render workspace (the Camera Editor's Render tool) that sit out
 passes and the recorder. Passes are in [Render passes](filmmaker_render_passes.md), frame rates in
 [Recording FPS](filmmaker_render_fps.md).
 
+The settings, the console command, validation, the manifest and the previous renders are shared with
+the Counter-Strike: Source hook. Where the games differ, `Render/RenderCommand.cpp` asks the game
+through `Render/RenderHost.h`: CS2 answers in `Render/RenderHostSource2.cpp`, CS:S in its own host
+([CS:S Render workspace](../source/README.md#render-workspace)).
+
 ## Picture size and ReShade
 
 A render is the size of the frame CS2 draws, which is the game window. The Quality setting changes
@@ -186,6 +191,24 @@ mirv_filmmaker render pass killfeed 0|1
 ```
 
 The names belong to the demo that is playing and are dropped when another one loads.
+
+## Counter-Strike: Source
+
+CS:S runs the shared settings, validation, manifest and take history through `RenderHost.h`, with
+its native C++ workspace compiled unchanged into the WebAssembly mockup. Its Range & Camera tab
+uses the same In/Last frame nudges and a whole-demo bar. PASSES has the same 15 valid cells and
+live preview; the job summary groups the selected cells by pass type.
+
+The Source 1 host renders the extra views before simulation advances, captures each with HLAE's
+nodes and writers, then restores Beauty before HLAE's screen recording. It adds a World reference
+draw only when Players Depth or Normal needs it. The host reports its physical render count to
+the shared UI and manifest; CS2 keeps its existing pass plan. Depth uses HLAE's INTZ path, Normal
+shares CS2's reconstruction, and Key defaults to RGB 0,205,0 with a fixed background HDR scale.
+The render driver restores the camera and clock on every outcome, after the return seek lands.
+The render queue, the kill feed, the selected-player matte, the green-screen sky and the PICTURE
+sizes and ReShade note are CS2's: `RenderHostSource2.cpp` answers them, and the CS:S host leaves
+them out.
+See [the CS:S render contract](../source/README.md#render-workspace) for formats and verification.
 
 ## Verification
 
