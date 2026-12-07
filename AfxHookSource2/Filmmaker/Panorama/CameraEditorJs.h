@@ -181,11 +181,14 @@ R"EDJS(
     var confirmTitle = lbl(confirmBox, T('CLEAR ALL CAMERA PATHS?'), S.value, 22);
     confirmTitle.style.fontWeight = 'bold'; confirmTitle.style.letterSpacing = '2px';
     confirmTitle.style.horizontalAlign = 'center'; confirmTitle.style.marginBottom = '14px';
-    var confirmBody = lbl(confirmBox, T('This deletes every path camera/keyframe for this demo.'), S.label, 14);
+    var confirmBody = lbl(confirmBox, T('This deletes every camera key of the path for this demo.'), S.label, 14);
     confirmBody.style.horizontalAlign = 'center'; confirmBody.style.marginBottom = '22px';
     var confirmActions = mk('Panel', confirmBox); confirmActions.style.flowChildren = 'right';
     confirmActions.style.horizontalAlign = 'center';
     var confirmAction = null;
+    // Set while the marker card borrowed this dialog (api.confirmClear): the editor is closed then,
+    // and the closed-editor branch of render must not take the dialog straight back down.
+    var confirmFromHud = false;
     function showEditorConfirm(action) {
       confirmAction = action;
       confirmOverlay.visible = true;
@@ -194,11 +197,12 @@ R"EDJS(
     function hideEditorConfirm() {
       confirmOverlay.visible = false;
       confirmAction = null;
+      confirmFromHud = false;
       root.SetAttributeString('confirmopen', '0');
     }
     function showClearConfirm() {
       confirmTitle.text = T('CLEAR ALL CAMERA PATHS?');
-      confirmBody.text = T('This deletes every path camera/keyframe for this demo.');
+      confirmBody.text = T('This deletes every camera key of the path for this demo.');
       // Restated because SCENE KEYS borrows this dialog and rewrites the verb (skConfirm).
       confirmYes.__lbl.text = T('Yes, clear all');
       showEditorConfirm(function () { cmd('mirv_filmmaker camtl clear'); });
@@ -288,7 +292,7 @@ R"EDJS(
       publish: root,
       modular: function () { return !!(st && st.modular); },
       marginBottom: BOTTOM_H + 16,
-      accent: S.freeze,          // Editor Settings owns the theme BLUE, not the editor's gold
+      accent: S.accent,          // the editor's gold, like the rest of the editor
       debugTag: 'camsettings',
       debugOn: function () { return mvmDebugOn(); },
       debugState: function () { return 'en=' + (st && st.enabled) + ' cur=' + (st && st.cursor); },
@@ -570,6 +574,44 @@ R"EDJS(
     }
     // No MOUSE: UI/GAME chip: where you click decides it (Movie/UiClickMath.h). The preview is
     // GAME, everything else is UI.
+)EDJS"
+R"EDJS(
+    // TRUE VIEW and X-RAY on the header (UI audit E1, 2026-12): True View changes what the video
+    // shows, and it used to live only three clicks deep in the gear popup. The chips drive the
+    // same cvars the popup does (EditorSettingsPopupJs.h) and light in the accent while on; the
+    // rest of the popup's settings stay in the gear.
+    function edViewChip(text, tip, cvar, onClick) {
+      var b = edChip(text, onClick);
+      b.__tip = tip;   // btn()'s own hover handler shows it (CameraEditorWidgetsJs.h)
+      b.__cvar = cvar; b.__on = null;
+      return b;
+    }
+    var trueViewChip = edViewChip(T('TRUE VIEW'),
+      T('Smooths demo playback by predicting players between ticks (cl_demo_predict). It changes what the video shows.'),
+      'cl_demo_predict', function () {
+        var p = rdInt('cl_demo_predict');
+        cmd('cl_demo_predict ' + (p > 0 ? 0 : 1));
+        edViewChipsSync(true);
+      });
+    var xrayChip = edViewChip(T('X-RAY'), T('See players through walls (spec_show_xray).'),
+      'spec_show_xray', function () {
+        cmd('spec_show_xray ' + (rdInt('spec_show_xray') ? 0 : 1));
+        edViewChipsSync(true);
+      });
+    var edViewChipTick = 0;
+    function edViewChipsSync(force) {
+      // The cvars are read every 15th frame, not every frame: the console can change them too.
+      if (!force && (++edViewChipTick % 15) !== 1) return;
+      var chips = [trueViewChip, xrayChip];
+      for (var i = 0; i < chips.length; i++) {
+        var c = chips[i], on = rdInt(c.__cvar) > 0;
+        if (c.__on === on) continue;
+        c.__on = on;
+        c.__brBase = on ? S.accent : S.btnBorder;
+        c.__fgBase = on ? S.accent : S.label;
+        btnVisual(c);
+      }
+    }
     // Exit fully closes the editor and restores the native CS2 demo bar. The bottom-panel switch
     // (Camera Timeline / Graph) lives in the persistent bottom tab bar, not here.
     var exitBtn = edChip(T('ESC EXIT'), function () { cmd('mirv_filmmaker editor close'); });
@@ -643,7 +685,7 @@ R"EDJS(
     edBodyRow.style.height = 'fill-parent-flow(1.0)'; edBodyRow.style.marginTop = '14px';
     var edRailHost = mk('Panel', edBodyRow); edRailHost.hittest = false; edRailHost.hittestchildren = true;
     edRailHost.style.flowChildren = 'down';
-    edRailHost.style.width = UI.rail.w + 'px'; edRailHost.style.height = '100%';
+    edRailHost.style.width = mvmRailW(INSPECTOR_W) + 'px'; edRailHost.style.height = '100%';
     edRailHost.style.paddingRight = UI.rail.padR + 'px';
     edRailHost.style.borderRight = '1px solid #ffffff12';
     edRailHost.style.overflow = 'clip';
@@ -673,6 +715,24 @@ R"EDJS(
       if (edRailScrollY < 0) edRailScrollY = 0;
       var px = Math.round(edRailScrollY);
       if (px !== edRailAppliedY) { edRailAppliedY = px; r.host.style.marginTop = (-px) + 'px'; }
+      edRailCueSync(viewH, contH, maxY);
+    }
+    // The rail's scroll cue (UI audit E2, 2026-12): the Scene Keys rail ran off the bottom with
+    // nothing to say more groups were below. A thin track on the rail's edge shows while its rows
+    // overflow, with a thumb for where the view is.
+    var edRailCueSeen = '';
+    function edRailCueSync(viewH, contH, maxY) {
+      var show = maxY > 0.5 && viewH > 0 && contH > 0;
+      var th = show ? Math.max(24, viewH * (viewH / contH)) : 0;
+      var ty = show ? (viewH - th) * (edRailScrollY / maxY) : 0;
+      var sig = show ? (Math.round(th) + ':' + Math.round(ty)) : 'off';
+      if (sig === edRailCueSeen) return;
+      edRailCueSeen = sig;
+      edRailCue.style.backgroundColor = show ? '#ffffff10' : S.clear;
+      edRailCueThumb.visible = show;
+      if (!show) return;
+      edRailCueThumb.style.height = Math.round(th) + 'px';
+      edRailCueThumb.style.marginTop = Math.round(ty) + 'px';
     }
     // Takes the notch when the pointer is over a rail that overflows; false hands it to the pane.
     function edRailWheel(n) {
@@ -684,6 +744,15 @@ R"EDJS(
       edRailApplyScroll();
       return true;
     }
+    // The cue column sits on the rail's right edge and takes its 4px out of the gap to the pane, so
+    // the pane keeps its width.
+    var edRailCue = mk('Panel', edBodyRow); edRailCue.hittest = false;
+    edRailCue.style.width = '4px'; edRailCue.style.height = '100%';
+    edRailCue.style.marginLeft = '-4px'; edRailCue.style.borderRadius = '2px';
+    edRailCue.style.flowChildren = 'down'; edRailCue.style.backgroundColor = S.clear;
+    var edRailCueThumb = mk('Panel', edRailCue); edRailCueThumb.hittest = false;
+    edRailCueThumb.style.width = '100%'; edRailCueThumb.style.borderRadius = '2px';
+    edRailCueThumb.style.backgroundColor = '#ffffff73'; edRailCueThumb.visible = false;
     scrollView = mk('Panel', edBodyRow);
     scrollView.style.width = 'fill-parent-flow(1.0)';
     scrollView.style.height = '100%';
@@ -1075,10 +1144,19 @@ R"EDJS(
       if (preview3d) applyPreview();
       return previewState();
     };
+    var lastStateRaw = null, lastCatalogRaw = null, sceneCatalog = [];
     api.render = function () {
       var raw = root.GetAttributeString('state', '');
       if (!raw) { root.visible = false; return; }
-      try { st = JSON.parse(raw); } catch (e) { return; }
+      if (raw !== lastStateRaw) { try { st = JSON.parse(raw); lastStateRaw = raw; } catch (e) { return; } }
+      edViewChipsSync(false);
+      // The scene-key catalog arrives on its own attribute (CameraEditorHud.cpp) and is parsed only
+      // when it changes; skCatalog() still reads it from st.sceneKeys.catalog.
+      var catalogRaw = root.GetAttributeString('skcatalog', '');
+      if (catalogRaw !== lastCatalogRaw) {
+        try { sceneCatalog = catalogRaw ? JSON.parse(catalogRaw) : []; lastCatalogRaw = catalogRaw; } catch (e2) {}
+      }
+      if (st.sceneKeys) st.sceneKeys.catalog = sceneCatalog;
       // Track the operator's column width before anything lays out against it this frame. While
       // the grip is being dragged it owns the value and the stored one is stale by a frame.
       if (!edGripBusy && typeof st.inspW === 'number' && st.inspW > 0) edInspW = Math.floor(st.inspW);
@@ -1126,7 +1204,7 @@ R"EDJS(
 	customizeBtn.visible = false;
 	renderBtnEl.visible = false;
 	actionRow.visible = false;
-        if (confirmOverlay.visible) hideEditorConfirm();
+        if (confirmOverlay.visible && !confirmFromHud) hideEditorConfirm();
         catcherTop.hittest = catcherBottom.hittest = catcherLeft.hittest = catcherRight.hittest = false;
         tag.visible = false;
         backdrop.visible = false;
@@ -1287,7 +1365,7 @@ R"EDJS(
                                       bottomClear: mvmWinDockClear(st.bottomMode, st.dockH) });
       var edWantZ = edWin.zIndex();
       if (edWantZ !== edRootZ) { edRootZ = edWantZ; root.style.zIndex = edWantZ; }
-      if (inspectorW !== edLayoutW) { edLayoutW = inspectorW; edRelayout(); }
+      if (inspectorW !== edLayoutW) { edLayoutW = inspectorW; edRailHost.style.width = mvmRailW(inspectorW) + 'px'; edRelayout(); }
       edGrip.place(inspectorW);
       inspector.style.width = inspectorW + 'px';
       // RENDER / CUSTOMIZE PLAYER: built once from UI.col.w, so they need re-sizing with the rest.
@@ -1402,6 +1480,8 @@ R"EDJS(
         // Centre the shrunk preview in the available area so the black letterbox is even on
         // all sides instead of pinned to one edge with one fat gap.
         var ox = areaX0 + Math.floor((areaW - pw) / 2); if (ox < areaX0) ox = areaX0;
+        // Centred vertically too, in every workspace. Pinning it to the dock (tried in the UI
+        // audit) pushed a tall window's whole spare height into one band above the preview.
         var oy = Math.floor((areaH - ph) / 2); if (oy < 0) oy = 0;
         var rgt = ox + pw, bot = oy + ph; // preview right / bottom edges (root space)
         if (renderWorkspaceOpen) {
@@ -1591,6 +1671,8 @@ R"EDJS(
       if (typeof custOverlay !== 'undefined' && custOverlay && custOverlay.visible) { closeCustomize(); return 'customize'; }
       return '';
     };
+    // The marker card's Remove All asks with this same dialog (UI audit E4: one confirm style).
+    api.confirmClear = function () { showClearConfirm(); confirmFromHud = true; return 'open'; };
     $.CamEditor = api;
     api.render();
     $.Msg('[editor] camera editor workspace built.\n');

@@ -229,7 +229,7 @@ R"MKJS(
     accentBar.style.width = '3px'; accentBar.style.height = '15px';
     accentBar.style.backgroundColor = S.accent; accentBar.style.borderRadius = '2px';
     accentBar.style.marginRight = '9px'; accentBar.style.verticalAlign = 'center';
-    var title = lbl(titleWrap, T('CAMERA MARKER'), S.accent, 14);
+    var title = lbl(titleWrap, T('CAMERA KEY'), S.accent, 14);
     title.style.fontWeight = 'bold'; title.style.letterSpacing = '1.5px';
     title.style.verticalAlign = 'center';
     title.style.width = 'fill-parent-flow(1.0)';
@@ -257,7 +257,10 @@ R"MKJS(
       v.hittest = false; v.style.fontWeight = 'bold';
       v.style.textAlign = 'center'; v.style.width = '100%';
       v.style.whiteSpace = 'nowrap'; v.style.textOverflow = 'shrink';
-      interactive(btn, function () { cmd(command); });
+      // No command: a read-out. The path-wide settings have one home, the Camera Editor's
+      // inspector (UI audit E7); this card shows them and links there.
+      if (command) interactive(btn, function () { cmd(command); });
+      else { btn.hittest = false; v.style.textAlign = 'right'; }
       return { row: r, btn: btn, val: v };
     }
 
@@ -308,15 +311,16 @@ R"MKJS(
 
     var sec = mkSection(body);
     mkCaption(sec, T('PLAYBACK'));
-    var selSpeedMode = mkSelector(sec, T('Speed mode'), 'mirv_filmmaker marker speedmode cycle');
-    var selInterp = mkSelector(sec, T('Path curve'), 'mirv_filmmaker marker interp cycle');
-    var selTiming = mkSelector(sec, T('Timing (all cameras)'), 'mirv_filmmaker marker timing toggle');
+    // Speed mode, curve, timing and the constant speed belong to the whole path, so they are
+    // read-outs here and are set in the Camera Editor (UI audit E7: they were in four places).
+    // Auto-snap is this card's own behaviour and the segment speed is this key's, so both stay.
+    var selSpeedMode = mkSelector(sec, T('Speed mode'), null);
+    var selInterp = mkSelector(sec, T('Path curve'), null);
+    var selTiming = mkSelector(sec, T('Timing (all cameras)'), null);
     var selAutoSnap = mkSelector(sec, T('Auto-snap to selected'), 'mirv_filmmaker marker autosnap toggle');
 
     // Global Constant Speed (shown only when Speed Mode == Constant).
-    var constStepper = mkStepper(sec, T('Constant speed'),
-      function () { return (st && st.constSpeed != null) ? st.constSpeed : 1.0; },
-      'mirv_filmmaker marker constspeed');
+    var constStepper = mkSelector(sec, T('Constant speed'), null);
 
     // Per-segment multiplier for this marker's OUTGOING segment (shown only when
     // Speed Mode == Per-Segment and this is NOT the last marker).
@@ -327,6 +331,14 @@ R"MKJS(
     // Per-mode explanation / "no outgoing segment" note.
     var expl = lbl(sec, '', S.hint, 11);
     expl.style.marginTop = '3px'; expl.style.whiteSpace = 'normal'; expl.style.width = '100%';
+    // The way to change the read-outs above.
+    var pathLink = mk('Panel', sec);
+    pathLink.style.marginTop = '4px'; pathLink.style.borderRadius = '4px';
+    pathLink.style.paddingTop = '4px'; pathLink.style.paddingBottom = '4px';
+    pathLink.style.paddingLeft = '6px'; pathLink.style.paddingRight = '6px';
+    var pathLinkLbl = lbl(pathLink, T('Edit path settings in the Camera Editor  ›'), S.accent, 12);
+    pathLinkLbl.hittest = false; pathLinkLbl.style.whiteSpace = 'nowrap'; pathLinkLbl.style.textOverflow = 'shrink';
+    interactive(pathLink, function () { cmd('mirv_filmmaker editor on'); });
 
     mkSep(body);
 
@@ -359,14 +371,18 @@ R"MKJS(
       primary: true,
       onClick: function () { cmd('mirv_filmmaker marker reposition'); }
     });
-    var delBtn = mkAction(asec, T('Remove Marker'), {
+    var delBtn = mkAction(asec, T('Remove Camera Key'), {
       accent: S.dangerEdge, fg: S.value,
       onClick: function () { if (st && st.selected >= 0) cmd('mirv_filmmaker marker delete ' + st.selected); }
     });
+    // Asks with the Camera Editor's confirm dialog, the one Clear all uses (UI audit E4: the card
+    // had its own click-again confirm). The click-again fallback is only for a build where the
+    // editor's script did not load.
     var delAllConfirm = false;
-    var delAllBtn = mkAction(asec, T('Remove All Markers'), {
+    var delAllBtn = mkAction(asec, T('Remove All Camera Keys'), {
       accent: S.dangerEdge, fg: S.value,
       onClick: function () {
+        if ($.CamEditor && $.CamEditor.confirmClear) { $.CamEditor.confirmClear(); return; }
         if (!delAllConfirm) {
           delAllConfirm = true;
           delAllBtn.__lbl.text = T('Remove All — click again to confirm');
@@ -380,40 +396,15 @@ R"MKJS(
     delAllBtn.style.marginBottom = '0px';
     function resetDelAll() {
       delAllConfirm = false;
-      delAllBtn.__lbl.text = T('Remove All Markers');
+      delAllBtn.__lbl.text = T('Remove All Camera Keys');
       delAllBtn.__lbl.style.color = S.value;
     }
 
     mkSep(body);
 )MKJS"
 R"MKJS(
-    // ---- control hints, as F8-style [KEY] badge rows ----------------------
-    var hsec = mkSection(body);
-    mkCaption(hsec, T('CONTROLS'));
-    function mkControl(parent, keyText, desc) {
-      var r = mk('Panel', parent);
-      r.hittest = false;
-      r.style.flowChildren = 'right'; r.style.width = '100%';
-      r.style.marginBottom = '4px'; r.style.minHeight = '18px';
-      var badge = mk('Panel', r);
-      badge.hittest = false;
-      badge.style.backgroundColor = S.btnBg; badge.style.borderRadius = '4px';
-      badge.style.paddingTop = '2px'; badge.style.paddingBottom = '2px';
-      badge.style.paddingLeft = '7px'; badge.style.paddingRight = '7px';
-      badge.style.minWidth = '54px'; badge.style.marginRight = '9px';
-      badge.style.verticalAlign = 'center';
-      var bl = lbl(badge, keyText, '#d6dde4ff', 12);
-      bl.style.fontWeight = 'bold'; bl.style.horizontalAlign = 'center';
-      var d = lbl(r, desc, S.label, 12);
-      d.style.width = 'fill-parent-flow(1.0)'; d.style.verticalAlign = 'center';
-      return r;
-    }
-    mkControl(hsec, K('marker.place', 'K'), T('Place a camera marker'));
-    mkControl(hsec, K('path.play', 'J'), T('Play / stop the path from its first key'));
-    mkControl(hsec, K('marker.delete', 'L'), T('Delete the marker you are aiming at'));
-    mkControl(hsec, K('marker.edit', 'F'), T('Open these settings (aim at a marker)'));
-
-    mkSep(body);
+    // (No CONTROLS list here: the Movie Director lists K / J / L / F beside this card, and the
+    // card repeated it word for word, UI audit P3, 2026-12.)
 
     // ---- footer ----------------------------------------------------------
     var foot = mk('Panel', body);
@@ -603,7 +594,7 @@ R"MKJS(
       setOtherUiHidden(((mode === 'previewPlaying' && !s.editorPlay) || mode === 'previewArmed')
         && !!s.hudHidden);
 
-      // Transient notice (e.g. "Need at least 2 camera markers to play path.").
+      // Transient notice (e.g. "Need at least 2 camera keys to play the path.").
       // Shown over everything EXCEPT the open settings card (which has its own
       // inline explanation), so pressing J with too few markers gives clear feedback.
       if (s.notice && !(mode === 'editing' && s.menuOpen)) {
@@ -630,7 +621,7 @@ R"MKJS(
       banner.visible = false; card.visible = true; catcher.visible = true; root.visible = true;
 
       var nn = (s.selected != null && s.selected >= 0) ? (s.selected + 1) : 0;
-      title.text = T('CAMERA MARKER #{0}  ·  {1} TOTAL', nn, s.count);
+      title.text = T('CAMERA KEY #{0}  ·  {1} TOTAL', nn, s.count);
       // The names arrive from C++ in English (CameraPath::SpeedModeName / InterpName) and stay
       // English in every comparison below; only the text shown is translated.
       var SPEED_MODE_NAMES = { 'Manual': T('Manual'), 'Constant': T('Constant'), 'Per-Segment': T('Per-Segment') };
@@ -639,10 +630,6 @@ R"MKJS(
       selInterp.val.text = INTERP_NAMES[s.interp] || s.interp || '-';
       selTiming.val.text = freeze ? T('FREEZE') : T('LIVE');
       selTiming.val.style.color = freeze ? S.freeze : S.accent;
-      ctlSel(selTiming.btn, true,
-        freeze ? S.freeze : S.accent,
-        freeze ? S.freezeSel : S.accentSel,
-        freeze ? S.freezeSelHot : S.accentSelHot);
       selAutoSnap.val.text = s.autoSnap ? T('ON') : T('OFF');
       selAutoSnap.val.style.color = s.autoSnap ? S.accent : S.label;
       ctlSel(selAutoSnap.btn, !!s.autoSnap, S.accent, S.accentSel, S.accentSelHot);
@@ -656,17 +643,12 @@ R"MKJS(
       var perSeg = (sm === 'Per-Segment');
       mulStepper.row.visible = (perSeg && !s.isLast);
 
-      if (!freeze) {
-        expl.text = T('LIVE: the camera follows the replay — markers are hit at their tick/time. Use the speed scrubber for pace. The speed modes shape FREEZE playback.');
-      } else if (sm === 'Manual') {
-        expl.text = T('FREEZE · Manual: each segment’s duration is the tick/time gap to the next marker.');
-      } else if (sm === 'Constant') {
-        expl.text = T('FREEZE · Constant: the whole path glides at one shared speed.');
-      } else if (s.isLast) {
-        expl.text = T('No outgoing segment — the last marker ends the path.');
-      } else {
-        expl.text = T('FREEZE · Per-Segment: this marker controls the move to the next marker.');
-      }
+      // Only the one state worth saying: a last marker has nothing to time. The mode rows above
+      // already name the mode, so it is not explained again here.
+      var explText = (freeze && sm !== 'Manual' && sm !== 'Constant' && s.isLast)
+        ? T('No outgoing segment — the last camera key ends the path.') : '';
+      expl.text = explText;
+      expl.visible = explText !== '';
 
       resetDelAll();
     };

@@ -164,9 +164,10 @@ R"EDJS(
     //                   is changed from the playhead bar pinned at the column's foot), then the
     //                   camera sources as a grid of radio tiles
     //   PASSES          the pass matrix with a View control for showing a pass live in camera,
-    //                   KEYING & DEPTH (greyed until a pass uses it), GAME HUD and the extras
-    //   OUTPUT          DESTINATION (folder + format grid), PICTURE (size + frame rate) and
-    //                   ENCODING (MP4 only)
+    //                   KEYING & DEPTH (greyed until a pass uses it) and GAME HUD
+    //   OUTPUT          DESTINATION (folder + format grid), PICTURE (size + frame rate),
+    //                   ENCODING (MP4 only), EXTRAS (After Effects camera, kill feed, blood),
+    //                   KILL FEED (names and filter) and WHEN THE RENDER ENDS
     // The C++ modal keeps its four tab slots (`render tab 0..3`, Render_GetModalTab): RANGE &
     // CAMERA is slot 0 and also answers slot 1, so every control sends the command it always did.
     var RS_AC = '#aeb4bc', RS_GOLD = '#f0b323';
@@ -191,14 +192,7 @@ R"EDJS(
     var renderTitle = lbl(renderHead, T('RENDER'), S.render, 18);
     renderTitle.style.fontWeight = 'bold'; renderTitle.style.letterSpacing = '2.5px';
     renderTitle.style.verticalAlign = 'center'; renderTitle.style.width = 'fill-parent-flow(1.0)';
-    // The chime when a job ends (RenderDoneSound.h). Like every header chip it says its own state;
-    // the volume is in OUTPUT > WHEN THE RENDER ENDS.
-    var renderSoundChip = mvmChromeChip(renderHead,
-      function (parent, t, f) {
-        return btn(parent, t, f, S.label, { tip: T('Play a sound when a render finishes, a lower one if it fails. Volume: OUTPUT tab.') });
-      },
-      btnVisual, T('SOUND: ON'), function () { cmd('mirv_filmmaker render sound toggle'); });
-    renderSoundChip.id = 'RndSound';
+    // The chime when a job ends has one switch: OUTPUT > WHEN THE RENDER ENDS (audit R14).
     var renderBackBtn = mvmChromeChip(renderHead,
       function (parent, t, f) { return btn(parent, t, f, S.label, { tip: T('Return to the Camera Editor.') }); },
       btnVisual, T('✕ Back'), function () { closeRender(); });
@@ -236,8 +230,8 @@ R"EDJS(
     renderBody.style.overflow = 'squish scroll';
 
     // Pinned footer, a SIBLING of the scroll viewport: a "push to the bottom" spacer inside an
-    // overflow:scroll body put the playhead actions past its edge. Shown on every tab, and since the
-    // body above fills the remaining height, it sits at the same spot whichever tab is open.
+    // overflow:scroll body put the playhead actions past its edge. Shown on RANGE & CAMERA only, the
+    // tab whose range it sets; PASSES and OUTPUT get the height back.
     var renderFooter = mk('Panel', renderSettingsCol);
     renderFooter.style.flowChildren = 'right'; renderFooter.style.width = '100%';
     renderFooter.style.height = 'fit-children';
@@ -454,7 +448,24 @@ R"EDJS(
       if (idx === 2 && (av.pathKeys || 0) < 2) { rsBlockSay(rangeErr, RANGE_BLOCK_REASONS[2]); return; }
       if (idx === 3 && ((av.pathSel == null || av.pathSel < 0) || (av.pathSel + 1 >= (av.pathKeys || 0)))) { rsBlockSay(rangeErr, RANGE_BLOCK_REASONS[3]); return; }
       cmd('mirv_filmmaker render range ' + RANGE_MODE_TOKENS[idx]);
+      // Remembered across sessions (UI audit leftover): the next Render opens on the same choice.
+      cmd('mirv_filmmaker settings ui render.range ' + idx);
     }, { padV: 9, id: 'RsRangeSeg' });
+    // Applied once, the first time Render's state arrives: the remembered choice, unless it is
+    // Custom (its ticks belong to one demo) or the backend cannot take it right now.
+    var rangeRestored = false;
+    function rangeRestore(r) {
+      if (rangeRestored || !st || !st.ui) return;
+      rangeRestored = true;
+      var want = parseInt(st.ui['render.range'], 10);
+      if (!(want >= 0 && want <= 3) || want === (r.rangeMode || 0)) return;
+      var av = r.avail || {};
+      if (want === 2 && (av.pathKeys || 0) < 2) return;
+      if (want === 3 && ((av.pathSel == null || av.pathSel < 0) || (av.pathSel + 1 >= (av.pathKeys || 0)))) return;
+      cmd('mirv_filmmaker render range ' + RANGE_MODE_TOKENS[want]);
+    }
+    // Why the greyed options are unavailable, said without a click.
+    var rangeWhy = rsNote(rangeSec, '', 6); rangeWhy.visible = false;
     var rangeErr = rsBlockBox(rangeSec);
     mvmTourAdd('render.range', rangeSeg.panel); mvmTourAdd('render.range.path', rangeSeg.cells[2]);
 
@@ -618,7 +629,6 @@ R"EDJS(
     var extRow = rsLabeledRow(camSec, T('If the path is shorter than the range'), 200, 12);
     var extSeg = rsSeg(extRow, EXT_ROWS, function (token) { cmd('mirv_filmmaker render extension ' + token); },
       { padV: 7, width: 'fill-parent-flow(1.0)', id: 'RsExtSeg' });
-    var extNote = rsNote(camSec, T('Default is Fail. Silent clamping renders the wrong clip without telling you.'));
 
     // The pinned footer: the playhead and the three actions that act on it.
     var phCol = mk('Panel', renderFooter); phCol.hittest = false;
@@ -865,7 +875,7 @@ R"EDJS(
     }, T('Clear the picked player target.'), true);
     pmClearBtn.style.height = '26px';
     var pmGrid = mk('Panel', pmSec); pmGrid.hittest = false; pmGrid.hittestchildren = true;
-    pmGrid.style.flowChildren = 'right-wrap'; pmGrid.style.width = '100%'; pmGrid.style.marginTop = '6px';
+    pmGrid.style.flowChildren = 'down'; pmGrid.style.width = '100%'; pmGrid.style.marginTop = '6px';
     var pmEmptyNote = rsNote(pmSec, T('Load a demo with players to pick an isolated player matte.'), 4);
     var pmPlayerChips = [], pmRosterSig = '';
     function pmRebuildRoster(pm) {
@@ -877,36 +887,52 @@ R"EDJS(
       pmGrid.RemoveAndDeleteChildren();
       pmPlayerChips = [];
       pmEmptyNote.visible = list.length === 0;
-      for (var i = 0; i < list.length; i++) (function (pl) {
-        var on = pl.controller === sel;
-        var accent = pl.team === 2 ? '#f0b323' : (pl.team === 3 ? '#80bdff' : '#aeb4bc');
-        var chip = mk('Panel', pmGrid);
-        chip.style.height = '28px'; chip.style.flowChildren = 'right';
-        chip.style.paddingLeft = '9px'; chip.style.paddingRight = '10px';
-        chip.style.marginRight = '6px'; chip.style.marginBottom = '6px';
-        chip.style.borderRadius = '3px';
-        var dot = mk('Panel', chip); dot.hittest = false;
-        dot.style.width = '7px'; dot.style.height = '7px'; dot.style.borderRadius = '4px';
-        dot.style.verticalAlign = 'center'; dot.style.marginRight = '6px';
-        dot.style.backgroundColor = pl.alive ? (accent + 'ff') : '#6b7480ff';
-        var nl = lbl(chip, pl.name + (pl.alive ? '' : ' (dead)'), on ? '#0c0e12ff' : S.label, 12);
-        nl.hittest = false; nl.style.fontWeight = 'bold'; nl.style.verticalAlign = 'center';
-        nl.style.whiteSpace = 'nowrap';
-        chip.__on = on;
-        chip.__paint = function (p) {
-          p.style.backgroundColor = p.__on ? (accent + 'ff') : (p.__hot ? '#ffffff18' : '#ffffff0a');
-          p.style.border = '1px solid ' + (p.__on ? (accent + 'ff') : (p.__hot ? '#ffffff40' : (accent + '44')));
-          nl.style.color = p.__on ? '#0c0e12ff' : (p.__hot ? S.value : S.label);
-        };
-        chip.__tipText = T('Isolate {0} for Selected player passes, live highlight, and Effect Nodes.', pl.name);
-        edHoverable(chip, chip.__paint);
-        chip.SetPanelEvent('onactivate', function () {
-          edPressFlash(chip, chip.__paint);
-          cmd('mirv_filmmaker render player pick ' + pl.controller);
-        });
-        chip.__paint(chip);
-        pmPlayerChips.push(chip);
-      })(list[i]);
+      // One row of five per team, T then CT (anyone else after), each chip an equal fifth, so the
+      // roster reads as the two teams. A dead player stays clickable, only dimmed.
+      var teams = [[], [], []];
+      list.forEach(function (pl) { teams[pl.team === 2 ? 0 : pl.team === 3 ? 1 : 2].push(pl); });
+      teams.forEach(function (group) {
+        for (var r = 0; r < group.length; r += 5) {
+          var line = mk('Panel', pmGrid); line.hittest = false; line.hittestchildren = true;
+          line.style.flowChildren = 'right'; line.style.width = '100%'; line.style.marginBottom = '6px';
+          for (var c = 0; c < 5; c++) {
+            if (group[r + c]) pmChip(line, group[r + c], sel, c < 4);
+            else { var gap = mk('Panel', line); gap.hittest = false; gap.style.width = 'fill-parent-flow(1.0)'; if (c < 4) gap.style.marginRight = '6px'; }
+          }
+        }
+      });
+    }
+    function pmChip(line, pl, sel, gapAfter) {
+      var on = pl.controller === sel;
+      var accent = pl.team === 2 ? '#f0b323' : (pl.team === 3 ? '#80bdff' : '#aeb4bc');
+      var chip = mk('Panel', line);
+      chip.style.width = 'fill-parent-flow(1.0)';
+      chip.style.height = '28px'; chip.style.flowChildren = 'right';
+      chip.style.paddingLeft = '8px'; chip.style.paddingRight = '6px';
+      if (gapAfter) chip.style.marginRight = '6px';
+      chip.style.borderRadius = '3px';
+      chip.style.opacity = pl.alive ? '1' : '0.45';
+      var dot = mk('Panel', chip); dot.hittest = false;
+      dot.style.width = '7px'; dot.style.height = '7px'; dot.style.borderRadius = '4px';
+      dot.style.verticalAlign = 'center'; dot.style.marginRight = '6px';
+      dot.style.backgroundColor = pl.alive ? (accent + 'ff') : '#6b7480ff';
+      var nl = lbl(chip, pl.name, on ? '#0c0e12ff' : S.label, 12);
+      nl.hittest = false; nl.style.fontWeight = 'bold'; nl.style.verticalAlign = 'center';
+      nl.style.width = 'fill-parent-flow(1.0)'; nl.style.whiteSpace = 'nowrap'; nl.style.textOverflow = 'ellipsis';
+      chip.__on = on;
+      chip.__paint = function (p) {
+        p.style.backgroundColor = p.__on ? (accent + 'ff') : (p.__hot ? '#ffffff18' : '#ffffff0a');
+        p.style.border = '1px solid ' + (p.__on ? (accent + 'ff') : (p.__hot ? '#ffffff40' : (accent + '44')));
+        nl.style.color = p.__on ? '#0c0e12ff' : (p.__hot ? S.value : S.label);
+      };
+      chip.__tipText = T('Isolate {0} for Selected player passes, live highlight, and Effect Nodes.', pl.name);
+      edHoverable(chip, chip.__paint);
+      chip.SetPanelEvent('onactivate', function () {
+        edPressFlash(chip, chip.__paint);
+        cmd('mirv_filmmaker render player pick ' + pl.controller);
+      });
+      chip.__paint(chip);
+      pmPlayerChips.push(chip);
     }
     var pmHlTog = edSwitchTile(pmSec, T('Highlight picked player in scene'),
       T('Live spotlight preview: dims and desaturates the rest of the shot while keeping the picked player in full colour with an optional rim outline.'),
@@ -917,10 +943,10 @@ R"EDJS(
     var pmHlBox = mk('Panel', pmSec); pmHlBox.hittest = false; pmHlBox.hittestchildren = true;
     pmHlBox.style.flowChildren = 'down'; pmHlBox.style.width = '100%'; pmHlBox.style.marginTop = '4px';
     var pmDimTile = edValueTile(pmHlBox, { label: T('Dim world'), min: 0, max: 100, decimals: 0, unit: '%', fill: RS_GOLD,
-      tip: T('How much to darken everything outside the picked player.'),
+      tip: '',
       onChange: function (v) { cmd('mirv_filmmaker render player highlight dim ' + (v / 100).toFixed(3)); } });
     var pmDesatTile = edValueTile(pmHlBox, { label: T('Desaturate world'), min: 0, max: 100, decimals: 0, unit: '%', fill: RS_AC,
-      tip: T('How much colour to remove from everything outside the picked player.'),
+      tip: '',
       onChange: function (v) { cmd('mirv_filmmaker render player highlight desat ' + (v / 100).toFixed(3)); } });
     var pmOutTile = edValueTile(pmHlBox, { label: T('Edge outline'), min: 0, max: 100, decimals: 0, unit: '%', fill: '#ffcf5cff',
       tip: T('Strength of the highlight rim drawn around the picked player silhouette.'),
@@ -1013,7 +1039,7 @@ R"EDJS(
     var rpDepthNote = rsNote(rkDepthCol, '', 6);
     rpDepthNote.style.fontSize = '11px';
 
-    // GAME HUD, which only applies to Beauty · Everything, and the job-wide extras.
+    // GAME HUD, which only applies to Beauty · Everything. The job-wide extras are on OUTPUT.
     var HUD_MODES = [['none', T('No HUD')], ['game', T('In-game')], ['full', T('Full HUD')]];
     var HUD_SUBS = [T('Clean plate — nothing but the world.'),
                     T("The player's own HUD and crosshair."),
@@ -1028,58 +1054,6 @@ R"EDJS(
         cmd('mirv_filmmaker render pass hud ' + HUD_MODES[idx][0]);
       }, T('Game HUD in the Beauty · Everything pass: {0}.', HUD_MODES[idx][1]), idx === HUD_MODES.length - 1));
     })(hmi);
-    var hudExtras = mk('Panel', hudSec); hudExtras.hittest = false; hudExtras.hittestchildren = true;
-    hudExtras.style.flowChildren = 'down'; hudExtras.style.width = '100%'; hudExtras.style.marginTop = '4px';
-    var camDataTog = edSwitchTile(hudExtras, T('After Effects camera'), T('Saves camera_aftereffects.jsx with the take. Run it in After Effects (File > Scripts > Run Script File) for a comp with this shot\'s camera on every frame, so 3D layers sit in the shot without a camera track.'), function () {
-      cmd('mirv_filmmaker render pass cameradata ' + ((st && st.render && st.render.pass && st.render.pass.cameraData) ? 0 : 1));
-    });
-    // Advanced: how the AE comp's world is scaled and where it starts.
-    var aeGroup = mk('Panel', hudExtras); aeGroup.hittest = false; aeGroup.hittestchildren = true;
-    aeGroup.style.flowChildren = 'down'; aeGroup.style.width = '100%'; aeGroup.style.marginLeft = '14px';
-    var aeScaleTile = edValueTile(aeGroup, { label: T('Scale'), min: 0.01, max: 100, decimals: 2, unit: 'px/u', fill: S.value,
-      tip: T('After Effects pixels per Source unit. 1 keeps the map at its own size; a player is 72 units tall.'),
-      onChange: function (v) { if (isFinite(v) && v >= 0.01 && v <= 100) cmd('mirv_filmmaker render pass aescale ' + v); } });
-    var aeOriginTog = edSwitchTile(aeGroup, T('Start at the origin'), T('On: the first frame\'s camera sits at [0, 0, 0], so new 3D layers land in front of it. Off: map coordinates, the same for every take of the demo.'), function () {
-      cmd('mirv_filmmaker render pass aeorigin ' + ((st && st.render && st.render.pass && st.render.pass.aeOrigin === false) ? 1 : 0));
-    });
-    var killFeedTog = edSwitchTile(hudExtras, T('Kill feed'), T('With No HUD, the clean plate keeps the kill feed. In-game and Full HUD always have it.'), function () {
-      cmd('mirv_filmmaker render pass killfeed ' + ((st && st.render && st.render.pass && st.render.pass.killFeed) ? 0 : 1));
-    });
-    var bloodTog = edSwitchTile(hudExtras, T('Blood'), T('Off: no blood appears during the render, in any pass.'), function () {
-      cmd('mirv_filmmaker render pass blood ' + ((st && st.render && st.render.pass && st.render.pass.blood === false) ? 1 : 0));
-    });
-
-    // KILL FEED (Movie/KillFeed.h): the death notices as the movie needs them. Live on screen and in
-    // every render: a player can be shown under another name, and the feed can keep only the kills the
-    // watched player is in (a POV edit). Names are typed like the numbers above: click, type, Enter.
-    var KF_ROWS = 10;
-    var kfSec = rsSection(passesPanel, T('KILL FEED'));
-    var kfAside = lbl(kfSec.__head, T('names and filter'), RS_MUTED, 11); kfAside.hittest = false;
-    kfAside.style.verticalAlign = 'center'; kfAside.style.marginLeft = '9px';
-    var kfOnlyTog = edSwitchTile(kfSec, T('Only the watched player'), T('Keeps only the kills the watched player is in: their kills, their assists and their death.'), function () {
-      cmd('mirv_filmmaker killfeed only toggle');
-    });
-    var kfNote = rsNote(kfSec, '', 6);
-    kfNote.style.fontSize = '11px';
-    var kfRows = [];
-    for (var kfi = 0; kfi < KF_ROWS; kfi++) (function (index) {
-      var row = mk('Panel', kfSec); row.hittest = false; row.hittestchildren = true;
-      row.style.flowChildren = 'right'; row.style.width = '100%'; row.style.marginTop = '4px';
-      var name = lbl(row, '', S.label, 12); name.hittest = false;
-      name.style.width = '42%'; name.style.verticalAlign = 'center';
-      name.style.whiteSpace = 'nowrap'; name.style.textOverflow = 'shrink';
-      var rec = { real: '', shown: '' };
-      var field = renderNumberField(row, T('their own name'), false,
-        function () { return rec.shown; },
-        function (text) { cmd('mirv_filmmaker killfeed name ' + (index + 1) + ' ' + text.replace(/[";]/g, '')); });
-      field.text = true;
-      var reset = rsOutlineBtn(row, '×', function () { cmd('mirv_filmmaker killfeed name ' + (index + 1)); },
-        T('Back to the real name.'), true);
-      reset.style.height = '26px'; reset.style.marginLeft = '6px'; reset.style.verticalAlign = 'center';
-      reset.style.paddingLeft = '8px'; reset.style.paddingRight = '8px';
-      rec.row = row; rec.name = name; rec.field = field; rec.reset = reset;
-      kfRows.push(rec);
-    })(kfi);
     function renderKillFeed(kf, hudMode, keep) {
       var players = (kf && kf.players) || [];
       kfOnlyTog.set(!!(kf && kf.only));
@@ -1199,7 +1173,6 @@ R"EDJS(
         var v = parseInt(text, 10);
         if (isFinite(v) && v > 0) cmd('mirv_filmmaker render output fps ' + v);
       });
-    rsNote(picSec, T('Render sets host_framerate to the frame rate automatically.'));
 
     // ENCODING: drives MP4 only, so the whole block greys out for the other formats.
     var encSec = rsSection(outputPanel, T('ENCODING'));
@@ -1248,8 +1221,68 @@ R"EDJS(
       cmd('mirv_filmmaker render output speed ' + token);
     }, { width: 'fill-parent-flow(1.0)' });
     var encNote = rsNote(encBody, '');
+)EDJS"
+R"EDJS(
+    // EXTRAS: what a take carries besides its passes (audit R6: these sat under PASSES > GAME HUD,
+    // where people looking for the After Effects export never looked).
+    var extrasSec = rsSection(outputPanel, T('EXTRAS'));
+    var hudExtras = mk('Panel', extrasSec); hudExtras.hittest = false; hudExtras.hittestchildren = true;
+    hudExtras.style.flowChildren = 'down'; hudExtras.style.width = '100%';
+    var camDataTog = edSwitchTile(hudExtras, T('After Effects camera'), T('Saves camera_aftereffects.jsx with the take. Run it in After Effects (File > Scripts > Run Script File) for a comp with this shot\'s camera on every frame, so 3D layers sit in the shot without a camera track.'), function () {
+      cmd('mirv_filmmaker render pass cameradata ' + ((st && st.render && st.render.pass && st.render.pass.cameraData) ? 0 : 1));
+    });
+    // Advanced: how the AE comp's world is scaled and where it starts.
+    var aeGroup = mk('Panel', hudExtras); aeGroup.hittest = false; aeGroup.hittestchildren = true;
+    // Indented with padding, not a margin: 100% width plus a 14px margin stuck out of the column.
+    aeGroup.style.flowChildren = 'down'; aeGroup.style.width = '100%'; aeGroup.style.paddingLeft = '14px';
+    var aeScaleTile = edValueTile(aeGroup, { label: T('Scale'), min: 0.01, max: 100, decimals: 2, unit: 'px/u', fill: S.value,
+      tip: T('After Effects pixels per Source unit. 1 keeps the map at its own size; a player is 72 units tall.'),
+      onChange: function (v) { if (isFinite(v) && v >= 0.01 && v <= 100) cmd('mirv_filmmaker render pass aescale ' + v); } });
+    var aeOriginTog = edSwitchTile(aeGroup, T('Start at the origin'), T('On: the first frame\'s camera sits at [0, 0, 0], so new 3D layers land in front of it. Off: map coordinates, the same for every take of the demo.'), function () {
+      cmd('mirv_filmmaker render pass aeorigin ' + ((st && st.render && st.render.pass && st.render.pass.aeOrigin === false) ? 1 : 0));
+    });
+    var killFeedTog = edSwitchTile(hudExtras, T('Kill feed'), T('With No HUD, the clean plate keeps the kill feed. In-game and Full HUD always have it.'), function () {
+      cmd('mirv_filmmaker render pass killfeed ' + ((st && st.render && st.render.pass && st.render.pass.killFeed) ? 0 : 1));
+    });
+    var bloodTog = edSwitchTile(hudExtras, T('Blood'), T('Off: no blood appears during the render, in any pass.'), function () {
+      cmd('mirv_filmmaker render pass blood ' + ((st && st.render && st.render.pass && st.render.pass.blood === false) ? 1 : 0));
+    });
 
-    // WHEN THE RENDER ENDS: the chime (RenderDoneSound.h), also switched by the header's SOUND chip.
+    // KILL FEED (Movie/KillFeed.h): the death notices as the movie needs them. Live on screen and in
+    // every render: a player can be shown under another name, and the feed can keep only the kills the
+    // watched player is in (a POV edit). Names are typed like the numbers above: click, type, Enter.
+    var KF_ROWS = 10;
+    var kfSec = rsSection(outputPanel, T('KILL FEED'));
+    var kfAside = lbl(kfSec.__head, T('names and filter'), RS_MUTED, 11); kfAside.hittest = false;
+    kfAside.style.verticalAlign = 'center'; kfAside.style.marginLeft = '9px';
+    var kfOnlyTog = edSwitchTile(kfSec, T('Only the watched player'), T('Keeps only the kills the watched player is in: their kills, their assists and their death.'), function () {
+      cmd('mirv_filmmaker killfeed only toggle');
+    });
+    var kfNote = rsNote(kfSec, '', 6);
+    kfNote.style.fontSize = '11px';
+    var kfRows = [];
+    for (var kfi = 0; kfi < KF_ROWS; kfi++) (function (index) {
+      var row = mk('Panel', kfSec); row.hittest = false; row.hittestchildren = true;
+      row.style.flowChildren = 'right'; row.style.width = '100%'; row.style.marginTop = '4px';
+      var name = lbl(row, '', S.label, 12); name.hittest = false;
+      name.style.width = '42%'; name.style.verticalAlign = 'center';
+      name.style.whiteSpace = 'nowrap'; name.style.textOverflow = 'shrink';
+      var rec = { real: '', shown: '' };
+      var field = renderNumberField(row, T('their own name'), false,
+        function () { return rec.shown; },
+        function (text) { cmd('mirv_filmmaker killfeed name ' + (index + 1) + ' ' + text.replace(/[";]/g, '')); });
+      field.text = true;
+      var reset = rsOutlineBtn(row, '×', function () { cmd('mirv_filmmaker killfeed name ' + (index + 1)); },
+        T('Back to the real name.'), true);
+      reset.style.height = '26px'; reset.style.marginLeft = '6px'; reset.style.verticalAlign = 'center';
+      reset.style.paddingLeft = '8px'; reset.style.paddingRight = '8px';
+      rec.row = row; rec.name = name; rec.field = field; rec.reset = reset;
+      kfRows.push(rec);
+    })(kfi);
+)EDJS"
+R"EDJS(
+
+    // WHEN THE RENDER ENDS: the chime (RenderDoneSound.h).
     var doneSec = rsSection(outputPanel, T('WHEN THE RENDER ENDS'));
     var soundTog = edSwitchTile(doneSec, T('Play a sound'),
       T('A chime when the render finishes, a lower one if it fails. Cancelling stays silent.'), function () {
@@ -1606,8 +1639,11 @@ R"EDJS(
       // Fired only on a real change, and AFTER the panel is visible -- an entrance written to a
       // hidden panel has no layout pass to animate against.
       if (tabChanged) moTabSwap(RENDER_TAB_PANELS[view]);
+      // Set In / Set Out / Clear set the range: they belong to RANGE & CAMERA only (audit R5).
+      renderFooter.visible = view === 0;
 
       // -- RANGE --
+      rangeRestore(r);
       var rm = r.rangeMode || 0;
       var av = r.avail || {};
       var resOk = !!r.resOk;
@@ -1667,7 +1703,7 @@ R"EDJS(
       if (camErr.__err && camSrc !== camErr.__lastSrc) rsBlockClear(camErr);
       camErr.__lastSrc = camSrc;
       // Path-extension policy only applies to the authored camera path.
-      extRow.visible = extNote.visible = (camSrc === 4);
+      extRow.visible = (camSrc === 4);
       extSeg.sync((EXT_ROWS[r.extension || 0] || EXT_ROWS[0])[0]);
 )EDJS"
 R"EDJS(
@@ -1801,11 +1837,12 @@ R"EDJS(
       // Not during a job: the take is the size of the window it started at (the command refuses too).
       picSizeRow.visible = sizeFits > 0 && !r.jobActive;
       picSizeSeg.sync(gameRes[0] + 'x' + gameRes[1]);
+      // One plain sentence on what the video gets (UI audit R11, 2026-12), not how the add-on works.
       reshadeNote.text = out.reshade === 2
-        ? T('ReShade is on: your effects are in this render.')
+        ? T('Your ReShade look will be in the video.')
         : out.reshade === 1
-          ? T('ReShade is running without the SOURCE:MVM add-on, so your effects will not be in this render. Start CS2 from the launcher with Use DLSS 5 on.')
-          : T('ReShade is off. Switch on Use DLSS 5 in the launcher, then Home opens it in game.');
+          ? T('Your ReShade look will not be in the video. To include it, start CS2 from the launcher with Use DLSS 5 on.')
+          : T('No ReShade look in this video. To add one, switch on Use DLSS 5 in the launcher.');
       reshadeNote.style.color = out.reshade === 1 ? RS_WARN : RS_MUTED;
       var fpsCustom = fpsCustomOpen || FPS_CHOICES.indexOf(out.fps) < 0;
       fpsSeg.sync(fpsCustom ? 'custom' : ('' + out.fps));
@@ -1841,11 +1878,9 @@ R"EDJS(
 R"EDJS(
       if (renderFocusField !== fpsField) renderFieldPaint(fpsField);
 
-      // -- the chime: header chip and OUTPUT > WHEN THE RENDER ENDS --
+      // -- the chime: OUTPUT > WHEN THE RENDER ENDS --
       var snd = r.sound || {};
       var soundOn = snd.on !== false;
-      var soundText = soundOn ? T('SOUND: ON') : T('SOUND: OFF');
-      if (renderSoundChip.__lbl.text !== soundText) renderSoundChip.__lbl.text = soundText;
       soundTog.set(soundOn);
       soundVol.sync(typeof snd.volume === 'number' ? snd.volume : 60);
       soundVol.tile.style.opacity = soundOn ? '1.0' : '0.45';

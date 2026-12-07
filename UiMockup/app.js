@@ -1106,7 +1106,7 @@
         // Confirmed by the inspector actually showing the key sections.
         return [].some.call(document.querySelectorAll('#hostlayer .pnl'), function (e) {
           var p = e.__panel;
-          return p && p._visible && p._text && String(p._text).toUpperCase().indexOf('SELECTED CAMERA') >= 0;
+          return p && p._visible && p._text && String(p._text).toUpperCase().indexOf('SELECTED CAMERA KEY') >= 0;
         });
       },
       holds: function (s) { return s.nav.editorOpen && !s.nav.renderOpen && s.uiEditorInspector === 'path'; } },
@@ -1321,7 +1321,7 @@
   // namespaces, so each lands on the owner that reads it.
   var SCENARIOS = [
     { owner: 'Marker HUD', items: [
-      ['Notice: Need at least 2 markers', { marker: { mode: 'editing', menuOpen: false, notice: 'Need at least 2 camera markers to play path.' } }],
+      ['Notice: Need at least 2 camera keys', { marker: { mode: 'editing', menuOpen: false, notice: 'Need at least 2 camera keys to play the path.' } }],
       ['Notice: path cleared', { marker: { mode: 'editing', menuOpen: false, notice: 'Camera path cleared.' } }],
       ['Banner: repositioning', { marker: { mode: 'reposition', notice: '' }, selected: 2 }],
       ['Card: editing (default)', { marker: { mode: 'editing', menuOpen: true, notice: '' } }],

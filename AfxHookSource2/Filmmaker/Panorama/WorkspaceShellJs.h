@@ -159,6 +159,9 @@ R"SHELLJS(
       var decorRule = mk('Panel', decor); decorRule.style.width = '96px'; decorRule.style.height = '1px';
       decorRule.style.marginLeft = '24px'; decorRule.style.marginTop = '18px'; decorRule.style.backgroundColor = accent;
       var decorCode = lbl(decor, opts.code || '', accent, 10);
+      // Pinned top-left beside the rule. A Label left to the default alignment centres vertically,
+      // which put this row on top of the bottom-anchored title in a short letterbox band.
+      decorCode.style.horizontalAlign = 'left'; decorCode.style.verticalAlign = 'top';
       decorCode.style.marginLeft = '132px'; decorCode.style.marginTop = '11px';
       decorCode.style.fontWeight = 'bold'; decorCode.style.letterSpacing = '3px';
       // Panorama clips a panel's blur and text-shadow to the panel's OWN box, so a label that
@@ -232,6 +235,11 @@ R"SHELLJS(
       // As the title lands, the code line decodes like a club flyer and the accent rule draws on.
       // Only paint properties move (transform, blur, glow, opacity, letter-spacing on a bottom-
       // anchored label in a clipped box), so nothing outside the decor ever reflows.
+      // PLAYS ONCE (UI audit P7, 2026-12): the title sweeps in when the workspace opens, breathes for
+      // WM_SETTLE seconds, then rests as a still frame and the per-frame loop stops. A wordmark
+      // ghosting behind the header in a loop distracted while working. The loop maths below is kept
+      // whole so a capture can still freeze any moment of it ($.ConfigHud.wordmark(t)).
+      var WM_SETTLE = 1.2, wmSettled = false;
       var WM_IN = 1.25, WM_HOLD = 6.5, WM_OUT = 0.42;
       var WM_TAIL = DECOR_TRAIL_LAGS[DECOR_TRAIL_LAGS.length - 1] + 0.02;
       var WM_CYCLE = WM_IN + WM_HOLD + WM_OUT + WM_TAIL;
@@ -241,7 +249,7 @@ R"SHELLJS(
       // has been painted the loop stops writing, so the page goes quiet for the capture tools.
       var wmFreeze = null, wmFrozenPainted = false;
       function wmNow() { return Date.now() / 1000; }
-      function wmRestart() { wmStart = wmNow(); wmCodeDone = ''; }
+      function wmRestart() { wmStart = wmNow(); wmCodeDone = ''; wmSettled = false; }
       function wmExpoOut(t) { return t >= 1 ? 1 : 1 - Math.pow(2, -11 * t); }
       function wmExpoIn(t) { return t <= 0 ? 0 : Math.pow(2, 11 * (t - 1)); }
       function wmAlpha(c, a) { c = '' + c; return (c.charAt(0) === '#' && c.length >= 7) ? ('#' + c.substring(1, 7) + a) : c; }
@@ -277,13 +285,20 @@ R"SHELLJS(
         try {
           if (!decor || !decor.IsValid || !decor.IsValid() || !decor.visible) { wmRunning = false; return; }
           wmPaint();
+          // Landed and breathed: the last frame painted is the resting one, so the loop ends here.
+          if (wmFreeze === null && (wmNow() - wmStart) >= WM_IN + WM_SETTLE) {
+            wmSettled = true; wmRunning = false; return;
+          }
         } catch (e) { wmRunning = false; return; }
         $.Schedule(wmFreeze !== null && wmFrozenPainted ? 1 / 30 : 1 / 60, wmFrame);
       }
       function wmPaint() {
         if (wmFreeze !== null && wmFrozenPainted) return;   // a frozen frame is painted once
-        var now = wmNow(), t = (wmFreeze !== null) ? wmFreeze : (now - wmStart) % WM_CYCLE;
+        // Live time stops at the resting moment (WM_IN + WM_SETTLE), so the last frame of the
+        // sweep and the still frame it leaves are the same picture.
+        var now = wmNow(), t = (wmFreeze !== null) ? wmFreeze : Math.min(now - wmStart, WM_IN + WM_SETTLE);
         if (wmFreeze !== null) { now = wmStart + wmFreeze; wmFrozenPainted = true; }
+        else now = wmStart + t;
         var sx = decor.actualuiscale_x || 1;
         var w = (decor.actuallayoutwidth || 0) / sx;
         if (!(w > 0 && w < 1e30)) w = 680;
@@ -351,7 +366,7 @@ R"SHELLJS(
 // Split for MSVC's ~16380-byte cap on a single raw string literal (C2026).
 R"SHELLJS(
       function wmEnsure() {
-        if (wmRunning) return;
+        if (wmRunning || wmSettled) return;
         wmRunning = true;
         if (!wmStart) wmRestart();
         $.Schedule(0, wmFrame);
@@ -452,8 +467,9 @@ R"SHELLJS(
         // With a number, freezes the loop at that time instead (captures): 0.12 = mid-streak.
         replay: function (at) {
           var f = parseFloat(at);
-          if (isFinite(f)) { wmFreeze = Math.max(0, Math.min(WM_CYCLE - 0.001, f)); wmFrozenPainted = false; }
+          if (isFinite(f)) { wmFreeze = Math.max(0, Math.min(WM_CYCLE - 0.001, f)); wmFrozenPainted = false; wmSettled = false; }
           else { wmFreeze = null; wmRestart(); }
+          if (decor.visible) wmEnsure();
         },
         // tagLbl is exposed because the Camera Editor retitles it per frame ('LIVE' vs
         // 'PREVIEW') depending on whether the preview is showing the live view.
