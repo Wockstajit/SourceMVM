@@ -24,6 +24,13 @@ std::string MountNameArg(int argc, advancedfx::ICommandArgs* args) {
 	for (int i = 3; i < argc; ++i) name += args->ArgV(i);
 	return name;
 }
+bool ParseBoolArg(const char* raw, bool current, bool* out) {
+	if (!raw || !out) return false;
+	if (0 == _stricmp(raw, "1") || 0 == _stricmp(raw, "on") || 0 == _stricmp(raw, "true")) { *out = true; return true; }
+	if (0 == _stricmp(raw, "0") || 0 == _stricmp(raw, "off") || 0 == _stricmp(raw, "false")) { *out = false; return true; }
+	if (0 == _stricmp(raw, "toggle")) { *out = !current; return true; }
+	return false;
+}
 } // namespace
 
 void Follow_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
