@@ -66,9 +66,17 @@ R"CFJS(
 
     // Picking a weather brings its air and starts its ground on dry ground: the weather command does
     // both (EnvironmentScene.cpp), so the console and these buttons do the same thing.
+    // Picking a type also turns the card to that type's page (UI audit C7, 2026-12): rain settings
+    // come up with rain, not under the snow and sand ones. The other pages stay one click away.
+    var ENV_WX_PAGE_OF = { clear: 0, ash: 0, rain: 1, snow: 2, sand: 3, sandstorm: 3 };
     function envChooseWeather(k) {
       envEnsureEnabled();
       envCommand('weather ' + k);
+      var pg = ENV_WX_PAGE_OF[k];
+      if (pg !== undefined && envWeatherSec.__setPage) {
+        envWeatherSec.__setPage(pg);
+        cmd('mirv_filmmaker settings ui env.wx.page ' + pg);
+      }
     }
 
     // The card's pass switch covers the particles AND the surfaces. Off remembers the running type

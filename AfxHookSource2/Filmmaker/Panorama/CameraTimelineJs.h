@@ -1043,6 +1043,22 @@ R"TLJS(
       if (lpBtn.visible && !lpVis) barTip('');   // no onmouseout fires for a panel that vanishes
       lpBtn.visible = lpVis;
 
+      // RENDER, on the hub like Deadlock's bar (audit R15): the workspace lives inside the Camera
+      // Editor, so the button opens the editor first. Shown only while no workspace is open: the
+      // Camera Editor and Config each have their own RENDER button, and this one pushed the swap
+      // button under their footers. Created before the workspace buttons so it sits leftmost.
+      var rb = nativeBtn('RenderBarBtn', T('RENDER'), function () {
+        cmd('mirv_filmmaker editor on');
+        cmd('mirv_filmmaker render open');
+      });
+      if (!rb.__styled) {
+        rb.__styled = 1;
+        rb.style.backgroundColor = BAR_BTN.base;
+        rb.__lbl.style.color = S.renderAccent;
+      }
+      var rbVis = !(cfgOpenBar || hosted);
+      if (rb.visible !== rbVis) rb.visible = rbVis;
+
       // Workspace open (Camera Editor hosted OR Config): the standalone CAM EDITOR / CONFIG
       // buttons collapse into ONE swap button that flips to the OTHER workspace --
       // Config shows "CAM EDITOR" (gold), the editor's Regular Timeline shows "CONFIG" (blue).
@@ -1550,9 +1566,11 @@ R"TLJS(
     // so the camera timeline had no way to say what the graph's Smooth button says. Both surfaces
     // now drive the same CameraPath::Interp (and the graph's handles mirror it), so this pair and
     // the graph's Smooth/Linear can never disagree. The '∿' matches the graph's own button.
-    var interpLin = btn(trow, T('Linear'), function () { cmd('mirv_filmmaker camtl interp linear'); }, S.value);
-    interpLin.style.marginLeft = '12px'; interpLin.style.marginRight = '2px';
-    var interpSmooth = btn(trow, T('∿ Smooth'), function () { cmd('mirv_filmmaker camtl interp cubic'); }, S.value);
+    // Now a read-out (UI audit E7): curve, tempo and timing are set in one place, the Camera
+    // Editor's inspector (CURVE · WHOLE PATH), and every other surface shows them.
+    var interpRead = lbl(trow, '', S.value, 13);
+    interpRead.style.marginLeft = '12px'; interpRead.style.verticalAlign = 'center';
+    interpRead.style.fontWeight = 'bold'; interpRead.style.whiteSpace = 'nowrap';
     var tReadout = lbl(trow, '', S.value, 13); tReadout.style.verticalAlign = 'center';
     // Original design: Stratum2Mono 15/700, takes the slack between the segmented pair and the dial.
     tReadout.style.marginLeft = '14px'; tReadout.style.width = 'fill-parent-flow(1.0)';
@@ -1684,7 +1702,7 @@ R"TLJS(
     keyFooter.style.marginTop = '8px'; keyFooter.style.verticalAlign = 'middle';
     var K = {};
     // Original design: `KEYFRAME`, 12/700, letter-spacing 1.6, #c8d3df.
-    K.kLabel = lbl(keyFooter, T('KEYFRAME'), S.label, 12); K.kLabel.style.verticalAlign = 'center';
+    K.kLabel = lbl(keyFooter, T('CAMERA KEY'), S.label, 12); K.kLabel.style.verticalAlign = 'center';
     K.kLabel.style.fontWeight = 'bold'; K.kLabel.style.letterSpacing = '1.6px';
     K.kLabel.style.marginRight = '10px'; K.kLabel.style.whiteSpace = 'nowrap';
     K.add = btn(keyFooter, T('+ Add'), function () { cmd('mirv_filmmaker camtl addkey'); }, S.accent);
@@ -1703,28 +1721,11 @@ R"TLJS(
     // Original design: a spacer pushes speed-mode and timing to the right edge of the row.
     var kSpacer = mk('Panel', keyFooter); kSpacer.hittest = false;
     kSpacer.style.width = 'fill-parent-flow(1.0)'; kSpacer.style.height = '1px';
-    // SEGMENTED, not a cycle button -- every option on screen (Docs/panorama/panorama_ui_guide.md, "No dead
-    // dropdowns"). Same shape as the Linear|Smooth pair on the transport row above.
-    function segRow(items, apply) {
-      var out = { btns: {} };
-      for (var i = 0; i < items.length; i++) (function (key, cap, first) {
-        var b = btn(keyFooter, cap, function () { apply(key); }, S.value);
-        b.style.marginLeft = first ? '6px' : '0px';
-        b.style.marginRight = '2px';
-        out.btns[key] = b;
-      })(items[i][0], items[i][1], i === 0);
-      out.sync = function (cur) {
-        for (var k in out.btns) btnSel(out.btns[k], k === cur);
-      };
-      return out;
-    }
-    K.smSeg = segRow([['manual', T('Manual')], ['persegment', T('Per-Seg')], ['constant', T('Constant')]],
-      function (k) { cmd('mirv_filmmaker marker speedmode ' + k); });
-    K.tmSeg = segRow([['live', T('Live')], ['freeze', T('Freeze')]],
-      function (k) { cmd('mirv_filmmaker marker timing ' + k); });
-    // Aliases so the rest of the render hook's existing writes keep working.
-    K.sm = K.smSeg.btns.manual;
-    K.tm = K.tmSeg.btns.live;
+    // The path's tempo and timing as a read-out with a link to their one home, the Camera
+    // Editor's inspector (UI audit E7: they were set from four places).
+    K.pathRead = lbl(keyFooter, '', S.label, 12); K.pathRead.style.verticalAlign = 'center';
+    K.pathRead.style.whiteSpace = 'nowrap'; K.pathRead.style.marginRight = '8px';
+    K.pathEdit = btn(keyFooter, T('Edit path ›'), function () { cmd('mirv_filmmaker editor on'); }, S.accent);
 
     // =====================================================================
     var st = null;
@@ -1834,6 +1835,9 @@ R"TLJS(
         diamond(diamWrap, cx, camCY, DIAM, sel, function () {
           cmd('mirv_filmmaker camtl select ' + i);
         }, function () {
+          // The key you right-click becomes the selected key, so the header's number and the
+          // menu's agree (UI audit T5, 2026-12).
+          if (i !== st.selected) cmd('mirv_filmmaker camtl select ' + i);
           openShakeMenu(i, cx);
         });
         if (shakeSettingFor(i)) {
@@ -1918,21 +1922,17 @@ R"TLJS(
       // The original design's caption is the constant word KEYFRAME -- it names the row, it is not a
       // readout. Which key is selected is already on the timeline (the lit diamond) and in
       // the ribbon's meta, and a caption that changes width shifts every button beside it.
-      K.kLabel.text = T('KEYFRAME');
+      K.kLabel.text = T('CAMERA KEY');
       K.del.visible = K.retime.visible = K.ease.visible = has;
       K.ease.__lbl.text = T('Ease: {0}', EASE_LBL[(st && st.selEase) || 0]);
       K.spdLbl.text = T('Seg x{0}', (st && st.selSpeedMul != null ? st.selSpeedMul.toFixed(2) : '1.00'));
       var perSeg = (st && st.speedMode === 'Per-Segment');
       K.spdMinus.visible = K.spdPlus.visible = K.spdLbl.visible = (perSeg && has && !st.selIsLast);
-      // Segmented now: light the segment that IS the current value instead of relabelling a
-      // single cycle button. st.speedMode arrives capitalised ("PerSegment"), so it is folded to
-      // the key spelling the console takes.
-      // Light the segment that IS the current value. st.speedMode arrives capitalised
-      // ("PerSegment"), so it is folded to the key spelling the console takes.
+      // st.speedMode arrives in English ("Per-Segment"); only the text shown is translated.
       var smKey = String((st && st.speedMode) || 'manual').toLowerCase().replace(/[^a-z]/g, '');
-      if (smKey === 'perseg') smKey = 'persegment';
-      K.smSeg.sync(smKey);
-      K.tmSeg.sync(freeze ? 'freeze' : 'live');
+      var smText = smKey === 'constant' ? T('Constant') : smKey.indexOf('perseg') === 0 ? T('Per-Seg') : T('Manual');
+      var pathText = smText + '  ·  ' + (freeze ? T('Freeze') : T('Live'));
+      if (K.pathRead.text !== pathText) K.pathRead.text = pathText;
     }
 )TLJS"
 // Per-keyframe GTA V shake menu (right-click a diamond). Its own fragment; it owns its panels,
@@ -2235,12 +2235,10 @@ R"TLJS(
       // Segmented Linear|Smooth reflects the path's EFFECTIVE mode, so a change made in the graph
       // shows here the same frame -- and a Smooth that the path cannot actually run says so
       // rather than sitting lit over linear motion.
-      btnSel(interpLin, st.interp === 'Linear');
-      btnSel(interpSmooth, st.interp !== 'Linear');
+      var interpText = st.interp === 'Linear' ? T('Linear') : T('∿ Smooth');
+      if (interpRead.text !== interpText) interpRead.text = interpText;
+      interpRead.style.color = st.interpDegraded ? S.hint : (st.interp === 'Linear' ? S.value : S.accent);
       btnSel(cacheBtn, !!st.scrubCache);
-      interpSmooth.__lbl.text = T('∿ Smooth');
-      interpSmooth.__lbl.style.color = st.interpDegraded ? S.hint
-        : (interpSmooth.__sel ? S.accent : S.value);
 	// The shake set is part of the signature: the diamonds carry the "has a shake" dot, so adding
 	// or clearing one has to relayout them, not just repaint the menu.
 	var shakeSig = (st.shakes || []).map(function (z) { return z.i + '.' + z.s; }).join(',');
@@ -2276,7 +2274,13 @@ R"TLJS(
       var idx = parseInt(i, 10);
       if (!isFinite(idx)) idx = 0;
       if (!st || !st.markers || idx < 0 || idx >= st.markers.length) return 'no such key';
-      openShakeMenu(idx, 200);
+      // At the key's own diamond, the same frac math rebuildTimelineDiamonds uses, not a fixed x:
+      // a fixed 200 opened the menu far from its key (UI audit T5, 2026-12).
+      var kt0 = st.tickMin, kt1 = st.tickMax; if (kt1 <= kt0) kt1 = kt0 + 1;
+      var kEdge = 14 * 0.7071 + 1;
+      var kx = Math.min(Math.max(frac(st.markers[idx].tick, kt0, kt1) * TLW, kEdge), TLW - kEdge);
+      cmd('mirv_filmmaker camtl select ' + idx);
+      openShakeMenu(idx, kx);
       if (listOpen === undefined || String(listOpen) !== '0') {
         shakeListOpen = true;
         renderShakeMenu();

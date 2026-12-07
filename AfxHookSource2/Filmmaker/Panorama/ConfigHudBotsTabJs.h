@@ -234,7 +234,10 @@ R"CFJS(
     renderHooks.push(function (st) {
       var k = (st && st.takes) || null;
       var usable = !!(k && k.available);
-      if (tabBtns.bots && tabBtns.bots.visible !== usable) tabBtns.bots.visible = usable;
+      if (tabBtns.bots && tabBtns.bots.visible !== usable) {
+        tabBtns.bots.visible = usable;
+        cfgSearchPaint();   // the search box folds to its icon while BOTS needs the room
+      }
       if (!usable && activeTab === 'bots') { activeTab = 'camera'; applyTabs(); }
       if (!k) return;
       var tracks = k.tracks || [];

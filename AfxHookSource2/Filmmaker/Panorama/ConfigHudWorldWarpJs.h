@@ -111,9 +111,14 @@ R"CFJS(
     wwOriginNote.hittest = false; wwOriginNote.style.marginTop = '4px';
     wwOriginNote.style.paddingLeft = UI.line.padH + 'px';
 
+    // Only the chosen preset's settings show; none while the preset is Off or the state has not
+    // arrived yet, so the card never opens as a long page of every preset's controls.
+    var wwModeBoxes = [wwPlanetBox, wwHorizonBox, wwWaveBox, wwFoldBox, wwOriginBox];
+    for (var wwbi = 0; wwbi < wwModeBoxes.length; wwbi++) wwModeBoxes[wwbi].visible = false;
+
     renderHooks.push(function (st) {
       var w = st && st.worldWarp; if (!w) return;
-      var m = w.mode || 'off';
+      var m = w.on ? (w.mode || 'off') : 'off';
       wwPill.set(!!w.on);
       wwReset.setDisabled(!w.on);
       wwModeGrid.sync(m);

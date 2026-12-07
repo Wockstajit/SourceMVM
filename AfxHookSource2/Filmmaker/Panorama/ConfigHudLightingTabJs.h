@@ -14,7 +14,9 @@
 // so its four tuning values existed only for the console. They are on the Shadow map page now.
 
 R"CFJS(
-    var litSec = section(pageEffects, T('LIGHTING'), true, false, 'light.card', '#80bdffff');
+    // On LOOK beside the Environment's LIGHTING (UI audit C1), so it is named for what it holds:
+    // CS2's own sun, its exposure and the time-of-day presets.
+    var litSec = section(pageEnvironment, T('SUN & EXPOSURE'), true, false, 'light.card', '#80bdffff');
     var lightResetBtn = litSec.__headerReset([
       'mirv_filmmaker world exposure auto quiet',
       'mirv_filmmaker world light reset',

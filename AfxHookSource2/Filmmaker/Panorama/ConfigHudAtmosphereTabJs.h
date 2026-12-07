@@ -138,11 +138,11 @@ R"CFJS(
     var smokeSpeed = sliderRow(smokeAppearancePage, {label:T('Animation speed'), cmd:'mirv_filmmaker world smoke appearance speed', min:0, max:10, decimals:2, unit:'', tip:T('Speed of the moving noise. Zero stops this motion. Native value: 1.5.')});
     var smokeBoil = sliderRow(smokeAppearancePage, {label:T('Boiling'), cmd:'mirv_filmmaker world smoke appearance boil', min:-1, max:1, decimals:2, unit:'', tip:T('Strength and direction of the rolling distortion. Native value: -0.3.')});
     subHead(smokeAppearancePage, T('SAMPLING'));
-    var smokeRayStep = sliderRow(smokeAppearancePage, {label:T('Ray step'), cmd:'mirv_filmmaker world smoke appearance ray_step', min:0.5, max:20, decimals:2, unit:'', tip:T('Distance between rendering samples. Smaller values cost more GPU time. Native value: 6. This does not change voxel size.')});
+    var smokeRayStep = sliderRow(smokeAppearancePage, {label:T('Detail##smoke'), cmd:'mirv_filmmaker world smoke appearance ray_step', min:0.5, max:20, decimals:2, unit:'', tip:T('Ray step: the distance between rendering samples. Smaller values look finer and cost more GPU time. Native value: 6. This does not change voxel size.')});
     subHead(smokeVolumePage, T('VOLUME'));
     var smokeSpread = sliderRow(smokeVolumePage, {label:T('Spread'), cmd:'mirv_filmmaker world smoke appearance spread', min:0.25, max:2, decimals:2, unit:'x', tip:T('Scales the visible cloud around its origin. 1 is native size. Applies to existing smoke.')});
     var smokeVoxelSize = sliderRow(smokeVolumePage, {label:T('Voxel size'), cmd:'mirv_filmmaker world smoke appearance voxel_size', min:2.5, max:320, decimals:1, unit:'u', tip:T('Size of a rendered cell in world units. Larger cells make coarser smoke. Linked to voxels per side; native size is 20 units.')});
-    var smokeResolution = sliderRow(smokeVolumePage, {label:T('Voxels per side'), cmd:'mirv_filmmaker world smoke appearance resolution', min:4, max:64, decimals:0, unit:'', tip:T('Number of rendered cells along each side of the smoke volume. Native grid: 32 per side. Increasing this resamples the existing smoke.')});
+    var smokeResolution = sliderRow(smokeVolumePage, {label:T('Smoothness##smoke'), cmd:'mirv_filmmaker world smoke appearance resolution', min:4, max:64, decimals:0, unit:'', tip:T('Voxels per side: the number of rendered cells along each side of the smoke volume. More cells make a smoother cloud. Native grid: 32 per side. Increasing this resamples the existing smoke.')});
     var smokeGridStatus = envNote(smokeVolumePage, '');
     actionGroup(smokeAppearancePage, T('Appearance'), [[T('Reset appearance'), function () {cmd('mirv_filmmaker world smoke appearance reset');}]], 1);
 

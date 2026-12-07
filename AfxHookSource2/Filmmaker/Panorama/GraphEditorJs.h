@@ -528,6 +528,15 @@ R"GEJS(
       b.__lbl.style.fontSize = '12px'; b.__lbl.style.horizontalAlign = 'center';
       return b;
     }
+    // The tools read as named groups, PLAY / CURVE / KEYS, so add and delete key are findable
+    // among twenty small controls (UI audit T1, 2026-12). A caption is a quiet label, not a button.
+    function toolCap(parent, text) {
+      var c = lbl(parent, text, S.hint, 9); c.hittest = false;
+      c.style.verticalAlign = 'center'; c.style.marginRight = '6px';
+      c.style.letterSpacing = '1.2px'; c.style.fontWeight = 'bold'; c.style.whiteSpace = 'nowrap';
+      return c;
+    }
+    toolCap(rowTop, T('PLAY'));
     var prevKeyBtn = tKey(btn(rowTop, '|◀', function () { jumpKey(-1); }, S.value, T('Previous keyframe on the selected layer')), 28);
     var playBtn = tKey(btn(rowTop, '▶', function () { togglePlay(); }, S.value, T('Play / pause ({0})', K('demo.pause', 'SPACE'))), 34);
     tourSet('tl.play', playBtn);
@@ -565,6 +574,7 @@ R"GEJS(
     var undoBtn = histKey('↺', function () { undo(false); }, T('Undo (Ctrl+Z)'));
     var redoBtn = histKey('↻', function () { undo(true); }, T('Redo (Ctrl+Shift+Z)'));
     redoBtn.style.marginRight = '10px';
+    toolCap(rowBot, T('CURVE'));
     var easeBar = mk('Panel', rowBot); easeBar.hittest = false; easeBar.style.flowChildren = 'right';
     easeBar.style.border = '1px solid ' + S.chip; easeBar.style.borderRadius = '3px';
     easeBar.style.marginRight = '9px'; easeBar.style.verticalAlign = 'center'; easeBar.style.overflow = 'clip clip';
@@ -599,6 +609,7 @@ R"GEJS(
         glyph(b.__gw, EASE_SIDES[b.__mode], 10, on ? S.accent : S.glyph, S.panelHex);
       }
     }
+    toolCap(rowBot, T('KEYS'));
     var snapBtn = btn(rowBot, T('SNAP'), function () { showSnapMenu(); }, S.value,
       T('Time snap: quantise the playhead and key placement to a tick grid'));
     snapBtn.style.paddingTop = '2px'; snapBtn.style.paddingBottom = '2px';
@@ -1174,7 +1185,11 @@ R"GEJS(
       return n;
     }
     function sceneLayerTitle(c) {
-      return (c.family === 'camera' ? T('CAMERA') : c.family === 'effects' ? T('EFFECTS') : c.family === 'environment' ? T('ENVIRONMENT') : c.family === 'objects' ? T('OBJECTS') : T('SCENE'))
+      // CONFIG's tab names (UI audit C1): CS2's sun, exposure and skybox sit on LOOK, only Smoke &
+      // Tint stays on EFFECTS.
+      return (c.family === 'camera' ? T('CAMERA')
+        : c.family === 'effects' ? (c.groupId === 'atmosphere' ? T('EFFECTS') : T('LOOK'))
+        : c.family === 'environment' ? T('LOOK') : c.family === 'objects' ? T('OBJECTS') : T('SCENE'))
         + (c.group ? ' · ' + ('' + c.group).toUpperCase() : '');
     }
     function buildTree() {
@@ -3475,7 +3490,6 @@ R"GEJS(
       setText(tcLbl, fmtTime(num(st.playhead)));
       setText(tickLbl, T('tick {0} · {1} tps', Math.round(num(st.playhead)), Math.round(tps())));
       styleTab(keysTab, viewMode === 'keys'); styleTab(graphTab, viewMode === 'graph');
-      paintWorkspaceBtns();
       var playingNow = (st.drive && st.pathPlaying) || st.playing;
       setText(playBtn.__lbl, playingNow ? 'II' : '▶'); btnSel(playBtn, playingNow);
       btnSel(cacheBtn, !!st.scrubCache);

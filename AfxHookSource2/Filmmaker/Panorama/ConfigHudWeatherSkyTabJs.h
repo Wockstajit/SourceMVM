@@ -5,7 +5,8 @@
 // ConfigHudJs.h -- not a standalone script. Shares scope with the root IIFE and appends to
 // `fxPageWeather` / `renderHooks`, both created in ConfigHudEffectsTabJs.h (included first).
 //
-// LAYOUT: four cards -- SKYBOX, SKY ORIENTATION, SKY TINT, CLOUDS -- and a tile grid three across.
+// LAYOUT: one card, three pages -- SKYBOX, ORIENTATION (with the sky tint below it), CLOUDS -- and
+// a tile grid three across.
 // Orientation used to be a third page of a tab strip INSIDE the skybox card, which put four levels
 // of paging between you and a yaw slider and made that strip mean two things at once. The strip now
 // only chooses which half of the library you are looking at (CUSTOM | CS2).
@@ -51,7 +52,9 @@ R"CFJS(
     // ENVIRONMENT tab, which put CS2's own skybox library on the added-renderer tab -- the
     // split the original design drew is by WHAT A CONTROL DRIVES, and every control here drives a
     // value the game already has.
-    var wsSec = section(pageEffects, T('WEATHER & SKY'), true, false, 'weather.card', '#80bdffff');
+    // On LOOK under Time & sky (UI audit C1). Named SKYBOX & CLOUDS: WEATHER & SKY sat next to the
+    // Environment's WEATHER card and read as a second one.
+    var wsSec = section(pageEnvironment, T('SKYBOX & CLOUDS'), true, false, 'weather.card', '#80bdffff');
     var wsReset = wsSec.__headerReset([
       'mirv_filmmaker world sky default',
       'mirv_filmmaker world skyorient reset',
@@ -364,7 +367,12 @@ R"CFJS(
     // ===================== SKY TINT =====================================
     // Drives `mirv_sky color`, which tints the sky dome itself (env_sky) -- distinct from the
     // cloud tint below, which is a material override on the cloud layer.
-    var skyTintSec = wsSec.__page(T('Sky tint'));
+    // A group at the foot of the Orientation page, not a page of its own: alone it was a page turn
+    // for one swatch row and a slider (UI audit C14, 2026-12).
+    subHead(orientSec, T('Sky tint'));
+    var skyTintSec = mk('Panel', orientSec); skyTintSec.hittest = false; skyTintSec.hittestchildren = true;
+    skyTintSec.style.flowChildren = 'down'; skyTintSec.style.width = '100%';
+    skyTintSec.__note = function () {};
 
     var SKY_TINTS = [
       ['default', '#00000000', ''],

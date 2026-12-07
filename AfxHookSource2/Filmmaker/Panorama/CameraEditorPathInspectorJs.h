@@ -29,7 +29,7 @@ R"EDJS(
     // ===================== SELECTED CAMERA ==============================
     // ONE card (Docs/features/camera-editor-feature.md): the old SELECTED CAMERA and PATH cards merged into pages Camera /
     // Curve / Speed, so everything about the path is one rail item.
-    var selSec = edCard(inspectorBody, T('SELECTED CAMERA'), { titleKey: 'SELECTED CAMERA', edge: S.accent, rail: { tab: 'path', key: 'selcam', group: T('Keys') } });
+    var selSec = edCard(inspectorBody, T('SELECTED CAMERA KEY'), { titleKey: 'SELECTED CAMERA', edge: S.accent, rail: { tab: 'path', key: 'selcam', group: T('Keys') } });
     var pathSec = selSec;   // the merged card answers to both names
     // Clear all lives in the header beside + Add (2026-10 sidebar cleanup): it is about the whole
     // path, not this camera. showClearConfirm is a hoisted declaration below.
@@ -53,7 +53,7 @@ R"EDJS(
       for (i = 0; i < n; i++) (function (idx) {
         var key = count > 0 ? ('key' + idx) : 'selcam';
         // The rail shows/hides the CARD panel (selSec.__card), not the body selSec is.
-        var it = edRailAdd('path', key, T('Keys'), count > 0 ? T('Camera {0}', idx + 1) : T('No cameras'), S.accent, selSec.__card);
+        var it = edRailAdd('path', key, T('Keys'), count > 0 ? T('Camera key {0}', idx + 1) : T('No camera keys'), S.accent, selSec.__card);
         if (count > 0) {
           it.row.SetPanelEvent('onactivate', function () {
             cmd('mirv_filmmaker camtl select ' + idx);
@@ -111,7 +111,7 @@ R"EDJS(
     var pathNavMid = mk('Panel', pathNavRow); pathNavMid.hittest = false;
     pathNavMid.style.flowChildren = 'down'; pathNavMid.style.width = 'fill-parent-flow(1.0)';
     pathNavMid.style.verticalAlign = 'center';
-    var selLbl = lbl(pathNavMid, T('No cameras'), S.value, 15);
+    var selLbl = lbl(pathNavMid, T('No camera keys'), S.value, 15);
     // Centred by ALIGNMENT, not text-align: in game a 100%-wide label in this column kept its
     // text at the left edge.
     selLbl.hittest = false; selLbl.style.fontWeight = 'bold';
@@ -311,7 +311,7 @@ R"EDJS(
 
       pathRailSync(st);
       selLbl.text = has ? T('Key #{0} / {1}', st.selected + 1, st.count)
-                        : (st.count > 0 ? '— / ' + st.count : T('No cameras'));
+                        : (st.count > 0 ? '— / ' + st.count : T('No camera keys'));
       var tickTxt = has ? T('tick {0}', Math.round(num(st.sel.tick))) : (st.count > 0 ? T('No key selected') : T('Press {0} to place one', K('marker.place', 'K')));
       if (selTickLbl.text !== tickTxt) selTickLbl.text = tickTxt;
       // DISABLED, not hidden: hiding these changed the action grid's width budget under the user
@@ -366,8 +366,8 @@ R"EDJS(
       mulLbl.style.color = mulUsable ? S.value : S.inactive;
 
       // ---- the card summary: what the path is doing, for the pane header and the rail ----
-      selSec.__note((has ? T('Camera {0} of {1}', st.selected + 1, st.count)
-                         : (st.count > 0 ? TN(st.count, '{0} camera', '{0} cameras') : T('No cameras')))
+      selSec.__note((has ? T('Camera key {0} of {1}', st.selected + 1, st.count)
+                         : (st.count > 0 ? TN(st.count, '{0} camera key', '{0} camera keys') : T('No camera keys')))
         + ' · ' + (interpName === 'Linear' ? T('linear') : T('smooth')) + ' · '
         + (has ? ({ none: T('no ease'), in: T('ease in'), out: T('ease out'), inout: T('ease in/out') }[EASE[easeIdx]])
                : T('no key')) + ' · '
