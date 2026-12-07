@@ -30,6 +30,7 @@
 #include "Platform/TextEncoding.h"
 #include "Movie/CamPathShake.h"
 #include "Movie/CameraPath.h"
+#include "Movie/CameraTracks.h"
 #include "Movie/SceneKeys.h"
 #include "Movie/SceneRig.h"
 #include "Props/Props.h"
@@ -158,6 +159,7 @@ void PrintHelp(const char* cmd) {
 		"   K = place, L = delete aimed, F = edit aimed.\n"
 		"%s marker [...] - full marker/path control (run for sub-help).\n"
 		"%s camtl [...] - camera timeline scrubber (scrub, keys, easing; run for sub-help).\n"
+		"mirv_filmmaker camtracks [...] - more cameras per demo (Cam A, Cam B, ...) and the cuts between them (run for sub-help).\n"
 		"%s editor [on|off|toggle] - dedicated CAMERA EDITOR workspace (preview + inspector + graph editor).\n"
 		"%s editor scale [on|off|toggle] - TRUE scaled preview viewport (whole frame shrunk, not a crop).\n"
 		"%s dock [native|timeline|toggle] - shared bottom dock: Regular timeline (CS2's bar) or TIMELINE (camera + scene keys).\n"
@@ -499,6 +501,8 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 		Filmmaker::Marker_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "camtl")) {
 		Filmmaker::CameraTimeline_RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "camtracks")) {
+		Filmmaker::CameraTracks_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "follow")) {
 		Filmmaker::Follow_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "cosmetics")) {

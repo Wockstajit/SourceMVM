@@ -91,6 +91,94 @@ R"EDJS(
 
     var pathSelPage = selSec;
 
+    // ---- CAMERAS: more cameras per demo and the cuts between them (Movie/CameraTracks.h) ---------
+    // A strip of camera buttons: the lit one is being edited, and every key on this card is its key.
+    // + adds a camera and edits it. Under it the cut edit: cut to the edited camera at the playhead,
+    // the cuts so far (✕ removes one), and Follow cuts, which makes playback and Camera Path renders
+    // switch cameras at the cuts. Rows are rebuilt only when the cameras or the cuts change.
+    edSubHead(pathSelPage, T('Cameras'));
+    var pathTrackStrip = mk('Panel', pathSelPage); pathTrackStrip.hittest = false; pathTrackStrip.hittestchildren = true;
+    pathTrackStrip.style.flowChildren = 'right-wrap'; pathTrackStrip.style.width = '100%';
+    pathTrackStrip.style.marginTop = '4px';
+    edEndTileLine(pathSelPage);
+    var pathTrackSig = '', pathTrackBtns = [];
+    function pathTrackCell(caption, onClick, tip) {
+      var b = btn(pathTrackStrip, caption, onClick, S.label);
+      b.style.height = '30px'; b.style.minWidth = '64px';
+      b.style.paddingTop = '0px'; b.style.paddingBottom = '0px';
+      b.style.paddingLeft = '10px'; b.style.paddingRight = '10px';
+      b.style.marginRight = UI.line.cellGap + 'px'; b.style.marginBottom = UI.line.cellGap + 'px';
+      b.__lbl.style.fontSize = '12px'; b.__lbl.style.fontWeight = 'bold'; b.__lbl.style.whiteSpace = 'nowrap';
+      b.__lbl.style.horizontalAlign = 'center'; b.__lbl.style.verticalAlign = 'center';
+      edSegCell(b);
+      b.__brBase = '#ffffff1a'; b.__brSel = S.accent.substring(0, 7) + '99'; btnVisual(b);
+      if (tip) edTip(b, tip);
+      return b;
+    }
+    function pathTrackRebuild(tr) {
+      pathTrackStrip.RemoveAndDeleteChildren();
+      pathTrackBtns = [];
+      (tr.list || []).forEach(function (cam, idx) {
+        pathTrackBtns.push(pathTrackCell(cam.name, function () { cmd('mirv_filmmaker camtracks edit ' + idx); },
+          T('Edit this camera. Its keys show on this card, the timeline and the graph.')));
+      });
+      pathTrackCell('+', function () { cmd('mirv_filmmaker camtracks add'); }, T('Add a camera and edit it.'));
+    }
+    var pathCutActions = edEvenActions(pathSelPage, T('Cuts'), [
+      [T('Cut to it here'), function () {
+        if (st && st.tracks) cmd('mirv_filmmaker camtracks cut ' + Math.round(num(st.tick)) + ' ' + st.tracks.active);
+      }, 'primary'],
+      [T('Remove camera'), function () {
+        if (st && st.tracks && (st.tracks.list || []).length > 1) cmd('mirv_filmmaker camtracks remove ' + st.tracks.active);
+      }, 'danger']
+    ]);
+    edTip(pathCutActions.btns[0], T('From the playhead on, the cut edit shows the camera being edited.'));
+    edTip(pathCutActions.btns[1], T('Delete the camera being edited, its keys and its cuts.'));
+    var pathCutList = mk('Panel', pathSelPage); pathCutList.hittest = false; pathCutList.hittestchildren = true;
+    pathCutList.style.flowChildren = 'down'; pathCutList.style.width = '100%'; pathCutList.style.marginTop = '4px';
+    edEndTileLine(pathSelPage);
+    var pathCutSig = '';
+    function pathCutRebuild(tr) {
+      pathCutList.RemoveAndDeleteChildren();
+      var cuts = tr.cuts || [], names = tr.list || [];
+      if (!cuts.length) {
+        var none = edNote(pathCutList, T('No cuts yet. A cut switches the shot to a camera from its tick on.'));
+        none.style.marginTop = '0px';
+        return;
+      }
+      cuts.forEach(function (c, n) {
+        var row = mk('Panel', pathCutList); row.hittest = false; row.hittestchildren = true;
+        row.style.flowChildren = 'right'; row.style.width = '100%'; row.style.height = '28px';
+        row.style.marginBottom = '2px'; row.style.paddingLeft = UI.line.padH + 'px';
+        row.style.borderRadius = '3px'; row.style.backgroundColor = S.tileBg;
+        var name = names[c.track] ? names[c.track].name : '?';
+        var t = lbl(row, T('Tick {0}', c.tick) + '  →  ' + name, S.value, 12); t.hittest = false;
+        t.style.width = 'fill-parent-flow(1.0)'; t.style.verticalAlign = 'center'; t.style.fontFamily = S.fontMonodigit;
+        var x = btn(row, '✕', function () { cmd('mirv_filmmaker camtracks uncut ' + n); }, S.label);
+        x.style.width = '28px'; x.style.height = '24px'; x.style.verticalAlign = 'center';
+        x.style.paddingTop = '0px'; x.style.paddingBottom = '0px'; x.style.marginRight = '2px';
+        x.__lbl.style.horizontalAlign = 'center'; x.__lbl.style.verticalAlign = 'center'; x.__lbl.style.fontSize = '11px';
+        edTip(x, T('Remove this cut'));
+      });
+    }
+    var pathFollowCutsTog = edSwitchTile(pathSelPage, T('Follow cuts'),
+      T('Playback and Camera Path renders switch cameras at the cuts. Scrubbing still shows the camera being edited.'),
+      function () { cmd('mirv_filmmaker camtracks follow toggle'); });
+    function pathTracksSync(tr) {
+      if (!tr) return;
+      var sig = JSON.stringify(tr.list ? tr.list.map(function (c) { return c.name; }) : []);
+      if (sig !== pathTrackSig) { pathTrackSig = sig; pathTrackRebuild(tr); }
+      for (var i = 0; i < pathTrackBtns.length; i++) btnSel(pathTrackBtns[i], i === tr.active);
+      var csig = sig + JSON.stringify(tr.cuts || []);
+      if (csig !== pathCutSig) { pathCutSig = csig; pathCutRebuild(tr); }
+      btnEnable(pathCutActions.btns[1], (tr.list || []).length > 1);
+      pathFollowCutsTog.set(!!tr.follow);
+      pathFollowCutsTog.state(!(tr.cuts || []).length ? ''
+        : tr.program ? T('ticks {0}–{1}', tr.first, tr.last)
+        : (tr.follow ? T('every camera cut to needs 2 keys') : T('off')));
+    }
+
+    edSubHead(pathSelPage, T('Keys'));
     // The prev / next / which-one tile: ◀  Key #n / count + its tick  ▶
     var pathNavRow = mk('Panel', pathSelPage); pathNavRow.hittest = false; pathNavRow.hittestchildren = true;
     pathNavRow.style.flowChildren = 'right'; pathNavRow.style.width = '100%';
@@ -121,6 +209,107 @@ R"EDJS(
     selTickLbl.style.marginTop = '2px'; selTickLbl.style.fontFamily = S.fontMonodigit;
     var navNext = pathNavBtn('▶', 1);
     navNext.style.marginRight = '0px';
+)EDJS"
+R"EDJS(
+    // ---- CAMERA KEY TABLE: scannable rows (tick/time, FOV, roll) + pager + Undo/Redo ----
+    var PATH_TBL_PAGE = 5;
+    var pathTblPage = 0, pathTblLastSel = -2, pathTblSig = '';
+    var pathTblHead = mk('Panel', pathSelPage); pathTblHead.hittest = false; pathTblHead.hittestchildren = true;
+    pathTblHead.style.flowChildren = 'right'; pathTblHead.style.width = '100%'; pathTblHead.style.height = '26px';
+    pathTblHead.style.marginTop = '6px';
+    var pathTblPager = lbl(pathTblHead, '', S.hint, 11); pathTblPager.hittest = false;
+    pathTblPager.style.verticalAlign = 'center'; pathTblPager.style.width = 'fill-parent-flow(1.0)';
+    pathTblPager.style.fontFamily = S.fontMonodigit;
+    function pathTblMiniBtn(caption, onClick, tip) {
+      var b = btn(pathTblHead, caption, onClick, S.label);
+      b.style.height = '22px'; b.style.minWidth = '26px';
+      b.style.paddingTop = '0px'; b.style.paddingBottom = '0px';
+      b.style.paddingLeft = '6px'; b.style.paddingRight = '6px';
+      b.style.marginRight = '4px'; b.style.verticalAlign = 'center';
+      b.__lbl.style.fontSize = '11px'; b.__lbl.style.fontWeight = 'bold';
+      b.__lbl.style.horizontalAlign = 'center'; b.__lbl.style.verticalAlign = 'center';
+      if (tip) edTip(b, tip);
+      return b;
+    }
+    var pathTblPrev = pathTblMiniBtn('◀', function () {
+      if (pathTblPage > 0) { pathTblPage--; pathTblSig = ''; pathTableSync(st); }
+    }, T('Previous page of camera keys'));
+    var pathTblNext = pathTblMiniBtn('▶', function () {
+      var n = (st && st.keys) ? st.keys.length : 0;
+      if ((pathTblPage + 1) * PATH_TBL_PAGE < n) { pathTblPage++; pathTblSig = ''; pathTableSync(st); }
+    }, T('Next page of camera keys'));
+    var pathTblUndo = pathTblMiniBtn(T('Undo'), function () { cmd('mirv_filmmaker camtl undo'); }, T('Undo last camera key edit'));
+    var pathTblRedo = pathTblMiniBtn(T('Redo'), function () { cmd('mirv_filmmaker camtl redo'); }, T('Redo camera key edit'));
+    pathTblRedo.style.marginRight = '0px';
+
+    var pathTblCols = mk('Panel', pathSelPage); pathTblCols.hittest = false;
+    pathTblCols.style.flowChildren = 'right'; pathTblCols.style.width = '100%'; pathTblCols.style.height = '20px';
+    pathTblCols.style.marginTop = '2px'; pathTblCols.style.paddingLeft = '8px'; pathTblCols.style.paddingRight = '8px';
+    function pathTblColHdr(text, w, align) {
+      var l = lbl(pathTblCols, text, S.hint, 10); l.hittest = false;
+      l.style.width = w; l.style.verticalAlign = 'center'; l.style.fontWeight = 'bold';
+      l.style.letterSpacing = '0.8px'; if (align) l.style.textAlign = align;
+      return l;
+    }
+    pathTblColHdr('#', '28px');
+    pathTblColHdr(T('Tick'), 'fill-parent-flow(1.0)');
+    pathTblColHdr(T('Time'), '58px', 'right');
+    pathTblColHdr(T('FOV'), '50px', 'right');
+    pathTblColHdr(T('Roll'), '50px', 'right');
+
+    var pathTblRows = mk('Panel', pathSelPage); pathTblRows.hittest = false; pathTblRows.hittestchildren = true;
+    pathTblRows.style.flowChildren = 'down'; pathTblRows.style.width = '100%'; pathTblRows.style.marginTop = '2px';
+    edEndTileLine(pathSelPage);
+
+    function pathTableSync(cur) {
+      if (!cur) return;
+      var keys = cur.keys || [];
+      var n = keys.length;
+      var sel = cur.selected != null ? cur.selected : -1;
+      if (sel !== pathTblLastSel) {
+        pathTblLastSel = sel;
+        if (sel >= 0 && sel < n) pathTblPage = Math.floor(sel / PATH_TBL_PAGE);
+      }
+      var maxPage = n > 0 ? Math.floor((n - 1) / PATH_TBL_PAGE) : 0;
+      if (pathTblPage > maxPage) pathTblPage = maxPage;
+      if (pathTblPage < 0) pathTblPage = 0;
+      var start = pathTblPage * PATH_TBL_PAGE;
+      var end = Math.min(n, start + PATH_TBL_PAGE);
+      var rate = (cur.tickRate && cur.tickRate > 0) ? cur.tickRate : 64;
+      var sig = pathTblPage + ':' + sel + ':' + n + ':' + rate.toFixed(1) + ':'
+        + keys.slice(start, end).map(function (k) { return k.t + '/' + num(k.fov).toFixed(1) + '/' + num(k.roll).toFixed(1); }).join(';');
+      if (sig === pathTblSig) return;
+      pathTblSig = sig;
+      pathTblPager.text = n > 0 ? T('{0}–{1} of {2}', start + 1, end, n) : T('No camera keys');
+      pathTblPrev.visible = pathTblNext.visible = (n > PATH_TBL_PAGE);
+      btnEnable(pathTblPrev, pathTblPage > 0);
+      btnEnable(pathTblNext, end < n);
+      pathTblCols.visible = (n > 0);
+      pathTblRows.RemoveAndDeleteChildren();
+      for (var i = start; i < end; i++) (function (idx, k) {
+        var isSel = (idx === sel);
+        var r = mk('Panel', pathTblRows); r.hittest = true;
+        r.style.flowChildren = 'right'; r.style.width = '100%'; r.style.height = '26px';
+        r.style.marginBottom = '2px'; r.style.paddingLeft = '6px'; r.style.paddingRight = '8px';
+        r.style.borderRadius = '3px';
+        r.style.backgroundColor = isSel ? S.bgRaised : S.tileBg;
+        r.style.borderLeft = '2px solid ' + (isSel ? S.accent : S.clear);
+        r.SetPanelEvent('onmouseover', function () { if (!isSel) r.style.backgroundColor = S.btnHover; });
+        r.SetPanelEvent('onmouseout', function () { r.style.backgroundColor = isSel ? S.bgRaised : S.tileBg; });
+        r.SetPanelEvent('onactivate', function () { cmd('mirv_filmmaker camtl select ' + idx); });
+        function cell(text, w, col, align) {
+          var l = lbl(r, text, col, 11); l.hittest = false;
+          l.style.width = w; l.style.verticalAlign = 'center'; l.style.fontFamily = S.fontMonodigit;
+          l.style.whiteSpace = 'nowrap'; if (align) l.style.textAlign = align;
+          return l;
+        }
+        cell(String(idx + 1), '28px', isSel ? S.accent : S.hint);
+        cell(String(Math.round(num(k.t))), 'fill-parent-flow(1.0)', isSel ? S.value : S.label);
+        cell((num(k.t) / rate).toFixed(1) + 's', '58px', S.hint, 'right');
+        cell(num(k.fov).toFixed(1), '50px', isSel ? S.value : S.label, 'right');
+        cell(num(k.roll).toFixed(1) + '°', '50px', S.hint, 'right');
+      })(i, keys[i]);
+    }
 
     // THIS CAMERA: one row of equal-width buttons under a small heading (Docs/features/camera-editor-feature.md; original rail fix).
     // Disabled in place, never hidden, so the row never reflows under the pointer.
@@ -135,6 +324,12 @@ R"EDJS(
     ]);
     var reposBtn = pathKeyActions.btns[0], retimeBtn = pathKeyActions.btns[1], delBtn = pathKeyActions.btns[2];
     mvmTourAdd('editor.repos', reposBtn);
+    // Pause after capture (editor.timeline.pauseaftercapture, saved): placing a key while the demo
+    // plays pauses it, so the next one is lined up on a still frame. Same switch as the standalone
+    // timeline's "Pause on add".
+    var pathPauseTog = edSwitchTile(pathSelPage, T('Pause on add'),
+      T('Adding a camera key while the demo plays pauses it, so you can line up the next one.'),
+      function () { cmd('mirv_filmmaker camtl pausecapture toggle'); });
 
     edSubHead(pathSelPage, T('Lens'));
     var pathFovTile = edValueTile(pathSelPage, {
@@ -310,6 +505,8 @@ R"EDJS(
       var has = (st.selected >= 0 && !!st.sel);
 
       pathRailSync(st);
+      pathTracksSync(st.tracks);
+      pathTableSync(st);
       selLbl.text = has ? T('Key #{0} / {1}', st.selected + 1, st.count)
                         : (st.count > 0 ? '— / ' + st.count : T('No camera keys'));
       var tickTxt = has ? T('tick {0}', Math.round(num(st.sel.tick))) : (st.count > 0 ? T('No key selected') : T('Press {0} to place one', K('marker.place', 'K')));
@@ -320,6 +517,7 @@ R"EDJS(
       btnEnable(retimeBtn, has);
       btnEnable(clearAllBtn, st.count > 0);
       btnEnable(reposBtn, has);
+      pathPauseTog.set(!!st.pauseAfterCapture);
       var pathDollyPlaying = !!st.pathLive;
       btnEnable(pathDollyActions.btns[0], !pathDollyPlaying);
       btnEnable(pathDollyActions.btns[1], !pathDollyPlaying);

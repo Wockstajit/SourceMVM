@@ -93,6 +93,20 @@ R"SHELLJS(
       var tagLbl = lbl(tag, T('PREVIEW'), S.value, 11);
       tagLbl.style.fontWeight = 'bold'; tagLbl.style.letterSpacing = '2px';
       tagLbl.style.verticalAlign = 'center';
+
+      // Bottom-left status pill inside the preview rect (e.g. "● Playing · Tick 1409 · Cam A").
+      var statusPill = mk('Panel', root); statusPill.visible = false; statusPill.hittest = false;
+      statusPill.style.flowChildren = 'right'; statusPill.style.height = '22px';
+      statusPill.style.backgroundColor = 'rgba(12,14,18,0.78)';
+      statusPill.style.border = '1px solid #ffffff1c'; statusPill.style.borderRadius = '11px';
+      statusPill.style.paddingLeft = '9px'; statusPill.style.paddingRight = '11px';
+      var statusDot = mk('Panel', statusPill); statusDot.hittest = false;
+      statusDot.style.width = '7px'; statusDot.style.height = '7px'; statusDot.style.borderRadius = '4px';
+      statusDot.style.backgroundColor = '#7be08eff'; statusDot.style.verticalAlign = 'center';
+      statusDot.style.marginRight = '7px';
+      var statusLbl = lbl(statusPill, '', S.value, 11); statusLbl.hittest = false;
+      statusLbl.style.verticalAlign = 'center'; statusLbl.style.whiteSpace = 'nowrap';
+      statusLbl.style.fontFamily = S.fontMonodigit || S.font;
       // Recording-style pulse on the dot. Only opacity moves, so the tag never reflows.
       var pulsing = false, bright = true;
       function pulseTick() {
@@ -348,6 +362,9 @@ R"SHELLJS(
         else if (wmCodeDone !== curCode) { decorCode.text = curCode; wmCodeDone = curCode; }
         decorCode.style.opacity = (0.35 + 0.65 * codeProg * (1 - Math.min(1, outProg))).toFixed(3);
       }
+)SHELLJS"
+// Split for MSVC's ~16380-byte cap on a single raw string literal (C2026).
+R"SHELLJS(
       function wmEnsure() {
         if (wmRunning || wmSettled) return;
         wmRunning = true;
@@ -427,12 +444,20 @@ R"SHELLJS(
         frameL.visible = frameR.visible = frameT.visible = frameB.visible = true;
 
         tag.visible = true; tag.style.position = (g.ox + 18) + 'px ' + (g.oy + 14) + 'px 0px';
+        if (g.statusText) {
+          if (statusLbl.text !== g.statusText) statusLbl.text = g.statusText;
+          if (g.statusColor) statusDot.style.backgroundColor = g.statusColor;
+          statusPill.style.position = (g.ox + 14) + 'px ' + Math.max(g.oy + 40, bottom - 34) + 'px 0px';
+          statusPill.visible = true;
+        } else {
+          statusPill.visible = false;
+        }
       }
 
       function hide() {
         catcherTop.visible = catcherBottom.visible = catcherLeft.visible = catcherRight.visible = false;
         catcherTop.hittest = catcherBottom.hittest = catcherLeft.hittest = catcherRight.hittest = false;
-        backdrop.visible = false; tag.visible = false; decor.visible = false;
+        backdrop.visible = false; tag.visible = false; statusPill.visible = false; decor.visible = false;
         for (var i = 0; i < 4; i++) { masks[i].visible = false; frames[i].visible = false; }
       }
 

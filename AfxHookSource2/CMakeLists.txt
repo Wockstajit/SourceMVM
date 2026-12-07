@@ -820,6 +820,9 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Movie/CamPlayback.cpp
     Filmmaker/Movie/CamPlayback.h
     Filmmaker/Movie/CameraPath.cpp
+    Filmmaker/Movie/CameraTracks.cpp
+    Filmmaker/Movie/CameraTracks.h
+    Filmmaker/Movie/CameraCutsMath.h
     Filmmaker/Movie/CameraPathPicking.cpp
     Filmmaker/Movie/CameraPath.h
     Filmmaker/Movie/SceneKeyframeCatalog.cpp
