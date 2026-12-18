@@ -271,6 +271,11 @@ public:
 	// drag coalesces into one nudge) and a no-op when the demo is already playing. "cosmetics ticknudge ...".
 	void RequestCompositeRefresh();           // dense composite re-assert only (weapon skins; no demo_resume)
 	void RequestApplyNudge();                 // composite hold + debounced tick nudge (agent/glove/knife/body)
+	// Says which player the next RequestApplyNudge is for. A nudge whose requests all named a player
+	// forgets only those players' apply state (knife, gloves, agent, gun meshes); one request without a
+	// player (clear all, every agent) keeps the old forget-everyone behaviour. Re-firing every player's
+	// knife SetModel, mesh switch and glove burst after one player's change was the skin-change stall.
+	void ScopeNextNudgeTo(uint64_t steamId);
 	// A weapon pick made while the demo PLAYS: hold it, pause the demo, and commit it on the first
 	// paused frame (attributes + mesh + composite together), then resume. Returns false when the demo
 	// is not playing, in which case the caller applies the pick immediately as usual.
@@ -404,6 +409,7 @@ private:
 	// snapshot restores are held with direct field writes so they cannot invalidate the composite.
 	struct WeaponMeshState {
 		uintptr_t entity = 0;
+		uint64_t owner = 0; // the econ owner's SteamID: a scoped nudge forgets only its players' guns
 		uint64_t mask = 0;
 		uint64_t recordedMask = 0;
 		// The gun's first-person copy is built anew on every draw; it is mirrored onto `mask` for a
@@ -465,6 +471,12 @@ private:
 	// target def changes. Keyed by owner SteamID. Cleared on demo load/close + after a nudge play-out.
 	struct KnifeSwapState { int entityIndex = -1; int swappedDef = 0; bool lastActive = false; };
 	std::unordered_map<uint64_t, KnifeSwapState> m_knifeSwapState;
+	// The players the pending nudge is for (ScopeNextNudgeTo); m_nudgeScopeAll when any request named
+	// none. Moved to m_activeNudgeScope when the nudge fires, so later picks start a scope of their own.
+	std::vector<uint64_t> m_nudgeScope, m_activeNudgeScope;
+	bool m_nudgeScopeAll = false, m_activeNudgeScopeAll = true, m_scopeArmed = false;
+	// Forget the apply state of the active nudge's players (or everyone's): which maps it touches.
+	void ForgetNudgeApplyState(bool gloves, bool knives, bool meshes);
 	// Cumulative successful-apply counters (never reset per frame); see TotalKnifeApplied() etc.
 	uint64_t m_totalKnife = 0;
 	uint64_t m_totalWeaponMesh = 0;

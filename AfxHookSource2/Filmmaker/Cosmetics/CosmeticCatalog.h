@@ -3,8 +3,8 @@
 // Item-definition CLASSIFIER for the cosmetics backend.
 //
 // NOTE: the user-facing skin catalog (every released finish per weapon) is the GENERATED file
-// Panorama/CameraEditorCosmeticsCatalog.inc, which is COMPILED INTO the UI -- it is not read at
-// runtime by the DLL. The native backend does not need that data to apply an override; it only
+// Cosmetics/CosmeticsCatalog.inc, compiled in for the UI (CosmeticsCatalogText.h) -- this backend
+// does not read it. The native backend does not need that data to apply an override; it only
 // needs to classify a live item-definition index into a loadout slot so the right profile slot is
 // applied to the right entity. That is what this file provides (a tiny, allocation-free lookup,
 // mirroring SlotForWeaponDef in Cosmetics/CosmeticUiQueries.cpp).

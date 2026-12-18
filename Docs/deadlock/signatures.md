@@ -5,7 +5,7 @@ The values `AfxHookDeadlock` resolves at load depend on one game build. This pag
 Verify offline, without launching the game:
 
 ```batch
-py -3 Automation/verify/verify-deadlock-signatures.py
+py -3 Python/verify/verify-deadlock-signatures.py
 ```
 
 Exit code 0 means every required entry resolved. The table itself lives in that script. This page explains it.
@@ -40,7 +40,7 @@ Re-derived on 2026-10-12 (Deadlock build 6774). `VEngineCvar007` resolves to `CC
 | GetCmd | 44 | 44 |
 
 The registrar takes a 56-byte creation descriptor. MSVC passes its structure return through a hidden RDX buffer, so the descriptor goes in R8 and extra flags go in R9. [DeadlockConsoleAbi.h](../../AfxHookSource2/Deadlock/DeadlockConsoleAbi.h) encodes this contract, and [the ABI test](../../Automation/tests/deadlock-console-abi-tests.cpp) verifies the call shape. The current registrar at tier0 RVA `0x69ff0` keeps that layout. Live native-console checks enumerated 1417 engine commands, found all ten expected probe names, exercised both filmmaker aliases, and stopped `mvm_debug`. Those checks cover registration only. The remaining view, Panorama and demo signature drift, and the main pump, are still unresolved.
-After a relevant game update, re-derive with [derive-deadlock-icvar-slots.py](../../Automation/verify/derive-deadlock-icvar-slots.py). Compare the installed registrar with the [Deadlock SDK](https://github.com/alliedmodders/hl2sdk/tree/deadlock), and verify native command execution. `mirv_filmmaker cvarprobe` and the `mvm_debug` registration handles provide runtime evidence. A matching command, cvar name, help text and flags prefix does not mean value storage matches. Deadlock has extra callback fields, so the adapter uses the engine setter for `sv_cheats`.
+After a relevant game update, re-derive with [derive-deadlock-icvar-slots.py](../../Python/verify/derive-deadlock-icvar-slots.py). Compare the installed registrar with the [Deadlock SDK](https://github.com/alliedmodders/hl2sdk/tree/deadlock), and verify native command execution. `mirv_filmmaker cvarprobe` and the `mvm_debug` registration handles provide runtime evidence. A matching command, cvar name, help text and flags prefix does not mean value storage matches. Deadlock has extra callback fields, so the adapter uses the engine setter for `sv_cheats`.
 
 ### Other shared anchors
 

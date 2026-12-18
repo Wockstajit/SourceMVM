@@ -220,7 +220,7 @@ bool AimTargetPoint(void* pawn, FS::Vec3& out) {
 // heights/reaches from the pawn's entity ORIGIN, not a read of the hero's actual animated skeleton.
 //
 // The MOUNT NAMES are real, measured data now (Automation/data/deadlock-hero-bones.json via
-// Automation/tools/deadlock-hero-bones.py resolves every one of these to an actual bone on all 38
+// Python/deadlock/deadlock-hero-bones.py resolves every one of these to an actual bone on all 38
 // heroes), which is what a live bone-transform read would key on -- but Deadlock has no known way
 // yet to read a bone's ANIMATED WORLD TRANSFORM (the per-bone matrix array is not a schema field;
 // see Docs/deadlock/cameras.md). So today this still returns one fixed offset per mount name,

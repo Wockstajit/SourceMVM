@@ -258,7 +258,7 @@ foreach ($map in $Maps) {
     for ($axis=0; $axis -lt 3; $axis++) {
         if ([math]::Abs($actualEye[$axis] - $route.eye[$axis]) -gt 1) { throw "Camera did not reach the interior route on $map." }
     }
-    $validationText = & python (Join-Path $PSScriptRoot 'interior-camera.py') $map --eye $actualEye[0] $actualEye[1] $actualEye[2]
+    $validationText = & python (Join-Path $PSScriptRoot '..\..\Python\verify\interior-camera.py') $map --eye $actualEye[0] $actualEye[1] $actualEye[2]
     if ($LASTEXITCODE -ne 0) { throw "Interior camera rejected on ${map}: $validationText" }
     $validation = $validationText | ConvertFrom-Json
 

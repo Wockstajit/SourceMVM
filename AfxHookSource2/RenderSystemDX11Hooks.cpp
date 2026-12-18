@@ -49,7 +49,7 @@
 #include "../Shared/AfxOutStreams.h" // FFmpeg diagnostics from the failing capture worker
 #include "Filmmaker/Debug/MvmDebugLog.h" // MvmDebugLog_* (render.capsize RE probe)
 #include "Filmmaker/Debug/GpuPassProfiler.h" // GPU_PASS_SCOPE, the GPU pass profile
-#include "Filmmaker/Panorama/VpScaleBreakMath.h" // every scaled-preview break, numbered (vpscale.break)
+#include "Filmmaker/Render/VpScaleBreakMath.h" // every scaled-preview break, numbered (vpscale.break)
 #include "Filmmaker/Window/WindowResize.h"        // WindowResize_GetClientSize: is the frame stretched?
 #include "Filmmaker/Community/BugReport.h" // BugReport_Record: device creations in every crash report
 #include "Filmmaker/Render/RenderTargetProbe.h"   // CreateTexture2D stack probe (render-res RE)
@@ -76,6 +76,7 @@
 #include "Filmmaker/World/CustomShadowFx.h"
 #include "Filmmaker/World/LightFx.h"
 #include "Filmmaker/World/ShadowMapProbe.h"
+#include "Filmmaker/Ui/Host/NativeUiHost.h" // CS2's native UI: drawn over the back buffer before Present
 #include "../Shared/RefCountedThreadSafe.h"
 #include "../Shared/StringTools.h"
 #include "../Shared/CamIO.h"
@@ -2209,6 +2210,7 @@ HRESULT STDMETHODCALLTYPE New_CreateRenderTargetView(  ID3D11Device * This,
                     if (environmentDeviceChanged)
                         Filmmaker::Environment::EndDevice();
                     Filmmaker::CustomShadowAtlas_EndDevice();
+                    Filmmaker::NativeUi_EndDevice();
                     ResetScopeCompositeTarget();
                     ResetSmokeAbsorbance();
                     g_pDevice->Release();
@@ -3701,6 +3703,16 @@ public:
                 // Effect Nodes are a Beauty effect too: never on a Key (green screen), Depth or Normal
                 // plate, nor on the live view of one.
                 const bool nodesRun = beautyEffects && !keyPass && Filmmaker::EffectNodes::Active();
+                if (Filmmaker::EffectNodes::Active() && Filmmaker::MvmDebugLog_Active()) {
+                    static ULONGLONG s_nodesProbe = 0;
+                    const ULONGLONG nowMs = GetTickCount64();
+                    if (nowMs - s_nodesProbe > 2000) {
+                        s_nodesProbe = nowMs;
+                        Filmmaker::MvmDebugLog_Linef("effectnodes", "frame: run=%d beauty=%d key=%d skipLens=%d cube=%d", nodesRun ? 1 : 0,
+                            beautyEffects ? 1 : 0, keyPass ? 1 : 0, (pLensCommands && pLensCommands->SkipLens) ? 1 : 0,
+                            Filmmaker::WorldWarp_WantsCubemap() ? 1 : 0);
+                    }
+                }
                 // This render also feeds the pass compositor: it reads the scene from before the lens,
                 // ReShade and the Effect Nodes. Any one of them changes the scene, so any one needs the copy.
                 if ((lensRuns || rainRuns || reshadeRuns || nodesRun) && pLensCommands && pLensCommands->KeepCleanColor) {
@@ -5237,6 +5249,10 @@ void Before_Present() {
         }
     }
 
+    // CS2's native UI, last over the finished frame (after the BeforePresent captures, so a
+    // recording never holds it): its blurred backdrop, then the panels.
+    Filmmaker::NativeUi_RenderFrame(g_pDevice, g_pSwapChain);
+
     CapturePresentSnapshotIfRequested();
 }
 
@@ -6362,6 +6378,11 @@ public:
         settings.Capture = CStreamSettings::Capture_e::BeforeUi;
         settings.PassType = passType;
         settings.PassElements = passElements;
+        if (passElements == (int)Filmmaker::VisibleElements::WithoutEffects) {
+            settings.ParticlesAction = CStreamSettings::Action::NoDraw;
+            settings.ShellsAction = CStreamSettings::Action::NoDraw;
+            settings.SmokeAction = CStreamSettings::Action::NoDraw;
+        }
         settings.PassDepthNear = depthNear;
         settings.PassDepthFar = depthFar;
         if (keyOut) { settings.PassKeyOut[0] = keyOut[0]; settings.PassKeyOut[1] = keyOut[1]; settings.PassKeyOut[2] = keyOut[2]; }
@@ -6398,8 +6419,8 @@ public:
     // Engine thread, bracketing one extra render (BeginNextRenderPass .. EndNextRenderPass). The
     // extra render re-runs the client's render output on the SAME simulation state as the Main
     // render, so everything set here changes only what that render draws, never what happens.
-    //   * every extra render hides the first-person viewmodel (r_drawviewmodel is consulted by the
-    //     client's view setup, which the extra render re-runs; measured to work per pass);
+    //   * the World Only and No Gun renders hide the first-person viewmodel during view setup;
+    //   * Without Effects keeps the viewmodel and hides particles, shells and smoke in the draw filter;
     //   * World Only drops players and gear at the scene draw hook;
     //   * Players Only is the NoGun render, masked by depth against World Only (no repaint).
     // The draw-hook policies run on the render thread, so they are published through the reliable
@@ -6410,7 +6431,7 @@ public:
         // The one source of truth for what this render draws (see g_CurrentPassRenderKey): set
         // before its scene update, cleared after it has been waited for.
         g_CurrentPassRenderKey.store(key, std::memory_order_release);
-        if (key <= (int)Filmmaker::RenderKey::Main) return;
+        if (key != (int)Filmmaker::RenderKey::WorldOnly && key != (int)Filmmaker::RenderKey::NoGun) return;
         m_PassViewmodelSaved = SetBoolCvar("r_drawviewmodel", false, &m_PassViewmodelOld);
     }
 

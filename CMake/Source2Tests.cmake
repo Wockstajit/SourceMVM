@@ -350,3 +350,10 @@ add_executable(CameraCutsMathTests
 )
 target_compile_features(CameraCutsMathTests PRIVATE cxx_std_17)
 add_test(NAME CameraCutsMathTests COMMAND CameraCutsMathTests)
+
+add_executable(RenderBlenderMathTests
+    ../Automation/tests/render-blender-math-tests.cpp
+    Filmmaker/Render/RenderBlenderMath.h
+)
+target_compile_features(RenderBlenderMathTests PRIVATE cxx_std_17)
+add_test(NAME RenderBlenderMathTests COMMAND RenderBlenderMathTests)

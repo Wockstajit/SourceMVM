@@ -4,7 +4,7 @@
 # custom range as TGA sequences, then checks:
 #   * every pass got its own folder, each with exactly the frames.csv frame count;
 #   * the manifest lists every stream and completed;
-#   * frame SYNC: Automation/verify/render_pass_sync.py scores each pass against Beauty at frame
+#   * frame SYNC: Python/verify/render_pass_sync.py scores each pass against Beauty at frame
 #     offsets -1 / 0 / +1 -- offset 0 must win for every pass (a one-frame offset is a failure).
 #
 #   powershell -ExecutionPolicy Bypass -File Automation\verify\verify-render-multipass.ps1 `
@@ -111,7 +111,7 @@ foreach ($name in $expected) {
 }
 
 if (-not $SkipSync) {
-    $py = Join-Path $PSScriptRoot 'render_pass_sync.py'
+    $py = Join-Path $automationRoot '..\Python\verify\render_pass_sync.py'
     & python $py $takeDir.FullName
     if ($LASTEXITCODE -ne 0) { "FAIL frame sync"; $failures++ } else { "OK frame sync" }
 }

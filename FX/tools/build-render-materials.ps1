@@ -104,7 +104,7 @@ Write-Host "Staged uniform render materials to $stageDir" -ForegroundColor Green
 # Prebuilt render materials (FX/render-materials/prebuilt) are staged as-is. Today that is the
 # Players Only / Green Screen sky (materials/skybox/sky_green.*), which cannot be compiled from
 # source because the 2026-08-13 CS2 update removed resourcecompiler.exe from the retail install;
-# it is derived from native compiled assets by the standalone FX/tools/build-green-sky.py.
+# it is derived from native compiled assets by the standalone Python/fx/build-green-sky.py.
 $prebuiltRoot = Join-Path $repoRoot 'FX\render-materials\prebuilt'
 if (Test-Path -LiteralPath $prebuiltRoot) {
     Copy-Item -Path (Join-Path $prebuiltRoot '*') -Destination $StageRoot -Recurse -Force

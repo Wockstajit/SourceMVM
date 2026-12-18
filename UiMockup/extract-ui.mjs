@@ -26,22 +26,10 @@ const OUT = path.join(HERE, 'generated');
 // enable, Teardown on exit). The extractor reads the root ids out of that driver's Teardown() so
 // the browser tears the same panels down the game does, and cannot drift from it.
 export const SURFACES = [
-  { id: 'confighud',      file: 'ConfigHudJs.h',              api: 'ConfigHud',    cpp: 'ConfigHud.cpp', label: 'Config Panel',            group: 'ingame', note: 'CAMERA / EFFECTS / RAGDOLLS tabs, all sub-tabs, sliders, RESET footer' },
-  { id: 'cameraeditor',   file: 'CameraEditorJs.h',           api: 'CamEditor',    cpp: 'CameraEditorHud.cpp', label: 'Camera Editor',           group: 'ingame', note: 'Workspace, inspectors, gear popup, Customize modal, Render workspace' },
-  { id: 'cameratimeline', file: 'CameraTimelineJs.h',         api: 'CamTimeline',  label: 'Camera Timeline',         group: 'ingame', note: 'Transport, markers, render range, shake menu, speed scrubber; Loop stays on the Regular Timeline' },
-  // Variants reuse another surface's script rather than re-extracting it: the Render workspace
-  // and the Customize Player modal are both built by CameraEditorJs.h, but each is a place you go
-  // to in its own right, so each gets its own row in the picker instead of hiding behind an action.
-  { id: 'render',         variantOf: 'cameraeditor',          api: 'CamEditor',    label: 'Render Workspace',        group: 'ingame', note: 'Range, output, passes, START RENDER, and the running-job state' },
-  { id: 'keyeditor',      variantOf: 'cameraeditor',          api: 'CamEditor',    label: 'Key Editor',              group: 'ingame', note: 'Selected camera key: transform, lens, curve, speed and shortcuts' },
-  { id: 'customize',      variantOf: 'cameraeditor',          api: 'CamEditor',    label: 'Customize Player',        group: 'ingame', note: 'Agent, weapon skin, knife and glove pickers for the selected player' },
-  { id: 'header',         file: 'WorkspaceHeaderJs.h',        api: 'MvmHeader',    cpp: 'WorkspaceHeaderHud.cpp', label: 'Header Bar (modular)',  group: 'ingame', note: 'MODULAR layout: CONFIG / CAMERA EDITOR / TIMELINE / RENDER / CUSTOMIZE, Editor Settings, layout switch' },
-  { id: 'grapheditor',    file: 'GraphEditorJs.h',            api: 'GraphExp',     cpp: 'GraphEditorExperimentHud.cpp', label: 'Graph Editor',            group: 'ingame', note: 'Curve channels for the selected camera path' },
-  { id: 'markerhud',      file: 'MarkerHudJs.h',              api: 'MarkerHud',    label: 'Marker HUD',              group: 'ingame', note: 'Camera-path marker overlay + guidance card' },
-  { id: 'moviehud',       file: 'MovieHudJs.h',               api: 'MovieHud',     label: 'Movie HUD',               group: 'ingame', note: 'Reposition / edit-mode director card' },
+  // The in-demo editor (Config, Camera Editor, timeline, graph, Render, Customize) is the native UI
+  // now (Ui/, reviewed in UiMockupNative), and so are the marker, movie, aim-crosshair and FX debug
+  // HUDs: none of them has a Panorama script to extract.
   { id: 'demobar',        file: 'DemoBarButtonsJs.h',         api: null,           label: 'Demo Bar Buttons',        group: 'ingame', note: 'Buttons docked onto the native CS2 demo playback bar' },
-  { id: 'aimcrosshair',   file: 'AimCrosshairHudJs.h',        api: 'AimXhair',     label: 'Aim Crosshair HUD',       group: 'ingame', note: 'Free-aim crosshair overlay' },
-  { id: 'fxdebug',        file: 'FxDebugHudJs.h',             api: 'FxDebugHud',   label: 'FX Debug HUD',            group: 'ingame', note: 'Per-shot muzzle/tracer/smoke telemetry squares' },
   { id: 'eastereggs',     file: 'EasterEggOverlayJs.h',       api: 'MvmEggs',      label: 'Easter Eggs',             group: 'ingame', note: 'Gen X hints, E-girl sparkles, Sony Vegas intervention, Clippy' },
   { id: 'onboarding',     file: 'OnboardingJs.h',             api: 'MvmOnboarding', label: 'Onboarding (Clippy)',    group: 'ingame', note: 'Clippy the clapperboard and the sample lesson; open it with mvm_onboarding' },
   { id: 'filmmakergui',   file: 'FilmmakerGuiJs.h',           api: 'Filmmaker',    label: 'Demos Tab (main menu)',   group: 'menu',   note: 'Main-menu demo library + organizer. Menu context, not in-game.' },

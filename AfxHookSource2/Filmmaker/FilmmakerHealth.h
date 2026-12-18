@@ -7,7 +7,7 @@
 // Docs/agent/cs2-update-recovery.md). Only one of them is loud:
 //
 //   * byte-pattern scans        -> an error box per failure, and
-//                                  Automation/verify/verify-cs2-signatures.py finds them offline;
+//                                  Python/verify/verify-cs2-signatures.py finds them offline;
 //   * vtable slot indices       -> SILENT. A moved QueueCallback index simply stops the render
 //                                  pump, and everything downstream (demo scans, FX precache,
 //                                  campath drawer) quietly does nothing;

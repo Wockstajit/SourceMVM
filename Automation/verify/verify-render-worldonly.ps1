@@ -62,7 +62,7 @@ function Capture([string]$name) {
 }
 
 function Diff-Mean([string]$a, [string]$b) {
-    $json = & python (Join-Path $automationRoot 'tools\image_diff.py') $a $b --crop $Crop
+    $json = & python (Join-Path $automationRoot '..\Python\tools\image_diff.py') $a $b --crop $Crop
     $m = [regex]::Match(($json | Out-String), '"mean":\s*([0-9.]+)')
     if (-not $m.Success) { throw "image_diff produced no mean for $a vs $b" }
     return [double]$m.Groups[1].Value

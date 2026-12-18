@@ -376,6 +376,7 @@ void SkyboxLibrary_AppendStateJson(std::ostringstream& o) {
 		o << "{\"name\":\"" << JsonEscape(e.name) << "\""
 		  << ",\"label\":\"" << JsonEscape(e.label) << "\""
 		  << ",\"image\":\"" << JsonEscape(e.image) << "\""
+		  << ",\"material\":\"" << JsonEscape(e.material) << "\""   // the native picker's thumbnail source
 		  << ",\"rotation\":" << e.rotation
 		  << ",\"flipped\":" << (e.flipped ? "true" : "false")
 		  // Whether the Settings tab can rebuild this one at all: a stock sky has no source image

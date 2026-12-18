@@ -5,6 +5,11 @@
 #include <algorithm>
 #include <iterator>
 #include <map>
+// TX marks English text the native UI translates later (Ui/UiText.h); the localization catalog reads
+// these literals from this file, so every label and group title below is a key of the language tables.
+#ifndef TX
+#define TX(s) s
+#endif
 namespace Filmmaker::SceneKeys {
 namespace {
 // THE NAME IS WHAT THE KEY CHANGES. Each one is the label of the CONFIG control that edits the
@@ -18,101 +23,101 @@ namespace {
 const std::map<std::string, std::string>& Names() {
     static const std::map<std::string, std::string> names = {
         // CONFIG > EFFECTS > LIGHTING
-        {"exposure", "Exposure"}, {"lightColor", "Sun colour"}, {"lightAmount", "Sun tint amount"},
-        {"lightUniform", "Sun disc colour only"},
-        {"lightDirection.yaw", "Sun rotate"}, {"lightDirection.pitch", "Sun tilt"},
-        {"sunPositionOverride", "Custom sun position"},
-        {"sunPosition.yaw", "Custom sun azimuth"}, {"sunPosition.pitch", "Custom sun elevation"},
-        {"sunSize", "Sun disc size"}, {"sunBrightness", "Sun disc brightness"}, {"sunGlow", "Sun glow"},
-        {"sunGlowSize", "Sun bloom size"}, {"sunVisible", "Sun visible"},
+        {"exposure", TX("Exposure")}, {"lightColor", TX("Sun colour")}, {"lightAmount", TX("Sun tint amount")},
+        {"lightUniform", TX("Sun disc colour only")},
+        {"lightDirection.yaw", TX("Sun rotate")}, {"lightDirection.pitch", TX("Sun tilt")},
+        {"sunPositionOverride", TX("Custom sun position")},
+        {"sunPosition.yaw", TX("Custom sun azimuth")}, {"sunPosition.pitch", TX("Custom sun elevation")},
+        {"sunSize", TX("Sun disc size")}, {"sunBrightness", TX("Sun disc brightness")}, {"sunGlow", TX("Sun glow")},
+        {"sunGlowSize", TX("Sun bloom size")}, {"sunVisible", TX("Sun visible")},
         // CONFIG > EFFECTS > WEATHER & SKY
-        {"sky", "Skybox"}, {"skyDirection.yaw", "Skybox rotate"}, {"skyDirection.pitch", "Skybox tilt"},
-        {"skyMirror", "Skybox flip L/R"},
-        {"skyTargets.sky", "Orient skybox"}, {"skyTargets.fog", "Orient fog / smoke"},
-        {"skyTint", "Sky tint on"}, {"skyColor", "Sky tint colour"},
-        {"cloudTint", "Cloud colour on"}, {"cloudColor", "Cloud colour"}, {"cloudsVisible", "Clouds visible"},
-        {"cloudDensity", "Cloud density"}, {"cloudBrightness", "Cloud brightness"}, {"cloudSize", "Cloud size"},
-        {"cloudDrift", "Cloud drift speed"},
+        {"sky", TX("Skybox")}, {"skyDirection.yaw", TX("Skybox rotate")}, {"skyDirection.pitch", TX("Skybox tilt")},
+        {"skyMirror", TX("Skybox flip L/R")},
+        {"skyTargets.sky", TX("Orient skybox")}, {"skyTargets.fog", TX("Orient fog / smoke")},
+        {"skyTint", TX("Sky tint on")}, {"skyColor", TX("Sky tint colour")},
+        {"cloudTint", TX("Cloud colour on")}, {"cloudColor", TX("Cloud colour")}, {"cloudsVisible", TX("Clouds visible")},
+        {"cloudDensity", TX("Cloud density")}, {"cloudBrightness", TX("Cloud brightness")}, {"cloudSize", TX("Cloud size")},
+        {"cloudDrift", TX("Cloud drift speed")},
         // CONFIG > EFFECTS > ATMOSPHERE (World tint writes one colour per surface category)
-        {"worldTint.world", "World tint on"}, {"worldTint.props", "Prop tint on"},
-        {"worldTint.sunclouds", "Sun/cloud tint on"}, {"worldTint.effects", "Effects tint on"},
-        {"worldColors.world", "World tint colour"}, {"worldColors.props", "Prop tint colour"},
-        {"worldColors.sunclouds", "Sun/cloud tint colour"}, {"worldColors.effects", "Effects tint colour"},
-        {"worldStrength", "Tint strength"},
-        {"smokeTint.T", "T smoke tint on"}, {"smokeTint.CT", "CT smoke tint on"},
-        {"smokeColors.T", "T smoke colour"}, {"smokeColors.CT", "CT smoke colour"},
+        {"worldTint.world", TX("World tint on")}, {"worldTint.props", TX("Prop tint on")},
+        {"worldTint.sunclouds", TX("Sun/cloud tint on")}, {"worldTint.effects", TX("Effects tint on")},
+        {"worldColors.world", TX("World tint colour")}, {"worldColors.props", TX("Prop tint colour")},
+        {"worldColors.sunclouds", TX("Sun/cloud tint colour")}, {"worldColors.effects", TX("Effects tint colour")},
+        {"worldStrength", TX("Tint strength")},
+        {"smokeTint.T", TX("T smoke tint on")}, {"smokeTint.CT", TX("CT smoke tint on")},
+        {"smokeColors.T", TX("T smoke colour")}, {"smokeColors.CT", TX("CT smoke colour")},
         // CONFIG > ENVIRONMENT > LOOKS
-        {"env.exposure", "Exposure"}, {"env.saturation", "Saturation"}, {"env.contrast", "Contrast"},
-        {"env.tint", "Scene tint"}, {"env.bloom", "Bloom"}, {"env.bloomThreshold", "Bloom threshold"},
-        {"env.vignette", "Vignette"}, {"env.grain", "Film grain"}, {"env.chromatic", "Chromatic shift"},
+        {"env.exposure", TX("Exposure")}, {"env.saturation", TX("Saturation")}, {"env.contrast", TX("Contrast")},
+        {"env.tint", TX("Scene tint")}, {"env.bloom", TX("Bloom")}, {"env.bloomThreshold", TX("Bloom threshold")},
+        {"env.vignette", TX("Vignette")}, {"env.grain", TX("Film grain")}, {"env.chromatic", TX("Chromatic shift")},
         // CONFIG > ENVIRONMENT > SKY
-        {"env.sky", "Procedural sky"}, {"env.timeOfDay", "Time of day"}, {"env.sunPath", "Sun direction"}, {"env.sunHeight", "Sun height"},
-        {"env.sunAzimuth", "Sun azimuth"}, {"env.sunElevation", "Sun elevation"},
-        {"env.sunPower", "Sun brightness"}, {"env.haze", "Horizon haze"}, {"env.stars", "Stars at night"},
-        {"env.clouds", "Clouds"}, {"env.coverage", "Cloud coverage"}, {"env.density", "Cloud density"},
-        {"env.cloudBase", "Cloud base height"}, {"env.cloudDepth", "Cloud layer depth"},
-        {"env.cloudScale", "Cloud detail scale"}, {"env.windSpeed", "Cloud wind speed"},
-        {"env.sunColor", "Sun colour"}, {"env.moon", "Moon brightness"}, {"env.moonPhase", "Moon phase"},
-        {"env.moonSize", "Moon size"}, {"env.moonColor", "Moon colour"}, {"env.hideMapClouds", "Hide map clouds"},
-        {"env.cloudRain", "Cloud rain darkening"},
+        {"env.sky", TX("Procedural sky")}, {"env.timeOfDay", TX("Time of day")}, {"env.sunPath", TX("Sun direction")}, {"env.sunHeight", TX("Sun height")},
+        {"env.sunAzimuth", TX("Sun azimuth")}, {"env.sunElevation", TX("Sun elevation")},
+        {"env.sunPower", TX("Sun brightness")}, {"env.haze", TX("Horizon haze")}, {"env.stars", TX("Stars at night")},
+        {"env.clouds", TX("Clouds")}, {"env.coverage", TX("Cloud coverage")}, {"env.density", TX("Cloud density")},
+        {"env.cloudBase", TX("Cloud base height")}, {"env.cloudDepth", TX("Cloud layer depth")},
+        {"env.cloudScale", TX("Cloud detail scale")}, {"env.windSpeed", TX("Cloud wind speed")},
+        {"env.sunColor", TX("Sun colour")}, {"env.moon", TX("Moon brightness")}, {"env.moonPhase", TX("Moon phase")},
+        {"env.moonSize", TX("Moon size")}, {"env.moonColor", TX("Moon colour")}, {"env.hideMapClouds", TX("Hide map clouds")},
+        {"env.cloudRain", TX("Cloud rain darkening")},
         // CONFIG > ENVIRONMENT > LIGHTING
-        {"env.enabled", "Environment on"}, {"env.ambient", "Ambient light"}, {"env.sunRelight", "Surface sunlight"},
-        {"env.sunAngle", "Sun size (shadows)"}, {"env.bakedFill", "Unbaked fill"},
-        {"env.mapLightPower", "Map light power"}, {"env.playerFill", "Player fill"}, {"env.bounce", "Bounce intensity"},
-        {"env.lampAngle", "Light source angle"}, {"env.shadowSoftness", "Shadow softness"},
-        {"env.exposureBias", "Exposure bias"},
+        {"env.enabled", TX("Environment on")}, {"env.ambient", TX("Ambient light")}, {"env.sunRelight", TX("Surface sunlight")},
+        {"env.sunAngle", TX("Sun size (shadows)")}, {"env.bakedFill", TX("Unbaked fill")},
+        {"env.mapLightPower", TX("Map light power")}, {"env.playerFill", TX("Player fill")}, {"env.bounce", TX("Bounce intensity")},
+        {"env.lampAngle", TX("Light source angle")}, {"env.shadowSoftness", TX("Shadow softness")},
+        {"env.exposureBias", TX("Exposure bias")},
         // CONFIG > ENVIRONMENT > FOG
-        {"env.fogDensity", "Fog density"}, {"env.fogColor", "Fog colour"}, {"env.fogStart", "Fog start distance"},
-        {"env.fogHeight", "Fog height"}, {"env.fogNoise", "Fog variation"}, {"env.fogBase", "Fog base height"},
-        {"env.fogRange", "Fog ray distance"}, {"env.fogLightIntensity", "Fog light intensity"}, {"env.scatter", "Fog forward scatter"}, {"env.lightShafts", "Light shafts"},
-        {"env.alyxFog", "Half-Life: Alyx fog"},
-        {"env.localFogRadius", "Local fog radius"},
-        {"env.fogX", "Local fog centre X"}, {"env.fogY", "Local fog centre Y"}, {"env.fogZ", "Local fog centre Z"},
-        {"env.groundFog", "Ground fog density"}, {"env.groundFogCoverage", "Ground fog coverage"}, {"env.groundFogHeight", "Ground fog depth"},
-        {"env.groundFogDetail", "Ground fog billows"}, {"env.groundFogFlow", "Ground fog push"},
-        {"env.groundFogRecovery", "Ground fog refill time"}, {"env.groundFogSwirl", "Ground fog swirl"},
-        {"env.groundFogWind", "Ground fog drift speed"}, {"env.groundFogWindAngle", "Ground fog drift direction"},
-        {"env.groundFogSoftness", "Ground fog softness"}, {"env.groundFogWisps", "Ground fog wisps"},
-        {"env.groundFogWispSize", "Ground fog wisp size"}, {"env.groundFogStreak", "Ground fog streak"},
-        {"env.groundFogBillowSize", "Ground fog billow size"}, {"env.groundFogChurn", "Ground fog churn"},
-        {"env.groundFogSun", "Ground fog sun"}, {"env.groundFogShade", "Ground fog shade brightness"},
-        {"env.groundFogPushSize", "Ground fog push size"}, {"env.groundFogShadows", "Ground fog shadows"},
-        {"env.groundFogColor", "Ground fog colour"}, {"env.groundFogShadeColor", "Ground fog shade colour"},
+        {"env.fogDensity", TX("Fog density")}, {"env.fogColor", TX("Fog colour")}, {"env.fogStart", TX("Fog start distance")},
+        {"env.fogHeight", TX("Fog height")}, {"env.fogNoise", TX("Fog variation")}, {"env.fogBase", TX("Fog base height")},
+        {"env.fogRange", TX("Fog ray distance")}, {"env.fogLightIntensity", TX("Fog light intensity")}, {"env.scatter", TX("Fog forward scatter")}, {"env.lightShafts", TX("Light shafts")},
+        {"env.alyxFog", TX("Half-Life: Alyx fog")},
+        {"env.localFogRadius", TX("Local fog radius")},
+        {"env.fogX", TX("Local fog centre X")}, {"env.fogY", TX("Local fog centre Y")}, {"env.fogZ", TX("Local fog centre Z")},
+        {"env.groundFog", TX("Ground fog density")}, {"env.groundFogCoverage", TX("Ground fog coverage")}, {"env.groundFogHeight", TX("Ground fog depth")},
+        {"env.groundFogDetail", TX("Ground fog billows")}, {"env.groundFogFlow", TX("Ground fog push")},
+        {"env.groundFogRecovery", TX("Ground fog refill time")}, {"env.groundFogSwirl", TX("Ground fog swirl")},
+        {"env.groundFogWind", TX("Ground fog drift speed")}, {"env.groundFogWindAngle", TX("Ground fog drift direction")},
+        {"env.groundFogSoftness", TX("Ground fog softness")}, {"env.groundFogWisps", TX("Ground fog wisps")},
+        {"env.groundFogWispSize", TX("Ground fog wisp size")}, {"env.groundFogStreak", TX("Ground fog streak")},
+        {"env.groundFogBillowSize", TX("Ground fog billow size")}, {"env.groundFogChurn", TX("Ground fog churn")},
+        {"env.groundFogSun", TX("Ground fog sun")}, {"env.groundFogShade", TX("Ground fog shade brightness")},
+        {"env.groundFogPushSize", TX("Ground fog push size")}, {"env.groundFogShadows", TX("Ground fog shadows")},
+        {"env.groundFogColor", TX("Ground fog colour")}, {"env.groundFogShadeColor", TX("Ground fog shade colour")},
         // CONFIG > ENVIRONMENT > WEATHER
-        {"env.weather.type", "Weather type"}, {"env.weather.count", "Intensity"}, {"env.weather.speed", "Fall speed"},
-        {"env.weather.size", "Particle size"}, {"env.weather.color", "Particle colour"},
-        {"env.weather.windSpeed", "Wind speed"}, {"env.weather.windDirection", "Wind direction"},
-        {"env.gusts", "Gusts"}, {"env.foliageWind", "Foliage wind"},
-        {"env.gustDensity", "Drift density"}, {"env.gustHeight", "Drift height"}, {"env.gustWisps", "Drift wisps"},
-        {"env.gustFloor", "Floor powder"}, {"env.turbulence", "Turbulence"},
-        {"env.particleOpacity", "Particle opacity"}, {"env.softness", "Soft intersections"},
-        {"env.streak", "Rain streak length"}, {"env.particleLight", "Light response"},
+        {"env.weather.type", TX("Weather type")}, {"env.weather.count", TX("Intensity")}, {"env.weather.speed", TX("Fall speed")},
+        {"env.weather.size", TX("Particle size")}, {"env.weather.color", TX("Particle colour")},
+        {"env.weather.windSpeed", TX("Wind speed")}, {"env.weather.windDirection", TX("Wind direction")},
+        {"env.gusts", TX("Gusts")}, {"env.foliageWind", TX("Foliage wind")},
+        {"env.gustDensity", TX("Drift density")}, {"env.gustHeight", TX("Drift height")}, {"env.gustWisps", TX("Drift wisps")},
+        {"env.gustFloor", TX("Floor powder")}, {"env.turbulence", TX("Turbulence")},
+        {"env.particleOpacity", TX("Particle opacity")}, {"env.softness", TX("Soft intersections")},
+        {"env.streak", TX("Rain streak length")}, {"env.particleLight", TX("Light response")},
         // CONFIG > ENVIRONMENT > WEATHER > Ground
-        {"env.snow", "Snow coverage"}, {"env.wet", "Wetness"}, {"env.puddles", "Puddle coverage"},
-        {"env.puddleHeight", "Puddle height"}, {"env.puddleDepth", "Puddle tolerance"},
-        {"env.surfaceRadius", "Surface radius"}, {"env.surfaceX", "Surface centre X"}, {"env.surfaceY", "Surface centre Y"},
-        {"env.maskScale", "Patch scale"}, {"env.ripple", "Ripples"}, {"env.reflectionRoughness", "Reflection roughness"},
-        {"env.snowDepth", "Snow depth"},
-        {"env.sand", "Sand coverage"}, {"env.sandDepth", "Sand depth"}, {"env.sandHarmonize", "Color harmonize"}, {"env.sandColor", "Sand colour"}, {"env.tumbleweeds", "Tumbleweeds"},
+        {"env.snow", TX("Snow coverage")}, {"env.wet", TX("Wetness")}, {"env.puddles", TX("Puddle coverage")},
+        {"env.puddleHeight", TX("Puddle height")}, {"env.puddleDepth", TX("Puddle tolerance")},
+        {"env.surfaceRadius", TX("Surface radius")}, {"env.surfaceX", TX("Surface centre X")}, {"env.surfaceY", TX("Surface centre Y")},
+        {"env.maskScale", TX("Patch scale")}, {"env.ripple", TX("Ripples")}, {"env.reflectionRoughness", TX("Reflection roughness")},
+        {"env.snowDepth", TX("Snow depth")},
+        {"env.sand", TX("Sand coverage")}, {"env.sandDepth", TX("Sand depth")}, {"env.sandHarmonize", TX("Color harmonize")}, {"env.sandColor", TX("Sand colour")}, {"env.tumbleweeds", TX("Tumbleweeds")},
         // CONFIG > ENVIRONMENT > WEATHER > Lightning
-        {"env.storm", "Lightning"}, {"env.stormStrength", "Lightning intensity"},
-        {"env.stormInterval", "Strike interval"}, {"env.stormRadius", "Strike radius"},
+        {"env.storm", TX("Lightning")}, {"env.stormStrength", TX("Lightning intensity")},
+        {"env.stormInterval", TX("Strike interval")}, {"env.stormRadius", TX("Strike radius")},
         // CONFIG > CAMERA > DEPTH OF FIELD and LENS FLARE (Lens/LensFxMath.h)
-        {"lens.dof.focus", "Focus distance"}, {"lens.dof.fstop", "Aperture"}, {"lens.dof.focalLength", "Focal length"},
-        {"lens.dof.foreground", "Foreground blur"}, {"lens.dof.range", "Sharp band"},
-        {"lens.dof.nearStart", "Near: fully blurred"}, {"lens.dof.nearEnd", "Near: sharp from"},
-        {"lens.dof.farStart", "Far: sharp until"}, {"lens.dof.farEnd", "Far: fully blurred"},
-        {"lens.dof.maxBlur", "Largest blur"}, {"lens.dof.gamma", "Bokeh gamma"}, {"lens.dof.roundness", "Blade curve"},
-        {"lens.dof.rotation", "Bokeh rotation"}, {"lens.dof.squeeze", "Anamorphic squeeze"}, {"lens.dof.edge", "Bokeh rim"},
-        {"lens.flare.intensity", "Flare intensity"}, {"lens.flare.threshold", "Flare source threshold"},
-        {"lens.flare.halo", "Flare halo"}, {"lens.flare.streak", "Flare streak"}, {"lens.flare.streakLen", "Flare streak length"},
-        {"lens.flare.star", "Flare spikes"}, {"lens.flare.glow", "Flare glow"}, {"lens.flare.sun", "Sun flare"},
-        {"lens.flare.dirt", "Lens dirt"},
+        {"lens.dof.focus", TX("Focus distance")}, {"lens.dof.fstop", TX("Aperture")}, {"lens.dof.focalLength", TX("Focal length")},
+        {"lens.dof.foreground", TX("Foreground blur")}, {"lens.dof.range", TX("Sharp band")},
+        {"lens.dof.nearStart", TX("Near: fully blurred")}, {"lens.dof.nearEnd", TX("Near: sharp from")},
+        {"lens.dof.farStart", TX("Far: sharp until")}, {"lens.dof.farEnd", TX("Far: fully blurred")},
+        {"lens.dof.maxBlur", TX("Largest blur")}, {"lens.dof.gamma", TX("Bokeh gamma")}, {"lens.dof.roundness", TX("Blade curve")},
+        {"lens.dof.rotation", TX("Bokeh rotation")}, {"lens.dof.squeeze", TX("Anamorphic squeeze")}, {"lens.dof.edge", TX("Bokeh rim")},
+        {"lens.flare.intensity", TX("Flare intensity")}, {"lens.flare.threshold", TX("Flare source threshold")},
+        {"lens.flare.halo", TX("Flare halo")}, {"lens.flare.streak", TX("Flare streak")}, {"lens.flare.streakLen", TX("Flare streak length")},
+        {"lens.flare.star", TX("Flare spikes")}, {"lens.flare.glow", TX("Flare glow")}, {"lens.flare.sun", TX("Sun flare")},
+        {"lens.flare.dirt", TX("Lens dirt")},
         // CONFIG > CAMERA > LENS RAIN
-        {"lens.rain.amount", "Lens rain amount"}, {"lens.rain.size", "Drop size"}, {"lens.rain.slide", "Drop slide"},
-        {"lens.rain.trails", "Drop trails"}, {"lens.rain.impact", "Drop impact"},
-        {"lens.rain.refraction", "Drop refraction"}, {"lens.rain.blur", "Drop softness"},
-        {"lens.rain.visibility", "Lens rain visibility"},
+        {"lens.rain.amount", TX("Lens rain amount")}, {"lens.rain.size", TX("Drop size")}, {"lens.rain.slide", TX("Drop slide")},
+        {"lens.rain.trails", TX("Drop trails")}, {"lens.rain.impact", TX("Drop impact")},
+        {"lens.rain.refraction", TX("Drop refraction")}, {"lens.rain.blur", TX("Drop softness")},
+        {"lens.rain.visibility", TX("Lens rain visibility")},
     };
     return names;
 }
@@ -122,14 +127,14 @@ bool Has(const std::string& list, const std::string& id) { return (" " + list + 
 // keys are listed in the order CONFIG's pages show them (values with no CONFIG control last).
 struct EnvGroup { const char* id; const char* title; const char* keys; };
 const EnvGroup kEnvGroups[] = {
-    {"looks", "Looks", "exposure saturation contrast tint bloom bloomThreshold vignette grain chromatic"},
-    {"sky", "Sky", "sky timeOfDay sunPath sunHeight sunAzimuth sunElevation sunPower haze stars sunColor moon moonPhase moonSize moonColor clouds hideMapClouds coverage density cloudBase cloudDepth cloudScale windSpeed cloudRain"},
+    {"looks", TX("Looks"), "exposure saturation contrast tint bloom bloomThreshold vignette grain chromatic"},
+    {"sky", TX("Sky"), "sky timeOfDay sunPath sunHeight sunAzimuth sunElevation sunPower haze stars sunColor moon moonPhase moonSize moonColor clouds hideMapClouds coverage density cloudBase cloudDepth cloudScale windSpeed cloudRain"},
     // CONFIG's Light, Shadows and Exposure groups, then the values with no control.
-    {"lighting", "Lighting", "enabled mapLightPower ambient playerFill bounce sunAngle lampAngle shadowSoftness exposureBias sunRelight bakedFill"},
-    {"fog", "Fog", "alyxFog fogDensity fogStart fogRange fogHeight fogNoise fogColor lightShafts fogLightIntensity scatter groundFog groundFogCoverage groundFogHeight groundFogSoftness groundFogWisps groundFogWispSize groundFogStreak groundFogDetail groundFogBillowSize groundFogColor groundFogSun groundFogShade groundFogShadows groundFogShadeColor groundFogFlow groundFogPushSize groundFogRecovery groundFogSwirl groundFogWind groundFogWindAngle groundFogChurn fogBase localFogRadius fogX fogY fogZ"},
-    {"weather", "Weather", "weather.type weather.count weather.speed weather.windSpeed weather.windDirection gusts foliageWind gustDensity gustHeight gustWisps gustFloor weather.size weather.color turbulence particleOpacity softness streak particleLight"},
-    {"ground", "Ground", "wet puddles snow snowDepth sand sandDepth sandHarmonize sandColor tumbleweeds puddleHeight puddleDepth surfaceRadius surfaceX surfaceY maskScale ripple reflectionRoughness"},
-    {"lightning", "Lightning", "storm stormStrength stormInterval stormRadius"},
+    {"lighting", TX("Lighting"), "enabled mapLightPower ambient playerFill bounce sunAngle lampAngle shadowSoftness exposureBias sunRelight bakedFill"},
+    {"fog", TX("Fog"), "alyxFog fogDensity fogStart fogRange fogHeight fogNoise fogColor lightShafts fogLightIntensity scatter groundFog groundFogCoverage groundFogHeight groundFogSoftness groundFogWisps groundFogWispSize groundFogStreak groundFogDetail groundFogBillowSize groundFogColor groundFogSun groundFogShade groundFogShadows groundFogShadeColor groundFogFlow groundFogPushSize groundFogRecovery groundFogSwirl groundFogWind groundFogWindAngle groundFogChurn fogBase localFogRadius fogX fogY fogZ"},
+    {"weather", TX("Weather"), "weather.type weather.count weather.speed weather.windSpeed weather.windDirection gusts foliageWind gustDensity gustHeight gustWisps gustFloor weather.size weather.color turbulence particleOpacity softness streak particleLight"},
+    {"ground", TX("Ground"), "wet puddles snow snowDepth sand sandDepth sandHarmonize sandColor tumbleweeds puddleHeight puddleDepth surfaceRadius surfaceX surfaceY maskScale ripple reflectionRoughness"},
+    {"lightning", TX("Lightning"), "storm stormStrength stormInterval stormRadius"},
 };
 // Position of `word` in a space-separated list, or -1.
 int IndexIn(const std::string& list, const std::string& word) {
@@ -190,7 +195,7 @@ const std::vector<ChannelSpec>& Catalog() {
             if (!Has("exposure lightColor lightAmount lightUniform lightDirection sunPositionOverride sunPosition sunSize sunBrightness sunGlow sunGlowSize sunVisible skyDirection skyMirror skyTargets skyTint skyColor cloudTint cloudColor cloudsVisible cloudDensity cloudBrightness cloudSize cloudDrift worldTint worldColors worldStrength smokeTint smokeColors", id)) continue;
             // CONFIG's card titles (UI audit C1/C13): the first two now sit on LOOK beside the
             // Environment's LIGHTING, so they are named for what they hold.
-            const std::string group = page == "lighting" ? "Sun & exposure" : page == "sky" ? "Skybox & clouds" : "Smoke & Tint";
+            const std::string group = page == "lighting" ? TX("Sun & exposure") : page == "sky" ? TX("Skybox & clouds") : TX("Smoke & Tint");
             const bool colors = Has("lightColor skyColor cloudColor worldColors smokeColors", id);
             const int size = colors ? (id == "skyColor" ? 4 : 3) : 1;
             for (int off = 0; off < int(f.defaults.size()); off += size) {
@@ -215,7 +220,7 @@ const std::vector<ChannelSpec>& Catalog() {
                 add(key, "effects", group, page, id, type, lo, f.max, size, off, initial);
             }
         }
-        add("sky", "effects", "Skybox & clouds", "sky", "sky", ChannelType::SkyId, 0, 0, 0, 0, {});
+        add("sky", "effects", TX("Skybox & clouds"), "sky", "sky", ChannelType::SkyId, 0, 0, 0, 0, {});
         const std::string safe = "sky clouds coverage density cloudBase cloudDepth cloudScale windSpeed timeOfDay sunPath sunHeight sunAzimuth sunElevation sunPower haze stars fogDensity fogHeight fogBase fogNoise fogRange scatter lightShafts snow wet puddles puddleHeight puddleDepth surfaceRadius surfaceX surfaceY maskScale ripple ambient sunRelight turbulence particleOpacity softness streak particleLight bloom bloomThreshold saturation contrast vignette grain chromatic fogStart localFogRadius fogX fogY fogZ reflectionRoughness sunAngle bakedFill groundFog groundFogCoverage groundFogHeight groundFogDetail groundFogFlow groundFogRecovery groundFogSwirl groundFogWind groundFogWindAngle groundFogSoftness groundFogWisps groundFogWispSize groundFogStreak groundFogBillowSize groundFogChurn groundFogSun groundFogShade groundFogShadows groundFogPushSize"
             // Looks that change over a shot. The climate keys left out stay CONFIG settings: quality and
             // mode switches (contactShadows ao skyOcclusion autoExposure rainTexture particleDetail
@@ -257,7 +262,7 @@ const std::vector<ChannelSpec>& Catalog() {
                 w.lo, w.hi, 1, {{w.value}, {}});
         addEnv("weather.windDirection", ChannelType::Angle, 0, 360, 1, {{0}, {}});
         // Foliage wind (Props/Props.cpp `props wind`): CONFIG shows it on the Weather card.
-        add("env.foliageWind", "environment", "Weather", "weather", "props.wind", ChannelType::Float, 0, 200, 1, 0, {{0}, {}});
+        add("env.foliageWind", "environment", TX("Weather"), "weather", "props.wind", ChannelType::Float, 0, 200, 1, 0, {{0}, {}});
         // CONFIG > CAMERA: the lens (Lens/LensFxMath.h owns ranges and defaults).
         for (const char* key : kLensKeys)
             for (int p = 0; p < Lens::ParamCount; ++p) {
@@ -265,7 +270,7 @@ const std::vector<ChannelSpec>& Catalog() {
                 if (std::string(spec.key) != key) continue;
                 const bool dof = std::string(key).rfind("dof.", 0) == 0;
                 const bool rain = std::string(key).rfind("rain.", 0) == 0;
-                add(std::string("lens.") + key, "camera", dof ? "Depth of field" : rain ? "Lens rain" : "Lens flare",
+                add(std::string("lens.") + key, "camera", dof ? TX("Depth of field") : rain ? TX("Lens rain") : TX("Lens flare"),
                     dof ? "dof" : rain ? "rain" : "flare",
                     std::string("lens.") + key, std::string(key) == "dof.rotation" ? ChannelType::Angle : ChannelType::Float,
                     spec.min, spec.max, 1, 0, {{double(spec.def)}, {}});

@@ -57,6 +57,16 @@ test('a fresh machine just records the epoch', async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+test('an unreadable epoch marker preserves the existing projects and settings', async (t) => {
+  const root = hlaeFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // A directory at the marker path fails reads even when tests run as an administrator.
+  fs.mkdirSync(path.join(root, EPOCH_FILE));
+  await assert.rejects(resetSavesIfNeeded(root));
+  assert.equal(fs.readFileSync(path.join(root, 'source_mvm/props/de_inferno.json'), 'utf8'), '{}');
+  assert.equal(fs.readFileSync(path.join(root, 'filmmaker_settings.json'), 'utf8'), '{}');
+});
+
 function archivedSidecar(root, { native = null, mapped = true } = {}) {
   const demo = path.join(root, 'match.dem');
   const folder = path.join(root, 'source_mvm', 'demos', 'cs2', 'match.dem');

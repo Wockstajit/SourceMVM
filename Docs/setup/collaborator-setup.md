@@ -1,8 +1,9 @@
 # Collaborator setup
 
 The repository holds everything needed to build and launch SOURCE:MVM: source, vendored
-dependencies, git submodules, the particle-FX donor trees and their compiled pack, the render
-materials, and the ragdoll death-animation library with the donor animations it is built from.
+dependencies, git submodules, our own particles and render materials, and versioned media masters
+under `Assets/`. Third-party particle-FX donor trees, the compiled pack, and the ragdoll
+death-animation library stay local and are not in git (see below).
 Map lighting data is not in git at all. The hook extracts it from your installed CS2 maps the
 first time each map loads ([map data extraction](../effects/map-data-extraction.md)).
 
@@ -43,7 +44,7 @@ build.bat
 ```
 
 This builds the hook, demo helpers and render materials into `build/source2-release`, stages the
-committed FX pack, and launches CS2 with netcon on port 29010. Answer **No** to the FX rebuild
+local FX pack when present, and launches CS2 with netcon on port 29010. Answer **No** to the FX rebuild
 prompt unless you changed FX sources. Afterwards, use [`live.bat`](../../live.bat),
 [`demo.bat`](../../demo.bat) or [`launch.bat`](../../launch.bat). The launcher GUI needs
 `SourceMovieMakerLauncher\build-app.bat -Package` once. See [first launch](../features/local-quickstart.md).
@@ -58,7 +59,7 @@ while lighting data is extracted. Later loads of that map are instant.
 | Hook and runtime | `AfxHookSource2/`, `Deps/` | `build.bat` |
 | Compiled particle FX, render materials | `FX/compiled/source_mvm_fx/` (local only) | `FX/tools/convert-fx-source1.ps1 -Compile`, `FX/tools/build-render-materials.ps1` (both need CS2 Workshop Tools for `resourcecompiler.exe`) |
 | FX donor assets | `FX/sources/` (local only) | see [FX/README.md](../../FX/README.md) |
-| Ragdoll death animations | `FX/death-animations/ragdoll_animations.mvmanim` (local only) | `py -3 FX/tools/extract-death-anims.py` from the local `FX/sources/*-deaths` |
+| Ragdoll death animations | `FX/death-animations/ragdoll_animations.mvmanim` (local only) | `py -3 Python/fx/extract-death-anims.py` from the local `FX/sources/*-deaths` |
 | Map lights, collision, shadow casters | `%APPDATA%\HLAE\source_mvm\environment\occlusion` (generated) | automatic on map load, or `MapDataTool extract <map>` |
 | Demo projects (cameras, shakes, loops, scene keys) | `%APPDATA%\HLAE\source_mvm\demos\<demo>\project.mvm` (generated) | authored in game |
 

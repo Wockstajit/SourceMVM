@@ -19,7 +19,7 @@
 #include "../../ClientEntitySystem.h" // CEntityInstance, entity-list globals, CBaseHandle
 #include "../../SchemaSystem.h"        // g_clientDllOffsets, g_cosmeticsOffsetsOk
 #include "../../DeathMsg.h"            // g_CurrentGameCamera (observer probe)
-#include "../Filmmaker.h"              // CameraTimeline_NativeCameraMode (observer probe)
+#include "../Movie/NativeDemoBar.h"    // NativeDemoBar_CameraMode (observer probe)
 #include "../Debug/MvmDebugLog.h"
 
 #include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
@@ -939,7 +939,7 @@ void Cosmetics_PrintObserverProbe(const char* cmd) {
 	const int raw = AfxGetSpectatedPawnIndex();
 	const int held = AfxGetSpectatedPawnIndexHeld();
 	const int userId = AfxGetSpectatedUserId();
-	const int label = CameraTimeline_NativeCameraMode();
+	const int label = NativeDemoBar_CameraMode();
 	char line[512];
 	std::snprintf(line, sizeof(line),
 		"camera=%.1f %.1f %.1f ang=%.1f %.1f label=%d localObserver mode=%d target=%d raw=%d held=%d userId=%d",

@@ -24,7 +24,7 @@ This readiness step does not establish that every possible server crash is avoid
 
 ## Camera preflight and capture
 
-[`interior-camera.py`](../../Automation/verify/interior-camera.py) reads the native
+[`interior-camera.py`](../../Python/verify/interior-camera.py) reads the native
 `MVMOCC01` collision cache selected by the current map manifest. It requires:
 
 - Eye position strictly within collision bounds.
@@ -39,8 +39,8 @@ collision omissions still require visual inspection. A capture remains
 `visualReview: pending` until its pixels have been inspected.
 
 ```powershell
-python Automation/verify/interior-camera.py cs_office --eye 1552.2 560 -94
-python Automation/verify/interior-camera.py cs_office --plan Automation/output/office-poses.json
+python Python/verify/interior-camera.py cs_office --eye 1552.2 560 -94
+python Python/verify/interior-camera.py cs_office --plan Automation/output/office-poses.json
 ```
 
 The planner searches beside authored lights and places the eye 66 units above

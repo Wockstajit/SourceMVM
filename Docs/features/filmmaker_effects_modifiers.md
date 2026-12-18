@@ -87,7 +87,7 @@ The converter's inputs are all repo-local, so a plain run needs no machine-speci
 - The two stock CS:GO models the mod's particles reference (`models/gibs/wood_gib01b`, `models/props_debris/concrete_chunk07a`, each as `.mdl/.vvd/.dx90.vtx/.phy`), plus their VMT/VTF materials. They were extracted from a CS:GO `pak01_dir.vpk`, so conversion does not depend on a CS:GO install.
 - Python deps: `pip install Pillow numpy vdf dataclassy==0.10.4 parsimonious==0.10.0
 srctools==2.3.4 vtf2img vpk`.
-- **Modern pack sources:** the MW2019 Source 1 inputs live in the local `FX/sources/modern-warfare-gmod/`. That is a ~44 MB extracted tree with 3 PCFs and their VMT/VTF closure, and it is not in the repository. A build therefore needs no GMod install. To refresh that tree from an updated GMod install, run the converter with `-RefreshModernFromGmod`. That requires these workshop items to be subscribed: `2910505837` (ARC9 Weapon Base), `3258297368` ([ARC9] Modern Warfare 2019), and `2459720887` (Modern Wokefare Base). `FX/tools/extract-modern-particles-gmod.py` then re-pulls the three PCFs (`arc9_fas_muzzleflashes`, `arc9_fas_explosions`, `mw2019_tracer`) and their material closure from the GMAs and GMod base VPKs. Nothing GMod-side is modified. A handful of sprites the FAS PCFs reference exist in no local source. GMod falls back for them, so their renderers are pruned by the post-process (`modern-missing-materials.txt` lists them).
+- **Modern pack sources:** the MW2019 Source 1 inputs live in the local `FX/sources/modern-warfare-gmod/`. That is a ~44 MB extracted tree with 3 PCFs and their VMT/VTF closure, and it is not in the repository. A build therefore needs no GMod install. To refresh that tree from an updated GMod install, run the converter with `-RefreshModernFromGmod`. That requires these workshop items to be subscribed: `2910505837` (ARC9 Weapon Base), `3258297368` ([ARC9] Modern Warfare 2019), and `2459720887` (Modern Wokefare Base). `Python/fx/extract-modern-particles-gmod.py` then re-pulls the three PCFs (`arc9_fas_muzzleflashes`, `arc9_fas_explosions`, `mw2019_tracer`) and their material closure from the GMAs and GMod base VPKs. Nothing GMod-side is modified. A handful of sprites the FAS PCFs reference exist in no local source. GMod falls back for them, so their renderers are pruned by the post-process (`modern-missing-materials.txt` lists them).
 
 Convert the referenced Source 1 assets before the modes can use them:
 
@@ -97,7 +97,7 @@ powershell -File FX/tools/convert-fx-source1.ps1 -Compile
 
 The `-Source1ImportDir`, `-Source2ConverterDir`, and `-LegacyCsgoDir` flags, or the matching env vars, override the repo-local defaults.
 
-The wrapper stages the mod PCFs under a stable namespace, then runs `utils/materials_import.py -b cs2` and `utils/particles_import.py -b cs2`. It exports the mod VTF textures. Sprite-sheet reconstruction turns embedded `.sht` data into per-frame slices, a `.mks`, and a `.vtex` input. Without that, every atlas draws as a frame GRID. The wrapper then post-processes the converted VPCFs (`FX/tools/postprocess_insurgency.py`, which also drives `postprocess_common.py` and `postprocess_modern.py`), converts the bundled MDLs with Source2Converter, compiles everything with CS2's `resourcecompiler.exe`, and validates the full runtime closure (`FX/tools/validate-fx-assets.py`).
+The wrapper stages the mod PCFs under a stable namespace, then runs `utils/materials_import.py -b cs2` and `utils/particles_import.py -b cs2`. It exports the mod VTF textures. Sprite-sheet reconstruction turns embedded `.sht` data into per-frame slices, a `.mks`, and a `.vtex` input. Without that, every atlas draws as a frame GRID. The wrapper then post-processes the converted VPCFs (`Python/fx/postprocess_insurgency.py`, which also drives `postprocess_common.py` and `postprocess_modern.py`), converts the bundled MDLs with Source2Converter, compiles everything with CS2's `resourcecompiler.exe`, and validates the full runtime closure (`Python/fx/validate-fx-assets.py`).
 
 The post-process pass exists because CS2 renders these conversions differently from Source 1. It never invents placeholder assets. It only repairs and tones the real ones:
 
@@ -107,10 +107,10 @@ The post-process pass exists because CS2 renders these conversions differently f
 - Sprite renderers without an `m_hTexture` draw SOLID WHITE QUADS, because CS2 ignores `m_hMaterial`. When the VMT has a `$basetexture`, the original texture is injected from it. Otherwise the renderer is stripped (Source 1 heat-distortion and warp quads, and screen overlays).
 - `$DUALSEQUENCE` combine keys are stripped. The rebuilt sheets are single-mode, and the dual-sample modes produce background-dependent dark fringes ("black ring" smoke).
 - Impact world-trace constraints are forced to per-particle tracing, so debris does not land on a cached infinite plane at stair or ledge height. Physical impact chunks and bits have residual bounce zeroed and spin capped at 0.5 seconds. They tumble in flight but stop rotating shortly after reaching the floor.
-- Converted impact simulation is tuned for indoor CS2 scale. On emits 55% of the authored debris, cuts debris launch speed to 45% and dust speed to 35%, uses 0.08 bounce and 0.05 slide, and stops or sticks small pieces near rest. The long flying smoke-ribbon children are handled as a whole-impact probability, because their one-shot emitter count cannot represent a fractional keep rate. `build-impact-smoke-variants.py` produces smoke-trail-free Insurgency closures. The hook keeps `kInsurgencySmokeTrailKeepPerTen` (6 of every 10) mapped Insurgency impacts on the normal closure. Solid chips and metal sparks remain on every impact. Povarhok's short local impact puffs are separate from those flying ribbons and stay intact every time the Povarhok donor is selected. Povarhok metal-spark radii are scaled to 0.65 after merge (`FX/tools/scale-povarehok-metal-sparks.py`), so the hybrid donor's sparks read smaller without changing travel speed.
+- Converted impact simulation is tuned for indoor CS2 scale. On emits 55% of the authored debris, cuts debris launch speed to 45% and dust speed to 35%, uses 0.08 bounce and 0.05 slide, and stops or sticks small pieces near rest. The long flying smoke-ribbon children are handled as a whole-impact probability, because their one-shot emitter count cannot represent a fractional keep rate. `build-impact-smoke-variants.py` produces smoke-trail-free Insurgency closures. The hook keeps `kInsurgencySmokeTrailKeepPerTen` (6 of every 10) mapped Insurgency impacts on the normal closure. Solid chips and metal sparks remain on every impact. Povarhok's short local impact puffs are separate from those flying ribbons and stay intact every time the Povarhok donor is selected. Povarhok metal-spark radii are scaled to 0.65 after merge (`Python/fx/scale-povarehok-metal-sparks.py`), so the hybrid donor's sparks read smaller without changing travel speed.
 - Povarhok's **3D model chunks** (the concrete and wood pieces, not smoke or sparks) get a dedicated post-merge physics tune. Each starts at a random orientation, has no continuous spin operator, and raycasts per particle instead of sharing a cached collision plane. It has zero bounce and slide, and fades within 1.25 seconds. This stops the chunks from spinning on the floor or hanging on invisible or previous collision planes. Impact `On` uses the reduced configurations internally, including the mapped wood impact.
 - Brick, concrete, plaster, sheetrock, tile, and rock impacts use local smoke and dust puffs with 25% larger sprite radii. `layer-vanilla-impacts.py` forks the donor closures per wall surface family, so carpet, snow, and other surfaces that share those donors keep their original sizes. CS2's native layer, debris, sparks, flying ribbons, and screen-space smoke are unchanged.
-- Impact smoke and dust renderers stay alpha-blended and are capped to neutral overbright. Additive or overbright converted smoke would stack repeated bullet hits into red and orange clouds instead of a normal alpha fade. Non-fire bullet impacts and weapon wisps that reference the volumetric `vistasmokev1` sheet are retargeted to Insurgency-exported thin smoke (`materials/particle/insurgency/*`, with in-pack `insandstorm_*` / `smoke1` / `sq_fulldustfront1_2` fallbacks). `patch_non_fire_vistasmoke_replacements` in `FX/tools/postprocess_povarehok.py` does this. Molotov and explosion systems keep vistasmoke. To re-run just these idempotent repairs on an existing tree, use `--runtime-impact-fixes-only` (blending only), or run a full post-process pass after re-converting.
+- Impact smoke and dust renderers stay alpha-blended and are capped to neutral overbright. Additive or overbright converted smoke would stack repeated bullet hits into red and orange clouds instead of a normal alpha fade. Non-fire bullet impacts and weapon wisps that reference the volumetric `vistasmokev1` sheet are retargeted to Insurgency-exported thin smoke (`materials/particle/insurgency/*`, with in-pack `insandstorm_*` / `smoke1` / `sq_fulldustfront1_2` fallbacks). `patch_non_fire_vistasmoke_replacements` in `Python/fx/postprocess_povarehok.py` does this. Molotov and explosion systems keep vistasmoke. To re-run just these idempotent repairs on an existing tree, use `--runtime-impact-fixes-only` (blending only), or run a full post-process pass after re-converting.
 - VMT parameters are matched against **comment-stripped** text. Several mod VMTs carry `// "$additive" "1"`, which the author disabled. A comment-blind match would make translucent smoke additive. Additive ignores the alpha mask, so every soft cloud would render its full square sheet frame (the molotov and C4 gray squares). `repair_wrongly_additive_renderers` also undoes this on an already-converted tree.
 - Solid-white-RGB textures used ONLY by additive renderers get their alpha mask premultiplied into RGB. `particle_anamorphic_lens` is the big white square on molotov and C4 explosions. Its lens streak lives in alpha, and CS2's ADD blend ignores alpha.
 - Sprite renderers backed by `.mks` sheets get `m_bBlendFramesSeq0 = true`. Source 1 SpriteCard blended sheet frames by default, so stepped frames without that flag read as jittery, pixelated smoke.
@@ -169,7 +169,7 @@ Modes (unsupported ones snap to On on the C++ side; the panel only offers the re
   The post-process pass `apply_modern_gameplay_composites` (postprocess_modern.py) recreates the behaviors the GMod mod produced with **Lua** as composed PCFs. The pass is idempotent. To run it standalone on an already converted tree, use `--gameplay-composites-only` plus a per-file resourcecompiler pass:
   - **Barrel smoke timing = GMod AfterShotParticle emulation**: BOTH
     packs run every class's barrel smoke through spray-gated `mvm_spray_*` wrappers
-    (emitted by `FX/tools/postprocess_modern.py` and gated in `ParticleFxHook.cpp` against the
+    (emitted by `Python/fx/postprocess_modern.py` and gated in `ParticleFxHook.cpp` against the
     heat clock: Povarehok flashes incl. the AWP/hunting-rifle snipers, Modern class flashes +
     `_fp` twins, and the Modern `mvm_muzzleflash_sniper_*`
     compositions). **The GMod reference** (ARC9 base, read from the workshop Lua): barrel smoke is not per-shot. Every shot `StopEmission()`s the active
@@ -286,10 +286,10 @@ packs ship no ambient effects, so the category has no swap table.
 **HE On needs the stage step.** HE On resolves to Povarehok's `ac_grenade_explosion`,
 which is compiled into the Povarehok output
 (`build/fx/povarehok-source1import/source2/game/source_mvm_fx`) while the mounted pack is built from
-`build/fx/fx-source1import/.../game`. `FX/tools/stage-legacy-he.py` (run by
+`build/fx/fx-source1import/.../game`. `Python/fx/stage-legacy-he.py` (run by
 `convert-fx-source1.ps1` after compiling) copies the HE closure, and any texture a
 staged material names, into the pack. Without it the target is missing, the swap fails open, and
-HE On plays vanilla; `FX/tools/verify-fx-pack.py` reports that as `ROOT NOT STAGED`.
+HE On plays vanilla; `Python/fx/verify-fx-pack.py` reports that as `ROOT NOT STAGED`.
 
 **Money on Headshot** (`mirv_filmmaker fx moneyshot on|off`) swaps the headshot-only
 particles (`impact_helmet_headshot`, ...) to the converted money burst; those are only ever created
@@ -561,7 +561,7 @@ systems specifically rather than applying a blanket feather.
 lives outside the Insurgency/Modern namespace walk, so `add_depth_feathering` never sees it.
 Hybrid impact smoke is copied in as precompiled `_c` from the same pack, also unfeathered.
 Those big puffs (radius 70 to 170) still hard-cut walls and floors at Valve's 8-unit fade.
-`FX/tools/feather-nade-impact-smoke.py` force-feathers only smoke/dust sprite and trail
+`Python/fx/feather-nade-impact-smoke.py` force-feathers only smoke/dust sprite and trail
 renderers in the HE On/Modern closures and the two impact-fx folders. Distance scales with
 radius (24 to 48). Sparks, flashes, and muzzle systems stay on the $depthblend pass. Runs after
 impact-smoke variant generation so the generated copies get it too.
@@ -569,7 +569,7 @@ impact-smoke variant generation so the generated copies get it too.
 **Modern HE white smoke streaks.** GMod `explosion_grenade` uses
 `render_sprite_trail` on `fas_smoke_trail`. Source 1 scrolls that wisp texture along the
 ribbon; source1import stored the rate as CS2 sheet playback on a 3-sequence, 1-frame-each
-sheet, so the streaks only thickened and jittered. `FX/tools/animate-modern-he-trails.py`
+sheet, so the streaks only thickened and jittered. `Python/fx/animate-modern-he-trails.py`
 rebuilds sequence 0 as a 3-frame flipbook, plays it across the particle lifetime, and adds
 the same V-scroll the MW tracer wisps use. Sparks and shotgun trails that are not this
 renderer stay untouched.

@@ -431,7 +431,8 @@ struct WeaponBobSwayState {
 };
 
 inline double WeaponBobApproach(double cur, double target, double dt, double halfLife) {
-	if (!(dt > 0.0) || !(halfLife > 0.0)) return target;
+	if (!(dt > 0.0)) return cur;
+	if (!(halfLife > 0.0)) return target;
 	return cur + (target - cur) * (1.0 - std::pow(0.5, dt / halfLife));
 }
 

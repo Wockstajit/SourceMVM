@@ -250,11 +250,12 @@
         // resStart/resEnd are what make "Full Demo" and "Current Round" selectable instead of
         // reading "Demo bounds unavailable".
         avail: { pathKeys: 5, pathSel: 2, followReady: true },
-        resOk: true, resStart: 41800, resEnd: 43900,
+        resOk: true, resStart: 0, resEnd: 115200,
         // Indices, as RenderCommand.cpp Render_BuildStateJson writes them: rangeMode is
         // RenderRangeMode, cameraSource RenderCameraSource, extension CameraPathExtension.
-        rangeMode: 4, tab: 0,
-        startTick: 41800, endTickExclusive: 43900, demoStart: 0, demoEnd: 115200,
+        // The game opens on Full Demo (0), resolved from the demo header.
+        rangeMode: 0, tab: 0,
+        startTick: 0, endTickExclusive: 115200, demoStart: 0, demoEnd: 115200,
         cameraSource: 4, extension: 0,
         sessionState: 0, prog: {}, warnCount: 0, fatalCount: 0, firstFatal: '',
         captureHide: false, jobActive: false, open: false,
@@ -438,6 +439,7 @@
         climate: {
           sky: 1, clouds: 1, coverage: 0.45, density: 1, cloudBase: 2400, cloudDepth: 2600,
           cloudScale: 0.0018, windSpeed: 40, timeOfDay: 15.25, sunPath: 68.68, sunHeight: 60, hideMapClouds: 0, sunAzimuth: 135, sunElevation: 34.82, sunPower: 3,
+          useSkybox: 0, skyboxBlend: 1, skyboxFadeAtDusk: 0, skySunDisk: 1,
           haze: 0.6, stars: 0.5,
           moon: 1, moonAzimuth: 315, moonElevation: -30, moonPhase: 0.5, moonSize: 1.5,
           moonColorR: 0.75, moonColorG: 0.85, moonColorB: 1, cloudRain: 1, autoExposure: 1, exposureBias: 0, sunColorR: 1, sunColorG: 1, sunColorB: 1,

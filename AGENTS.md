@@ -1,3 +1,5 @@
+Project location (2026-12-10): This project is physically at `G:\Github Projects\SourceMVM` on SSD II. The old C: project path is a compatibility junction. Earlier references below to this checkout being on C: now refer to G:. Existing D: storage junctions and storage rules still apply.
+
 # AGENTS.md
 
 This project's CS2 and Deadlock agent instructions live in [CLAUDE.md](CLAUDE.md) at the repo

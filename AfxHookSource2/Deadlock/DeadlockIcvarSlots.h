@@ -4,7 +4,7 @@
 // The current tier0 has 46 entries. The older 48-entry layout shifted these methods by two;
 // continuing to call that layout silently sent registration to GetCmd after the game update.
 //
-// Automation/verify/derive-deadlock-icvar-slots.py resolves RTTI and compares actual bodies.
+// Python/verify/derive-deadlock-icvar-slots.py resolves RTTI and compares actual bodies.
 // Current CS2 -> Deadlock mapping (identical bytes out of 512):
 //   GetCvar 41 -> 41 (510), RegisterConCommand 42 -> 42 (511),
 //   UnregisterConCommand 43 -> 43 (508), GetCmd 44 -> 44 (508).

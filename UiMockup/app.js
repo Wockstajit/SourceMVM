@@ -1,22 +1,14 @@
-// Mockup driver: ONE persistent Panorama context that boots the way the game does after a demo
-// loads -- nothing of ours open, CS2's demo bar with CAM EDITOR / CONFIG / LOOP -- and is then
-// walked by clicking inside the UI, exactly as in game.
+// Mockup driver: ONE persistent Panorama context for what Panorama still draws in CS2: the main
+// menu (Demos tab, Workshop maps, custom resolution), the demo bar buttons, the easter eggs and
+// onboarding. The in-demo editor is the native UI, reviewed in UiMockupNative.
 //
 // The shape mirrors Filmmaker::RunMainThreadFrame:
 //
-//   * The always-alive HUDs (MovieHud, MarkerHud, CameraTimeline, DemoBarButtons, AimCrosshair,
-//     FxDebug) are evaluated once at boot, in the engine's pump order, and rendered every frame.
-//   * The workspaces (ConfigHud, CameraEditor, GraphEditor) are BUILT when their flag turns on and
-//     TORN DOWN when it turns off -- BuildIfNeeded() / Teardown() -- with the same delete-by-id list
-//     the C++ runs (read out of the driver's Teardown() by extract-ui.mjs). Nothing is hidden and
-//     kept; a closed workspace is gone, as in game.
-//   * The dock (Movie/TimelineDock.cpp) is claimed, released and applied per frame by whichever
-//     workspace hosts it, so the CAMERA / GRAPH / REGULAR ribbon tabs, and every quirk of who gets
-//     the dock when, come out the way the engine does them.
-//   * Every control writes a console command; shim/commands.js turns it into model state; the next
-//     frame's applyWorkspaces() turns the model into built and torn-down panels. The sidebar never
-//     reaches into a panel: its buttons issue the same commands and call the same api entry points a
-//     person or the C++ side would.
+//   * The always-alive scripts (DemoBarButtons, EasterEggs, Onboarding) are evaluated once at
+//     boot, in the engine's pump order, and rendered every frame.
+//   * Every control writes a console command; shim/commands.js turns it into model state. The
+//     sidebar never reaches into a panel: its buttons issue the same commands and call the same
+//     api entry points a person or the C++ side would.
 
 (function () {
   'use strict';
@@ -136,17 +128,7 @@
   var backdropEl = document.getElementById('backdrop');
   var lastBackdropKey = '';
   function previewRectNow() {
-    // Whichever workspace owns the screen publishes it; with none open the game render is
-    // full-screen, which is also what the panels publish as they close.
-    var ids = ['CamEditorRoot', 'ConfigHudRoot'];
-    for (var i = 0; i < ids.length; i++) {
-      var p = window.PanoramaShim.findById(ids[i]);
-      if (!p || !p.GetAttributeString) continue;
-      var raw = p.GetAttributeString('previewrect', '');
-      if (!raw) continue;
-      var n = String(raw).trim().split(/\s+/).map(Number);
-      if (n.length === 4 && n.every(isFinite) && n[2] > n[0] && n[3] > n[1]) return n;
-    }
+    // The editor's framed preview belongs to the native UI now; the game render is full-screen here.
     return [0, 0, 1, 1];
   }
   function syncBackdrop(force) {
@@ -194,31 +176,20 @@
   // table that follows its branches for the director surface. Each line names the branch it
   // mirrors; the mode-dependent ones read the same model flags the C++ reads.
   //   F8      -> HudBlackout_Toggle while a demo is active        (MovieMode.cpp:423)
-  //   Esc     -> marker close if the marker card is up            (:415); else the workspaces'
-  //              own ESC EXIT (CameraEditorJs.h / ConfigHudJs.h send editor close / config close)
+  //   Esc     -> marker close if the marker card is up            (:415)
   //   Space   -> camtl playtest when a path editor overlay is up and the path is idle (:442),
   //              else demo_resume / demo_pause                     (:452)
   //   Left/Right -> skip 15s (camtl scrub inside the path range when the timeline is up) (:465)
-  //   G       -> camtl cursor toggle                               (:338)
   //   K       -> marker place (editing mode)                       (:524)
   //   L       -> marker delete (the aimed-at marker; here: the selected one) (:530)
   //   J       -> marker previewstop / play / preview by mode       (:370)
-  //   Ctrl+Z / Ctrl+Shift+Z -> grapheditor or camtl undo / redo   (:305)
+  //   Ctrl+Z / Ctrl+Shift+Z -> camtl undo / redo                   (:305)
   var keyDownSet = {};
   function wireKeys() {
     document.addEventListener('keydown', function (e) {
       if (!state || state.nav.context !== 'ingame' || !state.demo) return;
       var tag = (e.target && e.target.tagName) || '';
       if (/^(INPUT|TEXTAREA|SELECT)$/.test(tag) || (e.target && e.target.isContentEditable)) return;
-      // A TIMELINE dock value field that is being typed into takes the keys as characters, the way
-      // the hook routes WM_CHAR to $.GraphExp.typeChars in game (WindowInputHooks.cpp).
-      var gxRoot = window.PanoramaShim.findById && window.PanoramaShim.findById('GraphExpRoot');
-      if (gxRoot && gxRoot.GetAttributeString('textcapture', '0') === '1' && window.$ && $.GraphExp) {
-        var code = e.key === 'Enter' ? 13 : e.key === 'Escape' ? 27 : e.key === 'Backspace' ? 8
-          : (e.key.length === 1 ? e.key.charCodeAt(0) : -1);
-        if (code >= 0) { e.preventDefault(); $.GraphExp.typeChars(String(code)); }
-        return;
-      }
       var key = e.key;
       if (keyDownSet[key] && key !== 'ArrowLeft' && key !== 'ArrowRight') return; // no auto-repeat
       keyDownSet[key] = true;
@@ -233,12 +204,6 @@
         else if (mode === 'previewArmed' || mode === 'previewPlaying') cmd = 'mirv_filmmaker marker previewstop';
         else if (mode === 'reposition') cmd = 'mirv_filmmaker marker repositioncancel';
         else if (state.follow && state.follow.picker && state.follow.picker.open) cmd = 'mirv_filmmaker follow picker cancel';
-        else if (window.$ && $.CamEditor && $.CamEditor.dismissTop && $.CamEditor.dismissTop()) { e.preventDefault(); return; }
-        else if (window.$ && $.ConfigHud && $.ConfigHud.dismissTop && $.ConfigHud.dismissTop()) { e.preventDefault(); return; }
-        else if (state.nav.renderOpen) cmd = 'mirv_filmmaker render close';
-        else if (state.nav.editorOpen) cmd = 'mirv_filmmaker editor close';
-        else if (state.nav.configOpen) cmd = 'mirv_filmmaker config close';
-        else if (state.dock.tlVisible) cmd = 'mirv_filmmaker camtl close';
       } else if (key === ' ') {
         if (mode === 'previewArmed') cmd = 'mirv_filmmaker marker play';
         else if (mode === 'previewPlaying') cmd = 'mirv_filmmaker camtl pause';
@@ -250,17 +215,14 @@
           var target = Math.max(0, state.tick + delta);
           cmd = state.dock.tlVisible ? 'mirv_filmmaker camtl scrub ' + target : 'demo_gototick ' + target;
         }
-      } else if (key === 'g' || key === 'G') cmd = 'mirv_filmmaker camtl cursor toggle';
-      else if ((key === 'k' || key === 'K') && mode === 'editing') cmd = 'mirv_filmmaker marker place';
+      } else if ((key === 'k' || key === 'K') && mode === 'editing') cmd = 'mirv_filmmaker marker place';
       else if ((key === 'l' || key === 'L') && mode === 'editing') cmd = 'mirv_filmmaker marker delete';
       else if (key === 'j' || key === 'J') {
         if (mode === 'previewPlaying') cmd = 'mirv_filmmaker marker previewstop';
         else if (mode === 'previewArmed') cmd = 'mirv_filmmaker marker play';
         else if (mode === 'editing') cmd = 'mirv_filmmaker marker preview';
       } else if ((key === 'z' || key === 'Z') && (e.ctrlKey || e.metaKey)) {
-        var redo = e.shiftKey;
-        if (state.dock.graphEnabled) cmd = 'mirv_filmmaker grapheditor ' + (redo ? 'redo' : 'undo');
-        else if (state.dock.tlVisible) cmd = 'mirv_filmmaker camtl ' + (redo ? 'redo' : 'undo');
+        cmd = 'mirv_filmmaker camtl ' + (e.shiftKey ? 'redo' : 'undo');
       }
       if (!cmd) return;
       e.preventDefault();
@@ -530,9 +492,9 @@
   var CONTEXTS = {
     'ingame': {
       label: 'In-game demo',
-      note: 'What you see after a demo loads. Nothing open; CAM EDITOR / CONFIG / LOOP on the demo bar.',
-      always: ['moviehud', 'markerhud', 'cameratimeline', 'demobar', 'aimcrosshair', 'fxdebug', 'eastereggs', 'onboarding'],
-      order: ['moviehud', 'markerhud', 'cameratimeline', 'aimcrosshair', 'confighud', 'cameraeditor', 'header', 'grapheditor', 'fxdebug', 'eastereggs', 'onboarding'],
+      note: 'What Panorama still draws after a demo loads: the demo bar buttons, the easter eggs and onboarding. The editor is the native UI.',
+      always: ['demobar', 'eastereggs', 'onboarding'],
+      order: ['demobar', 'eastereggs', 'onboarding'],
       native: true, demo: true
     },
     'menu-demos': {
@@ -553,7 +515,6 @@
 
   var sources = {};      // id -> script text, fetched once per page life (watchSources refetches)
   var built = {};        // id -> true while its script is evaluated in the current context
-  var live = { config: false, editor: false, graph: false, header: false }; // the HUD drivers' m_wasEnabled
 
   function byId(id) { return (manifest || []).filter(function (m) { return m.id === id; })[0] || null; }
 
@@ -608,7 +569,6 @@
     state.nav.context = name;
     state.demo = ctxDef.demo;
     built = {};
-    live = { config: false, editor: false, graph: false, header: false };
     // reset() removes the old panels, but $ outlives the context. Drop their APIs too:
     // otherwise build() sees the old registration and skips evaluating the new source.
     (manifest || []).forEach(function (m) { if (m.api) delete window.$[m.api]; });
@@ -624,170 +584,17 @@
     ctxDef.always.forEach(evalSurface);
     if (isMenu) window.MvmNativeMenu.attach();
     fitStage();
-    // A rebuild with a workspace already open (Reload, a source edit on disk) must come back with
-    // it open, not re-enter it: the enter side effects (hiding the director card, claiming the
-    // dock) already happened, so only the panels are missing.
-    if (name === 'ingame') {
-      if (state.nav.configOpen) { build('confighud'); live.config = true; }
-      if (state.nav.editorOpen) { build('cameraeditor'); live.editor = true; }
-      if (state.dock.graphEnabled) { build('grapheditor'); live.graph = true; }
-      if (isModular()) { build('header'); live.header = true; }
-    }
     [].forEach.call(document.querySelectorAll('.ctx-btn'), function (b) {
       b.classList.toggle('active', b.dataset.ctx === name);
     });
     renderDev('issues');
   }
 
-  // ---------------------------------------------------------------- the dock
-  // Movie/TimelineDock.cpp, verbatim. Rank: editor 2, config 1. Claim succeeds for the current
-  // host or a host of at least equal rank; Release only by the host, and it parks the dock;
-  // Apply only by the host, and it writes the tab into the two overlays.
-  // Header (the MODULAR layout's bar) ranks above nobody and below both windows.
-  function rank(h) { return h === 'editor' ? 2 : (h === 'config' ? 1 : (h === 'header' ? 0 : -1)); }
-  function dockClaim(h) {
-    var d = state.dock;
-    if (d.host === h) return true;
-    if (rank(h) < rank(d.host)) return false;
-    d.host = h;
-    return true;
-  }
-  function dockRelease(h) {
-    var d = state.dock;
-    if (d.host !== h) return;
-    d.host = 'none';
-    d.hosted = false; d.tlVisible = false; d.graphEnabled = false;
-  }
-  function dockApply(h) {
-    var d = state.dock;
-    if (d.host !== h || h === 'none') return;
-    d.hosted = true;
-    d.tlVisible = false;   // the camera timeline is never docked: TIMELINE is the unified dock
-    d.graphEnabled = (d.tab === 'timeline');
-  }
+  // The in-demo editor (Config, Camera Editor, timeline, graph, Render, Customize) is the native UI
+  // now, reviewed in UiMockupNative. Nothing here opens or tears down a workspace any more.
+  function applyWorkspaces() {}
 
-  // ---------------------------------------------------------------- the workspaces
-  // Once per frame, in the engine's order: ConfigHud::RunFrame, then CameraEditorHud::RunFrame,
-  // then GraphEditorExperimentHud::RunFrame. The enter and exit bodies are the C++ OnEnter /
-  // OnExit, so who hides the director card, who owns the dock and what is torn down come out the
-  // same. Both workspaces RE-CLAIM every frame, so a claim that loses the open-from-editor race
-  // self-heals on the next frame instead of leaving Config with a dead ribbon.
-  var customizePending = false;
-  // Panorama/UiLayout.h: the stored layout key.
-  function isModular() { return !!(state.ui && state.ui.layout === 'modular'); }
-  // MovieMode::ClickInput's onPanel, from the rects the windows and the header bar publish
-  // ('winrect'), the TIMELINE dock's band and CS2's demo bar along the bottom.
-  function pointOnPanel(px, py, dockBodyH) {
-    if (px == null || py == null) return false;
-    var ids = ['ConfigHudRoot', 'CamEditorRoot', 'MvmHeaderRoot'];
-    for (var i = 0; i < ids.length; i++) {
-      var r = window.PanoramaShim.findById(ids[i]);
-      var p = (r && r.GetAttributeString ? r.GetAttributeString('winrect', '') : '').split(' ').map(Number);
-      if (p.length === 4 && px >= p[0] && px < p[0] + p[2] && py >= p[1] && py < p[1] + p[3]) return true;
-    }
-    if (state.dock.graphEnabled && py >= 1080 - dockBodyH) return true;
-    return py >= 1080 - 96;
-  }
-  function applyWorkspaces() {
-    if (state.nav.context !== 'ingame') return;
-    var nav = state.nav, dock = state.dock, movie = state.movie;
-    var modular = isModular();
-
-    // ---- ConfigHud::RunFrame -------------------------------------------------
-    // Mutual exclusion: the editor is the bigger workspace; if it is up, Config yields. The
-    // MODULAR layout's windows do not share a column, so both stay.
-    if (nav.configOpen && nav.editorOpen && !modular) nav.configOpen = false;
-    if (nav.configOpen && !live.config) {
-      // OnEnter: latch the cursor on, claim the dock, hide the director card (docked only).
-      state.cursor = true;
-      dockClaim('config');
-      movie.hidConfig = !modular;
-      if (movie.hidConfig) { movie.prevConfig = movie.visible; movie.visible = false; }
-      live.config = true;
-      build('confighud');
-    } else if (!nav.configOpen && live.config) {
-      // OnExit: park the dock, put the card back, tear down.
-      dockRelease('config');
-      if (movie.hidConfig) movie.visible = movie.prevConfig;
-      live.config = false;
-      teardown('confighud');
-    }
-    // Re-claim per frame (ConfigHud.cpp does the same): the OnEnter claim can lose the race when
-    // Config opens FROM the editor, and without this the dock is never hosted again.
-    if (nav.configOpen) { dockClaim('config'); dockApply('config'); }
-
-    // ---- CameraEditorHud::RunFrame -------------------------------------------
-    if (nav.editorOpen && !live.editor) {
-      // OnEnter: hide the card, host the timeline (visible later via Apply), cursor on, claim,
-      // graph follows the remembered tab, pre-select a key for the inspector (no teleport).
-      movie.hidEditor = !modular;
-      if (movie.hidEditor) { movie.prevEditor = movie.visible; movie.visible = false; }
-      dock.hosted = true; dock.tlVisible = false;
-      state.marker.menuOpen = false;
-      state.cursor = true;
-      dockClaim('editor');
-      dock.graphEnabled = (dock.tab === 'timeline');
-      if ((state.count || 0) > 0 && state.selected < 0) state.selected = 0;
-      live.editor = true;
-      build('cameraeditor');
-    } else if (!nav.editorOpen && live.editor) {
-      // OnExit: release the dock, drop the render modal and any customize request, restore the
-      // card only when Config is not taking over, tear down.
-      dockRelease('editor');
-      dock.hosted = false; dock.tlVisible = false; dock.graphEnabled = false;
-      nav.renderOpen = false; state.render.open = false;
-      nav.customizeOpen = false; customizePending = false;
-      if (movie.hidEditor && !nav.configOpen) movie.visible = movie.prevEditor;
-      live.editor = false;
-      teardown('cameraeditor');
-    }
-    if (nav.editorOpen) { dockClaim('editor'); dockApply('editor'); }
-
-    // ---- CameraEditorHud::RunCustomizeOverConfig ---------------------------
-    // CONFIG's CUSTOMIZE PLAYER: the editor's script is built with its workspace CLOSED (no
-    // OnEnter: no dock, cursor or director-card change) and only its modal shows, over CONFIG.
-    // It ends when the modal closes, CONFIG closes, or the editor itself opens.
-    var overConfig = !!nav.customizeOverConfig && nav.configOpen && !nav.editorOpen;
-    if (nav.customizeOverConfig && !overConfig) nav.customizeOverConfig = false;
-    if (overConfig && !live.editor && !live.custHost) { live.custHost = true; live.custSeen = false; build('cameraeditor'); }
-    if (live.custHost) {
-      var custUp = customizeVisible();
-      if (custUp) live.custSeen = true;
-      if (!overConfig || (live.custSeen && !custUp)) {
-        nav.customizeOverConfig = false; live.custHost = false;
-        if (!nav.editorOpen) teardown('cameraeditor');
-      }
-    }
-
-    // The Customize modal: CameraEditorHud honours m_openCustomizeRequested once the panel has
-    // built. The request is consumed here; whether the modal is UP is read off the DOM after that.
-    if (nav.customizeOpen && !customizePending) {
-      customizePending = true;
-      retry(function () {
-        var api = window.$.CamEditor;
-        if (!api || !api.openCustomize) return false;
-        api.openCustomize();
-        return customizeVisible();
-      }, function () { customizePending = false; nav.customizeOpen = false; });
-    }
-
-    // ---- WorkspaceHeaderHud::RunFrame -----------------------------------------
-    // The MODULAR layout's bar: built while the layout is modular, and the TIMELINE dock's host
-    // when it is switched on with no window open.
-    if (modular && !live.header) { live.header = true; build('header'); }
-    else if (!modular && live.header) { live.header = false; teardown('header'); }
-    var headerHosts = modular && !nav.renderOpen && !nav.blackout && !nav.configOpen && !nav.editorOpen
-      && dock.tab === 'timeline';
-    if (headerHosts) { dockClaim('header'); dockApply('header'); }
-    else if (dock.host === 'header') dockRelease('header');
-
-    // ---- GraphEditorExperimentHud::RunFrame ----------------------------------
-    if (dock.graphEnabled && !live.graph) { live.graph = true; build('grapheditor'); }
-    else if (!dock.graphEnabled && live.graph) { live.graph = false; teardown('grapheditor'); }
-  }
-
-  // Retries a step until it reports done, as CameraEditorHud does for its opening requests: the
-  // editor needs a few render frames before its modal will lay out.
+  // Retries a step until it reports done: a surface needs a few render frames before it lays out.
   function retry(step, then, tries) {
     var n = 0, max = tries || 12;
     (function attempt() {
@@ -796,12 +603,6 @@
       if (done || ++n > max) { if (then) then(done); return; }
       setTimeout(attempt, 250);
     })();
-  }
-  function customizeVisible() {
-    // The modal is the full-screen overlay at z-index 230 (PanoramaBridge.h z-layer map).
-    return [].some.call(document.querySelectorAll('#hostlayer .pnl'), function (e) {
-      return e.__panel && e.__panel._visible && e.__panel._sty.zIndex === '230';
-    });
   }
 
   // ---------------------------------------------------------------- per-owner projection
@@ -818,133 +619,9 @@
   function stateFor(id) {
     var feed = baseFeed();
     var nav = state.nav, dock = state.dock;
-    // Movie/TimelineDock.cpp: the TIMELINE dock's body is the operator's (timeline.dockH, 220..440)
-    // under the 36px ribbon.
-    var dockBodyH = Math.max(220, Math.min(440, parseFloat(state.ui && state.ui['timeline.dockH']) || 440));
-    var dockH = dock.tab === 'timeline' ? 36 + dockBodyH : 126;
+    // CS2's demo bar is 126 tall; the editor's own dock is the native UI's now.
+    var dockH = 126;
     switch (id) {
-      case 'moviehud':
-        // MovieHud.cpp: visible = m_visible && !CameraPath_PreviewHudHidden && !captureHide,
-        // and the whole card goes on F8.
-        feed.visible = state.movie.visible && !state.previewHudHidden && !state.render.captureHide && !nav.blackout;
-        feed.mode = state.movie.mode;
-        feed.playing = !!state.demo;
-        break;
-      case 'markerhud':
-        feed.mode = state.marker.mode;
-        feed.menuOpen = state.marker.menuOpen;
-        feed.notice = state.marker.notice;
-        feed.captureHide = state.render.captureHide;
-        break;
-      case 'cameratimeline':
-        feed.hosted = dock.hosted;
-        feed.open = dock.tlVisible;
-        feed.graphExp = dock.graphEnabled;
-        feed.configOpen = nav.configOpen;
-        feed.renderOpen = nav.renderOpen;
-        feed.previewRect = previewRectNow();
-        feed.modular = isModular();
-        feed.blackout = nav.blackout;
-        // CS2's cl_drawhud_force_deathnotices / _radar (CameraTimelineHud.cpp): kept through F8.
-        feed.forceDeathNotices = nav.forceDeathNotices;
-        feed.forceRadar = nav.forceRadar;
-        feed.timelineView = 'timeline';
-        break;
-      case 'grapheditor':
-        // GraphEditorExperimentHud::BuildStateJson: the camera channels plus the scene keys under
-        // "scene" (SceneKeys_AppendTimelineState) -- ONE timeline for both. The visible window is
-        // the JS's to own (it seeds from viewT0/viewT1 once), so this feed supplies the suggestion
-        // plus the DOMAIN the overview maps -- the demo's own bounds.
-        feed.domainT0 = isFinite(state.demoStartTick) ? state.demoStartTick : 0;
-        feed.domainT1 = isFinite(state.demoEndTick) ? state.demoEndTick : 115200;
-        var sk = state.sceneKeys; window.MvmSceneKeys.sync(sk, state.scrubbing ? state.playhead : state.tick);
-        feed.scene = { rev: sk.rev, selCount: sk.selected.length, selCh: sk.activeCh == null ? -1 : sk.activeCh,
-                       canUndo: sk.canUndo, canRedo: sk.canRedo, channels: sk.sceneChannels };
-        var camSel = 0;
-        (state.channels || []).forEach(function (c) { c.keys.forEach(function (k) { if (k.sel) camSel++; }); });
-        feed.selCount = camSel;
-        feed.rev = state.camRev || 0;
-        feed.canUndo = !!(state.camUndo && state.camUndo.length); feed.canRedo = !!(state.camRedo && state.camRedo.length);
-        feed.drive = !!state.graphDrive;
-        feed.autoPath = !!(state.ui && state.ui['editor.timeline.autopath'] === '1');
-        feed.workspace = live.config ? 'config' : live.editor ? 'editor' : 'none'; // the dock's CAM EDITOR / CONFIG
-        feed.pathPlaying = false;
-        feed.tracks = state.tracks || null;
-        feed.scrubCache = !!state.scrubCache;
-        feed.tickRate = window.MvmState.TICK_RATE;
-        feed.interp = state.interp === false ? 'Linear' : 'Smooth';
-        feed.timelineView = (state.ui && state.ui['editor.timeline.view'] === 'graph') ? 'graph' : 'keys';
-        var rr = state.render || {};
-        feed.rangeActive = !!rr.resOk; feed.rangeIn = rr.resStart || 0; feed.rangeOut = rr.resEnd || 0;
-        // The camera path's marker ticks and each marker's shake (CamPathShake), for the
-        // CAMERA PATH layer's "Camera shake" row.
-        feed.pathKeys = (state.markers || []).map(function (m) { return m.tick; });
-        // CamPathShake_AppendDockJson: the path's track (with each key's camera-key index) and every
-        // camera object's, keyed by tick; the camera objects that can carry one (shakeCams).
-        var tracks = state.shakeTracks || {}, sortT = function (a, b) { return a.t - b.t; };
-        feed.shakes = (tracks[0] || []).filter(function (k) { return feed.pathKeys.indexOf(k.t) >= 0; }).sort(sortT).map(function (k) {
-          return { i: feed.pathKeys.indexOf(k.t), t: k.t, s: k.s, l: k.l || 'Hand', n: k.n || 5, p: k.p || 50 };
-        });
-        feed.objShakes = {};
-        Object.keys(tracks).forEach(function (o) { if (+o) feed.objShakes[o] = tracks[o].slice().sort(sortT); });
-        feed.shakeCams = ((state.environment && state.environment.objects) || []).filter(function (o) { return o.kind === 'camera'; })
-          .map(function (o) { return { id: o.id, name: 'Camera ' + o.id }; });
-        feed.shakeStyles = window.MvmShakeMenu || [];
-        feed.shakeEssentials = 5;
-        feed.enabled = dock.graphEnabled;
-        feed.renderOpen = nav.renderOpen;
-        feed.modular = isModular();
-        feed.dockBodyH = dockBodyH;
-        break;
-      case 'confighud':
-        feed.enabled = nav.configOpen && !nav.blackout;
-        feed.modular = isModular();
-        // MovieMode::PointOnPanel: the cursor is on a window, the header bar or a dock.
-        feed.onPanel = feed.modular && pointOnPanel(state.mx, state.my, dockBodyH);
-        feed.dockTab = dock.tab;
-        feed.dockH = dockH;
-        feed.renderOpen = nav.renderOpen;
-        feed.renderJobActive = !!state.renderJobActive;
-        feed.daPlayers = window.MvmCommands.deathAnimPlayers(state);
-        // ConfigHud: CUSTOMIZE PLAYER is available whenever the demo has a player (CustomizeTarget_Available).
-        feed.customizeReady = !!(state.customize && state.customize.players && state.customize.players.length);
-        // SceneRig_AppendStateJson: what each placed object rides, and the pickers.
-        window.MvmCommands.syncRig(state); feed.rig = state.rig;
-        break;
-      case 'cameraeditor':
-        feed.enabled = nav.editorOpen && !nav.blackout;
-        feed.modular = isModular();
-        feed.customizeHost = (nav.customizeOverConfig && !nav.editorOpen) ? 'config' : 'editor';
-        // CameraEditorHud::UpdateCustomizeModalState keeps the window's published 'custlayout' for
-        // the session and echoes it back as customizeLayout; the browser keeps it the same way.
-        var custRoot = window.PanoramaShim.findById('CamEditorRoot');
-        var custLayout = custRoot && custRoot.GetAttributeString ? custRoot.GetAttributeString('custlayout', '') : '';
-        if (custLayout) state.customizeLayout = custLayout;
-        feed.customizeLayout = state.customizeLayout || '';
-        feed.bottomMode = dock.tab;
-        feed.timelineView = 'timeline';
-        feed.graphExp = dock.graphEnabled;
-        feed.dockH = dockH;
-        feed.renderOpen = nav.renderOpen;
-        feed.render = Object.assign({}, state.render, { open: nav.renderOpen });
-        break;
-      case 'header':
-        // WorkspaceHeaderHud::BuildStateJson.
-        feed.enabled = isModular() && !nav.renderOpen && !nav.blackout && !state.render.captureHide;
-        feed.modular = true;
-        feed.config = nav.configOpen; feed.editor = nav.editorOpen; feed.render = nav.renderOpen;
-        feed.renderJob = !!state.renderJobActive;
-        feed.dock = dock.tab;
-        feed.customize = customizeVisible();
-        feed.customizeReady = !!(state.customize && state.customize.players && state.customize.players.length);
-        break;
-      case 'aimcrosshair':
-        Object.assign(feed, state.aim);
-        feed.on = state.aim.on && !nav.blackout;
-        break;
-      case 'fxdebug':
-        Object.assign(feed, state.fxdbg);
-        break;
       case 'eastereggs':
         // EasterEggs_BuildOverlayJson: the cursor in client fractions, from the same mouse pipe.
         Object.assign(feed, state.eggs);
@@ -958,15 +635,15 @@
         var menuCtx = state.nav.context !== 'ingame';
         feed.ctx = menuCtx ? 'menu' : 'hud';
         feed.hidden = !!state.render.captureHide;
-        feed.dockH = menuCtx ? 0 : (dock.hosted ? dockH : 126);
+        feed.dockH = menuCtx ? 0 : dockH;
         feed.cx = (state.mx == null ? -1920 : state.mx) / 1920; feed.cy = (state.my == null ? -1080 : state.my) / 1080;
         feed.cvis = state.mx != null && feed.cx >= 0 && feed.cx <= 1 && feed.cy >= 0 && feed.cy <= 1;
         feed.lmb = !!state.lmb;
         // The game state a lesson step waits on. The mockup has no rendered camera, so the
         // world markers (vp / eye) never draw here.
         if (!menuCtx) feed.app = {
-          editor: !!nav.editorOpen, config: !!nav.configOpen, render: !!nav.renderOpen,
-          graph: !!dock.graphEnabled, dock: dock.tab, insp: state.uiEditorInspector || 'path',
+          editor: false, config: false, render: false,
+          graph: false, dock: 'native', insp: 'path',
           keys: (state.markers || []).length, pathPlaying: !!state.playing,
           sceneRev: state.sceneKeys ? state.sceneKeys.rev : 0, recoil: !!state.wrOn, bob: !!state.wbOn,
           weapon: 'ak47', demo: !!state.demo, paused: !state.demoPlaying, tick: state.tick || 0
@@ -1041,10 +718,6 @@
     if (nav.context === 'menu-demos') return 'filmmakergui';
     if (nav.context === 'menu-workshop') return 'workshop';
     if (nav.context === 'menu-video') return 'videoresolution';
-    if (nav.configOpen) return 'confighud';
-    if (nav.editorOpen && customizeVisible()) return 'customize';
-    if (nav.editorOpen && nav.renderOpen) return 'render';
-    if (nav.editorOpen) return 'cameraeditor';
     return 'demobar';
   }
   function currentId() {
@@ -1092,41 +765,9 @@
   var AIM_ON = { on: true, valid: true, front: true, sx: 0.5, sy: 0.5, size: 7, gap: 4, thick: 2,
                  col: 'rgba(0,255,120,1)', dot: true, centre: false, view: 0, debugbg: false };
   var JUMPS = {
-    demobar: { cmds: ['editor off', 'config off'],
-      holds: function (s) { return !s.nav.configOpen && !s.nav.editorOpen; } },
-    confighud: { cmds: ['config on'], holds: function (s) { return s.nav.configOpen; } },
-    cameraeditor: { cmds: ['editor on', 'render close'],
-      holds: function (s) { return s.nav.editorOpen && !s.nav.renderOpen && !customizeVisible(); } },
-    render: { cmds: ['editor on', 'render open'],
-      holds: function (s) { return s.nav.editorOpen && s.nav.renderOpen; } },
-    keyeditor: { cmds: ['editor on', 'render close', 'settings ui editor.inspector path'],
-      ready: function (api) {
-        if (!api || !api.setInspectorMode) return false;
-        api.setInspectorMode('path');
-        // Confirmed by the inspector actually showing the key sections.
-        return [].some.call(document.querySelectorAll('#hostlayer .pnl'), function (e) {
-          var p = e.__panel;
-          return p && p._visible && p._text && String(p._text).toUpperCase().indexOf('SELECTED CAMERA KEY') >= 0;
-        });
-      },
-      holds: function (s) { return s.nav.editorOpen && !s.nav.renderOpen && s.uiEditorInspector === 'path'; } },
-    customize: { cmds: ['editor on', 'render close', 'editor customize'],
-      holds: function (s) { return s.nav.editorOpen && (s.nav.customizeOpen || customizeVisible()); } },
-    // The camera timeline is never docked any more (the TIMELINE tab is the unified dock); its own
-    // surface is the floating bar `camtl open` puts over the HUD.
-    cameratimeline: { cmds: ['editor off', 'config off', 'camtl open'],
-      holds: function (s) { return !s.nav.editorOpen && !s.nav.configOpen && s.dock.tlVisible; } },
-    // The MODULAR layout: the header bar along the top, CONFIG and the Camera Editor as windows.
-    header: { cmds: ['layout modular', 'render close', 'config on', 'editor on'],
-      holds: function (s) { return isModular() && s.nav.configOpen && s.nav.editorOpen && !s.nav.renderOpen; } },
-    grapheditor: { cmds: ['editor on', 'render close', 'dock timeline'],
-      holds: function (s) { return s.nav.editorOpen && !s.nav.renderOpen && s.dock.tab === 'timeline'; } },
-    markerhud: { cmds: ['editor off', 'config off'], patch: { marker: { mode: 'editing', menuOpen: true, notice: '' } },
-      holds: function (s) { return !s.nav.configOpen && !s.nav.editorOpen && s.marker.menuOpen; } },
-    moviehud: { cmds: ['editor off', 'config off', 'hud on'],
-      holds: function (s) { return !s.nav.configOpen && !s.nav.editorOpen && s.movie.visible; } },
-    aimcrosshair: { cmds: [], patch: { aim: AIM_ON }, holds: function (s) { return s.aim.on; } },
-    fxdebug: { cmds: ['fx debughud on'], patch: { dbg: true, debug: true }, holds: function (s) { return s.fxdbg.enabled; } },
+    demobar: { cmds: [], holds: function (s) { return s.nav.context === 'ingame'; } },
+    eastereggs: { cmds: [], holds: function (s) { return s.nav.context === 'ingame'; } },
+    onboarding: { cmds: [], holds: function (s) { return s.nav.context === 'ingame'; } },
     filmmakergui: { context: 'menu-demos', cmds: [],
       ready: function (api) { if (!api || !api.gotoTab) return false; api.gotoTab('demos'); return true; },
       holds: function (s) { return s.nav.context === 'menu-demos'; } },
@@ -1141,11 +782,6 @@
     if (state.nav.context !== ctx) enterContext(ctx);
     cmds(j.cmds);
     if (j.patch) mergePatch(state, j.patch);
-    // A jump to another editor view leaves the Customize modal behind if it is up -- the way a
-    // person would press Cancel before going elsewhere.
-    if (id !== 'customize' && window.$.CamEditor && window.$.CamEditor.closeCustomize && customizeVisible()) {
-      window.$.CamEditor.closeCustomize();
-    }
     lastJump = id;
     Mockup.tick(2);
     var run = then || null;
@@ -1234,70 +870,9 @@
   // "what does it look like when it pops up" cases, exposed as buttons so they can be inspected.
   // `needs` is the place the popup lives, reached by the same commands the UI sends; `run` then
   // does what the person would do there, with the owning script's api in hand.
-  var IN_EDITOR = ['editor on', 'render close'];
+  // The in-demo editor and the director, marker, aim and FX debug HUDs are the native UI now
+  // (UiMockupNative); only what Panorama still draws has an action here.
   var ACTIONS = [
-    { owner: 'Camera Editor', api: 'CamEditor', items: [
-      ['Customize Player', IN_EDITOR, function (a) { a.openCustomize(); }],
-      ['Close Customize', IN_EDITOR, function (a) { a.closeCustomize(); }],
-      ['Editor Settings (gear)', IN_EDITOR, function (a) { a.toggleSettings(); }],
-      ['Skin picker', IN_EDITOR, function (a) { a.openCustomize(); after(400, function () { a.customizeOpenPicker('primary'); }); }],
-      // Agent, not wear. There is no wear PICKER to open -- wear is a slider on the row
-      // (wearSliderBlock in CameraEditorCustomizeJs.h), and api.customizeOpenWear only
-      // repopulates, so that button was indistinguishable from 'Customize Player'.
-      ['Agent picker', IN_EDITOR, function (a) { a.openCustomize(); after(400, function () { a.customizeOpenPicker('agent'); }); }],
-      ['Confirm: Clear all paths', IN_EDITOR, function () { activateByText('Clear all'); }],
-      ['Confirm: Customize reset', IN_EDITOR, function (a) { a.openCustomize(); after(450, function () { activateByText('RESET TO DEFAULT'); }); }],
-      // The RENDER button just issues this command; the workspace opens off st.render.open in the
-      // next state frame. Issuing the command is the real path.
-      ['Render workspace', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker editor render'); }],
-      ['Render tab: RANGE & CAMERA', ['editor render'], function () { window.PanoramaShim.onCommand('mirv_filmmaker render tab 0'); }],
-      ['Render tab: PASSES', ['editor render'], function () { window.PanoramaShim.onCommand('mirv_filmmaker render tab 2'); }],
-      ['Render tab: OUTPUT', ['editor render'], function () { window.PanoramaShim.onCommand('mirv_filmmaker render tab 3'); }],
-      ['Inspector: Path', IN_EDITOR, function (a) { a.setInspectorMode('path'); }],
-      ['Inspector: Follow', IN_EDITOR, function (a) { a.setInspectorMode('follow'); }],
-      ['Inspector: Scene Keys', IN_EDITOR, function (a) { a.gotoInspector('scene'); }],
-      ['Attachment menu', IN_EDITOR, function (a) { a.setAttachmentMenuOpen(true); }],
-      ['Dock: REGULAR TIMELINE', ['editor on'], function () { window.PanoramaShim.onCommand('mirv_filmmaker dock native'); }],
-      ['Dock: TIMELINE', ['editor on'], function () { window.PanoramaShim.onCommand('mirv_filmmaker dock timeline'); }],
-      ['Editor: ESC EXIT', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker editor close'); }]
-    ] },
-    { owner: 'Config', api: 'ConfigHud', items: [
-      // 'RESET ' matched "Reset Pivots" -- the Weapon Recoil / Weapon Bob button, which sits
-      // ABOVE the footer in the panel list, so both of these pressed it and actually reset the
-      // pivots while the footer stayed idle. The footer reads 'RESET ' + section name
-      // (ConfigHudWidgetsJs.h), so name the section to land on it.
-      // ONE click, like every other Reset in the panel (ConfigHudWidgetsJs.h resetFooter: the
-      // arm-then-confirm idiom was dropped because the second click kept landing after the
-      // auto-disarm). Firing it runs the reset; there is no armed state to photograph any more.
-      ['Reset footer (RESET CAMERA)', ['config on'], function () { activateByText('RESET CAMERA'); }],
-      // RAGDOLLS > Advanced Ragdolls > PER-PLAYER ANIMATIONS, the button's own handler. The clip
-      // case selects the first listed clip once the catalog has loaded, as a click on its row does.
-      ['Per-player death animations', ['config on'], function (a) {
-        a.gotoTab('ragdolls'); after(300, function () { activateByText('PER-PLAYER ANIMATIONS'); });
-      }],
-      ['Death clip preview', ['config on'], function (a) {
-        a.gotoTab('ragdolls');
-        after(300, function () {
-          activateByText('PER-PLAYER ANIMATIONS');
-          window.MvmPreview3D.loadPacks().then(function (lib) {
-            after(200, function () { if (window.$.ConfigHudDap) window.$.ConfigHudDap.select(lib.clips[0].name); });
-          });
-        });
-      }],
-      ['Config: ESC EXIT', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker config close'); }]
-    ] },
-    { owner: 'Camera Timeline', api: 'CamTimeline', items: [
-      ['Shake menu (right-click a key)', ['editor off', 'config off', 'camtl open'], function () { return fireEventOn('oncontextmenu', 0, 'CamTimelineRoot'); }],
-      ['Clear path', ['editor off', 'config off', 'camtl open'], function () { activateByText('Clear'); }],
-      // The floating bar over the HUD with no editor around it: `camtl open` from the console.
-      ['Floating timeline (no editor)', ['editor off', 'config off', 'camtl open'], null]
-    ] },
-    { owner: 'HUD', api: null, items: [
-      ['Director card (hud toggle)', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker hud toggle'); }],
-      ['Blackout (F8)', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker blackout toggle'); }],
-      ['Aim crosshair', [], function () { state.aim.on = !state.aim.on; }],
-      ['FX debug squares', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker fx debughud ' + (state.fxdbg.enabled ? 'off' : 'on')); }]
-    ] },
     { owner: 'Easter eggs', api: 'MvmEggs', items: [
       ['Hint (faint)', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker egg hint 0 faint'); }],
       ['Hint (loud)', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker egg hint 1 loud'); }],
@@ -1320,34 +895,8 @@
   // reproduced by patching the state feed exactly the way the game would. Keys are the model's
   // namespaces, so each lands on the owner that reads it.
   var SCENARIOS = [
-    { owner: 'Marker HUD', items: [
-      ['Notice: Need at least 2 camera keys', { marker: { mode: 'editing', menuOpen: false, notice: 'Need at least 2 camera keys to play the path.' } }],
-      ['Notice: path cleared', { marker: { mode: 'editing', menuOpen: false, notice: 'Camera path cleared.' } }],
-      ['Banner: repositioning', { marker: { mode: 'reposition', notice: '' }, selected: 2 }],
-      ['Card: editing (default)', { marker: { mode: 'editing', menuOpen: true, notice: '' } }],
-      ['Preview armed (card hides)', { marker: { mode: 'previewArmed', notice: '' } }]
-    ] },
-    { owner: 'Movie HUD', items: [
-      ['Mode: editing', { movie: { mode: 'editing', visible: true } }],
-      ['Mode: reposition', { movie: { mode: 'reposition', visible: true } }],
-      ['Hidden', { movie: { visible: false } }]
-    ] },
-    { owner: 'Camera Editor', items: [
-      ['Render job RUNNING', { renderJobActive: true, render: { captureHide: false, jobActive: true } }],
-      ['Render job idle', { renderJobActive: false, render: { captureHide: false, jobActive: false } }],
-      ['Capture: chrome hidden', { render: { captureHide: true, jobActive: true } }],
-      ['Nobody to customize', { customize: { target: -1, source: 'none', spectated: -1, players: [] } }],
-      ['Mouse: GAME', { cursor: false }]
-    ] },
-    { owner: 'Config', items: [
-      ['Effects still loading', { fxOn: true, fxReady: false }],
-      ['Effects master OFF', { fxOn: false }],
+    { owner: 'Demo bar', items: [
       ['Live map (not a demo)', { demo: false }]
-    ] },
-    { owner: 'Camera Timeline', items: [
-      ['Loop off', { loopOn: false }],
-      ['No camera keys', { markers: [], count: 0, selCount: 0, selected: -1 }],
-      ['Path playing live', { pathLive: true, playing: true }]
     ] }
   ];
 
@@ -1557,7 +1106,7 @@
   setInterval(function () { if (!document.hidden) nudgeVideos(); }, 2000);
 
   // ---------------------------------------------------------------- snapshot seeding
-  // A real state feed captured out of a running demo (UiMockup/import-state.mjs) beats the
+  // A real state feed saved as generated/state-snapshot.json beats the
   // hand-written stand-in on every field it covers: slider values, section open/shut, the
   // selected key, the player list. The capture merges every root's feed into one object, so the
   // colliding keys are routed back to the owner they came from -- and nothing in it decides what

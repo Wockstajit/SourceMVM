@@ -33,13 +33,17 @@ struct ScoreboardPlayer {
 	std::vector<RoundStat> perRound; // empty until a full demo parse has run
 };
 
-// One recorded loadout event from the demo pre-scan (.fmjson v5): a weapon/C4 drop or
-// pickup at a specific demo tick, used by the Follow Camera's Preview-Tick jump.
+// One recorded event from the demo pre-scan (.fmjson): a weapon/C4 drop or pickup at a specific
+// demo tick, used by the Follow Camera's Preview-Tick jump. A weapon_drop is a death: it also names
+// the killer, the weapon and a headshot (v11), for the timeline's kill markers.
 struct DemoEvent {
 	int tick = -1;
 	std::string type;       // "weapon_drop" | "bomb_dropped" | "bomb_pickup" | "item_pickup"
 	std::string item;       // e.g. "weapon_ak47", "c4"
 	uint32_t accountId = 0; // Steam account id of the player involved (0 = unknown)
+	uint32_t killerAccountId = 0; // weapon_drop: who killed them (0 = the world or themselves)
+	std::string weapon;           // weapon_drop: the killer's weapon, e.g. "AK-47"
+	bool headshot = false;        // weapon_drop
 };
 
 struct DemoEntry {

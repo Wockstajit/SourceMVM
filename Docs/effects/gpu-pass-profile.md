@@ -72,13 +72,13 @@ records. Two things measure it:
   timed for one whole frame each second (`MaterialTiming` in
   [`EnvironmentNativeMaterial.cpp`](../../AfxHookSource2/Filmmaker/Environment/EnvironmentNativeMaterial.cpp)),
   by variant, and the costliest programs by hash. This is native shading and our additions together.
-- [`profile-gpu-costs.py`](../../Automation/verify/profile-gpu-costs.py) switches each piece off in
+- [`profile-gpu-costs.py`](../../Python/verify/profile-gpu-costs.py) switches each piece off in
   turn at the paused pose (flat shader instead of the patched programs, lamp shadow lookups, all
   shadows, sun shadow lookups, local lights, the light loop past one record, GI, reflections, AO,
   sky occlusion, stained glass, the composite) and times the frame against the defaults just before
   and after, in two rounds. It never moves the camera, restores every setting it changed and writes
   a JSON report to `Automation/runs/gpu-profile/`.
-- [`profile-lighting-switches.py`](../../Automation/verify/profile-lighting-switches.py) times the
+- [`profile-lighting-switches.py`](../../Python/verify/profile-lighting-switches.py) times the
   speed switches that keep the picture (`stickydraws`, `recordreuse`, `drawruns`, `sunsummary`,
   `volumesplit`, `directsource`, `engineexposure`, `fineslices`, `litbounds`, `tilerefresh`,
   `movingactors`, all of them together as `all`, and the last five together as `newer`) at fixed
@@ -96,13 +96,13 @@ one run rather than across runs on a shared machine.
 
 ## Repeating an existing demo loop
 
-[`verify-lighting-loop.py`](../../Automation/verify/verify-lighting-loop.py) records the current
+[`verify-lighting-loop.py`](../../Python/verify/verify-lighting-loop.py) records the current
 loop range, spectator/scene state, netcon replies and repeated GPU/whole-frame profiles as JSON.
 It preserves the selected loop. Use `--command` for explicit A/B settings, `--seconds` for the
 timing interval and `--capture` for optional native game frames. For example:
 
 ```powershell
-python Automation/verify/verify-lighting-loop.py --out Automation/output/lighting-loop --label culling-on --seconds 40 --capture 5 --command "mirv_relight castercull 1"
+python Python/verify/verify-lighting-loop.py --out Automation/output/lighting-loop --label culling-on --seconds 40 --capture 5 --command "mirv_relight castercull 1"
 ```
 
 The capture runs after timing. `mirv_relight previewcapture 1` prevents native `mirv_streams`

@@ -44,11 +44,11 @@ Source2Viewer-CLI.exe -i ".../csgo/pak01_dir.vpk" -f "scripts/items/items_game.t
 Source2Viewer-CLI.exe -i ".../csgo/pak01_dir.vpk" -f "resource/csgo_english.txt"   -o <tmp>
 
 # 2. Rebuild the index:
-python Automation/tools/build_skins_legacy_index.py \
+python Python/cosmetics/build_skins_legacy_index.py \
     <tmp>/scripts/items/items_game.txt \
     <tmp>/resource/csgo_english.txt \
     Docs/cosmetics
 ```
 
-Builder script: [`Automation/tools/build_skins_legacy_index.py`](../../Automation/tools/build_skins_legacy_index.py).
+Builder script: [`Python/cosmetics/build_skins_legacy_index.py`](../../Python/cosmetics/build_skins_legacy_index.py).
 Re-run it after a CS2 update to pick up newly added skins.

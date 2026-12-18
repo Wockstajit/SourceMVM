@@ -2,6 +2,7 @@
 #include "Globals.h"
 #include "Filmmaker/Movie/ViewFx.h"
 #include "Filmmaker/Movie/ViewFxVm.h"
+#include "Filmmaker/Render/RenderSceneCapture.h"
 #include "Filmmaker/WorldWarp/WorldWarp.h"
 
 #include <cstddef>
@@ -120,6 +121,7 @@ void __fastcall setViewmodel(void* param_1, float* pViewmodelOffsets, float* pFo
 
     // ViewFxVm write-site 1 (helper-post): we are INSIDE CS2's viewmodel calc right now.
     Filmmaker::ViewFxVm_OnViewmodelCalc();
+    Filmmaker::RenderSceneCapture_ViewmodelProjection(pViewmodelOffsets, pFov);
 };
 
 typedef bool(__fastcall *g_OriginalHandFunc_t)(int64_t param_1);
@@ -130,8 +132,9 @@ bool __fastcall setHand(int64_t param_1)
 	bool res = g_OriginalHandFunc(param_1);
 
 	if (g_MirvViewmodel.enabled && g_MirvViewmodel.enabledLeftHanded) {
-		return g_MirvViewmodel.leftHandedValue;
+		res = g_MirvViewmodel.leftHandedValue;
 	}
+	Filmmaker::RenderSceneCapture_ViewmodelHand(res);
 
 	return res;
 };

@@ -79,7 +79,7 @@ function Capture([string]$name) {
 }
 
 function Diff-Mean([string]$a, [string]$b) {
-    $json = & python (Join-Path $automationRoot 'tools\image_diff.py') $a $b --crop $WeaponCrop
+    $json = & python (Join-Path $automationRoot '..\Python\tools\image_diff.py') $a $b --crop $WeaponCrop
     return [double]((LastMatch $json '"mean":\s*([0-9.]+)'))
 }
 

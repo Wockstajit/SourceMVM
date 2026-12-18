@@ -560,8 +560,8 @@ inline float ClimateColourFromKey(const ClimateColour &k, int component, double 
 inline float MoonTakeover(const Climate &c) {
     return SkySmooth(-c[CL_sunElevation] / 6.f) * SkySmooth(c[CL_moonElevation]);
 }
-// Moonlight on the map relative to a power-1 sun: a full moon at brightness 1 is 10 % of it.
-inline constexpr float kMoonLightScale = .1f;
+// Moonlight on the map relative to a power-1 sun: a full moon at brightness 1 is 5.5 % of it.
+inline constexpr float kMoonLightScale = .055f;
 inline float ClimateMoonPower(const Climate &c) {
     return (std::max)(c[CL_moon], 0.f) * MoonIllumination(c[CL_moonPhase]) * MoonTakeover(c) * kMoonLightScale;
 }

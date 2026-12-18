@@ -29,12 +29,20 @@ Deadlock hooks.
   smoke-tick scanning, with no duplicate implementation under `Automation/verify/`.
 - [`FilmmakerDemoRepairGo/`](FilmmakerDemoRepairGo): legacy CS2 demo repair helper.
 - [`FilmmakerDemoKeyframesGo/`](FilmmakerDemoKeyframesGo): writes keyframed demo copies for one-frame backward seeks.
+- [`FilmmakerDemoCsgoPortGo/`](FilmmakerDemoCsgoPortGo): converts legacy CS:GO demos for CS2 playback.
 - [`Assets/`](Assets): versioned SOURCE:MVM media masters.
 
 - [`SourceMovieMakerLauncher/`](SourceMovieMakerLauncher): standalone Electron/React CS2
   launcher and native injection host (`SourceMovieMaker.exe`).
 - [`AfxHookSource2/Deadlock/`](AfxHookSource2/Deadlock): Deadlock integration. Its features live
   in [`Filmmaker/Deadlock/`](AfxHookSource2/Filmmaker/Deadlock).
+- [`ReShadeStateAddon/`](ReShadeStateAddon): native ReShade 64-bit addon (`mvm_reshade_state.addon64`)
+  and its build script.
+- [`Website/`](Website): public SOURCE:MVM website and download presentation.
+- [`Tools/`](Tools): maintainer utilities (friend-bundle packaging scripts).
+- [`Python/`](Python): every Python script in the repository, grouped by purpose (`lib/`, `tests/`,
+  `verify/`, `fx/`, `blender/`, `cinematics/`, `cosmetics/`, `deadlock/`, `research/`, `netcon/`,
+  `tools/`), including the Python tests. See [Python/README.md](Python/README.md).
 
 ## Shared and inherited advancedfx areas
 - [`HLAE/`](HLAE): inherited C# HLAE GUI (legacy package only).
@@ -50,6 +58,6 @@ Deadlock hooks.
   documentation and licenses are third-party material and should not be rewritten as SOURCE:MVM docs.
 
 Generated output belongs under ignored `build/`, `Automation/runs/`, or `Automation/output/`
-paths and must not be committed. Large binary assets that are committed (the compiled FX pack,
-the ragdoll animations and their donor files) go through Git LFS per
-[`.gitattributes`](.gitattributes); see [collaborator setup](Docs/setup/collaborator-setup.md).
+paths and must not be committed. Large binary assets that are committed (such as media masters
+under `Assets/`) go through Git LFS per [`.gitattributes`](.gitattributes); see
+[collaborator setup](Docs/setup/collaborator-setup.md).

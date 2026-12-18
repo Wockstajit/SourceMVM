@@ -1169,4 +1169,18 @@ void DrawAnimatedCasters(ID3D11DeviceContext* ctx,AnimatedCasterSubset subset,co
             auto buffer=batch.vertices.Get();ctx->IASetVertexBuffers(0,1,&buffer,&stride,&offset);
             if(!draw(buffer,batch.capacity,batch.metadataView.Get()))ctx->DrawInstancedIndirect(batch.metadata.Get(),0);}
 }
+std::vector<DynamicCasterStream> ActiveAnimatedCasterStreams(){
+    std::vector<DynamicCasterStream> out;
+    auto add=[&](ID3D11Buffer* buf,UINT count){
+        count-=count%3;
+        if(buf&&count>=3)out.push_back({buf,count});
+    };
+    const UINT characters=state.count?state.count:state.publishedCount;
+    const UINT weapons=state.weaponCount?state.weaponCount:state.publishedWeaponCount;
+    add(state.count?state.vertices.Get():state.publishedVertices.Get(),characters);
+    add(state.weaponCount?state.weaponVertices.Get():state.publishedWeaponVertices.Get(),weapons);
+    add(AvailableSceneBuffer(),AvailableSceneCount());
+    add(AvailablePlacedBuffer(),AvailablePlacedCount());
+    return out;
+}
 }

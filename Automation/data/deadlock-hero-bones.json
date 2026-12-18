@@ -1,6 +1,6 @@
 {
   "$schema": "deadlock-hero-bones-v1",
-  "generatedBy": "Automation/tools/deadlock-hero-bones-extract.py",
+  "generatedBy": "Python/deadlock/deadlock-hero-bones-extract.py",
   "generatedAt": "2026-09-13T10:44:35Z",
   "vpk": "E:\\SteamLibrary\\steamapps\\common\\Deadlock\\game\\citadel\\pak01_dir.vpk",
   "heroesVdataPath": "scripts/heroes.vdata_c",

@@ -465,18 +465,22 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
             std::array<Matrix,4> cascadeMatrices{};for(unsigned cascade=0;cascade<4;++cascade)cascadeMatrices[cascade]=matrices[tiles[cascade]];
             PrepareAnimatedCasterCulling(ctx,cascadeMatrices.data(),4);
         }
+        bool anySunRedrew=false;
         for(unsigned cascade=0;cascade<4;++cascade){const auto tile=tiles[cascade];
             const auto hash=Hash(ShadowSlotStability.load(std::memory_order_relaxed)?state.worldKey:state.localKeys[0],matrices[tile].data(),sizeof(Matrix));
+            bool redrew=false;
             {GPU_PASS_SCOPE(ctx,"shadows: sun cascade draws");
-            DrawCached(ctx,frame,matrices[tile],mapSunDepth.Get(),Relight::SunCascadeSize,24+cascade,hash,
+            redrew=DrawCached(ctx,frame,matrices[tile],mapSunDepth.Get(),Relight::SunCascadeSize,24+cascade,hash,
                        AnimatedCasterGeneration(),animated);}
+            if(!redrew)continue;
+            anySunRedrew=true;
             GPU_PASS_SCOPE(ctx,"shadows: sun cascade copies");
             ctx->OMSetRenderTargets(0,nullptr,nullptr);ctx->CopyResource(mapSunTransfer.Get(),mapSunTexture.Get());
             unsigned x=0,y=0,size=0;Relight::TileOrigin(tile,x,y,size);
             ctx->CopySubresourceRegion(mapAtlas.Get(),0,x,y,0,mapSunTransfer.Get(),0,nullptr);
             MarkSunTile(x,y,size);
         }
-        if(g_sunSummary){GPU_PASS_SCOPE(ctx,"shadows: sun summary");RecordSunPyramid(ctx);}
+        if(g_sunSummary&&anySunRedrew){GPU_PASS_SCOPE(ctx,"shadows: sun summary");RecordSunPyramid(ctx);}
         // The first-person pass redraws the close cascade for itself (PrepareViewmodelSunShadow).
         mapCloseMatrix=matrices[Relight::SunCloseTile];mapCloseCamera=input.camera;mapCloseReady=true;
     }else mapCloseReady=false;

@@ -113,9 +113,9 @@ Its token and the channel id go in the git-ignored `Automation/config/discord-re
 `SOURCEMVM_REPORTS_CHANNEL_ID`.
 
 ```powershell
-python Automation\tools\discord-reports.py list
-python Automation\tools\discord-reports.py fetch --new
-python Automation\tools\discord-reports.py mark <message-id> fixed
+python Python\tools\discord-reports.py list
+python Python\tools\discord-reports.py fetch --new
+python Python\tools\discord-reports.py mark <message-id> fixed
 ```
 
 `list` shows bug and crash cards that are not yet marked fixed or skipped. `fetch` saves the attached
@@ -164,7 +164,7 @@ same Windows user who launched CS2:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File Automation/tools/capture-cs2-hang.ps1 -Out Automation/runs/loading-stall.dmp -WaitForStallSeconds 90 -MapName de_nuke
-python Automation/tools/read-hang-contexts.py Automation/runs/loading-stall.dmp
+python Python/tools/read-hang-contexts.py Automation/runs/loading-stall.dmp
 ```
 
 The watcher checks the current session's heartbeat for a render frame age of at least two
@@ -183,7 +183,7 @@ offset against a newer DLL.
 
 ## Download counts
 
-`python Automation\tools\discord-reports.py stats` prints installer downloads per release, from
+`python Python\tools\discord-reports.py stats` prints installer downloads per release, from
 GitHub's public download counts. The launcher itself reports nothing: there is no install or launch
 counter.
 

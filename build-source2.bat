@@ -12,8 +12,9 @@ set "NoDefaultCurrentDirectoryInExePath="
 set "PATH=%USERPROFILE%\.cargo\bin;%LOCALAPPDATA%\Programs\gettext-iconv\bin;%ProgramFiles%\Go\bin;%PATH%"
 
 set "FM_STAGE_ROOT=%~dp0build\source2-release"
-REM The compiled FX pack is committed (git LFS), so a clone needs no Workshop Tools. Rebuilding it
-REM (prompt below) needs resourcecompiler.exe and republishes into this folder.
+REM The compiled FX pack is local-only (git-ignored, see FX\README.md), so a clone builds without
+REM it and uses vanilla particles. Rebuilding it (prompt below) needs resourcecompiler.exe and
+REM republishes into this folder.
 set "FM_FX_PACK_DIR=%~dp0FX\compiled\source_mvm_fx"
 set "FM_FX_STAGE_DIR=%FM_STAGE_ROOT%\fx\source_mvm_fx"
 set "FM_FX_REBUILD=0"
@@ -79,7 +80,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [5/8] Building demo helpers ^(info + legacy repair + scrub keyframes^)...
+echo [5/8] Building demo helpers ^(info + legacy repair + scrub keyframes + CS:GO port^)...
 where go >nul 2>nul
 if errorlevel 1 (
     echo   WARNING: 'go' not on PATH - demo helpers NOT rebuilt. Install Go ^(https://go.dev/dl/^).
@@ -106,6 +107,14 @@ if errorlevel 1 (
     pushd "%~dp0FilmmakerDemoKeyframesGo"
     go build -o "!FM_KEYFRAMES_DIR!\FilmmakerDemoKeyframes.exe" .
     if errorlevel 1 echo   WARNING: keyframes helper failed to build - backward seeks stay slow.
+    popd
+
+    set "FM_CSGOPORT_DIR=%FM_STAGE_ROOT%\bin\x64\FilmmakerDemoCsgoPort"
+    if exist "!FM_CSGOPORT_DIR!" rmdir /s /q "!FM_CSGOPORT_DIR!"
+    mkdir "!FM_CSGOPORT_DIR!"
+    pushd "%~dp0FilmmakerDemoCsgoPortGo"
+    go build -ldflags "-X google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=ignore" -o "!FM_CSGOPORT_DIR!\FilmmakerDemoCsgoPort.exe" .
+    if errorlevel 1 echo   WARNING: CS:GO port helper failed to build - CS:GO demo porting unavailable.
     popd
 )
 

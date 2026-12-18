@@ -185,7 +185,7 @@ std::filesystem::path GameCsgoDir() {
 	return std::filesystem::path(path).parent_path().parent_path().parent_path();
 }
 
-// CS2's effects as audited by Automation/tools/audit-particle-effects.py (PropsEffectProfiles.h),
+// CS2's effects as audited by Python/fx/audit-particle-effects.py (PropsEffectProfiles.h),
 // by lower-case path; null for one it did not see (a workshop map's own).
 const Props::EffectProfile* EffectProfileFor(const std::string& effect) {
 	static const std::unordered_map<std::string, const Props::EffectProfile*> byPath = [] {

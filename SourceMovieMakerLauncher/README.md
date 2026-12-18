@@ -341,8 +341,10 @@ Only the installer appears in `latest.yml`; the portable build is a manual downl
 
 ## Advanced drawer
 
-The drawer has five tabs: **Game**, **Runtime**, **Locations**, **DLSS 5** and **Updates** (the
-automatic-updates switch, see [Updates](#updates)).
+The drawer has six tabs: **Game**, **Runtime**, **Locations**, **Blender**, **DLSS 5**, and
+**Updates** (the automatic-updates switch, see [Updates](#updates)). **Blender** exports installed
+maps without starting CS2 or records a demo clip in an offline replay. See the
+[Blender export guide](../Docs/features/blender-take.md).
 
 Every path setting shows what it *actually resolves to*, tagged `SET` (user override) or `AUTO`
 (launcher's choice). It appears in red with `NOT FOUND` when the path does not exist. The AUTO

@@ -2,11 +2,11 @@
 
 How to change the Filmmaker Panorama UI **live in the running game** (no rebuild), read panel state, and capture clean screenshots of just the game window.
 
-This is the fast inner loop: tweak a value live, take a screenshot, and iterate. Once a change looks right, bake it into [`AfxHookSource2/Filmmaker/Panorama/FilmmakerGuiJs.h`](../../AfxHookSource2/Filmmaker/Panorama/FilmmakerGuiJs.h) and rebuild so it ships.
+This is the fast inner loop for probing or tweaking the Watch / Demos UI live in CS2: tweak a value live, take a screenshot, and iterate. For routine UI layout and feature changes across any workspace, start with the [mockup-first workflow](../../Docs/panorama/mockup-first-workflow.md), or extract a full header bundle with [`extract_panorama_raw_js.py`](../../Python/tools/extract_panorama_raw_js.py) and load it via `mirv_filmmaker livejs load <absolute-path>` (no 256-byte limit). Once a change looks right, bake it into the owning `*Js.h` header (for the Watch / Demos page, [`AfxHookSource2/Filmmaker/Panorama/FilmmakerGuiJs.h`](../../AfxHookSource2/Filmmaker/Panorama/FilmmakerGuiJs.h)) and rebuild so it ships.
 
 ## 1. What this is
 
-The Filmmaker UI is Panorama (CS2's HTML/CSS-like UI). The whole UI is injected as one big JavaScript string (`kFilmmakerGuiJs`) baked into the DLL. Changing it normally requires a rebuild, which is slow.
+The Filmmaker UI is Panorama (CS2's HTML/CSS-like UI). Each in-game panel is a `*Hud.cpp` driver plus one or more `*Js.h` raw-string headers baked into the DLL (`kFilmmakerGuiJs` in `FilmmakerGuiJs.h` is the Watch / Demos page; other panels live in `ConfigHudJs.h`, `CameraEditorJs.h`, etc.). Changing a header normally requires a rebuild, which is slow.
 
 Instead, while CS2 is running you can run arbitrary Panorama JS against the live UI over the netcon console:
 
@@ -20,17 +20,17 @@ This runs the JS in the UI context immediately. You can move panels, change styl
 
 1. CS2 running with netcon on port `29010`. The easiest options:
    ```
-   Automation\launch\live.bat                 (relaunches CS2 + opens the dashboard)
+   Automation\launch\live.bat                 (interactive launcher; dashboard is opt-in)
    Automation\launch\launch-cs2-netcon.ps1    (just CS2 + netcon, no dashboard)
    ```
 2. A demo or map loaded far enough that the Watch UI exists. `mirv_filmmaker ui` opens the demos page.
 
 ## 3. Sending commands
 
-Any TCP client to `127.0.0.1:29010` works. The repo helper:
+Any TCP client to `127.0.0.1:29010` works. The repo helper (use `-CommandBatch` with `;;` when invoking via `powershell.exe -File`):
 
 ```powershell
-pwsh Automation\netcon\cs2-netcon.ps1 -Commands "mirv_filmmaker ui", "mirv_filmmaker ui_eval ""$.Msg('hi\n');"""
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File Automation\netcon\cs2-netcon.ps1 -CommandBatch "mirv_filmmaker ui;;mirv_filmmaker ui_eval `"$.Msg('hi\n');`""
 ```
 
 For an interactive loop, use the small inline socket pattern from the `_diag-*` scripts. Connect once, then send many commands. Minimal version:
@@ -110,10 +110,10 @@ A full-monitor grab shrinks the game into a small part of a large image, so UI d
 
 ```powershell
 # Just the game's render area (no title bar / borders / desktop) -- best for reading UI:
-pwsh Automation\capture\capture-game-window.ps1 -Out shot.png
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File Automation\capture\capture-game-window.ps1 -Out shot.png
 
 # The whole OS window incl. title bar:
-pwsh Automation\capture\capture-game-window.ps1 -Out shot.png -Mode window
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File Automation\capture\capture-game-window.ps1 -Out shot.png -Mode window
 ```
 
 - `-Mode client` (default) crops to CS2's client area at full resolution (for example 1600x1200), which is tight and crisp.

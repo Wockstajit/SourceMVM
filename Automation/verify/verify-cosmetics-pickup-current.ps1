@@ -144,7 +144,7 @@ function Capture([string]$name) {
 }
 
 function Diff-Mean([string]$a, [string]$b) {
-    $json = & python (Join-Path $automationRoot 'tools\image_diff.py') $a $b --crop $WeaponCrop
+    $json = & python (Join-Path $automationRoot '..\Python\tools\image_diff.py') $a $b --crop $WeaponCrop
     return [double]((LastMatch $json '"mean":\s*([0-9.]+)'))
 }
 
@@ -179,7 +179,7 @@ function Test-BenignCrashVeh([int]$Delta, [bool]$PaintOk, [bool]$Cs2Alive) {
 }
 
 $defList = @($testPlan | ForEach-Object { [int]$_.weaponDefIndex } | Select-Object -Unique)
-$paintsJson = & python (Join-Path $automationRoot 'tools\export_test_paints.py') @($defList | ForEach-Object { "$_" })
+$paintsJson = & python (Join-Path $automationRoot '..\Python\cosmetics\export_test_paints.py') @($defList | ForEach-Object { "$_" })
 $paintsMap = $paintsJson | ConvertFrom-Json
 
 $proof = [ordered]@{ runAt = (Get-Date -Format o); fast = [bool]$Fast; demo = $demoPlay; scanFile = $scanRawPath; cases = @(); crashVeh = 0 }

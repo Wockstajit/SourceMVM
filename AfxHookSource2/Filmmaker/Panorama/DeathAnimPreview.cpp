@@ -33,7 +33,7 @@ constexpr size_t kBoneStride = 32;          // vec3 position, float scale, quat 
 constexpr double kLoopHold = 0.8;
 constexpr float kWeaponDrop = 4000.f;       // units the weapon bones are sunk below the preview floor           // seconds on the last frame before the clip restarts
 
-// The fifteen ragdoll bodies, in pack order (FX/tools/extract-death-anims.py CS2_BODY_ORDER).
+// The fifteen ragdoll bodies, in pack order (Python/fx/extract-death-anims.py CS2_BODY_ORDER).
 const char* const kBodyBone[kBodies] = {
 	"leg_upper_l", "leg_lower_l", "leg_upper_r", "leg_lower_r", "head_0", "pelvis", "spine_2",
 	"arm_upper_l", "arm_lower_l", "arm_upper_r", "arm_lower_r", "hand_l", "hand_r", "ankle_l", "ankle_r"};

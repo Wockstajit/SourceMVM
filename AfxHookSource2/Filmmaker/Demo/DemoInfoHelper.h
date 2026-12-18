@@ -55,4 +55,11 @@ DemoHelperResult ReadDemoInfoViaHelper(const std::wstring& demoPath,
 std::string ReadRoundPathsViaHelper(const std::wstring& demoPath, std::string& error,
 	const std::atomic<bool>* cancel = nullptr);
 
+// Single-pass combined reader used when a demo is opened in-game: populates both
+// scoreboard.fmjson and roundpaths.fmbin in one FilmmakerDemoInfo invocation when both
+// caches are missing, avoiding two concurrent full-demo parses.
+void ReadDemoInfoAndPathsViaHelper(const std::wstring& demoPath,
+	DemoHelperResult& outInfo, std::string& outPathsBytes, std::string& outPathsError,
+	const std::atomic<bool>* cancel = nullptr);
+
 } // namespace Filmmaker

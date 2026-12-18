@@ -73,7 +73,7 @@ foreach ($map in $Maps) {
         $plan = [pscustomobject]@{poses=@([pscustomobject]@{identity=$route.lightIdentity;pose=[pscustomobject]@{camera=$route.eye;viewPitch=$route.angles[0];viewYaw=$route.angles[1]}})}
     } else {
         $planPath = Join-Path $output "$map-interior-poses.json"
-        & python (Join-Path $PSScriptRoot 'interior-camera.py') $map --plan $planPath --limit $PlanLimit
+        & python (Join-Path $PSScriptRoot '..\..\Python\verify\interior-camera.py') $map --plan $planPath --limit $PlanLimit
         if ($LASTEXITCODE -ne 0) { throw "Interior planning failed on $map." }
         $plan = Get-Content -LiteralPath $planPath -Raw | ConvertFrom-Json
     }
@@ -104,7 +104,7 @@ foreach ($map in $Maps) {
         if (-not $actual.Success) { throw "$map room $room has no actual camera pose." }
         $actualEye = @(); foreach ($a in 1..3) { $actualEye += [double]::Parse($actual.Groups[$a].Value,$culture) }
         for ($a=0;$a -lt 3;$a++) { if ([math]::Abs($actualEye[$a]-$eye[$a]) -gt 1) { throw "Camera did not reach $map room $room." } }
-        $validationText = & python (Join-Path $PSScriptRoot 'interior-camera.py') $map --eye $actualEye[0] $actualEye[1] $actualEye[2]
+        $validationText = & python (Join-Path $PSScriptRoot '..\..\Python\verify\interior-camera.py') $map --eye $actualEye[0] $actualEye[1] $actualEye[2]
         if ($LASTEXITCODE -ne 0) { throw "Invalid interior on ${map}: $validationText" }
         Start-Sleep -Seconds 3
         # Metadata replacement during a map transition can reset enabled. Set the

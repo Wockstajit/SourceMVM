@@ -33,6 +33,9 @@ struct MapEntity {
 // Every entity (with a classname) in every .vents_c of the package, lumps in ordinal path order.
 std::vector<MapEntity> ReadMapEntities(const Vpk &package);
 
+// Skybox sub-map referenced by skybox_reference (e.g. "maps/de_dust2_skybox"), or empty.
+std::string FindSkyboxWorld(const std::vector<MapEntity> &entities);
+
 // The format-1 lights document: {"format":1,"map":...,"lights":[...],"environment":[...]}.
 // Record shape, identity, and filtering match the old inspector output.
 std::string BuildLightsJson(const std::string &map, const std::vector<MapEntity> &entities);

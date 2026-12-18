@@ -17,7 +17,7 @@ test("documentation, website and script-only changes run no component jobs", () 
       "Docs/setup/git-workflow.md",
       "README.md",
       "Website/index.html",
-      "FX/tools/port-pack.py",
+      "Python/fx/port-pack.py",
       "Automation/tests/localization-tests.mjs",
       "Automation/launch/launch-demo.ps1",
       "UiMockup/index.html",
@@ -80,7 +80,7 @@ test("a Deadlock change together with any shared change builds both games", () =
 });
 
 test("Deadlock Python tools are not native inputs", () => {
-  assert.equal(classifyFiles(["Automation/tests/deadlock-view-chain-tests.py"]).native, "none");
+  assert.equal(classifyFiles(["Python/tests/deadlock-view-chain-tests.py"]).native, "none");
 });
 
 test("launcher changes run only the launcher job", () => {

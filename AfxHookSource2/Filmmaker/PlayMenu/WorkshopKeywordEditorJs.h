@@ -58,45 +58,58 @@ R"FMJS(
 
       // Shared overlay plumbing: a click-eating backdrop and top-root parenting, so editing the
       // list cannot also click the map tile behind it. See the note in PlayMenuStripJs.
-      overlay = M.makeOverlay('MvmWsKeywordPopup', '640px');
+      overlay = M.makeOverlay('MvmWsKeywordPopup', '560px');
       popup = overlay.panel;
 
-      mvmLabel(popup, '', {
-        class: 'map-selection__quick-selection-set-title', text: T('TRAINING KEYWORDS')
-      });
+      var title = M.styleText(mvmLabel(popup, '', { text: T('TRAINING KEYWORDS') }), 18, M.TK.title, 'bold');
+      title.style.width = '100%';
+      title.style.whiteSpace = 'normal';
 
-      var hint = mvmLabel(popup, '', {
+      // Wraps onto as many lines as a translation needs; never clipped.
+      var hint = M.styleText(mvmLabel(popup, '', {
         text: T('A workshop map is treated as a training map when its NAME or TITLE contains one of these words. Comma separated. Press Enter to save.')
-      });
-      hint.style.opacity = '0.65';
-      hint.style.marginBottom = '12px';
+      }), 12, M.TK.hint, 'normal');
       hint.style.width = '100%';
-      hint.style.textOverflow = 'clip';
+      hint.style.whiteSpace = 'normal';
+      hint.style.marginTop = '3px';
+      hint.style.marginBottom = '12px';
 
-      entry = $.CreatePanel('TextEntry', popup, 'MvmWsWords', { class: 'workshop-search-textentry' });
+      M.rule(popup, 'MvmWsWordsRuleTop').style.marginBottom = '12px';
+
+      // A Studio field: #0f1114 with a hairline that brightens under the mouse. Single line on
+      // purpose: Enter has to stay 'oninputsubmit' (save), which a multi-line entry would eat.
+      entry = $.CreatePanel('TextEntry', popup, 'MvmWsWords', {});
       entry.maxchars = 400;
       entry.style.width = '100%';
+      entry.style.height = '30px';
+      entry.style.padding = '6px 8px 4px 8px';
+      entry.style.fontFamily = 'Stratum2';
+      entry.style.fontSize = '13px';
+      entry.style.color = M.TK.label;
+      entry.style.backgroundColor = M.TK.field;
+      entry.style.border = '1px solid ' + M.TK.line;
+      entry.style.borderRadius = '4px';
+      entry.SetPanelEvent('onmouseover', function () { entry.style.border = '1px solid ' + M.TK.fieldHot; });
+      entry.SetPanelEvent('onmouseout', function () { entry.style.border = '1px solid ' + M.TK.line; });
       entry.text = joined();
       entry.SetPanelEvent('oninputsubmit', commit);
       entry.SetPanelEvent('oncancel', function () { M.showOverlay(overlay, false); });
 
+      M.rule(popup, 'MvmWsWordsRuleBottom').style.marginTop = '14px';
+
+      // Wraps to a second line before any caption could be cut.
       var row = $.CreatePanel('Panel', popup, '', {});
-      row.style.flowChildren = 'right';
+      row.style.flowChildren = 'right-wrap';
+      row.style.width = '100%';
       row.style.marginTop = '12px';
 
-      var saveBtn = $.CreatePanel('Button', row, 'MvmWsWordsSave', { class: 'PopupButton White' });
-      mvmLabel(saveBtn, '', { text: T('Save') });
-      saveBtn.SetPanelEvent('onactivate', commit);
+      var saveBtn = M.button(row, 'MvmWsWordsSave', T('Save'), 'primary', commit);
+      saveBtn.style.marginRight = '8px';
 
-      var resetBtn = $.CreatePanel('Button', row, 'MvmWsWordsReset', { class: 'PopupButton' });
-      mvmLabel(resetBtn, '', { text: T('Reset to defaults') });
-      resetBtn.style.marginLeft = '8px';
-      resetBtn.SetPanelEvent('onactivate', function () { M.cmd('ws reset'); });
+      var resetBtn = M.button(row, 'MvmWsWordsReset', T('Reset to defaults'), 'plain', function () { M.cmd('ws reset'); });
+      resetBtn.style.marginRight = '8px';
 
-      var closeBtn = $.CreatePanel('Button', row, 'MvmWsWordsClose', { class: 'PopupButton' });
-      mvmLabel(closeBtn, '', { text: T('Close') });
-      closeBtn.style.marginLeft = '8px';
-      closeBtn.SetPanelEvent('onactivate', function () { M.showOverlay(overlay, false); });
+      M.button(row, 'MvmWsWordsClose', T('Close'), 'plain', function () { M.showOverlay(overlay, false); });
 
       return true;
     }

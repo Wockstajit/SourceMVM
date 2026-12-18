@@ -820,7 +820,15 @@ float3 ShadeSample(float2 pixel,float depth,float3 color,uint sample) {
         // (haze cards, painted skylines) are dimmed as they are drawn (SkyboxUnlitDim in
         // EnvironmentNativeMaterialDraw.cpp). Scaling it here as well left Mirage's skyline far
         // darker than the map at night.
-        if(IsSkyboxGeometry(depth)){if(viewmodelInfo.z<.5)color*=scale;}
+        if(IsSkyboxGeometry(depth)){
+            if(viewmodelInfo.z<.5)color*=scale;
+            else if(day<.99){
+                float lum=dot(max(color,0),float3(.2126,.7152,.0722));
+                float expected=lerp(.045,1.,day);
+                float excess=smoothstep(expected,expected*3.5,lum);
+                color*=lerp(1.,max(scale,.06),excess*(1.-day));
+            }
+        }
         // Native materials dim the additive shafts at draw time (UnlitOverlayScale), and every
         // other bright pixel here is a surface the native path already lit -- a placed lamp's
         // pool at night. Darkening those again by a luminance threshold cut the pool into a

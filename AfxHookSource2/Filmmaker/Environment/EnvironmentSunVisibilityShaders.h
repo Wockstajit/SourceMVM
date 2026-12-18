@@ -235,9 +235,10 @@ float CascadeVisibility(uint i,float3 p,float3 n) {
                highCompare<=nearest){summaryOutcome=1;return 1;}
         }
         contact=ContactVisibility(i,c.xy,zr,gradient,clipPerWorld,depthPerUnit,contactDistance);contactKnown=true;
-        // The filter radius never exceeds the contact penumbra. Below a quarter texel the contact
-        // footprint is the whole answer, whatever the search finds.
-        float contactRadius=contactDistance*tanHalf;
+        // Keep a subtle minimum softness floor proportional to sun angular size so shadows do not
+        // snap to a 1-texel razor edge on close/bumpy surfaces while staying crisp at sunAngle == 0.
+        float minPenumbra=tanHalf>1e-5?max(texelWorld*1.15,tanHalf*55.):0;
+        float contactRadius=max(contactDistance*tanHalf,minPenumbra);
         if(contactRadius<=texelWorld*.2499){summaryOutcome=2;return contact;}
         // Every texel the filter can read is in front of every tap: all 32 taps are shadowed, and
         // a covered contact texel makes the blend of the two zero as well.
@@ -263,14 +264,14 @@ float CascadeVisibility(uint i,float3 p,float3 n) {
         // No sampled blocker is not proof of open sky: retain the small PCF footprint.
         if(found>0)radiusWorld=distanceSum/found*tanHalf;
     }
-    // A subtexel contact penumbra must not borrow light from the opening beside
-    // its blocker. Preserve covered contact texels, then fade into the soft disk
-    // as the physical penumbra grows beyond the map's resolving power.
+    // Preserve contact grounding while keeping a consistent slight softness across surfaces and
+    // cascades (avoids razor-sharp vs blurry splits across curbs/material boundaries).
     if(!contactKnown)contact=ContactVisibility(i,c.xy,zr,gradient,clipPerWorld,depthPerUnit,contactDistance);
-    radiusWorld=min(radiusWorld,contactDistance*tanHalf);
-    float contactWeight=1-smoothstep(.25,.75,radiusWorld/texelWorld);
+    float minPenumbra=tanHalf>1e-5?max(texelWorld*1.15,tanHalf*55.):0;
+    radiusWorld=max(min(radiusWorld,contactDistance*tanHalf),minPenumbra);
+    float contactWeight=1-smoothstep(.25,1.15,radiusWorld/texelWorld);
     if(contactWeight>=1)return contact;
-    radiusWorld=max(radiusWorld,texelWorld*.75);
+    radiusWorld=max(radiusWorld,texelWorld*.9);
     float lit=0;
     [loop]for(uint k=0;k<kFilterTaps;++k){
         float2 offset=filterDisk[k].xy*radiusWorld;

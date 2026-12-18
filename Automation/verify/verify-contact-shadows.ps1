@@ -16,7 +16,7 @@ Set-Location $repoRoot
 
 $net = Join-Path $repoRoot 'Automation\netcon\cs2-netcon.ps1'
 $cap = Join-Path $repoRoot 'Automation\capture\capture-game-window.ps1'
-$diff = Join-Path $repoRoot 'Automation\tools\image_diff.py'
+$diff = Join-Path $repoRoot 'Python\tools\image_diff.py'
 if (-not (Test-Path $net)) { throw "missing $net" }
 if (-not (Test-Path $cap)) { throw "missing $cap" }
 if (-not (Test-Path $diff)) { throw "missing $diff" }
