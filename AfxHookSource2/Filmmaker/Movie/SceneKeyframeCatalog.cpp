@@ -188,7 +188,9 @@ const std::vector<ChannelSpec>& Catalog() {
         for (const auto& f : Environment::WorldFields()) {
             const std::string id = f.name, page = f.page;
             if (!Has("exposure lightColor lightAmount lightUniform lightDirection sunPositionOverride sunPosition sunSize sunBrightness sunGlow sunGlowSize sunVisible skyDirection skyMirror skyTargets skyTint skyColor cloudTint cloudColor cloudsVisible cloudDensity cloudBrightness cloudSize cloudDrift worldTint worldColors worldStrength smokeTint smokeColors", id)) continue;
-            const std::string group = page == "lighting" ? "Lighting" : page == "sky" ? "Weather & Sky" : "Atmosphere";
+            // CONFIG's card titles (UI audit C1/C13): the first two now sit on LOOK beside the
+            // Environment's LIGHTING, so they are named for what they hold.
+            const std::string group = page == "lighting" ? "Sun & exposure" : page == "sky" ? "Skybox & clouds" : "Smoke & Tint";
             const bool colors = Has("lightColor skyColor cloudColor worldColors smokeColors", id);
             const int size = colors ? (id == "skyColor" ? 4 : 3) : 1;
             for (int off = 0; off < int(f.defaults.size()); off += size) {
@@ -213,7 +215,7 @@ const std::vector<ChannelSpec>& Catalog() {
                 add(key, "effects", group, page, id, type, lo, f.max, size, off, initial);
             }
         }
-        add("sky", "effects", "Weather & Sky", "sky", "sky", ChannelType::SkyId, 0, 0, 0, 0, {});
+        add("sky", "effects", "Skybox & clouds", "sky", "sky", ChannelType::SkyId, 0, 0, 0, 0, {});
         const std::string safe = "sky clouds coverage density cloudBase cloudDepth cloudScale windSpeed timeOfDay sunPath sunHeight sunAzimuth sunElevation sunPower haze stars fogDensity fogHeight fogBase fogNoise fogRange scatter lightShafts snow wet puddles puddleHeight puddleDepth surfaceRadius surfaceX surfaceY maskScale ripple ambient sunRelight turbulence particleOpacity softness streak particleLight bloom bloomThreshold saturation contrast vignette grain chromatic fogStart localFogRadius fogX fogY fogZ reflectionRoughness sunAngle bakedFill groundFog groundFogCoverage groundFogHeight groundFogDetail groundFogFlow groundFogRecovery groundFogSwirl groundFogWind groundFogWindAngle groundFogSoftness groundFogWisps groundFogWispSize groundFogStreak groundFogBillowSize groundFogChurn groundFogSun groundFogShade groundFogShadows groundFogPushSize"
             // Looks that change over a shot. The climate keys left out stay CONFIG settings: quality and
             // mode switches (contactShadows ao skyOcclusion autoExposure rainTexture particleDetail

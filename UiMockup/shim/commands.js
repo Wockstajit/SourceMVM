@@ -505,6 +505,131 @@
     return true;
   }
 
+  // ---- follow camera and its Bone Picker (FollowCommand.cpp, Movie/BonePicker.cpp) ---------------
+  // A stand-in player skeleton in model space (x forward, y left, z up, units), parents by index,
+  // named the way CS2's player models name their bones.
+  var PICKER_BONES = [
+    ['pelvis', -1, 0, 0, 38], ['spine_0', 0, 0, 0, 42], ['spine_1', 1, 0, 0, 47], ['spine_2', 2, 0, 0, 52],
+    ['spine_3', 3, 0, 0, 56], ['neck_0', 4, 1, 0, 61], ['head_0', 5, 2, 0, 65],
+    ['clavicle_L', 4, 1, 3, 58], ['arm_upper_L', 7, 0, 8, 57], ['arm_lower_L', 8, 3, 10, 46], ['hand_L', 9, 9, 9, 38],
+    ['clavicle_R', 4, 1, -3, 58], ['arm_upper_R', 11, 0, -8, 57], ['arm_lower_R', 12, 3, -10, 46], ['hand_R', 13, 9, -9, 38],
+    ['finger_index_0_R', 14, 12, -9, 37], ['finger_index_1_R', 15, 14, -9, 36], ['finger_thumb_0_R', 14, 10, -8, 38],
+    ['arm_upper_R_TWIST', 12, 1, -9, 52],
+    ['leg_upper_L', 0, 0, 4, 37], ['leg_lower_L', 19, 1, 4, 20], ['ankle_L', 20, 0, 4, 4], ['ball_L', 21, 5, 4, 1],
+    ['leg_upper_R', 0, 0, -4, 37], ['leg_lower_R', 23, 1, -4, 20], ['ankle_R', 24, 0, -4, 4], ['ball_R', 25, 5, -4, 1]
+  ];
+  // The held gun's points (FollowGunPoints): its root bone, then the attachments its model has,
+  // [id, parent, x, y, z, label]. In game an MP9 lists weapon, weapon_offset and its attachments.
+  var PICKER_GUN = [
+    ['weapon', -1, 10, -9, 40, ''], ['weapon_offset', 0, 12, -9, 41, ''],
+    ['muzzle_flash', 0, 30, -7, 44, 'Muzzle'], ['shell_eject', 0, 17, -10, 45, 'Shell eject']
+  ];
+  // Other players around the picked one, for the name tags: [entity, name, team, alive, x, y, z].
+  var PICKER_PLAYERS = [
+    [3, 'donk', 2, 1, 0, 0, 72], [5, 'ZywOo', 3, 1, -138, -169, 72], [7, 'm0NESY', 2, 1, -316, -123, 72],
+    [9, 'ropz', 3, 0, -200, 40, 0]
+  ];
+  function pickerBoneAt(name) {
+    for (var i = 0; i < PICKER_BONES.length; i++) if (PICKER_BONES[i][0] === name) return PICKER_BONES[i];
+    return null;
+  }
+  function pickerGunAt(name) {
+    for (var i = 0; i < PICKER_GUN.length; i++) if (PICKER_GUN[i][0] === name) return PICKER_GUN[i];
+    return null;
+  }
+  // FollowOrbitView + Environment::GizmoProject: the orbit camera around the selected bone, every
+  // bone projected into a 16:9 frame (fractions, Y down).
+  function pickerProject(pk) {
+    var pivot = (pk.selectedGun ? pickerGunAt(pk.selected) : pickerBoneAt(pk.selected)) || PICKER_BONES[3];
+    var p = pk.pitch * Math.PI / 180, y = pk.yaw * Math.PI / 180;
+    var fwd = [Math.cos(p) * Math.cos(y), Math.cos(p) * Math.sin(y), -Math.sin(p)];
+    var right = [Math.sin(y), -Math.cos(y), 0];
+    var up = [Math.sin(p) * Math.cos(y), Math.sin(p) * Math.sin(y), Math.cos(p)];
+    var cam = [pivot[2] - fwd[0] * pk.distance, pivot[3] - fwd[1] * pk.distance, pivot[4] - fwd[2] * pk.distance];
+    var tanX = Math.tan(45 * Math.PI / 180) * (16 / 9) / (4 / 3), tanY = 0.75;
+    function project(x, yy, z) {
+      var v = [x - cam[0], yy - cam[1], z - cam[2]];
+      var zc = v[0] * fwd[0] + v[1] * fwd[1] + v[2] * fwd[2];
+      var xc = v[0] * right[0] + v[1] * right[1] + v[2] * right[2];
+      var yc = v[0] * up[0] + v[1] * up[1] + v[2] * up[2];
+      if (zc <= 1) return null;
+      var fx = 0.5 + 0.5 * xc / (zc * tanX), fy = 0.5 - 0.5 * yc / (zc * tanY);
+      return fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1 ? [+fx.toFixed(4), +fy.toFixed(4)] : null;
+    }
+    pk.bones = PICKER_BONES.map(function (b) {
+      var s = project(b[2], b[3], b[4]);
+      return [b[0], b[1], s ? s[0] : -1, s ? s[1] : -1, s ? 1 : 0];
+    });
+    pk.gun = PICKER_GUN.map(function (g) {
+      var s = project(g[2], g[3], g[4]);
+      return [g[0], g[1], s ? s[0] : -1, s ? s[1] : -1, s ? 1 : 0, g[5]];
+    });
+    pk.players = PICKER_PLAYERS.map(function (pl) {
+      var s = pl[0] !== pk.entity && pl[3] ? project(pl[4], pl[5], pl[6] + 14) : null;
+      return [pl[0], pl[1], pl[2], pl[3], s ? s[0] : -1, s ? s[1] : -1];
+    });
+  }
+  function followCommand(st, t) {
+    var f = st.follow, b = t[2], c = t[3];
+    if (b === 'mode') { f.mode = c === 'attach' ? 1 : 0; return true; }
+    if (b === 'levelaim') { f.levelAim = t.length > 3 ? num(c, 0) !== 0 : !f.levelAim; return true; }
+    if (b === 'clearance') { f.clearance = t.length > 3 ? num(c, 0) !== 0 : f.clearance === false; return true; }
+    if (b === 'bone' || b === 'attachment') { if (c) f.attachment = c; return true; }
+    if (b === 'preview' || b === 'play') { f.enabled = true; return true; }
+    if (b === 'stop') { f.enabled = false; return true; }
+    if (b !== 'picker') return false;
+    var pk = f.picker || { open: false };
+    if (c === 'open') {
+      if (pk.open || f.type !== 0 || f.targetIndex < 0) return true;
+      var saved = JSON.parse(JSON.stringify(f)); delete saved.picker;
+      var current = f.attachment.indexOf('bone:') === 0 ? f.attachment.substring(5) : '';
+      var currentGun = f.attachment.indexOf('gun:') === 0 ? f.attachment.substring(4) : '';
+      f.picker = { open: true, entity: f.targetIndex, name: f.targetName, team: 2,
+                   selected: pickerGunAt(currentGun) ? currentGun : pickerBoneAt(current) ? current : 'spine_2',
+                   selectedGun: !!pickerGunAt(currentGun), gunName: 'MP9',
+                   distance: 90, minDistance: 12, maxDistance: 400, preview: false, playing: false,
+                   yaw: 215, pitch: 10, saved: saved, pausedByUs: !!st.playing };
+      f.enabled = false;
+      st.bonePicker = true; // CameraTimelineHud's "bonePicker": the timeline hides while it is open
+      if (st.playing) { st.playing = false; st.paused = true; }
+      pickerProject(f.picker);
+      return true;
+    }
+    if (!pk.open) return true;
+    function mount() { return (pk.selectedGun ? 'gun:' : 'bone:') + pk.selected; }
+    function close(use) {
+      if (use) { f.mode = 1; f.attachment = mount(); f.enabled = true; }
+      else { var s = pk.saved; for (var k in s) if (s.hasOwnProperty(k)) f[k] = s[k]; }
+      if (pk.pausedByUs && st.paused) { st.playing = true; st.paused = false; }
+      f.picker = { open: false };
+      st.bonePicker = false;
+    }
+    if (c === 'cancel') { close(false); return true; }
+    if (c === 'use') { close(true); return true; }
+    if (c === 'select' && pickerBoneAt(t[4])) { pk.selected = t[4]; pk.selectedGun = false; }
+    else if (c === 'selectgun' && pickerGunAt(t[4])) { pk.selected = t[4]; pk.selectedGun = true; }
+    else if (c === 'player') {
+      for (var pi = 0; pi < PICKER_PLAYERS.length; pi++) {
+        var pl = PICKER_PLAYERS[pi];
+        if (pl[0] !== num(t[4], -1) || !pl[3]) continue;
+        pk.entity = pl[0]; pk.name = pl[1]; pk.team = pl[2];
+        f.targetIndex = pl[0]; f.targetName = pl[1];
+      }
+    }
+    else if (c === 'preview') {
+      pk.preview = t.length > 4 ? num(t[4], 0) !== 0 : !pk.preview;
+      if (pk.preview) { f.mode = 1; f.attachment = mount(); }
+      f.enabled = pk.preview;
+    } else if (c === 'orbit') {
+      pk.yaw = ((pk.yaw - num(t[4], 0) * 0.3) % 360 + 360) % 360;
+      pk.pitch = Math.max(-80, Math.min(80, pk.pitch + num(t[5], 0) * 0.3));
+    } else if (c === 'distance') pk.distance = Math.max(12, Math.min(400, num(t[4], pk.distance)));
+    else if (c === 'play') { st.playing = !st.playing; st.paused = !st.playing; pk.playing = st.playing; }
+    if (pk.preview) f.attachment = mount();
+    pickerProject(pk);
+    return true;
+  }
+
   function run(st, raw) {
     var cmd = String(raw).trim().replace(/\s+quiet$/, '');
     var t = cmd.split(/\s+/);
@@ -943,7 +1068,7 @@
       if (b === 'open' || b === 'menu') { st.marker.menuOpen = true; return true; }
       if (b === 'preview') { st.marker.mode = 'previewArmed'; st.marker.notice = ''; return true; }
       if (b === 'play') {
-        if (st.markers.length < 2) { st.marker.notice = 'Need at least 2 camera markers to play path.'; return true; }
+        if (st.markers.length < 2) { st.marker.notice = 'Need at least 2 camera keys to play the path.'; return true; }
         st.marker.mode = 'previewPlaying'; st.playing = true; st.paused = false; st.marker.notice = ''; return true;
       }
       if (b === 'previewstop') { st.marker.mode = 'editing'; return true; }
@@ -991,6 +1116,9 @@
       if (b === 'autosnap') { st.autoSnap = boolWord(c, st.autoSnap); return true; }
     }
 
+    // ---- camera tracks: more cameras and the cuts between them ----------------
+    if (a === 'camtracks') return camTracksCommand(st, b, c, t[4]);
+
     // ---- camera timeline / path ------------------------------------------
     if (a === 'camtl') {
       if (b === 'play' || b === 'playtest') { st.playing = true; st.paused = false; return true; }
@@ -1002,6 +1130,8 @@
       // it never moves the editor's bottom band. Routing it onto bottomMode left every hosted
       // timeline reading 'timeline' where the engine says 'camera'.
       if (b === 'view') return true;
+      // CAMERA KEY row's "Pause on add" (editor.timeline.pauseaftercapture, saved).
+      if (b === 'pausecapture') { st.pauseAfterCapture = c === 'on' || (c !== 'off' && !st.pauseAfterCapture); return true; }
       // CameraTimelineCommand.cpp: the standalone (floating) camera timeline. The docked one is
       // the editor's business (TimelineDock_Apply), so these only matter while nothing hosts it.
       if (b === 'open') { st.dock.tlVisible = true; return true; }
@@ -1011,7 +1141,8 @@
       if (b === 'speed') { st.speedMul = num(c, st.speedMul); return true; }
       if (b === 'select') {
         var i = Math.round(num(c, st.selected));
-        if (i >= 0 && i < st.markers.length) { st.selected = i; syncSel(st); }
+        // SelectForEditor lands the demo, paused, on the key's tick.
+        if (i >= 0 && i < st.markers.length) { st.selected = i; st.tick = st.markers[i].tick; st.playhead = st.tick; syncSel(st); }
         return true;
       }
       if (b === 'selectdelta') {
@@ -1028,6 +1159,7 @@
         st.selCount = st.markers.length; st.count = st.markers.length;
         st.selected = st.markers.findIndex(function (m) { return m.tick === Math.round(st.tick); });
         syncSel(st);
+        if (st.pauseAfterCapture && st.playing) { st.playing = false; st.paused = true; }
         return true;
       }
       if (b === 'delkey') {
@@ -1193,6 +1325,7 @@
       }
     }
 
+    if (a === 'follow' && followCommand(st, t)) return true;
     if (a === 'follow' && b === 'select') { st.follow.enabled = true; return true; }
     // DemoScrub.cpp: the demo WORLD follows a drag and lands on the release tick. The mockup's
     // world is st.tick; the playhead reads the scrub tick while a drag is open.
@@ -1425,10 +1558,101 @@
   }
 
   // The selected-keyframe mirror the inspectors read (st.sel + the flat selX fields).
+  // ---- camera tracks (Movie/CameraTracks.cpp) --------------------------------------------------
+  // The edited camera's keys are st.markers, as in game; the other cameras keep theirs here. The
+  // state the Path inspector reads is st.tracks, the shape CameraTracks_StateJson writes.
+  function camTracksModel(st) {
+    if (!st._camtracks) st._camtracks = { slots: [{ name: 'Cam A', markers: null }], active: 0, cuts: [], follow: true };
+    return st._camtracks;
+  }
+  function camCutsNormalize(cuts) {
+    cuts.sort(function (p, q) { return p.tick - q.tick; });
+    var out = [];
+    cuts.forEach(function (c) {
+      if (out.length && out[out.length - 1].tick === c.tick) out[out.length - 1] = c; else out.push(c);
+    });
+    return out.filter(function (c, i) { return i === 0 || out[i - 1].track !== c.track; });
+  }
+  function syncTracks(st) {
+    var m = camTracksModel(st);
+    var list = m.slots.map(function (s, i) {
+      var mk = i === m.active ? st.markers : (s.markers || []);
+      return { name: s.name, keys: mk.length, first: mk.length ? mk[0].tick : 0, last: mk.length ? mk[mk.length - 1].tick : 0 };
+    });
+    var program = m.follow && m.cuts.length > 0 && m.cuts.every(function (c) { return list[c.track] && list[c.track].keys >= 2; });
+    var first = -1, last = -1;
+    if (program) {
+      var end = m.cuts[m.cuts.length - 1];
+      first = m.cuts[0].tick; last = Math.max(end.tick, list[end.track].last);
+    }
+    st.tracks = { active: m.active, follow: m.follow, program: program, first: first, last: last, list: list,
+      cuts: m.cuts.map(function (c) { return { tick: c.tick, track: c.track }; }) };
+  }
+  function camTrackSwitch(st, i) {
+    var m = camTracksModel(st);
+    if (i < 0 || i >= m.slots.length || i === m.active) return;
+    m.slots[m.active].markers = st.markers;
+    st.markers = m.slots[i].markers || [];
+    m.slots[i].markers = null;
+    m.active = i;
+    st.selected = st.markers.length ? 0 : -1;
+    syncSel(st);
+  }
+  function camTracksCommand(st, b, c, d) {
+    var m = camTracksModel(st);
+    var idx = function (w, dflt) {
+      if (w === undefined || w === '') return dflt;
+      if (/^[A-Za-z]$/.test(w)) return w.toUpperCase().charCodeAt(0) - 65;
+      return Math.round(num(w, dflt));
+    };
+    if (b === 'add') {
+      var used = m.slots.map(function (s) { return s.name; }), n = 0;
+      while (used.indexOf('Cam ' + String.fromCharCode(65 + n)) >= 0) n++;
+      m.slots.push({ name: c ? String(c).substring(0, 32) : 'Cam ' + String.fromCharCode(65 + n), markers: [] });
+      camTrackSwitch(st, m.slots.length - 1);
+    } else if (b === 'edit' || b === 'select') {
+      camTrackSwitch(st, idx(c, -1));
+    } else if (b === 'remove') {
+      var r = idx(c, m.active);
+      if (m.slots.length > 1 && r >= 0 && r < m.slots.length) {
+        if (r === m.active) camTrackSwitch(st, r === 0 ? 1 : r - 1);
+        m.slots.splice(r, 1);
+        if (m.active > r) m.active--;
+        m.cuts = camCutsNormalize(m.cuts.filter(function (k) { return k.track !== r; })
+          .map(function (k) { return { tick: k.tick, track: k.track > r ? k.track - 1 : k.track }; }));
+      }
+    } else if (b === 'rename') {
+      var rn = idx(c, -1);
+      if (m.slots[rn] && d) m.slots[rn].name = String(d).substring(0, 32);
+    } else if (b === 'cut') {
+      var tick = (c !== undefined && c !== '') ? Math.round(num(c, st.tick)) : Math.round(st.tick);
+      var tr = idx(d, m.active);
+      if (tr >= 0 && tr < m.slots.length) { m.cuts.push({ tick: tick, track: tr }); m.cuts = camCutsNormalize(m.cuts); }
+    } else if (b === 'uncut') {
+      var u = Math.round(num(c, -1));
+      if (u >= 0 && u < m.cuts.length) { m.cuts.splice(u, 1); m.cuts = camCutsNormalize(m.cuts); }
+    } else if (b === 'movecut') {
+      var mc = Math.round(num(c, -1));
+      if (mc >= 0 && mc < m.cuts.length) { m.cuts[mc].tick = Math.round(num(d, m.cuts[mc].tick)); m.cuts = camCutsNormalize(m.cuts); }
+    } else if (b === 'clearcuts') {
+      m.cuts = [];
+    } else if (b === 'follow') {
+      m.follow = (c === undefined || c === '') ? !m.follow : boolWord(c, m.follow);
+    }
+    syncTracks(st);
+    return true;
+  }
+
   function syncSel(st) {
     var m = st.markers[st.selected];
     st.selCount = st.markers.length;
     st.count = st.markers.length;
+    st.keyTicks = st.markers.map(function (k) { return k.tick; });
+    st.keys = st.markers.map(function (k) {
+      return { t: k.tick, fov: k.fov != null ? k.fov : 90, roll: k.roll != null ? k.roll : 0, ease: k.ease || 0 };
+    });
+    st.tickRate = window.MvmState ? window.MvmState.TICK_RATE : 64;
+    syncTracks(st);
     if (!m) {
       st.sel = { tick: 0, fov: 90, roll: 0, ease: 2, speedMul: 1, isLast: false };
       st.selEase = 2; st.selSpeedMul = 1; st.selIsLast = false;

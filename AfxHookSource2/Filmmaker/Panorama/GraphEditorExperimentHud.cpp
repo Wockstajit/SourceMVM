@@ -21,6 +21,7 @@
 #include "../Movie/DemoTimescale.h" // one demo speed, shared by all three scrubbers
 #include "../Movie/SceneKeys.h"
 #include "../Movie/CamPathShake.h" // the "Camera shake" rows (the path's and camera objects')
+#include "../Movie/CameraTracks.h" // CameraTracks_StateJson: cut markers on the ruler/overview
 #include "../Movie/SceneRig.h"     // SceneRig_ObjectName: a camera object's layer name
 #include "../Environment/EnvironmentScene.h" // ObjectSummaries: the camera objects
 #include "../Platform/JsonBuilder.h"         // JsonBuilder::Escape
@@ -156,6 +157,14 @@ void GraphEditorExperimentHud::Teardown() {
 	m_lastState.clear();
 }
 
+void GraphEditorExperimentHud::Park() {
+	// A HUD that is going away has already cleared the context panel: delete in that case.
+	if (!m_built || !m_hudPanel || !m_bridge.ContextPanel()) { Teardown(); return; }
+	m_bridge.RunScript("$.GraphExp && $.GraphExp.park && $.GraphExp.park();");
+	m_lastState.clear(); // the next open pushes its state again, and that render() shows the dock
+	m_textCapture = false;
+}
+
 bool GraphEditorExperimentHud::AdoptPathChanges(const char* why) {
 	const CameraPath& cp = CameraPathRef();
 	if (m_pathSeenValid && GraphExpModel::SameMarkers(cp.Markers(), m_pathSeen))
@@ -227,7 +236,7 @@ void GraphEditorExperimentHud::OnExit() {
 			ChKeyCounts(m_model).c_str(), m_model.TotalKeys(), CameraPathRef().Count(),
 			m_drive ? 1 : 0, OwnsView() ? 1 : 0);
 	TimelinePlayhead_EndScrub();
-	Teardown();
+	Park();
 	// We intentionally leave free cam as-is: the regular Camera Editor (which usually hosts the
 	// Experiment button) manages it. Live-drive simply stops because m_enabled is now false.
 }
@@ -463,6 +472,7 @@ std::string GraphEditorExperimentHud::BuildStateJson() {
 	// The camera path's own playback (Space / the toolbar's play), separate from the demo's.
 	o << ",\"scrubCache\":" << (ScrubFrameCache_Enabled() ? "true" : "false");
 	o << ",\"pathPlaying\":" << ((CameraPathRef().IsPlaying() || CameraPathRef().PlaybackPending()) ? "true" : "false");
+	o << ",\"tracks\":" << CameraTracks_StateJson();
 	// The render range (work area) the ruler draws and drags, RESOLVED (Full demo / Path / Round /
 	// Custom all become ticks here). Out is exclusive, the same convention `render range custom` takes.
 	{

@@ -60,10 +60,13 @@ R"CFJS(
       left: T('hit from left'), right: T('hit from right') };
     var DAP_KILLS_NAMES = { shotgun: T('shotgun kills'), sniper: T('sniper kills'), heavy: T('heavy kills') };
 
-    var dapOverlay = mk('Panel', root);
+    // In the overlay root (z280), not `root` (z52): z-index only orders siblings, so as a child of
+    // root the timeline dock (z55) drew over the picker's lower-left corner in game. z0 keeps the
+    // overlay's drop lists (z1) and tooltips (z2) above it.
+    var dapOverlay = mk('Panel', cfgOverlay());
     dapOverlay.visible = false; dapOverlay.hittest = true;
     dapOverlay.style.width = '100%'; dapOverlay.style.height = '100%';
-    dapOverlay.style.backgroundColor = '#000000c8'; dapOverlay.style.zIndex = '300';
+    dapOverlay.style.backgroundColor = '#000000c8'; dapOverlay.style.zIndex = '0';
 
     var dapCard = mk('Panel', dapOverlay); dapCard.hittest = true;
     dapCard.style.width = '1180px'; dapCard.style.height = '700px';

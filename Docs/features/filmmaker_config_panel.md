@@ -33,8 +33,8 @@ Cards are grouped by what the user wants to change, not by which renderer drives
 
 - **LOOK** (page key `environment`) holds everything that changes how the scene looks: Looks;
   Time & sky (SKY, and CS2's own SKYBOX & CLOUDS); Lighting (the Environment's LIGHTING, and CS2's
-  own SUN & EXPOSURE); Fog and Weather; Scene objects and the round heat map; Map.
-- **EFFECTS** holds what is added on top: Particle packs, Smoke & Tint, World effects, Event FX.
+  own SUN & EXPOSURE); Fog and Weather; Scene objects, Event FX and the round heat map; Map.
+- **EFFECTS** holds what is added on top: Particle packs, Smoke & Tint, World effects.
 
 The code stays split by renderer: SUN & EXPOSURE (`light.card`) and SKYBOX & CLOUDS
 (`weather.card`) still drive `mirv_filmmaker world ...`, the Environment cards drive
@@ -244,8 +244,11 @@ Consequences to preserve:
 
 ### Shared EFFECTS footer
 
-Both controls sit below the sub-tab pages and are therefore present on VFX, LIGHTING, ATMOSPHERE
-and WEATHER & SKY alike.
+Both controls sit below the cards. LOOK and EFFECTS share one **Keep between demos** flag
+(`effects`); each tab's RESET clears only its own cards: EFFECTS runs `mirv_filmmaker effects reset
+effects` plus the World effects reset, LOOK runs the Environment reset, the Event FX reset and
+`mirv_filmmaker effects reset look` (CS2's sun, exposure, skybox and clouds). A keep-off demo change
+runs both backend lists.
 
 **Keep between demos** decides what happens to the EFFECTS tab when you leave one demo and load
 another. It defaults to on.

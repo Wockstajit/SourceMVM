@@ -86,6 +86,7 @@ bool WriteManifest(const RenderJob& job, const std::string& demoPathUtf8,
 	b.StringField("recorderPreset", job.presetName);
 	b.StringField("hudMode", HudModeName(job.passes.hud));
 	b.BoolField("cameraDataSidecar", job.passes.cameraData);
+	b.StringField("cameraMatrices", "camera.json"); // written only when the take completes
 	if (job.passes.cameraData) {
 		b.StringField("afterEffectsCamera", "camera_aftereffects.jsx");
 		b.DoubleField("afterEffectsScale", job.passes.aeScale);

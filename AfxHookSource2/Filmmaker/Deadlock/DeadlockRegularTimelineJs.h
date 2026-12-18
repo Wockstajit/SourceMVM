@@ -623,7 +623,11 @@
         }
       };
       showFor('camera', row.__ws.camera);
-      showFor('config', row.__ws.config);
+      // Deadlock's Config workspace is still an empty shell, so its button stays hidden until it
+      // has content (UI audit D1, 2026-12). The button is still built, for when it does.
+      if (row.__ws.config && row.__ws.config.__mvmShown !== false) {
+        try { row.__ws.config.visible = false; row.__ws.config.__mvmShown = false; } catch (eCfg) {}
+      }
       showFor('render', row.__ws.render);
       // Loop is the one of the four that has a STATE, so it is the one that changes colour: a green
       // fill inside a green rule while it is on, and the same slate as its neighbours while it is off.

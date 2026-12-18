@@ -822,6 +822,9 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Movie/CamPlayback.cpp
     Filmmaker/Movie/CamPlayback.h
     Filmmaker/Movie/CameraPath.cpp
+    Filmmaker/Movie/CameraTracks.cpp
+    Filmmaker/Movie/CameraTracks.h
+    Filmmaker/Movie/CameraCutsMath.h
     Filmmaker/Movie/CameraPathPicking.cpp
     Filmmaker/Movie/CameraPath.h
     Filmmaker/Movie/SceneKeyframeCatalog.cpp
@@ -836,6 +839,10 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Movie/GraphExpModel.h
     Filmmaker/Movie/FollowCamera.cpp
     Filmmaker/Movie/FollowCamera.h
+    Filmmaker/Movie/FollowBones.cpp
+    Filmmaker/Movie/FollowBones.h
+    Filmmaker/Movie/BonePicker.cpp
+    Filmmaker/Movie/BonePicker.h
     Filmmaker/Movie/FollowCameraMath.cpp
     Filmmaker/Movie/FollowCameraMath.h
     Filmmaker/Movie/FollowTargetProviders.cpp

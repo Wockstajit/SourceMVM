@@ -255,6 +255,7 @@ R"CFJS(
       pw = Math.floor(pw); ph = Math.floor(ph);
       if (!finitePositive(pw) || !finitePositive(ph)) { hideDemoWorkspace(); return; }
       var ox = Math.max(0, Math.floor((areaW - pw) / 2));
+      // Centred both ways, as in the Camera Editor and Render workspaces.
       var oy = Math.max(0, Math.floor((areaH - ph) / 2));
       var right = ox + pw, bottom = oy + ph;
 
@@ -263,8 +264,14 @@ R"CFJS(
       // spectator targets natively. The bottom panel stops at the native demo bar's top edge
       // (when it is visible) so the bar keeps its own clicks.
       var cbBottom = nativeBarVisible ? Math.max(0, rh - nativeH) : rh;
+      var cfgPillText = (st && st.demo)
+        ? ((st.renderJobActive ? T('Rendering') : (st.paused ? T('Paused') : T('Playing')))
+          + (typeof st.tick === 'number' ? ('  ·  ' + T('Tick {0}', Math.round(st.tick))) : ''))
+        : '';
+      var cfgPillColor = (st && st.renderJobActive) ? '#ff5a5aff' : ((st && st.paused) ? '#9aa5b3ff' : '#7be08eff');
       shell.layout({ rw: rw, rh: rh, areaX0: 0, areaW: areaW, areaH: areaH,
-                     ox: ox, oy: oy, pw: pw, ph: ph, catcherBottom: cbBottom, cursorOn: cursorOn });
+                     ox: ox, oy: oy, pw: pw, ph: ph, catcherBottom: cbBottom, cursorOn: cursorOn,
+                     statusText: cfgPillText, statusColor: cfgPillColor });
       backdrop.visible = true; backdrop.style.position = '0px ' + Math.floor(rh - bottomH) + 'px 0px';
       backdrop.style.width = Math.floor(areaW) + 'px'; backdrop.style.height = Math.floor(bottomH - nativeH) + 'px';
       timelineBand.visible = true; timelineBand.style.position = '0px ' + Math.floor(bandY) + 'px 0px';
@@ -486,13 +493,19 @@ R"CFJS(
       }
       // Scrollbar: the only affordance that the column HAS more content, now that the native
       // one is gone. Hidden entirely when everything fits.
-      if (maxY <= 0.5 || viewH <= 0 || contH <= 0) { scrollThumb.visible = false; return; }
+      if (maxY <= 0.5 || viewH <= 0 || contH <= 0) {
+        scrollThumb.visible = false; scrollTrack.visible = false; return;
+      }
       var th = Math.max(30, viewH * (viewH / contH));
       var ty = (viewH - th) * (cfgScrollY / maxY);
       scrollThumb.visible = true;
       scrollThumb.style.height = Math.round(th) + 'px';
       // The thumb tracks the SCROLL REGION, which now starts below the pinned chrome.
-      scrollThumb.style.marginTop = Math.round(cfgScrollTop() + ty) + 'px';
+      var sTop = cfgScrollTop();
+      scrollThumb.style.marginTop = Math.round(sTop + ty) + 'px';
+      scrollTrack.visible = true;
+      scrollTrack.style.height = Math.round(viewH) + 'px';
+      scrollTrack.style.marginTop = Math.round(sTop) + 'px';
     }
 
 )CFJS"
@@ -535,7 +548,6 @@ R"CFJS(
     // (ConfigHudEnvironmentStateJs.h), so a press outside closes it.
     var cfgPresetName = '', cfgPresetFocus = false, cfgPresetMenu = null, cfgPresetField = null, cfgPresetLabel = null;
     var cfgPresetChip = chromeChip(T('PRESETS'), function () { if (cfgPresetMenu) cfgDropdownClose(); else cfgPresetOpen(); });
-    attachTip(cfgPresetChip, T('Config presets: save everything you have set on every CONFIG tab under a name, and load it back in one click.'));
     function cfgPresetCommand(op, name) { cmd('mirv_filmmaker settings preset ' + op + ' "' + name + '"'); }
     function cfgPresetPaint() {
       if (!cfgPresetLabel || !cfgValid(cfgPresetLabel)) return;
@@ -616,8 +628,6 @@ R"CFJS(
       var names = (st && st.configPresets) || [];
       names.forEach(function (name) { cfgPresetRow(m, name); });
       if (!names.length) { var none = lbl(m, T('No saved presets yet.'), S.muted, 12); none.style.marginTop = '4px'; }
-      var foot = lbl(m, T('Saves every CONFIG tab: camera, effects, environment and ragdolls. Saving under a name that exists replaces it.'), S.hint, 11);
-      foot.style.marginTop = '8px'; foot.style.whiteSpace = 'normal';
       cfgPresetMenu = { field: cfgPresetChip, list: m, __menu: true, __lastLmb: true,
         __setOpen: function (open) {
           if (open) return;
@@ -653,7 +663,10 @@ R"CFJS(
     // everything that drives a value CS2 ALREADY HAS; ENVIRONMENT is the added renderer drawn on
     // top of it. They sit next to each other because the split between them is the thing the
     // operator has to hold in their head -- see the note at the top of ConfigHudEffectsTabJs.h.
-    var TABS = [['camera', T('CAMERA')], ['effects', T('EFFECTS')], ['environment', T('ENVIRONMENT')], ['nodes', T('NODES')], ['ragdolls', T('RAGDOLLS')], ['bots', T('BOTS')]];
+    // LOOK is the `environment` page (UI audit C1, 2026-12): everything that changes how the scene
+    // looks, CS2's own lighting and sky included; EFFECTS keeps what is added on top of it. The key
+    // stays `environment` so saved tabs and commands keep working.
+    var TABS = [['camera', T('CAMERA')], ['environment', T('LOOK')], ['effects', T('EFFECTS')], ['nodes', T('NODES')], ['ragdolls', T('RAGDOLLS')], ['bots', T('BOTS')]];
     var activeTab = 'camera';
     var configUiHydrated = false;
     var configWasEnabled = false;   // drives the one-shot panel entrance
@@ -708,7 +721,7 @@ R"CFJS(
     bodyRow.style.height = 'fill-parent-flow(1.0)'; bodyRow.style.marginTop = '14px';
     var cfgRailHost = mk('Panel', bodyRow); cfgRailHost.hittest = false; cfgRailHost.hittestchildren = true;
     cfgRailHost.style.flowChildren = 'down';
-    cfgRailHost.style.width = UI.rail.w + 'px'; cfgRailHost.style.height = '100%';
+    cfgRailHost.style.width = mvmRailW(INSPECTOR_W) + 'px'; cfgRailHost.style.height = '100%';
     cfgRailHost.style.paddingRight = UI.rail.padR + 'px';
     cfgRailHost.style.borderRight = '1px solid #ffffff12';
     cfgRailHost.style.overflow = 'clip';
@@ -887,11 +900,20 @@ R"CFJS(
     // would end above the buttons and the live game would show through behind them.
     // Scrollbar thumb. Parented to root (it must not scroll with the content it reports on) and
     // z-ordered under the fade so it disappears into the cut-off rather than crossing it.
+    // A faint track under it shows how long the page is, and the thumb is bright enough to be seen
+    // at a glance: at #ffffff33 and 4px it went unnoticed, so settings below the fold of a long
+    // card (World effects, Weather, Sky) went unseen (UI audit C15, 2026-12).
+    var scrollTrack = mk('Panel', colHost); scrollTrack.hittest = false; scrollTrack.visible = false;
+    scrollTrack.style.horizontalAlign = 'right'; scrollTrack.style.verticalAlign = 'top';
+    scrollTrack.style.marginRight = '3px'; scrollTrack.style.width = '5px';
+    scrollTrack.style.borderRadius = '2px';
+    scrollTrack.style.backgroundColor = '#ffffff12';
+    scrollTrack.style.zIndex = '104';
     var scrollThumb = mk('Panel', colHost); scrollThumb.hittest = false; scrollThumb.visible = false;
     scrollThumb.style.horizontalAlign = 'right'; scrollThumb.style.verticalAlign = 'top';
-    scrollThumb.style.marginRight = '3px'; scrollThumb.style.width = '4px';
+    scrollThumb.style.marginRight = '3px'; scrollThumb.style.width = '5px';
     scrollThumb.style.borderRadius = '2px';
-    scrollThumb.style.backgroundColor = '#ffffff33';
+    scrollThumb.style.backgroundColor = '#ffffff73';
     scrollThumb.style.zIndex = '105';
 
     var footerBg = mk('Panel', colHost); footerBg.hittest = false; footerBg.visible = false;
@@ -931,6 +953,7 @@ R"CFJS(
     // help; they just have to run again, which the next render does anyway.
     function cfgApplyInspectorW(w) {
       INSPECTOR_W = w;
+      cfgRailHost.style.width = mvmRailW(w) + 'px';
       cfgRelayout();   // mode rows and option grids re-fit to the new pane width
       inspector.style.width = w + 'px';
       footerBg.style.width = w + 'px';
@@ -1170,6 +1193,8 @@ R"CFJS(
         var hv = st.hudView || 'full', hudName = T('Show All');
         for (var hb = 0; hb < HUD_CYCLE.length; hb++) if (HUD_CYCLE[hb][0] === hv) hudName = HUD_CYCLE[hb][1];
         hudCycle.__lbl.text = T('GAME UI: {0}', hudName.toUpperCase());
+        // The MODULAR layout always keeps the game HUD (CameraTimelineJs), so the switch has no job there.
+        if (hudCycle.visible !== !modularNow) hudCycle.visible = !modularNow;
       } catch (eChrome) {
         $.Msg('[confighud] chrome render failed: ' + eChrome + '\n');
       }
@@ -1181,7 +1206,7 @@ R"CFJS(
       // over it with last frame's state.
       // (The drag edge and the stored column width are resolved higher up, immediately before
       // layoutDemoWorkspace -- which is the thing that consumes the width. See the note there.)
-      try { cfgColorPump(st); cfgDropdownPump(st); cfgCursorPump(st); cfgTextPump(st); }
+      try { cfgColorPump(st); cfgDropdownPump(st); cfgCursorPump(st); cfgTextPump(st); ngPump(st); }
       catch (ep) { $.Msg('[confighud] slider pump failed: ' + ep + '\n'); }
 
       // THE HOOK SWEEP IS GATED ON THE STATE ACTUALLY CHANGING.
@@ -1239,6 +1264,8 @@ R"CFJS(
       tipHide();
       // Over an open dropdown's list the wheel scrolls that list (ten rows show at a time).
       if (cfgDropWheel(n)) return;
+      // Over the node graph window the wheel pans the graph (ConfigHudNodesTabJs.h).
+      if (ngWheel(n)) return;
       cfgDropdownClose();   // the popover is anchored to a field the wheel is about to move
       // Over the alternative environment's MAP VIEW the wheel zooms the map.
       if (typeof aeWheel === 'function' && aeWheel(n)) return;
@@ -1270,6 +1297,11 @@ R"CFJS(
       return cfgRailScrollY;
     };
     api.chars = function (csv) { configWindowChars(csv); };
+    // Drive the node graph's pointer from the console (ConfigHudNodesTabJs.h ngPump).
+    api.nodesPointer = function (x, y, l, r) {
+      ngSim = (x === undefined) ? null : { mx: +x, my: +y, lmb: !!+l, rmb: !!+r };
+      return ngSim ? 'sim' : 'os';
+    };
     // A quick right-click in the ENVIRONMENT view (MovieMode via `config viewmenu`): the props
     // gizmo picks under the pointer and opens that object's outliner menu.
     api.viewMenu = function () { propsMenuRequest = true; return 'ok'; };
@@ -1430,6 +1462,29 @@ R"CFJS(
     };
     api.releaseDeny = function () {
       setLiveMouseCapture(false);
+    };
+    // Close ONLY the topmost open overlay/popup inside Config (Escape one-layer-at-a-time).
+    api.dismissTop = function () {
+      try { if (settingsPopup && settingsPopup.isOpen()) { settingsPopup.close('escape'); return 'settings'; } } catch (e) {}
+      try { if ($.ConfigHudDap && $.ConfigHudDap.isOpen()) { $.ConfigHudDap.close(); return 'dap'; } } catch (e) {}
+      try { if ($.ConfigHudAap && $.ConfigHudAap.isOpen && $.ConfigHudAap.isOpen()) { $.ConfigHudAap.close(); return 'aap'; } } catch (e) {}
+      try { cfgConfirmClose(); cfgDropdownClose(); } catch (e) {}
+      return '';
+    };
+    // A workspace switch HIDES the built panel instead of deleting it (ConfigHud::Park). Rebuilding
+    // compiles and creates the whole panel in one frame (~250 ms measured), which was the hitch and
+    // the black frame between CONFIG and the Camera Editor. The next render() shows it again.
+    api.park = function () {
+      try { cfgConfirmClose(); cfgDropdownClose(); } catch (e) {}
+      try { if (settingsPopup.isOpen()) settingsPopup.close('park'); } catch (e) {}
+      try { if ($.ConfigHudAap) $.ConfigHudAap.close(); } catch (e) {}
+      setLiveMouseCapture(false);
+      if ($.ConfigHudDap && $.ConfigHudDap.isOpen()) $.ConfigHudDap.close();
+      root.SetAttributeString('state', '');
+      root.SetAttributeString('previewrect', '');
+      lastParsedRaw = '';
+      root.visible = false; overlayFollowRoot(); inspector.visible = false; hideDemoWorkspace();
+      return 'parked';
     };
     $.ConfigHud = api;
     $.Msg('[confighud] panel built.\n');

@@ -41,7 +41,7 @@ void TestMinMarkerMessagesAreDistinct() {
 	// r3: the play-refusal and scrub-refusal strings are DIFFERENT (scrub's omits "camera").
 	Check(0 != std::strcmp(kNeedMarkersToPlayMessage, kNeedMarkersToScrubMessage),
 		"distinct messages", "play and scrub refusal text must not be the same shared string");
-	Check(0 == std::strcmp(kNeedMarkersToPlayMessage, "Need at least 2 camera markers to play path."),
+	Check(0 == std::strcmp(kNeedMarkersToPlayMessage, "Need at least 2 camera keys to play the path."),
 		"play message text", "must match CameraPath.cpp:471 verbatim");
 	Check(0 == std::strcmp(kNeedMarkersToScrubMessage, "Need at least 2 markers to scrub the path."),
 		"scrub message text", "must match CameraPath.cpp:694 verbatim");

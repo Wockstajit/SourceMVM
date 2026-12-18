@@ -287,10 +287,12 @@
       groups: [
         { head: 'Range', rows: [
           X.cap('What to render'),
-          X.opt('range', 'all', 'Whole Replay', 'The whole replay, start to finish.', { onPick: optPick('range') }),
-          X.opt('range', 'shot', 'Camera Path', 'First marker to the last.', { onPick: optPick('range') }),
-          X.opt('range', 'segment', 'Selected Segment', 'Selected marker to the next one.', { onPick: optPick('range') }),
-          X.opt('range', 'loop', 'Playback Loop', 'The loop set on the replay bar.', { onPick: optPick('range') }),
+          // CS2's Render words (UI audit R16): Full, Camera Path, Segment, Custom In/Out, and
+          // "camera key" for what used to be called a marker.
+          X.opt('range', 'all', 'Full Replay', 'The whole replay, start to finish.', { onPick: optPick('range') }),
+          X.opt('range', 'shot', 'Camera Path', 'First camera key to the last.', { onPick: optPick('range') }),
+          X.opt('range', 'segment', 'Segment', 'Selected camera key to the next one.', { onPick: optPick('range') }),
+          X.opt('range', 'loop', 'Loop', 'The loop set on the replay bar.', { onPick: optPick('range') }),
           X.opt('range', 'custom', 'Custom In/Out', 'Your own in / out, set from the playhead.', { onPick: optPick('range') }),
           X.big('In  -   →   Out  -', 'bigRange'),
           // Set In / Set Out / Clear are the column's pinned footer (above), as in CS2.
@@ -303,7 +305,7 @@
           X.cap('Camera source'),
           X.opt('camSrc', 'current', 'Current Viewer', 'Whatever is on screen right now. Nothing is switched.', { onPick: optPick('camsrc') }),
           X.opt('camSrc', 'free', 'Free Camera', 'Switches to the free fly camera.', { onPick: optPick('camsrc') }),
-          X.opt('camSrc', 'path', 'Camera Path', 'Plays the authored path. Needs 2+ markers.', { onPick: optPick('camsrc') }),
+          X.opt('camSrc', 'path', 'Camera Path', 'Plays the authored path. Needs 2+ camera keys.', { onPick: optPick('camsrc') }),
           X.opt('camSrc', 'follow', 'Follow Camera', 'Tracks the follow target.', { onPick: optPick('camsrc') })
         ] },
         { head: 'HUD', rows: [

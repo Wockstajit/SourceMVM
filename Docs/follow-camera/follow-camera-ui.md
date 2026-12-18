@@ -47,12 +47,34 @@ native muzzle point. If a drawn weapon has no such point (for example a knife), 
 rides the grip. Switching back restores the requested gun point. A saved point that is absent from the
 current model stays visible in the Mount dropdown.
 
+**Pick** beside the Mount row (attached player cameras) opens the Bone Picker. The demo pauses, CS2's
+own HUD leaves the preview, and the preview turns into an orbit around the player with their skeleton
+drawn over it: a round dot for each common joint, lines for the whole skeleton, and a cyan diamond for
+each point of the gun in their hands (the gun body, the muzzle, the shell eject and whatever else the
+model has). You pick in the view itself: click a dot or a diamond to select it, click the name tag over
+another player to switch to them, drag to circle the player and scroll to move in or out. There is no
+list of bones; the player is the list.
+
+One small bar along the top of the preview says who and what is picked, and holds **Overview** /
+**Camera view**, **All bones** (dots for every bone, fingers and twist bones included), **Play**,
+**Cancel** and **Use this bone**. Camera view shows the shot the follow camera will hold from that point,
+and dragging there swings it around the point. Use keeps it and leaves the camera live; Cancel puts
+everything back. A body bone picked this way shows in the Mount dropdown as `Bone: <joint>`, a gun point
+as `Gun: <point>`.
+
+**Lock vertical aim** (Attached) keeps the camera level: it turns with the player's heading but never
+tilts with the mount, which takes the nod and sway out of a head or hand camera.
+
+**Keep clear of the body** (Attached, player targets, on by default) stops a close camera from ending up
+inside the model: a camera nearer the mount than the body part's size slides forward or back along its
+view until it is clear. The saved offset stays as you set it.
+
 ## Layout
 
 | Area | Controls |
 |---|---|
 | Persistent header | Live/Stop, Place/Replace and Clear (Lock-on), Reposition, mode selector, status |
-| Target | Type, candidate selection, Go To, player/source for weapons, mount for Attached, recorded events |
+| Target | Type, candidate selection, Go To, player/source for weapons, mount for Attached (with Pick, Lock vertical aim and Keep clear of the body), recorded events |
 | Framing & Tracking | One card with two sub-tabs and one Reset for both. FRAMING: seven value rows under Offset, Rotation and Lens, with the active mode's axes explained. TRACKING: the Aim rows, the On death policy and the lost-target policy |
 
 Reposition places the Lock-on camera, or captures the freecam pose relative to the current Attached
