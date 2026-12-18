@@ -1,11 +1,13 @@
-"""Create a Blender scene from a SourceMVM render take and a map asset."""
+"""Create a Blender scene from a map, optionally with a SourceMVM render take."""
 
 import argparse
+from array import array
 import csv
 from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import struct
@@ -13,9 +15,14 @@ import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 import bpy
 from mathutils import Matrix, Quaternion, Vector
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from blender_take_idle import loop_idle_animations, remember_import_fps  # noqa: E402
+from blender_take_cache import cached_metadata, source_stamp  # noqa: E402
 
 
 SOURCE_UNIT = 0.0254
@@ -25,6 +32,13 @@ FRAME_COLUMNS = ("camera_x", "camera_y", "camera_z", "pitch", "yaw", "roll", "fo
 MODEL_RESOURCE = re.compile(r"[a-z0-9_][\w./-]+\.vmdl(?:_c)?", re.ASCII)
 MAP_MESH_CHUNK = re.compile(r"n\d+_lr\d+_c\d+_s_(.+)")
 MAP_GEOMETRY_AGGREGATE = re.compile(r"(n\d+_lr\d+)_agg_merge_")
+
+
+def export_progress(message):
+    marker = os.getenv("SOURCEMVM_EXPORT_CANCEL")
+    if marker and Path(marker).is_file():
+        raise InterruptedError("Blender export canceled.")
+    print(f"SourceMVM: {message}", flush=True)
 
 
 @dataclass
@@ -98,6 +112,17 @@ def source_position(coordinates):
     if len(coordinates) != 3 or not all(math.isfinite(value) for value in coordinates):
         raise ValueError("A Source position must contain three finite coordinates.")
     return (SOURCE_TO_BLENDER @ Vector(coordinates)) * SOURCE_UNIT
+
+
+def selected_area(coordinates, radius):
+    """Mirror the in-game wireframe: Source coordinates, metre half-width, half-height r/2."""
+    if not math.isfinite(radius) or not 4.0 <= radius <= 150.0:
+        raise ValueError("Selected area radius must be between 4 and 150 metres.")
+    if len(coordinates) != 3 or any(not math.isfinite(x) or abs(x) > 1_000_000 for x in coordinates):
+        raise ValueError("Selected area requires three finite Source coordinates within map limits.")
+    center = source_position(coordinates)
+    extent = Vector((radius, radius, radius * 0.5))
+    return Bounds(center - extent, center + extent)
 
 
 def camera_frame(tick, values, aspect):
@@ -191,6 +216,14 @@ def read_take(directory, in_tick, out_tick):
 class SceneRows:
     path: Path
     offsets: tuple
+    # (handle, asset) of each player whose skinned glove model was recorded in the selected frames.
+    gloved: frozenset = frozenset()
+    # Assets of the players without one, which keep the plain copy of a model both kinds share.
+    bare: frozenset = frozenset()
+    # Older sidecars also report a stowed view model as a generic attachment.
+    held: frozenset = frozenset()
+    # Map entities can use inline brushes that have no standalone model.
+    breakable_assets: frozenset = frozenset()
 
     def __len__(self):
         return len(self.offsets)
@@ -206,6 +239,17 @@ class SceneRows:
                 yield json.loads(line)
 
 
+def glove_wearers(entities):
+    """Handles of the players a frame's recorded glove models are worn by."""
+    return {entity["wearer"] for entity in entities if entity["role"] in {"gloves", "povGloves"} and "wearer" in entity}
+
+
+def has_view_gloves(entities, assets):
+    """Only the local first-person rig uses glove models as generic attachments."""
+    return any(e["role"] == "viewAttachment" and
+               Path(assets[e["asset"]]["model"]).stem.lower().startswith("glove_") for e in entities)
+
+
 def read_scene(directory, manifest, frames):
     """Validate all native scene rows and return the assets and selected frame records."""
     if "sceneData" not in manifest:
@@ -213,7 +257,10 @@ def read_scene(directory, manifest, frames):
     if manifest["sceneData"] != "scene.jsonl":
         raise ValueError("Unrecognized scene sidecar in the take manifest.")
     wanted = {frame.index: frame.tick for frame in frames}
-    assets, selected, used = {}, [], set()
+    assets, selected, used, wearers, players = {}, [], set(), set(), set()
+    held = set()
+    breakables, required = set(), set()
+    view_gloved, view_bare = set(), set()
     path = (directory / "scene.jsonl").resolve()
     with path.open('rb') as stream:
         if json.loads(stream.readline().decode('utf-8-sig')) != {"format": "SourceMVM scene", "version": 1}:
@@ -231,6 +278,8 @@ def read_scene(directory, manifest, frames):
                     raise ValueError(f"Duplicate scene asset ID {asset_id}.")
                 assets[asset_id] = asset
             for entity in row["entities"]:
+                if entity["role"] == "viewWeapon":
+                    held.add((entity["handle"], entity["asset"]))
                 asset = assets.get(entity["asset"])
                 if asset is None:
                     raise ValueError(f"Scene frame {index} refers to an unknown asset.")
@@ -240,11 +289,23 @@ def read_scene(directory, manifest, frames):
                 if row["tick"] != wanted[index]:
                     raise ValueError(f"The scene and camera disagree at frame {index}.")
                 selected.append(offset)
-                used.update(entity["asset"] for entity in row["entities"])
+                for entity in row["entities"]:
+                    used.add(entity["asset"])
+                    (breakables if entity["role"] == "breakable" else required).add(entity["asset"])
+                wearers.update(glove_wearers(row["entities"]))
+                if has_view_gloves(row["entities"], assets):
+                    view_gloved.update((e["handle"], e["asset"]) for e in row["entities"] if e["role"] == "viewArms")
+                else:
+                    view_bare.update(e["asset"] for e in row["entities"] if e["role"] == "viewArms")
+                players.update((entity["handle"], entity["asset"]) for entity in row["entities"]
+                               if entity["role"] in {"player", "povPlayer"})
             offset += len(line)
     if count != manifest["framesWritten"] or len(selected) != len(frames):
         raise ValueError("The scene sidecar does not match the take's frame count.")
-    return {index: assets[index] for index in sorted(used)}, SceneRows(path, tuple(selected))
+    gloved = frozenset(player for player in players if player[0] in wearers) | view_gloved
+    bare = frozenset(asset for handle, asset in players if handle not in wearers) | view_bare
+    return {index: assets[index] for index in sorted(used)}, SceneRows(path, tuple(selected), gloved, bare, frozenset(held),
+                                                        frozenset(breakables - required))
 
 
 def actor_regions(track_file, players, start, end, padding):
@@ -373,7 +434,7 @@ def inspect_model_block(package, resource, converter, block):
     return result.stdout
 
 
-def mesh_variant(data, control, active_mask):
+def mesh_variant(data, control, active_mask, gloved=False):
     masks_value = re.search(r"\bm_refMeshGroupMasks\s*=\s*\[([^\]]*)\]", data)
     masks = [int(value) for value in re.findall(r"\d+", masks_value.group(1))] if masks_value else []
     if len(set(masks)) <= 1:
@@ -383,6 +444,18 @@ def mesh_variant(data, control, active_mask):
         active_mask = int(default.group(1)) if default else 0
     if not active_mask:
         return ()
+    # A player wearing skinned gloves hides the model's own. When the take holds the glove model
+    # (`gloved`) the hands stay hidden for it. Otherwise the default gloves are shown instead of
+    # bare wrists.
+    groups_value = re.search(r"\bm_meshGroups\s*=\s*\[([^\]]*)\]", data)
+    # A group reads "first_or_third_person_@1_#&thirdperson_hide_default_gloves"; the choice follows the "&".
+    groups = [name.rsplit("&", 1)[-1] for name in re.findall(r'"([^"\r\n]*)"', groups_value.group(1))] \
+        if groups_value else []
+    for bit, name in enumerate(() if gloved else groups):
+        if active_mask >> bit & 1 and name.endswith("_hide_default_gloves"):
+            shown = name.removesuffix("_hide_default_gloves") + "_default"
+            if shown in groups:
+                active_mask = active_mask & ~(1 << bit) | 1 << groups.index(shown)
 
     names = {int(index): name for name, index in re.findall(
         r'^\s*(?:m_Name|name)\s*=\s*"([^"\r\n]+)"\s*\n\s*(?:m_nMeshIndex|mesh_index)\s*=\s*(\d+)',
@@ -414,6 +487,57 @@ def read_map_lighting(tool, map_name, gameinfo):
     if result.returncode:
         raise ValueError(f"MapDataTool failed to read authored lights for {map_name}.")
     return json.loads(result.stdout)
+
+
+def read_map_scene(tool, map_name, gameinfo):
+    """The map's cables and sound entities, with their effects, sound events and sound files."""
+    if not re.fullmatch(r"[a-zA-Z0-9_]+", map_name):
+        raise ValueError("Map scene entities require a valid map name.")
+    cs2 = gameinfo.resolve().parent.parent.parent
+    result = subprocess.run([str(tool), "scene-entities", map_name, "--cs2", str(cs2)],
+                            capture_output=True, encoding="utf-8", check=False)
+    if result.returncode:
+        raise ValueError(f"MapDataTool failed to read the scene entities of {map_name}.")
+    document = json.loads(result.stdout)
+    if document.get("format") != 1 or document.get("map") != map_name:
+        raise ValueError(f"MapDataTool returned an unexpected scene document for {map_name}.")
+    return document
+
+
+def add_map_scene_entities(scene, map_name, args, map_path, gameinfo):
+    """Cables and, when asked, the map's sounds, from `MapDataTool scene-entities`."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from blender_take_stationary import basis
+
+    try:
+        tool = args.map_data_tool.resolve()
+        stamp = source_stamp((tool, map_path, gameinfo, gameinfo.with_name("pak01_dir.vpk")))
+        document = cached_metadata(args.cache, "scene", stamp, lambda: read_map_scene(tool, map_path.stem, gameinfo))
+    except (OSError, ValueError) as error:
+        print(f"SourceMVM: map cables and sounds unavailable: {error}", flush=True)
+        return
+    map_root = take_collection(take_collection(scene.collection, "Map"), map_name)
+    if not args.no_map_cables:
+        from blender_take_cables import add_map_cables
+
+        cables = add_map_cables(scene, document, take_collection(map_root, "Cables"), basis,
+                                SOURCE_TO_BLENDER, SOURCE_UNIT, cache=args.cache)
+        if cables:
+            print(f"SourceMVM: hung {cables} map cables.", flush=True)
+    if args.map_sounds and not (args.vrf and args.cache):
+        print("SourceMVM: map sounds need --vrf and --cache to decode the game's audio.", flush=True)
+    elif args.map_sounds:
+        from blender_take_sounds import add_map_sounds
+
+        packages = [map_path, gameinfo.parent / "pak01_dir.vpk"]
+        try:
+            speakers, missing = add_map_sounds(scene, document, take_collection(map_root, "Sounds"), packages,
+                                               args.vrf.resolve(), args.cache.resolve(), source_position, SOURCE_UNIT, pack=args.pack_textures)
+        except (OSError, RuntimeError) as error:
+            print(f"SourceMVM: map sounds unavailable: {error}", flush=True)
+        else:
+            print(f"SourceMVM: placed {speakers} map sound speakers"
+                  + (f"; {missing} sound layers could not be decoded." if missing else "."), flush=True)
 
 
 def convert_baked_lighting(package, converter, tool, cache, gameinfo, skybox=None):
@@ -540,6 +664,15 @@ def organize_map(scene, map_name, converted):
     return geometry
 
 
+def _is_backface_cull_transparent(node):
+    """True when a Transparent BSDF only hides back faces (added by hide_back_faces)."""
+    if node.type != 'BSDF_TRANSPARENT':
+        return False
+    outs = node.outputs[0].links
+    return bool(outs) and all(link.to_node.type == 'MIX_SHADER' and link.to_node.label == "Source back faces"
+                              for link in outs)
+
+
 def can_batch_material(material):
     if material is None or material.node_tree is None:
         return False
@@ -555,10 +688,13 @@ def can_batch_material(material):
             continue
         seen.add(tree)
         for node in tree.nodes:
-            if (node.type in {'OBJECT_INFO', 'BSDF_TRANSPARENT'}
+            if (node.type == 'OBJECT_INFO'
+                    or (node.type == 'BSDF_TRANSPARENT' and not _is_backface_cull_transparent(node))
                     or (node.type == 'ATTRIBUTE' and node.attribute_type != 'GEOMETRY')):
                 return False
-            if node.type == 'TEX_COORD' and any(node.outputs[label].is_linked for label in ('Generated', 'Object')):
+            if node.type == 'TEX_COORD' and (
+                    node.outputs['Generated'].is_linked
+                    or (node.outputs['Object'].is_linked and node.object is None)):
                 return False
             if node.type == 'NEW_GEOMETRY' and any(socket.is_linked and "island" in socket.name.lower()
                                                     for socket in node.outputs):
@@ -568,26 +704,36 @@ def can_batch_material(material):
     return True
 
 
-def batch_world_geometry(geometry):
-    """Join nearby compatible Source world fragments without welding or simplifying faces."""
+def batch_world_geometry(geometry, max_materials=64, cell_size=16.0):
+    """Join nearby compatible Source world fragments without welding or simplifying faces.
+
+    Groups opaque static world geometry into `cell_size`-metre tiles across compatible materials
+    and transforms (capped at `max_materials` per joined mesh) to dramatically cut draw calls
+    while preserving faces, UVs, lightmap coordinates, and editable tile granularity."""
     groups = {}
     material_support = {}
-    cell_size = 16.0
-    for obj in geometry.objects:
-        match = MAP_GEOMETRY_AGGREGATE.match(obj.name)
-        if (not match or obj.type != 'MESH' or len(obj.material_slots) != 1 or obj.material_slots[0].link != 'DATA'
-                or obj.parent or obj.children
+    for obj in list(geometry.objects):
+        if (obj.type != 'MESH' or not obj.data.polygons or not obj.material_slots
+                or any(slot.link != 'DATA' for slot in obj.material_slots)
+                or obj.children
                 or obj.animation_data or obj.modifiers or obj.constraints or obj.rigid_body
                 or obj.hide_render or obj.hide_viewport or obj.hide_get() or obj.keys()):
             continue
         mesh = obj.data
         if (mesh.users != 1 or mesh.shape_keys or mesh.animation_data or mesh.keys() or obj.vertex_groups
-                or max(obj.dimensions) > 1.5 * cell_size or obj.matrix_world.to_3x3().determinant() <= 0):
+                or max(obj.dimensions) > 2.0 * cell_size or obj.matrix_world.to_3x3().determinant() <= 0):
             continue
-        material = obj.material_slots[0].material
-        if material not in material_support:
-            material_support[material] = can_batch_material(material)
-        if not material_support[material]:
+        materials = tuple(slot.material for slot in obj.material_slots)
+        if any(mat is None for mat in materials):
+            continue
+        supported = True
+        for material in materials:
+            if material not in material_support:
+                material_support[material] = can_batch_material(material)
+            if not material_support[material]:
+                supported = False
+                break
+        if not supported:
             continue
         center = obj.matrix_world @ ((Vector(obj.bound_box[0]) + Vector(obj.bound_box[6])) / 2)
         tile = tuple(math.floor(component / cell_size) for component in center)
@@ -596,10 +742,28 @@ def batch_world_geometry(geometry):
         color_selection = (mesh.color_attributes.active_color_name, mesh.color_attributes.default_color_name)
         visibility = (obj.visible_camera, obj.visible_diffuse, obj.visible_glossy, obj.visible_transmission,
                       obj.visible_volume_scatter, obj.visible_shadow, obj.display_type, tuple(obj.color))
-        key = (match[1], tile, material, layout, uv_selection, color_selection, visibility,
-               tuple(tuple(row) for row in obj.matrix_world), frozenset(obj.users_collection))
+        key = (tile, obj.parent, layout, uv_selection, color_selection, visibility, frozenset(obj.users_collection))
         groups.setdefault(key, []).append(obj)
-    batches = [(key, group) for key, group in groups.items() if len(group) > 1]
+
+    # Split any tile bucket into chunks that stay within `max_materials` distinct materials.
+    batches = []
+    for key, members in groups.items():
+        if len(members) < 2:
+            continue
+        current = []
+        current_mats = set()
+        for obj in members:
+            obj_mats = {slot.material for slot in obj.material_slots}
+            if current and len(current_mats | obj_mats) > max_materials:
+                if len(current) > 1:
+                    batches.append((key, current))
+                current = [obj]
+                current_mats = set(obj_mats)
+            else:
+                current.append(obj)
+                current_mats.update(obj_mats)
+        if len(current) > 1:
+            batches.append((key, current))
     if not batches:
         return 0
 
@@ -611,8 +775,8 @@ def batch_world_geometry(geometry):
     removed = 0
     try:
         window.scene = temporary
-        for key, group in batches:
-            node, tile, material = key[:3]
+        for batch_idx, (key, group) in enumerate(batches):
+            tile = key[0]
             active, *rest = group
             names = [obj.name for obj in group]
             erased_meshes = [obj.data.name for obj in rest]
@@ -632,15 +796,87 @@ def batch_world_geometry(geometry):
                 mesh = bpy.data.meshes.get(name)
                 if mesh is not None and not mesh.users:
                     bpy.data.meshes.remove(mesh)
-            active.name = f"{node} {tile[0]},{tile[1]},{tile[2]} - {material.name}"
+            mat_label = (active.material_slots[0].material.name
+                         if len(active.material_slots) == 1 else f"{len(active.material_slots)} mats")
+            active.name = f"Tile {tile[0]},{tile[1]},{tile[2]} #{batch_idx} - {mat_label}"
             active.data.name = active.name
             active["Source fragments"] = "\n".join(names)
             removed += len(rest)
     finally:
         window.scene = original
         bpy.data.scenes.remove(temporary)
-    original["mvm_map_objects_combined"] = removed
+    original["mvm_map_objects_combined"] = original.get("mvm_map_objects_combined", 0) + removed
     return removed
+
+
+def prune_static_armatures(scene):
+    """Remove no-op ARMATURE modifiers on map props whose skeleton has no animation."""
+    map_root = scene.collection.children.get("Map")
+    if map_root is None:
+        return 0
+    pruned = 0
+    candidate_arms = set()
+    for obj in list(map_root.all_objects):
+        if obj.type != 'MESH' or not obj.modifiers:
+            continue
+        for mod in list(obj.modifiers):
+            if mod.type != 'ARMATURE':
+                continue
+            arm = mod.object
+            has_anim = (arm is not None and arm.animation_data is not None
+                        and (arm.animation_data.action is not None or bool(arm.animation_data.drivers)))
+            if not has_anim:
+                if arm is not None:
+                    candidate_arms.add(arm)
+                obj.modifiers.remove(mod)
+                pruned += 1
+    for arm in candidate_arms:
+        if arm.users_scene and not arm.children:
+            still_used = any(m.type == 'ARMATURE' and m.object == arm
+                             for o in bpy.data.objects for m in o.modifiers)
+            if not still_used:
+                bpy.data.objects.remove(arm, do_unlink=True)
+    if pruned:
+        scene["mvm_pruned_static_armatures"] = pruned
+    return pruned
+
+
+def sync_armature_visibility(scene):
+    """Disable ARMATURE viewport evaluation on frames where the mesh is hidden."""
+    synced = 0
+    for obj in scene.objects:
+        if obj.type != 'MESH' or not obj.animation_data or not obj.animation_data.action:
+            continue
+        arm_mods = [m for m in obj.modifiers if m.type == 'ARMATURE']
+        if not arm_mods:
+            continue
+        act = obj.animation_data.action
+        hv_keys = None
+        for layer in getattr(act, "layers", ()):
+            for strip in getattr(layer, "strips", ()):
+                for bag in getattr(strip, "channelbags", ()):
+                    for fc in bag.fcurves:
+                        if fc.data_path == "hide_viewport":
+                            hv_keys = [(kp.co[0], kp.co[1]) for kp in fc.keyframe_points]
+                            break
+        if not hv_keys:
+            continue
+        for mod in arm_mods:
+            data_path = f'modifiers["{mod.name}"].show_viewport'
+            for frame, hidden_val in hv_keys:
+                mod.show_viewport = not bool(round(hidden_val))
+                obj.keyframe_insert(data_path=data_path, frame=frame)
+            for layer in getattr(act, "layers", ()):
+                for strip in getattr(layer, "strips", ()):
+                    for bag in getattr(strip, "channelbags", ()):
+                        for fc in bag.fcurves:
+                            if fc.data_path == data_path:
+                                for kp in fc.keyframe_points:
+                                    kp.interpolation = 'CONSTANT'
+            synced += 1
+    if synced:
+        scene["mvm_synced_armature_visibility"] = synced
+    return synced
 
 
 def source_texture_key(resource, package, converter, gameinfo):
@@ -970,6 +1206,8 @@ def restore_source_transmission(materials, load_texture=None):
             image = load_texture(resource) if load_texture and isinstance(resource, str) else None
             if image is None:
                 continue
+            # The texture's alpha is empty; Blender would otherwise multiply the color by it.
+            image.alpha_mode = 'CHANNEL_PACKED'
             texture = tree.nodes.new('ShaderNodeTexImage')
             texture.label = "Source transmissive color"
             texture.image = image
@@ -1020,9 +1258,27 @@ def restore_source_transmission(materials, load_texture=None):
     return adjusted
 
 
+def release_foliage_shadows(objects):
+    """Stop trees and plants from shadowing their own leaves.
+
+    Blender's shadow maps darken nearly every leaf inside a crown, where the game leaves the
+    crown evenly sunlit. The shadows these props cast on the map are already in its lightmaps.
+    Returns the number of changed objects.
+    """
+    released = 0
+    for obj in objects:
+        if obj.type != 'MESH' or not obj.visible_shadow:
+            continue
+        if any(slot.material and (slot.material.get("vmat") or {}).get("ShaderName") == "csgo_foliage.vfx"
+               for slot in obj.material_slots):
+            obj.visible_shadow = False
+            released += 1
+    return released
+
+
 def prepare_take_images(cache, pack):
     """Verify retained file textures and reuse equivalent images from the asset cache."""
-    duplicates = 0
+    duplicates = []
     candidates = {}
     content = {}
     missing = []
@@ -1039,7 +1295,8 @@ def prepare_take_images(cache, pack):
         # Leave custom images alone. Converted cache PNGs are deterministic and include
         # the Source texture/export settings in their names.
         if (cache is not None and image.users and path.suffix.lower() == '.png'
-                and not image.is_dirty and not image.use_fake_user and path.is_relative_to(cache)):
+                and not image.is_dirty and not image.use_fake_user and not image.keys()
+                and not getattr(image, "animation_data", None) and path.is_relative_to(cache)):
             # The converter names one texture after every material that uses it, so the
             # name says nothing; equal size, settings and content do.
             signature = (path.stat().st_size, image.colorspace_settings.name,
@@ -1054,15 +1311,16 @@ def prepare_take_images(cache, pack):
                 canonical = content[signature].setdefault(digest, image)
                 if canonical != image:
                     image.user_remap(canonical)
-                    bpy.data.images.remove(image)
-                    duplicates += 1
+                    duplicates.append(image)
                     continue
         if not pack:
             image.filepath = str(path)
     if missing:
         examples = ', '.join(dict.fromkeys(missing[:3]))
         raise ValueError(f"The Blender scene uses {len(missing)} missing file textures: {examples}")
-    return duplicates
+    if duplicates:
+        bpy.data.batch_remove(ids=[image for image in duplicates if not image.users])
+    return len(duplicates)
 
 
 def material_images(materials):
@@ -1082,12 +1340,15 @@ def material_images(materials):
     return images
 
 
-def limit_map_textures(map_objects, replayed_objects, limit, cache, pack):
+def limit_map_textures(map_objects, replayed_objects, limit, cache, pack, needs=None):
     """Point oversized map textures at a copy no larger than limit on either side.
 
     Textures the players, weapons or hands also sample stay at full size, as do
     lighting atlases (float, or marked mvm_atlas). Source files are not modified.
+    `needs` maps an image to the side the take's camera needs, which lowers its own limit.
     """
+    from blender_take_textures import fitted_side
+
     def materials(objects):
         return {slot.material for obj in objects if obj.type == 'MESH' for slot in obj.material_slots if slot.material}
 
@@ -1095,7 +1356,7 @@ def limit_map_textures(map_objects, replayed_objects, limit, cache, pack):
     candidates = sorted((image for image in material_images(materials(map_objects)) - kept
                          if image.source == 'FILE' and image.filepath and not image.packed_file
                          and not image.is_dirty and "mvm_atlas" not in image), key=lambda image: image.name)
-    folder = cache.resolve() / f"textures-{limit}"
+    largest = limit
     limited = 0
     for image in candidates:
         path = Path(bpy.path.abspath(image.filepath, library=image.library))
@@ -1107,8 +1368,12 @@ def limit_map_textures(map_objects, replayed_objects, limit, cache, pack):
         if header[1:4] != b"PNG" or header[24] != 8:
             continue
         width, height = int.from_bytes(header[16:20]), int.from_bytes(header[20:24])
+        limit = min(largest, max(width, height)) if largest else max(width, height)
+        if needs is not None and image in needs:
+            limit = fitted_side(needs[image], limit)
         if max(width, height) <= limit:
             continue
+        folder = cache.resolve() / f"textures-{limit}"
         info = path.stat()
         key = stamp_key([str(path), info.st_size, info.st_mtime_ns])
         smaller = folder / f"{path.stem}-{key}.png"
@@ -1139,16 +1404,20 @@ def source_sky_image(entry, package, converter, cache, gameinfo):
         raise ValueError("No valid Source sky material was recorded.")
     material = matched[1] + "_c"
     shared = gameinfo.with_name("pak01_dir.vpk")
-    for source in (package, shared):
-        result = subprocess.run([str(converter), "-i", str(source), "-f", material, "-b", "DATA"],
-                                capture_output=True, encoding="utf-8", check=False)
-        texture = re.search(r'm_name\s*=\s*"g_tSkyTexture0?"\s+m_pValue\s*=\s*resource:"([\w./-]+\.vtex)"',
-                            result.stdout)
-        if texture:
-            break
+    def material_data():
+        for source in (package, shared):
+            result = subprocess.run([str(converter), "-i", str(source), "-f", material, "-b", "DATA"],
+                                    capture_output=True, encoding="utf-8", check=False)
+            if not result.returncode and 'g_tSkyTexture' in result.stdout:
+                return result.stdout
+        return None
+
+    text = cached_metadata(cache, "sky", [material, source_stamp((package, shared, converter))], material_data)
+    texture = re.search(r'm_name\s*=\s*"g_tSkyTexture0?"\s+m_pValue\s*=\s*resource:"([\w./-]+\.vtex)"',
+                        text or "")
     if not texture or '..' in Path(texture[1]).parts:
         raise ValueError(f"Could not resolve the HDR texture for {material}.")
-    bias = re.search(r'm_name\s*=\s*"g_flBrightnessExposureBias"\s+m_flValue\s*=\s*([-+\d.eE]+)', result.stdout)
+    bias = re.search(r'm_name\s*=\s*"g_flBrightnessExposureBias"\s+m_flValue\s*=\s*([-+\d.eE]+)', text)
     strength = float(authored_property(entry, "brightnessscale", 1.0)) * 2 ** (float(bias[1]) if bias else 0.0)
     key = stamp_key([texture[1], *asset_input_stamp((package, shared, converter))])
     image = cache / f"sky-{key}.exr"
@@ -1174,6 +1443,7 @@ def add_map_sky_world(scene, metadata, package, converter, cache, gameinfo):
         return
     path, strength = source_sky_image(sky, package, converter, cache, gameinfo)
     image = bpy.data.images.load(str(path), check_existing=True)
+    image.use_half_precision = True
     if not image.size[1] or image.size[0] != 2 * image.size[1]:
         raise ValueError("The exported sky texture is not an equirectangular HDR image.")
     world = bpy.data.worlds.new(f"{metadata['map']} sky")
@@ -1229,13 +1499,17 @@ def use_sky_backdrop(world):
 
 def add_map_skybox(scene, map_name, tool, converter, cache, gameinfo, map_package=None):
     """Place the map's authored 3D skybox. With `map_package`, also light it from its baked atlas."""
-    result = subprocess.run([str(tool), "skybox", map_name, "--cs2", str(gameinfo.parent.parent.parent)],
-                            capture_output=True, encoding="utf-8", check=False)
-    if result.returncode:
-        raise ValueError(result.stderr.strip() or f"Could not read the 3D skybox for {map_name}.")
-    if not result.stdout.strip():
+    def read_skybox():
+        result = subprocess.run([str(tool), "skybox", map_name, "--cs2", str(gameinfo.parent.parent.parent)],
+                                capture_output=True, encoding="utf-8", check=False)
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or f"Could not read the 3D skybox for {map_name}.")
+        return json.loads(result.stdout) if result.stdout.strip() else None
+
+    stamp = source_stamp((tool, gameinfo, gameinfo.parent / "maps" / f"{map_name}.vpk", gameinfo.with_name("pak01_dir.vpk")))
+    metadata = cached_metadata(cache, "skybox", stamp, read_skybox)
+    if not metadata:
         return
-    metadata = json.loads(result.stdout)
     resource = metadata["world"]
     package = (gameinfo.parent / (resource + '.vpk')).resolve()
     if not package.is_relative_to(gameinfo.parent.resolve()) or not package.is_file():
@@ -1244,7 +1518,8 @@ def add_map_skybox(scene, map_name, tool, converter, cache, gameinfo, map_packag
     previous = set(bpy.data.objects)
     if 'FINISHED' not in bpy.ops.import_scene.gltf(filepath=str(asset), import_pack_images=False):
         raise ValueError(f"Blender could not import the 3D skybox for {map_name}.")
-    imported = set(bpy.data.objects) - previous
+    # Stable linking order keeps joined skybox tiles and material indices deterministic.
+    imported = [obj for obj in bpy.data.objects if obj not in previous]
     parent = take_collection(take_collection(scene.collection, "Map"), map_name)
     skybox = take_collection(parent, "3D skybox")
     anchor = bpy.data.objects.new("Skybox transform", None)
@@ -1334,6 +1609,56 @@ def add_authored_lights(scene, metadata, baked=False):
     scene["mvm_authored_light_count"] = imported
 
 
+def add_stationary_highlights(scene, metadata):
+    """Give the map's per-pixel lights their glossy highlights.
+
+    The baked irradiance already holds their diffuse light, so these lights only add specular.
+    The game multiplies a white facing surface by color * strength / distance^2, which a Blender
+    point light reaches with 4 pi^3 times that strength in metres.
+    """
+    from blender_take_stationary import StationaryLight, stationary_entries
+    collection = take_collection(take_collection(scene.collection, "Lighting"), "Stationary light highlights")
+    added = 0
+    for entry in stationary_entries(metadata):
+        source = StationaryLight(entry)
+        if source.barn and source.orthographic:
+            continue  # A parallel beam has no Blender light with a matching falloff.
+        # StationaryLight.color is the linear color times the strength at one unit.
+        strength = source.color * (source.falloff if source.barn else 1.0)
+        peak = float(max(strength))
+        if peak <= 0:
+            continue
+        name = authored_property(entry, "targetname", "") or f"{source.kind} highlight {added + 1}"
+        light = bpy.data.lights.new(name, 'SPOT')
+        light.color = tuple(float(value) / peak for value in strength)
+        light.energy = 4 * math.pi ** 3 * peak * SOURCE_UNIT ** 2
+        light.diffuse_factor = 0.0
+        light.volume_factor = 0.0
+        light.use_shadow = authored_property(entry, "castshadows", 1) not in (False, "0")
+        light.use_custom_distance = True
+        if source.barn:
+            eye, reach = source.eye, source.far
+            light.spot_size = min(math.radians(179), 2 * math.atan(math.hypot(*source.half) / source.near))
+            light.spot_blend = max(0.0, min(1.0, 1 - min(source.soft)))
+            light.shadow_soft_size = float(min(source.half)) * SOURCE_UNIT
+        else:
+            eye, reach = source.origin, source.range
+            outer = 90.0 if source.kind == "light_rect" else float(authored_property(entry, "outerconeangle", 180))
+            light.spot_size = math.radians(min(179.0, max(1.0, 2 * outer)))
+            light.spot_blend = 0.15
+            light.shadow_soft_size = 0.05
+        light.cutoff_distance = float(reach) * SOURCE_UNIT
+        obj = bpy.data.objects.new(name, light)
+        collection.objects.link(obj)
+        pose = camera_frame(0, (*(float(value) for value in eye), *entry["angles"], 90), 1)
+        obj.matrix_world = Matrix.Translation(pose.position) @ pose.rotation.to_4x4()
+        obj["source_light"] = entry["identity"]
+        obj["source_kind"] = source.kind
+        added += 1
+    scene["mvm_stationary_highlights"] = added
+    return added
+
+
 def load_map(path):
     if path.suffix.lower() == ".blend":
         bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False, use_scripts=False)
@@ -1346,6 +1671,8 @@ def load_map(path):
         raise ValueError("Use a local map scene with editable collections. Append linked collections first.")
     scene.unit_settings.system = 'METRIC'
     scene.unit_settings.scale_length = 1.0
+    # Prop animations stay keyed at this rate until the take retimes them.
+    remember_import_fps(scene)
     bpy.context.view_layer.update()
     return scene
 
@@ -1355,7 +1682,10 @@ def load_cached_map(asset):
     prepared = asset.with_name(f"{asset.stem}-blender-{version}.blend")
     if prepared.is_file():
         return load_map(prepared)
-    scene = load_map(asset)
+    # Keep this confined to trusted VRF map output; never reorder an imported user scene.
+    from blender_take_map_order import import_order
+    with import_order(asset) as ordered:
+        scene = load_map(ordered)
     # Save the expensive glTF import once. Takes still crop their own working copy.
     with TemporaryDirectory(dir=asset.parent, prefix="blender-map-") as directory:
         staged = Path(directory) / prepared.name
@@ -1378,7 +1708,70 @@ def mesh_bounds(obj, depsgraph):
     return Bounds.enclosing(evaluated.matrix_world @ Vector(vertex) for vertex in box)
 
 
-def crop_map(scene, frames, route_regions, keep_collections, full_map, distance, padding):
+def shot_surfaces(meshes, frames, distance, padding):
+    """Sample opaque surfaces from the shot. A frustum alone also keeps rooms
+    behind every wall. Store hits in a spatial index for conservative object culling."""
+    from mathutils.bvhtree import BVHTree
+    from mathutils.kdtree import KDTree
+    if not frames:
+        return None
+    vertices, faces = [], []
+    for obj in meshes:
+        mesh = obj.data
+        if obj.modifiers or obj.animation_data or obj.hide_render or not mesh.polygons:
+            continue
+        # Look through moving props, clipped foliage, glass and breakable panels.
+        if not (MAP_GEOMETRY_AGGREGATE.match(obj.name) or MAP_MESH_CHUNK.match(obj.name)):
+            continue
+        if any(tag in obj.name.lower() for tag in ("glass", "window", "breakable", "grate", "foliage", "door")):
+            continue
+        if any(slot.material and slot.material.node_tree and any(
+                node.type == "BSDF_PRINCIPLED" and (node.inputs["Alpha"].is_linked or
+                node.inputs["Alpha"].default_value < 1) for node in slot.material.node_tree.nodes)
+                for slot in obj.material_slots):
+            continue
+        start = len(vertices)
+        world = obj.matrix_world
+        vertices.extend(world @ vertex.co for vertex in mesh.vertices)
+        faces.extend(tuple(start + i for i in face.vertices) for face in mesh.polygons)
+    if not faces:
+        return None
+    tree = BVHTree.FromPolygons(vertices, faces)
+    del vertices, faces
+    samples = {}
+    def include(point):
+        samples[tuple(round(v * 2) for v in point)] = point
+    last = None
+    for frame in frames:
+        if (last and frame != frames[-1] and (last.position-frame.position).length < .45
+                and last.rotation.col[2].dot(frame.rotation.col[2]) > .999
+                and last.rotation.col[1].dot(frame.rotation.col[1]) > .999
+                and abs(last.horizontal_slope-frame.horizontal_slope) < .025):
+            continue
+        last = frame
+        include(frame.position)
+        right, up, back = frame.rotation.col
+        dx, dy = right * (frame.horizontal_slope / 23), up * (frame.vertical_slope / 13)
+        for y in range(-13, 14):
+            row = -back + dy*y
+            for x in range(-23, 24):
+                ray = row + dx*x
+                hit = tree.ray_cast(frame.position, ray.normalized(), distance * ray.length)[0]
+                if hit is not None:
+                    include(hit)
+    if len(samples) < 16:
+        return None
+    index = KDTree(len(samples))
+    for i, point in enumerate(samples.values()):
+        index.insert(point, i)
+    index.balance()
+    def nearby(bounds):
+        half = (bounds.high - bounds.low) * .5
+        return index.find(bounds.low + half)[2] <= half.length + max(2., padding) + .5
+    return nearby
+
+
+def crop_map(scene, frames, route_regions, keep_collections, full_map, distance, padding, visible_area=False, area=None):
     objects = list(scene.objects)
     meshes = {obj for obj in objects if obj.type == 'MESH'}
     if not meshes:
@@ -1396,21 +1789,26 @@ def crop_map(scene, frames, route_regions, keep_collections, full_map, distance,
         keep.update(collection.all_objects)
     depsgraph = bpy.context.evaluated_depsgraph_get()
     bounds_by_object = {obj: mesh_bounds(obj, depsgraph) for obj in meshes}
-    if distance is None:
+    if area is not None and not any(bounds is not None and area.intersects(bounds) and obj.data.polygons
+                                    for obj, bounds in bounds_by_object.items()):
+        raise ValueError("The selected area contains no map meshes. Move the box onto the map.")
+    if distance is None and frames:
         extents = [point for bounds in bounds_by_object.values() if bounds is not None
                    for point in (bounds.low, bounds.high)]
         extents.extend(frame.position for frame in frames)
         envelope = Bounds.enclosing(extents)
         distance = max(1.0, (envelope.high - envelope.low).length)
     camera_regions = [CameraRegion.from_frame(frame, distance, padding) for frame in frames]
-    regions = (*camera_regions, *route_regions)
+    nearby = shot_surfaces(meshes, frames, distance, padding) if visible_area else None
     for obj in objects:
         if obj.type == 'MESH' and obj not in keep:
             bounds = bounds_by_object[obj]
-            if bounds is None or any(region.intersects(bounds) for region in regions):
+            if (bounds is None or any(region.intersects(bounds) for region in route_regions) or
+                    ((nearby is None or nearby(bounds)) and any(r.intersects(bounds) for r in camera_regions))):
                 keep.add(obj)
-        elif obj.type not in {'MESH', 'EMPTY', 'CAMERA'} or obj.instance_collection:
-            # Preserve lights, curves, volumes, and collection instances.
+        elif obj.type not in {'MESH', 'EMPTY', 'CAMERA', 'ARMATURE'} or obj.instance_collection:
+            # Preserve lights, curves, volumes, and collection instances. Prop skeletons stay
+            # below only with a kept mesh that they move.
             keep.add(obj)
 
     # Keep hierarchy and modifier/constraint dependencies for every retained object.
@@ -1481,14 +1879,56 @@ def add_camera(scene, frames, manifest, distance, first_person=False):
     scene.frame_set(1)
 
 
-def configure_playback(scene):
+def hide_opaque_sky_cards(scene):
+    """Keep unsupported atmospheric cards editable without covering the HDR sky or blocking the sun."""
+    sky = bpy.data.collections.get("3D skybox")
+    if not sky or not scene.get("mvm_sky_file"):
+        return 0
+
+    def atmosphere(mat):
+        vmat = mat.get("vmat") if mat else None
+        if not vmat or vmat.get("ShaderName") != "csgo_effects.vfx":
+            return False
+        name = Path(vmat.get("Name", "")).stem.lower()
+        return ("cloud" in name or name.startswith(("sun_glow_", "sun_disc_glow_"))
+                or ("dust" in name and "skybox" in name))
+
+    count = 0
+    for obj in list(sky.all_objects):
+        if obj.type == 'MESH' and obj.material_slots and all(atmosphere(slot.material) for slot in obj.material_slots):
+            obj.visible_shadow = False
+            obj.hide_render = True
+            obj.hide_set(True)
+            count += 1
+    return count
+
+
+def configure_playback(scene, map_only=False):
+    from blender_take_preview import activate_colors, tune_viewport
+    activate_colors()
+    tune_viewport(scene)
     scene.sync_mode = 'FRAME_DROP'
+    if map_only:
+        # A distant 3D backdrop can be many times the size of the playable map.
+        sky = bpy.data.collections.get("3D skybox")
+        backdrop = set(sky.all_objects) if sky else set()
+        meshes = [obj for obj in scene.objects if obj.type == 'MESH']
+        bounds = Bounds.enclosing(obj.matrix_world @ Vector(corner)
+                                  for obj in ([obj for obj in meshes if obj not in backdrop] or meshes)
+                                  for corner in obj.bound_box)
     for area in bpy.context.window.screen.areas:
         if area.type == 'VIEW_3D':
             viewport = area.spaces.active
-            viewport.region_3d.view_perspective = 'CAMERA'
+            if map_only:
+                viewport.region_3d.view_perspective = 'PERSP'
+                viewport.region_3d.view_location = (bounds.low + bounds.high) / 2
+                viewport.region_3d.view_distance = max(1, (bounds.high - bounds.low).length)
+                viewport.clip_end = max(1000, viewport.region_3d.view_distance * 3,
+                                        scene.get("mvm_skybox_radius", 0) * 2)
+            else:
+                viewport.region_3d.view_perspective = 'CAMERA'
             viewport.shading.type = 'SOLID'
-            viewport.shading.color_type = 'MATERIAL'
+            viewport.shading.color_type = 'TEXTURE'
             viewport.overlay.show_overlays = False
 
 
@@ -1566,8 +2006,9 @@ def load_cached_model(file):
     return objects
 
 
-def model_variants(package, converter, resource, mask, cache, inspected):
-    signature = [*asset_input_stamp((package, converter)), (resource, mask)]
+def model_variants(package, converter, resource, mask, cache, inspected, gloved=False):
+    # "gloves" marks the rule that shows default gloves in place of unrecorded skinned ones.
+    signature = [*asset_input_stamp((package, converter)), (resource, mask), "worn gloves" if gloved else "gloves"]
     index = cache / "model-variants" / (stamp_key(signature) + ".json")
     try:
         cached = json.loads(index.read_text(encoding="utf-8"))
@@ -1582,7 +2023,7 @@ def model_variants(package, converter, resource, mask, cache, inspected):
         if not re.search(r'\bm_modelSkeleton\s*=', data):
             raise ValueError(f"{resource} is not present in {package.name}.")
         inspected[key] = (data, inspect_model_block(package, resource, converter, 'CTRL'))
-    meshes = mesh_variant(*inspected[key], mask)
+    meshes = mesh_variant(*inspected[key], mask, gloved)
     index.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=index.parent, suffix=".tmp", delete=False, mode='w', encoding="utf-8") as stream:
         staged_index = Path(stream.name)
@@ -1594,25 +2035,35 @@ def model_variants(package, converter, resource, mask, cache, inspected):
     return meshes
 
 
-def load_models(assets, map_package, converter, cache, gameinfo):
+def template_key(asset, gloved=False):
+    """Players whose glove model was recorded use a copy of their model that keeps its own gloves hidden."""
+    key = model_resource(asset["model"]), int(asset["meshMask"])
+    return (*key, True) if gloved else key
+
+
+def load_models(assets, map_package, converter, cache, gameinfo, gloved=frozenset(), bare=frozenset()):
     templates = {}
     packages = [gameinfo.with_name("pak01_dir.vpk")]
     if map_package.suffix.lower() == '.vpk':
         packages.append(map_package)
-    variants = {(model_resource(asset["model"]), int(asset["meshMask"])) for asset in assets.values()}
+    worn = {asset for _, asset in gloved}
+    variants = {template_key(asset) for index, asset in assets.items() if index not in worn or index in bare}
+    variants |= {template_key(assets[index], True) for index in worn}
     inspected = {}
-    for resource, mask in sorted(variants):
+    for key in sorted(variants, key=lambda key: (key[0], key[1], len(key))):
+        export_progress(f"Loading model {len(templates) + 1} of {len(variants)}")
+        resource, mask = key[:2]
         for package in packages:
             if not package.is_file():
                 continue
             try:
-                meshes = model_variants(package, converter, resource, mask, cache, inspected)
+                meshes = model_variants(package, converter, resource, mask, cache, inspected, len(key) == 3)
                 file = convert_resource(package, resource, converter, cache, gameinfo, meshes)
             except ValueError:
                 continue
-            templates[resource, mask] = load_cached_model(file)
+            templates[key] = load_cached_model(file)
             break
-        if not templates.get((resource, mask)):
+        if not templates.get(key):
             raise ValueError(f"Unable to resolve the recorded model {resource} with mesh mask {mask} in the installed game.")
     bpy.context.view_layer.update()
     return templates
@@ -1658,6 +2109,8 @@ def create_model_instance(collection, template, entity, asset):
     root["source_mesh_mask"] = asset["meshMask"]
     root["source_entity_handle"] = str(entity["handle"])
     root["source_role"] = entity["role"]
+    if entity.get("finish"):
+        root["source_finish"] = json.dumps(entity["finish"])
     collection.objects.link(root)
     copies = {obj: obj.copy() for obj in template}
     armatures = []
@@ -1673,7 +2126,98 @@ def create_model_instance(collection, template, entity, asset):
     return root, armatures, list(copies.values())
 
 
-def key_transform(obj, transform, frame, previous):
+def _decimate_channel(frames, values, tol):
+    """Drop redundant interior keys on one scalar channel while preserving holds and linear motion."""
+    import numpy as np
+
+    n = len(frames)
+    if n <= 1:
+        return frames, values
+    if float(np.max(values) - np.min(values)) <= tol:
+        return None, float(values[0])
+    # Pass 1: drop interior points of constant runs (keep both endpoints of every hold).
+    keep = np.ones(n, dtype=bool)
+    if n >= 3:
+        same_prev = np.abs(values[1:-1] - values[:-2]) <= tol
+        same_next = np.abs(values[2:] - values[1:-1]) <= tol
+        keep[1:-1] = ~(same_prev & same_next)
+    f1 = frames[keep]
+    v1 = values[keep]
+    # Pass 2: greedy linear-interpolation thinning within tolerance (exact at corners & stops).
+    m = len(f1)
+    if m <= 2:
+        return f1, v1
+    out_idx = [0]
+    anchor = 0
+    for i in range(1, m - 1):
+        # Always keep transitions into or out of a stationary hold (prevents drift across holds).
+        if abs(float(v1[i]) - float(v1[i - 1])) <= tol or abs(float(v1[i + 1]) - float(v1[i])) <= tol:
+            out_idx.append(i)
+            anchor = i
+            continue
+        f_a, f_b = float(f1[anchor]), float(f1[i + 1])
+        v_a, v_b = float(v1[anchor]), float(v1[i + 1])
+        dt = f_b - f_a
+        if dt > 0:
+            # Check all skipped samples between anchor and i+1 against the segment anchor..i+1.
+            ts = (f1[anchor + 1:i + 1] - f_a) / dt
+            pred = v_a + ts * (v_b - v_a)
+            if float(np.max(np.abs(v1[anchor + 1:i + 1] - pred))) <= tol:
+                continue
+        out_idx.append(i)
+        anchor = i
+    out_idx.append(m - 1)
+    idx = np.asarray(out_idx, dtype=np.intp)
+    return f1[idx], v1[idx]
+
+
+def flush_transforms(samples):
+    """Fill existing Blender channels in bulk, dropping constant channels and redundant keys."""
+    import numpy as np
+
+    bags = {}
+    curves = {}
+    channel_specs = (('location', 3, 1e-4), ('rotation_quaternion', 4, 1e-4), ('scale', 3, 1e-4))
+    for obj, values in samples.items():
+        owner = obj.id_data
+        if owner not in curves:
+            animation = owner.animation_data
+            strip = animation.action.layers[0].strips[0]
+            bag = strip.channelbag(animation.action_slot)
+            bags[owner] = bag
+            curves[owner] = {(curve.data_path, curve.array_index): curve for curve in bag.fcurves}
+        bag = bags[owner]
+        track = np.frombuffer(values, dtype=np.float32).reshape(-1, 11)
+        frames = track[:, 0]
+        column = 1
+        for channel, count, tol in channel_specs:
+            path = obj.path_from_id(channel)
+            prop = getattr(obj, channel)
+            for index in range(count):
+                curve = curves[owner][path, index]
+                vals = track[:, column]
+                column += 1
+                kf_frames, kf_vals = _decimate_channel(frames, vals, tol)
+                if kf_frames is None:
+                    # Channel is constant across the entire take: store constant value and drop F-curve.
+                    prop[index] = kf_vals
+                    bag.fcurves.remove(curve)
+                    continue
+                count_k = len(kf_frames)
+                if count_k == 1:
+                    curve.keyframe_points[0].co = (float(kf_frames[0]), float(kf_vals[0]))
+                    curve.update()
+                else:
+                    pts = np.empty((count_k, 2), dtype=np.float32)
+                    pts[:, 0] = kf_frames
+                    pts[:, 1] = kf_vals
+                    curve.keyframe_points.add(count_k - 1)
+                    curve.keyframe_points.foreach_set('co', pts.ravel())
+                    curve.update()
+    samples.clear()
+
+
+def key_transform(obj, transform, frame, previous, samples=None):
     position, orientation, scale = transform.decompose()
     prior = previous.get(obj)
     if prior is not None and orientation.dot(prior[2]) < 0:
@@ -1684,6 +2228,14 @@ def key_transform(obj, transform, frame, previous):
         return
 
     def insert(at, components):
+        if samples is not None:
+            # Let Blender create and group the action channels on the first key.
+            first = obj not in samples
+            if first:
+                samples[obj] = array('f')
+            samples[obj].extend((at, *components[0], *components[1], *components[2]))
+            if not first:
+                return
         obj.location, obj.rotation_quaternion, obj.scale = components
         for channel in ('location', 'rotation_quaternion', 'scale'):
             obj.keyframe_insert(data_path=channel, frame=at)
@@ -1695,7 +2247,7 @@ def key_transform(obj, transform, frame, previous):
     previous[obj] = (frame, *values, frame)
 
 
-def key_pose(armature, inverse_armature, source_bones, frame, previous):
+def key_pose(armature, inverse_armature, source_bones, frame, previous, samples=None):
     # Iterate in hierarchy order so each child can use its parent's evaluated matrix directly.
     def key_bone(bone, parent_matrix):
         rest = bone.bone.matrix_local
@@ -1707,7 +2259,7 @@ def key_pose(armature, inverse_armature, source_bones, frame, previous):
             target = inverse_armature @ scene_transform(source, bone=True)
             basis = bone.bone.convert_local_to_pose(target, rest, invert=True, **parent)
             bone.rotation_mode = 'QUATERNION'
-            key_transform(bone, basis, frame, previous)
+            key_transform(bone, basis, frame, previous, samples)
         else:
             target = bone.bone.convert_local_to_pose(bone.matrix_basis, rest, **parent)
         for child in bone.children:
@@ -1716,6 +2268,49 @@ def key_pose(armature, inverse_armature, source_bones, frame, previous):
     for bone in armature.pose.bones:
         if not bone.parent:
             key_bone(bone, None)
+
+
+def add_viewmodel_preview(scene, viewmodel, frames, view_frames):
+    """The compositor runs only on render. Instance the live first-person rig in the
+    camera viewport with its own projection, keeping it out of render and shadow passes."""
+    import numpy as np
+    content = viewmodel.collection.children.get("Viewmodel")
+    if not content or not scene.camera:
+        return
+    collection = take_collection(scene.collection, "First-person preview")
+    collection.hide_render = True
+    lens = bpy.data.objects.new("Viewport projection", None)
+    preview = bpy.data.objects.new("First-person preview", None)
+    for obj in (lens, preview):
+        collection.objects.link(obj)
+        obj.rotation_mode = "QUATERNION"
+        obj.empty_display_size = .01
+        obj.hide_render = True
+    lens.parent = scene.camera
+    preview.parent = lens
+    preview.instance_type = 'COLLECTION'
+    preview.instance_collection = content
+    scene.camera.data.clip_start = min(.001, scene.camera.data.clip_start)
+    previous, samples = {}, {}
+    for number, (world, view) in enumerate(zip(frames, view_frames), 1):
+        # A lens shift is a shear. Split it into two ordinary Blender transforms
+        # so both FOVs and the off-centre projection survive saving and scrubbing.
+        x = world.horizontal_slope
+        project = np.array([[x / view.horizontal_slope, 0, 2*x*(view.shift_x - world.shift_x)],
+                            [0, world.vertical_slope / view.vertical_slope, 2*x*(view.shift_y - world.shift_y)],
+                            [0, 0, 1.]])
+        u, scale, vt = np.linalg.svd(project)
+        if np.linalg.det(u) < 0:
+            u[:, 2] *= -1
+            vt[2, :] *= -1
+        first = Matrix((u * (.25 * scale)).tolist()).to_4x4()
+        inverse = view.rotation.transposed().to_4x4() @ Matrix.Translation(-view.position)
+        key_transform(lens, first, number, previous, samples)
+        key_transform(preview, Matrix(vt.tolist()).to_4x4() @ inverse, number, previous, samples)
+    flush_transforms(samples)
+    for obj in (lens, preview):
+        set_key_interpolation(obj)
+    return preview
 
 
 def composite_viewmodel(scene, viewmodel):
@@ -1754,6 +2349,125 @@ def visibility_transitions(visible, last_frame):
     return transitions
 
 
+BREAK_EVENTS = {"break_prop", "break_breakable", "cs_break_prop", "cs_break_breakable", "prop_break", "glass_break"}
+
+
+def breakable_name(asset):
+    return Path(asset["model"].replace(chr(92), "/")).stem.lower()
+
+
+def animate_breakables(scene, rows, assets):
+    """Bind a recorded prop to its original map meshes. Match by name AND origin,
+    so breaking one window cannot remove other copies of the same model."""
+    tracks, by_index, broken = {}, {}, set()
+    for frame, row in enumerate(rows, 1):
+        present = []
+        for entity in row["entities"]:
+            if entity["role"] != "breakable":
+                continue
+            key = (entity["handle"], entity["asset"])
+            if "entityIndex" in entity:
+                by_index[entity["entityIndex"]] = key
+            present.append((key, entity))
+            tracks.setdefault(key, (scene_transform(entity["world"]), []))
+        for event in row.get("events", ()):
+            if event["kind"] in BREAK_EVENTS:
+                index = event.get("entindex", event.get("entityid"))
+                if index in by_index:
+                    broken.add(by_index[index])
+        for key, entity in present:
+            if key not in broken:
+                tracks[key][1].append((frame, scene_transform(entity["world"])))
+    if not tracks:
+        return 0
+    scene.view_layers[0].update()
+    candidates = {}
+    for obj in scene.objects:
+        if obj.type != "MESH" or obj.animation_data or obj.get("source_role"):
+            continue
+        name = obj.name.split(".", 1)[0].lower()
+        candidates.setdefault(name, []).append(obj)
+    claimed = set()
+    for (handle, asset), (start, records) in tracks.items():
+        name = breakable_name(assets[asset])
+        if not name or name.startswith("*"):
+            continue
+        for obj in candidates.get(name, []):
+            if obj in claimed or (obj.matrix_world.translation - start.translation).length > .08:
+                continue
+            claimed.add(obj)
+            obj["source_role"] = "breakable"
+            obj["source_entity_handle"] = str(handle)
+            offset = start.inverted_safe() @ obj.matrix_world
+            local = obj.matrix_basis @ obj.matrix_world.inverted_safe()
+            previous = {}
+            if any(matrix != start for _, matrix in records):
+                obj.rotation_mode = "QUATERNION"
+                for frame, matrix in records:
+                    key_transform(obj, local @ matrix @ offset, frame, previous)
+            frames = [frame for frame, _ in records]
+            transitions = visibility_transitions(frames, len(rows)) if frames else [(1, False)]
+            for frame, shown in transitions:
+                obj.hide_render = obj.hide_viewport = not shown
+                obj.keyframe_insert(data_path="hide_render", frame=frame)
+                obj.keyframe_insert(data_path="hide_viewport", frame=frame)
+            set_key_interpolation(obj)
+    print(f"SourceMVM: matched {len(claimed)} breakable map meshes from {len(tracks)} recorded tracks.", flush=True)
+    return len(claimed)
+
+
+def apply_breakable_journal(scene, path, frames):
+    """Follow demo state for map brushes and props that the renderer never enumerates."""
+    from bisect import bisect_right
+    tracks = json.loads(path.read_text(encoding="utf-8-sig")).get("breakables", {})
+    collection = scene.collection.children.get("Map")
+    if not tracks or not collection:
+        return 0
+    scene.view_layers[0].update()
+    candidates = [o for o in collection.all_objects if o.type == 'MESH' and not o.get("source_role")
+                  and not o.hide_render and not o.animation_data and not o.constraints]
+    bound = set()
+    for key, track in tracks.items():
+        changes = track.get("changes", [])
+        if not changes:
+            continue
+        times = [change["tick"] for change in changes]
+        positions = [source_position(change["position"]) for change in changes]
+        origin = positions[0]
+        if origin.length < .001 or times != sorted(times):
+            continue
+        # VRF puts the entity origin on the mesh or on its transform parent.
+        # Do not transfer a break to a nearby wall with a different origin.
+        matches = [o for o in candidates if o not in bound and
+                   ((o.matrix_world.translation - origin).length < .025 or
+                    (o.parent and o.parent.type == 'EMPTY' and (o.parent.matrix_world.translation - origin).length < .025))]
+        if not matches:
+            continue
+        samples = [bisect_right(times, f.tick) - 1 for f in frames]
+        visible = [i for i, pos in enumerate(samples, 1) if pos >= 0 and not changes[pos]["hidden"]]
+        for obj in matches:
+            bound.add(obj)
+            obj["mvm_breakable_id"] = key
+            obj["mvm_breakable_class"] = track["class"]
+            if len(visible) != len(frames):
+                transitions = visibility_transitions(visible, len(frames)) if visible else [(1, False)]
+                for frame, shown in transitions:
+                    obj.hide_viewport = obj.hide_render = not shown
+                    obj.keyframe_insert(data_path="hide_viewport", frame=frame)
+                    obj.keyframe_insert(data_path="hide_render", frame=frame)
+            if any(p != origin for p in positions):
+                local = (obj.matrix_basis @ obj.matrix_world.inverted_safe()).to_3x3()
+                start = obj.location.copy()
+                for i, sample in enumerate(samples, 1):
+                    if sample >= 0 and (i == 1 or sample != samples[i-2]):
+                        obj.location = start + local @ (positions[sample] - origin)
+                        obj.keyframe_insert(data_path="location", frame=i)
+            if obj.animation_data:
+                set_key_interpolation(obj)
+    scene.frame_set(scene.frame_current)
+    return len(bound)
+
+
 def import_animation(scene, frames, manifest, rows, assets, templates, distance):
     if not assets:
         return
@@ -1763,7 +2477,11 @@ def import_animation(scene, frames, manifest, rows, assets, templates, distance)
         view_layer.render.film_transparent = True
         view_layer.render.engine = scene.render.engine
         view_layer.world = scene.world
-        lights = [obj for obj in scene.objects if obj.type == 'LIGHT']
+        # Only link active scene lights to the first-person pass; skip hidden baked map fixtures
+        # and the replay-only shadow probe so the viewmodel is not double-lit by 60+ map lamps.
+        lights = [obj for obj in scene.objects if obj.type == 'LIGHT' and not obj.hide_render
+                  and obj.name != "Replay shadows on baked surfaces"
+                  and any(not col.hide_render for col in obj.users_collection)]
         if lights:
             lighting = take_collection(view_layer.collection, "Viewmodel lighting")
             for light in lights:
@@ -1774,18 +2492,36 @@ def import_animation(scene, frames, manifest, rows, assets, templates, distance)
         view_layer.camera.data.clip_start = 0.001
         composite_viewmodel(scene, view_layer)
 
+    animate_breakables(scene, rows, assets)
     instances = {}
+    samples = {}
+    gloved = getattr(rows, "gloved", frozenset())
+    held = getattr(rows, "held", frozenset())
     for frame_number, row in enumerate(rows, 1):
+        if (frame_number - 1) % 16 == 0:
+            export_progress(f"Animating frame {frame_number} of {len(rows)}")
+        view_gloves = has_view_gloves(row["entities"], assets)
         for entity in row["entities"]:
             role = entity["role"]
-            key = (entity["handle"], entity["asset"], role)
+            if role == "breakable":
+                continue
+            if role == "viewAttachment" and (entity["handle"], entity["asset"]) in held:
+                continue
+            # A POV change can add or remove a glove attachment without changing the arm handle.
+            worn = view_gloves if role == "viewArms" else (entity["handle"], entity["asset"]) in gloved
+            key = (entity["handle"], entity["asset"], role, worn)
             asset = assets[entity["asset"]]
             if key not in instances:
                 if role.startswith("view"):
                     parent = take_collection(view_layer.collection, "Viewmodel")
                     category = {"viewWeapon": "Held weapons", "viewArms": "Arms", "viewAttachment": "Gloves and attachments"}
                     collection = take_collection(parent, category.get(role, "Other attachments"))
-                elif role == "player":
+                elif role in {"povPlayer", "povGloves", "povWeapon"}:
+                    collection = take_collection(take_collection(scene.collection, "Players"), "POV body and equipment")
+                    collection.hide_render = collection.hide_viewport = True
+                elif role == "ragdoll":
+                    collection = take_collection(take_collection(scene.collection, "Players"), "Ragdolls")
+                elif role in {"player", "gloves"}:
                     collection = take_collection(scene.collection, "Players")
                 elif role in {"weapon", "droppedWeapon"}:
                     parent = take_collection(scene.collection, "Weapons")
@@ -1793,18 +2529,19 @@ def import_animation(scene, frames, manifest, rows, assets, templates, distance)
                 else:
                     parent = take_collection(scene.collection, "Entities")
                     collection = take_collection(parent, {"projectile": "Grenade projectiles", "plantedBomb": "Bomb"}.get(role, "Other entities"))
-                template = templates[model_resource(asset["model"]), int(asset["meshMask"])]
+                template = templates[template_key(asset, worn)]
                 instance = create_model_instance(collection, template, entity, asset)
                 instances[key] = (*instance, [], {})
             root, armatures, _, visible, previous = instances[key]
             visible.append(frame_number)
             transform = scene_transform(entity["world"])
-            key_transform(root, transform, frame_number, previous)
+            key_transform(root, transform, frame_number, previous, samples)
             if entity["bones"]:
                 source_bones = dict(zip(asset["bones"], entity["bones"]))
                 for armature, relative in armatures:
-                    key_pose(armature, (transform @ relative).inverted_safe(), source_bones, frame_number, previous)
+                    key_pose(armature, (transform @ relative).inverted_safe(), source_bones, frame_number, previous, samples)
 
+    flush_transforms(samples)
     for root, armatures, objects, visible, _ in instances.values():
         transitions = visibility_transitions(visible, len(rows))
         for obj in objects:
@@ -1819,6 +2556,7 @@ def import_animation(scene, frames, manifest, rows, assets, templates, distance)
         for obj in reversed(template):
             bpy.data.objects.remove(obj, do_unlink=True)
     if view_layer is not None:
+        add_viewmodel_preview(scene, view_layer, frames, view_frames)
         bpy.context.window.scene = view_layer
         view_layer.frame_set(1)
         bpy.context.window.scene = scene
@@ -1850,7 +2588,7 @@ def add_event_cues(scene, rows, viewmodel=None):
     for frame, row in enumerate(rows, 1):
         for event in row.get("events", ()):
             kind = event["kind"]
-            if kind in {"weapon_fire", "weapon_reload", "hegrenade_detonate", "smokegrenade_detonate", "player_death"}:
+            if kind in BREAK_EVENTS or kind in {"weapon_fire", "weapon_reload", "hegrenade_detonate", "smokegrenade_detonate", "player_death"}:
                 scene.timeline_markers.new(event.get("weapon") or kind.replace('_', ' '), frame=frame)
             target = scene
             label = kind
@@ -1965,6 +2703,56 @@ def add_native_viewmodel_overlay(scene, beauty, matte, clean, first_frame, smoke
     scene.view_settings.view_transform = 'Standard'
 
 
+def close_smoke_mask(tree, confidence):
+    """Fill isolated holes where a smoke pixel happens to match the clean plate."""
+    mask = confidence.outputs[0]
+    for index, radius in enumerate((2, -2)):
+        node = tree.nodes.new("CompositorNodeDilateErode")
+        node.inputs["Size"].default_value = radius
+        node.label = "Close smoke pinholes" if radius > 0 else "Restore smoke contour"
+        node.location = (-230 + index * 175, 880)
+        tree.links.new(mask, node.inputs["Mask"])
+        mask = node.outputs[0]
+    return mask
+
+
+def smoke_opacity_floor(tree, weight, clean, difference, projection):
+    # With nonnegative foreground light, beauty >= clean * transmittance.
+    # Bound the opacity at missed plume edges before adding the signed delta.
+    def scalar(operation, left, right, x):
+        node = tree.nodes.new("ShaderNodeMath")
+        node.operation = operation
+        node.location = (x, 1120)
+        tree.links.new(left, node.inputs[0])
+        if isinstance(right, float):
+            node.inputs[1].default_value = right
+        else:
+            tree.links.new(right, node.inputs[1])
+        return node
+
+    def luminance(rgb, sign, y):
+        node = tree.nodes.new("ShaderNodeVectorMath")
+        node.operation = 'DOT_PRODUCT'
+        node.location = (-650, y)
+        node.inputs[1].default_value = tuple(sign * value for value in (0.2126, 0.7152, 0.0722))
+        tree.links.new(rgb, node.inputs[0])
+        return node.outputs['Value']
+
+    background = scalar('MAXIMUM', luminance(clean, 1, 1120), 0.05, -450)
+    lost = luminance(difference, -1, 1360)
+    ratio = scalar('DIVIDE', lost, background.outputs[0], -90)
+    ratio.use_clamp = True
+    nearby = tree.nodes.new("CompositorNodeDilateErode")
+    nearby.inputs["Size"].default_value = 12
+    nearby.label = "Nearby projected plume"
+    nearby.location = (-100, 1380)
+    tree.links.new(projection, nearby.inputs["Mask"])
+    edge = scalar('MULTIPLY', nearby.outputs[0], ratio.outputs[0], 90)
+    floor = scalar('MAXIMUM', weight, edge.outputs[0], 280)
+    floor.label = "Minimum attenuation from the original plates"
+    return floor.outputs[0]
+
+
 def add_native_effects(tree, alpha, beauty, clean, first_frame, last_frame, smoke_opacity=None):
     plate = compositor_movie(tree, clean, "Same frame without effects", first_frame, last_frame, (-900, 160))
     difference = tree.nodes.new('ShaderNodeVectorMath')
@@ -2005,13 +2793,15 @@ def add_native_effects(tree, alpha, beauty, clean, first_frame, last_frame, smok
         weight.operation = 'MULTIPLY'
         weight.location = (-120, 640)
         tree.links.new(opacity.outputs['Image'], weight.inputs[0])
-        tree.links.new(confidence.outputs[0], weight.inputs[1])
+        tree.links.new(close_smoke_mask(tree, confidence), weight.inputs[1])
         # When smoke is opaque, the captured clean background must cancel out.
         # Mix only the background term so additive effects still use the signed delta.
         blend = tree.nodes.new('ShaderNodeMixRGB')
         blend.label = "Attenuate the background behind captured smoke"
         blend.location = (70, 540)
-        tree.links.new(weight.outputs[0], blend.inputs[0])
+        attenuation = smoke_opacity_floor(tree, weight.outputs[0], plate, difference.outputs['Vector'],
+                                          opacity.outputs['Image'])
+        tree.links.new(attenuation, blend.inputs[0])
         tree.links.new(world, blend.inputs[1])
         tree.links.new(plate, blend.inputs[2])
         base = blend.outputs[0]
@@ -2061,9 +2851,58 @@ def add_capture_reference(take, manifest, frames):
     reference.frame_set(1)
 
 
+def pack_scene_assets(output):
+    """Keep unpackable capture media relative to the exported project."""
+    if 'FINISHED' not in bpy.ops.file.pack_all():
+        raise ValueError("Blender could not pack the scene assets.")
+    unpacked = [image.name for image in bpy.data.images
+                if image.users and image.source == 'FILE' and image.filepath and not image.packed_file]
+    unpacked.extend(sound.name for sound in bpy.data.sounds
+                    if sound.users and sound.filepath and not sound.packed_file)
+    if unpacked:
+        raise ValueError(f"Blender could not pack {len(unpacked)} assets including {', '.join(unpacked[:3])}.")
+
+    def link(media):
+        path = Path(bpy.path.abspath(media.filepath))
+        if path.is_relative_to(output.parent):
+            media.filepath = bpy.path.relpath(str(path), start=str(output.parent))
+
+    for clip in bpy.data.movieclips:
+        link(clip)
+    for image in bpy.data.images:
+        if image.source in {'SEQUENCE', 'MOVIE'}:
+            link(image)
+    for scene in bpy.data.scenes:
+        if scene.sequence_editor:
+            for strip in scene.sequence_editor.strips:
+                if strip.type == 'MOVIE':
+                    link(strip)
+
+
+def save_new_project(output, packed):
+    """Publish a complete new file only. Never replace another job's project."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Same directory: // paths in external textures and captured plates keep
+    # the same meaning after the atomic publish, even on another drive.
+    staged = output.with_name(f".mvm-{uuid4().hex}.blend")
+    try:
+        if 'FINISHED' not in bpy.ops.wm.save_as_mainfile(filepath=str(staged), copy=True,
+                                                         compress=True, relative_remap=not packed):
+            raise ValueError(f"Blender could not save {output}.")
+        if not staged.is_file() or not staged.stat().st_size:
+            raise ValueError("Blender wrote an empty project.")
+        export_progress("Publishing the completed project")
+        if os.name == "nt":
+            staged.rename(output)  # Windows refuses to replace an existing target.
+        else:
+            os.link(staged, output)  # POSIX rename would clobber another writer.
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--take", type=Path, required=True, help="Folder with manifest.json and frames.csv")
+    parser.add_argument("--take", type=Path, help="Folder with manifest.json and frames.csv. Omit for a standalone map.")
     parser.add_argument("--map", type=Path, help="Map asset override for the map recorded in the take")
     parser.add_argument("--vrf", type=Path, help="Path to Source2Viewer-CLI.exe for .vpk input")
     parser.add_argument("--cache", type=Path, help="Map conversion cache folder for .vpk input")
@@ -2075,9 +2914,15 @@ def main(argv):
     parser.add_argument("--irradiance-atlas", type=Path, help="Original map irradiance decoded as EXR")
     parser.add_argument("--baked-lighting", action="store_true", help="Extract the installed map's baked irradiance")
     parser.add_argument("--no-reflection-probes", action="store_true", help="Skip shot-wide baked reflections")
+    parser.add_argument("--no-map-cables", action="store_true", help="Skip the map's hanging cables and power lines")
+    parser.add_argument("--map-sounds", action="store_true",
+                        help="Add the map's ambient sounds and soundscapes as speakers (needs --map-data-tool)")
     parser.add_argument("--output", type=Path, required=True, help="New .blend file")
     parser.add_argument("--max-texture", type=int, default=2048,
                         help="Largest side of a map texture in pixels (default 2048; 0 keeps full size)")
+    parser.add_argument("--texture-detail", type=float, default=2.0,
+                        help="Texels a map texture keeps per pixel of a 1920-wide frame at the camera's closest "
+                             "view of it (default 2; 0 keeps every map texture at --max-texture)")
     parser.add_argument("--in-tick", type=int, help="First demo tick to import")
     parser.add_argument("--out-tick", type=int, help="Exclusive end demo tick")
     parser.add_argument("--padding", type=float, default=8.0, help="Margin around the camera views, in metres (default 8)")
@@ -2085,14 +2930,48 @@ def main(argv):
     parser.add_argument("--tracks", type=Path, help="Player routes from SourceMVM trackscan")
     parser.add_argument("--player", action="append", default=[], help="Also keep the route of this trackscan SteamID")
     parser.add_argument("--keep-collection", action="append", default=[], help="Keep this named map collection in full")
+    parser.add_argument("--visible-area", action="store_true", help="Limit map geometry to surfaces near the filmed area")
     parser.add_argument("--full-map", action="store_true", help="Keep all map geometry")
+    parser.add_argument("--area-center", type=float, nargs=3, metavar=("X", "Y", "Z"),
+                        help="Center of a selected map area in Source world units (requires --area-radius)")
+    parser.add_argument("--area-radius", type=float,
+                        help="Half-extent of the selected map area in metres (preserves surrounding lighting/skybox)")
+    parser.add_argument("--engine", choices=("cycles", "eevee"),
+                        help="Target render engine setup for the saved .blend project")
     parser.add_argument("--keep-map-fragments", action="store_true", help="Keep original static world object boundaries")
     parser.add_argument("--pack-textures", action="store_true", help="Embed retained textures for a portable .blend")
     parser.add_argument("--native-overlay", action="store_true", help="Composite the captured CS2 gun matte and beauty")
+    parser.add_argument("--cancel-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--map-resolution", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"),
+                        help="Standalone map project resolution; takes use the recorded dimensions")
+    parser.add_argument("--map-fps", type=int, help="Standalone map project FPS")
     args = parser.parse_args(argv)
+    if args.cancel_file:
+        os.environ["SOURCEMVM_EXPORT_CANCEL"] = str(args.cancel_file.resolve())
+    if args.map_resolution and (args.take or not (320 <= args.map_resolution[0] <= 16384 and
+                                                 240 <= args.map_resolution[1] <= 16384)):
+        parser.error("--map-resolution needs a standalone map and supported dimensions")
+    if args.map_fps is not None and (args.take or not 1 <= args.map_fps <= 1000):
+        parser.error("--map-fps needs a standalone map and 1 to 1000 FPS")
+    if not (0 <= args.max_texture <= 8192 and math.isfinite(args.texture_detail) and args.texture_detail >= 0):
+        parser.error("Texture dimensions and detail must be finite and nonnegative.")
+    if args.full_map and (args.visible_area or args.view_distance is not None):
+        parser.error("Full map cannot be combined with a camera crop.")
     if not (math.isfinite(args.padding) and args.padding >= 0) or (args.view_distance is not None and
             not (math.isfinite(args.view_distance) and args.view_distance > 0)):
         parser.error("padding must be finite and nonnegative, and view-distance must be finite and positive")
+    if (args.area_center is None) != (args.area_radius is None):
+        parser.error("--area-center and --area-radius must be supplied together")
+    area = None
+    if args.area_center is not None:
+        if args.full_map or args.visible_area or args.tracks or args.view_distance is not None:
+            parser.error("Select either an explicit area or a full/camera/actor crop, not both.")
+        try:
+            area = selected_area(args.area_center, args.area_radius)
+        except ValueError as error:
+            parser.error(str(error))
+        # The export box is editable from any angle, not just the recorded view.
+        args.texture_detail = 0
     if bool(args.tracks) != bool(args.player):
         parser.error("--tracks and --player must be supplied together")
     if bool(args.lightmap_layout) != bool(args.irradiance_atlas):
@@ -2101,8 +2980,17 @@ def main(argv):
         parser.error("--baked-lighting requires --map-data-tool and cannot be combined with a manual atlas")
 
     output = args.output.resolve()
-    manifest, frames, start, end = read_take(args.take, args.in_tick, args.out_tick)
-    assets, scene_rows = read_scene(args.take, manifest, frames)
+    if args.take:
+        manifest, frames, start, end = read_take(args.take, args.in_tick, args.out_tick)
+        assets, scene_rows = read_scene(args.take, manifest, frames)
+    else:
+        if not args.map:
+            parser.error("Supply --map for a standalone map or --take for a recorded demo.")
+        if args.native_overlay or args.tracks or args.in_tick is not None or args.out_tick is not None:
+            parser.error("Replay overlays, player routes and tick ranges require --take.")
+        args.full_map = args.area_center is None
+        args.texture_detail = 0
+        manifest, frames, assets = {}, [], {}
     map_path = args.map.resolve() if args.map else infer_map(manifest, args.gameinfo)
     if not map_path.is_file() or map_path.suffix.lower() not in {".vpk", ".glb", ".gltf", ".blend"}:
         parser.error("--map must be an existing .vpk, .glb, .gltf, or .blend file")
@@ -2112,10 +3000,21 @@ def main(argv):
         parser.error("--output must name a new .blend file")
 
     routes = actor_regions(args.tracks, args.player, start, end, args.padding) if args.tracks else []
+    # Keep the animation and its camera intact. Only the static map and clutter use the
+    # explicit box rather than a union with the shot frustum.
+    crop_frames = frames if area is None else []
+    if area is not None:
+        routes.append(area)
+    export_progress(f"Loading {map_path.name}")
     map_asset = (convert_map(map_path, args.vrf.resolve(), args.cache.resolve(), args.gameinfo)
                  if map_path.suffix.lower() == ".vpk" else map_path)
     scene = load_cached_map(map_asset) if map_path.suffix.lower() == '.vpk' else load_map(map_asset)
-    stats = crop_map(scene, frames, routes, args.keep_collection, args.full_map, args.view_distance, args.padding)
+    export_progress("Preparing map geometry and lighting")
+    stats = crop_map(scene, crop_frames, routes, args.keep_collection, args.full_map, args.view_distance,
+                     args.padding, args.visible_area, area=area)
+    if area is not None:
+        scene["mvm_area_center_source"] = args.area_center
+        scene["mvm_area_radius_metres"] = args.area_radius
     mapped_name = Path(manifest.get("map", map_path.stem).replace('\\', '/')).stem
     converted_map = map_path.suffix.lower() == '.vpk'
     map_geometry = organize_map(scene, mapped_name, converted=converted_map)
@@ -2134,7 +3033,9 @@ def main(argv):
         else:
             if not gameinfo or not gameinfo.is_file():
                 raise ValueError("Pass --gameinfo to read the map's authored lights.")
-            lighting = read_map_lighting(args.map_data_tool.resolve(), map_path.stem, gameinfo)
+            tool = args.map_data_tool.resolve()
+            stamp = source_stamp((tool, map_path, gameinfo, gameinfo.with_name("pak01_dir.vpk")))
+            lighting = cached_metadata(args.cache, "lights", stamp, lambda: read_map_lighting(tool, map_path.stem, gameinfo))
         expected = Path(manifest.get("map", map_path.stem).replace('\\', '/')).stem
         if lighting["map"] != expected:
             raise ValueError(f"The authored lighting file is for {lighting['map']}, while the take uses {expected}.")
@@ -2169,6 +3070,10 @@ def main(argv):
                       flush=True)
     if lighting:
         add_authored_lights(scene, lighting, baked=bool(baked_triangles))
+        if baked_triangles and args.baked_lighting:
+            highlights = add_stationary_highlights(scene, lighting)
+            if highlights:
+                print(f"SourceMVM: added the glossy highlights of {highlights} stationary lights.", flush=True)
         if map_path.suffix.lower() == '.vpk':
             if baked_triangles:
                 sun = next((obj for obj in scene.objects if obj.type == 'LIGHT' and obj.data.type == 'SUN'
@@ -2186,7 +3091,7 @@ def main(argv):
                 add_map_sky_world(scene, lighting, map_path, args.vrf.resolve(), args.cache.resolve(), gameinfo)
             except ValueError as error:
                 print(f"SourceMVM: HDR sky unavailable: {error}", flush=True)
-            if baked_triangles and not args.no_reflection_probes:
+            if frames and baked_triangles and not args.no_reflection_probes:
                 from blender_take_probes import add_map_reflections
                 try:
                     probes = add_map_reflections(scene, lighting, frames, map_path, args.vrf.resolve(), args.cache.resolve())
@@ -2201,14 +3106,27 @@ def main(argv):
                 except ValueError as error:
                     print(f"SourceMVM: 3D skybox unavailable: {error}", flush=True)
     camera_distance = args.view_distance or 1000.0
-    add_camera(scene, frames, manifest, camera_distance)
+    if args.take:
+        add_camera(scene, frames, manifest, camera_distance)
+    # Before the take's own models arrive: every animated armature here is a map prop.
+    looping = loop_idle_animations(scene)
+    if looping:
+        print(f"SourceMVM: {looping} map props loop their idle animation.", flush=True)
+    from blender_take_water import measure_water
+    # Also before the take's models: only the map may count as the bed below the water.
+    measured = measure_water(scene, SOURCE_UNIT)
+    if measured:
+        print(f"SourceMVM: measured the depth and bed light below {measured} water meshes.", flush=True)
     viewmodel = None
     if assets:
         if not gameinfo or not gameinfo.is_file():
             raise ValueError("Pass --gameinfo to extract the take's animated models from the installed game.")
-        templates = load_models(assets, map_path, args.vrf.resolve(), args.cache.resolve(), gameinfo.resolve())
+        animated = {key: asset for key, asset in assets.items() if key not in scene_rows.breakable_assets}
+        templates = load_models(animated, map_path, args.vrf.resolve(), args.cache.resolve(), gameinfo.resolve(),
+                                scene_rows.gloved, scene_rows.bare)
         viewmodel = import_animation(scene, frames, manifest, scene_rows, assets, templates, camera_distance)
-    if baked_triangles:
+    export_progress("Preparing surface lighting and materials")
+    if assets and baked_triangles:
         from blender_take_lightmaps import light_models_from_ground
         replayed = [obj for name in ("Players", "Weapons", "Entities")
                     if (collection := scene.collection.children.get(name)) for obj in collection.all_objects]
@@ -2222,11 +3140,13 @@ def main(argv):
     if map_path.suffix.lower() == '.vpk' and gameinfo:
         try:
             placed, total = add_map_clutter(scene, mapped_name, map_path, args.vrf.resolve(), args.cache.resolve(),
-                                            gameinfo, frames, routes, args.full_map, args.padding)
+                                            gameinfo, crop_frames, routes, args.full_map, args.padding)
             if total:
                 print(f"SourceMVM: placed {placed} of {total} compiled grass and debris instances.", flush=True)
         except (OSError, ValueError, KeyError) as error:
             print(f"SourceMVM: map clutter unavailable: {error}", flush=True)
+    if args.map_data_tool and gameinfo and (not args.no_map_cables or args.map_sounds):
+        add_map_scene_entities(scene, mapped_name, args, map_path, gameinfo)
     load_glass_texture = None
     if map_path.suffix.lower() == '.vpk' and gameinfo:
         def load_glass_texture(resource):
@@ -2257,6 +3177,13 @@ def main(argv):
         layered = restore_blend_materials(sorted(shown, key=lambda material: material.name), load_layer_texture, material_reflectivity, SOURCE_TO_BLENDER)
         if layered:
             print(f"SourceMVM: rebuilt every paint layer of {layered} Source blend materials.", flush=True)
+        from blender_take_layers import Graph, Params
+        from blender_take_wetness import restore_environment_wetness
+
+        wetted = restore_environment_wetness(sorted(shown, key=lambda material: material.name), load_layer_texture,
+                                             Graph, Params)
+        if wetted:
+            print(f"SourceMVM: restored painted wetness and puddles on {wetted} environment materials.", flush=True)
     glass_count = restore_source_glass(bpy.data.materials, load_glass_texture)
     if glass_count:
         print(f"SourceMVM: restored missing opacity on {glass_count} glass materials.", flush=True)
@@ -2268,19 +3195,104 @@ def main(argv):
     thickened = restore_foliage_coverage(bpy.data.materials)
     if thickened:
         print(f"SourceMVM: restored distant leaf coverage on {thickened} foliage materials.", flush=True)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from blender_take_layers import Params as SourceParams
+    from blender_take_wind import restore_foliage_wind
+
+    swaying = restore_foliage_wind(bpy.data.materials, SourceParams, SOURCE_UNIT,
+                                   scene.render.fps / scene.render.fps_base)
+    if swaying:
+        print(f"SourceMVM: foliage on {swaying} materials moves in the map's wind.", flush=True)
     transmissive = restore_source_transmission(bpy.data.materials,
                                                load_transmissive_texture if load_glass_texture else None)
     if transmissive:
         print(f"SourceMVM: restored back-face transmission on {transmissive} foliage and card materials.", flush=True)
+    if load_glass_texture:
+        from blender_take_characters import restore_cloth_shading
+
+        def load_cloth_mask(resource):
+            return load_source_texture(resource, map_path, args.vrf.resolve(), args.cache.resolve(), gameinfo, "cloth")
+
+        clothed = restore_cloth_shading(bpy.data.materials, load_cloth_mask)
+        if clothed:
+            print(f"SourceMVM: restored cloth sheen on {clothed} character materials.", flush=True)
+        skinned = [obj for obj in bpy.data.objects if "source_finish" in obj]
+        if skinned:
+            from blender_take_skins import GameAssets, apply_finishes, read_image_pixels
+            game = GameAssets(args.vrf.resolve(), gameinfo.with_name("pak01_dir.vpk"), args.cache.resolve(), read_image_pixels)
+            painted, notes = apply_finishes(skinned, game, progress=export_progress)
+            print(f"SourceMVM: repainted {painted} of {len(skinned)} skinned weapons and gloves.", flush=True)
+            for note in notes:
+                print(f"SourceMVM: {note}", flush=True)
+    if baked_triangles:
+        released = release_foliage_shadows(scene.objects)
+        if released:
+            print(f"SourceMVM: {released} trees and plants no longer shadow their own leaves.", flush=True)
     if baked_triangles:
         from blender_take_lightmaps import sync_irradiance_albedo
         synced = sync_irradiance_albedo(bpy.data.materials)
         if synced:
             print(f"SourceMVM: matched baked light to the rebuilt color of {synced} materials.", flush=True)
+    if converted_map and gameinfo:
+        from blender_take_water import restore_water_materials
+
+        def load_water_texture(resource):
+            return load_source_texture(resource, map_path, args.vrf.resolve(), args.cache.resolve(), gameinfo, "water")
+
+        # After the baked light is matched: the water feeds its own colors to the lightmap.
+        watered = restore_water_materials(scene, bpy.data.materials, load_water_texture, SOURCE_UNIT,
+                                          scene.render.fps / scene.render.fps_base)
+        if watered:
+            print(f"SourceMVM: rebuilt depth fog, waves, caustics and debris on {watered} water materials.", flush=True)
+    if converted_map:
+        from blender_take_overlays import hide_back_faces, restore_overlay_blending
+        modulated = restore_overlay_blending(bpy.data.materials)
+        if modulated:
+            print(f"SourceMVM: {modulated} overlay materials darken or tint the surface below like in game.", flush=True)
+        from blender_take_probes import add_metal_bounce
+        # Needs the shot's reflection probes; does nothing without them.
+        bouncing = add_metal_bounce(bpy.data.materials)
+        if bouncing:
+            print(f"SourceMVM: {bouncing} metal materials show the map's cubemap after two reflections.", flush=True)
+        culled = hide_back_faces(bpy.data.materials)
+        if culled:
+            print(f"SourceMVM: Cycles skips the back faces of {culled} single-sided materials.", flush=True)
     if converted_map and not args.keep_map_fragments:
-        merged = batch_world_geometry(map_geometry)
+        merged = batch_world_geometry(map_geometry, max_materials=64, cell_size=48.0)
+        map_root = scene.collection.children.get("Map")
+        if map_root:
+            for col_name, tile_size in (("3D skybox", 256.0), ("Static props", 48.0)):
+                target_col = next((c for c in map_root.children_recursive if c.name == col_name), None)
+                if target_col is not None:
+                    merged += batch_world_geometry(target_col, max_materials=64, cell_size=tile_size)
         if merged:
             print(f"SourceMVM: combined {merged} static map objects while preserving their faces.", flush=True)
+    pruned_arms = prune_static_armatures(scene)
+    if pruned_arms:
+        print(f"SourceMVM: removed {pruned_arms} unused static prop armature modifiers.", flush=True)
+    synced_arms = sync_armature_visibility(scene)
+    if synced_arms:
+        print(f"SourceMVM: gated {synced_arms} armature modifiers to match mesh visibility.", flush=True)
+    if lighting and baked_triangles and args.baked_lighting and map_path.suffix.lower() == '.vpk':
+        from blender_take_lightmaps import GROUND_LIGHT
+        from blender_take_lightprobes import light_from_probes, load_probe_sampler
+        try:
+            sampler = load_probe_sampler(lighting, map_path, args.vrf.resolve(), args.cache.resolve())
+        except (OSError, RuntimeError, ValueError) as error:
+            sampler = None
+            print(f"SourceMVM: light probe volumes unavailable: {error}", flush=True)
+        if sampler:
+            replayed = [obj for name in ("Players", "Weapons", "Entities")
+                        if (collection := scene.collection.children.get(name)) for obj in collection.all_objects]
+            arms = viewmodel.collection.children.get("Viewmodel") if viewmodel else None
+            carried = list(arms.all_objects) if arms else []
+            moving = set(replayed) | set(carried)
+            props = [obj for obj in bpy.data.objects if GROUND_LIGHT in obj and obj not in moving]
+            to_source = SOURCE_TO_BLENDER.transposed() * (1 / SOURCE_UNIT)
+            probed = light_from_probes(scene, sampler, props, replayed, range(1, len(frames) + 1, max(1, len(frames) // 240)),
+                                       carried, lambda place: tuple(to_source @ place))
+            if probed:
+                print(f"SourceMVM: lit {probed} props and models from the map's light probe volumes.", flush=True)
     if baked_triangles and "mvm_sun_shadow_channel" in scene:
         from blender_take_lightmaps import add_replay_shadows
         sun = next(obj for obj in scene.objects if obj.type == 'LIGHT' and obj.data.type == 'SUN'
@@ -2292,7 +3304,8 @@ def main(argv):
             print(f"SourceMVM: {casting} replayed meshes shadow the baked sunlight.", flush=True)
     if lighting and baked_triangles and map_path.suffix.lower() == '.vpk':
         from blender_take_fog import add_map_fog
-        minor = read_lightmap_minor(map_path, args.vrf.resolve())
+        minor = cached_metadata(args.cache, "lightmap-minor", source_stamp((map_path, args.vrf)),
+                                lambda: read_lightmap_minor(map_path, args.vrf.resolve()))
         if minor is not None and minor >= 2:
             fogged = add_map_fog(scene, lighting, scene.get("mvm_sky_file"), scene.get("mvm_sky_strength", 1.0),
                                  authored_property, horizontal=minor >= 3)
@@ -2300,13 +3313,29 @@ def main(argv):
                 print(f"SourceMVM: rebuilt the map's distance fog on {fogged} materials.", flush=True)
         else:
             print("SourceMVM: map fog not rebuilt for this older lightmap version.", flush=True)
-    add_event_cues(scene, scene_rows, viewmodel)
-    add_capture_reference(args.take, manifest, frames)
+    if converted_map:
+        hide_opaque_sky_cards(scene)
+        from blender_take_daytime import add_time_of_day
+        from blender_take_water import scene_sun
+        # Last of the lighting: every baked light group and lamp exists by now.
+        if add_time_of_day(scene, scene_sun(scene)):
+            print("SourceMVM: added the Time of day and Hour controls to the scene.", flush=True)
+    if args.take:
+        add_event_cues(scene, scene_rows, viewmodel)
+        add_capture_reference(args.take, manifest, frames)
+    export_progress("Preparing recorded effects and smoke")
     smoke_slots = None
-    smoke_file = args.take / "smoke-journal.json"
-    if smoke_file.is_file():
+    fires = {}
+    smoke_file = args.take / "smoke-journal.json" if args.take else None
+    if smoke_file and smoke_file.is_file():
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from blender_take_smoke import import_smoke, journal_tracks, write_smoke_opacity
+        try:
+            matched = apply_breakable_journal(scene, smoke_file, frames)
+            if matched:
+                print(f"SourceMVM: bound {matched} map meshes to recorded prop states.", flush=True)
+        except (ValueError, KeyError, TypeError, OSError) as error:
+            print(f"SourceMVM: map prop journal unavailable: {error}", flush=True)
         try:
             smoke_slots = journal_tracks(smoke_file, [frame.tick for frame in frames])
         except ValueError as error:
@@ -2325,44 +3354,107 @@ def main(argv):
         if smoke_opacity is not None:
             print("SourceMVM: projected smoke opacity for the captured effects layer.", flush=True)
     if smoke_slots:
-        clouds = import_smoke(scene, smoke_folder, args.native_overlay, len(frames), smoke_slots)
+        clouds = import_smoke(scene, smoke_folder, clean is not None if args.native_overlay else False,
+                              len(frames), smoke_slots, pack=args.pack_textures)
+        if baked_triangles and clouds:
+            from blender_take_smoke import light_smoke
+            if light_smoke(scene, viewmodel):
+                print("SourceMVM: added editable plume shadows to the baked sunlight in Cycles.", flush=True)
         print(f"SourceMVM: imported {clouds} editable smoke volumes.", flush=True)
+    if smoke_file and smoke_file.is_file():
+        from blender_take_fire import fire_tracks, import_fire
+        try:
+            fires = fire_tracks(smoke_file, (f.tick for f in frames))
+        except (ValueError, KeyError, TypeError) as error:
+            print(f"SourceMVM: editable fire unavailable: {error}", flush=True)
+        else:
+            if fires:
+                cells = import_fire(scene, fires, len(frames))
+                print(f"SourceMVM: imported {cells} animated fire cells.", flush=True)
+    if (fires or smoke_slots) and args.vrf and args.cache and gameinfo:
+        from blender_take_particles import load_systems, build_particles
+        try:
+            systems = load_systems(args.vrf.resolve(), gameinfo.with_name("pak01_dir.vpk"), args.cache.resolve(),
+                                   bool(fires), bool(smoke_slots))
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError, IndexError) as error:
+            print(f"SourceMVM: keeping the procedural effects, particle assets unavailable: {error}", flush=True)
+        else:
+            sprites = build_particles(scene, systems, fires, smoke_slots or {}, len(frames))
+            print(f"SourceMVM: built {sprites} editable Source 2 sprites.", flush=True)
     if converted_map and baked_triangles:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from blender_take_postprocess import add_post_processing, read_post_process
-        settings = read_post_process(map_path.stem, map_path, args.vrf.resolve(), gameinfo)
+        settings = read_post_process(map_path.stem, map_path, args.vrf.resolve(), gameinfo, cache=args.cache)
         if settings:
             add_post_processing(scene, settings, map_path.stem)
             scene["mvm_post_processing"] = settings["resource"]
-            print(f"SourceMVM: applied the map's CS2 post processing, {Path(settings['resource']).name}.", flush=True)
+            print(f"SourceMVM: applied the map's CS2 post processing, {Path(settings['resource']).name}"
+                  f"{', with its bloom' if settings.get('bloom') else ''}.", flush=True)
+            if settings.get("vignette"):
+                print("SourceMVM: the map's vignette is not rebuilt.", flush=True)
         else:
             print("SourceMVM: the map authors no readable post processing, so frames stay untonemapped.", flush=True)
-    configure_playback(scene)
+    if viewmodel and args.native_overlay:
+        from blender_take_foreground import light_first_person
+        if light_first_person(scene, viewmodel, beauty, matte, frames[0].index, len(frames)):
+            print("SourceMVM: calibrated first-person light from recorded foreground brightness.", flush=True)
+        else:
+            print("SourceMVM: keeping original first-person light. Calibration needs FFmpeg, a sun and a visible foreground.", flush=True)
+    if baked_triangles and "mvm_sun_shadow_channel" in scene:
+        from blender_take_lightmaps import add_surface_detail
+        detailed = add_surface_detail(scene)
+        print(f"SourceMVM: applied normal maps to baked sunlight on {detailed} materials.", flush=True)
+    if viewmodel:
+        from blender_take_preview import tune_viewport
+        tune_viewport(viewmodel)
+    configure_playback(scene, map_only=not args.take)
+    if args.map_resolution:
+        scene.render.resolution_x, scene.render.resolution_y = args.map_resolution
+        scene.render.resolution_percentage = 100
+    if args.map_fps:
+        scene.render.fps, scene.render.fps_base = args.map_fps, 1.0
+    if args.engine == "cycles":
+        for item in bpy.data.scenes:
+            if item.name != "CS2 replay reference":
+                item.render.engine = 'CYCLES'
+    if args.engine == 'eevee':
+        from blender_take_preview import prepare_eevee
+        prepare_eevee(scene)
+        print("SourceMVM: configured project render engine for EEVEE.", flush=True)
     scene.frame_set(1)
-    scene["mvm_demo_in_tick"] = start
-    scene["mvm_demo_out_tick_exclusive"] = end
+    if args.take:
+        scene["mvm_demo_in_tick"] = start
+        scene["mvm_demo_out_tick_exclusive"] = end
     scene["mvm_map_asset"] = map_path.name
     shared_images = prepare_take_images(args.cache if map_path.suffix.lower() == '.vpk' else None, args.pack_textures)
     if shared_images:
         print(f"SourceMVM: reused {shared_images} duplicate image datablocks.", flush=True)
-    if args.max_texture and converted_map:
+    if (args.max_texture or args.texture_detail) and converted_map:
+        # Only first-person viewmodels stay uncapped; distant world players/weapons share the cap
+        # so background 4K weapon textures do not inflate project size and GPU memory.
+        foreground = list(viewmodel.collection.all_objects) if viewmodel else []
         replayed = [obj for name in ("Players", "Weapons", "Entities", "Cameras")
                     if (collection := scene.collection.children.get(name)) for obj in collection.all_objects]
-        if viewmodel:
-            replayed += list(viewmodel.collection.all_objects)
         map_collections = [c for name in ("Map",) if (c := scene.collection.children.get(name))]
-        limited = limit_map_textures([obj for c in map_collections for obj in c.all_objects], replayed,
-                                     args.max_texture, args.cache, False)
+        map_objects = [obj for c in map_collections for obj in c.all_objects]
+        needs = None
+        if args.texture_detail:
+            from blender_take_textures import view_texture_needs
+            needs = view_texture_needs(map_objects, frames, scene.render.resolution_x, args.texture_detail)
+        limited = limit_map_textures(map_objects, [*replayed, *foreground], args.max_texture, args.cache, False, needs)
+        if args.max_texture and replayed:
+            limited += limit_map_textures(replayed, foreground, min(args.max_texture, 1024), args.cache, False)
         if limited:
-            print(f"SourceMVM: limited {limited} map textures to {args.max_texture} pixels; "
-                  "--max-texture 0 keeps full size.", flush=True)
+            print(f"SourceMVM: sized {limited} map textures, at most "
+                  f"{args.max_texture or 'full'} pixels; --texture-detail 0 --max-texture 0 keeps full size.",
+                  flush=True)
+    export_progress("Finalizing project assets")
     if args.pack_textures:
-        bpy.ops.file.pack_all()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    if 'FINISHED' not in bpy.ops.wm.save_as_mainfile(filepath=str(output), compress=True):
-        raise ValueError(f"Blender could not save {output}.")
+        pack_scene_assets(output)
+    save_new_project(output, args.pack_textures)
     kept, total, kept_faces, faces = stats
-    print(f"SourceMVM: ticks [{start}, {end}), {len(frames)} frames, "
+    subject = f"ticks [{start}, {end}), {len(frames)} frames" if args.take else mapped_name
+    print(f"SourceMVM: {subject}, "
           f"{kept}/{total} map meshes and {kept_faces}/{faces} polygons kept. Saved {output}.", flush=True)
 
 

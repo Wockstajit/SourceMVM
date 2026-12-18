@@ -188,7 +188,8 @@ def fog_group(gradient, cubemap, sky=None, sky_strength=1.0, sky_rotation=0.0, h
 
 def fog_material(material, group):
     """Fog one material's visible surface, leaving its transparency as it was."""
-    if not material.node_tree or "mvm_fog" in material:
+    if not material.node_tree or "mvm_fog" in material or "mvm_overlay_blend" in material:
+        # Overlays that only multiply the surface below take that surface's fog with it.
         return False
     tree = material.node_tree
     output = next((node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL' and node.is_active_output), None)
@@ -197,6 +198,11 @@ def fog_material(material, group):
     link = output.inputs['Surface'].links[0]
     node, surface = link.from_node, link.from_socket
     target = output.inputs['Surface']
+    if node.type == 'MIX_SHADER' and node.label == "Source back faces" and node.inputs[2].is_linked:
+        # Fog the front surface inside the switch that hides back faces from Cycles cameras.
+        target = node.inputs[2]
+        link = target.links[0]
+        node, surface = link.from_node, link.from_socket
     if node.type == 'ADD_SHADER' and any(
             socket.is_linked and socket.links[0].from_node.type == 'BSDF_TRANSPARENT' for socket in node.inputs):
         # Additive effects only dim with fog in the game; tinting them would add light.
@@ -219,7 +225,7 @@ def fog_material(material, group):
                 mix.inputs['Fac'].default_value = alpha.default_value
             alpha.default_value = 1.0
             tree.links.new(clear.outputs[0], mix.inputs[1])
-            tree.links.new(mix.outputs[0], output.inputs['Surface'])
+            tree.links.new(mix.outputs[0], target)
             target = mix.inputs[2]
     fog = tree.nodes.new('ShaderNodeGroup')
     fog.node_tree = group

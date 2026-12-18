@@ -232,3 +232,108 @@ def add_map_reflections(scene, metadata, frames, package, converter, cache):
         raise ValueError("No equirectangular reflection probe image could be read for the selected range.")
     add_probe_world(scene, images, weights)
     return len(images)
+
+
+METAL_BOUNCE = "Source metal bounce"
+DEEP_GLOSSY = 1.5   # glossy bounces before a metal surface shows the cubemap instead of mirroring
+
+
+def metal_bounce_group():
+    """The probe group sampled along a given world direction instead of the world's."""
+    group = bpy.data.node_groups.get(METAL_BOUNCE)
+    if group is not None:
+        return group
+    probes = bpy.data.node_groups.get("Source baked reflection probes")
+    if probes is None:
+        return None
+    # The copy keeps the node names, so the probe weights keep following the camera.
+    group = probes.copy()
+    group.name = METAL_BOUNCE
+    coords = next((node for node in group.nodes if node.type == 'TEX_COORD'), None)
+    rotate = next((node for node in group.nodes if node.type == 'VECT_ROTATE'), None)
+    if coords is None or rotate is None:
+        bpy.data.node_groups.remove(group)
+        return None
+    group.interface.new_socket(name="Direction", in_out='INPUT', socket_type='NodeSocketVector')
+    source = group.nodes.new('NodeGroupInput')
+    source.location = coords.location
+    group.links.new(source.outputs['Direction'], rotate.inputs['Vector'])
+    group.nodes.remove(coords)
+    return group
+
+
+def add_metal_bounce(materials):
+    """Stop metal mirroring metal without end, as in a vent duct or a pipe.
+
+    The camera and the first reflection see metal as usual. Deeper glossy bounces see what the
+    game draws: albedo x metalness x the cubemap of the shot along the reflected direction, so a
+    closed metal space keeps the game's light instead of going black when Cycles runs out of
+    bounces. Returns the number of materials changed."""
+    group = None
+    adjusted = 0
+    for material in materials:
+        if not material.get("vmat") or not material.node_tree or "mvm_metal_bounce" in material:
+            continue
+        tree = material.node_tree
+        output = next((node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL' and node.is_active_output), None)
+        if output is None or not output.inputs['Surface'].is_linked:
+            continue
+        surface = output.inputs['Surface'].links[0]
+        shader = surface.from_node
+        if shader.type != 'BSDF_PRINCIPLED':
+            continue
+        metal, alpha = shader.inputs['Metallic'], shader.inputs['Alpha']
+        if (not metal.is_linked and metal.default_value <= 0) or alpha.is_linked or alpha.default_value < 1:
+            continue
+        group = group or metal_bounce_group()
+        if group is None:
+            return 0
+        x, y = shader.location
+        geometry = tree.nodes.new('ShaderNodeNewGeometry')
+        toward = tree.nodes.new('ShaderNodeVectorMath')
+        toward.operation = 'SCALE'
+        toward.inputs['Scale'].default_value = -1.0
+        tree.links.new(geometry.outputs['Incoming'], toward.inputs[0])
+        reflect = tree.nodes.new('ShaderNodeVectorMath')
+        reflect.operation = 'REFLECT'
+        tree.links.new(toward.outputs['Vector'], reflect.inputs[0])
+        tree.links.new(geometry.outputs['Normal'], reflect.inputs[1])
+        sample = tree.nodes.new('ShaderNodeGroup')
+        sample.node_tree = group
+        sample.label = METAL_BOUNCE
+        tree.links.new(reflect.outputs['Vector'], sample.inputs['Direction'])
+        tint = tree.nodes.new('ShaderNodeVectorMath')
+        tint.operation = 'SCALE'
+        color = shader.inputs['Base Color']
+        if color.is_linked:
+            tree.links.new(color.links[0].from_socket, tint.inputs[0])
+        else:
+            tint.inputs[0].default_value = tuple(color.default_value)[:3]
+        if metal.is_linked:
+            tree.links.new(metal.links[0].from_socket, tint.inputs['Scale'])
+        else:
+            tint.inputs['Scale'].default_value = metal.default_value
+        shine = tree.nodes.new('ShaderNodeVectorMath')
+        shine.operation = 'MULTIPLY'
+        tree.links.new(tint.outputs['Vector'], shine.inputs[0])
+        tree.links.new(sample.outputs['Radiance'], shine.inputs[1])
+        glow = tree.nodes.new('ShaderNodeEmission')
+        tree.links.new(shine.outputs['Vector'], glow.inputs['Color'])
+        path = tree.nodes.new('ShaderNodeLightPath')
+        deep = tree.nodes.new('ShaderNodeMath')
+        deep.operation = 'GREATER_THAN'
+        deep.inputs[1].default_value = DEEP_GLOSSY
+        tree.links.new(path.outputs['Glossy Depth'], deep.inputs[0])
+        pick = tree.nodes.new('ShaderNodeMixShader')
+        pick.label = "Source deep metal bounce"
+        tree.links.new(deep.outputs[0], pick.inputs['Fac'])
+        tree.links.new(surface.from_socket, pick.inputs[1])
+        tree.links.new(glow.outputs[0], pick.inputs[2])
+        tree.links.new(pick.outputs[0], output.inputs['Surface'])
+        for node, offset in ((geometry, (-900, -500)), (toward, (-700, -500)), (reflect, (-520, -500)),
+                             (sample, (-340, -500)), (tint, (-340, -700)), (shine, (-140, -560)),
+                             (glow, (40, -560)), (path, (40, -300)), (deep, (220, -300)), (pick, (400, -200))):
+            node.location = (x + 300 + offset[0] + 900, y + offset[1] + 300)
+        material["mvm_metal_bounce"] = True
+        adjusted += 1
+    return adjusted

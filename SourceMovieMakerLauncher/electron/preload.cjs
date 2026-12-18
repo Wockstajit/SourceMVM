@@ -18,9 +18,11 @@ contextBridge.exposeInMainWorld('sourceMvm', {
   chooseFile: (kind) => ipcRenderer.invoke('file:choose', kind),
   chooseFolder: () => ipcRenderer.invoke('folder:choose'),
   blenderExportAvailable: () => ipcRenderer.invoke('blender:available'),
+  blenderSources: () => ipcRenderer.invoke('blender:sources'),
   chooseBlenderDemo: () => ipcRenderer.invoke('blender:demo'),
   chooseBlenderExecutable: (kind) => ipcRenderer.invoke('blender:choose-executable', kind),
-  chooseBlenderOutput: () => ipcRenderer.invoke('blender:choose-output'),
+  chooseBlenderOutput: (name) => ipcRenderer.invoke('blender:choose-output', name),
+  cancelBlenderExport: () => ipcRenderer.invoke('blender:cancel'),
   exportBlenderTake: (request) => ipcRenderer.invoke('blender:export', request),
   onBlenderExportProgress: (callback) => {
     const listener = (_event, message) => callback(message);

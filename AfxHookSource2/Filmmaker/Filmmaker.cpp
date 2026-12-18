@@ -92,6 +92,7 @@
 #include "Movie/DemoScrub.h"
 #include "Movie/ScrubFrameCache.h"
 #include "Movie/WeaponBobProbe.h"
+#include "Render/RenderBlender.h"
 #include "Render/RenderSessionDriver.h"
 #include "Render/RenderQueue.h"
 #include "Render/RenderEngineSize.h"
@@ -1022,6 +1023,7 @@ void RunMainThreadFrame() {
 	// restore, one state step per frame. Cheap no-op while no job is running. Runs right after
 	// DemoEndHold so an end-of-demo pause is already applied when the driver reads the tick.
 	RenderSessionDriver_RunFrame();
+	RenderBlender_RunFrame(); // Start the importer only after its own native job finishes.
 	// Render queue: lines the next shot up once a job has ended (inert while the queue is idle).
 	RenderQueue_RunFrame();
 
@@ -1342,6 +1344,7 @@ void RunMainThreadFrame() {
 
 void Shutdown() {
     g_shuttingDown.store(true);
+    RenderBlender_Shutdown();
     DemoRepair_Reset(); // join before DLL-owned repair code/state can be torn down
     DemoKeyframes_Reset();
     WindowResize_Shutdown(); // destroys the resize readout window before the DLL goes away

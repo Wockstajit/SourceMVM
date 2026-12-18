@@ -71,16 +71,7 @@
           "lib/Cs2StartupStatus.ps1",
           "lib/Resolve-Cs2Dir.ps1",
           "netcon/cs2-netcon.ps1",
-          "tools/blender_take.py",
-          "tools/blender_take_clutter.py",
-          "tools/blender_take_layers.py",
-          "tools/blender_take_lightmaps.py",
-          "tools/blender_take_postprocess.py",
-          "tools/blender_take_stationary.py",
-          "tools/blender_take_fog.py",
-          "tools/blender_take_probes.py",
-          "tools/blender_take_smoke.py",
-          "tools/blender_take_benchmark.py"
+          "tools/blender_take*.py"
         ]
       }
     ],

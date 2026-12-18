@@ -1,6 +1,7 @@
 #include "RenderCommand.h"
 
 #include <algorithm>
+#include "RenderBlender.h"
 #include "RenderTypes.h"
 #include "RenderRange.h"
 #include "RenderJob.h"
@@ -524,7 +525,7 @@ static void PrintHelp(const char* cmd) {
 		"%s render sound on|off|toggle|volume <0..100>|test - the chime when a job finishes or fails.\n"
 		"%s render takes [refresh] - this demo's earlier takes in the output folder, newest first.\n"
 		"%s render import <n> - start from take n's settings: range, camera, passes, fps, format.\n"
-		"%s render scenedata 0|1 - capture evaluated model poses for Blender.\n"
+		"%s render scenedata 0|1 [SteamID] - capture evaluated model poses for Blender.\n"
 		"%s render waitpresent 0|1 - diagnostic: 1 forces r_wait_on_present while recording (the old behaviour).\n"
 		, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
 }
@@ -1176,13 +1177,16 @@ void Render_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 	} else if (0 == _stricmp(sub, "scenedata")) {
 		if (argc >= 4) {
 			const char* value = args->ArgV(3);
-			if (argc != 4 || (strcmp(value, "0") && strcmp(value, "1"))) {
-				advancedfx::Warning("usage: %s render scenedata 0|1\n", cmd);
+			const char* id = argc == 5 ? args->ArgV(4) : "";
+			if (argc > 5 || (strcmp(value, "0") && strcmp(value, "1")) ||
+				(argc == 5 && (*value != '1' || strlen(id) != 17 || strspn(id, "0123456789") != 17 || *id == '0'))) {
+				advancedfx::Warning("usage: %s render scenedata 0|1 [SteamID]\n", cmd);
 				return;
 			}
-			RenderSceneCapture_SetEnabled(value[0] == '1');
+			RenderSceneCapture_SetEnabled(value[0] == '1', argc == 5 ? _strtoui64(id, nullptr, 10) : 0);
 		}
-		advancedfx::Message("%s: scenedata=%d\n", cmd, RenderSceneCapture_Enabled() ? 1 : 0);
+		advancedfx::Message("%s: scenedata=%d pov=%llu\n", cmd, RenderSceneCapture_Enabled() ? 1 : 0,
+			(unsigned long long)RenderSceneCapture_Pov());
 	} else if (0 == _stricmp(sub, "waitpresent")) {
 		if (argc >= 4) {
 			const char* v = args->ArgV(3);
@@ -1290,6 +1294,8 @@ void Render_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 			advancedfx::Message("%s: settings imported from %s.\n", cmd, summary.c_str());
 		else
 			advancedfx::Warning("%s: cannot import: %s.\n", cmd, error.c_str());
+	} else if (0 == _stricmp(sub, "blender")) {
+		RenderBlender_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "cancel")) {
 		if (!s_jobActive && !RenderSessionDriver_IsActive()) {
 			advancedfx::Message("%s: no active job to cancel.\n", cmd);

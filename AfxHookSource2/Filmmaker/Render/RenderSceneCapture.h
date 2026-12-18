@@ -1,11 +1,14 @@
 #pragma once
 
 #include <string>
+#include <cstdint>
 
 namespace Filmmaker {
 
 bool RenderSceneCapture_Enabled();
-void RenderSceneCapture_SetEnabled(bool enabled);
+void RenderSceneCapture_SetEnabled(bool enabled, uint64_t pov = 0);
+uint64_t RenderSceneCapture_Pov();
+uint64_t RenderSceneCapture_Viewer(int frameIndex);
 
 // Open/append/close run alongside the camera frame map on the main thread.
 bool RenderSceneCapture_Open(const std::wstring& takeDir);

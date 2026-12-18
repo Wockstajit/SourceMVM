@@ -1159,6 +1159,9 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Render/RenderEncoderDetect.cpp
     Filmmaker/Render/RenderEncoderDetect.h
     Filmmaker/Render/RenderSessionDriver.cpp
+    Filmmaker/Render/RenderBlender.cpp
+    Filmmaker/Render/RenderBlender.h
+    Filmmaker/Render/RenderBlenderMath.h
     Filmmaker/Render/RenderSceneCapture.cpp
     Filmmaker/Render/RenderSessionDriver.h
     Filmmaker/Render/RenderDoneSound.cpp
@@ -1296,6 +1299,8 @@ add_library(MapData STATIC
     Filmmaker/Platform/JsonParser.cpp
     Filmmaker/MapData/MapPhysics.cpp
     Filmmaker/MapData/MapPhysics.h
+    Filmmaker/MapData/MapSceneEntities.cpp
+    Filmmaker/MapData/MapSceneEntities.h
     Filmmaker/MapData/MapSources.cpp
     Filmmaker/MapData/MapSources.h
     ../Deps/release/lz4/lz4.c

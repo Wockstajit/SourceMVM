@@ -1,4 +1,4 @@
-"""Measure scene evaluation in background mode or Solid Mode drawing in Blender's UI."""
+"""Measure scene evaluation, Workbench renders or playback in Blender's UI."""
 
 import argparse
 import ctypes
@@ -7,9 +7,13 @@ from pathlib import Path
 import statistics
 import struct
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 import bpy
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from blender_take_preview import activate_colors, enable_optix, limit_render_size
 
 
 def memory_bytes():
@@ -61,6 +65,7 @@ def benchmark(path):
     start = time.perf_counter()
     bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False, use_scripts=False)
     load_time = time.perf_counter() - start
+    limit_render_size(bpy.data.scenes)
     scene = bpy.context.scene
     objects = {obj for item in bpy.data.scenes for obj in item.objects}
     meshes = [obj.data for obj in objects if obj.type == 'MESH']
@@ -98,17 +103,78 @@ def benchmark(path):
     }
 
 
-def benchmark_viewport(path, output):
-    """Count newly drawn animation frames in the largest 3D viewport over five seconds."""
+def benchmark_solid(scene, frames=30, textured=False):
+    """Time Solid Mode's own renderer on consecutive frames, with no window.
+
+    Workbench is the engine that draws Solid Mode. Each timing covers scene evaluation, one
+    drawn frame at preview resolution without anti-aliasing samples or post-processing, and
+    saving that frame as a JPEG, which a viewport does not do.
+    """
+    first = scene.frame_start
+    count = min(scene.frame_end - first + 1, frames + 1)
+    scene.render.engine = 'BLENDER_WORKBENCH'
+    scene.display.render_aa = 'OFF'
+    scene.display.shading.light = 'STUDIO'
+    if textured:
+        activate_colors()
+    scene.display.shading.color_type = 'TEXTURE' if textured else 'MATERIAL'
+    scene.render.use_compositing = False
+    scene.render.use_sequencer = False
+    # One animation render keeps the scene and its meshes loaded between frames, as a viewport
+    # does. Rendering frame by frame would load the whole scene again for each one.
+    scene.frame_end = first + count - 1
+    scene.render.image_settings.file_format = 'JPEG'
+    stamps = []
+
+    def drawn(*_):
+        stamps.append(time.perf_counter())
+
+    bpy.app.handlers.render_post.append(drawn)
+    try:
+        with TemporaryDirectory(prefix="mvm-solid-") as directory:
+            scene.render.filepath = str(Path(directory) / "frame")
+            start = time.perf_counter()
+            bpy.ops.render.render(animation=True)
+    finally:
+        bpy.app.handlers.render_post.remove(drawn)
+    timings = [after - before for before, after in zip([start, *stamps], stamps)]
+    # The first frame uploads every mesh to the graphics card, which a viewport does once.
+    steady = timings[1:] or timings
+    return {
+        "solidFirstFrameSeconds": timings[0],
+        "solidFramesPerSecond": len(steady) / sum(steady),
+        "solidMedianMilliseconds": statistics.median(steady) * 1000,
+        "solidSlowestMilliseconds": max(steady) * 1000,
+        "solidFrames": len(steady),
+        "solidColorType": scene.display.shading.color_type,
+        "solidWidth": scene.render.resolution_x * scene.render.resolution_percentage // 100,
+        "solidHeight": scene.render.resolution_y * scene.render.resolution_percentage // 100,
+        "sceneTargetFps": scene.render.fps / scene.render.fps_base,
+        **{f"solid{key[0].upper()}{key[1:]}": value for key, value in memory_bytes().items()},
+    }
+
+
+def benchmark_viewport(path, output, shading="solid"):
     bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False, use_scripts=False)
+    measure_viewport(output, shading)
+
+
+def measure_viewport(output, shading, on_finish=None):
+    """Count newly drawn animation frames in the largest 3D viewport over five seconds."""
+    limit_render_size(bpy.data.scenes)
     window = bpy.context.window_manager.windows[0]
     scene = window.scene
     area = max((area for area in window.screen.areas if area.type == 'VIEW_3D'),
                key=lambda item: item.width * item.height)
     region = next(region for region in area.regions if region.type == 'WINDOW')
     viewport = area.spaces.active
-    viewport.shading.type = 'SOLID'
-    viewport.shading.color_type = 'MATERIAL'
+    if shading == "rendered" and scene.render.engine == 'CYCLES':
+        enable_optix()
+        scene.cycles.device = 'GPU'
+    if shading == "texture":
+        activate_colors()
+    viewport.shading.color_type = 'TEXTURE' if shading == "texture" else 'MATERIAL'
+    viewport.shading.type = 'SOLID' if shading in {"solid", "texture"} else shading.upper()
     viewport.overlay.show_overlays = False
     viewport.region_3d.view_perspective = 'CAMERA'
     scene.sync_mode = 'NONE'
@@ -140,7 +206,9 @@ def benchmark_viewport(path, output):
         bpy.types.SpaceView3D.draw_handler_remove(draw_handler, 'WINDOW')
         bpy.app.handlers.frame_change_post.remove(frame_changed)
         report = {
-            "solidViewportFramesPerSecond": len(drawn) / elapsed,
+            "viewportShading": shading,
+            "renderEngine": scene.render.engine,
+            "viewportFramesPerSecond": len(drawn) / elapsed,
             "timelinePlaybackFramesPerSecond": len(changed) / elapsed,
             "drawnFrames": len(drawn),
             "evaluatedFrames": len(changed),
@@ -151,10 +219,24 @@ def benchmark_viewport(path, output):
             "viewportHeight": region.height,
             **memory_bytes(),
         }
+        intervals = [(b - a) * 1000 for a, b in zip(drawn, drawn[1:])]
+        if intervals:
+            report["viewportMedianMilliseconds"] = statistics.median(intervals)
+            report["viewportP95Milliseconds"] = sorted(intervals)[(95 * len(intervals) - 1) // 100]
+        if shading == "rendered" and scene.render.engine == 'CYCLES':
+            report.update(previewPixelSize=scene.render.preview_pixel_size,
+                          samples=scene.cycles.preview_samples,
+                          volumeStepRate=scene.cycles.volume_preview_step_rate,
+                          textureLimit=scene.cycles.texture_limit if scene.render.use_simplify else 'OFF')
+        if shading == "solid":
+            report["solidViewportFramesPerSecond"] = report["viewportFramesPerSecond"]
         if not drawn or not changed:
             report["error"] = "The 3D viewport did not draw advancing timeline frames."
         output.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
-        bpy.ops.wm.quit_blender()
+        if on_finish is None:
+            bpy.ops.wm.quit_blender()
+        else:
+            bpy.app.timers.register(on_finish, first_interval=0.5)
         return None
 
     def start_playback():
@@ -170,7 +252,8 @@ def benchmark_viewport(path, output):
         bpy.app.timers.register(finish, first_interval=5.0)
         return None
 
-    bpy.app.timers.register(start_playback, first_interval=1.0)
+    # Give the shaded views time to compile shaders and upload images before sampling.
+    bpy.app.timers.register(start_playback, first_interval=4.0 if shading in {"material", "rendered"} else 1.0)
 
 
 def main():
@@ -178,15 +261,22 @@ def main():
     parser.add_argument("--blend", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--viewport", action="store_true")
+    parser.add_argument("--shading", choices=("solid", "texture", "material", "rendered"), default="solid")
+    parser.add_argument("--solid", action="store_true",
+                        help="also time Solid Mode's renderer on consecutive frames, with no window")
     args = parser.parse_args(sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else [])
     if args.viewport:
         if bpy.app.background:
             parser.error("--viewport requires a Blender window")
-        benchmark_viewport(args.blend.resolve(), args.output.resolve())
+        benchmark_viewport(args.blend.resolve(), args.output.resolve(), args.shading)
         return
     if not bpy.app.background:
         parser.error("the export benchmark requires Blender's --background mode")
+    if args.shading in {"material", "rendered"}:
+        parser.error("material and rendered shading require --viewport")
     result = benchmark(args.blend.resolve())
+    if args.solid:
+        result.update(benchmark_solid(bpy.context.scene, textured=args.shading == "texture"))
     args.output.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     print(f"SourceMVM benchmark: {args.output}", flush=True)
 

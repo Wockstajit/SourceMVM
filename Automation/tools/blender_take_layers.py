@@ -7,10 +7,11 @@ layers from the installed game textures, following the reference port of the sha
 Viewer (ValveResourceFormat): each layer's UV set and transform, color correction and tint mask,
 height-band blending, how each layer combines with the layers below, seam borders, detail normals,
 the facing-direction mask, the shared color overlay, layers projected along the world axes
-(biplanar UV set), model tint and vertex color. `restore_environment_tint` applies the same tint
-rules to single-layer environment materials.
+(biplanar UV set), model tint and vertex color, and the painted wetness and puddles
+(`blender_take_wetness`). `restore_environment_tint` applies the same tint rules to single-layer
+environment materials.
 
-Not rebuilt: wetness and puddles, which follow the map's weather; the seam bevel, which needs
+Not rebuilt: the animated part of wetness (ripples and rain impacts); the seam bevel, which needs
 screen-space derivatives; the widening of blend softness with distance, which needs the texture
 mip level; layer ambient occlusion; and the normal and detail maps of projected layers, which stay
 flat.
@@ -22,6 +23,9 @@ from pathlib import Path
 
 import bpy
 from mathutils import Matrix, Vector
+
+from blender_take_wetness import (apply_water_normal, blend_darkening, wants_wetness, wetness_height, wetness_new,
+                                  wetness_old)
 
 
 SHADER = "csgo_environment_blend.vfx"
@@ -276,9 +280,16 @@ def layer_coordinates(graph, uv_set, scale, rotation, center, offset, multiply=(
     """GetLayerTexCoord in the game's UV space, converted to and from Blender's flipped V."""
     uv = graph.uv(uv_set)
     (sx, sy), (cx, cy), (ox, oy), (kx, ky) = scale, center, offset, multiply
+
+    def measured(socket):
+        # Texture sizing reads how often these coordinates repeat the mesh UVs.
+        socket.node["mvm_uv_map"] = UV_MAPS[uv_set]
+        socket.node["mvm_uv_repeat"] = max(abs(kx * sx), abs(ky * sy))
+        return socket
+
     if rotation % 360 == 0:
-        return graph.vector('MULTIPLY_ADD', uv, (kx * sx, ky * sy, 0.0),
-                            (kx * ox, 1.0 - ky * sy - ky * oy, 0.0))
+        return measured(graph.vector('MULTIPLY_ADD', uv, (kx * sx, ky * sy, 0.0),
+                                     (kx * ox, 1.0 - ky * sy - ky * oy, 0.0)))
     u, v, _ = graph.separate(uv)
     x = graph.sub(graph.mul(u, sx), cx)
     y = graph.sub(graph.mul(graph.sub(1.0, v), sy), cy)
@@ -286,7 +297,7 @@ def layer_coordinates(graph, uv_set, scale, rotation, center, offset, multiply=(
     c, s = math.cos(angle), math.sin(angle)
     tx = graph.add(graph.sub(graph.mul(x, c), graph.mul(y, s)), cx + ox)
     ty = graph.add(graph.add(graph.mul(x, s), graph.mul(y, c)), cy + oy)
-    return graph.combine(graph.mul(tx, kx), graph.sub(1.0, graph.mul(ty, ky)), 0.0)
+    return measured(graph.combine(graph.mul(tx, kx), graph.sub(1.0, graph.mul(ty, ky)), 0.0))
 
 
 Tint = namedtuple("Tint", "color amount vertex attribute")
@@ -363,7 +374,10 @@ def projected_coordinates(graph, scale, source_to_blender):
     along_z = graph.greater(nz, graph.max(nx, ny))
     u = graph.mix(x, y, along_x)
     v = graph.mix(z, y, along_z)
-    return graph.combine(graph.mul(u, scale[0]), graph.sub(1.0, graph.mul(v, scale[1])), 0.0)
+    coordinates = graph.combine(graph.mul(u, scale[0]), graph.sub(1.0, graph.mul(v, scale[1])), 0.0)
+    # Texture sizing reads how many times the texture repeats per metre.
+    coordinates.node["mvm_repeat_per_metre"] = max(abs(scale[0]), abs(scale[1])) / (64 * 0.0254)
+    return coordinates
 
 
 def contrast_brightness(graph, value, contrast, brightness):
@@ -772,7 +786,7 @@ def build_blend_group(vmat, load_texture, reflectivity, source_to_blender, tint)
               for n in range(1, count + 1)]
 
     values = g.node('ShaderNodeAttribute', attribute_type='GEOMETRY', attribute_name=BLEND_VALUES)
-    blend_x, paint_y, _ = g.separate(values.outputs['Vector'])
+    blend_x, paint_y, wet_paint = g.separate(values.outputs['Vector'])
     softness_paint = values.outputs['Alpha']
     factor2 = g.sat(g.sub(g.mul(blend_x, 1.1), 0.05))
     paint3 = g.sat(g.sub(g.mul(paint_y, 1.1), 0.05))
@@ -783,6 +797,8 @@ def build_blend_group(vmat, load_texture, reflectivity, source_to_blender, tint)
     zeros = [p.f(f"g_flHeightMapZeroPoint{n}", 0.5) for n in range(1, count + 1)]
 
     color, roughness, normal = layers[0].albedo, layers[0].roughness, layers[0].normal
+    wet = wants_wetness(p)
+    wet_height = wetness_height(g, p, 1, layers[0].height, new_blending) if wet else None
     weights = [1.0]
     carry = old = None
     tint_below = layers[0].tint_mask
@@ -809,6 +825,8 @@ def build_blend_group(vmat, load_texture, reflectivity, source_to_blender, tint)
             weight = old.weight
             gate = old_normal_gate(g, old)
         shown = g.mul(weight, g.greater(weight, 0.05))
+        if wet:
+            wet_height = g.mix(wet_height, wetness_height(g, p, n, layer.height, new_blending), shown)
         upper, upper_rough = layer.albedo, layer.roughness
         tint_mask = g.mix(tint_below, layer.tint_mask, weight)
         if p.i(f"F_BLEND_EFFECTS_{n}") == 1:
@@ -842,10 +860,23 @@ def build_blend_group(vmat, load_texture, reflectivity, source_to_blender, tint)
     shares = [share1, share2, weight3][:count]
     color = apply_vertex_color(g, p, color, layers, shares, vertex_color(g, tint))
 
+    water = None
+    if wet:
+        darkening = blend_darkening(g, p, share2, weight3, count)
+        if new_blending:
+            result = wetness_new(g, p, color, roughness, wet_height, wet_paint, darkening)
+        else:
+            result = wetness_old(g, p, color, roughness, wet_height, wet_paint, softness_paint, darkening)
+        color, roughness, water = result.color, result.roughness, result.water
+        group.interface.new_socket("Water", in_out='OUTPUT', socket_type='NodeSocketFloat')
+        group["mvm_source_wet"] = "vertical" if result.vertical else "up"
+
     output = g.node('NodeGroupOutput')
     g.set(output.inputs['Color'], color)
     g.set(output.inputs['Roughness'], roughness)
     g.set(output.inputs['Normal'], g.vadd(g.vscale(g.normalize(normal), 0.5), (0.5, 0.5, 0.5)))
+    if water is not None:
+        g.set(output.inputs['Water'], water)
     group["mvm_source_layers"] = count
     return group
 
@@ -911,10 +942,65 @@ def restore_environment_tint(materials, load_texture):
     return adjusted
 
 
+def restore_lightmapped_layers(materials, load_texture):
+    """Rebuild the older two-layer paint on lightmapped walls and paving."""
+    count = 0
+    for mat in materials:
+        vmat = mat.get("vmat")
+        if (not mat.node_tree or not vmat or vmat.get("ShaderName") != "csgo_lightmappedgeneric.vfx"
+                or "mvm_layer_blend" in mat):
+            continue
+        p = Params(vmat)
+        if not p.i("F_LAYERS") or not p.t("g_tLayer2Color"):
+            continue
+        tree = mat.node_tree
+        shader = next((n for n in tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+        if shader is None or not shader.inputs['Base Color'].is_linked:
+            continue
+        mode = p.i("F_FANCY_BLENDING")
+        color = load_texture(p.t("g_tLayer2Color"))
+        modulation = load_texture(p.t("g_tBlendModulation")) if mode and p.t("g_tBlendModulation") else None
+        if not color or (mode and not modulation):
+            continue
+        graph = Graph(tree)
+
+        def coordinates(prefix):
+            if not p.i("F_TEXTURETRANSFORMS"):
+                return graph.uv(1)
+            return layer_coordinates(graph, 1, p.v(prefix + "Scale", (1, 1)), p.f(prefix.replace("g_v", "g_fl") + "Rotation", 0),
+                                     p.v(prefix + "Center", (0.5, 0.5)), p.v(prefix + "Offset", (0, 0)))
+
+        weight = graph.node('ShaderNodeAttribute', attribute_name=BLEND_VALUES)
+        weight.label = "Painted layer weight"
+        amount = graph.separate(weight.outputs["Color"])[0]
+        if modulation:
+            modulation.colorspace_settings.name = 'Non-Color'
+            modulation.alpha_mode = 'CHANNEL_PACKED'
+            rgb, alpha = graph.texture(modulation, coordinates("g_vBlendModulateTexCoord"), "Blend modulation")
+            red, green, _ = graph.separate(rgb)
+            edge = alpha if mode == 3 else green
+            width = red if mode == 1 else p.f("g_flBlendSoftness", 0.5)
+            low = graph.max(0, graph.sub(edge, width))
+            high = graph.min(1, graph.add(edge, width))
+            amount = graph.smoothstep(low, graph.max(high, graph.add(low, 0.00001)), amount)
+        color.colorspace_settings.name = 'sRGB'
+        color.alpha_mode = 'CHANNEL_PACKED'
+        paint, _ = graph.texture(color, coordinates("g_vLayer2TexCoord"), "Second coat")
+        upper = graph.vmul(paint, p.v("g_vLayer2Tint", (1, 1, 1)))
+        base = shader.inputs['Base Color']
+        result = graph.vmix(base.links[0].from_socket, upper, amount)
+        result.node.label = "Lightmapped surface layers"
+        tree.links.new(result, base)
+        mat["mvm_layer_blend"] = "Two lightmapped layers"
+        count += 1
+    return count
+
+
 def restore_blend_materials(materials, load_texture, reflectivity, source_to_blender):
     """Replace the converted first layer of Source blend materials with all of their layers."""
+    materials = list(materials)
     groups = {}
-    adjusted = 0
+    adjusted = restore_lightmapped_layers(materials, load_texture)
     for material in materials:
         vmat = material.get("vmat")
         if (not vmat or vmat.get("ShaderName") != SHADER or not material.node_tree or not material.users
@@ -963,6 +1049,10 @@ def restore_blend_materials(materials, load_texture, reflectivity, source_to_ble
             tree.links.new(normal_map.outputs['Normal'], normal_input)
         normal_map.uv_map = UV_MAPS[1]
         tree.links.new(node.outputs['Normal'], normal_map.inputs['Color'])
+        if "mvm_source_wet" in group:
+            apply_water_normal(tree, shader, node.outputs['Water'], group["mvm_source_wet"] == "vertical",
+                               shader.location)
+            material["mvm_wetness"] = "Source wet surfaces and puddles"
         material["mvm_layer_blend"] = f"{group['mvm_source_layers']} Source layers"
         adjusted += 1
     return adjusted

@@ -174,6 +174,13 @@ add_executable(RenderCaptureMathTests
 target_compile_features(RenderCaptureMathTests PRIVATE cxx_std_17)
 add_test(NAME RenderCaptureMathTests COMMAND RenderCaptureMathTests)
 
+add_executable(RenderBlenderMathTests
+    ../Automation/tests/render-blender-math-tests.cpp
+    Filmmaker/Render/RenderBlenderMath.h
+)
+target_compile_features(RenderBlenderMathTests PRIVATE cxx_std_17)
+add_test(NAME RenderBlenderMathTests COMMAND RenderBlenderMathTests)
+
 add_executable(CameraExportMathTests
     ../Automation/tests/camera-export-math-tests.cpp
 )

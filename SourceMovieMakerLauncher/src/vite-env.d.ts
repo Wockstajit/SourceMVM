@@ -163,21 +163,35 @@ interface DataLocation extends ResolvedPath {
 interface BlenderDemo {
   demo: string;
   map: string;
+  firstTick: number;
   endTick: number;
   players: { steamId: string; name: string }[];
+  networkProtocol?: number;
+  buildNum?: number;
+  compatibility?: string;
 }
 
-interface BlenderTakeRequest {
-  demo: string;
-  steamId: string;
-  inTick: number;
-  outTick: number;
+interface BlenderSources {
+  maps: string[];
+  demoAvailable: boolean;
+  mapData: boolean;
+  blender: string;
+  vrf: string;
+}
+
+type BlenderTakeRequest = {
   blender: string;
   vrf: string;
   cache: string;
   output: string;
-  fullMap: boolean;
-}
+  engine?: 'cycles' | 'eevee';
+  maxTexture?: number;
+  packTextures?: boolean;
+  bakedLighting?: boolean;
+  fps?: number;
+} & ({ mode: 'map' | 'glb'; map: string } | {
+  mode: 'demo'; demo: string; steamId: string; inTick: number; outTick: number; fullMap: boolean; leadIn: boolean; resume: boolean;
+});
 
 interface Window {
   sourceMvm: {
@@ -200,9 +214,11 @@ interface Window {
     chooseFile: (kind?: 'game' | 'hook') => Promise<string>;
     chooseFolder: () => Promise<string>;
     blenderExportAvailable: () => Promise<boolean>;
+    blenderSources: () => Promise<BlenderSources>;
     chooseBlenderDemo: () => Promise<BlenderDemo | null>;
     chooseBlenderExecutable: (kind: 'blender' | 'vrf') => Promise<string>;
-    chooseBlenderOutput: () => Promise<string>;
+    chooseBlenderOutput: (name: string) => Promise<string>;
+    cancelBlenderExport: () => Promise<boolean>;
     exportBlenderTake: (request: BlenderTakeRequest) => Promise<string>;
     onBlenderExportProgress: (callback: (message: string) => void) => () => void;
     launchCs2: (settings: LauncherSettings) => Promise<{ ok: boolean; output?: string; processId?: number }>;

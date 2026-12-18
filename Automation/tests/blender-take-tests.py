@@ -29,7 +29,7 @@ from blender_take_clutter import drawn_instances, import_clutter, parse_clutter,
 from blender_take_lightmaps import (FACE_MASK, UV_LAYER, LightmapLayout, add_baked_irradiance, add_sun_shadow_map,
                                   light_instances_from_ground, lightmap_material_group)
 from blender_take_probes import add_probe_world, take_probe_weights
-from blender_take_smoke import SIDE, import_smoke, journal_density, journal_tracks, trace_cloud
+from blender_take_smoke import SIDE, import_smoke, journal_density, journal_tracks, render_density, trace_cloud
 
 
 def write_take(directory):
@@ -146,6 +146,9 @@ def check_scene_capture(directory):
         if i in (1, 3):
             row["entities"] = [{"handle": 17, "asset": 4, "role": "viewWeapon",
                                 "world": pose, "bones": [pose], "muzzle": pose}]
+        if i == 2:
+            row["entities"] = [{"handle": 17, "asset": 4, "role": "viewAttachment",
+                                "world": pose, "bones": [pose]}]
         if i == 3:
             row["events"] = [
                 {"kind": "bullet_impact", "eventTick": 11.75, "position": [100, 0, 20]},
@@ -168,6 +171,8 @@ def check_scene_capture(directory):
     assert blender_take.visibility_transitions([1, 2], 2) == [(1, True)]
     view = blender_take.import_animation(scene, frames, manifest, selected, assets,
                                          {("weapons/test.vmdl_c", 1): [template]}, distance=45)
+    assert selected.held == {(17, 4)}
+    assert not any(obj.get("source_role") == "viewAttachment" for obj in view.objects)
     blender_take.add_event_cues(scene, selected, view)
     bpy.context.view_layer.update()
     cue = scene.objects["bullet_impact at frame 3"]
@@ -205,6 +210,58 @@ def check_scene_capture(directory):
     else:
         raise AssertionError("A mismatched native scene tick was accepted")
 
+    # Two players share a model. Only the one whose glove model was recorded is marked as wearing it.
+    rows[3]["tick"] = 11
+    rows[3]["entities"] = [
+        {"handle": 30, "asset": 4, "role": "player", "world": pose, "bones": []},
+        {"handle": 31, "asset": 4, "role": "player", "world": pose, "bones": []},
+        {"handle": 40, "asset": 4, "role": "gloves", "wearer": 30, "world": pose, "bones": []},
+    ]
+    sidecar.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    assets, selected = blender_take.read_scene(directory, manifest, frames)
+    assert selected.gloved == {(30, 4)} and selected.bare == {4}
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    plain, worn = (bpy.data.objects.new(name, None) for name in ("plain", "worn"))
+    bpy.ops.object.armature_add()
+    weapon = bpy.context.object
+    templates = {("weapons/test.vmdl_c", 1): [plain, weapon], ("weapons/test.vmdl_c", 1, True): [worn]}
+    blender_take.import_animation(bpy.context.scene, frames, manifest, selected, assets, templates, distance=45)
+    players = [obj for obj in bpy.context.scene.collection.children["Players"].objects if "source_role" in obj]
+    copies = {root["source_entity_handle"]: [child.name.split(".")[0] for child in root.children] for root in players}
+    assert copies["30"] == ["worn"] and "plain" in copies["31"] and "plain" in copies["40"], copies
+    assert next(root for root in players if root["source_entity_handle"] == "40")["source_role"] == "gloves"
+
+    package = directory / "pak01_dir.vpk"
+    package.write_bytes(b"VPK")
+    requested = []
+
+    def variants(package, converter, resource, mask, cache, inspected, gloved=False):
+        requested.append((resource, mask, gloved))
+        return ("worn",) if gloved else ("plain",)
+
+    with patch.object(blender_take, 'model_variants', side_effect=variants), \
+            patch.object(blender_take, 'convert_resource', side_effect=lambda *call: call[-1]), \
+            patch.object(blender_take, 'load_cached_model', side_effect=lambda meshes: [meshes]):
+        loaded = blender_take.load_models(assets, directory / "map.glb", None, directory, directory / "gameinfo.gi",
+                                          selected.gloved, selected.bare)
+        assert loaded == {("weapons/test.vmdl_c", 1): [("plain",)], ("weapons/test.vmdl_c", 1, True): [("worn",)]}
+        # A model worn only by gloved players is not loaded a second time with its own gloves.
+        only = blender_take.load_models(assets, directory / "map.glb", None, directory, directory / "gameinfo.gi",
+                                        selected.gloved)
+        assert list(only) == [("weapons/test.vmdl_c", 1, True)]
+
+
+    # A view attachment can change while the same first-person arm model stays live.
+    rows[1]["assets"].extend([dict(asset, id=5, model="agents/ctm.vmdl", meshMask="33"),
+                              dict(asset, id=6, model="arms/glove_slick/glove_slick.vmdl", meshMask="2")])
+    arms = {"handle": 99, "asset": 5, "role": "viewArms", "world": pose, "bones": []}
+    rows[2]["entities"].append(arms)
+    rows[3]["entities"].extend([arms, dict(arms, handle=100, asset=6, role="viewAttachment")])
+    sidecar.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    assets, selected = blender_take.read_scene(directory, manifest, frames)
+    assert (99, 5) in selected.gloved and 5 in selected.bare
+    assert [blender_take.has_view_gloves(row["entities"], assets) for row in selected] == [False, True, False]
+
 
 def check_renderer_projection():
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -230,6 +287,15 @@ def check_mesh_masks():
     assert blender_take.mesh_variant(data, control, 8) == ("view_sleeves",)
     assert blender_take.mesh_variant(data, control, 4) == ("view_gloves", "view_sleeves")
     assert blender_take.mesh_variant(data, control, 0) == ("body", "gloves")
+    # A model that hides its own gloves for skinned ones keeps them unless the skinned pair was recorded.
+    named = data + ('\nm_meshGroups = ["x_@0_#&thirdperson_default", "x_@1_#&thirdperson_hide_default_gloves", '
+                    '"x_@2_#&firstperson_default", "x_@3_#&firstperson_hide_default_gloves"]')
+    assert blender_take.mesh_variant(named, control, 2) == ("body", "gloves")
+    assert blender_take.mesh_variant(named, control, 1) == ("body", "gloves")
+    assert blender_take.mesh_variant(named, control, 8) == ("view_gloves", "view_sleeves")
+    assert blender_take.mesh_variant(named, control, 8, gloved=True) == ("view_sleeves",)
+    assert blender_take.mesh_variant(named, control, 2, gloved=True) == ("body",)
+    assert blender_take.mesh_variant(named, control, 1, gloved=True) == ("body", "gloves")
 
 
 def check_mesh_mask_cache(directory):
@@ -240,11 +306,14 @@ def check_mesh_mask_cache(directory):
     resource = "weapons/test.vmdl_c"
     data = 'm_modelSkeleton = {}\nm_refMeshGroupMasks = [1, 2]'
     control = 'm_Name = "body"\nm_nMeshIndex = 0\nm_Name = "slide"\nm_nMeshIndex = 1'
-    with patch.object(blender_take, 'inspect_model_block', side_effect=[data, control]) as inspect:
+    with patch.object(blender_take, 'inspect_model_block', side_effect=[data, control] * 2) as inspect:
         assert blender_take.model_variants(package, converter, resource, 2, cache, {}) == ("slide",)
         assert inspect.call_count == 2
         assert blender_take.model_variants(package, converter, resource, 2, cache, {}) == ("slide",)
         assert inspect.call_count == 2
+        # The copy for a player with recorded gloves is cached apart from the plain one.
+        assert blender_take.model_variants(package, converter, resource, 2, cache, {}, True) == ("slide",)
+        assert inspect.call_count == 4
     package.write_bytes(b"new VPK")
     with patch.object(blender_take, 'inspect_model_block', side_effect=[data, control]) as inspect:
         assert blender_take.model_variants(package, converter, resource, 2, cache, {}) == ("slide",)
@@ -257,9 +326,10 @@ def check_constant_pose():
     obj = bpy.data.objects.new("Static weapon rack prop", None)
     obj.rotation_mode = 'QUATERNION'
     scene.collection.objects.link(obj)
-    previous = {}
+    previous, samples = {}, {}
     for frame, x in enumerate((0, 0, 0, 5, 5, 5), 1):
-        blender_take.key_transform(obj, Matrix.Translation((x, 0, 0)), frame, previous)
+        blender_take.key_transform(obj, Matrix.Translation((x, 0, 0)), frame, previous, samples)
+    blender_take.flush_transforms(samples)
     blender_take.set_key_interpolation(obj)
     animation = obj.animation_data
     channel = animation.action.layers[0].strips[0].channelbag(animation.action_slot)
@@ -339,6 +409,9 @@ def check_baked_lighting(directory):
     shadows.write_bytes(atlas.read_bytes())
     assert add_sun_shadow_map(scene, sun, shadows, 1)
     group = shader.inputs['Emission Color'].links[0].from_node.node_tree
+    # Baked surfaces take the game's brightness as it is; the live Sun is raised by Blender's pi.
+    baked_sun = next(node for node in group.nodes if node.label == "Baked direct sunlight")
+    assert abs(baked_sun.inputs[0].default_value[0] - 3.0) < 1e-6 and abs(light.energy - 3.0 * math.pi) < 1e-5
     shadow = next(node for node in group.nodes if node.label == "Source direct-light shadows")
     filter_input = next(node for node in group.nodes if node.label == "Baked sunlight visibility").inputs[1]
     assert filter_input.links[0].from_socket.name == "Green"
@@ -347,6 +420,100 @@ def check_baked_lighting(directory):
     excluded = sun.light_linking.receiver_collection
     assert obj.name in excluded.objects and receiver.name not in excluded.objects
     assert all(item.light_linking.link_state == 'EXCLUDE' for item in excluded.collection_objects)
+    normal = material.node_tree.nodes.new("ShaderNodeNormalMap")
+    material.node_tree.links.new(normal.outputs['Normal'], shader.inputs['Normal'])
+    assert blender_take_lightmaps.add_surface_detail(scene) == 1
+    assert blender_take_lightmaps.add_surface_detail(scene) == 0
+    instance = shader.inputs['Emission Color'].links[0].from_node
+    assert instance.inputs["Surface normal"].links[0].from_node == normal
+    indirect = next(node for node in group.nodes if node.label == "Contact strength")
+    assert indirect.inputs[2].links[0].from_node.label == "Local contact shadows"
+    combined = baked_sun.outputs['Vector'].links[0].to_node
+    assert combined.inputs[0].links[0].from_node == indirect
+    assert combined.inputs[1].links[0].from_node == baked_sun
+
+
+def check_map_audio_rate(directory):
+    import wave
+    from blender_take_sounds import RATE, mix_track
+
+    source = directory / "ambient.wav"
+    with wave.open(str(source), "wb") as audio:
+        audio.setparams((2, 2, 44100, 0, "NONE", ""))
+        audio.writeframes(struct.pack("<hh", 2500, 2500) * 4410)
+    track = mix_track(source, {"rate": 44100, "loopStart": 441, "loopEnd": 4410},
+                      [(0, True), (0.05, False)], 0.3, directory / "ambient-mix.wav")
+    with wave.open(str(track), "rb") as audio:
+        assert audio.getframerate() == RATE and audio.getnchannels() == 1
+        assert audio.getnframes() == round(0.3 * RATE)
+        audio.setpos(RATE // 4)
+        assert any(audio.readframes(100)), "The resampled loop dropped out"
+
+
+def check_fire_journal(directory):
+    from blender_take_fire import fire_tracks, import_fire
+    from blender_take_smoke import smoke_floor
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.fps = 64
+    scene.frame_end = 5
+    file = directory / "fire.json"
+    cell = {"id": "17-1-0", "position": [50, 30, 0]}
+    file.write_text(json.dumps({"version": 1, "frames": [
+        {"tick": 9, "fires": [cell]}, {"tick": 12},
+        {"tick": 13, "fires": [dict(cell, position=[120, 0, 0])]}, {"tick": 14}]}))
+    tracks = fire_tracks(file, [10, 11, 12, 13, 14])
+    assert list(tracks[cell["id"]]) == [1, 2, 4]
+    assert import_fire(scene, tracks, 5) == 1
+    obj = scene.objects["Fire 17-1-0"]
+    for frame, shown in enumerate((True, True, False, True, False), 1):
+        scene.frame_set(frame)
+        assert obj.hide_render != shown
+        if shown:
+            assert (obj.location - blender_take.source_position(tracks[cell["id"]][frame])).length < .0001
+    bpy.ops.mesh.primitive_plane_add(size=4)
+    record = {"center": (0, 0, 0), "seeds": ((16, 16, 16),)}
+    assert abs(smoke_floor(scene, {1: record}) - .5) < .001
+    assert smoke_floor(scene, {1: dict(record, seeds=((16, 16, 12),))}) is None
+
+
+def check_particles(directory):
+    import blender_take_particles as ps
+    sheet = directory / "fire.mks"
+    sheet.write_text('sequence 0\nframe "a.png" 1\nframe "b.png" 1\nsequence 1\nframe c.png 1\n')
+    assert [[f.name for f in seq] for seq in ps.sheet_frames(sheet)] == [["a.png", "b.png"], ["c.png"]]
+    sheet.write_text("sequence 0\nframe ../a.png 1\n")
+    try:
+        ps.sheet_frames(sheet)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Invalid particle path was accepted")
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    bpy.ops.object.camera_add()
+    scene.camera = bpy.context.object
+    controls = bpy.data.objects.new("Native capture controls", None)
+    scene.collection.objects.link(controls)
+    controls["Captured effects"] = False
+    material = bpy.data.materials.new("Test particle")
+    samples = [((0, 0, 0), start, 2, 20, 0, 1, 0, 4, 0) for start in (2, 3)]
+    mesh = ps.particle_mesh("Sprites", samples, material)
+    obj = bpy.data.objects.new("Sprites", mesh)
+    scene.collection.objects.link(obj)
+    obj.modifiers.new("Playback", "NODES").node_group = ps.geometry(scene, ps.FLAMES[0], {}, controls)
+
+    def visible(frame):
+        scene.frame_set(frame)
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+        assert all(p.area > 0 for p in evaluated.polygons)
+        return len(evaluated.polygons)
+
+    assert [visible(i) for i in (1, 2, 3, 4, 5, 3)] == [0, 1, 2, 1, 0, 2]
+    controls["Captured effects"] = True
+    controls.update_tag()
+    assert visible(3) == 0
 
 
 def check_smoke_journal(directory):
@@ -357,8 +524,12 @@ def check_smoke_journal(directory):
     journal = struct.pack('<HH', 0, len(keyframe)) + keyframe + struct.pack('<HH', 1, len(delta)) + delta
     density = journal_density(journal)
     assert density.sum() == 2 and density[4, 4, 5] and density[4, 4, 4] and not density[5, 5, 5]
+    edge = np.zeros((32, 32, 32), dtype=np.uint8)
+    edge[0, 0, 0] = 1
+    plume = render_density(np.packbits(edge).tobytes())
+    assert plume[0, 0, 0] == 1 and 0 < plume[1, 0, 0] < 1 and plume[-1, 0, 0] == 0
     file = directory / "smoke-journal.json"
-    cloud = {"id": "2-7", "center": [100, 200, 300], "raw": base64.b64encode(journal).decode()}
+    cloud = {"id": "2-7", "color": [180, 129, 50], "center": [100, 200, 300], "raw": base64.b64encode(journal).decode()}
     file.write_text(json.dumps({"version": 1, "frames": [{"tick": 11, "clouds": [cloud]},
                                                         {"tick": 13, "clouds": []}]}), encoding="utf-8")
     tracks = journal_tracks(file, [10, 11, 12, 13])
@@ -368,6 +539,10 @@ def check_smoke_journal(directory):
     folder = directory / "volumes"
     assert import_smoke(scene, folder, True, 4, tracks) == 1
     obj = scene.objects["Smoke volume 1"]
+    assert tuple(obj["mvm_smoke_color"]) == (180, 129, 50)
+    shader = next(node for node in obj.data.materials[0].node_tree.nodes if node.type == 'PRINCIPLED_VOLUME')
+    r, g, b, _ = shader.inputs["Color"].default_value
+    assert r > g > b
     assert obj.users_collection[0].hide_render
     scene.frame_set(1)
     assert obj.hide_viewport
@@ -376,6 +551,32 @@ def check_smoke_journal(directory):
     scene.frame_set(4)
     assert obj.hide_viewport
     assert len(list(folder.rglob('*.png'))) == 4
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    changed = dict(tracks["2-7"][2], density=np.packbits(np.ones((SIDE,) * 3, dtype='u1')).tobytes())
+    states = {1: tracks["2-7"][2], 320: tracks["2-7"][2], 321: changed, 640: tracks["2-7"][2]}
+    assert import_smoke(scene, directory / "packed-smoke", False, 640, {"cloud": states}, pack=True) == 1
+    scene.frame_end = 640
+    output = directory / "smoke.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(output))
+    (directory / "packed-smoke" / "volume-01" / "density.png").unlink()
+    bpy.ops.wm.open_mainfile(filepath=str(output), use_scripts=False)
+    scene = bpy.context.scene
+    material = scene.objects["Smoke volume 1"].data.materials[0]
+    image = bpy.data.images["Smoke density 1"]
+    assert image.packed_file and tuple(image.size) == (272, 272)
+    state = next(node for node in material.node_tree.nodes if node.label == "Recorded smoke state")
+    nodes = material.node_tree.nodes
+    detail = next(node for node in nodes if node.label == "Smoke plume detail")
+    assert detail.noise_dimensions == '4D'
+    assert {"Smoke density", "Edge movement", "Skylight", "Ambient fill"} <= {n.label for n in nodes}
+    for frame, expected in [(1, 0), (320, 0), (321, 1), (639, 1), (640, 0)]:
+        scene.frame_set(frame)
+        seconds = (frame - 1) * scene.render.fps_base / scene.render.fps
+        assert abs(detail.inputs['W'].default_value - seconds * .35) < .0001
+        assert state.outputs[0].default_value == expected, (frame, state.outputs[0].default_value)
+    assert image.pixels[0] == 0 and image.pixels[272 * 136 * 4] == 1
+
     camera = blender_take.camera_frame(11, (0, 0, 0, 0, 0, 0, 90), 1)
     core = np.zeros((SIDE,) * 3, dtype=np.uint8)
     core[12:20, 12:20, 13:19] = 1
@@ -500,6 +701,155 @@ def check_texture_limit(directory):
     assert tuple(large.size) == (4, 2) and len(list((cache / "textures-4").iterdir())) == 1
 
 
+def check_view_textures(directory):
+    """A texture keeps the texels its closest view spreads over the screen, and no more."""
+    from types import SimpleNamespace
+
+    from blender_take_textures import fitted_side, view_texture_needs
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    cache = directory / "view textures"
+    cache.mkdir()
+
+    def panel(name, repeat=None, generated=False):
+        saved = bpy.data.images.new(name, 256, 128, alpha=True)
+        saved.filepath_raw = str(cache / f"{name}.png")
+        saved.file_format = 'PNG'
+        saved.save()
+        bpy.data.images.remove(saved)
+        material = bpy.data.materials.new(name)
+        material.use_nodes = True
+        tree = material.node_tree
+        node = tree.nodes.new('ShaderNodeTexImage')
+        node.image = bpy.data.images.load(str(cache / f"{name}.png"))
+        if repeat:
+            scaled = tree.nodes.new('ShaderNodeVectorMath')
+            scaled["mvm_uv_map"], scaled["mvm_uv_repeat"] = "UVMap", repeat
+            tree.links.new(scaled.outputs['Vector'], node.inputs['Vector'])
+        if generated:
+            coordinates = tree.nodes.new('ShaderNodeTexCoord')
+            tree.links.new(coordinates.outputs['Generated'], node.inputs['Vector'])
+        bpy.ops.mesh.primitive_plane_add(size=2)  # Two metres across one UV unit.
+        bpy.context.object.data.materials.append(material)
+        return bpy.context.object, node.image
+
+    plain, plain_image = panel("plain")
+    tiled, tiled_image = panel("tiled", repeat=4)
+    odd, odd_image = panel("odd", generated=True)
+    # 960 pixels per metre at one metre; the closest camera is four metres above the panels.
+    frames = [SimpleNamespace(position=Vector((0, 0, height)), horizontal_slope=1.0) for height in (10, 4)]
+    needs = view_texture_needs([plain, tiled, odd], frames, 1920, 1.0)
+    reach = 960 * 2 / (4 - math.sqrt(2))  # The panel's far corners are nearer than its centre suggests.
+    assert reach * 0.6 < needs[plain_image] < reach * 1.5, needs[plain_image]
+    assert abs(needs[tiled_image] - needs[plain_image] / 4) < 1e-6
+    assert needs[odd_image] is None
+    assert [fitted_side(need, 2048) for need in (700, 100, 3, None, 5000)] == [1024, 128, 64, 2048, 2048]
+    assert blender_take.limit_map_textures([plain, tiled, odd], [], 0, cache, False,
+                                           {plain_image: 300, tiled_image: 70, odd_image: None}) == 1
+    assert [tuple(image.size) for image in (plain_image, tiled_image, odd_image)] == [(256, 128), (128, 64), (256, 128)]
+    # Shrinking averages the texels, so fine patterns keep their mean instead of aliasing.
+    checker = bpy.data.images.new("checker", 64, 64, alpha=True)
+    pattern = np.indices((64, 64)).sum(0) % 2
+    checker.pixels.foreach_set(np.repeat(pattern[..., None], 4, 2).astype(np.float32).ravel())
+    checker.scale(8, 8)
+    pixels = np.empty(8 * 8 * 4, np.float32)
+    checker.pixels.foreach_get(pixels)
+    assert np.abs(pixels.reshape(-1, 4)[:, 0] - 0.5).max() < 0.05, pixels.reshape(-1, 4)[:, 0]
+
+
+def check_map_fog(directory):
+    """A black wall ten metres away takes half of a fog that ends at twenty."""
+    import blender_take_fog
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+
+    def entity(kind, **properties):
+        return {"kind": kind, "properties": {key: {"value": json.dumps(value)} for key, value in properties.items()}}
+
+    metadata = {"environment": [
+        entity("env_gradient_fog", fogstart=0.0, fogend=20 / 0.0254, fogfalloffexponent=1.0, fogmaxopacity=1.0,
+               fogstrength=1.0, fogcolor=[255, 255, 255], heightfog=False, startdisabled=False),
+        entity("env_gradient_fog", fogstart=0.0, fogend=1.0, fogcolor=[255, 0, 0], startdisabled=True)]}
+    wall = bpy.data.materials.new("wall")
+    wall.use_nodes = True
+    shader = next(node for node in wall.node_tree.nodes if node.type == 'BSDF_PRINCIPLED')
+    shader.inputs['Base Color'].default_value = (0, 0, 0, 1)
+    shader.inputs['Specular IOR Level'].default_value = 0
+    glass = bpy.data.materials.new("glass")
+    glass.use_nodes = True
+    next(node for node in glass.node_tree.nodes if node.type == 'BSDF_PRINCIPLED').inputs['Alpha'].default_value = 0.25
+    bpy.ops.mesh.primitive_plane_add(size=40, rotation=(math.pi / 2, 0, 0))
+    bpy.context.object.data.materials.append(wall)
+    bpy.ops.mesh.primitive_plane_add(size=1, location=(100, 0, 0))
+    bpy.context.object.data.materials.append(glass)
+    camera = bpy.data.cameras.new("view")
+    eye = bpy.data.objects.new("view", camera)
+    eye.location, eye.rotation_euler = (0, -10, 0), (math.pi / 2, 0, 0)
+    scene.collection.objects.link(eye)
+    scene.camera = eye
+    assert blender_take_fog.add_map_fog(scene, metadata, None, 1.0, blender_take.authored_property) == 2
+    assert blender_take_fog.add_map_fog(scene, metadata, None, 1.0, blender_take.authored_property) == 0
+    # The pane stays a quarter opaque: the fog sits on its visible part only.
+    surface = next(n for n in glass.node_tree.nodes if n.type == 'OUTPUT_MATERIAL').inputs['Surface'].links[0].from_node
+    assert surface.type == 'MIX_SHADER' and abs(surface.inputs[0].default_value - 0.25) < 1e-6
+    assert surface.inputs[1].links[0].from_node.type == 'BSDF_TRANSPARENT'
+    assert surface.inputs[2].links[0].from_node.node_tree.name.startswith(blender_take_fog.FOG_GROUP)
+    scene.render.engine = 'BLENDER_EEVEE'
+    scene.render.resolution_x = scene.render.resolution_y = 16
+    scene.render.image_settings.file_format = 'OPEN_EXR'
+    scene.render.filepath = str(directory / "fog.exr")
+    bpy.ops.render.render(write_still=True)
+    image = bpy.data.images.load(scene.render.filepath)
+    pixels = np.empty(16 * 16 * 4, np.float32)
+    image.pixels.foreach_get(pixels)
+    value = float(pixels.reshape(16, 16, 4)[8, 8, 0])
+    assert abs(value - 0.5) < 0.02, value
+    # Cache's sky fog: nothing at its start distance, and thinner above its height start.
+    sky = blender_take_fog.cubemap_fog(entity(
+        "env_cubemap_fog", cubemapfogstartdistance=256.0, cubemapfogenddistance=17636.2,
+        cubemapfogfalloffexponent=1.4, cubemapheightfog=True, cubemapfogheightstart=1900.0,
+        cubemapfogheightend=6285.72, cubemapfogheightexponent=1.0, cubemapfogmaxopacity=1.0),
+        blender_take.authored_property)
+    assert blender_take_fog.cubemap_amount(sky, 256.0, 1700.0) < 1e-4
+    low, high = (blender_take_fog.cubemap_amount(sky, 8946.1, height) for height in (1700.0, 4092.86))
+    assert abs(low - 0.5 ** 1.4) < 1e-3 and abs(high - low / 2) < 1e-3, (low, high)
+
+
+def check_irradiance_albedo():
+    """Baked light must follow a base color that was rebuilt after the light was attached."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    group = bpy.data.node_groups.new(blender_take_lightmaps.GROUND_GROUP, 'ShaderNodeTree')
+    group.interface.new_socket(name="Diffuse colour", in_out='INPUT', socket_type='NodeSocketColor')
+    material = bpy.data.materials.new("pane")
+    material.use_nodes = True
+    tree = material.node_tree
+    shader = next(node for node in tree.nodes if node.type == 'BSDF_PRINCIPLED')
+    light = tree.nodes.new('ShaderNodeGroup')
+    light.node_tree = group
+    dust = tree.nodes.new('ShaderNodeTexImage')
+    tree.links.new(dust.outputs['Color'], shader.inputs['Base Color'])
+    assert blender_take_lightmaps.sync_irradiance_albedo([material]) == 1
+    assert light.inputs['Diffuse colour'].links[0].from_node == dust
+    assert blender_take_lightmaps.sync_irradiance_albedo([material]) == 0
+    from blender_take_layers import restore_lightmapped_layers
+    material["vmat"] = {"ShaderName": "csgo_lightmappedgeneric.vfx",
+                        "IntParams": {"F_LAYERS": 1, "F_FANCY_BLENDING": 1},
+                        "TextureParams": {"g_tLayer2Color": "paint", "g_tBlendModulation": "mask"}}
+    images = {key: bpy.data.images.new(key, 4, 4) for key in ("paint", "mask")}
+    assert restore_lightmapped_layers([material], lambda name: None) == 0
+    assert restore_lightmapped_layers([material], images.get) == 1
+    assert restore_lightmapped_layers([material], images.get) == 0
+    assert images["mask"].colorspace_settings.name == 'Non-Color'
+    assert blender_take_lightmaps.sync_irradiance_albedo([material]) == 1
+    assert light.inputs['Diffuse colour'].links[0].from_node.label == "Lightmapped surface layers"
+    tree.links.remove(shader.inputs['Base Color'].links[0])
+    shader.inputs['Base Color'].default_value = (0.2, 0.3, 0.4, 1)
+    assert blender_take_lightmaps.sync_irradiance_albedo([material]) == 1
+    assert not light.inputs['Diffuse colour'].is_linked
+    assert abs(light.inputs['Diffuse colour'].default_value[1] - 0.3) < 1e-6
+
+
 def check_stationary_lights(directory):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     folder = directory / "stationary"
@@ -559,6 +909,650 @@ def check_stationary_lights(directory):
     values = omni.shade(np.array(((0.0, 0, 0), (0, 0, 200))), np.array(((0.0, 0, 1), (0, 0, 1))))
     assert abs(values[0, 0] - 1) < 1e-6 and not values[1].any(), values
 
+    # The same light only adds its glossy highlight in Blender: its diffuse light is in the atlas.
+    scene = bpy.context.scene
+    lights = {"lights": [dict(barn, identity="barn"), dict(baked, identity="baked")]}
+    assert blender_take.add_stationary_highlights(scene, lights) == 1
+    highlight = next(obj for obj in scene.objects if obj.type == 'LIGHT')
+    assert highlight.data.type == 'SPOT' and highlight.data.diffuse_factor == 0, highlight.data.type
+    assert highlight.data.specular_factor == 1 and highlight["source_light"] == "barn"
+    # Strength 4 at the 100 unit apex distance is 40000 at one unit.
+    assert abs(highlight.data.energy - 4 * math.pi ** 3 * 40000 * 0.0254 ** 2) < 1e-3, highlight.data.energy
+    assert (highlight.location - Vector((0, 0, 200 * 0.0254))).length < 1e-5, highlight.location
+    down = highlight.matrix_world.to_3x3() @ Vector((0, 0, -1))
+    assert (down - Vector((0, 0, -1))).length < 1e-5, down
+    assert abs(highlight.data.spot_size - 2 * math.atan(math.hypot(50, 50) / 100)) < 1e-5
+    assert abs(highlight.data.cutoff_distance - 300 * 0.0254) < 1e-5, highlight.data.cutoff_distance
+
+
+FINISH_PARAMETERS = """
+	float3 g_vColor0 < Default3(0.5, 0.5, 0.5); UiType(Color); Expression(SrgbGammaToLinear(this)); >;
+	int nMode < UiType(Slider); Expression(F_MODE); >;
+	float g_flPaintRoughness < Default(0.6); UiType(Slider); >;
+	float g_flPaintRoughness < Default(0.2); UiType(Slider); >;
+	Texture2D g_tPattern < Channel(RGBA, None(TexturePattern), Linear); OutputFormat(BC7); SrgbRead(false); >;
+	Texture2D g_tPattern < Channel(RGBA, None(TexturePattern), Linear); OutputFormat(BC7); SrgbRead(true); >;
+	float4 g_vPatternTexCoordXform0 < UiType(VectorText); Expression(v0 = floor((g_flPatternTexCoordRotation+.005)*100)/100;
+		v1 = floor((g_flPatternTexCoordScale*(g_bIgnoreWeaponSizeScale || g_flUvScale1)+.005)*100)/100;
+		float4(v4*v1,-v5*v1,0,v1*v4*v9+v1*-v5*v10+(v2-.5))); >;
+	float4 g_vPatternTexCoordXform0 < UiType(VectorText); Expression(v0 = floor((g_flPatternTexCoordRotation+.005)*100)/100;
+		v1 = floor((g_flPatternTexCoordScale*(g_bIgnoreWeaponSizeScale || g_flWeaponLength1/36)+.005)*100)/100;
+		float4(v4*v1,-v5*v1,0,v1*v4*v9+v1*-v5*v10+(v2-.5))); >;
+	float4 g_vPatternTexCoordXform1 < UiType(VectorText); Expression(v0 = floor((g_flPatternTexCoordRotation+.005)*100)/100;
+		v1 = floor((g_flPatternTexCoordScale*(g_bIgnoreWeaponSizeScale || g_flUvScale1)+.005)*100)/100;
+		float4(v5*v1,v4*v1,0,v1*v5*v9+v1*v4*v10+(v2-.5))); >;
+	float4 g_vPatternTexCoordXform1 < UiType(VectorText); Expression(v0 = floor((g_flPatternTexCoordRotation+.005)*100)/100;
+		v1 = floor((g_flPatternTexCoordScale*(g_bIgnoreWeaponSizeScale || g_flWeaponLength1/36)+.005)*100)/100;
+		float4(v5*v1,v4*v1,0,v1*v5*v9+v1*v4*v10+(v2-.5))); >;
+	#if (S_PAINT_STYLE == 1)
+		Texture2D g_tPattern < Channel(RGBA, None(TexturePattern), Linear); OutputFormat(BC7); SrgbRead(false); >;
+	#endif
+	#if (S_PAINT_STYLE == 2)
+		float g_flPaintRoughness < Default(0.2); UiType(Slider); >;
+		float4 g_vPatternTexCoordXform0 < UiType(VectorText); Expression(v0 = floor((g_flPatternTexCoordRotation+.005)*100)/100;
+			v1 = floor((g_flPatternTexCoordScale*(g_bIgnoreWeaponSizeScale || g_flWeaponLength1/36)+.005)*100)/100;
+			float4(v4*v1,-v5*v1,0,v1*v4*v9+v1*-v5*v10+(v2-.5))); >;
+		float4 g_vPatternTexCoordXform1 < UiType(VectorText); Expression(v0 = floor((g_flPatternTexCoordRotation+.005)*100)/100;
+			v1 = floor((g_flPatternTexCoordScale*(g_bIgnoreWeaponSizeScale || g_flWeaponLength1/36)+.005)*100)/100;
+			float4(v5*v1,v4*v1,0,v1*v5*v9+v1*v4*v10+(v2-.5))); >;
+	#endif
+"""
+
+FINISH_VERTEX = """
+#version 460
+struct _1
+{
+    vec4 g_vPatternTexCoordXform0;
+    vec4 g_vPatternTexCoordXform1;
+};
+
+layout(set = 0) uniform _1 _Globals_;
+
+layout(location = 2) in vec2 vTexCoord;
+layout(location = 1) out vec4 output_1;
+
+void main()
+{
+    float _5 = dot(vTexCoord.xy, _Globals_.g_vPatternTexCoordXform0.xy) + _Globals_.g_vPatternTexCoordXform0.w;
+    output_1 = vec4(vTexCoord, _5, dot(vTexCoord.xy, _Globals_.g_vPatternTexCoordXform1.xy) + _Globals_.g_vPatternTexCoordXform1.w);
+}
+"""
+
+FINISH_PIXEL = """
+#version 460
+#if defined(GL_EXT_control_flow_attributes)
+#define SPIRV_CROSS_BRANCH [[dont_flatten]]
+#endif
+struct _2
+{
+    vec3 g_vColor0;
+    float g_flWearAmount;
+    int nMode;
+};
+
+layout(set = 1) uniform _2 _Globals_;
+
+layout(set = 1, binding = 37) uniform texture2D g_tPattern;
+layout(set = 1, binding = 23) uniform sampler g_sTrilinearWrap;
+
+layout(location = 1) in vec4 input_1;
+layout(location = 0) out vec4 output_0;
+
+void main()
+{
+    vec4 _10 = texture(sampler2D(g_tPattern, g_sTrilinearWrap), input_1.zw);
+    vec3 _11;
+    SPIRV_CROSS_BRANCH
+    if (input_1.x < 0.5)
+    {
+        _11 = _Globals_.g_vColor0;
+    }
+    else
+    {
+        _11 = mix(_10.xyz, vec3(1.0), vec3(float(input_1.y > 2.0)));
+    }
+    vec4 _12 = vec4(_11, 1.0);
+    switch (_Globals_.nMode)
+    {
+        case 1:
+        {
+            _12.w = _Globals_.g_flWearAmount;
+            break;
+        }
+        default:
+        {
+            break;
+        }
+    }
+    output_0 = _12;
+}
+"""
+
+
+GLOVE_PARAMETERS = """
+VS
+{
+	float g_fGain < Expression(this*100); >;
+}
+PS
+{
+	float g_fGain < Expression(this*4); >;
+	float g_fFlip < Expression(g_bFlip ? -1 : 1); >;
+	int g_nPick < Default(1); Expression(this-1); >;
+	float4 g_vXform0 < Expression(v0 = g_fTurn*3.14159/180;
+		v1 = cos(v0);
+		float4(v1*g_fScale,-sin(v0),0,(g_vOffset.x-.5))); >;
+	float4x4 g_mTint < Expression(MatrixColorTint2(g_vOffset,1)); >;
+	Texture2D g_tMask < SrgbRead(false); >;
+}
+"""
+
+GLOVE_VERTEX = """
+// SPIR-V source, HLSL reflection with SPIRV-Cross by KhronosGroup
+static float4 output_0;
+struct PS_INPUT
+{
+    float4 output_0 : TEXCOORD0;
+    float4 gl_Position : SV_Position;
+};
+void MainVs_inner()
+{
+    float2 _1 = vPositionSs.xy;
+    output_0 = float4(vTextureCoords.xyxy);
+    gl_Position = float4(_1.x, _1.y, 1.0f, 1.0f);
+}
+"""
+
+GLOVE_PIXEL = """
+#version 460
+const vec2 _5[2] = vec2[](vec2(1.0, 0.25), vec2(2.0, 0.5));
+struct _9
+{
+    float g_fGain;
+    float g_fFlip;
+    int g_nPick;
+    vec4 g_vXform0;
+};
+uniform _9 _Globals_;
+layout(set = 1, binding = 0) uniform texture2D g_tMask;
+layout(set = 1, binding = 1) uniform sampler g_sPoint;
+layout(location = 0) in vec4 input_0;
+layout(location = 0) out vec4 output_0;
+
+void main()
+{
+    float _10[2] = float[](0.0, 0.0);
+    int _11 = 0;
+    for (;;)
+    {
+        if (!(_11 < 2))
+        {
+            break;
+        }
+        vec4 _12 = texture(sampler2D(g_tMask, g_sPoint), input_0.xy);
+        if (_12.x > 0.5)
+        {
+            _10[_11] += _5[_11].y;
+        }
+        _11 = _11 + 1;
+        continue;
+    }
+    float _13;
+    do
+    {
+        if (input_0.x > 0.5)
+        {
+            _13 = _10[0] + _10[1];
+            break;
+        }
+        else
+        {
+            _13 = _10[_Globals_.g_nPick];
+            break;
+        }
+        break; // unreachable workaround
+    } while(false);
+    float _14 = dFdx(input_0.x) * _Globals_.g_fGain;
+    _13 *= _Globals_.g_fFlip;
+    output_0 = vec4(_13, _14, _Globals_.g_vXform0.x, 1.0);
+}
+"""
+
+
+def check_weapon_finishes(directory):
+    import blender_take_skins as skins
+
+    # The game's text formats.
+    document = skins.parse_kv3('<!-- kv3 encoding:text -->\n{ a = 1 b = [ 1.5, resource_name:"x/y.vmat", true, ] '
+                               'c = { d = "e\\"f" } }')
+    assert document == {"a": 1, "b": [1.5, "x/y.vmat", True], "c": {"d": 'e"f'}}
+    items = ('"items_game"\r\n{\r\n\t"paint_kits"\r\n\t{\r\n\t\t"7"\r\n\t\t{\r\n\t\t\t"name"\t\t"first"\r\n\t\t}\r\n\t}\r\n'
+             '\t"sticker_kits"\r\n\t{\r\n\t\t"9"\r\n\t\t{\r\n\t\t\t"name"\t\t"sticker"\r\n\t\t}\r\n\t}\r\n'
+             '\t"paint_kits"\r\n\t{\r\n\t\t"9"\r\n\t\t{\r\n\t\t\t"name"\t\t"second"\r\n'
+             '\t\t\t"composite_material_path"\t\t"weapons/paints/set/second.vcompmat"\r\n\t\t}\r\n\t}\r\n}\r\n')
+    assert skins.find_paint_kit(items, 9)["name"] == "second" and skins.find_paint_kit(items, 8) is None
+    assert skins.recipe_resource(skins.find_paint_kit(items, 7)) == "weapons/paints/legacy/first.vcompmat"
+    assert skins.recipe_resource(skins.find_paint_kit(items, 9)) == "weapons/paints/set/second.vcompmat"
+
+    # The seed always places a pattern the same way, inside the recipe's limits.
+    first, again, other = (skins.UniformRandomStream(seed) for seed in (661, 661, 662))
+    rolled = [first.uniform(-50.0, -70.0) for _ in range(40)]
+    assert rolled == [again.uniform(-50.0, -70.0) for _ in range(40)] != [other.uniform(-50.0, -70.0) for _ in range(40)]
+    assert all(-70.0 <= value <= -50.0 for value in rolled) and len(set(rolled)) == 40
+
+    def procedure(**fields):
+        return {"m_Points": [{"m_vecCompositeMaterialAssemblyProcedures": [fields]}]}
+
+    def variable(name, kind, **fields):
+        return dict(m_strName=name, m_nVariableType="LOOSE_VARIABLE_TYPE_" + kind, **fields)
+
+    def container(kind, alias, **fields):
+        return dict(m_nCompositeMaterialInputContainerSourceType="CONTAINER_SOURCE_TYPE_" + kind, m_strAlias=alias, **fields)
+
+    def copy_keys(source):
+        return dict(m_nMutatorCommandType="COMP_MAT_PROPERTY_MUTATOR_COPY_MATCHING_KEYS",
+                    m_strCopyMatchingKeys_InputContainerSrc=source)
+
+    separate = dict(m_nMutatorCondition="COMP_MAT_MUTATOR_CONDITION_INPUT_CONTAINER_VALUE_EQUALS",
+                    m_strMutatorConditionContainerName="composite_inputs",
+                    m_strMutatorConditionContainerVarName="F_SEPARATE_CHANNEL_INPUTS",
+                    m_strMutatorConditionContainerVarValue="1")
+    documents = {
+        "shared.vcompmat": procedure(
+            m_vecMatchFilters=[dict(m_nCompositeMaterialMatchFilterType="MATCH_FILTER_MATERIAL_ATTRIBUTE_EXISTS",
+                                    m_strMatchFilter="composite_inputs"),
+                               dict(m_nCompositeMaterialMatchFilterType="MATCH_FILTER_MATERIAL_NAME_SUBSTR",
+                                    m_strMatchFilter="sticker_gaps", m_bPassWhenTrue=False)],
+            m_vecCompositeInputContainers=[
+                container("TARGET_MATERIAL", "target"),
+                container("MATERIAL_FROM_TARGET_ATTR", "composite_inputs", m_strAttrName="composite_inputs"),
+                container("SPECIFIC_MATERIAL", "paint", m_strSpecificContainerMaterial="placeholder.vmat"),
+                container("LOOSE_VARIABLES", "econ_instance", m_vecLooseVariables=[
+                    variable("g_nRandomSeed", "INTEGER1", m_nValueIntX=0),
+                    variable("g_flWearAmount", "FLOAT1", m_flValueFloatX=0.0)])],
+            m_vecPropertyMutators=[
+                dict(m_nMutatorCommandType="COMP_MAT_PROPERTY_MUTATOR_CONDITIONAL_MUTATORS", m_vecConditionalMutators=[
+                    dict(m_nMutatorCommandType="COMP_MAT_PROPERTY_MUTATOR_RANDOM_ROLL_INPUT_VARIABLES",
+                         m_strRandomRollInputVars_SeedInputVar="econ_instance.g_nRandomSeed",
+                         m_vecRandomRollInputVars_InputVarsToRoll=["econ_instance.g_vPatternTexCoordOffset.xy",
+                                                                   "econ_instance.g_flPatternTexCoordRotation.x",
+                                                                   "missing.g_flScale.x"])]),
+                dict(m_nMutatorCommandType="COMP_MAT_PROPERTY_MUTATOR_INIT", m_strInitWith_Container="target"),
+                dict(m_nMutatorCommandType="COMP_MAT_PROPERTY_MUTATOR_GENERATE_TEXTURE",
+                     m_strGenerateTexture_TargetParam="g_tColor", m_strGenerateTexture_InitialContainer="paint",
+                     m_vecTexGenInstructions=[
+                         copy_keys("composite_inputs"), copy_keys("econ_instance"),
+                         dict(m_nMutatorCommandType="COMP_MAT_PROPERTY_MUTATOR_SET_VALUE", m_vecConditions=[separate],
+                              m_nSetValue_Value=variable("F_SEPARATE_CHANNEL_INPUTS", "INTEGER1", m_nValueIntX=1)),
+                         dict(m_nMutatorCommandType="COMP_MAT_PROPERTY_MUTATOR_COPY_PROPERTY",
+                              m_strCopyProperty_InputContainerSrc="target",
+                              m_strCopyProperty_InputContainerProperty="g_tMetalness",
+                              m_strCopyProperty_TargetProperty="g_tSubstrate")]),
+                dict(m_nMutatorCommandType="COMP_MAT_PROPERTY_MUTATOR_COPY_PROPERTY",
+                     m_strCopyProperty_InputContainerSrc="paint", m_strCopyProperty_InputContainerProperty="g_flPearlescentScale",
+                     m_strCopyProperty_TargetProperty="g_flPearlescentScale")]),
+        "kit.vcompmat": procedure(
+            m_vecCompMatIncludes=["shared.vcompmat"],
+            m_vecCompositeInputContainers=[
+                container("LOOSE_VARIABLES", "econ_instance", m_vecLooseVariables=[
+                    variable("g_flPatternTexCoordRotation", "FLOAT1", m_bHasFloatBounds=True, m_flValueFloatX=-50.0,
+                             m_flValueFloatX_Min=-50.0, m_flValueFloatX_Max=-70.0),
+                    variable("g_vPatternTexCoordOffset", "FLOAT2", m_bHasFloatBounds=True, m_flValueFloatX_Min=0.0,
+                             m_flValueFloatX_Max=0.0, m_flValueFloatY_Min=0.0, m_flValueFloatY_Max=1.0)]),
+                container("SPECIFIC_MATERIAL", "paint", m_strSpecificContainerMaterial="paint.vmat")]),
+    }
+
+    def material(name, attributes=(), **values):
+        return skins.Material(dict(
+            m_materialName=name, m_shaderName="paint.vfx",
+            m_intParams=[dict(m_name=key, m_nValue=value) for key, value in values.items() if isinstance(value, int)],
+            m_floatParams=[dict(m_name=key, m_flValue=value) for key, value in values.items() if isinstance(value, float)],
+            m_textureParams=[dict(m_name=key, m_pValue=value) for key, value in values.items() if isinstance(value, str)],
+            m_stringAttributes=[dict(m_name=key, m_value=value) for key, value in attributes]))
+
+    materials = {
+        "paint.vmat": material("paint.vmat", F_PAINT_STYLE=4, g_tMasks="default_masks.vtex", g_flPearlescentScale=0.4),
+        "inputs.vmat": material("inputs.vmat", F_SEPARATE_CHANNEL_INPUTS=1, g_tMasks="weapon_masks.vtex", g_flUvScale1=0.5),
+    }
+    weapon = material("weapon.vmat", (("composite_inputs", "inputs.vmat"),), g_tMetalness="weapon_rough.vtex")
+    recipe = skins.load_recipe("kit.vcompmat", documents.__getitem__)
+    outcome = skins.run_recipe(recipe, weapon, materials.__getitem__, 661, 0.25)
+    job = outcome["jobs"]["g_tColor"]
+    assert job["material"] == "paint.vmat" and outcome["properties"]["g_flPearlescentScale"] == 0.4
+    values = job["values"]
+    assert values["g_nRandomSeed"] == 661 and values["g_flWearAmount"] == 0.25 and values["F_PAINT_STYLE"] == 4
+    assert values["g_tMasks"] == "weapon_masks.vtex" and values["F_SEPARATE_CHANNEL_INPUTS"] == 1
+    assert values["g_tSubstrate"] == "weapon_rough.vtex"
+    # The rolls follow the recipe's order: offset x, offset y, then rotation, each inside its own limits.
+    expected = skins.UniformRandomStream(661)
+    assert values["g_vPatternTexCoordOffset"] == (expected.uniform(0.0, 0.0), expected.uniform(0.0, 1.0))
+    assert values["g_flPatternTexCoordRotation"] == expected.uniform(-50.0, -70.0)
+    assert skins.run_recipe(recipe, weapon, materials.__getitem__, 662, 0.25)["jobs"]["g_tColor"]["values"][
+        "g_flPatternTexCoordRotation"] != values["g_flPatternTexCoordRotation"]
+    assert skins.run_recipe(recipe, material("plain.vmat"), materials.__getitem__, 1, 0.0) is None
+    assert skins.run_recipe(recipe, material("weapon_sticker_gaps.vmat", (("composite_inputs", "inputs.vmat"),)),
+                            materials.__getitem__, 1, 0.0) is None
+
+    # A glove recipe reads which hand a material is from the material itself. The right hand rolls its
+    # placement from a second seed the recording does not hold, so it stays unrolled and is reported.
+    def worn_on(name, value, **fields):
+        return dict(m_nMutatorCondition="COMP_MAT_MUTATOR_CONDITION_INPUT_CONTAINER_VALUE_EQUALS",
+                    m_strMutatorConditionContainerName=name, m_strMutatorConditionContainerVarName=name,
+                    m_strMutatorConditionContainerVarValue=value, **fields)
+
+    def rolled_from(seed, **fields):
+        return dict(m_nMutatorCommandType="COMP_MAT_PROPERTY_MUTATOR_RANDOM_ROLL_INPUT_VARIABLES",
+                    m_strRandomRollInputVars_SeedInputVar="econ_instance." + seed,
+                    m_vecRandomRollInputVars_InputVarsToRoll=["placed.g_fTurn.x"], **fields)
+
+    documents["glove.vcompmat"] = procedure(
+        m_vecCompositeInputContainers=[
+            container("SPECIFIC_MATERIAL", "paint", m_strSpecificContainerMaterial="paint.vmat"),
+            container("VARIABLE_FROM_TARGET_ATTR", "left", m_strAttrNameForVar="left"),
+            container("VARIABLE_FROM_TARGET_ATTR", "second", m_strAttrNameForVar="second"),
+            container("LOOSE_VARIABLES", "econ_instance", m_vecLooseVariables=[
+                variable("g_nRandomSeed", "INTEGER1", m_nValueIntX=0), variable("g_nRandomSeedAlt", "INTEGER1", m_nValueIntX=0)]),
+            container("LOOSE_VARIABLES", "placed", m_vecLooseVariables=[
+                variable("g_fTurn", "FLOAT1", m_bHasFloatBounds=True, m_flValueFloatX=0.0, m_flValueFloatX_Min=0.0,
+                         m_flValueFloatX_Max=360.0),
+                variable("g_fMirrored", "FLOAT1", m_flValueFloatX=7.0), variable("g_fSide", "FLOAT1", m_flValueFloatX=0.0)])],
+        m_vecPropertyMutators=[
+            rolled_from("g_nRandomSeed", m_vecConditions=[worn_on("second", "1", m_bPassWhenTrue=False)]),
+            rolled_from("g_nRandomSeedAlt", m_vecConditions=[worn_on("second", "1")]),
+            dict(m_nMutatorCommandType="COMP_MAT_PROPERTY_MUTATOR_COPY_PROPERTY", m_vecConditions=[worn_on("left", "1")],
+                 m_strCopyProperty_InputContainerSrc="placed", m_strCopyProperty_InputContainerProperty="g_fMirrored",
+                 m_strCopyProperty_TargetProperty="placed.g_fSide"),
+            dict(m_nMutatorCommandType="COMP_MAT_PROPERTY_MUTATOR_GENERATE_TEXTURE",
+                 m_strGenerateTexture_TargetParam="g_tColor", m_strGenerateTexture_InitialContainer="paint",
+                 m_vecTexGenInstructions=[copy_keys("placed")])])
+    glove_recipe = skins.load_recipe("glove.vcompmat", documents.__getitem__)
+    hand = skins.Material(dict(m_materialName="left.vmat", m_intAttributes=[dict(m_name="left", m_nValue=1)]))
+    left = skins.run_recipe(glove_recipe, hand, materials.__getitem__, 9, 0.0)
+    assert left["unrolled"] == [] and left["jobs"]["g_tColor"]["values"]["g_fSide"] == 7.0
+    assert left["jobs"]["g_tColor"]["values"]["g_fTurn"] == skins.UniformRandomStream(9).uniform(0.0, 360.0)
+    other = skins.Material(dict(m_materialName="right.vmat", m_floatAttributes=[dict(m_name="second", m_flValue=1.0)]))
+    right = skins.run_recipe(glove_recipe, other, materials.__getitem__, 9, 0.0)
+    assert right["unrolled"] == ["g_nRandomSeedAlt"]
+    assert right["jobs"]["g_tColor"]["values"]["g_fTurn"] == 0.0 and right["jobs"]["g_tColor"]["values"]["g_fSide"] == 0.0
+
+    # Shader parameters: the declaration that belongs to the variant decides defaults, color space and scale.
+    parameters = skins.ShaderParameters(FINISH_PARAMETERS)
+    assert parameters.default("g_flPaintRoughness", {"S_PAINT_STYLE": 2}) == (0.2,)
+    assert parameters.default("g_flPaintRoughness", {"S_PAINT_STYLE": 6}) == (0.6,)
+    assert not parameters.reads_srgb("g_tPattern", {"S_PAINT_STYLE": 1}) and parameters.reads_srgb("g_tPattern", {"S_PAINT_STYLE": 6})
+    identity = skins.texcoord_transform(0.0, 1.0, 0.0, 0), skins.texcoord_transform(0.0, 1.0, 0.0, 1)
+    assert np.allclose(identity, ((1, 0, 0, 0), (0, 1, 0, 0)), atol=1e-6)
+    quarter = skins.texcoord_transform(90.0, 1.0, 0.0, 0), skins.texcoord_transform(90.0, 1.0, 0.0, 1)
+    turned = [float(np.dot((0.5, 0.5), row[:2]) + row[3]) % 1.0 for row in quarter]
+    assert np.allclose(turned, (0.5, 0.5), atol=1e-5)  # A repeating pattern turns about the middle of the texture.
+    shared = dict(g_flPatternTexCoordScale=2.0, g_flUvScale1=0.5, g_flWeaponLength1=9.0)
+    by_uv = skins.Uniforms(dict(shared, F_PAINT_STYLE=6), parameters, {"S_PAINT_STYLE": 6})
+    by_length = skins.Uniforms(dict(shared, F_PAINT_STYLE=2), parameters, {"S_PAINT_STYLE": 2})
+    ignored = skins.Uniforms(dict(shared, F_PAINT_STYLE=2, g_bIgnoreWeaponSizeScale=1), parameters, {"S_PAINT_STYLE": 2})
+    assert np.allclose(by_uv.get("g_vPatternTexCoordXform0")[:2], (1.0, 0.0), atol=1e-6)
+    assert np.allclose(by_length.get("g_vPatternTexCoordXform0")[:2], (0.5, 0.0), atol=1e-6)
+    assert np.allclose(ignored.get("g_vPatternTexCoordXform0")[:2], (2.0, 0.0), atol=1e-6)
+
+    # Texture sampling blends neighbours and wraps or clamps at the edge.
+    ramp = np.zeros((1, 2, 4), dtype=np.float32)
+    ramp[0, 1] = 1.0
+    wrapped, clamped = skins.Texture(ramp, ("wrap", "wrap")), skins.Texture(ramp, ("clamp", "clamp"))
+    assert np.allclose(skins.sample(wrapped, [(0.25, 0.5), (0.5, 0.5), (0.0, 0.5)])[:, 0], (0.0, 0.5, 0.5), atol=1e-6)
+    assert np.allclose(skins.sample(clamped, [(0.0, 0.5), (1.0, 0.5)])[:, 0], (0.0, 1.0), atol=1e-6)
+
+    # The shader runs for every texel: a branch per texel, a switch on a setting, a sampled sRGB texture.
+    requested = []
+
+    def load_pixels(resource):
+        requested.append(resource)
+        return np.full((2, 2, 4), (0.2, 0.4, 0.6, 1.0), dtype=np.float32)
+
+    settings = dict(F_PAINT_STYLE=6, F_MODE=1, g_vColor0=(1.0, 0.4, 0.0, 1.0), g_flWearAmount=0.25,
+                    g_tPattern="pattern.vtex", g_flPatternTexCoordScale=2.0, g_flUvScale1=0.5)
+    painted = skins.evaluate_shader(FINISH_VERTEX, FINISH_PIXEL, settings, parameters, load_pixels, size=4, rows=3)
+    assert requested == ["pattern.vtex"] and painted.shape == (4, 4, 4) and painted.dtype == np.uint8
+    assert (painted[:, :2] == (255, 102, 0, 64)).all() and (painted[:, 2:] == (51, 102, 153, 64)).all()
+    plain = skins.evaluate_shader(FINISH_VERTEX, FINISH_PIXEL, dict(settings, F_MODE=0), parameters, load_pixels, size=4)
+    assert (plain[..., 3] == 255).all()
+    for broken in (FINISH_PIXEL.replace("mix(", "refract("), FINISH_PIXEL.replace("output_0 = _12;", "discard;")):
+        try:
+            skins.evaluate_shader(FINISH_VERTEX, broken, settings, parameters, load_pixels, size=4)
+        except skins.Unsupported:
+            pass
+        else:
+            raise AssertionError("A shader the evaluator can not run was painted anyway")
+    try:
+        skins.evaluate_shader(FINISH_VERTEX, FINISH_PIXEL, dict(settings, g_tPattern=None), parameters, load_pixels, size=4)
+    except skins.Unsupported:
+        pass
+    else:
+        raise AssertionError("A paint without its pattern texture was painted anyway")
+
+    # The glove shader: its pixel stage has its own formulas, a vertex stage that only passes the texture
+    # coordinates on, lists, counted loops, blocks left early, point sampling and screen-space derivatives.
+    glove_parameters = skins.ShaderParameters(GLOVE_PARAMETERS)
+    glove_settings = dict(g_fGain=0.5, g_bFlip=0, g_fTurn=0.0, g_fScale=0.5, g_vOffset=(0.75, 0.0, 0.0, 0.0),
+                          g_tMask="mask.vtex")
+    assert skins.Uniforms(glove_settings, glove_parameters, {}).get("g_fGain") == 2.0
+    assert skins.Uniforms(dict(glove_settings, g_bFlip=1), glove_parameters, {}).get("g_fFlip") == -1
+    assert skins.Uniforms(glove_settings, glove_parameters, {}).get("g_nPick") == 0
+    assert np.allclose(skins.Uniforms(glove_settings, glove_parameters, {}).get("g_vXform0"), (0.5, 0.0, 0.0, 0.25))
+    try:
+        skins.Uniforms(glove_settings, glove_parameters, {}).get("g_mTint")
+    except skins.Unsupported:
+        pass
+    else:
+        raise AssertionError("A formula the evaluator does not know was given a value")
+
+    def load_mask(resource):
+        mask = np.zeros((2, 2, 4), dtype=np.float32)
+        mask[:, 1] = 1.0
+        return mask
+
+    gloved = skins.evaluate_shader(GLOVE_VERTEX, GLOVE_PIXEL, glove_settings, glove_parameters, load_mask, size=4, rows=3)
+    stored = np.rint(skins.linear_to_srgb(np.array([[0.0, 0.5, 0.5], [0.75, 0.5, 0.5]])) * 255)
+    assert (np.abs(gloved[:, :2, :3] - stored[0]) <= 1).all() and (np.abs(gloved[:, 2:, :3] - stored[1]) <= 1).all(), gloved
+    for broken in (GLOVE_VERTEX.replace("vTextureCoords.xyxy", "vTextureCoords.xyxy * 2.0f"),
+                   GLOVE_PIXEL.replace("if (!(_11 < 2))", "if (!(_11 < 2000))")):
+        try:
+            skins.evaluate_shader(broken if "MainVs" in broken else GLOVE_VERTEX,
+                                  GLOVE_PIXEL if "MainVs" in broken else broken, glove_settings, glove_parameters,
+                                  load_mask, size=4)
+        except (skins.Unsupported, IndexError):
+            pass
+        else:
+            raise AssertionError("A glove shader the evaluator can not run was painted anyway")
+
+    # The stored texture reads back unchanged, top row first.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    marked = painted.copy()
+    marked[0, 0] = (10, 20, 30, 255)
+    files = {"g_tColor": directory / "finish-color.png", "g_tMetalness": directory / "finish-surface.png", "kit": "test_kit"}
+    skins.write_png(files["g_tColor"], marked)
+    skins.write_png(files["g_tMetalness"], painted)
+    read = skins.read_image_pixels(files["g_tColor"])
+    assert np.array_equal(np.rint(read * 255).astype(np.uint8), marked)
+
+    # The painted textures go on a copy, assigned to the one model that carries the finish.
+    source = bpy.data.materials.new("pist_glock18")
+    source.use_nodes = True
+    source["vmat"] = {"Name": "weapon.vmat"}
+    shader = next(node for node in source.node_tree.nodes if node.type == 'BSDF_PRINCIPLED')
+    color = source.node_tree.nodes.new('ShaderNodeTexImage')
+    color.image = bpy.data.images.new("plain color", 2, 2)
+    coordinates = source.node_tree.nodes.new('ShaderNodeUVMap')
+    tint = source.node_tree.nodes.new('ShaderNodeMix')
+    tint.data_type = 'RGBA'
+    source.node_tree.links.new(coordinates.outputs['UV'], color.inputs['Vector'])
+    source.node_tree.links.new(color.outputs['Color'], tint.inputs['A'])
+    source.node_tree.links.new(tint.outputs['Result'], shader.inputs['Base Color'])
+    mesh = bpy.data.meshes.new("glock")
+    mesh.materials.append(source)
+
+    def weapon_instance(name, finish):
+        root = bpy.data.objects.new(name, None)
+        part = bpy.data.objects.new(name + " body", mesh)
+        part.parent = root
+        for obj in (root, part):
+            bpy.context.scene.collection.objects.link(obj)
+        root["source_role"] = "weapon"
+        if finish:
+            root["source_finish"] = json.dumps(finish)
+        return root, part
+
+    finish = {"item": 4, "paintKit": 9, "seed": 661, "wear": 0.25}
+    (skinned, skinned_part), (twin, twin_part), (stock, stock_part), (unknown, unknown_part) = (
+        weapon_instance("skinned", finish), weapon_instance("twin", finish), weapon_instance("stock", None),
+        weapon_instance("unknown", dict(finish, paintKit=8)))
+    bpy.context.view_layer.update()
+    baked = []
+
+    def bake(assets, material_name, wanted, size, glove):
+        baked.append((material_name, wanted["paintKit"], wanted["seed"], glove))
+        if wanted["paintKit"] == 8:
+            raise skins.Unsupported("paint kit 8 is not in the installed game")
+        return files
+
+    with patch.object(skins, "bake_finish", bake):
+        count, notes = skins.apply_finishes([skinned, twin, stock, unknown], None)
+    assert count == 2 and baked == [("weapon.vmat", 9, 661, False), ("weapon.vmat", 8, 661, False)]
+    assert len(notes) == 1 and "paint kit 8" in notes[0] and "unknown" in notes[0]
+    repainted = skinned_part.material_slots[0].material
+    assert repainted is not source and repainted is twin_part.material_slots[0].material
+    assert skinned_part.material_slots[0].link == 'OBJECT' and mesh.materials[0] is source
+    assert stock_part.material_slots[0].material is source and unknown_part.material_slots[0].material is source
+    assert color.image.name == "plain color"   # The shared material keeps the plain weapon.
+    tree = repainted.node_tree
+    new_shader = next(node for node in tree.nodes if node.type == 'BSDF_PRINCIPLED')
+    images = {Path(node.image.filepath).name: node for node in tree.nodes if node.type == 'TEX_IMAGE'}
+    assert set(images) == {"finish-color.png", "finish-surface.png"}
+    surface = images["finish-surface.png"]
+    assert surface.image.colorspace_settings.name == 'Non-Color' and surface.image.alpha_mode == 'CHANNEL_PACKED'
+    assert surface.inputs['Vector'].links[0].from_node.type == 'UVMAP'
+    assert new_shader.inputs['Roughness'].links[0].from_socket.name == 'Red'
+    assert new_shader.inputs['Metallic'].links[0].from_socket.name == 'Green'
+    assert new_shader.inputs['Roughness'].links[0].from_node.inputs['Color'].links[0].from_node == surface
+    assert repainted["mvm_finish"] == "test_kit seed 661"
+
+
+def check_cloth_shading():
+    from blender_take_characters import restore_cloth_shading
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def character(name, cloth=1, shader_name="csgo_character.vfx"):
+        material = bpy.data.materials.new(name)
+        material.use_nodes = True
+        material["vmat"] = {"ShaderName": shader_name, "IntParams": {"F_CLOTH_SHADING": cloth},
+                            "FloatParams": {"g_flSheenScale": 0.5},
+                            "VectorParams": {"g_flSheenTintColor": [1.0, 0.5, 0.25, 0.0]},
+                            "TextureParams": {"g_tMetalness": "characters/test/legs_metal.vtex"}}
+        return material
+
+    cloth, plain, prop = character("legs"), character("visor", cloth=0), character("crate", shader_name="csgo_complex.vfx")
+    shader = next(node for node in cloth.node_tree.nodes if node.type == 'BSDF_PRINCIPLED')
+    color = cloth.node_tree.nodes.new('ShaderNodeTexImage')
+    coordinates = cloth.node_tree.nodes.new('ShaderNodeUVMap')
+    cloth.node_tree.links.new(coordinates.outputs['UV'], color.inputs['Vector'])
+    cloth.node_tree.links.new(color.outputs['Color'], shader.inputs['Base Color'])
+    shader.inputs['Roughness'].default_value = 0.7
+    requested = []
+
+    def load(resource):
+        requested.append(resource)
+        return bpy.data.images.new("mask", 2, 2)
+
+    assert restore_cloth_shading(bpy.data.materials, load) == 1 and requested == ["characters/test/legs_metal.vtex"]
+    assert "mvm_cloth" in cloth and "mvm_cloth" not in plain and "mvm_cloth" not in prop
+    mask = next(node for node in cloth.node_tree.nodes if node.type == 'TEX_IMAGE' and node != color)
+    assert mask.image.colorspace_settings.name == 'Non-Color' and mask.image.alpha_mode == 'CHANNEL_PACKED'
+    assert mask.inputs['Vector'].links[0].from_node == coordinates  # The mask follows the color's UVs.
+    # Gloss is 0.5 * (1 - cloth), sheen weight is cloth = blue * (1 - green).
+    gloss = shader.inputs['Specular IOR Level'].links[0].from_node
+    assert gloss.operation == 'MULTIPLY' and gloss.inputs[1].default_value == 0.5
+    weight = shader.inputs['Sheen Weight'].links[0].from_node
+    assert weight.operation == 'MULTIPLY' and gloss.inputs[0].links[0].from_node.inputs[1].links[0].from_node == weight
+    channels = weight.inputs[0].links[0].from_node
+    assert weight.inputs[0].links[0].from_socket.name == 'Blue' and channels.inputs['Color'].links[0].from_node == mask
+    without_metal = weight.inputs[1].links[0].from_node
+    assert without_metal.operation == 'SUBTRACT' and without_metal.inputs[1].links[0].from_socket.name == 'Green'
+    assert abs(shader.inputs['Sheen Roughness'].default_value - 0.7) < 1e-6
+    # The sheen color is min(1, tint * scale * sqrt(albedo)).
+    limit = shader.inputs['Sheen Tint'].links[0].from_node
+    tint = limit.inputs[0].links[0].from_node
+    root = tint.inputs[0].links[0].from_node
+    assert limit.operation == 'MINIMUM' and tint.operation == 'MULTIPLY' and root.operation == 'POWER'
+    assert np.allclose(tint.inputs[1].default_value, (0.5, 0.25, 0.125)) and root.inputs[0].links[0].from_node == color
+    assert np.allclose(root.inputs[1].default_value, 0.5)
+    assert restore_cloth_shading(bpy.data.materials, load) == 0  # Already rebuilt.
+
+
+def check_light_probes():
+    import blender_take_lightprobes as probes
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def volume(origin, level, atlas_z):
+        values = {"lightprobetexture": 'resource_name:"maps/test/lightmaps/probes.vtex"', "box_mins": "[ -100.0, -100.0, 0.0 ]",
+                  "box_maxs": "[ 100.0, 100.0, 200.0 ]", "light_probe_size_x": "2", "light_probe_size_y": "2",
+                  "light_probe_size_z": "2", "light_probe_atlas_x": "0", "light_probe_atlas_y": "0",
+                  "light_probe_atlas_z": str(atlas_z), "indoor_outdoor_level": str(level)}
+        return {"kind": "env_combined_light_probe_volume", "origin": origin, "angles": [0, 0, 0],
+                "properties": {name: {"value": value} for name, value in values.items()}}
+
+    metadata = {"environment": [volume([0, 0, 0], 0, 0), volume([1000, 0, 0], 0, 2), {"kind": "env_cs_place"}]}
+    volumes = probes.authored_volumes(metadata)
+    assert len(volumes) == 2 and volumes[0].texture == "maps/test/lightmaps/probes.vtex"
+    assert probes.choose_volume(volumes, (10, 0, 50)) is volumes[0]
+    assert probes.choose_volume(volumes, (700, 0, 50)) is volumes[1]  # Outside both: the nearest.
+    indoor = probes.ProbeVolume(volume([0, 0, 0], 1, 0))
+    assert probes.choose_volume([volumes[0], indoor], (10, 0, 50)) is indoor
+
+    # Four probe layers per face. Face f of layer z holds f + 1 in red and z in green; blue rises with x.
+    pixels = np.zeros((24, 2, 2, 3), np.float16)
+    for face in range(6):
+        for layer in range(4):
+            pixels[face * 4 + layer, :, :, 0] = face + 1
+            pixels[face * 4 + layer, :, :, 1] = layer
+            pixels[face * 4 + layer, :, 1, 2] = 1
+    texture = probes.ProbeTexture(pixels)
+    sampler = probes.ProbeSampler(volumes, {volumes[0].texture: texture})
+    faces = sampler.cube((0, 0, 100))  # The middle of the first volume, between its two layers.
+    assert np.allclose(faces[:, 0], range(1, 7)) and np.allclose(faces[:, 1], 0.5), faces
+    assert np.allclose(faces[:, 2], 0.5), faces
+    assert np.allclose(sampler.cube((99, 0, 199))[:, 1:], (1, 1)), sampler.cube((99, 0, 199))
+    assert np.allclose(sampler.cube((1000, 0, 1))[:, 1], 2)  # The second volume starts two layers in.
+    assert np.allclose(sampler.cube((5000, 0, -50))[:, 1:], (2, 1))  # Clamped to its nearest probe.
+    assert np.allclose(probes.ambient(faces, (0, 0, 1)), faces[2])
+    assert np.allclose(probes.ambient(faces, (-1, 0, 0)), faces[3])
+    assert np.allclose(probes.ambient(faces, (0.6, -0.8, 0)), 0.36 * faces[0] + 0.64 * faces[4])
+
+    scene = bpy.context.scene
+    mesh = bpy.data.meshes.new("leaf")
+    mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+    material = bpy.data.materials.new("leaf")
+    material.use_nodes = True
+    shader = next(node for node in material.node_tree.nodes if node.type == 'BSDF_PRINCIPLED')
+    shader.inputs['Base Color'].default_value = (0.2, 0.4, 0.6, 1)
+    image = bpy.data.images.new("atlas", 4, 4)
+    blender_take_lightmaps.apply_irradiance(material, blender_take_lightmaps.ground_irradiance_group(image, 'OBJECT'))
+    mesh.materials.append(material)
+    prop = bpy.data.objects.new("prop", mesh)
+    shared = bpy.data.objects.new("shares the material", mesh)
+    for obj in (prop, shared):
+        scene.collection.objects.link(obj)
+    # The triangle's box is centred on Blender (2.54, 0, 2.54) m, which is Source (0, 100, 100).
+    prop.location = (2.54 - 0.5, -0.5, 2.54)
+    to_source = blender_take.SOURCE_TO_BLENDER.transposed() * (1 / blender_take.SOURCE_UNIT)
+    lit = probes.light_from_probes(scene, sampler, [prop], [], [], (), lambda place: tuple(to_source @ place))
+    assert lit == 2, lit  # The prop, and the object that would otherwise read an empty cube.
+    assert np.allclose(prop[probes.PROBE_FACES[4]], (5, 0.5, 0.5), atol=0.01), list(prop[probes.PROBE_FACES[4]])
+    assert probes.PROBE_FACES[0] in shared
+    node = next(n for n in material.node_tree.nodes if n.type == 'GROUP')
+    assert node.node_tree.name == probes.PROBE_GROUP
+    assert shader.inputs['Emission Color'].links[0].from_socket == node.outputs['Irradiance']
+    assert tuple(node.inputs['Diffuse colour'].default_value)[:3] == tuple(shader.inputs['Base Color'].default_value)[:3]
+
 
 def check_post_processing(directory):
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -577,7 +1571,15 @@ def check_post_processing(directory):
     text += (f"m_bHasColorCorrection = true\nm_nColorCorrectionVolumeDim = {size}\n"
              f"m_colorCorrectionVolumeData = \n#[\n{table.hex(' ')}\n]\n")
     parsed = blender_take_postprocess.parse_post_process(text)
-    assert parsed == {"curve": curve, "lut": table, "size": size}
+    assert parsed == {"curve": curve, "lut": table, "size": size, "bloom": None, "vignette": False}
+    glow_text = text + ("m_bHasBloomParams = true\nm_bloomParams = \n\t{\n\t\tm_flBloomStrength = 0.0\n"
+                        "\t\tm_flScreenBloomStrength = 0.5\n\t\tm_flBlurBloomStrength = 0.0\n"
+                        "\t\tm_flBloomThreshold = 0.1\n\t\tm_flBloomThresholdWidth = 0.2\n"
+                        "\t\tm_flBlurWeight = \n\t\t[\n\t\t\t0.5, 0.25, 0.25, 0.0,\n\t\t\t0.0,\n\t\t]\n\t}\n"
+                        "m_bHasVignetteParams = true\nm_flVignetteStrength = -0.4\n")
+    glowing = blender_take_postprocess.parse_post_process(glow_text)
+    assert glowing["vignette"] and glowing["bloom"] == {
+        "add": 0.0, "screen": 0.5, "blur": 0.0, "threshold": 0.1, "width": 0.2, "weights": [0.5, 0.25, 0.25, 0.0, 0.0]}
 
     scene = bpy.context.scene
     scene.render.engine = 'BLENDER_EEVEE'
@@ -601,10 +1603,28 @@ def check_post_processing(directory):
     def curved(x):
         return (x * (x * 0.15 + 0.05) + 0.004) / (x * (x * 0.15 + 0.5) + 0.06) - 0.02 / 0.3
 
-    for value, shown in zip(color, image.pixels[:3]):
+    def displayed(value):
         linear = curved(min(value * 2.8, 16)) / curved(16)
-        expected = linear * 12.92 if linear <= 0.0031308 else 1.055 * linear ** (1 / 2.4) - 0.055
-        assert abs(shown - expected) < 0.01, (value, shown, expected)
+        return linear * 12.92 if linear <= 0.0031308 else 1.055 * linear ** (1 / 2.4) - 0.055
+
+    for value, shown in zip(color, image.pixels[:3]):
+        assert abs(shown - displayed(value)) < 0.01, (value, shown, displayed(value))
+
+    # A flat frame blurs to itself, so its glow is the thresholded color screened back over it.
+    bpy.data.node_groups.remove(scene.compositing_node_group)
+    assert blender_take_postprocess.add_post_processing(
+        scene, {**glowing, "resource": "lighting/map.vpost", "exposure": (1.0, 1.0)}, "glow") == 1
+    scene.render.filepath = str(directory / "post-glow.png")
+    bpy.ops.render.render(write_still=True)
+    image = bpy.data.images.load(scene.render.filepath)
+    image.colorspace_settings.name = 'Non-Color'
+    centre = 4 * (9 * 32 + 16)
+    weight = min(max((0.3 * color[0] + 0.59 * color[1] + 0.11 * color[2]) / 0.2 - 0.5, 0), 1)
+    for value, shown in zip(color, image.pixels[centre:centre + 3]):
+        glow = value * weight * 0.5
+        blend = min(glow / (glow + 0.187) * 1.035, 1)
+        expected = displayed(value) + blend - displayed(value) * blend
+        assert abs(shown - expected) < 0.012, (value, shown, expected)
 
 
 def check_reference_material():
@@ -722,7 +1742,7 @@ def check_organization():
     manifest = {"width": 1920, "height": 1080, "outputFps": 64}
     template = bpy.data.objects.new("Model", None)
     asset = {"model": "models/example.vmdl", "meshMask": "1"}
-    roles = ("player", "weapon", "droppedWeapon", "projectile", "plantedBomb", "viewWeapon", "viewArms", "viewAttachment")
+    roles = ("player", "weapon", "droppedWeapon", "projectile", "plantedBomb", "viewWeapon", "viewArms", "viewAttachment", "povPlayer", "povGloves", "povWeapon")
     entities = [{"role": role, "handle": index, "asset": 1, "label": "Player one" if role == "player" else "",
                  "world": [0, 0, 0, 0, 0, 0, 1, 1], "bones": []}
                 for index, role in enumerate(roles, 1)]
@@ -732,6 +1752,8 @@ def check_organization():
     blender_take.add_event_cues(scene, rows, first_person)
     groups = scene.collection.children
     assert "Player one" in groups["Players"].objects
+    body = groups["Players"].children["POV body and equipment"]
+    assert body.hide_viewport and body.hide_render and len(body.objects) >= 3
     assert set(groups["Weapons"].children.keys()) == {"Carried", "Dropped"}
     assert set(groups["Entities"].children.keys()) == {"Bomb", "Grenade projectiles"}
     assert len(groups["Effects"].children["World event cues"].children["Bullet impacts"].objects) == 1
@@ -883,6 +1905,8 @@ def check_source_transmission():
     assert translucent.type == 'BSDF_TRANSLUCENT' and translucent.inputs["Color"].links[0].from_node == albedo_color
     textured_translucent = next(node for node in textured.node_tree.nodes if node.type == 'BSDF_TRANSLUCENT')
     assert textured_translucent.inputs["Color"].links[0].from_node.image == back
+    # The game's transmissive textures have an empty alpha, which must not black out the color.
+    assert back.alpha_mode == 'CHANNEL_PACKED'
     assert blender_take.restore_source_transmission((albedo, textured)) == 0
 
 
@@ -948,6 +1972,32 @@ def check_replay_shadows(directory):
     under_player, under_wall, open_floor = (float(pixels[row, column, 0]) for row, column in ((25, 15), (25, 35), (45, 25)))
     assert under_player < 0.05, under_player
     assert abs(open_floor - 2.0) < 0.1 and abs(under_wall - 2.0) < 0.1, (open_floor, under_wall)
+
+
+    # Cycles cannot read EEVEE's Shader to RGB. Render the same floor under
+    # a movable plume and verify both the shadow and the capture switch.
+    from blender_take_smoke import light_smoke
+    controls = bpy.data.objects.new("Native capture controls", None)
+    scene.collection.objects.link(controls)
+    controls["Captured effects"] = False
+    player["mvm_smoke_geometry"] = "Test shell"
+    player.scale = (4, 4, 4)
+    player.location.z = 5
+    assert light_smoke(scene) and not light_smoke(scene)
+    assert scene.render.engine == 'CYCLES' and scene.cycles.diffuse_bounces == 0
+    scene.cycles.samples = 2
+    scene.cycles.use_denoising = False
+    for capture in (False, True):
+        controls["Captured effects"] = capture
+        controls.update_tag()
+        scene.frame_set(1)
+        scene.render.filepath = str(directory / f"plume-{capture}.exr")
+        bpy.ops.render.render(write_still=True)
+        rendered = bpy.data.images.load(scene.render.filepath)
+        rendered.pixels.foreach_get(pixels.ravel())
+        shade, lit = pixels[25, 15, 0], pixels[45, 25, 0]
+        assert lit > 1.5, lit
+        assert abs(shade - (lit if capture else 0)) < .1, (capture, shade, lit)
 
 
 def check_foliage_coverage(directory):
@@ -1033,6 +2083,169 @@ def check_back_light(directory):
     image.pixels.foreach_get(pixels)
     value = float(pixels.reshape(16, 16, 4)[8, 8, 0])
     assert abs(value - 0.5 * math.sin(math.radians(55))) < 0.02, value
+
+
+def check_visible_area():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    mesh = bpy.data.meshes.new("Wall")
+    mesh.from_pydata([(-20, 0, -20), (20, 0, -20), (20, 0, 20), (-20, 0, 20)], [], [(0, 1, 2, 3)])
+    wall = bpy.data.objects.new("n0_lr0_agg_merge_wall", mesh)
+    scene.collection.objects.link(wall)
+    wall.location.y = -5
+    bpy.context.view_layer.update()
+    frames = [blender_take.camera_frame(0, (0, 0, 0, 0, 0, 0, 90), 1.5)]
+    assert blender_take.shot_surfaces([], frames, 90, 4) is None
+    near = blender_take.shot_surfaces([wall], frames, 90, 4)
+    assert near and near(blender_take.Bounds(Vector((-1, -6, -1)), Vector((1, -5, 1))))
+    assert not near(blender_take.Bounds(Vector((-1, -30, -1)), Vector((1, -29, 1))))
+
+
+def check_take_preview():
+    from blender_take_preview import activate_colors, limit_render_size, prepare_eevee, tune_viewport
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    foreground = bpy.data.scenes.new("First-person models")
+    for item in (scene, foreground):
+        item.render.resolution_x, item.render.resolution_y = 3840, 2160
+        item.render.resolution_percentage = 100
+        item.render.use_persistent_data = True
+        samples = item.cycles.samples
+        tune_viewport(item)
+        assert item.cycles.samples == samples and item.cycles.preview_samples == 8
+        assert item.cycles.device == 'GPU' and item.render.resolution_percentage == 100
+        assert item.eevee.taa_samples == 1
+    limit_render_size(bpy.data.scenes)
+    assert all(sc.render.resolution_percentage == 25 and not sc.render.use_persistent_data
+               for sc in (scene, foreground))
+    scene.render.resolution_percentage = 10
+    foreground.render.resolution_y = 4320
+    limit_render_size(bpy.data.scenes)
+    assert scene.render.resolution_percentage == 10 and foreground.render.resolution_percentage == 12
+    material = bpy.data.materials.new("Workbench preview")
+    material.use_nodes = True
+    tree = material.node_tree
+    shader = next(node for node in tree.nodes if node.type == 'BSDF_PRINCIPLED')
+    tex = tree.nodes.new("ShaderNodeTexImage")
+    tex.image = bpy.data.images.new("Albedo", 2, 2)
+    tree.links.new(tex.outputs["Color"], shader.inputs["Base Color"])
+    normal = tree.nodes.new("ShaderNodeTexImage")
+    normal.image = bpy.data.images.new("Normal", 2, 2, is_data=True)
+    tree.nodes.active = normal
+    links = len(tree.links)
+    activate_colors()
+    assert tree.nodes.active == tex and len(tree.links) == links
+    volume = bpy.data.objects.new("Smoke test", bpy.data.meshes.new("Box"))
+    scene.collection.objects.link(volume)
+    volume["mvm_smoke_geometry"] = "Recorded smoke shell"
+    volume.data.materials.append(material)
+    density = tree.nodes.new("ShaderNodeTexImage")
+    density.image = bpy.data.images.new("Smoke density 1", 4, 4, is_data=True)
+    sprite = bpy.data.materials.new("Fire test")
+    sprite["mvm_vpcf"] = "flame"
+    scene["mvm_vpcf_sprites"] = 1
+    prepare_eevee(scene)
+    assert density.interpolation == 'Closest' and tex.interpolation == 'Linear'
+    assert sprite.surface_render_method == 'BLENDED' and sprite.use_transparency_overlap
+    assert scene.eevee.volumetric_samples >= 128
+    assert all(sc.render.engine == 'BLENDER_EEVEE' for sc in (scene, foreground))
+
+
+def check_preview_and_breaks(directory):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.camera = bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera"))
+    scene.collection.objects.link(scene.camera)
+    fg = bpy.data.scenes.new("Foreground")
+    collection = blender_take.take_collection(fg.collection, "Viewmodel")
+    mesh = bpy.data.meshes.new("Preview triangle")
+    mesh.from_pydata([(0, 0, -1), (1, 0, -1), (0, 1, -1)], [], [(0, 1, 2)])
+    obj = bpy.data.objects.new("Foreground mesh", mesh)
+    collection.objects.link(obj)
+    frames = [blender_take.camera_frame(i, (0, 0, 0, 0, 0, 0, 90), 1.5) for i in range(3)]
+    views = [blender_take.camera_frame(i, (1, 2, 3, 0, 20*i, 0, 70), 1.5) for i in range(3)]
+    views[1].shift_x, views[1].shift_y = .08, -.02
+    preview = blender_take.add_viewmodel_preview(scene, fg, frames, views)
+    assert preview.hide_render and not preview.hide_viewport and preview.instance_collection == collection
+    for i, view in enumerate(views):
+        scene.frame_set(i+1)
+        axis = Vector((2*view.horizontal_slope*view.shift_x, 2*view.horizontal_slope*view.shift_y, -1))
+        projected = preview.matrix_world @ (view.position + view.rotation @ axis)
+        assert (projected - Vector((0, 0, -.25))).length < .0001, projected
+    assert any(dup.is_instance and dup.object.original == obj for dup in bpy.context.evaluated_depsgraph_get().object_instances)
+    # Only one of two windows with the same model breaks. The engine leaves
+    # the intact entity in the list on the event tick.
+    panels = []
+    for x in (0, 3):
+        panel = bpy.data.objects.new("window.window_mesh", mesh)
+        panel.location.x = x
+        scene.collection.objects.link(panel)
+        panels.append(panel)
+    ent = dict(role="breakable", handle=450, entityIndex=9, asset=1, world=[0, 0, 0, 0, 0, 0, 1, 1])
+    rows = [dict(entities=[ent]), dict(entities=[ent], events=[dict(kind="break_prop", entindex=9)]),
+            dict(entities=[]), dict(entities=[ent])]
+    assert blender_take.animate_breakables(scene, rows, {1: {"model": "props/window.vmdl"}}) == 1
+    for i in (1, 2, 3, 4, 1):
+        scene.frame_set(i)
+        assert panels[0].hide_render == panels[0].hide_viewport == (i >= 2)
+        assert not panels[1].hide_render
+
+    # Some brush models are available only in server snapshots. Verify that
+    # an unnamed brush stays hidden after destruction and reappears on seek.
+    maps = blender_take.take_collection(scene.collection, "Map")
+    brush = bpy.data.objects.new("unnamed.hammer_mesh_0", mesh)
+    maps.objects.link(brush)
+    pos = [120, 80, 3]
+    brush.location = blender_take.source_position(pos)
+    journal = directory / "breakables.json"
+    journal.write_text(json.dumps({"breakables": {"10-4": {"class": "CBreakable", "changes": [
+        {"tick": 10, "hidden": False, "position": pos}, {"tick": 12, "hidden": True, "position": pos}]}}}))
+    samples = [blender_take.camera_frame(i, (0, 0, 0, 0, 0, 0, 90), 1.5) for i in range(10, 14)]
+    assert blender_take.apply_breakable_journal(scene, journal, samples) == 1
+    for frame in [2, 3, 4, 1]:
+        scene.frame_set(frame)
+        assert brush.hide_render == brush.hide_viewport == (frame >= 3)
+
+
+def check_shared_lighting():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    lm = blender_take_lightmaps
+    image = bpy.data.images.new("Light atlas", 4, 4)
+    mat = bpy.data.materials.new("Panel")
+    mat.use_nodes = True
+    shader = next(node for node in mat.node_tree.nodes if node.type == 'BSDF_PRINCIPLED')
+    rgb = mat.node_tree.nodes.new("ShaderNodeRGB")
+    mat.node_tree.links.new(rgb.outputs[0], shader.inputs["Base Color"])
+    lm.apply_irradiance(mat, lm.lightmap_material_group(image))
+    mesh = bpy.data.meshes.new("Panel")
+    mesh.materials.append(mat)
+    prop = bpy.data.objects.new("Uncharted prop", mesh)
+    shared = bpy.data.objects.new("Other panel", mesh)
+    prop[lm.GROUND_LIGHT] = (0.1, 0.5, 1)
+    ground = lm.ground_irradiance_group(image, "OBJECT")
+    assert lm.separate_prop_lighting([prop, shared], ground) == 1
+    assert shared.material_slots[0].material == mat
+    nodes = prop.material_slots[0].material.node_tree.nodes
+    node = next(n for n in nodes if n.type == "GROUP")
+    assert node.node_tree == ground and node.inputs["Diffuse colour"].is_linked
+    assert node.outputs["Irradiance"].is_linked
+    assert lm.separate_prop_lighting([prop, shared], ground) == 0
+    sky = blender_take.take_collection(scene.collection, "3D skybox")
+    cards = []
+    for name in ("clouds_001", "dust_002_skybox", "sun_glow_001", "sun_disc_glow_001", "tower"):
+        material = bpy.data.materials.new(name)
+        material["vmat"] = {"Name": "materials/" + name + ".vmat", "ShaderName": "csgo_effects.vfx"}
+        card = bpy.data.objects.new(name, bpy.data.meshes.new(name))
+        card.data.materials.append(material)
+        sky.objects.link(card)
+        cards.append(card)
+    assert blender_take.hide_opaque_sky_cards(scene) == 0
+    scene["mvm_sky_file"] = "sky.exr"
+    bpy.context.view_layer.update()
+    assert blender_take.hide_opaque_sky_cards(scene) == 4
+    assert all(card.hide_render and not card.visible_shadow for card in cards[:-1])
+    assert not cards[-1].hide_render and cards[-1].visible_shadow
 
 
 def check_baked_sky_backdrop():
@@ -1128,6 +2341,25 @@ def run():
         assert len(meshes()) == 11
         textures = [image for image in bpy.data.images if image.source == 'FILE' and image.users]
         assert len(textures) == 2 and all(image.packed_file for image in textures)
+        standalone = directory / "standalone.blend"
+        blender_take.main(["--map", str(gltf), "--output", str(standalone), "--pack-textures"])
+        bpy.ops.wm.open_mainfile(filepath=str(standalone), use_scripts=False)
+        assert len(meshes()) == 11 and bpy.context.scene.camera is None
+        assert "mvm_demo_in_tick" not in bpy.context.scene
+        assert "Map" in bpy.context.scene.collection.children
+        textures = [image for image in bpy.data.images if image.source == 'FILE' and image.users]
+        assert len(textures) == 2 and all(image.packed_file for image in textures)
+        # Exercise the installed-map path with a local glTF in place of game data.
+        package = directory / "de_fixture.vpk"
+        package.touch()
+        with patch.object(blender_take, "convert_map", return_value=gltf), \
+                patch.object(blender_take, "add_map_clutter", return_value=(0, 0)) as clutter, \
+                patch.object(blender_take, "read_take", side_effect=AssertionError("map requested a demo")):
+            blender_take.main(["--map", str(package), "--vrf", sys.executable, "--cache", str(directory),
+                               "--output", str(directory / "map-only.blend"), "--pack-textures"])
+            assert clutter.call_args.args[-2] is True
+            assert bpy.context.scene["mvm_map_asset"] == package.name
+            assert len(meshes()) == 11 and not bpy.context.scene.camera
         blender_take.main(["--take", str(directory), "--map", str(gltf), "--in-tick", "10", "--out-tick", "11",
                            "--padding", "2", "--output", str(directory / "automatic.blend")])
         assert "beyond_distance" in meshes() and "behind_far" not in meshes(), meshes()
@@ -1145,12 +2377,21 @@ def run():
         check_mesh_mask_cache(directory)
         check_constant_pose()
         check_baked_lighting(directory)
+        check_map_audio_rate(directory)
         check_smoke_journal(directory)
+        check_fire_journal(directory)
+        check_particles(directory)
         check_cached_texture_validation(directory)
         check_take_image_reuse(directory)
         check_texture_limit(directory)
+        check_view_textures(directory)
+        check_map_fog(directory)
+        check_irradiance_albedo()
         check_post_processing(directory)
         check_stationary_lights(directory)
+        check_light_probes()
+        check_cloth_shading()
+        check_weapon_finishes(directory)
         check_reference_material()
         check_model_tint()
         check_organization()
@@ -1159,6 +2400,10 @@ def run():
         check_foliage_coverage(directory)
         check_replay_shadows(directory)
         check_map_clutter()
+        check_visible_area()
+        check_take_preview()
+        check_preview_and_breaks(directory)
+        check_shared_lighting()
         check_baked_sky_backdrop()
         check_authored_reflections()
         check_map_batching()

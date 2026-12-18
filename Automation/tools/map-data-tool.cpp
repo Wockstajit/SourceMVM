@@ -5,6 +5,8 @@
 //                                                           %APPDATA%\HLAE\source_mvm\environment\occlusion)
 //   MapDataTool entities <map> [--cs2 <root>]               print the authored lights document
 //   MapDataTool skybox <map> [--cs2 <root>]                 print the referenced 3D skybox transform
+//   MapDataTool scene-entities <map> [--cs2 <root>]         print the cables and sound entities, with the
+//                                                           sound events they start and their sound files
 //   MapDataTool lightmap <map> --out <file> [--cs2 <root>]  write the lightmap layout (MVMLMAP2)
 //                                                           for `mirv_relight lightmap <file>`
 //   MapDataTool lightmap-uv <map> --out <file> [--cs2 <root>] export original triangle positions and UVs
@@ -12,6 +14,7 @@
 #include "../../AfxHookSource2/Filmmaker/MapData/MapEntities.h"
 #include "../../AfxHookSource2/Filmmaker/MapData/MapExtract.h"
 #include "../../AfxHookSource2/Filmmaker/MapData/MapLightmap.h"
+#include "../../AfxHookSource2/Filmmaker/MapData/MapSceneEntities.h"
 #include "../../AfxHookSource2/Filmmaker/MapData/MapSources.h"
 
 #include <chrono>
@@ -25,7 +28,7 @@ using namespace Filmmaker::MapData;
 
 int main(int argc, char **argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: MapDataTool extract <map> [--out <dir>] [--cs2 <root>]\n       MapDataTool entities|skybox <map> [--cs2 <root>]\n"
+        std::fprintf(stderr, "usage: MapDataTool extract <map> [--out <dir>] [--cs2 <root>]\n       MapDataTool entities|scene-entities|skybox <map> [--cs2 <root>]\n"
                              "       MapDataTool lightmap|lightmap-uv|skybox-lightmap-uv <map> --out <file> [--cs2 <root>]\n");
         return 2;
     }
@@ -43,6 +46,10 @@ int main(int argc, char **argv) {
         if (command == "entities") {
             MapSources sources = OpenMapSources(cs2, map);
             const std::string json = BuildLightsJson(map, ReadMapEntities(*sources.package));
+            std::fwrite(json.data(), 1, json.size(), stdout);
+        } else if (command == "scene-entities") {
+            MapSources sources = OpenMapSources(cs2, map);
+            const std::string json = BuildSceneJson(map, ReadMapEntities(*sources.package), sources);
             std::fwrite(json.data(), 1, json.size(), stdout);
         } else if (command == "skybox") {
             MapSources sources = OpenMapSources(cs2, map);

@@ -2,8 +2,11 @@
 
 #include "../Cosmetics/CosmeticEntityAccess.h"
 #include "../Cosmetics/CosmeticModelSwap.h"
+#include "../Cosmetics/CosmeticUiQueries.h"
+#include "../Debug/MvmDebugLog.h"
 #include "../Movie/FollowTargetProviders.h"
 #include "../Movie/ModelPoseAccess.h"
+#include "../Movie/RagdollBodies.h"
 #include "../Platform/JsonBuilder.h"
 #include "../Platform/JsonParser.h"
 #include "../../MirvTime.h"
@@ -53,6 +56,7 @@ struct RenderedModels {
 
 FILE* s_file = nullptr;
 bool s_enabled = false;
+uint64_t s_requestedPov = 0;
 std::map<std::string, Asset> s_assets;
 std::map<int, RenderedModels> s_frames;
 std::atomic<bool> s_recording{false};
@@ -145,8 +149,12 @@ bool ReadAttachment(CEntityInstance* entity, const char* name, Transform& transf
 	} __except (1) { return false; }
 }
 
+// `finish` is the paint the entity is drawn with, when it has one. A first-person copy takes it
+// from the item it shows, because the copy itself is not an econ entity. `wearer` is the player a
+// glove model is worn by, so the reader knows whose default gloves it replaces.
 void WriteEntity(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstance* entity,
-	const char* role, bool weapon = false, std::string_view label = {}) {
+	const char* role, bool weapon = false, std::string_view label = {}, const EconFinish* finish = nullptr,
+	CEntityInstance* wearer = nullptr) {
 	if (!entity) return;
 	const auto handle = entity->GetHandle();
 	if (!handle.IsValid()) return;
@@ -163,7 +171,10 @@ void WriteEntity(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstanc
 	entities.IntField("handle", static_cast<uint32_t>(handle.ToInt()));
 	entities.IntField("asset", asset.id);
 	entities.StringField("role", role);
+	if (std::string_view(role) == "breakable") entities.IntField("entityIndex", handle.GetEntryIndex());
 	if (!label.empty()) entities.StringField("label", std::string(label));
+	if (wearer && wearer->GetHandle().IsValid())
+		entities.IntField("wearer", static_cast<uint32_t>(wearer->GetHandle().ToInt()));
 	entities.Key("world");
 	WriteTransform(entities, &root);
 	entities.Key("bones");
@@ -173,6 +184,15 @@ void WriteEntity(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstanc
 		for (size_t i = 0; i < asset.bones.size(); ++i) WriteTransform(entities, &poses[i]);
 	}
 	entities.EndArray();
+	if (finish && finish->paintKit > 0) {
+		entities.Key("finish");
+		entities.BeginObject();
+		entities.IntField("item", finish->def);
+		entities.IntField("paintKit", finish->paintKit);
+		entities.IntField("seed", finish->seed);
+		entities.DoubleField("wear", finish->wear);
+		entities.EndObject();
+	}
 	if (weapon) {
 		Transform muzzle;
 		if (ReadAttachment(entity, "muzzle", muzzle) || ReadAttachment(entity, "muzzle_flash", muzzle)) {
@@ -186,6 +206,18 @@ void WriteEntity(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstanc
 CEntityInstance* WeaponFor(CEntityInstance* pawn) {
 	const auto handle = pawn->GetActiveWeaponHandle();
 	return handle.IsValid() ? EntityAt(handle.GetEntryIndex()) : nullptr;
+}
+
+void WriteWeapon(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstance* weapon, const char* role) {
+	EconFinish finish;
+	const bool painted = ReadEconEntityFinish(weapon, finish);
+	WriteEntity(entities, definitions, weapon, role, true, {}, painted ? &finish : nullptr);
+}
+
+bool IsGloveModel(CEntityInstance* entity) {
+	char path[320];
+	CosmeticReadEntityModelPath(entity, path, sizeof(path));
+	return std::strstr(path, "/arms/glove") != nullptr;
 }
 
 int ReadChildOwners(CEntityInstance* entity, CEntityInstance** children, int capacity) {
@@ -208,7 +240,7 @@ int ReadChildOwners(CEntityInstance* entity, CEntityInstance** children, int cap
 }
 
 void WriteViewmodelAttachments(JsonBuilder& entities, JsonBuilder& definitions,
-	CEntityInstance* arms, CEntityInstance* weapon) {
+	CEntityInstance* arms, CEntityInstance* weapon, const EconFinish* gloves) {
 	constexpr int kMaxChildren = 32;
 	CEntityInstance* children[kMaxChildren];
 	int total = ReadChildOwners(arms, children, kMaxChildren);
@@ -217,9 +249,29 @@ void WriteViewmodelAttachments(JsonBuilder& entities, JsonBuilder& definitions,
 	for (int index = 0; index < total; ++index) {
 		CEntityInstance* child = children[index];
 		if (!seen.insert(child).second) continue;
-		WriteEntity(entities, definitions, child, "viewAttachment");
+		WriteEntity(entities, definitions, child, "viewAttachment", false, {},
+			gloves && IsGloveModel(child) ? gloves : nullptr);
 		total += ReadChildOwners(child, children + total, kMaxChildren - total);
 	}
+}
+
+bool IsBreakableModel(std::string_view designer) {
+	return designer == "func_breakable" || designer == "func_breakable_surf"
+		|| designer == "prop_dynamic_breakable" || designer == "prop_door_rotating"
+		|| designer.rfind("prop_physics", 0) == 0 || designer.rfind("prop_breakable", 0) == 0;
+}
+
+void WriteDeathPose(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstance* pawn) {
+	// After death the controller can switch to a spectator before the body settles.
+	// Sample the client model's rendered bones, falling back to an in-place ragdoll.
+	auto* body = RagdollBodies::ClientRagdollOf(pawn);
+	if (!body) {
+		RagdollBodies::BodySet bodies{};
+		char why[256]{};
+		if (!RagdollBodies::Acquire(pawn, bodies, why, sizeof(why))) return;
+		body = bodies.carrier;
+	}
+	if (body) WriteEntity(entities, definitions, body, "ragdoll");
 }
 
 bool WriteLine(const std::string& line) {
@@ -230,7 +282,15 @@ bool WriteLine(const std::string& line) {
 } // namespace
 
 bool RenderSceneCapture_Enabled() { return s_enabled; }
-void RenderSceneCapture_SetEnabled(bool enabled) { s_enabled = enabled; }
+void RenderSceneCapture_SetEnabled(bool enabled, uint64_t pov) {
+	s_enabled = enabled;
+	s_requestedPov = enabled ? pov : 0;
+}
+uint64_t RenderSceneCapture_Pov() { return s_requestedPov; }
+uint64_t RenderSceneCapture_Viewer(int frameIndex) {
+	const auto sample = s_frames.find(frameIndex);
+	return sample == s_frames.end() ? 0 : sample->second.viewer;
+}
 
 bool RenderSceneCapture_Open(const std::wstring& directory) {
 	RenderSceneCapture_Close();
@@ -263,9 +323,14 @@ void RenderSceneCapture_Collect(int frameIndex) {
 			nullptr, 0, &firstPersonWeapon, &firstPersonArms);
 		auto* viewArms = static_cast<CEntityInstance*>(firstPersonArms);
 		auto* viewWeapon = static_cast<CEntityInstance*>(firstPersonWeapon);
+		EconFinish weaponFinish, gloveFinish;
+		const bool paintedWeapon = ReadEconEntityFinish(weapon, weaponFinish);
+		const bool paintedGloves = ReadPawnGloveFinish(viewer, gloveFinish);
 		WriteEntity(entities, definitions, viewArms, "viewArms");
-		WriteEntity(entities, definitions, viewWeapon, "viewWeapon", true);
-		WriteViewmodelAttachments(entities, definitions, viewArms, viewWeapon);
+		WriteEntity(entities, definitions, viewWeapon, "viewWeapon", true, {},
+			paintedWeapon ? &weaponFinish : nullptr);
+		WriteViewmodelAttachments(entities, definitions, viewArms, viewWeapon,
+			paintedGloves ? &gloveFinish : nullptr);
 	}
 	// Client controllers are the authoritative roster. Their pawns are replaced on respawn.
 	for (int index = 1, end = GetHighestEntityIndex(); index <= end; ++index) {
@@ -273,19 +338,39 @@ void RenderSceneCapture_Collect(int frameIndex) {
 		if (!entity) continue;
 		if (!entity->IsPlayerController()) {
 			const std::string designer = DesignerClass(entity);
-			if (IsGrenadeClass(designer)) WriteEntity(entities, definitions, entity, "projectile");
+			if (entity->IsPlayerPawn() && !entity->GetHealth())
+				WriteDeathPose(entities, definitions, entity);
+			else if (IsBreakableModel(designer))
+				WriteEntity(entities, definitions, entity, "breakable");
+			else if (IsGrenadeClass(designer)) WriteEntity(entities, definitions, entity, "projectile");
 			else if (designer.rfind("weapon_", 0) == 0 && IsDroppedWeapon(entity, designer))
-				WriteEntity(entities, definitions, entity, "droppedWeapon");
+				WriteWeapon(entities, definitions, entity, "droppedWeapon");
 			else if (designer == "planted_c4") WriteEntity(entities, definitions, entity, "plantedBomb");
 			continue;
 		}
 		const auto handle = entity->GetPlayerPawnHandle();
 		CEntityInstance* pawn = handle.IsValid() ? EntityAt(handle.GetEntryIndex()) : nullptr;
-		if (!pawn || pawn == viewer || !pawn->GetHealth()) continue;
+		if (!pawn || !pawn->IsPlayerPawn() || !pawn->GetHealth()) continue;
+		const bool pov = pawn == viewer;
 		const char* name = entity->GetPlayerName();
-		WriteEntity(entities, definitions, pawn, "player", false,
+		WriteEntity(entities, definitions, pawn, pov ? "povPlayer" : "player", false,
 			name ? std::string_view(name, strnlen_s(name, 128)) : std::string_view{});
-		WriteEntity(entities, definitions, WeaponFor(pawn), "weapon", true);
+		WriteWeapon(entities, definitions, WeaponFor(pawn), pov ? "povWeapon" : "weapon");
+		// Skinned gloves are their own model, worn over a body that hides its default pair.
+		EconFinish gloveFinish;
+		const int gloves = PawnGloveEntityIndex(reinterpret_cast<unsigned char*>(pawn));
+		const bool paintedGloves = ReadPawnGloveFinish(pawn, gloveFinish);
+		// The glove model is a client-only entity, above the networked range EntityAt covers.
+		CEntityInstance* gloveEntity = gloves > 0 ? RagdollBodies::EntityInSlot(gloves) : nullptr;
+		if (frameIndex == 0 && MvmDebugLog_Active()) {
+			char glovePath[320] = "";
+			if (gloveEntity) CosmeticReadEntityModelPath(gloveEntity, glovePath, sizeof(glovePath));
+			MvmDebugLog_Linef("scene.gloves", "pawn=%d gloveEntity=%d model='%s' painted=%d item=%d paintKit=%d seed=%d wear=%.4f",
+				handle.GetEntryIndex(), gloves, glovePath, paintedGloves ? 1 : 0, gloveFinish.def,
+				gloveFinish.paintKit, gloveFinish.seed, gloveFinish.wear);
+		}
+		if (gloveEntity && paintedGloves)
+			WriteEntity(entities, definitions, gloveEntity, pov ? "povGloves" : "gloves", false, {}, &gloveFinish, pawn);
 	}
 	entities.EndArray();
 	definitions.EndArray();
@@ -394,7 +479,8 @@ bool RenderSceneCapture_WantsEvent(const char* name) {
 	for (const std::string_view wanted : {"weapon_fire", "weapon_reload", "bullet_impact", "grenade_thrown",
 		"hegrenade_detonate", "flashbang_detonate", "smokegrenade_detonate", "smokegrenade_expired",
 		"inferno_startburn", "inferno_expire", "decoy_started", "decoy_detonate", "bomb_exploded",
-		"player_hurt", "player_death", "player_blind"})
+		"player_hurt", "player_death", "player_blind", "break_prop", "break_breakable",
+		"prop_break", "cs_break_prop", "cs_break_breakable", "glass_break"})
 		if (event == wanted) return true;
 	return false;
 }
@@ -419,7 +505,7 @@ void RenderSceneCapture_GameEvent(const char* name, const char* eventData) {
 	event.StringField("kind", name);
 	double tick = 0;
 	if (g_MirvTime.GetFractionalDemoTick(tick)) event.DoubleField("eventTick", tick);
-	for (const char* field : {"userid", "attacker", "entityid"}) {
+	for (const char* field : {"userid", "attacker", "entityid", "entindex"}) {
 		if (const auto* value = data.Find(field)) event.IntField(field, value->AsInt(-1));
 	}
 	if (const auto* weapon = data.Find("weapon"); weapon && weapon->type == JsonValue::Type::String)

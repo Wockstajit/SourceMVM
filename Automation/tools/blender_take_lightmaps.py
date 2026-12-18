@@ -98,6 +98,14 @@ class LightmapLayout:
 def lightmap_material_group(image):
     group = bpy.data.node_groups.new(IRRADIANCE_GROUP, 'ShaderNodeTree')
     group.interface.new_socket(name="Diffuse colour", in_out='INPUT', socket_type='NodeSocketColor')
+    metallic = group.interface.new_socket(name="Metallic", in_out='INPUT', socket_type='NodeSocketFloat')
+    metallic.default_value = 0.0
+    metallic.min_value = 0.0
+    metallic.max_value = 1.0
+    occlusion = group.interface.new_socket(name="Occlusion", in_out='INPUT', socket_type='NodeSocketFloat')
+    occlusion.default_value = 1.0
+    occlusion.min_value = 0.0
+    occlusion.max_value = 1.0
     group.interface.new_socket(name="Irradiance", in_out='OUTPUT', socket_type='NodeSocketColor')
     source = group.nodes.new('NodeGroupInput')
     uv = group.nodes.new('ShaderNodeUVMap')
@@ -106,10 +114,25 @@ def lightmap_material_group(image):
     texture.image = image
     texture.extension = 'CLIP'
     group.links.new(uv.outputs['UV'], texture.inputs['Vector'])
+    occluded = group.nodes.new('ShaderNodeVectorMath')
+    occluded.operation = 'SCALE'
+    occluded.label = "Material occlusion"
+    group.links.new(texture.outputs['Color'], occluded.inputs[0])
+    group.links.new(source.outputs['Occlusion'], occluded.inputs['Scale'])
+    nonmetal = group.nodes.new('ShaderNodeMath')
+    nonmetal.operation = 'SUBTRACT'
+    nonmetal.use_clamp = True
+    nonmetal.label = "Dielectric diffuse share"
+    nonmetal.inputs[0].default_value = 1.0
+    group.links.new(source.outputs['Metallic'], nonmetal.inputs[1])
+    diffuse_albedo = group.nodes.new('ShaderNodeVectorMath')
+    diffuse_albedo.operation = 'SCALE'
+    group.links.new(source.outputs['Diffuse colour'], diffuse_albedo.inputs[0])
+    group.links.new(nonmetal.outputs[0], diffuse_albedo.inputs['Scale'])
     tint = group.nodes.new('ShaderNodeVectorMath')
     tint.operation = 'MULTIPLY'
-    group.links.new(texture.outputs['Color'], tint.inputs[0])
-    group.links.new(source.outputs['Diffuse colour'], tint.inputs[1])
+    group.links.new(occluded.outputs['Vector'], tint.inputs[0])
+    group.links.new(diffuse_albedo.outputs['Vector'], tint.inputs[1])
     mask = group.nodes.new('ShaderNodeAttribute')
     mask.attribute_name = FACE_MASK
     strength = group.nodes.new('ShaderNodeVectorMath')
@@ -118,8 +141,9 @@ def lightmap_material_group(image):
     group.links.new(mask.outputs['Fac'], strength.inputs['Scale'])
     output = group.nodes.new('NodeGroupOutput')
     group.links.new(strength.outputs['Vector'], output.inputs['Irradiance'])
-    for node, position in ((source, (-430, -30)), (uv, (-700, 230)), (texture, (-450, 230)),
-                           (tint, (-160, 170)), (mask, (-160, -70)), (strength, (50, 170)), (output, (260, 170))):
+    for node, position in ((source, (-520, -30)), (uv, (-740, 230)), (texture, (-500, 230)),
+                           (occluded, (-240, 230)), (nonmetal, (-340, -140)), (diffuse_albedo, (-160, -20)),
+                           (tint, (40, 170)), (mask, (-160, -220)), (strength, (240, 170)), (output, (450, 170))):
         node.location = position
     return group
 
@@ -188,16 +212,24 @@ def add_sun_shadow_map(scene, sun, shadow_file, channel):
     combined = nodes.new('ShaderNodeVectorMath')
     combined.operation = 'ADD'
     combined.location = (520, 230)
-    links.new(atlas.outputs['Color'], combined.inputs[0])
+    indirect_source = next((n.outputs['Vector'] for n in nodes if n.label == "Material occlusion"),
+                           atlas.outputs['Color'])
+    links.new(indirect_source, combined.inputs[0])
     links.new(direct.outputs['Vector'], combined.inputs[1])
     tint = next(n for n in nodes if n.type == 'VECT_MATH' and n.operation == 'MULTIPLY')
     links.new(combined.outputs['Vector'], tint.inputs[0])
     tint.location = (730, 230)
-    next(n for n in nodes if n.type == 'VECT_MATH' and n != direct and n.operation == 'SCALE').location = (940, 140)
+    next(n for n in nodes if n.type == 'VECT_MATH' and n.operation == 'SCALE'
+         and n.inputs['Scale'].is_linked and n.inputs['Scale'].links[0].from_node.type == 'ATTRIBUTE').location = (940, 140)
     next(n for n in nodes if n.type == 'GROUP_OUTPUT').location = (1150, 140)
 
     # Suppress EEVEE's live Sun on lightmapped meshes. Newly added meshes and the
     # animated replay objects can still receive and cast Blender's live shadows.
+    # The game lights a facing white surface to the Sun's brightness; Blender divides a Sun's
+    # strength by pi first. The baked term above uses the game's value directly, so the live Sun
+    # is raised to give models, trees and other unbaked surfaces the same sunlight.
+    sun.data["mvm_source_brightness"] = sun.data.energy
+    sun.data.energy *= float(np.pi)
     baked_receivers = bpy.data.collections.new("Static meshes using baked sunlight")
     for obj in scene.objects:
         if obj.type == 'MESH' and FACE_MASK in obj.data.attributes:
@@ -212,6 +244,94 @@ def add_sun_shadow_map(scene, sun, shadow_file, channel):
 REPLAY_SUN = "Replay shadows on baked surfaces"
 # Faint enough to leave the surfaces' own shading unchanged, and read back through Shader to RGB.
 REPLAY_SUN_ENERGY = 0.002
+
+
+def add_surface_detail(scene):
+    """Restore local contrast on lightmapped meshes without baking a second sun."""
+    group = bpy.data.node_groups.get(IRRADIANCE_GROUP)
+    if not group or group.get("mvm_surface_detail"):
+        return 0
+    nodes, links = group.nodes, group.links
+    incidence = next((n for n in nodes if n.label == "Angle to authored sunlight"), None)
+    direct = next((n for n in nodes if n.label == "Baked direct sunlight"), None)
+    if not incidence or not direct:
+        return 0
+    combined = next((link.to_node for link in direct.outputs["Vector"].links
+                     if link.to_node.type == 'VECT_MATH' and link.to_node.operation == 'ADD'), None)
+    if not combined or not combined.inputs[0].is_linked:
+        return 0
+
+    # The replay-shadow probe divides by the geometric cosine. Leave its denominator
+    # alone and replace just the cosine used for the direct light on the surface.
+    facing = next((link.to_node for link in incidence.outputs['Value'].links
+                   if link.to_node.type == 'MATH' and link.to_node.operation == 'MAXIMUM'), None)
+    if not facing:
+        return 0
+    target = next((link.to_socket for link in facing.outputs[0].links
+                   if link.to_node.type == 'MATH' and link.to_node.operation == 'MULTIPLY'), None)
+    if not target:
+        return 0
+    group.interface.new_socket(name="Surface normal", in_out='INPUT', socket_type='NodeSocketVector')
+    source = nodes.new('NodeGroupInput')
+    source.location = (-800, -1040)
+    mapped = nodes.new('ShaderNodeVectorMath')
+    mapped.operation = 'DOT_PRODUCT'
+    mapped.label = "Surface relief in sunlight"
+    mapped.location = (-565, -1040)
+    mapped.inputs[1].default_value = incidence.inputs[1].default_value
+    links.new(source.outputs["Surface normal"], mapped.inputs[0])
+    gate = nodes.new('ShaderNodeMath')
+    gate.operation = 'GREATER_THAN'
+    gate.location = (-325, -860)
+    links.new(facing.outputs[0], gate.inputs[0])
+    gate.inputs[1].default_value = 0
+    sunlight = nodes.new('ShaderNodeMath')
+    sunlight.operation = 'MULTIPLY'
+    sunlight.use_clamp = True
+    sunlight.location = (-95, -895)
+    links.new(gate.outputs[0], sunlight.inputs[0])
+    links.new(mapped.outputs['Value'], sunlight.inputs[1])
+    links.new(sunlight.outputs[0], target)
+
+    # AO belongs on the indirect light. Leave direct visibility, plume shadows,
+    # live specular, the sky and self-lit materials alone.
+    indirect = combined.inputs[0].links[0].from_socket
+    ao = nodes.new('ShaderNodeAmbientOcclusion')
+    ao.label = "Local contact shadows"
+    ao.location = (-180, 570)
+    ao.samples = 4
+    ao.inputs['Distance'].default_value = 0.80
+    links.new(indirect, ao.inputs['Color'])
+    links.new(source.outputs["Surface normal"], ao.inputs['Normal'])
+    mix = nodes.new('ShaderNodeMixRGB')
+    mix.label = "Contact strength"
+    mix.location = (125, 500)
+    mix.inputs[0].default_value = 0.72
+    links.new(indirect, mix.inputs[1])
+    links.new(ao.outputs['Color'], mix.inputs[2])
+    links.new(mix.outputs[0], combined.inputs[0])
+
+    count = 0
+    for material in bpy.data.materials:
+        tree = material.node_tree
+        if not tree or material.library:
+            continue
+        for instance in [n for n in tree.nodes if n.type == 'GROUP' and n.node_tree == group]:
+            shader = next((link.to_node for link in instance.outputs['Irradiance'].links
+                           if link.to_node.type == 'BSDF_PRINCIPLED'), None)
+            if not shader:
+                shader = next((n for n in tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+            if shader and shader.inputs['Normal'].is_linked:
+                normal = shader.inputs['Normal'].links[0].from_socket
+                count += 1
+            else:
+                geometry = tree.nodes.new('ShaderNodeNewGeometry')
+                geometry.location = (instance.location.x - 215, instance.location.y - 200)
+                normal = geometry.outputs['Normal']
+            tree.links.new(normal, instance.inputs['Surface normal'])
+    group["mvm_surface_detail"] = True
+    scene["mvm_sun_normal_materials"] = count
+    return count
 
 
 def add_replay_shadows(scene, sun, casters):
@@ -281,6 +401,72 @@ def add_replay_shadows(scene, sun, casters):
     return len(casters)
 
 
+def gltf_occlusion_socket(tree):
+    """Return the source socket feeding glTF Material Output -> Occlusion, if linked."""
+    for node in tree.nodes:
+        if node.type == 'GROUP' and node.node_tree and 'glTF' in node.node_tree.name:
+            occ = node.inputs.get('Occlusion')
+            if occ and occ.is_linked:
+                return occ.links[0].from_socket
+    return None
+
+
+def sync_irradiance_inputs(tree, shader, node):
+    """Keep Diffuse colour, Metallic, Occlusion, and Surface normal matched to the Principled BSDF."""
+    changed = False
+    base = shader.inputs['Base Color']
+    albedo = node.inputs.get('Diffuse colour')
+    if albedo is not None:
+        if base.is_linked:
+            source = base.links[0].from_socket
+            if not albedo.is_linked or albedo.links[0].from_socket != source:
+                tree.links.new(source, albedo)
+                changed = True
+        elif albedo.is_linked or tuple(albedo.default_value) != tuple(base.default_value):
+            for link in list(albedo.links):
+                tree.links.remove(link)
+            albedo.default_value = base.default_value
+            changed = True
+    metal_in = node.inputs.get('Metallic')
+    if metal_in is not None:
+        metal = shader.inputs['Metallic']
+        if metal.is_linked:
+            source = metal.links[0].from_socket
+            if not metal_in.is_linked or metal_in.links[0].from_socket != source:
+                tree.links.new(source, metal_in)
+                changed = True
+        elif metal_in.is_linked or abs(metal_in.default_value - metal.default_value) > 1e-6:
+            for link in list(metal_in.links):
+                tree.links.remove(link)
+            metal_in.default_value = metal.default_value
+            changed = True
+    occ_in = node.inputs.get('Occlusion')
+    if occ_in is not None:
+        occ_source = gltf_occlusion_socket(tree)
+        if occ_source is not None:
+            if not occ_in.is_linked or occ_in.links[0].from_socket != occ_source:
+                tree.links.new(occ_source, occ_in)
+                changed = True
+        elif occ_in.is_linked:
+            for link in list(occ_in.links):
+                tree.links.remove(link)
+            occ_in.default_value = 1.0
+            changed = True
+    normal_in = node.inputs.get('Surface normal')
+    if normal_in is not None:
+        if shader.inputs['Normal'].is_linked:
+            source = shader.inputs['Normal'].links[0].from_socket
+            if not normal_in.is_linked or normal_in.links[0].from_socket != source:
+                tree.links.new(source, normal_in)
+                changed = True
+        elif not normal_in.is_linked:
+            geometry = tree.nodes.new('ShaderNodeNewGeometry')
+            geometry.location = (node.location.x - 215, node.location.y - 200)
+            tree.links.new(geometry.outputs['Normal'], normal_in)
+            changed = True
+    return changed
+
+
 def apply_irradiance(material, group):
     if not material or not material.node_tree:
         return
@@ -295,17 +481,13 @@ def apply_irradiance(material, group):
     node = tree.nodes.new('ShaderNodeGroup')
     node.node_tree = group
     node.location = (shader.location.x - 195, shader.location.y - 430)
-    base = shader.inputs['Base Color']
-    if base.links:
-        tree.links.new(base.links[0].from_socket, node.inputs['Diffuse colour'])
-    else:
-        node.inputs['Diffuse colour'].default_value = base.default_value
+    sync_irradiance_inputs(tree, shader, node)
     tree.links.new(node.outputs['Irradiance'], emission)
     factor.default_value = 1
 
 
 def sync_irradiance_albedo(materials):
-    """Point baked light at each surface's final base color.
+    """Point baked light at each surface's final base color, metallic, occlusion and normal.
 
     Irradiance is applied early, before glass, paint layers and tints are rebuilt; a base color
     that changes afterwards would otherwise leave the emission using the old one, which turns
@@ -318,23 +500,12 @@ def sync_irradiance_albedo(materials):
         shader = next((node for node in tree.nodes if node.type == 'BSDF_PRINCIPLED'), None)
         if shader is None:
             continue
-        base = shader.inputs['Base Color']
         changed = False
         for node in tree.nodes:
             if (node.type != 'GROUP' or not node.node_tree
-                    or not node.node_tree.name.startswith((IRRADIANCE_GROUP, GROUND_GROUP))):
+                    or not node.node_tree.name.startswith((IRRADIANCE_GROUP, GROUND_GROUP, "Source probe irradiance"))):
                 continue
-            albedo = node.inputs['Diffuse colour']
-            if base.is_linked:
-                source = base.links[0].from_socket
-                if not albedo.is_linked or albedo.links[0].from_socket != source:
-                    tree.links.new(source, albedo)
-                    changed = True
-            elif albedo.is_linked or tuple(albedo.default_value) != tuple(base.default_value):
-                for link in list(albedo.links):
-                    tree.links.remove(link)
-                albedo.default_value = base.default_value
-                changed = True
+            changed |= sync_irradiance_inputs(tree, shader, node)
         corrected += changed
     return corrected
 
@@ -420,6 +591,14 @@ def transfer_decal_irradiance(scene, decals, materials):
 def ground_irradiance_group(image, attribute_type='INSTANCER'):
     group = bpy.data.node_groups.new(GROUND_GROUP, 'ShaderNodeTree')
     group.interface.new_socket(name="Diffuse colour", in_out='INPUT', socket_type='NodeSocketColor')
+    metallic = group.interface.new_socket(name="Metallic", in_out='INPUT', socket_type='NodeSocketFloat')
+    metallic.default_value = 0.0
+    metallic.min_value = 0.0
+    metallic.max_value = 1.0
+    occlusion = group.interface.new_socket(name="Occlusion", in_out='INPUT', socket_type='NodeSocketFloat')
+    occlusion.default_value = 1.0
+    occlusion.min_value = 0.0
+    occlusion.max_value = 1.0
     group.interface.new_socket(name="Irradiance", in_out='OUTPUT', socket_type='NodeSocketColor')
     source = group.nodes.new('NodeGroupInput')
     sample = group.nodes.new('ShaderNodeAttribute')
@@ -429,10 +608,23 @@ def ground_irradiance_group(image, attribute_type='INSTANCER'):
     texture.image = image
     texture.extension = 'CLIP'
     group.links.new(sample.outputs['Vector'], texture.inputs['Vector'])
+    occluded = group.nodes.new('ShaderNodeVectorMath')
+    occluded.operation = 'SCALE'
+    group.links.new(texture.outputs['Color'], occluded.inputs[0])
+    group.links.new(source.outputs['Occlusion'], occluded.inputs['Scale'])
+    nonmetal = group.nodes.new('ShaderNodeMath')
+    nonmetal.operation = 'SUBTRACT'
+    nonmetal.use_clamp = True
+    nonmetal.inputs[0].default_value = 1.0
+    group.links.new(source.outputs['Metallic'], nonmetal.inputs[1])
+    diffuse_albedo = group.nodes.new('ShaderNodeVectorMath')
+    diffuse_albedo.operation = 'SCALE'
+    group.links.new(source.outputs['Diffuse colour'], diffuse_albedo.inputs[0])
+    group.links.new(nonmetal.outputs[0], diffuse_albedo.inputs['Scale'])
     tint = group.nodes.new('ShaderNodeVectorMath')
     tint.operation = 'MULTIPLY'
-    group.links.new(texture.outputs['Color'], tint.inputs[0])
-    group.links.new(source.outputs['Diffuse colour'], tint.inputs[1])
+    group.links.new(occluded.outputs['Vector'], tint.inputs[0])
+    group.links.new(diffuse_albedo.outputs['Vector'], tint.inputs[1])
     # The third component says whether lightmapped ground was found under the instance.
     split = group.nodes.new('ShaderNodeSeparateXYZ')
     group.links.new(sample.outputs['Vector'], split.inputs[0])
@@ -442,8 +634,9 @@ def ground_irradiance_group(image, attribute_type='INSTANCER'):
     group.links.new(split.outputs['Z'], strength.inputs['Scale'])
     output = group.nodes.new('NodeGroupOutput')
     group.links.new(strength.outputs['Vector'], output.inputs['Irradiance'])
-    for node, position in ((source, (-430, -30)), (sample, (-700, 230)), (texture, (-450, 230)),
-                           (tint, (-160, 170)), (split, (-450, -200)), (strength, (60, 170)), (output, (270, 170))):
+    for node, position in ((source, (-520, -30)), (sample, (-740, 230)), (texture, (-500, 230)),
+                           (occluded, (-240, 230)), (nonmetal, (-340, -140)), (diffuse_albedo, (-160, -20)),
+                           (tint, (40, 170)), (split, (-500, -260)), (strength, (240, 170)), (output, (450, 170))):
         node.location = position
     return group
 
@@ -487,6 +680,62 @@ def light_instances_from_ground(scene, instancers, materials):
     return lit
 
 
+def replace_irradiance_group(node, group):
+    """Preserve colour and PBR inputs plus all consumers across groups with different socket identifiers."""
+    tree = node.id_data
+    saved = {}
+    for name in ("Diffuse colour", "Metallic", "Occlusion", "Surface normal"):
+        sock = node.inputs.get(name)
+        if sock is None:
+            continue
+        if sock.is_linked:
+            saved[name] = sock.links[0].from_socket
+        elif hasattr(sock, "default_value"):
+            val = sock.default_value
+            saved[name] = tuple(val) if hasattr(val, "__len__") else float(val)
+    targets = [link.to_socket for link in node.outputs["Irradiance"].links]
+    node.node_tree = group
+    for name, value in saved.items():
+        sock = node.inputs.get(name)
+        if sock is None:
+            continue
+        if isinstance(value, bpy.types.NodeSocket):
+            tree.links.new(value, sock)
+        else:
+            sock.default_value = value
+    shader = next((n for n in tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    if shader is not None:
+        sync_irradiance_inputs(tree, shader, node)
+    for target in targets:
+        tree.links.new(node.outputs["Irradiance"], target)
+
+
+def separate_prop_lighting(objects, group):
+    """A prop can share a finish with a lightmapped wall but has no face mask or atlas UV.
+    Keep the wall material intact and give the prop its own irradiance source."""
+    variants = {}
+    for obj in objects:
+        if obj.type != 'MESH' or FACE_MASK in obj.data.attributes or GROUND_LIGHT not in obj:
+            continue
+        for slot in obj.material_slots:
+            material = slot.material
+            if not material or not material.node_tree:
+                continue
+            if material not in variants:
+                variants[material] = None
+                baked = next((node for node in material.node_tree.nodes if node.type == 'GROUP' and
+                              node.node_tree and node.node_tree.name.startswith(IRRADIANCE_GROUP)), None)
+                if baked:
+                    variant = material.copy()
+                    variant.name = material.name + " (prop)"
+                    replace_irradiance_group(variant.node_tree.nodes[baked.name], group)
+                    variants[material] = variant
+            if variants[material]:
+                slot.link = 'OBJECT'
+                slot.material = variants[material]
+    return sum(mat is not None for mat in variants.values())
+
+
 def light_props_from_ground(scene, objects, image):
     """Give map props without lightmap charts the baked irradiance of the ground below them.
 
@@ -516,6 +765,7 @@ def light_props_from_ground(scene, objects, image):
         materials.update(slot.material for slot in obj.material_slots if slot.material)
     for material in materials:
         apply_irradiance(material, group)
+    separate_prop_lighting((obj for obj, _ in samples), group)
     return len(samples)
 
 
@@ -541,7 +791,8 @@ def light_models_from_ground(scene, objects, image, frames, held=()):
         return 0
     current = scene.frame_current
     previous = {}
-    lit = set()
+    last_base = {}
+    recorded = {}
     for frame in frames:
         scene.frame_set(frame)
         depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -560,6 +811,10 @@ def light_models_from_ground(scene, objects, image, frames, held=()):
                              for pick in (min, max))
                 base = (low + high) / 2
                 base.z = low.z + 0.15
+            prev_pos = last_base.get(root)
+            if prev_pos is not None and (base - prev_pos).length_squared < 0.0225:
+                continue
+            last_base[root] = base.copy()
             coords = nearest_lightmap_uv(scene, depsgraph, base, Vector((0, 0, 1)), 4.0)
             # Over a gap or an unlit surface the model keeps the light it last had.
             if coords is None:
@@ -568,16 +823,16 @@ def light_models_from_ground(scene, objects, image, frames, held=()):
             if previous.get(root) == value:
                 continue
             previous[root] = value
-            lit.add(root)
-            for obj in parts:
-                obj[GROUND_LIGHT] = value
-                obj.keyframe_insert(data_path=f'["{GROUND_LIGHT}"]', frame=frame)
+            recorded.setdefault(root, []).append((frame, value))
     scene.frame_set(current)
-    if not lit:
+    if not recorded:
         return 0
     materials = set()
-    for root in lit:
+    for root, entries in recorded.items():
         for obj in models[root]:
+            for frame, value in entries:
+                obj[GROUND_LIGHT] = value
+                obj.keyframe_insert(data_path=f'["{GROUND_LIGHT}"]', frame=frame)
             animation = obj.animation_data
             for layer in animation.action.layers:
                 for strip in layer.strips:
@@ -590,7 +845,7 @@ def light_models_from_ground(scene, objects, image, frames, held=()):
     group = ground_irradiance_group(image, 'OBJECT')
     for material in materials:
         apply_irradiance(material, group)
-    return len(lit)
+    return len(recorded)
 
 
 def add_baked_irradiance(scene, layout_file, image_file, objects=None, frame=None):
@@ -598,6 +853,8 @@ def add_baked_irradiance(scene, layout_file, image_file, objects=None, frame=Non
     3D skybox, pass its objects and the transform from the scene back into its own coordinates."""
     layout = LightmapLayout(layout_file)
     image = bpy.data.images.load(str(image_file), check_existing=True)
+    if str(image_file).lower().endswith(".exr"):
+        image.use_half_precision = True
     if tuple(image.size) != layout.size:
         raise ValueError("The baked irradiance atlas does not match the map's UV layout.")
     materials = set()

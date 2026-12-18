@@ -208,6 +208,9 @@ Save-Session
 $client = $null
 try {
     $demoFile = Resolve-DemoFile -InputPath $Demo
+    if ($env:SOURCEMVM_EXPORT_CANCEL -and (Test-Path -LiteralPath $env:SOURCEMVM_EXPORT_CANCEL)) {
+        throw 'Export canceled before launching CS2.'
+    }
     $playdemoArgument = Get-PlaydemoArgument -DemoFile $demoFile
     $session.demoPath = $demoFile
     $session.playdemoArgument = $playdemoArgument

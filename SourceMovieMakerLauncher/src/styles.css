@@ -849,6 +849,33 @@ input:focus-visible {
   grid-template-columns: minmax(0, 1fr) 30px;
 }
 
+.blender-modes button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 32px;
+  background: #11151b;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  color: var(--label);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.blender-modes button[aria-pressed="true"],
+.blender-modes button:hover:not(:disabled) {
+  color: var(--blue);
+  background: rgba(128, 189, 255, 0.1);
+  border-color: var(--blue);
+}
+
+.blender-export .field-help {
+  color: var(--hint);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
 .blender-export .blender-range {
   display: grid;
   min-width: 0;
@@ -871,6 +898,8 @@ input:focus-visible {
 .blender-ticks label {
   display: grid;
   gap: 5px;
+  color: var(--label);
+  font-size: 11px;
 }
 
 .blender-ticks input,
@@ -908,10 +937,15 @@ input:focus-visible {
 
 .blender-export summary {
   cursor: pointer;
+  font-size: 12px;
 }
 
 .blender-export .blender-submit {
   justify-self: start;
+  min-height: 32px;
+  padding-inline: 16px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
 }
 
 .blender-export p {
@@ -921,6 +955,7 @@ input:focus-visible {
 
 .blender-export .blender-error {
   color: var(--danger);
+  font-size: 11px;
   white-space: pre-wrap;
 }
 

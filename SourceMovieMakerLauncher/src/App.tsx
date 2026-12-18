@@ -132,6 +132,7 @@ const games = [
 ];
 
 const LETS_ROLL_SOUND = './sounds/mm_success_lets_roll.wav';
+const DRAWER_FOCUSABLE = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)';
 
 type IntroPhase = 'playing' | 'fading' | 'done';
 type AdvancedTab = 'game' | 'runtime' | 'locations' | 'dlss' | 'updates' | 'blender';
@@ -367,9 +368,7 @@ export default function App() {
   useEffect(() => {
     if (!advanced) return;
     const drawer = drawerRef.current;
-    const focusable = drawer?.querySelectorAll<HTMLElement>(
-      'button:not(:disabled), input:not(:disabled)',
-    );
+    const focusable = drawer?.querySelectorAll<HTMLElement>(DRAWER_FOCUSABLE);
     focusable?.[0]?.focus();
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setAdvanced(false);
@@ -384,7 +383,7 @@ export default function App() {
   const trapDrawerFocus = (event: ReactKeyboardEvent<HTMLElement>) => {
     if (event.key !== 'Tab') return;
     const focusable = Array.from(
-      event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)'),
+      event.currentTarget.querySelectorAll<HTMLElement>(DRAWER_FOCUSABLE),
     );
     if (!focusable.length) return;
     const first = focusable[0];
@@ -1171,7 +1170,7 @@ export default function App() {
         </nav>
 
         <div className="drawer-content">
-          {blenderAvailable && <div hidden={advancedTab !== 'blender'}><BlenderExport /></div>}
+          {blenderAvailable && <div hidden={advancedTab !== 'blender'}><BlenderExport active={advancedTab === 'blender'} /></div>}
           {advancedTab === 'game' && <div id="advanced-panel-game" className="field-group field-wide" role="tabpanel" aria-labelledby="advanced-tab-game">
             <h3 className="group-title">Game</h3>
             <label className="field">

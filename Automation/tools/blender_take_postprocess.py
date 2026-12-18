@@ -2,8 +2,8 @@
 
 CS2 shows a lit frame through the map's master post processing volume: auto exposure held
 inside the volume's range, the tonemap curve of its .vpost file and that file's color
-correction table. The steps follow ValveResourceFormat's post_processing shader. Bloom,
-vignette and dither are not rebuilt.
+correction table, with the file's bloom added or screened over it. The steps follow
+ValveResourceFormat's post_processing and bloom shaders. Vignette and dither are not rebuilt.
 """
 import re
 import subprocess
@@ -15,6 +15,10 @@ import bpy
 GROUP = "Source post processing"
 MIDDLE_GREY = 0.18
 PRE_TONEMAP_SCALE = 2.8
+BLOOM_LUMINANCE = (0.3, 0.59, 0.11)
+SCREEN_BLOOM_KNEE = 0.187
+# Blur radius of the finest bloom level as a share of the frame height: 16 pixels at 1080.
+BLOOM_RADIUS = 16 / 1080
 CURVE = ("ExposureBias", "ShoulderStrength", "LinearStrength", "LinearAngle", "ToeStrength", "ToeNum", "ToeDenom",
          "WhitePoint")
 
@@ -65,11 +69,51 @@ def parse_post_process(text):
         table = bytes.fromhex("".join(data[1].split()))
         if size < 2 or len(table) != size ** 3 * 4:
             raise ValueError("The map's color correction table has an unexpected size.")
-    return {"curve": curve, "lut": table, "size": size}
+    return {"curve": curve, "lut": table, "size": size, "bloom": parse_bloom(text), "vignette": parse_vignette(text)}
 
 
-def read_post_process(map_name, package, converter, gameinfo):
+def parse_bloom(text):
+    """Bloom strengths, threshold and blur weights, or None when the file blooms nothing."""
+    block = re.search(r'm_bloomParams\s*=\s*\{(.*?)\n\t\}', text, re.S)
+    if "m_bHasBloomParams = true" not in text or not block:
+        return None
+
+    def number(name, default=0.0):
+        found = re.search(rf'\bm_fl{name} = (-?[\d.]+(?:[eE][-+]?\d+)?)', block[1])
+        return float(found[1]) if found else default
+
+    weights = re.search(r'm_flBlurWeight\s*=\s*\[([^\]]*)\]', block[1])
+    weights = [float(value) for value in weights[1].replace('\n', ' ').split(',') if value.strip()] if weights else []
+    bloom = {"add": number("BloomStrength"), "screen": number("ScreenBloomStrength"), "blur": number("BlurBloomStrength"),
+             "threshold": number("BloomThreshold"), "width": max(number("BloomThresholdWidth"), 1e-4),
+             "weights": weights}
+    return bloom if weights and max(bloom["add"], bloom["screen"]) >= 1e-5 else None
+
+
+def parse_vignette(text):
+    """Whether the file darkens the frame's edges. The game draws a vignette only for a negative strength."""
+    strength = re.search(r'\bm_flVignetteStrength = (-?[\d.]+(?:[eE][-+]?\d+)?)', text)
+    return "m_bHasVignetteParams = true" in text and bool(strength) and float(strength[1]) < 0
+
+
+def read_post_process(map_name, package, converter, gameinfo, cache=None):
     """The master volume's settings for a map package, or None when it authors none."""
+    from blender_take_cache import cached_metadata, source_stamp
+
+    def read():
+        values = _read_post_process(map_name, package, converter, gameinfo)
+        if values and values.get("lut") is not None:
+            values["lut"] = values["lut"].hex()
+        return values
+
+    stamp = source_stamp((package, converter, gameinfo, gameinfo.with_name("pak01_dir.vpk")))
+    values = cached_metadata(cache, "post-process", [map_name, stamp], read)
+    if values and values.get("lut") is not None:
+        values["lut"] = bytes.fromhex(values["lut"])
+    return values
+
+
+def _read_post_process(map_name, package, converter, gameinfo):
     with TemporaryDirectory(prefix="mvm-post-") as directory:
         command = [str(converter), "-i", str(package), "-f", f"maps/{map_name}/entities/default_ents.vents_c",
                    "-d", "-o", directory, "--quiet"]
@@ -160,6 +204,51 @@ def tonemap(n, color, curve):
     return n.vector('MULTIPLY', mapped, float(1 / value(2 ** curve["WhitePoint"])))
 
 
+def bloom_glow(n, color, exposure, curve, bloom):
+    """The blurred highlights the game adds or screens back over the frame.
+
+    The exposed frame keeps the share of each pixel that its luminance, exposed once more, lies
+    above the threshold, scaled by the strongest bloom mode. The game blurs that through four
+    quarter-resolution mips; here each blur weight takes a Gaussian of the matching width."""
+    biased = n.math('MULTIPLY', exposure, float(2 ** curve["ExposureBias"]))
+    exposed = n.new('ShaderNodeVectorMath', operation='SCALE')
+    n.put(exposed.inputs[0], color)
+    n.put(exposed.inputs['Scale'], biased)
+    exposed = n.vector('MAXIMUM', exposed.outputs['Vector'], 0.0)
+    luminance = n.new('ShaderNodeVectorMath', operation='DOT_PRODUCT')
+    n.put(luminance.inputs[0], exposed)
+    n.put(luminance.inputs[1], BLOOM_LUMINANCE)
+    above = n.math('MULTIPLY', n.math('MULTIPLY', luminance.outputs['Value'], exposure), float(1 / bloom["width"]))
+    weight = n.new('ShaderNodeClamp')
+    n.put(weight.inputs['Value'], n.math('SUBTRACT', above, float(bloom["threshold"] / bloom["width"])))
+    bright = n.new('ShaderNodeVectorMath', operation='SCALE')
+    n.put(bright.inputs[0], exposed)
+    n.put(bright.inputs['Scale'], n.math('MULTIPLY', weight.outputs['Result'],
+                                         float(max(bloom["add"], bloom["screen"], bloom["blur"]))))
+    info = n.new('CompositorNodeImageInfo')
+    n.put(info.inputs['Image'], color)
+    height = n.new('ShaderNodeSeparateXYZ')
+    n.put(height.inputs[0], info.outputs['Dimensions'])
+    glow = None
+    for level, share in enumerate(bloom["weights"]):
+        if share <= 0:
+            continue
+        blur = n.new('CompositorNodeBlur')
+        blur.label = f"Bloom blur {level}"
+        blur.inputs['Type'].default_value = 'Gaussian'
+        blur.inputs['Extend Bounds'].default_value = False
+        n.put(blur.inputs['Image'], bright.outputs['Vector'])
+        # Two texels of a mip that is 4 * 2^level times smaller than the frame.
+        radius = n.math('MULTIPLY', height.outputs['Y'], float(BLOOM_RADIUS * 2 ** level))
+        size = n.new('ShaderNodeCombineXYZ')
+        n.put(size.inputs[0], radius)
+        n.put(size.inputs[1], radius)
+        n.put(blur.inputs['Size'], size.outputs[0])
+        layer = n.vector('MULTIPLY', blur.outputs['Image'], float(share))
+        glow = layer if glow is None else n.vector('ADD', glow, layer)
+    return glow
+
+
 def color_correct(n, color, image, size):
     """Trilinear lookup in the strip: bilinear in two blue slices, then a mix."""
     clamped = n.vector('MINIMUM', n.vector('MAXIMUM', color, 0.0), 1.0)
@@ -214,8 +303,28 @@ def post_process_group(settings, name):
     exposed = n.new('ShaderNodeVectorMath', operation='SCALE')
     n.put(exposed.inputs[0], straight.outputs['Image'])
     n.put(exposed.inputs['Scale'], scale)
-    limited = n.vector('MINIMUM', n.vector('MAXIMUM', exposed.outputs['Vector'], 0.0), float(2 ** curve["WhitePoint"]))
+    bloom = settings.get("bloom")
+    glow = None
+    scene_color = exposed.outputs['Vector']
+    if bloom:
+        glow = bloom_glow(n, straight.outputs['Image'], entry.outputs['Exposure'], curve, bloom)
+        if bloom["add"] > 0:
+            # Added before the curve, at its share of the strongest mode and without the exposure.
+            share = n.vector('MULTIPLY', glow, float(PRE_TONEMAP_SCALE * bloom["add"] / max(bloom["add"], bloom["screen"])))
+            scene_color = n.vector('ADD', scene_color, share)
+    limited = n.vector('MINIMUM', n.vector('MAXIMUM', scene_color, 0.0), float(2 ** curve["WhitePoint"]))
     color = n.convert(tonemap(n, limited, curve), 'Linear Rec.709', 'sRGB')
+    if bloom and bloom["screen"] > 0:
+        # Screened over the display-encoded frame; the glow takes the exposure a second time.
+        bias = n.math('MULTIPLY', entry.outputs['Exposure'], float(2 ** curve["ExposureBias"]))
+        again = n.new('ShaderNodeVectorMath', operation='SCALE')
+        n.put(again.inputs[0], glow)
+        n.put(again.inputs['Scale'], bias)
+        again = again.outputs['Vector']
+        blend = n.vector('DIVIDE', again, n.vector('ADD', again, SCREEN_BLOOM_KNEE))
+        blend = n.vector('MINIMUM', n.vector('MAXIMUM', n.vector('MULTIPLY', blend, 1.035), 0.0), 1.0)
+        blend = n.vector('MULTIPLY', blend, float(bloom["screen"] / max(bloom["add"], bloom["screen"])))
+        color = n.vector('SUBTRACT', n.vector('ADD', color, blend), n.vector('MULTIPLY', color, blend))
     if settings["lut"]:
         color = color_correct(n, color, lookup_image(name, settings["lut"], settings["size"]), settings["size"])
     linear = n.convert(color, 'sRGB', 'Linear Rec.709')

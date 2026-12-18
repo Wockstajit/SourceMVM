@@ -32,7 +32,7 @@ BRICK_POSITIONS = morton_cells(8)
 CELL_POSITIONS = morton_cells(4)
 
 
-def journal_density(raw):
+def journal_density(raw, with_seeds=False):
     """Rebuild the occupied volume from a recorded smoke journal's shell masks.
 
     The record layout is documented by the offline smoke geometry experiments at
@@ -81,7 +81,8 @@ def journal_density(raw):
             else:
                 masks.pop(brick, None)
     if not seeds and not masks:
-        return np.zeros((SIDE, SIDE, SIDE), dtype=np.float32)
+        empty = np.zeros((SIDE, SIDE, SIDE), dtype=np.float32)
+        return (empty, ()) if with_seeds else empty
     shell = np.zeros((SIDE, SIDE, SIDE), dtype=bool)
     for brick, cells in masks.items():
         bx, by, bz = (coordinate * 4 for coordinate in BRICK_POSITIONS[brick])
@@ -107,7 +108,8 @@ def journal_density(raw):
             expanded[tuple(upper)] |= outside[tuple(lower)]
         expanded &= exterior
         if np.array_equal(outside, expanded):
-            return (~expanded).astype(np.float32)
+            result = (~expanded).astype(np.float32)
+            return (result, tuple(seeds)) if with_seeds else result
         outside = expanded
 
 
@@ -116,17 +118,80 @@ def write_grayscale_png(file, pixels):
         return struct.pack('>I', len(data)) + name + data + struct.pack('>I', zlib.crc32(name + data))
 
     height, width = pixels.shape
-    samples = np.rint(np.clip(pixels, 0, 1) * 65535).astype('>u2')
+    samples = np.rint(np.clip(pixels, 0, 1).astype(np.float32) * 65535).astype('>u2')
     rows = b''.join(b'\0' + row.tobytes() for row in samples)
     file.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 16, 0, 0, 0, 0))
                      + chunk(b'IDAT', zlib.compress(rows, level=3)) + chunk(b'IEND', b''))
 
 
-def write_atlas(file, density):
+def render_density(bits, seeds=()):
+    """Keep the recorded core and taper the density into adjacent empty cells."""
+    core = np.unpackbits(np.frombuffer(bits, dtype='u1')).reshape((SIDE,) * 3).astype(bool)
+    result = core.astype(np.float32)
+    for strength in (0.62, 0.32, 0.14, 0.045):
+        expanded = core.copy()
+        for axis in range(3):
+            lo = [slice(None)] * 3
+            hi = lo.copy()
+            lo[axis], hi[axis] = slice(None, -1), slice(1, None)
+            expanded[tuple(lo)] |= core[tuple(hi)]
+            expanded[tuple(hi)] |= core[tuple(lo)]
+        result[expanded & ~core] = strength
+        core = expanded
+    # The journal is sparse. Constrain the feathered shell to the source
+    # region so an isolated floor cell cannot fill a nearby camera.
+    if seeds and len(seeds) >= 2:
+        z, y, x = np.ogrid[:SIDE, :SIDE, :SIDE]
+        distance = np.full(result.shape, SIDE**2 * 3, dtype=np.float32)
+        for sx, sy, sz in seeds:
+            np.minimum(distance, (x - sx)**2 + (y - sy)**2 + (z - sz)**2, out=distance)
+        envelope = np.clip((10.0 - np.sqrt(distance)) / 2.0, 0.0, 1.0)
+        result = envelope * (0.38 + 0.62 * result)
+    return result
+
+
+def density_state(cloud):
+    return cloud["density"], cloud.get("seeds", ())
+
+
+def density_tile(density):
     slices = np.pad(density, ((0, 0), (1, 1), (1, 1)), 'edge')
     atlas = slices.reshape((ATLAS_ROWS, ATLAS_COLUMNS, STRIDE, STRIDE)).transpose((0, 2, 1, 3))
     width, height = ATLAS_COLUMNS * STRIDE, ATLAS_ROWS * STRIDE
-    write_grayscale_png(file, atlas.reshape((height, width))[::-1])
+    return atlas.reshape((height, width))
+
+
+def packed_density(folder, records, frame_count):
+    """Pack distinct volume states once. Index the sheet in the shader at each change."""
+    states = {}
+    changes = []
+    for frame in range(1, frame_count + 1):
+        record = records.get(frame)
+        if record is None:
+            continue  # The object visibility keys cover missing frames.
+        bits = density_state(record)
+        index = states.setdefault(bits, len(states))
+        if not changes or index != changes[-1][1]:
+            changes.append((frame, index))
+    width, height = STRIDE * ATLAS_COLUMNS, STRIDE * ATLAS_ROWS
+    columns = min(8192 // width, math.ceil(math.sqrt(len(states) * height / width)))
+    rows = math.ceil(len(states) / columns)
+    if rows * height > 8192:
+        return None
+    sheet = np.zeros((rows * height, columns * width), dtype=np.float32)
+    for bits, index in states.items():
+        row, column = divmod(index, columns)
+        density = render_density(*bits)
+        y, x = row * height, column * width
+        sheet[y:y + height, x:x + width] = density_tile(density)
+    path = folder / 'density.png'
+    write_grayscale_png(path, sheet[::-1])
+    image = bpy.data.images.load(str(path))
+    image.colorspace_settings.name = 'Non-Color'
+    image.pack()
+    if not image.packed_file:
+        raise ValueError("Failed to pack the recorded smoke density.")
+    return image, (columns, rows, changes)
 
 
 def trace_cloud(camera, center, grid, depth):
@@ -198,13 +263,21 @@ def write_smoke_opacity(folder, frames, slots, width, height):
     scale = min(1.0, 512 / max(width, height))
     width, height = max(1, round(width * scale)), max(1, round(height * scale))
     folder.mkdir(parents=True, exist_ok=True)
+    from blender_take import export_progress
+    latest = {}
     for index, camera in enumerate(frames, 1):
+        if (index - 1) % 32 == 0:
+            export_progress(f"Projecting smoke frame {index} of {len(frames)}")
         depth = np.zeros((height, width), dtype=np.float32)
         margin = 0
         for records in slots.values():
             cloud = records.get(index)
             if cloud is not None:
-                grid = np.unpackbits(np.frombuffer(cloud["density"], dtype='u1')).reshape((SIDE, SIDE, SIDE))
+                key = cloud["id"]
+                state = density_state(cloud)
+                if key not in latest or latest[key][0] != state:
+                    latest[key] = (state, render_density(*state))
+                grid = latest[key][1]
                 margin = max(margin, trace_cloud(camera, cloud["center"], grid, depth) or 0)
         opacity = -np.expm1(-depth)
         if margin:
@@ -219,7 +292,27 @@ def write_smoke_opacity(folder, frames, slots, width, height):
     return folder / "opacity-000001.png"
 
 
-def smoke_material(image, end, controls=None):
+def smoke_floor(scene, records):
+    """Find the supporting surface for a plume confined above its origin."""
+    from blender_take import SOURCE_UNIT, source_position
+    distinct = {r.get("seeds", ()) for r in records.values()}
+    if not distinct or not all(distinct) or min(p[2] for seeds in distinct for p in seeds) < SIDE // 2:
+        return None  # Seed positions below the origin indicate a drop or stairs.
+    center = source_position(next(iter(records.values()))["center"])
+    cell = CELL_SIZE * SOURCE_UNIT
+    dg = bpy.context.evaluated_depsgraph_get()
+    floors = []
+    for x, y in ((0, 0), (-2, 0), (2, 0), (0, -2), (0, 2)):
+        source = center + Vector((x * cell, y * cell, cell))
+        hit, point, normal, _, obj, _ = scene.ray_cast(dg, source, Vector((0, 0, -1)), distance=2 * cell)
+        if hit and obj and not obj.get("mvm_smoke_geometry") and not obj.get("mvm_fire_cell") and abs(normal.z) > .85:
+            floors.append(point.z)
+    if len(floors) < 3 or max(floors) - min(floors) > .4 * cell:
+        return None
+    return .5 + (float(np.median(floors)) - center.z) / (SIDE * cell)
+
+
+def smoke_material(image, end, controls=None, sheet=None, color=None, fps=64, floor=None):
     material = bpy.data.materials.new(image.name)
     material.use_nodes = True
     tree = material.node_tree
@@ -245,19 +338,42 @@ def smoke_material(image, end, controls=None):
     z_index = math_node('MINIMUM', math_node('MAXIMUM', math_node('MULTIPLY_ADD', z, SIDE, -0.5), 0), SIDE - 1)
     base, fraction = (math_node(operation, z_index) for operation in ('FLOOR', 'FRACT'))
 
+    if sheet:
+        columns, rows, changes = sheet
+        tile = tree.nodes.new('ShaderNodeValue')
+        tile.label = "Recorded smoke state"
+        for frame, index in changes:
+            tile.outputs[0].default_value = index
+            tile.outputs[0].keyframe_insert(data_path='default_value', frame=frame)
+        action = tree.animation_data
+        for layer in action.action.layers:
+            for strip in layer.strips:
+                for curve in strip.channelbag(action.action_slot).fcurves:
+                    for key in curve.keyframe_points:
+                        key.interpolation = 'CONSTANT'
+        offset_x = math_node('FLOORED_MODULO', tile.outputs[0], columns)
+        offset_y = math_node('FLOOR', math_node('DIVIDE', tile.outputs[0], columns))
+
     def slice_sample(index):
         column = math_node('FLOORED_MODULO', index, ATLAS_COLUMNS)
         row = math_node('FLOOR', math_node('DIVIDE', index, ATLAS_COLUMNS))
+        if sheet:
+            column = math_node('MULTIPLY_ADD', offset_x, ATLAS_COLUMNS, column)
+            row = math_node('MULTIPLY_ADD', offset_y, ATLAS_ROWS, row)
         uv = tree.nodes.new('ShaderNodeCombineXYZ')
         for axis, cell, cells, index in ((x, column, ATLAS_COLUMNS, 0), (y, row, ATLAS_ROWS, 1)):
+            if sheet:
+                cells *= columns if index == 0 else rows
             offset = math_node('MULTIPLY_ADD', cell, STRIDE, 1)
             pixels = math_node('MULTIPLY_ADD', axis, SIDE, offset)
             link(math_node('DIVIDE', pixels, cells * STRIDE), uv.inputs[index])
         sample = tree.nodes.new('ShaderNodeTexImage')
         sample.image = image
+        sample.interpolation = 'Closest'
         sample.extension = 'EXTEND'
-        sample.image_user.frame_duration = end
-        sample.image_user.use_auto_refresh = True
+        if not sheet:
+            sample.image_user.frame_duration = end
+            sample.image_user.use_auto_refresh = True
         link(uv.outputs[0], sample.inputs['Vector'])
         return sample.outputs['Color']
 
@@ -266,8 +382,54 @@ def smoke_material(image, end, controls=None):
     delta = math_node('SUBTRACT', upper, lower)
     density = math_node('MULTIPLY_ADD', delta, fraction, lower)
     volume = tree.nodes.new('ShaderNodeVolumePrincipled')
-    volume.inputs['Color'].default_value = (0.57, 0.56, 0.51, 1.0)
-    strength = SMOKE_EXTINCTION
+    # The demo records an RGB tint. Its final appearance depends on illumination.
+    tint = (0.57, 0.56, 0.51)
+    if color and len(color) == 3 and all(0 <= value <= 255 for value in color) and max(color):
+        tint = tuple(0.20 + 0.50 * (value / max(color)) ** 0.95 for value in color)
+    volume.inputs['Color'].default_value = (*tint, 1.0)
+    # Advection between the sparse journal updates is procedural. Keep the
+    # atlas index stepped and the 4D noise clock continuous in real seconds.
+    from blender_take_layers import Graph
+    graph = Graph(tree)
+    noise = graph.node('ShaderNodeTexNoise', noise_dimensions='4D', label="Smoke plume detail")
+    noise.inputs['Scale'].default_value = 10
+    noise.inputs['Detail'].default_value = 4
+    link(coordinates.outputs['Generated'], noise.inputs['Vector'])
+    w = noise.inputs['W']
+    if end > 1:
+        for frame in (1, end):
+            w.default_value = (frame - 1) * 0.35 / fps
+            w.keyframe_insert(data_path='default_value', frame=frame)
+        action = tree.animation_data
+        for layer in action.action.layers:
+            for strip in layer.strips:
+                for curve in strip.channelbag(action.action_slot).fcurves:
+                    if curve.data_path == w.path_from_id("default_value"):
+                        for key in curve.keyframe_points:
+                            key.interpolation = 'LINEAR'
+
+    def dial(label, default):
+        control = graph.node('ShaderNodeValue', label=label)
+        control.outputs[0].default_value = default
+        return control.outputs[0]
+
+    offset = graph.vsub(noise.outputs['Color'], (.5, .5, .5))
+    warp = graph.vscale(offset, dial("Edge movement", .205))
+    # Clamp before atlas lookup so a warped sample cannot leak into the
+    # neighbouring Z slice or a different recorded state.
+    position = graph.vadd(coordinates.outputs['Generated'], warp)
+    # Expand the low skirt by about one cell while leaving the top intact.
+    low = graph.sub(1, graph.smoothstep(.10, .38, graph.separate(position)[2]))
+    skirt = graph.vscale((0, 0, 1 / SIDE), low)
+    link(graph.vsat(graph.vadd(position, skirt)), xyz.inputs[0])
+    grain = math_node('MULTIPLY_ADD', noise.outputs['Fac'], 1.6, 0.2)
+    density = math_node('POWER', graph.max(graph.mul(density, grain), 0), 1.85)
+    if floor is not None:
+        surface = graph.separate(coordinates.outputs['Generated'])[2]
+        gate = graph.smoothstep(floor - .015, floor + .012, surface)
+        gate.node.label = "Recorded floor"
+        density = graph.mul(density, gate)
+    strength = dial("Smoke density", 12.0)
     if controls is not None and "Captured effects" in controls:
         visibility = tree.nodes.new('ShaderNodeValue')
         visibility.label = "Captured effects"
@@ -282,13 +444,196 @@ def smoke_material(image, end, controls=None):
         strength = math_node('MULTIPLY', math_node('SUBTRACT', 1, state), strength)
     opacity = math_node('MULTIPLY', density, strength)
     link(opacity, volume.inputs['Density'])
-    # The journal does not carry the engine's volumetric light field. A small
-    # density-weighted glow represents ambient scattering in baked interiors.
-    volume.inputs['Emission Color'].default_value = (0.39, 0.36, 0.30, 1.0)
-    link(math_node('MULTIPLY', opacity, 0.10), volume.inputs['Emission Strength'])
+    # Approximate ambient scattering through the recorded volume. The upper
+    # surface sees more sky. Tint comes from the recorded RGB where available.
+    warm = bool(color) and tint[0] > tint[2]
+    light = tuple(.188 + .72 * c for c in tint) if warm else (.76, .74, .69)
+    volume.inputs['Emission Color'].default_value = (*light, 1.0)
+    height = graph.add(z, math_node('MULTIPLY_ADD', noise.outputs['Fac'], .58, -.29))
+    exposure = math_node('POWER', graph.max(height, 0), 2.0)
+    scatter = math_node('MULTIPLY_ADD', exposure, dial("Skylight", 1.32 if warm else 1.00),
+                        dial("Ambient fill", .046 if warm else .12))
+    emission = graph.mul(opacity, scatter)
+    if warm:
+        # The exposed shell gets more light than the dense interior around the lens.
+        distance = graph.node("ShaderNodeCameraData").outputs["View Distance"]
+        interior = graph.mix(.71, 1., graph.smoothstep(.15, 1.2, distance))
+        emission = graph.mul(emission, interior)
+    link(emission, volume.inputs['Emission Strength'])
     output = tree.nodes.new('ShaderNodeOutputMaterial')
     link(volume.outputs['Volume'], output.inputs['Volume'])
+    layout_plume(tree, output)
     return material
+
+
+def layout_plume(tree, output):
+    """Arrange the sampling network and collect the artist controls above it."""
+    depth = {output: 0}
+    queue = [output]
+    while queue:
+        node = queue.pop()
+        for socket in node.inputs:
+            for link in socket.links:
+                if depth.get(link.from_node, 0) <= depth[node]:
+                    depth[link.from_node] = depth[node] + 1
+                    queue.append(link.from_node)
+    offsets = collections.defaultdict(int)
+    controls = 0
+    for node, column in depth.items():
+        if node.type == 'VALUE' and node.label in {"Edge movement", "Smoke density", "Skylight", "Ambient fill"}:
+            node.location = (-1100 + 230 * controls, 410)
+            node.use_custom_color = True
+            node.color = (0.14, 0.36, 0.38)
+            node.width = 190
+            controls += 1
+        else:
+            node.location = (-340 * column, -offsets[column])
+            offsets[column] += 630 if node.type in {'TEX_NOISE', 'TEX_IMAGE', 'PRINCIPLED_VOLUME'} else 260
+        node.select = False
+
+
+def light_smoke(scene, viewmodel=None):
+    """Use the baked atlas once and approximate plume shadows along the map sun."""
+    from blender_take_lightmaps import IRRADIANCE_GROUP
+    from blender_take_layers import Graph
+    tree = bpy.data.node_groups.get(IRRADIANCE_GROUP)
+    if tree is None or scene.get("mvm_smoke_shadows"):
+        return False
+    direct = next((n for n in tree.nodes if n.label == "Baked direct sunlight"), None)
+    angle = next((n for n in tree.nodes if n.label == "Angle to authored sunlight"), None)
+    if not direct or not angle or not direct.inputs['Scale'].is_linked:
+        return False
+    for item in (scene, viewmodel):
+        if item:
+            item.render.engine = 'CYCLES'
+            item.cycles.diffuse_bounces = 0
+            item.cycles.samples = 32
+            item.cycles.use_denoising = True
+    # A replay probe uses Shader to RGB, which cannot run in Cycles and slows EEVEE
+    # shader compilation. Remove those unused nodes while preserving baked visibility.
+    for link in list(tree.links):
+        if link.from_node.label == "Replay model shadow":
+            link.to_socket.default_value = 1
+            tree.links.remove(link)
+    for node in list(tree.nodes):
+        if node.type in {'BSDF_DIFFUSE', 'SHADERTORGB'} and not any(o.is_linked for o in node.outputs):
+            tree.nodes.remove(node)
+    direct.inputs[0].default_value = tuple(v * .86 for v in direct.inputs[0].default_value)
+
+    smokes = [obj for obj in scene.objects if obj.get("mvm_smoke_geometry")]
+    if not smokes:
+        scene["mvm_smoke_shadows"] = True
+        return True
+
+    # Collect world positions of all smoke plumes across their active animation so only
+    # nearby materials receive the animated Smoke sun visibility node group. Keeping the
+    # remaining ~300 distant map materials on the static Source baked irradiance group
+    # prevents Blender/EEVEE from re-syncing hundreds of materials on every frame scrub.
+    smoke_centers = []
+    for obj in smokes:
+        pts = [obj.matrix_world.translation.copy()]
+        if obj.animation_data and obj.animation_data.action:
+            act = obj.animation_data.action
+            xs, ys, zs = [], [], []
+            for layer in getattr(act, "layers", ()):
+                for strip in getattr(layer, "strips", ()):
+                    for bag in getattr(strip, "channelbags", ()):
+                        for fc in bag.fcurves:
+                            if fc.data_path == "location":
+                                vals = [kp.co[1] for kp in fc.keyframe_points]
+                                if fc.array_index == 0:
+                                    xs.extend(vals)
+                                elif fc.array_index == 1:
+                                    ys.extend(vals)
+                                elif fc.array_index == 2:
+                                    zs.extend(vals)
+            if xs and ys and zs:
+                pts.append(Vector((min(xs), min(ys), min(zs))))
+                pts.append(Vector((max(xs), max(ys), max(zs))))
+        smoke_centers.extend(pts)
+
+    # Identify materials used on meshes whose world bounds come within 24m of any smoke cloud.
+    near_mats = set()
+    shadow_reach = 24.0
+    for obj in scene.objects:
+        if obj.type != 'MESH' or obj.get("mvm_smoke_geometry") or not obj.data.materials:
+            continue
+        corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+        lo = Vector((min(p.x for p in corners), min(p.y for p in corners), min(p.z for p in corners)))
+        hi = Vector((max(p.x for p in corners), max(p.y for p in corners), max(p.z for p in corners)))
+        for sc in smoke_centers:
+            dx = max(lo.x - sc.x, 0.0, sc.x - hi.x)
+            dy = max(lo.y - sc.y, 0.0, sc.y - hi.y)
+            dz = max(lo.z - sc.z, 0.0, sc.z - hi.z)
+            if dx * dx + dy * dy + dz * dz <= shadow_reach * shadow_reach:
+                for slot in obj.material_slots:
+                    if slot.material and slot.material.node_tree:
+                        near_mats.add(slot.material)
+                break
+
+    # Build Smoke sun visibility group.
+    mask = bpy.data.node_groups.new("Smoke sun visibility", "ShaderNodeTree")
+    mask.interface.new_socket(name="Visibility", in_out='OUTPUT', socket_type='NodeSocketFloat')
+    g = Graph(mask)
+
+    def state(obj, path):
+        node = g.node("ShaderNodeValue", label=obj.name + " " + path)
+        driver = node.outputs[0].driver_add("default_value").driver
+        driver.type = 'AVERAGE'
+        var = driver.variables.new()
+        var.type = 'SINGLE_PROP'
+        var.targets[0].id = obj
+        var.targets[0].data_path = path
+        return node.outputs[0]
+    controls = scene.objects.get("Native capture controls")
+    overlay = state(controls, '["Captured effects"]') if controls and "Captured effects" in controls else 0
+    toward = Vector(angle.inputs[1].default_value)
+    visibility = 1.0
+    for obj in smokes:
+        direction = obj.rotation_euler.to_matrix().transposed() @ toward
+        # Closest point on the ray from the surface toward the sun in plume space.
+        pos = g.node('ShaderNodeTexCoord', object=obj).outputs['Object']
+        travel = g.max(g.dot(pos, tuple(-direction)), 0)
+        point = g.vadd(pos, g.vscale(tuple(direction), travel))
+        distance = g.vector('LENGTH', point)
+        falloff = g.smoothstep(.34, .44, distance)
+        visibility = g.mul(visibility, g.max(falloff, state(obj, 'hide_render')))
+    result = g.node("NodeGroupOutput")
+    g.set(result.inputs[0], g.max(overlay, visibility))
+    layout_plume(mask, result)
+
+    # Count how many total materials use IRRADIANCE_GROUP; split only when localization saves work.
+    all_irr_mats = [m for m in bpy.data.materials if m.use_nodes and m.node_tree
+                    and any(n.type == 'GROUP' and n.node_tree == tree for n in m.node_tree.nodes)]
+    target_tree = tree
+    if near_mats and len(near_mats) < len(all_irr_mats):
+        smoke_tree = tree.copy()
+        smoke_tree.name = f"{IRRADIANCE_GROUP} (smoke)"
+        target_tree = smoke_tree
+        swapped = 0
+        for mat in near_mats:
+            for n in mat.node_tree.nodes:
+                if n.type == 'GROUP' and n.node_tree == tree:
+                    n.node_tree = smoke_tree
+                    swapped += 1
+        if not swapped:
+            bpy.data.node_groups.remove(smoke_tree)
+            target_tree = tree
+
+    target_direct = next(n for n in target_tree.nodes if n.label == "Baked direct sunlight")
+    strength = target_direct.inputs['Scale'].links[0].from_socket
+    shade = target_tree.nodes.new('ShaderNodeGroup')
+    shade.node_tree = mask
+    shade.location = (target_direct.location.x - 500, target_direct.location.y - 470)
+    gain = target_tree.nodes.new('ShaderNodeMath')
+    gain.operation = 'MULTIPLY'
+    gain.label = "Sun through smoke"
+    gain.location = (target_direct.location.x - 230, target_direct.location.y - 380)
+    target_tree.links.new(strength, gain.inputs[0])
+    target_tree.links.new(shade.outputs[0], gain.inputs[1])
+    target_tree.links.new(gain.outputs[0], target_direct.inputs['Scale'])
+    scene["mvm_smoke_shadows"] = True
+    return True
 
 
 def journal_tracks(file, ticks):
@@ -306,19 +651,19 @@ def journal_tracks(file, ticks):
             for cloud in changed["clouds"]:
                 data = cloud["raw"]
                 if data not in grids:
-                    grid = journal_density(base64.b64decode(data, validate=True))
-                    grids[data] = np.packbits(grid.astype(bool)).tobytes()
+                    grid, seeds = journal_density(base64.b64decode(data, validate=True), with_seeds=True)
+                    grids[data] = np.packbits(grid.astype(bool)).tobytes(), seeds
                 center = cloud["center"]
                 if len(center) != 3 or not all(np.isfinite(center)):
                     raise ValueError("The recorded smoke journal contains an invalid world position.")
-                current.append({**cloud, "density": grids[data]})
+                current.append({**cloud, "density": grids[data][0], "seeds": grids[data][1]})
             changed = next(changes, None)
         for cloud in current:
             slots[cloud["id"]][frame] = cloud
     return slots
 
 
-def import_smoke(scene, output, native_overlay, frame_count, slots):
+def import_smoke(scene, output, native_overlay, frame_count, slots, pack=False):
     from blender_take import SOURCE_TO_BLENDER, SOURCE_UNIT, set_key_interpolation, source_position, take_collection
 
     if not slots:
@@ -331,6 +676,9 @@ def import_smoke(scene, output, native_overlay, frame_count, slots):
     for volume_index, (_, records) in enumerate(sorted(slots.items()), 1):
         folder = output / f"volume-{volume_index:02}"
         folder.mkdir(parents=True, exist_ok=True)
+        packed = packed_density(folder, records, frame_count) if pack else None
+        if pack and not packed:
+            print(f"SourceMVM: smoke volume {volume_index} exceeds the packed sheet limit. Keep its sequence.", flush=True)
         first = folder / "density-000001.png"
         bpy.ops.mesh.primitive_cube_add(size=1)
         obj = bpy.context.object
@@ -347,13 +695,14 @@ def import_smoke(scene, output, native_overlay, frame_count, slots):
         density = empty
         for frame in range(1, frame_count + 1):
             record = records.get(frame)
-            if record is None:
+            if not packed and record is None:
                 density = empty
                 previous_data = None
-            elif record["density"] != previous_data:
-                previous_data = record["density"]
-                density = np.unpackbits(np.frombuffer(previous_data, dtype='u1')).reshape(empty.shape).astype(np.float32)
-            write_atlas(folder / f"density-{frame:06}.png", density)
+            elif not packed and density_state(record) != previous_data:
+                previous_data = density_state(record)
+                density = render_density(*previous_data)
+            if not packed:
+                write_grayscale_png(folder / f"density-{frame:06}.png", density_tile(density)[::-1])
             shown = record is not None
             if shown:
                 obj.location = source_position(record["center"])
@@ -364,9 +713,19 @@ def import_smoke(scene, output, native_overlay, frame_count, slots):
                 obj.keyframe_insert(data_path='hide_viewport', frame=frame)
             previous = shown
         set_key_interpolation(obj)
-        image = bpy.data.images.load(str(first))
+        if packed:
+            image, sheet = packed
+            obj["mvm_smoke_states"] = len(sheet[2])
+        else:
+            sheet = None
+            image = bpy.data.images.load(str(first))
+            image.source = 'SEQUENCE'
+            image.colorspace_settings.name = 'Non-Color'
         image.name = f"Smoke density {volume_index}"
-        image.source = 'SEQUENCE'
-        image.colorspace_settings.name = 'Non-Color'
-        obj.data.materials.append(smoke_material(image, frame_count, controls))
+        color = next(iter(records.values())).get("color")
+        if color:
+            obj["mvm_smoke_color"] = color
+        obj.data.materials.append(smoke_material(
+            image, frame_count, controls, sheet, color, scene.render.fps / scene.render.fps_base,
+            smoke_floor(scene, records)))
     return len(slots)
