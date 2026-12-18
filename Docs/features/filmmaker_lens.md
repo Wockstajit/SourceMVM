@@ -250,6 +250,11 @@ map, so the sun is the only light that flares; with no sun on screen there is no
 keeps it as it was (it says which lights flare, not what the flare looks like); the section's reset
 turns it off.
 
+**Light sources only** (`flare.emittersOnly`) uses visible map fixtures, placed lights, tracked
+effect lights, and the sun as flare sources. Scene depth and smoke control each emitter's
+visibility. **Sun only** takes precedence. Set it under **Config → Camera → Lens Flare → Detail**
+or with `mirv_filmmaker lens flare.emittersOnly 1`.
+
 The flare follows these rules:
 
 1. **A source is a luminance.** The gate is a ramp from *Source threshold* up to just above white
@@ -419,7 +424,7 @@ swatches, and the five looks. The same file statically checks that the HLSL stil
 constants and shapes, and that the constant buffer in the shader and the `Constants` struct in
 `LensFx.cpp` list the same members in the same order.
 
-`python Automation/verify/compile-lens-shaders.py` compiles every shader entry with fxc exactly as the
+`python Python/verify/compile-lens-shaders.py` compiles every shader entry with fxc exactly as the
 hook does (it parses `ShaderSource()` and `ShaderRequests()` from `LensFx.cpp`), one PASS/FAIL line each.
 A shader typo or constant-buffer slip shows up without launching the game. `mvm_debug` logs `lens.shader`
 (compile), `lens.frame` (target, depth, sample counts, formats, settings), `lens.focus` (where autofocus

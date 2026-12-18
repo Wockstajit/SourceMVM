@@ -34,10 +34,10 @@ convar name strings are the durable anchor. The VAs are not.
 Reproduce everything here with:
 
 ```
-python Automation/tools/re_lightbinner_shadows.py --inventory
-python Automation/tools/re_lightbinner_shadows.py --xref --all --json out.json
-python Automation/tools/re_lightbinner_shadows.py --disasm 0x18019bcca --before 138 --after 190 --annotate
-python Automation/tools/re_lightbinner_shadows.py --refs baked_shadow_index
+python Python/research/re_lightbinner_shadows.py --inventory
+python Python/research/re_lightbinner_shadows.py --xref --all --json out.json
+python Python/research/re_lightbinner_shadows.py --disasm 0x18019bcca --before 138 --after 190 --annotate
+python Python/research/re_lightbinner_shadows.py --refs baked_shadow_index
 ```
 
 A linear capstone sweep is useless on this binary. It desynchronises on the first jump table and
@@ -267,7 +267,7 @@ semantics first.
 
 ## 9. SST→CSM copy builder (native seam candidate)
 
-Recovered with `Automation/tools/re_sst_csm_boundary.py` on the same `scenesystem.dll`:
+Recovered with `Python/research/re_sst_csm_boundary.py` on the same `scenesystem.dll`:
 
 | | |
 |---|---|
@@ -678,7 +678,7 @@ documentation.
 - `Automation/verify/verify-shadow-separation.ps1`: baked vs live product gates
 - `Automation/verify/verify-sst-csm-boundary.ps1`: SST copy suppress
 - `Automation/verify/verify-bakedindex-boundary.ps1`: per-light `+0x154` candidate
-- `Automation/tools/re_lightbinner_shadows.py` / `re_sst_csm_boundary.py`: RE tools
+- `Python/research/re_lightbinner_shadows.py` / `re_sst_csm_boundary.py`: RE tools
 
 ## 18. Environment sun cascade ladder
 

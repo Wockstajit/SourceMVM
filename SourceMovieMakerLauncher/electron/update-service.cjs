@@ -14,8 +14,8 @@ function createUpdateService({ updater, packaged, portable, loadReleases, prepar
   canInstall, automaticUpdates = () => true, report = () => {}, log = () => {} }) {
   // canInstall() is true when nothing blocks writing the app or runtime. Otherwise it is false or
   // a sentence naming the blocker (which process, or why running processes could not be listed).
-  function assertInstallable(action) {
-    const verdict = canInstall();
+  async function assertInstallable(action) {
+    const verdict = await canInstall();
     if (verdict === true) return;
     throw new Error(typeof verdict === 'string' && verdict ? verdict : `Close CS2 before ${action}.`);
   }
@@ -89,7 +89,7 @@ function createUpdateService({ updater, packaged, portable, loadReleases, prepar
           }
         }
       }
-      assertInstallable('checking or installing the runtime');
+      await assertInstallable('checking or installing the runtime');
       // online: the runtime side (hotfix, payload manifest) may use the network too. Off or
       // unreachable, it installs only what the app already carries.
       await prepareRuntime({ online: online && !skipped });
@@ -107,13 +107,13 @@ function createUpdateService({ updater, packaged, portable, loadReleases, prepar
     try {
       if (!update) throw new Error('No update is known. Press UPDATES to check.');
       if (!update.installable) throw new Error('Portable builds cannot replace themselves. Install the new setup exe or download the new portable zip.');
-      assertInstallable('updating SOURCE:MVM');
+      await assertInstallable('updating SOURCE:MVM');
       publish({ state: 'available', version: update.version });
       const files = await updater.downloadUpdate();
       if (lastError) throw lastError;
       if (!Array.isArray(files) || !files.length) throw new Error('The launcher update was not downloaded.');
       publish({ state: 'downloaded', version: update.version });
-      assertInstallable('installing the downloaded update');
+      await assertInstallable('installing the downloaded update');
       publish({ state: 'installing', version: update.version });
       // The updater verifies its SHA-512/signature policy before downloadUpdate resolves.
       // Do not permit this older process to launch after download: only the restarted app

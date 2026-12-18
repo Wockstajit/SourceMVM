@@ -10,7 +10,7 @@
 // CreateInterface is intercepted through a hooked GetProcAddress on tier0, the same way, and this
 // is where the port got its biggest free ride: every interface version string in Deadlock is
 // byte-identical to CS2's, verified against the installed build by
-// Automation/verify/verify-deadlock-signatures.py. Source2Client002, Source2EngineToClient001,
+// Python/verify/verify-deadlock-signatures.py. Source2Client002, Source2EngineToClient001,
 // ResourceSystem013, VFileSystem017. Nothing to re-derive.
 
 #include "DeadlockAddresses.h"
@@ -119,7 +119,7 @@ int __fastcall New_ClientConnect(void* thisPtr, void* appSystemFactory) {
 			// Interface names do not establish ABI compatibility. Deadlock previously used 48
 			// slots and now uses 46; install its independently derived registrar before any
 			// command attempts registration.
-			// See DeadlockIcvarSlots.h and Automation/verify/derive-deadlock-icvar-slots.py.
+			// See DeadlockIcvarSlots.h and Python/verify/derive-deadlock-icvar-slots.py.
 			Deadlock::MirvCommands_InstallRegistrar();
 		}
 	}

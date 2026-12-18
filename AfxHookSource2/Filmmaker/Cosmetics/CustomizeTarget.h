@@ -6,7 +6,7 @@
 // read this module's state, so the two can no longer disagree about the target. The rules are in
 // CustomizeTargetMath.h; this file feeds them from the game:
 //
-//   * The roster and the spectated player come from CS2's own demo bar (CameraTimelineHud reads
+//   * The roster and the spectated player come from CS2's own demo bar (Movie/NativeDemoBar.h reads
 //     HudDemoController.GetDemoControllerState / GetDemoPlayers). That is correct in first AND third
 //     person. The render-eye match it replaces (AfxGetSpectatedPawnIndex) only works in first person,
 //     a GOTV demo reports no local observer at all, and the eye match could land on a dead body or on
@@ -26,7 +26,7 @@ namespace advancedfx { class ICommandArgs; }
 
 namespace Filmmaker {
 
-// Main thread, once per frame, after CameraTimelineHud (which reads CS2's demo bar) and before
+// Main thread, once per frame, after NativeDemoBar_MainThreadFrame (which reads CS2's demo bar) and before
 // ConfigHud / CameraEditorHud build their state. `loadouts` asks for the per-player loadout reads,
 // which only an open CONFIG or Camera Editor consumes; the target itself is tracked every frame.
 void CustomizeTarget_RunFrame(bool loadouts);

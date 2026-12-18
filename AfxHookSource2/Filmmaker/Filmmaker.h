@@ -123,11 +123,6 @@ bool MovieInput_OnMouseWheel(int delta, bool shiftDown, bool ctrlDown, int x = -
 void MovieHud_Set(bool visible);
 void MovieHud_Toggle();
 bool MovieHud_Visible();
-void MovieHud_SetReadoutRate(unsigned hz);
-unsigned MovieHud_ReadoutRate();
-
-// Queues Panorama JS to run in the HUD-panel context (mirv_filmmaker hud_eval).
-void MovieHud_Eval(const std::string& js);
 
 // Native demo-bar inline speed buttons (mirv_filmmaker speedbar). When off, the
 // native timescale dropdown is restored.
@@ -143,30 +138,6 @@ bool DemoSpeedBar_Enabled();
 // menu closes. Cheap; safe to call every frame from the input/render path.
 bool MarkerMenu_WantsCursor();
 
-// True while filmmaker cursor mode owns the mouse. The camera timeline / curve
-// editor forces this on while open; otherwise the regular native-bar/G cursor
-// toggle controls it in third-person/freecam.
-bool CameraTimeline_WantsCursor();
-// Any thread: whether a client-px point is on CS2's native demo bar (scrubber, CAM EDITOR, CONFIG).
-bool CameraTimeline_DemoBarContains(int x, int y);
-
-// True while the camera timeline panel is open (any cursor mode). Read by the
-// input layer to decide whether G should toggle the panel's UI-mouse mode.
-bool CameraTimeline_Visible();
-// The per-keyframe menu (right-click a diamond) is modal for the WHEEL: while it is up its
-// style list takes the notches instead of the workspace behind it.
-bool CameraTimeline_MenuOpen();
-void CameraTimeline_PushWheel(int notches); // +1 = wheel up
-// CS2's demo-bar camera button: 0 first person, 1 chase, 2 free cam, -1 unknown. Main thread.
-int CameraTimeline_NativeCameraMode();
-// CS2's own spectator state, read off the native demo bar's panel (CameraTimelineHud.h): the
-// spectated pawn (-1 none), the observer mode (2 first, 3 chase, 4 roaming, -1 unknown), the player
-// list rows, and a request to spectate a player controller the way CS2's player list does.
-int CameraTimeline_NativeSpectatedPawn();
-int CameraTimeline_NativeObserverMode();
-const std::string& CameraTimeline_NativeDemoPlayers();
-void CameraTimeline_RequestNativeSpectate(int controllerIndex);
-
 // True while the offline mvm_test FX menu is open in UI-cursor mode. main.cpp's
 // CCSGOInput::MouseInputEnabled detour returns false while this holds so a LIVE match
 // releases the mouse to the cursor (see the .cpp comment for why suspend alone can't).
@@ -179,82 +150,37 @@ bool LiveFxMenu_WantsGameMouseReleased();
 bool CameraPathOwnsView();
 bool CampathDebug();
 
-// --- Camera Editor Mode (dedicated editor workspace) ---
+// --- Camera Editor Mode (the native UI's Camera and Render workspaces) ---
 // Toggleable workspace that frames the live game as a preview and surrounds it with the
 // camera inspector + timeline. Driven by "mirv_filmmaker editor on|off|toggle".
 void CameraEditor_Set(bool enabled);
 bool CameraEditor_Enabled();
-// Pulse the inspector so the user's eye is pulled to it. Used when F selects an aimed-at camera
-// in the editor: the settings for that camera are already on the right, so the job is to say
-// "they are over here", not to open a second editor on top of the workspace.
-void CameraEditor_FlashInspector();
+// "mirv_filmmaker editor ..." (CameraEditorCommand.cpp), forwarded from FilmmakerCommand.cpp.
+void CameraEditor_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd);
+// "mirv_filmmaker camtl ..." (CameraTimelineCommand.cpp): the camera path's console surface.
+void CameraTimeline_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd);
 void CameraEditor_Toggle();
-// True while Camera Editor Mode is active. Read by the input layer so G keeps toggling
-// the UI/GAME mouse (to fly the free cam) even though the timeline panel is open.
+// True while Camera Editor Mode is active (NativeUi_EditorUp).
 bool CameraEditor_Active();
-// Switch Camera Editor between UI cursor ownership and game/free-cam mouse look.
-// Also pauses/resumes graph-editor view driving so mouse look is not overwritten.
+// Hand the mouse to the UI (true) or back to game/free-cam mouse look (false). Taking free-look
+// also stops graph-editor view driving and any scrub so mouse look is not overwritten.
 void CameraEditor_SetCursorMode(bool uiCursor);
 
-// TRUE scaled preview viewport (render-layer): scales the whole rendered frame into the
-// preview rect instead of showing a crop. Driven by "mirv_filmmaker editor scale on|off|
-// toggle"; only takes visible effect while the editor is open and not recording.
+// The old scaled-preview preference, "mirv_filmmaker editor scale on|off|toggle" (saved as
+// editor.scale). Kept by Movie/GameHudView.h; scaling itself is no longer optional.
 void CameraEditor_SetScale(bool enabled);
 void CameraEditor_ToggleScale();
 bool CameraEditor_ScaleActive();
 
-// Put the shared dock back on CS2's own demo bar (REGULAR TIMELINE).
-void CameraEditor_SetNativeTimeline();
-
-// Game-HUD visibility while the editor is open ("hidden" | "game" | "full"). Read by
-// CameraTimelineHud's state push so its JS shows/hides the native gameplay HUD accordingly.
+// Game-HUD visibility while the UI is up ("hidden" | "game" | "full"): GameHudView_Name
+// (Movie/GameHudView.h), which Movie/GameplayHudPatch.h applies to CS2's panels.
 const char* CameraEditor_HudViewName();
 
-// Scaled-preview rect (normalised window fractions) the world blit uses; returns true when the
-// scaled viewport is live. The timeline HUD scales the native game HUD into this same rect.
-bool CameraEditor_ScaledHud(float& x0, float& y0, float& x1, float& y1);
-
-// True while the Camera Editor's "Customize Player" modal is open (custOverlay.visible, published
-// JS -> C++ via the "customizeopen" panel attribute, same pattern as "previewrect"). The modal is
-// meant to be a full-screen EXCLUSIVE surface: MovieMode's key/mouse/wheel handlers swallow input
-// unconditionally while this is true, and main.cpp's GetSuspendMirvInput() ORs it in so free-cam
-// mouse-look can't compete with dragging/scrolling inside the modal.
-bool CameraEditor_CustomizeModalOpen();
-// CONFIG's CUSTOMIZE PLAYER: open the same modal over CONFIG with the editor workspace closed.
-void CameraEditor_OpenCustomizeOverConfig();
-// The Camera Editor's Editor Settings fly-out is up (its overlay takes every click).
-bool CameraEditor_PopupOpen();
-
-// Route captured input into the Customize modal's Panorama JS. In the in-game HUD context CS2 keeps
-// keyboard/wheel priority (a Panorama TextEntry never gets real focus, and the wheel still drives
-// the demo spectator), so the modal cannot rely on native input the way a main-menu popup can.
-// Instead MovieMode/main.cpp SWALLOW the raw wheel + typed characters from the game while the modal
-// is open and forward them here; CameraEditorHud drains these on the main thread and dispatches them
-// to $.CamEditor.custWheel/custChars so the modal scrolls + its search boxes type -- with nothing
-// leaking to the demo behind it. Thread-safe (called from the WndProc/input thread).
-void CameraEditor_CustomizePushWheel(int notches, int x, int y); // +1 = wheel up, -1 = wheel down; client coords
-void CameraEditor_CustomizePushChar(unsigned charCode); // WM_CHAR code unit (incl. 8 backspace, 27 esc)
-// True while a filmmaker text field (Render workspace FPS / resolution box) is collecting typed
-// characters. The WM_CHAR hook routes into the same queue as the Customize search boxes, and the
-// key handler must swallow the keystroke so typing a number does not also drive the demo.
-bool CameraEditor_TextCaptureActive();
-
-// --- Experimental After-Effects-style graph editor (isolated, opt-in overlay) ---
-// Default OFF; toggled by the "Experiment" button or "mirv_filmmaker grapheditor on|off|
-// toggle". OwnsView()/WantsCursor() are OR'd into the stable view-ownership + cursor-routing
-// hooks so the experiment can live-drive the camera and stay clickable while open. Deleting
-// the GraphEditor* files + reverting these hooks removes the feature entirely.
-void GraphEditorExperiment_Set(bool enabled);
-void GraphEditorExperiment_Toggle();
-bool GraphEditorExperiment_Enabled();
+// --- Camera graph: the model (Movie/GraphExpHost.h) ---
+// OwnsView() and Drive() are the host's: the camera path's live drive, read by the view-setup hook.
 bool GraphEditorExperiment_OwnsView();
-// The TIMELINE dock's CAMERA PATH layer switch: may scrubbing and Space fly the camera path.
+// The TIMELINE's CAMERA PATH layer switch: may scrubbing and Space fly the camera path.
 bool GraphEditorExperiment_Drive();
-bool GraphEditorExperiment_WantsCursor();
-// A TIMELINE dock value field is being typed into: WM_CHAR goes to it and the keys stay off the demo.
-bool GraphEditorExperiment_TextCaptureActive();
-void GraphEditorExperiment_PushChar(unsigned charCode); // WM_CHAR code unit, any thread
-void GraphEditorExperiment_PushWheel(int notches);      // the dock's own wheel (no window hosts it), any thread
 
 // --- mvm_test offline live-match FX testing ---
 bool MvmTest_Active();
@@ -275,9 +201,6 @@ bool SceneEditor_Enabled();
 bool SceneEditor_WantsCursor();
 void SceneEditor_SetCursor(bool cursor);
 void SceneEditor_ToggleCursor();
-void SceneEditor_PushWheel(int notches);
-void SceneEditor_PushChar(unsigned charCode);
-bool SceneEditor_TextCaptureActive();
 bool SceneEditor_BusyEditing();
 bool SceneEditor_FlyCam();
 

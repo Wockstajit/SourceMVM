@@ -216,67 +216,120 @@ R"CMJS(
   var HOLDS_IT = T('It holds what you wrote, your Discord name if you gave one, your CS2 and SOURCE:MVM builds, Windows version, ' +
     'map and demo names, and recent game logs. It has no Steam name or ID.');
 
-  function caption(parent, text) {
-    var l = C.text(parent, text, 'stratum-medium-condensed', 17, '#8b95a1');
-    l.style.letterSpacing = '1px'; l.style.marginTop = '18px'; l.style.marginBottom = '6px';
+  // The native UI's Studio tokens (Ui/UiTheme.h): the report dialog and the crash prompt read as
+  // the same app as the filmmaker's own windows. The badge and the REPORT A BUG button stay CS2's.
+  var TK = C.TK = {
+    scrim: 'rgba(0,0,0,0.70)', panel: '#15171bd9', line: '#ffffff12', rule: '#ffffff0d',
+    btn: '#1c1f24', btnHot: '#23272d', btnDown: '#2a2e35', btnLine: '#ffffff1a',
+    acc: '#6cb6ff', accHot: '#8cc6ff', accDown: '#58a6f0', ink: '#0a1220',
+    field: '#0f1114', fieldHot: '#ffffff26',
+    title: '#f3f4f6', label: '#e7e9ec', label2: '#c9cdd3', caption: '#a7adb7', hint: '#8a919c',
+    danger: '#ff8f8f', ok: '#6fdc9a'
+  };
+  // Stratum2 at a Studio size and weight (C.text supplies CS2's type class and colour).
+  function txt(parent, text, size, color, weight) {
+    var l = C.text(parent, text, 'stratum-regular', size, color);
+    l.style.fontFamily = 'Stratum2'; l.style.fontWeight = weight || 'normal';
+    l.style.width = '100%';
     return l;
   }
+  // Section caption: 11 bold, upper case, tracked 1.3 px.
+  function caption(parent, text) {
+    var l = txt(parent, text, 11, TK.caption, 'bold');
+    l.style.textTransform = 'uppercase'; l.style.letterSpacing = '1.3px';
+    l.style.marginTop = '14px'; l.style.marginBottom = '6px';
+    return l;
+  }
+  function rule(parent) {
+    var r = $.CreatePanel('Panel', parent, '', {});
+    r.style.width = '100%'; r.style.height = '1px'; r.style.backgroundColor = TK.rule;
+    return r;
+  }
   // The TextEntry itself is the box: inside the main menu CS2 already styles a TextEntry with its
-  // own frame and padding, and a wrapper of ours doubled it (the one-line field was crushed).
+  // own frame and padding, and a wrapper of ours doubled it (the one-line field was crushed). The
+  // Studio field look is set on the entry directly: #0f1114, a hairline, radius 4.
   function field(parent, id, height, attrs) {
     var t = $.CreatePanel('TextEntry', parent, id, attrs);
     t.AddClass('stratum-regular'); t.style.width = '100%'; t.style.height = height + 'px';
-    t.style.fontSize = '18px'; t.style.color = '#ffffff';
+    t.style.fontFamily = 'Stratum2'; t.style.fontSize = '13px'; t.style.color = TK.label;
+    t.style.backgroundColor = TK.field; t.style.border = '1px solid ' + TK.line; t.style.borderRadius = '4px';
+    t.style.padding = '6px 8px 4px 8px';
+    t.SetPanelEvent('onmouseover', function () { t.style.border = '1px solid ' + TK.fieldHot; });
+    t.SetPanelEvent('onmouseout', function () { t.style.border = '1px solid ' + TK.line; });
     return t;
+  }
+  // 28 px Studio button, radius 4: the accent for the step forward, #1c1f24 for the rest. Hover and
+  // press are painted from the panel events (no :hover in this context).
+  function paint(p, s) {
+    var fill = p.__primary ? (s === 'down' ? TK.accDown : s === 'hot' ? TK.accHot : TK.acc)
+                           : (s === 'down' ? TK.btnDown : s === 'hot' ? TK.btnHot : TK.btn);
+    p.style.backgroundColor = fill; p.style.border = '1px solid ' + (p.__primary ? fill : TK.btnLine);
   }
   function button(parent, id, text, primary, onClick) {
     var p = $.CreatePanel('Button', parent, id, {});
-    var base = primary ? C.GOLD : 'rgba(255,255,255,0.07)', hot = primary ? '#ffc94a' : 'rgba(255,255,255,0.16)';
-    p.style.padding = '9px 22px 7px 22px'; p.style.marginLeft = '10px'; p.style.borderRadius = '2px';
-    p.style.backgroundColor = base;
-    var t = C.text(p, text, 'stratum-medium-condensed', 21, primary ? '#181206' : '#e8ecf2');
-    t.style.letterSpacing = '1px';
-    p.SetPanelEvent('onmouseover', function () { p.style.backgroundColor = hot; });
-    p.SetPanelEvent('onmouseout', function () { p.style.backgroundColor = base; });
-    p.SetPanelEvent('onactivate', function () { C.sound(); onClick(); });
+    p.__primary = !!primary;
+    p.style.height = '28px'; p.style.padding = '0px 12px'; p.style.marginLeft = '8px'; p.style.marginTop = '6px';
+    p.style.borderRadius = '4px';
+    p.style.transitionProperty = 'background-color, border'; p.style.transitionDuration = '0.08s';
+    paint(p, 'rest');
+    var t = C.text(p, text, 'stratum-regular', 12, primary ? TK.ink : TK.label);
+    t.style.fontFamily = 'Stratum2'; t.style.fontWeight = 'bold'; t.style.letterSpacing = '0.6px';
+    t.style.textTransform = 'uppercase'; t.style.whiteSpace = 'nowrap';
+    t.style.verticalAlign = 'center'; t.style.marginTop = '1px';
+    p.SetPanelEvent('onmouseover', function () { paint(p, 'hot'); });
+    p.SetPanelEvent('onmouseout', function () { paint(p, 'rest'); });
+    p.SetPanelEvent('onactivate', function () {
+      paint(p, 'down'); $.Schedule(0.09, function () { if (p.IsValid()) paint(p, 'hot'); });
+      C.sound(); onClick();
+    });
     p.__label = t; return p;
   }
+  // The actions: a hairline above, then the buttons right aligned. Right-wrap, so a long language
+  // moves a button to a second line instead of pushing it out of the card.
   function row(parent) {
+    rule(parent).style.marginTop = '14px';
     var r = $.CreatePanel('Panel', parent, '', {});
-    r.style.flowChildren = 'right'; r.style.horizontalAlign = 'right'; r.style.marginTop = '20px';
+    r.style.flowChildren = 'right-wrap'; r.style.horizontalAlign = 'right'; r.style.marginTop = '6px';
     return r;
   }
   function body(parent) {
-    var t = C.text(parent, '', 'stratum-regular', 17, '#c9d1dc');
-    t.style.width = '100%'; t.style.marginTop = '8px';
+    var t = txt(parent, '', 13, TK.label2);
+    t.style.marginTop = '8px';
     return t;
   }
-  C.button = button; C.row = row; C.body = body;
+  // A floating Studio dialog: #15171b at 85% over the scrim, a 1 px hairline, radius 6, a soft
+  // shadow, 14 px padding.
+  function card(parent, width) {
+    var c = $.CreatePanel('Panel', parent, '', {});
+    c.style.width = width + 'px'; c.style.flowChildren = 'down'; c.style.padding = '14px';
+    c.style.horizontalAlign = 'center'; c.style.verticalAlign = 'center';
+    c.style.backgroundColor = TK.panel; c.style.border = '1px solid ' + TK.line; c.style.borderRadius = '6px';
+    c.style.boxShadow = '#000000a0 0px 12px 40px 0px';
+    return c;
+  }
+  function heading(parent, text) { return txt(parent, text, 18, TK.title, 'bold'); }
+  C.button = button; C.row = row; C.body = body; C.card = card; C.heading = heading;
 
   function build() {
     // Inside the main menu (not the top root), so its stylesheet -- and the stratum-* type -- apply.
     dlg = $.CreatePanel('Panel', C.input, 'MvmReportDialog', {});
     dlg.style.width = '100%'; dlg.style.height = '100%'; dlg.style.zIndex = '1000';
-    dlg.style.backgroundColor = 'rgba(0,0,0,0.72)';
+    dlg.style.backgroundColor = TK.scrim;
     dlg.SetPanelEvent('onactivate', function () {});
-    var card = $.CreatePanel('Panel', dlg, '', {});
-    card.style.width = '660px'; card.style.flowChildren = 'down'; card.style.padding = '26px 32px 28px 32px';
-    card.style.horizontalAlign = 'center'; card.style.verticalAlign = 'center';
-    card.style.backgroundColor = 'gradient(linear, 0% 0%, 0% 100%, from(#262b33), to(#14171c))';
-    card.style.borderTop = '3px solid ' + C.GOLD; card.style.boxShadow = 'rgba(0,0,0,0.7) 0px 12px 48px 0px';
-    var title = C.text(card, T('REPORT A BUG'),'stratum-medium-condensed', 36, '#ffffff');
-    title.style.letterSpacing = '1px';
+    var card = C.card(dlg, 560);
+    heading(card, T('REPORT A BUG'));
 
     form = $.CreatePanel('Panel', card, '', {});
     form.style.flowChildren = 'down'; form.style.width = '100%';
-    var intro = C.text(form, T('Tell us what went wrong and what you were doing. You see the report before anything is sent.'),'stratum-regular', 17, '#a9b3bf');
-    intro.style.width = '100%'; intro.style.marginTop = '4px';
+    var intro = txt(form, T('Tell us what went wrong and what you were doing. You see the report before anything is sent.'), 12, TK.hint);
+    intro.style.marginTop = '3px'; intro.style.marginBottom = '4px';
+    rule(form).style.marginTop = '10px';
     caption(form, T('WHAT HAPPENED?'));
-    entry = field(form, 'MvmReportText', 150, { multiline: 'true', maxchars: '4000', placeholder: T('Example: the fire effect disappears after I scrub the demo back') });
+    entry = field(form, 'MvmReportText', 130, { multiline: 'true', maxchars: '4000', placeholder: T('Example: the fire effect disappears after I scrub the demo back') });
     caption(form, T('YOUR DISCORD (OPTIONAL, SO WE CAN REPLY)'));
-    contact = field(form, 'MvmReportContact', 40, { maxchars: '64', placeholder: T('your Discord username') });
-    var holds = C.text(form, HOLDS_REPORT, 'stratum-regular', 14, '#6f7a86');
-    holds.style.width = '100%'; holds.style.marginTop = '14px';
+    contact = field(form, 'MvmReportContact', 30, { maxchars: '64', placeholder: T('your Discord username') });
+    var holds = txt(form, HOLDS_REPORT, 12, TK.hint);
+    holds.style.marginTop = '12px';
     var actions = row(form);
     button(actions, 'MvmReportCancel', T('CANCEL'), false, function () { C.closeDialog(); });
     saveBtn = button(actions, 'MvmReportSave', T('REVIEW REPORT'), true, function () {
@@ -289,7 +342,9 @@ R"CMJS(
     // Step 2: the report is on this PC. Nothing leaves it until Send.
     review = $.CreatePanel('Panel', card, '', {});
     review.style.flowChildren = 'down'; review.style.width = '100%';
-    C.text(review, T('CHECK IT BEFORE IT IS SENT'),'stratum-medium-condensed', 24, C.GOLD).style.marginTop = '10px';
+    rule(review).style.marginTop = '10px';
+    var check = caption(review, T('CHECK IT BEFORE IT IS SENT'));
+    check.style.color = TK.acc; check.style.marginTop = '12px'; check.style.marginBottom = '0px';
     reviewBody = body(review);
     var reviewActions = row(review);
     openBtn = button(reviewActions, 'MvmReportOpen', T('SHOW FILE'), false, function () { C.cmd('showreport'); });
@@ -302,8 +357,9 @@ R"CMJS(
 
     done = $.CreatePanel('Panel', card, '', {});
     done.style.flowChildren = 'down'; done.style.width = '100%';
-    doneTitle = C.text(done, '', 'stratum-medium-condensed', 24, '#7fe0a0');
-    doneTitle.style.letterSpacing = '1px'; doneTitle.style.marginTop = '10px';
+    rule(done).style.marginTop = '10px';
+    doneTitle = caption(done, '');
+    doneTitle.style.color = TK.ok; doneTitle.style.marginTop = '12px'; doneTitle.style.marginBottom = '0px';
     doneBody = body(done);
     var actions2 = row(done);
     issuesBtn = button(actions2, 'MvmReportIssues', T('OPEN GITHUB ISSUES'), false, function () { C.cmd('issues'); });
@@ -321,12 +377,12 @@ R"CMJS(
     if (!written) { step('form'); saveBtn.__label.text = pendingSeq >= 0 ? T('SAVING...') : (off ? T('SAVE REPORT') : T('REVIEW REPORT')); return; }
     reviewSeq = r.seq;
     if (!r.ok) {
-      step('done'); doneTitle.text = T('COULD NOT SAVE THE REPORT'); doneTitle.style.color = '#ff8a6b';
+      step('done'); doneTitle.text = T('COULD NOT SAVE THE REPORT'); doneTitle.style.color = TK.danger;
       doneBody.text = r.error || T('Unknown error'); issuesBtn.visible = false; showBtn.visible = false; return;
     }
     var where = T('Saved on your PC as {0} ({1} KB).', r.file, r.kb);
     if (off) {
-      step('done'); doneTitle.text = T('REPORT SAVED'); doneTitle.style.color = '#7fe0a0';
+      step('done'); doneTitle.text = T('REPORT SAVED'); doneTitle.style.color = TK.ok;
       doneBody.text = where + ' ' + T('This build cannot send reports. It is selected in the Explorer window that opened; you can attach it to an issue on GitHub.');
       issuesBtn.visible = true; showBtn.visible = true; return;
     }
@@ -340,11 +396,11 @@ R"CMJS(
     }
     step('done'); showBtn.visible = true;
     if (st.send === 'sent') {
-      doneTitle.text = T('REPORT SENT'); doneTitle.style.color = '#7fe0a0';
+      doneTitle.text = T('REPORT SENT'); doneTitle.style.color = TK.ok;
       doneBody.text = T('Thanks! It went to the SOURCE:MVM developer, and its file was removed from your PC.');
       issuesBtn.visible = false; showBtn.visible = false;
     } else {
-      doneTitle.text = T('COULD NOT SEND IT'); doneTitle.style.color = '#ff8a6b';
+      doneTitle.text = T('COULD NOT SEND IT'); doneTitle.style.color = TK.danger;
       doneBody.text = (st.sendDetail ? T('Reason: {0}.', st.sendDetail) + ' ' : '') + where + ' ' + T('You can attach it to an issue on GitHub instead.');
       issuesBtn.visible = true;
     }
@@ -390,16 +446,13 @@ R"CMJS(
   function build() {
     prompt = $.CreatePanel('Panel', C.input, 'MvmCrashPrompt', {});
     prompt.style.width = '100%'; prompt.style.height = '100%'; prompt.style.zIndex = '999';
-    prompt.style.backgroundColor = 'rgba(0,0,0,0.6)';
+    prompt.style.backgroundColor = C.TK.scrim;
     prompt.SetPanelEvent('onactivate', function () {});
-    var card = $.CreatePanel('Panel', prompt, '', {});
-    card.style.width = '620px'; card.style.flowChildren = 'down'; card.style.padding = '24px 30px 26px 30px';
-    card.style.horizontalAlign = 'center'; card.style.verticalAlign = 'center';
-    card.style.backgroundColor = 'gradient(linear, 0% 0%, 0% 100%, from(#262b33), to(#14171c))';
-    card.style.borderTop = '3px solid #e0473c'; card.style.boxShadow = 'rgba(0,0,0,0.7) 0px 12px 48px 0px';
-    title = C.text(card, '', 'stratum-medium-condensed', 32, '#ffffff');
-    title.style.letterSpacing = '1px';
+    // The same Studio dialog as the report (C.card in fragment 2).
+    var card = C.card(prompt, 560);
+    title = C.heading(card, '');
     text = C.body(card);
+    text.style.marginTop = '6px';
     var actions = C.row(card);
     showBtn = C.button(actions, 'MvmCrashShow', T('SHOW FILE'), false, function () { C.cmd('crashshow'); });
     keepBtn = C.button(actions, 'MvmCrashKeep', T("DON'T SEND"), false, function () { C.cmd('crashdecline'); hidden = true; render(); });

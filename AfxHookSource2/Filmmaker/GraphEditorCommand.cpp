@@ -1,13 +1,13 @@
-// Console command surface for the experimental After-Effects-style graph editor:
-// "mirv_filmmaker grapheditor ...". Entirely separate from the stable camtl/marker
-// back-end: it drives GraphEditorExperimentHud's own isolated model. The JS overlay
-// issues these; they are also bind-able for power users.
+// Console command surface for the camera graph: "mirv_filmmaker grapheditor ...". It drives the
+// graph model's owner, Movie/GraphExpHost.h (the native timeline's Graph view issues these; they
+// are also bind-able for power users).
 //
 // Split out of FilmmakerCommand.cpp per the Cosmetics_RunCommand file-per-feature pattern
 // (the RunCommand entry point is declared in the owning system's header -- here,
-// Panorama/GraphEditorExperimentHud.h).
+// Movie/GraphExpHost.h).
 
-#include "Panorama/GraphEditorExperimentHud.h"
+#include "Filmmaker.h"
+#include "Movie/GraphExpHost.h"
 #include "Movie/FollowCamera.h"
 
 #include "../../Shared/AfxConsole.h"
@@ -19,18 +19,18 @@
 namespace Filmmaker {
 
 void GraphEditor_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
-	auto& ge = Filmmaker::GraphEditorExperimentHudRef();
+	auto& ge = Filmmaker::GraphExpHostRef();
 	if (argc < 3) {
 		advancedfx::Message(
-			"%s grapheditor on|off|toggle - EXPERIMENTAL AE-style camera graph editor (must be in a demo).\n"
 			"%s grapheditor drive on|off|toggle - live-drive the camera from the experimental curves.\n"
+			"%s grapheditor model [on|off|toggle] - run the graph model without the native timeline's Graph view (must be in a demo).\n"
 			"%s grapheditor reseed | undo | redo | ease in|out|inout [all] | smooth|linear [sel] | align <ch> <id> | align playhead.\n"
 			"%s grapheditor chan <0..6> show|hide|solo|unsolo  (0=x 1=y 2=z 3=pitch 4=yaw 5=roll 6=fov).\n"
 			"%s grapheditor select <ch> <id> [add] | selset <ch> <id> [<ch> <id> ...] | selclear.\n"
 			"%s grapheditor editbegin | movesel <dTick> <dVal> | movekey <ch> <id> <tick> <val>.\n"
 			"%s grapheditor setval <ch> <id> <val> | addkey <ch> <tick> <val> | delkey <ch> <id> | delsel.\n"
 			"%s grapheditor handle <ch> <id> left|right <tx> <dv> [reflect] | clearhandles <ch> <id>.\n"
-			"%s grapheditor playhead <tick> | playhead release | key <shortcut> | eval <panorama js>.\n",
+			"%s grapheditor playhead <tick> | playhead release.\n",
 			cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
 		return;
 	}
@@ -42,15 +42,14 @@ void GraphEditor_RunCommand(int argc, advancedfx::ICommandArgs* args, const char
 	const char* a7 = (argc >= 8) ? args->ArgV(7) : "";
 	const char* a8 = (argc >= 9) ? args->ArgV(8) : "";
 
-	if (0 == _stricmp(a, "on") || 0 == _stricmp(a, "open") || 0 == _stricmp(a, "1")) {
-		ge.SetEnabled(true);
-		advancedfx::Message("mirv_filmmaker: experimental graph editor ON (must be in a demo).\n");
-	} else if (0 == _stricmp(a, "off") || 0 == _stricmp(a, "close") || 0 == _stricmp(a, "0")) {
-		ge.SetEnabled(false);
-		advancedfx::Message("mirv_filmmaker: experimental graph editor off.\n");
-	} else if (0 == _stricmp(a, "toggle")) {
-		ge.Toggle();
-		advancedfx::Message("mirv_filmmaker: experimental graph editor %s.\n", ge.Enabled() ? "ON" : "off");
+	if (0 == _stricmp(a, "model")) {
+		// The graph model on its own (CS2's native timeline reads and edits it). The native UI also
+		// runs it by itself while its timeline shows the Graph view.
+		if (0 == _stricmp(a3, "on") || 0 == _stricmp(a3, "1")) ge.SetModelCommand(true);
+		else if (0 == _stricmp(a3, "off") || 0 == _stricmp(a3, "0")) ge.SetModelCommand(false);
+		else if (0 == _stricmp(a3, "toggle")) ge.SetModelCommand(!ge.ModelCommand());
+		advancedfx::Message("mirv_filmmaker: graph model %s (command %s, running %s).\n", ge.ModelActive() ? "ON" : "off",
+			ge.ModelCommand() ? "on" : "off", ge.ModelRunning() ? "yes" : "no");
 	} else if (0 == _stricmp(a, "drive")) {
 		if (0 == _stricmp(a3, "on") || 0 == _stricmp(a3, "1")) {
 			Filmmaker::FollowCameraRef().StopPreview("graph camera drive started");
@@ -138,21 +137,6 @@ void GraphEditor_RunCommand(int argc, advancedfx::ICommandArgs* args, const char
 		if (argc >= 4 && 0 == _stricmp(a3, "release")) ge.CmdPlayhead(0.0, true);
 		else if (argc >= 4) ge.CmdPlayhead(atof(a3), false);
 		else advancedfx::Warning("usage: %s grapheditor playhead <tick> | release\n", cmd);
-	} else if (0 == _stricmp(a, "key")) {
-		// A keyboard shortcut for the TIMELINE dock (MovieMode forwards Delete, Ctrl+Z, Ctrl+A, F9,
-		// Esc). The dock decides what it means: only it knows which model -- camera or scene -- holds
-		// the selection and which one was edited last. The name is whitelisted, so this can never
-		// become an arbitrary-script path.
-		static const char* kKeys[] = { "delete", "undo", "redo", "selall", "easeinout", "easein", "easeout", "escape" };
-		bool known = false;
-		for (const char* k : kKeys) if (0 == _stricmp(a3, k)) known = true;
-		if (!known) { advancedfx::Warning("usage: %s grapheditor key delete|undo|redo|selall|easeinout|easein|easeout|escape\n", cmd); return; }
-		ge.RequestEval(std::string("$.GraphExp && $.GraphExp.key && $.GraphExp.key('") + a3 + "');");
-	} else if (0 == _stricmp(a, "eval")) {
-		if (argc < 4) { advancedfx::Warning("usage: %s grapheditor eval <panorama js>\n", cmd); return; }
-		std::string js;
-		for (int i = 3; i < argc; ++i) { if (i > 3) js += ' '; js += args->ArgV(i); }
-		ge.RequestEval(js);
 	} else advancedfx::Warning("%s grapheditor: unknown action '%s'\n", cmd, a);
 }
 

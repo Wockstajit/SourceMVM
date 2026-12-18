@@ -3,6 +3,7 @@
 #include "RenderServiceHooks.h"
 
 #include "RenderSystemDX11Hooks.h"
+#include "Filmmaker/Render/RenderSceneCapture.h"
 
 #include "../Shared/AfxDetours.h"
 
@@ -58,6 +59,11 @@ void __fastcall My_Engine2_RenderService_OnClientOutput(void * pUnk0, void * pUn
     RenderSystemDX11_EngineThread_BeforeRender();
 
     g_Engine2_RenderService_OnClientOutput(pUnk0,pUnk1);
+
+    // Pin the evaluated entities to the same source-frame index as the recorder.
+    // The next FRAME_RENDER_PASS can already have applied a weapon switch from the next tick.
+    if (Filmmaker::RenderSceneCapture_WantsProjection())
+        Filmmaker::RenderSceneCapture_Collect(AfxStreams_GetRecordedSourceFrameCount() - 1);
 
     if(RenderSystemDX11_EngineThread_HasNextRenderPass()) {
 

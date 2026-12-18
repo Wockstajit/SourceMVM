@@ -1,0 +1,6 @@
+# Game pixels are not ours to commit: a local capture used as the stand-in game picture
+# (the build also looks for UiMockup/assets/backdrop.jpg, which is ignored there).
+assets/
+backdrop.jpg
+backdrop.png
+captures/

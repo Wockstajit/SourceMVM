@@ -21,12 +21,12 @@
 // the runtime/FX payload beyond writing that one ini file.
 
 const { app, net } = require('electron');
-const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
+const { downloadToFile, extractZip } = require('./download-util.cjs');
 
 // gyan.dev is one of the two Windows build sources ffmpeg.org itself links to, and it publishes a
 // matching .sha256 next to each archive, so the download can be verified rather than trusted.
@@ -112,8 +112,15 @@ function describeSource(exe, configuredExe) {
   return 'found on disk';
 }
 
-/** Where ffmpeg is, or that it is missing. Runs the binary, so a broken copy reports as missing. */
-async function detect(configuredExe) {
+const DETECT_CACHE_TTL_MS = 10000;
+const detectInFlight = new Map();
+const detectCache = new Map();
+
+function invalidateDetectCache() {
+  detectCache.clear();
+}
+
+async function detectUncached(configuredExe) {
   for (const candidate of candidateExes(configuredExe)) {
     if (!fs.existsSync(candidate)) continue;
     const version = await probeVersion(candidate);
@@ -130,6 +137,36 @@ async function detect(configuredExe) {
   return { found: false, path: '', version: '', source: '', managed: false, onPath: false };
 }
 
+/** Where ffmpeg is, or that it is missing. Runs the binary, so a broken copy reports as missing. */
+function detect(configuredExe, { force = false } = {}) {
+  const key = configuredExe || '';
+  if (force) {
+    detectCache.delete(key);
+  } else {
+    const cached = detectCache.get(key);
+    if (cached && Date.now() - cached.at < DETECT_CACHE_TTL_MS) {
+      return Promise.resolve(cached.value);
+    }
+    const pending = detectInFlight.get(key);
+    if (pending) return pending;
+  }
+  const hadRuntime = Boolean(require('./runtime-payload.cjs').installedRuntimeDir());
+  const promise = detectUncached(configuredExe)
+    .then((value) => {
+      // Do not cache a negative result before the runtime payload is installed: complete builds
+      // unpack bundled FFmpeg into <runtime>\ffmpeg\bin\ffmpeg.exe right after startup.
+      if (value.found || hadRuntime) {
+        detectCache.set(key, { value, at: Date.now() });
+      }
+      return value;
+    })
+    .finally(() => {
+      if (detectInFlight.get(key) === promise) detectInFlight.delete(key);
+    });
+  detectInFlight.set(key, promise);
+  return promise;
+}
+
 // ---- install ---------------------------------------------------------------------------------
 
 async function fetchText(url) {
@@ -138,46 +175,6 @@ async function fetchText(url) {
   });
   if (!response.ok) throw new Error(`${url} responded ${response.status} ${response.statusText}.`);
   return response.text();
-}
-
-async function downloadTo(url, destination, onProgress) {
-  const response = await net.fetch(url, {
-    headers: { 'User-Agent': `SourceMovieMaker/${app.getVersion()}` },
-  });
-  if (!response.ok) throw new Error(`Download failed: ${response.status} ${response.statusText}.`);
-  const declared = Number(response.headers.get('content-length')) || 0;
-  const hash = crypto.createHash('sha256');
-  const handle = await fsp.open(destination, 'w');
-  let received = 0;
-  try {
-    for await (const chunk of response.body) {
-      const buffer = Buffer.from(chunk);
-      hash.update(buffer);
-      await handle.write(buffer);
-      received += buffer.length;
-      if (onProgress) onProgress(received, declared);
-    }
-  } finally {
-    await handle.close();
-  }
-  return hash.digest('hex');
-}
-
-// Same reasoning as runtime-payload.cjs: Windows ships bsdtar as tar.exe and it reads .zip, so no
-// archive dependency is needed. System32 is spelled out so Git's GNU tar cannot win on PATH.
-function systemTar() {
-  const system32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
-  return fs.existsSync(system32) ? system32 : 'tar';
-}
-
-function extractZip(archive, destination) {
-  return new Promise((resolve, reject) => {
-    execFile(systemTar(), ['-x', '-f', archive, '-C', destination],
-      { windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (error, _stdout, stderr) => {
-        if (error) reject(new Error(`Could not unpack ffmpeg: ${stderr || error.message}`));
-        else resolve();
-      });
-  });
 }
 
 /**
@@ -235,13 +232,17 @@ async function install(report) {
       }
 
       report({ state: 'downloading', percent: 0 });
-      const digest = await downloadTo(DOWNLOAD_URL, archive, (received, declared) => {
-        report({
-          state: 'downloading',
-          percent: declared ? Math.min(100, (received / declared) * 100) : 0,
-          received,
-          total: declared,
-        });
+      const { sha256: digest } = await downloadToFile(DOWNLOAD_URL, archive, {
+        fetch: net.fetch,
+        userAgent: `SourceMovieMaker/${app.getVersion()}`,
+        onProgress: (received, declared) => {
+          report({
+            state: 'downloading',
+            percent: declared ? Math.min(100, (received / declared) * 100) : 0,
+            received,
+            total: declared,
+          });
+        },
       });
 
       if (expected && digest.toLowerCase() !== expected) {
@@ -250,7 +251,7 @@ async function install(report) {
 
       report({ state: 'installing' });
       await fsp.mkdir(unpacked, { recursive: true });
-      await extractZip(archive, unpacked);
+      await extractZip(archive, unpacked, 'ffmpeg');
 
       const buildRoot = await findExtractedBin(unpacked);
       if (!buildRoot) throw new Error('The FFmpeg archive did not contain bin\\ffmpeg.exe.');
@@ -271,6 +272,7 @@ async function install(report) {
       const version = await probeVersion(installedExe());
       if (!version) throw new Error('FFmpeg installed but would not run.');
 
+      invalidateDetectCache();
       report({ state: 'installed', version });
       return { ok: true, path: installedExe(), version };
     } finally {
@@ -343,6 +345,7 @@ Write-Output 'added'`;
         // otherwise detect() would not see it until the launcher restarts.
         if (!already && !pathDirectories().includes(binDir)) {
           process.env.PATH = `${process.env.PATH || ''};${binDir}`;
+          invalidateDetectCache();
         }
         resolve({ ok: true, already, dir: binDir });
       });
@@ -354,6 +357,7 @@ module.exports = {
   installRoot,
   installedExe,
   detect,
+  invalidateDetectCache,
   probeVersion,
   install,
   writeIniFor,

@@ -110,7 +110,11 @@ async function restoreMovedMatchInfo(hlaeRoot) {
 async function resetSavesIfNeeded(hlaeRoot) {
   const epochPath = path.join(hlaeRoot, EPOCH_FILE);
   let recorded = 0;
-  try { recorded = parseEpoch(await fsp.readFile(epochPath, 'utf8')); } catch { recorded = 0; }
+  try {
+    recorded = parseEpoch(await fsp.readFile(epochPath, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
   const plan = planReset(recorded);
   if (!plan.length) return { reset: false, removed: [] };
   await restoreMovedMatchInfo(hlaeRoot);

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { Download, ExternalLink, FolderOpen, Minus } from 'lucide-react';
+import BlenderExport from './BlenderExport';
 
 type PanoramaIconProps = {
   name: string;
@@ -131,9 +132,10 @@ const games = [
 ];
 
 const LETS_ROLL_SOUND = './sounds/mm_success_lets_roll.wav';
+const DRAWER_FOCUSABLE = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)';
 
 type IntroPhase = 'playing' | 'fading' | 'done';
-type AdvancedTab = 'game' | 'runtime' | 'locations' | 'dlss' | 'updates';
+type AdvancedTab = 'game' | 'runtime' | 'locations' | 'dlss' | 'updates' | 'blender';
 
 function playLetsRoll(audio: HTMLAudioElement | null) {
   if (!audio) return;
@@ -155,6 +157,7 @@ export default function App() {
   const [ready, setReady] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const [advancedTab, setAdvancedTab] = useState<AdvancedTab>('game');
+  const [blenderAvailable, setBlenderAvailable] = useState(false);
   const [busy, setBusy] = useState(false);
   const [started, setStarted] = useState(false);
   const [message, setMessage] = useState('READY');
@@ -189,9 +192,22 @@ export default function App() {
   const [dlssPrompt, setDlssPrompt] = useState(false);
   const [dlssGpu, setDlssGpu] = useState<DlssDetect | null>(null);
   const introPhaseRef = useRef<IntroPhase>('playing');
+  const ffmpegPromptedRef = useRef(false);
+  const settingsDirtyRef = useRef(false);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const saveTimerRef = useRef<number | null>(null);
   const letsRollAudioRef = useRef<HTMLAudioElement>(null);
   const drawerRef = useRef<HTMLElement>(null);
   const advancedButtonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    void window.sourceMvm.blenderExportAvailable()
+      .then((available) => { if (active) setBlenderAvailable(available); })
+      .catch(() => { if (active) setBlenderAvailable(false); });
+    return () => { active = false; };
+  }, [payload, settings.runtimeRoot]);
 
   useEffect(() => {
     let active = true;
@@ -239,6 +255,10 @@ export default function App() {
       setPayloadProgress(null);
       // The app/runtime coordinator decides when GO is ready.
       window.sourceMvm.getPayloadStatus().then(setPayload).catch(() => {});
+      window.sourceMvm.detectFfmpeg().then((detected) => {
+        setFfmpeg(detected);
+        if (detected.found) setFfmpegPrompt(false);
+      }).catch(() => {});
     } else if (status.state === 'error') {
       setPayloadProgress(null);
       setMessage(status.message ? status.message.toUpperCase() : 'RUNTIME INSTALL FAILED');
@@ -340,26 +360,33 @@ export default function App() {
   useEffect(() => {
     if (!started) return;
     let active = true;
-    const monitor = window.setInterval(() => {
-      window.sourceMvm.isCs2Running().then((running) => {
-        if (!active || running) return;
-        setStarted(false);
-        setMessage('READY');
-        setMessageTone('normal');
-      });
-    }, 1000);
+    let timer: number;
+    async function checkRunning() {
+      try {
+        const running = await window.sourceMvm.isCs2Running();
+        if (!active) return;
+        if (!running) {
+          setStarted(false);
+          setMessage('READY');
+          setMessageTone('normal');
+          return;
+        }
+      } catch {
+        // A failed probe leaves the last confirmed process state in place.
+      }
+      if (active) timer = window.setTimeout(checkRunning, 1000);
+    }
+    timer = window.setTimeout(checkRunning, 1000);
     return () => {
       active = false;
-      window.clearInterval(monitor);
+      window.clearTimeout(timer);
     };
   }, [started]);
 
   useEffect(() => {
     if (!advanced) return;
     const drawer = drawerRef.current;
-    const focusable = drawer?.querySelectorAll<HTMLElement>(
-      'button:not(:disabled), input:not(:disabled)',
-    );
+    const focusable = drawer?.querySelectorAll<HTMLElement>(DRAWER_FOCUSABLE);
     focusable?.[0]?.focus();
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setAdvanced(false);
@@ -374,7 +401,7 @@ export default function App() {
   const trapDrawerFocus = (event: ReactKeyboardEvent<HTMLElement>) => {
     if (event.key !== 'Tab') return;
     const focusable = Array.from(
-      event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)'),
+      event.currentTarget.querySelectorAll<HTMLElement>(DRAWER_FOCUSABLE),
     );
     if (!focusable.length) return;
     const first = focusable[0];
@@ -389,6 +416,7 @@ export default function App() {
   };
 
   const patch = (next: Partial<LauncherSettings>) => {
+    settingsDirtyRef.current = true;
     setSettings((current) => ({ ...current, ...next }));
   };
 
@@ -478,11 +506,19 @@ export default function App() {
   };
 
   const cleanSteamFolder = async () => {
-    const result = await window.sourceMvm.cleanSteamFolder();
-    setDlss(result.status);
-    setDlssNote(result.moved.length
-      ? `Moved ${result.moved.length} file(s) out of Steam's CS2 folder to ${result.backup}`
-      : "Steam's CS2 folder is already clean.");
+    if (dlssBusy) return;
+    setDlssBusy(true);
+    try {
+      const result = await window.sourceMvm.cleanSteamFolder();
+      setDlss(result.status);
+      setDlssNote(result.moved.length
+        ? `Moved ${result.moved.length} file(s) out of Steam's CS2 folder to ${result.backup}`
+        : "Steam's CS2 folder is already clean.");
+    } catch (error) {
+      setDlssNote(error instanceof Error ? error.message : 'Could not clean Steam folder.');
+    } finally {
+      setDlssBusy(false);
+    }
   };
   const importReShade = async () => {
     try {
@@ -496,15 +532,42 @@ export default function App() {
   };
   const steamLeftovers = dlss?.steamLeftovers ?? [];
 
+  const flushSettings = () => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (!settingsDirtyRef.current) return null;
+    settingsDirtyRef.current = false;
+    return window.sourceMvm.saveSettings(settingsRef.current);
+  };
+
   // Persist settings as they change. Historically only GO saved them, so anything edited in the
   // drawer (paths and launch options) silently vanished if the launcher was closed without
   // launching. Debounced so typing does not write a file per keystroke; gated on
   // `ready` so the initial load never writes defaults over the saved file.
   useEffect(() => {
-    if (!ready) return undefined;
-    const timer = setTimeout(() => { void window.sourceMvm.saveSettings(settings); }, 400);
-    return () => clearTimeout(timer);
+    if (!ready || !settingsDirtyRef.current) return undefined;
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      settingsDirtyRef.current = false;
+      void window.sourceMvm.saveSettings(settings);
+    }, 400);
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
   }, [ready, settings]);
+
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      void flushSettings();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   // Re-probe whenever the game path changes: the answer depends entirely on which install we are
   // pointed at, and the user can repoint it from LOCATE GAME at any time.
@@ -519,12 +582,13 @@ export default function App() {
   // Re-resolve whenever a path setting changes or the drawer opens. Resolution depends on what is
   // actually on disk, so it cannot be derived in the renderer -- the main process has to answer.
   useEffect(() => {
+    if (!advanced) return undefined;
     let cancelled = false;
     window.sourceMvm.getResolvedPaths(settings)
       .then((next) => { if (!cancelled) setPaths(next); })
       .catch(() => { if (!cancelled) setPaths(null); });
     return () => { cancelled = true; };
-  }, [advanced, settings.cs2Exe, settings.runtimeRoot, settings.hookDllPath, settings.mmcfg, settings.mmcfgEnabled, payload]);
+  }, [advanced, settings.cs2Exe, settings.runtimeRoot, settings.hookDllPath, settings.injectorPath, settings.mmcfg, settings.mmcfgEnabled, payload]);
 
   // Disk usage is only measured while LOCATIONS is open: walking the demo and map-data folders
   // touches thousands of files, which the launch strip never needs.
@@ -548,20 +612,26 @@ export default function App() {
     window.sourceMvm.setAdvancedOpen(advanced);
   }, [advanced]);
 
-  // FFmpeg is checked once at startup. It is not bundled -- it is a large third-party GPL binary
-  // most people already have -- so the launcher looks before it ever offers to download.
+  // FFmpeg is checked once startup/runtime preparation finishes. Complete builds unpack bundled
+  // FFmpeg with the runtime, so probing before updateState is ready can race installBundled().
   useEffect(() => {
+    if (updateState !== 'ready' && updateState !== 'error') return undefined;
     let cancelled = false;
     window.sourceMvm.detectFfmpeg()
       .then((status) => {
         if (cancelled) return;
         setFfmpeg(status);
-        // Ask once, on the first run where it is genuinely missing. Nothing renders without it.
-        if (!status.found) setFfmpegPrompt(true);
+        if (status.found) {
+          setFfmpegPrompt(false);
+        } else if (updateState === 'ready' && !ffmpegPromptedRef.current) {
+          // Ask once, on the first run where it is genuinely missing. Nothing renders without it.
+          ffmpegPromptedRef.current = true;
+          setFfmpegPrompt(true);
+        }
       })
       .catch(() => { if (!cancelled) setFfmpeg(null); });
     return () => { cancelled = true; };
-  }, []);
+  }, [updateState]);
 
   useEffect(() => window.sourceMvm.onFfmpegStatus((status) => {
     if (status.state === 'downloading') {
@@ -705,7 +775,11 @@ export default function App() {
     setMessage('STARTING CS2');
     setMessageTone('normal');
     try {
-      await window.sourceMvm.saveSettings(settings);
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      settingsDirtyRef.current = false;
       await window.sourceMvm.launchCs2(settings);
       setStarted(true);
       setMessage('CS2 STARTED');
@@ -747,7 +821,14 @@ export default function App() {
     && !updateBusy && !busy && !started;
 
   const minimizeWindow = () => window.sourceMvm.minimizeWindow();
-  const closeWindow = () => window.sourceMvm.closeWindow();
+  const closeWindow = async () => {
+    try {
+      await flushSettings();
+    } catch {
+      // Never block closing the window if saving fails.
+    }
+    window.sourceMvm.closeWindow();
+  };
 
   if (!ready) return <main className="loading">INITIALIZING</main>;
 
@@ -826,7 +907,9 @@ export default function App() {
             <span className="session-code-text">SOURCE // FILMMAKER SESSION</span>
             <span className={`readiness ${gameFound ? 'is-found' : 'is-missing'}`}>
               <span className="readiness-dot" aria-hidden="true" />
-              <span>{gameFound ? 'GAME READY' : 'CS2 NOT FOUND'}</span>
+              {/* CS2 FOUND, not GAME READY: this pill only says the game is located. Whether GO
+                  will work (runtime, tools, updates) is the one status beside GO. */}
+              <span>{gameFound ? 'CS2 FOUND' : 'CS2 NOT FOUND'}</span>
               {!gameFound && <button type="button" onClick={chooseGame}>LOCATE GAME</button>}
             </span>
           </div>
@@ -886,6 +969,7 @@ export default function App() {
                 : started ? 'STARTED'
                   : !launchAllowed ? updateState === 'error' ? 'UPDATE FAILED' : 'UPDATING'
                     : toolsMissing ? 'TOOLS MISSING'
+                    : runtimeMissing ? 'NO RUNTIME'
                     : gameFound ? `READY${settings.devMode ? ' · DEV' : ''}${settings.dlss5Enabled && dlss?.installed ? ' · DLSS' : ''}`
                       : 'WAITING'}
             </span>
@@ -939,7 +1023,7 @@ export default function App() {
 
       {/* A newer launcher is offered, never forced: NOT NOW keeps this version launchable, and the
           footer button downloads it later. Same dialog styling as the FFmpeg and DLSS prompts. */}
-      {updatePrompt && (
+      {updatePrompt && !ffmpegPrompt && !dlssPrompt && (
         <section className="ffmpeg-prompt" role="dialog" aria-labelledby="update-prompt-title">
           <div className="ffmpeg-prompt-body">
             <strong id="update-prompt-title">Hey, new update.</strong>
@@ -1155,9 +1239,13 @@ export default function App() {
           <button id="advanced-tab-locations" type="button" role="tab" aria-selected={advancedTab === 'locations'} aria-controls="advanced-panel-locations" className={advancedTab === 'locations' ? 'is-active' : ''} onClick={() => setAdvancedTab('locations')}>LOCATIONS</button>
           <button id="advanced-tab-dlss" type="button" role="tab" aria-selected={advancedTab === 'dlss'} aria-controls="advanced-panel-dlss" className={advancedTab === 'dlss' ? 'is-active' : ''} onClick={() => setAdvancedTab('dlss')}>DLSS 5</button>
           <button id="advanced-tab-updates" type="button" role="tab" aria-selected={advancedTab === 'updates'} aria-controls="advanced-panel-updates" className={advancedTab === 'updates' ? 'is-active' : ''} onClick={() => setAdvancedTab('updates')}>UPDATES</button>
+          {blenderAvailable && <button id="advanced-tab-blender" type="button" role="tab" aria-selected={advancedTab === 'blender'}
+            aria-controls="advanced-panel-blender" className={advancedTab === 'blender' ? 'is-active' : ''}
+            onClick={() => setAdvancedTab('blender')}>BLENDER</button>}
         </nav>
 
         <div className="drawer-content">
+          {blenderAvailable && <div hidden={advancedTab !== 'blender'}><BlenderExport active={advancedTab === 'blender'} /></div>}
           {advancedTab === 'game' && <div id="advanced-panel-game" className="field-group field-wide" role="tabpanel" aria-labelledby="advanced-tab-game">
             <h3 className="group-title">Game</h3>
             <label className="field">
@@ -1241,7 +1329,7 @@ export default function App() {
                   <strong>ReShade files in Steam&apos;s CS2 folder</strong>
                   <span>{steamLeftovers.join(', ')} load in every CS2 session, online games too.</span>
                 </div>
-                <button type="button" onClick={cleanSteamFolder}>MOVE OUT</button>
+                <button type="button" onClick={cleanSteamFolder} disabled={dlssBusy}>MOVE OUT</button>
               </div>
             )}
             <label className={`dlss-toggle ${dlss?.installed ? '' : 'is-disabled'}`}>
@@ -1273,9 +1361,15 @@ export default function App() {
                   ))}
                 </select>
               </label>
-              <button type="button" className="utility-button is-primary" onClick={installDlss} disabled={dlssBusy}>
+              <button
+                type="button"
+                className="utility-button is-primary"
+                onClick={installDlss}
+                disabled={dlssBusy}
+                title="Installs DLSS 5 (ReShade + RenoDX) into SOURCE:MVM's own copy of CS2's program files. Steam's CS2 folder is not changed."
+              >
                 <Download size={13} />
-                <span>{dlssBusy ? 'WORKING…' : dlss?.installed ? 'REINSTALL…' : 'INSTALL…'}</span>
+                <span>{dlssBusy ? 'WORKING…' : dlss?.installed ? 'REINSTALL DLSS 5…' : 'INSTALL DLSS 5…'}</span>
               </button>
               {dlss?.installed && (
                 <button type="button" className="utility-button" onClick={uninstallDlss} disabled={dlssBusy}>
@@ -1297,7 +1391,16 @@ export default function App() {
                   <button type="button" className="utility-button is-primary" onClick={importReShade} disabled={dlssBusy}>
                     <span>IMPORT MY RESHADE…</span>
                   </button>
-                  <button type="button" className="utility-button" onClick={() => window.sourceMvm.openReShadeFolder()} disabled={dlssBusy}>
+                  <button
+                    type="button"
+                    className="utility-button"
+                    onClick={() => {
+                      void window.sourceMvm.openReShadeFolder().catch((error) => {
+                        setDlssNote(error instanceof Error ? error.message : 'Could not open ReShade folder.');
+                      });
+                    }}
+                    disabled={dlssBusy}
+                  >
                     <span>OPEN FOLDER</span>
                   </button>
                 </div>

@@ -63,8 +63,8 @@ jobs:
       - name: Documentation integrity
         run: node --test Automation/tests/documentation-integrity-tests.mjs
 
-  # Every static regression test in Automation/tests, JS and Python (they read the sources, no game
-  # needed). Cheap, so every change runs it.
+  # Every static regression test: JS in Automation/tests, Python in Python/tests (they read the
+  # sources, no game needed). Cheap, so every change runs it.
   source-tests:
     runs-on: windows-2022
     steps:
@@ -83,7 +83,7 @@ jobs:
             node --test $test.FullName
             if ($LASTEXITCODE -ne 0) { $failed += $test.Name }
           }
-          foreach ($test in Get-ChildItem Automation/tests -Filter '*-tests.py' | Sort-Object Name) {
+          foreach ($test in Get-ChildItem Python/tests -Filter '*-tests.py' | Sort-Object Name) {
             python $test.FullName
             if ($LASTEXITCODE -ne 0) { $failed += $test.Name }
           }

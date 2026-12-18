@@ -88,7 +88,7 @@ void QueuePreUiCallback(void* param_1) {
 		advancedfx::Warning(
 			"AfxHookDeadlock: queuing the pre-UI callback faulted, so the vtable slot (%zu) is\n"
 "wrong for this build. The scaled preview is disabled for this session. Re-run\n"
-"Automation/verify/derive-deadlock-preui-hook.py to re-derive it.\n",
+"Python/verify/derive-deadlock-preui-hook.py to re-derive it.\n",
 			kQueueCallbackSlot);
 	}
 }

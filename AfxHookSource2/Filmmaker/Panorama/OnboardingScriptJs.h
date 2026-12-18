@@ -18,8 +18,8 @@
 //   act()               what the step asked the user to do, done for them: Skip runs it before
 //                       moving on, so the next step starts where it expects.
 //   needs               what has to be open for the step: { editor, config, render, renderTab,
-//                       dock, insp, tlView, freecam, pov, camKeys, sel, graphSel, card, reveal,
-//                       menu }. dock: 'native' or 'timeline'. tlView: the TIMELINE dock's 'keys'
+//                       insp, tlView, freecam, pov, camKeys, sel, graphSel, card, reveal,
+//                       menu }. tlView: the native timeline's 'keys'
 //                       (KEYFRAMES) or 'graph'. graphSel: camera keys selected on the timeline.
 //                       pov: first person through the practice demo's player.
 //                       camKeys: at least that many camera keys (the first fight's two are placed
@@ -31,7 +31,6 @@
 //                       happened to leave open.
 //   markers             points in the map to fly to, one at a time (see OnboardingLessonJs.h).
 //   startPose           { pos, ang }: where the free camera starts, a short flight from them.
-//   fitGraph            a graph step: the graph frames the keys once its needs are in place.
 //   showKey             about one camera key: it is selected again on entry, so the demo and the
 //                       view jump to it.
 //   action              the main button's label. Without one the step waits for done().
@@ -82,16 +81,14 @@ R"OBJS(
       try { panel.checked = true; } catch (e) {}
       try { $.DispatchEvent('Activated', panel, 'mouse'); } catch (e) {}
     }
-    // CAM EDITOR, CONFIG and the swap button sit on CS2's demo bar, which is only on screen while
-    // the dock shows it (`dock: 'native'`), never under the Render workspace.
+    // The CAM EDITOR and CONFIG workspaces are the native UI's. No panel of ours is lit for them: the
+    // step waits for the workspace to open, and Skip opens it.
     function openEditorStep(title, body) {
-      return { ctx: 'hud', title: title, expr: 'focused', target: ['CamEditorBtn', 'ModeSwapBtn'], body: body,
-        needs: { dock: 'native' },
+      return { ctx: 'hud', title: title, expr: 'focused', body: body,
         done: function (a) { return a.editor; }, act: function () { raw('mirv_filmmaker editor on'); } };
     }
     function openConfigStep(title, body) {
-      return { ctx: 'hud', title: title, expr: 'focused', target: ['ConfigBtn', 'ModeSwapBtn'], body: body,
-        needs: { dock: 'native' },
+      return { ctx: 'hud', title: title, expr: 'focused', body: body,
         done: function (a) { return a.config; }, act: function () { raw('mirv_filmmaker config on'); } };
     }
 
@@ -131,12 +128,11 @@ R"OBJS(
         }
       },
       body: T("You're on the free camera now. Fly to Camera 1 with WASD, hold the mouse to look around, and press {0}. I'll roll the fight forward a bit, then you place Camera 2.", K('marker.place', 'K')) };
-    var DOCK_CAMERA = { fitGraph: true, ctx: 'hud', title: T('Your keys live down here.'), expr: 'focused', target: 'tour:dock.timeline',
-      needs: { camKeys: 2, editor: true, dock: 'native' },
-      body: T('Click TIMELINE. The CAMERA PATH layer holds every key you placed, at the moment you placed it. Scene keys get layers right under it.'),
-      done: function (a) { return a.dock === 'timeline'; }, act: function () { raw('mirv_filmmaker dock timeline'); } };
-    var PLAY_PATH = { fitGraph: true, ctx: 'hud', title: T('Roll it.'), expr: 'happy', target: 'tour:tl.play', keys: ['J', 'SPACE'],
-      needs: { camKeys: 2, editor: true, dock: 'timeline' },
+    var DOCK_CAMERA = { ctx: 'hud', title: T('Your keys live down here.'), expr: 'focused', action: T('Next'),
+      needs: { camKeys: 2, editor: true },
+      body: T('The timeline along the bottom is always there. The CAMERA PATH layer holds every key you placed, at the moment you placed it. Scene keys get layers right under it.') };
+    var PLAY_PATH = { ctx: 'hud', title: T('Roll it.'), expr: 'happy', target: 'tour:tl.play', keys: ['J', 'SPACE'],
+      needs: { camKeys: 2, editor: true },
       body: T('Press {0}, or play up here, and watch it to the end. The camera glides from key to key while the fight plays out. Click anywhere to get your mouse back.', K('path.play', 'J')),
       done: function (a) { if (a.pathPlaying) run.sawPlay = true; return !!run.sawPlay && !a.pathPlaying; },
       act: function () { raw('mirv_filmmaker camtl play'); } };
@@ -146,17 +142,17 @@ R"OBJS(
     var KEYS_READY = { ctx: 'hud', title: T('Two keys to work with.'), expr: 'curious', action: T('Next'),
       showKey: true, enter: function () { ensureKeys(); },
       body: T("If you don't have camera keys yet, I just dropped two in at the first fight. Now let's make that move better.") };
-    var SELECT_KEY = { fitGraph: true, ctx: 'hud', title: T('Click the first key.'), expr: 'focused', target: 'tour:tl.row.cam', clickArea: 'tour:tl.dock',
-      needs: { camKeys: 2, editor: true, dock: 'timeline', tlView: 'keys' },
+    var SELECT_KEY = { ctx: 'hud', title: T('Click the first key.'), expr: 'focused', target: 'tour:tl.row.cam', clickArea: 'tour:tl.dock',
+      needs: { camKeys: 2, editor: true, tlView: 'keys' },
       body: T('Each diamond on the CAMERA PATH row is a key. Click the first one. Shift adds more.'),
       done: function (a) { return (a.graphSel || 0) > 0; }, act: function () { raw('mirv_filmmaker grapheditor selall'); } };
     var PATH_TAB = { showKey: true, ctx: 'hud', title: T('PATH CAMERA.'), expr: 'focused', target: 'tour:editor.tab.path',
-      needs: { camKeys: 2, editor: true, dock: 'timeline' },
+      needs: { camKeys: 2, editor: true },
       body: T("The selected key's settings are under PATH CAMERA. Click it if it isn't open."),
       done: function (a) { return a.insp === 'path'; },
       act: function () { try { $.CamEditor.gotoInspector('path'); } catch (e) {} } };
     var KEY_FOV = { showKey: true, ctx: 'hud', title: T('Zoom on one key.'), expr: 'curious', target: 'tour:editor.fov',
-      needs: { camKeys: 2, sel: true, editor: true, dock: 'timeline', insp: 'path' },
+      needs: { camKeys: 2, sel: true, editor: true, insp: 'path' },
       body: T('Drag FOV to the left to zoom in on this key. The path zooms between keys, so the camera pushes in while it flies.'),
       // Measured from the key that is selected once the step has shown it, so the selection itself
       // does not count as a change.
@@ -166,17 +162,17 @@ R"OBJS(
         return Math.abs((a.selFov || 0) - (run.fov0 || 0)) > 0.5;
       },
       act: function () { var a = st.app || {}; if (a.sel >= 0) raw('mirv_filmmaker camtl setval ' + a.sel + ' 6 60'); } };
-    var KEY_EASE = { fitGraph: true, showKey: true, ctx: 'hud', title: T('Ease in, ease out.'), expr: 'happy', target: 'tour:tl.ease.inout', clickArea: 'tour:tl.dock',
-      needs: { camKeys: 2, editor: true, dock: 'timeline', graphSel: true },
+    var KEY_EASE = { showKey: true, ctx: 'hud', title: T('Ease in, ease out.'), expr: 'happy', target: 'tour:tl.ease.inout', clickArea: 'tour:tl.dock',
+      needs: { camKeys: 2, editor: true, graphSel: true },
       enter: function () { run.eased0 = (st.app || {}).easedSides || 0; },
       body: T('With keys selected, In/Out eases them: the camera starts gently and settles at the next key instead of lurching. {0} does the same, and right-clicking a key opens the Keyframe Assistant.', K('key.ease', 'F9')),
       done: function (a) { return (a.easedSides || 0) > (run.eased0 || 0); },
       act: function () { raw('mirv_filmmaker grapheditor ease inout'); } };
-    var KEY_SMOOTH = { fitGraph: true, showKey: true, ctx: 'hud', title: T('Curves need three keys.'), expr: 'focused', action: T('Next'), target: 'tour:tl.ease.smooth', clickArea: 'tour:tl.dock',
-      needs: { camKeys: 2, editor: true, dock: 'timeline' },
+    var KEY_SMOOTH = { showKey: true, ctx: 'hud', title: T('Curves need three keys.'), expr: 'focused', action: T('Next'), target: 'tour:tl.ease.smooth', clickArea: 'tour:tl.dock',
+      needs: { camKeys: 2, editor: true },
       body: T("Smooth bends the path through your keys. With two it's still a straight line. Add a third key with {0} after the tour and you get a curve.", K('marker.place', 'K')) };
     var KEY_REPOS = { showKey: true, ctx: 'hud', title: T('Move a key.'), expr: 'curious', action: T('Next'), target: 'tour:editor.repos', click: 'none',
-      needs: { camKeys: 2, sel: true, editor: true, dock: 'timeline', insp: 'path' },
+      needs: { camKeys: 2, sel: true, editor: true, insp: 'path' },
       body: T('Reposition picks the selected key up: you fly the free camera somewhere better and click to put it down. Save that one for after the tour.') };
 
     // ---- rendering the camera path
@@ -242,15 +238,14 @@ R"OBJS(
         body: T('Back at the start. Press {0} and watch the light slide from day to dusk between your two keys.', K('demo.pause', 'SPACE')) },
       { ctx: 'hud', title: T('See it on the timeline.'), expr: 'focused', target: 'tour:scene.opengraph', needs: { editor: true, insp: 'scene', reveal: KEYS_CARD },
         body: T('Open Timeline puts every property you keyed on its CONFIG card\'s layer, right under the camera path.'),
-        done: function (a) { return a.dock === 'timeline'; },
-        act: function () { raw('mirv_filmmaker dock timeline'); } },
-      { ctx: 'hud', title: T('Set one by hand.'), fitGraph: true, expr: 'curious', target: ['tour:tl.row.s:exposure', 'tour:tl.rows'], clickArea: 'tour:tl.dock',
-        needs: { editor: true, dock: 'timeline', tlView: 'keys' },
+        action: T('Next') },
+      { ctx: 'hud', title: T('Set one by hand.'), expr: 'curious', target: ['tour:tl.row.s:exposure', 'tour:tl.rows'], clickArea: 'tour:tl.dock',
+        needs: { editor: true, tlView: 'keys' },
         enter: function () { run.sk0 = (st.app || {}).skKeys || 0; },
         body: T('Each row is one property. Drag its number left or right to change it at the playhead, and that drops a key. Try Exposure.'),
         done: function (a) { return (a.skKeys || 0) > (run.sk0 || 0); } },
-      { ctx: 'hud', title: T('Two keys make a change.'), fitGraph: true, expr: 'happy', action: T('Got it'), target: 'tour:tl.rows', clickArea: 'tour:tl.dock', keys: ['Z'],
-        needs: { editor: true, dock: 'timeline', tlView: 'keys' },
+      { ctx: 'hud', title: T('Two keys make a change.'), expr: 'happy', action: T('Got it'), target: 'tour:tl.rows', clickArea: 'tour:tl.dock', keys: ['Z'],
+        needs: { editor: true, tlView: 'keys' },
         body: T('One key just holds a value; two keys make it change between them. Drag a diamond sideways to change when. Ctrl+Z undoes.') }
     ];
 
@@ -258,27 +253,24 @@ R"OBJS(
     var GRAPH_STEPS = [
       openEditorStep(T('Open CAM EDITOR.'), T('The graph draws the camera keys you place in the editor.')),
       KEYS_READY,
-      { ctx: 'hud', title: T('Open TIMELINE.'), expr: 'focused', target: 'tour:dock.timeline', needs: { camKeys: 2, editor: true, dock: 'native' },
-        body: T('Camera keys and scene keys share one dock. Click TIMELINE.'),
-        done: function (a) { return a.dock === 'timeline'; }, act: function () { raw('mirv_filmmaker dock timeline'); } },
-      { ctx: 'hud', title: T('Switch to GRAPH.'), fitGraph: true, showKey: true, expr: 'focused', target: 'tour:tl.view.graph',
-        needs: { camKeys: 2, editor: true, dock: 'timeline', tlView: 'keys' },
+      { ctx: 'hud', title: T('Switch to GRAPH.'), showKey: true, expr: 'focused', target: 'tour:tl.view.graph',
+        needs: { camKeys: 2, editor: true, tlView: 'keys' },
         body: T('KEYFRAMES shows when each key happens. GRAPH shows how the values move between them. Click GRAPH.'),
         done: function (a) { return a.tlView === 'graph'; },
         act: function () { raw('mirv_filmmaker settings ui editor.timeline.view graph'); } },
-      { ctx: 'hud', title: T('Pick what to draw.'), fitGraph: true, showKey: true, expr: 'curious', action: T('Next'), target: 'tour:tl.row.cam.rot', clickArea: 'tour:tl.dock',
-        needs: { camKeys: 2, editor: true, dock: 'timeline', tlView: 'graph' },
+      { ctx: 'hud', title: T('Pick what to draw.'), showKey: true, expr: 'curious', action: T('Next'), target: 'tour:tl.row.cam.rot', clickArea: 'tour:tl.dock',
+        needs: { camKeys: 2, editor: true, tlView: 'graph' },
         body: T('GRAPH draws the curves of the row you pick on the left. Click Rotation to see pitch, yaw and roll.') },
-      { ctx: 'hud', title: T('Click a key.'), fitGraph: true, showKey: true, expr: 'focused', target: 'tour:tl.graph', clickArea: 'tour:tl.dock',
-        needs: { camKeys: 2, editor: true, dock: 'timeline', tlView: 'graph' },
+      { ctx: 'hud', title: T('Click a key.'), showKey: true, expr: 'focused', target: 'tour:tl.graph', clickArea: 'tour:tl.dock',
+        needs: { camKeys: 2, editor: true, tlView: 'graph' },
         body: T('Click a key on a curve. Handles appear on each side: they set how the camera eases into and out of it.'),
         done: function (a) { return (a.graphSel || 0) > 0; } },
-      { ctx: 'hud', title: T('Drag it.'), fitGraph: true, showKey: true, expr: 'curious', target: 'tour:tl.graph', clickArea: 'tour:tl.dock', keys: ['Z'],
-        needs: { camKeys: 2, editor: true, dock: 'timeline', tlView: 'graph' },
+      { ctx: 'hud', title: T('Drag it.'), showKey: true, expr: 'curious', target: 'tour:tl.graph', clickArea: 'tour:tl.dock', keys: ['Z'],
+        needs: { camKeys: 2, editor: true, tlView: 'graph' },
         body: T('Up or down turns the camera more or less, sideways changes when. Hold Shift to change only the timing.'),
         done: function (a) { return a.graphUndo; } },
-      { ctx: 'hud', title: T('Read the slope.'), fitGraph: true, showKey: true, expr: 'happy', action: T('Got it'), target: 'tour:tl.graph', clickArea: 'tour:tl.dock', keys: ['Z', 'DELETE'],
-        needs: { camKeys: 2, editor: true, dock: 'timeline', tlView: 'graph' },
+      { ctx: 'hud', title: T('Read the slope.'), showKey: true, expr: 'happy', action: T('Got it'), target: 'tour:tl.graph', clickArea: 'tour:tl.dock', keys: ['Z', 'DELETE'],
+        needs: { camKeys: 2, editor: true, tlView: 'graph' },
         body: T('Steep means fast, flat means still. Right-click a key for the Keyframe Assistant: Easy Ease ({0}) eases both sides, Easy Ease In the side arriving, Easy Ease Out the side leaving. Ctrl+Z undoes anything.', K('key.ease', 'F9')) }
     ];
 )OBJS"

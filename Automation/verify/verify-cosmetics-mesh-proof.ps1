@@ -110,7 +110,7 @@ function Capture([string]$Name) {
 }
 
 function Diff-Mean([string]$a, [string]$b, [string]$crop) {
-    $json = & python (Join-Path $automationRoot 'tools\image_diff.py') $a $b --crop $crop
+    $json = & python (Join-Path $automationRoot '..\Python\tools\image_diff.py') $a $b --crop $crop
     $mean = [double]((Get-LastMatch $json '"mean":\s*([0-9.]+)'))
     Write-Step 'image_diff' @{ a = (Split-Path $a -Leaf); b = (Split-Path $b -Leaf); mean = $mean }
     return $mean

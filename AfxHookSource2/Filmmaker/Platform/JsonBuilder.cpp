@@ -84,6 +84,12 @@ void JsonBuilder::ValueBool(bool v) {
 	m_needComma = true;
 }
 
+void JsonBuilder::ValueJson(const JsonBuilder& value) {
+	Separator();
+	m_out += value.Str();
+	m_needComma = true;
+}
+
 void JsonBuilder::StringField(const char* name, const std::string& s) { Key(name); ValueString(s); }
 void JsonBuilder::IntField(const char* name, int64_t v) { Key(name); ValueInt(v); }
 void JsonBuilder::DoubleField(const char* name, double v) { Key(name); ValueDouble(v); }

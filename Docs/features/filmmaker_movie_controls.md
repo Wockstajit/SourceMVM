@@ -128,7 +128,6 @@ mirv_filmmaker mouse state
 | `mirv_filmmaker hud [on\|off\|toggle]` | Show/hide the help+status HUD |
 | `mirv_filmmaker speedbar [on\|off\|toggle]` | Inline demo-bar speed buttons (off = native dropdown) |
 | `mirv_filmmaker mouse free\|click\|game\|toggle\|state` | Control free or click-to-capture mouse modes |
-| `mirv_filmmaker hud_eval <panorama js>` | Run Panorama JS in the HUD context (debug) |
 
 ## Watching a camera path
 

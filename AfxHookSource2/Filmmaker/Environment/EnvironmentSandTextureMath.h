@@ -1,5 +1,5 @@
 #pragma once
-// THE SAND'S OWN MAPS (Assets/environment/sand, packed by FX/tools/build-sand-texture.py from a CC0
+// THE SAND'S OWN MAPS (Assets/environment/sand, packed by Python/fx/build-sand-texture.py from a CC0
 // material): laid out as CS2's snow material is, so the sand coating draws through the snow's path
 // (GameSnowAt in EnvironmentClimateShaders.h):
 //   colour  RGBA  colour (sRGB) and, in alpha, the cavities

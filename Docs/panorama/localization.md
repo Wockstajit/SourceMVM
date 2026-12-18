@@ -4,7 +4,7 @@ SOURCE:MVM has its own tab in CS2's settings menu (pause menu, Settings, SOURCE:
 is in the main menu's settings). It holds:
 
 - **Language.** Every language CS2 ships. `Automatic` follows the language CS2 is running in.
-- **Window layout.** Docked or modular windows ([modular layout](modular-layout.md)).
+- **Window layout.** Studio or Viewfinder, for the native editor ([native UI](../ui/native-ui.md)).
 - **Shortcuts.** The keys of the director's own shortcuts. Click a key, press the new one.
 
 Deadlock's panels are not localized and its keys are fixed.
@@ -51,6 +51,50 @@ A label in a fixed-width control (a button, a tab, a row name) must not wrap or 
 when its text gets longer. Give it `whiteSpace = 'nowrap'` and `textOverflow = 'shrink'` with a
 bounded width, so Panorama scales the text down to fit. Only running text (a hint, a description)
 wraps.
+
+### The native editor uses the same tables
+
+The native Dear ImGui editor ([native UI](../ui/native-ui.md)) reads the same tables, so one
+catalog and one set of `lang/*.json` files cover both. Its text API is in
+[UiText.h](../../AfxHookSource2/Filmmaker/Ui/UiText.h):
+
+```cpp
+Td(T("Reset"));
+Td(TF("Closest {0}", ratioName));
+Td(TN(keys.size(), "{0} key", "{0} keys"));
+static const Row kRows[] = { { TX("Sun rotate"), TX("Turns the sun around the sky") } };
+Td(T(row.label));
+```
+
+- `T`, `TF` (fills `{0}`, `{1}`) and `TN` (plural) work like their script twins, including the
+  `##` note.
+- `TX("English")` is an identity marker. It translates nothing where it is written. It marks a
+  literal that reaches `T()` later through a variable, a table row or a `kLabels[]` array, so the
+  catalog can find it. Wrap every user-visible literal that is stored before it is shown. Ids,
+  console commands, config keys, file names and format strings are not wrapped, and neither is
+  debug text.
+- `T(var)` is legal. The text it looks up has to be in the catalog by some other route: `TX` where
+  it was defined, or one of the wrapped helpers below.
+
+The catalog reads these shapes from `AfxHookSource2/Filmmaker/Ui/**` through `collectNative` in
+[strings.mjs](../../Automation/i18n/strings.mjs):
+
+| Shape | Key |
+| --- | --- |
+| `T("..")`, `TF("..", ..)`, `TX("..")` | the literal |
+| `TN(n, "one", "other")` and `Plural(n, "one", "other")` | `"one \|\| other"` |
+| `Notify("..")` | the literal |
+| `PN(idx, "label", ..)` and `PB(idx, "label")` (node port rows) | the second argument |
+
+Adjacent literals join, comments and char literals are skipped, and `\xNN` escapes decode as UTF-8
+bytes. A ternary inside `T(...)` needs a `TX` on each branch. A `Notify` raised in a ternary is
+split into two statements so each literal is seen.
+
+A few files outside `Ui/` hold English that the native UI shows. `NATIVE_EXTRA_FILES` lists them
+(the `Movie/CameraPath.cpp` notices, the Scene keys catalog in `Movie/SceneKeyframeCatalog.cpp`,
+the Nodes refusal reasons in `EffectNodes/EffectNodesMath.h`). They are scanned with the same
+rules. The Panorama collector is separate and unchanged. `collectAll` merges both into one
+catalog, and `catalog.mjs`, `--missing`, `--merge` and the test all use it.
 
 ## How a language reaches the panels
 
@@ -103,13 +147,18 @@ the mouse, W A S D, Delete / Backspace, Enter, Tab, or C and V.
 ```text
 node Automation/i18n/catalog.mjs               # catalog size and coverage per language
 node Automation/i18n/catalog.mjs --missing german
-node Automation/i18n/catalog.mjs --prune       # drop table entries the scripts no longer use
+node Automation/i18n/catalog.mjs --merge german file.json   # add translations (key -> text, or an array for plurals)
+node Automation/i18n/catalog.mjs --prune --dry # count the stale entries per language, drop nothing
+node Automation/i18n/catalog.mjs --prune       # drop table entries neither the scripts nor the native UI use
 node Automation/i18n/fit-audit.mjs german,french   # labels that are cut or wrap
 node --test Automation/tests/localization-tests.mjs
 ```
 
-The test fails when a `T()` call is not a literal, when a table misses a key or carries a stale
-one, when a placeholder is lost, or when a plural entry has the wrong number of forms.
+The catalog counts the Panorama scripts and the native UI together. The test fails when a `T()`
+call is not a literal, when a table misses a key or carries a stale one, when a placeholder is
+lost, or when a plural entry has the wrong number of forms. A second test checks that the native
+collector finds `TX`, `T` and `TF` literals. Run `--prune --dry` before `--prune`. A key the native
+UI still uses is in the catalog, so it is never dropped.
 
 The fit audit opens the [browser mockup](../../UiMockup/README.md) views in English and in the
 language and reports labels that overflow their box or take more lines. The mockup itself shows a

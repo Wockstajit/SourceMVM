@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $netcon = Join-Path $repo 'Automation\netcon\cs2-netcon.ps1'
-$plan = Join-Path $PSScriptRoot 'shotplan.py'
+$plan = Join-Path $repo 'Python\cinematics\shotplan.py'
 function Nc([string]$batch) {
   & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $netcon -CommandBatch $batch 2>&1 | Out-String -Width 4096
 }

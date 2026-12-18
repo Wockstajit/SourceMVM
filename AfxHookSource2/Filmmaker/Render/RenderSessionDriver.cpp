@@ -10,6 +10,7 @@
 #include "RenderOutput.h"
 #include "RenderValidation.h"
 #include "RenderManifest.h"
+#include "RenderSceneCapture.h"
 #include "RenderResolution.h"
 #include "RenderEncoderDetect.h"
 #include "RenderWriterFailureMath.h"
@@ -25,7 +26,7 @@
 #include "../Movie/CameraPath.h"
 #include "../Movie/CameraBridge.h"
 #include "../Movie/DemoTimescale.h"
-#include "../Panorama/CameraEditorHud.h"
+#include "../Movie/GameHudView.h" // the job's HUD mode, as an override of the user's Game UI view
 #include "../Debug/MvmDebugLog.h"
 #include "../Platform/TextEncoding.h"
 #include "../Demo/PlayingDemoPath.h"
@@ -111,6 +112,8 @@ int s_settleCount = 0;
 // Tick-exact start (see WarmingUp): frames spent approaching the start tick; bounds the
 // per-frame render.align trace only.
 int s_alignSettle = 0;
+uint64_t s_capturePov = 0;
+int s_povSettle = 0;
 // Start-tick hold: the approach pauses ON startTick and the recorder is armed while paused, so
 // the arm->first-frame latency cannot advance demo time. See WarmingUp.
 bool s_holdIssued = false;
@@ -360,6 +363,7 @@ void RestoreEverything() {
 	if (AfxStreams_IsRcording())
 		AfxStreams_RecordEnd();
 	RenderFrameMap_Close();
+	RenderSceneCapture_Close();
 
 	// Disarm a still-armed HDR EXR sequence (cancel/failure paths). Success already ended it
 	// in PostProcessing; this second call is an idempotent no-op there.
@@ -396,7 +400,7 @@ void RestoreEverything() {
 
 	RenderResolution_DisengageOverride();
 
-	CameraEditorHudRef().ClearHudViewOverride();
+	GameHudView_ClearOverride();
 
 	if (s_guard) {
 		s_guard->Restore();
@@ -506,6 +510,10 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	job.extension = Render_GetExtension();
 	job.out = RenderOutputSettingsRef();
 	job.passes = RenderPassesRef();
+	job.captureSceneData = RenderSceneCapture_Enabled();
+	if (g_pEngineToClient) {
+		if (const char* map = g_pEngineToClient->GetLevelNameShort()) job.mapName = map;
+	}
 	job.passes.passes = NormalizePasses(job.passes.passes);
 	if (job.passes.passes.empty()) {
 		outError = "no render pass selected";
@@ -581,6 +589,8 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	s_returnPaused = CosmeticsRef().UserPauseState(DemoPaused());
 	s_demoPathUtf8 = WideToUtf8(ResolvePlayingDemoPath());
 	s_job = job;
+	s_capturePov = job.captureSceneData && job.camera == RenderCameraSource::Pov ? RenderSceneCapture_Pov() : 0;
+	s_povSettle = 0;
 	s_plan = BuildPassPlan(job.passes.passes);
 	s_frameIndex = 0;
 	s_thisFrameTick = 0.0;
@@ -864,7 +874,7 @@ void RenderSessionDriver_RunFrame() {
 		// debug-view cvars, so the viewer gets their X-ray back after every job outcome.
 		s_guard->TrackCvar("spec_show_xray", ReadBoolCvar("spec_show_xray", "1").c_str());
 		DemoCmd("spec_show_xray 0");
-		// HUD None hides the Panorama HUD (HudView::HideAll below), but CS2's crosshair is not a
+		// HUD None hides the Panorama HUD (GameHudView::HideAll below), but CS2's crosshair is not a
 		// Panorama panel: it stays drawn into the frame unless its cvar is off (same reason as
 		// HudBlackout). Game/Full renders keep it, as part of the game HUD they ask for.
 		if (s_job.passes.hud == RenderHudMode::None) {
@@ -897,9 +907,9 @@ void RenderSessionDriver_RunFrame() {
 		RenderPlayersOnlyGreen_SetViewmodelPlayerSide(s_job.camera != RenderCameraSource::Pov);
 
 		switch (s_job.passes.hud) {
-		case RenderHudMode::None: CameraEditorHudRef().SetHudViewOverride(CameraEditorHud::HudView::HideAll); break;
-		case RenderHudMode::Game: CameraEditorHudRef().SetHudViewOverride(CameraEditorHud::HudView::InGame); break;
-		case RenderHudMode::Full: CameraEditorHudRef().SetHudViewOverride(CameraEditorHud::HudView::ShowAll); break;
+		case RenderHudMode::None: GameHudView_SetOverride(GameHudView::HideAll); break;
+		case RenderHudMode::Game: GameHudView_SetOverride(GameHudView::InGame); break;
+		case RenderHudMode::Full: GameHudView_SetOverride(GameHudView::ShowAll); break;
 		}
 
 		if (s_job.camera == RenderCameraSource::CameraPath) {
@@ -989,6 +999,8 @@ void RenderSessionDriver_RunFrame() {
 					Probe("skin refresh %s after %d extra frame(s)", skinsPending ? "STILL PENDING" : "done",
 						s_settleCount - s_job.settleFrames);
 				s_stateFrames = 0;
+				// The observer target can change across a seek or respawn.
+				if (s_capturePov) Cosmetics_SpectateSteamId("mirv_filmmaker", s_capturePov);
 				Transition(S::WarmingUp);
 				DemoCmd("demo_resume");
 			}
@@ -1099,6 +1111,18 @@ void RenderSessionDriver_RunFrame() {
 			DemoCmd("demo_pause");
 			break;
 		}
+		if (s_capturePov) {
+			if (!s_povSettle && !Cosmetics_SpectateSteamId("mirv_filmmaker", s_capturePov)) {
+				FailJob("the requested POV is dead or unavailable at tick " + std::to_string(tick));
+				return;
+			}
+			if (++s_povSettle < 4) break;
+			if (CosmeticsRef().CurrentSpectatedSteamId() != s_capturePov) {
+				if (s_povSettle < 90) break;
+				FailJob("the requested POV did not settle at tick " + std::to_string(tick));
+				return;
+			}
+		}
 		{
 			char cmd[64];
 			snprintf(cmd, sizeof(cmd), "host_framerate %d", s_job.captureFps);
@@ -1121,7 +1145,11 @@ void RenderSessionDriver_RunFrame() {
 			FailJob("the recorder failed to start (output folder writable?)");
 			return;
 		}
-		RenderFrameMap_Open(s_job.takeDir);
+		const bool cameraSidecar = RenderFrameMap_Open(s_job.takeDir);
+		if (s_job.captureSceneData && (!cameraSidecar || !RenderSceneCapture_Open(s_job.takeDir))) {
+			FailJob("could not open the Blender scene sidecar");
+			return;
+		}
 		s_cameraFrames.clear();
 		s_cameraFrames.reserve((size_t)(s_job.framesTotal > 0 ? s_job.framesTotal : 0));
 		// Release playback HERE, not after frame 0 is counted.
@@ -1171,7 +1199,16 @@ void RenderSessionDriver_RunFrame() {
 		const double countedFrameTick = s_prevFrameTick;
 		s_prevFrameTick = s_thisFrameTick;
 		if (s_frameIndex < s_job.framesTotal && recorderFrames > s_frameIndex) {
+			if (s_capturePov && RenderSceneCapture_Viewer(s_frameIndex) != s_capturePov) {
+				FailJob("recorded POV changed or disappeared at tick " + std::to_string(tick));
+				return;
+			}
 			AppendFrameMetadata(s_frameIndex, countedFrameTick);
+			// The sidecar row carries the same tick as the frame map row for this frame.
+			if (s_job.captureSceneData && !RenderSceneCapture_Append(s_frameIndex, RenderCaptureRowTick(countedFrameTick))) {
+				FailJob("could not write the Blender scene sidecar");
+				return;
+			}
 			s_frameIndex++;
 			// Progress is LOGICAL output frames (the same in every stream); the physical render count
 			// rides along because a four-pass take is honestly four renders per frame.
@@ -1203,6 +1240,10 @@ void RenderSessionDriver_RunFrame() {
 		if (countDone || tickDone) {
 			AfxStreams_RecordEnd();
 			RenderFrameMap_Close();
+			if (!RenderSceneCapture_Close()) {
+				FailJob("could not close the Blender scene sidecar");
+				return;
+			}
 			// Stop the world ON the out point rather than letting playback run on under the
 			// flush; RestoreEverything puts the demo back where the user was afterwards.
 			if (!DemoPaused())

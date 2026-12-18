@@ -675,6 +675,20 @@ std::string JsonNumber(double value) {
     return s;
 }
 
+std::string FindSkyboxWorld(const std::vector<MapEntity> &entities) {
+    for (const MapEntity &entity : entities) {
+        if (entity.String("classname") != "skybox_reference") continue;
+        std::string target = entity.String("targetmapname");
+        std::replace(target.begin(), target.end(), '\\', '/');
+        const bool valid = target.size() > 10 && target.compare(0, 5, "maps/") == 0 &&
+            target.compare(target.size() - 5, 5, ".vmap") == 0 &&
+            target.find("..") == std::string::npos &&
+            target.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/.") == std::string::npos;
+        return valid ? target.substr(0, target.size() - 5) : std::string();
+    }
+    return {};
+}
+
 std::string BuildLightsJson(const std::string &map, const std::vector<MapEntity> &entities) {
     std::ostringstream lights, environment;
     bool firstLight = true, firstEnvironment = true;

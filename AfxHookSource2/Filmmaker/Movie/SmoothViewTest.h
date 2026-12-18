@@ -8,7 +8,7 @@
 // forgotten setting or a mismatched leg (tightness 12 live vs 50 demo cost an entire session once).
 //
 // "mirv_filmmaker smoothtest start [seconds]" / "smoothtest stop". Pair with
-// Automation/verify/smoothview-compare.py to turn two captures (or a live one and a demo one) into
+// Python/verify/smoothview-compare.py to turn two captures (or a live one and a demo one) into
 // the standard metrics: gun-travel-per-degree, residual RMS/peak, camera tracking ratio, low-motion
 // hold decay.
 

@@ -4,3 +4,8 @@ SourceMovieMakerLauncher/release-*/
 SourceMovieMakerLauncher/packaged/
 SourceMovieMakerLauncher/renderer-dist/
 SourceMovieMakerLauncher/node_modules/
+/build/
+Automation/output/
+Automation/runs/
+.codex/external/
+exceptions.txt

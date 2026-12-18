@@ -3,7 +3,7 @@
 #include "CameraBridge.h"
 #include "CameraPath.h"
 #include "FollowTargetProviders.h"
-#include "../Panorama/GraphEditorExperimentHud.h"
+#include "GraphExpHost.h"
 #include "../../ClientEntitySystem.h"
 #include "../../MirvTime.h"
 #include "../../../Shared/AfxConsole.h"
@@ -382,7 +382,7 @@ bool FollowCamera::TrackSelectedGrenade() {
 	ResetMotion();
 	CameraPathRef().StopPreview();
 	CameraPathRef().StopScrub();
-	GraphEditorExperimentHudRef().SetDrive(false);
+	GraphExpHostRef().SetDrive(false);
 	CameraBridge_SetPathDrawEnabled(false);
 	CameraBridge_SetFreeCamEnabled(true);
 

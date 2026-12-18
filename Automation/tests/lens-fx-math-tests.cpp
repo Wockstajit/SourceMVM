@@ -950,33 +950,6 @@ static void TestFlarePalettes() {
 	CHECK(k.tint[0] == FlareTintColor(3).r && k.tint[1] == FlareTintColor(3).g && k.tint[2] == FlareTintColor(3).b);
 	CHECK(k.streakTint[0] == StreakTintColor(4).r && k.streakTint[2] == StreakTintColor(4).b);
 	CHECK(MakeFlareConstants(L, false).c[2] == 0.0f);
-
-	// The panel shows the same colours: every swatch in ConfigHudLensTabJs.h is the palette entry of that index.
-	const std::string js = ReadRepoFile("AfxHookSource2/Filmmaker/Panorama/ConfigHudLensTabJs.h");
-	CHECK(!js.empty());
-	auto hexOf = [](const Rgb& c) {
-		char buf[16];
-		std::snprintf(buf, sizeof buf, "#%02x%02x%02xff", (int)std::lround(c.r * 255), (int)std::lround(c.g * 255), (int)std::lround(c.b * 255));
-		return std::string(buf);
-	};
-	for (int i = 0; i < kFlareTintCount; ++i)
-		CHECK(js.find(std::string("['") + std::to_string(i) + "', '" + hexOf(FlareTintColor(i)) + "', T('" + FlareTintName(i) + "')]") != std::string::npos);
-	for (int i = 0; i < kStreakTintCount; ++i)
-		CHECK(js.find(std::string("['") + std::to_string(i) + "', '" + hexOf(StreakTintColor(i)) + "', T('" + StreakTintName(i) + "')]") != std::string::npos);
-	// No removed flare setting is left in the panel, and every remaining one is.
-	for (const char* removed : { "flare.range", "flare.boost", "flare.spread", "flare.ghostGain", "flare.ghostSize", "flare.ghostShape",
-		"flare.ghostHue", "flare.ghostSat", "flare.variety", "flare.seed", "flare.chroma", "flare.squeeze", "flare.bladeRound",
-		"flare.haloWidth", "flare.haloCompress", "flare.haloRainbow", "flare.streakAng", "flare.starLen", "flare.starRot",
-		"flare.starSpectrum", "flare.glowSize", "flare.dirtScale", "flare.edgeFade", "flare.warp", "flare.tintR", "flare.tintG",
-		"flare.tintB", "flare.streakR", "flare.streakG", "flare.streakB" })
-		CHECK(js.find(removed) == std::string::npos);
-	for (int i = 0; i < ParamCount; ++i)
-		if (InGroup(i, Group::Flare) && i != FlareOn) CHECK(js.find(std::string("'") + Specs()[i].key + "'") != std::string::npos);
-	// Two flare pages, and no page shows more than eight controls (one Look row + seven sliders; three sliders,
-	// two swatch rows and a toggle).
-	// The page names are wrapped for translation (Docs/panorama/localization.md).
-	CHECK(js.find("flareSec.__page(T('Look'))") != std::string::npos && js.find("flareSec.__page(T('Detail'))") != std::string::npos);
-	CHECK(js.find("flareSec.__page(", js.find("flareSec.__page(T('Detail'))") + 10) == std::string::npos);
 }
 
 // The shader is compiled at runtime, so a typo would only show up in game. These catch the ones

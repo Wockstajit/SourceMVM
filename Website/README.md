@@ -14,7 +14,7 @@ this folder as it is.
 | `assets/` | generated logo media, share card, icon (see below) |
 | `live-preview.bat` | live preview: serves the page and updates it on every save |
 | `tools/live-server.mjs` | the server behind `live-preview.bat` (Node, no dependencies) |
-| `tools/build-logo-assets.py` | regenerates `assets/` from the startup intro master |
+| `Python/tools/build-logo-assets.py` | regenerates `assets/` from the startup intro master |
 
 ## Downloads and GitHub Pages
 
@@ -83,7 +83,7 @@ server adds its reload script to the page as it serves it, so `index.html` itsel
 ## Logo
 
 The logo is keyed from [the CS2 startup intro](../Assets/startup-video/source-mvm-intro.mp4)
-(black on an orange plate). `tools/build-logo-assets.py` turns the red channel into a
+(black on an orange plate). `Python/tools/build-logo-assets.py` turns the red channel into a
 black-on-white matte, crops it around the wordmark, and trims it to frame 94, the last frame
 without glitch fragments. The page lays the matte over its own orange with
 `mix-blend-mode: multiply`. For a black logo that is exactly alpha compositing, and it works in
@@ -97,7 +97,7 @@ Any of them isolates the blend, and the logo then shows inside a white box.
 Regenerate after the intro changes (needs `ffmpeg` on PATH):
 
 ```bash
-python Website/tools/build-logo-assets.py
+python Python/tools/build-logo-assets.py
 ```
 
 ## Social links

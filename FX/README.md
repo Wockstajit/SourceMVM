@@ -63,7 +63,7 @@ weapon-smoke children, while retaining additive flame/glow, transparency and par
 It does not add custom shadow receiving to sprite materials. Runtime spritecard capture
 projects textured smoke coverage into the Environment shadow atlas, retaining native
 world poses, animation and fade while excluding emissive flash/glow. On and Modern
-muzzle-only AK checks are recorded in the lighting contract. Check the asset lighting pass with `python Automation/tests/weapon-smoke-lighting-tests.py`.
+muzzle-only AK checks are recorded in the lighting contract. Check the asset lighting pass with `python Python/tests/weapon-smoke-lighting-tests.py`.
 
 This folder owns the **custom particle FX packs** that the filmmaker's Config > Effects
 section can swap in for CS2's stock particles. It is a build and release concern, kept separate
@@ -82,7 +82,7 @@ Death animations are baked clips, not particles. The game plays them through the
 Ragdolls card ([Docs/features/filmmaker_death_animations.md](../Docs/features/filmmaker_death_animations.md));
 the install step copies the one baked file to `bin/resources/ragdoll` when it is present. The baked
 `death-animations/ragdoll_animations.mvmanim` and the donor animations it is built from
-(`sources/*-deaths`) are local only (above); with them in place, `tools/extract-death-anims.py`
+(`sources/*-deaths`) are local only (above); with them in place, `Python/fx/extract-death-anims.py`
 rebuilds the library. The Blender viewer reads the same file. Format 9 tags every clip with its source (MW2019 / Classic CoD / Extra), body area, hit side, stance and weapon; corrections made in the
 viewer live in `death-animations/clip-tags.json` and deletions in `death-animations/removed-clips.txt`,
 and the builder applies both. The viewer's *Put every clip in the Asset Browser* button bakes every
@@ -91,10 +91,10 @@ clip into its .blend as action assets, in folders Death Anims / source / stance 
 
 | Pack | Source input | Tool | Output |
 |---|---|---|---|
-| Death animations | `sources/brutal-deaths/` (GMod), `sources/cod-deaths/` (Call of Duty SEAnim + player skeleton) and `sources/mw2019-deaths/` (Cast exports + player skeleton), all local only | `tools/extract-death-anims.py` | `death-animations/ragdoll_animations.mvmanim` |
+| Death animations | `sources/brutal-deaths/` (GMod), `sources/cod-deaths/` (Call of Duty SEAnim + player skeleton) and `sources/mw2019-deaths/` (Cast exports + player skeleton), all local only | `Python/fx/extract-death-anims.py` | `death-animations/ragdoll_animations.mvmanim` |
 
 ```powershell
-py -3 FX/tools/extract-death-anims.py --report
+py -3 Python/fx/extract-death-anims.py --report
 ```
 
 Clips listed in `death-animations/removed-clips.txt` (written by the viewer's Delete button) are
@@ -113,21 +113,27 @@ FX/
                                       materials, models); local only; staged by build-source2.bat
   death-animations/                   viewer tags, deletions and the baked library (local only)
   render-materials/                   render-pass material sources (+ prebuilt green-screen sky)
-  tools/                              the conversion pipeline
+  tools/                              the PowerShell conversion drivers (the Python steps are in Python/fx/)
     convert-fx-source1.ps1            driver: stages all packs, imports, compiles, validates
-    extract-insurgency-fx.py          (re)extracts the Insurgency 2 source tree from the game
-    extract-modern-particles-gmod.py  (re)extracts the Modern source tree from a GMod install
-    extract-povarehok-money.py        one-time: money-on-headshot closure from the CS:GO mod
-    export-source1-vtf.py             VTF -> vtex + sprite-sheet reconstruction
-    postprocess_common.py             shared CS2 VPCF fixes (see Docs/porting/povarehok-csgo-mod-reference.md §10)
-    postprocess_insurgency.py         CLI entry point (drives postprocess_common/_modern too)
-    postprocess_modern.py             Modern (MW2019)-only fixes
-    validate-fx-assets.py             runtime resource-closure check
   sources/                            local only (third-party donor material, see the top)
     insurgency2/                      Insurgency 2 Source 1 inputs (On / Less)
     modern-warfare-gmod/              Modern (MW2019) Source 1 inputs + casing templates
     povarehok-money/                  money-on-headshot inputs
     brutal-deaths/, cod-deaths/, mw2019-deaths/   death-animation donors
+```
+
+The pipeline's Python steps live in `Python/fx/` (see [Python/README.md](../Python/README.md)):
+
+```
+Python/fx/
+  extract-insurgency-fx.py          (re)extracts the Insurgency 2 source tree from the game
+  extract-modern-particles-gmod.py  (re)extracts the Modern source tree from a GMod install
+  extract-povarehok-money.py        one-time: money-on-headshot closure from the CS:GO mod
+  export-source1-vtf.py             VTF -> vtex + sprite-sheet reconstruction
+  postprocess_common.py             shared CS2 VPCF fixes (see Docs/porting/povarehok-csgo-mod-reference.md §10)
+  postprocess_insurgency.py         CLI entry point (drives postprocess_common/_modern too)
+  postprocess_modern.py             Modern (MW2019)-only fixes
+  validate-fx-assets.py             runtime resource-closure check
 ```
 
 ## Build

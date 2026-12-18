@@ -5,8 +5,8 @@
 #include "CameraBridge.h"
 #include "CameraPath.h"
 #include "../Filmmaker.h"
-#include "../Panorama/CameraTimelineHud.h"
-#include "../Panorama/GraphEditorExperimentHud.h"
+#include "../MouseCapture.h" // MouseCapture_IsFree: the mouse is the UI's
+#include "GraphExpHost.h"
 #include "../../ClientEntitySystem.h"
 #include "../../MirvTime.h"
 #include "../Demo/DemoInfoHelper.h"
@@ -291,7 +291,7 @@ void FollowCamera::Preview() {
 	}
 	CameraPathRef().StopPreview();
 	CameraPathRef().StopScrub();
-	GraphEditorExperimentHudRef().SetDrive(false);
+	GraphExpHostRef().SetDrive(false);
 	CameraBridge_SetFreeCamEnabled(true);
 	CameraBridge_SetPathDrawEnabled(false);
 	m_state.enabled = true;
@@ -312,8 +312,8 @@ void FollowCamera::StopPreview(const char* reason) {
 	m_grenadeResumeIssued = false;
 	if (reason && *reason)
 		m_lastMessage = std::string("Tracking stopped: ") + reason + ".";
-	if (CameraEditor_Active() && CameraTimelineHudRef().Cursor())
-		GraphEditorExperimentHudRef().SetDrive(true);
+	if (CameraEditor_Active() && MouseCapture_IsFree())
+		GraphExpHostRef().SetDrive(true);
 	ResetMotion();
 }
 

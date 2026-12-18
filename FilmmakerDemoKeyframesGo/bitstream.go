@@ -94,20 +94,26 @@ func (r *bitReader) skipBits(n int) bool {
 	return true
 }
 
-// readBytesAt copies n bytes starting at an arbitrary bit offset (used for schema checks).
+// readBytesAt copies n bytes starting at an arbitrary bit offset.
 func readBytesAt(buf []byte, bitPos, n int) ([]byte, bool) {
-	if n < 0 || bitPos < 0 || len(buf)*8-bitPos < n*8 {
+	if n < 0 || bitPos < 0 {
 		return nil, false
 	}
+	start := bitPos / 8
+	shift := uint(bitPos % 8)
+	available := len(buf) - start
+	// An unaligned read needs one extra source byte for the final high bits.
+	if n > available || (shift != 0 && n == available) {
+		return nil, false
+	}
+	src := buf[start:]
 	out := make([]byte, n)
-	for i := 0; i < n; i++ {
-		var v byte
-		for b := 0; b < 8; b++ {
-			p := bitPos + i*8 + b
-			bit := (buf[p>>3] >> uint(p&7)) & 1
-			v |= bit << uint(b)
-		}
-		out[i] = v
+	if shift == 0 {
+		copy(out, src)
+		return out, true
+	}
+	for i := range out {
+		out[i] = src[i]>>shift | src[i+1]<<(8-shift)
 	}
 	return out, true
 }

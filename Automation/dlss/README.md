@@ -34,7 +34,7 @@ the launcher's own pre-launch step (re-sync changed binaries from Steam, refresh
 
 ReShade on its own draws its effects on the backbuffer inside Present. The recorder copies its frame
 from the scene target earlier than that, so nothing set up in the overlay reached a render. The
-SOURCE:MVM add-on ([`mvm_reshade_state.addon64`](../../ReShadeStateAddon/mvm_reshade_state.cpp)) now
+SOURCE:MVM add-on ([`mvm_reshade_state.addon64`](../../ReShadeStateAddon/mvm_reshade_state.cpp))
 exports `MvmReShadeRenderEffects`, and the hook calls it at the before-UI boundary, after the Environment
 and the lens and before the recorder and the scaled preview (`CReShadeScenePass`). CS2's scene target
 is multisampled and ReShade refuses a multisampled target, so the frame is resolved into a
@@ -42,7 +42,7 @@ single-sample copy, graded there, and drawn back over the scene. ReShade skips i
 for that frame. As a result:
 
 - Renders and the live view get the same look, and the game HUD, Panorama panels and the preview's
-  chrome are no longer graded.
+  chrome are not graded.
 - Effects run once per present, on the render a Beauty plate reads. A job's extra Beauty passes
   (World only, for example) come out without them. Depth, Normal and Key passes never get them.
 - EXR output is captured before tonemapping, so it has no ReShade look.

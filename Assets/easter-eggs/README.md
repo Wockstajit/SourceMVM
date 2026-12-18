@@ -1,6 +1,6 @@
 # Easter-egg media
 
-osu! songs are local-only. Only our generated `osu/SOURCE MVM - Warmup/` map is committed. `Automation/tools/make-osu-warmup-map.py` rebuilds it, and its audio is synthesized, so nothing is licensed. Other beatmap sets placed under `osu/` are local-only because they belong to other people, and `stage-easter-egg-media.ps1` copies whatever is there into the bundle. `osu-skin/` (a public skin) is committed.
+osu! songs are local-only. Only our generated `osu/SOURCE MVM - Warmup/` map is committed. `Python/tools/make-osu-warmup-map.py` rebuilds it, and its audio is synthesized, so nothing is licensed. Other beatmap sets placed under `osu/` are local-only because they belong to other people, and `stage-easter-egg-media.ps1` copies whatever is there into the bundle. `osu-skin/` (a public skin) is committed.
 
 `sony-vegas-sucks.mp4` is the master for the Sony Vegas intervention at render start (the easter-egg overlay in `AfxHookSource2/Filmmaker/Panorama/EasterEggVegasJs.h`). Only the master is version-controlled. The game plays an encoded copy.
 

@@ -133,7 +133,3 @@ mirv_filmmaker nodes connect <fromId> <toId> [toPort 0|1] | disconnect <edgeId>
   masks, a deep Mask Combine tree, a graph with too many live masks)
   and the connect rules (`CheckConnect`, `DefaultLinkPort`); every look preset compiles with its
   masks kept, Mask Edge connects like Feather, and only the time effects keep a history
-- `effect-nodes-ui-tests.mjs`: the graph editor's gestures, keys, overlay layer and the in-place
-  restyling that keeps buttons from blinking
-- `$.ConfigHud.nodesPointer(x, y, lmb, rmb)` feeds the graph a pointer over netcon, so its gestures
-  can be driven without the mouse; call it with no arguments to hand the pointer back

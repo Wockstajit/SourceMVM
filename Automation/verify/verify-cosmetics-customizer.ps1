@@ -45,7 +45,7 @@ $automationRoot = Split-Path -Parent $PSScriptRoot
 $root = Split-Path -Parent $automationRoot
 $meshPaintsPath = Join-Path $automationRoot 'config\weapon_mesh_test_paints.json'
 if (-not (Test-Path -LiteralPath $meshPaintsPath)) {
-    throw "Missing $meshPaintsPath — run: python Automation/tools/extract_weapon_mesh_test_paints.py"
+    throw "Missing $meshPaintsPath — run: python Python/cosmetics/extract_weapon_mesh_test_paints.py"
 }
 $meshPaintsDoc = Get-Content -LiteralPath $meshPaintsPath -Raw -Encoding UTF8 | ConvertFrom-Json
 function Get-WeaponMeshPaints([int]$defIndex) {
@@ -89,7 +89,7 @@ function Get-LastMatch([string]$text, [string]$pattern) {
     return $null
 }
 function Diff-Mean([string]$a, [string]$b, [string]$crop) {
-    $json = & python (Join-Path $automationRoot 'tools\image_diff.py') $a $b --crop $crop
+    $json = & python (Join-Path $automationRoot '..\Python\tools\image_diff.py') $a $b --crop $crop
     return [double]((Get-LastMatch $json '"mean":\s*([0-9.]+)'))
 }
 function Record([string]$line) { $results.Add($line); Add-Content -LiteralPath $logFile -Value "RESULT $line"; Write-Host $line }

@@ -58,6 +58,18 @@ if (-not (Get-Process cs2 -ErrorAction SilentlyContinue)) { Fail 'cs2.exe is not
 try { $null = Send 'echo cs2-demo' 0.3 } catch { Fail "netcon $Port not answering: $($_.Exception.Message)" }
 
 if ($Demo) {
+    # Automatically upgrade/repair legacy local .dem files before sending playdemo so
+    # pre-AG2 or 14172-decal demos never reach CS2 unconverted.
+    if ([IO.Path]::IsPathRooted($Demo) -and (Test-Path -LiteralPath $Demo -PathType Leaf)) {
+        $playbackLib = Join-Path (Split-Path -Parent $PSScriptRoot) 'lib\DemoPlayback.ps1'
+        $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+        $runtimeBin = Join-Path $repoRoot 'build\source2-release\bin'
+        if ((Test-Path -LiteralPath $playbackLib -PathType Leaf) -and (Test-Path -LiteralPath $runtimeBin -PathType Container)) {
+            . $playbackLib
+            $cacheDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'SourceMVM\demo-playback'
+            $Demo = Resolve-PlaybackDemo $Demo $runtimeBin $cacheDir
+        }
+    }
     $leaf = [IO.Path]::GetFileNameWithoutExtension($Demo)
     $arg  = ($Demo -replace '\\', '/') -replace '\.dem$', ''
     $cmd  = 'playdemo "' + $arg + '"'

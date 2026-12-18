@@ -40,6 +40,23 @@ function Quote-ConsoleArg([string]$value) {
 }
 
 # --- preflight ---------------------------------------------------------------
+if (-not [string]::IsNullOrWhiteSpace($Demo)) {
+    $automationRoot = Split-Path -Parent $PSScriptRoot
+    $repositoryRoot = Split-Path -Parent $automationRoot
+    . (Join-Path $automationRoot 'lib\AutomationCommon.ps1')
+    Set-StrictMode -Off  # Keep dashboard runspace behavior unchanged.
+    . (Join-Path $automationRoot 'lib\DemoPlayback.ps1')
+    $install = Get-Cs2InstallDir
+    if ($install) {
+        $source = Resolve-DemoFile $Demo $install $repositoryRoot
+        $runtime = Join-Path $repositoryRoot 'build\source2-release\bin'
+        $playback = Resolve-PlaybackDemo $source $runtime (New-AutomationRunFolder -Name 'cs2-live')
+        $Demo = Get-PlaydemoArgument $playback $install
+    } elseif (Test-Path -LiteralPath $Demo -PathType Leaf) {
+        $runtime = Join-Path $repositoryRoot 'build\source2-release\bin'
+        $Demo = Resolve-PlaybackDemo (Resolve-Path -LiteralPath $Demo).Path $runtime (New-AutomationRunFolder -Name 'cs2-live')
+    }
+}
 $cs2 = Get-Process -Name 'cs2' -ErrorAction SilentlyContinue
 if (-not $cs2) { Write-Host '[WARN] cs2.exe not running yet - start it with launch-cs2-netcon.ps1; the dashboard will keep retrying.' -ForegroundColor Yellow }
 

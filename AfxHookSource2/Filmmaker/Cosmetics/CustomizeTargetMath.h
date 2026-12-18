@@ -29,7 +29,7 @@ struct DemoPlayer {
 	int slot = -1;       // nPlayerSlot
 };
 
-// "controller,pawn,alive,team,slot;..." as CameraTimelineJs.h publishSpectate() writes it. A row
+// "controller,pawn,alive,team,slot;..." as Movie/NativeDemoBar.cpp's script writes it. A row
 // that does not parse is skipped, and so is anyone not on T or CT: Customize edits players.
 inline std::vector<DemoPlayer> ParseDemoPlayers(const std::string& text) {
 	std::vector<DemoPlayer> out;

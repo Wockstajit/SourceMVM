@@ -17,6 +17,8 @@ param(
     [string]$FxAssetsGameDir = '',
     [string]$DebugHelper = '',
     [string]$NativeHostOverride = '',
+    [string]$RuntimeBinOverride = '',
+    [switch]$RejectRunningGame,
     [string]$OutDir,
     # live.bat: launch from whichever checkout of this repository has the newest hook build
     # (Invoke-NewestHookCheckout). Automation leaves it off and launches its own checkout.
@@ -32,7 +34,6 @@ if ($launchIdentity -match '(?i)\\codexsandbox') {
 }
 $automationRoot = Split-Path -Parent $PSScriptRoot
 $root = Split-Path -Parent $automationRoot
-$agentDebugLog = Join-Path $root 'debug-af2ef9.log'
 . (Join-Path $automationRoot 'lib\AutomationCommon.ps1')
 . (Join-Path $automationRoot 'lib\Cs2StartupStatus.ps1')
 if ($NewestHook) {
@@ -61,8 +62,10 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 }
 # The host runs from the game's bin directory; its PID file must be absolute.
 $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
+$agentDebugLog = if ($RuntimeBinOverride) { Join-Path $OutDir 'native-debug.log' } else { Join-Path $root 'debug-af2ef9.log' }
 
 function Resolve-Source2BinDir {
+    if ($RuntimeBinOverride) { return (Get-Item -LiteralPath $RuntimeBinOverride).FullName }
     $candidates = @(
         (Join-Path $root 'build\source2-release\bin'),
         (Join-Path $root 'build\staging-release\bin'),
@@ -82,7 +85,9 @@ $localHost = @(
     (Join-Path $root 'SourceMovieMakerLauncher/host/build/SourceMovieMakerHost.exe'),
     (Join-Path $root 'SourceMovieMakerLauncher/release/win-unpacked/resources/host/SourceMovieMakerHost.exe')
 ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-if (-not $localHost -or -not (Test-Path -LiteralPath (Join-Path $localBin 'x64/AfxHookSource2.dll')) -or -not (Test-Path -LiteralPath (Join-Path $localBin 'x64/injector.exe'))) {
+if (-not $RuntimeBinOverride -and (-not ($localHost -or $NativeHostOverride) -or
+    -not (Test-Path -LiteralPath (Join-Path $localBin 'x64/AfxHookSource2.dll')) -or
+    -not (Test-Path -LiteralPath (Join-Path $localBin 'x64/injector.exe')))) {
     # Standard startup never requests or installs the optional DLSS package.
     & (Join-Path $automationRoot 'setup/ensure-packages.ps1') -Dlss:$false
 }
@@ -111,9 +116,9 @@ $dll     = Join-Path $bin 'x64\AfxHookSource2.dll'
 $injector = Join-Path $bin 'x64\injector.exe'
 # Both hook-only build trees are valid producers; stage whichever DLL is newest so a build
 # in either tree is never silently skipped in favor of a stale one in the other.
-$builtDll = Get-NewestCs2HookBuildDll -RepositoryRoot $root
+$builtDll = if (-not $RuntimeBinOverride) { Get-NewestCs2HookBuildDll -RepositoryRoot $root }
 $cs2exe  = Join-Path $Cs2Dir 'game\bin\win64\cs2.exe'
-if ([string]::IsNullOrWhiteSpace($FxAssetsGameDir)) {
+if (-not $RuntimeBinOverride -and [string]::IsNullOrWhiteSpace($FxAssetsGameDir)) {
     # Prefer the pack staged into the build (build-source2.bat copies FX\compiled there).
     $fxStageNames = @('build\source2-release\fx\source_mvm_fx', 'build\staging-release\fx\source_mvm_fx', 'build\portable-runtime\fx\source_mvm_fx')
     $fxCandidates = @($fxStageNames | ForEach-Object { Join-Path $root $_ })
@@ -154,15 +159,17 @@ if ([string]::IsNullOrWhiteSpace($FxAssetsGameDir)) {
         }
     }
 }
-$fxAssetsAvailable = Test-Path -LiteralPath $FxAssetsGameDir
-if (-not (Test-Path -LiteralPath (Join-Path $FxAssetsGameDir 'particles'))) {
+$fxAssetsAvailable = $FxAssetsGameDir -and (Test-Path -LiteralPath $FxAssetsGameDir)
+if (-not $fxAssetsAvailable -or -not (Test-Path -LiteralPath (Join-Path $FxAssetsGameDir 'particles'))) {
     Write-Host "No VFX pack found in this checkout or the main one: CS2 starts without the SOURCE:MVM particles." -ForegroundColor Yellow
 }
 
 # Death Animations reads resources\ragdoll\ragdoll_animations.mvmanim next to the hook. Only an
 # install configured with the private library present puts it there, so a worktree's stage never had
 # it and ragdolls had no clips. Keep the stage current from whichever checkout has the library.
-$ragdollSource = Find-PrivateAsset -RepositoryRoot $root -RelativePath 'FX\death-animations\ragdoll_animations.mvmanim'
+$ragdollSource = if (-not $RuntimeBinOverride) {
+    Find-PrivateAsset -RepositoryRoot $root -RelativePath 'FX\death-animations\ragdoll_animations.mvmanim'
+}
 if ($ragdollSource) {
     $ragdollStaged = Join-Path $bin 'resources\ragdoll\ragdoll_animations.mvmanim'
     $ragdollFrom = Get-Item -LiteralPath $ragdollSource
@@ -172,7 +179,7 @@ if ($ragdollSource) {
         Copy-Item -LiteralPath $ragdollSource -Destination $ragdollStaged -Force
         Write-Host "Staged the ragdoll animation library from $ragdollSource"
     }
-} else {
+} elseif (-not (Test-Path -LiteralPath (Join-Path $bin 'resources\ragdoll\ragdoll_animations.mvmanim'))) {
     Write-Host 'No ragdoll animation library in this checkout or the main one: Death Animations has no clips.' -ForegroundColor Yellow
 }
 
@@ -233,6 +240,7 @@ foreach ($f in $requiredLaunchTools) {
 # End the old session through the engine so Steam can release its SDK connection.
 $runningCs2 = @(Get-Process -Name cs2 -ErrorAction SilentlyContinue)
 if ($runningCs2.Count -gt 0) {
+    if ($RejectRunningGame) { throw 'Close the running CS2 session before exporting a Blender take.' }
     Write-Host 'Closing the running CS2 (console quit)...'
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $automationRoot 'netcon/cs2-netcon.ps1') -Port $Port -CommandBatch 'mvm_debug stop;;quit' -ReadSeconds 0.3
     $quitSent = ($LASTEXITCODE -eq 0)
@@ -254,7 +262,7 @@ if ($runningCs2.Count -gt 0) {
 
 # Hook-only development builds cannot overwrite the staged DLL while CS2 has it loaded.
 # Once Live has closed CS2, promote a newer completed build before injection.
-Copy-NewerCs2HookBuildDll -SourceDll $builtDll -StagedDll $dll
+if ($builtDll) { Copy-NewerCs2HookBuildDll -SourceDll $builtDll -StagedDll $dll }
 
 $steam = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam' -Name InstallPath -ErrorAction SilentlyContinue).InstallPath
 if (-not $steam) { $steam = 'C:\Program Files (x86)\Steam' }

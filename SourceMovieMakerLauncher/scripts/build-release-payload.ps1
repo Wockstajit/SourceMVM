@@ -85,8 +85,11 @@ $requiredRuntimeFiles = @(
     @{ Path = 'x64\injector.exe';                                      Needed = 'injecting the hook' }
     @{ Path = 'x64\AfxHook.dat';                                       Needed = 'injection' }
     @{ Path = 'x64\FilmmakerDemoInfo\FilmmakerDemoInfo.exe';           Needed = 'demo names, sides, scoreboards and MVPs' }
+    @{ Path = 'x64\MapDataTool.exe';                                  Needed = 'baked map lighting for Blender exports' }
+    @{ Path = 'x64\FilmmakerDemoInfo\BlenderSmokeDemo.exe';           Needed = 'editable demo smoke in Blender' }
     @{ Path = 'x64\FilmmakerDemoRepair\FilmmakerDemoRepair.exe';       Needed = 'repairing legacy demos' }
     @{ Path = 'x64\FilmmakerDemoKeyframes\FilmmakerDemoKeyframes.exe'; Needed = 'one-frame backward seeks and scrubbing' }
+    @{ Path = 'x64\FilmmakerDemoCsgoPort\FilmmakerDemoCsgoPort.exe';   Needed = 'CS:GO demo porting' }
 )
 
 $missing = $requiredRuntimeFiles |
@@ -172,7 +175,12 @@ function New-PayloadZip {
 # release build needs), no Source 1 / GoldSrc binaries.
 $runtimeStage = Join-Path $stagingDir 'runtime'
 New-Item -ItemType Directory -Path (Join-Path $runtimeStage 'x64') -Force | Out-Null
-Copy-Item -Path (Join-Path $binRoot 'x64\*') -Destination (Join-Path $runtimeStage 'x64') -Recurse -Force
+# Exclude internal dev/MCP agent scripts (bin\x64\agent\) so they never ship to end users.
+Get-ChildItem -LiteralPath (Join-Path $binRoot 'x64') |
+    Where-Object { $_.Name -ine 'agent' } |
+    ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $runtimeStage 'x64') -Recurse -Force
+    }
 # osu\ (bundled songs + skin) and easter-eggs\ (UwU sounds) are read from beside the hook.
 foreach ($extra in @('resources', 'osu', 'easter-eggs')) {
     $source = Join-Path $binRoot $extra

@@ -19,7 +19,7 @@ namespace {
 // Recovered on scenesystem.dll ClientVersion 2000950/2000951 (PatchVersion 1.42.0.1).
 // Durable re-derive: find "CopySSTDepthToCSM_PS", walk to enclosing function whose
 // prologue matches this shape. See Docs/effects/shadow-separation.md and
-// Automation/tools/re_sst_csm_boundary.py.
+// Python/research/re_sst_csm_boundary.py.
 constexpr const char* kCopySstBuilderPattern =
 	"4c 89 4c 24 20 55 53 56 57 41 54 41 56 41 57 "
 	"48 8d 6c 24 ?? 48 81 ec ?? ?? ?? ?? 48 8b 02 48 8b f1";
@@ -98,7 +98,7 @@ void ShadowStageProbe_Install(void* sceneSystemDll) {
 	if (found.IsEmpty()) {
 		g_unavailableReason =
 			"CopySSTDepthToCSM builder pattern not found (CS2 updated?). "
-			"Re-derive via Automation/tools/re_sst_csm_boundary.py.";
+			"Re-derive via Python/research/re_sst_csm_boundary.py.";
 		MvmDebugLog_LinefAlways("world.shadowstage", "install FAILED: %s",
 			g_unavailableReason.c_str());
 		return;
