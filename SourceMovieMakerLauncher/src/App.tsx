@@ -809,10 +809,11 @@ export default function App() {
               type="button"
               disabled={!game.available}
               aria-current={game.available ? 'page' : undefined}
-              title={game.available ? 'Counter-Strike 2' : `${game.label} is not available yet`}
+              title={game.available ? 'Counter-Strike 2' : `${game.label}: preview, its port is not ready yet`}
             >
               <span>{game.label}</span>
-              <small>{game.detail}</small>
+              {/* Ports still in progress say so on the tab itself (UI audit LA3). */}
+              <small>{game.available ? game.detail : 'PREVIEW'}</small>
             </button>
           ))}
         </nav>
@@ -829,14 +830,10 @@ export default function App() {
               {!gameFound && <button type="button" onClick={chooseGame}>LOCATE GAME</button>}
             </span>
           </div>
-          {/* The in-game workspace wordmark ("Gen X soft club", WorkspaceShellJs.h): a dim,
-              soft-focus title with motion-blur echoes and an out-of-focus ghost behind it, on the
-              same streak-in / rest / whip-out loop. Decoration, so one accessible name for all. */}
+          {/* One sharp wordmark that streaks in once and stays (UI audit LA2): the blurred echoes
+              and ghost copies read as a rendering glitch. Same once-only entrance as the in-game
+              workspace wordmark (WorkspaceShellJs.h). */}
           <h1 className="session-wordmark" aria-label="SOURCE:MVM">
-            <span className="wm-ghost" aria-hidden="true">SOURCE:MVM</span>
-            <span className="wm-trail wm-t3" aria-hidden="true">SOURCE:MVM</span>
-            <span className="wm-trail wm-t2" aria-hidden="true">SOURCE:MVM</span>
-            <span className="wm-trail wm-t1" aria-hidden="true">SOURCE:MVM</span>
             <span className="wm-title" aria-hidden="true">SOURCE:MVM</span>
           </h1>
           {!toolsMissing && <p className="session-sub">COUNTER-STRIKE 2 // OFFLINE DEMO</p>}
@@ -1307,7 +1304,7 @@ export default function App() {
               </div>
             )}
             <p className="dlss-note" role="status">
-              {dlssNote || 'INSTALL asks for your "dlss 5" folder, and for ReShade with add-on support if that folder has none. Nothing is downloaded.'}
+              {dlssNote || 'INSTALL DLSS 5 copies the DLSS 5 files into SOURCE:MVM\'s own copy of CS2. Steam\'s CS2 folder is not changed. It asks for your "dlss 5" folder, and for ReShade with add-on support if that folder has none. Nothing is downloaded.'}
             </p>
           </div>}
 

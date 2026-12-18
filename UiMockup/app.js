@@ -227,13 +227,18 @@
       var mode = state.marker.mode;
       if (key === 'F8') cmd = 'mirv_filmmaker blackout toggle';
       else if (key === 'Escape') {
+        // Close ONE layer at a time, mirroring MovieMode.cpp's Escape cascade.
         if (state.envEditing) cmd = 'mirv_filmmaker environment edit cancel';
         else if (state.marker.menuOpen) cmd = 'mirv_filmmaker marker close';
         else if (mode === 'previewArmed' || mode === 'previewPlaying') cmd = 'mirv_filmmaker marker previewstop';
         else if (mode === 'reposition') cmd = 'mirv_filmmaker marker repositioncancel';
+        else if (state.follow && state.follow.picker && state.follow.picker.open) cmd = 'mirv_filmmaker follow picker cancel';
+        else if (window.$ && $.CamEditor && $.CamEditor.dismissTop && $.CamEditor.dismissTop()) { e.preventDefault(); return; }
+        else if (window.$ && $.ConfigHud && $.ConfigHud.dismissTop && $.ConfigHud.dismissTop()) { e.preventDefault(); return; }
         else if (state.nav.renderOpen) cmd = 'mirv_filmmaker render close';
         else if (state.nav.editorOpen) cmd = 'mirv_filmmaker editor close';
         else if (state.nav.configOpen) cmd = 'mirv_filmmaker config close';
+        else if (state.dock.tlVisible) cmd = 'mirv_filmmaker camtl close';
       } else if (key === ' ') {
         if (mode === 'previewArmed') cmd = 'mirv_filmmaker marker play';
         else if (mode === 'previewPlaying') cmd = 'mirv_filmmaker camtl pause';
@@ -718,6 +723,7 @@
       movie.hidEditor = !modular;
       if (movie.hidEditor) { movie.prevEditor = movie.visible; movie.visible = false; }
       dock.hosted = true; dock.tlVisible = false;
+      state.marker.menuOpen = false;
       state.cursor = true;
       dockClaim('editor');
       dock.graphEnabled = (dock.tab === 'timeline');
@@ -836,6 +842,7 @@
         feed.graphExp = dock.graphEnabled;
         feed.configOpen = nav.configOpen;
         feed.renderOpen = nav.renderOpen;
+        feed.previewRect = previewRectNow();
         feed.modular = isModular();
         feed.blackout = nav.blackout;
         // CS2's cl_drawhud_force_deathnotices / _radar (CameraTimelineHud.cpp): kept through F8.
@@ -862,6 +869,7 @@
         feed.autoPath = !!(state.ui && state.ui['editor.timeline.autopath'] === '1');
         feed.workspace = live.config ? 'config' : live.editor ? 'editor' : 'none'; // the dock's CAM EDITOR / CONFIG
         feed.pathPlaying = false;
+        feed.tracks = state.tracks || null;
         feed.scrubCache = !!state.scrubCache;
         feed.tickRate = window.MvmState.TICK_RATE;
         feed.interp = state.interp === false ? 'Linear' : 'Smooth';
@@ -1098,7 +1106,7 @@
         // Confirmed by the inspector actually showing the key sections.
         return [].some.call(document.querySelectorAll('#hostlayer .pnl'), function (e) {
           var p = e.__panel;
-          return p && p._visible && p._text && String(p._text).toUpperCase().indexOf('SELECTED CAMERA') >= 0;
+          return p && p._visible && p._text && String(p._text).toUpperCase().indexOf('SELECTED CAMERA KEY') >= 0;
         });
       },
       holds: function (s) { return s.nav.editorOpen && !s.nav.renderOpen && s.uiEditorInspector === 'path'; } },
@@ -1313,7 +1321,7 @@
   // namespaces, so each lands on the owner that reads it.
   var SCENARIOS = [
     { owner: 'Marker HUD', items: [
-      ['Notice: Need at least 2 markers', { marker: { mode: 'editing', menuOpen: false, notice: 'Need at least 2 camera markers to play path.' } }],
+      ['Notice: Need at least 2 camera keys', { marker: { mode: 'editing', menuOpen: false, notice: 'Need at least 2 camera keys to play the path.' } }],
       ['Notice: path cleared', { marker: { mode: 'editing', menuOpen: false, notice: 'Camera path cleared.' } }],
       ['Banner: repositioning', { marker: { mode: 'reposition', notice: '' }, selected: 2 }],
       ['Card: editing (default)', { marker: { mode: 'editing', menuOpen: true, notice: '' } }],

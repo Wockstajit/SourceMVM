@@ -63,6 +63,32 @@ jobs:
       - name: Documentation integrity
         run: node --test Automation/tests/documentation-integrity-tests.mjs
 
+  # Every static regression test in Automation/tests, JS and Python (they read the sources, no game
+  # needed). Cheap, so every change runs it.
+  source-tests:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          check-latest: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Static source tests
+        run: |
+          $failed = @()
+          foreach ($test in Get-ChildItem Automation/tests -Filter '*-tests.mjs' | Sort-Object Name) {
+            node --test $test.FullName
+            if ($LASTEXITCODE -ne 0) { $failed += $test.Name }
+          }
+          foreach ($test in Get-ChildItem Automation/tests -Filter '*-tests.py' | Sort-Object Name) {
+            python $test.FullName
+            if ($LASTEXITCODE -ne 0) { $failed += $test.Name }
+          }
+          if ($failed.Count) { Write-Host "Failed: $($failed -join ', ')"; exit 1 }
+
   launcher-build:
     needs: changes
     if: needs.changes.outputs.launcher == 'true'
@@ -355,6 +381,7 @@ jobs:
     needs:
       - changes
       - docs-integrity
+      - source-tests
       - launcher-build
       - native-build-windows
       - native-full-validation

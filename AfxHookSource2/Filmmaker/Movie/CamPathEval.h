@@ -16,10 +16,19 @@
 
 #include "CamMarkers.h"
 
+#include <memory>
+
+class CamPath;
+
 namespace Filmmaker {
 
 class CamPathEval {
 public:
+	// Evaluate on a spline of its own instead of the shared g_CamPath. The camera being edited keeps
+	// g_CamPath (the in-world drawer and mirv_campath read it); the other camera tracks
+	// (CameraTracks.h) each fly their own, so a cut can switch between them at any tick.
+	void UsePrivatePath();
+
 	// A fully-evaluated camera pose at a point on the path. Angles are already
 	// converted from the path quaternion to pitch/yaw/roll (degrees).
 	struct Pose {
@@ -67,6 +76,8 @@ public:
 	bool CurvePointAtShape(const CamMarkers& markers, double s, double outPos[3]) const;
 
 private:
+	CamPath& Path() const;
+	std::shared_ptr<CamPath> m_own; // UsePrivatePath; empty = g_CamPath
 	bool EvalCurves(const CamMarkers& markers, int seg, double p, Pose& out) const;
 	bool m_curves = false;
 	std::vector<double> m_keyT;   // cumulative TIMING of each marker (speed-mode durations)

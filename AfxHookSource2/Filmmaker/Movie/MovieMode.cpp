@@ -11,6 +11,7 @@
 #include "CameraPath.h"
 #include "TimelineDock.h"          // TimelineDock_Height: a right-click on CONFIG's column above the dock
 #include "FollowCamera.h"
+#include "BonePicker.h"            // BonePicker_IsOpen: the picker's view takes the wheel as its distance
 #include "../Filmmaker.h"            // CameraTimeline_Visible()
 #include "../MvmTest.h"              // mvm_test offline FX menu
 #include "HudBlackout.h"          // F8: clear every overlay while directing
@@ -152,7 +153,7 @@ static void PushWorkspaceWheel(int notches, int x, int y) {
 	if (UiLayout_Modular()) {
 		const UiPanel at = UiLayout_PanelAt(x, y);
 		if (at == UiPanel::Editor && CameraEditor_Active()) { CameraEditor_PushWheel(notches); return; }
-		if (at == UiPanel::Config && ConfigHud_Enabled()) { ConfigHud_PushWheel(notches); return; }
+		if ((at == UiPanel::Config || at == UiPanel::NodeGraph) && ConfigHud_Enabled()) { ConfigHud_PushWheel(notches); return; }
 	}
 	if (ConfigHud_Enabled()) ConfigHud_PushWheel(notches);
 	else if (CameraEditor_Active()) CameraEditor_PushWheel(notches);
@@ -249,6 +250,13 @@ bool MovieMode::OnMouseWheel(int delta, bool shiftDown, bool ctrlDown, int x, in
 	// wherever it likes: it is the game's, whatever is under the parked pointer.
 	const bool cycle = (x < 0 && y < 0) || UiClick::WheelCyclesCamera(where);
 	const bool modifier = ctrlDown || shiftDown;
+	// The Bone Picker's orbit is the preview while it is open: a plain notch over it moves the orbit
+	// in or out (the editor's wheel pipe, $.CamEditor.wheel -> folPickerWheel), never CS2's camera,
+	// and the dock does not swallow it.
+	if (BonePicker_IsOpen() && where.preview.valid && !modifier && CameraEditor_Active()) {
+		CameraEditor_PushWheel(delta > 0 ? +1 : -1);
+		return true;
+	}
 	// With the dock up, a notch over the preview steps the camera only once you have clicked into
 	// the preview (GAME mode): before that it is ignored, so scrolling near the dock never flips
 	// the view by accident (user request 2026-10-17).
@@ -324,6 +332,10 @@ UiClick::Input MovieMode::ClickInput(int x, int y) {
 	// are), CS2's demo bar, and the TIMELINE dock along the bottom.
 	// The header's Editor Settings card covers the whole screen (a click beside it closes it), so
 	// while it is up every point is on it.
+	// The node graph window floats over the preview in the docked layout too: a point on it is the
+	// graph's, so a click there neither flies the camera nor reaches what lies under it.
+	if (!UiLayout_Modular() && x >= 0 && y >= 0)
+		in.onPanel = UiLayout_PanelAt(x, y) == UiPanel::NodeGraph;
 	if (UiLayout_Modular() && x >= 0 && y >= 0) {
 		in.onPanel = WorkspaceHeader_PopupOpen()
 			|| UiLayout_PanelAt(x, y) != UiPanel::None
@@ -741,8 +753,11 @@ bool MovieMode::OnKey(int vkey, bool down) {
 	// WM_CHAR to the modal JS (CameraEditor_CustomizePushChar), because CS2 does not give an in-game
 	// HUD Panorama TextEntry real keyboard focus -- so we drive the search boxes ourselves rather
 	// than hoping the keystroke reaches Panorama. Consumed with NO game action here.
-	if (CameraEditor_CustomizeModalOpen())
+	if (CameraEditor_CustomizeModalOpen()) {
+		if (vkey == kVK_ESC && down)
+			EnqueueCmd("mirv_filmmaker editor eval $.CamEditor&&$.CamEditor.dismissTop()");
 		return true;
+	}
 
 	// A running render owns the keyboard: any key reaching CS2 can draw into the capture (Shift+F2
 	// opened the native demo bar over a render, user report 2026-10-13; Tab, binds, ...). The job's
@@ -877,21 +892,29 @@ bool MovieMode::OnKey(int vkey, bool down) {
 			if (down) EnqueueCmd("mirv_filmmaker marker close");
 			return true;
 		}
-		// Esc leaves the movie-making UI (Config, Camera Editor, Render) for the plain game view and
-		// is consumed, so CS2's pause menu does not open on the same press; the next Esc reaches CS2
-		// and opens it as usual (user request 2026-10-13). Both edges are held so the release of a
-		// consumed press never reaches the game either. A running render keeps its workspace: the
-		// job's own Cancel is the way out, so a stray Esc cannot tear the UI down mid-capture.
+		// Esc closes ONE layer at a time, from topmost popup/modal inward, and is consumed so CS2's
+		// pause menu does not open on the same press; once no filmmaker UI is open, the next Esc
+		// reaches CS2 as usual. Both edges are held so the release never leaks to the game either.
+		// A running render keeps its workspace: its own Cancel button is the way out.
 		static bool uiEscapeHeld = false;
 		if (!down && uiEscapeHeld) {
 			uiEscapeHeld = false;
 			return true;
 		}
-		if (down && (Render_IsModalOpen() || CameraEditor_Enabled() || ConfigHud_Enabled())) {
+		const bool anyUi = CameraTimeline_MenuOpen()
+			|| CameraEditor_PopupOpen() || CameraEditor_CustomizeModalOpen()
+			|| ConfigHud_PopupOpen()
+			|| Render_IsModalOpen() || CameraEditor_Enabled() || ConfigHud_Enabled()
+			|| CameraTimeline_Visible();
+		if (down && anyUi) {
 			if (!uiEscapeHeld && !Render_IsJobActive()) {
-				if (Render_IsModalOpen()) EnqueueCmd("mirv_filmmaker render close");
-				if (CameraEditor_Enabled()) EnqueueCmd("mirv_filmmaker editor close");
-				if (ConfigHud_Enabled()) EnqueueCmd("mirv_filmmaker config close");
+				if (CameraTimeline_MenuOpen()) EnqueueCmd("mirv_filmmaker camtl eval $.CamTimeline&&$.CamTimeline.closeShakeMenu()");
+				else if (CameraEditor_PopupOpen() || CameraEditor_CustomizeModalOpen()) EnqueueCmd("mirv_filmmaker editor eval $.CamEditor&&$.CamEditor.dismissTop()");
+				else if (ConfigHud_PopupOpen()) EnqueueCmd("mirv_filmmaker config eval $.ConfigHud&&$.ConfigHud.dismissTop()");
+				else if (Render_IsModalOpen()) EnqueueCmd("mirv_filmmaker render close");
+				else if (CameraEditor_Enabled()) EnqueueCmd("mirv_filmmaker editor close");
+				else if (ConfigHud_Enabled()) EnqueueCmd("mirv_filmmaker config close");
+				else if (CameraTimeline_Visible()) EnqueueCmd("mirv_filmmaker camtl close");
 			}
 			uiEscapeHeld = true;
 			return true;

@@ -135,6 +135,55 @@ void ScriptCarriesEveryFrame() {
 	CHECK(s.find("NO_AUTO_ORIENT") != std::string::npos);
 }
 
+// camera.json: a world point through projection * view lands on the same pixel the Source camera
+// draws it at, and the near and far planes map to clip depth -1 and 1.
+void MatricesProjectLikeTheRender() {
+	const int w = 1920, h = 1080;
+	Frame f;
+	f.origin[0] = -420; f.origin[1] = 1310; f.origin[2] = 96;
+	f.angles[0] = 14; f.angles[1] = -128; f.angles[2] = 6; f.fov = 68;
+	const Mat4 V = ViewMatrix(f), P = ProjectionMatrix(f, w, h, 8.0, 4096.0);
+	auto apply = [](const Mat4& m, const double in[4], double out[4]) {
+		for (int r = 0; r < 4; ++r) { out[r] = 0; for (int c = 0; c < 4; ++c) out[r] += m.m[r][c] * in[c]; }
+	};
+	const double eye[4] = { f.origin[0], f.origin[1], f.origin[2], 1 };
+	double ve[4]; apply(V, eye, ve);
+	CHECK(Near(ve[0], 0) && Near(ve[1], 0) && Near(ve[2], 0));
+	const Mat3 R = SourceRotation(f.angles[0], f.angles[1], f.angles[2]);
+	const double ahead[4] = { f.origin[0] + R.m[0][0] * 50, f.origin[1] + R.m[1][0] * 50, f.origin[2] + R.m[2][0] * 50, 1 };
+	double va[4]; apply(V, ahead, va);
+	CHECK(Near(va[0], 0, 1e-9) && Near(va[1], 0, 1e-9) && Near(va[2], -50, 1e-9));
+
+	const double points[][3] = { { -500, 1200, 120 }, { -480, 1250, 40 }, { -900, 700, 300 } };
+	int projected = 0;
+	for (const auto& p : points) {
+		double want[2];
+		if (!ProjectSource(f, w, h, p, want)) continue;
+		++projected;
+		const double in[4] = { p[0], p[1], p[2], 1 };
+		double v[4], c[4]; apply(V, in, v); apply(P, v, c);
+		const double px = (c[0] / c[3] * 0.5 + 0.5) * w;
+		const double py = (1.0 - (c[1] / c[3] * 0.5 + 0.5)) * h;
+		CHECK(Near(px, want[0], 1e-6) && Near(py, want[1], 1e-6));
+	}
+	CHECK(projected >= 2);
+	for (const double depth : { 8.0, 4096.0 }) {
+		const double v[4] = { 0, 0, -depth, 1 };
+		double c[4]; apply(P, v, c);
+		CHECK(Near(c[2] / c[3], depth == 8.0 ? -1.0 : 1.0, 1e-9));
+	}
+
+	Take t; t.width = w; t.height = h; t.fps = 60; t.name = "take";
+	f.tick = 4120; f.time = 64.375; t.frames.push_back(f); t.frames.push_back(f);
+	const std::string s = CameraJson(t, 8.0, 4096.0);
+	CHECK(s.find("\"frameCount\":2") != std::string::npos);
+	CHECK(s.find("\"tick\":4120") != std::string::npos);
+	CHECK(s.find("\"near\":8.0000,\"far\":4096.0000") != std::string::npos);
+	size_t frames = 0;
+	for (size_t at = s.find("{\"frame\":"); at != std::string::npos; at = s.find("{\"frame\":", at + 1)) ++frames;
+	CHECK(frames == 2);
+}
+
 } // namespace
 
 int main() {
@@ -143,6 +192,7 @@ int main() {
 	PointsLandWhereCs2DrewThem();
 	TurnsKeySmoothly();
 	ScriptCarriesEveryFrame();
+	MatricesProjectLikeTheRender();
 	if (g_failed) { std::cerr << g_failed << " check(s) failed\n"; return 1; }
 	std::cout << "CameraExportMathTests: all passed\n";
 	return 0;

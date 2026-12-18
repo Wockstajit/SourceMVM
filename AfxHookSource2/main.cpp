@@ -27,6 +27,7 @@
 #include "Filmmaker/EasterEggs/EasterEggs.h"
 #include "Filmmaker/Movie/NervousSystem.h"
 #include "Filmmaker/Movie/FollowCamera.h"
+#include "Filmmaker/Movie/BonePicker.h"    // the Bone Picker's orbit view
 #include "Filmmaker/Movie/SceneRig.h"      // scene object rigs: render-time resample, Look through
 #include "Filmmaker/Movie/FollowCameraMath.h"
 #include "Filmmaker/Movie/MovieMode.h" // MovieMode_NativeCameraRoll: X / Z roll on CS2's free cam
@@ -623,6 +624,18 @@ bool CS2_Client_CSetupView_Trampoline_IsPlayingDemo(void *ThisCViewSetup) {
 			originOrAnglesOverriden = true;
 			owner.sceneCamera = true;
 			owner.sceneCameraAttached = sceneAttached;
+		}
+	}
+
+	// The Bone Picker's overview (Movie/BonePicker.h): while it is open, its orbit around the
+	// player is the view, over everything above.
+	{
+		double bx = Tx, by = Ty, bz = Tz, bp = Rx, byaw = Ry, br = Rz, bf = Fov;
+		if (Filmmaker::BonePicker_ViewSetup(bx, by, bz, bp, byaw, br, bf)) {
+			Tx = (float)bx; Ty = (float)by; Tz = (float)bz;
+			Rx = (float)bp; Ry = (float)byaw; Rz = (float)br; Fov = (float)bf;
+			originOrAnglesOverriden = true;
+			owner.freeCam = true;
 		}
 	}
 
