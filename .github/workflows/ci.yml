@@ -76,6 +76,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # The Blender take math tests run outside Blender and need only NumPy.
+      - name: Install Python test dependencies
+        run: python -m pip install --disable-pip-version-check numpy
       - name: Static source tests
         run: |
           $failed = @()
