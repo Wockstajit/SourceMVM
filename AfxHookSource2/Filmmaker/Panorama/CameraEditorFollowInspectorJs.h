@@ -51,7 +51,6 @@ R"EDJS(
       [['lockon', T('Lock-on')], ['attach', T('Attached')]], null,
       function (v) { cmd('mirv_filmmaker follow mode ' + v); },
       T('Lock-on is a placed camera that turns to follow; Attach rides along with the target.'));
-    var folModeNote = edNote(folPersist, '');
     var folCamActions = edEvenActions(folPersist, T('This camera'), [
       [T('Place'), function () { cmd('mirv_filmmaker follow place'); }, 'primary'],
       [T('Reposition'), function () { cmd('mirv_filmmaker follow reposition'); }],
@@ -217,8 +216,25 @@ R"EDJS(
       function (value) { if (value) cmd('mirv_filmmaker follow bone ' + value); },
       T('Bone or attachment the camera mounts to. Read off the selected entity, so the list '
       + 'changes with the target. Head follows the skull bone; Eyes follows the view. '
-      + 'Weapon switches keep your saved mount and retry it when the gun returns.'));
-    var attachDrop = folAttachRow.drop, attachRow = folAttachRow.row;
+      + 'Weapon switches keep your saved mount and retry it when the gun returns.'),
+      T('Pick'), function () { cmd('mirv_filmmaker follow picker open'); });
+    var attachDrop = folAttachRow.drop, attachRow = folAttachRow.row, folPickBtn = folAttachRow.side;
+    // Attached only: the mount's heading without its pitch and roll (FollowLevelMount), so a
+    // camera on the head or a hand turns with the player but never nods or tilts with them.
+    var folLevelAim = edSwitchTile(folTargetPage, T('Lock vertical aim'),
+      T('The camera turns with the player but never tilts up, down or sideways with the mount.'),
+      function () {
+        var f = st && st.follow;
+        cmd('mirv_filmmaker follow levelaim ' + ((f && f.levelAim) ? 0 : 1));
+      });
+    // Attached to a player only: a camera closer than the body part's radius slides along its own
+    // view axis to the edge of it (FollowApplyClearance), so it never ends up inside the model.
+    var folClearance = edSwitchTile(folTargetPage, T('Keep clear of the body'),
+      T('A camera too close to the body part it rides moves forward or back along its view until it is clear.'),
+      function () {
+        var f = st && st.follow;
+        cmd('mirv_filmmaker follow clearance ' + ((f && f.clearance !== false) ? 0 : 1));
+      });
     function renderAttachmentMenu(f) {
       var options = [];
       if (f && f.attachPoints && f.attachPoints.length) options = f.attachPoints;
@@ -241,7 +257,14 @@ R"EDJS(
       var hasCurrent = false;
       for (var oi = 0; oi < options.length; oi++) if (options[oi].id === f.attachment) hasCurrent = true;
       if (f && f.attachment && !hasCurrent) {
-        options.unshift({ id: f.attachment, label: T('{0} (saved; unavailable here)', f.attachment), kind: '', valid: false });
+        // A bone picked on the body, or a point of the held gun, is not in the attachment list; it
+        // names its joint or point instead.
+        var folBone = folBoneMountName(f.attachment), folGun = folGunMountName(f.attachment);
+        options.unshift(folBone
+          ? { id: f.attachment, label: T('Bone: {0}', folBoneLabel(folBone)), kind: '', valid: true }
+          : folGun
+          ? { id: f.attachment, label: T('Gun: {0}', folGunLabel(folGun)), kind: '', valid: true }
+          : { id: f.attachment, label: T('{0} (saved; unavailable here)', f.attachment), kind: '', valid: false });
       }
       var opts = [];
       for (var j = 0; j < options.length; j++) {
@@ -313,8 +336,6 @@ R"EDJS(
       cmd('mirv_filmmaker follow reset tracking');
     });
     var folFramingPage = folFrameSec.__page(T('Framing'));
-    var folFramingNote = edNote(folFramingPage, '');
-    folFramingNote.style.marginTop = '0px'; folFramingNote.style.marginBottom = '2px';
     edSubHead(folFramingPage, T('Offset'));
     var xformSliders = [];
     function folTile(parent, sink, name, lo, hi, decimals, unit, getVal, command, color, tip) {
@@ -355,8 +376,6 @@ R"EDJS(
     // smoothing and prediction.
     var folTrackSec = folFrameSec;   // the merged card answers to both names
     var folTrackPage = folFrameSec.__page(T('Tracking'));
-    var folTrackingNote = edNote(folTrackPage, '');
-    folTrackingNote.style.marginTop = '2px';
     edSubHead(folTrackPage, T('Aim'));
     var folDeathPage = folTrackPage;
     function folSettingsGroup(parent) {
@@ -406,7 +425,6 @@ R"EDJS(
       T('After the death hold, follow the dropped weapon.'));
     followToggle(folRetargetSettings, 'switchBomb', T('Retarget dropped C4'), 'switchbomb',
       T('After the death hold, follow dropped C4 when available.'));
-    var folDeathNote = edNote(folDeathSettings, '');
     var folLostSettings = folSettingsGroup(folDeathPage);
     edSubHead(folLostSettings, T('When target disappears'));
     followToggle(folLostSettings, 'holdLast', T('Hold last camera pose'), 'hold',
@@ -419,25 +437,12 @@ R"EDJS(
       var attachModeOn = (f.mode === 1);
 
       camModeBtns.sync(attachModeOn ? 'attach' : 'lockon');
-      folModeNote.text = attachModeOn
-        ? T('Attached: the camera moves and rotates with the selected mount.')
-        : T('Lock-on: the camera stays where you place it and turns to watch the target.');
-      folFramingNote.text = attachModeOn
-        ? T('Attached framing. X = forward, Y = right, Z = up in the mount axes. Reposition captures your current view.')
-        : T('Lock-on framing. Offsets move the aim point in world axes; rotation trims the aim. The camera stays placed.');
-      folTrackingNote.text = attachModeOn
-        ? T('Attached is a rigid mount: it follows the body directly, so there is no aim smoothing. The On death page still applies.')
-        : T('Lock-on tracking. These apply only to Lock-on.');
       folAimSettings.visible = !attachModeOn;
       folDeathSettings.visible = (f.type === 0 || (f.type === 2 && f.weaponPlayerIndex >= 0));
       folRetargetSettings.visible = (f.type === 0);
       folDeathMode.sync(f.autoDead ? 'timed' : 'keep');
       var folWillRetarget = f.type === 0 && (f.switchWeapon || f.switchBomb);
       folHoldSettings.visible = !!(f.autoDead || folWillRetarget);
-      folDeathNote.text = folWillRetarget
-        ? T('Follow the ragdoll for the hold duration, then switch to the selected dropped item.')
-        : (f.autoDead ? T('Follow the moving ragdoll, then stop when the hold ends. Zero stops immediately.')
-                      : T('Follow the moving ragdoll for as long as it exists. No death timer is active.'));
 
       // Options follow the mode; the selection reflects the current type.
       var typeVal = (f.type === 1) ? 'grenade' : (f.type === 2 ? 'weapon' : 'player');
@@ -495,6 +500,13 @@ R"EDJS(
       // Attach point (attach mode only).
       attachRow.visible = attachModeOn;
       if (attachModeOn) renderAttachmentMenu(f);
+      // The Bone Picker reads a player's skeleton, so it is offered on player mounts only.
+      folPickBtn.visible = attachModeOn && f.type === 0;
+      btnEnable(folPickBtn, f.type === 0 && f.targetIndex >= 0 && !(f.picker && f.picker.open));
+      folLevelAim.row.visible = attachModeOn;
+      folLevelAim.set(!!f.levelAim);
+      folClearance.row.visible = attachModeOn && f.type === 0;
+      folClearance.set(f.clearance !== false);
 
       var ad = f.attachDebug || {};
       attachDebugText.visible = !!(f.debug && attachModeOn && ad.active);

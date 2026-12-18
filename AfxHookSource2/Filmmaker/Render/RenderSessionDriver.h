@@ -8,9 +8,13 @@
 // rendered frame, so "advance deterministic source time" is the engine loop itself and this
 // driver only has to (a) put the world in the right place before capture starts, (b) start and
 // stop the recorder on exact tick boundaries, and (c) put everything back afterwards. There is
-// no worker thread: every step here runs inside Filmmaker::RunMainThreadFrame, which is also
-// what makes "one pump call == one output frame while capturing" true and lets frames.csv be
-// written with exact frame->tick mapping.
+// no worker thread: every step here runs inside Filmmaker::RunMainThreadFrame. One pump call is
+// one engine frame, but not always one output frame. Measured 2026-12-06 (40 engine frames,
+// 38 recorded): the render thread draws the frame the main thread finished one pump earlier, and
+// the recorder counts a frame when the render thread prepares it, so the count that grows at a
+// pump belongs to the PREVIOUS main-thread frame, and some frames are never counted at all.
+// A frames.csv row is written at the pump where the count grows, with the previous frame's
+// camera (LastCameraOrigin, still that frame's view at this point) and that frame's demo position.
 //
 // The authoritative phase lives in RenderSession (the legal-transition machine); this driver is
 // the only writer that walks it through a job. Cancellation is cooperative: the cancel command

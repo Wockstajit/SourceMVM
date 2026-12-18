@@ -31,6 +31,11 @@ public:
 		const char* speedModeName = "";
 		float constSpeed = 1.0f;
 		bool debug = false;              // gate the verbose [campath]/[push] playback logs
+		// The cut program (CameraTracks.h), Live timing only. When set, Live playback runs over
+		// [programFirst, programLast] and takes each pose from programPose instead of the markers.
+		// trackOut gets the camera live at that tick: a change is a hard cut, never smoothed across.
+		bool (*programPose)(double tick, CamPathEval::Pose& out, int* trackOut) = nullptr;
+		double programFirst = 0.0, programLast = 0.0;
 	};
 
 	bool Playing() const { return m_playing; }
@@ -100,6 +105,7 @@ private:
 	double m_sPitch = 0.0, m_sYaw = 0.0, m_sRoll = 0.0, m_sFov = 0.0;
 
 	int m_playSeg = 0;
+	int m_programTrack = -1;       // the cut program's live camera last frame (-1: none yet)
 	long long m_wallLastQpc = 0;   // 0 => (re)initialise on next WallDt()
 	double m_logAccum = 0.0;       // throttle for the per-frame debug log
 	int m_lastLogSeg = -1;

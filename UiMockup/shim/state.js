@@ -161,7 +161,7 @@
       inspW: 640,
       winW: 1920, winH: 1080,
       previewHudHidden: false,
-      previewRect: { x: 0, y: 0, w: 1420, h: 800 },
+      previewRect: [0, 0, 1, 1],
 
       // ---- mouse pipe (drives shift-drag on every slider) --------------------
       mx: 0, my: 0, lmb: false, rmb: false, shift: false, mseq: 0,
@@ -192,6 +192,11 @@
       markers: clone(MARKERS),
       // Every camera key's tick, in order: the Path rail lists the cameras with their ticks.
       keyTicks: MARKERS.map(function (m) { return m.tick; }),
+      keys: MARKERS.map(function (m) { return { t: m.tick, fov: m.fov != null ? m.fov : 90, roll: m.roll != null ? m.roll : 0, ease: m.ease || 0 }; }),
+      tickRate: TICK_RATE,
+      // CameraTracks_StateJson: one camera until `camtracks add`; the shim keeps it current.
+      tracks: { active: 0, follow: true, program: false, first: -1, last: -1,
+        list: [{ name: 'Cam A', keys: MARKERS.length, first: MARKERS[0].tick, last: MARKERS[MARKERS.length - 1].tick }], cuts: [] },
       // Per-keyframe shake is an ARRAY of {i, s} (marker index + style key), not a map -- the
       // timeline builds its "has a shake" dots by mapping over it.
       shakes: [{ i: 3, s: 'handheld' }],
@@ -202,7 +207,30 @@
       timing: 'Live',
 
       // ---- follow / attach --------------------------------------------------
-      follow: { enabled: false, type: 'player' },
+      // FollowCamera::BuildStateJson. A player is selected so the Attached mode's Mount row and its
+      // Pick button (the Bone Picker, shim/commands.js followCommand) have something to work on.
+      follow: {
+        enabled: false, hasCamera: false, singleCamera: true, repositioning: false,
+        type: 0, typeName: 'Player', mode: 0, weaponSource: 0, weaponPlayerIndex: -1, weaponFilterPlayer: -1,
+        targetIndex: 3, targetHandle: 3145731, targetValid: true, targetDead: false, deathElapsed: 0,
+        targetName: 'donk', targetDistance: 412, distanceLevel: 0,
+        offset: [0, 0, 0], rotation: [0, 0, 0], fov: 90, look: 0.1, position: 0.04, prediction: 0,
+        deadzone: 0, maxTurn: 720, autoDead: true, deathHold: 3, switchWeapon: false, switchBomb: false,
+        holdLast: true, attachment: 'head', levelAim: false, clearance: true, picker: { open: false },
+        attachPoints: [
+          { id: 'head', label: 'Head', kind: 'attachment', valid: true },
+          { id: 'eyes', label: 'Eyes', kind: 'view', valid: true },
+          { id: 'chest', label: 'Chest', kind: 'attachment', valid: true },
+          { id: 'pelvis', label: 'Pelvis', kind: 'attachment', valid: true },
+          { id: 'weapon_hand_R', label: 'Right hand', kind: 'attachment', valid: true }
+        ],
+        candidates: [
+          { index: 3, handle: 3145731, name: 'donk', team: 'T', alive: true, distance: 412, distanceLevel: 0 },
+          { index: 5, handle: 5242885, name: 'ZywOo', team: 'CT', alive: true, distance: 980, distanceLevel: 0 }
+        ],
+        players: [{ index: 3, name: 'donk', team: 'T', alive: true }, { index: 5, name: 'ZywOo', team: 'CT', alive: true }],
+        message: '', events: [], eventStatus: 0, debug: false, attachDebug: { active: false }
+      },
       obsTarget: 'donk',
 
       // ---- surface visibility gates ----------------------------------------

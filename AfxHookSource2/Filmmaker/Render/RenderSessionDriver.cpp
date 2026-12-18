@@ -22,6 +22,7 @@
 #include "RenderDoneSound.h"
 #include "RenderTakeHistory.h"
 #include "CameraExportMath.h"
+#include "RenderCaptureMath.h"
 #include "../Movie/CameraPath.h"
 #include "../Movie/CameraBridge.h"
 #include "../Movie/DemoTimescale.h"
@@ -161,22 +162,65 @@ int CurTick() {
 // The camera of every captured output frame, for camera_aftereffects.jsx.
 std::vector<CameraExport::Frame> s_cameraFrames;
 
-void AppendFrameMetadata(int frameIndex, int tick) {
+// The demo position the frame being set up now is drawn at, in fractional ticks: the clock the
+// world is drawn at, which a Camera Path render must evaluate its camera at (RenderCaptureMath.h).
+// Outside capture with no demo clock yet, the whole demo tick.
+double FrameClockTick() {
+	double demoClock = 0.0;
+	const bool haveDemoClock = g_MirvTime.GetFractionalDemoTick(demoClock);
+	if (RenderSessionRef().State() != S::Capturing)
+		return haveDemoClock && std::isfinite(demoClock) ? demoClock : (double)CurTick();
+	RenderCaptureClock clock;
+	clock.startTick = s_job.range.startTick;
+	if (s_job.captureFps > 0 && s_job.tickRate > 0.0)
+		clock.ticksPerFrame = s_job.tickRate / (double)s_job.captureFps;
+	return RenderCaptureCameraTick(clock, haveDemoClock, demoClock, s_frameIndex);
+}
+
+// FrameClockTick of this pump's frame and of the previous one. The recorder's count grows at a
+// pump for the PREVIOUS frame (RenderSessionDriver.h), so its row carries s_prevFrameTick.
+double s_thisFrameTick = 0.0;
+double s_prevFrameTick = 0.0;
+
+// Called at the pump where the recorder's count grows. The camera read here (LastCameraOrigin) is
+// still the previous frame's view, shake included: the frame the recorder counted.
+void AppendFrameMetadata(int frameIndex, double frameTick) {
 	double origin[3] = {0}, angles[3] = {0}, fov = 90.0;
 	CameraBridge_GetCurrentCamera(origin, angles, fov);
+	const int tick = RenderCaptureRowTick(frameTick);
 	double demoTime = 0.0;
-	g_MirvTime.GetCurrentDemoTime(demoTime);
+	if (s_job.tickRate > 0.0)
+		demoTime = frameTick / s_job.tickRate;
+	else
+		g_MirvTime.GetCurrentDemoTime(demoTime);
+	if (MvmDebugLog_Active() && (frameIndex < 8 || (s_stateFrames % 30) == 0))
+		MvmDebugLog_LinefAlways("render.meta", "fi=%d tick=%d frameTick=%.3f pos=%.2f,%.2f,%.2f yaw=%.2f",
+			frameIndex, tick, frameTick, origin[0], origin[1], origin[2], angles[1]);
 	RenderFrameMap_Append(frameIndex, tick, demoTime, origin, angles, fov);
 	CameraExport::Frame f;
 	for (int i = 0; i < 3; ++i) { f.origin[i] = origin[i]; f.angles[i] = angles[i]; }
 	f.fov = fov;
+	f.tick = tick;
+	f.time = demoTime;
 	s_cameraFrames.push_back(f);
 }
 
-// Writes <take>\camera_aftereffects.jsx: the take's camera as an After Effects comp. A failure is a
-// note in the manifest, not a failed take (the frames are fine).
-void WriteAfterEffectsCamera() {
-	if (!s_job.passes.cameraData || s_job.takeDir.empty() || s_cameraFrames.empty())
+bool WriteTakeFile(const std::wstring& path, const std::string& text) {
+	FILE* file = nullptr;
+	bool ok = false;
+	if (0 == _wfopen_s(&file, path.c_str(), L"wb") && file) {
+		ok = fwrite(text.data(), 1, text.size(), file) == text.size();
+		fclose(file);
+	}
+	return ok;
+}
+
+// Writes the take's camera files, only once the take completed, so a partial take never carries a
+// camera file that looks whole: <take>\camera.json (view and projection matrices per frame, always)
+// and <take>\camera_aftereffects.jsx (an After Effects comp, when the camera sidecar is on). A failure
+// is a note in the manifest, not a failed take (the frames are fine).
+void WriteTakeCameraFiles() {
+	if (s_job.takeDir.empty() || s_cameraFrames.empty())
 		return;
 	CameraExport::Take take;
 	take.frames = s_cameraFrames;
@@ -191,14 +235,14 @@ void WriteAfterEffectsCamera() {
 	const size_t slash = dir.find_last_of(L"\\/");
 	const std::wstring leaf = slash == std::wstring::npos ? dir : dir.substr(slash + 1);
 	if (!leaf.empty()) take.name = WideToUtf8(leaf);
-	const std::string script = CameraExport::AfterEffectsScript(take);
-	const std::wstring path = dir + L"\\camera_aftereffects.jsx";
-	FILE* file = nullptr;
-	bool ok = false;
-	if (0 == _wfopen_s(&file, path.c_str(), L"wb") && file) {
-		ok = fwrite(script.data(), 1, script.size(), file) == script.size();
-		fclose(file);
-	}
+	const bool jsonOk = WriteTakeFile(dir + L"\\camera.json",
+		CameraExport::CameraJson(take, s_job.passes.depthNear, s_job.passes.depthFar));
+	if (!jsonOk) s_manifestNotes += "camera.json could not be written; ";
+	Probe("camera.json: %d frame(s), %ux%u, near %.2f far %.2f, %s", (int)take.frames.size(), w, h,
+		s_job.passes.depthNear, s_job.passes.depthFar, jsonOk ? "written" : "write failed");
+	if (!s_job.passes.cameraData)
+		return;
+	const bool ok = WriteTakeFile(dir + L"\\camera_aftereffects.jsx", CameraExport::AfterEffectsScript(take));
 	if (!ok) s_manifestNotes += "camera_aftereffects.jsx could not be written; ";
 	Probe("after effects camera: %d frame(s), %ux%u, %d fps, scale %.3f origin %d, %s",
 		(int)take.frames.size(), w, h, s_job.out.fps, take.options.scale, take.options.recentre ? 1 : 0,
@@ -266,35 +310,37 @@ void DrivePathCamera() {
 	// frames carried only 17 distinct camera poses, each held ~15 frames. Everything else in the
 	// frame (animation, particles) does advance per frame, so the camera was the one stepping thing.
 	//
-	// A camera path is a continuous curve, and a capture is a deterministic frame->time mapping:
-	// output frame i sits exactly i/fps seconds after the range start. Evaluating at that position
-	// gives smooth sub-tick motion at any output rate. Falls back to the demo clock outside capture
-	// (warm-up, seeking), where no frame index is meaningful yet.
-	double tick = (double)CurTick();
-	if (RenderSessionRef().State() == S::Capturing
-		&& s_job.captureFps > 0 && s_job.tickRate > 0.0) {
-		const double ticksPerFrame = s_job.tickRate / (double)s_job.captureFps;
-		// s_frameIndex is the index of the NEXT frame this pump renders.
-		tick = (double)s_job.range.startTick + (double)s_frameIndex * ticksPerFrame;
-	}
+	// The curve is evaluated at the fractional demo clock this frame is drawn at, the same clock live
+	// path playback uses, so a take frames the world exactly as the preview did (RenderCaptureMath.h
+	// has why a count of recorded frames trailed it). That includes the warm-up frame that arms the
+	// recorder: the render thread draws it while the first capture pump runs, so it is frame 0.
+	double tick = FrameClockTick();
+	s_thisFrameTick = tick;
 	SceneKeys_ApplyCaptureTick(tick);
 	if (s_job.camera != RenderCameraSource::CameraPath) {
 		g_renderPathTickValid.store(false, std::memory_order_release);
 		return;
 	}
 	CameraPath& cp = CameraPathRef();
-	if (cp.Count() < 2) {
+	if (!cp.CanPlayPath()) {
 		g_renderPathTickValid.store(false, std::memory_order_release);
 		return;
 	}
-	const double first = (double)cp.FirstPathTick();
-	const double last = (double)cp.LastPathTick();
+	// With camera tracks and Follow cuts on, this is the cut edit: each tick takes the camera live there.
+	const double first = (double)cp.PlayFirstTick();
+	const double last = (double)cp.PlayLastTick();
 	// Validation already rejected out-of-coverage ranges unless an extension permits them, so
 	// clamping here implements HoldFirst/HoldLast (and is a no-op for covered ticks).
 	if (tick < first) tick = first;
 	if (tick > last) tick = last;
 	double pose[7] = {0};
-	if (cp.EvalPoseAtTick(tick, pose)) {
+	if (cp.PathPoseAtTick(tick, pose)) {
+		// The camera's demo position next to the engine's whole tick, dense at the head of a take.
+		if (MvmDebugLog_Active() && RenderSessionRef().State() == S::Capturing
+			&& (s_frameIndex < 8 || (s_stateFrames % 30) == 0))
+			MvmDebugLog_LinefAlways("render.pathcam", "fi=%d rec=%d engineTick=%d camTick=%.3f pos=%.2f,%.2f,%.2f yaw=%.2f",
+				s_frameIndex, AfxStreams_GetRecordedSourceFrameCount(), CurTick(), tick,
+				pose[0], pose[1], pose[2], pose[4]);
 		CameraBridge_SetFreeCamEnabled(true);
 		CameraBridge_SetCameraPose(pose[0], pose[1], pose[2], pose[3], pose[4], pose[5], pose[6]);
 		g_renderPathTick.store(tick, std::memory_order_relaxed);
@@ -476,12 +522,12 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	// extension explicitly permits overrun; Clamp adjusts the resolved ticks here, once.
 	if (job.camera == RenderCameraSource::CameraPath) {
 		CameraPath& cp = CameraPathRef();
-		if (cp.Count() < 2) {
+		if (!cp.CanPlayPath()) {
 			outError = "Camera Path needs 2+ camera keys";
 			return false;
 		}
-		const int first = cp.FirstPathTick();
-		const int last = cp.LastPathTick();
+		const int first = cp.PlayFirstTick();
+		const int last = cp.PlayLastTick();
 		const bool outside = job.range.startTick < first || job.range.endTickExclusive > last + 1;
 		if (outside) {
 			switch (job.extension) {
@@ -543,6 +589,8 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	s_job = job;
 	s_plan = BuildPassPlan(job.passes.passes);
 	s_frameIndex = 0;
+	s_thisFrameTick = 0.0;
+	s_prevFrameTick = 0.0;
 	s_seekIssued = false;
 	s_seekRetries = 0;
 	s_preRollPaused = false;
@@ -1100,6 +1148,8 @@ void RenderSessionDriver_RunFrame() {
 		// RecordStart runs at BeforePresent, after the current frame was scheduled. HLAE begins
 		// recording on the next EngineThread_Prepare; do not invent a row for this uncaptured tick.
 		s_frameIndex = 0;
+		// This frame is the recorder's frame 0: its row is written at the next pump.
+		s_prevFrameTick = s_thisFrameTick;
 		s_progress.framesDone = s_frameIndex;
 		s_progress.percent = 0.0;
 		s_stateFrames = 0;
@@ -1127,9 +1177,13 @@ void RenderSessionDriver_RunFrame() {
 				s_frameIndex, s_job.framesTotal, recorderFrames, DemoPaused() ? 1 : 0,
 				s_awaitFirstFrame ? 1 : 0);
 
+		// The count grew for the PREVIOUS frame (RenderSessionDriver.h): its camera and its clock.
+		const double countedFrameTick = s_prevFrameTick;
+		s_prevFrameTick = s_thisFrameTick;
 		if (s_frameIndex < s_job.framesTotal && recorderFrames > s_frameIndex) {
-			AppendFrameMetadata(s_frameIndex, tick);
-			if (s_job.captureSceneData && !RenderSceneCapture_Append(s_frameIndex, tick)) {
+			AppendFrameMetadata(s_frameIndex, countedFrameTick);
+			// The sidecar row carries the same tick as the frame map row for this frame.
+			if (s_job.captureSceneData && !RenderSceneCapture_Append(s_frameIndex, RenderCaptureRowTick(countedFrameTick))) {
 				FailJob("could not write the Blender scene sidecar");
 				return;
 			}
@@ -1249,7 +1303,7 @@ void RenderSessionDriver_RunFrame() {
 			snprintf(note, sizeof(note), "hdr/ holds %u pre-tonemap linear EXR frame(s); ", hdrWritten);
 			s_manifestNotes += note;
 		}
-		WriteAfterEffectsCamera();
+		WriteTakeCameraFiles();
 		s_cameraFrames.clear();
 		s_cameraFrames.shrink_to_fit();
 		RenderManifest_WriteFinal(s_job, s_demoPathUtf8, "completed", s_frameIndex, s_manifestNotes);

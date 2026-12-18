@@ -1043,6 +1043,22 @@ R"TLJS(
       if (lpBtn.visible && !lpVis) barTip('');   // no onmouseout fires for a panel that vanishes
       lpBtn.visible = lpVis;
 
+      // RENDER, on the hub like Deadlock's bar (audit R15): the workspace lives inside the Camera
+      // Editor, so the button opens the editor first. Shown only while no workspace is open: the
+      // Camera Editor and Config each have their own RENDER button, and this one pushed the swap
+      // button under their footers. Created before the workspace buttons so it sits leftmost.
+      var rb = nativeBtn('RenderBarBtn', T('RENDER'), function () {
+        cmd('mirv_filmmaker editor on');
+        cmd('mirv_filmmaker render open');
+      });
+      if (!rb.__styled) {
+        rb.__styled = 1;
+        rb.style.backgroundColor = BAR_BTN.base;
+        rb.__lbl.style.color = S.renderAccent;
+      }
+      var rbVis = !(cfgOpenBar || hosted);
+      if (rb.visible !== rbVis) rb.visible = rbVis;
+
       // Workspace open (Camera Editor hosted OR Config): the standalone CAM EDITOR / CONFIG
       // buttons collapse into ONE swap button that flips to the OTHER workspace --
       // Config shows "CAM EDITOR" (gold), the editor's Regular Timeline shows "CONFIG" (blue).
@@ -1088,6 +1104,7 @@ R"TLJS(
       'MvmEggRoot': 1,
       // Clippy's onboarding tutorial: it has to stay up while it explains the hidden-HUD views.
       'MvmOnboardingRoot': 1 };
+    var OURS_PREFIX = /^(CamEditor|CamTimeline|ConfigHud|ConfigEditor|Mvm|GraphExp|MarkerHud|MovieHud|SceneEditor)/;
     var VIEWPORT_HUD_ROOTS = {
       'HudBottomGradient': 1,
       'HudInWorld': 1,
@@ -1260,7 +1277,7 @@ R"TLJS(
         var nk = ctx.GetChildCount ? ctx.GetChildCount() : 0;
         for (var i = 0; i < nk; i++) {
           var c = ctx.GetChild(i);
-          if (!c || OURS[c.id]) continue;
+          if (!c || isOurPanel(c)) continue;
           if ((c.FindChildTraverse && (c.FindChildTraverse('SliderRow') || c.FindChildTraverse('ControlRow')))) continue;
           var kept = hudKeepIn[c.id];
           if (kept) {
@@ -1282,7 +1299,10 @@ R"TLJS(
 R"TLJS(
     var viewportHudPanels = [];
     function isOurPanel(p) {
-      return !!(p && OURS[p.id]);
+      // By name as well as by list: every root this project adds to the HUD context starts with one
+      // of these, and a new one (a settings card, a toast) must not have to be added here by hand or
+      // Hide All hides it the moment it opens.
+      return !!(p && (OURS[p.id] || OURS_PREFIX.test(p.id || '')));
     }
     function isViewportHudRoot(p) {
       return !!(p && VIEWPORT_HUD_ROOTS[p.id]);
@@ -1396,7 +1416,7 @@ R"TLJS(
       }
       var x0 = Number(rect[0]), y0 = Number(rect[1]), x1 = Number(rect[2]), y1 = Number(rect[3]);
       if (!(isFinite(x0) && isFinite(y0) && isFinite(x1) && isFinite(y1) && x1 > x0 && y1 > y0)) {
-        noteHudBreak('bad-rect', 'rect=' + rect.join(' '));
+        noteHudBreak('bad-rect', 'rect=' + (Array.isArray(rect) ? rect.join(' ') : JSON.stringify(rect)));
         restoreHudViewport(); return;
       }
       noteHudBreak('', '');
@@ -1546,9 +1566,11 @@ R"TLJS(
     // so the camera timeline had no way to say what the graph's Smooth button says. Both surfaces
     // now drive the same CameraPath::Interp (and the graph's handles mirror it), so this pair and
     // the graph's Smooth/Linear can never disagree. The '∿' matches the graph's own button.
-    var interpLin = btn(trow, T('Linear'), function () { cmd('mirv_filmmaker camtl interp linear'); }, S.value);
-    interpLin.style.marginLeft = '12px'; interpLin.style.marginRight = '2px';
-    var interpSmooth = btn(trow, T('∿ Smooth'), function () { cmd('mirv_filmmaker camtl interp cubic'); }, S.value);
+    // Now a read-out (UI audit E7): curve, tempo and timing are set in one place, the Camera
+    // Editor's inspector (CURVE · WHOLE PATH), and every other surface shows them.
+    var interpRead = lbl(trow, '', S.value, 13);
+    interpRead.style.marginLeft = '12px'; interpRead.style.verticalAlign = 'center';
+    interpRead.style.fontWeight = 'bold'; interpRead.style.whiteSpace = 'nowrap';
     var tReadout = lbl(trow, '', S.value, 13); tReadout.style.verticalAlign = 'center';
     // Original design: Stratum2Mono 15/700, takes the slack between the segmented pair and the dial.
     tReadout.style.marginLeft = '14px'; tReadout.style.width = 'fill-parent-flow(1.0)';
@@ -1673,6 +1695,126 @@ R"TLJS(
     }
 )TLJS"
 R"TLJS(
+    // ===================== ZOOM / SCROLL MINI-MAP ========================
+    // Maps the full camera path range [st.tickMin..st.tickMax] with key dots, cut ticks, playhead
+    // and a draggable view box [viewF0..viewF1]. Default 0..1 = whole path.
+    var viewF0 = 0, viewF1 = 1, mmDrag = null, mmWasDown = false, lastMmSig = '';
+    var MM_BTNS_W = 98;
+    var mmRow = mk('Panel', tl); mmRow.style.flowChildren = 'right'; mmRow.style.width = TLW + 'px';
+    mmRow.style.height = '18px'; mmRow.style.marginTop = '4px';
+    var mmTrack = mk('Panel', mmRow); mmTrack.hittest = true;
+    mmTrack.style.width = Math.max(120, TLW - MM_BTNS_W) + 'px'; mmTrack.style.height = '14px';
+    mmTrack.style.verticalAlign = 'center'; mmTrack.style.borderRadius = '3px';
+    mmTrack.style.backgroundColor = '#10141aff'; mmTrack.style.border = '1px solid #ffffff1a';
+    mmTrack.style.overflow = 'clip';
+    var mmDots = mk('Panel', mmTrack); mmDots.hittest = false;
+    mmDots.style.position = '0px 0px 0px'; mmDots.style.width = '100%'; mmDots.style.height = '100%';
+    var mmView = mk('Panel', mmTrack); mmView.hittest = false;
+    mmView.style.position = '0px 0px 0px'; mmView.style.height = '12px';
+    mmView.style.backgroundColor = '#f0b32322'; mmView.style.border = '1px solid #f0b32388';
+    mmView.style.borderRadius = '2px';
+    var mmPlay = mk('Panel', mmTrack); mmPlay.hittest = false;
+    mmPlay.style.position = '0px 0px 0px'; mmPlay.style.width = '1px'; mmPlay.style.height = '12px';
+    mmPlay.style.backgroundColor = '#ff5a5aee';
+    function mmMiniBtn(caption, onClick, w) {
+      var b = btn(mmRow, caption, onClick, S.label);
+      b.style.width = w + 'px'; b.style.height = '16px'; b.style.marginLeft = '4px'; b.style.marginRight = '0px';
+      b.style.paddingTop = '0px'; b.style.paddingBottom = '0px'; b.style.paddingLeft = '0px'; b.style.paddingRight = '0px';
+      b.__lbl.style.fontSize = '10px'; b.__lbl.style.width = '100%'; b.__lbl.style.textAlign = 'center';
+      b.__lbl.style.verticalAlign = 'center';
+      return b;
+    }
+    function zoomView(factor) {
+      var span = Math.max(0.04, Math.min(1, (viewF1 - viewF0) * factor));
+      var mid = (viewF0 + viewF1) * 0.5;
+      if (st && st.tickMax > st.tickMin) {
+        var pf = clamp01((activeTick() - st.tickMin) / (st.tickMax - st.tickMin));
+        if (pf >= viewF0 && pf <= viewF1) mid = pf;
+      }
+      var f0 = Math.max(0, Math.min(1 - span, mid - span * 0.5));
+      viewF0 = f0; viewF1 = f0 + span;
+      lastTlSig = ''; lastRenderRangeSig = ''; lastHeadPx = -1; lastMmSig = '';
+    }
+    var mmOutBtn = mmMiniBtn('−', function () { zoomView(1.5); }, 24);
+    var mmInBtn = mmMiniBtn('+', function () { zoomView(1 / 1.5); }, 24);
+    var mmFitBtn = mmMiniBtn(T('Fit'), function () {
+      viewF0 = 0; viewF1 = 1; lastTlSig = ''; lastRenderRangeSig = ''; lastHeadPx = -1; lastMmSig = '';
+    }, 38);
+    function viewSpan() {
+      var full0 = st ? st.tickMin : 0, full1 = st ? st.tickMax : 1;
+      if (full1 <= full0) full1 = full0 + 1;
+      var d = full1 - full0;
+      var t0 = full0 + viewF0 * d, t1 = full0 + viewF1 * d;
+      if (t1 <= t0) t1 = t0 + 1;
+      return { t0: t0, t1: t1, full0: full0, full1: full1 };
+    }
+    function pumpMiniMap(mx, my, lmb) {
+      var tw = Math.max(120, TLW - MM_BTNS_W);
+      if (lmb && !mmWasDown) {
+        var r = mmTrack.GetPositionWithinWindow && mmTrack.GetPositionWithinWindow();
+        var sx = mmTrack.actualuiscale_x || 1, sy = mmTrack.actualuiscale_y || 1;
+        var w = (mmTrack.actuallayoutwidth || tw * sx), h = (mmTrack.actuallayoutheight || 14 * sy);
+        if (r && mx >= r.x && mx <= r.x + w && my >= r.y - 3 && my <= r.y + h + 3) {
+          var f = clamp01((mx - r.x) / Math.max(1, w));
+          var span = viewF1 - viewF0;
+          if (span < 0.999) {
+            if (Math.abs(f - viewF0) * tw < 7) mmDrag = { mode: 'left', r: r, w: w };
+            else if (Math.abs(f - viewF1) * tw < 7) mmDrag = { mode: 'right', r: r, w: w };
+            else if (f >= viewF0 && f <= viewF1) mmDrag = { mode: 'pan', r: r, w: w, off: f - viewF0, span: span };
+            else {
+              var nf0 = clamp01(Math.min(1 - span, Math.max(0, f - span * 0.5)));
+              viewF0 = nf0; viewF1 = nf0 + span;
+              mmDrag = { mode: 'pan', r: r, w: w, off: span * 0.5, span: span };
+              lastTlSig = ''; lastRenderRangeSig = ''; lastHeadPx = -1; lastMmSig = '';
+            }
+          }
+        }
+      } else if (lmb && mmDrag) {
+        var f2 = clamp01((mx - mmDrag.r.x) / Math.max(1, mmDrag.w));
+        if (mmDrag.mode === 'pan') {
+          var p0 = Math.max(0, Math.min(1 - mmDrag.span, f2 - mmDrag.off));
+          if (Math.abs(p0 - viewF0) > 1e-4) {
+            viewF0 = p0; viewF1 = p0 + mmDrag.span;
+            lastTlSig = ''; lastRenderRangeSig = ''; lastHeadPx = -1; lastMmSig = '';
+          }
+        } else if (mmDrag.mode === 'left') {
+          var l0 = Math.max(0, Math.min(viewF1 - 0.04, f2));
+          if (Math.abs(l0 - viewF0) > 1e-4) { viewF0 = l0; lastTlSig = ''; lastRenderRangeSig = ''; lastHeadPx = -1; lastMmSig = ''; }
+        } else if (mmDrag.mode === 'right') {
+          var r1 = Math.min(1, Math.max(viewF0 + 0.04, f2));
+          if (Math.abs(r1 - viewF1) > 1e-4) { viewF1 = r1; lastTlSig = ''; lastRenderRangeSig = ''; lastHeadPx = -1; lastMmSig = ''; }
+        }
+      } else if (!lmb) {
+        mmDrag = null;
+      }
+      mmWasDown = !!lmb;
+    }
+    function renderMiniMap(shownTick) {
+      var tw = Math.max(120, TLW - MM_BTNS_W);
+      var sp = viewSpan();
+      var vx = Math.round(viewF0 * tw), vw = Math.max(8, Math.round((viewF1 - viewF0) * tw));
+      mmView.style.position = vx + 'px 0px 0px'; mmView.style.width = vw + 'px';
+      var px = Math.round(clamp01(frac(shownTick, sp.full0, sp.full1)) * tw);
+      mmPlay.style.position = px + 'px 0px 0px';
+      var cuts = (st && st.tracks && st.tracks.cuts) || [];
+      var mSig = tw + ':' + sp.full0 + ':' + sp.full1 + ':' + (st.markers ? st.markers.map(function (m) { return m.tick; }).join(',') : '')
+        + ':' + cuts.map(function (c) { return c.tick; }).join(',');
+      if (mSig === lastMmSig) return;
+      lastMmSig = mSig;
+      mmDots.RemoveAndDeleteChildren();
+      if (st.markers) for (var i = 0; i < st.markers.length; i++) {
+        var dx = Math.round(clamp01(frac(st.markers[i].tick, sp.full0, sp.full1)) * (tw - 3));
+        var d = mk('Panel', mmDots); d.hittest = false;
+        d.style.position = dx + 'px 4px 0px'; d.style.width = '3px'; d.style.height = '4px';
+        d.style.backgroundColor = S.accent;
+      }
+      for (var ci = 0; ci < cuts.length; ci++) {
+        var cx = Math.round(clamp01(frac(cuts[ci].tick, sp.full0, sp.full1)) * (tw - 2));
+        var cd = mk('Panel', mmDots); cd.hittest = false;
+        cd.style.position = cx + 'px 1px 0px'; cd.style.width = '2px'; cd.style.height = '10px';
+        cd.style.backgroundColor = '#59d1b5ee';
+      }
+    }
 )TLJS"
 R"TLJS(
     // ===================== SHARED KEYFRAME FOOTER =======================
@@ -1680,11 +1822,25 @@ R"TLJS(
     keyFooter.style.marginTop = '8px'; keyFooter.style.verticalAlign = 'middle';
     var K = {};
     // Original design: `KEYFRAME`, 12/700, letter-spacing 1.6, #c8d3df.
-    K.kLabel = lbl(keyFooter, T('KEYFRAME'), S.label, 12); K.kLabel.style.verticalAlign = 'center';
+    K.kLabel = lbl(keyFooter, T('CAMERA KEY'), S.label, 12); K.kLabel.style.verticalAlign = 'center';
     K.kLabel.style.fontWeight = 'bold'; K.kLabel.style.letterSpacing = '1.6px';
     K.kLabel.style.marginRight = '10px'; K.kLabel.style.whiteSpace = 'nowrap';
+    // A footer button keeps its hover paint and also shows a hint above the bar.
+    function keyTip(b, text) {
+      b.SetPanelEvent('onmouseover', function () { b.__hot = true; btnVisual(b); barTip(text, b); });
+      b.SetPanelEvent('onmouseout', function () { b.__hot = false; b.__down = false; btnVisual(b); barTip(''); });
+    }
+    // Previous / Next camera key: jump the demo and the view to the nearest key before or after the
+    // playhead (gotoKey -> camtl select, which lands paused on the key with its camera).
+    K.prev = btn(keyFooter, '◀', function () { gotoKey(-1); }, S.value);
+    keyTip(K.prev, T('Go to the previous camera key'));
+    K.next = btn(keyFooter, '▶', function () { gotoKey(1); }, S.value);
+    keyTip(K.next, T('Go to the next camera key'));
     K.add = btn(keyFooter, T('+ Add'), function () { cmd('mirv_filmmaker camtl addkey'); }, S.accent);
-    K.del = btn(keyFooter, T('− Delete'), function () { if (st && st.selected >= 0) cmd('mirv_filmmaker camtl delkey ' + st.selected); }, S.value);
+    // Pause after capture (saved): adding a key while the demo plays pauses it.
+    K.pause = btn(keyFooter, T('Pause on add'), function () { cmd('mirv_filmmaker camtl pausecapture toggle'); }, S.value);
+    keyTip(K.pause, T('Adding a camera key while the demo plays pauses it, so you can line up the next one.'));
+    K.del =btn(keyFooter, T('− Delete'), function () { if (st && st.selected >= 0) cmd('mirv_filmmaker camtl delkey ' + st.selected); }, S.value);
     K.retime = btn(keyFooter, T('⟲ Tick→Here'), function () { if (st && st.selected >= 0) cmd('mirv_filmmaker camtl movekey ' + st.selected + ' ' + st.tick); }, S.value);
     K.ease = btn(keyFooter, T('Ease: {0}', EASE_LBL[0]), function () {
       if (!st || st.selected < 0) return;
@@ -1699,28 +1855,11 @@ R"TLJS(
     // Original design: a spacer pushes speed-mode and timing to the right edge of the row.
     var kSpacer = mk('Panel', keyFooter); kSpacer.hittest = false;
     kSpacer.style.width = 'fill-parent-flow(1.0)'; kSpacer.style.height = '1px';
-    // SEGMENTED, not a cycle button -- every option on screen (Docs/panorama/panorama_ui_guide.md, "No dead
-    // dropdowns"). Same shape as the Linear|Smooth pair on the transport row above.
-    function segRow(items, apply) {
-      var out = { btns: {} };
-      for (var i = 0; i < items.length; i++) (function (key, cap, first) {
-        var b = btn(keyFooter, cap, function () { apply(key); }, S.value);
-        b.style.marginLeft = first ? '6px' : '0px';
-        b.style.marginRight = '2px';
-        out.btns[key] = b;
-      })(items[i][0], items[i][1], i === 0);
-      out.sync = function (cur) {
-        for (var k in out.btns) btnSel(out.btns[k], k === cur);
-      };
-      return out;
-    }
-    K.smSeg = segRow([['manual', T('Manual')], ['persegment', T('Per-Seg')], ['constant', T('Constant')]],
-      function (k) { cmd('mirv_filmmaker marker speedmode ' + k); });
-    K.tmSeg = segRow([['live', T('Live')], ['freeze', T('Freeze')]],
-      function (k) { cmd('mirv_filmmaker marker timing ' + k); });
-    // Aliases so the rest of the render hook's existing writes keep working.
-    K.sm = K.smSeg.btns.manual;
-    K.tm = K.tmSeg.btns.live;
+    // The path's tempo and timing as a read-out with a link to their one home, the Camera
+    // Editor's inspector (UI audit E7: they were set from four places).
+    K.pathRead = lbl(keyFooter, '', S.label, 12); K.pathRead.style.verticalAlign = 'center';
+    K.pathRead.style.whiteSpace = 'nowrap'; K.pathRead.style.marginRight = '8px';
+    K.pathEdit = btn(keyFooter, T('Edit path ›'), function () { cmd('mirv_filmmaker editor on'); }, S.accent);
 
     // =====================================================================
     var st = null;
@@ -1798,7 +1937,8 @@ R"TLJS(
     function rebuildTimelineDiamonds() {
       diamWrap.RemoveAndDeleteChildren();
       if (!st) return;
-      var t0 = st.tickMin, t1 = st.tickMax; if (t1 <= t0) t1 = t0 + 1;
+      var sp = viewSpan();
+      var t0 = sp.t0, t1 = sp.t1;
       // Half the rotated diagonal (14 * sqrt2 / 2) plus the border: the clamp margin that keeps
       // the first/last keys' full shape inside the strip instead of half a diamond off each end.
       var DIAM = 14, EDGE = DIAM * 0.7071 + 1;
@@ -1824,12 +1964,17 @@ R"TLJS(
       // right-clicking opens its shake menu on EVERY inspector tab: in SCENE KEYS they used to be
       // read-only, which read as "clicking the diamonds does nothing" whenever that tab was open.
       if (st.markers) for (var i = 0; i < st.markers.length; i++) (function (i) {
-        var x = frac(st.markers[i].tick, t0, t1) * TLW;
+        var mt = st.markers[i].tick;
+        if (mt < t0 - 0.5 || mt > t1 + 0.5) return;
+        var x = frac(mt, t0, t1) * TLW;
         var cx = Math.min(Math.max(x, EDGE), TLW - EDGE);
         var sel = (i === st.selected);
         diamond(diamWrap, cx, camCY, DIAM, sel, function () {
           cmd('mirv_filmmaker camtl select ' + i);
         }, function () {
+          // The key you right-click becomes the selected key, so the header's number and the
+          // menu's agree (UI audit T5, 2026-12).
+          if (i !== st.selected) cmd('mirv_filmmaker camtl select ' + i);
           openShakeMenu(i, cx);
         });
         if (shakeSettingFor(i)) {
@@ -1841,6 +1986,26 @@ R"TLJS(
           d.style.backgroundColor = '#10141aee';
         }
       })(i);
+      // Camera cut markers (teal bar + camera tag, Movie/CameraTracks.h).
+      var trCuts = (st.tracks && st.tracks.cuts) || [];
+      var trList = (st.tracks && st.tracks.list) || [];
+      for (var ci = 0; ci < trCuts.length; ci++) (function (c) {
+        if (c.tick < t0 - 0.5 || c.tick > t1 + 0.5) return;
+        var kx = Math.min(Math.max(frac(c.tick, t0, t1) * TLW, 2), TLW - 2);
+        var cname = (trList[c.track] && trList[c.track].name) ? trList[c.track].name : '?';
+        var bar = mk('Panel', diamWrap); bar.hittest = false;
+        bar.style.position = (kx - 1).toFixed(1) + 'px 0px 0px';
+        bar.style.width = '2px'; bar.style.height = '22px';
+        bar.style.backgroundColor = '#59d1b5ee';
+        var tag = mk('Panel', diamWrap); tag.hittest = true;
+        tag.style.position = Math.max(0, Math.min(TLW - 48, kx + 3)).toFixed(1) + 'px 2px 0px';
+        tag.style.height = '14px'; tag.style.paddingLeft = '4px'; tag.style.paddingRight = '4px';
+        tag.style.borderRadius = '2px'; tag.style.backgroundColor = '#0f2421ee';
+        tag.style.border = '1px solid #59d1b588';
+        var tl2 = lbl(tag, cname, '#59d1b5ff', 9); tl2.hittest = false;
+        tl2.style.fontWeight = 'bold'; tl2.style.whiteSpace = 'nowrap'; tl2.style.verticalAlign = 'center';
+        tag.SetPanelEvent('onactivate', function () { cmd('mirv_filmmaker camtl scrub ' + c.tick); });
+      })(trCuts[ci]);
       if (!sceneMode) return;
       var events = (st.sceneKeys && st.sceneKeys.events) || [];
       var selEv = (st.sceneKeys && st.sceneKeys.selectedEvent != null) ? st.sceneKeys.selectedEvent : -1;
@@ -1860,7 +2025,8 @@ R"TLJS(
       if (!st) return;
       var active = !!(st.renderRangeActive && st.renderInTick < st.renderOutTickExclusive);
       if (!active && (!st.renderInTick || !st.renderOutTickExclusive || st.renderInTick >= st.renderOutTickExclusive)) return;
-      var t0 = st.tickMin, t1 = st.tickMax; if (t1 <= t0) t1 = t0 + 1;
+      var spR = viewSpan();
+      var t0 = spR.t0, t1 = spR.t1;
       // This bar now spans the CAMERA PATH, not the demo, so a render range set somewhere else in
       // the demo simply has no position here. Drawing it anyway put the flags off-panel (or
       // pinned to an edge, implying a boundary that is not there). No overlap = nothing to draw;
@@ -1914,21 +2080,22 @@ R"TLJS(
       // The original design's caption is the constant word KEYFRAME -- it names the row, it is not a
       // readout. Which key is selected is already on the timeline (the lit diamond) and in
       // the ribbon's meta, and a caption that changes width shifts every button beside it.
-      K.kLabel.text = T('KEYFRAME');
+      K.kLabel.text = T('CAMERA KEY');
       K.del.visible = K.retime.visible = K.ease.visible = has;
+      var cur = st ? st.tick : 0, before = false, after = false, mks = (st && st.markers) || [];
+      for (var mi = 0; mi < mks.length; mi++) { if (mks[mi].tick < cur) before = true; if (mks[mi].tick > cur) after = true; }
+      // Dimmed, not hidden, at the first or last key, so the row does not shift.
+      K.prev.style.opacity = before ? '1' : '0.35'; K.next.style.opacity = after ? '1' : '0.35';
+      btnSel(K.pause, !!(st && st.pauseAfterCapture));
       K.ease.__lbl.text = T('Ease: {0}', EASE_LBL[(st && st.selEase) || 0]);
       K.spdLbl.text = T('Seg x{0}', (st && st.selSpeedMul != null ? st.selSpeedMul.toFixed(2) : '1.00'));
       var perSeg = (st && st.speedMode === 'Per-Segment');
       K.spdMinus.visible = K.spdPlus.visible = K.spdLbl.visible = (perSeg && has && !st.selIsLast);
-      // Segmented now: light the segment that IS the current value instead of relabelling a
-      // single cycle button. st.speedMode arrives capitalised ("PerSegment"), so it is folded to
-      // the key spelling the console takes.
-      // Light the segment that IS the current value. st.speedMode arrives capitalised
-      // ("PerSegment"), so it is folded to the key spelling the console takes.
+      // st.speedMode arrives in English ("Per-Segment"); only the text shown is translated.
       var smKey = String((st && st.speedMode) || 'manual').toLowerCase().replace(/[^a-z]/g, '');
-      if (smKey === 'perseg') smKey = 'persegment';
-      K.smSeg.sync(smKey);
-      K.tmSeg.sync(freeze ? 'freeze' : 'live');
+      var smText = smKey === 'constant' ? T('Constant') : smKey.indexOf('perseg') === 0 ? T('Per-Seg') : T('Manual');
+      var pathText = smText + '  ·  ' + (freeze ? T('Freeze') : T('Live'));
+      if (K.pathRead.text !== pathText) K.pathRead.text = pathText;
     }
 )TLJS"
 // Per-keyframe GTA V shake menu (right-click a diamond). Its own fragment; it owns its panels,
@@ -1956,7 +2123,9 @@ R"TLJS(
 	railWrap.style.width = contentW + 'px';
 	railBg.style.width = contentW + 'px';
 	headWrap.style.width = contentW + 'px';
-	lastTlSig = ''; lastRenderRangeSig = ''; // force relayout at new W
+	mmRow.style.width = contentW + 'px';
+	mmTrack.style.width = Math.max(120, contentW - MM_BTNS_W) + 'px';
+	lastTlSig = ''; lastRenderRangeSig = ''; lastMmSig = ''; // force relayout at new W
       } catch (e) { $.Msg('[camtl] applyLayout error: ' + e + '\n'); }
     }
 
@@ -2047,11 +2216,16 @@ R"TLJS(
         root.visible = false;
         return;
       }
-      applyHudView((hosted || cfgOpen) ? (st.hudView || 'full') : 'full');
+      // The MODULAR layout keeps the game HUD -- radar, player strip, money, weapons, ammo -- while
+      // Config or the Camera Editor is open: the game stays full screen with the windows floating
+      // over it, so hiding it on every open only took the match away (the owner's request).
+      // The Bone Picker wants the player clear of the gameplay HUD while it is open.
+      var hudViewNow = st.bonePicker ? 'hidden' : ((hosted || cfgOpen) && !st.modular) ? (st.hudView || 'full') : 'full';
+      applyHudView(hudViewNow);
       // Move the native CS2 gameplay HUD into the same preview rect as the rendered game.
       // This includes radar, score, player strip, health/ammo, inventory and death notices,
       // while excluding our editor/timeline chrome and the docked native demo bar.
-      applyGameHudViewport((hosted || cfgOpen) && !!st.hudScale && (st.hudView || 'full') !== 'hidden', st.previewRect);
+      applyGameHudViewport((hosted || cfgOpen) && !st.modular && !!st.hudScale && hudViewNow !== 'hidden', st.previewRect);
       // Native demo bar visibility: SHOWN in Regular Timeline mode (and in normal play); hidden when
       // a camera/graph overlay is up, our standalone panel is open, or a clean preview frame is
       // needed. Done up here -- BEFORE the hosted-layout early-return below -- so it never flashes
@@ -2135,7 +2309,7 @@ R"TLJS(
         + ' tab=' + (nativeMode ? 'native' : (st.open ? 'camera' : (st.graphExp ? 'graph' : '?')))
         + ' bar=' + (nativeBarVisible ? 1 : 0)
         + ' dock=' + Math.round(fitRowW) + '/' + fitK.toFixed(2)
-        + ' hudView=' + (((hosted || cfgOpen) ? (st.hudView || 'full') : 'full'))
+        + ' hudView=' + hudViewNow
         + ' hudScale=' + (st.hudScale ? 1 : 0)
         + ' rect=' + (st.previewRect ? JSON.stringify(st.previewRect) : '-'));
 
@@ -2185,6 +2359,7 @@ R"TLJS(
       // The scrubber has no mouse-move event to work from (nothing in this HUD context does), so it
       // is driven from the raw cursor the C++ side publishes on our state, once per frame.
       speedScrub.pump(st.mx || 0, st.my || 0, !!st.lmb);
+      pumpMiniMap(st.mx || 0, st.my || 0, !!st.lmb);
 
       var freeze = (st.timing === 'Freeze');
       tl.visible = true;
@@ -2198,7 +2373,8 @@ R"TLJS(
       hInfo.text = st.selected >= 0 ? T('{0}  ·  #{1} selected', keysText, st.selected + 1) : keysText;
       if (!clearConfirm) { clearBtn.__lbl.text = T('Clear'); clearBtn.__lbl.style.color = S.value; }
 
-      var t0 = st.tickMin, t1 = st.tickMax; if (t1 <= t0) t1 = t0 + 1;
+      var spR = viewSpan();
+      var t0 = spR.t0, t1 = spR.t1;
       scrubT0 = t0; scrubT1 = t1;
       var shownTick = activeTick();
       var headFrac = clamp01((shownTick - t0) / (t1 - t0));
@@ -2226,12 +2402,10 @@ R"TLJS(
       // Segmented Linear|Smooth reflects the path's EFFECTIVE mode, so a change made in the graph
       // shows here the same frame -- and a Smooth that the path cannot actually run says so
       // rather than sitting lit over linear motion.
-      btnSel(interpLin, st.interp === 'Linear');
-      btnSel(interpSmooth, st.interp !== 'Linear');
+      var interpText = st.interp === 'Linear' ? T('Linear') : T('∿ Smooth');
+      if (interpRead.text !== interpText) interpRead.text = interpText;
+      interpRead.style.color = st.interpDegraded ? S.hint : (st.interp === 'Linear' ? S.value : S.accent);
       btnSel(cacheBtn, !!st.scrubCache);
-      interpSmooth.__lbl.text = T('∿ Smooth');
-      interpSmooth.__lbl.style.color = st.interpDegraded ? S.hint
-        : (interpSmooth.__sel ? S.accent : S.value);
 	// The shake set is part of the signature: the diamonds carry the "has a shake" dot, so adding
 	// or clearing one has to relayout them, not just repaint the menu.
 	var shakeSig = (st.shakes || []).map(function (z) { return z.i + '.' + z.s; }).join(',');
@@ -2239,12 +2413,15 @@ R"TLJS(
 	  ? st.sceneKeys.events.map(function (e) { return e.tick + '.' + ((e.fields && e.fields.length) || 0); }).join(',')
 	  : '';
 	var sceneSel = (st.sceneKeys && st.sceneKeys.selectedEvent != null) ? st.sceneKeys.selectedEvent : -1;
-	var sig = st.tickMin + ':' + st.tickMax + ':' + st.selected + ':'
+	var cutSig = ((st.tracks && st.tracks.cuts) || []).map(function (c) { return c.tick + '.' + c.track; }).join(',');
+	var viewSig = viewF0.toFixed(4) + ':' + viewF1.toFixed(4);
+	var sig = st.tickMin + ':' + st.tickMax + ':' + viewSig + ':' + st.selected + ':'
 	  + (st.markers ? st.markers.map(function (m) { return m.tick; }).join(',') : '')
-	  + ':' + shakeSig + ':' + (st.uiEditorInspector || '') + ':' + sceneEvSig + ':' + sceneSel;
+	  + ':' + shakeSig + ':' + cutSig + ':' + (st.uiEditorInspector || '') + ':' + sceneEvSig + ':' + sceneSel;
 	if (sig !== lastTlSig) { lastTlSig = sig; rebuildTimelineDiamonds(); }
-	var rSig = (st.renderInTick||0) + ':' + (st.renderOutTickExclusive||0) + ':' + (st.tickMin||0) + ':' + (st.tickMax||0);
+	var rSig = (st.renderInTick||0) + ':' + (st.renderOutTickExclusive||0) + ':' + (st.tickMin||0) + ':' + (st.tickMax||0) + ':' + viewSig;
 	if (rSig !== lastRenderRangeSig) { lastRenderRangeSig = rSig; rebuildRenderRangeHandles(); }
+      renderMiniMap(shownTick);
 
       updateKeys(freeze);
       renderShakeMenu(); // keeps the open menu in step with what the engine actually stored
@@ -2267,7 +2444,13 @@ R"TLJS(
       var idx = parseInt(i, 10);
       if (!isFinite(idx)) idx = 0;
       if (!st || !st.markers || idx < 0 || idx >= st.markers.length) return 'no such key';
-      openShakeMenu(idx, 200);
+      // At the key's own diamond, the same frac math rebuildTimelineDiamonds uses, not a fixed x:
+      // a fixed 200 opened the menu far from its key (UI audit T5, 2026-12).
+      var kt0 = st.tickMin, kt1 = st.tickMax; if (kt1 <= kt0) kt1 = kt0 + 1;
+      var kEdge = 14 * 0.7071 + 1;
+      var kx = Math.min(Math.max(frac(st.markers[idx].tick, kt0, kt1) * TLW, kEdge), TLW - kEdge);
+      cmd('mirv_filmmaker camtl select ' + idx);
+      openShakeMenu(idx, kx);
       if (listOpen === undefined || String(listOpen) !== '0') {
         shakeListOpen = true;
         renderShakeMenu();
@@ -2283,6 +2466,7 @@ R"TLJS(
       var n = parseInt(w, 10);
       dockInspWOverride = (isFinite(n) && n > 0) ? n : 0;
     };
+    api.closeShakeMenu = function () { closeShakeMenu(); return 'ok'; };
     api.wheel = function (notches) {
       var n = parseInt(notches, 10);
       if (!isFinite(n) || n === 0) return;

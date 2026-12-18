@@ -364,7 +364,26 @@ R"MHJS(
     // AND the player's radar scale. Recomputed each render (cheap; only writes the
     // style when the value actually changes).
     var kGap = 105;           // gap between the minimap bottom and the controls card
-    var lastTop = -1, lastLeft = -1, lastRight = -1, posTries = 0;
+    var lastTop = -1, lastLeft = -1, lastRight = -1, lastRightTop = -1, posTries = 0;
+    var lastDirectorCovered = false;
+    // True while a MODULAR window (ModuleWindowJs.h registers each in $.MvmWins, and answers false
+    // outside the MODULAR layout) covers any corner or the middle of the director card.
+    function directorCovered() {
+      if (!$.MvmWins) return false;
+      var r = cardRight.GetPositionWithinWindow ? cardRight.GetPositionWithinWindow() : null;
+      var w = cardRight.actuallayoutwidth || 0, h = cardRight.actuallayoutheight || 0;
+      if (!r || !(w > 0) || !(h > 0) || !isFinite(r.x) || !isFinite(r.y)) return false;
+      var pts = [[r.x + 2, r.y + 2], [r.x + w - 2, r.y + 2], [r.x + 2, r.y + h - 2],
+                 [r.x + w - 2, r.y + h - 2], [r.x + w / 2, r.y + h / 2]];
+      for (var k in $.MvmWins) {
+        for (var i = 0; i < pts.length; i++) {
+          var hit = false;
+          try { hit = !!$.MvmWins[k].hit(pts[i][0], pts[i][1]); } catch (e) { hit = false; }
+          if (hit) return true;
+        }
+      }
+      return false;
+    }
     function positionControlsCard() {
       var rsy = root.actualuiscale_y || 1, rsx = root.actualuiscale_x || 1;
       var rootTop = (root.actualyoffset || 0) / rsy;
@@ -401,6 +420,24 @@ R"MHJS(
       if (left !== lastLeft) { cardLeft.style.marginLeft = left + 'px'; lastLeft = left; }
       // Mirror the SAME inset to the director card so left/right spacing is even.
       if (left !== lastRight) { cardRight.style.marginRight = left + 'px'; lastRight = left; }
+      // MODULAR layout: the workspace header runs along the top of the screen, so the director card
+      // starts under it instead of behind it.
+      var hdr = $('#MvmHeaderRoot'), hdrTop = 4;
+      if (hdr && hdr.visible && hdr.GetChildCount && hdr.GetChildCount() > 0) {
+        var band = hdr.GetChild(0), bsy = band.actualuiscale_y || 1;
+        var bh = (band.actuallayoutheight || 0) / bsy;
+        if (bh > 0 && isFinite(bh)) hdrTop = Math.round(bh) + 8;
+      }
+      if (hdrTop !== lastRightTop) { cardRight.style.marginTop = hdrTop + 'px'; lastRightTop = hdrTop; }
+      // MODULAR layout: a CONFIG or Camera Editor window moved over the director card used to leave
+      // the card's edges poking out around it (UI audit P5, 2026-12). The window wins: the card
+      // steps back while any window covers it and returns when it is clear. Opacity, not
+      // `visible`, so the card keeps its layout to be measured again next frame.
+      var covered = directorCovered();
+      if (covered !== lastDirectorCovered) {
+        lastDirectorCovered = covered;
+        cardRight.style.opacity = covered ? '0' : '1';
+      }
       cardLeft.visible = true; // placed -> safe to show
     }
 
@@ -413,10 +450,10 @@ R"MHJS(
     mkControl(secControls, K('demo.back', '←') + ' / ' + K('demo.forward', '→'), T('Skip 5s'));
     mkControl(secControls, K('xray', 'X'), T('X-ray on / off'));
     // --- camera-marker / dolly path (BO2-style) ---
-    mkControl(secControls, K('marker.place', 'K'), T('Place camera marker'));
+    mkControl(secControls, K('marker.place', 'K'), T('Place a camera key'));
     mkControl(secControls, K('path.play', 'J'), T('Play / stop camera path'));
-    mkControl(secControls, K('marker.delete', 'L'), T('Delete marker (aim at it)'));
-    mkControl(secControls, K('marker.edit', 'F'), T('Edit marker (aim at it)'));
+    mkControl(secControls, K('marker.delete', 'L'), T('Delete camera key (aim at it)'));
+    mkControl(secControls, K('marker.edit', 'F'), T('Edit camera key (aim at it)'));
 
     function f1(n) { return (Math.round(n * 10) / 10).toFixed(1); }
     function setOnOff(lbl, b) { lbl.text = b ? T('ON') : T('OFF'); lbl.style.color = b ? S.on : S.off; }

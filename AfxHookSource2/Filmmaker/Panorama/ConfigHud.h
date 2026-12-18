@@ -92,6 +92,9 @@ private:
 	void* FindRoot();
 	bool BuildIfNeeded();
 	void Teardown();
+	// Close in the demo workspace: hide the built panel instead of deleting it, so the next open
+	// (a switch back from the Camera Editor) skips the ~250 ms rebuild. See $.ConfigHud.park.
+	void Park();
 	void DispatchWheel(); // main thread: drain the queue into the panel's JS
 	void DispatchChars(); // main thread: drain typed numeric input into the panel's JS
 	void UpdateTextCapture();
@@ -118,6 +121,7 @@ private:
 	short m_symViewEdit = -1;      // "viewedit" -- ConfigHudPropsGizmoJs.h, the ENVIRONMENT tab is up
 	short m_symWinRect = -1;       // "winrect" -- ModuleWindowJs.h, the MODULAR window in client px
 	short m_symWinFront = -1;      // "winfront" -- "1" while it is the window drawn on top
+	short m_symGraphRect = -1;     // "graphrect" -- ConfigHudNodesTabJs.h, the node graph window in client px
 	// Last preview rect parsed from the JS-published "previewrect" (normalised window fractions).
 	bool m_previewValid = false;
 	bool m_demoScaleActive = false;
