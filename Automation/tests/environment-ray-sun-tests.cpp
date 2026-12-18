@@ -2,9 +2,13 @@
 #include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentRaySun.h"
 #include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentCasterMath.h"
 #include <d3d11.h>
+#include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <string>
 #include <cstdint>
 #include <iostream>
 #include <vector>
@@ -33,7 +37,7 @@ Matrix MakeOrthoClipToWorld() {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     ComPtr<IDXGIFactory6> factory;
     Check(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))), "CreateDXGIFactory1");
 
@@ -45,6 +49,11 @@ int main() {
         if (factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
                                                 IID_PPV_ARGS(&cand)) == DXGI_ERROR_NOT_FOUND)
             break;
+        ComPtr<ID3D12Device> rayDevice;
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5 caps{};
+        if (FAILED(D3D12CreateDevice(cand.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&rayDevice))) ||
+            FAILED(rayDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &caps, sizeof(caps))) ||
+            caps.RaytracingTier < D3D12_RAYTRACING_TIER_1_1) continue;
         D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
         if (SUCCEEDED(D3D11CreateDevice(cand.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
                                         D3D11_SDK_VERSION, &device, &fl, &ctx))) {
@@ -53,7 +62,7 @@ int main() {
         }
     }
     if (!device) {
-        std::cerr << "SKIP: No D3D11 hardware adapter available\n";
+        std::cerr << "SKIP: No DXR 1.1 hardware adapter available\n";
         return 77;
     }
 
@@ -136,11 +145,8 @@ int main() {
         ctx.Get(), depthSrv.Get(), W, H, 1, /*reversedDepth=*/true, vp, clipToWorld,
         camera, sunDir, /*tanHalfAngle=*/0.0f, mesh, streams);
 
-    if (!visSrv) {
-        std::cerr << "SKIP: DXR sun visibility unavailable (" << DxrSunStatus() << ")\n";
-        EndRaySun();
-        return 77;
-    }
+    Check(visSrv != nullptr, "DXR visibility failed on supported adapter");
+    Check(DxrSunStatus().find("effectiveSamples=1 ") != std::string::npos, "hard sun uses one ray");
 
     ComPtr<ID3D11Resource> visRes;
     visSrv->GetResource(&visRes);
@@ -180,6 +186,80 @@ int main() {
 
     ctx->Unmap(staging.Get(), 0);
     std::string status = DxrSunStatus();
+    for (auto &v : dynVerts) v.y += 50;
+    ctx->UpdateSubresource(dynBuf.Get(), 0, nullptr, dynVerts.data(), 0, 0);
+    visSrv = RaySunVisibility(ctx.Get(), depthSrv.Get(), W, H, 1, true, vp, clipToWorld,
+        camera, sunDir, 0.04f, mesh, streams, true, {0, -60, 30}, {0, -60, 23});
+    Check(visSrv != nullptr && DxrSunStatus().find("effectiveSamples=4 ") != std::string::npos, "soft sun");
+    visRes.Reset();
+    visSrv->GetResource(&visRes);
+    ctx->CopyResource(staging.Get(), visRes.Get());
+    Check(SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "read moving caster");
+    Check(pixelAt(25, 64).first >= 245 && pixelAt(25, 32).first <= 10, "moving caster updates");
+    Check(pixelAt(64, 102).first < 200, "first person shadow");
+    ctx->Unmap(staging.Get(), 0);
+    // The shared actor buffer can hold 87,381 complete triangles. A crowded
+    // frame must request the raster path, with a diagnostic for every omission.
+    std::vector<Vec3> crowded(262146, Vec3{0,0,0});
+    bd.ByteWidth = UINT(crowded.size() * sizeof(Vec3));
+    D3D11_SUBRESOURCE_DATA crowdInit{crowded.data(), 0, 0};
+    ComPtr<ID3D11Buffer> crowd;
+    Check(SUCCEEDED(device->CreateBuffer(&bd, &crowdInit, &crowd)), "crowd buffer");
+    Check(!RaySunVisibility(ctx.Get(), depthSrv.Get(), W, H, 1, true, vp, clipToWorld,
+        camera, sunDir, 0, mesh, {{crowd.Get(), UINT(crowded.size())}, streams.front()}), "overflow fallback");
+    Check(DxrSunStatus().find("skippedDynTris=3 ") != std::string::npos, "omitted triangle count");
+    auto nextMap = std::make_shared<OcclusionMesh>(*mesh);
+    vp.Width = vp.Height = 64;
+    Check(RaySunVisibility(ctx.Get(), depthSrv.Get(), 64, 64, 1, true, vp, clipToWorld,
+        camera, sunDir, 0, nextMap) != nullptr, "map change and resize");
+    Check(DxrSunStatus().find("skippedDynTris=0 ") != std::string::npos &&
+          DxrSunStatus().find("error=") == std::string::npos, "recovered from fallback");
+    if (argc == 2 && std::string(argv[1]) == "--benchmark") {
+        // Time completed frames, including shared-resource handoff and CPU
+        // submission. This tiny synthetic scene measures resolution scaling.
+        using Clock = std::chrono::steady_clock;
+        D3D11_QUERY_DESC doneDesc{D3D11_QUERY_EVENT, 0};
+        ComPtr<ID3D11Query> done;
+        Check(SUCCEEDED(device->CreateQuery(&doneDesc, &done)), "completion query");
+        for (UINT width : {1920u, 3840u}) {
+            const UINT height = width * 9 / 16;
+            td.Width = width;
+            td.Height = height;
+            std::vector<float> plane(width * height, 1.0f);
+            D3D11_SUBRESOURCE_DATA data{plane.data(), width * UINT(sizeof(float)), 0};
+            ComPtr<ID3D11Texture2D> surface;
+            ComPtr<ID3D11ShaderResourceView> depth;
+            Check(SUCCEEDED(device->CreateTexture2D(&td, &data, &surface)), "benchmark surface");
+            Check(SUCCEEDED(device->CreateShaderResourceView(surface.Get(), nullptr, &depth)), "benchmark depth");
+            vp.Width = float(width);
+            vp.Height = float(height);
+            for (unsigned samples : {1u, 4u, 8u}) {
+                SetDxrSunSamples(samples);
+                std::vector<double> times;
+                for (int frame = -5; frame < 40; ++frame) {
+                    const auto start = Clock::now();
+                    Check(RaySunVisibility(ctx.Get(), depth.Get(), width, height, 1, true, vp, clipToWorld,
+                        camera, sunDir, 0.04f, nextMap, streams) != nullptr, "benchmark dispatch");
+                    ctx->End(done.Get());
+                    ctx->Flush();
+                    HRESULT hr;
+                    while ((hr = ctx->GetData(done.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE)
+                        Check(Clock::now() - start < std::chrono::seconds(5), "benchmark timeout");
+                    Check(hr == S_OK, "benchmark completion");
+                    if (frame >= 0)
+                        times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+                }
+                Check(DxrSunStatus().find("effectiveSamples=" + std::to_string(samples) + " ") != std::string::npos,
+                      "benchmark sample count");
+                std::sort(times.begin(), times.end());
+                std::cout << "DXR " << width << "x" << height << " samples=" << samples
+                          << " medianMs=" << (times[19] + times[20]) / 2 << " p95Ms=" << times[37] << std::endl;
+            }
+        }
+    }
+    SetDxrSunEnabled(false);
+    Check(!RaySunVisibility(ctx.Get(), depthSrv.Get(), 64, 64, 1, true, vp, clipToWorld,
+        camera, sunDir, 0, nextMap), "disabled DXR uses raster fallback");
     EndRaySun();
 
     std::cout << "DXR Sun Test [" << status << "]:\n"

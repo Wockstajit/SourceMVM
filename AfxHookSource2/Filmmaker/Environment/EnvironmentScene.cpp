@@ -1734,6 +1734,7 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                 " environment wind-view [on|off|map|<units across>] - show the live wind gusts (Gusts) from above: buildings red, fast air blue, blown mist white\n"
                 " environment groundfog-dump - save the ground fog field (where players pushed it) to the debug log folder\n"
                 " environment mapinfo [rain|ripple|ripdir|wet|drying|trace <value>] - read/write the map's native weather\n"
+                " environment dxr-sun on|off|toggle|status|samples <1..16> - hardware sun visibility\n"
                 " environment trace-probe - test hardware geometry tracing (debug log)\n"
                 " environment particle-shadows [0|1] - temporary smoke shadow A/B control\n"
                 " environment texture <id> albedo|normal|roughness <asset-name or ->\n"
@@ -1936,14 +1937,17 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                 SetDxrSunEnabled(!DxrSunEnabled());
             } else if (sub == "samples") {
                 required(5);
-                const int n = std::atoi(arg(4).c_str());
+                const auto value = arg(4);
+                const int n = value.size() <= 2 && value.find_first_not_of("0123456789") == std::string::npos
+                    ? std::atoi(value.c_str()) : 0;
                 if (n < 1 || n > 16)
                     throw std::runtime_error("dxr-sun samples must be 1..16");
                 SetDxrSunSamples(unsigned(n));
             } else if (sub != "status") {
-                throw std::runtime_error("Usage: mirv_env dxr-sun [on|off|toggle|status|samples <1..16>]");
+                throw std::runtime_error("Usage: mirv_filmmaker environment dxr-sun [on|off|toggle|status|samples <1..16>]");
             }
             g_message = "DXR sun visibility: " + DxrSunStatus();
+            advancedfx::Message("%s\n", g_message.c_str());
             return;
         }
         if (op == "reload-geometry") {

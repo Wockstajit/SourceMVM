@@ -193,13 +193,13 @@ struct CutoutBatchGpu {
 };
 static_assert(sizeof(CutoutBatchGpu) == 32, "CutoutBatchGpu layout");
 
-std::atomic<bool> g_enabled{true};
+std::atomic<bool> g_enabled{false};
 std::atomic<unsigned> g_samples{8};
-std::mutex g_statusMutex;
+std::recursive_mutex g_statusMutex;
 std::string g_lastError;
 
 void SetLastError(const std::string &msg) {
-    std::lock_guard<std::mutex> lock(g_statusMutex);
+    std::lock_guard<std::recursive_mutex> lock(g_statusMutex);
     g_lastError = msg;
 }
 
@@ -289,10 +289,14 @@ struct State {
     ComPtr<ID3D12Resource> tlasScratch;
     ComPtr<ID3D12Resource> tlasInstances;
 
-    const OcclusionMesh *builtMesh = nullptr;
+    std::shared_ptr<const OcclusionMesh> builtMesh;
     size_t builtTriangles = 0;
     size_t builtCutoutTriangles = 0;
     size_t lastDynamicTriangles = 0;
+    size_t skippedDynamicTriangles = 0;
+    unsigned effectiveSamples = 0;
+    bool lastTraceSucceeded = false;
+    bool failedSubmission = false;
     bool builtUsingVisual = false;
     bool lastHasFirstPersonHead = false;
 
@@ -305,19 +309,33 @@ struct State {
     std::string adapterName;
 
     ~State() {
-        WaitIdle();
-        if (fenceEvent) {
-            CloseHandle(fenceEvent);
-            fenceEvent = nullptr;
-        }
+        Drain();
+        if (fenceEvent) CloseHandle(fenceEvent);
     }
 
+    // The same allocator and shared textures are reused. Never submit another
+    // D3D11 signal on this timeline until the preceding D3D12 work is complete.
     void WaitIdle() {
-        if (queue && sharedFenceD3D12 && fenceEvent && fenceValue > 0) {
-            if (sharedFenceD3D12->GetCompletedValue() < fenceValue) {
-                sharedFenceD3D12->SetEventOnCompletion(fenceValue, fenceEvent);
-                WaitForSingleObject(fenceEvent, 2000);
-            }
+        if (!sharedFenceD3D12 || !lastD3D12Submitted) return;
+        auto complete = [&]() {
+            const auto value = sharedFenceD3D12->GetCompletedValue();
+            if (value == UINT64_MAX) throw std::runtime_error("DXR device removed");
+            return value >= lastD3D12Submitted;
+        };
+        if (complete()) return;
+        Require(sharedFenceD3D12->SetEventOnCompletion(lastD3D12Submitted, fenceEvent), "Register DXR completion");
+        const DWORD result = WaitForSingleObject(fenceEvent, 2000);
+        if (result != WAIT_OBJECT_0 || !complete())
+            throw std::runtime_error(result == WAIT_TIMEOUT ? "DXR fence timeout" : "DXR fence wait failed");
+    }
+
+    // Temporary build buffers and device teardown cannot fall through a timed
+    // wait. D3D12 blocks on a null event until completion or device removal.
+    void Drain() noexcept {
+        if (!sharedFenceD3D12 || !lastD3D12Submitted) return;
+        while (sharedFenceD3D12->GetCompletedValue() < lastD3D12Submitted) {
+            if (FAILED(sharedFenceD3D12->SetEventOnCompletion(lastD3D12Submitted, nullptr)))
+                Sleep(1);
         }
     }
 
@@ -714,6 +732,7 @@ struct State {
                 const UINT64 hFence = ++fenceValue;
                 Require(queue->Signal(sharedFenceD3D12.Get(), hFence), "Signal fence (head BLAS)");
                 lastD3D12Submitted = hFence;
+                Drain();
                 WaitIdle();
             }
 
@@ -890,7 +909,7 @@ struct State {
         }
     }
 
-    bool EnsureStaticGeometry(const OcclusionMesh *mesh) {
+    bool EnsureStaticGeometry(const std::shared_ptr<const OcclusionMesh> &mesh) {
         if (!mesh)
             return false;
         const bool hasVisual = mesh->visual && mesh->visual->renderGeometry &&
@@ -1059,6 +1078,7 @@ struct State {
             const UINT64 buildFence = ++fenceValue;
             Require(queue->Signal(sharedFenceD3D12.Get(), buildFence), "Signal fence (static BLAS)");
             lastD3D12Submitted = buildFence;
+            Drain();
             WaitIdle();
 
             staticBlas = std::move(newStaticBlas);
@@ -1079,6 +1099,7 @@ struct State {
 } // namespace
 
 void BeginRaySun(ID3D11Device *device) {
+    std::lock_guard<std::recursive_mutex> lock(g_statusMutex);
     EndRaySun();
     if (!device)
         return;
@@ -1086,8 +1107,12 @@ void BeginRaySun(ID3D11Device *device) {
 }
 
 void EndRaySun() {
-    state.WaitIdle();
+    std::lock_guard<std::recursive_mutex> lock(g_statusMutex);
+    state.Drain();
+    if (state.fenceEvent) CloseHandle(state.fenceEvent);
+    state.fenceEvent = nullptr;
     state = State{};
+    g_lastError.clear();
 }
 
 void SetDxrSunEnabled(bool enabled) { g_enabled.store(enabled, std::memory_order_relaxed); }
@@ -1099,11 +1124,14 @@ void SetDxrSunSamples(unsigned samples) {
 unsigned DxrSunSamples() { return g_samples.load(std::memory_order_relaxed); }
 
 std::string DxrSunStatus() {
-    std::lock_guard<std::mutex> lock(g_statusMutex);
+    std::lock_guard<std::recursive_mutex> lock(g_statusMutex);
     std::ostringstream oss;
     oss << "enabled=" << (DxrSunEnabled() ? "on" : "off")
         << " ready=" << (state.d3d12Ready ? 1 : 0)
         << " samples=" << DxrSunSamples()
+        << " effectiveSamples=" << state.effectiveSamples
+        << " mode=" << (DxrSunEnabled() && state.lastTraceSucceeded ? "dxr" : "raster")
+        << " skippedDynTris=" << state.skippedDynamicTriangles
         << " visualGeo=" << (state.builtUsingVisual ? 1 : 0)
         << " staticTris=" << state.builtTriangles
         << " cutoutTris=" << state.builtCutoutTriangles
@@ -1135,6 +1163,12 @@ ID3D11ShaderResourceView *RaySunVisibility(
     Vec3 firstPersonHead,
     Vec3 firstPersonNeck) {
 
+    std::lock_guard<std::recursive_mutex> lock(g_statusMutex);
+    state.lastTraceSucceeded = false;
+    state.effectiveSamples = 0;
+    state.lastDynamicTriangles = 0;
+    state.skippedDynamicTriangles = 0;
+    if (state.failedSubmission) return nullptr;
     if (!DxrSunEnabled() || !immediate || !depthSrv || !occlusion || width == 0 || height == 0)
         return nullptr;
 
@@ -1152,9 +1186,16 @@ ID3D11ShaderResourceView *RaySunVisibility(
 
     if (!state.InitD3D12())
         return nullptr;
+    try {
+        state.WaitIdle();
+    } catch (const std::exception &e) {
+        SetLastError(e.what());
+        state.failedSubmission = true;
+        return nullptr;
+    }
     if (!state.EnsureTargets(width, height))
         return nullptr;
-    if (!state.EnsureStaticGeometry(occlusion.get()))
+    if (!state.EnsureStaticGeometry(occlusion))
         return nullptr;
 
     ComPtr<ID3D11DeviceContext4> ctx4;
@@ -1212,15 +1253,20 @@ ID3D11ShaderResourceView *RaySunVisibility(
                 continue;
             UINT room = kMaxDynVerts - dynVertCount;
             room -= room % 3;
-            if (room < 3)
-                break;
+            if (room < 3) {
+                state.skippedDynamicTriangles += s.vertexCount / 3;
+                continue;
+            }
             UINT take = std::min(s.vertexCount, room);
             take -= take % 3;
             if (take < 3)
                 continue;
             ID3D11ShaderResourceView *streamSrv = state.StreamSrv(s.buffer);
-            if (!streamSrv)
+            if (!streamSrv) {
+                state.skippedDynamicTriangles += s.vertexCount / 3;
                 continue;
+            }
+            state.skippedDynamicTriangles += (s.vertexCount - take) / 3;
             PackParams pp{dynVertCount, take, 0, 0};
             immediate->UpdateSubresource(state.packDynCb.Get(), 0, nullptr, &pp, 0, 0);
             immediate->CSSetShaderResources(0, 1, &streamSrv);
@@ -1250,6 +1296,13 @@ ID3D11ShaderResourceView *RaySunVisibility(
     if (prevUav)
         prevUav->Release();
 
+    if (state.skippedDynamicTriangles) {
+        // A partial BLAS makes shadows depend on actor submission order. The
+        // caller still owns the raster atlas and can shade this entire frame.
+        SetLastError("Incomplete dynamic casters, using raster for this frame");
+        return nullptr;
+    }
+
     // Copy resolved positions (and used rows of dynamic vertices) into shared textures
     immediate->CopyResource(state.posSharedD3D11.Get(), state.posPrivateD3D11.Get());
     if (dynVertCount >= 3) {
@@ -1269,13 +1322,6 @@ ID3D11ShaderResourceView *RaySunVisibility(
 
     // 2. D3D12: unpack dynamic actors, build dynamic BLAS + 3-instance TLAS, trace & filter
     try {
-        if (state.lastD3D12Submitted > 0 &&
-            state.sharedFenceD3D12->GetCompletedValue() < state.lastD3D12Submitted) {
-            Require(state.sharedFenceD3D12->SetEventOnCompletion(state.lastD3D12Submitted, state.fenceEvent),
-                    "SetEventOnCompletion(prev frame)");
-            WaitForSingleObject(state.fenceEvent, 2000);
-        }
-
         Require(state.queue->Wait(state.sharedFenceD3D12.Get(), d3d11ReadyValue), "D3D12 Queue::Wait");
         Require(state.allocator->Reset(), "Reset allocator");
         Require(state.list->Reset(state.allocator.Get(), nullptr), "Reset command list");
@@ -1408,7 +1454,7 @@ ID3D11ShaderResourceView *RaySunVisibility(
         rc.cameraBias[3] = 0.45f;
         rc.dims[0] = width;
         rc.dims[1] = height;
-        rc.dims[2] = DxrSunSamples();
+        rc.dims[2] = state.effectiveSamples = rc.sunDirTan[3] <= 1e-5f ? 1u : DxrSunSamples();
         rc.dims[3] = 16384;
 
         state.list->SetPipelineState(state.tracePso.Get());
@@ -1455,8 +1501,11 @@ ID3D11ShaderResourceView *RaySunVisibility(
         state.lastD3D12Submitted = d3d12DoneValue;
         Require(ctx4->Wait(state.sharedFenceD3D11.Get(), d3d12DoneValue), "D3D11 Context::Wait");
 
+        state.lastTraceSucceeded = true;
+        SetLastError("");
         return state.visSharedSrv.Get();
     } catch (const std::exception &e) {
+        state.failedSubmission = true;
         SetLastError(e.what());
         return nullptr;
     }

@@ -1,5 +1,17 @@
 # Whole-map relighting from authored map lights
 
+## Hardware ray-traced sun visibility
+
+Hardware visibility is opt-in. Use `mirv_filmmaker environment dxr-sun on` to enable it,
+`mirv_filmmaker environment dxr-sun samples 4` to request four samples for a soft sun,
+and `mirv_filmmaker environment dxr-sun off` to return to raster shadows. The sample
+range is 1–16. A hard sun needs one direction regardless of the requested count.
+
+Check `mirv_filmmaker environment dxr-sun status` after rendering. `enabled` records
+the request and `mode` reports whether the last trace succeeded. Check `effectiveSamples`,
+`skippedDynTris` and `error` when the result differs from the request. Frames that exceed
+the dynamic geometry budget use raster shadows so the scene retains all its casters.
+
 ## Current verification boundary
 
 Standing-shot captures show warm gun illumination with no thin metallic outline.
@@ -30,15 +42,14 @@ first person, a capsule for the viewer's head and neck. The rays spread over the
 edges soften with distance from the caster, and a 5×5 depth- and normal-aware filter removes the
 noise. The trace runs in D3D12 on textures shared with the game's D3D11 device.
 
-It is on by default with 8 samples a pixel. When the adapter has no DXR 1.1, the map has no
-occlusion mesh yet, or a trace fails, the frame uses the raster cascade path above.
+When the adapter has no DXR 1.1, the map has no occlusion mesh yet, the dynamic casters overflow
+the shared actor buffer, or a trace fails, the frame uses the raster cascade path above.
+With `mvm_debug` running, the log gets an `environment.sunvis.dxr` status line every 3 seconds.
 
-- `mirv_env dxr-sun on|off|toggle` switches it; `mirv_env dxr-sun status` reports the state.
-- `mirv_env dxr-sun samples <1..16>` sets the rays per pixel.
-- With `mvm_debug` running, the log gets an `environment.sunvis.dxr` status line every 3 seconds.
-
-`EnvironmentRaySunTests` checks the trace on a real device and skips (exit code 77) where DXR 1.1
-is missing, as on the CI runners.
+`EnvironmentRaySunTests` checks the trace on a real device and skips (exit code 77) where no
+adapter has DXR 1.1, as on the CI runners. On an adapter that has it, a failed trace fails the
+test. `EnvironmentRaySunTests --benchmark` also prints median and p95 frame times at 1080p and
+2160p for 1, 4 and 8 samples.
 
 Stained-glass beams use a pane-aligned oblique near plane and a general affine inverse for
 cluster bounds. Owned local-shadow guards enforce valid atlas occlusion even when a native
