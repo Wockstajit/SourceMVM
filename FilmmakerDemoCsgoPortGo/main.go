@@ -1,9 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"hash/crc32"
@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/golang/snappy"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -109,7 +110,8 @@ func writeEntityFields(w *bitWriter, updates []fieldUpdate) error {
 
 	// Source 2 PacketEntities encodes ALL field paths first (ending with FieldPathEncodeFinish),
 	// followed by ALL field values in the exact same order.
-	cur := []int{-1}
+	cur := make([]int, 1, 8)
+	cur[0] = -1
 	for _, u := range dedup {
 		if err := w.writeFieldPathTransition(&cur, u.path); err != nil {
 			return err
@@ -233,6 +235,7 @@ type playerSnap struct {
 	armor      int
 	helmet     bool
 	defuser    bool
+	defusing   bool
 	duckAmount float32
 	viewHeight float32
 	flashTime  float32
@@ -405,7 +408,17 @@ func readCameraZoom(entity st3.Entity) cameraZoom {
 	return cameraZoom{uint32(fov.IntVal), uint32(start.IntVal), changed.FloatVal, rate.FloatVal}
 }
 
-func readWeaponItem(entity st3.Entity) weaponItem {
+type weaponEntityKey struct {
+	id, serial int
+}
+
+func readWeaponItem(entity st3.Entity, cache map[weaponEntityKey]weaponItem) weaponItem {
+	key := weaponEntityKey{id: entity.ID(), serial: entity.SerialNum()}
+	if cache != nil {
+		if cached, ok := cache[key]; ok {
+			return cached
+		}
+	}
 	read := func(path string) st3.PropertyValue {
 		value, _ := entity.PropertyValue(path)
 		return value
@@ -461,10 +474,13 @@ func readWeaponItem(entity st3.Entity) weaponItem {
 			})
 		}
 	}
+	if cache != nil {
+		cache[key] = result
+	}
 	return result
 }
 
-func readWeaponSnap(weapon *common3.Equipment, team common3.Team, classes map[string]int32) weaponSnap {
+func readWeaponSnap(weapon *common3.Equipment, team common3.Team, classes map[string]int32, itemCache map[weaponEntityKey]weaponItem) weaponSnap {
 	if weapon == nil || weapon.Entity == nil {
 		return weaponSnap{}
 	}
@@ -474,7 +490,7 @@ func readWeaponSnap(weapon *common3.Equipment, team common3.Team, classes map[st
 		weaponClass: class, weaponDef: definition, weaponClip: max(weapon.AmmoInMagazine(), 0),
 		// Keep slots below 401 reserved for players, map entities and projectiles.
 		weaponIndex: 401 + int32(entity.ID()), weaponSerial: 1 + int32(entity.SerialNum()),
-		weaponItem: readWeaponItem(entity),
+		weaponItem: readWeaponItem(entity, itemCache),
 	}
 	if weapon.Class() == common3.EqClassGrenade {
 		result.grenade = readGrenadeState(entity)
@@ -504,6 +520,7 @@ type tickFrame struct {
 	roundNum       int
 	tScore         int
 	ctScore        int
+	roundTime      int32
 	freeze         bool
 	bombPlanted    bool
 	players        [10]playerSnap
@@ -513,6 +530,7 @@ type tickFrame struct {
 	droppedWeapons []droppedWeapon
 	events         []capturedEvent
 	bullets        []fireBulletEvent
+	knifeAttacks   []knifeAttack
 	blood          []impactEffect
 	deaths         map[int]deathSnap
 }
@@ -614,15 +632,19 @@ func recordedWeaponDefinition(weapon *common3.Equipment, team common3.Team, clas
 		definition = 59
 	}
 	if weapon.Entity != nil {
-		item, found := weapon.Entity.PropertyValue("m_AttributeManager.m_Item.m_iItemDefinitionIndex")
-		if !found {
-			item, found = weapon.Entity.PropertyValue("m_iItemDefinitionIndex")
-		}
-		if found && weaponModel(class, item.IntVal) != "" {
-			definition = item.IntVal
+		if item := sourceItemDefinition(weapon.Entity); weaponModel(class, item) != "" {
+			definition = item
 		}
 	}
 	return class, definition
+}
+
+func sourceItemDefinition(entity st3.Entity) int {
+	item, found := entity.PropertyValue("m_AttributeManager.m_Item.m_iItemDefinitionIndex")
+	if !found {
+		item, _ = entity.PropertyValue("m_iItemDefinitionIndex")
+	}
+	return item.IntVal
 }
 
 func csgoEquipToCs2Class(t common3.EquipmentType, available map[string]int32) (string, int) {
@@ -791,8 +813,9 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 		int(msg3.NET_Messages_net_PlayerAvatarData): func() proto.Message { return &msg3.CNETMsg_PlayerAvatarData{} },
 		int(msg3.SVC_Messages_svc_TempEntities):     func() proto.Message { return &msg3.CSVCMsg_TempEntities{} },
 	}
-	p := dem3.NewParserWithConfig(f, config)
+	p := dem3.NewParserWithConfig(bufio.NewReaderSize(f, 256*1024), config)
 	defer p.Close()
+	weaponItemCache := make(map[weaponEntityKey]weaponItem, 128)
 	avatars := make(map[uint32][]byte)
 	p.RegisterNetMessageHandler(func(avatar *msg3.CNETMsg_PlayerAvatarData) {
 		rgb := avatar.GetRgb()
@@ -857,6 +880,8 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 
 	var pendingEvents []capturedEvent
 	var pendingBullets []fireBulletEvent
+	var pendingKnifeAttacks []knifeAttack
+	var pendingKnifeHits [10]bool
 	var pendingSourceShots []sourceShot
 	var pendingBlood []impactEffect
 	var shotSchema sourceShotSchema
@@ -882,16 +907,20 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 	}
 	bombPlanted := false
 	inFreeze := false
+	roundTime := int32(115)
 
 	p.RegisterEventHandler(func(e events3.RoundStart) {
 		gs := p.GameState()
 		curRound = gs.TotalRoundsPlayed() + 1
 		bombPlanted = false
 		inFreeze = true
+		if duration, err := gs.Rules().RoundTime(); err == nil && duration > 0 {
+			roundTime = int32(duration / time.Second)
+		}
 		if inWindow() {
 			pendingEvents = append(pendingEvents, capturedEvent{
 				name: "round_start",
-				keys: map[string]any{"timelimit": int32(115), "fraglimit": int32(0), "objective": "BOMB TARGET"},
+				keys: map[string]any{"timelimit": roundTime, "fraglimit": int32(0), "objective": "BOMB TARGET"},
 			})
 		}
 	})
@@ -919,6 +948,26 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			})
 		}
 	})
+	p.RegisterEventHandler(func(e events3.BombDefuseStart) {
+		if inWindow() {
+			if slot := getSlot(e.Player); slot >= 0 {
+				pendingEvents = append(pendingEvents, capturedEvent{
+					name: "bomb_begindefuse",
+					keys: map[string]any{"userid": int32(slot), "haskit": e.HasKit},
+				})
+			}
+		}
+	})
+	p.RegisterEventHandler(func(e events3.BombDefuseAborted) {
+		if inWindow() {
+			if slot := getSlot(e.Player); slot >= 0 {
+				pendingEvents = append(pendingEvents, capturedEvent{
+					name: "bomb_abortdefuse",
+					keys: map[string]any{"userid": int32(slot)},
+				})
+			}
+		}
+	})
 	p.RegisterEventHandler(func(e events3.BombDefused) {
 		bombPlanted = false
 		if inWindow() {
@@ -926,6 +975,15 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			pendingEvents = append(pendingEvents, capturedEvent{
 				name: "bomb_defused",
 				keys: map[string]any{"userid": int32(s), "site": int32(e.Site)},
+			})
+		}
+	})
+	p.RegisterEventHandler(func(e events3.BombExplode) {
+		bombPlanted = false
+		if inWindow() {
+			pendingEvents = append(pendingEvents, capturedEvent{
+				name: "bomb_exploded",
+				keys: map[string]any{"userid": int32(getSlot(e.Player)), "site": int32(e.Site)},
 			})
 		}
 	})
@@ -956,6 +1014,14 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			name: "weapon_fire",
 			keys: map[string]any{"userid": int32(s), "weapon": wname, "silenced": silenced},
 		})
+		if e.Weapon != nil && e.Weapon.Type == common3.EqKnife && e.Weapon.Entity != nil {
+			entity := e.Weapon.Entity
+			pendingKnifeAttacks = append(pendingKnifeAttacks, knifeAttack{
+				slot: s, weaponIndex: 401 + int32(entity.ID()), weaponSerial: 1 + int32(entity.SerialNum()),
+				animation: knifeMissAnimation(mode == 1),
+			})
+			return
+		}
 		if e.Shooter.Entity == nil || e.Weapon == nil || e.Weapon.Entity == nil || e.Weapon.Class() < common3.EqClassPistols ||
 			e.Weapon.Class() > common3.EqClassRifle {
 			return
@@ -1035,6 +1101,9 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 		wn := ""
 		if e.Weapon != nil {
 			wn = csgoEquipEventName(e.Weapon.Type)
+			if as >= 0 && e.Weapon.Type == common3.EqKnife {
+				pendingKnifeHits[as] = true
+			}
 		}
 		pendingEvents = append(pendingEvents, capturedEvent{
 			name: "player_hurt",
@@ -1162,6 +1231,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 
 	var frames []tickFrame
 	var sourceMotion [10][]sourceMotionSample
+	var sourceKnifeModels [10]sourceKnifeViewModel
 	firstSourceTick := 0
 	p.RegisterEventHandler(func(e events3.FrameDone) {
 		gs := p.GameState()
@@ -1184,21 +1254,30 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 		targetTick := max(0, int(math.Floor(float64(sourceTick-firstSourceTick)*64/tickRate)))
 		matchSourceShots(pendingBullets, pendingSourceShots)
 		pendingSourceShots = pendingSourceShots[:0]
+		for i, attack := range pendingKnifeAttacks {
+			if pendingKnifeHits[attack.slot] {
+				pendingKnifeAttacks[i].animation = knifeHitAnimation(attack.animation == knifeSecondaryMiss)
+			}
+		}
+		pendingKnifeHits = [10]bool{}
 		tf := tickFrame{
 			srcTick:      sourceTick,
 			roundNum:     curRound,
 			tScore:       gs.TeamTerrorists().Score(),
 			ctScore:      gs.TeamCounterTerrorists().Score(),
+			roundTime:    roundTime,
 			freeze:       inFreeze,
 			bombPlanted:  bombPlanted,
 			events:       pendingEvents,
 			bullets:      pendingBullets,
+			knifeAttacks: pendingKnifeAttacks,
 			detonations:  pendingDetonations,
 			smokeExpired: pendingSmokeExpired,
 			deaths:       pendingDeaths,
 		}
 		pendingEvents = nil
 		pendingBullets = nil
+		pendingKnifeAttacks = nil
 		pendingDetonations = nil
 		pendingSmokeExpired = nil
 		pendingDeaths = nil
@@ -1246,7 +1325,19 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 					active = nil
 				}
 			}
-			weapon := readWeaponSnap(active, pl.Team, ds.baselineClasses)
+			weapon := readWeaponSnap(active, pl.Team, ds.baselineClasses, weaponItemCache)
+			var knifeModel sourceKnifeViewModel
+			if active != nil && active.Entity != nil && active.Type == common3.EqKnife && pl.IsAlive() {
+				definition := sourceItemDefinition(active.Entity)
+				if definition == 0 {
+					definition = weapon.weaponDef
+				}
+				knifeModel = readSourceKnifeViewModel(gs.Entities(), pl.Entity, active.Entity, definition)
+				if animation := knifeModel.attackSince(sourceKnifeModels[s]); animation != 0 {
+					tf.knifeAttacks = mergeKnifeAttack(tf.knifeAttacks, knifeAttack{s, weapon.weaponIndex, weapon.weaponSerial, animation})
+				}
+			}
+			sourceKnifeModels[s] = knifeModel
 			var inventory []weaponSnap
 			if pl.IsAlive() {
 				for _, held := range pl.Inventory {
@@ -1255,7 +1346,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 					}
 					owner, ok := held.Entity.PropertyValue("m_hOwnerEntity")
 					if ok && gs.Participants().FindByHandle(owner.IntVal) == pl {
-						inventory = append(inventory, readWeaponSnap(held, pl.Team, ds.baselineClasses))
+						inventory = append(inventory, readWeaponSnap(held, pl.Team, ds.baselineClasses, weaponItemCache))
 					}
 				}
 				sort.Slice(inventory, func(i, j int) bool { return inventory[i].weaponIndex < inventory[j].weaponIndex })
@@ -1288,6 +1379,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				armor:      pl.Armor(),
 				helmet:     pl.HasHelmet(),
 				defuser:    pl.HasDefuseKit(),
+				defusing:   pl.IsDefusing,
 				duckAmount: duck,
 				viewHeight: viewHeight,
 				flashTime:  flashTime.FloatVal,
@@ -1337,7 +1429,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			angles, _ := entity.PropertyValue("m_angRotation")
 			tf.droppedWeapons = append(tf.droppedWeapons, droppedWeapon{
 				index: 401 + int32(entity.ID()), serial: 1 + int32(entity.SerialNum()),
-				class: class, definition: definition, clip: weapon.AmmoInMagazine(), item: readWeaponItem(entity),
+				class: class, definition: definition, clip: weapon.AmmoInMagazine(), item: readWeaponItem(entity, weaponItemCache),
 				origin: [3]float64{pos.X, pos.Y, pos.Z},
 				angles: [3]float32{float32(angles.VectorVal.X), float32(angles.VectorVal.Y), float32(angles.VectorVal.Z)},
 			})
@@ -1391,6 +1483,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			last := &frames[len(frames)-1]
 			tf.events = append(last.events, tf.events...)
 			tf.bullets = append(last.bullets, tf.bullets...)
+			tf.knifeAttacks = append(last.knifeAttacks, tf.knifeAttacks...)
 			tf.blood = append(last.blood, tf.blood...)
 			tf.detonations = append(last.detonations, tf.detonations...)
 			tf.smokeExpired = append(last.smokeExpired, tf.smokeExpired...)
@@ -1407,6 +1500,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			// An absent source snapshot leaves the most recently recorded state in force.
 			last := frames[len(frames)-1]
 			last.events, last.bullets, last.deaths = nil, nil, nil
+			last.knifeAttacks = nil
 			last.blood = nil
 			last.detonations = nil
 			last.smokeExpired = nil
@@ -1415,12 +1509,22 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 		frames = append(frames, tf)
 	})
 
-	if err := p.ParseToEnd(); err != nil {
-		// Allow graceful stop if we already captured the requested round window
-		if len(frames) == 0 {
-			return nil, nil, err
+	for {
+		ok, err := p.ParseNextFrame()
+		if err != nil {
+			// Allow graceful stop if we already captured the requested round window
+			if len(frames) == 0 {
+				return nil, nil, err
+			}
+			fmt.Printf("ParseNextFrame note (captured %d frames): %v\n", len(frames), err)
+			break
 		}
-		fmt.Printf("ParseToEnd note (captured %d frames): %v\n", len(frames), err)
+		if !ok {
+			break
+		}
+		if roundEnd > 0 && curRound > roundEnd {
+			break
+		}
 	}
 	for i := range metas {
 		metas[i].avatarRGB = avatars[uint32(metas[i].steamID)]
@@ -1744,16 +1848,22 @@ func main() {
 		}
 		os.Exit(1)
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			fail(fmt.Sprintf("internal error: %v", r))
+		}
+	}()
 
 	if *probeOut != "" {
 		if *inPath == "" {
 			fail("usage: FilmmakerDemoCsgoPort -in <csgo.dem> -probe-paths <out.json>")
 		}
-		if err := probeCsgoPaths(*inPath, *probeOut); err != nil {
+		probe, err := probeCsgoPaths(*inPath, *probeOut)
+		if err != nil {
 			fail(fmt.Sprintf("probe failed: %v", err))
 		}
 		if *jsonOut {
-			emitJsonResult(true, *probeOut, "", 0, 0)
+			emitJsonResult(true, *probeOut, "", probe.Ticks, float64(probe.DurationSeconds))
 		}
 		return
 	}
@@ -1761,10 +1871,12 @@ func main() {
 	if *inPath == "" || *outPath == "" {
 		fail("usage: FilmmakerDemoCsgoPort -in <csgo.dem> -out <out.dem> [-donor <cs2.dem>] [-cs2-dir <dir>] [-map <name>] [-addon <id>]")
 	}
+	var ds *donorSchema
+	var err error
 	if *donorPath == "" {
-		*donorPath = findDonorDemo(*cs2Dir)
+		*donorPath, ds = findDonorDemo(*cs2Dir)
 		if *donorPath == "" {
-			fail("no CS2 donor demo found (place any CS2 .dem in csgo/replays)")
+			fail("No CS2 donor demo found — place any CS2 .dem in csgo/replays or your demo folders.")
 		}
 	}
 	if err := assertBitWriterSelfCheck(); err != nil {
@@ -1774,9 +1886,11 @@ func main() {
 	if !*jsonOut {
 		fmt.Println("1. Loading CS2 donor schema...")
 	}
-	ds, err := loadDonorSchema(*donorPath)
-	if err != nil {
-		fail(fmt.Sprintf("donor schema: %v", err))
+	if ds == nil {
+		ds, err = loadDonorSchema(*donorPath)
+		if err != nil {
+			fail(fmt.Sprintf("donor schema: %v", err))
+		}
 	}
 	var appearance weaponAppearance
 	if *cs2Dir != "" {
@@ -1827,7 +1941,8 @@ func main() {
 		*skyConfig = string(data)
 	}
 	if *skyConfig != "" {
-		if err := json.Unmarshal([]byte(*skyConfig), &sky); err != nil {
+		sky, err = decodeMapSky([]byte(*skyConfig))
+		if err != nil {
 			fail(fmt.Sprintf("target sky: %v", err))
 		}
 	}
@@ -1854,6 +1969,21 @@ func main() {
 			ds.finalBaselines = append(ds.finalBaselines, &msg.CDemoStringTablesItemsT{
 				Str: proto.String(strconv.Itoa(int(id))), Data: emptyBaseline.bytes(),
 			})
+		}
+	}
+	for _, class := range []string{
+		"CWorld", "CCSPlayerController", "CCSPlayerPawn", "CCSObserverPawn",
+		"CCSTeam", "CCSGameRulesProxy", "CCSPlayerResource",
+		"CSmokeGrenadeProjectile", "CFlashbangProjectile", "CHEGrenadeProjectile",
+		"CMolotovProjectile", "CDecoyProjectile", "CInferno",
+	} {
+		if _, present := ds.baselineClasses[class]; !present {
+			if id, found := ds.classIDByName[class]; found {
+				ds.baselineClasses[class] = id
+				ds.finalBaselines = append(ds.finalBaselines, &msg.CDemoStringTablesItemsT{
+					Str: proto.String(strconv.Itoa(int(id))), Data: emptyBaseline.bytes(),
+				})
+			}
 		}
 	}
 	skyEntities, err := sky.entityOps(ds, ds.skyboxSpawnGroup.GetWorldgroupid())
@@ -1903,7 +2033,7 @@ func main() {
 	mustRes := func(cls, path string) *resolvedField {
 		rf, err := ds.resolve(cls, path)
 		if err != nil {
-			panic(err)
+			fail(fmt.Sprintf("resolve field %s.%s: %v", cls, path, err))
 		}
 		return rf
 	}
@@ -1947,6 +2077,7 @@ func main() {
 	pawnGraphAG2 := optRes("CCSPlayerPawn", "CBodyComponent.m_hGraphDefinitionAG2")
 	pawnPrimaryGraph := optRes("CCSPlayerPawn", "CBodyComponent.m_primaryGraphId")
 	pawnAnimAlgo := optRes("CCSPlayerPawn", "CBodyComponent.m_nAnimationAlgorithm")
+	ag2F := resolveAG2Fields(ds)
 	pawnMoveType := optRes("CCSPlayerPawn", "m_MoveType")
 	pawnClrRender := optRes("CCSPlayerPawn", "m_clrRender")
 	pawnEffects := optRes("CCSPlayerPawn", "m_fEffects")
@@ -1963,10 +2094,13 @@ func main() {
 	pawnCtrl := mustRes("CCSPlayerPawn", "m_hController")
 	pawnOrigCtrl := optRes("CCSPlayerPawn", "m_hOriginalController")
 	pawnScoped := optRes("CCSPlayerPawn", "m_bIsScoped")
+	pawnDefusing := optRes("CCSPlayerPawn", "m_bIsDefusing")
+	pawnDefuseKit := optRes("CCSPlayerPawn", "m_pItemServices.m_bHasDefuser")
 	pawnWalking := optRes("CCSPlayerPawn", "m_bIsWalking")
 	pawnDuck := optRes("CCSPlayerPawn", "m_pMovementServices.m_flDuckAmount")
 	pawnDucked := optRes("CCSPlayerPawn", "m_pMovementServices.m_bDucked")
 	pawnDucking := optRes("CCSPlayerPawn", "m_pMovementServices.m_bDucking")
+	pawnProcessedCmd := optRes("CCSPlayerPawn", "m_pMovementServices.m_bHasEverProcessedCommand")
 	pawnActiveWep := mustRes("CCSPlayerPawn", "m_pWeaponServices.m_hActiveWeapon")
 	pawnInventory := optRes("CCSPlayerPawn", "m_pWeaponServices.m_hMyWeapons")
 	pawnLastWep := optRes("CCSPlayerPawn", "m_pWeaponServices.m_hLastWeapon")
@@ -2048,6 +2182,21 @@ func main() {
 	for _, brush := range sky.Brushes {
 		addResource(brush.Model)
 	}
+	// Workshop maps do not necessarily preload the same team agents as the donor map.
+	// Preload the exact models referenced by the converted pawns.
+	legacyPlayerAnimation := ds.fileHeader.GetPatchVersion() == 14140 || ds.fileHeader.GetPatchVersion() == 14141
+	var ag2Bank *ag2MotionBank
+	var ag2States [10]ag2PlayerState
+	if !legacyPlayerAnimation {
+		ag2Bank = extractAG2BankWithFallback(*donorPath, *cs2Dir)
+	}
+	tPlayerModel, ctPlayerModel := "agents/models/tm_phoenix/tm_phoenix.vmdl", "agents/models/ctm_sas/ctm_sas.vmdl"
+	if legacyPlayerAnimation {
+		tPlayerModel, ctPlayerModel = "characters/models/tm_phoenix/tm_phoenix.vmdl", "characters/models/ctm_sas/ctm_sas.vmdl"
+	}
+	addResource(tPlayerModel)
+	addResource(ctPlayerModel)
+	tPlayerModelID, ctPlayerModelID := resourceID(tPlayerModel), resourceID(ctPlayerModel)
 	for _, frame := range frames {
 		for _, effect := range frame.detonations {
 			switch effect.class {
@@ -2186,9 +2335,6 @@ func main() {
 		appendDemoFrame(&out, sf.cmd, sf.tick, payload, compress)
 	}
 
-	// Stage 3 remaps the 1.41.4.x player models and their mesh masks to the AG2 skeleton.
-	legacyPlayerAnimation := ds.fileHeader.GetPatchVersion() == 14140 || ds.fileHeader.GetPatchVersion() == 14141
-
 	// Track recorded weapon identities across deploys, holsters and pickups.
 	type weaponState struct {
 		class   string
@@ -2246,10 +2392,29 @@ func main() {
 		}
 	}
 
+	syncKnifeAttacks := func(ops *[]entityOp, attacks []knifeAttack, active map[int32]bool, tick uint32) {
+		for _, attack := range attacks {
+			weapon, exists := weapons[attack.weaponIndex]
+			if !exists || weapon.serial != attack.weaponSerial || !active[attack.weaponIndex] ||
+				weapon.owner != makeEHandle(int32(101+attack.slot), int32(100+attack.slot)) {
+				continue
+			}
+			var updates []fieldUpdate
+			setWeaponAnimation(&updates, weapon.class, uint32(attack.animation), tick)
+			if len(updates) != 0 {
+				*ops = append(*ops, entityOp{index: attack.weaponIndex, cmd: 0, updates: updates})
+			}
+		}
+	}
+
 	setWeaponBase := func(updates *[]fieldUpdate, class string, definition int, tick uint32) {
 		addField(updates, optRes(class, "m_nSubclassID"), weaponSubclassID(definition))
 		addField(updates, optRes(class, "CBodyComponent.m_flScale"), float32(1))
 		addField(updates, optRes(class, "m_iItemDefinitionIndex"), uint32(definition))
+		if class == "CC4" {
+			// An empty fallback baseline does not supply the bomb's initial arming state.
+			addField(updates, optRes(class, "m_bStartedArming"), false)
+		}
 		if syntheticWeaponBaselines[class] {
 			addField(updates, optRes(class, "CBodyComponent.m_nAnimationAlgorithm"), uint32(6))
 			addField(updates, optRes(class, "m_bAnimGraphUpdateEnabled"), true)
@@ -2332,6 +2497,22 @@ func main() {
 		} else {
 			addField(updates, optRes(class, "m_MoveType"), uint32(5)) // MOVETYPE_VPHYSICS while loose
 		}
+	}
+
+	setPawnTeam := func(updates *[]fieldUpdate, team int) {
+		model, mask := tPlayerModelID, uint64(1)
+		if team == 3 {
+			model, mask = ctPlayerModelID, 9
+		}
+		if legacyPlayerAnimation {
+			mask = 5
+			if team == 3 {
+				mask = 13
+			}
+		}
+		addField(updates, pawnTeam, uint32(team))
+		addField(updates, pawnModel, model)
+		addField(updates, pawnMeshMask, mask)
 	}
 
 	setCameraZoom := func(updates *[]fieldUpdate, zoom cameraZoom, tick uint32) {
@@ -2558,7 +2739,7 @@ func main() {
 			if !ds.recoveryWorld {
 				for _, group := range worldGroups {
 					if err := pkt.addMsg(8, group); err != nil {
-						panic(err)
+						fail(fmt.Sprintf("encode world group: %v", err))
 					}
 				}
 			}
@@ -2571,7 +2752,7 @@ func main() {
 			HostComputationtimeStdDeviation: proto.Uint32(100),
 			HostUnfilteredFrametime:         proto.Uint32(15625),
 		}); err != nil {
-			panic(err)
+			fail(fmt.Sprintf("encode tick message: %v", err))
 		}
 		if fi == 1 && avatarUpdate != nil {
 			// Deliver again after the initial entities, when the player avatars are registered.
@@ -2717,7 +2898,7 @@ func main() {
 				addField(&u, grWarmup, false)
 				addField(&u, grStarted, true)
 				addField(&u, grBomb, tf.bombPlanted)
-				addField(&u, grRoundTime, int32(115))
+				addField(&u, grRoundTime, tf.roundTime)
 				addField(&u, grRoundStart, float32(srvTick)/64.0)
 				ops = append(ops, entityOp{index: 69, cmd: 2, classID: grCID, serial: 60, updates: u})
 			}
@@ -2743,18 +2924,6 @@ func main() {
 				if team0 == 0 {
 					team0 = m.team
 				}
-				modelHash := ds.tModelHash
-				if team0 == 3 {
-					modelHash = ds.ctModelHash
-				}
-				meshMask := uint64(1)
-				if legacyPlayerAnimation {
-					// Default T and CT agent resources observed in the 1.41.4.x schema.
-					modelHash, meshMask = 13181005211767972979, 5
-					if team0 == 3 {
-						modelHash, meshMask = 10254416614829638596, 13
-					}
-				}
 				life := uint32(0) // LIFE_ALIVE
 				if !ps.alive {
 					life = 2 // LIFE_DEAD
@@ -2766,16 +2935,26 @@ func main() {
 				addField(&u, pawnVecY, vy)
 				addField(&u, pawnVecZ, vz)
 				addField(&u, pawnSimulationTime, float32(srvTick)/64)
-				addField(&u, pawnModel, modelHash)
-				addField(&u, pawnMeshMask, meshMask)
+				setPawnTeam(&u, team0)
 				addField(&u, pawnScale, float32(1.0))
+				addField(&u, pawnMoveType, uint32(2)) // MOVETYPE_WALK
 				if legacyPlayerAnimation {
 					addField(&u, pawnAnimAlgo, uint32(8))
-					addField(&u, pawnMoveType, uint32(2)) // MOVETYPE_WALK
 				} else {
-					addField(&u, pawnGraphAG2, uint64(9785864542908430973))
-					addField(&u, pawnPrimaryGraph, uint64(9785864542908430973))
+					graphID := uint64(9785864542908430973)
+					primaryID := uint64(9785864542908430973)
+					if ag2Bank != nil {
+						if ag2Bank.graphDefAG2 != 0 {
+							graphID = ag2Bank.graphDefAG2
+						}
+						if ag2Bank.primaryGraphID != 0 {
+							primaryID = ag2Bank.primaryGraphID
+						}
+					}
+					addField(&u, pawnGraphAG2, graphID)
+					addField(&u, pawnPrimaryGraph, primaryID)
 					addField(&u, pawnAnimAlgo, uint32(4))
+					appendAG2PoseSpawn(&u, ag2F, ag2Bank, &ag2States[m.slot], ps, srvTick)
 				}
 				addField(&u, pawnClrRender, uint32(0xFFFFFFFF))
 				addField(&u, pawnEffects, uint32(0))
@@ -2788,14 +2967,17 @@ func main() {
 				addField(&u, pawnArmor, int32(max(0, ps.armor)))
 				addField(&u, pawnLife, life)
 				addField(&u, pawnFlags, ps.flags)
-				addField(&u, pawnTeam, uint32(team0))
 				addField(&u, pawnCtrl, ctrlHandle)
 				addField(&u, pawnOrigCtrl, ctrlHandle)
 				addField(&u, pawnScoped, ps.scoped)
+				addField(&u, pawnDefusing, ps.defusing)
+				addField(&u, pawnDefuseKit, ps.defuser)
 				addField(&u, pawnWalking, ps.walking)
 				addField(&u, pawnDuck, ps.duckAmount)
 				addField(&u, pawnDucked, ps.ducked)
 				addField(&u, pawnDucking, ps.ducking)
+				// Client movement services skip AG2 pose/skeleton evaluation until a command has been processed.
+				addField(&u, pawnProcessedCmd, true)
 				addField(&u, pawnActiveWep, wepHandle)
 				addField(&u, pawnLastWep, cs2InvalidHandle)
 				setCameraZoom(&u, ps.cameraZoom, srvTick)
@@ -2809,12 +2991,13 @@ func main() {
 			}
 
 			syncWeaponFire(&ops, tf.bullets, activeIndices, srvTick)
+			syncKnifeAttacks(&ops, tf.knifeAttacks, activeIndices, srvTick)
 			pe, err := buildPacketEntities(ds, ops, 4096, false, 0, int32(srvTick), uint32(len(worldGroups)))
 			if err != nil {
-				panic(err)
+				fail(fmt.Sprintf("build full packet entities: %v", err))
 			}
 			if err := pkt.addMsg(55, pe); err != nil {
-				panic(err)
+				fail(fmt.Sprintf("encode full packet entities: %v", err))
 			}
 		} else {
 			// Delta updates
@@ -2833,6 +3016,10 @@ func main() {
 				addField(&u, grRounds, int32(max(0, tf.roundNum-1)))
 				addField(&u, grFreeze, tf.freeze)
 				addField(&u, grBomb, tf.bombPlanted)
+				if tf.roundNum != prevFrame.roundNum || tf.freeze != prevFrame.freeze {
+					addField(&u, grRoundTime, tf.roundTime)
+					addField(&u, grRoundStart, float32(srvTick)/64)
+				}
 				ops = append(ops, entityOp{index: 69, cmd: 0, updates: u})
 			}
 
@@ -2852,6 +3039,7 @@ func main() {
 				}
 				if ps.team != pp.team {
 					addField(&cu, ctrlTeam, uint32(ps.team))
+					addField(&cu, ctrlPendingTeam, uint32(ps.team))
 				}
 				if ps.kills != pp.kills {
 					addField(&cu, ctrlKills, int32(ps.kills))
@@ -2881,6 +3069,9 @@ func main() {
 				activeWeapons[m.slot] = wepHandle
 
 				// Pawn delta
+				if ps.team != pp.team {
+					setPawnTeam(&pu, ps.team)
+				}
 				if ps.alive && (!pp.alive || ps.x != pp.x || ps.y != pp.y || ps.z != pp.z) {
 					cx, vx := worldToCellVec(ps.x)
 					cy, vy := worldToCellVec(ps.y)
@@ -2931,6 +3122,12 @@ func main() {
 				if ps.scoped != pp.scoped {
 					addField(&pu, pawnScoped, ps.scoped)
 				}
+				if ps.defusing != pp.defusing {
+					addField(&pu, pawnDefusing, ps.defusing)
+				}
+				if ps.defuser != pp.defuser {
+					addField(&pu, pawnDefuseKit, ps.defuser)
+				}
 				if ps.flashTime != pp.flashTime || ps.flashAlpha != pp.flashAlpha {
 					setFlash(&pu, ps, srvTick)
 				}
@@ -2955,6 +3152,9 @@ func main() {
 				if ps.shotsFired != pp.shotsFired {
 					addField(&pu, pawnShotsFired, ps.shotsFired)
 				}
+				if !legacyPlayerAnimation {
+					appendAG2PoseDelta(&pu, ag2F, ag2Bank, &ag2States[m.slot], ps, srvTick)
+				}
 				if wepChanged {
 					addField(&pu, pawnActiveWep, wepHandle)
 					addField(&pu, pawnLastWep, lastWeapon)
@@ -2978,30 +3178,38 @@ func main() {
 			}
 
 			syncWeaponFire(&ops, tf.bullets, activeIndices, srvTick)
+			syncKnifeAttacks(&ops, tf.knifeAttacks, activeIndices, srvTick)
 			if len(ops) > 0 {
 				pe, err := buildPacketEntities(ds, ops, 4096, true, int32(lastEntTick), int32(srvTick), uint32(len(worldGroups)))
 				if err != nil {
-					panic(err)
+					fail(fmt.Sprintf("build delta packet entities: %v", err))
 				}
 				if err := pkt.addMsg(55, pe); err != nil {
-					panic(err)
+					fail(fmt.Sprintf("encode delta packet entities: %v", err))
 				}
 				lastEntTick = srvTick
 			}
+		}
+
+		var initialState []byte
+		if fi == 0 && builtStringTables != nil {
+			// The seek snapshot restores entity state. One-shot events belong to
+			// the live packet and must not fire a second time at the same tick.
+			initialState = pkt.bytes()
 		}
 
 		// Game events
 		for _, ev := range tf.events {
 			if ge := buildGameEventMsg(ds, ev); ge != nil {
 				if err := pkt.addMsg(207, ge); err != nil {
-					panic(err)
+					fail(fmt.Sprintf("encode game event: %v", err))
 				}
 			}
 		}
 		for _, detonation := range tf.detonations {
 			if detonation.class == "CHEGrenadeProjectile" {
 				if err := pkt.addMsg(uint32(msg.ETEProtobufIds_TE_ExplosionId), grenadeExplosion(detonation)); err != nil {
-					panic(err)
+					fail(fmt.Sprintf("encode grenade explosion: %v", err))
 				}
 			}
 		}
@@ -3046,19 +3254,19 @@ func main() {
 				Tick:                proto.Int32(int32(srvTick)),
 			}
 			if err := pkt.addMsg(uint32(msg.ECsgoGameEvents_GE_FireBulletsId), fb); err != nil {
-				panic(err)
+				fail(fmt.Sprintf("encode fire bullets: %v", err))
 			}
 		}
 		for _, blood := range tf.blood {
 			if id, known := ds.effectNames["csblood"]; known {
 				if err := pkt.addMsg(uint32(msg.ETEProtobufIds_TE_EffectDispatchId), nativeBlood(blood, id)); err != nil {
-					panic(err)
+					fail(fmt.Sprintf("encode blood effect: %v", err))
 				}
 			}
 			if collision != nil {
 				if decal := collision.decal(blood); decal != nil {
 					if err := pkt.addMsg(uint32(msg.EBaseGameEvents_GE_PlaceDecalEvent), decal); err != nil {
-						panic(err)
+						fail(fmt.Sprintf("encode blood decal: %v", err))
 					}
 				}
 			}
@@ -3067,11 +3275,11 @@ func main() {
 		dp := &msg.CDemoPacket{Data: pkt.bytes()}
 		rawDP, _ := proto.Marshal(dp)
 		appendDemoFrame(&out, int32(msg.EDemoCommands_DEM_Packet), demoTick, rawDP, fi > 0)
-		if fi == 0 && builtStringTables != nil {
+		if initialState != nil {
 			// Emit initial DEM_FullPacket at tick 1 right after the first DEM_Packet (matching CS2 demos).
 			fp := &msg.CDemoFullPacket{
 				StringTable: builtStringTables,
-				Packet:      dp,
+				Packet:      &msg.CDemoPacket{Data: initialState},
 			}
 			rawFP, _ := proto.Marshal(fp)
 			appendDemoFrame(&out, int32(msg.EDemoCommands_DEM_FullPacket), demoTick, rawFP, true)
@@ -3126,7 +3334,7 @@ func verifyOutputDemo(path string) error {
 	}
 	defer f.Close()
 
-	p := dem5.NewParser(f)
+	p := dem5.NewParser(bufio.NewReaderSize(f, 256*1024))
 	defer p.Close()
 
 	kills := 0

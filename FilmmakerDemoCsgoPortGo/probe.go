@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	dem3 "github.com/markus-wa/demoinfocs-golang/v3/pkg/demoinfocs"
@@ -33,30 +36,21 @@ type probeOutput struct {
 }
 
 // Fast 1-pass CS:GO demo probe: extracts map name, duration, rounds, world bounds,
-// and up to ~30,000 sampled walkable player foot positions for AltEnvironment AutoAlign.
-func probeCsgoPaths(inPath, outJsonPath string) error {
+// and up to 40,000 sampled walkable player foot positions for AltEnvironment AutoAlign.
+func probeCsgoPaths(inPath, outJsonPath string) (probeOutput, error) {
 	f, err := os.Open(inPath)
 	if err != nil {
-		return err
+		return probeOutput{}, err
 	}
 	defer f.Close()
 
-	p := dem3.NewParser(f)
+	p := dem3.NewParser(bufio.NewReaderSize(f, 256*1024))
 	defer p.Close()
 
 	hdr, err := p.ParseHeader()
 	if err != nil {
-		return err
+		return probeOutput{}, err
 	}
-	rate := hdr.FrameRate()
-	if rate <= 0 {
-		rate = 64
-	}
-	dur := int(math.Round(hdr.PlaybackTime.Seconds()))
-	if dur <= 0 && hdr.PlaybackTicks > 0 {
-		dur = int(math.Round(float64(hdr.PlaybackTicks) / rate))
-	}
-
 	rounds := 0
 	p.RegisterEventHandler(func(events3.RoundStart) {
 		rounds++
@@ -65,13 +59,15 @@ func probeCsgoPaths(inPath, outJsonPath string) error {
 	minX, maxX := 1e9, -1e9
 	minY, maxY := 1e9, -1e9
 	minZ, maxZ := 1e9, -1e9
-	var feet [][3]float32
+	feet := make([][3]float32, 0, 8192)
 	frameCount := 0
-	// Sample every 16th frame (~8Hz on 128-tick, ~4Hz on 64-tick) and cap at 40,000 points.
+	// Keep a deterministic sample across the whole demo, even after the buffer fills.
 	const maxFeet = 40000
+	seen := int64(0)
+	sample := rand.New(rand.NewSource(0))
 	p.RegisterEventHandler(func(events3.FrameDone) {
 		frameCount++
-		if frameCount%16 != 0 || len(feet) >= maxFeet {
+		if frameCount%16 != 0 {
 			return
 		}
 		for _, pl := range p.GameState().Participants().Playing() {
@@ -79,7 +75,8 @@ func probeCsgoPaths(inPath, outJsonPath string) error {
 				continue
 			}
 			pos := pl.Position()
-			if math.IsNaN(pos.X) || math.IsNaN(pos.Y) || math.IsNaN(pos.Z) {
+			if math.IsNaN(pos.X) || math.IsNaN(pos.Y) || math.IsNaN(pos.Z) ||
+				math.IsInf(pos.X, 0) || math.IsInf(pos.Y, 0) || math.IsInf(pos.Z, 0) {
 				continue
 			}
 			if pos.X == 0 && pos.Y == 0 && pos.Z == 0 {
@@ -103,14 +100,29 @@ func probeCsgoPaths(inPath, outJsonPath string) error {
 			if pos.Z > maxZ {
 				maxZ = pos.Z
 			}
-			feet = append(feet, [3]float32{float32(pos.X), float32(pos.Y), float32(pos.Z)})
-			if len(feet) >= maxFeet {
-				return
+			point := [3]float32{float32(pos.X), float32(pos.Y), float32(pos.Z)}
+			seen++
+			if len(feet) < maxFeet {
+				feet = append(feet, point)
+			} else if i := sample.Int63n(seen); i < maxFeet {
+				feet[i] = point
 			}
 		}
 	})
 
-	_ = p.ParseToEnd()
+	if err := p.ParseToEnd(); err != nil {
+		return probeOutput{}, fmt.Errorf("reading CS:GO player paths: %w", err)
+	}
+	// The demo frame count measures stored snapshots, which can be much less
+	// frequent than simulation ticks. Prefer the server interval after parsing.
+	rate := p.TickRate()
+	if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+		rate = 64
+	}
+	dur := int(math.Round(hdr.PlaybackTime.Seconds()))
+	if dur <= 0 && hdr.PlaybackTicks > 0 {
+		dur = int(math.Round(float64(hdr.PlaybackTicks) / rate))
+	}
 	if len(feet) == 0 {
 		minX, maxX, minY, maxY, minZ, maxZ = 0, 0, 0, 0, 0, 0
 	}
@@ -128,18 +140,63 @@ func probeCsgoPaths(inPath, outJsonPath string) error {
 		},
 		Feet: feet,
 	}
-	raw, err := json.Marshal(out)
+	raw, err := marshalProbeOutput(out)
 	if err != nil {
-		return err
+		return probeOutput{}, err
 	}
 	if err := os.MkdirAll(filepath.Dir(outJsonPath), 0755); err != nil {
-		return err
+		return probeOutput{}, err
 	}
-	return os.WriteFile(outJsonPath, raw, 0644)
+	return out, os.WriteFile(outJsonPath, raw, 0644)
 }
 
-// Auto-discovers a recent CS2 PBDEMS2 demo (protocol >= 14172) to use as the schema/baseline donor.
-func findDonorDemo(cs2Dir string) string {
+func marshalProbeOutput(out probeOutput) ([]byte, error) {
+	mapJSON, err := json.Marshal(out.Map)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 0, 256+len(out.Feet)*32)
+	buf = append(buf, `{"map":`...)
+	buf = append(buf, mapJSON...)
+	buf = append(buf, `,"durationSeconds":`...)
+	buf = strconv.AppendInt(buf, int64(out.DurationSeconds), 10)
+	buf = append(buf, `,"ticks":`...)
+	buf = strconv.AppendInt(buf, int64(out.Ticks), 10)
+	buf = append(buf, `,"tickRate":`...)
+	buf = strconv.AppendFloat(buf, out.TickRate, 'g', -1, 64)
+	buf = append(buf, `,"rounds":`...)
+	buf = strconv.AppendInt(buf, int64(out.Rounds), 10)
+	buf = append(buf, `,"bounds":{"minX":`...)
+	buf = strconv.AppendFloat(buf, out.Bounds.MinX, 'g', -1, 64)
+	buf = append(buf, `,"maxX":`...)
+	buf = strconv.AppendFloat(buf, out.Bounds.MaxX, 'g', -1, 64)
+	buf = append(buf, `,"minY":`...)
+	buf = strconv.AppendFloat(buf, out.Bounds.MinY, 'g', -1, 64)
+	buf = append(buf, `,"maxY":`...)
+	buf = strconv.AppendFloat(buf, out.Bounds.MaxY, 'g', -1, 64)
+	buf = append(buf, `,"minZ":`...)
+	buf = strconv.AppendFloat(buf, out.Bounds.MinZ, 'g', -1, 64)
+	buf = append(buf, `,"maxZ":`...)
+	buf = strconv.AppendFloat(buf, out.Bounds.MaxZ, 'g', -1, 64)
+	buf = append(buf, `},"feet":[`...)
+	for i, pt := range out.Feet {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, '[')
+		buf = strconv.AppendFloat(buf, float64(pt[0]), 'g', -1, 32)
+		buf = append(buf, ',')
+		buf = strconv.AppendFloat(buf, float64(pt[1]), 'g', -1, 32)
+		buf = append(buf, ',')
+		buf = strconv.AppendFloat(buf, float64(pt[2]), 'g', -1, 32)
+		buf = append(buf, ']')
+	}
+	buf = append(buf, `]}`...)
+	return buf, nil
+}
+
+// Auto-discovers recent CS2 PBDEMS2 demos (protocol >= 14172) to use as schema/baseline/AG2 donors.
+func donorCandidatePaths(cs2Dir string) []string {
 	var dirs []string
 	if cs2Dir != "" {
 		dirs = append(dirs,
@@ -151,6 +208,15 @@ func findDonorDemo(cs2Dir string) string {
 	}
 	if appData := os.Getenv("APPDATA"); appData != "" {
 		dirs = append(dirs, filepath.Join(appData, "HLAE", "source_mvm", "demos", "cs2"))
+		// Also scan the user's configured custom demo folders (DemoFolderStore).
+		if raw, err := os.ReadFile(filepath.Join(appData, "HLAE", "filmmaker_demo_folders.txt")); err == nil {
+			for _, line := range strings.Split(string(raw), "\n") {
+				dir := strings.TrimSpace(strings.TrimPrefix(line, "\xef\xbb\xbf"))
+				if dir != "" {
+					dirs = append(dirs, dir)
+				}
+			}
+		}
 	}
 
 	type cand struct {
@@ -197,19 +263,28 @@ func findDonorDemo(cs2Dir string) string {
 			}
 		}
 	}
-	if len(cands) == 0 {
-		return ""
-	}
 	// Prefer newest CS2 demo (highest chance of matching current CS2 client protocol & full weapon baselines)
 	sort.Slice(cands, func(i, j int) bool {
 		return cands[i].mtime > cands[j].mtime
 	})
+	paths := make([]string, len(cands))
+	for i, c := range cands {
+		paths[i] = c.path
+	}
+	return paths
+}
+
+func findDonorDemo(cs2Dir string) (string, *donorSchema) {
+	cands := donorCandidatePaths(cs2Dir)
+	if len(cands) == 0 {
+		return "", nil
+	}
 	for _, c := range cands {
-		if ds, err := loadDonorSchema(c.path); err == nil && len(ds.finalBaselines) >= 40 {
-			return c.path
+		if ds, err := loadDonorSchema(c); err == nil && len(ds.finalBaselines) >= 40 {
+			return c, ds
 		}
 	}
-	return cands[0].path
+	return cands[0], nil
 }
 
 func emitJsonResult(ok bool, outPath, errMsg string, ticks int, dur float64) {

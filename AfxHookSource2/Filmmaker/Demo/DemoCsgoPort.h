@@ -1,15 +1,8 @@
 #pragma once
 
-// Pre-launch CS:GO (Source 1 HL2DEMO) demo port & alignment workflow.
-//
-// When a user selects a CS:GO demo to watch, instead of handing CS2 an incompatible HL2DEMO file,
-// SOURCE:MVM opens a compact pre-launch map picker & Auto Map Alignment modal:
-//   1. Informs the user this is a CS:GO demo and recommends a matching installed Workshop map port
-//      (or suggests subscribing to one / using a CS2 map with Auto Align).
-//   2. Extracts walked player paths from the CS:GO demo (FilmmakerDemoCsgoPort.exe -probe-paths)
-//      and runs AltEnvironmentMath::AutoAlign against the selected CS2/Workshop map's floor raster.
-//   3. Serves a compact top-down alignment preview PNG over LocalImageServer ("csgoport").
-//   4. Converts & caches the playable CS2 PBDEMS2 demo with FilmmakerDemoCsgoPort.exe and launches it.
+// Pre-playback map selection. Scores installed CS2 and Workshop floors against grounded demo
+// positions. CS:GO demos are converted using that map and alignment. CS2 demos use the existing
+// Alternative Environment world replacement.
 
 #include <cstdint>
 #include <string>
@@ -18,7 +11,7 @@ namespace advancedfx { class ICommandArgs; }
 
 namespace Filmmaker {
 
-// Opens the compact pre-launch CS:GO map picker & alignment modal for `demoPath`.
+// Opens the map picker for a Source 1 or Source 2 demo.
 void DemoCsgoPort_Open(const std::wstring& demoPath);
 
 // Closes the modal and cancels any in-flight work.

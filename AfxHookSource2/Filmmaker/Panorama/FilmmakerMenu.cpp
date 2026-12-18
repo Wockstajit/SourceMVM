@@ -142,6 +142,8 @@ void FilmmakerMenu::PollCommands(DemoLibrary& library) {
 				(sp == std::string::npos) ? std::string() : rest.substr(sp + 1));
 		} else if (line.rfind("watch ", 0) == 0) {
 			Watch((size_t)std::atoi(line.c_str() + 6));
+		} else if (line.rfind("watchmap ", 0) == 0) {
+			Watch((size_t)std::atoi(line.c_str() + 9), true);
 		} else if (line.rfind("prepare ", 0) == 0) {
 			PrepareDemo((size_t)std::atoi(line.c_str() + 8));
 		} else if (line.rfind("rounds ", 0) == 0) {

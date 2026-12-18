@@ -87,6 +87,7 @@ $requiredRuntimeFiles = @(
     @{ Path = 'x64\FilmmakerDemoInfo\FilmmakerDemoInfo.exe';           Needed = 'demo names, sides, scoreboards and MVPs' }
     @{ Path = 'x64\FilmmakerDemoRepair\FilmmakerDemoRepair.exe';       Needed = 'repairing legacy demos' }
     @{ Path = 'x64\FilmmakerDemoKeyframes\FilmmakerDemoKeyframes.exe'; Needed = 'one-frame backward seeks and scrubbing' }
+    @{ Path = 'x64\FilmmakerDemoCsgoPort\FilmmakerDemoCsgoPort.exe';   Needed = 'CS:GO demo porting' }
 )
 
 $missing = $requiredRuntimeFiles |

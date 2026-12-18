@@ -11,7 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestLoadDonorSchemaWithRecoveryWorld(t *testing.T) {
+func TestLoadDonorSchemaKeepsRecoveryWorldAndSignonBaselines(t *testing.T) {
 	var demo bytes.Buffer
 	demo.WriteString("PBDEMS2\x00")
 	demo.Write(make([]byte, 8))
@@ -23,6 +23,15 @@ func TestLoadDonorSchemaWithRecoveryWorld(t *testing.T) {
 		appendDemoFrame(&demo, int32(cmd), tick, raw, true)
 	}
 	frame(msg.EDemoCommands_DEM_FileHeader, -1, &msg.CDemoFileHeader{DemoFileStamp: proto.String("PBDEMS2"), MapName: proto.String("de_dust2"), ServerStartTick: proto.Int32(11638)})
+	baselines := func(entries ...*msg.CDemoStringTablesItemsT) *msg.CDemoStringTables {
+		return &msg.CDemoStringTables{Tables: []*msg.CDemoStringTablesTableT{{
+			TableName: proto.String("instancebaseline"), Items: entries,
+		}}}
+	}
+	frame(msg.EDemoCommands_DEM_StringTables, -1, baselines(
+		&msg.CDemoStringTablesItemsT{Str: proto.String("45"), Data: []byte{1}},
+		&msg.CDemoStringTablesItemsT{Str: proto.String("79"), Data: []byte{2}},
+	))
 	var recovery netPacketBuilder
 	if err := recovery.addMsg(8, &msg.CNETMsg_SpawnGroup_Load{
 		Worldname:        proto.String("de_dust2"),
@@ -42,6 +51,11 @@ func TestLoadDonorSchemaWithRecoveryWorld(t *testing.T) {
 		}
 		frame(msg.EDemoCommands_DEM_Packet, int32(tick+1), &msg.CDemoPacket{Data: packet.bytes()})
 	}
+	frame(msg.EDemoCommands_DEM_FullPacket, 4, &msg.CDemoFullPacket{StringTable: baselines(
+		&msg.CDemoStringTablesItemsT{Str: proto.String("79"), Data: []byte{3}},
+		&msg.CDemoStringTablesItemsT{Str: proto.String("141"), Data: []byte{4}},
+		&msg.CDemoStringTablesItemsT{Str: proto.String("186"), Data: []byte{5}},
+	)})
 	path := filepath.Join(t.TempDir(), "donor.dem")
 	if err := os.WriteFile(path, demo.Bytes(), 0600); err != nil {
 		t.Fatal(err)
@@ -55,6 +69,10 @@ func TestLoadDonorSchemaWithRecoveryWorld(t *testing.T) {
 	}
 	if ds.startServerTick != 11638 {
 		t.Fatalf("first server tick = %d, want 11638", ds.startServerTick)
+	}
+	byID := ds.nativeBaselinesByID()
+	if len(ds.finalBaselines) != 4 || !bytes.Equal(byID[45], []byte{1}) || !bytes.Equal(byID[79], []byte{3}) {
+		t.Fatalf("baselines = %v, want the signon-only pawn and the later value for shared classes", ds.finalBaselines)
 	}
 }
 

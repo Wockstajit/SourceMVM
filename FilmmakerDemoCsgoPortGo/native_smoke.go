@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"strings"
@@ -37,14 +38,14 @@ func smokeField(entity st5.Entity, name string) any {
 // of the target map. A material or a smoke from a different position would
 // not preserve how the cloud fills the surrounding collision geometry.
 func loadNativeSmoke(path, mapName, addon string) ([]nativeSmoke, error) {
-	header, err := loadDonorSchema(path)
+	fileHeader, err := readDemoFileHeader(path)
 	if err != nil {
 		return nil, fmt.Errorf("read native smoke capture: %w", err)
 	}
-	if !strings.EqualFold(header.fileHeader.GetMapName(), mapName) {
-		return nil, fmt.Errorf("native smoke capture is for %q, expected %q", header.fileHeader.GetMapName(), mapName)
+	if !strings.EqualFold(fileHeader.GetMapName(), mapName) {
+		return nil, fmt.Errorf("native smoke capture is for %q, expected %q", fileHeader.GetMapName(), mapName)
 	}
-	if captureAddon := header.fileHeader.GetAddons(); captureAddon != "" && captureAddon != addon {
+	if captureAddon := fileHeader.GetAddons(); captureAddon != "" && captureAddon != addon {
 		return nil, fmt.Errorf("native smoke capture is for Workshop addon %q, expected %q", captureAddon, addon)
 	}
 	file, err := os.Open(path)
@@ -52,7 +53,7 @@ func loadNativeSmoke(path, mapName, addon string) ([]nativeSmoke, error) {
 		return nil, err
 	}
 	defer file.Close()
-	parser := dem5.NewParser(file)
+	parser := dem5.NewParser(bufio.NewReaderSize(file, 256*1024))
 	defer parser.Close()
 
 	type grenadeKey struct{ index, start int }

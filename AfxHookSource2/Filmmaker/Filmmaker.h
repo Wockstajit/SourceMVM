@@ -62,6 +62,8 @@ bool FpHideWhenDetached();
 // RunMainThreadFrame(). A render count of 0 means the Present/scenesystem hooks did not install.
 void PumpStatus(uint64_t& outRenderCalls, uint64_t& outMainCalls, uint64_t& outScansStarted);
 void Watch(std::size_t index);
+void Watch(std::size_t index, bool chooseMap);
+void WatchDemoPath(const std::wstring& path);
 // Opens the Source MVM project directory for the selected demo (`source_mvm/demos/cs2/<demo>/`).
 void OpenDemoProjectFolder(std::size_t index);
 

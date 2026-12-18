@@ -1,353 +1,408 @@
 #pragma once
 
-// CS:GO DEMO PRE-LAUNCH MAP PICKER & AUTO-ALIGNMENT MODAL.
-//
-// Compact native CS2-styled modal (560x380px ~= 10% of 1080p screen, strictly <= 30% of viewport)
-// shown before launching any Source 1 HL2DEMO (CS:GO) demo.
-//
-// C++ -> JS : host attribute "csgoport" (DemoCsgoPort_BuildJson), then $.Filmmaker.renderCsgoPort().
-// JS -> C++ : "csgoport pick <idx>", "csgoport align", "csgoport reset", "csgoport launch", "csgoport close".
+// Demo library map picker. C++ publishes "csgoport" on the host and runs renderCsgoPort.
 
 R"FMJS(
+    var csgoPort = null;
     var csgoPortState = null;
-    var csgoPortBackdrop = null;
-    var csgoPortCard = null;
-    var csgoPortHeaderTitle = null;
-    var csgoPortNotice = null;
-    var csgoPortMapList = null;
-    var csgoPortPreviewImg = null;
-    var csgoPortPreviewMsg = null;
-    var csgoPortFitLabel = null;
-    var csgoPortOffsetLabel = null;
-    var csgoPortStatusLabel = null;
-    var csgoPortAlignBtn = null;
-    var csgoPortResetBtn = null;
-    var csgoPortLaunchBtn = null;
-    var csgoPortLaunchLbl = null;
-    var csgoPortLastMapSig = '';
-    var csgoPortLastPreviewUrl = '';
+    var csgoPortPageSize = 7;
 
     function csgoPortCmd(sub) {
       api.addCommand('csgoport ' + sub);
     }
 
-    function csgoPortMakeBtn(parent, text, accent, onClick) {
-      var b = $.CreatePanel('Button', parent, '', {});
-      b.style.height = '28px';
-      b.style.padding = '0px 12px';
-      b.style.borderRadius = '2px';
-      b.style.backgroundColor = accent ? '#3d6b47ff' : '#2b323bff';
-      b.style.border = accent ? '1px solid #65d99588' : '1px solid #ffffff22';
-      b.style.verticalAlign = 'center';
-      var l = mvmLabel(b, '', { text: text });
-      l.style.fontSize = '12px';
-      l.style.fontWeight = 'bold';
-      l.style.letterSpacing = '0.6px';
-      l.style.color = '#ffffffff';
-      l.style.verticalAlign = 'center';
-      l.style.horizontalAlign = 'center';
-      l.hittest = false;
-      b.__lbl = l;
-      b.SetPanelEvent('onactivate', onClick);
-      return b;
+    function csgoPortLabel(parent, text, size, color) {
+      var label = mvmLabel(parent, '', { text: text });
+      label.style.fontSize = size + 'px';
+      label.style.color = color || '#dde5eeff';
+      label.hittest = false;
+      return label;
+    }
+
+    function csgoPortMakeBtn(parent, text, primary, click, id) {
+      var button = $.CreatePanel('Button', parent, id || '', {});
+      button.style.height = '36px';
+      button.style.padding = '0px 12px';
+      button.style.borderRadius = '3px';
+      button.style.backgroundColor = primary ? '#edb54dff' : '#252e39ff';
+      button.style.border = '1px solid ' + (primary ? '#ffca6bff' : '#45515fff');
+      button.style.verticalAlign = 'center';
+      var label = csgoPortLabel(button, text, 14, primary ? '#19140bff' : '#f1f5faff');
+      label.style.fontWeight = 'bold';
+      label.style.verticalAlign = 'center';
+      label.style.horizontalAlign = 'center';
+      button.__lbl = label;
+      button.SetPanelEvent('onactivate', click);
+      button.SetPanelEvent('onmouseover', function () {
+        if (button.enabled) button.style.backgroundColor = primary ? '#f8c775ff' : '#374657ff';
+      });
+      button.SetPanelEvent('onmouseout', function () {
+        button.style.backgroundColor = primary ? '#edb54dff' : '#252e39ff';
+      });
+      return button;
+    }
+
+    function csgoPortEnable(button, enabled) {
+      button.enabled = !!enabled;
+      button.style.opacity = enabled ? '1' : '0.45';
     }
 
     function csgoPortEnsureDom() {
-      if (csgoPortBackdrop && csgoPortBackdrop.IsValid()) return true;
+      if (csgoPort && csgoPort.backdrop.IsValid()) return csgoPort;
       var parent = (ctx && ctx.FindChildTraverse && ctx.FindChildTraverse('MainMenuInput')) || root3 || ctx;
-      if (!parent) return false;
+      if (!parent) return null;
 
-      var bd = $.CreatePanel('Panel', parent, 'MvmCsgoPortBackdrop', {});
-      bd.style.width = '100%';
-      bd.style.height = '100%';
-      bd.style.backgroundColor = '#00000088';
-      bd.style.zIndex = '900';
-      bd.hittest = true;
-      bd.visible = false;
+      var ui = {};
+      var backdrop = ui.backdrop = $.CreatePanel('Panel', parent, 'MvmCsgoPortBackdrop', {});
+      backdrop.style.width = '100%';
+      backdrop.style.height = '100%';
+      backdrop.style.backgroundColor = '#000000a6';
+      backdrop.style.zIndex = '900';
+      backdrop.hittest = true;
+      backdrop.visible = false;
 
-      // Compact regular-sized modal: 560x380 (~10% of 1920x1080, well under 30% screen).
-      var card = $.CreatePanel('Panel', bd, 'MvmCsgoPortModal', {});
-      card.style.width = '560px';
-      card.style.height = '384px';
+      var card = $.CreatePanel('Panel', backdrop, 'MvmCsgoPortModal', {});
+      card.style.width = '960px';
+      card.style.maxWidth = '94%';
+      card.style.maxHeight = '94%';
       card.style.horizontalAlign = 'center';
       card.style.verticalAlign = 'center';
-      card.style.backgroundColor = '#181d23f7';
-      card.style.border = '1px solid #ffffff26';
-      card.style.borderRadius = '3px';
-      card.style.boxShadow = '#000000cc 0px 8px 28px 0px';
+      card.style.backgroundColor = '#181d25ff';
+      card.style.border = '1px solid #3a4653ff';
+      card.style.borderRadius = '6px';
       card.style.flowChildren = 'down';
       card.hittest = true;
 
-      // Header
-      var hdr = $.CreatePanel('Panel', card, '', {});
-      hdr.style.width = '100%';
-      hdr.style.height = '36px';
-      hdr.style.backgroundColor = '#12161bff';
-      hdr.style.borderBottom = '1px solid #ffffff1a';
-      hdr.style.padding = '0px 12px';
-      hdr.style.flowChildren = 'right';
+      var header = $.CreatePanel('Panel', card, '', {});
+      header.style.width = '100%';
+      header.style.padding = '17px 22px 14px 22px';
+      header.style.flowChildren = 'down';
+      header.style.borderBottom = '1px solid #313c48ff';
+      ui.heading = csgoPortLabel(header, '', 27, '#f1f5faff');
+      ui.heading.style.fontWeight = 'bold';
+      ui.description = csgoPortLabel(header, '', 15, '#b9c6d3ff');
 
-      var badge = mvmLabel(hdr, '', { text: 'CS:GO' });
-      badge.style.fontSize = '11px';
-      badge.style.fontWeight = 'bold';
-      badge.style.color = '#12161bff';
-      badge.style.backgroundColor = '#f0b323ff';
-      badge.style.padding = '2px 6px';
-      badge.style.borderRadius = '2px';
-      badge.style.verticalAlign = 'center';
-      badge.style.marginRight = '8px';
-
-      csgoPortHeaderTitle = mvmLabel(hdr, '', { text: T('CS:GO DEMO') });
-      csgoPortHeaderTitle.style.fontSize = '14px';
-      csgoPortHeaderTitle.style.fontWeight = 'bold';
-      csgoPortHeaderTitle.style.color = '#ffffffff';
-      csgoPortHeaderTitle.style.verticalAlign = 'center';
-      csgoPortHeaderTitle.style.width = 'fill-parent-flow(1.0)';
-
-      var closeBtn = $.CreatePanel('Button', hdr, '', {});
-      closeBtn.style.width = '24px';
-      closeBtn.style.height = '24px';
-      closeBtn.style.verticalAlign = 'center';
-      var closeLbl = mvmLabel(closeBtn, '', { text: 'X' });
-      closeLbl.style.fontSize = '12px';
-      closeLbl.style.fontWeight = 'bold';
-      closeLbl.style.color = '#aab3beff';
-      closeLbl.style.horizontalAlign = 'center';
-      closeLbl.style.verticalAlign = 'center';
-      closeLbl.hittest = false;
-      closeBtn.SetPanelEvent('onactivate', function () { csgoPortCmd('close'); });
-
-      // Recommendation notice
-      var noticeWrap = $.CreatePanel('Panel', card, '', {});
-      noticeWrap.style.width = '100%';
-      noticeWrap.style.padding = '8px 12px 6px 12px';
-      noticeWrap.style.backgroundColor = '#1e242cff';
-      noticeWrap.style.borderBottom = '1px solid #ffffff12';
-      csgoPortNotice = mvmLabel(noticeWrap, '', { text: '' });
-      csgoPortNotice.style.fontSize = '12px';
-      csgoPortNotice.style.color = '#d5dce4ff';
-      csgoPortNotice.style.whiteSpace = 'normal';
-      csgoPortNotice.style.width = '100%';
-
-      // Body: left map list + right alignment preview
       var body = $.CreatePanel('Panel', card, '', {});
       body.style.width = '100%';
-      body.style.height = 'fill-parent-flow(1.0)';
-      body.style.padding = '10px 12px';
       body.style.flowChildren = 'right';
+      body.style.padding = '16px 22px';
 
-      // Left column: Target Map Picker
-      var leftCol = $.CreatePanel('Panel', body, '', {});
-      leftCol.style.width = '262px';
-      leftCol.style.height = '100%';
-      leftCol.style.flowChildren = 'down';
-      leftCol.style.marginRight = '10px';
+      var left = $.CreatePanel('Panel', body, '', {});
+      left.style.width = '51%';
+      left.style.marginRight = '18px';
+      left.style.flowChildren = 'down';
 
-      var mapHdr = mvmLabel(leftCol, '', { text: T('TARGET MAP') });
-      mapHdr.style.fontSize = '11px';
-      mapHdr.style.fontWeight = 'bold';
-      mapHdr.style.letterSpacing = '0.8px';
-      mapHdr.style.color = '#8e99a6ff';
-      mapHdr.style.marginBottom = '5px';
+      var searchWrap = $.CreatePanel('Panel', left, '', {});
+      searchWrap.style.width = '100%';
+      searchWrap.style.height = '42px';
+      ui.search = $.CreatePanel('TextEntry', searchWrap, 'MvmCsgoPortSearch', {});
+      ui.search.style.width = '100%';
+      ui.search.style.height = '100%';
+      ui.search.style.padding = '5px 12px';
+      ui.search.style.fontSize = '16px';
+      ui.search.style.color = '#f1f5faff';
+      ui.search.style.backgroundColor = '#111820ff';
+      ui.search.style.border = '1px solid #43515fff';
+      ui.search.style.borderRadius = '3px';
+      ui.placeholder = csgoPortLabel(searchWrap, T('Search maps by name or Workshop ID'), 15, '#a7b7c7ff');
+      ui.placeholder.style.marginLeft = '13px';
+      ui.placeholder.style.verticalAlign = 'center';
+      function searchChanged() {
+        if (!ui.backdrop.visible || !csgoPortState || !csgoPortState.open) return;
+        var query = (ui.search.text || '').trim().toLowerCase();
+        ui.placeholder.visible = !(ui.search.text || '');
+        if (query === ui.query) return;
+        ui.query = query;
+        ui.page = 0;
+        csgoPortRenderMaps(ui, csgoPortState);
+      }
+      ui.search.SetPanelEvent('ontextentrychange', searchChanged);
+      try { $.RegisterEventHandler('TextEntryChanged', ui.search, searchChanged); } catch (e) {}
 
-      csgoPortMapList = $.CreatePanel('Panel', leftCol, 'MvmCsgoPortMapList', {});
-      csgoPortMapList.style.width = '100%';
-      csgoPortMapList.style.height = 'fill-parent-flow(1.0)';
-      csgoPortMapList.style.flowChildren = 'down';
-      csgoPortMapList.style.overflow = 'squish scroll';
-      csgoPortMapList.style.backgroundColor = '#12161bff';
-      csgoPortMapList.style.border = '1px solid #ffffff14';
-      csgoPortMapList.style.borderRadius = '2px';
-      csgoPortMapList.style.padding = '4px';
+      var filters = $.CreatePanel('Panel', left, '', {});
+      filters.style.flowChildren = 'right';
+      filters.style.marginTop = '7px';
+      ui.filters = {};
+      function filter(key, label) {
+        var button = csgoPortMakeBtn(filters, label, false, function () {
+          ui.scope = key;
+          ui.page = 0;
+          csgoPortRenderMaps(ui, csgoPortState);
+        });
+        button.style.height = '30px';
+        button.style.marginRight = '5px';
+        ui.filters[key] = button;
+      }
+      filter('all', T('All maps'));
+      filter('builtin', T('Built-in'));
+      filter('workshop', T('Workshop'));
 
-      // Right column: Auto Map Alignment preview + controls
-      var rightCol = $.CreatePanel('Panel', body, '', {});
-      rightCol.style.width = 'fill-parent-flow(1.0)';
-      rightCol.style.height = '100%';
-      rightCol.style.flowChildren = 'down';
+      var listHeader = $.CreatePanel('Panel', left, '', {});
+      listHeader.style.flowChildren = 'right';
+      listHeader.style.width = '100%';
+      listHeader.style.padding = '10px 12px 4px 12px';
+      var mapsLabel = csgoPortLabel(listHeader, T('Map'), 13, '#a7b7c7ff');
+      mapsLabel.style.width = 'fill-parent-flow(1.0)';
+      csgoPortLabel(listHeader, T('Floor match'), 13, '#a7b7c7ff');
 
-      var alignHdrRow = $.CreatePanel('Panel', rightCol, '', {});
-      alignHdrRow.style.width = '100%';
-      alignHdrRow.style.flowChildren = 'right';
-      alignHdrRow.style.marginBottom = '5px';
+      ui.list = $.CreatePanel('Panel', left, 'MvmCsgoPortMapList', {});
+      ui.list.style.width = '100%';
+      ui.list.style.height = '364px';
+      ui.list.style.flowChildren = 'down';
 
-      var alignHdr = mvmLabel(alignHdrRow, '', { text: T('MAP ALIGNMENT') });
-      alignHdr.style.fontSize = '11px';
-      alignHdr.style.fontWeight = 'bold';
-      alignHdr.style.letterSpacing = '0.8px';
-      alignHdr.style.color = '#8e99a6ff';
-      alignHdr.style.width = 'fill-parent-flow(1.0)';
+      var pager = $.CreatePanel('Panel', left, '', {});
+      pager.style.width = '100%';
+      pager.style.flowChildren = 'right';
+      pager.style.marginTop = '5px';
+      ui.count = csgoPortLabel(pager, '', 13, '#a7b7c7ff');
+      ui.count.style.width = 'fill-parent-flow(1.0)';
+      ui.count.style.verticalAlign = 'center';
+      ui.prev = csgoPortMakeBtn(pager, T('Previous'), false, function () {
+        --ui.page;
+        csgoPortRenderMaps(ui, csgoPortState);
+      });
+      ui.prev.style.marginRight = '5px';
+      ui.next = csgoPortMakeBtn(pager, T('Next'), false, function () {
+        ++ui.page;
+        csgoPortRenderMaps(ui, csgoPortState);
+      });
 
-      csgoPortFitLabel = mvmLabel(alignHdrRow, '', { text: '' });
-      csgoPortFitLabel.style.fontSize = '11px';
-      csgoPortFitLabel.style.fontWeight = 'bold';
-      csgoPortFitLabel.style.color = '#65d995ff';
+      var right = $.CreatePanel('Panel', body, '', {});
+      right.style.width = 'fill-parent-flow(1.0)';
+      right.style.flowChildren = 'down';
+      right.style.backgroundColor = '#141b23ff';
+      right.style.border = '1px solid #313c48ff';
+      right.style.borderRadius = '4px';
+      right.style.padding = '10px 12px 12px 12px';
+      ui.target = csgoPortLabel(right, '', 20, '#f1f5faff');
+      ui.target.style.fontWeight = 'bold';
+      ui.target.style.width = '100%';
+      ui.target.style.textOverflow = 'ellipsis';
+      ui.fit = csgoPortLabel(right, '', 14, '#dde5eeff');
+      ui.fit.style.marginTop = '2px';
+      ui.fit.style.fontWeight = 'bold';
 
-      var previewBox = $.CreatePanel('Panel', rightCol, '', {});
-      previewBox.style.width = '100%';
-      previewBox.style.height = '154px';
-      previewBox.style.backgroundColor = '#101419ff';
-      previewBox.style.border = '1px solid #ffffff16';
-      previewBox.style.borderRadius = '2px';
-      previewBox.style.marginBottom = '6px';
+      var preview = $.CreatePanel('Panel', right, '', {});
+      preview.style.width = '100%';
+      preview.style.height = '315px';
+      preview.style.marginTop = '9px';
+      preview.style.backgroundColor = '#10161eff';
+      preview.style.border = '1px solid #313c48ff';
+      preview.style.borderRadius = '3px';
+      ui.image = $.CreatePanel('Image', preview, '', { scaling: 'stretch-to-fit-preserve-aspect' });
+      ui.image.style.width = '100%';
+      ui.image.style.height = '100%';
+      ui.previewMessage = csgoPortLabel(preview, '', 13, '#b9c6d3ff');
+      ui.previewMessage.style.horizontalAlign = 'center';
+      ui.previewMessage.style.verticalAlign = 'center';
 
-      csgoPortPreviewImg = $.CreatePanel('Image', previewBox, '', { scaling: 'stretch-to-fit-preserve-aspect' });
-      csgoPortPreviewImg.style.width = '100%';
-      csgoPortPreviewImg.style.height = '100%';
-      csgoPortPreviewImg.visible = false;
+      var legend = $.CreatePanel('Panel', right, '', {});
+      legend.style.flowChildren = 'right';
+      legend.style.marginTop = '6px';
+      ui.legend = legend;
+      function legendItem(label, color) {
+        var item = $.CreatePanel('Panel', legend, '', {});
+        item.style.flowChildren = 'right';
+        item.style.marginRight = '11px';
+        var swatch = $.CreatePanel('Panel', item, '', {});
+        swatch.style.width = swatch.style.height = '7px';
+        swatch.style.backgroundColor = color;
+        swatch.style.verticalAlign = 'center';
+        swatch.style.marginRight = '4px';
+        csgoPortLabel(item, label, 12, '#b9c6d3ff');
+      }
+      legendItem(T('On floor'), '#4ade80ff');
+      legendItem(T('Above'), '#facc15ff');
+      legendItem(T('Below'), '#a855f7ff');
+      legendItem(T('Outside'), '#f85252ff');
+      ui.offset = csgoPortLabel(right, '', 12, '#a7b7c7ff');
+      ui.offset.style.marginTop = '3px';
+      var controls = $.CreatePanel('Panel', right, '', {});
+      controls.style.marginTop = '8px';
+      controls.style.flowChildren = 'right';
+      ui.align = csgoPortMakeBtn(controls, T('Auto align'), false, function () { csgoPortCmd('align'); });
+      ui.align.style.marginRight = '5px';
+      ui.reset = csgoPortMakeBtn(controls, T('Reset offset'), false, function () { csgoPortCmd('reset'); });
 
-      csgoPortPreviewMsg = mvmLabel(previewBox, '', { text: T('Loading alignment preview…') });
-      csgoPortPreviewMsg.style.fontSize = '11px';
-      csgoPortPreviewMsg.style.color = '#8e99a6ff';
-      csgoPortPreviewMsg.style.horizontalAlign = 'center';
-      csgoPortPreviewMsg.style.verticalAlign = 'center';
+      var footer = $.CreatePanel('Panel', card, '', {});
+      footer.style.width = '100%';
+      footer.style.padding = '11px 22px 12px 22px';
+      footer.style.borderTop = '1px solid #313c48ff';
+      footer.style.flowChildren = 'right';
+      ui.status = csgoPortLabel(footer, '', 14, '#a7b7c7ff');
+      ui.status.style.width = 'fill-parent-flow(1.0)';
+      ui.status.style.verticalAlign = 'center';
+      ui.status.style.whiteSpace = 'normal';
+      ui.status.style.marginRight = '8px';
+      ui.original = csgoPortMakeBtn(footer, T('Play original map'), false, function () { csgoPortCmd('original'); });
+      ui.original.style.marginRight = '5px';
+      var cancel = csgoPortMakeBtn(footer, T('Cancel'), false, function () { csgoPortCmd('close'); });
+      cancel.style.marginRight = '5px';
+      ui.launch = csgoPortMakeBtn(footer, '', true, function () { csgoPortCmd('launch'); }, 'MvmCsgoPortLaunch');
 
-      csgoPortOffsetLabel = mvmLabel(rightCol, '', { text: '' });
-      csgoPortOffsetLabel.style.fontSize = '11px';
-      csgoPortOffsetLabel.style.color = '#aab3beff';
-      csgoPortOffsetLabel.style.marginBottom = '6px';
-
-      var alignBtns = $.CreatePanel('Panel', rightCol, '', {});
-      alignBtns.style.width = '100%';
-      alignBtns.style.flowChildren = 'right';
-
-      csgoPortAlignBtn = csgoPortMakeBtn(alignBtns, T('AUTO ALIGN'), false, function () { csgoPortCmd('align'); });
-      csgoPortAlignBtn.style.marginRight = '6px';
-      csgoPortResetBtn = csgoPortMakeBtn(alignBtns, T('RESET'), false, function () { csgoPortCmd('reset'); });
-
-      // Footer: status + Cancel + Port & Play
-      var ftr = $.CreatePanel('Panel', card, '', {});
-      ftr.style.width = '100%';
-      ftr.style.height = '44px';
-      ftr.style.backgroundColor = '#12161bff';
-      ftr.style.borderTop = '1px solid #ffffff1a';
-      ftr.style.padding = '0px 12px';
-      ftr.style.flowChildren = 'right';
-
-      csgoPortStatusLabel = mvmLabel(ftr, '', { text: T('Ready') });
-      csgoPortStatusLabel.style.fontSize = '11px';
-      csgoPortStatusLabel.style.color = '#aab3beff';
-      csgoPortStatusLabel.style.verticalAlign = 'center';
-      csgoPortStatusLabel.style.width = 'fill-parent-flow(1.0)';
-      csgoPortStatusLabel.style.textOverflow = 'ellipsis';
-
-      var cancelBtn = csgoPortMakeBtn(ftr, T('CANCEL'), false, function () { csgoPortCmd('close'); });
-      cancelBtn.style.marginRight = '6px';
-      csgoPortLaunchBtn = csgoPortMakeBtn(ftr, T('PORT & PLAY'), true, function () { csgoPortCmd('launch'); });
-      csgoPortLaunchLbl = csgoPortLaunchBtn.__lbl;
-
-      csgoPortBackdrop = bd;
-      csgoPortCard = card;
-      return true;
+      ui.session = -1;
+      ui.page = 0;
+      ui.query = '';
+      ui.scope = 'all';
+      ui.checkKey = null;
+      ui.mapKey = null;
+      ui.rows = [];
+      csgoPort = ui;
+      return ui;
     }
 
-    function csgoPortRenderMaps(st) {
-      if (!csgoPortMapList || !csgoPortMapList.IsValid()) return;
-      var maps = st.maps || [];
-      var sig = st.selectedIndex + '|' + maps.length + '|' + (maps[0] ? maps[0].map : '');
-      if (sig === csgoPortLastMapSig) return;
-      csgoPortLastMapSig = sig;
-
-      csgoPortMapList.RemoveAndDeleteChildren();
-      if (!st.mapsScanned) {
-        var ld = mvmLabel(csgoPortMapList, '', { text: T('Scanning installed maps…') });
-        ld.style.fontSize = '11px'; ld.style.color = '#8e99a6ff'; ld.style.margin = '6px';
-        return;
-      }
-      if (!maps.length) {
-        var em = mvmLabel(csgoPortMapList, '', { text: T('No CS2 maps found.') });
-        em.style.fontSize = '11px'; em.style.color = '#e45b5bff'; em.style.margin = '6px';
-        return;
-      }
-      for (var i = 0; i < maps.length; i++) {
-        (function (m) {
-          var selRow = (m.index === st.selectedIndex);
-          var row = $.CreatePanel('Button', csgoPortMapList, '', {});
-          row.style.width = '100%';
-          row.style.height = '28px';
-          row.style.padding = '0px 6px';
-          row.style.marginBottom = '2px';
-          row.style.borderRadius = '2px';
-          row.style.flowChildren = 'right';
-          row.style.backgroundColor = selRow ? '#2c3d4eff' : '#181d23ff';
-          row.style.border = selRow ? '1px solid #69a6e888' : '1px solid #ffffff08';
-
-          var nameLbl = mvmLabel(row, '', { text: m.title || m.map });
-          nameLbl.style.fontSize = '12px';
-          nameLbl.style.color = selRow ? '#ffffffff' : '#cfd6deff';
-          nameLbl.style.verticalAlign = 'center';
-          nameLbl.style.width = 'fill-parent-flow(1.0)';
-          nameLbl.style.textOverflow = 'ellipsis';
-          nameLbl.hittest = false;
-
-          var tagText = m.recommended && m.workshop ? T('PORT') : (m.workshop ? 'WS' : 'CS2');
-          var tag = mvmLabel(row, '', { text: tagText });
-          tag.style.fontSize = '10px';
-          tag.style.fontWeight = 'bold';
-          tag.style.padding = '1px 4px';
-          tag.style.borderRadius = '2px';
-          tag.style.verticalAlign = 'center';
-          tag.style.color = m.recommended && m.workshop ? '#12161bff' : '#cfd6deff';
-          tag.style.backgroundColor = m.recommended && m.workshop ? '#65d995ff' : (m.workshop ? '#3b4a5eff' : '#2a3038ff');
-          tag.hittest = false;
-
-          row.SetPanelEvent('onactivate', function () { csgoPortCmd('pick ' + m.index); });
-        })(maps[i]);
-      }
+    function csgoPortMapRow(parent, m) {
+      var button = $.CreatePanel('Button', parent, '', {});
+      button.style.width = '100%';
+      button.style.height = '48px';
+      button.style.marginBottom = '4px';
+      button.style.padding = '0px 11px';
+      button.style.borderRadius = '3px';
+      button.style.flowChildren = 'right';
+      var detail = $.CreatePanel('Panel', button, '', {});
+      detail.style.width = 'fill-parent-flow(1.0)';
+      detail.style.verticalAlign = 'center';
+      detail.style.flowChildren = 'down';
+      detail.hittest = false;
+      detail.hittestchildren = false;
+      var title = csgoPortLabel(detail, m.title || m.map, 16, '#edf2f8ff');
+      title.style.fontWeight = 'bold';
+      title.style.height = '21px';
+      title.style.width = '100%';
+      title.style.textOverflow = 'ellipsis';
+      var type = m.original ? T('Original map') : (m.workshop ? T('Workshop') : T('Built-in'));
+      var meta = csgoPortLabel(detail, type + '  ·  ' + m.map, 12, '#a7b7c7ff');
+      meta.style.height = '17px';
+      meta.style.width = '100%';
+      meta.style.textOverflow = 'ellipsis';
+      var score = csgoPortLabel(button, '', 16, '#a7b7c7ff');
+      score.style.marginLeft = '5px';
+      score.style.verticalAlign = 'center';
+      score.style.fontWeight = 'bold';
+      button.SetPanelEvent('onactivate', function () { csgoPortCmd('pick ' + m.index); });
+      button.SetPanelEvent('onmouseover', function () {
+        if (button.enabled && !button.__selected) button.style.backgroundColor = '#2c3947ff';
+      });
+      button.SetPanelEvent('onmouseout', function () {
+        button.style.backgroundColor = button.__selected ? '#343230ff' : '#202a34ff';
+      });
+      return { button: button, score: score };
     }
 
+    function csgoPortFitColor(value) {
+      return value < 0 ? '#a7b7c7ff' : value >= 85 ? '#8cdaa0ff' : value >= 55 ? '#f1ba64ff' : '#ffa5a0ff';
+    }
+)FMJS"
+R"FMJS(
+
+    function csgoPortRenderMaps(ui, state) {
+      var words = ui.query.split(/\s+/);
+      var maps = state.maps.filter(function (m) {
+        if ((ui.scope === 'workshop' && !m.workshop) || (ui.scope === 'builtin' && m.workshop)) return false;
+        var haystack = [m.title, m.map, m.addon, m.original ? 'original' : m.workshop ? 'workshop' : 'built-in'].join(' ').toLowerCase();
+        return words.every(function (word) { return haystack.indexOf(word) !== -1; });
+      });
+      var order = maps.map(function (m) { return m.index; }).join(' ');
+      var checkKey = state.session + '|' + order;
+      if (state.mapsScanned && ui.checkKey !== checkKey) {
+        ui.checkKey = checkKey;
+        csgoPortCmd('checks ' + order);
+      }
+      maps.sort(function (a, b) { return b.fitPercent - a.fitPercent || a.index - b.index; });
+      Object.keys(ui.filters).forEach(function (key) {
+        ui.filters[key].style.borderColor = key === ui.scope ? '#edb54dff' : '#45515fff';
+        csgoPortEnable(ui.filters[key], !state.converting);
+      });
+      ui.page = Math.max(0, Math.min(ui.page, Math.ceil(maps.length / csgoPortPageSize) - 1));
+      var start = ui.page * csgoPortPageSize;
+      var visible = maps.slice(start, start + csgoPortPageSize);
+      var indices = visible.map(function (m) { return m.index; });
+      var key = state.session + '|' + state.mapsScanned + '|' + indices.join(' ');
+      if (key !== ui.mapKey) {
+        ui.mapKey = key;
+        ui.list.RemoveAndDeleteChildren();
+        ui.rows = visible.map(function (m) { return csgoPortMapRow(ui.list, m); });
+        if (!visible.length) {
+          var message = !state.mapsScanned ? T('Scanning installed maps…') :
+            (state.maps.length ? T('No installed maps match this search.') : T('No installed maps found.'));
+          var empty = csgoPortLabel(ui.list, message, 13, '#a7b7c7ff');
+          empty.style.margin = '8px';
+        }
+      }
+
+      visible.forEach(function (m, i) {
+        var row = ui.rows[i];
+        var selected = m.index === state.selectedIndex;
+        row.button.__selected = selected;
+        row.button.style.backgroundColor = selected ? '#343230ff' : '#202a34ff';
+        row.button.style.border = '1px solid ' + (selected ? '#d8a247ff' : '#303d4bff');
+        csgoPortEnable(row.button, !state.converting);
+        var fit = m.fitPercent;
+        row.score.style.color = csgoPortFitColor(fit);
+        row.score.text = fit >= 0 ? fit + '%' :
+          (m.checked || (!state.probing && !state.hasPaths) ? T('Unavailable') : T('Checking…'));
+      });
+      var checked = maps.filter(function (m) { return m.checked; }).length;
+      ui.count.text = maps.length && (state.hasPaths || state.probing) && checked < maps.length ?
+        T('Checked {0} of {1}', checked, maps.length) :
+        (maps.length ? T('{0}–{1} of {2}', start + 1, start + visible.length, maps.length) : '');
+      ui.prev.visible = ui.next.visible = maps.length > csgoPortPageSize;
+      csgoPortEnable(ui.prev, !state.converting && ui.page > 0);
+      csgoPortEnable(ui.next, !state.converting && start + visible.length < maps.length);
+    }
     function csgoPortRender() {
       var raw = host.GetAttributeString('csgoport', '');
       if (!raw) return;
       try { csgoPortState = JSON.parse(raw); } catch (e) { return; }
-      if (!csgoPortState || !csgoPortState.open) {
-        if (csgoPortBackdrop && csgoPortBackdrop.IsValid()) csgoPortBackdrop.visible = false;
+      var state = csgoPortState;
+      if (!state.open) {
+        if (csgoPort && csgoPort.backdrop.IsValid()) csgoPort.backdrop.visible = false;
         return;
       }
-      if (!csgoPortEnsureDom()) return;
-      var st = csgoPortState;
-      csgoPortBackdrop.visible = true;
-
-      var csgoMap = st.csgoMap || T('this map');
-      csgoPortHeaderTitle.text = st.csgoMap ? T('CS:GO DEMO') + '  ·  ' + st.csgoMap : T('CS:GO DEMO');
-      if (st.hasMatchingPort) {
-        csgoPortNotice.text = T('This is a CS:GO demo. A Workshop port of {0} was found and picked. You can also pick a CS2 map below and use Auto Align.', csgoMap);
-      } else {
-        csgoPortNotice.text = T('This is a CS:GO demo. A Workshop port of {0} gives the best match. Or pick a CS2 map below and use Auto Align.', csgoMap);
+      var ui = csgoPortEnsureDom();
+      if (!ui) return;
+      if (ui.session !== state.session) {
+        ui.session = state.session;
+        ui.query = '';
+        ui.search.text = '';
+        ui.placeholder.visible = true;
+        ui.page = 0;
+        ui.scope = 'all';
+        ui.imageUrl = '';
       }
+      ui.backdrop.visible = true;
+      ui.search.enabled = !state.converting;
+      ui.heading.text = state.legacy ? T('Choose a map for conversion') : T('Choose a playback map');
+      ui.description.text = T('Recorded map') + '  ·  ' + (state.sourceMap || T('Unknown'));
+      csgoPortRenderMaps(ui, state);
 
-      csgoPortRenderMaps(st);
-
-      if (st.previewUrl && st.previewUrl !== csgoPortLastPreviewUrl) {
-        csgoPortLastPreviewUrl = st.previewUrl;
-        csgoPortPreviewImg.SetImage(st.previewUrl);
-        csgoPortPreviewImg.visible = true;
-        csgoPortPreviewMsg.visible = false;
-      } else if (!st.previewUrl) {
-        csgoPortPreviewImg.visible = false;
-        csgoPortPreviewMsg.visible = true;
-        csgoPortPreviewMsg.text = st.loadingMap ? T('Loading the map floor…') : (st.probing ? T('Reading the CS:GO demo paths…') : T('No preview'));
+      var selected = state.selectedIndex >= 0 ? state.maps[state.selectedIndex] : null;
+      ui.target.text = selected ? selected.title : T('Map preview');
+      ui.image.visible = !!state.previewUrl;
+      if (state.previewUrl && ui.imageUrl !== state.previewUrl) {
+        ui.imageUrl = state.previewUrl;
+        ui.image.SetImage(state.previewUrl);
       }
-
-      if (st.fitPercent >= 0) {
-        csgoPortFitLabel.text = T('{0}% ON FLOOR', st.fitPercent);
-        csgoPortFitLabel.style.color = st.fitPercent >= 75 ? '#65d995ff' : (st.fitPercent >= 40 ? '#f0b323ff' : '#e45b5bff');
-      } else {
-        csgoPortFitLabel.text = st.aligning ? T('ALIGNING…') : '';
-      }
-
-      var r1 = function (n) { return Math.round((n || 0) * 10) / 10; };
-      csgoPortOffsetLabel.text = T('Offset {0}, {1}, {2}  ·  Yaw {3}°', r1(st.ox), r1(st.oy), r1(st.oz), r1(st.oyaw));
-
-      var busy = !!(st.converting || st.aligning);
-      csgoPortAlignBtn.enabled = !busy && !st.probing && !st.loadingMap;
-      csgoPortAlignBtn.style.opacity = csgoPortAlignBtn.enabled ? '1' : '0.45';
-      csgoPortResetBtn.enabled = !busy;
-      csgoPortLaunchBtn.enabled = !st.converting && st.selectedIndex >= 0;
-      csgoPortLaunchBtn.style.opacity = csgoPortLaunchBtn.enabled ? '1' : '0.45';
-      csgoPortLaunchLbl.text = st.converting ? T('CONVERTING…') : T('PORT & PLAY');
-
-      csgoPortStatusLabel.text = st.error ? T('Error: {0}', st.error) : (st.status || T('Ready'));
-      csgoPortStatusLabel.style.color = st.error ? '#e45b5bff' : '#aab3beff';
+      ui.previewMessage.visible = !state.previewUrl;
+      ui.previewMessage.text = state.probing ? T('Reading recorded player positions…') :
+        (state.loadingMap ? T('Checking floor geometry…') : T('Preview unavailable'));
+      ui.fit.text = state.fitPercent >= 0 ? T('{0}% of player positions on the floor', state.fitPercent) :
+        (state.loadingMap ? T('Measuring floor match…') : T('Floor match unavailable'));
+      ui.fit.style.color = csgoPortFitColor(state.fitPercent);
+      ui.legend.visible = state.fitPercent >= 0;
+      var round = function (n) { return Math.round((n || 0) * 10) / 10; };
+      ui.offset.text = selected && !state.loadingMap && state.previewUrl ?
+        T('Offset') + ' ' + round(state.ox) + ', ' + round(state.oy) + ', ' + round(state.oz) + '   ·   ' + T('Yaw') + ' ' + round(state.oyaw) + '°' : '';
+      csgoPortEnable(ui.align, state.canAlign && !state.loadingMap && !state.converting);
+      csgoPortEnable(ui.reset, ui.align.enabled);
+      ui.original.visible = !state.legacy && !!state.sourceMap && !(selected && selected.original);
+      csgoPortEnable(ui.original, !state.converting);
+      csgoPortEnable(ui.launch, state.canLaunch && !state.converting);
+      ui.launch.__lbl.text = state.legacy ? T('Convert and play') : T('Play selected map');
+      ui.status.text = state.error || (state.converting ?
+        (state.legacy ? T('Converting demo…') : T('Preparing playback map…')) :
+        state.probeError || state.mapError || (state.legacy ?
+          T('Ranked by floor match using grounded player positions.') : T('The playback map is saved with this demo.')));
+      ui.status.style.color = state.error ? '#ffa5a0ff' : '#b9c6d3ff';
     }
 )FMJS"

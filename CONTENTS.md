@@ -29,6 +29,7 @@ Deadlock hooks.
   smoke-tick scanning, with no duplicate implementation under `Automation/verify/`.
 - [`FilmmakerDemoRepairGo/`](FilmmakerDemoRepairGo): legacy CS2 demo repair helper.
 - [`FilmmakerDemoKeyframesGo/`](FilmmakerDemoKeyframesGo): writes keyframed demo copies for one-frame backward seeks.
+- [`FilmmakerDemoCsgoPortGo/`](FilmmakerDemoCsgoPortGo): converts legacy CS:GO demos for CS2 playback.
 - [`Assets/`](Assets): versioned SOURCE:MVM media masters.
 
 - [`SourceMovieMakerLauncher/`](SourceMovieMakerLauncher): standalone Electron/React CS2

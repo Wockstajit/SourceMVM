@@ -41,9 +41,12 @@ void ParseFileHeader(const uint8_t* data, size_t len, DemoHeaderInfo& out) {
 	ProtobufReader r(data, len);
 	uint32_t field; PbWire wire;
 	while (r.ReadTag(field, wire)) {
-		if (field == 5 && wire == PbWire::LengthDelimited) {
+		if ((field == 5 || field == 10) && wire == PbWire::LengthDelimited) {
 			const uint8_t* p; size_t l;
-			if (r.ReadBytes(p, l)) { out.map.assign((const char*)p, l); continue; }
+			if (r.ReadBytes(p, l)) {
+				(field == 5 ? out.map : out.addons).assign((const char*)p, l);
+				continue;
+			}
 			return;
 		}
 		if (field == 3 && wire == PbWire::LengthDelimited) {

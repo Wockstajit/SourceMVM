@@ -43,9 +43,15 @@ struct ExtractSummary {
 ExtractSummary ExtractMap(const std::filesystem::path &cs2Root, const std::string &map, const std::filesystem::path &outDir,
                           const ExtractOptions &options = {});
 
-// True when `<outDir>/<map>.json` is a current-format manifest whose recorded source files
+// The manifest path for `map` (and optional Workshop `addon`). Incorporating the sanitized addon
+// ID prevents same-named maps (e.g., official `de_overpass` vs Workshop `de_overpass`) from
+// colliding on disk.
+std::filesystem::path CacheManifestPath(const std::filesystem::path &outDir, const std::string &map,
+                                        const std::string &addon = {});
+
+// True when `manifest` is a current-format manifest whose recorded source files
 // all still have their recorded size and write time. With `addon`, the cache must also have been
-// read from that Workshop item: one cache per map name holds whichever source was asked for last.
+// read from that Workshop item.
 bool CacheCurrent(const std::filesystem::path &manifest, const std::string &map, const std::string &addon = {});
 
 // Removes digest-named payloads in `outDir` that no manifest references, and manifests of an

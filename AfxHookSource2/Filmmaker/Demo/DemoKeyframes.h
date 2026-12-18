@@ -62,6 +62,10 @@ KeyframeState DemoKeyframes_State();
 std::string DemoKeyframes_StatusText();
 bool DemoKeyframes_HelperAvailable();
 
+// Runs on the conversion worker before the freshly written demo is opened in CS2.
+// Replaces that file atomically after adding and verifying native full packets.
+void DemoKeyframes_EmbedConvertedSeekPoints(const std::wstring& demoPath);
+
 // Waits for an in-flight build (shutdown).
 void DemoKeyframes_Reset();
 

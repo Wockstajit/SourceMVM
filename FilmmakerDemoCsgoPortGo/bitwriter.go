@@ -523,7 +523,7 @@ func (w *bitWriter) writeFieldPathTransition(cur *[]int, target []int) error {
 					}
 				}
 			}
-			*cur = append([]int(nil), target...)
+			*cur = append((*cur)[:0], target...)
 			return nil
 		}
 	}
@@ -542,32 +542,32 @@ func (w *bitWriter) writeFieldPathTransition(cur *[]int, target []int) error {
 			r := target[len(target)-1]
 			if dl == 0 && r == 0 {
 				w.writeFPOp(opPushOneLeftDeltaZeroRightZero)
-				*cur = append([]int(nil), target...)
+				*cur = append((*cur)[:0], target...)
 				return nil
 			} else if dl == 0 && r > 0 {
 				w.writeFPOp(opPushOneLeftDeltaZeroRightNonZ)
 				w.writeUBitVarFP(uint32(r))
-				*cur = append([]int(nil), target...)
+				*cur = append((*cur)[:0], target...)
 				return nil
 			} else if dl == 1 && r == 0 {
 				w.writeFPOp(opPushOneLeftDeltaOneRightZero)
-				*cur = append([]int(nil), target...)
+				*cur = append((*cur)[:0], target...)
 				return nil
 			} else if dl == 1 && r > 0 {
 				w.writeFPOp(opPushOneLeftDeltaOneRightNonZ)
 				w.writeUBitVarFP(uint32(r))
-				*cur = append([]int(nil), target...)
+				*cur = append((*cur)[:0], target...)
 				return nil
 			} else if dl >= 0 && r == 0 {
 				w.writeFPOp(opPushOneLeftDeltaNRightZero)
 				w.writeUBitVarFP(uint32(dl))
-				*cur = append([]int(nil), target...)
+				*cur = append((*cur)[:0], target...)
 				return nil
 			} else if dl >= 2 && r >= 1 {
 				w.writeFPOp(opPushOneLeftDeltaNRightNonZ)
 				w.writeUBitVarFP(uint32(dl - 2))
 				w.writeUBitVarFP(uint32(r - 1))
-				*cur = append([]int(nil), target...)
+				*cur = append((*cur)[:0], target...)
 				return nil
 			}
 		}
@@ -582,7 +582,7 @@ func (w *bitWriter) writeFieldPathTransition(cur *[]int, target []int) error {
 			w.writeFPOp(opPopAllButOnePlusN)
 			w.writeUBitVarFP(uint32(d - 1))
 		}
-		*cur = append([]int(nil), target...)
+		*cur = append((*cur)[:0], target...)
 		return nil
 	}
 
@@ -601,7 +601,7 @@ func (w *bitWriter) writeFieldPathTransition(cur *[]int, target []int) error {
 				w.writeBool(false)
 			}
 		}
-		*cur = append([]int(nil), target...)
+		*cur = append((*cur)[:0], target...)
 		return nil
 	}
 
@@ -622,7 +622,7 @@ func (w *bitWriter) writeFieldPathTransition(cur *[]int, target []int) error {
 	for i := len(c); i < len(target); i++ {
 		w.writeUBitVarFP(uint32(target[i]))
 	}
-	*cur = append([]int(nil), target...)
+	*cur = append((*cur)[:0], target...)
 	return nil
 }
 

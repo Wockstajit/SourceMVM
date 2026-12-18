@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/binary"
 	"io"
 	"math"
@@ -53,12 +54,13 @@ func readSourceTables(r io.ReadSeeker) map[string]*msg3.CSVCMsg_SendTable {
 	if _, err := r.Seek(demoHeaderSize, io.SeekStart); err != nil {
 		return nil
 	}
+	br := bufio.NewReaderSize(r, 256*1024)
 	for {
 		var cmd [6]byte // command, tick, player slot
-		if _, err := io.ReadFull(r, cmd[:]); err != nil {
+		if _, err := io.ReadFull(br, cmd[:]); err != nil {
 			return nil
 		}
-		var prefix int64
+		var prefix int
 		switch cmd[0] {
 		case 1, 2: // signon and packet carry command info and sequence numbers
 			prefix = 160
@@ -70,15 +72,18 @@ func readSourceTables(r io.ReadSeeker) map[string]*msg3.CSVCMsg_SendTable {
 		default:
 			return nil
 		}
-		if _, err := r.Seek(prefix, io.SeekCurrent); err != nil {
+		if prefix > 0 {
+			if _, err := br.Discard(prefix); err != nil {
+				return nil
+			}
+		}
+		var sizeBuf [4]byte
+		if _, err := io.ReadFull(br, sizeBuf[:]); err != nil {
 			return nil
 		}
-		var size uint32
-		if err := binary.Read(r, binary.LittleEndian, &size); err != nil {
-			return nil
-		}
+		size := binary.LittleEndian.Uint32(sizeBuf[:])
 		if cmd[0] != 6 {
-			if _, err := r.Seek(int64(size), io.SeekCurrent); err != nil {
+			if _, err := io.CopyN(io.Discard, br, int64(size)); err != nil {
 				return nil
 			}
 			continue
@@ -87,7 +92,7 @@ func readSourceTables(r io.ReadSeeker) map[string]*msg3.CSVCMsg_SendTable {
 			return nil
 		}
 		data := make([]byte, size)
-		if _, err := io.ReadFull(r, data); err != nil {
+		if _, err := io.ReadFull(br, data); err != nil {
 			return nil
 		}
 		tables := make(map[string]*msg3.CSVCMsg_SendTable)

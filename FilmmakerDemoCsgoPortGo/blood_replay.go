@@ -11,11 +11,111 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+const bloodGridCellSize = 128.0
+
+var bloodDecalGroupHash = murmurHash2("blood", 0x31415926)
+
+type bloodGrid struct {
+	minX, minY float64
+	cellSize   float64
+	nx, ny     int
+	cellStart  []int32
+	cellTris   []int32
+}
+
 type bloodCollision struct {
 	vertices []r3.Vector
 	indices  []uint32
 	offset   r3.Vector
 	sin, cos float64
+	grid     bloodGrid
+}
+
+func buildBloodGrid(vertices []r3.Vector, indices []uint32) bloodGrid {
+	if len(vertices) == 0 || len(indices) < 3 {
+		return bloodGrid{}
+	}
+	minX, maxX := vertices[0].X, vertices[0].X
+	minY, maxY := vertices[0].Y, vertices[0].Y
+	for _, v := range vertices[1:] {
+		if v.X < minX {
+			minX = v.X
+		}
+		if v.X > maxX {
+			maxX = v.X
+		}
+		if v.Y < minY {
+			minY = v.Y
+		}
+		if v.Y > maxY {
+			maxY = v.Y
+		}
+	}
+	cellSize := bloodGridCellSize
+	nx := max(1, int(math.Floor((maxX-minX)/cellSize))+1)
+	ny := max(1, int(math.Floor((maxY-minY)/cellSize))+1)
+	for nx*ny > 262144 {
+		cellSize *= 2
+		nx = max(1, int(math.Floor((maxX-minX)/cellSize))+1)
+		ny = max(1, int(math.Floor((maxY-minY)/cellSize))+1)
+	}
+	cellRange := func(i int) (int, int, int, int) {
+		a := vertices[indices[i]]
+		b := vertices[indices[i+1]]
+		c := vertices[indices[i+2]]
+		loX := min(a.X, min(b.X, c.X))
+		hiX := max(a.X, max(b.X, c.X))
+		loY := min(a.Y, min(b.Y, c.Y))
+		hiY := max(a.Y, max(b.Y, c.Y))
+		cx0 := max(0, min(nx-1, int(math.Floor((loX-minX)/cellSize))))
+		cx1 := max(0, min(nx-1, int(math.Floor((hiX-minX)/cellSize))))
+		cy0 := max(0, min(ny-1, int(math.Floor((loY-minY)/cellSize))))
+		cy1 := max(0, min(ny-1, int(math.Floor((hiY-minY)/cellSize))))
+		return cx0, cx1, cy0, cy1
+	}
+
+	numCells := nx * ny
+	counts := make([]int32, numCells)
+	for i := 0; i < len(indices); i += 3 {
+		cx0, cx1, cy0, cy1 := cellRange(i)
+		for cy := cy0; cy <= cy1; cy++ {
+			row := cy * nx
+			for cx := cx0; cx <= cx1; cx++ {
+				counts[row+cx]++
+			}
+		}
+	}
+
+	cellStart := make([]int32, numCells+1)
+	for c := 0; c < numCells; c++ {
+		cellStart[c+1] = cellStart[c] + counts[c]
+	}
+	cellTris := make([]int32, cellStart[numCells])
+	writePos := make([]int32, numCells)
+	copy(writePos, cellStart[:numCells])
+
+	for i := 0; i < len(indices); i += 3 {
+		cx0, cx1, cy0, cy1 := cellRange(i)
+		tri := int32(i)
+		for cy := cy0; cy <= cy1; cy++ {
+			row := cy * nx
+			for cx := cx0; cx <= cx1; cx++ {
+				cell := row + cx
+				cellTris[writePos[cell]] = tri
+				writePos[cell]++
+			}
+		}
+	}
+
+	return bloodGrid{
+		minX:      minX,
+		minY:      minY,
+		cellSize:  cellSize,
+		nx:        nx,
+		ny:        ny,
+		cellStart: cellStart,
+		cellTris:  cellTris,
+	}
 }
 
 // The importer writes the target map's native physics in the existing
@@ -56,6 +156,7 @@ func loadBloodCollision(path string, x, y, z, yaw float64) (*bloodCollision, err
 		}
 		mesh.indices[i] = index
 	}
+	mesh.grid = buildBloodGrid(mesh.vertices, mesh.indices)
 	return mesh, nil
 }
 
@@ -81,28 +182,67 @@ func (mesh *bloodCollision) decal(effect impactEffect) *msg.CMsgPlaceDecalEvent 
 	origin := bloodRotate(bloodVector(effect.origin), mesh.sin, mesh.cos).Add(mesh.offset)
 	direction := bloodRotate(normal.Normalize().Mul(-1), mesh.sin, mesh.cos)
 	nearest := 256.0
+	bestIdx := -1
 	var hitNormal r3.Vector
-	for i := 0; i < len(mesh.indices); i += 3 {
+	testTri := func(i int) {
 		a := mesh.vertices[mesh.indices[i]]
 		u := mesh.vertices[mesh.indices[i+1]].Sub(a)
 		v := mesh.vertices[mesh.indices[i+2]].Sub(a)
 		p := direction.Cross(v)
 		determinant := u.Dot(p)
 		if math.Abs(determinant) < 1e-7 {
-			continue
+			return
 		}
 		t := origin.Sub(a)
 		b := t.Dot(p) / determinant
 		if b < 0 || b > 1 {
-			continue
+			return
 		}
 		q := t.Cross(u)
 		c := direction.Dot(q) / determinant
 		distance := v.Dot(q) / determinant
-		if c < 0 || b+c > 1 || distance <= 0.01 || distance >= nearest {
-			continue
+		if c < 0 || b+c > 1 || distance <= 0.01 || distance > nearest || (distance == nearest && (bestIdx < 0 || i >= bestIdx)) {
+			return
 		}
-		nearest, hitNormal = distance, u.Cross(v).Normalize()
+		nearest, bestIdx, hitNormal = distance, i, u.Cross(v).Normalize()
+	}
+
+	if g := &mesh.grid; g.nx > 0 {
+		end := origin.Add(direction.Mul(256.0))
+		rMinX, rMaxX := min(origin.X, end.X), max(origin.X, end.X)
+		rMinY, rMaxY := min(origin.Y, end.Y), max(origin.Y, end.Y)
+		rx0 := int(math.Floor((rMinX - g.minX) / g.cellSize))
+		rx1 := int(math.Floor((rMaxX - g.minX) / g.cellSize))
+		ry0 := int(math.Floor((rMinY - g.minY) / g.cellSize))
+		ry1 := int(math.Floor((rMaxY - g.minY) / g.cellSize))
+		if rx1 < 0 || rx0 >= g.nx || ry1 < 0 || ry0 >= g.ny {
+			return nil
+		}
+		if rx0 < 0 {
+			rx0 = 0
+		}
+		if rx1 >= g.nx {
+			rx1 = g.nx - 1
+		}
+		if ry0 < 0 {
+			ry0 = 0
+		}
+		if ry1 >= g.ny {
+			ry1 = g.ny - 1
+		}
+		for cy := ry0; cy <= ry1; cy++ {
+			row := cy * g.nx
+			for cx := rx0; cx <= rx1; cx++ {
+				cell := row + cx
+				for k := g.cellStart[cell]; k < g.cellStart[cell+1]; k++ {
+					testTri(int(g.cellTris[k]))
+				}
+			}
+		}
+	} else {
+		for i := 0; i < len(mesh.indices); i += 3 {
+			testTri(i)
+		}
 	}
 	if hitNormal.Norm2() == 0 {
 		return nil
@@ -115,7 +255,7 @@ func (mesh *bloodCollision) decal(effect impactEffect) *msg.CMsgPlaceDecalEvent 
 		Position:  bloodWireVector(bloodRotate(pos, -mesh.sin, mesh.cos)),
 		Normal:    bloodWireVector(bloodRotate(hitNormal, -mesh.sin, mesh.cos)),
 		Boneindex: proto.Int32(-1), Triangleindex: proto.Int32(-1),
-		DecalGroupName: proto.Uint32(murmurHash2("blood", 0x31415926)),
+		DecalGroupName: proto.Uint32(bloodDecalGroupHash),
 		Entityhandle:   proto.Uint32(makeEHandle(0, 1)),
 	}
 }

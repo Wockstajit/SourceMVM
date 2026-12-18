@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bufio"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"reflect"
@@ -52,6 +55,16 @@ type demoFrame struct {
 	payload []byte
 }
 
+type resolveKey struct {
+	className string
+	dotPath   string
+}
+
+type resolveEntry struct {
+	field *resolvedField
+	err   error
+}
+
 type donorSchema struct {
 	signonFrames     []demoFrame
 	fileHeader       *msg.CDemoFileHeader
@@ -70,9 +83,8 @@ type donorSchema struct {
 	stringTableCount int32
 	avatarTableID    int32
 	avatarTable      *msg.CSVCMsg_CreateStringTable
-	ctModelHash      uint64
-	tModelHash       uint64
 	startServerTick  uint32
+	resolveCache     map[resolveKey]resolveEntry
 }
 
 func (ds *donorSchema) compatibleWeaponBaseline(class string, baselines map[int32][]byte) []byte {
@@ -102,6 +114,20 @@ func (ds *donorSchema) nativeBaselinesByID() map[int32][]byte {
 	return byID
 }
 
+func keepSignonBaselines(preferred, signon []*msg.CDemoStringTablesItemsT) []*msg.CDemoStringTablesItemsT {
+	present := make(map[string]bool, len(preferred)+len(signon))
+	for _, entry := range preferred {
+		present[entry.GetStr()] = true
+	}
+	for _, entry := range signon {
+		if !present[entry.GetStr()] {
+			preferred = append(preferred, entry)
+			present[entry.GetStr()] = true
+		}
+	}
+	return preferred
+}
+
 func extractBaseType(varType string) string {
 	t := strings.TrimSuffix(strings.TrimSpace(varType), "*")
 	if i := strings.IndexByte(t, '<'); i >= 0 {
@@ -117,14 +143,72 @@ func readDemoFrames(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
-func loadDonorSchema(path string) (*donorSchema, error) {
-	data, err := os.ReadFile(path)
+func readDemoFileHeader(path string) (*msg.CDemoFileHeader, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < 16 || string(data[:8]) != "PBDEMS2\x00" {
+	defer f.Close()
+
+	var header [16]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil || string(header[:8]) != "PBDEMS2\x00" {
+		return nil, fmt.Errorf("demo is not a PBDEMS2 demo")
+	}
+
+	br := bufio.NewReaderSize(f, 64*1024)
+	for {
+		cmdRaw, err := binary.ReadUvarint(br)
+		if err != nil {
+			break
+		}
+		if _, err := binary.ReadUvarint(br); err != nil {
+			break
+		}
+		sz, err := binary.ReadUvarint(br)
+		if err != nil || sz > 128<<20 {
+			break
+		}
+		cmd := int32(cmdRaw &^ 0x40)
+		comp := (cmdRaw & 0x40) != 0
+		if cmd == int32(msg.EDemoCommands_DEM_FileHeader) {
+			raw := make([]byte, sz)
+			if _, err := io.ReadFull(br, raw); err != nil {
+				return nil, err
+			}
+			if comp {
+				raw, err = snappy.Decode(nil, raw)
+				if err != nil {
+					return nil, fmt.Errorf("snappy decode DEM_FileHeader: %w", err)
+				}
+			}
+			var fh msg.CDemoFileHeader
+			if err := proto.Unmarshal(raw, &fh); err != nil {
+				return nil, err
+			}
+			return &fh, nil
+		}
+		if cmd == int32(msg.EDemoCommands_DEM_SyncTick) {
+			break
+		}
+		if _, err := br.Discard(int(sz)); err != nil {
+			break
+		}
+	}
+	return nil, fmt.Errorf("demo missing DEM_FileHeader")
+}
+
+func loadDonorSchema(path string) (*donorSchema, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	var header [16]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil || string(header[:8]) != "PBDEMS2\x00" {
 		return nil, fmt.Errorf("donor is not a PBDEMS2 demo")
 	}
+	spawngroupsOffset := binary.LittleEndian.Uint32(header[12:16])
 
 	ds := &donorSchema{
 		classIDByName:   make(map[string]int32),
@@ -132,32 +216,30 @@ func loadDonorSchema(path string) (*donorSchema, error) {
 		serializers:     make(map[serKey]*serSpec),
 		latestSer:       make(map[string]*serSpec),
 		eventDescs:      make(map[string]*msg.CMsgSource1LegacyGameEventListDescriptorT),
-		ctModelHash:     16117112829760262417,
-		tModelHash:      14379379687539722497,
 		startServerTick: 0,
+		resolveCache:    make(map[resolveKey]resolveEntry, 128),
 	}
 
-	pos := 16
+	br := bufio.NewReaderSize(f, 256*1024)
 	pastSync := false
+	var signonBaselines []*msg.CDemoStringTablesItemsT
 	gotFirstPacket := false
-	for pos < len(data) {
-		cmdRaw, n := protowire.ConsumeVarint(data[pos:])
-		if n < 0 {
+	gotFullPacket := false
+	var scratch []byte
+
+	for {
+		cmdRaw, err := binary.ReadUvarint(br)
+		if err != nil {
 			break
 		}
-		pos += n
-		tickRaw, n := protowire.ConsumeVarint(data[pos:])
-		if n < 0 {
+		tickRaw, err := binary.ReadUvarint(br)
+		if err != nil {
 			break
 		}
-		pos += n
-		sz, n := protowire.ConsumeVarint(data[pos:])
-		if n < 0 || pos+n+int(sz) > len(data) {
+		sz, err := binary.ReadUvarint(br)
+		if err != nil || sz > 128<<20 {
 			break
 		}
-		pos += n
-		payload := data[pos : pos+int(sz)]
-		pos += int(sz)
 
 		cmd := int32(cmdRaw &^ 0x40)
 		comp := (cmdRaw & 0x40) != 0
@@ -165,17 +247,31 @@ func loadDonorSchema(path string) (*donorSchema, error) {
 		spawnFooterNeeded := cmd == int32(msg.EDemoCommands_DEM_SpawnGroups) && (ds.worldSpawnGroup == nil || ds.skyboxSpawnGroup == nil)
 		needDecode := !pastSync || packetNeeded || spawnFooterNeeded || cmd == int32(msg.EDemoCommands_DEM_FullPacket)
 		if !needDecode {
+			if _, err := br.Discard(int(sz)); err != nil {
+				break
+			}
 			continue
 		}
+
+		var payload []byte
 		if comp {
-			payload, err = snappy.Decode(nil, payload)
+			if cap(scratch) < int(sz) {
+				scratch = make([]byte, sz)
+			} else {
+				scratch = scratch[:sz]
+			}
+			if _, err := io.ReadFull(br, scratch); err != nil {
+				break
+			}
+			payload, err = snappy.Decode(nil, scratch)
 			if err != nil {
 				return nil, fmt.Errorf("snappy decode frame cmd=%d: %w", cmd, err)
 			}
 		} else {
-			cp := make([]byte, len(payload))
-			copy(cp, payload)
-			payload = cp
+			payload = make([]byte, sz)
+			if _, err := io.ReadFull(br, payload); err != nil {
+				break
+			}
 		}
 
 		if !pastSync {
@@ -213,6 +309,11 @@ func loadDonorSchema(path string) (*donorSchema, error) {
 				var tables msg.CDemoStringTables
 				if proto.Unmarshal(payload, &tables) == nil {
 					ds.readEffectNames(&tables)
+					for _, table := range tables.GetTables() {
+						if table.GetTableName() == "instancebaseline" {
+							signonBaselines = keepSignonBaselines(table.GetItems(), signonBaselines)
+						}
+					}
 				}
 			case int32(msg.EDemoCommands_DEM_Recovery):
 				var recovery msg.CDemoRecovery
@@ -235,27 +336,65 @@ func loadDonorSchema(path string) (*donorSchema, error) {
 				ds.scanNetMsgs(dp.GetData(), !gotFirstPacket)
 			}
 			gotFirstPacket = true
-			continue
-		}
-
-		if spawnFooterNeeded {
+		} else if spawnFooterNeeded {
 			ds.scanSpawnGroupsFooter(payload)
-			continue
-		}
-
-		if cmd == int32(msg.EDemoCommands_DEM_FullPacket) {
+		} else if cmd == int32(msg.EDemoCommands_DEM_FullPacket) {
 			var fp msg.CDemoFullPacket
 			if err := proto.Unmarshal(payload, &fp); err == nil {
 				if fp.StringTable != nil {
 					ds.readEffectNames(fp.StringTable)
 					for _, t := range fp.StringTable.Tables {
-						if t.GetTableName() == "instancebaseline" && len(t.Items) >= len(ds.finalBaselines) {
-							ds.finalBaselines = t.Items
+						if t.GetTableName() == "instancebaseline" {
+							if len(t.Items) >= len(ds.finalBaselines) {
+								ds.finalBaselines = keepSignonBaselines(t.Items, ds.finalBaselines)
+							} else {
+								ds.finalBaselines = keepSignonBaselines(ds.finalBaselines, t.Items)
+							}
 						}
 					}
 				}
 				if ds.worldSpawnGroup == nil && fp.Packet != nil {
 					ds.scanNetMsgs(fp.Packet.GetData(), false)
+				}
+				gotFullPacket = true
+			}
+		}
+
+		if pastSync && gotFirstPacket && gotFullPacket &&
+			ds.fileHeader != nil &&
+			len(ds.classIDByName) > 0 &&
+			len(ds.serializers) > 0 &&
+			ds.worldSpawnGroup != nil &&
+			len(ds.effectNames) > 0 &&
+			len(ds.finalBaselines) >= 40 {
+			break
+		}
+	}
+
+	if (ds.worldSpawnGroup == nil || ds.skyboxSpawnGroup == nil) && spawngroupsOffset > 16 {
+		if _, err := f.Seek(int64(spawngroupsOffset), io.SeekStart); err == nil {
+			br.Reset(f)
+			if cmdRaw, err := binary.ReadUvarint(br); err == nil {
+				if _, err := binary.ReadUvarint(br); err == nil {
+					if sz, err := binary.ReadUvarint(br); err == nil && sz <= 128<<20 {
+						cmd := int32(cmdRaw &^ 0x40)
+						comp := (cmdRaw & 0x40) != 0
+						if cmd == int32(msg.EDemoCommands_DEM_SpawnGroups) {
+							raw := make([]byte, sz)
+							if _, err := io.ReadFull(br, raw); err == nil {
+								if comp {
+									if dec, err := snappy.Decode(nil, raw); err == nil {
+										raw = dec
+									} else {
+										raw = nil
+									}
+								}
+								if len(raw) > 0 {
+									ds.scanSpawnGroupsFooter(raw)
+								}
+							}
+						}
+					}
 				}
 			}
 		}
@@ -265,6 +404,9 @@ func loadDonorSchema(path string) (*donorSchema, error) {
 		ds.maxClasses = int32(len(ds.classIDByName))
 	}
 	ds.classIDBits = uint32(math.Log2(float64(ds.maxClasses))) + 1
+	// A later snapshot can be larger while omitting classes that the converted
+	// match creates immediately, including the player pawn and controller.
+	ds.finalBaselines = keepSignonBaselines(ds.finalBaselines, signonBaselines)
 	// Record ONLY classes that actually have an instancebaseline entry so CS2 never hits
 	// "FATAL ERROR: GetClassBaseline: FindStringIndex(...) failed."
 	nameByID := make(map[int32]string, len(ds.classIDByName))
@@ -360,34 +502,46 @@ func (ds *donorSchema) parseSendTables(raw []byte) error {
 }
 
 func (ds *donorSchema) resolve(className string, dotPath string) (*resolvedField, error) {
+	key := resolveKey{className: className, dotPath: dotPath}
+	if ds.resolveCache != nil {
+		if entry, ok := ds.resolveCache[key]; ok {
+			return entry.field, entry.err
+		}
+	} else {
+		ds.resolveCache = make(map[resolveKey]resolveEntry, 128)
+	}
+	store := func(rf *resolvedField, err error) (*resolvedField, error) {
+		ds.resolveCache[key] = resolveEntry{field: rf, err: err}
+		return rf, err
+	}
 	parts := strings.Split(dotPath, ".")
 	ser := ds.latestSer[className]
 	if ser == nil {
-		return nil, fmt.Errorf("unknown serializer %q", className)
+		return store(nil, fmt.Errorf("unknown serializer %q", className))
 	}
 	path := make([]int, 0, len(parts))
 	var leaf *fieldSpec
 	for i, part := range parts {
 		idx, ok := ser.byName[part]
 		if !ok {
-			return nil, fmt.Errorf("field %q not found in serializer %q (full=%q)", part, ser.name, dotPath)
+			return store(nil, fmt.Errorf("field %q not found in serializer %q (full=%q)", part, ser.name, dotPath))
 		}
 		path = append(path, idx)
 		leaf = ser.fields[idx]
 		if i < len(parts)-1 {
 			if leaf.subSerName == "" {
-				return nil, fmt.Errorf("field %q in %q has no sub-serializer", part, ser.name)
+				return store(nil, fmt.Errorf("field %q in %q has no sub-serializer", part, ser.name))
 			}
 			ser = ds.serializers[serKey{name: leaf.subSerName, ver: leaf.subSerVer}]
 			if ser == nil {
 				ser = ds.latestSer[leaf.subSerName]
 			}
 			if ser == nil {
-				return nil, fmt.Errorf("missing sub-serializer %q v%d", leaf.subSerName, leaf.subSerVer)
+				return store(nil, fmt.Errorf("missing sub-serializer %q v%d", leaf.subSerName, leaf.subSerVer))
 			}
 		}
 	}
-	return &resolvedField{path: path, spec: leaf}, nil
+	return store(&resolvedField{path: path, spec: leaf}, nil)
 }
 
 // Resolve all occurrences of a field name (e.g. m_vecX appears twice on CCSPlayerPawn).
@@ -561,6 +715,10 @@ func encodeFieldValue(w *bitWriter, spec *fieldSpec, val any) error {
 	case "char", "CUtlString", "CUtlSymbolLarge", "CGlobalSymbol":
 		s, _ := val.(string)
 		w.writeString(s)
+	case "CUtlBinaryBlock":
+		b, _ := val.([]byte)
+		w.writeVarUint32(uint32(len(b)))
+		w.writeBytes(b)
 	case "float32", "CNetworkedQuantizedFloat":
 		fv := toFloat32(val)
 		switch spec.encoder {

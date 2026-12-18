@@ -518,12 +518,24 @@ void OpenDemoProjectFolder(std::size_t index) {
 }
 
 void Watch(std::size_t index) {
+	Watch(index, false);
+}
+
+void Watch(std::size_t index, bool chooseMap) {
 	EnsureInitialized();
 	std::wstring path;
 	if (!g_library.PathByIndex(index, path)) {
 		advancedfx::Warning("mirv_filmmaker: no demo at index %zu\n", index);
 		return;
 	}
+	if (chooseMap) {
+		DemoCsgoPort_Open(path);
+		return;
+	}
+	WatchDemoPath(path);
+}
+
+void WatchDemoPath(const std::wstring& path) {
 	if (!g_pEngineToClient) {
 		advancedfx::Warning("mirv_filmmaker: engine not ready, cannot play demo\n");
 		return;

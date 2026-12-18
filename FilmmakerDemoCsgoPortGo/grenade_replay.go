@@ -103,7 +103,7 @@ func (replay *grenadeReplay) sync(ds *donorSchema, frame tickFrame, tick uint32)
 	for _, id := range ids {
 		snap := snapshots[id]
 		class := snap.className
-		classID, known := ds.classIDByName[class]
+		classID, known := ds.baselineClasses[class]
 		if !known {
 			continue
 		}

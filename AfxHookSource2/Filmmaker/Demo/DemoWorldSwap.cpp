@@ -427,6 +427,7 @@ DemoWorldSwapResult SwapDemoWorld(std::istream& in, std::ostream& out, const Dem
 	Swapper swapper{ spec, result };
 	std::vector<uint8_t> payload, plain;
 	std::string rewritten;
+	uint64_t packetsSinceWorld = 0;
 	while (true) {
 		if (cancel && cancel->load()) {
 			result.error = "cancelled";
@@ -451,8 +452,11 @@ DemoWorldSwapResult SwapDemoWorld(std::istream& in, std::ostream& out, const Dem
 		if (int64_t(frameStart) == spawnGroups) newSpawnGroups = int32_t(outPos);
 
 		const uint64_t base = cmd & ~kCompressed;
+		if (base == kSignonPacket) packetsSinceWorld = 0;
+		const bool inspectPacket = base == kPacket && (result.worlds == 0 || (result.skyboxes == 0 && packetsSinceWorld < 64));
+		if (base == kPacket && result.worlds > 0) ++packetsSinceWorld;
 		bool replaced = false;
-		if (base == kFileHeader || base == kPacket || base == kSignonPacket || base == kFullPacket || base == kSpawnGroups || base == kRecovery) {
+		if (base == kFileHeader || inspectPacket || base == kSignonPacket || base == kFullPacket || base == kSpawnGroups || base == kRecovery) {
 			const uint8_t* p = payload.data();
 			size_t n = payload.size();
 			bool readable = true;

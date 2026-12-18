@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math/bits"
 	"path"
@@ -40,6 +41,27 @@ type skyCamera struct {
 	FogColor   [3]uint8
 	FogEnd     float32
 	FogDensity float32
+}
+
+func decodeMapSky(data []byte) (mapSky, error) {
+	var sky mapSky
+	if err := json.Unmarshal(data, &sky); err != nil {
+		return sky, err
+	}
+	// Compiled Workshop map entities can use Windows separators. Both the resource manifest
+	// and the resource IDs in the entity updates need the same canonical VPK paths.
+	canonical := func(name string) string { return strings.ReplaceAll(name, "\\", "/") }
+	sky.World = canonical(sky.World)
+	if sky.Surface != nil {
+		sky.Surface.Material = canonical(sky.Surface.Material)
+	}
+	if sky.SkyboxSurface != nil {
+		sky.SkyboxSurface.Material = canonical(sky.SkyboxSurface.Material)
+	}
+	for i := range sky.Brushes {
+		sky.Brushes[i].Model = canonical(sky.Brushes[i].Model)
+	}
+	return sky, nil
 }
 
 func resourceID(name string) uint64 {

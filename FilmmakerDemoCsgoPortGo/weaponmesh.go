@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/gob"
 	"fmt"
 	"io"
 	"os"
@@ -12,18 +15,99 @@ import (
 	"text/scanner"
 )
 
+const weaponAppearanceCacheVersion = 1
+
+type weaponAppearanceCacheData struct {
+	Version int
+	Models  map[int]string
+}
+
 type weaponAppearance struct {
 	models map[int]string
+}
+
+func weaponAppearanceCachePath(vpkPath string) string {
+	st, err := os.Stat(vpkPath)
+	if err != nil {
+		return ""
+	}
+	absPath, err := filepath.Abs(vpkPath)
+	if err != nil {
+		absPath = vpkPath
+	}
+	key := fmt.Sprintf("weapon_v%d|%s|%d|%d", weaponAppearanceCacheVersion, absPath, st.Size(), st.ModTime().UnixNano())
+	sum := sha256.Sum256([]byte(key))
+	return filepath.Join(os.TempDir(), "source_mvm_csgoport_cache", fmt.Sprintf("weapon_%x.gob", sum[:12]))
+}
+
+func loadWeaponAppearanceCache(cachePath string) (weaponAppearance, bool) {
+	if cachePath == "" {
+		return weaponAppearance{}, false
+	}
+	f, err := os.Open(cachePath)
+	if err != nil {
+		return weaponAppearance{}, false
+	}
+	defer f.Close()
+	var data weaponAppearanceCacheData
+	if err := gob.NewDecoder(bufio.NewReaderSize(f, 32*1024)).Decode(&data); err != nil {
+		return weaponAppearance{}, false
+	}
+	if data.Version != weaponAppearanceCacheVersion || len(data.Models) == 0 {
+		return weaponAppearance{}, false
+	}
+	return weaponAppearance{models: data.Models}, true
+}
+
+func saveWeaponAppearanceCache(cachePath string, app weaponAppearance) {
+	if cachePath == "" || len(app.models) == 0 {
+		return
+	}
+	dir := filepath.Dir(cachePath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, "weapon_*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	bw := bufio.NewWriterSize(tmp, 32*1024)
+	encErr := gob.NewEncoder(bw).Encode(&weaponAppearanceCacheData{
+		Version: weaponAppearanceCacheVersion,
+		Models:  app.models,
+	})
+	flushErr := bw.Flush()
+	closeErr := tmp.Close()
+	if encErr != nil || flushErr != nil || closeErr != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, cachePath); err != nil {
+		_ = os.Remove(cachePath)
+		if err := os.Rename(tmpName, cachePath); err != nil {
+			_ = os.Remove(tmpName)
+		}
+	}
 }
 
 // Read the target version's econ schema without extracting or modifying the game install.
 func loadWeaponAppearance(cs2Dir string) (weaponAppearance, error) {
 	csgo := filepath.Join(cs2Dir, "game", "csgo")
+	cachePath := weaponAppearanceCachePath(filepath.Join(csgo, "pak01_dir.vpk"))
+	if cached, ok := loadWeaponAppearanceCache(cachePath); ok {
+		return cached, nil
+	}
 	contents, err := readItemsGame(csgo)
 	if err != nil {
 		return weaponAppearance{}, err
 	}
-	return parseWeaponAppearance(contents)
+	app, err := parseWeaponAppearance(contents)
+	if err != nil {
+		return weaponAppearance{}, err
+	}
+	saveWeaponAppearanceCache(cachePath, app)
+	return app, nil
 }
 
 func readItemsGame(csgo string) ([]byte, error) {
@@ -43,34 +127,54 @@ func readItemsGame(csgo string) ([]byte, error) {
 	if _, err := io.ReadFull(index, tree); err != nil {
 		return nil, err
 	}
-	reader := bytes.NewBuffer(tree)
+	pos := 0
+	readCStr := func() ([]byte, error) {
+		idx := bytes.IndexByte(tree[pos:], 0)
+		if idx < 0 {
+			return nil, io.EOF
+		}
+		s := tree[pos : pos+idx]
+		pos += idx + 1
+		return s, nil
+	}
 	for {
-		ext, err := reader.ReadString(0)
-		if err != nil || ext == "\x00" {
+		ext, err := readCStr()
+		if err != nil || len(ext) == 0 {
 			break
 		}
+		isTxt := string(ext) == "txt"
 		for {
-			dir, err := reader.ReadString(0)
+			dir, err := readCStr()
 			if err != nil {
 				return nil, err
 			}
-			if dir == "\x00" {
+			if len(dir) == 0 {
 				break
 			}
+			isItemsDir := isTxt && string(dir) == "scripts/items"
 			for {
-				name, err := reader.ReadString(0)
+				name, err := readCStr()
 				if err != nil {
 					return nil, err
 				}
-				if name == "\x00" {
+				if len(name) == 0 {
 					break
 				}
-				entry := reader.Next(18)
-				if len(entry) != 18 || binary.LittleEndian.Uint16(entry[16:]) != 0xffff {
+				if pos+18 > len(tree) {
 					return nil, fmt.Errorf("invalid CS2 VPK entry")
 				}
-				preload := reader.Next(int(binary.LittleEndian.Uint16(entry[4:])))
-				if ext != "txt\x00" || dir != "scripts/items\x00" || name != "items_game\x00" {
+				entry := tree[pos : pos+18]
+				pos += 18
+				if binary.LittleEndian.Uint16(entry[16:]) != 0xffff {
+					return nil, fmt.Errorf("invalid CS2 VPK entry")
+				}
+				preloadLen := int(binary.LittleEndian.Uint16(entry[4:]))
+				if pos+preloadLen > len(tree) {
+					return nil, fmt.Errorf("invalid CS2 VPK entry")
+				}
+				preload := tree[pos : pos+preloadLen]
+				pos += preloadLen
+				if !isItemsDir || string(name) != "items_game" {
 					continue
 				}
 				archive := binary.LittleEndian.Uint16(entry[6:])

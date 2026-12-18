@@ -18,6 +18,7 @@ struct DemoHeaderInfo {
 	bool isCsgo = false; // Source 1 HL2DEMO (CS:GO) demo: requires CS:GO -> CS2 port before playback
 	bool isCsgoPort = false; // PBDEMS2 exported by the CS:GO converter
 	std::string map;
+	std::string addons; // CDemoFileHeader.addons for Source 2 Workshop matches
 	int durationSeconds = 0;
 	int playbackTicks = 0; // CDemoFileInfo playback_ticks (0 when the packet is missing/unparsable)
 	// Both 0 when the field is absent. Cheap: they come from the same first packet as the map,
