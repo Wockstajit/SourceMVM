@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "EnvironmentNativeMaterialDetail.h"
+#include "EnvironmentRaySun.h"
 // Binding the owned lighting inputs around each lit draw, and the scopes that bracket a pass.
 namespace Filmmaker::Environment {
 using Microsoft::WRL::ComPtr;
@@ -297,10 +298,14 @@ bool BindOwnedInputs(ID3D11DeviceContext* ctx,ID3D11Device* device,const D3D11_V
             if(state.frame.hasWorldToClip&&Inverse(state.frame.worldToClip,toWorld)){
                 SunVisibilityInput input;input.cascades=cascades;input.rects=rects.data();input.atlas=state.proofAtlas.Get();
                 input.atlasWidth=float(Relight::AtlasWidth);input.atlasHeight=float(Relight::AtlasHeight);
-                input.tileSize=float(Relight::SunCascadeSize);input.camera=state.frame.camera;input.clipToWorld=&toWorld;
+                input.tileSize=float(Relight::SunCascadeSize);input.camera=state.frame.camera;input.sunDirection=direction;input.clipToWorld=&toWorld;
                 input.tanHalfAngle=SunTanHalfAngle(set.sunAngle)*set.shadowSoftness;input.bias=set.shadowBias;
                 input.summary=SunShadowPyramid(input.atlas);input.summaryLevels=SunShadowPyramidLevels;
-                if(input.atlas){sunVisibility=SunVisibility(ctx,vp,input);state.inputsProvisional=SunVisibilityProvisional();}
+                input.occlusion=state.frame.occlusion;
+                input.hasFirstPersonHead=state.frame.hasFirstPersonHead;
+                input.firstPersonHead=state.frame.firstPersonHead;
+                input.firstPersonNeck=state.frame.firstPersonNeck;
+                if(input.atlas||(DxrSunEnabled()&&input.occlusion)){sunVisibility=SunVisibility(ctx,vp,input);state.inputsProvisional=SunVisibilityProvisional();}
             }
         }
         const UINT screenShadowFlag=sunVisibility?1u:0u;

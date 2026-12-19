@@ -1,5 +1,17 @@
 # Whole-map relighting from authored map lights
 
+## Hardware ray-traced sun visibility
+
+Hardware visibility is opt-in. Use `mirv_filmmaker environment dxr-sun on` to enable it,
+`mirv_filmmaker environment dxr-sun samples 4` to request four samples for a soft sun,
+and `mirv_filmmaker environment dxr-sun off` to return to raster shadows. The sample
+range is 1–16. A hard sun needs one direction regardless of the requested count.
+
+Check `mirv_filmmaker environment dxr-sun status` after rendering. `enabled` records
+the request and `mode` reports whether the last trace succeeded. Check `effectiveSamples`,
+`skippedDynTris` and `error` when the result differs from the request. Frames that exceed
+the dynamic geometry budget use raster shadows so the scene retains all its casters.
+
 ## Current verification boundary
 
 Standing-shot captures show warm gun illumination with no thin metallic outline.
@@ -19,6 +31,25 @@ Transparent/additive muzzle particles remain excluded from opaque shadow capture
 Sun visibility's blocker-search reach is 8192 world units. Slope-aware
 MSAA continuity keeps soft filtering on continuous receivers while retaining native per-sample
 coverage at silhouettes; this does not claim that all temporal edge flicker is eliminated.
+
+### Ray-traced sun visibility
+
+On a GPU with DXR 1.1, sun visibility is traced instead of read from the sun cascades
+(`EnvironmentRaySun.cpp`, shaders in `EnvironmentRaySun.hlsl`, compiled by `dxc` at build time).
+Each pixel of the main depth buffer casts rays toward the sun against the map's static geometry,
+alpha-cut foliage, the live animated casters (players, weapons, placed and scene objects) and, in
+first person, a capsule for the viewer's head and neck. The rays spread over the sun's disk, so
+edges soften with distance from the caster, and a 5×5 depth- and normal-aware filter removes the
+noise. The trace runs in D3D12 on textures shared with the game's D3D11 device.
+
+When the adapter has no DXR 1.1, the map has no occlusion mesh yet, the dynamic casters overflow
+the shared actor buffer, or a trace fails, the frame uses the raster cascade path above.
+With `mvm_debug` running, the log gets an `environment.sunvis.dxr` status line every 3 seconds.
+
+`EnvironmentRaySunTests` checks the trace on a real device and skips (exit code 77) where no
+adapter has DXR 1.1, as on the CI runners. On an adapter that has it, a failed trace fails the
+test. `EnvironmentRaySunTests --benchmark` also prints median and p95 frame times at 1080p and
+2160p for 1, 4 and 8 samples.
 
 Stained-glass beams use a pane-aligned oblique near plane and a general affine inverse for
 cluster bounds. Owned local-shadow guards enforce valid atlas occlusion even when a native
