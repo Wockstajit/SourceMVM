@@ -31,6 +31,9 @@ namespace Filmmaker {
 // Main-thread per-frame sampler. No-op unless armed and a log is open.
 void WeaponBobProbe_RunMainThreadFrame();
 
+// Samples the native gun after CalcViewModelView has completed for the rendered frame.
+void WeaponBobProbe_OnViewmodel(int pawnIndex);
+
 // Game-event tap: records weapon_reload / player_footstep / weapon_fire arrival, whether the
 // event belonged to the spectated player, and the demo tick. Called from GameEvents.cpp on both
 // the server and client-side paths (demo events arrive on the client-side one).

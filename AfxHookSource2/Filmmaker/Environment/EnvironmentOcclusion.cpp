@@ -57,7 +57,7 @@ std::mutex extractLock;
 // from another source counts as stale (the live loader asks for none and takes whichever is there).
 void ExtractIfStale(const std::string &map, const std::filesystem::path &folder, const std::atomic<bool> *stop,
                     const std::function<void(const std::string &)> &progress, const std::string &addon = {}) {
-    const auto manifestPath = folder / (map + ".json");
+    const auto manifestPath = MapData::CacheManifestPath(folder, map, addon);
     if (MapData::CacheCurrent(manifestPath, map, addon)) return;
     std::lock_guard<std::mutex> lock(extractLock);
     if (MapData::CacheCurrent(manifestPath, map, addon)) return; // the other reader just built it
@@ -79,9 +79,9 @@ void ExtractIfStale(const std::string &map, const std::filesystem::path &folder,
     for (const auto &warning : summary.warnings) MvmDebugLog_LinefAlways("environment.occlusion", "extract warning: %s", warning.c_str());
 }
 
-bool ReadManifest(const std::filesystem::path &folder, const std::string &map, JsonValue &metadata, std::string &error) {
+bool ReadManifest(const std::filesystem::path &folder, const std::string &map, const std::string &addon, JsonValue &metadata, std::string &error) {
     std::string json;
-    if (!ReadCacheManifest(folder / (map + ".json"), json) || !JsonParse(json, metadata)) {
+    if (!ReadCacheManifest(MapData::CacheManifestPath(folder, map, addon), json) || !JsonParse(json, metadata)) {
         error = "map data manifest missing or invalid";
         return false;
     }
@@ -117,7 +117,7 @@ Result Load(const std::string &map, const std::filesystem::path &folder, uint64_
     ExtractIfStale(map, folder, &cancel, [](const std::string &text) { SetStatus("Preparing map data: " + text); });
     SetStatus("Loading map data");
     JsonValue metadata;
-    if (!ReadManifest(folder, map, metadata, r.error)) return r;
+    if (!ReadManifest(folder, map, {}, metadata, r.error)) return r;
     auto value = [&](const char *key) { auto v = metadata.Find(key); return v ? v->AsString() : std::string(); };
     std::filesystem::path physicsPath, visualPath, lightPath;
     if (!CachePayloadValid(folder, value("physicsDigest"), ".mvmocclusion", 512ull * 1024 * 1024, physicsPath) ||
@@ -243,7 +243,7 @@ bool ReadMapCollision(const std::string &map, const std::filesystem::path &folde
         }
         ExtractIfStale(map, folder, stop, progress, addon);
         JsonValue metadata;
-        if (!ReadManifest(folder, map, metadata, error)) return false;
+        if (!ReadManifest(folder, map, addon, metadata, error)) return false;
         const auto digest = metadata.Find("physicsDigest");
         std::filesystem::path physicsPath;
         if (!CachePayloadValid(folder, digest ? digest->AsString() : std::string(), ".mvmocclusion", 512ull * 1024 * 1024, physicsPath)) {

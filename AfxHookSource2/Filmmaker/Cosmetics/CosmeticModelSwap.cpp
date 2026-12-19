@@ -1067,10 +1067,11 @@ ViewmodelMirrorResult MirrorWeaponCosmeticsToViewmodel(
 }
 
 bool ReadActiveViewmodelWeaponState(unsigned char* pawn, const char* wantWeaponClass,
-	int* outVmIndex, int* outPaint, uint64_t* outMeshMask) {
+	int* outVmIndex, int* outPaint, uint64_t* outMeshMask, void** outViewmodel) {
 	if (outVmIndex) *outVmIndex = -1;
 	if (outPaint) *outPaint = -1;
 	if (outMeshMask) *outMeshMask = 0;
+	if (outViewmodel) *outViewmodel = nullptr;
 	if (!pawn || !wantWeaponClass || !*wantWeaponClass)
 		return false;
 
@@ -1115,6 +1116,7 @@ bool ReadActiveViewmodelWeaponState(unsigned char* pawn, const char* wantWeaponC
 					unsigned char* iv = ItemViewForWeapon((unsigned char*)owner);
 					if (outPaint && iv)
 						*outPaint = ReadNetPaintFromItemView(iv);
+					if (outViewmodel) *outViewmodel = owner;
 					found = true;
 					break;
 				}

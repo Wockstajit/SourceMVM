@@ -582,6 +582,8 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Demo/DemoInfoHelper.cpp
     Filmmaker/Demo/DemoInfoHelper.h
     Filmmaker/Demo/DemoKeyframes.cpp
+    Filmmaker/Demo/DemoCsgoPort.cpp
+    Filmmaker/Demo/DemoCsgoPort.h
     Filmmaker/Demo/DemoRepair.cpp
     Filmmaker/Demo/DemoRepair.h
     Filmmaker/Demo/DemoProjectPath.cpp

@@ -84,7 +84,8 @@ $required = @(
     'x64\AfxHookSource2.dll', 'x64\injector.exe', 'x64\AfxHook.dat',
     'x64\FilmmakerDemoInfo\FilmmakerDemoInfo.exe',
     'x64\FilmmakerDemoRepair\FilmmakerDemoRepair.exe',
-    'x64\FilmmakerDemoKeyframes\FilmmakerDemoKeyframes.exe'
+    'x64\FilmmakerDemoKeyframes\FilmmakerDemoKeyframes.exe',
+    'x64\FilmmakerDemoCsgoPort\FilmmakerDemoCsgoPort.exe'
 )
 $missing = $required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $binRoot $_)) }
 if ($missing) { throw "The staged build at $StageRoot is missing:`n  $($missing -join "`n  ")`nBuild the hook first." }

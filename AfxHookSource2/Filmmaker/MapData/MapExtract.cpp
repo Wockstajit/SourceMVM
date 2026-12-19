@@ -9,6 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <set>
@@ -184,9 +185,19 @@ ExtractSummary ExtractMap(const fs::path &cs2Root, const std::string &map, const
              << ",\"excluded\":[" << excluded.str() << "]},\"visual\":" << VisualJson(summary.visual) << ",\"skyboxes\":["
              << skyboxJson << "],\"warnings\":[" << warnings.str() << "]}";
     const std::string text = manifest.str();
-    summary.manifest = outDir / (map + ".json");
+    summary.manifest = CacheManifestPath(outDir, map, options.addon);
     WriteAtomic(summary.manifest, text.data(), text.size());
     return summary;
+}
+
+fs::path CacheManifestPath(const fs::path &outDir, const std::string &map, const std::string &addon) {
+    std::string safeAddon;
+    safeAddon.reserve(addon.size());
+    for (char c : addon) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-') safeAddon += c;
+    }
+    if (safeAddon.empty()) return outDir / (map + ".json");
+    return outDir / (map + "_" + safeAddon + ".json");
 }
 
 bool CacheCurrent(const fs::path &manifest, const std::string &map, const std::string &addon) {
