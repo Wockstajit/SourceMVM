@@ -59,6 +59,20 @@
       {
         "from": "public/source-mvm-intro.mp4",
         "to": "media/source-mvm-intro.mp4"
+      },
+      {
+        "from": "../Automation",
+        "to": "Automation",
+        "filter": [
+          "cinematics/export-blender-take.ps1",
+          "launch/launch-demo.ps1",
+          "launch/launch-cs2-netcon.ps1",
+          "lib/AutomationCommon.ps1",
+          "lib/Cs2StartupStatus.ps1",
+          "lib/Resolve-Cs2Dir.ps1",
+          "netcon/cs2-netcon.ps1",
+          "tools/blender_take*.py"
+        ]
       }
     ],
     "win": {

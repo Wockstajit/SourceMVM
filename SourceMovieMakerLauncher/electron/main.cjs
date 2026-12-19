@@ -19,6 +19,7 @@ const dlssTool = require('./dlss-tool.cjs');
 const { createUpdateService } = require('./update-service.cjs');
 const { findCs2Processes, installBlocker } = require('./cs2-process.cjs');
 const { runLaunchHost } = require('./launch-host.cjs');
+const blender = require('./blender-export.cjs');
 const { resetSavesIfNeeded, SAVE_EPOCH } = require('./save-reset.cjs');
 
 const APP_NAME = 'SourceMovieMaker';
@@ -29,6 +30,8 @@ let settings = null;
 let launchedCs2ProcessId = 0;
 let startupWatchPending = false;
 let launchInProgress = false;
+let blenderExporting = false;
+let exportCancelFile = '';
 let updateService = null;
 
 protocol.registerSchemesAsPrivileged([
@@ -511,6 +514,12 @@ function setDrawerOpen(open) {
   boundsBeforeDrawer = null;
 }
 
+function showOpenDialog(options) {
+  return mainWindow && !mainWindow.isDestroyed()
+    ? dialog.showOpenDialog(mainWindow, options)
+    : dialog.showOpenDialog(options);
+}
+
 function sendUpdateStatus(payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('update-status', payload);
@@ -793,6 +802,86 @@ function registerIpc() {
   });
   ipcMain.handle('cs2:detect', () => detectCs2Exe());
   ipcMain.handle('cs2:running', () => startupWatchPending || isProcessRunning(launchedCs2ProcessId));
+  const sourceRepo = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..', '..');
+  const blenderTools = () => app.isPackaged
+    ? blender.exportTools(sourceRepo, path.dirname(path.dirname(runtimeCandidate('x64/AfxHookSource2.dll', settings.runtimeRoot))),
+      hostPath(), startupMountCandidates(settings).find((candidate) => fs.existsSync(path.join(candidate, 'particles'))) || '')
+    : blender.exportTools(sourceRepo);
+  const demoAvailable = () => {
+    const { script, demoInfo, hook, injector, host } = blenderTools();
+    return [script, demoInfo, hook, injector, ...(host ? [host] : [])].every(blender.fileExists);
+  };
+  const cs2Install = () => {
+    const exe = settings.cs2Exe || detectCs2Exe();
+    return exe ? path.resolve(path.dirname(exe), '..', '..', '..') : '';
+  };
+  let inspectedDemo = null;
+  ipcMain.handle('blender:available', () => blender.fileExists(blenderTools().importer));
+  ipcMain.handle('blender:sources', () => {
+    const libraries = steamLibraries(readSteamInstallPath());
+    const detected = libraries.map((root) => path.join(root, 'steamapps', 'common', 'Blender', 'blender.exe'));
+    const vrf = process.env.SOURCEMVM_VRF_CLI;
+    return {
+      maps: blender.installedMaps(cs2Install()),
+      demoAvailable: demoAvailable(),
+      mapData: blender.fileExists(blenderTools().mapData),
+      blender: detected.find(blender.fileExists) || '',
+      vrf: vrf && blender.fileExists(vrf) ? vrf : '',
+    };
+  });
+  ipcMain.handle('blender:demo', async () => {
+    if (!demoAvailable()) throw new Error('Install the CS2 runtime to record a demo clip.');
+    const picked = await showOpenDialog({ title: 'Choose a CS2 demo', properties: ['openFile'],
+      filters: [{ name: 'CS2 demo', extensions: ['dem'] }] });
+    if (picked.canceled) return null;
+    const demo = picked.filePaths[0];
+    inspectedDemo = { demo, ...await blender.inspectDemo(blenderTools().demoInfo, demo) };
+    return inspectedDemo;
+  });
+  ipcMain.handle('blender:choose-executable', async (_event, kind) => {
+    const label = kind === 'blender' ? 'Blender' : 'Source 2 Viewer CLI';
+    const picked = await showOpenDialog({ title: `Choose the ${label} executable`, properties: ['openFile'],
+      filters: [{ name: label, extensions: ['exe'] }] });
+    return picked.canceled ? '' : picked.filePaths[0];
+  });
+  ipcMain.handle('blender:choose-output', async (_event, name) => {
+    const base = typeof name === 'string' && /^[a-z0-9_-]+$/i.test(name) ? name : 'Replay take';
+    const options = { title: 'Save Blender file', defaultPath: base + '.blend',
+      filters: [{ name: 'Blender scene', extensions: ['blend'] }] };
+    const picked = await (mainWindow ? dialog.showSaveDialog(mainWindow, options) : dialog.showSaveDialog(options));
+    return picked.canceled ? '' : picked.filePath;
+  });
+  ipcMain.handle('blender:cancel', () => {
+    if (!exportCancelFile) return false;
+    fs.writeFileSync(exportCancelFile, 'cancel');
+    return true;
+  });
+  ipcMain.handle('blender:export', async (event, request) => {
+    if (blenderExporting || launchInProgress) throw new Error('SourceMVM is already launching or exporting.');
+    const install = cs2Install();
+    if (!install) throw new Error('Choose the CS2 executable in Game settings.');
+    blenderExporting = launchInProgress = true;
+    try {
+      if (request.mode === 'demo') {
+        if (!demoAvailable()) throw new Error('Install the CS2 runtime to record a demo clip.');
+        if (request.resume !== true) {
+          const found = findCs2Processes(execFileSync);
+          if (found.error || found.ids.length) throw new Error('Close CS2 before starting this offline export.');
+        }
+      }
+      if (request.mode !== 'glb') {
+        exportCancelFile = path.join(app.getPath('temp'), 'mvm-export-' + require('node:crypto').randomUUID());
+      }
+      return await blender.startExport(sourceRepo, blenderTools(), install, { ...request, width: 1920, height: 1080 }, inspectedDemo, (message) => {
+        if (!event.sender.isDestroyed()) event.sender.send('blender:progress', message);
+      }, exportCancelFile);
+    } finally {
+      const marker = exportCancelFile;
+      exportCancelFile = '';
+      blenderExporting = launchInProgress = false;
+      if (marker) fs.rmSync(marker, { force: true });
+    }
+  });
   ipcMain.handle('cs2:workshop-tools', (_event, cs2Exe) => (
     workshopToolsStatus(cs2Exe || (settings && settings.cs2Exe) || '')
   ));
@@ -881,6 +970,7 @@ function registerIpc() {
     return { ...result, status: dlssTool.status(settings.cs2Exe) };
   });
   ipcMain.handle('cs2:launch', async (_event, next) => {
+    if (blenderExporting) throw new Error('A Blender take is being exported.');
     updateService.assertCanLaunch();
     launchInProgress = true;
     try {

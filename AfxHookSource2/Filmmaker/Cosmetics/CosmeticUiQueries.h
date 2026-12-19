@@ -2,6 +2,8 @@
 
 #include <string>
 
+class CEntityInstance;
+
 namespace Filmmaker {
 
 // Cosmetics-side queries for the Camera Editor's CUSTOMIZE (LOADOUT) modal: live
@@ -10,6 +12,20 @@ namespace Filmmaker {
 // pure entity/econ reads with no HUD/bridge involvement -- the Panorama side (see
 // CameraEditorHud.cpp, which stays focused on Panorama build/teardown + per-frame state
 // push) only calls them and pushes the JSON into the modal.
+
+// The finish an econ item is drawn with: its item definition and paint kit, with the pattern seed
+// and wear that place and age that paint.
+struct EconFinish {
+	int def = 0;
+	int paintKit = 0;
+	int seed = 0;
+	float wear = 0.0f;
+};
+
+// The live finish of a weapon entity (carried, dropped, knife), and of the gloves a pawn wears.
+// False when the item is unpainted or cannot be read.
+bool ReadEconEntityFinish(CEntityInstance* entity, EconFinish& out);
+bool ReadPawnGloveFinish(CEntityInstance* pawn, EconFinish& out);
 
 // pawnIndex -> full loadout JSON (weapons/gloves/agent model + active-weapon pickup info) for the
 // CUSTOMIZE modal. Returns the literal string "null" if pawnIndex isn't a valid player pawn.

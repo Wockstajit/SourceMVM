@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { Download, ExternalLink, FolderOpen, Minus } from 'lucide-react';
+import BlenderExport from './BlenderExport';
 
 type PanoramaIconProps = {
   name: string;
@@ -131,9 +132,10 @@ const games = [
 ];
 
 const LETS_ROLL_SOUND = './sounds/mm_success_lets_roll.wav';
+const DRAWER_FOCUSABLE = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)';
 
 type IntroPhase = 'playing' | 'fading' | 'done';
-type AdvancedTab = 'game' | 'runtime' | 'locations' | 'dlss' | 'updates';
+type AdvancedTab = 'game' | 'runtime' | 'locations' | 'dlss' | 'updates' | 'blender';
 
 function playLetsRoll(audio: HTMLAudioElement | null) {
   if (!audio) return;
@@ -155,6 +157,7 @@ export default function App() {
   const [ready, setReady] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const [advancedTab, setAdvancedTab] = useState<AdvancedTab>('game');
+  const [blenderAvailable, setBlenderAvailable] = useState(false);
   const [busy, setBusy] = useState(false);
   const [started, setStarted] = useState(false);
   const [message, setMessage] = useState('READY');
@@ -192,6 +195,14 @@ export default function App() {
   const letsRollAudioRef = useRef<HTMLAudioElement>(null);
   const drawerRef = useRef<HTMLElement>(null);
   const advancedButtonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    void window.sourceMvm.blenderExportAvailable()
+      .then((available) => { if (active) setBlenderAvailable(available); })
+      .catch(() => { if (active) setBlenderAvailable(false); });
+    return () => { active = false; };
+  }, [payload, settings.runtimeRoot]);
 
   useEffect(() => {
     let active = true;
@@ -357,9 +368,7 @@ export default function App() {
   useEffect(() => {
     if (!advanced) return;
     const drawer = drawerRef.current;
-    const focusable = drawer?.querySelectorAll<HTMLElement>(
-      'button:not(:disabled), input:not(:disabled)',
-    );
+    const focusable = drawer?.querySelectorAll<HTMLElement>(DRAWER_FOCUSABLE);
     focusable?.[0]?.focus();
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setAdvanced(false);
@@ -374,7 +383,7 @@ export default function App() {
   const trapDrawerFocus = (event: ReactKeyboardEvent<HTMLElement>) => {
     if (event.key !== 'Tab') return;
     const focusable = Array.from(
-      event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)'),
+      event.currentTarget.querySelectorAll<HTMLElement>(DRAWER_FOCUSABLE),
     );
     if (!focusable.length) return;
     const first = focusable[0];
@@ -1155,9 +1164,13 @@ export default function App() {
           <button id="advanced-tab-locations" type="button" role="tab" aria-selected={advancedTab === 'locations'} aria-controls="advanced-panel-locations" className={advancedTab === 'locations' ? 'is-active' : ''} onClick={() => setAdvancedTab('locations')}>LOCATIONS</button>
           <button id="advanced-tab-dlss" type="button" role="tab" aria-selected={advancedTab === 'dlss'} aria-controls="advanced-panel-dlss" className={advancedTab === 'dlss' ? 'is-active' : ''} onClick={() => setAdvancedTab('dlss')}>DLSS 5</button>
           <button id="advanced-tab-updates" type="button" role="tab" aria-selected={advancedTab === 'updates'} aria-controls="advanced-panel-updates" className={advancedTab === 'updates' ? 'is-active' : ''} onClick={() => setAdvancedTab('updates')}>UPDATES</button>
+          {blenderAvailable && <button id="advanced-tab-blender" type="button" role="tab" aria-selected={advancedTab === 'blender'}
+            aria-controls="advanced-panel-blender" className={advancedTab === 'blender' ? 'is-active' : ''}
+            onClick={() => setAdvancedTab('blender')}>BLENDER</button>}
         </nav>
 
         <div className="drawer-content">
+          {blenderAvailable && <div hidden={advancedTab !== 'blender'}><BlenderExport active={advancedTab === 'blender'} /></div>}
           {advancedTab === 'game' && <div id="advanced-panel-game" className="field-group field-wide" role="tabpanel" aria-labelledby="advanced-tab-game">
             <h3 className="group-title">Game</h3>
             <label className="field">

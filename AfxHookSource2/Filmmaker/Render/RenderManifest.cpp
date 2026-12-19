@@ -67,6 +67,8 @@ bool WriteManifest(const RenderJob& job, const std::string& demoPathUtf8,
 	b.StringField("writtenAt", NowIso8601());
 	b.StringField("status", status ? status : "?");
 	b.StringField("demo", demoPathUtf8);
+	if (!job.mapName.empty()) b.StringField("map", job.mapName);
+	if (job.captureSceneData) b.StringField("sceneData", "scene.jsonl");
 	b.IntField("startTick", job.range.startTick);
 	b.IntField("endTickExclusive", job.range.endTickExclusive);
 	b.DoubleField("demoTickRate", job.tickRate);
