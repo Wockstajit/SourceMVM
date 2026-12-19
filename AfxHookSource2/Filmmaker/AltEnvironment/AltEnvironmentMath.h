@@ -107,7 +107,7 @@ inline Alignment RotateAbout(const Alignment &a, double pivotX, double pivotY, d
 // street under an arch or a balcony still has its floor. Row 0 is the lowest y; cell (i, j) covers
 // [minX + i * cell, minX + (i + 1) * cell) x [minY + j * cell, ...).
 struct FloorRaster {
-    static constexpr int kLayers = 4;
+    static constexpr int kLayers = 8;
     static constexpr float kLayerMerge = 16; // surfaces closer than this are one floor
     int width = 0, height = 0;
     double cell = 0, minX = 0, minY = 0;
@@ -327,25 +327,47 @@ struct Fit {
 };
 
 // The height step that best matches the two floors under an xy alignment (the alignment's own z
-// is ignored): the most common difference, 8-unit bins, refined to the mean of its bin. Roofs over
-// a floor in one map only add scattered bins, so the floor-to-floor step wins.
+// is ignored): the most common difference across all target layers, 8-unit bins, refined to the
+// mean of its bin (breaking ties toward smaller |delta|). Roofs over a floor in one map only add
+// scattered bins while every walkable layer under a roof or bridge votes for the true step.
 inline bool BestHeightStep(const FloorRaster &demo, const FloorRaster &target, const Alignment &a, int stride, double &step) {
     constexpr double kBin = 8;
+    const bool layered = target.layers.size() == target.top.size() * FloorRaster::kLayers;
     std::vector<double> diffs;
     for (int j = 0; j < demo.height; j += stride)
         for (int i = 0; i < demo.width; i += stride) {
             const float v = demo.At(i, j);
             if (std::isnan(v)) continue;
             const Vec3 m = DemoToMap({a.x, a.y, 0, a.yaw}, {demo.CenterX(i), demo.CenterY(j), 0});
-            const float t = target.Sample(m.x, m.y);
-            if (!std::isnan(t)) diffs.push_back(double(t) - v);
+            const int ti = target.CellX(m.x), tj = target.CellY(m.y);
+            if (!target.Inside(ti, tj)) continue;
+            if (layered) {
+                const float *l = target.layers.data() + (size_t(tj) * size_t(target.width) + size_t(ti)) * FloorRaster::kLayers;
+                for (int k = 0; k < FloorRaster::kLayers && !std::isnan(l[k]); ++k)
+                    diffs.push_back(double(l[k]) - v);
+            } else {
+                const float t = target.At(ti, tj);
+                if (!std::isnan(t)) diffs.push_back(double(t) - v);
+            }
         }
     if (diffs.empty()) return false;
     std::sort(diffs.begin(), diffs.end());
     size_t bestStart = 0, bestCount = 0;
+    double bestAbs = (std::numeric_limits<double>::max)();
     for (size_t s = 0, e = 0; s < diffs.size(); ++s) {
         while (e < diffs.size() && diffs[e] - diffs[s] < kBin) ++e;
-        if (e - s > bestCount) bestCount = e - s, bestStart = s;
+        const size_t count = e - s;
+        if (count > bestCount) {
+            bestCount = count;
+            bestStart = s;
+            bestAbs = std::fabs(0.5 * (diffs[s] + diffs[e - 1]));
+        } else if (count == bestCount && count > 0) {
+            const double midAbs = std::fabs(0.5 * (diffs[s] + diffs[e - 1]));
+            if (midAbs < bestAbs) {
+                bestStart = s;
+                bestAbs = midAbs;
+            }
+        }
     }
     double sum = 0;
     for (size_t k = bestStart; k < bestStart + bestCount; ++k) sum += diffs[k];
@@ -669,7 +691,7 @@ struct AutoAlignOptions {
     double coarseYawStep = 3;
     double fineCell = 32;    // second pass: around the best coarse peaks
     double fineYawStep = 0.5;
-    int candidates = 4;
+    int candidates = 12;
     size_t maxFeet = 4000;   // players' feet samples used (evenly thinned)
     // Accept the maps' own coordinates without searching when they already fit this well.
     double identityAccept = 0.85;
@@ -725,7 +747,7 @@ AutoAlignResult AutoAlign(const FloorRaster &demo, const FloorRaster &target, co
     const int yawCount = (std::max)(1, int(std::lround(360.0 / options.coarseYawStep)));
     std::vector<std::vector<Detail::Peak>> perYaw(static_cast<size_t>(yawCount));
     Detail::ParallelFor(yawCount, options.threads, options.workerInit, [&](int k) {
-        Detail::CorrelateYaw(coarse, NormalizeYaw(-180 + (k + 1) * 360.0 / yawCount), 3, perYaw[size_t(k)]);
+        Detail::CorrelateYaw(coarse, NormalizeYaw(-180 + (k + 1) * 360.0 / yawCount), 6, perYaw[size_t(k)]);
         progress(0.6 * double(++done) / double(yawCount));
     });
     std::vector<Detail::Peak> peaks;
@@ -756,6 +778,15 @@ AutoAlignResult AutoAlign(const FloorRaster &demo, const FloorRaster &target, co
         const std::vector<Detail::Peak> top = Detail::Distinct(mine, 1, options.fineYawStep, fineCell, 2);
         tops.insert(tops.end(), top.begin(), top.end());
     }
+    // Always keep (0, 0, 0, 0) in the 3D evaluation pool when SameCoordinatesScore did not
+    // short-circuit, so broad roofed areas cannot evict a near-origin remake.
+    bool hasOrigin = false;
+    for (const Detail::Peak &p : tops)
+        if (std::hypot(p.x, p.y) <= fineCell && std::fabs(NormalizeYaw(p.yaw)) <= options.fineYawStep) {
+            hasOrigin = true;
+            break;
+        }
+    if (!hasOrigin) tops.push_back(Detail::Peak{0, 0, 0, 0});
 
     // Last step on the full raster: quarter-cell offsets and quarter-degree yaws around each peak.
     // The height step is the floors' at the peak for that yaw; a quarter cell does not change it.
@@ -782,14 +813,17 @@ AutoAlignResult AutoAlign(const FloorRaster &demo, const FloorRaster &target, co
     double bestScore = -1;
     for (int t = 0; t < lastCount; ++t)
         if (lastScore[size_t(t)] > bestScore) bestScore = lastScore[size_t(t)], best = lastBest[size_t(t)];
+    const double sameScore2 = Evaluate(demo, target, feet, same, stride * 2).Score();
+    if (sameScore2 > bestScore) bestScore = sameScore2, best = same;
     if (bestScore < 0) return result;
     // A search that lands next to the maps' own coordinates and does no better than them is them:
     // keep the exact zero rather than a fraction of a unit that would count as a moved world.
     const bool nearSame = std::hypot(best.x - same.x, best.y - same.y) <= 2 * fineCell && std::fabs(NormalizeYaw(best.yaw)) <= 1;
-    if (nearSame && Evaluate(demo, target, feet, same, stride * 2).Score() >= bestScore - 0.005) {
-        result.ok = result.identity = true;
+    if (nearSame && sameScore2 >= bestScore - 0.005) {
         result.alignment = same;
         result.fit = Evaluate(demo, target, feet, same);
+        result.ok = result.fit.Score() >= options.minAccept;
+        result.identity = result.ok;
         return result;
     }
     result.alignment = best;

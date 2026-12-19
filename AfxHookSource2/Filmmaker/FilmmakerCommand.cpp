@@ -70,6 +70,7 @@
 #include "Environment/EnvironmentScene.h"
 #include "Heatmap/RoundHeatmap.h" // "heatmap": where the round's players walked, on the floor
 #include "AltEnvironment/AltEnvironment.h" // "altenv": the demo plays on another map
+#include "Demo/DemoCsgoPort.h"             // "csgoport": CS:GO demo pre-launch map picker & port
 #include "WorldWarp/WorldWarp.h"
 #include "WorldDecals/WorldDecals.h"
 #include "EffectNodes/EffectNodes.h"
@@ -341,6 +342,8 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 		Filmmaker::Heatmap::RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "altenv")) {
 		Filmmaker::AltEnvironment::RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "csgoport")) {
+		Filmmaker::DemoCsgoPort_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "worldwarp")) {
 		Filmmaker::WorldWarp_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "decals")) {

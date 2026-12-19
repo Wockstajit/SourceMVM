@@ -6,6 +6,16 @@ top of it. Requested in [issue #88](https://github.com/Wockstajit/SourceMVM/issu
 
 Open it from **CONFIG > ENVIRONMENT > World > MAP**, or drive it with `mirv_filmmaker altenv`.
 
+Before playback, select a demo in the demo library and use **Choose Map**. Search installed maps
+by name or Workshop item ID and filter by Built-in or Workshop. The picker ranks the results by
+the percentage of sampled, grounded player positions that land near each map's walkable floor.
+Scores update as collision geometry is checked, and the selected map shows an overhead preview
+with the alignment that will be used for playback.
+
+For a CS:GO demo, **Convert and play** converts the recording for the selected map. For a CS2 demo,
+**Play selected map** saves the selection to the demo project and uses the world replacement
+described below. **Play original map** restores the map recorded in the CS2 demo.
+
 ## How it works
 
 CS2 loads whatever world a demo tells it to load. A demo names its world in five places:

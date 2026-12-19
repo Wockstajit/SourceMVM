@@ -108,12 +108,14 @@ enum class ScrubAction {
 struct ScrubInput {
 	double target = 0.0;       // demo time (ticks) the playhead points at
 	double now = 0.0;          // demo time (ticks) of the world, tick + interpolation
+	int demoTick = -1;         // whole packet tick reported by the demo player
 	bool paused = true;
 	bool busy = false;         // a step, seek or pause has not taken effect yet
 	bool released = false;     // the drag ended: land exactly on a whole tick
 	bool settled = false;      // released, and the settle seek went out
 	bool draggingBack = false; // the drag's last move went backward
 	bool restoredNotPlayed = false; // a backward restore landed and nothing has been played since
+	int releaseLeadTicks = kScrubSettleLeadTicks;
 	double frameSeconds = 1.0 / 60.0;
 	double timescale = 1.0;    // demo_timescale while playing
 };
@@ -180,6 +182,13 @@ constexpr int kSeekReplayTicksKeyframed = 64;
 // A replay crosses its chunks in a frame each; one parked below the target this long is not ours.
 constexpr int kSeekReplayStallFrames = 30;
 
+// A long seek can stop at a packet-processing boundary while paused. Once the
+// engine has actually moved from the origin, let it consume the rest of the seek.
+inline bool SeekNeedsResume(int fromTick, int expectTick, int tick, bool paused, int heldFrames) {
+	const bool progressed = fromTick < expectTick ? tick > fromTick + 1 : tick < fromTick - 1;
+	return paused && heldFrames >= 2 && tick >= 0 && tick < expectTick - 1 && progressed;
+}
+
 // busyFrames: frames since the seek went out. playingFrames: frames in a row the demo has read as
 // playing. heldFrames: frames in a row the tick has not changed.
 inline SeekWait JudgeSeek(int fromTick, int expectTick, int tick, bool paused, int busyFrames, int playingFrames,
@@ -205,7 +214,10 @@ inline ScrubDecision DecideScrub(const ScrubInput& in) {
 	ScrubDecision d;
 	if (in.busy) return d;
 	const double goal = ScrubGoal(in.target, in.released);
-	const double gap = goal - in.now;
+	// A restore can leave client curtime ahead of the packet tick. Exact release and play-in
+	// commands address packet ticks, while the interpolated clock still drives the drag.
+	const double now = in.released && in.demoTick >= 0 ? double(in.demoTick) : in.now;
+	const double gap = goal - now;
 
 	if (in.released) {
 		const double past = in.settled ? kScrubReleaseOvershootTicks : 0.0;
@@ -215,15 +227,17 @@ inline ScrubDecision DecideScrub(const ScrubInput& in) {
 			return d;
 		}
 		if (!in.paused) { d.action = ScrubAction::Pause; return d; }
-		if (gap > 0.0 && gap <= kScrubPlayAheadTicks) {
+		const bool longPlayIn = in.releaseLeadTicks > kScrubPlayAheadTicks;
+		const double playAhead = longPlayIn ? in.releaseLeadTicks + 1.0 : kScrubPlayAheadTicks;
+		if (gap > 0.0 && gap <= playAhead) {
 			// Step to the goal's whole tick: from a fractional position the step still lands on
 			// the next whole ticks, so ceil(gap) of them end exactly on the goal.
 			d.action = ScrubAction::Step;
 			d.ticks = (int)std::ceil(gap - 1e-6);
-			d.timescale = ScrubPlaySpeed(gap);
+			d.timescale = longPlayIn ? std::fmin(1.0, ScrubBackStepTimescale(in.frameSeconds)) : ScrubPlaySpeed(gap);
 			return d;
 		}
-		return ScrubSeekTo((int)goal - kScrubSettleLeadTicks);
+		return ScrubSeekTo((int)goal - in.releaseLeadTicks);
 	}
 
 	// Dragging.
