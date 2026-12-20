@@ -342,6 +342,8 @@ function environmentFor(current) {
   const startupMount = startupMountPath(current);
   if (startupMount) env.USRLOCALCSGO = startupMount;
   else delete env.USRLOCALCSGO;
+  // The installed hook runs from userData, so it cannot find the bundled Blender scripts by itself.
+  if (app.isPackaged && !env.SOURCEMVM_REPO) env.SOURCEMVM_REPO = process.resourcesPath;
   return env;
 }
 

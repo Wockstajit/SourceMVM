@@ -2518,7 +2518,8 @@ def import_animation(scene, frames, manifest, rows, assets, templates, distance)
                     collection = take_collection(parent, category.get(role, "Other attachments"))
                 elif role in {"povPlayer", "povGloves", "povWeapon"}:
                     collection = take_collection(take_collection(scene.collection, "Players"), "POV body and equipment")
-                    collection.hide_render = collection.hide_viewport = True
+                    # Only a first-person take looks out of this body; any other camera sees it.
+                    collection.hide_render = collection.hide_viewport = manifest.get("cameraSource", "pov") == "pov"
                 elif role == "ragdoll":
                     collection = take_collection(take_collection(scene.collection, "Players"), "Ragdolls")
                 elif role in {"player", "gloves"}:
