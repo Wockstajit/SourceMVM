@@ -409,6 +409,10 @@ void ViewmodelCard(PanelCtx& c, Column& col) {
 		if (ValueRow(col, d, v.camFovOn ? v.camFov : 90.0f, out)) c.act.Run("mirv_fov %.0f", (double)out);
 	}
 
+	// CS2's own first-person legs. Every player, per-player or shared; third person keeps them.
+	ToggleRow(c, col, "legs", TX("First-person legs"), v.fpLegs,
+		v.fpLegs ? "mirv_filmmaker legs off" : "mirv_filmmaker legs on");
+
 	// Per-player against shared is one choice between two states: `mirv_viewmodel enabled 1` replaces
 	// every player's viewmodel with the shared one below, 0 hands it back.
 	if (Group(c, col, "config.camera.vm.viewmodel", T("Viewmodel"), true)) {

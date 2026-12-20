@@ -160,6 +160,10 @@ Shot FOV is written to `%APPDATA%\\HLAE\\filmmaker_settings.json` as
 viewmodel override into the next demo; Keep off, and the CAMERA tab RESET, restore them to the
 construction defaults (`mirv_fov default` and a released viewmodel).
 
+**First-person legs** (also `mirv_filmmaker legs on|off|toggle`) is CS2's `cl_firstperson_legs`, so
+third person keeps the legs. It is saved and reset with the viewmodel settings. The convar is written
+only after the switch changes, so a value from the user's own game config stands until then.
+
 ## EFFECTS tab
 
 Particle categories include impacts, tracers, muzzle FX, blood, HE/bomb, molotov, and map

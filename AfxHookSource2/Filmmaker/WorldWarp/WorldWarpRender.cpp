@@ -4,6 +4,7 @@
 #include "WorldWarpDxbcMath.h"
 
 #include "../Debug/GpuPassProfiler.h"
+#include "../Render/WorldDepthExtentMath.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentMath.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
@@ -1026,7 +1027,8 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 	std::memcpy(cb.viewProj, vp.data(), sizeof(float) * 16);
 	std::memcpy(cb.invViewProj, inv.data(), sizeof(float) * 16);
 	cb.dims[0] = (float)g_gpu.colorW; cb.dims[1] = (float)g_gpu.colorH;
-	cb.dims[2] = (float)dw; cb.dims[3] = (float)dh;
+	const DepthExtent used = UsedDepthExtent(dw, dh, g_worldViewport);
+	cb.dims[2] = used.width; cb.dims[3] = used.height;
 	cb.depthInfo[0] = depthMin; cb.depthInfo[1] = depthMax;
 	cb.depthInfo[2] = reversed ? 1.0f : 0.0f; cb.depthInfo[3] = (float)(int)s.mode;
 	cb.cameraTime[0] = camera ? camera[0] : 0.0f;

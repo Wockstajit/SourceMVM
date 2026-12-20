@@ -460,6 +460,34 @@ code
 
 https://github.com/kaputlog
 
+## SOURCE:MVM community
+
+People whose reports and investigations led to fixes in SOURCE:MVM.
+
+#### MrEgg1gg
+
+bug
+
+https://github.com/MrEgg1gg
+
+#### koruprod-wq
+
+bug, research
+
+https://github.com/koruprod-wq
+
+#### pEterA1eXander
+
+bug
+
+https://github.com/pEterA1eXander
+
+#### leetly-dev
+
+feature request
+
+https://github.com/leetly-dev
+
 ## Donors
 
 Thanks to our donors:

@@ -26,6 +26,7 @@
 #include "EnvironmentPuddleLampMath.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Debug/GpuPassProfiler.h"
+#include "../Render/WorldDepthExtentMath.h"
 #include <optional>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -1021,7 +1022,9 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
             c.tumbleweeds[i] = Pack(tumbleweedFrame.items[size_t(i)].position, tumbleweedFrame.items[size_t(i)].radius);
     }
     c.camera = Pack(f.camera, reversed ? 1.f : 0.f);
-    c.dimensions = {float(td.Width), float(td.Height), float(dd.Width), float(dd.Height)};
+    // Below 100% render scale the world depth fills only the top left of its texture.
+    const DepthExtent worldDepth = UsedDepthExtent(dd.Width, dd.Height, g_worldViewport);
+    c.dimensions = {float(td.Width), float(td.Height), worldDepth.width, worldDepth.height};
     c.depthRange = {depthMin, depthMax, climate[CL_alyxFog], NativeAlyxFogActive() ? 1.f : 0.f};
     c.fog = Pack(f.scene.fogColor, climate[CL_fogDensity]);
     c.tint = Pack(f.scene.tint, f.scene.exposure);

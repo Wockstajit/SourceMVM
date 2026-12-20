@@ -37,6 +37,7 @@
 #include "Panorama/EasterEggOverlayHud.h"
 #include "Panorama/OnboardingHud.h"
 #include "EasterEggs/EasterEggs.h"
+#include "Movie/FirstPersonLegs.h"
 #include "Movie/HudBlackout.h"
 #include "Movie/GameplayHudLook.h"
 #include "Movie/GameHudView.h"        // the Game UI view (hidden / in game / full)
@@ -1321,6 +1322,7 @@ void RunMainThreadFrame() {
 	// Drops the F8 blackout when demo playback ends -- the toggle that clears it is itself one
 	// of the things it hides, so a stuck blackout would read as broken UI.
 	HudBlackout_RunFrame();
+	FirstPersonLegs_RunFrame();
 
 	// The In-game HUD view as the player saw it: round radar, spotted enemies only, their own
 	// crosshair (Movie/GameplayHudLook.h). The native UI's "Game UI: In game" (its display popup sends

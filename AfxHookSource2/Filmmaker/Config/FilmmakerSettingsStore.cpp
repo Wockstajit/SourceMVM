@@ -13,6 +13,7 @@
 #include "../Movie/ViewFx.h"
 #include "../Movie/WeaponRecoil.h"
 #include "../Movie/WeaponBob.h"
+#include "../Movie/FirstPersonLegs.h"
 #include "../../ViewModel.h" // CAMERA tab: VIEWMODEL card (per-player vs one universal)
 #include "../../MirvCommands.h" // CAMERA tab: shot FOV (`mirv_fov`)
 #include "../Panorama/AimCrosshairHud.h"
@@ -222,6 +223,7 @@ void WriteViewmodel(JsonBuilder& b) {
 	b.BoolField("ownZ", vm.ownZ);
 	b.BoolField("ownFov", vm.ownFov);
 	b.BoolField("ownLeftHanded", vm.ownLeftHanded);
+	b.BoolField("legs", FirstPersonLegs_Shown());
 	b.EndObject();
 }
 
@@ -248,6 +250,10 @@ void LoadViewmodel(const JsonValue* object) {
 	if (!boolean("ownFov")) Viewmodel_Release(ViewmodelField::Fov);
 	if (!boolean("ownLeftHanded")) Viewmodel_Release(ViewmodelField::LeftHanded);
 	Viewmodel_SetUniversal(boolean("universal"));
+	// Only a saved "off", or undoing one, writes the game's convar; the default leaves it alone.
+	const JsonValue* legsValue = object->Find("legs");
+	const bool legs = !(legsValue && legsValue->type == JsonValue::Type::Bool && !legsValue->boolean);
+	if (!legs || !FirstPersonLegs_Shown()) FirstPersonLegs_SetShown(legs);
 }
 
 void WriteCamFov(JsonBuilder& b) {
