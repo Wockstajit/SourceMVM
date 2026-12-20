@@ -411,7 +411,7 @@ void ViewmodelCard(PanelCtx& c, Column& col) {
 
 	// CS2's own first-person legs. Every player, per-player or shared; third person keeps them.
 	ToggleRow(c, col, "legs", TX("First-person legs"), v.fpLegs,
-		v.fpLegs ? "mirv_filmmaker legs off" : "mirv_filmmaker legs on", nullptr, false);
+		v.fpLegs ? "mirv_filmmaker legs off" : "mirv_filmmaker legs on");
 
 	// Per-player against shared is one choice between two states: `mirv_viewmodel enabled 1` replaces
 	// every player's viewmodel with the shared one below, 0 hands it back.
