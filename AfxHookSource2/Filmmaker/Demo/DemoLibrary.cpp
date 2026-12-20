@@ -306,7 +306,8 @@ void DemoLibrary::ScanWorker() {
 
 		unsigned hw = std::thread::hardware_concurrency();
 		if (hw == 0) hw = 2;
-		unsigned poolSize = hw < 8u ? hw : 8u; // avoid std::min (Windows.h min macro)
+		// Few at once: each helper may commit up to kDemoHelperMemoryLimit, next to a running CS2.
+		unsigned poolSize = hw < 3u ? hw : 3u; // avoid std::min (Windows.h min macro)
 		std::vector<std::thread> pool;
 		for (unsigned w = 0; w < poolSize; ++w)
 			pool.emplace_back(worker);

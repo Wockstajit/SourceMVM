@@ -5,6 +5,14 @@ so every release heading keeps the form `## <version> - <date>` (a hotfix is `##
 and every change is one `- ` bullet under a `### ` group. Releases older than 0.2.0 are on the
 [releases page](https://github.com/Wockstajit/SourceMVM/releases).
 
+## Unreleased
+
+### Crash fixes
+
+- A demo the scoreboard reader cannot follow can no longer use up the PC's memory and freeze or
+  crash CS2. Each reader is capped at 2 GB, fewer run at once, and a demo that fails is not read
+  again on every launch (thanks @MrEgg1gg for reporting and @koruprod-wq for tracking it down, #235).
+
 ## 0.4.4 - 2026-12-02
 
 ### Rendering

@@ -28,6 +28,10 @@ add_executable(JsonParserTests
 target_compile_features(JsonParserTests PRIVATE cxx_std_17)
 add_test(NAME JsonParserTests COMMAND JsonParserTests)
 
+add_executable(DemoHelperProcessTests ../Automation/tests/demo-helper-process-tests.cpp)
+target_compile_features(DemoHelperProcessTests PRIVATE cxx_std_17)
+add_test(NAME DemoHelperProcessTests COMMAND DemoHelperProcessTests)
+
 add_executable(MapDataTests ../Automation/tests/map-data-tests.cpp)
 target_link_libraries(MapDataTests PRIVATE MapData)
 add_test(NAME MapDataTests COMMAND MapDataTests)
