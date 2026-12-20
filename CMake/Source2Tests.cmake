@@ -361,3 +361,7 @@ add_executable(CameraCutsMathTests
 )
 target_compile_features(CameraCutsMathTests PRIVATE cxx_std_17)
 add_test(NAME CameraCutsMathTests COMMAND CameraCutsMathTests)
+
+add_executable(WorldDepthExtentMathTests ../Automation/tests/world-depth-extent-math-tests.cpp)
+target_compile_features(WorldDepthExtentMathTests PRIVATE cxx_std_17)
+add_test(NAME WorldDepthExtentMathTests COMMAND WorldDepthExtentMathTests)

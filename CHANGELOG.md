@@ -13,6 +13,10 @@ and every change is one `- ` bullet under a `### ` group. Releases older than 0.
   crash CS2. Each reader is capped at 2 GB, fewer run at once, and a demo that fails is not read
   again on every launch (thanks @MrEgg1gg for reporting and @koruprod-wq for tracking it down, #235).
 
+### Rendering
+
+- Fixed depth of field and other effects covering only the top left of the screen when CS2's
+  FidelityFX Super Resolution is on (thanks @pEterA1eXander, #237).
 ## 0.4.4 - 2026-12-02
 
 ### Rendering

@@ -56,6 +56,7 @@
 #include "Filmmaker/Render/RenderEngineSize.h"    // scaled scene target dimensions (raster probe)
 #include "Filmmaker/Render/RenderViewportRecordProbe.h" // recording-side viewport-owner probe
 #include "Filmmaker/Render/RenderSupersample.h"   // scene supersampling (viewport interception)
+#include "Filmmaker/Render/WorldDepthExtentMath.h" // the rendered part of the world depth (FSR)
 #include "Filmmaker/Render/RenderPlayersOnlyGreen.h"
 #include "Filmmaker/Render/RenderPlayerMatte.h" // dedicated subject-pass bracket
 #include "Filmmaker/Render/RenderHdrCapture.h"    // pre-tonemap HDR frame grab -> EXR
@@ -3016,6 +3017,7 @@ void STDMETHODCALLTYPE New_OMSetRenderTargets( ID3D11DeviceContext * This,
 
                 UINT numViewPorts = 1;
                 This->RSGetViewports(&numViewPorts, &g_ViewPort);
+                Filmmaker::g_worldViewport = { g_ViewPort.Width, g_ViewPort.Height };
 
                 g_CampathDrawer.OnRenderThread_Draw(This, &g_ViewPort, g_pRedrawRenderTargetView, g_pRedrawDepthStencilView);
 

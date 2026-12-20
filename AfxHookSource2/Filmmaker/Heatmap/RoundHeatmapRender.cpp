@@ -3,6 +3,7 @@
 #include "RoundHeatmapMath.h"
 
 #include "../Debug/GpuPassProfiler.h"
+#include "../Render/WorldDepthExtentMath.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentMath.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
@@ -370,7 +371,8 @@ void Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target, ID3D
 	if (FAILED(ctx->Map(g_gpu.constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
 	Constants c{};
 	std::memcpy(c.inverseViewProjection, inverse.data(), sizeof(c.inverseViewProjection));
-	c.dims[0] = float(td.Width); c.dims[1] = float(td.Height); c.dims[2] = float(dd.Width); c.dims[3] = float(dd.Height);
+	const DepthExtent used = UsedDepthExtent(dd.Width, dd.Height, g_worldViewport);
+	c.dims[0] = float(td.Width); c.dims[1] = float(td.Height); c.dims[2] = used.width; c.dims[3] = used.height;
 	const int count = actors ? (std::min)(actorCount, kMaxActors) : 0;
 	c.depthInfo[0] = depthMin; c.depthInfo[1] = depthMax; c.depthInfo[2] = reversed ? 1.f : 0.f; c.depthInfo[3] = float(count);
 	c.cameraRadius[0] = camera[0]; c.cameraRadius[1] = camera[1]; c.cameraRadius[2] = camera[2];

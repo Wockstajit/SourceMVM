@@ -476,6 +476,11 @@ bug, research
 
 https://github.com/koruprod-wq
 
+#### pEterA1eXander
+
+bug
+
+https://github.com/pEterA1eXander
 ## Donors
 
 Thanks to our donors:

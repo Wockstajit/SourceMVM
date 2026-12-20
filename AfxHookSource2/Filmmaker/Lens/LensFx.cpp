@@ -4,6 +4,7 @@
 #include "LensFxShaders.h"
 #include "LensSunLocator.h"
 #include "LensRain.h"
+#include "../Render/WorldDepthExtentMath.h"
 
 #include "../Environment/EnvironmentShaderCompiler.h"
 #include "../Environment/EnvironmentMath.h"
@@ -950,7 +951,8 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 
 	Constants k{};
 	for (int i = 0; i < 16; ++i) k.inverseViewProjection[i] = inv[i];
-	k.dims = { W, H, (float)dd.Width, (float)dd.Height };
+	const DepthExtent used = UsedDepthExtent(dd.Width, dd.Height, g_worldViewport);
+	k.dims = { W, H, used.width, used.height };
 	k.depthInfo = { depthMin, depthMax, 0, 0 };
 	k.frame = { dt, L[DofFocusSpeed], 0, g.focusValid ? 0.f : 1.f };
 	k.dofA = { L[DofMode], L[DofFocus], L[DofFstop], autoFocus ? 1.f : 0.f };

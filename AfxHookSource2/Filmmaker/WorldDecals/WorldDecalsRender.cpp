@@ -3,6 +3,7 @@
 #include "WorldDecals.h"
 
 #include "../Debug/GpuPassProfiler.h"
+#include "../Render/WorldDepthExtentMath.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentMath.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
@@ -535,7 +536,8 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 		Constants cb{};
 		std::memcpy(cb.invViewProj, inv.data(), sizeof(float) * 16);
 		cb.dims[0] = (float)srcDesc.Width; cb.dims[1] = (float)srcDesc.Height;
-		cb.dims[2] = (float)dw; cb.dims[3] = (float)dh;
+		const DepthExtent used = UsedDepthExtent(dw, dh, g_worldViewport);
+		cb.dims[2] = used.width; cb.dims[3] = used.height;
 		const int actN = std::clamp(actorCount, 0, kMaxActors);
 		cb.depthInfo[0] = depthMin; cb.depthInfo[1] = depthMax;
 		cb.depthInfo[2] = reversed ? 1.0f : 0.0f; cb.depthInfo[3] = (float)actN;
