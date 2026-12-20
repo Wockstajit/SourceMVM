@@ -12,6 +12,7 @@
 #include "Filmmaker/Environment/EnvironmentRender.h"
 #include "Filmmaker/Environment/EnvironmentGroundFog.h"
 #include "Filmmaker/Environment/EnvironmentReflectionProbes.h" // wet film: CS2 probes and the tone curve
+#include "Filmmaker/Lens/FisheyeState.h"
 #include "Filmmaker/Lens/LensFx.h"
 #include "Filmmaker/Lens/LensRain.h"
 #include "Filmmaker/Heatmap/RoundHeatmap.h"
@@ -49,13 +50,14 @@
 #include "../Shared/AfxOutStreams.h" // FFmpeg diagnostics from the failing capture worker
 #include "Filmmaker/Debug/MvmDebugLog.h" // MvmDebugLog_* (render.capsize RE probe)
 #include "Filmmaker/Debug/GpuPassProfiler.h" // GPU_PASS_SCOPE, the GPU pass profile
-#include "Filmmaker/Panorama/VpScaleBreakMath.h" // every scaled-preview break, numbered (vpscale.break)
+#include "Filmmaker/Render/VpScaleBreakMath.h" // every scaled-preview break, numbered (vpscale.break)
 #include "Filmmaker/Window/WindowResize.h"        // WindowResize_GetClientSize: is the frame stretched?
 #include "Filmmaker/Community/BugReport.h" // BugReport_Record: device creations in every crash report
 #include "Filmmaker/Render/RenderTargetProbe.h"   // CreateTexture2D stack probe (render-res RE)
 #include "Filmmaker/Render/RenderEngineSize.h"    // scaled scene target dimensions (raster probe)
 #include "Filmmaker/Render/RenderViewportRecordProbe.h" // recording-side viewport-owner probe
 #include "Filmmaker/Render/RenderSupersample.h"   // scene supersampling (viewport interception)
+#include "Filmmaker/Render/WorldDepthExtentMath.h" // the rendered part of the world depth (FSR)
 #include "Filmmaker/Render/RenderPlayersOnlyGreen.h"
 #include "Filmmaker/Render/RenderPlayerMatte.h" // dedicated subject-pass bracket
 #include "Filmmaker/Render/RenderHdrCapture.h"    // pre-tonemap HDR frame grab -> EXR
@@ -76,6 +78,7 @@
 #include "Filmmaker/World/CustomShadowFx.h"
 #include "Filmmaker/World/LightFx.h"
 #include "Filmmaker/World/ShadowMapProbe.h"
+#include "Filmmaker/Ui/Host/NativeUiHost.h" // CS2's native UI: drawn over the back buffer before Present
 #include "../Shared/RefCountedThreadSafe.h"
 #include "../Shared/StringTools.h"
 #include "../Shared/CamIO.h"
@@ -981,6 +984,8 @@ private:
 std::map<D3D11_TEXTURE2D_DESC, std::pair<size_t, ID3D11Texture2D *>, CAfxCapture::D3d11Texture2DDescCmp> CAfxCapture::m_IntermediateSurfaces;
 
 D3D11_VIEWPORT g_ViewPort;
+// The depth slice of this frame's world pass (IsWorldDepthBand); 0 until one was set. Render thread.
+static float g_worldBandMax = 0.f;
 
 class CProjectionMatrix {
 public:
@@ -2209,6 +2214,7 @@ HRESULT STDMETHODCALLTYPE New_CreateRenderTargetView(  ID3D11Device * This,
                     if (environmentDeviceChanged)
                         Filmmaker::Environment::EndDevice();
                     Filmmaker::CustomShadowAtlas_EndDevice();
+                    Filmmaker::NativeUi_EndDevice();
                     ResetScopeCompositeTarget();
                     ResetSmokeAbsorbance();
                     g_pDevice->Release();
@@ -3014,6 +3020,11 @@ void STDMETHODCALLTYPE New_OMSetRenderTargets( ID3D11DeviceContext * This,
 
                 UINT numViewPorts = 1;
                 This->RSGetViewports(&numViewPorts, &g_ViewPort);
+                Filmmaker::g_worldViewport = { g_ViewPort.Width, g_ViewPort.Height };
+                if (g_worldBandMax > 0.f) {
+                    g_ViewPort.MinDepth = 0.f;
+                    g_ViewPort.MaxDepth = g_worldBandMax;
+                }
 
                 g_CampathDrawer.OnRenderThread_Draw(This, &g_ViewPort, g_pRedrawRenderTargetView, g_pRedrawDepthStencilView);
 
@@ -3584,6 +3595,7 @@ public:
 
     virtual void OnCallback(void) {
         g_iDraw = 0;
+        g_worldBandMax = 0.f;
         if(auto pRenderPassCommands = g_RenderCommands.RenderThread_GetCommands()) {
             pRenderPassCommands->OnBeforeClear(); 
         }
@@ -3698,10 +3710,23 @@ public:
                 const bool lensRuns = beautyEffects && !rainOnly && Filmmaker::LensFx_Active();
                 const bool rainRuns = rainHasWater && (rainOnly || picture);
                 const bool reshadeRuns = beautyEffects && picture && g_ReShadeAdvancedfx.IsConnected() && g_bEnableReShade;
+                // Effect Nodes are a Beauty effect too: never on a Key (green screen), Depth or Normal
+                // plate, nor on the live view of one.
+                const bool nodesRun = beautyEffects && !keyPass && Filmmaker::EffectNodes::Active();
+                if (Filmmaker::EffectNodes::Active() && Filmmaker::MvmDebugLog_Active()) {
+                    static ULONGLONG s_nodesProbe = 0;
+                    const ULONGLONG nowMs = GetTickCount64();
+                    if (nowMs - s_nodesProbe > 2000) {
+                        s_nodesProbe = nowMs;
+                        Filmmaker::MvmDebugLog_Linef("effectnodes", "frame: run=%d beauty=%d key=%d skipLens=%d cube=%d", nodesRun ? 1 : 0,
+                            beautyEffects ? 1 : 0, keyPass ? 1 : 0, (pLensCommands && pLensCommands->SkipLens) ? 1 : 0,
+                            Filmmaker::WorldWarp_WantsCubemap() ? 1 : 0);
+                    }
+                }
                 const bool fisheyeRuns = beautyEffects && Filmmaker::Fisheye_Enabled();
                 // This render also feeds the pass compositor: it reads the scene from before the lens,
-                // the fisheye and ReShade. Any one alone changes the scene, so any one needs the copy.
-                if ((lensRuns || rainRuns || reshadeRuns || fisheyeRuns) && pLensCommands && pLensCommands->KeepCleanColor) {
+                // the fisheye, ReShade and the Effect Nodes. Any one changes the scene, so any one needs the copy.
+                if ((lensRuns || rainRuns || reshadeRuns || nodesRun || fisheyeRuns) && pLensCommands && pLensCommands->KeepCleanColor) {
                     ID3D11Resource* pSceneResource = nullptr;
                     pRenderTargetViews[0]->GetResource(&pSceneResource);
                     if (pSceneResource) {
@@ -3849,14 +3874,26 @@ public:
                             f.hasWorldToClip ? f.projection.data() : nullptr,
                             eye, g_ViewPort.MinDepth, g_ViewPort.MaxDepth, f.time);
                     } else {
-                        if (Filmmaker::EffectNodes::Active()) {
+                        if (nodesRun) {
                             AfxRenderPass::WorldReferenceView refView;
                             ID3D11ShaderResourceView* refDepth = AfxRenderPass::WorldDepthReferenceSrv(refView);
+                            {
+                                // The smokes, so a Player Matte never shows a player through one.
+                                const auto& smokes = g_EnvironmentFrame.active ? g_EnvironmentFrame.smokes : g_LensSmokes;
+                                float spheres[8 * 4] = {};
+                                const int count = (int)(std::min)(smokes.size(), (size_t)8);
+                                for (int s = 0; s < count; ++s) {
+                                    spheres[s * 4] = smokes[s].center.x; spheres[s * 4 + 1] = smokes[s].center.y;
+                                    spheres[s * 4 + 2] = smokes[s].center.z; spheres[s * 4 + 3] = smokes[s].radius;
+                                }
+                                Filmmaker::EffectNodes::SetSmokes(spheres, count);
+                            }
                             Filmmaker::EffectNodes::Render(pDeviceContext, pRenderTargetViews[0], g_pCurrentDepthStencilView,
                                 refDepth, refView.worldToClip, refView.depthMin, refView.depthMax,
                                 f.hasWorldToClip ? f.worldToClip.data() : nullptr,
                                 f.hasWorldToClip ? f.projection.data() : nullptr,
-                                eye, fwd, g_ViewPort.MinDepth, g_ViewPort.MaxDepth, f.time);
+                                eye, fwd, g_ViewPort.MinDepth, g_ViewPort.MaxDepth, f.time,
+                                pLensCommands ? pLensCommands->PassOrdinal : -1);
                         }
                         if (Filmmaker::WorldWarp_Active()) {
                             Filmmaker::WorldWarp::Render(pDeviceContext, pRenderTargetViews[0], g_pCurrentDepthStencilView,
@@ -4938,6 +4975,12 @@ void STDMETHODCALLTYPE New_RSSetViewports( ID3D11DeviceContext * This,
     const D3D11_VIEWPORT *pViewports) {
     Filmmaker::PixelStateLayer::OnSetViewports(This, NumViewports, pViewports);
 
+    if(!g_bInOwnDraw && pViewports && NumViewports && (g_iDraw == 1 || g_iDraw == 2) &&
+       This->GetType()==D3D11_DEVICE_CONTEXT_IMMEDIATE &&
+       Filmmaker::IsWorldDepthBand(pViewports[0].MinDepth, pViewports[0].MaxDepth)) {
+        g_worldBandMax = pViewports[0].MaxDepth;
+    }
+
     // Read-only evidence for the viewmodel's depth/projection boundary. Never infer
     // "hands" from pixel distance: a nearby wall can occupy exactly the same depth.
     if(!g_bInOwnDraw && pViewports && NumViewports &&
@@ -5226,6 +5269,10 @@ void Before_Present() {
             }
         }
     }
+
+    // CS2's native UI, last over the finished frame (after the BeforePresent captures, so a
+    // recording never holds it): its blurred backdrop, then the panels.
+    Filmmaker::NativeUi_RenderFrame(g_pDevice, g_pSwapChain);
 
     CapturePresentSnapshotIfRequested();
 }
@@ -6121,7 +6168,7 @@ public:
 
     void Console_Edit_RenderCommands(std::list<std::list<std::string>> & commands, advancedfx::ICommandArgs* args);
 
-    void RecordStart();
+    void RecordStart(bool waitOnPresent = false);
     void RecordEnd();
 
     bool GetRecording() { return m_Recording; }
@@ -6352,6 +6399,11 @@ public:
         settings.Capture = CStreamSettings::Capture_e::BeforeUi;
         settings.PassType = passType;
         settings.PassElements = passElements;
+        if (passElements == (int)Filmmaker::VisibleElements::WithoutEffects) {
+            settings.ParticlesAction = CStreamSettings::Action::NoDraw;
+            settings.ShellsAction = CStreamSettings::Action::NoDraw;
+            settings.SmokeAction = CStreamSettings::Action::NoDraw;
+        }
         settings.PassDepthNear = depthNear;
         settings.PassDepthFar = depthFar;
         if (keyOut) { settings.PassKeyOut[0] = keyOut[0]; settings.PassKeyOut[1] = keyOut[1]; settings.PassKeyOut[2] = keyOut[2]; }
@@ -6388,8 +6440,8 @@ public:
     // Engine thread, bracketing one extra render (BeginNextRenderPass .. EndNextRenderPass). The
     // extra render re-runs the client's render output on the SAME simulation state as the Main
     // render, so everything set here changes only what that render draws, never what happens.
-    //   * every extra render hides the first-person viewmodel (r_drawviewmodel is consulted by the
-    //     client's view setup, which the extra render re-runs; measured to work per pass);
+    //   * the World Only and No Gun renders hide the first-person viewmodel during view setup;
+    //   * Without Effects keeps the viewmodel and hides particles, shells and smoke in the draw filter;
     //   * World Only drops players and gear at the scene draw hook;
     //   * Players Only is the NoGun render, masked by depth against World Only (no repaint).
     // The draw-hook policies run on the render thread, so they are published through the reliable
@@ -6400,7 +6452,7 @@ public:
         // The one source of truth for what this render draws (see g_CurrentPassRenderKey): set
         // before its scene update, cleared after it has been waited for.
         g_CurrentPassRenderKey.store(key, std::memory_order_release);
-        if (key <= (int)Filmmaker::RenderKey::Main) return;
+        if (key != (int)Filmmaker::RenderKey::WorldOnly && key != (int)Filmmaker::RenderKey::NoGun) return;
         m_PassViewmodelSaved = SetBoolCvar("r_drawviewmodel", false, &m_PassViewmodelOld);
     }
 
@@ -8261,7 +8313,7 @@ void AfxHookSourceRs_Engine_OnRecordStart(const char * take_folder_path);
 
 extern CamPath g_CamPath;
 
-void CAfxStreams::RecordStart()
+void CAfxStreams::RecordStart(bool waitOnPresent)
 {
 	RecordEnd();
 	m_RecordedSourceFrameCount.store(0, std::memory_order_release);
@@ -8315,7 +8367,7 @@ void CAfxStreams::RecordStart()
             // 2560x1351, 300 fps renders with the custom lighting off took 10.4 ms per output frame
             // waiting and 8.2 ms without (A/B/B/A, 900 frames each); with the lighting on, 60 fps
             // renders went from 36.6 to 33.3 ms. Every take wrote its full frame count.
-            if (g_RecordWaitOnPresent.load(std::memory_order_relaxed))
+            if (waitOnPresent || g_RecordWaitOnPresent.load(std::memory_order_relaxed))
                 handle_r_wait_on_present->m_Value.m_bValue = true;
         }
 
@@ -8533,8 +8585,8 @@ bool AfxStreams_RecordingCapturesAfterUi() {
 
 // --- Filmmaker render-job control surface (declared in RenderSystemDX11Hooks.h) ---
 
-bool AfxStreams_RecordStart() {
-    g_AfxStreams.RecordStart();
+bool AfxStreams_RecordStart(bool waitOnPresent) {
+    g_AfxStreams.RecordStart(waitOnPresent);
     return g_AfxStreams.GetRecording();
 }
 
@@ -9295,10 +9347,10 @@ void RenderSystemDX11_EngineThread_Prepare() {
         memcpy(environmentWorldToClip.data(), g_WorldToScreenMatrix.m, sizeof(g_WorldToScreenMatrix.m));
         auto environmentFrame = Filmmaker::Environment::CaptureFrame(environmentProjection, environmentWorldToClip);
         environmentFrame.exporting = AfxStreams_IsRcording() && !Filmmaker::Relight::PreviewCapture();
-        // Depth of field blurs a smoke at its own distance, so it needs the smokes even while the
-        // Environment, which collects them for its own frame, is off.
+        // Depth of field blurs a smoke at its own distance, and a Player Matte hides a player behind
+        // one, so both need the smokes even while the Environment, which collects them, is off.
         std::vector<Filmmaker::Environment::SmokeVolume> lensSmokes;
-        if (!environmentFrame.active && Filmmaker::LensFx_DofOn())
+        if (!environmentFrame.active && (Filmmaker::LensFx_DofOn() || Filmmaker::EffectNodes::Active()))
             Filmmaker::Environment::CaptureSmokeVolumes(lensSmokes);
         queue.Push([frame = std::move(environmentFrame), smokes = std::move(lensSmokes)]() mutable {
             g_EnvironmentFrame = std::move(frame);

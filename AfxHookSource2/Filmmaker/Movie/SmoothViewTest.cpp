@@ -64,7 +64,7 @@ void SmoothViewTest_RunCommand(int argc, advancedfx::ICommandArgs* args, const c
 				"mirv_filmmaker smoothtest: stopped. %llu events, %llu repeats combined.\n"
 				"  file:   %s\n"
 				"  folder: %s\n"
-				"  compare: python Automation/verify/smoothview-compare.py leg=<path> [leg2=<path>]\n",
+				"  compare: python Python/verify/smoothview-compare.py leg=<path> [leg2=<path>]\n",
 				(unsigned long long)stats.eventsReceived,
 				(unsigned long long)stats.repeatsCombined,
 				file.c_str(), folder.c_str());

@@ -2,6 +2,8 @@
 #include "EnvironmentViewmodel.h"
 #include "EnvironmentShaderCompiler.h"
 #include "../Debug/MvmDebugLog.h"
+#include "../Render/RenderSceneCapture.h"
+#include "../../RenderSystemDX11Hooks.h"
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -14,6 +16,10 @@ constexpr GUID ViewTag={0xd488e68a,0xca19,0x493b,{0x90,0x0c,0x8c,0x8b,0xdc,0x39,
 // Only Observe/Bind/Next touch snapshots, on the immediate render thread. Shader
 // creation workers attach immutable reflection metadata to the shader itself.
 ComPtr<ID3D11Buffer> projection;
+ComPtr<ID3D11Buffer> sceneReadback;
+ComPtr<ID3D11DeviceContext> sceneContext;
+bool sceneCopyPending = false;
+int sceneFrameIndex = -1;
 ComPtr<ID3D11Texture2D> beforeDepth,sourceDepth;
 ComPtr<ID3D11ShaderResourceView> beforeSrv;
 bool wanted=false,captured=false;
@@ -44,7 +50,9 @@ void NoteViewmodelShader(ID3D11VertexShader *shader,const void *code,size_t byte
     shader->SetPrivateData(ViewTag,sizeof(binding.BindPoint),&binding.BindPoint);
 }
 void ObserveViewmodel(ID3D11DeviceContext *ctx){
-    if(!wanted||captured||!ctx||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return;
+    const bool captureEnvironment = wanted && !captured;
+    const bool captureScene = RenderSceneCapture_WantsProjection() && !sceneCopyPending;
+    if((!captureEnvironment && !captureScene)||!ctx||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return;
     D3D11_VIEWPORT vp{};UINT count=1;ctx->RSGetViewports(&count,&vp);
     // Measured native viewmodel pass, not a distance heuristic on scene pixels.
     if(count!=1||vp.Width<256||vp.Height<256||vp.MinDepth!=0||std::abs(vp.MaxDepth-.1f)>1e-6)return;
@@ -52,8 +60,25 @@ void ObserveViewmodel(ID3D11DeviceContext *ctx){
     UINT slot=~0u,size=sizeof(slot);
     if(!shader||FAILED(shader->GetPrivateData(ViewTag,&size,&slot))||slot>=14)return;
     ComPtr<ID3D11Buffer> native;ctx->VSGetConstantBuffers(slot,1,&native);
+    if(!native)return;
+    D3D11_BUFFER_DESC bd{};native->GetDesc(&bd);if(bd.ByteWidth<400||bd.ByteWidth>65536)return;
+    ComPtr<ID3D11Device> device;ctx->GetDevice(&device);
+    if(captureScene){
+        D3D11_BUFFER_DESC prior{};if(sceneReadback)sceneReadback->GetDesc(&prior);
+        if(!sceneReadback||prior.ByteWidth!=bd.ByteWidth||sceneContext.Get()!=ctx){
+            D3D11_BUFFER_DESC cpu{};
+            cpu.ByteWidth=bd.ByteWidth;cpu.Usage=D3D11_USAGE_STAGING;cpu.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            sceneReadback.Reset();device->CreateBuffer(&cpu,nullptr,&sceneReadback);
+        }
+        if(sceneReadback){
+            sceneContext=ctx;ctx->CopyResource(sceneReadback.Get(),native.Get());
+            sceneFrameIndex=AfxStreams_GetRecordedSourceFrameCount()-1;
+            sceneCopyPending=true;
+        }
+    }
+    if(!captureEnvironment)return;
     ComPtr<ID3D11DepthStencilView> dsv;ctx->OMGetRenderTargets(0,nullptr,&dsv);
-    if(!native||!dsv)return;
+    if(!dsv)return;
     ComPtr<ID3D11Resource> resource;dsv->GetResource(&resource);
     ComPtr<ID3D11Texture2D> texture;if(FAILED(resource.As(&texture)))return;
     D3D11_TEXTURE2D_DESC td{};texture->GetDesc(&td);
@@ -63,8 +88,6 @@ void ObserveViewmodel(ID3D11DeviceContext *ctx){
     if(view==DXGI_FORMAT_UNKNOWN)return;
     // A depth-only typed resource can be copied into its typeless family for SRV reads.
     td.Format=view==DXGI_FORMAT_R32_FLOAT?DXGI_FORMAT_R32_TYPELESS:DXGI_FORMAT_R24G8_TYPELESS;
-    D3D11_BUFFER_DESC bd{};native->GetDesc(&bd);if(bd.ByteWidth<400||bd.ByteWidth>65536)return;
-    ComPtr<ID3D11Device> device;ctx->GetDevice(&device);
     D3D11_TEXTURE2D_DESC previous{};if(beforeDepth)beforeDepth->GetDesc(&previous);
     if(!beforeDepth||td.Width!=previous.Width||td.Height!=previous.Height||td.SampleDesc.Count!=previous.SampleDesc.Count||td.SampleDesc.Quality!=previous.SampleDesc.Quality||td.Format!=previous.Format){
         beforeDepth.Reset();beforeSrv.Reset();td.BindFlags=D3D11_BIND_SHADER_RESOURCE;td.CPUAccessFlags=td.MiscFlags=0;td.Usage=D3D11_USAGE_DEFAULT;
@@ -85,8 +108,22 @@ void ObserveViewmodel(ID3D11DeviceContext *ctx){
         static ULONGLONG last=0;auto now=GetTickCount64();if(now-last>3000){last=now;
             MvmDebugLog_LinefAlways("environment.viewmodel","captured=1 size=%ux%u samples=%u depthMax=0.1 inverseOffset=64 cameraOffset=384 slot=%u",td.Width,td.Height,td.SampleDesc.Count,slot);}}
 }
-void NextViewmodelFrame(){captured=false;}
-void ResetViewmodel(){wanted=captured=false;projection.Reset();beforeDepth.Reset();beforeSrv.Reset();sourceDepth.Reset();probe=Probe{};}
+void NextViewmodelFrame(){
+    captured=false;
+    if(!sceneCopyPending)return;
+    sceneCopyPending=false;
+    if(!RenderSceneCapture_WantsProjection())return;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if(SUCCEEDED(sceneContext->Map(sceneReadback.Get(),0,D3D11_MAP_READ,0,&mapped))){
+        const float *values=static_cast<const float*>(mapped.pData);
+        RenderSceneCapture_ViewProjection(sceneFrameIndex,values+16,values+96);
+        sceneContext->Unmap(sceneReadback.Get(),0);
+    }
+}
+void ResetViewmodel(){
+    wanted=captured=false;projection.Reset();beforeDepth.Reset();beforeSrv.Reset();sourceDepth.Reset();probe=Probe{};
+    sceneCopyPending=false;sceneReadback.Reset();sceneContext.Reset();
+}
 bool BindViewmodel(ID3D11DeviceContext *ctx,ID3D11Texture2D *depth){
     wanted=true;bool valid=captured&&depth==sourceDepth.Get();
     auto cb=valid?projection.Get():nullptr;auto srv=valid?beforeSrv.Get():nullptr;

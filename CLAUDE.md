@@ -108,8 +108,8 @@ node --test Automation/tests/documentation-integrity-tests.mjs
 ```
 
 JS tests run per file: `node --test Automation/tests/<name>-tests.mjs`. Most are static regression
-checks that read the C++ and JS sources, so they run without CS2. Python FX tests run as
-`py -3 Automation/tests/<name>-tests.py`.
+checks that read the C++ and JS sources, so they run without CS2. Python tests live in
+`Python/tests/` and run as `py -3 Python/tests/<name>-tests.py`.
 
 `documentation-integrity-tests.mjs` checks every repo-relative Markdown link and rejects private
 absolute Windows paths in maintained docs. Run it once after the last batch of Markdown edits.
@@ -143,12 +143,14 @@ Deadlock has its own pumps in `AfxHookSource2/Deadlock/DeadlockFrame.cpp`. Panor
 
 ## Panorama UI is JavaScript embedded in C++ headers
 
-Each in-game panel is a `*Hud.cpp` driver plus one or more `*Js.h` headers. Each `*Js.h` body is a raw
-string literal (`R"CFJS( ... )CFJS"`) of Panorama JS, sent through `PanoramaBridge::RunScript`. Large
-panels split into several `Js.h` fragments, for example `ConfigHud.cpp` with `ConfigHudJs.h`,
-`ConfigHudCameraTabJs.h`, and `ConfigHudEffectsTabJs.h`, so each file stays readable.
+CS2's in-demo editor is the native Dear ImGui UI in `AfxHookSource2/Filmmaker/Ui/` (see
+[Docs/ui/native-ui.md](Docs/ui/native-ui.md)). Panorama still draws the main menu, onboarding, the easter
+eggs, the Community header and Deadlock's whole UI. Each of those panels is a `*Hud.cpp` driver plus one
+or more `*Js.h` headers. Each `*Js.h` body is a raw string literal (`R"CFJS( ... )CFJS"`) of Panorama JS,
+sent through `PanoramaBridge::RunScript`. Large panels split into several `Js.h` fragments, for example
+`OnboardingHud.cpp` with `OnboardingJs.h` and `OnboardingScriptJs.h`, so each file stays readable.
 
-- The JS stays ES5-style and registers itself on `$.<Name>`, so C++ can call `$.CamEditor.render()`
+- The JS stays ES5-style and registers itself on `$.<Name>`, so C++ can call `$.MvmOnboarding.render()`
   and similar functions.
 - These headers hold user-visible text. For mojibake, check the source encoding and confirm the
   running DLL includes the latest headers. A stale `.obj` is one possible cause.
@@ -202,14 +204,14 @@ build, a screenshot, or one netcon reply does not prove a Deadlock runtime fix.
 
 ## Launch and drive CS2 from automation
 
-Launch as the signed-in Windows user, outside the Codex sandbox. The sandbox accounts
-(`codexsandboxoffline` and `codexsandboxonline`) cannot reach the user's Steam SDK session. Use an
-approved `require_escalated` launch. Builds, tests, and netcon can stay sandboxed. Never force-kill
+Launch as the signed-in Windows user, outside any agent sandbox that runs under another account
+(Codex's `codexsandboxoffline` and `codexsandboxonline` cannot reach the user's Steam SDK session). Use
+your tool's approved unsandboxed launch. Builds, tests, and netcon can stay sandboxed. Never force-kill
 CS2. Close it with the console `quit` command, and stop if the launch fails.
 
 `Automation/` owns every supported launch and control path. The scripts find the CS2 install
 themselves from Steam's `libraryfolders.vdf`. Call `Automation/lib/Resolve-Cs2Dir.ps1` or
-`Automation/lib/steam_paths.py` instead of hardcoding a path.
+`Python/lib/steam_paths.py` instead of hardcoding a path.
 
 ```powershell
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File Automation\launch\launch-demo.ps1 -Demo "replays\match.dem"
@@ -230,7 +232,7 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File Automati
 ```
 
 Before you place the camera by coordinates (`noclip` with `setpos` or `setpos_exact`), run
-`python Automation/verify/camera-clear.py <map> X Y Z --sees <subject> --nearest` on the eye position
+`python Python/verify/camera-clear.py <map> X Y Z --sees <subject> --nearest` on the eye position
 and move only when it reports `clear`. `setpos` places the feet, 64 units under the eye, so send the
 `setpos` line it prints. A camera inside a wall still draws a frame, so the capture does not show the
 mistake. Do not reuse remembered coordinates without checking them.
@@ -287,7 +289,7 @@ game's health command before you assume a logic bug. Deadlock's resolved values 
 ## FX pipeline
 
 `FX/` converts donor-game particle assets into CS2 `.vpcf`, `.vmat`, and `.vtex` files. Each pack has
-one script under `FX/tools/`. [FX/README.md](FX/README.md) describes the current pipeline, and
+one script, in `Python/fx/` for the Python steps and `FX/tools/` for the PowerShell builders. [FX/README.md](FX/README.md) describes the current pipeline, and
 `Docs/porting/` has the notes for each pack. The donor trees (`FX/sources/`), the compiled pack
 (`FX/compiled/`), and the ragdoll library `FX/death-animations/ragdoll_animations.mvmanim` belong to
 other games. They are git-ignored, never committed, kept as a private local copy, and still shipped in
@@ -310,7 +312,7 @@ The code lives in `AfxHookSource2/Filmmaker/MapData/`. It is engine-free and als
 `MapDataTool.exe`.
 
 - If you change the extractor's output, bump `kExtractorVersion` (`MapData/MapExtract.h`) so caches
-  rebuild. Run a parity check with `Automation/verify/compare-map-data.py` against an earlier
+  rebuild. Run a parity check with `Python/verify/compare-map-data.py` against an earlier
   extraction (Inferno at minimum). Do not loosen its tolerances.
 
 ## Repository rules
@@ -326,6 +328,7 @@ The code lives in `AfxHookSource2/Filmmaker/MapData/`. It is engine-free and als
   folders.
 - Every doc lives in exactly one `Docs/` subfolder. Only the index sits loose in `Docs/`. Chat
   transcripts, machine paths, and generated output do not belong in the docs tree.
+- Every Python script lives in `Python/<group>/`, including Python tests. Do not add `.py` files anywhere else. Groups are listed in [Python/README.md](Python/README.md).
 - [AGENTS.md](AGENTS.md) points to this file. Keep it a pointer so the two cannot drift apart.
 - Replace, do not migrate. The project is unfinished. When a path, cache, format, command, or UI is
   superseded, delete the old one and keep only the new one. Do not add readers, fallbacks, or "still

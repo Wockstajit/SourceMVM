@@ -30,12 +30,12 @@ $mapReply = Send-Netcon @('mirv_filmmaker environment status') .3
 if ($mapReply -notmatch "current='$([regex]::Escape($Map))'") { throw "Load $Map before starting its authored-light audit." }
 [void](Send-Netcon @('mirv_filmmaker environment bind','mirv_filmmaker environment on') .2)
 Wait-MapLighting $Map
-[void](Send-Netcon @('mirv_filmmaker environment climate enabled 1','mirv_filmmaker environment climate relighting 1','mirv_relight on','mirv_relight gi 1') .3 '  reflections=')
+[void](Send-Netcon @('mirv_filmmaker environment climate enabled 1','mirv_filmmaker environment climate relighting 1','mirv_relight on','mirv_relight gi 1') .3 '  reflections=')
 $posePath = Join-Path $outputRoot 'interior-poses.json'
 if ($PosePlan) {
     $posePath = [IO.Path]::GetFullPath((Join-Path $repo $PosePlan))
 } else {
-    & python (Join-Path $PSScriptRoot 'interior-camera.py') $Map --plan $posePath
+    & python (Join-Path $PSScriptRoot '..\..\Python\verify\interior-camera.py') $Map --plan $posePath
     if ($LASTEXITCODE -ne 0) { throw 'Interior camera planning failed.' }
 }
 $plan = Get-Content -LiteralPath $posePath -Raw | ConvertFrom-Json
@@ -106,7 +106,7 @@ foreach ($stop in $stops) {
         Write-Warning "Skipping authored stop $authoredStop ($($primary.identity)): engine placed the camera at $eye instead of $camera."
         continue
     }
-    $validationText = & python (Join-Path $PSScriptRoot 'interior-camera.py') $Map --eye $eye[0] $eye[1] $eye[2]
+    $validationText = & python (Join-Path $PSScriptRoot '..\..\Python\verify\interior-camera.py') $Map --eye $eye[0] $eye[1] $eye[2]
     if ($LASTEXITCODE -ne 0) { throw "Actual camera failed interior validation at stop ${authoredStop}: $validationText" }
     $validation = $validationText | ConvertFrom-Json
     $shot = Capture-Frame $Map $label $eye $angles 1 1
@@ -140,6 +140,6 @@ foreach ($stop in $stops) {
 [void](Send-Netcon @('cl_drawhud 1', 'r_drawviewmodel 1') 0.1)
 ConvertTo-Json -InputObject @($index) -Depth 7 | Set-Content -LiteralPath (Join-Path $outputRoot 'index.json') -Encoding UTF8
 if (-not $NoSheet) {
-    & python (Join-Path $PSScriptRoot 'light-audit-sheet.py') $outputRoot
+    & python (Join-Path $PSScriptRoot '..\..\Python\verify\light-audit-sheet.py') $outputRoot
 }
 Write-Host "Audit written to $outputRoot"

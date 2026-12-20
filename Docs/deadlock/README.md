@@ -41,7 +41,7 @@ ctest --test-dir build/x64-deadlock-release -C Release --output-on-failure -R '^
 
 The shared CS2 tests belong to the CS2 build directory. An unfiltered Deadlock CTest run may
 list shared executables that were not built there. The camera call-chain verification also has
-an engine-free check: `py -3 Automation/tests/deadlock-view-chain-tests.py`.
+an engine-free check: `py -3 Python/tests/deadlock-view-chain-tests.py`.
 
 
 ## Launch
@@ -339,7 +339,7 @@ A required address can read BROKEN. A Deadlock update moved it. Run the offline 
 classifies every pattern without launching the game:
 
 ```batch
-py -3 Automation/verify/verify-deadlock-signatures.py
+py -3 Python/verify/verify-deadlock-signatures.py
 ```
 
 [signatures.md](signatures.md) records the anchor each pattern hangs off, so a break means

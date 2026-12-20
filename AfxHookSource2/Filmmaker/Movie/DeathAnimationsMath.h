@@ -7,7 +7,7 @@
 // A clip is fifteen CS2 ragdoll bodies in engine body order. Each frame stores the body's
 // displacement from its frame-0 position and its absolute orientation (xyzw), in the clip's own
 // space: pelvis above the origin, floor at z = 0. The clips are baked by
-// FX/tools/extract-death-anims.py; category and side ids are the order of CATEGORY_IDS and
+// Python/fx/extract-death-anims.py; category and side ids are the order of CATEGORY_IDS and
 // HIT_SIDES there.
 
 #include <cmath>

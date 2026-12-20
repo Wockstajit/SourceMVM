@@ -10,7 +10,7 @@
 //   the blocks back to back.
 // Every block but the last holds blockSize raw bytes. Blocks are Windows XPRESS-Huffman in raw
 // mode (cabinet.dll's Compression API): ~3.4x on caster geometry, ~0.2 s to decode 160 MB.
-// Automation/lib/mvm_cache.py reads and writes the same container.
+// Python/lib/mvm_cache.py reads and writes the same container.
 
 #include <cstdint>
 #include <filesystem>

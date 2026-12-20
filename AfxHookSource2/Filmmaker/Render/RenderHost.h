@@ -6,6 +6,7 @@
 // AfxHookSource/Filmmaker/SourceRenderHost.cpp. The job itself is each game's own: both implement
 // RenderSessionDriver.h.
 
+#include "RenderRange.h"
 #include "RenderTypes.h"
 
 #include <cstddef>
@@ -35,9 +36,11 @@ std::wstring RenderHost_PlayingDemoPath();
 int RenderHost_PathKeyCount();
 int RenderHost_PathKeyTick(int index);
 int RenderHost_PathSelected();
-// The ticks the path's camera covers, first to last (validation: a Camera Path job must not run
-// past them). Only asked with two keys or more.
-void RenderHost_PathCoverage(int& firstTick, int& lastTick);
+// The span a Camera Path render flies: the edited camera's keys, or in CS2 the cut edit's span while
+// camera tracks are cut together. False when nothing plays.
+bool RenderHost_PathPlayRange(int& firstTick, int& lastTick);
+// Fills the CURRENT ROUND range (out arrives holding the stored one). False without a round.
+bool RenderHost_CurrentRound(RenderRange& out);
 // The follow camera has a camera placed; a player is spectated.
 bool RenderHost_FollowReady();
 bool RenderHost_Spectating();

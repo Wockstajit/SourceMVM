@@ -97,10 +97,10 @@ holding a gun who lives for 13 seconds from its tick; user 1 holds an M4A4 at 13
 
 ```powershell
 Automation/verify/verify-follow-mount.ps1 -UserId 1 -MovementTick 13000 -DeathTick 14240 -WeaponSwitchTick 13900
-python Automation/tools/analyze_follow_mount_probe.py <mvm_debug_log> --assert-stable
+python Python/research/analyze_follow_mount_probe.py <mvm_debug_log> --assert-stable
 ```
 
-The [probe analyzer](../../Automation/tools/analyze_follow_mount_probe.py) groups render samples by mount
+The [probe analyzer](../../Python/research/analyze_follow_mount_probe.py) groups render samples by mount
 and entity handle, including returning weapons. It checks local camera position, forward and up drift
 below 0.01 units/degrees, resolved orientation, and preserved mount names. Inspect the screenshots too,
 because constant local math alone cannot prove that the chosen model point is correct. Check
@@ -181,5 +181,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Automation\capture\capture-m
 ```
 
 `verify-followcam.ps1` already does this for the Path-camera and Follow-camera UIs. It uses
-`mirv_filmmaker editor eval "$.CamEditor.setInspectorMode('follow')"` and `setAttachmentMenuOpen(true)` to
-frame the panel first.
+`mirv_filmmaker ui open camera.follow` to frame the panel first.

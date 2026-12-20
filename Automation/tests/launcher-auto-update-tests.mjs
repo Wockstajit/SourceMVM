@@ -12,6 +12,7 @@ import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const { createUpdateService } = require('../../SourceMovieMakerLauncher/electron/update-service.cjs');
+const { writeJsonAtomic } = require('../../SourceMovieMakerLauncher/electron/download-util.cjs');
 
 const launcher = new URL('../../SourceMovieMakerLauncher/', import.meta.url);
 const mainSource = fs.readFileSync(new URL('electron/main.cjs', launcher), 'utf8');
@@ -28,7 +29,7 @@ function slice(from, to) {
 // defaultSettings/loadSettings/saveSettings from main.cjs against a temporary userData folder.
 function settingsContext(userData) {
   const context = vm.createContext({
-    fs, path, settings: null, detectCs2Exe: () => '', app: { getPath: () => userData },
+    fs, path, settings: null, detectCs2Exe: () => '', app: { getPath: () => userData }, writeJsonAtomic,
   });
   vm.runInContext(slice('function defaultSettings()', '// ---- Workshop Tools')
     + slice('function configPath()', 'function readSteamInstallPath()'), context);
@@ -61,6 +62,10 @@ function service(overrides = {}) {
 function ipcContext(updateService, settings) {
   const handlers = new Map();
   const context = vm.createContext({
+    app: { isPackaged: false },
+    path: { resolve: (...parts) => parts.join('/') },
+    __dirname: '.',
+    blenderExporting: false,
     ipcMain: { on() {}, handle: (name, fn) => handlers.set(name, fn) },
     updateService, settings, launchInProgress: false, launches: 0,
     saveSettings: next => { context.settings = next; return next; },

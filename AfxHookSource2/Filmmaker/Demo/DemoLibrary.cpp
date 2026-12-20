@@ -232,6 +232,7 @@ void DemoLibrary::ScanWorker() {
 			e.durationSeconds = header.durationSeconds;
 			e.networkProtocol = header.networkProtocol;
 			e.buildNum = header.buildNum;
+			e.isCsgo = header.isCsgo;
 		}
 
 		DemoInfoResult info = ReadDemoInfo(DemoProjectStore_MatchInfoForLoad(ProjectGame::Cs2, file));
@@ -305,7 +306,8 @@ void DemoLibrary::ScanWorker() {
 
 		unsigned hw = std::thread::hardware_concurrency();
 		if (hw == 0) hw = 2;
-		unsigned poolSize = hw < 8u ? hw : 8u; // avoid std::min (Windows.h min macro)
+		// Few at once: each helper may commit up to kDemoHelperMemoryLimit, next to a running CS2.
+		unsigned poolSize = hw < 3u ? hw : 3u; // avoid std::min (Windows.h min macro)
 		std::vector<std::thread> pool;
 		for (unsigned w = 0; w < poolSize; ++w)
 			pool.emplace_back(worker);
@@ -515,8 +517,10 @@ std::string DemoLibrary::BuildJson() const {
 		j.IntField("duration", e.durationSeconds);
 		j.IntField("networkProtocol", e.networkProtocol);
 		j.IntField("buildNum", e.buildNum);
+		j.BoolField("isCsgo", e.isCsgo);
 		const DemoCompatibility compatibility = DemoRepair_ClassifyProtocol(e.networkProtocol);
-		const char* compatibilityText = compatibility == DemoCompatibility::Supported ? "supported"
+		const char* compatibilityText = e.isCsgo ? "csgo"
+			: compatibility == DemoCompatibility::Supported ? "supported"
 			: compatibility == DemoCompatibility::LegacyCheck ? "legacy"
 			: compatibility == DemoCompatibility::Unsupported ? "unsupported" : "unknown";
 		j.StringField("compatibility", compatibilityText);

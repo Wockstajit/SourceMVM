@@ -267,7 +267,7 @@ in `DeathMsg.cpp`. It adds the following:
 - **`CUIEngine::RunScript`**: resolved directly from its prologue in `panorama.dll` via the pattern
   `48 89 5C 24 ? 4C 89 4C 24 ? 48 89 54 24 ? 55 56 57 41 54 41 55 41 56 41 57 48 8D`
   (from current Osiris `PanoramaUiEnginePatternsWindows.h`; verified as a unique match in this build
-  with `Misc/sigscan.py`). The match address is the function itself. It is called as
+  with `Python/research/sigscan.py`). The match address is the function itself. It is called as
   `RunScript(uiEngine, contextPanel, source, "filmmaker", line)` with a non-zero `line` to skip script
   caching.
 - **Context panel**: the in-game HUD root panel (`AfxHookSource2_GetPanoramaHudPanel`) is the build
@@ -295,7 +295,7 @@ mirv_filmmaker ui_context <hex>   (advanced) pin a specific context CUIPanel*
 ```
 
 If the navbar anchor id changes in a CS2 update, the film button will not attach. Re-validate the
-`RunScript` pattern with `Misc/sigscan.py`, then adjust the id list in `FilmmakerGuiJs.h`. This
+`RunScript` pattern with `Python/research/sigscan.py`, then adjust the id list in `FilmmakerGuiJs.h`. This
 remains offline demo use only.
 
 ## Build / test

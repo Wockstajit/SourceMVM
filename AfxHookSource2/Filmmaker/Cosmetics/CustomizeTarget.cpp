@@ -4,7 +4,7 @@
 #include "CosmeticOverrideSystem.h" // CosmeticsRef().InDemoContext()
 #include "CosmeticUiQueries.h"      // BuildCustomizeTargetJson, CustomizeJsonEscape
 
-#include "../Filmmaker.h"           // CameraTimeline_Native*: CS2's own demo bar state
+#include "../Movie/NativeDemoBar.h" // CS2's own demo bar state: spectated player, roster, spectate
 #include "../Movie/CameraBridge.h"
 #include "../Movie/MovieMode.h"
 #include "../Debug/MvmDebugLog.h"
@@ -149,7 +149,7 @@ std::string Lower(const std::string& s) {
 // bar does not answer: every T/CT controller, alive by its body's health.
 void BuildRoster() {
 	g_players.clear();
-	const std::vector<TM::DemoPlayer> rows = TM::ParseDemoPlayers(CameraTimeline_NativeDemoPlayers());
+	const std::vector<TM::DemoPlayer> rows = TM::ParseDemoPlayers(NativeDemoBar_Players());
 	if (!rows.empty()) {
 		for (const TM::DemoPlayer& row : rows) {
 			CEntityInstance* ctrl = Ent(row.controller);
@@ -191,8 +191,8 @@ const Player* Find(int controller) {
 int SpectatedController(int* eyePawnOut) {
 	*eyePawnOut = -1;
 	if (CameraBridge_GetFreeCamEnabled()) return -1;
-	if (!CameraTimeline_NativeDemoPlayers().empty()) {
-		const int pawn = CameraTimeline_NativeSpectatedPawn();
+	if (!NativeDemoBar_Players().empty()) {
+		const int pawn = NativeDemoBar_SpectatedPawn();
 		for (const Player& p : g_players)
 			if (p.alive && pawn >= 0 && p.pawn == pawn) return p.controller;
 		return -1;
@@ -332,8 +332,8 @@ void CustomizeTarget_RunFrame(bool loadouts) {
 		MvmDebugLog_Linef("customize.target",
 			"controller=%d (was %d) source=%s name='%s' alive=%d pawn=%d spectated=%d nativePawn=%d nativeMode=%d eyePawn=%d freecam=%d players=%d",
 			g_target.controller, prev.controller, TM::SourceName(g_target.source), t ? t->name.c_str() : "",
-			t && t->alive ? 1 : 0, t ? t->pawn : -1, g_spectated, CameraTimeline_NativeSpectatedPawn(),
-			CameraTimeline_NativeObserverMode(), eyePawn, CameraBridge_GetFreeCamEnabled() ? 1 : 0, (int)g_players.size());
+			t && t->alive ? 1 : 0, t ? t->pawn : -1, g_spectated, NativeDemoBar_SpectatedPawn(),
+			NativeDemoBar_ObserverMode(), eyePawn, CameraBridge_GetFreeCamEnabled() ? 1 : 0, (int)g_players.size());
 	}
 	BuildJson();
 }
@@ -357,10 +357,10 @@ bool CustomizeTarget_Pick(int controller) {
 	bool view = false;
 	if (p->alive) {
 		// CS2's own first person on them: our free cam off and in-eye (MovieMode), then the native
-		// spectate the player list uses (CameraTimelineHud runs it on its next frame).
+		// spectate the player list uses (Movie/NativeDemoBar runs it on its next frame).
 		g_poseFrames = 0;
 		MovieModeRef().SetMode(MovieMode::Mode::Default);
-		CameraTimeline_RequestNativeSpectate(controller);
+		NativeDemoBar_RequestSpectate(controller);
 		view = true;
 	} else if (p->pawn >= 0 && ReadEye(p->pawn, g_pose)) {
 		CameraBridge_SetFreeCamEnabled(true);
@@ -398,7 +398,7 @@ void CustomizeTarget_RunPickCommand(int argc, advancedfx::ICommandArgs* args, co
 void CustomizeTarget_PrintRoster(const char* cmd) {
 	advancedfx::Message("%s cosmetics roster: target=%d source=%s spectated=%d (native pawn %d, observer mode %d, free cam %s)\n",
 		cmd, g_target.controller, TM::SourceName(g_target.source), g_spectated,
-		CameraTimeline_NativeSpectatedPawn(), CameraTimeline_NativeObserverMode(),
+		NativeDemoBar_SpectatedPawn(), NativeDemoBar_ObserverMode(),
 		CameraBridge_GetFreeCamEnabled() ? "on" : "off");
 	for (const Player& p : g_players) {
 		advancedfx::Message("  controller %d  %s  %-5s  pawn %d  slot %d  %s%s  %s\n",

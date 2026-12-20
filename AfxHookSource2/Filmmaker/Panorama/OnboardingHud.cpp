@@ -5,13 +5,12 @@
 #include "PanoramaFindPanel.h"
 
 #include "../Onboarding/Onboarding.h"
-#include "../Movie/TimelineDock.h"
 #include "../Environment/EnvironmentScene.h" // RenderedCamera: projects the tutorial's world markers
-#include "../Filmmaker.h"                   // CameraEditor_Enabled, GraphEditorExperiment_Enabled
-#include "ConfigHud.h"
+#include "../Filmmaker.h"                   // CameraEditor_Enabled
+#include "../Ui/Host/NativeUiHost.h"        // NativeUi_ConfigUp: the Config workspace is up
 #include "../Movie/CameraPath.h"
 #include "../Movie/SceneKeys.h"
-#include "GraphEditorExperimentHud.h"
+#include "../Movie/GraphExpHost.h"
 #include "../Movie/WeaponRecoil.h"
 #include "../Movie/WeaponBob.h"
 #include "../Render/RenderCommand.h"
@@ -22,7 +21,7 @@
 #include "../Movie/DemoScrub.h"
 #include "../Movie/MovieMode.h"
 #include "../Movie/CameraBridge.h" // CameraBridge_GetFreeCamEnabled: our free cam over the view   // which demo camera is up (the camera step wants the free cam)
-#include "WorkspacePreview.h" // the editor's preview box, where the world is drawn
+#include "../Render/WorkspacePreview.h" // the editor's preview box, where the world is drawn
 #include "../Render/RenderSessionDriver.h"
 #include "../Platform/JsonBuilder.h"
 #include "../Debug/MvmDebugLog.h"
@@ -140,9 +139,9 @@ void OnboardingHud::RunFrame() {
 	// A render whose capture could include UI: nothing of ours may reach the take.
 	j.BoolField("hidden", RenderSessionDriver_WantsChromeHidden());
 	j.StringField("ctx", inHud ? "hud" : "menu");
-	// The bottom band he must sit above, in the dock's 1080-tall design units: CS2's demo bar or
-	// our camera / graph dock in game, nothing at the main menu.
-	j.IntField("dockH", inHud ? TimelineDock_Height() : 0);
+	// The bottom band he must sit above, in 1080-tall design units: CS2's demo bar in game (126),
+	// nothing at the main menu.
+	j.IntField("dockH", inHud ? 126 : 0);
 	j.DoubleField("cx", cx);
 	j.DoubleField("cy", cy);
 	j.BoolField("cvis", cvis);
@@ -154,7 +153,7 @@ void OnboardingHud::RunFrame() {
 	if (inHud) {
 		j.Key("app"); j.BeginObject();
 		j.BoolField("editor", CameraEditor_Enabled());
-		j.BoolField("config", ConfigHud_Enabled());
+		j.BoolField("config", NativeUi_ConfigUp());
 		j.BoolField("render", Render_IsModalOpen());
 		// The Render workspace, for the render lesson: tab (0/1 RANGE & CAMERA, 2 PASSES, 3 OUTPUT),
 		// camera source (4 = Camera Path), range mode (2 = Camera Path), whether a folder is
@@ -165,8 +164,6 @@ void OnboardingHud::RunFrame() {
 		j.BoolField("renderFolder", !RenderOutputSettingsRef().folder.empty());
 		j.BoolField("renderJob", Render_IsJobActive());
 		j.IntField("renderState", (int)Render_GetSessionState());
-		j.BoolField("graph", GraphEditorExperiment_Enabled());
-		j.StringField("dock", TimelineDock_TabName());
 		j.StringField("insp", FilmmakerSettings_UiString("editor.inspector", "path"));
 		j.IntField("keys", CameraPathRef().Count());
 		// The selected camera key and how the path is shaped (the camera-keys lesson).
@@ -186,7 +183,7 @@ void OnboardingHud::RunFrame() {
 		// The TIMELINE dock: KEYFRAMES or GRAPH, camera keys selected, anything edited, and how the
 		// camera keys meet their curves (an Easy Ease side, a Smooth side) for the ease lessons.
 		{
-			const auto& gm = GraphEditorExperimentHudRef().Model();
+			const auto& gm = GraphExpHostRef().Model();
 			j.StringField("tlView", FilmmakerSettings_UiString("editor.timeline.view", "keys") == "graph" ? "graph" : "keys");
 			j.IntField("graphSel", gm.SelectionCount());
 			j.BoolField("graphSolo", gm.AnySolo());

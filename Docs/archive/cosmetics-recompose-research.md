@@ -17,7 +17,7 @@ The code also exposes an experimental bridge, `mirv_filmmaker cosmetics paintkit
 `cl_paintkit_override` cvar and restores the previous value when disabled. It is global, not a per-player or
 per-entity skin hook. It affects only the next weapon deploy or create, because CS2 reads the cvar while building the
 composite material at that point. The live verifier is `Automation/verify/verify-cosmetics-paintkit-bridge.ps1`, with
-image-diff support in `Automation/tools/image_diff.py`.
+image-diff support in `Python/tools/image_diff.py`.
 
 ## Per-player demo skins render through the Andromeda direct composite call
 
@@ -338,7 +338,7 @@ different flag from `C_EconItemView::m_bInitialized` (the embedded item view, al
 The same current dump also shows `C_EconItemView::m_iItemID` (a single `uint64`), where this repo's
 `SchemaSystem.h:109-111` still resolves separate `m_iItemIDHigh`/`m_iItemIDLow` (`uint32` each). Both namings may
 coexist across builds and dump tools. A `uint64` field and a high/low pair can be the same bytes viewed two ways, or
-the schema may differ between builds. This is flagged as a discrepancy to re-check with `Misc/sigscan.py` or the schema dumper
+the schema may differ between builds. This is flagged as a discrepancy to re-check with `Python/research/sigscan.py` or the schema dumper
 against the actual running build. This research could not resolve it from dumps alone.
 
 ## Flag semantics (confirmed vs. hypothesis)
@@ -450,7 +450,7 @@ recompose problem specifically:
     `initCosmeticsOffsets`, `getOffsetsFromSchemaSystem`, the `getAddress`-based AOB scan used for
     the schema-system interface itself, the existing precedent for how a new sigscan would be
     wired in)
-  - `Misc/sigscan.py` (the repo's existing pattern-validation tool)
+  - `Python/research/sigscan.py` (the repo's existing pattern-validation tool)
   - `Docs/archive/cosmetics-model-override-research.md` (the separate model-swap
     problem; cross-referenced for the viewmodel/world-model entity split and the
     `C_EconEntity`/`C_EconItemView` field-name continuity argument)

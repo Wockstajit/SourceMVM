@@ -1,7 +1,8 @@
 # What stays out of git. Everything a collaborator needs to build and launch is tracked:
-# source, vendored dependencies (Deps/release, git submodules), the FX donor trees and their
-# compiled pack (FX/compiled, git LFS) and the ragdoll animation data (git LFS). See
-# Docs/setup/collaborator-setup.md. Generated output belongs under build/ or Automation/runs/.
+# source, vendored dependencies (Deps/release, git submodules), and our own media masters
+# (Assets/, git LFS). Third-party FX donor trees, the compiled FX pack (FX/compiled), and the
+# ragdoll animation data stay local and are ignored below. See Docs/setup/collaborator-setup.md.
+# Generated output belongs under build/ or Automation/runs/.
 
 # ---------------------------------------------------------------------------------------------
 # Build outputs
@@ -189,7 +190,7 @@ mvm_debug_*.log
 # The bug report webhook (Discord) stays out of the public repository: see
 # Docs/features/filmmaker_community.md.
 AfxHookSource2/Filmmaker/Community/BugReportWebhook.local.h
-# The read-only bot that fetches those reports back (Automation/tools/discord-reports.py).
+# The read-only bot that fetches those reports back (Python/tools/discord-reports.py).
 Automation/config/discord-reports.local.json
 
 # Local trailer production files and captured media.
@@ -245,7 +246,7 @@ Automation/config/discord-reports.local.json
 # sound is from CS2; the UwU egg's song is someone else's music. They stay on the developer's
 # machine and are still bundled into releases from there. The osu! SKIN (Assets/easter-eggs/osu-skin)
 # is a public skin and stays tracked, and so does our own generated warmup map
-# (Automation/tools/make-osu-warmup-map.py).
+# (Python/tools/make-osu-warmup-map.py).
 /Assets/easter-eggs/osu/*
 !/Assets/easter-eggs/osu/SOURCE MVM - Warmup/
 /Assets/easter-eggs/uwu/music.mp3

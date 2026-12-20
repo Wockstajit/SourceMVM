@@ -135,6 +135,9 @@ struct Frame {
     Matrix projection{};
     Matrix worldToClip{};
     bool hasWorldToClip = false;
+    bool hasFirstPersonHead = false;
+    Vec3 firstPersonHead{};
+    Vec3 firstPersonNeck{};
     double time = 0;
     bool active = false;
     bool hdr = false, exporting = false;

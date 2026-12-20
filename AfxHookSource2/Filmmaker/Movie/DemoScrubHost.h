@@ -26,6 +26,10 @@ bool ScrubHost_FastRestores();
 // CS:S's stop on the demo's next packet. Asked once a scrub.
 int ScrubHost_SeekLandsPast();
 
+// Ticks a released scrub restores short of its goal and then plays through (ScrubInput::releaseLeadTicks).
+// Asked once a scrub.
+int ScrubHost_ReleaseLeadTicks();
+
 // A render job owns the demo clock: scrubbing is ignored while one runs.
 bool ScrubHost_RenderActive();
 

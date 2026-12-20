@@ -1,5 +1,5 @@
 // Native map extractor (AfxHookSource2/Filmmaker/MapData) format and rule checks on synthetic
-// data. Whole-map parity against an earlier extraction is Automation/verify/compare-map-data.py.
+// data. Whole-map parity against an earlier extraction is Python/verify/compare-map-data.py.
 #include "../../AfxHookSource2/Filmmaker/MapData/MapCacheCodec.h"
 #include "../../AfxHookSource2/Filmmaker/MapData/MapDataIo.h"
 #include "../../AfxHookSource2/Filmmaker/MapData/MapEntities.h"

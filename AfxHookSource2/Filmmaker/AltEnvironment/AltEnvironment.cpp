@@ -5,7 +5,6 @@
 #include "AltEnvironmentSceneProbe.h"
 
 #include "../Filmmaker.h" // PlayingDemoPath, PlayResolvedDemo, SwitchPlayingCopy
-#include "../Config/FilmmakerSettingsStore.h" // FilmmakerSettings_UiString: CONFIG's open tab
 #include "../Cosmetics/CosmeticEntityAccess.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Demo/DemoHeaderReader.h"
@@ -17,7 +16,7 @@
 #include "../Environment/EnvironmentOcclusion.h"
 #include "../Heatmap/RoundHeatmapMath.h"
 #include "../MapData/MapExtract.h" // CacheCurrent: which maps' data is already on disk
-#include "../Panorama/ConfigHud.h" // ConfigHud_Enabled: the map view lives in CONFIG
+#include "../Ui/Host/NativeUiHost.h" // NativeUi_ConfigUp: the map view lives in Config; NativeUi_ShowsSection: its Look section reads ahead
 #include "../MapData/MapEntities.h"
 #include "../MapData/MapSources.h"
 #include "../Platform/JsonBuilder.h"
@@ -90,13 +89,6 @@ template <class T> bool Ready(const std::future<T>& f) {
 }
 
 // ---- the replacement map ------------------------------------------------------------------------
-
-// What the copy needs to know about a replacement map, read from its own package.
-struct MapInfo {
-	std::string map, title, addon, skybox;
-	bool workshop = false, tiny = false;
-	int64_t added = 0; // when its package was written (downloaded or installed), Unix seconds
-};
 
 // A file's last write time in Unix seconds, 0 when it cannot be read. MSVC's file clock counts
 // 100 ns steps from 1601.
@@ -267,15 +259,7 @@ bool ResolveMap(MapInfo& info, std::string& error) {
 		// Found as a bare package in csgo/maps: the Workshop item it came from carries its materials.
 		else info.addon = WorkshopItemFor(info.map);
 		info.workshop = !info.addon.empty();
-		info.skybox.clear();
-		for (const MapData::MapEntity& e : MapData::ReadMapEntities(*sources.package)) {
-			if (e.String("classname") != "skybox_reference") continue;
-			std::string target = e.String("targetmapname");
-			for (char& c : target) if (c == '\\') c = '/';
-			if (target.size() > 5 && target.compare(target.size() - 5, 5, ".vmap") == 0) target.resize(target.size() - 5);
-			if (target.rfind("maps/", 0) == 0) info.skybox = target;
-			break;
-		}
+		info.skybox = MapData::FindSkyboxWorld(MapData::ReadMapEntities(*sources.package));
 		return true;
 	} catch (const std::exception& e) {
 		error = e.what();
@@ -324,10 +308,15 @@ std::shared_ptr<Picture> BuildPicture(const std::string& map, const std::string&
 	return p;
 }
 
+// A picture as pixels (the native map view) and as PNG (LocalImageServer).
+struct Pixels {
+	int w = 0, h = 0;
+	std::vector<uint8_t> rgba;
+};
+
 // The replacement map as the backdrop: floors from dark (low) to light (high), white walls.
-std::string MapPng(const Picture& p) {
-	const auto px = ShadeFloor(p.view, { 44, 50, 58, 255 }, { 196, 203, 212, 255 }, { 238, 242, 246, 255 });
-	return EncodePngRgba(p.view.width, p.view.height, px.data());
+Pixels MapPixels(const Picture& p) {
+	return { p.view.width, p.view.height, ShadeFloor(p.view, { 44, 50, 58, 255 }, { 196, 203, 212, 255 }, { 238, 242, 246, 255 }) };
 }
 // The demo's own map as the layer that moves: only its walls (orange) and where the players walked
 // (translucent orange), so the replacement map shows through its floors.
@@ -335,7 +324,7 @@ std::string MapPng(const Picture& p) {
 // under the alignment being edited (LandingPicture: green on its floor, yellow floating over it,
 // purple under it, red outside it); without one, the demo map's walls and walked paths in orange.
 struct DemoLayer {
-	std::string png;
+	Pixels px;
 	bool landed = false; // coloured against a replacement map
 	Landings landings;   // the walked feet, by where they land
 	double ms = 0;
@@ -352,29 +341,35 @@ DemoLayer DemoPng(const Picture& p, const std::vector<Vec3>& feet, const std::sh
 		px = ShadeFloor(p.view, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 255, 152, 64, 255 });
 		StampPoints(px, p.view, feet, { 255, 152, 64, 110 }, 0, true);
 	}
-	layer.png = EncodePngRgba(p.view.width, p.view.height, px.data());
+	layer.px = { p.view.width, p.view.height, std::move(px) };
 	layer.ms = NowMs() - t0;
 	return layer;
 }
 
-// Served images, read by the server thread.
+// Served images, read by the server thread and the native UI.
+struct Served {
+	std::string png;
+	Pixels px;
+	unsigned version = 0;
+};
 std::mutex g_imageMx;
-std::map<std::string, std::string> g_images; // "demo.png" / "map.png" -> PNG bytes
+std::map<std::string, Served> g_images; // "demo.png" / "map.png"
 std::atomic<unsigned> g_imageVersion{ 0 };
 
-void PublishImage(const std::string& name, std::string png) {
+void PublishImage(const std::string& name, Pixels px) {
+	std::string png = EncodePngRgba(px.w, px.h, px.rgba.data());
+	const unsigned version = ++g_imageVersion;
 	{
 		std::lock_guard<std::mutex> lock(g_imageMx);
-		g_images[name] = std::move(png);
+		g_images[name] = { std::move(png), std::move(px), version };
 	}
-	++g_imageVersion;
 	static std::once_flag registered;
 	std::call_once(registered, [] {
 		LocalImageServer::Register("altenv", [](const std::string& name, std::string& body, std::string& type) {
 			std::lock_guard<std::mutex> lock(g_imageMx);
 			auto it = g_images.find(name);
 			if (it == g_images.end()) return false;
-			body = it->second;
+			body = it->second.png;
 			type = "image/png";
 			return true;
 		});
@@ -436,10 +431,10 @@ Settings LoadSettings(const std::wstring& original) {
 	return s;
 }
 
-void SaveSettings(const std::wstring& original, const Settings& s) {
-	if (original.empty()) return;
+bool SaveSettings(const std::wstring& original, const Settings& s) {
+	if (original.empty()) return false;
 	DemoProjectStore_EnsureProjectFile(ProjectGame::Cs2, original);
-	DemoProjectStore_WriteSection(ProjectGame::Cs2, original, ProjectSection::Environment, s.map.map.empty() ? std::string() : SettingsJson(s));
+	return DemoProjectStore_WriteSection(ProjectGame::Cs2, original, ProjectSection::Environment, s.map.map.empty() ? std::string() : SettingsJson(s));
 }
 
 // ---- the copy -----------------------------------------------------------------------------------
@@ -830,7 +825,7 @@ void StartLayouts() {
 		for (const auto& m : todo) {
 			if (raw->cancel) break;
 			--raw->left;
-			if (!MapData::CacheCurrent(folder / (m.first + ".json"), m.first, m.second)) continue;
+			if (!MapData::CacheCurrent(MapData::CacheManifestPath(folder, m.first, m.second), m.first, m.second)) continue;
 			Environment::OcclusionMesh mesh;
 			std::string error;
 			if (!Environment::ReadMapCollision(m.first, folder, mesh, error, &raw->cancel, {}, m.second)) continue;
@@ -1206,6 +1201,32 @@ void PictureJson(std::ostringstream& o, const char* key, const std::shared_ptr<c
 
 } // namespace
 
+std::vector<MapInfo> ScanInstalledMaps() {
+	return ScanMaps();
+}
+
+bool ResolveInstalledMap(MapInfo& info, std::string& error) {
+	return ResolveMap(info, error);
+}
+
+bool SavePlaybackMap(const std::wstring& original, const MapInfo& map, const Alignment& align) {
+	State& s = S();
+	const bool current = Copies::SameFile(original, s.original);
+	Settings next = current ? s.settings : LoadSettings(original);
+	next.enabled = !map.map.empty();
+	if (next.enabled) {
+		next.map = map;
+		next.align = align;
+	}
+	if (!SaveSettings(original, next)) return false;
+	if (current) {
+		s.settings = next;
+		s.pick = next.map;
+		s.draft = next.align;
+	}
+	return true;
+}
+
 // ---- public -------------------------------------------------------------------------------------
 
 void RunMainThreadFrame() {
@@ -1244,15 +1265,16 @@ void RunMainThreadFrame() {
 	}
 
 	// The map view is part of CONFIG: closing the panel closes it.
-	if (s.view && !ConfigHud_Enabled()) s.view = false;
+	if (s.view && !NativeUi_ConfigUp()) s.view = false;
 	if (Ready(s.mapsJob)) {
 		s.maps = s.mapsJob.get();
 		s.listKey.clear(); // a rescan can change titles, dates or maps without changing the count
 		MvmDebugLog_LinefAlways("altenv", "maps scanned count=%zu", s.maps.size());
 	}
-	// CONFIG open on the ENVIRONMENT tab reads both maps and the players' paths ahead (background
-	// priority), so the map view and AUTO ALIGN have them by the time the MAP card is opened.
-	const bool ahead = DemoOpen() && ConfigHud_Enabled() && FilmmakerSettings_UiString("config.tab", "") == "environment";
+	// Config open on its Look section (the native UI's home of the MAP card, which replaced the
+	// ENVIRONMENT tab) reads both maps and the players' paths ahead (background priority), so the map
+	// view and AUTO ALIGN have them by the time the MAP card is opened.
+	const bool ahead = DemoOpen() && NativeUi_ShowsSection("config.look");
 	if (s.view || s.autoPending || s.applyPending || ahead) {
 		if (s.maps.empty() && !s.mapsJob.valid()) s.mapsJob = std::async(std::launch::async, ScanMaps);
 		if (!s.demoMap.empty() && (!s.demoPic || s.demoPic->map != s.demoMap)) StartPicture(s.demoJob, s.demoMap, false);
@@ -1280,7 +1302,7 @@ void RunMainThreadFrame() {
 			s.pick.addon = p->info.addon;
 			s.pick.skybox = p->info.skybox;
 			s.pick.workshop = !p->info.addon.empty();
-			if (p->error.empty()) PublishImage("map.png", MapPng(*p));
+			if (p->error.empty()) PublishImage("map.png", MapPixels(*p));
 			s.pickImage = g_imageVersion.load();
 			// Its layout in its own coordinates, for the map list (a few ms, once per pick).
 			if (p->error.empty() && s.demoPic && s.demoPic->error.empty()) {
@@ -1329,7 +1351,7 @@ void RunMainThreadFrame() {
 	}
 	if (Ready(s.demoPngJob)) {
 		DemoLayer layer = s.demoPngJob.get();
-		PublishImage("demo.png", std::move(layer.png));
+		PublishImage("demo.png", std::move(layer.px));
 		s.demoImage = g_imageVersion.load();
 		s.haveLandings = layer.landed && !s.feet.empty();
 		s.landings = layer.landings;
@@ -1505,12 +1527,23 @@ bool WorldMoved() {
 	return s.copyPlaying && s.settings.enabled && !IsIdentity(s.settings.align);
 }
 
+bool PictureRgba(const std::string& name, std::vector<uint8_t>& rgba, int& width, int& height, unsigned& version) {
+	std::lock_guard<std::mutex> lock(g_imageMx);
+	const auto it = g_images.find(name);
+	if (it == g_images.end() || it->second.px.rgba.empty()) return false;
+	rgba = it->second.px.rgba;
+	width = it->second.px.w;
+	height = it->second.px.h;
+	version = it->second.version;
+	return true;
+}
+
 void KeepOnly(const std::wstring& original, const std::wstring& playingFile) {
 	State& s = S();
 	if (s.build && s.build->job.valid()) return; // a build may be writing a slot
 	// This demo keeps the copy for its current settings (and the one playing).
 	const Settings settings = Copies::SameFile(original, s.original) ? s.settings : LoadSettings(original);
-	const std::wstring base = Copies::BaseFor(original);
+	const std::wstring base = settings.enabled ? Copies::BaseFor(original) : std::wstring();
 	const int current = settings.enabled && !base.empty() ? Copies::CurrentSlot(original, base, SpecKey(settings)) : -1;
 	Copies::KeepOnly(original, playingFile, current);
 }

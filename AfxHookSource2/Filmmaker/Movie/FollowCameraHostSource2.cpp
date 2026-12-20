@@ -8,8 +8,8 @@
 #include "../Filmmaker.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Demo/DemoInfoHelper.h"
-#include "../Panorama/CameraTimelineHud.h"
-#include "../Panorama/GraphEditorExperimentHud.h"
+#include "GraphExpHost.h"
+#include "../MouseCapture.h"
 #include "../Platform/TextEncoding.h"
 #include "../../ClientEntitySystem.h"
 #include "../../MirvTime.h"
@@ -115,12 +115,12 @@ void FollowHost_SetEditorCursor(bool ui) { CameraEditor_SetCursorMode(ui); }
 void FollowHost_TakeViewFromOtherCameras() {
 	CameraPathRef().StopPreview();
 	CameraPathRef().StopScrub();
-	GraphEditorExperimentHudRef().SetDrive(false);
+	GraphExpHostRef().SetDrive(false);
 }
 
 void FollowHost_ReturnViewToTimeline() {
-	if (CameraEditor_Active() && CameraTimelineHudRef().Cursor())
-		GraphEditorExperimentHudRef().SetDrive(true);
+	if (CameraEditor_Active() && MouseCapture_IsFree())
+		GraphExpHostRef().SetDrive(true);
 }
 
 std::unique_ptr<IFollowTargetProvider> FollowHost_MakeProvider(const FollowCameraState& state, FollowPlayerPose* playerPose) {

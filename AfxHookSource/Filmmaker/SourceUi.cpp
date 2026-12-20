@@ -38,7 +38,7 @@
 #include <AfxHookSource2/Filmmaker/Movie/ScrubFrameCache.h>
 #include <AfxHookSource2/Filmmaker/Platform/JsonParser.h>
 #include <AfxHookSource2/Filmmaker/Render/RenderCommand.h>
-#include <AfxHookSource2/Filmmaker/Panorama/HudReadoutCadenceMath.h>
+#include "Ui/HudReadoutCadenceMath.h"
 #include <Shared/AfxConsole.h>
 #include <Shared/AfxDetours.h>
 

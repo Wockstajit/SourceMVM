@@ -57,4 +57,9 @@ void DrawAnimatedCoverageCasters(ID3D11DeviceContext*, const Matrix& worldToShad
 void PrepareAnimatedCasterCulling(ID3D11DeviceContext*,const Matrix*,unsigned count);
 // Caller supplies its depth shader/layout, transform, depth target and raster state.
 void DrawAnimatedCasters(ID3D11DeviceContext*, AnimatedCasterSubset subset = AnimatedCasterSubset::All, const Matrix* worldToShadow = nullptr);
+struct DynamicCasterStream {
+    ID3D11Buffer *buffer = nullptr;
+    UINT vertexCount = 0; // non-indexed world-space float3 triangles (stride 12 bytes)
+};
+std::vector<DynamicCasterStream> ActiveAnimatedCasterStreams();
 }

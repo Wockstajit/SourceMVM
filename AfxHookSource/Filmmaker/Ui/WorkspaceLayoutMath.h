@@ -4,15 +4,13 @@
 //
 // Everything is in CS2's stage units: the UI is designed on a 1080-tall stage and scaled to the
 // window by height, so the stage is as wide as the window's aspect makes it (1920 at 16:9). The
-// rules come from CameraEditorJs.h (inspector and preview) and TimelineDockRibbonJs.h
-// (mvmDockMeasure); the inspector width and dock heights are shared with CS2 through
-// InspectorWidthMath.h and TimelineDock.h.
+// rules are the ones CS2's Panorama editor had (mvmDockMeasure); the inspector width is shared
+// with CS2 through InspectorWidthMath.h.
 //
 // Engine-free; Automation/tests/source-workspace-layout-math-tests.cpp pins it.
 
 #include "UiTypes.h"
 
-#include "../../../AfxHookSource2/Filmmaker/Movie/TimelineDock.h"
 #include "../../../AfxHookSource2/Filmmaker/Panorama/InspectorWidthMath.h"
 
 #include <algorithm>
@@ -23,11 +21,10 @@ namespace Ui {
 
 constexpr float kStageHeight = 1080.0f;
 // The bottom editor's ribbon (REGULAR TIMELINE / TIMELINE tabs) and the gap above the editor.
-constexpr float kDockRibbon = (float)Filmmaker::kTimelineDockRibbonHeight;
+constexpr float kDockRibbon = 36.0f;
 constexpr float kDockGap = 4.0f;
 // The TIMELINE dock's own height under the ribbon.
-constexpr float kTimelineEditorHeight =
-	(float)(Filmmaker::kTimelineDockHeightTimeline - Filmmaker::kTimelineDockRibbonHeight);
+constexpr float kTimelineEditorHeight = 440.0f;
 // The demo bar's design height. CS2 measures its native bar and falls back to 96; CS:S has no native
 // bar, so its own bar is drawn at that height.
 constexpr float kDemoBarHeight = 96.0f;

@@ -5,6 +5,7 @@
 #include "LensFxConstants.h"
 #include "LensSunLocator.h"
 #include "LensRain.h"
+#include "../Render/WorldDepthExtentMath.h"
 
 #include "../Environment/EnvironmentShaderCompiler.h"
 #include "../Environment/EnvironmentMath.h"
@@ -534,7 +535,16 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 	const float hFov = HorizontalFovDegrees(worldToClip);
 	const float focalMm = LensFocalLength(L, hFov);
 	LensFx_NoteLiveLens(hFov, focalMm);
-    Constants k=MakeGpuConstants(L,td.Width,td.Height,dd.Width,dd.Height,inv.data(),dt,g.focusValid,
+	// The world is drawn into part of the depth texture when the render scale is under 100%.
+	const DepthExtent used = UsedDepthExtent(dd.Width, dd.Height, g_worldViewport);
+	if (MvmDebugLog_Active()) {
+		static unsigned s_extentLog = 0;
+		if ((s_extentLog++ % 120) == 0)
+			MvmDebugLog_Linef("lens.depth", "color=%ux%u depth=%ux%u fmt=%d samples=%u viewport=%.0fx%.0f used=%.0fx%.0f range=%.3f..%.3f",
+				td.Width, td.Height, dd.Width, dd.Height, (int)dd.Format, dd.SampleDesc.Count,
+				g_worldViewport.width, g_worldViewport.height, used.width, used.height, depthMin, depthMax);
+	}
+    Constants k=MakeGpuConstants(L,td.Width,td.Height,(unsigned)used.width,(unsigned)used.height,inv.data(),dt,g.focusValid,
         g.irisLoaded,g.dirtLoaded,dofOn,flareOn,autoFocus,hFov);
     k.depthInfo = { depthMin, depthMax, 0, 0 };
     const UINT gw=g.tile[0].w,gh=g.tile[0].h;

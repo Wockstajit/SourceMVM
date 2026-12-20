@@ -17,7 +17,7 @@ reapply and fade behavior. Relighting does not fix those tint limitations.
 Recolours CS2's volumetric smoke grenades by throwing team.
 
 - Backend: `AfxHookSource2/MirvColors.cpp`, `mirv_colors smokes t|ct`
-- UI: CONFIG → EFFECTS → Atmosphere (`Panorama/ConfigHudAtmosphereTabJs.h`)
+- UI: CONFIG → EFFECTS → Atmosphere (native UI, `Ui/Sections/`)
 - State mirror: `MirvColors_GetSmokeColorName()`
 - Status: SHIPPED
 

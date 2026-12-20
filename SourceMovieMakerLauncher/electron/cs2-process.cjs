@@ -2,7 +2,17 @@
 // runtime while cs2.exe has them loaded, and a refusal has to say why: users saw only
 // "CLOSE CS2 BEFORE CHECKING OR INSTALLING THE RUNTI..." with no CS2 open, because a failed
 // or slow process listing was reported as "CS2 is running" (2026-10-13).
-// `exec(file, args, options)` is execFileSync, injected so tests run without real processes.
+// `exec(file, args, options)` defaults to async execFile, injected so tests run without real processes.
+
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+
+const execFileAsync = promisify(execFile);
+
+async function defaultExec(file, args, options) {
+  const { stdout } = await execFileAsync(file, args, options);
+  return stdout;
+}
 
 // `tasklist /FO CSV /NH` rows: "cs2.exe","1234","Console","1","1,234,567 K". A filter with no match
 // prints a localized INFO line instead, which matches nothing here.
@@ -17,17 +27,17 @@ function parseTasklistCsv(text) {
 
 // { ids } with every cs2.exe process id (possibly empty), or { error } when neither method could
 // list processes. tasklist first; PowerShell when tasklist is missing, blocked or too slow.
-function findCs2Processes(exec) {
+async function findCs2Processes(exec = defaultExec) {
   const failures = [];
   try {
-    const out = exec('tasklist.exe', ['/FI', 'IMAGENAME eq cs2.exe', '/FO', 'CSV', '/NH'],
+    const out = await exec('tasklist.exe', ['/FI', 'IMAGENAME eq cs2.exe', '/FO', 'CSV', '/NH'],
       { encoding: 'utf8', windowsHide: true, timeout: 8000 });
     return { ids: parseTasklistCsv(out) };
   } catch (error) {
     failures.push(`tasklist: ${error?.message || error}`);
   }
   try {
-    const out = exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    const out = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
       '(Get-Process -Name cs2 -ErrorAction SilentlyContinue).Id'],
       { encoding: 'utf8', windowsHide: true, timeout: 15000 });
     return { ids: String(out).split(/\s+/).filter(Boolean).map(Number).filter(Number.isInteger) };

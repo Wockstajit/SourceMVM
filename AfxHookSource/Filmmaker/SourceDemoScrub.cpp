@@ -18,6 +18,7 @@
 #include "WrpVEngineClient.h"
 
 #include <AfxHookSource2/Filmmaker/Movie/DemoScrubHost.h>
+#include <AfxHookSource2/Filmmaker/Movie/DemoScrubMath.h> // kScrubSettleLeadTicks
 #include <AfxHookSource2/Filmmaker/Render/RenderSessionDriver.h>
 
 #include <cmath>
@@ -72,6 +73,8 @@ void ScrubHost_BeginScrub() {
 bool ScrubHost_FastRestores() { return SourceFilmmaker::DemoRewind_Installed(); }
 
 int ScrubHost_SeekLandsPast() { return SourceFilmmaker::DemoRewind_SeekLandsPast(); }
+
+int ScrubHost_ReleaseLeadTicks() { return kScrubSettleLeadTicks; }
 
 bool ScrubHost_RenderActive() { return RenderSessionDriver_IsActive(); }
 

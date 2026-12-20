@@ -7,7 +7,7 @@ Files the hook ships beside itself in `bin/resources/environment/` (install rule
 
 The sand ground coating's textures, read by `EnvironmentGameTextures.cpp`. Each style is three maps
 packed the way CS2's own snow material is (colour with cavities in alpha, a hemi-octahedral normal with
-roughness in blue, and a height map). `FX/tools/build-sand-texture.py` builds them.
+roughness in blue, and a height map). `Python/fx/build-sand-texture.py` builds them.
 
 | Style | Files | Source |
 | --- | --- | --- |
@@ -18,6 +18,6 @@ roughness in blue, and a height map). `FX/tools/build-sand-texture.py` builds th
 
 ## `tumbleweed/`
 
-`tumbleweed.glb` is a Russian thistle generated from scratch by `FX/tools/build-tumbleweed.py` (no
+`tumbleweed.glb` is a Russian thistle generated from scratch by `Python/fx/build-tumbleweed.py` (no
 third-party mesh or texture). Run the script again to rebuild it; `--preview <png>` writes a quick
 shaded sheet.

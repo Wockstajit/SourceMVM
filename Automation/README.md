@@ -11,7 +11,7 @@ This folder contains the supported launch, control, capture, and verification to
 The scripts here find Counter-Strike 2 themselves, through Steam's registered install path and
 `steamapps\libraryfolders.vdf`, so none of them needs `-Cs2Dir`. Pass `-Cs2Dir` (or set
 `SOURCEMVM_CS2_DIR`) only to override that. New scripts should call the shared resolver,
-`lib\Resolve-Cs2Dir.ps1` or `lib\steam_paths.py`, instead of adding another hardcoded path.
+`lib\Resolve-Cs2Dir.ps1` or `..\Python\lib\steam_paths.py`, instead of adding another hardcoded path.
 See [Machine paths](../BUILDING.md#machine-paths).
 
 Game launchers must run as the same Windows user as Steam. In Codex, launch CS2 with an approved execution outside the sandbox, because the sandbox account cannot use your Steam SDK session. The netcon launcher rejects that account before it creates a game process. It closes an existing game with console `quit` and stops if startup exits early.
@@ -23,7 +23,7 @@ demo-opening step until the game exits. After changing the host's process setup,
 
 The netcon launcher writes `readiness.json` to its run folder. It records elapsed readiness time,
 process responsiveness, window handles, and the staged hook path. Timeout errors link to that file.
-The default readiness deadline is still 75 seconds.
+The default readiness deadline is 75 seconds.
 
 While it waits for the window and hook, [Cs2StartupStatus.ps1](lib/Cs2StartupStatus.ps1) reads
 visible CS2-owned standard error dialogs. If one shows an explicit fatal error, the launcher reports
@@ -107,6 +107,56 @@ calls can still pass a real array: `& Automation\netcon\cs2-netcon.ps1 -Commands
 
 Per-frame runtime diagnosis still belongs in `mvm_debug`. Netcon is the command channel and does not keep a runtime log.
 
+### Connect an agent over MCP
+
+Build and stage the CS2 hook, then use GO in the launcher or `launch/launch-demo.ps1` to open an
+offline replay. The MCP client starts the bridge as a local subprocess. The bridge connects to the
+game's existing netcon endpoint at `127.0.0.1:29010`. Use `--port` when the game was launched with
+a custom netcon port.
+
+Install the bridge dependencies into the Python 3.10+ interpreter that the MCP client will use.
+
+```powershell
+python -m pip install -r Python/netcon/requirements-mcp.txt
+```
+
+Add a stdio server named `source-mvm` in the MCP client's configuration. This example uses the
+checkout. Point an installed client at the same script under the runtime's
+`x64/agent/netcon/` folder and install the requirements from there.
+
+```json
+{
+  "mcpServers": {
+    "source-mvm": {
+      "command": "C:/path/to/python.exe",
+      "args": ["C:/path/to/SourceMVM/Python/netcon/source-mvm-mcp.py"]
+    }
+  }
+}
+```
+
+| Tool | Use |
+| --- | --- |
+| `scene_state`, `scene_players`, `scene_objects` | Read the map, tick, current camera, living replay subjects, and placed objects. Positions are Source units with Z up. Camera positions are at the eye and rotations are pitch, yaw, roll in degrees. |
+| `world_info`, `world_check`, `world_trace` | Read map bounds, check clearance, sightlines, and optional dynamic overlaps (`check_dynamic`), find a nearby clear point, or trace a segment down to the floor. |
+| `camera_place`, `camera_release` | Set the free-camera pose, aim at a visible point, or give the replay camera control. Stop any active camera path, follow camera, or camera look-through before taking the free camera. |
+| `models_search`, `prop_place`, `prop_remove` | Find a real CS2 model and create, move, or remove it at a checked world pose. Supply a clearance radius around the model origin that includes its full scaled bounds, or set `ground_snap=True` to rest its bottom on the floor with clearance checked above the floor. Set `avoid_dynamic=True` to reject overlaps with living players or other placed scene objects. |
+| `scene_add_object`, `scene_move_object`, `scene_remove_object`, `scene_undo` | Create, move, or remove a saved camera or point, spot, or area light with a clear anchor, or undo the most recent prop or Environment scene edit. |
+| `replay_control` | Pause, resume, or seek to a tick while paused. Read `scene_state` after a queued camera move or seek. |
+
+Geometry queries and placements use the same cached collision and render triangles as
+[camera-clear.py](../Python/verify/camera-clear.py). Wait for the map cache to finish extracting in game.
+The first clearance check may take a while to build its grid. The checkout stores grids in
+`Automation/runs/camera-clear/`. An installed bridge writes to the Environment cache folder under
+`agent-clearance/`. Use `--map-cache` or `--grid-cache` to choose another location.
+
+Clearance covers static map surfaces. Account for moving doors, players and other placed props
+when composing a shot. Prop checks use a sphere around the origin, so a clear placement can be
+conservative near floors. Geometry-dependent operations reject incomplete caches, moved
+alternative environments, and active World Warp effects. Placements use the ordinary scene undo
+and persistence paths. Use a disposable Windows profile or map scene for automation that creates
+or moves saved objects.
+
 ## Other launchers
 
 - `launch/launch-cs2-netcon.ps1`: launch CS2 + hook + netcon, without loading a demo.
@@ -125,7 +175,7 @@ Per-frame runtime diagnosis still belongs in `mvm_debug`. Netcon is the command 
   eight ticks. It picks full, quarter or crawl speed from the initial distance, then slows further
   as it approaches. A nearby target starts crawling before the first resume. Playback speed returns
   to 1 on completion or timeout.
-  The script reads every step back from the game (`mirv_filmmaker demoprobe` now reports `tick=` and
+  The script reads every step back from the game (`mirv_filmmaker demoprobe` reports `tick=` and
   `paused=`) and exits non-zero on the first unconfirmed step. Prefer it over hand-rolled health loops.
 - `launch/live.bat`: interactive human launcher. When given a demo path, it loads the demo whether or not the optional dashboard is selected. It launches the newest hook build of any checkout ([The newest hook wins in live.bat](#the-newest-hook-wins-in-livebat)).
 
@@ -147,14 +197,16 @@ Agents do not need the dashboard. It holds a long-lived netcon connection, so ke
 - `launch/`: supported CS2, Deadlock (`launch-deadlock.ps1`, `deadlock.bat`), CS:S
   (`launch-css.ps1`), demo, test, tools, RenderDoc, and dashboard entry points.
 - `lib/`: shared helpers. `AutomationCommon.ps1` (run folders + metadata),
-  `Resolve-Cs2Dir.ps1` / `Resolve-DeadlockDir.ps1` for PowerShell, `steam_paths.py` for Python.
+  `Resolve-Cs2Dir.ps1` / `Resolve-DeadlockDir.ps1` for PowerShell. The Python equivalents are in
+  `../Python/lib/`.
 - `livejs/`: live Panorama JS extraction and reload helpers.
 - `netcon/`: low-level command helpers (`cs2-netcon.ps1`, `deadlock-netcon.ps1`, `css-netcon.ps1`,
   `hook-netcon.ps1`, `fm-eval.ps1`, `deadlock-fm-eval.ps1`).
 - `renderdoc/`: RenderDoc capture bridge and helpers ([renderdoc/README.md](renderdoc/README.md)).
 - `setup/`: portable runtime bootstrap scripts ([setup/README.md](setup/README.md)).
 - `symbols/`: PDB/symbol extraction helpers.
-- `tests/`: C++ automation tests, JS static/UI regression checks, and Python FX/Blender tests.
+- `tests/`: C++ automation tests and JS static/UI regression checks. Python tests live in
+  `../Python/tests/`.
 - `tools/`: reusable generators and maintenance scripts. Run
   [sync-merged-branches.ps1](tools/sync-merged-branches.ps1) after every PR merge. It retires the
   merged local branches and worktrees and fast-forwards local `main`.
@@ -173,13 +225,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File Automation\verify\verify
 ## Check a camera position before moving there
 
 With `noclip` on, nothing stops the camera entering a wall, and a camera inside a wall still draws a
-frame, because back faces are culled. Run [camera-clear.py](verify/camera-clear.py) on the eye
+frame, because back faces are culled. Run [camera-clear.py](../Python/verify/camera-clear.py) on the eye
 position, where the camera will be, before every move. `setpos` places the player's feet, 64 units
 under the eye (`getpos` reports the eye), so send the `setpos` line the check prints, not the eye
 coordinates:
 
 ```powershell
-python Automation/verify/camera-clear.py de_mirage -1969 -443 -104 --sees -2216 28 -9 --nearest
+python Python/verify/camera-clear.py de_mirage -1969 -443 -104 --sees -2216 28 -9 --nearest
 ```
 
 It fills the map's open space from the open sky, through doorways, and never through a surface. A
@@ -209,14 +261,14 @@ Settled endpoint images are not enough. The script restores the finish pose and 
 
 ## Archive completed audit log copies
 
-[archive-mvm-debug-log.py](tools/archive-mvm-debug-log.py) losslessly compresses one explicit
+[archive-mvm-debug-log.py](../Python/tools/archive-mvm-debug-log.py) losslessly compresses one explicit
 `mvm_debug_YYYYMMDD_HHMMSS.log` copy under this repository's `Automation/runs`. It requires a
 matching native start header and a terminal stopped footer with consistent event counters.
 Active or incomplete logs, paths outside that root, reparse paths and existing archives are rejected.
 The production AppData logger and its retention policy are unaffected.
 
 ```powershell
-py -3 Automation/tools/archive-mvm-debug-log.py "<completed-log-path>" --remove-original
+py -3 Python/tools/archive-mvm-debug-log.py "<completed-log-path>" --remove-original
 ```
 
 Omit `--remove-original` to retain the raw copy. Before optional removal, the helper verifies the
@@ -269,7 +321,7 @@ node --test Automation/tests/documentation-integrity-tests.mjs
 
 The `[InputSystem] Processing SDL events took Xms` message comes from CS2 itself, not from the hook. `-console` only makes it visible. If it correlates with stutter, lower the mouse polling rate, avoid free-cam cursor warping while testing, and use the Release staged hook.
 
-For live Panorama iteration without restarting CS2, `tools/extract_panorama_raw_js.py` expands the
+For live Panorama iteration without restarting CS2, `Python/tools/extract_panorama_raw_js.py` expands the
 adjacent C++ raw-string fragments (including their local `#include`s) into one `.js` file. Put the
 generated file under `Automation/output/`, then run
 `mirv_filmmaker livejs load <absolute-path>` over NetCon. This is development-only; committed UI

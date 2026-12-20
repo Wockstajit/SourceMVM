@@ -21,12 +21,25 @@
 
 #include "AltEnvironmentMath.h"
 
+#include <cstdint>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace advancedfx { class ICommandArgs; }
 
 namespace Filmmaker::AltEnvironment {
+
+struct MapInfo {
+	std::string map, title, addon, skybox;
+	bool workshop = false, tiny = false;
+	int64_t added = 0;
+};
+
+// Shared by the map view and the demo library before playback.
+std::vector<MapInfo> ScanInstalledMaps();
+bool ResolveInstalledMap(MapInfo& info, std::string& error);
+bool SavePlaybackMap(const std::wstring& original, const MapInfo& map, const Alignment& align);
 
 // Main thread, once a frame.
 void RunMainThreadFrame();
@@ -51,6 +64,10 @@ bool IsKeyframedCopy(const std::wstring& file);
 bool WorldMoved();
 // Keeps only `original`'s environment copies (the playing one and its newest) on disk.
 void KeepOnly(const std::wstring& original, const std::wstring& playingFile);
+
+// The alignment view's pictures as pixels, for the native UI: "demo.png" or "map.png", RGBA8 rows top
+// first, with the version AppendStateJson's url carries (?v=). False while there is none. Any thread.
+bool PictureRgba(const std::string& name, std::vector<uint8_t>& rgba, int& width, int& height, unsigned& version);
 
 void Shutdown();
 

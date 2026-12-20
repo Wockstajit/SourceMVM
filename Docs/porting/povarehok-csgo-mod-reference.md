@@ -6,7 +6,7 @@
 > [`Docs/features/filmmaker_effects_modifiers.md`](../features/filmmaker_effects_modifiers.md) for
 > how it is wired in. Two parts apply to the current build:
 > - **The seven failure patterns in section 10** describe generic Source 1 to CS2 particle
->   conversion bugs. They are implemented in `FX/tools/postprocess_common.py`, which the packs share.
+>   conversion bugs. They are implemented in `Python/fx/postprocess_common.py`, which the packs share.
 > - **Money-on-headshot** (sections 2 and 5) comes from this mod. It is the one effect with no
 >   Insurgency equivalent, and it is extracted on its own into the local `FX/sources/povarehok-money/`.
 
@@ -252,7 +252,7 @@ goes dark and boxy in shade" reports.
 
 ## 10. Known texture failure patterns (check these first)
 
-`FX/tools/postprocess_common.py` (shared by both packs)
+`Python/fx/postprocess_common.py` (shared by both packs)
 patches every one. If a specific texture still looks wrong, check whether it matches one of these
 patterns. Then check whether the fix's detection heuristic misses it. Do not assume a new bug class
 first.
@@ -282,6 +282,6 @@ first.
    `m_nOutputBlendMode` were applied, and whether it matches one of the seven patterns in section 10.
 5. If it matches a known pattern but still renders wrong, the postprocess pass's **detection heuristic**
    (a regex or name-hint list, not a general rule) probably misses this file. Extend the relevant
-   function in `FX/tools/postprocess_common.py` instead of hand-patching the one `.vpcf`.
+   function in `Python/fx/postprocess_common.py` instead of hand-patching the one `.vpcf`.
 6. If it matches **none** of the seven patterns, it is a new failure mode. Capture a screenshot and the
    exact system name with `mirv_filmmaker fx log on` and `fx names` before you guess at a fix.

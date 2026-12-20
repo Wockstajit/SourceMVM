@@ -93,7 +93,7 @@ The binary payloads (`.mvmocclusion`, `.mvmcasters`) are stored losslessly compr
 They use 4 MB blocks of Windows XPRESS-Huffman, decoded block by block while loading. A payload's
 digest is the SHA-256 of the file as stored. Inferno's stored payloads total 140 MB, and
 decoding them adds about 0.9 s to a map load. Python tools read them through
-[`Automation/lib/mvm_cache.py`](../../Automation/lib/mvm_cache.py). `.lights.json` stays plain text.
+[`Python/lib/mvm_cache.py`](../../Python/lib/mvm_cache.py). `.lights.json` stays plain text.
 
 Extraction runs on a below-normal-priority worker and is cancelled when the map changes. The
 Environment panel shows `Preparing map data: ...` progress. Measured times (Release, NVMe):
@@ -108,10 +108,16 @@ the game:
 MapDataTool extract de_inferno
 MapDataTool extract de_dogtown --out Automation\runs\map-data
 MapDataTool entities de_inferno > lights.json
+MapDataTool scene-entities de_train > scene.json
 MapDataTool lightmap de_inferno --out de_inferno.mvmlightmap
 ```
 
-`extract` writes to the AppData cache unless `--out` is given. `lightmap` writes the
+`extract` writes to the AppData cache unless `--out` is given. `scene-entities` lists the map's
+cables (`path_particle_rope*`) and sound entities (`ambient_generic`, `snd_event_*`,
+`env_soundscape*`) for the [Blender take importer](../features/blender-take.md). Each entry also
+carries the cable particle effects, the sound events those entities start (following child
+events) and the facts of each sound file: rate, channels, loop points and duration. It does not
+touch the lighting cache. `lightmap` writes the
 `MVMLMAP2` atlas layout for `mirv_relight lightmap <file>`. `--cs2 <root>` overrides the Steam
 install lookup.
 
@@ -123,7 +129,7 @@ install lookup.
   stained glass, every light and environment property):
 
   ```batch
-  py -3 Automation/verify/compare-map-data.py <reference-dir> <candidate-dir> de_inferno de_dust2
+  py -3 Python/verify/compare-map-data.py <reference-dir> <candidate-dir> de_inferno de_dust2
   ```
 
   Against a VRF-pipeline reference extraction, Inferno, Dust II, Ancient and Nuke pass all 170
@@ -136,7 +142,7 @@ live lighting captures. Collision bounds alone do not establish that a camera is
 
 ### Inspecting authored fill lights
 
-Run [inventory-fill-lights.py](../../Automation/verify/inventory-fill-lights.py) against a
+Run [inventory-fill-lights.py](../../Python/verify/inventory-fill-lights.py) against a
 directory of MapDataTool extractions. The inventory lists local lights, authored direct
 and bounce modes, world coordinates and surface distances. Pass `--nav` a directory
 of navigation GLBs exported by Source2Viewer-CLI with `-e nav -d` to add numbered
@@ -147,5 +153,5 @@ bounce-only fill. A floating origin is a review flag. A visible fixture can be m
 from the caster mesh, and an intentional direct emitter can be offset from the object
 it illuminates. The inventory gives each candidate's full identity for a reversible
 in-game `mirv_relight light "<identity>" off` comparison. Light coordinates are origins.
-Check a separate camera position with [camera-clear.py](../../Automation/verify/camera-clear.py)
+Check a separate camera position with [camera-clear.py](../../Python/verify/camera-clear.py)
 before moving there.

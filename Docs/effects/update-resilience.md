@@ -98,7 +98,7 @@ Avoid byte patterns when a schema field or convar exists. Where a pattern is req
 `LightFx`, `SmokeFx`, `SunFx`, and `ShadowStageProbe`), every pattern must:
 
 - be anchored to a convar or string xref, with the anchor recorded in the feature's doc,
-- be registered in `Automation/verify/verify-cs2-signatures.py`,
+- be registered in `Python/verify/verify-cs2-signatures.py`,
 - document its module, anchor and failure behavior in the maintained feature contract,
 - fail closed with a named reason.
 

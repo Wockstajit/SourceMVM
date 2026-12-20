@@ -304,7 +304,7 @@ function Find-GunHoldersAtTick([int]$tick, [object[]]$targets) {
 
 $planFile = Join-Path $outAbs 'plan.json'
 if (-not $SkipOfflinePlan) {
-    & python (Join-Path $automationRoot 'tools\scan_demo_weapon_moments.py') $demoPath --out $planFile --max-probe-ticks $MaxProbeTicks
+    & python (Join-Path $automationRoot '..\Python\cosmetics\scan_demo_weapon_moments.py') $demoPath --out $planFile --max-probe-ticks $MaxProbeTicks
     if ($LASTEXITCODE -ne 0) { throw 'offline plan failed' }
 }
 $plan = Get-Content -LiteralPath $planFile -Raw | ConvertFrom-Json
@@ -406,11 +406,11 @@ try {
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($scanRawFile, ($scanRaw | ConvertTo-Json -Depth 6), $utf8NoBom)
 
-    & python (Join-Path $automationRoot 'tools\enrich_scan_moments.py') $scanRawFile
+    & python (Join-Path $automationRoot '..\Python\cosmetics\enrich_scan_moments.py') $scanRawFile
     $buildArgs = @($scanRawFile, '--out-dir', $outAbs)
     if ($Thorough) { $buildArgs += @('--max-total', '48') }
     else { $buildArgs += @('--max-total', '24') }
-    & python (Join-Path $automationRoot 'tools\build_weapon_moment_run.py') @buildArgs
+    & python (Join-Path $automationRoot '..\Python\cosmetics\build_weapon_moment_run.py') @buildArgs
 
     $mj = Get-Content (Join-Path $outAbs 'moments.json') -Raw | ConvertFrom-Json
     Write-Host "`nDone: $($mj.selectedMomentCount) moments -> verify step" -ForegroundColor Green

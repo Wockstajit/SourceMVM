@@ -148,4 +148,4 @@ before the queue comes back when the queue ends.
 
 ## Verification
 
-[`verify-render-multipass.ps1`](../../Automation/verify/verify-render-multipass.ps1) renders a short range with the chosen passes and checks the folders, frame counts and manifest. Then [`render_pass_sync.py`](../../Automation/verify/render_pass_sync.py) scores every pass against Beauty at frame offsets −1, 0 and +1. Offset 0 must win on every moving frame.
+[`verify-render-multipass.ps1`](../../Automation/verify/verify-render-multipass.ps1) renders a short range with the chosen passes and checks the folders, frame counts and manifest. Then [`render_pass_sync.py`](../../Python/verify/render_pass_sync.py) scores every pass against Beauty at frame offsets −1, 0 and +1. Offset 0 must win on every moving frame.

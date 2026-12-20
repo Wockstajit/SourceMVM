@@ -3,13 +3,14 @@
 #include <windows.h>
 #include "RenderPlayerMatte.h"
 
-#include "../Filmmaker.h"
 #include "../Movie/CameraBridge.h"
+#include "../Movie/NativeDemoBar.h" // the roster and the spectated player, from CS2's own demo bar
 #include "../Movie/ModelPoseAccess.h"
 #include "../Movie/RagdollBodies.h"
 #include "../Cosmetics/CustomizeTargetMath.h"
 #include "../Platform/JsonBuilder.h"
 #include "../WorldDecals/WorldDecals.h"
+#include "../EffectNodes/EffectNodes.h" // a Player Matte node keeps its mask to the players' bodies
 #include "../Debug/MvmDebugLog.h"
 #include "../../ClientEntitySystem.h"
 #include "../../SchemaSystem.h"
@@ -166,7 +167,7 @@ void RefreshRoster() {
 	g_roster.clear();
 	g_spectatedController = -1;
 	namespace TM = CustomizeTargetMath;
-	const std::vector<TM::DemoPlayer> rows = TM::ParseDemoPlayers(CameraTimeline_NativeDemoPlayers());
+	const std::vector<TM::DemoPlayer> rows = TM::ParseDemoPlayers(NativeDemoBar_Players());
 	if (!rows.empty()) {
 		for (const TM::DemoPlayer& row : rows) {
 			CEntityInstance* ctrl = SafeEnt(row.controller);
@@ -181,7 +182,7 @@ void RefreshRoster() {
 			p.name = (nm && *nm) ? nm : ("Player " + std::to_string(p.controller));
 			g_roster.push_back(p);
 		}
-		const int specPawn = CameraTimeline_NativeSpectatedPawn();
+		const int specPawn = NativeDemoBar_SpectatedPawn();
 		if (specPawn >= 0) {
 			for (const RosterPlayer& p : g_roster) {
 				if (p.alive && p.pawn == specPawn) { g_spectatedController = p.controller; break; }
@@ -237,7 +238,10 @@ void RenderPlayerMatte_RunMainThreadFrame() {
 			RefreshRoster();
 		}
 	}
-	const bool needCapsules = g_selectedController >= 0 || g_highlight.enabled || WorldDecals::AnyEnabled();
+	// Effect Nodes too: a Player Matte keeps only what stands near a player's body, so a plant that
+	// swayed between the scene and the world reference does not light up.
+	const bool nodes = EffectNodes::Active();
+	const bool needCapsules = g_selectedController >= 0 || g_highlight.enabled || WorldDecals::AnyEnabled() || nodes;
 	if (!needCapsules)
 		return;
 
@@ -265,7 +269,7 @@ void RenderPlayerMatte_RunMainThreadFrame() {
 		}
 	}
 
-	if (next.hasTarget || WorldDecals::AnyEnabled()) {
+	if (next.hasTarget || WorldDecals::AnyEnabled() || nodes) {
 		for (const RosterPlayer& other : g_roster) {
 			if ((next.hasTarget && other.controller == next.controller) || other.pawn < 0) continue;
 			if (next.otherCount >= PlayerMatte::kMaxOtherPlayers) break;

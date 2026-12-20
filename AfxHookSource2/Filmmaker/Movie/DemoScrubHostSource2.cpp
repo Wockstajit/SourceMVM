@@ -7,6 +7,7 @@
 #include "DemoScrubMath.h"  // kScrubTickRate
 #include "DemoTimescale.h"
 #include "TimelinePlayhead.h" // ScrubHost_EndPlayheadScrub
+#include "../Demo/DemoHeaderReader.h"
 #include "../Demo/PlayingDemoPath.h"
 #include "../Demo/DemoProjectStoreMath.h" // IsKeyframedCopyFileName: either slot of a keyframed copy
 #include "../AltEnvironment/AltEnvironment.h" // IsKeyframedCopy
@@ -28,6 +29,9 @@ namespace Filmmaker {
 
 namespace {
 
+// A CS:GO-port demo plays in this far ahead of a released scrub, so its entities settle.
+constexpr int kCsgoPortPlayInTicks = 64;
+
 void Cmd(const char* c) {
 	if (g_pEngineToClient) g_pEngineToClient->ExecuteClientCmd(0, c, true);
 }
@@ -44,7 +48,14 @@ bool ScrubHost_DemoState(int& tick, double& now, bool& paused) {
 	if (!demo || !(demo->IsPlayingDemo() || demo->IsDemoPaused())) return false;
 	paused = demo->IsDemoPaused();
 	if (!g_MirvTime.GetCurrentDemoTick(tick)) return false;
-	return g_MirvTime.GetFractionalDemoTick(now);
+	if (!g_MirvTime.GetFractionalDemoTick(now)) return false;
+	// Right after a seek the client clock can still read where the world was before it: the log of
+	// 2026-12-07 shows tick 99078 with the clock at 99089.344 for 2.5 minutes. Judged by the clock,
+	// every landing looked past the goal (99086) and the scrub sought back to 99078 again, thousands
+	// of times: playback kept jumping back to the clicked tick. A clock more than two ticks off the
+	// tick is stale; the tick is the truth then.
+	if (std::fabs(now - (double)tick) > 2.0) now = (double)tick;
+	return true;
 }
 
 // The shared fractional clock keeps its own offset, so CS2 has nothing to reset per scrub.
@@ -58,6 +69,11 @@ bool ScrubHost_FastRestores() {
 }
 
 int ScrubHost_SeekLandsPast() { return 1; }
+
+int ScrubHost_ReleaseLeadTicks() {
+	const std::wstring file = ResolvePlayingDemoPath();
+	return !file.empty() && ReadDemoHeader(file).isCsgoPort ? kCsgoPortPlayInTicks : kScrubSettleLeadTicks;
+}
 
 bool ScrubHost_RenderActive() { return Render_IsJobActive(); }
 

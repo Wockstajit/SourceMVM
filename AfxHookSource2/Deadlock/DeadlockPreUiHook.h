@@ -20,7 +20,7 @@
 // A render-thread callback queued on that context's software command list then runs at exactly the
 // right point.
 //
-// EVERY VALUE HERE WAS MEASURED, NOT ASSUMED. Automation/verify/derive-deadlock-preui-hook.py
+// EVERY VALUE HERE WAS MEASURED, NOT ASSUMED. Python/verify/derive-deadlock-preui-hook.py
 // derives all four offline from the shipped DLLs and writes
 // reference/deadlock/offsets/preui-hook.json. Re-run it after a Deadlock update.
 //

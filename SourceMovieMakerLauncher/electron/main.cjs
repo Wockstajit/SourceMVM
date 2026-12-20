@@ -18,7 +18,9 @@ const ffmpegTool = require('./ffmpeg-tool.cjs');
 const dlssTool = require('./dlss-tool.cjs');
 const { createUpdateService } = require('./update-service.cjs');
 const { findCs2Processes, installBlocker } = require('./cs2-process.cjs');
+const { writeJsonAtomic } = require('./download-util.cjs');
 const { runLaunchHost } = require('./launch-host.cjs');
+const blender = require('./blender-export.cjs');
 const { resetSavesIfNeeded, SAVE_EPOCH } = require('./save-reset.cjs');
 
 const APP_NAME = 'SourceMovieMaker';
@@ -29,7 +31,10 @@ let settings = null;
 let launchedCs2ProcessId = 0;
 let startupWatchPending = false;
 let launchInProgress = false;
+let blenderExporting = false;
+let exportCancelFile = '';
 let updateService = null;
+let cachedSteamInstallPath = null;
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -155,46 +160,68 @@ function configPath() {
   return path.join(app.getPath('userData'), 'launcher.json');
 }
 
+function sanitizeSettings(raw, defaults) {
+  const result = { ...defaults };
+  if (!raw || typeof raw !== 'object') return result;
+  for (const key of Object.keys(defaults)) {
+    if (Object.prototype.hasOwnProperty.call(raw, key) && typeof raw[key] === typeof defaults[key]) {
+      result[key] = raw[key];
+    }
+  }
+  return result;
+}
+
 function loadSettings() {
-  const defaults = defaultSettings();
+  const defaults = baseSettings();
+  let current;
   try {
     const saved = JSON.parse(fs.readFileSync(configPath(), 'utf8'));
-    // Only current keys survive, so settings a newer launcher dropped are not carried forever.
-    const current = { ...defaults };
-    for (const key of Object.keys(defaults)) {
-      if (Object.prototype.hasOwnProperty.call(saved, key)) current[key] = saved[key];
-    }
-    return current;
+    // Only current keys with matching types survive, so dropped or malformed values never break launch.
+    current = sanitizeSettings(saved, defaults);
   } catch {
-    return defaults;
+    current = { ...defaults };
   }
+  if (!current.cs2Exe) current.cs2Exe = detectCs2Exe() || '';
+  return current;
 }
 
 function saveSettings(next) {
   const defaults = baseSettings();
-  settings = { ...defaults };
-  for (const key of Object.keys(defaults)) {
-    if (next && Object.prototype.hasOwnProperty.call(next, key)) settings[key] = next[key];
+  settings = sanitizeSettings(next, defaults);
+  if (!(next && Object.prototype.hasOwnProperty.call(next, 'cs2Exe') && typeof next.cs2Exe === 'string')) {
+    settings.cs2Exe = detectCs2Exe() || '';
   }
-  if (!(next && Object.prototype.hasOwnProperty.call(next, 'cs2Exe'))) settings.cs2Exe = detectCs2Exe() || '';
-  fs.mkdirSync(path.dirname(configPath()), { recursive: true });
-  fs.writeFileSync(configPath(), `${JSON.stringify(settings, null, 2)}\n`, 'utf8');
+  writeJsonAtomic(configPath(), settings);
   return settings;
 }
 
 function readSteamInstallPath() {
-  try {
-    const output = execFileSync(
-      'reg.exe',
-      ['query', STEAM_REGISTRY_KEY, '/v', 'InstallPath'],
-      { encoding: 'utf8', windowsHide: true },
-    );
-    const match = output.match(/InstallPath\s+REG_SZ\s+(.+)/i);
-    if (match) return match[1].trim();
-  } catch {
-    // Steam may be installed outside the registry location.
+  if (cachedSteamInstallPath !== null) return cachedSteamInstallPath;
+  const queries = [
+    [STEAM_REGISTRY_KEY, 'InstallPath'],
+    ['HKCU\\Software\\Valve\\Steam', 'SteamPath'],
+  ];
+  for (const [key, valueName] of queries) {
+    try {
+      const output = execFileSync(
+        'reg.exe',
+        ['query', key, '/v', valueName],
+        { encoding: 'utf8', windowsHide: true },
+      );
+      const match = output.match(new RegExp(`${valueName}\\s+REG_SZ\\s+(.+)`, 'i'));
+      if (match) {
+        const normalized = match[1].trim().replaceAll('/', '\\');
+        if (normalized) {
+          cachedSteamInstallPath = normalized;
+          return cachedSteamInstallPath;
+        }
+      }
+    } catch {
+      // Steam may be installed outside this registry location.
+    }
   }
-  return 'C:\\Program Files (x86)\\Steam';
+  cachedSteamInstallPath = 'C:\\Program Files (x86)\\Steam';
+  return cachedSteamInstallPath;
 }
 
 function steamLibraries(steamPath) {
@@ -315,6 +342,8 @@ function environmentFor(current) {
   const startupMount = startupMountPath(current);
   if (startupMount) env.USRLOCALCSGO = startupMount;
   else delete env.USRLOCALCSGO;
+  // The installed hook runs from userData, so it cannot find the bundled Blender scripts by itself.
+  if (app.isPackaged && !env.SOURCEMVM_REPO) env.SOURCEMVM_REPO = process.resourcesPath;
   return env;
 }
 
@@ -421,7 +450,7 @@ function dataLocations() {
 }
 
 // Bytes on disk under `target`. Async and best effort: an unreadable entry counts as zero.
-async function pathSize(target) {
+async function pathSize(target, measured) {
   let stat;
   try { stat = await fs.promises.stat(target); } catch { return 0; }
   if (!stat.isDirectory()) return stat.size;
@@ -432,9 +461,12 @@ async function pathSize(target) {
     let entries = [];
     try { entries = await fs.promises.readdir(directory, { withFileTypes: true }); } catch { continue; }
     for (const entry of entries) {
+      // A requested junction can be measured directly, but links never contribute to its parent's total.
+      if (!entry.isDirectory() && !entry.isFile()) continue;
       const full = path.join(directory, entry.name);
-      if (entry.isDirectory()) pending.push(full);
-      else if (entry.isFile()) {
+      if (measured.has(full)) total += measured.get(full);
+      else if (entry.isDirectory()) pending.push(full);
+      else {
         try { total += (await fs.promises.stat(full)).size; } catch { /* vanished mid-walk */ }
       }
     }
@@ -449,11 +481,19 @@ async function pathSizes(targets) {
     runtimePayload.payloadRoot(),
     app.getPath('userData'),
   ]);
-  const result = {};
-  for (const target of Array.isArray(targets) ? targets : []) {
-    if (typeof target === 'string' && allowed.has(target)) result[target] = await pathSize(target);
+  const locations = new Map();
+  for (const target of new Set(Array.isArray(targets) ? targets : [])) {
+    if (!allowed.has(target)) continue;
+    // Use the spelling on disk so a renamed folder or an explicit junction shares its traversal.
+    const canonical = await fs.promises.realpath(target).catch(() => target);
+    locations.set(target, canonical);
   }
-  return result;
+  const measured = new Map();
+  // Descendants have longer absolute paths. Finish their rows first so parents reuse their totals.
+  for (const target of [...new Set(locations.values())].sort((a, b) => b.length - a.length)) {
+    measured.set(target, await pathSize(target, measured));
+  }
+  return Object.fromEntries(Array.from(locations, ([row, target]) => [row, measured.get(target)]));
 }
 
 async function revealPath(target) {
@@ -487,6 +527,7 @@ async function revealPath(target) {
 // drawer is open and put it back afterwards.
 const DRAWER_HEIGHT = 600;
 let boundsBeforeDrawer = null;
+let appliedDrawerHeight = 0;
 
 function setDrawerOpen(open) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -499,34 +540,57 @@ function setDrawerOpen(open) {
     // the strip is sitting low.
     const y = Math.max(workArea.y, Math.min(bounds.y, workArea.y + workArea.height - height));
     boundsBeforeDrawer = bounds;
+    appliedDrawerHeight = height;
     mainWindow.setBounds({ ...bounds, y, height }, true);
     return;
   }
   if (!boundsBeforeDrawer) return;
   // Only undo our own change. If the user resized the window while the drawer was open, that is
   // the size they chose and we leave it alone.
-  if (Math.abs(mainWindow.getBounds().height - DRAWER_HEIGHT) < 2) {
+  if (Math.abs(mainWindow.getBounds().height - appliedDrawerHeight) < 2) {
     mainWindow.setBounds(boundsBeforeDrawer, true);
   }
   boundsBeforeDrawer = null;
+  appliedDrawerHeight = 0;
+}
+
+function sendToWindow(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+function showOpenDialog(options) {
+  return mainWindow && !mainWindow.isDestroyed()
+    ? dialog.showOpenDialog(mainWindow, options)
+    : dialog.showOpenDialog(options);
+}
+
+async function checkCs2InstallBlocker() {
+  return installBlocker({
+    launching: launchInProgress,
+    launchedPid: isProcessRunning(launchedCs2ProcessId) ? launchedCs2ProcessId : 0,
+    found: launchInProgress ? {} : await findCs2Processes(),
+  });
+}
+
+async function assertCs2Closed(action) {
+  const blocker = await checkCs2InstallBlocker();
+  if (blocker !== true) {
+    throw new Error(action ? `Cannot ${action}: ${blocker}` : blocker);
+  }
 }
 
 function sendUpdateStatus(payload) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('update-status', payload);
-  }
+  sendToWindow('update-status', payload);
 }
 
 function sendPayloadStatus(payload) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('payload-status', payload);
-  }
+  sendToWindow('payload-status', payload);
 }
 
 function sendFfmpegStatus(payload) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('ffmpeg-status', payload);
-  }
+  sendToWindow('ffmpeg-status', payload);
 }
 
 /**
@@ -539,7 +603,7 @@ function sendFfmpegStatus(payload) {
 async function linkFfmpegToRuntime() {
   const runtimeDir = runtimePayload.installedRuntimeDir();
   if (!runtimeDir) return { ok: false, message: 'No runtime installed yet.' };
-  const found = await ffmpegTool.detect(settings?.ffmpegPath || '');
+  const found = await ffmpegTool.detect(settings?.ffmpegPath || '', { force: true });
   if (!found.found) return { ok: false, message: 'No FFmpeg found to link.' };
   return ffmpegTool.writeIniFor(runtimeDir, found.path);
 }
@@ -561,11 +625,7 @@ function configureUpdater() {
     report: sendUpdateStatus,
     automaticUpdates: () => Boolean(settings && settings.autoUpdate),
     log: message => console.warn(message),
-    canInstall: () => installBlocker({
-      launching: launchInProgress,
-      launchedPid: isProcessRunning(launchedCs2ProcessId) ? launchedCs2ProcessId : 0,
-      found: launchInProgress ? {} : findCs2Processes(execFileSync),
-    }),
+    canInstall: checkCs2InstallBlocker,
     loadReleases: async () => {
       const url = `https://api.github.com/repos/${runtimePayload.RELEASE_OWNER}/${runtimePayload.RELEASE_REPO}/releases?per_page=20`;
       const response = await net.fetch(url, { signal: AbortSignal.timeout(15000), headers: {
@@ -579,7 +639,7 @@ function configureUpdater() {
     prepareRuntime: async ({ online }) => {
       // A save epoch older than this release: delete SOURCE:MVM's saved state once (save-reset.cjs).
       // Runs under the same CS2-closed guard as the runtime install.
-      const saves = await resetSavesIfNeeded(path.join(app.getPath('appData'), 'HLAE'));
+      const saves = await resetSavesIfNeeded(hlaeDataRoot());
       if (saves.reset) console.log(`SOURCE:MVM saves reset (epoch ${SAVE_EPOCH}): ${saves.removed.join(', ') || 'nothing to remove'}`);
       // A runtime or FX update the launcher closed part way through is put right first, bundled
       // or thin and online or not, so the checks below see the install that is really there.
@@ -623,7 +683,7 @@ const STARTUP_WATCH_MS = 30000;
 
 function reportStartupExit(message, processId) {
   if (launchedCs2ProcessId === processId) launchedCs2ProcessId = 0;
-  mainWindow?.webContents.send('cs2-startup-exit', { message });
+  sendToWindow('cs2-startup-exit', { message });
 }
 
 // watchStartup: keep the host watching for an early exit and report it to the window.
@@ -646,7 +706,7 @@ async function launchWithSettings(current, commandLineOverride, extraEnv = [], w
     if (!local.components.runtime.present) {
       throw new Error(
         'The SOURCE:MVM runtime is not installed yet.\n'
-        + 'Press CHECK FOR UPDATES to download the hook and FX pack.',
+        + 'Press INSTALL RUNTIME (or UPDATES) to download the hook and FX pack.',
       );
     }
   }
@@ -793,6 +853,86 @@ function registerIpc() {
   });
   ipcMain.handle('cs2:detect', () => detectCs2Exe());
   ipcMain.handle('cs2:running', () => startupWatchPending || isProcessRunning(launchedCs2ProcessId));
+  const sourceRepo = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..', '..');
+  const blenderTools = () => app.isPackaged
+    ? blender.exportTools(sourceRepo, path.dirname(path.dirname(runtimeCandidate('x64/AfxHookSource2.dll', settings.runtimeRoot))),
+      hostPath(), startupMountCandidates(settings).find((candidate) => fs.existsSync(path.join(candidate, 'particles'))) || '')
+    : blender.exportTools(sourceRepo);
+  const demoAvailable = () => {
+    const { script, demoInfo, hook, injector, host } = blenderTools();
+    return [script, demoInfo, hook, injector, ...(host ? [host] : [])].every(blender.fileExists);
+  };
+  const cs2Install = () => {
+    const exe = settings.cs2Exe || detectCs2Exe();
+    return exe ? path.resolve(path.dirname(exe), '..', '..', '..') : '';
+  };
+  let inspectedDemo = null;
+  ipcMain.handle('blender:available', () => blender.fileExists(blenderTools().importer));
+  ipcMain.handle('blender:sources', () => {
+    const libraries = steamLibraries(readSteamInstallPath());
+    const detected = libraries.map((root) => path.join(root, 'steamapps', 'common', 'Blender', 'blender.exe'));
+    const vrf = process.env.SOURCEMVM_VRF_CLI;
+    return {
+      maps: blender.installedMaps(cs2Install()),
+      demoAvailable: demoAvailable(),
+      mapData: blender.fileExists(blenderTools().mapData),
+      blender: detected.find(blender.fileExists) || '',
+      vrf: vrf && blender.fileExists(vrf) ? vrf : '',
+    };
+  });
+  ipcMain.handle('blender:demo', async () => {
+    if (!demoAvailable()) throw new Error('Install the CS2 runtime to record a demo clip.');
+    const picked = await showOpenDialog({ title: 'Choose a CS2 demo', properties: ['openFile'],
+      filters: [{ name: 'CS2 demo', extensions: ['dem'] }] });
+    if (picked.canceled) return null;
+    const demo = picked.filePaths[0];
+    inspectedDemo = { demo, ...await blender.inspectDemo(blenderTools().demoInfo, demo) };
+    return inspectedDemo;
+  });
+  ipcMain.handle('blender:choose-executable', async (_event, kind) => {
+    const label = kind === 'blender' ? 'Blender' : 'Source 2 Viewer CLI';
+    const picked = await showOpenDialog({ title: `Choose the ${label} executable`, properties: ['openFile'],
+      filters: [{ name: label, extensions: ['exe'] }] });
+    return picked.canceled ? '' : picked.filePaths[0];
+  });
+  ipcMain.handle('blender:choose-output', async (_event, name) => {
+    const base = typeof name === 'string' && /^[a-z0-9_-]+$/i.test(name) ? name : 'Replay take';
+    const options = { title: 'Save Blender file', defaultPath: base + '.blend',
+      filters: [{ name: 'Blender scene', extensions: ['blend'] }] };
+    const picked = await (mainWindow ? dialog.showSaveDialog(mainWindow, options) : dialog.showSaveDialog(options));
+    return picked.canceled ? '' : picked.filePath;
+  });
+  ipcMain.handle('blender:cancel', () => {
+    if (!exportCancelFile) return false;
+    fs.writeFileSync(exportCancelFile, 'cancel');
+    return true;
+  });
+  ipcMain.handle('blender:export', async (event, request) => {
+    if (blenderExporting || launchInProgress) throw new Error('SourceMVM is already launching or exporting.');
+    const install = cs2Install();
+    if (!install) throw new Error('Choose the CS2 executable in Game settings.');
+    blenderExporting = launchInProgress = true;
+    try {
+      if (request.mode === 'demo') {
+        if (!demoAvailable()) throw new Error('Install the CS2 runtime to record a demo clip.');
+        if (request.resume !== true) {
+          const found = await findCs2Processes();
+          if (found.error || found.ids.length) throw new Error('Close CS2 before starting this offline export.');
+        }
+      }
+      if (request.mode !== 'glb') {
+        exportCancelFile = path.join(app.getPath('temp'), 'mvm-export-' + require('node:crypto').randomUUID());
+      }
+      return await blender.startExport(sourceRepo, blenderTools(), install, { ...request, width: 1920, height: 1080 }, inspectedDemo, (message) => {
+        if (!event.sender.isDestroyed()) event.sender.send('blender:progress', message);
+      }, exportCancelFile);
+    } finally {
+      const marker = exportCancelFile;
+      exportCancelFile = '';
+      blenderExporting = launchInProgress = false;
+      if (marker) fs.rmSync(marker, { force: true });
+    }
+  });
   ipcMain.handle('cs2:workshop-tools', (_event, cs2Exe) => (
     workshopToolsStatus(cs2Exe || (settings && settings.cs2Exe) || '')
   ));
@@ -811,7 +951,7 @@ function registerIpc() {
   });
   ipcMain.handle('intro:video-url', () => introVideoUrl());
   ipcMain.handle('file:choose', async (_event, kind = 'game') => {
-    const result = await dialog.showOpenDialog({
+    const result = await showOpenDialog({
       properties: ['openFile'],
       filters: kind === 'hook'
         ? [{ name: 'SOURCE:MVM hook', extensions: ['dll'] }]
@@ -820,7 +960,7 @@ function registerIpc() {
     return result.canceled ? '' : result.filePaths[0];
   });
   ipcMain.handle('folder:choose', async () => {
-    const result = await dialog.showOpenDialog({
+    const result = await showOpenDialog({
       properties: ['openDirectory', 'createDirectory'],
     });
     return result.canceled ? '' : result.filePaths[0];
@@ -829,14 +969,14 @@ function registerIpc() {
   // The GPU and the runtime it gets (RTX 50 -> NVIDIA original, RTX 20/30/40 -> compatible).
   ipcMain.handle('dlss:detect', () => dlssTool.detectVariant());
   ipcMain.handle('dlss:choose-payload', async () => {
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const result = await showOpenDialog({
       title: 'Choose the "dlss 5" folder (streamline, addons and the runtime folders)',
       properties: ['openDirectory'],
     });
     return result.canceled ? '' : result.filePaths[0];
   });
   ipcMain.handle('dlss:choose-reshade', async () => {
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const result = await showOpenDialog({
       title: 'Choose ReShade64.dll or the ReShade setup with add-on support',
       properties: ['openFile'],
       filters: [{ name: 'ReShade', extensions: ['dll', 'exe'] }],
@@ -844,18 +984,22 @@ function registerIpc() {
     return result.canceled ? '' : result.filePaths[0];
   });
   ipcMain.handle('dlss:install', async (_event, options) => {
-    if (isProcessRunning(launchedCs2ProcessId)) throw new Error('Close CS2 before installing DLSS 5.');
-    return dlssTool.install({
-      cs2Exe: settings.cs2Exe,
-      payloadDir: options && options.payloadDir,
-      reshadePath: options && options.reshadePath,
-      // Empty = read it off the GPU (dlssTool.detectVariant).
-      variant: (options && options.variant) || '',
-      onProgress: (message) => mainWindow?.webContents.send('dlss-status', { message }),
-    }).catch((error) => ({ error: error.message, code: error.code || '' }));
+    try {
+      await assertCs2Closed('install DLSS 5');
+      return await dlssTool.install({
+        cs2Exe: settings.cs2Exe,
+        payloadDir: options && options.payloadDir,
+        reshadePath: options && options.reshadePath,
+        // Empty = read it off the GPU (dlssTool.detectVariant).
+        variant: (options && options.variant) || '',
+        onProgress: (message) => sendToWindow('dlss-status', { message }),
+      });
+    } catch (error) {
+      return { error: error.message, code: error.code || '' };
+    }
   });
-  ipcMain.handle('dlss:uninstall', () => {
-    if (isProcessRunning(launchedCs2ProcessId)) throw new Error('Close CS2 before uninstalling DLSS 5.');
+  ipcMain.handle('dlss:uninstall', async () => {
+    await assertCs2Closed('uninstall DLSS 5');
     dlssTool.uninstall();
     settings = saveSettings({ ...settings, dlss5Enabled: false });
     return dlssTool.status(settings.cs2Exe);
@@ -867,8 +1011,8 @@ function registerIpc() {
     return info.folder;
   });
   ipcMain.handle('dlss:import-reshade', async () => {
-    if (isProcessRunning(launchedCs2ProcessId)) throw new Error('Close CS2 before importing into ReShade.');
-    const picked = await dialog.showOpenDialog(mainWindow, {
+    await assertCs2Closed('import into ReShade');
+    const picked = await showOpenDialog({
       title: 'Choose the folder with your ReShade preset and reshade-shaders',
       properties: ['openDirectory'],
     });
@@ -881,6 +1025,7 @@ function registerIpc() {
     return { ...result, status: dlssTool.status(settings.cs2Exe) };
   });
   ipcMain.handle('cs2:launch', async (_event, next) => {
+    if (blenderExporting) throw new Error('A Blender take is being exported.');
     updateService.assertCanLaunch();
     launchInProgress = true;
     try {
@@ -901,7 +1046,7 @@ function registerIpc() {
   // Point the launcher at an ffmpeg.exe the user already has, wherever it is. Validated by
   // actually running it -- a picked file that does not execute is refused, not stored.
   ipcMain.handle('ffmpeg:choose', async () => {
-    const result = await dialog.showOpenDialog({
+    const result = await showOpenDialog({
       properties: ['openFile'],
       filters: [{ name: 'FFmpeg', extensions: ['exe'] }],
     });
@@ -912,6 +1057,7 @@ function registerIpc() {
       return { ok: false, message: `${path.basename(chosen)} did not run as FFmpeg. Pick ffmpeg.exe itself.` };
     }
     saveSettings({ ...settings, ffmpegPath: chosen });
+    ffmpegTool.invalidateDetectCache();
     await linkFfmpegToRuntime();
     return { ok: true, path: chosen, version };
   });
@@ -931,7 +1077,8 @@ function registerIpc() {
   });
   // Adopt an ffmpeg the user installed themselves: re-detect and point the hook at it.
   ipcMain.handle('ffmpeg:relink', async () => {
-    const found = await ffmpegTool.detect(settings?.ffmpegPath || '');
+    ffmpegTool.invalidateDetectCache();
+    const found = await ffmpegTool.detect(settings?.ffmpegPath || '', { force: true });
     if (!found.found) return { ok: false, message: 'Still no FFmpeg found.' };
     await linkFfmpegToRuntime();
     return { ok: true, path: found.path, version: found.version, source: found.source };
@@ -949,6 +1096,7 @@ function registerIpc() {
   });
   ipcMain.handle('payload:install', async (_event, only) => {
     try {
+      await assertCs2Closed('install the runtime');
       const result = await runtimePayload.installPayload(sendPayloadStatus, only);
       // Installing the runtime replaces <runtime> wholesale, which deletes ffmpeg.ini along with
       // it. Without this the hook silently loses ffmpeg after every hook update.
@@ -997,10 +1145,11 @@ app.whenReady().then(async () => {
   fs.rm(path.join(app.getPath('userData'), 'usage-ping.json'), { force: true }, () => {});
   // The runtime may have arrived without an install pass having run -- a pre-seeded bundle, or a
   // hand-copied payload -- in which case nothing ever wrote ffmpeg.ini and renders silently have
-  // no encoder even though ffmpeg is on the machine. Linking is idempotent and cheap, so do it
-  // every startup rather than only after installs. Fire-and-forget: a miss just means the
-  // renderer's own detect flow prompts as before.
-  linkFfmpegToRuntime().catch(() => {});
+  // no encoder even though ffmpeg is on the machine. Packaged builds already run this inside
+  // updateService.check() -> prepareRuntime(), so only unpackaged dev builds need it here.
+  if (!app.isPackaged) {
+    linkFfmpegToRuntime().catch(() => {});
+  }
 });
 
 app.on('window-all-closed', () => {

@@ -47,10 +47,10 @@ R"OBJS(
     ];
     var CONFIG_STEPS = [
       openEditorStep(T('Open CAM EDITOR.'), T("Start in the editor, like you're halfway through a shot.")),
-      { ctx: 'hud', title: T('Click here for CONFIG.'), expr: 'curious', target: 'ModeSwapBtn', needs: { editor: true, dock: 'native' },
+      { ctx: 'hud', title: T('Click here for CONFIG.'), expr: 'curious', needs: { editor: true },
         body: T('This button swaps to CONFIG without losing your place. Your camera keys stay where they are.'),
         done: function (a) { return a.config; }, act: function () { raw('mirv_filmmaker config on'); } },
-      { ctx: 'hud', title: T('Now swap back.'), expr: 'happy', target: 'ModeSwapBtn', needs: { config: true, dock: 'native' },
+      { ctx: 'hud', title: T('Now swap back.'), expr: 'happy', needs: { config: true },
         body: T("This is where you'll tweak effects, lighting, ragdolls and how the camera feels. Not yet, though: on the tour you can only click what I light up. Swap back with the same button."),
         done: function (a) { return a.editor; }, act: function () { raw('mirv_filmmaker editor on'); } }
     ];

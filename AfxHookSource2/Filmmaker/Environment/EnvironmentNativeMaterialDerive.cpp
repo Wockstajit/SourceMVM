@@ -250,7 +250,7 @@ void NoteNativeMaterialPixelShader(ID3D11PixelShader* shader,const void* code,si
             // view's, and no light slot) keeps its bytecode, on the program itself so it goes with it, for
             // the alpha-blended haze cards at night (QueueScaledColorVariant). Nothing is compiled until
             // such a card is drawn.
-            if((info.cb3Count==36||info.cb3Count==39)&&bytes<=256*1024)shader->SetPrivateData(ScaledColorCodeTag,UINT(bytes),code);
+            if(bytes<=256*1024)shader->SetPrivateData(ScaledColorCodeTag,UINT(bytes),code);
             return;
         }
         DerivationJob job;

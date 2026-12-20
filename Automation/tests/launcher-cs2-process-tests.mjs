@@ -12,9 +12,9 @@ test('tasklist CSV rows give process ids; the localized no-match line gives none
   assert.deepEqual(parseTasklistCsv('INFORMATIONEN: Es werden keine Aufgaben mit den angegebenen Kriterien ausgeführt.'), []);
 });
 
-test('a failed or slow tasklist falls back to PowerShell instead of reporting CS2 as running', () => {
+test('a failed or slow tasklist falls back to PowerShell instead of reporting CS2 as running', async () => {
   const calls = [];
-  const found = findCs2Processes((file) => {
+  const found = await findCs2Processes((file) => {
     calls.push(file);
     if (file === 'tasklist.exe') throw new Error('spawnSync tasklist.exe ETIMEDOUT');
     return '\r\n';
@@ -24,8 +24,8 @@ test('a failed or slow tasklist falls back to PowerShell instead of reporting CS
   assert.equal(installBlocker({ launching: false, launchedPid: 0, found }), true);
 });
 
-test('when no method can list processes the message says so instead of "close CS2"', () => {
-  const found = findCs2Processes(() => { throw new Error('blocked'); });
+test('when no method can list processes the message says so instead of "close CS2"', async () => {
+  const found = await findCs2Processes(() => { throw new Error('blocked'); });
   assert.match(found.error, /tasklist: blocked; PowerShell: blocked/);
   const message = installBlocker({ launching: false, launchedPid: 0, found });
   assert.match(message, /Could not check whether CS2 is running/);

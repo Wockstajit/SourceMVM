@@ -8,9 +8,11 @@ Git commits cannot carry coloured labels. Put labels on a tracking issue and, wh
 Reference that issue from the commit so GitHub links them. The issue is the public report. The
 commit records the implementation and its evidence.
 
+For a small local fix or documentation-only task, inspect the diff, run the focused checks, and report the result. A tracking issue, labels, branch, commit and PR are optional unless the user requests delivery to GitHub. Published changes still follow repository review and CI rules.
+
 ## Scope and ownership
 
-A normal finished task is one user request plus its follow-up fixes. It ends in one commit, one
+A normal delivered task is one user request plus its follow-up fixes. It ends in one commit, one
 tracking issue and a push. Do not mix unrelated requests. If the user asks for separately reviewed
 or pushed fixes, give each finished fix its own commit and issue. Do not manufacture completion
 commits or close issues for unfinished experiments.

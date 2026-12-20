@@ -26,13 +26,13 @@
 // this, an older payload on the release repo would replace the newer one the installer shipped.
 
 const { app, net } = require('electron');
-const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 
+const { downloadToFile, extractZip, writeJsonAtomic } = require('./download-util.cjs');
 const { HOTFIX_ASSET, pickHotfix, bundleRuntimeWanted } = require('./runtime-hotfix.cjs');
 const { FX_SAVED_SETTINGS, recoverInterrupted, replaceDirectory } = require('./payload-swap.cjs');
 
@@ -242,14 +242,10 @@ function readInstalledState() {
 }
 
 function writeInstalledState(state) {
-  fs.mkdirSync(payloadRoot(), { recursive: true });
   // Written beside the old file and renamed over it: a crash, power loss or full disk part way
   // through leaves the previous state, never a cut-short file. installBundledOnce depends on its
   // pending stamp to recognise a bundled install that finished just before a crash.
-  const file = installedStatePath();
-  const temporary = `${file}.tmp`;
-  fs.writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', flush: true });
-  fs.renameSync(temporary, file);
+  writeJsonAtomic(installedStatePath(), state, { fs });
 }
 
 async function fetchJson(url) {
@@ -306,56 +302,6 @@ function validateManifest(manifest) {
   return components;
 }
 
-async function downloadToFile(url, destination, onProgress) {
-  const response = await net.fetch(url, {
-    headers: { 'User-Agent': `SourceMovieMaker/${app.getVersion()}` },
-  });
-  if (!response.ok) {
-    throw new Error(`Download failed: ${response.status} ${response.statusText}.`);
-  }
-  const declared = Number(response.headers.get('content-length')) || 0;
-  const hash = crypto.createHash('sha256');
-  const handle = await fsp.open(destination, 'w');
-  let received = 0;
-  try {
-    for await (const chunk of response.body) {
-      const buffer = Buffer.from(chunk);
-      hash.update(buffer);
-      await handle.write(buffer);
-      received += buffer.length;
-      if (onProgress) onProgress(received, declared);
-    }
-  } finally {
-    await handle.close();
-  }
-  return { sha256: hash.digest('hex'), bytes: received };
-}
-
-// Windows ships bsdtar as tar.exe (1803+), and it reads .zip. Using it keeps the launcher free
-// of a native archive dependency. System32 is spelled out so a tar.exe earlier on PATH -- Git's
-// GNU tar, for instance -- cannot be picked up instead.
-function systemTar() {
-  const system32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
-  return fs.existsSync(system32) ? system32 : 'tar';
-}
-
-function extractZip(archive, destination) {
-  return new Promise((resolve, reject) => {
-    execFile(
-      systemTar(),
-      ['-x', '-f', archive, '-C', destination],
-      { windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
-      (error, _stdout, stderr) => {
-        if (error) {
-          reject(new Error(`Could not unpack ${path.basename(archive)}: ${stderr || error.message}`));
-          return;
-        }
-        resolve();
-      },
-    );
-  });
-}
-
 async function installComponent(name, entry, report) {
   const component = COMPONENTS[name];
   const stagingRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'smvm-payload-'));
@@ -364,15 +310,19 @@ async function installComponent(name, entry, report) {
 
   try {
     report({ state: 'downloading', component: name, label: component.label, percent: 0 });
-    const downloaded = await downloadToFile(entry.url, archive, (received, declared) => {
-      report({
-        state: 'downloading',
-        component: name,
-        label: component.label,
-        percent: declared ? Math.min(100, (received / declared) * 100) : 0,
-        received,
-        total: declared,
-      });
+    const downloaded = await downloadToFile(entry.url, archive, {
+      fetch: net.fetch,
+      userAgent: `SourceMovieMaker/${app.getVersion()}`,
+      onProgress: (received, declared) => {
+        report({
+          state: 'downloading',
+          component: name,
+          label: component.label,
+          percent: declared ? Math.min(100, (received / declared) * 100) : 0,
+          received,
+          total: declared,
+        });
+      },
     });
 
     if (downloaded.sha256.toLowerCase() !== entry.sha256.toLowerCase()) {
@@ -383,7 +333,7 @@ async function installComponent(name, entry, report) {
 
     report({ state: 'installing', component: name, label: component.label });
     await fsp.mkdir(unpacked, { recursive: true });
-    await extractZip(archive, unpacked);
+    await extractZip(archive, unpacked, path.basename(archive), { execFile });
 
     if (!fs.existsSync(path.join(unpacked, component.probe))) {
       throw new Error(
@@ -524,16 +474,20 @@ async function installRuntimeOverlay(entry, report) {
   const label = 'Hook hotfix';
   try {
     report({ state: 'downloading', component: 'runtime', label, percent: 0 });
-    const downloaded = await downloadToFile(entry.url, archive, (received, declared) => {
-      report({ state: 'downloading', component: 'runtime', label,
-        percent: declared ? Math.min(100, (received / declared) * 100) : 0, received, total: declared });
+    const downloaded = await downloadToFile(entry.url, archive, {
+      fetch: net.fetch,
+      userAgent: `SourceMovieMaker/${app.getVersion()}`,
+      onProgress: (received, declared) => {
+        report({ state: 'downloading', component: 'runtime', label,
+          percent: declared ? Math.min(100, (received / declared) * 100) : 0, received, total: declared });
+      },
     });
     if (downloaded.sha256.toLowerCase() !== entry.sha256) {
       throw new Error(`${label} failed its checksum. Expected ${entry.sha256}, got ${downloaded.sha256}.`);
     }
     report({ state: 'installing', component: 'runtime', label });
     await fsp.mkdir(unpacked, { recursive: true });
-    await extractZip(archive, unpacked);
+    await extractZip(archive, unpacked, path.basename(archive), { execFile });
     const files = (await listFiles(unpacked)).map((file) => file.rel);
     if (!files.length) throw new Error(`${label} is empty.`);
     const replaced = [];

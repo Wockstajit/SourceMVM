@@ -23,8 +23,12 @@
 #include "../Movie/FollowCamera.h"
 #include "../Movie/KillFeed.h"
 #include "../Movie/MovieMode.h"
-#include "../Panorama/CameraEditorHud.h"
-#include "../Panorama/GraphEditorExperimentHud.h"
+#include "../Movie/GameHudView.h" // a live non-Beauty plate hides the game HUD (override)
+#include "../Movie/GraphExpHost.h" // graph drive, released when a source takes the camera
+#include "../Ui/Host/NativeUiHost.h" // NativeUi_IsOpen (the Render workspace of the native shell)
+#include "../Demo/DemoScan.h"      // the rounds behind CURRENT ROUND
+#include "RenderBlender.h"
+#include "RenderSceneCapture.h"
 #include "../Demo/DemoHeaderReader.h"
 #include "../Demo/PlayingDemoPath.h"
 
@@ -108,10 +112,22 @@ int RenderHost_PathKeyTick(int index) {
 
 int RenderHost_PathSelected() { return CameraPathRef().Selected(); }
 
-void RenderHost_PathCoverage(int& firstTick, int& lastTick) {
+bool RenderHost_PathPlayRange(int& firstTick, int& lastTick) {
 	CameraPath& cp = CameraPathRef();
-	firstTick = cp.FirstPathTick();
-	lastTick = cp.LastPathTick();
+	firstTick = cp.PlayFirstTick();
+	lastTick = cp.PlayLastTick();
+	return lastTick > firstTick;
+}
+
+// The round the playhead is in (between two rounds, the one that just ended), from the demo scan
+// (Demo/DemoScan.h). A job copies the ticks when it starts.
+bool RenderHost_CurrentRound(RenderRange& out) {
+	int tick = 0;
+	DemoRound round;
+	if (!g_MirvTime.GetCurrentDemoTick(tick) || !DemoScan_RoundAt(tick, round)) return false;
+	out.startTick = round.startTick;
+	out.endTickExclusive = round.endTick + 1;
+	return true;
 }
 
 bool RenderHost_FollowReady() { return FollowCameraRef().State().hasCamera; }
@@ -122,7 +138,7 @@ bool RenderHost_Spectating() { return AfxGetSpectatedPawnIndex() >= 0; }
 // camera); the mode switch keeps the UI cursor on so the workspace stays clickable.
 void RenderHost_ApplyCameraSource(RenderCameraSource src, const char* cmd) {
 	FollowCamera& fc = FollowCameraRef();
-	GraphEditorExperimentHud& ge = GraphEditorExperimentHudRef();
+	GraphExpHost& ge = GraphExpHostRef();
 	MovieMode& mm = MovieModeRef();
 	CameraPath& cp = CameraPathRef();
 
@@ -190,7 +206,7 @@ void RenderHost_ApplyCameraSource(RenderCameraSource src, const char* cmd) {
 			fc.State().hasCamera ? 1 : 0, ge.Drive() ? 1 : 0);
 }
 
-bool RenderHost_EditorActive() { return CameraEditor_Active(); }
+bool RenderHost_EditorActive() { return CameraEditor_Active() || NativeUi_IsOpen(); }
 
 // Render is an all-UI workspace. A completed job can restore a camera mode that normally
 // returns the mouse to CS2; opening (or re-opening) Render must always hand it back to
@@ -219,9 +235,9 @@ void RenderHost_ApplyLivePreview(const RenderPasses& passes, bool open) {
 	// live view of any other plate hides it as well. The HUD's own bottom shading laid a dark gradient
 	// over the white gun of a live Depth + Gun only view, which the render never had (tester report).
 	if (live.type != PassType::Beauty || e != VisibleElements::Everything)
-		CameraEditorHudRef().SetHudViewOverride(CameraEditorHud::HudView::HideAll);
+		GameHudView_SetOverride(GameHudView::HideAll);
 	else
-		CameraEditorHudRef().ClearHudViewOverride();
+		GameHudView_ClearOverride();
 }
 
 const char* RenderHost_FormatUnavailable(RenderOutputFormat) { return nullptr; }
@@ -243,6 +259,7 @@ void RenderHost_AppendStateJson(std::ostringstream& o) {
 	RenderQueue_AppendStateJson(o);
 	KillFeed_AppendStateJson(o); // the Passes tab's KILL FEED names and filter
 	RenderPlayerMatte_AppendStateJson(o);
+	RenderBlender_AppendStateJson(o);
 }
 
 bool RenderHost_QueueRunning() { return RenderQueue_Running(); }
@@ -257,6 +274,21 @@ bool RenderHost_RunCommand(const char* sub, int argc, advancedfx::ICommandArgs* 
 		RenderQueue_RunCommand((int)rest.size(), rest.data(), cmd);
 	} else if (0 == _stricmp(sub, "hdrgrab")) {
 		RenderHdrCapture_RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "blender")) {
+		RenderBlender_RunCommand(argc, args, cmd);
+	} else if (0 == _stricmp(sub, "scenedata")) {
+		if (argc >= 4) {
+			const char* value = args->ArgV(3);
+			const char* id = argc == 5 ? args->ArgV(4) : "";
+			if (argc > 5 || (strcmp(value, "0") && strcmp(value, "1")) ||
+				(argc == 5 && (*value != '1' || strlen(id) != 17 || strspn(id, "0123456789") != 17 || *id == '0'))) {
+				advancedfx::Warning("usage: %s render scenedata 0|1 [SteamID]\n", cmd);
+				return true;
+			}
+			RenderSceneCapture_SetEnabled(value[0] == '1', argc == 5 ? _strtoui64(id, nullptr, 10) : 0);
+		}
+		advancedfx::Message("%s: scenedata=%d pov=%llu\n", cmd, RenderSceneCapture_Enabled() ? 1 : 0,
+			(unsigned long long)RenderSceneCapture_Pov());
 	} else if (0 == _stricmp(sub, "waitpresent")) {
 		if (argc >= 4) {
 			const char* v = args->ArgV(3);
@@ -286,6 +318,7 @@ bool RenderHost_RunCommand(const char* sub, int argc, advancedfx::ICommandArgs* 
 }
 
 void RenderHost_PrintHelp(const char* cmd) {
+	advancedfx::Message("%s render scenedata 0|1 [SteamID] - capture evaluated model poses for Blender.\n", cmd);
 	advancedfx::Message("%s render waitpresent 0|1 - diagnostic: 1 forces r_wait_on_present while recording (the old behaviour).\n", cmd);
 }
 

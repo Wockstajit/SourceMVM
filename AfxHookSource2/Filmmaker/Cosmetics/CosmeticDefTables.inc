@@ -1,12 +1,12 @@
 // GENERATED FILE -- DO NOT EDIT BY HAND.
 //
-// Regenerate:  python Automation/tools/generate_cosmetic_defs.py
+// Regenerate:  python Python/cosmetics/generate_cosmetic_defs.py
 // Source:      <CS2>/game/csgo/pak01_dir.vpk -> scripts/items/items_game.txt
 // CS2 build:   ClientVersion=2000877 PatchVersion=1.41.7.2 (Jul 20 2026)
 //
 // These are Valve-owned item-definition indices. They used to be hand-typed in four places
 // that nothing kept in sync; a missing def is SILENT (the item is never classified). See
-// Docs/agent/cs2-update-recovery.md and run Automation/verify/verify-cs2-assets.py after a
+// Docs/agent/cs2-update-recovery.md and run Python/verify/verify-cs2-assets.py after a
 // CS2 update to find out whether this file has gone stale.
 //
 // Rules (see the generator docstring): knife = prefab chain contains "melee"; glove = prefab

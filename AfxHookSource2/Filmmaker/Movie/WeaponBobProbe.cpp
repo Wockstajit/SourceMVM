@@ -1,5 +1,6 @@
 #include "WeaponBobProbe.h"
 
+#include "CameraBridge.h"
 #include "FollowTargetProviders.h"          // EntityAt, EntityClass
 #include "../Cosmetics/CosmeticModelSwap.h" // ResolveViewmodelWeaponEntityIndex
 #include "../Debug/MvmDebugLog.h"  // MvmDebugLog_*
@@ -148,6 +149,29 @@ int EventUserId(SOURCESDK::CS2::CGameEvent* event) {
 }
 
 } // namespace
+
+void WeaponBobProbe_OnViewmodel(int pawnIndex) {
+	if (!g_armed.load(std::memory_order_relaxed) || !MvmDebugLog_Active()) return;
+	CEntityInstance* pawn = pawnIndex >= 0 ? EntityAt(pawnIndex) : nullptr;
+	if (!pawn || !pawn->IsPlayerPawn()) return;
+	char debug[192] = {};
+	void* weapon = nullptr;
+	if (ResolveViewmodelWeaponEntityIndex(reinterpret_cast<unsigned char*>(pawn), nullptr, debug, sizeof(debug), &weapon) < 0) return;
+	float muzzle[3] = {};
+	if (!SehReadAttachmentPos(static_cast<CEntityInstance*>(weapon), "muzzle", muzzle)
+		&& !SehReadAttachmentPos(static_cast<CEntityInstance*>(weapon), "muzzle_flash", muzzle)) return;
+	double origin[3] = {}, angles[3] = {}, fov = 0;
+	CameraBridge_GetCurrentCamera(origin, angles, fov);
+	float vel[3] = {};
+	SehReadVec3(pawn, g_clientDllOffsets.C_BaseEntity.m_vecVelocity, vel);
+	MvmDebugLog_LinefAlways("bob.native",
+		"pawn=%d gun=%p time=%.5f frameDt=%.5f absDt=%.5f "
+		"eye=(%.3f %.3f %.3f) ang=(%.3f %.3f %.3f) "
+		"muzzle=(%.3f %.3f %.3f) velocity=(%.3f %.3f %.3f)",
+		pawnIndex, weapon, g_MirvTime.curtime_get(), g_MirvTime.frametime_get(), g_MirvTime.absoluteframetime_get(),
+		origin[0], origin[1], origin[2], angles[0], angles[1], angles[2],
+		muzzle[0], muzzle[1], muzzle[2], vel[0], vel[1], vel[2]);
+}
 
 // ================================ per-frame sampler =========================================
 

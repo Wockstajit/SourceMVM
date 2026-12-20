@@ -44,9 +44,8 @@ plays. `render-range-nudge-tests.mjs` runs the buttons' function against the bou
 A short chime plays when a job ends: two rising notes when it finished, two falling notes when it
 failed. Cancelling a job is the user's own click, so it stays silent.
 
-- The header's SOUND chip, next to Back, says `SOUND: ON` or `SOUND: OFF` and switches it.
-- OUTPUT > WHEN THE RENDER ENDS has the same switch, a Volume value (0–100%, default 60) and
-  Play the sound. Releasing the volume drag plays the chime at the new level.
+- OUTPUT > WHEN THE RENDER ENDS has the switch, a Volume value (0–100%, default 60) and
+  Play the sound. It is the only switch: the header no longer repeats it. Releasing the volume drag plays the chime at the new level.
 - The chime is synthesised in memory and played through its own XAudio2 voice
   (`Filmmaker/Render/RenderDoneSound.{h,cpp}`). It needs no sound file, is heard whatever CS2's own
   volume or mute is, and never touches the game's audio. XAudio2 is only started the first time a
@@ -87,7 +86,7 @@ to six in `render takes`). Each row shows when it was written, its status, its t
 rate, format and passes. **Use** starts the next job from that render's settings, to render a shot
 again with one change or to add a pass for exactly the same In and Out.
 
-The column shows only rows that fit whole above START RENDER. When they do not all fit (at 480p
+The column shows only rows that fit whole above Start render. When they do not all fit (at 480p
 with the TIMELINE dock up, one does), the heading says which are showing, such as `1-2 OF 3`, and
 its ◀ ▶ buttons page through the rest, so every listed take stays usable. With no room for even one row, the heading still says
 how many there are. The count comes from the room the rest of the summary leaves, not from the rows
@@ -116,11 +115,11 @@ mirv_filmmaker render import <n>         start from take n's settings
 ```
 
 The workspace state JSON carries `sound` (`on`, `volume`) and `takes` (the listed rows) for the
-panel (`CameraEditorRenderJs.h`).
+native Render workspace.
 
 ## The After Effects camera
 
-With the camera sidecar on (Passes tab, **After Effects camera**, on by default) a finished take also
+With the camera sidecar on (Output tab, EXTRAS, **After Effects camera**, on by default) a finished take also
 holds `camera_aftereffects.jsx`. File > Scripts > Run Script File in After Effects makes a comp the
 render's size, frame rate and length, with the take's camera keyed on every frame. The rendered plates
 go in at frame 0, and 3D layers then sit in the shot with no 3D camera track. It works for every camera
@@ -143,6 +142,34 @@ mirv_filmmaker render pass aescale <0.01..100>
 mirv_filmmaker render pass aeorigin 0|1
 ```
 
+## camera.json
+
+Every completed take also holds `camera.json`, for Blender, Nuke, USD and other tools that are not
+After Effects. It is written only when the take completes, so a cancelled or failed take has none. It
+lists every written frame in order with its demo tick and time, the camera position, angles and FOV, and
+two row-major 4x4 matrices: `view` maps Source world points (x forward, y left, z up) into OpenGL camera
+space (+x right, +y up, looking down -z), and `projection` is an OpenGL perspective with the picture's
+real horizontal FOV and aspect, and the depth pass's near and far, so it lines up with the depth frames.
+`clip = projection * view * [x, y, z, 1]`. The header carries the size, frame rate, frame count, near and
+far. Both matrices come from `Render/CameraExportMath.h` (`ViewMatrix`, `ProjectionMatrix`), and the
+manifest names the file as `cameraMatrices`.
+
+## Frame timing
+
+A frame's time in `frames.csv` and `camera.json` is the demo position the frame is drawn at: the
+fractional demo clock (`Movie/DemoClockMath.h`) the engine moves players with, divided by the tick rate.
+Its tick is the whole tick that position is in. A Camera Path render evaluates its camera on the same
+clock, which is also the one live path playback follows, so a cut or a key lands on the frame whose
+world reaches its tick, as it does in the preview (`Render/RenderCaptureMath.h`).
+
+The recorder does not keep every engine frame. It counts a frame when the render thread prepares it,
+one main-thread frame after the camera was set, and now and then it skips one (38 of 40 in the
+2026-12-06 measurement). Each row is written when the count grows, with the previous frame's camera and
+demo position, so the rows match the video frame for frame, skips included.
+
+The JOB column's FRAMES row reads the count the job will write (`framesExact` in the render state,
+`RenderRange::FrameCount`), and LENGTH is the finished video's running time at that count.
+
 ## The render queue
 
 The JOB column's **+ QUEUE** copies every setting on screen into a queued shot: the In / Out as ticks,
@@ -163,15 +190,15 @@ mirv_filmmaker render queue start | stop
 
 ## The kill feed
 
-CS2 draws the kill feed (its death notices). The Passes tab's **KILL FEED** section shapes it for a
-movie, live and in renders (`Movie/KillFeed.cpp`, applied to CS2's notices in `CameraTimelineJs.h`):
+CS2 draws the kill feed (its death notices). The Output tab's **KILL FEED** section shapes it for a
+movie, live and in renders (`Movie/KillFeed.cpp`, applied to CS2's notices in `Movie/GameplayHudPatchJs.h`):
 
 - **A name per player.** Each player of the demo has a field: type a name and press Enter, and every
   notice with them shows it. × puts the real name back. Quotes, semicolons and angle brackets are left
   out of a typed name.
 - **Only the watched player.** Keeps only the notices the watched player is in, as attacker, assister
   or victim, for a POV edit.
-- **Kill feed** (under GAME HUD). With No HUD, the clean plate keeps the feed. In-game and Full HUD
+- **Kill feed** (Output tab, EXTRAS). With No HUD, the clean plate keeps the feed. In-game and Full HUD
   always carry it. A No HUD plate is normally taken before the UI draws, so with the feed kept the
   Beauty · Everything plate is taken after it instead, like In-game, with every other HUD panel hidden
   (`HudPlate` in `RenderTypes.h`). It reuses CS2's own `cl_drawhud_force_deathnotices` path, and that
@@ -214,7 +241,7 @@ See [the CS:S render contract](../source/README.md#render-workspace) for formats
 
 - `ctest -R RenderTakeImportMathTests` for the manifest mapping, `ctest -R RenderWriterFailureMathTests`
   for the failure text.
-- In the mockup's Render tab, the SOUND chip, the WHEN THE RENDER ENDS section and the PREVIOUS
+- In the mockup's Render tab, the WHEN THE RENDER ENDS section and the PREVIOUS
   RENDERS rows follow the fixture state (`UiMockup/shim/state.js`, `commands.js`).
 - In game: finish a short job and hear the rising chime, fail or cancel one and check the falling
   chime or silence, then Use the new row and check that range, camera and passes match it.

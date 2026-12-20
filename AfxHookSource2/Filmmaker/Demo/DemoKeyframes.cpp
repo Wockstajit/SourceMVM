@@ -398,6 +398,35 @@ std::wstring DemoKeyframes_ReadyPath(const std::wstring& demoPath) {
 
 bool DemoKeyframes_HelperAvailable() { return !FindKeyframesExe().empty(); }
 
+void DemoKeyframes_EmbedConvertedSeekPoints(const std::wstring& demoPath) {
+	const std::wstring exe = FindKeyframesExe();
+	if (exe.empty()) return;
+	bool expected = false;
+	if (!g_busy.compare_exchange_strong(expected, true)) return;
+	struct ReleaseBuildSlot { ~ReleaseBuildSlot() { g_busy.store(false); } } release;
+	const unsigned long long bytes = FileSize(demoPath);
+	ULARGE_INTEGER disk{};
+	if (!GetDiskFreeSpaceExW(demoPath.substr(0, demoPath.find_last_of(L"\\/")).c_str(), &disk, nullptr, nullptr))
+		disk.QuadPart = ~0ull;
+	MEMORYSTATUSEX memory{ sizeof(memory) };
+	if (!GlobalMemoryStatusEx(&memory)) memory.ullAvailPageFile = ~0ull;
+	if (!KeyframeHelperBudget::WhyNotEnough(bytes, disk.QuadPart, memory.ullAvailPageFile).empty()) return;
+
+	// Two seconds between native keyframes bounds the seek on first playback while keeping
+	// the port compact. The existing background builder can still add the denser editor grid.
+	const std::wstring temp = demoPath + L".seek.part";
+	const std::wstring log = demoPath + L".seek.log";
+	const int code = RunHelper(exe, L"-interval 128 -verify-every 16 \"" + demoPath + L"\" \"" + temp + L"\"", log,
+		KeyframeHelperBudget::HardCapBytes(bytes), KeyframeHelperBudget::SoftLimitMB(bytes));
+	if (code != 0 || !ReadDemoHeader(temp).ok || FileSize(temp) < bytes ||
+		!MoveFileExW(temp.c_str(), demoPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileW(temp.c_str());
+		advancedfx::Warning("mirv_filmmaker: could not write seek points into the converted demo (exit %d).\n", code);
+		return;
+	}
+	DeleteFileW(log.c_str());
+}
+
 // ONE COPY. Every keyframed copy is ~1.8x its demo and nothing ever removed them, so a few weeks
 // of demos held gigabytes of copies the user never asked for, and a three-copy LRU still held two
 // copies nobody had open. Only the demo being opened keeps one; a demo whose copy was deleted

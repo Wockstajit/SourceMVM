@@ -406,7 +406,52 @@ const char* NameForSteamId(uint64_t steamId) {
 	return nullptr;
 }
 
+constexpr int kPaintSeedAttributeId = 7;
+
+// POD-only so the caller can guard it: reads the finish attributes of one embedded item view.
+void ReadFinishAttributes(unsigned char* itemView, int fallbackPaint, int fallbackSeed, float fallbackWear,
+	EconFinish& out) {
+	out.def = (int)*(uint16_t*)(itemView + g_clientDllOffsets.C_EconItemView.m_iItemDefinitionIndex);
+	out.paintKit = ReadItemAttributeInt(itemView, kPaintKitAttributeId, fallbackPaint);
+	out.seed = ReadItemAttributeInt(itemView, kPaintSeedAttributeId, fallbackSeed);
+	out.wear = ReadItemAttributeFloat(itemView, kPaintWearAttributeId, fallbackWear);
+}
+
 } // namespace
+
+bool ReadEconEntityFinish(CEntityInstance* entity, EconFinish& out) {
+	out = EconFinish{};
+	const ClientDllOffsets_t& offsets = g_clientDllOffsets;
+	if (!entity || !g_cosmeticsOffsetsOk || !LooksLikeWeaponEntity(entity))
+		return false;
+	unsigned char* w = (unsigned char*)entity;
+	// The class name is only a heuristic, so an entity that is not a C_EconEntity must fault here
+	// and be skipped.
+	__try {
+		ReadFinishAttributes(w + offsets.C_EconEntity.m_AttributeManager + offsets.C_AttributeContainer.m_Item,
+			*(int32_t*)(w + offsets.C_EconEntity.m_nFallbackPaintKit),
+			*(int32_t*)(w + offsets.C_EconEntity.m_nFallbackSeed),
+			*(float*)(w + offsets.C_EconEntity.m_flFallbackWear), out);
+	} __except (1) {
+		out = EconFinish{};
+		return false;
+	}
+	return out.def > 0 && out.paintKit > 0;
+}
+
+bool ReadPawnGloveFinish(CEntityInstance* pawn, EconFinish& out) {
+	out = EconFinish{};
+	const ClientDllOffsets_t& offsets = g_clientDllOffsets;
+	if (!pawn || !g_cosmeticsOffsetsOk || offsets.C_CSPlayerPawn.m_EconGloves == 0)
+		return false;
+	__try {
+		ReadFinishAttributes((unsigned char*)pawn + offsets.C_CSPlayerPawn.m_EconGloves, 0, 0, 0.0f, out);
+	} __except (1) {
+		out = EconFinish{};
+		return false;
+	}
+	return out.def > 0 && out.paintKit > 0;
+}
 
 std::string BuildCustomizeTargetJson(int pawnIndex) {
 	CEntityInstance* pawn = EntityFromIndex(pawnIndex);

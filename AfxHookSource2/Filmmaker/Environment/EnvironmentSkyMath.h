@@ -27,11 +27,11 @@ inline constexpr int kViewSteps = 16, kLightSteps = 8;
 // the reference sky, 0 a clear deep blue, 2 a milky one.
 inline float MieScale(float haze) { return (std::max)(haze, 0.f) / .4f; }
 // The moonlit sky is the same scattering lit by the moon (Jensen et al.), much dimmer than sunlight.
-inline constexpr float kMoonSkyScale = .07f;
-// The night floor (airglow and starlight) is the previous procedural sky's night gradient.
+inline constexpr float kMoonSkyScale = .025f;
+// The night floor (airglow and starlight): deep indigo-black zenith with subtle horizon airglow.
 inline Vec3 NightFloor(float rayZ) {
     const float h = std::pow(std::clamp(rayZ, 0.f, 1.f), .4f);
-    const Vec3 horizon{.018f, .022f, .05f}, zenith{.002f, .004f, .018f};
+    const Vec3 horizon{.007f, .010f, .024f}, zenith{.001f, .002f, .008f};
     return horizon * (1 - h) + zenith * h;
 }
 struct Span { float x, y; };

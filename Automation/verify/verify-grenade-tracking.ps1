@@ -109,7 +109,7 @@ Write-Host '=== Grenade tracking verifier ===' -ForegroundColor Cyan
 Send 'mirv_filmmaker editor on' | Out-Null
 Send 'mirv_filmmaker follow place' | Out-Null
 Send 'mirv_filmmaker follow type grenade' | Out-Null
-Send "mirv_filmmaker editor eval `"`$.CamEditor && `$.CamEditor.setInspectorMode('follow');`"" | Out-Null
+Send 'mirv_filmmaker ui open camera.follow' | Out-Null
 Send 'demo_timescale 4' | Out-Null
 Send 'demo_resume' | Out-Null
 

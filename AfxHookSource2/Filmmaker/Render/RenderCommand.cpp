@@ -7,6 +7,7 @@
 #include "RenderTypes.h"
 #include "RenderRange.h"
 #include "RenderHost.h"
+#include "RenderJob.h"
 #include "RenderSession.h"
 #include "RenderSessionDriver.h"
 #include "RenderValidation.h"
@@ -19,7 +20,9 @@
 #include "../Platform/JsonBuilder.h"   // JsonBuilder::Escape (paths/messages carry backslashes + quotes)
 #include "../Debug/MvmDebugLog.h"
 
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <sstream>
 #include <string>
 
@@ -134,10 +137,10 @@ static bool ResolveRangeForDisplayImpl(RenderRange& out) {
 		return true;
 	}
 	case RenderRangeMode::CameraPathBounds: {
-		const int keys = RenderHost_PathKeyCount();
-		if (keys < 2) return false;
-		out.startTick = RenderHost_PathKeyTick(0);
-		out.endTickExclusive = RenderHost_PathKeyTick(keys - 1) + 1;
+		int first = 0, last = 0;
+		if (!RenderHost_PathPlayRange(first, last)) return false;
+		out.startTick = first;
+		out.endTickExclusive = last + 1;
 		return true;
 	}
 	case RenderRangeMode::SelectedCameraSegment: {
@@ -148,10 +151,7 @@ static bool ResolveRangeForDisplayImpl(RenderRange& out) {
 		return true;
 	}
 	case RenderRangeMode::CurrentRound:
-		// Round boundaries live in the native demo bar's round markers; the timeline JS
-		// resolves the span and pushes it back through "render setrange". Until then the
-		// stored ticks are whatever was last pushed (invalid while still 0/0).
-		return s_range.Valid();
+		return RenderHost_CurrentRound(out);
 	case RenderRangeMode::CustomTicks:
 		return s_range.Valid();
 	}
@@ -187,8 +187,9 @@ static RenderValidationResult ValidateCurrentJob() {
 	RenderCameraPathCoverage coverage;
 	coverage.resolved = true;
 	coverage.keyCount = RenderHost_PathKeyCount();
-	if (coverage.keyCount >= 2)
-		RenderHost_PathCoverage(coverage.firstTick, coverage.lastTick);
+	// A cut edit plays while the camera being edited has fewer than two keys: it still covers its span.
+	if (RenderHost_PathPlayRange(coverage.firstTick, coverage.lastTick) && coverage.keyCount < 2)
+		coverage.keyCount = 2;
 	// Validate against the capture rate (= output fps). Frame count is ticks * fps / tickRate.
 	RenderValidationResult result = RenderValidate(s_range, s_camera, s_extension,
 		RenderCaptureFps(out.fps), RenderHost_TickRate(), coverage);
@@ -239,20 +240,83 @@ const char* Render_GetValidationString() {
 	return result.Token();
 }
 
+namespace {
+
+// While `mvm_debug` runs, times each piece of Render_BuildStateJson and logs the average and worst per
+// piece every 5 seconds ("ui.render.state"), plus one line at once for any call over 8 ms, so a slow
+// piece is named in the log instead of guessed at.
+struct StateProbe {
+	static constexpr int kPieces = 9;
+	static constexpr const char* kNames[kPieces] = { "range", "bounds", "sizes", "validate", "core", "takes",
+		"queue", "killfeed", "matte" };
+	bool on = false;
+	std::chrono::steady_clock::time_point start, last;
+	double lap[kPieces] = {};
+
+	void Begin() {
+		on = MvmDebugLog_Active();
+		if (on) start = last = std::chrono::steady_clock::now();
+	}
+	void Lap(int i) {
+		if (!on) return;
+		const auto now = std::chrono::steady_clock::now();
+		lap[i] = std::chrono::duration<double, std::micro>(now - last).count();
+		last = now;
+	}
+	void End() {
+		if (!on) return;
+		static double s_sum[kPieces] = {}, s_worst[kPieces] = {};
+		static int s_calls = 0;
+		static auto s_since = std::chrono::steady_clock::now();
+		static auto s_slowAt = std::chrono::steady_clock::time_point();
+		const double total = std::chrono::duration<double, std::micro>(last - start).count();
+		std::string pieces;
+		char buf[48];
+		for (int i = 0; i < kPieces; ++i) {
+			s_sum[i] += lap[i];
+			if (lap[i] > s_worst[i]) s_worst[i] = lap[i];
+			snprintf(buf, sizeof(buf), " %s=%.0f", kNames[i], lap[i]);
+			pieces += buf;
+		}
+		++s_calls;
+		if (total > 8000.0 && last - s_slowAt > std::chrono::seconds(1)) {
+			s_slowAt = last;
+			MvmDebugLog_LinefAlways("ui.render.state.slow", "total=%.0fus%s", total, pieces.c_str());
+		}
+		if (last - s_since < std::chrono::seconds(5)) return;
+		pieces.clear();
+		for (int i = 0; i < kPieces; ++i) {
+			snprintf(buf, sizeof(buf), " %s=%.0f/%.0f", kNames[i], s_sum[i] / s_calls, s_worst[i]);
+			pieces += buf;
+			s_sum[i] = s_worst[i] = 0.0;
+		}
+		MvmDebugLog_LinefAlways("ui.render.state", "%d calls, avg/worst us:%s", s_calls, pieces.c_str());
+		s_calls = 0;
+		s_since = last;
+	}
+};
+
+} // namespace
+
 // The whole render-workspace state as one JSON object, for the Camera Editor state bridge.
 // Lives here rather than in CameraEditorHud so the HUD file does not have to know the render
 // model's field set (it already carries camera path, follow, cosmetics and debug blocks).
 std::string Render_BuildStateJson() {
+	StateProbe probe;
+	probe.Begin();
 	RenderRange resolved;
 	const bool resolvedOk = Render_ResolveRangeForDisplay(resolved);
+	probe.Lap(0);
 	int demoStart = -1, demoEnd = -1;
 	Render_GetDemoBounds(demoStart, demoEnd);
+	probe.Lap(1);
 	const RenderOutputSettings& out = RenderOutputSettingsRef();
 	unsigned sceneW = 0, sceneH = 0;
 	int monitorW = 0, monitorH = 0, reshade = 0;
 	RenderHost_PictureState(sceneW, sceneH, monitorW, monitorH, reshade);
 	const RenderPasses& passes = RenderPassesRef();
 	const RenderValidationResult v = ValidateCurrentJob();
+	probe.Lap(3);
 
 	std::ostringstream o;
 	o << "{"
@@ -274,6 +338,9 @@ std::string Render_BuildStateJson() {
 		<< ",\"fatalCount\":" << v.FatalCount()
 		<< ",\"warnCount\":" << v.WarningCount()
 		<< ",\"firstFatal\":" << JsonQuote(v.FirstFatal())
+		// The exact count the job will write (RenderSessionDriver: range.FrameCount at the job's 64-tick
+		// rate), so the JOB column's FRAMES and video length are what Start produces, not an estimate.
+		<< ",\"framesExact\":" << (resolvedOk && resolved.Valid() ? resolved.FrameCount(RenderCaptureFps(out.fps), RenderJob{}.tickRate) : 0)
 		<< ",\"out\":{"
 		<< "\"folder\":" << JsonQuote(WideToUtf8(out.folder))
 		<< ",\"folderPending\":" << (RenderOutput_PickFolderPending() ? "true" : "false")
@@ -358,6 +425,7 @@ std::string Render_BuildStateJson() {
 		// The header's SOUND chip and the OUTPUT tab's volume (RenderDoneSound.h).
 		<< ",\"sound\":{\"on\":" << (RenderDoneSound_Enabled() ? "true" : "false")
 		<< ",\"volume\":" << RenderDoneSound_Volume() << "}";
+	probe.Lap(4);
 	RenderTakeHistory_AppendJson(o);
 	RenderHost_AppendStateJson(o); // CS2: the render queue, the KILL FEED names and filter, the selected player
 	o << "}";
@@ -403,7 +471,6 @@ static void PrintHelp(const char* cmd) {
 		"%s render range full|round|path|segment|custom <start> <endExcl>\n"
 		"%s render in <tick> - set render in point.\n"
 		"%s render out <tick> - set render out point.\n"
-		"%s render setrange <start> <endExcl> - store resolved ticks without changing the mode.\n"
 		"%s render clearrange - clear render range.\n"
 		"%s render validate  - validate current render job.\n"
 		"%s render camera current|pov|thirdperson|free|path|follow\n"
@@ -447,14 +514,14 @@ static void RunSoundCommand(int argc, advancedfx::ICommandArgs* args, const char
 
 // Range = the camera path's first key to its last. False (range untouched) without 2+ keys.
 static bool SetCameraPathRange(const char* cmd) {
-	const int keys = RenderHost_PathKeyCount();
-	if (keys < 2) {
+	int first = 0, last = 0;
+	if (!RenderHost_PathPlayRange(first, last)) {
 		advancedfx::Warning("%s: Camera Path Bounds needs 2+ camera keys (place them with K).\n", cmd);
 		return false;
 	}
 	s_range.mode = RenderRangeMode::CameraPathBounds;
-	s_range.startTick = RenderHost_PathKeyTick(0);
-	s_range.endTickExclusive = RenderHost_PathKeyTick(keys - 1) + 1;
+	s_range.startTick = first;
+	s_range.endTickExclusive = last + 1;
 	advancedfx::Message("%s: range CameraPathBounds (%d .. %d).\n",
 		cmd, s_range.startTick, s_range.endTickExclusive - 1);
 	return true;
@@ -481,12 +548,18 @@ static void RunRangeCommand(int argc, advancedfx::ICommandArgs* args, const char
 		}
 	} else if (0 == _stricmp(mode, "round")) {
 		s_range.mode = RenderRangeMode::CurrentRound;
-		// Zero the ticks: the timeline JS resolves the current round from the native round
-		// markers and pushes it back via "render setrange" (see CameraTimelineJs). Starting
-		// invalid keeps stale ticks from another mode posing as the round span.
-		s_range.startTick = 0;
-		s_range.endTickExclusive = 0;
-		advancedfx::Message("%s: range CurrentRound (resolves from the timeline round markers).\n", cmd);
+		// The span resolves from the playhead and the demo scan's rounds whenever it is read;
+		// the stored ticks only show the round it is in now.
+		RenderRange now;
+		if (ResolveRangeForDisplayImpl(now)) {
+			s_range.startTick = now.startTick;
+			s_range.endTickExclusive = now.endTickExclusive;
+			advancedfx::Message("%s: range CurrentRound (%d .. %d).\n", cmd, now.startTick, now.endTickExclusive - 1);
+		} else {
+			s_range.startTick = 0;
+			s_range.endTickExclusive = 0;
+			advancedfx::Warning("%s: range CurrentRound: the playhead is not in a round yet (or the round scan is still running).\n", cmd);
+		}
 	} else if (0 == _stricmp(mode, "path")) {
 		if (SetCameraPathRange(cmd) && s_camera != RenderCameraSource::CameraPath) {
 			// Rendering the path's span means rendering the path.
@@ -655,8 +728,9 @@ static void RunCameraCommand(int argc, advancedfx::ICommandArgs* args, const cha
 	Render_ApplyCameraSourceLive(s_camera, cmd);
 	advancedfx::Message("%s: camera source=%d\n", cmd, (int)s_camera);
 	// Playing the path renders the path's span, unless a piece of it is already chosen.
+	int pathFirst = 0, pathLast = 0;
 	if (s_camera == RenderCameraSource::CameraPath && PathCameraTakesPathRange(s_range.mode)
-		&& RenderHost_PathKeyCount() >= 2)
+		&& RenderHost_PathPlayRange(pathFirst, pathLast))
 		SetCameraPathRange(cmd);
 }
 
@@ -812,7 +886,7 @@ static void RunPassCommand(int argc, advancedfx::ICommandArgs* args, const char*
 	if (argc < 4) {
 		PrintPasses(cmd);
 		advancedfx::Message(
-			"%s render pass add|remove|toggle <beauty|depth|normal|key> <all|worldplayers|world|players|gun>\n"
+			"%s render pass add|remove|toggle <beauty|depth|normal|key|matte> <all|worldplayers|world|players|player|gun|nofx>\n"
 			"%s render pass clear                   - no passes (a job needs at least one).\n"
 			"%s render pass key <r> <g> <b>         - isolation background colour, 0-255.\n"
 			"%s render pass depth <near> <far>      - depth: white at near, black at far (units).\n"
@@ -832,7 +906,7 @@ static void RunPassCommand(int argc, advancedfx::ICommandArgs* args, const char*
 	if (0 == _stricmp(sub, "add") || 0 == _stricmp(sub, "remove") || 0 == _stricmp(sub, "toggle")) {
 		PassConfig pc;
 		if (argc < 6 || !PassTypeFromToken(args->ArgV(4), pc.type) || !VisibleElementsFromToken(args->ArgV(5), pc.elements)) {
-			advancedfx::Warning("usage: %s render pass %s <beauty|depth|normal|key> <all|worldplayers|world|players|gun>\n", cmd, sub);
+			advancedfx::Warning("usage: %s render pass %s <beauty|depth|normal|key|matte> <all|worldplayers|world|players|player|gun|nofx>\n", cmd, sub);
 			return;
 		}
 		if (!PassAllowed(pc)) {
@@ -875,6 +949,9 @@ static void RunPassCommand(int argc, advancedfx::ICommandArgs* args, const char*
 			p.preview = PassConfig{};
 		} else if (argc < 6 || !PassTypeFromToken(val, pc.type) || !VisibleElementsFromToken(args->ArgV(5), pc.elements)) {
 			advancedfx::Warning("usage: %s render pass preview <beauty|depth|normal|key> <all|worldplayers|world|players> | off\n", cmd);
+			return;
+		} else if (pc.elements == VisibleElements::WithoutEffects) {
+			advancedfx::Warning("%s: Without effects is available during capture only.\n", cmd);
 			return;
 		} else if (pc != PassConfig{} && std::find(p.passes.begin(), p.passes.end(), pc) == p.passes.end()) {
 			// The live view only ever shows a pass the job renders.
@@ -1006,27 +1083,6 @@ void Render_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 		s_customInTick = -1;
 		s_customOutTickExclusive = -1;
 		advancedfx::Message("%s: render range cleared.\n", cmd);
-	} else if (0 == _stricmp(sub, "setrange")) {
-		// Store concrete ticks WITHOUT changing the mode. The timeline JS uses this to push
-		// the CurrentRound span it resolved from the native round markers back into C++ state.
-		if (argc < 5) {
-			advancedfx::Warning("usage: %s render setrange <startTick> <endTickExclusive>\n", cmd);
-			return;
-		}
-		s_range.startTick = atoi(args->ArgV(3));
-		s_range.endTickExclusive = atoi(args->ArgV(4));
-		// CameraTimelineJs re-pushes this while the round highlight is live, so log only real
-		// changes. A round span that never lands, or lands then gets overwritten by a stale
-		// push, is exactly what this line is for.
-		if (MvmDebugLog_Active()) {
-			static int s_lastStart = -999, s_lastEnd = -999;
-			if (s_range.startTick != s_lastStart || s_range.endTickExclusive != s_lastEnd) {
-				s_lastStart = s_range.startTick; s_lastEnd = s_range.endTickExclusive;
-				MvmDebugLog_Linef("ui.render.setrange", "pushback mode=%d ticks=%d..%d valid=%d",
-					(int)s_range.mode, s_range.startTick, s_range.endTickExclusive,
-					s_range.Valid() ? 1 : 0);
-			}
-		}
 	} else if (0 == _stricmp(sub, "validate")) {
 		RunValidateCommand(cmd);
 	} else if (0 == _stricmp(sub, "camera")) {

@@ -93,7 +93,7 @@ int SpawnParticleAt(const char* name, const float* position);
 // particles/filmmaker/money/), not inside a mode pack: it is an independent toggle that
 // composes with any FxMode. It is also the one effect kept from the retired CS:GO Povarehok
 // mod through the 2026-09-01 Insurgency 2 rebake, because Insurgency ships no money burst.
-// Keep in sync with MONEY_ROOT_SYSTEM in FX/tools/extract-povarehok-money.py.
+// Keep in sync with MONEY_ROOT_SYSTEM in Python/fx/extract-povarehok-money.py.
 constexpr const char* kMoneyBurst = "particles/filmmaker/money/impact_fxmoney/impact_helmet_headshot.vpcf";
 
 // On-mode Insurgency impacts keep the flying smoke-ribbon children on this many of every

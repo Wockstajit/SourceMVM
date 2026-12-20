@@ -35,6 +35,8 @@ enum class Pending { None, Pause, Resume, Step, Seek };
 bool g_active = false;
 bool g_released = false;
 bool g_settled = false;      // released and the settle seek went out (DemoScrubMath.h)
+int g_releaseLeadTicks = kScrubSettleLeadTicks;
+int g_demoReleaseLeadTicks = kScrubSettleLeadTicks;
 double g_target = 0.0;
 bool g_draggingBack = false; // the drag's last move went backward (DemoScrubMath.h: hold, never glide forward)
 // The preview shows its last settled frame from a seek until the world has been played into and
@@ -52,6 +54,7 @@ Pending g_pending = Pending::None;
 int g_busyFrames = 0;
 int g_expectTick = -1;
 bool g_repaused = false;     // a seek landed playing and demo_pause was sent once
+int g_seekResumeTick = -1;  // last packet-processing boundary a paused forward seek hit
 int g_seekFrom = -1;         // the tick a pending seek started from (JudgeSeek)
 int g_playingFrames = 0;     // frames in a row the pending command has seen the demo playing
 int g_heldFrames = 0;        // frames in a row the tick has not changed while it is pending
@@ -71,6 +74,9 @@ int g_stillFrames = 0;
 // looping: a tick or two off beats replaying the same ticks over and over.
 constexpr int kMaxReaims = 3;
 int g_reaims = 0;
+// A release that keeps asking for seeks is looping (whatever the reason): one log had 6626 seeks to
+// one tick in 2.5 minutes. Past the limit the scrub lands where it is.
+int g_releaseSeeks = 0;
 bool g_serving = false;      // the last frame was shown from the scrub frame cache (for the log)
 bool g_dragSawMouseDown = false;
 int g_dragMouseUpFrames = 0;
@@ -101,6 +107,7 @@ void Begin() {
 	g_busyFrames = 0;
 	g_seeks = g_steps = g_plays = 0;
 	g_reaims = 0;
+	g_releaseSeeks = 0;
 	g_stillFrames = 0; g_prevNow = -1.0;
 	g_dragSawMouseDown = PrimaryMouseDown();
 	g_dragMouseUpFrames = 0;
@@ -108,15 +115,17 @@ void Begin() {
 	g_timescale = ScrubHost_UserTimescale();
 	g_keyframed = ScrubHost_FastRestores(); // per scrub, not per frame: resolving the playing file is not free
 	g_landsPast = ScrubHost_SeekLandsPast();
+	g_demoReleaseLeadTicks = ScrubHost_ReleaseLeadTicks();
 	Log("begin now=%.3f wasPlaying=%d keyframed=%d", now, g_wasPlaying ? 1 : 0, g_keyframed ? 1 : 0);
 }
 
-void Finish(double now) {
+void Finish(double now, bool paused) {
 	// Back to the user's own speed, and play if they were playing.
 	ScrubHost_RestoreUserTimescale();
-	if (g_wasPlaying) ScrubHost_Resume();
+	if (g_wasPlaying && paused) ScrubHost_Resume();
+	else if (!g_wasPlaying && !paused) ScrubHost_Pause();
 	// Landed on a cached tick: keep showing the recorded take's frame there (ScrubFrameCache_Park).
-	else if (g_released) ScrubFrameCache_Park(ScrubGoal(g_target, true));
+	if (!g_wasPlaying && g_released) ScrubFrameCache_Park(ScrubGoal(g_target, true));
 	Log("done now=%.3f target=%.3f seeks=%d steps=%d plays=%d resumed=%d", now, g_target, g_seeks, g_steps,
 		g_plays, g_wasPlaying ? 1 : 0);
 	g_active = false;
@@ -134,6 +143,7 @@ void Issue(Pending pending, int expectTick, int fromTick = -1) {
 	g_pendingTick = -1;
 	g_expectTick = expectTick;
 	g_repaused = false;
+	g_seekResumeTick = -1;
 }
 
 } // namespace
@@ -167,6 +177,15 @@ void DemoScrub_Release(double tick, bool resume) {
 	g_target = tick;
 	g_released = true;
 	g_reaims = 0; // a new destination gets its own retries
+	g_releaseSeeks = 0;
+	g_releaseLeadTicks = g_demoReleaseLeadTicks;
+}
+
+void DemoScrub_RestorePlayback(int tick, bool playing, int leadTicks) {
+	DemoScrub_Release((double)tick, playing);
+	if (!g_active) return;
+	g_wasPlaying = playing;
+	g_releaseLeadTicks = leadTicks;
 }
 
 bool DemoScrub_Active() { return g_active; }
@@ -203,6 +222,7 @@ void DemoScrub_RunFrame() {
 		} else if (ShouldAutoReleaseDrag(g_dragSawMouseDown, false, ++g_dragMouseUpFrames)) {
 			Log("auto-release stuck drag at %.3f (sawDown=%d upFrames=%d)", g_target, g_dragSawMouseDown ? 1 : 0, g_dragMouseUpFrames);
 			g_released = true;
+			g_releaseLeadTicks = g_demoReleaseLeadTicks;
 			g_reaims = 0;
 			ScrubHost_EndPlayheadScrub();
 		}
@@ -269,18 +289,21 @@ void DemoScrub_RunFrame() {
 				// second overshoot just past the goal is where the step lands, so stay there.
 				const bool overshot = tick > g_expectTick + 1 && tick - g_target <= 4.0;
 				if (g_released && overshot && g_reaims >= 1) {
-					if (!paused) ScrubHost_Pause();
 					Log("step overshot again: landing at %d (goal %.0f)", tick, g_target);
-					Finish(now);
+					Finish(tick, paused);
 					return;
 				}
 				if (g_released && ++g_reaims > kMaxReaims) {
-					if (!paused) ScrubHost_Pause();
 					Log("giving up after %d re-aims: landing at %d", g_reaims - 1, tick);
-					Finish(now);
+					Finish(tick, paused);
 					return;
 				}
 				break;
+			}
+			// The player can stop advancing at the step limit before its paused bit changes.
+			if (!paused && !g_repaused && tick >= g_expectTick && g_busyFrames >= kMinBusyFrames) {
+				ScrubHost_Pause();
+				g_repaused = true;
 			}
 			landed = stopped && tick >= g_expectTick - 1;
 			break;
@@ -288,6 +311,11 @@ void DemoScrub_RunFrame() {
 			// A seek must land ON its tick (+/-1): mid-replay a backward seek reads the OLD tick,
 			// paused, which is past the target and not a landing.
 			const bool there = tick >= g_expectTick - 1 && tick <= g_expectTick + g_landsPast;
+			if (g_seekResumeTick < tick && SeekNeedsResume(g_seekFrom, g_expectTick, tick, paused, g_heldFrames)) {
+				ScrubHost_Resume();
+				g_seekResumeTick = tick;
+				Log("continuing paused seek at %d (expect %d)", tick, g_expectTick);
+			}
 			// The seek command does not include demo_pause: it toggles, and sent while the demo is
 			// still paused it starts playback (timeline/graph reports 2026-10-13: any time change
 			// plays the demo). A seek that lands playing (something resumed the demo meanwhile) is
@@ -307,9 +335,8 @@ void DemoScrub_RunFrame() {
 				g_pending = Pending::None;
 				if (g_released) g_settled = false; // the settle seek did not happen: do it again
 				if (g_released && ++g_reaims > kMaxReaims) {
-					if (!paused) ScrubHost_Pause();
 					Log("giving up after %d re-aims: landing at %d", g_reaims - 1, tick);
-					Finish(now);
+					Finish(tick, paused);
 					return;
 				}
 				break;
@@ -321,8 +348,13 @@ void DemoScrub_RunFrame() {
 		}
 		const int minFrames = (g_pending == Pending::Resume || g_pending == Pending::Pause) ? 1 : kMinBusyFrames;
 		if ((landed && g_busyFrames >= minFrames) || g_busyFrames >= kMaxBusyFrames) {
-			if (!landed)
+			if (!landed) {
 				Log("command timed out (kind %d) tick=%d expect=%d paused=%d", (int)g_pending, tick, g_expectTick, paused ? 1 : 0);
+				if (g_released && ++g_reaims > kMaxReaims) {
+					Finish(tick, paused);
+					return;
+				}
+			}
 			const bool backStepLanded = landed && g_pending == Pending::Step && g_draggingBack && !g_released;
 			g_pending = Pending::None;
 			if (backStepLanded && !servingDrag) {
@@ -354,6 +386,7 @@ void DemoScrub_RunFrame() {
 	ScrubInput in;
 	in.target = g_target;
 	in.now = now;
+	in.demoTick = tick;
 	in.paused = paused;
 	in.released = g_released;
 	in.settled = g_settled;
@@ -364,6 +397,7 @@ void DemoScrub_RunFrame() {
 	if (!in.draggingBack) g_needsPlayIn = false; // forward drags glide; a release settles by itself
 	in.restoredNotPlayed = g_needsPlayIn;
 	in.seekLandsPast = g_landsPast;
+	in.releaseLeadTicks = g_releaseLeadTicks;
 	const ScrubDecision d = DecideScrub(in);
 	// Hold from a seek through its play-in step and pauses; let go when the world glides (those
 	// frames are played) or when there is nothing left to do.
@@ -393,6 +427,11 @@ void DemoScrub_RunFrame() {
 		Log("step %d ticks at %.2fx from %.3f target=%.3f released=%d", d.ticks, d.timescale, now, g_target, g_released ? 1 : 0);
 		break;
 	case ScrubAction::Seek:
+		if (g_released && ++g_releaseSeeks > kMaxReaims + 1) {
+			Log("settle seek limit reached: landing at %d (goal %.0f)", tick, g_target);
+			Finish(tick, paused);
+			return;
+		}
 		// Always from a paused demo (DecideScrub pauses first), and a paused seek lands paused on
 		// its tick either way (DemoScrubMath.h). A forward seek used to resume first; the world
 		// then played on past every click, the seek was judged lost two ticks past its target,
@@ -406,7 +445,7 @@ void DemoScrub_RunFrame() {
 		Log("seek %d from %.3f target=%.3f released=%d", d.seekTick, now, g_target, g_released ? 1 : 0);
 		break;
 	case ScrubAction::Done:
-		Finish(now);
+		Finish(tick, paused);
 		break;
 	default:
 		break;

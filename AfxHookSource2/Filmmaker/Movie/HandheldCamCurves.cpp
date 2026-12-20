@@ -1,6 +1,6 @@
 // GENERATED FILE -- DO NOT EDIT BY HAND.
 //
-// Regenerate with:  python FX/tools/convert-shakify-curves.py
+// Regenerate with:  python Python/fx/convert-shakify-curves.py
 // Source:           reference/gmod-fx/camera-shakify/lua/autorun/sh_camerashakify_data.lua
 //
 // Baked handheld-camera motion curves for HandheldCam.h (the "curve" layer).

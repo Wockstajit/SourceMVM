@@ -7,7 +7,6 @@
 #include "Filmmaker/Debug/MvmDebugLog.h"
 #include "Filmmaker/MouseCapture.h"
 #include "Filmmaker/Movie/CameraRuntimeInternal.h"
-#include "Filmmaker/Panorama/ConfigHud.h"
 #include "Filmmaker/Window/WindowResize.h"
 #include "Filmmaker/Takes/Takes.h" // NoteKeyRepeat
 #include "Filmmaker/EasterEggs/EasterEggs.h"
@@ -17,31 +16,29 @@
 #include "Filmmaker/Input/Keybinds.h"
 #include "Filmmaker/Movie/CameraBridge.h"
 #include "Filmmaker/Onboarding/Onboarding.h" // Onboarding_BlocksClick: linear tutorial steps
+#include "Filmmaker/Ui/Host/NativeUiHost.h" // NativeUi_ConfigUp (wheel log)
+#include "Filmmaker/Ui/Host/UiInput.h"// the native UI takes presses on its panels and typing in its fields
 
 #include <atomic>
 
 // The free cam is being steered with the mouse -- the mouse is the game's, and no filmmaker surface
-// (timeline / editor UI mode, marker menu, graph editor, Customize, console) wants a cursor. It
+// (marker menu, console, the live panel) wants a cursor. It
 // re-centres the pointer every frame to measure the movement, so a visible arrow sits jittering in
 // the middle of the shot.
 static bool MouseSteeredCamera() {
 	return Filmmaker::CameraBridge_GetFreeCamEnabled()
 		&& !Filmmaker::MouseCapture_IsFree()
 		&& !Filmmaker::LiveFxMenu_WantsGameMouseReleased()
-		&& !Filmmaker::CameraTimeline_WantsCursor()
 		&& !Filmmaker::MarkerMenu_WantsCursor()
-		&& !Filmmaker::GraphEditorExperiment_WantsCursor()
-		&& !Filmmaker::CameraEditor_CustomizeModalOpen()
 		&& !Filmmaker::UiInputGate_Active();
 }
 
-// A click on a workspace in UI mode is the panel's (a keyframe's right-click menu died when the
-// click took the mouse for CS2). A click into the preview switches to GAME mode first
-// (MovieMode::OnUiClick), which captures the mouse there. Kept here, not in the shared
-// MouseCapture.cpp, because these panels exist only in the CS2 hook.
+bool WindowInputHooks_MouseSteersCamera() { return MouseSteeredCamera(); }
+
+// A click while the marker menu is open is the menu's. Kept here, not in the shared
+// MouseCapture.cpp, because the menu exists only in the CS2 hook.
 static void GameClick() {
-	if (Filmmaker::CameraTimeline_WantsCursor() || Filmmaker::MarkerMenu_WantsCursor()
-		|| Filmmaker::CameraEditor_CustomizeModalOpen())
+	if (Filmmaker::MarkerMenu_WantsCursor())
 		return;
 	Filmmaker::MouseCapture_OnGameClick();
 }
@@ -71,7 +68,19 @@ void WindowInputHooks_FilterRawInput(RAWINPUT* raw) {
 	// (MovieMode::OnButtonUp).
 	if (m.usButtonFlags & RI_MOUSE_LEFT_BUTTON_UP) Filmmaker::MovieInput_ButtonUp(0);
 	if (m.usButtonFlags & RI_MOUSE_RIGHT_BUTTON_UP) Filmmaker::MovieInput_ButtonUp(1);
+	// A look-around started on the game picture under the native UI ends here too: the pointer goes
+	// back to the UI (no WM_xBUTTONUP arrives while the game held the mouse).
+	if (m.usButtonFlags & RI_MOUSE_LEFT_BUTTON_UP) Filmmaker::NativeUiInput_OnRawButtonUp(0);
+	if (m.usButtonFlags & RI_MOUSE_RIGHT_BUTTON_UP) Filmmaker::NativeUiInput_OnRawButtonUp(1);
+	if (m.usButtonFlags & RI_MOUSE_MIDDLE_BUTTON_UP) Filmmaker::NativeUiInput_OnRawButtonUp(2);
 	if (!(m.usButtonFlags & RI_MOUSE_WHEEL)) return;
+	// A notch over a native UI panel scrolls the panel (its WM_MOUSEWHEEL): neither CS2 nor the
+	// director gets the raw copy.
+	if (Filmmaker::NativeUiInput_PointerOnUi()) {
+		m.usButtonFlags &= ~(USHORT)RI_MOUSE_WHEEL;
+		m.usButtonData = 0;
+		return;
+	}
 	if (!s_directorOwnsWheel.load(std::memory_order_relaxed)) return;
 	const short delta = (short)m.usButtonData;
 	m.usButtonFlags &= ~(USHORT)RI_MOUSE_WHEEL;
@@ -88,12 +97,9 @@ void WindowInputHooks_MainThreadFrame(bool directorOwnsWheel) {
 	int notches = s_rawWheelNotches.exchange(0);
 	if (!notches || !directorOwnsWheel) return;
 	// A mouse button held = a look-around drag: the notch is the game's wherever CS2 parked the
-	// pointer, so it goes in without a position (MovieMode::OnMouseWheel). Not while the UI owns
-	// the cursor: then the held button is a press on a panel (a row, a slider), the pointer is
-	// where the user put it, and the notch scrolls what is under it instead of switching cameras.
+	// pointer, so it goes in without a position (MovieMode::OnMouseWheel).
 	POINT pt = { -1, -1 };
-	const bool dragging = !Filmmaker::CameraTimeline_WantsCursor()
-		&& ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) || (GetAsyncKeyState(VK_RBUTTON) & 0x8000));
+	const bool dragging = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) || (GetAsyncKeyState(VK_RBUTTON) & 0x8000);
 	if (!dragging) {
 		GetCursorPos(&pt);
 		if (g_UiCursorProbe.hwnd) ScreenToClient(g_UiCursorProbe.hwnd, &pt);
@@ -244,7 +250,7 @@ LRESULT CALLBACK new_Afx_WindowProc(
 	// toggle, no click player-switching, no director hotkeys, no MirvInput free-cam look.
 	// Input passes straight through; the menu/overlay handles it itself. See UiInputGate.h.
 	if (uMsg == WM_MOUSEWHEEL && Filmmaker::MvmDebugLog_Active())
-		Filmmaker::MvmDebugLog_Linef("config.input", "wheel delta=%d gated=%d config=%d cursor=%d", GET_WHEEL_DELTA_WPARAM(wParam), int(Filmmaker::UiInputGate_Active()), int(Filmmaker::ConfigHud_Enabled()), int(Filmmaker::CameraTimeline_WantsCursor()));
+		Filmmaker::MvmDebugLog_Linef("config.input", "wheel delta=%d gated=%d config=%d", GET_WHEEL_DELTA_WPARAM(wParam), int(Filmmaker::UiInputGate_Active()), int(Filmmaker::NativeUi_ConfigUp()));
 	if (uMsg == WM_KEYDOWN)
 		Filmmaker::UiInputGate_OnKeyDown((unsigned)wParam, (long long)lParam);
 	// The settings page is waiting for the key of a shortcut being rebound. Ahead of the menu
@@ -264,14 +270,23 @@ LRESULT CALLBACK new_Afx_WindowProc(
 		break;
 	}
 
+	// The native UI (Filmmaker/Ui/Host/UiInput.h): a press on one of its panels, the wheel over one,
+	// and typing while one of its fields is active are its alone. Everything else goes on below
+	// unchanged, so the game picture keeps the free cam, player clicks and director hotkeys.
+	{
+		const bool consoleOpen = g_pGameUIService && g_pGameUIService->Con_IsVisible();
+		long long nativeResult = 0;
+		if (Filmmaker::NativeUiInput_OnWindowMessage(hwnd, uMsg, (unsigned long long)wParam, (long long)lParam, consoleOpen,
+				nativeResult))
+			return (LRESULT)nativeResult;
+	}
+
 	switch(uMsg)
 	{
 	case WM_SETCURSOR:
 		// CS2's relative-input path can immediately reinstall its invisible cursor after
-		// the sidebar has released the mouse. Keep the normal arrow while any filmmaker
-		// cursor surface owns input; Panorama still receives the actual mouse messages.
-		if (!IsResizeHitTest(lParam)
-			&& (Filmmaker::CameraTimeline_WantsCursor() || Filmmaker::MouseCapture_IsFree())) {
+		// the UI has released the mouse. Keep the normal arrow while the mouse is the UI's.
+		if (!IsResizeHitTest(lParam) && Filmmaker::MouseCapture_IsFree()) {
 			SetCursor(LoadCursor(nullptr, IDC_ARROW));
 			return 1;
 		}
@@ -293,29 +308,7 @@ LRESULT CALLBACK new_Afx_WindowProc(
 		}
 		break;
 	case WM_CHAR:
-		// Same queue for the Customize search boxes and the Render workspace's typed number
-		// fields: an in-game HUD Panorama TextEntry never gets real keyboard focus, so we
-		// capture the character here and hand it to the JS ourselves.
-		if(Filmmaker::CameraEditor_CustomizeModalOpen()) {
-			Filmmaker::CameraEditor_CustomizePushChar((unsigned)wParam);
-			return 0;
-		}
-		if(Filmmaker::ConfigHud_TextCaptureActive()) {
-			Filmmaker::ConfigHud_PushChar((unsigned)wParam);
-			return 0;
-		}
-		if(Filmmaker::SceneEditor_TextCaptureActive()) {
-			Filmmaker::SceneEditor_PushChar((unsigned)wParam);
-			return 0;
-		}
-		if(Filmmaker::CameraEditor_TextCaptureActive()) {
-			Filmmaker::CameraEditor_CustomizePushChar((unsigned)wParam);
-			return 0;
-		}
-		if(Filmmaker::GraphEditorExperiment_TextCaptureActive()) {
-			Filmmaker::GraphEditorExperiment_PushChar((unsigned)wParam);
-			return 0;
-		}
+		// Typing in the native UI's fields was taken above (NativeUiInput_OnWindowMessage).
 		if(g_MirvInputEx.m_MirvInput->Supply_CharEvent(wParam, lParam))
 			return 0;
 		break;
@@ -348,9 +341,8 @@ LRESULT CALLBACK new_Afx_WindowProc(
 			const bool hadRaw = wheelDelta != 0 && CancelRawNotch(wheelDelta > 0 ? 1 : -1);
 			if (Filmmaker::MvmDebugLog_Active())
 				Filmmaker::MvmDebugLog_Linef("input.wheel", "message delta=%d (raw copy cancelled=%d)", wheelDelta, hadRaw ? 1 : 0);
-			// A button held = a look-around drag: the notch is the game's (no position, see above),
-			// unless the UI owns the cursor and the button is a press on a panel.
-			if ((keys & (MK_LBUTTON | MK_RBUTTON)) && !Filmmaker::CameraTimeline_WantsCursor()) pt = { -1, -1 };
+			// A button held = a look-around drag: the notch is the game's (no position, see above).
+			if (keys & (MK_LBUTTON | MK_RBUTTON)) pt = { -1, -1 };
 			if(Filmmaker::MovieInput_OnMouseWheel(wheelDelta, shift, ctrl, pt.x, pt.y))
 				return 0;
 		}
@@ -407,14 +399,9 @@ LRESULT CALLBACK new_Afx_WindowProc(
 	case WM_MOUSEMOVE:
 		if (uMsg == WM_MOUSEMOVE) { g_UiCursorProbe.x = (short)LOWORD(lParam); g_UiCursorProbe.y = (short)HIWORD(lParam); g_UiCursorProbe.seq++; }
 		// The second press of a quick double-click arrives as xBUTTONDBLCLK when the window class asks
-		// for it. To the cursor pipe it is a press like any other: the TIMELINE dock's double-click on
-		// a key (GraphEditorJs keyDoubleClick) and a fast second slider press both need it.
+		// for it. To the cursor pipe it is a press like any other.
 		if (uMsg == WM_LBUTTONDBLCLK) { g_UiCursorProbe.lmb = true; g_UiCursorProbe.x = (short)LOWORD(lParam); g_UiCursorProbe.y = (short)HIWORD(lParam); g_UiCursorProbe.seq++; }
 		if (uMsg == WM_RBUTTONDBLCLK) { g_UiCursorProbe.rmb = true; g_UiCursorProbe.x = (short)LOWORD(lParam); g_UiCursorProbe.y = (short)HIWORD(lParam); g_UiCursorProbe.seq++; }
-		if (Filmmaker::CameraEditor_PopupOpen()) {
-			if (uMsg == WM_LBUTTONDBLCLK) { s_uiClickHeld = true; break; }
-			if (uMsg == WM_RBUTTONDBLCLK) { s_uiRightClickHeld = true; break; }
-		}
 		if (g_MirvInputEx.m_MirvInput->Supply_MouseEvent(uMsg, wParam, lParam))
 			return 0;
 		break;

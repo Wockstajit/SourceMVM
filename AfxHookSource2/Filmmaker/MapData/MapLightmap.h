@@ -17,6 +17,9 @@ struct LightmapStats {
     int atlasWidth = 0, atlasHeight = 0, atlasPages = 0;
 };
 
-std::vector<uint8_t> BuildLightmapLayout(const Vpk &package, const PackageSet &resources, const std::string &map, LightmapStats &stats);
+std::vector<uint8_t> BuildLightmapLayout(const Vpk &package, const PackageSet &resources, const std::string &map,
+    LightmapStats &stats);
+std::vector<uint8_t> BuildLightmapCoordinates(const Vpk &package, const PackageSet &resources, const std::string &map,
+    LightmapStats &stats);
 
 } // namespace Filmmaker::MapData

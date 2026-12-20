@@ -96,13 +96,48 @@ R"MVMRES(
     label.style.color = '#7d8688ff';
   }
 
+  // The native UI's Studio tokens (Ui/UiTheme.h), so this dialog reads as the same app as the
+  // filmmaker's own windows. Every value is set inline: the settings context does not resolve every
+  // csgostyles variable, and an unresolved colour renders as red.
+  var TK = {
+    scrim: '#000000b3', panel: '#15171bd9', line: '#ffffff12', rule: '#ffffff0d',
+    btn: '#1c1f24', btnHot: '#23272d', btnDown: '#2a2e35', btnLine: '#ffffff1a',
+    acc: '#6cb6ff', accHot: '#8cc6ff', accDown: '#58a6f0', ink: '#0a1220',
+    field: '#0f1114', fieldHot: '#ffffff26', seg: '#2a2e35',
+    title: '#f3f4f6', label: '#e7e9ec', label2: '#c9cdd3', caption: '#a7adb7', hint: '#8a919c',
+    danger: '#ff8f8f', dangerLine: '#ff6b6b55'
+  };
+  function styleText(label, size, color, weight) {
+    label.style.fontFamily = 'Stratum2, Arial';
+    label.style.fontSize = size + 'px';
+    label.style.fontWeight = weight || 'normal';
+    label.style.letterSpacing = '0px';
+    label.style.color = color;
+  }
+  // Section caption: 11 bold, upper case, tracked 1.3 px.
+  function styleCaption(label) {
+    styleText(label, 11, TK.caption, 'bold');
+    label.style.textTransform = 'uppercase';
+    label.style.letterSpacing = '1.3px';
+  }
+  function rule(parent) {
+    var r = $.CreatePanel('Panel', parent, '', {});
+    r.style.width = '100%'; r.style.height = '1px'; r.style.backgroundColor = TK.rule;
+    return r;
+  }
+  function section(parent) {
+    var s = $.CreatePanel('Panel', parent, '', {});
+    s.style.width = '100%'; s.style.flowChildren = 'down'; s.style.padding = '10px 14px 12px 14px';
+    return s;
+  }
+
   function paintAction() {
     var status = find('MvmResolutionActionStatus');
     if (!status) return;
     status.text = activeCustom
       ? activeCustom.width + ' × ' + activeCustom.height + ' · ' + aspectText(activeCustom.width, activeCustom.height, false)
       : '';
-    status.style.color = '#8bb2d5ff';
+    status.style.color = TK.acc;
     var caption = find('MvmResolutionActionCaption');
     if (caption) caption.text = activeCustom ? T('EDIT CUSTOM…') : T('SET CUSTOM…');
   }
@@ -123,52 +158,77 @@ R"MVMRES(
       var controls = $.CreatePanel('Panel', row, 'MvmResolutionActionControls', {});
       controls.style.width = '50%'; controls.style.height = '100%'; controls.style.flowChildren = 'down';
       controls.style.paddingTop = '4px'; controls.style.paddingBottom = '4px';
+      // A native settings row, so its button is a little taller than the dialog's 28 px controls
+      // to sit level with the row's 18 px neighbours.
       var button = makeButton(controls, 'MvmResolutionActionButton', T('SET CUSTOM…'), false, openPopup, 'MvmResolutionActionCaption');
-      button.style.horizontalAlign = 'right'; button.style.marginRight = '0px';
-      button.__label.style.fontSize = '18px';
-      button.__label.style.margin = '6px 10px 4px';
+      button.style.horizontalAlign = 'right'; button.style.marginLeft = '0px';
+      button.style.height = '32px'; button.__label.style.fontSize = '14px';
       var status = mvmLabel(controls, 'MvmResolutionActionStatus', {});
-      styleSettingsLabel(status, 12);
-      status.style.horizontalAlign = 'right'; status.style.marginRight = '10px';
-      status.style.whiteSpace = 'nowrap';
+      styleText(status, 12, TK.acc, 'normal');
+      // Full width and right aligned, so a long aspect name in a long language wraps, never clips.
+      status.style.width = '100%'; status.style.textAlign = 'right'; status.style.marginTop = '3px';
+      status.style.whiteSpace = 'normal';
       try { list.MoveChildAfter(row, nativeRow); } catch (e) {}
     }
     paintAction();
   }
 
-  // Native-looking button. The PopupButton class supplies hover wash and UI sounds where
-  // csgostyles is live, but every visual property is ALSO set explicitly: the settings context
-  // does not resolve every csgostyles variable, and an unresolved color renders as red.
-  function setPrimary(button, primary) {
-    button.__primary = !!primary;
-    button.style.backgroundColor = primary ? '#417ca9ff' : 'rgba(0, 0, 0, 0)';
+  // Studio buttons, 28 px, radius 4. kind: 'plain' (filled #1c1f24), 'primary' (accent), 'quiet'
+  // (no fill until hovered), 'danger' (red text, red hairline), 'seg' (a segmented-track option).
+  // Panorama has no :hover here, so hover and press are painted from the panel events.
+  function paintButton(button, state) {
+    var k = button.__kind, s = state || button.__state || 'rest';
+    button.__state = s;
+    var fill, line, ink = TK.label;
+    if (k === 'primary') {
+      fill = s === 'down' ? TK.accDown : s === 'hot' ? TK.accHot : TK.acc; line = fill; ink = TK.ink;
+    } else if (k === 'seg') {
+      fill = button.__chosen ? TK.seg : (s === 'rest' ? 'rgba(0, 0, 0, 0)' : TK.btnHot);
+      line = 'rgba(0, 0, 0, 0)'; ink = button.__chosen ? TK.title : TK.caption;
+      if (s !== 'rest') ink = TK.title;
+    } else if (k === 'danger') {
+      fill = s === 'down' ? '#ff6b6b33' : s === 'hot' ? '#ff6b6b1f' : 'rgba(0, 0, 0, 0)'; line = TK.dangerLine; ink = TK.danger;
+    } else if (k === 'quiet') {
+      fill = s === 'down' ? TK.btnDown : s === 'hot' ? TK.btnHot : 'rgba(0, 0, 0, 0)'; line = s === 'rest' ? 'rgba(0, 0, 0, 0)' : TK.btnLine;
+    } else {
+      fill = s === 'down' ? TK.btnDown : s === 'hot' ? TK.btnHot : TK.btn; line = TK.btnLine;
+    }
+    button.style.backgroundColor = fill;
+    button.style.border = '1px solid ' + line;
+    if (button.__label) button.__label.style.color = ink;
   }
-  function makeButton(parent, id, caption, primary, action, labelId) {
+  function setPrimary(button, primary) { button.__kind = primary ? 'primary' : 'plain'; paintButton(button); }
+  function setChosen(button, chosen) { button.__chosen = !!chosen; paintButton(button); }
+  function makeButton(parent, id, caption, primary, action, labelId, kind) {
     var button = $.CreatePanel('Button', parent, id || '', {});
+    // Keeps CS2's UI sounds where csgostyles is live; every visual property is set below.
     try { button.AddClass('PopupButton'); } catch (e) {}
-    button.style.borderRadius = '2px';
-    button.style.transitionProperty = 'background-color';
-    button.style.transitionDuration = '0.1s';
-    setPrimary(button, primary);
-    button.SetPanelEvent('onmouseover', function () {
-      if (!button.__primary) button.style.backgroundColor = 'rgba(255, 255, 255, 0.05)';
-    });
-    button.SetPanelEvent('onmouseout', function () {
-      button.style.backgroundColor = button.__primary ? '#417ca9ff' : 'rgba(0, 0, 0, 0)';
-    });
+    button.style.height = '28px';
+    button.style.padding = '0px 12px';
+    button.style.margin = '0px 0px 0px 8px';
+    button.style.borderRadius = '4px';
+    button.style.transitionProperty = 'background-color, border';
+    button.style.transitionDuration = '0.08s';
     var label = mvmLabel(button, labelId || '', {});
     label.text = caption;
-    label.style.fontFamily = 'Stratum2, Arial';
-    label.style.fontSize = '18px';
-    label.style.fontWeight = 'medium';
-    label.style.color = '#ffffffff';
+    styleText(label, 12, TK.label, 'bold');
+    label.style.letterSpacing = '0.6px';
     label.style.textTransform = 'uppercase';
     label.style.textAlign = 'center';
     label.style.horizontalAlign = 'center';
-    label.style.verticalAlign = 'middle';
-    label.style.margin = '10px 12px 8px';
+    label.style.verticalAlign = 'center';
+    label.style.whiteSpace = 'nowrap';
+    label.style.margin = '1px 0px 0px 0px';
     button.__label = label;
-    button.SetPanelEvent('onactivate', action);
+    button.__kind = kind || (primary ? 'primary' : 'plain');
+    paintButton(button, 'rest');
+    button.SetPanelEvent('onmouseover', function () { paintButton(button, 'hot'); });
+    button.SetPanelEvent('onmouseout', function () { paintButton(button, 'rest'); });
+    button.SetPanelEvent('onactivate', function () {
+      paintButton(button, 'down');
+      try { $.Schedule(0.09, function () { try { if (button.IsValid()) paintButton(button, 'hot'); } catch (e) {} }); } catch (e) {}
+      action();
+    });
     return button;
   }
   function closePopup() {
@@ -193,12 +253,13 @@ R"MVMRES(
     if (!popup) return;
     var value = popupValues();
     if (!value) {
-      preview.text = T('Enter at least 640 × 360.'); preview.style.color = '#997a7aff';
-      errorLabel.text = T('Width and height must be whole pixels.'); return;
+      preview.text = T('Enter at least 640 × 360.'); preview.style.color = TK.danger;
+      errorLabel.text = T('Width and height must be whole pixels.'); errorLabel.visible = true; return;
     }
     if (applyButton) applyButton.__label.text = isSaved(value) ? T('Apply') : T('Save & Apply');
     preview.text = value.width + ' × ' + value.height + '  ·  ' + aspectText(value.width, value.height, value.fitted);
-    preview.style.color = '#8bb2d5ff'; errorLabel.text = '';
+    // An empty error line would still hold its height, so it leaves the layout while it is empty.
+    preview.style.color = TK.acc; errorLabel.text = ''; errorLabel.visible = false;
   }
   function isSaved(value) { return presets.indexOf(value.width + 'x' + value.height) >= 0; }
   function applyPopup() {
@@ -225,25 +286,29 @@ R"MVMRES(
     if (!presets.length) {
       var empty = mvmLabel(presetList, 'MvmSavedResolutionEmpty', {});
       empty.text = T('No saved resolutions yet.');
-      styleSettingsLabel(empty, 14);
-      empty.style.marginTop = '2px'; empty.style.marginLeft = '4px';
+      styleText(empty, 12, TK.hint, 'normal');
+      empty.style.marginTop = '2px';
       return;
     }
     for (var i = 0; i < presets.length; i++) {
       var size = parsePreset(presets[i]); if (!size) continue;
+      // One 30 px row per size with a 4 px gap: the size loads into the fields, REMOVE forgets it.
       var row = $.CreatePanel('Panel', presetList, 'MvmSavedResolutionRow' + i, {});
-      row.style.width = '100%'; row.style.flowChildren = 'right';
+      row.style.width = '100%'; row.style.flowChildren = 'right'; row.style.marginBottom = '4px';
       var load = makeButton(row, 'MvmSavedResolution' + i,
         size.width + ' × ' + size.height + '  ·  ' + aspectText(size.width, size.height, false), false,
-        (function (index) { return function () { loadPreset(index); }; })(i));
+        (function (index) { return function () { loadPreset(index); }; })(i), '', 'quiet');
       load.style.width = 'fill-parent-flow(1.0)'; load.style.marginLeft = '0px';
-      load.__label.style.fontSize = '16px'; load.__label.style.horizontalAlign = 'left';
-      load.__label.style.textTransform = 'none'; load.__label.style.margin = '8px 10px 6px';
+      load.style.height = 'fit-children'; load.style.padding = '0px 8px';
+      // A size, not a command: sentence case, 13 px body text, left aligned, free to wrap.
+      styleText(load.__label, 13, TK.label, 'normal');
+      load.__label.style.textTransform = 'none'; load.__label.style.horizontalAlign = 'left';
+      load.__label.style.textAlign = 'left'; load.__label.style.whiteSpace = 'normal';
+      load.__label.style.width = '100%'; load.__label.style.margin = '7px 0px 6px 0px';
+      paintButton(load, 'rest');
       var remove = makeButton(row, 'MvmSavedResolutionDelete' + i, T('REMOVE'), false,
-        (function (index) { return function () { removePreset(index); }; })(i));
-      remove.style.marginRight = '0px';
-      remove.__label.style.fontSize = '14px'; remove.__label.style.margin = '9px 10px 7px';
-      remove.__label.style.color = '#7d8688ff';
+        (function (index) { return function () { removePreset(index); }; })(i), '', 'danger');
+      remove.style.verticalAlign = 'center';
     }
   }
 )MVMRES" R"MVMRES(
@@ -254,44 +319,44 @@ R"MVMRES(
 
     popup = $.CreatePanel('Panel', root(), 'MvmCustomResolutionPopup', {});
     popup.style.width = '100%'; popup.style.height = '100%'; popup.style.zIndex = '900';
-    popup.style.backgroundColor = '#000000b0'; popup.hittest = true;
+    popup.style.backgroundColor = TK.scrim; popup.hittest = true;
     popup.SetPanelEvent('onactivate', closePopup);
-    // The .PopupPanel/.PopupTitle classes live in popups_shared.css, which is NOT loaded in the
-    // settings context — their exact values are inlined here instead (verified 2026-08-28: relying
-    // on those classes renders an unstyled, scattered popup).
+    // A floating Studio dialog: #15171b at 85% over the scrim, a 1 px hairline, radius 6, a soft
+    // shadow. All inline: popups_shared.css is NOT loaded in the settings context (verified
+    // 2026-08-28: relying on its classes renders an unstyled, scattered popup).
     var card = $.CreatePanel('Panel', popup, 'MvmCustomResolutionCard', {});
-    card.style.width = '620px'; card.style.flowChildren = 'down';
-    card.style.horizontalAlign = 'center'; card.style.verticalAlign = 'middle';
-    card.style.backgroundColor = '#2c2c2cff'; card.style.border = '1px solid #414141ff';
-    card.style.paddingBottom = '16px'; card.style.boxShadow = '#000000cc 0px 8px 28px 0px';
+    card.style.width = '560px'; card.style.flowChildren = 'down';
+    card.style.horizontalAlign = 'center'; card.style.verticalAlign = 'center';
+    card.style.backgroundColor = TK.panel; card.style.border = '1px solid ' + TK.line;
+    card.style.borderRadius = '6px'; card.style.boxShadow = '#000000a0 0px 12px 40px 0px';
     card.hittest = true;
     card.SetPanelEvent('onactivate', function () {});
-    var title = mvmLabel(card, '', {});
+    var head = $.CreatePanel('Panel', card, '', {});
+    head.style.width = '100%'; head.style.flowChildren = 'down'; head.style.padding = '14px 14px 12px 14px';
+    var title = mvmLabel(head, '', {});
     title.text = T('Custom Resolution');
-    title.style.whiteSpace = 'nowrap'; title.style.textOverflow = 'shrink';
-    title.style.width = '100%'; title.style.backgroundColor = '#00000040';
-    title.style.padding = '16px 28px'; title.style.marginBottom = '15px';
-    title.style.fontFamily = 'Stratum2, Arial'; title.style.fontSize = '28px';
-    title.style.fontWeight = 'bold'; title.style.textTransform = 'uppercase';
-    title.style.color = '#979797ff';
-    var body = $.CreatePanel('Panel', card, '', {});
-    body.style.width = '100%'; body.style.flowChildren = 'down';
-    body.style.paddingLeft = '28px'; body.style.paddingRight = '28px';
-    var subtitle = mvmLabel(body, '', {});
+    title.style.width = '100%'; title.style.whiteSpace = 'normal';
+    styleText(title, 18, TK.title, 'bold');
+    var subtitle = mvmLabel(head, '', {});
     subtitle.text = T('Set the live CS2 render size for filming.');
-    styleSettingsLabel(subtitle, 16);
+    subtitle.style.width = '100%'; subtitle.style.whiteSpace = 'normal'; subtitle.style.marginTop = '3px';
+    styleText(subtitle, 12, TK.hint, 'normal');
+    rule(card);
+    var body = section(card);
 
-    var fields = $.CreatePanel('Panel', body, '', {}); fields.style.width = '100%'; fields.style.flowChildren = 'right'; fields.style.marginTop = '20px';
+    var fields = $.CreatePanel('Panel', body, '', {}); fields.style.width = '100%'; fields.style.flowChildren = 'right';
     function makeField(id, caption, value) {
-      var col = $.CreatePanel('Panel', fields, '', {}); col.style.width = 'fill-parent-flow(1.0)'; col.style.flowChildren = 'down'; col.style.marginRight = '16px';
+      var col = $.CreatePanel('Panel', fields, '', {}); col.style.width = 'fill-parent-flow(1.0)'; col.style.flowChildren = 'down'; col.style.marginRight = '10px';
       var label = mvmLabel(col, '', {}); label.text = caption;
-      styleSettingsLabel(label, 13); label.style.marginBottom = '6px';
+      styleCaption(label); label.style.marginBottom = '6px';
       var field = $.CreatePanel('TextEntry', col, id, {}); field.text = '' + value;
-      field.style.width = '100%'; field.style.height = '40px';
-      field.style.padding = '6px 12px'; field.style.fontFamily = 'Stratum2, Arial';
-      field.style.fontSize = '18px'; field.style.color = '#dfe3e6ff';
-      field.style.backgroundColor = '#00000040';
-      field.style.border = '1px solid #4b4b4bff'; field.style.borderRadius = '2px';
+      field.style.width = '100%'; field.style.height = '28px';
+      field.style.padding = '5px 8px 3px 8px'; field.style.fontFamily = 'Stratum2, Arial';
+      field.style.fontSize = '13px'; field.style.color = TK.label;
+      field.style.backgroundColor = TK.field;
+      field.style.border = '1px solid ' + TK.line; field.style.borderRadius = '4px';
+      field.SetPanelEvent('onmouseover', function () { field.style.border = '1px solid ' + TK.fieldHot; });
+      field.SetPanelEvent('onmouseout', function () { field.style.border = '1px solid ' + TK.line; });
       field.SetPanelEvent('ontextchanged', paintPopup); return field;
     }
     widthField = makeField('MvmCustomWidth', T('WIDTH'), currentWidth);
@@ -299,33 +364,43 @@ R"MVMRES(
     heightField.GetParent().style.marginRight = '0px';
 
     var fitTitle = mvmLabel(body, '', {}); fitTitle.text = T('ASPECT FIT');
-    styleSettingsLabel(fitTitle, 13); fitTitle.style.marginTop = '20px'; fitTitle.style.marginBottom = '2px';
+    styleCaption(fitTitle); fitTitle.style.marginTop = '12px'; fitTitle.style.marginBottom = '6px';
+    // Segmented track: #0f1114 with the chosen option lifted to #2a2e35.
     var fit = $.CreatePanel('Panel', body, '', {}); fit.style.width = '100%'; fit.style.flowChildren = 'right';
+    fit.style.padding = '2px'; fit.style.backgroundColor = TK.field;
+    fit.style.border = '1px solid ' + TK.line; fit.style.borderRadius = '4px';
     var exactButton, nearestButton;
     function paintFit() {
-      setPrimary(exactButton, fitMode === 'exact');
-      setPrimary(nearestButton, fitMode === 'nearest');
+      setChosen(exactButton, fitMode === 'exact');
+      setChosen(nearestButton, fitMode === 'nearest');
       paintPopup();
     }
-    exactButton = makeButton(fit, 'MvmFitCustom', T('FIT TO CUSTOM'), false, function () { fitMode = 'exact'; paintFit(); });
-    exactButton.style.marginLeft = '0px'; exactButton.style.width = 'fill-parent-flow(1.0)';
-    exactButton.__label.style.fontSize = '16px';
-    nearestButton = makeButton(fit, 'MvmFitNearest', T('FIT TO NEAREST ASPECT'), false, function () { fitMode = 'nearest'; paintFit(); });
-    nearestButton.style.marginRight = '0px'; nearestButton.style.width = 'fill-parent-flow(1.0)';
-    nearestButton.__label.style.fontSize = '16px';
+    function segment(id, caption, mode) {
+      var b = makeButton(fit, id, caption, false, function () { fitMode = mode; paintFit(); }, '', 'seg');
+      b.style.margin = '0px'; b.style.width = 'fill-parent-flow(1.0)';
+      b.style.height = 'fit-children'; b.style.minHeight = '24px'; b.style.padding = '0px 8px'; b.style.borderRadius = '3px';
+      // Wraps rather than clips if a translation is longer than half the track.
+      b.__label.style.whiteSpace = 'normal'; b.__label.style.margin = '5px 0px 4px 0px';
+      return b;
+    }
+    exactButton = segment('MvmFitCustom', T('FIT TO CUSTOM'), 'exact');
+    nearestButton = segment('MvmFitNearest', T('FIT TO NEAREST ASPECT'), 'nearest');
 
-    preview = mvmLabel(body, '', {}); preview.style.fontFamily = 'Stratum2, Arial'; preview.style.fontSize = '16px';
-    preview.style.marginTop = '16px'; preview.style.marginLeft = '4px'; preview.style.whiteSpace = 'normal';
+    preview = mvmLabel(body, '', {}); styleText(preview, 13, TK.acc, 'normal');
+    preview.style.marginTop = '10px'; preview.style.width = '100%'; preview.style.whiteSpace = 'normal';
     errorLabel = mvmLabel(body, '', {});
-    styleSettingsLabel(errorLabel, 13); errorLabel.style.color = '#997a7aff';
-    errorLabel.style.marginTop = '2px'; errorLabel.style.marginLeft = '4px';
-    var savedTitle = mvmLabel(body, '', {}); savedTitle.text = T('SAVED RESOLUTIONS');
-    styleSettingsLabel(savedTitle, 13); savedTitle.style.marginTop = '16px'; savedTitle.style.marginBottom = '2px';
-    presetList = $.CreatePanel('Panel', body, 'MvmSavedResolutionList', {});
+    styleText(errorLabel, 12, TK.danger, 'normal');
+    errorLabel.style.marginTop = '2px'; errorLabel.style.width = '100%'; errorLabel.style.whiteSpace = 'normal';
+    rule(card);
+    var saved = section(card);
+    var savedTitle = mvmLabel(saved, '', {}); savedTitle.text = T('SAVED RESOLUTIONS');
+    styleCaption(savedTitle); savedTitle.style.marginBottom = '6px';
+    presetList = $.CreatePanel('Panel', saved, 'MvmSavedResolutionList', {});
     presetList.style.width = '100%'; presetList.style.flowChildren = 'down'; renderPresets();
+    rule(card);
     var actions = $.CreatePanel('Panel', card, '', {});
-    actions.style.flowChildren = 'right'; actions.style.horizontalAlign = 'right';
-    actions.style.margin = '25px 32px 0px 32px';
+    actions.style.flowChildren = 'right-wrap'; actions.style.horizontalAlign = 'right';
+    actions.style.margin = '12px 14px 14px 14px';
     makeButton(actions, 'MvmCustomResolutionCancel', T('Cancel'), false, closePopup);
     // One confirm button. Its caption says whether the size will also be saved, so it is decided by
     // the saved list itself (paintPopup) rather than by showing two buttons for the same action.

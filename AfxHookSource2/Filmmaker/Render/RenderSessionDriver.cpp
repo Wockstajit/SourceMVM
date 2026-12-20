@@ -10,6 +10,7 @@
 #include "RenderOutput.h"
 #include "RenderValidation.h"
 #include "RenderManifest.h"
+#include "RenderSceneCapture.h"
 #include "RenderResolution.h"
 #include "RenderEncoderDetect.h"
 #include "RenderWriterFailureMath.h"
@@ -21,10 +22,12 @@
 #include "RenderDoneSound.h"
 #include "RenderTakeHistory.h"
 #include "CameraExportMath.h"
+#include "RenderCaptureMath.h"
 #include "../Movie/CameraPath.h"
 #include "../Movie/CameraBridge.h"
 #include "../Movie/DemoTimescale.h"
-#include "../Panorama/CameraEditorHud.h"
+#include "../Movie/GameHudView.h" // the job's HUD mode, as an override of the user's Game UI view
+#include "../Movie/DemoScrub.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Platform/TextEncoding.h"
 #include "../Demo/PlayingDemoPath.h"
@@ -101,6 +104,7 @@ struct PrevRecorder {
 ULONGLONG s_ffmpegWaitStartMs = 0; // when PreparingOutput began waiting for the FFmpeg check
 int s_returnTick = -1;          // demo position to put back
 bool s_returnPaused = true;
+float s_returnTimescale = 1.0f;
 int s_seekTick = 0;             // pre-roll seek target
 bool s_seekIssued = false;
 int s_seekRetries = 0;         // pre-roll re-seeks after an overrun (see SeekingPreRoll)
@@ -110,6 +114,8 @@ int s_settleCount = 0;
 // Tick-exact start (see WarmingUp): frames spent approaching the start tick; bounds the
 // per-frame render.align trace only.
 int s_alignSettle = 0;
+uint64_t s_capturePov = 0;
+int s_povSettle = 0;
 // Start-tick hold: the approach pauses ON startTick and the recorder is armed while paused, so
 // the arm->first-frame latency cannot advance demo time. See WarmingUp.
 bool s_holdIssued = false;
@@ -160,22 +166,65 @@ int CurTick() {
 // The camera of every captured output frame, for camera_aftereffects.jsx.
 std::vector<CameraExport::Frame> s_cameraFrames;
 
-void AppendFrameMetadata(int frameIndex, int tick) {
+// The demo position the frame being set up now is drawn at, in fractional ticks: the clock the
+// world is drawn at, which a Camera Path render must evaluate its camera at (RenderCaptureMath.h).
+// Outside capture with no demo clock yet, the whole demo tick.
+double FrameClockTick() {
+	double demoClock = 0.0;
+	const bool haveDemoClock = g_MirvTime.GetFractionalDemoTick(demoClock);
+	if (RenderSessionRef().State() != S::Capturing)
+		return haveDemoClock && std::isfinite(demoClock) ? demoClock : (double)CurTick();
+	RenderCaptureClock clock;
+	clock.startTick = s_job.range.startTick;
+	if (s_job.captureFps > 0 && s_job.tickRate > 0.0)
+		clock.ticksPerFrame = s_job.tickRate / (double)s_job.captureFps;
+	return RenderCaptureCameraTick(clock, haveDemoClock, demoClock, s_frameIndex);
+}
+
+// FrameClockTick of this pump's frame and of the previous one. The recorder's count grows at a
+// pump for the PREVIOUS frame (RenderSessionDriver.h), so its row carries s_prevFrameTick.
+double s_thisFrameTick = 0.0;
+double s_prevFrameTick = 0.0;
+
+// Called at the pump where the recorder's count grows. The camera read here (LastCameraOrigin) is
+// still the previous frame's view, shake included: the frame the recorder counted.
+void AppendFrameMetadata(int frameIndex, double frameTick) {
 	double origin[3] = {0}, angles[3] = {0}, fov = 90.0;
 	CameraBridge_GetCurrentCamera(origin, angles, fov);
+	const int tick = RenderCaptureRowTick(frameTick);
 	double demoTime = 0.0;
-	g_MirvTime.GetCurrentDemoTime(demoTime);
+	if (s_job.tickRate > 0.0)
+		demoTime = frameTick / s_job.tickRate;
+	else
+		g_MirvTime.GetCurrentDemoTime(demoTime);
+	if (MvmDebugLog_Active() && (frameIndex < 8 || (s_stateFrames % 30) == 0))
+		MvmDebugLog_LinefAlways("render.meta", "fi=%d tick=%d frameTick=%.3f pos=%.2f,%.2f,%.2f yaw=%.2f",
+			frameIndex, tick, frameTick, origin[0], origin[1], origin[2], angles[1]);
 	RenderFrameMap_Append(frameIndex, tick, demoTime, origin, angles, fov);
 	CameraExport::Frame f;
 	for (int i = 0; i < 3; ++i) { f.origin[i] = origin[i]; f.angles[i] = angles[i]; }
 	f.fov = fov;
+	f.tick = tick;
+	f.time = demoTime;
 	s_cameraFrames.push_back(f);
 }
 
-// Writes <take>\camera_aftereffects.jsx: the take's camera as an After Effects comp. A failure is a
-// note in the manifest, not a failed take (the frames are fine).
-void WriteAfterEffectsCamera() {
-	if (!s_job.passes.cameraData || s_job.takeDir.empty() || s_cameraFrames.empty())
+bool WriteTakeFile(const std::wstring& path, const std::string& text) {
+	FILE* file = nullptr;
+	bool ok = false;
+	if (0 == _wfopen_s(&file, path.c_str(), L"wb") && file) {
+		ok = fwrite(text.data(), 1, text.size(), file) == text.size();
+		fclose(file);
+	}
+	return ok;
+}
+
+// Writes the take's camera files, only once the take completed, so a partial take never carries a
+// camera file that looks whole: <take>\camera.json (view and projection matrices per frame, always)
+// and <take>\camera_aftereffects.jsx (an After Effects comp, when the camera sidecar is on). A failure
+// is a note in the manifest, not a failed take (the frames are fine).
+void WriteTakeCameraFiles() {
+	if (s_job.takeDir.empty() || s_cameraFrames.empty())
 		return;
 	CameraExport::Take take;
 	take.frames = s_cameraFrames;
@@ -190,14 +239,14 @@ void WriteAfterEffectsCamera() {
 	const size_t slash = dir.find_last_of(L"\\/");
 	const std::wstring leaf = slash == std::wstring::npos ? dir : dir.substr(slash + 1);
 	if (!leaf.empty()) take.name = WideToUtf8(leaf);
-	const std::string script = CameraExport::AfterEffectsScript(take);
-	const std::wstring path = dir + L"\\camera_aftereffects.jsx";
-	FILE* file = nullptr;
-	bool ok = false;
-	if (0 == _wfopen_s(&file, path.c_str(), L"wb") && file) {
-		ok = fwrite(script.data(), 1, script.size(), file) == script.size();
-		fclose(file);
-	}
+	const bool jsonOk = WriteTakeFile(dir + L"\\camera.json",
+		CameraExport::CameraJson(take, s_job.passes.depthNear, s_job.passes.depthFar));
+	if (!jsonOk) s_manifestNotes += "camera.json could not be written; ";
+	Probe("camera.json: %d frame(s), %ux%u, near %.2f far %.2f, %s", (int)take.frames.size(), w, h,
+		s_job.passes.depthNear, s_job.passes.depthFar, jsonOk ? "written" : "write failed");
+	if (!s_job.passes.cameraData)
+		return;
+	const bool ok = WriteTakeFile(dir + L"\\camera_aftereffects.jsx", CameraExport::AfterEffectsScript(take));
 	if (!ok) s_manifestNotes += "camera_aftereffects.jsx could not be written; ";
 	Probe("after effects camera: %d frame(s), %ux%u, %d fps, scale %.3f origin %d, %s",
 		(int)take.frames.size(), w, h, s_job.out.fps, take.options.scale, take.options.recentre ? 1 : 0,
@@ -265,35 +314,37 @@ void DrivePathCamera() {
 	// frames carried only 17 distinct camera poses, each held ~15 frames. Everything else in the
 	// frame (animation, particles) does advance per frame, so the camera was the one stepping thing.
 	//
-	// A camera path is a continuous curve, and a capture is a deterministic frame->time mapping:
-	// output frame i sits exactly i/fps seconds after the range start. Evaluating at that position
-	// gives smooth sub-tick motion at any output rate. Falls back to the demo clock outside capture
-	// (warm-up, seeking), where no frame index is meaningful yet.
-	double tick = (double)CurTick();
-	if (RenderSessionRef().State() == S::Capturing
-		&& s_job.captureFps > 0 && s_job.tickRate > 0.0) {
-		const double ticksPerFrame = s_job.tickRate / (double)s_job.captureFps;
-		// s_frameIndex is the index of the NEXT frame this pump renders.
-		tick = (double)s_job.range.startTick + (double)s_frameIndex * ticksPerFrame;
-	}
+	// The curve is evaluated at the fractional demo clock this frame is drawn at, the same clock live
+	// path playback uses, so a take frames the world exactly as the preview did (RenderCaptureMath.h
+	// has why a count of recorded frames trailed it). That includes the warm-up frame that arms the
+	// recorder: the render thread draws it while the first capture pump runs, so it is frame 0.
+	double tick = FrameClockTick();
+	s_thisFrameTick = tick;
 	SceneKeys_ApplyCaptureTick(tick);
 	if (s_job.camera != RenderCameraSource::CameraPath) {
 		g_renderPathTickValid.store(false, std::memory_order_release);
 		return;
 	}
 	CameraPath& cp = CameraPathRef();
-	if (cp.Count() < 2) {
+	if (!cp.CanPlayPath()) {
 		g_renderPathTickValid.store(false, std::memory_order_release);
 		return;
 	}
-	const double first = (double)cp.FirstPathTick();
-	const double last = (double)cp.LastPathTick();
+	// With camera tracks and Follow cuts on, this is the cut edit: each tick takes the camera live there.
+	const double first = (double)cp.PlayFirstTick();
+	const double last = (double)cp.PlayLastTick();
 	// Validation already rejected out-of-coverage ranges unless an extension permits them, so
 	// clamping here implements HoldFirst/HoldLast (and is a no-op for covered ticks).
 	if (tick < first) tick = first;
 	if (tick > last) tick = last;
 	double pose[7] = {0};
-	if (cp.EvalPoseAtTick(tick, pose)) {
+	if (cp.PathPoseAtTick(tick, pose)) {
+		// The camera's demo position next to the engine's whole tick, dense at the head of a take.
+		if (MvmDebugLog_Active() && RenderSessionRef().State() == S::Capturing
+			&& (s_frameIndex < 8 || (s_stateFrames % 30) == 0))
+			MvmDebugLog_LinefAlways("render.pathcam", "fi=%d rec=%d engineTick=%d camTick=%.3f pos=%.2f,%.2f,%.2f yaw=%.2f",
+				s_frameIndex, AfxStreams_GetRecordedSourceFrameCount(), CurTick(), tick,
+				pose[0], pose[1], pose[2], pose[4]);
 		CameraBridge_SetFreeCamEnabled(true);
 		CameraBridge_SetCameraPose(pose[0], pose[1], pose[2], pose[3], pose[4], pose[5], pose[6]);
 		g_renderPathTick.store(tick, std::memory_order_relaxed);
@@ -314,6 +365,7 @@ void RestoreEverything() {
 	if (AfxStreams_IsRcording())
 		AfxStreams_RecordEnd();
 	RenderFrameMap_Close();
+	RenderSceneCapture_Close();
 
 	// Disarm a still-armed HDR EXR sequence (cancel/failure paths). Success already ended it
 	// in PostProcessing; this second call is an idempotent no-op there.
@@ -350,25 +402,24 @@ void RestoreEverything() {
 
 	RenderResolution_DisengageOverride();
 
-	CameraEditorHudRef().ClearHudViewOverride();
+	GameHudView_ClearOverride();
 
 	if (s_guard) {
 		s_guard->Restore();
 		delete s_guard;
 		s_guard = nullptr;
+		DemoTimescale_Set(s_returnTimescale);
 	}
-
-	// Demo position last: gototick auto-pauses; resume only if the user was playing.
-	if (s_returnTick >= 0 && DemoPlayingOrPaused()) {
-		char cmd[64];
-		snprintf(cmd, sizeof(cmd), "demo_gototick %d", s_returnTick);
-		DemoCmd(cmd);
-		if (!s_returnPaused)
-			DemoCmd("demo_resume");
-	}
-	s_returnTick = -1;
 
 	Probe("restore done");
+}
+
+void RestoreDemoPlayback() {
+	// Play into the return point just as capture plays into its start. In particular, a
+	// seek directly past a deploy skips the updates that build the active first-person pose.
+	if (s_returnTick >= 0 && DemoPlayingOrPaused())
+		DemoScrub_RestorePlayback(s_returnTick, !s_returnPaused, s_job.warmupTicks);
+	s_returnTick = -1;
 }
 
 void FinishJob(S terminal, const char* status, const std::string& note) {
@@ -381,6 +432,7 @@ void FinishJob(S terminal, const char* status, const std::string& note) {
 	RestoreEverything();
 	Transition(terminal);
 	Render_SetJobActive(false);
+	RestoreDemoPlayback();
 	Render_ApplyLivePreview();
 	SetPhase(status);
 	Probe("job %s frames=%d/%d note='%s'", status, s_frameIndex, s_job.framesTotal, note.c_str());
@@ -426,6 +478,10 @@ bool RenderSessionDriver_Start(std::string& outError) {
 		outError = "no demo is playing";
 		return false;
 	}
+	if (DemoScrub_Active()) {
+		outError = "waiting for the demo to finish seeking";
+		return false;
+	}
 
 	// Jobs are started from the Render workspace (the command layer enforces this too); this
 	// second check keeps the invariant even if a future caller bypasses the console grammar.
@@ -460,6 +516,10 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	job.extension = Render_GetExtension();
 	job.out = RenderOutputSettingsRef();
 	job.passes = RenderPassesRef();
+	job.captureSceneData = RenderSceneCapture_Enabled();
+	if (g_pEngineToClient) {
+		if (const char* map = g_pEngineToClient->GetLevelNameShort()) job.mapName = map;
+	}
 	job.passes.passes = NormalizePasses(job.passes.passes);
 	if (job.passes.passes.empty()) {
 		outError = "no render pass selected";
@@ -470,12 +530,12 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	// extension explicitly permits overrun; Clamp adjusts the resolved ticks here, once.
 	if (job.camera == RenderCameraSource::CameraPath) {
 		CameraPath& cp = CameraPathRef();
-		if (cp.Count() < 2) {
+		if (!cp.CanPlayPath()) {
 			outError = "Camera Path needs 2+ camera keys";
 			return false;
 		}
-		const int first = cp.FirstPathTick();
-		const int last = cp.LastPathTick();
+		const int first = cp.PlayFirstTick();
+		const int last = cp.PlayLastTick();
 		const bool outside = job.range.startTick < first || job.range.endTickExclusive > last + 1;
 		if (outside) {
 			switch (job.extension) {
@@ -535,8 +595,12 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	s_returnPaused = CosmeticsRef().UserPauseState(DemoPaused());
 	s_demoPathUtf8 = WideToUtf8(ResolvePlayingDemoPath());
 	s_job = job;
+	s_capturePov = job.captureSceneData && job.camera == RenderCameraSource::Pov ? RenderSceneCapture_Pov() : 0;
+	s_povSettle = 0;
 	s_plan = BuildPassPlan(job.passes.passes);
 	s_frameIndex = 0;
+	s_thisFrameTick = 0.0;
+	s_prevFrameTick = 0.0;
 	s_seekIssued = false;
 	s_seekRetries = 0;
 	s_preRollPaused = false;
@@ -809,7 +873,8 @@ void RenderSessionDriver_RunFrame() {
 		SetPhase("saving state");
 		s_guard = new RenderStateRestoreGuard();
 		s_guard->Snapshot();
-		s_guard->TrackCvar("demo_timescale", ReadFloatCvar("demo_timescale", "1").c_str());
+		// demo_timescale is an engine command. The playback control owns the saved speed.
+		s_returnTimescale = DemoTimescale_Get();
 		// The warm-up drives host_framerate itself (tickRate for the deterministic approach, then
 		// captureFps), so the guard must own the user's original value: the recorder's own
 		// save/restore would otherwise put back OUR warm-up value on every outcome.
@@ -822,7 +887,7 @@ void RenderSessionDriver_RunFrame() {
 		// debug-view cvars, so the viewer gets their X-ray back after every job outcome.
 		s_guard->TrackCvar("spec_show_xray", ReadBoolCvar("spec_show_xray", "1").c_str());
 		DemoCmd("spec_show_xray 0");
-		// HUD None hides the Panorama HUD (HudView::HideAll below), but CS2's crosshair is not a
+		// HUD None hides the Panorama HUD (GameHudView::HideAll below), but CS2's crosshair is not a
 		// Panorama panel: it stays drawn into the frame unless its cvar is off (same reason as
 		// HudBlackout). Game/Full renders keep it, as part of the game HUD they ask for.
 		if (s_job.passes.hud == RenderHudMode::None) {
@@ -833,15 +898,12 @@ void RenderSessionDriver_RunFrame() {
 		// Track it here as well as in the live-preview module so every job outcome restores the exact
 		// pre-job value, including a cancelled or failed warm-up.
 		s_guard->TrackCvar("r_drawviewmodel", ReadBoolCvar("r_drawviewmodel", "1").c_str());
-		// Blood off: none spawns during the job, so no pass has any to hide (the Players Only
-		// render could otherwise only tint what it cannot skip). Job-wide by nature -- the Beauty
-		// pass loses it too -- which is what the option says.
-		if (!s_job.passes.blood) {
-			s_guard->TrackCvar("violence_hblood", ReadBoolCvar("violence_hblood", "1").c_str());
-			s_guard->TrackCvar("violence_ablood", ReadBoolCvar("violence_ablood", "1").c_str());
-			DemoCmd("violence_hblood 0");
-			DemoCmd("violence_ablood 0");
-		}
+		// Native decals depend on these cvars. Apply the render job's Blood setting
+		// before pre-roll and restore the viewer's settings when the job ends.
+		s_guard->TrackCvar("violence_hblood", ReadBoolCvar("violence_hblood", "1").c_str());
+		s_guard->TrackCvar("violence_ablood", ReadBoolCvar("violence_ablood", "1").c_str());
+		DemoCmd(s_job.passes.blood ? "violence_hblood 1" : "violence_hblood 0");
+		DemoCmd(s_job.passes.blood ? "violence_ablood 1" : "violence_ablood 0");
 		// Isolation renders are extra renders of their own: the view the user sees (and the Main render
 		// every pass is taken from) stays the full scene. Drop any live workspace preview for the job;
 		// FinishJob / cancel re-apply it. Nothing here touches global scene state.
@@ -855,9 +917,9 @@ void RenderSessionDriver_RunFrame() {
 		RenderPlayersOnlyGreen_SetViewmodelPlayerSide(s_job.camera != RenderCameraSource::Pov);
 
 		switch (s_job.passes.hud) {
-		case RenderHudMode::None: CameraEditorHudRef().SetHudViewOverride(CameraEditorHud::HudView::HideAll); break;
-		case RenderHudMode::Game: CameraEditorHudRef().SetHudViewOverride(CameraEditorHud::HudView::InGame); break;
-		case RenderHudMode::Full: CameraEditorHudRef().SetHudViewOverride(CameraEditorHud::HudView::ShowAll); break;
+		case RenderHudMode::None: GameHudView_SetOverride(GameHudView::HideAll); break;
+		case RenderHudMode::Game: GameHudView_SetOverride(GameHudView::InGame); break;
+		case RenderHudMode::Full: GameHudView_SetOverride(GameHudView::ShowAll); break;
 		}
 
 		if (s_job.camera == RenderCameraSource::CameraPath) {
@@ -947,6 +1009,8 @@ void RenderSessionDriver_RunFrame() {
 					Probe("skin refresh %s after %d extra frame(s)", skinsPending ? "STILL PENDING" : "done",
 						s_settleCount - s_job.settleFrames);
 				s_stateFrames = 0;
+				// The observer target can change across a seek or respawn.
+				if (s_capturePov) Cosmetics_SpectateSteamId("mirv_filmmaker", s_capturePov);
 				Transition(S::WarmingUp);
 				DemoCmd("demo_resume");
 			}
@@ -1057,6 +1121,18 @@ void RenderSessionDriver_RunFrame() {
 			DemoCmd("demo_pause");
 			break;
 		}
+		if (s_capturePov) {
+			if (!s_povSettle && !Cosmetics_SpectateSteamId("mirv_filmmaker", s_capturePov)) {
+				FailJob("the requested POV is dead or unavailable at tick " + std::to_string(tick));
+				return;
+			}
+			if (++s_povSettle < 4) break;
+			if (CosmeticsRef().CurrentSpectatedSteamId() != s_capturePov) {
+				if (s_povSettle < 90) break;
+				FailJob("the requested POV did not settle at tick " + std::to_string(tick));
+				return;
+			}
+		}
 		{
 			char cmd[64];
 			snprintf(cmd, sizeof(cmd), "host_framerate %d", s_job.captureFps);
@@ -1075,11 +1151,17 @@ void RenderSessionDriver_RunFrame() {
 		s_awaitFirstFrame = true;
 		Probe("capture arming HELD tick=%d requested=%d recorderFrames=%d", tick,
 			s_job.range.startTick, AfxStreams_GetRecordedSourceFrameCount());
-		if (!AfxStreams_RecordStart()) {
+		// Playback advances on host frames. Wait for the swap chain so a slow Present
+		// cannot skip a capture frame while the demo clock continues to advance.
+		if (!AfxStreams_RecordStart(true)) {
 			FailJob("the recorder failed to start (output folder writable?)");
 			return;
 		}
-		RenderFrameMap_Open(s_job.takeDir);
+		const bool cameraSidecar = RenderFrameMap_Open(s_job.takeDir);
+		if (s_job.captureSceneData && (!cameraSidecar || !RenderSceneCapture_Open(s_job.takeDir))) {
+			FailJob("could not open the Blender scene sidecar");
+			return;
+		}
 		s_cameraFrames.clear();
 		s_cameraFrames.reserve((size_t)(s_job.framesTotal > 0 ? s_job.framesTotal : 0));
 		// Release playback HERE, not after frame 0 is counted.
@@ -1096,6 +1178,8 @@ void RenderSessionDriver_RunFrame() {
 		// RecordStart runs at BeforePresent, after the current frame was scheduled. HLAE begins
 		// recording on the next EngineThread_Prepare; do not invent a row for this uncaptured tick.
 		s_frameIndex = 0;
+		// This frame is the recorder's frame 0: its row is written at the next pump.
+		s_prevFrameTick = s_thisFrameTick;
 		s_progress.framesDone = s_frameIndex;
 		s_progress.percent = 0.0;
 		s_stateFrames = 0;
@@ -1123,8 +1207,20 @@ void RenderSessionDriver_RunFrame() {
 				s_frameIndex, s_job.framesTotal, recorderFrames, DemoPaused() ? 1 : 0,
 				s_awaitFirstFrame ? 1 : 0);
 
+		// The count grew for the PREVIOUS frame (RenderSessionDriver.h): its camera and its clock.
+		const double countedFrameTick = s_prevFrameTick;
+		s_prevFrameTick = s_thisFrameTick;
 		if (s_frameIndex < s_job.framesTotal && recorderFrames > s_frameIndex) {
-			AppendFrameMetadata(s_frameIndex, tick);
+			if (s_capturePov && RenderSceneCapture_Viewer(s_frameIndex) != s_capturePov) {
+				FailJob("recorded POV changed or disappeared at tick " + std::to_string(tick));
+				return;
+			}
+			AppendFrameMetadata(s_frameIndex, countedFrameTick);
+			// The sidecar row carries the same tick as the frame map row for this frame.
+			if (s_job.captureSceneData && !RenderSceneCapture_Append(s_frameIndex, RenderCaptureRowTick(countedFrameTick))) {
+				FailJob("could not write the Blender scene sidecar");
+				return;
+			}
 			s_frameIndex++;
 			// Progress is LOGICAL output frames (the same in every stream); the physical render count
 			// rides along because a four-pass take is honestly four renders per frame.
@@ -1156,6 +1252,10 @@ void RenderSessionDriver_RunFrame() {
 		if (countDone || tickDone) {
 			AfxStreams_RecordEnd();
 			RenderFrameMap_Close();
+			if (!RenderSceneCapture_Close()) {
+				FailJob("could not close the Blender scene sidecar");
+				return;
+			}
 			// Stop the world ON the out point rather than letting playback run on under the
 			// flush; RestoreEverything puts the demo back where the user was afterwards.
 			if (!DemoPaused())
@@ -1237,7 +1337,7 @@ void RenderSessionDriver_RunFrame() {
 			snprintf(note, sizeof(note), "hdr/ holds %u pre-tonemap linear EXR frame(s); ", hdrWritten);
 			s_manifestNotes += note;
 		}
-		WriteAfterEffectsCamera();
+		WriteTakeCameraFiles();
 		s_cameraFrames.clear();
 		s_cameraFrames.shrink_to_fit();
 		RenderManifest_WriteFinal(s_job, s_demoPathUtf8, "completed", s_frameIndex, s_manifestNotes);
@@ -1262,6 +1362,7 @@ void RenderSessionDriver_RunFrame() {
 		RestoreEverything();
 		Transition(S::Canceled);
 		Render_SetJobActive(false);
+		RestoreDemoPlayback();
 		Render_ApplyLivePreview();
 		SetPhase("canceled");
 		advancedfx::Message("mirv_filmmaker render: job canceled (%d frame(s) kept in %s).\n",

@@ -139,7 +139,7 @@ struct State {
     bool live=false;
     ComPtr<ID3D11PixelShader> skyShader;
     ComPtr<ID3D11Buffer> skyConstants;
-    bool skyApplied=false;uint64_t skyGeneration=0;
+    bool skyApplied=false,skyEnabled=false;uint64_t skyGeneration=0;
     unsigned draws=0,worldDraws=0,fixtureDraws=0;bool worldActive=false;Sun next{},rendered{};uint64_t generation=0,renderedGeneration=0;
     ComPtr<ID3D11Texture2D> color,source,depth,resolved,tonedColor,tonedSource;
     ComPtr<ID3D11ShaderResourceView> resolvedSrv,tonedSrv,previousInput;

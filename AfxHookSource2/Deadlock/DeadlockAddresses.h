@@ -10,7 +10,7 @@
 // what the RVA was on the build it was derived against. Re-derive from the anchor rather than
 // guessing; the offline verifier
 //
-//     py -3 Automation/verify/verify-deadlock-signatures.py
+//     py -3 Python/verify/verify-deadlock-signatures.py
 //
 // classifies every pattern here as OK / MULTI / BROKEN without launching the game.
 

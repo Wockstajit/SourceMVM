@@ -58,11 +58,15 @@ int RenderHost_PathKeyTick(int index) {
 
 int RenderHost_PathSelected() { return SourceFilmmaker::CameraPath_State().selected; }
 
-void RenderHost_PathCoverage(int& firstTick, int& lastTick) {
+bool RenderHost_PathPlayRange(int& firstTick, int& lastTick) {
 	const std::vector<CamMarker>& keys = SourceFilmmaker::CameraPath_Markers().All();
 	firstTick = keys.empty() ? 0 : keys.front().tick;
 	lastTick = keys.empty() ? 0 : keys.back().tick;
+	return lastTick > firstTick;
 }
+
+// The workspace model writes the round under the playhead into the stored range (SourceRenderModel.cpp).
+bool RenderHost_CurrentRound(RenderRange& out) { return out.Valid(); }
 
 bool RenderHost_FollowReady() {
 	SourceFilmmaker::Ui::FollowInspectorModel follow;

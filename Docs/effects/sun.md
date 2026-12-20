@@ -106,7 +106,7 @@ scene-light direction or moving the separate sun decal.
 ### 3.1 Published signatures do not match this build
 
 All of them, from both the light-rotation and the lighting-modulation threads, run against
-`game/bin/win64/scenesystem.dll` with `Misc/sigscan.py`:
+`game/bin/win64/scenesystem.dll` with `Python/research/sigscan.py`:
 
 | Pattern | From | Matches |
 |---|---|---|

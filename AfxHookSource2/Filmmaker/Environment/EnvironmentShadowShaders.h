@@ -202,12 +202,12 @@ float SurfaceSunShadow(float3 p,float3 n,float4x4 lightProjection,bool nearSun,b
     p+=n*texelWorld*.5;
     float bias=(texelWorld*slope+texelWorld*.25)*depthPerUnit+.000005;
     float4 clip=mul(lightProjection,float4(p,1));
-    // A single bilinear comparison is a hard edge one texel wide, which is what made a wide
-    // cascade look stair-stepped rather than soft. Spread the comparison over a disc measured in
-    // TEXELS: the same setting is a tight penumbra in the 0.03-unit close cascade and a broad one
-    // in the coarse full-map cascade, so the filter widens exactly where the resolution drops.
+    // Keep sun shadow softness consistent in world space across cascades (so close cascades are
+    // not razor-sharp while coarse cascades are blurry), clamped in texels to avoid aliasing.
     float radius=sunFilterInfo.x;
     if(radius<=0)return CompareMapBias(clip,0,true,bias,nearSun,closeSun,detailSun,viewmodel);
+    float worldSoft=radius*.45;
+    radius=clamp(worldSoft/max(texelWorld,1e-4),.85,4.5);
     float lit=0;
     // [loop], not [unroll]: each tap expands to CompareMapBias's own unrolled 2x2, and
     // WorldSunShadowSoft can call this for two cascades, so unrolling twelve taps multiplies into

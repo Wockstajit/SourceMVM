@@ -4,8 +4,8 @@
 // GENERATED from the shipped items_game.txt into CosmeticDefTables.inc -- they used to be
 // hand-typed here and (identically) in CosmeticUiQueries.cpp, with nothing keeping the copies
 // in sync. Both sites include the same generated header, so they classify identically by
-// construction. Regenerate with Automation/tools/generate_cosmetic_defs.py after a CS2 update;
-// Automation/verify/verify-cs2-assets.py reports when it has gone stale.
+// construction. Regenerate with Python/cosmetics/generate_cosmetic_defs.py after a CS2 update;
+// Python/verify/verify-cs2-assets.py reports when it has gone stale.
 // Background: Docs/agent/cs2-update-recovery.md.
 
 #include "CosmeticDefTables.inc"

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Local, read-only preview server + source watcher. Never builds, launches, or controls a game.
-// node Automation/ui/preview.mjs cs2|deadlock|css [--port 8823] [--open]
+// node Automation/ui/preview.mjs cs2|deadlock|native|css [--port 8823] [--open]
+// `native` builds (incrementally) and serves the CS2 native ImGui UI mockup (UiMockupNative).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,7 @@ import { digest } from '../lib/ui-source-sync.mjs';
 import { extractAll } from '../../UiMockup/extract-ui.mjs';
 import { extract } from '../../UiMockupDeadlock/extract-deadlock-ui.mjs';
 import { agentModelExporter } from '../../UiMockup/lib/vrf.mjs';
+import { build as buildNativeMockup, OUT as NATIVE_MOCKUP_OUT, SOURCE_DIRS as NATIVE_SOURCE_DIRS } from '../../UiMockupNative/build-mockup.mjs';
 import { build as buildSourceMockup, OUT as SOURCE_MOCKUP_OUT, SOURCE_DIRS, SHARED_HEADERS } from '../../UiMockupSource/build-mockup.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..', '..');
@@ -17,7 +19,7 @@ const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/ja
   '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg',
   '.svg': 'image/svg+xml', '.glb': 'model/gltf-binary', '.otf': 'font/otf', '.ttf': 'font/ttf', '.woff2': 'font/woff2', '.webm': 'video/webm',
   '.wasm': 'application/wasm' };
-const DEFAULT_PORTS = { cs2: 8823, deadlock: 8824, css: 8825 };
+const DEFAULT_PORTS = { cs2: 8823, deadlock: 8824, css: 8825, native: 8826 };
 
 // `missing(rel)` may produce a file the tree does not hold yet (a path, or a promise of one). It is
 // only asked about a path that already passed the traversal checks and does not exist.
@@ -141,10 +143,31 @@ async function watchSourceMockup({ log = console.log, interval = 1000 } = {}) {
     note: 'Source changes rebuild the WebAssembly and reload the page.' };
 }
 
+// CS2's native ImGui UI: the engine-free UI C++ (Ui/, never Ui/Host) and the stand-ins are rebuilt to
+// WebAssembly when they change. The build output holds the whole site, so it is the served folder.
+async function watchNativeMockup({ log = console.log, interval = 1000 } = {}) {
+  const stamp = () => digest(inputStamp(NATIVE_SOURCE_DIRS) + fs.readFileSync(path.join(ROOT, 'UiMockupNative', 'index.html')));
+  let built, busy = false;
+  const rebuild = async () => {
+    if (busy) return;
+    const current = stamp();
+    if (current === built) return;
+    busy = true;
+    try { await buildNativeMockup({ log }); }
+    catch (e) { log(`Mockup build failed; fix the source and save again.\n${e.message}`); }
+    finally { built = current; busy = false; }
+  };
+  await rebuild();
+  const timer = setInterval(() => { rebuild().catch(() => {}); }, interval);
+  return { dir: NATIVE_MOCKUP_OUT, stopWatch: () => clearInterval(timer), missing: null,
+    note: 'Source changes rebuild the WebAssembly; reload the page to see them.' };
+}
+
 export async function startPreview(game, { port = DEFAULT_PORTS[game], open = false } = {}) {
-  if (!Object.hasOwn(DEFAULT_PORTS, game)) throw new Error('Usage: node Automation/ui/preview.mjs cs2|deadlock|css [--port N] [--open]');
+  if (!Object.hasOwn(DEFAULT_PORTS, game)) throw new Error('Usage: node Automation/ui/preview.mjs cs2|deadlock|native|css [--port N] [--open]');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid preview port.');
-  const { dir, stopWatch, missing, note } = game === 'css' ? await watchSourceMockup() : watchPanoramaMockup(game);
+  const { dir, stopWatch, missing, note } = game === 'css' ? await watchSourceMockup()
+    : game === 'native' ? await watchNativeMockup() : watchPanoramaMockup(game);
   const server = createPreviewServer(dir, missing);
   try {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });

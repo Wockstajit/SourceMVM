@@ -46,6 +46,6 @@ Console-only tuning: `hold <ms>`, `attack <ms>`, `release <ms>`, `blinkrate <sec
 
 ## Persistence
 
-Settings save and restore through `FilmmakerSettingsStore.cpp`, including `actingGaze` and `actingDeathEyes`. The Ragdolls keep-between-demos group and reset include Method Acting. The shared panel source is `Panorama/ConfigHudRagdollsTabJs.h`.
+Settings save and restore through `FilmmakerSettingsStore.cpp`, including `actingGaze` and `actingDeathEyes`. The Ragdolls keep-between-demos group and reset include Method Acting. The panel is the native Ragdolls section (`Ui/Sections/RagdollsPicker.cpp`).
 
 Validation: build `AfxHookSource2` and `MethodActingMathTests`, run `ctest --test-dir build/x64-source2-release -C Release -R MethodActingMathTests --output-on-failure`, then install both CS2 components and verify the running demo with `mvm_debug` and close-up captures.

@@ -22,6 +22,7 @@ package main
 import (
 	"bufio"
 	"encoding/binary"
+	"io"
 	"math"
 	"os"
 
@@ -95,78 +96,65 @@ func pawnFlags(pl *common.Player) (ground, duck bool) {
 	return fl&1 != 0, fl&2 != 0
 }
 
-func runPaths(path string) {
-	f, err := os.Open(path)
-	if err != nil {
-		fail("file not found")
-		os.Exit(2)
-	}
-	defer f.Close()
+type pathCollector struct {
+	mapName    string
+	rounds     []*pathRound
+	cur        *pathRound
+	implicit   bool
+	lastTick   int
+	lastSample int
+}
 
-	p := dem.NewParser(f)
-	defer p.Close()
-
-	var mapName string
+func attachPathCollector(p dem.Parser) *pathCollector {
+	c := &pathCollector{lastSample: math.MinInt32}
 	p.RegisterNetMessageHandler(func(m *msg.CSVCMsg_ServerInfo) {
 		mn := m.GetMapName()
 		if i := lastSlash(mn); i >= 0 {
 			mn = mn[i+1:]
 		}
-		mapName = mn
+		c.mapName = mn
 	})
-
-	var rounds []*pathRound
-	var cur *pathRound
-	implicit := false // cur was opened by the first frame, not by a round_start
-	lastTick := 0
 	open := func(tick int) {
-		if cur != nil {
-			cur.end = tick
+		if c.cur != nil {
+			c.cur.end = tick
 		}
-		cur = &pathRound{start: tick, warmup: p.GameState().IsWarmupPeriod(), players: map[uint64]*pathPlayer{}}
-		rounds = append(rounds, cur)
+		c.cur = &pathRound{start: tick, warmup: p.GameState().IsWarmupPeriod(), players: map[uint64]*pathPlayer{}}
+		c.rounds = append(c.rounds, c.cur)
 	}
 	p.RegisterEventHandler(func(e events.RoundStart) {
 		t := p.GameState().IngameTick()
-		if implicit && t-cur.start < 5*64 {
-			// A recording that starts a moment before the first round_start: the same freeze time,
-			// not a round of its own.
-			implicit = false
-			cur.warmup = p.GameState().IsWarmupPeriod()
+		if c.implicit && t-c.cur.start < 5*64 {
+			c.implicit = false
+			c.cur.warmup = p.GameState().IsWarmupPeriod()
 			return
 		}
-		implicit = false
+		c.implicit = false
 		open(t)
 	})
-	// MatchStart fires when the live match begins, after warmup, a knife round or a restart. Every
-	// round before it is pre-match, like the scoreboard's (main.go), so the hook leaves it out of the
-	// match's round numbers. Its paths stay, for watching that part of the demo.
 	p.RegisterEventHandler(func(e events.MatchStart) {
-		for _, r := range rounds {
+		for _, r := range c.rounds {
 			r.warmup = true
 		}
 	})
-
-	lastSample := math.MinInt32
 	p.RegisterEventHandler(func(e events.FrameDone) {
 		gs := p.GameState()
 		t := gs.IngameTick()
-		if t > lastTick {
-			lastTick = t
+		if t > c.lastTick {
+			c.lastTick = t
 		}
-		if cur == nil {
-			open(t) // a demo that starts mid-round
-			implicit = true
+		if c.cur == nil {
+			open(t)
+			c.implicit = true
 		}
-		if t < lastSample+pathsSampleStep {
+		if t < c.lastSample+pathsSampleStep {
 			return
 		}
-		lastSample = t
+		c.lastSample = t
 		for _, pl := range gs.Participants().Playing() {
 			if pl == nil || pl.SteamID64 == 0 || !pl.IsAlive() {
 				continue
 			}
-			tr := cur.players[pl.SteamID64]
+			tr := c.cur.players[pl.SteamID64]
 			if tr == nil {
 				team := uint8(0)
 				switch pl.Team {
@@ -176,8 +164,8 @@ func runPaths(path string) {
 					team = 3
 				}
 				tr = &pathPlayer{accountID: accountID(pl.SteamID64), team: team}
-				cur.players[pl.SteamID64] = tr
-				cur.order = append(cur.order, pl.SteamID64)
+				c.cur.players[pl.SteamID64] = tr
+				c.cur.order = append(c.cur.order, pl.SteamID64)
 			}
 			pos := pl.Position()
 			s := pathSample{x: clampUnits(pos.X), y: clampUnits(pos.Y), z: clampUnits(pos.Z)}
@@ -201,28 +189,28 @@ func runPaths(path string) {
 			tr.samples = append(tr.samples, s)
 		}
 	})
+	return c
+}
 
-	if err := p.ParseToEnd(); err != nil {
-		fail(err.Error())
-		os.Exit(1)
-	}
-	if cur != nil {
-		cur.end = lastTick + 1
+func (c *pathCollector) writeTo(out io.Writer) error {
+	if c.cur != nil {
+		c.cur.end = c.lastTick + 1
 	}
 
-	kept := rounds[:0]
-	for _, r := range rounds {
+	kept := c.rounds[:0]
+	for _, r := range c.rounds {
 		if len(r.players) > 0 && r.end > r.start {
 			kept = append(kept, r)
 		}
 	}
 
-	w := bufio.NewWriterSize(os.Stdout, 1<<20)
+	w := bufio.NewWriterSize(out, 1<<20)
 	le := binary.LittleEndian
 	put := func(v any) { binary.Write(w, le, v) }
 	w.WriteString("FMRP")
 	put(uint32(pathsVersion))
 	put(uint16(pathsSampleStep))
+	mapName := c.mapName
 	if len(mapName) > math.MaxUint16 {
 		mapName = mapName[:math.MaxUint16]
 	}
@@ -254,5 +242,24 @@ func runPaths(path string) {
 			w.Write(buf)
 		}
 	}
-	w.Flush()
+	return w.Flush()
+}
+
+func runPaths(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		fail("file not found")
+		os.Exit(2)
+	}
+	defer f.Close()
+
+	p := dem.NewParser(bufio.NewReaderSize(f, 4<<20))
+	defer p.Close()
+
+	c := attachPathCollector(p)
+	if err := p.ParseToEnd(); err != nil {
+		fail(err.Error())
+		os.Exit(1)
+	}
+	_ = c.writeTo(os.Stdout)
 }

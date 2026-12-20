@@ -9,6 +9,7 @@
 
 #include "../Filmmaker.h"
 #include "../Render/RenderSessionDriver.h"
+#include "../Ui/Host/NativeUiHost.h" // NativeUi_ShowsSection: customizing a player is busy
 #include "../Platform/AtomicFile.h"
 #include "../Platform/JsonBuilder.h"
 #include "../Platform/JsonParser.h"
@@ -311,7 +312,8 @@ bool GameForeground() {
 bool ChromeHidden() { return RenderSessionDriver_WantsChromeHidden(); }
 
 bool QuietMoment() {
-	return !RenderSessionDriver_IsActive() && !CameraEditor_CustomizeModalOpen() && g_vegasCheck.load() != 2
+	// Not while customizing a player (the native UI's Customize section).
+	return !RenderSessionDriver_IsActive() && !NativeUi_CustomizeUp() &&g_vegasCheck.load() != 2
 		&& !g_vegasPending && !g_clippyVisible && !Osu_Active();
 }
 
@@ -423,7 +425,7 @@ void TickClippy() {
 	// Anywhere -- menu, demo, editor, even during a render -- with the game in front. Never while a
 	// capture could include our chrome (he would be baked into the take); a render that keeps the
 	// chrome out of its frames is fine, and there his answers are visual only (see `egg clippy`).
-	const bool busy = CameraEditor_CustomizeModalOpen() || g_vegasCheck.load() == 2 || g_vegasPending || Osu_Active();
+	const bool busy = NativeUi_CustomizeUp() ||g_vegasCheck.load() == 2 || g_vegasPending || Osu_Active();
 	if (busy || ChromeHidden() || !GameForeground()) return;
 	if (now - g_lastInputMs.load() < kClippyIdleMs) return;
 	g_lastInputMs.store(now); // the roll is spent: another 5 idle minutes for the next one

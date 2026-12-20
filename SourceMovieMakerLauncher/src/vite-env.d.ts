@@ -160,6 +160,39 @@ interface DataLocation extends ResolvedPath {
   detail: string;
 }
 
+interface BlenderDemo {
+  demo: string;
+  map: string;
+  firstTick: number;
+  endTick: number;
+  players: { steamId: string; name: string }[];
+  networkProtocol?: number;
+  buildNum?: number;
+  compatibility?: string;
+}
+
+interface BlenderSources {
+  maps: string[];
+  demoAvailable: boolean;
+  mapData: boolean;
+  blender: string;
+  vrf: string;
+}
+
+type BlenderTakeRequest = {
+  blender: string;
+  vrf: string;
+  cache: string;
+  output: string;
+  engine?: 'cycles' | 'eevee';
+  maxTexture?: number;
+  packTextures?: boolean;
+  bakedLighting?: boolean;
+  fps?: number;
+} & ({ mode: 'map' | 'glb'; map: string } | {
+  mode: 'demo'; demo: string; steamId: string; inTick: number; outTick: number; fullMap: boolean; leadIn: boolean; resume: boolean;
+});
+
 interface Window {
   sourceMvm: {
     minimizeWindow: () => void;
@@ -180,6 +213,14 @@ interface Window {
     installWorkshopTools: () => Promise<{ ok: boolean; appId: number }>;
     chooseFile: (kind?: 'game' | 'hook') => Promise<string>;
     chooseFolder: () => Promise<string>;
+    blenderExportAvailable: () => Promise<boolean>;
+    blenderSources: () => Promise<BlenderSources>;
+    chooseBlenderDemo: () => Promise<BlenderDemo | null>;
+    chooseBlenderExecutable: (kind: 'blender' | 'vrf') => Promise<string>;
+    chooseBlenderOutput: (name: string) => Promise<string>;
+    cancelBlenderExport: () => Promise<boolean>;
+    exportBlenderTake: (request: BlenderTakeRequest) => Promise<string>;
+    onBlenderExportProgress: (callback: (message: string) => void) => () => void;
     launchCs2: (settings: LauncherSettings) => Promise<{ ok: boolean; output?: string; processId?: number }>;
     onCs2StartupExit: (callback: (status: { message: string }) => void) => () => void;
     getIntroVideoUrl: () => Promise<string>;

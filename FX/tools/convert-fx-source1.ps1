@@ -176,18 +176,19 @@ $source1ImportRoot = Resolve-ExistingPath $Source1ImportDir 'Source1ImportDir'
 $source1ImportUtils = Resolve-ExistingPath (Join-Path $source1ImportRoot 'utils') 'source1import utils folder'
 $materialsImport = Resolve-ExistingPath (Join-Path $source1ImportUtils 'materials_import.py') 'materials_import.py'
 $particlesImport = Resolve-ExistingPath (Join-Path $source1ImportUtils 'particles_import.py') 'particles_import.py'
-$textureExporter = Resolve-ExistingPath (Join-Path $PSScriptRoot 'export-source1-vtf.py') 'VTF texture exporter'
-$particlePostprocess = Resolve-ExistingPath (Join-Path $PSScriptRoot 'postprocess_insurgency.py') 'Insurgency post-process tool'
-$lessVariantBuilder = Resolve-ExistingPath (Join-Path $PSScriptRoot 'build-less-variants.py') 'Less variant builder'
-$impactSmokeVariantBuilder = Resolve-ExistingPath (Join-Path $PSScriptRoot 'build-impact-smoke-variants.py') 'impact smoke variant builder'
-$impactSurfaceLayerBuilder = Resolve-ExistingPath (Join-Path $PSScriptRoot 'layer-vanilla-impacts.py') 'surface impact layer builder'
-$legacyImpactMerger = Resolve-ExistingPath (Join-Path $PSScriptRoot 'merge-legacy-povarehok-impacts.py') 'legacy Povarhok impact merger'
-$legacyWeaponSmokeLayer = Resolve-ExistingPath (Join-Path $PSScriptRoot 'layer-legacy-weapon-smoke.py') 'legacy weapon-smoke layer'
-$legacy3dDebrisStripper = Resolve-ExistingPath (Join-Path $PSScriptRoot 'strip-povarehok-3d-debris.py') 'Povarhok 3D debris stripper'
-$povarehokSparkScaler = Resolve-ExistingPath (Join-Path $PSScriptRoot 'scale-povarehok-metal-sparks.py') 'Povarhok metal-spark scaler'
-$nadeImpactFeather = Resolve-ExistingPath (Join-Path $PSScriptRoot 'feather-nade-impact-smoke.py') 'nade/impact smoke feather'
-$modernHeTrailAnim = Resolve-ExistingPath (Join-Path $PSScriptRoot 'animate-modern-he-trails.py') 'Modern HE smoke-trail flow'
-$additiveAlphaRepair = Resolve-ExistingPath (Join-Path $PSScriptRoot 'repair-additive-alpha.py') 'additive alpha repair'
+$fxScripts = Resolve-ExistingPath (Join-Path $repoRoot 'Python\fx') 'Python FX scripts folder'
+$textureExporter = Resolve-ExistingPath (Join-Path $fxScripts 'export-source1-vtf.py') 'VTF texture exporter'
+$particlePostprocess = Resolve-ExistingPath (Join-Path $fxScripts 'postprocess_insurgency.py') 'Insurgency post-process tool'
+$lessVariantBuilder = Resolve-ExistingPath (Join-Path $fxScripts 'build-less-variants.py') 'Less variant builder'
+$impactSmokeVariantBuilder = Resolve-ExistingPath (Join-Path $fxScripts 'build-impact-smoke-variants.py') 'impact smoke variant builder'
+$impactSurfaceLayerBuilder = Resolve-ExistingPath (Join-Path $fxScripts 'layer-vanilla-impacts.py') 'surface impact layer builder'
+$legacyImpactMerger = Resolve-ExistingPath (Join-Path $fxScripts 'merge-legacy-povarehok-impacts.py') 'legacy Povarhok impact merger'
+$legacyWeaponSmokeLayer = Resolve-ExistingPath (Join-Path $fxScripts 'layer-legacy-weapon-smoke.py') 'legacy weapon-smoke layer'
+$legacy3dDebrisStripper = Resolve-ExistingPath (Join-Path $fxScripts 'strip-povarehok-3d-debris.py') 'Povarhok 3D debris stripper'
+$povarehokSparkScaler = Resolve-ExistingPath (Join-Path $fxScripts 'scale-povarehok-metal-sparks.py') 'Povarhok metal-spark scaler'
+$nadeImpactFeather = Resolve-ExistingPath (Join-Path $fxScripts 'feather-nade-impact-smoke.py') 'nade/impact smoke feather'
+$modernHeTrailAnim = Resolve-ExistingPath (Join-Path $fxScripts 'animate-modern-he-trails.py') 'Modern HE smoke-trail flow'
+$additiveAlphaRepair = Resolve-ExistingPath (Join-Path $fxScripts 'repair-additive-alpha.py') 'additive alpha repair'
 $source2ConverterRoot = Resolve-ExistingPath $Source2ConverterDir 'Source2ConverterDir'
 $modelConverter = Resolve-ExistingPath (Join-Path $source2ConverterRoot 'convert_model.py') 'Source2Converter convert_model.py'
 
@@ -232,7 +233,7 @@ Ensure-GeneratedJunction $coreJunction $coreGameDir
 # -RefreshInsurgencyFromGame re-extracts the committed tree from a local Insurgency 2 install
 # first (for pulling in an updated game); otherwise the install is never touched.
 if ($RefreshInsurgencyFromGame) {
-    $insurgencyExtractor = Resolve-ExistingPath (Join-Path $PSScriptRoot 'extract-insurgency-fx.py') 'Insurgency FX extractor'
+    $insurgencyExtractor = Resolve-ExistingPath (Join-Path $fxScripts 'extract-insurgency-fx.py') 'Insurgency FX extractor'
     Write-Host "Refreshing committed Insurgency source tree: $InsurgencySourceDir" -ForegroundColor Cyan
     $extractArgs = @($insurgencyExtractor, '--output', $InsurgencySourceDir)
     if ($InsurgencyRoot) { $extractArgs += @('--insurgency-root', $InsurgencyRoot) }
@@ -256,7 +257,7 @@ if ($stagedPcfs -eq 0) { throw "No .pcf files found under $insurgencyPcfSrc" }
 # with its own runtime toggle -- `mirv_filmmaker fx moneyshot`, ParticleFxMoney.cpp -- and it
 # is the one Povarehok effect that survived the Insurgency rebake (user request 2026-09-01):
 # Insurgency ships no money burst, so there was nothing to re-source it from. Extracted once by
-# FX\tools\extract-povarehok-money.py; the mod folder is never read at build time.
+# Python\fx\extract-povarehok-money.py; the mod folder is never read at build time.
 $moneyPcfSrc = Resolve-ExistingPath (Join-Path $MoneySourceDir 'particles\filmmaker\money') 'committed money PCF tree'
 Write-Host "Staging committed money-on-headshot sources from: $MoneySourceDir" -ForegroundColor Cyan
 foreach ($sub in @('materials', 'models')) {
@@ -285,7 +286,7 @@ Get-ChildItem -LiteralPath $moneyPcfSrc -Filter '*.pcf' | ForEach-Object {
 $modernAvailable = $false
 if (-not $SkipModern) {
     if ($RefreshModernFromGmod) {
-        $modernExtractor = Join-Path $PSScriptRoot 'extract-modern-particles-gmod.py'
+        $modernExtractor = Join-Path $fxScripts 'extract-modern-particles-gmod.py'
         if ((Test-Path -LiteralPath $GmodWorkshopRoot) -and (Test-Path -LiteralPath $GmodRoot)) {
             Write-Host "Refreshing committed Modern source tree from GMod: $ModernSourceDir" -ForegroundColor Cyan
             & $Python $modernExtractor --workshop-root $GmodWorkshopRoot --gmod-root $GmodRoot --output $ModernSourceDir
@@ -428,7 +429,7 @@ if ($LASTEXITCODE -ne 0) { throw "Nade/impact smoke feather failed with exit cod
 if ($LASTEXITCODE -ne 0) { throw "Modern HE smoke-trail flow failed with exit code $LASTEXITCODE" }
 
 # Layering copies old unlit smoke assets, so normalize lighting after all compositions.
-& $Python (Join-Path $PSScriptRoot 'light-weapon-smoke.py') --content-root $contentDir
+& $Python (Join-Path $fxScripts 'light-weapon-smoke.py') --content-root $contentDir
 if ($LASTEXITCODE -ne 0) { throw "Weapon-smoke lighting failed with exit code $LASTEXITCODE" }
 
 # LAST material pass before compile: give every additive sprite whose alpha channel is opaque a
@@ -491,7 +492,7 @@ if ($Compile) {
     # after the 2026-07-04 split -- so a new FXRULE automatically keeps its assets);
     # everything else is deleted from this generated tree so resourcecompiler never
     # sees it. Cuts the shipped pack ~85% and the compile time by minutes.
-    $validator = Resolve-ExistingPath (Join-Path $PSScriptRoot 'validate-fx-assets.py') 'FX asset validator'
+    $validator = Resolve-ExistingPath (Join-Path $fxScripts 'validate-fx-assets.py') 'FX asset validator'
     $particleFxCpp = Resolve-ExistingPath (Join-Path $repoRoot 'AfxHookSource2\Filmmaker\Movie\ParticleFx.cpp') 'ParticleFx.cpp'
     $validationReport = Join-Path $OutputRoot 'validation.json'
     $runtimeRoots = Join-Path $OutputRoot 'runtime-roots.txt'
@@ -566,7 +567,7 @@ if ($Compile) {
     # The Povarehok HE (HE On/Less) compiles into the LEGACY game root above; the mounted pack is
     # built from $gameDir. Copy its closure (and any legacy-only texture a staged material names)
     # across, or the swap target is missing and HE On silently plays vanilla (2026-09-26).
-    $legacyHeStager = Resolve-ExistingPath (Join-Path $PSScriptRoot 'stage-legacy-he.py') 'legacy HE stager'
+    $legacyHeStager = Resolve-ExistingPath (Join-Path $fxScripts 'stage-legacy-he.py') 'legacy HE stager'
     & $Python $legacyHeStager --legacy-game-root $legacyGameRoot --legacy-content-root $legacyContentRoot --game-root $gameDir
     if ($LASTEXITCODE -ne 0) { throw "Staging the Povarehok HE explosion failed with exit code $LASTEXITCODE" }
 

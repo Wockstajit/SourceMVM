@@ -51,6 +51,7 @@ private:
 	// from PushData because it changes on its own schedule -- a folder toggle must not wait for
 	// a library rescan, and a rescan must not resend the organiser state.
 	void PushOrganizer();
+	void PushCsgoPort();
 	void PollCommands(DemoLibrary& library);
 
 	void* FindRootPanel();
@@ -67,10 +68,12 @@ private:
 	short m_symDemos = -1;
 	short m_symOrg = -1;
 	short m_symWhatsNew = -1;
+	short m_symCsgoPort = -1;
 	bool m_whatsNewPushed = false;
 	bool m_whatsNewOpen = false;
 	uint64_t m_lastVersion = (uint64_t)-1;
 	uint64_t m_lastOrgVersion = (uint64_t)-1;
+	uint64_t m_lastCsgoPortVersion = (uint64_t)-1;
 	std::string m_lastRepairSignature;
 };
 

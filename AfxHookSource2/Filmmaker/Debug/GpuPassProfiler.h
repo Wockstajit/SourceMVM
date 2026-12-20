@@ -7,7 +7,7 @@
 // immediate context or on a deferred context whose command list executes before the frame's
 // present. Work the hook adds inside native CS2 draws (derived material programs, the lamp shadow
 // kernel) is not a separate pass: it shows in the frame minus the timed passes, and its cost is
-// measured by toggling it (Automation/verify/profile-gpu-costs.py).
+// measured by toggling it (Python/verify/profile-gpu-costs.py).
 #include <cstdint>
 
 struct ID3D11DeviceContext;

@@ -68,9 +68,9 @@ void Render_RequestCancel();
 // header's playback_ticks, cached per demo path). false when unavailable (no demo / no header).
 bool Render_GetDemoBounds(int& outStartTick, int& outEndTick);
 
-// Resolve the CURRENT range mode to concrete ticks for UI display (FullDemo, CameraPathBounds,
-// SelectedCameraSegment resolve here; CurrentRound resolves JS-side and is pushed back via
-// "render setrange"; CustomTicks is already concrete). out always receives a copy of the
+// Resolve the CURRENT range mode to concrete ticks (FullDemo, CameraPathBounds,
+// SelectedCameraSegment and CurrentRound resolve here, the round from the playhead and the demo
+// scan's rounds; CustomTicks is already concrete). out always receives a copy of the
 // current range (with ticks overwritten when resolution succeeds); the return value says
 // whether the resolved span is actually usable (out.startTick < out.endTickExclusive).
 bool Render_ResolveRangeForDisplay(RenderRange& out);

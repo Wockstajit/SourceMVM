@@ -16,6 +16,7 @@
 #include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
 
 #include <cstring>
+#include <iterator>
 
 extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
 
@@ -67,7 +68,9 @@ const char* const kRagdollReset[] = {
 	"mirv_filmmaker methodacting reset",
 };
 // The tab footers call effects reset <group>, so manual resets and keep-off resets
-// execute these same lists. EFFECTS covers every card on its tab.
+// execute these same lists. The "effects" keep flag covers both lists below: CS2's own
+// lighting and sky moved to the LOOK tab (UI audit C1), so `effects reset effects` is the
+// EFFECTS tab's cards and `effects reset look` is the two CS2 cards on LOOK.
 const char* const kEffectsReset[] = {
 	// VFX -- modes first, then the master: SetMode auto-enables the master for any non-Off mode,
 	// so clearing the master first would just be switched back on by the row below it.
@@ -81,18 +84,23 @@ const char* const kEffectsReset[] = {
 	"mirv_filmmaker fx moneyshot off",
 	"mirv_filmmaker fx flashblind on",
 	"mirv_filmmaker fx off quiet",
-	// LIGHTING
+	"mirv_filmmaker fx mollylights off",
+	"mirv_filmmaker fx helights off",
+	"mirv_filmmaker fx flashlights off",
+	// SMOKE & TINT
+	"mirv_colors smokes t default",
+	"mirv_colors smokes ct default",
+	"mirv_filmmaker world smoke appearance reset",
+	"mirv_filmmaker world modulate reset",
+};
+const char* const kLookEngineReset[] = {
+	// SUN & EXPOSURE
 	"mirv_filmmaker world exposure auto quiet",
 	"mirv_filmmaker world light reset",
 	"mirv_filmmaker world sun reset",
 	"mirv_filmmaker world shadows reset",
 	"mirv_filmmaker world customshadow reset",
-	// ATMOSPHERE
-	"mirv_colors smokes t default",
-	"mirv_colors smokes ct default",
-	"mirv_filmmaker world smoke appearance reset",
-	"mirv_filmmaker world modulate reset",
-	// WEATHER & SKY
+	// SKYBOX & CLOUDS
 	"mirv_filmmaker world sky default",
 	"mirv_filmmaker world skyorient reset",
 	"mirv_sky color default",
@@ -269,8 +277,9 @@ void EffectsPersistence_RunFrame() {
 		}
 		if (!g_keep[kKeepEffects]) {
 			for (const char* c : kEffectsReset) ExecCmd(c);
+			for (const char* c : kLookEngineReset) ExecCmd(c);
 			MvmDebugLog_LinefAlways("effects.keep", "effects keep off: reset to defaults (%d commands)",
-				(int)(sizeof(kEffectsReset) / sizeof(kEffectsReset[0])));
+				(int)(std::size(kEffectsReset) + std::size(kLookEngineReset)));
 		}
 	}
 
@@ -292,7 +301,8 @@ void EffectsPersistence_RunCommand(int argc, advancedfx::ICommandArgs* args, con
 		if (i == kKeepCamera) for (const char* c : kCameraReset) ExecCmd(c);
 		else if (i == kKeepEffects) for (const char* c : kEffectsReset) ExecCmd(c);
 		else if (i == kKeepRagdolls) for (const char* c : kRagdollReset) ExecCmd(c);
-		else { advancedfx::Warning("Use effects reset camera|effects|ragdolls.\n"); return; }
+		else if (0 == _stricmp(group, "look")) for (const char* c : kLookEngineReset) ExecCmd(c);
+		else { advancedfx::Warning("Use effects reset camera|effects|look|ragdolls.\n"); return; }
 		MvmDebugLog_LinefAlways("config.reset", "tab=%s disabled and reset", group);
 		return;
 	}

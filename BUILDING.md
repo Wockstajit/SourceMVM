@@ -75,7 +75,7 @@ Every one of these is also available as an explicit script parameter (`-Cs2Dir`,
 `--game`, …), which takes precedence over the environment.
 
 The shared resolvers behind this are `Automation\lib\Resolve-Cs2Dir.ps1` (PowerShell) and
-`Automation\lib\steam_paths.py` (Python). Use them rather than writing a new path guess. A
+`Python\lib\steam_paths.py` (Python). Use them rather than writing a new path guess. A
 hardcoded library path works on one machine only.
 
 ## Launcher-only build (CS2 untouched)
@@ -206,7 +206,7 @@ After changing the map extractor, compare its output with a reference extraction
 files (see [map data extraction](Docs/effects/map-data-extraction.md#verification)):
 
 ```batch
-py -3 Automation/verify/compare-map-data.py <reference-dir> <candidate-dir> de_inferno de_dust2
+py -3 Python/verify/compare-map-data.py <reference-dir> <candidate-dir> de_inferno de_dust2
 ```
 
 ## Legacy full HLAE package
@@ -244,6 +244,6 @@ Before an upstream-style HLAE release (legacy path):
 - update the version in `HLAE/CMakeLists.txt`;
 - update the GUIDs in `HLAE/UpdateCheck.cs`;
 - update the package/bundle versions in the WiX sources under `Installer/`;
-- regenerate `CREDITS.md` with `py -3 Tools\make_credits.py`;
+- regenerate `CREDITS.md` with `py -3 Python\tools\make_credits.py`;
 - verify Rust license metadata when dependencies changed;
 - run the full native and JavaScript test commands above.
