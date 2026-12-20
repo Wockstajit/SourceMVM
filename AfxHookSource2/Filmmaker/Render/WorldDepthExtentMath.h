@@ -14,6 +14,14 @@ struct DepthExtent {
 // The world pass's viewport as last seen on the render thread; 0 until one was.
 inline DepthExtent g_worldViewport;
 
+// CS2 draws the world into its own slice of the depth range (0 to 0.95; the sky and viewmodel use
+// the rest). Below 100% render scale a later pass sets a 0 to 1 viewport before the world depth is
+// unbound, so the slice is remembered from the world pass itself: reading it as 0 to 1 turns every
+// distance into a near one.
+inline bool IsWorldDepthBand(float minDepth, float maxDepth) {
+	return minDepth == 0.f && maxDepth > .5f && maxDepth < 1.f;
+}
+
 // The rendered part of a texWidth x texHeight depth texture. A viewport that is unknown or does
 // not fit inside the texture leaves the whole texture, the mapping at 100% render scale.
 inline DepthExtent UsedDepthExtent(unsigned texWidth, unsigned texHeight, const DepthExtent& viewport) {

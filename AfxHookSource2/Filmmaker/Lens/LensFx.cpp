@@ -953,6 +953,13 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 	for (int i = 0; i < 16; ++i) k.inverseViewProjection[i] = inv[i];
 	const DepthExtent used = UsedDepthExtent(dd.Width, dd.Height, g_worldViewport);
 	k.dims = { W, H, used.width, used.height };
+	if (MvmDebugLog_Active()) {
+		static unsigned s_extentLog = 0;
+		if ((s_extentLog++ % 120) == 0)
+			MvmDebugLog_Linef("lens.depth", "color=%ux%u depth=%ux%u fmt=%d samples=%u viewport=%.0fx%.0f used=%.0fx%.0f range=%.3f..%.3f",
+				td.Width, td.Height, dd.Width, dd.Height, (int)dd.Format, dd.SampleDesc.Count,
+				g_worldViewport.width, g_worldViewport.height, used.width, used.height, depthMin, depthMax);
+	}
 	k.depthInfo = { depthMin, depthMax, 0, 0 };
 	k.frame = { dt, L[DofFocusSpeed], 0, g.focusValid ? 0.f : 1.f };
 	k.dofA = { L[DofMode], L[DofFocus], L[DofFstop], autoFocus ? 1.f : 0.f };

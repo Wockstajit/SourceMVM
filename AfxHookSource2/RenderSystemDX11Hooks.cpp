@@ -983,6 +983,8 @@ private:
 std::map<D3D11_TEXTURE2D_DESC, std::pair<size_t, ID3D11Texture2D *>, CAfxCapture::D3d11Texture2DDescCmp> CAfxCapture::m_IntermediateSurfaces;
 
 D3D11_VIEWPORT g_ViewPort;
+// The depth slice of this frame's world pass (IsWorldDepthBand); 0 until one was set. Render thread.
+static float g_worldBandMax = 0.f;
 
 class CProjectionMatrix {
 public:
@@ -3018,6 +3020,10 @@ void STDMETHODCALLTYPE New_OMSetRenderTargets( ID3D11DeviceContext * This,
                 UINT numViewPorts = 1;
                 This->RSGetViewports(&numViewPorts, &g_ViewPort);
                 Filmmaker::g_worldViewport = { g_ViewPort.Width, g_ViewPort.Height };
+                if (g_worldBandMax > 0.f) {
+                    g_ViewPort.MinDepth = 0.f;
+                    g_ViewPort.MaxDepth = g_worldBandMax;
+                }
 
                 g_CampathDrawer.OnRenderThread_Draw(This, &g_ViewPort, g_pRedrawRenderTargetView, g_pRedrawDepthStencilView);
 
@@ -3588,6 +3594,7 @@ public:
 
     virtual void OnCallback(void) {
         g_iDraw = 0;
+        g_worldBandMax = 0.f;
         if(auto pRenderPassCommands = g_RenderCommands.RenderThread_GetCommands()) {
             pRenderPassCommands->OnBeforeClear(); 
         }
@@ -4961,6 +4968,12 @@ void STDMETHODCALLTYPE New_RSSetViewports( ID3D11DeviceContext * This,
     UINT NumViewports,
     const D3D11_VIEWPORT *pViewports) {
     Filmmaker::PixelStateLayer::OnSetViewports(This, NumViewports, pViewports);
+
+    if(!g_bInOwnDraw && pViewports && NumViewports && (g_iDraw == 1 || g_iDraw == 2) &&
+       This->GetType()==D3D11_DEVICE_CONTEXT_IMMEDIATE &&
+       Filmmaker::IsWorldDepthBand(pViewports[0].MinDepth, pViewports[0].MaxDepth)) {
+        g_worldBandMax = pViewports[0].MaxDepth;
+    }
 
     // Read-only evidence for the viewmodel's depth/projection boundary. Never infer
     // "hands" from pixel distance: a nearby wall can occupy exactly the same depth.

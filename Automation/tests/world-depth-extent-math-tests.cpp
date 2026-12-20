@@ -23,6 +23,20 @@ int main() {
 	Check(UsedDepthExtent(1280, 720, { 2560, 1440 }), 1280, 720, "a viewport larger than the depth is stale");
 	Check(UsedDepthExtent(2560, 1440, { 1024, 1024 }), 2560, 1440, "a square pass is not the world's");
 
-	std::printf(g_failures ? "%d failure(s)\n" : "ok\n", g_failures);
+	const struct { float min, max; bool world; const char* what; } bands[] = {
+		{ 0.f, 0.95f, true, "the world's slice" },
+		{ 0.f, 1.f, false, "a full-range pass" },
+		{ 0.f, 0.1f, false, "a near slice" },
+		{ 0.95f, 1.f, false, "the slice past the world" },
+		{ 1.f, 1.f, false, "an empty range" },
+	};
+	for (const auto& band : bands) {
+		if (Filmmaker::IsWorldDepthBand(band.min, band.max) != band.world) {
+			std::printf("FAIL: %s\n", band.what);
+			++g_failures;
+		}
+	}
+
+	std::printf(g_failures ?"%d failure(s)\n" : "ok\n", g_failures);
 	return g_failures ? 1 : 0;
 }
