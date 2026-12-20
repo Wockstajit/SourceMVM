@@ -29,13 +29,13 @@ These addresses and layouts describe this binary snapshot, not update-stable con
 
 ## Using the controls
 
-Open CONFIG > EFFECTS > ATMOSPHERE > LOOK. Changing a slider enables
+Open CONFIG > EFFECTS > SMOKE & TINT > LOOK. Changing a slider enables
 Custom appearance. Switching it off restores native rendering while keeping the
 slider values; Reset appearance restores the shipped defaults and switches it off.
 Settings are saved with the existing settings store and Effects carry-over preference.
 Cell size, grid count and cloud scale are the VOLUME group at the bottom of the same page.
 The card's sub-tabs are SMOKE (colour), LOOK and WORLD TINT.
-Reset appearance, the Atmosphere card reset and the bottom Reset Effects
+Reset appearance, the Smoke & Tint card reset and the bottom Reset Effects
 button all restore defaults and switch the override off.
 
 ```text

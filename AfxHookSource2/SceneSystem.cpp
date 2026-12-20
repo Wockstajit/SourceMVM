@@ -259,7 +259,7 @@ std::atomic<bool> g_playersOnlyGreenCloudsSuppressed{false};
 // byte-patched `_black`->`_green` with its 4x4 DXT1 cube repainted solid green. That same-length
 // rename is why the material lives under materials/skybox/ instead of materials/filmmaker/ -- the
 // compiled KV3 blocks are LZ4-compressed, so only equal-length string patches are possible.
-// Regenerate after a CS2 update with FX/tools/build-green-sky.py.
+// Regenerate after a CS2 update with Python/fx/build-green-sky.py.
 bool g_playersOnlyGreenSkyOverride = false;
 constexpr const char* kPlayersOnlyGreenSkyMaterial = "materials/skybox/sky_green.vmat";
 std::mutex g_playersOnlyGreenRestoreMutex;

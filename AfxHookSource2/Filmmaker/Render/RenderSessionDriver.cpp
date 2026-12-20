@@ -26,8 +26,8 @@
 #include "../Movie/CameraPath.h"
 #include "../Movie/CameraBridge.h"
 #include "../Movie/DemoTimescale.h"
+#include "../Movie/GameHudView.h" // the job's HUD mode, as an override of the user's Game UI view
 #include "../Movie/DemoScrub.h"
-#include "../Panorama/CameraEditorHud.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Platform/TextEncoding.h"
 #include "../Demo/PlayingDemoPath.h"
@@ -402,7 +402,7 @@ void RestoreEverything() {
 
 	RenderResolution_DisengageOverride();
 
-	CameraEditorHudRef().ClearHudViewOverride();
+	GameHudView_ClearOverride();
 
 	if (s_guard) {
 		s_guard->Restore();
@@ -881,7 +881,7 @@ void RenderSessionDriver_RunFrame() {
 		// debug-view cvars, so the viewer gets their X-ray back after every job outcome.
 		s_guard->TrackCvar("spec_show_xray", ReadBoolCvar("spec_show_xray", "1").c_str());
 		DemoCmd("spec_show_xray 0");
-		// HUD None hides the Panorama HUD (HudView::HideAll below), but CS2's crosshair is not a
+		// HUD None hides the Panorama HUD (GameHudView::HideAll below), but CS2's crosshair is not a
 		// Panorama panel: it stays drawn into the frame unless its cvar is off (same reason as
 		// HudBlackout). Game/Full renders keep it, as part of the game HUD they ask for.
 		if (s_job.passes.hud == RenderHudMode::None) {
@@ -911,9 +911,9 @@ void RenderSessionDriver_RunFrame() {
 		RenderPlayersOnlyGreen_SetViewmodelPlayerSide(s_job.camera != RenderCameraSource::Pov);
 
 		switch (s_job.passes.hud) {
-		case RenderHudMode::None: CameraEditorHudRef().SetHudViewOverride(CameraEditorHud::HudView::HideAll); break;
-		case RenderHudMode::Game: CameraEditorHudRef().SetHudViewOverride(CameraEditorHud::HudView::InGame); break;
-		case RenderHudMode::Full: CameraEditorHudRef().SetHudViewOverride(CameraEditorHud::HudView::ShowAll); break;
+		case RenderHudMode::None: GameHudView_SetOverride(GameHudView::HideAll); break;
+		case RenderHudMode::Game: GameHudView_SetOverride(GameHudView::InGame); break;
+		case RenderHudMode::Full: GameHudView_SetOverride(GameHudView::ShowAll); break;
 		}
 
 		if (s_job.camera == RenderCameraSource::CameraPath) {

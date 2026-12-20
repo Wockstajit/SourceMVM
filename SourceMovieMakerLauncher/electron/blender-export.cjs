@@ -62,7 +62,7 @@ function exportTools(repo, runtimeBin = '', host = '', fxAssets = '') {
   const automation = path.join(repo, 'Automation');
   const bin = path.join(runtimeBin || path.join(repo, 'build', 'source2-release', 'bin'), 'x64');
   return {
-    importer: path.join(automation, 'tools', 'blender_take.py'),
+    importer: path.join(repo, 'Python', 'blender', 'blender_take.py'),
     script: path.join(automation, 'cinematics', 'export-blender-take.ps1'),
     demoInfo: path.join(bin, 'FilmmakerDemoInfo', 'FilmmakerDemoInfo.exe'),
     hook: path.join(bin, 'AfxHookSource2.dll'),
@@ -100,7 +100,7 @@ async function inspectDemo(demoInfo, demo) {
   const file = await fs.promises.open(demo, 'r');
   try { await file.read(header); } finally { await file.close(); }
   if (header.toString('ascii', 0, 7) === 'HL2DEMO') {
-    throw new Error('This is a CS:GO demo. Choose a CS2 demo.');
+    throw new Error('This is a CS:GO demo. Use the CS:GO port picker to choose a CS2 map, then select the converted replay.');
   }
 
   // Fast metadata path (<70 ms on 350 MB demos) reads header, fileinfo offset, and first full packet userinfo.

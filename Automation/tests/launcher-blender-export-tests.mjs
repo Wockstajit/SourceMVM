@@ -116,23 +116,21 @@ test('GLB validation rejects empty geometry, missing textures and incomplete fil
   await blender.checkMapGlb(target);
 });
 
-test('CS:GO demos are rejected before the CS2 parser runs', async (t) => {
+test('CS:GO demos get port instructions before the CS2 parser runs', async (t) => {
   const { file } = fixture(t);
   const demo = file('legacy.dem');
   fs.writeFileSync(demo, 'HL2DEMO\0');
-  await assert.rejects(blender.inspectDemo('no-need-for-parser', demo), /CS:GO demo/);
+  await assert.rejects(blender.inspectDemo('no-need-for-parser', demo), /CS:GO port picker/);
 });
 
-test('packaged Blender replay includes its launch scripts and importer modules', () => {
+test('packaged Blender replay includes its conversion helper and launch scripts', () => {
   const manifest = new URL('../../SourceMovieMakerLauncher/package.json', import.meta.url);
   const resources = JSON.parse(fs.readFileSync(manifest, 'utf8')).build.extraResources;
   const scripts = resources.find((entry) => entry.to === 'Automation').filter;
-  for (const file of ['launch/launch-demo.ps1', 'cinematics/export-blender-take.ps1']) {
+  for (const file of ['launch/launch-demo.ps1', 'lib/DemoPlayback.ps1', 'cinematics/export-blender-take.ps1']) {
     assert.ok(scripts.includes(file), file);
     assert.ok(fs.existsSync(new URL('../' + file, import.meta.url)), file);
   }
-  assert.ok(scripts.includes('tools/blender_take*.py'));
-  assert.ok(fs.existsSync(new URL('../tools/blender_take.py', import.meta.url)));
 });
 
 test('Workshop discovery handles split packages, preloaded bytes and duplicate map names', (t) => {

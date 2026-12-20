@@ -24,8 +24,15 @@ void RunMainThreadPostFrame(bool panelOpen);
 void AppendStateJson(std::ostringstream &out);
 // True while something is being recorded, for the on-screen indicator.
 bool Recording();
-// The line shown at the top of the screen; empty when nothing is happening. Main thread.
-std::string HudLine(bool &recording);
+// What the line at the top of the screen says (the native UI words it, Ui/Huds/TakesLineHud.cpp).
+// Kind None while nothing is happening or a demo plays. Main thread.
+struct HudStatus {
+	enum class Kind { None, Recording, Playing, DemoRecording, AddingBots, GettingReady, Dead, DeadPlays };
+	Kind kind = Kind::None;
+	int elapsedSec = 0; // Recording, Playing, DemoRecording
+	int lengthSec = 0;  // Playing, DemoRecording
+};
+HudStatus GetHudStatus();
 // F6 records, F7 plays, in a private match. True when the key was claimed. Any thread.
 bool HandleKey(unsigned vkey, bool down);
 // Called for each WM_KEYDOWN before HandleKey: whether Windows says the key was already down (bit 30

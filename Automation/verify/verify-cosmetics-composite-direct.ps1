@@ -159,8 +159,8 @@ try {
 
     # Compare ONLY the weapon-viewmodel crop. PASS needs the skin change to beat both the absolute
     # floor and a multiple of the same-tick noise floor (so HUD/TAA jitter cannot fake a pass).
-    $noiseJson = & python (Join-Path $automationRoot 'tools\image_diff.py') $realA $realB --crop $WeaponCrop
-    $skinJson  = & python (Join-Path $automationRoot 'tools\image_diff.py') $realA $after --crop $WeaponCrop
+    $noiseJson = & python (Join-Path $automationRoot '..\Python\tools\image_diff.py') $realA $realB --crop $WeaponCrop
+    $skinJson  = & python (Join-Path $automationRoot '..\Python\tools\image_diff.py') $realA $after --crop $WeaponCrop
     Add-Content -LiteralPath $logFile -Value "NOISE $noiseJson"
     Add-Content -LiteralPath $logFile -Value "SKIN  $skinJson"
     $noiseMean = [double]((Get-LastMatch $noiseJson '"mean":\s*([0-9.]+)'))

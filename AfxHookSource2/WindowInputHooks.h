@@ -45,3 +45,5 @@ void WindowInputHooks_FilterRawInput(RAWINPUT* raw);
 // Main thread, once per frame: whether the director owns the wheel right now, and dispatch the raw
 // notches collected since the last frame.
 void WindowInputHooks_MainThreadFrame(bool directorOwnsWheel);
+// True while the mouse steers the camera (free cam look), so the pointer is not free for UI.
+bool WindowInputHooks_MouseSteersCamera();

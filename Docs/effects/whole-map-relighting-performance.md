@@ -24,12 +24,12 @@ Subsequent health output reports mean, p50, p95, p99, maximum frame time and the
 33.33 ms. These are whole-frame CPU wall-clock intervals, not isolated GPU pass times.
 The low-frequency health command copies the ring under a lock and sorts outside it.
 
-[`profile-relight-motion.py`](../../Automation/verify/profile-relight-motion.py) drives a
+[`profile-relight-motion.py`](../../Python/verify/profile-relight-motion.py) drives a
 forward/reverse camera interpolation and records heartbeat-derived FPS and frame-time tails
 without recording screenshots during measurement. Run in an already joined offline map:
 
 ```text
-python Automation/verify/profile-relight-motion.py --routes routes.json --output result.json --seconds 10
+python Python/verify/profile-relight-motion.py --routes routes.json --output result.json --seconds 10
 ```
 
 The routes JSON is an array of objects with `name`, `start` and `finish`; each pose is
@@ -150,7 +150,7 @@ restores the previous path in the same process:
   texel) on WARP and with `--hardware`. The summary is not offered while the first-person pass has
   its own close cascade in the atlas. At the Inferno spawn the pass fell from about 2.0 to 1.05 ms.
 
-[`profile-lighting-switches.py`](../../Automation/verify/profile-lighting-switches.py) alternates each
+[`profile-lighting-switches.py`](../../Python/verify/profile-lighting-switches.py) alternates each
 switch off and on at fixed poses, two rounds of five seconds a side, and with `--capture` compares
 window captures. 2560x1440, 4x MSAA, Environment at its defaults with the sky, clouds and sun on
 (elevation 35, azimuth 135), spawn and one interior pose a map:
@@ -183,7 +183,7 @@ Inferno spawn (1920x1080), and `csm_max_num_cascades_override` is already 0 ther
 the scene system on a worker thread (`scenesystem.dll+0xa2d4f`, under `InitDrawingData`).
 
 What the frame is still made of, at the same settings (GPU pass profile and
-[`profile-gpu-costs.py`](../../Automation/verify/profile-gpu-costs.py)):
+[`profile-gpu-costs.py`](../../Python/verify/profile-gpu-costs.py)):
 
 - The lit draws themselves (the engine's shading with our light loop, lamp shadow filter and bounce
   query) are 45 to 60% of the GPU frame. In the Inferno church the map's lamps cost about 8 ms of a
@@ -218,7 +218,7 @@ process:
   unless an exposure was pinned). CS2 carries that exposure in the per-view constants of every lit
   draw: `b1[18].x`, with its reciprocal in `.y`. Forcing `mat_tonemap_force_scale` to 0.5, 1 and 2
   made `.x` follow exactly, and with the scale back at 0 it read 1.1 on Inferno and 1.7 on Ancient
-  ([`find-engine-exposure.py`](../../Automation/verify/find-engine-exposure.py) repeats this with
+  ([`find-engine-exposure.py`](../../Python/verify/find-engine-exposure.py) repeats this with
   `mirv_relight dumpview`). The hook copies that row to a staging buffer once a frame and reads it
   a frame or two later without waiting (`NativeExposureScale` in
   [`EnvironmentNativeMaterial.cpp`](../../AfxHookSource2/Filmmaker/Environment/EnvironmentNativeMaterial.cpp)).
@@ -258,7 +258,7 @@ stays inside its lists with fine slices and with lit bounds, and the box against
 60,000 receivers that random face depth can light all lie inside it. `RelightClusterGpuTests` still
 require the GPU masks to equal the CPU bounds.
 
-[`profile-lighting-switches.py`](../../Automation/verify/profile-lighting-switches.py) alternates
+[`profile-lighting-switches.py`](../../Python/verify/profile-lighting-switches.py) alternates
 each switch off and on, two rounds of four seconds a side. Milliseconds a frame saved; the last
 column is all five off against all five on:
 

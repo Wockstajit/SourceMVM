@@ -257,14 +257,14 @@ bool Schema_Init(HMODULE schemaSystemDll) {
 
 	// The global is stored right before the lea of the "schema_list_bindings <substring>" help
 	// text. Same shape in Deadlock as in CS2 -- confirmed unique in this build's schemasystem.dll
-	// by Automation/verify/dump-deadlock-offsets.py, which records where it landed.
+	// by Python/verify/dump-deadlock-offsets.py, which records where it landed.
 	const size_t at = getAddress(schemaSystemDll,
 		"48 89 05 ?? ?? ?? ?? 4C 8D 0D ?? ?? ?? ?? 33 C0 48 C7 05");
 	if (!at) {
 		g_failure = "the schema system pattern did not match";
 		advancedfx::Warning(
 			"AfxHookDeadlock: the schema system pattern did not match. Entity features stay off;\n"
-			"re-derive with Automation/verify/dump-deadlock-offsets.py.\n");
+			"re-derive with Python/verify/dump-deadlock-offsets.py.\n");
 		return false;
 	}
 

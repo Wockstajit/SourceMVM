@@ -8,7 +8,7 @@
     resources\bundle\:
 
         bundle\runtime\...               hook DLL, injector, demo helpers, resources (as the payload)
-        bundle\fx\source_mvm_fx\         the FX pack as ONE file (source_mvm_fx.vpk, FX/tools/pack-fx-vpk.py)
+        bundle\fx\source_mvm_fx\         the FX pack as ONE file (source_mvm_fx.vpk, Python/fx/pack-fx-vpk.py)
                                          beside its loose gameinfo.gi and ui_override\ (the SOURCE:MVM
                                          intro, which must stay loose to outrank csgo/)
         bundle\dlss5\...                 Streamline, both nvngx_dlssnr runtimes, the RenoDX add-on,
@@ -91,13 +91,18 @@ $required = @(
 $missing = $required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $binRoot $_)) }
 if ($missing) { throw "The staged build at $StageRoot is missing:`n  $($missing -join "`n  ")`nBuild the hook first." }
 
+# Keep the hook's symbols before they are stripped, so crash reports from this release resolve to
+# function names (Automation/tools/archive-symbols.ps1). Refuses a PDB from a different link.
+& (Join-Path $repoRoot 'Automation\tools\archive-symbols.ps1') -BinDir (Join-Path $binRoot 'x64') `
+    -PdbDir (Join-Path $StageRoot 'pdb\x64')
+
 $runtime = Join-Path $bundle 'runtime'
 New-Item -ItemType Directory -Path (Join-Path $runtime 'x64') -Force | Out-Null
 # Copy files explicitly, filtering development and unfinished Deadlock artifacts before staging.
 $x64Root = (Resolve-Path -LiteralPath (Join-Path $binRoot 'x64')).Path
 Get-ChildItem -LiteralPath $x64Root -Recurse -File | ForEach-Object {
     $relative = $_.FullName.Substring($x64Root.Length + 1)
-    if ($relative -match '(?i)deadlock' -or $_.Extension -in '.pdb', '.lib', '.exp', '.i64', '.id0', '.id1', '.id2', '.nam', '.til' -or
+    if ($relative -match '(?i)^agent[\\/]' -or $relative -match '(?i)deadlock' -or $_.Extension -in '.pdb', '.lib', '.exp', '.i64', '.id0', '.id1', '.id2', '.nam', '.til' -or
         $_.Name -ieq 'ffmpeg.ini' -or $_.Name -like 'AfxHookSource2.*.dll') { return }
     $target = Join-Path (Join-Path $runtime 'x64') $relative
     New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
@@ -141,7 +146,7 @@ New-Item -ItemType Directory -Path $fx -Force | Out-Null
 # Packed only when those inputs changed since the last build; otherwise the cached archive is
 # reused as is (same bytes, same timestamp, so the fx component keeps its install stamp).
 $prebuiltRoot = Join-Path $repoRoot 'FX\render-materials\prebuilt'
-$packTool = Join-Path $repoRoot 'FX\tools\pack-fx-vpk.py'
+$packTool = Join-Path $repoRoot 'Python\fx\pack-fx-vpk.py'
 $fxInputStamp = Get-TextStamp ((Get-TreeStamp $FxRoot, $prebuiltRoot) + '|' + (Get-Item -LiteralPath $packTool).LastWriteTimeUtc.Ticks)
 $cachedVpk = Join-Path $cacheDir 'source_mvm_fx.vpk'
 $cachedStamp = Join-Path $cacheDir 'source_mvm_fx.vpk.stamp'

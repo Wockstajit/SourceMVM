@@ -120,7 +120,7 @@ function Capture([string]$name) {
 }
 
 function Diff-Mean([string]$a, [string]$b) {
-    $json = & python (Join-Path $automationRoot 'tools\image_diff.py') $a $b --crop $WeaponCrop
+    $json = & python (Join-Path $automationRoot '..\Python\tools\image_diff.py') $a $b --crop $WeaponCrop
     return [double]((LastMatch $json '"mean":\s*([0-9.]+)'))
 }
 
@@ -241,7 +241,7 @@ Write-Host "Verify: $($testPlan.Count) mesh cases (owned + pickup per weapon typ
 
 # Batch-load test paints (one Python call)
 $defList = @($testPlan | ForEach-Object { [int]$_.weaponDefIndex } | Select-Object -Unique)
-$paintsJson = & python (Join-Path $automationRoot 'tools\export_test_paints.py') @($defList | ForEach-Object { "$_" })
+$paintsJson = & python (Join-Path $automationRoot '..\Python\cosmetics\export_test_paints.py') @($defList | ForEach-Object { "$_" })
 $paintsMap = $paintsJson | ConvertFrom-Json
 
 $proof = [ordered]@{ runAt = (Get-Date -Format o); fast = [bool]$Fast; demo = $demoPlay; cases = @(); weapons = @(); crashVeh = 0 }
@@ -519,7 +519,7 @@ try {
     $proof.overall_pass = ($failed.Count -eq 0) -and $proof.cs2Alive -and (($finalCrash.crashVehDelta -eq 0) -or $benignOnly) -and $flickOk -and ($proof.cases.Count -gt 0)
 
     $proof | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $proofFile -Encoding UTF8
-    & python (Join-Path $automationRoot 'tools\make_moment_preview.py') $outAbs --pattern '*_baseline.png' 2>$null
+    & python (Join-Path $automationRoot '..\Python\cosmetics\make_moment_preview.py') $outAbs --pattern '*_baseline.png' 2>$null
 
     if (-not $proof.overall_pass) { exit 1 }
     Write-Host "`nPASS $proofFile" -ForegroundColor Green

@@ -4,16 +4,16 @@
 // It is deliberately standalone: app.js does not know this file exists beyond the handful of
 // accessors it publishes on window.MvmMockup. Delete this file and the mockup is unchanged.
 //
-//   index.html?surface=cameraeditor              -- pick a surface
-//   index.html?surface=cameraeditor&bare=1       -- hide the harness chrome, stage fills the window
-//   index.html?surface=cameraeditor&zoom=1       -- pin the stage to true 1:1 (default in bare mode)
-//   index.html?surface=confighud&act=Effects     -- run a sidebar action/state button by its label
-//   index.html?surface=cameraeditor&hold=1200    -- extra settle time in ms before ready
-//   index.html?surface=cameraeditor&cmd=mirv_filmmaker dock timeline
+//   index.html?surface=filmmakergui              -- pick a surface
+//   index.html?surface=filmmakergui&bare=1       -- hide the harness chrome, stage fills the window
+//   index.html?surface=filmmakergui&zoom=1       -- pin the stage to true 1:1 (default in bare mode)
+//   index.html?surface=workshop&act=Reset menu fixtures -- run a sidebar action/state button by its label
+//   index.html?surface=filmmakergui&hold=1200    -- extra settle time in ms before ready
+//   index.html?surface=workshop&cmd=ws hide 1
 //                                                -- send console command(s), ';'-separated, after settle
 //   index.html?surface=demobar&drag=MirvSpeedRow,60 -- press on a panel's centre and drag it +60px
-//   index.html?surface=confighud&click=pid:LoopBtn -- hit-test and click a real Panorama control
-//   index.html?surface=confighud&click=label:HANDHELD CAMERA -- labels resolve to their control
+//   index.html?surface=workshop&click=pid:MvmWsHide -- hit-test and click a real Panorama control
+//   index.html?surface=workshop&click=label:GO   -- labels resolve to their control
 //   index.html?surface=x&act=State one|State two  -- several sidebar buttons, in order
 //
 // window.MvmCompare.ready resolves once the surface is built and settled. Headless capture polls

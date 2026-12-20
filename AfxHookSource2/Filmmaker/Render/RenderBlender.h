@@ -8,7 +8,10 @@
 // Also supports rendering the same area/range natively through CS2 and optionally generating matching
 // native-vs-Blender comparison renders.
 
+#include <sstream>
 #include <string>
+
+struct ImDrawList;
 
 namespace advancedfx {
 class ICommandArgs;
@@ -46,6 +49,8 @@ struct RenderBlenderState {
 };
 
 void RenderBlender_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd);
+void RenderBlender_AppendStateJson(std::ostringstream& ss);
+void RenderBlender_DrawAreaOverlay(ImDrawList* drawList, float viewX, float viewY, float viewW, float viewH);
 void RenderBlender_RunFrame();
 void RenderBlender_Shutdown();
 

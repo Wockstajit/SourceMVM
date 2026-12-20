@@ -2,7 +2,7 @@
 //
 // Writes every player's position, eye angles, ground/crouch state and velocity for each demo tick
 // in a range, plus the shots and kills inside it, as one JSON document. The cinematic planner
-// (Automation/cinematics/shotplan.py) frames, collision-checks and previews camera paths against
+// (Python/cinematics/shotplan.py) frames, collision-checks and previews camera paths against
 // this track without playing the demo in game.
 //
 // Its own program for the same reason as the sibling killscan/smokescan tools: the main

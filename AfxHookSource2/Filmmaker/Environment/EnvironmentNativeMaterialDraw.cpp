@@ -334,7 +334,7 @@ bool BindOwnedInputs(ID3D11DeviceContext* ctx,ID3D11Device* device,const D3D11_V
     filterRows[1]=Relight::FaceGuardTexels/Relight::AtlasWidth;
     filterRows[2]=Relight::FaceGuardTexels/Relight::AtlasHeight;
     if(skyboxShadow){
-        Relight::ShadowFilterRows(Relight::NativeFilterTexels*set.sunAngle/.53f*set.shadowSoftness,filterRows);
+        Relight::ShadowFilterRows(Relight::NativeFilterTexels*1.85f*set.sunAngle/.53f*set.shadowSoftness,filterRows);
         filterRows[9]*=float(Relight::AtlasWidth)/Relight::SunCascadeSize;filterRows[10]=-filterRows[9];
         filterRows[13]*=float(Relight::AtlasHeight)/Relight::SunCascadeSize;filterRows[14]=-filterRows[13];
     }
@@ -553,9 +553,8 @@ bool FinalizeOwnedConstants(ID3D11DeviceContext* ctx,ID3D11Device* device,ID3D11
 }
 }
 NativeMaterialSkyScope::NativeMaterialSkyScope(ID3D11DeviceContext* ctx,bool enabled){
-    if(!enabled||!ctx||!state.frame.active||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return;
+    if(!enabled||!ctx||!state.frame.active||!state.skyEnabled||state.skyApplied||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return;
     const auto climate=EffectiveClimate(state.frame.scene.climate);
-    if(climate[CL_sky]<=0)return;
     ComPtr<ID3D11PixelShader> ps;ctx->PSGetShader(&ps,nullptr,nullptr);
     char name[128]{};UINT bytes=sizeof(name)-1;
     if(!ps||FAILED(ps->GetPrivateData(WKPDID_D3DDebugObjectName,&bytes,name))||bytes>=sizeof(name))return;
@@ -619,7 +618,7 @@ bool PrepareSmokeInputs(ID3D11Device* device,ID3D11DeviceContext* ctx){
     state.smokeRecords.clear();
     for(const auto& entry:ranked){const unsigned index=entry.second;const auto& light=set.lights[index];
         const unsigned first=index<state.proofFirstTiles.size()?state.proofFirstTiles[index]:~0u;
-        if(first==~0u){if(!set.shadows||!light.transient)state.smokeRecords.push_back(Relight::ToRecord(light,set.intensity));continue;}
+        if(first==~0u){if(!set.shadows||(!light.transient&&!light.runtimeShadows))state.smokeRecords.push_back(Relight::ToRecord(light,set.intensity));continue;}
         for(unsigned face=0;face<Relight::FixtureFaces(light);++face)
             state.smokeRecords.push_back(Relight::ToShadowedRecord(light,set.intensity,state.proofMatrices[first+face].data(),first+face));
     }
@@ -761,7 +760,21 @@ void NativeMaterialLiveScope::UnlitCardDim(ID3D11DeviceContext* ctx,bool world){
     overlayScaled=true;context=ctx;
 }
 NativeMaterialLiveScope::NativeMaterialLiveScope(ID3D11DeviceContext* ctx,bool enabled){
-    // THE 3D SKYBOX'S UNLIT DRAWS first, apart from everything below that concerns lit draws: taken
+    // Fast-path reuse FIRST: while PixelStateLayer is active, the viewport and pixel shader have
+    // not changed since the previous lit world draw, so checking reuse before RSGetViewports avoids
+    // hundreds/thousands of redundant D3D11 state queries per frame.
+    if(ctx&&!state.proofActive&&!state.reuseActive&&PixelStateLayer::Active(ctx)){
+        // The previous lit draw left its inputs bound. Anything this decision depends on ends that
+        // substitution when it changes, so a draw that still finds it held needs exactly those inputs.
+        // For the length of this draw the context is as a freshly set up draw leaves it: our
+        // bindings visible to the code that runs inside the draw's detour, nested draws left alone.
+        if(enabled&&state.live){
+            PixelStateLayer::NoteReuse();++state.litDraws;
+            reusing=true;state.reuseActive=true;PixelStateLayer::Suspend();return;
+        }
+        PixelStateLayer::Flush(PixelStateLayer::End::Ineligible);
+    }
+    // THE 3D SKYBOX'S UNLIT DRAWS next, apart from everything below that concerns lit draws: taken
     // after it, Mirage's haze cards were skipped on some frames and runs without a trace.
     if(ctx&&state.live&&ctx->GetType()==D3D11_DEVICE_CONTEXT_IMMEDIATE){
         D3D11_VIEWPORT sv{};UINT n=1;ctx->RSGetViewports(&n,&sv);
@@ -786,17 +799,6 @@ NativeMaterialLiveScope::NativeMaterialLiveScope(ID3D11DeviceContext* ctx,bool e
     if(!enabled&&ctx&&state.live&&MvmDebugLog_Active()){
         D3D11_VIEWPORT diagnostic{};UINT n=1;ctx->RSGetViewports(&n,&diagnostic);
         if(n==1)Census(ctx,"live-disabled-hook",diagnostic);
-    }
-    if(ctx&&!state.proofActive&&!state.reuseActive&&PixelStateLayer::Active(ctx)){
-        // The previous lit draw left its inputs bound. Anything this decision depends on ends that
-        // substitution when it changes, so a draw that still finds it held needs exactly those inputs.
-        // For the length of this draw the context is as a freshly set up draw leaves it: our
-        // bindings visible to the code that runs inside the draw's detour, nested draws left alone.
-        if(enabled&&state.live){
-            PixelStateLayer::NoteReuse();++state.litDraws;
-            reusing=true;state.reuseActive=true;PixelStateLayer::Suspend();return;
-        }
-        PixelStateLayer::Flush(PixelStateLayer::End::Ineligible);
     }
     if(!enabled||!ctx||!state.live||state.proofActive||state.reuseActive||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return;
     LiveLapStart();

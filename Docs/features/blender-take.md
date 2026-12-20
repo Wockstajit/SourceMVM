@@ -1,6 +1,6 @@
 # Export a CS2 map or demo clip to Blender
 
-The [Blender importer](../../Automation/tools/blender_take.py) builds an editable `.blend` from an
+The [Blender importer](../../Python/blender/blender_take.py) builds an editable `.blend` from an
 installed map or a completed Render workspace take. Recorded takes add the camera, evaluated
 model poses and gameplay event cues when available. The capture movie opens in a reference scene.
 
@@ -22,7 +22,9 @@ Open **Advanced → Blender** and choose a source.
   The renderer reserves 64 ticks for warm-up. The end tick is exclusive.
   Close CS2 before starting. The launcher opens an offline replay,
   records at 64 fps, verifies the POV and tick sequence, and closes the replay after capture.
-  CS:GO demos are not supported; choose a CS2 demo.
+  When supported, older CS2 demos are upgraded and checked for obsolete decal messages
+  in the capture session folder. The converter leaves the original demo intact. CS:GO demos
+  need a target map in the port picker before they can be used for CS2 playback.
   **Record a half-second lead-in** captures another 32 ticks when there is room after warm-up.
   The importer trims these by the actual frame timestamps. Disable this option if the player
   only becomes available at the start of the shot.
@@ -49,7 +51,7 @@ For a standalone map from the command line, omit `--take`. This also accepts a p
 optionally `--pack-textures`.
 
 ```powershell
-& $Blender -b --factory-startup -Y --python-exit-code 1 --python Automation/tools/blender_take.py -- `
+& $Blender -b --factory-startup -Y --python-exit-code 1 --python Python/blender/blender_take.py -- `
     --map $MapVpk --gameinfo $GameInfo --vrf $Source2ViewerCli --cache $Cache --output $Output `
     --map-data-tool $MapDataTool --baked-lighting --map-sounds --pack-textures
 ```
@@ -155,7 +157,7 @@ parallax. Use `-ReflectionProbes:$false` or `--no-reflection-probes` to omit it.
    `$Take`, `$Map`, and `$Output` are the take folder, map asset, and new `.blend` path.
 
 ```powershell
-& $Blender -b --factory-startup -Y --python-exit-code 1 --python Automation/tools/blender_take.py -- `
+& $Blender -b --factory-startup -Y --python-exit-code 1 --python Python/blender/blender_take.py -- `
     --take $Take --map $Map --output $Output
 ```
 
@@ -508,9 +510,9 @@ checks. The two ticks are the start and last included tick. Use the Python comma
 either result folder to build the viewer.
 
 ```powershell
-& $Blender -b --factory-startup -Y $Output --python-exit-code 1 --python Automation/tools/blender_take_compare.py -- `
+& $Blender -b --factory-startup -Y $Output --python-exit-code 1 --python Python/blender/blender_take_compare.py -- `
     --take $Take --output $Comparison --ticks $InTick ($OutTick - 1) --modes capture volume editable
-python Automation/verify/compare-blender-take.py --take $Take --output $Comparison --in-tick $InTick --out-tick $OutTick
+python Python/verify/compare-blender-take.py --take $Take --output $Comparison --in-tick $InTick --out-tick $OutTick
 ```
 
 Background comparisons default to 75% or the saved percentage, whichever is lower, and cap
@@ -556,15 +558,15 @@ preferences. The comparison script only selects devices in its own process.
 
 ## Reference map import
 
-`Automation/tools/blender_map_library.py` builds an unmodified reference `.blend` of a map with a
+`Python/blender/blender_map_library.py` builds an unmodified reference `.blend` of a map with a
 bundled third-party map builder. Use it to check whether a difference comes from the take's
 material and lighting work or from the converted assets themselves.
 
 ```powershell
-python Automation/tools/blender_map_library.py --map $Cs2Maps\de_cache.vpk --output de_cache-reference.blend --work $Folder
+python Python/blender/blender_map_library.py --map $Cs2Maps\de_cache.vpk --output de_cache-reference.blend --work $Folder
 ```
 
-The builder files in `Automation/tools/third_party/map_library/` are byte-for-byte copies of an
+The builder files in `Python/blender/third_party/map_library/` are byte-for-byte copies of an
 MIT-licensed project, kept with its `LICENSE`. The script checks their SHA-256 before every
 build and refuses to run if a file changed. Do not edit them; put SourceMVM changes in
 SourceMVM files. Blender runs headless.
@@ -572,17 +574,17 @@ SourceMVM files. Blender runs headless.
 ## Blender checks
 
 ```powershell
-& $Blender -b --factory-startup -Y --python-exit-code 1 --python Automation/tests/blender-take-tests.py
-& $Blender -b --factory-startup -Y --python-exit-code 1 --python Automation/tests/blender-effects-plate-tests.py -- --ffmpeg $Ffmpeg
+& $Blender -b --factory-startup -Y --python-exit-code 1 --python Python/tests/blender-take-tests.py
+& $Blender -b --factory-startup -Y --python-exit-code 1 --python Python/tests/blender-effects-plate-tests.py -- --ffmpeg $Ffmpeg
 ```
 
 The cable hanging, tube, sound scheduling, water depth fill and time-of-day sun run without
 Blender:
 
 ```powershell
-python Automation/tests/blender-take-map-scene-tests.py
+py -3 Python/tests/blender-take-map-scene-tests.py
 ```
 
 ```powershell
-python Automation/tests/blender-take-water-daytime-tests.py
+py -3 Python/tests/blender-take-water-daytime-tests.py
 ```

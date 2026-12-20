@@ -12,7 +12,7 @@
         <store>\AfxHookSource2.pdb\<pdb guid><age>\AfxHookSource2.pdb
 
     That is the layout DbgHelp reads through "srv*<store>", which is how
-    Automation\tools\discord-reports.py resolves report stacks. The store is git-ignored; keep it
+    Python\tools\discord-reports.py resolves report stacks. The store is git-ignored; keep it
     (or point SOURCEMVM_SYMBOL_STORE at a backed-up folder): a lost PDB cannot be rebuilt.
 
 .PARAMETER BinDir

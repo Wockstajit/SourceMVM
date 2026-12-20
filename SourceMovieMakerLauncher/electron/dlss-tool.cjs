@@ -27,7 +27,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const crypto = require('node:crypto');
-const { execFileSync } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
+const { promisify } = require('node:util');
+
+const execFileAsync = promisify(execFile);
 
 const ASSET_DIR = path.join(__dirname, 'dlss');
 const VERSIONS = JSON.parse(fs.readFileSync(path.join(ASSET_DIR, 'payload-versions.json'), 'utf8'));
@@ -68,23 +71,26 @@ function bundledPayloadDir() {
 // Display adapter names. PowerShell's CIM query fails on some machines (blocked, slow WMI, a
 // broken repository), which reported a present RTX 5070 Ti as "No NVIDIA GPU was found", so the
 // display-class registry keys and nvidia-smi are asked too.
-function adapterNames() {
-  const run = (file, args) => {
-    try { return execFileSync(file, args, { encoding: 'utf8', windowsHide: true, timeout: 15000 }); } catch { return ''; }
+async function adapterNames() {
+  const run = async (file, args) => {
+    try {
+      const { stdout } = await execFileAsync(file, args, { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+      return stdout || '';
+    } catch { return ''; }
   };
   const names = [];
-  run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-    '(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join "|"'])
+  (await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    '(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join "|"']))
     .split('|').forEach((n) => names.push(n.trim()));
   if (!names.some((n) => /nvidia/i.test(n))) {
-    run('reg.exe', ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}',
-      '/s', '/v', 'DriverDesc']).split(/\r?\n/).forEach((line) => {
+    (await run('reg.exe', ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}',
+      '/s', '/v', 'DriverDesc'])).split(/\r?\n/).forEach((line) => {
       const m = /DriverDesc\s+REG_SZ\s+(.+)$/i.exec(line.trim());
       if (m) names.push(m[1].trim());
     });
   }
   if (!names.some((n) => /nvidia/i.test(n))) {
-    run('nvidia-smi.exe', ['-L']).split(/\r?\n/).forEach((line) => {
+    (await run('nvidia-smi.exe', ['-L'])).split(/\r?\n/).forEach((line) => {
       const m = /^GPU \d+:\s*(.+?)\s*\(UUID/i.exec(line.trim());
       if (m) names.push(/nvidia/i.test(m[1]) ? m[1] : `NVIDIA ${m[1]}`);
     });
@@ -94,8 +100,8 @@ function adapterNames() {
 
 // The NVIDIA GPU, from Windows' own adapter list. RTX 50-series (Blackwell) runs NVIDIA's signed
 // runtime; RTX 20/30/40 need the compatible build. Anything else cannot run DLSS 5.
-function detectVariant() {
-  const names = adapterNames();
+async function detectVariant() {
+  const names = await adapterNames();
   const nvidia = names.filter((n) => /nvidia/i.test(n));
   const rtx = (n) => { const m = /RTX\s*(?:PRO\s*)?(\d{2})\d{2}/i.exec(n); return m ? Number(m[1]) : 0; };
   const series = nvidia.map(rtx).filter(Boolean).sort((a, b) => b - a);
@@ -596,7 +602,7 @@ async function install({ cs2Exe, payloadDir, reshadePath, variant, onProgress })
   // A self-contained build supplies the folder and reads the runtime off the GPU.
   if (!payloadDir) payloadDir = bundledPayloadDir();
   if (!variant) {
-    const detected = detectVariant();
+    const detected = await detectVariant();
     if (!detected.supported) throw new Error(detected.reason);
     variant = detected.variant;
     say(`${detected.gpu}: using the ${variant} runtime.`);

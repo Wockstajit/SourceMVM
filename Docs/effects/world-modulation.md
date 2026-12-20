@@ -39,7 +39,7 @@ Material-backed draws do not also receive the per-draw tint once the exact mater
 published as owned. Streamed instances that have not exposed `g_vColorTint` remain eligible for
 the guarded fallback, so a map transition cannot leave a player or prop neutral for one frame.
 
-The Config panel's Atmosphere → World Tint intentionally sends the same colour to `world`, `props`,
+The Config panel's Smoke & Tint → World Tint intentionally sends the same colour to `world`, `props`,
 and `sunclouds`. Mirage shows why that is necessary: a draw-only tint changes walls, while crates, foliage, and
 character gear keep their authored tan/green. The material path reaches those layers too, while
 the blue HDR sky remains a separate sun/cloud category. The white wash comes from an HDR light

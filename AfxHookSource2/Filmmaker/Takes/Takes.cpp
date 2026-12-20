@@ -1175,39 +1175,37 @@ bool HandleKey(unsigned vkey, bool down) {
 
 void NoteKeyRepeat(bool repeat) { g_keyRepeat.store(repeat, std::memory_order_relaxed); }
 
-std::string HudLine(bool &recording) {
+HudStatus GetHudStatus() {
+	using K = HudStatus::Kind;
 	std::lock_guard<std::recursive_mutex> lock(g.mutex);
-	recording = g.rec.active;
-	if (PlayingDemo()) return "";
-	char text[96];
+	HudStatus st;
+	if (PlayingDemo()) return st;
 	const float rate = g.scene.tickRate > 0 ? g.scene.tickRate : 64.0f;
-	auto clock = [](float seconds, char *out, size_t size) {
-		const int s = (std::max)(0, int(seconds));
-		snprintf(out, size, "%d:%02d", s / 60, s % 60);
-	};
-	char a[16], b[16];
+	auto secs = [](float seconds) { return (std::max)(0, int(seconds)); };
 	if (g.rec.active) {
-		clock(g.rec.track.ticks.size() / rate, a, sizeof(a));
-		snprintf(text, sizeof(text), "REC %s  F6 to stop", a);
-		return text;
+		st.kind = K::Recording;
+		st.elapsedSec = secs(g.rec.track.ticks.size() / rate);
+		return st;
 	}
-	if (g.phase == Phase::WaitBots) return "Adding bots...";
-	if (g.phase == Phase::WaitSpawn) return "Getting ready...";
+	if (g.phase == Phase::WaitBots) { st.kind = K::AddingBots; return st; }
+	if (g.phase == Phase::WaitSpawn) { st.kind = K::GettingReady; return st; }
 	// Rounds do not end once takes are set up, so being dead would otherwise look like being stuck.
 	if (g.setupDone && (g.phase == Phase::Idle || g.phase == Phase::Finished)) {
 		void *host = Server::HostController();
 		void *pawn = host ? Server::PawnOf(host) : nullptr;
-		if (host && Server::Team(host) >= 2 && !(pawn && Server::Alive(pawn)))
-			return g.scene.tracks.empty() ? "You are dead. F7 brings you back" : "You are dead. F7 plays and brings you back";
+		if (host && Server::Team(host) >= 2 && !(pawn && Server::Alive(pawn))) {
+			st.kind = g.scene.tracks.empty() ? K::Dead : K::DeadPlays;
+			return st;
+		}
 	}
 	if (g.phase == Phase::Running) {
 		const int length = SceneLengthTicks(g.scene);
-		clock((std::min)(Server::TickCount() - g.sceneStartTick, length) / rate, a, sizeof(a));
-		clock(length / rate, b, sizeof(b));
-		snprintf(text, sizeof(text), g.demoRecording ? "DEMO %s / %s" : "PLAYING %s / %s  F7 to stop", a, b);
-		return text;
+		st.kind = g.demoRecording ? K::DemoRecording : K::Playing;
+		st.elapsedSec = secs((std::min)(Server::TickCount() - g.sceneStartTick, length) / rate);
+		st.lengthSec = secs(length / rate);
+		return st;
 	}
-	return "";
+	return st;
 }
 
 uint8_t ClassifyServerWeapon(void *weapon) {
@@ -1978,8 +1976,8 @@ void RunCommand(int argc, advancedfx::ICommandArgs *args, const char *cmd) {
 	} else if (0 == _stricmp(sub, "anim")) {
 		const char *what = argc > 3 ? arg(3) : "status";
 		if (0 == _stricmp(what, "catalog")) {
-			std::string js = "$.ConfigHudAap && $.ConfigHudAap.setCatalog(" + ActorAnim::CatalogJson() + ");";
-			ActorAnim::QueueScript(js);
+			// The native picker (Ui/Sections/BotsPicker.cpp) asks for the pack to be read.
+			(void)ActorAnim::CatalogJson();
 		} else if (0 == _stricmp(what, "view")) {
 			const char *clip = argc > 4 ? arg(4) : "off";
 			if (0 == _stricmp(clip, "off") || !clip[0]) {

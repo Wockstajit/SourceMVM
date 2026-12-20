@@ -5,80 +5,34 @@
 #include "../Panorama/PanoramaBridge.h"
 #include "../../DeathMsg.h" // AfxHookSource2_GetPanoramaHudPanel
 
-#include <string>
+#include <cstdio>
 
 namespace Filmmaker::Takes {
 namespace {
 
-const char *const kHudJs = R"TKJS(
-(function () {
-  try {
-    var old = $('#TakesStatusLine'); if (old) old.DeleteAsync(0);
-    var line = $.CreatePanel('Label', $.GetContextPanel(), 'TakesStatusLine');
-    line.hittest = false;
-    line.style.horizontalAlign = 'center';
-    line.style.verticalAlign = 'top';
-    line.style.marginTop = '72px';
-    line.style.paddingLeft = '12px'; line.style.paddingRight = '12px';
-    line.style.paddingTop = '4px'; line.style.paddingBottom = '4px';
-    line.style.fontSize = '18px'; line.style.fontWeight = 'bold';
-    line.style.borderRadius = '4px';
-    line.style.zIndex = '420';
-    line.visible = false;
-    $.TakesStatus = function (text, recording) {
-      line.visible = !!text;
-      line.text = text || '';
-      // Warmup ending restarts the round once, and CS2 answers that with a big MATCH START banner.
-      // Its own animation drives the opacity, so the panel is switched off instead.
-      var alerts = $.GetContextPanel().FindChildTraverse('HudAlerts');
-      if (alerts) alerts.visible = !text;
-      line.style.color = '#ffffffff';
-      line.style.backgroundColor = recording ? '#c23030e6' : '#14181ccc';
-    };
-  } catch (e) { $.Msg('TakesStatus build failed: ' + e); }
-})();
-)TKJS";
+// Hides or restores CS2's HudAlerts (the MATCH START banner). No panel of its own.
+const char *const kHideAlertsJs =
+	"(function(){var a=$.GetContextPanel().FindChildTraverse('HudAlerts'); if(a) a.visible=%s;})();";
 
 PanoramaBridge g_bridge;
 void *g_hud = nullptr;
-bool g_built = false;
-std::string g_shown;
-
-void Show(const std::string &text, bool recording) {
-	std::string script = "$.TakesStatus && $.TakesStatus('";
-	script += text;
-	script += recording ? "',true);" : "',false);";
-	g_bridge.RunScript(script.c_str());
-}
+int g_hidden = -1; // what was last written for this HUD: 1 hidden, 0 restored, -1 nothing yet
 
 } // namespace
 
 void RunHudFrame() {
-	bool recording = false;
-	const std::string text = HudLine(recording);
-	if (text.empty() && g_shown.empty()) return;
+	const bool hide = GetHudStatus().kind != HudStatus::Kind::None;
+	if (!hide && g_hidden != 1) return; // nothing to put back
 	g_bridge.Init();
 	unsigned char *hud = AfxHookSource2_GetPanoramaHudPanel();
-	if (!hud) {
-		g_hud = nullptr;
-		g_built = false;
-		g_shown.clear();
-		return;
-	}
-	if (hud != g_hud) {
-		g_hud = hud;
-		g_built = false;
-		g_shown.clear();
-	}
+	if (!hud) { g_hud = nullptr; g_hidden = -1; return; }
+	if (hud != g_hud) { g_hud = hud; g_hidden = -1; }
+	if ((hide ? 1 : 0) == g_hidden) return;
 	g_bridge.SetContextPanel(hud);
-	if (!g_built) {
-		if (!g_bridge.CanRunScript() || !g_bridge.ContextPanel()) return;
-		if (!g_bridge.RunScript(kHudJs)) return;
-		g_built = true;
-	}
-	if (text == g_shown) return;
-	g_shown = text;
-	Show(text, recording);
+	if (!g_bridge.CanRunScript() || !g_bridge.ContextPanel()) return;
+	char script[192];
+	snprintf(script, sizeof(script), kHideAlertsJs, hide ? "false" : "true");
+	if (g_bridge.RunScript(script)) g_hidden = hide ? 1 : 0;
 }
 
 } // namespace Filmmaker::Takes

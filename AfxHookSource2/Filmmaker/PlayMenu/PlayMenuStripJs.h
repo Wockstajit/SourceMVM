@@ -220,24 +220,102 @@ R"FMJS(
       return out + '\n';
     };
 
+)FMJS"
+// MSVC caps one string literal at ~16 KB (C2026): the script continues in a second literal.
+R"FMJS(
+    // ---- Studio look -----------------------------------------------------------------------
+    // The popups and the small controls this page adds use the native UI's Studio tokens
+    // (Ui/UiTheme.h), so they read as the same app as the filmmaker's own windows. The page itself
+    // stays CS2's. Every value is inline; Panorama has no :hover here, so hover and press are
+    // painted from the panel events.
+    var TK = M.TK = {
+      scrim: 'rgba(0,0,0,0.70)', panel: '#15171bd9', line: '#ffffff12', rule: '#ffffff0d',
+      btn: '#1c1f24', btnHot: '#23272d', btnDown: '#2a2e35', btnLine: '#ffffff1a',
+      acc: '#6cb6ff', accHot: '#8cc6ff', accDown: '#58a6f0', ink: '#0a1220',
+      field: '#0f1114', fieldHot: '#ffffff26', seg: '#2a2e35', on: '#34c26b', knob: '#a7adb7',
+      title: '#f3f4f6', label: '#e7e9ec', label2: '#c9cdd3', caption: '#a7adb7', hint: '#8a919c'
+    };
+    M.styleText = function (l, size, color, weight) {
+      l.style.fontFamily = 'Stratum2';
+      l.style.fontSize = size + 'px';
+      l.style.fontWeight = weight || 'normal';
+      l.style.color = color;
+      return l;
+    };
+    // Section caption: 11 bold, upper case, tracked 1.3 px.
+    M.styleCaption = function (l) {
+      M.styleText(l, 11, TK.caption, 'bold');
+      l.style.textTransform = 'uppercase';
+      l.style.letterSpacing = '1.3px';
+      return l;
+    };
+    M.rule = function (parent, id) {
+      var r = $.CreatePanel('Panel', parent, id, {});
+      r.style.width = '100%'; r.style.height = '1px'; r.style.backgroundColor = TK.rule;
+      return r;
+    };
+    // 28 px button, radius 4. kind 'primary' fills with the accent; anything else is the plain
+    // #1c1f24 button. The caption is never clipped: the button grows to fit it.
+    M.paintButton = function (b, state) {
+      var s = state || 'rest', p = b.__kind === 'primary';
+      var fill = p ? (s === 'down' ? TK.accDown : s === 'hot' ? TK.accHot : TK.acc)
+                   : (s === 'down' ? TK.btnDown : s === 'hot' ? TK.btnHot : TK.btn);
+      try {
+        b.style.backgroundColor = fill;
+        b.style.border = '1px solid ' + (p ? fill : TK.btnLine);
+        if (b.__label) b.__label.style.color = p ? TK.ink : TK.label;
+      } catch (e) {}
+    };
+    M.button = function (parent, id, caption, kind, action) {
+      var b = $.CreatePanel('Button', parent, id, {});
+      b.style.height = '28px';
+      b.style.padding = '0px 12px';
+      b.style.borderRadius = '4px';
+      b.style.transitionProperty = 'background-color, border';
+      b.style.transitionDuration = '0.08s';
+      var l = mvmLabel(b, id + 'Label', { text: caption });
+      M.styleText(l, 12, TK.label, 'bold');
+      l.style.letterSpacing = '0.6px';
+      l.style.textTransform = 'uppercase';
+      l.style.whiteSpace = 'nowrap';
+      l.style.horizontalAlign = 'center';
+      l.style.verticalAlign = 'center';
+      l.style.marginTop = '1px';
+      b.__label = l;
+      b.__kind = kind || 'plain';
+      M.paintButton(b, 'rest');
+      b.SetPanelEvent('onmouseover', function () { M.paintButton(b, 'hot'); });
+      b.SetPanelEvent('onmouseout', function () { M.paintButton(b, 'rest'); });
+      b.SetPanelEvent('onactivate', function () {
+        M.paintButton(b, 'down');
+        $.Schedule(0.09, function () { try { if (b.IsValid()) M.paintButton(b, 'hot'); } catch (e) {} });
+        if (action) action();
+      });
+      return b;
+    };
+
     M.makeOverlay = function (id, width) {
       var parent = M.overlayParent();
       var back = $.CreatePanel('Button', parent, id + 'Back', {});
       back.style.width = '100%';
       back.style.height = '100%';
-      back.style.backgroundColor = 'rgba(0,0,0,0.72)';
+      back.style.backgroundColor = TK.scrim;
       back.style.zIndex = '298';
       back.visible = false;
 
+      // A floating Studio dialog: #15171b at 85% over the scrim, 1 px hairline, radius 6, a soft
+      // shadow, 14 px padding.
       var panel = $.CreatePanel('Panel', parent, id, {});
       panel.style.zIndex = '299';
       panel.style.horizontalAlign = 'center';
-      panel.style.verticalAlign = 'middle';
+      panel.style.verticalAlign = 'center';
       panel.style.width = width || '640px';
-      panel.style.padding = '22px';
+      panel.style.padding = '14px';
       panel.style.flowChildren = 'down';
-      panel.style.backgroundColor = '#0d1116';
-      panel.style.border = '1px solid #ffffff40';
+      panel.style.backgroundColor = TK.panel;
+      panel.style.border = '1px solid ' + TK.line;
+      panel.style.borderRadius = '6px';
+      panel.style.boxShadow = '#000000a0 0px 12px 40px 0px';
       panel.visible = false;
 
       var overlay = { back: back, panel: panel };
@@ -264,8 +342,9 @@ R"FMJS(
     M.markChecked = function (btn, on) {
       try { btn.checked = !!on; } catch (e) {}
       try {
-        btn.style.backgroundColor = on ? '#3d7ebf' : 'rgba(255,255,255,0.05)';
-        btn.style.color = on ? '#ffffff' : 'rgba(255,255,255,0.60)';
+        // The segmented-track look: the chosen option lifted to #2a2e35, the rest left on the track.
+        btn.style.backgroundColor = on ? TK.seg : TK.field;
+        btn.style.color = on ? TK.title : TK.caption;
       } catch (e) {}
     };
 

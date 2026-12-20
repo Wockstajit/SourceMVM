@@ -17,7 +17,7 @@ $exe = (Get-Item -LiteralPath $Blender).FullName
 $file = Get-Item -LiteralPath $Project
 $capture = (Get-Item -LiteralPath $Take).FullName
 $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
-$scriptPath = Join-Path $PSScriptRoot '..\tools\blender_take_compare.py'
+$scriptPath = Join-Path $PSScriptRoot '..\..\Python\blender\blender_take_compare.py'
 if ($file.Extension -ne '.blend' -or -not (Test-Path -LiteralPath (Join-Path $capture 'frames.csv'))) {
     throw 'Choose a Blender project and the corresponding capture folder.'
 }

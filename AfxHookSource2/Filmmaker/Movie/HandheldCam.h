@@ -33,7 +33,7 @@ namespace Filmmaker {
 // pose tracker and the camera-mode gate belong to CameraShakeStack; this file is only maths.
 
 // One baked motion curve. Defined in the GENERATED HandheldCamCurves.cpp -- regenerate with
-// `python FX/tools/convert-shakify-curves.py`, never hand-edit.
+// `python Python/fx/convert-shakify-curves.py`, never hand-edit.
 struct HandheldCurve {
 	const char* key;   // console/UI key, e.g. "INVESTIGATION"
 	const char* name;  // display name, e.g. "Investigation"

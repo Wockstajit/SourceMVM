@@ -118,7 +118,7 @@ try {
     Start-Sleep -Milliseconds 900
     $bridge = Capture '01_bridge.png'
 
-    $diffJson = & python (Join-Path $automationRoot 'tools\image_diff.py') $baseline $bridge --min-mean $MinMeanDiff
+    $diffJson = & python (Join-Path $automationRoot '..\Python\tools\image_diff.py') $baseline $bridge --min-mean $MinMeanDiff
     $exit = $LASTEXITCODE
     Add-Content -LiteralPath $logFile -Value "DIFF $diffJson"
     Write-Host "Diff: $diffJson" -ForegroundColor Cyan

@@ -56,7 +56,7 @@ inline void FormatFrame(char* out, size_t cap, const char* module, uint64_t addr
 
 // Microsoft symbol-store key of a PE image: link stamp as 8 hex digits, then the image size
 // ("%08X%x"). The release script archives each hook DLL and its PDB under this key
-// (Automation/symbols), and Automation/tools/discord-reports.py resolves report frames with it.
+// (Automation/symbols), and Python/tools/discord-reports.py resolves report frames with it.
 inline void SymbolStoreKey(char* out, size_t cap, uint32_t timeDateStamp, uint32_t sizeOfImage) {
 	snprintf(out, cap, "%08X%x", timeDateStamp, sizeOfImage);
 }

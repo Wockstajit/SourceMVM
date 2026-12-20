@@ -312,7 +312,7 @@ try {
         }
     }
     if (Test-ExportCanceled) { throw 'Export canceled before import.' }
-    $script = Join-Path $automation 'tools\blender_take.py'
+    $script = Join-Path (Split-Path -Parent $automation) 'Python\blender\blender_take.py'
     $numbers = [Globalization.CultureInfo]::InvariantCulture
     $importOptions = @('--take', $take.FullName, '--output', $outputFile, '--gameinfo', $gameInfo,
         '--vrf', $converter, '--cache', $cacheFolder, '--padding', $PaddingMetres.ToString($numbers),
@@ -343,7 +343,7 @@ try {
     if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $outputFile)) { throw "Blender failed to import $($take.FullName)." }
     if (Test-ExportCanceled) { Write-Output "SourceMVM: saved $outputFile; skipped playback check."; return }
     Write-Output 'SourceMVM: saved the project. Reopening it to check playback...'
-    $benchmark = Join-Path $automation 'tools\blender_take_benchmark.py'
+    $benchmark = Join-Path (Split-Path -Parent $automation) 'Python\blender\blender_take_benchmark.py'
     $report = [IO.Path]::ChangeExtension($outputFile, '.metrics.json')
     & $blenderExe -b --factory-startup -Y --python-exit-code 1 --python $benchmark -- --blend $outputFile --output $report
     if ($LASTEXITCODE) { Write-Warning "The scene was saved at $outputFile, but benchmarking failed." }

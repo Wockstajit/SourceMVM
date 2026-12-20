@@ -331,7 +331,7 @@ Write-Host "Loading demo: $Demo" -ForegroundColor Cyan
 Send ('playdemo "' + ($Demo -replace '\\','/') + '"') 6 | Out-Null
 Send 'demo_pause' | Out-Null
 Send 'mirv_filmmaker editor on' | Out-Null
-Send "mirv_filmmaker editor eval `"`$.CamEditor && `$.CamEditor.setInspectorMode('follow');`"" | Out-Null
+Send 'mirv_filmmaker ui open camera.follow' | Out-Null
 Send 'mirv_filmmaker follow debug 1' | Out-Null
 Send 'mirv_filmmaker follow mode attach' | Out-Null
 

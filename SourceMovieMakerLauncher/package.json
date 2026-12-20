@@ -1,6 +1,6 @@
 {
   "name": "source-movie-maker-launcher",
-  "version": "0.4.1",
+  "version": "0.4.4",
   "private": true,
   "description": "Standalone Electron launcher for SOURCE:MVM and Counter-Strike 2.",
   "author": "Wockstajit",
@@ -68,10 +68,17 @@
           "launch/launch-demo.ps1",
           "launch/launch-cs2-netcon.ps1",
           "lib/AutomationCommon.ps1",
+          "lib/DemoPlayback.ps1",
           "lib/Cs2StartupStatus.ps1",
           "lib/Resolve-Cs2Dir.ps1",
-          "netcon/cs2-netcon.ps1",
-          "tools/blender_take*.py"
+          "netcon/cs2-netcon.ps1"
+        ]
+      },
+      {
+        "from": "../Python/blender",
+        "to": "Python/blender",
+        "filter": [
+          "blender_take*.py"
         ]
       }
     ],

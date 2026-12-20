@@ -38,6 +38,7 @@ $ErrorActionPreference = 'Stop'
 $automationRoot = Split-Path -Parent $PSScriptRoot
 $repositoryRoot = Split-Path -Parent $automationRoot
 . (Join-Path $automationRoot 'lib\AutomationCommon.ps1')
+. (Join-Path $automationRoot 'lib\DemoPlayback.ps1')
 if ($NewestHook) {
     $handedOff = Invoke-NewestHookCheckout -RepositoryRoot $repositoryRoot -ScriptName 'launch-demo.ps1' -BoundParameters $PSBoundParameters
     if ($null -ne $handedOff) { exit $handedOff }
@@ -67,6 +68,9 @@ $session = [ordered]@{
     updatedAt = (Get-Date).ToString('o')
     readyAt = $null
     demoInput = $Demo
+    sourceDemoPath = ''
+    sourceProtocol = $null
+    playbackProtocol = $null
     demoPath = ''
     playdemoArgument = ''
     monitor = $Monitor
@@ -86,62 +90,6 @@ function Save-Session {
     $json = $session | ConvertTo-Json -Depth 8
     $utf8WithoutBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($sessionPath, $json, $utf8WithoutBom)
-}
-
-function Resolve-DemoFile {
-    param([string]$InputPath)
-
-    $csgoDirectory = Join-Path $Cs2Dir 'game\csgo'
-    $replayDirectory = Join-Path $csgoDirectory 'replays'
-
-    if ([string]::IsNullOrWhiteSpace($InputPath)) {
-        $newest = Get-ChildItem -LiteralPath $replayDirectory -Filter '*.dem' -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTimeUtc -Descending |
-            Select-Object -First 1
-        if (-not $newest) {
-            throw "No demos found under '$replayDirectory'. Pass -Demo with a .dem path."
-        }
-        return $newest.FullName
-    }
-
-    $candidates = New-Object System.Collections.Generic.List[string]
-    [void]$candidates.Add($InputPath)
-    if (-not [System.IO.Path]::IsPathRooted($InputPath)) {
-        [void]$candidates.Add((Join-Path $repositoryRoot $InputPath))
-        [void]$candidates.Add((Join-Path $csgoDirectory $InputPath))
-        $replayRelative = $InputPath -replace '^[Rr]eplays[\\/]', ''
-        [void]$candidates.Add((Join-Path $replayDirectory $replayRelative))
-    }
-
-    foreach ($candidate in $candidates) {
-        $withExtension = if ([System.IO.Path]::GetExtension($candidate) -ieq '.dem') {
-            $candidate
-        } else {
-            "$candidate.dem"
-        }
-        if (Test-Path -LiteralPath $withExtension -PathType Leaf) {
-            return (Resolve-Path -LiteralPath $withExtension).Path
-        }
-    }
-
-    throw "Demo '$InputPath' was not found. Checked the supplied path, the repository, game\csgo, and game\csgo\replays."
-}
-
-function Get-PlaydemoArgument {
-    param([string]$DemoFile)
-
-    $csgoDirectory = [System.IO.Path]::GetFullPath((Join-Path $Cs2Dir 'game\csgo')).TrimEnd('\', '/')
-    $fullDemo = [System.IO.Path]::GetFullPath($DemoFile)
-    $prefix = $csgoDirectory + [System.IO.Path]::DirectorySeparatorChar
-    if ($fullDemo.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        $argument = $fullDemo.Substring($prefix.Length)
-    } else {
-        $argument = $fullDemo
-    }
-    if ($argument.EndsWith('.dem', [System.StringComparison]::OrdinalIgnoreCase)) {
-        $argument = $argument.Substring(0, $argument.Length - 4)
-    }
-    return ($argument -replace '\\', '/')
 }
 
 function Quote-ConsoleArgument {
@@ -207,12 +155,20 @@ function Send-Netcon {
 Save-Session
 $client = $null
 try {
-    $demoFile = Resolve-DemoFile -InputPath $Demo
+    $demoFile = Resolve-DemoFile -InputPath $Demo -Cs2Dir $Cs2Dir -RepositoryRoot $repositoryRoot
+    $session.sourceDemoPath = $demoFile
+    $session.demoPath = $demoFile
+    $session.state = 'checking-demo'
+    Save-Session
+    $runtime = if ($RuntimeBinOverride) { $RuntimeBinOverride } else { Join-Path $repositoryRoot 'build\source2-release\bin' }
+    $session.sourceProtocol = Get-DemoProtocol $demoFile
+    $demoFile = Resolve-PlaybackDemo $demoFile $runtime $OutDir
+    $session.playbackProtocol = Get-DemoProtocol $demoFile
+    $session.demoPath = $demoFile
     if ($env:SOURCEMVM_EXPORT_CANCEL -and (Test-Path -LiteralPath $env:SOURCEMVM_EXPORT_CANCEL)) {
         throw 'Export canceled before launching CS2.'
     }
-    $playdemoArgument = Get-PlaydemoArgument -DemoFile $demoFile
-    $session.demoPath = $demoFile
+    $playdemoArgument = Get-PlaydemoArgument -DemoFile $demoFile -Cs2Dir $Cs2Dir
     $session.playdemoArgument = $playdemoArgument
     Save-Session
 
@@ -273,6 +229,9 @@ try {
     $nextResend = (Get-Date).AddSeconds(8)
     while ((Get-Date) -lt $demoDeadline) {
         $lastProbe = Send-Netcon -Stream $stream -Command 'mirv_filmmaker demoprobe' -ReadSeconds 0.75
+        if ($lastProbe -match 'NETWORK_DISCONNECT_REPLAY_INCOMPATIBLE|NETWORK_DISCONNECT_MESSAGE_PARSE_ERROR') {
+            throw "CS2 rejected the playback copy ($($Matches[0])). Check the demo format and installed game version."
+        }
         if (($lastProbe -notmatch 'IsPlayingDemo=1') -and ((Get-Date) -ge $nextResend)) {
             Write-Host "Re-sending: $playCommand"
             [void](Send-Netcon -Stream $stream -Command $playCommand -ReadSeconds 0.5)

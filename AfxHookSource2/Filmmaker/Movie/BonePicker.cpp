@@ -11,6 +11,7 @@
 #include "../Environment/EnvironmentGizmoMath.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../../ClientEntitySystem.h"
+#include "../../MirvTime.h"
 #include "../../../Shared/AfxConsole.h"
 
 #include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
@@ -73,6 +74,23 @@ struct ViewRead {
 };
 // Under g_mutex: the player's skeleton and the held gun's.
 ViewRead g_viewBody, g_viewGun;
+
+// While the demo is paused, CS2's skeleton read alternates between the last two ticks' poses.
+// Freeze the first sample taken on a paused tick so the orbit camera and bone dots stay rock-solid.
+struct PausedHold {
+	bool valid = false;
+	int tick = -1;
+	int entity = -1;
+	uint64_t handle = 0;
+	ViewRead body;
+	ViewRead gun;
+	std::string selected;
+	bool selectedGun = false;
+	bool selectedValid = false;
+	FollowVec3 selectedPos;
+	FollowAngles selectedAng;
+};
+PausedHold g_pausedHold;
 
 bool DemoPlaying() {
 	if (!g_pEngineToClient) return false;
@@ -488,28 +506,70 @@ bool BonePicker_ViewSetup(double& x, double& y, double& z, double& pitch, double
 		p.fov = g_p.fov;
 		p.preview = g_p.preview;
 	}
-	{
-		ViewRead body, gun;
+	const bool paused = DemoPaused();
+	int pausedTick = 0;
+	if (paused) g_MirvTime.GetCurrentDemoTick(pausedTick);
+
+	ViewRead body, gun;
+	bool haveSel = false;
+	FollowVec3 pivot;
+	FollowAngles boneAng;
+
+	const bool samePausedEntity = paused && g_pausedHold.valid && g_pausedHold.tick == pausedTick
+		&& g_pausedHold.entity == p.entity && g_pausedHold.handle == p.handle;
+	if (samePausedEntity) {
+		body = g_pausedHold.body;
+		gun = g_pausedHold.gun;
+		if (g_pausedHold.selectedValid && g_pausedHold.selected == p.selected && g_pausedHold.selectedGun == p.gun) {
+			pivot = g_pausedHold.selectedPos;
+			boneAng = g_pausedHold.selectedAng;
+			haveSel = true;
+		} else {
+			haveSel = ReadSelected(p, pivot, boneAng);
+			g_pausedHold.selected = p.selected;
+			g_pausedHold.selectedGun = p.gun;
+			g_pausedHold.selectedValid = haveSel;
+			g_pausedHold.selectedPos = pivot;
+			g_pausedHold.selectedAng = boneAng;
+		}
+	} else {
 		CEntityInstance* pawn = PickerPawn(p.entity, p.handle);
 		if (!pawn || !FollowReadBonePositions(pawn, body.positions, body.valid)) body = ViewRead();
 		CEntityInstance* held = FollowHeldWeapon(pawn);
 		if (held) ReadGunPositions(held, FollowGunPoints(held), gun.positions, gun.valid);
+		haveSel = ReadSelected(p, pivot, boneAng);
+		if (paused) {
+			g_pausedHold.valid = true;
+			g_pausedHold.tick = pausedTick;
+			g_pausedHold.entity = p.entity;
+			g_pausedHold.handle = p.handle;
+			g_pausedHold.body = body;
+			g_pausedHold.gun = gun;
+			g_pausedHold.selected = p.selected;
+			g_pausedHold.selectedGun = p.gun;
+			g_pausedHold.selectedValid = haveSel;
+			g_pausedHold.selectedPos = pivot;
+			g_pausedHold.selectedAng = boneAng;
+		} else {
+			g_pausedHold.valid = false;
+		}
+	}
+	{
 		std::lock_guard<std::mutex> lock(g_mutex);
 		g_viewBody = std::move(body);
 		g_viewGun = std::move(gun);
 	}
 	if (MvmDebugLog_Active() && g_poseProbeFrames > 0) {
 		--g_poseProbeFrames;
-		FollowVec3 bonePos;
-		FollowAngles boneAng;
-		if (ReadSelected(p, bonePos, boneAng))
-			MvmDebugLog_Linef("bonepicker.pose", "where=viewsetup bone=%s gun=%d pos=(%.3f %.3f %.3f) preview=%d",
-				p.selected.c_str(), p.gun ? 1 : 0, bonePos.x, bonePos.y, bonePos.z, p.preview ? 1 : 0);
+		if (haveSel)
+			MvmDebugLog_Linef("bonepicker.pose", "where=viewsetup bone=%s gun=%d pos=(%.3f %.3f %.3f) preview=%d paused=%d",
+				p.selected.c_str(), p.gun ? 1 : 0, pivot.x, pivot.y, pivot.z, p.preview ? 1 : 0, paused ? 1 : 0);
 	}
 	if (p.preview) return false;
+	if (!haveSel) return false;
 	FollowVec3 pos;
 	FollowAngles ang;
-	if (!OrbitCamera(p, pos, ang)) return false;
+	FollowOrbitView(pivot, p.orbit, pos, ang);
 	x = pos.x; y = pos.y; z = pos.z;
 	pitch = ang.pitch; yaw = ang.yaw; roll = 0.0;
 	fov = p.fov;

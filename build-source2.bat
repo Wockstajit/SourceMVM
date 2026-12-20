@@ -12,8 +12,9 @@ set "NoDefaultCurrentDirectoryInExePath="
 set "PATH=%USERPROFILE%\.cargo\bin;%LOCALAPPDATA%\Programs\gettext-iconv\bin;%ProgramFiles%\Go\bin;%PATH%"
 
 set "FM_STAGE_ROOT=%~dp0build\source2-release"
-REM The compiled FX pack is committed (git LFS), so a clone needs no Workshop Tools. Rebuilding it
-REM (prompt below) needs resourcecompiler.exe and republishes into this folder.
+REM The compiled FX pack is local-only (git-ignored, see FX\README.md), so a clone builds without
+REM it and uses vanilla particles. Rebuilding it (prompt below) needs resourcecompiler.exe and
+REM republishes into this folder.
 set "FM_FX_PACK_DIR=%~dp0FX\compiled\source_mvm_fx"
 set "FM_FX_STAGE_DIR=%FM_STAGE_ROOT%\fx\source_mvm_fx"
 set "FM_FX_REBUILD=0"

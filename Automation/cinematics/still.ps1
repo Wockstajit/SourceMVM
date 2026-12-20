@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $netcon = Join-Path $repo 'Automation\netcon\cs2-netcon.ps1'
 $capture = Join-Path $repo 'Automation\capture\capture-game-window.ps1'
-$plan = Join-Path $PSScriptRoot 'shotplan.py'
+$plan = Join-Path $repo 'Python\cinematics\shotplan.py'
 if (-not $OutDir) { $OutDir = Join-Path (Split-Path -Parent (Resolve-Path $Shots)) 'stills' }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 

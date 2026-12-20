@@ -196,7 +196,7 @@ the hand-off: how far each body dropped and its rest height above the floor).
 ## Clip choice
 
 The card's **Animations** row picks one source at a time. Every clip lives in one baked library,
-`resources/ragdoll/ragdoll_animations.mvmanim` (built by `FX/tools/extract-death-anims.py` as
+`resources/ragdoll/ragdoll_animations.mvmanim` (built by `Python/fx/extract-death-anims.py` as
 `FX/death-animations/ragdoll_animations.mvmanim`). The file stores each clip's source as an explicit field:
 
 | Source | Clips |
@@ -249,7 +249,7 @@ along with the size of the pool.
 
 ## Per-player animations
 
-The card's **PER-PLAYER ANIMATIONS** button opens a picker over the Config panel (design 8c,
+The card's **Choose per-player animations** button opens a picker over the Config panel (design 8c,
 "body map"): the filters on the left, ten clip cards per page in the middle, and on the right a
 looping preview of the selected clip above the players to assign it to. T is always on the left, and CT
 is always on the right. Players are never interleaved. **Assign to <player>** makes every death of that

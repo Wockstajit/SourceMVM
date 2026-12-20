@@ -26,7 +26,7 @@ struct SkyLights {
 static const float kSkyPlanet=6371e3,kSkyAtmosphere=6471e3,kSkyEye=1e3;
 static const float3 kSkyRayleigh=float3(5.5e-6,13.0e-6,22.4e-6);
 static const float kSkyMie=21e-6,kSkyRayleighHeight=8e3,kSkyMieHeight=1.2e3,kSkyMieG=.758,kSkySun=22;
-static const float kSkyExposure=.75,kSkyMoonScale=.07;
+static const float kSkyExposure=.75,kSkyMoonScale=.025;
 float2 SkySphere(float3 o,float3 d,float r) {
     float b=2*dot(d,o),c=dot(o,o)-r*r,q=b*b-4*c;
     if(q<0)return float2(1e5,-1e5);
@@ -113,9 +113,9 @@ float3 SkyRadiance(float3 ray,SkyLights l,bool fast=false) {
     float3 sunScatter,moonScatter;
     SkyScatter(ray,l.sun,l.moon,moonGain>1e-4,max(l.haze,0)/.4,fast,sunScatter,moonScatter);
     float3 color=kSkyExposure*kSkySun*(sunScatter*l.sunTint+moonScatter*l.moonTint*moonGain*kSkyMoonScale);
-    // Airglow and starlight under everything at night (the previous procedural sky's night gradient).
+    // Airglow and starlight under everything at night: deep indigo-black zenith, subtle horizon glow.
     float h=pow(saturate(ray.z),.4);
-    color+=lerp(float3(.018,.022,.05),float3(.002,.004,.018),h)*(1-day);
+    color+=lerp(float3(.007,.010,.024),float3(.001,.002,.008),h)*(1-day);
     float sun=dot(ray,l.sun);
     color+=l.sunlight*l.visibility*smoothstep(.99975,.99993,sun)*2;
     float4 moon=MoonDisc(ray,l);

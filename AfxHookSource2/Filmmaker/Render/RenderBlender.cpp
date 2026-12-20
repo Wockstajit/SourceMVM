@@ -22,6 +22,8 @@
 #include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
 #include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
 
+#include <imgui.h>
+
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shlobj.h>
@@ -37,7 +39,6 @@
 #include <functional>
 #include <iomanip>
 #include <locale>
-#include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <mutex>
@@ -116,11 +117,11 @@ std::wstring Cs2RootDirW() {
 
 std::wstring FindRepoRootW() {
 	const std::wstring env = GetEnvW(L"SOURCEMVM_REPO");
-	if (!env.empty() && FileExistsW(env + L"\\Automation\\tools\\blender_take.py"))
+	if (!env.empty() && FileExistsW(env + L"\\Python\\blender\\blender_take.py"))
 		return env;
 	std::filesystem::path cur(SelfModuleDirW());
 	for (int depth = 0; depth < 7 && !cur.empty(); ++depth) {
-		if (FileExistsW((cur / L"Automation" / L"tools" / L"blender_take.py").wstring()))
+		if (FileExistsW((cur / L"Python" / L"blender" / L"blender_take.py").wstring()))
 			return cur.wstring();
 		if (cur == cur.parent_path()) break;
 		cur = cur.parent_path();
@@ -293,7 +294,7 @@ void RefreshDiscoveryLocked(bool force = true) {
 		g_state.toolsNote = "Source2Viewer-CLI.exe not found (set SOURCEMVM_VRF_CLI or render blender vrf <path>).";
 	} else if (repo.empty()) {
 		g_state.toolsReady = false;
-		g_state.toolsNote = "SourceMVM Automation/tools Blender scripts not found (set SOURCEMVM_REPO).";
+		g_state.toolsNote = "SourceMVM Python/blender scripts not found (set SOURCEMVM_REPO).";
 	} else if (cs2.empty()) {
 		g_state.toolsReady = false;
 		g_state.toolsNote = "CS2 gameinfo.gi could not be located.";
@@ -606,7 +607,7 @@ void StartExportJob() {
 
 		if (snap.mode == 0 || snap.mode == 1) {
 			// Standalone Current Map or Selected Map Area export directly in background Blender.
-			const std::wstring importer = repo + L"\\Automation\\tools\\blender_take.py";
+			const std::wstring importer = repo + L"\\Python\\blender\\blender_take.py";
 			exe = blender;
 			cmd = QuoteArg(blender)
 				+ L" -b --factory-startup -Y --python-exit-code 1 --python " + QuoteArg(importer) + L" --"
@@ -674,7 +675,7 @@ void StartExportJob() {
 				g_state.phase = "Rendering Blender comparison preview...";
 				g_state.percent = 92;
 			}
-			const std::wstring cmpScript = repo + L"\\Automation\\tools\\blender_take_compare.py";
+			const std::wstring cmpScript = repo + L"\\Python\\blender\\blender_take_compare.py";
 			const std::wstring cmpDir = outDir + L"\\" + Utf8ToWide(snap.mapName + "_compare_" + stamp);
 			std::filesystem::create_directories(cmpDir, ec);
 			const std::wstring cmpCmd = QuoteArg(blender)
@@ -895,6 +896,91 @@ void RenderBlender_RunCommand(int argc, advancedfx::ICommandArgs* args, const ch
 	} else {
 		advancedfx::Warning("usage: %s render blender mode|scope|engine|res|fps|lighting|quality|pack|compare|area|rendernative|start|cancel\n", cmd);
 	}
+}
+
+void RenderBlender_AppendStateJson(std::ostringstream& ss) {
+	std::lock_guard<std::mutex> lk(g_mx);
+	RefreshDiscoveryLocked(false);
+	ss << ",\"blender\":{"
+	   << "\"mode\":" << g_state.mode
+	   << ",\"mapScope\":" << g_state.mapScope
+	   << ",\"engine\":" << g_state.engine
+	   << ",\"resPreset\":" << g_state.resPreset
+	   << ",\"fps\":" << g_state.fps
+	   << ",\"lighting\":" << g_state.lighting
+	   << ",\"quality\":" << g_state.quality
+	   << ",\"packTextures\":" << (g_state.packTextures ? "true" : "false")
+	   << ",\"matchComparison\":" << (g_state.matchComparison ? "true" : "false")
+	   << ",\"areaCenter\":[" << g_state.areaCenter[0] << "," << g_state.areaCenter[1] << "," << g_state.areaCenter[2] << "]"
+	   << ",\"areaCenterSet\":" << (g_state.areaCenterSet ? "true" : "false")
+	   << ",\"areaRadius\":" << g_state.areaRadiusMetres
+	   << ",\"areaPreview\":" << (g_state.areaPreview ? "true" : "false")
+	   << ",\"running\":" << (g_state.running ? "true" : "false")
+	   << ",\"percent\":" << g_state.percent
+	   << ",\"phase\":" << JsonQuote(g_state.phase)
+	   << ",\"lastError\":" << JsonQuote(g_state.lastError)
+	   << ",\"lastOutput\":" << JsonQuote(g_state.lastOutput)
+	   << ",\"mapName\":" << JsonQuote(g_state.mapName)
+	   << ",\"cacheDir\":" << JsonQuote(g_state.cacheDir)
+	   << ",\"toolsReady\":" << (g_state.toolsReady ? "true" : "false")
+	   << ",\"toolsNote\":" << JsonQuote(g_state.toolsNote)
+	   << "}";
+}
+
+void RenderBlender_DrawAreaOverlay(ImDrawList* drawList, float viewX, float viewY, float viewW, float viewH) {
+	if (!drawList || viewW < 32.0f || viewH < 32.0f) return;
+	float cx, cy, cz, radM;
+	bool show = false;
+	{
+		std::lock_guard<std::mutex> lk(g_mx);
+		show = g_state.areaPreview && g_state.areaCenterSet && !g_state.running
+			&& Area::ExportScope(g_state.mode, g_state.mapScope) == Area::Selected;
+		cx = g_state.areaCenter[0];
+		cy = g_state.areaCenter[1];
+		cz = g_state.areaCenter[2];
+		radM = g_state.areaRadiusMetres;
+	}
+	if (!show) return;
+
+	double camOrg[3]{}, camAng[3]{}, fov = 90.0;
+	CameraBridge_GetCurrentCamera(camOrg, camAng, fov);
+
+	Area::View view{};
+	if (!Area::MakeView({camOrg[0], camOrg[1], camOrg[2]}, camAng[0], camAng[1], camAng[2],
+			fov, viewW, viewH, view)) return;
+	const Area::Point centre{cx, cy, cz};
+	const ImU32 lineCol = IM_COL32(86, 214, 255, 220);
+	const ImU32 fillCol = IM_COL32(86, 214, 255, 26);
+	drawList->PushClipRect(ImVec2(viewX, viewY), ImVec2(viewX + viewW, viewY + viewH), true);
+	auto pixel = [&](Area::Pixel p) { return ImVec2(viewX + p.x, viewY + p.y); };
+	auto project = [&](Area::Point p, ImVec2& screen) {
+		p = view.ToClip(p);
+		Area::Pixel result{}, other{};
+		if (!Area::ClipEdge(p, p, viewW, viewH, result, other)) return false;
+		screen = pixel(result);
+		return true;
+	};
+	ImVec2 floor[4];
+	if (project(Area::Corner(centre, radM, 0), floor[0]) && project(Area::Corner(centre, radM, 1), floor[1])
+			&& project(Area::Corner(centre, radM, 3), floor[2]) && project(Area::Corner(centre, radM, 2), floor[3]))
+		drawList->AddQuadFilled(floor[0], floor[1], floor[2], floor[3], fillCol);
+	ImVec2 anchor(viewX + viewW, viewY + viewH);
+	const unsigned visible = Area::DrawBounds(view, centre, radM, [&](Area::Pixel a, Area::Pixel b) {
+		drawList->AddLine(pixel(a), pixel(b), lineCol, 2.0f);
+		for (auto p : {pixel(a), pixel(b)})
+			if (p.y < anchor.y || (p.y == anchor.y && p.x < anchor.x)) anchor = p;
+	});
+	const bool centreVisible = project(centre, anchor);
+	if (centreVisible) drawList->AddCircleFilled(anchor, 4.0f, IM_COL32(255, 210, 80, 240));
+	if (centreVisible || visible) {
+		char label[96];
+		std::snprintf(label, sizeof(label), "BLENDER AREA  %.0fm x %.0fm", radM * 2.0f, radM * 2.0f);
+		const ImVec2 size = ImGui::CalcTextSize(label);
+		const auto x = std::clamp(anchor.x + 8.0f, viewX, viewX + std::max(0.0f, viewW - size.x));
+		const auto y = std::clamp(anchor.y - 8.0f, viewY, viewY + std::max(0.0f, viewH - size.y));
+		drawList->AddText(ImVec2(x, y), IM_COL32(240, 248, 255, 240), label);
+	}
+	drawList->PopClipRect();
 }
 
 void RenderBlender_RunFrame() {

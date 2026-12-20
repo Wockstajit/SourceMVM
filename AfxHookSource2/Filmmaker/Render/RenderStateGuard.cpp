@@ -7,7 +7,7 @@
 #include "../Movie/ViewFx.h"
 #include "../Filmmaker.h"
 #include "../Panorama/AimCrosshairHud.h"
-#include "../Panorama/CameraTimelineHud.h"
+#include "../MouseCapture.h" // MouseCapture_IsFree: the mouse is the UI's
 
 #include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
 #include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
@@ -60,7 +60,7 @@ void RenderStateRestoreGuard::Snapshot() {
 
 	// --- camera ownership ---
 	m_freeCam = CameraBridge_GetFreeCamEnabled();
-	m_uiCursor = CameraTimelineHudRef().Cursor();
+	m_uiCursor = MouseCapture_IsFree();
 	m_movieMode = (int)MovieModeRef().GetMode();
 
 	// --- camera pose ---

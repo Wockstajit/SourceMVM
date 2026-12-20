@@ -189,7 +189,7 @@ export default function BlenderExport({ active }: { active: boolean }) {
             : 'Build the entire map from installed files. CS2 stays closed.'}</p>
       </> : <>
       <p className="field-help">{sources?.demoAvailable
-        ? 'CS2 opens offline, records the range and closes after capture. The demo stays unchanged.'
+        ? 'Supported older CS2 demos convert automatically. The original stays unchanged. CS2 opens offline and closes after capture.'
         : 'Install the CS2 runtime to record demo clips.'}</p>
       <PathField label="CS2 demo" path={demo?.demo || ''} choose={() => void chooseDemo()} disabled={busy || !sources?.demoAvailable} />
       {demo && <fieldset className="blender-range" disabled={busy}>
@@ -203,7 +203,9 @@ export default function BlenderExport({ active }: { active: boolean }) {
           <TickField label="Start tick" tick={inTick} min={demo.firstTick} max={demo.endTick - 1} change={setInTick} />
           <TickField label="End tick (exclusive)" tick={outTick} min={demo.firstTick + 1} max={demo.endTick} change={setOutTick} />
         </div>
-        {hasRange ? <p className="field-help">{outTick - inTick} ticks · {((outTick - inTick) / 64).toFixed(2)} seconds</p>
+        {hasRange ? <p className="field-help">{outTick - inTick} ticks · {((outTick - inTick) / 64).toFixed(2)} seconds
+          {demo.networkProtocol ? ` · protocol ${demo.networkProtocol}` : ''}
+          {demo.compatibility === 'upgrade' ? ' (auto-upgrade pre-AG2)' : demo.compatibility === 'check' ? ' (auto-check legacy decals)' : demo.compatibility === 'unsupported' ? ' (protocol unsupported)' : ''}</p>
           : <p role="alert" className="blender-error">Choose a start before the end, within {demo.firstTick}–{demo.endTick}. The first second is reserved for warm-up.</p>}
         <label className="setting-toggle">
           <input type="checkbox" checked={fullMap} onChange={(event) => setFullMap(event.currentTarget.checked)} />

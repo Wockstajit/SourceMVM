@@ -506,7 +506,7 @@ Runtime bounce is on by default and updates continuously (`RelightProbeGi.cpp`,
   `RelightProbeGpuTests` hold the word layout and a ray into a one-sided and a two-sided cell.
   `mirv_relight dumpprobes` writes the traced bands, their distance moments, the composed volume
   and the static voxels to `debuglogs\relight_probes.bin`, and
-  [`read-probe-dump.py`](../../Automation/verify/read-probe-dump.py) prints the probes around a
+  [`read-probe-dump.py`](../../Python/verify/read-probe-dump.py) prints the probes around a
   world point, the receiver query a surface there runs, and voxel slices with the mark.
 
 Controls: Lighting's Bounce intensity slider sets displayed reflected-light strength from 0 to 4.
@@ -1058,7 +1058,7 @@ The current probe-enabled prop path cannot supply it. Missing blended markings a
 owned reflection inputs are further visible gaps. Native-input replay, cached native
 skybox pixels, and global fill tuning cannot count as finishing this requirement.
 
-[compare-relight-match.py](../../Automation/verify/compare-relight-match.py) reads the
+[compare-relight-match.py](../../Python/verify/compare-relight-match.py) reads the
 five captures, writes `metrics.json`, and creates `comparison.html` with a native/relit
 slider. It excludes only the changing bottom 20-pixel engine watermark. It deliberately
 does not automatically award visual acceptance from an average error.

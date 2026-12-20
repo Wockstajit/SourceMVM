@@ -1372,6 +1372,7 @@ int CosmeticOverrideSystem::ApplyMatchedWeapons(bool forceStale, bool fireRebuil
 						// field matched. Establish the renderer memo only after both native calls succeed.
 						if (switched) {
 							meshState.entity = (uintptr_t)w;
+							meshState.owner = xuid;
 							meshState.mask = mask;
 							meshState.recordedMask = recordedMask;
 						}

@@ -1,5 +1,7 @@
 #include "DemoScrub.h"
 
+#include <cmath>
+
 #include "DemoScrubMath.h"
 #include "DemoTimescale.h"
 #include "ScrubFrameCache.h"           // backward drags over played ticks are shown from the cache
@@ -87,6 +89,8 @@ int g_stillFrames = 0;
 // looping: a tick or two off beats replaying the same ticks over and over.
 constexpr int kMaxReaims = 3;
 int g_reaims = 0;
+// A release that keeps asking for seeks is looping (whatever the reason): one log had 6626 seeks to
+// one tick in 2.5 minutes. Past the limit the scrub lands where it is.
 int g_releaseSeeks = 0;
 bool g_serving = false;      // the last frame was shown from the scrub frame cache (for the log)
 bool g_dragSawMouseDown = false;
@@ -110,7 +114,14 @@ bool DemoState(int& tick, double& now, bool& paused) {
 	if (!demo || !(demo->IsPlayingDemo() || demo->IsDemoPaused())) return false;
 	paused = demo->IsDemoPaused();
 	if (!g_MirvTime.GetCurrentDemoTick(tick)) return false;
-	return g_MirvTime.GetFractionalDemoTick(now);
+	if (!g_MirvTime.GetFractionalDemoTick(now)) return false;
+	// Right after a seek the client clock can still read where the world was before it: the log of
+	// 2026-12-07 shows tick 99078 with the clock at 99089.344 for 2.5 minutes. Judged by the clock,
+	// every landing looked past the goal (99086) and the scrub sought back to 99078 again, thousands
+	// of times: playback kept jumping back to the clicked tick. A clock more than two ticks off the
+	// tick is stale; the tick is the truth then.
+	if (std::fabs(now - (double)tick) > 2.0) now = (double)tick;
+	return true;
 }
 
 void Log(const char* fmt, ...) {
@@ -132,6 +143,7 @@ void Begin() {
 	g_busyFrames = 0;
 	g_seeks = g_steps = g_plays = 0;
 	g_reaims = 0;
+	g_releaseSeeks = 0;
 	g_stillFrames = 0; g_prevNow = -1.0;
 	g_dragSawMouseDown = PrimaryMouseDown();
 	g_dragMouseUpFrames = 0;

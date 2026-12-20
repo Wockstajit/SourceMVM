@@ -21,7 +21,8 @@ namespace {
 // v7: per-round MVP is now attributed to the round that actually ended (the
 //     m_iMVPs delta is read AFTER the round commits), fixing stars that were
 //     shifted one round too early on the round-performance timeline.
-constexpr int kSchemaVersion = 10;
+// v11: weapon_drop (a death) carries killer, weapon and hs for the timeline's kill markers.
+constexpr int kSchemaVersion = 11;
 
 // Directory containing this DLL (HLAE's bin\x64 when injected from staging).
 std::wstring SelfModuleDir() {
@@ -95,10 +96,24 @@ std::string ReadFileUtf8(const std::wstring& path) {
 	return ss.str();
 }
 
+// Writes a temporary file next to path, then moves it over path in one step. Two scans of the same
+// demo (the UI's round list and the heat map) can finish together: each writes its own temporary
+// file, and a reader never sees a half-written cache.
 void WriteFileUtf8(const std::wstring& path, const std::string& data) {
-	std::ofstream f(path, std::ios::binary | std::ios::trunc);
-	if (f)
+	const std::wstring tmp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+	{
+		std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+		if (!f)
+			return;
 		f.write(data.data(), (std::streamsize)data.size());
+		if (!f) {
+			f.close();
+			DeleteFileW(tmp.c_str());
+			return;
+		}
+	}
+	if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		DeleteFileW(tmp.c_str());
 }
 
 // Runs exe with one or two arguments, returns its stdout. Empty on failure.
@@ -109,8 +124,8 @@ void WriteFileUtf8(const std::wstring& path, const std::string& data) {
 // cap the total run time and also abort promptly when the caller is cancelling. The
 // child's stderr is sent to NUL so a stray .NET runtime message can't be interleaved
 // into the JSON we capture on stdout.
-std::string RunCaptureStdout(const std::wstring& exe, const std::wstring& arg,
-	const std::wstring& arg2, const std::atomic<bool>* cancel) {
+std::string RunCaptureStdoutArgs(const std::wstring& exe, const std::vector<std::wstring>& args,
+	const std::atomic<bool>* cancel) {
 	SECURITY_ATTRIBUTES sa{};
 	sa.nLength = sizeof(sa);
 	sa.bInheritHandle = TRUE;
@@ -120,15 +135,13 @@ std::string RunCaptureStdout(const std::wstring& exe, const std::wstring& arg,
 		return std::string();
 	SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
 
-	// Separate inheritable handle to the NUL device for the child's stderr, so runtime
-	// warnings/exception text never corrupt the JSON on stdout. If NUL can't be opened
-	// (never expected on Windows) we fall back to the stdout pipe as before.
 	HANDLE nulHandle = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
 		&sa, OPEN_EXISTING, 0, nullptr);
 
-	std::wstring cmd = L"\"" + exe + L"\" \"" + arg + L"\"";
-	if (!arg2.empty())
-		cmd += L" \"" + arg2 + L"\"";
+	std::wstring cmd = L"\"" + exe + L"\"";
+	for (const std::wstring& a : args) {
+		if (!a.empty()) cmd += L" \"" + a + L"\"";
+	}
 	std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
 	cmdBuf.push_back(L'\0');
 
@@ -271,6 +284,9 @@ bool ParseJson(const std::string& json, DemoHelperResult& out) {
 			if (const JsonValue* v = ej.Find("type")) e.type = v->AsString();
 			if (const JsonValue* v = ej.Find("item")) e.item = v->AsString();
 			if (const JsonValue* v = ej.Find("accountId")) e.accountId = (uint32_t)v->AsNumber();
+			if (const JsonValue* v = ej.Find("killer")) e.killerAccountId = (uint32_t)v->AsNumber();
+			if (const JsonValue* v = ej.Find("weapon")) e.weapon = v->AsString();
+			if (const JsonValue* v = ej.Find("hs")) e.headshot = v->AsBool();
 			out.events.push_back(std::move(e));
 		}
 	}
@@ -343,7 +359,7 @@ DemoHelperResult ReadDemoInfoViaHelper(const std::wstring& demoPath,
 		idsArg.assign(ids.begin(), ids.end()); // decimal digits/commas: ASCII-safe
 	}
 
-	std::string json = RunCaptureStdout(exe, demoPath, idsArg, cancel);
+	std::string json = RunCaptureStdoutArgs(exe, idsArg.empty() ? std::vector<std::wstring>{ demoPath } : std::vector<std::wstring>{ demoPath, idsArg }, cancel);
 	if (json.empty()) {
 		result.error = cancel && cancel->load()
 			? "demo info helper was cancelled"
@@ -381,7 +397,7 @@ std::string ReadRoundPathsViaHelper(const std::wstring& demoPath, std::string& e
 		error = "FilmmakerDemoInfo helper executable was not found";
 		return {};
 	}
-	std::string out = RunCaptureStdout(exe, demoPath, L"-paths", cancel);
+	std::string out = RunCaptureStdoutArgs(exe, { demoPath, L"-paths" }, cancel);
 	if (out.empty()) {
 		error = cancel && cancel->load() ? "round paths scan was cancelled" : "round paths scan produced nothing before timeout";
 		return {};
@@ -391,6 +407,57 @@ std::string ReadRoundPathsViaHelper(const std::wstring& demoPath, std::string& e
 	if (!savePath.empty())
 		WriteFileUtf8(savePath, out);
 	return out;
+}
+
+void ReadDemoInfoAndPathsViaHelper(const std::wstring& demoPath,
+	DemoHelperResult& outInfo, std::string& outPathsBytes, std::string& outPathsError,
+	const std::atomic<bool>* cancel) {
+	const std::wstring exe = FindHelperExe();
+	ULONGLONG demoTime = 0, scoreTime = 0, pathsTime = 0, helperTime = 0;
+	const bool haveDemoTime = GetWriteTime(demoPath, demoTime);
+	const bool haveHelperTime = !exe.empty() && GetWriteTime(exe, helperTime);
+	const std::wstring scoreCache = DemoProjectStore_GeneratedForLoad(ProjectGame::Cs2, demoPath, ProjectGenerated::Scoreboard);
+	const std::wstring pathsCache = DemoProjectStore_GeneratedForLoad(ProjectGame::Cs2, demoPath, ProjectGenerated::RoundPaths);
+
+	const bool scoreFresh = GetWriteTime(scoreCache, scoreTime)
+		&& (!haveDemoTime || scoreTime >= demoTime)
+		&& (!haveHelperTime || scoreTime >= helperTime);
+	const bool pathsFresh = GetWriteTime(pathsCache, pathsTime)
+		&& (!haveDemoTime || pathsTime >= demoTime)
+		&& (!haveHelperTime || pathsTime >= helperTime);
+
+	// Fast path: when BOTH caches are missing/stale and the helper is available, run ONE -both pass.
+	if (!scoreFresh && !pathsFresh && !exe.empty()) {
+		const std::wstring scoreSave = DemoProjectStore_GeneratedForSave(ProjectGame::Cs2, demoPath, ProjectGenerated::Scoreboard);
+		const std::wstring pathsSave = DemoProjectStore_GeneratedForSave(ProjectGame::Cs2, demoPath, ProjectGenerated::RoundPaths);
+		if (!scoreSave.empty() && !pathsSave.empty()) {
+			const std::wstring suffix = L"." + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+			const std::wstring scoreTmp = scoreSave + suffix;
+			const std::wstring pathsTmp = pathsSave + suffix;
+			std::string stdoutJson = RunCaptureStdoutArgs(exe, { demoPath, L"-both", scoreTmp, pathsTmp }, cancel);
+			if (cancel && cancel->load()) {
+				DeleteFileW(scoreTmp.c_str());
+				DeleteFileW(pathsTmp.c_str());
+				return;
+			}
+			std::string pathsBytes = ReadFileUtf8(pathsTmp);
+			if (!stdoutJson.empty() && !pathsBytes.empty()) {
+				MoveFileExW(scoreTmp.c_str(), scoreSave.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+				MoveFileExW(pathsTmp.c_str(), pathsSave.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+				ParseJson(stdoutJson, outInfo);
+				outInfo.helperPath = WideToUtf8(exe);
+				outPathsBytes = std::move(pathsBytes);
+				return;
+			}
+			DeleteFileW(scoreTmp.c_str());
+			DeleteFileW(pathsTmp.c_str());
+		}
+	}
+
+	// One or both caches are already warm (or -both fell back): read each through its normal path.
+	outInfo = ReadDemoInfoViaHelper(demoPath, {}, cancel);
+	if (cancel && cancel->load()) return;
+	outPathsBytes = ReadRoundPathsViaHelper(demoPath, outPathsError, cancel);
 }
 
 } // namespace Filmmaker

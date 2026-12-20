@@ -18,7 +18,7 @@
 #include "../Panorama/AimCrosshairHud.h"
 #include "../Movie/ParticleFx.h" // a config preset carries the particle effects
 #include "../Environment/EnvironmentScene.h" // and the environment
-#include "../Panorama/CameraEditorHud.h"
+#include "../Movie/GameHudView.h"   // editor.hudView / debugOverlay / scale
 #include "../World/LightFx.h"
 #include "../World/SmokeAppearance.h"
 #include "../Environment/EnvironmentBakedLighting.h"
@@ -381,13 +381,10 @@ std::string BuildSnapshot() {
 	b.BoolField("keepCameraAcrossDemos", EffectsPersistence_Keep("camera"));
 	b.BoolField("keepEffectsAcrossDemos", EffectsPersistence_Keep("effects"));
 	b.BoolField("keepRagdollsAcrossDemos", EffectsPersistence_Keep("ragdolls"));
-	CameraEditorHud& editor = CameraEditorHudRef();
 	b.Key("editor"); b.BeginObject();
-	b.BoolField("scale", editor.ScaleEnabled());
-	b.StringField("bottomMode", TimelineDock_TabName());
-	b.StringField("hudView", editor.UserHudView() == CameraEditorHud::HudView::HideAll
-		? "hidden" : editor.UserHudView() == CameraEditorHud::HudView::InGame ? "game" : "full");
-	b.BoolField("debugOverlay", editor.DebugOverlay());
+	b.BoolField("scale", GameHudView_ScaledPreview());
+	b.StringField("hudView", GameHudView_SettingName(GameHudView_User()));
+	b.BoolField("debugOverlay", GameHudView_DebugOverlay());
 	b.EndObject();
 	b.Key("ui"); b.BeginObject();
 	for (const auto& entry : g_ui)
@@ -633,20 +630,12 @@ static void ApplySettingsRoot(const JsonValue& root) {
 	ReadBool(&root, "keepRagdollsAcrossDemos", [](bool v) { EffectsPersistence_SetKeep("ragdolls", v); });
 
 	if (const JsonValue* editor = Object(root, "editor")) {
-		CameraEditorHud& hud = CameraEditorHudRef();
 		if (const JsonValue* value = editor->Find("scale"); value && value->type == JsonValue::Type::Bool)
-			hud.SetScale(value->boolean);
-		if (const JsonValue* value = editor->Find("bottomMode"); value && value->type == JsonValue::Type::String) {
-			DockTab tab = DockTab::Native;
-			TimelineDock_ParseTab(value->str.c_str(), tab);   // anything else (old tab names) = native
-			TimelineDock_SetTab(tab);
-		}
+			GameHudView_SetScaledPreview(value->boolean);
 		if (const JsonValue* value = editor->Find("hudView"); value && value->type == JsonValue::Type::String)
-			hud.SetHudView(value->str == "hidden" ? CameraEditorHud::HudView::HideAll
-				: value->str == "game" ? CameraEditorHud::HudView::InGame
-				: CameraEditorHud::HudView::ShowAll);
+			GameHudView_Set(GameHudView_FromSettingName(value->str.c_str()));
 		if (const JsonValue* value = editor->Find("debugOverlay"); value && value->type == JsonValue::Type::Bool)
-			hud.SetDebugOverlay(value->boolean);
+			GameHudView_SetDebugOverlay(value->boolean);
 	}
 	if (const JsonValue* ui = Object(root, "ui")) {
 		for (const auto& entry : ui->obj) {

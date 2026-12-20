@@ -1,7 +1,7 @@
 #include "MvmTest.h"
 
-#include "Panorama/ConfigHud.h"
 #include "Movie/ParticleFx.h"
+#include "Ui/Host/NativeUiHost.h" // the native UI's private-match layout is this harness's menu
 
 #include "../WrpConsole.h"
 #include "../../Shared/AfxConsole.h"
@@ -84,10 +84,8 @@ bool MvmTest_HandleInsertKey() {
 	if (PlayingDemo() || !MvmTest_LevelLoaded())
 		return false;
 	ArmIfNeeded();
-	if (!ConfigHudRef().Enabled())
-		ConfigHudRef().SetEnabled(true);
-	else
-		ConfigHudRef().SetEnabled(false);
+	// The native UI's private-match layout (Ui/Host/NativeUiHost.h); it opens holding the mouse.
+	NativeUi_HandleConfigVerb("toggle");
 	return true;
 }
 
@@ -116,19 +114,27 @@ void MvmTest_RunCommand(int argc, advancedfx::ICommandArgs* args) {
 			ExecPracticeSetup("de_dust2");
 			advancedfx::Message("mvm_test: loading de_dust2 with bots. Camera + Effects menu opening (Insert toggles).\n");
 		}
-		ConfigHudRef().SetEnabled(true);
+		// Open now when the match is already up; after a map load, once it is.
+		if (MvmTest_CanUseMenu()) NativeUi_HandleConfigVerb("on");
+		else NativeUi_OpenWhenLive();
 		return;
 	}
 
 	if (0 == _stricmp(sub, "stop")) {
+		if (NativeUi_LiveUp()) NativeUi_HandleConfigVerb("off");
 		MvmTest_SetActive(false);
-		ConfigHudRef().SetEnabled(false);
 		advancedfx::Message("mvm_test: stopped.\n");
 		return;
 	}
 
 	if (0 == _stricmp(sub, "menu")) {
-		ConfigHud_RunCommand(argc, args, "mvm_test");
+		const char* verb = argc >= 3 ? args->ArgV(2) : "toggle";
+		if (!MvmTest_CanUseMenu()) {
+			advancedfx::Warning("mvm_test menu: needs a running private match (mvm_test start [map]).\n");
+			return;
+		}
+		if (!NativeUi_HandleConfigVerb(verb))
+			advancedfx::Warning("usage: mvm_test menu on|off|toggle\n");
 		return;
 	}
 
@@ -140,7 +146,7 @@ void MvmTest_RunCommand(int argc, advancedfx::ICommandArgs* args) {
 			"Usage: mvm_test start [map] | stop | menu on|off|toggle | status\n",
 			MvmTest_Active() ? "yes" : "no",
 			lvl ? lvl : "(none)",
-			ConfigHud_Enabled() ? "open" : "closed",
+			NativeUi_LiveUp() ? (NativeUi_LiveWantsMouse() ? "open (mouse ui)" : "open (mouse game)") : "closed",
 			fx.Enabled() ? "on" : "off",
 			fx.Installed() ? "armed" : "not armed");
 		return;

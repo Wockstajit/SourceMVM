@@ -167,7 +167,7 @@ bool Engine_Connect(void* appSystemFactory) {
 	if (!factory) return false;
 
 	// Byte-identical to CS2's version strings. Verified against the installed Deadlock build by
-	// Automation/verify/verify-deadlock-signatures.py, which is why there is nothing to derive
+	// Python/verify/verify-deadlock-signatures.py, which is why there is nothing to derive
 	// here: the whole interface-acquisition layer transfers unchanged.
 	g_pEngineToClient = factory("Source2EngineToClient001", nullptr);
 	g_pCvarIface = factory("VEngineCvar007", nullptr);

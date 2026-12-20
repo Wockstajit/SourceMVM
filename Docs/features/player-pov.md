@@ -36,7 +36,7 @@ pick) and the render's **First Person (POV)** camera.
 
 Code: [GameplayHudLook.h](../../AfxHookSource2/Filmmaker/Movie/GameplayHudLook.h), called from
 `Filmmaker::RunMainThreadFrame` after the HUD panels; the panel hiding is `applyHudView` in
-[CameraTimelineJs.h](../../AfxHookSource2/Filmmaker/Panorama/CameraTimelineJs.h).
+[GameplayHudPatchJs.h](../../AfxHookSource2/Filmmaker/Movie/GameplayHudPatchJs.h).
 
 ## The request
 
@@ -71,10 +71,10 @@ code is AGPL-3.0-only. SOURCE:MVM is MIT. So:
 | --- | --- | --- |
 | Demo cameras | Switches CS2's first person, chase and free cam (`spec_mode 2/3/4`). Forces `spec_show_xray 0` once per demo. | [MovieMode.cpp](../../AfxHookSource2/Filmmaker/Movie/MovieMode.cpp) |
 | Spectated player | `AfxGetSpectatedPawnIndex` / `AfxGetSpectatedUserId`: the engine's observer target first, then the player whose eye is within 12 units of the camera, then the local viewer, held for 1 s through dropouts. | [ClientEntitySystem.cpp](../../AfxHookSource2/ClientEntitySystem.cpp) |
-| CS2's demo bar state | Reads `HudDemoController.GetDemoControllerState()` and `GetDemoPlayers()` (spectated pawn, observer mode, roster). `spectateNative()` calls `SpectatePlayer(controller)`, the same thing CS2's player list does. | [CameraTimelineJs.h](../../AfxHookSource2/Filmmaker/Panorama/CameraTimelineJs.h) |
+| CS2's demo bar state | Reads `HudDemoController.GetDemoControllerState()` and `GetDemoPlayers()` (spectated pawn, observer mode, roster). `spectateNative()` calls `SpectatePlayer(controller)`, the same thing CS2's player list does. | [NativeDemoBar.h](../../AfxHookSource2/Filmmaker/Movie/NativeDemoBar.h) |
 | Player pick | Customize's roster and pick: first person on a living player, our free cam on a dead player's eye (CS2 refuses to spectate the dead). | [CustomizeTarget.h](../../AfxHookSource2/Filmmaker/Cosmetics/CustomizeTarget.h), [customize-feature.md](customize-feature.md) |
 | Spectate by SteamID | `mirv_filmmaker cosmetics spectate <steamId>` writes the observer target directly, or falls back to one `spec_player`. | `Cosmetics_SpectateSteamId` in `CosmeticDebug.cpp` |
-| Game HUD views | `mirv_filmmaker editor hud hidden\|game\|full`. `game` is the In-game view above. The same view drives `render pass hud none\|game\|full`. Outside the editor and Config the HUD is always `full`. | `applyHudView` in [CameraTimelineJs.h](../../AfxHookSource2/Filmmaker/Panorama/CameraTimelineJs.h), [CameraEditorHud.h](../../AfxHookSource2/Filmmaker/Panorama/CameraEditorHud.h), [filmmaker_render_passes.md](filmmaker_render_passes.md) |
+| Game HUD views | `mirv_filmmaker editor hud hidden\|game\|full`. `game` is the In-game view above. The same view drives `render pass hud none\|game\|full`. Outside the editor and Config the HUD is always `full`. | `applyHudView` in [GameplayHudPatchJs.h](../../AfxHookSource2/Filmmaker/Movie/GameplayHudPatchJs.h), [filmmaker_render_passes.md](filmmaker_render_passes.md) |
 | Crosshair off | HUD blackout (F8) and render `hud none` set `crosshair 0` and restore it, because CS2's crosshair is not a Panorama panel. | [HudBlackout.h](../../AfxHookSource2/Filmmaker/Movie/HudBlackout.h) |
 | Aim crosshair | Our own reticle at the recorded aim when camera effects move the view off it. Hides CS2's crosshair while on. | [AimCrosshairHud.h](../../AfxHookSource2/Filmmaker/Panorama/AimCrosshairHud.h) |
 | Viewmodel | CS2 draws the watched player's viewmodel in first person. We add sway, the cosmetics viewmodel mirror and FX alignment on top. | [ViewModel.cpp](../../AfxHookSource2/ViewModel.cpp), `Cosmetics/`, `Movie/FxAlign.cpp` |
@@ -212,7 +212,7 @@ Cheapest layer first. Stop as soon as the captures match.
   decides the viewer is a spectator and make the HUD treat the locked player as local. This is tied
   to the game build and could break demo playback. It needs its own approval.
 
-**Hook points.** `applyHudView` in `CameraTimelineJs.h`, `CameraEditorHud::HudView`, the render
+**Hook points.** `applyHudView` in `GameplayHudPatchJs.h`, `GameHudView` (`Movie/GameHudView.h`), the render
 session's HUD setting, the settings store, and the setting guard.
 
 **Risks.** The native HUD rewrites its own classes and visibility, and it rebuilds while the editor

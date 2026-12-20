@@ -152,7 +152,7 @@ float3 ProbeIrradiance(float3 p,float3 n) {
         }
         float3 trilinear=lerp(1-fraction,fraction,float3(offset));
         float facing=max(.0001,(1-dot(delta,n)*rsqrt(distanceSquared))*.5);
-        float weight=trilinear.x*trilinear.y*trilinear.z*visibility*(facing*facing+.2);
+        float weight=trilinear.x*trilinear.y*trilinear.z*visibility*(facing*facing+.02);
         if(weight<=1e-8)continue;
         float3 color=0;float valid=0;
         [unroll]for(uint hemisphere=0;hemisphere<3;++hemisphere){
@@ -315,7 +315,7 @@ float4 SurfaceRay(float3 origin,float3 direction,float maxDistance,uint maxSteps
     return result;
 }
 float4 ProbeRay(float3 origin,float3 direction,out float distanceInProbes,out float backface) {
-    return SurfaceRay(origin,direction,gridLowSize.w/PROBE_RESOLUTION*8,64,distanceInProbes,backface);
+    return SurfaceRay(origin,direction,gridLowSize.w/PROBE_RESOLUTION*12,96,distanceInProbes,backface);
 }
 static const float3 hemisphereQuadrature[16]={
     float3(0.9842509843,0.0000000000,0.1767766953),
@@ -443,16 +443,22 @@ void ProbeCS(uint3 id:SV_DispatchThreadID) {
     // make an apparently valid visibility query read colour traced inside a wall.
     float3 origin=p;float relocation=0;bool valid=true;
     if(inside){
-        valid=false;float best=-2;float3 surfaceNormal=VoxelNormal(voxel);
-        [unroll]for(uint candidate=0;candidate<6;++candidate){
-            uint axis=candidate%3;float sign=candidate<3?1:-1;
-            float3 direction=float3(axis==0,axis==1,axis==2)*sign;
-            int3 target=cell+(int3)direction;
-            if(any(target<0)||any(target>=(int)gridInfo.x)||gridInfo.y>gridLowSize.w/resolution*.5)continue;
-            if(RegionVoxel(target)&0x80000000u)continue;
-            float score=dot(surfaceNormal,direction);
-            if(score>best){best=score;valid=true;origin=p+direction*gridInfo.y;
-                relocation=sign*(axis+1+gridInfo.y/(gridLowSize.w/resolution));}
+        valid=false;
+        // Never relocate a probe out of a two-sided cell (thin roof eave, thin wall): its stored
+        // normal belongs to whichever side won voxelization, so relocating can push an indoor/eave
+        // probe onto the sunlit roof top and leak light onto the dark underside.
+        if(!(voxel&VOXEL_TWO_SIDED)){
+            float best=-2;float3 surfaceNormal=VoxelNormal(voxel);
+            [unroll]for(uint candidate=0;candidate<6;++candidate){
+                uint axis=candidate%3;float sign=candidate<3?1:-1;
+                float3 direction=float3(axis==0,axis==1,axis==2)*sign;
+                int3 target=cell+(int3)direction;
+                if(any(target<0)||any(target>=(int)gridInfo.x)||gridInfo.y>gridLowSize.w/resolution*.5)continue;
+                if(RegionVoxel(target)&0x80000000u)continue;
+                float score=dot(surfaceNormal,direction);
+                if(score>best){best=score;valid=true;origin=p+direction*gridInfo.y;
+                    relocation=sign*(axis+1+gridInfo.y/(gridLowSize.w/resolution));}
+            }
         }
     }
     {
@@ -526,6 +532,8 @@ void ComposeCS(uint3 id:SV_DispatchThreadID) {
     [unroll]for(uint i=0;i<6;++i){int3 n=q+offsets[i];
         if(all(n>=0)&&all(n<(int)resolution)&&!ProbeWallBetween(q,offsets[i]))visible|=1u<<i;
     }
+    float4 bandVal[6];
+    bool bandOk[6];
     [unroll]for(uint band=0;band<6;++band){
         uint3 address=uint3(id.xy,id.z+band*resolution);
         float4 transport=transportInput[address];
@@ -537,9 +545,30 @@ void ComposeCS(uint3 id:SV_DispatchThreadID) {
             int3 n=q+offsets[i];float4 v=transportInput[uint3(n.xy,n.z+band*resolution)];
             if(v.a>=0){sum+=v;weight+=1;}
         }
-        transport=weight>0?sum/weight:0;
+        bandOk[band]=weight>0;
+        bandVal[band]=weight>0?sum/weight:0;
+    }
+    // Subtle multi-bounce indirect toe proportional to sky radiance so deeply shadowed archways
+    // never crush to pitch black (0,0,0), without causing glow under eaves or at night.
+    float3 softToe=sky.rgb*(.025+.015*saturate(giInfo.w));
+    [unroll]for(uint band=0;band<6;++band){
+        uint3 address=uint3(id.xy,id.z+band*resolution);
+        float4 transport=bandVal[band];
+        // When a band was invalidated with no open same-band neighbour, borrow ONLY from orthogonal
+        // valid bands (never the opposite hemisphere, and never sky visibility) so sunlit rooftops
+        // cannot leak through thin eaves onto dark ceilings.
+        if(!bandOk[band]){
+            float3 ortho=0;float orthoCount=0;
+            [unroll]for(uint b=0;b<6;++b){
+                if((b%3)!=(band%3)&&bandOk[b]){ortho+=bandVal[b].rgb;orthoCount+=1;}
+            }
+            if(orthoCount>0)transport=float4(ortho/orthoCount*.45,0);
+        }
+        float3 lit=transport.rgb*giInfo.w+transport.a*sky.rgb;
+        float lum=dot(lit,float3(.2126,.7152,.0722));
+        lit+=softToe/(1.+lum*10.);
         // Sky radiance and bounce gain are live: an edit shows next frame.
-        composedOutput[address]=float4(transport.rgb*giInfo.w+transport.a*sky.rgb,1);
+        composedOutput[address]=float4(lit,1);
     }
 }
 

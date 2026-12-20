@@ -90,7 +90,6 @@ function Read-EncodedState([string]$command, [string]$marker) {
 }
 
 function Read-State { Read-EncodedState 'mirv_filmmaker follow state64' '[followcam][state64]' }
-function Read-EditorState { Read-EncodedState 'mirv_filmmaker editor state64' '[cameraeditor][state64]' }
 $results = New-Object System.Collections.Generic.List[string]
 function Check([string]$name, [bool]$condition) {
     if ($condition) {
@@ -106,12 +105,7 @@ Write-Host '=== Follow / Lock-On Camera verifier ===' -ForegroundColor Cyan
 Drain 0.3 | Out-Null
 Send 'demo_pause' 0.5 | Out-Null
 Send 'mirv_filmmaker editor on' | Out-Null
-$editorReady = $null
-for ($attempt = 0; $attempt -lt 8; ++$attempt) {
-    $editorReady = Read-EditorState
-    if ($editorReady -and $editorReady.enabled -and $editorReady.graphExp) { break }
-    Start-Sleep -Milliseconds 250
-}
+Start-Sleep -Milliseconds 500
 Send 'mirv_filmmaker follow stop' | Out-Null
 Send 'mirv_filmmaker follow debug 1' | Out-Null
 Send 'mirv_filmmaker follow place' | Out-Null
@@ -125,25 +119,12 @@ Check 'Follow Camera is explicitly single-camera state' ($placed -and $placed.si
 Check 'Nearest player was selected' ($placed -and $placed.targetIndex -ge 0)
 Check 'Selected player provider is valid' ($placed -and $placed.targetValid)
 
-Send 'mirv_filmmaker camtl cursor off' | Out-Null
-$gameMouse = Read-EditorState
-Check 'G/game-mouse mode releases UI cursor' ($gameMouse -and -not $gameMouse.cursor)
-Check 'G/game-mouse mode releases graph camera drive' ($gameMouse -and -not $gameMouse.graphDrive)
-Send 'mirv_filmmaker camtl cursor on' | Out-Null
-$uiMouse = Read-EditorState
-Check 'UI mouse mode restores cursor' ($uiMouse -and $uiMouse.cursor)
-Check 'UI mouse mode restores graph drive' ($uiMouse -and $uiMouse.graphDrive)
-
 Send 'mirv_filmmaker follow reposition' | Out-Null
 $reposition = Read-State
-$repositionEditor = Read-EditorState
 Check 'Follow reposition enters placement mode' ($reposition -and $reposition.repositioning)
-Check 'Follow reposition automatically returns mouse to freecam' ($repositionEditor -and -not $repositionEditor.cursor -and -not $repositionEditor.graphDrive)
 Send 'mirv_filmmaker follow repositioncancel' | Out-Null
 $afterCancel = Read-State
-$afterCancelEditor = Read-EditorState
 Check 'Reposition cancel exits placement mode' ($afterCancel -and -not $afterCancel.repositioning)
-Check 'Reposition cancel restores normal editor mouse' ($afterCancelEditor -and $afterCancelEditor.cursor -and $afterCancelEditor.graphDrive)
 
 $previewOutput = Send 'mirv_filmmaker follow preview' 0.8
 $telemetry = Drain 1.5
@@ -159,11 +140,10 @@ $capture = Join-Path $automationRoot 'capture\capture-main-monitor.ps1'
 if (Test-Path $capture) {
     $pathShot = Join-Path $OutDir 'path-camera-ui.png'
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $capture -Out $pathShot | Out-Null
-    Send "mirv_filmmaker editor eval `"`$.CamEditor && `$.CamEditor.setInspectorMode('follow');`"" | Out-Null
+    Send 'mirv_filmmaker ui open camera.follow' | Out-Null
     Send 'mirv_filmmaker follow type attachment' | Out-Null
     Send 'mirv_filmmaker follow nearest' | Out-Null
     Start-Sleep -Milliseconds 500
-    Send "mirv_filmmaker editor eval `"`$.CamEditor && `$.CamEditor.setAttachmentMenuOpen(true);`"" | Out-Null
     Start-Sleep -Milliseconds 300
     $followShot = Join-Path $OutDir 'follow-camera-ui.png'
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $capture -Out $followShot | Out-Null

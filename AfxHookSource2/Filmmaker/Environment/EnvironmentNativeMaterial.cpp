@@ -12,7 +12,7 @@ namespace {
 // The exposure CS2's tonemapper applies, as its per-view constants carry it: b1[18].x is the scale
 // and .y its reciprocal (measured 2026-11-12 on 1.41.x by forcing mat_tonemap_force_scale to 0.5, 1
 // and 2: .x followed it exactly, and read 1.089 under the engine's own adaptation in daylight;
-// Automation/verify/find-engine-exposure.py repeats the measurement). Published only while the
+// Python/verify/find-engine-exposure.py repeats the measurement). Published only while the
 // two lanes are reciprocal, so a moved layout reads as "unknown" and no light is cut.
 inline constexpr unsigned NativeExposureRow=18;
 std::atomic<float> g_nativeExposure{0};
@@ -1103,6 +1103,7 @@ void PrepareNativeMaterialFrame(const Frame& frame){
     state.litDraws=0;
     state.proofAuthoredUploads=0;state.proofAuthoredBytes=0;state.proofViewGate.Invalidate();
     const auto climate=EffectiveClimate(frame.scene.climate);
+    state.skyEnabled=climate[CL_sky]>0;
     // Owned lighting substitutes the lightmap itself, with its own fill; the plain unbake is for
     // every other frame that asked for the baked lighting to go. It runs as its own per-draw
     // scope on the engine's draw, so it deliberately does NOT request the replay pass: asking
@@ -1120,6 +1121,7 @@ void PrepareNativeMaterialFrame(const Frame& frame){
 }
 bool BindNativeMaterial(ID3D11DeviceContext* ctx,ID3D11Texture2D* target,ID3D11Texture2D* depth,const Frame& frame,ID3D11Texture2D* nativeHdrSource){
     const auto climate=EffectiveClimate(frame.scene.climate);
+    state.skyEnabled=climate[CL_sky]>0;
     // Owned lighting zeroes CL_relighting in its own frame, so asking the climate
     // whether it wants a replacement would answer no for the very pass that needs one.
     const bool requested=frame.active&&(frame.proof.enabled||frame.relight.enabled||climate[CL_relighting]>.5f);

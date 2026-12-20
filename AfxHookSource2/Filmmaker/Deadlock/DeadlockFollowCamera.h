@@ -31,7 +31,7 @@
 // head, right hand, weapon muzzle) is still an offset from the pawn's entity origin, rotated by the
 // hero's own yaw -- not a read of the actual animated bone. The bone NAMES themselves are real,
 // measured data (Automation/data/deadlock-hero-bones.json, resolved through
-// Automation/tools/deadlock-hero-bones.py) and pin down exactly which bone each mount SHOULD read
+// Python/deadlock/deadlock-hero-bones.py) and pin down exactly which bone each mount SHOULD read
 // once a live bone transform read exists; reading it live needs the model's per-bone world-transform
 // array, which is not a schema field and has not yet been found by a live probe (see
 // Docs/deadlock/cameras.md and the P0 findings for what has and has not been measured). So picking
