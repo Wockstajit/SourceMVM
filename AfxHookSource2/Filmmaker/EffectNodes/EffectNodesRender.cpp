@@ -3,6 +3,7 @@
 #include "EffectNodes.h"
 
 #include "../Debug/GpuPassProfiler.h"
+#include "../Render/WorldDepthExtentMath.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentMath.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
@@ -1697,7 +1698,8 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 	std::memcpy(baseCb.refInvViewProj, refInv.data(), sizeof(float) * 16);
 	baseCb.refInfo[0] = refDepthMin; baseCb.refInfo[1] = refDepthMax;
 	baseCb.dims[0] = (float)W; baseCb.dims[1] = (float)H;
-	baseCb.dims[2] = (float)dw; baseCb.dims[3] = (float)dh;
+	const DepthExtent used = UsedDepthExtent(dw, dh, g_worldViewport);
+	baseCb.dims[2] = used.width; baseCb.dims[3] = used.height;
 	baseCb.depthInfo[0] = depthMin; baseCb.depthInfo[1] = depthMax;
 	baseCb.depthInfo[2] = reversed ? 1.0f : 0.0f;
 	baseCb.depthInfo[3] = worldDepthSrv ? 1.0f : 0.0f;

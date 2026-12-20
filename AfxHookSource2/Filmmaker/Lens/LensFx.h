@@ -16,7 +16,7 @@
 //
 // See Docs/features/filmmaker_lens.md for the parameter contract and the pass list.
 
-#include "LensFxMath.h"
+#include "LensFxState.h"
 
 #include <d3d11.h>
 #include <sstream>
@@ -25,44 +25,6 @@
 namespace advancedfx { class ICommandArgs; }
 
 namespace Filmmaker {
-
-// ---- main thread ----------------------------------------------------------------------------
-
-Lens::Values LensFx_Get();
-// The values with Scene Keys' keyed ones over them: what the render uses this frame.
-Lens::Values LensFx_GetKeyed();
-// True when lens rain is on (Lens/LensRain.cpp draws it; the depth of field and flare do not need it).
-bool LensFx_RainOn();
-
-// Sets one parameter by key ("dof.focus"), clamped to its range. False for an unknown key.
-bool LensFx_Set(const char* key, double value);
-void LensFx_ResetGroup(Lens::Group group);
-bool LensFx_Preset(Lens::Group group, const char* name);
-
-// True when either effect is switched on -- the only test the render hook needs before doing work.
-bool LensFx_Active();
-enum class LensPreview { Picture, Dof, Flare, Rain };
-LensPreview LensFx_GetPreview();
-// True when depth of field is on: the render hook then keeps CS2's smoke absorbance and the smoke
-// spheres for the frame (LensSmoke below).
-bool LensFx_DofOn();
-// True when the lens flare is on: the main thread then keeps the sky's sun direction fresh
-// (SunFx_RefreshVisibleSun) so the sun can flare.
-bool LensFx_FlareOn();
-// True when the flare is on and the sun flares (flare.sun above 0): the render thread then looks for
-// the sun disc CS2 draws (LensSunLocator.h).
-bool LensFx_SunFlares();
-
-// Which built-in custom iris is loaded ("" when the custom slot holds a file or nothing).
-bool LensFx_SetBuiltInIris(const char* name);
-bool LensFx_LoadIrisFile(const char* path, std::string* error);
-
-// Appends `,"lens":{...}` for the Config panel's state blob.
-// liveCounters adds the frame counter (`lens state`); the Config panel leaves it out, because a value
-// that changes every frame made the panel re-render every frame.
-void LensFx_AppendStateJson(std::ostringstream& out, bool liveCounters = false);
-
-void LensFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd);
 
 // ---- render thread ----------------------------------------------------------------------------
 

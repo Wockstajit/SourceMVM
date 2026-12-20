@@ -1,5 +1,6 @@
 #include "DemoInfoHelper.h"
 
+#include "DemoHelperProcess.h"
 #include "DemoProjectStore.h"
 #include "../Platform/JsonParser.h"
 
@@ -116,109 +117,22 @@ void WriteFileUtf8(const std::wstring& path, const std::string& data) {
 		DeleteFileW(tmp.c_str());
 }
 
-// Runs exe with one or two arguments, returns its stdout. Empty on failure.
-// arg2 is appended (quoted) only when non-empty.
-//
-// The drain is bounded and poll-based: a demo the helper can't handle must never block
-// the caller forever (the scan pool and DemoLibrary::Shutdown() join these threads). We
-// cap the total run time and also abort promptly when the caller is cancelling. The
-// child's stderr is sent to NUL so a stray .NET runtime message can't be interleaved
-// into the JSON we capture on stdout.
+// Runs exe with its arguments (empty ones are skipped), returns its stdout. Empty when the run was
+// cancelled, timed out or could not start. A helper that died without printing (it hit the memory
+// cap, or crashed) returns a negative result instead, which the callers cache so the same demo is
+// not parsed again on every launch.
 std::string RunCaptureStdoutArgs(const std::wstring& exe, const std::vector<std::wstring>& args,
 	const std::atomic<bool>* cancel) {
-	SECURITY_ATTRIBUTES sa{};
-	sa.nLength = sizeof(sa);
-	sa.bInheritHandle = TRUE;
-
-	HANDLE readPipe = nullptr, writePipe = nullptr;
-	if (!CreatePipe(&readPipe, &writePipe, &sa, 0))
-		return std::string();
-	SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
-
-	HANDLE nulHandle = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-		&sa, OPEN_EXISTING, 0, nullptr);
-
 	std::wstring cmd = L"\"" + exe + L"\"";
 	for (const std::wstring& a : args) {
 		if (!a.empty()) cmd += L" \"" + a + L"\"";
 	}
-	std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
-	cmdBuf.push_back(L'\0');
-
-	STARTUPINFOEXW si{};
-	si.StartupInfo.cb = sizeof(si);
-	si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-	si.StartupInfo.wShowWindow = SW_HIDE;
-	si.StartupInfo.hStdOutput = writePipe;
-	si.StartupInfo.hStdError = (nulHandle != INVALID_HANDLE_VALUE) ? nulHandle : writePipe;
-	si.StartupInfo.hStdInput = nullptr;
-
-	HANDLE inheritList[2] = { writePipe, nulHandle };
-	DWORD inheritCount = (nulHandle != INVALID_HANDLE_VALUE) ? 2 : 1;
-	std::vector<unsigned char> attrBuf;
-	SIZE_T attrBytes = 0;
-	InitializeProcThreadAttributeList(nullptr, 1, 0, &attrBytes);
-	if (attrBytes > 0) {
-		attrBuf.resize(attrBytes);
-		auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
-		if (InitializeProcThreadAttributeList(list, 1, 0, &attrBytes) &&
-			UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-				inheritList, sizeof(HANDLE) * inheritCount, nullptr, nullptr)) {
-			si.lpAttributeList = list;
-		}
-	}
-
-	PROCESS_INFORMATION pi{};
-	const DWORD creationFlags = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
-		| (si.lpAttributeList ? EXTENDED_STARTUPINFO_PRESENT : 0);
-	BOOL ok = CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, TRUE,
-		creationFlags, nullptr, nullptr, &si.StartupInfo, &pi);
-	if (si.lpAttributeList) DeleteProcThreadAttributeList(si.lpAttributeList);
-	CloseHandle(writePipe); // parent keeps only the read end
-	if (nulHandle != INVALID_HANDLE_VALUE)
-		CloseHandle(nulHandle);
-	if (!ok) {
-		CloseHandle(readPipe);
-		return std::string();
-	}
 
 	constexpr ULONGLONG kMaxRunMs = 120000; // hard ceiling against a hung/runaway helper
-	const ULONGLONG start = GetTickCount64();
-	std::string out;
-	char buf[4096];
-	bool aborted = false;
-	for (;;) {
-		if (cancel && cancel->load()) { aborted = true; break; }
-		if (GetTickCount64() - start > kMaxRunMs) { aborted = true; break; }
-
-		// PeekNamedPipe so a stuck child (no output, not exited) can't block ReadFile.
-		DWORD avail = 0, got = 0;
-		if (PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-			if (ReadFile(readPipe, buf, sizeof(buf), &got, nullptr) && got > 0) {
-				out.append(buf, got);
-				continue; // drain everything buffered before waiting again
-			}
-		}
-
-		if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
-			// Child exited: drain any final buffered output, then stop.
-			while (PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0
-				&& ReadFile(readPipe, buf, sizeof(buf), &got, nullptr) && got > 0)
-				out.append(buf, got);
-			break;
-		}
-	}
-
-	if (aborted) {
-		TerminateProcess(pi.hProcess, 1);
-		WaitForSingleObject(pi.hProcess, 2000); // let the kill settle before closing handles
-		out.clear(); // a partial/aborted parse is not trustworthy JSON
-	}
-
-	CloseHandle(readPipe);
-	CloseHandle(pi.hThread);
-	CloseHandle(pi.hProcess);
-	return out;
+	DemoHelperRun run = RunDemoHelper(exe, cmd, kDemoHelperMemoryLimit, kMaxRunMs, cancel);
+	if (run.exited && run.exitCode != 0 && run.out.empty())
+		return "{\"ok\":false,\"error\":\"demo info helper ran out of memory or crashed on this demo\"}";
+	return run.out;
 }
 
 bool ParseJson(const std::string& json, DemoHelperResult& out) {

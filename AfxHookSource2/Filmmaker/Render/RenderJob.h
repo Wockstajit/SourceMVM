@@ -53,6 +53,9 @@ struct RenderJob {
 	// range.FrameCount(captureFps, tickRate), cached for progress math.
 	int framesTotal = 0;
 	bool captureSceneData = false;
+	// The size frames are captured at: the game's resolution when the job starts.
+	int width = 0;
+	int height = 0;
 
 };
 

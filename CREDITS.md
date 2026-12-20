@@ -460,6 +460,34 @@ code
 
 https://github.com/kaputlog
 
+## SOURCE:MVM community
+
+People whose reports and investigations led to fixes in SOURCE:MVM.
+
+#### MrEgg1gg
+
+bug
+
+https://github.com/MrEgg1gg
+
+#### koruprod-wq
+
+bug, research
+
+https://github.com/koruprod-wq
+
+#### pEterA1eXander
+
+bug
+
+https://github.com/pEterA1eXander
+
+#### leetly-dev
+
+feature request
+
+https://github.com/leetly-dev
+
 ## Donors
 
 Thanks to our donors:
@@ -474,3 +502,5 @@ Thanks to our donors:
 ## Additonal Credits
 
 Additional credits are included with e.g. the main download in the readme.txt file [(or see version on github.com)](https://github.com/advancedfx/advancedfx/blob/master/misc/readme_head.txt).
+
+The Source 1 hook's workspace UI is drawn with [Dear ImGui](https://github.com/ocornut/imgui) by Omar Cornut (MIT license, `Deps/release/imgui/LICENSE.txt`, shipped as `bin/resources/LICENSES/DearImGui/LICENSE.txt`).

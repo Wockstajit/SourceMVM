@@ -37,6 +37,7 @@
 #include "Panorama/EasterEggOverlayHud.h"
 #include "Panorama/OnboardingHud.h"
 #include "EasterEggs/EasterEggs.h"
+#include "Movie/FirstPersonLegs.h"
 #include "Movie/HudBlackout.h"
 #include "Movie/GameplayHudLook.h"
 #include "Movie/GameHudView.h"        // the Game UI view (hidden / in game / full)
@@ -109,7 +110,6 @@
 #include "Window/WindowResize.h"
 #include "Window/UnfocusedRate.h"
 #include "../EngineLogQuiet.h"
-#include "../FisheyePass.h" // AfxFisheye::SetRequest â€” fisheye lens D3D pass (decoupled from deleted ActionCam)
 #include "Cosmetics/CosmeticOverrideSystem.h"
 #include "Cosmetics/CosmeticModelSwap.h"   // WarmSwapModels_*: load swap models ahead of a pick
 #include "Cosmetics/CosmeticUiQueries.h"
@@ -152,16 +152,6 @@ std::atomic<bool> g_rescanRequested{ false };
 // inside-the-player shot, which is a normal filmmaking move. `mirv_filmmaker fphide on`
 // restores the old behaviour (no floating arms / camera-anchored muzzle FX at distance).
 bool g_fpHideWhenDetached = false;
-
-// --- Fisheye lens toggle (decoupled from deleted ActionCam) ---
-bool s_fisheyeEnabled = false;
-bool s_fisheyeRequested = false;
-
-void PublishFisheye() {
-	if (s_fisheyeEnabled == s_fisheyeRequested) return;
-	s_fisheyeRequested = s_fisheyeEnabled;
-	AfxFisheye::SetRequest(s_fisheyeEnabled, 1.0f);
-}
 
 // Pump heartbeats. RunFrame() rides the render thread (Before_Present) and is what actually
 // STARTS every demo scan; RunMainThreadFrame() rides the main thread. When the demo list stays
@@ -1176,8 +1166,7 @@ void RunMainThreadFrame() {
 	// Camera Editor (they share the right column), but that swap must not kill a running
 	// Follow Live preview -- Config's scaled workspace shows the same follow-driven camera.
 	{ PanoramaPerf_Scope _p("follow"); FollowCameraRef().RunFrame(CameraEditor_Active() || NativeUi_ConfigUp()); }
-	// Fisheye lens D3D pass â€” publish the current toggle state every main-thread frame.
-	PublishFisheye();
+
 	// ViewFxVm write-site 2 (main-thread pump; viewmodel-rotation experiment).
 	ViewFxVm_MainPump();
 	// Camera-shake layers: housekeeping only (drops integrated springs when the demo closes).
@@ -1321,6 +1310,7 @@ void RunMainThreadFrame() {
 	// Drops the F8 blackout when demo playback ends -- the toggle that clears it is itself one
 	// of the things it hides, so a stuck blackout would read as broken UI.
 	HudBlackout_RunFrame();
+	FirstPersonLegs_RunFrame();
 
 	// The In-game HUD view as the player saw it: round radar, spotted enemies only, their own
 	// crosshair (Movie/GameplayHudLook.h). The native UI's "Game UI: In game" (its display popup sends
@@ -1515,20 +1505,5 @@ bool SceneEditor_FlyCam() { return SceneEditor::FlyCam(); }
 bool GraphEditorExperiment_OwnsView() { return GraphExpHostRef().OwnsView(); }
 bool GraphEditorExperiment_Drive() { return GraphExpHostRef().Drive(); }
 
-// --- Fisheye lens (barrel-distortion D3D pass, decoupled from deleted ActionCam) ---
-bool Fisheye_Enabled() { return s_fisheyeEnabled; }
-void Fisheye_SetEnabled(bool on) { s_fisheyeEnabled = on; PublishFisheye(); }
-void Fisheye_Toggle() { Fisheye_SetEnabled(!s_fisheyeEnabled); }
-void Fisheye_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
-	const char* arg = (argc >= 3) ? args->ArgV(2) : "toggle";
-	if (0 == _stricmp(arg, "state")) {
-		advancedfx::Message("[fisheye][state] %s\n", s_fisheyeEnabled ? "on" : "off");
-		return;
-	}
-	if (0 == _stricmp(arg, "on") || 0 == _stricmp(arg, "1")) Fisheye_SetEnabled(true);
-	else if (0 == _stricmp(arg, "off") || 0 == _stricmp(arg, "0")) Fisheye_SetEnabled(false);
-	else Fisheye_Toggle();
-	advancedfx::Message("mirv_filmmaker: fisheye lens %s.\n", s_fisheyeEnabled ? "ON" : "off");
-}
 
 } // namespace Filmmaker

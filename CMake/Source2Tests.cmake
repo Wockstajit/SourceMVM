@@ -28,6 +28,10 @@ add_executable(JsonParserTests
 target_compile_features(JsonParserTests PRIVATE cxx_std_17)
 add_test(NAME JsonParserTests COMMAND JsonParserTests)
 
+add_executable(DemoHelperProcessTests ../Automation/tests/demo-helper-process-tests.cpp)
+target_compile_features(DemoHelperProcessTests PRIVATE cxx_std_17)
+add_test(NAME DemoHelperProcessTests COMMAND DemoHelperProcessTests)
+
 add_executable(MapDataTests ../Automation/tests/map-data-tests.cpp)
 target_link_libraries(MapDataTests PRIVATE MapData)
 add_test(NAME MapDataTests COMMAND MapDataTests)
@@ -98,6 +102,13 @@ add_executable(DemoProjectFileMathTests
 )
 target_compile_features(DemoProjectFileMathTests PRIVATE cxx_std_17)
 add_test(NAME DemoProjectFileMathTests COMMAND DemoProjectFileMathTests)
+
+add_executable(CamMarkerPickMathTests
+    ../Automation/tests/cam-marker-pick-math-tests.cpp
+    Filmmaker/Movie/CamMarkerPickMath.h
+)
+target_compile_features(CamMarkerPickMathTests PRIVATE cxx_std_17)
+add_test(NAME CamMarkerPickMathTests COMMAND CamMarkerPickMathTests)
 
 add_executable(DemoScrubMathTests
     ../Automation/tests/demo-scrub-math-tests.cpp
@@ -357,3 +368,7 @@ add_executable(CameraCutsMathTests
 )
 target_compile_features(CameraCutsMathTests PRIVATE cxx_std_17)
 add_test(NAME CameraCutsMathTests COMMAND CameraCutsMathTests)
+
+add_executable(WorldDepthExtentMathTests ../Automation/tests/world-depth-extent-math-tests.cpp)
+target_compile_features(WorldDepthExtentMathTests PRIVATE cxx_std_17)
+add_test(NAME WorldDepthExtentMathTests COMMAND WorldDepthExtentMathTests)

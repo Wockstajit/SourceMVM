@@ -38,6 +38,7 @@ All paths below are under `AfxHookSource2/Filmmaker/`.
 | --- | --- |
 | `Ui/Sections/`, `Ui/Host/` | The native sections and the models the host fills each frame |
 | `Config/FilmmakerSettingsStore.{h,cpp}` | Persistent feature and UI preferences |
+| `Config/CameraFeelSettings.{h,cpp}` | The camera feel groups (Smooth View, Handheld, Weapon Recoil and its presets, Weapon Bob), written and read the same by CS2's store and the Source 1 hook's |
 | `Config/EffectsPersistence.{h,cpp}` | Carrying EFFECTS state across a demo change |
 
 ## Persistence
@@ -159,6 +160,10 @@ Shot FOV is written to `%APPDATA%\\HLAE\\filmmaker_settings.json` as
 `camFovOn` / `camFov` with the other camera preferences. Keep on carries both shot FOV and the
 viewmodel override into the next demo; Keep off, and the CAMERA tab RESET, restore them to the
 construction defaults (`mirv_fov default` and a released viewmodel).
+
+**First-person legs** (also `mirv_filmmaker legs on|off|toggle`) is CS2's `cl_firstperson_legs`, so
+third person keeps the legs. It is saved and reset with the viewmodel settings. The convar is written
+only after the switch changes, so a value from the user's own game config stands until then.
 
 ## EFFECTS tab
 
