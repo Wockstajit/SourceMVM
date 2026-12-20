@@ -2,9 +2,8 @@
 
 // The Source 1 UI's look: CS2's geometry, CS:S's paint.
 //
-// Geometry: every number in `Metrics` is CS2's, from PanoramaUiMetricsJs.h (the `UI` table) and
-// CameraEditorJs.h, in 1080-tall stage pixels. Automation/tests/source-ui-metrics-parity-tests.mjs
-// reads both files and fails when they disagree, so the two games keep the same layout.
+// Geometry: the numbers in `Metrics` are those of CS2's former Panorama editor, in 1080-tall stage
+// pixels. CS2 now draws its own native UI, so the two are no longer kept in step.
 //
 // Paint: the colours come from Counter-Strike: Source's own VGUI schemes. The workspace uses the
 // spectator / HUD look from cstrike's ClientScheme.res (translucent black, "Orange" 255 176 0,
