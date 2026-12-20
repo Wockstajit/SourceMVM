@@ -89,7 +89,7 @@ void ResetCard(Actions& act, int card) {
 		act.Run("mirv_filmmaker pivot bob reset");
 		act.Run("mirv_filmmaker pivotorb bob off quiet");
 		break;
-	case kViewmodel: act.Run("mirv_viewmodel reset"); act.Run("mirv_fov default"); break;
+	case kViewmodel: act.Run("mirv_viewmodel reset"); act.Run("mirv_fov default"); act.Run("mirv_filmmaker legs on"); break;
 	case kDof: act.Run("mirv_filmmaker lens reset dof quiet"); break;
 	case kFlare: act.Run("mirv_filmmaker lens reset flare quiet"); break;
 	default: act.Run("mirv_filmmaker lens reset rain quiet"); break;

@@ -17,6 +17,11 @@ and every change is one `- ` bullet under a `### ` group. Releases older than 0.
 
 - Fixed depth of field and other effects covering only the top left of the screen when CS2's
   FidelityFX Super Resolution is on (thanks @pEterA1eXander, #237).
+
+### Camera
+
+- New switch to hide your legs in first person: Config, Viewmodel, First-person legs, or
+  `mirv_filmmaker legs off`. Third person keeps them (thanks @leetly-dev, #232).
 ## 0.4.4 - 2026-12-02
 
 ### Rendering

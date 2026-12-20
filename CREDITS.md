@@ -481,6 +481,13 @@ https://github.com/koruprod-wq
 bug
 
 https://github.com/pEterA1eXander
+
+#### leetly-dev
+
+feature request
+
+https://github.com/leetly-dev
+
 ## Donors
 
 Thanks to our donors:

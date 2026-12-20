@@ -62,6 +62,7 @@
 #include "Movie/DemoScrub.h"
 #include "Demo/DemoKeyframes.h"
 #include "MouseCapture.h"
+#include "Movie/FirstPersonLegs.h"
 #include "Movie/HudBlackout.h"
 #include "Movie/KillFeed.h"
 #include "Cosmetics/CosmeticOverrideSystem.h"
@@ -192,6 +193,7 @@ void PrintHelp(const char* cmd) {
 		"%s onboarding [...] - Clippy's onboarding tutorial prototype, also mvm_onboarding (run status for state).\n"
 		, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd
 	);
+	advancedfx::Message("%s legs [on|off|toggle] - draw your legs in first person (also in Config > Viewmodel).\n", cmd);
 }
 
 void DoUiStatus() {
@@ -335,6 +337,16 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 		const bool on = (0 == _stricmp(v, "toggle")) ? !Filmmaker::FpHideWhenDetached() : (0 == _stricmp(v, "on"));
 		Filmmaker::SetFpHideWhenDetached(on);
 		advancedfx::Message("mirv_filmmaker: fphide = %s.\n", on ? "on" : "off");
+	} else if (0 == _stricmp(sub, "legs")) {
+		if (argc >= 3) {
+			const char* v = args->ArgV(2);
+			if (0 == _stricmp(v, "toggle")) Filmmaker::FirstPersonLegs_SetShown(!Filmmaker::FirstPersonLegs_Shown());
+			else if (0 == _stricmp(v, "on")) Filmmaker::FirstPersonLegs_SetShown(true);
+			else if (0 == _stricmp(v, "off")) Filmmaker::FirstPersonLegs_SetShown(false);
+			else { advancedfx::Warning("usage: %s legs [on|off|toggle]\n", cmd); return; }
+		}
+		advancedfx::Message("mirv_filmmaker: first-person legs = %s (third person always keeps them).\n",
+			Filmmaker::FirstPersonLegs_Shown() ? "on" : "off");
 	} else if (0 == _stricmp(sub, "world")) {
 		Filmmaker::World_RunCommand(argc, args, cmd);
 	} else if (0 == _stricmp(sub, "environment")) {

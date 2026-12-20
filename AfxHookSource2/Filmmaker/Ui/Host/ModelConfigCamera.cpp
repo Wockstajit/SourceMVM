@@ -14,6 +14,7 @@
 #include "../../Cosmetics/CosmeticModelSwap.h"
 #include "../../Filmmaker.h"
 #include "../../Lens/LensFx.h"
+#include "../../Movie/FirstPersonLegs.h"
 #include "../../Movie/HandheldCam.h"
 #include "../../Movie/RecoilPivotMarker.h"
 #include "../../Movie/SmoothView.h"
@@ -201,7 +202,8 @@ void FillConfigCameraModel(ConfigCameraModel& out) {
 		m.camFovOn = MirvFov_Enabled();
 		const float fov = MirvFov_Value();
 		m.camFov = (float)(int)(fov + (fov >= 0.f ? 0.5f : -0.5f));   // whole degrees, as the slider shows
-		m.isDefault = Viewmodel_IsDefault() && !m.camFovOn;
+		m.fpLegs = FirstPersonLegs_Shown();
+		m.isDefault = Viewmodel_IsDefault() && !m.camFovOn && m.fpLegs;
 	}
 
 	// Lens: every parameter, the per-group "at defaults" flags, the rain preview, the iris mask and the

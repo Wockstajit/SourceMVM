@@ -141,6 +141,7 @@ struct ConfigCameraModel {
 		bool perPlayer = true;         // every player keeps the viewmodel the game built for them
 		bool leftHanded = false;
 		bool ogViewmodel = false;      // Bowie knife: hide left arm like classic viewmodel
+		bool fpLegs = true;            // CS2's first-person legs are drawn
 		bool camFovOn = false;         // the shot's own field of view (mirv_fov) is set
 		float camFov = 90.0f;          // whole degrees
 		float fov = 68.0f;             // the weapon's
