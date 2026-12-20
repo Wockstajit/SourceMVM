@@ -273,6 +273,8 @@ void CosmeticOverrideSystem::RunRecordedWeaponRestores() {
         }
         if (!(saved.networked.present & 1u) && !(saved.local.present & 1u) && !saved.fallbackPaint)
             ReleaseViewmodelComposites((unsigned char*)holder, weapon, index);
+        if (m_modelSwap && ReadEntityMeshGroupMask(ent) != saved.mesh)
+            ReselectWeaponMeshMask(weapon, saved.mesh);
         m_lastCompositeFrameByIdx[index] = m_frameCounter;
         m_compositeOwedIdx.erase(index);
         m_meshFollowupCompositeDue.erase(index);

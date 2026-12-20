@@ -3,10 +3,13 @@
 #include "CosmeticCatalog.h"
 #include "CosmeticModelSwap.h"
 #include "CosmeticDirectComposite.h"
+#include "CosmeticDebugInternal.h"
 #include "../Debug/MvmDebugLog.h"
 #include "CosmeticEntityAccess.h" // SEH-guarded entity reads/writes (was this file's anon namespace)
 
 #include "../Demo/PlayingDemoPath.h"
+#include "../Demo/DemoHeaderReader.h"
+#include "../Movie/MovieMode.h"
 #include "../../hlaeFolder.h"          // the retired global profile file, removed at startup
 
 #include "../../ClientEntitySystem.h" // CEntityInstance, entity-list globals, CBaseHandle, AfxGetLocalObserverState
@@ -134,6 +137,8 @@ void CosmeticOverrideSystem::ResetSessionOverrides(const char* reason) {
 	m_store.ClearAll();
 	m_store.SetEnabled(true);
 	m_armed = true;
+	m_portedDemo = false;
+	m_refreshedPortedWeapon = 0;
 	m_agentState.clear();
 	m_botAgents.clear();
 	m_gloveState.clear();
@@ -548,6 +553,7 @@ void CosmeticOverrideSystem::AdvanceFrameClocks() {
 			if (curDemo != m_lastDemoPath) {
 				m_lastDemoPath = curDemo;
 				ResetSessionOverrides("demo path changed");
+			m_portedDemo = ReadDemoHeader(curDemo).isCsgoPort;
 				LoadDemoProfiles();
 			}
 		}
@@ -622,6 +628,73 @@ void CosmeticOverrideSystem::LogApplyEvent() const {
 		s.entitiesMatched, s.entitiesPatched,
 		s.attrValuesChanged, s.knifeModelsApplied, s.weaponMeshFixed, s.glovesApplied,
 		s.agentsApplied, s.attrValuesWritten);
+}
+
+void CosmeticOverrideSystem::RefreshPortedWeaponFinish() {
+	if (!m_portedDemo || !g_cosmeticsOffsetsOk) return;
+	if (MovieModeRef().GetMode() != MovieMode::Mode::Default || !m_meshSwapStable) {
+		m_refreshedPortedWeapon = 0;
+		return;
+	}
+	const int pawnIndex = CurrentSpectatedPawnIndex();
+	CEntityInstance* pawn = pawnIndex >= 0 ? CosmeticEntFromIndex(pawnIndex) : nullptr;
+	if (!pawn || !pawn->IsPlayerPawn() || pawn->GetHealth() <= 0) {
+		m_refreshedPortedWeapon = 0;
+		return;
+	}
+	const auto active = pawn->GetActiveWeaponHandle();
+	if (active.IsValid() && active.ToInt() == m_refreshedPortedWeapon) return;
+	m_refreshedPortedWeapon = 0;
+	if (!active.IsValid()) return;
+	CEntityInstance* weapon = CosmeticEntFromIndex(active.GetEntryIndex());
+	if (!weapon || weapon->GetHandle().ToInt() != active.ToInt()) return;
+	auto* bytes = reinterpret_cast<unsigned char*>(weapon);
+	const auto& o = g_clientDllOffsets;
+	WeaponEconRead econ;
+	if (!CosmeticTryReadWeaponEconInfo(bytes, o.C_EconEntity.m_OriginalOwnerXuidLow, o.C_EconEntity.m_OriginalOwnerXuidHigh,
+		o.C_EconEntity.m_AttributeManager, o.C_AttributeContainer.m_Item, o.C_EconItemView.m_iItemDefinitionIndex, &econ)) return;
+	uint64_t mesh = ReadEntityMeshGroupMask(weapon);
+	if (mesh != 2 && econ.liveDef != 9) return;
+	if (m_store.Enabled() && !m_store.Empty()) {
+		const auto* profile = m_store.Find(econ.xuid);
+		if (!profile && econ.xuid == 0)
+			profile = m_store.Find(CurrentSpectatedSteamId());
+		if (profile && profile->FindWeapon(econ.liveDef)) return;
+	}
+	CosmeticDebugRead::AttrListDump attrs;
+	CosmeticDebugRead::ReadAttrList(econ.itemView, o.C_EconItemView.m_NetworkedDynamicAttributes, &attrs);
+	if (!attrs.ok) return;
+	float paint = 0;
+	if (!CosmeticDebugRead::AttrValueForDef(attrs, 6, &paint)) {
+		CosmeticDebugRead::WeaponVisualDiag state;
+		CosmeticDebugRead::ReadWeaponVisualDiag(bytes, econ.itemView, &state);
+		if (!state.ok) return;
+		paint = static_cast<float>(state.fbPaint);
+	}
+	const bool stockAwp = econ.liveDef == 9 && paint == 0;
+	if (stockAwp) {
+		// The world weapon can be ready before CS2 creates the first-person
+		// copy. Wait for the matching loaded model instead of completing on
+		// a world-only write during a draw or seek.
+		void* viewmodel = nullptr;
+		uint64_t viewmodelMesh = 0;
+		if (!ReadActiveViewmodelWeaponState(reinterpret_cast<unsigned char*>(pawn), weapon->GetClassName(),
+			nullptr, nullptr, &viewmodelMesh, &viewmodel) || !viewmodel) return;
+		if (mesh == 1 && viewmodelMesh == 1) return;
+		// A client-only HUD model may not resolve through the network entity list.
+		ResolveModelSwapFns();
+		if (mesh != 1) ReselectWeaponMeshMask(bytes, 1);
+		if (viewmodelMesh != 1) ReselectWeaponMeshMask(static_cast<unsigned char*>(viewmodel), 1);
+		return;
+	}
+	if (paint <= 0 || mesh != 2) return;
+	// Rebind the recorded appearance after CS2 creates the pooled first-person
+	// copy.
+	m_refreshedPortedWeapon = active.ToInt();
+	const bool refreshed = ApplyWeaponMeshMask(bytes, mesh, reinterpret_cast<unsigned char*>(pawn), active.GetEntryIndex());
+	if (MvmDebugLog_Active())
+		MvmDebugLog_LinefAlways("cosmetics.ported", "weapon=%d paint=%.0f mesh=%llu refreshed=%d",
+			active.GetEntryIndex(), paint, (unsigned long long)mesh, refreshed ? 1 : 0);
 }
 
 void CosmeticOverrideSystem::RunFrame() {
@@ -872,6 +945,9 @@ int CosmeticOverrideSystem::ResolveSpectatedPaintkitOverride() const {
 // the draw. Deliberately minimal: no entity walk, no econ writes, no composite -- just replay the
 // masks the apply pass already decided on, against the entity pointers it already validated.
 void CosmeticOverrideSystem::ReassertMeshMasksLate() {
+	// CS2 prepares its viewmodel in FrameStageNotify. Read the finished mesh
+	// selection here, where the client can no longer replace it before drawing.
+	RefreshPortedWeaponFinish();
 	// m_meshSwapStable: never re-assert into a seek that is still settling (see where it is set).
 	if (!InDemoContext() || !Enabled() || !m_modelSwap || !m_meshSwapStable || m_lateMeshReassert.empty()) {
 		m_lateMeshReassert.clear();
@@ -1110,7 +1186,7 @@ int CosmeticOverrideSystem::ApplyMatchedWeapons(bool forceStale, bool fireRebuil
 		// composite below renders it. Idempotent, so it is safe even when the composite path also calls
 		// the setter; gated to the refresh cadence so it is not run redundantly every frame.
 		bool namedSetter = false;
-		if (item->paintKit > 0 && !attr.hasPaint && refreshWarranted) {
+		if (!attr.hasPaint && refreshWarranted) {
 			if (recorded) recorded->AttemptLocal(item->paintKit, item->wear, item->seed, item->statTrak, true);
 			namedSetter = FireNamedSkinAttributes(itemView, item->paintKit, item->wear, item->seed, item->statTrak);
 			if (namedSetter)

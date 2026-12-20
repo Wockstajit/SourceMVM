@@ -55,6 +55,21 @@ inline const char* kGameplayHudPatchJs = R"HPJS(
   function setBarHidden(hide) {
     if (ensureBar() && contents.visible !== !hide) contents.visible = !hide;
   }
+  // The stock demo controller applies these layout classes when a demo loads, and its mode cvar does
+  // not update them during that demo. A render sets "hidden" so the HUD keeps no spacing for the bar.
+  var demoHudClasses = ['DemoControllerHidden', 'DemoControllerMinimal', 'DemoControllerFull'];
+  var demoHudBeforeCapture = null;
+  function setDemoHudForCapture(capturing) {
+    if (capturing) {
+      if (!demoHudBeforeCapture) demoHudBeforeCapture = demoHudClasses.map(function (name) { return ctx.BHasClass(name); });
+      demoHudClasses.forEach(function (name, index) {
+        if (ctx.BHasClass(name) !== (index === 0)) ctx.SetHasClass(name, index === 0);
+      });
+    } else if (demoHudBeforeCapture) {
+      demoHudClasses.forEach(function (name, index) { ctx.SetHasClass(name, demoHudBeforeCapture[index]); });
+      demoHudBeforeCapture = null;
+    }
+  }
   // A dark translucent backing over CS2's world blur: CS2's own is too light to read the bar's text
   // over a bright sky. Written once per bar panel.
   var BAR_BG = 'rgba(12,14,18,0.9)';
@@ -436,6 +451,7 @@ R"HPJS(
       patchBar();
       setHudKeep(st);
       killFeedApply(st.killFeed);
+      setDemoHudForCapture(!!st.captureHud);
       // F8 BLACKOUT: CS2's bar and the whole gameplay HUD go at once; nothing is closed, so the
       // second press restores exactly what was up.
       if (st.blackout) {
@@ -464,7 +480,7 @@ R"HPJS(
     },
     // Hands every change back to CS2 (a demo closing, a recreated HUD).
     restore: function () {
-      try { setBarHidden(false); applyHudView('full'); restoreHudViewport(); } catch (e) {}
+      try { setDemoHudForCapture(false); setBarHidden(false); applyHudView('full'); restoreHudViewport(); } catch (e) {}
     }
   };
 })();

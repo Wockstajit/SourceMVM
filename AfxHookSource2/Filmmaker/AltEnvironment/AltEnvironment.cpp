@@ -90,13 +90,6 @@ template <class T> bool Ready(const std::future<T>& f) {
 
 // ---- the replacement map ------------------------------------------------------------------------
 
-// What the copy needs to know about a replacement map, read from its own package.
-struct MapInfo {
-	std::string map, title, addon, skybox;
-	bool workshop = false, tiny = false;
-	int64_t added = 0; // when its package was written (downloaded or installed), Unix seconds
-};
-
 // A file's last write time in Unix seconds, 0 when it cannot be read. MSVC's file clock counts
 // 100 ns steps from 1601.
 int64_t UnixSeconds(const fs::path& p) {
@@ -266,15 +259,7 @@ bool ResolveMap(MapInfo& info, std::string& error) {
 		// Found as a bare package in csgo/maps: the Workshop item it came from carries its materials.
 		else info.addon = WorkshopItemFor(info.map);
 		info.workshop = !info.addon.empty();
-		info.skybox.clear();
-		for (const MapData::MapEntity& e : MapData::ReadMapEntities(*sources.package)) {
-			if (e.String("classname") != "skybox_reference") continue;
-			std::string target = e.String("targetmapname");
-			for (char& c : target) if (c == '\\') c = '/';
-			if (target.size() > 5 && target.compare(target.size() - 5, 5, ".vmap") == 0) target.resize(target.size() - 5);
-			if (target.rfind("maps/", 0) == 0) info.skybox = target;
-			break;
-		}
+		info.skybox = MapData::FindSkyboxWorld(MapData::ReadMapEntities(*sources.package));
 		return true;
 	} catch (const std::exception& e) {
 		error = e.what();
@@ -446,10 +431,10 @@ Settings LoadSettings(const std::wstring& original) {
 	return s;
 }
 
-void SaveSettings(const std::wstring& original, const Settings& s) {
-	if (original.empty()) return;
+bool SaveSettings(const std::wstring& original, const Settings& s) {
+	if (original.empty()) return false;
 	DemoProjectStore_EnsureProjectFile(ProjectGame::Cs2, original);
-	DemoProjectStore_WriteSection(ProjectGame::Cs2, original, ProjectSection::Environment, s.map.map.empty() ? std::string() : SettingsJson(s));
+	return DemoProjectStore_WriteSection(ProjectGame::Cs2, original, ProjectSection::Environment, s.map.map.empty() ? std::string() : SettingsJson(s));
 }
 
 // ---- the copy -----------------------------------------------------------------------------------
@@ -840,7 +825,7 @@ void StartLayouts() {
 		for (const auto& m : todo) {
 			if (raw->cancel) break;
 			--raw->left;
-			if (!MapData::CacheCurrent(folder / (m.first + ".json"), m.first, m.second)) continue;
+			if (!MapData::CacheCurrent(MapData::CacheManifestPath(folder, m.first, m.second), m.first, m.second)) continue;
 			Environment::OcclusionMesh mesh;
 			std::string error;
 			if (!Environment::ReadMapCollision(m.first, folder, mesh, error, &raw->cancel, {}, m.second)) continue;
@@ -1216,6 +1201,32 @@ void PictureJson(std::ostringstream& o, const char* key, const std::shared_ptr<c
 
 } // namespace
 
+std::vector<MapInfo> ScanInstalledMaps() {
+	return ScanMaps();
+}
+
+bool ResolveInstalledMap(MapInfo& info, std::string& error) {
+	return ResolveMap(info, error);
+}
+
+bool SavePlaybackMap(const std::wstring& original, const MapInfo& map, const Alignment& align) {
+	State& s = S();
+	const bool current = Copies::SameFile(original, s.original);
+	Settings next = current ? s.settings : LoadSettings(original);
+	next.enabled = !map.map.empty();
+	if (next.enabled) {
+		next.map = map;
+		next.align = align;
+	}
+	if (!SaveSettings(original, next)) return false;
+	if (current) {
+		s.settings = next;
+		s.pick = next.map;
+		s.draft = next.align;
+	}
+	return true;
+}
+
 // ---- public -------------------------------------------------------------------------------------
 
 void RunMainThreadFrame() {
@@ -1532,7 +1543,7 @@ void KeepOnly(const std::wstring& original, const std::wstring& playingFile) {
 	if (s.build && s.build->job.valid()) return; // a build may be writing a slot
 	// This demo keeps the copy for its current settings (and the one playing).
 	const Settings settings = Copies::SameFile(original, s.original) ? s.settings : LoadSettings(original);
-	const std::wstring base = Copies::BaseFor(original);
+	const std::wstring base = settings.enabled ? Copies::BaseFor(original) : std::wstring();
 	const int current = settings.enabled && !base.empty() ? Copies::CurrentSlot(original, base, SpecKey(settings)) : -1;
 	Copies::KeepOnly(original, playingFile, current);
 }

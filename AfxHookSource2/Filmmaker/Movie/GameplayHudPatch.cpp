@@ -54,7 +54,9 @@ std::string BuildState() {
 		o << ",\"hudScale\":" << (hudScale ? "true" : "false");
 		o << ",\"previewRect\":[" << x0 << "," << y0 << "," << x1 << "," << y1 << "]";
 	}
-	o << ",\"previewHudHidden\":" << ((CameraPathRef().PreviewHudHidden() || RenderSessionDriver_WantsChromeHidden()) ? "true" : "false");
+	const bool captureHud = RenderSessionDriver_WantsChromeHidden();
+	o << ",\"captureHud\":" << (captureHud ? "true" : "false");
+	o << ",\"previewHudHidden\":" << ((CameraPathRef().PreviewHudHidden() || captureHud) ? "true" : "false");
 	o << "}";
 	return o.str();
 }

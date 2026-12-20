@@ -1099,6 +1099,8 @@ R"FMJS(
         showRepairStatus(T('VALIDATED REPAIR'), T('Ready to watch'), '#65d995ff', false);
       } else if (demo && demo.repairCache === 'clean') {
         showRepairStatus(T('SUPPORTED'), T('Legacy demo checked; no repair needed'), '#65d995ff', false);
+      } else if (demo && demo.compatibility === 'csgo') {
+        showRepairStatus(T('CS:GO DEMO'), T('Pick a Workshop port or CS2 map before playing'), '#f0b323ff', false);
       } else if (demo && demo.compatibility === 'unsupported') {
         showRepairStatus(T('UNSUPPORTED DEMO'), T('Build {0} · protocol {1}', demo.buildNum || '?', demo.networkProtocol || '?'), '#f09a4aff', false);
       } else if (demo && demo.compatibility === 'legacy') {
@@ -1191,6 +1193,7 @@ R"FMJS(
       if (folderBtn) folderBtn.SetPanelEvent('onactivate', (function (idx) {
         return function () { api.addCommand('openfolder ' + idx); };
       })(demo.index));
+      if (watchBtn) watchBtn.text = demo.isCsgo ? T('CHOOSE MAP') : T('WATCH');
       if (watchBtn) watchBtn.SetPanelEvent('onactivate', (function (idx) {
         return function () {
           // Client-side single flight as well as the engine-side one: a second click before
@@ -1211,6 +1214,18 @@ R"FMJS(
           api.addCommand('watch ' + idx);
         };
       })(demo.index));
+      if (watchBtn && watchBtn.GetParent()) {
+        var actionRow = watchBtn.GetParent();
+        var mapButton = actionRow.FindChildTraverse('FmWatchMap');
+        if (!mapButton) {
+          mapButton = csgoPortMakeBtn(actionRow, T('CHOOSE MAP'), false, function () {}, 'FmWatchMap');
+          mapButton.style.height = '36px';
+          mapButton.style.marginRight = '8px';
+          actionRow.MoveChildBefore(mapButton, watchBtn);
+        }
+        mapButton.visible = !demo.isCsgo && demo.compatibility !== 'unsupported';
+        mapButton.SetPanelEvent('onactivate', function () { api.addCommand('watchmap ' + demo.index); });
+      }
       // Remove-from-list. Keeps the .dem on disk; "Add folder" on the containing folder
       // restores it. Selection moves off the removed demo so the detail pane is never left
       // showing something that is no longer in the list.
@@ -1505,6 +1520,8 @@ R"FMJS(
 #include "HeaderLayoutJs.h"
 // ---- WHAT'S NEW header button + window (own fragment) ----
 #include "WhatsNewJs.h"
+// ---- CS:GO demo pre-launch map picker & Auto Align modal (own fragment) ----
+#include "CsgoPortModalJs.h"
 // ---- bridge API + bootstrap ----
 R"FMJS(
     var api = {};
@@ -1534,6 +1551,8 @@ R"FMJS(
     api.renderWhatsNew = whatsNewRender;
     api.whatsNew = whatsNewOpen;
     api.whatsNewReport = whatsNewReport;
+    // CS:GO demo pre-launch map picker & alignment modal (FilmmakerMenu::PushCsgoPort).
+    api.renderCsgoPort = csgoPortRender;
     api.show = function () {
       if (typeof MainMenu !== 'undefined' && MainMenu.NavigateToTab) MainMenu.NavigateToTab('JsWatch', 'mainmenu_watch');
       var tries = 0; var tick = function () {

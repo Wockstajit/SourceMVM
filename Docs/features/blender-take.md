@@ -6,7 +6,7 @@ model poses and gameplay event cues when available. The capture movie opens in a
 
 ## Export from the launcher
 
-Open **Advanced â†’ Blender** and choose a source.
+Open **Advanced → Blender** and choose a source.
 
 - **Installed map** reads a map package directly from the installation's `game/csgo/maps`
   folder. Blender builds the whole map in the background. No demo, running game or replay
@@ -73,11 +73,19 @@ The example requires a start tick of at least 96. For ticks 64 through 95, omit
 `-LeadInTicks 32`. Use `-ResumeCapture` for a completed recording from the same command.
 
 For a take recorded manually, `mirv_filmmaker render scenedata 1` enables the native sidecar.
-The importer can resolve the installed map when the manifest has its name and the command supplies
+`mirv_filmmaker render scenedata 1 <SteamID>` records that player's point of view; the render
+fails with a clear message if the player is dead or unavailable at a captured tick. The importer
+can resolve the installed map when the manifest has its name and the command supplies
 `--gameinfo $GameInfo`, `--vrf $Source2ViewerCli`, and `--cache $MapCache`. Use `--map` to choose a
 particular Workshop package or a prepared map.
 
-The launcher records at 1920Ã—1080.
+`mirv_filmmaker render blender` drives the same export from the console while CS2 runs. Its
+subcommands (`mode`, `scope`, `engine`, `res`, `fps`, `lighting`, `quality`, `pack`, `compare`,
+`area`, `rendernative`, `start`, `cancel`) choose a map, area or demo export, and `start` runs
+the recorder and then the Blender importer as a background job. Run it with no arguments to print
+the usage line.
+
+The launcher records at 1920×1080.
 The script accepts `-Width` and `-Height` to choose a different CS2 capture window.
 `-MapDataTool $MapDataTool` selects the utility for map lighting if a local build is unavailable.
 The capture defaults to compact MP4 plates. `-LosslessPlates` selects HuffYUV AVI.
@@ -177,7 +185,7 @@ size; the renderer then needs far more memory.
 
 The exporter combines compatible opaque world fragments in 16-metre tiles. Each joined mesh
 keeps the original faces, material and lightmap coordinates, and lists its source objects
-under **Custom Properties â†’ Source fragments**. Use `--keep-map-fragments` or
+under **Custom Properties → Source fragments**. Use `--keep-map-fragments` or
 `-KeepMapFragments` to keep the original object boundaries for editing.
 
 ## Outliner and materials
@@ -190,7 +198,7 @@ It follows the recorded projection and stays out of renders. Hide this preview w
 camera away from the POV. The compositor still uses the separate first-person scene.
 The **CS2 replay reference** scene holds the original capture for comparison.
 
-**Players â†’ Ragdolls** contains recorded death poses where a rendered body was available.
+**Players → Ragdolls** contains recorded death poses where a rendered body was available.
 A capture made before death poses were recorded needs a fresh replay. A death event alone
 does not contain bone transforms. Recorded breakable props use the matching map meshes.
 The importer matches the render track by model name and starting position. It follows
@@ -300,13 +308,13 @@ Hanging cables and power lines (`path_particle_rope` entities) are rebuilt when 
 `--map-data-tool`. The cable's particles are laid along its authored path and pinned at the path
 nodes, and the importer runs the effect's own gravity and soft spring for ten seconds of game time
 so the cable sags as it does in the game. The result is a round tube through the settled particles,
-with the sides the cable renderer asks for. Cables go under **Map â†’ Cables**, one mesh per cable
+with the sides the cable renderer asks for. Cables go under **Map → Cables**, one mesh per cable
 material. The material is a dark Principled BSDF named after the game's cable material and
 tinted by the entity's color; the cable texture is not loaded. Use `--no-map-cables` or
 `-MapCables:$false` to leave them out.
 
 `--map-sounds` (`-MapSounds` in the export script) adds the map's own ambient sounds,
-soundscapes and sound event points as speakers under **Map â†’ Sounds**. Each layer of a sound event
+soundscapes and sound event points as speakers under **Map → Sounds**. Each layer of a sound event
 becomes one speaker at its entity. A sound with loop points plays its intro and then loops for the
 whole take. A retriggered sound plays again after random waits within its authored interval, and
 anything else plays once from the first frame. Volume and fade distance come from the event and the
@@ -339,7 +347,7 @@ With the shot's reflection probes loaded, metal that reflects metal (vent ducts,
 map's cubemap after two reflections, so closed metal spaces keep the game's light instead of going
 black when Cycles runs out of bounces.
 
-The scene gets two custom properties for the time of day, under **Scene â†’ Custom Properties**.
+The scene gets two custom properties for the time of day, under **Scene → Custom Properties**.
 **Time of day** at 0 keeps the map as imported. At 1 the light follows **Hour** (0 to 24; 12 is
 the map as built). Every hour turns the sun 15 degrees, and it sets at 6 and 18. Its color warms
 near the horizon and its strength fades after sunset. The sky and every baked light (lightmaps,
@@ -352,7 +360,7 @@ night, and live shadows render slower than baked ones.
 
 Grass, plants and small debris come from the map's compiled clutter. The importer places only the
 instances the game would draw from the recorded camera path, using its screen-size cull, as
-instances of shared meshes under **Map â†’ Grass and debris**. They take their baked light from the
+instances of shared meshes under **Map → Grass and debris**. They take their baked light from the
 ground beneath them. Use `--full-map` to place every instance.
 When the map has authored baked irradiance, surfaces supply the lighting for nearby decal faces
 such as wall signs and markings that do not have their own lightmap coordinates.
@@ -373,7 +381,7 @@ such as wall signs and markings that do not have their own lightmap coordinates.
 - `--in-tick` and `--out-tick` can tighten the original range. Out is exclusive. A skipped demo tick
   can have no recorded frame, and a tick can have multiple frames at higher capture rates.
 - `--tracks $TrackJson --player $SteamId` also preserves the area immediately around the selected
-  playerâ€™s route from the [track scanner](../../FilmmakerDemoInfoGo/trackscan/main.go). Repeat
+  player's route from the [track scanner](../../FilmmakerDemoInfoGo/trackscan/main.go). Repeat
   `--player` for additional routes.
 - The crop preserves lights and the map World. `--keep-collection 'Sky'` protects a named collection
   in a prepared map. Distant sky geometry can live there even when it falls beyond the crop distance.
@@ -384,10 +392,10 @@ contains it, along with the rendered arm, weapon, glove, and attachment poses. M
 the recorded weapon attachment transform. Other gameplay event cues use positions when the game
 supplies them.
 
-The one-command export records **Matte â†’ Gun only** and **Beauty â†’ Without effects** by default.
+The one-command export records **Matte → Gun only** and **Beauty → Without effects** by default.
 Blender uses the gun matte to carry the original first-person pixels and the difference between
 the two beauty movies to preserve visible effects from the original camera. Both layers have
-independent switches under **Effects â†’ Native capture controls â†’ Object Properties â†’ Custom Properties**.
+independent switches under **Effects → Native capture controls → Object Properties → Custom Properties**.
 Turn them off when changing the camera or rendering the editable
 arms and weapon. Semi-transparent effects can retain color from the original background when
 the Blender background changes. The capture at the original camera preserves the look and timing,
@@ -395,7 +403,7 @@ and gameplay event cues remain editable. The CS2 reference scene includes record
 the take contains it.
 
 For a different camera, disable **Captured viewmodel** and **Captured effects**.
-The recorded player's third-person mesh lives under **Players â†’ POV body and equipment**
+The recorded player's third-person mesh lives under **Players → POV body and equipment**
 when available. Enable that collection for both viewport and rendering to show the player.
 Disable the first-person foreground in the compositor for a third-person shot.
 
@@ -417,7 +425,7 @@ The **Smoke sun visibility** group estimates soft shadows from plume bounds alon
 sun direction. It follows plume transforms and render visibility. It does not trace individual
 voxels or react to density edits. Hide a plume in renders to remove its shadow as well.
 
-Select a plume under **Effects â†’ Recorded smoke volumes**. In its Shader Editor, the four teal
+Select a plume under **Effects → Recorded smoke volumes**. In its Shader Editor, the four teal
 nodes above the material set **Smoke density**, **Edge movement**, **Skylight** and **Ambient fill**.
 Change **Emission Color** on the Principled Volume to retint the scattered light. Animated 4D
 noise moves continuously while recorded occupancy uses stepped keys. The upper part of the
@@ -438,11 +446,11 @@ sprite sequences into texture atlases when texture packing is enabled. The expor
 depends on the installed package and converter. Missing definitions or unsupported sprite
 sheets leave the volume and ribbon effects available.
 
-- **Effects â†’ Recorded fire** holds animated control points from the demo. Each follows a
+- **Effects → Recorded fire** holds animated control points from the demo. Each follows a
   cell's recorded position and active ticks. The procedural ribbons are hidden in the final
   render when the particle layers are available. Older journals without fire data need
   regeneration from the demo for these layers.
-- **Effects â†’ Source 2 particles** contains flame, gas, ground and smoke sprites. Select
+- **Effects → Source 2 particles** contains flame, gas, ground and smoke sprites. Select
   a sprite object to adjust **Size** in its Geometry Nodes modifier. **Movement** adjusts
   flame travel or surface playback. The shared materials expose flame brightness and smoke
   detail. For a different camera, change the camera object in the billboard node groups.
@@ -508,8 +516,8 @@ python Python/verify/compare-blender-take.py --take $Take --output $Comparison -
 ```
 
 Background comparisons default to 75% or the saved percentage, whichever is lower, and cap
-both axes at 960 Ã— 540. Use `--percentage` to choose a smaller preview. For an unscaled
-comparison of an 854 Ã— 480 take, use `--percentage 100` with a project saved at 100%.
+both axes at 960 × 540. Use `--percentage` to choose a smaller preview. For an unscaled
+comparison of an 854 × 480 take, use `--percentage 100` with a project saved at 100%.
 The renderer records the actual percentage in `render-settings.json`. Keep it beside the
 PNGs so the verifier can scale the native passes and matte to match. Use a separate directory
 per engine and setting. `--optix` uses Cycles on NVIDIA GPUs and stops if OptiX is unavailable.
@@ -520,7 +528,7 @@ a lower shadow resolution scale to fit more lights into the shadow buffer. Use t
 engine's folder as `--baseline` to label both sets in the comparison viewer.
 
 The second command needs OpenCV and NumPy. Open `Compare.html` to slide between native and
-rendered pixels. The CSV measures mean absolute error in display RGB on a 0â€“255 scale.
+rendered pixels. The CSV measures mean absolute error in display RGB on a 0–255 scale.
 The effects mask includes all changes above 15 levels in any channel between the two native
 beauty passes, excluding the first-person matte. It includes fire as well as smoke.
 Use `--baseline` with the previous comparison folder on the second command to include the

@@ -30,6 +30,17 @@ namespace advancedfx { class ICommandArgs; }
 
 namespace Filmmaker::AltEnvironment {
 
+struct MapInfo {
+	std::string map, title, addon, skybox;
+	bool workshop = false, tiny = false;
+	int64_t added = 0;
+};
+
+// Shared by the map view and the demo library before playback.
+std::vector<MapInfo> ScanInstalledMaps();
+bool ResolveInstalledMap(MapInfo& info, std::string& error);
+bool SavePlaybackMap(const std::wstring& original, const MapInfo& map, const Alignment& align);
+
 // Main thread, once a frame.
 void RunMainThreadFrame();
 // `mirv_filmmaker altenv ...` (RunCommand prints the verbs).

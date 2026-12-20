@@ -606,7 +606,7 @@ static void PrintHelp(const char* cmd) {
 		"%s render import <n> - start from take n's settings: range, camera, passes, fps, format.\n"
 		"%s render scenedata 0|1 [SteamID] - capture evaluated model poses for Blender.\n"
 		"%s render waitpresent 0|1 - diagnostic: 1 forces r_wait_on_present while recording (the old behaviour).\n"
-		, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
+		, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
 }
 
 // The chime a job plays when it ends (RenderDoneSound.h): the workspace header's bell and volume.
