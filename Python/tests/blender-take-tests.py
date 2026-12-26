@@ -253,12 +253,30 @@ def check_scene_capture(directory):
         assert list(only) == [("weapons/test.vmdl_c", 1, True)]
 
     # A model the game cannot supply is named with the reason and left out, not fatal.
+    def one_missing(package, converter, resource, mask, cache, inspected, gloved=False):
+        if gloved:
+            raise ValueError("no such model here")
+        return ("plain",)
+
     log = io.StringIO()
-    with patch.object(blender_take, 'model_variants', side_effect=ValueError("no such model here")), \
+    with patch.object(blender_take, 'model_variants', side_effect=one_missing), \
+            patch.object(blender_take, 'convert_resource', side_effect=lambda *call: call[-1]), \
+            patch.object(blender_take, 'load_cached_model', side_effect=lambda meshes: [meshes]), \
             redirect_stdout(log):
-        assert blender_take.load_models(assets, directory / "map.glb", None, directory,
-                                        directory / "gameinfo.gi") == {}
+        some = blender_take.load_models(assets, directory / "map.glb", None, directory, directory / "gameinfo.gi",
+                                        selected.gloved, selected.bare)
+    assert list(some) == [("weapons/test.vmdl_c", 1)]
     assert "weapons/test.vmdl_c" in log.getvalue() and "no such model here" in log.getvalue(), log.getvalue()
+
+    # When no model loads at all, the export fails instead of saving an empty scene.
+    with patch.object(blender_take, 'model_variants', side_effect=ValueError("no such model here")), \
+            redirect_stdout(io.StringIO()):
+        try:
+            blender_take.load_models(assets, directory / "map.glb", None, directory, directory / "gameinfo.gi")
+        except RuntimeError as error:
+            assert "no such model here" in str(error)
+        else:
+            raise AssertionError("an export with no models must fail")
     bpy.ops.wm.read_factory_settings(use_empty=True)
     blender_take.import_animation(bpy.context.scene, frames, manifest, selected, assets, {}, distance=45)
     assert not any("source_role" in obj for obj in bpy.data.objects)

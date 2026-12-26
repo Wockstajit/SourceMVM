@@ -139,6 +139,15 @@ test('tab labels are marked for translation', () => {
     for (const tab of t.tabs) assert.match(tab.label, /^TX\("(?:\\.|[^"\\])+"\)$/, `${t.file} ${t.name}`);
 });
 
+test('a tab opened by its key exists', () => {
+  const keys = [...all.matchAll(/values\["tab\.([\w.]+)\.(\d+)"\]\s*=\s*(\d+)/g)];
+  assert.ok(keys.length, 'no tab is opened by key: drop this test');
+  for (const [, group, count, index] of keys) {
+    const table = tables.find((t) => t.tabs[0].groups[0] === group && t.tabs.length === Number(count));
+    assert.ok(table && Number(index) < table.tabs.length, `no tabs start with "${group}" and number ${count}`);
+  }
+});
+
 test("a tab's find words are search words of its section", () => {
   const shell = code(fs.readFileSync(path.join(uiDir, 'UiShell.cpp'), 'utf8'));
   const start = /kSearchWords\[\]\s*=\s*\{/.exec(shell);

@@ -232,20 +232,20 @@ public:
 	// ------------------------------------------------------------------------------------- inspector
 	int Tabs(PanelCtx& c, const InspectorTab*& out) override {
 		static const InspectorTab actor[] = {
-			{ TX("Actor"), "config.scene.placement config.scene.actor" },
+			{ TX("Actor"), "config.scene.placement config.scene.actor", "Gizmo" },
 			{ TX("Timing"), "config.scene.timing config.scene.cues", "Animation cues" },
 			{ TX("Animations"), "config.scene.catalog", "Add actor" },
 			{ TX("Props"), "config.scene.props" },
-			{ TX("Scene file"), "config.scene.file config.scene.view", "Fly camera;Gizmo" },
+			{ TX("Scene file"), "config.scene.file config.scene.view", "Fly camera" },
 		};
 		static const InspectorTab prop[] = {
 			{ TX("Placement"), "config.scene.placement" },
 			{ TX("Animations"), "config.scene.catalog", "Add actor;Animation cues" },
 			{ TX("Props"), "config.scene.props" },
-			{ TX("Scene file"), "config.scene.file config.scene.view", "Fly camera;Gizmo" },
+			{ TX("Scene file"), "config.scene.file config.scene.view", "Fly camera" },
 		};
 		static const InspectorTab none[] = {
-			{ TX("Scene file"), "config.scene.file.idle config.scene.view", "Fly camera;Gizmo" },
+			{ TX("Scene file"), "config.scene.file.idle config.scene.view", "Fly camera" },
 			{ TX("Animations"), "config.scene.catalog", "Add actor;Animation cues" },
 			{ TX("Props"), "config.scene.props" },
 		};

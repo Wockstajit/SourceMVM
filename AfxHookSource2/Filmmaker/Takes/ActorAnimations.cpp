@@ -7,6 +7,7 @@
 #include "../Debug/MvmDebugLog.h"
 #include "../Platform/AtomicFile.h"
 #include "../Platform/JsonBuilder.h"
+#include "../Platform/TextEncoding.h"
 #include "../../ClientEntitySystem.h"
 #include "../../MirvTime.h"
 #include "../../SchemaSystem.h"
@@ -764,9 +765,10 @@ std::filesystem::path CompanionDir() {
 	return std::filesystem::path(GetHlaeFolderW()) / L"takes" / L"demo_companion";
 }
 
+// UTF-8 in and out. A path built from the narrow string would read it in the system code page, which
+// throws for a Chinese, Japanese or Korean name.
 std::string NormalizeDemoStem(const std::string &name) {
-	std::filesystem::path p(name);
-	std::string stem = p.stem().string();
+	std::string stem = WideToUtf8(std::filesystem::path(Utf8ToWide(name)).stem().wstring());
 	std::transform(stem.begin(), stem.end(), stem.begin(), [](unsigned char c) { return char(std::tolower(c)); });
 	return stem;
 }
@@ -1046,13 +1048,13 @@ bool SaveCompanionForDemo(const std::string &demoName, const CompanionSequence &
 	std::error_code ec;
 	const auto dir = CompanionDir();
 	std::filesystem::create_directories(dir, ec);
-	const auto path = dir / (stem + ".mvmanimseq");
+	const auto path = dir / Utf8ToWide(stem + ".mvmanimseq");
 	const auto bytes = SerializeCompanion(seq);
 	const std::string payload(reinterpret_cast<const char *>(bytes.data()), bytes.size());
 	const bool saved = WriteFileAtomic(path.wstring(), payload) == ERROR_SUCCESS;
 	if (saved && MvmDebugLog_Active())
 		MvmDebugLog_LinefAlways("actoranim", "saved demo companion %s (%zu actors, startTick=%d)",
-		                        path.string().c_str(), seq.actors.size(), seq.demoStartTick);
+		                        WideToUtf8(path.wstring()).c_str(), seq.actors.size(), seq.demoStartTick);
 	return saved;
 }
 
@@ -1060,7 +1062,7 @@ bool LoadCompanionForDemo(const std::string &demoName) {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
 	const std::string stem = NormalizeDemoStem(demoName);
 	if (stem.empty()) return false;
-	const auto path = CompanionDir() / (stem + ".mvmanimseq");
+	const auto path = CompanionDir() / Utf8ToWide(stem + ".mvmanimseq");
 	std::ifstream f(path, std::ios::binary);
 	if (!f) return false;
 	std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -1070,7 +1072,7 @@ bool LoadCompanionForDemo(const std::string &demoName) {
 	g.companionDemo = stem;
 	g.companionLoaded = true;
 	if (MvmDebugLog_Active())
-		MvmDebugLog_LinefAlways("actoranim", "loaded demo companion %s (%zu actors)", path.string().c_str(),
+		MvmDebugLog_LinefAlways("actoranim", "loaded demo companion %s (%zu actors)", WideToUtf8(path.wstring()).c_str(),
 		                        g.companion.actors.size());
 	return true;
 }

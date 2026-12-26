@@ -2140,6 +2140,9 @@ def load_models(assets, map_package, converter, cache, gameinfo, gloved=frozense
         if key not in templates:
             print(f"SourceMVM: left out the recorded model {resource} with mesh mask {mask}: "
                   f"{'; '.join(reasons) or 'no installed game package was found'}", flush=True)
+    if variants and not templates:
+        raise RuntimeError(f"None of the {len(variants)} recorded models could be loaded. The last one: "
+                           f"{'; '.join(reasons) or 'no installed game package was found'}")
     bpy.context.view_layer.update()
     return templates
 

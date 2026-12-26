@@ -55,6 +55,7 @@ void OpenPicker(PanelCtx& c, int take) {
 	LocalPicker().target = take;
 	if (take >= 0) SelectTake(c, take);
 	SelectCard(c, kActors);
+	ShowGroup(c, "config.bots.anims.browse");
 }
 
 void UnavailableNote(PanelCtx& c, Column& col) {
@@ -323,6 +324,9 @@ void DirectingRows(PanelCtx& c, Column& col, int sel) {
 		c.act.Run("mirv_filmmaker sceneeditor mode path");
 		c.ui.workspace = Workspace::Config;
 		c.ui.section[(int)Workspace::Config] = "config.scene";
+		// The walk's own rows are on the Actor tab. Set by its key: ShowGroup sees no tabs until the
+		// editor is on and the track is selected, a frame later.
+		c.ui.values["tab.config.scene.placement.5"] = 0.0f;
 		c.ui.Touch();
 	} else if (b == 1) {
 		c.act.Run("mirv_filmmaker takes straighten %d", n);

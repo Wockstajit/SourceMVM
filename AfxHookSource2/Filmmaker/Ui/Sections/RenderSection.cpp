@@ -224,8 +224,8 @@ public:
 	int Tabs(PanelCtx&, const InspectorTab*& out) override {
 		static const InspectorTab tabs[] = {
 			{ TX("Shot"), "render.range render.camera render.job", "RANGE" },
-			{ TX("Passes"), "render.passes", "Green-screen sky" },
-			{ TX("Matte"), "render.matte render.keying", "Depth" },
+			{ TX("Passes"), "render.passes" },
+			{ TX("Matte"), "render.matte render.keying", "Depth;Green-screen sky" },
 			{ TX("HUD"), "render.hud render.killfeed", "GAME HUD;crosshair;Kill feed" },
 			{ TX("Output"), "render.destination render.picture render.encoding", "codec;Encoder;Bitrate;Quality;Frame rate;MP4;Folder" },
 			{ TX("More"), "render.extras render.done render.blender", "After Effects camera;Blood;BLENDER EXPORT;Play a sound" },

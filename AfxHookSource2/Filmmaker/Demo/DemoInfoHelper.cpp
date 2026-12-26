@@ -25,10 +25,15 @@ namespace {
 // v11: weapon_drop (a death) carries killer, weapon and hs for the timeline's kill markers.
 constexpr int kSchemaVersion = 11;
 
-// The negative result for a demo the helper gave up on (memory cap, crash or time limit), cached in
-// place of its output so the demo is not parsed again until it or the helper changes.
-const std::string kGaveUpError = "demo info helper ran out of memory, crashed or timed out on this demo";
+// The negative result for a demo the helper gave up on (memory cap or crash), cached in place of its
+// output so the demo is not parsed again until it or the helper changes.
+const std::string kGaveUpError = "demo info helper ran out of memory or crashed on this demo";
 const std::string kGaveUpJson = "{\"ok\":false,\"error\":\"" + kGaveUpError + "\"}";
+
+// The same for a run that hit the time limit. Never cached: a busy PC can cause it, so the next open
+// tries the demo again.
+const std::string kTimedOutError = "demo info helper timed out on this demo";
+const std::string kTimedOutJson = "{\"ok\":false,\"error\":\"" + kTimedOutError + "\"}";
 
 // Directory containing this DLL (HLAE's bin\x64 when injected from staging).
 std::wstring SelfModuleDir() {
@@ -122,10 +127,16 @@ void WriteFileUtf8(const std::wstring& path, const std::string& data) {
 		DeleteFileW(tmp.c_str());
 }
 
+// Caches a helper result, except a timed out one.
+void CacheResult(const std::wstring& path, const std::string& json) {
+	if (!path.empty() && json != kTimedOutJson)
+		WriteFileUtf8(path, json);
+}
+
 // Runs exe with its arguments (empty ones are skipped), returns its stdout. Empty when the run was
-// cancelled or could not start. A helper that timed out, or died without printing (it hit the memory
-// cap, or crashed), returns kGaveUpJson instead, which the callers cache so the same demo is not
-// parsed again on every launch.
+// cancelled or could not start. A helper that died without printing (it hit the memory cap, or
+// crashed) returns kGaveUpJson instead, which the callers cache so the same demo is not parsed again
+// on every launch. One that hit the time limit returns kTimedOutJson.
 std::string RunCaptureStdoutArgs(const std::wstring& exe, const std::vector<std::wstring>& args,
 	const std::atomic<bool>* cancel) {
 	std::wstring cmd = L"\"" + exe + L"\"";
@@ -135,7 +146,9 @@ std::string RunCaptureStdoutArgs(const std::wstring& exe, const std::vector<std:
 
 	constexpr ULONGLONG kMaxRunMs = 120000; // hard ceiling against a hung/runaway helper
 	DemoHelperRun run = RunDemoHelper(exe, cmd, kDemoHelperMemoryLimit, kMaxRunMs, cancel);
-	if (run.timedOut || (run.exited && run.exitCode != 0 && run.out.empty()))
+	if (run.timedOut)
+		return kTimedOutJson;
+	if (run.exited && run.exitCode != 0 && run.out.empty())
 		return kGaveUpJson;
 	return run.out;
 }
@@ -290,8 +303,7 @@ DemoHelperResult ReadDemoInfoViaHelper(const std::wstring& demoPath,
 	// unparseable demos are not re-run every scan).
 	const std::wstring savePath = DemoProjectStore_GeneratedForSave(
 		ProjectGame::Cs2, demoPath, ProjectGenerated::Scoreboard);
-	if (!savePath.empty())
-		WriteFileUtf8(savePath, json);
+	CacheResult(savePath, json);
 	ParseJson(json, result);
 	result.helperPath = WideToUtf8(exe);
 	return result;
@@ -323,8 +335,7 @@ std::string ReadRoundPathsViaHelper(const std::wstring& demoPath, std::string& e
 	}
 	const std::wstring savePath = DemoProjectStore_GeneratedForSave(
 		ProjectGame::Cs2, demoPath, ProjectGenerated::RoundPaths);
-	if (!savePath.empty())
-		WriteFileUtf8(savePath, out);
+	CacheResult(savePath, out);
 	return out;
 }
 
@@ -359,15 +370,15 @@ void ReadDemoInfoAndPathsViaHelper(const std::wstring& demoPath,
 				DeleteFileW(pathsTmp.c_str());
 				return;
 			}
-			if (stdoutJson == kGaveUpJson) {
+			if (stdoutJson == kGaveUpJson || stdoutJson == kTimedOutJson) {
 				// Running either single mode now would parse the demo that just failed again.
 				DeleteFileW(scoreTmp.c_str());
 				DeleteFileW(pathsTmp.c_str());
-				WriteFileUtf8(scoreSave, kGaveUpJson);
-				WriteFileUtf8(pathsSave, kGaveUpJson);
+				CacheResult(scoreSave, stdoutJson);
+				CacheResult(pathsSave, stdoutJson);
 				ParseJson(stdoutJson, outInfo);
 				outInfo.helperPath = WideToUtf8(exe);
-				outPathsBytes = kGaveUpJson;
+				outPathsBytes = stdoutJson;
 				return;
 			}
 			std::string pathsBytes = ReadFileUtf8(pathsTmp);
@@ -393,8 +404,8 @@ void ReadDemoInfoAndPathsViaHelper(const std::wstring& demoPath,
 	}
 	outInfo = ReadDemoInfoViaHelper(demoPath, {}, cancel);
 	if (cancel && cancel->load()) return;
-	if (!pathsFresh && outInfo.error == kGaveUpError) {
-		outPathsBytes = kGaveUpJson;
+	if (!pathsFresh && (outInfo.error == kGaveUpError || outInfo.error == kTimedOutError)) {
+		outPathsBytes = outInfo.error == kTimedOutError ? kTimedOutJson : kGaveUpJson;
 		return;
 	}
 	outPathsBytes = ReadRoundPathsViaHelper(demoPath, outPathsError, cancel);
