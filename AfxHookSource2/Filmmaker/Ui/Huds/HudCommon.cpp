@@ -139,6 +139,7 @@ bool OverlayUp(const Rect& game) {
 }
 
 Rect ClearDown(Rect r, const Rect& game, const std::vector<Rect>& panels) {
+	const Rect want = r;
 	for (int guard = 0; guard < 24; ++guard) {
 		bool moved = false;
 		for (const Rect& p : panels) {
@@ -149,8 +150,10 @@ Rect ClearDown(Rect r, const Rect& game, const std::vector<Rect>& panels) {
 		}
 		if (!moved) break;
 	}
-	(void)game;
-	return r;
+	if (r.max.y <= game.max.y) return r;
+	// No room below in a small window: beside the panels, or else where it was asked for. Never off the picture.
+	const Rect left = ClearLeft(want, game, panels);
+	return left.min.x >= game.min.x ? left : want;
 }
 
 Rect ClearLeft(Rect r, const Rect& game, const std::vector<Rect>& panels) {

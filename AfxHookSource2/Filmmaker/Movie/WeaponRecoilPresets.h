@@ -27,7 +27,7 @@ public:
 		while (!out.empty() && std::isspace((unsigned char)out.back())) out.pop_back();
 		if (out.empty() || out.size() > 40) return {};
 		for (unsigned char c : out)
-			if (!(std::isalnum(c) || c == ' ' || c == '_' || c == '-' || c == '.')) return {};
+			if (!(c >= 0x80 || std::isalnum(c) || c == ' ' || c == '_' || c == '-' || c == '.')) return {};   // 0x80+: UTF-8 letters
 		return out;
 	}
 

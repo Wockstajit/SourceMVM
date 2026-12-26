@@ -249,38 +249,34 @@ along with the size of the pool.
 
 ## Per-player animations
 
-The card's **Choose per-player animations** button opens a picker over the Config panel (design 8c,
-"body map"): the filters on the left, ten clip cards per page in the middle, and on the right a
-looping preview of the selected clip above the players to assign it to. T is always on the left, and CT
-is always on the right. Players are never interleaved. **Assign to <player>** makes every death of that
-player play the clip. **Use automatic pick** hands the player back to the rules above. A player's clip is
-always used, and stance and weapon rules do not apply to it. The `next` queue still goes first.
+The card's **Choose per-player animations** button opens a picker in Config › Ragdolls. The section's
+list holds the clips, ten to a page. The inspector holds, top to bottom, a looping preview, the players
+to assign the clip to, the hit area and the filters. T is always on the left, and CT is always on the
+right. Players are never interleaved. **Assign to <player>** makes every death of that player play the
+clip. **Use the automatic pick** hands the player back to the rules above. A player's clip is always
+used, and stance and weapon rules do not apply to it. The `next` queue still goes first.
 
 - Players are keyed by steam id (bots by name), so an assignment follows the player across rounds
   and demos. Assignments persist as `deathAnimPlayers` with the other RAGDOLLS settings.
-- The hit area is a **body map**: head, neck, torso, both arms and both legs as non-overlapping
-  regions (the player faces you, so their right arm is on your left), each showing how many clips it
-  would list under the other filters. The causes that are not a place on the body (Explosion, Fire,
-  Melee, Generic, Manual) are a row of chips with the same counts. Clicking a region or chip again
-  goes back to all areas, and `CLEAR` on the HIT AREA rule resets every filter.
-- The other filters (Source, Stance, Weapon) are segmented strips. They show only the tags the library
-  carries. No clip is prone and none is sniper-only, so those two are not offered.
-- The preview is the selected player's own agent playing the clip on a loop, facing the camera,
-  and it plays while the demo is paused. `deathanim view <clip>` starts it; the picker sends it.
-  The character is a MapPlayerPreviewPanel (the Customize Player modal's panel);
+- The hit area is a drawn **body map** (head, neck, torso, both arms, both legs; the player faces
+  you, so their right arm is on your left) beside a list of the same places. Pointing at either lights
+  both. The causes that are not a place on the body are a grid under **OTHER CAUSES**: Explosion, Fire,
+  Melee, Any hit and Hand-picked. Every entry shows how many clips it would list under the other
+  filters. Clicking a region or cause again goes back to all areas.
+- The other filters (Source, Stance) are pick-one strips with a name search. **Clear** beside the search
+  resets every filter, the hit area included. There is no weapon filter.
+- The preview is the selected player's own agent playing the row under the mouse, else the chosen
+  clip, on a loop. Drag sideways to turn the model. It plays while the demo is paused.
+  The character is the player-model card ([panorama-player-preview-summary.md](../panorama/panorama-player-preview-summary.md#the-player-model-card));
   `Panorama/DeathAnimPreview.cpp` poses its skeleton every late frame. It drives the fifteen
   ragdoll bones from the clip, and every other bone follows its nearest driven ancestor
   (`DeathAnimationsMath::FollowDriven`). The engine draws from the parent-local pose at
   `CModelState+0x18`. A write to the world bones at `+0x80` never reaches the screen. Bone names
   and parents come from the model (`CModel+0x168`, `+0x180`). The preview does nothing when
-  a CS2 update moves those tables, and `deathanim view status` says why.
+  a CS2 update moves those tables, and `deathanim view` says why.
 - The preview character holds no weapon. Its gun is bone-merged onto the `weapon_*` bones, and the
   preview sinks those bones under the floor. Hiding the weapon entity with a mesh-group mask of 0
   crashes CS2 in `UtlVectorMemory`.
-- While it is open the picker takes the mouse from the game
-  (`UiToolkitAPI.AddDenyInputFlagsToGame(..., 'CaptureMouse')`, as CS2's scoreboard menu does), so a
-  click on empty space cannot reach the spectator's player switch. Closing the picker, or Config
-  closing under it, releases it.
 - The preview panel never reaches the engine's ready call, so while it is open the paused-demo
   draw bypass (`mvm_previewrender`) arms every submitted 3D panel, not only the ready one.
 - The picker's layout is fixed: changing a filter never resizes or moves anything else.
@@ -301,7 +297,7 @@ mirv_filmmaker deathanim armcheck [top]        rank clips by frames needing limb
 mirv_filmmaker deathanim reset
 mirv_filmmaker deathanim player [<key> <clip|auto>]   per-player clip; no arguments lists them
 mirv_filmmaker deathanim catalog                     picker clip list (the Config panel asks for it)
-mirv_filmmaker deathanim view <clip> | off | status  the clip on the picker's player-model preview
+mirv_filmmaker deathanim view                        status of the picker's player-model preview
 mirv_filmmaker deathanim trace <body> | -1           per-frame drive trace of one body (mvm_debug)
 ```
 

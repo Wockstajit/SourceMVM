@@ -1,20 +1,20 @@
-// Config › Ragdolls › per-player death animations: the picker the death animations card opens. Ported
-// from Panorama/ConfigHudDeathAnimPickerJs.h. The Panorama picker was a three-column card over the
-// Config panel (filters | clips | preview and assign); here the section's list holds the clips, a page
-// of ten at a time with the same count and page arrows, and the inspector holds the preview card, the
-// players to assign the clip to (T on the left, CT on the right) with ASSIGN and USE AUTOMATIC PICK,
-// the body map and cause chips (HIT AREA), and the source, stance and weapon filters. Same console lines:
-// `deathanim catalog` when the library is missing, `deathanim player <key> <clip|auto>`.
+// Config › Ragdolls › per-player death animations: the picker the death animations card opens. The
+// section's list holds the clips, a page of ten at a time, each with the player in a pose of the fall. The
+// inspector holds the preview, the players to assign the clip to (T on the left, CT on the right) with
+// ASSIGN and USE AUTOMATIC PICK, the body map with its list and the causes (HIT AREA), and the source and
+// stance filters. Console lines: `deathanim catalog` when the library is missing, `deathanim player <key>
+// <clip|auto>`.
 //
-// The Panorama preview posed the selected player's agent in a MapPlayerPreviewPanel through
-// `deathanim view <clip>` (Panorama/DeathAnimPreview.cpp). The native UI has no such panel, so the
-// preview card shows the clip's name, what it is and how long it runs, with the loop line the Panorama
-// box had (clip plus the 0.8 s hold on the last frame), and `deathanim view` is not sent.
+// The preview is the chosen player's own model playing the clip (UiModelStage.h): the row under the mouse,
+// else the chosen clip. The body map is drawn (UiFigure.h).
 //
-// LAYOUT IS FIXED, as it was in Panorama: the page is always ten rows tall, the team columns always
-// five cells, the note always two lines, so nothing under the pointer moves when a value changes.
+// LAYOUT IS FIXED: the page is always ten rows tall, the team columns always five cells, so nothing
+// under the pointer moves when a value changes.
 
 #include "RagdollsUi.h"
+
+#include "../UiFigure.h"
+#include "../UiModelStage.h"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -31,16 +31,16 @@ namespace {
 
 constexpr int kRows = 10;          // clips per page
 constexpr int kTeamRows = 5;       // player cells per team
-constexpr double kLoopHold = 0.8;  // DeathAnimPreview.cpp kLoopHold: the last frame holds this long
 
 // The filters' values: the catalog's own words, and how each is shown. Index 0 is All.
 struct Choice { const char* key; const char* label; };
 
 const Choice kAreas[] = { { "All", TX("All areas") }, { "head", TX("Head") }, { "neck", TX("Neck") }, { "torso", TX("Torso") },
 	{ "leftarm", TX("Left arm") }, { "rightarm", TX("Right arm") }, { "leftleg", TX("Left leg") }, { "rightleg", TX("Right leg") },
-	{ "explosion", TX("Explosion") }, { "fire", TX("Fire") }, { "melee", TX("Melee") }, { "generic", TX("Generic") }, { "manual", TX("Manual") } };
+	{ "explosion", TX("Explosion") }, { "fire", TX("Fire") }, { "melee", TX("Melee") }, { "generic", TX("Any hit") }, { "manual", TX("Hand-picked") } };
 constexpr int kAreaCount = (int)(sizeof(kAreas) / sizeof(kAreas[0]));
 constexpr int kFirstCause = 8;     // explosion..manual: the causes that are not a place on the body
+constexpr int kAnyHit = 11, kHandPicked = 12;
 
 const Choice kSourceFilter[] = { { "All", TX("All") }, { "MW2019", TX("MW2019") }, { "Classic CoD", TX("Classic CoD") }, { "Extra", TX("Extra") },
 	{ "HL: Alyx", TX("HL: Alyx") } };
@@ -61,12 +61,6 @@ const char* AreaName(const std::string& key) {
 }
 
 // The catalog's tag values, translated where they are shown (DAP_*_NAMES).
-const char* SourceName(const std::string& s) {
-	if (s == "Classic CoD") return T("Classic CoD");
-	if (s == "Extra") return T("Extra");
-	if (s == "HL: Alyx") return T("HL: Alyx");
-	return s.c_str();
-}
 const char* StanceName(const std::string& s) {
 	if (s == "standing") return T("standing");
 	if (s == "crouched") return T("crouched");
@@ -88,20 +82,6 @@ const char* FromName(const std::string& s) {
 	if (s == "right") return T("from right");
 	return TF("from {0}", s.c_str());
 }
-const char* HitFromName(const std::string& s) {
-	if (s == "any") return T("hit from any");
-	if (s == "front") return T("hit from front");
-	if (s == "back") return T("hit from back");
-	if (s == "left") return T("hit from left");
-	if (s == "right") return T("hit from right");
-	return TF("hit from {0}", s.c_str());
-}
-const char* KillsName(const std::string& s) {
-	if (s == "shotgun") return T("shotgun kills");
-	if (s == "sniper") return T("sniper kills");
-	if (s == "heavy") return T("heavy kills");
-	return TF("{0} kills", s.c_str());
-}
 
 const char* Seconds(const M::Clip& c) { return Fmt("%.2f", c.Seconds()); }
 
@@ -112,11 +92,13 @@ std::string Tags(const M::Clip& c) {
 	return s;
 }
 
-// The preview's meta line: source, stance, area, side, kills and (unless the caller shows it) length.
-std::string Meta(const M::Clip& c, bool withLength = true) {
-	std::string s = std::string(SourceName(c.source)) + kDot + StanceName(c.stance) + kDot + AreaName(c.area) + kDot + HitFromName(c.side);
-	if (c.weapon != "any") s += std::string(kDot) + KillsName(c.weapon);
-	if (withLength) s += std::string(kDot) + Seconds(c) + " s";
+// The clip on the player it is for.
+StageClip OnStage(const M::Clip& clip, const M::Player* player) {
+	StageClip s;
+	s.library = ClipLibrary::Death;
+	s.id = s.name = clip.name.c_str();
+	s.duration = clip.Seconds();
+	if (player) s.model = player->model.c_str();
 	return s;
 }
 
@@ -148,19 +130,24 @@ void FixedText(const Rect& r, FontRole role, const char* text, ImU32 color, int 
 	for (int i = 0; i < lines; ++i) Text(ImGui::GetWindowDrawList(), role, ImVec2(r.min.x, r.min.y + lh * (float)i), color, starts[i], ends[i]);
 }
 
-// The body map (DAP_BODY): seven regions on a 140 x 238 grid, in 1080p px. The player faces you, so
-// their right arm is on your left.
-struct Region { int area; float x, y, w, h, radius; };
-const Region kBody[] = {
-	{ 1, 51, 0, 38, 38, 19 },     // head
-	{ 2, 58, 42, 24, 12, 3 },     // neck
-	{ 3, 34, 58, 72, 84, 9 },     // torso
-	{ 5, 0, 58, 30, 84, 7 },      // right arm
-	{ 4, 110, 58, 30, 84, 7 },    // left arm
-	{ 7, 34, 146, 34, 92, 6 },    // right leg
-	{ 6, 72, 146, 34, 92, 6 },    // left leg
-};
-constexpr float kMapW = 140.0f, kMapH = 238.0f;
+// The first areas are the figure's parts, in the figure's order.
+static_assert((int)FigurePart::Head == 1 && (int)FigurePart::Count == kFirstCause, "kAreas lists the body parts first, in FigurePart's order");
+
+// One line of the hit area lists: a name, and how many clips it would show at the right.
+void AreaRow(ImDrawList* dl, const Rect& r, const char* label, int count, bool on, bool hot) {
+	const float rad = S(3.0f);
+	if (on) dl->AddRectFilled(r.min, r.max, Acc().tint, rad);
+	else if (hot) dl->AddRectFilled(r.min, r.max, Wash(0x10), rad);
+	if (on) dl->AddRectFilled(r.min, ImVec2(r.min.x + S(3.0f), r.max.y), Acc().base, rad, ImDrawFlags_RoundCornersLeft);
+	const Rect t = r.Inset(S(10.0f), 0.0f);
+	const char* num = count < 0 ? "" : Fmt("%d", count);
+	const float nw = TextSize(FontRole::NumSmall, num).x;
+	char cut[96];
+	const bool none = count == 0;
+	TextIn(dl, FontRole::Body, t, on || hot ? Ink::Strong : (none ? Ink::Faint : Ink::Body),
+		Ellipsize(FontRole::Body, label, t.W() - nw - S(6.0f), cut, sizeof(cut)), 0.0f);
+	TextIn(dl, FontRole::NumSmall, t, on ? Ink::Strong : (none ? Ink::Faint : Ink::Muted), num, 1.0f);
+}
 
 } // namespace
 
@@ -176,7 +163,6 @@ void Picker::SetOpen(PanelCtx& c, bool open) {
 	if (open == m_open) return;
 	m_open = open;
 	if (open && !c.m.ragdolls.catalogLoaded) c.act.Run("mirv_filmmaker deathanim catalog");
-	if (open) m_viewStart = ImGui::GetTime();
 }
 
 void Picker::Sync(PanelCtx& c) {
@@ -244,11 +230,6 @@ const M::Player* Picker::SelectedPlayer(const M& m) {
 	return nullptr;
 }
 
-void Picker::SelectClip(const M&, const std::string& name) {
-	m_clip = name;
-	m_viewStart = ImGui::GetTime();   // a new clip restarts the loop
-}
-
 std::string Picker::Note(const M& m) {
 	const M::Player* p = SelectedPlayer(m);
 	if (!p) return T("Choose a player.");
@@ -309,6 +290,7 @@ float Picker::List(PanelCtx& c, const Rect& area, float scroll) {
 	}
 
 	const float rowH = S(Metric::ListRowH);
+	m_hover.clear();
 	for (int k = 0; k < kRows; ++k) {
 		const int fi = m_top + k;
 		if (fi >= n || !m.catalog) { y += rowH; continue; }
@@ -321,11 +303,15 @@ float Picker::List(PanelCtx& c, const Rect& area, float scroll) {
 		spec.trailing = dur;
 		spec.selected = clip.name == m_clip;
 		spec.marker = ListRowSpec::Marker::None;
+		spec.thumbW = ModelThumbW();
 		const float h = std::max(rowH, ListRowHeight(spec, area.W()));
 		const Rect r(area.min.x, y, area.max.x, y + h);
 		y += h;
 		ImGui::PushID(k);
-		if (ListRow("clip", r, spec)) SelectClip(m, clip.name);
+		if (ListRow("clip", r, spec)) m_clip = clip.name;
+		const bool hot = ImGui::IsItemHovered();
+		if (hot) m_hover = clip.name;
+		ModelThumb(r, OnStage(clip, SelectedPlayer(m)), hot || spec.selected);
 		ImGui::PopID();
 	}
 	y += S(8.0f);
@@ -357,49 +343,21 @@ void Picker::HeadActions(PanelCtx& c, const Rect& r) {
 
 // -------------------------------------------------------------------------------------------- inspector
 
-// Where the 3D preview was: the clip's name, what it is, and the loop line along the bottom edge.
+// The fall itself: the row under the mouse, else the chosen clip, else the first of the page.
 void Picker::PreviewCard(PanelCtx& c, Column& col) {
 	const M& m = c.m.ragdolls;
-	const M::Clip* clip = FindClip(m, m_clip);
-	// The name (it wraps at '_' when long) with the length beside it, then what the clip is. The card
-	// keeps its 92 px unless the text needs more, so nothing runs into the loop bar.
-	const float w = col.Right() - col.Left() - S(24.0f);
-	const std::string lenStr = clip ? std::string(Seconds(*clip)) + " s" : std::string();
-	const float lw = clip ? TextSize(FontRole::NumSmall, lenStr.c_str()).x : 0.0f;
-	const std::string meta = clip ? Meta(*clip, false) : std::string();
-	const char *ns[3], *ne[3], *ms[4], *me[4];
-	const int nn = clip ? WrapLines(FontRole::BodyBold, clip->name.c_str(), w - lw - S(10.0f), ns, ne, 3) : 0;
-	const int mn = clip ? WrapLines(FontRole::Small, meta.c_str(), w, ms, me, 4) : 0;
-	const float nameLH = TextSize(FontRole::BodyBold, "Ag").y, metaLH = TextSize(FontRole::Small, "Ag").y * 1.2f;
-	const float need = S(10.0f) + nameLH * (float)nn + S(8.0f) + metaLH * (float)mn + S(14.0f);
-	const Rect r = col.Take(std::max(92.0f, need / Scale()));
-	col.Gap(Metric::RowGap + 4.0f);
-	ImDrawList* dl = ImGui::GetWindowDrawList();
-	const Surface& s = Surf();
-	const float rad = S(s.controlRadius);
-	dl->AddRectFilled(r.min, r.max, s.field, rad);
-	dl->AddRect(r.min, r.max, s.fieldLine, rad, 0, 1.0f);
-	// The loop bar runs along the bottom edge inside the border, clear of the rounded corners.
-	const Rect bar(r.min.x + rad, r.max.y - S(4.0f), r.max.x - rad, r.max.y - S(1.0f));
-	dl->AddRectFilled(bar.min, bar.max, Wash(0x14), bar.H() * 0.5f);
-	if (!clip) {
-		TextIn(dl, FontRole::Small, Rect(r.min.x, r.min.y, r.max.x, bar.min.y), Ink::Faint,
-			m.catalogLoaded || m_clip.empty() ? T("Select a clip to preview it") : T("Loading clips\xE2\x80\xA6"), 0.5f);
-		return;
+	const M::Clip* clip = FindClip(m, m_hover);
+	if (!clip) clip = FindClip(m, m_clip);
+	if (!clip && m.catalog && m_top < (int)m_filtered.size()) clip = &(*m.catalog)[m_filtered[m_top]];
+	StageClip s;
+	std::string meta;
+	if (clip) {
+		s = OnStage(*clip, SelectedPlayer(m));
+		meta = std::string(Seconds(*clip)) + " s" + kDot + Tags(*clip);
+		s.meta = meta.c_str();
 	}
-	const float x = r.min.x + S(12.0f);
-	const double len = clip->Seconds();
-	float y = r.min.y + S(10.0f);
-	for (int i = 0; i < nn; ++i) Text(dl, FontRole::BodyBold, ImVec2(x, y + nameLH * (float)i), Ink::Strong, ns[i], ne[i]);
-	TextIn(dl, FontRole::NumSmall, Rect(r.max.x - S(12.0f) - lw, y, r.max.x - S(12.0f), y + nameLH), Ink::Muted, lenStr.c_str(), 1.0f);
-	y += nameLH * (float)nn + S(8.0f);
-	for (int i = 0; i < mn; ++i) Text(dl, FontRole::Small, ImVec2(x, y + metaLH * (float)i), Ink::Muted, ms[i], me[i]);
-
-	// The loop: how far through clip + hold the preview is.
-	const double cycle = len + kLoopHold;
-	double t = ImGui::GetTime() - m_viewStart;
-	const double frac = cycle > 0.0 ? std::fmod(std::max(0.0, t), cycle) / cycle : 0.0;
-	dl->AddRectFilled(bar.min, ImVec2(bar.min.x + bar.W() * (float)frac, bar.max.y), Acc().base, bar.H() * 0.5f);
+	s.empty = m.catalogLoaded ? T("Select a clip to preview it") : T("Loading clips\xE2\x80\xA6");
+	ModelStageCard("preview", col, s);
 }
 
 // ASSIGN TO: T on the left, CT on the right, never interleaved; the note, ASSIGN and USE AUTOMATIC PICK.
@@ -436,7 +394,7 @@ void Picker::PlayersGroup(PanelCtx& c, Column& col) {
 				ImGui::PushID(t * 64 + i);
 				if (Press("player", cell, true, &hot)) {
 					m_playerKey = p.key;
-					if (!p.clip.empty()) SelectClip(m, p.clip);
+					if (!p.clip.empty()) m_clip = p.clip;
 				}
 				ImGui::PopID();
 				Tooltip(p.name.c_str());
@@ -491,104 +449,77 @@ void Picker::PlayersGroup(PanelCtx& c, Column& col) {
 	}
 }
 
-// HIT AREA: the body map and the cause chips, each with the clips it would show under the other filters.
+// HIT AREA: the body map and its list, and the causes, each with the clips it would show under the other
+// filters.
 void Picker::AreaGroup(PanelCtx& c, Column& col) {
 	if (!Group(c, col, "config.ragdolls.picker.area", T("HIT AREA"), true, T(kAreas[m_fArea].label))) return;
 	const M& m = c.m.ragdolls;
 	const bool loaded = m.catalog != nullptr;
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 
-	// One box: the figure on the left at a bit over half its old size, the causes that are not a place on
-	// the body in a column of chips to its right, the area line under both. Same field, line and radius.
-	constexpr float k = 0.6f;   // the figure's scale against its 140 x 238 drawing
-	const float figH = kMapH * k;
-	const Rect box = col.Take(8.0f + figH + 6.0f + 18.0f + 4.0f);
+	int total = 0;
+	for (int i = 1; i < kAreaCount; ++i) total += m_areaCounts[i];
+	const auto count = [&](int i) { return !loaded ? -1 : i ? m_areaCounts[i] : total; };
+
+	// The person on the left and the same places by name on the right. Pointing at either lights both, so
+	// the neck is as easy to pick as the chest and nobody has to work out whose left is left.
+	constexpr float kLine = 26.0f;
+	const Rect box = col.Take(kLine * (float)kFirstCause);
 	col.Gap(Metric::RowGap + 2.0f);
-	const float boxRad = S(Surf().controlRadius);
-	dl->AddRectFilled(box.min, box.max, Surf().field, boxRad);
-	dl->AddRect(box.min, box.max, Surf().fieldLine, boxRad, 0, 1.0f);
-	const float tagW = S(10.0f), tagGap = S(4.0f);
-	const float mapX = box.min.x + S(8.0f) + tagW + tagGap, mapY = box.min.y + S(8.0f);
-	// The side tags sit level with the arms they name, not halfway down the legs.
-	const float armY0 = mapY + S(58.0f * k), armY1 = mapY + S(142.0f * k);
-	TextIn(dl, FontRole::Tiny, Rect(mapX - tagGap - tagW, armY0, mapX - tagGap, armY1), Ink::Faint, T("R"), 0.5f);
-	TextIn(dl, FontRole::Tiny, Rect(mapX + S(kMapW * k) + tagGap, armY0, mapX + S(kMapW * k) + tagGap + tagW, armY1), Ink::Faint, T("L"), 0.5f);
-	for (const Region& g : kBody) {
-		const Rect r = Rect::XYWH(mapX + S(g.x * k), mapY + S(g.y * k), S(g.w * k), S(g.h * k));
-		const bool on = m_fArea == g.area;
-		bool hot = false;
-		ImGui::PushID(g.area);
-		if (Press("region", r, true, &hot)) SetFilter(m_fArea, on ? 0 : g.area);
+	const Rect stage(box.min.x, box.min.y, box.min.x + std::floor(box.W() * 0.42f), box.max.y);
+	const float listX = stage.max.x + S(8.0f);
+	const auto lineRect = [&](int i) { return Rect::XYWH(listX, box.min.y + S(kLine) * (float)i, box.max.x - listX, S(kLine) - S(2.0f)); };
+
+	int hot = -1;
+	for (int i = 0; i < kFirstCause; ++i) {
+		bool over = false;
+		ImGui::PushID(i);
+		if (Press("area", lineRect(i), true, &over)) SetFilter(m_fArea, i);
 		ImGui::PopID();
-		const int n = loaded ? m_areaCounts[g.area] : 0;
-		if (hot) Tooltip(TN(n, "{1} \xC2\xB7 {0} clip", "{1} \xC2\xB7 {0} clips", T(kAreas[g.area].label)));
-		const float rad = std::min(S(g.radius * k), r.H() * 0.5f);
-		dl->AddRectFilled(r.min, r.max, on ? Fade(Acc().base, 0.33f) : (hot ? Wash(0x16) : Wash(0x0a)), rad);
-		dl->AddRect(r.min, r.max, (on || hot) ? Acc().base : Wash(0x1f), rad, 0, 1.0f);
-		// The count shows where it fits; the tooltip always has it.
-		const char* count = Fmt("%d", n);
-		if (loaded && r.H() >= TextSize(FontRole::NumSmall, "8").y && r.W() >= TextSize(FontRole::NumSmall, count).x + S(2.0f))
-			TextIn(dl, FontRole::NumSmall, r, on ? Ink::Strong : Ink::Muted, count, 0.5f);
+		if (over) hot = i;
 	}
+	FigureLook look;
+	const FigurePose pose = Figure::Standing();
+	const Figure::Camera cam = FigureCamera(stage.Inset(0.0f, S(6.0f)), look, 78.0f);
 	{
-		const char* area = T(kAreas[m_fArea].label);
-		const char* hint = T("\xC2\xB7 player facing you");
-		const float aw = TextSize(FontRole::SmallStrong, area).x, hw = TextSize(FontRole::Small, hint).x;
-		const float lineY = mapY + S(figH) + S(6.0f);
-		const float x0 = box.min.x + S(10.0f);
-		TextIn(dl, FontRole::SmallStrong, Rect(x0, lineY, x0 + aw, lineY + S(18.0f)), m_fArea ? Acc().base : Ink::Soft, area, 0.0f);
-		TextIn(dl, FontRole::Small, Rect(x0 + aw + S(6.0f), lineY, x0 + aw + S(6.0f) + hw, lineY + S(18.0f)), Ink::Faint, hint, 0.0f);
+		bool over = false;
+		const bool pressed = Press("body", stage, true, &over);
+		if (over) {
+			const ImVec2 at = ImGui::GetIO().MousePos;
+			const int part = (int)Figure::HitPart(pose, cam, at.x, at.y, S(7.0f));
+			if (part) {
+				hot = part;
+				ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+				if (pressed) SetFilter(m_fArea, m_fArea == part ? 0 : part);
+			}
+		}
 	}
 
-	// The causes that are not a place on the body: chips with their counts, flowing in the room right
-	// of the figure. When that room is too narrow for the widest chip (a long translation), they go
-	// under the box instead, as a wrapping row.
-	{
-		const float chipH = S(22.0f), gapX = S(4.0f), gapY = S(4.0f);
-		float widths[kAreaCount] = {};
-		float widest = 0.0f;
-		for (int i = kFirstCause; i < kAreaCount; ++i) {
-			widths[i] = TextSize(FontRole::SmallStrong, T(kAreas[i].label)).x + S(8.0f) * 2.0f
-				+ (loaded ? TextSize(FontRole::NumSmall, Fmt("%d", m_areaCounts[i])).x + S(5.0f) : 0.0f);
-			widest = std::max(widest, widths[i]);
-		}
-		Rect block(mapX + S(kMapW * k) + tagGap + tagW + S(12.0f), mapY, box.max.x - S(8.0f), mapY + S(figH));
-		auto rowsFor = [&](float avail) {
-			int lines = 1;
-			float x = 0.0f;
-			for (int i = kFirstCause; i < kAreaCount; ++i) {
-				if (x > 0.0f && x + widths[i] > avail) { ++lines; x = 0.0f; }
-				x += widths[i] + gapX;
-			}
-			return lines;
-		};
-		const bool beside = block.W() >= widest && (chipH + gapY) * (float)rowsFor(block.W()) - gapY <= block.H();
-		if (!beside) {
-			const float avail = col.Right() - col.Left();
-			block = col.Take(((22.0f + 4.0f) * (float)rowsFor(avail)) - 4.0f);
-			col.Gap(Metric::RowGap + 2.0f);
-		}
-		float x = block.min.x;
-		float y = block.min.y;
-		for (int i = kFirstCause; i < kAreaCount; ++i) {
-			if (x > block.min.x && x + widths[i] > block.max.x) { x = block.min.x; y += chipH + gapY; }
-			const Rect r(x, y, x + widths[i], y + chipH);
-			x += widths[i] + gapX;
-			const bool on = m_fArea == i;
-			bool hot = false;
-			ImGui::PushID(i);
-			if (Press("cause", r, true, &hot)) SetFilter(m_fArea, on ? 0 : i);
-			ImGui::PopID();
-			const float rad = S(3.0f);
-			dl->AddRectFilled(r.min, r.max, on ? Acc().tint : (hot ? Wash(0x12) : Wash(0x08)), rad);
-			dl->AddRect(r.min, r.max, on ? Fade(Acc().base, 0.5f) : Wash(hot ? 0x40 : 0x1a), rad, 0, 1.0f);
-			const char* label = T(kAreas[i].label);
-			const float lx = r.min.x + S(8.0f);
-			const float lw = TextSize(FontRole::SmallStrong, label).x;
-			TextIn(dl, FontRole::SmallStrong, Rect(lx, r.min.y, lx + lw, r.max.y), (on || hot) ? Ink::Strong : Ink::Body, label, 0.0f);
-			if (loaded)
-				TextIn(dl, FontRole::NumSmall, Rect(lx + lw + S(5.0f), r.min.y, r.max.x, r.max.y), Ink::Faint, Fmt("%d", m_areaCounts[i]), 0.0f);
-		}
+	const float boxRad = S(Surf().controlRadius);
+	dl->AddRectFilled(stage.min, stage.max, Surf().field, boxRad);
+	dl->AddRect(stage.min, stage.max, Surf().fieldLine, boxRad, 0, 1.0f);
+	look.selected = m_fArea < kFirstCause ? (FigurePart)m_fArea : FigurePart::None;
+	look.hovered = hot > 0 ? (FigurePart)hot : FigurePart::None;
+	look.allSelected = m_fArea == 0;
+	DrawFigure(dl, stage.Inset(1.0f), pose, cam, look);
+	for (int i = 0; i < kFirstCause; ++i) AreaRow(dl, lineRect(i), T(kAreas[i].label), count(i), m_fArea == i, hot == i);
+
+	// Deaths filed by what did it, not by where it landed: the same lines, two to a row.
+	RenderParts::SubCaption(col, T("OTHER CAUSES"));
+	const int causes = kAreaCount - kFirstCause, lines = (causes + 1) / 2;
+	const Rect grid = col.Take(kLine * (float)lines);
+	col.Gap(Metric::RowGap + 2.0f);
+	const float gap = S(8.0f), cellW = (grid.W() - gap) * 0.5f;
+	for (int i = kFirstCause; i < kAreaCount; ++i) {
+		const int k = i - kFirstCause;
+		const Rect r = Rect::XYWH(grid.min.x + (cellW + gap) * (float)(k % 2), grid.min.y + S(kLine) * (float)(k / 2), cellW, S(kLine) - S(2.0f));
+		bool over = false;
+		ImGui::PushID(i);
+		if (Press("cause", r, true, &over)) SetFilter(m_fArea, m_fArea == i ? 0 : i);
+		ImGui::PopID();
+		if (i == kAnyHit) Tooltip(T("Deaths that fit a hit anywhere on the body."));
+		if (i == kHandPicked) Tooltip(T("These start on the ground or in the air, so they only play when you assign them to a player."));
+		AreaRow(dl, r, T(kAreas[i].label), count(i), m_fArea == i, over);
 	}
 }
 
@@ -630,8 +561,7 @@ void Picker::FilterGroup(PanelCtx& c, Column& col) {
 }
 
 void Picker::Inspector(PanelCtx& c, Column& col) {
-	// No clip card or loop bar at the top (the owner asked for them gone): the clip's name is the list
-	// row and the status line, and the preview is the floating one over the game.
+	PreviewCard(c, col);
 	PlayersGroup(c, col);
 	AreaGroup(c, col);
 	FilterGroup(c, col);

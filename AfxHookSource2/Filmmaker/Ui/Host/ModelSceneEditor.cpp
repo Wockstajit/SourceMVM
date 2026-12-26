@@ -47,6 +47,18 @@ void Copy(const SV& v, SE& out) {
 	out.playheadTick = v.playheadTick;
 	out.lengthTicks = v.lengthTicks;
 	out.rotate = v.rotate;
+	out.pathMode = v.pathMode;
+	out.pathEditable = v.pathEditable;
+	out.pathBends = v.pathBends;
+	out.pathFastest = v.pathFastest;
+	out.pathSelected = false;
+	out.pathLine.clear();
+	for (const SV::Pt& p : v.pathLine) out.pathLine.push_back(Point(p));
+	out.pathMarks.clear();
+	for (const SV::PathMark& k : v.pathMarks) {
+		out.pathMarks.push_back({ Point(k.at), k.selected });
+		out.pathSelected = out.pathSelected || k.selected;
+	}
 	out.graphView = v.graphView;
 	out.channel = (SE::Channel)(int)v.channel;
 	out.selKind = v.selKind == SV::Sel::Track ? SE::Sel::Track : v.selKind == SV::Sel::Prop ? SE::Sel::Prop : SE::Sel::None;
@@ -115,6 +127,9 @@ void FillSceneEditorModel(SceneEditorModel& out) {
 	static unsigned s_offFrames = 0;
 
 	out.available = SceneEditor::Available();
+	const Takes::SceneFileState file = Takes::GetSceneFileState();
+	out.sceneSaved = file.saved;
+	out.takesUnsaved = file.unsaved;
 	if (SceneEditor::Enabled()) {
 		s_offFrames = 0;
 		SceneEditor::Snapshot(s_view);
@@ -129,6 +144,8 @@ void FillSceneEditorModel(SceneEditorModel& out) {
 		}
 		out.enabled = false;
 		out.dragging = false;
+		out.pathLine.clear();
+		out.pathMarks.clear();
 		out.trackGizmo = SE::Gizmo();
 		out.graph = SE::Graph();
 	}

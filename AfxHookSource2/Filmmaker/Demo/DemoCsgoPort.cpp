@@ -2,6 +2,7 @@
 #include "DemoCsgoPort.h"
 
 #include "DemoHeaderReader.h"
+#include "DemoHelperProcess.h"
 #include "DemoInfoHelper.h"
 #include "DemoKeyframes.h"
 #include "DemoProjectStore.h"
@@ -164,7 +165,8 @@ bool RunHelperProcess(const std::wstring& exe, const std::wstring& args, std::st
 	std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
 	cmdBuf.push_back(L'\0');
 
-	DWORD flags = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS;
+	// Suspended until it is in the job, so it cannot allocate anything before the cap applies.
+	DWORD flags = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED;
 	if (hasAttrList) flags |= EXTENDED_STARTUPINFO_PRESENT;
 	else siex.StartupInfo.cb = sizeof(STARTUPINFOW);
 
@@ -176,6 +178,16 @@ bool RunHelperProcess(const std::wstring& exe, const std::wstring& args, std::st
 		CloseHandle(rd);
 		return false;
 	}
+	const HANDLE job = CreateDemoHelperJob(kDemoConvertMemoryLimit);
+	if (!job || !AssignProcessToJobObject(job, pi.hProcess)) {
+		TerminateProcess(pi.hProcess, 1); // never run it without the cap
+		if (job) CloseHandle(job);
+		CloseHandle(rd);
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+		return false;
+	}
+	ResumeThread(pi.hThread);
 
 	{
 		std::lock_guard<std::mutex> lock(g_procMx);
@@ -189,15 +201,31 @@ bool RunHelperProcess(const std::wstring& exe, const std::wstring& args, std::st
 	char chunk[4096];
 	DWORD got = 0;
 	constexpr size_t kMaxStdout = 2 * 1024 * 1024;
-	while (ReadFile(rd, chunk, sizeof(chunk), &got, nullptr) && got > 0) {
-		if (outStdout.size() < kMaxStdout) {
-			const size_t take = (std::min)(static_cast<size_t>(got), kMaxStdout - outStdout.size());
-			outStdout.append(chunk, take);
+	// Poll, so a helper that stops writing without exiting is still ended at the time limit.
+	const ULONGLONG start = GetTickCount64();
+	bool timedOut = false;
+	for (;;) {
+		const bool exited = WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0;
+		DWORD avail = 0;
+		while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0
+			&& ReadFile(rd, chunk, sizeof(chunk), &got, nullptr) && got > 0) {
+			if (outStdout.size() < kMaxStdout) {
+				const size_t take = (std::min)(static_cast<size_t>(got), kMaxStdout - outStdout.size());
+				outStdout.append(chunk, take);
+			}
+		}
+		if (exited) break;
+		if (GetTickCount64() - start > kDemoConvertTimeoutMs) {
+			timedOut = true;
+			TerminateJobObject(job, 1);
+			WaitForSingleObject(pi.hProcess, 2000);
+			break;
 		}
 	}
 	CloseHandle(rd);
-	WaitForSingleObject(pi.hProcess, INFINITE);
 	GetExitCodeProcess(pi.hProcess, &outExitCode);
+	if (timedOut)
+		outStdout = "{\"ok\":false,\"error\":\"the CS:GO demo helper took too long and was stopped\"}";
 
 	{
 		std::lock_guard<std::mutex> lock(g_procMx);
@@ -205,6 +233,7 @@ bool RunHelperProcess(const std::wstring& exe, const std::wstring& args, std::st
 	}
 	CloseHandle(pi.hThread);
 	CloseHandle(pi.hProcess);
+	CloseHandle(job);
 	return !g_shuttingDown.load(std::memory_order_relaxed);
 }
 

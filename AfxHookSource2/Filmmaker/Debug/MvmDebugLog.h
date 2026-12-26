@@ -41,6 +41,7 @@ MvmDebugLogStats MvmDebugLog_GetStats();
 
 // Full CS2 tier0 console capture. Registration is deliberately deferred until mvm_debug starts so
 // no logging-state APIs run while Windows is initializing tier0/engine2 under the loader lock.
+bool MvmConsoleCapture_Listen(); // hears the lines that WorldReady.h needs, logs none (ConsoleCapture.h)
 bool MvmConsoleCapture_Start();
 void MvmConsoleCapture_KeepAlive(); // whole-session capture for the bug report recorder
 void MvmConsoleCapture_Stop();

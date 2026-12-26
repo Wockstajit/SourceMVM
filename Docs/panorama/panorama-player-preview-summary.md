@@ -42,11 +42,22 @@ If the preview is black or missing, investigate these first:
 
 The code has delayed creation and `previewPokeFrames` re-application, so verification should focus on whether both fire in the failing state.
 
-### 4. Texture capture is only needed for an external/ImGui render path
+### 4. The ImGui UI needs no texture capture
 
-The UC render-system SRV capture references are useful only if we want to copy the Panorama preview texture into another renderer, such as ImGui or a custom DX overlay.
+The native ImGui UI does not copy the preview's composition texture. It puts the panel behind one of its own opaque panels and copies that part of the game's finished frame before the UI is drawn over it (see [The player model card](#the-player-model-card)). No render-system SRV hook is needed.
 
-For SOURCE:MVM's native Panorama UI, the cleaner path is to let the `MapPlayerPreviewPanel` render directly inside the filmmaker modal. Avoid adding a render-system SRV hook unless there is a strong reason to display that texture outside Panorama.
+## The player model card
+
+The animation pickers (Bots, Ragdolls, and the Scene editor's animation list) show the clip on the real CS2 player model.
+
+- `Ui/UiModelStage.{h,cpp}` is the card: the stage, the loop line, the clip's name, and drag to turn. It is engine-free. The browser mockup draws a standing person instead.
+- `Ui/Host/ModelStage.{h,cpp}` with `ModelStageJs.h` places one `MapPlayerPreviewPanel` on a dark backing behind an opaque UI panel, from a full-screen root of its own on the HUD. Nested in a flowing panel its composition target comes up blank.
+- The panel is in the game's frame, which the UI is drawn over. Each frame the renderer copies that rectangle into a picture it keeps (`DrawSnapshot::Shot`), and the card draws the picture.
+- The rows of a list get a still each: while the card needs no new frame, the panel holds a row's clip at one moment (`SetPreviewHold`) and the renderer keeps that picture for the row.
+- One panel per model and size, with a new texture name each time. A clip with no player uses the SAS agent. A panel that gets no character is made again, twice at most.
+- The pose comes from the module that owns the clip: `ActorAnim::SetPreview` (Bots, Scene) or `DeathAnimPreview_Set` (Ragdolls).
+- While a model is on a card, `Filmmaker.cpp` arms the paused-demo draw bypass and render flag below.
+- `mvm_debug` logs `ui.modelstage` when a panel is made.
 
 ### 5. `GetHudElement` is lower priority
 

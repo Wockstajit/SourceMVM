@@ -699,7 +699,7 @@ void GroupCaption(Column& col, const char* title) {
 // of the meta line, and the right edge of the name (left of the trailing value).
 static void ListRowText(float left, float rightEdge, const ListRowSpec& spec, float& x, float& right, float& nameRight) {
 	const float swW = spec.hasSwitch ? S(Metric::SwitchW) + S(14.0f) : 0.0f;
-	x = left + S(14.0f);
+	x = left + S(14.0f) + spec.thumbW;
 	switch (spec.marker) {
 	case ListRowSpec::Marker::Diamond: x += S(19.0f); break;
 	case ListRowSpec::Marker::Square: case ListRowSpec::Marker::Dot: x += S(18.0f); break;
@@ -736,7 +736,7 @@ bool ListRow(const char* id, const Rect& r, const ListRowSpec& spec) {
 	} else if (hot > 0.0f) {
 		DL()->AddRectFilled(r.min, r.max, Rgb(0xffffff, (uint32_t)(0x08 * hot)));
 	}
-	float x = r.min.x + S(14.0f);
+	float x = r.min.x + S(14.0f) + spec.thumbW;
 	const float cy = r.Center().y;
 	const ImU32 mc = spec.markerColor ? spec.markerColor : (spec.selected ? a.base : Ink::Soft);
 	switch (spec.marker) {
@@ -882,9 +882,16 @@ bool RailItem(const char* id, const Rect& r, Icon icon, const char* label, bool 
 	const char* starts[3] = { label, label, label };
 	const char* ends[3] = { label, label, label };
 	const int lines = std::max(1, WrapLines(role, label, maxW, starts, ends, 3));
-	const float iconS = S(lines >= 3 ? (vf ? 15.0f : 16.0f) : (vf ? 18.0f : 20.0f));
-	const float gap = S(lines >= 3 ? 3.0f : 4.0f);
+	float iconS = S(lines >= 3 ? (vf ? 15.0f : 16.0f) : (vf ? 18.0f : 20.0f));
+	float gap = S(lines >= 3 ? 3.0f : 4.0f);
+	// An item shortened to fit a small rail takes a smaller icon, then drops its label for a tooltip.
+	if (iconS + gap + lineH * (float)lines > r.H()) { iconS = S(15.0f); gap = S(2.0f); }
 	const float total = iconS + gap + lineH * (float)lines;
+	if (total > r.H()) {
+		DrawIcon(DL(), icon, r.Center(), std::min(S(vf ? 18.0f : 20.0f), r.H() * 0.7f), iconInk);
+		Tooltip(label);
+		return pressed;
+	}
 	float y = r.Center().y - total * 0.5f;
 	DrawIcon(DL(), icon, ImVec2(r.Center().x, y + iconS * 0.5f), iconS, iconInk);
 	y += iconS + gap;

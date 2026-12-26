@@ -148,6 +148,23 @@ AfxClientRectOverride g_AfxClientRectOverride;
 bool g_afxWindowProcSet = false;
 WNDPROC g_NextWindProc;
 
+// The game was given the press of this button (0 left, 1 right), so it must be given the release too,
+// whatever owns the mouse by then. A click into the game can hand the mouse to the free cam at once,
+// which took the release: the player went on firing until something else let go for them (user report
+// 2026-12-25, mvm_debug 17:14:16).
+static bool s_gameHeld[2] = {};
+
+static LRESULT PassToGame(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+	switch (uMsg) {
+	case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: s_gameHeld[0] = true; break;
+	case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: s_gameHeld[1] = true; break;
+	case WM_LBUTTONUP: s_gameHeld[0] = false; break;
+	case WM_RBUTTONUP: s_gameHeld[1] = false; break;
+	default: break;
+	}
+	return CallWindowProcW(g_NextWindProc, hwnd, uMsg, wParam, lParam);
+}
+
 namespace {
 bool IsResizeHitTest(LPARAM lParam) {
 	switch (LOWORD(lParam)) {
@@ -264,7 +281,7 @@ LRESULT CALLBACK new_Afx_WindowProc(
 	case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
 	case WM_MOUSEMOVE:
 		if (Filmmaker::UiInputGate_Active())
-			return CallWindowProcW(g_NextWindProc, hwnd, uMsg, wParam, lParam);
+			return PassToGame(hwnd, uMsg, wParam, lParam);
 		break;
 	default:
 		break;
@@ -367,11 +384,12 @@ LRESULT CALLBACK new_Afx_WindowProc(
 		GameClick();
 		break;
 	case WM_LBUTTONUP:
-		if (OnboardingGateClick(hwnd, uMsg, lParam)) return 0;
+		// s_gameHeld: everyone still hears of the release, and the game gets it as well.
+		if (OnboardingGateClick(hwnd, uMsg, lParam) && !s_gameHeld[0]) return 0;
 		g_UiCursorProbe.lmb = false; g_UiCursorProbe.x = (short)LOWORD(lParam); g_UiCursorProbe.y = (short)HIWORD(lParam); g_UiCursorProbe.seq++;
 		if (s_uiClickHeld) { s_uiClickHeld = false; break; } // the release of a click-to-UI-mode press
-		if(Filmmaker::MovieInput_OnMouseButton(0, false, (short)LOWORD(lParam), (short)HIWORD(lParam))) return 0;
-		if (g_MirvInputEx.m_MirvInput->Supply_MouseEvent(uMsg, wParam, lParam)) return 0;
+		if(Filmmaker::MovieInput_OnMouseButton(0, false, (short)LOWORD(lParam), (short)HIWORD(lParam)) && !s_gameHeld[0]) return 0;
+		if (g_MirvInputEx.m_MirvInput->Supply_MouseEvent(uMsg, wParam, lParam) && !s_gameHeld[0]) return 0;
 		break;
 	case WM_RBUTTONDOWN:
 		if (OnboardingGateClick(hwnd, uMsg, lParam)) return 0;
@@ -385,11 +403,11 @@ LRESULT CALLBACK new_Afx_WindowProc(
 		GameClick();
 		break;
 	case WM_RBUTTONUP:
-		if (OnboardingGateClick(hwnd, uMsg, lParam)) return 0;
+		if (OnboardingGateClick(hwnd, uMsg, lParam) && !s_gameHeld[1]) return 0;
 		g_UiCursorProbe.rmb = false; g_UiCursorProbe.x = (short)LOWORD(lParam); g_UiCursorProbe.y = (short)HIWORD(lParam); g_UiCursorProbe.seq++;
 		if (s_uiRightClickHeld) { s_uiRightClickHeld = false; break; }
-		if(Filmmaker::MovieInput_OnMouseButton(1, false, (short)LOWORD(lParam), (short)HIWORD(lParam))) return 0;
-		if (g_MirvInputEx.m_MirvInput->Supply_MouseEvent(uMsg, wParam, lParam)) return 0;
+		if(Filmmaker::MovieInput_OnMouseButton(1, false, (short)LOWORD(lParam), (short)HIWORD(lParam)) && !s_gameHeld[1]) return 0;
+		if (g_MirvInputEx.m_MirvInput->Supply_MouseEvent(uMsg, wParam, lParam) && !s_gameHeld[1]) return 0;
 		break;
 	case WM_LBUTTONDBLCLK:
 	case WM_MBUTTONDBLCLK:
@@ -406,7 +424,7 @@ LRESULT CALLBACK new_Afx_WindowProc(
 			return 0;
 		break;
 	}
-	return CallWindowProcW(g_NextWindProc, hwnd, uMsg, wParam, lParam);
+	return PassToGame(hwnd, uMsg, wParam, lParam);
 }
 
 LONG_PTR WINAPI new_GetWindowLongPtrW(

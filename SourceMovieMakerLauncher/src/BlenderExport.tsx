@@ -1,13 +1,9 @@
 import { useEffect, useState } from 'react';
 import { Clapperboard, FolderOpen, Map as MapIcon } from 'lucide-react';
+import { errorMessage, failureSummary } from './errorMessage';
 
 function fileLabel(path: string) {
   return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
-}
-
-function errorMessage(error: unknown) {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.replace(/^Error invoking remote method '[^']+': Error: /, '');
 }
 
 function PathField({ label, path, choose, disabled, placeholder }: {
@@ -77,6 +73,17 @@ export default function BlenderExport({ active }: { active: boolean }) {
   const hasRange = demo && Number.isInteger(inTick) && Number.isInteger(outTick)
     && inTick >= demo.firstTick && outTick > inTick && outTick <= demo.endTick;
   const canExport = (glb || blender) && vrf && !busy && (mode === 'map' ? map.replace(/^Workshop · (.+) \(\d+\)$/, '$1') : sources?.demoAvailable && steamId && hasRange);
+
+  // What keeps the export button off, in the order the form asks for it.
+  const missing = [
+    !glb && !blender && 'Blender',
+    !vrf && 'Source 2 Viewer CLI',
+    mode === 'map' && !map && 'a CS2 map',
+    mode === 'demo' && sources && !sources.demoAvailable && 'the CS2 runtime',
+    mode === 'demo' && !demo && 'a CS2 demo',
+    mode === 'demo' && demo && !hasRange && 'a valid tick range',
+  ].filter(Boolean);
+  const failure = error ? failureSummary(error) : null;
 
   useEffect(() => api.onBlenderExportProgress(setMessage), [api]);
   useEffect(() => {
@@ -277,10 +284,16 @@ export default function BlenderExport({ active }: { active: boolean }) {
       <button type="button" className="utility-button is-primary blender-submit" disabled={!canExport} onClick={() => void exportTake()}>
         {glb ? 'Export GLB folder' : 'Export Blender file'}
       </button>
+      {!busy && missing.length > 0 && <p className="field-help blender-missing">Still needed: {missing.join(', ')}</p>}
+      {!vrf && <p className="field-help">Source 2 Viewer is the free tool that reads CS2&apos;s game files for the export. Choose its CLI program above.</p>}
       {exporting && !glb && <button type="button" className="utility-button" disabled={canceling}
         onClick={() => void cancelExport()}>Cancel export</button>}
       {message && <p role="status" className="field-help">{canceling ? 'Stopping at the next safe point…' : message}</p>}
-      {error && <p role="alert" className="blender-error">{error}</p>}
+      {failure && <p role="alert" className="blender-error">{failure.summary}</p>}
+      {failure?.detail && <details className="blender-output">
+        <summary>Full output</summary>
+        <pre>{failure.detail}</pre>
+      </details>}
     </section>
   );
 }

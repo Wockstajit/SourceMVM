@@ -15,6 +15,8 @@
 #include "HudBlackout.h"          // F8: clear every overlay while directing
 #include "NativeDemoBar.h"        // CS2's demo bar: its on-screen rect and the camera its button names
 #include "../Render/RenderCommand.h"  // Render_IsModalOpen / Render_IsJobActive: Esc leaves the Render workspace
+#include "../Render/RenderQueue.h"         // RenderQueue_Running: Esc stops the queue with its render
+#include "../Render/RenderSessionDriver.h" // RenderSessionDriver_WantsChromeHidden: Esc cancels a hidden render
 #include "../Panorama/MovieHud.h"
 #include "../Ui/Host/NativeUiHost.h" // NativeUi_Up / WantsKeyboard: CS2's native UI
 #include "../Debug/MvmDebugLog.h" // MvmDebugLog_*
@@ -273,6 +275,12 @@ bool MovieMode::OnMouseButton(int button, bool down, int x, int y) {
 	// LiveFxMenu_WantsGameMouseReleased() holds, so the engine stops consuming the mouse for
 	// aim and the native UI gets the click.
 	if (SceneEditor_Enabled()) {
+		// Flying the scene editor's camera: the left button has nothing to do there, and passed on it
+		// fired the player's gun out of sight. It still takes the mouse back after Alt+Tab.
+		if (button == 0 && !SceneEditor_WantsCursor() && CameraBridge_GetFreeCamEnabled()) {
+			if (down) MouseCapture_TakeForCamera("sceneeditor click while flying");
+			return true;
+		}
 		if (button == 1) {
 			if (down && SceneEditor_WantsCursor()) {
 				if (!PreviewContains(x, y)) return true;
@@ -360,8 +368,20 @@ bool MovieMode::OnKey(int vkey, bool down) {
 	// Config is also available in the offline mvm_test harness, so its typed fields must claim
 	// keyboard input BEFORE the demo-only early return below. Otherwise digits reach the game in
 	// test/live mode even though WM_CHAR is simultaneously filling Width or Height.
+	// A render that records the game's HUD hides the editor, its Cancel button with it: Esc cancels
+	// there. Ahead of every other Esc, and both edges are held so the release never reaches the game.
+	static bool renderEscapeHeld = false;
+	if (vkey == kVK_ESC && (renderEscapeHeld || RenderSessionDriver_WantsChromeHidden())) {
+		if (down && !renderEscapeHeld) {
+			if (RenderQueue_Running()) EnqueueCmd("mirv_filmmaker render queue stop");
+			EnqueueCmd("mirv_filmmaker render cancel");
+		}
+		renderEscapeHeld = down;
+		return true;
+	}
+
     // The light editor (Lighting > Edit lights) owns F and Esc while it is on.
-    if (Relight::LightEditorKey(vkey, down))
+    if (!(m_controlDown && vkey == kVK_F) && Relight::LightEditorKey(vkey, down))
         return true;
     // Placing or dragging a CS2 asset in the view: Esc drops the placement / puts the prop back.
     static bool propsEscapeHeld = false;
@@ -386,7 +406,7 @@ bool MovieMode::OnKey(int vkey, bool down) {
 		sceneEditorEscapeHeld = down;
 		return true;
 	}
-	if (vkey == kVK_G && SceneEditor_Enabled() && !IsDemoActive()) {
+	if (vkey == kVK_G && !m_controlDown && SceneEditor_Enabled() && !IsDemoActive()) {
 		static bool sceneEditorGHeld = false;
 		if (down && !sceneEditorGHeld) {
 			const bool nextCursor = !SceneEditor_WantsCursor();
@@ -399,7 +419,7 @@ bool MovieMode::OnKey(int vkey, bool down) {
 	}
 	// G in a private match with the native UI up: the mouse goes between the UI and the player
 	// (the test bar shows which). The Scene Editor's G above wins while it is on.
-	if (vkey == kVK_G && !IsDemoActive() && NativeUi_LiveUp()) {
+	if (vkey == kVK_G && !m_controlDown && !IsDemoActive() && NativeUi_LiveUp()) {
 		static bool liveGHeld = false;
 		if (down && !liveGHeld) NativeUi_ToggleLiveCursor();
 		liveGHeld = down;
@@ -442,7 +462,7 @@ bool MovieMode::OnKey(int vkey, bool down) {
 
 	// A running render owns the keyboard: any key reaching CS2 can draw into the capture (Shift+F2
 	// opened the native demo bar over a render, user report 2026-10-13; Tab, binds, ...). The job's
-	// own Cancel button is the way out.
+	// own Cancel button is the way out, or Esc above while the render hides it.
 	if (Render_IsJobActive())
 		return true;
 	// Swallow OS keyboard AUTO-REPEAT for Space: held Space streams WM_KEYDOWN (down=true)
@@ -463,6 +483,10 @@ bool MovieMode::OnKey(int vkey, bool down) {
 		return true;
 	}
 
+	// Ctrl chords are not the single-letter director keys: Ctrl+K searches the editor and must not
+	// place a camera key as well. While the editor is up the chord is its own, not the game's.
+	if (m_controlDown && (vkey == kVK_J || vkey == kVK_K || vkey == kVK_L || vkey == kVK_F))
+		return NativeUi_Up();
 
 	using CPMode = CameraPath::Mode;
 	const CPMode cpMode = CameraPathRef().GetMode();
@@ -615,7 +639,7 @@ bool MovieMode::OnKey(int vkey, bool down) {
 
 	if (vkey == kVK_X) {
 		// In free cam, X is already roll (MirvInput) -> don't steal it.
-		if (CameraBridge_GetFreeCamEnabled())
+		if (CameraBridge_GetFreeCamEnabled() || m_controlDown)
 			return false;
 		if (down) {
 			bool nowOn;

@@ -27,6 +27,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shlobj.h>
+#include <winver.h>
+#pragma comment(lib, "version.lib")
 
 #include <algorithm>
 #include <atomic>
@@ -129,6 +131,19 @@ std::wstring FindRepoRootW() {
 	return {};
 }
 
+// The importer needs Blender 5.0 or newer (require_blender in blender_take.py).
+bool IsSupportedBlenderW(const std::wstring& exe) {
+	DWORD ignored = 0;
+	const DWORD size = GetFileVersionInfoSizeW(exe.c_str(), &ignored);
+	if (!size) return false;
+	std::vector<BYTE> data(size);
+	VS_FIXEDFILEINFO* info = nullptr;
+	UINT length = 0;
+	return GetFileVersionInfoW(exe.c_str(), 0, size, data.data())
+		&& VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &length)
+		&& length >= sizeof(*info) && HIWORD(info->dwFileVersionMS) >= 5;
+}
+
 std::wstring FindBlenderExeW() {
 	if (FileExistsW(g_blenderExeOverride)) return g_blenderExeOverride;
 	const std::wstring env = GetEnvW(L"SOURCEMVM_BLENDER");
@@ -137,12 +152,9 @@ std::wstring FindBlenderExeW() {
 		L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Blender\\blender.exe",
 		L"C:\\Program Files\\Blender Foundation\\Blender 5.3\\blender.exe",
 		L"C:\\Program Files\\Blender Foundation\\Blender 5.0\\blender.exe",
-		L"C:\\Program Files\\Blender Foundation\\Blender 4.4\\blender.exe",
-		L"C:\\Program Files\\Blender Foundation\\Blender 4.3\\blender.exe",
-		L"C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe",
 	};
 	for (const wchar_t* c : cands)
-		if (FileExistsW(c)) return c;
+		if (IsSupportedBlenderW(c)) return c;
 	// Scan Program Files\Blender Foundation for any installed version.
 	std::error_code ec;
 	const std::filesystem::path bf(L"C:\\Program Files\\Blender Foundation");
@@ -151,7 +163,7 @@ std::wstring FindBlenderExeW() {
 		for (const auto& entry : std::filesystem::directory_iterator(bf, ec)) {
 			if (!entry.is_directory()) continue;
 			std::wstring exe = (entry.path() / L"blender.exe").wstring();
-			if (FileExistsW(exe) && exe > best) best = exe;
+			if (exe > best && IsSupportedBlenderW(exe)) best = exe;
 		}
 		if (!best.empty()) return best;
 	}
@@ -288,19 +300,19 @@ void RefreshDiscoveryLocked(bool force = true) {
 	const std::wstring cs2 = Cs2RootDirW();
 	if (blender.empty()) {
 		g_state.toolsReady = false;
-		g_state.toolsNote = "Blender executable not found (set SOURCEMVM_BLENDER or render blender blender <path>).";
+		g_state.toolsNote = "Blender 5.0 or newer was not found. Install it to its default folder, or export from the launcher: Advanced > Blender.";
 	} else if (vrf.empty()) {
 		g_state.toolsReady = false;
-		g_state.toolsNote = "Source2Viewer-CLI.exe not found (set SOURCEMVM_VRF_CLI or render blender vrf <path>).";
+		g_state.toolsNote = "Source 2 Viewer CLI was not found. Export from the launcher, where you can choose it: Advanced > Blender.";
 	} else if (repo.empty()) {
 		g_state.toolsReady = false;
-		g_state.toolsNote = "SourceMVM Python/blender scripts not found (set SOURCEMVM_REPO).";
+		g_state.toolsNote = "SourceMVM's Blender scripts were not found. Start CS2 with GO in the launcher, or reinstall SourceMVM.";
 	} else if (cs2.empty()) {
 		g_state.toolsReady = false;
-		g_state.toolsNote = "CS2 gameinfo.gi could not be located.";
+		g_state.toolsNote = "The CS2 install folder was not found.";
 	} else {
 		g_state.toolsReady = true;
-		g_state.toolsNote = "Ready (auto-detected Blender, Source2Viewer-CLI, and CS2 assets).";
+		g_state.toolsNote = "Ready. Blender, Source 2 Viewer and CS2 were found.";
 	}
 }
 
@@ -540,7 +552,9 @@ void StartExportJob() {
 		cacheDir = DefaultCacheDirW();
 		outDir = DefaultOutputDirW();
 		if (snap.lighting < 2 && mapData.empty())
-			return reject("MapDataTool is required for the selected lighting.");
+			return reject("Baked and authored lighting need the CS2 runtime's MapDataTool. Reinstall the runtime, or choose Basic lighting.");
+		if (!FileExistsW(cs2 + L"\\game\\csgo\\maps\\" + Utf8ToWide(snap.mapName) + L".vpk"))
+			return reject("This map is not in CS2's own maps folder. Export Workshop maps from the launcher: Advanced > Blender.");
 		const auto scope = Area::ExportScope(snap.mode, snap.mapScope);
 		if (scope < 0) return reject("Invalid export scope.");
 		if (scope == Area::Selected && (!snap.areaCenterSet ||
@@ -594,6 +608,11 @@ void StartExportJob() {
 	std::filesystem::create_directories(outDir, ec);
 	if (ec || !DirExistsW(outDir)) return FailExport("Cannot create the Blender output directory.");
 	if (FileExistsW(cancelFile) || FileExistsW(outBlend)) return FailExport("Output already exists. Please try again.");
+	// The recorder can shorten the range (Camera Path set to Clamp, the demo's first second), so the
+	// importer is told the ticks the job really records. Filled in below, before the work runs.
+	const auto recorded = std::make_shared<std::pair<int, int>>(inTick, outTick);
+	// The hook runs from <runtime>\bin\x64, where the demo readers sit too.
+	const std::wstring runtimeBin = std::filesystem::path(SelfModuleDirW()).parent_path().wstring();
 	auto work = [=]() {
 		std::error_code ec;
 		if (g_cancel.load()) return FailExport("Export was canceled.");
@@ -639,8 +658,8 @@ void StartExportJob() {
 				+ L" -Cs2Dir " + QuoteArg(cs2)
 				+ L" -Demo " + QuoteArg(demoPath)
 				+ L" -SteamId " + sidStr
-				+ L" -InTick " + std::to_wstring(inTick)
-				+ L" -OutTick " + std::to_wstring(outTick)
+				+ L" -InTick " + std::to_wstring(recorded->first)
+				+ L" -OutTick " + std::to_wstring(recorded->second)
 				+ L" -Fps " + std::to_wstring(snap.fps)
 				+ L" -Width " + std::to_wstring(w)
 				+ L" -Height " + std::to_wstring(h)
@@ -652,6 +671,8 @@ void StartExportJob() {
 				+ L" -Vrf " + QuoteArg(vrf)
 				+ L" -PaddingMetres 4 -NativeCapture -WorkspaceCamera " + camera
 				+ L" -CancelFile " + QuoteArg(cancelFile);
+			if (FileExistsW(runtimeBin + L"\\x64\\FilmmakerDemoInfo\\BlenderSmokeDemo.exe"))
+				cmd += L" -RuntimeBinOverride " + QuoteArg(runtimeBin);
 			if (snap.mapScope == Area::Selected) cmd += AreaArguments(snap, true);
 			else if (snap.mapScope == Area::FullMap) cmd += L" -FullMap";
 			else cmd += L" -VisibleArea";
@@ -721,7 +742,9 @@ void StartExportJob() {
 		g_afterCapture = {};
 		return FailExport("Native capture: " + error);
 	}
-	g_ownedTake = RenderSessionDriver_Progress().takeDirUtf8;
+	const RenderProgress& started = RenderSessionDriver_Progress();
+	g_ownedTake = started.takeDirUtf8;
+	*recorded = { started.startTick, started.endTickExclusive };
 	std::lock_guard<std::mutex> lk(g_mx);
 	g_state.phase = "Recording the selected range...";
 }

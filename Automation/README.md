@@ -55,7 +55,7 @@ count. Ties stay in the checkout `live.bat` ran from.
 Only `live.bat` passes the switch. `launch-cs2-netcon.ps1` and `launch-demo.ps1` called directly,
 as agents do, launch the checkout they run in, because a verification has to run the code it just
 built. The pick is `Find-NewerCs2HookCheckout` and the hand-off `Invoke-NewestHookCheckout`
-(`lib/AutomationCommon.ps1`), tested in `tests/cs2-hook-staging-tests.ps1`.
+(`lib/AutomationCommon.ps1`).
 
 ## Open a demo (recommended for Codex and Claude)
 
@@ -91,6 +91,10 @@ CS2 test launches default to a small 16:9 window at 854x480 (480p) on the left-h
 Demo, practice, offline, Workshop Tools, RenderDoc and optional DLSS test launches use these
 defaults. Pass `-Width`, `-Height` or `-Monitor` only when a specific check needs an override.
 These development defaults do not change the shipped launcher.
+
+Set `SOURCEMVM_CS2_ARGS` to add options to a CS2 test launch. For example,
+`$env:SOURCEMVM_CS2_ARGS = '-mvmMaxFps 24'` holds the game at 24 FPS so the test uses less of the PC. CS2
+ignores an `fps_max` that low. Renders still run at full speed.
 
 ## Control the open demo
 

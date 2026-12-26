@@ -52,6 +52,9 @@ void ToggleWorldWarp(PanelCtx& c);
 void ParticlesCard(PanelCtx& c, Column& col);
 void AtmosphereCard(PanelCtx& c, Column& col);
 void WorldWarpCard(PanelCtx& c, Column& col);
+// Whose settings World effects shows: 0 none (off), 1 Little Planet, 2 Rolling Horizon (Inception's too),
+// 3 World Wave, 4 World Fold.
+int WarpSettings(const EffectsModel& m);
 
 // The summaries the list and the head read, translated.
 std::string ParticlesSummary(const EffectsModel& m);

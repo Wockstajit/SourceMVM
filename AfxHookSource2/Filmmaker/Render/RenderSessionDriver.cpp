@@ -33,6 +33,7 @@
 #include "../Demo/PlayingDemoPath.h"
 #include "../Cosmetics/CosmeticOverrideSystem.h" // SeekRefreshPending: the pre-roll landing waits for skins
 
+#include "../../ClientEntitySystem.h" // AfxGetLocalObserverState: who the chase camera is on
 #include "../../MirvTime.h"
 #include "../../RenderSystemDX11Hooks.h"
 #include "../../WrpConsole.h"
@@ -116,6 +117,9 @@ int s_settleCount = 0;
 int s_alignSettle = 0;
 uint64_t s_capturePov = 0;
 int s_povSettle = 0;
+// Third person: the player the chase camera was on. The pre-roll seek rebuilds every pawn and leaves
+// the camera without a target, so the approach picks the player again. 0 = nothing to do (or done).
+uint64_t s_chaseSteam = 0;
 // Start-tick hold: the approach pauses ON startTick and the recorder is armed while paused, so
 // the arm->first-frame latency cannot advance demo time. See WarmingUp.
 bool s_holdIssued = false;
@@ -597,6 +601,7 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	s_job = job;
 	s_capturePov = job.captureSceneData && job.camera == RenderCameraSource::Pov ? RenderSceneCapture_Pov() : 0;
 	s_povSettle = 0;
+	s_chaseSteam = job.camera == RenderCameraSource::ThirdPerson ? CosmeticsRef().CurrentSpectatedSteamId() : 0;
 	s_plan = BuildPassPlan(job.passes.passes);
 	s_frameIndex = 0;
 	s_thisFrameTick = 0.0;
@@ -621,6 +626,8 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	s_progress.rendersPerFrame = s_plan.PhysicalRendersPerFrame();
 	s_progress.physicalTotal = ComputePassProgress(s_plan, 0, job.framesTotal).physicalTotal;
 	s_progress.takeDirUtf8 = WideToUtf8(job.takeDir);
+	s_progress.startTick = job.range.startTick;
+	s_progress.endTickExclusive = job.range.endTickExclusive;
 	SetPhase("starting");
 
 	RenderEncoderDetect_EnsureProbe();
@@ -1100,8 +1107,16 @@ void RenderSessionDriver_RunFrame() {
 
 		// Step 3: count down the approach. The COUNT is authoritative, not the tick reading.
 		if (s_approachFramesLeft > 0) {
-			if (DemoPaused())
+			if (DemoPaused()) {
 				DemoCmd("demo_resume");
+			} else if (s_chaseSteam) {
+				// Spectator commands do nothing while the demo is paused, so this waits for playback.
+				const bool found = Cosmetics_SpectateSteamId("mirv_filmmaker", s_chaseSteam);
+				DemoCmd("spec_mode 3");
+				Probe("chase retarget steam=%llu found=%d framesLeft=%d",
+					(unsigned long long)s_chaseSteam, found ? 1 : 0, s_approachFramesLeft);
+				s_chaseSteam = 0;
+			}
 			--s_approachFramesLeft;
 			if (s_stateFrames > 7200) {
 				FailJob("warm-up never reached the range start (timeout)");
@@ -1194,12 +1209,15 @@ void RenderSessionDriver_RunFrame() {
 		// the first frames (where the hold/release happens), then throttled.
 		if (MvmDebugLog_Active()
 			&& (s_frameIndex < 4 || (s_stateFrames % 30) == 0
-				|| tick >= s_job.range.endTickExclusive))
+				|| tick >= s_job.range.endTickExclusive)) {
+			int observerTarget = -1;
+			const int observerMode = AfxGetLocalObserverState(&observerTarget);
 			MvmDebugLog_LinefAlways("render.capture",
-				"n=%d tick=%d start=%d endExcl=%d frames=%d/%d recorderFrames=%d paused=%d await0=%d",
+				"n=%d tick=%d start=%d endExcl=%d frames=%d/%d recorderFrames=%d paused=%d await0=%d obsMode=%d obsTarget=%d",
 				s_stateFrames, tick, s_job.range.startTick, s_job.range.endTickExclusive,
 				s_frameIndex, s_job.framesTotal, recorderFrames, DemoPaused() ? 1 : 0,
-				s_awaitFirstFrame ? 1 : 0);
+				s_awaitFirstFrame ? 1 : 0, observerMode, observerTarget);
+		}
 
 		// The count grew for the PREVIOUS frame (RenderSessionDriver.h): its camera and its clock.
 		const double countedFrameTick = s_prevFrameTick;

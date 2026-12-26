@@ -302,8 +302,6 @@ mirv_filmmaker world shadowstage suppress on|off
 mirv_filmmaker world light bakedindex force on|off
 ```
 
-Focused source assertions: `Automation/tests/shadow-separation-tests.mjs`.
-
 ### Rejected controls (same protocol)
 
 | control | result |

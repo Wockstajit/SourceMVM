@@ -1528,8 +1528,7 @@ void DeathAnimations_RunCommand(int argc, advancedfx::ICommandArgs* args, const 
 		return;
 	}
 	if (!_stricmp(sub, "view")) {
-		// deathanim view <clip> | off | status: the clip on the picker's player-model preview.
-		if (argc >= 4 && _stricmp(args->ArgV(3), "status")) DeathAnimPreview_Set(args->ArgV(3));
+		// deathanim view: what the picker's player-model preview is playing (the card itself drives it).
 		DeathAnimPreview_PrintStatus();
 		return;
 	}

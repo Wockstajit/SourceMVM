@@ -148,7 +148,11 @@ void InitBots(Model& m) {
 	b.takes[1].delay = 1.5f;
 	b.takes[1].animClip = "hla_grunt_signal_advance";
 	b.takes[1].animCueCount = 2;
+	b.takes[1].look = M::Take::OtherTake;
+	b.takes[1].lookTake = 0;
+	b.takes[1].bends = 2;
 	b.takes[2].holdFire = true;
+	b.sceneSaved = b.takesUnsaved = true;
 	b.lengthSeconds = SceneLength(b);
 
 	struct A { const char* model; const char* name; };
@@ -172,7 +176,11 @@ bool SimulateBots(Model& m, const std::string& line) {
 	if (t.size() < 2) return false;
 	M& b = m.bots;
 
-	if (t[0] == "mvm_test") return t[1] == "menu";   // the record button closes the bot-practice menu first
+	if (t[0] == "mvm_test") {                        // the record button closes the bot-practice menu first
+		if (t[1] != "menu") return false;
+		m.hud.matchHint.shown = W(t, 2) == "off";
+		return true;
+	}
 	if (t[0] != "mirv_filmmaker") return false;
 
 	if (t[1] == "props") {
@@ -195,6 +203,7 @@ bool SimulateBots(Model& m, const std::string& line) {
 			b.recording = false;
 			M::Take take = MakeTake(("Take " + std::to_string(b.takes.size() + 1)).c_str(), 2, 5.8f, { "weapon_ak47" });
 			b.takes.push_back(take);
+			b.takesUnsaved = true;
 			b.message = "kept " + take.name;
 		}
 		b.phase = "idle";
@@ -220,9 +229,19 @@ bool SimulateBots(Model& m, const std::string& line) {
 	if (sub == "nospread") { b.noSpread = W(t, 3) != "off"; return true; }
 	if (sub == "recoilrandom") { b.recoilRandom = std::clamp((float)std::atoi(W(t, 3).c_str()), 0.0f, 100.0f); return true; }
 	if (sub == "thirdperson") { b.thirdPerson = On(W(t, 3)); return true; }
-	if (sub == "save") { b.message = "scene saved"; return true; }
-	if (sub == "load") { b.message = "scene loaded"; return true; }
+	if (sub == "save") { b.sceneSaved = true; b.takesUnsaved = false; b.message = "scene saved"; return true; }
+	if (sub == "load") { b.takesUnsaved = false; b.message = "scene loaded"; return true; }
 	if (sub == "clear") { b.takes.clear(); b.phase = "idle"; b.message = "scene cleared"; return true; }
+	if (sub == "paths") { b.showPaths = On(W(t, 3)); return true; }
+	if (sub == "actor" && W(t, 3) == "follow") {
+		b.takes.push_back(MakeTake(("Take " + std::to_string(b.takes.size() + 1)).c_str(), 3, 1.0f, { "weapon_m4a1" }));
+		b.takes.back().placedActor = true;
+		b.takes.back().walk = M::Take::You;
+		b.takes.back().hasBot = true;
+		b.phase = "playing";
+		b.message = b.takes.back().name + " follows you until you press Stop";
+		return true;
+	}
 	if (sub == "actor" && W(t, 3) == "place") {
 		const std::string clip = W(t, 4);
 		b.takes.push_back(MakeTake(("Actor " + std::to_string(b.takes.size() + 1)).c_str(), 3, 0.0f, {}));
@@ -238,17 +257,12 @@ bool SimulateBots(Model& m, const std::string& line) {
 		if (what == "play") {
 			b.localAnim = W(t, 4);
 			if (t.size() > 5) b.localAnimSpeed = std::clamp(F(t, 5, 1.0f), 0.1f, 3.0f);
-			if (t.size() > 11) b.localAnimUpper = On(t[11]);
 			if (!b.recording) b.thirdPerson = true;
 			return true;
 		}
 		if (what == "stop") { b.localAnim.clear(); return true; }
 		if (what == "speed") { b.localAnimSpeed = std::clamp(F(t, 4, 1.0f), 0.1f, 3.0f); return true; }
-		if (what == "walkblend") {
-			const std::string v = W(t, 4);
-			b.localAnimUpper = (v.empty() || v == "toggle") ? !b.localAnimUpper : On(v);
-			return true;
-		}
+		if (what == "legs") { b.alyxWalk = On(W(t, 4)); return true; }
 		if (what == "weapon") {
 			const std::string w = W(t, 4);
 			if (w == "auto" || w == "keep" || w.compare(0, 7, "weapon_") == 0) b.animWeapon = w;
@@ -266,15 +280,23 @@ bool SimulateBots(Model& m, const std::string& line) {
 	// The per-take lines: `takes <verb> <n> ...`.
 	const int i = TakeIndex(b, W(t, 3));
 	if (sub == "delete" || sub == "enable" || sub == "team" || sub == "holdfire" || sub == "delay" || sub == "model" || sub == "weapon"
-		|| sub == "name") {
+		|| sub == "name" || sub == "look" || sub == "walk" || sub == "distance" || sub == "straighten") {
 		if (i < 0) { b.message = "no take " + W(t, 3); return true; }
 		M::Take& tk = b.takes[i];
+		b.takesUnsaved = true;
 		if (sub == "name") {
 			// `takes name <n> "New name"`: the text between the quotes, as the console reads it.
 			const size_t open = line.find('"'), close = line.rfind('"');
 			if (open != std::string::npos && close > open) tk.name = line.substr(open + 1, close - open - 1);
 			else tk.name = W(t, 4);
-		} else if (sub == "delete") b.takes.erase(b.takes.begin() + i);
+		} else if (sub == "look" || sub == "walk") {
+			const std::string what = W(t, 4);
+			const int kind = what == "you" ? M::Take::You : what == "take" ? M::Take::OtherTake : what == "here" ? M::Take::Spot : M::Take::AsRecorded;
+			(sub == "look" ? tk.look : tk.walk) = kind;
+			(sub == "look" ? tk.lookTake : tk.walkTake) = kind == M::Take::OtherTake ? TakeIndex(b, W(t, 5)) : -1;
+		} else if (sub == "distance") tk.walkDistance = std::clamp(F(t, 4, 120.0f), 40.0f, 600.0f);
+		else if (sub == "straighten") tk.bends = 0;
+		else if (sub == "delete") b.takes.erase(b.takes.begin() + i);
 		else if (sub == "enable") tk.enabled = On(W(t, 4));
 		else if (sub == "team") tk.team = W(t, 4) == "t" ? 2 : 3;
 		else if (sub == "holdfire") tk.holdFire = On(W(t, 4));

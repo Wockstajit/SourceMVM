@@ -4,14 +4,23 @@
 // The network is optional. automaticUpdates() is the user's setting (off on a fresh install): an
 // automatic check (startup, headless, the setting being turned on) touches the update server only
 // when it is on, while a manual check (the UPDATES button) always does. Either way an update
-// server that cannot be reached is logged once and the installed runtime launches as it is.
+// server that cannot be reached is logged once and the installed runtime launches as it is. A check
+// that fails any other way (a broken publish, the updater erroring) is treated the same.
+//
+// Nothing is written while CS2 runs. A check that finds it running reports `waiting` and checks
+// again once it has closed.
 //
 // An update is never forced. A check that finds one readies the runtime and reports it as
 // pending (`update` on the ready status), so the window can ask "new update, do you want it?".
 // Only install() downloads it and restarts, and a declined or failed install leaves the current
 // app launchable: the UPDATES button downloads it when the user is ready.
+const { plainReason } = require('./download-util.cjs');
+
+const GAME_POLL_MS = 5000;
+
 function createUpdateService({ updater, packaged, portable, loadReleases, prepareRuntime,
-  canInstall, automaticUpdates = () => true, report = () => {}, log = () => {} }) {
+  canInstall, isGameRunning = async () => false, schedule = setTimeout,
+  automaticUpdates = () => true, report = () => {}, log = () => {} }) {
   // canInstall() is true when nothing blocks writing the app or runtime. Otherwise it is false or
   // a sentence naming the blocker (which process, or why running processes could not be listed).
   async function assertInstallable(action) {
@@ -24,6 +33,10 @@ function createUpdateService({ updater, packaged, portable, loadReleases, prepar
   let lastError = null;
   // The update the last check found: { version, installable }. Cleared by a check that finds none.
   let pendingUpdate = null;
+  // While the updater is only checking, its error event must not lock GO: run() handles it.
+  let asking = false;
+  let gamePoll = null;
+  let pollManual = false;
 
   function publish(next) {
     status = { ...next, launchAllowed: next.state === 'ready' };
@@ -36,7 +49,19 @@ function createUpdateService({ updater, packaged, portable, loadReleases, prepar
   }
   function fail(error) {
     lastError = error instanceof Error ? error : new Error(String(error));
+    if (asking) return { ...status };
     return publish({ state: 'error', message: `${lastError.message} Retry UPDATES to continue.` });
+  }
+  // The latest blocked check decides whether the one after CS2 closes counts as a manual check.
+  function waitForGame(manual) {
+    pollManual = manual;
+    if (gamePoll) return;
+    gamePoll = schedule(async () => {
+      gamePoll = null;
+      if (status.state !== 'waiting') return;
+      if (await isGameRunning()) waitForGame(pollManual);
+      else void check({ manual: pollManual });
+    }, GAME_POLL_MS);
   }
   function assertCanLaunch() {
     if (!status.launchAllowed) {
@@ -46,58 +71,87 @@ function createUpdateService({ updater, packaged, portable, loadReleases, prepar
   async function run({ manual }) {
     lastError = null;
     publish({ state: 'checking' });
+    let skipReason = null;
     try {
       // A source checkout has no installed app to replace. Preserve developer launch overrides.
       if (!packaged) return publish({ state: 'ready', message: 'DEVELOPMENT BUILD' });
       const online = manual || automaticUpdates() === true;
       let message = 'UPDATES OFF';
       let skipped = false;
+      // The check did not work out. Say so once and launch what is installed.
+      const skip = (error, text) => {
+        skipped = true;
+        message = text;
+        skipReason = error;
+        log(`Update check skipped: ${error instanceof Error ? error.message : error}`);
+      };
       let releases = null;
       if (online) {
         try {
           releases = await loadReleases();
         } catch (error) {
-          // No internet, or the update server is down. Say so once and launch what is installed.
-          skipped = true;
-          message = 'OFFLINE / UPDATE CHECK SKIPPED';
-          log(`Update check skipped: ${error instanceof Error ? error.message : error}`);
+          // No internet, or the update server is down.
+          skip(error, 'OFFLINE / UPDATE CHECK SKIPPED');
         }
       }
       if (releases !== null) {
-        if (!Array.isArray(releases)) throw new Error('The update server returned an invalid release list.');
-        const published = releases.filter(release => !release.draft);
-        message = published.length ? 'UP TO DATE' : 'NO UPDATES PUBLISHED';
-        if (published.length) {
-          // A public release must be complete before leaving draft. Never mistake a missing feed
-          // for "current" or fall back to an older build during a partially published update.
-          if (!published[0].assets?.some(asset => asset.name === 'latest.yml')) {
-            throw new Error('The published update is missing latest.yml.');
-          }
-          const result = await updater.checkForUpdates();
-          if (lastError) throw lastError;
-          if (!result || typeof result.isUpdateAvailable !== 'boolean') {
-            throw new Error('The launcher update check did not complete.');
-          }
-          if (result.isUpdateAvailable) {
-            const version = result.updateInfo?.version || '';
-            // A portable exe cannot replace itself; the user installs the setup exe by hand.
-            pendingUpdate = { version, installable: !portable };
-            message = version ? `UPDATE ${version} AVAILABLE` : 'UPDATE AVAILABLE';
-            if (portable) message += ' / INSTALL THE NEW SETUP EXE';
-          } else {
-            pendingUpdate = null;
-          }
+        try {
+          message = await askUpdater(releases);
+        } catch (error) {
+          lastError = null;
+          skip(error, 'UPDATES COULD NOT BE CHECKED');
         }
       }
-      await assertInstallable('checking or installing the runtime');
+      try {
+        await assertInstallable('checking or installing the runtime');
+      } catch (error) {
+        if (!await isGameRunning()) throw error;
+        waitForGame(manual);
+        return publish({ state: 'waiting', message: 'CS2 IS RUNNING / CLOSE IT AND THE LAUNCHER CHECKS AGAIN' });
+      }
       // online: the runtime side (hotfix, payload manifest) may use the network too. Off or
       // unreachable, it installs only what the app already carries.
       await prepareRuntime({ online: online && !skipped });
       if (lastError) throw lastError;
       return ready(skipped ? { message, skipped } : { message });
     } catch (error) {
+      // A first install with no network: the missing runtime alone does not say why.
+      if (error && error.needsDownload && skipReason) {
+        return fail(new Error(`No runtime is installed yet, and it could not be downloaded: ${plainReason(skipReason)}.`));
+      }
       return fail(error);
     }
+  }
+  // The status line for a release list; throws when the check cannot be completed.
+  async function askUpdater(releases) {
+    if (!Array.isArray(releases)) throw new Error('The update server returned an invalid release list.');
+    const published = releases.filter(release => !release.draft);
+    if (!published.length) return 'NO UPDATES PUBLISHED';
+    // A public release must be complete before leaving draft. Never mistake a missing feed
+    // for "current" or fall back to an older build during a partially published update.
+    if (!published[0].assets?.some(asset => asset.name === 'latest.yml')) {
+      throw new Error('The published update is missing latest.yml.');
+    }
+    let result;
+    asking = true;
+    try {
+      result = await updater.checkForUpdates();
+    } finally {
+      asking = false;
+    }
+    if (lastError) throw lastError;
+    if (!result || typeof result.isUpdateAvailable !== 'boolean') {
+      throw new Error('The launcher update check did not complete.');
+    }
+    if (!result.isUpdateAvailable) {
+      pendingUpdate = null;
+      return 'UP TO DATE';
+    }
+    const version = result.updateInfo?.version || '';
+    // A portable exe cannot replace itself; the user installs the setup exe by hand.
+    pendingUpdate = { version, installable: !portable };
+    const message = version ? `UPDATE ${version} AVAILABLE` : 'UPDATE AVAILABLE';
+    return portable ? `${message} / INSTALL THE NEW SETUP EXE` : message;
   }
   // Download and install the pending update, then restart. GO is locked from the first byte
   // until the restarted app is ready, because a half-installed app must not launch anything.

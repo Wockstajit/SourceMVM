@@ -510,7 +510,8 @@ void Keys(PanelCtx& c) {
 		}
 		return;
 	}
-	const bool del = ImGui::IsKeyPressed(ImGuiKey_Delete, false);
+	// Delete only where the objects are listed (the outliner), never under Library or Map lights.
+	const bool del = s.page == 0 && ImGui::IsKeyPressed(ImGuiKey_Delete, false);
 	if (del) {
 		if (IsGroupKey(s.sel)) {
 			const std::string g = GroupOf(s.sel);

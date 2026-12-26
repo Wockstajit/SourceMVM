@@ -56,6 +56,33 @@ A swapped gun fires at its own speed, because the shots still go through the gam
 from a take of rapid AK clicks followed by held fire: a Nova fired about once every 0.9 seconds and an AWP
 about once every 1.45 seconds. A shotgun does not spam because the take clicked a lot.
 
+### Directing a bot
+
+The **Directing** group changes where a bot looks and where it goes. The recording itself is kept, so
+**As recorded** always brings it back.
+
+| Control | What it does |
+| --- | --- |
+| Looks at: You | The bot keeps its head and gun on you. It still walks and shoots when you did |
+| Looks at: another take | The same, on that take's bot |
+| Looks at: The spot you look at now | Aims at the point under your crosshair at the moment you pick it |
+| Walks: After you, or another take | The bot follows on the leader's own trail, through the same doors and jumps, until you press Stop. It does not shoot while it follows |
+| Stays behind by | How far behind it walks, in game units |
+| Change its walk | Opens Scene in **Walk** mode with this walk drawn on the ground |
+| Straighten | Removes every change to the walk |
+
+In Walk mode, drag any part of the line. The bot reaches that point at the moment it was recorded there,
+then joins its old walk again. A detour takes more speed than the recording had, and a bot runs 250 units a
+second at most, so the inspector warns when a part of the line needs more: the bot cuts that corner and
+catches up. Click a dot to select a point, **Remove point** takes it out, and Esc cancels a drag.
+**Done, back to my view** goes back to your own eyes and opens Bots again.
+
+A follower that meets its leader head on stops and lets them pass, then falls in behind. If its leader's
+take is deleted while it plays, it goes back to its own recording.
+
+**Show walk paths** (Playback) draws every bot's walk on the ground while the menu is open or while you fly:
+in the tool's free camera, or in the game's `noclip`. On foot the lines are gone, and a recording never has them.
+
 ### Skins
 
 Skins, knives and gloves are changed in the demo, with Customize, the same as on any player. Customize
@@ -71,19 +98,25 @@ The native **Config → Bots** section has five cards, in the order a test goes:
   and Play with their keys (the next move is the accent one), Loop, one row per take with a switch that
   leaves it out of the next pass, **Only this take** and **Turn all on**, and the selected take: rename
   (Enter or **Rename**), delete (the bin asks in place first), team, delay, **Never fires**, player
-  model, a gun swap per recorded gun, and its animation.
-- **Playback**: Loop, Stay on the path, **Save** and **Load** for the scene file, **Clear all takes**
+  model, a gun swap per recorded gun, its animation, and **Directing**.
+- **Playback**: Loop, Stay on the path, Show walk paths, **Save** and **Load** for the scene file, **Clear all takes**
   (asks first, runs `takes clear`, so the bots leave) and **Record demo**.
-- **Actors and animations**: Place actor where looking, Third-person preview, then the animation picker.
+- **Actors and animations**: Place actor where looking, Third-person preview, then the animation picker and
+  the **Alyx walking** switch ([how it works](filmmaker_actor_animations.md#alyx-walking)). It is on by
+  default: you and the bots walk, run and crouch on Half-Life: Alyx legs, and CS2 keeps aiming.
 - **Solid objects** and **Gun randomness**.
 
 In a private match the UI is a test layout of cards you can drag by their empty space (a double click puts
 one back). The test bar names the map and shows what the bots are doing, Record, Stop and Play, **Loop**,
 a **Takes** chip that shows or hides the takes card, who has the mouse (**G**), the display menu and
-**Exit** (**Insert** opens the menu again). The takes card sits beside whichever section is open, so a
+**Exit** (**Insert** opens the menu again). While the view is away from your eyes, a line under the bar
+says which view it is and has **Back to my view**. The takes card sits beside whichever section is open, so a
 change in Effects or Look and the take it affects are on screen together. The Bots entry in the dock wears
 a dot while a take records or a pass plays. A number that changes (the clock, the take count, the page
 number) is drawn in tabular figures inside a slot sized for its widest reading, so it moves nothing else.
+
+While the menu is closed in a private match, a line at the top right says that **Insert** opens it. Demos
+and the main menu do not show it.
 
 ## Solid objects
 
@@ -138,6 +171,9 @@ Everything in the panel is `mirv_filmmaker takes ...`. `mirv_filmmaker takes hel
 | `loop on\|off` | Play again after the last take ends. Off by default |
 | `status` | The match state, and each bot's health, position, gun, magazine, drift and deaths |
 | `trace on` | One line per bot command in the `mvm_debug` log, against the take |
+| `look <n> off\|you\|take <m>\|here`, `walk <n> off\|you\|take <m>`, `distance <n> <units>` | Directing, for take `n` |
+| `straighten <n>`, `paths on\|off` | Undo the changes to a walk; show the walks in the world |
+| `anim legs on\|off\|all\|status` | Alyx walking; `all` shows it in demos that are not takes too |
 | `demo [name]` | One pass as a GOTV demo |
 | `object add <model.vmdl> [nosolid] [scale]`, `move`, `remove`, `list`, `clear` | A visible, solid server prop that also shows in a demo |
 | `drift <units>` | Snaps a bot back past this distance. Off by default, because a snap is visible |
@@ -147,6 +183,7 @@ Everything in the panel is `mirv_filmmaker takes ...`. `mirv_filmmaker takes hel
 | File | Job |
 | --- | --- |
 | `Filmmaker/Takes/TakesMath.h` | Engine-free: the command rewrite, the scene clock, the file format. `Automation/tests/takes-math-tests.cpp` |
+| `Filmmaker/Takes/TakesSteerMath.h` | Engine-free: steering a directed bot along a trail or a changed walk. Tested in the same file |
 | `Filmmaker/Takes/TakesServer.cpp` | The only door into `server.dll`: signatures, detours, entities |
 | `Filmmaker/Takes/Takes.cpp` | Recording, the pass state machine, objects, settings, commands, panel state |
 | `Filmmaker/Ui/Huds/TakesLineHud.cpp` | The status line at the top of the screen (native UI) |

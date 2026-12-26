@@ -6,7 +6,7 @@
 //
 // The rows are the ones ConfigCameraUi.h builds (value rows, switch rows) and the Render helpers
 // (RenderCommon.h: ChoiceRow, SubCaption, WrapText); the few controls the shared set does not have
-// (the body map, the cause chips, the team player cells, the preview card) are written in
+// (the body map and its list, the team player cells, the preview card) are written in
 // RagdollsPicker.cpp from the same primitives.
 //
 // Engine-free.
@@ -83,7 +83,6 @@ public:
 
 private:
 	void Refresh(const M& m);
-	void SelectClip(const M& m, const std::string& name);
 	const M::Player* SelectedPlayer(const M& m);
 	const M::Clip* FindClip(const M& m, const std::string& name) const;
 	bool Filtering() const;
@@ -98,7 +97,7 @@ private:
 	bool m_open = false;
 	std::string m_playerKey;
 	std::string m_clip;
-	double m_viewStart = 0.0;       // when the clip was last (re)started, for the loop line
+	std::string m_hover;            // the clip under the mouse: the preview shows it first
 	// Filters: indices into the tables in RagdollsPicker.cpp, 0 = All.
 	int m_fSource = 0, m_fStance = 0, m_fWeapon = 0, m_fArea = 0;
 	char m_search[64] = {};

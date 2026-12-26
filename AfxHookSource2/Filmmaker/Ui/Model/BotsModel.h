@@ -25,6 +25,14 @@ struct BotsModel {
 	float recSeconds = 0.0f;         // length of the take being recorded
 	float sceneSeconds = 0.0f;       // where the pass is
 	float lengthSeconds = 0.0f;      // how long the whole scene is
+	// A scene with a bot that walks after someone, or a placed one that looks at someone, has no end of its
+	// own: it plays until Stop (OpenEnded in Takes/TakesMath.h).
+	bool OpenEnded() const {
+		if (loop || demoRecording) return false;
+		for (const Take& t : takes)
+			if (t.enabled && (t.walk != Take::AsRecorded || (t.placedActor && t.look != Take::AsRecorded))) return true;
+		return false;
+	}
 	bool loop = false;
 	bool thirdPerson = false;
 	bool demoRecording = false;      // a pass is being recorded to a demo
@@ -40,7 +48,7 @@ struct BotsModel {
 	// ---- the local actor animation ---------------------------------------------------------------------
 	std::string localAnim;           // the clip playing on you now ("" when none)
 	float localAnimSpeed = 1.0f;
-	bool localAnimUpper = false;     // "Blend with CS walk": the clip plays on the upper body only
+	bool alyxWalk = true;            // Half-Life: Alyx legs on everyone who walks
 	std::string animWeapon = "auto"; // "auto", "keep" or a weapon class
 
 	// The keys the panel names in its hints, as the player has bound them.
@@ -64,8 +72,19 @@ struct BotsModel {
 		std::string animClip;        // the first cue's clip ("" when none)
 		float animSpeed = 1.0f;
 		bool animLoop = false;
+		// Directing it after it was recorded: who it looks at and who it walks after, instead of what was
+		// recorded. The take index is only read for Take (-1: that take is gone).
+		enum Target : int { AsRecorded = 0, You, OtherTake, Spot };
+		int look = AsRecorded, lookTake = -1;
+		int walk = AsRecorded, walkTake = -1;
+		float walkDistance = 120.0f; // units behind whoever it walks after
+		int bends = 0;               // points of its walk pulled aside in Scene
+		bool placedActor = false;    // placed, not recorded: it has no walk of its own
 	};
 	std::vector<Take> takes;
+	bool showPaths = true;           // the walks are drawn in the world
+	bool sceneSaved = false;         // this map has a saved scene file
+	bool takesUnsaved = false;       // the takes changed since the last Save or Load
 
 	// ---- the Player model dropdown ------------------------------------------------------------------
 	struct Agent {

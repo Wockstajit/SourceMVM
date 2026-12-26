@@ -33,6 +33,7 @@ struct NodesModel {
 	bool canvasOpen = false;    // the Panorama graph window's flag; the native section keeps its own
 	std::string preset;         // the starter preset the graph was last loaded from, "" when none
 	int selected = -1;
+	bool edited = false;        // the graph differs from the preset it was loaded from
 	int steps = 0;              // compiled steps
 	std::string note;           // the last refused edit ("that wire would make a loop")
 	unsigned noteSeq = 0;       // advances with every new note

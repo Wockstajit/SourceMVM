@@ -1,6 +1,9 @@
 #include "MvmTest.h"
 
+#include "WorldReady.h"
+
 #include "Movie/ParticleFx.h"
+#include "Takes/Takes.h"          // JoinedMatch: past the team choice
 #include "Ui/Host/NativeUiHost.h" // the native UI's private-match layout is this harness's menu
 
 #include "../WrpConsole.h"
@@ -75,15 +78,20 @@ bool MvmTest_LevelLoaded() {
 }
 
 bool MvmTest_CanUseMenu() {
-	return MvmTest_Active() && MvmTest_LevelLoaded() && !PlayingDemo();
+	return MvmTest_Active() && MvmTest_LevelLoaded() && !PlayingDemo() && WorldReady();
 }
 
 void MvmTest_EnsureArmed() { ArmIfNeeded(); }
 
 bool MvmTest_HandleInsertKey() {
-	if (PlayingDemo() || !MvmTest_LevelLoaded())
+	if (PlayingDemo() || !MvmTest_LevelLoaded() || !Takes::JoinedMatch())
 		return false;
 	ArmIfNeeded();
+	// The menu is up but the mouse is on the player or the camera: Insert means "let me use the menu".
+	if (NativeUi_LiveUp() && !NativeUi_LiveWantsMouse()) {
+		NativeUi_SetLiveCursor(true);
+		return true;
+	}
 	// The native UI's private-match layout (Ui/Host/NativeUiHost.h); it opens holding the mouse.
 	NativeUi_HandleConfigVerb("toggle");
 	return true;
@@ -115,8 +123,10 @@ void MvmTest_RunCommand(int argc, advancedfx::ICommandArgs* args) {
 			advancedfx::Message("mvm_test: loading de_dust2 with bots. Camera + Effects menu opening (Insert toggles).\n");
 		}
 		// Open now when the match is already up; after a map load, once it is.
-		if (MvmTest_CanUseMenu()) NativeUi_HandleConfigVerb("on");
-		else NativeUi_OpenWhenLive();
+		if (map && map[0]) {
+			if (NativeUi_LiveUp()) NativeUi_HandleConfigVerb("off");
+			NativeUi_OpenWhenLive(true);
+		} else if (!NativeUi_HandleConfigVerb("on")) NativeUi_OpenWhenLive(false); // still loading, or no team yet
 		return;
 	}
 
@@ -131,6 +141,10 @@ void MvmTest_RunCommand(int argc, advancedfx::ICommandArgs* args) {
 		const char* verb = argc >= 3 ? args->ArgV(2) : "toggle";
 		if (!MvmTest_CanUseMenu()) {
 			advancedfx::Warning("mvm_test menu: needs a running private match (mvm_test start [map]).\n");
+			return;
+		}
+		if (!Takes::JoinedMatch()) {
+			advancedfx::Warning("mvm_test menu: pick a team first.\n");
 			return;
 		}
 		if (!NativeUi_HandleConfigVerb(verb))

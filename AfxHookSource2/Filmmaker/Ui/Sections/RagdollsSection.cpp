@@ -15,6 +15,7 @@
 // ConfigHudDeathAnimPickerJs.h) with the same controls and the same console lines.
 
 #include "RagdollsUi.h"
+#include "EffectsButtonRow.h"   // ConfirmedButton
 
 namespace Filmmaker {
 namespace Ui {
@@ -167,6 +168,16 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	int Tabs(PanelCtx&, const InspectorTab*& out) override {
+		static const InspectorTab picker[] = {
+			{ TX("Players"), "config.ragdolls.picker.assign" },
+			{ TX("Hit area"), "config.ragdolls.picker.area" },
+			{ TX("Filter"), "config.ragdolls.picker.filter" },
+		};
+		out = m_picker.IsOpen() ? picker : nullptr;
+		return out ? 3 : 0;
+	}
+
 	void Inspector(PanelCtx& c, Column& col) override {
 		if (m_picker.IsOpen()) {
 			m_picker.Inspector(c, col);
@@ -202,6 +213,13 @@ public:
 		s.detail = m_detail.c_str();
 	}
 
+	// Esc in the death animation picker closes the picker, not the editor.
+	bool Escape(PanelCtx& c) override {
+		if (!m_picker.IsOpen()) return false;
+		m_picker.SetOpen(c, false);
+		return true;
+	}
+
 private:
 	static int Selected(PanelCtx& c) { return std::clamp((int)c.Value("config.ragdolls.card", 0.0f), 0, kCardCount - 1); }
 
@@ -216,8 +234,8 @@ private:
 			Tooltip(TF("Carries {0} into the next demo you load. Off, each new demo starts from the defaults.",
 				T("the death animation, nervous system, death-weapon, physics and Method Acting settings")));
 		}
-		const Rect row = col.Row(Surf().controlH);
-		if (Button("resetragdolls", row, T("Reset all ragdoll settings"), ButtonKind::Danger))
+		if (ConfirmedButton(col, "resetragdolls", c.Flag("config.ragdolls.confirmreset", false), T("Reset all ragdoll settings"),
+			T("Reset every ragdoll setting?"), T("Reset all ragdoll settings")))
 			c.act.Run("mirv_filmmaker effects reset ragdolls");
 	}
 

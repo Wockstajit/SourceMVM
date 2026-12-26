@@ -3,8 +3,8 @@
 //
 //   list       the queue of shots and this demo's earlier renders (the JOB column's lower half)
 //   head       the job's status, with START RENDER / CANCEL RENDER at its right
-//   inspector  JOB, RANGE, CAMERA, PASSES, GAME HUD, PER-PLAYER MATTE, KEYING & DEPTH, DESTINATION,
-//              PICTURE, ENCODING, EXTRAS, KILL FEED and WHEN THE RENDER ENDS, one group each
+//   inspector  six sub-tabs (Tabs below), each a group or two or three: Shot, Passes, Matte, HUD, Output
+//              and More
 //
 // The commands are the render handler's (`mirv_filmmaker render ...`, Render/RenderCommand.cpp); the
 // groups are in RenderRangeCamera.cpp, RenderPasses.cpp and RenderOutput.cpp, the shared pieces in
@@ -161,7 +161,7 @@ public:
 			const float clearW = ButtonWidth(T("Clear"));
 			const float goW = row.W() - clearW - gap;
 			if (Button("go", Rect(row.min.x, row.min.y, row.min.x + goW, row.max.y), m.queueRunning ? T("Stop") : T("Render all"),
-				ButtonKind::Primary, !m.queue.empty()))
+				ButtonKind::Plain, !m.queue.empty()))
 				c.act.Run(m.queueRunning ? "mirv_filmmaker render queue stop" : "mirv_filmmaker render queue start");
 			Tooltip(T("Renders every queued shot in turn. While it runs, Stop ends the queue after the current shot."));
 			if (Button("clearQueue", Rect(row.max.x - clearW, row.min.y, row.max.x, row.max.y), T("Clear"), ButtonKind::Quiet,
@@ -214,19 +214,33 @@ public:
 		const float h = S(Surf().controlH);
 		const float y = r.Center().y - h * 0.5f;
 		// One button: Start render while idle, Cancel render while a job runs. A refused Start stays
-		// greyed with the reason in the JOB group; Cancel is always clickable.
+		// greyed with the reason at the top of the panel; Cancel is always clickable.
 		if (Button("start", Rect(r.min.x, y, r.max.x, y + h), m.jobActive ? T("Cancel render") : T("Start render"),
 			m.jobActive ? ButtonKind::Danger : ButtonKind::Primary, m.jobActive || job.canStart))
 			c.act.Run(m.jobActive ? "mirv_filmmaker render cancel" : "mirv_filmmaker render start");
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	int Tabs(PanelCtx&, const InspectorTab*& out) override {
+		static const InspectorTab tabs[] = {
+			{ TX("Shot"), "render.range render.camera render.job", "RANGE" },
+			{ TX("Passes"), "render.passes" },
+			{ TX("Matte"), "render.matte render.keying", "Depth;Green-screen sky" },
+			{ TX("HUD"), "render.hud render.killfeed", "GAME HUD;crosshair;Kill feed" },
+			{ TX("Output"), "render.destination render.picture render.encoding", "codec;Encoder;Bitrate;Quality;Frame rate;MP4;Folder" },
+			{ TX("More"), "render.extras render.done render.blender", "After Effects camera;Blood;BLENDER EXPORT;Play a sound" },
+		};
+		out = tabs;
+		return (int)(sizeof(tabs) / sizeof(tabs[0]));
+	}
+
 	void Inspector(PanelCtx& c, Column& col) override {
 		const JobView job = MakeJobView(c.m);
-		JobGroup(c, col, job);
-		BlenderGroup(c, col);
+		// Why Start render is greyed, on every tab: the button is.
+		WrapText(col, FontRole::Small, job.problem.c_str(), ToneInk(job.problemTone));
 		RangeGroup(c, col, g_local, job);
 		CameraGroup(c, col, g_local);
+		JobGroup(c, col, job);
 		PassesGroup(c, col, g_local);
 		HudGroup(c, col);
 		MatteGroup(c, col);
@@ -237,6 +251,12 @@ public:
 		ExtrasGroup(c, col);
 		KillFeedGroup(c, col);
 		WhenEndsGroup(c, col, g_local);
+		BlenderGroup(c, col);
+		// A take with the HUD in it hides the editor, so say how to stop it: where the HUD is picked and in
+		// the summary, under the rows, so picking a HUD moves nothing.
+		const bool hides = c.m.render.pass.hud != 0 || c.m.render.pass.killFeed;
+		if (hides && (GroupOnTab("render.hud") || GroupOnTab("render.job")))
+			WrapText(col, FontRole::Small, T("The editor hides while this records. Press Esc to cancel."), Ink::Warn);
 	}
 
 	// ------------------------------------------------------------------------------------- status

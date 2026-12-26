@@ -4,7 +4,9 @@
 
 #include <imgui_internal.h>
 
+#include <algorithm>
 #include <cstring>
+#include <string>
 
 namespace Filmmaker {
 namespace Ui {
@@ -34,19 +36,115 @@ Section* FirstSection(Workspace workspace) {
 	return nullptr;
 }
 
+namespace {
+
+const InspectorTab* g_tab = nullptr; // the picked sub-tab while a tabbed inspector draws
+
+// Whether `groups` ("a.b a.c") names `id`.
+bool Names(const char* groups, const char* id) {
+	const size_t n = strlen(id);
+	for (const char* p = groups; (p = strstr(p, id)) != nullptr; p += n)
+		if ((p == groups || p[-1] == ' ') && (p[n] == ' ' || p[n] == '\0')) return true;
+	return false;
+}
+
+// Where the picked tab is kept: by the first group of the first tab and how many there are, so each card of
+// a section, and each set of tabs a card can have, remembers its own ("tab.render.range.6").
+std::string TabKey(const InspectorTab* tabs, int n) {
+	const char* end = strchr(tabs[0].groups, ' ');
+	return "tab." + (end ? std::string(tabs[0].groups, end) : std::string(tabs[0].groups)) + "." + std::to_string(n);
+}
+
+int PickedTab(PanelCtx& c, const InspectorTab* tabs, int n) {
+	const auto it = c.ui.values.find(TabKey(tabs, n));
+	return it != c.ui.values.end() ? std::clamp((int)it->second, 0, n - 1) : 0;
+}
+
+} // namespace
+
+float InspectorTabs(PanelCtx& c, Section& sec, const Rect& area, bool draw) {
+	const InspectorTab* tabs = nullptr;
+	const int n = std::min(sec.Tabs(c, tabs), 12);
+	if (n < 2) return 0.0f;
+	// As many to a line as their names allow, so a long language wraps instead of cutting a tab off.
+	const char* labels[12];
+	float width[12];
+	for (int i = 0; i < n; ++i) {
+		labels[i] = T(tabs[i].label);
+		width[i] = TextSize(FontRole::SmallStrong, labels[i]).x + S(16.0f);
+	}
+	const float room = area.W() - S(4.0f), lineH = S(Metric::SegH), gap = S(4.0f);
+	const int picked = PickedTab(c, tabs, n);
+	float y = area.min.y;
+	for (int from = 0; from < n;) {
+		int to = from + 1;
+		for (float w = width[from]; to < n && w + width[to] <= room; ++to) w += width[to];
+		if (draw) {
+			int value = picked >= from && picked < to ? picked - from : -1;
+			ImGui::PushID(from);
+			if (Segmented("tabs", Rect(area.min.x, y, area.max.x, y + lineH), labels + from, to - from, value)) {
+				c.ui.values[TabKey(tabs, n)] = (float)(from + value);
+				c.ui.Touch();
+			}
+			ImGui::PopID();
+		}
+		y += lineH + gap;
+		from = to;
+	}
+	return y - area.min.y + S(8.0f);
+}
+
+const char* BeginTabs(PanelCtx& c, Section& sec) {
+	const InspectorTab* tabs = nullptr;
+	const int n = sec.Tabs(c, tabs);
+	if (n < 2) return "inspector";
+	g_tab = &tabs[PickedTab(c, tabs, n)];
+	return g_tab->groups;
+}
+
+void EndTabs() { g_tab = nullptr; }
+
+bool GroupOnTab(const char* id) { return !g_tab || Names(g_tab->groups, id); }
+
+void ShowGroup(PanelCtx& c, const char* id) {
+	c.Flag(id, false) = true;
+	for (Section* s : Sections()) {
+		const InspectorTab* tabs = nullptr;
+		const int n = s->Tabs(c, tabs);
+		for (int i = 0; n >= 2 && i < n; ++i)
+			if (Names(tabs[i].groups, id)) c.ui.values[TabKey(tabs, n)] = (float)i;
+	}
+	c.ui.Touch();
+}
+
+void ShowTabFor(PanelCtx& c, Section& sec, const char* word) {
+	const InspectorTab* tabs = nullptr;
+	const int n = sec.Tabs(c, tabs);
+	const std::string want = std::string(";") + word + ";";
+	for (int i = 0; n >= 2 && i < n; ++i) {
+		const std::string words = std::string(";") + tabs[i].label + ";" + (tabs[i].find ? tabs[i].find : "") + ";";
+		if (words.find(want) == std::string::npos) continue;
+		c.ui.values[TabKey(tabs, n)] = (float)i;
+		c.ui.Touch();
+		return;
+	}
+}
+
 bool Group(PanelCtx& c, Column& col, const char* id, const char* title, bool primary, const char* summary) {
-	bool& open = c.Flag(id, primary);
+	if (!GroupOnTab(id)) return false;
 	// Each group lines its own rows up, so opening one with longer labels moves nothing in the others.
 	col.LabelScope(id);
-	if (CurrentScope().layout == Layout::Studio) {
-		if (SectionHeader(id, col, title, open, summary, true)) c.ui.Touch();
-		return open;
+	if (g_tab) {
+		if (strchr(g_tab->groups, ' ')) GroupCaption(col, title);
+		else col.Gap(4.0f);
+		return true;
 	}
 	if (primary) {
 		GroupCaption(col, title);
 		return true;
 	}
-	// Viewfinder's drawer: a quiet row that opens the group in place.
+	bool& open = c.Flag(id, false);
+	// The drawer: a quiet row that opens the group in place.
 	col.Gap(6.0f);
 	const Rect r = col.Take(38.0f);
 	ImDrawList* dl = ImGui::GetWindowDrawList();

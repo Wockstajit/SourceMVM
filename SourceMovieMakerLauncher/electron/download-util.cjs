@@ -32,10 +32,49 @@ function defaultUserAgent() {
   return 'SourceMovieMaker';
 }
 
+// A network that stops answering must end in a message, not an endless wait.
+const FETCH_TIMEOUT_MS = 15000;
+const STALL_TIMEOUT_MS = 30000;
+const STALLED_MESSAGE = 'The download stopped responding. Check your internet connection and try again.';
+const NO_ANSWER_MESSAGE = 'The server stopped responding. Check your internet connection and try again.';
+
+// Raced rather than left to the abort signal alone: Electron's fetch does not reliably fail a
+// body that is already being read when its request is aborted.
+function withDeadline(promise, ms, controller, message) {
+  let timer;
+  const deadline = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(message));
+      controller.abort();
+    }, ms);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
+/** Fetch plus reading the body (`read(response)`), as one request with one deadline. */
+function fetchWithTimeout(fetchFn, url, init, read, timeoutMs = FETCH_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const request = (async () => read(await fetchFn(url, { ...init, signal: controller.signal })))();
+  return withDeadline(request, timeoutMs, controller, NO_ANSWER_MESSAGE);
+}
+
+/** A failure in words a video maker can act on, without a trailing full stop. */
+function plainReason(error) {
+  const text = String((error && error.message) || error);
+  if (/ENOTFOUND|EAI_AGAIN|ENETUNREACH|ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/.test(text)) {
+    return 'there is no internet connection';
+  }
+  if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|ERR_CONNECTION|ERR_TIMED_OUT|stopped responding/.test(text)) {
+    return 'the server did not answer';
+  }
+  if (/ENOSPC/.test(text)) return 'the disk is full';
+  return text.replace(/\.+\s*$/, '');
+}
+
 /**
  * Stream a URL to disk, following redirects, computing its SHA-256 digest and reporting progress.
  * `opts` may be a progress callback `(received, declared) => void` or an options object:
- * `{ onProgress, fetch, userAgent, headers, signal }`.
+ * `{ onProgress, fetch, userAgent, headers, signal, stallMs }`. Fails after `stallMs` without a byte.
  */
 async function downloadToFile(url, destPath, opts = {}) {
   const options = typeof opts === 'function' ? { onProgress: opts } : (opts || {});
@@ -44,10 +83,12 @@ async function downloadToFile(url, destPath, opts = {}) {
   if (!headers['User-Agent'] && !headers['user-agent']) {
     headers['User-Agent'] = options.userAgent || defaultUserAgent();
   }
-  const init = { redirect: 'follow', headers };
-  if (options.signal) init.signal = options.signal;
+  const stallMs = options.stallMs || STALL_TIMEOUT_MS;
+  const controller = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+  const init = { redirect: 'follow', headers, signal };
 
-  const response = await fetchFn(url, init);
+  const response = await withDeadline(fetchFn(url, init), stallMs, controller, STALLED_MESSAGE);
   if (!response.ok) {
     throw new Error(`Download failed: ${response.status} ${response.statusText}.`);
   }
@@ -56,13 +97,20 @@ async function downloadToFile(url, destPath, opts = {}) {
   const handle = await fsp.open(destPath, 'w');
   let received = 0;
   try {
-    for await (const chunk of response.body) {
-      const buffer = Buffer.from(chunk);
+    const chunks = (async function* stream() { yield* response.body; }());
+    for (;;) {
+      // Timed per chunk, so a slow download keeps going and only a silent one fails.
+      const { value, done } = await withDeadline(chunks.next(), stallMs, controller, STALLED_MESSAGE);
+      if (done) break;
+      const buffer = Buffer.from(value);
       await handle.writeFile(buffer);
       hash.update(buffer);
       received += buffer.length;
       if (options.onProgress) options.onProgress(received, declared);
     }
+  } catch (error) {
+    controller.abort();
+    throw error;
   } finally {
     await handle.close();
   }
@@ -100,4 +148,6 @@ module.exports = {
   downloadToFile,
   extractZip,
   writeJsonAtomic,
+  fetchWithTimeout,
+  plainReason,
 };

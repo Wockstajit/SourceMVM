@@ -32,6 +32,22 @@ add_executable(DemoHelperProcessTests ../Automation/tests/demo-helper-process-te
 target_compile_features(DemoHelperProcessTests PRIVATE cxx_std_17)
 add_test(NAME DemoHelperProcessTests COMMAND DemoHelperProcessTests)
 
+add_executable(DemoInfoCacheTests
+    ../Automation/tests/demo-info-cache-tests.cpp
+    Filmmaker/Demo/DemoInfoHelper.cpp
+    Filmmaker/Platform/JsonParser.cpp
+)
+target_compile_features(DemoInfoCacheTests PRIVATE cxx_std_17)
+add_test(NAME DemoInfoCacheTests COMMAND DemoInfoCacheTests)
+
+add_executable(PlaybackLoopMathTests ../Automation/tests/playback-loop-math-tests.cpp)
+target_compile_features(PlaybackLoopMathTests PRIVATE cxx_std_17)
+add_test(NAME PlaybackLoopMathTests COMMAND PlaybackLoopMathTests)
+
+add_executable(PovBlendMathTests ../Automation/tests/pov-blend-math-tests.cpp)
+target_compile_features(PovBlendMathTests PRIVATE cxx_std_17)
+add_test(NAME PovBlendMathTests COMMAND PovBlendMathTests)
+
 add_executable(MapDataTests ../Automation/tests/map-data-tests.cpp)
 target_link_libraries(MapDataTests PRIVATE MapData)
 add_test(NAME MapDataTests COMMAND MapDataTests)
@@ -191,12 +207,33 @@ add_executable(CameraExportMathTests
 target_compile_features(CameraExportMathTests PRIVATE cxx_std_17)
 add_test(NAME CameraExportMathTests COMMAND CameraExportMathTests)
 
+add_executable(EconExtrasMathTests
+    ../Automation/tests/econ-extras-math-tests.cpp
+    Filmmaker/Cosmetics/EconExtrasMath.h
+)
+target_compile_features(EconExtrasMathTests PRIVATE cxx_std_17)
+add_test(NAME EconExtrasMathTests COMMAND EconExtrasMathTests)
+
 add_executable(TakesMathTests
     ../Automation/tests/takes-math-tests.cpp
     Filmmaker/Takes/TakesMath.h
 )
 target_compile_features(TakesMathTests PRIVATE cxx_std_17)
 add_test(NAME TakesMathTests COMMAND TakesMathTests)
+
+add_executable(FigureMathTests
+    ../Automation/tests/figure-math-tests.cpp
+    Filmmaker/Ui/UiFigureMath.h
+)
+target_compile_features(FigureMathTests PRIVATE cxx_std_17)
+add_test(NAME FigureMathTests COMMAND FigureMathTests)
+
+add_executable(WorldReadyMathTests
+    ../Automation/tests/world-ready-math-tests.cpp
+    Filmmaker/WorldReadyMath.h
+)
+target_compile_features(WorldReadyMathTests PRIVATE cxx_std_17)
+add_test(NAME WorldReadyMathTests COMMAND WorldReadyMathTests)
 
 # --- Camera, keyframes, graph & animation core ---
 
@@ -290,6 +327,13 @@ add_executable(ActorAnimationsMathTests
 )
 target_compile_features(ActorAnimationsMathTests PRIVATE cxx_std_17)
 add_test(NAME ActorAnimationsMathTests COMMAND ActorAnimationsMathTests)
+
+add_executable(ActorLegsMathTests
+    ../Automation/tests/actor-legs-math-tests.cpp
+    Filmmaker/Takes/ActorLegsMath.h
+)
+target_compile_features(ActorLegsMathTests PRIVATE cxx_std_17)
+add_test(NAME ActorLegsMathTests COMMAND ActorLegsMathTests)
 
 add_executable(DeathAnimationsMathTests
     ../Automation/tests/death-animations-math-tests.cpp

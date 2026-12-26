@@ -18,7 +18,7 @@ const ffmpegTool = require('./ffmpeg-tool.cjs');
 const dlssTool = require('./dlss-tool.cjs');
 const { createUpdateService } = require('./update-service.cjs');
 const { findCs2Processes, installBlocker } = require('./cs2-process.cjs');
-const { writeJsonAtomic } = require('./download-util.cjs');
+const { writeJsonAtomic, plainReason } = require('./download-util.cjs');
 const { runLaunchHost } = require('./launch-host.cjs');
 const blender = require('./blender-export.cjs');
 const { resetSavesIfNeeded, SAVE_EPOCH } = require('./save-reset.cjs');
@@ -35,6 +35,10 @@ let blenderExporting = false;
 let exportCancelFile = '';
 let updateService = null;
 let cachedSteamInstallPath = null;
+// What closing the window would cut short, besides a launch or an export: installs the user
+// started (installsRunning) and the runtime install a start or update check runs (payloadBusy).
+let installsRunning = 0;
+let payloadBusy = false;
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -181,7 +185,9 @@ function loadSettings() {
   } catch {
     current = { ...defaults };
   }
-  if (!current.cs2Exe) current.cs2Exe = detectCs2Exe() || '';
+  // A saved path goes stale when the Steam library moves. Keep it only if nothing else is found,
+  // so the window can still show which file is missing.
+  if (!current.cs2Exe || !fs.existsSync(current.cs2Exe)) current.cs2Exe = detectCs2Exe() || current.cs2Exe;
   return current;
 }
 
@@ -582,11 +588,83 @@ async function assertCs2Closed(action) {
 }
 
 function sendUpdateStatus(payload) {
+  // These states mean the runtime work of this check is over, however it ended.
+  if (['ready', 'error', 'waiting'].includes(payload.state)) payloadBusy = false;
   sendToWindow('update-status', payload);
 }
 
 function sendPayloadStatus(payload) {
+  payloadBusy = payload.state === 'downloading' || payload.state === 'installing';
   sendToWindow('payload-status', payload);
+}
+
+// Why closing now needs a question, or '' when nothing would be cut short.
+function closeWarning() {
+  const update = updateService ? updateService.getStatus().state : '';
+  // The updater closes the window itself to install.
+  if (update === 'installing') return '';
+  if (blenderExporting) {
+    return exportCancelFile
+      ? 'A Blender export is still running. Closing cancels it.'
+      : 'A GLB export is still running. It may carry on in the background.';
+  }
+  if (launchInProgress) return 'CS2 is still starting. Closing now can leave it running without SOURCE:MVM.';
+  if (installsRunning > 0 || payloadBusy || ['available', 'downloading', 'downloaded'].includes(update)) {
+    return 'An install or download is still running. Closing stops it.';
+  }
+  return '';
+}
+
+function cancelExportOnExit() {
+  if (!exportCancelFile) return;
+  try {
+    fs.writeFileSync(exportCancelFile, 'cancel');
+  } catch {
+    // Quitting anyway; nothing else can tell the export to stop.
+  }
+}
+
+function guardWindowClose(window) {
+  let asking = false;
+  let confirmed = false;
+  window.on('close', (event) => {
+    const warning = confirmed ? '' : closeWarning();
+    if (!warning) return;
+    event.preventDefault();
+    if (asking) return;
+    asking = true;
+    void dialog.showMessageBox(window, {
+      type: 'warning',
+      title: 'SOURCE:MVM',
+      message: 'Close SOURCE:MVM?',
+      detail: warning,
+      buttons: ['Keep open', 'Close anyway'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    }).then(({ response }) => {
+      asking = false;
+      if (response !== 1) return;
+      confirmed = true;
+      cancelExportOnExit();
+      app.quit();
+    });
+  });
+  // Windows is shutting down or signing out: never hold it up with a question.
+  window.on('session-end', () => {
+    confirmed = true;
+    cancelExportOnExit();
+  });
+}
+
+// The window only ever shows the launcher. Links leave through shell.openExternal in the main
+// process, so nothing needs to navigate or open a window, and a dropped file must not replace the UI.
+function lockNavigation(contents) {
+  contents.on('will-navigate', (event, url) => {
+    // Vite reloads the live preview by navigating to the page it is already on.
+    if (url !== contents.getURL()) event.preventDefault();
+  });
+  contents.setWindowOpenHandler(() => ({ action: 'deny' }));
 }
 
 function sendFfmpegStatus(payload) {
@@ -626,6 +704,7 @@ function configureUpdater() {
     automaticUpdates: () => Boolean(settings && settings.autoUpdate),
     log: message => console.warn(message),
     canInstall: checkCs2InstallBlocker,
+    isGameRunning: async () => ((await findCs2Processes()).ids?.length || 0) > 0,
     loadReleases: async () => {
       const url = `https://api.github.com/repos/${runtimePayload.RELEASE_OWNER}/${runtimePayload.RELEASE_REPO}/releases?per_page=20`;
       const response = await net.fetch(url, { signal: AbortSignal.timeout(15000), headers: {
@@ -644,6 +723,7 @@ function configureUpdater() {
       // A runtime or FX update the launcher closed part way through is put right first, bundled
       // or thin and online or not, so the checks below see the install that is really there.
       await runtimePayload.recoverInterruptedInstalls();
+      let downloadError = null;
       if (runtimePayload.isBundled()) {
         await runtimePayload.installBundled(sendPayloadStatus);
         // Hook-only fixes ship as a runtime hotfix on this version's release, not a new installer.
@@ -664,6 +744,7 @@ function configureUpdater() {
           if (check.state === 'outdated') await runtimePayload.installPayload(sendPayloadStatus);
         } catch (error) {
           console.warn('runtime payload check failed:', error);
+          downloadError = error;
         }
       }
       await linkFfmpegToRuntime();
@@ -672,7 +753,12 @@ function configureUpdater() {
       const injector = settings.injectorPath
         || runtimeCandidate(path.join('x64', 'injector.exe'), settings.runtimeRoot);
       if (!fs.existsSync(hook) || !fs.existsSync(injector)) {
-        throw new Error('No runtime is installed yet. Press INSTALL RUNTIME to download it (internet needed), or install the complete setup exe.');
+        const missing = new Error(downloadError
+          ? `No runtime is installed yet, and the download failed: ${plainReason(downloadError)}.`
+          : 'No runtime is installed yet. Press INSTALL RUNTIME to download it (internet needed), or install the complete setup exe.');
+        // Nothing was tried: the update service adds why, if its check could not reach the server.
+        missing.needsDownload = !downloadError;
+        throw missing;
       }
     },
   });
@@ -814,6 +900,8 @@ function createWindow() {
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
+  guardWindowClose(mainWindow);
+  lockNavigation(mainWindow.webContents);
 }
 
 // One launcher window at a time: a second start (double-click, Start menu) brings the open one to
@@ -841,6 +929,8 @@ function registerIpc() {
   ipcMain.handle('paths:resolved', (_event, candidate) => resolvedPaths(candidate));
   ipcMain.handle('paths:sizes', (_event, targets) => pathSizes(targets));
   ipcMain.handle('path:reveal', (_event, target) => revealPath(target));
+  // Fixed path: selects launch.log, or opens the data folder before the first launch attempt.
+  ipcMain.handle('log:reveal', () => revealPath(path.join(app.getPath('userData'), 'launch.log')));
   // Fixed URL: the renderer never supplies one.
   ipcMain.handle('link:hctracker', () => shell.openExternal('https://www.hctracker.com/'));
   ipcMain.handle('settings:get', () => settings);
@@ -984,6 +1074,7 @@ function registerIpc() {
     return result.canceled ? '' : result.filePaths[0];
   });
   ipcMain.handle('dlss:install', async (_event, options) => {
+    installsRunning++;
     try {
       await assertCs2Closed('install DLSS 5');
       return await dlssTool.install({
@@ -996,6 +1087,8 @@ function registerIpc() {
       });
     } catch (error) {
       return { error: error.message, code: error.code || '' };
+    } finally {
+      installsRunning--;
     }
   });
   ipcMain.handle('dlss:uninstall', async () => {
@@ -1030,6 +1123,9 @@ function registerIpc() {
     launchInProgress = true;
     try {
       settings = saveSettings(next);
+      // A CS2 started some other way has no hook, and Steam runs only one. A failed process
+      // listing does not block the launch.
+      if ((await findCs2Processes()).ids?.length) throw new Error('CS2 is already running. Close it, then press GO.');
       return await launchWithSettings(settings, undefined, [], true);
     } finally { launchInProgress = false; }
   });
@@ -1062,6 +1158,7 @@ function registerIpc() {
     return { ok: true, path: chosen, version };
   });
   ipcMain.handle('ffmpeg:install', async (_event, options) => {
+    installsRunning++;
     try {
       const result = await ffmpegTool.install(sendFfmpegStatus);
       await linkFfmpegToRuntime();
@@ -1073,6 +1170,8 @@ function registerIpc() {
     } catch (error) {
       sendFfmpegStatus({ state: 'error', message: error.message });
       return { ok: false, message: error.message };
+    } finally {
+      installsRunning--;
     }
   });
   // Adopt an ffmpeg the user installed themselves: re-detect and point the hook at it.
@@ -1095,6 +1194,7 @@ function registerIpc() {
     }
   });
   ipcMain.handle('payload:install', async (_event, only) => {
+    installsRunning++;
     try {
       await assertCs2Closed('install the runtime');
       const result = await runtimePayload.installPayload(sendPayloadStatus, only);
@@ -1105,6 +1205,8 @@ function registerIpc() {
     } catch (error) {
       sendPayloadStatus({ state: 'error', message: error.message });
       return { state: 'error', message: error.message, local: runtimePayload.localStatus() };
+    } finally {
+      installsRunning--;
     }
   });
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "EconExtrasMath.h"
+
 #include <string>
 
 class CEntityInstance;
@@ -26,6 +28,14 @@ struct EconFinish {
 // False when the item is unpainted or cannot be read.
 bool ReadEconEntityFinish(CEntityInstance* entity, EconFinish& out);
 bool ReadPawnGloveFinish(CEntityInstance* pawn, EconFinish& out);
+
+// The stickers, charm, StatTrak count and name tag a weapon entity carries, painted or not.
+// False when it carries none of them or cannot be read.
+struct EconItemExtras {
+	EconExtras extras;
+	char nameTag[161] = "";
+};
+bool ReadEconEntityExtras(CEntityInstance* entity, EconItemExtras& out);
 
 // pawnIndex -> full loadout JSON (weapons/gloves/agent model + active-weapon pickup info) for the
 // CUSTOMIZE modal. Returns the literal string "null" if pawnIndex isn't a valid player pawn.

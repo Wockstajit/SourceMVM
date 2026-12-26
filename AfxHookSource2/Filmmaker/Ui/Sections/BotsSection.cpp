@@ -120,6 +120,28 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	int Tabs(PanelCtx& c, const InspectorTab*& out) override {
+		static const InspectorTab takes[] = {
+			{ TX("Takes"), "config.bots.takes.play config.bots.takes.list", "Record and play" },
+			{ TX("Selected take"), "config.bots.takes.take config.bots.takes.direct" },
+		};
+		static const InspectorTab playback[] = {
+			{ TX("Playback"), "config.bots.playback.rules" },
+			{ TX("Scene file"), "config.bots.playback.file config.bots.playback.demo" },
+		};
+		static const InspectorTab actors[] = {
+			{ TX("Animations"), "config.bots.anims.clip config.bots.anims.browse" },
+			{ TX("Timing"), "config.bots.anims.timing" },
+			{ TX("Actor tools"), "config.bots.actors.tools" },
+		};
+		switch (SelectedCard(c)) {
+		case kTakes: out = takes; return 2;
+		case kPlayback: out = playback; return 2;
+		case kActors: out = actors; return 3;
+		default: out = nullptr; return 0;
+		}
+	}
+
 	void Inspector(PanelCtx& c, Column& col) override {
 		switch (SelectedCard(c)) {
 		case kTakes: TakesCard(c, col); break;
@@ -135,10 +157,11 @@ public:
 		const BotsModel& m = c.m.bots;
 		s.mode = T("Bots");
 		s.badge = m.recording ? T("Recording") : (m.phase == "playing" ? T("Playing") : nullptr);
-		m_headline = m.available ? StatusSentence(m) : std::string(T("Bots need a private match. They can't join a demo."));
+		// The headline does not wrap, so it takes the state's word; the sentence goes on the detail line.
+		m_headline = m.available ? StateLabel(m) : std::string();
 		s.headline = m_headline.c_str();
 		s.headlineNote = nullptr;
-		m_detail = TakesSummary(m);
+		m_detail = m.available ? TakesSummary(m) + kDot + StatusSentence(m) : std::string(T("Bots need a private match. They can't join a demo."));
 		if (!m.localAnim.empty()) m_detail += std::string(kDot) + TF("Playing: {0}", m.localAnim.c_str());
 		s.detail = m_detail.c_str();
 	}

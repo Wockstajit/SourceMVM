@@ -96,6 +96,18 @@ struct SceneEditorModel {
 	int playheadTick = 0;
 	int lengthTicks = 64;
 	bool rotate = false;                // the gizmo turns (false: it moves)
+	// The gizmo's third mode: pulling the selected take's walk aside.
+	bool pathMode = false;
+	bool pathEditable = false;          // the selected track is a recorded walk
+	int pathBends = 0;                  // points pulled aside
+	bool pathSelected = false;          //   ... one of them is selected
+	float pathFastest = 0.0f;           // units a second where the changed walk is fastest
+	std::vector<Pt> pathLine;           // the walk on screen
+	struct PathMark { Pt at; bool selected = false; };
+	std::vector<PathMark> pathMarks;    // its pulled points
+	// Faster than anyone runs: the bot cuts the corner and falls behind there.
+	static constexpr float kFastestRun = 250.0f;
+	bool PathTooFast() const { return pathBends > 0 && pathFastest > kFastestRun * 1.04f; }
 	bool graphView = false;             // the timeline shows the curve
 	Channel channel = Channel::HeightZ;
 	Sel selKind = Sel::None;
@@ -104,6 +116,8 @@ struct SceneEditorModel {
 	bool dragging = false;              // a gizmo drag runs in the backend
 	bool dragTurn = false;              //   ... on the yaw ring
 	std::vector<Track> tracks;
+	bool sceneSaved = false;            // this map has a saved scene file
+	bool takesUnsaved = false;          // the takes changed since the last Save or Load
 	Gizmo trackGizmo;
 	Graph graph;
 	std::vector<Clip> catalog;          // empty until asked for

@@ -87,15 +87,15 @@ void WeaponBob::SetEnabled(bool on) {
 
 void WeaponBob::ResetSettings() {
 	m_enabled = false;
-	m_amount = 100.0;
-	m_sway = 100.0;
-	m_tilt = 100.0;
-	m_lookSway = 100.0;
-	m_inertia = 100.0;
-	m_idle = 100.0;
-	m_cameraShare = 12.0;
-	m_stepSync = 60.0;
-	m_rate = 100.0;
+	m_amount = kDefaultAmount;
+	m_sway = kDefaultSway;
+	m_tilt = kDefaultTilt;
+	m_lookSway = kDefaultLookSway;
+	m_inertia = kDefaultInertia;
+	m_idle = kDefaultIdle;
+	m_cameraShare = kDefaultCameraShare;
+	m_stepSync = kDefaultStepSync;
+	m_rate = kDefaultRate;
 	for (int i = 0; i < 7; ++i) m_profiles[i] = WeaponBobProfileFor((WeaponBobClass)i);
 	Reset();
 }
@@ -107,9 +107,9 @@ bool WeaponBob::SettingsAreDefault() const {
 	// needed it. What the card shows is what the card's Reset must answer for.
 	if (!WeaponPivotBobRef().IsDefault()) return false;
 	if (RecoilPivotMarkerRef().Enabled(WeaponPivotOwner::Bob)) return false;
-	return !m_enabled && m_amount == 100.0 && m_sway == 100.0 && m_tilt == 100.0
-		&& m_lookSway == 100.0 && m_inertia == 100.0 && m_idle == 100.0
-		&& m_cameraShare == 12.0 && m_stepSync == 60.0 && m_rate == 100.0;
+	return !m_enabled && m_amount == kDefaultAmount && m_sway == kDefaultSway && m_tilt == kDefaultTilt
+		&& m_lookSway == kDefaultLookSway && m_inertia == kDefaultInertia && m_idle == kDefaultIdle
+		&& m_cameraShare == kDefaultCameraShare && m_stepSync == kDefaultStepSync && m_rate == kDefaultRate;
 }
 
 void WeaponBob::SetAmount(double percent) { m_amount = Clamp(percent, 0.0, 150.0); }

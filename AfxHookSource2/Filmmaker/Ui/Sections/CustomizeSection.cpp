@@ -145,6 +145,15 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	int Tabs(PanelCtx&, const InspectorTab*& out) override {
+		static const InspectorTab tabs[] = {
+			{ TX("Loadout"), "camera.customize.loadout camera.customize.picker", "Agents;Knife;Gloves;skins;OG viewmodel" },
+			{ TX("All players"), "camera.customize.agents" },
+		};
+		out = tabs;
+		return 2;
+	}
+
 	void Inspector(PanelCtx& c, Column& col) override {
 		Sync(c, m_state);
 		const CM& m = c.m.customize;
@@ -160,15 +169,15 @@ public:
 			if (Group(c, col, "camera.customize.loadout", T("Loadout"), true, summary)) LoadoutRows(c, col, m_state);
 			if (IsBot(p)) {
 				col.Gap(6.0f);
-				NoteRow(col, T("A bot\xE2\x80\x99s loadout can\xE2\x80\x99t be changed. All players below still changes its agent."), Ink::Soft);
+				NoteRow(col, T("A bot\xE2\x80\x99s loadout can\xE2\x80\x99t be changed. The All players tab still changes its agent."), Ink::Soft);
 			} else {
 				const CM::Item* it = Selected(m, m_state, ActiveSlot(c));
 				if (Group(c, col, "camera.customize.picker", PickerTitle(c, m_state), true, it ? it->name.c_str() : nullptr)) {
 					PickerControls(c, col, m_state);
-					// The list takes the room the rest leaves, so the wear, the apply bar and All players' header
-					// stay in view. Studio's inspector has a set height; Viewfinder's card grows to its content,
-					// so there the room is what a card under the command bar and over the timeline gets.
-					const float below = WearBlockHeight(c, m_state) + kApplyBarH + (vf ? 0.0f : Metric::SectionH + 4.0f) + 12.0f;
+					// The list takes the room the rest leaves, so the wear and the apply bar stay in view.
+					// Studio's inspector has a set height; Viewfinder's card grows to its content, so there the
+					// room is what a card under the command bar and over the timeline gets.
+					const float below = WearBlockHeight(c, m_state) + kApplyBarH + 12.0f;
 					const float body = vf ? ImGui::GetIO().DisplaySize.y / Scale() - 470.0f : col.Area().H() / Scale();
 					const float room = body - col.Used() / Scale() - below + (vf ? 0.0f : m_fit);
 					const float listH = std::clamp(room, 4.0f * 32.0f + 8.0f, 16.0f * 32.0f + 8.0f);
@@ -181,24 +190,34 @@ public:
 		}
 
 		// For every player at once: these write straight away, like Reset (no staging for ten players).
-		const bool agentsOpen = Group(c, col, "camera.customize.agents", T("All players"), false, T("Agents"));
-		const float usedToHeader = col.Used();
-		if (agentsOpen) {
+		if (Group(c, col, "camera.customize.agents", T("All players"), false, T("Agents"))) {
 			NoteRow(col, T("These change every player right away, bots included."));
 			const char* labels[2] = { T("Randomize agents"), T("Apply agent to all players") };
 			const char* tips[2] = { T("Give every player a different agent from their own team."),
 				T("Put the selected agent on every player of the matching team.") };
 			const bool enabled[2] = { !m.catalog[CM::Agent].empty(), p != nullptr };
-			const int b = FitButtonRow(col, "agents", nullptr, labels, 2, nullptr, enabled, tips);
-			if (b == 0) RandomizeAgents(c);
-			if (b == 1) AgentToAll(c, m_state);
+			// Ten players change at once, so both ask first. asking: -1 no, else the button's index.
+			float& asking = c.Value("camera.customize.confirmagents", -1.0f);
+			if (asking >= 0.0f && !enabled[asking >= 1.0f]) asking = -1.0f;
+			if (asking >= 0.0f) {
+				const int which = asking >= 1.0f;
+				const int r = ConfirmRow(col, "agentsconfirm", T("Change the agent on every player?"), labels[which]);
+				if (r == 1) {
+					if (which == 0) RandomizeAgents(c);
+					else AgentToAll(c, m_state);
+				}
+				if (r != 0) asking = -1.0f;
+			} else {
+				const int b = FitButtonRow(col, "agents", nullptr, labels, 2, nullptr, enabled, tips);
+				if (b >= 0) asking = (float)b;
+			}
 		}
 
 		// The estimate of what follows the list is close, not exact (wrapped text, a translation): what
-		// the inspector over- or undershot by, up to All players' header, trims or grows the list next
-		// frame. An inspector that overflows by a few px would take the wheel from the list.
+		// the inspector over- or undershot by trims or grows the list next frame. An inspector that
+		// overflows by a few px would take the wheel from the list.
 		if (fitList) {
-			const float slack = (col.Area().H() - usedToHeader) / Scale() - 12.0f;
+			const float slack = (col.Area().H() - col.Used()) / Scale() - 12.0f;
 			m_fit = std::clamp(m_fit + slack, -160.0f, 160.0f);
 		}
 	}
@@ -219,7 +238,9 @@ public:
 
 	int Shortcuts(PanelCtx&, const Shortcut*& out) override {
 		static const Shortcut keys[] = {
-			{ { "\xE2\x86\x91 \xE2\x86\x93" }, 1, TX("Step through the list while searching") },
+			// The arrows step through the list while searching. One short line each: the rows do not wrap.
+			{ { "\xE2\x86\x91" }, 1, TX("Previous") },
+			{ { "\xE2\x86\x93" }, 1, TX("Next") },
 			{ { "Esc" }, 1, TX("Clear the search") },
 		};
 		out = keys;
@@ -241,8 +262,11 @@ public:
 		return false;
 	}
 
-	// What was not applied is dropped when the section stops showing.
-	void Leave(PanelCtx&) override { Discard(m_state); }
+	// What was not applied waits for the player until the section shows again.
+	void Leave(PanelCtx& c) override {
+		Stash(c.m.customize, m_state);
+		Discard(m_state);
+	}
 
 private:
 	static const char* Own(std::string& slot, const std::string& text) {

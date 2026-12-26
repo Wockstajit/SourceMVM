@@ -29,6 +29,21 @@ const (
 	svcUpdateStringTable = 45
 )
 
+// A compressed frame states its own decoded size and snappy.Decode allocates that much before it
+// reads any data, so a broken demo can ask for 4 GiB. Real frames are a few MiB.
+const maxDecodedFrame = 256 << 20
+
+func decodeFrame(dst, raw []byte) ([]byte, error) {
+	n, err := snappy.DecodedLen(raw)
+	if err != nil {
+		return nil, err
+	}
+	if n > maxDecodedFrame {
+		return nil, fmt.Errorf("decoded frame too large: %d", n)
+	}
+	return snappy.Decode(dst, raw)
+}
+
 type fastMetaResult struct {
 	OK              bool        `json:"ok"`
 	V               int         `json:"v"`
@@ -113,7 +128,7 @@ func decodeDemoFrameAt(f *os.File, off *int64) (baseCmd uint64, tick int32, payl
 	}
 	*off += int64(size)
 	if cmd&demIsCompressed != 0 {
-		raw, err = snappy.Decode(nil, raw)
+		raw, err = decodeFrame(nil, raw)
 		if err != nil {
 			return 0, 0, nil, err
 		}
@@ -359,7 +374,7 @@ func runFastMeta(path string) {
 					break
 				}
 				if cmd&demIsCompressed != 0 {
-					dec, derr := snappy.Decode(scratch, raw)
+					dec, derr := decodeFrame(scratch, raw)
 					if derr != nil {
 						continue
 					}

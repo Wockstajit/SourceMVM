@@ -12,13 +12,16 @@ set of panels:
   dragged, and their places are saved. A drag keeps the whole card on screen. Double-click a card's
   grip to put it back.
 
-Both layouts can be resized. In Studio, drag the inspector's left edge to make it wider or narrower,
-and drag the timeline's top edge to make it taller or shorter. In Viewfinder, drag the inspector
-card's left edge. Double-click an edge to go back to the default size. The sizes are saved with the
-other UI settings (`studio.inspW`, `studio.timelineH`, `vf.inspW`).
+Both layouts can be resized. In Studio, drag the inspector's left edge or the outliner's right edge
+to make that column wider or narrower, and drag the timeline's top edge to make it taller or shorter.
+The game picture shrinks and stays centred between the columns. In Viewfinder, drag the inspector
+card's left edge or the list flyout's edge. Double-click an edge to go back to the default size. The
+sizes are saved with the other UI settings (`studio.inspW`, `studio.listW`, `studio.timelineH`,
+`vf.inspW`, `vf.listW`).
 
 `mirv_filmmaker layout studio|viewfinder|toggle` switches them, and so do the top bar and the command
-bar. A switch changes only where things are drawn. Every value, open group and selection stays.
+bar. A switch changes only where things are drawn. Every value, picked tab, open group and selection
+stays.
 
 Both timelines mark the demo's kills from the demo scan. A filled green dot is a kill by the watched
 player, a red cross on a dark disc is the watched player's death, and a hollow ring is any other kill.
@@ -90,7 +93,15 @@ the filmmaker UI inside a demo.
 - A row never appears or disappears because a value changed. A control that does not apply is
   disabled in place, so nothing moves under the pointer.
 - Group rows with `Group()`. A primary group is what the section is about. A secondary group is used
-  less. Studio folds every group, and Viewfinder turns secondary groups into drawers.
+  less.
+- A section with more groups than fit on a screen lists sub-tabs in `Tabs()`. Both layouts draw them
+  at the top of the inspector, and they stay there while the rows scroll. A tab shows only its own
+  groups, always open, with a caption over each when it has more than one. A group no tab names is
+  not drawn, so add every new group to a tab. Rows outside any group show on every tab. The picked
+  tab is saved, and a list search can lead to a tab (`InspectorTab::find`).
+- Without tabs, a primary group is always open and a secondary group is a drawer that opens in
+  place. Studio and Viewfinder do the same.
+  `ui-inspector-tabs-tests.mjs` checks the tab tables against the groups.
 - Wrap every piece of copy in `T("English")` or `TF("English {0}", ...)`. The English text is the
   key: `Localization/lang/<id>.json` maps it to each language, and English has no table. Reuse the
   English the old surface used, so its translations carry over. New copy gets an entry in every
@@ -121,15 +132,30 @@ the filmmaker UI inside a demo.
 Input arrives on the window thread and is queued for the main thread's next frame. While the UI has
 the pointer, CS2 does not get mouse look or clicks.
 
+## When it may show
+
+Nothing of the UI or its HUDs is drawn over the main menu or a loading screen. `WorldReady.h` decides, from
+two things the game says itself: its console line `ChangeGameUIState`, and the Panorama events of the loading
+screen. The engine reports "in game" up to three seconds before the loading screen is gone, so the second one
+is what counts. Each has a time limit, so a game update that drops one shows the UI late, never not at all.
+`mirv_filmmaker health` prints the answer as `world on screen`.
+
+While CS2's pause menu (Esc) is open, the UI and every HUD are hidden and the game picture takes the
+full window. They come back as they were when the menu closes.
+
 ## Rendering
 
 The host renders ImGui draw lists with its own D3D11 pipeline and restores the game's state afterwards.
 The font atlas is a single-channel texture. Texture id `kTexBackdrop` is the blurred copy of the game
 picture: Studio samples the viewer area and Viewfinder samples the full screen. Panels draw it under
-their translucent fill (`FrostedPanel`).
+their translucent fill (`FrostedPanel`). A snapshot can also ask for a part of the frame to be kept as a
+picture before the UI is drawn (`DrawSnapshot::Shot`). The
+[player model card](../panorama/panorama-player-preview-summary.md#the-player-model-card) and the clip rows
+show the game's own player model that way.
 
-Fonts are the game's own Stratum2 and Noto files, read from the CS2 install at runtime. Nothing is
-shipped. Glyphs for new text are added to the atlas on demand.
+Fonts are the game's own files, read from the CS2 install at runtime. Nothing is shipped. The text face is
+Stratum2 where the install has it as loose files, and Noto Sans, which every current install has, where it
+does not. Glyphs for new text are added to the atlas on demand.
 
 Icons are Lucide outlines, the same set the Panorama menus use. `Automation/ui/gen-lucide-icons.mjs`
 flattens each glyph into lines and circles in `Ui/UiIconsLucide.inc`, and `DrawIcon` strokes them

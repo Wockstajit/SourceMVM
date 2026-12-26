@@ -183,10 +183,6 @@ const char* ShownWord(const std::string& key) {
 const char* const kWarpNames[M::WarpModeCount] = { TX("Off"), TX("Little Planet"), TX("Inception"), TX("Rolling Horizon"), TX("World Wave"),
 	TX("World Fold") };
 
-// The group ids per effect, so picking one opens its group.
-const char* const kWarpGroups[M::WarpModeCount] = { nullptr, "config.effects.ww.planet", "config.effects.ww.horizon",
-	"config.effects.ww.horizon", "config.effects.ww.wave", "config.effects.ww.fold" };
-
 int CurrentWarp(const M& m) {
 	return m.warp.on ? std::clamp(m.warp.mode, 0, (int)M::WarpModeCount - 1) : (int)M::WarpOff;
 }
@@ -288,6 +284,11 @@ std::string AtmosphereSummary(const M& m) {
 }
 
 std::string WorldWarpSummary(const M& m) { return WarpName(CurrentWarp(m)); }
+
+int WarpSettings(const M& m) {
+	static const int groups[M::WarpModeCount] = { 0, 1, 2, 2, 3, 4 };
+	return groups[CurrentWarp(m)];
+}
 
 const char* WarpName(int mode) { return T(kWarpNames[std::clamp(mode, 0, (int)M::WarpModeCount - 1)]); }
 
@@ -441,11 +442,6 @@ void WorldWarpCard(PanelCtx& c, Column& col) {
 			"World Wave rolls a bend across the map. World Fold lifts one side overhead."));
 		if (pick >= 0) {
 			c.act.Run("mirv_filmmaker worldwarp mode %s preset", M::WarpWord(pick));
-			// Open the chosen effect's settings where they are read.
-			if (kWarpGroups[pick]) {
-				c.Flag(kWarpGroups[pick], false) = true;
-				c.ui.Touch();
-			}
 		}
 	}
 

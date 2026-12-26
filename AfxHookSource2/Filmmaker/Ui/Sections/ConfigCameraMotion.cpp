@@ -4,6 +4,7 @@
 // (Center Lock's strength, the shared viewmodel's values) it is disabled in place here.
 
 #include "ConfigCameraUi.h"
+#include "EffectsButtonRow.h"   // ConfirmRow
 
 namespace Filmmaker {
 namespace Ui {
@@ -296,9 +297,16 @@ void RecoilCard(PanelCtx& c, Column& col, RecoilUi& ui) {
 			}
 			const float h = S(Surf().controlH);
 			const float y = row.Center().y - h * 0.5f;
-			if (IconButton("del", Rect(row.max.x - delW, y, row.max.x, y + h), Icon::Trash, ButtonKind::Danger, cur >= 0, T("Delete this preset"))) {
-				c.act.Run("mirv_filmmaker weaponrecoil preset delete \"%s\"", r.presets[(size_t)cur].name.c_str());
-				ui.loaded.clear();
+			if (IconButton("del", Rect(row.max.x - delW, y, row.max.x, y + h), Icon::Trash, ButtonKind::Danger, cur >= 0, T("Delete this preset")))
+				ui.deleteArmed = r.presets[(size_t)cur].name;
+			if (cur < 0 || ui.deleteArmed != r.presets[(size_t)cur].name) ui.deleteArmed.clear();
+			if (!ui.deleteArmed.empty()) {
+				const int answer = ConfirmRow(col, "delpreset", TF("Delete the preset {0}?", ui.deleteArmed.c_str()), T("Delete"));
+				if (answer == 1) {
+					c.act.Run("mirv_filmmaker weaponrecoil preset delete \"%s\"", ui.deleteArmed.c_str());
+					ui.loaded.clear();
+				}
+				if (answer != 0) ui.deleteArmed.clear();
 			}
 			// Save: Enter in the name field, or the button.
 			const Rect nameRow = col.Row();

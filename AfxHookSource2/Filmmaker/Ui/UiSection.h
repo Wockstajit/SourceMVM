@@ -68,6 +68,13 @@ struct Shortcut {
 	const char* action;              // English; T() at draw
 };
 
+// One sub-tab over the inspector: its label and the ids of the groups it shows, a space between them.
+struct InspectorTab {
+	const char* label;               // English; T() at draw
+	const char* groups;              // "render.range render.camera"
+	const char* find = nullptr;      // search words of the shell's list that lead here, English, ';' between them
+};
+
 class Section {
 public:
 	virtual ~Section() = default;
@@ -91,6 +98,12 @@ public:
 	virtual float HeadActionsWidth(PanelCtx&) { return 0.0f; }
 	virtual void HeadActions(PanelCtx&, const Rect&) {}
 	virtual void Inspector(PanelCtx&, Column&) = 0;
+	// The inspector's sub-tabs, for a section (or the card picked in its list) with more groups than fit on
+	// a screen. The shell draws them under the head, where they stay while the rows scroll, and Group()
+	// draws only the groups of the picked tab; a group no tab names is not drawn, so a list picked by state
+	// can leave out what does not apply. Rows outside any group show on every tab. Fewer than two
+	// tabs: no strip, and every group in one column.
+	virtual int Tabs(PanelCtx&, const InspectorTab*& out) { out = nullptr; return 0; }
 
 	virtual void Status(PanelCtx&, StatusLine&) {}
 	virtual int Shortcuts(PanelCtx&, const Shortcut*& out) { out = nullptr; return 0; }
@@ -123,11 +136,28 @@ Section* FirstSection(Workspace workspace);
 
 // A titled group of rows. primary groups are what the section is about; secondary ones are used
 // less (Dolly zoom, the key table).
-//   Studio      every group is a foldable section header; primary ones start open.
-//   Viewfinder  a primary group is a caption with a rule and is always open; a secondary group is a
-//               drawer row ("Dolly zoom   3.0 s · 50% travel  ›") that opens in place.
+//   on a sub-tab  a caption with a rule, always open; a tab's only group has no caption, since the tab
+//                 already names it. A group of another tab draws nothing.
+//   without tabs  a primary group is a caption with a rule and is always open; a secondary group is a
+//                 drawer row ("Dolly zoom   3.0 s · 50% travel  ›") that opens in place.
 // Returns true when the group's rows should be drawn.
 bool Group(PanelCtx& c, Column& col, const char* id, const char* title, bool primary, const char* summary = nullptr);
+
+// Whether a group belongs to the tab being drawn (always true without tabs).
+bool GroupOnTab(const char* id);
+
+// Brings a group on screen: picks its sub-tab, or opens its drawer.
+void ShowGroup(PanelCtx& c, const char* id);
+
+// Picks the sub-tab a search word leads to, when the section has one for it.
+void ShowTabFor(PanelCtx& c, Section& sec, const char* word);
+
+// The shell's side of the sub-tabs. InspectorTabs measures and draws the strip at the top of `area` (draw
+// false: only measures) and returns its height, 0 without tabs. Between BeginTabs and EndTabs, Group()
+// keeps to the picked tab; BeginTabs returns the id the tab's scroll position is kept under.
+float InspectorTabs(PanelCtx& c, Section& sec, const Rect& area, bool draw);
+const char* BeginTabs(PanelCtx& c, Section& sec);
+void EndTabs();
 
 } // namespace Ui
 } // namespace Filmmaker

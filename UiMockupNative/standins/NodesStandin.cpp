@@ -87,6 +87,7 @@ void Publish(Model& m) {
 	out.on = s.graph.enabled;
 	out.canvasOpen = s.canvasOpen;
 	out.preset = s.graph.presetName;
+	out.edited = EN::EditedFromPreset(s.graph);
 	out.selected = s.graph.selectedNodeId;
 	out.steps = (int)EN::CompileGraph(s.graph).steps.size();
 	out.note = s.note;

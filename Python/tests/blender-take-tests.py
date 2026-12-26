@@ -1,7 +1,9 @@
 """Run with Blender in background mode and --python-exit-code 1."""
 
 import base64
+from contextlib import redirect_stdout
 import csv
+import io
 import json
 import math
 from pathlib import Path
@@ -249,6 +251,35 @@ def check_scene_capture(directory):
         only = blender_take.load_models(assets, directory / "map.glb", None, directory, directory / "gameinfo.gi",
                                         selected.gloved)
         assert list(only) == [("weapons/test.vmdl_c", 1, True)]
+
+    # A model the game cannot supply is named with the reason and left out, not fatal.
+    def one_missing(package, converter, resource, mask, cache, inspected, gloved=False):
+        if gloved:
+            raise ValueError("no such model here")
+        return ("plain",)
+
+    log = io.StringIO()
+    with patch.object(blender_take, 'model_variants', side_effect=one_missing), \
+            patch.object(blender_take, 'convert_resource', side_effect=lambda *call: call[-1]), \
+            patch.object(blender_take, 'load_cached_model', side_effect=lambda meshes: [meshes]), \
+            redirect_stdout(log):
+        some = blender_take.load_models(assets, directory / "map.glb", None, directory, directory / "gameinfo.gi",
+                                        selected.gloved, selected.bare)
+    assert list(some) == [("weapons/test.vmdl_c", 1)]
+    assert "weapons/test.vmdl_c" in log.getvalue() and "no such model here" in log.getvalue(), log.getvalue()
+
+    # When no model loads at all, the export fails instead of saving an empty scene.
+    with patch.object(blender_take, 'model_variants', side_effect=ValueError("no such model here")), \
+            redirect_stdout(io.StringIO()):
+        try:
+            blender_take.load_models(assets, directory / "map.glb", None, directory, directory / "gameinfo.gi")
+        except RuntimeError as error:
+            assert "no such model here" in str(error)
+        else:
+            raise AssertionError("an export with no models must fail")
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    blender_take.import_animation(bpy.context.scene, frames, manifest, selected, assets, {}, distance=45)
+    assert not any("source_role" in obj for obj in bpy.data.objects)
 
 
     # A view attachment can change while the same first-person arm model stays live.
@@ -1120,13 +1151,19 @@ void main()
 
 
 def check_weapon_finishes(directory):
+    import blender_take_items as recorded_items
     import blender_take_skins as skins
 
     # The game's text formats.
     document = skins.parse_kv3('<!-- kv3 encoding:text -->\n{ a = 1 b = [ 1.5, resource_name:"x/y.vmat", true, ] '
                                'c = { d = "e\\"f" } }')
     assert document == {"a": 1, "b": [1.5, "x/y.vmat", True], "c": {"d": 'e"f'}}
-    items = ('"items_game"\r\n{\r\n\t"paint_kits"\r\n\t{\r\n\t\t"7"\r\n\t\t{\r\n\t\t\t"name"\t\t"first"\r\n\t\t}\r\n\t}\r\n'
+    # A model keeps its sticker positions in a second document inside a triple-quoted string.
+    embedded = skins.parse_kv3('{ text = """\n<!-- kv3 -->\n{ StickerMarkup = [ { Index = 4 Mesh = "body_legacy" } ] }\n""" '
+                               'n = 2 }')
+    assert embedded["n"] == 2
+    assert skins.parse_kv3(embedded["text"]) == {"StickerMarkup": [{"Index": 4, "Mesh": "body_legacy"}]}
+    items =('"items_game"\r\n{\r\n\t"paint_kits"\r\n\t{\r\n\t\t"7"\r\n\t\t{\r\n\t\t\t"name"\t\t"first"\r\n\t\t}\r\n\t}\r\n'
              '\t"sticker_kits"\r\n\t{\r\n\t\t"9"\r\n\t\t{\r\n\t\t\t"name"\t\t"sticker"\r\n\t\t}\r\n\t}\r\n'
              '\t"paint_kits"\r\n\t{\r\n\t\t"9"\r\n\t\t{\r\n\t\t\t"name"\t\t"second"\r\n'
              '\t\t\t"composite_material_path"\t\t"weapons/paints/set/second.vcompmat"\r\n\t\t}\r\n\t}\r\n}\r\n')
@@ -1433,6 +1470,107 @@ def check_weapon_finishes(directory):
     assert new_shader.inputs['Metallic'].links[0].from_socket.name == 'Green'
     assert new_shader.inputs['Roughness'].links[0].from_node.inputs['Color'].links[0].from_node == surface
     assert repainted["mvm_finish"] == "test_kit seed 661"
+
+    # An unexpected error costs that one finish or item, and the note says which error it was.
+    (broken, broken_part), (fine, fine_part) = (
+        weapon_instance("broken", dict(finish, paintKit=7)), weapon_instance("fine", finish))
+    bpy.context.view_layer.update()
+
+    def odd_bake(assets, material_name, wanted, size, glove):
+        if wanted["paintKit"] == 7:
+            raise KeyError("m_vecLooseVariables")
+        return files
+
+    with patch.object(skins, "bake_finish", odd_bake):
+        count, notes = skins.apply_finishes([broken, fine], None)
+    assert count == 1 and broken_part.material_slots[0].material is source
+    assert len(notes) == 1 and "broken" in notes[0] and "KeyError: 'm_vecLooseVariables'" in notes[0], notes
+
+    class Game:
+        def items_game(self):
+            raise StopIteration("no sticker kits")
+
+    broken["source_stickers"] = json.dumps([{"id": 1}])
+    broken["source_item_part"] = json.dumps(["unknownModule", 1])
+    fine["source_item_part"] = json.dumps(["statTrak", 5])
+    with patch.object(recorded_items, "show_stattrak") as counter:
+        changed, notes = recorded_items.apply_items([broken, fine], Game())
+    assert changed == 1 and counter.call_count == 1
+    assert len(notes) == 2 and all("broken" in note for note in notes), notes
+    assert "StopIteration" in notes[0] and "KeyError" in notes[1], notes
+
+
+def check_prepared_map_skins(directory, source):
+    """A prepared map has no VPK, so skins depend only on the game paths that were passed."""
+    import blender_take_skins as skins
+    bpy.ops.wm.open_mainfile(filepath=str(source))
+    bpy.data.objects["first"]["source_finish"] = json.dumps({"paintKit": 9})
+    skinned = directory / "skinned.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(skinned), copy=True)
+    # A journal left by an earlier check would send the stand-in converter after particle assets.
+    (directory / "smoke-journal.json").unlink(missing_ok=True)
+    gameinfo = directory / "gameinfo.gi"
+    gameinfo.touch()
+    common = ["--take", str(directory), "--in-tick", "10", "--out-tick", "12", "--map", str(skinned),
+              "--full-map", "--vrf", sys.executable, "--cache", str(directory)]
+    with patch.object(skins, "GameAssets"), patch.object(skins, "apply_finishes", return_value=(1, [])) as painted:
+        blender_take.main([*common, "--gameinfo", str(gameinfo), "--output", str(directory / "painted.blend")])
+        assert painted.call_count == 1
+        log = io.StringIO()
+        with redirect_stdout(log):
+            blender_take.main([*common, "--output", str(directory / "unpainted.blend")])
+        assert painted.call_count == 1
+    assert "were left out: --gameinfo not found" in log.getvalue(), log.getvalue()
+
+
+def check_malformed_smoke_journal(directory, source):
+    journal = directory / "smoke-journal.json"
+    journal.write_text('{"version": 1}', encoding="utf-8")
+    log = io.StringIO()
+    with redirect_stdout(log):
+        blender_take.main(["--take", str(directory), "--in-tick", "10", "--out-tick", "12", "--map", str(source),
+                           "--full-map", "--output", str(directory / "bad-smoke.blend")])
+    journal.unlink()
+    assert "editable smoke unavailable" in log.getvalue(), log.getvalue()
+
+
+def check_camera_keys():
+    """Bulk camera curves hold what a keyframe_insert on every frame would."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    frames = []
+    for i in range(20):
+        frame = blender_take.camera_frame(i, (i, 0, 0, 0, i * 40, 0, 90 - i), 16 / 9)
+        frame.shift_x = i / 100
+        frames.append(frame)
+    blender_take.add_camera(scene, frames, {"width": 1920, "height": 1080, "outputFps": 30}, 45)
+    camera = scene.camera
+    assert camera.animation_data.action == camera.data.animation_data.action
+    for owner, count in ((camera, 7), (camera.data, 3)):
+        animation = owner.animation_data
+        curves = animation.action.layers[0].strips[0].channelbag(animation.action_slot).fcurves
+        assert len(curves) == count
+        for curve in curves:
+            keys = curve.keyframe_points
+            assert [key.co.x for key in keys] == list(range(1, 21))
+            assert {(key.interpolation, key.handle_left_type, key.handle_right_type) for key in keys} \
+                == {('LINEAR', 'AUTO_CLAMPED', 'AUTO_CLAMPED')}
+    for i, frame in enumerate(frames, 1):
+        scene.frame_set(i)
+        assert (camera.location - frame.position).length < 1e-6
+        assert camera.matrix_world.to_3x3().col[2].dot(frame.rotation.col[2]) > .99999
+        assert math.isclose(camera.data.lens, 36 / (2 * frame.horizontal_slope), rel_tol=1e-6)
+        assert math.isclose(camera.data.shift_x, frame.shift_x, abs_tol=1e-6)
+
+
+def check_blender_version():
+    blender_take.require_blender((5, 0, 0), "5.0.0")
+    try:
+        blender_take.require_blender((4, 5, 3), "4.5.3 LTS")
+    except SystemExit as error:
+        assert "5.0 or newer" in str(error) and "4.5.3 LTS" in str(error)
+    else:
+        raise AssertionError("An old Blender was accepted")
 
 
 def check_cloth_shading():
@@ -2101,6 +2239,30 @@ def check_visible_area():
     assert not near(blender_take.Bounds(Vector((-1, -30, -1)), Vector((1, -29, 1))))
 
 
+def check_crop_every_frame():
+    """A mesh only one barely different frame sees is kept: no frame may be left out of the crop."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    data = bpy.context.object.data
+    bpy.data.objects.remove(bpy.context.object)
+    frames = [blender_take.camera_frame(i, (0, 0, 0, 0, yaw, 0, 90), 1.5) for i, yaw in enumerate((0, 2, 0))]
+    # 300 m out, 1.5 degrees past the left edge of the unturned view: only the middle frame reaches it.
+    edge = math.atan(frames[0].horizontal_slope)
+    for name, angle in (("centre", 0), ("glimpsed", edge + math.radians(1.5)), ("outside", edge + math.radians(5))):
+        obj = bpy.data.objects.new(name, data)
+        scene.collection.objects.link(obj)
+        obj.location = (math.sin(angle) * 300, -math.cos(angle) * 300, 0)
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    regions = [blender_take.CameraRegion.from_frame(frame, 400, 8) for frame in frames]
+    seen = {obj.name for obj in scene.objects
+            if any(region.intersects(blender_take.mesh_bounds(obj, depsgraph)) for region in regions)}
+    assert seen == {"centre", "glimpsed"}, seen
+    blender_take.crop_map(scene, frames, [], [], False, 400, 8)
+    assert meshes() == seen, meshes()
+
+
 def check_take_preview():
     from blender_take_preview import activate_colors, limit_render_size, prepare_eevee, tune_viewport
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -2336,8 +2498,8 @@ def run():
         assert len(textures) == 1 and textures[0].name.startswith("first-color")
         assert not textures[0].packed_file and Path(bpy.path.abspath(textures[0].filepath)).is_file()
         check_camera()
-        blender_take.main([*common, "--map", str(gltf), "--output", str(directory / "full.blend"),
-                           "--full-map", "--pack-textures"])
+        blender_take.main(["--take", str(directory), "--in-tick", "10", "--out-tick", "12", "--map", str(gltf),
+                           "--output", str(directory / "full.blend"), "--full-map", "--pack-textures"])
         assert len(meshes()) == 11
         textures = [image for image in bpy.data.images if image.source == 'FILE' and image.users]
         assert len(textures) == 2 and all(image.packed_file for image in textures)
@@ -2392,6 +2554,10 @@ def run():
         check_light_probes()
         check_cloth_shading()
         check_weapon_finishes(directory)
+        check_prepared_map_skins(directory, source)
+        check_malformed_smoke_journal(directory, source)
+        check_camera_keys()
+        check_blender_version()
         check_reference_material()
         check_model_tint()
         check_organization()
@@ -2401,6 +2567,7 @@ def run():
         check_replay_shadows(directory)
         check_map_clutter()
         check_visible_area()
+        check_crop_every_frame()
         check_take_preview()
         check_preview_and_breaks(directory)
         check_shared_lighting()

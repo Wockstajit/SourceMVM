@@ -17,7 +17,7 @@ Code: `AfxHookSource2/Filmmaker/Takes/ActorAnimations.{h,cpp}` (engine side) and
 Source2Viewer-CLI and writes `FX/actor-animations/actor_animations.mvmanim` (`MVMACT02`). Per clip
 and frame it stores:
 
-- the rotation of 21 core bones, relative to **CS2's bind pose** (taken from the CS2 agent model, not
+- the rotation of 51 core bones (21 for the body, 30 for the fingers), relative to **CS2's bind pose** (taken from the CS2 agent model, not
   from whatever pose the character happens to be in);
 - the direction each arm and leg bone points, so limbs can be steered onto the Alyx pose even though
   the two skeletons rest in different arm and leg poses;
@@ -34,32 +34,63 @@ of the pass, because the engine's pose can land after the first write).
 
 1. The bone pose is built from the bind pose, the clip rotation and the limb direction fix, keeping
    CS2's own bone lengths.
-2. The lowest foot is put on the floor. With the map's collision data loaded, each ankle is probed
-   against the ground (`MapCollisionRaycast`): a planted foot rides a slope or step, a foot the clip
-   lifts keeps its lift, the body drops to the lower foot, and each leg bends with two-bone IK.
-   Flat ground reads within an inch of zero and counts as flat; changes are eased in.
-3. The parent-local pose at `CModelState+0x18` (and its copy at `+0x48`) is written.
-4. The world-space pose at `+0x80` is written too, through the model-to-world transform found from
-   the engine's own two buffers. On frames where the engine has already built its bone matrices, the
-   draw and every bone-merged weapon read this buffer. Writing it in model space (the first
-   attempt) made the character vanish on about a quarter of the frames, and writing nothing let the
-   engine's pose flash in on about a quarter of them.
+2. The lowest foot of a full-body clip is put on the floor, and on uneven ground the legs blend to CS2's
+   own. Only the Alyx walk below looks at the map under each foot.
+3. The world-space pose at `CModelState+0x80` is written from the bone hook (`New_CalcWorldSpaceBones`),
+   through the model-to-world transform found from the engine's own two buffers. The draw and every
+   bone-merged weapon read this buffer. The parent-local pose at `+0x18` (and its copy at `+0x48`) is
+   only written when the hook or the transform is missing.
 
 A pose with a NaN, an infinity or a collapsed rotation is skipped for that frame.
 
+## Alyx walking
+
+With **Alyx walking** on (the default, a switch in the picker), everyone who walks, runs or crouch-walks in a
+private match does it on Half-Life: Alyx legs. CS2 keeps the whole upper body, so the gun is held, aimed, fired
+and reloaded exactly as before. It also runs in the demo of a take (one with a companion file, below), and never
+in anyone else's demo unless `takes anim legs all` asks for it.
+
+`ActorLegsMath.h` holds the maths, engine-free, with tests in `Automation/tests/actor-legs-math-tests.cpp`:
+
+- **Steps come from the ground covered.** `BuildGaits` measures each directional clip once: the phase of its
+  left mid-stance, how far a planted foot travels in a cycle, and which way. One phase then advances by distance,
+  so feet neither slide nor patter, and clips of different length blend in step. A sprint lengthens the step and
+  a slow start shortens it, inside fixed limits.
+- **Eight directions, and walk, run and crouch, are blended**, each clip's step turned and stretched to the
+  wanted one first. The crouch follows CS2's own duck amount.
+- **A planted foot is held** where it came down until its clip lifts it, the body goes 9 units past it or turns
+  0.7 rad over it. Each foot then stands on the height and slope the map's collision data has under it.
+- **The upper body only moves up or down.** `ApplyLegsLayer` writes the pelvis and legs over the finished pose;
+  every bone above keeps its rotation. When a leg cannot reach, the heel lifts before the hips drop far.
+
+Legs fade in with speed (8 to 38 units a second) and hand back to CS2 when the character stands still, jumps,
+climbs or dies. They run on game time, so slow motion, pause and movie renders keep the steps in place.
+
+What a clip does to the legs:
+
+| Clip | On you, or on a recorded bot | On a placed actor |
+|---|---|---|
+| Directional walk, run or crouch-walk | picks the set of legs (soldier, heavy, metrocop) | plays as it is |
+| Idle and crouch stances | you: hips and legs only, the gun stays on your aim. Bots: whole body, upper body while walking | whole body |
+| Walks with their own travel (patrols) | whole body, at the real speed | whole body, along its path |
+| Everything else | whole body when standing, upper body while walking | whole body |
+
 ## Playing a clip
 
-- **Play on me** plays the clip on the local player. It follows the player's real speed: a walk or
-  run clip runs at speed over the clip's root speed and holds while standing, so the feet do not
-  slide. Other clips play on the clock.
+- The picker previews the row under the mouse, else the chosen clip, on the real player model
+  ([The player model card](../panorama/panorama-player-preview-summary.md#the-player-model-card)).
+  Drag sideways to turn it.
+- **Play on me** plays the clip on the local player, as the table above says.
 - **Weapon.** Auto equips what the clip was posed for: an AK-47 for the rifle clips, a grenade, or the
   knife when the hands are free. The picker also offers an M4A1-S, AWP, Nova, or **Keep mine**.
-  A weapon is given once, not on every press.
+  A weapon is given once, not on every press. Walks and stances only take the legs, so they leave the
+  weapon alone.
 - **Place new actor here** and **Assign to selected bot** give a placed actor the same weapon and walk
   it along the clip's root path (loops add a cycle of travel each time round). A recorded bot keeps
   its recorded movement.
 - Recorded performances keep the animation cues beside the take. For a demo, a companion file
-  (`demo_companion`) carries the cues, because the demo itself does not.
+  (`demo_companion`) carries the cues, because the demo itself does not. It is loaded when that demo
+  opens. Its start is a server tick, matched against the demo's own clock.
 - **Third-person preview** sets `cam_idealyaw 0`. With a leftover offset the camera sits at the
   player's side, the character looks sideways and W walks toward the camera's left.
 
@@ -69,12 +100,12 @@ A pose with a NaN, an infinity or a collapsed rotation is skipped for that frame
 mirv_filmmaker takes thirdperson [on|off]
 mirv_filmmaker takes anim play <clip> [speed] [loop] [start] [dur] [blendIn] [blendOut]
 mirv_filmmaker takes anim stop | status | catalog
+mirv_filmmaker takes anim legs on|off|all|status   (Alyx walking; all: in every demo)
 mirv_filmmaker takes anim weapon auto|keep|weapon_<name>
 mirv_filmmaker takes anim assign <take#> <clip|off> ...
 mirv_filmmaker takes actor place [clip] ...
 mirv_filmmaker takes anim dbg <mask> [mod] [k]    (test switches: 1 skip world write, 2 skip copy,
-                                                   8 keep the engine animation graph on, 16 no foot IK,
-                                                   32 fake uneven ground)
+                                                   64 log the feet each frame)
 ```
 
 ## Checking it in game
@@ -87,7 +118,6 @@ bounds and ground probes.
 
 ## Known gaps
 
-- Fingers are not driven: they keep the engine's pose.
 - A few clips still twist the torso (for example the run turns); the pelvis yaw of those clips is
   not normalised past the start.
 - Placed actors walk through walls: the path is not collision checked.

@@ -290,6 +290,22 @@ The code lives in `AfxHookSource2/Filmmaker/MapData/`. It is engine-free and als
   rebuild. Run a parity check with `Python/verify/compare-map-data.py` against an earlier
   extraction (Inferno at minimum). Do not loosen its tolerances.
 
+## Work in the main folder
+
+This rule comes from the repository owner and takes precedence over any branch or worktree step
+elsewhere in this file or in `Docs/`.
+
+- Make, build and test every change in the main checkout, on local `main`. Do not create worktrees,
+  second clones, side build folders or per-task local branches.
+- Local `main` is ahead of GitHub. Never start work from the GitHub copy of a file.
+- Commit a known-good state before a risky change. If the change does not work, go back to that
+  commit, or to the last pushed one, with git.
+- Branches exist only to push work to GitHub. Build the pull request's commit on top of a freshly
+  fetched `origin/main` with git commands that leave the working folder alone, and push that. Never
+  push local `main` itself: its history holds local-only commits.
+- Before deleting any worktree, branch or stray file, check that its content is in local `main`, show
+  the list, and wait for the owner to say so.
+
 ## Repository rules
 
 - Extend the module that owns the behavior. Give unrelated capabilities separate entry points, and
@@ -320,7 +336,8 @@ precedence.
 
 - `main` is the default and only primary integration branch. Do not rename it, and do not create a
   persistent `active` or `develop` branch.
-- Do substantive work on a named, short-lived branch: `feat/`, `fix/`, `perf/`, `refactor/`, `docs/`,
+- Push substantive work to a named, short-lived GitHub branch (see
+  [Work in the main folder](#work-in-the-main-folder)): `feat/`, `fix/`, `perf/`, `refactor/`, `docs/`,
   `chore/`, `security/`, or `upstream/`. Use `release/<major.minor>` only for an intentionally supported
   release line. Do not name branches after release tags.
 - Pass `--repo Wockstajit/SourceMVM` on every `gh` command, and always on commands that write
@@ -349,7 +366,7 @@ precedence.
   `Automation\runs\worktree-leftovers\`, and fast-forwards local `main`. Never run
   `git worktree remove --force` yourself: on Windows it follows junctions (`reference\`, FX
   `game\` links into the CS2 install) and empties their targets.
-- Branch from `main`, not from another open PR. A squash merge leaves a stacked branch carrying the
+- Base a pushed branch on `origin/main`, not on another open PR. A squash merge leaves a stacked branch carrying the
   base PR's old commits. If you must stack, update the next branch after each merge as
   [Stacked pull requests](Docs/setup/git-workflow.md#stacked-pull-requests) describes.
 

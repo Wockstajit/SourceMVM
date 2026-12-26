@@ -175,9 +175,10 @@ void Scan() {
         std::filesystem::create_directories(dir);
         for (auto &item : std::filesystem::directory_iterator(dir))
             if (item.is_regular_file()) {
-                auto name = item.path().stem().string();
+                const auto stem = item.path().stem().u8string();   // UTF-8, never the ANSI code page
+                const std::string name(stem.begin(), stem.end());
                 auto ext = item.path().extension().string();
-                if (ValidName(name)) {
+                if (std::string(folder) == "presets" ? ValidPresetName(name) : ValidName(name)) {
                     if (ext == ".json" && std::string(folder) == "presets")
                         g_presets.push_back(name);
                     if (ext == ".png" && std::string(folder) == "textures") g_textures.push_back(name);
@@ -687,7 +688,11 @@ float RunMainThreadFrame() {
         }
     }
     g_liveWorld=CaptureWorldLook();
-    const auto animated = AnimatedScene(g_scene);
+    // AnimatedScene copies the whole scene; with no rig and no keyed value it changes nothing.
+    const bool animating = !RigTransient::Read()->objects.empty() || !WorldTransient::Read()->fields.empty();
+    Scene overlaid;
+    if (animating) overlaid = AnimatedScene(g_scene);
+    const Scene &animated = animating ? overlaid : g_scene;
     // What the keyed values hand the renderer this frame (keyed sun/moon/fog colours and the 2026-11
     // keyable looks). Read from the animated copy, so a key that never reaches it shows as CONFIG's.
     if (MvmDebugLog_Active() && !WorldTransient::Read()->fields.empty()) {
@@ -1971,10 +1976,10 @@ void RunCommand(advancedfx::ICommandArgs *args) {
         if (op == "save") {
             required(4);
             auto name = arg(3);
-            if (!ValidName(name))
+            if (!ValidPresetName(name))
                 throw std::runtime_error("Use 1-48 letters, numbers, spaces, - or _ for a preset name");
             std::string error, bytes = SerializeScene(LiveScene());
-            if (!AtomicSave(Root() / "presets" / (name + ".json"), bytes, error))
+            if (!AtomicSave(Root() / "presets" / std::filesystem::u8path(name + ".json"), bytes, error))
                 throw std::runtime_error(error);
             g_savedName = name;
             g_savedJson = bytes;
@@ -1987,9 +1992,9 @@ void RunCommand(advancedfx::ICommandArgs *args) {
             // it reads as unsaved from here on.
             required(4);
             auto name = arg(3);
-            if (!ValidName(name)) throw std::runtime_error("No preset by that name");
+            if (!ValidPresetName(name)) throw std::runtime_error("No preset by that name");
             std::error_code ec;
-            if (!std::filesystem::remove(Root() / "presets" / (name + ".json"), ec) || ec)
+            if (!std::filesystem::remove(Root() / "presets" / std::filesystem::u8path(name + ".json"), ec) || ec)
                 throw std::runtime_error("Could not delete preset " + name);
             if (g_savedName == name) {
                 g_savedName.clear();
@@ -2069,9 +2074,9 @@ void RunCommand(advancedfx::ICommandArgs *args) {
             next.map = CurrentMap();
         } else if (op == "load") {
             required(4);
-            if (!ValidName(arg(3)))
+            if (!ValidPresetName(arg(3)))
                 throw std::runtime_error("Invalid preset name");
-            auto path = Root() / "presets" / (arg(3) + ".json");
+            auto path = Root() / "presets" / std::filesystem::u8path(arg(3) + ".json");
             if (!std::filesystem::exists(path) || std::filesystem::file_size(path) > 1024 * 1024)
                 throw std::runtime_error("Missing or oversized preset");
             std::ifstream in(path);

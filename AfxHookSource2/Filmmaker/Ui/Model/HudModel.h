@@ -94,9 +94,15 @@ struct HudModel {
 	struct Takes {
 		enum class Kind : uint8_t { None = 0, Recording, Playing, DemoRecording, AddingBots, GettingReady, Dead, DeadPlays };
 		Kind kind = Kind::None;
-		std::string a, b;             // clocks: elapsed and length ("0:12", "1:30")
+		std::string a, b;             // clocks: elapsed and length ("0:12", "1:30"); b empty: runs until stopped
 		std::string recordKey = "F6", playKey = "F7";
 	} takes;
+
+	// The line that says which key opens the menu, in a private match while it is closed.
+	struct MatchHint {
+		bool shown = false;
+		std::string key = "Insert";
+	} matchHint;
 
 	// The viewport debug readout (`mirv_filmmaker editor debug`, was Panorama/CameraEditorDebugJs.h):
 	// the game picture the shell lays out against the rect the render layer actually blitted.

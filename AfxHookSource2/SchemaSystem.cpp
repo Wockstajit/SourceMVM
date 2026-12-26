@@ -277,6 +277,8 @@ void initCosmeticsOffsets()
 	getOffset(&g_clientDllOffsets.C_CSWeaponBase.m_bInReload, "client.dll", "C_CSWeaponBase", "m_bInReload");
 	getOffset(&g_clientDllOffsets.C_BaseEntity.m_vecVelocity, "client.dll", "C_BaseEntity", "m_vecVelocity");
 	getOffset(&g_clientDllOffsets.C_BaseEntity.m_fFlags, "client.dll", "C_BaseEntity", "m_fFlags");
+	getOffset(&g_clientDllOffsets.C_BasePlayerPawn.m_pMovementServices, "client.dll", "C_BasePlayerPawn", "m_pMovementServices");
+	getOffset(&g_clientDllOffsets.CCSPlayer_MovementServices.m_flDuckAmount, "client.dll", "CCSPlayer_MovementServices", "m_flDuckAmount");
 	getOffset(&g_clientDllOffsets.C_BaseEntity.m_MoveType, "client.dll", "C_BaseEntity", "m_MoveType");
 	getOffset(&g_clientDllOffsets.C_BaseEntity.m_nActualMoveType, "client.dll", "C_BaseEntity", "m_nActualMoveType");
 	getOffset(&g_clientDllOffsets.ActorAnimGraph.m_bAnimGraphUpdateEnabled,"client.dll","CBaseAnimGraph","m_bAnimGraphUpdateEnabled");
@@ -314,6 +316,7 @@ void initCosmeticsOffsets()
 	// write site). See Docs/cosmetics/cosmetics-cs2-methodology-notes.md for the Andromeda/nerv recipes.
 	getOffset(&g_clientDllOffsets.C_BaseEntity.m_nSubclassID, "client.dll", "C_BaseEntity", "m_nSubclassID");
 	getOffset(&g_clientDllOffsets.C_EconItemView.m_iEntityQuality, "client.dll", "C_EconItemView", "m_iEntityQuality");
+	getOffset(&g_clientDllOffsets.C_EconItemView.m_szCustomName, "client.dll", "C_EconItemView", "m_szCustomName");
 	getOffset(&g_clientDllOffsets.CGameSceneNode.m_pChild, "client.dll", "CGameSceneNode", "m_pChild");
 	getOffset(&g_clientDllOffsets.CGameSceneNode.m_pNextSibling, "client.dll", "CGameSceneNode", "m_pNextSibling");
 	// ViewFxVm (true viewmodel rotation) -- optional/non-fatal, guarded by != 0 at the write site.

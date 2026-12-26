@@ -110,9 +110,9 @@ Centre Lock. Weapon Recoil kicks the gun itself.
 The CAMERA tab has effect cards for **Smooth View**, **Handheld Camera**, **Weapon Recoil** and **Weapon Bob**.
 Weapon Recoil's camera share is split three ways on its own tab.
 
-Weapon Recoil's card is one page: the scope and style rows at the top, then two groups, then the
-PIVOT drawer at the end (Smooth View, Handheld Camera and Weapon Bob are grouped the same way,
-with their general switches under a first heading):
+Weapon Recoil's card has three tabs: **Weapon** (with the scope and preset rows above it),
+**Camera Shake** and **Pivot**. Handheld Camera has Movement, Curves and Detail, and Weapon Bob has
+Walk, Look and Pivot. The first two Recoil tabs hold:
 
 - **Weapon**: the gun's own kick: Amount, Punch, Rotation, Snappiness, Recovery.
 - **Camera Shake**: how much of that kick the camera takes with it: **Rotation**, **Punch** and

@@ -423,7 +423,7 @@ void LogOverlay(const char* what, const SceneOverlay* overlay) {
 }
 
 void PublishOverlay() {
-	if (SceneEditor::Enabled()) { g_overlayShown = true; return; }
+	if (SceneEditor::Enabled()) { HideOverlay(); return; } // the picture is the Scene editor's then
 	const char* hidden = !g_overlayOn ? "rig overlay off" : HudBlackout_Active() ? "F8 blackout"
 		: g_live.empty() ? "no scene objects"
 		: CameraPathRef().GetMode() == CameraPath::Mode::PreviewPlaying ? "a camera path is playing" : nullptr;

@@ -104,6 +104,9 @@ Automation (`Automation\launch\*`) passes explicit `--hook`/`--injector` paths a
 
 ## Launch failures
 
+A failed launch opens a dialog with the full message (selectable) and **OPEN LOG FOLDER**. Closing
+the window during an export, launch or install asks first; a Windows shutdown is never held up.
+
 The launcher shows CS2 STARTED as soon as the host resumes the injected game; nothing waits on a
 timer. The app passes `--watch-startup-ms 30000`, so the host keeps the game's process handle open
 in the background. If CS2 exits within that window (including exit code zero), the status switches
@@ -212,8 +215,8 @@ The session panel has a two-option mode switch, saved with the other settings (`
 - **Dev**: appends `-tools -dx11`, the same mode as Steam's "Counter-Strike 2 Workshop Tools"
   entry. The tools and asset pipeline are available in the session.
 
-The UI recommends neither mode. No badge, tip or tooltip pushes Dev. The caption under GO only
-says what GO will launch. The 300px launch strip has no spare height for extra blocks, so anything
+The UI recommends neither mode. No badge, tip or tooltip pushes Dev. The caption under GO
+says what GO will launch, or why GO is off. The 300px launch strip has no spare height for extra blocks, so anything
 added below the session card pushes the utility rail (CHECK FOR UPDATES) out of the window. That is
 why `.launch-field { min-height: 0 }` exists.
 
@@ -280,9 +283,13 @@ there to say yes, so they launch the installed app.
 GO works without internet. When the release list cannot be fetched (no connection, the update
 server down), the launcher logs that once, skips the hotfix and payload checks too, reports
 **OFFLINE / UPDATE CHECK SKIPPED** and launches the installed runtime. Steam still has to be open
-and signed in; the launcher does not work around that. A release list that does arrive but is
-malformed (a published release with no `latest.yml`) is still an error, so a broken publish is
-noticed by every launcher that checks.
+and signed in; the launcher does not work around that. A check that fails any other way (a
+published release with no `latest.yml`, an updater error) is treated the same and reports
+**UPDATES COULD NOT BE CHECKED**; it never reports the app as current. Downloads and server
+requests that stop answering fail with a message (30 s without a byte, 15 s for a request).
+
+Nothing is written while CS2 runs. A check that finds it running reports **CS2 IS RUNNING** and
+checks again once it closes. GO also refuses while any CS2 is already running.
 
 Complete installers carry the same GitHub update configuration as the ordinary installer.
 They replace the whole app, then `installBundled` installs that app's matching hook and FX pack.
@@ -292,8 +299,8 @@ Unpackaged development preserves local build overrides. A portable exe cannot re
 when a newer app is available the status line says to install the setup exe, and GO keeps working.
 
 An empty channel is valid while preparing the first release. A complete app with its runtime
-installed can become ready without a published update. A missing runtime or malformed/incomplete
-published metadata remains an error. Checks/downloads share one operation, and renderer startup
+installed can become ready without a published update. A missing runtime remains an error, and it
+says why the download did not happen. Checks/downloads share one operation, and renderer startup
 reads a state snapshot so it cannot miss an update that finishes before the UI subscribes.
 Pre-releases are accepted, but downgrades are disabled. Updates preserve launcher/user data.
 

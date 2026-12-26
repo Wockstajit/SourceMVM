@@ -118,8 +118,29 @@ namespace Filmmaker {
 		g_CampathDrawer.FollowTargetBox_set(box);
 	}
 
+	// The drawer takes one overlay; these are its two sources, joined. Main thread.
+	static std::shared_ptr<const SceneOverlay> s_sceneOverlay, s_walkOverlay;
+
+	static void PublishOverlays() {
+		if (!s_sceneOverlay || !s_walkOverlay) {
+			g_CampathDrawer.SceneOverlay_set(s_sceneOverlay ? s_sceneOverlay : s_walkOverlay);
+			return;
+		}
+		auto both = std::make_shared<SceneOverlay>(*s_sceneOverlay);
+		both->paths.insert(both->paths.end(), s_walkOverlay->paths.begin(), s_walkOverlay->paths.end());
+		g_CampathDrawer.SceneOverlay_set(std::move(both));
+	}
+
 	void CameraBridge_SetSceneOverlay(std::shared_ptr<const SceneOverlay> overlay) {
-		g_CampathDrawer.SceneOverlay_set(std::move(overlay));
+		if (!overlay && !s_sceneOverlay) return;
+		s_sceneOverlay = std::move(overlay);
+		PublishOverlays();
+	}
+
+	void CameraBridge_SetWalkOverlay(std::shared_ptr<const SceneOverlay> overlay) {
+		if (!overlay && !s_walkOverlay) return;
+		s_walkOverlay = std::move(overlay);
+		PublishOverlays();
 	}
 
 	void CameraBridge_SetMarkerStyle(bool enabled, bool freeze, int highlightIndex) {

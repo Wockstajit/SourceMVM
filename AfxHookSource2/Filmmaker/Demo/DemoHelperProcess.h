@@ -3,6 +3,7 @@
 // Runs a demo helper (FilmmakerDemoInfo.exe) and captures its stdout, inside a Windows job object
 // that caps the memory it may commit. A demo the parser cannot follow can make it ask for tens of
 // gigabytes in under a second, which took down CS2 and sometimes the whole PC (issue #235).
+// The repair, upgrade and CS:GO port helpers run in the same kind of job (CreateDemoHelperJob).
 // Engine-free, so Automation/tests/demo-helper-process-tests.cpp runs it for real.
 
 #include <Windows.h>
@@ -15,12 +16,44 @@ namespace Filmmaker {
 // A healthy parse of a 400 MB demo peaks near 100 MB, so only a runaway one reaches this.
 constexpr SIZE_T kDemoHelperMemoryLimit = (SIZE_T)2048 * 1024 * 1024;
 
+// The repair and upgrade helpers hold the whole demo plus Go's garbage (repair peaks near 620 MB on
+// a 355 MB demo). The CS:GO converter builds everything in memory: it peaked at 5.8 GB on a 338 MB
+// demo, 9.4 GB on 451 MB and 12.4 GB on 570 MB (about 22x the demo), so its cap has to be far above
+// the info helper's. All three get a time limit that only a stuck process reaches (the 570 MB
+// conversion takes about a minute).
+constexpr SIZE_T kDemoRepairMemoryLimit = (SIZE_T)8 * 1024 * 1024 * 1024;
+constexpr SIZE_T kDemoConvertMemoryLimit = (SIZE_T)24 * 1024 * 1024 * 1024;
+constexpr DWORD kDemoConvertTimeoutMs = 30 * 60 * 1000;
+
+// At most this many RunDemoHelper children at once, whoever asks (each may commit up to the cap,
+// next to a running CS2).
+constexpr LONG kDemoHelperConcurrency = 3;
+
 struct DemoHelperRun {
 	std::string out;         // stdout; empty when the run was aborted or could not start
 	bool exited = false;     // the child ended by itself (not cancelled, timed out or never started)
+	bool timedOut = false;   // stopped at the time limit
 	DWORD exitCode = 0;
 };
 
+// A job that caps the memory of the process put in it and kills it when the handle is closed, so a
+// helper never outlives CS2. nullptr on failure.
+inline HANDLE CreateDemoHelperJob(SIZE_T memoryLimit) {
+	HANDLE job = CreateJobObjectW(nullptr, nullptr);
+	if (!job)
+		return nullptr;
+	JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+	limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+	limits.ProcessMemoryLimit = memoryLimit;
+	if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+		CloseHandle(job);
+		return nullptr;
+	}
+	return job;
+}
+
+// Waits for one of the kDemoHelperConcurrency slots, so call RunDemoHelper from a worker thread only,
+// never the main or render thread. The wait ends early when cancel is set; maxRunMs starts after it.
 // cmdLine is the full command line, program name included. The drain is bounded and poll-based: a
 // demo the helper can't handle must never block the caller forever (the scan pool and
 // DemoLibrary::Shutdown() join these threads). We cap the total run time and also abort promptly
@@ -30,17 +63,21 @@ inline DemoHelperRun RunDemoHelper(const std::wstring& exe, const std::wstring& 
 	SIZE_T memoryLimit, ULONGLONG maxRunMs, const std::atomic<bool>* cancel) {
 	DemoHelperRun run;
 
-	// Closing the last handle kills whatever is still in the job, so a helper never outlives CS2.
-	HANDLE job = CreateJobObjectW(nullptr, nullptr);
+	static const HANDLE slots = CreateSemaphoreW(nullptr, kDemoHelperConcurrency, kDemoHelperConcurrency, nullptr);
+	for (;;) {
+		if (cancel && cancel->load())
+			return run;
+		const DWORD wait = WaitForSingleObject(slots, 50);
+		if (wait == WAIT_OBJECT_0)
+			break;
+		if (wait != WAIT_TIMEOUT)
+			return run;
+	}
+	struct Slot { HANDLE semaphore; ~Slot() { ReleaseSemaphore(semaphore, 1, nullptr); } } slot{ slots };
+
+	HANDLE job = CreateDemoHelperJob(memoryLimit);
 	if (!job)
 		return run;
-	JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-	limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-	limits.ProcessMemoryLimit = memoryLimit;
-	if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
-		CloseHandle(job);
-		return run;
-	}
 
 	SECURITY_ATTRIBUTES sa{};
 	sa.nLength = sizeof(sa);
@@ -112,7 +149,7 @@ inline DemoHelperRun RunDemoHelper(const std::wstring& exe, const std::wstring& 
 	bool aborted = false;
 	for (;;) {
 		if (cancel && cancel->load()) { aborted = true; break; }
-		if (GetTickCount64() - start > maxRunMs) { aborted = true; break; }
+		if (GetTickCount64() - start > maxRunMs) { aborted = true; run.timedOut = true; break; }
 
 		// PeekNamedPipe so a stuck child (no output, not exited) can't block ReadFile.
 		DWORD avail = 0, got = 0;

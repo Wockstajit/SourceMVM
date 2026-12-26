@@ -21,6 +21,7 @@ struct ShellModel {
 	bool liveCursor = false;      // Live: the UI holds the mouse (false: the mouse aims the player, G)
 	std::string map;              // the loaded level ("de_dust2"), "" when none
 	bool Live() const { return context == Context::Live; }
+	bool worldCovered = false;    // the main menu or a loading screen is up: not even the HUDs draw
 	bool capturing = false;       // a render is recording: the UI hides itself
 	bool blackout = false;        // F8: the game frame is black for compositing
 	bool trueView = false;        // the viewer shows the frame the render will record

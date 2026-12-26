@@ -20,6 +20,7 @@ namespace Mock {
 
 void InitAll(Model& m);                                       // Standins.cpp
 bool Simulate(Model& m, const std::string& line);             // Standins.cpp: true when a surface took it
+void InstallModelStage();                                     // ModelStageStandin.cpp: who stands on the animation cards
 
 void InitShell(Model& m);       bool SimulateShell(Model& m, const std::string& line);       // ShellStandin.cpp
 void InitDemo(Model& m);        bool SimulateDemo(Model& m, const std::string& line);        // DemoStandin.cpp

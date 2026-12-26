@@ -97,10 +97,14 @@ inline void SampleTrackPoseAtSceneTick(const Takes::Track &t, float tickRate, co
 		}
 	}
 
-	const Takes::TickSample &s = t.ticks[local];
 	float vel[3] = {};
-	Takes::TransformTrackSample(t, s, outPos, vel, outYaw);
+	Takes::TransformTrackTick(t, local, outPos, vel, outYaw);
 	if (outSpeed) *outSpeed = std::hypot(vel[0], vel[1]);
+}
+
+// A recorded walk can be pulled aside. A placed actor has none, and a bot that follows someone ignores it.
+inline bool CanBendPath(const Takes::Track &t) {
+	return !t.placedActor && !t.ticks.empty() && t.follow.kind == Takes::ActorTarget::Kind::None;
 }
 
 inline TrackVisualPath BuildTrackVisualPath(const Takes::Track &t, float tickRate, const ActorAnim::Library *animLib,

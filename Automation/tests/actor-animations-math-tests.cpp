@@ -275,25 +275,11 @@ static void TestBlendSampledPoses() {
 	Check(std::fabs(m.dir[0][0] - 0.7071f) < 0.01f && std::fabs(m.dir[0][1] - 0.7071f) < 0.01f, "blend renormalizes dir");
 }
 
-static void TestDirectionalWithIdleAndWalk() {
-	Check(SelectDirectionalClip("hla_walk_fwd", 0.f, 0.f, false, true) == "hla_combat_idle", "standing transitions to idle");
-	Check(SelectDirectionalClip("hla_walk_fwd", 0.f, 0.f, false, true, true) == "hla_crouch_idle", "ducking idle transitions to crouch_idle");
-	Check(SelectDirectionalClip("hla_combat_idle", 90.f, 0.f, false, true) == "hla_run_fwd", "idle + W transitions to run_fwd");
-	Check(SelectDirectionalClip("hla_combat_idle", 90.f, 0.f, true, true) == "hla_walk_fwd", "idle + Shift+W transitions to walk_fwd");
-	Check(SelectDirectionalClip("hla_run_fwd", -90.f, 0.f, false, true) == "hla_run_back", "S run transitions to run_back");
-	Check(SelectDirectionalClip("hla_walk_back", -90.f, 0.f, true, true) == "hla_walk_back", "Shift+S transitions to walk_back");
-	Check(SelectDirectionalClip("hla_run_fwd", 0.f, -90.f, false, true) == "hla_run_strafe_l", "A run transitions to run_strafe_l");
-	Check(SelectDirectionalClip("hla_run_strafe_l", 0.f, 90.f, false, true) == "hla_run_strafe_r", "D run transitions to run_strafe_r");
-	Check(SelectDirectionalClip("hla_walk_fwd", 0.f, -90.f, true, true) == "hla_walk_strafe_l", "Shift+A transitions to walk_strafe_l");
-	Check(SelectDirectionalClip("hla_walk_fwd", 0.f, 90.f, true, true) == "hla_walk_strafe_r", "Shift+D transitions to walk_strafe_r");
-	Check(SelectDirectionalClip("hla_run_fwd", 90.f, 90.f, false, true) == "hla_run_fwd_r", "W+D transitions to run_fwd_r");
-	Check(SelectDirectionalClip("hla_run_fwd", -90.f, -90.f, false, true) == "hla_run_back_l", "S+A transitions to run_back_l");
-	Check(SelectDirectionalClip("hla_run_fwd", 90.f, 0.f, false, true, true) == "hla_crouch_walk_fwd", "Ctrl+W transitions to crouch_walk_fwd");
-	Check(SelectDirectionalClip("hla_crouch_walk_fwd", 0.f, -80.f, false, true, true) == "hla_crouch_walk_strafe_l", "Ctrl+A transitions to crouch_walk_strafe_l");
-	Check(SelectDirectionalStopClip(100.f, 0.f) == "hla_walk_stop_fwd", "stop fwd");
-	Check(SelectDirectionalStopClip(-100.f, 0.f) == "hla_walk_stop_back", "stop back");
-	Check(SelectDirectionalStopClip(0.f, -100.f) == "hla_walk_stop_l", "stop left");
-	Check(SelectDirectionalStopClip(0.f, 100.f) == "hla_walk_stop_r", "stop right");
+static void TestDirectionalClips() {
+	for (const char *id : {"hla_walk_fwd", "hla_run_strafe_l", "hla_crouch_walk_back", "hla_heavy_run_fwd", "hla_mc_walk_fwd_r"})
+		Check(IsDirectionalClip(id), "a directional cycle picks the walk");
+	for (const char *id : {"hla_walk_stop_fwd", "hla_combat_idle", "hla_aim_to_ready", "hla_walk_01", "hla_crouch_idle"})
+		Check(!IsDirectionalClip(id), "every other clip plays as it is");
 }
 
 static void TestZeroWeightDoesNotCollapse() {
@@ -398,60 +384,26 @@ static void TestFootGroundSanitizerAndGrounding() {
 
 static void TestRecommendedMaxSpeeds() {
 	Clip c;
-	c.id = "hla_explosion_wince_s"; c.category = uint8_t(Category::Reaction); c.rootSpeed = 27.8f;
-	Check(RecommendedMaxSpeedForClip(c, false, false) < -0.5f, "explosion wince unlocks movement (-1)");
-
-	c.id = "hla_flinch_01"; c.category = uint8_t(Category::Reaction); c.rootSpeed = 17.7f;
-	Check(RecommendedMaxSpeedForClip(c, false, false) < -0.5f, "flinch unlocks movement (-1)");
-
-	c.id = "hla_signal_halt"; c.category = uint8_t(Category::Gesture); c.rootSpeed = 6.7f;
-	Check(RecommendedMaxSpeedForClip(c, false, false) < -0.5f, "gesture unlocks movement (-1)");
-
-	c.id = "hla_reload_standing"; c.category = uint8_t(Category::Weapon); c.rootSpeed = 3.9f;
-	Check(RecommendedMaxSpeedForClip(c, false, false) < -0.5f, "reload unlocks movement (-1)");
-
-	c.id = "hla_crouch_idle"; c.category = uint8_t(Category::Crouch); c.rootSpeed = 0.5f;
-	Check(RecommendedMaxSpeedForClip(c, false, false) < -0.5f, "crouch unlocks movement (-1)");
-
-	c.id = "hla_rubble_slide"; c.category = uint8_t(Category::Cinematic); c.rootSpeed = 98.7f;
-	Check(RecommendedMaxSpeedForClip(c, false, false) < -0.5f, "cinematic unlocks movement (-1)");
-
-	c.id = "hla_combat_idle"; c.category = uint8_t(Category::Idle); c.rootSpeed = 0.2f;
-	Check(RecommendedMaxSpeedForClip(c, false, false) < -0.5f, "non-directional idle unlocks movement (-1)");
-	Check(std::fabs(RecommendedMaxSpeedForClip(c, true, false) - 139.2f) < 0.2f, "directional idle allows HL:A 139.2 u/s jog speed");
-	Check(std::fabs(RecommendedMaxSpeedForClip(c, true, true) - 69.6f) < 0.2f, "directional idle with shift allows HL:A 69.6 u/s walk speed");
-	Check(std::fabs(RecommendedMaxSpeedForClip(c, true, false, true) - 76.f) < 0.2f, "directional crouch allows HL:A 76 u/s crouch-walk speed");
+	const struct { const char *id; Category category; float rootSpeed; } free[] = {
+	    {"hla_explosion_wince_s", Category::Reaction, 27.8f}, {"hla_signal_halt", Category::Gesture, 6.7f},
+	    {"hla_reload_standing", Category::Weapon, 3.9f},      {"hla_crouch_idle", Category::Crouch, 0.5f},
+	    {"hla_rubble_slide", Category::Cinematic, 98.7f},     {"hla_combat_idle", Category::Idle, 0.2f},
+	    {"hla_run_fwd", Category::Locomotion, 184.6f},        {"hla_mc_walk_fwd", Category::Locomotion, 57.7f}};
+	for (const auto &f : free) {
+		c.id = f.id; c.category = uint8_t(f.category); c.rootSpeed = f.rootSpeed;
+		Check(RecommendedMaxSpeedForClip(c) < -0.5f, "only a walk with a pace of its own holds the player to a speed");
+	}
 
 	c.id = "hla_walk_01"; c.category = uint8_t(Category::Locomotion); c.rootSpeed = 39.0f;
-	Check(std::fabs(RecommendedMaxSpeedForClip(c, false, false) - 39.f) < 1e-4f, "tactical walk matches authored 39 u/s");
+	Check(std::fabs(RecommendedMaxSpeedForClip(c) - 39.f) < 1e-4f, "tactical walk matches authored 39 u/s");
+	Check(std::fabs(RecommendedMaxSpeedForClip(c, false, 2.f) - 78.f) < 1e-3f, "the clip's speed scales the pace");
+	Check(RecommendedMaxSpeedForClip(c, true) < -0.5f, "on the upper body only, the player walks freely");
 
-	c.id = "hla_patrol_pacing"; c.category = uint8_t(Category::Locomotion); c.rootSpeed = 12.9f;
-	Check(std::fabs(RecommendedMaxSpeedForClip(c, false, false) - 25.f) < 1e-4f, "patrol pacing clamps at min 25 u/s");
-
-	c.id = "hla_run_strafe_r"; c.category = uint8_t(Category::Locomotion); c.rootSpeed = 155.0f;
-	Check(std::fabs(RecommendedMaxSpeedForClip(c, true, false) - 139.2f) < 0.2f, "run strafe right matches HL:A 139.2 u/s");
-
-	c.id = "hla_run_fwd"; c.category = uint8_t(Category::Locomotion); c.rootSpeed = 184.6f;
-	Check(std::fabs(RecommendedMaxSpeedForClip(c, true, false) - 139.2f) < 0.2f, "run forward uses uniform HL:A 139.2 u/s family speed");
-	Check(std::fabs(RecommendedMaxSpeedForClip(c, true, false, false, false, 0.5f) - 69.6f) < 0.2f, "speed scale halves HL:A run speed");
-
-	c.id = "hla_heavy_run_fwd"; c.category = uint8_t(Category::Locomotion); c.rootSpeed = 96.0f;
-	Check(std::fabs(RecommendedMaxSpeedForClip(c, true, false) - 105.f) < 0.2f, "heavy shotgun run matches HL:A 105 u/s");
-
-	c.id = "hla_walk_strafe_l"; c.category = uint8_t(Category::Locomotion); c.rootSpeed = 66.0f;
-	Check(std::fabs(RecommendedMaxSpeedForClip(c, true, true) - 69.6f) < 0.2f, "walk strafe left matches HL:A 69.6 u/s");
-
-	c.id = "hla_mc_walk_fwd"; c.category = uint8_t(Category::Locomotion); c.rootSpeed = 57.7f;
-	Check(std::fabs(RecommendedMaxSpeedForClip(c, true, true) - 56.f) < 0.2f, "metrocop walk matches HL:A 56 u/s");
-
-	c.id = "hla_sup_sprint_fwd"; c.category = uint8_t(Category::Locomotion); c.rootSpeed = 125.0f;
-	Check(std::fabs(RecommendedMaxSpeedForClip(c, true, false) - 180.f) < 0.2f, "suppressor sprint matches HL:A 180 u/s");
-
-	c.id = "hla_signal_halt"; c.category = uint8_t(Category::Gesture); c.rootSpeed = 6.7f;
-	Check(RecommendedMaxSpeedForClip(c, false, false, false, true) < -0.5f, "upper-body blend unlocks engine sv_maxspeed (-1)");
+	c.id = "hla_patrol_pacing"; c.rootSpeed = 12.9f;
+	Check(std::fabs(RecommendedMaxSpeedForClip(c) - 25.f) < 1e-4f, "patrol pacing clamps at min 25 u/s");
 }
 
-static void TestNativeFeetPistolHoldRootVelAndBlendPair() {
+static void TestNativeFeetPistolHoldAndRootVel() {
 	// 1. SampleClipRootVelocity extracts backward travel velocity on staggers/reactions.
 	Clip backClip;
 	backClip.fps = 30.f;
@@ -461,14 +413,7 @@ static void TestNativeFeetPistolHoldRootVelAndBlendPair() {
 	SampleClipRootVelocity(backClip, 0.4, 1.0f, false, rvel);
 	Check(std::fabs(rvel[0] - (-60.f)) < 1.0f, "SampleClipRootVelocity returns -60 in/s backward velocity");
 
-	// 2. Continuous MoveHeading blend pair brackets diagonal motion between octants.
-	std::string cA, cB;
-	float bt = -1.f;
-	const bool okPair = SelectDirectionalBlendPair("hla_run_fwd", 100.f, 41.421356f, false, false, cA, cB, bt);
-	Check(okPair && cA == "hla_run_fwd" && cB == "hla_run_fwd_r" && std::fabs(bt - 0.5f) < 0.05f,
-	      "SelectDirectionalBlendPair smoothly blends fwd and fwd_r at 22.5 deg");
-
-	// 3. Pistol equipped while playing a rifle clip blends arms toward live pistol pose (no rifle foregrip IK).
+	// 2. Pistol equipped while playing a rifle clip blends arms toward live pistol pose (no rifle foregrip IK).
 	constexpr int N = 9;
 	// 0:pelvis(0), 1:spine_3(4), 2:arm_upper_L(8), 3:arm_lower_L(9), 4:hand_L(10), 5:arm_upper_R(12), 6:arm_lower_R(13), 7:hand_R(14), 8:wpn(-1)
 	const int parents[N] = {-1, 0, 1, 2, 3, 1, 5, 6, 1};
@@ -798,27 +743,14 @@ int main() {
 	TestRootMotion();
 	TestWeaponHoldAndFingers();
 	TestBlendSampledPoses();
-	TestDirectionalWithIdleAndWalk();
+	TestDirectionalClips();
 	TestZeroWeightDoesNotCollapse();
 	TestFootGroundSanitizerAndGrounding();
 	TestRecommendedMaxSpeeds();
 	TestUpperBodyBoneMaskAndWeaponHold();
-	TestNativeFeetPistolHoldRootVelAndBlendPair();
+	TestNativeFeetPistolHoldAndRootVel();
 	TestNativeStairLegsAndFlatMoveStability();
 	TestCs2WpnBeforeHandRTwistIsolationAndRootXY();
-
-	// 5. Directional locomotion selection (walk/run/back/strafe L/R)
-	Check(SelectDirectionalClip("hla_walk_fwd", 90.f, 0.f) == "hla_walk_fwd", "walk forward");
-	Check(SelectDirectionalClip("hla_walk_fwd", 200.f, 0.f) == "hla_run_fwd", "run forward above 145");
-	Check(SelectDirectionalClip("hla_walk_fwd", -180.f, 0.f) == "hla_run_back", "run backward above 145");
-	Check(SelectDirectionalClip("hla_walk_fwd", -80.f, 0.f) == "hla_walk_back", "walk backward");
-	Check(SelectDirectionalClip("hla_walk_fwd", 0.f, 100.f) == "hla_walk_strafe_r", "strafe right");
-	Check(SelectDirectionalClip("hla_walk_fwd", 0.f, -100.f) == "hla_walk_strafe_l", "strafe left");
-	Check(SelectDirectionalClip("hla_combat_idle", 200.f, 0.f) == "hla_combat_idle", "non-directional clip unchanged");
-	Check(IsDirectionalBaseClip("hla_walk_fwd"), "walk forward is a directional base clip");
-	Check(IsDirectionalBaseClip("hla_run_fwd"), "run forward is a directional base clip");
-	Check(!IsDirectionalBaseClip("hla_walk_fwd_r"), "walk forward-right plays verbatim without directional hijacking");
-	Check(!IsDirectionalBaseClip("hla_aim_to_ready"), "aim-to-ready idle one-shot plays verbatim without directional hijacking");
 
 	if (g_fails == 0) std::printf("ActorAnimationsMathTests: ALL PASSED\n");
 	return g_fails ? 1 : 0;

@@ -1,15 +1,15 @@
 // Config › Bots › Actors and animations: the actor animation picker (the card's second half; the actor
-// tools above it are BotsCards.cpp's ActorsCard). Ported from
-// Panorama/ConfigHudActorAnimPickerJs.h: the playing clip and its Stop, the clip's card, Play on me /
+// tools above it are BotsCards.cpp's ActorsCard): the playing clip and its Stop, the preview, Play on me /
 // Stop / Place where looking / Assign to bot, Blend with CS walk and Loop, the search, the Category and
-// Character filters, the paged clip list, and the timing and weapon rows, with the same console lines.
+// Character filters, the paged clip list, and the timing and weapon rows.
 //
-// The Panorama card had a 3D preview (a MapPlayerPreviewPanel posed by `takes anim view`). The native
-// UI has no Panorama panel to pose, so the preview box shows what its 2D fallback showed: the clip's
-// name and its category, length, travel speed and weapon. `takes anim view` is not sent.
+// The preview is the real player model playing the clip (UiModelStage.h): the row under the mouse, else the
+// chosen one. Every row has the player in a pose of its clip at its left.
 
 #include "BotsUi.h"
 #include "RenderCommon.h"
+
+#include "../UiModelStage.h"
 
 #include <cmath>
 #include <cstring>
@@ -103,10 +103,10 @@ void Select(const M& m, Picker& p, const std::string& id) {
 	if (const M::Clip* c = FindClip(m, id)) p.loop = c->loopable;
 }
 
-// clip speed loop start duration blendIn blendOut upper: the arguments play, place and assign share.
+// clip speed loop start duration blendIn blendOut: the arguments play, place and assign share.
 const char* Args(const M& m, const Picker& p) {
-	return Fmt("%s %.2f %d %.2f %.2f %.2f %.2f %d", p.clip.c_str(), (double)m.localAnimSpeed, p.loop ? 1 : 0, (double)p.start,
-		(double)p.duration, (double)p.blendIn, (double)p.blendOut, m.localAnimUpper ? 1 : 0);
+	return Fmt("%s %.2f %d %.2f %.2f %.2f %.2f", p.clip.c_str(), (double)m.localAnimSpeed, p.loop ? 1 : 0, (double)p.start,
+		(double)p.duration, (double)p.blendIn, (double)p.blendOut);
 }
 
 void PlayOnMe(PanelCtx& c, const Picker& p) {
@@ -120,27 +120,31 @@ void AssignToBot(PanelCtx& c, const Picker& p) {
 	c.act.Run("mirv_filmmaker takes anim assign %d %s", idx + 1, Args(c.m.bots, p));
 }
 
-// The clip's card where the 3D preview was: its name, and what it is.
+// The catalog only loads where bots can be used: say that instead of loading for ever.
+const char* LoadingText(const M& m) { return m.available ? T("LOADING...") : T("Bots need a private match."); }
+
+StageClip OnStage(const M::Clip& clip) {
+	StageClip s;
+	s.id = clip.id.c_str();
+	s.name = clip.name.c_str();
+	s.duration = (double)clip.duration;
+	return s;
+}
+
+// The clip playing, its name, and what it is.
 void ClipCard(Column& col, const M& m, const Picker& p) {
-	const Rect r = col.Take(84.0f);
-	col.Gap(Metric::RowGap);
-	ImDrawList* dl = ImGui::GetWindowDrawList();
-	const Surface& s = Surf();
-	dl->AddRectFilled(r.min, r.max, s.field, S(s.controlRadius));
-	dl->AddRect(r.min, r.max, s.fieldLine, S(s.controlRadius), 0, 1.0f);
-	const M::Clip* clip = FindClip(m, p.clip);
-	if (!clip) {
-		TextIn(dl, FontRole::Small, r, Ink::Faint, m.catalogLoaded ? T("Pick an animation below to preview") : T("LOADING..."), 0.5f);
-		return;
+	const M::Clip* clip = p.hover.empty() ? nullptr : FindClip(m, p.hover);
+	if (!clip) clip = FindClip(m, p.clip);
+	StageClip s;
+	std::string meta;
+	if (clip) {
+		s = OnStage(*clip);
+		meta = std::string(CategoryName(clip->category)) + kDot + Fmt("%.2fs", (double)clip->duration) + kDot + SpeedLabel(*clip)
+			+ kDot + WeaponClassName(clip->weaponClass);
+		s.meta = meta.c_str();
 	}
-	const float x = r.min.x + S(12.0f), w = r.W() - S(24.0f);
-	char name[160];
-	Text(dl, FontRole::BodyBold, ImVec2(x, r.min.y + S(12.0f)), Ink::Strong, Ellipsize(FontRole::BodyBold, clip->name.c_str(), w, name, sizeof(name)));
-	const std::string meta = std::string(CategoryName(clip->category)) + kDot + Fmt("%.2fs", (double)clip->duration) + kDot + SpeedLabel(*clip)
-		+ kDot + WeaponClassName(clip->weaponClass);
-	Text(dl, FontRole::Small, ImVec2(x, r.min.y + S(34.0f)), Ink::Muted, meta.c_str());
-	Text(dl, FontRole::Small, ImVec2(x, r.min.y + S(54.0f)), Ink::Faint,
-		(std::string(clip->loopable ? T("Loop") : T("One-shot")) + kDot + clip->id).c_str());
+	s.empty = m.catalogLoaded ? T("Pick an animation below to preview") : LoadingText(m);
+	ModelStageCard("preview", col, s);
 }
 
 } // namespace
@@ -161,6 +165,7 @@ void PickerCard(PanelCtx& c, Column& col) {
 		c.act.Run("mirv_filmmaker takes anim catalog");
 	}
 	Filter(m, p);
+	if (!GroupOnTab("config.bots.anims.browse")) p.hover.clear();   // on another tab: no row to be over
 	if (p.clip.empty() && m.catalogLoaded && !p.filtered.empty()) Select(m, p, m.clips[p.filtered[0]].id);
 
 	if (Group(c, col, "config.bots.anims.clip", T("Animations"), true, PickerSummary(m).c_str())) {
@@ -202,9 +207,9 @@ void PickerCard(PanelCtx& c, Column& col) {
 			else if (press == 1) AssignToBot(c, p);
 		}
 
-		if (Look::SwitchPress(col, "upper", TX("Blend with CS walk"), m.localAnimUpper,
-			TX("Plays this animation on your upper body only, so you can still walk, run, crouch and jump."), ok))
-			c.act.Run("mirv_filmmaker takes anim walkblend %s", m.localAnimUpper ? "off" : "on");
+		if (Look::SwitchPress(col, "alyxwalk", TX("Alyx walking"), m.alyxWalk,
+			TX("You and the bots walk, run and crouch like in Half-Life: Alyx. Aiming, shooting and reloading stay as in CS2."), ok))
+			c.act.Run("mirv_filmmaker takes anim legs %s", m.alyxWalk ? "off" : "on");
 		// Loop is the picker's own: it goes out with the next Play, Place or Assign.
 		if (Look::SwitchPress(col, "loop", TX("Loop"), p.loop,
 			TX("Repeats the clip. One-shot clips, such as reactions, start with this off.")))
@@ -212,7 +217,7 @@ void PickerCard(PanelCtx& c, Column& col) {
 	}
 
 	if (Group(c, col, "config.bots.anims.browse", T("Browse"), true,
-		m.catalogLoaded ? TN((int)p.filtered.size(), "{0} clip", "{0} clips") : T("LOADING..."))) {
+		m.catalogLoaded ? TN((int)p.filtered.size(), "{0} clip", "{0} clips") : LoadingText(m))) {
 		{
 			const Rect row = col.Row(32.0f);
 			if (SearchField("search", row, p.query, (int)sizeof(p.query), T("Search animations: shoot, signal, walk, explosion\xE2\x80\xA6"), nullptr)) {
@@ -248,7 +253,7 @@ void PickerCard(PanelCtx& c, Column& col) {
 			const Rect row = col.Row(24.0f);
 			ImDrawList* dl = ImGui::GetWindowDrawList();
 			const char* caption = m.catalogLoaded ? TN(count, "{0} CLIP", "{0} CLIPS")
-				: (m.catalogStatus.empty() ? T("LOADING...") : m.catalogStatus.c_str());
+				: (m.catalogStatus.empty() ? LoadingText(m) : m.catalogStatus.c_str());
 			Caption(dl, ImVec2(row.min.x, row.Center().y - TextSize(FontRole::Caption, "A").y * 0.5f), Ink::Muted, caption);
 			const float bw = S(24.0f), bh = S(20.0f), y = row.Center().y - bh * 0.5f;
 			const Rect next(row.max.x - bw, y, row.max.x, y + bh);
@@ -263,6 +268,7 @@ void PickerCard(PanelCtx& c, Column& col) {
 
 		// The page: always kRows rows tall, so the rows under it stay where they are.
 		const double now = ImGui::GetTime();
+		p.hover.clear();
 		for (int k = 0; k < kRows; ++k) {
 			const Rect r = col.Row(Metric::ListRowH, true);
 			const int fi = p.top + k;
@@ -282,8 +288,13 @@ void PickerCard(PanelCtx& c, Column& col) {
 			spec.trailing = dur;
 			spec.selected = clip.id == p.clip;
 			spec.marker = ListRowSpec::Marker::None;
+			spec.thumbW = ModelThumbW();
 			ImGui::PushID(k);
-			if (ListRow("clip", r, spec)) {
+			const bool pressed = ListRow("clip", r, spec);
+			const bool hot = ImGui::IsItemHovered();
+			if (hot) p.hover = clip.id;
+			ModelThumb(r, OnStage(clip), hot || spec.selected);
+			if (pressed) {
 				// A second click on the same clip plays it (or gives it to the take the picker was opened for).
 				const bool twice = p.lastClick == clip.id && now - p.lastClickAt <= 0.45;
 				Select(m, p, clip.id);

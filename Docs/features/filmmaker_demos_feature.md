@@ -110,8 +110,7 @@ generated caches live under `%APPDATA%\HLAE\source_mvm\demos\cs2\<filename>/`:
 Every section is keyed by the original demo, never by a copy made from it. Each subsystem reads
 `PlayingDemoPath()`, which maps a validated `repaired.dem`, `keyframed.dem` or `keyframed-b.dem`
 back through its folder's `project.mvm` (`PlanDemoCopyLookup` in `DemoProjectStoreMath.h`).
-`Automation/tests/demo-project-keying-tests.mjs` fails any CS2 section that keys off the raw
-playing file (`ResolvePlayingDemoPath()`).
+No CS2 section may key off the raw playing file (`ResolvePlayingDemoPath()`).
 
 Per-frame CS2 callers check the engine's raw demo path on every call, including when its demo
 object is reused. Filesystem canonicalization and project/repair-marker validation are cached
@@ -148,8 +147,7 @@ folder name when the new name is free.
 C++ persists demos under `NormalizeDemoKey(fullPath)`: lower-cased, `/` replaced with `\`, and no
 trailing separator. The Panorama payload has no full path, so `orgKeyOf()` in
 `DemoOrganizerJs.h` rebuilds the same string from `folder + '\' + fileName`. A mismatch raises no
-error. Demos simply stop belonging to their folders. `Automation/tests/demo-organizer-tests.mjs`
-covers this.
+error. Demos simply stop belonging to their folders.
 
 ### Layout and rebuild rules
 
@@ -161,8 +159,6 @@ Collapse state is deliberately excluded from the render-plan signature. Collapsi
 tile visibility. If it changed the signature, `reconcileList()` would rebuild the list and reset
 scroll and selection on every expand. Sort changes, folder membership and renames do change the
 signature, so they rebuild the list.
-
-Tests: `node --test Automation/tests/demo-organizer-tests.mjs`
 
 ### Keyframed copies for scrubbing
 

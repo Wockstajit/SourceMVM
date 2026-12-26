@@ -153,8 +153,10 @@ parallax. Use `-ReflectionProbes:$false` or `--no-reflection-probes` to omit it.
 2. Use the map's VPK from the CS2 install or an existing Source 2 Viewer `.glb`/`.gltf` export.
    A prepared, locally editable map `.blend` also works when it uses the same metre scale and axes.
    Put the conversion cache and large scene files on the project's heavy storage drive.
-3. Run Blender 5.3 in background mode from the repository root. `$Blender` is the executable path.
-   `$Take`, `$Map`, and `$Output` are the take folder, map asset, and new `.blend` path.
+3. Run Blender in background mode from the repository root. `$Blender` is the executable path.
+   `$Take`, `$Map`, and `$Output` are the take folder, map asset, and new `.blend` path. Blender
+   export needs Blender 5.0 or newer; the importer and the capture script stop on an older one.
+   A replayed model the installed game cannot supply is named in the log and left out.
 
 ```powershell
 & $Blender -b --factory-startup -Y --python-exit-code 1 --python Python/blender/blender_take.py -- `
@@ -258,10 +260,10 @@ finishes were rebuilt, and names any finish it had to leave unpainted and why. N
 a kit, recipe, texture or shader step that cannot be read from the game leaves that weapon with its
 default look.
 
-What is not rebuilt: stickers, charms, name tags, the pearlescent and glitter lighting some
-finishes add, a finish's own normal map, and a glove finish's occlusion and gloss textures. These
-parts follow the game's data as written rather than a measurement against a CS2 frame, so check
-them by eye on a pattern-based finish:
+What is not rebuilt: the pearlescent and glitter lighting some finishes add, a finish's own normal
+map, and a glove finish's occlusion and gloss textures. These parts follow the game's data as
+written rather than a measurement against a CS2 frame, so check them by eye on a pattern-based
+finish:
 
 - The pattern seed is turned into offset and rotation with Valve's uniform random stream, rolled
   in the order the recipe lists them.
@@ -278,6 +280,43 @@ paint shader runs and decodes the painted result for the Blender normal input.
 A right-hand glove places its pattern and wear from a second seed that the game does not expose.
 That glove is painted with the paint's own placement instead, and the import log says so. Its
 colors and materials are right; where a pattern or scuff sits can differ from the game.
+
+### Stickers, charms, name tags and StatTrak
+
+The recording stores what each carried, dropped and first-person weapon carries, painted or not:
+every sticker's kit, slot, wear, rotation, offset and position index; the charm's id, position and
+pattern number; the name tag text; and the StatTrak count. A value the item does not record is left
+out of `scene.jsonl`. The game hangs the counter, the name plate and the charm on a weapon as
+separate models, and those are recorded as entities of their own, so they sit and swing where the
+game had them.
+
+The game only sets up what it draws, so the importer corrects what it recorded for the rest:
+
+- The spectated player's own world weapon is not drawn in first person. Its counter, name plate and
+  charm take their place from the first-person copy, and are hidden with the rest of that body.
+- A world charm or plate whose skeleton was never set up rests in its model's own shape at the
+  recorded position, without the swing.
+- A module left behind away from every weapon is skipped.
+
+On import, models, materials, textures and positions come from the installed game:
+
+- **Stickers** are node layers over the weapon's material, placed with the model's own sticker
+  positions (its `StickerMarkup`, which has a separate set for each body mesh) and the material's
+  sticker mask on the model's second UV set, following the sticker block of the `csgo_weapon.vfx`
+  shader, including wear.
+- **StatTrak** digits show the recorded count. A count that changes during a take switches to a
+  second copy of the counter on that frame.
+- **Name tags** have the recorded text drawn onto the plate's color texture, at the position and
+  color of the game's composite recipe, in its font (Arial Narrow). The recipe stores no weight or
+  size, so the importer draws it bold at a fixed size, both matched to a game view of a short name.
+  How the game fits a very long name has not been checked.
+- **Charms** get the color their material computes from the pattern number (the number over 100000).
+
+Not rebuilt: a sticker's normal map and glitter, holographic color beyond an approximation, the
+sticker inside a sticker slab charm, and charm material effects other than color (liquid level,
+detail offset, metalness). The import log names anything it had to leave out. A finish or item that
+fails keeps its default look and is named with the reason. Skins, items and cloth shading come from
+the installed game, so a prepared map needs `--gameinfo`, `--vrf` and `--cache` for them too.
 
 Layered floor and wall materials are rebuilt from the installed game textures: every paint layer
 with its height blending, seam borders, detail normals, facing-direction mask and color overlay,
@@ -587,4 +626,8 @@ py -3 Python/tests/blender-take-map-scene-tests.py
 
 ```powershell
 py -3 Python/tests/blender-take-water-daytime-tests.py
+```
+
+```powershell
+py -3 Python/tests/blender-take-item-math-tests.py
 ```

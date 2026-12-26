@@ -62,17 +62,13 @@ inline bool HasPrefix(const std::string &s, const char *prefix) {
 	return s.size() >= n && s.compare(0, n, prefix) == 0;
 }
 
-inline bool IsDirectionalStopClip(const std::string &clip) {
-	return clip == "hla_walk_stop_fwd" || clip == "hla_walk_stop_back" ||
-	       clip == "hla_walk_stop_l" || clip == "hla_walk_stop_r";
-}
-
+// Alyx's walk, run and crouch-walk cycles, eight directions each. Played on a character that really moves,
+// they are its legs (ActorLegsMath.h) and CS2 keeps the upper body; on one that stands they play as they are.
 inline bool IsDirectionalClip(const std::string &clip) {
 	static const char *const kSuffixes[8] = {
 	    "fwd", "fwd_r", "strafe_r", "back_r", "back", "back_l", "strafe_l", "fwd_l"};
 	static const char *const kPrefixes[7] = {
 	    "hla_walk_", "hla_run_", "hla_heavy_run_", "hla_crouch_walk_", "hla_sup_sprint_", "hla_mc_walk_", "hla_mc_run_"};
-	if (IsDirectionalStopClip(clip)) return true;
 	for (const char *pre : kPrefixes) {
 		if (!HasPrefix(clip, pre)) continue;
 		const std::string tail = clip.substr(std::strlen(pre));
@@ -82,72 +78,6 @@ inline bool IsDirectionalClip(const std::string &clip) {
 	return false;
 }
 
-// Only the primary forward locomotion clips opt into live WASD 8-way directional switching;
-// specific angled clips (e.g. `hla_walk_fwd_r`) and non-locomotion idles (`hla_aim_to_ready`) play verbatim.
-inline bool IsDirectionalBaseClip(const std::string &clip) {
-	return clip == "hla_walk_fwd" || clip == "hla_run_fwd" || clip == "hla_crouch_walk_fwd" ||
-	       clip == "hla_sup_sprint_fwd" || clip == "hla_heavy_run_fwd" ||
-	       clip == "hla_mc_walk_fwd" || clip == "hla_mc_run_fwd";
-}
-
-inline std::string SelectDirectionalStopClip(float lastFwd, float lastRight) {
-	if (std::fabs(lastRight) > std::fabs(lastFwd) * 1.15f)
-		return lastRight > 0.f ? "hla_walk_stop_r" : "hla_walk_stop_l";
-	return lastFwd < 0.f ? "hla_walk_stop_back" : "hla_walk_stop_fwd";
-}
-
-inline std::string DirectionalPrefixForClip(const std::string &currentClip, bool isWalking, bool allowIdle, bool isDucking) {
-	if (isDucking) return "hla_crouch_walk";
-	if (HasPrefix(currentClip, "hla_sup_sprint_") && !isWalking) return "hla_sup_sprint";
-	if (HasPrefix(currentClip, "hla_heavy_run_") && !isWalking) return "hla_heavy_run";
-	if (HasPrefix(currentClip, "hla_mc_")) return isWalking ? "hla_mc_walk" : "hla_mc_run";
-	if (isWalking) return "hla_walk";
-	return allowIdle ? "hla_run" : "hla_run";
-}
-
-inline std::string SelectDirectionalClip(const std::string &currentClip, float fwdSpeed, float rightSpeed,
-                                         bool isWalking = false, bool allowIdle = false, bool isDucking = false) {
-	const bool isDirSet = IsDirectionalClip(currentClip) ||
-	                      (allowIdle && (currentClip == "hla_combat_idle" || currentClip == "hla_crouch_idle"));
-	if (!isDirSet) return currentClip;
-	const float speed = std::sqrt(fwdSpeed * fwdSpeed + rightSpeed * rightSpeed);
-	if (speed < 10.f) return allowIdle ? (isDucking ? "hla_crouch_idle" : "hla_combat_idle") : currentClip;
-	static const char *const kOctants[8] = {
-	    "_fwd", "_fwd_r", "_strafe_r", "_back_r", "_back", "_back_l", "_strafe_l", "_fwd_l"};
-	constexpr float kQuarterPi = 0.78539816339f;
-	constexpr float kEighthPi = 0.3926990817f;
-	const float ang = std::atan2(rightSpeed, fwdSpeed); // 0=+fwd, +pi/2=+right, pi=back, -pi/2=+left
-	const int oct = ((int(std::floor((ang + kEighthPi) / kQuarterPi)) % 8) + 8) % 8;
-	std::string prefix = DirectionalPrefixForClip(currentClip, isWalking, allowIdle, isDucking);
-	if (!isDucking && !HasPrefix(currentClip, "hla_sup_sprint_") && !HasPrefix(currentClip, "hla_heavy_run_") &&
-	    !HasPrefix(currentClip, "hla_mc_") && !isWalking && !allowIdle) {
-		prefix = (speed > 120.f) ? "hla_run" : "hla_walk";
-	}
-	return prefix + kOctants[oct];
-}
-
-// Continuous MoveHeading angular blend (HL:A CDirectionalBlendAnimNode equivalent): returns the
-// two bracketing octant clip IDs and blend weight in [0, 1] for smooth strafe/diagonal transitions.
-inline bool SelectDirectionalBlendPair(const std::string &currentClip, float fwdSpeed, float rightSpeed,
-                                       bool isWalking, bool isDucking,
-                                       std::string &outClipA, std::string &outClipB, float &outBlendT) {
-	const float speed = std::sqrt(fwdSpeed * fwdSpeed + rightSpeed * rightSpeed);
-	if (speed < 10.f) return false;
-	static const char *const kOctants[8] = {
-	    "_fwd", "_fwd_r", "_strafe_r", "_back_r", "_back", "_back_l", "_strafe_l", "_fwd_l"};
-	constexpr float kQuarterPi = 0.78539816339f;
-	const float ang = std::atan2(rightSpeed, fwdSpeed);
-	float f = ang / kQuarterPi;
-	f = std::fmod(f, 8.f);
-	if (f < 0.f) f += 8.f;
-	const int idxA = int(std::floor(f)) % 8;
-	const int idxB = (idxA + 1) % 8;
-	outBlendT = std::clamp(f - std::floor(f), 0.f, 1.f);
-	const std::string prefix = DirectionalPrefixForClip(currentClip, isWalking, /*allowIdle=*/true, isDucking);
-	outClipA = prefix + kOctants[idxA];
-	outClipB = prefix + kOctants[idxB];
-	return true;
-}
 inline constexpr int kCoreArmUpperL = 8;
 inline constexpr int kCoreArmLowerL = 9;
 inline constexpr int kCoreHandL = 10;
@@ -197,27 +127,14 @@ struct Clip {
 	}
 };
 
-// Recommended `sv_maxspeed` for the local player while a clip plays, ported from Half-Life: Alyx
-// AnimGraph MoveSpeed breakpoints (combine_soldier_new_content_procedural_rebuild & live sweep_npc_1):
-//  - > 0: authentic HL:A pace per stance/family scaled by speedScale (69.6 walk, 139.2 jog,
-//         180 sprint, 76 crouch walk, 105 heavy jog; or clip's measured rootSpeed)
-//  - -1: leave engine `sv_maxspeed` untouched (never freezes WASD on stationary/reaction/gesture clips)
-inline float RecommendedMaxSpeedForClip(const Clip &clip, bool directionalMode, bool isWalking = false,
-                                        bool isDucking = false, bool upperBodyOnly = false,
-                                        float speedScale = 1.0f) {
-	if (upperBodyOnly) return -1.f;
-	const float sc = std::clamp(speedScale, 0.1f, 3.0f);
-	if (directionalMode) {
-		float base = 139.2f;
-		if (isDucking) base = 76.f;
-		else if (isWalking) base = HasPrefix(clip.id, "hla_mc_") ? 56.f : 69.6f;
-		else if (HasPrefix(clip.id, "hla_sup_sprint_")) base = 180.f;
-		else if (HasPrefix(clip.id, "hla_heavy_run_")) base = 105.f;
-		return std::clamp(base * sc, 25.f, 320.f);
-	}
-	if (clip.category == uint8_t(Category::Locomotion) && clip.rootSpeed > 10.f)
-		return std::clamp(clip.rootSpeed * sc, 25.f, 320.f);
-	return -1.f;
+// `sv_maxspeed` for the local player while a clip plays, or -1 to leave the game's own. Only a full-body
+// walk with a pace of its own (a patrol, a limp) holds the player to it; the directional cycles keep up with
+// any speed instead, and clips that stay put never hold the player still.
+inline float RecommendedMaxSpeedForClip(const Clip &clip, bool upperBodyOnly = false, float speedScale = 1.0f) {
+	if (upperBodyOnly || clip.category != uint8_t(Category::Locomotion) || clip.rootSpeed <= 10.f ||
+	    IsDirectionalClip(clip.id))
+		return -1.f;
+	return std::clamp(clip.rootSpeed * std::clamp(speedScale, 0.1f, 3.0f), 25.f, 320.f);
 }
 
 struct Library {
@@ -626,6 +543,28 @@ inline void QuatFromTo(const float a[3], const float b[3], float out[4]) {
 	QuatNorm(out, out);
 }
 
+// Turns limb bone `core` so that it points where the clip says: the two skeletons' limbs differ in shape.
+// End bones ride along with their limb. Parents first: `corr` is filled bone by bone.
+inline void CoreAimCorrection(const Pose *bind, const float rotDelta[kCoreBones][4], const float dir[kCoreBones][3],
+                              int core, float corr[kCoreBones][4]) {
+	QuatIdentity(corr[core]);
+	const int child = kCoreChild[core];
+	const float *d = dir[core];
+	if (child >= 0 && d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 0.25f) {
+		float bd[3] = {bind[child].p[0] - bind[core].p[0], bind[child].p[1] - bind[core].p[1],
+		               bind[child].p[2] - bind[core].p[2]};
+		const float bl = std::sqrt(bd[0] * bd[0] + bd[1] * bd[1] + bd[2] * bd[2]);
+		if (bl > 1e-4f) {
+			for (int k = 0; k < 3; ++k) bd[k] /= bl;
+			float cur[3];
+			QuatRotate(rotDelta[core], bd, cur);
+			QuatFromTo(cur, d, corr[core]);
+		}
+	} else if (kCoreEndParent[core] >= 0) {
+		for (int k = 0; k < 4; ++k) corr[core][k] = corr[kCoreEndParent[core]][k];
+	}
+}
+
 // Height of the ground under a model-space point, in model space (the entity's floor is z = 0).
 // footIndex: 0 = left ankle, 1 = right ankle.
 using GroundProbeFn = bool (*)(void *user, int footIndex, const float modelPos[3], float *groundZ);
@@ -687,7 +626,8 @@ struct WeaponHoldPose {
 
 // Two-bone leg IK: bends hip -> knee -> ankle so the ankle reaches `target`, keeping the knee on the side
 // it already points to. Rotates the three bones' world rotations to match and moves knee and ankle.
-inline void SolveLegIK(Pose &hip, Pose &knee, Pose &ankle, const float target[3]) {
+// `bend`, a unit vector, says which way the knee goes when the leg is too straight to tell.
+inline void SolveLegIK(Pose &hip, Pose &knee, Pose &ankle, const float target[3], const float *bend = nullptr) {
 	float h[3] = {hip.p[0], hip.p[1], hip.p[2]};
 	float k[3] = {knee.p[0], knee.p[1], knee.p[2]};
 	float a[3] = {ankle.p[0], ankle.p[1], ankle.p[2]};
@@ -703,8 +643,10 @@ inline void SolveLegIK(Pose &hip, Pose &knee, Pose &ankle, const float target[3]
 	const float dc = std::clamp(d, dmin, dmax);
 	float dir[3] = {ht[0] / d, ht[1] / d, ht[2] / d};
 	// Pole: the current knee direction with the hip->target part removed.
-	const float kd = hk[0] * dir[0] + hk[1] * dir[1] + hk[2] * dir[2];
-	float pole[3] = {hk[0] - dir[0] * kd, hk[1] - dir[1] * kd, hk[2] - dir[2] * kd};
+	float side[3] = {hk[0], hk[1], hk[2]};
+	if (bend) for (int i = 0; i < 3; ++i) side[i] += bend[i] * l1 * 0.25f;
+	const float kd = side[0] * dir[0] + side[1] * dir[1] + side[2] * dir[2];
+	float pole[3] = {side[0] - dir[0] * kd, side[1] - dir[1] * kd, side[2] - dir[2] * kd};
 	float pl = std::sqrt(pole[0] * pole[0] + pole[1] * pole[1] + pole[2] * pole[2]);
 	if (pl < 1e-4f) { pole[0] = 1.f; pole[1] = 0.f; pole[2] = 0.f; pl = 1.f; }
 	for (int i = 0; i < 3; ++i) pole[i] /= pl;
@@ -833,36 +775,7 @@ inline void ApplyPoseToSkeleton(int count, const int *parents, const int *boneTo
 			}
 			float q[4];
 			QuatMul(sample.rotDelta[core], bind[core].q, q);
-			const int child = kCoreChild[core];
-			const float *d = sample.dir[core];
-			if (child >= 0 && d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 0.25f) {
-				float bd[3] = {bind[child].p[0] - bind[core].p[0], bind[child].p[1] - bind[core].p[1],
-				               bind[child].p[2] - bind[core].p[2]};
-				const float bl = std::sqrt(bd[0] * bd[0] + bd[1] * bd[1] + bd[2] * bd[2]);
-				if (bl > 1e-4f) {
-					for (int k = 0; k < 3; ++k) bd[k] /= bl;
-					float cur[3];
-					QuatRotate(sample.rotDelta[core], bd, cur);
-					// Shortest-arc rotation from `cur` to the wanted direction `d`.
-					const float dotv = cur[0] * d[0] + cur[1] * d[1] + cur[2] * d[2];
-					float s[4];
-					if (dotv < -0.9999f) {
-						float ax[3] = {cur[1], -cur[0], 0.f};
-						if (ax[0] * ax[0] + ax[1] * ax[1] < 1e-6f) { ax[0] = 0.f; ax[1] = cur[2]; ax[2] = -cur[1]; }
-						const float al = std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
-						s[0] = ax[0] / al; s[1] = ax[1] / al; s[2] = ax[2] / al; s[3] = 0.f;
-					} else {
-						s[0] = cur[1] * d[2] - cur[2] * d[1];
-						s[1] = cur[2] * d[0] - cur[0] * d[2];
-						s[2] = cur[0] * d[1] - cur[1] * d[0];
-						s[3] = 1.f + dotv;
-						QuatNorm(s, s);
-					}
-					for (int k = 0; k < 4; ++k) corr[core][k] = s[k];
-				}
-			} else if (kCoreEndParent[core] >= 0) {
-				for (int k = 0; k < 4; ++k) corr[core][k] = corr[kCoreEndParent[core]][k];
-			}
+			CoreAimCorrection(bind, sample.rotDelta, sample.dir, core, corr);
 			QuatMul(corr[core], q, targetWorld[i].q);
 			QuatNorm(targetWorld[i].q, targetWorld[i].q);
 		} else {

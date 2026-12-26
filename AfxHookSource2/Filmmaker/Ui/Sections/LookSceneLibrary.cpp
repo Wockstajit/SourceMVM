@@ -388,6 +388,49 @@ void DToggle(PanelCtx& c, Column& col, const SO::Decal& d, const char* field, co
 	Tooltip(tip);
 }
 
+// The decal's own words. Kept when the field loses focus, not only on Enter. The buffer's size keeps
+// the text to 64 bytes, and ImGui never cuts a character in two.
+void DecalTextField(PanelCtx& c, const Rect& r, const SO::Decal& d) {
+	static char text[65] = {};
+	static int textId = -1;
+	static bool dirty = false;
+	auto commit = [&]() {
+		std::string clean;
+		for (const char* p = text; *p; ++p)
+			if (*p != '"' && *p != ';') clean += *p;
+		Decal(c, "set %d text %s", textId, clean.c_str());
+		dirty = false;
+	};
+	if (textId != d.id && dirty) commit();
+	const ImGuiID id = ImGui::GetID("decaltext");
+	if (textId != d.id || (!dirty && ImGui::GetActiveID() != id)) std::snprintf(text, sizeof(text), "%s", d.text.c_str());
+	textId = d.id;
+
+	const float h = std::min(r.H(), S(Metric::SegH)), rad = S(Surf().controlRadius);
+	const Rect f(r.min.x, r.Center().y - h * 0.5f, r.max.x, r.Center().y + h * 0.5f);
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	dl->AddRectFilled(f.min, f.max, Surf().field, rad);
+	ImGui::PushFont(Font(FontRole::Body));
+	ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+	ImGui::PushStyleColor(ImGuiCol_Text, Ink::Strong);
+	ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, Fade(Acc().base, 0.35f));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
+	ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+	const float th = ImGui::GetFontSize(), tx = f.min.x + S(10.0f);
+	ImGui::SetCursorScreenPos(ImVec2(tx, f.Center().y - th * 0.5f));
+	ImGui::SetNextItemWidth(std::max(S(20.0f), f.max.x - S(6.0f) - tx));
+	ImGui::InputText("decaltext", text, sizeof(text), ImGuiInputTextFlags_AutoSelectAll);
+	const bool active = ImGui::IsItemActive();
+	dirty = dirty || ImGui::IsItemEdited();
+	if (!text[0] && !active) dl->AddText(Font(FontRole::Body), th, ImVec2(tx, f.Center().y - th * 0.5f), Ink::Faint,
+		T("Click to type decal text\xE2\x80\xA6"));
+	ImGui::PopStyleVar(2);
+	ImGui::PopStyleColor(3);
+	ImGui::PopFont();
+	dl->AddRect(f.min, f.max, active ? Acc().base : Surf().fieldLine, rad, 0, 1.0f);
+	if (dirty && !active) commit();   // Enter, Tab or a click elsewhere
+}
+
 } // namespace
 
 void DecalsPage(PanelCtx& c, Column& col) {
@@ -473,15 +516,7 @@ void DecalsPage(PanelCtx& c, Column& col) {
 
 	if (d.kind == "text") {
 		SubHead(col, T("Text"));
-		const Rect r = col.Row();
-		std::string typed;
-		if (RenderParts::TextField("text", r, d.text.c_str(), T("Click to type decal text\xE2\x80\xA6"), false, true, typed)) {
-			std::string clean;
-			for (char ch : typed)
-				if (ch != '"' && ch != ';') clean += ch;
-			if (clean.size() > 64) clean.resize(64);
-			Decal(c, "set %d text %s", d.id, clean.c_str());
-		}
+		DecalTextField(c, col.Row(), d);
 		DSlider(c, col, d, "fontSize", T("Font size"), d.fontSize, 18, 160, 0, "px", T("Bigger text is also sharper."));
 		DToggle(c, col, d, "outline", T("Dark outline"), d.outline, T("Adds a dark border around letters so text stays readable on bright walls."));
 	} else if (d.kind == "image" || d.kind == "video") {

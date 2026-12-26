@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,13 +15,24 @@ import unittest
 from unittest import mock
 
 
-HELPER = Path(__file__).absolute().parent.parent / "tools" / "archive-mvm-debug-log.py"
+SOURCE = Path(__file__).absolute().parent.parent / "tools" / "archive-mvm-debug-log.py"
+# The helper only works under Automation/runs beside its own folder, so the tests run a copy in a
+# temporary tree. This repository's Automation/runs may be a junction, which the helper rejects.
+TREE = tempfile.TemporaryDirectory(prefix="debug-log-archive-tests-")
+HELPER = Path(os.path.realpath(TREE.name)) / "Python" / "tools" / SOURCE.name
+HELPER.parent.mkdir(parents=True)
+(HELPER.parents[2] / "Automation").mkdir()
+shutil.copyfile(SOURCE, HELPER)
 spec = importlib.util.spec_from_file_location("debug_log_archive", HELPER)
 archive = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(archive)
 NAME = "mvm_debug_20261012_150001.log"
 HEADER = b"=== SOURCE:MVM debug log started 2026-10-12 15:00:01 ===\n"
 FOOTER = b"\n=== stopped 15:01:02 events=9 unique=4 repeats_combined=5 ===\n"
+
+
+def tearDownModule():
+    TREE.cleanup()
 
 
 @unittest.skipUnless(os.name == "nt", "Requires the Windows protection used by the production helper")

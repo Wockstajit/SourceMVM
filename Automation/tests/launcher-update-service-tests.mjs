@@ -168,12 +168,18 @@ test('automatic updates off still needs an installed runtime before GO unlocks',
   assert.match((await f.service.check()).message, /No runtime is installed yet/);
   assert.throws(f.service.assertCanLaunch);
 });
-test('a malformed list or a published release with no update metadata never reports current', async () => {
+test('a malformed list or a published release with no update metadata never reports current, and GO works', async () => {
   for (const releases of [{}, [{ draft: false, assets: [] }]]) {
-    const f = fixture({ loadReleases: async () => releases });
-    assert.equal((await f.service.check()).state, 'error');
-    assert.throws(f.service.assertCanLaunch);
-    assert.deepEqual(f.calls, []);
+    const runtimeCalls = [];
+    const f = fixture({ loadReleases: async () => releases,
+      prepareRuntime: async (options) => { runtimeCalls.push(options); } });
+    const result = await f.service.check();
+    assert.equal(result.state, 'ready');
+    assert.equal(result.skipped, true);
+    assert.equal(result.message, 'UPDATES COULD NOT BE CHECKED');
+    assert.doesNotThrow(f.service.assertCanLaunch);
+    assert.deepEqual(runtimeCalls, [{ online: false }]);
+    assert.equal(f.logs.length, 1);
   }
 });
 test('runtime installation failure blocks GO even when the launcher is current', async () => {
@@ -181,10 +187,19 @@ test('runtime installation failure blocks GO even when the launcher is current',
   assert.match((await f.service.check()).message, /Runtime locked/);
   assert.throws(f.service.assertCanLaunch);
 });
-test('a failed metadata check blocks launch; a failed download or install keeps the current app launchable', async () => {
-  const f = fixture({ updater: { checkForUpdates: async () => { throw new Error('Bad metadata'); } } });
-  assert.equal((await f.service.check()).state, 'error');
-  assert.throws(f.service.assertCanLaunch);
+test('a failed check, download or install keeps the current app launchable', async () => {
+  // The real updater also emits an error event while the check is failing.
+  let service;
+  const f = fixture({ updater: { checkForUpdates: async () => {
+    service.fail(new Error('Bad metadata'));
+    throw new Error('Bad metadata');
+  } } });
+  service = f.service;
+  const checked = await f.service.check();
+  assert.equal(checked.state, 'ready');
+  assert.equal(checked.message, 'UPDATES COULD NOT BE CHECKED');
+  assert.equal(f.events.some(event => event.state === 'error'), false);
+  assert.doesNotThrow(f.service.assertCanLaunch);
   for (const at of ['download', 'install', 'empty']) {
     const g = fixture({ updater: {
       checkForUpdates: async () => ({ isUpdateAvailable: true, updateInfo: { version: '0.1.7' } }),
@@ -282,6 +297,7 @@ test('the actual main-process launch IPC denies bypasses and launches only after
     blenderExporting: false,
     ipcMain: { on() {}, handle: (name, fn) => handlers.set(name, fn) },
     updateService: f.service, settings: {}, launchInProgress: false,
+    findCs2Processes: async () => ({ ids: [] }),
     saveSettings: next => { saves++; return next; },
     launchWithSettings: async () => { launches++; return { ok: true }; },
   });

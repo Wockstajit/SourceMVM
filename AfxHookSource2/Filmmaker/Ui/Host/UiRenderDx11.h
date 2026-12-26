@@ -15,12 +15,14 @@
 //                      and runs a separable gaussian over it twice (about CSS blur(28px) at 1080p).
 //                      Texture coordinates 0..1 span that rect.
 //   16 and up          RGBA images the host registers (SetImage)
+//   kTexFirstShot up   parts of the frame kept as pictures (DrawSnapshot::Shot)
 //
 // Snapshots are handed over through three buffers: the main thread fills one, publishes it, and the
 // render thread takes the newest published one, so neither waits on the other.
 
 #include <imgui.h>
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
@@ -44,14 +46,23 @@ struct DrawSnapshot {
 	std::vector<ImDrawIdx> indices;
 	std::vector<Cmd> cmds;
 	float displayW = 0.0f, displayH = 0.0f; // the space the vertices are in (the game window's client px)
-	bool backdrop = false;                  // a command samples kTexBackdrop
+	bool backdrop = false;                  // a command samples kTexBackdrop, or a shot is due
 	float backdropRect[4] = {};             // x0 y0 x1 y1 in display px: what the blurred copy shows
+	float hole[4] = {};                     // x0 y0 x1 y1 in display px: left out of the blurred copy
+	// A picture to keep: the part of the frame under rect, before the UI is drawn, as texture `texture`
+	// (kTexFirstShot and up). Asked for in every snapshot until Renderer::ShotDone() reaches the serial.
+	struct Shot {
+		uint64_t serial = 0;                // 0: none
+		uint64_t texture = 0;
+		float rect[4] = {};                 // x0 y0 x1 y1 in display px
+		int w = 0, h = 0;                   // the size it is kept at
+	} shot;
 	uint64_t frame = 0;                     // the main frame that built it
 	unsigned long long publishedMs = 0;     // GetTickCount64 when it was published
 
 	void Clear() {
 		vertices.clear(); indices.clear(); cmds.clear();
-		backdrop = false; displayW = displayH = 0.0f; frame = 0; publishedMs = 0;
+		shot = Shot(); hole[0] = hole[1] = hole[2] = hole[3] = 0.0f; backdrop = false; displayW = displayH = 0.0f; frame = 0; publishedMs = 0;
 	}
 };
 
@@ -85,6 +96,10 @@ public:
 
 	// ---- any thread
 	RendererStats Stats() const;
+	// The newest DrawSnapshot::Shot taken, and a number that changes when every kept picture was lost
+	// with its device.
+	uint64_t ShotDone() const { return m_shotDone.load(); }
+	uint32_t ShotEpoch() const { return m_shotEpoch.load(); }
 
 private:
 	struct Impl;
@@ -101,6 +116,9 @@ private:
 	PendingFont m_font;
 	std::unordered_map<uint64_t, PendingImage> m_images;
 	uint64_t m_texVersion = 0;
+
+	std::atomic<uint64_t> m_shotDone{ 0 };
+	std::atomic<uint32_t> m_shotEpoch{ 0 };
 
 	mutable std::mutex m_statsMutex;
 	RendererStats m_stats;

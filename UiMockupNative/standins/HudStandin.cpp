@@ -97,6 +97,9 @@ void InitHud(Model& m) {
 	h.takes.a = "0:12";
 	h.takes.b = "1:30";
 
+	// The menu's key in a private match: `mvm_test menu off` shows it, as closing the menu does.
+	h.matchHint.shown = false;
+
 	HudModel::Viewport& v = h.viewport;
 	v.on = false;
 	v.bbW = 1920;

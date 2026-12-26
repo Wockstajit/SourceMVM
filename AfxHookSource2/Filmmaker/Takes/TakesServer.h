@@ -31,6 +31,7 @@ bool HooksInstalled();
 
 // -- World -----------------------------------------------------------------------------------------
 bool Active();            // a local server has an entity system and a human on it
+bool TeamIntro();         // the team line-up shot at the start of a half is on screen
 int TickCount();
 int MaxClients();
 void *ControllerBySlot(int slot);
@@ -39,6 +40,7 @@ bool ControllerIsBot(void *controller);
 void *PawnOf(void *controller);       // the CCSPlayerPawn, alive or dead
 void *ControllerOfPawn(void *pawn);
 bool Alive(void *pawn);
+bool InNoclip(void *controller);
 int Team(void *entity);
 int Health(void *entity);
 int Armor(void *pawn);
@@ -78,6 +80,8 @@ bool IsWalking(void *pawn);
 bool IsDucking(void *pawn);
 bool EyeAngles(void *pawn, float &pitch, float &yaw);
 bool EyePosition(void *pawn, float out[3]);
+// Where the picture shows this entity: the client's copy, a few ticks behind the server while it moves.
+bool ShownOrigin(void *entity, float out[3]);
 // Any of the three may be null to leave it alone. Clients do not interpolate across a teleport,
 // so a correction made with it shows as a jump.
 bool Teleport(void *pawn, const float *pos, const float *ang, const float *vel);

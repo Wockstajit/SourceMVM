@@ -84,7 +84,7 @@ replace any key inside the shot's span and keep the rest, the edit is one undo s
 switches to Manual speed so the keys' ticks are the timing. A move that would reach the subject is
 refused. A move that would need a view wider than 160 or narrower than 5 degrees is shortened.
 The editor reports the fallback distance, shortened travel, and failed creation. `mvm_debug` logs
-`campath.dollyzoom`. Tests: `dolly-zoom-math-tests.cpp`.
+`campath.dollyzoom`.
 
 ## The TIMELINE dock
 
@@ -108,7 +108,7 @@ dragged value (`camtl setval`), a graph edit, an undo and a load (`SanitizeMarke
 a value folds back to the same direction within one turn. Non-finite values reset, positions stay
 within 1e6 units, FOV within 1 to 179, and a runaway handle drops to 0. A saved yaw of 4.7e10 once
 froze the game on every load of its demo, because every angle wrap walked 360 at a time; wraps are
-one step now (`std::remainder`), and `angle-wrap-loop-tests.mjs` keeps the loops out.
+one step now (`std::remainder`).
 
 Two models stay authoritative in C++: camera channels in `GraphExpModel`, owned by `Movie/GraphExpHost.h` (`grapheditor ...`, baked into the camera path) and scene properties in the scene track (`scenekeys graph ...`). The native UI reads both through `Ui/Host/ModelTimeline.cpp`: the seven camera channels, `scene` (SceneKeys_AppendTimelineState), the render range, the path's marker ticks with their shakes, the tick rate and path playback.
 
@@ -128,7 +128,7 @@ A property switched on has to show. The `env.*` channels (sun, fog, clouds, grad
 
 **Diagnosis.** `mvm_debug` logs `scenekeys.set` (every new key, sampled re-keys, with the playhead it used), `scenekeys.move` (sampled drags) and `playhead.hold` (hold, landed, drop and why). `mirv_filmmaker scenekeys status` prints each armed or keyed property with its keys and the value resolved at the playhead.
 
-Tests: `SceneKeyframeTrackTests` (catalog names and groups, sampling, drag offsets, serialization), `Automation/tests/scene-graph-tests.mjs`, `scene-keys-ui-tests.mjs` and `graph-timeline-nav-tests.mjs`.
+Tests: `SceneKeyframeTrackTests` (catalog names and groups, sampling, drag offsets, serialization).
 
 ## Known contracts / gotchas
 

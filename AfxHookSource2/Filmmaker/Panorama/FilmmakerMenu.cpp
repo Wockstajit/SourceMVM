@@ -4,6 +4,7 @@
 #include "PanoramaFindPanel.h"
 #include "FilmmakerGuiJs.h"
 #include "../Filmmaker.h"
+#include "../WorldReady.h"
 #include "../Demo/DemoLibrary.h"
 #include "../Demo/DemoRepair.h"
 #include "../Demo/DemoCsgoPort.h"
@@ -195,16 +196,26 @@ void FilmmakerMenu::RunFrame(DemoLibrary& library) {
 				" $.RegisterForUnhandledEvent('CSGOHidePauseMenu', function(){ set('0'); });"
 				" $.RegisterForUnhandledEvent('CSGOShowMainMenu', function(){ set('1'); });"
 				" $.RegisterForUnhandledEvent('CSGOHideMainMenu', function(){ set('0'); });"
+				// The loading screen (WorldReadyMath::Cover). It is unloaded twice: emptied as a load
+				// begins, and again once it has faded out over the running map. This may start in the
+				// middle of a load, so only one seen to finish counts.
+				" var done = false, cover = function(v){ try { cp.SetAttributeString('mvmLoadingScreen', v); } catch(e){} };"
+				" $.RegisterForUnhandledEvent('JsOnMapLoadStarted', function(){ done = false; cover('1'); });"
+				" $.RegisterForUnhandledEvent('JsOnMapLoadFinished', function(){ done = true; });"
+				" $.RegisterForUnhandledEvent('UnloadLoadingScreenAndReinit', function(){ if (done) cover('2'); });"
 				"})();";
 			if (m_bridge.RunScript(kPauseMenuTrackerJs)) {
 				m_pauseTrackerInstalled = true;
 				m_symPauseMenu = m_bridge.MakeSymbol("mvmPauseMenuOpen");
+				m_symLoadingScreen = m_bridge.MakeSymbol("mvmLoadingScreen");
 			}
 		} else if (m_symPauseMenu >= 0) {
 			const std::string v =
 				m_bridge.GetAttributeString(m_bridge.ContextPanel(), m_symPauseMenu, "");
 			if (!v.empty())
 				UiInputGate_SupplyPauseMenuOpen(v == "1");
+			if (m_symLoadingScreen >= 0)
+				WorldReady_SupplyLoadingScreen(std::atoi(m_bridge.GetAttributeString(m_bridge.ContextPanel(), m_symLoadingScreen, "0").c_str()));
 		}
 	}
 

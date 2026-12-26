@@ -329,7 +329,7 @@ Weapon Recoil's classifier has no knife member (it describes how a weapon fires)
 through that classifier, so the two features can never disagree about what an MP9 is. A gun that
 classifier does not recognise defaults to the rifle hinge. An unknown firearm is still a firearm.
 
-Both the WEAPON RECOIL and WEAPON BOB cards carry a PIVOT section, built from one shared native section, so the two can never drift apart. It has a class strip with
+Both the WEAPON RECOIL and WEAPON BOB cards carry a Pivot tab, built from one shared native section, so the two can never drift apart. It has a class strip with
 only the weapon in shot selectable, Forward / Right / Up sliders for it, a note naming that weapon, Reset
 Pivots, and that effect's marker toggle labelled with its colour. State reaches the panel as two
 prefixed blocks, `pvr*` for recoil and `pvb*` for bob.
@@ -396,6 +396,10 @@ the carrier onto real footfalls. The pull is partial, never a snap.
 
 The maths is in `WeaponBobMath.h`, unit tested by `WeaponBobMathTests` (CTest). The CONFIG card is
 "WEAPON BOB", under WEAPON RECOIL.
+
+The defaults (a fresh install, and the card's Reset) are tuned by eye and live in `WeaponBob.h`:
+Amount 98, Sway 31, Tilt 31, Cadence 88, Step Sync 60, Look Sway 150, Inertia 150, Idle Breath 150,
+Camera Share 21. The card itself starts off.
 
 ```text
 mirv_filmmaker weaponbob on|off|toggle

@@ -22,19 +22,27 @@
     "package:portable-zip": "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/build-portable-zip.ps1"
   },
   "dependencies": {
-    "electron-updater": "^6.8.9",
-    "lucide-react": "^1.29.0",
-    "react": "latest",
-    "react-dom": "latest"
+    "electron-updater": "^6.8.11",
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@types/react": "latest",
-    "@types/react-dom": "latest",
-    "@vitejs/plugin-react": "latest",
-    "electron": "latest",
-    "electron-builder": "latest",
-    "typescript": "latest",
-    "vite": "latest"
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "electron": "^43.10.1",
+    "electron-builder": "^26.18.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  },
+  "overrides": {
+    "electron-updater": {
+      "semver": "^7.8.6"
+    },
+    "app-builder-lib": {
+      "semver": "^7.8.6"
+    }
   },
   "build": {
     "appId": "com.sourcemvm.launcher",

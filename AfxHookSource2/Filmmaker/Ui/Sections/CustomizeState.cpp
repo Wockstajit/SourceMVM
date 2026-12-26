@@ -233,6 +233,21 @@ void Reseed(PanelCtx& c, State& st, bool targetChanged) {
 		c.Value(kSlotValue, (float)st.holding) = (float)st.holding;
 		ShowFamily(c, kFamilyFollow);
 	}
+	// The picks set aside when this player stopped showing.
+	const auto kept = st.kept.find(st.targetKey);
+	if (kept != st.kept.end()) {
+		for (int s = 0; s < CM::SlotCount; ++s) {
+			const Kept& k = kept->second[(size_t)s];
+			const int sel = k.has && k.def == st.loadout[s].def ? FindValue(m, st, s, k.value) : -1;
+			if (sel < 0) continue;
+			st.slot[s].sel = sel;
+			st.slot[s].wear = k.wear;
+			st.slot[s].touched = true;
+			st.dirty = true;
+			SaveWear(m, st, s);
+		}
+		st.kept.erase(kept);
+	}
 	// ensureActiveSlotVisible.
 	if (!Carried(st, ActiveSlot(c))) {
 		static const int order[] = { CM::Primary, CM::Secondary, CM::Knife, CM::Agent, CM::Gloves };
@@ -431,6 +446,7 @@ void Sync(PanelCtx& c, State& st) {
 	const CM& m = c.m.customize;
 	const CM::Player* p = m.Target();
 	const std::string key = p ? p->key : std::string("none");
+	if (key != st.targetKey) Stash(m, st);   // while the loadout still is the old player's
 	ReadLoadout(p, st);
 	const std::string sig = Signature(p, st);
 	if (st.seeded && key == st.targetKey && sig == st.sig && st.catalogRevision == m.catalogRevision) return;
@@ -445,6 +461,16 @@ void Sync(PanelCtx& c, State& st) {
 void Discard(State& st) {
 	st.seeded = false;
 	st.confirmReset = false;
+}
+
+void Stash(const CM& m, State& st) {
+	if (!st.seeded || !st.dirty) return;
+	auto& kept = st.kept[st.targetKey];
+	for (int s = 0; s < CM::SlotCount; ++s) {
+		kept[(size_t)s] = Kept();
+		const CM::Item* it = st.slot[s].touched ? Selected(m, st, s) : nullptr;
+		if (it) kept[(size_t)s] = { true, st.loadout[s].def, it->value, st.slot[s].wear };
+	}
 }
 
 const CM::Item& ItemOf(const CM& m, const State& st, int slot, const Option& o) {

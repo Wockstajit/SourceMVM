@@ -26,7 +26,7 @@ const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
-const { downloadToFile, extractZip } = require('./download-util.cjs');
+const { downloadToFile, extractZip, fetchWithTimeout } = require('./download-util.cjs');
 
 // gyan.dev is one of the two Windows build sources ffmpeg.org itself links to, and it publishes a
 // matching .sha256 next to each archive, so the download can be verified rather than trusted.
@@ -170,11 +170,12 @@ function detect(configuredExe, { force = false } = {}) {
 // ---- install ---------------------------------------------------------------------------------
 
 async function fetchText(url) {
-  const response = await net.fetch(url, {
+  return fetchWithTimeout(net.fetch, url, {
     headers: { 'User-Agent': `SourceMovieMaker/${app.getVersion()}` },
+  }, async (response) => {
+    if (!response.ok) throw new Error(`${url} responded ${response.status} ${response.statusText}.`);
+    return response.text();
   });
-  if (!response.ok) throw new Error(`${url} responded ${response.status} ${response.statusText}.`);
-  return response.text();
 }
 
 /**
@@ -308,6 +309,38 @@ async function writeIniFor(runtimeDir, ffmpegExe) {
   return { ok: true, ini, path: ffmpegExe };
 }
 
+/** A PowerShell literal string: nothing inside expands. Curly quotes close one too. */
+function powershellLiteral(value) {
+  return `'${String(value).replace(/['\u2018\u2019\u201A\u201B]/g, '$&$&')}'`;
+}
+
+/**
+ * The script that appends binDir to the user's PATH. It edits the registry value as stored:
+ * [Environment]::GetEnvironmentVariable would hand back %VARS% already expanded, and writing
+ * that back freezes them and turns the value into a plain string.
+ */
+function userPathScript(binDir) {
+  return `
+$ErrorActionPreference = 'Stop'
+$dir = ${powershellLiteral(binDir)}
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+$current = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+$kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+if ($key.GetValueNames() -contains 'Path') { $kind = $key.GetValueKind('Path') }
+$wanted = $dir.TrimEnd('\\')
+$match = $current -split ';' | Where-Object {
+  $_ -ne '' -and [Environment]::ExpandEnvironmentVariables($_).Trim().Trim([char]34).TrimEnd('\\') -ieq $wanted
+}
+if ($match) { Write-Output 'already-present'; exit 0 }
+$next = $dir
+if ($current.TrimEnd(';') -ne '') { $next = $current.TrimEnd(';') + ';' + $dir }
+$key.SetValue('Path', $next, $kind)
+# A registry write tells nobody. Clearing a variable that does not exist writes nothing and sends
+# the "environment changed" message, so Explorer and new terminals pick the folder up.
+[Environment]::SetEnvironmentVariable('SMVM_PATH_REFRESH', $null, 'User')
+Write-Output 'added'`;
+}
+
 /**
  * Append our bin directory to the USER PATH (HKCU\Environment), never the machine one -- that
  * would need admin and would affect other accounts.
@@ -322,19 +355,9 @@ function addToUserPath(binDir) {
       return;
     }
     // setx truncates at 1024 characters and would silently maim a long PATH, so this goes through
-    // PowerShell's environment API instead, which does not.
-    const script = `
-$ErrorActionPreference = 'Stop'
-$dir = ${JSON.stringify(binDir)}
-$current = [Environment]::GetEnvironmentVariable('Path', 'User')
-if ($null -eq $current) { $current = '' }
-$parts = $current -split ';' | Where-Object { $_ -ne '' }
-if ($parts -contains $dir) { Write-Output 'already-present'; exit 0 }
-$next = (@($parts) + $dir) -join ';'
-[Environment]::SetEnvironmentVariable('Path', $next, 'User')
-Write-Output 'added'`;
+    // PowerShell's registry API instead, which does not.
     execFile('powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', userPathScript(binDir)],
       { windowsHide: true, timeout: 20000 }, (error, stdout, stderr) => {
         if (error) {
           resolve({ ok: false, message: (stderr || error.message).trim() });
@@ -362,4 +385,5 @@ module.exports = {
   install,
   writeIniFor,
   addToUserPath,
+  userPathScript,
 };

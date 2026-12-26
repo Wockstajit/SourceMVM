@@ -129,6 +129,7 @@ void DemoLibrary::Init() {
 			std::lock_guard<std::mutex> lock(m_enrichMutex);
 			m_enrichStop = false; // re-arm after a prior Shutdown()
 		}
+		m_enrichCancel.store(false);
 		m_enrichWorker = std::thread(&DemoLibrary::EnrichWorker, this);
 	}
 }
@@ -148,6 +149,7 @@ void DemoLibrary::Shutdown() {
 		std::lock_guard<std::mutex> lock(m_enrichMutex);
 		m_enrichStop = true;
 	}
+	m_enrichCancel.store(true);
 	m_enrichCv.notify_all();
 	if (m_enrichWorker.joinable())
 		m_enrichWorker.join();
@@ -617,7 +619,7 @@ void DemoLibrary::EnrichWorker() {
 
 void DemoLibrary::MergeRoundsForPath(const std::wstring& path) {
 	// Full parse (no account-id hint) so the helper emits the per-round timeline.
-	DemoHelperResult helper = ReadDemoInfoViaHelper(path);
+	DemoHelperResult helper = ReadDemoInfoViaHelper(path, {}, &m_enrichCancel);
 	if (!helper.ok || helper.players.empty())
 		return;
 

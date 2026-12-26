@@ -154,6 +154,8 @@ void ResetScenePage(Scene &scene, const std::string &page);
 // every global value, so Keep between demos can carry the look onto a map that has no scene saved.
 void UnbindSceneFromMap(Scene &scene);
 bool ValidName(const std::string &name);
+// A scene preset's name, typed by the user: ValidName, with any non-ASCII (UTF-8) letter allowed too.
+bool ValidPresetName(const std::string &name);
 bool ParseScene(const std::string &json, Scene &out, std::string &error);
 std::string SerializeScene(const Scene &scene);
 bool LoadObj(std::istream &stream, Mesh &mesh, std::string &error);

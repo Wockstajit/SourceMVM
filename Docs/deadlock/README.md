@@ -371,24 +371,6 @@ Reproduce, then read `%APPDATA%\HLAE\debuglogs\mvm_debug_*.log`. The hook logs u
 ctest --test-dir build/x64-deadlock-release -C Release -R "^Deadlock" --output-on-failure
 ```
 
-```batch
-node --test Automation/tests/deadlock-panorama-build-tests.mjs
-```
-
-The second one is worth knowing about. It extracts the raw JavaScript from the `*Js.h` fragments
-and runs it against a throwaway Panorama stub. It builds the workspace and renders it three times
-in every mode. This catches a failure that a parse check misses. A ReferenceError partway through a
-panel's build leaves the panel registered on nothing and half-drawn. In game, that reads as "the UI
-is just ugly" rather than as an error.
-
-```batch
-node --test Automation/tests/deadlock-mockup-tests.mjs
-```
-
-Guards the browser mockup below against drifting from the game. It covers the extraction, the
-byte-exact round trip back into the headers, and the two places where it re-implements something C++
-owns.
-
 ## The browser mockup
 
 [`UiMockupDeadlock/`](../../UiMockupDeadlock/README.md) runs the **real workspace script** in a

@@ -460,6 +460,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Takes/ActorAnimations.cpp
     Filmmaker/Takes/ActorAnimations.h
     Filmmaker/Takes/ActorAnimationsMath.h
+    Filmmaker/Takes/ActorLegsMath.h
     Filmmaker/SceneEditor/SceneEditor.cpp
     Filmmaker/SceneEditor/SceneEditor.h
     Filmmaker/SceneEditor/SceneEditorMath.h
@@ -744,6 +745,9 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Panorama/EasterEggWorldJs.h
     Filmmaker/MvmTestCommand.cpp
     Filmmaker/MvmTest.h
+    Filmmaker/WorldReady.cpp
+    Filmmaker/WorldReady.h
+    Filmmaker/WorldReadyMath.h
     Filmmaker/Cosmetics/CosmeticUiQueries.cpp
     Filmmaker/Cosmetics/CosmeticUiQueries.h
     Filmmaker/Cosmetics/CosmeticsCatalogText.cpp

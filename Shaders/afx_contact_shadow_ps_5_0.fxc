@@ -28,6 +28,8 @@ cbuffer PS_CONSTANT_BUFFER : register(b0)
 	float4 atlasInfo;
 	// packed cascade scales: x=c0, y=c1, z=c2, w=c3 ortho half-extents relative to c0
 	float4 cascadeScales;
+	// xy = the part of the depth texture the world was drawn into (below 100% render scale, its top left)
+	float4 depthUvScale;
 };
 
 Texture2D texture0; // colour
@@ -109,7 +111,7 @@ float4 main(PS_INPUT i) : SV_TARGET
 	if (strength <= 0.0001)
 		return float4(color, 1);
 
-	float depth0 = texture1.Sample(sampler0, uv).r;
+	float depth0 = texture1.Sample(sampler0, uv * depthUvScale.xy).r;
 	if (depth0 <= 0.00001 || depth0 >= 0.9999)
 		return float4(color, 1);
 

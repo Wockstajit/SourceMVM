@@ -56,7 +56,9 @@ interface WorkshopToolsStatus {
 
 interface UpdateStatus {
   state: 'checking' | 'available' | 'current' | 'downloading' | 'downloaded' | 'error' | 'dev'
-    | 'portable' | 'bundled' | 'ready' | 'installing';
+    | 'portable' | 'bundled' | 'ready' | 'installing'
+    /** CS2 is running: nothing is written, and the check repeats once it closes. */
+    | 'waiting';
   launchAllowed?: boolean;
   version?: string;
   percent?: number;
@@ -204,6 +206,8 @@ interface Window {
     /** Bytes on disk per path; slow folders are measured off the UI path. */
     getPathSizes: (targets: string[]) => Promise<Record<string, number>>;
     revealPath: (target: string) => Promise<{ ok: boolean; message?: string; fellBack?: boolean }>;
+    /** Shows launch.log in Explorer. */
+    revealLaunchLog: () => Promise<{ ok: boolean; message?: string }>;
     getSettings: () => Promise<LauncherSettings>;
     saveSettings: (settings: LauncherSettings) => Promise<LauncherSettings>;
     detectCs2: () => Promise<string>;

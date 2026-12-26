@@ -8,8 +8,8 @@
 //
 // Edits are STAGED, as in the Panorama modal this replaces: a pick or a wear change only changes the
 // state here, and the demo gets the `mirv_filmmaker cosmetics player ...` lines on Apply. Reset and the
-// actions for every player write at once. The staged state is dropped when the target or its loadout
-// changes and when the section stops showing.
+// actions for every player write at once. Staged picks are kept per player while another player or
+// section shows, and dropped by Discard or when the same player's loadout changes.
 //
 // Engine-free.
 
@@ -17,6 +17,7 @@
 
 #include <imgui.h>
 
+#include <array>
 #include <map>
 #include <set>
 #include <string>
@@ -75,8 +76,17 @@ struct SlotState {
 	int rarity = 0;                    // the picker's rarity filter: a tier, 0 for every tier
 };
 
+// A slot's staged pick, set aside while another player or section shows.
+struct Kept {
+	bool has = false;
+	int def = 0;            // the weapon the slot held, so a pick never lands on another gun
+	std::string value;      // the catalog row
+	Wear wear;
+};
+
 struct State {
 	SlotState slot[CM::SlotCount];
+	std::map<std::string, std::array<Kept, CM::SlotCount>> kept;   // per player key
 	CM::Item knifeExtra;
 	std::map<std::string, Wear> itemWear;   // per slot:value, so a finish keeps its float when you come back
 	CM::Weapon loadout[CM::SlotCount];      // the target's loadout, the held weapon filled in
@@ -113,8 +123,10 @@ void ShowFamily(PanelCtx& c, int family);
 
 // Once a frame: reseeds the staged loadout when the target, its loadout or the catalog changed.
 void Sync(PanelCtx& c, State& st);
-// Drops what is staged (Discard, the section closing): reseeded from the loadout on the next Sync.
+// Drops what is staged (Discard): reseeded from the loadout on the next Sync.
 void Discard(State& st);
+// Sets the staged picks aside under their player; the reseed for that player brings them back.
+void Stash(const CM& m, State& st);
 
 const CM::Item& ItemOf(const CM& m, const State& st, int slot, const Option& o);
 const CM::Item* Selected(const CM& m, const State& st, int slot);

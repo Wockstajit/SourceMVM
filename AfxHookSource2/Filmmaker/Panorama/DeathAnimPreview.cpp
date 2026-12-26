@@ -56,6 +56,8 @@ struct PawnState {
 std::string g_clip;
 bool g_active = false;
 ULONGLONG g_startMs = 0;
+double g_seconds = 0, g_hold = -1.0;
+float g_turn = 0.f;
 std::map<const void*, Skeleton> g_skeletons;
 std::map<int, PawnState> g_pawns;
 int g_pawnList[16] = {};
@@ -231,6 +233,19 @@ void PosePawn(int index, double seconds) {
 		if (sk->parents[b] < 0) local[b] = world[b];
 		else Relative(world[sk->parents[b]], world[b], local[b]);
 	}
+	if (g_turn != 0.f) {
+		// The user's drag: every root goes round the spot the body stands on.
+		const float q[4] = {0.f, 0.f, std::sin(g_turn * 0.5f), std::cos(g_turn * 0.5f)};
+		for (int b = 0; b < sk->count; ++b) {
+			if (sk->parents[b] >= 0) continue;
+			const Pose was = local[b];
+			const float from[3] = {was.p[0] - startPelvis.p[0], was.p[1] - startPelvis.p[1], was.p[2]};
+			QuatRotate(q, from, local[b].p);
+			local[b].p[0] += startPelvis.p[0];
+			local[b].p[1] += startPelvis.p[1];
+			QuatMul(q, was.q, local[b].q);
+		}
+	}
 	// No gun in a death: the held weapon is bone-merged onto the weapon_* bones, which no skin uses,
 	// so dropping those bones far under the floor takes the gun out of the shot and leaves the hands.
 	// (Hiding the weapon entity instead -- mesh-group mask 0 + a renderable refresh -- crashed CS2 in
@@ -249,12 +264,20 @@ void DeathAnimPreview_Set(const char* clip) {
 	g_clip = on ? clip : "";
 	g_startMs = GetTickCount64();
 	g_why = on ? "waiting for the preview pawn" : "idle";
-	// A fresh panel spawns a fresh (or recycled) pawn: re-capture its idle pose.
-	g_pawns.clear();
+	g_seconds = 0;
 	g_frame = 0;
 }
 
-bool DeathAnimPreview_Active() { return g_active; }
+void DeathAnimPreview_ForgetPawns() {
+	g_pawns.clear();
+	g_pawnCount = 0;
+	g_frame = 0;
+}
+
+void DeathAnimPreview_SetHold(double seconds) { g_hold = seconds; }
+void DeathAnimPreview_SetTurn(float radians) { g_turn = radians; }
+double DeathAnimPreview_Seconds() { return g_active ? g_seconds : 0.0; }
+int DeathAnimPreview_Pawns() { return g_active ? g_pawnCount : 0; }
 
 void DeathAnimPreview_RunLateFrame(bool configOpen) {
 	if (!g_active) return;
@@ -265,6 +288,8 @@ void DeathAnimPreview_RunLateFrame(bool configOpen) {
 	const double cycle = duration + kLoopHold;
 	double t = (GetTickCount64() - g_startMs) / 1000.0;
 	if (cycle > 0) t = t - cycle * (double)(long long)(t / cycle);
+	if (g_hold >= 0) t = g_hold;
+	g_seconds = t < duration ? t : duration;
 	for (int i = 0; i < g_pawnCount; ++i) PosePawn(g_pawnList[i], t);
 	if (MvmDebugLog_Active() && (g_frame % 120) == 1)
 		MvmDebugLog_Linef("deathanim.view", "clip=%s t=%.2f pawns=%d writes=%llu state=%s",

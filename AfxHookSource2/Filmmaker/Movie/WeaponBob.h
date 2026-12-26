@@ -106,16 +106,28 @@ public:
 	std::string DebugStateJson() const;
 
 private:
+	// What a fresh install and the card's Reset give, tuned by eye: a small, slow walk and a gun that
+	// swings well behind the aim. Each is a percent of the ARC9 motion.
+	static constexpr double kDefaultAmount = 98.0;
+	static constexpr double kDefaultSway = 31.0;
+	static constexpr double kDefaultTilt = 31.0;
+	static constexpr double kDefaultLookSway = 150.0;
+	static constexpr double kDefaultInertia = 150.0;
+	static constexpr double kDefaultIdle = 150.0;
+	static constexpr double kDefaultCameraShare = 21.0;
+	static constexpr double kDefaultStepSync = 60.0;
+	static constexpr double kDefaultRate = 88.0;
+
 	bool m_enabled = false;
-	double m_amount = 100.0;
-	double m_sway = 100.0;
-	double m_tilt = 100.0;
-	double m_lookSway = 100.0;
-	double m_inertia = 100.0;
-	double m_idle = 100.0;
-	double m_cameraShare = 12.0;
-	double m_stepSync = 60.0;
-	double m_rate = 100.0;
+	double m_amount = kDefaultAmount;
+	double m_sway = kDefaultSway;
+	double m_tilt = kDefaultTilt;
+	double m_lookSway = kDefaultLookSway;
+	double m_inertia = kDefaultInertia;
+	double m_idle = kDefaultIdle;
+	double m_cameraShare = kDefaultCameraShare;
+	double m_stepSync = kDefaultStepSync;
+	double m_rate = kDefaultRate;
 	WeaponBobClassProfile m_profiles[7];
 
 	// ---- live state ----

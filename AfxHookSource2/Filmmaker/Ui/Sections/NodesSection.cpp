@@ -105,7 +105,13 @@ public:
 		// The name over the field, so a preset's name gets the list's whole width.
 		CfgCam::RowCaption(col.Take(20.0f), T("Starter presets"), true);
 		const int pick = CfgCam::PickRow(col, "preset", "", names.data(), (int)names.size(), current, T("Choose\xE2\x80\xA6"));
-		if (pick >= 0) c.act.Run("mirv_filmmaker nodes preset %s", presets[(size_t)pick].key);
+		// Loading a preset, or Reset, over an edited graph asks first. asking: -1 no, -2 Reset, else the preset.
+		float& asking = c.Value("config.nodes.replace", -1.0f);
+		if (!m.edited || (int)asking >= (int)presets.size()) asking = -1.0f;
+		if (pick >= 0) {
+			if (m.edited) asking = (float)pick;
+			else c.act.Run("mirv_filmmaker nodes preset %s", presets[(size_t)pick].key);
+		}
 
 		// The graph editor and the graph's Reset.
 		const bool open = NodesGraph::IsOpen(c);
@@ -114,7 +120,18 @@ public:
 		const bool enabled[2] = { true, m.on };
 		const int b = FitButtonRow(col, "graph", nullptr, buttons, 2, lit, enabled);
 		if (b == 0) NodesGraph::SetOpen(c, !open);
-		else if (b == 1) c.act.Run("mirv_filmmaker nodes reset");
+		else if (b == 1) {
+			if (m.edited) asking = -2.0f;
+			else c.act.Run("mirv_filmmaker nodes reset");
+		}
+		if (asking != -1.0f) {
+			const int r = ConfirmRow(col, "replace", T("Replace the current graph?"), asking == -2.0f ? T("Reset") : T("Replace"));
+			if (r == 1) {
+				if (asking == -2.0f) c.act.Run("mirv_filmmaker nodes reset");
+				else c.act.Run("mirv_filmmaker nodes preset %s", presets[(size_t)asking].key);
+			}
+			if (r != 0) asking = -1.0f;
+		}
 
 		// The graph's nodes.
 		col.Gap(4.0f);

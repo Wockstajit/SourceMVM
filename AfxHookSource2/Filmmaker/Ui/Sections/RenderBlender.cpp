@@ -21,11 +21,11 @@ void BlenderGroup(PanelCtx& c, Column& col) {
 
 	const char* summary = b.running ? Fmt("%d%%", b.percent)
 		: (b.mode == 0 ? T("Current map") : (b.mode == 1 ? T("Selected area") : T("Demo sequence")));
-	if (!Group(c, col, "render.blender", T("BLENDER EXPORT"), true, summary)) return;
+	if (!Group(c, col, "render.blender", T("BLENDER EXPORT"), false, summary)) return;
 
 	// ---- Export target mode
 	{
-		static const char* const modeLabels[3] = { "Current map", "Selected area", "Demo sequence" };
+		const char* const modeLabels[3] = { T("Current map"), T("Selected area"), T("Demo sequence") };
 		static const char* const modeTokens[3] = { "map", "area", "demo" };
 		int mode = std::clamp(b.mode, 0, 2);
 		if (ChoiceRow("bl.mode", col, T("Export"), modeLabels, 3, mode, !b.running))
@@ -41,7 +41,7 @@ void BlenderGroup(PanelCtx& c, Column& col) {
 		if (b.mode == 2) {
 			const char* rangeText = r.resOk
 				? Fmt("%s \xE2\x86\x92 %s  \xC2\xB7  %s", Digits(r.resStart), Digits(r.resEnd - 1), camText)
-				: Fmt("%s  \xC2\xB7  %s", T("Set In/Out in RANGE above"), camText);
+				: Fmt("%s  \xC2\xB7  %s", T("Set In and Out on the Shot tab"), camText);
 			Readout(col, T("SEQUENCE"), rangeText, r.resOk ? Ink::Strong : Ink::Warn);
 		}
 	}
@@ -50,7 +50,7 @@ void BlenderGroup(PanelCtx& c, Column& col) {
 	{
 		SubCaption(col, T("SELECTED MAP AREA"));
 		if (b.mode == 2) {
-			static const char* const scopeLabels[3] = { "Shot", "Selected area", "Full map" };
+			const char* const scopeLabels[3] = { T("Shot"), T("Selected area"), T("Full map") };
 			static const char* const scopeTokens[3] = { "shot", "area", "full" };
 			int scope = std::clamp(b.mapScope, 0, 2);
 			if (ChoiceRow("bl.scope", col, T("Map"), scopeLabels, 3, scope, !b.running))
@@ -87,13 +87,13 @@ void BlenderGroup(PanelCtx& c, Column& col) {
 	// ---- Engine, Resolution, FPS, Lighting, Quality, Packing & Comparison
 	{
 		SubCaption(col, T("SCENE & QUALITY"));
-		static const char* const engineLabels[2] = { "Cycles GPU", "EEVEE" };
+		const char* const engineLabels[2] = { T("Cycles GPU"), T("EEVEE") };
 		static const char* const engineTokens[2] = { "cycles", "eevee" };
 		int eng = std::clamp(b.engine, 0, 1);
 		if (ChoiceRow("bl.engine", col, T("Engine"), engineLabels, 2, eng, !b.running))
 			c.act.Run("mirv_filmmaker render blender engine %s", engineTokens[eng]);
 
-		static const char* const resLabels[5] = { "Game", "960\xC3\x97" "540", "640\xC3\x97" "360", "720p", "1080p" };
+		const char* const resLabels[5] = { T("Game"), "960\xC3\x97" "540", "640\xC3\x97" "360", "720p", "1080p" };
 		static const char* const resTokens[5] = { "game", "540p", "360p", "720p", "1080p" };
 		int res = std::clamp(b.resPreset, 0, 4);
 		if (ChoiceRow("bl.res", col, T("Resolution"), resLabels, 5, res, !b.running))
@@ -106,13 +106,13 @@ void BlenderGroup(PanelCtx& c, Column& col) {
 		if (ChoiceRow("bl.fps", col, T("FPS"), fpsLabels, 4, fpsIdx, !b.running))
 			c.act.Run("mirv_filmmaker render blender fps %d", fpsValues[fpsIdx]);
 
-		static const char* const lightLabels[3] = { "Baked + Probes", "Authored", "Basic" };
+		const char* const lightLabels[3] = { T("Baked + Probes"), T("Authored"), T("Basic") };
 		static const char* const lightTokens[3] = { "baked", "authored", "basic" };
 		int light = std::clamp(b.lighting, 0, 2);
 		if (ChoiceRow("bl.light", col, T("Lighting"), lightLabels, 3, light, !b.running))
 			c.act.Run("mirv_filmmaker render blender lighting %s", lightTokens[light]);
 
-		static const char* const qualLabels[3] = { "Preview (1K)", "Balanced (2K)", "Full (4K)" };
+		const char* const qualLabels[3] = { T("Preview (1K)"), T("Balanced (2K)"), T("Full (4K)") };
 		static const char* const qualTokens[3] = { "preview", "balanced", "full" };
 		int qual = std::clamp(b.quality, 0, 2);
 		if (ChoiceRow("bl.qual", col, T("Texture quality"), qualLabels, 3, qual, !b.running))
@@ -158,7 +158,7 @@ void BlenderGroup(PanelCtx& c, Column& col) {
 		ProgressRow(col, (float)std::clamp(b.percent, 0, 100) / 100.0f, Fmt("%d%%", b.percent));
 	}
 	if (!b.phase.empty()) {
-		NoteRow(col, b.phase.c_str(), b.running ? Ink::Strong : Ink::Ok);
+		NoteRow(col, b.phase.c_str(), b.running ? Ink::Strong : (b.lastError.empty() ? Ink::Ok : Ink::Danger));
 	}
 	if (!b.lastError.empty()) {
 		NoteRow(col, b.lastError.c_str(), Ink::Danger);

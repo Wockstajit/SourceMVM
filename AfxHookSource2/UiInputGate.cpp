@@ -106,12 +106,13 @@ bool Filmmaker::UiInputGate_Active() {
 	} else if (g_overlayOpen.load(std::memory_order_relaxed)) {
 		return true; // key-mirror fallback, only without the state addon
 	}
-	if (g_pauseMenuOpen.load(std::memory_order_relaxed)) {
-		const unsigned long long stamp = g_lastMenuSampleMs.load(std::memory_order_relaxed);
-		if (stamp != 0 && (GetTickCount64() - stamp) < kMenuStaleMs)
-			return true;
-	}
-	return false;
+	return UiInputGate_PauseMenuOpen();
+}
+
+bool Filmmaker::UiInputGate_PauseMenuOpen() {
+	if (!g_pauseMenuOpen.load(std::memory_order_relaxed)) return false;
+	const unsigned long long stamp = g_lastMenuSampleMs.load(std::memory_order_relaxed);
+	return stamp != 0 && (GetTickCount64() - stamp) < kMenuStaleMs;
 }
 
 void Filmmaker::UiInputGate_OnKeyDown(unsigned vk, long long lParam) {

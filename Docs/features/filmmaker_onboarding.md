@@ -72,7 +72,7 @@ rundown, which opens a menu of short topics.
 | Scene keys (`keys`) | SCENE KEYS, the TIME OF DAY card, Day keyed at the start of the round, Dusk fifteen seconds later, Space to watch the light change, Open Timeline (the scene layers), setting one property by hand |
 | The graph (`graph`) | The TIMELINE dock, its GRAPH view, picking a row to draw, selecting a key, dragging it (an edit is what moves the lesson on), the Keyframe Assistant and undo |
 | Camera keys (`path`) | The TIMELINE dock, selecting a key, PATH CAMERA, FOV on one key, Ease In/Out, why Smooth needs three keys, Reposition, playing it |
-| Recoil and weapon bob (`recoil`) | Weapon Recoil on, T test shot, the pivot drawer as the hinge, AK vs Glock, Weapon Bob on the knife walk |
+| Recoil and weapon bob (`recoil`) | Weapon Recoil on, T test shot, the Pivot tab as the hinge, AK vs Glock, Weapon Bob on the knife walk |
 | Field of view (`fov`) | The VIEWMODEL card's FOV and Weapon FOV, then per-key FOV in the editor |
 | CONFIG while you edit (`config`) | Swapping to CONFIG and back without losing the keys |
 

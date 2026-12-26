@@ -95,6 +95,7 @@ void AppendStateJson(std::ostringstream& out) {
 		<< ",\"canvasOpen\":" << (g_graphCanvasOpen ? "true" : "false")
 		<< ",\"preset\":\"" << JsonBuilder::Escape(g_graph.presetName) << "\""
 		<< ",\"selected\":" << g_graph.selectedNodeId
+		<< ",\"edited\":" << (EditedFromPreset(g_graph) ? "true" : "false")
 		<< ",\"steps\":" << g_plan.steps.size()
 		<< ",\"note\":\"" << JsonBuilder::Escape(g_note) << "\",\"noteSeq\":" << g_noteSeq
 		<< ",\"nodes\":[";

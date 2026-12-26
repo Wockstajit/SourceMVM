@@ -165,9 +165,7 @@ node UiMockupDeadlock/capture-views.mjs
 
 It screenshots each view at a true 1920x1080 into `Automation/output/deadlock-ui/mock/`, writes a
 geometry dump beside each one, and **exits non-zero if any view threw**. It runs in a real browser,
-which is what it adds over the Node-stub check in `Automation/tests/deadlock-panorama-build-tests.mjs`.
-The stub answers "did the script finish". Only a real layout engine answers "and where did everything
-end up".
+so it answers both "did the script finish" and "where did everything end up".
 
 It also reports **style writes per second in a steady frame, which should be zero**. That is not
 housekeeping. In game, a style write re-does the panel's geometry. A 3D transform allocates a
@@ -193,17 +191,6 @@ divergence** (a panel present in one and not the other) is reported first and st
 comparison, because everything after it is misaligned anyway. `--at <n>` prints both trees side by
 side around one index. The probe dumps the game's replay bar as well as our own panels, because
 almost everything the Regular Timeline does is a change to a panel we do not own.
-
-Offline:
-
-```bash
-node --test Automation/tests/deadlock-mockup-tests.mjs          # the harness's own edges
-node --test Automation/tests/deadlock-panorama-build-tests.mjs  # the panels build and render
-```
-
-The first one keeps the mockup honest where it could drift. It covers extraction, the byte-exact
-round trip, and the two places where the harness re-implements something C++ owns: the layout solver
-and the dock metrics. Both are checked against the constants read back out of the C++ headers.
 
 ## Fidelity notes
 
