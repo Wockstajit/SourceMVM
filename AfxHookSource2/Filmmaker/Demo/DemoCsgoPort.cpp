@@ -1,12 +1,14 @@
 #define NOMINMAX
 #include "DemoCsgoPort.h"
 
+#include "CsgoPortCheck.h"
 #include "DemoHeaderReader.h"
 #include "DemoHelperProcess.h"
 #include "DemoInfoHelper.h"
 #include "DemoKeyframes.h"
 #include "DemoProjectStore.h"
 #include "../Filmmaker.h"
+#include "../../MirvTime.h"
 #include "../AltEnvironment/AltEnvironment.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentOcclusion.h"
@@ -589,6 +591,24 @@ struct ConvertResult {
 	std::string error;
 };
 
+// Beside a converted demo from the moment it is handed to CS2 until it plays. Still there next time,
+// the demo crashed the game or was refused.
+fs::path LoadMarker(const fs::path& converted) {
+	return converted.wstring() + L".loading";
+}
+fs::path g_loadMarker; // main thread
+std::wstring g_loadingOriginal;
+
+void PumpLoadMarker() {
+	if (g_loadMarker.empty()) return;
+	int tick = -1;
+	if (!g_MirvTime.GetCurrentDemoTick(tick) || tick < 1) return;
+	if (0 != _wcsicmp(fs::path(PlayingDemoPath()).filename().c_str(), fs::path(g_loadingOriginal).filename().c_str())) return;
+	std::error_code ec;
+	fs::remove(g_loadMarker, ec);
+	g_loadMarker.clear();
+}
+
 std::string BuildMapSceneConfig(MapData::MapSources& sources) {
 	const auto entities = MapData::ReadMapEntities(*sources.package);
 	const auto skybox = MapData::FindSkyboxWorld(entities);
@@ -703,6 +723,17 @@ ConvertResult RunConvertJob(std::wstring original, std::string map, std::string 
 		hasSmokeCapture ? "_smoke" : "");
 	const fs::path outPath = fs::path(projDir) / Utf8ToWide(tag);
 
+	// A conversion that is damaged, or that never got as far as playing last time, is thrown away and
+	// made again from the original.
+	if (fs::exists(outPath, ec) && (fs::exists(LoadMarker(outPath), ec)
+		|| !DemoCsgoPort_FindDamage(outPath.wstring()).empty())) {
+		MvmDebugLog_LinefAlways("csgoport", "discarding the converted demo, it did not load or is damaged");
+		if (!fs::remove(outPath, ec) && fs::exists(outPath, ec)) {
+			r.error = "The old converted demo is in use. Close it and try again.";
+			return r;
+		}
+	}
+	fs::remove(LoadMarker(outPath), ec);
 	if (fs::exists(outPath, ec) && fs::file_size(outPath, ec) > 65536) {
 		const auto srcTime = fs::last_write_time(original, ec);
 		const auto dstTime = !ec ? fs::last_write_time(outPath, ec) : fs::file_time_type::min();
@@ -768,6 +799,11 @@ ConvertResult RunConvertJob(std::wstring original, std::string map, std::string 
 		return r;
 	}
 	DemoKeyframes_EmbedConvertedSeekPoints(outPath.wstring());
+	if (const std::string damage = DemoCsgoPort_FindDamage(outPath.wstring()); !damage.empty()) {
+		fs::remove(outPath, ec);
+		r.error = "This demo could not be converted correctly (" + damage + ").";
+		return r;
+	}
 	r.ok = true;
 	r.ported = outPath.wstring();
 	return r;
@@ -1152,7 +1188,17 @@ void DemoCsgoPort_RunCommand(int argc, advancedfx::ICommandArgs* args, const cha
 	DemoCsgoPort_HandleCommand(line);
 }
 
+std::string DemoCsgoPort_FindDamage(const std::wstring& convertedDemo) {
+	{
+		std::ifstream file(fs::path(convertedDemo), std::ios::binary);
+		const std::string missing = CsgoPortMissingBaseline(file);
+		if (!missing.empty()) return missing + " data is missing";
+	}
+	return DemoKeyframes_FindDamage(convertedDemo);
+}
+
 void DemoCsgoPort_Tick() {
+	PumpLoadMarker();
 	auto& s = S();
 	if (Ready(s.mapsJob)) {
 		auto maps = s.mapsJob.get();
@@ -1201,6 +1247,9 @@ void DemoCsgoPort_Tick() {
 			if (cr.ok) {
 				DemoCsgoPort_Close();
 				MvmDebugLog_LinefAlways("csgoport", "ported %s -> %s", WideToUtf8(cr.original).c_str(), WideToUtf8(cr.ported).c_str());
+				g_loadMarker = LoadMarker(cr.ported);
+				g_loadingOriginal = cr.original;
+				std::ofstream(g_loadMarker).put('1');
 				PlayResolvedDemo(cr.original, cr.ported);
 			} else {
 				s.error = cr.error;

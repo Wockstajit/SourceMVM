@@ -247,6 +247,7 @@ type playerSnap struct {
 	scoped     bool
 	walking    bool
 	shotsFired int32
+	recoilKick recoilSnap
 	cameraZoom cameraZoom
 	airborne   bool
 	flags      uint32
@@ -1401,6 +1402,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				scoped:     pl.IsScoped(),
 				walking:    pl.IsWalking(),
 				shotsFired: int32(shotsFired.IntVal),
+				recoilKick: readRecoil(pl.Entity),
 				cameraZoom: readCameraZoom(pl.Entity),
 				airborne:   pl.IsAirborne(),
 				flags:      flags,
@@ -2178,6 +2180,13 @@ func main() {
 	pawnVelY := optRes("CCSPlayerPawn", "m_vecY")
 	pawnVelZ := optRes("CCSPlayerPawn", "m_vecZ")
 	pawnShotsFired := optRes("CCSPlayerPawn", "m_iShotsFired")
+	pawnPunchTick := optRes("CCSPlayerPawn", "m_pAimPunchServices.m_predictableBaseTick")
+	pawnPunchTickPart := optRes("CCSPlayerPawn", "m_pAimPunchServices.m_predictableBaseTickInterpAmount")
+	pawnPunch := optRes("CCSPlayerPawn", "m_pAimPunchServices.m_predictableBaseAngle")
+	pawnPunchVel := optRes("CCSPlayerPawn", "m_pAimPunchServices.m_predictableBaseAngleVel")
+	pawnViewPunch := optRes("CCSPlayerPawn", "m_pCameraServices.m_vecCsViewPunchAngle")
+	pawnViewPunchTick := optRes("CCSPlayerPawn", "m_pCameraServices.m_nCsViewPunchAngleTick")
+	pawnViewPunchTickPart := optRes("CCSPlayerPawn", "m_pCameraServices.m_flCsViewPunchAngleTickRatio")
 	var pawnViewOffZ *resolvedField
 	if allZ := ds.resolveAllTopLevel("CCSPlayerPawn", "m_vecZ"); len(allZ) >= 2 {
 		pawnViewOffZ = allZ[1]
@@ -2618,6 +2627,19 @@ func main() {
 		addField(updates, pawnCamFOVStart, zoom.start)
 		addField(updates, pawnCamFOVTime, float32(tick)/64)
 		addField(updates, pawnCamFOVRate, zoom.rate)
+	}
+	setRecoil := func(updates *[]fieldUpdate, recoil recoilSnap, aim, view bool, tick uint32) {
+		if aim {
+			addField(updates, pawnPunchTick, int32(tick))
+			addField(updates, pawnPunchTickPart, float32(0))
+			addField(updates, pawnPunch, recoil.aim)
+			addField(updates, pawnPunchVel, recoil.aimVel)
+		}
+		if view {
+			addField(updates, pawnViewPunch, recoil.view)
+			addField(updates, pawnViewPunchTick, int32(tick))
+			addField(updates, pawnViewPunchTickPart, float32(0))
+		}
 	}
 	setFlash := func(updates *[]fieldUpdate, player playerSnap, tick uint32) {
 		addField(updates, pawnFlashDuration, player.flashTime)
@@ -3081,6 +3103,7 @@ func main() {
 				addField(&u, pawnVelY, ps.vy)
 				addField(&u, pawnVelZ, ps.vz)
 				addField(&u, pawnShotsFired, ps.shotsFired)
+				setRecoil(&u, ps.recoilKick, true, true, srvTick)
 				ops = append(ops, entityOp{index: pawnEnt, cmd: 2, classID: pawnCID, serial: int32(100 + m.slot), updates: u})
 
 			}
@@ -3250,6 +3273,8 @@ func main() {
 				if ps.shotsFired != pp.shotsFired {
 					addField(&pu, pawnShotsFired, ps.shotsFired)
 				}
+				aimKick, viewKick := ps.recoilKick.kicks(pp.recoilKick)
+				setRecoil(&pu, ps.recoilKick, aimKick, viewKick, srvTick)
 				if !legacyPlayerAnimation {
 					poses[m.slot].writeActiveWeapon(&pu, ag2F, wepHandle, false)
 				}

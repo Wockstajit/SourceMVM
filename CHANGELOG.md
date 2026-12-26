@@ -13,6 +13,9 @@ and every change is one `- ` bullet under a `### ` group. Releases older than 0.
   crash CS2. Each reader is capped at 2 GB, fewer run at once, and a demo that fails is not read
   again on every launch (thanks @MrEgg1gg for reporting and @koruprod-wq for tracking it down, #235).
 - Converted 2014 CS:GO demos no longer crash CS2 when they load. Convert older ones again to get the fix.
+- A damaged converted CS:GO demo no longer crashes or freezes CS2. It is checked before it plays, and
+  one that is damaged or did not load last time is deleted and converted again from the original.
+- The gun climbs during a spray in converted CS:GO demos, as it does in CS2.
 
 ### World effects
 
@@ -29,6 +32,13 @@ and every change is one `- ` bullet under a `### ` group. Releases older than 0.
 - Camera shake has its own rows with undo, and undo takes one step at a time across the camera path,
   graph and scene keys.
 - The timeline stays where you scroll it while the demo plays.
+
+### Bots
+
+- Bots that follow you act like teammates now. They spread out, look around, take their own routes and
+  detours to where you are heading, and shoot at enemies they see.
+- Their shots hurt nobody and only you can kill them, unless you turn on Following bots do damage.
+  How far they spread sets how far from you they may go.
 
 ### Getting around
 

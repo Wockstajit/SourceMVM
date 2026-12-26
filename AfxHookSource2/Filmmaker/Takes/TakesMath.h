@@ -218,7 +218,7 @@ inline float WrapAngleDeg(float deg) {
 
 constexpr uint64_t kInAttack = 1ull << 0, kInAttack2 = 1ull << 11;
 constexpr uint64_t kInJump = 1ull << 1, kInDuck = 1ull << 2, kInForward = 1ull << 3, kInBack = 1ull << 4,
-                   kInMoveLeft = 1ull << 9, kInMoveRight = 1ull << 10;
+                   kInMoveLeft = 1ull << 9, kInMoveRight = 1ull << 10, kInReload = 1ull << 13;
 constexpr uint64_t kInMoveKeys = kInForward | kInBack | kInMoveLeft | kInMoveRight;
 
 // The movement keys a player would hold to walk this way (forward and left run from -1 to 1). The game
@@ -537,7 +537,7 @@ struct PathBend {
 	float offset[3] = {0, 0, 0};
 };
 
-constexpr float kFollowDistanceMin = 40.f, kFollowDistanceMax = 600.f, kFollowDistanceDefault = 120.f;
+constexpr float kFollowDistanceMin = 40.f, kFollowDistanceMax = 600.f, kFollowDistanceDefault = 220.f;
 
 struct Track {
 	std::string name;

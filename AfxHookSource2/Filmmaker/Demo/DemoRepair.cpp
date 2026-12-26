@@ -1,6 +1,6 @@
 #include "DemoRepair.h"
 
-#include "CsgoPortCheck.h"
+#include "DemoCsgoPort.h"
 #include "DemoHeaderReader.h"
 #include "DemoProjectPath.h"
 #include "DemoProjectStore.h"
@@ -15,6 +15,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -33,6 +34,8 @@ std::thread g_worker;
 std::atomic<bool> g_busy{ false };
 std::atomic<bool> g_cancel{ false };
 HANDLE g_activeJob = nullptr; // guarded by g_mx while RunHelper waits
+struct PortVerdict { std::string stamp; bool damaged = false; };
+std::map<std::wstring, PortVerdict> g_portVerdicts; // converted demos read this session, under g_mx
 
 constexpr int kDecalBugFixedFromProtocol = 14172;
 constexpr int kRejectedAtOrBelowProtocol = 14141;
@@ -396,18 +399,44 @@ std::wstring DemoRepair_ResolvePlayable(const std::wstring& demoPath) {
 		&& header.networkProtocol <= kRejectedAtOrBelowProtocol
 		&& !upgradeExe.empty();
 	if (header.ok && header.isCsgoPort) {
-		std::ifstream file(fs::path(demoPath), std::ios::binary);
-		const std::string missing = CsgoPortMissingBaseline(file);
-		if (!missing.empty()) {
-			const std::string note = "this converted CS:GO demo is broken (" + missing
-				+ " data is missing) and would crash CS2; convert the original CS:GO demo again";
-			advancedfx::Warning("mirv_filmmaker: %s\n", note.c_str());
+		// A converted demo opened by itself, without its original. CS2 crashes or freezes on data it
+		// cannot decode, so read all of it once per session before CS2 does.
+		const std::string stamp = FileStamp(demoPath);
+		bool known = false, damaged = false;
+		{
 			std::lock_guard<std::mutex> lock(g_mx);
-			g_activeDemo = demoPath;
-			g_resolved = demoPath;
-			g_state = RepairState::Unsupported;
-			g_status = note;
-			return demoPath;
+			const auto it = g_portVerdicts.find(demoPath);
+			known = it != g_portVerdicts.end() && it->second.stamp == stamp;
+			damaged = known && it->second.damaged;
+			if (damaged) {
+				g_activeDemo = demoPath;
+				g_resolved = demoPath;
+				g_state = RepairState::Unsupported;
+				g_status = "This converted demo is damaged and would freeze CS2. Play the original CS:GO demo to convert it again.";
+			}
+		}
+		if (damaged) return demoPath;
+		if (!known) {
+			bool expected = false;
+			if (!g_busy.compare_exchange_strong(expected, true)) return std::wstring();
+			if (g_worker.joinable()) g_worker.join();
+			{
+				std::lock_guard<std::mutex> lock(g_mx);
+				g_activeDemo = demoPath;
+				g_resolved.clear();
+				g_state = RepairState::Checking;
+				g_status = "Checking this converted CS:GO demo...";
+			}
+			g_worker = std::thread([demoPath, stamp] {
+				const std::string damage = DemoCsgoPort_FindDamage(demoPath);
+				if (!damage.empty()) advancedfx::Warning("mirv_filmmaker: converted demo is damaged: %s\n", damage.c_str());
+				{
+					std::lock_guard<std::mutex> lock(g_mx);
+					g_portVerdicts[demoPath] = { stamp, !damage.empty() };
+				}
+				g_busy.store(false);
+			});
+			return std::wstring();
 		}
 	}
 	if (header.ok && header.networkProtocol > 0) {

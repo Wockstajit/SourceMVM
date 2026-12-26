@@ -116,13 +116,13 @@ R"OBJS(
     var asst = P(root, 'MvmObAssistant');
     asst.style.flowChildren = 'right';
     asst.style.verticalAlign = 'bottom';
-    asst.style.overflow = 'noclip';
+    asst.style.overflow = 'noclip noclip';
     asst.style.zIndex = '10'; // above the spotlight's dim (1)
 
     var wrap = P(asst, '');
     wrap.style.width = BUBBLE_W + 'px';
     wrap.style.verticalAlign = 'bottom';
-    wrap.style.overflow = 'noclip';
+    wrap.style.overflow = 'noclip noclip';
     var bub = P(wrap, 'MvmObBubble');
     bub.hittest = true;
     bub.style.width = '100%';
@@ -146,7 +146,7 @@ R"OBJS(
     // handle (see place()), which the grip in the middle of the top edge advertises.
     var top = P(bub, '');
     top.style.width = '100%'; top.style.height = '22px';
-    top.style.overflow = 'noclip';
+    top.style.overflow = 'noclip noclip';
     var grip = P(top, '');
     grip.style.width = '30px'; grip.style.height = '4px'; grip.style.borderRadius = '2px';
     grip.style.horizontalAlign = 'center'; grip.style.marginTop = '-9px';
@@ -266,8 +266,8 @@ R"OBJS(
     clappy.c.style.verticalAlign = 'bottom';
     clappy.c.style.marginLeft = GAP + 'px';
     // Only his body takes a click, not the empty room around his arms.
-    clappy.rig.hittest = true;
-    clappy.rig.SetPanelEvent('onactivate', function () { poke(); });
+    clappy.body.hittest = true;
+    clappy.body.SetPanelEvent('onactivate', function () { poke(); });
 
 )OBJS"
 R"OBJS(
@@ -471,7 +471,8 @@ R"OBJS(
     // spot: the spotlit target's rect, or null.
     var lastAsstML = null, lastAsstMB = null, lastAsstOp = '', lastVoice = null;
     function place(now, sz, dt, spot) {
-      var a = sizeOf(asst, sz), b = sizeOf(wrap, sz), k = sizeOf(clappy.c, sz), t = sizeOf(tr, sz);
+      var a = sizeOf(asst, sz), b = sizeOf(wrap, sz), t = sizeOf(tr, sz);
+      var clappyH = Math.max(0, sizeOf(clappy.c, sz).h - CLAPPY_HEAD * RIG); // without the room above him
       var cx = st.cx * sz.w, cy = st.cy * sz.h;
 
       // A placed spot from C++ wins whenever it changes (a drag elsewhere, `pos reset`).
@@ -522,7 +523,7 @@ R"OBJS(
       var bodyX = left + b.w + GAP + CLAPPY_X * RIG;
       var parts = [
         { x0: left, y0: bottom - b.h, x1: left + b.w, y1: bottom },
-        { x0: bodyX, y0: bottom - k.h, x1: bodyX + 124 * RIG, y1: bottom }
+        { x0: bodyX, y0: bottom - clappyH, x1: bodyX + 124 * RIG, y1: bottom }
       ];
       var onUs = st.cvis && (inside(parts[0], cx, cy) || inside(parts[1], cx, cy));
       asstParts = a.h > 0 && !st.bye ? parts : null;
@@ -558,7 +559,7 @@ R"OBJS(
       }
       // Pupils follow a visible cursor; otherwise he glances around. With a control in the
       // spotlight he looks and points at that instead.
-      var ex = bodyX + 62 * RIG, ey = bottom - k.h * 0.42, point = null;
+      var ex = bodyX + 62 * RIG, ey = bottom - clappyH * 0.42, point = null;
       if (spot) {
         var px = spot.x + spot.w / 2 - ex, py = spot.y + spot.h / 2 - ey, far = Math.sqrt(px * px + py * py);
         if (far > 1) point = { x: px / far, y: py / far };

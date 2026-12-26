@@ -2,7 +2,9 @@
 #include "Takes.h"
 
 #include "ActorAnimations.h"
+#include "TakesCompanionMath.h"
 #include "TakesHud.h"
+#include "TakesRouteMath.h"
 #include "TakesMath.h"
 #include "TakesServer.h"
 #include "TakesSteerMath.h"
@@ -32,13 +34,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -91,6 +96,8 @@ struct Actor {
 	bool wasAlive = false;
 	AimState aim;       // where its head is while it looks at someone (Track::lookAt)
 	FollowState trail;  // the way its leader went (Track::follow)
+	CompanionState companion; // how it stands near them, looks around and fights
+	Errand errand;            // the way of its own it is on
 	CmdScratch cmdScratch;
 	std::vector<void *> weaponScratch;
 };
@@ -114,6 +121,8 @@ struct State {
 	bool loop = false;
 	FollowMode follow = FollowMode::Auto;
 	bool showPaths = true;     // the walks are drawn in the world while the menu is open
+	int companionSpread = int(kSpreadDefault); // units from the leader's way a bot may go on a way of its own
+	bool companionDamage = false;// off: bots that come along hurt nobody, and only the player hurts them
 	bool noSpread = false;     // weapon_accuracy_nospread
 	int recoilRandom = 100;    // percent of each weapon's shipped recoil variance
 	bool recoilApplied = false;
@@ -184,7 +193,8 @@ void WriteSettingsNow() {
 	std::filesystem::create_directories(file.parent_path(), ec);
 	std::ostringstream out;
 	out << "loop " << (g.loop ? 1 : 0) << "\nfollow " << FollowName(g.follow)
-	    << "\npaths " << (g.showPaths ? 1 : 0) << "\nnospread " << (g.noSpread ? 1 : 0) << "\nrecoilrandom " << g.recoilRandom << "\n";
+	    << "\npaths " << (g.showPaths ? 1 : 0) << "\nnospread " << (g.noSpread ? 1 : 0) << "\nrecoilrandom " << g.recoilRandom
+	    << "\nbotdamage " << (g.companionDamage ? 1 : 0) << "\nbotspread " << g.companionSpread << "\n";
 	WriteFileAtomic(file.wstring(), out.str());
 }
 
@@ -208,6 +218,8 @@ void LoadSettings() {
 		if (key == "loop") g.loop = value != "0";
 		else if (key == "follow") g.follow = value == "on" ? FollowMode::On : value == "off" ? FollowMode::Off : FollowMode::Auto;
 		else if (key == "paths") g.showPaths = value != "0";
+		else if (key == "botdamage") g.companionDamage = value != "0";
+		else if (key == "botspread") g.companionSpread = std::clamp(atoi(value.c_str()), 0, int(kSpreadMax));
 		else if (key == "nospread") g.noSpread = value != "0";
 		else if (key == "recoilrandom") g.recoilRandom = (std::max)(0, (std::min)(100, atoi(value.c_str())));
 	}
@@ -752,19 +764,32 @@ void KickExtraBots() {
 	Execf("bot_quota %d", int(g.actors.size()));
 }
 
-// A free spot a step from `pos`, behind first. False when no side is free, or nothing is known of the map yet.
-bool SpotBeside(const float pos[3], float yaw, float out[3]) {
+std::shared_ptr<const RouteMesh> RouteMeshNow();
+
+// A free spot a step or two from `pos`, behind first, with nobody in `taken` standing there. False when no side is
+// free, or nothing is known of the map yet.
+bool SpotBeside(const float pos[3], float yaw, float out[3], const std::vector<RoutePoint> &taken = {}) {
 	const float turns[] = {180.f, 140.f, -140.f, 90.f, -90.f, 0.f};
-	for (float turn : turns) {
-		const float rad = (yaw + turn) * 0.017453292519943295f;
-		const Environment::Vec3 dir{std::cos(rad), std::sin(rad), 0.f};
-		Environment::SurfaceHit hit;
-		if (Environment::MapCollisionRaycast({pos[0], pos[1], pos[2] + 36.f}, dir, 90.f, hit)) continue;
-		if (!Environment::MapCollisionRaycast({pos[0] + dir.x * 64.f, pos[1] + dir.y * 64.f, pos[2] + 36.f}, {0.f, 0.f, -1.f}, 80.f, hit)) continue;
-		out[0] = hit.position.x;
-		out[1] = hit.position.y;
-		out[2] = hit.position.z + 2.f;
-		return true;
+	for (float away : {64.f, 120.f}) {
+		for (float turn : turns) {
+			const float rad = (yaw + turn) * 0.017453292519943295f;
+			const Environment::Vec3 dir{std::cos(rad), std::sin(rad), 0.f};
+			Environment::SurfaceHit hit;
+			bool blocked = false; // as wide as a player, from the shins to the head
+			for (float side : {-18.f, 0.f, 18.f})
+				for (float up : {22.f, 62.f})
+					blocked = blocked || Environment::MapCollisionRaycast({pos[0] - dir.y * side, pos[1] + dir.x * side, pos[2] + up}, dir, away + 26.f, hit);
+			if (blocked) continue;
+			if (!Environment::MapCollisionRaycast({pos[0] + dir.x * away, pos[1] + dir.y * away, pos[2] + 36.f}, {0.f, 0.f, -1.f}, 80.f, hit)) continue;
+			const RoutePoint at{hit.position.x, hit.position.y, hit.position.z + 2.f};
+			// Railings and invisible walls are not in the map's collision; the walkable floor leaves them out.
+			if (const auto mesh = RouteMeshNow(); mesh && !mesh->Empty() && mesh->Find(at.x, at.y, at.z, 40.f) < 0) continue;
+			if (std::any_of(taken.begin(), taken.end(), [&](const RoutePoint &p) { return RouteDistance(p, at) < 48.f; })) continue;
+			out[0] = at.x;
+			out[1] = at.y;
+			out[2] = at.z;
+			return true;
+		}
 	}
 	return false;
 }
@@ -843,6 +868,8 @@ void StartActor(Actor &a) {
 	a.fed = 0;
 	a.aim = AimState{};
 	a.trail = FollowState{};
+	a.companion = CompanionState{};
+	a.errand = Errand{};
 	a.wasAlive = true;
 	MvmDebugLog_Linef("takes.start", "track=%s pawn=%p pos=(%.1f %.1f %.1f) ticks=%d", t.name.c_str(), pawn, startPos[0], startPos[1], startPos[2], int(t.ticks.size()));
 }
@@ -1110,33 +1137,410 @@ bool NothingBetween(const float from[3], const float to[3]) {
 	                                        {d[0] / range, d[1] / range, d[2] / range}, range, hit);
 }
 
-void FollowCmdInto(const Track &t, Actor &a, void *pawn, uint32_t handle, int tick) {
-	float pos[3], vel[3], leaderPos[3], leaderVel[3];
+// Nothing solid on the line, end to end. False until the map's collision is ready.
+bool ClearLine(const float from[3], const float to[3]) {
+	const float low[3] = {from[0], from[1], from[2] - 24.f}, lowTo[3] = {to[0], to[1], to[2] - 24.f};
+	return NothingBetween(low, lowTo); // it looks 24 above what it is given
+}
+
+// The floor under a point, at most a storey down. False over a drop, or when the map is not known yet.
+bool FloorUnder(const float at[3], float &z) {
+	const Environment::MapCollisionSnapshot map = Environment::MapCollisionGrid_Snapshot();
+	Environment::SurfaceHit hit;
+	if (!map.geometry || !map.grid || !Environment::SurfaceRaycastGrid(*map.geometry, *map.grid, {at[0], at[1], at[2] + 40.f}, {0.f, 0.f, -1.f}, 100.f, hit))
+		return false;
+	z = hit.position.z;
+	return true;
+}
+
+// Finds the bot's place around the leader that the map leaves room for, from what it used last. Needs a clear
+// way from the leader and from the bot, so it can walk straight there.
+void FindSpot(CompanionState &c, int index, float distance, const float pos[3], const float leaderPos[3]) {
+	const int last = c.spotTry;
+	c.hasSpot = false;
+	for (int i = 0; i < kSpotTries && !c.hasSpot; ++i) {
+		const int tryNumber = (last + i) % kSpotTries;
+		float offset[3];
+		SpotAround(c, index, distance, tryNumber, offset);
+		float spot[3] = {leaderPos[0] + offset[0], leaderPos[1] + offset[1], leaderPos[2]};
+		if (!FloorUnder(spot, spot[2]) || !NothingBetween(leaderPos, spot) || !NothingBetween(pos, spot)) continue;
+		c.hasSpot = true;
+		c.spotTry = tryNumber;
+		for (int k = 0; k < 3; ++k) c.spotOffset[k] = spot[k] - leaderPos[k];
+	}
+}
+
+// Back onto the leader's trail from wherever it stood: at the newest point it can walk straight to.
+void JoinTrail(FollowState &trail, const float pos[3]) {
+	size_t join = 0;
+	float best = 1e9f;
+	for (size_t i = trail.trail.size(); i-- > 0;) {
+		const float *at = trail.trail[i].pos;
+		const float d = Distance3(at, pos);
+		if (d < best) best = d, join = i; // with none in the clear, the closest one
+		if (i % 3 == 0 && d < 900.f && std::fabs(at[2] - pos[2]) < 48.f && NothingBetween(pos, at)) {
+			join = i;
+			break;
+		}
+	}
+	if (join > 0) trail.trail.erase(trail.trail.begin(), trail.trail.begin() + join);
+	trail.stuckTicks = 0;
+}
+
+// Who the bot would shoot at: someone alive on the other team it has noticed and has a clear line to. Keeps
+// the one it is on. Looks at the chest.
+bool EnemyPoint(void *enemy, float out[3]) {
+	if (!enemy || !Server::Alive(enemy) || !Server::EyePosition(enemy, out)) return false;
+	out[2] -= 13.0f;
+	return true;
+}
+
+void LookForEnemies(Actor &a, void *pawn, void *leader, const float eye[3]) {
+	CompanionState &c = a.companion;
+	const int team = Server::Team(pawn);
+	c.sees = c.lineFree = false;
+	float point[3], bestPoint[3] = {}, best = 4096.f;
+	uint32_t found = 0;
+	const int count = Server::MaxClients();
+	for (int i = 0; i < count; ++i) {
+		void *controller = Server::ControllerBySlot(i);
+		void *other = controller ? Server::PawnOf(controller) : nullptr;
+		if (!other || other == pawn || other == leader) continue;
+		const int otherTeam = Server::Team(other);
+		if (otherTeam == team || otherTeam < 2 || !EnemyPoint(other, point)) continue;
+		const uint32_t handle = Server::HandleOf(other);
+		const float d = Distance3(eye, point);
+		const bool mine = handle == c.target;
+		if (!mine && (d >= best || !Notices(eye, a.lastYaw, point))) continue;
+		if (!ClearLine(eye, point)) continue;
+		found = handle;
+		std::memcpy(bestPoint, point, sizeof(bestPoint));
+		if (mine) break;
+		best = d;
+	}
+	if (!found) return;
+	if (found != c.target) {
+		c.target = found;
+		c.seenTicks = c.lostTicks = 0;
+	}
+	c.sees = c.lineFree = true;
+	for (int i = 0; i < count && c.lineFree; ++i) {
+		void *controller = Server::ControllerBySlot(i);
+		void *friendly = controller ? Server::PawnOf(controller) : nullptr;
+		if (!friendly || friendly == pawn || Server::HandleOf(friendly) == found || !EnemyPoint(friendly, point)) continue;
+		c.lineFree = !StandsInLine(eye, bestPoint, point, 34.f);
+	}
+}
+
+// The walkable floor of this map, or nullptr while it is being put together or when the map has none.
+std::shared_ptr<const RouteMesh> RouteMeshNow() {
+	static std::shared_ptr<const Environment::OcclusionMesh> source;
+	static std::shared_ptr<const RouteMesh> mesh;
+	static std::future<std::shared_ptr<const RouteMesh>> building;
+	const auto geometry = Environment::MapCollisionGrid_Snapshot().geometry;
+	if (geometry != source && !building.valid()) {
+		source = geometry;
+		mesh.reset();
+		if (geometry && !geometry->navPositions.empty())
+			building = std::async(std::launch::async, [geometry]() -> std::shared_ptr<const RouteMesh> {
+				static_assert(sizeof(Environment::Vec3) == 12);
+				return std::make_shared<RouteMesh>(BuildRouteMesh(&geometry->navPositions[0].x, geometry->navPositions.size(),
+				                                                  geometry->navIndices.data(), geometry->navIndices.size()));
+			});
+	}
+	if (building.valid() && building.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+		mesh = building.get();
+		MvmDebugLog_Linef("takes.route", "walkable floor ready: %d triangles", int(mesh->centers.size()));
+	}
+	return mesh;
+}
+
+bool BehindSameLeader(const Track &a, const Track &b) { return a.follow.kind == b.follow.kind && a.follow.take == b.follow.take; }
+
+// Decides when a bot leaves the leader's side to go its own way, and walks it there. False while it stays with
+// them. `atSide`: it has a place near the leader it can walk to.
+bool ErrandStep(const Track &t, Actor &a, int tick, const float pos[3], float speed, const float leaderPos[3], const float leaderVel[3], float leaderGap,
+                bool atSide, FollowStep &step) {
+	Errand &e = a.errand;
+	CompanionState &c = a.companion;
+	const bool running = Length2(leaderVel[0], leaderVel[1]) > 130.f;
+	e.leaderRunning = std::clamp(e.leaderRunning + (running ? 1 : -1), 0, 192);
+	if (e.cooldown > 0) --e.cooldown;
+	const std::shared_ptr<const RouteMesh> mesh = RouteMeshNow();
+	if (!mesh || mesh->Empty()) return false;
+	const RoutePoint here{pos[0], pos[1], pos[2]}, leader{leaderPos[0], leaderPos[1], leaderPos[2]};
+
+	const auto others = [&](int &out, int &all) {
+		std::vector<const Route *> routes;
+		out = all = 0;
+		for (const Actor &b : g.actors) {
+			if (b.track < 0 || b.track >= int(g.scene.tracks.size()) || !BehindSameLeader(g.scene.tracks[b.track], t)) continue;
+			++all;
+			if (&b == &a || b.errand.kind == Errand::Kind::None) continue;
+			++out;
+			if (!b.errand.route.points.empty()) routes.push_back(&b.errand.route);
+		}
+		return routes;
+	};
+	const auto begin = [&](Errand::Kind kind, Route &&route) {
+		if (route.points.empty()) {
+			e.kind = Errand::Kind::None;
+			e.cooldown = 160;
+			return false;
+		}
+		e.kind = kind;
+		e.goal = route.points.back();
+		e.route = std::move(route);
+		e.ticks = e.stuckTicks = 0;
+		MvmDebugLog_Linef("takes.route", "track=%s %s %.0f units from (%.0f %.0f %.0f) to (%.0f %.0f %.0f), leader (%.0f %.0f %.0f)", t.name.c_str(),
+		                  kind == Errand::Kind::Detour ? "detour" : "rejoin", e.route.length, here.x, here.y, here.z, e.goal.x, e.goal.y, e.goal.z,
+		                  leader.x, leader.y, leader.z);
+		return true;
+	};
+	const auto rejoin = [&]() {
+		int out, all;
+		auto routes = others(out, all);
+		if (leaderGap > float(g.companionSpread)) routes.clear(); // too far already: the shortest way back
+		return begin(Errand::Kind::Rejoin, PlanRejoin(*mesh, here, leader, routes, uint32_t(RandomTicks(c, 1, 60000))));
+	};
+	const auto home = [&]() {
+		e = Errand{};
+		e.cooldown = RandomTicks(c, 160, 480);
+		JoinTrail(a.trail, pos);
+	};
+
+	if (e.kind == Errand::Kind::None) {
+		if ((tick + a.track * 11) % 16 != 0) return false;
+		if (!atSide && leaderGap > 600.f && e.cooldown == 0) {
+			if (!rejoin()) return false;
+		} else if (e.cooldown == 0 && e.leaderRunning >= 64) {
+			int out, all;
+			const auto routes = others(out, all);
+			if (all > 2 && out >= all - 1) return false; // one stays with the leader
+			if (!begin(Errand::Kind::Detour,
+			           PlanDetour(*mesh, here, leader, c.heading, routes, uint32_t(RandomTicks(c, 1, 60000)), float(g.companionSpread))))
+				return false;
+		} else {
+			return false;
+		}
+	}
+
+	if (e.kind == Errand::Kind::Hold) {
+		if (leaderGap < 450.f) {
+			home();
+			return false;
+		}
+		if (--e.ticks > 0 && leaderGap < float(g.companionSpread) + 300.f) return true; // stands there and keeps watch
+		if (!rejoin()) {
+			home();
+			return false;
+		}
+	}
+	++e.ticks;
+	const float goalToLeader = RouteDistance(e.goal, leader);
+	if (e.kind == Errand::Kind::Detour) {
+		if (e.ticks > 256 && leaderGap < 380.f) { // their ways met again
+			home();
+			return false;
+		}
+		// Too far from the leader, or they went somewhere else after all, or stopped a long way back.
+		if (leaderGap > float(g.companionSpread) + 300.f || goalToLeader > 3800.f ||
+		    (e.leaderRunning == 0 && e.ticks > 192 && goalToLeader > (std::max)(600.f, float(g.companionSpread)))) {
+			if (!rejoin()) return false;
+		}
+	} else {
+		if (leaderGap < 420.f && (atSide || leaderGap < t.followDistance)) {
+			home();
+			return false;
+		}
+		if (e.ticks % 128 == 0 && goalToLeader > 500.f && !rejoin()) return false;
+	}
+
+	RoutePoint next;
+	if (!NextOnRoute(*mesh, e.route, here, next)) {
+		if (e.kind == Errand::Kind::Rejoin) {
+			home();
+			return false;
+		}
+		e.kind = Errand::Kind::Hold;
+		e.ticks = RandomTicks(c, 128, 448);
+		return true;
+	}
+	step.x = step.lookX = next.x - here.x;
+	step.y = step.lookY = next.y - here.y;
+	step.amount = 1.0f;
+	e.stuckTicks = speed < 20.f ? e.stuckTicks + 1 : 0;
+	if (e.stuckTicks > 0 && e.stuckTicks % 24 == 0) step.jump = true;
+	if (e.stuckTicks > 100) {
+		MvmDebugLog_Linef("takes.route", "track=%s stuck at (%.0f %.0f %.0f)", t.name.c_str(), here.x, here.y, here.z);
+		home();
+		return false;
+	}
+	return true;
+}
+
+// Bots that start on the same spot are inside each other and cannot walk apart: the later one takes a free spot.
+void StepOutOfOthers(const Actor &a, void *pawn, float pos[3], const float leaderPos[3], float yaw) {
+	std::vector<RoutePoint> taken{{leaderPos[0], leaderPos[1], leaderPos[2]}};
+	bool inside = false;
+	for (const Actor &b : g.actors) {
+		float at[3], vel[3];
+		void *other = &b == &a ? nullptr : ActorPawn(b);
+		if (!other || !Server::Alive(other) || !Server::Pose(other, at, vel)) continue;
+		taken.push_back({at[0], at[1], at[2]});
+		inside = inside || (b.track < a.track && Length2(at[0] - pos[0], at[1] - pos[1]) < 32.f && std::fabs(at[2] - pos[2]) < 72.f);
+	}
+	float spot[3];
+	if (!inside || !SpotBeside(pos, yaw, spot, taken)) return;
+	const float still[3] = {0, 0, 0};
+	Server::Teleport(pawn, spot, nullptr, still);
+	std::memcpy(pos, spot, sizeof(spot));
+}
+
+// Nobody runs faster than the leader, so a bot left far behind would trail across the whole map. Once it is well
+// past the spread it goes on from a place on the leader's way that they do not see, and never while they see it.
+bool CatchUp(const Actor &a, const float pos[3], const float leaderPos[3], float leaderYaw, float leaderGap, FollowState &trail, float to[3]) {
+	if (leaderGap < (std::max)(600.f, float(g.companionSpread)) + 500.f) return false;
+	const auto seen = [&](const float at[3]) {
+		const float toward = std::atan2(at[1] - leaderPos[1], at[0] - leaderPos[0]) * 57.29577951f;
+		const float eyes[3] = {leaderPos[0], leaderPos[1], leaderPos[2] + 40.f}, head[3] = {at[0], at[1], at[2] + 40.f};
+		return std::fabs(WrapAngleDeg(toward - leaderYaw)) < 80.f && (NothingBetween(eyes, head) || NothingBetween(eyes, at));
+	};
+	if (seen(pos)) return false;
+	for (size_t i = trail.trail.size(); i-- > 0;) {
+		const Crumb &crumb = trail.trail[i];
+		if (Distance3(crumb.pos, leaderPos) < 450.f || crumb.jump) continue;
+		float floor = 0.f;
+		if (!FloorUnder(crumb.pos, floor) || std::fabs(floor - crumb.pos[2]) > 12.f) continue; // they were in the air
+		bool taken = false;
+		for (const Actor &b : g.actors) {
+			float at[3], vel[3];
+			void *other = &b == &a ? nullptr : ActorPawn(b);
+			taken = taken || (other && Server::Alive(other) && Server::Pose(other, at, vel) && Distance3(at, crumb.pos) < 64.f);
+		}
+		if (taken || seen(crumb.pos)) continue;
+		std::memcpy(to, crumb.pos, sizeof(float) * 3);
+		trail.trail.erase(trail.trail.begin(), trail.trail.begin() + i);
+		return true;
+	}
+	return false;
+}
+
+// A bot that comes along with someone (TakesCompanionMath.h): it keeps its own place near them, goes their
+// way when the map is in between, looks around, and fights the enemies it sees.
+void CompanionCmdInto(const Track &t, Actor &a, void *pawn, uint32_t handle, int tick) {
+	CompanionState &c = a.companion;
+	if (!c.random) SeedCompanion(c, uint32_t(a.track + 1) * 7919u + uint32_t(g.passes));
+	float pos[3], vel[3], eye[3], leaderPos[3], leaderVel[3];
 	void *leader = TargetPawn(t.follow, a);
+	const bool here = Server::Pose(pawn, pos, vel) && Server::EyePosition(pawn, eye);
 	FollowStep step;
-	if (leader && Server::Pose(pawn, pos, vel) && Server::Pose(leader, leaderPos, leaderVel)) {
-		// Bots behind the same leader queue up instead of standing in each other.
-		int ahead = 0;
+	float leaderGap = 0.f, outYaw = a.lastYaw;
+	if (leader && here && Server::Pose(leader, leaderPos, leaderVel)) {
+		int index = 0;
 		for (int i = 0; i < a.track; ++i) {
 			const Track &other = g.scene.tracks[i];
-			ahead += other.enabled && other.follow.kind == t.follow.kind && other.follow.take == t.follow.take;
+			index += other.enabled && other.follow.kind == t.follow.kind && other.follow.take == t.follow.take;
 		}
-		const float distance = t.followDistance + 64.0f * ahead;
+		float leaderPitch = 0.f, leaderYaw = 0.f;
+		Server::EyeAngles(leader, leaderPitch, leaderYaw);
+		UpdateHeading(c, leaderVel, leaderYaw, kTickSeconds);
+		if (a.fed < 64) StepOutOfOthers(a, pawn, pos, leaderPos, leaderYaw);
+		leaderGap = Distance3(pos, leaderPos);
+		if (leaderGap > 40.f) outYaw = std::atan2(pos[1] - leaderPos[1], pos[0] - leaderPos[0]) * 57.29577951f;
+		const float speed = Length2(vel[0], vel[1]);
+		const bool ducking = Server::IsDucking(leader);
+
+		const bool hadSpot = c.hasSpot && c.trailTicks == 0;
+		if ((tick + a.track * 5) % 256 == 0) c.spotTry = 0; // back to its best place when there is room again
+		if ((tick + a.track * 5) % 16 == 0 || a.fed == 0) FindSpot(c, index, t.followDistance, pos, leaderPos);
+		if (c.trailTicks > 0) --c.trailTicks;
+		const bool toSpot = c.hasSpot && c.trailTicks == 0;
+		if (hadSpot && !toSpot) JoinTrail(a.trail, pos);
+
+		const bool apart = a.trail.apart;
+		const float distance = t.followDistance + 80.0f * index;
 		const bool clear = MetLeader(a.trail, pos, leaderPos, distance) && NothingBetween(pos, leaderPos);
-		step = Follow(a.trail, pos, Length2(vel[0], vel[1]), leaderPos, leaderVel, Server::IsDucking(leader), distance, kRunSpeed, clear);
+		step = Follow(a.trail, pos, speed, leaderPos, leaderVel, ducking, distance, kRunSpeed, clear);
+		FollowStep own;
+		if (apart || a.trail.apart) {
+			a.errand = Errand{};
+		} else if (ErrandStep(t, a, tick, pos, speed, leaderPos, leaderVel, leaderGap, toSpot, own)) {
+			step = own;
+			c.walking = false;
+			a.trail.stuckTicks = 0;
+		} else if (toSpot) {
+			const float spot[3] = {leaderPos[0] + c.spotOffset[0], leaderPos[1] + c.spotOffset[1], leaderPos[2] + c.spotOffset[2]};
+			a.trail.stuckTicks = 0;
+			step = WalkToSpot(c, pos, speed, spot, leaderVel, kRunSpeed);
+			step.duck = ducking;
+		}
+		if (!step.lost && !a.trail.apart && (tick + a.track * 7) % 16 == 0 &&
+		    CatchUp(a, pos, leaderPos, leaderYaw, leaderGap, a.trail, step.rejoin)) {
+			step.lost = true;
+			a.errand = Errand{};
+			a.errand.cooldown = RandomTicks(c, 96, 256);
+		}
 		if (step.lost) {
 			const float still[3] = {0, 0, 0};
 			Server::Teleport(pawn, step.rejoin, nullptr, still);
 			MvmDebugLog_Linef("takes.follow", "track=%s rejoined at (%.0f %.0f %.0f)", t.name.c_str(), step.rejoin[0], step.rejoin[1], step.rejoin[2]);
 		}
 	}
-	float pitch = a.lastPitch, yaw = a.lastYaw;
-	if (step.amount > 0.0f) {
-		pitch = 0.0f;
-		yaw = std::atan2(step.lookY, step.lookX) * 57.29577951f;
+
+	// Falling far behind matters more than the fight, and a chosen thing to look at comes before both.
+	void *weapon = Server::ActiveWeapon(pawn);
+	const char *weaponName = weapon ? Server::ClassNameOf(weapon) : "";
+	FightStep fight;
+	const bool directed = t.lookAt.kind != ActorTarget::Kind::None;
+	const bool mayFight = here && !directed && !t.holdFire && (g.companionDamage || Server::FiltersDamage()) &&
+	                      (a.errand.kind != Errand::Kind::None || leaderGap < t.followDistance * 2.0f + 500.f);
+	float enemyPoint[3];
+	if (mayFight) {
+		if ((tick + a.track * 3) % 8 == 0) LookForEnemies(a, pawn, leader, eye);
+		void *enemy = c.target ? Server::EntityFromHandle(c.target) : nullptr;
+		if (c.target && !EnemyPoint(enemy, enemyPoint)) { // dead or gone
+			c.target = 0;
+			c.sees = false;
+			c.seenTicks = c.lostTicks = 0;
+		}
+		FightInput in;
+		in.clip = Server::ClipOf(weapon);
+		in.gun = IsGun(weaponName);
+		in.automatic = IsAutomatic(weaponName);
+		if (c.target) {
+			in.distance = Distance3(eye, enemyPoint);
+			float p = 0.f, y = a.lastYaw;
+			AnglesTo(eye, enemyPoint, p, y);
+			in.aimError = Length2(p - a.lastPitch, WrapAngleDeg(y - a.lastYaw));
+		}
+		fight = Fight(c, in);
+		if (fight.refill) Server::SetClip(weapon, c.biggestClip);
+	} else {
+		c.target = 0;
+		c.sees = false;
+		c.seenTicks = c.lostTicks = 0;
 	}
-	if (!ApplyLook(t, a, pawn, pitch, yaw)) {
+
+	float pitch = a.lastPitch, yaw = a.lastYaw;
+	const bool fighting = fight.engaged && c.target;
+	if (!directed || !ApplyLook(t, a, pawn, pitch, yaw)) {
 		if (!a.aim.valid) a.aim = AimState{true, a.lastPitch, a.lastYaw, 0.0f, 0.0f};
+		if (fighting) {
+			const float dx = enemyPoint[0] - eye[0], dy = enemyPoint[1] - eye[1], flat = (std::max)(1.f, Length2(dx, dy));
+			const float at[3] = {enemyPoint[0] - dy / flat * c.errorSide, enemyPoint[1] + dx / flat * c.errorSide, enemyPoint[2] + c.errorUp};
+			AnglesTo(eye, at, pitch, yaw);
+			c.hasLook = false;
+		} else {
+			if (!c.hasLook) {
+				c.hasLook = true;
+				c.lookPitch = a.aim.pitch;
+				c.lookYaw = a.aim.yaw;
+			}
+			LookAround(c, step.amount > 0.0f, std::atan2(step.lookY, step.lookX) * 57.29577951f, outYaw, kTickSeconds, c.lookPitch, c.lookYaw);
+			pitch = c.lookPitch;
+			yaw = c.lookYaw;
+		}
 		TurnTo(a.aim, pitch, yaw, kTickSeconds);
 		pitch = a.aim.pitch;
 		yaw = a.aim.yaw;
@@ -1145,13 +1549,43 @@ void FollowCmdInto(const Track &t, Actor &a, void *pawn, uint32_t handle, int ti
 	a.lastYaw = yaw;
 	++a.fed;
 	float forward = 0.0f, left = 0.0f;
-	PushToward(step.x, step.y, yaw, step.amount, forward, left);
+	// It stands to shoot, but not for long: with someone in the line of fire, no sight of the enemy or the leader
+	// moving off, it keeps walking with its gun still on the enemy.
+	const bool walks = step.amount > 0.0f &&
+	                   (!fighting || (!fight.fire && (!c.lineFree || !c.sees || leaderGap > t.followDistance * 1.5f + 150.f)));
+	if (!walks) c.stuckTicks = a.trail.stuckTicks = a.errand.stuckTicks = 0; // standing on purpose
+	if (walks) {
+		PushToward(step.x, step.y, yaw, step.amount, forward, left);
+	} else if (fighting && fight.strafe) {
+		const float rad = yaw * 0.017453292519943295f, side = -float(fight.strafe) * 56.f;
+		float to[3] = {pos[0] - std::sin(rad) * side, pos[1] + std::cos(rad) * side, pos[2]}, floor = 0.f;
+		if (FloorUnder(to, floor) && NothingBetween(pos, to)) left = -float(fight.strafe);
+		else c.strafe = -c.strafe; // a wall: the other way
+	}
 	if (leader && MvmDebugLog_Active() && a.fed % 16 == 0)
-		MvmDebugLog_Linef("takes.follow", "track=%s at=(%.0f %.0f %.0f) vel=(%.0f %.0f) leader=(%.0f %.0f %.0f) push=(%.0f %.0f) amount=%.2f fwd=%.2f left=%.2f yaw=%.0f jump=%d duck=%d trail=%d stuck=%d",
-		                  t.name.c_str(), pos[0], pos[1], pos[2], vel[0], vel[1], leaderPos[0], leaderPos[1], leaderPos[2], step.x, step.y,
-		                  step.amount, forward, left, yaw, int(step.jump), int(step.duck), int(a.trail.trail.size()), a.trail.stuckTicks);
-	BuildMoveCmdInto(tick, handle, pitch, yaw, forward, left, (step.jump ? kInJump : 0) | (step.duck ? kInDuck : 0),
+		MvmDebugLog_Linef("takes.follow", "track=%s at=(%.0f %.0f %.0f) vel=(%.0f %.0f) leader=(%.0f %.0f %.0f) errand=%d spot=%d try=%d walking=%d trailTicks=%d amount=%.2f yaw=%.0f trail=%d stuck=%d target=%x sees=%d free=%d seen=%d fire=%d clip=%d weapon=%s",
+		                  t.name.c_str(), pos[0], pos[1], pos[2], vel[0], vel[1], leaderPos[0], leaderPos[1], leaderPos[2], int(a.errand.kind), int(c.hasSpot), c.spotTry,
+		                  int(c.walking), c.trailTicks, step.amount, yaw, int(a.trail.trail.size()), a.trail.stuckTicks, c.target, int(c.sees),
+		                  int(c.lineFree), c.seenTicks, int(fight.fire), Server::ClipOf(weapon), weaponName);
+	const uint64_t held = (step.jump && walks ? kInJump : 0) | (step.duck ? kInDuck : 0) | (fight.fire ? kInAttack : 0) | (fight.reload ? kInReload : 0);
+	BuildMoveCmdInto(tick, handle, pitch, yaw, forward, left, held,
 	                 WeaponSwitch(t, pawn, t.ticks.empty() ? kNoName : t.ticks[0].activeWeapon), a.cmdScratch);
+}
+
+bool ComesAlong(const Actor *a) {
+	return a && a->track >= 0 && a->track < int(g.scene.tracks.size()) && g.scene.tracks[a->track].follow.kind != ActorTarget::Kind::None;
+}
+
+// The bots that come along are there to fill the shot: their shots hurt nobody, and only the player can hurt
+// them. Bots that replay a take keep dealing the damage the take is about.
+bool OnAllowDamage(void *victim, void *attacker) {
+	if (!g_hasActors.load(std::memory_order_acquire)) return true;
+	std::lock_guard<std::recursive_mutex> lock(g.mutex);
+	if (g.companionDamage) return true;
+	if (attacker && ComesAlong(ActorByPawn(attacker))) return false;
+	if (!ComesAlong(ActorByPawn(victim))) return true;
+	void *host = Server::HostController();
+	return attacker && host && (attacker == host || attacker == Server::PawnOf(host));
 }
 
 // The bot's command for this tick. Runs on the server's frame.
@@ -1166,7 +1600,7 @@ bool OnBotBuildCmd(void *pawn, void *cmd) {
 	TrackFrame frame;
 	if (g.phase == Phase::Running && a->started) frame = FrameForSceneTick(t, tick - g.sceneStartTick);
 	if (g.phase == Phase::Running && a->started && t.follow.kind != ActorTarget::Kind::None && tick >= g.sceneStartTick + t.delayTicks) {
-		FollowCmdInto(t, *a, pawn, handle, tick);
+		CompanionCmdInto(t, *a, pawn, handle, tick);
 		Server::ParseCmd(cmd, a->cmdScratch.out.data(), a->cmdScratch.out.size());
 		Server::SetCmdNumber(cmd, tick);
 		return true;
@@ -1303,6 +1737,7 @@ bool EnsureHooks() {
 	hooks.botBuildCmd = OnBotBuildCmd;
 	hooks.commandRan = OnCommandRan;
 	hooks.skipBotThink = OnSkipBotThink;
+	hooks.allowDamage = OnAllowDamage;
 	if (!Server::InstallHooks(hooks)) {
 		Say("could not hook the server: %s", Server::ResolveError());
 		return false;
@@ -2010,7 +2445,6 @@ void AddFollower() {
 	Track t;
 	t.name = NextTakeName(g.scene.tracks);
 	t.team = uint8_t(Server::Team(host) == 2 ? 2 : 3);
-	t.holdFire = true;
 	t.placedActor = true;
 	t.health = 100;
 	t.armor = Server::Armor(pawn);
@@ -2120,9 +2554,11 @@ void PrintHelp(const char *cmd) {
 		"%s takes follow auto|on|off - hold bots to the recorded path (auto: only takes with a swapped gun)\n"
 		"%s takes drift <units>  - snap a bot back when it strays this far (0 = never, the default)\n"
 		"%s takes nospread on|off | recoilrandom <0-100>\n"
+		"%s takes botspread <0-3000> - how far off your way the bots that follow may go on their own routes (1000)\n"
+		"%s takes botdamage on|off -whether bots that follow hurt others, and can be hurt by more than you (off)\n"
 		"%s takes demo [name]    - play one pass from the start and record it to a demo\n"
 		"%s takes save <name> | load <name>\n",
-		cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
+		cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
 }
 
 void AddObjectAtCrosshair(const char *model, bool solid, float scale) {
@@ -2191,6 +2627,15 @@ void RunCommand(int argc, advancedfx::ICommandArgs *args, const char *cmd) {
 		g.showPaths = 0 != _stricmp(arg(3), "off");
 		SaveSettings();
 		Say("walk paths %s", g.showPaths ? "shown" : "hidden");
+	} else if (0 == _stricmp(sub, "botspread")) {
+		g.companionSpread = std::clamp(atoi(arg(3)), 0, int(kSpreadMax));
+		SaveSettings();
+		if (g.companionSpread < int(kSpreadLeast)) Say("bots that follow stay near you");
+		else Say("bots that follow go up to %d units off your way", g.companionSpread);
+	} else if (0 == _stricmp(sub, "botdamage")) {
+		g.companionDamage = 0 == _stricmp(arg(3), "on");
+		SaveSettings();
+		Say(g.companionDamage ? "bots that follow hurt and can be hurt by anyone" : "bots that follow hurt nobody; only you can hurt them");
 	} else if (0 == _stricmp(sub, "nospread")) {
 		g.noSpread = 0 != _stricmp(arg(3), "off");
 		SaveSettings();
@@ -2319,7 +2764,7 @@ void RunCommand(int argc, advancedfx::ICommandArgs *args, const char *cmd) {
 			}
 			(look ? t.lookAt : t.follow) = target;
 			for (Actor &a : g.actors)
-				if (a.track == n) a.trail = FollowState{};
+				if (a.track == n) a.trail = FollowState{}, a.companion = CompanionState{}, a.errand = Errand{};
 			const char *who = target.kind == ActorTarget::Kind::You ? "you" : target.kind == ActorTarget::Kind::Spot ? "that spot" : target.take.c_str();
 			if (target.kind == ActorTarget::Kind::None) Say(look ? "%s looks where you looked" : "%s walks where you walked", t.name.c_str());
 			else Say(look ? "%s looks at %s" : "%s follows %s", t.name.c_str(), who);
@@ -2693,6 +3138,7 @@ void AppendStateJson(std::ostringstream &out) {
 	out << ",\"lengthSeconds\":" << SceneLengthTicks(g.scene) / rate;
 	out << ",\"loop\":" << (g.loop ? "true" : "false");
 	out << ",\"follow\":\"" << FollowName(g.follow) << "\",\"showPaths\":" << (g.showPaths ? "true" : "false");
+	out << ",\"botDamage\":" << (g.companionDamage ? "true" : "false") << ",\"botSpread\":" << g.companionSpread;
 	out << ",\"noSpread\":" << (g.noSpread ? "true" : "false") << ",\"recoilRandom\":" << g.recoilRandom;
 	out << ",\"demoRecording\":" << (g.demoRecording ? "true" : "false");
 	out << ",\"thirdPerson\":" << (g.thirdPerson ? "true" : "false");

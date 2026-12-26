@@ -375,8 +375,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "usage: %s [flags] <in.dem> <out.dem>\n", os.Args[0])
 		flag.PrintDefaults()
 	}
+	check := flag.Bool("check", false, "only read <in.dem> to the end and report whether its data can be decoded; writes nothing")
 	flag.Parse()
-	if flag.NArg() != 2 {
+	if flag.NArg() != 2 && !(*check && flag.NArg() == 1) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -385,7 +386,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "FAILED:", err)
 		os.Exit(2)
 	}
-	if err := run(flag.Arg(0), flag.Arg(1), g, *verifyEvery); err != nil {
+	outPath := flag.Arg(1)
+	if *check {
+		outPath = ""
+	}
+	if err := run(flag.Arg(0), outPath, g, *verifyEvery); err != nil {
 		fmt.Fprintln(os.Stderr, "FAILED:", err)
 		// Exit 1 is a verdict on this demo: the game does not rebuild it until the demo or the
 		// helper changes. A read or write that failed may pass on a later try, so it exits 3.
@@ -404,7 +409,10 @@ type ioError struct{ err error }
 func (e ioError) Error() string { return e.err.Error() }
 func (e ioError) Unwrap() error { return e.err }
 
+// run writes the keyframed copy. With no outPath it only decodes the demo: a demo it cannot decode
+// is one CS2 stops on.
 func run(inPath, outPath string, g grid, verifyEvery int) (err error) {
+	checkOnly := outPath == ""
 	t0 := time.Now()
 	if os.Getenv("KF_CENSUS") != "" {
 		data, rerr := os.ReadFile(inPath)
@@ -448,21 +456,27 @@ func run(inPath, outPath string, g grid, verifyEvery int) (err error) {
 	st2.TraceField = os.Getenv("KF_TRACE")
 	// Both input and output stream through 4 MiB buffers and only the 16-byte header is patched
 	// at the end, avoiding holding the whole input demo or ~2x output copy in memory.
-	file, err := os.Create(outPath)
-	if err != nil {
-		return ioError{err}
+	var file *os.File
+	var out *bufio.Writer
+	if !checkOnly {
+		if file, err = os.Create(outPath); err != nil {
+			return ioError{err}
+		}
+		defer func() {
+			if cerr := file.Close(); err == nil && cerr != nil {
+				err = ioError{cerr}
+			}
+			if err != nil {
+				os.Remove(outPath)
+			}
+		}()
+		out = bufio.NewWriterSize(file, 4<<20)
 	}
-	defer func() {
-		if cerr := file.Close(); err == nil && cerr != nil {
-			err = ioError{cerr}
-		}
-		if err != nil {
-			os.Remove(outPath)
-		}
-	}()
-	out := bufio.NewWriterSize(file, 4<<20)
 	var written int64
 	write := func(b []byte) error {
+		if checkOnly {
+			return nil
+		}
 		n, err := out.Write(b)
 		written += int64(n)
 		if err != nil {
@@ -544,7 +558,7 @@ func run(inPath, outPath string, g grid, verifyEvery int) (err error) {
 			if err := proto.Unmarshal(payload, &m); err != nil {
 				return err
 			}
-			if s.haveFull {
+			if s.haveFull && !checkOnly {
 				if err := s.checkAgainstValve(&m); err != nil {
 					return fmt.Errorf("tick %d: %v", cur.tick, err)
 				}
@@ -553,7 +567,7 @@ func run(inPath, outPath string, g grid, verifyEvery int) (err error) {
 		}
 		// A keyframe goes right after the tick's DEM_Packet, where Valve puts its own -- unless
 		// Valve's is the next frame.
-		if cur.cmd == demPacket && s.haveFull && cur.tick != tickNone && g.keyframeAt(int(cur.tick)) {
+		if !checkOnly && cur.cmd == demPacket && s.haveFull && cur.tick != tickNone && g.keyframeAt(int(cur.tick)) {
 			if !(hasNext && nxt.cmd == demFullPacket && nxt.tick == cur.tick) {
 				verify := verifyEvery > 0 && made%verifyEvery == 0
 				fpPayload, err := s.buildFullPacket(cur.tick, verify)
@@ -576,6 +590,10 @@ func run(inPath, outPath string, g grid, verifyEvery int) (err error) {
 		}
 		cur, nxt = nxt, cur
 		hasCur = hasNext
+	}
+	if checkOnly {
+		fmt.Printf("check: every update can be decoded (%.1f MB in %.1fs)\n", float64(inSize)/1e6, time.Since(t0).Seconds())
+		return nil
 	}
 	// FileInfo and SpawnGroups follow the Stop frame; stream the remaining tail verbatim.
 	tailBuf := make([]byte, 256<<10)

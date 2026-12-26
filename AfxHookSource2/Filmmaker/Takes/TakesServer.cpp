@@ -40,6 +40,7 @@ constexpr ptrdiff_t kIdentityHandle = 0x10;
 struct Api {
 	void *mimic = nullptr;
 	void *botUpdate = nullptr;
+	void *takeDamage = nullptr;
 	bool (*parseFromString)(void *message, const void *msvcString) = nullptr;
 	void *(*entityByIndex)(void *system, int index) = nullptr;
 	void *(*playerBySlot)(int slot) = nullptr;
@@ -67,7 +68,7 @@ struct Offsets {
 	ptrdiff_t moneyServices = 0, account = 0, pendingTeam = 0;
 	ptrdiff_t ownerEntity = 0, clip1 = 0, numSpawns = 0, modelState = 0, modelName = 0, flags = 0, xuidLow = 0, xuidHigh = 0;
 	ptrdiff_t gameRulesProxy = 0, warmupPeriod = 0, freezePeriod = 0, gameRestart = 0, restartRoundTime = 0, roundStartTime = 0;
-	ptrdiff_t teamIntro = 0, viewOffset = 0, viewOffsetZ = 0, noclip = 0;
+	ptrdiff_t teamIntro = 0, viewOffset = 0, viewOffsetZ = 0, noclip = 0, attacker = 0;
 } off;
 
 bool g_resolved = false, g_resolvedOk = false;
@@ -80,6 +81,8 @@ int g_gameRulesCheckedAtTick = -1000000;
 using MimicFn = bool (*)(void *, void *);
 using AfterCmdFn = void (*)(void *, void *);
 using BotUpdateFn = void (*)(void *);
+using TakeDamageFn = int64_t (*)(void *, void *, void *);
+TakeDamageFn g_origTakeDamage = nullptr;
 MimicFn g_origMimic = nullptr;
 AfterCmdFn g_origAfterCmd = nullptr;
 BotUpdateFn g_origBotUpdate = nullptr;
@@ -141,6 +144,7 @@ bool ResolveOffsets() {
 	schemaLiveOffset("server.dll", "CCSPlayerPawn", "m_angEyeAngles", &off.eyeAngles);
 	schemaLiveOffset("server.dll", "CCSPlayerPawn", "m_bIsWalking", &off.isWalking);
 	schemaLiveOffset("server.dll", "CCSPlayer_ItemServices", "m_bHasHelmet", &off.helmet);
+	schemaLiveOffset("server.dll", "CTakeDamageInfo", "m_hAttacker", &off.attacker);
 	return ok;
 }
 
@@ -155,6 +159,11 @@ bool ResolveCode(HMODULE m) {
 	// CCSBot::Update, the AI's whole think: state machine, buying, aiming.
 	api.botUpdate = reinterpret_cast<void *>(need("bot update", getAddress(m,
 		"40 55 56 57 41 54 48 8D AC 24 08 FF FF FF 48 81 EC F8 01 00 00 48 8D 05 ?? ?? ?? ?? C6 81 ?? ?? ?? ?? 00")));
+	// CBaseEntity::TakeDamage(info, result), which every hit goes through: bullets, blasts, fire, falls. Found
+	// from the script API's Entity.takeDamage at server.dll+0x24cef5 (2026-12-26). Optional: without it the
+	// bots that come along hold their fire.
+	api.takeDamage = reinterpret_cast<void *>(getAddress(m,
+		"40 55 53 56 57 41 54 48 8D 6C 24 90 48 81 EC 70 01 00 00 4D 8B E0 48 8B FA 48 8B F1 E8"));
 	// MessageLite::ParseFromString(const std::string&): clears, then parses.
 	api.parseFromString = reinterpret_cast<decltype(api.parseFromString)>(need("protobuf parse", getAddress(m,
 		"48 89 5C 24 10 48 89 74 24 18 55 57 41 56 48 8D 6C 24 B9 48 81 EC B0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 "
@@ -248,6 +257,18 @@ void New_BotUpdate(void *bot) {
 	g_origBotUpdate(bot);
 }
 
+int64_t New_TakeDamage(void *victim, void *info, void *result) {
+	if (g_hooks.allowDamage) {
+		__try {
+			void *attacker = EntityFromHandle(Read<uint32_t>(info, off.attacker));
+			if (!g_hooks.allowDamage(victim, attacker)) return 0; // as its own early exits, before it touches the result
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			MvmDebugLog_LinefAlways("takes.fault", "allowDamage faulted victim=%p", victim);
+		}
+	}
+	return g_origTakeDamage(victim, info, result);
+}
+
 void New_AfterCmd(void *movementServices, void *cmd) {
 	g_origAfterCmd(movementServices, cmd);
 	if (!g_hooks.commandRan) return;
@@ -326,6 +347,10 @@ bool InstallHooks(const Hooks &hooks) {
 	DetourAttach(&reinterpret_cast<PVOID &>(g_origMimic), New_BotMimic);
 	DetourAttach(&reinterpret_cast<PVOID &>(g_origAfterCmd), New_AfterCmd);
 	DetourAttach(&reinterpret_cast<PVOID &>(g_origBotUpdate), New_BotUpdate);
+	if (api.takeDamage && off.attacker) {
+		g_origTakeDamage = reinterpret_cast<TakeDamageFn>(api.takeDamage);
+		DetourAttach(&reinterpret_cast<PVOID &>(g_origTakeDamage), New_TakeDamage);
+	}
 	const LONG result = DetourTransactionCommit();
 	g_installed = result == NO_ERROR;
 	if (!g_installed) g_resolveError = "detour commit failed";
@@ -334,6 +359,7 @@ bool InstallHooks(const Hooks &hooks) {
 }
 
 bool HooksInstalled() { return g_installed; }
+bool FiltersDamage() { return g_installed && g_origTakeDamage; }
 
 bool Active() {
 	if (!g_resolved && !Resolve()) return false;
@@ -738,6 +764,15 @@ int ClipOf(void *weapon) {
 	}
 }
 
+void SetClip(void *weapon, int rounds) {
+	if (!weapon || !off.clip1) return;
+	__try {
+		Write<int>(weapon, off.clip1, rounds);
+		MarkChanged(weapon, off.clip1);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+	}
+}
+
 void SetArmor(void *pawn, int armor) {
 	if (!off.armor) return;
 	__try {
@@ -1053,12 +1088,12 @@ std::string DescribeResolve() {
 	char line[512];
 	snprintf(line, sizeof(line),
 		"mimic=%p parse=%p player=%p globals=%p system=%p destroy=%p model=%p teleport=0x%llx give=0x%llx eye=0x%llx+0x%llx intro=0x%llx "
-		"after=0x%llx changed=0x%llx weaponSvc=0x%llx itemSvc=0x%llx moveSvc=0x%llx",
+		"after=0x%llx changed=0x%llx weaponSvc=0x%llx itemSvc=0x%llx moveSvc=0x%llx damage=%p+0x%llx",
 		api.mimic, api.parseFromString, api.playerBySlot, api.globals, api.entitySystem, api.destroyWeapons, api.setModel,
 		(long long)api.slotTeleport, (long long)api.slotGive, (long long)off.viewOffset, (long long)off.viewOffsetZ,
 		(long long)off.teamIntro, (long long)api.slotAfterCmd,
 		(long long)api.slotStateChanged, (long long)api.weaponServicesAt, (long long)api.itemServicesAt,
-		(long long)api.movementServicesAt);
+		(long long)api.movementServicesAt, api.takeDamage, (long long)off.attacker);
 	return line;
 }
 

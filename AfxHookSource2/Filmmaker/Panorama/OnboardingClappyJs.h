@@ -21,7 +21,7 @@ R"OBJS(
     function u(v) { return (v * RIG).toFixed(1) + 'px'; }
     function box(parent, x, y, w, h, bg) {
       var p = P(parent, '');
-      p.style.marginLeft = u(x); p.style.marginTop = u(y);
+      p.style.marginLeft = u(x + (parent.mvmLeft || 0)); p.style.marginTop = u(y + (parent.mvmTop || 0));
       p.style.width = u(w); p.style.height = u(h);
       if (bg) p.style.backgroundColor = bg;
       return p;
@@ -91,7 +91,7 @@ R"OBJS(
     function heartShape(parent, x, y) {
       var H = 11.6, R = H / Math.SQRT2, cx = 14, cy = H / 2 + R;
       var hb = box(parent, x, y, 28, 26, null);
-      hb.style.overflow = 'noclip';
+      hb.style.overflow = 'noclip noclip';
       hb.style.transformOrigin = '50% 60%';
       halfSquare(hb, cx - H, cy - H, H, 'br');
       halfSquare(hb, cx, cy - H, H, 'bl');
@@ -161,18 +161,26 @@ R"OBJS(
 )OBJS"
 // Split: MSVC caps one raw string literal at ~16 KB (C2026); adjacent literals concatenate.
 R"OBJS(
-    // The rig sits 40 units in from the panel's left edge: room for a raised arm on either side.
-    var CLAPPY_W = 204, CLAPPY_H = 194, CLAPPY_X = 40;
+    // His body sits 40 units in from the panel's left edge and 40 down from its top: room for a
+    // raised arm on either side and for the open stick above.
+    var CLAPPY_W = 204, CLAPPY_X = 40, CLAPPY_HEAD = 40, CLAPPY_H = 194 + CLAPPY_HEAD;
     var PAPER = ['#f0b323', '#ff6f8b', '#80bdff', '#a8ffd8', '#f6f3e6'];
     function clappyBuild(parent) {
       var c = P(parent, 'MvmObClappy');
       c.style.width = u(CLAPPY_W); c.style.height = u(CLAPPY_H);
-      c.style.overflow = 'noclip';
-      var floor = round(box(c, CLAPPY_X + 20, 186, 84, 8, '#00000052'), 4);
-      floor.style.boxShadow = '#00000066 0px 0px 8px 3px';
-      var rig = box(c, CLAPPY_X, 2, 124, 190, null);
-      rig.style.overflow = 'noclip';
-      rig.style.transformOrigin = '50% 90%';
+      c.style.overflow = 'noclip noclip';
+      // His only shadow: a soft one on the ground. Shadows on the slate and the sticks showed as a
+      // dark edge around him in game, because they tilt with him.
+      var floor = round(box(c, CLAPPY_X + 24, CLAPPY_HEAD + 188, 76, 5, '#00000030'), 2.5);
+      floor.style.boxShadow = '#00000060 0px 0px 10px 2px';
+      // As big as the whole panel: CS2 cuts his arms and the open stick off at this panel's edge,
+      // whatever its overflow says. mvmLeft and mvmTop keep (0, 0) at his body's corner for
+      // everything inside, and he tilts around a point just above his shoes.
+      var rig = box(c, 0, 0, CLAPPY_W, CLAPPY_H, null);
+      rig.mvmLeft = CLAPPY_X; rig.mvmTop = CLAPPY_HEAD + 2;
+      rig.style.overflow = 'noclip noclip';
+      rig.style.transformOrigin = '50% ' + ((CLAPPY_HEAD + 173) / CLAPPY_H * 100).toFixed(1) + '%';
+      var body = box(rig, 0, 0, 124, 190, null); // takes his clicks
 
       // Shoes, tucked under the slate.
       function shoe(x) {
@@ -185,10 +193,6 @@ R"OBJS(
       }
       shoe(19); shoe(75);
 
-      // The board's thickness, then its face.
-      var side = box(rig, 5, 83, 120, 94, '#0c0f14');
-      side.style.borderRadius = '0px 0px ' + u(13) + ' ' + u(13);
-      side.style.boxShadow = '#00000088 2px 5px 12px 0px';
       var slate = box(rig, 2, 80, 120, 94, null);
       shade(slate, '#3a4556', '#1a2029');
       slate.style.border = '2px solid #8b94a1';
@@ -213,7 +217,6 @@ R"OBJS(
       stripedBar(rig, 62, 20, u(2), true);
       var stick = stripedBar(rig, 40, 22, u(5) + ' ' + u(5) + ' ' + u(2) + ' ' + u(2), false);
       stick.style.transformOrigin = '7.5% 100%';
-      stick.style.boxShadow = '#00000055 2px 3px 6px 0px';
       // The hinge: a steel plate with two screws where the sticks meet.
       var hinge = box(rig, 4, 52, 15, 20, null);
       shade(hinge, '#e7ecf2', '#8b95a3');
@@ -234,7 +237,7 @@ R"OBJS(
         return { eye: e, pupil: p };
       }
       var eyes = [eye(27), eye(67)];
-      var brows = [round(box(rig, 31, 85, 22, 4.5, '#eef1f5'), 2.2), round(box(rig, 71, 85, 22, 4.5, '#eef1f5'), 2.2)];
+      var brows = [round(box(rig, 31, 85, 22, 4.5, '#07090c'), 2.2), round(box(rig, 71, 85, 22, 4.5, '#07090c'), 2.2)];
       // Heart eyes for when he falls for your shot, in place of each eye. Hidden until his
       // expression is 'love' or he is falling.
       var hearts = [heartShape(rig, 28, 96), heartShape(rig, 68, 96)];
@@ -254,11 +257,11 @@ R"OBJS(
       for (var s = 0; s < 5; s++) { var sn = disc(rig, 2.4 - 0.2 * Math.abs(s - 2), '#f0b323'); sn.p.style.opacity = '0'; snaps.push(sn); }
       var confetti = [];
       for (var k = 0; k < 16; k++) {
-        var cf = round(box(c, CLAPPY_X + 62, 40, k % 2 ? 5 : 7, k % 2 ? 9 : 7, PAPER[k % PAPER.length]), k % 2 ? 1.5 : 3.5);
+        var cf = round(box(c, CLAPPY_X + 62, CLAPPY_HEAD + 40, k % 2 ? 5 : 7, k % 2 ? 9 : 7, PAPER[k % PAPER.length]), k % 2 ? 1.5 : 3.5);
         cf.style.opacity = '0';
         confetti.push({ p: cf, vx: (k - 7.5) * 13 + (k % 3) * 6, vy: -150 - (k * 37) % 90, spin: (k % 2 ? 1 : -1) * (260 + k * 20) });
       }
-      return { c: c, rig: rig, stick: stick, eyes: eyes, hearts: hearts, brows: brows, arms: arms,
+      return { c: c, rig: rig, body: body, stick: stick, eyes: eyes, hearts: hearts, brows: brows, arms: arms,
                mouth: mouth, tongue: tongue, snaps: snaps, confetti: confetti, floor: floor,
                name: name, take: take, takeBox: takeBox, takeRule: takeRule,
                hands: null, expr: 'curious', bornAt: Date.now(), hopAt: -1e9, fallAt: -1e9, confettiAt: -1e9,
@@ -391,7 +394,7 @@ R"OBJS(
       var mh = m[1] + open, ms = m[0] + ' ' + mh.toFixed(1);
       if (ms !== k.lastMouth) {
         k.lastMouth = ms;
-        k.mouth.style.width = u(m[0]); k.mouth.style.marginLeft = u(62 - m[0] / 2);
+        k.mouth.style.width = u(m[0]); k.mouth.style.marginLeft = u(CLAPPY_X + 62 - m[0] / 2);
         k.mouth.style.height = u(mh);
         k.tongue.style.marginLeft = u(m[0] / 2 - 8); k.tongue.style.marginTop = u(Math.max(5, mh - 6));
       }

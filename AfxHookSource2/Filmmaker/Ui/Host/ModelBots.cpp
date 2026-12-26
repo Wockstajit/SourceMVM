@@ -64,6 +64,8 @@ void ReadTakes(const JsonValue& k, BotsModel& out) {
 	out.loop = Bool(k, "loop");
 	out.follow = Str(k, "follow", "auto");
 	out.showPaths = Bool(k, "showPaths", true);
+	out.botDamage = Bool(k, "botDamage");
+	out.botSpread = Num(k, "botSpread", 1000.0f);
 	out.noSpread = Bool(k, "noSpread");
 	out.recoilRandom = Num(k, "recoilRandom", 100.0f);
 	out.demoRecording = Bool(k, "demoRecording");

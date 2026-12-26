@@ -11,7 +11,7 @@
 R"OBJS(
     var guide = P(root, 'MvmObSpot');    // the dim and the ring, faded together
     guide.style.width = '100%'; guide.style.height = '100%';
-    guide.style.overflow = 'noclip';
+    guide.style.overflow = 'noclip noclip';
     guide.style.zIndex = '1';
     var dims = [];
     for (var di = 0; di < 4; di++) {

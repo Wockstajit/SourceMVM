@@ -2,6 +2,8 @@
 // clock, and the file format. Live behaviour needs a private match; see Docs/features/bot-takes.md.
 
 #include "../../AfxHookSource2/Filmmaker/Takes/TakesMath.h"
+#include "../../AfxHookSource2/Filmmaker/Takes/TakesCompanionMath.h"
+#include "../../AfxHookSource2/Filmmaker/Takes/TakesRouteMath.h"
 #include "../../AfxHookSource2/Filmmaker/Takes/TakesSteerMath.h"
 
 #include <cstdio>
@@ -735,7 +737,208 @@ static void TestSceneRejectsDamage() {
 	CHECK(!ParseScene(badBytes.data(), badBytes.size(), kept));
 }
 
+constexpr float kDt = 1.f / 64.f;
+
+static void TestCompanionSpots() {
+	// Three bots behind one leader stand well apart, off to the sides, and none of them right behind.
+	float spots[3][3];
+	for (int i = 0; i < 3; ++i) {
+		CompanionState c;
+		SeedCompanion(c, uint32_t(i + 1) * 7919u);
+		c.hasHeading = true; // the leader goes along x
+		SpotAround(c, i, 220.f, 0, spots[i]);
+		CHECK(Length2(spots[i][0], spots[i][1]) > 170.f);
+		CHECK(std::fabs(spots[i][1]) > 80.f);
+	}
+	CHECK(Distance3(spots[0], spots[1]) > 200.f && Distance3(spots[0], spots[2]) > 80.f);
+
+	// A leader who only looks around does not send the bots around them.
+	CompanionState c;
+	SeedCompanion(c, 3);
+	const float still[3] = {0, 0, 0}, running[3] = {0, 220.f, 0};
+	UpdateHeading(c, still, 10.f, kDt);
+	for (int i = 0; i < 64; ++i) UpdateHeading(c, still, float(i * 5), kDt);
+	CHECK(Near(c.heading, 10.f));
+	for (int i = 0; i < 256; ++i) UpdateHeading(c, running, 0.f, kDt);
+	CHECK(std::fabs(c.heading - 90.f) < 3.f);
+
+	// It walks to its place, stops there, and stays put for small steps of the leader.
+	Walker bot;
+	float spot[3] = {400.f, 0.f, 0.f};
+	int first = -1;
+	for (int i = 0; i < 320; ++i) {
+		const FollowStep f = WalkToSpot(c, bot.pos, bot.Speed(), spot, still, 225.f);
+		if (first < 0 && f.amount > 0.f) first = i;
+		bot.Tick(f.x, f.y, f.amount);
+	}
+	CHECK(first >= 5 && first <= 30); // sets off after a moment
+	CHECK(Distance3(bot.pos, spot) < 45.f && bot.Speed() < 1.f);
+	spot[0] += 30.f;
+	int moves = 0;
+	for (int i = 0; i < 64; ++i) moves += WalkToSpot(c, bot.pos, bot.Speed(), spot, still, 225.f).amount > 0.f;
+	CHECK(moves == 0);
+
+	// Something it cannot walk through: it takes the leader's trail instead of leaning on it.
+	spot[0] += 600.f;
+	for (int i = 0; i < 100; ++i) WalkToSpot(c, bot.pos, 0.f, spot, still, 225.f);
+	CHECK(c.trailTicks > 0);
+}
+
+static void TestCompanionFight() {
+	const float eye[3] = {0, 0, 64.f}, ahead[3] = {600.f, 0, 60.f}, behind[3] = {-600.f, 0, 60.f}, close[3] = {-200.f, 0, 60.f};
+	CHECK(Notices(eye, 0.f, ahead) && !Notices(eye, 0.f, behind) && Notices(eye, 0.f, close));
+	const float inWay[3] = {300.f, 10.f, 60.f}, past[3] = {700.f, 0, 60.f}, aside[3] = {300.f, 90.f, 60.f};
+	CHECK(StandsInLine(eye, ahead, inWay, 34.f) && !StandsInLine(eye, ahead, past, 34.f) && !StandsInLine(eye, ahead, aside, 34.f));
+	CHECK(IsGun("weapon_ak47") && !IsGun("weapon_knife_t") && !IsGun("weapon_c4") && !IsGun("weapon_molotov"));
+	CHECK(IsAutomatic("weapon_ak47") && !IsAutomatic("weapon_awp") && !IsAutomatic("weapon_deagle"));
+
+	const auto Run = [](CompanionState &c, FightInput in, int ticks, int &fired, int &bursts, int &firstShot) {
+		fired = bursts = 0;
+		firstShot = -1;
+		bool was = false;
+		for (int i = 0; i < ticks; ++i) {
+			const FightStep f = Fight(c, in);
+			if (f.fire && firstShot < 0) firstShot = i;
+			bursts += f.fire && !was;
+			fired += f.fire;
+			was = f.fire;
+			CHECK(!(f.fire && f.strafe)); // stands still to shoot
+		}
+	};
+	int fired = 0, bursts = 0, firstShot = 0;
+	FightInput in;
+	in.distance = 700.f;
+	in.aimError = 0.5f;
+	in.clip = 30;
+	in.gun = in.automatic = true;
+	for (uint32_t seed = 1; seed < 20; ++seed) {
+		CompanionState c;
+		SeedCompanion(c, seed);
+		c.target = 5;
+		c.sees = c.lineFree = true;
+		Run(c, in, 640, fired, bursts, firstShot);
+		CHECK(firstShot >= 12 && firstShot <= 40);          // a person's reaction, not the same tick
+		CHECK(bursts >= 8 && fired > 100 && fired < 450);   // bursts with pauses
+		CHECK(std::fabs(c.errorSide) < 12.f);
+		c.lineFree = false; // the player steps into the line
+		Run(c, in, 128, fired, bursts, firstShot);
+		CHECK(fired == 0);
+		CHECK(Fight(c, in).strafe != 0); // and it steps aside for a clear shot
+		c.lineFree = true;
+		c.sees = false; // behind a wall: no shots, and forgotten after a while
+		Run(c, in, 128, fired, bursts, firstShot);
+		CHECK(fired == 0 && c.target == 0);
+	}
+	{
+		CompanionState c;
+		SeedCompanion(c, 9);
+		c.target = 5;
+		c.sees = c.lineFree = true;
+		in.automatic = false; // every shot is its own press
+		Run(c, in, 640, fired, bursts, firstShot);
+		CHECK(bursts > 8 && fired == bursts);
+		in.aimError = 40.f; // still turning
+		Run(c, in, 128, fired, bursts, firstShot);
+		CHECK(fired == 0);
+	}
+	// An empty gun is reloaded, and one with nothing left at all is refilled.
+	CompanionState c;
+	SeedCompanion(c, 4);
+	in.clip = 30;
+	Fight(c, in);
+	in.clip = 0;
+	bool reloads = false, refills = false;
+	for (int i = 0; i < 400; ++i) {
+		const FightStep f = Fight(c, in);
+		reloads = reloads || f.reload;
+		if (f.refill && !refills) CHECK(i > 256);
+		refills = refills || f.refill;
+		CHECK(!f.fire);
+	}
+	CHECK(reloads && refills && c.biggestClip == 30);
+}
+
+static void TestCompanionLook() {
+	CompanionState c;
+	SeedCompanion(c, 11);
+	float pitch = 0.f, yaw = 0.f, turned = 0.f, widest = 0.f;
+	for (int i = 0; i < 64 * 30; ++i) {
+		const float before = yaw;
+		LookAround(c, false, 0.f, 90.f, kDt, pitch, yaw);
+		turned = (std::max)(turned, std::fabs(WrapAngleDeg(yaw - before)));
+		if (i > 128) widest = (std::max)(widest, std::fabs(WrapAngleDeg(yaw - 90.f)));
+	}
+	CHECK(turned < 2.1f);                    // no snapping
+	CHECK(widest > 20.f && widest < 76.f);   // looks around, over its own side
+	CHECK(std::fabs(pitch) <= 5.1f);
+}
+
+static void TestRoutes() {
+	// A block of 256 unit tiles around a closed middle, and a tile off on its own: two ways around.
+	std::vector<float> positions;
+	std::vector<uint32_t> indices;
+	const auto Tile = [&](float x, float y, float z) {
+		const uint32_t first = uint32_t(positions.size() / 3);
+		for (const auto &c : {std::pair{0.f, 0.f}, {256.f, 0.f}, {256.f, 256.f}, {0.f, 256.f}}) positions.insert(positions.end(), {x + c.first, y + c.second, z});
+		for (uint32_t i : {0u, 1u, 2u, 0u, 2u, 3u}) indices.push_back(first + i);
+	};
+	for (int x = 0; x < 10; ++x)
+		for (int y = 0; y < 8; ++y)
+			if (x == 0 || x == 9 || y == 0 || y == 7) Tile(x * 256.f, y * 256.f, y == 0 ? 10.f : 0.f); // a step up on one side
+	Tile(1000.f, 700.f, 400.f);
+	const RouteMesh m = BuildRouteMesh(positions.data(), positions.size() / 3, indices.data(), indices.size());
+	CHECK(m.centers.size() == indices.size() / 3);
+	int pieces = 0;
+	for (int p : m.piece) pieces = (std::max)(pieces, p + 1);
+	CHECK(pieces == 2);
+	CHECK(m.StraightWalk({100, 100, 10}, {2400, 100, 10}) && !m.StraightWalk({100, 100, 10}, {2400, 1900, 0}));
+
+	const RoutePoint start{128, 900, 0}, goal{2430, 900, 0};
+	const int goalAt = m.FindNear(goal);
+	Route first = FindOwnRoute(m, start, goal, goalAt, {}, 1);
+	Route second = FindOwnRoute(m, start, goal, goalAt, {&first}, 1);
+	CHECK(!first.points.empty() && !second.points.empty());
+	CHECK(RouteApart(second, first) > 0.6f); // the other way around the block
+	CHECK(FindOwnRoute(m, start, {1100, 800, 400}, m.FindNear({1100, 800, 400}), {}, 1).points.empty()); // no way up there
+
+	// A bot walks it without leaving the floor and arrives.
+	Walker bot;
+	bot.pos[0] = start.x;
+	bot.pos[1] = start.y;
+	RoutePoint next;
+	int ticks = 0;
+	bool offFloor = false;
+	for (; ticks < 64 * 40 && NextOnRoute(m, second, {bot.pos[0], bot.pos[1], bot.pos[2]}, next); ++ticks) {
+		bot.Tick(next.x - bot.pos[0], next.y - bot.pos[1], 1.f);
+		offFloor = offFloor || m.Find(bot.pos[0], bot.pos[1], 0.f, 40.f) < 0;
+	}
+	CHECK(ticks < 64 * 40 && !offFloor);
+	CHECK(Length2(bot.pos[0] - goal.x, bot.pos[1] - goal.y) < 40.f);
+
+	RoutePoint ahead;
+	int aheadAt = -1;
+	Route direct;
+	CHECK(GuessDestination(m, {300, 128, 10}, 0.f, 1600.f, ahead, aheadAt, direct) && ahead.x > 1500.f && ahead.y < 300.f);
+	CHECK(!GuessDestination(m, {1100, 800, 400}, 0.f, 1600.f, ahead, aheadAt, direct)); // nowhere to go
+	// The way round the block is some 1800 units off: only a bot that may spread that far takes it.
+	const RoutePoint corner{300, 128, 10};
+	const Route other = FindOwnRoute(m, start, goal, goalAt, {}, 1), wide = FindOwnRoute(m, start, goal, goalAt, {&other}, 1, 2.4f, &other, 3000.f);
+	const Route tight = FindOwnRoute(m, start, goal, goalAt, {&other}, 1, 2.4f, &other, 600.f);
+	CHECK(RouteApart(wide, other) > 0.6f && RouteApart(tight, other) < 0.6f);
+	for (uint32_t seed = 1; seed < 30; ++seed) {
+		const Route side = PlanSideTrip(m, corner, corner, 0.f, {}, seed, 700.f);
+		if (side.points.empty()) continue;
+		CHECK(side.points.back().y > 128.f + 240.f && side.points.back().y < 128.f + 760.f);
+	}
+	CHECK(PlanDetour(m, corner, corner, 0.f, {}, 1, 0.f).points.empty()); // stays near
+	CHECK(BuildRouteMesh(nullptr, 0, nullptr, 0).Empty());
+}
+
 int main() {
+	TestRoutes();
+	TestCompanionSpots();
+	TestCompanionFight();
+	TestCompanionLook();
 	TestVarints();
 	TestSummary();
 	TestRewriteKeepsThePerformance();

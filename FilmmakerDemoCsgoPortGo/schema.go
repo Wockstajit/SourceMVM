@@ -750,6 +750,11 @@ func encodeFieldValue(w *bitWriter, spec *fieldSpec, val any) error {
 		}
 		if spec.encoder == "qangle_precise" {
 			w.writeQAnglePrecise(a[0], a[1], a[2])
+		} else if spec.bitCount == 32 {
+			// A full 32 bits is the plain float, not a fraction of a turn.
+			w.writeFloat32(a[0])
+			w.writeFloat32(a[1])
+			w.writeFloat32(a[2])
 		} else if spec.bitCount > 0 {
 			w.writeAngle(a[0], uint32(spec.bitCount))
 			w.writeAngle(a[1], uint32(spec.bitCount))

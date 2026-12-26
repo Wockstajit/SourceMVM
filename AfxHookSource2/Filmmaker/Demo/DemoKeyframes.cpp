@@ -446,6 +446,19 @@ void DemoKeyframes_EmbedConvertedSeekPoints(const std::wstring& demoPath) {
 	DeleteFileW(log.c_str());
 }
 
+std::string DemoKeyframes_FindDamage(const std::wstring& demoPath) {
+	const std::wstring exe = FindKeyframesExe();
+	if (exe.empty()) return {};
+	const unsigned long long bytes = FileSize(demoPath);
+	const std::wstring log = demoPath + L".check.log";
+	const int code = RunHelper(exe, L"-check \"" + demoPath + L"\"", log,
+		KeyframeHelperBudget::HardCapBytes(bytes), KeyframeHelperBudget::SoftLimitMB(bytes));
+	const std::string said = LastLogLine(log);
+	DeleteFileW(log.c_str());
+	if (code != 1) return {}; // only exit 1 is a verdict on the demo
+	return said.empty() ? "its data cannot be read" : said;
+}
+
 // ONE COPY. Every keyframed copy is ~1.8x its demo and nothing ever removed them, so a few weeks
 // of demos held gigabytes of copies the user never asked for, and a three-copy LRU still held two
 // copies nobody had open. Only the demo being opened keeps one; a demo whose copy was deleted
