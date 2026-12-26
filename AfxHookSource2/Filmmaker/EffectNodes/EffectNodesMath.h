@@ -1070,4 +1070,22 @@ inline NodeGraph BuildPreset(const std::string& name, bool enableNow = true) {
 	return g;
 }
 
+// True when the graph holds work its starter preset does not: a node or wire added, removed, switched
+// or tuned. Moving nodes about does not count.
+inline bool EditedFromPreset(const NodeGraph& g) {
+	const NodeGraph p = BuildPreset(g.presetName, g.enabled);
+	if (g.nodes.size() != p.nodes.size() || g.edges.size() != p.edges.size()) return true;
+	for (size_t i = 0; i < g.nodes.size(); ++i) {
+		const Node &a = g.nodes[i], &b = p.nodes[i];
+		if (a.id != b.id || a.type != b.type || a.enabled != b.enabled) return true;
+		for (int k = 0; k < 8; ++k)
+			if (std::fabs(a.p[k] - b.p[k]) > 1e-4f) return true;
+	}
+	for (const Edge& a : g.edges)
+		if (std::none_of(p.edges.begin(), p.edges.end(), [&](const Edge& b) {
+				return a.fromNode == b.fromNode && a.fromPort == b.fromPort && a.toNode == b.toNode && a.toPort == b.toPort;
+			})) return true;
+	return false;
+}
+
 } // namespace Filmmaker::EffectNodes

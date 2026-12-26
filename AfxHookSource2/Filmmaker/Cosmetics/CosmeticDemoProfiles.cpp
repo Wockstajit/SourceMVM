@@ -3,7 +3,7 @@
 // Its own file because a project section is keyed by the ORIGINAL demo (PlayingDemoPath maps a
 // keyframed or repaired copy back to it), while the session detection in CosmeticOverrideSystem.cpp
 // deliberately follows the raw file the engine has open. Keeping the two apart keeps a section from
-// ever being keyed by a copy (Automation/tests/demo-project-keying-tests.mjs).
+// ever being keyed by a copy.
 
 #include "CosmeticOverrideSystem.h"
 

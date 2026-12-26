@@ -18,7 +18,6 @@ Matchmaking still works at the engine level. Only the tabs are hidden.
 | JS fragment 3: keyword editor | `AfxHookSource2/Filmmaker/PlayMenu/WorkshopKeywordEditorJs.h` |
 | Workshop metadata + play history | `AfxHookSource2/Filmmaker/Workshop/WorkshopOrganizer.cpp` |
 | Persistence | `AfxHookSource2/Filmmaker/Config/WorkshopOrganizerStore.cpp` |
-| Tests | `Automation/tests/workshop-organizer-tests.mjs` |
 
 The play menu is separate from the Watch/Demos tab (`AfxHookSource2/Filmmaker/Panorama/FilmmakerMenu.cpp`). It has a different page and lifetime, its own host panel, and its own Panorama bridge. Neither knows the other exists.
 
@@ -62,7 +61,7 @@ The strip handles both:
 
 `$.MvmPlay.dupes()` prints every `Mvm*` panel in the tree with a count. One of each is correct. It is the only way to see this problem, because a second sidebar just looks like a layout bug.
 
-**No ICU.** Panorama's V8 ships without ICU data. `localeCompare`, `toLocale*` and `Intl` throw `RangeError: Internal error. Icu error.` at runtime and take the panel down. Sorting uses `<` / `>` (codepoint order). Case-folding uses `toLowerCase`, which is not a locale API. The test suite has a static ban on the locale APIs.
+**No ICU.** Panorama's V8 ships without ICU data. `localeCompare`, `toLocale*` and `Intl` throw `RangeError: Internal error. Icu error.` at runtime and take the panel down. Sorting uses `<` / `>` (codepoint order). Case-folding uses `toLowerCase`, which is not a locale API. Do not use the locale APIs.
 
 ## Sorting and filtering
 
@@ -75,12 +74,12 @@ Reordering uses `MoveChildBefore`, the same API `friendslist.js` and `context_me
 
 **Hide training maps**: one toggle over one keyword list. A map counts as a training map when its **map name or workshop title** contains one of the keywords.
 
-Keyword matching follows two rules, and the test suite covers both:
+Keyword matching follows two rules:
 
 - **Keywords match the map name and workshop title only.** A workshop description is prose about a map, so a word in it says nothing reliable about what the map is. The search box still searches modes and the description. That is native behaviour, and the user typed those words on purpose.
 - **Both the map name and the title are checked.** A map name can be opaque, and the title can give the match away, as with *Config Generator*.
 
-The keyword list is a substring match. That rules out some obvious-looking words: a bare `train` hides `de_train`, so the list spells out `trainer` / `training`. A test covers that specific word.
+The keyword list is a substring match. That rules out some obvious-looking words: a bare `train` hides `de_train`, so the list spells out `trainer` / `training`.
 
 The defaults live in `kDefaultWords` in `WorkshopOrganizerStore.cpp`. The sidebar is data-driven from the payload and hard-codes no keyword, so the editor can replace the whole list.
 
@@ -119,7 +118,7 @@ A hidden host panel `#MvmPlayMenuHost` carries two attributes:
 
 Commands: `ws sort <name|installed|played>`, `ws hide <0|1>`, `ws words <comma,separated>`, `ws reset`, `ws rescan`.
 
-The test suite checks that every verb the JS emits is handled in C++, that the sort ids match the store's whitelist, and that the attribute and panel names agree on both sides. The compiler cannot check any of these.
+Every verb the JS emits must be handled in C++, the sort ids must match the store's whitelist, and the attribute and panel names must agree on both sides. The compiler cannot check any of these.
 
 ## Console surface
 
@@ -139,11 +138,3 @@ mirv_filmmaker play eval $.Msg($.MvmPlay.wsOrder(5))
 Two netcon constraints shape those helpers. `ui_eval` truncates at **256 bytes**, so checks call a short helper instead of inlining JS. CS2's console tokenizer also **rewrites quoted strings inside an eval**: `'Activated'` arrives as `' Activated '`, and `DispatchEvent` rejects it. So anything a check needs to navigate is wrapped in a helper (`gotoPlay`, `gotoWorkshop`, `gotoPractice`), and the eval carries no string literals at all.
 
 Run `wsHidden()` when classification looks wrong. It prints the training list and the kept list side by side. That shows an over-broad keyword (an ordinary map in the hidden list) or a missing one (a config map in the kept list).
-
-## Testing
-
-```
-node --test Automation/tests/workshop-organizer-tests.mjs
-```
-
-The behaviour tests evaluate the shipping filter fragment against stub Panorama panels. Classification, the category/hide-training interaction, search composition and sort order are all tested against the real code, not a reimplementation.

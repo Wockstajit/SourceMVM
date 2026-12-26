@@ -113,6 +113,12 @@ bool ValidName(const std::string &n) {
             return false;
     return true;
 }
+bool ValidPresetName(const std::string &n) {
+    std::string ascii;
+    for (unsigned char c : n)
+        ascii += c < 0x80 ? char(c) : 'a';
+    return ValidName(ascii);
+}
 std::string SerializeScene(const Scene &s) {
     JsonBuilder b;
     b.BeginObject();

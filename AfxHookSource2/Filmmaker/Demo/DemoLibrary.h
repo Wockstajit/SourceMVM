@@ -117,6 +117,7 @@ private:
 	std::deque<std::wstring> m_enrichQueue;
 	std::unordered_set<std::wstring> m_enrichRequested;
 	bool m_enrichStop = false;
+	std::atomic<bool> m_enrichCancel{ false }; // ends the worker's helper run or wait on Shutdown()
 };
 
 } // namespace Filmmaker

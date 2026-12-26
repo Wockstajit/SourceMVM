@@ -393,6 +393,11 @@ void SunFx_RunFrame() {
 	// SolarPosition sprite; returning before enumeration made that branch silently fall back on
 	// every map.
 	if (!active && g_lightSnaps.empty()) {
+		// Once a second is enough for a count that only changes with the map.
+		static unsigned long long s_lastCount = 0;
+		const unsigned long long now = GetTickCount64();
+		if (now - s_lastCount < 1000) return;
+		s_lastCount = now;
 		int found = 0;
 		if (g_pEntityList && g_GetEntityFromIndex) {
 			const int highest = GetHighestEntityIndex();

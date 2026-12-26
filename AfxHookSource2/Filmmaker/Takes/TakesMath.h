@@ -136,11 +136,13 @@ constexpr uint32_t kBase = 1, kInputHistory = 2, kPredictBodyFx = 11, kPredictHe
 // CBaseUserCmdPB
 constexpr uint32_t kLegacyCommandNumber = 1, kClientTick = 2, kButtons = 3, kViewAngles = 4, kForward = 5, kLeft = 6,
                    kUp = 7, kWeaponSelect = 9, kPawnHandle = 14, kPredictionOffset = 17, kMoveCrc = 19,
-                   kConsumedAngleChanges = 20, kExecutionNotes = 22;
+                   kSubtickMoves = 18, kConsumedAngleChanges = 20, kExecutionNotes = 22;
 // CInButtonStatePB
 constexpr uint32_t kButtonState1 = 1;
+// CSubtickMoveStep: button, pressed and when; the rest are analog stick and mouse steps
+constexpr uint32_t kStepButton = 1, kStepWhen = 3;
 // CSGOInputHistoryEntryPB
-constexpr uint32_t kHistoryTargetEnt = 65, kHistoryShootPos = 66, kHistoryTargetHead = 67, kHistoryTargetAbs = 68,
+constexpr uint32_t kHistoryViewAngles = 2, kHistoryTargetEnt = 65, kHistoryShootPos = 66, kHistoryTargetHead = 67, kHistoryTargetAbs = 68,
                    kHistoryTargetAng = 69;
 } // namespace Field
 
@@ -200,6 +202,10 @@ struct CmdRewrite {
 	float eye[3] = {0, 0, 0};
 	bool stripAttack = false;     // "bot_dont_shoot" for one take: the buttons survive, attacks do not
 	float yawOffset = 0.f;        // spatial yaw rotation (degrees) applied in Scene Editor
+	bool hasAim = false;          // looks here instead of where the recording looked (yawOffset is then unused)
+	float aimPitch = 0.f, aimYaw = 0.f;
+	bool hasMove = false;         // walks this way (relative to the final view) instead of the recorded keys
+	float forward = 0.f, left = 0.f;
 };
 
 inline float WrapAngleDeg(float deg) {
@@ -211,6 +217,25 @@ inline float WrapAngleDeg(float deg) {
 }
 
 constexpr uint64_t kInAttack = 1ull << 0, kInAttack2 = 1ull << 11;
+constexpr uint64_t kInJump = 1ull << 1, kInDuck = 1ull << 2, kInForward = 1ull << 3, kInBack = 1ull << 4,
+                   kInMoveLeft = 1ull << 9, kInMoveRight = 1ull << 10;
+constexpr uint64_t kInMoveKeys = kInForward | kInBack | kInMoveLeft | kInMoveRight;
+
+// The movement keys a player would hold to walk this way (forward and left run from -1 to 1). The game
+// does not move without a key, so a slow walk holds the same ones as a run.
+inline uint64_t MoveKeys(float forward, float left) {
+	constexpr float kHeld = 0.35f; // about sin(20 degrees): closer to an axis than this is one key, not two
+	uint64_t keys = 0;
+	const float len = std::sqrt(forward * forward + left * left);
+	if (len < 0.02f) return keys;
+	forward /= len;
+	left /= len;
+	if (forward > kHeld) keys |= kInForward;
+	if (forward < -kHeld) keys |= kInBack;
+	if (left > kHeld) keys |= kInMoveLeft;
+	if (left < -kHeld) keys |= kInMoveRight;
+	return keys;
+}
 
 inline void WriteVectorMessage(std::vector<uint8_t> &out, uint32_t field, const float v[3]) {
 	std::vector<uint8_t> inner;
@@ -220,11 +245,36 @@ inline void WriteVectorMessage(std::vector<uint8_t> &out, uint32_t field, const 
 	WriteBytesField(out, field, inner.data(), inner.size());
 }
 
+inline bool ChangesView(const CmdRewrite &r) { return r.hasAim || std::fabs(r.yawOffset) > 1e-4f; }
+
+// A CMsgQAngle turned to where the rewritten command looks.
+inline void WriteTurnedAngles(std::vector<uint8_t> &out, uint32_t field, const uint8_t *data, size_t size, const CmdRewrite &r) {
+	float ang[3] = {0, 0, 0};
+	ForEachField(data, size, [&](const WireField &a) {
+		if (a.type == WireFixed32 && a.number >= 1 && a.number <= 3) ang[a.number - 1] = FixedToFloat(a.fixed32);
+	});
+	if (r.hasAim) {
+		ang[0] = r.aimPitch;
+		ang[1] = r.aimYaw;
+	} else {
+		ang[1] += r.yawOffset;
+	}
+	ang[1] = WrapAngleDeg(ang[1]);
+	WriteVectorMessage(out, field, ang);
+}
+
 inline std::vector<uint8_t> RewriteHistoryEntry(const uint8_t *data, size_t size, const CmdRewrite &r) {
 	std::vector<uint8_t> out;
 	out.reserve(size + 16);
 	ForEachField(data, size, [&](const WireField &f) {
 		switch (f.number) {
+		case Field::kHistoryViewAngles:
+			// A shot goes where its history entry looked, not where the command does.
+			if (f.type == WireBytes && ChangesView(r)) {
+				WriteTurnedAngles(out, f.number, f.data, f.size, r);
+				return;
+			}
+			break;
 		// Aimed at whatever the player's client had under the crosshair: entity indexes and poses
 		// from the recording session, which mean nothing to this bot.
 		case Field::kHistoryTargetEnt:
@@ -246,8 +296,30 @@ inline std::vector<uint8_t> RewriteHistoryEntry(const uint8_t *data, size_t size
 inline std::vector<uint8_t> RewriteBase(const uint8_t *data, size_t size, const CmdRewrite &r) {
 	std::vector<uint8_t> out;
 	out.reserve(size + 16);
+	const uint64_t strip = (r.stripAttack ? kInAttack | kInAttack2 : 0) | (r.hasMove ? kInMoveKeys : 0);
+	const uint64_t hold = r.hasMove ? MoveKeys(r.forward, r.left) : 0;
+	bool wroteAngles = false, wroteButtons = false;
 	ForEachField(data, size, [&](const WireField &f) {
 		switch (f.number) {
+		case Field::kForward:
+		case Field::kLeft:
+			if (r.hasMove) return; // written below
+			break;
+		case Field::kSubtickMoves:
+			// Key presses inside the tick. A new walk direction has its own keys, and a new view has no
+			// mouse steps; a jump or a shot keeps the moment it was pressed.
+			if (f.type == WireBytes && (r.hasMove || r.hasAim)) {
+				uint64_t button = 0;
+				std::vector<uint8_t> inner;
+				ForEachField(f.data, f.size, [&](const WireField &s) {
+					if (s.number == Field::kStepButton) button = s.varint;
+					if (s.number <= Field::kStepWhen) inner.insert(inner.end(), s.rawBegin, s.rawEnd);
+				});
+				if (!button || (r.hasMove && (button & kInMoveKeys))) return;
+				WriteBytesField(out, f.number, inner.data(), inner.size());
+				return;
+			}
+			break;
 		// Replaced below, or client bookkeeping about the player's connection that a bot never had.
 		case Field::kLegacyCommandNumber:
 		case Field::kClientTick:
@@ -259,34 +331,24 @@ inline std::vector<uint8_t> RewriteBase(const uint8_t *data, size_t size, const 
 		case Field::kExecutionNotes:
 			return;
 		case Field::kViewAngles:
-			if (std::fabs(r.yawOffset) > 1e-4f) {
-				std::vector<uint8_t> inner;
-				bool wroteYaw = false;
-				ForEachField(f.data, f.size, [&](const WireField &a) {
-					if (a.number == 2 && a.type == WireFixed32) {
-						WriteFloatField(inner, 2, WrapAngleDeg(FixedToFloat(a.fixed32) + r.yawOffset));
-						wroteYaw = true;
-					} else {
-						inner.insert(inner.end(), a.rawBegin, a.rawEnd);
-					}
-				});
-				if (!wroteYaw) WriteFloatField(inner, 2, WrapAngleDeg(r.yawOffset));
-				WriteBytesField(out, f.number, inner.data(), inner.size());
+			if (ChangesView(r)) {
+				WriteTurnedAngles(out, f.number, f.data, f.size, r);
+				wroteAngles = true;
 				return;
 			}
 			break;
 		case Field::kButtons:
-			if (r.stripAttack) {
+			if (strip || hold) {
 				std::vector<uint8_t> inner;
+				uint64_t state = 0;
 				ForEachField(f.data, f.size, [&](const WireField &b) {
-					if (b.number == Field::kButtonState1 && b.type == WireVarint) {
-						WriteTag(inner, b.number, WireVarint);
-						WriteVarint(inner, b.varint & ~(kInAttack | kInAttack2));
-					} else {
-						inner.insert(inner.end(), b.rawBegin, b.rawEnd);
-					}
+					if (b.number == Field::kButtonState1 && b.type == WireVarint) state = b.varint;
+					else inner.insert(inner.end(), b.rawBegin, b.rawEnd);
 				});
+				WriteTag(inner, Field::kButtonState1, WireVarint);
+				WriteVarint(inner, (state & ~strip) | hold);
 				WriteBytesField(out, f.number, inner.data(), inner.size());
+				wroteButtons = true;
 				return;
 			}
 			break;
@@ -294,6 +356,18 @@ inline std::vector<uint8_t> RewriteBase(const uint8_t *data, size_t size, const 
 		}
 		out.insert(out.end(), f.rawBegin, f.rawEnd);
 	});
+	// The client leaves out what is zero: a view straight ahead, no keys held.
+	if (!wroteAngles && ChangesView(r)) WriteTurnedAngles(out, Field::kViewAngles, nullptr, 0, r);
+	if (!wroteButtons && hold) {
+		std::vector<uint8_t> inner;
+		WriteTag(inner, Field::kButtonState1, WireVarint);
+		WriteVarint(inner, hold);
+		WriteBytesField(out, Field::kButtons, inner.data(), inner.size());
+	}
+	if (r.hasMove) {
+		WriteFloatField(out, Field::kForward, r.forward);
+		WriteFloatField(out, Field::kLeft, r.left);
+	}
 	WriteInt32Field(out, Field::kLegacyCommandNumber, r.clientTick);
 	WriteInt32Field(out, Field::kClientTick, r.clientTick);
 	if (r.pawnHandle) WriteUint32Field(out, Field::kPawnHandle, r.pawnHandle);
@@ -333,24 +407,33 @@ inline std::vector<uint8_t> RewriteCmdForBot(const uint8_t *data, size_t size, c
 	return out;
 }
 
-// A bot standing still, looking where it was last told to.
-inline std::vector<uint8_t> BuildIdleCmd(int32_t clientTick, uint32_t pawnHandle, float pitch, float yaw) {
+// A command with no recording behind it: look there, walk that way, hold these buttons.
+inline std::vector<uint8_t> BuildMoveCmd(int32_t clientTick, uint32_t pawnHandle, float pitch, float yaw, float forward, float left,
+                                         uint64_t held, int32_t weaponSelect = 0) {
 	std::vector<uint8_t> angles;
 	WriteFloatField(angles, 1, pitch);
 	WriteFloatField(angles, 2, yaw);
 	WriteFloatField(angles, 3, 0.0f);
 	std::vector<uint8_t> buttons;
 	WriteTag(buttons, Field::kButtonState1, WireVarint);
-	WriteVarint(buttons, 0);
+	WriteVarint(buttons, held | MoveKeys(forward, left));
 	std::vector<uint8_t> base;
 	WriteInt32Field(base, Field::kLegacyCommandNumber, clientTick);
 	WriteInt32Field(base, Field::kClientTick, clientTick);
 	WriteBytesField(base, Field::kButtons, buttons.data(), buttons.size());
 	WriteBytesField(base, Field::kViewAngles, angles.data(), angles.size());
+	if (forward != 0.0f) WriteFloatField(base, Field::kForward, forward);
+	if (left != 0.0f) WriteFloatField(base, Field::kLeft, left);
+	if (weaponSelect) WriteInt32Field(base, Field::kWeaponSelect, weaponSelect);
 	if (pawnHandle) WriteUint32Field(base, Field::kPawnHandle, pawnHandle);
 	std::vector<uint8_t> out;
 	WriteBytesField(out, Field::kBase, base.data(), base.size());
 	return out;
+}
+
+// A bot standing still, looking where it was last told to.
+inline std::vector<uint8_t> BuildIdleCmd(int32_t clientTick, uint32_t pawnHandle, float pitch, float yaw) {
+	return BuildMoveCmd(clientTick, pawnHandle, pitch, yaw, 0.0f, 0.0f, 0);
 }
 
 // -- A take ----------------------------------------------------------------------------------------
@@ -391,6 +474,22 @@ struct WeaponSwap {
 	std::string from, to; // weapon_ak47 -> weapon_m4a1
 };
 
+// Who or what a bot looks at or walks after, chosen after the take was recorded.
+struct ActorTarget {
+	enum class Kind : uint8_t { None = 0, You, Take, Spot };
+	Kind kind = Kind::None;
+	std::string take;            // Kind::Take: that take's name
+	float spot[3] = {0, 0, 0};   // Kind::Spot: a place in the world
+};
+
+// The walk was pulled this far aside at this tick (recording space, so it turns with the whole take).
+struct PathBend {
+	int32_t tick = 0;
+	float offset[3] = {0, 0, 0};
+};
+
+constexpr float kFollowDistanceMin = 40.f, kFollowDistanceMax = 600.f, kFollowDistanceDefault = 120.f;
+
 struct Track {
 	std::string name;
 	uint8_t team = 3; // 2 T, 3 CT
@@ -414,7 +513,71 @@ struct Track {
 	std::vector<ActorAnim::Cue> animCues; // custom actor animation cues synced to take ticks
 	float offsetPos[3] = {0.f, 0.f, 0.f}; // world translation offset from Scene Editor
 	float offsetYaw = 0.f;                // world yaw offset (degrees around tick[0]) from Scene Editor
+	ActorTarget lookAt;                   // None looks where the recording looked
+	ActorTarget follow;                   // You or Take: walks after them instead of along the recording
+	float followDistance = kFollowDistanceDefault;
+	std::vector<PathBend> bends;          // sorted by tick, one per tick
 };
+
+// No end of its own: a bot that follows, or one placed to look at something, acts until the scene stops.
+inline bool OpenEnded(const Track &t) {
+	return t.follow.kind != ActorTarget::Kind::None || (t.placedActor && t.lookAt.kind != ActorTarget::Kind::None);
+}
+
+// How far the walk is pulled aside at a tick. Ends that were not pulled themselves stay put, and the
+// ease between two points has no corner, so the bot swings out and back the way a person would.
+inline void BendAt(const Track &t, int32_t tick, float out[3]) {
+	out[0] = out[1] = out[2] = 0.f;
+	if (t.bends.empty() || t.ticks.empty()) return;
+	const PathBend first{0, {0, 0, 0}}, last{int32_t(t.ticks.size()) - 1, {0, 0, 0}};
+	const PathBend *a = &first, *b = &last;
+	for (const PathBend &p : t.bends) {
+		if (p.tick <= tick) a = &p;
+		else { b = &p; break; }
+	}
+	if (a->tick >= last.tick) b = a;
+	const float span = float(b->tick - a->tick);
+	const float x = span > 0.f ? (std::max)(0.f, (std::min)(1.f, float(tick - a->tick) / span)) : 0.f;
+	const float w = x * x * (3.f - 2.f * x);
+	for (int k = 0; k < 3; ++k) out[k] = a->offset[k] + (b->offset[k] - a->offset[k]) * w;
+}
+
+// The tick a pull at `tick` lands on: the point or the end within `merge` ticks, else the tick itself.
+// Two points right next to each other would put a jolt in the walk.
+inline int32_t BendTickNear(const Track &t, int32_t tick, int32_t merge) {
+	const int32_t last = (std::max)(0, int32_t(t.ticks.size()) - 1);
+	tick = (std::max)(0, (std::min)(last, tick));
+	int32_t found = tick, best = merge + 1;
+	for (const PathBend &p : t.bends) {
+		const int32_t d = p.tick > tick ? p.tick - tick : tick - p.tick;
+		if (d < best) {
+			best = d;
+			found = p.tick;
+		}
+	}
+	if (best <= merge) return found;
+	return tick <= merge ? 0 : tick >= last - merge ? last : tick;
+}
+
+// Pulls the walk at `tick` to `offset`, moving a point that is already there. Returns the point's index.
+inline int SetBend(Track &t, int32_t tick, const float offset[3], int32_t merge) {
+	if (t.ticks.empty()) return -1;
+	tick = BendTickNear(t, tick, merge);
+	auto at = std::find_if(t.bends.begin(), t.bends.end(), [&](const PathBend &p) { return p.tick >= tick; });
+	if (at == t.bends.end() || at->tick != tick) at = t.bends.insert(at, PathBend{tick, {0, 0, 0}});
+	std::memcpy(at->offset, offset, sizeof(float) * 3);
+	return int(at - t.bends.begin());
+}
+
+// A take was renamed or deleted: whoever looked at it or followed it goes along, or lets go.
+inline void RetargetTake(std::vector<Track> &tracks, const std::string &from, const std::string &to) {
+	for (Track &t : tracks)
+		for (ActorTarget *target : {&t.lookAt, &t.follow}) {
+			if (target->kind != ActorTarget::Kind::Take || target->take != from) continue;
+			if (to.empty()) *target = ActorTarget{};
+			else target->take = to;
+		}
+}
 
 inline bool HasSpatialOffset(const Track &t) {
 	return std::fabs(t.offsetPos[0]) > 1e-3f || std::fabs(t.offsetPos[1]) > 1e-3f ||
@@ -446,6 +609,26 @@ inline void TransformTrackSample(const Track &t, const TickSample &s, float outP
 	TransformPointYaw(s.pos, anchor, t.offsetPos, t.offsetYaw, outPos);
 	TransformVecYaw(s.vel, t.offsetYaw, outVel);
 	outYaw = WrapAngleDeg(s.yaw + t.offsetYaw);
+}
+
+// Where the take is at one of its ticks once everything done to it afterwards counts: moved, turned, bent.
+inline void TransformTrackTick(const Track &t, int32_t index, float outPos[3], float outVel[3], float &outYaw) {
+	TransformTrackSample(t, t.ticks[index], outPos, outVel, outYaw);
+	if (t.bends.empty()) return;
+	constexpr float kTicksPerSecond = 64.f;
+	const int32_t before = (std::max)(0, index - 1), after = (std::min)(int32_t(t.ticks.size()) - 1, index + 1);
+	float here[3], a[3], b[3], turned[3];
+	BendAt(t, index, here);
+	BendAt(t, before, a);
+	BendAt(t, after, b);
+	TransformVecYaw(here, t.offsetYaw, turned);
+	for (int k = 0; k < 3; ++k) outPos[k] += turned[k];
+	if (after == before) return;
+	const float perSecond = kTicksPerSecond / float(after - before);
+	const float slope[3] = {(b[0] - a[0]) * perSecond, (b[1] - a[1]) * perSecond, 0.f};
+	TransformVecYaw(slope, t.offsetYaw, turned);
+	outVel[0] += turned[0];
+	outVel[1] += turned[1];
 }
 
 inline uint16_t InternName(std::vector<std::string> &names, const std::string &name) {
@@ -482,10 +665,11 @@ struct Scene {
 // -- The clock ---------------------------------------------------------------------------------------
 
 // The tick a scene is over: its longest enabled take, plus any delay that take starts with.
+// A bot with no end of its own does not count; a scene of only those has no length (0).
 inline int32_t SceneLengthTicks(const Scene &s) {
 	int32_t length = 0;
 	for (const Track &t : s.tracks)
-		if (t.enabled) length = (std::max)(length, t.delayTicks + int32_t(t.ticks.size()));
+		if (t.enabled && !OpenEnded(t)) length = (std::max)(length, t.delayTicks + int32_t(t.ticks.size()));
 	return length;
 }
 
@@ -530,6 +714,18 @@ inline std::string NextTakeName(const std::vector<Track> &tracks) {
 	}
 }
 
+// `wanted`, or "wanted 2" and up when a take other than `self` has it: bots find the take they look at or
+// follow by its name.
+inline std::string UniqueTakeName(const std::vector<Track> &tracks, const std::string &wanted, int self = -1) {
+	std::string name = wanted;
+	for (int n = 2;; ++n) {
+		bool used = false;
+		for (int i = 0; i < int(tracks.size()); ++i) used = used || (i != self && tracks[i].name == name);
+		if (!used) return name;
+		name = wanted + " " + std::to_string(n);
+	}
+}
+
 // Keeps what a file name may carry; a take name typed in the panel can hold anything.
 // A bot has no SteamID, and Customize keeps its per-player skins by SteamID, so in a demo it could not
 // touch a bot's guns. A performer gets one made up from its take's name, the same on every pass and in
@@ -555,7 +751,7 @@ inline std::string SafeFileName(const std::string &name) {
 // -- The file ----------------------------------------------------------------------------------------
 
 constexpr uint32_t kSceneMagic = 0x4b545653; // "SVTK"
-constexpr uint32_t kSceneVersion = 4;
+constexpr uint32_t kSceneVersion = 5;
 
 class ByteWriter {
 public:
@@ -661,6 +857,17 @@ inline std::vector<uint8_t> SerializeScene(const Scene &s) {
 		}
 		w.Raw(t.offsetPos, sizeof(t.offsetPos));
 		w.Pod(t.offsetYaw);
+		for (const ActorTarget *target : {&t.lookAt, &t.follow}) {
+			w.Pod(uint8_t(target->kind));
+			w.Str(target->take);
+			w.Raw(target->spot, sizeof(target->spot));
+		}
+		w.Pod(t.followDistance);
+		w.Pod(uint32_t(t.bends.size()));
+		for (const PathBend &b : t.bends) {
+			w.Pod(b.tick);
+			w.Raw(b.offset, sizeof(b.offset));
+		}
 	}
 	w.Pod(uint32_t(s.objects.size()));
 	for (const SceneObject &o : s.objects) {
@@ -679,7 +886,7 @@ inline bool ParseScene(const uint8_t *data, size_t size, Scene &out) {
 	ByteReader r(data, size);
 	if (r.Pod<uint32_t>() != kSceneMagic) return false;
 	const uint32_t ver = r.Pod<uint32_t>();
-	if (ver != 3 && ver != kSceneVersion) return false;
+	if (ver < 3 || ver > kSceneVersion) return false; // a recording cannot be made again, so older ones still open
 	Scene s;
 	s.map = r.Str();
 	s.tickRate = r.Pod<float>();
@@ -749,6 +956,25 @@ inline bool ParseScene(const uint8_t *data, size_t size, Scene &out) {
 		if (ver >= 4) {
 			r.Raw(t.offsetPos, sizeof(t.offsetPos));
 			t.offsetYaw = r.Pod<float>();
+		}
+		if (ver >= 5) {
+			for (ActorTarget *target : {&t.lookAt, &t.follow}) {
+				const uint8_t kind = r.Pod<uint8_t>();
+				if (kind > uint8_t(ActorTarget::Kind::Spot)) return false;
+				target->kind = ActorTarget::Kind(kind);
+				target->take = r.Str();
+				r.Raw(target->spot, sizeof(target->spot));
+			}
+			t.followDistance = r.Pod<float>();
+			const uint32_t bends = r.Pod<uint32_t>();
+			if (!r.ok || bends > r.Remaining() / 16) return false;
+			for (uint32_t n = 0; n < bends && r.ok; ++n) {
+				PathBend b;
+				b.tick = r.Pod<int32_t>();
+				r.Raw(b.offset, sizeof(b.offset));
+				if (b.tick < 0 || b.tick >= int32_t(t.ticks.size()) || (!t.bends.empty() && b.tick <= t.bends.back().tick)) return false;
+				t.bends.push_back(b);
+			}
 		}
 		s.tracks.push_back(std::move(t));
 	}

@@ -208,7 +208,7 @@ const char* PassElementDesc(int i) {
 	case 1: return T("Everything except the first-person gun and its effects.");
 	case 2: return T("The map: no players, gear, weapons or viewmodel.");
 	case 3: return T("Players and their gear over the background colour.");
-	case 4: return T("One picked player isolated from the crowd (pick below).");
+	case 4: return T("One player isolated from the crowd. Pick them on the Matte tab.");
 	default: return T("The first-person gun and its effects over the background colour.");
 	}
 }
@@ -297,8 +297,8 @@ JobView MakeJobView(const Model& m) {
 		v.status = Plural(r.fatalCount, "{0} problem \xE2\x80\x94 cannot start", "{0} problems \xE2\x80\x94 cannot start");
 		v.statusTone = Mood::Bad;
 		v.problem = !r.resOk ? std::string(T("Choose a range in RANGE, or set In and Out at the playhead."))
-			: (r.out.folder.empty() ? std::string(T("Choose an output folder in OUTPUT.")) : r.firstFatal);
-		if (!r.resOk && r.out.folder.empty()) v.problem += std::string("\n") + T("Choose an output folder in OUTPUT.");
+			: (r.out.folder.empty() ? std::string(T("Choose an output folder in DESTINATION.")) : r.firstFatal);
+		if (!r.resOk && r.out.folder.empty()) v.problem += std::string("\n") + T("Choose an output folder in DESTINATION.");
 		v.problemTone = Mood::Bad;
 	} else {
 		const std::string done = (r.sessionState == 11 && pg.framesDone > 0)
@@ -306,7 +306,7 @@ JobView MakeJobView(const Model& m) {
 			: std::string();
 		v.status = T("Ready to render");
 		v.statusTone = Mood::Ok;
-		v.problem = done + (r.warnCount > 0 ? std::string(TF("{0} warning(s) \xE2\x80\x94 see: mirv_filmmaker render validate", r.warnCount)) : std::string());
+		v.problem = done + (r.warnCount > 0 ? std::string(TF("{0} warning(s). The render can still start.", r.warnCount)) : std::string());
 		v.problemTone = Mood::Faint;
 	}
 	return v;

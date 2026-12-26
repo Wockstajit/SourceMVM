@@ -30,7 +30,9 @@ float s_widthMax = 0.0f;
 const char* LineText(const TK& t) {
 	switch (t.kind) {
 	case TK::Kind::Recording: return TF("REC {0}  {1} to stop", t.a.c_str(), t.recordKey.c_str());
-	case TK::Kind::Playing: return TF("PLAYING {0} / {1}  {2} to stop", t.a.c_str(), t.b.c_str(), t.playKey.c_str());
+	case TK::Kind::Playing:
+		if (t.b.empty()) return TF("PLAYING {0}  {1} to stop", t.a.c_str(), t.playKey.c_str());
+		return TF("PLAYING {0} / {1}  {2} to stop", t.a.c_str(), t.b.c_str(), t.playKey.c_str());
 	case TK::Kind::DemoRecording: return TF("DEMO {0} / {1}", t.a.c_str(), t.b.c_str());
 	case TK::Kind::AddingBots: return T("Adding bots...");
 	case TK::Kind::GettingReady: return T("Getting ready...");

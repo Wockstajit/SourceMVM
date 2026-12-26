@@ -14,6 +14,7 @@
 #include "../Movie/WeaponRecoil.h"
 #include "../Movie/WeaponBob.h"
 #include "../Movie/FirstPersonLegs.h"
+#include "../Movie/DemoScrub.h" // DemoScrub_Active: a scrub needs the picture revision every frame
 #include "../../ViewModel.h" // CAMERA tab: VIEWMODEL card (per-player vs one universal)
 #include "../../MirvCommands.h" // CAMERA tab: shot FOV (`mirv_fov`)
 #include "../Panorama/AimCrosshairHud.h"
@@ -56,6 +57,8 @@ namespace Filmmaker {
 namespace {
 
 constexpr unsigned long long kSaveDebounceMs = 500;
+// How often the settings are serialised to notice a change.
+constexpr unsigned long long kSnapshotMs = 150;
 
 std::map<std::string, std::string> g_ui;
 // Every module's constructed state, captured before the saved file is read. See
@@ -707,6 +710,13 @@ uint64_t FilmmakerSettings_PictureRevision() { return g_pictureRevision; }
 void FilmmakerSettings_RunFrame() {
 	if (!g_loaded) return;
 	if (g_practice) { g_dirty = false; return; } // the practice session saves nothing
+	const unsigned long long now = GetTickCount64();
+	// Every frame while scrubbing (the frame cache keys on the picture revision) and while a quiet
+	// reset settles (counted in frames).
+	static unsigned long long s_builtMs = 0;
+	if (now - s_builtMs < kSnapshotMs && !DemoScrub_Active() && !(g_quiet && g_quietSettleFrames > 0))
+		return;
+	s_builtMs = now;
 	const std::string snapshot = BuildSnapshot();
 	{
 		// The "ui" object is written last and holds panel disclosure state only.
@@ -717,7 +727,6 @@ void FilmmakerSettings_RunFrame() {
 			++g_pictureRevision;
 		}
 	}
-	const unsigned long long now = GetTickCount64();
 	if (g_quiet) {
 		if (g_quietSettleFrames > 0) {
 			// The reset commands are still draining out of the engine's command queue. Nothing is
@@ -766,6 +775,11 @@ void FilmmakerSettings_Flush() {
 	// Shutdown runs through here. Flushing inside a quiet window would write the level-local reset
 	// to disk on exit -- the exact loss the window exists to prevent. `settings save` clears the
 	// window first, so an explicit save still saves whatever is on screen.
+	// An edit inside the window that RunFrame has not sampled yet ends it here.
+	if (g_quiet && g_quietSettleFrames == 0 && BuildSnapshot() != g_quietSnapshot) {
+		g_quiet = false;
+		g_quietSnapshot.clear();
+	}
 	if (g_quiet || g_practice) { g_dirty = false; return; }
 	g_pendingSnapshot = BuildSnapshot();
 	if (g_pendingSnapshot != g_savedSnapshot && SaveSnapshot(g_pendingSnapshot))

@@ -47,6 +47,11 @@ struct FontSources {
 	bool Valid() const { return regular.Valid(); }
 };
 
+// For a CS2 install without loose Stratum2 files: Noto Sans regular (taken out of the fallbacks) and
+// the given bold become the text faces. Does nothing when a Stratum2 regular was loaded or the
+// fallbacks hold no notosans-regular.ttf.
+void UseNotoFaces(FontSources& sources, FontFile&& bold);
+
 // Output of an off-thread atlas build (BuildAtlasStandalone), adopted on the main thread between frames.
 struct FontBuildResult {
 	std::unique_ptr<ImFontAtlas> atlas;

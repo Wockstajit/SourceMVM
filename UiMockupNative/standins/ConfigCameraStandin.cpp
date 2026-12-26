@@ -453,9 +453,13 @@ void InitConfigCamera(Model& m) {
 	c.recoil.liveType = "rifle";
 	c.recoil.liveSlot = "primary";
 	SetPivotDefaults(c.recoil.pivot);
-	c.bob.amount = c.bob.sway = c.bob.tilt = c.bob.rate = c.bob.lookSway = c.bob.inertia = c.bob.idle = 100.0f;
-	c.bob.stepSync = 50.0f;
-	c.bob.cameraShare = 10.0f;
+	// WeaponBob.h's defaults.
+	c.bob.amount = 98.0f;
+	c.bob.sway = c.bob.tilt = 31.0f;
+	c.bob.rate = 88.0f;
+	c.bob.lookSway = c.bob.inertia = c.bob.idle = 150.0f;
+	c.bob.stepSync = 60.0f;
+	c.bob.cameraShare = 21.0f;
 	SetPivotDefaults(c.bob.pivot);
 	for (int i = 0; i < kLensCount; ++i) SetLens(c.lens, kLens[i].key, kLens[i].def);
 	Settle(c.lens);

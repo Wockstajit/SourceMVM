@@ -93,11 +93,9 @@ void PresetsCard(PanelCtx& c, Column& col) {
 			ImGui::PushID("presets");
 			for (size_t i = 0; i < m.presets.size(); ++i) {
 				const std::string& name = m.presets[i];
-				const bool armed = s.deleteArmed == name;
 				const char* loadLabel = T("Load");
-				const char* delLabel = armed ? T("Delete for good") : nullptr;
 				const float lw = ButtonWidth(loadLabel);
-				const float dw = armed ? ButtonWidth(delLabel) : h;
+				const float dw = h;
 				// The name wraps (a long one makes its row taller; it is never cut).
 				const float textW = col.Right() - col.Left() - lw - dw - gap * 2.0f - S(4.0f);
 				const char* starts[4];
@@ -113,15 +111,9 @@ void PresetsCard(PanelCtx& c, Column& col) {
 					Text(dl, FontRole::BodyStrong, ImVec2(row.min.x, ty), ink, starts[l], ends[l]);
 				ImGui::PushID((int)i);
 				float x = row.max.x;
-				if (armed) {
-					if (Button("delete", Rect(x - dw, y, x, y + h), delLabel, ButtonKind::Danger)) {
-						Env(c, "delete \"%s\"", name.c_str());
-						s.deleteArmed.clear();
-					}
-				} else {
-					if (IconButton("delete", Rect(x - dw, y, x, y + h), Icon::Trash, ButtonKind::Quiet)) s.deleteArmed = name;
-					Tooltip(T("Delete this preset"));
-				}
+				// The bin only asks: "Delete for good" sits down beside "Keep it", away from this spot.
+				if (IconButton("delete", Rect(x - dw, y, x, y + h), Icon::Trash, ButtonKind::Quiet)) s.deleteArmed = name;
+				Tooltip(T("Delete this preset"));
 				x -= dw + gap;
 				if (Button("load", Rect(x - lw, y, x, y + h), loadLabel, ButtonKind::Quiet)) {
 					snprintf(s.presetName, sizeof(s.presetName), "%s", name.c_str());
@@ -136,7 +128,13 @@ void PresetsCard(PanelCtx& c, Column& col) {
 				const Rect row = col.Row();
 				const float bw = ButtonWidth(T("Keep it"));
 				const float y = row.Center().y - h * 0.5f;
-				if (Button("keepit", Rect(row.max.x - bw, y, row.max.x, y + h), T("Keep it"), ButtonKind::Plain)) s.deleteArmed.clear();
+				const float dw = ButtonWidth(T("Delete for good"));
+				const float keepX = row.max.x - bw;
+				if (Button("deletegood", Rect(keepX - gap - dw, y, keepX - gap, y + h), T("Delete for good"), ButtonKind::Danger)) {
+					Env(c, "delete \"%s\"", s.deleteArmed.c_str());
+					s.deleteArmed.clear();
+				}
+				if (Button("keepit", Rect(keepX, y, row.max.x, y + h), T("Keep it"), ButtonKind::Plain)) s.deleteArmed.clear();
 			}
 		}
 		const char* tools[2] = { T("Refresh list"), T("Reload map geometry") };

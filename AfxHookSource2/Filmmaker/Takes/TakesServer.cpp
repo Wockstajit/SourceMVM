@@ -53,7 +53,7 @@ struct Api {
 	void (*tryRespawn)(void *pawn) = nullptr;
 	bool (*canRespawn)(void *rules, void *pawn) = nullptr;
 	void (*joinTeam)(void *controller, int team, bool arg) = nullptr;
-	ptrdiff_t slotTeleport = 0, slotGive = 0, slotEye = 0, slotAfterCmd = 0, slotStateChanged = 0;
+	ptrdiff_t slotTeleport = 0, slotGive = 0, slotAfterCmd = 0, slotStateChanged = 0;
 	ptrdiff_t weaponServicesAt = 0, itemServicesAt = 0, movementServicesAt = 0, preventDeployAt = 0;
 } api;
 
@@ -67,6 +67,7 @@ struct Offsets {
 	ptrdiff_t moneyServices = 0, account = 0, pendingTeam = 0;
 	ptrdiff_t ownerEntity = 0, clip1 = 0, numSpawns = 0, modelState = 0, modelName = 0, flags = 0, xuidLow = 0, xuidHigh = 0;
 	ptrdiff_t gameRulesProxy = 0, warmupPeriod = 0, freezePeriod = 0, gameRestart = 0, restartRoundTime = 0, roundStartTime = 0;
+	ptrdiff_t teamIntro = 0, viewOffset = 0, viewOffsetZ = 0, noclip = 0;
 } off;
 
 bool g_resolved = false, g_resolvedOk = false;
@@ -124,6 +125,10 @@ bool ResolveOffsets() {
 	schemaLiveOffset("server.dll", "CCSGameRules", "m_bGameRestart", &off.gameRestart);
 	schemaLiveOffset("server.dll", "CCSGameRules", "m_flRestartRoundTime", &off.restartRoundTime);
 	schemaLiveOffset("server.dll", "CCSGameRules", "m_fRoundStartTime", &off.roundStartTime);
+	schemaLiveOffset("server.dll", "CCSGameRules", "m_bTeamIntroPeriod", &off.teamIntro);
+	schemaLiveOffset("server.dll", "CBasePlayerController", "m_bNoClipEnabled", &off.noclip); // the pawn's m_MoveType stays "walk"
+	schemaLiveOffset("server.dll", "CBaseModelEntity", "m_vecViewOffset", &off.viewOffset);
+	schemaLiveOffset("server.dll", "CNetworkViewOffsetVector", "m_vecZ", &off.viewOffsetZ);
 	schemaLiveOffset("server.dll", "CBasePlayerWeapon", "m_iClip1", &off.clip1);
 	schemaLiveOffset("server.dll", "CCSPlayerController", "m_pInGameMoneyServices", &off.moneyServices);
 	schemaLiveOffset("server.dll", "CCSPlayerController", "m_iPendingTeamNum", &off.pendingTeam);
@@ -205,11 +210,6 @@ bool ResolveCode(HMODULE m) {
 	if (size_t at = need("state changed slot", getAddress(m,
 			"C7 00 ?? ?? ?? ?? 48 8B 07 FF 90 ?? ?? ?? ?? 8B 45 DC 48 8B 55 D0")))
 		api.slotStateChanged = *reinterpret_cast<int32_t *>(at + 11);
-	// Inside the mimic function: pawn->EyePosition(&out).
-	if (api.mimic) {
-		auto *site = static_cast<unsigned char *>(api.mimic) + 0x98;
-		if (site[0] == 0xFF && site[1] == 0x90) api.slotEye = *reinterpret_cast<int32_t *>(site + 2);
-	}
 	return api.mimic && api.botUpdate && api.setAbsOrigin && api.removeEntity && api.switchToPlayerPawn && api.canRespawn && api.tryRespawn && api.joinTeam && api.parseFromString && api.playerBySlot &&
 	       api.destroyWeapons && api.setModel && api.slotTeleport &&
 	       api.slotGive && api.slotAfterCmd && api.slotStateChanged;
@@ -540,6 +540,14 @@ int Team(void *entity) {
 	}
 }
 
+bool InNoclip(void *controller) {
+	__try {
+		return controller && off.noclip && Read<uint8_t>(controller, off.noclip) != 0;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
 int Health(void *entity) {
 	__try {
 		return Read<int>(entity, off.health);
@@ -617,6 +625,16 @@ bool MatchSettling() {
 		if (off.gameRestart && Read<uint8_t>(rules, off.gameRestart)) return true;
 		if (off.restartRoundTime && Read<float>(rules, off.restartRoundTime) > 0.0f) return true;
 		return false;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		g_gameRules = nullptr;
+		return false;
+	}
+}
+
+bool TeamIntro() {
+	__try {
+		void *rules = off.teamIntro ? GameRules() : nullptr;
+		return rules && Read<uint8_t>(rules, off.teamIntro);
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 		g_gameRules = nullptr;
 		return false;
@@ -762,17 +780,19 @@ bool EyeAngles(void *pawn, float &pitch, float &yaw) {
 }
 
 bool EyePosition(void *pawn, float out[3]) {
-	if (!api.slotEye) return false;
-	__try {
-		float tmp[3] = {0, 0, 0};
-		// Returns a Vector by hidden pointer: (this, &result).
-		auto fn = reinterpret_cast<void *(*)(void *, float *)>(Read<void **>(pawn, 0)[api.slotEye / 8]);
-		fn(pawn, tmp);
-		std::memcpy(out, tmp, 12);
-		return true;
-	} __except (EXCEPTION_EXECUTE_HANDLER) {
-		return false;
+	float vel[3];
+	if (!Pose(pawn, out, vel)) return false;
+	float up = IsDucking(pawn) ? 46.0f : 64.0f; // CS2's own heights, when the live one is not known
+	if (off.viewOffset && off.viewOffsetZ) {
+		__try {
+			// The height as it is this tick, partway through a crouch too.
+			const float live = Read<float>(pawn, off.viewOffset + off.viewOffsetZ);
+			if (live > 20.0f && live < 80.0f) up = live;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+		}
 	}
+	out[2] += up;
+	return true;
 }
 
 bool Teleport(void *pawn, const float *pos, const float *ang, const float *vel) {
@@ -953,6 +973,22 @@ void *ClientMirror(uint32_t handle) {
 }
 } // namespace
 
+bool ShownOrigin(void *entity, float out[3]) {
+	auto *shown = entity ? static_cast<CEntityInstance *>(ClientMirror(HandleOf(entity))) : nullptr;
+	if (!shown) return false;
+	__try {
+		float x, y, z;
+		shown->GetOrigin(x, y, z);
+		if (x == FLT_MAX) return false; // not in the picture yet
+		out[0] = x;
+		out[1] = y;
+		out[2] = z;
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
 bool SetRecoilRandomness(void *weapon, float scale) {
 	if (!weapon) return false;
 	const std::string className = ClassNameOf(weapon);
@@ -998,10 +1034,11 @@ void SetCmdNumber(void *cmd, int number) { Write<int>(cmd, kCmdNumber, number); 
 std::string DescribeResolve() {
 	char line[512];
 	snprintf(line, sizeof(line),
-		"mimic=%p parse=%p player=%p globals=%p system=%p destroy=%p model=%p teleport=0x%llx give=0x%llx eye=0x%llx "
+		"mimic=%p parse=%p player=%p globals=%p system=%p destroy=%p model=%p teleport=0x%llx give=0x%llx eye=0x%llx+0x%llx intro=0x%llx "
 		"after=0x%llx changed=0x%llx weaponSvc=0x%llx itemSvc=0x%llx moveSvc=0x%llx",
 		api.mimic, api.parseFromString, api.playerBySlot, api.globals, api.entitySystem, api.destroyWeapons, api.setModel,
-		(long long)api.slotTeleport, (long long)api.slotGive, (long long)api.slotEye, (long long)api.slotAfterCmd,
+		(long long)api.slotTeleport, (long long)api.slotGive, (long long)off.viewOffset, (long long)off.viewOffsetZ,
+		(long long)off.teamIntro, (long long)api.slotAfterCmd,
 		(long long)api.slotStateChanged, (long long)api.weaponServicesAt, (long long)api.itemServicesAt,
 		(long long)api.movementServicesAt);
 	return line;

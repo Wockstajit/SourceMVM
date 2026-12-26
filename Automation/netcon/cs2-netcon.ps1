@@ -36,7 +36,10 @@ if (-not $connectResult.AsyncWaitHandle.WaitOne($ConnectTimeoutMs)) {
 $client.EndConnect($connectResult)
 $client.NoDelay = $true
 $stream = $client.GetStream()
-$enc = [System.Text.Encoding]::ASCII
+# UTF-8, so paths and player names outside ASCII survive. The decoder keeps a character that is split
+# between two reads.
+$enc = [System.Text.UTF8Encoding]::new($false)
+$decoder = $enc.GetDecoder()
 $sb = New-Object System.Text.StringBuilder
 
 function Read-Available([double]$seconds) {
@@ -46,7 +49,9 @@ function Read-Available([double]$seconds) {
         if ($stream.DataAvailable) {
             $n = $stream.Read($buf, 0, $buf.Length)
             if ($n -gt 0) {
-                $text = $enc.GetString($buf, 0, $n)
+                $chars = New-Object char[] ($decoder.GetCharCount($buf, 0, $n))
+                $count = $decoder.GetChars($buf, 0, $n, $chars, 0)
+                $text = [string]::new($chars, 0, $count)
                 [void]$sb.Append($text)
                 Write-Host -NoNewline $text
             }

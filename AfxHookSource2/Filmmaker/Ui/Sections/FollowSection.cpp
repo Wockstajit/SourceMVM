@@ -311,6 +311,17 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	int Tabs(PanelCtx&, const InspectorTab*& out) override {
+		static const InspectorTab tabs[] = {
+			{ TX("Camera"), "camera.follow.camera", "Aim;Mount" },
+			{ TX("Target"), "camera.follow.target camera.follow.picker", "Bone picker" },
+			{ TX("Framing"), "camera.follow.framing", "Offset" },
+			{ TX("Tracking"), "camera.follow.tracking camera.follow.death", "On death;Lock vertical aim;Keep clear of the body" },
+		};
+		out = tabs;
+		return 4;
+	}
+
 	void Inspector(PanelCtx& c, Column& col) override {
 		const FM& f = c.m.follow;
 		const bool attach = f.mode == FM::Mode::Attach;
@@ -318,7 +329,7 @@ public:
 
 		// The picker opening brings its group up.
 		bool& wasOpen = c.Flag("camera.follow.picker.was", false);
-		if (f.picker.open && !wasOpen) c.Flag("camera.follow.picker", false) = true;
+		if (f.picker.open && !wasOpen) ShowGroup(c, "camera.follow.picker");
 		wasOpen = f.picker.open;
 
 		// Camera: the mode, what this camera does, and the one note line (a warning, the far-target
@@ -733,7 +744,6 @@ private:
 		const bool applies = player || (f.type == FM::Type::Weapon && f.weaponPlayerIndex >= 0);
 		const bool willRetarget = player && (f.switchWeapon || f.switchBomb);
 
-		GroupCaption(col, T("On death"));
 		const char* labels[] = { T("Keep following"), T("Timed hold") };
 		int mode = f.autoDead ? 1 : 0;
 		if (SegmentedRow("autodead", col, T("On death"), labels, 2, mode, applies)) c.act.Run("mirv_filmmaker follow autodead %d", mode == 1 ? 1 : 0);

@@ -44,7 +44,7 @@ const char* CameraBlockReason(const RenderModel& r, const Local& local, int sour
 	if ((source == 1 || source == 2) && !spectated) return T("Needs a spectated player \xE2\x80\x94 click one in the preview.");
 	if (source == 4 && r.avail.pathKeys < 2) return TF("Needs 2+ camera keys. Place them with {0}.", "K");
 	if (source == 5 && !r.avail.followReady)
-		return T("No follow camera placed yet \xE2\x80\x94 set one up in the editor\xE2\x80\x99s Follow tab.");
+		return T("No follow camera placed yet \xE2\x80\x94 set one up in Camera > Follow.");
 	return nullptr;
 }
 
@@ -195,7 +195,6 @@ void JobGroup(PanelCtx& c, Column& col, const JobView& job) {
 		const float done = r.prog.framesTotal > 0 ? (float)r.prog.framesDone / (float)r.prog.framesTotal : (float)r.prog.percent / 100.0f;
 		ProgressRow(col, done, Fmt("%d%%", r.prog.percent));
 	}
-	WrapText(col, FontRole::Small, job.problem.c_str(), ToneInk(job.problemTone));
 }
 
 // --------------------------------------------------------------------------------------------- RANGE

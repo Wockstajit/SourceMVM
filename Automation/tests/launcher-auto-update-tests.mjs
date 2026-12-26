@@ -68,6 +68,7 @@ function ipcContext(updateService, settings) {
     blenderExporting: false,
     ipcMain: { on() {}, handle: (name, fn) => handlers.set(name, fn) },
     updateService, settings, launchInProgress: false, launches: 0,
+    findCs2Processes: async () => ({ ids: [] }),
     saveSettings: next => { context.settings = next; return next; },
     launchWithSettings: async () => { context.launches++; return { ok: true }; },
   });

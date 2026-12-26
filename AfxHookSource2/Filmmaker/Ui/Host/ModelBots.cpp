@@ -81,6 +81,7 @@ void ReadTakes(const JsonValue& k, BotsModel& out) {
 	out.lengthSeconds = Num(k, "lengthSeconds");
 	out.loop = Bool(k, "loop");
 	out.follow = Str(k, "follow", "auto");
+	out.showPaths = Bool(k, "showPaths", true);
 	out.noSpread = Bool(k, "noSpread");
 	out.recoilRandom = Num(k, "recoilRandom", 100.0f);
 	out.demoRecording = Bool(k, "demoRecording");
@@ -88,10 +89,12 @@ void ReadTakes(const JsonValue& k, BotsModel& out) {
 	out.animWeapon = Str(k, "animWeapon", "auto");
 	out.localAnim = Str(k, "localAnim");
 	out.localAnimSpeed = Num(k, "localAnimSpeed", 1.0f);
-	out.localAnimUpper = Bool(k, "localAnimUpper");
+	out.alyxWalk = Bool(k, "alyxWalk", true);
 	out.solidNew = Bool(k, "solidNew");
 	out.solidCount = (int)Num(k, "solidCount");
 	out.message = Str(k, "message");
+	out.sceneSaved = Bool(k, "sceneSaved");
+	out.takesUnsaved = Bool(k, "unsaved");
 	out.takes.clear();
 	const JsonValue* tracks = k.Find("tracks");
 	if (!tracks) return;
@@ -116,6 +119,13 @@ void ReadTakes(const JsonValue& k, BotsModel& out) {
 		take.animClip = Str(t, "animClip");
 		take.animSpeed = Num(t, "animSpeed", 1.0f);
 		take.animLoop = Bool(t, "animLoop");
+		take.look = (int)Num(t, "look");
+		take.lookTake = (int)Num(t, "lookTake", -1.0f);
+		take.walk = (int)Num(t, "walk");
+		take.walkTake = (int)Num(t, "walkTake", -1.0f);
+		take.walkDistance = Num(t, "walkDistance", 120.0f);
+		take.bends = (int)Num(t, "bends");
+		take.placedActor = Bool(t, "placedActor");
 		out.takes.push_back(std::move(take));
 	}
 }

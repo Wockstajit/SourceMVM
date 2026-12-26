@@ -2,7 +2,8 @@
 // surface adds its Fill* call here and nowhere else, with the section keys that show it.
 //
 // While `mvm_debug` runs, this times every surface and logs the average and the worst frame per surface
-// every 5 seconds ("nativeui.fill"), so the cost of the read model shows in the log.
+// every 5 seconds ("nativeui.fill"), so the cost of the read model shows in the log. A single read of
+// over 20 ms, which the user sees as a hitch, gets a line of its own ("nativeui.slow").
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -58,6 +59,7 @@ struct Probe {
 		const double us = Us(last, now);
 		sum[i] += us;
 		if (us > worst[i]) worst[i] = us;
+		if (us > 20000.0) MvmDebugLog_LinefAlways("nativeui.slow", "reading %s took %.0f ms", kSurfaceNames[i], us * 1e-3);
 		last = now;
 	}
 	void End() {

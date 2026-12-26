@@ -6,6 +6,7 @@
 #include "AfxShaders.h"
 #include "WrpConsole.h"
 #include "Filmmaker/Debug/MvmDebugLog.h"
+#include "Filmmaker/Render/WorldDepthExtentMath.h"
 #include "Filmmaker/World/SunRotationMath.h"
 
 #include "../Shaders/build/afx_drawtexture_vs_5_0.h"
@@ -47,6 +48,7 @@ struct PS_CONSTANT_BUFFER {
 	float bias, softTexels, taps, cascadeRange;
 	float atlasW, atlasH, tilePx, unused0;
 	float cascadeScale0, cascadeScale1, cascadeScale2, cascadeScale3;
+	float depthScaleU, depthScaleV, unused1, unused2;
 };
 
 void StoreRows(DirectX::XMMATRIX m, DirectX::XMFLOAT4 out[4]) {
@@ -494,6 +496,9 @@ void CContactShadowPass::Apply(ID3D11DeviceContext* pImmediateContext, ID3D11Ren
 	cb.bias = thickness; cb.softTexels = softTexels; cb.taps = (float)steps; cb.cascadeRange = cascadeRange;
 	cb.atlasW = (float)atlasWidth; cb.atlasH = (float)atlasHeight; cb.tilePx = 1280.0f;
 	cb.cascadeScale0 = 1.0f; cb.cascadeScale1 = 2.0f; cb.cascadeScale2 = 4.0f; cb.cascadeScale3 = 8.0f;
+	// Below 100% render scale the world depth fills only the top left of its texture.
+	const Filmmaker::DepthExtent used = Filmmaker::UsedDepthExtent(m_DepthWidth, m_DepthHeight, Filmmaker::g_worldViewport);
+	cb.depthScaleU = used.width / (float)m_DepthWidth; cb.depthScaleV = used.height / (float)m_DepthHeight;
 	m_DeviceContext->UpdateSubresource(m_PsConstantBuffer, 0, nullptr, &cb, 0, 0);
 
 	if (MvmDebugLog_Active() && (applyFrame % 30ull) == 1ull) {

@@ -278,7 +278,7 @@ void Slim(PanelCtx& c, const Rect& area) {
 	}
 	if (n == 0) TextIn(dl, FontRole::Small, strip, Ink::Faint, T("Record a take or add an actor"), 0.5f);
 	dl->PopClipRect();
-	DrawPlayhead(dl, m.X(se.playheadTick), strip.min.y, strip.max.y, false);
+	DrawPlayhead(dl, m.X(std::min(se.playheadTick, m.total)), strip.min.y, strip.max.y, false); // a following bot plays on past the end
 	Pointer(c, "slimlanes", strip, Rect(), m,
 		[&](float y) { return laneH > 0.0f ? (int)((y - strip.min.y) / laneH) : -1; }, laneRect, false, false);
 }
@@ -398,7 +398,7 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 			TextIn(dl, FontRole::Small, plot, Ink::Faint, T("Select a track to see its curve."), 0.5f);
 		}
 	}
-	DrawPlayhead(dl, m.X(se.playheadTick), ruler.min.y, body.max.y, true);
+	DrawPlayhead(dl, m.X(std::min(se.playheadTick, m.total)), ruler.min.y, body.max.y, true);
 
 	const Rect hitArea(lanesX0, header.min.y, lanesX1 + S(8.0f), body.max.y);
 	Pointer(c, "lanes", hitArea, ruler, m,

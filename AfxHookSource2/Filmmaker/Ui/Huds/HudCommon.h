@@ -22,6 +22,7 @@ Hud* CrosshairHud();      // AimCrosshairHud.cpp
 Hud* MovieDirectorHud();  // MovieHud.cpp
 Hud* FxDebugHud();        // FxDebugHud.cpp
 Hud* TakesLineHud();      // TakesLineHud.cpp
+Hud* PrivateMatchHintHud(); // PrivateMatchHintHud.cpp
 Hud* CamToastHud();       // CamToastHud.cpp
 Hud* ViewportDebugHud();  // ViewportDebugHud.cpp
 Hud* MarkerHud();         // MarkerHud.cpp

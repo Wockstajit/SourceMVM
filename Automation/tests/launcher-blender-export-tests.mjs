@@ -183,5 +183,6 @@ test('render engine, quality, fps, lighting and asset packing options propagate 
   assert.equal(demoTask.args[demoTask.args.indexOf('-MaxTexture') + 1], '1024');
   assert.equal(demoTask.args[demoTask.args.indexOf('-Fps') + 1], '60');
   assert.ok(!demoTask.args.includes('-PackTextures'));
-  assert.ok(demoTask.args.includes('-BakedLighting:$false'));
+  assert.equal(demoTask.args[demoTask.args.indexOf('-LightingMode') + 1], 'authored');
+  assert.ok(!demoTask.args.some((arg) => String(arg).includes('$false')), 'powershell -File cannot bind $false');
 });

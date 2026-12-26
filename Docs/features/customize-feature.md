@@ -67,6 +67,9 @@ when the section stops showing.
 note, and the picker and the apply bar are hidden. **All players** (Randomize agents, Apply agent
 to all players) still reaches bots; those actions write at once, and the group says so.
 
+**No 3D preview.** The section has no preview panel or item thumbnails: the game picture stays visible
+beside it, and the target in it shows the result after **Apply**.
+
 The section's code is `AfxHookSource2/Filmmaker/Ui/Sections/Customize*.cpp`. The read model is
 `Ui/Model/CustomizeModel.h`, filled in game by `Ui/Host/ModelCustomize.cpp` and in the browser
 mockup by `UiMockupNative/standins/CustomizeStandin.cpp`.
@@ -132,7 +135,7 @@ the model they had while alive; new choices apply when the pawn is alive again.
 `Cosmetics/CustomizeTarget.{h,cpp}` answers that once per frame for both panels, and
 `CustomizeTarget_StateJson()` hands the same answer to the Camera Editor's state and to Config's
 **Customize Player** button (`customizeReady`). The rules are engine-free in
-`Cosmetics/CustomizeTargetMath.h` and tested by `Automation/tests/customize-target-math-tests.cpp`.
+`Cosmetics/CustomizeTargetMath.h`.
 
 - **Who is watched comes from CS2's demo bar.** `Movie/NativeDemoBar.h` reads
   `GetDemoControllerState()` and `GetDemoPlayers()` from the `HudDemoController` panel every frame
@@ -217,9 +220,6 @@ The native Customize section (`Ui/Sections/`) owns the float UI.
   so a click on a wear bar cannot also move an inspector slider hidden under the modal.
 - Default paint-kit-less items hide the wear block and send `wear 0`, preventing a previous
   finish's float from leaking into the default item.
-
-The mapping and interaction invariants are exercised by
-`Automation/tests/panorama-interaction-layout-tests.mjs`.
 
 ## Catalog generation
 
@@ -420,10 +420,11 @@ Contraband is tier 7 and CS2 spells it `immortal` in `paint_kits_rarity`; the M4
 only one, and it reaches tier 7 through that fallback because it ships in no rarity-suffixed list.
 The rarity table in the native Customize section and `RARITY_MAP` in the generator must stay in sync.
 
-`Automation/tests/panorama-interaction-layout-tests.mjs` asserts all of this against the *generated*
-catalog, so a regeneration that reintroduces either bug fails there rather than in-game.
-
 ## Paused preview
+
+The retired modal's preview is gone, but the same gates now serve the
+[player model card](../panorama/panorama-player-preview-summary.md#the-player-model-card) and the CS2 ASSETS
+preview.
 
 Dressing a shot happens while the demo is paused, so the preview has to work then. It does, and
 nothing in this path resumes or re-pauses playback. Three **independent** engine gates had to be
@@ -484,10 +485,7 @@ per-frame investigation; see the "Diagnose runtime behaviour" section of the rep
 Source-level:
 
 ```batch
-node --test Automation/tests/panorama-interaction-layout-tests.mjs
-node --test Automation/tests/customize-player-picker-tests.mjs
 cmake --build --preset x64-source2-release --parallel --target AfxHookSource2
-ctest --test-dir build/x64-source2-release -C Release -R CustomizeTargetMathTests
 ```
 
 Live verification should cover:

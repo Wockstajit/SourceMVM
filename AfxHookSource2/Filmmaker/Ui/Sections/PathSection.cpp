@@ -10,6 +10,8 @@
 #include "../UiSection.h"
 #include "../UiShell.h"
 
+#include "EffectsButtonRow.h"   // ConfirmRow
+
 #include <imgui.h>
 #include <imgui_internal.h>
 
@@ -145,6 +147,17 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	int Tabs(PanelCtx&, const InspectorTab*& out) override {
+		static const InspectorTab tabs[] = {
+			{ TX("Lens"), "camera.path.lens camera.path.curve", "FOV;Roll;Curve" },
+			{ TX("Speed"), "camera.path.speed camera.path.dolly", "Ease;Timing;Duration;Dolly zoom" },
+			{ TX("Cameras"), "camera.path.cameras", "Follow cuts" },
+			{ TX("Key table"), "camera.path.table" },
+		};
+		out = tabs;
+		return 4;
+	}
+
 	void Inspector(PanelCtx& c, Column& col) override {
 		const CameraPathModel& p = c.m.path;
 		const CameraPathModel::Key* k = p.Selected();
@@ -157,7 +170,7 @@ public:
 			const float gap = S(6.0f);
 			const float delW = ButtonWidth(T("Delete"));
 			const float w = (row.W() - delW - gap * 2.0f) * 0.5f;
-			if (Button("repos", Rect(row.min.x, row.min.y, row.min.x + w, row.max.y), T("Reposition"), ButtonKind::Primary, has))
+			if (Button("repos", Rect(row.min.x, row.min.y, row.min.x + w, row.max.y), T("Reposition"), ButtonKind::Plain, has))
 				c.act.Run("mirv_filmmaker marker reposition");
 			if (Button("retime", Rect(row.min.x + w + gap, row.min.y, row.min.x + w * 2.0f + gap, row.max.y), T("Move to playhead"),
 				ButtonKind::Plain, has))
@@ -330,13 +343,20 @@ private:
 			}
 			col.Gap(Metric::RowGap);
 		}
-		{
+		// Remove camera asks first. The question is about one camera: picking another takes it back.
+		float& removing = c.Value("camera.path.removecam", -1.0f);
+		if ((int)removing != p.activeTrack || p.tracks.size() <= 1) removing = -1.0f;
+		if (removing >= 0.0f) {
+			const int r = ConfirmRow(col, "removecam", T("Remove this camera and its keys?"), T("Remove camera"));
+			if (r == 1) c.act.Run("mirv_filmmaker camtracks remove %d", p.activeTrack);
+			if (r != 0) removing = -1.0f;
+		} else {
 			const char* labels[] = { T("Cut to it here"), T("Remove camera") };
 			const ButtonKind kinds[] = { ButtonKind::Primary, ButtonKind::Danger };
 			const bool enabled[] = { true, p.tracks.size() > 1 };
 			const int b = ButtonsRow("cuts", col, T("Cuts"), labels, kinds, 2, enabled);
 			if (b == 0) c.act.Run("mirv_filmmaker camtracks cut %d %d", c.m.demo.tick, p.activeTrack);
-			if (b == 1 && p.tracks.size() > 1) c.act.Run("mirv_filmmaker camtracks remove %d", p.activeTrack);
+			if (b == 1 && p.tracks.size() > 1) removing = (float)p.activeTrack;
 		}
 		if (p.cuts.empty()) {
 			NoteRow(col, T("No cuts yet. A cut switches the shot to a camera from its tick on."));

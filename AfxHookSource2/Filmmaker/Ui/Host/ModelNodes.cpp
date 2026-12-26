@@ -38,6 +38,7 @@ void Read(const JsonValue& g, NodesModel& out) {
 	out.on = Bool(&g, "on");
 	out.canvasOpen = Bool(&g, "canvasOpen");
 	out.preset = Str(&g, "preset");
+	out.edited = Bool(&g, "edited");
 	out.selected = Int(&g, "selected", -1);
 	out.steps = Int(&g, "steps");
 	out.note = Str(&g, "note");

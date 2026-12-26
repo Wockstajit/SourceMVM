@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { Download, ExternalLink, FolderOpen, Minus } from 'lucide-react';
 import BlenderExport from './BlenderExport';
+import { errorMessage } from './errorMessage';
+
+const WRONG_GAME_FILE = 'Choose cs2.exe inside game\\bin\\win64';
 
 type PanoramaIconProps = {
   name: string;
@@ -191,6 +194,12 @@ export default function App() {
   // First launch of a self-contained build: offer DLSS 5 once (yes installs it and turns it on).
   const [dlssPrompt, setDlssPrompt] = useState(false);
   const [dlssGpu, setDlssGpu] = useState<DlssDetect | null>(null);
+  // Why CS2 did not start (or closed right away). The one-line footer is too small to read it.
+  const [launchError, setLaunchError] = useState('');
+  // What the FFmpeg dialog last had to say: it covers the footer, so it has its own line.
+  const [ffmpegNote, setFfmpegNote] = useState<{ text: string; error: boolean } | null>(null);
+  // Set after picking a file that is not cs2.exe.
+  const [gameNote, setGameNote] = useState('');
   const introPhaseRef = useRef<IntroPhase>('playing');
   const ffmpegPromptedRef = useRef(false);
   const settingsDirtyRef = useRef(false);
@@ -221,7 +230,7 @@ export default function App() {
       setReady(true);
     }).catch((error: Error) => {
       if (!active) return;
-      setMessage(error.message);
+      setMessage(errorMessage(error));
       setMessageTone('error');
       setReady(true);
     });
@@ -283,6 +292,7 @@ export default function App() {
         downloaded: 'UPDATE DOWNLOADED',
         installing: 'INSTALLING UPDATE / RESTARTING',
         ready: status.message ?? 'UP TO DATE',
+        waiting: status.message,
         error: status.message?.toUpperCase() ?? 'UPDATE FAILED / RETRY UPDATES',
       };
       setMessage(messages[status.state] ?? status.message ?? 'CHECKING FOR UPDATES');
@@ -431,7 +441,32 @@ export default function App() {
     setStarted(false);
     setMessage(status.message);
     setMessageTone('error');
+    setLaunchError(status.message);
   }), []);
+
+  useEffect(() => {
+    if (!launchError) return undefined;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setLaunchError('');
+    };
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, [launchError]);
+
+  // A file dropped on the window does nothing. Dragged text still drops into the fields.
+  useEffect(() => {
+    const ignoreFiles = (event: DragEvent) => {
+      if (!event.dataTransfer?.types.includes('Files')) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'none';
+    };
+    window.addEventListener('dragover', ignoreFiles);
+    window.addEventListener('drop', ignoreFiles);
+    return () => {
+      window.removeEventListener('dragover', ignoreFiles);
+      window.removeEventListener('drop', ignoreFiles);
+    };
+  }, []);
 
   // The GPU decides the runtime: preselect it, and ask the first-launch question once.
   useEffect(() => {
@@ -459,7 +494,7 @@ export default function App() {
       setDlssPrompt(false);
       setDlssNote('DLSS 5 installed and switched on. It runs only when SOURCE:MVM starts CS2.');
     } catch (error) {
-      setDlssNote(error instanceof Error ? error.message : 'DLSS 5 install failed.');
+      setDlssNote(error instanceof Error ? errorMessage(error) : 'DLSS 5 install failed.');
     } finally {
       setDlssBusy(false);
     }
@@ -485,7 +520,7 @@ export default function App() {
       patch({ dlss5Enabled: true });
       setDlssNote('DLSS 5 installed. It runs only when SOURCE:MVM starts CS2.');
     } catch (error) {
-      setDlssNote(error instanceof Error ? error.message : 'DLSS 5 install failed.');
+      setDlssNote(error instanceof Error ? errorMessage(error) : 'DLSS 5 install failed.');
     } finally {
       setDlssBusy(false);
     }
@@ -499,7 +534,7 @@ export default function App() {
       patch({ dlss5Enabled: false });
       setDlssNote('DLSS 5 removed.');
     } catch (error) {
-      setDlssNote(error instanceof Error ? error.message : 'Uninstall failed.');
+      setDlssNote(error instanceof Error ? errorMessage(error) : 'Uninstall failed.');
     } finally {
       setDlssBusy(false);
     }
@@ -515,7 +550,7 @@ export default function App() {
         ? `Moved ${result.moved.length} file(s) out of Steam's CS2 folder to ${result.backup}`
         : "Steam's CS2 folder is already clean.");
     } catch (error) {
-      setDlssNote(error instanceof Error ? error.message : 'Could not clean Steam folder.');
+      setDlssNote(error instanceof Error ? errorMessage(error) : 'Could not clean Steam folder.');
     } finally {
       setDlssBusy(false);
     }
@@ -527,7 +562,7 @@ export default function App() {
       setDlss(result.status);
       setDlssNote(`Imported ${result.presets.length} preset(s)${result.preset ? `, using ${result.preset}` : ''}. It is in your renders from the next launch.`);
     } catch (error) {
-      setDlssNote(error instanceof Error ? error.message : 'ReShade import failed.');
+      setDlssNote(error instanceof Error ? errorMessage(error) : 'ReShade import failed.');
     }
   };
   const steamLeftovers = dlss?.steamLeftovers ?? [];
@@ -649,18 +684,26 @@ export default function App() {
     } else if (status.state === 'error') {
       setMessage(status.message ? status.message.toUpperCase() : 'FFMPEG INSTALL FAILED');
       setMessageTone('error');
+      setFfmpegNote({ text: status.message ?? 'FFmpeg install failed.', error: true });
     }
   }), []);
+
+  // Say it in the footer and, while the FFmpeg dialog covers that, inside the dialog too.
+  const reportFfmpegError = (text: string) => {
+    setMessage(text.toUpperCase());
+    setMessageTone('error');
+    setFfmpegNote({ text, error: true });
+  };
 
   const installFfmpeg = async () => {
     if (ffmpegBusy) return;
     setFfmpegBusy(true);
     setFfmpegPercent(0);
+    setFfmpegNote(null);
     try {
       const result = await window.sourceMvm.installFfmpeg({ addToPath: ffmpegAddToPath });
       if (!result.ok) {
-        setMessage(result.message ? result.message.toUpperCase() : 'FFMPEG INSTALL FAILED');
-        setMessageTone('error');
+        reportFfmpegError(result.message ?? 'FFmpeg install failed.');
         return;
       }
       setFfmpeg(await window.sourceMvm.detectFfmpeg());
@@ -670,8 +713,7 @@ export default function App() {
       );
       setMessageTone('good');
     } catch (error) {
-      setMessage(error instanceof Error ? error.message.toUpperCase() : 'FFMPEG INSTALL FAILED');
-      setMessageTone('error');
+      reportFfmpegError(errorMessage(error));
     } finally {
       setFfmpegBusy(false);
       setFfmpegPercent(null);
@@ -683,12 +725,12 @@ export default function App() {
   const pickFfmpeg = async () => {
     if (ffmpegBusy) return;
     setFfmpegBusy(true);
+    setFfmpegNote(null);
     try {
       const result = await window.sourceMvm.chooseFfmpeg();
       if (result.canceled) return;
       if (!result.ok) {
-        setMessage(result.message ? result.message.toUpperCase() : 'THAT FILE DID NOT RUN AS FFMPEG');
-        setMessageTone('error');
+        reportFfmpegError(result.message ?? 'That file did not run as FFmpeg.');
         return;
       }
       setSettings(await window.sourceMvm.getSettings());
@@ -696,6 +738,8 @@ export default function App() {
       setFfmpegPrompt(false);
       setMessage(`FFMPEG ${result.version ?? ''} SELECTED`.trim());
       setMessageTone('good');
+    } catch (error) {
+      reportFfmpegError(errorMessage(error));
     } finally {
       setFfmpegBusy(false);
     }
@@ -705,6 +749,7 @@ export default function App() {
   // linked without needing a restart.
   const recheckFfmpeg = async () => {
     setFfmpegBusy(true);
+    setFfmpegNote(null);
     try {
       const relinked = await window.sourceMvm.relinkFfmpeg();
       const status = await window.sourceMvm.detectFfmpeg();
@@ -714,9 +759,10 @@ export default function App() {
         setMessage(`FFMPEG FOUND (${(relinked.source ?? status.source).toUpperCase()})`);
         setMessageTone('good');
       } else {
-        setMessage('STILL NO FFMPEG FOUND');
-        setMessageTone('error');
+        reportFfmpegError('Still no FFmpeg found');
       }
+    } catch (error) {
+      reportFfmpegError(errorMessage(error));
     } finally {
       setFfmpegBusy(false);
     }
@@ -752,7 +798,19 @@ export default function App() {
 
   const chooseGame = async () => {
     const selected = await window.sourceMvm.chooseFile('game');
-    if (selected) patch({ cs2Exe: selected });
+    if (!selected) return;
+    if (!await window.sourceMvm.validateCs2(selected)) {
+      setGameNote(WRONG_GAME_FILE);
+      setMessage(WRONG_GAME_FILE);
+      setMessageTone('error');
+      return;
+    }
+    setGameNote('');
+    if (message === WRONG_GAME_FILE) {
+      setMessage('READY');
+      setMessageTone('normal');
+    }
+    patch({ cs2Exe: selected });
   };
 
   const chooseFolder = async (key: 'runtimeRoot' | 'mmcfg') => {
@@ -774,6 +832,7 @@ export default function App() {
     setBusy(true);
     setMessage('STARTING CS2');
     setMessageTone('normal');
+    setLaunchError('');
     try {
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
@@ -785,8 +844,10 @@ export default function App() {
       setMessage('CS2 STARTED');
       setMessageTone('good');
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'LAUNCH FAILED');
+      const reason = error instanceof Error ? errorMessage(error) : 'LAUNCH FAILED';
+      setMessage(reason);
       setMessageTone('error');
+      setLaunchError(reason);
     } finally {
       setBusy(false);
     }
@@ -804,7 +865,7 @@ export default function App() {
       if (install) await window.sourceMvm.downloadUpdate();
       else await window.sourceMvm.checkForUpdates();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message.toUpperCase() : 'UPDATE CHECK FAILED / RETRY UPDATES');
+      setMessage(error instanceof Error ? errorMessage(error).toUpperCase() : 'UPDATE CHECK FAILED / RETRY UPDATES');
       setMessageTone('error');
       setUpdateBusy(false);
     }
@@ -831,6 +892,16 @@ export default function App() {
   };
 
   if (!ready) return <main className="loading">INITIALIZING</main>;
+
+  // Why GO is off, in the order the user can act on it. '' means GO works.
+  const goBlocked = busy ? 'CS2 is starting'
+    : started ? 'CS2 is already running'
+    : !gameFound ? 'Find CS2 first: click LOCATE GAME'
+    : toolsMissing ? 'Install the Workshop Tools, or choose NORMAL'
+    : launchAllowed ? ''
+    : updateState === 'waiting' ? 'Close CS2 first'
+    : updateState === 'error' ? 'Updates failed: click RETRY UPDATES'
+    : 'Wait for updates to finish';
 
   const introDone = introPhase === 'done';
   // One bar in the footer for whatever is installing or downloading right now.
@@ -967,7 +1038,7 @@ export default function App() {
             <span className="action-meta-state">
               {busy ? 'STARTING'
                 : started ? 'STARTED'
-                  : !launchAllowed ? updateState === 'error' ? 'UPDATE FAILED' : 'UPDATING'
+                  : !launchAllowed ? updateState === 'error' ? 'UPDATE FAILED' : updateState === 'waiting' ? 'CS2 IS RUNNING' : 'UPDATING'
                     : toolsMissing ? 'TOOLS MISSING'
                     : runtimeMissing ? 'NO RUNTIME'
                     : gameFound ? `READY${settings.devMode ? ' · DEV' : ''}${settings.dlss5Enabled && dlss?.installed ? ' · DLSS' : ''}`
@@ -977,21 +1048,13 @@ export default function App() {
           <button
             className="start-button play-menu__playbtn play-menu__playbtn--startsearch"
             type="button"
-            disabled={!gameFound || busy || started || toolsMissing || !launchAllowed}
+            disabled={goBlocked !== ''}
             onClick={launch}
-            aria-label={busy
-              ? 'Starting Counter-Strike 2'
-              : started
-                ? 'Counter-Strike 2 is already started'
-                : toolsMissing
-                  ? 'Cannot start: dev mode needs the Counter-Strike 2 Workshop Tools'
-                  : !launchAllowed
-                    ? updateState === 'error'
-                      ? 'Updates failed. Select RETRY UPDATES before launching Counter-Strike 2.'
-                      : 'Wait for updates to finish before launching Counter-Strike 2'
-                    : settings.devMode
-                    ? 'GO — launch Counter-Strike 2 in dev mode with SOURCE:MVM'
-                    : 'GO — launch Counter-Strike 2 with SOURCE:MVM'}
+            aria-label={goBlocked
+              ? `GO is off. ${goBlocked}`
+              : settings.devMode
+                ? 'GO — launch Counter-Strike 2 in dev mode with SOURCE:MVM'
+                : 'GO — launch Counter-Strike 2 with SOURCE:MVM'}
           >
             <span className="play-menu__playbtn__bg" aria-hidden="true">
               <video
@@ -1012,8 +1075,8 @@ export default function App() {
             <span className="play-menu__playbtn__bar play-menu__playbtn__bar--right" aria-hidden="true" />
           </button>
           <div className="action-caption">
-            {toolsMissing
-              ? 'INSTALL THE WORKSHOP TOOLS TO USE DEV MODE'
+            {goBlocked
+              ? goBlocked.toUpperCase()
               : settings.devMode
                 ? 'LAUNCH CS2 DEV MODE WITH SOURCE:MVM'
                 : 'LAUNCH CS2 WITH SOURCE:MVM'}
@@ -1056,6 +1119,11 @@ export default function App() {
               SOURCE:MVM needs FFmpeg to encode renders. Without it the Render workspace runs but
               writes no video.
             </p>
+            {ffmpegNote && (
+              <p className={`prompt-status ${ffmpegNote.error ? 'is-error' : ''}`} role={ffmpegNote.error ? 'alert' : 'status'}>
+                {ffmpegNote.text}
+              </p>
+            )}
             <label className="ffmpeg-checkbox">
               <input
                 type="checkbox"
@@ -1141,6 +1209,24 @@ export default function App() {
               </button>
             </div>
             {!dlssBusy && dlssNote && <span className="ffmpeg-prompt-note">{dlssNote}</span>}
+          </div>
+        </section>
+      )}
+
+      {launchError && (
+        <section className="ffmpeg-prompt launch-error" role="alertdialog" aria-labelledby="launch-error-title" aria-describedby="launch-error-text">
+          <div className="ffmpeg-prompt-body">
+            <strong id="launch-error-title">CS2 did not start</strong>
+            <pre id="launch-error-text">{launchError}</pre>
+            <div className="ffmpeg-prompt-actions">
+              <button type="button" className="utility-button is-primary" autoFocus onClick={() => setLaunchError('')}>
+                <span>CLOSE</span>
+              </button>
+              <button type="button" className="utility-button" onClick={() => { void window.sourceMvm.revealLaunchLog(); }}>
+                <FolderOpen size={13} />
+                <span>OPEN LOG FOLDER</span>
+              </button>
+            </div>
           </div>
         </section>
       )}
@@ -1251,11 +1337,12 @@ export default function App() {
             <label className="field">
               <span>CS2 EXECUTABLE</span>
               <span className="field-control">
-                <input value={settings.cs2Exe} onChange={(event) => patch({ cs2Exe: event.target.value })} placeholder="Detected automatically" />
+                <input value={settings.cs2Exe} onChange={(event) => { setGameNote(''); patch({ cs2Exe: event.target.value }); }} placeholder="Detected automatically" />
                 <button type="button" onClick={chooseGame} aria-label="Choose CS2 executable"><FolderOpen size={14} /></button>
                 <GoToButton entry={paths?.cs2Exe} label="CS2 executable" onReveal={reveal} />
               </span>
               <ResolvedHint entry={paths?.cs2Exe} />
+              {(gameNote || (settings.cs2Exe && !gameFound)) && <span className="field-error" role="alert">{WRONG_GAME_FILE}</span>}
             </label>
             <label className="field">
               <span>LAUNCH OPTIONS</span>
@@ -1396,7 +1483,7 @@ export default function App() {
                     className="utility-button"
                     onClick={() => {
                       void window.sourceMvm.openReShadeFolder().catch((error) => {
-                        setDlssNote(error instanceof Error ? error.message : 'Could not open ReShade folder.');
+                        setDlssNote(error instanceof Error ? errorMessage(error) : 'Could not open ReShade folder.');
                       });
                     }}
                     disabled={dlssBusy}

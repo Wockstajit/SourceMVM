@@ -14,6 +14,8 @@
 #include "../Props/Props.h"
 #include "../Takes/ActorAnimations.h"
 #include "../Takes/Takes.h"
+#include "../Takes/TakesSteerMath.h"
+#include "../Ui/Host/NativeUiHost.h"
 #include "../../SceneOverlayData.h"
 #include "../../RenderSystemDX11Hooks.h"
 #include "../../WrpConsole.h"
@@ -36,7 +38,7 @@ namespace Filmmaker::SceneEditor {
 namespace {
 
 enum class SelKind { None, Track, Prop };
-enum class GizmoMode { Move, Rotate };
+enum class GizmoMode { Move, Rotate, Path };
 enum class ViewMode { Timeline, Graph };
 
 struct State {
@@ -64,6 +66,17 @@ struct State {
 	float dragBeforeYaw = 0.f;
 	float dragTurnStartAngle = 0.f;
 
+	// Reshaping a walk (GizmoMode::Path): the take's tick being pulled, the pulled points as they were,
+	// and where that tick was recorded, with the floor under it.
+	bool dragPath = false;
+	bool dragPathMoved = false;
+	int dragPathTick = 0;
+	std::vector<Takes::PathBend> dragPathBefore;
+	Environment::Vec3 dragPathBase{};
+	float dragPathFloor = 0.f;
+	int selBendTick = -1;              // the pulled point the inspector and Delete act on
+
+	unsigned frame = 0;
 	std::string statusMsg;
 } g;
 
@@ -82,21 +95,74 @@ void Execf(const char *fmt, ...) {
 
 void ClearDragState(bool restore) {
 	if (g.dragging && restore && g.dragTrack >= 0) {
-		Takes::SetTrackOffset(g.dragTrack, g.dragBeforePos, g.dragBeforeYaw, true);
+		if (g.dragPath) Takes::SetTrackBends(g.dragTrack, g.dragPathBefore);
+		else Takes::SetTrackOffset(g.dragTrack, g.dragBeforePos, g.dragBeforeYaw, true);
 	}
+	g.dragPath = g.dragPathMoved = false;
+	g.dragPathBefore.clear();
 	g.dragging = false;
 	g.dragTurn = false;
 	g.dragTrack = -1;
 	g.gizmoDrag.Cancel();
 }
 
-void PublishOverlay(const Takes::Scene &scene, int effectiveTick) {
-	if (!g.enabled || HudBlackout_Active()) {
-		CameraBridge_SetSceneOverlay(nullptr);
-		return;
+// Where the cursor points on the ground, for the end of a pulled walk. A wall or the sky gives the level
+// the walk was on.
+bool CursorFloor(float u, float v, float level, Environment::Vec3 &out) {
+	Environment::Matrix vp{};
+	Environment::Vec3 eye{}, dir{};
+	if (!Environment::RenderedCamera(vp, eye) || !Props::CursorRay(vp, eye, u, v, dir)) return false;
+	Environment::MapCollisionGrid_Pump();
+	Environment::SurfaceHit hit;
+	if (Environment::MapCollisionRaycast(eye, dir, 8192.f, hit) && hit.normal.z >= 0.6f) {
+		out = hit.position;
+		return true;
 	}
-	if (scene.tracks.empty()) {
-		CameraBridge_SetSceneOverlay(nullptr);
+	const float t = std::fabs(dir.z) > 1e-3f ? (level - eye.z) / dir.z : -1.f;
+	if (t <= 0.f || t > 8192.f) return false;
+	out = eye + dir * t;
+	return true;
+}
+
+// The take's own tick nearest to (u, v) on screen, or -1. A pulled point wins over the line next to it.
+int PickPathTick(const Takes::Track &t, float u, float v) {
+	Environment::Matrix vp{};
+	Environment::Vec3 eye{};
+	if (!CanBendPath(t) || !Environment::RenderedCamera(vp, eye)) return -1;
+	std::vector<std::array<float, 3>> pts;
+	std::vector<int> ticks;
+	const auto add = [&](int tick) {
+		float pos[3], vel[3], yaw;
+		Takes::TransformTrackTick(t, tick, pos, vel, yaw);
+		const auto q = Environment::GizmoProject(vp, {pos[0], pos[1], pos[2] + 2.5f});
+		pts.push_back({q.x, q.y, q.visible ? 1.f : 0.f});
+		ticks.push_back(tick);
+	};
+	for (const Takes::PathBend &b : t.bends) add(b.tick);
+	int hit = pts.empty() ? -1 : PickNearestProjected(u, v, reinterpret_cast<const float(*)[3]>(pts.data()), int(pts.size()), 0.025f);
+	if (hit >= 0) return ticks[hit];
+	pts.clear();
+	ticks.clear();
+	const int step = (std::max)(1, int(t.ticks.size()) / 1500);
+	for (int i = 0; i < int(t.ticks.size()); i += step) add(i);
+	hit = PickNearestProjected(u, v, reinterpret_cast<const float(*)[3]>(pts.data()), int(pts.size()), 0.035f);
+	return hit >= 0 ? ticks[hit] : -1;
+}
+
+void DragPathTo(float u, float v, bool snap, bool save) {
+	Environment::Vec3 to;
+	if (!CursorFloor(u, v, g.dragPathFloor, to)) return;
+	float offset[3] = {to.x - g.dragPathBase.x, to.y - g.dragPathBase.y, to.z - g.dragPathFloor};
+	if (snap)
+		for (int k = 0; k < 2; ++k) offset[k] = std::round(offset[k] / 8.f) * 8.f;
+	Takes::BendTrack(g.dragTrack, g.dragPathTick, offset, save);
+	g.selBendTick = g.dragPathTick;
+	g.dragPathMoved = true;
+}
+
+void PublishOverlay(const Takes::Scene &scene, int effectiveTick) {
+	if (HudBlackout_Active() || scene.tracks.empty()) {
+		CameraBridge_SetWalkOverlay(nullptr);
 		return;
 	}
 
@@ -111,7 +177,9 @@ void PublishOverlay(const Takes::Scene &scene, int effectiveTick) {
 		const TrackVisualPath vp = BuildTrackVisualPath(t, rate, &lib, effectiveTick, 160);
 		if (!vp.valid) continue;
 
-		const bool isSel = (g.selKind == SelKind::Track && g.selTrack == int(i));
+		const bool isSel = g.enabled && g.selKind == SelKind::Track && g.selTrack == int(i);
+		// A bot that follows someone has no walk of its own: only where it starts shows.
+		const bool follows = t.follow.kind != Takes::ActorTarget::Kind::None;
 		SceneOverlayColour col{};
 		if (t.placedActor) col = {110, 235, 175, 255};
 		else if (t.team == 2) col = {255, 176, 68, 255};
@@ -125,7 +193,7 @@ void PublishOverlay(const Takes::Scene &scene, int effectiveTick) {
 
 		// Measure horizontal span so a stationary clip still renders a clean floor marker ring + heading.
 		const float spanXY = std::hypot(vp.endPos[0] - vp.startPos[0], vp.endPos[1] - vp.startPos[1]);
-		if (spanXY < 6.0f && !vp.hasAirborneArc) {
+		if (follows || (spanXY < 6.0f && !vp.hasAirborneArc && FastestOnPath(t, rate) < 5.0f)) {
 			constexpr int kRing = 16;
 			constexpr float kRad = 18.0f;
 			for (int k = 0; k <= kRing; ++k) {
@@ -147,10 +215,18 @@ void PublishOverlay(const Takes::Scene &scene, int effectiveTick) {
 		mainPath.keys.push_back({vp.startPos[0], vp.startPos[1], vp.startPos[2] + 2.5f});
 		for (const auto &cm : vp.cueMarkers)
 			mainPath.keys.push_back({cm[0], cm[1], cm[2] + 2.5f});
-		if (spanXY >= 6.0f || vp.hasAirborneArc)
-			mainPath.keys.push_back({vp.endPos[0], vp.endPos[1], vp.endPos[2] + 2.5f});
-		mainPath.keys.push_back({vp.scrubPos[0], vp.scrubPos[1], vp.scrubPos[2] + 2.5f});
+		if (!follows) {
+			for (const Takes::PathBend &b : t.bends) {
+				float at[3], vel[3], yaw;
+				Takes::TransformTrackTick(t, b.tick, at, vel, yaw);
+				mainPath.keys.push_back({at[0], at[1], at[2] + 2.5f});
+			}
+			if (spanXY >= 6.0f || vp.hasAirborneArc)
+				mainPath.keys.push_back({vp.endPos[0], vp.endPos[1], vp.endPos[2] + 2.5f});
+			mainPath.keys.push_back({vp.scrubPos[0], vp.scrubPos[1], vp.scrubPos[2] + 2.5f});
+		}
 		overlay->paths.push_back(std::move(mainPath));
+		if (follows) continue;
 
 		// Floor projection under jump/ledge-drop arcs so landing alignment on props is unambiguous.
 		if (vp.hasAirborneArc && vp.groundPoints.size() >= 2) {
@@ -166,7 +242,8 @@ void PublishOverlay(const Takes::Scene &scene, int effectiveTick) {
 		}
 	}
 
-	CameraBridge_SetSceneOverlay(overlay->Empty() ? nullptr : std::move(overlay));
+	if (overlay->Empty()) CameraBridge_SetWalkOverlay(nullptr);
+	else CameraBridge_SetWalkOverlay(std::move(overlay));
 }
 
 bool SnapTrackToFloor(int idx) {
@@ -251,7 +328,7 @@ void SetEnabled(bool enabled) {
 		ClearDragState(false);
 		Props_StopEditing();
 		Takes::SetScrubPreview(false, 0);
-		CameraBridge_SetSceneOverlay(nullptr);
+		CameraBridge_SetWalkOverlay(nullptr);
 		g.armFreeCamFrames = 0;
 		if (g.flyCam || CameraBridge_GetFreeCamEnabled()) {
 			CameraBridge_SetFreeCamEnabled(false);
@@ -265,6 +342,12 @@ void SetEnabled(bool enabled) {
 		g.cursor = false;
 		advancedfx::Message("sceneeditor: closed\n");
 	}
+}
+
+void BackToMyView() {
+	SetEnabled(false);
+	if (CameraBridge_GetFreeCamEnabled()) CameraBridge_SetFreeCamEnabled(false);
+	Exec("mirv_filmmaker takes thirdperson off"); // also the view an animation played on you turned on
 }
 
 void Toggle() { SetEnabled(!g.enabled); }
@@ -310,6 +393,7 @@ void SetFlyCam(bool fly) {
 void OnRecordingFinished(int newTrackIdx) {
 	if (!Takes::Available()) return;
 	SetEnabled(true);
+	NativeUi_OpenWhenLive(false); // recording closed the menu, and the editor is no use without it
 	if (newTrackIdx >= 0) {
 		g.selKind = SelKind::Track;
 		g.selTrack = newTrackIdx;
@@ -335,8 +419,26 @@ bool TakeCatalogRequested() {
 
 bool CatalogRequested() { return g.catalogAsked; }
 
-void RunMainThreadFrame() {
-	if (!g.enabled) return;
+// The walks without the editor: with the menu open, or while flying around a private match, with the free
+// camera or the game's noclip.
+void ShowWalks(bool menuUp) {
+	if ((!menuUp && !CameraBridge_GetFreeCamEnabled() && !Takes::PlayerInNoclip()) || !Takes::Available() || !Takes::ShowPaths() || AfxStreams_RecordingCapturesAfterUi()) {
+		CameraBridge_SetWalkOverlay(nullptr);
+		return;
+	}
+	if (g.frame++ % 4) return; // the walks hardly change; the dots on them move
+	Takes::Scene sc;
+	int tick = 0; bool playing = false, rec = false, loop = false; std::string phase;
+	Takes::SnapshotScene(sc, tick, playing, rec, loop, phase);
+	if (rec) sc.tracks.clear(); // you are playing: nothing over the picture
+	PublishOverlay(sc, tick);
+}
+
+void RunMainThreadFrame(bool menuUp) {
+	if (!g.enabled) {
+		ShowWalks(menuUp);
+		return;
+	}
 	if (!Available()) {
 		SetEnabled(false);
 		return;
@@ -372,8 +474,9 @@ void Snapshot(View &v) {
 	Environment::Matrix vp{};
 	Environment::Vec3 eye{};
 	const bool haveCam = Environment::RenderedCamera(vp, eye);
-	const ActorAnim::Library &lib = ActorAnim::GetLibrary();
-	auto P = [](const auto &q) { View::Pt p; p.x = float(q.x); p.y = float(q.y); p.visible = bool(q.visible); return p; };
+	static const ActorAnim::Library kNoClips; // without takes nothing reads it, and loading it takes a while
+	const ActorAnim::Library &lib = sc.tracks.empty() ? kNoClips : ActorAnim::GetLibrary();
+	auto P =[](const auto &q) { View::Pt p; p.x = float(q.x); p.y = float(q.y); p.visible = bool(q.visible); return p; };
 
 	v = View();
 	v.enabled = g.enabled;
@@ -390,6 +493,7 @@ void Snapshot(View &v) {
 	v.lengthTicks = (std::max)(1, Takes::SceneLengthTicks(sc));
 	v.scrubActive = g.scrubActive;
 	v.rotate = g.gizmoMode == GizmoMode::Rotate;
+	v.pathMode = g.gizmoMode == GizmoMode::Path;
 	v.graphView = g.viewMode == ViewMode::Graph;
 	v.channel = View::Channel(int(g.channel));
 	v.selKind = g.selKind == SelKind::Track ? View::Sel::Track : (g.selKind == SelKind::Prop ? View::Sel::Prop : View::Sel::None);
@@ -415,8 +519,11 @@ void Snapshot(View &v) {
 		k.hasAirborneArc = vpPath.hasAirborneArc;
 		if (haveCam && vpPath.valid) {
 			k.projected = true;
-			k.startScreen = P(Environment::GizmoProject(vp, {vpPath.scrubPos[0], vpPath.scrubPos[1], vpPath.scrubPos[2] + 74.f}));
-			k.scrubScreen = P(Environment::GizmoProject(vp, {vpPath.scrubPos[0], vpPath.scrubPos[1], vpPath.scrubPos[2] + 34.f}));
+			// The name and the dot stay on the bot you see, not on the plan it may be behind.
+			float at[3] = {vpPath.scrubPos[0], vpPath.scrubPos[1], vpPath.scrubPos[2]};
+			Takes::ShownBotPosition(int(v.tracks.size()), at);
+			k.startScreen = P(Environment::GizmoProject(vp, {at[0], at[1], at[2] + 74.f}));
+			k.scrubScreen = P(Environment::GizmoProject(vp, {at[0], at[1], at[2] + 34.f}));
 			k.endScreen = P(Environment::GizmoProject(vp, {vpPath.endPos[0], vpPath.endPos[1], vpPath.endPos[2] + 32.f}));
 		}
 		k.cues.reserve(t.animCues.size());
@@ -442,6 +549,18 @@ void Snapshot(View &v) {
 	if (g.selKind == SelKind::Track && g.selTrack >= 0 && g.selTrack < int(sc.tracks.size())) {
 		const Takes::Track &selT = sc.tracks[g.selTrack];
 		const TrackVisualPath vpSel = BuildTrackVisualPath(selT, rate, &lib, effTick, 48);
+		v.pathEditable = CanBendPath(selT);
+		v.pathBends = int(selT.bends.size());
+		if (v.pathBends) v.pathFastest = Takes::FastestOnPath(selT, rate);
+		if (haveCam && v.pathMode && v.pathEditable) {
+			const auto screen = [&](const float p[3]) { return P(Environment::GizmoProject(vp, {p[0], p[1], p[2] + 2.5f})); };
+			for (const auto &pt : BuildTrackVisualPath(selT, rate, &lib, effTick, 128).points) v.pathLine.push_back(screen(pt.pos));
+			for (const Takes::PathBend &b : selT.bends) {
+				float at[3], vel[3], yaw;
+				Takes::TransformTrackTick(selT, b.tick, at, vel, yaw);
+				v.pathMarks.push_back({screen(at), b.tick == g.selBendTick});
+			}
+		}
 		if (haveCam && vpSel.valid) {
 			const Environment::Vec3 org{vpSel.scrubPos[0], vpSel.scrubPos[1], vpSel.scrubPos[2] + 24.f};
 			const float gsz = Environment::GizmoWorldSize(vp, org);
@@ -593,6 +712,7 @@ void RunCommand(int argc, advancedfx::ICommandArgs *args, const char *cmd) {
 	if (0 == _stricmp(sub, "on") || 0 == _stricmp(sub, "1")) { SetEnabled(true); return; }
 	if (0 == _stricmp(sub, "off") || 0 == _stricmp(sub, "0")) { SetEnabled(false); return; }
 	if (0 == _stricmp(sub, "toggle")) { Toggle(); return; }
+	if (0 == _stricmp(sub, "myview")) { BackToMyView(); return; }
 	if (0 == _stricmp(sub, "cursor")) {
 		const char *v = arg(3);
 		if (0 == _stricmp(v, "on") || 0 == _stricmp(v, "1")) SetCursor(true);
@@ -606,7 +726,57 @@ void RunCommand(int argc, advancedfx::ICommandArgs *args, const char *cmd) {
 		return;
 	}
 	if (0 == _stricmp(sub, "mode")) {
-		g.gizmoMode = (0 == _stricmp(arg(3), "rotate")) ? GizmoMode::Rotate : GizmoMode::Move;
+		g.gizmoMode = 0 == _stricmp(arg(3), "rotate") ? GizmoMode::Rotate : 0 == _stricmp(arg(3), "path") ? GizmoMode::Path : GizmoMode::Move;
+		g.selBendTick = -1;
+		return;
+	}
+	if (0 == _stricmp(sub, "path")) {
+		const char *what = arg(3);
+		if (0 == _stricmp(what, "drag")) {
+			if (g.dragging && g.dragPath) DragPathTo(float(atof(arg(4))), float(atof(arg(5))), argc > 6 && atoi(arg(6)) != 0, false);
+			return;
+		}
+		if (0 == _stricmp(what, "release")) {
+			if (g.dragging && g.dragPath) {
+				Takes::Scene sc; int tick = 0; bool playing = false, rec = false, loop = false; std::string phase;
+				if (g.dragPathMoved && Takes::SnapshotScene(sc, tick, playing, rec, loop, phase) && g.dragTrack < int(sc.tracks.size()))
+					Takes::SetTrackBends(g.dragTrack, sc.tracks[g.dragTrack].bends); // saves it
+				ClearDragState(false);
+			}
+			return;
+		}
+		Takes::Scene sc; int tick = 0; bool playing = false, rec = false, loop = false; std::string phase;
+		if (g.selKind != SelKind::Track || !Takes::SnapshotScene(sc, tick, playing, rec, loop, phase) ||
+		    g.selTrack < 0 || g.selTrack >= int(sc.tracks.size())) return;
+		const Takes::Track &t = sc.tracks[g.selTrack];
+		if (0 == _stricmp(what, "grab")) {
+			const int at = PickPathTick(t, float(atof(arg(4))), float(atof(arg(5))));
+			if (at < 0) return;
+			g.dragPathTick = Takes::BendTickNear(t, at, Takes::kBendMergeTicks);
+			float pos[3], vel[3], yaw;
+			Takes::TransformTrackSample(t, t.ticks[g.dragPathTick], pos, vel, yaw);
+			g.dragPathBase = {pos[0], pos[1], pos[2]};
+			g.dragPathFloor = pos[2];
+			Environment::MapCollisionGrid_Pump();
+			Environment::SurfaceHit hit;
+			if (Environment::MapCollisionRaycast({pos[0], pos[1], pos[2] + 40.f}, {0.f, 0.f, -1.f}, 512.f, hit)) g.dragPathFloor = hit.position.z;
+			g.dragPathBefore = t.bends;
+			g.dragTrack = g.selTrack;
+			g.dragging = g.dragPath = true;
+			g.dragPathMoved = false;
+			g.selBendTick = -1; // a click on a point selects it; a click on the line does nothing until it moves
+			for (const Takes::PathBend &b : t.bends)
+				if (b.tick == g.dragPathTick) g.selBendTick = b.tick;
+		} else if (0 == _stricmp(what, "remove")) {
+			std::vector<Takes::PathBend> left;
+			for (const Takes::PathBend &b : t.bends)
+				if (b.tick != g.selBendTick) left.push_back(b);
+			if (left.size() != t.bends.size()) Takes::SetTrackBends(g.selTrack, left);
+			g.selBendTick = -1;
+		} else if (0 == _stricmp(what, "clear")) {
+			Takes::SetTrackBends(g.selTrack, {});
+			g.selBendTick = -1;
+		}
 		return;
 	}
 	if (0 == _stricmp(sub, "view")) {
@@ -657,8 +827,10 @@ void RunCommand(int argc, advancedfx::ICommandArgs *args, const char *cmd) {
 				};
 				// Test actor body heights (feet, torso, head) at start & scrub pose so clicking
 				// directly on any actor model in the preview picks them reliably.
+				float at[3] = {path.scrubPos[0], path.scrubPos[1], path.scrubPos[2]};
+				Takes::ShownBotPosition(int(i), at);
 				for (float hz : {8.f, 36.f, 62.f}) {
-					pushWorldPt(path.scrubPos[0], path.scrubPos[1], path.scrubPos[2] + hz);
+					pushWorldPt(at[0], at[1], at[2] + hz);
 					pushWorldPt(path.startPos[0], path.startPos[1], path.startPos[2] + hz);
 				}
 				const size_t stride = (std::max)(size_t(1), path.points.size() / 8);
@@ -834,6 +1006,12 @@ void RunCommand(int argc, advancedfx::ICommandArgs *args, const char *cmd) {
 	if (0 == _stricmp(sub, "play")) { Takes::Play(); return; }
 	if (0 == _stricmp(sub, "stop")) { Takes::Stop(); return; }
 	if (0 == _stricmp(sub, "loop")) { Takes::SetLoop(0 != _stricmp(arg(3), "off") && 0 != _stricmp(arg(3), "0")); return; }
+	// Demo playback has no bots to record or place: say so, and leave the editor on.
+	if ((0 == _stricmp(sub, "record") || 0 == _stricmp(sub, "placeactor")) && !Takes::Available()) {
+		g.statusMsg = "Takes and actors need a private match. They do not work in demo playback.";
+		advancedfx::Warning("sceneeditor: %s\n", g.statusMsg.c_str());
+		return;
+	}
 	if (0 == _stricmp(sub, "record")) {
 		SetEnabled(false);
 		Takes::RecordForSceneEditor("");
@@ -862,7 +1040,7 @@ void RunCommand(int argc, advancedfx::ICommandArgs *args, const char *cmd) {
 			cmd, g.enabled ? "on" : "off", g.cursor ? "on" : "off", int(g.selKind), g.selTrack, g.scrubTick);
 		return;
 	}
-	advancedfx::Warning("usage: %s sceneeditor on|off|toggle|cursor|flycam|mode|view|channel|select|pick|grab|drag|release|cancel|offset|resetoffset|snapfloor|delay|enable|team|holdfire|delete|cue|scrub|play|stop|loop|record|placeactor\n", cmd);
+	advancedfx::Warning("usage: %s sceneeditor on|off|toggle|myview|cursor|flycam|mode|path|view|channel|select|pick|grab|drag|release|cancel|offset|resetoffset|snapfloor|delay|enable|team|holdfire|delete|cue|scrub|play|stop|loop|record|placeactor\n", cmd);
 }
 
 } // namespace Filmmaker::SceneEditor

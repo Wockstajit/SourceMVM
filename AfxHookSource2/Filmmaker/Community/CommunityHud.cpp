@@ -18,6 +18,7 @@
 #include "../../DeathMsg.h" // AfxHookSource2_GetPanoramaMainMenuPanel
 #include "../../../Shared/AfxConsole.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -39,6 +40,7 @@ void* g_host = nullptr;
 short g_symCmd = -1;
 short g_symState = -1;
 std::string g_lastState;
+std::chrono::steady_clock::time_point g_pushedAt; // state is rebuilt a few times a second
 std::vector<std::string> g_evalQueue;
 BugReportResult g_lastReport;
 int g_reportSeq = 0; // bumped per report, so the dialog waits for ITS result, not the last one
@@ -63,6 +65,7 @@ void BuildUi() {
 	g_symState = g_bridge.MakeSymbol("state");
 	g_built = g_host != nullptr;
 	g_lastState.clear(); // force a push
+	g_pushedAt = {};
 }
 
 std::string StateJson() {
@@ -171,10 +174,11 @@ void Handle(const std::string& line) {
 	}
 }
 
-void PollCommands() {
-	if (!g_host || g_symCmd < 0) return;
+// True when a command was handled.
+bool PollCommands() {
+	if (!g_host || g_symCmd < 0) return false;
 	const std::string queued = g_bridge.GetAttributeString(g_host, g_symCmd, "");
-	if (queued.empty()) return;
+	if (queued.empty()) return false;
 	g_bridge.SetAttributeString(g_host, g_symCmd, "");
 	std::istringstream iss(queued);
 	std::string line;
@@ -182,6 +186,7 @@ void PollCommands() {
 		while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
 		if (!line.empty()) Handle(line);
 	}
+	return true;
 }
 
 } // namespace
@@ -217,8 +222,12 @@ void Community_RunMainThreadFrame() {
 	g_host = FindHost();
 	if (!g_host) { g_built = g_buildAttempted = false; return; }
 	HcTrackerFeed_Tick();
-	PollCommands();
-	PushState();
+	const bool handled = PollCommands();
+	const auto now = std::chrono::steady_clock::now();
+	if (handled || now - g_pushedAt >= std::chrono::milliseconds(250)) {
+		g_pushedAt = now;
+		PushState();
+	}
 }
 
 void Community_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {

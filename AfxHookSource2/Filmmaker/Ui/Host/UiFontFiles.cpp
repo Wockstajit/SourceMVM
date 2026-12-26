@@ -29,7 +29,9 @@ fs::path FindFontsFolder() {
 	fs::path dir = fs::path(process);
 	for (int up = 0; up < 5 && !dir.empty(); ++up) {
 		const fs::path candidate = dir / L"csgo" / L"panorama" / L"fonts";
-		if (fs::is_regular_file(candidate / L"stratum2-regular.otf", ec)) return candidate;
+		// Current CS2 builds pack Stratum2 into stratum2.uifont, so Noto alone also marks the folder.
+		if (fs::is_regular_file(candidate / L"stratum2-regular.otf", ec)
+			|| fs::is_regular_file(candidate / L"notosans-regular.ttf", ec)) return candidate;
 		const fs::path parent = dir.parent_path();
 		if (parent == dir) break;
 		dir = parent;
@@ -94,8 +96,15 @@ bool LoadFontSources(FontSources& out, std::string& folder) {
 		load(name, f);
 		if (f.Valid()) out.fallbacks.push_back(std::move(f));
 	}
-	MvmDebugLog_LinefAlways("nativeui.fonts", "read %d font files (%.1f MB) from %s in %llu ms", files,
-		(double)bytes / (1024.0 * 1024.0), folder.c_str(), GetTickCount64() - t0);
+	const bool stratum = out.regular.Valid();
+	if (!stratum) {
+		FontFile notoBold;
+		load(L"notosans-bold.ttf", notoBold);
+		UseNotoFaces(out, std::move(notoBold));
+	}
+	MvmDebugLog_LinefAlways("nativeui.fonts", "read %d font files (%.1f MB) from %s in %llu ms, text face %s", files,
+		(double)bytes / (1024.0 * 1024.0), folder.c_str(), GetTickCount64() - t0,
+		stratum ? "Stratum2" : out.Valid() ? "Noto Sans (no loose Stratum2)" : "ImGui default");
 	return out.Valid();
 }
 

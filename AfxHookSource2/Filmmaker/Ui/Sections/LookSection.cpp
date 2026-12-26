@@ -9,6 +9,7 @@
 // ConfigHudLightingTabJs.h, ConfigHudWeatherSkyTabJs.h, ConfigHudEventFxJs.h) with the same controls
 // and the same console lines. The tab footer (Keep between demos, RESET LOOK) closes the inspector.
 
+#include "EffectsButtonRow.h"   // ConfirmRow
 #include "LookScene.h"
 #include "LookUi.h"
 
@@ -205,12 +206,75 @@ public:
 		const float rw = ButtonWidth(T("Reset"));
 		// Event FX's Reset is off while Event FX is; every other card's Reset always runs.
 		const bool resetOk = card != kEventFx || c.m.look.eventFx.on;
-		if (Button("reset", Rect(x - rw, y, x, y + h), T("Reset"), ButtonKind::Quiet, resetOk)) ResetCard(c, card);
+		if (Button("reset", Rect(x - rw, y, x, y + h), T("Reset"), ButtonKind::Quiet, resetOk)) {
+			// Event FX's Reset removes the placed effects, so it asks first (at the top of the inspector).
+			if (card == kEventFx && !c.m.look.eventFx.presets.empty()) c.Flag("config.look.confirmfx", false) = true;
+			else ResetCard(c, card);
+		}
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	int Tabs(PanelCtx& c, const InspectorTab*& out) override {
+		static const InspectorTab presets[] = {
+			{ TX("Saved presets"), "config.look.presets.saved" },
+			{ TX("Starting looks"), "config.look.presets.looks" },
+		};
+		static const InspectorTab color[] = {
+			{ TX("Color"), "config.look.looks.color" },
+			{ TX("Lens"), "config.look.looks.lens" },
+		};
+		static const InspectorTab sky[] = {
+			{ TX("Sun & sky"), "config.look.sky.sun" },
+			{ TX("Moon"), "config.look.sky.moon" },
+			{ TX("Clouds"), "config.look.sky.clouds" },
+		};
+		static const InspectorTab light[] = {
+			{ TX("Light"), "config.look.light.light" },
+			{ TX("Shadows"), "config.look.light.shadows" },
+			{ TX("Exposure"), "config.look.light.exposure" },
+		};
+		static const InspectorTab fog[] = {
+			{ TX("Fog"), "config.look.fog.fog" },
+			{ TX("Ground fog"), "config.look.fog.ground" },
+		};
+		static const InspectorTab weather[] = {
+			{ TX("General"), "config.look.wx.general" },
+			{ TX("Rain"), "config.look.wx.rain" },
+			{ TX("Snow"), "config.look.wx.snow" },
+			{ TX("Sand"), "config.look.wx.sand" },
+			{ TX("Storm"), "config.look.wx.storm" },
+		};
+		static const InspectorTab sun[] = {
+			{ TX("Time of day"), "config.look.sun.tod" },
+			{ TX("Sun"), "config.look.sun.sun" },
+		};
+		static const InspectorTab skybox[] = {
+			{ TX("Skybox"), "config.look.skybox.skybox" },
+			{ TX("Orientation"), "config.look.skybox.orient" },
+			{ TX("Clouds"), "config.look.skybox.clouds" },
+		};
+		switch (Selected(c)) {
+		case kPresets: out = presets; return 2;
+		case kColor: out = color; return 2;
+		case kSky: out = sky; return 3;
+		case kLighting: out = light; return 3;
+		case kFog: out = fog; return 2;
+		case kWeather: out = weather; return 5;
+		case kSun: out = sun; return 2;
+		case kSkybox: out = skybox; return 3;
+		default: out = nullptr; return 0;
+		}
+	}
+
 	void Inspector(PanelCtx& c, Column& col) override {
 		const int card = Selected(c);
+		bool& fxReset = c.Flag("config.look.confirmfx", false);
+		if (card != kEventFx || c.m.look.eventFx.presets.empty()) fxReset = false;
+		if (fxReset) {
+			const int r = ConfirmRow(col, "fxreset", T("Remove all placed effects?"), T("Reset"));
+			if (r == 1) ResetCard(c, card);
+			if (r != 0) fxReset = false;
+		}
 		switch (card) {
 		case kPresets: PresetsCard(c, col); break;
 		case kColor: ColorCard(c, col); break;
@@ -271,7 +335,7 @@ private:
 		const int placed = m.objectCount + m.placedCount;
 		if (Button("resetlook", row, T("Reset the whole look"), ButtonKind::Danger)) {
 			// A reset that would also take away the objects placed asks first.
-			if (placed > 0 && !s.resetArmed) s.resetArmed = true;
+			if (placed > 0) s.resetArmed = true;   // only "Reset everything" below confirms
 			else ResetAll(c);
 		}
 		if (s.resetArmed) {

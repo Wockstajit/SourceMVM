@@ -102,6 +102,12 @@ if ([double]::IsNaN($PaddingMetres) -or [double]::IsInfinity($PaddingMetres) -or
 
 $automation = Split-Path -Parent $PSScriptRoot
 $blenderExe = (Get-Item -LiteralPath $Blender).FullName
+# Check before recording: an older Blender only fails once CS2 has already captured the take.
+$blenderVersion = [regex]::Match((& $blenderExe --version | Out-String), '(?m)^Blender (\d+)\.\d+(\.\d+)?')
+if (-not $blenderVersion.Success) { throw "Could not read the Blender version from $blenderExe." }
+if ([int]$blenderVersion.Groups[1].Value -lt 5) {
+    throw "Blender export needs Blender 5.0 or newer, but $blenderExe is $($blenderVersion.Value)."
+}
 $converter = (Get-Item -LiteralPath $Vrf).FullName
 $demoFile = (Get-Item -LiteralPath $Demo).FullName
 $netcon = Join-Path $automation 'netcon\cs2-netcon.ps1'
@@ -135,6 +141,14 @@ function Test-ExportCanceled {
     return $env:SOURCEMVM_EXPORT_CANCEL -and (Test-Path -LiteralPath $env:SOURCEMVM_EXPORT_CANCEL)
 }
 
+# A folder listing can report a stale size for a file the game still has open, so ask the file itself.
+function Get-OpenFileLength([string]$Path) {
+    try {
+        $file = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+        try { $file.Length } finally { $file.Dispose() }
+    } catch { 0 }
+}
+
 function Close-ExportReplay {
     if ($NativeCapture -or $UseRunningGame -or $ResumeCapture -or $recording) { return }
     $processFile = Join-Path $takeRoot 'session\launch\process-id.txt'
@@ -166,7 +180,8 @@ if ($ResumeCapture -or $NativeCapture) {
     if ($takes.Count -ne 1) { throw 'Expected exactly one completed recording for this output.' }
     $take = $takes[0]
     $metadata = Join-Path $take.FullName 'manifest.json'
-    $done = Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json
+    # The recorder writes UTF-8 without a BOM, which Windows PowerShell would read as ANSI.
+    $done = Get-Content -LiteralPath $metadata -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($NativeCapture) {
         if (-not $done.demo -or [IO.Path]::GetFullPath($done.demo) -ine $demoFile -or
             $done.width -ne $Width -or $done.height -ne $Height -or $done.status -ne 'completed') {
@@ -239,6 +254,7 @@ try {
         $recording = $true
         $done = $null
         $cancelRequested = $false
+        $recordedBytes = 0
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
         do {
             Start-Sleep -Seconds 1
@@ -250,7 +266,13 @@ try {
             if ($take) {
                 $metadata = Join-Path $take.FullName 'manifest.json'
                 if (Test-Path -LiteralPath $metadata) {
-                    try { $done = Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json } catch { $done = $null }
+                    try { $done = Get-Content -LiteralPath $metadata -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $done = $null }
+                }
+                # The limit is time without progress, so a long clip that is still recording keeps going.
+                $size = Get-OpenFileLength (Join-Path $take.FullName 'scene.jsonl')
+                if ($size -gt $recordedBytes) {
+                    $recordedBytes = $size
+                    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
                 }
             } elseif ((Send-Cs2 @('mirv_filmmaker render status')) -match 'job active\s*:\s*no') {
                 $recording = $false
@@ -260,7 +282,7 @@ try {
 
         if (-not $done -or $done.status -eq 'rendering') {
             $null = Send-Cs2 @('mirv_filmmaker render cancel')
-            throw "Capture timed out. Requested a safe stop. Check $takeRoot for partial frames."
+            throw "The recording made no progress for $TimeoutSeconds seconds. Requested a safe stop. Check $takeRoot for partial frames."
         }
     }
     $recording = $false
@@ -277,7 +299,8 @@ try {
     $readHeader = $false
     foreach ($line in [IO.File]::ReadLines((Join-Path $take.FullName $done.sceneData))) {
         if (-not $readHeader) { $readHeader = $true; continue }
-        $identity = [regex]::Match($line, '^\{"frame":([0-9]+),"tick":([0-9]+),"viewedSteamId":"([0-9]+)"')
+        # A frame has no viewedSteamId while the camera watches a bot or nobody. Only a POV take needs one.
+        $identity = [regex]::Match($line, '^\{"frame":([0-9]+),"tick":([0-9]+)(?:,"viewedSteamId":"([0-9]+)")?')
         if (-not $identity.Success -or [int]$identity.Groups[1].Value -ne $frameIndex -or
             ($WorkspaceCamera -eq 'pov' -and $identity.Groups[3].Value -ne $SteamId)) {
             throw "The recorded POV could not be verified at frame $frameIndex. See $metadata."
@@ -310,6 +333,8 @@ try {
         } else {
             Write-Warning 'The demo smoke journal could not be read. The captured effects layer remains available.'
         }
+    } else {
+        Write-Warning "Smoke, fire and breakable props are missing from this scene: $smokeReader was not found. Reinstall the CS2 runtime to add them."
     }
     if (Test-ExportCanceled) { throw 'Export canceled before import.' }
     $script = Join-Path (Split-Path -Parent $automation) 'Python\blender\blender_take.py'

@@ -7,6 +7,7 @@
 #include "NativeUiHost.h"
 
 #include "UiEconImages.h"
+#include "ModelStage.h"
 #include "UiFontFiles.h"
 #include "UiInput.h"
 #include "UiLanguageTable.h"
@@ -28,11 +29,14 @@
 #include "../../Localization/Localization.h"
 #include "../../MouseCapture.h"
 #include "../../MvmTest.h"                   // MvmTest_CanUseMenu: the Live context
+#include "../../WorldReady.h"                // nothing of ours over a loading screen
 #include "../../SceneEditor/SceneEditor.h"   // its own cursor while it is on (G flies)
+#include "../../Takes/Takes.h"               // JoinedMatch: past the team choice
 #include "../../Movie/GraphExpHost.h"    // the graph model for the timeline's Graph view
 #include "../../Render/WorkspacePreview.h"
 #include "../../Render/RenderBlender.h"
 #include "../../Window/WindowResize.h"
+#include "../../../UiInputGate.h"            // CS2's pause menu: our UI hides under it
 #include "../../../WindowInputHooks.h"
 
 #include "../../../../Shared/AfxConsole.h"
@@ -129,7 +133,9 @@ std::atomic<bool> g_inDemo{ false };
 // was last picked in a demo.
 std::atomic<bool> g_inLive{ false };
 std::atomic<bool> g_liveCursor{ false };
-std::atomic<bool> g_openWhenLive{ false }; // `mvm_test start <map>`: open once the match is up
+// `mvm_test start <map>`: open once the match is up. AfterLoad first waits for the old map to go.
+enum OpenWhenLive : int { kNoOpen = 0, kAfterLoad, kOnceIn };
+std::atomic<int> g_openWhenLive{ kNoOpen };
 std::atomic<int> g_workspace{ 0 };
 
 void SyncFlags() {
@@ -144,9 +150,12 @@ bool DemoPlaying() {
 	return false;
 }
 
+// The engine names the level and reports a demo seconds before the loading screen is gone, so neither
+// counts until the world shows (WorldReady.h).
 Ui::ShellModel::Context CurrentContext() {
+	if (!WorldReady()) return Ui::ShellModel::Context::None;
 	if (DemoPlaying()) return Ui::ShellModel::Context::Demo;
-	if (MvmTest_CanUseMenu()) return Ui::ShellModel::Context::Live;
+	if (MvmTest_CanUseMenu() && Takes::JoinedMatch()) return Ui::ShellModel::Context::Live; // not over the team choice
 	return Ui::ShellModel::Context::None;
 }
 
@@ -232,6 +241,7 @@ void EnsureContext() {
 	pio.Platform_SetClipboardTextFn = &SetClipboard;
 	QueryPerformanceCounter(&h.lastQpc);
 	Ui::EconImages_Install();
+	Ui::ModelStage_Install();
 	MvmDebugLog_LinefAlways("nativeui", "ImGui %s context created", IMGUI_VERSION);
 }
 
@@ -408,6 +418,7 @@ void Snapshot(ImDrawData* data, float displayW, float displayH) {
 			}
 		}
 	}
+	Ui::ModelStage_FillShot(s);
 	h.lastVertices = (uint32_t)s.vertices.size();
 	h.lastCmds = (uint32_t)s.cmds.size();
 	renderer.Publish();
@@ -544,7 +555,11 @@ void NativeUi_MainThreadFrame() {
 	// Where the UI runs: a demo (the editor), an offline private match (the test layout, Config's
 	// sections only) or neither (the shell is told nothing is open; the HUDs still draw). A UI left
 	// open in one context does not carry into the other: the user opens the one they want there.
-	const Ui::ShellModel::Context ctx = CurrentContext();
+	//
+	// CS2's pause menu covers the world like a loading screen does: nothing of ours draws over it, the
+	// picture goes back to the full window, and the UI is as it was once the menu closes.
+	const bool paused = UiInputGate_PauseMenuOpen();
+	const Ui::ShellModel::Context ctx = paused ? Ui::ShellModel::Context::None : CurrentContext();
 	const bool demo = ctx == Ui::ShellModel::Context::Demo;
 	const bool live = ctx == Ui::ShellModel::Context::Live;
 	{
@@ -554,10 +569,41 @@ void NativeUi_MainThreadFrame() {
 				ApplyOpen(false, NativeUiWorkspace::Keep, demo ? "context: demo" : "context: private match");
 			s_lastReal = ctx;
 		}
-		if (live && g_openWhenLive.exchange(false)) ApplyOpen(true, NativeUiWorkspace::Keep, "private match up (mvm_test start)");
-		else if (demo) g_openWhenLive.store(false);
+		if (!WorldReady()) {
+			int waiting = kAfterLoad;
+			g_openWhenLive.compare_exchange_strong(waiting, kOnceIn);
+		} else if (live && g_openWhenLive.load() == kOnceIn) {
+			g_openWhenLive.store(kNoOpen);
+			ApplyOpen(true, NativeUiWorkspace::Keep, "private match up (mvm_test start)");
+		} else if (demo) {
+			int waiting = kOnceIn;
+			g_openWhenLive.compare_exchange_strong(waiting, kNoOpen);
+		}
+	}
+	{
+		// Closing the menu in a private match, whichever way, puts the player back in their own eyes with
+		// the mouse. The Scene Editor's free camera is only of use with its cards up, and left on it had no
+		// visible way out (user report 2026-12-25).
+		static bool s_liveOpen = false;
+		const bool liveOpen = live && h.state.open;
+		if (s_liveOpen && !liveOpen && live && SceneEditor::Enabled()) {
+			MvmDebugLog_LinefAlways("nativeui", "menu closed: scene editor off, back to the player's view");
+			SceneEditor::SetEnabled(false);
+		}
+		s_liveOpen = liveOpen;
 	}
 	const bool liveCursor = live && LiveCursorEffective();
+	{
+		// The menu takes the mouse with a button held (G or Insert while shooting): the release may never
+		// reach the game, so its buttons are let go here.
+		static bool s_menuHadMouse = false;
+		const bool menuHasMouse = liveCursor && h.state.open;
+		if (menuHasMouse && !s_menuHadMouse && g_pEngineToClient) {
+			g_pEngineToClient->ExecuteClientCmd(0, "-attack", true);
+			g_pEngineToClient->ExecuteClientCmd(0, "-attack2", true);
+		}
+		s_menuHadMouse = menuHasMouse;
+	}
 
 	// The camera holds the mouse (free cam steered with it), or in a private match the mouse aims the
 	// player (G): no pointer for the UI.
@@ -573,6 +619,7 @@ void NativeUi_MainThreadFrame() {
 		Ui::FillModel(h.model, shows ? h.state.section[ws].c_str() : nullptr);
 	}
 	h.model.shell.context = ctx;
+	h.model.shell.worldCovered = paused || !WorldReady();
 	h.model.shell.liveCursor = liveCursor;
 	g_inDemo.store(demo, std::memory_order_relaxed);
 	g_inLive.store(live, std::memory_order_relaxed);
@@ -584,7 +631,10 @@ void NativeUi_MainThreadFrame() {
 	GraphExpHostRef().SetUiModel(demo && userOpen && h.model.timeline.view == Ui::TimelineModel::View::Graph);
 
 	ImGui::NewFrame();
+	const unsigned long long drawFrom = GetTickCount64();
 	h.shell.Frame(h.model, h.actions, h.state);
+	if (const unsigned long long ms = GetTickCount64() - drawFrom; ms > 30)
+		MvmDebugLog_LinefAlways("nativeui.slow", "drawing the UI took %llu ms", ms);
 	if (demo && h.shell.Visible() && h.state.workspace == Ui::Workspace::Render && !h.model.render.jobActive) {
 		// Keep export guides off movie frames and out of unrelated workspaces.
 		const bool framedNow = h.shell.Visible() && h.shell.GameFramed();
@@ -759,13 +809,7 @@ void NativeUi_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* c
 		if (0 == _stricmp(a3, "ui")) next = true;
 		else if (0 == _stricmp(a3, "game")) next = false;
 		else if (*a3 && 0 != _stricmp(a3, "toggle")) { advancedfx::Warning("%s ui mouse ui|game|toggle\n", cmd); return; }
-		if (SceneEditor::Enabled()) {
-			SceneEditor::SetCursor(next);
-			if (next) MouseCapture_ReleaseForUi("native ui live: mouse ui (scene editor)");
-			else MouseCapture_TakeForCamera("native ui live: mouse game (scene editor)");
-		} else {
-			NativeUi_SetLiveCursor(next);
-		}
+		NativeUi_SetLiveCursor(next);
 		advancedfx::Message("native UI: private match, mouse %s\n", next ? "ui" : "game");
 		return;
 	} else if (0 == _stricmp(verb, "close")) {
@@ -855,11 +899,16 @@ void NativeUi_ToggleLiveCursor() {
 	MvmDebugLog_LinefAlways("nativeui", "private match: mouse %s (G)", next ? "ui" : "game");
 }
 
-void NativeUi_OpenWhenLive() { g_openWhenLive.store(true); }
+void NativeUi_OpenWhenLive(bool afterLoad) { g_openWhenLive.store(afterLoad ? kAfterLoad : kOnceIn); }
 
 void NativeUi_SetLiveCursor(bool ui) {
-	if (g_liveCursor.load(std::memory_order_relaxed) == ui) return;
-	g_liveCursor.store(ui, std::memory_order_relaxed);
+	if (LiveCursorEffective() == ui) return;
+	if (SceneEditor::Enabled()) {
+		SceneEditor::SetCursor(ui);
+		if (!ui) MouseCapture_TakeForCamera("native ui live: mouse game (scene editor)");
+	} else {
+		g_liveCursor.store(ui, std::memory_order_relaxed);
+	}
 	if (ui) MouseCapture_ReleaseForUi("native ui live: mouse ui");
 	MvmDebugLog_LinefAlways("nativeui", "private match: mouse %s", ui ? "ui" : "game");
 }
@@ -868,7 +917,12 @@ bool NativeUi_WantsKeyboard() { return Ui::InputStatus().wantText; }
 
 // ----------------------------------------------------------------------------------- render thread
 
-void NativeUi_RenderFrame(ID3D11Device* device, IDXGISwapChain* swapChain) { Ui::RendererRef().Render(device, swapChain); }
+void NativeUi_RenderFrame(ID3D11Device* device, IDXGISwapChain* swapChain) {
+	// The main thread stands still for seconds while a map loads: its last frame of UI must not stay
+	// painted over the loading screen until it runs again.
+	if (!WorldReady() || UiInputGate_PauseMenuOpen()) return;
+	Ui::RendererRef().Render(device, swapChain);
+}
 
 void NativeUi_EndDevice() { Ui::RendererRef().EndDevice(); }
 

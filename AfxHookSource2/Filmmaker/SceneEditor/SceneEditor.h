@@ -49,6 +49,14 @@ struct View {
 	bool dragging = false, dragTurn = false;
 	std::vector<Track> tracks;
 
+	bool pathMode = false;                 // the gizmo reshapes the walk instead of moving the whole take
+	bool pathEditable = false;             // the selected track is a recorded walk
+	int pathBends = 0;                     // how many points of it were pulled aside
+	float pathFastest = 0.f;               // units a second, where the pulled walk is fastest
+	struct PathMark { Pt at; bool selected = false; };
+	std::vector<Pt> pathLine;              // the walk on screen (Path mode)
+	std::vector<PathMark> pathMarks;       // its pulled points
+
 	bool gizmoValid = false;               // the selected track's arrows and yaw ring
 	Pt gizmoOrigin, gizmoAxes[3];
 	std::vector<Pt> gizmoYawRing;
@@ -68,13 +76,18 @@ void Snapshot(View& v);
 bool CatalogRequested();
 
 void RunCommand(int argc, advancedfx::ICommandArgs *args, const char *cmd);
-void RunMainThreadFrame();
+// menuUp: the Config menu is open. The bots' walks show in the world then, and while flying, with or
+// without the editor on.
+void RunMainThreadFrame(bool menuUp);
 void Shutdown();
 
 bool Available();
 bool Enabled();
 void SetEnabled(bool enabled);
 void Toggle();
+// The way back from every other view in a private match: the editor and its free camera off, the view
+// from behind off, the player's own eyes.
+void BackToMyView();
 
 bool WantsCursor();
 void SetCursor(bool cursor);

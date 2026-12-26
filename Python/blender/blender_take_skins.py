@@ -15,7 +15,8 @@ Nothing here knows a paint style. The shader source, the parameter defaults and 
 from the game, so a style works when every statement and function its shader uses is implemented
 below. Anything else raises Unsupported and the model keeps its plain material.
 
-Not rebuilt: stickers, charms, the pearlescent and glitter lighting terms, and a paint's own normal map.
+Stickers, charms, name tags and StatTrak are drawn afterwards by blender_take_items.py.
+Not rebuilt: the pearlescent and glitter lighting terms, and a paint's own normal map.
 """
 
 import hashlib
@@ -38,12 +39,18 @@ class Unsupported(ValueError):
     """The finish needs something that is not rebuilt. The model keeps its plain material."""
 
 
+def why(reason):
+    """A note's reason. An unexpected error needs its type: a KeyError's text is only the key."""
+    return str(reason) if isinstance(reason, Unsupported) else f"{type(reason).__name__}: {reason}"
+
+
 # ---------------------------------------------------------------------------------------------
 # Game text formats
 # ---------------------------------------------------------------------------------------------
 
 _KV3_TOKEN = re.compile(
-    r'\s*(?:<!--.*?-->\s*)*(?:([{}\[\]=,])|(?:[A-Za-z_]\w*:)?"((?:[^"\\]|\\.)*)"|([^\s{}\[\]=,"]+))', re.S)
+    r'\s*(?:<!--.*?-->\s*)*(?:([{}\[\]=,])|"""(.*?)"""|(?:[A-Za-z_]\w*:)?"((?:[^"\\]|\\.)*)"'
+    r'|(#\[[^\]]*\]|[^\s{}\[\]=,"]+))', re.S)
 
 
 def parse_kv3(text):
@@ -65,7 +72,7 @@ def parse_kv3(text):
                 key = token()
                 if key.group(1) == '}':
                     return result
-                name = key.group(2) if key.group(2) is not None else key.group(3)
+                name = key.group(3) if key.group(3) is not None else key.group(4)
                 if name is None or token().group(1) != '=':
                     raise ValueError("Malformed KeyValues3 object.")
                 result[name] = value(token())
@@ -77,10 +84,13 @@ def parse_kv3(text):
                     return result
                 if item.group(1) != ',':
                     result.append(value(item))
+        # A triple-quoted string, such as a model's embedded key values, is taken as it is.
         if match.group(2) is not None:
+            return match.group(2)
+        if match.group(3) is not None:
             return re.sub(r'\\(.)', lambda escaped: {'n': '\n', 't': '\t'}.get(escaped.group(1), escaped.group(1)),
-                          match.group(2))
-        word = match.group(3)
+                          match.group(3))
+        word = match.group(4)
         if word is None:
             raise ValueError("Malformed KeyValues3 value.")
         if word in ('true', 'false'):
@@ -1333,6 +1343,19 @@ class GameAssets:
             raise Unsupported(f"{resource} could not be read from the installed game")
         return found[0]
 
+    def sticker_markup(self, model):
+        """A weapon model's own list of sticker positions, empty for a model that has none."""
+        info = self.document(model.removesuffix('_c')).get("m_modelInfo") or {}
+        text = info.get("m_keyValueText") or ""
+        return (parse_kv3(text).get("StickerMarkup") or []) if text.strip() else []
+
+    def material_text(self, resource):
+        """The material as Source 2 Viewer writes it, which spells out its dynamic expressions."""
+        resource = resource.replace('\\', '/')
+        folder = self.cache / "materials" / self.key(resource)
+        return self._extract(self.package, resource + "_c", folder, ("*.vmat",)).read_text(encoding="utf-8",
+                                                                                          errors="replace")
+
     def items_game(self):
         if self._items is None:
             resource = "scripts/items/items_game.txt"
@@ -1340,12 +1363,16 @@ class GameAssets:
             self._items = file.read_text(encoding="utf-8", errors="replace")
         return self._items
 
+    def image_file(self, resource, raw=False):
+        """The texture as an image file. `raw` keeps the stored channels, without undoing their packing."""
+        resource = resource.replace('\\', '/')
+        folder = self.cache / "textures" / (self.key("raw", resource) if raw else self.key(resource))
+        return self._extract(self.package, resource + "_c", folder, ("*.png", "*.exr", "*.tga", "*.jpg"), raw=raw)
+
     def pixels(self, resource):
         resource = resource.replace('\\', '/')
         if resource not in self.textures:
-            folder = self.cache / "textures" / self.key(resource)
-            file = self._extract(self.package, resource + "_c", folder, ("*.png", "*.exr", "*.tga", "*.jpg"))
-            self.textures[resource] = np.asarray(self.read_image(file), dtype=np.float32)
+            self.textures[resource] = np.asarray(self.read_image(self.image_file(resource)), dtype=np.float32)
         return self.textures[resource]
 
     def glove_pixels(self, resource):
@@ -1572,9 +1599,9 @@ def apply_finishes(roots, assets, size=DEFAULT_SIZE, progress=None):
                         if baked and baked.get("unrolled"):
                             notes.append(f"{root.name}: {baked['kit']} on {material.name} is painted without its random "
                                          "placement, because the game's second seed is not recorded")
-                except Unsupported as reason:
+                except Exception as reason:  # One odd recipe must not end the export.
                     made[key] = None
-                    notes.append(f"{root.name}: paint kit {finish['paintKit']} was not rebuilt ({reason})")
+                    notes.append(f"{root.name}: paint kit {finish['paintKit']} was not rebuilt ({why(reason)})")
                 if made[key] is not None:
                     slot.link = 'OBJECT'
                     slot.material = made[key]

@@ -39,6 +39,9 @@ SE::Cue MakeCue(int start, int dur, const char* clip, const char* name, bool loo
 	return c;
 }
 
+// How far the walk's one pulled point was dragged, and where that drag began.
+float s_pullX = 0.0f, s_pullY = 0.08f, s_grabX = 0.0f, s_grabY = 0.0f;
+
 // Where each track's badge and dot sit over the board's picture, and the selected one's gizmo.
 void Project(SE& se) {
 	static const float spots[][2] = { { 0.34f, 0.62f }, { 0.55f, 0.58f }, { 0.72f, 0.66f }, { 0.46f, 0.70f }, { 0.62f, 0.52f } };
@@ -61,6 +64,22 @@ void Project(SE& se) {
 		for (int k = 0; k < 32; ++k) {
 			const float a = (float)k * 6.2831853f / 32.0f;
 			se.trackGizmo.yawRing.push_back(P(o.x + std::cos(a) * 0.05f, o.y + 0.04f + std::sin(a) * 0.02f));
+		}
+	}
+	// The selected take's walk: a curve through its dot, with the points a drag pulled aside.
+	se.pathLine.clear();
+	se.pathMarks.clear();
+	se.pathEditable = false;
+	if (const SE::Track* t = se.SelectedTrack()) {
+		se.pathEditable = !t->placedActor;
+		if (se.pathMode && se.pathEditable) {
+			const SE::Pt o = t->scrubScreen;
+			for (int k = 0; k <= 40; ++k) {
+				const float f = (float)k / 40.0f, bump = std::exp(-(f - 0.7f) * (f - 0.7f) * 60.0f);
+				se.pathLine.push_back(P(o.x - 0.12f + 0.3f * f + (se.pathBends ? s_pullX * bump : 0.0f),
+					o.y + 0.03f + 0.05f * std::sin(f * 5.0f) + (se.pathBends ? s_pullY * bump : 0.0f)));
+			}
+			if (se.pathBends) se.pathMarks.push_back({ se.pathLine[28], se.pathSelected });
 		}
 	}
 	// The selected track's height curve: a hop in the middle.
@@ -115,6 +134,7 @@ void InitSceneEditor(Model& m) {
 	SE& se = m.sceneEditor;
 	se = SE();
 	se.available = true;
+	se.sceneSaved = true;
 	se.enabled = true;
 	se.cursor = true;
 	se.loop = true;
@@ -177,6 +197,8 @@ bool SimulateSceneEditor(Model& m, const std::string& line) {
 	const std::vector<std::string> t = Words(line);
 	if (t.size() >= 4 && t[0] == "mirv_filmmaker" && t[1] == "takes" && (t[2] == "save" || t[2] == "load")) {
 		se.status = t[2] == "save" ? "saved scene" : "loaded scene";
+		if (t[2] == "save") se.sceneSaved = true;
+		se.takesUnsaved = false;
 		return true;
 	}
 	if (t.size() < 2 || t[0] != "mirv_filmmaker" || t[1] != "sceneeditor") return false;
@@ -186,7 +208,27 @@ bool SimulateSceneEditor(Model& m, const std::string& line) {
 	else if (sub == "toggle") se.enabled = !se.enabled && se.available;
 	else if (sub == "cursor") se.cursor = t.size() > 3 ? (t[3] == "on" || t[3] == "1") : !se.cursor;
 	else if (sub == "flycam") se.flyCam = t.size() > 3 && t[3] == "toggle" ? !se.flyCam : !(t.size() > 3 && (t[3] == "off" || t[3] == "0"));
-	else if (sub == "mode") se.rotate = t.size() > 3 && t[3] == "rotate";
+	else if (sub == "mode") {
+		se.rotate = t.size() > 3 && t[3] == "rotate";
+		se.pathMode = t.size() > 3 && t[3] == "path";
+		se.pathSelected = false;
+	} else if (sub == "path") {
+		const std::string what = t.size() > 3 ? t[3] : "";
+		if (what == "grab") {
+			s_grabX = F(t, 4) - (se.pathBends ? s_pullX : 0.0f);
+			s_grabY = F(t, 5) - (se.pathBends ? s_pullY : 0.0f);
+			se.dragging = true;
+			se.pathSelected = se.pathBends > 0;
+		} else if (what == "drag" && se.dragging) {
+			s_pullX = F(t, 4) - s_grabX;
+			s_pullY = F(t, 5) - s_grabY;
+			se.pathBends = 1;
+			se.pathSelected = true;
+			se.pathFastest = 190.0f + 900.0f * std::hypot(s_pullX, s_pullY);
+			se.takesUnsaved = true;
+		} else if (what == "release") se.dragging = false;
+		else if (what == "remove" || what == "clear") { se.pathBends = 0; se.pathSelected = false; se.pathFastest = 0.0f; }
+	}
 	else if (sub == "view") se.graphView = t.size() > 3 && t[3] == "graph";
 	else if (sub == "channel") {
 		const std::string ch = t.size() > 3 ? t[3] : "";
@@ -285,6 +327,8 @@ bool SimulateSceneEditor(Model& m, const std::string& line) {
 	} else if (sub == "catalog" || sub == "status") {
 		// The catalog is already filled.
 	} else return false;
+	for (const char* edit : { "offset", "resetoffset", "snapfloor", "delay", "enable", "team", "holdfire", "delete", "cue", "placeactor" })
+		if (sub == edit) se.takesUnsaved = true;
 	Project(se);
 	return true;
 }

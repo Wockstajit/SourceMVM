@@ -33,7 +33,7 @@ template <class T> void SafeRelease(T*& p) {
 	if (p) { p->Release(); p = nullptr; }
 }
 
-// One source, six entry points. Everything works in the back buffer's own encoding (as the game
+// One source, seven entry points. Everything works in the back buffer's own encoding (as the game
 // stored it), like a browser's backdrop-filter, so the UI's sRGB colours blend as designed.
 const char kShaderSource[] = R"HLSL(
 cbuffer Cb : register(b0) {
@@ -334,6 +334,15 @@ struct Renderer::Impl {
 	uint64_t fontVersion = 0;
 	struct Image { ID3D11ShaderResourceView* srv = nullptr; uint64_t version = 0; };
 	std::unordered_map<uint64_t, Image> images;
+	struct Kept {
+		ID3D11Texture2D* tex = nullptr;
+		ID3D11RenderTargetView* rtv = nullptr;
+		ID3D11ShaderResourceView* srv = nullptr;
+		int w = 0, h = 0;
+		void Release() { SafeRelease(srv); SafeRelease(rtv); SafeRelease(tex); w = h = 0; }
+	};
+	std::unordered_map<uint64_t, Kept> shots;
+	uint64_t lastShot = 0;
 	uint64_t texVersion = 0;
 
 	// The backdrop: the back buffer copied whole, then shrunk and blurred between two targets
@@ -375,6 +384,8 @@ struct Renderer::Impl {
 		fontVersion = 0;
 		for (auto& kv : images) SafeRelease(kv.second.srv);
 		images.clear();
+		for (auto& kv : shots) kv.second.Release();
+		shots.clear();
 		texVersion = 0;
 		SafeRelease(white);
 		SafeRelease(sampler);
@@ -595,14 +606,14 @@ struct Renderer::Impl {
 	}
 
 	void FullscreenPass(ID3D11RenderTargetView* target, ID3D11ShaderResourceView* source, ID3D11PixelShader* ps, UINT w, UINT h,
-		const Constants& c) {
+		const Constants& c, const D3D11_RECT* only = nullptr) {
 		ID3D11ShaderResourceView* none = nullptr;
 		ctx->PSSetShaderResources(0, 1, &none);
 		ctx->OMSetRenderTargets(1, &target, nullptr);
 		D3D11_VIEWPORT vp = {};
 		vp.Width = (float)w; vp.Height = (float)h; vp.MaxDepth = 1.0f;
 		ctx->RSSetViewports(1, &vp);
-		D3D11_RECT sc = { 0, 0, (LONG)w, (LONG)h };
+		D3D11_RECT sc = only ? *only : D3D11_RECT{ 0, 0, (LONG)w, (LONG)h };
 		ctx->RSSetScissorRects(1, &sc);
 		WriteConstants(c);
 		ctx->PSSetShader(ps, nullptr, 0);
@@ -652,6 +663,17 @@ struct Renderer::Impl {
 		c.p1[1] = 1.0f / (float)bb.Height;
 		FullscreenPass(blurRtv[0], copySrv, psDown, w, h, c);
 
+		// What stands behind the panels only to be pictured is no part of the glass: the average already
+		// there takes its place, and the blur keeps filling it in from around it.
+		if (historyValid && s.hole[2] > s.hole[0] && s.hole[3] > s.hole[1]) {
+			const D3D11_RECT hole = {
+				std::clamp((LONG)std::floor((s.hole[0] * sx - x0) / 4.0f) - 1, 0L, (LONG)w), std::clamp((LONG)std::floor((s.hole[1] * sy - y0) / 4.0f) - 1, 0L, (LONG)h),
+				std::clamp((LONG)std::ceil((s.hole[2] * sx - x0) / 4.0f) + 1, 0L, (LONG)w), std::clamp((LONG)std::ceil((s.hole[3] * sy - y0) / 4.0f) + 1, 0L, (LONG)h) };
+			Constants fill = {};
+			fill.p1[0] = 1.0f; // PsBlur with radius 0: a copy
+			if (hole.right > hole.left && hole.bottom > hole.top) FullscreenPass(blurRtv[0], blurSrv[kHistory], psBlur, w, h, fill, &hole);
+		}
+
 		// The panels show this rect stretched to cover the screen (UiDraw.cpp SetBackdrop), so the
 		// blur is sized for the screen: about CSS blur(28px) at 1080p whatever the source rect is.
 		const float srcW = std::max(1.0f, s.backdropRect[2] - s.backdropRect[0]);
@@ -697,6 +719,39 @@ struct Renderer::Impl {
 		ID3D11ShaderResourceView* none = nullptr;
 		ctx->PSSetShaderResources(0, 1, &none);
 		return blurSrv[kHistory];
+	}
+
+	// Keeps the part of the frame a snapshot asked for. Right after BuildBackdrop, whose copy and
+	// full-screen pass state it uses.
+	bool TakeShot(const DrawSnapshot::Shot& q, const DrawSnapshot& s) {
+		if (q.w < 1 || q.h < 1 || q.w > 4096 || q.h > 4096) return false;
+		Kept& k = shots[q.texture];
+		if (!k.tex || k.w != q.w || k.h != q.h) {
+			k.Release();
+			D3D11_TEXTURE2D_DESC d = {};
+			d.Width = (UINT)q.w; d.Height = (UINT)q.h; d.MipLevels = 0; d.ArraySize = 1; d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
+			d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+			d.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+			if (FAILED(device->CreateTexture2D(&d, nullptr, &k.tex)) || FAILED(device->CreateRenderTargetView(k.tex, nullptr, &k.rtv))
+				|| FAILED(device->CreateShaderResourceView(k.tex, nullptr, &k.srv))) {
+				k.Release();
+				return false;
+			}
+			k.w = q.w; k.h = q.h;
+		}
+		Constants c = {};
+		c.p0[0] = q.rect[0] / s.displayW; c.p0[1] = q.rect[1] / s.displayH;
+		c.p0[2] = q.rect[2] / s.displayW; c.p0[3] = q.rect[3] / s.displayH;
+		c.p1[0] = (c.p0[2] - c.p0[0]) / (float)q.w * 0.25f; // four taps inside each kept pixel
+		c.p1[1] = (c.p0[3] - c.p0[1]) / (float)q.h * 0.25f;
+		FullscreenPass(k.rtv, copySrv, psDown, (UINT)q.w, (UINT)q.h, c);
+		ID3D11ShaderResourceView* none = nullptr;
+		ID3D11RenderTargetView* noTarget = nullptr;
+		ctx->PSSetShaderResources(0, 1, &none);
+		ctx->OMSetRenderTargets(1, &noTarget, nullptr);
+		ctx->GenerateMips(k.srv);
+		return true;
 	}
 };
 
@@ -744,6 +799,7 @@ void Renderer::EndDevice() {
 	if (m_impl && m_impl->device) {
 		MvmDebugLog_LinefAlways("nativeui.render", "renderer released (device %p ending)", (void*)m_impl->device);
 		m_impl->ReleaseAll();
+		++m_shotEpoch;
 	}
 }
 
@@ -771,6 +827,7 @@ void Renderer::Render(ID3D11Device* device, IDXGISwapChain* swapChain) {
 		if (r.device) {
 			MvmDebugLog_LinefAlways("nativeui.render", "device changed %p -> %p: recreating", (void*)r.device, (void*)device);
 			r.ReleaseAll();
+			++m_shotEpoch;
 		}
 		r.device = device;
 		r.device->AddRef();
@@ -850,6 +907,10 @@ void Renderer::Render(ID3D11Device* device, IDXGISwapChain* swapChain) {
 	if (!s.backdrop && r.blurTex[0]) r.ReleaseBackdrop(); // closed or hidden: give the memory back
 	// Every glass fill samples the backdrop: without it they draw nothing this frame (a panel flash).
 	if (s.backdrop && !backdrop) g_skip.Skip(kSkipNoBackdrop);
+	if (backdrop && s.shot.serial && s.shot.serial != r.lastShot && r.TakeShot(s.shot, s)) {
+		r.lastShot = s.shot.serial;
+		m_shotDone.store(s.shot.serial);
+	}
 
 	bool drew = false;
 	if (r.EnsureBuffers((int)s.vertices.size(), (int)s.indices.size())) {
@@ -901,7 +962,10 @@ void Renderer::Render(ID3D11Device* device, IDXGISwapChain* swapChain) {
 				if (cmd.texture == kTexFont) { srv = r.font; ps = r.psAlpha; }
 				else if (cmd.texture == kTexBackdrop) srv = backdrop;
 				else if (cmd.texture == kTexNone) srv = r.white;
-				else {
+				else if (cmd.texture >= kTexFirstShot) {
+					auto it = r.shots.find(cmd.texture);
+					srv = it != r.shots.end() ? it->second.srv : nullptr;
+				} else {
 					auto it = r.images.find(cmd.texture);
 					srv = it != r.images.end() ? it->second.srv : nullptr;
 				}

@@ -32,4 +32,7 @@ void UiInputGate_OnKeyDown(unsigned vk, long long lParam);
 // of CS2's pause/main-menu visibility, as reported by its own Panorama show/hide events.
 void UiInputGate_SupplyPauseMenuOpen(bool open);
 
+// Any thread: CS2's pause or main menu is on screen. Our UI hides while it is (Ui/Host/NativeUiHost.cpp).
+bool UiInputGate_PauseMenuOpen();
+
 } // namespace Filmmaker

@@ -292,7 +292,7 @@ std::shared_ptr<TextureBitmap> LoadImageDecal(const std::string& utf8Path, uint6
 struct Entry {
 	Decal decal;
 	std::shared_ptr<const TextureBitmap> texture;
-	std::unique_ptr<VideoDecoder> video;
+	std::shared_ptr<VideoDecoder> video;
 	bool dirtyTexture = true;
 };
 
@@ -445,7 +445,7 @@ void RunMainThreadFrame() {
 				e->decal.mediaPath = g_pickerChosenPath;
 				e->decal.kind = g_pickerIsVideo ? DecalKind::Video : DecalKind::Image;
 				e->dirtyTexture = true;
-				if (e->video) e->video->Close();
+				e->video.reset();
 			}
 		}
 	}
@@ -454,52 +454,72 @@ void RunMainThreadFrame() {
 	if (!g_MirvTime.GetCurrentDemoTime(demoTime)) demoTime = g_MirvTime.curtime_get();
 	if (!std::isfinite(demoTime)) demoTime = 0.0;
 
-	std::lock_guard<std::mutex> lock(g_mutex);
-	for (auto& e : g_entries) {
-		if (!e.decal.enabled) continue;
+	// Decoding and rasterising are slow and the render thread takes g_mutex, so the lock only
+	// collects the work here and publishes each result below.
+	struct Job {
+		Decal decal;
+		std::shared_ptr<VideoDecoder> video; // keeps the decoder alive if its entry is removed
+		bool rebuild;
+		uint64_t revision;
+	};
+	std::vector<Job> jobs;
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		for (auto& e : g_entries) {
+			if (!e.decal.enabled) continue;
 
-		// Resolve attachment to any Environment Scene Object (light, mesh, camera) so the decal
-		// moves with rigged / animated / camera-riding objects.
-		if (e.decal.attachObjectId > 0) {
-			float parentPos[3] = {}, parentAng[3] = {};
-			if (Environment::ObjectWorldPose(e.decal.attachObjectId, parentPos, parentAng)) {
-				ComposeAttachedPose(parentPos, parentAng,
-					e.decal.attachOffset, e.decal.attachAngles,
-					e.decal.position, e.decal.angles);
-			}
-		}
-
-		// Rebuild text / image / video textures as needed.
-		if (e.decal.kind == DecalKind::Text && e.dirtyTexture) {
-			e.dirtyTexture = false;
-			const uint64_t rev = ++g_texRevision;
-			e.decal.textureRevision = rev;
-			e.texture = RasterizeTextDecal(e.decal, rev);
-		} else if (e.decal.kind == DecalKind::Image && e.dirtyTexture) {
-			e.dirtyTexture = false;
-			const uint64_t rev = ++g_texRevision;
-			e.decal.textureRevision = rev;
-			e.texture = LoadImageDecal(e.decal.mediaPath, rev);
-		} else if (e.decal.kind == DecalKind::Video) {
-			if (e.dirtyTexture) {
-				e.dirtyTexture = false;
-				if (!e.video) e.video = std::make_unique<VideoDecoder>();
-				std::wstring wp = e.decal.mediaPath.empty() ? std::wstring{} : Utf8ToWide(e.decal.mediaPath);
-				if (!wp.empty())
-					e.video->Open(wp);
-			}
-			if (e.video && e.video->ok) {
-				double t = (demoTime - e.decal.videoStartTime) * e.decal.videoSpeed;
-				if (t < 0.0) t = 0.0;
-				if (e.decal.videoLoop && e.video->durationSec > 0.05)
-					t = std::fmod(t, e.video->durationSec);
-				if (e.video->DecodeAt(t, g_texRevision + 1)) {
-					++g_texRevision;
-					e.decal.textureRevision = g_texRevision;
-					e.texture = e.video->currentFrame;
+			// Resolve attachment to any Environment Scene Object (light, mesh, camera) so the decal
+			// moves with rigged / animated / camera-riding objects.
+			if (e.decal.attachObjectId > 0) {
+				float parentPos[3] = {}, parentAng[3] = {};
+				if (Environment::ObjectWorldPose(e.decal.attachObjectId, parentPos, parentAng)) {
+					ComposeAttachedPose(parentPos, parentAng,
+						e.decal.attachOffset, e.decal.attachAngles,
+						e.decal.position, e.decal.angles);
 				}
 			}
+
+			// Rebuild text / image / video textures as needed.
+			const bool video = e.decal.kind == DecalKind::Video;
+			const bool rebuild = e.dirtyTexture
+				&& (video || e.decal.kind == DecalKind::Text || e.decal.kind == DecalKind::Image);
+			if (rebuild) {
+				e.dirtyTexture = false;
+				if (video && !e.video) e.video = std::make_shared<VideoDecoder>();
+			}
+			if (rebuild || (video && e.video))
+				jobs.push_back(Job{ e.decal, video ? e.video : nullptr, rebuild, ++g_texRevision });
 		}
+	}
+
+	for (const Job& job : jobs) {
+		std::shared_ptr<const TextureBitmap> texture;
+		if (job.decal.kind == DecalKind::Text) {
+			texture = RasterizeTextDecal(job.decal, job.revision);
+		} else if (job.decal.kind == DecalKind::Image) {
+			texture = LoadImageDecal(job.decal.mediaPath, job.revision);
+		} else {
+			VideoDecoder& decoder = *job.video; // only this function touches a decoder
+			if (job.rebuild) {
+				std::wstring wp = job.decal.mediaPath.empty() ? std::wstring{} : Utf8ToWide(job.decal.mediaPath);
+				if (!wp.empty())
+					decoder.Open(wp);
+			}
+			if (!decoder.ok) continue;
+			double t = (demoTime - job.decal.videoStartTime) * job.decal.videoSpeed;
+			if (t < 0.0) t = 0.0;
+			if (job.decal.videoLoop && decoder.durationSec > 0.05)
+				t = std::fmod(t, decoder.durationSec);
+			if (!decoder.DecodeAt(t, job.revision)) continue;
+			texture = decoder.currentFrame;
+		}
+
+		std::lock_guard<std::mutex> lock(g_mutex);
+		Entry* e = FindLocked(job.decal.id);
+		// Removed, or changed while the work ran (dirty again, or a new decoder): drop the result.
+		if (!e || e->dirtyTexture || (job.video && e->video != job.video)) continue;
+		e->decal.textureRevision = job.revision;
+		e->texture = std::move(texture);
 	}
 }
 
@@ -819,7 +839,7 @@ void RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 		else if (0 == _stricmp(f, "fontSize")) { d.fontSize = std::clamp((int)fv, 16, 180); e->dirtyTexture = true; }
 		else if (0 == _stricmp(f, "bold")) { d.bold = fv > 0.5f; e->dirtyTexture = true; }
 		else if (0 == _stricmp(f, "outline")) { d.outline = fv > 0.5f; e->dirtyTexture = true; }
-		else if (0 == _stricmp(f, "media")) { d.mediaPath = val; e->dirtyTexture = true; if (e->video) e->video->Close(); }
+		else if (0 == _stricmp(f, "media")) { d.mediaPath = val; e->dirtyTexture = true; e->video.reset(); }
 		else if (0 == _stricmp(f, "videoSpeed")) d.videoSpeed = Clamp(fv, 0.05f, 4.0f);
 		else if (0 == _stricmp(f, "videoStart")) d.videoStartTime = fv;
 		else if (0 == _stricmp(f, "videoLoop")) d.videoLoop = fv > 0.5f;

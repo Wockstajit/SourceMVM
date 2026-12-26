@@ -30,7 +30,8 @@ for the longest value they can show.
 ## Placement, actor and timing
 
 - **Gizmo** chooses what the handles in the game view do: **Move** along an axis, or **Rotate** around the
-  vertical axis. **Offset** and **Yaw** are the same values as numbers. **Snap to floor** rests the actor on the
+  vertical axis. **Walk** draws the take's walk on the ground to drag it another way
+  ([Directing a bot](bot-takes.md#directing-a-bot)). **Offset** and **Yaw** are the same values as numbers. **Snap to floor** rests the actor on the
   floor under it. **Reset offset** puts it back where it was recorded or placed.
 - **Actor** holds the team, **Play in scene** (a muted actor stays in the scene but does not play) and, for
   recorded takes, **Never fires**.
@@ -42,7 +43,16 @@ for the longest value they can show.
 
 A track plays its cues in order. Select a cue to edit its **Start** (seconds after the track starts), **Speed**,
 **Repeat**, **Upper body only** and the blend in and out. **Add animation** opens the animation list: **Add cue**
-puts the clip on the selected track at the playhead, **New actor** places a new actor that plays it.
+puts the clip on the selected track at the playhead, **New actor** places a new actor that plays it. Above the
+list, the [player model card](../panorama/panorama-player-preview-summary.md#the-player-model-card) plays the
+clip the mouse was last on.
+
+## Back to your own view
+
+Under **Walk**, **Done, back to my view** keeps the walk, leaves the editor and opens Bots again. In a private
+match, while the view is away from your eyes (the editor, the free camera or third person), the test bar says
+so and has a **Back to my view** button. Both run `mirv_filmmaker sceneeditor myview`, which turns the editor,
+the free camera and third person off.
 
 ## Scene file
 

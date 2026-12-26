@@ -189,15 +189,6 @@ Run the repository-owned JavaScript and documentation checks separately:
 
 ```batch
 node --test Automation/tests/documentation-integrity-tests.mjs
-node --test Automation/tests/panorama-interaction-layout-tests.mjs
-node --test Automation/tests/launch-demo-tests.mjs
-```
-
-The launch-demo test uses local temporary files and a loopback netcon server. It does not launch
-CS2. Hook selection and staging have isolated filesystem tests, which also run without a game:
-
-```batch
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File Automation/tests/cs2-hook-staging-tests.ps1
 ```
 
 Run native builds and CTest sequentially so active test executables do not block the linker.

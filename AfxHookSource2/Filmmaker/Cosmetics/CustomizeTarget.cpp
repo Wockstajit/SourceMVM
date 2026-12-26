@@ -46,6 +46,7 @@ TM::TargetState g_state;
 TM::Target g_target;
 int g_spectated = -1;
 std::vector<Player> g_players;
+std::string g_rows; // the demo bar's player string the roster was last built from
 // Player key -> loadout JSON. g_loadouts is what the modal shows; g_lastAlive keeps the last read
 // taken while the player was alive, because death drops their weapons.
 std::map<std::string, std::string> g_loadouts;
@@ -316,8 +317,17 @@ void CustomizeTarget_RunFrame(bool loadouts) {
 	}
 
 	TrackSeeks();
-	BuildRoster();
+	// Rebuild the roster when the demo bar's rows change, and with each loadout read (entities can
+	// lag the rows). Without rows the entity scan is the only source, so it stays every frame.
+	const std::string& rows = NativeDemoBar_Players();
+	const bool rowsChanged = rows.empty() || rows != g_rows;
+	bool rebuild = rowsChanged || g_loadoutAge <= 1;
+	if (rebuild) {
+		g_rows = rows;
+		BuildRoster();
+	}
 	int eyePawn = -1;
+	const int prevSpectated = g_spectated;
 	g_spectated = SpectatedController(&eyePawn);
 	const TM::Target prev = g_target;
 	g_target = TM::Resolve(g_state, g_spectated, [](int c) { return Find(c) != nullptr; });
@@ -326,6 +336,7 @@ void CustomizeTarget_RunFrame(bool loadouts) {
 	if (changed || --g_loadoutAge <= 0) {
 		RefreshLoadouts();
 		g_loadoutAge = loadouts ? kLoadoutFramesActive : kLoadoutFramesIdle;
+		rebuild = true;
 	}
 	if (changed && MvmDebugLog_Active()) {
 		const Player* t = Find(g_target.controller);
@@ -335,7 +346,7 @@ void CustomizeTarget_RunFrame(bool loadouts) {
 			t && t->alive ? 1 : 0, t ? t->pawn : -1, g_spectated, NativeDemoBar_SpectatedPawn(),
 			NativeDemoBar_ObserverMode(), eyePawn, CameraBridge_GetFreeCamEnabled() ? 1 : 0, (int)g_players.size());
 	}
-	BuildJson();
+	if (rebuild || g_spectated != prevSpectated) BuildJson();
 }
 
 void CustomizeTarget_LevelInit() { ResetAll(); }

@@ -59,6 +59,7 @@
 #include "Filmmaker/Render/WorldDepthExtentMath.h" // the rendered part of the world depth (FSR)
 #include "Filmmaker/Render/RenderPlayersOnlyGreen.h"
 #include "Filmmaker/Render/RenderPlayerMatte.h" // dedicated subject-pass bracket
+#include "Filmmaker/Render/RenderCommand.h"       // Render_IsJobActive: a render is never held to -mvmMaxFps
 #include "Filmmaker/Render/RenderHdrCapture.h"    // pre-tonemap HDR frame grab -> EXR
 #include "Filmmaker/World/AutoExposure.h"         // eye adaptation meter (before-UI boundary)
 #include "UiInputGate.h" // pause-menu render-pass stamp for the director input gate
@@ -103,7 +104,9 @@
 #include <mutex>
 #include <shared_mutex>
 #include <condition_variable>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <functional>
 #include <intrin.h>
@@ -5309,6 +5312,21 @@ void After_Present() {
     g_TonemapTarget = nullptr;
 }
 
+// Test launches only: "-mvmMaxFps 24" holds the game at that rate. CS2 itself ignores an fps_max
+// under its 64 tick rate. A render job runs at full speed.
+static void HoldTestFrameRate() {
+    static const int s_maxFps = [] {
+        const wchar_t* arg = wcsstr(GetCommandLineW(), L"-mvmMaxFps ");
+        return arg ? _wtoi(arg + wcslen(L"-mvmMaxFps ")) : 0;
+    }();
+    if (s_maxFps <= 0 || Filmmaker::Render_IsJobActive()) return;
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point s_next{};
+    const auto now = Clock::now();
+    if (now < s_next) std::this_thread::sleep_until(s_next);
+    s_next = (std::max)(now, s_next) + std::chrono::microseconds(1000000 / s_maxFps);
+}
+
 HRESULT STDMETHODCALLTYPE New_Present( void * This,
             /* [in] */ UINT SyncInterval,
             /* [in] */ UINT Flags) {
@@ -5333,6 +5351,7 @@ HRESULT STDMETHODCALLTYPE New_Present( void * This,
         }
         
         After_Present();
+        HoldTestFrameRate();
 
         return result;
     }

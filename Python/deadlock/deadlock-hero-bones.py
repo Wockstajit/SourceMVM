@@ -4,9 +4,7 @@ model actually has, for the P5 attach camera.
 Backed by Automation/data/deadlock-hero-bones.json, extracted from the live game's own hero models
 via Source2Viewer-CLI (see Python/deadlock/deadlock-hero-bones-extract.py to regenerate it after a
 Deadlock update). NOT a per-hero guess: every fallback below is ordered by how often that exact bone
-name actually appears across the 38 heroes in that data (see
-Python/tests/deadlock-hero-bones-tests.py, which asserts every hero resolves every mount against
-this same file).
+name actually appears across the 38 heroes in that data.
 
   py -3 Python/deadlock/deadlock-hero-bones.py <hero> <mount>   # one lookup, for the console/CLI
   py -3 Python/deadlock/deadlock-hero-bones.py --summary        # coverage table

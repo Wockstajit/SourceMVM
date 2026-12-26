@@ -9,6 +9,7 @@
 // be switched off and reset without reading its rows; a row that does not apply is disabled in place.
 
 #include "ConfigCameraUi.h"
+#include "EffectsButtonRow.h"   // ConfirmedButton
 
 namespace Filmmaker {
 namespace Ui {
@@ -279,6 +280,40 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	int Tabs(PanelCtx& c, const InspectorTab*& out) override {
+		static const InspectorTab handheld[] = {
+			{ TX("Movement"), "config.camera.hh.general config.camera.hh.movement" },
+			{ TX("Curves"), "config.camera.hh.curves" },
+			{ TX("Detail"), "config.camera.hh.detail" },
+		};
+		static const InspectorTab recoil[] = {
+			{ TX("Weapon"), "config.camera.wr.scope config.camera.wr.preset config.camera.wr.weapon" },
+			{ TX("Camera Shake"), "config.camera.wr.shake" },
+			{ TX("Pivot"), "config.camera.wr.pivot" },
+		};
+		static const InspectorTab bob[] = {
+			{ TX("Walk"), "config.camera.wb.walk" },
+			{ TX("Look"), "config.camera.wb.look" },
+			{ TX("Pivot"), "config.camera.wb.pivot" },
+		};
+		static const InspectorTab dof[] = {
+			{ TX("Focus"), "config.camera.dof.focus" },
+			{ TX("Bokeh"), "config.camera.dof.bokeh" },
+		};
+		static const InspectorTab flare[] = {
+			{ TX("Look"), "config.camera.flare.look" },
+			{ TX("Detail"), "config.camera.flare.detail" },
+		};
+		switch (Selected(c)) {
+		case kHandheld: out = handheld; return 3;
+		case kRecoil: out = recoil; return 3;
+		case kBob: out = bob; return 3;
+		case kDof: out = dof; return 2;
+		case kFlare: out = flare; return 2;
+		default: out = nullptr; return 0;
+		}
+	}
+
 	void Inspector(PanelCtx& c, Column& col) override {
 		switch (Selected(c)) {
 		case kSmooth: CfgCam::SmoothViewCard(c, col); break;
@@ -300,8 +335,9 @@ public:
 			Tooltip(TF("Carries {0} into the next demo you load. Off, each new demo starts from the defaults.",
 				T("Smooth View, Handheld, Weapon Bob, recoil, lens effects, Field of view and Viewmodel")));
 		}
-		const Rect row = col.Row(Surf().controlH);
-		if (Button("resetcam", row, T("Reset camera"), ButtonKind::Danger)) c.act.Run("mirv_filmmaker effects reset camera");
+		if (ConfirmedButton(col, "resetcam", c.Flag("config.camera.confirmreset", false), T("Reset camera"),
+			T("Reset every camera setting?"), T("Reset camera")))
+			c.act.Run("mirv_filmmaker effects reset camera");
 	}
 
 	// ------------------------------------------------------------------------------------- status

@@ -89,8 +89,9 @@ bool NativeUi_LiveWantsMouse();
 // holding it; closing hands it back.
 void NativeUi_ToggleLiveCursor();
 void NativeUi_SetLiveCursor(bool ui);
-// `mvm_test start <map>`: open the UI as soon as the private match is up (a demo cancels it).
-void NativeUi_OpenWhenLive();
+// `mvm_test start [map]`: open the UI once you are in the private match, past the loading screen and the
+// team choice (a demo cancels it). afterLoad: a map load was just asked for, so wait for that one.
+void NativeUi_OpenWhenLive(bool afterLoad);
 // A text field of the UI has the keyboard: keys are typing, not director hotkeys.
 bool NativeUi_WantsKeyboard();
 

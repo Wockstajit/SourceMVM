@@ -820,8 +820,7 @@ void ChooseWeather(PanelCtx& c, const char* word) {
 	else if (!strcmp(word, "snow")) group = 2;
 	else if (!strcmp(word, "sand") || !strcmp(word, "sandstorm")) group = 3;
 	if (group >= 0) {
-		c.Flag(kWeatherGroups[group], group == 0) = true;
-		c.ui.Touch();
+		ShowGroup(c, kWeatherGroups[group]);
 	}
 }
 

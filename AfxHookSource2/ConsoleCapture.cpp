@@ -3,13 +3,16 @@
 #include "ConsoleCapture.h"
 #ifndef GAME_DEADLOCK
 #include "ConsoleLoggingListener.h"
+#include "Filmmaker/WorldReady.h"
 #endif
 #include "Filmmaker/Debug/MvmDebugLog.h"
 #include "Filmmaker/Panorama/PanoramaBridge.h" // NoteEngineQuitting
 
 #include <Windows.h>
+#include <atomic>
 #include <cstdarg>
 #include <cstring>
+#include <mutex>
 
 advancedfx::Con_Printf_t Tier0_Message = nullptr;
 advancedfx::Con_Printf_t Tier0_Warning = nullptr;
@@ -30,8 +33,14 @@ public:
 		// "HostStateRequest::Start(HSR_QUIT)" in crash histories.
 		if (message && (strstr(message, "HSR_QUIT") || strstr(message, "QueueNewRequest( Quitting")))
 			Filmmaker::PanoramaBridge::NoteEngineQuitting();
-		Filmmaker::MvmDebugLog_ConsoleLine("engine", -1, message);
+#ifndef GAME_DEADLOCK
+		Filmmaker::WorldReady_NoteConsoleLine(message);
+#endif
+		if (s_capturing.load(std::memory_order_relaxed))
+			Filmmaker::MvmDebugLog_ConsoleLine("engine", -1, message);
 	}
+
+	static inline std::atomic<bool> s_capturing{ false }; // the log or the bug report's recorder wants the lines
 };
 
 typedef void (__fastcall* LoggingSystem_ListenerFn_t)(void* listener);
@@ -39,10 +48,12 @@ typedef void (__fastcall* LoggingSystem_ListenerFn_t)(void* listener);
 CMvmTier0LoggingListener g_MvmTier0LoggingListener;
 LoggingSystem_ListenerFn_t g_LoggingSystem_UnregisterLoggingListener = nullptr;
 bool g_MvmTier0LoggingListenerRegistered = false;
+std::mutex g_registerMutex; // the first frame of the render thread and of the main thread both ask
 
 } // namespace
 
-bool Filmmaker::MvmConsoleCapture_Start() {
+bool Filmmaker::MvmConsoleCapture_Listen() {
+	std::lock_guard<std::mutex> lock(g_registerMutex);
 	if (g_MvmTier0LoggingListenerRegistered)
 		return true;
 	HMODULE tier0 = GetModuleHandleW(L"tier0.dll");
@@ -59,6 +70,13 @@ bool Filmmaker::MvmConsoleCapture_Start() {
 	return true;
 }
 
+bool Filmmaker::MvmConsoleCapture_Start() {
+	if (!MvmConsoleCapture_Listen())
+		return false;
+	CMvmTier0LoggingListener::s_capturing = true;
+	return true;
+}
+
 namespace {
 bool g_MvmConsoleCaptureKeepAlive = false;
 }
@@ -71,20 +89,24 @@ void Filmmaker::MvmConsoleCapture_Stop() {
 	// The bug report's always-on recorder holds the listener for the whole session.
 	if (g_MvmConsoleCaptureKeepAlive)
 		return;
+	CMvmTier0LoggingListener::s_capturing = false;
+#ifdef GAME_DEADLOCK // CS2 keeps listening: a quit and the loading screen are read from the console
+	std::lock_guard<std::mutex> lock(g_registerMutex);
 	if (!g_MvmTier0LoggingListenerRegistered || !g_LoggingSystem_UnregisterLoggingListener)
 		return;
 	g_LoggingSystem_UnregisterLoggingListener(&g_MvmTier0LoggingListener);
 	g_MvmTier0LoggingListenerRegistered = false;
+#endif
 }
 
 bool Filmmaker::MvmConsoleCapture_Active() {
-	return g_MvmTier0LoggingListenerRegistered;
+	return CMvmTier0LoggingListener::s_capturing;
 }
 
 class CConsolePrint_Message : public IConsolePrint {
 public:
 	virtual void Print(const char * text) {
-		if (!g_MvmTier0LoggingListenerRegistered)
+		if (!CMvmTier0LoggingListener::s_capturing)
 			Filmmaker::MvmDebugLog_ConsoleLine("message", -1, text);
 		Tier0_Message("%s", text);
 	}
@@ -93,7 +115,7 @@ public:
 class CConsolePrint_Warning : public IConsolePrint {
 public:
 	virtual void Print(const char * text) {
-		if (!g_MvmTier0LoggingListenerRegistered)
+		if (!CMvmTier0LoggingListener::s_capturing)
 			Filmmaker::MvmDebugLog_ConsoleLine("warning", -1, text);
 		Tier0_Warning("%s", text);
 	}
@@ -106,7 +128,7 @@ public:
 	}
 
 	virtual void Print(const char * text) {
-		if (!g_MvmTier0LoggingListenerRegistered)
+		if (!CMvmTier0LoggingListener::s_capturing)
 			Filmmaker::MvmDebugLog_ConsoleLine("message", m_Level, text);
 		Tier0_DevMessage(m_Level, "%s", text);
 	}
@@ -121,7 +143,7 @@ public:
 	}
 
 	virtual void Print(const char * text) {
-		if (!g_MvmTier0LoggingListenerRegistered)
+		if (!CMvmTier0LoggingListener::s_capturing)
 			Filmmaker::MvmDebugLog_ConsoleLine("warning", m_Level, text);
 		Tier0_DevWarning(m_Level, "%s", text);
 	}

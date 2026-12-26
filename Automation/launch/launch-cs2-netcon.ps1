@@ -279,6 +279,8 @@ $expectedProcessIdPath = Join-Path $OutDir 'process-id.txt'
 # whichever way it was launched. Still appended when the switch is used so older builds keep
 # behaving the same; -afxGrabMouse is the opt-out if CS2's normal grab-on-focus is wanted.
 if ($FreeMouse) { $cmdLine += " -afxFreeMouse" }
+# Extra options for this launch, e.g. SOURCEMVM_CS2_ARGS='-mvmMaxFps 24' to keep a test light.
+if ($env:SOURCEMVM_CS2_ARGS) { $cmdLine += " $env:SOURCEMVM_CS2_ARGS" }
 Save-AutomationRunMetadata -RunDirectory $OutDir -AutomationName 'launch-cs2' -Additional @{
     port = $Port
     width = $Width

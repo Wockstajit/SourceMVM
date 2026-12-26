@@ -30,7 +30,7 @@ const LANG = path.join(FILMMAKER, 'Localization', 'lang');
 export const SOURCE_DIRS = [UI, path.join(UI, 'Sections'), path.join(UI, 'Huds'), path.join(UI, 'Model'), HERE, path.join(HERE, 'standins')];
 
 const FONTS = ['stratum2-regular.otf', 'stratum2-medium.otf', 'stratum2-bold.otf', 'stratum2_tf_medium.otf', 'stratum2_tf_bold.otf',
-  'notosans-regular.ttf', 'notosanssymbols-regular.ttf', 'notosansjp-regular.ttf', 'notosanskr-regular.ttf',
+  'notosans-regular.ttf', 'notosans-bold.ttf', 'notosanssymbols-regular.ttf', 'notosansjp-regular.ttf', 'notosanskr-regular.ttf',
   'notosanssc-regular.ttf', 'notosanstc-regular.ttf', 'notosansthai-regular.ttf'];
 
 export function findEmscripten() {
@@ -73,7 +73,8 @@ export function findCs2Fonts() {
   for (const lib of libraries) installs.push(path.join(lib, app));
   for (const install of installs) {
     const dir = path.join(install, rel);
-    if (fs.existsSync(path.join(dir, 'stratum2-regular.otf'))) return dir;
+    // Current CS2 builds pack Stratum2 into stratum2.uifont, so Noto alone also marks the folder.
+    if (fs.existsSync(path.join(dir, 'stratum2-regular.otf')) || fs.existsSync(path.join(dir, 'notosans-regular.ttf'))) return dir;
   }
   return null;
 }

@@ -33,5 +33,31 @@ inline int FitButtonRow(Column& col, const char* id, const char* label, const ch
 	return pressed;
 }
 
+// A destructive action asks in place: the button becomes a sentence of what it removes, a button that
+// does it (named for the action) and Cancel. `armed` is the caller's flag; true when the action ran.
+// The asking half: the question and its two buttons. 1: do it, 2: cancel, 0: still asking.
+inline int ConfirmRow(Column& col, const char* id, const char* question, const char* doLabel) {
+	ImGui::PushID(id);
+	NoteRow(col, question, Ink::Danger);
+	const char* labels[2] = { doLabel, T("Cancel") };
+	const bool en[2] = { true, true };
+	const int press = FitButtonRow(col, "confirm", nullptr, labels, 2, nullptr, en);
+	ImGui::PopID();
+	return press + 1;
+}
+
+inline bool ConfirmedButton(Column& col, const char* id, bool& armed, const char* label, const char* question,
+	const char* doLabel, bool enabled = true) {
+	if (!armed) {
+		ImGui::PushID(id);
+		if (Button("ask", col.Row(Surf().controlH), label, ButtonKind::Danger, enabled)) armed = true;
+		ImGui::PopID();
+		return false;
+	}
+	const int r = ConfirmRow(col, id, question, doLabel);
+	if (r != 0) armed = false;
+	return r == 1;
+}
+
 } // namespace Ui
 } // namespace Filmmaker

@@ -642,8 +642,10 @@ input:focus-visible {
   bottom: 0;
   left: 0;
   max-height: 100%;
-  display: grid;
-  grid-template-rows: 48px 38px minmax(0, auto);
+  /* A column, not grid rows: a grid "auto" row grew past max-height and the tab could not scroll. */
+  display: flex;
+  flex-direction: column;
+  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
   background: rgba(12, 14, 18, 0.985);
   transform: translateY(100%);
   visibility: hidden;
@@ -656,6 +658,7 @@ input:focus-visible {
 }
 
 .drawer-header {
+  flex: 0 0 48px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -723,6 +726,7 @@ input:focus-visible {
 }
 
 .advanced-tabs {
+  flex: 0 0 38px;
   display: flex;
   align-items: end;
   gap: 3px;
@@ -1033,11 +1037,57 @@ input:focus-visible {
 .ffmpeg-prompt {
   position: absolute;
   z-index: 9;
-  inset: 0;
+  /* Below the 28px title bar, so minimize and close stay usable. */
+  inset: 28px 0 0;
   display: grid;
   padding: 18px;
-  place-items: center;
+  /* "safe": a dialog taller than a small window scrolls from its top instead of losing it. */
+  align-items: safe center;
+  justify-items: center;
+  overflow-y: auto;
+  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
   background: rgba(6, 8, 11, 0.92);
+}
+
+.prompt-status.is-error,
+.ffmpeg-prompt-body .prompt-status.is-error {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.launch-error pre {
+  max-height: 120px;
+  margin: 0;
+  overflow: auto;
+  color: var(--label);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  cursor: text;
+}
+
+.field-error {
+  color: var(--danger);
+  font-size: 9px;
+}
+
+.blender-export .blender-missing {
+  color: var(--gold);
+}
+
+.blender-output pre {
+  max-height: 180px;
+  margin: 6px 0 0;
+  overflow: auto;
+  color: var(--hint);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 9px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 .ffmpeg-prompt-body {

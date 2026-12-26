@@ -151,6 +151,31 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	int Tabs(PanelCtx& c, const InspectorTab*& out) override {
+		static const InspectorTab particles[] = {
+			{ TX("Gunfire"), "config.effects.fx.gun config.effects.fx.damage", "Bullet tracers;Bullet impacts;Muzzle & shells;Money on headshot" },
+			{ TX("Explosives"), "config.effects.fx.explosives", "Smoke;Flashbang;HE grenade;Molotov;Nade trails" },
+			{ TX("Dynamic lights"), "config.effects.fx.lights" },
+		};
+		static const InspectorTab atmosphere[] = {
+			{ TX("Smoke"), "config.effects.atmos.smoke config.effects.atmos.look" },
+			{ TX("World tint"), "config.effects.atmos.tint" },
+		};
+		// World effects shows the settings of the effect that is picked, not all four.
+		static const InspectorTab warp[][2] = {
+			{ { TX("World preset"), "config.effects.ww.preset" }, { TX("Scene origin"), "config.effects.ww.origin" } },
+			{ { TX("World preset"), "config.effects.ww.preset config.effects.ww.planet" }, { TX("Scene origin"), "config.effects.ww.origin" } },
+			{ { TX("World preset"), "config.effects.ww.preset config.effects.ww.horizon" }, { TX("Scene origin"), "config.effects.ww.origin" } },
+			{ { TX("World preset"), "config.effects.ww.preset config.effects.ww.wave" }, { TX("Scene origin"), "config.effects.ww.origin" } },
+			{ { TX("World preset"), "config.effects.ww.preset config.effects.ww.fold" }, { TX("Scene origin"), "config.effects.ww.origin" } },
+		};
+		switch (Selected(c)) {
+		case kParticles: out = particles; return 3;
+		case kAtmosphere: out = atmosphere; return 2;
+		default: out = warp[WarpSettings(c.m.effects)]; return 2;
+		}
+	}
+
 	void Inspector(PanelCtx& c, Column& col) override {
 		switch (Selected(c)) {
 		case kParticles: ParticlesCard(c, col); break;
@@ -191,8 +216,8 @@ private:
 				c.act.Run("mirv_filmmaker effects keep effects %s", keep ? "on" : "off");
 			Tooltip(TF("Carries {0} into the next demo you load. Off, each new demo starts from the defaults.", T("Look and Effects settings")));
 		}
-		const Rect row = col.Row(Surf().controlH);
-		if (Button("reseteffects", row, T("Reset all effects"), ButtonKind::Danger)) {
+		if (ConfirmedButton(col, "reseteffects", c.Flag("config.effects.confirmreset", false), T("Reset all effects"),
+			T("Reset every effect setting?"), T("Reset all effects"))) {
 			c.act.Run("mirv_filmmaker effects reset effects");
 			c.act.Run("mirv_filmmaker worldwarp reset");
 			CloseAllPickers();

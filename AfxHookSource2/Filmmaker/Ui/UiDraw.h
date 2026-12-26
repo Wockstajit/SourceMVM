@@ -20,6 +20,7 @@ enum : uint64_t {
 	kTexFont = 1,      // the font atlas, single channel (alpha)
 	kTexBackdrop = 2,  // the blurred game frame behind the panels
 	kTexFirstImage = 16, // images registered by the host (icons, thumbnails)
+	kTexFirstShot = 0x1000000, // parts of the game frame the host kept (the animation rows' small players)
 };
 
 // Pictures the host loads on request, such as the econ thumbnails of the Customize grid. A panel asks

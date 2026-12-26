@@ -108,38 +108,30 @@ std::string TakeLine(const M::Take& t) {
 	return s;
 }
 
+// The name of the take a target points at, or a stand-in when that take is gone.
+const char* TargetName(const M& m, int take) {
+	return take >= 0 && take < (int)m.takes.size() ? m.takes[take].name.c_str() : T("a take that is gone");
+}
+
+// What a take was told to do instead of what was recorded, for its row and its group's summary.
+std::string DirectionLine(const M& m, const M::Take& t) {
+	std::string s;
+	const auto add = [&s](const std::string& part) { s += (s.empty() ? "" : ", ") + part; };
+	if (t.walk == M::Take::You) add(T("follows you"));
+	else if (t.walk == M::Take::OtherTake) add(TF("follows {0}", TargetName(m, t.walkTake)));
+	else if (t.bends > 0) add(T("walk changed"));
+	if (t.look == M::Take::You) add(T("looks at you"));
+	else if (t.look == M::Take::OtherTake) add(TF("looks at {0}", TargetName(m, t.lookTake)));
+	else if (t.look == M::Take::Spot) add(T("looks at a spot"));
+	return s;
+}
+
 // A full-width button row.
 bool WideButton(Column& col, const char* id, const char* label, ButtonKind kind, bool enabled, const char* tip = nullptr) {
 	const Rect row = col.Row(Surf().controlH);
 	const bool hit = Button(id, row, label, kind, enabled);
 	if (tip && *tip) Tooltip(tip);
 	return hit;
-}
-
-// A destructive action asks in place: the button becomes a sentence of what it removes, a button that
-// does it (named for the action) and Cancel. `armed` is the caller's flag; true when the action ran.
-// The asking half: the question and its two buttons. 1: do it, 2: cancel, 0: still asking.
-int ConfirmRow(Column& col, const char* id, const char* question, const char* doLabel) {
-	ImGui::PushID(id);
-	NoteRow(col, question, Ink::Danger);
-	const char* labels[2] = { doLabel, T("Cancel") };
-	const bool en[2] = { true, true };
-	const int press = FitButtonRow(col, "confirm", nullptr, labels, 2, nullptr, en);
-	ImGui::PopID();
-	return press + 1;
-}
-
-bool ConfirmedButton(Column& col, const char* id, bool& armed, const char* label, const char* question,
-	const char* doLabel, bool enabled) {
-	if (!armed) {
-		ImGui::PushID(id);
-		if (WideButton(col, "ask", label, ButtonKind::Danger, enabled)) armed = true;
-		ImGui::PopID();
-		return false;
-	}
-	const int r = ConfirmRow(col, id, question, doLabel);
-	if (r != 0) armed = false;
-	return r == 1;
 }
 
 // The takes the next pass plays: the enabled ones.
@@ -167,8 +159,10 @@ void PlanRow(Column& col, const M& m) {
 	const Rect row = col.Row(18.0f);
 	const float slot = TextSize(FontRole::NumSmall, "000 / 000 \xC2\xB7 000.0s").x;
 	TextIn(dl, FontRole::Small, Rect(row.min.x, row.min.y, row.max.x - slot - S(8.0f), row.max.y), Ink::Muted, T("Next pass"), 0.0f);
+	// No length when a bot walks after someone: that pass runs until Stop.
 	TextIn(dl, FontRole::NumSmall, Rect(row.max.x - slot, row.min.y, row.max.x, row.max.y), Ink::Muted,
-		Fmt("%d / %d \xC2\xB7 %.1fs", PlayCount(m), (int)m.takes.size(), (double)PlayLength(m)), 1.0f);
+		m.OpenEnded() ? Fmt("%d / %d", PlayCount(m), (int)m.takes.size())
+			: Fmt("%d / %d \xC2\xB7 %.1fs", PlayCount(m), (int)m.takes.size(), (double)PlayLength(m)), 1.0f);
 }
 
 // What the line under the state says: the backend's own word when it has one, else what to do next.
@@ -176,6 +170,7 @@ std::string StateDetail(const M& m) {
 	if (m.recording) return TF("Do what you want the bot to do. Press {0} or Stop to keep it.", m.recordKey.c_str());
 	if (m.phase == "playing")
 		return m.demoRecording ? std::string(T("Recording a demo of this pass. Stop ends it."))
+			: m.OpenEnded() ? std::string(T("Move around: a bot is following. Stop ends the pass."))
 			: std::string(T("Stay where you are. Stop ends the pass."));
 	if (m.phase == "adding bots" || m.phase == "spawning") return T("The bots are joining the match.");
 	if (!m.message.empty()) return m.message;
@@ -246,7 +241,8 @@ void TakeRows(PanelCtx& c, Column& col) {
 	}
 	for (int i = 0; i < (int)m.takes.size(); ++i) {
 		const M::Take& t = m.takes[i];
-		const std::string meta = TakeLine(t);
+		std::string meta = TakeLine(t);
+		if (const std::string directed = DirectionLine(m, t); !directed.empty()) meta += ", " + directed;
 		bool on = t.enabled, changed = false;
 		ListRowSpec spec;
 		spec.name = t.name.c_str();
@@ -265,6 +261,71 @@ void TakeRows(PanelCtx& c, Column& col) {
 		Tooltip(T("Turn a take off to leave it out of the next pass without deleting it."));
 		ImGui::PopID();
 		if (changed && ok) c.act.Run("mirv_filmmaker takes enable %d %s", i + 1, on ? "on" : "off");
+	}
+}
+
+// What a bot does instead of what was recorded: who it looks at, who it walks after, and the way to its
+// walk in Scene. Everything else in the take (shots, jumps, grenades) still plays.
+void DirectingRows(PanelCtx& c, Column& col, int sel) {
+	const M& m = c.m.bots;
+	const M::Take& t = m.takes[sel];
+	const bool ok = m.available;
+	const int n = sel + 1;
+
+	// The choices: the fixed ones, then every other take.
+	std::vector<int> others;
+	for (int i = 0; i < (int)m.takes.size(); ++i)
+		if (i != sel) others.push_back(i);
+	const auto options = [&](std::vector<const char*> fixed) {
+		for (int i : others) fixed.push_back(m.takes[i].name.c_str());
+		return fixed;
+	};
+	const auto current = [&](int kind, int take, int fixed) {
+		if (kind != M::Take::OtherTake) return kind == M::Take::Spot ? 2 : kind;
+		for (int i = 0; i < (int)others.size(); ++i)
+			if (others[i] == take) return fixed + i;
+		return -1;
+	};
+
+	const char* own = t.placedActor ? T("As placed") : T("As recorded");
+	const std::vector<const char*> look = options({ own, T("You"), T("The spot you look at now") });
+	const int l = CfgCam::PickRow(col, "look", T("Looks at"), look.data(), (int)look.size(), current(t.look, t.lookTake, 3),
+		T("a take that is gone"), ok, TX("Turns the bot's head and gun to someone the whole time. It still walks and shoots when you did."));
+	if (l == 0) c.act.Run("mirv_filmmaker takes look %d off", n);
+	else if (l == 1) c.act.Run("mirv_filmmaker takes look %d you", n);
+	else if (l == 2) c.act.Run("mirv_filmmaker takes look %d here", n);
+	else if (l > 2) c.act.Run("mirv_filmmaker takes look %d take %d", n, others[l - 3] + 1);
+
+	const std::vector<const char*> walk = options({ own, T("After you") });
+	const int w = CfgCam::PickRow(col, "walk", T("Walks"), walk.data(), (int)walk.size(), current(t.walk, t.walkTake, 2),
+		T("a take that is gone"), ok, TX("Has the bot follow someone, through the same doors and jumps, until you press Stop. It does not shoot while it follows."));
+	if (w == 0) c.act.Run("mirv_filmmaker takes walk %d off", n);
+	else if (w == 1) c.act.Run("mirv_filmmaker takes walk %d you", n);
+	else if (w > 1) c.act.Run("mirv_filmmaker takes walk %d take %d", n, others[w - 2] + 1);
+
+	if (t.walk != M::Take::AsRecorded) {
+		float d = t.walkDistance;
+		if (CfgCam::ValueRow(col, { "distance", TX("Stays behind by"), 40, 600, 0, "u", false, TX("How far behind it walks, in game units. A player is 72 tall.") },
+			t.walkDistance, d, ok))
+			c.act.Run("mirv_filmmaker takes distance %d %.0f", n, (double)d);
+		return; // its own walk is not used
+	}
+	if (t.placedActor) return;
+
+	const char* labels[2] = { T("Change its walk"), T("Straighten") };
+	const bool enabled[2] = { ok, ok && t.bends > 0 };
+	const char* tips[2] = { T("Opens Scene with this walk drawn on the ground. Drag any part of the line to send the bot another way."),
+		T("Removes every change, so the bot walks where you walked.") };
+	const int b = FitButtonRow(col, "walkedit", nullptr, labels, 2, nullptr, enabled, tips);
+	if (b == 0) {
+		c.act.Run("mirv_filmmaker sceneeditor on");
+		c.act.Run("mirv_filmmaker sceneeditor select track %d", sel);
+		c.act.Run("mirv_filmmaker sceneeditor mode path");
+		c.ui.workspace = Workspace::Config;
+		c.ui.section[(int)Workspace::Config] = "config.scene";
+		c.ui.Touch();
+	} else if (b == 1) {
+		c.act.Run("mirv_filmmaker takes straighten %d", n);
 	}
 }
 
@@ -316,6 +377,7 @@ std::string StateLabel(const M& m) {
 
 std::string StateClock(const M& m) {
 	if (m.recording) return Clock(m.recSeconds);
+	if (m.phase == "playing" && m.OpenEnded()) return Clock(m.sceneSeconds);
 	if (m.phase == "playing") return Fmt("%s / %s", Clock(m.sceneSeconds), Clock(m.lengthSeconds));
 	return std::string();
 }
@@ -354,12 +416,13 @@ ImU32 StateTone(const M& m) {
 }
 
 float Progress(const M& m) {
-	if (m.phase != "playing" || m.recording || m.lengthSeconds <= 0.0f) return -1.0f;
+	if (m.phase != "playing" || m.recording || m.lengthSeconds <= 0.0f || m.OpenEnded()) return -1.0f;
 	return std::clamp(m.sceneSeconds / m.lengthSeconds, 0.0f, 1.0f);
 }
 
 std::string StatusSentence(const M& m) {
 	if (m.recording) return TF("Recording {0}. Press Stop or {1} when you are done.", Clock(m.recSeconds), m.recordKey.c_str());
+	if (m.phase == "playing" && m.OpenEnded()) return TF("Playing {0}. Press Stop to end it.", Clock(m.sceneSeconds));
 	if (m.phase == "playing")
 		return m.demoRecording ? TF("Playing {0} of {1}, recording a demo.", Clock(m.sceneSeconds), Clock(m.lengthSeconds))
 			: TF("Playing {0} of {1}.", Clock(m.sceneSeconds), Clock(m.lengthSeconds));
@@ -554,6 +617,10 @@ void TakesCard(PanelCtx& c, Column& col) {
 			KeyValueRow(col, T("Deaths"), Fmt("%d", t->deaths));
 		}
 	}
+
+	const std::string directed = DirectionLine(m, *t);
+	if (Group(c, col, "config.bots.takes.direct", T("Directing"), true, directed.empty() ? T("As recorded") : directed.c_str()))
+		DirectingRows(c, col, sel);
 }
 
 // ---------------------------------------------------------------------------------------------- playback
@@ -573,16 +640,33 @@ void PlaybackCard(PanelCtx& c, Column& col) {
 		int f = m.follow == "on" ? 1 : (m.follow == "off" ? 2 : 0);
 		if (SegmentedRow("follow", col, T("Stay on the path"), follow, 3, f, ok)) c.act.Run("mirv_filmmaker takes follow %s", kFollow[f]);
 		Tooltip(T("Auto keeps a take on its recorded path only when its gun was swapped. Always ignores anything placed in the way later."));
+
+		if (Look::SwitchPress(col, "paths", TX("Show walk paths"), m.showPaths,
+			TX("Draws where each bot walks on the ground, while this menu is open or you fly the free camera. Never in a recording."), ok))
+			c.act.Run("mirv_filmmaker takes paths %s", m.showPaths ? "off" : "on");
 	}
 
 	if (Group(c, col, "config.bots.playback.file", T("Scene file"), true)) {
-		const char* labels[2] = { T("Save"), T("Load") };
-		const bool enabled[2] = { ok, ok };
-		const char* tips[2] = { T("Saves the takes and placed objects as this map's scene file."),
-			T("Replaces the takes with the scene file saved for this map.") };
-		const int press = FitButtonRow(col, "scenefile", nullptr, labels, 2, nullptr, enabled, tips);
-		if (press == 0) c.act.Run("mirv_filmmaker takes save scene");
-		else if (press == 1) c.act.Run("mirv_filmmaker takes load scene");
+		// Loading over takes that were never saved asks first.
+		bool& loadArmed = c.Flag("config.bots.confirmload", false);
+		if (!m.takesUnsaved || !ok) loadArmed = false;
+		if (loadArmed) {
+			const int r = ConfirmRow(col, "load", T("Replace the current takes with the saved scene?"), T("Load"));
+			if (r == 1) c.act.Run("mirv_filmmaker takes load scene");
+			if (r != 0) loadArmed = false;
+		} else {
+			const char* labels[2] = { T("Save"), T("Load") };
+			const bool enabled[2] = { ok, ok && m.sceneSaved };
+			const char* tips[2] = { T("Saves the takes and placed objects as this map's scene file."),
+				ok && !m.sceneSaved ? T("No saved scene for this map yet.") : T("Replaces the takes with the scene file saved for this map.") };
+			const int press = FitButtonRow(col, "scenefile", nullptr, labels, 2, nullptr, enabled, tips);
+			if (press == 0) c.act.Run("mirv_filmmaker takes save scene");
+			else if (press == 1) {
+				if (m.takesUnsaved) loadArmed = true;
+				else c.act.Run("mirv_filmmaker takes load scene");
+			}
+		}
+		NoteRow(col, ok && !m.sceneSaved ? T("No saved scene for this map yet.") : T("The scene is saved per map."));
 		bool& armed = c.Flag("config.bots.confirmclear", false);
 		if (ConfirmedButton(col, "clear", armed, T("Clear all takes"),
 			T("Clear every take from the scene? The bots leave and this cannot be undone."), T("Clear all takes"), ok && !m.takes.empty()))
@@ -607,6 +691,9 @@ void ActorsCard(PanelCtx& c, Column& col) {
 		if (WideButton(col, "place", T("Place actor where looking"), ButtonKind::Plain, ok,
 			T("Places a bot under your crosshair, facing you.")))
 			c.act.Run("mirv_filmmaker takes actor place");
+		if (WideButton(col, "follower", T("Add a bot that follows you"), ButtonKind::Plain, ok,
+			T("Adds a bot behind you that walks where you walk until you press Stop. Takes > Directing changes who it follows and how closely.")))
+			c.act.Run("mirv_filmmaker takes actor follow");
 		if (Look::SwitchPress(col, "thirdperson", TX("Third-person preview"), m.thirdPerson,
 			TX("Shows your character from behind, so you can watch its animation while you move or record."), ok))
 			c.act.Run("mirv_filmmaker takes thirdperson %s", m.thirdPerson ? "off" : "on");

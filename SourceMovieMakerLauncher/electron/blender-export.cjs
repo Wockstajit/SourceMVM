@@ -221,7 +221,8 @@ function exportCommand(tools, install, request, inspected) {
   if (request.engine === 'eevee' || request.engine === 'cycles') args.push('-Engine', request.engine);
   if (Number.isSafeInteger(request.fps) && request.fps > 0) args.push('-Fps', String(request.fps));
   if (Number.isSafeInteger(request.maxTexture) && request.maxTexture >= 0) args.push('-MaxTexture', String(request.maxTexture));
-  if (request.bakedLighting === false) args.push('-BakedLighting:$false');
+  // powershell.exe -File cannot pass a switch as false; the authored mode turns baked lighting off.
+  if (request.bakedLighting === false) args.push('-LightingMode', 'authored');
   // Let recorder startup settle before the edit. Preserve the full pre-roll near tick 64.
   if (inTick >= firstCaptureTick + 32 && request.leadIn !== false) args.push('-LeadInTicks', '32');
   if (fileExists(tools.mapData)) args.push('-MapDataTool', tools.mapData, '-MapSounds');

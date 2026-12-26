@@ -21,6 +21,7 @@
 #include "Demo/DemoScan.h"
 #include "Config/DemoOrganizerStore.h" // NormalizeDemoKey, for re-keying a renamed demo
 #include "Demo/PlayingDemoPath.h"
+#include "WorldReady.h"
 #include "Demo/DemoPathCacheMath.h"
 #include "Panorama/FilmmakerMenu.h"
 #include "Panorama/VideoSettingsResolution.h"
@@ -31,6 +32,7 @@
 #include "Panorama/MarkerHud.h"
 #include "Render/WorkspacePreview.h"
 #include "Ui/Host/NativeUiHost.h"        // CS2's native UI: the in-demo filmmaker workspaces
+#include "Ui/Host/ModelStage.h"          // the player model on the animation cards
 #include "Ui/Host/UiInput.h"             // NativeUiInput_SetCameraGrab: a Reposition flies with the game's input
 #include "Panorama/UiLiveReload.h"
 #include "Panorama/AimCrosshairHud.h"
@@ -875,6 +877,9 @@ void PumpCopySwitch() {
 void RunFrame() {
 	g_renderPumpCalls.fetch_add(1, std::memory_order_relaxed);
 	EnsureInitialized();
+	// Before any map loads: a demo given at launch loads without a single main-thread frame.
+	static const bool s_listening = MvmConsoleCapture_Listen();
+	(void)s_listening;
 
 	// ViewFxVm write-site 3 (render-thread pump; viewmodel-rotation experiment).
 	ViewFxVm_RenderPump();
@@ -939,6 +944,7 @@ void RunMainThreadFrame() {
 	PanoramaPerf_Scope mainCost("main.total");
 	g_mainPumpCalls.fetch_add(1, std::memory_order_relaxed);
 	EnsureInitialized();
+	WorldReady_RunFrame();
 
 	// RenderDoc F12 capture can drop our ConCommands from ICvar while the DLL stays mapped.
 	WrpEnsureCommandsRegistered();
@@ -1288,13 +1294,14 @@ void RunMainThreadFrame() {
 	// Read-only evidence for the remaining black composition-layer bug. This does not invoke any
 	// render path or manipulate playback; it only observes engine-owned per-frame calls.
 	// The CS2 ASSETS preview (Props/PropPreview.h) is the same kind of panel and needs the same arming.
-	const bool assetPreview = NativeUi_ConfigUp() && (PropPreview_Active() || ActorAnim::PreviewActive());
-	PreviewRenderProbe_RunFrame(customizeUp, DeathAnimPreview_Active() || assetPreview);
+	// So does the player-model stage of the animation pickers (Ui/Host/ModelStage.h).
+	const bool stagePreview = Ui::ModelStage_Active() || (NativeUi_ConfigUp() && PropPreview_Active());
+	PreviewRenderProbe_RunFrame(customizeUp, stagePreview);
 	// ...and the entity-side half of the same symptom: a preview pawn SPAWNED while the demo is
 	// paused never interpolates, so the renderer skips its body and only the held weapon shows.
 	// Sets the engine's own m_bRenderEvenWhenNotSuccessfullyInterpolated override on preview pawns.
 	// Own module -- see Panorama/PreviewRenderFlag.h.
-	PreviewRenderFlag_RunFrame(customizeUp || DeathAnimPreview_Active() || assetPreview);
+	PreviewRenderFlag_RunFrame(customizeUp || stagePreview);
 
 	// Pick up a layout written straight to the settings store before any panel reads it.
 	UiLayout_MainThreadFrame();
@@ -1347,6 +1354,8 @@ void RunMainThreadFrame() {
 	// CS2's native UI (Ui/Host/NativeUiHost.h): input in, model filled, the shell drawn, the draw data
 	// handed to the render thread, its queued commands run. Before the commit: Studio submits the viewer.
 	{ PanoramaPerf_Scope _p("nativeui"); NativeUi_MainThreadFrame(); }
+	// The player model an animation card asked for this frame, stood under it; put away when none did.
+	{ PanoramaPerf_Scope _p("modelstage"); Ui::ModelStage_MainThreadFrame(); }
 
 	{ PanoramaPerf_Scope _p("previewcommit"); WorkspacePreviewRef().Commit(); }
 	{
@@ -1379,7 +1388,7 @@ void RunMainThreadFrame() {
 	{ PanoramaPerf_Scope _p("lensrain"); LensRain_RunMainThreadFrame(rainIntensity); }
 	// Bot takes: the scene clock and bots of a private match (inert until someone uses them).
 	{ PanoramaPerf_Scope _p("takes"); Takes::RunMainThreadFrame(); }
-	{ PanoramaPerf_Scope _p("sceneeditor"); SceneEditor::RunMainThreadFrame(); }
+	{ PanoramaPerf_Scope _p("sceneeditor"); SceneEditor::RunMainThreadFrame(NativeUi_ConfigUp()); }
 	// Round heat map: follows the demo to its round and the camera to its area (inert while off).
 	{ PanoramaPerf_Scope _p("heatmap"); Heatmap::RunMainThreadFrame(); }
 	// Alternative environment: its pictures, AUTO ALIGN and copy builds land here (inert while unused).

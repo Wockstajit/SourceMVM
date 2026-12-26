@@ -32,7 +32,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 
-const { downloadToFile, extractZip, writeJsonAtomic } = require('./download-util.cjs');
+const { downloadToFile, extractZip, writeJsonAtomic, fetchWithTimeout } = require('./download-util.cjs');
 const { HOTFIX_ASSET, pickHotfix, bundleRuntimeWanted } = require('./runtime-hotfix.cjs');
 const { FX_SAVED_SETTINGS, recoverInterrupted, replaceDirectory } = require('./payload-swap.cjs');
 
@@ -249,16 +249,17 @@ function writeInstalledState(state) {
 }
 
 async function fetchJson(url) {
-  const response = await net.fetch(url, {
+  return fetchWithTimeout(net.fetch, url, {
     headers: {
       Accept: 'application/vnd.github+json',
       'User-Agent': `SourceMovieMaker/${app.getVersion()}`,
     },
+  }, async (response) => {
+    if (!response.ok) {
+      throw new Error(`${url} responded ${response.status} ${response.statusText}.`);
+    }
+    return response.json();
   });
-  if (!response.ok) {
-    throw new Error(`${url} responded ${response.status} ${response.statusText}.`);
-  }
-  return response.json();
 }
 
 /**

@@ -20,9 +20,19 @@ from uuid import uuid4
 import bpy
 from mathutils import Matrix, Quaternion, Vector
 
+
+def require_blender(version, label):
+    """Stop early: older Blender only fails after the import is well under way."""
+    if tuple(version) < (5, 0):
+        sys.exit(f"SourceMVM: Blender export needs Blender 5.0 or newer, but this is Blender {label}.")
+
+
+require_blender(bpy.app.version, bpy.app.version_string)
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from blender_take_idle import loop_idle_animations, remember_import_fps  # noqa: E402
 from blender_take_cache import cached_metadata, source_stamp  # noqa: E402
+from blender_take_item_math import module_values, settle_modules  # noqa: E402
 
 
 SOURCE_UNIT = 0.0254
@@ -1708,6 +1718,36 @@ def mesh_bounds(obj, depsgraph):
     return Bounds.enclosing(evaluated.matrix_world @ Vector(vertex) for vertex in box)
 
 
+class CameraRegions:
+    """Every frame's CameraRegion as arrays, so a mesh is tested against all of them at once."""
+
+    def __init__(self, regions):
+        import numpy as np
+
+        self.low = np.array([region.bounds.low for region in regions], dtype=float).reshape(-1, 3)
+        self.high = np.array([region.bounds.high for region in regions], dtype=float).reshape(-1, 3)
+        self.origins = np.array([region.origin for region in regions], dtype=float).reshape(-1, 3)
+        self.normals = np.array([[normal for normal, _ in region.planes] for region in regions],
+                                dtype=float).reshape(-1, 6, 3)
+        self.limits = np.array([[limit for _, limit in region.planes] for region in regions],
+                               dtype=float).reshape(-1, 6)
+
+    def intersects(self, bounds):
+        """Whether any one region would. Same arithmetic as CameraRegion.intersects."""
+        import numpy as np
+
+        low, high = np.array(bounds.low, dtype=float), np.array(bounds.high, dtype=float)
+        left = np.flatnonzero(((self.low <= high) & (low <= self.high)).all(axis=1))
+        # One plane at a time: most regions drop out at the first planes, which saves the rest.
+        for plane in range(6):
+            if not left.size:
+                return False
+            normals = self.normals[left, plane]
+            nearest = (normals * (np.where(normals >= 0, low, high) - self.origins[left])).sum(axis=1)
+            left = left[nearest <= self.limits[left, plane] + 1e-5]
+        return bool(left.size)
+
+
 def shot_surfaces(meshes, frames, distance, padding):
     """Sample opaque surfaces from the shot. A frustum alone also keeps rooms
     behind every wall. Store hits in a spatial index for conservative object culling."""
@@ -1798,13 +1838,13 @@ def crop_map(scene, frames, route_regions, keep_collections, full_map, distance,
         extents.extend(frame.position for frame in frames)
         envelope = Bounds.enclosing(extents)
         distance = max(1.0, (envelope.high - envelope.low).length)
-    camera_regions = [CameraRegion.from_frame(frame, distance, padding) for frame in frames]
+    camera_regions = CameraRegions([CameraRegion.from_frame(frame, distance, padding) for frame in frames])
     nearby = shot_surfaces(meshes, frames, distance, padding) if visible_area else None
     for obj in objects:
         if obj.type == 'MESH' and obj not in keep:
             bounds = bounds_by_object[obj]
             if (bounds is None or any(region.intersects(bounds) for region in route_regions) or
-                    ((nearby is None or nearby(bounds)) and any(r.intersects(bounds) for r in camera_regions))):
+                    ((nearby is None or nearby(bounds)) and camera_regions.intersects(bounds))):
                 keep.add(obj)
         elif obj.type not in {'MESH', 'EMPTY', 'CAMERA', 'ARMATURE'} or obj.instance_collection:
             # Preserve lights, curves, volumes, and collection instances. Prop skeletons stay
@@ -1859,6 +1899,10 @@ def add_camera(scene, frames, manifest, distance, first_person=False):
     scene.frame_end = len(frames)
     previous = None
     animate_shift = any(sample.shift_x or sample.shift_y for sample in frames)
+    channels = [(camera, "location"), (camera, "rotation_quaternion"), (camera_data, "lens")]
+    if animate_shift:
+        channels += [(camera_data, "shift_x"), (camera_data, "shift_y")]
+    samples = [array('f') for _ in channels]
     for index, frame in enumerate(frames, 1):
         camera.location = frame.position
         rotation = frame.rotation.to_quaternion()
@@ -1868,15 +1912,39 @@ def add_camera(scene, frames, manifest, distance, first_person=False):
         camera_data.lens = camera_data.sensor_width / (2 * frame.horizontal_slope)
         camera_data.shift_x = frame.shift_x
         camera_data.shift_y = frame.shift_y
-        camera.keyframe_insert(data_path="location", frame=index)
-        camera.keyframe_insert(data_path="rotation_quaternion", frame=index)
-        camera_data.keyframe_insert(data_path="lens", frame=index)
-        if animate_shift:
-            camera_data.keyframe_insert(data_path="shift_x", frame=index)
-            camera_data.keyframe_insert(data_path="shift_y", frame=index)
+        for (owner, path), values in zip(channels, samples):
+            # Let Blender create the action, slot and channel groups on the first key.
+            if index == 1:
+                owner.keyframe_insert(data_path=path, frame=index)
+            value = getattr(owner, path)
+            values.extend(value) if hasattr(value, "__len__") else values.append(value)
+    fill_keys(channels, samples, len(frames))
     for animated in (camera, camera_data):
         set_key_interpolation(animated)
     scene.frame_set(1)
+
+
+def fill_keys(channels, samples, count):
+    """Extend each channel's first key to one per frame. Inserting them one by one is quadratic."""
+    import numpy as np
+
+    points = np.empty((count, 2), dtype=np.float32)
+    points[:, 0] = np.arange(1, count + 1)
+    for (owner, path), values in zip(channels, samples):
+        animation = owner.animation_data
+        bag = animation.action.layers[0].strips[0].channelbag(animation.action_slot)
+        track = np.frombuffer(values, dtype=np.float32).reshape(count, -1)
+        for curve in bag.fcurves:
+            if curve.data_path != path:
+                continue
+            first = curve.keyframe_points[0]
+            kinds = first.handle_left_type, first.handle_right_type
+            points[:, 1] = track[:, curve.array_index]
+            curve.keyframe_points.add(count - 1)
+            curve.keyframe_points.foreach_set('co', points.ravel())
+            for key in curve.keyframe_points:
+                key.handle_left_type, key.handle_right_type = kinds
+            curve.update()
 
 
 def hide_opaque_sky_cards(scene):
@@ -2053,18 +2121,25 @@ def load_models(assets, map_package, converter, cache, gameinfo, gloved=frozense
     for key in sorted(variants, key=lambda key: (key[0], key[1], len(key))):
         export_progress(f"Loading model {len(templates) + 1} of {len(variants)}")
         resource, mask = key[:2]
+        reasons = []
         for package in packages:
             if not package.is_file():
                 continue
             try:
                 meshes = model_variants(package, converter, resource, mask, cache, inspected, len(key) == 3)
                 file = convert_resource(package, resource, converter, cache, gameinfo, meshes)
-            except ValueError:
+                objects = load_cached_model(file)
+            except (ValueError, RuntimeError) as error:
+                reasons.append(str(error).strip())
                 continue
-            templates[key] = load_cached_model(file)
+            if objects:
+                templates[key] = objects
+            else:
+                reasons.append(f"{file.name} holds no objects")
             break
-        if not templates.get(key):
-            raise ValueError(f"Unable to resolve the recorded model {resource} with mesh mask {mask} in the installed game.")
+        if key not in templates:
+            print(f"SourceMVM: left out the recorded model {resource} with mesh mask {mask}: "
+                  f"{'; '.join(reasons) or 'no installed game package was found'}", flush=True)
     bpy.context.view_layer.update()
     return templates
 
@@ -2100,7 +2175,7 @@ def add_map_clutter(scene, map_name, package, converter, cache, gameinfo, frames
     return counts
 
 
-def create_model_instance(collection, template, entity, asset):
+def create_model_instance(collection, template, entity, asset, part=None):
     label = ' '.join(entity.get("label", "").split())
     name = label or Path(asset["model"]).stem.replace('_', ' ')
     root = bpy.data.objects.new(name, None)
@@ -2111,6 +2186,14 @@ def create_model_instance(collection, template, entity, asset):
     root["source_role"] = entity["role"]
     if entity.get("finish"):
         root["source_finish"] = json.dumps(entity["finish"])
+    if entity.get("stickers"):
+        root["source_stickers"] = json.dumps(entity["stickers"])
+    if part:
+        root["source_item_part"] = json.dumps(part)
+    for field, property_name in (("charm", "source_charm"), ("nameTag", "source_name_tag"),
+                                 ("statTrak", "source_stattrak")):
+        if field in entity:
+            root[property_name] = json.dumps(entity[field])
     collection.objects.link(root)
     copies = {obj: obj.copy() for obj in template}
     armatures = []
@@ -2501,7 +2584,9 @@ def import_animation(scene, frames, manifest, rows, assets, templates, distance)
         if (frame_number - 1) % 16 == 0:
             export_progress(f"Animating frame {frame_number} of {len(rows)}")
         view_gloves = has_view_gloves(row["entities"], assets)
-        for entity in row["entities"]:
+        entities = settle_modules(row["entities"], assets)
+        shown = module_values(entities, assets)
+        for entity in entities:
             role = entity["role"]
             if role == "breakable":
                 continue
@@ -2509,14 +2594,18 @@ def import_animation(scene, frames, manifest, rows, assets, templates, distance)
                 continue
             # A POV change can add or remove a glove attachment without changing the arm handle.
             worn = view_gloves if role == "viewArms" else (entity["handle"], entity["asset"]) in gloved
-            key = (entity["handle"], entity["asset"], role, worn)
+            # A counter that changes during the take gets its own instance for each value.
+            part = shown.get((entity["handle"], entity["asset"]))
+            key = (entity["handle"], entity["asset"], role, worn, part)
             asset = assets[entity["asset"]]
+            if template_key(asset, worn) not in templates:
+                continue    # load_models already said why this model is missing.
             if key not in instances:
                 if role.startswith("view"):
                     parent = take_collection(view_layer.collection, "Viewmodel")
                     category = {"viewWeapon": "Held weapons", "viewArms": "Arms", "viewAttachment": "Gloves and attachments"}
                     collection = take_collection(parent, category.get(role, "Other attachments"))
-                elif role in {"povPlayer", "povGloves", "povWeapon"}:
+                elif role in {"povPlayer", "povGloves", "povWeapon", "povModule"}:
                     collection = take_collection(take_collection(scene.collection, "Players"), "POV body and equipment")
                     # Only a first-person take looks out of this body; any other camera sees it.
                     collection.hide_render = collection.hide_viewport = manifest.get("cameraSource", "pov") == "pov"
@@ -2524,14 +2613,15 @@ def import_animation(scene, frames, manifest, rows, assets, templates, distance)
                     collection = take_collection(take_collection(scene.collection, "Players"), "Ragdolls")
                 elif role in {"player", "gloves"}:
                     collection = take_collection(scene.collection, "Players")
-                elif role in {"weapon", "droppedWeapon"}:
+                elif role in {"weapon", "droppedWeapon", "weaponModule"}:
                     parent = take_collection(scene.collection, "Weapons")
-                    collection = take_collection(parent, "Carried" if role == "weapon" else "Dropped")
+                    collection = take_collection(parent, {"weapon": "Carried", "droppedWeapon": "Dropped",
+                                                          "weaponModule": "Counters, name plates and charms"}[role])
                 else:
                     parent = take_collection(scene.collection, "Entities")
                     collection = take_collection(parent, {"projectile": "Grenade projectiles", "plantedBomb": "Bomb"}.get(role, "Other entities"))
                 template = templates[template_key(asset, worn)]
-                instance = create_model_instance(collection, template, entity, asset)
+                instance = create_model_instance(collection, template, entity, asset, part)
                 instances[key] = (*instance, [], {})
             root, armatures, _, visible, previous = instances[key]
             visible.append(frame_number)
@@ -3208,21 +3298,42 @@ def main(argv):
                                                load_transmissive_texture if load_glass_texture else None)
     if transmissive:
         print(f"SourceMVM: restored back-face transmission on {transmissive} foliage and card materials.", flush=True)
-    if load_glass_texture:
+    # Character textures come from the installed game, so a prepared map needs these too.
+    skinned = [obj for obj in bpy.data.objects if "source_finish" in obj]
+    carrying = [obj for obj in bpy.data.objects if "source_stickers" in obj or "source_item_part" in obj]
+    missing_inputs = [name for name, found in (("--gameinfo", gameinfo and gameinfo.is_file()),
+                                               ("--vrf", args.vrf and args.vrf.is_file()),
+                                               ("--cache", args.cache)) if not found]
+    if missing_inputs:
+        if assets or skinned or carrying:
+            print(f"SourceMVM: weapon skins, stickers, items and cloth shading were left out: "
+                  f"{', '.join(missing_inputs)} not found.", flush=True)
+    else:
         from blender_take_characters import restore_cloth_shading
+        game_package = map_path if map_path.suffix.lower() == '.vpk' else gameinfo.with_name("pak01_dir.vpk")
 
         def load_cloth_mask(resource):
-            return load_source_texture(resource, map_path, args.vrf.resolve(), args.cache.resolve(), gameinfo, "cloth")
+            args.cache.mkdir(parents=True, exist_ok=True)
+            return load_source_texture(resource, game_package, args.vrf.resolve(), args.cache.resolve(), gameinfo,
+                                       "cloth")
 
         clothed = restore_cloth_shading(bpy.data.materials, load_cloth_mask)
         if clothed:
             print(f"SourceMVM: restored cloth sheen on {clothed} character materials.", flush=True)
-        skinned = [obj for obj in bpy.data.objects if "source_finish" in obj]
-        if skinned:
+        if skinned or carrying:
             from blender_take_skins import GameAssets, apply_finishes, read_image_pixels
             game = GameAssets(args.vrf.resolve(), gameinfo.with_name("pak01_dir.vpk"), args.cache.resolve(), read_image_pixels)
-            painted, notes = apply_finishes(skinned, game, progress=export_progress)
-            print(f"SourceMVM: repainted {painted} of {len(skinned)} skinned weapons and gloves.", flush=True)
+            notes = []
+            if skinned:
+                painted, notes = apply_finishes(skinned, game, progress=export_progress)
+                print(f"SourceMVM: repainted {painted} of {len(skinned)} skinned weapons and gloves.", flush=True)
+            # Stickers go over the paint, so they come second.
+            if carrying:
+                from blender_take_items import apply_items
+                changed, missing = apply_items(carrying, game, progress=export_progress)
+                notes += missing
+                print(f"SourceMVM: added stickers, counters, names or charm patterns to {changed} of "
+                      f"{len(carrying)} weapon models.", flush=True)
             for note in notes:
                 print(f"SourceMVM: {note}", flush=True)
     if baked_triangles:
@@ -3339,7 +3450,7 @@ def main(argv):
             print(f"SourceMVM: map prop journal unavailable: {error}", flush=True)
         try:
             smoke_slots = journal_tracks(smoke_file, [frame.tick for frame in frames])
-        except ValueError as error:
+        except (ValueError, KeyError, TypeError, OSError) as error:
             print(f"SourceMVM: editable smoke unavailable: {error}", flush=True)
     smoke_folder = output.with_name(f"{output.stem}-volumes")
     if args.native_overlay:

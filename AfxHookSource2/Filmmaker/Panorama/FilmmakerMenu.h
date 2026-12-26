@@ -61,6 +61,7 @@ private:
 	bool m_buildAttempted = false;
 	bool m_pauseTrackerInstalled = false;
 	short m_symPauseMenu = -1;
+	short m_symLoadingScreen = -1;
 	bool m_showRequested = false;
 	std::vector<std::string> m_evalQueue;
 	void* m_rootPanel = nullptr;

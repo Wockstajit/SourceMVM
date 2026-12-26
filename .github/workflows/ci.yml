@@ -91,6 +91,25 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $failed += $test.Name }
           }
           if ($failed.Count) { Write-Host "Failed: $($failed -join ', ')"; exit 1 }
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: FilmmakerDemoInfoGo/go.mod
+          cache-dependency-path: FilmmakerDemo*Go/go.sum
+      # The demo helpers. The CS:GO converter needs the same -ldflags build-source2.bat passes.
+      - name: Go demo helpers
+        run: |
+          $failed = @()
+          foreach ($module in 'Info', 'Repair', 'Keyframes', 'CsgoPort') {
+            Push-Location "FilmmakerDemo${module}Go"
+            $flags = @()
+            if ($module -eq 'CsgoPort') { $flags = '-ldflags', '-X google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=ignore' }
+            go build @flags ./...
+            if ($LASTEXITCODE -ne 0) { $failed += "$module build" }
+            go test @flags ./...
+            if ($LASTEXITCODE -ne 0) { $failed += "$module test" }
+            Pop-Location
+          }
+          if ($failed.Count) { Write-Host "Failed: $($failed -join ', ')"; exit 1 }
 
   launcher-build:
     needs: changes
@@ -127,6 +146,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File Automation/tests/launcher-host-tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File Automation/tests/demo-playback-tests.ps1
 
   # The CS2 and Deadlock hooks and their native tests, built with Ninja so sccache can cache each
   # compile. A Deadlock-only change builds and tests only the Deadlock targets. The environment

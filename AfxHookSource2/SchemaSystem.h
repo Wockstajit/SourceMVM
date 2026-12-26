@@ -140,7 +140,12 @@ struct ClientDllOffsets_t {
 		ptrdiff_t m_pWeaponServices = 0; // CPlayer_WeaponServices*
 		ptrdiff_t m_pObserverServices = 0; // CPlayer_ObserverServices*
 		ptrdiff_t m_pCameraServices = 0; // CPlayer_CameraServices*
+		ptrdiff_t m_pMovementServices = 0; // CPlayer_MovementServices*; optional (Alyx walking's crouch)
 	} C_BasePlayerPawn;
+
+	struct CCSPlayer_MovementServices {
+		ptrdiff_t m_flDuckAmount = 0; // float 0..1; optional
+	} CCSPlayer_MovementServices;
 
 	struct CPlayer_CameraServices {
 		ptrdiff_t m_hViewEntity = 0; // CHandle< CBaseEntity >
@@ -211,6 +216,7 @@ struct ClientDllOffsets_t {
 		ptrdiff_t m_szCurrentLoadCachedFileName = 0;  // char[], optional cache invalidation hint
 		ptrdiff_t m_iItemDefinitionIndex = 0; // uint16
 		ptrdiff_t m_iEntityQuality = 0;       // int32 (set to 3 = unusual on knife/glove swap; optional)
+		ptrdiff_t m_szCustomName = 0;         // char[161] name tag text (optional)
 		ptrdiff_t m_iItemID = 0;              // uint64 (full item id; Andromeda/nerv copy for glove resolve)
 		ptrdiff_t m_iItemIDHigh = 0;          // uint32 (-1 forces fallback fields)
 		ptrdiff_t m_iItemIDLow = 0;           // uint32

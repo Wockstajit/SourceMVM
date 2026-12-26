@@ -417,7 +417,53 @@ void ReadFinishAttributes(unsigned char* itemView, int fallbackPaint, int fallba
 	out.wear = ReadItemAttributeFloat(itemView, kPaintWearAttributeId, fallbackWear);
 }
 
+// Feeds every attribute of one CAttributeList into `out`. POD-only so the caller can guard it.
+void ReadExtraAttributes(unsigned char* itemView, ptrdiff_t listOff, EconExtras& out) {
+	const ClientDllOffsets_t& offsets = g_clientDllOffsets;
+	if (listOff == 0 || offsets.C_AttributeList.m_Attributes == 0
+		|| offsets.CEconItemAttribute.m_iAttributeDefinitionIndex == 0
+		|| offsets.CEconItemAttribute.m_flValue == 0)
+		return;
+	AttributeVectorView vec;
+	if (!TryMakeAttributeVector(itemView + listOff + offsets.C_AttributeList.m_Attributes, vec))
+		return;
+	for (int i = 0; i < vec.count; ++i) {
+		const unsigned char* attribute = vec.data + static_cast<ptrdiff_t>(i) * vec.stride;
+		ApplyEconAttribute(out,
+			*reinterpret_cast<const uint16_t*>(attribute + offsets.CEconItemAttribute.m_iAttributeDefinitionIndex),
+			*reinterpret_cast<const float*>(attribute + offsets.CEconItemAttribute.m_flValue));
+	}
+}
+
 } // namespace
+
+bool ReadEconEntityExtras(CEntityInstance* entity, EconItemExtras& out) {
+	out = EconItemExtras{};
+	const ClientDllOffsets_t& offsets = g_clientDllOffsets;
+	if (!entity || !g_cosmeticsOffsetsOk || !LooksLikeWeaponEntity(entity))
+		return false;
+	unsigned char* w = reinterpret_cast<unsigned char*>(entity);
+	__try {
+		unsigned char* itemView = w + offsets.C_EconEntity.m_AttributeManager + offsets.C_AttributeContainer.m_Item;
+		// The networked list holds a demo item's values, so it is read first.
+		ReadExtraAttributes(itemView, offsets.C_EconItemView.m_NetworkedDynamicAttributes, out.extras);
+		ReadExtraAttributes(itemView, offsets.C_EconItemView.m_AttributeList, out.extras);
+		const int fallback = offsets.C_EconEntity.m_nFallbackStatTrak
+			? *reinterpret_cast<const int32_t*>(w + offsets.C_EconEntity.m_nFallbackStatTrak) : -1;
+		if (!out.extras.hasStatTrak && fallback >= 0) {
+			out.extras.hasStatTrak = true;
+			out.extras.statTrak = static_cast<uint32_t>(fallback);
+		}
+		if (offsets.C_EconItemView.m_szCustomName) {
+			const char* name = reinterpret_cast<const char*>(itemView + offsets.C_EconItemView.m_szCustomName);
+			for (size_t i = 0; i + 1 < sizeof(out.nameTag) && name[i]; ++i) out.nameTag[i] = name[i];
+		}
+	} __except (1) {
+		out = EconItemExtras{};
+		return false;
+	}
+	return !out.extras.Empty() || out.nameTag[0];
+}
 
 bool ReadEconEntityFinish(CEntityInstance* entity, EconFinish& out) {
 	out = EconFinish{};

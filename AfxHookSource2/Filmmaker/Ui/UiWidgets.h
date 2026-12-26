@@ -169,6 +169,7 @@ struct ListRowSpec {
 	bool hasSwitch = false;
 	bool* switchOn = nullptr; // toggled in place
 	bool* switchChanged = nullptr;
+	float thumbW = 0.0f;      // room kept at the row's left for a picture the caller draws (pixels)
 };
 bool ListRow(const char* id, const Rect& r, const ListRowSpec& spec);
 // The height a list row needs at this width so its name and meta lines wrap without being cut: at

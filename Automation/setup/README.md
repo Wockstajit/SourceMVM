@@ -46,9 +46,5 @@ another GPU.
 
 ## Verification
 
-`Automation/tests/portable-setup-runtime-tests.ps1` installs locally prepared archives into a fresh
-folder with spaces. It checks repeat installation, hash rejection and archive-path confinement. The
-test expects the package archives under `build/packages/<manifest version>`.
-
 A real fresh-checkout launch must also verify the process, netcon and hook health. An extraction
 test alone does not prove the game runs. No friend's hardware was used for the local test.

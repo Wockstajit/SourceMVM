@@ -108,6 +108,8 @@ bool CameraBridge_GetAltDown();
 // The placed cameras and lights and their key paths, drawn in the world next to the camera path
 // (SceneOverlayData.h). Its own feature: it never touches the path's draw flag. Null clears it.
 void CameraBridge_SetSceneOverlay(std::shared_ptr<const SceneOverlay> overlay);
+// The same for where the bots walk (SceneEditor.cpp). Both show at once.
+void CameraBridge_SetWalkOverlay(std::shared_ptr<const SceneOverlay> overlay);
 
 // Style the in-world keyframe gizmos for the camera-marker system: paint them in
 // the global Freeze (blue) / Live (gold) colour with a glow, and draw the aimed-at

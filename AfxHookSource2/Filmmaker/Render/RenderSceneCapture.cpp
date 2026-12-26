@@ -149,12 +149,56 @@ bool ReadAttachment(CEntityInstance* entity, const char* name, Transform& transf
 	} __except (1) { return false; }
 }
 
-// `finish` is the paint the entity is drawn with, when it has one. A first-person copy takes it
-// from the item it shows, because the copy itself is not an econ entity. `wearer` is the player a
-// glove model is worn by, so the reader knows whose default gloves it replaces.
+// The stickers, charm, name tag and StatTrak count of a weapon. A value the item does not record is
+// left out, so the reader never mistakes a default for it.
+void WriteExtras(JsonBuilder& json, const EconItemExtras& item) {
+	const auto number = [&json](const char* name, const EconValue& value) {
+		if (value.has) json.DoubleField(name, value.value);
+	};
+	bool stickers = false;
+	for (const EconSticker& sticker : item.extras.stickers) stickers = stickers || sticker.kit;
+	if (stickers) {
+		json.Key("stickers");
+		json.BeginArray();
+		for (int slot = 0; slot < kEconStickerSlots; ++slot) {
+			const EconSticker& sticker = item.extras.stickers[slot];
+			if (!sticker.kit) continue;
+			json.BeginObject();
+			json.IntField("slot", slot);
+			json.IntField("kit", sticker.kit);
+			number("wear", sticker.wear);
+			number("scale", sticker.scale);
+			number("rotation", sticker.rotation);
+			number("offsetX", sticker.offsetX);
+			number("offsetY", sticker.offsetY);
+			if (sticker.hasSchema) json.IntField("schema", sticker.schema);
+			json.EndObject();
+		}
+		json.EndArray();
+	}
+	const EconCharm& charm = item.extras.charm;
+	if (charm.kit) {
+		json.Key("charm");
+		json.BeginObject();
+		json.IntField("kit", charm.kit);
+		number("offsetX", charm.offsetX);
+		number("offsetY", charm.offsetY);
+		number("offsetZ", charm.offsetZ);
+		if (charm.hasSeed) json.IntField("seed", charm.seed);
+		if (charm.sticker) json.IntField("sticker", charm.sticker);
+		json.EndObject();
+	}
+	if (item.nameTag[0]) json.StringField("nameTag", item.nameTag);
+	if (item.extras.hasStatTrak) json.IntField("statTrak", item.extras.statTrak);
+}
+
+// `finish` is the paint the entity is drawn with, when it has one, and `extras` what else is on it.
+// A first-person copy takes both from the item it shows, because the copy itself is not an econ
+// entity. `wearer` is the player a glove model is worn by, so the reader knows whose default gloves
+// it replaces; for a weapon module it is the weapon that carries it.
 void WriteEntity(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstance* entity,
 	const char* role, bool weapon = false, std::string_view label = {}, const EconFinish* finish = nullptr,
-	CEntityInstance* wearer = nullptr) {
+	CEntityInstance* wearer = nullptr, const EconItemExtras* extras = nullptr) {
 	if (!entity) return;
 	const auto handle = entity->GetHandle();
 	if (!handle.IsValid()) return;
@@ -193,6 +237,7 @@ void WriteEntity(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstanc
 		entities.DoubleField("wear", finish->wear);
 		entities.EndObject();
 	}
+	if (extras) WriteExtras(entities, *extras);
 	if (weapon) {
 		Transform muzzle;
 		if (ReadAttachment(entity, "muzzle", muzzle) || ReadAttachment(entity, "muzzle_flash", muzzle)) {
@@ -206,12 +251,6 @@ void WriteEntity(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstanc
 CEntityInstance* WeaponFor(CEntityInstance* pawn) {
 	const auto handle = pawn->GetActiveWeaponHandle();
 	return handle.IsValid() ? EntityAt(handle.GetEntryIndex()) : nullptr;
-}
-
-void WriteWeapon(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstance* weapon, const char* role) {
-	EconFinish finish;
-	const bool painted = ReadEconEntityFinish(weapon, finish);
-	WriteEntity(entities, definitions, weapon, role, true, {}, painted ? &finish : nullptr);
 }
 
 bool IsGloveModel(CEntityInstance* entity) {
@@ -237,6 +276,63 @@ int ReadChildOwners(CEntityInstance* entity, CEntityInstance** children, int cap
 		}
 	} __except (1) {}
 	return count;
+}
+
+// What the recorder read off one weapon and which models the game hangs on it, for mvm_debug.
+void LogWeaponItem(const char* role, CEntityInstance* weapon, const EconItemExtras& item) {
+	if (!weapon || !MvmDebugLog_Active()) return;
+	for (int slot = 0; slot < kEconStickerSlots; ++slot) {
+		const EconSticker& sticker = item.extras.stickers[slot];
+		if (!sticker.kit) continue;
+		MvmDebugLog_Linef("scene.items", "%s slot=%d sticker=%u wear=%s%.4f rotation=%s%.2f offset=%s(%.5f,%.5f) schema=%s%u",
+			role, slot, sticker.kit, sticker.wear.has ? "" : "absent:", sticker.wear.value,
+			sticker.rotation.has ? "" : "absent:", sticker.rotation.value,
+			sticker.offsetX.has || sticker.offsetY.has ? "" : "absent:", sticker.offsetX.value, sticker.offsetY.value,
+			sticker.hasSchema ? "" : "absent:", sticker.schema);
+	}
+	const EconCharm& charm = item.extras.charm;
+	MvmDebugLog_Linef("scene.items", "%s charm=%u seed=%s%u position=%s(%.4f,%.4f,%.4f) statTrak=%s%u nameTag='%s'",
+		role, charm.kit, charm.hasSeed ? "" : "absent:", charm.seed, charm.offsetX.has ? "" : "absent:",
+		charm.offsetX.value, charm.offsetY.value, charm.offsetZ.value, item.extras.hasStatTrak ? "" : "absent:",
+		item.extras.statTrak, item.nameTag);
+}
+
+void LogChild(const char* role, CEntityInstance* child) {
+	if (!MvmDebugLog_Active()) return;
+	char path[320] = "";
+	CosmeticReadEntityModelPath(child, path, sizeof(path));
+	const char* className = child->GetClientClassName();
+	MvmDebugLog_Linef("scene.items", "%s child class=%s model='%s'", role, className ? className : "?", path);
+}
+
+// The StatTrak counter, name plate and charm are client-side models the game parents to the weapon.
+// Recording them keeps the placement and charm swing the game computed.
+void WriteWeaponModules(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstance* weapon, bool log) {
+	constexpr int kMaxChildren = 16;
+	CEntityInstance* children[kMaxChildren];
+	int total = ReadChildOwners(weapon, children, kMaxChildren);
+	for (int index = 0; index < total; ++index) {
+		CEntityInstance* child = children[index];
+		if (log) LogChild("weapon", child);
+		char path[320];
+		CosmeticReadEntityModelPath(child, path, sizeof(path));
+		if (std::strstr(path, "weapons/models/shared/stattrak/") || std::strstr(path, "weapons/models/shared/nametag/")
+			|| std::strstr(path, "weapons/keychains/"))
+			WriteEntity(entities, definitions, child, "weaponModule", false, {}, nullptr, weapon);
+		total += ReadChildOwners(child, children + total, kMaxChildren - total);
+	}
+}
+
+void WriteWeapon(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstance* weapon, const char* role,
+	bool log) {
+	EconFinish finish;
+	const bool painted = ReadEconEntityFinish(weapon, finish);
+	EconItemExtras extras;
+	const bool carries = ReadEconEntityExtras(weapon, extras);
+	if (log && carries) LogWeaponItem(role, weapon, extras);
+	WriteEntity(entities, definitions, weapon, role, true, {}, painted ? &finish : nullptr, nullptr,
+		carries ? &extras : nullptr);
+	WriteWeaponModules(entities, definitions, weapon, log && carries);
 }
 
 void WriteViewmodelAttachments(JsonBuilder& entities, JsonBuilder& definitions,
@@ -326,9 +422,17 @@ void RenderSceneCapture_Collect(int frameIndex) {
 		EconFinish weaponFinish, gloveFinish;
 		const bool paintedWeapon = ReadEconEntityFinish(weapon, weaponFinish);
 		const bool paintedGloves = ReadPawnGloveFinish(viewer, gloveFinish);
+		EconItemExtras extras;
+		const bool carries = ReadEconEntityExtras(weapon, extras);
+		if (frameIndex == 0 && viewWeapon && MvmDebugLog_Active()) {
+			if (carries) LogWeaponItem("viewWeapon", viewWeapon, extras);
+			CEntityInstance* children[16];
+			const int count = ReadChildOwners(viewWeapon, children, 16);
+			for (int index = 0; index < count; ++index) LogChild("viewWeapon", children[index]);
+		}
 		WriteEntity(entities, definitions, viewArms, "viewArms");
 		WriteEntity(entities, definitions, viewWeapon, "viewWeapon", true, {},
-			paintedWeapon ? &weaponFinish : nullptr);
+			paintedWeapon ? &weaponFinish : nullptr, nullptr, carries ? &extras : nullptr);
 		WriteViewmodelAttachments(entities, definitions, viewArms, viewWeapon,
 			paintedGloves ? &gloveFinish : nullptr);
 	}
@@ -344,7 +448,7 @@ void RenderSceneCapture_Collect(int frameIndex) {
 				WriteEntity(entities, definitions, entity, "breakable");
 			else if (IsGrenadeClass(designer)) WriteEntity(entities, definitions, entity, "projectile");
 			else if (designer.rfind("weapon_", 0) == 0 && IsDroppedWeapon(entity, designer))
-				WriteWeapon(entities, definitions, entity, "droppedWeapon");
+				WriteWeapon(entities, definitions, entity, "droppedWeapon", frameIndex == 0);
 			else if (designer == "planted_c4") WriteEntity(entities, definitions, entity, "plantedBomb");
 			continue;
 		}
@@ -355,7 +459,7 @@ void RenderSceneCapture_Collect(int frameIndex) {
 		const char* name = entity->GetPlayerName();
 		WriteEntity(entities, definitions, pawn, pov ? "povPlayer" : "player", false,
 			name ? std::string_view(name, strnlen_s(name, 128)) : std::string_view{});
-		WriteWeapon(entities, definitions, WeaponFor(pawn), pov ? "povWeapon" : "weapon");
+		WriteWeapon(entities, definitions, WeaponFor(pawn), pov ? "povWeapon" : "weapon", frameIndex == 0);
 		// Skinned gloves are their own model, worn over a body that hides its default pair.
 		EconFinish gloveFinish;
 		const int gloves = PawnGloveEntityIndex(reinterpret_cast<unsigned char*>(pawn));

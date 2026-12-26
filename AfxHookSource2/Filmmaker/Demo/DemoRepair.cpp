@@ -9,6 +9,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include "DemoHelperProcess.h"
+
 #include <atomic>
 #include <filesystem>
 #include <mutex>
@@ -235,7 +237,8 @@ void SetState(RepairState s, const std::string& text) {
 	g_status = text;
 }
 
-// Runs the helper and waits. Returns its exit code, or -1 if it could not be started or was cancelled.
+// Runs the helper in a capped job and waits. Returns its exit code (1 when stopped at the time
+// limit), or -1 if it could not be started or was cancelled.
 int RunHelper(const std::wstring& exe, const std::wstring& args) {
 	if (g_cancel.load()) return -1;
 	std::wstring cmd = L"\"" + exe + L"\" " + args;
@@ -251,31 +254,25 @@ int RunHelper(const std::wstring& exe, const std::wstring& args) {
 			CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED,
 			nullptr, nullptr, &si, &pi))
 		return -1;
-	HANDLE job = CreateJobObjectW(nullptr, nullptr);
-	if (job) {
-		JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
-		limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-		if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof(limit))
-			|| !AssignProcessToJobObject(job, pi.hProcess)) {
-			CloseHandle(job);
-			job = nullptr;
-		}
-	}
-	bool cancelled = false;
-	{
+	HANDLE job = CreateDemoHelperJob(kDemoRepairMemoryLimit);
+	bool cancelled = !job || !AssignProcessToJobObject(job, pi.hProcess); // never run it without the cap
+	if (!cancelled) {
 		std::lock_guard<std::mutex> lock(g_mx);
 		cancelled = g_cancel.load();
-		if (!cancelled) g_activeJob = job ? job : pi.hProcess;
+		if (!cancelled) g_activeJob = job;
 	}
 	if (cancelled) {
-		if (job) { TerminateJobObject(job, 1); CloseHandle(job); }
-		else TerminateProcess(pi.hProcess, 1);
+		TerminateProcess(pi.hProcess, 1);
+		if (job) CloseHandle(job);
 		CloseHandle(pi.hThread);
 		CloseHandle(pi.hProcess);
 		return -1;
 	}
 	ResumeThread(pi.hThread);
-	WaitForSingleObject(pi.hProcess, INFINITE);
+	if (WaitForSingleObject(pi.hProcess, kDemoConvertTimeoutMs) == WAIT_TIMEOUT) {
+		TerminateJobObject(job, 1);
+		WaitForSingleObject(pi.hProcess, 2000);
+	}
 	{
 		std::lock_guard<std::mutex> lock(g_mx);
 		g_activeJob = nullptr;
@@ -284,7 +281,7 @@ int RunHelper(const std::wstring& exe, const std::wstring& args) {
 	GetExitCodeProcess(pi.hProcess, &code);
 	CloseHandle(pi.hThread);
 	CloseHandle(pi.hProcess);
-	if (job) CloseHandle(job);
+	CloseHandle(job);
 	return g_cancel.load() ? -1 : (int)code;
 }
 
@@ -327,10 +324,8 @@ void DemoRepair_Reset() {
     g_cancel.store(true);
     {
         std::lock_guard<std::mutex> lock(g_mx);
-        if (g_activeJob) {
-            if (!TerminateJobObject(g_activeJob, 1))
-                TerminateProcess(g_activeJob, 1);
-        }
+        if (g_activeJob)
+            TerminateJobObject(g_activeJob, 1);
     }
     if (g_worker.joinable()) g_worker.join();
     g_cancel.store(false);

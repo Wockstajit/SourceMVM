@@ -6,6 +6,7 @@
 #include "NativeUiHost.h"
 
 #include "../../Filmmaker.h"
+#include "../../SceneEditor/SceneEditor.h"
 #include "../../Cosmetics/CosmeticOverrideSystem.h"
 #include "../../Debug/MvmDebugLog.h"
 #include "../../Input/Keybinds.h"
@@ -210,7 +211,14 @@ void FillTakes(HudModel::Takes& t, const std::string& recordKey, const std::stri
 	default: t.kind = TK::Kind::None; break;
 	}
 	t.a = Clock(st.elapsedSec);
-	t.b = Clock(st.lengthSec);
+	t.b = st.lengthSec < 0 ? std::string() : Clock(st.lengthSec); // a follower's scene has no end
+}
+
+// Any private match on this PC, whether or not the menu was ever opened in it (Insert sets it up).
+void FillMatchHint(HudModel::MatchHint& h, const HudModel::Takes& takes, const std::string& key) {
+	h.shown = Filmmaker::Takes::JoinedMatch() && !NativeUi_Up() && takes.kind == HudModel::Takes::Kind::None
+		&& MovieHud_Visible() && !SceneEditor::Enabled();
+	h.key = key;
 }
 
 // ---------------------------------------------------------------------------------------- viewport
@@ -237,16 +245,19 @@ void FillHudModel(HudModel& out) {
 	FillFx(out.fx);
 	// The Takes keys come from the same bindings (Input/Keybinds.h).
 	static uint64_t s_rev = ~0ull;
-	static std::string s_record = "F6", s_play = "F7";
+	static std::string s_record = "F6", s_play = "F7", s_menu = "Insert";
 	if (Keybinds_Revision() != s_rev) {
 		s_rev = Keybinds_Revision();
 		JsonValue names;
 		if (JsonParse(Keybinds_NamesJson(), names)) {
 			s_record = Str(names, "takes.record", "F6");
 			s_play = Str(names, "takes.play", "F7");
+			s_menu = Str(names, "test.menu", "INS");
+			if (s_menu == "INS") s_menu = "Insert"; // spelled out, for someone who has never pressed it
 		}
 	}
 	FillTakes(out.takes, s_record, s_play);
+	FillMatchHint(out.matchHint, out.takes, s_menu);
 	FillViewport(out.viewport);
 }
 

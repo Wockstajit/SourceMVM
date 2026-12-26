@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('sourceMvm', {
   getResolvedPaths: (settings) => ipcRenderer.invoke('paths:resolved', settings),
   getPathSizes: (targets) => ipcRenderer.invoke('paths:sizes', targets),
   revealPath: (target) => ipcRenderer.invoke('path:reveal', target),
+  revealLaunchLog: () => ipcRenderer.invoke('log:reveal'),
   openHcTracker: () => ipcRenderer.invoke('link:hctracker'),
   getSettings: () => ipcRenderer.invoke('settings:get'),
   saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),

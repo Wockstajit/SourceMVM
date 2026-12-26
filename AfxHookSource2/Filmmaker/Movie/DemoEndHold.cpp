@@ -71,21 +71,25 @@ int ReadGamePhase() {
 	if (!g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex) return -1;
 	if (!g_clientDllOffsets.C_CSGameRulesProxy.m_pGameRules) return -1;
 	if (!g_clientDllOffsets.C_CSGameRules.m_gamePhase) return -1;
-	// Deliberately NOT cached across frames. The proxy entity is recreated on every level load
-	// and the editor lives through demo changes; a stale pointer here would be read as a game
-	// phase. The scan is a pointer compare per entity over a few hundred slots, once a frame,
-	// and it stops at the first hit -- cs_gamerules sits at a low index.
+	// Only the INDEX is cached, never the pointer: the proxy is recreated on every level load, so
+	// the slot's class name is checked on each use and a miss rescans.
+	static int s_index = -1;
 	const int highest = GetHighestEntityIndex();
-	for (int i = 0; i <= highest; ++i) {
+	auto gameRulesAt = [highest](int i) -> CEntityInstance* {
+		if (i < 0 || i > highest) return nullptr;
 		auto* ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, i);
-		if (!ent) continue;
-		const char* className = ent->GetClassName();
-		if (!className || 0 != strcmp("cs_gamerules", className)) continue;
-		auto* rules = *(unsigned char**)((unsigned char*)ent + g_clientDllOffsets.C_CSGameRulesProxy.m_pGameRules);
-		if (!rules) return -1;
-		return *(int*)(rules + g_clientDllOffsets.C_CSGameRules.m_gamePhase);
+		const char* className = ent ? ent->GetClassName() : nullptr;
+		return className && 0 == strcmp("cs_gamerules", className) ? ent : nullptr;
+	};
+	CEntityInstance* ent = gameRulesAt(s_index);
+	for (int i = 0; !ent && i <= highest; ++i) {
+		ent = gameRulesAt(i);
+		if (ent) s_index = i;
 	}
-	return -1;
+	if (!ent) return -1;
+	auto* rules = *(unsigned char**)((unsigned char*)ent + g_clientDllOffsets.C_CSGameRulesProxy.m_pGameRules);
+	if (!rules) return -1;
+	return *(int*)(rules + g_clientDllOffsets.C_CSGameRules.m_gamePhase);
 }
 
 void DemoCmd(const char* c) {

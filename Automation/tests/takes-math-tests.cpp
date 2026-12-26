@@ -2,6 +2,7 @@
 // clock, and the file format. Live behaviour needs a private match; see Docs/features/bot-takes.md.
 
 #include "../../AfxHookSource2/Filmmaker/Takes/TakesMath.h"
+#include "../../AfxHookSource2/Filmmaker/Takes/TakesSteerMath.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -272,6 +273,12 @@ static void TestNames() {
 	tracks.push_back(MakeTrack("Take 2", 1));
 	tracks.push_back(MakeTrack("x", 1));
 	CHECK(NextTakeName(tracks) == "Take 3");
+	// Renaming a take, or a bot added while a take was recorded: two takes never share a name.
+	CHECK(UniqueTakeName(tracks, "y") == "y");
+	CHECK(UniqueTakeName(tracks, "x") == "x 2");
+	CHECK(UniqueTakeName(tracks, "x", 1) == "x"); // its own name
+	tracks.push_back(MakeTrack("x 2", 1));
+	CHECK(UniqueTakeName(tracks, "x") == "x 3");
 	CHECK(SafeFileName("a/b:c") == "a_b_c");
 	CHECK(SafeFileName("../..") == "_____" || !SafeFileName("../..").empty());
 	CHECK(SafeFileName("") == "scene");
@@ -404,6 +411,281 @@ static void TestSpatialTransformAndYawRewrite() {
 	      Near(decoded.tracks[0].offsetPos[2], 5.f) && Near(decoded.tracks[0].offsetYaw, 90.f));
 }
 
+// The view angles of a command's first history entry: where its shots go.
+static float HistoryYaw(const std::vector<uint8_t> &cmd) {
+	float yaw = 1000.f;
+	for (const WireField &entry : Find(cmd.data(), cmd.size(), Field::kInputHistory))
+		for (const WireField &angles : Find(entry.data, entry.size, Field::kHistoryViewAngles))
+			for (const WireField &a : Find(angles.data, angles.size, 2)) yaw = FixedToFloat(a.fixed32);
+	return yaw;
+}
+
+static void TestAimAndMoveRewrite() {
+	const std::vector<uint8_t> cmd = SampleCmd(); // yaw 90.25, forward 1, left -0.5, attack held, one jump step
+	CmdRewrite turned;
+	turned.yawOffset = 100.f;
+	std::vector<uint8_t> out = RewriteCmdForBot(cmd.data(), cmd.size(), turned);
+	CHECK(Near(HistoryYaw(out), -169.75f, 0.01f)); // a turned take shoots where it was turned to
+
+	CmdRewrite r;
+	r.hasAim = true;
+	r.aimPitch = 20.f;
+	r.aimYaw = -45.f;
+	r.hasMove = true;
+	r.forward = 0.f;
+	r.left = -1.f;
+	out = RewriteCmdForBot(cmd.data(), cmd.size(), r);
+	const CmdSummary s = SummarizeCmd(out.data(), out.size());
+	CHECK(s.valid && Near(s.pitch, 20.f) && Near(s.yaw, -45.f) && Near(HistoryYaw(out), -45.f));
+	CHECK(Near(s.forward, 0.f) && Near(s.left, -1.f));
+	CHECK(s.buttons == (kInAttack | kInMoveRight)); // the shot stays, W became D
+	CHECK(s.subtickMoves == 1);                      // the jump keeps its moment
+	r.stripAttack = true;
+	out = RewriteCmdForBot(cmd.data(), cmd.size(), r);
+	CHECK(SummarizeCmd(out.data(), out.size()).buttons == kInMoveRight);
+
+	// A client leaves zero fields out; the bot still has to look and walk.
+	std::vector<uint8_t> bare;
+	WriteBytesField(bare, Field::kBase, nullptr, 0);
+	out = RewriteCmdForBot(bare.data(), bare.size(), r);
+	const CmdSummary b = SummarizeCmd(out.data(), out.size());
+	CHECK(Near(b.yaw, -45.f) && Near(b.left, -1.f) && b.buttons == kInMoveRight);
+
+	const std::vector<uint8_t> built = BuildMoveCmd(9, 5, 1.f, 2.f, 1.f, 0.f, kInDuck, 77);
+	const CmdSummary m = SummarizeCmd(built.data(), built.size());
+	CHECK(m.buttons == (kInDuck | kInForward) && Near(m.forward, 1.f) && m.weaponSelect == 77 && m.clientTick == 9);
+}
+
+static void TestLooking() {
+	const float eye[3] = {0, 0, 64};
+	const float left[3] = {0, 100, 64}, below[3] = {100, 0, -36};
+	float pitch = 0.f, yaw = 0.f;
+	AnglesTo(eye, left, pitch, yaw);
+	CHECK(Near(yaw, 90.f, 0.01f) && Near(pitch, 0.f, 0.01f));
+	AnglesTo(eye, below, pitch, yaw);
+	CHECK(Near(yaw, 0.f, 0.01f) && Near(pitch, 45.f, 0.01f)); // down is positive
+
+	AimState s;
+	TurnTo(s, 0.f, 170.f, 1.f / 64.f);
+	CHECK(Near(s.yaw, 170.f)); // starts where it is told
+	float travelled = 0.f, fastest = 0.f;
+	for (int i = 0; i < 64; ++i) {
+		const float was = s.yaw;
+		TurnTo(s, 0.f, -170.f, 1.f / 64.f);
+		const float step = WrapAngleDeg(s.yaw - was);
+		travelled += step;
+		fastest = (std::max)(fastest, std::fabs(step));
+	}
+	CHECK(Near(travelled, 20.f, 0.2f)); // the short way round, not 340 back
+	CHECK(fastest < kAimMaxSpeed / 64.f + 0.1f);
+
+	float f = 1.f, l = 0.f;
+	TurnPush(0.f, 90.f, f, l); // looks left while walking on: that is now D
+	CHECK(Near(f, 0.f, 0.001f) && Near(l, -1.f, 0.001f));
+	PushToward(0.f, 5.f, 90.f, 1.f, f, l);
+	CHECK(Near(f, 1.f, 0.001f) && Near(l, 0.f, 0.001f));
+}
+
+// A straight run along x at 200 units a second.
+static Track RunTrack(int ticks) {
+	Track t = MakeTrack("Runner", ticks);
+	for (int i = 0; i < ticks; ++i) {
+		t.ticks[i].pos[0] = float(i) * 200.f / 64.f;
+		t.ticks[i].vel[0] = 200.f;
+	}
+	return t;
+}
+
+// The game's ground movement, roughly: friction, then acceleration toward the pushed direction.
+struct Walker {
+	float pos[3] = {0, 0, 0}, vel[2] = {0, 0};
+	float Speed() const { return Length2(vel[0], vel[1]); }
+	void Tick(float x, float y, float amount) {
+		const float dt = 1.f / 64.f, speed = Speed();
+		if (speed > 0.1f) {
+			const float keep = (std::max)(0.f, speed - (std::max)(80.f, speed) * 5.2f * dt) / speed;
+			vel[0] *= keep;
+			vel[1] *= keep;
+		}
+		const float len = Length2(x, y);
+		if (len > 1e-4f && amount > 0.f) {
+			const float wish = 250.f * amount, add = wish - (vel[0] * x + vel[1] * y) / len;
+			const float push = (std::max)(0.f, (std::min)(add, 5.5f * wish * dt)); // a weak push loses to friction
+			vel[0] += x / len * push;
+			vel[1] += y / len * push;
+		}
+		pos[0] += vel[0] * dt;
+		pos[1] += vel[1] * dt;
+	}
+};
+
+static void TestBends() {
+	Track t = RunTrack(257);
+	const float aside[3] = {0, 100, 0};
+	CHECK(SetBend(t, 128, aside, 12) == 0);
+	float o[3];
+	BendAt(t, 0, o);
+	CHECK(Near(o[1], 0.f));
+	BendAt(t, 128, o);
+	CHECK(Near(o[1], 100.f));
+	BendAt(t, 256, o);
+	CHECK(Near(o[1], 0.f));
+	const float more[3] = {0, 60, 0};
+	CHECK(SetBend(t, 134, more, 12) == 0 && t.bends.size() == 1 && Near(t.bends[0].offset[1], 60.f)); // moved, not doubled
+	CHECK(SetBend(t, 250, aside, 12) == 1 && t.bends[1].tick == 256); // near the end is the end
+	BendAt(t, 256, o);
+	CHECK(Near(o[1], 100.f));
+
+	// Turned with the whole take: pulled to the runner's left, which is now -x.
+	t.offsetYaw = 90.f;
+	float p[3], v[3], yaw;
+	TransformTrackTick(t, 256, p, v, yaw);
+	CHECK(Near(p[0], -100.f, 0.01f) && Near(p[1], 800.f, 0.01f));
+
+	t = RunTrack(257);
+	SetBend(t, 128, aside, 12);
+	CHECK(BendTurn(t, 64) > 15.f && BendTurn(t, 192) < -15.f && Near(BendTurn(t, 128), 0.f, 1.f));
+	CHECK(FastestOnPath(t, 64.f) > 210.f && FastestOnPath(t, 64.f) < 250.f);
+	CHECK(Near(FastestOnPath(RunTrack(257), 64.f), 200.f, 0.5f));
+
+	// The bot walks it with its own legs and stays on it.
+	Walker w;
+	w.vel[0] = 200.f;
+	float furthest = 0.f;
+	for (int i = 0; i < 257; ++i) {
+		TransformTrackTick(t, i, p, v, yaw);
+		furthest = (std::max)(furthest, Distance3(w.pos, p));
+		const Steer s = SteerAlong(w.pos, p, v, 250.f);
+		w.Tick(s.x, s.y, s.amount);
+	}
+	CHECK(furthest < 16.f);
+
+	// Left behind (something stood in the way), it walks the rest once the path has stopped, and then
+	// stands still instead of shuffling.
+	for (const float behind : {20.f, 60.f, 160.f}) {
+		Walker late;
+		const float end[3] = {behind, 0, 0}, still[3] = {0, 0, 0};
+		for (int i = 0; i < 192; ++i) {
+			const Steer s = SteerAlong(late.pos, end, still, 225.f);
+			late.Tick(s.x, s.y, s.amount);
+		}
+		CHECK(Distance3(late.pos, end) < 8.f && late.Speed() < 1.f);
+	}
+}
+
+static void TestFollow() {
+	// The leader runs along x, turns the corner and runs along y, then stops.
+	FollowState s;
+	Walker bot;
+	bot.pos[0] = -150.f;
+	float leader[3] = {0, 0, 0}, wall = 1e9f;
+	int moves = 0;
+	const auto Run = [&](float vx, float vy, int ticks) {
+		for (int i = 0; i < ticks; ++i) {
+			leader[0] += vx / 64.f;
+			leader[1] += vy / 64.f;
+			const float vel[3] = {vx, vy, 0};
+			const FollowStep f = Follow(s, bot.pos, bot.Speed(), leader, vel, false, 120.f, 250.f);
+			CHECK(!f.lost);
+			moves += f.amount > 0.f;
+			bot.Tick(f.x, f.y, f.amount);
+			if (bot.pos[1] > 60.f) wall = (std::min)(wall, bot.pos[0]); // past the corner: it did not cut across
+		}
+	};
+	Run(220.f, 0.f, 256);
+	Run(0.f, 220.f, 256);
+	CHECK(wall > 880.f - 45.f);
+	Run(0.f, 0.f, 256);
+	const float gap = Distance3(bot.pos, leader);
+	CHECK(gap > 85.f && gap < 165.f);
+	moves = 0;
+	Run(0.f, 0.f, 128);
+	CHECK(moves == 0 && bot.Speed() < 1.f); // stands still behind someone standing still
+
+	// A jump is repeated where it was made, not at once.
+	const float up[3] = {220.f, 0.f, 290.f}, flat[3] = {220.f, 0.f, 0.f};
+	int jumped = 0, after = 0;
+	leader[2] = 0.f;
+	FollowStep f = Follow(s, bot.pos, 0.f, leader, up, false, 120.f, 250.f);
+	CHECK(!f.jump);
+	const float from = leader[0];
+	const float fromY = leader[1];
+	for (int i = 0; i < 128; ++i) {
+		leader[0] += 220.f / 64.f;
+		f = Follow(s, bot.pos, bot.Speed(), leader, i < 20 ? up : flat, false, 120.f, 250.f);
+		bot.Tick(f.x, f.y, f.amount);
+		if (f.jump) {
+			++jumped;
+			after = i;
+			CHECK(Length2(bot.pos[0] - from, bot.pos[1] - fromY) < 40.f);
+		}
+	}
+	CHECK(jumped == 1 && after > 10);
+
+	// The leader is teleported: the bot waits for them to walk clear, then joins where they landed.
+	leader[0] += 3000.f;
+	f = Follow(s, bot.pos, 0.f, leader, flat, false, 120.f, 250.f);
+	CHECK(!f.lost && f.amount == 0.f);
+	const float landed = leader[0];
+	bool rejoined = false;
+	for (int i = 0; i < 64 && !rejoined; ++i) {
+		leader[0] += 220.f / 64.f;
+		f = Follow(s, bot.pos, 0.f, leader, flat, false, 120.f, 250.f);
+		rejoined = f.lost;
+	}
+	CHECK(rejoined && Near(f.rejoin[0], landed) && leader[0] - landed >= 120.f);
+
+	// The leader comes running at it: with the way clear it lets them pass and falls in behind. Behind a
+	// wall it keeps to the way they went.
+	for (const bool clear : {true, false}) {
+		FollowState meet;
+		Walker other;
+		other.pos[0] = 600.f;
+		other.pos[1] = 40.f;
+		float at[3] = {0, 0, 0}, furthestBack = 600.f, passed = 0.f, stepBack = 0.f;
+		for (int i = 0; i < 320; ++i) {
+			at[0] += 220.f / 64.f;
+			f = Follow(meet, other.pos, other.Speed(), at, flat, false, 120.f, 250.f, clear);
+			other.Tick(f.x, f.y, f.amount);
+			if (at[0] > other.pos[0]) passed = (std::max)(passed, other.pos[0]);
+			if (passed > 0.f) stepBack = (std::max)(stepBack, passed - other.pos[0]);
+			furthestBack = (std::min)(furthestBack, other.pos[0]);
+		}
+		CHECK(clear ? furthestBack > 200.f && stepBack < 12.f : furthestBack < 60.f);
+		CHECK(!clear || Distance3(other.pos, at) < 260.f);
+	}
+}
+
+static void TestDirectedTracks() {
+	Scene s = MakeScene();
+	Track follower = MakeTrack("Follower", 640);
+	follower.placedActor = true;
+	follower.follow.kind = ActorTarget::Kind::Take;
+	follower.follow.take = "Entry";
+	follower.lookAt.kind = ActorTarget::Kind::Spot;
+	follower.lookAt.spot[1] = 12.f;
+	follower.followDistance = 200.f;
+	const float aside[3] = {1, 2, 3};
+	SetBend(follower, 300, aside, 12);
+	CHECK(OpenEnded(follower) && !OpenEnded(s.tracks[0]));
+	const int32_t length = SceneLengthTicks(s);
+	s.tracks.push_back(follower);
+	CHECK(SceneLengthTicks(s) == length); // the recorded takes decide when the scene is over
+
+	const std::vector<uint8_t> bytes = SerializeScene(s);
+	Scene out;
+	CHECK(ParseScene(bytes.data(), bytes.size(), out) && out.tracks.size() == 2);
+	const Track &t = out.tracks[1];
+	CHECK(t.follow.kind == ActorTarget::Kind::Take && t.follow.take == "Entry" && Near(t.followDistance, 200.f));
+	CHECK(t.lookAt.kind == ActorTarget::Kind::Spot && Near(t.lookAt.spot[1], 12.f));
+	CHECK(t.bends.size() == 1 && t.bends[0].tick == 300 && Near(t.bends[0].offset[2], 3.f));
+
+	RetargetTake(s.tracks, "Entry", "Lead");
+	CHECK(s.tracks[1].follow.take == "Lead");
+	RetargetTake(s.tracks, "Lead", "");
+	CHECK(s.tracks[1].follow.kind == ActorTarget::Kind::None);
+}
+
 static void TestSceneRejectsDamage() {
 	const std::vector<uint8_t> good = SerializeScene(MakeScene());
 	Scene kept;
@@ -446,6 +728,11 @@ int main() {
 	TestSceneRoundTrip();
 	TestSceneRejectsDamage();
 	TestSpatialTransformAndYawRewrite();
+	TestAimAndMoveRewrite();
+	TestLooking();
+	TestBends();
+	TestFollow();
+	TestDirectedTracks();
 	if (g_failures) {
 		std::printf("takes-math-tests: %d failure(s)\n", g_failures);
 		return EXIT_FAILURE;

@@ -7,6 +7,7 @@
 //   press on the ring    sceneeditor grab turn <u> <v>, the same drags and release
 //   press on a prop's    props grab <id> x|y|z <u> <v>, props drag <u> <v> [1], props release
 //   arrow
+//   press on the walk    sceneeditor path grab <u> <v> (Path mode), path drag <u> <v> 0|1, path release
 //   press elsewhere      sceneeditor pick <u> <v> (the backend falls back to props pick)
 //   placing a prop       props hover <u> <v> as the pointer moves, props drop on the press
 //
@@ -44,7 +45,7 @@ const char* const kAxisNames[3] = { "x", "y", "z" };
 const ImU32 kAxisColors[3] = { LookSc::kAxisX, LookSc::kAxisY, LookSc::kAxisZ };
 
 struct State {
-	bool grabTrack = false, grabProp = false;
+	bool grabTrack = false, grabProp = false, grabPath = false;
 	float lastU = -1.0f, lastV = -1.0f;
 	bool lastSnap = false;
 };
@@ -108,6 +109,28 @@ bool RingHit(const std::vector<SE::Pt>& ring, float u, float v, float aspect) {
 	return false;
 }
 
+// The nearest point of the walk within reach of (u, v). False when none is.
+bool PathHit(const SE& se, float u, float v, float aspect, ImVec2& at) {
+	float reach = 0.03f;
+	bool hit = false;
+	for (const SE::PathMark& k : se.pathMarks) { // a pulled point wins over the line through it
+		if (!k.at.visible) continue;
+		const float d = std::hypot((u - k.at.x) * aspect, v - k.at.y);
+		if (d < reach) { reach = d; at = ImVec2(k.at.x, k.at.y); hit = true; }
+	}
+	if (hit) return true;
+	for (size_t i = 0; i + 1 < se.pathLine.size(); ++i) {
+		const SE::Pt &a = se.pathLine[i], &b = se.pathLine[i + 1];
+		if (!a.visible || !b.visible) continue;
+		const float dx = (b.x - a.x) * aspect, dy = b.y - a.y, len = dx * dx + dy * dy;
+		const float t = len > 0.0f ? std::clamp(((u - a.x) * aspect * dx + (v - a.y) * dy) / len, 0.0f, 1.0f) : 0.0f;
+		const ImVec2 p(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+		const float d = std::hypot((u - p.x) * aspect, v - p.y);
+		if (d < reach) { reach = d; at = p; hit = true; }
+	}
+	return hit;
+}
+
 // The hint chip at the top of the picture, centred: whole sentences, so each translates. Studio only:
 // in Viewfinder the top bar covers the top of the picture. Drawn only for what is happening (placing,
 // dragging, flying); the keys themselves are the section's shortcuts.
@@ -158,7 +181,16 @@ void Draw(ImDrawList* dl, const View& v, const PanelCtx& c, int hotAxis, bool ho
 	const SO& so = c.m.sceneObjects;
 	Badges(dl, v, se);
 	const SE::Gizmo& tg = se.trackGizmo;
-	if (se.selKind == SE::Sel::Track && tg.valid && tg.origin.visible) {
+	if (se.selKind == SE::Sel::Track && se.pathMode) {
+		const SE::Track* t = se.SelectedTrack();
+		const ImU32 ink = t ? TrackInk(*t) : Ink::Strong;
+		for (size_t i = 0; i + 1 < se.pathLine.size(); ++i) Line(dl, v, se.pathLine[i], se.pathLine[i + 1], ink, 3.0f);
+		for (const SE::PathMark& k : se.pathMarks) {
+			if (!k.at.visible) continue;
+			dl->AddCircleFilled(v.P(k.at), S(6.5f), k.selected ? Ink::Strong : ink);
+			dl->AddCircle(v.P(k.at), S(6.5f), Ink::OnFill, 0, S(1.5f));
+		}
+	} else if (se.selKind == SE::Sel::Track && tg.valid && tg.origin.visible) {
 		if (!se.rotate) {
 			for (int i = 0; i < 3; ++i) {
 				Line(dl, v, tg.origin, tg.axes[i], kAxisColors[i], hotAxis == i ? 5.0f : 3.0f);
@@ -194,7 +226,8 @@ void Overlay(PanelCtx& c, const Rect& game) {
 
 	// Flying (G, or a held right button): the picture is the camera's; only draw.
 	if (!se.cursor) {
-		g_st.grabTrack = g_st.grabProp = false;
+		if (g_st.grabPath) c.act.Run("mirv_filmmaker sceneeditor path release");
+		g_st.grabTrack = g_st.grabProp = g_st.grabPath = false;
 		ImDrawList* bg = ImGui::GetBackgroundDrawList();
 		bg->PushClipRect(game.min, game.max, true);
 		Draw(bg, v, c, -1, false, -1);
@@ -233,10 +266,12 @@ void Overlay(PanelCtx& c, const Rect& game) {
 	const bool pressed = inside && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
 	const bool moved = std::fabs(u - g_st.lastU) + std::fabs(vv - g_st.lastV) > 0.0012f;
 	const bool snap = io.KeyShift;
-	const bool grabbing = g_st.grabTrack || g_st.grabProp;
+	const bool grabbing = g_st.grabTrack || g_st.grabProp || g_st.grabPath;
 
 	const SE::Gizmo& tg = se.trackGizmo;
-	const bool trackGizmo = se.selKind == SE::Sel::Track && tg.valid && tg.origin.visible;
+	const bool trackGizmo = se.selKind == SE::Sel::Track && tg.valid && tg.origin.visible && !se.pathMode;
+	ImVec2 pathAt;
+	const bool pathHot = !grabbing && inside && se.selKind == SE::Sel::Track && se.pathMode && se.pathEditable && PathHit(se, u, vv, aspect, pathAt);
 	const int hotAxis = (!grabbing && inside && trackGizmo && !se.rotate) ? AxisHit(tg.origin, tg.axes, u, vv, aspect) : -1;
 	const bool hotRing = (!grabbing && inside && trackGizmo && se.rotate) ? RingHit(tg.yawRing, u, vv, aspect) : false;
 	const SO::Gizmo* pg = PropGizmo(c);
@@ -251,9 +286,14 @@ void Overlay(PanelCtx& c, const Rect& game) {
 		// While nothing is held the picture stays clear: the shortcuts list says how to select and fly.
 		hint = g_st.grabTrack ? (se.rotate ? T("Turning   \xC2\xB7   Hold Shift to snap to 15\xC2\xB0   \xC2\xB7   Esc puts it back")
 				: T("Moving   \xC2\xB7   Hold Shift to snap to 8 units   \xC2\xB7   Esc puts it back"))
+			: g_st.grabPath ? T("Changing the walk   \xC2\xB7   Hold Shift to snap to 8 units   \xC2\xB7   Esc puts it back")
 			: nullptr;
 		if (pressed) {
-			if (hotAxis >= 0) {
+			if (pathHot) {
+				// The point on the line, not the pointer beside it: the backend picks the same one.
+				c.act.Run("mirv_filmmaker sceneeditor path grab %.4f %.4f", pathAt.x, pathAt.y);
+				g_st.grabPath = true;
+			} else if (hotAxis >= 0) {
 				c.act.Run("mirv_filmmaker sceneeditor grab %s %.4f %.4f", kAxisNames[hotAxis], u, vv);
 				g_st.grabTrack = true;
 			} else if (hotRing) {
@@ -265,6 +305,11 @@ void Overlay(PanelCtx& c, const Rect& game) {
 			} else {
 				c.act.Run("mirv_filmmaker sceneeditor pick %.4f %.4f", u, vv);
 			}
+		} else if (g_st.grabPath && down && (moved || snap != g_st.lastSnap)) {
+			c.act.Run("mirv_filmmaker sceneeditor path drag %.4f %.4f %d", u, vv, snap ? 1 : 0);
+		} else if (g_st.grabPath && !down) {
+			c.act.Run("mirv_filmmaker sceneeditor path release");
+			g_st.grabPath = false;
 		} else if (g_st.grabTrack && down && (moved || snap != g_st.lastSnap)) {
 			c.act.Run("mirv_filmmaker sceneeditor drag %.4f %.4f %d", u, vv, snap ? 1 : 0);
 		} else if (g_st.grabTrack && !down) {
@@ -283,6 +328,11 @@ void Overlay(PanelCtx& c, const Rect& game) {
 
 	dl->PushClipRect(game.min, game.max, true);
 	Draw(dl, v, c, hotAxis, hotRing, propHot);
+	if (pathHot) { // where a drag would take hold
+		dl->AddCircleFilled(v.P(pathAt.x, pathAt.y), S(6.5f), Ink::Strong);
+		dl->AddCircle(v.P(pathAt.x, pathAt.y), S(6.5f), Ink::OnFill, 0, S(1.5f));
+		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+	}
 	Hint(dl, v, hint);
 	dl->PopClipRect();
 	ImGui::End();
@@ -292,8 +342,8 @@ bool GizmoEscape(PanelCtx& c) {
 	const SE& se = c.m.sceneEditor;
 	const SO& so = c.m.sceneObjects;
 	if (!se.enabled) return false;
-	if (g_st.grabTrack || g_st.grabProp || se.dragging || so.placing || !so.grab.empty()) {
-		g_st.grabTrack = g_st.grabProp = false;
+	if (g_st.grabTrack || g_st.grabProp || g_st.grabPath || se.dragging || so.placing || !so.grab.empty()) {
+		g_st.grabTrack = g_st.grabProp = g_st.grabPath = false;
 		// The old Esc: puts a dragged track or prop back and ends a placement (Props_StopEditing).
 		c.act.Run("mirv_filmmaker sceneeditor cancel");
 		return true;
@@ -304,6 +354,7 @@ bool GizmoEscape(PanelCtx& c) {
 void GizmoLeave(PanelCtx& c) {
 	if (g_st.grabTrack) c.act.Run("mirv_filmmaker sceneeditor release");
 	if (g_st.grabProp) c.act.Run("mirv_filmmaker props release");
+	if (g_st.grabPath) c.act.Run("mirv_filmmaker sceneeditor path release");
 	if (c.m.sceneEditor.enabled && c.m.sceneObjects.placing) c.act.Run("mirv_filmmaker props cancel");
 	g_st = State();
 }

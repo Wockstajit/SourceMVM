@@ -1,6 +1,8 @@
 #define NOMINMAX
 #include "ActorAnimations.h"
+#include "ActorLegsMath.h"
 
+#include "../Environment/MapCollisionGrid.h"
 #include "../Movie/ModelPoseAccess.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Platform/AtomicFile.h"
@@ -16,12 +18,14 @@
 #include "../../../Deps/release/Detours/src/detours.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <mutex>
 #include <string>
@@ -47,6 +51,8 @@ struct SkeletonMap {
 	const void *model = nullptr;
 	int count = 0;
 	int wpnBone = -1;
+	int pelvis = -1;
+	int ball[2] = {-1, -1};
 	int parents[kMaxSkeletonBones] = {};
 	int boneToCore[kMaxSkeletonBones] = {};
 	bool weaponBone[kMaxSkeletonBones] = {};
@@ -55,12 +61,10 @@ struct SkeletonMap {
 };
 
 struct RestCache {
-	bool logged = false;
-	bool xformLogged = false;
 	uint64_t appliedGen = 0;
 	uint32_t lastWeaponHandle = 0xffffffffu;
-	ULONGLONG weaponSwitchUntilMs = 0;
-	ULONGLONG lastArmUpdateMs = 0;
+	double weaponSwitchUntil = -1.0; // game seconds
+	double lastArmUpdate = -1.0;
 	float nativeArmBlend = 0.f;
 	WeaponHoldPose grip;
 	const void *model = nullptr;
@@ -75,7 +79,20 @@ struct ActiveTarget {
 	SampledPose sample;
 	bool applyRootXY = false;
 	bool hideWeapon = false;
+	float turn = 0.f;            // radians about the model's upright (the UI's preview)
+	float legsWeight = 0.f;      // Alyx legs laid over the pose; 0 leaves it alone
+	LegsState legs;
+	double clock = 0.0;          // game seconds
 	uint64_t evalGen = 0;
+};
+
+constexpr uint64_t kLocalKey = 0x10CA1ULL;
+
+// One character's walking, kept from frame to frame.
+struct WalkerEntry {
+	LegsState legs;
+	bool upperOnly = false;      // a clip that stays put is on the upper body while the legs walk
+	uint64_t seenFrame = 0;
 };
 
 struct PerformerEntry {
@@ -95,24 +112,28 @@ struct RuntimeState {
 
 	// Local player live playback / preview
 	bool localActive = false;
-	bool localDirectionalMode = false;
-	bool localIsWalking = false;
-	bool localIsDucking = false;
-	bool localUpperBody = false;
-	bool localWasMoving = false;
-	bool localInStop = false;
 	bool localHasMovedYet = false;
-	float localLastFwd = 1.f;
-	float localLastRight = 0.f;
-	std::string localDirFamily = "run";
 	Cue localCue;
-	ULONGLONG localStartMs = 0;
+	double localStart = 0.0;     // g.clock when it began
 	bool haveLastLocalPose = false;
 	SampledPose lastLocalPose;
 	bool localXfadeActive = false;
 	SampledPose localXfadeFrom;
-	ULONGLONG localXfadeStartMs = 0;
+	double localXfadeStart = 0.0;
 	float localXfadeDur = 0.18f;
+	// A stance clip (idle, crouch) on the player is a stance of the legs: CS2 keeps the gun on the aim.
+	LegPose stance;
+	float stanceWeight = 0.f;
+
+	// Game seconds that only go forward, so that clips and steps follow slow motion, pause and a movie
+	// render's own frame rate.
+	double clock = 0.0;
+	float lastCurtime = -1.f;
+	float clockDt = 0.f;
+
+	// Alyx walking
+	bool legsOn = false;
+	std::map<uint64_t, WalkerEntry> walkers;
 
 	// Live multi-actor Bot Takes performers
 	bool sceneRunning = false;
@@ -127,6 +148,8 @@ struct RuntimeState {
 	float previewStartTime = 0.0f;
 	float previewDuration = 0.0f;
 	ULONGLONG previewStartMs = 0;
+	float previewTurn = 0.0f;
+	double previewHold = -1.0;
 
 	// Demo companion playback
 	bool companionLoaded = false;
@@ -146,17 +169,14 @@ struct RuntimeState {
 	int previewPawns[16] = {};
 	int previewPawnCount = 0;
 	float localSpeed = 0.f;      // inches/s, from the server pawn
-	float localFwd = 0.f;        // inches/s along eye forward
-	float localRight = 0.f;      // inches/s along eye right
 	uint8_t localEquippedWeapon = 0xFF; // WeaponClass from server pawn's active weapon
-	bool localAutoUpper = false; // auto-engaged upper-body mask when walking with a stationary clip
 	double localSyncTime = 0.0;  // clip time that advances with the speed the player really moves at
-	ULONGLONG localSyncMs = 0;
-	ULONGLONG localIdleNextMs = 0;
-	int localIdleVariant = 0;
 	uint64_t frame = 0;
 	uint64_t writes = 0;
 } g;
+
+// The directional clips, measured for blending. Filled where the pack is read, before anyone sees the pack.
+GaitLibrary g_gaits;
 
 bool NameEquals(const char *a, const char *b) {
 	for (; *a && *b; ++a, ++b) {
@@ -202,8 +222,11 @@ bool ReadSkeletonRaw(const void *model, SkeletonMap &sk) {
 		sk.weaponBone[n] = NameEquals(name, "wpn") || NameEquals(name, "wpnPivot") ||
 		                   ((name[0] == 'w' || name[0] == 'W') && _strnicmp(name, "weapon", 6) == 0);
 		sk.twistBone[n] = (std::strstr(name, "TWIST") != nullptr || std::strstr(name, "twist") != nullptr);
+		if (NameEquals(name, "ball_L")) sk.ball[0] = n;
+		else if (NameEquals(name, "ball_R")) sk.ball[1] = n;
 		for (int c = 0; c < kCoreBones; ++c) {
 			if (!g.lib.boneNames[c].empty() && NameEquals(name, g.lib.boneNames[c].c_str())) {
+				if (c == 0) sk.pelvis = n;
 				sk.boneToCore[n] = c;
 				++coreFound;
 				break;
@@ -239,7 +262,7 @@ bool ReadPoseBuffer(unsigned char *ms, ptrdiff_t off, int count, Pose *out) {
 }
 
 // Test switches, set with `mirv_filmmaker takes anim dbg`: bit 1 skips the world-pose write, bit 2 the
-// second local copy. g_dbgMod/g_dbgK pose only every Nth late-frame call.
+// second local copy, bit 64 logs where the feet really are. g_dbgMod/g_dbgK pose only every Nth late-frame call.
 int g_dbgMask = 0, g_dbgMod = 1, g_dbgK = 0;
 
 bool WritePoseBuffers(unsigned char *ms, int count, const Pose *localIn, const Pose *worldIn) {
@@ -341,7 +364,8 @@ static void ReadClientWeaponState(CEntityInstance *pawn, uint32_t &outHandle, ui
 
 bool ApplyPoseToSkeletonInstance(CEntityInstance *ent, const ActiveTarget &at, RestCache &rc, bool forceWriteLocal) {
 	const SampledPose &sample = at.sample;
-	if (!ent || !sample.active || !g.lib.hasBind) return false;
+	const bool posed = sample.active && sample.weight > 1e-4f;
+	if (!ent || (!posed && at.legsWeight <= 1e-4f) || !g.lib.hasBind) return false;
 	unsigned char *ms = ModelStateOf(ent);
 	const void *model = ModelOf(ms);
 	if (!ms || !model) return false;
@@ -364,25 +388,25 @@ bool ApplyPoseToSkeletonInstance(CEntityInstance *ent, const ActiveTarget &at, R
 		rc.ready = true;
 	}
 
-	const ULONGLONG now = GetTickCount64();
-	const float dtArm = rc.lastArmUpdateMs ? std::clamp(float(now - rc.lastArmUpdateMs) * 0.001f, 0.f, 0.1f) : 0.016f;
-	rc.lastArmUpdateMs = now;
+	const double now = at.clock;
+	const float dtArm = rc.lastArmUpdate >= 0.0 ? std::clamp(float(now - rc.lastArmUpdate), 0.f, 0.1f) : 0.016f;
+	rc.lastArmUpdate = now;
 	uint32_t curWpnH = 0xffffffffu;
 	uint8_t curWpnCls = 0xFF;
 	bool inReload = false;
 	ReadClientWeaponState(ent, curWpnH, curWpnCls, inReload);
 	if (rc.lastWeaponHandle != 0xffffffffu && curWpnH != rc.lastWeaponHandle) {
-		rc.weaponSwitchUntilMs = now + 950ULL;
+		rc.weaponSwitchUntil = now + 0.95;
 		rc.grip.valid = false;
 	}
 	rc.lastWeaponHandle = curWpnH;
-	const bool wantNativeArms = !at.hideWeapon && (inReload || now < rc.weaponSwitchUntilMs);
+	const bool wantNativeArms = !at.hideWeapon && (inReload || now < rc.weaponSwitchUntil);
 	const float armTarget = wantNativeArms ? 1.f : 0.f;
 	const float armRate = wantNativeArms ? 12.f : 4.5f;
 	if (rc.nativeArmBlend < armTarget) rc.nativeArmBlend = std::min(armTarget, rc.nativeArmBlend + armRate * dtArm);
 	else if (rc.nativeArmBlend > armTarget) rc.nativeArmBlend = std::max(armTarget, rc.nativeArmBlend - armRate * dtArm);
 
-	if (!at.hideWeapon && sk->wpnBone >= 0) {
+	if (posed && !at.hideWeapon && sk->wpnBone >= 0) {
 		Pose freshWorld[kMaxSkeletonBones];
 		int handLIdx = -1, handRIdx = -1;
 		for (int i = 0; i < sk->count; ++i) {
@@ -402,10 +426,10 @@ bool ApplyPoseToSkeletonInstance(CEntityInstance *ent, const ActiveTarget &at, R
 				WeaponHoldPose gpose;
 				gpose.valid = true;
 				gpose.twoHanded = false;
-				gpose.isMoving = (at.cacheKey == 0x10CA1ULL) ? (g.localSpeed > 8.f) : false;
+				gpose.isMoving = at.legs.Speed() > 8.f;
 				gpose.nativeArmBlend = rc.nativeArmBlend;
 				gpose.equippedWeaponClass = (curWpnCls != 0xFF) ? curWpnCls
-				                                                : ((at.cacheKey == 0x10CA1ULL) ? g.localEquippedWeapon : 0xFF);
+				                                                : ((at.cacheKey == kLocalKey) ? g.localEquippedWeapon : 0xFF);
 				gpose.wpnBone = sk->wpnBone;
 				gpose.twistBones = sk->twistBone;
 				LocalFromWorld(freshWorld[handRIdx], freshWorld[sk->wpnBone], gpose.handRToWpn);
@@ -430,24 +454,59 @@ bool ApplyPoseToSkeletonInstance(CEntityInstance *ent, const ActiveTarget &at, R
 	}
 
 	WeaponHoldPose activeHold = rc.grip;
-	activeHold.isMoving = (at.cacheKey == 0x10CA1ULL) ? (g.localSpeed > 8.f) : false;
+	activeHold.isMoving = at.legs.Speed() > 8.f;
 	activeHold.nativeArmBlend = rc.nativeArmBlend;
 	activeHold.equippedWeaponClass = (curWpnCls != 0xFF) ? curWpnCls
-	                                                     : ((at.cacheKey == 0x10CA1ULL) ? g.localEquippedWeapon : 0xFF);
+	                                                     : ((at.cacheKey == kLocalKey) ? g.localEquippedWeapon : 0xFF);
 	activeHold.wpnBone = sk->wpnBone;
 	activeHold.twistBones = sk->twistBone;
 
 	Pose workLocal[kMaxSkeletonBones];
 	for (int i = 0; i < sk->count; ++i) workLocal[i] = liveLocal[i];
 	Pose outWorld[kMaxSkeletonBones];
-	ApplyPoseToSkeleton(sk->count, sk->parents, sk->boneToCore, g.lib.csBind, rc.restLocal,
-	                    workLocal, outWorld, sample, at.applyRootXY,
-	                    nullptr, nullptr,
-	                    (!at.hideWeapon && sk->wpnBone >= 0) ? &activeHold : nullptr);
+	// Without a clip on it the body is CS2's own, rebuilt from the parent-local pose the game just made:
+	// the world pose may still hold what was written here for the last frame.
+	if (posed) {
+		ApplyPoseToSkeleton(sk->count, sk->parents, sk->boneToCore, g.lib.csBind, rc.restLocal,
+		                    workLocal, outWorld, sample, at.applyRootXY,
+		                    nullptr, nullptr,
+		                    (!at.hideWeapon && sk->wpnBone >= 0) ? &activeHold : nullptr);
+	} else {
+		for (int i = 0; i < sk->count; ++i) {
+			const int p = sk->parents[i];
+			if (p >= 0 && p < i) ComposePose(outWorld[p], liveLocal[i], outWorld[i]);
+			else outWorld[i] = liveLocal[i];
+		}
+	}
+	if (at.legsWeight > 1e-4f) {
+		LegsSkeleton ls;
+		ls.count = sk->count;
+		ls.parents = sk->parents;
+		ls.boneToCore = sk->boneToCore;
+		ls.weaponBone = sk->weaponBone;
+		ls.ball[0] = sk->ball[0];
+		ls.ball[1] = sk->ball[1];
+		ls.restLocal = rc.restLocal;
+		ls.bind = g.lib.csBind;
+		ApplyLegsLayer(ls, outWorld, at.legs, at.legsWeight);
+	}
 
 	if (at.hideWeapon) {
 		for (int i = 0; i < sk->count; ++i)
 			if (sk->weaponBone[i]) { workLocal[i].p[2] -= kWeaponDrop; outWorld[i].p[2] -= kWeaponDrop; }
+	}
+
+	if (at.turn != 0.f) {
+		const float q[4] = {0.f, 0.f, std::sin(at.turn * 0.5f), std::cos(at.turn * 0.5f)};
+		const auto turned = [&](Pose &pose) {
+			const Pose was = pose;
+			QuatRotate(q, was.p, pose.p);
+			QuatMul(q, was.q, pose.q);
+		};
+		for (int i = 0; i < sk->count; ++i) {
+			turned(outWorld[i]);
+			if (sk->parents[i] < 0) turned(workLocal[i]);
+		}
 	}
 
 	for (int i = 0; i < sk->count; ++i) {
@@ -481,9 +540,9 @@ bool ApplyPoseToSkeletonInstance(CEntityInstance *ent, const ActiveTarget &at, R
 
 	Pose outGlobal[kMaxSkeletonBones];
 	if (haveXform) {
-		// Align local player world yaw to eye yaw when full-body HL:A pose drives legs so the
-		// character always faces straight along movement instead of inheriting CS2 aim-turn lag.
-		if (at.cacheKey == 0x10CA1ULL && !sample.upperBodyOnly) {
+		// A full-body clip on the player faces where the player looks. CS2's body turns after the aim, and
+		// Alyx legs already walk in the body's own frame.
+		if (at.cacheKey == kLocalKey && posed && !sample.upperBodyOnly && at.legsWeight < 0.5f) {
 			float eyeYawDeg = 0.f;
 			if (ReadEyeYawDeg(ent, eyeYawDeg)) {
 				const float qx = xform.q[0], qy = xform.q[1], qz = xform.q[2], qw = xform.q[3];
@@ -492,6 +551,7 @@ bool ApplyPoseToSkeletonInstance(CEntityInstance *ent, const ActiveTarget &at, R
 				float dYaw = std::fmod(targetYaw - xformYaw, 6.283185307179586f);
 				if (dYaw > 3.141592653589793f) dYaw -= 6.283185307179586f;
 				if (dYaw < -3.141592653589793f) dYaw += 6.283185307179586f;
+				dYaw *= sample.weight * (1.f - 2.f * at.legsWeight);
 				const float qYaw[4] = {0.f, 0.f, std::sin(dYaw * 0.5f), std::cos(dYaw * 0.5f)};
 				float aligned[4];
 				QuatMul(qYaw, xform.q, aligned);
@@ -509,6 +569,20 @@ bool ApplyPoseToSkeletonInstance(CEntityInstance *ent, const ActiveTarget &at, R
 
 	const Pose *localWrite = (forceWriteLocal || !haveXform) ? workLocal : nullptr;
 	if (!WritePoseBuffers(ms, sk->count, localWrite, haveXform ? outGlobal : nullptr)) return false;
+	if ((g_dbgMask & 64) && haveXform && rc.appliedGen != at.evalGen && at.legsWeight > 0.f && MvmDebugLog_Active()) {
+		int an[2] = {-1, -1};
+		for (int i = 0; i < sk->count; ++i) {
+			if (sk->boneToCore[i] == kCoreAnkleL) an[0] = i;
+			if (sk->boneToCore[i] == kCoreAnkleR) an[1] = i;
+		}
+		if (an[0] >= 0 && an[1] >= 0 && sk->ball[0] >= 0 && sk->ball[1] >= 0 && sk->pelvis >= 0) {
+			const float *a = outGlobal[an[0]].p, *b = outGlobal[an[1]].p, *c = outGlobal[sk->ball[0]].p, *d = outGlobal[sk->ball[1]].p;
+			MvmDebugLog_Linef("actoranim.feet", "%llx %.4f %.2f %.2f %.2f | %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f | %d%d %.2f %.0f",
+			                  (unsigned long long)at.cacheKey, at.clock, xform.p[0], xform.p[1], xform.p[2], outGlobal[sk->pelvis].p[2],
+			                  a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2],
+			                  at.legs.foot[0].held ? 1 : 0, at.legs.foot[1].held ? 1 : 0, at.legsWeight, at.legs.Speed());
+		}
+	}
 	rc.appliedGen = at.evalGen;
 	++g.writes;
 	return true;
@@ -604,7 +678,7 @@ void __fastcall New_CalcWorldSpaceBones(void *skel, uint32_t boneMask) {
 			}
 		}
 	}
-	if (!found || !target.sample.active || target.sample.weight <= 1e-4f) return;
+	if (!found || ((!target.sample.active || target.sample.weight <= 1e-4f) && target.legsWeight <= 1e-4f)) return;
 
 	const uint32_t req = boneMask & 0xfffffu;
 	const bool rebuilt = (beforeMask & req) != req;
@@ -703,8 +777,7 @@ bool ReadSteamAndPawn(CEntityInstance *ctrl, uint64_t &steamId, CEntityInstance 
 	const auto &o = g_clientDllOffsets;
 	if (!ctrl || !o.CBasePlayerController.m_steamID) return false;
 	__try {
-		const char *cls = ctrl->GetClassName();
-		if (!cls || std::strstr(cls, "PlayerController") == nullptr) return false;
+		if (!ctrl->IsPlayerController()) return false;
 		steamId = *(const uint64_t *)((const unsigned char *)ctrl + o.CBasePlayerController.m_steamID);
 		uint32_t handle = 0xffffffffu;
 		if (o.CCSPlayerController.m_hPlayerPawn)
@@ -739,24 +812,47 @@ std::vector<std::filesystem::path> CandidatePackPaths() {
 	return out;
 }
 
+Library ReadPack() {
+	Library lib;
+	const auto from = std::chrono::steady_clock::now();
+	for (const auto &p : CandidatePackPaths()) {
+		std::ifstream f(p, std::ios::binary | std::ios::ate);
+		if (!f) continue;
+		std::vector<uint8_t> bytes((size_t)(std::max)(std::streamoff(0), std::streamoff(f.tellg())));
+		f.seekg(0);
+		if (!f.read(reinterpret_cast<char *>(bytes.data()), (std::streamsize)bytes.size())) continue;
+		if (LoadPack(bytes.data(), bytes.size(), lib)) {
+			const bool gaits = BuildGaits(lib, g_gaits);
+			if (MvmDebugLog_Active())
+				MvmDebugLog_LinefAlways("actoranim", "loaded %zu clips from %s in %lld ms, walking %s", lib.clips.size(), p.string().c_str(),
+					(long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count(),
+					gaits ? "ready" : "clips missing");
+			return lib;
+		}
+	}
+	lib.status = "pack not found (run Python/fx/extract-alyx-anims.py)";
+	return lib;
+}
+
+// The pack being read on a worker thread. Never destroyed: the game may exit while the read runs.
+std::future<Library> &Preloading() {
+	static auto *const s_read = new std::future<Library>();
+	return *s_read;
+}
+
 } // namespace
+
+void Preload() {
+	std::lock_guard<std::recursive_mutex> lk(g.mutex);
+	if (!g.loadAttempted && !Preloading().valid()) Preloading() = std::async(std::launch::async, ReadPack);
+}
 
 bool EnsureLoaded() {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
 	if (g.loadAttempted) return !g.lib.clips.empty();
 	g.loadAttempted = true;
-	for (const auto &p : CandidatePackPaths()) {
-		std::ifstream f(p, std::ios::binary);
-		if (!f) continue;
-		std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-		if (LoadPack(bytes.data(), bytes.size(), g.lib)) {
-			if (MvmDebugLog_Active())
-				MvmDebugLog_LinefAlways("actoranim", "loaded %zu clips from %s", g.lib.clips.size(), p.string().c_str());
-			return true;
-		}
-	}
-	g.lib.status = "pack not found (run Python/fx/extract-alyx-anims.py)";
-	return false;
+	g.lib = Preloading().valid() ? Preloading().get() : ReadPack();
+	return !g.lib.clips.empty();
 }
 
 const Library &GetLibrary() {
@@ -791,20 +887,17 @@ bool PlayLocal(const Cue &cue) {
 	if (!EnsureLoaded()) return false;
 	const Clip *c = g.lib.Find(cue.clip);
 	if (!c) return false;
-	const ULONGLONG now = GetTickCount64();
 	const bool wasActive = g.localActive && g.haveLastLocalPose;
 	if (wasActive) {
 		g.localXfadeFrom = g.lastLocalPose;
 		g.localXfadeDur = 0.18f;
-		g.localXfadeStartMs = now;
+		g.localXfadeStart = g.clock;
 		g.localXfadeActive = true;
 	} else {
 		g.localXfadeActive = false;
 	}
 	g.localCue = cue;
 	g.localCue.startTick = 0;
-	if (cue.upperBodyOnly) g.localUpperBody = true;
-	g.localCue.upperBodyOnly = cue.upperBodyOnly || g.localUpperBody;
 	if (wasActive) {
 		g.localCue.blendIn = 0.f;
 	} else if (g.localCue.blendIn <= 0.f && !g.localCue.upperBodyOnly) {
@@ -813,23 +906,9 @@ bool PlayLocal(const Cue &cue) {
 	if (!g.localCue.loop && g.localCue.blendOut <= 0.f) {
 		g.localCue.blendOut = std::min(0.22f, c->Duration() * 0.35f);
 	}
-	g.localDirectionalMode = !g.localCue.upperBodyOnly && IsDirectionalBaseClip(cue.clip);
-	if (cue.clip == "hla_sup_sprint_fwd") g.localDirFamily = "sup";
-	else if (cue.clip == "hla_heavy_run_fwd") g.localDirFamily = "heavy";
-	else if (cue.clip == "hla_mc_walk_fwd") g.localDirFamily = "mc_walk";
-	else if (cue.clip == "hla_mc_run_fwd") g.localDirFamily = "mc_run";
-	else if (cue.clip == "hla_walk_fwd") g.localDirFamily = "walk";
-	else if (cue.clip == "hla_crouch_walk_fwd") g.localDirFamily = "crouch";
-	else g.localDirFamily = "run";
-	g.localWasMoving = false;
-	g.localInStop = false;
 	g.localHasMovedYet = false;
-	g.localAutoUpper = false;
-	g.localIdleVariant = 0;
-	g.localIdleNextMs = now + 5200ULL;
-	g.localStartMs = now;
+	g.localStart = g.clock;
 	g.localSyncTime = 0.0;
-	g.localSyncMs = now;
 	g.localActive = true;
 	return true;
 }
@@ -837,21 +916,27 @@ bool PlayLocal(const Cue &cue) {
 void StopLocal() {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
 	g.localActive = false;
-	g.localDirectionalMode = false;
-	g.localWasMoving = false;
-	g.localInStop = false;
 	g.localHasMovedYet = false;
 	g.localXfadeActive = false;
 	g.haveLastLocalPose = false;
 	{
 		std::lock_guard<std::mutex> tlk(g.targetMutex);
-		g.activeTargets.erase(
-		    std::remove_if(g.activeTargets.begin(), g.activeTargets.end(),
-		                   [](const ActiveTarget &t) { return t.cacheKey == 0x10CA1ULL; }),
-		    g.activeTargets.end());
+		for (ActiveTarget &t : g.activeTargets) if (t.cacheKey == kLocalKey) t.sample.active = false;
 	}
 	if (CEntityInstance *localPawn = FindLocalPlayerPawn())
 		InvalidateSkeletonAndWeaponChildren(localPawn);
+}
+
+void LeaveMap() {
+	std::lock_guard<std::recursive_mutex> lk(g.mutex);
+	g.localActive = false;
+	g.localXfadeActive = false;
+	g.haveLastLocalPose = false;
+	g.stanceWeight = 0.f;
+	g.walkers.clear();
+	std::lock_guard<std::mutex> plk(g.poseMutex);
+	g.skeletons.clear();
+	g.restByKey.clear();
 }
 
 bool LocalActive() {
@@ -864,28 +949,27 @@ std::string LocalClip() {
 	return g.localActive ? g.localCue.clip : std::string();
 }
 
-void SetLocalUpperBody(bool upperBody) {
+void SetLegs(bool on) {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
-	g.localUpperBody = upperBody;
-	if (g.localActive) {
-		const ULONGLONG now = GetTickCount64();
-		if (g.haveLastLocalPose) {
-			g.localXfadeFrom = g.lastLocalPose;
-			g.localXfadeDur = 0.18f;
-			g.localXfadeStartMs = now;
-			g.localXfadeActive = true;
-		}
-		g.localCue.upperBodyOnly = upperBody;
-		g.localDirectionalMode = !upperBody && IsDirectionalBaseClip(g.localCue.clip);
-		g.localWasMoving = false;
-		g.localInStop = false;
-		g.localHasMovedYet = false;
-	}
+	g.legsOn = on;
 }
 
-bool LocalUpperBody() {
+std::string LegsStatus() {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
-	return g.localUpperBody;
+	char line[240];
+	std::snprintf(line, sizeof(line), "Alyx walking: %s, %s, ground %s\n", g.legsOn ? "on" : "off",
+	              g_gaits.ready ? "clips ready" : "clips not loaded", Environment::MapCollisionGrid_Ready() ? "ready" : "flat");
+	std::string out = line;
+	for (const auto &w : g.walkers) {
+		const LegsState &s = w.second.legs;
+		if (g.frame - w.second.seenFrame > 2) continue;
+		std::snprintf(line, sizeof(line),
+		              "  %s%llx speed %.0f dir %.0f run %.2f crouch %.2f weight %.2f phase %.2f planted %d%d ground %.1f/%.1f\n",
+		              w.first == kLocalKey ? "you " : "", (unsigned long long)w.first, s.Speed(), s.dir * 57.29578f, s.run,
+		              s.duck, s.weight, s.phase, s.foot[0].held ? 1 : 0, s.foot[1].held ? 1 : 0, s.ground[0], s.ground[1]);
+		out += line;
+	}
+	return out;
 }
 
 void ClearPerformers() {
@@ -930,14 +1014,29 @@ void StopPreview() {
 	g.previewClip.clear();
 }
 
-bool PreviewActive() {
+void SetPreviewHold(double seconds) {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
-	return g.previewActive;
+	g.previewHold = seconds;
 }
 
-std::string PreviewClip() {
+void SetPreviewTurn(float radians) {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
-	return g.previewActive ? g.previewClip : std::string();
+	g.previewTurn = radians;
+}
+
+double PreviewSeconds() {
+	std::lock_guard<std::recursive_mutex> lk(g.mutex);
+	const Clip *pc = g.previewActive ? g.lib.Find(g.previewClip) : nullptr;
+	if (!pc) return 0.0;
+	const double elapsed = double(GetTickCount64() - g.previewStartMs) * 0.001 * g.previewSpeed;
+	const double dur = double(pc->Duration());
+	if (dur <= 1e-4) return 0.0;
+	return pc->loopable ? std::fmod(elapsed, dur) : std::min(std::fmod(elapsed, dur + kPreviewLoopHold), dur);
+}
+
+int PreviewPawns() {
+	std::lock_guard<std::recursive_mutex> lk(g.mutex);
+	return g.previewActive ? g.previewPawnCount : 0;
 }
 
 bool SaveCompanionForDemo(const std::string &demoName, const CompanionSequence &seq) {
@@ -983,25 +1082,266 @@ void ClearCompanion() {
 	g.companion = CompanionSequence{};
 }
 
+bool CompanionLoaded() {
+	std::lock_guard<std::recursive_mutex> lk(g.mutex);
+	return g.companionLoaded;
+}
+
 std::string CompanionStatus() {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
 	if (!g.companionLoaded) return "none";
 	return g.companionDemo + " (" + std::to_string(g.companion.actors.size()) + " actors)";
 }
 
+namespace {
+
+bool InDemo() {
+	if (g_pEngineToClient)
+		if (auto *demo = g_pEngineToClient->GetDemoFile()) return demo->IsPlayingDemo() || demo->IsDemoPaused();
+	return false;
+}
+
+void AdvanceClock() {
+	const float now = g_MirvTime.curtime_get();
+	const float dt = g.lastCurtime >= 0.f ? now - g.lastCurtime : 0.f;
+	g.lastCurtime = now;
+	g.clockDt = std::isfinite(dt) && dt > 0.f && dt < 0.25f ? dt : 0.f; // a jump on the timeline is no time at all
+	g.clock += g.clockDt;
+	if (dt < -0.01f || dt >= 0.25f) g.walkers.clear(); // and everyone starts over from where the jump put them
+}
+
+// Whether the character walks on its feet right now, and how far it crouches (0..1).
+bool ReadMoveState(CEntityInstance *pawn, float &duck) {
+	const auto &o = g_clientDllOffsets;
+	duck = 0.f;
+	if (!pawn || !o.C_BaseEntity.m_fFlags) return false;
+	__try {
+		const unsigned char *e = (const unsigned char *)pawn;
+		const uint32_t flags = *(const uint32_t *)(e + o.C_BaseEntity.m_fFlags);
+		duck = (flags & 2u) ? 1.f : 0.f; // FL_DUCKING
+		if (o.C_BasePlayerPawn.m_pMovementServices && o.CCSPlayer_MovementServices.m_flDuckAmount) {
+			const unsigned char *ms = *(const unsigned char *const *)(e + o.C_BasePlayerPawn.m_pMovementServices);
+			if ((uintptr_t)ms >= 0x10000) {
+				const float amount = *(const float *)(ms + o.CCSPlayer_MovementServices.m_flDuckAmount);
+				if (amount > 0.01f && amount <= 1.f) duck = amount;
+			}
+		}
+		constexpr uint8_t kWalk = 2; // MOVETYPE_WALK
+		const bool walks = !o.C_BaseEntity.m_MoveType || e[o.C_BaseEntity.m_MoveType] == kWalk;
+		const bool alive = !o.C_BaseEntity.m_iHealth || *(const int32_t *)(e + o.C_BaseEntity.m_iHealth) > 0;
+		return walks && alive && (flags & 1u) != 0; // FL_ONGROUND
+	} __except (1) { return false; }
+}
+
+// CS2's own pelvis, model space.
+bool ReadLivePelvis(CEntityInstance *pawn, Pose &out) {
+	unsigned char *ms = ModelStateOf(pawn);
+	const void *model = ModelOf(ms);
+	if (!ms || !model) return false;
+	std::lock_guard<std::mutex> plk(g.poseMutex);
+	const SkeletonMap *sk = SkeletonOf(model);
+	if (!sk || sk->pelvis < 0) return false;
+	Pose local[kMaxSkeletonBones];
+	if (!ReadPoseBuffer(ms, kLocalPose, sk->pelvis + 1, local)) return false;
+	out = local[sk->pelvis];
+	for (int p = sk->parents[sk->pelvis]; p >= 0; p = sk->parents[p]) {
+		const Pose child = out;
+		ComposePose(local[p], child, out);
+	}
+	return true;
+}
+
+bool GroundUnder(void *, const float xy[2], float floorZ, float *height, float normal[3]) {
+	Environment::SurfaceHit hit;
+	const Environment::Vec3 from{xy[0], xy[1], floorZ + 22.f}, down{0.f, 0.f, -1.f};
+	if (!Environment::MapCollisionRaycast(from, down, 44.f, hit)) return false;
+	*height = hit.position.z - floorZ;
+	const float up = hit.normal.z < 0.f ? -1.f : 1.f; // the map's triangles face either way
+	normal[0] = hit.normal.x * up;
+	normal[1] = hit.normal.y * up;
+	normal[2] = hit.normal.z * up;
+	return true;
+}
+
+// Moves one character's walk on by a frame. `allow` is off while a clip has the legs.
+WalkerEntry &Walk(CEntityInstance *pawn, uint64_t key, LegStyle style, bool allow, bool *onFeet = nullptr) {
+	WalkerEntry &w = g.walkers[key];
+	w.seenFrame = g.frame;
+	LegsInput in;
+	in.time = g.clock;
+	in.style = style;
+	const bool feet = ReadMoveState(pawn, in.duck);
+	if (onFeet) *onFeet = feet;
+	in.allow = allow && feet && g_boneHookOk;
+	Pose x, pelvis;
+	const bool dead = g_clientDllOffsets.C_BaseEntity.m_iHealth && int(pawn->GetHealth()) <= 0;
+	if (dead || !ExtractWorldTransform(pawn, x)) { // a body falls the way CS2 or the death clip wants, at once
+		w.legs = LegsState{};
+		return w;
+	}
+	for (int k = 0; k < 3; ++k) in.origin[k] = x.p[k];
+	in.yaw = YawOf(x.q);
+	if (ReadLivePelvis(pawn, pelvis)) {
+		in.pelvisXY[0] = pelvis.p[0];
+		in.pelvisXY[1] = pelvis.p[1];
+	}
+	UpdateLegs(g_gaits, w.legs, in, Environment::MapCollisionGrid_Ready() ? GroundUnder : nullptr);
+	return w;
+}
+
+// A clip whose own travel moves the character: its legs belong to it.
+bool OwnsLegs(const Clip &c) { return c.hasRootMotion && c.rootSpeed >= 12.f; }
+
+// Clips that stay put go on the upper body once the character walks or jumps, and take the whole body back
+// when it stands again. With Alyx legs this changes over while they cover the hips and legs.
+bool UpperOnly(WalkerEntry &w, bool walking, bool onFeet) {
+	const float weight = w.legs.weight;
+	if (!onFeet) w.upperOnly = true;
+	else if (walking) w.upperOnly = weight > (w.upperOnly ? 0.4f : 0.9f);
+	else w.upperOnly = w.legs.Speed() > (w.upperOnly ? 6.f : 14.f);
+	return w.upperOnly;
+}
+
+void PoseLocal(CEntityInstance *pawn, std::vector<ActiveTarget> &out) {
+	const Clip *clip = g.localActive ? g.lib.Find(g.localCue.clip) : nullptr;
+	// A walk, run or crouch-walk cycle on the player sets the style of the walk: CS2 keeps the upper body, so
+	// the gun stays on the aim. An idle or a crouch is a stance of the legs, for the same reason.
+	const bool gait = clip && IsDirectionalClip(clip->id);
+	const bool own = clip && !gait && !g.localCue.upperBodyOnly && OwnsLegs(*clip);
+	const bool stance = clip && !gait && !own && !g.localCue.upperBodyOnly &&
+	                    (clip->category == uint8_t(Category::Idle) || clip->category == uint8_t(Category::Crouch));
+	const bool walking = g.legsOn || gait;
+	bool onFeet = false;
+	WalkerEntry &w = Walk(pawn, kLocalKey, gait ? LegStyleOfClip(clip->id) : LegStyle::Soldier, walking && !own, &onFeet);
+
+	ActiveTarget at;
+	at.ent = pawn;
+	at.cacheKey = kLocalKey;
+	at.clock = g.clock;
+	float stanceTarget = 0.f;
+	if (clip && !gait) {
+		if (g.localSpeed >= 8.f) g.localHasMovedYet = true;
+		Cue cue = g.localCue;
+		if (!own && !stance && !cue.upperBodyOnly) {
+			const bool was = w.upperOnly;
+			cue.upperBodyOnly = UpperOnly(w, walking, onFeet);
+			if (was != cue.upperBodyOnly && g.haveLastLocalPose) {
+				g.localXfadeFrom = g.lastLocalPose;
+				g.localXfadeDur = 0.16f;
+				g.localXfadeStart = g.clock;
+				g.localXfadeActive = true;
+			}
+		}
+		double elapsed = g.clock - g.localStart;
+		if (clip->category == uint8_t(Category::Locomotion)) {
+			// A full-body walk with its own pace: it runs at the speed the player really has.
+			double rate = 1.0;
+			if (g.localSpeed < 8.f) rate = g.localHasMovedYet ? 0.0 : 1.0;
+			else if (clip->rootSpeed > 10.f) rate = std::clamp(double(g.localSpeed) / double(clip->rootSpeed), 0.45, 1.35);
+			g.localSyncTime += double(g.clockDt) * rate * double(std::clamp(cue.speed, 0.1f, 3.0f));
+			elapsed = g.localSyncTime;
+			cue.speed = 1.0f;
+		}
+		SampledPose sp = EvaluateCues(g.lib, {cue}, elapsed);
+		if (!sp.active) {
+			g.localActive = false;
+			g.localXfadeActive = false;
+			g.haveLastLocalPose = false;
+		} else if (stance) {
+			float t = std::max(0.f, cue.startTime) + float(elapsed) * std::clamp(cue.speed, 0.1f, 3.0f);
+			if (!cue.loop) t = std::min(t, clip->Duration() * 0.999f);
+			LegPose wanted;
+			ClipLegs(g.lib, *clip, t, wanted);
+			if (g.stanceWeight < 0.01f) g.stance = wanted;
+			else BlendLegPose(g.stance, wanted, Ease(g.clockDt, 0.08f), g.stance);
+			stanceTarget = onFeet && g_boneHookOk ? sp.weight : 0.f;
+			g.haveLastLocalPose = false;
+		} else {
+			if (g.localXfadeActive) {
+				const float alpha = SmoothStep01(float((g.clock - g.localXfadeStart) / std::max(0.05f, g.localXfadeDur)));
+				if (alpha >= 1.f - 1e-4f) g.localXfadeActive = false;
+				else sp = BlendSampledPoses(g.localXfadeFrom, sp, alpha);
+			}
+			g.lastLocalPose = sp;
+			g.haveLastLocalPose = sp.active;
+			at.sample = sp;
+			at.applyRootXY = !clip->hasRootMotion && clip->category != uint8_t(Category::Locomotion) &&
+			                 !sp.upperBodyOnly && g.localSpeed < 8.f;
+		}
+	}
+	g.stanceWeight += (stanceTarget - g.stanceWeight) * Ease(g.clockDt, 0.08f);
+	if (stanceTarget <= 0.f && g.stanceWeight < 0.01f) g.stanceWeight = 0.f;
+
+	at.legs = w.legs;
+	at.legsWeight = w.legs.weight;
+	if (g.stanceWeight > 0.f) {
+		// The walk goes over the stance, and what neither covers stays CS2's.
+		at.legsWeight = 1.f - (1.f - w.legs.weight) * (1.f - g.stanceWeight);
+		const float walk = w.legs.weight / at.legsWeight;
+		LegPose stand = g.stance;
+		for (auto &a : stand.ankle) for (int k = 0; k < 2; ++k) a[k] += w.legs.pelvisXY[k];
+		BlendLegPose(stand, w.legs.pose, walk, at.legs.pose);
+		for (float &t : at.legs.turn) t *= walk;
+	}
+	if (at.sample.active || at.legsWeight > 1e-4f) out.push_back(std::move(at));
+}
+
+// The cue that plays now: the last one started, while it lasts (EvaluateCues' own rule).
+const Cue *PlayingCue(const std::vector<Cue> &cues, double elapsed) {
+	const Cue *best = nullptr;
+	for (const Cue &c : cues)
+		if (double(c.startTick) / 64.0 <= elapsed && (!best || c.startTick >= best->startTick)) best = &c;
+	if (!best) return nullptr;
+	const Clip *clip = g.lib.Find(best->clip);
+	return clip && elapsed - double(best->startTick) / 64.0 <= double(CueEffectiveDuration(*best, *clip)) ? best : nullptr;
+}
+
+void PoseActor(CEntityInstance *pawn, uint64_t key, const std::vector<Cue> *cues, double elapsed, bool placed,
+               std::vector<ActiveTarget> &out) {
+	const Cue *cue = cues && elapsed >= 0.0 ? PlayingCue(*cues, elapsed) : nullptr;
+	const Clip *clip = cue ? g.lib.Find(cue->clip) : nullptr;
+	// A placed actor never goes anywhere: a walk cycle plays on it as it is.
+	const bool gait = clip && !placed && IsDirectionalClip(clip->id);
+	const bool own = clip && !gait && !cue->upperBodyOnly && (OwnsLegs(*clip) || IsDirectionalClip(clip->id));
+	const bool walking = g.legsOn || gait;
+	bool onFeet = false;
+	WalkerEntry &w = Walk(pawn, key, gait ? LegStyleOfClip(clip->id) : LegStyle::Soldier, walking && !own, &onFeet);
+	ActiveTarget at;
+	at.ent = pawn;
+	at.cacheKey = key;
+	at.clock = g.clock;
+	at.legs = w.legs;
+	at.legsWeight = w.legs.weight;
+	if (clip && !gait) {
+		at.sample = EvaluateCues(g.lib, *cues, elapsed);
+		if (!placed && !own && !cue->upperBodyOnly && UpperOnly(w, walking, onFeet)) at.sample.upperBodyOnly = true;
+		at.applyRootXY = !clip->hasRootMotion && clip->category != uint8_t(Category::Locomotion) && !at.sample.upperBodyOnly;
+	}
+	if (at.sample.active || at.legsWeight > 1e-4f) out.push_back(std::move(at));
+}
+
+} // namespace
+
 void RunLateFrame(bool panelOpen) {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
 	++g.frame;
+	AdvanceClock();
 
 	const bool needPreview = panelOpen && g.previewActive;
-	const bool needLocal = g.localActive;
+	const bool needLocal = g.localActive || g.stanceWeight > 0.f;
 	const bool needLivePerformers = g.sceneRunning && !g.performers.empty();
 	const bool needDemoCompanion = g.companionLoaded;
+	const bool needClips = needPreview || needLocal || needLivePerformers || (needDemoCompanion && !g.companion.actors.empty());
 
-	if (!needPreview && !needLocal && !needLivePerformers && !needDemoCompanion) {
+	if (!needClips && !g.legsOn) {
 		std::lock_guard<std::mutex> tlk(g.targetMutex);
 		g.activeTargets.clear();
 		return;
+	}
+	// Walking alone never waits for the pack: it starts when the worker has read it.
+	if (!needClips && !g.loadAttempted) {
+		Preload();
+		if (Preloading().wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
 	}
 
 	if (!EnsureLoaded()) return;
@@ -1029,7 +1369,9 @@ void RunLateFrame(bool panelOpen) {
 			pcue.duration = g.previewDuration;
 
 			double pElapsed = double(GetTickCount64() - g.previewStartMs) * 0.001;
-			if (pcue.loop && !pc->loopable) {
+			if (g.previewHold >= 0.0) {
+				pElapsed = g.previewHold;
+			} else if (pcue.loop && !pc->loopable) {
 				const double effDur = double(CueEffectiveDuration(pcue, *pc));
 				if (effDur > 1e-4) {
 					const double cycle = effDur + kPreviewLoopHold;
@@ -1048,229 +1390,30 @@ void RunLateFrame(bool panelOpen) {
 					at.sample = psp;
 					at.applyRootXY = (!pc->hasRootMotion && pc->category != uint8_t(Category::Locomotion) && !psp.upperBodyOnly);
 					at.hideWeapon = false;
+					at.turn = g.previewTurn;
 					nextTargets.push_back(std::move(at));
 				}
 			}
 		}
 	}
 
-	// 2. Local Player Live Preview / Manual Playback while recording
-	if (needLocal) {
-		const ULONGLONG now = GetTickCount64();
-		const bool preferWalk = g.localIsWalking || g.localDirFamily == "walk" || g.localDirFamily == "mc_walk";
-		if (g.localDirectionalMode) {
-			const float speed = g.localSpeed;
-			std::string desiredClip = g.localCue.clip;
-			bool desiredLoop = g.localCue.loop;
-			float desiredDur = 0.f;
-			float xfadeDur = 0.18f;
-			bool nextWasMoving = g.localWasMoving;
-			bool nextInStop = g.localInStop;
-
-			if (speed >= 12.f) {
-				nextWasMoving = true;
-				nextInStop = false;
-				g.localHasMovedYet = true;
-				g.localLastFwd = g.localFwd;
-				g.localLastRight = g.localRight;
-				std::string seed = g.localCue.clip;
-				if (!IsDirectionalClip(seed) || IsDirectionalStopClip(seed)) {
-					if (g.localDirFamily == "sup") seed = "hla_sup_sprint_fwd";
-					else if (g.localDirFamily == "heavy") seed = "hla_heavy_run_fwd";
-					else if (g.localDirFamily == "mc_walk") seed = "hla_mc_walk_fwd";
-					else if (g.localDirFamily == "mc_run") seed = "hla_mc_run_fwd";
-					else if (g.localDirFamily == "walk") seed = "hla_walk_fwd";
-					else if (g.localDirFamily == "crouch") seed = "hla_crouch_walk_fwd";
-					else seed = "hla_run_fwd";
-				}
-				desiredClip = SelectDirectionalClip(
-				    seed, g.localFwd, g.localRight, preferWalk, /*allowIdle=*/true, g.localIsDucking);
-				if (!g.lib.Find(desiredClip)) {
-					desiredClip = SelectDirectionalClip(
-					    "hla_walk_fwd", g.localFwd, g.localRight, preferWalk, /*allowIdle=*/true, g.localIsDucking);
-				}
-				desiredLoop = true;
-			} else if (!g.localWasMoving && !g.localInStop && !g.localHasMovedYet) {
-				// Keep showing and playing the base clip the user chose until they start moving.
-				desiredClip = g.localCue.clip;
-				desiredLoop = g.localCue.loop;
-			} else if (g.localIsDucking) {
-				nextWasMoving = false;
-				nextInStop = false;
-				desiredClip = "hla_crouch_idle";
-				desiredLoop = true;
-			} else if (g.localWasMoving || g.localInStop) {
-				// Return straight to idle when stopping instead of playing post-stop walking frames in place.
-				desiredClip = g.localIsDucking ? "hla_crouch_idle" : "hla_combat_idle";
-				desiredLoop = true;
-				xfadeDur = 0.14f;
-				nextWasMoving = false;
-				nextInStop = false;
-			} else {
-				// Subtle CChoiceAnimNode-style idle variation between compatible idle clips when standing still.
-				static const char *const kIdleChoices[] = {"hla_combat_idle", "hla_idle_alert", "hla_idle"};
-				if (now >= g.localIdleNextMs) {
-					g.localIdleNextMs = now + 5200ULL;
-					g.localIdleVariant = (g.localIdleVariant + 1) % 3;
-				}
-				std::string chosenIdle = "hla_combat_idle";
-				if (const Clip *alt = g.lib.Find(kIdleChoices[g.localIdleVariant]);
-				    alt && alt->category == uint8_t(Category::Idle)) {
-					chosenIdle = alt->id;
-				}
-				if (g.localCue.clip != chosenIdle) {
-					desiredClip = chosenIdle;
-					desiredLoop = true;
-					xfadeDur = 0.35f;
-				}
-			}
-
-			g.localWasMoving = nextWasMoving;
-			g.localInStop = nextInStop;
-
-			if (desiredClip != g.localCue.clip) {
-				if (const Clip *nc = g.lib.Find(desiredClip)) {
-					if (g.haveLastLocalPose) {
-						g.localXfadeFrom = g.lastLocalPose;
-						g.localXfadeDur = xfadeDur;
-						g.localXfadeStartMs = now;
-						g.localXfadeActive = true;
-					}
-					double newSyncTime = 0.0;
-					if (!nextInStop && nc->rootSpeed > 10.f && nc->Duration() > 1e-4f) {
-						if (const Clip *oc = g.lib.Find(g.localCue.clip)) {
-							const double oldDur = oc->Duration();
-							if (oldDur > 1e-4 && oc->rootSpeed > 10.f && !IsDirectionalStopClip(oc->id)) {
-								double phase = std::fmod(g.localSyncTime / oldDur, 1.0);
-								if (phase < 0.0) phase += 1.0;
-								newSyncTime = phase * nc->Duration();
-							}
-						}
-					}
-					g.localCue.clip = desiredClip;
-					g.localCue.loop = nc->loopable ? desiredLoop : false;
-					g.localCue.duration = desiredDur;
-					g.localCue.blendIn = 0.f;
-					g.localCue.blendOut = 0.f;
-					g.localSyncTime = newSyncTime;
-					g.localStartMs = g.localSyncMs = now;
-				}
-			}
-		}
-
-		// Auto-blend upper body over CS2's native legs if the player presses WASD during an in-place clip.
-		if (g.localSpeed >= 8.f) g.localHasMovedYet = true;
-		const Clip *lcMain = g.lib.Find(g.localCue.clip);
-		const bool wantAutoUpper = !g.localCue.upperBodyOnly && !g.localDirectionalMode &&
-		                           lcMain && (!lcMain->hasRootMotion || lcMain->rootSpeed < 12.f) &&
-		                           g.localSpeed > 8.f;
-		if (wantAutoUpper != g.localAutoUpper) {
-			if (g.haveLastLocalPose) {
-				g.localXfadeFrom = g.lastLocalPose;
-				g.localXfadeDur = 0.16f;
-				g.localXfadeStartMs = now;
-				g.localXfadeActive = true;
-			}
-			g.localAutoUpper = wantAutoUpper;
-		}
-
-		Cue evalCue = g.localCue;
-		if (g.localAutoUpper) evalCue.upperBodyOnly = true;
-		double elapsed = double(now - g.localStartMs) * 0.001;
-		if (lcMain) {
-			const bool isLoco = (lcMain->category == uint8_t(Category::Locomotion) || IsDirectionalClip(lcMain->id));
-			if (isLoco && !IsDirectionalStopClip(lcMain->id)) {
-				const double dt = double(now - g.localSyncMs) * 0.001;
-				g.localSyncMs = now;
-				const double userSpd = double(std::clamp(g.localCue.speed, 0.1f, 3.0f));
-				double rate = 1.0;
-				if (g.localSpeed < 8.f) {
-					rate = (g.localDirectionalMode || g.localHasMovedYet) ? 0.0 : 1.0;
-				} else if (lcMain->rootSpeed > 10.f) {
-					rate = std::clamp(double(g.localSpeed) / double(lcMain->rootSpeed), 0.45, 1.35);
-				}
-				if (dt > 0.0 && dt < 0.5) g.localSyncTime += dt * rate * userSpd;
-				elapsed = g.localSyncTime;
-				evalCue.speed = 1.0f;
-			}
-		}
-
-		SampledPose sp;
-		std::string blendA, blendB;
-		float blendT = 0.f;
-		const Clip *cA = nullptr, *cB = nullptr;
-		if (g.localDirectionalMode && g.localSpeed >= 12.f &&
-		    SelectDirectionalBlendPair(g.localCue.clip, g.localFwd, g.localRight, preferWalk, g.localIsDucking,
-		                               blendA, blendB, blendT) &&
-		    (cA = g.lib.Find(blendA)) != nullptr && (cB = g.lib.Find(blendB)) != nullptr &&
-		    cA != cB && blendT > 0.02f && blendT < 0.98f) {
-			double basePhase = (lcMain && lcMain->Duration() > 1e-4f) ? std::fmod(elapsed / lcMain->Duration(), 1.0) : 0.0;
-			if (basePhase < 0.0) basePhase += 1.0;
-			Cue cueA = evalCue, cueB = evalCue;
-			cueA.clip = blendA; cueA.loop = true; cueA.duration = 0.f; cueA.speed = 1.0f;
-			cueB.clip = blendB; cueB.loop = true; cueB.duration = 0.f; cueB.speed = 1.0f;
-			const SampledPose spA = EvaluateCues(g.lib, {cueA}, basePhase * cA->Duration());
-			const SampledPose spB = EvaluateCues(g.lib, {cueB}, basePhase * cB->Duration());
-			sp = BlendSampledPoses(spA, spB, SmoothStep01(blendT));
-		} else {
-			std::vector<Cue> one = {evalCue};
-			sp = EvaluateCues(g.lib, one, elapsed);
-		}
-		if (!sp.active) {
-			if (g.localDirectionalMode) {
-				// Defensive recovery: directional mode stays active and returns to idle rather than ending.
-				g.localCue.clip = g.localIsDucking ? "hla_crouch_idle" : "hla_combat_idle";
-				g.localCue.loop = true;
-				g.localCue.duration = 0.f;
-				g.localInStop = false;
-				g.localAutoUpper = false;
-				g.localStartMs = g.localSyncMs = now;
-				Cue recCue = g.localCue;
-				sp = EvaluateCues(g.lib, {recCue}, 0.0);
-			} else {
-				g.localActive = false;
-				g.localDirectionalMode = false;
-				g.localXfadeActive = false;
-				g.haveLastLocalPose = false;
-				g.localAutoUpper = false;
-			}
-		}
-		if (sp.active) {
-			if (g.localXfadeActive) {
-				const double xElapsed = double(now - g.localXfadeStartMs) * 0.001;
-				const float alpha = SmoothStep01(float(xElapsed / std::max(0.05f, g.localXfadeDur)));
-				if (alpha >= 1.f - 1e-4f) {
-					g.localXfadeActive = false;
-				} else {
-					sp = BlendSampledPoses(g.localXfadeFrom, sp, alpha);
-				}
-			}
-			g.lastLocalPose = sp;
-			g.haveLastLocalPose = sp.active;
-			if (CEntityInstance *localPawn = FindLocalPlayerPawn()) {
-				ActiveTarget at;
-				at.ent = localPawn;
-				at.cacheKey = 0x10CA1ULL;
-				at.sample = sp;
-				const Clip *lcRoot = g.lib.Find(evalCue.clip);
-				at.applyRootXY = (lcRoot != nullptr && !lcRoot->hasRootMotion &&
-				                  lcRoot->category != uint8_t(Category::Locomotion) &&
-				                  !sp.upperBodyOnly && g.localSpeed < 8.f);
-				at.hideWeapon = false;
-				nextTargets.push_back(std::move(at));
-			}
-		}
-	}
-
-	// 3. Multi-Actor Live Performers (private match) OR Synchronized Companion Actors (GOTV demo)
-	if (needLivePerformers || needDemoCompanion) {
-		int demoTick = 0;
-		const bool haveDemoTick = needDemoCompanion && g_MirvTime.GetCurrentDemoTick(demoTick);
+	// 2. You, then everyone else: the clip each one wears, and Alyx legs for those who walk.
+	const bool demo = InDemo();
+	CEntityInstance *const localPawn = demo && !needLocal ? nullptr : FindLocalPlayerPawn();
+	if (localPawn && (needLocal || g.legsOn)) PoseLocal(localPawn, nextTargets);
+	if (needLivePerformers || needDemoCompanion || g.legsOn) {
+		// The scene's start is a tick of the server that recorded it. A demo counts its own ticks from where
+		// the recording began, but its clock is still the server's.
+		const double serverTick = double(g_MirvTime.curtime_get()) * 64.0;
 		for (int slot = 1; slot <= 64; ++slot) {
 			CEntityInstance *ctrl = WideResolve(slot);
 			uint64_t sid = 0;
 			CEntityInstance *pawn = nullptr;
-			if (!ReadSteamAndPawn(ctrl, sid, pawn) || !pawn) continue;
+			if (!ReadSteamAndPawn(ctrl, sid, pawn) || !pawn || pawn == localPawn) continue;
+			const uint64_t key = (sid != 0) ? sid : (0xB070000000000000ULL | uint64_t(slot));
+			const std::vector<Cue> *cues = nullptr;
+			double elapsed = 0.0;
+			bool placed = false;
 
 			if (needLivePerformers) {
 				auto it = (sid != 0) ? g.performers.find(sid) : g.performers.end();
@@ -1280,44 +1423,27 @@ void RunLateFrame(bool panelOpen) {
 					}
 				}
 				if (it != g.performers.end()) {
-					const double trackElapsed = g.sceneElapsedSec - double(it->second.delayTicks) / 64.0;
-					if (trackElapsed >= 0.0) {
-						const SampledPose sp = EvaluateCues(g.lib, it->second.cues, trackElapsed);
-						if (sp.active) {
-							const Clip *bc = g.lib.Find(it->second.cues.empty() ? std::string() : it->second.cues[0].clip);
-							ActiveTarget at;
-							at.ent = pawn;
-							at.cacheKey = (sid != 0) ? sid : (0xB070000000000000ULL | uint64_t(slot));
-							at.sample = sp;
-							at.applyRootXY = (bc && !bc->hasRootMotion && bc->category != uint8_t(Category::Locomotion) && !sp.upperBodyOnly);
-							at.hideWeapon = false;
-							nextTargets.push_back(std::move(at));
-						}
-					}
+					cues = &it->second.cues;
+					elapsed = g.sceneElapsedSec - double(it->second.delayTicks) / 64.0;
+					placed = it->second.placedActor;
 				}
-			} else if (sid != 0 && haveDemoTick) {
+			} else if (sid != 0 && needDemoCompanion) {
 				for (const auto &a : g.companion.actors) {
 					if (a.steamId != sid) continue;
-					const double trackElapsed =
-					    double(demoTick - g.companion.demoStartTick - a.delayTicks) / 64.0;
-					if (trackElapsed >= 0.0) {
-						const SampledPose sp = EvaluateCues(g.lib, a.cues, trackElapsed);
-						if (sp.active) {
-							const Clip *bc = g.lib.Find(a.cues.empty() ? std::string() : a.cues[0].clip);
-							ActiveTarget at;
-							at.ent = pawn;
-							at.cacheKey = sid;
-							at.sample = sp;
-							at.applyRootXY = (bc && !bc->hasRootMotion && bc->category != uint8_t(Category::Locomotion) && !sp.upperBodyOnly);
-							at.hideWeapon = false;
-							nextTargets.push_back(std::move(at));
-						}
-					}
+					cues = &a.cues;
+					elapsed = (serverTick - double(g.companion.demoStartTick + a.delayTicks)) / 64.0;
+					placed = a.placedActor;
 					break;
 				}
 			}
+			if (cues || g.legsOn) PoseActor(pawn, key, cues, elapsed, placed, nextTargets);
 		}
 	}
+	if ((g.frame % 600) == 0) {
+		for (auto it = g.walkers.begin(); it != g.walkers.end();)
+			it = g.frame - it->second.seenFrame > 600 ? g.walkers.erase(it) : std::next(it);
+	}
+	if (g.legsOn && MvmDebugLog_Active() && (g.frame % 60) == 0) MvmDebugLog_Linef("actoranim.legs", "%s", LegsStatus().c_str());
 
 	{
 		std::lock_guard<std::mutex> tlk(g.targetMutex);
@@ -1511,24 +1637,14 @@ void SetLocalEquippedWeaponClass(uint8_t weaponClass) {
 	g.localEquippedWeapon = weaponClass;
 }
 
-void SetLocalMotion(float fwdSpeed, float rightSpeed, bool isWalking, bool isDucking) {
-	std::lock_guard<std::recursive_mutex> lk(g.mutex);
-	g.localFwd = fwdSpeed;
-	g.localRight = rightSpeed;
-	g.localSpeed = std::sqrt(fwdSpeed * fwdSpeed + rightSpeed * rightSpeed);
-	g.localIsWalking = isWalking;
-	g.localIsDucking = isDucking;
-}
-
 bool SampleLocalRootVelocity(float outLocalVelXY[2]) {
 	outLocalVelXY[0] = outLocalVelXY[1] = 0.f;
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
-	if (!g.localActive || g.localCue.upperBodyOnly || g.localAutoUpper || g.localDirectionalMode)
-		return false;
+	if (!g.localActive || g.localCue.upperBodyOnly) return false;
 	const Clip *lc = g.lib.Find(g.localCue.clip);
 	if (!lc || !lc->hasRootMotion || lc->rootSpeed < 5.f || lc->category == uint8_t(Category::Locomotion))
 		return false;
-	const double elapsed = double(GetTickCount64() - g.localStartMs) * 0.001;
+	const double elapsed = g.clock - g.localStart;
 	const float effDur = CueEffectiveDuration(g.localCue, *lc);
 	if (elapsed < 0.0 || elapsed > double(effDur)) return false;
 	const double t = double(std::max(0.f, g.localCue.startTime)) + elapsed;
@@ -1540,10 +1656,7 @@ float DesiredLocalMaxSpeed() {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
 	if (!g.localActive) return -1.f;
 	const Clip *lc = g.lib.Find(g.localCue.clip);
-	const bool walkCap = g.localIsWalking || g.localDirFamily == "walk" || g.localDirFamily == "mc_walk";
-	return lc ? RecommendedMaxSpeedForClip(*lc, g.localDirectionalMode, walkCap, g.localIsDucking,
-	                                       g.localCue.upperBodyOnly || g.localAutoUpper, g.localCue.speed)
-	          : -1.f;
+	return lc ? RecommendedMaxSpeedForClip(*lc, g.localCue.upperBodyOnly, g.localCue.speed) : -1.f;
 }
 
 void SetDebug(int mask, int mod, int k) {
@@ -1558,10 +1671,9 @@ std::string StatusLine() {
 	EnsureLoaded();
 	char buf[280];
 	std::snprintf(buf, sizeof(buf),
-	              "actoranim: %s | local=%s | upper=%s | dir=%s | performers=%zu | companion=%s | hook=%s | writes=%llu",
+	              "actoranim: %s | local=%s | walking=%s | performers=%zu | companion=%s | hook=%s | writes=%llu",
 	              g.lib.status.c_str(), g.localActive ? g.localCue.clip.c_str() : "off",
-	              g.localUpperBody ? "on" : "off", g.localDirectionalMode ? "on" : "off",
-	              g.performers.size(), CompanionStatus().c_str(), g_boneHookOk ? "ok" : "off",
+	              g.legsOn ? "on" : "off", g.performers.size(), CompanionStatus().c_str(), g_boneHookOk ? "ok" : "off",
 	              (unsigned long long)g.writes);
 	return buf;
 }

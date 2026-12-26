@@ -276,9 +276,6 @@ void ExtrasGroup(PanelCtx& c, Column& col) {
 		c.act.Run("mirv_filmmaker render pass aeorigin %d", origin ? 1 : 0);
 	Tooltip(T("On: the first frame's camera sits at [0, 0, 0], so new 3D layers land in front of it. Off: map coordinates, the same for every take of the demo."));
 
-	bool killFeed = p.killFeed;
-	if (SwitchRow("killfeed", col, T("Kill feed"), killFeed)) c.act.Run("mirv_filmmaker render pass killfeed %d", killFeed ? 1 : 0);
-	Tooltip(T("With No HUD, the clean plate keeps the kill feed. In-game and Full HUD always have it."));
 	bool blood = p.blood;
 	if (SwitchRow("blood", col, T("Blood"), blood)) c.act.Run("mirv_filmmaker render pass blood %d", blood ? 1 : 0);
 	Tooltip(T("Off: no blood appears during the render, in any pass."));
@@ -289,6 +286,10 @@ void ExtrasGroup(PanelCtx& c, Column& col) {
 void KillFeedGroup(PanelCtx& c, Column& col) {
 	const RenderModel& r = c.m.render;
 	if (!Group(c, col, "render.killfeed", T("KILL FEED"), false, T("names and filter"))) return;
+
+	bool killFeed = r.pass.killFeed;
+	if (SwitchRow("killfeed", col, T("Kill feed"), killFeed)) c.act.Run("mirv_filmmaker render pass killfeed %d", killFeed ? 1 : 0);
+	Tooltip(T("With No HUD, the clean plate keeps the kill feed. In-game and Full HUD always have it."));
 
 	// The death notices as the movie needs them: live on screen and in every render. A player can be
 	// shown under another name, and the feed can keep only the kills the watched player is in. Names are

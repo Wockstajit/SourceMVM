@@ -30,9 +30,16 @@ struct HudStatus {
 	enum class Kind { None, Recording, Playing, DemoRecording, AddingBots, GettingReady, Dead, DeadPlays };
 	Kind kind = Kind::None;
 	int elapsedSec = 0; // Recording, Playing, DemoRecording
-	int lengthSec = 0;  // Playing, DemoRecording
+	int lengthSec = 0;  // Playing, DemoRecording; -1 runs until it is stopped
 };
 HudStatus GetHudStatus();
+// A match this PC hosts is running: what bots need, whether or not anything was set up in it.
+bool PrivateMatch();
+// You are flying around it with the game's own noclip. Main thread.
+bool PlayerInNoclip();
+// ... and you are in it: you picked a side or chose to watch, so CS2's team choice and its team
+// line-up shot are behind you. Stays true until another map loads. Main thread.
+bool JoinedMatch();
 // F6 records, F7 plays, in a private match. True when the key was claimed. Any thread.
 bool HandleKey(unsigned vkey, bool down);
 // Called for each WM_KEYDOWN before HandleKey: whether Windows says the key was already down (bit 30
@@ -41,9 +48,25 @@ void NoteKeyRepeat(bool repeat);
 
 // Scene Editor integration API (thread-safe via Takes mutex).
 bool Available();
+// The map's scene file (Save and Load): whether there is one, and whether the takes changed since.
+struct SceneFileState {
+	bool saved = false;
+	bool unsaved = false;
+};
+SceneFileState GetSceneFileState();
 bool SnapshotScene(Scene &outScene, int &outSceneTick, bool &outPlaying, bool &outRecording, bool &outLoop, std::string &outPhase);
+// Where the picture shows this take's bot now, which is not where the take has it while the bot catches up,
+// follows someone or was left where a pass ended. False without a living bot. Main thread.
+bool ShownBotPosition(int trackIdx, float out[3]);
 bool SetTrackOffset(int trackIdx, const float offsetPos[3], float offsetYaw, bool save = true);
 bool ResetTrackOffset(int trackIdx);
+// Pulls the walk aside at one of the take's own ticks, by a world offset from where it was recorded (with
+// the take's own move and turn). A pulled point this close is moved instead of adding another.
+constexpr int32_t kBendMergeTicks = 20;
+int BendTrack(int trackIdx, int32_t tick, const float worldOffset[3], bool save = true); // the point's index, -1 none
+bool SetTrackBends(int trackIdx, const std::vector<PathBend> &bends);
+// The walks should be drawn in the world: the user wants them and no demo is being recorded.
+bool ShowPaths();
 bool SetTrackDelayTicks(int trackIdx, int32_t delayTicks);
 bool SetTrackEnabled(int trackIdx, bool enabled);
 bool SetTrackTeam(int trackIdx, uint8_t team);

@@ -19,6 +19,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <tuple>
 
 namespace Filmmaker {
 namespace {
@@ -51,6 +52,7 @@ std::string g_active = "english";     // the table in use
 std::string g_tableJson = "{}";       // that table's JSON text
 std::string g_tableStamp = "english:0";   // language, table size and key names: what a context holds
 std::string g_keyNames = "{}";            // Keybinds_NamesJson, pushed with the table
+uint64_t g_keyRevision = 0;               // Keybinds_Revision that g_keyNames was built at
 uint64_t g_epoch = 1;                 // bumped by Resolve the moment the language or a key name changes
 // What the panel drivers see. It follows g_epoch once the old panel roots are gone (PumpRebuild),
 // so a driver that rebuilds never finds the root it is replacing.
@@ -61,7 +63,7 @@ bool g_resolved = false;
 // The settings tab (menu context only).
 void* g_tabContext = nullptr;
 unsigned g_tabFrames = 0;
-std::string g_tabState;
+std::tuple<std::string, std::string, bool, uint64_t> g_tabInputs; // what the last pushed state was built from
 
 std::string UpperAscii(const char* text) {
 	std::string out(text);
@@ -101,15 +103,19 @@ void Resolve() {
 	const char* id = language ? language->id : "english";
 	// A rebound shortcut changes the key names the panels print, so it rebuilds them the way a
 	// language change does.
-	const std::string keyNames = Keybinds_NamesJson();
+	bool keysChanged = false;
+	if (const uint64_t revision = Keybinds_Revision(); revision != g_keyRevision) {
+		g_keyRevision = revision;
+		std::string keyNames = Keybinds_NamesJson();
+		keysChanged = keyNames != g_keyNames;
+		g_keyNames = std::move(keyNames);
+	}
 	if (g_resolved && g_active == id) {
-		if (keyNames == g_keyNames) return;
-		g_keyNames = keyNames;
+		if (!keysChanged) return;
 		g_tableStamp = g_active + ":" + std::to_string(g_tableJson.size()) + ":" + std::to_string(std::hash<std::string>{}(g_keyNames));
 		++g_epoch;
 		return;
 	}
-	g_keyNames = keyNames;
 
 	std::string table;
 	const bool loaded = 0 != std::strcmp(id, "english") && LoadTable(id, table);
@@ -259,9 +265,12 @@ void PumpSettingsTab() {
 	const bool repair = changed || (g_tabFrames % 120) == 0;
 	if (repair && !g_menu.bridge.RunScript(kSettingsTabJs)) return;
 
+	// Everything TabStateJson reads; a key capture or a bind bumps the revision.
+	const bool viewfinder = UiLayout_Viewfinder();
+	const uint64_t revision = Keybinds_Revision();
+	if (!repair && std::tie(g_setting, g_gameLanguage, viewfinder, revision) == g_tabInputs) return;
+	g_tabInputs = std::tie(g_setting, g_gameLanguage, viewfinder, revision);
 	const std::string state = TabStateJson();
-	if (!repair && state == g_tabState) return;
-	g_tabState = state;
 	g_menu.bridge.RunScript("$.MvmSettingsTab && $.MvmSettingsTab.setState(" + state + ");");
 }
 

@@ -38,6 +38,7 @@ void SelectTake(PanelCtx& c, int take);
 // What the picker holds for this game session (the Panorama closure's variables). Not saved.
 struct Picker {
 	std::string clip;                    // the selected clip's id
+	std::string hover;                   // the clip under the mouse last frame: the preview shows it first
 	int target = -1;                     // the take "Assign to bot" writes to (-1: the open take, else the first)
 	bool loop = true;
 	float start = 0.0f, duration = 0.0f, blendIn = 0.14f, blendOut = 0.22f;

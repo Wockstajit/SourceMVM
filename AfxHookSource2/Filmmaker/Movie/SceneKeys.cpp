@@ -181,6 +181,9 @@ Value ParseValue(const ChannelSpec& s, int argc, advancedfx::ICommandArgs* args,
     return v;
 }
 void Apply(double tick) {
+    const auto previous = WorldTransient::Read();
+    // No keys, nothing published and nothing to re-assert: capturing the world look would be wasted.
+    if (g_track.data.fields.empty() && !g_reassert && previous->fields.empty() && !previous->hasSky) { g_appliedTick = tick; return; }
     auto base = Baselines();
     WorldTransient::State state;
     const auto world = Environment::CaptureWorldLook();
@@ -200,7 +203,6 @@ void Apply(double tick) {
         }
     }
     g_appliedTick = tick;
-    const auto previous = WorldTransient::Read();
     const bool changed = WorldTransient::Publish(state);
     if (!changed && !g_reassert) return;
     auto dirty = [&](const char* id) {

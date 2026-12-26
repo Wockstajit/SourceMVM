@@ -216,10 +216,12 @@ inline int Swatches(Column& col, const char* id, const char* label, const ImU32*
 	return clicked;
 }
 
-// Keeps a typed preset name to the characters a console argument can carry in quotes.
+// Keeps a typed preset name to the characters a console argument can carry in quotes and a file name can
+// hold: of ASCII, letters, digits, space, - . _; and every letter beyond it (accented, Cyrillic, CJK).
 inline int NameFilter(ImGuiInputTextCallbackData* d) {
 	const unsigned ch = d->EventChar;
-	if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == ' ' || ch == '-' || ch == '.' || ch == '_')
+	if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == ' ' || ch == '-' || ch == '.' || ch == '_'
+		|| ch >= 0xA0)   // past the C1 control characters
 		return 0;
 	return 1;
 }
@@ -261,7 +263,8 @@ inline bool NameField(const char* id, const Rect& rIn, char* buf, int size, cons
 // UI-only state of the Weapon Recoil card: the preset last loaded or saved, and the name being typed.
 struct RecoilUi {
 	std::string loaded;
-	char name[48] = {};
+	char name[41] = {};        // WeaponRecoilPresetBook takes 40 bytes; the field never cuts a character
+	std::string deleteArmed;   // the preset whose bin was clicked, waiting for the confirm
 };
 
 void SmoothViewCard(PanelCtx& c, Column& col);

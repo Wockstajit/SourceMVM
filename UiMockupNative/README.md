@@ -54,10 +54,11 @@ drew, so you can find the one to set.
 | Part | In the mockup |
 | --- | --- |
 | Layouts, panels, widgets, text, timeline, sections | The game's code, unchanged |
-| Fonts | CS2's Stratum2 and Noto, read from the CS2 install at build time (`SOURCEMVM_CS2_DIR`, or Steam's library list) and packed into the ignored build output |
+| Fonts | CS2's own, chosen as the game does (Stratum2 if the install has it loose, or else Noto Sans), read from the CS2 install at build time (`SOURCEMVM_CS2_DIR`, or Steam's library list) and packed into the ignored build output |
 | Localization | The game's `lang/*.json` tables, loaded by the language picker. English is the source text |
 | The game picture | A local capture of Mirage (`UiMockupNative/assets/backdrop.jpg`, or `UiMockup/assets/backdrop.jpg`), copied into the ignored build output; a drawn street stands in without it. Game pixels are never committed |
 | The panels' blurred game | A GPU gaussian of that picture as the viewer shows it, sized like CSS `backdrop-filter: blur(28px)` at 1080p |
+| The player model on animation cards | Only CS2 can draw it: `standins/ModelStageStandin.cpp` draws a plain standing person where it goes, and the loop line still moves |
 | The demo and the camera path | `standins/DemoStandin.cpp` and `PathStandin.cpp`: the boards' data, and every console line the controls queue (camtl, marker, camtracks, demo transport) answered the way the game answers it |
 | Other surfaces | The other files in `standins/`, each with an `Init*` and a `Simulate*` (see `Standins.h`) |
 

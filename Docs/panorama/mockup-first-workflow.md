@@ -69,8 +69,4 @@ so fonts, layout measurements, native game panels and the 3D viewport still need
 Do not call a UI fix complete based on the mockup alone.
 
 Browser capture and geometry tools are documented in the [CS2 mockup guide](../../UiMockup/README.md)
-and [Deadlock mockup guide](../../UiMockupDeadlock/README.md). The workflow regression suite is:
-
-```text
-node --test Automation/tests/ui-source-sync-tests.mjs Automation/tests/ui-mockup-roundtrip-tests.mjs Automation/tests/deadlock-mockup-tests.mjs
-```
+and [Deadlock mockup guide](../../UiMockupDeadlock/README.md).

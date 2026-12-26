@@ -4,6 +4,20 @@ The parts of the Render workspace (the Camera Editor's Render tool) that sit out
 passes and the recorder. Passes are in [Render passes](filmmaker_render_passes.md), frame rates in
 [Recording FPS](filmmaker_render_fps.md).
 
+## Tabs
+
+The inspector is split into six tabs. **Start render** sits above them. When something stops a
+render and greys Start render, the top of every tab says why. The queue and the previous renders are in the list beside the inspector.
+
+| Tab | Holds |
+| --- | --- |
+| Shot | RANGE, CAMERA, then JOB (the summary) |
+| Passes | PASSES: the pass grid and its live preview |
+| Matte | PER-PLAYER MATTE and KEYING & DEPTH |
+| HUD | GAME HUD and KILL FEED |
+| Output | DESTINATION, PICTURE and ENCODING |
+| More | EXTRAS, WHEN THE RENDER ENDS and BLENDER EXPORT |
+
 ## Picture size and ReShade
 
 A render is the size of the frame CS2 draws, which is the game window. The Quality setting changes
@@ -25,7 +39,7 @@ owns how that works.
 
 ## Range nudges
 
-The RANGE & CAMERA tab shows the resolved span as IN, LAST FRAME and the length. IN and LAST FRAME
+RANGE, on the Shot tab, shows the resolved span as IN, LAST FRAME and the length. IN and LAST FRAME
 each have −1 and +1 buttons that move that end by one tick. A flag on the timeline covers dozens of
 ticks per pixel on a long demo, so the last few ticks are set here. Each step sends the whole span
 as `render range custom <in> <outExclusive>`, so it works from any range mode and switches the
@@ -39,7 +53,7 @@ plays. `render-range-nudge-tests.mjs` runs the buttons' function against the bou
 A short chime plays when a job ends: two rising notes when it finished, two falling notes when it
 failed. Cancelling a job is the user's own click, so it stays silent.
 
-- OUTPUT > WHEN THE RENDER ENDS has the switch, a Volume value (0–100%, default 60) and
+- More > WHEN THE RENDER ENDS has the switch, a Volume value (0–100%, default 60) and
   Play the sound. It is the only switch: the header no longer repeats it. Releasing the volume drag plays the chime at the new level.
 - The chime is synthesised in memory and played through its own XAudio2 voice
   (`Filmmaker/Render/RenderDoneSound.{h,cpp}`). It needs no sound file, is heard whatever CS2's own
@@ -76,17 +90,10 @@ reached only the console (viewer report, 2026-11-18).
 
 ## Previous renders
 
-The JOB column lists the latest renders of the demo that is playing, newest first (three rows, up
-to six in `render takes`). Each row shows when it was written, its status, its tick range, frame
+The list beside the inspector shows the latest renders of the demo that is playing, under the queue,
+newest first. It scrolls. Each row shows when it was written, its status, its tick range, frame
 rate, format and passes. **Use** starts the next job from that render's settings, to render a shot
 again with one change or to add a pass for exactly the same In and Out.
-
-The column shows only rows that fit whole above Start render. When they do not all fit (at 480p
-with the TIMELINE dock up, one does), the heading says which are showing, such as `1-2 OF 3`, and
-its ◀ ▶ buttons page through the rest, so every listed take stays usable. With no room for even one row, the heading still says
-how many there are. The count comes from the room the rest of the summary leaves, not from the rows
-on screen, because Panorama lays a change out a frame or two late and a self-measuring list
-flickered.
 
 - `Render/RenderTakeHistory.{h,cpp}` scans the output folder's take folders for `manifest.json`
   (written by `RenderManifest.cpp`, at most 512 KB each) on a worker thread. It scans when the
@@ -114,7 +121,7 @@ native Render workspace.
 
 ## The After Effects camera
 
-With the camera sidecar on (Output tab, EXTRAS, **After Effects camera**, on by default) a finished take also
+With the camera sidecar on (More tab, EXTRAS, **After Effects camera**, on by default) a finished take also
 holds `camera_aftereffects.jsx`. File > Scripts > Run Script File in After Effects makes a comp the
 render's size, frame rate and length, with the take's camera keyed on every frame. The rendered plates
 go in at frame 0, and 3D layers then sit in the shot with no 3D camera track. It works for every camera
@@ -162,12 +169,12 @@ one main-thread frame after the camera was set, and now and then it skips one (3
 2026-12-06 measurement). Each row is written when the count grows, with the previous frame's camera and
 demo position, so the rows match the video frame for frame, skips included.
 
-The JOB column's FRAMES row reads the count the job will write (`framesExact` in the render state,
-`RenderRange::FrameCount`), and LENGTH is the finished video's running time at that count.
+The JOB group's Frames cell reads the count the job will write (`framesExact` in the render state,
+`RenderRange::FrameCount`), and Length is the finished video's running time at that count.
 
 ## The render queue
 
-The JOB column's **+ QUEUE** copies every setting on screen into a queued shot: the In / Out as ticks,
+The list's **+ QUEUE** copies every setting on screen into a queued shot: the In / Out as ticks,
 the camera source and path extension, the output and the passes. A POV shot also keeps the watched
 player (by SteamID), and a Camera Path shot keeps the path's keys, so a POV and a dolly zoom of the same
 moment can wait side by side. The QUEUE list shows each shot and its state. **Render all** runs them in
@@ -185,7 +192,7 @@ mirv_filmmaker render queue start | stop
 
 ## The kill feed
 
-CS2 draws the kill feed (its death notices). The Output tab's **KILL FEED** section shapes it for a
+CS2 draws the kill feed (its death notices). The HUD tab's **KILL FEED** group shapes it for a
 movie, live and in renders (`Movie/KillFeed.cpp`, applied to CS2's notices in `Movie/GameplayHudPatchJs.h`):
 
 - **A name per player.** Each player of the demo has a field: type a name and press Enter, and every
@@ -193,7 +200,7 @@ movie, live and in renders (`Movie/KillFeed.cpp`, applied to CS2's notices in `M
   out of a typed name.
 - **Only the watched player.** Keeps only the notices the watched player is in, as attacker, assister
   or victim, for a POV edit.
-- **Kill feed** (Output tab, EXTRAS). With No HUD, the clean plate keeps the feed. In-game and Full HUD
+- **Kill feed** (the switch in the same group). With No HUD, the clean plate keeps the feed. In-game and Full HUD
   always carry it. A No HUD plate is normally taken before the UI draws, so with the feed kept the
   Beauty · Everything plate is taken after it instead, like In-game, with every other HUD panel hidden
   (`HudPlate` in `RenderTypes.h`). It reuses CS2's own `cl_drawhud_force_deathnotices` path, and that

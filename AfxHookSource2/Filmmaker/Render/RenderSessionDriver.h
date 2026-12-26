@@ -44,6 +44,8 @@ struct RenderProgress {
 	std::string phase;         // short human phase word for the UI
 	std::string lastError;     // last failure reason ("" when none)
 	std::string takeDirUtf8;   // output directory of the current/last job
+	int startTick = 0;         // the range the job records, after path clamping and warm-up
+	int endTickExclusive = 0;
 };
 
 // Starts a job from the CURRENT live workspace settings. Returns false with outError set when

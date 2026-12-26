@@ -167,6 +167,16 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	int Tabs(PanelCtx&, const InspectorTab*& out) override {
+		static const InspectorTab tabs[] = {
+			{ TX("Properties"), "camera.scenekeys.props" },
+			{ TX("History"), "camera.scenekeys.quick", "KEYS & HISTORY" },
+			{ TX("Time of day"), "camera.scenekeys.tod", "TIME OF DAY" },
+		};
+		out = tabs;
+		return 3;
+	}
+
 	void Inspector(PanelCtx& c, Column& col) override {
 		const SM& m = c.m.sceneKeys;
 		const Counts all = CountAll(m);
@@ -183,7 +193,7 @@ public:
 			const char* sum = (n.on || n.keys) ? Own(std::string(TF("{0} of {1} on", n.on, (int)g->props.size())) + kDot + Keys(n.keys))
 				: T("Nothing animated");
 			if (Group(c, col, "camera.scenekeys.props", T(g->title.c_str()), true, sum)) PropertyRows(c, col, *g);
-		} else {
+		} else if (GroupOnTab("camera.scenekeys.props")) {
 			NoteRow(col, T("No properties"));
 		}
 	}

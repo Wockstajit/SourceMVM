@@ -1,7 +1,8 @@
 #include "FilmmakerHealth.h"
 
 #include "Filmmaker.h"                      // PumpStatus, Library
-#include "Demo/DemoLibrary.h"               // DemoLibrary::Snapshot / IsScanning
+#include "WorldReady.h"                     // WorldReady_Describe: why the UI waits
+#include "Demo/DemoLibrary.h"              // DemoLibrary::Snapshot / IsScanning
 #include "Debug/MvmDebugLog.h"     // MvmDebugLog_*
 #include "Debug/GpuPassProfiler.h"  // the hook's own GPU passes, while profiling
 #include "Cosmetics/CosmeticOverrideSystem.h"
@@ -103,6 +104,7 @@ void Filmmaker_RunHealthCommand(int argc, advancedfx::ICommandArgs* args, const 
 		advancedfx::Message("  ui                           : main %llu, render %llu drawn of %llu calls, %s\n",
 			(unsigned long long)uiMain, (unsigned long long)uiDrawn, (unsigned long long)uiCalls,
 			NativeUi_Visible() ? "visible" : "hidden");
+		advancedfx::Message("  world on screen              : %s\n", WorldReady_Describe().c_str());
 	}
 	{
 		// The hook's own share of the frame. If these are small the frame rate is the game's.

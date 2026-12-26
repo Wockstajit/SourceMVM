@@ -117,6 +117,21 @@ Rect Placed(const Placement& p, const Rect& def) {
 // The card follows the point the press landed on, clamped to the screen, and the place kept is the
 // place drawn: a pointer pushed past the screen's edge leaves the card at the edge, and coming back
 // moves it again at once, with no offset built up out of sight.
+const Placement* s_moving = nullptr; // the card being dragged right now
+
+// Beside `other` when more than a sliver of `r` would lie under it, or off the screen: a place saved in a
+// large window can land there in a small one.
+Rect Beside(const Rect& r, const Rect& other) {
+	const Rect s = Screen();
+	const float over = std::min(r.max.x, other.max.x) - std::max(r.min.x, other.min.x);
+	const bool rows = r.min.y < other.max.y && r.max.y > other.min.y;
+	if (!(rows && over > S(24.0f)) && r.min.x >= s.min.x && r.max.x <= s.max.x) return r;
+	const float gap = S(12.0f), left = other.min.x - gap - r.W(), right = other.max.x + gap;
+	const bool fitsRight = right + r.W() <= s.max.x;
+	const float x = left >= s.min.x ? left : fitsRight ? right : std::max(s.min.x, left);
+	return Rect::XYWH(x, r.min.y, r.W(), r.H());
+}
+
 void DragCard(const char* id, const Rect& r, Placement& p, ShellState& st) {
 	const ImGuiID iid = ImGui::GetID(id);
 	if (!ImGui::ItemAdd(ImRect(r.min, r.max), iid)) return;
@@ -140,11 +155,13 @@ void DragCard(const char* id, const Rect& r, Placement& p, ShellState& st) {
 			const float k = PlaceScale();
 			p.x = std::max(0.0f, to.min.x / k);
 			p.y = std::max(0.0f, to.min.y / k);
+			s_moving = &p;
 		}
 		ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
 	}
 	if (ImGui::IsItemDeactivated()) {
 		s_grabbed = 0;
+		s_moving = nullptr;
 		st.Touch();
 	}
 }
@@ -440,6 +457,50 @@ bool ContainsNoCase(const char* hay, const char* needle) {
 	return false;
 }
 
+// Search words for the settings each section holds, by Section::Key(): mostly the labels of its own
+// controls, so they are already translated. Keep them in step with the section.
+struct SectionWords { const char* key; const char* words[24]; };
+const SectionWords kSearchWords[] = {
+	{ "camera.path", { TX("FOV"), TX("Roll"), TX("Lens"), TX("Speed"), TX("Ease"), TX("Timing"), TX("Dolly zoom"),
+		TX("Follow cuts"), TX("Curve"), TX("Key table"), TX("Pause on add"), TX("Duration") } },
+	{ "camera.follow", { TX("Target"), TX("Aim"), TX("Framing"), TX("Tracking"), TX("Bone picker"), TX("Mount"),
+		TX("Offset"), TX("On death"), TX("Lock vertical aim"), TX("Keep clear of the body") } },
+	{ "camera.scenekeys", { TX("TIME OF DAY"), TX("KEYS & HISTORY") } },
+	{ "camera.customize", { TX("Loadout"), TX("Agents"), TX("Knife"), TX("Gloves"), TX("skins"), TX("OG viewmodel") } },
+	{ "config.customize", { TX("Loadout"), TX("Agents"), TX("Knife"), TX("Gloves"), TX("skins"), TX("OG viewmodel") } },
+	{ "config.camera", { TX("Field of view"), TX("Weapon FOV"), TX("Viewmodel"), TX("First-person legs"),
+		TX("Depth of field"), TX("Bokeh"), TX("Focus distance"), TX("Aperture"), TX("Focal length"), TX("Lens flare"),
+		TX("Lens rain"), TX("Lens dirt"), TX("Camera Shake"), TX("Handheld camera"), TX("Smooth view"),
+		TX("Weapon recoil"), TX("Weapon bob"), TX("Left-handed"), TX("Fisheye Lens"), TX("Strafe Tilt"), TX("Breathing") } },
+	{ "config.look", { TX("Fog"), TX("Lighting"), TX("Weather"), TX("Sun"), TX("Time of day"), TX("Skybox"),
+		TX("Clouds"), TX("Rain"), TX("Snow"), TX("Sand"), TX("Storm"), TX("Shadows"), TX("Exposure"), TX("Bloom"),
+		TX("Vignette"), TX("Film grain"), TX("Contrast"), TX("Saturation"), TX("Color") } },
+	{ "config.effects", { TX("Smoke"), TX("Flashbang"), TX("HE grenade"), TX("Molotov"), TX("Bullet tracers"),
+		TX("Bullet impacts"), TX("Muzzle & shells"), TX("Nade trails"), TX("World tint"), TX("Little Planet"),
+		TX("Inception"), TX("Money on headshot") } },
+	{ "config.nodes", { TX("Color Grade"), TX("Depth Blur"), TX("Chromatic Aberration"), TX("Letterbox"), TX("Glitch"),
+		TX("VHS tape"), TX("Outline"), TX("Night Vision"), TX("Thermal"), TX("Film Grain") } },
+	{ "config.ragdolls", { TX("Physics"), TX("Gravity"), TX("Death animations"), TX("Death weapon"), TX("Reactions"),
+		TX("Twitches"), TX("Writhing"), TX("Natural eye reactions") } },
+	{ "config.bots", { TX("Record and play"), TX("Takes"), TX("Animations"), TX("Place props"), TX("Gun randomness") } },
+	{ "config.scene", { TX("Add actor"), TX("Animation cues"), TX("Props"), TX("Fly camera"), TX("Gizmo") } },
+	{ "render", { TX("codec"), TX("Encoder"), TX("Bitrate"), TX("Quality"), TX("Frame rate"), TX("MP4"), TX("Folder"),
+		TX("RANGE"), TX("Passes"), TX("Depth"), TX("Matte"), TX("Green-screen sky"), TX("GAME HUD"), TX("crosshair"),
+		TX("Kill feed"), TX("Blood"), TX("After Effects camera"), TX("BLENDER EXPORT"), TX("Play a sound") } },
+};
+
+// The section's first search word (English) holding needle, in the shown language or in English; nullptr
+// when none.
+const char* MatchedWord(const char* sectionKey, const char* needle) {
+	if (strlen(needle) < 2) return nullptr; // one letter is in nearly every section
+	for (const SectionWords& s : kSearchWords) {
+		if (strcmp(s.key, sectionKey) != 0) continue;
+		for (const char* word : s.words)
+			if (word && (ContainsNoCase(T(word), needle) || ContainsNoCase(word, needle))) return word;
+	}
+	return nullptr;
+}
+
 } // namespace
 
 // ============================================================================================ Frame
@@ -503,7 +564,7 @@ void Shell::Frame(const Model& m, Actions& act, ShellState& st) {
 // The HUDs (UiHud.h) over the game picture. Display-only ones draw on the background list, so they sit
 // under every panel; an interactive one keeps the pointer for the UI while it shows.
 void Shell::DrawHuds(PanelCtx& c) {
-	if (c.m.shell.blackout) return;
+	if (c.m.shell.blackout || c.m.shell.worldCovered) return;
 	const bool capturing = c.m.shell.capturing;
 	for (Hud* h : Huds()) {
 		if (!h->Visible(c)) continue;
@@ -535,8 +596,9 @@ void Shell::Search(PanelCtx& c, const Rect& field, const char* hint) {
 	const bool typing = ImGui::IsItemActive() || ImGui::IsItemDeactivated();
 	if (!st.search[0]) return;
 
-	// What can be found: every section, and the shell's own actions.
-	struct Hit { const char* name; const char* where; Section* sec; int action; };
+	// What can be found: every section by name, then by a setting it holds (the result names which),
+	// and the shell's own actions.
+	struct Hit { const char* name; const char* where; Section* sec; int action; const char* word = nullptr; };
 	Hit hits[24];
 	int n = 0;
 	for (Section* s : Sections()) {
@@ -545,6 +607,14 @@ void Shell::Search(PanelCtx& c, const Rect& field, const char* hint) {
 		if (ContainsNoCase(name, st.search) || ContainsNoCase(s->Label(), st.search)
 			|| ContainsNoCase(T(SpaceLabel(s->Space())), st.search))
 			hits[n++] = { name, T(SpaceLabel(s->Space())), s, -1 };
+	}
+	for (Section* s : Sections()) {
+		if (n >= 20) break;
+		bool listed = false;
+		for (int i = 0; i < n; ++i) listed = listed || hits[i].sec == s;
+		if (listed) continue;
+		if (const char* word = MatchedWord(s->Key(), st.search))
+			hits[n++] = { T(s->Label()), Fmt("%s \xC2\xB7 %s", T(SpaceLabel(s->Space())), T(word)), s, -1, word };
 	}
 	const char* actions[] = {
 		st.layout == Layout::Studio ? T("Switch to the Viewfinder layout") : T("Switch to the Studio layout"),
@@ -595,8 +665,10 @@ void Shell::Search(PanelCtx& c, const Rect& field, const char* hint) {
 
 	if (run && n > 0) {
 		const Hit& hit = hits[m_searchPick];
-		if (hit.sec) SelectSection(st, hit.sec);
-		else switch (hit.action) {
+		if (hit.sec) {
+			SelectSection(st, hit.sec);
+			if (hit.word) ShowTabFor(c, *hit.sec, hit.word);
+		} else switch (hit.action) {
 			case 0: SwitchLayout(st); break;
 			case 1: ToggleTrueView(c); break;
 			case 2: ToggleXray(c); break;
@@ -677,15 +749,20 @@ void Shell::Studio(PanelCtx& c) {
 	Section* sec = CurrentSection(st, st.workspace);
 	const bool hasList = sec && sec->HasList(c);
 
-	// The frame: top bar, rail, outliner, viewer, inspector over the docked timeline. The inspector's
-	// width and the timeline's height are the user's, dragged by their inner edge (1080p px at UI size
-	// 100%); the viewer keeps room for a usable picture between them.
+	// The frame: top bar, rail, outliner, viewer, inspector over the docked timeline. The width of both
+	// side columns and the timeline's height are the user's, dragged by their inner edge (1080p px at UI
+	// size 100%). The picture shrinks to the space between them and stays in its middle; the viewer keeps
+	// room for a usable one.
 	const float unit = S(1.0f);
-	const float inspLo = 300.0f, inspHi = std::min(760.0f, scr.W() / unit * 0.45f);
+	const float viewerLo = 420.0f, sides = scr.W() / unit - 72.0f - viewerLo; // what the two columns may share
+	const float listLo = 200.0f, inspLo = 320.0f;
+	const float listHi = std::min(620.0f, sides - SavedSize(st, "studio.inspW", 380.0f, inspLo, 860.0f));
+	const float listW1080 = hasList ? SavedSize(st, "studio.listW", 248.0f, listLo, listHi) : 0.0f;
+	const float inspHi = std::min(860.0f, sides - listW1080);
 	const float tlLo = 190.0f, tlHi = (scr.H() - S(44.0f)) / unit - 320.0f;
 	const float inspW1080 = SavedSize(st, "studio.inspW", 380.0f, inspLo, inspHi);
 	const float tlH1080 = SavedSize(st, "studio.timelineH", TimelineHeight(TimelineMode::Docked), tlLo, tlHi);
-	const float topH = S(44.0f), railW = S(72.0f), listW = hasList ? S(248.0f) : 0.0f, inspW = std::floor(inspW1080 * unit);
+	const float topH = S(44.0f), railW = S(72.0f), listW = std::floor(listW1080 * unit), inspW = std::floor(inspW1080 * unit);
 	const float tlH = std::floor(tlH1080 * unit);
 	const Rect top(scr.min.x, scr.min.y, scr.max.x, scr.min.y + topH);
 	const Rect tl(scr.min.x, scr.max.y - tlH, scr.max.x, scr.max.y);
@@ -794,7 +871,11 @@ void Shell::Studio(PanelCtx& c) {
 		ImDrawList* dl = ImGui::GetWindowDrawList();
 		Chrome(dl, rail, 0.0f, s.bar, false);
 		dl->AddLine(ImVec2(rail.max.x - 1.0f, rail.min.y), ImVec2(rail.max.x - 1.0f, rail.max.y), s.line, 1.0f);
-		const float ih = S(62.0f);
+		// The items shrink to fit a short rail, so none is drawn under another.
+		int items = 0;
+		for (Section* it : Sections())
+			if (it->Space() == st.workspace) ++items;
+		const float ih = std::min(S(62.0f), std::floor((rail.H() - S(14.0f)) / (float)std::max(1, items)));
 		float y = rail.min.y + S(6.0f);
 		float yb = rail.max.y - S(8.0f);
 		for (Section* it : Sections()) {
@@ -820,6 +901,8 @@ void Shell::Studio(PanelCtx& c) {
 	// ---------------------------------------------------------------------------------- outliner
 	if (hasList) {
 		BeginPanel("##studio.list", list);
+		const bool listEdge = Splitter("split", Rect(list.max.x - S(5.0f), list.min.y, list.max.x, list.max.y), true, 1.0f, st,
+			"studio.listW", listW1080, listLo, listHi);
 		ImGui::PushID(sec->Key());
 		ImDrawList* dl = ImGui::GetWindowDrawList();
 		Chrome(dl, list, 0.0f, s.panel, false);
@@ -847,6 +930,7 @@ void Shell::Studio(PanelCtx& c) {
 		EndScroll("list", area, used);
 		ShortcutsBlock(dl, Rect(list.min.x, list.max.y - keysH, list.max.x, list.max.y), keys, nKeys);
 		ImGui::PopID();
+		if (listEdge) SplitterEdge(dl, ImVec2(list.max.x - 1.0f, list.min.y), ImVec2(list.max.x - 1.0f, list.max.y));
 		EndPanel();
 	}
 
@@ -922,12 +1006,15 @@ void Shell::Studio(PanelCtx& c) {
 		if (aw > 0.0f) sec->HeadActions(ctx, Rect(ar - aw, head.min.y + S(12.0f), ar, head.max.y - S(10.0f)));
 
 		const float keysH = hasList ? 0.0f : ShortcutsBlockH(nKeys);
-		const Rect area(insp.min.x, head.max.y, insp.max.x, insp.max.y - keysH);
-		const float scroll = BeginScroll("inspector", area);
+		const float tabsH = InspectorTabs(ctx, *sec, Rect(x, head.max.y, ar, insp.max.y), true);
+		const Rect area(insp.min.x, head.max.y + tabsH, insp.max.x, insp.max.y - keysH);
+		const char* page = BeginTabs(ctx, *sec);
+		const float scroll = BeginScroll(page, area);
 		Column col(area, scroll);
 		sec->Inspector(ctx, col);
 		col.Gap(12.0f);
-		EndScroll("inspector", area, col.Used());
+		EndScroll(page, area, col.Used());
+		EndTabs();
 		if (!hasList) ShortcutsBlock(dl, Rect(insp.min.x, insp.max.y - keysH, insp.max.x, insp.max.y), keys, nKeys);
 		ImGui::PopID();
 	}
@@ -1099,7 +1186,8 @@ void Shell::Viewfinder(PanelCtx& c) {
 		Caption(dl, ImVec2(x + S(17.0f), y), Ink::Strong, mode, 1.6f, FontRole::BodyBold);
 		if (sl.badge && *sl.badge) TextIn(dl, FontRole::SmallStrong, Rect(x, y, right, y + h1), Acc().base, sl.badge, 1.0f);
 		y += h1 + S(6.0f);
-		Text(dl, FontRole::Display, ImVec2(x, y), Rgb(0xeef1f4), headline);
+		char fitted[160];
+		Text(dl, FontRole::Display, ImVec2(x, y), Rgb(0xeef1f4), Ellipsize(FontRole::Display, headline, right - x, fitted, (int)sizeof(fitted)));
 		if (sl.headlineNote && *sl.headlineNote) {
 			const float hw = TextSize(FontRole::Display, headline).x;
 			const float nh = LineH(FontRole::Body);
@@ -1118,9 +1206,14 @@ void Shell::Viewfinder(PanelCtx& c) {
 		for (Section* it : Sections())
 			if (it->Space() == st.workspace) (it->RailBottom() ? bottom : top)++;
 		const float divider = (top > 0 && bottom > 0) ? S(9.0f) + gap : 0.0f;
-		const float h = pad * 2.0f + (float)(top + bottom) * item + (float)std::max(0, top + bottom - 1) * gap + divider;
+		const float gaps = (float)std::max(0, top + bottom - 1) * gap + divider;
+		const float dockY = std::floor(std::max(S(140.0f), scr.H() * (360.0f / 1080.0f)));
+		// The items get shorter when the dock would run off the screen (a large UI size).
+		const float room = scr.H() - S(8.0f) - (st.dock.Custom() ? 0.0f : dockY) - pad * 2.0f - gaps;
+		const float itemH = std::min(item, std::floor(room / (float)std::max(1, top + bottom)));
+		const float h = pad * 2.0f + (float)(top + bottom) * itemH + gaps;
 		const float w = S(72.0f);
-		Rect card = Placed(st.dock, Rect::XYWH(margin, std::floor(std::max(S(140.0f), scr.H() * (360.0f / 1080.0f))), w, h));
+		Rect card = Placed(st.dock, Rect::XYWH(margin, dockY, w, h));
 		BeginPanel("##vf.dock", card);
 		ImDrawList* dl = ImGui::GetWindowDrawList();
 		Chrome(dl, card, rad);
@@ -1134,9 +1227,9 @@ void Shell::Viewfinder(PanelCtx& c) {
 			}
 			for (Section* it : Sections()) {
 				if (it->Space() != st.workspace || it->RailBottom() != (pass == 1)) continue;
-				if (RailItem(it->Key(), Rect(x0, y, x0 + item, y + item), it->RailIcon(), T(it->Label()), it == sec))
+				if (RailItem(it->Key(), Rect(x0, y, x0 + item, y + itemH), it->RailIcon(), T(it->Label()), it == sec))
 					SelectSection(st, it);
-				y += item + gap;
+				y += itemH + gap;
 			}
 		}
 		DragCard("drag", card, st.dock, st);
@@ -1223,7 +1316,8 @@ void Shell::InspectorCards(PanelCtx& c, Section* sec, float bottom, const Shortc
 		const int sumLines = hasSum ? WrapLines(FontRole::Small, h.summary, hintW, sumStarts, sumEnds, 8) : 0;
 		const float headH = topH + (float)sumLines * sumH + S(6.0f);
 		const float hintsH = nKeys > 0 ? S(14.0f) + ShortcutHints(nullptr, Rect(0, 0, hintW, 0), keys, nKeys, false) : 0.0f;
-		const float want = padT + headH + m_inspectorH + hintsH + padB;
+		const float tabsH = InspectorTabs(ctx, *sec, Rect(0.0f, 0.0f, hintW, 0.0f), false);
+		const float want = padT + headH + tabsH + m_inspectorH + hintsH + padB;
 		// Its height fits the content, unless the user dragged the bottom edge (then the body scrolls).
 		const float fitH = std::min(maxH, std::max(S(160.0f), want));
 		const auto heldH = st.values.find("vf.inspH");
@@ -1279,12 +1373,16 @@ void Shell::InspectorCards(PanelCtx& c, Section* sec, float bottom, const Shortc
 		}
 		y += S(6.0f);
 
+		y += InspectorTabs(ctx, *sec, Rect(x, y, right, insp.max.y), true);
+
 		// Body, scrolled when the card is at its tallest.
 		const Rect area(insp.min.x, y, insp.max.x, insp.max.y - padB - hintsH);
-		const float scroll = BeginScroll("inspector", area);
+		const char* page = BeginTabs(ctx, *sec);
+		const float scroll = BeginScroll(page, area);
 		Column col(area, scroll, 16.0f);
 		sec->Inspector(ctx, col);
-		EndScroll("inspector", area, col.Used());
+		EndScroll(page, area, col.Used());
+		EndTabs();
 		m_inspectorH = col.Used();
 
 		if (nKeys > 0) {
@@ -1317,7 +1415,9 @@ void Shell::InspectorCards(PanelCtx& c, Section* sec, float bottom, const Shortc
 		const float h = heldH != st.values.end() ? std::clamp(heldH->second * S(1.0f), S(120.0f), maxListH)
 			: std::min(maxListH, std::max(S(120.0f), want));
 		const Rect def = Rect::XYWH(insp.min.x - S(12.0f) - w, insp.min.y, w, h);
-		const Rect card = Placed(st.list, def);
+		Rect card = Placed(st.list, def);
+		if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) s_moving = nullptr; // also when the menu closed mid-drag
+		if (s_moving != &st.list) card = Beside(card, insp);
 		BeginPanel("##vf.list", card);
 		const bool edgeL = Splitter("splitl", Rect(card.min.x, card.min.y + rad, card.min.x + S(5.0f), card.max.y - rad), true, -1.0f,
 			st, "vf.listW", listW1080, listLo, listHi);
@@ -1396,7 +1496,7 @@ void Shell::Live(PanelCtx& c) {
 		const bool busy = b.phase != "idle" && b.phase != "finished";
 		const char* title = T("Private match");
 		const char* map = m.shell.map.empty() ? T("No map loaded") : m.shell.map.c_str();
-		const char* mouse = mouseUi ? T("Mouse: UI") : T("Mouse: Game");
+		const char* mouse = mouseUi ? T("Mouse: UI") : m.sceneEditor.enabled ? T("Mouse: Camera") : T("Mouse: Game");
 		const float pad = S(18.0f), gap = S(6.0f), groupGap = S(16.0f);
 		const float bh = S(s.controlH);
 		const float infoW = std::max(S(17.0f) + CaptionWidth(title, 1.6f, FontRole::Tiny), TextSize(FontRole::BodyBold, map).x);
@@ -1417,21 +1517,48 @@ void Shell::Live(PanelCtx& c) {
 		const float w0 = widthOf(showInfo);
 		// With the mouse on the player the cards stay up but take nothing: the bar grows a line that says
 		// how to get it back.
-		const char* hint = T("The mouse aims the player. Press G to use the menu.");
+		//
+		// Out of the player's own eyes (the Scene Editor's camera, the view from behind) the line stays up
+		// whoever has the mouse, says which view this is, and holds the way back.
+		const bool flying = m.shell.freeCam || m.sceneEditor.enabled;
+		const bool away = flying || b.thirdPerson;
+		const char* aimHint = T("The mouse aims the player. Press G to use the menu.");
+		const char* gameHint = flying ? T("The mouse flies the camera. Press G to use the menu, or Esc to go back to your own view.") : aimHint;
+		const char* awayHint = flying ? T("You are looking through the free camera. Hold the right mouse button and use W, A, S, D to fly.")
+			: T("You are looking at your player from behind.");
+		const char* hint = mouseUi && away ? awayHint : gameHint;
 		const float rowH = S(54.0f);
-		const float hintH = mouseUi ? 0.0f : LineH(FontRole::Small) + S(14.0f);
-		const float w = std::max(w0, TextSize(FontRole::Small, hint).x + pad * 2.0f);
+		const bool backBtn = away && mouseUi;
+		const char* backL = T("Back to my view");
+		const float backW = ButtonWidth(backL) + S(12.0f);
+		// One size for as long as the view is away: holding the right button to fly must not make it jump.
+		const float hintH = away ? bh + S(18.0f) : mouseUi ? 0.0f : LineH(FontRole::Small) + S(14.0f);
+		const float hintW = away ? std::max(TextSize(FontRole::Small, awayHint).x + backW, TextSize(FontRole::Small, gameHint).x)
+			: TextSize(FontRole::Small, aimHint).x;
+		const float w = std::max(w0, hintW + pad * 2.0f);
 		const Rect barDefault = Rect::XYWH(std::floor((scr.W() - w) * 0.5f), S(28.0f), w, rowH + hintH);
 		deckTop = barDefault.min.y + rowH + S(14.0f);   // under the bar's row, so the G hint line does not move it
+		if (away) deckTop += hintH;
+		g_cardsTop = away ? deckTop : 0.0f;             // the section's cards start under it too
 		const Rect bar = Placed(ValuePlace(st, "live.bar"), barDefault);
 		const float rowC = bar.min.y + rowH * 0.5f;
 		BeginPanel("##live.bar", bar);
 		ImDrawList* dl = ImGui::GetWindowDrawList();
 		Chrome(dl, bar, S(14.0f));
-		if (!mouseUi) {
-			const Rect line(bar.min.x + pad, bar.min.y + rowH, bar.max.x - pad, bar.max.y - S(6.0f));
+		if (!mouseUi || away) {
+			const Rect line(bar.min.x + pad, bar.min.y + rowH, bar.max.x - pad, bar.max.y - S(backBtn ? 4.0f : 6.0f));
 			dl->AddLine(ImVec2(line.min.x, line.min.y), ImVec2(line.max.x, line.min.y), Rgb(0xffffff, 0x1a));
-			TextIn(dl, FontRole::Small, line, Ink::Warn, hint, 0.5f);
+			if (backBtn) {
+				// The sentence and its button read as one, centred under the bar's row.
+				const float tw = TextSize(FontRole::Small, hint).x, cy = line.Center().y;
+				const float x0 = std::floor(line.Center().x - (tw + backW) * 0.5f);
+				TextIn(dl, FontRole::Small, Rect(x0, line.min.y, x0 + tw, line.max.y), Ink::Body, hint, 0.0f);
+				if (Button("myview", Rect(x0 + tw + S(12.0f), cy - bh * 0.5f, x0 + tw + backW, cy + bh * 0.5f), backL, ButtonKind::Primary))
+					c.act.Run("mirv_filmmaker sceneeditor myview");
+				Tooltip(T("Puts you back in your player's eyes. Closing the menu does the same for the free camera."));
+			} else {
+				TextIn(dl, FontRole::Small, line, Ink::Warn, hint, 0.5f);
+			}
 		}
 		float x = bar.min.x + std::floor((w - w0) * 0.5f) + pad;
 		const float by = rowC - bh * 0.5f;
@@ -1497,7 +1624,8 @@ void Shell::Live(PanelCtx& c) {
 
 		// Who has the mouse. Clicking it hands the mouse to the player; G brings it back.
 		if (Chip("mouse", Rect(x, by, x + mouseW, by + bh), mouse, mouseUi, "G")) c.act.Run("mirv_filmmaker ui mouse game");
-		Tooltip(T("G switches the mouse between this menu and aiming the player."));
+		Tooltip(m.sceneEditor.enabled ? T("G switches the mouse between this menu and flying the camera.")
+			: T("G switches the mouse between this menu and aiming the player."));
 		x += mouseW + groupGap;
 
 		const Rect gear(x, by, x + bh, by + bh);

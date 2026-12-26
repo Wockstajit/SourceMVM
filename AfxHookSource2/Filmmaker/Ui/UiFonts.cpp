@@ -169,6 +169,21 @@ bool PopulateAtlas(ImFontAtlas* atlas, const FontSources& src, float scale, cons
 
 } // namespace
 
+void UseNotoFaces(FontSources& sources, FontFile&& bold) {
+	if (sources.regular.Valid()) return;
+	for (size_t i = 0; i < sources.fallbacks.size(); ++i) {
+		if (sources.fallbacks[i].name != "notosans-regular.ttf") continue;
+		sources.regular = std::move(sources.fallbacks[i]);
+		sources.fallbacks.erase(sources.fallbacks.begin() + (std::ptrdiff_t)i);
+		// Noto Sans has no medium cut and its figures are already tabular, so bold covers the rest.
+		sources.medium = FontFile();
+		sources.numMedium = FontFile();
+		sources.numBold = FontFile();
+		sources.bold = std::move(bold);
+		return;
+	}
+}
+
 FontBuildResult BuildAtlasStandalone(const FontSources& src, float scale, const std::string& seed,
 	const std::unordered_set<unsigned>& extra, const std::unordered_set<unsigned>& asked) {
 	FontBuildResult res;

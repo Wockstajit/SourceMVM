@@ -112,7 +112,9 @@ void LoadFonts() {
 		FontFile ff = LoadFont(name);
 		if (ff.Valid()) g.fonts.fallbacks.push_back(std::move(ff));
 	}
-	std::printf("fonts: stratum2 %s, %d fallbacks\n", g.fonts.Valid() ? "loaded" : "MISSING", (int)g.fonts.fallbacks.size());
+	const bool stratum = g.fonts.Valid();
+	if (!stratum) UseNotoFaces(g.fonts, LoadFont("notosans-bold.ttf")); // the same rule as Ui/Host/UiFontFiles.cpp
+	std::printf("fonts: %s, %d fallbacks\n", stratum ? "stratum2" : g.fonts.Valid() ? "noto sans" : "MISSING", (int)g.fonts.fallbacks.size());
 }
 
 // --------------------------------------------------------------------------------------------- language
@@ -619,6 +621,7 @@ int main() {
 	g.renderer.Init();
 	g.renderer.SetSize(g.width, g.height);
 	SetImageSource(&FindImage);
+	Mock::InstallModelStage();
 
 	g.imgui = ImGui::CreateContext();
 	ImGuiIO& io = ImGui::GetIO();
