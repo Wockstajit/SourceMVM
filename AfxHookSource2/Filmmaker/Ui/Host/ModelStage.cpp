@@ -239,7 +239,11 @@ bool PlacePanel(const std::string& model) {
 			noPawn ? " (the last one got no character)" : "");
 		StopPose();
 		DeathAnimPreview_ForgetPawns();
-		if (newSize) g.stills.clear();
+		if (newSize) {
+			// The ids start over, so the renderer replaces the old pictures instead of keeping both.
+			g.stills.clear();
+			g.nextTexture = kTexFirstShot + 1;
+		}
 		g.model = model;
 		g.size = size;
 		g.liveKey.clear();
