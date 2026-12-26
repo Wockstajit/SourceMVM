@@ -6,6 +6,7 @@
 // a CS2 update turns a swap into a no-op, never a crash.
 
 #include "CosmeticModelSwapInternal.h"
+#include "CosmeticDirectComposite.h"     // DirectComposite_GetSetAttributeValueByName (dedup scan)
 
 #include "../../ClientEntitySystem.h"   // entity-list globals (windows types)
 #include "../../SchemaSystem.h"          // g_clientDllOffsets
@@ -15,6 +16,7 @@
 
 #include <cstring>
 #include <cstdio>
+#include <unordered_map>
 
 namespace Filmmaker {
 namespace modelswap {
@@ -23,13 +25,21 @@ namespace modelswap {
 // FindPatternString consumes TWO hex chars per wildcard byte, so a wildcard MUST be "??" not "?".
 
 size_t FindClientPattern(const char* pattern) {
-	HMODULE client = GetModuleHandleA("client.dll");
-	if (!client)
+	static Afx::BinUtils::MemRange s_textRange(0, 0);
+	static bool s_cached = false;
+	if (!s_cached) {
+		HMODULE client = GetModuleHandleA("client.dll");
+		if (client) {
+			Afx::BinUtils::ImageSectionsReader sections(client);
+			if (!sections.Eof()) {
+				s_textRange = sections.GetMemRange();
+				s_cached = true;
+			}
+		}
+	}
+	if (!s_cached || s_textRange.IsEmpty())
 		return 0;
-	Afx::BinUtils::ImageSectionsReader sections(client);
-	if (sections.Eof())
-		return 0;
-	Afx::BinUtils::MemRange result = Afx::BinUtils::FindPatternString(sections.GetMemRange(), pattern);
+	Afx::BinUtils::MemRange result = Afx::BinUtils::FindPatternString(s_textRange, pattern);
 	return result.IsEmpty() ? 0 : result.Start;
 }
 
@@ -404,26 +414,23 @@ struct PaintKitLayout {
 };
 PaintKitLayout g_pkLayout;
 
+// Not VirtualQuery: it walks every page to the end of the region, and the schema lives in a heap region
+// of hundreds of MB, so each call took milliseconds and the discovery froze the game for 0.2 to 1.8 s
+// (cosmetics= peaks in the perf.ui log, 2026-12-25). This probe costs the same in any region.
 bool IsReadable(const void* p, size_t bytes) {
-	if (!p || (uintptr_t)p < 0x10000)
+	unsigned char copy[0x1000];
+	if (!p || (uintptr_t)p < 0x10000 || bytes > sizeof(copy))
 		return false;
-	MEMORY_BASIC_INFORMATION mbi;
-	if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
-		return false;
-	const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ
-		| PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-	if (!(mbi.Protect & readable) || (mbi.Protect & PAGE_GUARD))
-		return false;
-	return (uintptr_t)p + bytes <= (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+	SIZE_T got = 0;
+	return ReadProcessMemory(GetCurrentProcess(), p, copy, bytes, &got) && got == bytes;
 }
 
-// Bytes from p to the end of its committed region (0 when unreadable).
-size_t ReadableSpan(const void* p) {
-	if (!IsReadable(p, 1))
-		return 0;
-	MEMORY_BASIC_INFORMATION mbi;
-	VirtualQuery(p, &mbi, sizeof(mbi));
-	return (size_t)((uintptr_t)mbi.BaseAddress + mbi.RegionSize - (uintptr_t)p);
+// Readable bytes from p on, up to `limit` (0 when unreadable).
+size_t ReadableSpan(const void* p, size_t limit) {
+	size_t span = 0;
+	while (span < limit && IsReadable((const unsigned char*)p + span, 1))
+		span += 0x1000 - (((uintptr_t)p + span) & 0xFFF);
+	return span < limit ? span : limit;
 }
 
 bool AsciiEqualsNoCase(const char* a, const char* b) {
@@ -462,7 +469,7 @@ unsigned char* PoolFind(unsigned char* pool, int count, int stride, int keyOff, 
 
 bool TryMapCandidate(unsigned char* schema, ptrdiff_t mapOff, PaintKitLayout* out) {
 	unsigned char* pool = *(unsigned char**)(schema + mapOff + 8);
-	const size_t span = ReadableSpan(pool);
+	const size_t span = ReadableSpan(pool, 8000 * 48); // the most nodes and the widest stride tried below
 	if (span < 64 * 24)
 		return false;
 	static const int kStrides[] = { 32, 24, 40, 48 };
@@ -525,10 +532,10 @@ bool DiscoverPaintKitLayoutUnsafe(void* sys, PaintKitLayout* out) {
 		schema = *(unsigned char**)((unsigned char*)sys + kSchemaOffs[so]);
 		if (!IsReadable(schema, 0x1000))
 			continue;
-		// Historical offset first, then the whole plausible header.
-		if (TryMapCandidate(schema, 0x2F0, out)) { out->schemaOff = kSchemaOffs[so]; return true; }
+		// The offset of the current build first (December 2026), then the whole plausible header.
+		if (TryMapCandidate(schema, 0x2A0, out)) { out->schemaOff = kSchemaOffs[so]; return true; }
 		for (ptrdiff_t off = 0; off + 16 <= 0x1000; off += 8) {
-			if (off == 0x2F0)
+			if (off == 0x2A0)
 				continue;
 			if (TryMapCandidate(schema, off, out)) { out->schemaOff = kSchemaOffs[so]; return true; }
 		}
@@ -582,13 +589,20 @@ void EnsurePaintKitLayout() {
 // Per-id result cache: the pool scan is linear, and the mesh selector asks every matched frame.
 constexpr int kLegacyCacheSize = 4096;
 signed char g_legacyCache[kLegacyCacheSize]; // 0 = not looked up, 1 = modern, 2 = legacy, 3 = unknown
+std::unordered_map<int, signed char> g_legacyCacheOverflow; // for paintKitId >= 4096 (e.g. glove paints 10006+)
 
 // SEH-guarded econ-schema paint-kit legacy lookup. Returns 1 legacy / 0 modern / -1 unknown.
 int SafePaintKitLegacy(int paintKitId) {
 	if (!g_fns.getEconItemSystem || paintKitId <= 0)
 		return -1;
-	if (paintKitId < kLegacyCacheSize && g_legacyCache[paintKitId] != 0)
-		return g_legacyCache[paintKitId] == 2 ? 1 : (g_legacyCache[paintKitId] == 1 ? 0 : -1);
+	if (paintKitId < kLegacyCacheSize) {
+		if (g_legacyCache[paintKitId] != 0)
+			return g_legacyCache[paintKitId] == 2 ? 1 : (g_legacyCache[paintKitId] == 1 ? 0 : -1);
+	} else {
+		auto it = g_legacyCacheOverflow.find(paintKitId);
+		if (it != g_legacyCacheOverflow.end())
+			return it->second == 2 ? 1 : (it->second == 1 ? 0 : -1);
+	}
 	EnsurePaintKitLayout();
 	if (!g_pkLayout.valid)
 		return -1;
@@ -598,7 +612,7 @@ int SafePaintKitLegacy(int paintKitId) {
 		unsigned char* schema = sys ? *(unsigned char**)((unsigned char*)sys + g_pkLayout.schemaOff) : nullptr;
 		unsigned char* pool = schema ? *(unsigned char**)(schema + g_pkLayout.mapOff + 8) : nullptr;
 		if (pool) {
-			const size_t span = ReadableSpan(pool);
+			const size_t span = ReadableSpan(pool, (size_t)g_pkLayout.poolCount * g_pkLayout.stride);
 			int count = (int)(span / g_pkLayout.stride);
 			if (count > g_pkLayout.poolCount) count = g_pkLayout.poolCount;
 			unsigned char* pk = PoolFind(pool, count, g_pkLayout.stride, g_pkLayout.keyOff, paintKitId);
@@ -608,8 +622,11 @@ int SafePaintKitLegacy(int paintKitId) {
 	} __except (1) {
 		result = -1;
 	}
+	const signed char encoded = (signed char)(result == 1 ? 2 : (result == 0 ? 1 : 3));
 	if (paintKitId < kLegacyCacheSize)
-		g_legacyCache[paintKitId] = (signed char)(result == 1 ? 2 : (result == 0 ? 1 : 3));
+		g_legacyCache[paintKitId] = encoded;
+	else
+		g_legacyCacheOverflow[paintKitId] = encoded;
 	return result;
 }
 
@@ -644,8 +661,9 @@ const ModelSwapResolveStatus& ResolveModelSwapFns() {
 		"40 56 48 83 EC ?? 48 89 5C 24 ?? 48 8B F1 48 8B 1D ?? ?? ?? ?? 48 85 DB 75");
 	g_fns.getEconItemSystem = (GetEconItemSystem_t)FindClientPattern(
 		"48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 85 C0 0F 85 81");
-	g_fns.setAttributeValueByName = (SetAttributeValueByName_t)ResolveRelCall(FindClientPattern(
-		"E8 ?? ?? ?? ?? 66 41 0F 6E D4"));
+	// Reuse the already-resolved C_EconItemView::SetAttributeValueByName from CosmeticDirectComposite
+	// to avoid scanning client.dll twice for the exact same "E8 ?? ?? ?? ?? 66 41 0F 6E D4" pattern.
+	g_fns.setAttributeValueByName = (SetAttributeValueByName_t)DirectComposite_GetSetAttributeValueByName();
 	g_fns.constructPaintKit = (ConstructPaintKit_t)FindClientPattern(
 		"48 89 5C 24 ?? 56 48 83 EC ?? 48 8B 01 FF 50");
 	g_fns.getItemDefByIndex = (SchemaGetItemDefByIndex_t)FindClientPattern(

@@ -17,6 +17,7 @@
 #include "LookSceneUi.h"
 #include "RenderCommon.h"
 
+#include "../Huds/HudCommon.h"
 #include "../UiFonts.h"
 
 #include <imgui_internal.h>
@@ -208,16 +209,26 @@ void HoverTag(ImDrawList* dl, const View& v, const SO& m, ImVec2 mouse) {
 	Text(dl, FontRole::Body, ImVec2(p.x + S(8.0f), p.y + S(3.0f)), Ink::Strong, shown);
 }
 
-// The hint at the top of the view, centred: whole sentences, so each translates.
+// The hint at the top of the view, centred: whole sentences, so each translates. A long one wraps, because
+// its end says how to stop (Esc). The floating layouts have the top bar and cards over the picture there,
+// so it is narrower and takes the nearest free place.
 void Hint(ImDrawList* dl, const View& v, const char* text) {
 	if (!text || !*text) return;
-	const float maxW = v.game.W() - S(40.0f);
-	const ImVec2 ts = TextSize(FontRole::Body, text);
-	const float w = std::min(maxW, ts.x) + S(28.0f);
-	const float x = v.game.Center().x - w * 0.5f, y = v.game.min.y + S(24.0f);
-	dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + ts.y + S(16.0f)), Tone::Chip, S(5.0f));
-	char buf[512];
-	TextIn(dl, FontRole::Body, Rect(x, y, x + w, y + ts.y + S(16.0f)), Ink::Body, Ellipsize(FontRole::Body, text, maxW, buf, sizeof(buf)), 0.5f);
+	const bool floating = CurrentScope().layout != Layout::Studio;
+	const float room = v.game.W() - S(68.0f), maxW = floating ? std::min(room, S(420.0f)) : room;
+	const char* starts[6];
+	const char* ends[6];
+	const int lines = WrapLines(FontRole::Body, text, maxW, starts, ends, 6);
+	float textW = 0.0f;
+	for (int i = 0; i < lines; ++i) textW = std::max(textW, TextSize(FontRole::Body, starts[i], ends[i]).x);
+	const float lh = LineH(FontRole::Body), w = textW + S(28.0f), h = lh * (float)lines + S(16.0f);
+	Rect r = Rect::XYWH(v.game.Center().x - w * 0.5f, v.game.min.y + S(floating ? 150.0f : 24.0f), w, h);
+	if (floating) r = ClearDown(r, v.game, PanelRects(v.game));
+	dl->AddRectFilled(r.min, r.max, Tone::Chip, S(5.0f));
+	for (int i = 0; i < lines; ++i) {
+		const float lw = TextSize(FontRole::Body, starts[i], ends[i]).x;
+		Text(dl, FontRole::Body, ImVec2(r.Center().x - lw * 0.5f, r.min.y + S(8.0f) + lh * (float)i), Ink::Body, starts[i], ends[i]);
+	}
 }
 
 const char* RingHint(int ring, bool snap) {

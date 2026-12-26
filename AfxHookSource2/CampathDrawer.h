@@ -18,6 +18,7 @@ public:
 
 #include <queue>
 #include <list>
+#include <vector>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -125,10 +126,14 @@ public:
 	// Its own feature, like the pivot marker: drawn whether or not the camera path is, and also
 	// while the Follow Camera owns the view. Swapped in whole from the main thread.
 	void SceneOverlay_set(std::shared_ptr<const Filmmaker::SceneOverlay> overlay) {
+		const bool has = (overlay && !overlay->Empty());
 		std::lock_guard<std::mutex> lock(m_SceneOverlayMutex);
-		m_SceneOverlay = (overlay && !overlay->Empty()) ? std::move(overlay) : nullptr;
+		m_SceneOverlay = has ? std::move(overlay) : nullptr;
+		m_HasSceneOverlay.store(has, std::memory_order_release);
 	}
 	std::shared_ptr<const Filmmaker::SceneOverlay> SceneOverlay_get() {
+		if (!m_HasSceneOverlay.load(std::memory_order_acquire))
+			return nullptr;
 		std::lock_guard<std::mutex> lock(m_SceneOverlayMutex);
 		return m_SceneOverlay;
 	}
@@ -163,6 +168,7 @@ private:
 	{
 		double t;
 		Vector3 y;
+		bool selected;
 		TempPoint * nextPt;
 	};
 
@@ -311,11 +317,11 @@ private:
 			return m_CampathCanEval;
 		}
 
-		std::list<CKeyframe>::const_iterator GetKeyframesBegin() const {
+		std::vector<CKeyframe>::const_iterator GetKeyframesBegin() const {
 			return m_Keyframes.cbegin();
 		}
 
-		std::list<CKeyframe>::const_iterator GetKeyframesEnd() const {
+		std::vector<CKeyframe>::const_iterator GetKeyframesEnd() const {
 			return m_Keyframes.cend();
 		}
 
@@ -323,31 +329,31 @@ private:
 			return m_Keyframes.size();
 		}
 
-		std::list<CKeyframe>::const_iterator GetTrajectoryPointsBegin() const {
+		std::vector<CKeyframe>::const_iterator GetTrajectoryPointsBegin() const {
 			return m_TrajectoryPoints.cbegin();
 		}
 
-		std::list<CKeyframe>::const_iterator GetTrajectoryPointsEnd() const {
+		std::vector<CKeyframe>::const_iterator GetTrajectoryPointsEnd() const {
 			return m_TrajectoryPoints.cend();
 		}
 
 	private:
 		std::atomic_int m_RefCount = 0;
 		bool m_CampathCanEval;
-		std::list<CKeyframe> m_Keyframes;
-		std::list<CKeyframe> m_TrajectoryPoints;
+		std::vector<CKeyframe> m_Keyframes;
+		std::vector<CKeyframe> m_TrajectoryPoints;
 	};
 
 	class CCampathDrawerFunctor : public CMaterialSystemFunctor {
 	public:
 		CCampathDrawerFunctor(CCampathDrawer * drawer) {
 			m_DynamicProperties = new CDynamicProperties(drawer);
-			m_LessDynamicProperties = drawer->m_LessDynamicProperties;
-			m_LessDynamicProperties->AddRef();
+			m_LessDynamicProperties = drawer->m_Draw ? drawer->m_LessDynamicProperties : nullptr;
+			if (m_LessDynamicProperties) m_LessDynamicProperties->AddRef();
 		}
 
 		virtual ~CCampathDrawerFunctor() {
-			m_LessDynamicProperties->Release();
+			if (m_LessDynamicProperties) m_LessDynamicProperties->Release();
 			delete m_DynamicProperties;
 		}
 
@@ -360,6 +366,7 @@ private:
 
 	std::mutex m_FunctorMutex;
 	std::list<CMaterialSystemFunctor*> m_Functors;
+	std::atomic<bool> m_HasPendingFunctors{ false };
 
 	bool m_DrawKeyframeAxis = false;
 	bool m_DrawKeyframeCam = true;
@@ -379,6 +386,7 @@ private:
 	CMaterialSystemFunctor * m_RetainedFunctor = nullptr;
 	std::mutex m_SceneOverlayMutex;
 	std::shared_ptr<const Filmmaker::SceneOverlay> m_SceneOverlay;
+	std::atomic<bool> m_HasSceneOverlay{ false };
 	FollowTargetBox m_FollowTargetBox;
 	PivotMarker m_PivotMarker[kPivotMarkerSlots];
 
@@ -426,16 +434,60 @@ private:
 	bool m_PolyLineStarted;
 	ID3D11VertexShader * m_VertexShader = nullptr;
 	ID3D11Buffer * m_VertexBuffer = nullptr;
+	ID3D11Buffer * m_QuadIndexBuffer = nullptr;
 	UINT m_VertexBufferVertexCount = 0; // c_VertexBufferVertexCount
 	// The buffer holds solid triangles, not line quads: the first solid flushes pending lines and
 	// the first line (or any flush) flushes pending solids.
 	bool m_SolidBatch = false;
 	Vertex * m_LockedVertexBuffer = nullptr;
+	bool m_ResourcesInitialized = false;
+	float m_CurrentLineWidth = -1.0f;
+	unsigned m_IdleFrames = 0;
+	bool m_DrewThisFrame = false;
 	float m_DrawKeyframIndex = 18.0f;
 	ID3D11Texture2D* m_DigitsTexture = nullptr;
 	ID3D11ShaderResourceView * m_DigitsTextureRV = nullptr;
 	ID3D11VertexShader * m_DrawTextureVertexShader = nullptr;
 	ID3D11PixelShader * m_DrawTextureShader = nullptr;
+
+	struct StateBackup {
+		UINT viewportCount = 0;
+		D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+		ID3D11RasterizerState* rs = nullptr;
+		ID3D11BlendState* blend = nullptr;
+		FLOAT blendFactor[4] = {};
+		UINT sampleMask = 0;
+		UINT stencilRef = 0;
+		ID3D11DepthStencilState* depth = nullptr;
+		ID3D11ShaderResourceView* psSrv = nullptr;
+		ID3D11SamplerState* psSampler = nullptr;
+		ID3D11PixelShader* ps = nullptr;
+		ID3D11VertexShader* vs = nullptr;
+		ID3D11GeometryShader* gs = nullptr;
+		ID3D11HullShader* hs = nullptr;
+		ID3D11DomainShader* ds = nullptr;
+		UINT psInstCount = 0, vsInstCount = 0, gsInstCount = 0, hsInstCount = 0, dsInstCount = 0;
+		ID3D11ClassInstance* psInst[256] = {};
+		ID3D11ClassInstance* vsInst[256] = {};
+		ID3D11ClassInstance* gsInst[256] = {};
+		ID3D11ClassInstance* hsInst[256] = {};
+		ID3D11ClassInstance* dsInst[256] = {};
+		D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+		ID3D11Buffer* ib = nullptr;
+		ID3D11Buffer* vb = nullptr;
+		ID3D11Buffer* vsCbs[2] = {};
+		UINT ibOffset = 0, vbStride = 0, vbOffset = 0;
+		DXGI_FORMAT ibFormat = DXGI_FORMAT_UNKNOWN;
+		ID3D11InputLayout* layout = nullptr;
+		ID3D11RenderTargetView* rtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+		ID3D11DepthStencilView* dsv = nullptr;
+
+		void Save(ID3D11DeviceContext* c);
+		void Restore(ID3D11DeviceContext* c);
+	} m_StateBackup;
+
+	void EnsureDeviceResources();
+	void ReleaseDeviceResources();
 
 	CLessDynamicProperties * m_LessDynamicProperties = nullptr;
 
@@ -476,7 +528,14 @@ private:
 	struct MarkerEdge { Vector3 from, to; };
 	void AutoSolidTri(Vector3 a, DWORD colourA, Vector3 b, DWORD colourB, Vector3 c, DWORD colourC);
 	void AutoSolidFlush();
-	void DrawMarkerEdges(const std::vector<MarkerEdge> & edges, DWORD colour, float pixelWidth);
+	void DrawMarkerEdges(const MarkerEdge * edges, size_t count, DWORD colour, float pixelWidth);
+	void DrawMarkerEdges(const std::vector<MarkerEdge> & edges, DWORD colour, float pixelWidth) {
+		DrawMarkerEdges(edges.data(), edges.size(), colour, pixelWidth);
+	}
+	std::vector<Vector3> m_ScratchTrajectory;
+	std::vector<Vector3> m_ScratchPathPoints;
+	std::vector<Vector3> m_ScratchPathKeys;
+	std::vector<std::pair<double, const Filmmaker::SceneOverlay::Glyph*>> m_ScratchFarToNear;
 	void DrawMarkerBox(const MarkerView & view, Filmmaker::Marker::Vec centre, const Filmmaker::Marker::Vec axes[3], const double half[3],
 		Filmmaker::Marker::Rgb rgb, const Filmmaker::Marker::Rgb * frontFace, unsigned char alpha);
 	void DrawMarkerSphere(const MarkerView & view, Filmmaker::Marker::Vec centre, double radius, Filmmaker::Marker::Rgb rgb);

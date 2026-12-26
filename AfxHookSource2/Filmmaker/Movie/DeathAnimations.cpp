@@ -1,5 +1,6 @@
 #include "DeathAnimations.h"
 #include "DeathAnimationsMath.h"
+#include "LowFpsSim.h" // physics steps per rendered frame
 #include "RagdollBodies.h"
 #include "RagdollWeaponGround.h"
 #include "../Environment/MapCollisionGrid.h"
@@ -30,8 +31,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Filmmaker {
@@ -70,17 +71,68 @@ struct Clip {
 	float base[kBodies * 3] = {};
 	size_t payload = 0; // first float of this clip in the library payload
 	std::vector<ClearanceFrame> clearance; // deterministic correction track, built on first use
+	std::vector<float> ground;             // deterministic floor correction track, built on first use
+	double groundEnd = -1;                 // duration `ground` was built for
 	double motionEnd = -1;                 // where the clip's motion stops (MotionEndTime), on first use
 	double land = -2;                      // when the clip's body lands (LandTime; -1 = never), on first use
 };
 
+struct MappedPack {
+	HANDLE file = INVALID_HANDLE_VALUE;
+	HANDLE mapping = nullptr;
+	const unsigned char* view = nullptr;
+	size_t size = 0;
+
+	void Close() {
+		if (view) { UnmapViewOfFile(view); view = nullptr; }
+		if (mapping) { CloseHandle(mapping); mapping = nullptr; }
+		if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); file = INVALID_HANDLE_VALUE; }
+		size = 0;
+	}
+
+	bool OpenReadOnly(const std::wstring& path) {
+		Close();
+		HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+			nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (hFile == INVALID_HANDLE_VALUE) return false;
+		LARGE_INTEGER li{};
+		if (!GetFileSizeEx(hFile, &li) || li.QuadPart <= 0 || li.QuadPart > (1LL << 31)) {
+			CloseHandle(hFile);
+			return false;
+		}
+		HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+		if (!hMap) {
+			CloseHandle(hFile);
+			return false;
+		}
+		const void* p = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+		if (!p) {
+			CloseHandle(hMap);
+			CloseHandle(hFile);
+			return false;
+		}
+		file = hFile;
+		mapping = hMap;
+		view = static_cast<const unsigned char*>(p);
+		size = static_cast<size_t>(li.QuadPart);
+		return true;
+	}
+
+	~MappedPack() { Close(); }
+};
+
 struct Library {
 	bool attempted = false;
+	std::wstring path;
 	std::string status = "not loaded";
 	double fps = 30.0;
-	std::vector<float> payload;
+	MappedPack map;
+	size_t tableBytes = 0;
+	const float* payload = nullptr;
+	size_t payloadFloats = 0;
 	std::vector<Clip> clips;
 	std::vector<ClipTags> tags; // parallel to clips, for DeathAnimationsMath::SelectPool
+	std::unordered_map<std::string, int> byLowerName;
 } g_lib;
 
 // v9 entry: name[32], source, category, frames, payload offset, hit side, stance, weapon,
@@ -90,24 +142,44 @@ constexpr uint32_t kVersion = 9;
 constexpr size_t kHeaderBytes = 8 + 20;
 constexpr size_t kEntryBytes = 32 + 28 + kBodies * 3 * sizeof(float);
 
-bool ParseLibrary(const std::vector<unsigned char>& blob, std::string& error) {
-	if (blob.size() < kHeaderBytes || std::memcmp(blob.data(), kMagic, 8)) { error = "not a death animation file"; return false; }
+std::string ToLowerAscii(const char* s) {
+	std::string out;
+	if (!s) return out;
+	out.reserve(32);
+	for (; *s; ++s) {
+		char ch = *s;
+		if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+		out.push_back(ch);
+	}
+	return out;
+}
+
+bool ParseLibrary(const unsigned char* data, size_t size, std::string& error) {
+	if (!data || size < kHeaderBytes || std::memcmp(data, kMagic, 8)) { error = "not a death animation file"; return false; }
 	uint32_t version, count, bodies; float fps;
-	std::memcpy(&version, blob.data() + 8, 4);
-	std::memcpy(&count, blob.data() + 12, 4);
-	std::memcpy(&bodies, blob.data() + 16, 4);
-	std::memcpy(&fps, blob.data() + 20, 4);
+	std::memcpy(&version, data + 8, 4);
+	std::memcpy(&count, data + 12, 4);
+	std::memcpy(&bodies, data + 16, 4);
+	std::memcpy(&fps, data + 20, 4);
 	if (version != kVersion) { error = "unsupported ragdoll animation version"; return false; }
 	if (bodies != (uint32_t)kBodies) { error = "file is not for the 15-body player ragdoll"; return false; }
 	if (count > 4096 || !(fps > 1.f && fps < 240.f)) { error = "file header out of range"; return false; }
 	const size_t table = kHeaderBytes + count * kEntryBytes;
-	if (blob.size() < table || (blob.size() - table) % sizeof(float)) { error = "file is truncated"; return false; }
-	std::vector<float>& payload = g_lib.payload;
-	payload.resize((blob.size() - table) / sizeof(float));
-	if (!payload.empty()) std::memcpy(payload.data(), blob.data() + table, blob.size() - table);
+	if (size < table || (size - table) % sizeof(float)) { error = "file is truncated"; return false; }
+	const size_t payloadFloats = (size - table) / sizeof(float);
+	if ((reinterpret_cast<uintptr_t>(data + table) % alignof(float)) != 0) { error = "unaligned payload"; return false; }
+	g_lib.tableBytes = table;
+	g_lib.payload = reinterpret_cast<const float*>(data + table);
+	g_lib.payloadFloats = payloadFloats;
 	g_lib.fps = fps;
+	g_lib.clips.clear();
+	g_lib.tags.clear();
+	g_lib.byLowerName.clear();
+	g_lib.clips.reserve(count);
+	g_lib.tags.reserve(count);
+	g_lib.byLowerName.reserve(count);
 	for (uint32_t i = 0; i < count; ++i) {
-		const unsigned char* e = blob.data() + kHeaderBytes + i * kEntryBytes;
+		const unsigned char* e = data + kHeaderBytes + i * kEntryBytes;
 		uint32_t source, cat, frames, offset, side, stance, weapon;
 		std::memcpy(&source, e + 32, 4); std::memcpy(&cat, e + 36, 4);
 		std::memcpy(&frames, e + 40, 4); std::memcpy(&offset, e + 44, 4);
@@ -117,8 +189,14 @@ bool ParseLibrary(const std::vector<unsigned char>& blob, std::string& error) {
 		if (source >= (uint32_t)Source::Count || cat >= (uint32_t)Category::Count
 			|| side >= (uint32_t)HitSide::Count || stance >= (uint32_t)Stance::Count
 			|| weapon >= (uint32_t)WeaponClass::Count || frames < 2
-			|| offset % 4 || offset / 4 > payload.size() || payload.size() - offset / 4 < need) {
-			error = "clip table is inconsistent"; return false;
+			|| offset % 4 || offset / 4 > payloadFloats || payloadFloats - offset / 4 < need) {
+			error = "clip table is inconsistent";
+			g_lib.clips.clear();
+			g_lib.tags.clear();
+			g_lib.byLowerName.clear();
+			g_lib.payload = nullptr;
+			g_lib.payloadFloats = 0;
+			return false;
 		}
 		Clip c;
 		char name[33] = {};
@@ -132,30 +210,61 @@ bool ParseLibrary(const std::vector<unsigned char>& blob, std::string& error) {
 		c.frames = (int)frames;
 		std::memcpy(c.base, e + 60, sizeof(c.base));
 		c.payload = offset / 4;
-		g_lib.clips.push_back(c);
-		g_lib.tags.push_back(c.tags);
+		g_lib.byLowerName.emplace(ToLowerAscii(c.name.c_str()), int(g_lib.clips.size()));
+		g_lib.clips.push_back(std::move(c));
+		g_lib.tags.push_back(g_lib.clips.back().tags);
 	}
 	return true;
 }
 
-void LoadLibrary() {
-	if (g_lib.attempted) return;
-	g_lib.attempted = true;
-	std::wstring path(GetHlaeFolderW());
-	path.append(L"resources\\ragdoll\\ragdoll_animations.mvmanim");
-	std::ifstream in(path, std::ios::binary);
-	if (!in) { g_lib.status = "ragdoll animation file missing"; }
-	else {
-		std::vector<unsigned char> blob((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-		std::string error;
-		if (ParseLibrary(blob, error)) g_lib.status = "ready";
-		else g_lib.status = error;
+void InvalidateSampleCache();
+
+bool EnsurePayloadMapped() {
+	if (g_lib.payload) return true;
+	if (!g_lib.attempted || g_lib.clips.empty() || g_lib.path.empty()) return false;
+	if (!g_lib.map.OpenReadOnly(g_lib.path)) return false;
+	if (g_lib.map.size < g_lib.tableBytes || (g_lib.map.size - g_lib.tableBytes) / sizeof(float) < g_lib.payloadFloats) {
+		g_lib.map.Close();
+		return false;
 	}
-	MvmDebugLog_LinefAlways("deathanim.pack", "loaded file=%s clips=%d fps=%.1f status=%s",
-		WideToUtf8(path).c_str(), (int)g_lib.clips.size(), g_lib.fps, g_lib.status.c_str());
+	g_lib.payload = reinterpret_cast<const float*>(g_lib.map.view + g_lib.tableBytes);
+	return true;
 }
 
-const float* Frames(const Clip& c) { return g_lib.payload.data() + c.payload; }
+void ReleasePackMapping(bool clearTracks) {
+	InvalidateSampleCache();
+	g_lib.payload = nullptr;
+	g_lib.map.Close();
+	if (clearTracks) {
+		for (Clip& c : g_lib.clips) {
+			c.clearance.clear();
+			c.clearance.shrink_to_fit();
+			c.ground.clear();
+			c.ground.shrink_to_fit();
+			c.groundEnd = -1;
+		}
+	}
+}
+
+void LoadLibrary() {
+	if (g_lib.attempted) {
+		if (!g_lib.clips.empty()) EnsurePayloadMapped();
+		return;
+	}
+	g_lib.attempted = true;
+	g_lib.path = GetHlaeFolderW();
+	g_lib.path.append(L"resources\\ragdoll\\ragdoll_animations.mvmanim");
+	if (!g_lib.map.OpenReadOnly(g_lib.path)) { g_lib.status = "ragdoll animation file missing"; }
+	else {
+		std::string error;
+		if (ParseLibrary(g_lib.map.view, g_lib.map.size, error)) g_lib.status = "ready";
+		else { g_lib.status = error; g_lib.map.Close(); }
+	}
+	MvmDebugLog_LinefAlways("deathanim.pack", "mapped file=%s clips=%d fps=%.1f status=%s",
+		WideToUtf8(g_lib.path).c_str(), (int)g_lib.clips.size(), g_lib.fps, g_lib.status.c_str());
+}
+
+const float* Frames(const Clip& c) { return g_lib.payload + c.payload; }
 
 int ClipCount(Source s) {
 	int n = 0;
@@ -164,9 +273,9 @@ int ClipCount(Source s) {
 }
 
 int FindClip(const char* name) {
-	for (size_t i = 0; i < g_lib.clips.size(); ++i)
-		if (0 == _stricmp(g_lib.clips[i].name.c_str(), name)) return (int)i;
-	return -1;
+	if (!name || !*name) return -1;
+	const auto it = g_lib.byLowerName.find(ToLowerAscii(name));
+	return it != g_lib.byLowerName.end() ? it->second : -1;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -322,10 +431,11 @@ struct Corpse {
 	float fromVel[kBodies][3] = {}; // each body's velocity at death: the blend in coasts it (CarriedOffset)
 	int reasserts = 0;
 	int frames = 0;
-	// Where each body was placed last frame and with what velocity: after the physics step it should
-	// be at placed + velocity * dt, and a body the world pushed away from that is touching something.
+	// Where each body was placed last frame and with what velocity: after physics ran it should be at
+	// placed + velocity * MovedSeconds, and a body the world pushed away from that is touching something.
 	Pose placed[kBodies];
 	float placedVel[kBodies][3] = {};
+	bool placedDriven[kBodies] = {}; // steered by velocity only, not placed on the pose
 	bool placedValid[kBodies] = {};
 	double placedTime = -1;
 	ContactState contact;
@@ -361,6 +471,7 @@ struct Corpse {
 };
 Corpse g_corpses[kMaxCorpses];
 int g_lastTick = -1;
+double g_lastRunNow = -1e9;
 int g_played = 0, g_failed = 0;
 
 BodySet SetOf(CEntityInstance* carrier, int route, void* object, void* const bodies[kBodies]) {
@@ -388,24 +499,53 @@ bool Current(Corpse& c) {
 
 // The whole clip-space pose at `t`, with the limbs kept out of the body (the donor skeletons fold
 // arms through a CS2 agent's vest and kit, and legs through each other -- KeepLimbsOutOfBody). The one
-// sampler for the corpse and the picker preview. Callers ask for the same (clip, t) body by body, so
-// the last pose is kept.
+// sampler for the corpse and the picker preview. Drive() and Release() alternate between two timestamps
+// (at, at+dt) across all 15 bodies, so a 2-slot LRU cache hits 100% after body 0.
+struct SampleCacheSlot {
+	int clip = -1;
+	double t = -1.0;
+	Pose pose[kBodies];
+};
+SampleCacheSlot g_sampleCache[2];
+int g_sampleCacheNext = 0;
+
+void InvalidateSampleCache() {
+	g_sampleCache[0].clip = -1;
+	g_sampleCache[1].clip = -1;
+	g_sampleCacheNext = 0;
+}
+
 const Pose* SampleClip(int clip, double t) {
-	static int s_clip = -1;
-	static double s_t = -1;
-	static Pose s_pose[kBodies];
-	if (clip == s_clip && t == s_t) return s_pose;
+	for (int s = 0; s < 2; ++s) {
+		if (g_sampleCache[s].clip == clip && g_sampleCache[s].t == t) {
+			g_sampleCacheNext = 1 - s;
+			return g_sampleCache[s].pose;
+		}
+	}
+	SampleCacheSlot& slot = g_sampleCache[g_sampleCacheNext];
+	g_sampleCacheNext = 1 - g_sampleCacheNext;
 	Clip& c = g_lib.clips[clip];
 	if (c.clearance.empty()) {
 		c.clearance = BuildClearanceTrack(c.base, Frames(c), c.frames, g_lib.fps);
 		MvmDebugLog_Linef("deathanim.clearance", "clip=%s samples=%zu fps=%.0f maxSwingSpeed=%.1f",
 			c.name.c_str(), c.clearance.size(), kClearanceFps, kClearanceAngularSpeed);
 	}
-	for (int b = 0; b < kBodies; ++b) Sample(c.base, Frames(c), c.frames, g_lib.fps, t, b, s_pose[b]);
-	ApplyClearanceTrack(s_pose, c.clearance, t);
-	s_clip = clip;
-	s_t = t;
-	return s_pose;
+	for (int b = 0; b < kBodies; ++b) Sample(c.base, Frames(c), c.frames, g_lib.fps, t, b, slot.pose[b]);
+	ApplyClearanceTrack(slot.pose, c.clearance, t);
+	slot.clip = clip;
+	slot.t = t;
+	return slot.pose;
+}
+
+const std::vector<float>& ClipGroundTrack(int clip, double end) {
+	Clip& c = g_lib.clips[clip];
+	if (c.ground.empty() || std::fabs(c.groundEnd - end) > 1e-6) {
+		c.ground = BuildGroundTrack(end, [clip](double t, Pose out[kBodies]) {
+			std::memcpy(out, SampleClip(clip, t), sizeof(Pose) * kBodies);
+		});
+		c.groundEnd = end;
+	}
+	return c.ground;
 }
 
 // The clip's world pose for one body at `t` seconds, blended in from the death pose.
@@ -504,7 +644,7 @@ void Target(const Corpse& c, double t, int body, Pose& out) {
 // body ran into something and the solver's response is the motion to keep).
 void WatchSettle(const Corpse& c, const char* why);
 void LogMotion(const Corpse& c, const char* why) {
-	if (c.clip < 0 || !c.motionValid) return;
+	if (!MvmDebugLog_Active() || c.clip < 0 || !c.motionValid) return;
 	const double dx = c.prevActual[0][0] - c.deathPelvis[0], dy = c.prevActual[0][1] - c.deathPelvis[1];
 	int ja = 0, jc = 0;
 	char per[64]; int n = 0;
@@ -563,6 +703,7 @@ struct Settle {
 	double lateSpeed = 0;    // fastest the hips moved more than 0.5 s after the hand-off
 };
 Settle g_settles[kMaxCorpses];
+int g_activeSettles = 0;
 
 void WatchSettle(const Corpse& c, const char* why) {
 	if (!MvmDebugLog_Active() || c.clip < 0) return;
@@ -578,19 +719,22 @@ void WatchSettle(const Corpse& c, const char* why) {
 		for (int i = 0; i < kBodies; ++i) { Pose p; int m = 0; if (!ReadBody(s.bodies[i], p, m)) return; s.z0[i] = p.p[2]; if (i == kPelvis) { s.pelvisXY[0] = p.p[0]; s.pelvisXY[1] = p.p[1]; std::memcpy(s.last, p.p, sizeof(s.last)); } }
 		s.lastTime = s.start;
 		s.active = true;
+		++g_activeSettles;
 		return;
 	}
 }
 
 void PumpSettles(double now) {
+	if (g_activeSettles <= 0) return;
 	for (Settle& s : g_settles) {
 		if (!s.active) continue;
-		if (now < s.start - 0.05) { s.active = false; continue; }
+		if (now < s.start - 0.05) { s.active = false; --g_activeSettles; continue; }
 		// Every frame, before any body is read: the watch outlives the clip, and the game may remove
 		// the ragdoll at any point of it (see CarrierAlive).
 		if (!CarrierAlive(s.pawnIndex, s.pawn, s.carrier, s.carrierIndex)
 			|| !RagdollBodies::Current(SetOf(s.carrier, s.route, s.aggregate, s.bodies))) {
 			s.active = false;
+			--g_activeSettles;
 			MvmDebugLog_LinefAlways("deathanim.settle", "clip=%s why=%s lost=corpse after=%.2f path=%.1f lateSpeed=%.0f",
 				g_lib.clips[s.clip].name.c_str(), s.why, now - s.start, s.path, s.lateSpeed);
 			continue;
@@ -609,6 +753,7 @@ void PumpSettles(double now) {
 			continue;
 		}
 		s.active = false;
+		--g_activeSettles;
 		Pose rest[kBodies];
 		bool ok = true;
 		for (int i = 0; i < kBodies && ok; ++i) { int m = 0; ok = ReadBody(s.bodies[i], rest[i], m); }
@@ -677,6 +822,7 @@ void DropAll(const char* why) {
 		c = Corpse{};
 	}
 	for (Settle& st : g_settles) st.active = false;
+	g_activeSettles = 0;
 }
 
 // Find the victim's fifteen ragdoll bodies: on the pawn's own model-state aggregate, on its
@@ -694,6 +840,7 @@ bool Acquire(Corpse& c, char* why, size_t whySize) {
 }
 
 void Begin(Corpse& c, double now) {
+	if (!EnsurePayloadMapped()) { ++g_failed; c = Corpse{}; return; }
 	float death[kBodies * 3];
 	for (int i = 0; i < kBodies; ++i) {
 		int motion = 0;
@@ -787,8 +934,8 @@ void Begin(Corpse& c, double now) {
 	// body is thrown outward and up, and the clip plays while it flies (root drift, see Drive).
 	c.flying = g_tune.solid && g_tune.impact > 0 && c.facts.explosive;
 	const bool setLaunch = g_tune.solid && c.facts.explosive;
-	// Exact playback: the floor correction track, and for a grenade the arc the clip plays along.
-	c.ground = BuildGroundTrack(c.end, [clipIndex = clip](double t, Pose out[kBodies]) { std::memcpy(out, SampleClip(clipIndex, t), sizeof(Pose) * kBodies); });
+	// Exact playback: the floor correction track (cached per clip), and for a grenade the arc the clip plays along.
+	c.ground = ClipGroundTrack(clip, c.end);
 	if (!g_tune.solid && g_tune.impact > 0 && c.facts.explosive) {
 		double d[2] = {0, 0};
 		if (c.attackerKnown) { d[0] = pelvis[0] - c.attacker[0]; d[1] = pelvis[1] - c.attacker[1]; }
@@ -899,7 +1046,8 @@ void Drive(Corpse& c, double now) {
 		double vec[kBodies][3] = {};
 		for (int i = 0; i < kBodies; ++i) {
 			if (!c.placedValid[i]) continue;
-			for (int k = 0; k < 3; ++k) vec[i][k] = actual[i].p[k] - (c.placed[i].p[k] + c.placedVel[i][k] * dt);
+			const double moved = MovedSeconds(c.placedDriven[i], dt, LowFpsSim_StepsThisFrame());
+			for (int k = 0; k < 3; ++k) vec[i][k] = actual[i].p[k] - (c.placed[i].p[k] + c.placedVel[i][k] * moved);
 		}
 		for (int i = 0; i < kBodies; ++i) {
 			if (!c.placedValid[i]) continue;
@@ -955,17 +1103,19 @@ void Drive(Corpse& c, double now) {
 	const double at = t > 0 ? t : 0;
 	// Solid: the render frame the muscles act over, and for a grenade death the root drift -- the whole
 	// animation is carried with wherever the blast has thrown the pelvis, not pulled back.
-	const double frameDt = c.placedTime >= 0 && dt > 0 && dt < 0.05 ? dt : kPhysicsStep;
+	const double frameDt = c.placedTime >= 0 && dt > 0 && dt < 0.25 ? dt : kPhysicsStep;
+	// How long a velocity written now stands: the physics steps the next frame will run.
+	const double span = DriveSpan(LowFpsSim_StepsPerFrame());
 	// Thrown by a blast, the clip only POSES the body around its pelvis: the pelvis is pure physics
 	// (skipped below) and every other body aims at its clip offset from where the pelvis will be after
-	// the next physics step. The clip's own root motion never reaches the drive -- the CoD explosion
+	// the next frame's physics. The clip's own root motion never reaches the drive -- the CoD explosion
 	// clips animate their own jump, and tracking it held the body up in the air.
 	float drift[3] = {};
 	if (g_tune.solid && haveActual && c.flying) {
 		Pose pelvisNext;
-		Target(c, at + kPhysicsStep, kPelvis, pelvisNext);
+		Target(c, at + span, kPelvis, pelvisNext);
 		for (int k = 0; k < 3; ++k)
-			drift[k] = float(actual[kPelvis].p[k] + c.physLin[kPelvis][k] * kPhysicsStep - pelvisNext.p[k]);
+			drift[k] = float(actual[kPelvis].p[k] + c.physLin[kPelvis][k] * span - pelvisNext.p[k]);
 	}
 	for (int i = 0; i < kBodies; ++i) {
 		const double w = BodyFollow(i, at, duration, g_tune, c.contact) * FadeOutWeight(at, c.fadeStart, g_tune.blendOut);
@@ -1000,7 +1150,7 @@ void Drive(Corpse& c, double now) {
 				for (int k = 0; k < 3; ++k) { c.physLin[i][k] = 0.f; c.physAng[i][k] = 0.f; }
 			Pose now, next;
 			Target(c, at, i, now);
-			Target(c, at + kPhysicsStep, i, next);
+			Target(c, at + span, i, next);
 			for (int k = 0; k < 3; ++k) { now.p[k] += drift[k]; next.p[k] += drift[k]; }
 			float linear[3], angular[3];
 			float drive[3], driveAngular[3];
@@ -1008,8 +1158,8 @@ void Drive(Corpse& c, double now) {
 			const double angAccel = MuscleLimit(w, kMuscleAngular);
 			// A body far from its pose is NOT placed back: at low strength that is the point, and the
 			// muscles cannot fling it (measured: placing lagging limbs blew the ragdoll up at 10 %).
-			if (TrackVelocity(actual[i], now, next, kPhysicsStep, linAccel, angAccel, drive, driveAngular)) {
-				MuscleVelocity(c.physLin[i], c.physAng[i], drive, driveAngular, linAccel, angAccel, g_tune.solid ? kPhysicsStep : frameDt, linear, angular);
+			if (TrackVelocity(actual[i], now, next, span, linAccel, angAccel, drive, driveAngular)) {
+				MuscleVelocity(c.physLin[i], c.physAng[i], drive, driveAngular, linAccel, angAccel, g_tune.solid ? span : frameDt, linear, angular);
 				const double l = std::sqrt(double(linear[0]) * linear[0] + double(linear[1]) * linear[1] + double(linear[2]) * linear[2]);
 				const double a = std::sqrt(double(angular[0]) * angular[0] + double(angular[1]) * angular[1] + double(angular[2]) * angular[2]);
 				if (l > c.peakLinear) c.peakLinear = l;
@@ -1022,10 +1172,10 @@ void Drive(Corpse& c, double now) {
 						c.physAng[i][0], c.physAng[i][1], c.physAng[i][2], angular[0], angular[1], angular[2]);
 				if (!DriveBody(c.bodies[i], linear, angular, reasserted)) { Release(c, "write-fault"); return; }
 				if (reasserted && c.frames > 0) ++c.reasserts;
-				// Where the next physics step should leave it: that, not the frame, is the prediction
-				// the contact check compares against.
+				// The contact check compares against where the physics steps that run next leave it.
 				c.placed[i] = actual[i];
-				for (int k = 0; k < 3; ++k) { c.placed[i].p[k] = float(actual[i].p[k] + linear[k] * kPhysicsStep); c.placedVel[i][k] = 0.f; }
+				for (int k = 0; k < 3; ++k) c.placedVel[i][k] = linear[k];
+				c.placedDriven[i] = true;
 				c.placedValid[i] = true;
 				continue;
 			}
@@ -1047,10 +1197,11 @@ void Drive(Corpse& c, double now) {
 		if (reasserted && c.frames > 0) ++c.reasserts;
 		c.placed[i] = command;
 		for (int k = 0; k < 3; ++k) c.placedVel[i][k] = linear[k];
+		c.placedDriven[i] = false;
 		c.placedValid[i] = true;
 	}
-	// Motion telemetry: how far the hips and head really moved against how far the clip moved them.
-	if (haveActual) {
+	// Motion telemetry (debug log only): how far the hips and head really moved against how far the clip moved them.
+	if (haveActual && MvmDebugLog_Active()) {
 		const int watch[2] = {kPelvis, kHeadBody};
 		for (int w = 0; w < 2; ++w) {
 			Pose clipPose;
@@ -1198,7 +1349,10 @@ void DeathAnimations_SetEnabled(bool enabled) {
 	if (g_enabled == enabled) return;
 	g_enabled = enabled;
 	if (enabled) LoadLibrary();
-	else ReleaseAll("disabled");
+	else {
+		ReleaseAll("disabled");
+		ReleasePackMapping(true);
+	}
 }
 
 int DeathAnimations_Source() { return (int)g_source; }
@@ -1227,8 +1381,22 @@ void DeathAnimations_SetSolid(bool on) { g_tune.solid = on; }
 
 void DeathAnimations_LevelInit() {
 	for (Corpse& c : g_corpses) c = Corpse{};
+	for (Settle& st : g_settles) st.active = false;
+	g_activeSettles = 0;
 	for (UserState& u : g_users) u = UserState{};
 	g_lastTick = -1;
+	g_lastRunNow = -1e9;
+	if (!g_enabled) ReleasePackMapping(true);
+	else {
+		InvalidateSampleCache();
+		for (Clip& c : g_lib.clips) {
+			c.clearance.clear();
+			c.clearance.shrink_to_fit();
+			c.ground.clear();
+			c.ground.shrink_to_fit();
+			c.groundEnd = -1;
+		}
+	}
 }
 
 void DeathAnimations_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
@@ -1288,7 +1456,13 @@ void DeathAnimations_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
 void DeathAnimations_RunFrame() {
 	BodyProbe();
 	bool busy = false;
-	for (const Corpse& c : g_corpses) busy |= c.phase != Phase::Free;
+	bool anyWaiting = false;
+	for (const Corpse& c : g_corpses) {
+		if (c.phase != Phase::Free) {
+			busy = true;
+			if (c.phase == Phase::Waiting) anyWaiting = true;
+		}
+	}
 	if (!g_enabled && !busy) return;
 	const double now = g_MirvTime.curtime_get();
 	int tick = 0;
@@ -1298,9 +1472,15 @@ void DeathAnimations_RunFrame() {
 		g_lastTick = tick;
 	}
 	if (!g_enabled) { ReleaseAll("disabled"); return; }
-	Environment::MapCollisionGrid_Pump();
-	SampleLiving(now);
-	PumpSettles(now);
+	const bool timeAdvanced = (now != g_lastRunNow);
+	g_lastRunNow = now;
+	if (timeAdvanced || anyWaiting) Environment::MapCollisionGrid_Pump();
+	if (timeAdvanced) {
+		SampleLiving(now);
+		PumpSettles(now);
+	}
+	if (!busy) return;
+	if (!EnsurePayloadMapped()) return;
 	for (Corpse& c : g_corpses) {
 		if (c.phase == Phase::Waiting) {
 			char why[512] = {};
@@ -1364,6 +1544,7 @@ bool DeathAnimations_ClipPose(const char* name, double seconds, float* poses7x15
 	if (base) *base = c.base;
 	if (duration) *duration = Duration(c.frames, g_lib.fps);
 	if (poses7x15) {
+		if (!EnsurePayloadMapped()) return false;
 		const Pose* all = SampleClip(index, seconds);
 		for (int b = 0; b < kBodies; ++b) {
 			const Pose& pose = all[b];
@@ -1504,6 +1685,7 @@ void DeathAnimations_RunCommand(int argc, advancedfx::ICommandArgs* args, const 
 		// deathanim armcheck [top]: how many frames of each clip push a limb into the body (and so get
 		// corrected by KeepLimbsOutOfBody). Lists the worst clips -- the ones to eyeball in the picker.
 		LoadLibrary();
+		if (!EnsurePayloadMapped()) return;
 		const int top = argc >= 4 ? atoi(args->ArgV(3)) : 15;
 		std::vector<std::pair<int, int>> hits;
 		int total = 0, frames = 0;

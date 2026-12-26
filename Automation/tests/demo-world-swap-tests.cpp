@@ -335,6 +335,27 @@ void TestRefusals() {
 	std::stringstream out4(std::ios::in | std::ios::out | std::ios::binary);
 	CHECK(!SwapDemoWorld(in4, out4, Spec()).ok);
 }
+// A seek restores from the nearest full packet, so one late in the demo that names the world again
+// must be moved too, however many worlds and packets came before it.
+void TestLateFullPacket() {
+	const Built demo = BuildDemo();
+	Bits late;
+	late.Message(51, Str(1, "de_inferno") + Num(3, 0));
+	late.Message(8, MainWorld());
+	std::string bytes = demo.bytes;
+	for (int k = 0; k < 100; ++k) bytes += demo.unrelatedFrame;
+	bytes += Frame(13, 900, Str(1, "tables") + Str(2, Str(3, late.out)));
+	std::istringstream in(bytes, std::ios::binary);
+	std::stringstream out(std::ios::in | std::ios::out | std::ios::binary);
+	const DemoWorldSwapResult r = SwapDemoWorld(in, out, Spec());
+	CHECK(r.ok && r.worlds == 3 && r.levelNames == 2);
+	const std::vector<OutFrame> frames = Frames(out.str());
+	CHECK(!frames.empty() && frames.back().cmd == 13);
+	if (frames.empty()) return;
+	CHECK(Get(frames.back().payload, 1) == "tables");
+	const std::vector<Msg> messages = Messages(Get(Get(frames.back().payload, 2), 3));
+	CHECK(messages.size() == 2 && Get(messages[0].body, 1) == "de_inferno_night" && Get(messages[1].body, 1) == "de_inferno_night");
+}
 // A copy slot is written again on the third and every later change: the file swap must replace the
 // slot's earlier copy (review on #105).
 void TestFileReplacesSlot() {
@@ -364,6 +385,7 @@ int main() {
 	TestSwap();
 	TestKeepSkybox();
 	TestRefusals();
+	TestLateFullPacket();
 	TestFileReplacesSlot();
 	if (g_failed) {
 		std::printf("%d check(s) failed\n", g_failed);

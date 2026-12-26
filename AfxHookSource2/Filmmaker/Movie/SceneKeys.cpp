@@ -4,6 +4,8 @@
 #include "SceneRig.h"
 #include "SceneRigMath.h"
 #include "TimelinePlayhead.h"
+#include "CameraPath.h"
+#include "CamPathShake.h"
 #include "../Filmmaker.h"
 #include "../Demo/DemoProjectStore.h"
 #include "../Environment/EnvironmentScene.h"
@@ -37,51 +39,66 @@ bool g_stormPending = false; // keyed Lightning is waiting for a rendered camera
 uint64_t g_stormGeneration = 0; // the Environment scene the storm cell was last checked against
 ULONGLONG g_saveAt = 0;
 double g_captureTick = -1, g_appliedTick = 0;
+bool g_hasApplied = false, g_appliedHadEffects = false;
+int g_appliedRevision = -1;
+uint64_t g_appliedSceneGen = 0;
 std::map<std::wstring, TrackData> g_unsaved;
 std::map<std::string, std::string> g_preparedSkies;
 std::string g_lastValidSky;
 bool g_haveValidSky = false;
 int g_selectedEvent = -1, g_activeChannel = -1;
+SceneKeyframeTrack::Clip g_clip; // copied keys; kept across demos, so a look can be carried over
 
-std::map<std::string, Value> Baselines() {
-    const auto world = Environment::CaptureWorldLook();
-    const auto env = Environment::CaptureAnimationValues();
-    std::map<std::string, Value> out;
-    for (const auto& s : Catalog()) {
+// Lazy baseline reader: avoids allocating a ~192-entry std::map and eliminates the 32x50=1,600
+// temporary "lens." string allocations per call. Captures each backend (world, env, lens, wind)
+// at most once and only when a queried channel actually belongs to that backend.
+struct BaselineReader {
+    Environment::WorldLook world;
+    std::map<std::string, std::vector<double>> env;
+    Lens::Values lens;
+    double wind = 0.0;
+    bool haveWorld = false, haveEnv = false, haveLens = false, haveWind = false;
+
+    const Environment::WorldLook& World() {
+        if (!haveWorld) { world = Environment::CaptureWorldLook(); haveWorld = true; }
+        return world;
+    }
+    Value Get(const ChannelSpec& s) {
+        if (s.family == "objects") {
+            int object = 0, c = 0; double rest = 0;
+            if (Rig::ParseChannelId(s.id, object, c) && SceneRig_RestChannel(object, c, rest)) return Value{{rest}, {}};
+            return s.initial;
+        }
         Value v = s.initial;
-        if (s.type == ChannelType::SkyId) v.asset = world.sky;
-        else if (s.source.rfind("lens.", 0) == 0) {
-            // CONFIG > CAMERA's lens (Lens/LensFx.cpp), by its key.
-            const auto values = LensFx_Get();
-            for (int p = 0; p < Lens::ParamCount; ++p)
-                if (s.source == std::string("lens.") + Lens::Specs()[p].key) v.numbers.assign(1, values[p]);
+        if (s.type == ChannelType::SkyId) {
+            v.asset = World().sky;
+        } else if (s.lensParamIndex >= 0 && s.lensParamIndex < Lens::ParamCount) {
+            if (!haveLens) { lens = LensFx_Get(); haveLens = true; }
+            v.numbers.assign(1, double(lens[s.lensParamIndex]));
         } else if (s.source == "props.wind") {
-            v.numbers.assign(1, Props_WindStrength());
-        } else {
-            const auto& fields = s.family == "effects" ? world.fields : env;
+            if (!haveWind) { wind = Props_WindStrength(); haveWind = true; }
+            v.numbers.assign(1, wind);
+        } else if (s.family == "effects") {
+            const auto& fields = World().fields;
             const auto f = fields.find(s.source);
             if (f != fields.end() && f->second.size() >= size_t(s.offset + s.components))
                 v.numbers.assign(f->second.begin() + s.offset, f->second.begin() + s.offset + s.components);
+        } else {
+            if (!haveEnv) { env = Environment::CaptureAnimationValues(); haveEnv = true; }
+            const auto f = env.find(s.source);
+            if (f != env.end() && f->second.size() >= size_t(s.offset + s.components))
+                v.numbers.assign(f->second.begin() + s.offset, f->second.begin() + s.offset + s.components);
         }
-        out[s.id] = v;
+        return v;
     }
-    return out;
-}
-// A property's value with no keys: CONFIG's (Baselines), or for a scene object's pose channel its
-// rest pose (SceneRig: the attach offset, or the map's authored pose).
-Value BaselineOf(const ChannelSpec& s, const std::map<std::string, Value>& base) {
-    const auto b = base.find(s.id); if (b != base.end()) return b->second;
-    int object = 0, c = 0; double rest = 0;
-    if (Rig::ParseChannelId(s.id, object, c) && SceneRig_RestChannel(object, c, rest)) return Value{{rest}, {}};
-    return s.initial;
-}
-Value Resolved(const ChannelSpec& s, double tick, const std::map<std::string, Value>& base) {
-    const Value baseline = BaselineOf(s, base);
+};
+Value Resolved(const ChannelSpec& s, double tick, BaselineReader& base) {
+    const Value baseline = base.Get(s);
     if (g_track.data.muted.count(s.id)) return baseline; // disabled: the keys stay, nothing applies
     auto f = g_track.data.fields.find(s.id);
     return f == g_track.data.fields.end() ? baseline : Sample(s, f->second, tick, baseline);
 }
-Value Editable(const ChannelSpec& s, double tick, const std::map<std::string, Value>& base) {
+Value Editable(const ChannelSpec& s, double tick, BaselineReader& base) {
     auto f = g_track.data.fields.find(s.id);
     if (f != g_track.data.fields.end()) for (const auto& k : f->second) if (k.tick == std::round(tick)) return k.value;
     Value v = Resolved(s, tick, base);
@@ -111,6 +128,7 @@ void Flush() {
 }
 void PrepareAssets() {
     // Only at load/map change/asset edit, never on the capture sample path.
+    g_hasApplied = false;
     g_preparedSkies.clear(); g_preparedSkies[""] = "";
     const auto f = g_track.data.fields.find("sky"); if (f == g_track.data.fields.end()) return;
     SkyboxLibrary_Refresh();
@@ -127,6 +145,7 @@ void PrepareAssets() {
 }
 void Load() {
     g_track = SceneKeyframeTrack{}; g_dirty = false; g_failed = false; g_error.clear(); g_gesture = false;
+    g_hasApplied = false;
     g_selectedEvent = -1; g_activeChannel = -1; g_haveValidSky = false; g_preparedSkies.clear(); g_preparedSkies[""] = "";
     auto cached = g_unsaved.find(g_demo);
     if (cached != g_unsaved.end()) { g_track.data = cached->second; g_dirty = true; g_failed = true; g_saveAt = GetTickCount64() + 500; }
@@ -168,7 +187,7 @@ std::vector<const ChannelSpec*> SpecsFor(const std::string& target) {
 }
 // Smooth keys follow their neighbours (AE's Auto Bezier): re-solved after every edit, so a moved,
 // added or deleted key reshapes the Smooth keys around it the same frame.
-void RefreshAuto() { for(auto& f:g_track.data.fields){const auto* s=FindSpec(Catalog(),f.first);if(s&&RefreshAutoTangents(*s,f.second))++g_track.revision;} }
+void RefreshAuto() { for(auto& f:g_track.data.fields){const auto* s=FindCatalogSpec(f.first);if(s&&RefreshAutoTangents(*s,f.second))++g_track.revision;} }
 double Number(const char* text, double fallback = 0) {
     if (!text || !*text) return fallback;
     char* end = nullptr; const double n = std::strtod(text, &end);
@@ -183,26 +202,52 @@ Value ParseValue(const ChannelSpec& s, int argc, advancedfx::ICommandArgs* args,
 void Apply(double tick) {
     const auto previous = WorldTransient::Read();
     // No keys, nothing published and nothing to re-assert: capturing the world look would be wasted.
-    if (g_track.data.fields.empty() && !g_reassert && previous->fields.empty() && !previous->hasSky) { g_appliedTick = tick; return; }
-    auto base = Baselines();
+    if (g_track.data.fields.empty() && !g_reassert && previous->fields.empty() && !previous->hasSky) {
+        g_appliedTick = tick; g_hasApplied = false; return;
+    }
+    const uint64_t sceneGen = Environment::SceneGeneration();
+    // Skip re-sampling and WorldTransient allocation when paused at the exact same tick/revision
+    // and no active multi-component effects channel needs sibling world fields refreshed.
+    if (!g_reassert && g_hasApplied && !g_appliedHadEffects &&
+        tick == g_appliedTick && g_track.revision == g_appliedRevision && sceneGen == g_appliedSceneGen) {
+        return;
+    }
     WorldTransient::State state;
-    const auto world = Environment::CaptureWorldLook();
-    for (const auto& s : Catalog()) {
-        auto f = g_track.data.fields.find(s.id); if (f == g_track.data.fields.end()) continue;
-        if (g_track.data.muted.count(s.id)) continue; // disabled from the graph's right-click menu
-        bool active = false; auto value = Sample(s, f->second, tick, base[s.id], &active); if (!active) continue;
+    Environment::WorldLook world;
+    bool haveWorld = false;
+    bool anyEffects = false;
+    // Iterate ONLY keyed fields (not all ~192 catalog entries). When Sample reports active==true,
+    // it never reads baseline, so no Baselines() capture is needed here at all.
+    for (const auto& f : g_track.data.fields) {
+        if (f.second.empty()) continue;
+        if (g_track.data.muted.count(f.first)) continue; // disabled from the graph's right-click menu
+        const ChannelSpec* sp = FindCatalogSpec(f.first);
+        if (!sp || sp->family == "objects") continue;
+        const ChannelSpec& s = *sp;
+        bool active = false;
+        auto value = Sample(s, f.second, tick, s.initial, &active);
+        if (!active) continue;
         if (s.type == ChannelType::SkyId) {
             auto prepared = g_preparedSkies.find(value.asset);
             if (prepared != g_preparedSkies.end()) { g_lastValidSky = prepared->second; g_haveValidSky = true; }
             if (g_haveValidSky) { state.hasSky = true; state.skyMaterial = g_lastValidSky; }
         } else {
             auto& target = state.fields[s.source];
-            if (target.empty() && s.family == "effects") { auto w = world.fields.find(s.source); if (w != world.fields.end()) target = w->second; }
+            if (target.empty() && s.family == "effects") {
+                anyEffects = true;
+                if (!haveWorld) { world = Environment::CaptureWorldLook(); haveWorld = true; }
+                auto w = world.fields.find(s.source);
+                if (w != world.fields.end()) target = w->second;
+            }
             if (target.size() < size_t(s.offset + s.components)) target.resize(s.offset + s.components);
             for (int i = 0; i < s.components; ++i) target[s.offset + i] = value.numbers[i];
         }
     }
     g_appliedTick = tick;
+    g_hasApplied = true;
+    g_appliedHadEffects = anyEffects;
+    g_appliedRevision = g_track.revision;
+    g_appliedSceneGen = sceneGen;
     const bool changed = WorldTransient::Publish(state);
     if (!changed && !g_reassert) return;
     auto dirty = [&](const char* id) {
@@ -231,12 +276,10 @@ void EventsJson(JsonBuilder& j) {
 void OptionsJson(JsonBuilder& j, const ChannelSpec& s) {
     if (s.id != "env.weather.type" && s.type != ChannelType::SkyId) return;
     j.Key("options"); j.BeginArray();
-    if (s.type == ChannelType::SkyId) {
-        j.BeginObject(); j.StringField("value","default"); j.StringField("label","Map default"); j.EndObject();
-        for (const auto& e : SkyboxLibrary_Entries()) { j.BeginObject(); j.StringField("value",e.name); j.StringField("label",e.label); j.EndObject(); }
-    } else {
-        const char* names[] = {"Clear","Rain","Snow","Ash","Embers","Motes","Smoke","Sand"};
-        for (int i=0; i<8; ++i) { j.BeginObject(); j.IntField("value",i); j.StringField("label",names[i]); j.EndObject(); }
+    for (const auto& o : SceneKeys_Options(s)) {
+        j.BeginObject();
+        if (s.type == ChannelType::SkyId) j.StringField("value",o.first); else j.IntField("value",atoi(o.first.c_str()));
+        j.StringField("label",o.second); j.EndObject();
     }
     j.EndArray();
 }
@@ -293,8 +336,13 @@ void EnableKeyedEffects(const char* why) {
 }
 } // namespace
 
-void SceneKeys_Flush() { g_track.EndEdit(); Flush(); for (auto it = g_unsaved.begin(); it != g_unsaved.end();) { if (SaveData(it->first,it->second)) it=g_unsaved.erase(it); else ++it; } }
-void SceneKeys_ReloadProject() { g_track.EndEdit(); g_dirty = false; g_failed = false; g_loaded = false; }
+void SceneKeys_Flush() {
+    g_track.EndEdit(); Flush();
+    for (auto it = g_unsaved.begin(); it != g_unsaved.end();) { if (SaveData(it->first,it->second)) it=g_unsaved.erase(it); else ++it; }
+    // Also flush sibling debounced project.mvm writers on shutdown (Filmmaker::Shutdown calls SceneKeys_Flush).
+    CameraPathRef().Flush();
+    CamPathShake_Flush();
+}
 void SceneKeys_Reassert() { g_reassert = true; }
 void SceneKeys_ApplyCaptureTick(double tick) { g_captureTick = tick; }
 void SceneKeys_RunFrame() {
@@ -309,6 +357,36 @@ void SceneKeys_RunFrame() {
     Apply(g_captureTick >= 0 ? g_captureTick : TimelinePlayhead_Tick()); g_captureTick = -1;
 }
 int SceneKeys_Revision() { return g_track.revision; }
+const std::set<int>& SceneKeys_Selected() { return g_track.selected; }
+uint64_t SceneKeys_UndoStamp() { return g_track.UndoStamp(); }
+uint64_t SceneKeys_RedoStamp() { return g_track.RedoStamp(); }
+bool SceneKeys_CanPaste() { return !g_clip.empty(); }
+int SceneKeys_SaveState(std::string& error) { error = g_error; return g_failed ? 2 : g_dirty ? 1 : 0; }
+std::vector<int> SceneKeys_TimelineObjects() {
+    // Every camera and light, and any other object with keys. A removed object's rows go with it (its
+    // keys stay for an undo of the removal).
+    std::set<int> objects = TrackObjects();
+    for (int id : SceneRig_TimelineObjects()) objects.insert(id);
+    std::vector<int> out;
+    for (int id : objects) if (SceneRig_ObjectExists(id)) out.push_back(id);
+    return out;
+}
+std::vector<std::pair<std::string, std::string>> SceneKeys_Options(const ChannelSpec& s) {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (s.type == ChannelType::SkyId) {
+        out.emplace_back("default", "Map default");
+        for (const auto& e : SkyboxLibrary_Entries()) out.emplace_back(e.name, e.label);
+    } else if (s.id == "env.weather.type") {
+        const char* names[] = {"Clear","Rain","Snow","Ash","Embers","Motes","Smoke","Sand"};
+        for (int i = 0; i < 8; ++i) out.emplace_back(std::to_string(i), names[i]);
+    }
+    return out;
+}
+void SceneKeys_EditableValues(const std::vector<const ChannelSpec*>& specs, double tick, std::vector<Value>& out) {
+    BaselineReader base;
+    out.clear();
+    for (const ChannelSpec* s : specs) out.push_back(s ? Editable(*s, tick, base) : Value{});
+}
 int SceneKeys_ArmedCount() { return (int)g_track.data.armed.size(); }
 int SceneKeys_KeyCount() { int n = 0; for (const auto& f : g_track.data.fields) n += (int)f.second.size(); return n; }
 std::string SceneKeys_CatalogJson() {
@@ -316,12 +394,12 @@ std::string SceneKeys_CatalogJson() {
 }
 
 std::string SceneKeys_StateJson(bool withCatalog) {
-    JsonBuilder j; j.BeginObject(); const auto base = Baselines(); const double tick = TimelinePlayhead_Tick();
+    JsonBuilder j; j.BeginObject(); BaselineReader base; const double tick = TimelinePlayhead_Tick();
     if (withCatalog) { j.Key("catalog"); CatalogJson(j); }
     j.Key("armed"); j.BeginObject(); for (const auto& id : g_track.data.armed) j.BoolField(id.c_str(),true); j.EndObject();
     j.Key("resolved"); j.BeginObject(); for (const auto& s : Catalog()) { j.Key(s.id.c_str()); WriteValue(j,Resolved(s,tick,base),s.type==ChannelType::SkyId); } j.EndObject();
     j.Key("byField"); j.BeginObject();
-    for (const auto& f : g_track.data.fields) { const auto* s = FindSpec(Catalog(),f.first); if (!s) continue;
+    for (const auto& f : g_track.data.fields) { const auto* s = FindCatalogSpec(f.first); if (!s) continue;
         j.Key(f.first.c_str()); j.BeginArray(); for (const auto& k : f.second) { j.BeginObject(); j.IntField("id",k.id); j.DoubleField("tick",k.tick); j.Key("value"); WriteValue(j,k.value,s->type==ChannelType::SkyId); j.EndObject(); } j.EndArray();
     } j.EndObject();
     EventsJson(j);
@@ -335,7 +413,7 @@ std::string SceneKeys_MarkerStateJson() {
     j.IntField("selectedEvent", g_selectedEvent); j.EndObject(); return j.Str();
 }
 std::string SceneKeys_ChannelsJson() {
-    JsonBuilder j; j.BeginArray(); const auto base = Baselines();
+    JsonBuilder j; j.BeginArray(); BaselineReader base;
     bool solo = false; for (const auto& c : g_track.solo) if (c.second) solo = true;
     const char* colors[] = {"#e4ba69","#8fd29c","#87bafa","#d8a0dd","#a8a3e8","#73cbd0"};
     static const std::vector<SceneKeys::Key> kNoKeys;
@@ -359,7 +437,7 @@ std::string SceneKeys_ChannelsJson() {
         // that axis a key 100 units away is a flat line. Those strips fit what they hold (the
         // keys and the rest value, padded), still inside the coded range.
         if (fit) {
-            const double rest = BaselineOf(s, base).numbers[0];
+            const double rest = base.Get(s).numbers[0];
             double a = rest, b = rest;
             for (const auto& k : keys) { a = (std::min)(a, k.value.numbers[0]); b = (std::max)(b, k.value.numbers[0]); }
             const double pad = (std::max)((b - a) * .15, s.id.size() > 4 && s.id.compare(s.id.size() - 4, 4, ".fov") == 0 ? 5.0 : 16.0);
@@ -390,10 +468,7 @@ std::string SceneKeys_ChannelsJson() {
     // Scene object rigs: one layer per object, named as the Outliner names it -- every camera and
     // light, and any other object with keys -- with the rows its kind has (Rig::ChannelsFor).
     // A removed object's layer goes with it (its keys stay for an undo of the removal).
-    std::set<int> objects = TrackObjects();
-    for (int id : SceneRig_TimelineObjects()) objects.insert(id);
-    for (int object : objects) {
-        if (!SceneRig_ObjectExists(object)) continue;
+    for (int object : SceneKeys_TimelineObjects()) {
         const std::string name = SceneRig_ObjectName(object);
         for (int c : SceneRig_DockChannels(object)) {
             const ChannelSpec* s = ObjectSpec(object, c);
@@ -440,11 +515,12 @@ bool SceneKeys_KeySpan(double& lo, double& hi) {
 
 void SceneKeys_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*) {
     if(argc<3)return;
-    const std::string op=args->ArgV(2); const auto base=Baselines(); const double tick=std::round(TimelinePlayhead_Tick());
+    const std::string op=args->ArgV(2); const double tick=std::round(TimelinePlayhead_Tick());
     auto arg=[&](int i)->const char* { return i<argc?args->ArgV(i):""; };
     // Read-only report for automation and triage: every armed or keyed property, its keys, the value
     // resolved at the playhead, and what Apply actually published to the world this frame.
     if(op=="status") {
+        BaselineReader base;
         auto fmt=[](const Value& v){std::ostringstream s;if(v.numbers.empty())s<<'"'<<v.asset<<'"';else for(size_t i=0;i<v.numbers.size();++i)s<<(i?" ":"")<<v.numbers[i];return s.str();};
         const auto published=WorldTransient::Read();
         advancedfx::Message("scenekeys: tick=%.0f rev=%d save=%s undo=%d redo=%d events=%zu error='%s'\n",tick,g_track.revision,
@@ -460,6 +536,8 @@ void SceneKeys_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*)
     if(op=="undo"||op=="redo") { if(op=="undo"?g_track.Undo():g_track.Redo()){MarkDirty();PrepareAssets();}g_gesture=false;return; }
     if(op=="editbegin") { g_track.BeginEdit();g_gesture=true;return; }
     if(op=="editend") { if(g_track.EndEdit())MarkDirty();g_gesture=false;return; }
+    // Esc during a drag: everything since editbegin goes back, with no undo step.
+    if(op=="editcancel") { SceneKeys_EndGesture(false);PrepareAssets();return; }
     if(op=="select") { auto ev=Events(g_track.data);int n=atoi(arg(3));g_track.selected.clear();g_selectedEvent=n;
         if(n>=0&&n<int(ev.size()))for(const auto& f:g_track.data.fields)for(const auto& k:f.second)if(k.tick==ev[n].tick)g_track.selected.insert(k.id);
         ++g_track.revision;return;
@@ -472,9 +550,17 @@ void SceneKeys_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*)
         if(action=="undo"||action=="redo") {if(action=="undo"?g_track.Undo():g_track.Redo()){MarkDirty();PrepareAssets();}g_gesture=false;return;}
         if(action=="editbegin"){g_track.BeginEdit();g_gesture=true;return;}
         if(action=="editend"){if(g_track.EndEdit())MarkDirty();g_gesture=false;return;}
+        if(action=="editcancel"){SceneKeys_EndGesture(false);PrepareAssets();return;}
+        if(action=="copy"){if(!g_track.selected.empty())g_clip=g_track.CopySelected();return;}
         if(action=="chan"&&spec){std::string how=arg(5);if(how=="solo"||how=="unsolo")g_track.solo[spec->id]=how=="solo";else g_track.hidden[spec->id]=how=="hide";g_activeChannel=atoi(arg(4));++g_track.revision;return;}
+        // seladd / selrem <ch> <id>...: the keys join or leave the selection (Shift, Ctrl, a long list).
+        if(action=="seladd"||action=="selrem") {
+            for(int i=4;i+1<argc;i+=2){auto s=Channel(atoi(arg(i)));const int id=atoi(arg(i+1));if(!s||!g_track.Find(s->id,id))continue;
+                if(action=="seladd")g_track.selected.insert(id);else g_track.selected.erase(id);}
+            g_selectedEvent=-1;++g_track.revision;return;
+        }
         if(action=="selclear"||action=="selall"||action=="select"||action=="selset") {
-            if(std::string(arg(6))!="add")g_track.selected.clear();
+            if(action!="select"||std::string(arg(6))!="add")g_track.selected.clear();
             if(action=="selall")for(const auto& f:g_track.data.fields)for(const auto& k:f.second)g_track.selected.insert(k.id);
             if(action=="select"&&spec&&g_track.Find(spec->id,kid)){g_track.selected.insert(kid);g_activeChannel=atoi(arg(4));}
             if(action=="selset")for(int i=4;i+1<argc;i+=2){auto s=Channel(atoi(arg(i)));if(s&&g_track.Find(s->id,atoi(arg(i+1))))g_track.selected.insert(atoi(arg(i+1)));}
@@ -482,6 +568,13 @@ void SceneKeys_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*)
         }
         g_track.BeginEdit();
         if(action=="delsel")g_track.DeleteSelected();
+        // paste [tick]: the copied keys, the first one at the tick (the playhead without one). A pasted
+        // property is switched on, so its keys have a row.
+        else if(action=="paste"){const double at=argc>4?std::round(Number(arg(4))):tick;
+            for(const auto& f:g_clip)if(FindCatalogSpec(f.first))g_track.data.armed.insert(f.first);
+            if(g_track.Paste(Catalog(),g_clip,at)>0)PrepareAssets();}
+        // scalesel <pivot tick> <factor>: the spacing of the selected keys, from where editbegin found them.
+        else if(action=="scalesel")g_track.ScaleSelected(Number(arg(4)),Number(arg(5)));
         else if(action=="movesel"){g_track.MoveSelected(Catalog(),Number(arg(4)),Number(arg(5)));
             if(MvmDebugLog_Active()){static unsigned n=0;if((n++%8)==0)MvmDebugLog_Linef("scenekeys.move","dt=%s dv=%s gesture=%d selected=%zu rev=%d",arg(4),arg(5),g_gesture?1:0,g_track.selected.size(),g_track.revision);}}
         else if(action=="addkey"&&spec&&!spec->Stepped()&&spec->type!=ChannelType::Colour){Value v{{Number(arg(6))},{}};int id=g_track.Put(*spec,Number(arg(5)),v);if(id)g_track.selected={id};}
@@ -501,11 +594,11 @@ void SceneKeys_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*)
                 ++g_track.revision;}
         } else if(action=="hold") {
             // Hold: the segment leaving each selected key is a step (every key when none is selected).
-            for(auto& f:g_track.data.fields){auto s=FindSpec(Catalog(),f.first);if(!s||s->Stepped())continue;
+            for(auto& f:g_track.data.fields){auto s=FindCatalogSpec(f.first);if(!s||s->Stepped())continue;
                 for(auto& k:f.second)if(g_track.selected.empty()||g_track.selected.count(k.id))k.hold=true;}
             ++g_track.revision;
         } else if(action=="smooth"||action=="linear"||action=="ease"||action=="direction") {
-            for(auto& f:g_track.data.fields){auto s=FindSpec(Catalog(),f.first);if(!s||s->Stepped())continue;
+            for(auto& f:g_track.data.fields){auto s=FindCatalogSpec(f.first);if(!s||s->Stepped())continue;
                 for(size_t i=0;i<f.second.size();++i){auto& k=f.second[i];if(!g_track.selected.empty()&&!g_track.selected.count(k.id))continue;
                     if(action=="direction"){int dir=atoi(arg(4));if(dir>=0&&dir<=2)k.direction=AngleDir(dir);continue;}
                     // Smooth = Auto Bezier (RefreshAuto solves it below); an ease is a flat Bezier on
@@ -530,18 +623,18 @@ void SceneKeys_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*)
         if(!g_gesture&&g_track.EndEdit())MarkDirty();return;
     }
     g_track.BeginEdit();
-    if(op=="arm"||op=="strip") {const auto* s=FindSpec(Catalog(),arg(3));if(s){bool on=std::string(arg(4))=="on"||(std::string(arg(4))!="off"&&!g_track.data.armed.count(s->id));if(on)g_track.data.armed.insert(s->id);else g_track.data.armed.erase(s->id);}}
+    if(op=="arm"||op=="strip") {const auto* s=FindCatalogSpec(arg(3));if(s){bool on=std::string(arg(4))=="on"||(std::string(arg(4))!="off"&&!g_track.data.armed.count(s->id));if(on)g_track.data.armed.insert(s->id);else g_track.data.armed.erase(s->id);}}
     // mute <family.groupId | fieldId> [on|off]: disable (keys kept, nothing applied) or re-enable a
     // property or a whole group. With no on/off a group flips together: all on unless all are on.
     else if(op=="mute"){std::vector<std::string> ids;bool all=true;for(const auto* s:SpecsFor(arg(3))){ids.push_back(s->id);if(!g_track.data.muted.count(s->id))all=false;}
         const std::string how=arg(4);const bool on=how=="on"||(how!="off"&&!all);for(const auto& id:ids){if(on)g_track.data.muted.insert(id);else g_track.data.muted.erase(id);}}
     else if(op=="group"){std::vector<std::string> ids;bool all=true;for(const auto* s:SpecsFor(arg(3))){ids.push_back(s->id);if(!g_track.data.armed.count(s->id))all=false;}for(const auto& id:ids){if(all)g_track.data.armed.erase(id);else g_track.data.armed.insert(id);}}
-    else if(op=="add"){g_track.selected.clear();for(const auto& id:g_track.data.armed){const auto* s=FindSpec(Catalog(),id);if(s){int k=g_track.Put(*s,tick,Editable(*s,tick,base));if(k)g_track.selected.insert(k);}}}
-    else if(op=="set"||op=="graphadd"){const auto* s=FindSpec(Catalog(),arg(3));
+    else if(op=="add"){BaselineReader base;g_track.selected.clear();for(const auto& id:g_track.data.armed){const auto* s=FindCatalogSpec(id);if(s){int k=g_track.Put(*s,tick,Editable(*s,tick,base));if(k)g_track.selected.insert(k);}}}
+    else if(op=="set"||op=="graphadd"){const auto* s=FindCatalogSpec(arg(3));
         // A scene object's row (listed before it is animated) keys on its first value edit: dragging
         // or typing its number arms that row and keys it at the playhead, like the camera's rows.
-        int editObject=0,editChannel=0;if(s&&op=="set"&&Rig::ParseChannelId(s->id,editObject,editChannel))g_track.data.armed.insert(s->id);
-        if(s&&(g_track.data.armed.count(s->id)||op=="graphadd")){Value v=op=="set"?ParseValue(*s,argc,args,4):Editable(*s,Number(arg(4)),base);const double at=op=="set"?tick:std::round(Number(arg(4)));const int before=g_track.data.nextId;int k=g_track.Put(*s,at,v);
+        int editObject=0,editChannel=0;if(s&&Rig::ParseChannelId(s->id,editObject,editChannel))g_track.data.armed.insert(s->id);
+        if(s&&(g_track.data.armed.count(s->id)||op=="graphadd")){BaselineReader base;Value v=op=="set"?ParseValue(*s,argc,args,4):Editable(*s,Number(arg(4)),base);const double at=op=="set"?tick:std::round(Number(arg(4)));const int before=g_track.data.nextId;int k=g_track.Put(*s,at,v);
         // A value edit re-keys the key under the playhead; it only makes a NEW key when the playhead
         // is on a tick without one. Logged per edit so "it made a second key next to mine" shows
         // which tick the playhead actually held (TimelinePlayhead.h keeps it on a jumped-to key).
@@ -563,7 +656,7 @@ void SceneKeys_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*)
                 {"sunPositionOverride",{{1},{}}},{"sunPosition.yaw",{{yaw[i]}, {}}},{"sunPosition.pitch",{{elevation[i]}, {}}},
                 {"env.sunAzimuth",{{yaw[i]}, {}}},{"env.sunElevation",{{elevation[i]}, {}}},{"env.fogDensity",{{fog[i]}, {}}},
                 {"skyTint",{{1},{}}},{"skyColor",{{colors[i][0],colors[i][1],colors[i][2],255},{}}},{"env.saturation",{{i<3?1.05:.8},{}}}};
-            g_track.selected.clear();for(const auto& v:values){auto s=FindSpec(Catalog(),v.first);if(s){g_track.data.armed.insert(s->id);int k=g_track.Put(*s,tick,v.second);if(k)g_track.selected.insert(k);}}
+            g_track.selected.clear();for(const auto& v:values){auto s=FindCatalogSpec(v.first);if(s){g_track.data.armed.insert(s->id);int k=g_track.Put(*s,tick,v.second);if(k)g_track.selected.insert(k);}}
         }
     }
     RefreshAuto();

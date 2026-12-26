@@ -112,6 +112,12 @@ std::vector<SO::Mount> Mounts(const JsonValue* v) {
 // with the renderer under a fixed id the first time each version shows up.
 void ReadPicture(const JsonValue* p, const char* image, uint64_t id, SO::MapPic& out) {
 	static std::unordered_map<std::string, unsigned> uploaded; // image -> its version on the GPU
+	static uint32_t s_deviceEpoch = 0;
+	const uint32_t epoch = RendererRef().DeviceEpoch();
+	if (epoch != s_deviceEpoch) {
+		s_deviceEpoch = epoch;
+		uploaded.clear();
+	}
 	out = SO::MapPic();
 	if (!p || p->type != JsonValue::Type::Object) return;
 	out.valid = true;
@@ -449,8 +455,13 @@ void FillSceneObjectsModel(SceneObjectsModel& out) {
 	// Unchanged text: the model parsed last time stands (parsing is the costly part).
 	static std::string s_last;
 	static SceneObjectsModel s_model;
-	if (body != s_last) {
+	static const SceneObjectsModel* s_lastOut = nullptr;
+	static uint32_t s_lastDeviceEpoch = 0;
+	const uint32_t devEpoch = RendererRef().DeviceEpoch();
+	const bool changed = (body != s_last) || (devEpoch != s_lastDeviceEpoch);
+	if (changed) {
 		s_last = body;
+		s_lastDeviceEpoch = devEpoch;
 		if (!body.empty() && body[0] == ',') body.erase(0, 1);
 		JsonValue root;
 		SceneObjectsModel next;
@@ -464,7 +475,10 @@ void FillSceneObjectsModel(SceneObjectsModel& out) {
 		}
 		s_model = std::move(next);
 	}
-	out = s_model;
+	if (changed || s_lastOut != &out) {
+		out = s_model;
+		s_lastOut = &out;
+	}
 }
 
 } // namespace Ui

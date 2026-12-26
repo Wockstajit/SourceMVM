@@ -45,6 +45,8 @@ struct GpuCounter {
 	PDH_HCOUNTER counter = nullptr;
 	Collect_t collect = nullptr;
 	GetArray_t getArray = nullptr;
+	std::vector<unsigned char> buffer;
+	std::vector<std::pair<std::wstring, double>> byEngine;
 
 	void Init() {
 		tried = true;
@@ -69,15 +71,20 @@ struct GpuCounter {
 		if (!ready || collect(query) != ERROR_SUCCESS) return -1;
 		DWORD bytes = 0, count = 0;
 		if (getArray(counter, PDH_FMT_DOUBLE, &bytes, &count, nullptr) != PDH_MORE_DATA || !bytes) return -1;
-		std::vector<unsigned char> buffer(bytes);
+		if (buffer.size() < bytes) buffer.resize(bytes);
 		auto* items = reinterpret_cast<PPDH_FMT_COUNTERVALUE_ITEM_W>(buffer.data());
 		if (getArray(counter, PDH_FMT_DOUBLE, &bytes, &count, items) != ERROR_SUCCESS) return -1;
-		std::map<std::wstring, double> byEngine;
+		byEngine.clear();
 		for (DWORD i = 0; i < count; ++i) {
 			if (items[i].FmtValue.CStatus != PDH_CSTATUS_VALID_DATA && items[i].FmtValue.CStatus != PDH_CSTATUS_NEW_DATA) continue;
-			const std::wstring name = items[i].szName ? items[i].szName : L"";
-			const size_t at = name.find(L"engtype_");
-			byEngine[at == std::wstring::npos ? name : name.substr(at)] += items[i].FmtValue.doubleValue;
+			const wchar_t* raw = items[i].szName ? items[i].szName : L"";
+			const wchar_t* at = wcsstr(raw, L"engtype_");
+			const wchar_t* key = at ? at : raw;
+			bool merged = false;
+			for (auto& e : byEngine) {
+				if (e.first == key) { e.second += items[i].FmtValue.doubleValue; merged = true; break; }
+			}
+			if (!merged) byEngine.emplace_back(key, items[i].FmtValue.doubleValue);
 		}
 		double busiest = 0;
 		for (const auto& e : byEngine) busiest = (std::max)(busiest, e.second);
@@ -140,21 +147,51 @@ static SystemUsage SampleNow() {
 
 // Sampled on its own thread: a PDH collection over every GPU engine on the machine can take tens of
 // milliseconds, which on the main thread would be a hitch every few seconds.
+namespace {
+struct SamplerState {
+	std::mutex mutex;
+	SystemUsage latest;
+	HANDLE stopEvent = nullptr;
+	HANDLE doneEvent = nullptr;
+	bool started = false;
+};
+SamplerState& Sampler() {
+	static SamplerState* s = new SamplerState();
+	return *s;
+}
+} // namespace
+
 SystemUsage SystemUsage_Latest() {
-	static std::mutex s_mutex;
-	static SystemUsage s_latest;
-	static std::once_flag s_start;
-	std::call_once(s_start, [] {
-		std::thread([] {
+	auto& s = Sampler();
+	std::lock_guard<std::mutex> lock(s.mutex);
+	if (!s.started) {
+		s.started = true;
+		s.stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		s.doneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		std::thread([st = &s] {
 			for (;;) {
 				SystemUsage u = SampleNow();
-				{ std::lock_guard<std::mutex> lock(s_mutex); s_latest = std::move(u); }
-				Sleep(5000);
+				{ std::lock_guard<std::mutex> l(st->mutex); st->latest = std::move(u); }
+				if (st->stopEvent && WaitForSingleObject(st->stopEvent, 5000) == WAIT_OBJECT_0) break;
+				if (!st->stopEvent) Sleep(5000);
 			}
+			if (st->doneEvent) SetEvent(st->doneEvent);
 		}).detach();
-	});
-	std::lock_guard<std::mutex> lock(s_mutex);
-	return s_latest;
+	}
+	return s.latest;
+}
+
+void SystemUsage_Shutdown(unsigned timeoutMs) {
+	auto& s = Sampler();
+	HANDLE stop = nullptr, done = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(s.mutex);
+		if (!s.started) return;
+		stop = s.stopEvent;
+		done = s.doneEvent;
+	}
+	if (stop) SetEvent(stop);
+	if (done && timeoutMs > 0) WaitForSingleObject(done, timeoutMs);
 }
 
 } // namespace Filmmaker

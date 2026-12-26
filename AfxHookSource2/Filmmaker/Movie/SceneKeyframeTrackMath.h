@@ -1,6 +1,7 @@
 #pragma once
 #include <cctype>
 
+#include "EditOrderMath.h"
 #include "SceneKeyframeMath.h"
 #include "SceneRigMath.h"
 #include "../Platform/JsonBuilder.h"
@@ -29,6 +30,7 @@ struct ChannelSpec {
     // and the first and last keys extend outward (one key is a constant) instead of handing back
     // to a baseline -- an object has nowhere else to be.
     bool editLinear = false, clampEnds = false;
+    int lensParamIndex = -1; // pre-resolved index into Lens::Specs() (-1 if non-lens)
     bool Stepped() const { return type == ChannelType::Bool || type == ChannelType::Enum || type == ChannelType::SkyId; }
 };
 inline const char* TypeName(ChannelType t) {
@@ -61,6 +63,15 @@ struct Key {
     // Hold: the segment LEAVING this key is a step (the value stays until the next key). The
     // Keyframe Assistant's Hold; Linear / Smooth / Ease turn it back into a curve.
     bool hold = false;
+    bool operator==(const Key& o) const {
+        auto sameCp = [](const ControlPoint& a, const ControlPoint& b) {
+            return a.active == b.active && a.tx == b.tx && a.dv == b.dv && a.autoTan == b.autoTan;
+        };
+        return id == o.id && tick == o.tick && value == o.value &&
+            sameCp(left, o.left) && sameCp(right, o.right) &&
+            direction == o.direction && hold == o.hold;
+    }
+    bool operator!=(const Key& o) const { return !(*this == o); }
 };
 struct TrackData {
     std::map<std::string, std::vector<Key>> fields;
@@ -72,6 +83,11 @@ struct TrackData {
     // an attach shares the keys' undo history and their per-demo file. Absent = nothing attached.
     std::map<int, Rig::Attachment> attach;
     int nextId = 1;
+    bool operator==(const TrackData& o) const {
+        return nextId == o.nextId && armed == o.armed && muted == o.muted &&
+            fields == o.fields && attach == o.attach;
+    }
+    bool operator!=(const TrackData& o) const { return !(*this == o); }
 };
 // The spec of pose channel `c` of scene object `objectId`. Synthesised on demand, so a project
 // whose objects are gone still loads (its keys show as a missing object until cleared). Pointers
@@ -210,13 +226,26 @@ inline std::vector<std::array<double, 3>> SamplePositionPath(const TrackData& da
 inline bool RefreshAutoTangents(const ChannelSpec& s, std::vector<Key>& keys) {
     if (s.Stepped()) return false;
     const size_t n = keys.size();
-    std::vector<double> u(n, 0.0);
+    if (n == 0) return false;
+    bool anyAuto = false;
     for (size_t i = 0; i < n; ++i) {
-        if (s.type == ChannelType::Colour || keys[i].value.numbers.empty()) continue;
-        u[i] = (i && s.type == ChannelType::Angle)
-            ? u[i - 1] + AngleDelta(keys[i - 1].value.numbers[0], keys[i].value.numbers[0], keys[i - 1].direction)
-            : keys[i].value.numbers[0];
+        if (keys[i].left.autoTan || keys[i].right.autoTan) { anyAuto = true; break; }
     }
+    if (!anyAuto) return false;
+    std::vector<double> unwrapped;
+    if (s.type == ChannelType::Angle) {
+        unwrapped.resize(n, 0.0);
+        for (size_t i = 0; i < n; ++i) {
+            if (keys[i].value.numbers.empty()) continue;
+            unwrapped[i] = i
+                ? unwrapped[i - 1] + AngleDelta(keys[i - 1].value.numbers[0], keys[i].value.numbers[0], keys[i - 1].direction)
+                : keys[i].value.numbers[0];
+        }
+    }
+    auto valueAt = [&](size_t idx) -> double {
+        if (s.type == ChannelType::Colour || keys[idx].value.numbers.empty()) return 0.0;
+        return (s.type == ChannelType::Angle) ? unwrapped[idx] : keys[idx].value.numbers[0];
+    };
     bool changed = false;
     auto put = [&](ControlPoint& h, bool active, double dv, double value) {
         if (s.type == ChannelType::Float) dv = (std::max)(s.min, (std::min)(s.max, value + dv)) - value;
@@ -231,7 +260,7 @@ inline bool RefreshAutoTangents(const ChannelSpec& s, std::vector<Key>& keys) {
         if (s.type != ChannelType::Colour && n > 1) {
             const size_t a = i ? i - 1 : 0, b = (i + 1 < n) ? i + 1 : n - 1;
             const double dt = keys[b].tick - keys[a].tick;
-            if (dt > 1e-9) slope = (u[b] - u[a]) / dt;
+            if (dt > 1e-9) slope = (valueAt(b) - valueAt(a)) / dt;
         }
         const double v = s.type == ChannelType::Colour || k.value.numbers.empty() ? 0.0 : k.value.numbers[0];
         if (k.left.autoTan) put(k.left, i > 0, i > 0 ? -slope * (k.tick - keys[i - 1].tick) / 3.0 : 0.0, v);
@@ -271,6 +300,7 @@ inline std::string Encode(const TrackData& data) {
     j.EndObject(); return j.Str();
 }
 inline const ChannelSpec* FindSpec(const std::vector<ChannelSpec>& catalog, const std::string& id) {
+    if (id.rfind("obj.", 0) == 0) return ObjectSpecById(id);
     for (const auto& s : catalog) if (s.id == id) return &s;
     return ObjectSpecById(id);
 }
@@ -370,15 +400,58 @@ public:
     bool EndEdit() {
         if (!editing) return false;
         editing = false;
-        if (Encode(before) == Encode(data)) return false;
-        undo.push_back(std::move(before)); redo.clear(); ++revision; return true;
+        if (before == data) return false;
+        undo.push_back({std::move(before), EditOrder::NextStamp(EditOrder::History::Scene)});
+        if (undo.size() > 64) undo.erase(undo.begin());
+        redo.clear(); ++revision; return true;
     }
     // Abandon the open edit: the data goes back to how it was when it began, with no history.
     void CancelEdit() { if (editing) { data = before; editing = false; selected.clear(); ++revision; } }
     bool CanUndo() const { return !undo.empty(); }
     bool CanRedo() const { return !redo.empty(); }
-    bool Undo() { EndEdit(); if (undo.empty()) return false; redo.push_back(data); data = std::move(undo.back()); undo.pop_back(); selected.clear(); ++revision; return true; }
-    bool Redo() { EndEdit(); if (redo.empty()) return false; undo.push_back(data); data = std::move(redo.back()); redo.pop_back(); selected.clear(); ++revision; return true; }
+    // When the step Undo / Redo would take was made (EditOrderMath.h), 0 when there is none.
+    uint64_t UndoStamp() const { return undo.empty() ? 0 : undo.back().stamp; }
+    uint64_t RedoStamp() const { return redo.empty() ? 0 : redo.back().stamp; }
+    bool Undo() {
+        EndEdit(); if (undo.empty()) return false;
+        redo.push_back({data, undo.back().stamp});
+        if (redo.size() > 64) redo.erase(redo.begin());
+        data = std::move(undo.back().data); undo.pop_back(); selected.clear(); ++revision; return true;
+    }
+    bool Redo() {
+        EndEdit(); if (redo.empty()) return false;
+        undo.push_back({data, redo.back().stamp});
+        if (undo.size() > 64) undo.erase(undo.begin());
+        data = std::move(redo.back().data); redo.pop_back(); selected.clear(); ++revision; return true;
+    }
+    // Copied keys: each property's keys with their ticks counted from the first one copied.
+    using Clip = std::vector<std::pair<std::string, std::vector<Key>>>;
+    Clip CopySelected() const {
+        Clip out; double first = 0; bool any = false;
+        for (const auto& f : data.fields) for (const auto& k : f.second)
+            if (selected.count(k.id) && (!any || k.tick < first)) { first = k.tick; any = true; }
+        for (const auto& f : data.fields) {
+            std::vector<Key> keys;
+            for (const auto& k : f.second) if (selected.count(k.id)) { keys.push_back(k); keys.back().tick -= first; }
+            if (!keys.empty()) out.emplace_back(f.first, std::move(keys));
+        }
+        return out;
+    }
+    // Puts copied keys down with the first at `tick`, values and eases as they were; a key already on
+    // one of those ticks is replaced. The pasted keys become the selection. Returns how many landed.
+    int Paste(const std::vector<ChannelSpec>& catalog, const Clip& clip, double tick) {
+        std::set<int> landed;
+        for (const auto& f : clip) {
+            const auto* spec = FindSpec(catalog, f.first); if (!spec) continue;
+            for (const Key& k : f.second) {
+                const int id = Put(*spec, tick + k.tick, k.value); if (!id) continue;
+                if (Key* put = Find(f.first, id)) { put->left = k.left; put->right = k.right; put->direction = k.direction; put->hold = k.hold; }
+                landed.insert(id);
+            }
+        }
+        if (!landed.empty()) selected = landed;
+        ++revision; return int(landed.size());
+    }
     Key* Find(const std::string& id, int kid) {
         auto f = data.fields.find(id); if (f == data.fields.end()) return nullptr;
         for (auto& k : f->second) if (k.id == kid) return &k;
@@ -420,28 +493,64 @@ public:
     // drop every refused step for good, which left a dragged key drifting away from the cursor.
     // Outside an open edit the origin is the current data.
     void MoveSelected(const std::vector<ChannelSpec>& catalog, double dt, double dv) {
-        if (!std::isfinite(dt) || !std::isfinite(dv)) return;
+        if (selected.empty() || !std::isfinite(dt) || !std::isfinite(dv)) return;
         // Preserve spacing and reject collisions atomically; no silent loss of sparse fields.
-        TrackData pending = editing ? before : data;
-        for (auto& f : pending.fields) {
+        const TrackData& src = editing ? before : data;
+        std::vector<std::pair<std::string, std::vector<Key>>> movedFields;
+        std::vector<double> ticksBuf;
+        for (const auto& f : src.fields) {
+            bool hasSel = false;
+            for (const auto& k : f.second) { if (selected.count(k.id)) { hasSel = true; break; } }
+            if (!hasSel) continue;
             const auto* spec = FindSpec(catalog, f.first); if (!spec) continue;
-            std::set<double> ticks;
-            for (auto& k : f.second) {
+            std::vector<Key> nextKeys = f.second;
+            ticksBuf.clear();
+            ticksBuf.reserve(nextKeys.size());
+            for (auto& k : nextKeys) {
                 if (selected.count(k.id)) {
                     k.tick = std::round(k.tick + dt);
                     if (k.tick < 0 || k.tick > INT32_MAX) return;
                     if (!spec->Stepped() && spec->type != ChannelType::Colour)
                         k.value.numbers[0] = (std::max)(spec->min, (std::min)(spec->max, k.value.numbers[0] + dv));
                 }
-                if (!ticks.insert(k.tick).second) return;
+                ticksBuf.push_back(k.tick);
             }
-            std::sort(f.second.begin(), f.second.end(), [](const Key& a, const Key& b) { return a.tick < b.tick; });
+            std::sort(ticksBuf.begin(), ticksBuf.end());
+            for (size_t i = 1; i < ticksBuf.size(); ++i) if (ticksBuf[i] == ticksBuf[i - 1]) return;
+            std::sort(nextKeys.begin(), nextKeys.end(), [](const Key& a, const Key& b) { return a.tick < b.tick; });
+            movedFields.emplace_back(f.first, std::move(nextKeys));
         }
-        data = std::move(pending); ++revision;
+        if (editing) data = before;
+        for (auto& mf : movedFields) data.fields[mf.first] = std::move(mf.second);
+        ++revision;
+    }
+    // Stretches or squeezes the spacing of the selected keys around `pivot` (1 leaves them alone), from
+    // where they were when the edit began. Keeps at least a tick between keys and stays off the keys
+    // that are not selected: a factor that would touch one is refused whole, as a move is.
+    void ScaleSelected(double pivot, double factor) {
+        if (selected.empty() || !std::isfinite(pivot) || !std::isfinite(factor) || factor <= 0) return;
+        const TrackData& src = editing ? before : data;
+        std::vector<std::pair<std::string, std::vector<Key>>> moved;
+        for (const auto& f : src.fields) {
+            std::vector<Key> keys = f.second;
+            bool any = false;
+            for (auto& k : keys) if (selected.count(k.id)) {
+                k.tick = std::round(pivot + (k.tick - pivot) * factor); any = true;
+                if (k.tick < 0 || k.tick > INT32_MAX) return;
+            }
+            if (!any) continue;
+            // Order must survive: the keys are ascending in src, so each has to stay past the one before.
+            for (size_t i = 1; i < keys.size(); ++i) if (keys[i].tick <= keys[i - 1].tick) return;
+            moved.emplace_back(f.first, std::move(keys));
+        }
+        if (editing) data = before;
+        for (auto& m : moved) data.fields[m.first] = std::move(m.second);
+        ++revision;
     }
 private:
     bool editing = false;
     TrackData before;
-    std::vector<TrackData> undo, redo;
+    struct Step { TrackData data; uint64_t stamp = 0; };
+    std::vector<Step> undo, redo;
 };
 } // namespace Filmmaker::SceneKeys

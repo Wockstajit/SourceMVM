@@ -78,6 +78,20 @@ void qspline_interp(
 	double q[4], double omega[3], double alpha[3]
 );
 
+struct Slew3QuatCoeffs
+{
+	double a[3][3];
+};
+
+void slew3_init_quat(
+	double dt, double dtheta, const double e[3], const double wi[3], const double wf[3],
+	Slew3QuatCoeffs & outCoeffs
+);
+
+void slew3_eval_quat(
+	const Slew3QuatCoeffs & coeffs, double t, double dt, const double qi[4], double q[4]
+);
+
 double getang(double qi[], double qf[], double e[]);
 
 // Vector3 /////////////////////////////////////////////////////////////////////
@@ -557,11 +571,11 @@ private:
 
 	void Free()
 	{
-		delete m_Build.X2;
+		delete [] m_Build.X2;
 		m_Build.X2 = 0;
-		delete m_Build.X;
+		delete [] m_Build.X;
 		m_Build.X = 0;
-		delete m_Build.T;
+		delete [] m_Build.T;
 		m_Build.T = 0;
 	}
 };
@@ -635,8 +649,7 @@ class CSCubicQuaternionInterpolation
 : public CInterpolation<Quaternion>
 {
 public:
-	// TODO: make thread safe.
-	/// <remarks>Currently NOT threadsafe (TODO), because of use of temporary static global variables (slew3_*).</remarks>
+	/// <remarks>Thread-safe after initial build; per-segment slew3 coefficients are precomputed on this instance.</remarks>
 	CSCubicQuaternionInterpolation(CInterpolationMapView<TMap, Quaternion> * view)
 	: CInterpolation<Quaternion>()
 	, m_View(view)
@@ -680,6 +693,7 @@ public:
 			m_Build.Q_dtheta = new double[n-1];
 			m_Build.Q_e = new double[n-1][3];
 			m_Build.Q_w = new double[n][3];
+			m_Build.Q_slew = new Slew3QuatCoeffs[n-1];
 
 			{
 				Quaternion QLast;
@@ -716,11 +730,24 @@ public:
 			double wi[3] = {0.0,0.0,0.0};
 			double wf[3] = {0.0,0.0,0.0};
 			qspline_init(n, 2, AFX_MATH_EPS, wi, wf, m_Build.T, m_Build.Q_y, m_Build.Q_h, m_Build.Q_dtheta, m_Build.Q_e, m_Build.Q_w);
+
+			for(int i = 0; i < n - 1; ++i)
+			{
+				slew3_init_quat(m_Build.Q_h[i], m_Build.Q_dtheta[i], m_Build.Q_e[i], m_Build.Q_w[i], m_Build.Q_w[i + 1], m_Build.Q_slew[i]);
+			}
 		}
 
-		double Q[4],dum1[4],dum2[4];
+		int klo = 0;
+		int khi = n - 1;
+		while(khi - klo > 1)
+		{
+			int k = (khi + klo) >> 1;
+			if(m_Build.T[k] > t) khi = k;
+			else klo = k;
+		}
 
-		qspline_interp(n, t, m_Build.T, m_Build.Q_y, m_Build.Q_h, m_Build.Q_dtheta, m_Build.Q_e, m_Build.Q_w, Q, dum1, dum2);
+		double Q[4];
+		slew3_eval_quat(m_Build.Q_slew[klo], t - m_Build.T[klo], m_Build.Q_h[klo], m_Build.Q_y[klo], Q);
 
 		return Quaternion(Q[3], Q[0], Q[1], Q[2]);
 	}
@@ -736,6 +763,7 @@ private:
 		double * Q_dtheta;
 		double (*Q_e)[3];
 		double (*Q_w)[3];
+		Slew3QuatCoeffs * Q_slew;
 
 		Build_s()
 		: T(0)
@@ -744,6 +772,7 @@ private:
 		, Q_dtheta(0)
 		, Q_e(0)
 		, Q_w(0)
+		, Q_slew(0)
 		{
 		}
 	} m_Build;
@@ -752,17 +781,19 @@ private:
 
 	void Free()
 	{
+		delete [] m_Build.Q_slew;
+		m_Build.Q_slew = 0;
 		delete [] m_Build.Q_w;
 		m_Build.Q_w = 0;
 		delete [] m_Build.Q_e;
 		m_Build.Q_e = 0;
-		delete m_Build.Q_dtheta;
+		delete [] m_Build.Q_dtheta;
 		m_Build.Q_dtheta = 0;
-		delete m_Build.Q_h;
+		delete [] m_Build.Q_h;
 		m_Build.Q_h = 0;
 		delete [] m_Build.Q_y;
 		m_Build.Q_y = 0;
-		delete m_Build.T;
+		delete [] m_Build.T;
 		m_Build.T = 0;
 	}
 };

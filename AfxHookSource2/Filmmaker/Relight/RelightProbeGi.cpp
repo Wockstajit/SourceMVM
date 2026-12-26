@@ -2,6 +2,7 @@
 #include "RelightProbes.h"
 #include "RelightReflectionFilter.h"
 #include "RelightProbeGiShaders.h"
+#include "RelightStainedGlass.h"
 #include "../Environment/EnvironmentShadowMaps.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
 #include "../Debug/MvmDebugLog.h"
@@ -49,16 +50,16 @@ struct State {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> work;
     ComPtr<ID3D11VertexShader> vs;ComPtr<ID3D11GeometryShader> gs;ComPtr<ID3D11PixelShader> staticPs;
-    ComPtr<ID3D11ComputeShader> inject,trace,shift,compose,reflect,reflectNorm,markVisible,carry;
-    ReflectionFilter reflectionFilter;bool reflectionFiltered=false,transportFiltered=false,transportResponsive=false;
+    ComPtr<ID3D11ComputeShader> inject,compactBricks,injectCompact,trace,shift,compose,reflect,reflectNorm,markVisible,carry;
+    ReflectionFilter reflectionFilter;bool reflectionFiltered=false,reflectionValid=false,transportFiltered=false,transportResponsive=false;
     // Live reflection cube (six faces, full mips) and its normalization row.
     ComPtr<ID3D11Texture2D> reflection;ComPtr<ID3D11ShaderResourceView> reflectionSrv;ComPtr<ID3D11UnorderedAccessView> reflectionUav;
     ComPtr<ID3D11Buffer> reflectionNorm;ComPtr<ID3D11UnorderedAccessView> reflectionNormUav;UINT reflectionMips=0;Vec3 reflectionOrigin{};
     ComPtr<ID3D11Texture2D> reflectionHistory;ComPtr<ID3D11ShaderResourceView> reflectionHistorySrv;
     ComPtr<ID3D11Buffer> reflectionNormHistory;ComPtr<ID3D11ShaderResourceView> reflectionNormHistorySrv;
     ComPtr<ID3D11InputLayout> layout;
-    ComPtr<ID3D11Buffer> params,draw,records,cb2,brickOffsets,brickRecords,visibleList,visibleDispatch;
-    ComPtr<ID3D11ShaderResourceView> visibleListSrv;ComPtr<ID3D11UnorderedAccessView> visibleListUav;
+    ComPtr<ID3D11Buffer> params,draw,records,cb2,brickOffsets,brickRecords,visibleList,visibleDispatch,occupiedBricks,occupiedDispatch;
+    ComPtr<ID3D11ShaderResourceView> visibleListSrv,occupiedBricksSrv;ComPtr<ID3D11UnorderedAccessView> visibleListUav,occupiedBricksUav;
     ComPtr<ID3D11ShaderResourceView> recordsSrv,brickOffsetsSrv,brickRecordsSrv;
     ComPtr<ID3D11RasterizerState> raster;
     ComPtr<ID3D11DepthStencilState> depth;
@@ -77,12 +78,13 @@ struct State {
     UINT staticTriangles=0,staticDone=0,updates=0;UINT staticDims[3]{};Vec3 staticLow{};
     std::shared_ptr<const Environment::OcclusionMesh> world,staticFailedWorld;
     ProbePacking packing{};Constants constants{};
-    GiRegion region{};bool hasRegion=false;
+    GiRegion region{};bool hasRegion=false,occupiedValid=false;
     UINT current=0;
-    uint64_t frame=~0ull,visibleFrame=~0ull,recordsKey=0;UINT recordCount=0;
+    uint64_t frame=~0ull,visibleFrame=~0ull,recordsKey=0,spatialKey=0;UINT recordCount=0,recordCapacity=0,brickRecordsCapacity=0;
     std::vector<LightRecord> uploadedRecords;
     bool ready=false,initialized=false,failed=false;
 } state;
+std::atomic<bool> g_probeGiTeardown{false};
 bool Buffer(UINT size,UINT bind,ComPtr<ID3D11Buffer>& out,const void* data=nullptr,UINT stride=0) {
     D3D11_BUFFER_DESC d{};d.ByteWidth=size;d.BindFlags=bind;d.Usage=data?D3D11_USAGE_IMMUTABLE:D3D11_USAGE_DEFAULT;
     d.StructureByteStride=stride;d.MiscFlags=stride?D3D11_RESOURCE_MISC_BUFFER_STRUCTURED:0;
@@ -110,12 +112,56 @@ bool Compile(const char* entry,const char* profile,ComPtr<ID3DBlob>& code) {
     MvmDebugLog_LinefAlways("relight.probe.gi","shader=%s failure=%s",entry,errors?static_cast<const char*>(errors->GetBufferPointer()):"compiler unavailable");
     return false;
 }
+bool EnsureReflectionResources() {
+    if(state.reflection&&state.reflectionSrv&&state.reflectionUav&&state.reflectionHistory&&state.reflectionHistorySrv&&
+       state.reflectionNorm&&state.reflectionNormUav&&state.reflectionNormHistory&&state.reflectionNormHistorySrv)return true;
+    auto d=state.device.Get();
+    if(!d)return false;
+    D3D11_TEXTURE2D_DESC t{};t.Width=t.Height=ReflectionSize;t.MipLevels=0;t.ArraySize=6;t.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+    t.SampleDesc.Count=1;t.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS|D3D11_BIND_RENDER_TARGET;
+    t.MiscFlags=D3D11_RESOURCE_MISC_TEXTURECUBE|D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    if(FAILED(d->CreateTexture2D(&t,nullptr,&state.reflection)))return false;
+    state.reflection->GetDesc(&t);state.reflectionMips=t.MipLevels;
+    // ReflectionCS only reads mip 0 of the previous capture; keep history to 1 mip.
+    D3D11_TEXTURE2D_DESC history=t;history.MipLevels=1;history.BindFlags=D3D11_BIND_SHADER_RESOURCE;history.MiscFlags=0;
+    D3D11_SHADER_RESOURCE_VIEW_DESC hv{};hv.Format=t.Format;hv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    hv.Texture2DArray.MipLevels=1;hv.Texture2DArray.ArraySize=6;
+    if(FAILED(d->CreateTexture2D(&history,nullptr,&state.reflectionHistory))||
+       FAILED(d->CreateShaderResourceView(state.reflectionHistory.Get(),&hv,&state.reflectionHistorySrv)))return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC v{};v.Format=t.Format;v.ViewDimension=D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
+    v.TextureCubeArray.MipLevels=t.MipLevels;v.TextureCubeArray.NumCubes=1;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC u{};u.Format=t.Format;u.ViewDimension=D3D11_UAV_DIMENSION_TEXTURE2DARRAY;u.Texture2DArray.ArraySize=6;
+    if(FAILED(d->CreateShaderResourceView(state.reflection.Get(),&v,&state.reflectionSrv))||
+       FAILED(d->CreateUnorderedAccessView(state.reflection.Get(),&u,&state.reflectionUav)))return false;
+    D3D11_BUFFER_DESC b{};b.ByteWidth=16;b.BindFlags=D3D11_BIND_UNORDERED_ACCESS;b.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ru{};ru.Format=DXGI_FORMAT_R32_TYPELESS;ru.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
+    ru.Buffer.NumElements=4;ru.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;
+    if(FAILED(d->CreateBuffer(&b,nullptr,&state.reflectionNorm))||
+       FAILED(d->CreateUnorderedAccessView(state.reflectionNorm.Get(),&ru,&state.reflectionNormUav)))return false;
+    b.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SHADER_RESOURCE_VIEW_DESC nv{};nv.Format=DXGI_FORMAT_R32_TYPELESS;nv.ViewDimension=D3D11_SRV_DIMENSION_BUFFEREX;
+    nv.BufferEx.NumElements=4;nv.BufferEx.Flags=D3D11_BUFFEREX_SRV_FLAG_RAW;
+    if(FAILED(d->CreateBuffer(&b,nullptr,&state.reflectionNormHistory))||
+       FAILED(d->CreateShaderResourceView(state.reflectionNormHistory.Get(),&nv,&state.reflectionNormHistorySrv)))return false;
+    state.reflectionValid=false;
+    return true;
+}
+void ReleaseReflectionResources() {
+    if(!state.reflection&&!state.reflectionFilter.Initialized()&&!state.reflectionNorm&&!state.cameraReadback)return;
+    state.reflection.Reset();state.reflectionSrv.Reset();state.reflectionUav.Reset();
+    state.reflectionHistory.Reset();state.reflectionHistorySrv.Reset();
+    state.reflectionNorm.Reset();state.reflectionNormUav.Reset();
+    state.reflectionNormHistory.Reset();state.reflectionNormHistorySrv.Reset();
+    state.cameraReadback.Reset();state.cameraReadPending=false;
+    state.reflectionFilter.Reset();
+    state.reflectionMips=0;state.reflectionFiltered=false;state.reflectionValid=false;
+}
 bool Initialize() {
     if(state.initialized)return true;if(state.failed)return false;state.failed=true;
-    ComPtr<ID3DBlob> vs,gs,staticPs,inject,trace,shift,compose,reflect,reflectNorm,markVisible,carry;
+    ComPtr<ID3DBlob> vs,gs,staticPs,inject,compactBricks,injectCompact,trace,shift,compose,reflect,reflectNorm,markVisible,carry;
     if(!Compile("VoxelVS","vs_5_0",vs)||!Compile("VoxelGS","gs_5_0",gs)||!Compile("VoxelStaticPS","ps_5_0",staticPs)||
-       !Compile("InjectCS","cs_5_0",inject)||!Compile("ProbeCS","cs_5_0",trace)||
-       !Compile("ShiftCS","cs_5_0",shift)||!Compile("ComposeCS","cs_5_0",compose)||
+       !Compile("InjectCS","cs_5_0",inject)||!Compile("CompactBricksCS","cs_5_0",compactBricks)||!Compile("InjectCompactCS","cs_5_0",injectCompact)||
+       !Compile("ProbeCS","cs_5_0",trace)||!Compile("ShiftCS","cs_5_0",shift)||!Compile("ComposeCS","cs_5_0",compose)||
        !Compile("ReflectionCS","cs_5_0",reflect)||!Compile("ReflectionNormCS","cs_5_0",reflectNorm)||!Compile("MarkVisibleCS","cs_5_0",markVisible)||
        !Compile("CarryCS","cs_5_0",carry))return false;
     auto d=state.device.Get();
@@ -124,6 +170,8 @@ bool Initialize() {
        FAILED(d->CreateGeometryShader(gs->GetBufferPointer(),gs->GetBufferSize(),nullptr,&state.gs))||
        FAILED(d->CreatePixelShader(staticPs->GetBufferPointer(),staticPs->GetBufferSize(),nullptr,&state.staticPs))||
        FAILED(d->CreateComputeShader(inject->GetBufferPointer(),inject->GetBufferSize(),nullptr,&state.inject))||
+       FAILED(d->CreateComputeShader(compactBricks->GetBufferPointer(),compactBricks->GetBufferSize(),nullptr,&state.compactBricks))||
+       FAILED(d->CreateComputeShader(injectCompact->GetBufferPointer(),injectCompact->GetBufferSize(),nullptr,&state.injectCompact))||
        FAILED(d->CreateComputeShader(trace->GetBufferPointer(),trace->GetBufferSize(),nullptr,&state.trace))||
        FAILED(d->CreateComputeShader(shift->GetBufferPointer(),shift->GetBufferSize(),nullptr,&state.shift))||
        FAILED(d->CreateComputeShader(compose->GetBufferPointer(),compose->GetBufferSize(),nullptr,&state.compose))||
@@ -148,35 +196,6 @@ bool Initialize() {
        !Texture(state.distance[1],Probes,Probes,Probes*6,DXGI_FORMAT_R16G16B16A16_FLOAT)||
        !Texture(state.composed,Probes,Probes,Probes*6,DXGI_FORMAT_R16G16B16A16_FLOAT)||
        !Texture(state.visibleMask,Probes,Probes,Probes,DXGI_FORMAT_R32_UINT))return false;
-    // Allocation/compiler failure keeps the existing cube and diffuse GI available.
-    state.reflectionFilter.Initialize(d,ReflectionSize);
-    {
-        D3D11_TEXTURE2D_DESC t{};t.Width=t.Height=ReflectionSize;t.MipLevels=0;t.ArraySize=6;t.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
-        t.SampleDesc.Count=1;t.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS|D3D11_BIND_RENDER_TARGET;
-        t.MiscFlags=D3D11_RESOURCE_MISC_TEXTURECUBE|D3D11_RESOURCE_MISC_GENERATE_MIPS;
-        if(FAILED(d->CreateTexture2D(&t,nullptr,&state.reflection)))return false;
-        state.reflection->GetDesc(&t);state.reflectionMips=t.MipLevels;
-        D3D11_TEXTURE2D_DESC history=t;history.BindFlags=D3D11_BIND_SHADER_RESOURCE;history.MiscFlags=0;
-        D3D11_SHADER_RESOURCE_VIEW_DESC hv{};hv.Format=t.Format;hv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-        hv.Texture2DArray.MipLevels=1;hv.Texture2DArray.ArraySize=6;
-        if(FAILED(d->CreateTexture2D(&history,nullptr,&state.reflectionHistory))||
-           FAILED(d->CreateShaderResourceView(state.reflectionHistory.Get(),&hv,&state.reflectionHistorySrv)))return false;
-        D3D11_SHADER_RESOURCE_VIEW_DESC v{};v.Format=t.Format;v.ViewDimension=D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
-        v.TextureCubeArray.MipLevels=t.MipLevels;v.TextureCubeArray.NumCubes=1;
-        D3D11_UNORDERED_ACCESS_VIEW_DESC u{};u.Format=t.Format;u.ViewDimension=D3D11_UAV_DIMENSION_TEXTURE2DARRAY;u.Texture2DArray.ArraySize=6;
-        if(FAILED(d->CreateShaderResourceView(state.reflection.Get(),&v,&state.reflectionSrv))||
-           FAILED(d->CreateUnorderedAccessView(state.reflection.Get(),&u,&state.reflectionUav)))return false;
-        D3D11_BUFFER_DESC b{};b.ByteWidth=16;b.BindFlags=D3D11_BIND_UNORDERED_ACCESS;b.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
-        D3D11_UNORDERED_ACCESS_VIEW_DESC ru{};ru.Format=DXGI_FORMAT_R32_TYPELESS;ru.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
-        ru.Buffer.NumElements=4;ru.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;
-        if(FAILED(d->CreateBuffer(&b,nullptr,&state.reflectionNorm))||
-           FAILED(d->CreateUnorderedAccessView(state.reflectionNorm.Get(),&ru,&state.reflectionNormUav)))return false;
-        b.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SHADER_RESOURCE_VIEW_DESC nv{};nv.Format=DXGI_FORMAT_R32_TYPELESS;nv.ViewDimension=D3D11_SRV_DIMENSION_BUFFEREX;
-        nv.BufferEx.NumElements=4;nv.BufferEx.Flags=D3D11_BUFFEREX_SRV_FLAG_RAW;
-        if(FAILED(d->CreateBuffer(&b,nullptr,&state.reflectionNormHistory))||
-           FAILED(d->CreateShaderResourceView(state.reflectionNormHistory.Get(),&nv,&state.reflectionNormHistorySrv)))return false;
-    }
     {
         D3D11_BUFFER_DESC list{};list.ByteWidth=16+Probes*Probes*Probes*4;
         list.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;
@@ -190,6 +209,21 @@ bool Initialize() {
            FAILED(d->CreateShaderResourceView(state.visibleList.Get(),&srv,&state.visibleListSrv))||
            FAILED(d->CreateUnorderedAccessView(state.visibleList.Get(),&uav,&state.visibleListUav))||
            FAILED(d->CreateBuffer(&args,nullptr,&state.visibleDispatch)))return false;
+    }
+    {
+        constexpr UINT totalBricks=GiBrickResolution*GiBrickResolution*GiBrickResolution;
+        D3D11_BUFFER_DESC list{};list.ByteWidth=16+totalBricks*4;
+        list.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;
+        list.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=DXGI_FORMAT_R32_TYPELESS;srv.ViewDimension=D3D11_SRV_DIMENSION_BUFFEREX;
+        srv.BufferEx.NumElements=list.ByteWidth/4;srv.BufferEx.Flags=D3D11_BUFFEREX_SRV_FLAG_RAW;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uav{};uav.Format=srv.Format;uav.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
+        uav.Buffer.NumElements=list.ByteWidth/4;uav.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;
+        D3D11_BUFFER_DESC args{};args.ByteWidth=12;args.MiscFlags=D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+        if(FAILED(d->CreateBuffer(&list,nullptr,&state.occupiedBricks))||
+           FAILED(d->CreateShaderResourceView(state.occupiedBricks.Get(),&srv,&state.occupiedBricksSrv))||
+           FAILED(d->CreateUnorderedAccessView(state.occupiedBricks.Get(),&uav,&state.occupiedBricksUav))||
+           FAILED(d->CreateBuffer(&args,nullptr,&state.occupiedDispatch)))return false;
     }
     D3D11_RASTERIZER_DESC raster{};raster.FillMode=D3D11_FILL_SOLID;raster.CullMode=D3D11_CULL_NONE;
     D3D11_DEPTH_STENCIL_DESC depth{};
@@ -359,22 +393,83 @@ void SetRegion(const GiRegion& region) {
     // A constant buffer can only be updated whole: a partial UpdateSubresource box is invalid for
     // one and is dropped, which had left cb2 all zeros, so every probe-lit program (props, the
     // first-person weapon and hands) read zero ambient and zero bounce and rendered black.
-    static std::array<ProbeRow,3600> rows{};rows.fill({});
+    static std::array<ProbeRow,3600> rows{};
     std::copy(state.packing.volume.begin(),state.packing.volume.end(),rows.begin());
     state.work->UpdateSubresource(state.cb2.Get(),0,nullptr,rows.data(),0,0);
     state.region=region;
 }
-bool Rebin(const std::vector<LightRecord>& records) {
+bool Rebin(ID3D11DeviceContext* work,const std::vector<LightRecord>& records) {
     const auto bricks=BinGiLights(records,state.region);
-    return Structured(UINT(bricks.offsets.size()),4,bricks.offsets.data(),state.brickOffsets,state.brickOffsetsSrv)&&
-           Structured(UINT(bricks.records.size()),4,bricks.records.data(),state.brickRecords,state.brickRecordsSrv);
+    if(!state.brickOffsets&&!Structured(UINT(bricks.offsets.size()),4,nullptr,state.brickOffsets,state.brickOffsetsSrv))return false;
+    work->UpdateSubresource(state.brickOffsets.Get(),0,nullptr,bricks.offsets.data(),0,0);
+    const UINT needed=UINT(bricks.records.size());
+    if(!state.brickRecords||state.brickRecordsCapacity<needed){
+        const UINT cap=(std::max)(needed,state.brickRecordsCapacity?state.brickRecordsCapacity*2u:256u);
+        if(!Structured(cap,4,nullptr,state.brickRecords,state.brickRecordsSrv))return false;
+        state.brickRecordsCapacity=cap;
+    }
+    const D3D11_BOX recBox{0,0,0,needed*4,1,1};
+    work->UpdateSubresource(state.brickRecords.Get(),0,&recBox,bricks.records.data(),0,0);
+    return true;
+}
+void RecordCompose(ID3D11DeviceContext* work,ID3D11Buffer* cb,const Scene& scene) {
+    GPU_PASS_SCOPE(work,"gi: compose");
+    work->CSSetConstantBuffers(0,1,&cb);
+    auto input=state.history[state.current].srv.Get();work->CSSetShaderResources(5,1,&input);
+    // The filter follows the same relocated origins as tracing and visibility.
+    auto distances=state.distance[state.current].srv.Get();work->CSSetShaderResources(15,1,&distances);
+    auto staticVoxels=state.staticVoxels.srv.Get();
+    work->CSSetShaderResources(0,1,&staticVoxels);
+    auto output=state.composed.uav.Get();work->CSSetUnorderedAccessViews(5,1,&output,nullptr);
+    work->CSSetShader(state.compose.Get(),nullptr,0);work->Dispatch(Probes/8,Probes/8,Probes);
+    Unbind(work);
+    // Diagnostic 3: the traced volume's layout and bindings with constant contents.
+    if(scene.probeCheck==3){const float constant[4]{.5f,.5f,.5f,1};work->ClearUnorderedAccessViewFloat(state.composed.uav.Get(),constant);}
+}
+void RecordReflectionNorm(ID3D11DeviceContext* work,ID3D11Buffer* cb,ID3D11SamplerState* sampler,bool copyHistory) {
+    if(copyHistory)work->CopyResource(state.reflectionNormHistory.Get(),state.reflectionNorm.Get());
+    work->CSSetConstantBuffers(0,1,&cb);work->CSSetSamplers(0,1,&sampler);
+    auto composed=state.composed.srv.Get();work->CSSetShaderResources(13,1,&composed);
+    auto oldNorm=state.reflectionNormHistorySrv.Get();work->CSSetShaderResources(21,1,&oldNorm);
+    auto norm=state.reflectionNormUav.Get();work->CSSetUnorderedAccessViews(7,1,&norm,nullptr);
+    work->CSSetShader(state.reflectNorm.Get(),nullptr,0);work->Dispatch(1,1,1);
+    ID3D11ShaderResourceView* none=nullptr;work->CSSetShaderResources(13,1,&none);
+    Unbind(work);
+}
+void RecordReflections(ID3D11DeviceContext* work,ID3D11Buffer* cb,ID3D11SamplerState* sampler,const Scene& scene,bool useHistory) {
+    if(!EnsureReflectionResources())return;
+    GPU_PASS_SCOPE(work,"gi: reflection capture");
+    work->CSSetConstantBuffers(0,1,&cb);work->CSSetSamplers(0,1,&sampler);
+    ID3D11ShaderResourceView* srvs[5]{nullptr,nullptr,nullptr,state.radiance.srv.Get(),state.direction.srv.Get()};
+    if(useHistory){
+        for(UINT face=0;face<6;++face)
+            work->CopySubresourceRegion(state.reflectionHistory.Get(),face,0,0,0,state.reflection.Get(),face*state.reflectionMips,nullptr);
+        work->CopyResource(state.reflectionNormHistory.Get(),state.reflectionNorm.Get());
+    }
+    auto history=state.reflectionHistorySrv.Get();work->CSSetShaderResources(20,1,&history);
+    auto oldNorm=state.reflectionNormHistorySrv.Get();work->CSSetShaderResources(21,1,&oldNorm);
+    work->CSSetShaderResources(0,5,srvs);
+    auto backInput=state.backRadiance.srv.Get();work->CSSetShaderResources(19,1,&backInput);
+    auto output=state.reflectionUav.Get();work->CSSetUnorderedAccessViews(6,1,&output,nullptr);
+    work->CSSetShader(state.reflect.Get(),nullptr,0);work->Dispatch((ReflectionSize+7)/8,(ReflectionSize+7)/8,6);
+    Unbind(work);
+    work->GenerateMips(state.reflectionSrv.Get());
+    if(scene.filteredReflections){
+        if(!state.reflectionFilter.Initialized())state.reflectionFilter.Initialize(state.device.Get(),ReflectionSize);
+        state.reflectionFiltered=state.reflectionFilter.Apply(work,state.reflection.Get(),state.reflectionSrv.Get());
+    }else state.reflectionFiltered=false;
+    RecordReflectionNorm(work,cb,sampler,false);
+    state.reflectionValid=true;
 }
 ProbeBinding CurrentBinding(const Scene& scene,Vec3 low,Vec3 high) {
     const auto neutral=NeutralProbe(state.device.Get(),low,high);
     ProbeBinding out{state.cb2.Get(),state.composed.srv.Get(),neutral.sunOcclusion,state.packing,state.receiverSampler.Get()};
     out.distance=state.distance[state.current].srv.Get();
-    if(scene.reflections>0){out.reflection=state.reflectionFiltered?state.reflectionFilter.View():state.reflectionSrv.Get();out.reflectionNorm=state.reflectionNorm.Get();
-        out.reflectionMips=state.reflectionMips;out.reflectionOrigin=state.reflectionOrigin;}
+    if(scene.reflections>0&&state.reflectionValid&&state.reflectionSrv){
+        out.reflection=state.reflectionFiltered&&state.reflectionFilter.View()?state.reflectionFilter.View():state.reflectionSrv.Get();
+        out.reflectionNorm=state.reflectionNorm.Get();
+        out.reflectionMips=state.reflectionMips;out.reflectionOrigin=state.reflectionOrigin;
+    }
     return out;
 }
 
@@ -390,7 +485,6 @@ void MarkVisibleProbeGi(ID3D11DeviceContext* immediate,
     state.constants.ground[1]=4;Upload(work);
     auto cb=state.params.Get();work->CSSetConstantBuffers(0,1,&cb);
     const UINT zero[4]{};work->ClearUnorderedAccessViewUint(state.visibleMask.uav.Get(),zero);
-    work->ClearUnorderedAccessViewUint(state.visibleListUav.Get(),zero);
     const UINT args[4]{0,6,1,0};const D3D11_BOX header{0,0,0,16,1,1};
     work->UpdateSubresource(state.visibleList.Get(),0,&header,args,0,0);
     auto listOutput=state.visibleListUav.Get();work->CSSetUnorderedAccessViews(7,1,&listOutput,nullptr);
@@ -411,11 +505,17 @@ void MarkVisibleProbeGi(ID3D11DeviceContext* immediate,
         MvmDebugLog_LinefAlways("relight.probe.gi.visible","frame=%llu depth=%ux%u stride=2 priority=next-frame region=(%.0f %.0f %.0f)",
             frame,width,height,state.region.low.x,state.region.low.y,state.region.low.z);}}
 }
-void EndProbeGi(){state=State{};}
+void RequestProbeGiTeardown(){g_probeGiTeardown.store(true,std::memory_order_release);}
+void ServiceProbeGiTeardown(){if(g_probeGiTeardown.exchange(false,std::memory_order_acq_rel))EndProbeGi();}
+void EndProbeGi(){g_probeGiTeardown.store(false,std::memory_order_relaxed);state=State{};}
 ProbeBinding PrepareProbeGi(ID3D11Device* device,ID3D11DeviceContext* immediate,
     const std::shared_ptr<const Environment::OcclusionMesh>& world,const Scene& scene,
     const std::vector<LightRecord>& records,ID3D11ShaderResourceView* shadow,ID3D11SamplerState* comparison,uint64_t frame,unsigned residentStaticLights,Vec3 camera,ID3D11ShaderResourceView* glassCookies,Vec3 viewForward) {
+    if(g_probeGiTeardown.exchange(false,std::memory_order_acq_rel))EndProbeGi();
     if(state.device.Get()!=device){EndProbeGi();state.device=device;}
+    if(!scene.screenGi)EndScreenGi();
+    if(!(scene.stainedGlass>0))EndStainedGlass();
+    if(!(scene.reflections>0))ReleaseReflectionResources();
     if(g_unboundedProbeBox!=(scene.probeCheck==4)){g_unboundedProbeBox=scene.probeCheck==4;state.hasRegion=false;}
     if(!world||records.empty()||!Initialize()||!StaticGeometry(world,immediate))return {};
     if(state.frame!=frame) {
@@ -455,45 +555,95 @@ ProbeBinding PrepareProbeGi(ID3D11Device* device,ID3D11DeviceContext* immediate,
         }
         // Region: follows the camera in whole-probe steps; the history moves with it.
         const auto region=ViewGiRegion(camera,viewForward);
+        const bool regionChanged=!state.hasRegion||!(region==state.region);
         const uint64_t authored=ProbeLightingKey(scene);
         const bool authoredChanged=authored!=state.authoredKey;
         if(authoredChanged){state.authoredKey=authored;state.fastHistoryUntil=state.updates+EditedProbeFrames;}
         const uint64_t lighting=authored^(uint64_t(residentStaticLights)<<32)^(uint64_t(records.size())<<48);
-        bool rebin=lighting!=state.recordsKey||!state.brickOffsets;
-        const bool resized=!state.records||state.recordCount!=records.size();
+        const bool lightingChanged=lighting!=state.recordsKey;
+        const uint64_t spatialKey=GiLightSpatialKey(records,region);
+        bool rebin=regionChanged||spatialKey!=state.spatialKey||!state.brickOffsets;
+        const bool needGrow=!state.records||state.recordCapacity<records.size();
         // Camera-dependent shadow budgets can move a light to another atlas tile
         // without changing any authored setting or the number of records.
         const bool changed=state.uploadedRecords.size()!=records.size()||
             std::memcmp(state.uploadedRecords.data(),records.data(),records.size()*sizeof(LightRecord))!=0;
         const bool cameraChanged=Dot(camera-state.transportCamera,camera-state.transportCamera)>1e-6f;
         const bool twoSided=ProbeTwoSidedVoxels.load(std::memory_order_relaxed);
-        const bool presentationChanged=scene.bounce!=state.transportBounce||scene.reflections!=state.transportReflections||
-            scene.bounceSteps!=state.transportSteps||scene.probeCheck!=state.transportDiagnostic||scene.filteredReflections!=state.transportFiltered||scene.responsiveReflections!=state.transportResponsive||
-            twoSided!=state.transportTwoSided;
-        if(rebin||changed||cameraChanged||presentationChanged)state.stableTransportFrames=0;
-        state.transportCamera=camera;
-        state.transportBounce=scene.bounce;state.transportReflections=scene.reflections;
-        state.transportFiltered=scene.filteredReflections;
-        state.transportResponsive=scene.responsiveReflections;
-        state.transportSteps=scene.bounceSteps;state.transportDiagnostic=scene.probeCheck;state.transportTwoSided=twoSided;
-        if(resized||changed){
-            if(resized&&!Structured(UINT(records.size()),sizeof(LightRecord),nullptr,state.records,state.recordsSrv))return {};
-            work->UpdateSubresource(state.records.Get(),0,nullptr,records.data(),0,0);
+        const bool transportChanged=regionChanged||lightingChanged||rebin||changed||cameraChanged||
+            scene.bounceSteps!=state.transportSteps||twoSided!=state.transportTwoSided||
+            (scene.probeCheck==4)!=(state.transportDiagnostic==4);
+        const bool reflectionSettingsChanged=scene.responsiveReflections!=state.transportResponsive;
+        if(needGrow||changed){
+            if(needGrow){
+                const UINT cap=(std::max)(UINT(records.size()),state.recordCapacity?state.recordCapacity*2u:64u);
+                if(!Structured(cap,sizeof(LightRecord),nullptr,state.records,state.recordsSrv))return {};
+                state.recordCapacity=cap;
+            }
+            const D3D11_BOX recBox{0,0,0,UINT(records.size()*sizeof(LightRecord)),1,1};
+            work->UpdateSubresource(state.records.Get(),0,&recBox,records.data(),0,0);
             state.uploadedRecords=records;state.recordCount=UINT(records.size());
             if(MvmDebugLog_Active()){static ULONGLONG last=0;const auto now=GetTickCount64();if(now-last>=3000){last=now;
                 MvmDebugLog_LinefAlways("relight.probe.gi.records","count=%u resized=%u contentChanged=%u authoredChanged=%u",
-                    state.recordCount,unsigned(resized),unsigned(changed),unsigned(lighting!=state.recordsKey));}}
+                    state.recordCount,unsigned(needGrow),unsigned(changed),unsigned(lightingChanged));}}
         }
         state.recordsKey=lighting;
-        const bool regionChanged=!state.hasRegion||!(region==state.region);
-        if(!regionChanged&&state.ready&&state.stableTransportFrames>=StableTransportFrames){
+        if(!transportChanged&&state.ready&&state.stableTransportFrames>=StableTransportFrames){
+            // Display-only changes (bounce gain, reflection strength/toggle, filter toggle, probeCheck==3)
+            // never invalidate settled recursive transport; run only the minimal display pass needed.
+            const bool needCompose=scene.bounce!=state.transportBounce||scene.probeCheck!=state.transportDiagnostic;
+            const bool wantReflections=scene.reflections>0;
+            const bool needReflectCapture=wantReflections&&(!state.reflectionValid||reflectionSettingsChanged);
+            const bool needReflectFilter=wantReflections&&scene.filteredReflections&&!state.reflectionFiltered&&!needReflectCapture&&state.reflectionValid;
+            const bool needReflectNorm=wantReflections&&needCompose&&!needReflectCapture&&state.reflectionValid;
+            if(wantReflections&&!scene.filteredReflections)state.reflectionFiltered=false;
+            state.transportBounce=scene.bounce;state.transportReflections=scene.reflections;
+            state.transportFiltered=scene.filteredReflections;state.transportResponsive=scene.responsiveReflections;
+            state.transportDiagnostic=scene.probeCheck;
+            if(needCompose||needReflectCapture||needReflectFilter||needReflectNorm){
+                auto cb=state.params.Get();auto sampler=state.sampler.Get();
+                if(needCompose){
+                    state.constants.giInfo[3]=scene.bounce;
+                    Upload(work);
+                    RecordCompose(work,cb,scene);
+                }
+                if(needReflectCapture){
+                    const auto update=PlanReflectionUpdate(camera,state.reflectionOrigin,state.ready&&state.reflectionValid,
+                        true,scene.responsiveReflections);
+                    state.constants.reflectionHistory={update.historyWeight,0,0,0};
+                    state.reflectionOrigin=update.origin;
+                    state.constants.reflection={update.origin.x,update.origin.y,update.origin.z,float(ReflectionSize)};
+                    Upload(work);
+                    RecordReflections(work,cb,sampler,scene,update.historyWeight>0.f);
+                }else{
+                    if(needReflectFilter){
+                        if(!state.reflectionFilter.Initialized())state.reflectionFilter.Initialize(state.device.Get(),ReflectionSize);
+                        state.reflectionFiltered=state.reflectionFilter.Apply(work,state.reflection.Get(),state.reflectionSrv.Get());
+                    }
+                    if(needReflectNorm){
+                        state.constants.reflectionHistory={0,0,0,0};
+                        Upload(work);
+                        RecordReflectionNorm(work,cb,sampler,false);
+                    }
+                }
+                ComPtr<ID3D11CommandList> commands;
+                if(SUCCEEDED(work->FinishCommandList(FALSE,&commands))){
+                    GPU_PASS_SCOPE(immediate,"gi (display update)");
+                    immediate->ExecuteCommandList(commands.Get(),TRUE);
+                }
+            }
             if(MvmDebugLog_Active()){static ULONGLONG last=0;const auto now=GetTickCount64();if(now-last>=3000){last=now;
                 MvmDebugLog_LinefAlways("relight.probe.gi.cache","reused=1 settledFrames=%u camera=(%.1f %.1f %.1f) authored=%llu",
                     state.stableTransportFrames,camera.x,camera.y,camera.z,state.authoredKey);}}
             DumpProbeVolumes(device,immediate);
             return CurrentBinding(scene,world->low,world->high);
         }
-        if(regionChanged)state.stableTransportFrames=0;
+        if(transportChanged)state.stableTransportFrames=0;
+        state.transportCamera=camera;
+        state.transportBounce=scene.bounce;state.transportReflections=scene.reflections;
+        state.transportFiltered=scene.filteredReflections;
+        state.transportResponsive=scene.responsiveReflections;
+        state.transportSteps=scene.bounceSteps;state.transportDiagnostic=scene.probeCheck;state.transportTwoSided=twoSided;
         if(regionChanged){
             if(state.hasRegion){
                 const auto moved=GiProbeShift(state.region,region);
@@ -510,9 +660,12 @@ ProbeBinding PrepareProbeGi(ID3D11Device* device,ID3D11DeviceContext* immediate,
                 const float unknown[4]{0,0,0,-1};work->ClearUnorderedAccessViewFloat(state.history[state.current].uav.Get(),unknown);
                 const float empty[4]{};work->ClearUnorderedAccessViewFloat(state.distance[state.current].uav.Get(),empty);
             }
-            SetRegion(region);state.hasRegion=true;rebin=true;
+            SetRegion(region);state.hasRegion=true;state.occupiedValid=false;rebin=true;
         }
-        if(rebin&&!Rebin(records))return {};
+        if(rebin){
+            if(!Rebin(work,records))return {};
+            state.spatialKey=spatialKey;
+        }
         const auto skyRadiance=SkyAmbient(scene,scene.indirect);
         state.constants.sky={skyRadiance.x,skyRadiance.y,skyRadiance.z,0};
         // Prioritize retained visible cages in this frame's single transport snapshot.
@@ -526,8 +679,8 @@ ProbeBinding PrepareProbeGi(ID3D11Device* device,ID3D11DeviceContext* immediate,
         state.constants.probeInfo={float(edited?EditedProbeSlicesPerFrame:ProbeSlicesPerFrame),HistoryBlend,GiFeedbackGain,edited?1.f:0.f};
         state.constants.voxelTarget={region.low.x,region.low.y,region.low.z,region.size};
         state.constants.voxelDims={float(Voxels),float(Voxels),float(Voxels),0};
-        const auto update=PlanReflectionUpdate(camera,state.reflectionOrigin,state.ready,
-            authoredChanged||presentationChanged,scene.responsiveReflections);
+        const auto update=PlanReflectionUpdate(camera,state.reflectionOrigin,state.ready&&state.reflectionValid,
+            authoredChanged||reflectionSettingsChanged,scene.responsiveReflections);
         state.constants.reflectionHistory={update.historyWeight,0,0,0};
         state.reflectionOrigin=update.origin;
         const auto capture=state.reflectionOrigin;
@@ -542,6 +695,24 @@ ProbeBinding PrepareProbeGi(ID3D11Device* device,ID3D11DeviceContext* immediate,
         // crossing coarse cells must not change probe visibility or the reflection capture.
         auto cb=state.params.Get();work->CSSetConstantBuffers(0,1,&cb);
         auto sampler=state.sampler.Get();work->CSSetSamplers(0,1,&sampler);work->CSSetSamplers(1,1,&comparison);
+        if(!state.occupiedValid){
+            // Static map occupancy only changes when the region shifts: clear empty voxels once and build
+            // the compact occupied-brick list so per-frame injection skips empty air completely.
+            const UINT initArgs[4]{0,8,1,0};const D3D11_BOX headerBox{0,0,0,16,1,1};
+            work->UpdateSubresource(state.occupiedBricks.Get(),0,&headerBox,initArgs,0,0);
+            auto staticSrv=state.staticVoxels.srv.Get();work->CSSetShaderResources(0,1,&staticSrv);
+            ID3D11UnorderedAccessView* uavs[]{state.radiance.uav.Get(),state.direction.uav.Get()};
+            work->CSSetUnorderedAccessViews(1,2,uavs,nullptr);
+            ID3D11UnorderedAccessView* extra[]{state.backRadiance.uav.Get(),state.occupiedBricksUav.Get()};
+            work->CSSetUnorderedAccessViews(6,2,extra,nullptr);
+            work->CSSetShader(state.compactBricks.Get(),nullptr,0);
+            const D3D11_BOX dispatchBox{0,0,0,12,1,1};
+            {GPU_PASS_SCOPE(work,"gi: compact bricks");
+             work->Dispatch(Voxels/8,Voxels/8,Voxels/8);
+             Unbind(work);
+             work->CopySubresourceRegion(state.occupiedDispatch.Get(),0,0,0,0,state.occupiedBricks.Get(),0,&dispatchBox);}
+            state.occupiedValid=true;
+        }
         // Each iteration injects the preceding probe solution and traces another
         // disjoint set of probe slices. Generate reflection mips after the final
         // injection and compose once; the one-step default retains its cost.
@@ -559,11 +730,12 @@ ProbeBinding PrepareProbeGi(ID3D11Device* device,ID3D11DeviceContext* immediate,
             work->CSSetShaderResources(0,10,srvs);
             work->CSSetShaderResources(14,1,&glassCookies);
             auto distances=state.distance[state.current].srv.Get();work->CSSetShaderResources(15,1,&distances);
+            auto bricksSrv=state.occupiedBricksSrv.Get();work->CSSetShaderResources(18,1,&bricksSrv);
             ID3D11UnorderedAccessView* uavs[]{state.radiance.uav.Get(),state.direction.uav.Get()};
             auto backOutput=state.backRadiance.uav.Get();work->CSSetUnorderedAccessViews(6,1,&backOutput,nullptr);
-            work->CSSetUnorderedAccessViews(1,2,uavs,nullptr);work->CSSetShader(state.inject.Get(),nullptr,0);
+            work->CSSetUnorderedAccessViews(1,2,uavs,nullptr);work->CSSetShader(state.injectCompact.Get(),nullptr,0);
             GPU_PASS_SCOPE(work,"gi: inject");
-            work->Dispatch(Voxels/8,Voxels/8,Voxels);
+            work->DispatchIndirect(state.occupiedDispatch.Get(),0);
             Unbind(work);
             // Surface rays share exact-cell occupancy and face radiance. Roughness
             // filtering belongs to the reflection cube's mip chain, not wall opacity.
@@ -608,44 +780,8 @@ ProbeBinding PrepareProbeGi(ID3D11Device* device,ID3D11DeviceContext* immediate,
             Unbind(work);state.current=next;
         }
         }
-        {
-            GPU_PASS_SCOPE(work,"gi: compose");
-            work->CSSetConstantBuffers(0,1,&cb);
-            auto input=state.history[state.current].srv.Get();work->CSSetShaderResources(5,1,&input);
-            // The filter follows the same relocated origins as tracing and visibility.
-            auto distances=state.distance[state.current].srv.Get();work->CSSetShaderResources(15,1,&distances);
-            auto staticVoxels=state.staticVoxels.srv.Get();
-            work->CSSetShaderResources(0,1,&staticVoxels);
-            auto output=state.composed.uav.Get();work->CSSetUnorderedAccessViews(5,1,&output,nullptr);
-            work->CSSetShader(state.compose.Get(),nullptr,0);work->Dispatch(Probes/8,Probes/8,Probes);
-            Unbind(work);
-            // Diagnostic 3: the traced volume's layout and bindings with constant contents.
-            if(scene.probeCheck==3){const float constant[4]{.5f,.5f,.5f,1};work->ClearUnorderedAccessViewFloat(state.composed.uav.Get(),constant);}
-        }
-        if(scene.reflections>0){
-            GPU_PASS_SCOPE(work,"gi: reflection capture");
-            // Capture and normalization use the same origin and history decision.
-            work->CSSetConstantBuffers(0,1,&cb);work->CSSetSamplers(0,1,&sampler);
-            ID3D11ShaderResourceView* srvs[5]{nullptr,nullptr,nullptr,state.radiance.srv.Get(),state.direction.srv.Get()};
-            work->CopyResource(state.reflectionHistory.Get(),state.reflection.Get());
-            work->CopyResource(state.reflectionNormHistory.Get(),state.reflectionNorm.Get());
-            auto history=state.reflectionHistorySrv.Get();work->CSSetShaderResources(20,1,&history);
-            auto oldNorm=state.reflectionNormHistorySrv.Get();work->CSSetShaderResources(21,1,&oldNorm);
-            work->CSSetShaderResources(0,5,srvs);
-            auto backInput=state.backRadiance.srv.Get();work->CSSetShaderResources(19,1,&backInput);
-            auto output=state.reflectionUav.Get();work->CSSetUnorderedAccessViews(6,1,&output,nullptr);
-            work->CSSetShader(state.reflect.Get(),nullptr,0);work->Dispatch((ReflectionSize+7)/8,(ReflectionSize+7)/8,6);
-            Unbind(work);
-            work->GenerateMips(state.reflectionSrv.Get());
-            state.reflectionFiltered=scene.filteredReflections&&state.reflectionFilter.Apply(work,state.reflection.Get(),state.reflectionSrv.Get());
-            work->CSSetConstantBuffers(0,1,&cb);work->CSSetSamplers(0,1,&sampler);
-            auto composed=state.composed.srv.Get();work->CSSetShaderResources(13,1,&composed);
-            work->CSSetShaderResources(21,1,&oldNorm);
-            auto norm=state.reflectionNormUav.Get();work->CSSetUnorderedAccessViews(7,1,&norm,nullptr);
-            work->CSSetShader(state.reflectNorm.Get(),nullptr,0);work->Dispatch(1,1,1);
-            ID3D11ShaderResourceView* none=nullptr;work->CSSetShaderResources(13,1,&none);
-            Unbind(work);
-        }
+        RecordCompose(work,cb,scene);
+        if(scene.reflections>0)RecordReflections(work,cb,sampler,scene,update.historyWeight>0.f);
         ComPtr<ID3D11CommandList> commands;if(FAILED(work->FinishCommandList(FALSE,&commands)))return {};
         {GPU_PASS_SCOPE(immediate,"gi (probe pass, total)");immediate->ExecuteCommandList(commands.Get(),TRUE);}
         // All exposed probes are traced on their first frame, including a camera cut.

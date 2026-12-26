@@ -75,7 +75,8 @@ private:
 	uint64_t m_lastVersion = (uint64_t)-1;
 	uint64_t m_lastOrgVersion = (uint64_t)-1;
 	uint64_t m_lastCsgoPortVersion = (uint64_t)-1;
-	std::string m_lastRepairSignature;
+	int m_lastRepairState = -1;
+	std::string m_lastRepairText;
 };
 
 } // namespace Filmmaker

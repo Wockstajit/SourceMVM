@@ -153,8 +153,7 @@ struct Local {
 	int blockedRangeAt = -1;        // the range mode when it was refused
 	int blockedCamera = -1;
 	int blockedCameraAt = -1;
-	bool soundDragged = false;      // the volume slider moved during this drag
-	bool soundWasActive = false;
+	bool soundDragged = false;      // the volume changed and its chime has not played yet
 	int useIndex = -1;              // the take whose Use was pressed ("Loaded" for a moment)
 	float useAt = -100.0f;
 };

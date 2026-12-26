@@ -210,5 +210,24 @@ int main(int argc,char** argv) {try {
         pts=SamplePositionPath(path.data,9,rest,2,4096);
         Check(pts.size()==1&&pts[0][0]==1&&pts[0][1]==50,"a muted channel sits at rest and adds no ticks");
     }
+    // Camera and scene keys edited by one action (the same frame) are one step for Ctrl+Z and Ctrl+Y;
+    // steps of the same side, or of another frame, stay apart.
+    {
+        using EditOrder::History;
+        EditOrder::Clock clock;
+        const uint64_t camera1=clock.Next(History::Camera),camera2=clock.Next(History::Camera);
+        Check(camera1!=camera2,"two steps of one side never share a stamp");
+        Check(clock.FromThisFrame(camera1)&&clock.FromThisFrame(camera2),"a frame knows its own steps");
+        clock.NewFrame();
+        Check(!clock.FromThisFrame(camera2),"and not the last frame's");
+        const uint64_t scene1=clock.Next(History::Scene);
+        Check(scene1>camera2&&EditOrder::NextUndo(camera2,scene1)==History::Scene,"the newest edit goes first");
+        clock.NewFrame();
+        const uint64_t scene2=clock.Next(History::Scene),camera3=clock.Next(History::Camera),camera4=clock.Next(History::Camera);
+        Check(scene2==camera3&&camera4>camera3,"one action on both sides is one step");
+        Check(EditOrder::NextUndo(camera3,scene2)==History::Both,"and is undone on both sides");
+        Check(EditOrder::NextRedo(camera3,scene2,camera2,scene1)==History::Both,"and redone on both sides");
+        Check(EditOrder::NextUndo(0,0)==History::None,"nothing to undo");
+    }
     std::cout<<"Scene key catalog, sampling, transactions and serialization passed.\n";return 0;
 } catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

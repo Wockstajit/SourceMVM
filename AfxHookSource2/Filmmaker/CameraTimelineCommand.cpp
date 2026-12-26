@@ -15,6 +15,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace Filmmaker {
 
@@ -45,11 +46,13 @@ void CameraTimeline_RunCommand(int argc, advancedfx::ICommandArgs* args, const c
 			"%s camtl addkey | delkey <i> | movekey <i> <tick>.\n"
 			"%s camtl pausecapture [on|off|toggle] - adding a camera key pauses the demo (saved).\n"
 			"%s camtl setval <i> <ch 0..6> <v> - 0=x 1=y 2=z 3=pitch 4=yaw 5=tilt 6=fov.\n"
+			"%s camtl editbegin | editend | editcancel - the edits between them are one undo step.\n"
+			"%s camtl copy <i> [i...] | copy more <i...> | paste <tick> - copy camera keys and put them down again.\n"
 			"%s camtl undo - undo the last curve value/retime edit (Ctrl+Z).\n"
 			"%s camtl ease <i> none|in|out|inout  |  speed <i> <0.2..1.0>.\n"
 			"%s camtl interp linear|cubic|cycle.\n"
 			"%s camtl clear - remove ALL keyframes.\n",
-			cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
+			cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
 		return;
 	}
 
@@ -141,6 +144,18 @@ void CameraTimeline_RunCommand(int argc, advancedfx::ICommandArgs* args, const c
 		cp.PreviewChannelValue(atoi(a3), atoi(a4), atof(a5));
 	}
 	else if (0 == _stricmp(a, "editend")) cp.EndCurveValueEdit();
+	else if (0 == _stricmp(a, "editcancel")) cp.CancelCurveValueEdit();
+	else if (0 == _stricmp(a, "copy")) { // the timeline's Ctrl+C: the keys at these indices, or add more to them
+		static std::vector<int> s_copy;
+		const bool more = 0 == _stricmp(a3, "more"); // a console line holds 64 words
+		if (!more) s_copy.clear();
+		for (int i = more ? 4 : 3; i < argc; ++i) s_copy.push_back(atoi(args->ArgV(i)));
+		cp.CopyMarkers(s_copy);
+	}
+	else if (0 == _stricmp(a, "paste")) {
+		if (argc < 4) { advancedfx::Warning("usage: %s camtl paste <tick>\n", cmd); return; }
+		cp.PasteMarkers(atoi(a3));
+	}
 	else if (0 == _stricmp(a, "undo")) cp.UndoCurveEdit();
 	else if (0 == _stricmp(a, "redo")) cp.RedoCurveEdit();
 	else if (0 == _stricmp(a, "ease")) {

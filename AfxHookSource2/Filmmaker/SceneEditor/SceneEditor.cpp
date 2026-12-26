@@ -78,7 +78,29 @@ struct State {
 
 	unsigned frame = 0;
 	std::string statusMsg;
+
+	// Revision-gated overlay, scrub, and graph curve caches (avoid per-frame rebuilds when static).
+	bool overlayPublished = false;
+	uint64_t overlaySceneRev = 0;
+	int overlayTick = -1;
+	int overlaySelTrack = -2;
+	bool overlayEnabled = false;
+	bool lastScrubSent = false;
+	int lastScrubSentTick = -1;
+	uint64_t cachedGraphRev = 0;
+	int cachedGraphTrack = -1;
+	GraphChannel cachedGraphChannel = GraphChannel::HeightZ;
+	GraphCurve cachedGraph;
 } g;
+
+void ClearWalkOverlay() {
+	if (!g.overlayPublished) return;
+	CameraBridge_SetWalkOverlay(nullptr);
+	g.overlayPublished = false;
+	g.overlaySceneRev = 0;
+	g.overlayTick = -1;
+	g.overlaySelTrack = -2;
+}
 
 void Exec(const char *cmd) {
 	if (g_pEngineToClient && cmd && *cmd) g_pEngineToClient->ExecuteClientCmd(0, cmd, true);
@@ -160,11 +182,15 @@ void DragPathTo(float u, float v, bool snap, bool save) {
 	g.dragPathMoved = true;
 }
 
-void PublishOverlay(const Takes::Scene &scene, int effectiveTick) {
+void PublishOverlay(const Takes::Scene &scene, uint64_t sceneRev, int effectiveTick) {
 	if (HudBlackout_Active() || scene.tracks.empty()) {
-		CameraBridge_SetWalkOverlay(nullptr);
+		ClearWalkOverlay();
 		return;
 	}
+	const int selTrack = (g.enabled && g.selKind == SelKind::Track) ? g.selTrack : -1;
+	if (g.overlayPublished && g.overlaySceneRev == sceneRev && g.overlayTick == effectiveTick &&
+	    g.overlaySelTrack == selTrack && g.overlayEnabled == g.enabled)
+		return;
 
 	auto overlay = std::make_shared<SceneOverlay>();
 	const ActorAnim::Library &lib = ActorAnim::GetLibrary();
@@ -242,8 +268,16 @@ void PublishOverlay(const Takes::Scene &scene, int effectiveTick) {
 		}
 	}
 
-	if (overlay->Empty()) CameraBridge_SetWalkOverlay(nullptr);
-	else CameraBridge_SetWalkOverlay(std::move(overlay));
+	if (overlay->Empty()) {
+		ClearWalkOverlay();
+	} else {
+		CameraBridge_SetWalkOverlay(std::move(overlay));
+		g.overlayPublished = true;
+		g.overlaySceneRev = sceneRev;
+		g.overlayTick = effectiveTick;
+		g.overlaySelTrack = selTrack;
+		g.overlayEnabled = g.enabled;
+	}
 }
 
 bool SnapTrackToFloor(int idx) {
@@ -328,7 +362,9 @@ void SetEnabled(bool enabled) {
 		ClearDragState(false);
 		Props_StopEditing();
 		Takes::SetScrubPreview(false, 0);
-		CameraBridge_SetWalkOverlay(nullptr);
+		g.lastScrubSent = false;
+		g.lastScrubSentTick = -1;
+		ClearWalkOverlay();
 		g.armFreeCamFrames = 0;
 		if (g.flyCam || CameraBridge_GetFreeCamEnabled()) {
 			CameraBridge_SetFreeCamEnabled(false);
@@ -423,7 +459,7 @@ bool CatalogRequested() { return g.catalogAsked; }
 // camera or the game's noclip.
 void ShowWalks(bool menuUp) {
 	if ((!menuUp && !CameraBridge_GetFreeCamEnabled() && !Takes::PlayerInNoclip()) || !Takes::Available() || !Takes::ShowPaths() || AfxStreams_RecordingCapturesAfterUi()) {
-		CameraBridge_SetWalkOverlay(nullptr);
+		ClearWalkOverlay();
 		return;
 	}
 	if (g.frame++ % 4) return; // the walks hardly change; the dots on them move
@@ -431,7 +467,7 @@ void ShowWalks(bool menuUp) {
 	int tick = 0; bool playing = false, rec = false, loop = false; std::string phase;
 	Takes::SnapshotScene(sc, tick, playing, rec, loop, phase);
 	if (rec) sc.tracks.clear(); // you are playing: nothing over the picture
-	PublishOverlay(sc, tick);
+	PublishOverlay(sc, Takes::SceneRevision(), tick);
 }
 
 void RunMainThreadFrame(bool menuUp) {
@@ -456,12 +492,21 @@ void RunMainThreadFrame(bool menuUp) {
 		if (g.selTrack < 0) g.selKind = SelKind::None;
 	}
 	const int effTick = playing ? liveTick : g.scrubTick;
-	if (hasTakes && !playing && g.scrubActive) Takes::SetScrubPreview(true, effTick);
-	PublishOverlay(sc, effTick);
+	if (hasTakes && !playing && g.scrubActive) {
+		if (!g.lastScrubSent || g.lastScrubSentTick != effTick) {
+			Takes::SetScrubPreview(true, effTick);
+			g.lastScrubSent = true;
+			g.lastScrubSentTick = effTick;
+		}
+	} else {
+		g.lastScrubSent = false;
+	}
+	PublishOverlay(sc, Takes::SceneRevision(), effTick);
 }
 
 void Shutdown() {
 	if (g.enabled) SetEnabled(false);
+	Takes::FlushSettings();
 }
 
 void Snapshot(View &v) {
@@ -502,9 +547,13 @@ void Snapshot(View &v) {
 	v.dragging = g.dragging;
 	v.dragTurn = g.dragTurn;
 
+	const uint64_t sceneRev = Takes::SceneRevision();
+	TrackVisualPath selVpPath;
+	bool haveSelVpPath = false;
 	v.tracks.reserve(sc.tracks.size());
-	for (const Takes::Track &t : sc.tracks) {
-		const TrackVisualPath vpPath = BuildTrackVisualPath(t, rate, &lib, effTick, 48);
+	for (size_t ti = 0; ti < sc.tracks.size(); ++ti) {
+		const Takes::Track &t = sc.tracks[ti];
+		TrackVisualPath vpPath = BuildTrackVisualPath(t, rate, &lib, effTick, 48);
 		View::Track k;
 		k.name = t.name;
 		k.team = int(t.team);
@@ -544,11 +593,15 @@ void Snapshot(View &v) {
 			k.cues.push_back(std::move(q));
 		}
 		v.tracks.push_back(std::move(k));
+		if (g.selKind == SelKind::Track && int(ti) == g.selTrack) {
+			selVpPath = std::move(vpPath);
+			haveSelVpPath = true;
+		}
 	}
 
 	if (g.selKind == SelKind::Track && g.selTrack >= 0 && g.selTrack < int(sc.tracks.size())) {
 		const Takes::Track &selT = sc.tracks[g.selTrack];
-		const TrackVisualPath vpSel = BuildTrackVisualPath(selT, rate, &lib, effTick, 48);
+		const TrackVisualPath &vpSel = haveSelVpPath ? selVpPath : (selVpPath = BuildTrackVisualPath(selT, rate, &lib, effTick, 48));
 		v.pathEditable = CanBendPath(selT);
 		v.pathBends = int(selT.bends.size());
 		if (v.pathBends) v.pathFastest = Takes::FastestOnPath(selT, rate);
@@ -575,14 +628,21 @@ void Snapshot(View &v) {
 				v.gizmoYawRing.push_back(P(Environment::GizmoProject(vp, rp)));
 			}
 		}
-		const GraphCurve curve = BuildTrackGraphCurve(selT, rate, &lib, g.channel, 128);
-		v.graphValid = true;
-		v.graphStart = curve.startTick;
-		v.graphEnd = curve.endTick;
-		v.graphMin = curve.minVal;
-		v.graphMax = curve.maxVal;
-		v.graphSamples.reserve(curve.samples.size());
-		for (const auto &pt : curve.samples) v.graphSamples.push_back({pt.sceneTick, float(pt.value)});
+		if (g.viewMode == ViewMode::Graph) {
+			if (g.cachedGraphRev != sceneRev || g.cachedGraphTrack != g.selTrack || g.cachedGraphChannel != g.channel) {
+				g.cachedGraph = BuildTrackGraphCurve(selT, rate, &lib, g.channel, 128);
+				g.cachedGraphRev = sceneRev;
+				g.cachedGraphTrack = g.selTrack;
+				g.cachedGraphChannel = g.channel;
+			}
+			v.graphValid = true;
+			v.graphStart = g.cachedGraph.startTick;
+			v.graphEnd = g.cachedGraph.endTick;
+			v.graphMin = g.cachedGraph.minVal;
+			v.graphMax = g.cachedGraph.maxVal;
+			v.graphSamples.reserve(g.cachedGraph.samples.size());
+			for (const auto &pt : g.cachedGraph.samples) v.graphSamples.push_back({pt.sceneTick, float(pt.value)});
+		}
 	}
 }
 

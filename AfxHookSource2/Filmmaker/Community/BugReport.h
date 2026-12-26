@@ -71,5 +71,6 @@ std::wstring BugReport_Folder();
 // Each recorded line is also mirrored to the session log on disk (CrashReport), so a session that
 // dies without a crash handler running still leaves its history behind.
 void BugReport_Record(const char* category, const std::string& line);
+void BugReport_RecordSpan(const char* category, const char* line, size_t len);
 
 } // namespace Filmmaker

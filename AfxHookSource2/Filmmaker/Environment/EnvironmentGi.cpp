@@ -51,6 +51,9 @@ struct State {
     std::shared_ptr<const OcclusionMesh> world;
     std::map<const Mesh *, GpuMesh> props;
     uint64_t geometryKey = 0, lightingKey = 0, worldKey = 0;
+    TraceConstants lastTrace{};
+    bool traceUploaded = false;
+    unsigned idleFrames = 0;
     bool ready = false, attempted = false;
 } state;
 uint64_t Hash(uint64_t h, const void *p, size_t count) {
@@ -167,13 +170,21 @@ void BeginGi(ID3D11Device *device) {
 }
 void PrepareGi(ID3D11DeviceContext *ctx, const Frame &f) {
     TraceConstants trace{};
-    if (state.trace)
-        ctx->UpdateSubresource(state.trace.Get(), 0, nullptr, &trace, 0, 0);
     if (f.scene.climate[CL_worldGi] < .5f || !f.occlusion) {
-        if (state.trace)
+        if (state.trace && (!state.traceUploaded || state.lastTrace.info.x != 0)) {
             ctx->UpdateSubresource(state.trace.Get(), 0, nullptr, &trace, 0, 0);
+            state.lastTrace = trace;
+            state.traceUploaded = true;
+        }
+        // Release 55 MiB 3D textures, map buffers, and pinned OcclusionMesh on map unload or sustained idle.
+        if (state.ready && (!f.occlusion || ++state.idleFrames >= 120)) {
+            ComPtr<ID3D11Device> keepDevice = state.device;
+            state = State{};
+            state.device = keepDevice;
+        }
         return;
     }
+    state.idleFrames = 0;
     if (!Initialize())
         return;
     auto c = EffectiveClimate(f.scene.climate);
@@ -211,10 +222,13 @@ void PrepareGi(ID3D11DeviceContext *ctx, const Frame &f) {
                     state.indices, f.occlusion->indices.data()))
             return;
         state.world = f.occlusion;
-        state.worldKey=Hash(1469598103934665603ull,state.world->contentKey.data(),state.world->contentKey.size());
-        // Synthetic/test geometry can lack a manifest; content still identifies it.
-        state.worldKey=Hash(state.worldKey,state.world->positions.data(),state.world->positions.size()*sizeof(Vec3));
-        state.worldKey=Hash(state.worldKey,state.world->indices.data(),state.world->indices.size()*sizeof(uint32_t));
+        if (!state.world->contentKey.empty()) {
+            state.worldKey = Hash(1469598103934665603ull, state.world->contentKey.data(), state.world->contentKey.size());
+        } else {
+            // Synthetic/test geometry can lack a manifest; content still identifies it.
+            state.worldKey = Hash(1469598103934665603ull, state.world->positions.data(), state.world->positions.size() * sizeof(Vec3));
+            state.worldKey = Hash(state.worldKey, state.world->indices.data(), state.world->indices.size() * sizeof(uint32_t));
+        }
     }
     uint64_t geometry = 1469598103934665603ull;
     geometry = Hash(geometry, &state.worldKey, sizeof(state.worldKey));
@@ -246,8 +260,12 @@ void PrepareGi(ID3D11DeviceContext *ctx, const Frame &f) {
             it = state.props.erase(it);
         else
             ++it;
-    ctx->UpdateSubresource(state.build.Get(), 0, nullptr, &build, 0, 0);
     bool geometryChanged = state.geometryKey != geometry;
+    auto lighting = Hash(geometry, &build, sizeof(build));
+    lighting = Hash(lighting, &c[CL_shadowBias], sizeof(float));
+    const bool lightingChanged = geometryChanged || state.lightingKey != lighting;
+    if (lightingChanged)
+        ctx->UpdateSubresource(state.build.Get(), 0, nullptr, &build, 0, 0);
     if (geometryChanged) {
         const UINT clear[4]{};
         ctx->ClearUnorderedAccessViewUint(state.voxelsUav.Get(), clear);
@@ -290,9 +308,7 @@ void PrepareGi(ID3D11DeviceContext *ctx, const Frame &f) {
         ctx->GSSetShader(nullptr, nullptr, 0);
         state.geometryKey = geometry;
     }
-    auto lighting = Hash(geometry, &build, sizeof(build));
-    lighting = Hash(lighting, &c[CL_shadowBias], sizeof(float));
-    if (geometryChanged || state.lightingKey != lighting) {
+    if (lightingChanged) {
         auto cb = state.build.Get();
         ctx->CSSetConstantBuffers(0, 1, &cb);
         BindShadowMaps(ctx, true);
@@ -322,7 +338,11 @@ void PrepareGi(ID3D11DeviceContext *ctx, const Frame &f) {
     }
     trace.lowSize = build.lowSize;
     trace.info = {1, build.info.y, float(GiResolution), 0};
-    ctx->UpdateSubresource(state.trace.Get(), 0, nullptr, &trace, 0, 0);
+    if (!state.traceUploaded || std::memcmp(&trace, &state.lastTrace, sizeof(trace)) != 0) {
+        ctx->UpdateSubresource(state.trace.Get(), 0, nullptr, &trace, 0, 0);
+        state.lastTrace = trace;
+        state.traceUploaded = true;
+    }
 }
 void BindGi(ID3D11DeviceContext *ctx) {
     auto cb = state.ready ? state.trace.Get() : nullptr;

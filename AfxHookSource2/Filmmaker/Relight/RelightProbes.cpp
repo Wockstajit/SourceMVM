@@ -2,6 +2,8 @@
 #include "RelightProbes.h"
 #include "RelightStainedGlass.h"
 #include "RelightLiteGrid.h"
+#include "RelightLightmap.h"
+#include "RelightNativeCluster.h"
 #include <wrl/client.h>
 #include <cstring>
 namespace Filmmaker::Relight {
@@ -24,7 +26,8 @@ struct LiteReflection {
     std::array<Vec3,7> uploaded{};bool valid=false;
 } liteReflection;
 }
-void EndProbes(){state=State{};skyboxState=State{};liteReflection=LiteReflection{};EndLiteGrid();EndProbeGi();EndScreenGi();EndStainedGlass();}
+void ResetProbeBindings(){state=State{};skyboxState=State{};liteReflection=LiteReflection{};}
+void EndProbes(){ResetProbeBindings();EndLiteGrid();EndProbeGi();EndScreenGi();EndStainedGlass();}
 void AddLiteReflection(ID3D11Device* device,const Scene& scene,Vec3 camera,ProbeBinding& binding) {
     auto& r=liteReflection;constexpr unsigned size=LiteReflectionSize;
     if(r.device.Get()!=device){r=LiteReflection{};r.device=device;}
@@ -71,10 +74,16 @@ ProbeBinding NeutralProbe(ID3D11Device* device,Vec3 low,Vec3 high) {
     if(state.device.Get()!=device){state=State{};state.device=device;}
     const auto packing=PackProbe(low,high,1);
     if(!state.constants||state.packing.probe!=packing.probe) {
-        std::array<ProbeRow,3600> rows{};std::copy(packing.volume.begin(),packing.volume.end(),rows.begin());
-        D3D11_BUFFER_DESC d{};d.ByteWidth=sizeof(rows);d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;d.Usage=D3D11_USAGE_IMMUTABLE;
-        D3D11_SUBRESOURCE_DATA initial{};initial.pSysMem=rows.data();
-        if(FAILED(device->CreateBuffer(&d,&initial,state.constants.ReleaseAndGetAddressOf())))return {};
+        static std::array<ProbeRow,3600> rows{};
+        std::copy(packing.volume.begin(),packing.volume.end(),rows.begin());
+        if(!state.constants){
+            D3D11_BUFFER_DESC d{};d.ByteWidth=sizeof(rows);d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;d.Usage=D3D11_USAGE_DEFAULT;
+            D3D11_SUBRESOURCE_DATA initial{};initial.pSysMem=rows.data();
+            if(FAILED(device->CreateBuffer(&d,&initial,&state.constants)))return {};
+        }else{
+            ComPtr<ID3D11DeviceContext> ctx;device->GetImmediateContext(&ctx);
+            ctx->UpdateSubresource(state.constants.Get(),0,nullptr,rows.data(),0,0);
+        }
         state.packing=packing;
     }
     if(!state.irradiance||!state.black) {

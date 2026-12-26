@@ -23,4 +23,7 @@ struct SystemUsage {
 // cover the last 5 s; all fields are at their defaults until the first sample lands.
 SystemUsage SystemUsage_Latest();
 
+// Signals the background sampler thread to stop cleanly (bounded wait, <= timeoutMs).
+void SystemUsage_Shutdown(unsigned timeoutMs = 200);
+
 } // namespace Filmmaker

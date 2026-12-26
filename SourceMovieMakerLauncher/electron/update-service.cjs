@@ -62,6 +62,7 @@ function createUpdateService({ updater, packaged, portable, loadReleases, prepar
       if (await isGameRunning()) waitForGame(pollManual);
       else void check({ manual: pollManual });
     }, GAME_POLL_MS);
+    if (gamePoll && typeof gamePoll.unref === 'function') gamePoll.unref();
   }
   function assertCanLaunch() {
     if (!status.launchAllowed) {

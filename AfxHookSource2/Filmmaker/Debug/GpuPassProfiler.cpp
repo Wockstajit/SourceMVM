@@ -32,12 +32,15 @@ struct FrameQueries {
 };
 
 std::atomic<bool> g_enabled{false};
+std::atomic<bool> g_hasState{false}; // true while g_device/g_open/g_pending hold resources to release on disable
 std::mutex g_mutex; // everything below
 std::vector<std::string> g_names;
 ComPtr<ID3D11Device> g_device;
 std::vector<ComPtr<ID3D11Query>> g_timestamps, g_disjoints;
 std::unique_ptr<FrameQueries> g_open;
 std::deque<std::unique_ptr<FrameQueries>> g_pending;
+std::vector<std::unique_ptr<FrameQueries>> g_freeFrames;
+std::vector<Interval> g_resolveIntervals;
 PassStats g_stats;
 bool g_reset = false;
 ULONGLONG g_lastLog = 0;
@@ -61,8 +64,17 @@ void Give(std::vector<ComPtr<ID3D11Query>>& pool, ComPtr<ID3D11Query>& q) {
 bool Read(ID3D11DeviceContext* ctx, ID3D11Query* q, void* data, UINT size) {
     return q && ctx->GetData(q, data, size, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
 }
+void RecycleFrame(std::unique_ptr<FrameQueries> f) {
+    if (!f) return;
+    f->disjoint.Reset(); f->begin.Reset(); f->end.Reset();
+    f->scopes.clear();
+    f->age = 0;
+    if (g_freeFrames.size() < MaxPendingFrames + 2) g_freeFrames.push_back(std::move(f));
+}
 void ReleaseAll() {
-    g_open.reset(); g_pending.clear(); g_timestamps.clear(); g_disjoints.clear(); g_device.Reset();
+    g_open.reset(); g_pending.clear(); g_freeFrames.clear(); g_resolveIntervals.clear();
+    g_timestamps.clear(); g_disjoints.clear(); g_device.Reset();
+    g_hasState.store(false, std::memory_order_relaxed);
 }
 const char* Name(unsigned pass) { return pass < g_names.size() ? g_names[pass].c_str() : "?"; }
 
@@ -74,25 +86,29 @@ void Resolve(ID3D11DeviceContext* immediate) {
         if (!Read(immediate, f.disjoint.Get(), &disjoint, sizeof(disjoint)) ||
             !Read(immediate, f.begin.Get(), &begin, sizeof(begin)) || !Read(immediate, f.end.Get(), &end, sizeof(end))) {
             if (++f.age <= MaxPendingFrames) return;
+            auto droppedFrame = std::move(g_pending.front());
             g_pending.pop_front(); // never answered: drop the frame and its queries
+            RecycleFrame(std::move(droppedFrame));
             continue;
         }
-        std::vector<Interval> intervals;
-        intervals.reserve(f.scopes.size());
+        g_resolveIntervals.clear();
+        if (g_resolveIntervals.capacity() < f.scopes.size()) g_resolveIntervals.reserve(f.scopes.size());
         uint64_t dropped = 0;
         for (auto& s : f.scopes) {
             UINT64 a = 0, b = 0;
             if (Read(immediate, s.begin.Get(), &a, sizeof(a)) && Read(immediate, s.end.Get(), &b, sizeof(b)) && b >= a) {
-                intervals.push_back({s.pass, a, b});
+                g_resolveIntervals.push_back({s.pass, a, b});
                 Give(g_timestamps, s.begin); Give(g_timestamps, s.end);
             } else {
                 // Recorded in a command list that has not run (or never will): never reuse these.
                 ++dropped; s.begin.Reset(); s.end.Reset();
             }
         }
-        if (!disjoint.Disjoint) g_stats.AddFrame(intervals, begin, end, disjoint.Frequency, dropped);
+        if (!disjoint.Disjoint) g_stats.AddFrame(g_resolveIntervals, begin, end, disjoint.Frequency, dropped);
         Give(g_disjoints, f.disjoint); Give(g_timestamps, f.begin); Give(g_timestamps, f.end);
+        auto doneFrame = std::move(g_pending.front());
         g_pending.pop_front();
+        RecycleFrame(std::move(doneFrame));
     }
 }
 
@@ -173,12 +189,19 @@ void NoteSampledProgram(uint64_t program, double ms, unsigned passes) {
 
 void OnPresent(ID3D11DeviceContext* immediate) {
     if (!immediate) return;
+    // Lock-free fast exit when profiling is off and no GPU queries remain allocated.
+    if (!g_enabled.load(std::memory_order_relaxed) && !g_hasState.load(std::memory_order_relaxed))
+        return;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_enabled.load(std::memory_order_relaxed)) {
         if (g_device) { ReleaseAll(); ResetStats(); }
+        else g_hasState.store(false, std::memory_order_relaxed);
         return;
     }
-    if (!g_device) immediate->GetDevice(&g_device);
+    if (!g_device) {
+        immediate->GetDevice(&g_device);
+        if (g_device) g_hasState.store(true, std::memory_order_relaxed);
+    }
     if (g_reset) { g_reset = false; ResetStats(); }
     if (g_open) {
         immediate->End(g_open->end.Get());
@@ -188,11 +211,13 @@ void OnPresent(ID3D11DeviceContext* immediate) {
     Resolve(immediate);
     LogTop();
     if (g_pending.size() >= MaxPendingFrames) return; // the GPU is that far behind: skip a frame
-    auto f = std::make_unique<FrameQueries>();
+    std::unique_ptr<FrameQueries> f;
+    if (!g_freeFrames.empty()) { f = std::move(g_freeFrames.back()); g_freeFrames.pop_back(); }
+    else f = std::make_unique<FrameQueries>();
     f->disjoint = Take(g_disjoints, D3D11_QUERY_TIMESTAMP_DISJOINT);
     f->begin = Take(g_timestamps, D3D11_QUERY_TIMESTAMP);
     f->end = Take(g_timestamps, D3D11_QUERY_TIMESTAMP);
-    if (!f->disjoint || !f->begin || !f->end) return;
+    if (!f->disjoint || !f->begin || !f->end) { RecycleFrame(std::move(f)); return; }
     immediate->Begin(f->disjoint.Get());
     immediate->End(f->begin.Get());
     g_open = std::move(f);

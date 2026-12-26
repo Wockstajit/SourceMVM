@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "EnvironmentRaySun.h"
 #include "EnvironmentCasterMath.h"
+#include "EnvironmentCasterAlphaMath.h"
 #include "EnvironmentShaderCompiler.h"
 #include "EnvironmentRaySunTraceBytecode.h"
 #include "EnvironmentRaySunFilterBytecode.h"
@@ -26,6 +27,7 @@ namespace {
 constexpr UINT kDynTexWidth = 1024;
 constexpr UINT kDynTexHeight = 256;
 constexpr UINT kMaxDynVerts = kDynTexWidth * kDynTexHeight; // 262,144 verts = 87,381 dynamic triangles
+constexpr UINT kFrameSlots = 3;
 
 inline constexpr char ResolvePosShader[] = R"HLSL(
 cbuffer ResolveParams : register(b0) {
@@ -194,6 +196,7 @@ struct CutoutBatchGpu {
 static_assert(sizeof(CutoutBatchGpu) == 32, "CutoutBatchGpu layout");
 
 std::atomic<bool> g_enabled{false};
+std::atomic<bool> g_releaseRequested{false};
 std::atomic<unsigned> g_samples{8};
 std::recursive_mutex g_statusMutex;
 std::string g_lastError;
@@ -234,11 +237,18 @@ struct CachedStreamSrv {
     ComPtr<ID3D11ShaderResourceView> srv;
 };
 
+struct FrameSlot {
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12Resource> tlasInstances;
+    UINT64 fenceValue = 0;
+};
+
 struct State {
     // D3D11 side
     ComPtr<ID3D11Device> d3d11Device;
     ComPtr<ID3D11Device5> d3d11Device5;
     ComPtr<ID3D11ComputeShader> resolveShaders[4];
+    bool resolveFailed[4]{};
     ComPtr<ID3D11ComputeShader> packDynShader;
     ComPtr<ID3D11Buffer> resolveCb;
     ComPtr<ID3D11Buffer> packDynCb;
@@ -256,7 +266,8 @@ struct State {
     // D3D12 DXR side
     ComPtr<ID3D12Device5> d3d12Device;
     ComPtr<ID3D12CommandQueue> queue;
-    ComPtr<ID3D12CommandAllocator> allocator;
+    FrameSlot slots[kFrameSlots];
+    UINT nextSlot = 0;
     ComPtr<ID3D12GraphicsCommandList4> list;
     ComPtr<ID3D12Fence> sharedFenceD3D12;
     ComPtr<ID3D12RootSignature> root;
@@ -287,7 +298,6 @@ struct State {
     ComPtr<ID3D12Resource> headBlas;
     ComPtr<ID3D12Resource> tlas;
     ComPtr<ID3D12Resource> tlasScratch;
-    ComPtr<ID3D12Resource> tlasInstances;
 
     std::shared_ptr<const OcclusionMesh> builtMesh;
     size_t builtTriangles = 0;
@@ -313,21 +323,23 @@ struct State {
         if (fenceEvent) CloseHandle(fenceEvent);
     }
 
-    // The same allocator and shared textures are reused. Never submit another
-    // D3D11 signal on this timeline until the preceding D3D12 work is complete.
-    void WaitIdle() {
-        if (!sharedFenceD3D12 || !lastD3D12Submitted) return;
+    // Wait until a specific D3D12 fence value completes (ring-slot reuse or full drain).
+    void WaitForFence(UINT64 target) {
+        if (!sharedFenceD3D12 || !target) return;
         auto complete = [&]() {
             const auto value = sharedFenceD3D12->GetCompletedValue();
             if (value == UINT64_MAX) throw std::runtime_error("DXR device removed");
-            return value >= lastD3D12Submitted;
+            return value >= target;
         };
         if (complete()) return;
-        Require(sharedFenceD3D12->SetEventOnCompletion(lastD3D12Submitted, fenceEvent), "Register DXR completion");
+        Require(sharedFenceD3D12->SetEventOnCompletion(target, fenceEvent), "Register DXR completion");
         const DWORD result = WaitForSingleObject(fenceEvent, 2000);
         if (result != WAIT_OBJECT_0 || !complete())
             throw std::runtime_error(result == WAIT_TIMEOUT ? "DXR fence timeout" : "DXR fence wait failed");
     }
+
+    // Drain every in-flight slot before target resize, map BLAS rebuild, or teardown.
+    void WaitIdle() { WaitForFence(lastD3D12Submitted); }
 
     // Temporary build buffers and device teardown cannot fall through a timed
     // wait. D3D12 blocks on a null event until completion or device removal.
@@ -419,27 +431,9 @@ struct State {
         d3d12Device->CreateShaderResourceView(cutoutAlphaBuf.Get(), &alphaSrv, hAlpha);
     }
 
-    bool InitD3D11Shaders() {
-        if (resolveCb && resolveShaders[0] && packDynShader && packDynCb)
+    bool InitD3D11Base() {
+        if (resolveCb && packDynShader && packDynCb)
             return true;
-        for (unsigned i = 0; i < 4; ++i) {
-            const std::string count = std::to_string(1u << i);
-            const D3D_SHADER_MACRO macros[]{{"MSAA_SAMPLES", count.c_str()}, {nullptr, nullptr}};
-            ComPtr<ID3DBlob> code, err;
-            if (FAILED(CompileEnvironmentShader(ResolvePosShader, sizeof(ResolvePosShader) - 1,
-                                                "EnvironmentRaySunResolve", macros, "Resolve", "cs_5_0",
-                                                D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
-                                                &code, &err))) {
-                SetLastError(err ? std::string(static_cast<const char *>(err->GetBufferPointer()), err->GetBufferSize())
-                                 : "Resolve shader compile failed");
-                return false;
-            }
-            if (FAILED(d3d11Device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
-                                                        &resolveShaders[i]))) {
-                SetLastError("CreateComputeShader(Resolve) failed");
-                return false;
-            }
-        }
         {
             ComPtr<ID3DBlob> code, err;
             if (FAILED(CompileEnvironmentShader(PackDynShader, sizeof(PackDynShader) - 1,
@@ -464,6 +458,32 @@ struct State {
         cb.ByteWidth = sizeof(PackParams);
         if (FAILED(d3d11Device->CreateBuffer(&cb, nullptr, &packDynCb)))
             return false;
+        return true;
+    }
+
+    bool EnsureResolveShader(unsigned shaderIdx) {
+        if (resolveShaders[shaderIdx])
+            return true;
+        if (resolveFailed[shaderIdx])
+            return false;
+        const std::string count = std::to_string(1u << shaderIdx);
+        const D3D_SHADER_MACRO macros[]{{"MSAA_SAMPLES", count.c_str()}, {nullptr, nullptr}};
+        ComPtr<ID3DBlob> code, err;
+        if (FAILED(CompileEnvironmentShader(ResolvePosShader, sizeof(ResolvePosShader) - 1,
+                                            "EnvironmentRaySunResolve", macros, "Resolve", "cs_5_0",
+                                            D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                                            &code, &err))) {
+            resolveFailed[shaderIdx] = true;
+            SetLastError(err ? std::string(static_cast<const char *>(err->GetBufferPointer()), err->GetBufferSize())
+                             : "Resolve shader compile failed");
+            return false;
+        }
+        if (FAILED(d3d11Device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+                                                    &resolveShaders[shaderIdx]))) {
+            resolveFailed[shaderIdx] = true;
+            SetLastError("CreateComputeShader(Resolve) failed");
+            return false;
+        }
         return true;
     }
 
@@ -500,8 +520,11 @@ struct State {
             D3D12_COMMAND_QUEUE_DESC qd{};
             qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
             Require(d3d12Device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)), "CreateCommandQueue");
-            Require(d3d12Device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&allocator)), "CreateCommandAllocator");
-            Require(d3d12Device->CreateCommandList(0, qd.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list)),
+            for (UINT s = 0; s < kFrameSlots; ++s) {
+                Require(d3d12Device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&slots[s].allocator)),
+                        "CreateCommandAllocator");
+            }
+            Require(d3d12Device->CreateCommandList(0, qd.Type, slots[0].allocator.Get(), nullptr, IID_PPV_ARGS(&list)),
                     "CreateCommandList");
             Require(list->Close(), "Close initial command list");
 
@@ -650,8 +673,25 @@ struct State {
                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             tlasScratch = CreateBuffer(tlasInfo.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
                                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-            tlasInstances = CreateBuffer(4 * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), D3D12_HEAP_TYPE_UPLOAD,
-                                         D3D12_RESOURCE_STATE_GENERIC_READ);
+            for (UINT s = 0; s < kFrameSlots; ++s) {
+                slots[s].tlasInstances = CreateBuffer(4 * sizeof(D3D12_RAYTRACING_INSTANCE_DESC),
+                                                      D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            }
+
+            // Dummy cutout buffers in VRAM (DEFAULT heap) so descriptors [3..5] are always valid
+            // even on maps without cutouts; staged together with the head BLAS build below.
+            CutoutTriGpu dummyTri{};
+            CutoutBatchGpu dummyBatch{};
+            uint32_t dummyAlpha = 0xFFFFFFFFu;
+            auto dummyTriUpload = CreateBuffer(sizeof(dummyTri), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                               D3D12_RESOURCE_FLAG_NONE, &dummyTri);
+            auto dummyBatchUpload = CreateBuffer(sizeof(dummyBatch), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                 D3D12_RESOURCE_FLAG_NONE, &dummyBatch);
+            auto dummyAlphaUpload = CreateBuffer(sizeof(dummyAlpha), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                 D3D12_RESOURCE_FLAG_NONE, &dummyAlpha);
+            cutoutTrisBuf = CreateBuffer(sizeof(dummyTri), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+            cutoutBatchesBuf = CreateBuffer(sizeof(dummyBatch), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+            cutoutAlphaBuf = CreateBuffer(sizeof(dummyAlpha), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
 
             // Build static anatomical helmeted head + neck BLAS once (placed via TLAS transform in first person)
             {
@@ -719,33 +759,32 @@ struct State {
                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
                 auto hScratch = CreateBuffer(hinfo.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
                                              D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-                Require(allocator->Reset(), "Reset allocator (head BLAS)");
-                Require(list->Reset(allocator.Get(), nullptr), "Reset list (head BLAS)");
+                Require(slots[0].allocator->Reset(), "Reset allocator (head BLAS)");
+                Require(list->Reset(slots[0].allocator.Get(), nullptr), "Reset list (head BLAS)");
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC hbuild{};
                 hbuild.Inputs = hi;
                 hbuild.DestAccelerationStructureData = headBlas->GetGPUVirtualAddress();
                 hbuild.ScratchAccelerationStructureData = hScratch->GetGPUVirtualAddress();
                 list->BuildRaytracingAccelerationStructure(&hbuild, 0, nullptr);
+                list->CopyBufferRegion(cutoutTrisBuf.Get(), 0, dummyTriUpload.Get(), 0, sizeof(dummyTri));
+                list->CopyBufferRegion(cutoutBatchesBuf.Get(), 0, dummyBatchUpload.Get(), 0, sizeof(dummyBatch));
+                list->CopyBufferRegion(cutoutAlphaBuf.Get(), 0, dummyAlphaUpload.Get(), 0, sizeof(dummyAlpha));
+                D3D12_RESOURCE_BARRIER dummyReady[3] = {
+                    Transition(cutoutTrisBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    Transition(cutoutBatchesBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    Transition(cutoutAlphaBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                };
+                list->ResourceBarrier(3, dummyReady);
                 Require(list->Close(), "Close list (head BLAS)");
                 ID3D12CommandList *hLists[] = {list.Get()};
                 queue->ExecuteCommandLists(1, hLists);
                 const UINT64 hFence = ++fenceValue;
                 Require(queue->Signal(sharedFenceD3D12.Get(), hFence), "Signal fence (head BLAS)");
                 lastD3D12Submitted = hFence;
+                slots[0].fenceValue = hFence;
                 Drain();
                 WaitIdle();
             }
-
-            // Dummy cutout buffers so descriptors [3..5] are always valid even on maps without cutouts
-            CutoutTriGpu dummyTri{};
-            CutoutBatchGpu dummyBatch{};
-            uint32_t dummyAlpha = 0xFFFFFFFFu;
-            cutoutTrisBuf = CreateBuffer(sizeof(dummyTri), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
-                                         D3D12_RESOURCE_FLAG_NONE, &dummyTri);
-            cutoutBatchesBuf = CreateBuffer(sizeof(dummyBatch), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
-                                            D3D12_RESOURCE_FLAG_NONE, &dummyBatch);
-            cutoutAlphaBuf = CreateBuffer(sizeof(dummyAlpha), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
-                                          D3D12_RESOURCE_FLAG_NONE, &dummyAlpha);
 
             // Populate fixed descriptors [2]=dynSharedD3D12 SRV, [3..5]=cutout dummy SRVs, [8]=dynVertsBuf UAV
             D3D12_CPU_DESCRIPTOR_HANDLE hBase = srvUavHeap->GetCPUDescriptorHandleForHeapStart();
@@ -765,7 +804,7 @@ struct State {
             dynUav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
             d3d12Device->CreateUnorderedAccessView(dynVertsBuf.Get(), nullptr, &dynUav, {hBase.ptr + 8ull * descriptorSize});
 
-            if (!InitD3D11Shaders())
+            if (!InitD3D11Base())
                 return false;
 
             d3d12Ready = true;
@@ -962,33 +1001,72 @@ struct State {
                                               D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 
-            // Pack static alpha-cutout foliage / vines / grates if present
+            // Pack static alpha-cutout foliage / vines / grates if present, deduplicating identical
+            // alpha masks (SharedAlphaMask pointer fast-path + CasterAlphaImageIndex exact content match).
             std::vector<Vec3> cutPos;
             std::vector<CutoutTriGpu> cutTris;
             std::vector<CutoutBatchGpu> cutBatches;
             std::vector<uint8_t> cutAlpha;
             if (mesh->visual && !mesh->visual->batches.empty()) {
+                CasterAlphaImageIndex alphaIndex;
+                struct AlphaPtrKey {
+                    const std::vector<unsigned char> *ptr;
+                    uint32_t width, height;
+                    bool operator==(const AlphaPtrKey &o) const { return ptr == o.ptr && width == o.width && height == o.height; }
+                };
+                struct AlphaPtrKeyHash {
+                    size_t operator()(const AlphaPtrKey &k) const {
+                        return std::hash<const void *>{}(k.ptr) ^ (size_t(k.width) * 2654435761u) ^ (size_t(k.height) * 2246822519u);
+                    }
+                };
+                std::unordered_map<AlphaPtrKey, unsigned, AlphaPtrKeyHash> alphaPtrCache;
+                std::vector<uint32_t> uniqueAlphaOffsets;
                 for (const auto &b : mesh->visual->batches) {
                     if (b.vertices.empty() || b.indices.size() < 3)
                         continue;
                     if (mesh->visual->renderGeometry && b.cutoff <= 0.f && !b.animation.Active())
                         continue;
-                    if (b.cutoff > 0.f && (b.width == 0 || b.height == 0 || b.alpha.size() < size_t(b.width) * size_t(b.height)))
+                    const size_t expectedAlpha = size_t(b.width) * size_t(b.height);
+                    if (b.cutoff > 0.f && (b.width == 0 || b.height == 0 || b.alpha.size() < expectedAlpha))
                         continue;
                     uint32_t batchIdx = uint32_t(cutBatches.size());
-                    while (cutAlpha.size() & 3u)
-                        cutAlpha.push_back(0);
                     CutoutBatchGpu bg{};
-                    bg.alphaOffset = uint32_t(cutAlpha.size());
                     bg.width = b.cutoff > 0.f ? b.width : 0u;
                     bg.height = b.cutoff > 0.f ? b.height : 0u;
                     bg.cutoff = b.cutoff;
                     bg.addressU = b.addressU;
                     bg.addressV = b.addressV;
                     bg.animated = b.animation.Active() ? 1u : 0u;
+                    if (b.cutoff > 0.f) {
+                        if (b.alpha.size() == expectedAlpha) {
+                            unsigned image = ~0u;
+                            const auto *sharedPtr = b.alpha.Shared().get();
+                            if (sharedPtr) {
+                                const auto it = alphaPtrCache.find(AlphaPtrKey{sharedPtr, b.width, b.height});
+                                if (it != alphaPtrCache.end()) image = it->second;
+                            }
+                            if (image == ~0u) {
+                                const auto fp = CasterAlphaFingerprint(b.width, b.height, b.alpha.Vector());
+                                image = alphaIndex.Intern(b.width, b.height, b.alpha.Vector(), fp);
+                                if (sharedPtr) alphaPtrCache.emplace(AlphaPtrKey{sharedPtr, b.width, b.height}, image);
+                            }
+                            if (image < uniqueAlphaOffsets.size()) {
+                                bg.alphaOffset = uniqueAlphaOffsets[image];
+                            } else {
+                                while (cutAlpha.size() & 3u)
+                                    cutAlpha.push_back(0);
+                                bg.alphaOffset = uint32_t(cutAlpha.size());
+                                uniqueAlphaOffsets.push_back(bg.alphaOffset);
+                                cutAlpha.insert(cutAlpha.end(), b.alpha.begin(), b.alpha.begin() + expectedAlpha);
+                            }
+                        } else {
+                            while (cutAlpha.size() & 3u)
+                                cutAlpha.push_back(0);
+                            bg.alphaOffset = uint32_t(cutAlpha.size());
+                            cutAlpha.insert(cutAlpha.end(), b.alpha.begin(), b.alpha.begin() + expectedAlpha);
+                        }
+                    }
                     cutBatches.push_back(bg);
-                    if (b.cutoff > 0.f)
-                        cutAlpha.insert(cutAlpha.end(), b.alpha.begin(), b.alpha.begin() + size_t(b.width) * size_t(b.height));
 
                     for (size_t i = 0; i + 2 < b.indices.size(); i += 3) {
                         const auto &v0 = b.vertices[b.indices[i]];
@@ -1011,11 +1089,15 @@ struct State {
 
             ComPtr<ID3D12Resource> cutVertsUpload;
             ComPtr<ID3D12Resource> newCutoutBlas;
+            ComPtr<ID3D12Resource> cutTrisUpload, cutBatchesUpload, cutAlphaUpload;
+            ComPtr<ID3D12Resource> newCutoutTrisBuf, newCutoutBatchesBuf, newCutoutAlphaBuf;
             D3D12_RAYTRACING_GEOMETRY_DESC cutGeom{};
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS cutInputs{};
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO cutInfo{};
 
             if (!cutTris.empty()) {
+                if (cutAlpha.empty())
+                    cutAlpha.resize(4, 0);
                 cutVertsUpload = CreateBuffer(cutPos.size() * sizeof(Vec3), D3D12_HEAP_TYPE_UPLOAD,
                                               D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE,
                                               cutPos.data());
@@ -1037,24 +1119,26 @@ struct State {
                                              D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 
-                cutoutTrisBuf = CreateBuffer(cutTris.size() * sizeof(CutoutTriGpu), D3D12_HEAP_TYPE_UPLOAD,
-                                             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE,
-                                             cutTris.data());
-                cutoutBatchesBuf = CreateBuffer(cutBatches.size() * sizeof(CutoutBatchGpu), D3D12_HEAP_TYPE_UPLOAD,
-                                                D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE,
-                                                cutBatches.data());
-                cutoutAlphaBuf = CreateBuffer(cutAlpha.size(), D3D12_HEAP_TYPE_UPLOAD,
-                                              D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE,
-                                              cutAlpha.data());
-                WriteCutoutDescriptors(UINT(cutTris.size()), UINT(cutBatches.size()), UINT(cutAlpha.size()));
+                const UINT64 trisBytes = cutTris.size() * sizeof(CutoutTriGpu);
+                const UINT64 batchesBytes = cutBatches.size() * sizeof(CutoutBatchGpu);
+                const UINT64 alphaBytes = cutAlpha.size();
+                cutTrisUpload = CreateBuffer(trisBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                             D3D12_RESOURCE_FLAG_NONE, cutTris.data());
+                cutBatchesUpload = CreateBuffer(batchesBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                D3D12_RESOURCE_FLAG_NONE, cutBatches.data());
+                cutAlphaUpload = CreateBuffer(alphaBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                              D3D12_RESOURCE_FLAG_NONE, cutAlpha.data());
+                newCutoutTrisBuf = CreateBuffer(trisBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+                newCutoutBatchesBuf = CreateBuffer(batchesBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+                newCutoutAlphaBuf = CreateBuffer(alphaBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
             }
 
             UINT64 scratchBytes = std::max(staticInfo.ScratchDataSizeInBytes, cutInfo.ScratchDataSizeInBytes);
             auto scratch = CreateBuffer(scratchBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 
-            Require(allocator->Reset(), "Reset allocator (static BLAS)");
-            Require(list->Reset(allocator.Get(), nullptr), "Reset list (static BLAS)");
+            Require(slots[0].allocator->Reset(), "Reset allocator (static BLAS)");
+            Require(list->Reset(slots[0].allocator.Get(), nullptr), "Reset list (static BLAS)");
 
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC staticBuild{};
             staticBuild.Inputs = staticInputs;
@@ -1070,6 +1154,17 @@ struct State {
                 cutBuild.DestAccelerationStructureData = newCutoutBlas->GetGPUVirtualAddress();
                 cutBuild.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
                 list->BuildRaytracingAccelerationStructure(&cutBuild, 0, nullptr);
+                list->CopyBufferRegion(newCutoutTrisBuf.Get(), 0, cutTrisUpload.Get(), 0,
+                                       cutTris.size() * sizeof(CutoutTriGpu));
+                list->CopyBufferRegion(newCutoutBatchesBuf.Get(), 0, cutBatchesUpload.Get(), 0,
+                                       cutBatches.size() * sizeof(CutoutBatchGpu));
+                list->CopyBufferRegion(newCutoutAlphaBuf.Get(), 0, cutAlphaUpload.Get(), 0, cutAlpha.size());
+                D3D12_RESOURCE_BARRIER cutReady[3] = {
+                    Transition(newCutoutTrisBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    Transition(newCutoutBatchesBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    Transition(newCutoutAlphaBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                };
+                list->ResourceBarrier(3, cutReady);
             }
 
             Require(list->Close(), "Close list (static BLAS)");
@@ -1078,9 +1173,16 @@ struct State {
             const UINT64 buildFence = ++fenceValue;
             Require(queue->Signal(sharedFenceD3D12.Get(), buildFence), "Signal fence (static BLAS)");
             lastD3D12Submitted = buildFence;
+            slots[0].fenceValue = buildFence;
             Drain();
             WaitIdle();
 
+            if (newCutoutBlas) {
+                cutoutTrisBuf = std::move(newCutoutTrisBuf);
+                cutoutBatchesBuf = std::move(newCutoutBatchesBuf);
+                cutoutAlphaBuf = std::move(newCutoutAlphaBuf);
+                WriteCutoutDescriptors(UINT(cutTris.size()), UINT(cutBatches.size()), UINT(cutAlpha.size()));
+            }
             staticBlas = std::move(newStaticBlas);
             cutoutBlas = std::move(newCutoutBlas);
             builtMesh = mesh;
@@ -1115,8 +1217,30 @@ void EndRaySun() {
     g_lastError.clear();
 }
 
-void SetDxrSunEnabled(bool enabled) { g_enabled.store(enabled, std::memory_order_relaxed); }
+void SetDxrSunEnabled(bool enabled) {
+    g_enabled.store(enabled, std::memory_order_relaxed);
+    if (!enabled) g_releaseRequested.store(true, std::memory_order_release);
+}
 bool DxrSunEnabled() { return g_enabled.load(std::memory_order_relaxed); }
+
+void PollRaySunRelease() {
+    if (!g_releaseRequested.exchange(false, std::memory_order_acquire))
+        return;
+    if (g_enabled.load(std::memory_order_relaxed))
+        return;
+    std::lock_guard<std::recursive_mutex> lock(g_statusMutex);
+    if (g_enabled.load(std::memory_order_relaxed))
+        return;
+    if (!state.d3d12Attempted && !state.d3d12Device && !state.builtMesh && !state.resolveCb)
+        return;
+    ComPtr<ID3D11Device> keepDevice = state.d3d11Device;
+    state.Drain();
+    if (state.fenceEvent) CloseHandle(state.fenceEvent);
+    state.fenceEvent = nullptr;
+    state = State{};
+    state.d3d11Device = std::move(keepDevice);
+    g_lastError.clear();
+}
 
 void SetDxrSunSamples(unsigned samples) {
     g_samples.store(std::clamp(samples, 1u, 16u), std::memory_order_relaxed);
@@ -1168,8 +1292,12 @@ ID3D11ShaderResourceView *RaySunVisibility(
     state.effectiveSamples = 0;
     state.lastDynamicTriangles = 0;
     state.skippedDynamicTriangles = 0;
+    if (!DxrSunEnabled()) {
+        PollRaySunRelease();
+        return nullptr;
+    }
     if (state.failedSubmission) return nullptr;
-    if (!DxrSunEnabled() || !immediate || !depthSrv || !occlusion || width == 0 || height == 0)
+    if (!immediate || !depthSrv || !occlusion || width == 0 || height == 0)
         return nullptr;
 
     unsigned shaderIdx = 0;
@@ -1184,10 +1312,11 @@ ID3D11ShaderResourceView *RaySunVisibility(
             return nullptr;
     }
 
-    if (!state.InitD3D12())
+    if (!state.InitD3D12() || !state.EnsureResolveShader(shaderIdx))
         return nullptr;
+    auto &slot = state.slots[state.nextSlot];
     try {
-        state.WaitIdle();
+        state.WaitForFence(slot.fenceValue);
     } catch (const std::exception &e) {
         SetLastError(e.what());
         state.failedSubmission = true;
@@ -1206,7 +1335,7 @@ ID3D11ShaderResourceView *RaySunVisibility(
 
     // Save D3D11 CS state once for both Resolve and PackDyn
     ComPtr<ID3D11ComputeShader> prevShader;
-    ID3D11ClassInstance *prevInstances[256]{};
+    ID3D11ClassInstance *prevInstances[256];
     UINT prevInstanceCount = 256;
     immediate->CSGetShader(prevShader.GetAddressOf(), prevInstances, &prevInstanceCount);
     ID3D11Buffer *prevCb = nullptr;
@@ -1323,8 +1452,8 @@ ID3D11ShaderResourceView *RaySunVisibility(
     // 2. D3D12: unpack dynamic actors, build dynamic BLAS + 3-instance TLAS, trace & filter
     try {
         Require(state.queue->Wait(state.sharedFenceD3D12.Get(), d3d11ReadyValue), "D3D12 Queue::Wait");
-        Require(state.allocator->Reset(), "Reset allocator");
-        Require(state.list->Reset(state.allocator.Get(), nullptr), "Reset command list");
+        Require(slot.allocator->Reset(), "Reset allocator");
+        Require(state.list->Reset(slot.allocator.Get(), nullptr), "Reset command list");
 
         ID3D12DescriptorHeap *heaps[] = {state.srvUavHeap.Get()};
         state.list->SetDescriptorHeaps(1, heaps);
@@ -1422,16 +1551,16 @@ ID3D11ShaderResourceView *RaySunVisibility(
 
         void *mappedInst = nullptr;
         D3D12_RANGE emptyRange{};
-        Require(state.tlasInstances->Map(0, &emptyRange, &mappedInst), "Map tlasInstances");
+        Require(slot.tlasInstances->Map(0, &emptyRange, &mappedInst), "Map tlasInstances");
         std::memcpy(mappedInst, insts, instCount * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
-        state.tlasInstances->Unmap(0, nullptr);
+        slot.tlasInstances->Unmap(0, nullptr);
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tlasBuild{};
         tlasBuild.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
         tlasBuild.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
         tlasBuild.Inputs.NumDescs = instCount;
         tlasBuild.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-        tlasBuild.Inputs.InstanceDescs = state.tlasInstances->GetGPUVirtualAddress();
+        tlasBuild.Inputs.InstanceDescs = slot.tlasInstances->GetGPUVirtualAddress();
         tlasBuild.DestAccelerationStructureData = state.tlas->GetGPUVirtualAddress();
         tlasBuild.ScratchAccelerationStructureData = state.tlasScratch->GetGPUVirtualAddress();
         state.list->BuildRaytracingAccelerationStructure(&tlasBuild, 0, nullptr);
@@ -1498,7 +1627,9 @@ ID3D11ShaderResourceView *RaySunVisibility(
 
         const UINT64 d3d12DoneValue = ++state.fenceValue;
         Require(state.queue->Signal(state.sharedFenceD3D12.Get(), d3d12DoneValue), "D3D12 Queue::Signal");
+        slot.fenceValue = d3d12DoneValue;
         state.lastD3D12Submitted = d3d12DoneValue;
+        state.nextSlot = (state.nextSlot + 1) % kFrameSlots;
         Require(ctx4->Wait(state.sharedFenceD3D11.Get(), d3d12DoneValue), "D3D11 Context::Wait");
 
         state.lastTraceSucceeded = true;

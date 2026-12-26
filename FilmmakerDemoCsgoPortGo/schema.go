@@ -80,6 +80,7 @@ type donorSchema struct {
 	recoveryWorld    bool
 	eventDescs       map[string]*msg.CMsgSource1LegacyGameEventListDescriptorT
 	effectNames      map[string]uint32
+	animResources    []byte // AnimAssetData entry of the player graph
 	stringTableCount int32
 	avatarTableID    int32
 	avatarTable      *msg.CSVCMsg_CreateStringTable
@@ -310,8 +311,15 @@ func loadDonorSchema(path string) (*donorSchema, error) {
 				if proto.Unmarshal(payload, &tables) == nil {
 					ds.readEffectNames(&tables)
 					for _, table := range tables.GetTables() {
-						if table.GetTableName() == "instancebaseline" {
+						switch table.GetTableName() {
+						case "instancebaseline":
 							signonBaselines = keepSignonBaselines(table.GetItems(), signonBaselines)
+						case "AnimAssetData":
+							for _, item := range table.GetItems() {
+								if item.GetStr() == worldModelGraph {
+									ds.animResources = item.GetData()
+								}
+							}
 						}
 					}
 				}

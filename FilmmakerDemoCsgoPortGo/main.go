@@ -229,8 +229,10 @@ type playerSnap struct {
 	team       int
 	x, y, z    float64
 	pitch, yaw float32
-	bodyYaw    float32
+	bodyYaw    float32 // where the feet point; the source demo records only the view
+	turnRate   float32 // of the body on the spot, in degrees per second
 	vx, vy, vz float32
+	landIn     float32 // seconds until an airborne player lands, or -1
 	health     int
 	armor      int
 	helmet     bool
@@ -531,6 +533,7 @@ type tickFrame struct {
 	events         []capturedEvent
 	bullets        []fireBulletEvent
 	knifeAttacks   []knifeAttack
+	actions        []playerAction
 	blood          []impactEffect
 	deaths         map[int]deathSnap
 }
@@ -882,6 +885,14 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 	var pendingBullets []fireBulletEvent
 	var pendingKnifeAttacks []knifeAttack
 	var pendingKnifeHits [10]bool
+	var pendingActions []playerAction
+	addAction := func(player *common3.Player, kind playerActionKind) {
+		if inWindow() {
+			if slot := getSlot(player); slot >= 0 {
+				pendingActions = append(pendingActions, playerAction{slot: slot, kind: kind})
+			}
+		}
+	}
 	var pendingSourceShots []sourceShot
 	var pendingBlood []impactEffect
 	var shotSchema sourceShotSchema
@@ -938,8 +949,12 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			})
 		}
 	})
+	p.RegisterEventHandler(func(e events3.WeaponReload) { addAction(e.Player, actionReload) })
+	p.RegisterEventHandler(func(e events3.BombPlantBegin) { addAction(e.Player, actionPlantStart) })
+	p.RegisterEventHandler(func(e events3.BombPlantAborted) { addAction(e.Player, actionPlantStop) })
 	p.RegisterEventHandler(func(e events3.BombPlanted) {
 		bombPlanted = true
+		addAction(e.Player, actionPlantStop)
 		if inWindow() {
 			s := getSlot(e.Player)
 			pendingEvents = append(pendingEvents, capturedEvent{
@@ -1271,6 +1286,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			events:       pendingEvents,
 			bullets:      pendingBullets,
 			knifeAttacks: pendingKnifeAttacks,
+			actions:      pendingActions,
 			detonations:  pendingDetonations,
 			smokeExpired: pendingSmokeExpired,
 			deaths:       pendingDeaths,
@@ -1278,6 +1294,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 		pendingEvents = nil
 		pendingBullets = nil
 		pendingKnifeAttacks = nil
+		pendingActions = nil
 		pendingDetonations = nil
 		pendingSmokeExpired = nil
 		pendingDeaths = nil
@@ -1308,10 +1325,6 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				pitch -= 360
 			}
 			yaw := pl.ViewDirectionX()
-			bodyYaw := yaw
-			if lowerBodyYaw, ok := pl.Entity.PropertyValue("m_flLowerBodyYawTarget"); ok {
-				bodyYaw = lowerBodyYaw.FloatVal
-			}
 			var flags uint32 = 65664
 			if !pl.IsAirborne() {
 				flags |= 1 // FL_ONGROUND
@@ -1371,7 +1384,6 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 				z:          pos.Z,
 				pitch:      pitch,
 				yaw:        yaw,
-				bodyYaw:    bodyYaw,
 				vx:         float32(vel.X),
 				vy:         float32(vel.Y),
 				vz:         float32(vel.Z),
@@ -1484,6 +1496,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			tf.events = append(last.events, tf.events...)
 			tf.bullets = append(last.bullets, tf.bullets...)
 			tf.knifeAttacks = append(last.knifeAttacks, tf.knifeAttacks...)
+			tf.actions = append(last.actions, tf.actions...)
 			tf.blood = append(last.blood, tf.blood...)
 			tf.detonations = append(last.detonations, tf.detonations...)
 			tf.smokeExpired = append(last.smokeExpired, tf.smokeExpired...)
@@ -1501,6 +1514,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 			last := frames[len(frames)-1]
 			last.events, last.bullets, last.deaths = nil, nil, nil
 			last.knifeAttacks = nil
+			last.actions = nil
 			last.blood = nil
 			last.detonations = nil
 			last.smokeExpired = nil
@@ -1530,6 +1544,7 @@ func parseCsgoDemo(inPath string, ds *donorSchema, roundStart, roundEnd int) ([]
 		metas[i].avatarRGB = avatars[uint32(metas[i].steamID)]
 	}
 	resampleSourceMotion(frames, sourceMotion, firstSourceTick, tickRate)
+	preparePoses(frames)
 	return metas, frames, nil
 }
 
@@ -1800,22 +1815,52 @@ func buildGameEventMsg(ds *donorSchema, ev capturedEvent) *msg.CMsgSource1Legacy
 	return ge
 }
 
-func appendDemoFrame(buf *bytes.Buffer, cmd int32, tick int32, payload []byte, compress bool) {
+type demoStreamWriter struct {
+	bw     *bufio.Writer
+	n      int64
+	err    error
+	encBuf []byte
+}
+
+func (d *demoStreamWriter) Write(p []byte) (int, error) {
+	if d.err != nil {
+		return 0, d.err
+	}
+	n, err := d.bw.Write(p)
+	d.n += int64(n)
+	if err != nil {
+		d.err = err
+	}
+	return n, err
+}
+
+func (d *demoStreamWriter) Len() int {
+	return int(d.n)
+}
+
+func appendDemoFrame(w io.Writer, cmd int32, tick int32, payload []byte, compress bool) {
 	c := uint64(uint32(cmd))
 	out := payload
 	if compress && len(payload) > 64 {
-		enc := snappy.Encode(nil, payload)
+		var enc []byte
+		if sw, ok := w.(*demoStreamWriter); ok {
+			sw.encBuf = snappy.Encode(sw.encBuf, payload)
+			enc = sw.encBuf
+		} else {
+			enc = snappy.Encode(nil, payload)
+		}
 		if len(enc) < len(payload) {
 			c |= 0x40
 			out = enc
 		}
 	}
-	var tmp []byte
+	var hdrBuf [32]byte
+	tmp := hdrBuf[:0]
 	tmp = protowire.AppendVarint(tmp, c)
 	tmp = protowire.AppendVarint(tmp, uint64(uint32(tick)))
 	tmp = protowire.AppendVarint(tmp, uint64(len(out)))
-	buf.Write(tmp)
-	buf.Write(out)
+	_, _ = w.Write(tmp)
+	_, _ = w.Write(out)
 }
 
 func main() {
@@ -1840,7 +1885,11 @@ func main() {
 	jsonOut := flag.Bool("json", false, "Emit single-line JSON result on stdout")
 	flag.Parse()
 
+	var cleanupPart func()
 	fail := func(msg string) {
+		if cleanupPart != nil {
+			cleanupPart()
+		}
 		if *jsonOut {
 			emitJsonResult(false, *outPath, msg, 0, 0)
 		} else {
@@ -2157,13 +2206,31 @@ func main() {
 	grRoundTime := optRes("CCSGameRulesProxy", "m_pGameRules.m_iRoundTime")
 	grRoundStart := optRes("CCSGameRulesProxy", "m_pGameRules.m_fRoundStartTime")
 
-	// Build output PBDEMS2 buffer
+	// Stream output PBDEMS2 directly to a temp file beside *outPath (4 MiB buffered writer),
+	// then patch the 8-byte header offsets and atomically rename into place. Avoids buffering the
+	// entire multi-hundred-MB converted demo in RAM.
 	if !*jsonOut {
 		fmt.Println("3. Synthesizing CS2 PBDEMS2 demo...")
 	}
-	var out bytes.Buffer
-	out.Write([]byte("PBDEMS2\x00"))
-	out.Write(make([]byte, 8)) // fileInfoOffset (4) + spawngroupsOffset (4)
+	partPath := *outPath + ".part"
+	outFile, err := os.Create(partPath)
+	if err != nil {
+		fail(fmt.Sprintf("create output: %v", err))
+	}
+	cleanupPart = func() {
+		_ = outFile.Close()
+		_ = os.Remove(partPath)
+	}
+	outClosed := false
+	defer func() {
+		if !outClosed {
+			_ = outFile.Close()
+			_ = os.Remove(partPath)
+		}
+	}()
+	out := demoStreamWriter{bw: bufio.NewWriterSize(outFile, 4<<20)}
+	_, _ = out.Write([]byte("PBDEMS2\x00"))
+	_, _ = out.Write(make([]byte, 8)) // fileInfoOffset (4) + spawngroupsOffset (4)
 
 	// Prepare the target world load (inverse Auto Align offset).
 	sg := proto.Clone(ds.worldSpawnGroup).(*msg.CNETMsg_SpawnGroup_Load)
@@ -2185,10 +2252,20 @@ func main() {
 	// Workshop maps do not necessarily preload the same team agents as the donor map.
 	// Preload the exact models referenced by the converted pawns.
 	legacyPlayerAnimation := ds.fileHeader.GetPatchVersion() == 14140 || ds.fileHeader.GetPatchVersion() == 14141
-	var ag2Bank *ag2MotionBank
-	var ag2States [10]ag2PlayerState
+	var poses [10]playerPoseWriter
+	posed := false
 	if !legacyPlayerAnimation {
-		ag2Bank = extractAG2BankWithFallback(*donorPath, *cs2Dir)
+		clips, err := loadAnimClips(*cs2Dir, ds.animResources)
+		if posed = err == nil && ag2F.writable(); posed {
+			for i := range poses {
+				poses[i].pose.clips = clips
+			}
+		} else {
+			if err == nil {
+				err = fmt.Errorf("the template demo has no pose fields")
+			}
+			fmt.Printf("WARNING: players will not be animated: %v\n", err)
+		}
 	}
 	tPlayerModel, ctPlayerModel := "agents/models/tm_phoenix/tm_phoenix.vmdl", "agents/models/ctm_sas/ctm_sas.vmdl"
 	if legacyPlayerAnimation {
@@ -2302,7 +2379,7 @@ func main() {
 			_ = proto.Unmarshal(payload, &fh)
 			fh.MapName = proto.String(*targetMap)
 			fh.Addons = proto.String(*addonID)
-			fh.ServerName = proto.String("SOURCE:MVM CS:GO Port")
+			fh.ServerName = proto.String(portServerName)
 			fh.ClientName = proto.String("SourceTV Demo")
 			payload, _ = proto.Marshal(&fh)
 		case int32(msg.EDemoCommands_DEM_SignonPacket):
@@ -2340,6 +2417,7 @@ func main() {
 		class   string
 		serial  int32
 		owner   uint32
+		active  bool
 		clip    int
 		recoil  float32
 		item    weaponItem
@@ -2416,7 +2494,9 @@ func main() {
 			addField(updates, optRes(class, "m_bStartedArming"), false)
 		}
 		if syntheticWeaponBaselines[class] {
-			addField(updates, optRes(class, "CBodyComponent.m_nAnimationAlgorithm"), uint32(6))
+			if legacyPlayerAnimation {
+				addField(updates, optRes(class, "CBodyComponent.m_nAnimationAlgorithm"), uint32(6))
+			}
 			addField(updates, optRes(class, "m_bAnimGraphUpdateEnabled"), true)
 			addField(updates, optRes(class, "m_bAnimatedEveryTick"), true)
 			addField(updates, optRes(class, "m_flAnimTime"), float32(tick)/64)
@@ -2499,6 +2579,24 @@ func main() {
 		}
 	}
 
+	// The weapon in a player's hands follows the player's skeleton. Holstered and loose weapons
+	// pose themselves, and a loose one is not attached to anybody.
+	setWeaponSkeleton := func(updates *[]fieldUpdate, class string, active, loose bool) {
+		if legacyPlayerAnimation {
+			return
+		}
+		algorithm, masters, attachment := uint32(algorithmSequence), int32(0), uint32(973653956)
+		if active {
+			algorithm, masters = algorithmFollowsSkeleton, 1
+		}
+		if loose {
+			attachment = 0
+		}
+		appendAlgorithm(updates, optRes(class, "CBodyComponent.m_nAnimationAlgorithm"), algorithm)
+		addField(updates, optRes(class, "CBodyComponent.m_nSecondarySkeletonMasterCount"), masters)
+		addField(updates, optRes(class, "CBodyComponent.m_hierarchyAttachName"), attachment)
+	}
+
 	setPawnTeam := func(updates *[]fieldUpdate, team int) {
 		model, mask := tPlayerModelID, uint64(1)
 		if team == 3 {
@@ -2567,7 +2665,7 @@ func main() {
 		index := player.weaponIndex
 		serial := player.weaponSerial
 		handle := makeEHandle(index, serial)
-		state := weaponState{class: player.weaponClass, serial: serial, owner: pawnHandle, clip: player.weaponClip, recoil: player.weaponRecoil, item: player.weaponItem, grenade: player.grenade}
+		state := weaponState{class: player.weaponClass, serial: serial, owner: pawnHandle, active: active, clip: player.weaponClip, recoil: player.weaponRecoil, item: player.weaponItem, grenade: player.grenade}
 		prior, existed := weapons[index]
 		created := !existed || prior.serial != serial || prior.class != state.class
 		ownerChanged := created || prior.owner != pawnHandle
@@ -2582,6 +2680,9 @@ func main() {
 			if syntheticWeaponBaselines[cls] {
 				addField(&u, optRes(cls, "m_hPrevOwner"), pawnHandle)
 			}
+		}
+		if ownerChanged || prior.active != active {
+			setWeaponSkeleton(&u, cls, active, false)
 		}
 		if created || !prior.item.equal(state.item) {
 			mesh := recordedWeaponMesh(player.weaponDef, state.item)
@@ -2698,6 +2799,7 @@ func main() {
 			}
 			if before, visible := visibleDrops[drop.index]; created || !visible || before.serial != drop.serial {
 				setWeaponOwner(&u, class, cs2InvalidHandle, 0)
+				setWeaponSkeleton(&u, class, false, true)
 				setWeaponAnimation(&u, class, weaponAnimDropped, tick)
 			}
 			for axis, name := range []string{"X", "Y", "Z"} {
@@ -2941,20 +3043,13 @@ func main() {
 				if legacyPlayerAnimation {
 					addField(&u, pawnAnimAlgo, uint32(8))
 				} else {
-					graphID := uint64(9785864542908430973)
-					primaryID := uint64(9785864542908430973)
-					if ag2Bank != nil {
-						if ag2Bank.graphDefAG2 != 0 {
-							graphID = ag2Bank.graphDefAG2
-						}
-						if ag2Bank.primaryGraphID != 0 {
-							primaryID = ag2Bank.primaryGraphID
-						}
+					addField(&u, pawnGraphAG2, resourceID(worldModelGraph))
+					addField(&u, pawnPrimaryGraph, resourceID(worldModelGraph))
+					appendAlgorithm(&u, pawnAnimAlgo, algorithmGraph)
+					poses[m.slot].writeActiveWeapon(&u, ag2F, wepHandle, true)
+					if posed {
+						poses[m.slot].write(&u, ag2F, poseInputOf(&frames[fi], m.slot), wepHandle, srvTick)
 					}
-					addField(&u, pawnGraphAG2, graphID)
-					addField(&u, pawnPrimaryGraph, primaryID)
-					addField(&u, pawnAnimAlgo, uint32(4))
-					appendAG2PoseSpawn(&u, ag2F, ag2Bank, &ag2States[m.slot], ps, srvTick)
 				}
 				addField(&u, pawnClrRender, uint32(0xFFFFFFFF))
 				addField(&u, pawnEffects, uint32(0))
@@ -3082,6 +3177,9 @@ func main() {
 					addField(&pu, pawnVecX, vx)
 					addField(&pu, pawnVecY, vy)
 					addField(&pu, pawnVecZ, vz)
+				}
+				if ps.alive {
+					// The client interpolates by this clock, also while a player only turns.
 					addField(&pu, pawnSimulationTime, float32(srvTick)/64)
 				}
 				if ps.pitch != pp.pitch || ps.yaw != pp.yaw {
@@ -3153,7 +3251,12 @@ func main() {
 					addField(&pu, pawnShotsFired, ps.shotsFired)
 				}
 				if !legacyPlayerAnimation {
-					appendAG2PoseDelta(&pu, ag2F, ag2Bank, &ag2States[m.slot], ps, srvTick)
+					poses[m.slot].writeActiveWeapon(&pu, ag2F, wepHandle, false)
+				}
+				if posed && ps.alive {
+					poses[m.slot].write(&pu, ag2F, poseInputOf(&frames[fi], m.slot), wepHandle, srvTick)
+				} else {
+					poses[m.slot].rest()
 				}
 				if wepChanged {
 					addField(&pu, pawnActiveWep, wepHandle)
@@ -3306,17 +3409,31 @@ func main() {
 	fiRaw, _ := proto.Marshal(fiMsg)
 	appendDemoFrame(&out, int32(msg.EDemoCommands_DEM_FileInfo), lastTick, fiRaw, false)
 
-	finalBytes := out.Bytes()
-	binary.LittleEndian.PutUint32(finalBytes[8:12], uint32(fileInfoOffset))
-	binary.LittleEndian.PutUint32(finalBytes[12:16], uint32(spawngroupsOffset))
-
-	if err := os.WriteFile(*outPath, finalBytes, 0644); err != nil {
-		fail(fmt.Sprintf("write output: %v", err))
+	if out.err != nil {
+		fail(fmt.Sprintf("write output: %v", out.err))
+	}
+	if err := out.bw.Flush(); err != nil {
+		fail(fmt.Sprintf("flush output: %v", err))
+	}
+	var hdrPatch [8]byte
+	binary.LittleEndian.PutUint32(hdrPatch[0:4], uint32(fileInfoOffset))
+	binary.LittleEndian.PutUint32(hdrPatch[4:8], uint32(spawngroupsOffset))
+	if _, err := outFile.WriteAt(hdrPatch[:], 8); err != nil {
+		fail(fmt.Sprintf("patch output header: %v", err))
+	}
+	if err := outFile.Close(); err != nil {
+		fail(fmt.Sprintf("close output: %v", err))
+	}
+	outClosed = true
+	cleanupPart = nil
+	if err := os.Rename(partPath, *outPath); err != nil {
+		_ = os.Remove(partPath)
+		fail(fmt.Sprintf("publish output: %v", err))
 	}
 	if *jsonOut {
 		emitJsonResult(true, *outPath, "", len(frames), float64(pbTime))
 	} else {
-		fmt.Printf("Wrote %s (%.2f MB, %d ticks, %.1fs)\n", *outPath, float64(len(finalBytes))/1e6, len(frames), pbTime)
+		fmt.Printf("Wrote %s (%.2f MB, %d ticks, %.1fs)\n", *outPath, float64(out.n)/1e6, len(frames), pbTime)
 	}
 
 	if *verify {

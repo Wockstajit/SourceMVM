@@ -46,7 +46,6 @@
 #include <cstdarg>
 #include <cstdio>
 #include "../EasterEggs/EasterEggs.h"
-#include "../WorldWarp/WorldWarp.h"
 
 #include <string>
 #include <vector>
@@ -111,6 +110,7 @@ bool s_seekIssued = false;
 int s_seekRetries = 0;         // pre-roll re-seeks after an overrun (see SeekingPreRoll)
 bool s_preRollPaused = false;  // this landing was paused for its settle window (demo_pause toggles)
 int s_stateFrames = 0;          // frames spent in the current session state
+ULONGLONG s_flushStartMs = 0;   // wall-clock start of FlushingGpu (independent of locked host_framerate)
 int s_settleCount = 0;
 // Tick-exact start (see WarmingUp): frames spent approaching the start tick; bounds the
 // per-frame render.align trace only.
@@ -231,7 +231,7 @@ void WriteTakeCameraFiles() {
 	if (s_job.takeDir.empty() || s_cameraFrames.empty())
 		return;
 	CameraExport::Take take;
-	take.frames = s_cameraFrames;
+	take.frames = std::move(s_cameraFrames);
 	unsigned w = 0, h = 0;
 	RenderResolution_SwapChainSize(w, h);
 	if (w && h) { take.width = (int)w; take.height = (int)h; }
@@ -491,14 +491,6 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	// second check keeps the invariant even if a future caller bypasses the console grammar.
 	if (!Render_IsModalOpen()) {
 		outError = "the Render workspace is not open";
-		return false;
-	}
-
-	// Little Planet builds each picture from six views of one demo moment, rendered on six frames
-	// while the demo is held. A render job owns playback and records every frame, so it cannot hold
-	// the demo for the five extra views: the planet would stop updating for the whole take.
-	if (WorldWarp_WantsCubemap()) {
-		outError = "Little Planet cannot be rendered yet: it needs six views of each moment; turn World Effects off to render";
 		return false;
 	}
 
@@ -1283,6 +1275,7 @@ void RenderSessionDriver_RunFrame() {
 				s_manifestNotes += note;
 			}
 			s_stateFrames = 0;
+			s_flushStartMs = GetTickCount64();
 			Transition(S::FlushingGpu);
 		} else if (DemoPaused() && !s_awaitFirstFrame) {
 			// A mid-capture pause would schedule duplicate frames forever. The end-hold is only
@@ -1304,7 +1297,20 @@ void RenderSessionDriver_RunFrame() {
 		// on past the take's end point.
 		if (s_stateFrames == 1 && !DemoPaused())
 			DemoCmd("demo_pause");
-		if (s_stateFrames >= 10) {
+		// Wait a few frames before disarming HDR sequence so any final recorded frame's BeforeUi
+		// callback already queued on the render thread lands before we drain the staging ring.
+		if (s_stateFrames == 5 && s_job.out.format == RenderOutputFormat::Exr)
+			RenderHdrCapture_RequestDrain();
+		// Wait past the 10-frame retirement floor until both async CAfxCapture stream finalizers
+		// (B1 non-blocking shutdown) and any EXR ring/writer finish, bounded by wall-clock time
+		// rather than frame count (host_framerate is still locked during flush).
+		const bool streamsDone = !AfxStreams_HasPendingCaptureFinalization();
+		const bool hdrDone = (s_job.out.format != RenderOutputFormat::Exr) || !RenderHdrCapture_HasPendingWork();
+		const bool timedOut = s_flushStartMs != 0 && (GetTickCount64() - s_flushStartMs) >= 45000;
+		if (s_stateFrames >= 10 && ((streamsDone && hdrDone) || timedOut)) {
+			if (timedOut && (!streamsDone || !hdrDone))
+				Probe("flushing timed out after 45s (streamsDone=%d hdrDone=%d)",
+					streamsDone ? 1 : 0, hdrDone ? 1 : 0);
 			s_stateFrames = 0;
 			Transition(S::FinalizingStreams);
 		}

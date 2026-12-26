@@ -63,7 +63,12 @@ inline bool SnappyDecode(const uint8_t *src, size_t size, std::vector<uint8_t> &
             break;
         }
         if (offset == 0 || offset > o || out.size() - o < len) return false;
-        for (size_t k = 0; k < len; ++k, ++o) out[o] = out[o - offset]; // copies may overlap themselves
+        if (offset >= len) {
+            std::memcpy(out.data() + o, out.data() + o - offset, len);
+            o += len;
+        } else {
+            for (size_t k = 0; k < len; ++k, ++o) out[o] = out[o - offset]; // copies may overlap themselves
+        }
     }
     return o == out.size();
 }

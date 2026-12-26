@@ -18,6 +18,7 @@
 #include "WrpConsole.h"
 #include "hlaeFolder.h"
 
+#include <atomic>
 #include <string>
 #include <filesystem>
 
@@ -64,6 +65,12 @@ bool g_b_on_client_frame_stage_notify = false;
 
 extern "C" void afx_hook_source2_enable_on_client_frame_stage_notify(FFIBool value) {
     g_b_on_client_frame_stage_notify = FFIBOOL_TO_BOOL(value);
+}
+
+std::atomic<bool> g_b_rs_jobs_active{false};
+
+extern "C" void afx_hook_source2_set_jobs_active(FFIBool value) {
+    g_b_rs_jobs_active.store(FFIBOOL_TO_BOOL(value), std::memory_order_relaxed);
 }
 
 extern "C" int afx_hook_source2_make_handle(int entryIndex, int serialNumber) {
@@ -229,13 +236,14 @@ void AfxHookSource2Rs_Engine_Init() {
 }
 
 void AfxHookSource2Rs_Engine_RunJobQueue() {
-    if(nullptr != g_AfxHookSource2Rs_Engine) {
+    if(nullptr != g_AfxHookSource2Rs_Engine && g_b_rs_jobs_active.load(std::memory_order_relaxed)) {
         afx_hook_source2_rs_run_jobs(g_AfxHookSource2Rs_Engine);
     }
 }
 
 void AfxHookSource2Rs_Engine_Shutdown() {
     if(nullptr != g_AfxHookSource2Rs_Engine) {
+        g_b_rs_jobs_active.store(false, std::memory_order_relaxed);
         afx_hook_source2_rs_destroy(g_AfxHookSource2Rs_Engine);
         g_AfxHookSource2Rs_Engine = nullptr;
     }
@@ -285,13 +293,13 @@ void AfxHookSource2Rs_Engine_OnClientFrameStageNotify(int event_id, bool is_befo
 }
 
 void AfxHookSource2Rs_Engine_OnAddEntity(void * pEntityRef, int handle) {
-    if(nullptr != g_AfxHookSource2Rs_Engine) {
+    if(nullptr != g_AfxHookSource2Rs_Engine && g_b_on_add_entity) {
         afx_hook_source2_rs_on_add_entity(g_AfxHookSource2Rs_Engine, pEntityRef, handle);
     }
 }
 
 void AfxHookSource2Rs_Engine_OnRemoveEntity(void * pEntityRef, int handle) {
-    if(nullptr != g_AfxHookSource2Rs_Engine) {
+    if(nullptr != g_AfxHookSource2Rs_Engine && g_b_on_remove_entity) {
         afx_hook_source2_rs_on_remove_entity(g_AfxHookSource2Rs_Engine, pEntityRef, handle);
     }
 }

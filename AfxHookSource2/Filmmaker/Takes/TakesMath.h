@@ -238,12 +238,23 @@ inline uint64_t MoveKeys(float forward, float left) {
 }
 
 inline void WriteVectorMessage(std::vector<uint8_t> &out, uint32_t field, const float v[3]) {
-	std::vector<uint8_t> inner;
-	WriteFloatField(inner, 1, v[0]);
-	WriteFloatField(inner, 2, v[1]);
-	WriteFloatField(inner, 3, v[2]);
-	WriteBytesField(out, field, inner.data(), inner.size());
+	uint8_t inner[15];
+	inner[0] = uint8_t((1u << 3) | WireFixed32);
+	std::memcpy(inner + 1, &v[0], 4);
+	inner[5] = uint8_t((2u << 3) | WireFixed32);
+	std::memcpy(inner + 6, &v[1], 4);
+	inner[10] = uint8_t((3u << 3) | WireFixed32);
+	std::memcpy(inner + 11, &v[2], 4);
+	WriteBytesField(out, field, inner, sizeof(inner));
 }
+
+// Reusable scratch buffers for zero-allocation per-tick bot command construction/rewriting.
+struct CmdScratch {
+	std::vector<uint8_t> out;
+	std::vector<uint8_t> base;
+	std::vector<uint8_t> entry;
+	std::vector<uint8_t> inner;
+};
 
 inline bool ChangesView(const CmdRewrite &r) { return r.hasAim || std::fabs(r.yawOffset) > 1e-4f; }
 
@@ -263,8 +274,8 @@ inline void WriteTurnedAngles(std::vector<uint8_t> &out, uint32_t field, const u
 	WriteVectorMessage(out, field, ang);
 }
 
-inline std::vector<uint8_t> RewriteHistoryEntry(const uint8_t *data, size_t size, const CmdRewrite &r) {
-	std::vector<uint8_t> out;
+inline void RewriteHistoryEntryInto(const uint8_t *data, size_t size, const CmdRewrite &r, std::vector<uint8_t> &out) {
+	out.clear();
 	out.reserve(size + 16);
 	ForEachField(data, size, [&](const WireField &f) {
 		switch (f.number) {
@@ -290,11 +301,17 @@ inline std::vector<uint8_t> RewriteHistoryEntry(const uint8_t *data, size_t size
 		out.insert(out.end(), f.rawBegin, f.rawEnd);
 	});
 	if (r.hasEye) WriteVectorMessage(out, Field::kHistoryShootPos, r.eye);
+}
+
+inline std::vector<uint8_t> RewriteHistoryEntry(const uint8_t *data, size_t size, const CmdRewrite &r) {
+	std::vector<uint8_t> out;
+	RewriteHistoryEntryInto(data, size, r, out);
 	return out;
 }
 
-inline std::vector<uint8_t> RewriteBase(const uint8_t *data, size_t size, const CmdRewrite &r) {
-	std::vector<uint8_t> out;
+inline void RewriteBaseInto(const uint8_t *data, size_t size, const CmdRewrite &r,
+                            std::vector<uint8_t> &out, std::vector<uint8_t> &inner) {
+	out.clear();
 	out.reserve(size + 16);
 	const uint64_t strip = (r.stripAttack ? kInAttack | kInAttack2 : 0) | (r.hasMove ? kInMoveKeys : 0);
 	const uint64_t hold = r.hasMove ? MoveKeys(r.forward, r.left) : 0;
@@ -308,9 +325,16 @@ inline std::vector<uint8_t> RewriteBase(const uint8_t *data, size_t size, const 
 		case Field::kSubtickMoves:
 			// Key presses inside the tick. A new walk direction has its own keys, and a new view has no
 			// mouse steps; a jump or a shot keeps the moment it was pressed.
+			if (f.type == WireBytes && r.stripAttack) {
+				bool shot = false;
+				ForEachField(f.data, f.size, [&](const WireField &s) {
+					if (s.number == Field::kStepButton) shot = (s.varint & (kInAttack | kInAttack2)) != 0;
+				});
+				if (shot) return; // a press inside the tick fires as well as a held button does
+			}
 			if (f.type == WireBytes && (r.hasMove || r.hasAim)) {
 				uint64_t button = 0;
-				std::vector<uint8_t> inner;
+				inner.clear();
 				ForEachField(f.data, f.size, [&](const WireField &s) {
 					if (s.number == Field::kStepButton) button = s.varint;
 					if (s.number <= Field::kStepWhen) inner.insert(inner.end(), s.rawBegin, s.rawEnd);
@@ -339,11 +363,14 @@ inline std::vector<uint8_t> RewriteBase(const uint8_t *data, size_t size, const 
 			break;
 		case Field::kButtons:
 			if (strip || hold) {
-				std::vector<uint8_t> inner;
+				inner.clear();
 				uint64_t state = 0;
 				ForEachField(f.data, f.size, [&](const WireField &b) {
 					if (b.number == Field::kButtonState1 && b.type == WireVarint) state = b.varint;
-					else inner.insert(inner.end(), b.rawBegin, b.rawEnd);
+					else if (b.type == WireVarint) { // pressed and released this tick
+						WriteTag(inner, b.number, WireVarint);
+						WriteVarint(inner, b.varint & ~strip);
+					} else inner.insert(inner.end(), b.rawBegin, b.rawEnd);
 				});
 				WriteTag(inner, Field::kButtonState1, WireVarint);
 				WriteVarint(inner, (state & ~strip) | hold);
@@ -359,7 +386,7 @@ inline std::vector<uint8_t> RewriteBase(const uint8_t *data, size_t size, const 
 	// The client leaves out what is zero: a view straight ahead, no keys held.
 	if (!wroteAngles && ChangesView(r)) WriteTurnedAngles(out, Field::kViewAngles, nullptr, 0, r);
 	if (!wroteButtons && hold) {
-		std::vector<uint8_t> inner;
+		inner.clear();
 		WriteTag(inner, Field::kButtonState1, WireVarint);
 		WriteVarint(inner, hold);
 		WriteBytesField(out, Field::kButtons, inner.data(), inner.size());
@@ -372,26 +399,31 @@ inline std::vector<uint8_t> RewriteBase(const uint8_t *data, size_t size, const 
 	WriteInt32Field(out, Field::kClientTick, r.clientTick);
 	if (r.pawnHandle) WriteUint32Field(out, Field::kPawnHandle, r.pawnHandle);
 	if (r.weaponSelect) WriteInt32Field(out, Field::kWeaponSelect, r.weaponSelect);
+}
+
+inline std::vector<uint8_t> RewriteBase(const uint8_t *data, size_t size, const CmdRewrite &r) {
+	std::vector<uint8_t> out, inner;
+	RewriteBaseInto(data, size, r, out, inner);
 	return out;
 }
 
-// A recorded command, rewritten for the bot that plays it. Empty when the input is not valid.
-inline std::vector<uint8_t> RewriteCmdForBot(const uint8_t *data, size_t size, const CmdRewrite &r) {
-	std::vector<uint8_t> out;
-	out.reserve(size + 32);
+// A recorded command, rewritten for the bot into reusable scratch buffers. Empty out when input is invalid.
+inline bool RewriteCmdForBotInto(const uint8_t *data, size_t size, const CmdRewrite &r, CmdScratch &sc) {
+	sc.out.clear();
+	sc.out.reserve(size + 32);
 	const bool ok = ForEachField(data, size, [&](const WireField &f) {
 		switch (f.number) {
 		case Field::kBase:
 			if (f.type == WireBytes) {
-				const std::vector<uint8_t> base = RewriteBase(f.data, f.size, r);
-				WriteBytesField(out, f.number, base.data(), base.size());
+				RewriteBaseInto(f.data, f.size, r, sc.base, sc.inner);
+				WriteBytesField(sc.out, f.number, sc.base.data(), sc.base.size());
 				return;
 			}
 			break;
 		case Field::kInputHistory:
 			if (f.type == WireBytes) {
-				const std::vector<uint8_t> entry = RewriteHistoryEntry(f.data, f.size, r);
-				WriteBytesField(out, f.number, entry.data(), entry.size());
+				RewriteHistoryEntryInto(f.data, f.size, r, sc.entry);
+				WriteBytesField(sc.out, f.number, sc.entry.data(), sc.entry.size());
 				return;
 			}
 			break;
@@ -401,34 +433,51 @@ inline std::vector<uint8_t> RewriteCmdForBot(const uint8_t *data, size_t size, c
 			return; // the player's client guessing at blood and ragdolls
 		default: break;
 		}
-		out.insert(out.end(), f.rawBegin, f.rawEnd);
+		sc.out.insert(sc.out.end(), f.rawBegin, f.rawEnd);
 	});
-	if (!ok) out.clear();
-	return out;
+	if (!ok) sc.out.clear();
+	return !sc.out.empty();
+}
+
+// A recorded command, rewritten for the bot that plays it. Empty when the input is not valid.
+inline std::vector<uint8_t> RewriteCmdForBot(const uint8_t *data, size_t size, const CmdRewrite &r) {
+	CmdScratch sc;
+	RewriteCmdForBotInto(data, size, r, sc);
+	return std::move(sc.out);
+}
+
+// Zero-allocation move command builder reusing scratch buffers.
+inline void BuildMoveCmdInto(int32_t clientTick, uint32_t pawnHandle, float pitch, float yaw, float forward, float left,
+                             uint64_t held, int32_t weaponSelect, CmdScratch &sc) {
+	sc.inner.clear();
+	WriteTag(sc.inner, Field::kButtonState1, WireVarint);
+	WriteVarint(sc.inner, held | MoveKeys(forward, left));
+	sc.base.clear();
+	sc.base.reserve(64);
+	WriteInt32Field(sc.base, Field::kLegacyCommandNumber, clientTick);
+	WriteInt32Field(sc.base, Field::kClientTick, clientTick);
+	WriteBytesField(sc.base, Field::kButtons, sc.inner.data(), sc.inner.size());
+	const float ang[3] = {pitch, yaw, 0.0f};
+	WriteVectorMessage(sc.base, Field::kViewAngles, ang);
+	if (forward != 0.0f) WriteFloatField(sc.base, Field::kForward, forward);
+	if (left != 0.0f) WriteFloatField(sc.base, Field::kLeft, left);
+	if (weaponSelect) WriteInt32Field(sc.base, Field::kWeaponSelect, weaponSelect);
+	if (pawnHandle) WriteUint32Field(sc.base, Field::kPawnHandle, pawnHandle);
+	sc.out.clear();
+	sc.out.reserve(sc.base.size() + 4);
+	WriteBytesField(sc.out, Field::kBase, sc.base.data(), sc.base.size());
+}
+
+inline void BuildIdleCmdInto(int32_t clientTick, uint32_t pawnHandle, float pitch, float yaw, CmdScratch &sc) {
+	BuildMoveCmdInto(clientTick, pawnHandle, pitch, yaw, 0.0f, 0.0f, 0, 0, sc);
 }
 
 // A command with no recording behind it: look there, walk that way, hold these buttons.
 inline std::vector<uint8_t> BuildMoveCmd(int32_t clientTick, uint32_t pawnHandle, float pitch, float yaw, float forward, float left,
                                          uint64_t held, int32_t weaponSelect = 0) {
-	std::vector<uint8_t> angles;
-	WriteFloatField(angles, 1, pitch);
-	WriteFloatField(angles, 2, yaw);
-	WriteFloatField(angles, 3, 0.0f);
-	std::vector<uint8_t> buttons;
-	WriteTag(buttons, Field::kButtonState1, WireVarint);
-	WriteVarint(buttons, held | MoveKeys(forward, left));
-	std::vector<uint8_t> base;
-	WriteInt32Field(base, Field::kLegacyCommandNumber, clientTick);
-	WriteInt32Field(base, Field::kClientTick, clientTick);
-	WriteBytesField(base, Field::kButtons, buttons.data(), buttons.size());
-	WriteBytesField(base, Field::kViewAngles, angles.data(), angles.size());
-	if (forward != 0.0f) WriteFloatField(base, Field::kForward, forward);
-	if (left != 0.0f) WriteFloatField(base, Field::kLeft, left);
-	if (weaponSelect) WriteInt32Field(base, Field::kWeaponSelect, weaponSelect);
-	if (pawnHandle) WriteUint32Field(base, Field::kPawnHandle, pawnHandle);
-	std::vector<uint8_t> out;
-	WriteBytesField(out, Field::kBase, base.data(), base.size());
-	return out;
+	CmdScratch sc;
+	BuildMoveCmdInto(clientTick, pawnHandle, pitch, yaw, forward, left, held, weaponSelect, sc);
+	return std::move(sc.out);
 }
 
 // A bot standing still, looking where it was last told to.

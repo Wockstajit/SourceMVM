@@ -78,8 +78,22 @@ type result struct {
 	BytesOut      int    `json:"bytesOut"`
 }
 
+func defaultRepairWorkers() int {
+	w := runtime.GOMAXPROCS(0) / 2
+	if w < 1 {
+		w = 1
+	}
+	if w > 4 {
+		w = 4
+	}
+	return w
+}
+
+const maxDecodedFrameBytes = 256 << 20
+
 func main() {
 	debug.SetGCPercent(400)
+	debug.SetMemoryLimit(2 << 30)
 	inPath := flag.String("in", "", "path to the source .dem")
 	outPath := flag.String("out", "", "path to write the repaired .dem")
 	check := flag.Bool("check", false, "only report whether a repair is needed")
@@ -103,7 +117,7 @@ func main() {
 		_, stats, err = repair(data, true)
 	} else {
 		var bytesOut int
-		bytesOut, stats, err = repairToFile(data, *outPath, runtime.GOMAXPROCS(0))
+		bytesOut, stats, err = repairToFile(data, *outPath, defaultRepairWorkers())
 		if err == nil && stats.messages > 0 {
 			res.Output = *outPath
 			res.BytesOut = bytesOut
@@ -148,7 +162,7 @@ type frameEdit struct {
 }
 
 func repair(data []byte, checkOnly bool) ([]byte, stats, error) {
-	return repairWithWorkers(data, checkOnly, runtime.GOMAXPROCS(0))
+	return repairWithWorkers(data, checkOnly, defaultRepairWorkers())
 }
 
 func repairWithWorkers(data []byte, checkOnly bool, workers int) ([]byte, stats, error) {
@@ -234,6 +248,9 @@ func repairWithWorkers(data []byte, checkOnly bool, workers int) ([]byte, stats,
 
 				raw := payload
 				if compressed {
+					if dl, derr := snappy.DecodedLen(payload); derr != nil || dl < 0 || dl > maxDecodedFrameBytes {
+						continue // corrupt or oversized snappy block -> leave it alone
+					}
 					dec, err := snappy.Decode(decBuf, payload)
 					if err != nil {
 						continue // can't read it -> leave it alone
@@ -413,6 +430,9 @@ func repairToFile(data []byte, outPath string, workers int) (int, stats, error) 
 
 				raw := payload
 				if compressed {
+					if dl, derr := snappy.DecodedLen(payload); derr != nil || dl < 0 || dl > maxDecodedFrameBytes {
+						continue
+					}
 					dec, err := snappy.Decode(decBuf, payload)
 					if err != nil {
 						continue

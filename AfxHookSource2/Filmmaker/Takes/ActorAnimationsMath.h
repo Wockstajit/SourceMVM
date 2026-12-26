@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #pragma push_macro("min")
@@ -110,6 +111,9 @@ struct ClipFrame {
 	float dir[kCoreBones][3] = {};      // world direction each limb bone points (toward its child), CS2 space
 };
 
+static_assert(sizeof(ClipFrame) == (4 + kCoreBones * 4 + kCoreBones * 3) * sizeof(float),
+              "ClipFrame must match MVMACT02 binary frame layout");
+
 struct Clip {
 	std::string id;
 	std::string displayName;
@@ -121,9 +125,15 @@ struct Clip {
 	float pelvisDrop = 0.f;
 	float rootSpeed = 0.f; // inches per second the clip's root travels along the ground (0: stays put)
 	std::vector<ClipFrame> frames;
+	const ClipFrame *mappedFrames = nullptr;
+	uint32_t mappedFrameCount = 0;
+
+	size_t FrameCount() const { return mappedFrames ? size_t(mappedFrameCount) : frames.size(); }
+	const ClipFrame &FrameAt(size_t i) const { return mappedFrames ? mappedFrames[i] : frames[i]; }
 
 	float Duration() const {
-		return (frames.size() > 1 && fps > 0.f) ? float(frames.size() - 1) / fps : 0.f;
+		const size_t n = FrameCount();
+		return (n > 1 && fps > 0.f) ? float(n - 1) / fps : 0.f;
 	}
 };
 
@@ -142,9 +152,14 @@ struct Library {
 	Pose csBind[kCoreBones];  // the CS2 agent's bind pose (model space, CS2 axes), not whatever pose is live
 	bool hasBind = false;
 	std::vector<Clip> clips;
+	std::unordered_map<std::string, size_t> idIndex;
 	std::string status = "not loaded";
 
 	const Clip *Find(const std::string &id) const {
+		if (!idIndex.empty() && idIndex.size() == clips.size()) {
+			const auto it = idIndex.find(id);
+			return (it != idIndex.end() && it->second < clips.size()) ? &clips[it->second] : nullptr;
+		}
 		for (const auto &c : clips)
 			if (c.id == id) return &c;
 		return nullptr;
@@ -242,7 +257,7 @@ inline float SmoothStep01(float x) {
 
 // -- MVMACT01 pack loader --------------------------------------------------------------------------
 
-inline bool LoadPack(const uint8_t *data, size_t size, Library &out) {
+inline bool LoadPackInternal(const uint8_t *data, size_t size, Library &out, bool zeroCopy) {
 	out = Library{};
 	if (!data || size < 20) { out.status = "file too small"; return false; }
 	if (std::memcmp(data, "MVMACT02", 8) != 0) { out.status = "bad magic"; return false; }
@@ -270,7 +285,8 @@ inline bool LoadPack(const uint8_t *data, size_t size, Library &out) {
 	}
 	out.hasBind = true;
 	out.clips.reserve(clipCount);
-	constexpr size_t kFrameBytes = (4 + kCoreBones * 4 + kCoreBones * 3) * sizeof(float);
+	out.idIndex.reserve(clipCount);
+	constexpr size_t kFrameBytes = sizeof(ClipFrame);
 	for (uint32_t i = 0; i < clipCount; ++i) {
 		if (off + 148 > size) { out.status = "truncated clip header"; return false; }
 		Clip c;
@@ -294,26 +310,58 @@ inline bool LoadPack(const uint8_t *data, size_t size, Library &out) {
 			out.status = "truncated clip frames";
 			return false;
 		}
-		c.frames.resize(frameCount);
-		for (uint32_t f = 0; f < frameCount; ++f) {
-			std::memcpy(c.frames[f].pelvisDelta, data + off, 12); off += 12;
-			std::memcpy(&c.frames[f].groundLift, data + off, 4); off += 4;
-			std::memcpy(c.frames[f].rotDelta, data + off, kCoreBones * 16); off += kCoreBones * 16;
-			std::memcpy(c.frames[f].dir, data + off, kCoreBones * 12); off += kCoreBones * 12;
+		const size_t byteLen = size_t(frameCount) * kFrameBytes;
+		if (zeroCopy && (reinterpret_cast<uintptr_t>(data + off) % alignof(ClipFrame)) == 0) {
+			c.mappedFrames = reinterpret_cast<const ClipFrame *>(data + off);
+			c.mappedFrameCount = frameCount;
+			off += byteLen;
+		} else {
+			c.frames.resize(frameCount);
+			std::memcpy(c.frames.data(), data + off, byteLen);
+			off += byteLen;
 		}
+		out.idIndex.emplace(c.id, out.clips.size());
 		out.clips.push_back(std::move(c));
 	}
 	out.status = "loaded " + std::to_string(out.clips.size()) + " clips";
 	return true;
 }
 
+inline bool LoadPack(const uint8_t *data, size_t size, Library &out) {
+	return LoadPackInternal(data, size, out, false);
+}
+
+// Zero-copy pack loader: `data` must remain mapped for the lifetime of `out`.
+inline bool LoadPackMapped(const uint8_t *data, size_t size, Library &out) {
+	return LoadPackInternal(data, size, out, true);
+}
+
 // -- Clip sampling & cue timeline evaluation -------------------------------------------------------
+
+inline float SampleClipGroundLift(const Clip &clip, float clipTimeSec, bool loop) {
+	const size_t nFrames = clip.FrameCount();
+	const float dur = clip.Duration();
+	if (nFrames == 0 || dur <= 1e-6f) return 0.f;
+	float t = clipTimeSec;
+	if (loop) {
+		t = std::fmod(t, dur);
+		if (t < 0.f) t += dur;
+	} else {
+		t = std::clamp(t, 0.f, dur);
+	}
+	const float fPos = t * clip.fps;
+	const size_t f0 = std::min<size_t>(size_t(std::floor(fPos)), nFrames - 1);
+	const size_t f1 = std::min<size_t>(f0 + 1, nFrames - 1);
+	const float alpha = std::clamp(fPos - float(f0), 0.f, 1.f);
+	return clip.FrameAt(f0).groundLift + alpha * (clip.FrameAt(f1).groundLift - clip.FrameAt(f0).groundLift);
+}
 
 inline void SampleClip(const Clip &clip, float clipTimeSec, bool loop, float pelvisOut[3],
                        float rotOut[kCoreBones][4], float dirOut[kCoreBones][3] = nullptr,
                        float *liftOut = nullptr) {
+	const size_t nFrames = clip.FrameCount();
 	const float dur = clip.Duration();
-	if (clip.frames.empty() || dur <= 1e-6f) {
+	if (nFrames == 0 || dur <= 1e-6f) {
 		for (int k = 0; k < 3; ++k) pelvisOut[k] = 0.f;
 		for (int b = 0; b < kCoreBones; ++b) QuatIdentity(rotOut[b]);
 		if (dirOut) std::memset(dirOut, 0, sizeof(float) * kCoreBones * 3);
@@ -328,21 +376,30 @@ inline void SampleClip(const Clip &clip, float clipTimeSec, bool loop, float pel
 		t = std::clamp(t, 0.f, dur);
 	}
 	const float fPos = t * clip.fps;
-	const size_t f0 = std::min<size_t>(size_t(std::floor(fPos)), clip.frames.size() - 1);
-	const size_t f1 = std::min<size_t>(f0 + 1, clip.frames.size() - 1);
+	const size_t f0 = std::min<size_t>(size_t(std::floor(fPos)), nFrames - 1);
+	const size_t f1 = std::min<size_t>(f0 + 1, nFrames - 1);
 	const float alpha = std::clamp(fPos - float(f0), 0.f, 1.f);
-	const auto &a = clip.frames[f0];
-	const auto &b = clip.frames[f1];
+	const auto &a = clip.FrameAt(f0);
+	const auto &b = clip.FrameAt(f1);
 	for (int k = 0; k < 3; ++k)
 		pelvisOut[k] = a.pelvisDelta[k] + alpha * (b.pelvisDelta[k] - a.pelvisDelta[k]);
 	for (int bi = 0; bi < kCoreBones; ++bi)
 		QuatSlerp(a.rotDelta[bi], b.rotDelta[bi], alpha, rotOut[bi]);
 	if (dirOut) {
 		for (int bi = 0; bi < kCoreBones; ++bi) {
+			if (kCoreChild[bi] < 0) {
+				dirOut[bi][0] = dirOut[bi][1] = dirOut[bi][2] = 0.f;
+				continue;
+			}
 			float d[3];
 			for (int k = 0; k < 3; ++k) d[k] = a.dir[bi][k] + alpha * (b.dir[bi][k] - a.dir[bi][k]);
-			const float n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-			for (int k = 0; k < 3; ++k) dirOut[bi][k] = n > 1e-5f ? d[k] / n : 0.f;
+			const float n2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+			if (n2 > 1e-10f) {
+				const float inv = 1.f / std::sqrt(n2);
+				for (int k = 0; k < 3; ++k) dirOut[bi][k] = d[k] * inv;
+			} else {
+				dirOut[bi][0] = dirOut[bi][1] = dirOut[bi][2] = 0.f;
+			}
 		}
 	}
 	if (liftOut) *liftOut = a.groundLift + alpha * (b.groundLift - a.groundLift);
@@ -352,18 +409,21 @@ inline void SampleClip(const Clip &clip, float clipTimeSec, bool loop, float pel
 // clip's own frame (x is the way the actor faces). Loops add one cycle's travel each time round.
 inline void RootMotionOffset(const Clip &clip, const Cue &cue, double tSec, float out[2]) {
 	out[0] = out[1] = 0.f;
+	const size_t nFrames = clip.FrameCount();
 	const float dur = clip.Duration();
-	if (clip.frames.size() < 2 || dur <= 1e-6f) return;
+	if (nFrames < 2 || dur <= 1e-6f) return;
 	const float spd = std::clamp(cue.speed, 0.1f, 3.0f);
 	double clipT = double(std::max(0.f, cue.startTime)) + tSec * double(spd);
 	const auto at = [&](double t, float xy[2]) {
 		t = std::clamp(t, 0.0, double(dur));
 		const double fPos = t * double(clip.fps);
-		const size_t f0 = std::min<size_t>(size_t(std::floor(fPos)), clip.frames.size() - 1);
-		const size_t f1 = std::min<size_t>(f0 + 1, clip.frames.size() - 1);
+		const size_t f0 = std::min<size_t>(size_t(std::floor(fPos)), nFrames - 1);
+		const size_t f1 = std::min<size_t>(f0 + 1, nFrames - 1);
 		const float a = float(std::clamp(fPos - double(f0), 0.0, 1.0));
+		const auto &fa = clip.FrameAt(f0);
+		const auto &fb = clip.FrameAt(f1);
 		for (int k = 0; k < 2; ++k)
-			xy[k] = clip.frames[f0].pelvisDelta[k] + a * (clip.frames[f1].pelvisDelta[k] - clip.frames[f0].pelvisDelta[k]);
+			xy[k] = fa.pelvisDelta[k] + a * (fb.pelvisDelta[k] - fa.pelvisDelta[k]);
 	};
 	float first[2], last[2], cur[2];
 	at(0.0, first);
@@ -382,7 +442,7 @@ inline void RootMotionOffset(const Clip &clip, const Cue &cue, double tSec, floa
 inline void SampleClipRootVelocity(const Clip &clip, double tSec, float speed, bool loop, float outVelXY[2]) {
 	outVelXY[0] = outVelXY[1] = 0.f;
 	const float dur = clip.Duration();
-	if (clip.frames.size() < 2 || clip.fps <= 0.f || dur <= 1e-5f) return;
+	if (clip.FrameCount() < 2 || clip.fps <= 0.f || dur <= 1e-5f) return;
 	const float spd = std::clamp(speed, 0.1f, 3.0f);
 	double clipT = tSec * double(spd);
 	if (!loop && (clipT < 0.0 || clipT >= double(dur))) return;
@@ -425,8 +485,13 @@ inline SampledPose BlendSampledPoses(const SampledPose &a, const SampledPose &b,
 		QuatSlerp(a.rotDelta[i], b.rotDelta[i], alpha, out.rotDelta[i]);
 		float d[3];
 		for (int k = 0; k < 3; ++k) d[k] = a.dir[i][k] * (1.f - alpha) + b.dir[i][k] * alpha;
-		const float n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-		for (int k = 0; k < 3; ++k) out.dir[i][k] = n > 1e-5f ? d[k] / n : 0.f;
+		const float n2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+		if (n2 > 1e-10f) {
+			const float inv = 1.f / std::sqrt(n2);
+			for (int k = 0; k < 3; ++k) out.dir[i][k] = d[k] * inv;
+		} else {
+			out.dir[i][0] = out.dir[i][1] = out.dir[i][2] = 0.f;
+		}
 	}
 	out.groundLift = a.groundLift * (1.f - alpha) + b.groundLift * alpha;
 	return out;
@@ -486,9 +551,15 @@ inline SampledPose EvaluateCues(const Library &lib, const std::vector<Cue> &cues
 	// Check for crossfade from the previous cue if current cue is still blending in
 	const Cue &curCue = cues[activeIdx];
 	const double curLocalT = elapsedSec - double(curCue.startTick) / tickRate;
-	if (activeIdx > 0 && curCue.blendIn > 1e-4f && curLocalT < double(curCue.blendIn)) {
+	if (curCue.blendIn > 1e-4f && curLocalT < double(curCue.blendIn)) {
+		// The one before it in time: an added cue goes to the end of the list, wherever it starts.
+		int prevIdx = -1;
+		for (int i = 0; i < (int)cues.size(); ++i) {
+			if (i == activeIdx || cues[i].startTick > curCue.startTick) continue;
+			if (prevIdx < 0 || cues[i].startTick >= cues[prevIdx].startTick) prevIdx = i;
+		}
 		SampledPose prev;
-		if (evalOne(activeIdx - 1, prev)) {
+		if (evalOne(prevIdx, prev)) {
 			const float alpha = SmoothStep01(float(curLocalT) / curCue.blendIn);
 			out = BlendSampledPoses(prev, cur, alpha);
 			out.weaponClass = cur.weaponClass;

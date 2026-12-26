@@ -6,11 +6,10 @@
 #include "Filmmaker/Debug/MvmDebugLog.h"
 #include "Filmmaker/Movie/ParticleFx.h"
 #include "../Shared/StringTools.h"
+#include <cstdio>
 
 
 bool g_bHookedMirvColors = false;
-extern u_char* g_pHudReticle_WashColor_T;
-extern u_char* g_pHudReticle_WashColor_CT;
 
 std::vector<AfxBasicColor> afxBasicColors = {
 	{ "red",		{ 255, 0, 0, 255 }		},
@@ -29,8 +28,8 @@ std::vector<AfxBasicColor> afxBasicColors = {
 	{ "transparent",{ 0, 0, 0, 0 }			},
 };
 
-const afxUtils::RGBA TdefaultColor = { 0xE0, 0xAF, 0x56, 0xFF };
-const afxUtils::RGBA CTdefaultColor = { 0x72, 0x9B, 0xDD, 0xFF };
+constexpr afxUtils::RGBA TdefaultColor = { 0xE0, 0xAF, 0x56, 0xFF };
+constexpr afxUtils::RGBA CTdefaultColor = { 0x72, 0x9B, 0xDD, 0xFF };
 const afxUtils::RGBA TdefaultWashColor = { 0xEA, 0xBE, 0x54, 0xFF };
 const afxUtils::RGBA CTdefaultWashColor = { 0x96, 0xC8, 0xFA, 0xFF };
 
@@ -139,7 +138,12 @@ struct MirvColors {
 // result back through here, so there is exactly one source of truth.
 void MirvColors_SetSmokeColor(bool ct,bool enabled,int r,int g,int b) {
     auto& color=ct?g_MirvColors.smokes.CTcolor:g_MirvColors.smokes.Tcolor;
-    if(enabled) {advancedfx::CFakeCommandArgs args("color");args.AddArg(std::to_string(r).c_str());args.AddArg(std::to_string(g).c_str());args.AddArg(std::to_string(b).c_str());color.setColor(&args);}
+    if(enabled) {
+        color.value = { (uint8_t)r, (uint8_t)g, (uint8_t)b, 255 };
+        char buf[32];
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d %d %d", r, g, b);
+        color.userValue = buf;
+    }
     color.use=enabled;
 }
 const char* MirvColors_GetSmokeColorName(bool ct) {
@@ -192,43 +196,36 @@ void applyTeamIdOverheadColors () {
 typedef void (__fastcall *g_Original_setGlowColor_t)(u_char* glowProperty, uint32_t color);
 g_Original_setGlowColor_t g_Original_setGlowColor = nullptr;
 
+static constexpr uint32_t PackMirvRgba(const afxUtils::RGBA& c) {
+	return ((uint32_t)c.a << 24) | ((uint32_t)c.b << 16) | ((uint32_t)c.g << 8) | (uint32_t)c.r;
+}
+
+static uint32_t PackNonZeroGlowColor(const afxUtils::RGBA& c) {
+	const afxUtils::RGBA clamped = {
+		c.r == 0 ? (uint8_t)1 : c.r,
+		c.g == 0 ? (uint8_t)1 : c.g,
+		c.b == 0 ? (uint8_t)1 : c.b,
+		c.a == 0 ? (uint8_t)1 : c.a
+	};
+	return PackMirvRgba(clamped);
+}
+
 void __fastcall new_setGlowColor(u_char* glowProperty, uint32_t color) {
+	if (!g_MirvColors.glow.Tcolor.use && !g_MirvColors.glow.CTcolor.use) {
+		g_Original_setGlowColor(glowProperty, color);
+		return;
+	}
+
+	constexpr uint32_t kTDefaultRgb = PackMirvRgba(TdefaultColor) & 0x00FFFFFFu;
+	constexpr uint32_t kCTDefaultRgb = PackMirvRgba(CTdefaultColor) & 0x00FFFFFFu;
+	const uint32_t colorRgb = color & 0x00FFFFFFu;
 
 	// alpha is dynamic there
-	if (
-		(afxUtils::rgbaToHex(g_MirvColors.glow.Tcolor.defaultValue) & 0x00FFFFFF) == (color & 0x00FFFFFF)
-	)
-	{ 
+	if (g_MirvColors.glow.Tcolor.use && kTDefaultRgb == colorRgb) {
 		// there is some weird issue when its 0
-		if (g_MirvColors.glow.Tcolor.use) {
-			if (g_MirvColors.glow.Tcolor.value.r == 0)
-				g_MirvColors.glow.Tcolor.value.r = 1;
-			if (g_MirvColors.glow.Tcolor.value.g == 0)
-				g_MirvColors.glow.Tcolor.value.g = 1;
-			if (g_MirvColors.glow.Tcolor.value.b == 0)
-				g_MirvColors.glow.Tcolor.value.b = 1;
-			if (g_MirvColors.glow.Tcolor.value.a == 0)
-				g_MirvColors.glow.Tcolor.value.a = 1;
-
-			color = afxUtils::rgbaToHex(g_MirvColors.glow.Tcolor.value); 
-		}
-	} 
-	else if (
-		(afxUtils::rgbaToHex(g_MirvColors.glow.CTcolor.defaultValue) & 0x00FFFFFF) == (color & 0x00FFFFFF)
-	) 
-	{ 
-		if (g_MirvColors.glow.CTcolor.use) {
-			if (g_MirvColors.glow.CTcolor.value.r == 0)
-				g_MirvColors.glow.CTcolor.value.r = 1;
-			if (g_MirvColors.glow.CTcolor.value.g == 0)
-				g_MirvColors.glow.CTcolor.value.g = 1;
-			if (g_MirvColors.glow.CTcolor.value.b == 0)
-				g_MirvColors.glow.CTcolor.value.b = 1;
-			if (g_MirvColors.glow.CTcolor.value.a == 0)
-				g_MirvColors.glow.CTcolor.value.a = 1;
-
-			color = afxUtils::rgbaToHex(g_MirvColors.glow.CTcolor.value); 
-		}
+		color = PackNonZeroGlowColor(g_MirvColors.glow.Tcolor.value);
+	} else if (g_MirvColors.glow.CTcolor.use && kCTDefaultRgb == colorRgb) {
+		color = PackNonZeroGlowColor(g_MirvColors.glow.CTcolor.value);
 	}
 
 	g_Original_setGlowColor(glowProperty, color);
@@ -238,8 +235,12 @@ typedef void (__fastcall *g_Original_setSmokeProps_t)(CEntityInstance* param_1);
 g_Original_setSmokeProps_t g_Original_setSmokeProps = nullptr;
 
 void __fastcall new_setSmokeProps(CEntityInstance* param_1) {
+	if (!g_MirvColors.smokes.Tcolor.use && !g_MirvColors.smokes.CTcolor.use) {
+		g_Original_setSmokeProps(param_1);
+		return;
+	}
 	auto team = param_1->GetTeam();
-	auto smokeColor = (ParticleData*)(param_1 + g_clientDllOffsets.C_SmokeGrenadeProjectile.m_vSmokeColor);
+	auto smokeColor = (ParticleData*)((u_char*)param_1 + g_clientDllOffsets.C_SmokeGrenadeProjectile.m_vSmokeColor);
 
 	if (team == 2 && g_MirvColors.smokes.Tcolor.use)
 	{
@@ -308,23 +309,21 @@ void MirvColors_PumpSmokeGrenadeTrails() {
 		auto* entity = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, i);
 		if (!entity) continue;
 		const char* className = entity->GetClassName();
-		if (!className || 0 != _stricmp(className, "smokegrenade_projectile"))
+		if (!className || (className[0] != 's' && className[0] != 'S')
+			|| 0 != _stricmp(className, "smokegrenade_projectile"))
 			continue;
 		if (-1 != Filmmaker::ParticleFx_SmokeTrailLookup(entity))
 			continue;
 
-		// Probe both attachment names proven by the native Molotov function. The exact
-		// incendiary call below remains unchanged; these lookups only tell us whether the
-		// smoke model exposes the same named anchor.
-		const uint8_t smokeAttachment = entity->LookupAttachment(kSmokeFlightAttachment);
-		const uint8_t incAttachment = entity->LookupAttachment("incgrenade_particle");
-		const uint8_t molotovAttachment = entity->LookupAttachment("molotov_particle");
 		g_Original_dispatchGrenadeParticle(kSmokeFlightParticle, 5, entity,
 			kSmokeFlightAttachment, false, -1, nullptr, false);
 		// Dispatch is void and internally owns the effect. A non-negative sentinel prevents
 		// duplicate dispatches; OnRemoveEntity forgets it before the entity memory is reused.
 		Filmmaker::ParticleFx_SmokeTrailTrack(entity, 1);
 		if (Filmmaker::MvmDebugLog_Active()) {
+			const uint8_t smokeAttachment = entity->LookupAttachment(kSmokeFlightAttachment);
+			const uint8_t incAttachment = entity->LookupAttachment("incgrenade_particle");
+			const uint8_t molotovAttachment = entity->LookupAttachment("molotov_particle");
 			Filmmaker::MvmDebugLog_Linef("fx.smoke_native",
 				"dispatch ent=%p index=%d class=%s enabled=1 particle=%s attach=%s attachIndex=%u nativeIncAttachIndex=%u nativeMolotovAttachIndex=%u path=native_entity_particle",
 				entity, i, className, kSmokeFlightParticle, kSmokeFlightAttachment,
@@ -338,7 +337,16 @@ typedef void (__fastcall *g_Original_drawStuff_t)(CEntityInstance* param_1, char
 g_Original_drawStuff_t g_Original_drawStuff = nullptr;
 
 void __fastcall new_drawStuff(CEntityInstance* param_1, char param_2) {
-	SOURCESDK::CS2::Cvar_s * handle_show_xray = SOURCESDK::CS2::g_pCVar->GetCvar(SOURCESDK::CS2::g_pCVar->FindConVar("spec_show_xray", false).Get());
+	SOURCESDK::CS2::Cvar_s * handle_show_xray = nullptr;
+	if (SOURCESDK::CS2::g_pCVar) {
+		static SOURCESDK::CS2::ConVarHandle s_xrayHandle;
+		if (!s_xrayHandle.IsValid()) {
+			s_xrayHandle = SOURCESDK::CS2::g_pCVar->FindConVar("spec_show_xray", false);
+		}
+		if (s_xrayHandle.IsValid()) {
+			handle_show_xray = SOURCESDK::CS2::g_pCVar->GetCvar(s_xrayHandle.Get());
+		}
+	}
 	bool& canCreateGrenadeTrail = *(bool*)((u_char*)param_1
 		+ g_clientDllOffsets.C_BaseCSGrenadeProjectile.m_bCanCreateGrenadeTrail);
 	const char* name = param_1->GetClassName();
@@ -348,52 +356,60 @@ void __fastcall new_drawStuff(CEntityInstance* param_1, char param_2) {
 		return;
 	}
 
+	if (!name || !StringEndsWith(name, "_projectile")) {
+		g_Original_drawStuff(param_1, param_2);
+		return;
+	}
+
 	auto team = param_1->GetTeam();
+	if (!shouldGlowProjectile(name, team)) return;
 
-	if (StringEndsWith(name, "_projectile")) {
-		if (!shouldGlowProjectile(name, team)) return;
+	bool useColor = false;
+	ParticleData color = {};
+	ParticleData data = { 
+		4.0f, // seems to be lifetime, but there is weird issue when changing it
+		g_MirvColors.trails.width,
+		1.0f // alpha
+	};
 
-		auto CGameParticleManager = g_Original_getParticleManager();
-		bool useColor = false;
-		ParticleData color;
-		ParticleData data = { 
-			4.0f, // seems to be lifetime, but there is weird issue when changing it
-			g_MirvColors.trails.width,
-			1.0f // alpha
-		};
+	if (team == 2 && g_MirvColors.trails.Tcolor.use) {
+		useColor = true;
+		color.a1 = (float)g_MirvColors.trails.Tcolor.value.r;
+		color.a2 = (float)g_MirvColors.trails.Tcolor.value.g;
+		color.a3 = (float)g_MirvColors.trails.Tcolor.value.b;
+		data.a3 = g_MirvColors.trails.Tcolor.value.a / 255.0f;
+	} else if (team == 3 && g_MirvColors.trails.CTcolor.use) {
+		useColor = true;
+		color.a1 = (float)g_MirvColors.trails.CTcolor.value.r;
+		color.a2 = (float)g_MirvColors.trails.CTcolor.value.g;
+		color.a3 = (float)g_MirvColors.trails.CTcolor.value.b;
+		data.a3 = g_MirvColors.trails.CTcolor.value.a / 255.0f;
+	}
 
-		if (team == 2 && g_MirvColors.trails.Tcolor.use) {
-			useColor = true;
-			color.a1 = (float)g_MirvColors.trails.Tcolor.value.r;
-			color.a2 = (float)g_MirvColors.trails.Tcolor.value.g;
-			color.a3 = (float)g_MirvColors.trails.Tcolor.value.b;
-			data.a3 = g_MirvColors.trails.Tcolor.value.a / 255.0f;
-		} else if (team == 3 && g_MirvColors.trails.CTcolor.use) {
-			useColor = true;
-			color.a1 = (float)g_MirvColors.trails.CTcolor.value.r;
-			color.a2 = (float)g_MirvColors.trails.CTcolor.value.g;
-			color.a3 = (float)g_MirvColors.trails.CTcolor.value.b;
-			data.a3 = g_MirvColors.trails.CTcolor.value.a / 255.0f;
+	const bool customWidth = g_MirvColors.trails.width != 1.0f;
+	if (!useColor && !customWidth) {
+		g_Original_drawStuff(param_1, param_2);
+		return;
+	}
+
+	auto CGameParticleManager = g_Original_getParticleManager();
+	int& effectIdx = *(int*)((u_char*)param_1 + g_clientDllOffsets.C_BaseCSGrenadeProjectile.m_nSnapshotTrajectoryEffectIndex);
+
+	if (useColor && effectIdx == -1) {
+		*(float*)((u_char*)param_1 + g_clientDllOffsets.C_BaseCSGrenadeProjectile.m_flTrajectoryTrailEffectCreationTime) = g_MirvTime.curtime_get();
+
+		int idx = 0;
+		g_Original_createParticle(CGameParticleManager, &idx, "particles/entity/spectator_utility_trail.vpcf", 8, 0, 0, 0, 0);
+		effectIdx = idx;
+
+		g_Original_updateParticle(CGameParticleManager, idx, 0x10, &color, 0);
+		g_Original_drawStuff(param_1, param_2);
+	} else {
+		g_Original_drawStuff(param_1, param_2);
+		if (effectIdx != -1) {
+			g_Original_updateParticle(CGameParticleManager, effectIdx, 0x3, &data, 0);
 		}
-
-		if (
-			useColor &&
-			*(int *)(param_1 + g_clientDllOffsets.C_BaseCSGrenadeProjectile.m_nSnapshotTrajectoryEffectIndex) == -1
-		) {
-			*(float*)(param_1 + g_clientDllOffsets.C_BaseCSGrenadeProjectile.m_flTrajectoryTrailEffectCreationTime) = g_MirvTime.curtime_get();
-
-			int idx = 0;
-			g_Original_createParticle(CGameParticleManager, &idx, "particles/entity/spectator_utility_trail.vpcf", 8, 0, 0, 0, 0);
-			*(int *)(param_1 + g_clientDllOffsets.C_BaseCSGrenadeProjectile.m_nSnapshotTrajectoryEffectIndex) = idx;
-
-			g_Original_updateParticle(CGameParticleManager, idx, 0x10, &color, 0);
-			g_Original_drawStuff(param_1, param_2);
-		} else {
-			g_Original_drawStuff(param_1, param_2);
-			g_Original_updateParticle(CGameParticleManager, *(int *)(param_1 + g_clientDllOffsets.C_BaseCSGrenadeProjectile.m_nSnapshotTrajectoryEffectIndex), 0x3, &data, 0);
-		}
-
-	} 
+	}
 }
 
 bool getAddresses(HMODULE clientDll) {

@@ -153,21 +153,40 @@ inline std::vector<AeKey> AeKeys(const Take& t) {
 	return keys;
 }
 
-inline std::string Num(double v, int digits) {
+inline void AppendNum(std::string& out, double v, int digits) {
 	char buf[48];
-	std::snprintf(buf, sizeof(buf), "%.*f", digits, std::fabs(v) < 1e-9 ? 0.0 : v);
-	return buf;
+	const int n = std::snprintf(buf, sizeof(buf), "%.*f", digits, std::fabs(v) < 1e-9 ? 0.0 : v);
+	if (n > 0) out.append(buf, (size_t)n);
+}
+
+inline void AppendInt(std::string& out, long long v) {
+	char buf[32];
+	const int n = std::snprintf(buf, sizeof(buf), "%lld", v);
+	if (n > 0) out.append(buf, (size_t)n);
+}
+
+inline std::string Num(double v, int digits) {
+	std::string out;
+	AppendNum(out, v, digits);
+	return out;
 }
 
 // Keeps a name safe inside a JavaScript double-quoted string.
-inline std::string Quoted(const std::string& s) {
-	std::string r = "\"";
+inline void AppendQuoted(std::string& out, const std::string& s) {
+	out.push_back('"');
 	for (unsigned char c : s) {
-		if (c == '\\' || c == '"') { r += '\\'; r += (char)c; }
-		else if (c < 0x20) r += ' ';
-		else r += (char)c;
+		if (c == '\\' || c == '"') { out.push_back('\\'); out.push_back((char)c); }
+		else if (c < 0x20) out.push_back(' ');
+		else out.push_back((char)c);
 	}
-	return r + "\"";
+	out.push_back('"');
+}
+
+inline std::string Quoted(const std::string& s) {
+	std::string r;
+	r.reserve(s.size() + 4);
+	AppendQuoted(r, s);
+	return r;
 }
 
 // File > Scripts > Run Script File in After Effects. Frame 0 of the new comp is the take's first
@@ -175,19 +194,30 @@ inline std::string Quoted(const std::string& s) {
 inline std::string AfterEffectsScript(const Take& t) {
 	const std::vector<AeKey> keys = AeKeys(t);
 	std::string s;
+	s.reserve(2048 + keys.size() * 96);
 	s += "// SOURCE:MVM camera for After Effects: File > Scripts > Run Script File.\n";
 	s += "// It adds a comp the render's size, rate and length with this take's camera keyed on every frame.\n";
 	s += "// Put the rendered plates in at frame 0. 3D layers then sit in the shot with no camera track.\n";
 	s += "(function () {\n";
-	s += "var NAME = " + Quoted(t.name) + ";\n";
-	s += "var FPS = " + Num(t.fps, 6) + ";\n";
-	s += "var WIDTH = " + std::to_string(t.width) + ", HEIGHT = " + std::to_string(t.height) + ";\n";
-	s += "// " + Num(t.options.scale, 4) + " px per Source unit" + (t.options.recentre ? "; the first frame's camera is at [0, 0, 0]" : "; Source's map coordinates") + ".\n";
+	s += "var NAME = "; AppendQuoted(s, t.name); s += ";\n";
+	s += "var FPS = "; AppendNum(s, t.fps, 6); s += ";\n";
+	s += "var WIDTH = "; AppendInt(s, t.width); s += ", HEIGHT = "; AppendInt(s, t.height); s += ";\n";
+	s += "// "; AppendNum(s, t.options.scale, 4); s += " px per Source unit";
+	s += (t.options.recentre ? "; the first frame's camera is at [0, 0, 0]" : "; Source's map coordinates");
+	s += ".\n";
 	s += "// rig x, y, z (px), rig heading (Y Rotation, degrees), camera orientation x, y, z (degrees), zoom (px)\n";
 	s += "var KEYS = [\n";
 	for (const AeKey& k : keys) {
-		s += "[" + Num(k.pos[0], 3) + "," + Num(k.pos[1], 3) + "," + Num(k.pos[2], 3) + "," + Num(k.heading, 4) + ","
-			+ Num(k.orient[0], 4) + "," + Num(k.orient[1], 4) + "," + Num(k.orient[2], 4) + "," + Num(k.zoom, 3) + "],\n";
+		s.push_back('[');
+		AppendNum(s, k.pos[0], 3); s.push_back(',');
+		AppendNum(s, k.pos[1], 3); s.push_back(',');
+		AppendNum(s, k.pos[2], 3); s.push_back(',');
+		AppendNum(s, k.heading, 4); s.push_back(',');
+		AppendNum(s, k.orient[0], 4); s.push_back(',');
+		AppendNum(s, k.orient[1], 4); s.push_back(',');
+		AppendNum(s, k.orient[2], 4); s.push_back(',');
+		AppendNum(s, k.zoom, 3);
+		s += "],\n";
 	}
 	s += "];\n";
 	s += R"JS(if (!KEYS.length) { alert("SOURCE:MVM: this take has no camera frames."); return; }
@@ -270,32 +300,51 @@ inline Mat4 ProjectionMatrix(const Frame& f, int width, int height, double nearZ
 	return p;
 }
 
+inline void AppendJsonMatrix(std::string& out, const Mat4& a) {
+	out.push_back('[');
+	for (int r = 0; r < 4; ++r) {
+		for (int c = 0; c < 4; ++c) {
+			if (r || c) out.push_back(',');
+			AppendNum(out, a.m[r][c], 9);
+		}
+	}
+	out.push_back(']');
+}
+
 inline std::string JsonMatrix(const Mat4& a) {
-	std::string s = "[";
-	for (int r = 0; r < 4; ++r)
-		for (int c = 0; c < 4; ++c) s += (r || c ? "," : "") + Num(a.m[r][c], 9);
-	return s + "]";
+	std::string s;
+	s.reserve(224);
+	AppendJsonMatrix(s, a);
+	return s;
 }
 
 inline std::string CameraJson(const Take& t, double nearZ, double farZ) {
 	std::string s;
+	s.reserve(512 + t.frames.size() * 640);
 	s += "{\n\"format\":\"sourcemvm-camera\",\"version\":1,\n";
-	s += "\"name\":" + Quoted(t.name) + ",\"width\":" + std::to_string(t.width) + ",\"height\":" + std::to_string(t.height)
-		+ ",\"fps\":" + Num(t.fps, 6) + ",\"frameCount\":" + std::to_string(t.frames.size()) + ",\n";
-	s += "\"near\":" + Num(nearZ, 4) + ",\"far\":" + Num(farZ, 4) + ",\n";
-	s += "\"world\":\"Source units; x forward, y left, z up\",\n";
+	s += "\"name\":"; AppendQuoted(s, t.name);
+	s += ",\"width\":"; AppendInt(s, t.width);
+	s += ",\"height\":"; AppendInt(s, t.height);
+	s += ",\"fps\":"; AppendNum(s, t.fps, 6);
+	s += ",\"frameCount\":"; AppendInt(s, (long long)t.frames.size());
+	s += ",\n\"near\":"; AppendNum(s, nearZ, 4);
+	s += ",\"far\":"; AppendNum(s, farZ, 4);
+	s += ",\n\"world\":\"Source units; x forward, y left, z up\",\n";
 	s += "\"camera\":\"OpenGL: +x right, +y up, looking down -z\",\n";
 	s += "\"matrices\":\"row-major 4x4; clip = projection * view * [x, y, z, 1]\",\n";
 	s += "\"frames\":[\n";
 	for (size_t i = 0; i < t.frames.size(); ++i) {
 		const Frame& f = t.frames[i];
-		s += "{\"frame\":" + std::to_string(i) + ",\"tick\":" + std::to_string(f.tick) + ",\"time\":" + Num(f.time, 6)
-			+ ",\"origin\":[" + Num(f.origin[0], 4) + "," + Num(f.origin[1], 4) + "," + Num(f.origin[2], 4) + "]"
-			+ ",\"angles\":[" + Num(f.angles[0], 4) + "," + Num(f.angles[1], 4) + "," + Num(f.angles[2], 4) + "]"
-			+ ",\"fov\":" + Num(f.fov, 4) + ",\"horizontalFov\":" + Num(HorizontalFovDeg(f.fov, t.width, t.height), 4)
-			+ ",\"view\":" + JsonMatrix(ViewMatrix(f))
-			+ ",\"projection\":" + JsonMatrix(ProjectionMatrix(f, t.width, t.height, nearZ, farZ)) + "}"
-			+ (i + 1 < t.frames.size() ? ",\n" : "\n");
+		s += "{\"frame\":"; AppendInt(s, (long long)i);
+		s += ",\"tick\":"; AppendInt(s, f.tick);
+		s += ",\"time\":"; AppendNum(s, f.time, 6);
+		s += ",\"origin\":["; AppendNum(s, f.origin[0], 4); s.push_back(','); AppendNum(s, f.origin[1], 4); s.push_back(','); AppendNum(s, f.origin[2], 4);
+		s += "],\"angles\":["; AppendNum(s, f.angles[0], 4); s.push_back(','); AppendNum(s, f.angles[1], 4); s.push_back(','); AppendNum(s, f.angles[2], 4);
+		s += "],\"fov\":"; AppendNum(s, f.fov, 4);
+		s += ",\"horizontalFov\":"; AppendNum(s, HorizontalFovDeg(f.fov, t.width, t.height), 4);
+		s += ",\"view\":"; AppendJsonMatrix(s, ViewMatrix(f));
+		s += ",\"projection\":"; AppendJsonMatrix(s, ProjectionMatrix(f, t.width, t.height, nearZ, farZ));
+		s += (i + 1 < t.frames.size() ? "},\n" : "}\n");
 	}
 	s += "]\n}\n";
 	return s;

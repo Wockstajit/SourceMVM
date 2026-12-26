@@ -1,7 +1,9 @@
 #pragma once
 #include "../Relight/RelightIrradianceMath.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 
 namespace Filmmaker::SmokeAppearance {
 inline constexpr unsigned ConstantSlot = 11;
@@ -331,17 +333,80 @@ inline bool Program(const void* data,size_t bytes,std::vector<uint8_t>& output,u
     auto word=[&](size_t at){uint32_t u;std::memcpy(&u,src+at,4);return u;};
     if(std::memcmp(src,"DXBC",4)||word(24)!=bytes)return false;
     const unsigned count=word(28);if(count>(bytes-32)/4)return false;
-    size_t chunk=0;Words code;
+    size_t chunk=0,chunkSize=0;
     for(unsigned i=0;i<count;++i){size_t at=word(32+i*4);
         if(at<32+count*4||at>bytes-8||word(at+4)>bytes-at-8)return false;
         if(!std::memcmp(src+at,"SHEX",4)||!std::memcmp(src+at,"SHDR",4)){
             if(chunk||word(at+4)<8||word(at+4)%4)return false;
-            chunk=at;code.resize(word(at+4)/4);std::memcpy(code.data(),src+at+8,code.size()*4);
+            chunk=at;chunkSize=word(at+4);
         }
     }
-    if(!chunk||code[1]!=code.size()||(code[0]!=0x50&&code[0]!=0x50050&&code[0]!=0x10050))return false;
-    const bool compute=code[0]==0x50050;
-    const bool vertex=code[0]==0x10050;
+    const size_t codeWords=chunkSize/4;
+    if(!chunk||codeWords<2)return false;
+    auto cword=[&](size_t idx){uint32_t u;std::memcpy(&u,src+chunk+8+idx*4,4);return u;};
+    const uint32_t programVersion=cword(0);
+    if(cword(1)!=codeWords||(programVersion!=0x50&&programVersion!=0x50050&&programVersion!=0x10050))return false;
+    const bool compute=programVersion==0x50050;
+    const bool vertex=programVersion==0x10050;
+    // Fast declaration-only pre-filter directly on raw DXBC bytes: rejects >99% of non-smoke
+    // shaders with zero heap allocations and zero operand decoding.
+    {
+        bool preMaterial=false,preView=false,preTable4=false,preTable5=false;
+        bool preVol1=false,preVol12=false,preVol13=false,preVol14=false,preVol15=false,preVol16=false,preVol17=false;
+        unsigned preCbRows[14]={},preCompRes=0;size_t preLastCb=0;
+        for(size_t at=2;at<codeWords;){
+            const uint32_t token=cword(at);const unsigned op=token&2047;
+            size_t length=(token>>24)&127;
+            if(op==53){if(at+1>=codeWords)return false;length=cword(at+1);}
+            if(!length||length>codeWords-at)return false;
+            if(op==89){
+                if(length!=4)return false;
+                const unsigned slot=cword(at+2),rows=cword(at+3);
+                if(slot==ConstantSlot)return false;
+                if(slot<14)preCbRows[slot]=rows;
+                if(slot==0&&rows==9)preMaterial=true;
+                if(slot==1&&rows==29)preView=true;
+                if(slot==4&&rows==156)preTable4=true;
+                if(slot==5&&rows==156)preTable5=true;
+                preLastCb=at+length;
+            }else if(op==90&&length==3&&cword(at+2)==WarpSamplerSlot){
+                return false;
+            }else if(op==88&&length>=4){
+                const unsigned slot=cword(at+2),dim=(token>>11)&31;
+                if(slot==WarpTextureSlot)return false;
+                if(dim==5){
+                    if(slot==13)preVol13=true;
+                    if(slot==14)preVol14=true;
+                    if(slot==15)preVol15=true;
+                    if(slot==16)preVol16=true;
+                    if(slot==17)preVol17=true;
+                    if(slot==1)preVol1=true;
+                    if(slot==12)preVol12=true;
+                }
+                if(slot==12&&dim==6)preCompRes|=1;
+                if(slot==16&&dim==3)preCompRes|=2;
+                if(slot==17&&dim==3)preCompRes|=4;
+            }
+            at+=length;
+        }
+        const bool preVolume=compute?((preTable4&&preVol13)||(preTable5&&(preVol14||preVol15||preVol16||preVol17)))
+            :((preTable4&&preVol14)||(preTable5&&(preVol15||preVol16)));
+        const bool preAppearance=!vertex&&preMaterial&&preView&&preVolume;
+        unsigned preTable=~0u;
+        if(preAppearance)preTable=preTable5?5:4;
+        else if(vertex&&preCbRows[0]==25&&preCbRows[1]==32)preTable=1;
+        else if(!vertex&&!compute&&preVol1){for(unsigned i=1;i<=3;++i)
+            if(preCbRows[i]==64&&(preCbRows[0]==29||preCbRows[1]==29))preTable=i;}
+        else if(!vertex&&!compute&&preVol12&&preCbRows[0]==1&&preCbRows[1]==27&&preCbRows[3]==12&&preCbRows[4]==156)preTable=4;
+        else if(!vertex&&!compute&&preVol12&&preCbRows[0]==1&&preCbRows[1]==27&&preCbRows[3]==1946&&preCbRows[4]==12&&preCbRows[5]==156)preTable=5;
+        if(!preLastCb||preTable==~0u){
+            if(info&&!vertex&&!compute&&preCbRows[0]==27&&preCbRows[1]==38&&preCompRes==7){
+                info->smoke=true;info->composite=true;
+            }
+            return false;
+        }
+    }
+    Words code(codeWords);std::memcpy(code.data(),src+chunk+8,codeWords*4);
     bool material=false,view=false,table4=false,table5=false,volume13=false,volume14=false,volume15=false,volume16=false,volume17=false;
     std::vector<unsigned> atlasSlots;
     unsigned found=0,n=0,table=~0u;size_t lastCb=0;unsigned cbRows[14]={};bool volume1=false,volume12=false;

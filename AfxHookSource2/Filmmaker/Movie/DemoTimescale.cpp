@@ -34,6 +34,8 @@ void DemoTimescale_Set(float scale) {
 	g_pEngineToClient->ExecuteClientCmd(0, cmd, true);
 }
 
+void DemoTimescale_Reset() { g_scale = 1.0f; }
+
 void DemoTimescale_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 	if (argc >= 3) {
 		const float v = (float)atof(args->ArgV(2));

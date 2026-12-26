@@ -8,8 +8,8 @@ use core::ffi::c_char;
 use rustc_hash::FxHashMap;
 
 use std::borrow::Borrow;
+use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ffi::c_float;
 use std::ffi::c_void;
 use std::future::Future;
@@ -102,6 +102,7 @@ unsafe extern "C" {
     fn afx_hook_source2_enable_on_game_event(value: bool);
     fn afx_hook_source2_enable_on_c_view_render_setup_view(value: bool);
     fn afx_hook_source2_enable_on_client_frame_stage_notify(value: bool);
+    fn afx_hook_source2_set_jobs_active(value: bool);
 
     fn afx_hook_source2_make_handle(entry_index: i32, serial_number: i32) -> i32;
     fn afx_hook_source2_is_handle_valid(handle: i32) -> bool;
@@ -251,10 +252,12 @@ impl ConCommandsArgs {
                 if 1 == args.len() {
                     if let Ok(index) = args[0].to_i32(context) {
                         if let Some(ptr) = con_command_args.p_command_args.upgrade() {
-                            let str_result = unsafe {CStr::from_ptr(
-                                afx_hook_source2_command_args_argv(*ptr, index)
-                            )}.to_str().unwrap();
-                            return Ok( js_value!(js_string!(str_result)));
+                            let raw_arg = unsafe { afx_hook_source2_command_args_argv(*ptr, index) };
+                            if raw_arg.is_null() {
+                                return Ok(JsValue::undefined());
+                            }
+                            let str_result = unsafe { CStr::from_ptr(raw_arg) }.to_string_lossy();
+                            return Ok( js_value!(js_string!(&*str_result)));
                         }
                     }
                 }
@@ -297,16 +300,15 @@ impl Class for ConCommandsArgs {
 
 #[derive(Trace, Finalize, JsData)]
 struct ConCommand {
-    #[unsafe_ignore_trace]
     callback: JsObject,
 
     #[unsafe_ignore_trace]
-    context: Rc<advancedfx::js::BoxedContext>
+    context: Weak<advancedfx::js::BoxedContext>
 }
 
 impl ConCommand {
     #[must_use]
-    pub fn new(callback: JsObject,  context: Rc<advancedfx::js::BoxedContext>) -> Self {
+    pub fn new(callback: JsObject,  context: Weak<advancedfx::js::BoxedContext>) -> Self {
         Self {
             callback : callback,
             context: context
@@ -314,11 +316,13 @@ impl ConCommand {
     }
 
     fn callback(&mut self, p_command_args: * mut CommandArgsRs) {
-        let context = (*self.context).get();
-        let rc = Rc::new(p_command_args);
-        if let Ok(result_object) = ConCommandsArgs::from_data(ConCommandsArgs::new(Rc::downgrade(&rc.clone())), context) {
-            if let Err(e) = self.callback.call(&JsValue::null(), &[js_value!(result_object)], context) {
-                let _ = afx_on_error(&e, context);
+        if let Some(context_rc) = self.context.upgrade() {
+            let context = (*context_rc).get();
+            let rc = Rc::new(p_command_args);
+            if let Ok(result_object) = ConCommandsArgs::from_data(ConCommandsArgs::new(Rc::downgrade(&rc)), context) {
+                if let Err(e) = self.callback.call(&JsValue::null(), &[js_value!(result_object)], context) {
+                    let _ = afx_on_error(&e, context);
+                }
             }
         }
     }    
@@ -329,21 +333,43 @@ unsafe extern "C" fn afx_hook_source2_callback_fn_impl(p_user_data: * mut c_void
     con_command.callback(p_command_args);
 }
 
-#[derive(Trace, JsData)]
+#[derive(JsData)]
 struct ConCommandBox {    
-    #[unsafe_ignore_trace]
-    ptr: * mut ConCommand,
+    ptr: Cell<* mut ConCommand>,
 
-    #[unsafe_ignore_trace]
-    handle: * mut ConCommandRs,
+    handle: Cell<* mut ConCommandRs>,
+}
+
+unsafe impl Trace for ConCommandBox {
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        let ptr = self.ptr.get();
+        if !ptr.is_null() {
+            unsafe { (*ptr).trace(tracer); }
+        }
+    }
+
+    unsafe fn trace_non_roots(&self) {
+        let ptr = self.ptr.get();
+        if !ptr.is_null() {
+            unsafe { (*ptr).trace_non_roots(); }
+        }
+    }
+
+    fn run_finalizer(&self) {
+        let ptr = self.ptr.get();
+        if !ptr.is_null() {
+            unsafe { (*ptr).run_finalizer(); }
+        }
+        Finalize::finalize(self);
+    }
 }
 
 impl ConCommandBox {
     #[must_use]
     pub fn new(ptr: * mut ConCommand) -> Self {
         Self {
-            ptr: ptr,
-            handle: std::ptr::null_mut()
+            ptr: Cell::new(ptr),
+            handle: Cell::new(std::ptr::null_mut())
         }   
     }
 
@@ -375,8 +401,9 @@ impl ConCommandBox {
                         if let Ok(str_name) = name.to_std_string() {
                             if let Some(description) = args[1].as_string() {
                                 if let Ok(str_description) = description.to_std_string() {
-                                    con_command_box.do_register(str_name, str_description, 0, 0);
-                                    return Ok(JsValue::undefined());
+                                    if con_command_box.do_register(str_name, str_description, 0, 0).is_ok() {
+                                        return Ok(JsValue::undefined());
+                                    }
                                 }
                             }
                         }
@@ -388,32 +415,38 @@ impl ConCommandBox {
         Self::error_typ(context)
     }
 
-    fn do_register(&mut self, name: String, description: String, flags: i64, additional_flags: i64) {
+    fn do_register(&mut self, name: String, description: String, flags: i64, additional_flags: i64) -> Result<(), std::ffi::NulError> {
         self.do_unregister();
-        let c_name = std::ffi::CString::new(name).unwrap();
-        let c_description = std::ffi::CString::new(description).unwrap();
-        self.handle = unsafe { afx_hook_source2_new_command(c_name.as_ptr(), c_description.as_ptr(), flags, additional_flags, afx_hook_source2_callback_fn_impl, self.ptr as *mut c_void) };
+        let c_name = std::ffi::CString::new(name)?;
+        let c_description = std::ffi::CString::new(description)?;
+        let handle = unsafe { afx_hook_source2_new_command(c_name.as_ptr(), c_description.as_ptr(), flags, additional_flags, afx_hook_source2_callback_fn_impl, self.ptr.get() as *mut c_void) };
+        self.handle.set(handle);
+        Ok(())
     }
 
     fn do_unregister(&mut self) {
-        if !self.handle.is_null() {
+        let handle = self.handle.replace(std::ptr::null_mut());
+        if !handle.is_null() {
             unsafe {
-                afx_hook_source2_delete_command(self.handle);
+                afx_hook_source2_delete_command(handle);
             }
-            self.handle = std::ptr::null_mut();
         }
     }
 }
 
 impl Finalize for ConCommandBox {
     fn finalize(&self) {
-        if !self.handle.is_null() {
+        let handle = self.handle.replace(std::ptr::null_mut());
+        if !handle.is_null() {
             unsafe {
-                afx_hook_source2_delete_command(self.handle);
+                afx_hook_source2_delete_command(handle);
             }
         }
-        unsafe {
-            drop(Box::from_raw(self.ptr));
+        let ptr = self.ptr.replace(std::ptr::null_mut());
+        if !ptr.is_null() {
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
         }
     }
 }
@@ -430,7 +463,7 @@ impl Class for ConCommandBox {
         if 1 == args.len() {
             if let Some(object) = args[0].as_object() {
                 if object.is_callable() {
-                    let command_ptr = Box::into_raw(Box::new(ConCommand::new(object.clone(), advancedfx::js::ContextRef::get_from_context(context))));
+                    let command_ptr = Box::into_raw(Box::new(ConCommand::new(object.clone(), advancedfx::js::ContextRef::get_from_context_weak(context))));
                     return Ok(ConCommandBox::new(command_ptr));        
                 }
             }
@@ -665,6 +698,7 @@ impl AfxSimpleJobExecutor {
     fn clear(&self) {
         self.promise_jobs.borrow_mut().clear();
         self.async_jobs.borrow_mut().clear();
+        self.finalization_registry_jobs.borrow_mut().clear();
         self.timeout_jobs.borrow_mut().clear();
         self.generic_jobs.borrow_mut().clear();
     }
@@ -694,6 +728,7 @@ impl AfxSimpleJobExecutor {
     pub(crate) fn is_empty(&self) -> bool {
         self.promise_jobs.borrow().is_empty()
             && self.async_jobs.borrow().is_empty()
+            && self.finalization_registry_jobs.borrow().is_empty()
             && self.generic_jobs.borrow().is_empty()
             && self.timeout_jobs.borrow().is_empty()
     }
@@ -716,8 +751,9 @@ impl JobExecutor for AfxSimpleJobExecutor {
             Job::FinalizationRegistryCleanupJob(fr) => {
                 self.finalization_registry_jobs.borrow_mut().push_back(fr);
             },
-            _ => todo!()
+            _ => return,
         }
+        afx_set_jobs_active(true);
     }
 
     fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
@@ -746,7 +782,7 @@ impl JobExecutor for AfxSimpleJobExecutor {
             }
 
             // Dispatch all past-due timeout jobs before the termination check.
-            {
+            if !self.timeout_jobs.borrow().is_empty() {
                 let now = context.borrow().clock().now();
                 let jobs_to_run = {
                     let mut timeout_jobs = self.timeout_jobs.borrow_mut();
@@ -861,7 +897,7 @@ impl AfxSimpleJobExecutor {
             }
 
             // Dispatch all past-due timeout jobs before the termination check.
-            {
+            if !self.timeout_jobs.borrow().is_empty() {
                 let now = context.borrow().clock().now();
                 let jobs_to_run = {
                     let mut timeout_jobs = self.timeout_jobs.borrow_mut();
@@ -927,6 +963,9 @@ impl AfxSimpleJobExecutor {
                 }
             }
             context.borrow_mut().clear_kept_objects();
+            if done && !self.stop.load(Ordering::Relaxed) {
+                break;
+            }
             future::yield_now().await;            
         }
 
@@ -964,43 +1003,57 @@ impl MirvEvents {
 
         let mut record_start = advancedfx::js::events::EventSource::new();
         record_start.set_on_empty_changed(Some( NativeFunction::from_copy_closure(|_,args,_|{
-            afx_enable_on_record_start(!args[0].as_boolean().unwrap());
+            if let Some(is_empty) = args.first().and_then(JsValue::as_boolean) {
+                afx_enable_on_record_start(!is_empty);
+            }
             Ok(JsValue::undefined())
         }) ));
 
         let mut record_end = advancedfx::js::events::EventSource::new();
         record_end.set_on_empty_changed(Some( NativeFunction::from_copy_closure(|_,args,_|{
-            afx_enable_on_record_end(!args[0].as_boolean().unwrap());
+            if let Some(is_empty) = args.first().and_then(JsValue::as_boolean) {
+                afx_enable_on_record_end(!is_empty);
+            }
             Ok(JsValue::undefined())
         }) ));
 
         let mut game_event = advancedfx::js::events::EventSource::new();
         game_event.set_on_empty_changed(Some( NativeFunction::from_copy_closure(|_,args,_|{
-            afx_enable_on_game_event(!args[0].as_boolean().unwrap());
+            if let Some(is_empty) = args.first().and_then(JsValue::as_boolean) {
+                afx_enable_on_game_event(!is_empty);
+            }
             Ok(JsValue::undefined())})
         ));
 
         let mut c_view_render_setup_view = advancedfx::js::events::EventSource::new();
         c_view_render_setup_view.set_on_empty_changed(Some( NativeFunction::from_copy_closure(|_,args,_|{
-            afx_enable_on_c_view_render_setup_view(!args[0].as_boolean().unwrap());
+            if let Some(is_empty) = args.first().and_then(JsValue::as_boolean) {
+                afx_enable_on_c_view_render_setup_view(!is_empty);
+            }
             Ok(JsValue::undefined())})
         ));
 
         let mut client_frame_stage_notify = advancedfx::js::events::EventSource::new();
         client_frame_stage_notify.set_on_empty_changed(Some( NativeFunction::from_copy_closure(|_,args,_|{
-            afx_enable_on_client_frame_stage_notify(!args[0].as_boolean().unwrap());
+            if let Some(is_empty) = args.first().and_then(JsValue::as_boolean) {
+                afx_enable_on_client_frame_stage_notify(!is_empty);
+            }
             Ok(JsValue::undefined())
         }) ));
         
         let mut add_entity = advancedfx::js::events::EventSource::new();
         add_entity.set_on_empty_changed(Some( NativeFunction::from_copy_closure(|_,args,_|{
-            afx_enable_on_add_entity(!args[0].as_boolean().unwrap());
+            if let Some(is_empty) = args.first().and_then(JsValue::as_boolean) {
+                afx_enable_on_add_entity(!is_empty);
+            }
             Ok(JsValue::undefined())
         }) ));
 
         let mut remove_entity = advancedfx::js::events::EventSource::new();
         remove_entity.set_on_empty_changed(Some( NativeFunction::from_copy_closure(|_,args,_|{
-            afx_enable_on_remove_entity(!args[0].as_boolean().unwrap());
+            if let Some(is_empty) = args.first().and_then(JsValue::as_boolean) {
+                afx_enable_on_remove_entity(!is_empty);
+            }
             Ok(JsValue::undefined())
         }) ));
 
@@ -1044,8 +1097,8 @@ impl MirvEvents {
 pub struct AfxHookSource2Rs<'a> {
     jobs_group: RefCell<FutureGroup<BoxedFuture<'a>>>,
     jobs_fr_group: RefCell<FutureGroup<BoxedFuture<'a>>>,
-    context: Rc<advancedfx::js::BoxedContext>,
-    events: Rc<MirvEvents>
+    events: Rc<MirvEvents>,
+    context: Rc<advancedfx::js::BoxedContext>
 }
 
 pub fn afx_hooks_source_2_rs_ptr_to_ref<'a>(ptr: * mut AfxHookSource2Rs<'a>) -> &'a mut AfxHookSource2Rs<'a> {
@@ -1054,31 +1107,50 @@ pub fn afx_hooks_source_2_rs_ptr_to_ref<'a>(ptr: * mut AfxHookSource2Rs<'a>) -> 
 
 #[derive(Trace, Finalize, JsData)]
 struct MirvStruct {
+    // Shared with `AfxHookSource2Rs.events` (external root outside GC heap); must not be
+    // decremented as a non-root from inside GC.
     #[unsafe_ignore_trace]
     events: Rc<MirvEvents>,
 
-    #[unsafe_ignore_trace]
     main_campath: Option<JsValue>,
 }
 
+fn to_cstring_lossy(s: String) -> std::ffi::CString {
+    match std::ffi::CString::new(s) {
+        Ok(c_str) => c_str,
+        Err(e) => {
+            let mut bytes = e.into_vec();
+            bytes.retain(|&b| b != 0);
+            // SAFETY: all interior NUL bytes were just removed.
+            unsafe { std::ffi::CString::from_vec_unchecked(bytes) }
+        }
+    }
+}
+
 fn afx_message(s: String) {
-    let c_string = std::ffi::CString::new(s).unwrap();
+    let c_string = to_cstring_lossy(s);
     unsafe {
         afx_hook_source2_message(c_string.as_ptr());
     }
 }
 
 fn afx_warning(s: String) {
-    let c_string = std::ffi::CString::new(s).unwrap();
+    let c_string = to_cstring_lossy(s);
     unsafe {
         afx_hook_source2_warning(c_string.as_ptr());
     }
 }
 
 fn afx_exec(s: String) {
-    let c_string = std::ffi::CString::new(s).unwrap();
+    let c_string = to_cstring_lossy(s);
     unsafe {
         afx_hook_source2_exec(c_string.as_ptr());
+    }
+}
+
+fn afx_set_jobs_active(value: bool) {
+    unsafe {
+        afx_hook_source2_set_jobs_active(value);
     }
 }
 
@@ -1184,13 +1256,18 @@ fn afx_release_entity_ref( p_ref: * mut AfxEntityRef) {
 }
 
 fn afx_relative_path_to_full_path(file_name: String) -> Option<String> {
-    let cstr_file_name = std::ffi::CString::new(file_name).unwrap();
+    let Ok(cstr_file_name) = std::ffi::CString::new(file_name) else {
+        return None;
+    };
     let full_path: * mut AfxCBufferString = unsafe { afx_hook_source2_fs_relative_path_to_full_path(cstr_file_name.as_ptr()) };
 
     let mut str_full_path: Option<String> = None;
 
     if !full_path.is_null() {
-        str_full_path = Some(unsafe { CStr::from_ptr( afx_hook_source2_fs_cbufferstring_get(full_path) ) }.to_str().unwrap().to_string());
+        let raw_str = unsafe { afx_hook_source2_fs_cbufferstring_get(full_path) };
+        if !raw_str.is_null() {
+            str_full_path = Some(unsafe { CStr::from_ptr(raw_str) }.to_string_lossy().into_owned());
+        }
         unsafe { afx_hook_source2_fs_cbufferstring_delete(full_path); }
     }
     
@@ -1222,7 +1299,10 @@ fn afx_get_entity_ref_name( p_ref: * mut AfxEntityRef) -> String {
     unsafe {
         result = afx_hook_source2_get_entity_ref_name(p_ref);
     }
-    return unsafe { CStr::from_ptr(result) }.to_str().unwrap().to_string() ;
+    if result.is_null() {
+        return String::new();
+    }
+    return unsafe { CStr::from_ptr(result) }.to_string_lossy().into_owned();
 }
 
 fn afx_get_entity_ref_debug_name(p_ref: * mut AfxEntityRef) -> Option<String> {
@@ -1233,7 +1313,7 @@ fn afx_get_entity_ref_debug_name(p_ref: * mut AfxEntityRef) -> Option<String> {
     if result.is_null() {
          return None;
     }
-    return Some(unsafe { CStr::from_ptr(result) }.to_str().unwrap().to_string());
+    return Some(unsafe { CStr::from_ptr(result) }.to_string_lossy().into_owned());
 }
 
 fn afx_get_entity_ref_player_name(p_ref: * mut AfxEntityRef) -> Option<String> {
@@ -1244,7 +1324,7 @@ fn afx_get_entity_ref_player_name(p_ref: * mut AfxEntityRef) -> Option<String> {
     if result.is_null() {
          return None;
     }
-    return Some(unsafe { CStr::from_ptr(result) }.to_str().unwrap().to_string());
+    return Some(unsafe { CStr::from_ptr(result) }.to_string_lossy().into_owned());
 }
 
 
@@ -1256,7 +1336,7 @@ fn afx_get_entity_ref_sanitized_player_name(p_ref: * mut AfxEntityRef) -> Option
     if result.is_null() {
          return None;
     }
-    return Some(unsafe { CStr::from_ptr(result) }.to_str().unwrap().to_string());
+    return Some(unsafe { CStr::from_ptr(result) }.to_string_lossy().into_owned());
 }
 
 fn afx_get_entity_ref_class_name( p_ref: * mut AfxEntityRef) -> String {
@@ -1264,7 +1344,10 @@ fn afx_get_entity_ref_class_name( p_ref: * mut AfxEntityRef) -> String {
     unsafe {
         result = afx_hook_source2_get_entity_ref_class_name(p_ref);
     }
-    return unsafe { CStr::from_ptr(result) }.to_str().unwrap().to_string();
+    if result.is_null() {
+        return String::new();
+    }
+    return unsafe { CStr::from_ptr(result) }.to_string_lossy().into_owned();
 }
 
 fn afx_get_entity_ref_client_class_name( p_ref: * mut AfxEntityRef) -> Option<String> {
@@ -1275,7 +1358,7 @@ fn afx_get_entity_ref_client_class_name( p_ref: * mut AfxEntityRef) -> Option<St
     if result.is_null() {
         return None;
     }    
-    return Some(unsafe { CStr::from_ptr(result) }.to_str().unwrap().to_string());
+    return Some(unsafe { CStr::from_ptr(result) }.to_string_lossy().into_owned());
 }
 
 
@@ -1409,7 +1492,7 @@ fn afx_get_demo_file_path() -> Option<String> {
     if result.is_null() {
          return None;
     }
-    return Some(unsafe { CStr::from_ptr(result) }.to_str().unwrap().to_string());
+    return Some(unsafe { CStr::from_ptr(result) }.to_string_lossy().into_owned());
 }
 
 fn afx_is_demo_paused() -> bool {
@@ -1429,7 +1512,7 @@ fn afx_get_game_directory() -> Option<String> {
     if result.is_null() {
          return None;
     }
-    return Some(unsafe { CStr::from_ptr(result) }.to_str().unwrap().to_string());
+    return Some(unsafe { CStr::from_ptr(result) }.to_string_lossy().into_owned());
 }
 
 #[derive(Debug, Trace, Finalize)]
@@ -2006,29 +2089,15 @@ struct MirvWsResult {
 
 impl MirvWsResult {
     #[must_use]
-    fn new() -> Self {
-        let state = RefCell::<Option<Bytes>>::new(None);
+    fn new(bin: Bytes) -> Self {
+        let state = RefCell::<Option<Bytes>>::new(Some(bin));
         Self { state }
     }
 
-    fn create(
-        _this: &JsValue,
-        _args: &[JsValue],
-        context: &mut Context,
-    ) -> JsObject {
-
-       return ObjectInitializer::with_native_data::<MirvWsResult>(MirvWsResult::new(), context)
-            .function(
-                NativeFunction::from_fn_ptr(MirvWsResult::consume),
-                js_string!("consume"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvWsResult::clone),
-                js_string!("clone"),
-                0,
-            )
-            .build();
+    pub fn add_to_context(context: &mut Context) {
+        context
+            .register_global_class::<MirvWsResult>()
+            .expect("the AdvancedfxMirvWsBinary builtin shouldn't exist");
     }
 
     fn consume(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -2053,8 +2122,8 @@ impl MirvWsResult {
     fn clone(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvWsResult>() {
-                if let Some(bin) = &mut *mirv.state.borrow_mut()  {
-                        match JsArrayBuffer::from_byte_block(AlignedVec::<u8>::from_slice(64, bin.clone().borrow()),context) {
+                if let Some(bin) = &*mirv.state.borrow()  {
+                        match JsArrayBuffer::from_byte_block(AlignedVec::<u8>::from_slice(64, bin.borrow()),context) {
                             Ok(buffer) => {
                                 return Ok(JsValue::from(buffer));
                             }
@@ -2069,6 +2138,34 @@ impl MirvWsResult {
     }
 }
 
+impl Class for MirvWsResult {
+    const NAME: &'static str = "AdvancedfxMirvWsBinary";
+    const LENGTH: usize = 0;
+
+    fn data_constructor(
+        _this: &JsValue,
+        _args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        Err(advancedfx::js::errors::error_arguments(context).into())
+    }
+
+    fn init(class: &mut ClassBuilder<'_>) -> JsResult<()> {
+        class
+            .method(
+                js_string!("consume"),
+                0,
+                NativeFunction::from_fn_ptr(MirvWsResult::consume),
+            )
+            .method(
+                js_string!("clone"),
+                0,
+                NativeFunction::from_fn_ptr(MirvWsResult::clone),
+            );
+        Ok(())
+    }
+}
+
 #[derive(Trace, Finalize, JsData)]
 struct MirvWsWrite {
     #[unsafe_ignore_trace]
@@ -2077,18 +2174,17 @@ struct MirvWsWrite {
 
 impl MirvWsWrite {
     #[must_use]
-    fn new() -> Self {
-        let state = RefCell::<Option<WebSocketSender<TcpStream>>>::new(None);
+    fn new(ws_write: WebSocketSender<TcpStream>) -> Self {
+        let state = RefCell::<Option<WebSocketSender<TcpStream>>>::new(Some(ws_write));
         Self { state }
     }
 
     fn create(
-        _this: &JsValue,
-        _args: &[JsValue],
+        ws_write: WebSocketSender<TcpStream>,
         context: &mut Context,
     ) -> JsObject {
 
-        return ObjectInitializer::with_native_data::<MirvWsWrite>(MirvWsWrite::new(), context)
+        return ObjectInitializer::with_native_data::<MirvWsWrite>(MirvWsWrite::new(ws_write), context)
             .function(
                 NativeFunction::from_async_fn(MirvWsWrite::close),
                 js_string!("close"),
@@ -2248,18 +2344,17 @@ struct MirvWsRead {
 
 impl MirvWsRead {
     #[must_use]
-    fn new() -> Self {
-        let state = RefCell::<Option<WebSocketReceiver<TcpStream>>>::new(None);
+    fn new(ws_read: WebSocketReceiver<TcpStream>) -> Self {
+        let state = RefCell::<Option<WebSocketReceiver<TcpStream>>>::new(Some(ws_read));
         Self { state }
     }
 
     fn create(
-        _this: &JsValue,
-        _args: &[JsValue],
+        ws_read: WebSocketReceiver<TcpStream>,
         context: &mut Context,
     ) -> JsObject {
 
-        return ObjectInitializer::with_native_data::<MirvWsRead>(MirvWsRead::new(), context)
+        return ObjectInitializer::with_native_data::<MirvWsRead>(MirvWsRead::new(ws_read), context)
             .function(
                 NativeFunction::from_fn_ptr(MirvWsRead::drop),
                 js_string!("drop"),
@@ -2286,8 +2381,7 @@ impl MirvWsRead {
         Err(advancedfx::js::errors::error_type(context).into())
     }    
     
-    async fn next(this: &JsValue, args: &[JsValue], context: &RefCell<&mut Context>) -> JsResult<JsValue> {
-        let mirv_result = MirvWsResult::create(this,args,&mut context.borrow_mut());
+    async fn next(this: &JsValue, _args: &[JsValue], context: &RefCell<&mut Context>) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv_ws_read) = object.downcast_ref::<MirvWsRead>() {
                 if let Ok(mut borrow_mut) = mirv_ws_read.state.try_borrow_mut() {
@@ -2301,7 +2395,7 @@ impl MirvWsRead {
                                                 return Ok(js_value!(js_string!(text.as_str())));
                                             }
                                             Message::Binary(bin) => {
-                                                drop(mirv_result.downcast_ref::<MirvWsResult>().unwrap().state.replace(Some(bin)));
+                                                let mirv_result = MirvWsResult::from_data(MirvWsResult::new(bin), &mut context.borrow_mut())?;
                                                 return Ok(js_value!(mirv_result));
                                             }
                                             Message::Close(_) => {
@@ -2331,16 +2425,7 @@ impl MirvWsRead {
     }    
 }
 
-async fn mirv_connect_async(this: &JsValue, args: &[JsValue], context: &RefCell<&mut Context>)-> JsResult<JsValue> {
-     
-    let mirv_ws_read_object = MirvWsRead::create(this,args, &mut context.borrow_mut());
-    let mirv_ws_write_object = MirvWsWrite::create(this,args, &mut context.borrow_mut());
-
-    let in_out_object = ObjectInitializer::new(&mut context.borrow_mut())
-        .property(js_string!("in"), mirv_ws_read_object.clone(), Attribute::all())
-        .property(js_string!("out"), mirv_ws_write_object.clone(), Attribute::all())
-        .build();
-
+async fn mirv_connect_async(_this: &JsValue, args: &[JsValue], context: &RefCell<&mut Context>)-> JsResult<JsValue> {
     if 0 < args.len() {
         if let Some(js_string) = args[0].as_string() {
             let connect_addr = js_string.to_std_string_escaped();
@@ -2348,14 +2433,16 @@ async fn mirv_connect_async(this: &JsValue, args: &[JsValue], context: &RefCell<
             match result {
                 Ok((ws,_)) => {
                     let (ws_write,ws_read) = ws.split();
-                    drop(mirv_ws_read_object.downcast_ref::<MirvWsRead>().unwrap().state.replace(Some(ws_read)));
-                    drop(mirv_ws_write_object.downcast_ref::<MirvWsWrite>().unwrap().state.replace(Some(ws_write)));
+                    let mirv_ws_read_object = MirvWsRead::create(ws_read, &mut context.borrow_mut());
+                    let mirv_ws_write_object = MirvWsWrite::create(ws_write, &mut context.borrow_mut());
+                    let in_out_object = ObjectInitializer::new(&mut context.borrow_mut())
+                        .property(js_string!("in"), mirv_ws_read_object, Attribute::all())
+                        .property(js_string!("out"), mirv_ws_write_object, Attribute::all())
+                        .build();
                     return Ok(js_value!(in_out_object));
                 }
                 Err(e) => {
-                    use std::fmt::Write as _;
-                    let mut s = String::new();
-                    write!(&mut s, "{e} in ").unwrap();
+                    let s = format!("{e} in ");
                     return Err(advancedfx::js::errors::make_error!(JsNativeError::error(), s, &mut context.borrow_mut()).into());
                 }
             }
@@ -2408,13 +2495,16 @@ fn mirv_get_highest_entity_index(_this: &JsValue, _args: &[JsValue], _context: &
 #[derive(Trace, JsData)]
 struct MirvEntityRef {
     #[unsafe_ignore_trace]
-    entity_ref: * mut AfxEntityRef
+    entity_ref: Cell<* mut AfxEntityRef>
 }
 
 impl Finalize for MirvEntityRef {
     // Provided method
     fn finalize(&self) {
-        afx_release_entity_ref(self.entity_ref);
+        let ptr = self.entity_ref.replace(std::ptr::null_mut());
+        if !ptr.is_null() {
+            afx_release_entity_ref(ptr);
+        }
     }
 }
 
@@ -2423,132 +2513,26 @@ impl MirvEntityRef {
     fn new(afx_entity_ref: * mut AfxEntityRef) -> Self {
         
         Self {
-            entity_ref: afx_entity_ref
+            entity_ref: Cell::new(afx_entity_ref)
         }
+    }
+
+    pub fn add_to_context(context: &mut Context) {
+        context
+            .register_global_class::<MirvEntityRef>()
+            .expect("the AdvancedfxMirvEntity builtin shouldn't exist");
     }
 
     fn create(afx_entity_ref: * mut AfxEntityRef,
         context: &mut Context
-    ) -> JsObject {
-
-       return ObjectInitializer::with_native_data::<MirvEntityRef>(MirvEntityRef::new(afx_entity_ref), context)
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::is_valid),
-                js_string!("isValid"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_name),
-                js_string!("getName"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_debug_name),
-                js_string!("getDebugName"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_class_name),
-                js_string!("getClassName"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_client_class_name),
-                js_string!("getClientClassName"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::is_player_pawn),
-                js_string!("isPlayerPawn"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_player_pawn_handle),
-                js_string!("getPlayerPawnHandle"),
-                0,
-            )  
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::is_player_controller),
-                js_string!("isPlayerController"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_player_controller_handle),
-                js_string!("getPlayerControllerHandle"),
-                0,
-            )             
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_health),
-                js_string!("getHealth"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_team),
-                js_string!("getTeam"),
-                0,
-            )                                  
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_origin),
-                js_string!("getOrigin"),
-                0,
-            )             
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_render_eye_origin),
-                js_string!("getRenderEyeOrigin"),
-                0,
-            )             
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_render_eye_angles),
-                js_string!("getRenderEyeAngles"),
-                0,
-            )     
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_view_entity_handle),
-                js_string!("getViewEntityHandle"),
-                0,
-            )  
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_active_weapon_handle),
-                js_string!("getActiveWeaponHandle"),
-                0,
-            )  
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_player_name),
-                js_string!("getPlayerName"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_steam_id),
-                js_string!("getSteamId"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_sanitized_player_name),
-                js_string!("getSanitizedPlayerName"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_observer_mode),
-                js_string!("getObserverMode"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_observer_target_handle),
-                js_string!("getObserverTargetHandle"),
-                0,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(MirvEntityRef::get_attachment),
-                js_string!("getAttachment"),
-                0,
-            )
-            .build();
+    ) -> JsResult<JsObject> {
+        MirvEntityRef::from_data(MirvEntityRef::new(afx_entity_ref), context)
     }
 
     fn is_valid(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(js_value!(afx_get_entity_ref_is_valid(mirv.entity_ref)));
+                return Ok(js_value!(afx_get_entity_ref_is_valid(mirv.entity_ref.get())));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2557,7 +2541,7 @@ impl MirvEntityRef {
     fn get_name(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(js_value!(js_string!(afx_get_entity_ref_name(mirv.entity_ref))));
+                return Ok(js_value!(js_string!(afx_get_entity_ref_name(mirv.entity_ref.get()))));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2566,7 +2550,7 @@ impl MirvEntityRef {
     fn get_debug_name(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                if let Some(str) = afx_get_entity_ref_debug_name(mirv.entity_ref) {
+                if let Some(str) = afx_get_entity_ref_debug_name(mirv.entity_ref.get()) {
                     return Ok(js_value!(js_string!(str)));
                 }
                 return Ok(JsValue::null());
@@ -2578,7 +2562,7 @@ impl MirvEntityRef {
     fn get_player_name(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                if let Some(str) = afx_get_entity_ref_player_name(mirv.entity_ref) {
+                if let Some(str) = afx_get_entity_ref_player_name(mirv.entity_ref.get()) {
                     return Ok(js_value!(js_string!(str)));
                 }
                 return Ok(JsValue::null());
@@ -2590,7 +2574,7 @@ impl MirvEntityRef {
     fn get_sanitized_player_name(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                if let Some(str) = afx_get_entity_ref_sanitized_player_name(mirv.entity_ref) {
+                if let Some(str) = afx_get_entity_ref_sanitized_player_name(mirv.entity_ref.get()) {
                     return Ok(js_value!(js_string!(str)));
                 }
                 return Ok(JsValue::null());
@@ -2602,7 +2586,7 @@ impl MirvEntityRef {
     fn get_class_name(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(js_value!(js_string!(afx_get_entity_ref_class_name(mirv.entity_ref))));
+                return Ok(js_value!(js_string!(afx_get_entity_ref_class_name(mirv.entity_ref.get()))));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2611,7 +2595,7 @@ impl MirvEntityRef {
     fn get_client_class_name(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                if let Some(str) = afx_get_entity_ref_client_class_name(mirv.entity_ref) {
+                if let Some(str) = afx_get_entity_ref_client_class_name(mirv.entity_ref.get()) {
                     return Ok(js_value!(js_string!(str)));
                 }
                 return Ok(JsValue::null());
@@ -2623,7 +2607,7 @@ impl MirvEntityRef {
     fn is_player_pawn(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(js_value!(afx_get_entity_ref_is_player_pawn(mirv.entity_ref)));
+                return Ok(js_value!(afx_get_entity_ref_is_player_pawn(mirv.entity_ref.get())));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2632,7 +2616,7 @@ impl MirvEntityRef {
     fn get_player_pawn_handle(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(js_value!(afx_get_entity_ref_player_pawn_handle(mirv.entity_ref)));
+                return Ok(js_value!(afx_get_entity_ref_player_pawn_handle(mirv.entity_ref.get())));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2641,7 +2625,7 @@ impl MirvEntityRef {
     fn is_player_controller(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(js_value!(afx_get_entity_ref_is_player_controller(mirv.entity_ref)));
+                return Ok(js_value!(afx_get_entity_ref_is_player_controller(mirv.entity_ref.get())));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2650,7 +2634,7 @@ impl MirvEntityRef {
     fn get_player_controller_handle(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(js_value!(afx_get_entity_ref_player_controller_handle(mirv.entity_ref)));
+                return Ok(js_value!(afx_get_entity_ref_player_controller_handle(mirv.entity_ref.get())));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2659,7 +2643,7 @@ impl MirvEntityRef {
     fn get_health(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(js_value!(afx_get_entity_ref_health(mirv.entity_ref)));
+                return Ok(js_value!(afx_get_entity_ref_health(mirv.entity_ref.get())));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2668,7 +2652,7 @@ impl MirvEntityRef {
     fn get_team(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(js_value!(afx_get_entity_ref_team(mirv.entity_ref)));
+                return Ok(js_value!(afx_get_entity_ref_team(mirv.entity_ref.get())));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2681,7 +2665,7 @@ impl MirvEntityRef {
                 let mut y: f32 = 0.0;
                 let mut z: f32 = 0.0;
 
-                afx_get_entity_ref_origin(mirv.entity_ref,&mut x, &mut y, &mut z);
+                afx_get_entity_ref_origin(mirv.entity_ref.get(),&mut x, &mut y, &mut z);
 
                 let js_array = JsArray::from_iter(
                     [js_value!(x),js_value!(y),js_value!(z)],
@@ -2701,7 +2685,7 @@ impl MirvEntityRef {
                 let mut y: f32 = 0.0;
                 let mut z: f32 = 0.0;
 
-                afx_get_entity_ref_render_eye_origin(mirv.entity_ref,&mut x, &mut y, &mut z);
+                afx_get_entity_ref_render_eye_origin(mirv.entity_ref.get(),&mut x, &mut y, &mut z);
 
                 let js_array = JsArray::from_iter(
                     [js_value!(x),js_value!(y),js_value!(z)],
@@ -2721,7 +2705,7 @@ impl MirvEntityRef {
                 let mut y: f32 = 0.0;
                 let mut z: f32 = 0.0;
 
-                afx_get_entity_ref_render_eye_angles(mirv.entity_ref,&mut x, &mut y, &mut z);
+                afx_get_entity_ref_render_eye_angles(mirv.entity_ref.get(),&mut x, &mut y, &mut z);
 
                 let js_array = JsArray::from_iter(
                     [js_value!(x),js_value!(y),js_value!(z)],
@@ -2737,7 +2721,7 @@ impl MirvEntityRef {
     fn get_view_entity_handle(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(js_value!(afx_get_entity_ref_view_entity_handle(mirv.entity_ref)));
+                return Ok(js_value!(afx_get_entity_ref_view_entity_handle(mirv.entity_ref.get())));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2746,7 +2730,7 @@ impl MirvEntityRef {
     fn get_active_weapon_handle(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(js_value!(afx_get_entity_ref_active_weapon_handle(mirv.entity_ref)));
+                return Ok(js_value!(afx_get_entity_ref_active_weapon_handle(mirv.entity_ref.get())));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2755,7 +2739,7 @@ impl MirvEntityRef {
     fn get_steam_id(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(JsValue::from(JsBigInt::from(afx_get_entity_ref_steam_id(mirv.entity_ref))));
+                return Ok(JsValue::from(JsBigInt::from(afx_get_entity_ref_steam_id(mirv.entity_ref.get()))));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2764,7 +2748,7 @@ impl MirvEntityRef {
     fn get_observer_mode(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(JsValue::from(afx_get_entity_ref_observer_mode(mirv.entity_ref)));
+                return Ok(JsValue::from(afx_get_entity_ref_observer_mode(mirv.entity_ref.get())));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2773,7 +2757,7 @@ impl MirvEntityRef {
     fn get_observer_target_handle(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         if let Some(object) = this.as_object() {
             if let Some(mirv) = object.downcast_ref::<MirvEntityRef>() {
-                return Ok(js_value!(afx_get_entity_ref_observer_target_handle(mirv.entity_ref)));
+                return Ok(js_value!(afx_get_entity_ref_observer_target_handle(mirv.entity_ref.get())));
             }
         }
         Err(advancedfx::js::errors::error_type(context).into())
@@ -2786,16 +2770,21 @@ impl MirvEntityRef {
         if 1 != args.len() { return Err(advancedfx::js::errors::error_arguments(context).into()) };
         let arg0 = args[0].as_string().ok_or(advancedfx::js::errors::error_arguments(context))?;
 
-        let attachment_name = std::ffi::CString::new(arg0.to_std_string().unwrap()).unwrap();
+        let Ok(name_str) = arg0.to_std_string() else {
+            return Err(advancedfx::js::errors::error_arguments(context).into());
+        };
+        let Ok(attachment_name) = std::ffi::CString::new(name_str) else {
+            return Err(advancedfx::js::errors::error_arguments(context).into());
+        };
         let mut position = advancedfx::math::Vector3::new(0.0, 0.0, 0.0);
         let mut angles = advancedfx::math::Quaternion::new(0.0, 0.0, 0.0, 0.0);
 
-        let result = unsafe { afx_hook_source2_get_entity_ref_attachment(mirv.entity_ref, attachment_name.as_ptr(), &mut position, &mut angles) };
+        let result = unsafe { afx_hook_source2_get_entity_ref_attachment(mirv.entity_ref.get(), attachment_name.as_ptr(), &mut position, &mut angles) };
 
         match result {
             true => {
-                let pos_js = advancedfx::js::math::Vector3::new(position).to_js_object(context).unwrap();
-                let angs_js = advancedfx::js::math::Quaternion::new(angles).to_js_object(context).unwrap();
+                let pos_js = advancedfx::js::math::Vector3::new(position).to_js_object(context)?;
+                let angs_js = advancedfx::js::math::Quaternion::new(angles).to_js_object(context)?;
                 let out = ObjectInitializer::new(context)
                     .property(js_string!("position"), pos_js, Attribute::all())
                     .property(js_string!("angles"), angs_js, Attribute::all())
@@ -2808,6 +2797,46 @@ impl MirvEntityRef {
     }
 }
 
+impl Class for MirvEntityRef {
+    const NAME: &'static str = "AdvancedfxMirvEntity";
+    const LENGTH: usize = 0;
+
+    fn data_constructor(
+        _this: &JsValue,
+        _args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        Err(advancedfx::js::errors::error_arguments(context).into())
+    }
+
+    fn init(class: &mut ClassBuilder<'_>) -> JsResult<()> {
+        class
+            .method(js_string!("isValid"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::is_valid))
+            .method(js_string!("getName"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_name))
+            .method(js_string!("getDebugName"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_debug_name))
+            .method(js_string!("getClassName"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_class_name))
+            .method(js_string!("getClientClassName"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_client_class_name))
+            .method(js_string!("isPlayerPawn"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::is_player_pawn))
+            .method(js_string!("getPlayerPawnHandle"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_player_pawn_handle))
+            .method(js_string!("isPlayerController"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::is_player_controller))
+            .method(js_string!("getPlayerControllerHandle"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_player_controller_handle))
+            .method(js_string!("getHealth"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_health))
+            .method(js_string!("getTeam"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_team))
+            .method(js_string!("getOrigin"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_origin))
+            .method(js_string!("getRenderEyeOrigin"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_render_eye_origin))
+            .method(js_string!("getRenderEyeAngles"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_render_eye_angles))
+            .method(js_string!("getViewEntityHandle"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_view_entity_handle))
+            .method(js_string!("getActiveWeaponHandle"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_active_weapon_handle))
+            .method(js_string!("getPlayerName"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_player_name))
+            .method(js_string!("getSteamId"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_steam_id))
+            .method(js_string!("getSanitizedPlayerName"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_sanitized_player_name))
+            .method(js_string!("getObserverMode"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_observer_mode))
+            .method(js_string!("getObserverTargetHandle"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_observer_target_handle))
+            .method(js_string!("getAttachment"), 0, NativeFunction::from_fn_ptr(MirvEntityRef::get_attachment));
+        Ok(())
+    }
+}
+
 fn mirv_get_entity_ref_from_index(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     if 1 == args.len() {
         if let Ok(index) = args[0].to_i32(context) {
@@ -2816,7 +2845,13 @@ fn mirv_get_entity_ref_from_index(_this: &JsValue, args: &[JsValue], context: &m
             if entity_ref.is_null() {
                 return Ok(JsValue::null());
             }
-            return Ok(js_value!(MirvEntityRef::create(entity_ref,context)));
+            return match MirvEntityRef::create(entity_ref, context) {
+                Ok(obj) => Ok(js_value!(obj)),
+                Err(e) => {
+                    afx_release_entity_ref(entity_ref);
+                    Err(e)
+                }
+            };
         }
     }
     return Err(advancedfx::js::errors::error_arguments(context).into());
@@ -2831,7 +2866,13 @@ fn mirv_get_entity_ref_from_split_screen_player(_this: &JsValue, args: &[JsValue
             if entity_ref.is_null() {
                 return Ok(JsValue::null());
             }
-            return Ok(js_value!(MirvEntityRef::create(entity_ref,context)));
+            return match MirvEntityRef::create(entity_ref, context) {
+                Ok(obj) => Ok(js_value!(obj)),
+                Err(e) => {
+                    afx_release_entity_ref(entity_ref);
+                    Err(e)
+                }
+            };
         }
     }
     return Err(advancedfx::js::errors::error_arguments(context).into());
@@ -3182,6 +3223,8 @@ impl<'a> AfxHookSource2Rs<'a> {
 
         ConCommandsArgs::add_to_context(&mut context);
         ConCommandBox::add_to_context(&mut context);
+        MirvWsResult::add_to_context(&mut context);
+        MirvEntityRef::add_to_context(&mut context);
 
         let events = Rc::<MirvEvents>::new(MirvEvents::new(&mut context));
 
@@ -3271,11 +3314,6 @@ impl<'a> AfxHookSource2Rs<'a> {
         .function(
             NativeFunction::from_fn_ptr(mirv_is_demo_paused),
             js_string!("isDemoPaused"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(mirv_get_demo_file_path),
-            js_string!("getDemoFilePath"),
             0,
         )
         .function(
@@ -3388,8 +3426,8 @@ impl<'a> AfxHookSource2Rs<'a> {
         Self {
             jobs_group:  RefCell::<FutureGroup::<BoxedFuture<'a>>>::new(FutureGroup::<BoxedFuture<'a>>::new()),
             jobs_fr_group:  RefCell::<FutureGroup::<BoxedFuture<'a>>>::new(FutureGroup::<BoxedFuture<'a>>::new()),
-            context: boxed_context_rc,
-            events: Rc::clone(&events)
+            events: Rc::clone(&events),
+            context: boxed_context_rc
         }
     }    
 }
@@ -3406,13 +3444,25 @@ pub unsafe extern "C" fn afx_hook_source2_rs_new<'a>() -> * mut AfxHookSource2Rs
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afx_hook_source2_rs_run_jobs<'a>(this_ptr: *mut AfxHookSource2Rs<'a>) {
-    let context = (*afx_hooks_source_2_rs_ptr_to_ref(this_ptr).context).get();
-    let jobs_group = &afx_hooks_source_2_rs_ptr_to_ref(this_ptr).jobs_group;
-    let jobs_fr_group = &afx_hooks_source_2_rs_ptr_to_ref(this_ptr).jobs_fr_group;
-    let result = future::block_on(context
-        .downcast_job_executor::<AfxSimpleJobExecutor>()
-        .unwrap()
-        .afx_run_jobs_async(
+    if this_ptr.is_null() {
+        return;
+    }
+    let this_ref = afx_hooks_source_2_rs_ptr_to_ref(this_ptr);
+    let context = (*this_ref.context).get();
+    let Some(executor) = context.downcast_job_executor::<AfxSimpleJobExecutor>() else {
+        afx_set_jobs_active(false);
+        return;
+    };
+    let jobs_group = &this_ref.jobs_group;
+    let jobs_fr_group = &this_ref.jobs_fr_group;
+
+    if executor.is_empty() && jobs_group.borrow().is_empty() && jobs_fr_group.borrow().is_empty() {
+        afx_set_jobs_active(false);
+        return;
+    }
+
+    let result = future::block_on(
+        executor.clone().afx_run_jobs_async(
             &RefCell::<&mut Context>::new(context)
             , &mut jobs_group.borrow_mut()
             , &mut jobs_fr_group.borrow_mut()
@@ -3422,6 +3472,10 @@ pub unsafe extern "C" fn afx_hook_source2_rs_run_jobs<'a>(this_ptr: *mut AfxHook
         let _ = jobs_group.replace(FutureGroup::<BoxedFuture<'a>>::new()); // Empty the jobs_group on error.
         let _ = jobs_fr_group.replace(FutureGroup::<BoxedFuture<'a>>::new()); // Empty the jobs_fr_group on error.
         let _ = afx_on_error(&err, context);
+    }
+
+    if executor.is_empty() && jobs_group.borrow().is_empty() && jobs_fr_group.borrow().is_empty() {
+        afx_set_jobs_active(false);
     }
 }
 
@@ -3435,8 +3489,15 @@ pub unsafe extern "C" fn afx_hook_source2_rs_destroy<'a>(this_ptr: *mut AfxHookS
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afx_hook_source2_rs_execute<'a>(this_ptr: *mut AfxHookSource2Rs<'a>, p_data: *mut u8, len_data: usize) {
+    if this_ptr.is_null() || (len_data > 0 && p_data.is_null()) {
+        return;
+    }
     let context = (*afx_hooks_source_2_rs_ptr_to_ref(this_ptr).context).get();
-    let js_code = unsafe { std::slice::from_raw_parts(p_data, len_data) };
+    let js_code = if len_data == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(p_data, len_data) }
+    };
     match context.eval(boa_engine::Source::from_bytes(js_code)) {
         Ok(res) => {
             if let Ok(js_str) = res.to_string(context) {
@@ -3484,10 +3545,15 @@ fn afx_load_and_report_promise(file_path: &JsString, afx_loader: Rc<AfxSimpleMod
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afx_hook_source2_rs_load<'a>(this_ptr: *mut AfxHookSource2Rs<'a>, file_path: *const c_char) {
+    if this_ptr.is_null() || file_path.is_null() {
+        return;
+    }
     let context = (*afx_hooks_source_2_rs_ptr_to_ref(this_ptr).context).get();
-    let loader = context.downcast_module_loader::<AfxSimpleModuleLoader>().unwrap().clone();
-    let str_file_path = unsafe{CStr::from_ptr(file_path)}.to_str().unwrap();
-    let js_str_path = js_string!(str_file_path);
+    let Some(loader) = context.downcast_module_loader::<AfxSimpleModuleLoader>() else {
+        return;
+    };
+    let str_file_path = unsafe{CStr::from_ptr(file_path)}.to_string_lossy();
+    let js_str_path = js_string!(&*str_file_path);
     if let Err(err) = afx_load_and_report_promise(&js_str_path, loader, context) {
         let _ = afx_on_error(&err, context);
     }
@@ -3495,21 +3561,24 @@ pub unsafe extern "C" fn afx_hook_source2_rs_load<'a>(this_ptr: *mut AfxHookSour
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afx_hook_source2_rs_on_record_start<'a>(this_ptr: *mut AfxHookSource2Rs<'a>, taker_folder_path: *const c_char) {
+    if this_ptr.is_null() {
+        return;
+    }
     let context = (*afx_hooks_source_2_rs_ptr_to_ref(this_ptr).context).get();
 
     let mut js_value_take_folder_path: JsValue = JsValue::null();
     if !taker_folder_path.is_null() {
-        let str_take_folder_path = unsafe{CStr::from_ptr(taker_folder_path)}.to_str().unwrap();
-        js_value_take_folder_path = js_value!(js_string!(str_take_folder_path));
+        let str_take_folder_path = unsafe{CStr::from_ptr(taker_folder_path)}.to_string_lossy();
+        js_value_take_folder_path = js_value!(js_string!(&*str_take_folder_path));
     }
 
     if let Err(e) = advancedfx::js::events::EventSource::obj_dispatch(
         &afx_hooks_source_2_rs_ptr_to_ref(this_ptr).events.record_start,
         context,
         JsValue::undefined(),
-        HashMap::from([
+        &[
             (js_string!("takeFolder"), js_value_take_folder_path)
-        ])
+        ]
     ) {
         let _ = afx_on_error(&e, context);
     }
@@ -3517,13 +3586,16 @@ pub unsafe extern "C" fn afx_hook_source2_rs_on_record_start<'a>(this_ptr: *mut 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afx_hook_source2_rs_on_record_end<'a>(this_ptr: *mut AfxHookSource2Rs<'a>) {
+    if this_ptr.is_null() {
+        return;
+    }
     let context = (*afx_hooks_source_2_rs_ptr_to_ref(this_ptr).context).get();
 
     if let Err(e) = advancedfx::js::events::EventSource::obj_dispatch(
         &afx_hooks_source_2_rs_ptr_to_ref(this_ptr).events.record_end,
         context,
         JsValue::undefined(),
-        HashMap::from([])
+        &[]
     ) {
         let _ = afx_on_error(&e, context);
     }
@@ -3531,20 +3603,31 @@ pub unsafe extern "C" fn afx_hook_source2_rs_on_record_end<'a>(this_ptr: *mut Af
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afx_hook_source2_rs_on_game_event<'a>(this_ptr: *mut AfxHookSource2Rs<'a>, event_name: *const c_char, event_id: i32, json: *const c_char) {
+    if this_ptr.is_null() {
+        return;
+    }
     let context = (*afx_hooks_source_2_rs_ptr_to_ref(this_ptr).context).get();
 
-    let str_event_name = unsafe{CStr::from_ptr(event_name)}.to_str().unwrap();
-    let str_json = unsafe{CStr::from_ptr(json)}.to_str().unwrap();
+    let str_event_name = if event_name.is_null() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        unsafe{CStr::from_ptr(event_name)}.to_string_lossy()
+    };
+    let str_json = if json.is_null() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        unsafe{CStr::from_ptr(json)}.to_string_lossy()
+    };
 
     if let Err(e) = advancedfx::js::events::EventSource::obj_dispatch(
         &afx_hooks_source_2_rs_ptr_to_ref(this_ptr).events.game_event,
         context,
         JsValue::undefined(),
-        HashMap::from([
-            (js_string!("name"), js_value!(js_string!(str_event_name))),
+        &[
+            (js_string!("name"), js_value!(js_string!(&*str_event_name))),
             (js_string!("id"),  js_value!(event_id)),
-            (js_string!("data"), js_value!(js_string!(str_json)))
-        ])
+            (js_string!("data"), js_value!(js_string!(&*str_json)))
+        ]
     ) {
         let _ = afx_on_error(&e, context);
     }
@@ -3562,6 +3645,9 @@ pub struct AfxHookSourceRsView {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afx_hook_source2_rs_on_c_view_render_setup_view<'a>(this_ptr: *mut AfxHookSource2Rs<'a>, cur_time: c_float, abs_time: c_float, last_abs_time: c_float, current_view: &mut AfxHookSourceRsView , game_view: &AfxHookSourceRsView, last_view: &AfxHookSourceRsView, width: i32, height: i32) -> bool {
+    if this_ptr.is_null() {
+        return false;
+    }
     let context = (*afx_hooks_source_2_rs_ptr_to_ref(this_ptr).context).get();
 
     let js_object_current_view = ObjectInitializer::new(context)
@@ -3596,7 +3682,7 @@ pub unsafe extern "C" fn afx_hook_source2_rs_on_c_view_render_setup_view<'a>(thi
         &afx_hooks_source_2_rs_ptr_to_ref(this_ptr).events.c_view_render_setup_view,
         context,
         JsValue::undefined(),
-        HashMap::from([
+        &[
             (js_string!("curTime"), js_value!(cur_time)),
             (js_string!("absTime"), js_value!(abs_time)),
             (js_string!("lastAbsTime"), js_value!(last_abs_time)),
@@ -3605,7 +3691,7 @@ pub unsafe extern "C" fn afx_hook_source2_rs_on_c_view_render_setup_view<'a>(thi
             (js_string!("lastView"), js_value!(js_object_last_view)),
             (js_string!("width"), js_value!(width)),
             (js_string!("height"), js_value!(height)),
-        ])
+        ]
     ) {
         Ok(js_value) => {
             if let Some(js_object) = js_value.as_object() {
@@ -3656,16 +3742,19 @@ pub unsafe extern "C" fn afx_hook_source2_rs_on_c_view_render_setup_view<'a>(thi
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afx_hook_source2_rs_on_client_frame_stage_notify<'a>(this_ptr: *mut AfxHookSource2Rs<'a>, event_id: i32, is_before: bool) {
+    if this_ptr.is_null() {
+        return;
+    }
     let context = (*afx_hooks_source_2_rs_ptr_to_ref(this_ptr).context).get();
 
     if let Err(e) = advancedfx::js::events::EventSource::obj_dispatch(
         &afx_hooks_source_2_rs_ptr_to_ref(this_ptr).events.client_frame_stage_notify,
         context,
         JsValue::undefined(),
-        HashMap::from([
+        &[
             (js_string!("curStage"), js_value!(event_id)),
             (js_string!("isBefore"), js_value!(is_before))
-        ])
+        ]
     ) {
         let _ = afx_on_error(&e, context);
     }
@@ -3673,19 +3762,29 @@ pub unsafe extern "C" fn afx_hook_source2_rs_on_client_frame_stage_notify<'a>(th
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afx_hook_source2_rs_on_add_entity<'a>(this_ptr: *mut AfxHookSource2Rs<'a>, p_ref: * mut AfxEntityRef, handle: i32) {
+    if this_ptr.is_null() || p_ref.is_null() {
+        return;
+    }
     let context = (*afx_hooks_source_2_rs_ptr_to_ref(this_ptr).context).get();
 
     afx_add_ref_entity_ref(p_ref);
-    let entity_ref = MirvEntityRef::create(p_ref, context);
+    let entity_ref = match MirvEntityRef::create(p_ref, context) {
+        Ok(obj) => obj,
+        Err(e) => {
+            afx_release_entity_ref(p_ref);
+            let _ = afx_on_error(&e, context);
+            return;
+        }
+    };
 
     if let Err(e) = advancedfx::js::events::EventSource::obj_dispatch(
         &afx_hooks_source_2_rs_ptr_to_ref(this_ptr).events.add_entity,
         context,
         JsValue::undefined(),
-        HashMap::from([
+        &[
             (js_string!("entity"), js_value!(entity_ref)),
             (js_string!("handle"),  js_value!(handle))
-        ])
+        ]
     ) {
         let _ = afx_on_error(&e, context);
     }    
@@ -3693,19 +3792,29 @@ pub unsafe extern "C" fn afx_hook_source2_rs_on_add_entity<'a>(this_ptr: *mut Af
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afx_hook_source2_rs_on_remove_entity<'a>(this_ptr: *mut AfxHookSource2Rs<'a>, p_ref: * mut AfxEntityRef, handle: i32) {
+    if this_ptr.is_null() || p_ref.is_null() {
+        return;
+    }
     let context = (*afx_hooks_source_2_rs_ptr_to_ref(this_ptr).context).get();
 
     afx_add_ref_entity_ref(p_ref);
-    let entity_ref = MirvEntityRef::create(p_ref, context);
+    let entity_ref = match MirvEntityRef::create(p_ref, context) {
+        Ok(obj) => obj,
+        Err(e) => {
+            afx_release_entity_ref(p_ref);
+            let _ = afx_on_error(&e, context);
+            return;
+        }
+    };
 
     if let Err(e) = advancedfx::js::events::EventSource::obj_dispatch(
         &afx_hooks_source_2_rs_ptr_to_ref(this_ptr).events.remove_entity,
         context,
         JsValue::undefined(),
-        HashMap::from([
+        &[
             (js_string!("entity"), js_value!(entity_ref)),
             (js_string!("handle"),  js_value!(handle))
-        ])
+        ]
     ) {
         let _ = afx_on_error(&e, context);
     }    

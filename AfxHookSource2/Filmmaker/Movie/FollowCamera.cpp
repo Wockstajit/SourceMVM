@@ -549,7 +549,10 @@ void FollowCamera::PublishTargetHighlight() {
 	// flying.
 	if (m_state.enabled) {
 		m_wantTargetHighlight = false;
-		CameraBridge_SetFollowTargetBox(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+		if (m_targetBoxShown) {
+			CameraBridge_SetFollowTargetBox(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+			m_targetBoxShown = false;
+		}
 		return;
 	}
 	// It answers "which one did I just pick?", so it shows for a few seconds after a target is
@@ -562,11 +565,15 @@ void FollowCamera::PublishTargetHighlight() {
 		m_highlightType = m_state.targetType;
 		m_highlightSinceMs = now;
 	}
-	CEntityInstance* entity = m_state.targetEntityIndex >= 0 ? EntityAt(m_state.targetEntityIndex) : nullptr;
+	const bool wanted = now - m_highlightSinceMs < kTargetHighlightMs && m_state.targetEntityIndex >= 0;
+	CEntityInstance* entity = wanted ? EntityAt(m_state.targetEntityIndex) : nullptr;
 	FollowVec3 origin;
-	if (!entity || !ReadOrigin(entity, origin) || now - m_highlightSinceMs >= kTargetHighlightMs) {
+	if (!entity || !ReadOrigin(entity, origin)) {
 		m_wantTargetHighlight = false;
-		CameraBridge_SetFollowTargetBox(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+		if (m_targetBoxShown) {
+			CameraBridge_SetFollowTargetBox(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+			m_targetBoxShown = false;
+		}
 		return;
 	}
 	// A pawn's origin is at the feet, so the box just grows upward over the body. A weapon,
@@ -577,6 +584,7 @@ void FollowCamera::PublishTargetHighlight() {
 	const float height = pawn ? 72.0f : 18.0f;
 	const float baseZ = (float)origin.z - (pawn ? 0.0f : height * 0.5f);
 	m_wantTargetHighlight = true;
+	m_targetBoxShown = true;
 	CameraBridge_SetFollowTargetBox(true, (float)origin.x, (float)origin.y, baseZ, half, height);
 }
 
@@ -585,19 +593,27 @@ void FollowCamera::RunFrame(bool cameraEditorActive) {
 	// editor-closed stop below sees it.
 	BonePicker_RunFrame(cameraEditorActive);
 	if (!cameraEditorActive) {
-		CameraBridge_SetFollowCameraMarker(false, 0, 0, 0, 0, 0, 0, 90);
+		if (m_followMarkerShown) {
+			CameraBridge_SetFollowCameraMarker(false, 0, 0, 0, 0, 0, 0, 90);
+			m_followMarkerShown = false;
+		}
 		m_wantTargetHighlight = false;
-		CameraBridge_SetFollowTargetBox(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+		if (m_targetBoxShown) {
+			CameraBridge_SetFollowTargetBox(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+			m_targetBoxShown = false;
+		}
 		if (m_state.enabled) StopPreview("camera editor closed");
 		return;
 	}
 	PublishTargetHighlight();
 	if (m_state.hasCamera && m_state.mode == FollowMode::LockOn && !m_state.enabled) {
+		m_followMarkerShown = true;
 		CameraBridge_SetFollowCameraMarker(true,
 			m_state.cameraPosition.x, m_state.cameraPosition.y, m_state.cameraPosition.z,
 			m_state.cameraAngles.pitch, m_state.cameraAngles.yaw, m_state.cameraAngles.roll, m_state.fov);
-	} else {
+	} else if (m_followMarkerShown) {
 		CameraBridge_SetFollowCameraMarker(false, 0, 0, 0, 0, 0, 0, 90);
+		m_followMarkerShown = false;
 	}
 	// Attach mode rides the target and needs no placed camera; lock-on requires one.
 	if (!m_state.enabled)
@@ -682,11 +698,16 @@ void FollowCamera::RunFrame(bool cameraEditorActive) {
 			if (weapon.IsValid()) m_lastPlayerWeaponIndex = weapon.GetEntryIndex();
 			m_lastPlayerBombIndex = -1;
 			const int pawnIndex = pawn->GetHandle().IsValid() ? pawn->GetHandle().GetEntryIndex() : m_state.targetEntityIndex;
-			for (int i = 0; i <= GetHighestEntityIndex(); ++i) {
+			// The walk over every entity for a carried C4 is only for the switch that uses it.
+			const int highest = m_state.switchToDroppedBombOnDeath ? GetHighestEntityIndex() : -1;
+			for (int i = 0; i <= highest; ++i) {
 				CEntityInstance* entity = EntityAt(i);
-				if (!entity || !IsBombClass(EntityClass(entity))) continue;
-				auto owner = entity->GetOwnerEntityHandle();
-				if (owner.IsValid() && owner.GetEntryIndex() == pawnIndex) {
+				if (!entity) continue;
+				const auto owner = entity->GetOwnerEntityHandle();
+				if (!owner.IsValid() || owner.GetEntryIndex() != pawnIndex) continue;
+				const char* cls = entity->GetClientClassName();
+				if (!cls || !*cls) cls = entity->GetClassName();
+				if (IsBombClassCStr(cls)) {
 					m_lastPlayerBombIndex = i;
 					break;
 				}
@@ -720,7 +741,8 @@ void FollowCamera::RunFrame(bool cameraEditorActive) {
 		m_deathRetargetElapsed = 0.0;
 	}
 	if (!provider) return;
-	if (!provider->IsValid() && (!m_state.holdLastKnownPosition || !m_haveLastKnownTarget)) {
+	const bool validNow = provider->IsValid();
+	if (!validNow && (!m_state.holdLastKnownPosition || !m_haveLastKnownTarget)) {
 		StopPreview(targetDead ? "ragdoll no longer available" : "target disappeared");
 		return;
 	}
@@ -728,7 +750,6 @@ void FollowCamera::RunFrame(bool cameraEditorActive) {
 	FollowVec3 rawTarget = m_haveLastKnownTarget ? m_lastKnownTarget : FollowVec3{};
 	FollowAngles rawAngles{};
 	bool rawOriented = false;
-	const bool validNow = provider->IsValid();
 	if (!validNow && m_state.mode == FollowMode::Attach) {
 		// Hold the actual last camera pose, not a stale target combined with a new frame.
 		m_attachRebaseValid = false;

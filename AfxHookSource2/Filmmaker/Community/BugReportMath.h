@@ -11,8 +11,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
-#include <deque>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -201,37 +202,84 @@ inline std::string ReportFileName(int year, int month, int day, int hour, int mi
 }
 
 // The always-on flight recorder: the most recent lines, at most `capacity` bytes in all. Oldest lines
-// fall off the front, so a report always holds what happened just before it. Not thread-safe; the
-// owner locks around it.
+// fall off the front, so a report always holds what happened just before it. Backed by a single flat
+// circular byte buffer (zero per-line heap allocations). Not thread-safe; the owner locks around it.
 class LineRing {
 public:
 	explicit LineRing(size_t capacity) : capacity_(capacity) {}
-	void Add(std::string line) {
-		if (line.size() > kMaxLineBytes) {
-			size_t cut = kMaxLineBytes;
-			while (cut > 0 && (static_cast<unsigned char>(line[cut]) & 0xC0) == 0x80) --cut;
-			line.resize(cut);
-			line += " [...]";
+	void AddSpan(const char* data, size_t len) {
+		bool truncated = false;
+		size_t keep = len;
+		if (keep > kMaxLineBytes) {
+			keep = kMaxLineBytes;
+			while (keep > 0 && (static_cast<unsigned char>(data[keep]) & 0xC0) == 0x80) --keep;
+			truncated = true;
 		}
-		bytes_ += line.size() + 1;
-		lines_.push_back(std::move(line));
+		static constexpr const char kEllipsis[] = " [...]";
+		const size_t suffixLen = truncated ? (sizeof(kEllipsis) - 1) : 0;
+		const size_t entryLen = keep + suffixLen + 1; // + '\n'
 		++total_;
-		while (bytes_ > capacity_ && !lines_.empty()) { bytes_ -= lines_.front().size() + 1; lines_.pop_front(); }
+		if (!capacity_ || entryLen > capacity_) {
+			head_ = 0;
+			bytes_ = 0;
+			lenHead_ = 0;
+			lines_ = 0;
+			return;
+		}
+		if (buf_.empty()) buf_.resize(capacity_);
+		while (bytes_ + entryLen > capacity_ && lines_ > 0) {
+			const size_t drop = lens_[lenHead_];
+			lenHead_ = (lenHead_ + 1 == lens_.size()) ? 0 : (lenHead_ + 1);
+			head_ = (head_ + drop) % capacity_;
+			bytes_ -= drop;
+			--lines_;
+		}
+		if (lines_ == lens_.size()) {
+			const size_t cur = lens_.size();
+			const size_t initial = (std::min)(capacity_, (std::max)(size_t(64), capacity_ / 64));
+			const size_t nextCap = cur ? (std::min)(capacity_, cur * 2) : initial;
+			std::vector<uint16_t> next(nextCap);
+			for (size_t i = 0; i < lines_; ++i) next[i] = lens_[(lenHead_ + i) % cur];
+			lens_.swap(next);
+			lenHead_ = 0;
+		}
+		auto appendBytes = [&](const char* src, size_t n) {
+			if (!n) return;
+			const size_t pos = (head_ + bytes_) % capacity_;
+			const size_t first = (std::min)(n, capacity_ - pos);
+			std::memcpy(buf_.data() + pos, src, first);
+			if (n > first) std::memcpy(buf_.data(), src + first, n - first);
+			bytes_ += n;
+		};
+		appendBytes(data, keep);
+		if (truncated) appendBytes(kEllipsis, suffixLen);
+		const char nl = '\n';
+		appendBytes(&nl, 1);
+		lens_[(lenHead_ + lines_) % lens_.size()] = static_cast<uint16_t>(entryLen);
+		++lines_;
 	}
+	void Add(std::string line) { AddSpan(line.data(), line.size()); }
 	std::string Text() const {
 		std::string out;
+		if (!bytes_ || buf_.empty()) return out;
 		out.reserve(bytes_);
-		for (const auto& l : lines_) { out += l; out += '\n'; }
+		const size_t first = (std::min)(bytes_, capacity_ - head_);
+		out.append(buf_.data() + head_, first);
+		if (bytes_ > first) out.append(buf_.data(), bytes_ - first);
 		return out;
 	}
-	size_t Lines() const { return lines_.size(); }
-	size_t Dropped() const { return size_t(total_ - lines_.size()); }
+	size_t Lines() const { return lines_; }
+	size_t Dropped() const { return size_t(total_ - lines_); }
 	size_t Bytes() const { return bytes_; }
 private:
 	size_t capacity_;
+	size_t head_ = 0;
 	size_t bytes_ = 0;
+	size_t lenHead_ = 0;
+	size_t lines_ = 0;
 	unsigned long long total_ = 0;
-	std::deque<std::string> lines_;
+	std::vector<char> buf_;
+	std::vector<uint16_t> lens_;
 };
 
 // One file of an upload.

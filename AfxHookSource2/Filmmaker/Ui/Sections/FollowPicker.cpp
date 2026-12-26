@@ -112,8 +112,28 @@ std::string FollowBoneMountName(const std::string& id) { return id.rfind("bone:"
 std::string FollowGunMountName(const std::string& id) { return id.rfind("gun:", 0) == 0 ? id.substr(4) : std::string(); }
 
 bool FollowBoneIsCommon(const std::string& name) {
-	const ParsedBone p = ParseBone(name);
-	return p.extra.empty() && FindPart(p.part) != nullptr;
+	size_t len = name.size();
+	for (size_t i = 0; i + 1 < len; ++i) {
+		if (name[i] != '_') continue;
+		const char s = (char)std::tolower((unsigned char)name[i + 1]);
+		if (s != 'l' && s != 'r') continue;
+		if (i + 2 == len) { len = i; break; }
+		if (name[i + 2] == '_' && i + 3 < len) return false;
+	}
+	size_t us = len;
+	while (us > 0 && name[us - 1] != '_') --us;
+	if (us > 0 && us < len) {
+		bool digits = true;
+		for (size_t i = us; i < len; ++i) digits = digits && std::isdigit((unsigned char)name[i]);
+		if (digits) len = us - 1;
+	}
+	if (len == 0 || len > 16) return false;
+	char part[17];
+	for (size_t i = 0; i < len; ++i) part[i] = (char)std::tolower((unsigned char)name[i]);
+	part[len] = '\0';
+	for (const BonePart& p : kParts)
+		if (std::strcmp(part, p.key) == 0) return true;
+	return false;
 }
 
 std::string FollowBoneLabel(const std::string& name, bool shortForm) {
@@ -184,8 +204,13 @@ void FollowPickerOverlay(PanelCtx& c, const Rect& view) {
 	const bool dragging = g_ui.pressed && g_ui.moved;
 	const bool showAll = c.Flag("camera.follow.picker.all", false);
 
-	const auto bodyShown = [&](const FollowModel::Picker::Bone& b) {
-		return b.visible && (showAll || FollowBoneIsCommon(b.name) || (!pk.selectedGun && b.name == pk.selected));
+	std::vector<unsigned char> boneCommon(pk.bones.size(), 0);
+	for (size_t i = 0; i < pk.bones.size(); ++i)
+		if (pk.bones[i].visible) boneCommon[i] = FollowBoneIsCommon(pk.bones[i].name) ? 1 : 0;
+
+	const auto bodyShown = [&](size_t idx) {
+		const FollowModel::Picker::Bone& b = pk.bones[idx];
+		return b.visible && (showAll || boneCommon[idx] != 0 || (!pk.selectedGun && b.name == pk.selected));
 	};
 
 	// Name tags over the other players, first so the hover test can use their boxes. Players far off
@@ -217,7 +242,7 @@ void FollowPickerOverlay(PanelCtx& c, const Rect& view) {
 		float best = S(16.0f) * S(16.0f);
 		if (hover.kind != HitKind::Player) {
 			for (size_t i = 0; i < pk.bones.size(); ++i) {
-				if (!bodyShown(pk.bones[i])) continue;
+				if (!bodyShown(i)) continue;
 				const float dx = pk.bones[i].x * w - lx, dy = pk.bones[i].y * h - ly, d2 = dx * dx + dy * dy;
 				if (d2 < best) { best = d2; hover = { HitKind::Body, (int)i }; }
 			}
@@ -249,10 +274,10 @@ void FollowPickerOverlay(PanelCtx& c, const Rect& view) {
 	std::vector<Hit> top;
 	for (size_t i = 0; i < pk.bones.size(); ++i) {
 		const FollowModel::Picker::Bone& b = pk.bones[i];
-		if (!bodyShown(b)) continue;
+		if (!bodyShown(i)) continue;
 		const bool sel = !pk.selectedGun && b.name == pk.selected;
 		if (sel || (hover.kind == HitKind::Body && hover.i == (int)i)) { top.push_back({ HitKind::Body, (int)i }); continue; }
-		const bool common = FollowBoneIsCommon(b.name);
+		const bool common = boneCommon[i] != 0;
 		const float r = S(common ? 5.5f : 3.5f);
 		dl->AddCircleFilled(P(b.x, b.y), r, common ? Rgb(0xeef2f6, 0xf0) : Rgb(0xc8d3df, 0xbf));
 		dl->AddCircle(P(b.x, b.y), r, kHalo, 0, S(2.0f));

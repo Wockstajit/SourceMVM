@@ -124,14 +124,11 @@ void DemoLibrary::Init() {
 	m_folderStore.Load();
 	m_fileStore.Load();
 	m_hiddenStore.Load();
-	if (!m_enrichWorker.joinable()) {
-		{
-			std::lock_guard<std::mutex> lock(m_enrichMutex);
-			m_enrichStop = false; // re-arm after a prior Shutdown()
-		}
-		m_enrichCancel.store(false);
-		m_enrichWorker = std::thread(&DemoLibrary::EnrichWorker, this);
+	{
+		std::lock_guard<std::mutex> lock(m_enrichMutex);
+		m_enrichStop = false; // re-arm after a prior Shutdown(); worker starts lazily in EnsureRounds()
 	}
+	m_enrichCancel.store(false);
 }
 
 void DemoLibrary::Shutdown() {
@@ -166,6 +163,10 @@ void DemoLibrary::StartScan() {
 	m_cancel.store(true);
 	if (m_worker.joinable())
 		m_worker.join();
+	{
+		std::lock_guard<std::mutex> elock(m_enrichMutex);
+		m_enrichRequested.clear();
+	}
 	m_cancel.store(false);
 	m_scanning.store(true);
 	m_worker = std::thread(&DemoLibrary::ScanWorker, this);
@@ -177,6 +178,10 @@ bool DemoLibrary::TryStartScan() {
 		return false;
 	if (m_worker.joinable())
 		m_worker.join();
+	{
+		std::lock_guard<std::mutex> elock(m_enrichMutex);
+		m_enrichRequested.clear();
+	}
 	m_cancel.store(false);
 	m_scanning.store(true);
 	m_worker = std::thread(&DemoLibrary::ScanWorker, this);
@@ -185,9 +190,27 @@ bool DemoLibrary::TryStartScan() {
 
 void DemoLibrary::ScanWorker() {
 	std::vector<std::wstring> roots;
+	std::vector<std::wstring> skipDirs;
 	std::wstring install = InstallRoot();
-	if (!install.empty())
-		roots.push_back(install);
+	if (!install.empty()) {
+		// Scope the CS2 install scan to csgo\ (where Valve stores replays and user demos) and
+		// skip CS2's massive engine asset subdirectories to avoid walking tens of thousands of
+		// non-demo files on every scan.
+		std::error_code ec;
+		fs::path csgoDir = fs::path(install) / L"csgo";
+		if (fs::is_directory(csgoDir, ec)) {
+			roots.push_back(csgoDir.wstring());
+			static const wchar_t* const kEngineAssetDirs[] = {
+				L"maps", L"panorama", L"sounds", L"materials", L"models", L"particles",
+				L"shaders", L"cfg", L"resource", L"addons", L"characters", L"weapons", L"tools"
+			};
+			skipDirs.reserve(sizeof(kEngineAssetDirs) / sizeof(kEngineAssetDirs[0]));
+			for (const wchar_t* d : kEngineAssetDirs)
+				skipDirs.push_back((csgoDir / d).wstring());
+		} else {
+			roots.push_back(install);
+		}
+	}
 	std::vector<std::wstring> singles;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
@@ -196,7 +219,7 @@ void DemoLibrary::ScanWorker() {
 		singles = m_fileStore.Files();
 	}
 
-	std::vector<std::wstring> files = DemoScanner::Scan(roots, m_cancel);
+	std::vector<std::wstring> files = DemoScanner::Scan(roots, m_cancel, skipDirs);
 
 	// Individually added demo files join the scan results. A file that also lives under a
 	// scanned root is already here, so dedupe case-insensitively; one whose file has since
@@ -236,6 +259,7 @@ void DemoLibrary::ScanWorker() {
 			e.buildNum = header.buildNum;
 			e.isCsgo = header.isCsgo;
 		}
+		e.repairCacheState = e.isCsgo ? (int)DemoRepairCacheState::None : (int)DemoRepair_CacheState(file);
 
 		DemoInfoResult info = ReadDemoInfo(DemoProjectStore_MatchInfoForLoad(ProjectGame::Cs2, file));
 		if (info.ok) {
@@ -257,26 +281,30 @@ void DemoLibrary::ScanWorker() {
 		return effectiveDate(a) > effectiveDate(b);
 	});
 
-	std::vector<std::wstring> paths;
-	paths.reserve(entries.size());
-	for (const auto& e : entries)
-		paths.push_back(e.path);
-
+	struct EnrichItem { size_t index; std::wstring path; };
+	std::vector<EnrichItem> enrichItems;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_entries = std::move(entries);
 		// A scan rebuilds the list from disk, so the hidden flags have to be re-applied or
 		// deleted demos would reappear on every rescan.
 		ApplyHiddenLocked();
+		enrichItems.reserve(m_entries.size());
+		for (size_t i = 0; i < m_entries.size(); ++i) {
+			// Skip hidden demos and Source 1 CS:GO demos (demoinfocs-golang is CS2-only).
+			if (m_entries[i].hidden || m_entries[i].isCsgo)
+				continue;
+			enrichItems.push_back({ i, m_entries[i].path });
+		}
 	}
 	m_version.fetch_add(1);
 
 	// Phase 2 - enrich each demo with real player names, the correct end-of-match
 	// team sides, MVPs and the per-round timeline via the demoinfocs-golang helper
 	// (cached as scoreboard.fmjson in the demo's source_mvm project folder). Demos are FULL-parsed in parallel (each helper is
-	// its own process) with a bounded pool; results land in place and the version
-	// is bumped per demo so the UI fills in live (RunFrame coalesces the bumps into
-	// at most one render per frame).
+	// its own process) with a bounded pool; results land in place and version bumps
+	// are coalesced to at most once every 500 ms (plus scan completion) so the UI fills in live
+	// without rebuilding the full JSON on every single demo.
 	//
 	// A full parse (not the old names-fast hint) is required because the .dem.info
 	// matchmaking sidecar splits the roster at the halfway index - so it reports the
@@ -284,25 +312,31 @@ void DemoLibrary::ScanWorker() {
 	// the sidecar's authoritative K/A/D/score and takes the rest from the helper.
 	{
 		std::atomic<size_t> next{ 0 };
-		auto worker = [this, &paths, &next]() {
+		std::atomic<ULONGLONG> lastBumpMs{ GetTickCount64() };
+		auto worker = [this, &enrichItems, &next, &lastBumpMs]() {
 			for (;;) {
 				if (m_cancel.load())
 					return;
-				size_t i = next.fetch_add(1);
-				if (i >= paths.size())
+				size_t k = next.fetch_add(1);
+				if (k >= enrichItems.size())
 					return;
+				const size_t i = enrichItems[k].index;
+				const std::wstring& path = enrichItems[k].path;
 
-				DemoHelperResult helper = ReadDemoInfoViaHelper(paths[i], {}, &m_cancel);
+				DemoHelperResult helper = ReadDemoInfoViaHelper(path, {}, &m_cancel);
 				if (!helper.ok)
 					continue;
 
 				{
 					std::lock_guard<std::mutex> lock(m_mutex);
-					if (i >= m_entries.size() || m_entries[i].path != paths[i])
+					if (i >= m_entries.size() || m_entries[i].path != path)
 						continue; // a newer scan replaced the list; abandon
 					MergeHelper(m_entries[i], helper);
 				}
-				m_version.fetch_add(1);
+				const ULONGLONG now = GetTickCount64();
+				ULONGLONG prev = lastBumpMs.load(std::memory_order_relaxed);
+				if (now - prev >= 500 && lastBumpMs.compare_exchange_strong(prev, now, std::memory_order_relaxed))
+					m_version.fetch_add(1);
 			}
 		};
 
@@ -374,6 +408,10 @@ void DemoLibrary::NoteRenamed(const std::wstring& oldPath, const std::wstring& n
 		m_hiddenStore.Remove(oldPath);
 		m_hiddenStore.Add(newPath);
 		m_hiddenStore.Save();
+	}
+	{
+		std::lock_guard<std::mutex> elock(m_enrichMutex);
+		m_enrichRequested.erase(oldPath);
 	}
 	m_version.fetch_add(1);
 }
@@ -490,7 +528,8 @@ std::string DemoLibrary::BuildJson() const {
 
 	j.Key("repair");
 	j.BeginObject();
-	j.IntField("state", (int64_t)DemoRepair_State());
+	const RepairState repairState = DemoRepair_State();
+	j.IntField("state", (int64_t)repairState);
 	j.StringField("text", DemoRepair_StatusText());
 	const std::wstring repairActiveDemo = DemoRepair_ActiveDemo();
 	int repairDemoIndex = -1;
@@ -526,7 +565,10 @@ std::string DemoLibrary::BuildJson() const {
 			: compatibility == DemoCompatibility::LegacyCheck ? "legacy"
 			: compatibility == DemoCompatibility::Unsupported ? "unsupported" : "unknown";
 		j.StringField("compatibility", compatibilityText);
-		const DemoRepairCacheState cacheState = DemoRepair_CacheState(e.path);
+		// Use the background-computed cache state; refresh at most the single actively repaired demo.
+		const DemoRepairCacheState cacheState = ((int)i == repairDemoIndex && repairState == RepairState::Ready)
+			? DemoRepair_CacheState(e.path)
+			: (DemoRepairCacheState)e.repairCacheState;
 		j.StringField("repairCache", cacheState == DemoRepairCacheState::Repaired ? "repaired"
 			: cacheState == DemoRepairCacheState::Clean ? "clean" : "none");
 		j.StringField("durationText", DurationText(e.durationSeconds));
@@ -597,6 +639,10 @@ void DemoLibrary::EnsureRounds(size_t index) {
 		if (!m_enrichRequested.insert(path).second)
 			return; // already queued/processed this demo
 		m_enrichQueue.push_back(path);
+		if (!m_enrichWorker.joinable()) {
+			m_enrichCancel.store(false);
+			m_enrichWorker = std::thread(&DemoLibrary::EnrichWorker, this);
+		}
 	}
 	m_enrichCv.notify_one();
 }

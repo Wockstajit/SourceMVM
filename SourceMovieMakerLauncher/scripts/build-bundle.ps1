@@ -99,10 +99,12 @@ if ($missing) { throw "The staged build at $StageRoot is missing:`n  $($missing 
 $runtime = Join-Path $bundle 'runtime'
 New-Item -ItemType Directory -Path (Join-Path $runtime 'x64') -Force | Out-Null
 # Copy files explicitly, filtering development and unfinished Deadlock artifacts before staging.
+$freshShaders = Join-Path $repoRoot 'build\x64-source2-release\AfxHookSource2\Release\environment-shaders'
+$hasFreshShaders = Test-Path -LiteralPath $freshShaders
 $x64Root = (Resolve-Path -LiteralPath (Join-Path $binRoot 'x64')).Path
 Get-ChildItem -LiteralPath $x64Root -Recurse -File | ForEach-Object {
     $relative = $_.FullName.Substring($x64Root.Length + 1)
-    if ($relative -match '(?i)^agent[\\/]' -or $relative -match '(?i)deadlock' -or $_.Extension -in '.pdb', '.lib', '.exp', '.i64', '.id0', '.id1', '.id2', '.nam', '.til' -or
+    if ($relative -match '(?i)^agent[\\/]' -or $relative -match '(?i)deadlock' -or ($hasFreshShaders -and $relative -match '(?i)^environment-shaders[\\/]') -or $_.Extension -in '.pdb', '.lib', '.exp', '.i64', '.id0', '.id1', '.id2', '.nam', '.til' -or
         $_.Name -ieq 'ffmpeg.ini' -or $_.Name -like 'AfxHookSource2.*.dll') { return }
     $target = Join-Path (Join-Path $runtime 'x64') $relative
     New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
@@ -128,13 +130,27 @@ Get-ChildItem -LiteralPath $runtime -Recurse -File |
 $mapLighting = Join-Path $runtime 'resources\map-lighting'
 Assert-ChildPath $mapLighting $bundle
 if (Test-Path -LiteralPath $mapLighting) { Remove-Item -LiteralPath $mapLighting -Recurse -Force }
-# environment-shaders: ship exactly the set the current build made, straight from the build tree.
-$freshShaders = Join-Path $repoRoot 'build\x64-source2-release\AfxHookSource2\Release\environment-shaders'
-if (Test-Path -LiteralPath $freshShaders) {
+# environment-shaders: ship only the shaders listed in manifest.txt so orphan .cso files never enter the bundle.
+if ($hasFreshShaders) {
     $shaders = Join-Path $runtime 'x64\environment-shaders'
     Assert-ChildPath $shaders $bundle
     if (Test-Path -LiteralPath $shaders) { Remove-Item -LiteralPath $shaders -Recurse -Force }
-    Copy-Item -LiteralPath $freshShaders -Destination $shaders -Recurse -Force
+    New-Item -ItemType Directory -Path $shaders -Force | Out-Null
+    $manifestPath = Join-Path $freshShaders 'manifest.txt'
+    if (Test-Path -LiteralPath $manifestPath) {
+        $entries = @(Get-Content -LiteralPath $manifestPath | ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -match '^[0-9a-f]{1,16}\.cso$' } | Select-Object -Unique)
+        if ($entries.Count -eq 0) { throw "Environment shader manifest is empty: $manifestPath" }
+        foreach ($name in $entries) {
+            $srcFile = Join-Path $freshShaders $name
+            if (-not (Test-Path -LiteralPath $srcFile)) { throw "Manifest shader missing from build tree: $srcFile" }
+            Copy-Item -LiteralPath $srcFile -Destination (Join-Path $shaders $name) -Force
+        }
+    } else {
+        Get-ChildItem -LiteralPath $freshShaders -Filter '*.cso' -File | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $shaders $_.Name) -Force
+        }
+    }
 }
 
 # ---- FX pack ------------------------------------------------------------------------------------

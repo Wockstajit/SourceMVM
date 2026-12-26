@@ -31,7 +31,9 @@ struct MapEntity {
 };
 
 // Every entity (with a classname) in every .vents_c of the package, lumps in ordinal path order.
-std::vector<MapEntity> ReadMapEntities(const Vpk &package);
+// When `stringifyAll` is false, `EntityProperty::value` is formatted only for lighting/environment
+// entities that `BuildLightsJson` emits (avoiding formatting thousands of unrelated prop properties).
+std::vector<MapEntity> ReadMapEntities(const Vpk &package, bool stringifyAll = true);
 
 // 3D skybox world referenced by skybox_reference, without the .vmap extension
 // (e.g. "maps/de_dust2_skybox"), or empty.
@@ -39,7 +41,8 @@ std::string FindSkyboxWorld(const std::vector<MapEntity> &entities);
 
 // The format-1 lights document: {"format":1,"map":...,"lights":[...],"environment":[...]}.
 // Record shape, identity, and filtering match the old inspector output.
-std::string BuildLightsJson(const std::string &map, const std::vector<MapEntity> &entities);
+std::string BuildLightsJson(const std::string &map, const std::vector<MapEntity> &entities,
+                            size_t *outLights = nullptr, size_t *outEnvironment = nullptr);
 
 // StringToken inverse lookup over the known Source 2 key/surface-property names (plus keys
 // seen in entity lumps); "vrf_unknown_key_<hash>" when unknown.

@@ -33,6 +33,7 @@ std::thread g_worker;
 // skybox runs a console command and that is main-thread work.
 std::mutex g_pendingMx;
 std::string g_pendingApply;
+std::atomic<bool> g_hasPendingApply{ false };
 
 void SetState(SkyBuildState s, const std::string& text) {
 	std::lock_guard<std::mutex> lock(g_mx);
@@ -218,6 +219,7 @@ void BuildThread(std::string imagePath, std::string name, double rotation, bool 
 		// Applying runs a console command, so hand it to the main thread rather than doing it here.
 		std::lock_guard<std::mutex> lock(g_pendingMx);
 		g_pendingApply = safe;
+		g_hasPendingApply.store(true, std::memory_order_release);
 	}
 	g_busy.store(false);
 }
@@ -271,20 +273,20 @@ std::string   SkyboxBuilder_Status() { std::lock_guard<std::mutex> lock(g_mx); r
 bool          SkyboxBuilder_Busy()  { return g_busy.load(); }
 
 bool SkyboxBuilder_Available(std::string* outReason) {
-	// THE ANSWER IS KEPT FOR A FEW SECONDS. The Config panel asks every frame it is open, and each
-	// answer was a directory walk for the script plus a SearchPathW over the whole PATH for two
-	// shells: 18% of the main thread with the panel open (Dust 2, 2026-11-19). A tool installed
-	// or removed while the game runs is still noticed within the refresh.
+	// Once both the build script and PowerShell resolve, cache permanently so the UI poll never
+	// repeats directory walks or PATH scans; retry every 5s only while previously unavailable.
 	static ULONGLONG s_checked = 0;
 	static bool s_available = false;
 	static std::string s_reason;
-	const ULONGLONG now = GetTickCount64();
-	if (!s_checked || now - s_checked >= 5000) {
-		s_checked = now;
-		s_reason.clear();
-		if (FindScript().empty()) s_reason = "FX/tools/build-skybox.ps1 not found next to the build.";
-		else if (FindPowerShell().empty()) s_reason = "Neither pwsh.exe nor powershell.exe is on PATH.";
-		s_available = s_reason.empty();
+	if (!s_available) {
+		const ULONGLONG now = GetTickCount64();
+		if (!s_checked || now - s_checked >= 5000) {
+			s_checked = now;
+			s_reason.clear();
+			if (FindScript().empty()) s_reason = "FX/tools/build-skybox.ps1 not found next to the build.";
+			else if (FindPowerShell().empty()) s_reason = "Neither pwsh.exe nor powershell.exe is on PATH.";
+			s_available = s_reason.empty();
+		}
 	}
 	if (!s_available && outReason) *outReason = s_reason;
 	return s_available;
@@ -292,9 +294,11 @@ bool SkyboxBuilder_Available(std::string* outReason) {
 
 // Main thread. Applies a just-finished build.
 void SkyboxBuilder_RunFrame() {
+	if (!g_hasPendingApply.load(std::memory_order_acquire)) return;
 	std::string toApply;
 	{
 		std::lock_guard<std::mutex> lock(g_pendingMx);
+		g_hasPendingApply.store(false, std::memory_order_relaxed);
 		if (g_pendingApply.empty()) return;
 		toApply.swap(g_pendingApply);
 	}

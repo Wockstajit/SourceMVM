@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -55,13 +56,33 @@ namespace {
 
 namespace Area = RenderBlenderArea;
 
-ULONGLONG g_discoveryTime = 0;
+struct DiscoverySnapshot {
+	std::wstring repo;
+	std::wstring blender;
+	std::wstring vrf;
+	std::wstring cs2;
+	std::wstring mapData;
+	std::wstring cacheDir;
+	std::string cacheDirUtf8;
+	bool toolsReady = false;
+	std::string toolsNote;
+};
+
 std::wstring g_selectionDemo;
 std::mutex g_mx;
 RenderBlenderState g_state;
 std::wstring g_blenderExeOverride;
 std::wstring g_vrfExeOverride;
 std::wstring g_cacheDirOverride;
+std::thread g_discoveryThread;
+std::condition_variable g_discoveryCv;
+std::atomic<bool> g_discoveryShutdown{ false };
+bool g_discoveryStarted = false;
+bool g_discoveryRunning = false;
+bool g_discoveryRerun = false;
+bool g_discoveryComplete = false;
+uint64_t g_discoveryGen = 0;
+DiscoverySnapshot g_discovery;
 std::thread g_worker;
 std::atomic<bool> g_cancel{ false };
 // Main thread only. The importer waits for this exact recorder job to restore
@@ -144,8 +165,8 @@ bool IsSupportedBlenderW(const std::wstring& exe) {
 		&& length >= sizeof(*info) && HIWORD(info->dwFileVersionMS) >= 5;
 }
 
-std::wstring FindBlenderExeW() {
-	if (FileExistsW(g_blenderExeOverride)) return g_blenderExeOverride;
+std::wstring FindBlenderExeW(const std::wstring& overridePath, const std::atomic<bool>& cancel) {
+	if (FileExistsW(overridePath)) return overridePath;
 	const std::wstring env = GetEnvW(L"SOURCEMVM_BLENDER");
 	if (FileExistsW(env)) return env;
 	const wchar_t* cands[] = {
@@ -153,14 +174,17 @@ std::wstring FindBlenderExeW() {
 		L"C:\\Program Files\\Blender Foundation\\Blender 5.3\\blender.exe",
 		L"C:\\Program Files\\Blender Foundation\\Blender 5.0\\blender.exe",
 	};
-	for (const wchar_t* c : cands)
+	for (const wchar_t* c : cands) {
+		if (cancel.load(std::memory_order_relaxed)) return {};
 		if (IsSupportedBlenderW(c)) return c;
+	}
 	// Scan Program Files\Blender Foundation for any installed version.
 	std::error_code ec;
 	const std::filesystem::path bf(L"C:\\Program Files\\Blender Foundation");
 	if (std::filesystem::is_directory(bf, ec)) {
 		std::wstring best;
 		for (const auto& entry : std::filesystem::directory_iterator(bf, ec)) {
+			if (cancel.load(std::memory_order_relaxed)) return {};
 			if (!entry.is_directory()) continue;
 			std::wstring exe = (entry.path() / L"blender.exe").wstring();
 			if (exe > best && IsSupportedBlenderW(exe)) best = exe;
@@ -170,8 +194,8 @@ std::wstring FindBlenderExeW() {
 	return {};
 }
 
-std::wstring FindVrfExeW(const std::wstring& repoRoot) {
-	if (FileExistsW(g_vrfExeOverride)) return g_vrfExeOverride;
+std::wstring FindVrfExeW(const std::wstring& repoRoot, const std::wstring& overridePath) {
+	if (FileExistsW(overridePath)) return overridePath;
 	const std::wstring env = GetEnvW(L"SOURCEMVM_VRF_CLI");
 	if (FileExistsW(env)) return env;
 	const std::wstring selfDir = SelfModuleDirW();
@@ -203,8 +227,8 @@ std::wstring FindMapDataToolW(const std::wstring& repoRoot) {
 	return {};
 }
 
-std::wstring DefaultCacheDirW() {
-	if (!g_cacheDirOverride.empty()) return g_cacheDirOverride;
+std::wstring DefaultCacheDirW(const std::wstring& overridePath) {
+	if (!overridePath.empty()) return overridePath;
 	const auto cache = GetEnvW(L"SOURCEMVM_BLENDER_CACHE");
 	if (!cache.empty()) return cache;
 	const std::wstring localApp = GetEnvW(L"LOCALAPPDATA");
@@ -212,7 +236,7 @@ std::wstring DefaultCacheDirW() {
 	return L"C:\\SourceMVM\\blender-cache";
 }
 
-std::wstring DefaultOutputDirW() {
+std::wstring DefaultOutputDirW(const std::wstring& cacheDir) {
 	const auto folder = GetEnvW(L"SOURCEMVM_BLENDER_OUTPUT");
 	if (!folder.empty()) return folder;
 	const RenderOutputSettings& out = RenderOutputSettingsRef();
@@ -220,7 +244,7 @@ std::wstring DefaultOutputDirW() {
 	wchar_t docs[MAX_PATH]{};
 	if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, docs)) && docs[0])
 		return std::wstring(docs) + L"\\SourceMVM\\Blender";
-	return DefaultCacheDirW() + L"\\exports";
+	return cacheDir + L"\\exports";
 }
 
 std::string CurrentMapShortName() {
@@ -288,32 +312,104 @@ void RefreshMapLocked() {
 	}
 }
 
-void RefreshDiscoveryLocked(bool force = true) {
-	RefreshMapLocked();
-	const auto now = GetTickCount64();
-	if (!force && g_discoveryTime && now - g_discoveryTime < 3000) return;
-	g_discoveryTime = now;
-	g_state.cacheDir = WideToUtf8(DefaultCacheDirW());
-	const std::wstring repo = FindRepoRootW();
-	const std::wstring blender = FindBlenderExeW();
-	const std::wstring vrf = FindVrfExeW(repo);
-	const std::wstring cs2 = Cs2RootDirW();
-	if (blender.empty()) {
-		g_state.toolsReady = false;
-		g_state.toolsNote = "Blender 5.0 or newer was not found. Install it to its default folder, or export from the launcher: Advanced > Blender.";
-	} else if (vrf.empty()) {
-		g_state.toolsReady = false;
-		g_state.toolsNote = "Source 2 Viewer CLI was not found. Export from the launcher, where you can choose it: Advanced > Blender.";
-	} else if (repo.empty()) {
-		g_state.toolsReady = false;
-		g_state.toolsNote = "SourceMVM's Blender scripts were not found. Start CS2 with GO in the launcher, or reinstall SourceMVM.";
-	} else if (cs2.empty()) {
-		g_state.toolsReady = false;
-		g_state.toolsNote = "The CS2 install folder was not found.";
+DiscoverySnapshot RunToolDiscovery(const std::wstring& blenderOverride, const std::wstring& vrfOverride,
+	const std::wstring& cacheOverride, const std::atomic<bool>& cancel) {
+	DiscoverySnapshot out;
+	out.cacheDir = DefaultCacheDirW(cacheOverride);
+	out.cacheDirUtf8 = WideToUtf8(out.cacheDir);
+	out.repo = FindRepoRootW();
+	out.blender = FindBlenderExeW(blenderOverride, cancel);
+	if (cancel.load(std::memory_order_relaxed)) return out;
+	out.vrf = FindVrfExeW(out.repo, vrfOverride);
+	out.cs2 = Cs2RootDirW();
+	out.mapData = FindMapDataToolW(out.repo);
+	if (out.blender.empty()) {
+		out.toolsReady = false;
+		out.toolsNote = "Blender 5.0 or newer was not found. Install it to its default folder, or export from the launcher: Advanced > Blender.";
+	} else if (out.vrf.empty()) {
+		out.toolsReady = false;
+		out.toolsNote = "Source 2 Viewer CLI was not found. Export from the launcher, where you can choose it: Advanced > Blender.";
+	} else if (out.repo.empty()) {
+		out.toolsReady = false;
+		out.toolsNote = "SourceMVM's Blender scripts were not found. Start CS2 with GO in the launcher, or reinstall SourceMVM.";
+	} else if (out.cs2.empty()) {
+		out.toolsReady = false;
+		out.toolsNote = "The CS2 install folder was not found.";
 	} else {
-		g_state.toolsReady = true;
-		g_state.toolsNote = "Ready. Blender, Source 2 Viewer and CS2 were found.";
+		out.toolsReady = true;
+		out.toolsNote = "Ready. Blender, Source 2 Viewer and CS2 were found.";
 	}
+	return out;
+}
+
+void ApplyDiscoveryLocked(DiscoverySnapshot&& snap) {
+	g_discovery = std::move(snap);
+	g_state.cacheDir = g_discovery.cacheDirUtf8;
+	g_state.toolsReady = g_discovery.toolsReady;
+	g_state.toolsNote = g_discovery.toolsNote;
+	g_discoveryComplete = true;
+}
+
+// Schedules one-shot background tool discovery without touching the filesystem on the main thread.
+// Caller must hold g_mx and join `outFinishedThread` (if joinable) AFTER releasing g_mx.
+void StartDiscoveryLocked(bool force, std::thread& outFinishedThread) {
+	if (g_discoveryShutdown.load(std::memory_order_acquire)) return;
+	if (!force && g_discoveryStarted) return;
+	if (force) ++g_discoveryGen;
+	g_discoveryStarted = true;
+	if (g_discoveryRunning) {
+		g_discoveryRerun = true;
+		return;
+	}
+	if (g_discoveryThread.joinable())
+		outFinishedThread = std::move(g_discoveryThread);
+	if (!g_discoveryComplete && g_state.toolsNote.empty())
+		g_state.toolsNote = "Checking Blender and Source 2 Viewer...";
+	g_discoveryRunning = true;
+	g_discoveryThread = std::thread([]() {
+		for (;;) {
+			std::wstring blenderOv, vrfOv, cacheOv;
+			uint64_t gen = 0;
+			{
+				std::lock_guard<std::mutex> lk(g_mx);
+				g_discoveryRerun = false;
+				blenderOv = g_blenderExeOverride;
+				vrfOv = g_vrfExeOverride;
+				cacheOv = g_cacheDirOverride;
+				gen = g_discoveryGen;
+			}
+			if (g_discoveryShutdown.load(std::memory_order_acquire)) break;
+			DiscoverySnapshot snap = RunToolDiscovery(blenderOv, vrfOv, cacheOv, g_discoveryShutdown);
+			{
+				std::lock_guard<std::mutex> lk(g_mx);
+				if (gen == g_discoveryGen && !g_discoveryShutdown.load(std::memory_order_acquire))
+					ApplyDiscoveryLocked(std::move(snap));
+				if (!g_discoveryRerun || g_discoveryShutdown.load(std::memory_order_acquire)) {
+					g_discoveryRunning = false;
+					g_discoveryCv.notify_all();
+					return;
+				}
+			}
+		}
+		std::lock_guard<std::mutex> lk(g_mx);
+		g_discoveryRunning = false;
+		g_discoveryCv.notify_all();
+	});
+}
+
+// Synchronous wait/refresh used ONLY by explicit user commands (`render blender start` or status).
+// Never called from the per-frame HUD state JSON path.
+void EnsureDiscoveryReadySync(bool force) {
+	std::thread finishedThread;
+	{
+		std::unique_lock<std::mutex> lk(g_mx);
+		if (force) StartDiscoveryLocked(true, finishedThread);
+		else if (!g_discoveryStarted) StartDiscoveryLocked(false, finishedThread);
+		g_discoveryCv.wait(lk, []() { return !g_discoveryRunning; });
+		if (g_discoveryThread.joinable() && !finishedThread.joinable())
+			finishedThread = std::move(g_discoveryThread);
+	}
+	if (finishedThread.joinable()) finishedThread.join();
 }
 
 std::wstring QuoteArg(const std::wstring& value) {
@@ -523,6 +619,7 @@ void StartExportJob() {
 	int inTick = 0, outTick = 0, w = 0, h = 0;
 	uint64_t steamId = 0;
 	std::wstring camera;
+	EnsureDiscoveryReadySync(true);
 	{
 		std::lock_guard<std::mutex> lk(g_mx);
 		if (g_state.running) return;
@@ -532,7 +629,7 @@ void StartExportJob() {
 		};
 		if (Render_IsJobActive() || RenderSessionDriver_IsActive() || RenderQueue_Running())
 			return reject("Finish or cancel the current render queue first.");
-		RefreshDiscoveryLocked();
+		RefreshMapLocked();
 		if (!g_state.toolsReady) {
 			g_state.lastError = g_state.toolsNote;
 			advancedfx::Warning("mirv_filmmaker render blender: %s\n", g_state.toolsNote.c_str());
@@ -544,13 +641,13 @@ void StartExportJob() {
 			return;
 		}
 		snap = g_state;
-		repo = FindRepoRootW();
-		blender = FindBlenderExeW();
-		vrf = FindVrfExeW(repo);
-		cs2 = Cs2RootDirW();
-		mapData = FindMapDataToolW(repo);
-		cacheDir = DefaultCacheDirW();
-		outDir = DefaultOutputDirW();
+		repo = g_discovery.repo;
+		blender = g_discovery.blender;
+		vrf = g_discovery.vrf;
+		cs2 = g_discovery.cs2;
+		mapData = g_discovery.mapData;
+		cacheDir = g_discovery.cacheDir;
+		outDir = DefaultOutputDirW(cacheDir);
 		if (snap.lighting < 2 && mapData.empty())
 			return reject("Baked and authored lighting need the CS2 runtime's MapDataTool. Reinstall the runtime, or choose Basic lighting.");
 		if (!FileExistsW(cs2 + L"\\game\\csgo\\maps\\" + Utf8ToWide(snap.mapName) + L".vpk"))
@@ -813,8 +910,9 @@ void AreaCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 
 void RenderBlender_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 	if (argc < 4) {
+		EnsureDiscoveryReadySync(false);
 		std::lock_guard<std::mutex> lk(g_mx);
-		RefreshDiscoveryLocked();
+		RefreshMapLocked();
 		advancedfx::Message("%s render blender: mode=%d engine=%s fps=%d running=%d map=%s status='%s' scope=%d centerSet=%d radius=%.2f preview=%d error='%s' output='%s'\n",
 			cmd, g_state.mode, g_state.engine == 1 ? "eevee" : "cycles", g_state.fps,
 			g_state.running ? 1 : 0, g_state.mapName.c_str(), g_state.phase.c_str(),
@@ -905,49 +1003,66 @@ void RenderBlender_RunCommand(int argc, advancedfx::ICommandArgs* args, const ch
 	} else if (0 == _stricmp(sub, "cancel")) {
 		CancelExportJob();
 	} else if (0 == _stricmp(sub, "blender") && argc >= 5) {
-		std::lock_guard<std::mutex> lk(g_mx);
-		g_blenderExeOverride = Utf8ToWide(args->ArgV(4));
-		RefreshDiscoveryLocked();
+		std::thread finishedDiscovery;
+		{
+			std::lock_guard<std::mutex> lk(g_mx);
+			g_blenderExeOverride = Utf8ToWide(args->ArgV(4));
+			StartDiscoveryLocked(true, finishedDiscovery);
+		}
+		if (finishedDiscovery.joinable()) finishedDiscovery.join();
 	} else if (0 == _stricmp(sub, "vrf") && argc >= 5) {
-		std::lock_guard<std::mutex> lk(g_mx);
-		g_vrfExeOverride = Utf8ToWide(args->ArgV(4));
-		RefreshDiscoveryLocked();
+		std::thread finishedDiscovery;
+		{
+			std::lock_guard<std::mutex> lk(g_mx);
+			g_vrfExeOverride = Utf8ToWide(args->ArgV(4));
+			StartDiscoveryLocked(true, finishedDiscovery);
+		}
+		if (finishedDiscovery.joinable()) finishedDiscovery.join();
 	} else if (0 == _stricmp(sub, "cache") && argc >= 5) {
-		std::lock_guard<std::mutex> lk(g_mx);
-		g_cacheDirOverride = Utf8ToWide(args->ArgV(4));
-		RefreshDiscoveryLocked();
+		std::thread finishedDiscovery;
+		{
+			std::lock_guard<std::mutex> lk(g_mx);
+			g_cacheDirOverride = Utf8ToWide(args->ArgV(4));
+			StartDiscoveryLocked(true, finishedDiscovery);
+		}
+		if (finishedDiscovery.joinable()) finishedDiscovery.join();
 	} else {
 		advancedfx::Warning("usage: %s render blender mode|scope|engine|res|fps|lighting|quality|pack|compare|area|rendernative|start|cancel\n", cmd);
 	}
 }
 
 void RenderBlender_AppendStateJson(std::ostringstream& ss) {
-	std::lock_guard<std::mutex> lk(g_mx);
-	RefreshDiscoveryLocked(false);
-	ss << ",\"blender\":{"
-	   << "\"mode\":" << g_state.mode
-	   << ",\"mapScope\":" << g_state.mapScope
-	   << ",\"engine\":" << g_state.engine
-	   << ",\"resPreset\":" << g_state.resPreset
-	   << ",\"fps\":" << g_state.fps
-	   << ",\"lighting\":" << g_state.lighting
-	   << ",\"quality\":" << g_state.quality
-	   << ",\"packTextures\":" << (g_state.packTextures ? "true" : "false")
-	   << ",\"matchComparison\":" << (g_state.matchComparison ? "true" : "false")
-	   << ",\"areaCenter\":[" << g_state.areaCenter[0] << "," << g_state.areaCenter[1] << "," << g_state.areaCenter[2] << "]"
-	   << ",\"areaCenterSet\":" << (g_state.areaCenterSet ? "true" : "false")
-	   << ",\"areaRadius\":" << g_state.areaRadiusMetres
-	   << ",\"areaPreview\":" << (g_state.areaPreview ? "true" : "false")
-	   << ",\"running\":" << (g_state.running ? "true" : "false")
-	   << ",\"percent\":" << g_state.percent
-	   << ",\"phase\":" << JsonQuote(g_state.phase)
-	   << ",\"lastError\":" << JsonQuote(g_state.lastError)
-	   << ",\"lastOutput\":" << JsonQuote(g_state.lastOutput)
-	   << ",\"mapName\":" << JsonQuote(g_state.mapName)
-	   << ",\"cacheDir\":" << JsonQuote(g_state.cacheDir)
-	   << ",\"toolsReady\":" << (g_state.toolsReady ? "true" : "false")
-	   << ",\"toolsNote\":" << JsonQuote(g_state.toolsNote)
-	   << "}";
+	std::thread finishedDiscovery;
+	{
+		std::lock_guard<std::mutex> lk(g_mx);
+		RefreshMapLocked();
+		StartDiscoveryLocked(false, finishedDiscovery);
+		ss << ",\"blender\":{"
+		   << "\"mode\":" << g_state.mode
+		   << ",\"mapScope\":" << g_state.mapScope
+		   << ",\"engine\":" << g_state.engine
+		   << ",\"resPreset\":" << g_state.resPreset
+		   << ",\"fps\":" << g_state.fps
+		   << ",\"lighting\":" << g_state.lighting
+		   << ",\"quality\":" << g_state.quality
+		   << ",\"packTextures\":" << (g_state.packTextures ? "true" : "false")
+		   << ",\"matchComparison\":" << (g_state.matchComparison ? "true" : "false")
+		   << ",\"areaCenter\":[" << g_state.areaCenter[0] << "," << g_state.areaCenter[1] << "," << g_state.areaCenter[2] << "]"
+		   << ",\"areaCenterSet\":" << (g_state.areaCenterSet ? "true" : "false")
+		   << ",\"areaRadius\":" << g_state.areaRadiusMetres
+		   << ",\"areaPreview\":" << (g_state.areaPreview ? "true" : "false")
+		   << ",\"running\":" << (g_state.running ? "true" : "false")
+		   << ",\"percent\":" << g_state.percent
+		   << ",\"phase\":" << JsonQuote(g_state.phase)
+		   << ",\"lastError\":" << JsonQuote(g_state.lastError)
+		   << ",\"lastOutput\":" << JsonQuote(g_state.lastOutput)
+		   << ",\"mapName\":" << JsonQuote(g_state.mapName)
+		   << ",\"cacheDir\":" << JsonQuote(g_state.cacheDir)
+		   << ",\"toolsReady\":" << (g_state.toolsReady ? "true" : "false")
+		   << ",\"toolsNote\":" << JsonQuote(g_state.toolsNote)
+		   << "}";
+	}
+	if (finishedDiscovery.joinable()) finishedDiscovery.join();
 }
 
 void RenderBlender_DrawAreaOverlay(ImDrawList* drawList, float viewX, float viewY, float viewW, float viewH) {
@@ -1031,10 +1146,17 @@ void RenderBlender_RunFrame() {
 }
 
 void RenderBlender_Shutdown() {
+	g_discoveryShutdown.store(true, std::memory_order_release);
 	CancelExportJob();
 	g_afterCapture = {};
 	g_ownedTake.clear();
 	if (g_worker.joinable()) g_worker.join();
+	std::thread disc;
+	{
+		std::lock_guard<std::mutex> lk(g_mx);
+		if (g_discoveryThread.joinable()) disc = std::move(g_discoveryThread);
+	}
+	if (disc.joinable()) disc.join();
 }
 
 } // namespace Filmmaker

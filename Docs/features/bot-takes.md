@@ -78,7 +78,9 @@ catches up. Click a dot to select a point, **Remove point** takes it out, and Es
 **Done, back to my view** goes back to your own eyes and opens Bots again.
 
 A follower that meets its leader head on stops and lets them pass, then falls in behind. If its leader's
-take is deleted while it plays, it goes back to its own recording.
+take is deleted while it plays, it goes back to its own recording. A follower added before the map's
+collision has loaded is given its spot beside you when the pass starts, which waits for the collision (at
+most 10 seconds).
 
 **Show walk paths** (Playback) draws every bot's walk on the ground while the menu is open or while you fly:
 in the tool's free camera, or in the game's `noclip`. On foot the lines are gone, and a recording never has them.

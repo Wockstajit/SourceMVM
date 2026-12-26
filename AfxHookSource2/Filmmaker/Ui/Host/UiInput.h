@@ -7,6 +7,7 @@
 //   a press on a panel (or anywhere while an ImGui popup is open), and its release   the UI only
 //   the wheel over a panel (or while a press on a panel is held)                     the UI only
 //   keys and characters while a text field is active, and Esc                        the UI only
+//   the timeline's own shortcuts while the pointer is over it (TimelineTakesKey)     the UI only
 //   pointer moves, other keys, and every press on the game picture                   both / the game
 //   a right press on a look-through view (a section's view over the game)            the game; a short
 //                                                                                    one also reaches
@@ -59,8 +60,13 @@ struct PanelRect { float x0, y0, x1, y1; bool lookThrough = false; };
 // Main thread, start of the frame: feeds what the window thread queued. pointerAvailable false:
 // the pointer belongs to the camera (CS2 holds the mouse), so ImGui sees no pointer at all.
 void InputApply(ImGuiIO& io, bool pointerAvailable);
+// Main thread, closed-UI fast-path: drops any stale queued events without requiring an ImGui frame.
+void InputDiscard();
 // Main thread, after the frame: what the window thread routes by until the next one.
-void InputPublish(bool visible, bool wantText, bool popupOpen, const std::vector<PanelRect>& panels);
+// timelineKeys: ShellState::timelineKeys.
+void InputPublish(bool visible, bool wantText, bool popupOpen, const std::vector<PanelRect>& panels, int timelineKeys = 0);
+// The ImGuiKey a virtual-key code arrives as, 0 for one the UI is never sent.
+int InputKeyOf(int vk);
 // Main thread: the window thread's capture state, for `mirv_filmmaker ui status` and the log.
 struct InputState {
 	bool visible = false, wantText = false, popupOpen = false;

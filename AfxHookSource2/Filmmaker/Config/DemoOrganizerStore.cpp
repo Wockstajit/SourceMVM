@@ -1,6 +1,6 @@
 #include "DemoOrganizerStore.h"
 
-#include "../Platform/AtomicFile.h"
+#include "../Platform/AsyncDurableWriter.h"
 #include "../Platform/TextEncoding.h"
 #include "../../hlaeFolder.h"
 
@@ -72,6 +72,7 @@ void DemoOrganizerStore::Load() {
 	m_rootCollapsed = false;
 	m_groups.clear();
 	m_records.clear();
+	m_recordIndex.clear();
 	m_nextGroupId = 1;
 
 	std::ifstream f(std::filesystem::path(FilePath()), std::ios::binary);
@@ -144,9 +145,6 @@ void DemoOrganizerStore::Load() {
 }
 
 bool DemoOrganizerStore::Save() const {
-	const std::filesystem::path file(FilePath());
-	std::error_code ec;
-	std::filesystem::create_directories(file.parent_path(), ec);
 	std::ostringstream out;
 	out << "v 1\n";
 	out << "sort " << m_sort << "\n";
@@ -158,7 +156,8 @@ bool DemoOrganizerStore::Save() const {
 			continue;
 		out << "p " << r.lastPlayed << " " << r.groupId << " " << WideToUtf8(r.key) << "\n";
 	}
-	return WriteFileAtomic(file.wstring(), out.str()) == ERROR_SUCCESS;
+	AsyncDurableWriter_Enqueue(FilePath(), out.str(), /*createParentDirs=*/true);
+	return true;
 }
 
 bool DemoOrganizerStore::SetSort(const std::string& mode) {
@@ -236,18 +235,21 @@ bool DemoOrganizerStore::SetGroupCollapsed(int id, bool collapsed) {
 	return false;
 }
 
+void DemoOrganizerStore::RebuildIndex() {
+	m_recordIndex.clear();
+	m_recordIndex.reserve(m_records.size());
+	for (size_t i = 0; i < m_records.size(); ++i)
+		m_recordIndex[m_records[i].key] = i;
+}
+
 DemoOrganizerRecord* DemoOrganizerStore::Find(const std::wstring& key) {
-	for (auto& r : m_records)
-		if (r.key == key)
-			return &r;
-	return nullptr;
+	auto it = m_recordIndex.find(key);
+	return (it != m_recordIndex.end() && it->second < m_records.size()) ? &m_records[it->second] : nullptr;
 }
 
 const DemoOrganizerRecord* DemoOrganizerStore::Find(const std::wstring& key) const {
-	for (const auto& r : m_records)
-		if (r.key == key)
-			return &r;
-	return nullptr;
+	auto it = m_recordIndex.find(key);
+	return (it != m_recordIndex.end() && it->second < m_records.size()) ? &m_records[it->second] : nullptr;
 }
 
 void DemoOrganizerStore::PruneEmpty() {
@@ -255,6 +257,7 @@ void DemoOrganizerStore::PruneEmpty() {
 		std::remove_if(m_records.begin(), m_records.end(),
 			[](const DemoOrganizerRecord& r) { return r.lastPlayed <= 0 && r.groupId < 0; }),
 		m_records.end());
+	RebuildIndex();
 }
 
 bool DemoOrganizerStore::Assign(const std::wstring& path, int groupId) {
@@ -282,7 +285,8 @@ bool DemoOrganizerStore::Assign(const std::wstring& path, int groupId) {
 	DemoOrganizerRecord r;
 	r.key = key;
 	r.groupId = groupId;
-	m_records.push_back(r);
+	m_recordIndex[r.key] = m_records.size();
+	m_records.push_back(std::move(r));
 	return true;
 }
 
@@ -291,12 +295,15 @@ bool DemoOrganizerStore::Rekey(const std::wstring& oldPath, const std::wstring& 
 	const std::wstring to = NormalizeDemoKey(newPath);
 	if (from.empty() || to.empty() || from == to)
 		return false;
-	DemoOrganizerRecord* r = Find(from);
-	if (!r)
+	auto it = m_recordIndex.find(from);
+	if (it == m_recordIndex.end() || it->second >= m_records.size())
 		return false;          // nothing filed or played: the new path needs no record
-	if (Find(to))
+	if (m_recordIndex.find(to) != m_recordIndex.end())
 		return false;          // something is already recorded there; do not overwrite it
-	r->key = to;
+	const size_t idx = it->second;
+	m_recordIndex.erase(it);
+	m_records[idx].key = to;
+	m_recordIndex[to] = idx;
 	return true;
 }
 
@@ -313,7 +320,8 @@ bool DemoOrganizerStore::SetLastPlayed(const std::wstring& path, int64_t whenUni
 	DemoOrganizerRecord r;
 	r.key = key;
 	r.lastPlayed = whenUnix;
-	m_records.push_back(r);
+	m_recordIndex[r.key] = m_records.size();
+	m_records.push_back(std::move(r));
 	return true;
 }
 

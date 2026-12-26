@@ -15,6 +15,7 @@
 #define _XM_NO_INTRINSICS_
 #include <DirectXMath.h>
 
+#include <atomic>
 #include <cmath>
 #include <mutex>
 
@@ -122,6 +123,7 @@ const Vertex c_Quad[4] = {
 };
 
 CContactShadowPass g_ContactShadowPass;
+std::atomic<bool> g_ContactShadowReleasePending{ false };
 
 } // namespace
 
@@ -144,7 +146,7 @@ void CContactShadowPass::ReleaseColorTemp() {
 
 void CContactShadowPass::ReleaseDepthTemp() {
 	if (m_DepthSrv) { m_DepthSrv->Release(); m_DepthSrv = nullptr; }
-	if (m_DepthTemp) { m_DepthTemp->Release(); m_DepthTemp = nullptr; }
+	if (m_DepthSourceTex) { m_DepthSourceTex->Release(); m_DepthSourceTex = nullptr; }
 	m_DepthWidth = m_DepthHeight = 0;
 	m_DepthFormat = DXGI_FORMAT_UNKNOWN;
 	m_DepthSamples = 0;
@@ -260,6 +262,7 @@ void CContactShadowPass::BeginDevice(ID3D11Device* device) {
 void CContactShadowPass::EndDevice() {
 	ReleaseColorTemp();
 	ReleaseDepthTemp();
+	g_ContactShadowReleasePending.store(false, std::memory_order_release);
 	if (m_BlendState) { m_BlendState->Release(); m_BlendState = nullptr; }
 	if (m_DepthStencilState) { m_DepthStencilState->Release(); m_DepthStencilState = nullptr; }
 	if (m_RasterizerState) { m_RasterizerState->Release(); m_RasterizerState = nullptr; }
@@ -307,41 +310,6 @@ bool CContactShadowPass::EnsureColorTemp(const D3D11_TEXTURE2D_DESC& bb, DXGI_FO
 	return true;
 }
 
-bool CContactShadowPass::EnsureDepthTemp(UINT width, UINT height) {
-	if (m_DepthTemp && m_DepthSrv && m_DepthWidth == width && m_DepthHeight == height)
-		return true;
-	ReleaseDepthTemp();
-	D3D11_TEXTURE2D_DESC td = {};
-	td.Width = width;
-	td.Height = height;
-	td.MipLevels = 1;
-	td.ArraySize = 1;
-	td.Format = DXGI_FORMAT_R32_TYPELESS;
-	td.SampleDesc.Count = 1;
-	td.Usage = D3D11_USAGE_DEFAULT;
-	td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_DEPTH_STENCIL;
-	if (FAILED(m_Device->CreateTexture2D(&td, nullptr, &m_DepthTemp)) || !m_DepthTemp) {
-		// Fallback: SRV-only R32_FLOAT (copy via staging path may still fail; try Create).
-		td.Format = DXGI_FORMAT_R32_FLOAT;
-		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-		if (FAILED(m_Device->CreateTexture2D(&td, nullptr, &m_DepthTemp)) || !m_DepthTemp) {
-			ReleaseDepthTemp();
-			return false;
-		}
-	}
-	D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
-	sd.Format = DXGI_FORMAT_R32_FLOAT;
-	sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-	sd.Texture2D.MipLevels = 1;
-	if (FAILED(m_Device->CreateShaderResourceView(m_DepthTemp, &sd, &m_DepthSrv)) || !m_DepthSrv) {
-		ReleaseDepthTemp();
-		return false;
-	}
-	m_DepthWidth = width;
-	m_DepthHeight = height;
-	return true;
-}
-
 bool CContactShadowPass::CopyDepthToTemp(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* dsv,
 	UINT width, UINT height) {
 	(void)ctx;
@@ -361,8 +329,15 @@ bool CContactShadowPass::CopyDepthToTemp(ID3D11DeviceContext* ctx, ID3D11DepthSt
 
 	D3D11_TEXTURE2D_DESC srcDesc = {};
 	depthTex->GetDesc(&srcDesc);
-	m_DepthFormat = srcDesc.Format;
-	m_DepthSamples = srcDesc.SampleDesc.Count;
+
+	// Reuse cached SRV while the engine depth texture and descriptor are unchanged.
+	if (m_DepthSrv && m_DepthSourceTex == depthTex
+		&& m_DepthWidth == srcDesc.Width && m_DepthHeight == srcDesc.Height
+		&& m_DepthFormat == srcDesc.Format && m_DepthSamples == srcDesc.SampleDesc.Count) {
+		depthTex->Release();
+		depthRes->Release();
+		return true;
+	}
 
 	ID3D11ShaderResourceView* srcSrv = nullptr;
 	D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
@@ -374,17 +349,20 @@ bool CContactShadowPass::CopyDepthToTemp(ID3D11DeviceContext* ctx, ID3D11DepthSt
 		sd.Texture2D.MipLevels = 1;
 
 	const HRESULT hr = m_Device->CreateShaderResourceView(depthTex, &sd, &srcSrv);
-	depthTex->Release();
-	depthRes->Release();
-	if (FAILED(hr) || !srcSrv)
+	if (FAILED(hr) || !srcSrv) {
+		depthTex->Release();
+		depthRes->Release();
 		return false;
+	}
 
-	if (m_DepthSrv) m_DepthSrv->Release();
+	ReleaseDepthTemp();
+	m_DepthSourceTex = depthTex; // takes ownership of QueryInterface ref
 	m_DepthSrv = srcSrv;
-	// Depth temp texture unused when sampling the engine resource directly.
-	if (m_DepthTemp) { m_DepthTemp->Release(); m_DepthTemp = nullptr; }
 	m_DepthWidth = srcDesc.Width;
 	m_DepthHeight = srcDesc.Height;
+	m_DepthFormat = srcDesc.Format;
+	m_DepthSamples = srcDesc.SampleDesc.Count;
+	depthRes->Release();
 	return true;
 }
 
@@ -407,7 +385,14 @@ void CContactShadowPass::Apply(ID3D11DeviceContext* pImmediateContext, ID3D11Ren
 			MvmDebugLog_LinefAlways("world.customshadow", "SKIP ready=%d", Ready() ? 1 : 0);
 		return;
 	}
-	if (!(strength > 0.0f) || !shadowAtlasSrv || atlasWidth == 0 || atlasHeight == 0) {
+	if (!(strength > 0.0f)) {
+		// Disabling ContactShadowPass: release transient color/depth resources on the render thread.
+		ReleaseColorTemp();
+		ReleaseDepthTemp();
+		g_ContactShadowReleasePending.store(false, std::memory_order_release);
+		return;
+	}
+	if (!shadowAtlasSrv || atlasWidth == 0 || atlasHeight == 0) {
 		if (changed(2) && MvmDebugLog_Active())
 			MvmDebugLog_LinefAlways("world.customshadow",
 				"SKIP atlas srv=%p %ux%u strength=%.3f",
@@ -566,13 +551,31 @@ namespace AfxContactShadow {
 
 static std::mutex s_Mutex;
 static AfxContactShadowRequest s_Request;
+static std::atomic<bool> s_Active{ false };
 
 void SetRequest(const AfxContactShadowRequest& request) {
 	std::lock_guard<std::mutex> lock(s_Mutex);
+	const bool wasActive = s_Request.active;
 	s_Request = request;
+	if (request.active)
+		g_ContactShadowReleasePending.store(false, std::memory_order_release);
+	s_Active.store(request.active, std::memory_order_release);
+	if (wasActive && !request.active)
+		g_ContactShadowReleasePending.store(true, std::memory_order_release);
 }
 
 bool Active(AfxContactShadowRequest* outRequest) {
+	if (!s_Active.load(std::memory_order_acquire)) {
+		if (g_ContactShadowReleasePending.load(std::memory_order_acquire)) {
+			if (outRequest) {
+				*outRequest = AfxContactShadowRequest{};
+				outRequest->active = false;
+				outRequest->strength = 0.0f;
+			}
+			return true;
+		}
+		return false;
+	}
 	std::lock_guard<std::mutex> lock(s_Mutex);
 	if (outRequest) *outRequest = s_Request;
 	return s_Request.active;

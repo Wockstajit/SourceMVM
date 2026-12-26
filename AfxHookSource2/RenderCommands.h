@@ -65,6 +65,7 @@ public:
             SkipLens = false;
             KeepCleanColor = false;
             HoldLensFocus = false;
+            HoldWorldRefAge = false;
             BeginReliable.Clear();
 			EndReliable.Clear();
             BeforeUi.Clear();
@@ -97,6 +98,8 @@ public:
         bool SkipLens = false;
         bool KeepCleanColor = false;
         bool HoldLensFocus = false;
+        // Main pass reused the cached paused World Only depth reference: keep its age frozen.
+        bool HoldWorldRefAge = false;
 
         CQueue<Fn> BeginReliable;
         
@@ -253,13 +256,13 @@ public:
 private:  
     std::mutex m_CommandsQueueMutex;
     std::queue<CRenderPassCommands *> m_CommandsQueue;
-    bool m_QueuedCommands = false;
+    std::atomic<bool> m_HasQueuedCommands{false};
     std::mutex m_ReusableMutex;
     std::queue<CRenderPassCommands *> m_Reusable;
     CRenderPassCommands * m_EngineThreadCommands = nullptr;
     CRenderPassCommands * m_RenderThreadCommands = nullptr;
-    bool m_RenderThread_FrameBegun = false;
+    std::atomic<bool> m_RenderThread_FrameBegun{false};
     std::atomic<int> m_RenderThread_PassOrdinal{-1};
-    DWORD m_CurrentThreadId=0;
+    std::atomic<DWORD> m_CurrentThreadId{0};
 };
  

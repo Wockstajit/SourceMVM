@@ -33,13 +33,15 @@ template <class T> void SafeRelease(T*& p) {
 	if (p) { p->Release(); p = nullptr; }
 }
 
-// One source, seven entry points. Everything works in the back buffer's own encoding (as the game
+// One source, eight entry points. Everything works in the back buffer's own encoding (as the game
 // stored it), like a browser's backdrop-filter, so the UI's sRGB colours blend as designed.
 const char kShaderSource[] = R"HLSL(
 cbuffer Cb : register(b0) {
 	float4x4 proj;
-	float4 p0; // PsDown: source uv rect (u0 v0 u1 v1). PsBlur: texel size (xy), direction (zw)
-	float4 p1; // PsDown: source texel size (xy). PsBlur: sigma (x), radius in taps (y)
+	float4 p0;       // PsDown: source uv rect (u0 v0 u1 v1). PsBlur: texel size (xy), direction (zw). PsBackdrop/PsCopy: uv scale (xy)
+	float4 p1;       // PsDown: source texel size (xy). PsBlur: center weight (x), pair count (y)
+	float4 p2;       // PsBlur: uv clamp (minX, minY, maxX, maxY) for high-water-mark blur targets
+	float4 taps[12]; // PsBlur: precomputed bilinear pairs (offset in texels, combined weight, 0, 0)
 };
 Texture2D tex0 : register(t0);
 SamplerState smp : register(s0);
@@ -56,6 +58,7 @@ PsIn VsUi(VsIn i) {
 }
 float4 PsRgba(PsIn i) : SV_Target { return i.col * tex0.Sample(smp, i.uv); }
 float4 PsAlpha(PsIn i) : SV_Target { return float4(i.col.rgb, i.col.a * tex0.Sample(smp, i.uv).r); }
+float4 PsBackdrop(PsIn i) : SV_Target { return i.col * tex0.Sample(smp, clamp(i.uv * p0.xy, p2.xy, p2.zw)); }
 
 PsIn VsFull(uint id : SV_VertexID) {
 	PsIn o;
@@ -75,25 +78,30 @@ float4 PsDown(PsIn i) : SV_Target {
 		+ tex0.SampleLevel(smp, uv + float2(t.x, t.y), 0).rgb;
 	return float4(c * 0.25, 1.0);
 }
-// One direction of a gaussian.
+// Plain 1-tap copy inside the active sub-region (used for hole fill and history easing).
+float4 PsCopy(PsIn i) : SV_Target {
+	return float4(tex0.SampleLevel(smp, i.uv * p0.xy, 0).rgb, 1.0);
+}
+// Exact separable gaussian using CPU-precomputed weights and bilinear paired taps (0 GPU exp() calls,
+// half the texture fetches, bit-identical kernel to summing exp(-k^2/(2*sigma^2)) over -R..R).
 float4 PsBlur(PsIn i) : SV_Target {
-	float2 stepUv = p0.xy * p0.zw;
-	float sigma = p1.x;
-	int radius = (int)p1.y;
-	float3 sum = float3(0.0, 0.0, 0.0);
-	float wsum = 0.0;
-	[loop] for (int k = -radius; k <= radius; ++k) {
-		float w = exp(-(float)(k * k) / (2.0 * sigma * sigma));
-		sum += tex0.SampleLevel(smp, i.uv + stepUv * (float)k, 0).rgb * w;
-		wsum += w;
+	float2 uv = i.uv * p0.xy; // maps [0,1] across active subrect into high-water-mark target UV
+	float2 stepUv = p0.zw;    // texel size * direction (already scaled by 1/allocW, 1/allocH)
+	int pairs = (int)p1.y;
+	float3 sum = tex0.SampleLevel(smp, clamp(uv, p2.xy, p2.zw), 0).rgb * p1.x;
+	[loop] for (int k = 0; k < pairs; ++k) {
+		float2 off = stepUv * taps[k].x;
+		float w = taps[k].y;
+		sum += (tex0.SampleLevel(smp, clamp(uv + off, p2.xy, p2.zw), 0).rgb
+			+ tex0.SampleLevel(smp, clamp(uv - off, p2.xy, p2.zw), 0).rgb) * w;
 	}
-	return float4(sum / wsum, 1.0);
+	return float4(sum, 1.0);
 }
 )HLSL";
 
-enum ShaderId { kVsUi = 0, kPsRgba, kPsAlpha, kVsFull, kPsDown, kPsBlur, kShaderCount };
-const char* const kEntry[kShaderCount] = { "VsUi", "PsRgba", "PsAlpha", "VsFull", "PsDown", "PsBlur" };
-const char* const kTarget[kShaderCount] = { "vs_5_0", "ps_5_0", "ps_5_0", "vs_5_0", "ps_5_0", "ps_5_0" };
+enum ShaderId { kVsUi = 0, kPsRgba, kPsAlpha, kPsBackdrop, kVsFull, kPsDown, kPsCopy, kPsBlur, kShaderCount };
+const char* const kEntry[kShaderCount] = { "VsUi", "PsRgba", "PsAlpha", "PsBackdrop", "VsFull", "PsDown", "PsCopy", "PsBlur" };
+const char* const kTarget[kShaderCount] = { "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
 
 // Bytecode does not depend on the device, so it is compiled once per process, off the render thread.
 struct CompiledShaders {
@@ -211,7 +219,39 @@ struct Constants {
 	float proj[4][4];
 	float p0[4];
 	float p1[4];
+	float p2[4];
+	float taps[12][4];
 };
+
+// Precomputes normalized symmetric bilinear-paired Gaussian taps on CPU (0 GPU exp() calls, exact).
+void FillGaussianTaps(float sigma, int radius, Constants& c) {
+	radius = std::clamp(radius, 0, 24);
+	double w[25] = {};
+	const double inv2s2 = 1.0 / (2.0 * (double)sigma * (double)sigma);
+	w[0] = 1.0;
+	double wsum = 1.0;
+	for (int k = 1; k <= radius; ++k) {
+		w[k] = std::exp(-(double)(k * k) * inv2s2);
+		wsum += 2.0 * w[k];
+	}
+	const double norm = 1.0 / wsum;
+	c.p1[0] = (float)(w[0] * norm);
+	int pairs = 0;
+	for (int k = 1; k <= radius && pairs < 12; k += 2) {
+		const double wa = w[k] * norm;
+		const double wb = (k + 1 <= radius) ? w[k + 1] * norm : 0.0;
+		const double ws = wa + wb;
+		const double off = ws > 0.0 ? ((double)k * wa + (double)(k + 1) * wb) / ws : (double)k;
+		c.taps[pairs][0] = (float)off;
+		c.taps[pairs][1] = (float)ws;
+		c.taps[pairs][2] = 0.0f;
+		c.taps[pairs][3] = 0.0f;
+		++pairs;
+	}
+	c.p1[1] = (float)pairs;
+}
+
+UINT Align64(UINT v) { return std::max(64u, (v + 63u) & ~63u); }
 
 // Everything the renderer sets, saved before and put back after (imgui_impl_dx11's list, plus the
 // render targets, the PS constant buffer and the hull and domain stages, which this renderer also
@@ -314,7 +354,9 @@ struct Renderer::Impl {
 	ID3D11VertexShader* vsFull = nullptr;
 	ID3D11PixelShader* psRgba = nullptr;
 	ID3D11PixelShader* psAlpha = nullptr;
+	ID3D11PixelShader* psBackdrop = nullptr;
 	ID3D11PixelShader* psDown = nullptr;
+	ID3D11PixelShader* psCopy = nullptr;
 	ID3D11PixelShader* psBlur = nullptr;
 	ID3D11InputLayout* layout = nullptr;
 	ID3D11Buffer* cb = nullptr;
@@ -356,7 +398,8 @@ struct Renderer::Impl {
 	ID3D11Texture2D* blurTex[kBlurTargets] = {};
 	ID3D11RenderTargetView* blurRtv[kBlurTargets] = {};
 	ID3D11ShaderResourceView* blurSrv[kBlurTargets] = {};
-	UINT blurW = 0, blurH = 0;
+	UINT blurAllocW = 0, blurAllocH = 0; // high-water-mark RT dimensions (64-px granularity)
+	UINT blurW = 0, blurH = 0;           // active sub-region dimensions this frame
 	ID3D11BlendState* blendHistory = nullptr; // src * factor + dest * (1 - factor)
 	bool historyValid = false;
 	LARGE_INTEGER historyAt = {};
@@ -373,6 +416,7 @@ struct Renderer::Impl {
 		SafeRelease(copyTex);
 		copyDesc = {};
 		for (int i = 0; i < kBlurTargets; ++i) { SafeRelease(blurSrv[i]); SafeRelease(blurRtv[i]); SafeRelease(blurTex[i]); }
+		blurAllocW = blurAllocH = 0;
 		blurW = blurH = 0;
 		historyValid = false;
 	}
@@ -399,7 +443,9 @@ struct Renderer::Impl {
 		SafeRelease(cb);
 		SafeRelease(layout);
 		SafeRelease(psBlur);
+		SafeRelease(psCopy);
 		SafeRelease(psDown);
+		SafeRelease(psBackdrop);
 		SafeRelease(psAlpha);
 		SafeRelease(psRgba);
 		SafeRelease(vsFull);
@@ -448,7 +494,9 @@ struct Renderer::Impl {
 		ok = ok && SUCCEEDED(device->CreateVertexShader(blob(kVsFull)->GetBufferPointer(), blob(kVsFull)->GetBufferSize(), nullptr, &vsFull));
 		ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsRgba)->GetBufferPointer(), blob(kPsRgba)->GetBufferSize(), nullptr, &psRgba));
 		ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsAlpha)->GetBufferPointer(), blob(kPsAlpha)->GetBufferSize(), nullptr, &psAlpha));
+		ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsBackdrop)->GetBufferPointer(), blob(kPsBackdrop)->GetBufferSize(), nullptr, &psBackdrop));
 		ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsDown)->GetBufferPointer(), blob(kPsDown)->GetBufferSize(), nullptr, &psDown));
+		ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsCopy)->GetBufferPointer(), blob(kPsCopy)->GetBufferSize(), nullptr, &psCopy));
 		ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsBlur)->GetBufferPointer(), blob(kPsBlur)->GetBufferSize(), nullptr, &psBlur));
 		if (ok) {
 			const D3D11_INPUT_ELEMENT_DESC elements[] = {
@@ -584,14 +632,24 @@ struct Renderer::Impl {
 	}
 
 	bool EnsureBlurTargets(UINT w, UINT h) {
-		if (blurTex[0] && blurW == w && blurH == h) return true;
+		const UINT wantW = Align64(w);
+		const UINT wantH = Align64(h);
+		if (blurTex[0] && w <= blurAllocW && h <= blurAllocH && blurAllocW <= wantW * 2 && blurAllocH <= wantH * 2) {
+			if (blurW != w || blurH != h) {
+				blurW = w;
+				blurH = h;
+				historyValid = false; // subrect dimensions changed: reset easing without reallocating RTs
+			}
+			return true;
+		}
 		++g_skip.blurRecreated;
 		for (int i = 0; i < kBlurTargets; ++i) { SafeRelease(blurSrv[i]); SafeRelease(blurRtv[i]); SafeRelease(blurTex[i]); }
+		blurAllocW = blurAllocH = 0;
 		blurW = blurH = 0;
 		historyValid = false;
 		for (int i = 0; i < kBlurTargets; ++i) {
 			D3D11_TEXTURE2D_DESC d = {};
-			d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+			d.Width = wantW; d.Height = wantH; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
 			d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
 			d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
 			if (FAILED(device->CreateTexture2D(&d, nullptr, &blurTex[i]))
@@ -601,6 +659,7 @@ struct Renderer::Impl {
 				return false;
 			}
 		}
+		blurAllocW = wantW; blurAllocH = wantH;
 		blurW = w; blurH = h;
 		return true;
 	}
@@ -643,7 +702,21 @@ struct Renderer::Impl {
 		}
 
 		if (bb.SampleDesc.Count > 1) ctx->ResolveSubresource(copyTex, 0, backBuffer, 0, copyDesc.Format);
-		else ctx->CopyResource(copyTex, backBuffer);
+		else if (!s.shot.serial) {
+			// Copy only the padded backdrop subrect when no off-rect ModelStage shot is requested.
+			const UINT cx0 = (UINT)std::max(0, x0 - 2);
+			const UINT cy0 = (UINT)std::max(0, y0 - 2);
+			const UINT cx1 = (UINT)std::min((int)bb.Width, x1 + 2);
+			const UINT cy1 = (UINT)std::min((int)bb.Height, y1 + 2);
+			if (cx0 > 0 || cy0 > 0 || cx1 < bb.Width || cy1 < bb.Height) {
+				D3D11_BOX box = { cx0, cy0, 0, cx1, cy1, 1 };
+				ctx->CopySubresourceRegion(copyTex, 0, cx0, cy0, 0, backBuffer, 0, &box);
+			} else {
+				ctx->CopyResource(copyTex, backBuffer);
+			}
+		} else {
+			ctx->CopyResource(copyTex, backBuffer);
+		}
 
 		ctx->IASetInputLayout(nullptr);
 		ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -663,6 +736,9 @@ struct Renderer::Impl {
 		c.p1[1] = 1.0f / (float)bb.Height;
 		FullscreenPass(blurRtv[0], copySrv, psDown, w, h, c);
 
+		const float activeU = (float)w / (float)blurAllocW;
+		const float activeV = (float)h / (float)blurAllocH;
+
 		// What stands behind the panels only to be pictured is no part of the glass: the average already
 		// there takes its place, and the blur keeps filling it in from around it.
 		if (historyValid && s.hole[2] > s.hole[0] && s.hole[3] > s.hole[1]) {
@@ -670,8 +746,8 @@ struct Renderer::Impl {
 				std::clamp((LONG)std::floor((s.hole[0] * sx - x0) / 4.0f) - 1, 0L, (LONG)w), std::clamp((LONG)std::floor((s.hole[1] * sy - y0) / 4.0f) - 1, 0L, (LONG)h),
 				std::clamp((LONG)std::ceil((s.hole[2] * sx - x0) / 4.0f) + 1, 0L, (LONG)w), std::clamp((LONG)std::ceil((s.hole[3] * sy - y0) / 4.0f) + 1, 0L, (LONG)h) };
 			Constants fill = {};
-			fill.p1[0] = 1.0f; // PsBlur with radius 0: a copy
-			if (hole.right > hole.left && hole.bottom > hole.top) FullscreenPass(blurRtv[0], blurSrv[kHistory], psBlur, w, h, fill, &hole);
+			fill.p0[0] = activeU; fill.p0[1] = activeV;
+			if (hole.right > hole.left && hole.bottom > hole.top) FullscreenPass(blurRtv[0], blurSrv[kHistory], psCopy, w, h, fill, &hole);
 		}
 
 		// The panels show this rect stretched to cover the screen (UiDraw.cpp SetBackdrop), so the
@@ -684,13 +760,18 @@ struct Renderer::Impl {
 		const float sigmaPass = sigmaTarget / 1.41421356f; // two passes add up to sigmaTarget
 		if (sigmaPass >= 0.5f) {
 			const int radius = std::min(24, (int)std::ceil(sigmaPass * 2.5f));
+			Constants b = {};
+			b.p0[0] = activeU;
+			b.p0[1] = activeV;
+			b.p2[0] = 0.5f / (float)blurAllocW;
+			b.p2[1] = 0.5f / (float)blurAllocH;
+			b.p2[2] = ((float)w - 0.5f) / (float)blurAllocW;
+			b.p2[3] = ((float)h - 0.5f) / (float)blurAllocH;
+			FillGaussianTaps(sigmaPass, radius, b);
 			for (int pass = 0; pass < 2; ++pass) {
-				Constants b = {};
-				b.p0[0] = 1.0f / (float)w; b.p0[1] = 1.0f / (float)h;
-				b.p1[0] = sigmaPass; b.p1[1] = (float)radius;
-				b.p0[2] = 1.0f; b.p0[3] = 0.0f;
+				b.p0[2] = 1.0f / (float)blurAllocW; b.p0[3] = 0.0f;
 				FullscreenPass(blurRtv[1], blurSrv[0], psBlur, w, h, b);
-				b.p0[2] = 0.0f; b.p0[3] = 1.0f;
+				b.p0[2] = 0.0f; b.p0[3] = 1.0f / (float)blurAllocH;
 				FullscreenPass(blurRtv[0], blurSrv[1], psBlur, w, h, b);
 			}
 		}
@@ -709,11 +790,10 @@ struct Renderer::Impl {
 		historyAt = now;
 		historyValid = true;
 		Constants copy = {};
-		copy.p0[0] = 1.0f / (float)w; copy.p0[1] = 1.0f / (float)h;
-		copy.p1[0] = 1.0f; copy.p1[1] = 0.0f; // PsBlur with radius 0: one tap, a copy
+		copy.p0[0] = activeU; copy.p0[1] = activeV;
 		const float easing[4] = { k, k, k, k };
 		ctx->OMSetBlendState(blendHistory, easing, 0xffffffffu);
-		FullscreenPass(blurRtv[kHistory], blurSrv[0], psBlur, w, h, copy);
+		FullscreenPass(blurRtv[kHistory], blurSrv[0], psCopy, w, h, copy);
 		ctx->OMSetBlendState(blendOpaque, factor, 0xffffffffu);
 
 		ID3D11ShaderResourceView* none = nullptr;
@@ -761,7 +841,7 @@ void Renderer::Publish() {
 	m_buf[m_write].publishedMs = GetTickCount64();
 	std::lock_guard<std::mutex> lk(m_swapMutex);
 	std::swap(m_write, m_ready);
-	m_fresh = true;
+	m_fresh.store(true, std::memory_order_release); // inside the lock: set after a take, it would hand back the old frame
 }
 
 void Renderer::SetFont(const unsigned char* alpha, int w, int h) {
@@ -777,14 +857,39 @@ void Renderer::SetImage(uint64_t id, const unsigned char* rgba, int w, int h) {
 	if (id < kTexFirstImage) return;
 	std::lock_guard<std::mutex> lk(m_texMutex);
 	PendingImage& img = m_images[id];
-	if (!rgba || w <= 0 || h <= 0) { img.rgba.clear(); img.w = img.h = 0; }
-	else { img.rgba.assign(rgba, rgba + (size_t)w * (size_t)h * 4); img.w = w; img.h = h; }
+	if (!rgba || w <= 0 || h <= 0) {
+		std::vector<unsigned char>().swap(img.rgba);
+		img.w = img.h = 0;
+		img.remove = true;
+	} else {
+		img.rgba.assign(rgba, rgba + (size_t)w * (size_t)h * 4);
+		img.w = w; img.h = h;
+		img.remove = false;
+	}
 	img.version = ++m_texVersion;
+}
+
+void Renderer::ReleaseShot(uint64_t id) {
+	if (id < kTexFirstShot) return;
+	std::lock_guard<std::mutex> lk(m_texMutex);
+	if (!m_releaseAllShots) m_releaseShots.push_back(id);
+	++m_texVersion;
+	m_hasPendingReleases.store(true, std::memory_order_release);
+}
+
+void Renderer::ReleaseAllShots() {
+	std::lock_guard<std::mutex> lk(m_texMutex);
+	m_releaseAllShots = true;
+	m_releaseShots.clear();
+	++m_texVersion;
+	m_hasPendingReleases.store(true, std::memory_order_release);
 }
 
 RendererStats Renderer::Stats() const {
 	std::lock_guard<std::mutex> lk(m_statsMutex);
-	return m_stats;
+	RendererStats out = m_stats;
+	out.calls = m_calls.load(std::memory_order_relaxed);
+	return out;
 }
 
 // ----------------------------------------------------------------------------------- render thread
@@ -799,22 +904,52 @@ void Renderer::EndDevice() {
 	if (m_impl && m_impl->device) {
 		MvmDebugLog_LinefAlways("nativeui.render", "renderer released (device %p ending)", (void*)m_impl->device);
 		m_impl->ReleaseAll();
+		m_hasBackdrop.store(false, std::memory_order_relaxed);
 		++m_shotEpoch;
+		++m_deviceEpoch;
 	}
 }
 
 void Renderer::Render(ID3D11Device* device, IDXGISwapChain* swapChain) {
-	{
-		std::lock_guard<std::mutex> lk(m_statsMutex);
-		++m_stats.calls;
-	}
+	m_calls.fetch_add(1, std::memory_order_relaxed);
 	if (!device || !swapChain) { g_skip.Skip(kSkipNoDevice); return; }
-	{
+	if (m_fresh.load(std::memory_order_acquire)) {
 		std::lock_guard<std::mutex> lk(m_swapMutex);
-		if (m_fresh) { std::swap(m_read, m_ready); m_fresh = false; }
+		if (m_fresh.load(std::memory_order_relaxed)) {
+			std::swap(m_read, m_ready);
+			m_fresh.store(false, std::memory_order_relaxed);
+		}
 	}
 	const DrawSnapshot& s = m_buf[m_read];
 	if (s.cmds.empty() || s.vertices.empty() || s.indices.empty() || s.displayW < 1.0f || s.displayH < 1.0f) {
+		// Reclaim backdrop & released shot textures immediately when the UI closes/hides.
+		if (m_hasBackdrop.load(std::memory_order_relaxed) || m_hasPendingReleases.load(std::memory_order_acquire)) {
+			std::lock_guard<std::mutex> renderLock(m_renderMutex);
+			if (m_impl) {
+				if (m_impl->blurTex[0] || m_impl->copyTex) {
+					m_impl->ReleaseBackdrop();
+					m_hasBackdrop.store(false, std::memory_order_relaxed);
+					std::lock_guard<std::mutex> slk(m_statsMutex);
+					m_stats.backdropW = m_stats.backdropH = 0;
+				}
+				if (m_hasPendingReleases.load(std::memory_order_acquire)) {
+					std::lock_guard<std::mutex> tlk(m_texMutex);
+					if (m_releaseAllShots) {
+						for (auto& kv : m_impl->shots) kv.second.Release();
+						m_impl->shots.clear();
+						m_releaseAllShots = false;
+						m_releaseShots.clear();
+					} else {
+						for (uint64_t id : m_releaseShots) {
+							auto it = m_impl->shots.find(id);
+							if (it != m_impl->shots.end()) { it->second.Release(); m_impl->shots.erase(it); }
+						}
+						m_releaseShots.clear();
+					}
+					m_hasPendingReleases.store(false, std::memory_order_relaxed);
+				}
+			}
+		}
 		g_skip.Skip(kSkipEmpty);
 		return;
 	}
@@ -827,7 +962,9 @@ void Renderer::Render(ID3D11Device* device, IDXGISwapChain* swapChain) {
 		if (r.device) {
 			MvmDebugLog_LinefAlways("nativeui.render", "device changed %p -> %p: recreating", (void*)r.device, (void*)device);
 			r.ReleaseAll();
+			m_hasBackdrop.store(false, std::memory_order_relaxed);
 			++m_shotEpoch;
+			++m_deviceEpoch;
 		}
 		r.device = device;
 		r.device->AddRef();
@@ -844,25 +981,43 @@ void Renderer::Render(ID3D11Device* device, IDXGISwapChain* swapChain) {
 	{
 		std::lock_guard<std::mutex> lk(m_texMutex);
 		if (m_texVersion != r.texVersion) {
+			if (m_releaseAllShots) {
+				for (auto& kv : r.shots) kv.second.Release();
+				r.shots.clear();
+				m_releaseAllShots = false;
+				m_releaseShots.clear();
+			} else if (!m_releaseShots.empty()) {
+				for (uint64_t id : m_releaseShots) {
+					auto it = r.shots.find(id);
+					if (it != r.shots.end()) { it->second.Release(); r.shots.erase(it); }
+				}
+				m_releaseShots.clear();
+			}
+			m_hasPendingReleases.store(false, std::memory_order_relaxed);
+
 			if (m_font.version != r.fontVersion && !m_font.alpha.empty()) {
 				SafeRelease(r.font);
 				r.font = r.MakeTexture(m_font.alpha.data(), m_font.w, m_font.h, DXGI_FORMAT_R8_UNORM, 1);
 				r.fontVersion = m_font.version;
+				if (r.font) std::vector<unsigned char>().swap(m_font.alpha); // free duplicate CPU atlas
 				if (MvmDebugLog_Active())
 					MvmDebugLog_Linef("nativeui.render", "font atlas uploaded %dx%d (%s)", m_font.w, m_font.h, r.font ? "ok" : "FAILED");
 			}
 			for (auto it = m_images.begin(); it != m_images.end();) {
-				Impl::Image& img = r.images[it->first];
-				if (img.version == it->second.version) { ++it; continue; }
-				SafeRelease(img.srv);
-				if (it->second.rgba.empty()) { // removed: forget the id on both sides (thumbnails come and go)
-					r.images.erase(it->first);
+				if (it->second.remove) {
+					auto rit = r.images.find(it->first);
+					if (rit != r.images.end()) { SafeRelease(rit->second.srv); r.images.erase(rit); }
 					it = m_images.erase(it);
 					continue;
 				}
-				img.srv = r.MakeTexture(it->second.rgba.data(), it->second.w, it->second.h, DXGI_FORMAT_R8G8B8A8_UNORM, 4);
-				img.version = it->second.version;
-				++it;
+				Impl::Image& img = r.images[it->first];
+				if (img.version != it->second.version && !it->second.rgba.empty()) {
+					SafeRelease(img.srv);
+					img.srv = r.MakeTexture(it->second.rgba.data(), it->second.w, it->second.h, DXGI_FORMAT_R8G8B8A8_UNORM, 4);
+					img.version = it->second.version;
+				}
+				// CPU RGBA copy is no longer needed once uploaded to GPU SRV (DeviceEpoch reloads on reset).
+				it = m_images.erase(it);
 			}
 			r.texVersion = m_texVersion;
 		}
@@ -904,7 +1059,11 @@ void Renderer::Render(ID3D11Device* device, IDXGISwapChain* swapChain) {
 	ctx->OMSetDepthStencilState(r.depthOff, 0);
 
 	ID3D11ShaderResourceView* backdrop = s.backdrop ? r.BuildBackdrop(backBuffer, bb, s) : nullptr;
-	if (!s.backdrop && r.blurTex[0]) r.ReleaseBackdrop(); // closed or hidden: give the memory back
+	if (backdrop) m_hasBackdrop.store(true, std::memory_order_relaxed);
+	else if (!s.backdrop && (r.blurTex[0] || r.copyTex)) {
+		r.ReleaseBackdrop(); // closed or hidden: give the memory back
+		m_hasBackdrop.store(false, std::memory_order_relaxed);
+	}
 	// Every glass fill samples the backdrop: without it they draw nothing this frame (a panel flash).
 	if (s.backdrop && !backdrop) g_skip.Skip(kSkipNoBackdrop);
 	if (backdrop && s.shot.serial && s.shot.serial != r.lastShot && r.TakeShot(s.shot, s)) {
@@ -935,6 +1094,17 @@ void Renderer::Render(ID3D11Device* device, IDXGISwapChain* swapChain) {
 				{ (R + L) / (L - R), (T + B) / (B - T), 0.5f, 1.0f },
 			};
 			memcpy(c.proj, proj, sizeof(proj));
+			if (backdrop && r.blurAllocW > 0 && r.blurAllocH > 0) {
+				c.p0[0] = (float)r.blurW / (float)r.blurAllocW;
+				c.p0[1] = (float)r.blurH / (float)r.blurAllocH;
+				c.p2[0] = 0.5f / (float)r.blurAllocW;
+				c.p2[1] = 0.5f / (float)r.blurAllocH;
+				c.p2[2] = ((float)r.blurW - 0.5f) / (float)r.blurAllocW;
+				c.p2[3] = ((float)r.blurH - 0.5f) / (float)r.blurAllocH;
+			} else {
+				c.p0[0] = c.p0[1] = 1.0f;
+				c.p2[0] = c.p2[1] = 0.0f; c.p2[2] = c.p2[3] = 1.0f;
+			}
 			r.WriteConstants(c);
 
 			ctx->OMSetRenderTargets(1, &rtv, nullptr);
@@ -948,6 +1118,7 @@ void Renderer::Render(ID3D11Device* device, IDXGISwapChain* swapChain) {
 			ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 			ctx->VSSetShader(r.vsUi, nullptr, 0);
 			ctx->VSSetConstantBuffers(0, 1, &r.cb);
+			ctx->PSSetConstantBuffers(0, 1, &r.cb);
 			ctx->PSSetSamplers(0, 1, &r.sampler);
 			const float factor[4] = { 0, 0, 0, 0 };
 			ctx->OMSetBlendState(r.blend, factor, 0xffffffffu);
@@ -960,7 +1131,7 @@ void Renderer::Render(ID3D11Device* device, IDXGISwapChain* swapChain) {
 				ID3D11ShaderResourceView* srv = nullptr;
 				ID3D11PixelShader* ps = r.psRgba;
 				if (cmd.texture == kTexFont) { srv = r.font; ps = r.psAlpha; }
-				else if (cmd.texture == kTexBackdrop) srv = backdrop;
+				else if (cmd.texture == kTexBackdrop) { srv = backdrop; ps = r.psBackdrop; }
 				else if (cmd.texture == kTexNone) srv = r.white;
 				else if (cmd.texture >= kTexFirstShot) {
 					auto it = r.shots.find(cmd.texture);

@@ -45,6 +45,10 @@ struct GpuGrid {
 };
 // The grid to paint now, or null. serial changes with every new grid.
 std::shared_ptr<const GpuGrid> PublishedGrid(uint64_t& serial);
+// Frees the CPU half-float copy of the uploaded grid once the GPU texture holds it.
+void ReleaseUploadedGridCpu(uint64_t serial);
+// Requests a fresh grid build if the GPU lost its uploaded copy (e.g. after a device reset).
+void RequestGridRebuild();
 // Render thread, every frame: where the camera is, for the main thread's grid window.
 void NoteCamera(float x, float y, float z);
 

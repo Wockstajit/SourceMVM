@@ -182,6 +182,32 @@ static void TestHoldFire() {
 	const CmdSummary s = SummarizeCmd(out.data(), out.size());
 	CHECK((s.buttons & kInAttack) == 0);
 	CHECK((s.buttons & (1ull << 3)) != 0); // walking forward still walks
+
+	// The shot is also in the other button words and in the presses inside the tick.
+	std::vector<uint8_t> buttons, shot, jump, base, whole;
+	for (uint32_t word = 1; word <= 3; ++word) {
+		WriteTag(buttons, word, WireVarint);
+		WriteVarint(buttons, kInAttack | (1ull << 3));
+	}
+	WriteTag(shot, Field::kStepButton, WireVarint);
+	WriteVarint(shot, kInAttack);
+	WriteTag(jump, Field::kStepButton, WireVarint);
+	WriteVarint(jump, kInJump);
+	WriteBytesField(base, Field::kButtons, buttons.data(), buttons.size());
+	WriteBytesField(base, Field::kSubtickMoves, shot.data(), shot.size());
+	WriteBytesField(base, Field::kSubtickMoves, jump.data(), jump.size());
+	WriteBytesField(whole, Field::kBase, base.data(), base.size());
+	const std::vector<uint8_t> quiet = RewriteCmdForBot(whole.data(), whole.size(), r);
+	const auto quietBase = Find(quiet.data(), quiet.size(), Field::kBase);
+	CHECK(quietBase.size() == 1);
+	const auto words = Find(quietBase[0].data, quietBase[0].size, Field::kButtons);
+	CHECK(words.size() == 1);
+	for (uint32_t word = 1; word <= 3; ++word) {
+		const auto w = Find(words[0].data, words[0].size, word);
+		CHECK(w.size() == 1 && w[0].varint == (1ull << 3));
+	}
+	const auto steps = Find(quietBase[0].data, quietBase[0].size, Field::kSubtickMoves);
+	CHECK(steps.size() == 1 && Find(steps[0].data, steps[0].size, Field::kStepButton)[0].varint == kInJump);
 }
 
 static void TestNoSwitchMeansNoWeaponField() {

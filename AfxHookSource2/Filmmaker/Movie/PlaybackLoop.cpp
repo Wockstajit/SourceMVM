@@ -31,6 +31,8 @@ int s_outTick = -1;
 
 std::wstring s_path;      // demo the region above belongs to
 bool s_loaded = false;    // the project.mvm section has been read for s_path
+void* s_syncedDemo = nullptr;
+std::string s_syncedRaw;  // engine raw demo path last synced, avoids PlayingDemoPath() allocs per frame
 
 // Seek debounce. demo_gototick replays packets over several frames; during that the current
 // tick still reads at/past Out, so without this the first wrap would issue a seek every frame
@@ -89,9 +91,14 @@ void Load() {
 
 // Re-point at whatever demo is playing, loading its sidecar once. Returns false when there is
 // no demo to work with.
-bool SyncDemo() {
+bool SyncDemo(void* demoObj) {
+	const char* rawPtr = g_pEngineToClient ? g_pEngineToClient->GetDemoFilePath() : nullptr;
+	if (s_loaded && demoObj && demoObj == s_syncedDemo && rawPtr && *rawPtr && s_syncedRaw == rawPtr)
+		return !s_path.empty();
 	std::wstring path = PlayingDemoPath();
 	if (path.empty()) return false;
+	s_syncedDemo = demoObj;
+	s_syncedRaw = rawPtr ? rawPtr : "";
 	if (path != s_path || !s_loaded) {
 		s_path = path;
 		s_loaded = true;
@@ -214,12 +221,6 @@ void PlaybackLoop_AppendStateJson(std::ostringstream& o) {
 		<< ",\"loopReady\":" << (RangeUsable() ? "true" : "false");
 }
 
-void PlaybackLoop_ReloadProject() {
-	s_loaded = false;
-	s_inTick = s_outTick = -1;
-	s_enabled = false;
-}
-
 void PlaybackLoop_RunFrame() {
 	if (!g_pEngineToClient) return;
 	// A scrub steps the demo forward in short real-playback bursts; those must not trip the loop's
@@ -234,11 +235,13 @@ void PlaybackLoop_RunFrame() {
 		// state here would re-read the still-past-Out tick next frame and seek again.
 		if (s_seeking && GetTickCount64() <= s_seekDeadlineMs) return;
 		s_loaded = false;
+		s_syncedDemo = nullptr;
+		s_syncedRaw.clear();
 		s_seeking = false;
 		return;
 	}
 
-	if (!SyncDemo()) return;
+	if (!SyncDemo(demo)) return;
 	if (!s_enabled || !RangeUsable()) return;
 
 	// A PLAYING camera path owns the playhead. Its markers already define the range, and it
@@ -250,7 +253,9 @@ void PlaybackLoop_RunFrame() {
 	if (!g_MirvTime.GetCurrentDemoTick(tick)) return;
 
 	if (s_seeking) {
-		if (tick < s_outTick - kSeekLandedSlackTicks || GetTickCount64() > s_seekDeadlineMs)
+		const int halfSpan = (s_outTick - s_inTick) / 2;
+		const int slack = halfSpan < kSeekLandedSlackTicks ? (halfSpan > 1 ? halfSpan : 1) : kSeekLandedSlackTicks;
+		if (tick < s_outTick - slack || GetTickCount64() > s_seekDeadlineMs)
 			s_seeking = false;
 		else
 			return;
@@ -261,6 +266,11 @@ void PlaybackLoop_RunFrame() {
 	if (paused) return;
 
 	if (tick < s_outTick) return;
+
+	// Route the wrap seek through DemoScrub so CS2 pauses cleanly before demo_gototick, holds the
+	// preview frame across the restore, and resumes playback smoothly at s_inTick.
+	DemoScrub_RestorePlayback(s_inTick, true, 0);
+	if (DemoScrub_Active()) return;
 
 	s_seeking = true;
 	s_seekDeadlineMs = GetTickCount64() + kSeekTimeoutMs;

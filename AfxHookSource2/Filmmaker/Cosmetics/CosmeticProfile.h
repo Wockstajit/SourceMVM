@@ -79,6 +79,22 @@ public:
 	bool Empty() const { return m_profiles.empty(); }
 	const std::unordered_map<uint64_t, CosmeticProfile>& All() const { return m_profiles; }
 
+	// Fast slot-occupancy checks (m_profiles holds at most a match's players, <= 64 entries) so the
+	// per-frame apply loop skips weapon or pawn scans whenever those slots have zero overrides.
+	bool HasAnyWeaponOrKnife() const {
+		for (const auto& [sid, prof] : m_profiles) {
+			if (prof.knife.set) return true;
+			for (const auto& [def, item] : prof.weapons)
+				if (item.set) return true;
+		}
+		return false;
+	}
+	bool HasAnyAgentOrGloves() const {
+		for (const auto& [sid, prof] : m_profiles)
+			if (prof.agent.set || prof.gloves.set) return true;
+		return false;
+	}
+
 	bool Enabled() const { return m_enabled; }
 	void SetEnabled(bool e) { m_enabled = e; }
 

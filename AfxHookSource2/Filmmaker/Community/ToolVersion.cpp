@@ -100,6 +100,16 @@ std::string ToolVersion_WhatsNewJson() {
 	return b.Str();
 }
 
+bool ToolVersion_WhatsNewPending() {
+	const std::string& runtime = ToolVersion_Runtime();
+	return ParseChangelogVersion(runtime).Valid() && FilmmakerSettings_UiString(kSeenKey, "") != runtime;
+}
+
+bool ToolVersion_IsReleaseFrom(int major, int minor) {
+	const ChangelogVersion v = ParseChangelogVersion(ToolVersion_Runtime());
+	return v.Valid() && (v.major > major || (v.major == major && v.minor >= minor));
+}
+
 void ToolVersion_MarkWhatsNewSeen() {
 	const std::string& runtime = ToolVersion_Runtime();
 	if (!runtime.empty()) FilmmakerSettings_SetUi(kSeenKey, runtime.c_str());

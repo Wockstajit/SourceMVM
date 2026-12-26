@@ -47,20 +47,49 @@ inline std::vector<uint8_t> WindObstacles(const std::vector<float> &tops, int wi
     std::vector<uint8_t> solid(tops.size(), 0);
     if (width <= 0 || height <= 0 || tops.size() != size_t(width) * height) return solid;
     const int r = (std::max)(1, int(std::ceil(reach / cell)));
-    // The lowest top within reach, as two passes (along rows, then along columns).
+    // The lowest top within reach, as two O(W*H) monotonic-deque passes (along rows, then columns).
     std::vector<float> rows(tops.size()), lowest(tops.size());
-    for (int y = 0; y < height; ++y)
-        for (int x = 0; x < width; ++x) {
-            float m = tops[size_t(y) * width + x];
-            for (int k = (std::max)(0, x - r); k <= (std::min)(width - 1, x + r); ++k) m = (std::min)(m, tops[size_t(y) * width + k]);
-            rows[size_t(y) * width + x] = m;
+    std::vector<int> dq((std::max)(width, height));
+    for (int y = 0; y < height; ++y) {
+        const float *src = &tops[size_t(y) * width];
+        float *dst = &rows[size_t(y) * width];
+        int head = 0, tail = 0;
+        const int preload = (std::min)(width, r);
+        for (int k = 0; k < preload; ++k) {
+            const float v = src[k];
+            while (tail > head && src[dq[tail - 1]] >= v) --tail;
+            dq[tail++] = k;
         }
-    for (int y = 0; y < height; ++y)
         for (int x = 0; x < width; ++x) {
-            float m = rows[size_t(y) * width + x];
-            for (int k = (std::max)(0, y - r); k <= (std::min)(height - 1, y + r); ++k) m = (std::min)(m, rows[size_t(k) * width + x]);
-            lowest[size_t(y) * width + x] = m;
+            if (x + r < width) {
+                const int k = x + r;
+                const float v = src[k];
+                while (tail > head && src[dq[tail - 1]] >= v) --tail;
+                dq[tail++] = k;
+            }
+            while (head < tail && dq[head] < x - r) ++head;
+            dst[x] = src[dq[head]];
         }
+    }
+    for (int x = 0; x < width; ++x) {
+        int head = 0, tail = 0;
+        const int preload = (std::min)(height, r);
+        for (int k = 0; k < preload; ++k) {
+            const float v = rows[size_t(k) * width + x];
+            while (tail > head && rows[size_t(dq[tail - 1]) * width + x] >= v) --tail;
+            dq[tail++] = k;
+        }
+        for (int y = 0; y < height; ++y) {
+            if (y + r < height) {
+                const int k = y + r;
+                const float v = rows[size_t(k) * width + x];
+                while (tail > head && rows[size_t(dq[tail - 1]) * width + x] >= v) --tail;
+                dq[tail++] = k;
+            }
+            while (head < tail && dq[head] < y - r) ++head;
+            lowest[size_t(y) * width + x] = rows[size_t(dq[head]) * width + x];
+        }
+    }
     for (size_t i = 0; i < tops.size(); ++i) solid[i] = tops[i] > lowest[i] + rise ? 255 : 0;
     return solid;
 }

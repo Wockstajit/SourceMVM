@@ -3,6 +3,7 @@
 #endif
 #include "EasterEggSnake.h"
 
+#include "EasterEggs.h" // EasterEggs_MayPopUp
 #include "SnakeMath.h"
 #include "Osu/OsuGame.h"
 #include "Osu/OsuPlatform.h"
@@ -45,8 +46,8 @@ Snake::Game g_game;
 int g_best = 0;
 double g_lastQpc = 0.0, g_acc = 0.0;
 std::mutex g_inMx;
-// Directions (0..3), kInClose, or the prompt's answers.
-constexpr int kInClose = -1, kInYes = -3, kInNo = -4;
+// Directions (0..3), or the prompt's answers.
+constexpr int kInYes = -3, kInNo = -4;
 std::vector<int> g_inQueue;
 
 // Render watcher.
@@ -79,12 +80,14 @@ void WatchRender() {
 	g_eta = EstimateRenderTime((QpcMs() - g_captureStartQpc) / 1000.0, done - g_baseDone, total - g_baseDone);
 	// Already playing osu! (or Snake): the player has found something to do, so no prompt this job.
 	if (!g_shownThisJob && (Osu_Active() || g_open.load())) g_shownThisJob = true;
-	if (!g_shownThisJob && IsLongRender(g_eta)) {
-		g_shownThisJob = true;
-		MvmDebugLog_LinefAlways("egg.snake", "long render: %.0f s in, ~%.0f s total (%lld/%lld) -> %s", g_eta.elapsedS,
-			g_eta.totalS, done, total, RenderSessionDriver_WantsChromeHidden() ? "UI capture, Snake stays hidden" : "asking");
-		if (!RenderSessionDriver_WantsChromeHidden() && !g_open.load()) Snake_Ask();
-	}
+	if (g_shownThisJob || !IsLongRender(g_eta)) return;
+	const bool inFrames = RenderSessionDriver_WantsChromeHidden();
+	// Its keys are Y, N and Enter: while something is being typed (or shown), it asks a moment later.
+	if (!inFrames && !EasterEggs_MayPopUp()) return;
+	g_shownThisJob = true;
+	MvmDebugLog_LinefAlways("egg.snake", "long render: %.0f s in, ~%.0f s total (%lld/%lld) -> %s", g_eta.elapsedS,
+		g_eta.totalS, done, total, inFrames ? "UI capture, Snake stays hidden" : "asking");
+	if (!inFrames) Snake_Ask();
 }
 
 void Answer(bool play) {
@@ -146,7 +149,6 @@ void Snake_RunFrame() {
 		in.clear(); // the "yes" key does not also steer the new board
 	}
 	for (int d : in) {
-		if (d == kInClose) { Snake_Close(); return; }
 		if (d < 0) continue;
 		if (g_game.state == Snake::State::Dead || g_game.state == Snake::State::Won) { NewGame(); }
 		g_game.Turn(d);
@@ -174,7 +176,7 @@ bool Snake_OnWindowMessage(unsigned msg, unsigned long long wParam) {
 	if (asking) {
 		switch ((int)wParam) {
 		case 'Y': case VK_RETURN: d = kInYes; break;
-		case 'N': case VK_ESCAPE: d = kInNo; break;
+		case 'N': d = kInNo; break;
 		default: return false;
 		}
 	} else {
@@ -183,7 +185,6 @@ bool Snake_OnWindowMessage(unsigned msg, unsigned long long wParam) {
 		case VK_RIGHT: case 'D': d = Snake::kRight; break;
 		case VK_DOWN: case 'S': d = Snake::kDown; break;
 		case VK_LEFT: case 'A': d = Snake::kLeft; break;
-		case VK_ESCAPE: d = kInClose; break;
 		default: return false;
 		}
 	}

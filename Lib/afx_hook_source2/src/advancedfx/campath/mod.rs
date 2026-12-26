@@ -94,10 +94,18 @@ impl Iterator {
 impl Drop for Iterator {
 
     fn drop(&mut self) {
-        unsafe {
-            advancedfx_campath_iterator_delete(self.ptr);
+        if !self.ptr.is_null() {
+            unsafe {
+                advancedfx_campath_iterator_delete(self.ptr);
+            }
+            self.ptr = std::ptr::null_mut();
         }
-        self.ptr = std::ptr::null_mut();
+        if !self.ptr_end.is_null() {
+            unsafe {
+                advancedfx_campath_iterator_delete(self.ptr_end);
+            }
+            self.ptr_end = std::ptr::null_mut();
+        }
     }
 }
 
@@ -511,14 +519,18 @@ impl Campath {
     }
 
     pub fn load(&mut self, file_name: String ) -> bool {
-        let c_string_file_name = std::ffi::CString::new(file_name).unwrap();
+        let Ok(c_string_file_name) = std::ffi::CString::new(file_name) else {
+            return false;
+        };
         unsafe {
             advancedfx_campath_load(self.ptr, c_string_file_name.as_ptr())
         }
     }
 
     pub fn save(&mut self, file_name: String ) -> bool {
-        let c_string_file_name = std::ffi::CString::new(file_name).unwrap();
+        let Ok(c_string_file_name) = std::ffi::CString::new(file_name) else {
+            return false;
+        };
         unsafe {
             advancedfx_campath_save(self.ptr,c_string_file_name.as_ptr())
         }

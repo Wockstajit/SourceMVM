@@ -25,8 +25,11 @@ std::vector<std::vector<Key>> g_perTrack;
 struct Snapshot {
 	CameraPathModel path;
 	std::vector<std::vector<Key>> perTrack;
+	uint64_t stamp = 0;
 };
 std::vector<Snapshot> g_undo, g_redo;
+std::vector<Key> g_copied;
+bool g_inEdit = false; // between camtl editbegin and editend
 
 std::vector<std::string> Words(const std::string& line) {
 	std::vector<std::string> w;
@@ -80,9 +83,11 @@ void UpdateProgram(Model& m) {
 
 void PushUndo(Model& m) {
 	SyncOut(m);
+	if (g_inEdit) return;
 	Snapshot s;
 	s.path = m.path;
 	s.perTrack = g_perTrack;
+	s.stamp = EditOrder::NextStamp(EditOrder::History::Camera);
 	g_undo.push_back(std::move(s));
 	if (g_undo.size() > 100) g_undo.erase(g_undo.begin());
 	g_redo.clear();
@@ -104,6 +109,7 @@ void Undo(Model& m) {
 	Snapshot now;
 	now.path = m.path;
 	now.perTrack = g_perTrack;
+	now.stamp = g_undo.back().stamp;
 	g_redo.push_back(std::move(now));
 	Restore(m, g_undo.back());
 	g_undo.pop_back();
@@ -115,6 +121,7 @@ void Redo(Model& m) {
 	Snapshot now;
 	now.path = m.path;
 	now.perTrack = g_perTrack;
+	now.stamp = g_redo.back().stamp;
 	g_undo.push_back(std::move(now));
 	Restore(m, g_redo.back());
 	g_redo.pop_back();
@@ -183,6 +190,11 @@ std::string NextCameraName(const CameraPathModel& p) {
 }
 
 } // namespace
+
+void PathStamps(uint64_t& undo, uint64_t& redo) {
+	undo = g_undo.empty() ? 0 : g_undo.back().stamp;
+	redo = g_redo.empty() ? 0 : g_redo.back().stamp;
+}
 
 void InitPath(Model& m) {
 	CameraPathModel& p = m.path;
@@ -276,8 +288,13 @@ bool SimulatePath(Model& m, const std::string& line) {
 			else return false;
 			return true;
 		}
-		if (Is(verb, "editbegin")) { PushUndo(m); return true; }
-		if (Is(verb, "editend")) return true;
+		if (Is(verb, "editbegin")) { PushUndo(m); g_inEdit = true; return true; } // everything up to editend is one step
+		if (Is(verb, "editend")) { g_inEdit = false; return true; }
+		if (Is(verb, "editcancel")) {
+			if (g_inEdit) { Undo(m); g_redo.clear(); }
+			g_inEdit = false;
+			return true;
+		}
 		if (Is(verb, "ease")) {
 			const int i = (int)num(3, -1);
 			if (!valid(i) || w.size() < 5) return true;
@@ -296,6 +313,24 @@ bool SimulatePath(Model& m, const std::string& line) {
 			if (w.size() >= 4 && Is(w[3], "on")) p.pauseAfterCapture = true;
 			else if (w.size() >= 4 && Is(w[3], "off")) p.pauseAfterCapture = false;
 			else p.pauseAfterCapture = !p.pauseAfterCapture;
+			return true;
+		}
+		if (Is(verb, "copy") && w.size() >= 4) {
+			const bool more = Is(w[3], "more");
+			if (!more) g_copied.clear();
+			for (size_t i = more ? 4 : 3; i < w.size(); ++i) if (valid(std::atoi(w[i].c_str()))) g_copied.push_back(p.keys[(size_t)std::atoi(w[i].c_str())]);
+			return true;
+		}
+		if (Is(verb, "paste")) {
+			if (g_copied.empty()) return true;
+			PushUndo(m);
+			for (Key k : g_copied) {
+				k.tick += (int)num(3, m.demo.tick) - g_copied.front().tick;
+				p.keys.erase(std::remove_if(p.keys.begin(), p.keys.end(), [&](const Key& q) { return q.tick == k.tick; }), p.keys.end());
+				p.keys.push_back(k);
+			}
+			SortKeys(p);
+			UpdateProgram(m);
 			return true;
 		}
 		if (Is(verb, "undo")) { Undo(m); return true; }
@@ -321,6 +356,7 @@ bool SimulatePath(Model& m, const std::string& line) {
 	if (Is(sub, "marker")) {
 		// `reposition` is the marker HUD's (HudStandin.cpp): the camera flies to the key and its banner shows.
 		if (Is(verb, "reposition")) return false;
+		if (Is(verb, "previewstop")) { p.playing = false; p.live = false; return false; } // and the HUD's own mode
 		if (Is(verb, "interp")) {
 			if (w.size() >= 4 && Is(w[3], "linear")) p.smooth = false;
 			else if (w.size() >= 4 && Is(w[3], "smooth")) p.smooth = true;

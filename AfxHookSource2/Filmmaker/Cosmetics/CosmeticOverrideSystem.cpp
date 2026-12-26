@@ -112,6 +112,7 @@ bool CosmeticOverrideSystem::CompositedMaterialsBuilt() const {
 }
 
 void CosmeticOverrideSystem::Shutdown() {
+	m_inDemo = false;
 	ResetSessionOverrides("shutdown");
 }
 
@@ -167,6 +168,8 @@ void CosmeticOverrideSystem::ResetSessionOverrides(const char* reason) {
 	m_lastCompositeFrameByIdx.clear();
 	m_projectDemoPath.clear(); // LoadDemoProfiles binds the next demo
 	m_profilesDirty = false;
+	++m_profileRevision;
+	CosmeticModelSwap_OnLevelInit();
 	if (MvmDebugLog_Active())
 		MvmDebugLog_Linef("cosmetics.session", "cleared runtime overrides: reason=%s enabled=1 profiles=0 armed=1",
 			reason ? reason : "unknown");
@@ -177,7 +180,7 @@ bool CosmeticOverrideSystem::OffsetsAvailable() const {
 }
 
 bool CosmeticOverrideSystem::InDemoContext() const {
-	return !ResolvePlayingDemoPath().empty();
+	return m_frameCounter > 0 ? m_inDemo : !ResolvePlayingDemoPath().empty();
 }
 
 void CosmeticOverrideSystem::SetEnabled(bool e) {
@@ -349,6 +352,7 @@ void CosmeticOverrideSystem::BeginTheme() {
 	// Cancel followed immediately by another theme must retain any un-restored survivor's original.
 	for (auto& entry : m_themeOriginalModels) { entry.second.pending = false; entry.second.restoring = false; entry.second.dueFrame = 0; }
 	m_armed = true;
+	++m_profileRevision;
 }
 
 void CosmeticOverrideSystem::EndTheme() {
@@ -362,6 +366,7 @@ void CosmeticOverrideSystem::EndTheme() {
 	for (auto& entry : m_themeOriginalModels) { entry.second.pending = true; entry.second.restoring = false; entry.second.dueFrame = 0; }
 	m_themeSavedProfiles.clear();
 	m_themeSavedBots.clear();
+	++m_profileRevision;
 	// The same pump runs before the empty-profile gate and defers writes through seek reconstruction.
 	RunThemePawnRestores();
 }
@@ -377,11 +382,13 @@ bool CosmeticOverrideSystem::SetPlayerAgent(const CosmeticPlayerRef& player, con
 		SetAgent(player.steamId, model, 0);
 	} else if (!model || !*model || 0 == _stricmp(model, "default")) {
 		m_botAgents.erase(player.controllerHandle);
+		++m_profileRevision;
 	} else {
 		auto& entry = m_botAgents[player.controllerHandle];
 		entry.agent.set = true;
 		entry.agent.model = model;
 		entry.applied = {};
+		++m_profileRevision;
 	}
 	if (MvmDebugLog_Active())
 		MvmDebugLog_Linef("cosmetics.agent.pick", "controller=%u steam=%llu team=%d model='%s'",
@@ -475,6 +482,26 @@ uint64_t CosmeticOverrideSystem::CurrentSpectatedSteamId() const {
 	if (pawnIndex < 0)
 		return 0;
 
+	if (CEntityInstance* pawn = CosmeticEntFromIndex(pawnIndex); pawn && pawn->IsPlayerPawn()) {
+		const SOURCESDK::CS2::CBaseHandle ch = pawn->GetPlayerControllerHandle();
+		if (ch.IsValid()) {
+			CEntityInstance* ctrl = CosmeticEntFromIndex(ch.GetEntryIndex());
+			if (ctrl && ctrl->IsPlayerController() && ctrl->GetPlayerPawnHandle().GetEntryIndex() == pawnIndex)
+				return ctrl->GetSteamId();
+		}
+	}
+
+	if (AfxEntityRegistry_Ready()) {
+		for (const AfxTrackedEntity& te : AfxEntityRegistry_PlayerControllers()) {
+			CEntityInstance* ent = AfxResolveTrackedEntity(te);
+			if (!ent || !ent->IsPlayerController())
+				continue;
+			if (ent->GetPlayerPawnHandle().GetEntryIndex() == pawnIndex)
+				return ent->GetSteamId();
+		}
+		return 0;
+	}
+
 	const int highest = GetHighestEntityIndex();
 	for (int i = 0; i <= highest; ++i) {
 		CEntityInstance* ent = CosmeticEntFromIndex(i);
@@ -490,22 +517,32 @@ std::string CosmeticOverrideSystem::NameForSteamId(uint64_t steamId) const {
 	if (steamId == 0)
 		return std::string();
 
-	const int highest = GetHighestEntityIndex();
-	for (int i = 0; i <= highest; ++i) {
-		CEntityInstance* ent = CosmeticEntFromIndex(i);
-		if (!ent || !ent->IsPlayerController())
-			continue;
-		if (ent->GetSteamId() != steamId)
-			continue;
+	auto extractName = [steamId](CEntityInstance* ent, std::string& out) -> bool {
+		if (!ent || !ent->IsPlayerController() || ent->GetSteamId() != steamId)
+			return false;
 		const char* sanitized = ent->GetSanitizedPlayerName();
 		if (sanitized && *sanitized)
-			return std::string(sanitized);
-		const char* raw = ent->GetPlayerName();
-		if (raw && *raw)
-			return std::string(raw);
-		return std::string();
+			out = sanitized;
+		else if (const char* raw = ent->GetPlayerName(); raw && *raw)
+			out = raw;
+		return true;
+	};
+
+	std::string found;
+	if (AfxEntityRegistry_Ready()) {
+		for (const AfxTrackedEntity& te : AfxEntityRegistry_PlayerControllers()) {
+			if (extractName(AfxResolveTrackedEntity(te), found))
+				return found;
+		}
+		return found;
 	}
-	return std::string();
+
+	const int highest = GetHighestEntityIndex();
+	for (int i = 0; i <= highest; ++i) {
+		if (extractName(CosmeticEntFromIndex(i), found))
+			return found;
+	}
+	return found;
 }
 
 void CosmeticOverrideSystem::AdvanceFrameClocks() {
@@ -540,8 +577,10 @@ void CosmeticOverrideSystem::AdvanceFrameClocks() {
 		// path that differs from m_lastDemoPath: the debounce only delays the "closed" verdict, it
 		// never lets one demo's overrides leak into another.
 		constexpr int kDemoGoneFrames = 120;
-		std::wstring curDemo = ResolvePlayingDemoPath();
-		if (curDemo.empty()) {
+		SOURCESDK::CS2::IDemoFile* demo = g_pEngineToClient ? g_pEngineToClient->GetDemoFile() : nullptr;
+		const bool engineHasDemo = demo && (demo->IsPlayingDemo() || demo->IsDemoPaused());
+		if (!engineHasDemo) {
+			m_inDemo = false;
 			if (!m_lastDemoPath.empty()
 				&& m_demoGoneFrames < kDemoGoneFrames
 				&& ++m_demoGoneFrames >= kDemoGoneFrames) {
@@ -549,12 +588,23 @@ void CosmeticOverrideSystem::AdvanceFrameClocks() {
 				ResetSessionOverrides("demo closed");
 			}
 		} else {
-			m_demoGoneFrames = 0; // a path resolved: the blip (if there was one) is over
-			if (curDemo != m_lastDemoPath) {
-				m_lastDemoPath = curDemo;
-				ResetSessionOverrides("demo path changed");
-			m_portedDemo = ReadDemoHeader(curDemo).isCsgoPort;
-				LoadDemoProfiles();
+			std::wstring curDemo = ResolvePlayingDemoPath();
+			m_inDemo = !curDemo.empty();
+			if (curDemo.empty()) {
+				if (!m_lastDemoPath.empty()
+					&& m_demoGoneFrames < kDemoGoneFrames
+					&& ++m_demoGoneFrames >= kDemoGoneFrames) {
+					m_lastDemoPath.clear();
+					ResetSessionOverrides("demo closed");
+				}
+			} else {
+				m_demoGoneFrames = 0; // a path resolved: the blip (if there was one) is over
+				if (curDemo != m_lastDemoPath) {
+					m_lastDemoPath = curDemo;
+					ResetSessionOverrides("demo path changed");
+					m_portedDemo = ReadDemoHeader(curDemo).isCsgoPort;
+					LoadDemoProfiles();
+				}
 			}
 		}
 	}
@@ -786,16 +836,24 @@ void CosmeticOverrideSystem::RunFrame() {
 
 	// Per-frame: apply attributes, optional stale flags, and model/mesh state. While paused, a
 	// mutation may run the proven-safe direct-composite chain; live playback relies on the native
-	// rebuild with cl_paintkit_override in effect.
-	ApplyMatchedWeapons(/*forceStale=*/false, /*fireRebuildCall=*/m_recompose, /*fireDirectComposite=*/allowDirectComposite,
-		/*allowKnifeSwap=*/knifeSwapStable, /*periodicComposite=*/burstComposite);
+	// rebuild with cl_paintkit_override in effect. Skip the weapon pass completely when no profile
+	// configures any weapon or knife.
+	if (m_store.HasAnyWeaponOrKnife()) {
+		ApplyMatchedWeapons(/*forceStale=*/false, /*fireRebuildCall=*/m_recompose, /*fireDirectComposite=*/allowDirectComposite,
+			/*allowKnifeSwap=*/knifeSwapStable, /*periodicComposite=*/burstComposite);
+	}
 	if (finalizePostNudgeMesh)
 		m_postNudgeMeshRefreshPending = false;
 
-	// Gloves + agent (pawn-level model swap), keyed by owner SteamID like the weapon loop.
-	m_gloveApplyBudget = 1;
-	m_constructPaintBudget = 1;
-	ApplyPawnCosmetics();
+	// Gloves + agent (pawn-level model swap), keyed by owner SteamID like the weapon loop. Skip
+	// the controller/pawn pass when no profile configures agents/gloves and no bot/theme is active.
+	if (m_store.HasAnyAgentOrGloves() || !m_botAgents.empty() || m_theme) {
+		m_gloveApplyBudget = 1;
+		m_constructPaintBudget = 1;
+		ApplyPawnCosmetics();
+	} else {
+		m_lastStats.modelSwapResolved = ResolveModelSwapFns().CoreOk() ? 1 : 0;
+	}
 
 	// Cumulative (never-reset) apply counters -- so a one-shot/gated apply stays observable in status.
 	m_totalKnife += m_lastStats.knifeModelsApplied;
@@ -948,8 +1006,10 @@ void CosmeticOverrideSystem::ReassertMeshMasksLate() {
 	// CS2 prepares its viewmodel in FrameStageNotify. Read the finished mesh
 	// selection here, where the client can no longer replace it before drawing.
 	RefreshPortedWeaponFinish();
+	if (m_lateMeshReassert.empty())
+		return;
 	// m_meshSwapStable: never re-assert into a seek that is still settling (see where it is set).
-	if (!InDemoContext() || !Enabled() || !m_modelSwap || !m_meshSwapStable || m_lateMeshReassert.empty()) {
+	if (!InDemoContext() || !Enabled() || !m_modelSwap || !m_meshSwapStable) {
 		m_lateMeshReassert.clear();
 		return;
 	}
@@ -972,7 +1032,8 @@ void CosmeticOverrideSystem::ReassertMeshMasksLate() {
 		// What the engine left in the field this frame. A value other than ours means CS2 re-applied the
 		// demo's recorded group through its NATIVE setter, which is what the third-person renderer
 		// follows; a field write alone then leaves the world model drawing the recorded (modern) mesh
-		// under a legacy finish -- the bare-gun report (2026-10-13).
+		// under a legacy finish -- the bare-gun report (2026-10-13). The recorded group we pre-arm reads
+		// back the same whether or not CS2 re-applied it, so it counts as a value other than ours too.
 		const uint64_t before = ReadEntityMeshGroupMask(live);
 		const bool clobbered = before != mask;
 		if (MvmDebugLog_Active()) {
@@ -1002,14 +1063,13 @@ int CosmeticOverrideSystem::ApplyMatchedWeapons(bool forceStale, bool fireRebuil
 	const ClientDllOffsets_t& o = g_clientDllOffsets;
 
 	int viewedPawnIndex = -2; // the pawn seen in first person; resolved on first use this pass
+	int spectatedActiveWeaponIndex = -2; // active weapon index of viewedPawnIndex; resolved on first xuid==0
+	uint64_t spectatedSteamId = 0;
+	bool spectatedSteamIdResolved = false;
 	int viewModeChanged = -1; // the game's observer mode changed since the last pass; resolved with it
-	const int highest = GetHighestEntityIndex();
-	for (int i = 0; i <= highest; ++i) {
-		CEntityInstance* ent = CosmeticEntFromIndex(i);
-		if (!ent)
-			continue;
+	auto processWeapon = [&](int i, CEntityInstance* ent) {
 		if (!CosmeticLooksLikeWeaponEntity(ent))
-			continue; // gloves/agent are not econ weapon entities; handled separately below
+			return; // gloves/agent are not econ weapon entities; handled separately below
 
 		unsigned char* w = (unsigned char*)ent;
 
@@ -1022,27 +1082,36 @@ int CosmeticOverrideSystem::ApplyMatchedWeapons(bool forceStale, bool fireRebuil
 				o.C_EconEntity.m_OriginalOwnerXuidLow, o.C_EconEntity.m_OriginalOwnerXuidHigh,
 				o.C_EconEntity.m_AttributeManager, o.C_AttributeContainer.m_Item,
 				o.C_EconItemView.m_iItemDefinitionIndex, &econ))
-			continue;
+			return;
 
 		uint64_t xuid = econ.xuid;
 		if (xuid == 0) {
 			// Hard-demo scripted pickups carry no original-owner XUID. Match only the weapon currently
 			// held by the spectated pawn, using that holder's SteamID as the session profile key.
-			const int pawnIndex = CurrentSpectatedPawnIndex();
-			CEntityInstance* pawn = pawnIndex >= 0 ? CosmeticEntFromIndex(pawnIndex) : nullptr;
-			if (!pawn || !pawn->IsPlayerPawn())
-				continue;
-			SOURCESDK::CS2::CBaseHandle aw = pawn->GetActiveWeaponHandle();
-			if (!aw.IsValid() || aw.GetEntryIndex() != i)
-				continue;
-			xuid = CurrentSpectatedSteamId();
+			if (viewedPawnIndex == -2) viewedPawnIndex = CurrentSpectatedPawnIndex();
+			if (spectatedActiveWeaponIndex == -2) {
+				CEntityInstance* pawn = viewedPawnIndex >= 0 ? CosmeticEntFromIndex(viewedPawnIndex) : nullptr;
+				if (pawn && pawn->IsPlayerPawn()) {
+					SOURCESDK::CS2::CBaseHandle aw = pawn->GetActiveWeaponHandle();
+					spectatedActiveWeaponIndex = aw.IsValid() ? aw.GetEntryIndex() : -1;
+				} else {
+					spectatedActiveWeaponIndex = -1;
+				}
+			}
+			if (spectatedActiveWeaponIndex != i)
+				return;
+			if (!spectatedSteamIdResolved) {
+				spectatedSteamId = CurrentSpectatedSteamId();
+				spectatedSteamIdResolved = true;
+			}
+			xuid = spectatedSteamId;
 			if (xuid == 0)
-				continue;
+				return;
 		}
 
 		CosmeticProfile* prof = m_store.Find(xuid);
 		if (!prof)
-			continue;
+			return;
 
 		++m_lastStats.entitiesScanned;
 
@@ -1076,14 +1145,14 @@ int CosmeticOverrideSystem::ApplyMatchedWeapons(bool forceStale, bool fireRebuil
 		}
 
 		if (!item)
-			continue;
+			return;
 
 		// Every firearm edit needs a recorded baseline, including ordinary Customize Reset.
 		// Refuse incomplete reads before mutation; a surviving seek reconciles owned fields separately.
 		CosmeticRecordedWeapon* recorded = nullptr;
 		if (!CosmeticCatalog::IsKnifeDef(liveDef)) {
-			recorded = ObserveRecordedWeapon(ent, xuid, liveDef);
-			if (!recorded) continue;
+			recorded = ObserveRecordedWeapon(ent, econ.itemView, econ.xuid, xuid, liveDef);
+			if (!recorded) return;
 			recorded->AttemptNetwork(item->paintKit, item->wear, item->seed, item->statTrak);
 		}
 		++m_lastStats.entitiesMatched;
@@ -1390,9 +1459,10 @@ int CosmeticOverrideSystem::ApplyMatchedWeapons(bool forceStale, bool fireRebuil
 							recorded->AttemptMesh(mask);
 							meshState.recordedMask = recorded->mesh;
 						}
-						m_lateMeshReassert.push_back({(uintptr_t)w, (uint32_t)ent->GetHandle().ToInt(), mask});
 						if (meshState.recordedMask != 0 && meshState.recordedMask != mask)
 							preArmRecordedMeshMask = meshState.recordedMask;
+						const uint64_t expectedField = preArmRecordedMeshMask != 0 ? preArmRecordedMeshMask : mask;
+						m_lateMeshReassert.push_back({(uintptr_t)w, (uint32_t)ent->GetHandle().ToInt(), mask, expectedField});
 					}
 					// The first-person gun is a separate HUD model that CS2 builds anew when the gun is
 					// drawn, on the demo's own mesh group. Only the native switch above mirrored the
@@ -1624,6 +1694,20 @@ int CosmeticOverrideSystem::ApplyMatchedWeapons(bool forceStale, bool fireRebuil
 				result.patched ? 1 : 0, result.needComposite ? 1 : 0,
 				m_meshLegacyMode, dbgMeshLegacy, dbgMeshMask, dbgMeshApplied, liveMeshMask, liveModel);
 		}
+	};
+
+	if (AfxEntityRegistry_Ready()) {
+		const auto& weapons = AfxEntityRegistry_Weapons();
+		for (const AfxTrackedEntity& te : weapons) {
+			CEntityInstance* ent = AfxResolveTrackedEntity(te);
+			if (ent) processWeapon(te.index, ent);
+		}
+	} else {
+		const int highest = GetHighestEntityIndex();
+		for (int i = 0; i <= highest; ++i) {
+			CEntityInstance* ent = CosmeticEntFromIndex(i);
+			if (ent) processWeapon(i, ent);
+		}
 	}
 
 	// GLOVES + AGENT are pawn-level (not econ weapon entities) and are applied separately in
@@ -1674,25 +1758,23 @@ int CosmeticOverrideSystem::ApplyPawnCosmetics() {
 		}
 	}
 	PruneThemePawns();
-	const int highest = GetHighestEntityIndex();
-	for (int i = 0; i <= highest; ++i) {
-		CEntityInstance* ctrl = CosmeticEntFromIndex(i);
+	auto processController = [&](CEntityInstance* ctrl) {
 		if (!ctrl || !ctrl->IsPlayerController())
-			continue;
+			return;
 		uint64_t steamId = ctrl->GetSteamId();
 		CosmeticProfile* prof = steamId ? m_store.Find(steamId) : nullptr;
 		auto bot = m_botAgents.find(ctrl->GetHandle().ToInt());
 		BotAgentOverride* botAgent = !steamId && bot != m_botAgents.end() ? &bot->second : nullptr;
 		const CosmeticAgent* agent = prof ? &prof->agent : botAgent ? &botAgent->agent : nullptr;
 		if ((!agent || !agent->set) && (!prof || !prof->gloves.set))
-			continue;
+			return;
 
 		SOURCESDK::CS2::CBaseHandle ph = ctrl->GetPlayerPawnHandle();
 		CEntityInstance* pawnEnt = ph.IsValid() ? CosmeticEntFromIndex(ph.GetEntryIndex()) : nullptr;
 		CosmeticThemePawnIdentity pawnIdentity;
 		int pawnHealth = 0;
 		if (CosmeticReadThemePawnIdentity(ctrl, pawnEnt, &pawnIdentity, &pawnHealth) != 1)
-			continue;
+			return;
 		unsigned char* pawn = (unsigned char*)pawnEnt;
 		++m_lastStats.pawnsScanned;
 
@@ -1728,7 +1810,7 @@ int CosmeticOverrideSystem::ApplyPawnCosmetics() {
 					ApplyAgentModel(pawn, agent->model.c_str());
 			}
 		}
-		if (!prof) continue; // bot overrides affect agents only, never SteamID-owned econ items
+		if (!prof) return; // bot overrides affect agents only, never SteamID-owned econ items
 
 		// GLOVES. Change-gated multi-frame apply.
 		if (prof->gloves.set && prof->gloves.defIndex > 0 && o.C_CSPlayerPawn.m_EconGloves) {
@@ -1743,7 +1825,7 @@ int CosmeticOverrideSystem::ApplyPawnCosmetics() {
 						(unsigned long long)steamId, (unsigned long long)spectatedSteamId,
 						uiBypass ? 1 : 0, stickyBurst ? 1 : 0, st.frames);
 				}
-				continue;
+				return;
 			}
 
 			// Track pawn recreation before the team gate -- side switches briefly report team=0 and
@@ -1776,11 +1858,11 @@ int CosmeticOverrideSystem::ApplyPawnCosmetics() {
 						"hyp=H9 loc=CosmeticOverrideSystem.cpp:ApplyPawnCosmetics msg=glove_skip_team_unready steamId=%llu team=%u framesLeft=%d",
 						(unsigned long long)steamId, (unsigned)team, st.frames);
 				}
-				continue;
+				return;
 			}
 			if (st.pawnStable < 4) {
 				++st.pawnStable;
-				continue;
+				return;
 			}
 
 			if (st.frames == 0 && (spectatedMatch || uiBypass)) {
@@ -1819,7 +1901,7 @@ int CosmeticOverrideSystem::ApplyPawnCosmetics() {
 			}
 			if (st.frames > 0) {
 				if (m_gloveApplyBudget <= 0)
-					continue;
+					return;
 				--m_gloveApplyBudget;
 				bool composePaint = (st.frames == 4) && m_constructPaintBudget > 0;
 				if (composePaint)
@@ -1845,6 +1927,20 @@ int CosmeticOverrideSystem::ApplyPawnCosmetics() {
 					"hyp=H6 loc=CosmeticOverrideSystem.cpp:ApplyPawnCosmetics msg=glove_gate_idle steamId=%llu wantDef=%d framesLeft=0 sig=%llu",
 					(unsigned long long)steamId, prof->gloves.defIndex, (unsigned long long)st.sig);
 			}
+		}
+	};
+
+	if (AfxEntityRegistry_Ready()) {
+		const auto& controllers = AfxEntityRegistry_PlayerControllers();
+		for (const AfxTrackedEntity& te : controllers) {
+			if (CEntityInstance* ctrl = AfxResolveTrackedEntity(te))
+				processController(ctrl);
+		}
+	} else {
+		const int highest = GetHighestEntityIndex();
+		for (int i = 0; i <= highest; ++i) {
+			if (CEntityInstance* ctrl = CosmeticEntFromIndex(i))
+				processController(ctrl);
 		}
 	}
 

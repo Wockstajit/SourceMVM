@@ -5,6 +5,7 @@
 
 #include "MapDataIo.h"
 
+#include <array>
 #include <functional>
 #include <string>
 #include <vector>
@@ -19,6 +20,11 @@ struct Image {
 // Decodes the first face/slice of mip 0 at the texture's display size. Throws MapDataError
 // for unsupported formats or malformed data.
 Image DecodeTexture(const std::vector<uint8_t> &compiledTexture);
+
+// Computes the exact alpha-weighted linear average color of mip 0 at stride max(1, w/256) x
+// max(1, h/256), decoding only the sampled 4x4 BC blocks (zero full-res RGBA allocation,
+// bit-identical to AverageColor(DecodeTexture(...))). Throws MapDataError on malformed data.
+std::array<double, 3> ComputeTextureAverageColor(const std::vector<uint8_t> &compiledTexture);
 
 // Stored size of a compiled texture without decoding it.
 struct TextureSize {

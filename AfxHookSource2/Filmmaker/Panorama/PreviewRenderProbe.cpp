@@ -178,21 +178,24 @@ void __fastcall HookPanelSubmit(
 		self == InterlockedCompareExchangePointer(&g_mountDrawPanel, nullptr, nullptr)
 		&& 0 != InterlockedCompareExchange(&g_mountDrawArmed, 0, 0);
 
-	// Read-only evidence for the inner scene-render gate. No counter or panel field is changed.
-	__try {
-		auto* frameOwner = g_sceneFrameOwnerSlot
-			? static_cast<unsigned char*>(*g_sceneFrameOwnerSlot) : nullptr;
-		if (frameOwner) {
-			g_lastCurrentSceneFrame.store(
-				*reinterpret_cast<unsigned*>(frameOwner + 0x44), std::memory_order_relaxed);
-			g_lastPanelSceneFrame.store(
-				*reinterpret_cast<unsigned*>(static_cast<unsigned char*>(self) + 0x890),
-				std::memory_order_relaxed);
+	// Read-only evidence for the inner scene-render gate. Skip SEH frame when neither the
+	// preview modal nor debug logging is active so unrelated 3D panels pay no SEH overhead.
+	if (independentDraw || g_modalOpen.load(std::memory_order_relaxed) || MvmDebugLog_Active()) {
+		__try {
+			auto* frameOwner = g_sceneFrameOwnerSlot
+				? static_cast<unsigned char*>(*g_sceneFrameOwnerSlot) : nullptr;
+			if (frameOwner) {
+				g_lastCurrentSceneFrame.store(
+					*reinterpret_cast<unsigned*>(frameOwner + 0x44), std::memory_order_relaxed);
+				g_lastPanelSceneFrame.store(
+					*reinterpret_cast<unsigned*>(static_cast<unsigned char*>(self) + 0x890),
+					std::memory_order_relaxed);
+			}
 		}
-	}
-	__except (1) {
-		g_lastCurrentSceneFrame.store(0xffffffffu, std::memory_order_relaxed);
-		g_lastPanelSceneFrame.store(0xffffffffu, std::memory_order_relaxed);
+		__except (1) {
+			g_lastCurrentSceneFrame.store(0xffffffffu, std::memory_order_relaxed);
+			g_lastPanelSceneFrame.store(0xffffffffu, std::memory_order_relaxed);
+		}
 	}
 	g_oldPanelSubmit(self, arg2, arg3, arg4, arg5, rect);
 	if (independentDraw) {
@@ -546,8 +549,12 @@ void LogSnapshot(const char* reason) {
 } // namespace
 
 void PreviewRenderProbe_RunFrame(bool customizeModalOpen, bool drawAllPanels) {
-	g_drawAll.store(drawAllPanels, std::memory_order_release);
 	customizeModalOpen = customizeModalOpen || drawAllPanels;
+	// Fast exit when idle and already disarmed: avoids 4 atomic/Interlocked writes every frame.
+	if (!customizeModalOpen && !g_modalOpen.load(std::memory_order_relaxed)
+		&& !g_drawAll.load(std::memory_order_relaxed))
+		return;
+	g_drawAll.store(drawAllPanels, std::memory_order_release);
 	const bool wasOpen = g_modalOpen.exchange(customizeModalOpen, std::memory_order_acq_rel);
 	if (!customizeModalOpen) {
 		InterlockedExchange(&g_mountDrawArmed, 0);

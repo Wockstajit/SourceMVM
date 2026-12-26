@@ -86,8 +86,10 @@ void ResetAnimGraph(unsigned char* entity, int entityIndex, const char* tag);
 
 // ---- CosmeticModelSwap.cpp (core: HUD-arms / viewmodel) ----------------------------------------------
 
+unsigned char* HudArmsDirectForPawn(unsigned char* pawn);
 unsigned char* HudArmsForPawn(unsigned char* pawn);
 bool HudArmsOwnedByPawnIndex(unsigned char* arms, int pawnIdx);
+void CosmeticKnifeSwap_OnLevelInit();
 // Mirror a model/mesh write onto the FIRST-PERSON viewmodel of the weapon we just changed
 // (class-matched only -- see the safety comment at its definition). worldWeapon == null means
 // "no model/mesh change, just refresh the renderables". Returns how many first-person copies matched.

@@ -9,6 +9,27 @@
 
 //TODO: Reduce code duplication.
 
+namespace {
+
+void RefreshTickIfEmpty(bool wasEmpty, IGetTickForCommandSystem* pGetTick, double& lastTick)
+{
+	if (wasEmpty && pGetTick)
+	{
+		double tick = (double)pGetTick->GetTick();
+		if (0 != tick) lastTick = tick;
+	}
+}
+
+void RefreshTimeIfEmpty(bool wasEmpty, IGetTimeForCommandSystem* pGetTime, double& lastTime)
+{
+	if (wasEmpty && pGetTime)
+	{
+		lastTime = (double)pGetTime->GetTime();
+	}
+}
+
+} // namespace
+
 CommandSystem::CommandSystem(class IExecuteClientCmdForCommandSystem * pExecuteClientCmd,
 		class IGetTickForCommandSystem * pGetTick,
 		class IGetTimeForCommandSystem * pGetTime)
@@ -24,6 +45,7 @@ CommandSystem::CommandSystem(class IExecuteClientCmdForCommandSystem * pExecuteC
 
 void CommandSystem::Add(char const * command)
 {
+	RefreshTimeIfEmpty(m_TimeMap.empty(), m_pGetTime, m_LastTime);
 	double time = m_LastTime;
 
 	AddAtTime(command, time);
@@ -36,6 +58,8 @@ void CommandSystem::AddAtTime(char const* command, double time)
 		advancedfx::Warning("Warning: Missing hooks for supporting scheduling by time.\n");
 	}
 
+	RefreshTimeIfEmpty(m_TimeMap.empty(), m_pGetTime, m_LastTime);
+
 	CCommand* cmd = new CCommand();
 	cmd->SetCommand(command);
 
@@ -47,6 +71,7 @@ void CommandSystem::AddAtTime(char const* command, double time)
 
 void CommandSystem::AddTick(char const * command)
 {
+	RefreshTickIfEmpty(m_TickMap.empty(), m_pGetTick, m_LastTick);
 	double tick = m_LastTick;
 
 	AddAtTick(command, tick);
@@ -58,6 +83,8 @@ void CommandSystem::AddAtTick(char const* command, double tick)
 	{
 		advancedfx::Warning("Warning: Missing hooks for supporting scheduling by tick.\n");
 	}
+
+	RefreshTickIfEmpty(m_TickMap.empty(), m_pGetTick, m_LastTick);
 
 	CCommand* cmd = new CCommand();
 	cmd->SetCommand(command);
@@ -488,6 +515,15 @@ bool CommandSystem::Load(wchar_t const * fileName)
 
 	fclose(pFile);
 
+	if (bUsedByTick)
+	{
+		RefreshTickIfEmpty(true, m_pGetTick, m_LastTick);
+	}
+	if (bUsedByTime)
+	{
+		RefreshTimeIfEmpty(true, m_pGetTime, m_LastTime);
+	}
+
 	if (bUsedByTick && !IsSupportedByTick())
 	{
 		advancedfx::Warning("Warning: Missing hooks for supporting scheduling by tick.\n");
@@ -563,10 +599,15 @@ void CommandSystem::Console_List(void)
 
 void CommandSystem::OnExecuteCommands(void)
 {
+	// Fast-exit when no commands are scheduled (the common case), avoiding virtual tick/time
+	// queries into the demo player every frame.
+	if (m_TickMap.empty() && m_TimeMap.empty())
+		return;
+
 	// We first collect all commands to be execute and only then execute them to prevent consistency errors
 	// due to commands accessing the command system itself.
 
-	if (IsSupportedByTick())
+	if (!m_TickMap.empty() && IsSupportedByTick())
 	{
 		double tick = (double)m_pGetTick->GetTick();
 
@@ -574,7 +615,7 @@ void CommandSystem::OnExecuteCommands(void)
 
 		if (0 != tick) // this can happen when using the prev-tick button on demoui
 		{
-			if (Enabled && 0 < m_TickMap.size() && m_LastTick != tick)
+			if (Enabled && m_LastTick != tick)
 			{
 				EnsureTickTree();
 
@@ -585,13 +626,13 @@ void CommandSystem::OnExecuteCommands(void)
 		}
 	}
 
-	if (IsSupportedByTime())
+	if (!m_TimeMap.empty() && IsSupportedByTime())
 	{
 		double time = (double)m_pGetTime->GetTime();
 
 		//advancedfx::Message("%f\n", time);
 
-		if (Enabled && 0 < m_TimeMap.size() && m_LastTime != time)
+		if (Enabled && m_LastTime != time)
 		{
 			EnsureTimeTree();
 
@@ -632,12 +673,13 @@ bool CommandSystem::CCommand::DoCommand(double t01, std::queue<std::string> & co
 	}
 	
 	std::string fCommand;
+	fCommand.reserve(m_Command.size() + 32);
 
 	bool inBegin = false;
 	bool inEnd = false;
 	std::string::const_iterator itBegin;
 	std::string::const_iterator itEnd;
-	std::string strIdx;
+	char idxBuf[32];
 	int idx = 0;
 	double val = 0;
 	char pszValue[100];
@@ -654,15 +696,20 @@ bool CommandSystem::CCommand::DoCommand(double t01, std::queue<std::string> & co
 				fCommand += '{';
 				break;
 			case '}':
+			{
 				inBegin = false;
-				strIdx.assign(itBegin, itEnd);
-				idx = atoi(strIdx.c_str());
+				size_t len = (size_t)(itEnd - itBegin);
+				if (len >= sizeof(idxBuf)) len = sizeof(idxBuf) - 1;
+				for (size_t i = 0; i < len; ++i) idxBuf[i] = *(itBegin + i);
+				idxBuf[len] = '\0';
+				idx = atoi(idxBuf);
 				if (idx < 0 || idx >= (int)m_Interp.size()) return false;
 				if (!m_Interp[idx].CanEval()) return false;
 				val = m_Interp[idx].Eval(t01);
 				_snprintf_s(pszValue, _TRUNCATE, "%f", val);
 				fCommand += pszValue;
 				break;
+			}
 			default:
 				++itEnd;
 			}
@@ -697,7 +744,7 @@ bool CommandSystem::CCommand::DoCommand(double t01, std::queue<std::string> & co
 		}
 	}
 
-	commandsToExecute.emplace(fCommand);
+	commandsToExecute.emplace(std::move(fCommand));
 	return true;
 }
 
@@ -809,12 +856,14 @@ void CommandSystem::AddCurves(advancedfx::ICommandArgs* args)
 
 		if (tick)
 		{
+			RefreshTickIfEmpty(m_TickMap.empty(), m_pGetTick, m_LastTick);
 			Interval interval(begin,end, false);
 			m_TickMap.insert({ interval, cmd });
 			m_TickTree = Insert(m_TickTree, interval, cmd);
 		}
 		else
 		{
+			RefreshTimeIfEmpty(m_TimeMap.empty(), m_pGetTime, m_LastTime);
 			Interval interval(begin, end, false);
 			m_TimeMap.insert({interval, cmd });
 			m_TimeTree = Insert(m_TimeTree, interval, cmd);

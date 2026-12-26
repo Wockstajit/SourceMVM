@@ -3,11 +3,14 @@
 #include "UiModelFill.h"
 
 #include "../../Community/ToolVersion.h"
+#include "../../Config/FilmmakerSettingsStore.h"
+#include "../../Input/Keybinds.h"
 #include "../../Localization/Localization.h"
 #include "../../Movie/CameraBridge.h"
 #include "../../Movie/GameHudView.h"
 #include "../../Movie/HudBlackout.h"
 #include "../../Movie/MovieMode.h"
+#include "../../Platform/JsonParser.h"
 #include "../../Render/RenderSessionDriver.h"
 #include "../../../RenderSystemDX11Hooks.h"
 
@@ -24,28 +27,43 @@ namespace Ui {
 
 namespace {
 
-// cl_demo_predict (the "True view" switch the shell toggles), read without a lookup per frame. SEH
+// A whole-number cvar the shell shows, looked up once and then read without a lookup per frame. SEH
 // guarded like the other raw cvar reads (Cosmetics/CosmeticPaintKitBridge.cpp).
-bool ReadDemoPredict(bool fallback) {
-	static SOURCESDK::CS2::Cvar_s* s_cvar = nullptr;
-	static bool s_looked = false;
-	if (!s_looked && SOURCESDK::CS2::g_pCVar) {
-		s_looked = true;
-		SOURCESDK::CS2::ConVarHandle handle = SOURCESDK::CS2::g_pCVar->FindConVar("cl_demo_predict", false);
-		if (handle.IsValid()) s_cvar = SOURCESDK::CS2::g_pCVar->GetCvar(handle.Get());
+struct ShellCvar {
+	const char* name;
+	SOURCESDK::CS2::Cvar_s* cvar = nullptr;
+	bool looked = false;
+};
+
+int ReadCvar(ShellCvar& c, int fallback) {
+	if (!c.looked && SOURCESDK::CS2::g_pCVar) {
+		c.looked = true;
+		SOURCESDK::CS2::ConVarHandle handle = SOURCESDK::CS2::g_pCVar->FindConVar(c.name, false);
+		if (handle.IsValid()) c.cvar = SOURCESDK::CS2::g_pCVar->GetCvar(handle.Get());
 	}
-	if (!s_cvar) return fallback;
+	if (!c.cvar) return fallback;
 	__try {
-		switch (s_cvar->m_eVarType) {
-		case SOURCESDK::CS2::EConVarType_Bool: return s_cvar->m_Value.m_bValue;
-		case SOURCESDK::CS2::EConVarType_Int32: return s_cvar->m_Value.m_i32Value != 0;
-		case SOURCESDK::CS2::EConVarType_Float32: return s_cvar->m_Value.m_flValue != 0.0f;
+		switch (c.cvar->m_eVarType) {
+		case SOURCESDK::CS2::EConVarType_Bool: return c.cvar->m_Value.m_bValue ? 1 : 0;
+		case SOURCESDK::CS2::EConVarType_Int32: return c.cvar->m_Value.m_i32Value;
+		case SOURCESDK::CS2::EConVarType_Float32: return (int)c.cvar->m_Value.m_flValue;
 		default: return fallback;
 		}
 	} __except (1) {
-		s_cvar = nullptr;
+		c.cvar = nullptr;
 		return fallback;
 	}
+}
+
+// The key bound to a recoil test shot, for the shell's texts, re-read when a binding changes.
+void FillKeys(ShellModel& out) {
+	static uint64_t s_revision = ~0ull;
+	if (s_revision == Keybinds_Revision()) return;
+	s_revision = Keybinds_Revision();
+	JsonValue names;
+	if (!JsonParse(Keybinds_NamesJson(), names)) return;
+	const JsonValue* key = names.Find("recoil.test");
+	if (key && !key->AsString().empty()) out.keyRecoilTest = key->AsString();
 }
 
 } // namespace
@@ -61,7 +79,13 @@ void FillShellModel(ShellModel& out) {
 	// A render job hides the chrome; a screen recording would otherwise bake the UI into its frames.
 	out.capturing = RenderSessionDriver_WantsChromeHidden() || AfxStreams_RecordingCapturesAfterUi();
 	out.blackout = HudBlackout_Active();
-	out.trueView = ReadDemoPredict(out.trueView);
+	out.blackoutHint = HudBlackout_HintShowing();
+	// True view is CS2's demo prediction: 0 off, 1 on, 2 on for a demo from another version too.
+	static ShellCvar s_predict{ "cl_demo_predict" }, s_doa{ "cl_trueview_show_doa_predictions" };
+	const int predict = ReadCvar(s_predict, 0);
+	out.trueView = predict > 0;
+	out.trueViewMismatch = predict >= 2;
+	out.trueViewDoa = ReadCvar(s_doa, 0) != 0;
 	out.xray = MovieModeRef().GetXray();
 	out.freeCam = CameraBridge_GetFreeCamEnabled();
 	out.freeCamSpeed = CameraBridge_GetFreeCamSpeed();
@@ -77,6 +101,10 @@ void FillShellModel(ShellModel& out) {
 	out.camX = (float)origin[0]; out.camY = (float)origin[1]; out.camZ = (float)origin[2];
 	out.camPitch = (float)angles[0]; out.camYaw = (float)angles[1]; out.camRoll = (float)angles[2];
 	out.camFov = (float)fov;
+
+	if (out.configPresets != FilmmakerSettings_Presets()) out.configPresets = FilmmakerSettings_Presets();
+	if (out.configPreset != FilmmakerSettings_Preset()) out.configPreset = FilmmakerSettings_Preset();
+	FillKeys(out);
 
 	const char* lang = Localization_ActiveLanguage();
 	if (lang && out.language != lang) out.language = lang;

@@ -83,7 +83,9 @@ struct State {
     bool curveValid = false;
     ULONGLONG curveAt = 0;
     unsigned lastMode = 0, lastCount = 0;
+    unsigned idlePresents = 0;
 } state;
+constexpr unsigned kIdleReleasePresents = 60;
 
 // Why nothing was caught or measured: counted per draw, written to the mvm_debug log every 300
 // presents while it runs.
@@ -222,9 +224,22 @@ void ReadRecords(ID3D11DeviceContext* ctx) {
 
 } // namespace
 
-void ReflectionProbes_Want(bool wanted) { state.wanted = wanted; }
+void ReflectionProbes_Want(bool wanted) {
+    state.wanted = wanted;
+    if (wanted) state.idlePresents = 0;
+}
 void ReflectionProbes_EndPresent() {
     state.caughtThisPresent = state.measuredThisPresent = false;
+    // Release CS2's map cubemap reference and tone-measurement textures on the render thread once
+    // wet reflections have stayed off across sustained presents.
+    if (!state.wanted) {
+        if (++state.idlePresents == kIdleReleasePresents &&
+            (state.cubes || state.rows || state.window || state.resolved || state.tone || !state.records.empty())) {
+            ReflectionProbes_Release();
+        }
+    } else {
+        state.idlePresents = 0;
+    }
     if (!MvmDebugLog_Active() || ++misses.presents < 300) return;
     MvmDebugLog_LinefAlways("environment.reflection.misses",
         "presents=%u notWanted=%u viewport=%u untagged=%u unbound=%u notArray=%u rowsSize=%u caught=%u "
@@ -285,13 +300,16 @@ void ReflectionProbes_NoteDraw(ID3D11DeviceContext* ctx) {
     }
     // The probe rows go with the frame the composite draws (the copy is on the GPU, a few dozen KB).
     ctx->CopyResource(state.rows.Get(), cb3.Get());
+    const bool sameCubes = state.cubes.Get() == cubes.Get();
     state.cubes = cubes;
     state.cubeCount = view.TextureCubeArray.NumCubes;
-    state.cubeMips = view.TextureCubeArray.MipLevels == UINT(-1) ? 1 : view.TextureCubeArray.MipLevels;
-    if (state.cubeMips == 0 || state.cubeMips == UINT(-1)) {
-        ComPtr<ID3D11Resource> resource; cubes->GetResource(&resource);
-        ComPtr<ID3D11Texture2D> texture;
-        if (resource && SUCCEEDED(resource.As(&texture))) { D3D11_TEXTURE2D_DESC td{}; texture->GetDesc(&td); state.cubeMips = td.MipLevels; }
+    if (!sameCubes || state.cubeMips == 0) {
+        state.cubeMips = view.TextureCubeArray.MipLevels == UINT(-1) ? 1 : view.TextureCubeArray.MipLevels;
+        if (state.cubeMips == 0 || state.cubeMips == UINT(-1)) {
+            ComPtr<ID3D11Resource> resource; cubes->GetResource(&resource);
+            ComPtr<ID3D11Texture2D> texture;
+            if (resource && SUCCEEDED(resource.As(&texture))) { D3D11_TEXTURE2D_DESC td{}; texture->GetDesc(&td); state.cubeMips = td.MipLevels; }
+        }
     }
     const ULONGLONG now = GetTickCount64();
     if (!state.rowsReadPending && (state.rowsSource != cb3.Get() || state.cubesSource != cubes.Get() || now - state.recordsReadAt > 500)) {
@@ -375,7 +393,7 @@ void ReflectionProbes_AfterTonemap(ID3D11DeviceContext* ctx) {
     ctx->UpdateSubresource(state.toneParameters.Get(), 0, nullptr, parameters, 0, 0);
     // Only the compute slots used here are saved and restored (as EnvironmentAmbientOcclusion does).
     ComPtr<ID3D11ComputeShader> previousShader;
-    ID3D11ClassInstance* previousInstances[256]{};
+    ID3D11ClassInstance* previousInstances[256];
     UINT previousInstanceCount = 256;
     ctx->CSGetShader(previousShader.GetAddressOf(), previousInstances, &previousInstanceCount);
     ID3D11Buffer* previousConstants = nullptr;

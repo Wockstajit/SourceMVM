@@ -235,6 +235,16 @@ void Prepare(const Osu::Beatmap& b, const Resolver& beatmapFiles) {
 	}).detach();
 }
 
+void Unload() {
+	++g_gen;
+	std::lock_guard<std::mutex> lock(g_mx);
+	for (auto& kv : g_bank) DestroyVoices(*kv.second);
+	g_bank.clear();
+	if (g_master) { g_master->DestroyVoice(); g_master = nullptr; }
+	if (g_xa) { g_xa->Release(); g_xa = nullptr; }
+	g_ready.store(true);
+}
+
 bool Ready() { return g_ready.load(); }
 
 namespace {

@@ -17,6 +17,8 @@
 
 #include <windows.h>
 
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,9 +43,20 @@ bool s_probe = false;           // per-message logging (needs "mvm_debug start")
 WindowResizeCommit s_commit = WindowResizeCommit::Sdl;
 WindowSnapMode s_snapMode = WindowSnapMode::Both; // what holding Shift while dragging does
 
-HWND s_hwnd = nullptr;
+std::atomic<HWND> s_hwnd{ nullptr };
+// Event-driven cached applied client size (high 32 = width, low 32 = height). Read lock-free from
+// main thread (NativeUiHost) and render thread (RenderSystemDX11Hooks) without per-frame GetClientRect.
+std::atomic<uint64_t> s_cachedClientSize{ 0 };
 int s_clientW = 0;
 int s_clientH = 0;
+
+void PublishClientSize(int w, int h) {
+	if (w <= 0 || h <= 0)
+		return;
+	const uint64_t packed = ((uint64_t)(uint32_t)w << 32) | (uint32_t)h;
+	if (s_cachedClientSize.load(std::memory_order_relaxed) != packed)
+		s_cachedClientSize.store(packed, std::memory_order_release);
+}
 
 // Modal move-or-resize session state. WM_ENTERSIZEMOVE fires for BOTH moving the window by its
 // title bar and resizing it by an edge, so entering the loop tells us nothing on its own. Only
@@ -75,8 +88,8 @@ int s_precisionDefends = 0; // snaps refused during this drag -- reported by "wi
 // engine -- exactly the reported bug. The hold is short on purpose: it defends the drag you just
 // finished, not the window forever, so deliberately maximising a second later still works.
 PrecisionGuardState s_precisionHold;
-int s_precisionHoldFrames = 0;
-constexpr int kPrecisionHoldFrames = 150; // ~2.5s at 60fps
+unsigned long long s_precisionHoldUntilMs = 0;
+constexpr unsigned long long kPrecisionHoldMs = 2500;
 
 // The note last written on the card ("SNAP 1080p" / "SHIFT to snap"). WM_SIZE arrives immediately
 // after the WM_SIZING that produced it and re-shows the same card; re-showing it without the note
@@ -87,16 +100,17 @@ char s_lastNote[64] = { 0 };
 bool s_verifyPending = false;
 int s_verifyW = 0;
 int s_verifyH = 0;
-int s_verifyFramesLeft = 0;
+unsigned long long s_verifyDeadlineMs = 0;
+unsigned long long s_verifyNextPollMs = 0;
 bool s_verifyReasserted = false;
 
 // A commit is in flight: the engine's own video-mode change resizes the window itself, which
 // produces another WM_SIZE. Without this the new WM_SIZE would arm another commit, and the two
 // would drive each other forever.
-int s_commitCooldownFrames = 0;
+unsigned long long s_commitCooldownUntilMs = 0;
 int s_lastCommitW = 0;
 int s_lastCommitH = 0;
-int s_videoModeRetryFrames = 0; // waiting for the Panorama bridge to become usable
+unsigned long long s_videoModeRetryDeadlineMs = 0; // waiting for the Panorama bridge to become usable
 
 // Style bookkeeping. Checked on a slow cadence, not every frame: if something in the engine keeps
 // resetting the style, a per-frame re-apply is a SetWindowPos storm, and the old "give up after N
@@ -111,17 +125,18 @@ int s_styleReapplies = 0;
 bool s_leaveFullscreenPending = false;
 int s_leaveW = 0, s_leaveH = 0;
 unsigned long long s_leaveDeadlineMs = 0;
-int s_leaveSettleFrames = 0;
+unsigned long long s_leaveWindowedSinceMs = 0;
 
 constexpr unsigned long long kLeaveFullscreenTimeoutMs = 8000;
-constexpr int kLeaveFullscreenSettleFrames = 30; // let the engine finish its own swapchain rebuild
+constexpr unsigned long long kLeaveFullscreenSettleMs = 500; // let the engine finish its own swapchain rebuild
 constexpr unsigned kOverlayHoldMs = 900;
 constexpr int kMinClientW = 640;
 constexpr int kMinClientH = 360;
-constexpr int kVerifyFrames = 120;          // ~2s at 60fps before calling it "not followed"
-constexpr int kVerifyFramesAfterReassert = 90;
-constexpr int kCommitCooldownFrames = 240;  // ~4s: a video-mode change is not instant
-constexpr int kVideoModeRetryFrames = 180;  // ~3s waiting for a UI context before falling back
+constexpr unsigned long long kVerifyTimeoutMs = 2000;        // wall-clock ms before calling it "not followed"
+constexpr unsigned long long kVerifyAfterReassertMs = 1500;
+constexpr unsigned long long kVerifyPollIntervalMs = 160;
+constexpr unsigned long long kCommitCooldownMs = 4000;       // a video-mode change is not instant
+constexpr unsigned long long kVideoModeRetryMs = 3000;       // waiting for a UI context before falling back
 constexpr unsigned long long kStyleCheckIntervalMs = 500;
 
 // UTF-8 byte sequences, written out so the file's source charset can never change what ships.
@@ -130,8 +145,8 @@ const char* const kMiddleDot = "\xC2\xB7";      // U+00B7 MIDDLE DOT
 const char* const kAlmostEqual = "\xE2\x89\x88"; // U+2248 ALMOST EQUAL TO
 
 HWND GameWindow() {
-	if (s_hwnd)
-		return s_hwnd;
+	if (HWND hwnd = s_hwnd.load(std::memory_order_acquire))
+		return hwnd;
 	return g_UiCursorProbe.hwnd;
 }
 
@@ -343,7 +358,7 @@ bool ReassertThroughSdl(int width, int height) {
 	// breaks that cycle; the cooldown also covers the nudge size, which is not the recorded one.
 	s_lastCommitW = width;
 	s_lastCommitH = height;
-	s_commitCooldownFrames = kCommitCooldownFrames;
+	s_commitCooldownUntilMs = started + kCommitCooldownMs;
 
 	int currentW = 0, currentH = 0;
 	if (ClientSizeOf(GameWindow(), currentW, currentH) && currentW == width && currentH == height) {
@@ -370,12 +385,14 @@ void ArmVerify(int width, int height, const char* trigger, bool external) {
 	if (width <= 0 || height <= 0)
 		return;
 
+	const unsigned long long now = GetTickCount64();
 	s_verifyW = width;
 	s_verifyH = height;
-	s_verifyFramesLeft = kVerifyFrames;
+	s_verifyDeadlineMs = now + kVerifyTimeoutMs;
+	s_verifyNextPollMs = now + kVerifyPollIntervalMs;
 	s_verifyReasserted = false;
 	s_verifyPending = s_commit != WindowResizeCommit::Off;
-	s_videoModeRetryFrames = 0;
+	s_videoModeRetryDeadlineMs = 0;
 
 	if (MvmDebugLog_Active())
 		MvmDebugLog_LinefAlways("window.resize", "resize finished (%s) client=%dx%d commit=%s",
@@ -409,16 +426,16 @@ void ArmVerify(int width, int height, const char* trigger, bool external) {
 	if (s_commit == WindowResizeCommit::VideoMode) {
 		// The engine does the resize. Arm the retry window; PumpCommit issues it as soon as the
 		// Panorama bridge is usable (it may not be during a map/demo load).
-		s_videoModeRetryFrames = kVideoModeRetryFrames;
+		s_videoModeRetryDeadlineMs = now + kVideoModeRetryMs;
 	}
 }
 
 // Issues the video-mode change once the Panorama bridge is ready, or falls back after waiting.
-void PumpCommit() {
-	if (s_commitCooldownFrames > 0)
-		--s_commitCooldownFrames;
+void PumpCommit(unsigned long long now) {
+	if (s_commitCooldownUntilMs != 0 && now >= s_commitCooldownUntilMs)
+		s_commitCooldownUntilMs = 0;
 
-	if (s_videoModeRetryFrames <= 0)
+	if (s_videoModeRetryDeadlineMs == 0)
 		return;
 
 	const int width = MakeEven(s_verifyW);
@@ -426,18 +443,20 @@ void PumpCommit() {
 
 	std::string error;
 	if (EngineVideoMode_Apply(width, height, error)) {
-		s_videoModeRetryFrames = 0;
+		s_videoModeRetryDeadlineMs = 0;
 		s_lastCommitW = width;
 		s_lastCommitH = height;
-		s_commitCooldownFrames = kCommitCooldownFrames;
+		s_commitCooldownUntilMs = now + kCommitCooldownMs;
 		s_verifyW = width;
 		s_verifyH = height;
-		s_verifyFramesLeft = kVerifyFrames;
+		s_verifyDeadlineMs = now + kVerifyTimeoutMs;
+		s_verifyNextPollMs = now + kVerifyPollIntervalMs;
 		return;
 	}
 
-	if (--s_videoModeRetryFrames > 0)
+	if (now < s_videoModeRetryDeadlineMs)
 		return;
+	s_videoModeRetryDeadlineMs = 0;
 
 	// Waited long enough for a UI context. Fall back to the SDL re-assert so the window at least
 	// stops disagreeing with itself, and say plainly that the engine was never asked.
@@ -458,18 +477,22 @@ void PumpCommit() {
 // Reads the swapchain DESCRIPTION, never a backbuffer. RenderResolution_Sample() calls GetBuffer,
 // which takes a reference, and `ResizeBuffers` FAILS while any backbuffer reference is
 // outstanding -- a per-frame sampler from the main thread would intermittently break the engine's
-// own swapchain resize, which is a very good way to produce black patches. Polled every few frames
-// for the same reason.
-void PumpVerify() {
+// own swapchain resize, which is a very good way to produce black patches. Polled on a wall-clock
+// cadence for the same reason.
+void PumpVerify(unsigned long long now) {
 	if (!s_verifyPending)
 		return;
 
 	unsigned swapWidth = 0, swapHeight = 0;
-	const bool haveSwap = ((s_verifyFramesLeft % 10) == 0)
-		&& RenderResolution_SwapChainSize(swapWidth, swapHeight);
+	bool haveSwap = false;
+	if (now >= s_verifyNextPollMs || now >= s_verifyDeadlineMs) {
+		s_verifyNextPollMs = now + kVerifyPollIntervalMs;
+		haveSwap = RenderResolution_SwapChainSize(swapWidth, swapHeight);
+	}
 
 	if (haveSwap && (int)swapWidth == s_verifyW && (int)swapHeight == s_verifyH) {
 		s_verifyPending = false;
+		s_verifyDeadlineMs = 0;
 		if (MvmDebugLog_Active())
 			MvmDebugLog_LinefAlways("window.resize",
 				"FOLLOWED swapchain=%ux%u matches window %dx%d (reasserted=%d)",
@@ -477,7 +500,7 @@ void PumpVerify() {
 		return;
 	}
 
-	if (--s_verifyFramesLeft > 0)
+	if (now < s_verifyDeadlineMs)
 		return;
 
 	// Also covers videomode: its ladder handles "the apply could not run", but since the settings
@@ -486,7 +509,8 @@ void PumpVerify() {
 	if (!s_verifyReasserted && s_commit != WindowResizeCommit::Off) {
 		const bool ok = ReassertThroughSdl(s_verifyW, s_verifyH);
 		s_verifyReasserted = true;
-		s_verifyFramesLeft = kVerifyFramesAfterReassert;
+		s_verifyDeadlineMs = now + kVerifyAfterReassertMs;
+		s_verifyNextPollMs = now + kVerifyPollIntervalMs;
 		if (MvmDebugLog_Active())
 			MvmDebugLog_LinefAlways("window.resize",
 				"not followed yet -- re-asserting %dx%d through SDL (ok=%d), swapchain was %ux%u",
@@ -495,6 +519,7 @@ void PumpVerify() {
 	}
 
 	s_verifyPending = false;
+	s_verifyDeadlineMs = 0;
 	if (MvmDebugLog_Active())
 		MvmDebugLog_LinefAlways("window.resize",
 			"NOT FOLLOWED window=%dx%d swapchain=%ux%u -- the engine kept its video mode; "
@@ -509,7 +534,7 @@ void PumpVerify() {
 // so the style can be cleared out from under us at any time and has to be restorable at any time.
 // A per-frame contest would be a SetWindowPos storm; a give-up rule made the feature die a few
 // seconds into every session.
-void PumpApplyStyle() {
+void PumpApplyStyle(unsigned long long now) {
 	HWND hwnd = GameWindow();
 	if (!hwnd)
 		return;
@@ -519,7 +544,6 @@ void PumpApplyStyle() {
 	if (s_inModalLoop)
 		return;
 
-	const unsigned long long now = GetTickCount64();
 	if (now - s_lastStyleCheckMs < kStyleCheckIntervalMs)
 		return;
 	s_lastStyleCheckMs = now;
@@ -617,7 +641,7 @@ bool RequestSize(int width, int height, const char* cmd) {
 		s_leaveW = width;
 		s_leaveH = height;
 		s_leaveDeadlineMs = GetTickCount64() + kLeaveFullscreenTimeoutMs;
-		s_leaveSettleFrames = 0;
+		s_leaveWindowedSinceMs = 0;
 		if (MvmDebugLog_Active())
 			MvmDebugLog_LinefAlways("window.resize", "fullscreen: asked the engine for Windowed, then %dx%d", width, height);
 		advancedfx::Message("%s window: fullscreen -- switching to Windowed first, then %dx%d.\n", cmd, width, height);
@@ -633,12 +657,14 @@ bool RequestSize(int width, int height, const char* cmd) {
 
 	// Verify, but do not commit again: the size has just been applied, and ArmVerify would only ask
 	// SDL for it a second time.
+	const unsigned long long now = GetTickCount64();
 	s_verifyW = width;
 	s_verifyH = height;
-	s_verifyFramesLeft = kVerifyFrames;
+	s_verifyDeadlineMs = now + kVerifyTimeoutMs;
+	s_verifyNextPollMs = now + kVerifyPollIntervalMs;
 	s_verifyReasserted = true;
 	s_verifyPending = s_commit != WindowResizeCommit::Off;
-	s_videoModeRetryFrames = 0;
+	s_videoModeRetryDeadlineMs = 0;
 	if (MvmDebugLog_Active())
 		MvmDebugLog_LinefAlways("window.resize", "command requested %dx%d through SDL", width, height);
 
@@ -648,21 +674,26 @@ bool RequestSize(int width, int height, const char* cmd) {
 
 // Second half of a size request made from fullscreen: wait for the engine to actually be windowed,
 // give it a moment to finish its own swapchain rebuild, then apply the size the normal way.
-void PumpLeaveFullscreen() {
+void PumpLeaveFullscreen(unsigned long long now) {
 	if (!s_leaveFullscreenPending)
 		return;
 
 	Sdl3Window* window = Sdl3_WindowForHwnd(GameWindow());
 	if (window && (Sdl3_GetWindowFlags(window) & kSdlWindowFullscreen) == 0) {
-		if (++s_leaveSettleFrames < kLeaveFullscreenSettleFrames)
+		if (s_leaveWindowedSinceMs == 0) {
+			s_leaveWindowedSinceMs = now;
+			return;
+		}
+		if (now - s_leaveWindowedSinceMs < kLeaveFullscreenSettleMs)
 			return;
 		s_leaveFullscreenPending = false;
+		s_leaveWindowedSinceMs = 0;
 		RequestSize(s_leaveW, s_leaveH, "mirv_filmmaker");
 		return;
 	}
-	s_leaveSettleFrames = 0;
+	s_leaveWindowedSinceMs = 0;
 
-	if (GetTickCount64() < s_leaveDeadlineMs)
+	if (now < s_leaveDeadlineMs)
 		return;
 	s_leaveFullscreenPending = false;
 	if (MvmDebugLog_Active())
@@ -678,7 +709,12 @@ void WindowResize_OnWindowMessage(void* hwndRaw, unsigned msg, unsigned long lon
 	HWND hwnd = (HWND)hwndRaw;
 	if (!hwnd)
 		return;
-	s_hwnd = hwnd;
+	if (s_hwnd.load(std::memory_order_relaxed) != hwnd) {
+		s_hwnd.store(hwnd, std::memory_order_release);
+		int initW = 0, initH = 0;
+		if (ClientSizeOf(hwnd, initW, initH))
+			PublishClientSize(initW, initH);
+	}
 	WindowMessageScope messageScope;
 
 	switch (msg) {
@@ -813,13 +849,16 @@ void WindowResize_OnWindowMessage(void* hwndRaw, unsigned msg, unsigned long lon
 			}
 			break;
 		}
-		const bool shiftStillHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+		const bool holdActive = s_precisionHoldUntilMs != 0 && GetTickCount64() < s_precisionHoldUntilMs;
+		if (!s_precision.active && !holdActive)
+			break;
+		const bool shiftStillHeld = s_precision.active && ((GetKeyState(VK_SHIFT) & 0x8000) != 0);
 		const bool sizeChanging = (pos->flags & SWP_NOSIZE) == 0;
 		const bool moveChanging = (pos->flags & SWP_NOMOVE) == 0;
 		PrecisionGuardDecision guard = PrecisionGuard_Evaluate(s_precision,
 			s_inModalLoop, shiftStillHeld, sizeChanging, moveChanging,
 			pos->x, pos->y, pos->cx, pos->cy);
-		if (!guard.clampSize && s_precisionHoldFrames > 0) {
+		if (!guard.clampSize && holdActive) {
 			// The drag is over (so no modal loop, and Shift is long since up), but the rect it
 			// settled on is still ours for a moment. Same decision, same tested function.
 			guard = PrecisionGuard_Evaluate(s_precisionHold,
@@ -855,6 +894,7 @@ void WindowResize_OnWindowMessage(void* hwndRaw, unsigned msg, unsigned long lon
 		const bool changed = (width != s_clientW || height != s_clientH);
 		s_clientW = width;
 		s_clientH = height;
+		PublishClientSize(width, height);
 		if (!changed || !s_mainThreadStarted)
 			break;
 
@@ -878,7 +918,9 @@ void WindowResize_OnWindowMessage(void* hwndRaw, unsigned msg, unsigned long lon
 		// an "external" resize, and the branch below would commit it to the engine as a video mode.
 		// While the hold is live, refuse it instead: drop the maximised state if Windows set one
 		// (a maximised window ignores a plain resize) and put the dragged size back.
-		if (s_precisionHoldFrames > 0 && (width != s_precisionHold.clientW || height != s_precisionHold.clientH)) {
+		const unsigned long long now = GetTickCount64();
+		if (s_precisionHoldUntilMs != 0 && now < s_precisionHoldUntilMs
+			&& (width != s_precisionHold.clientW || height != s_precisionHold.clientH)) {
 			const int keepW = s_precisionHold.clientW;
 			const int keepH = s_precisionHold.clientH;
 			if (MvmDebugLog_Active())
@@ -890,20 +932,21 @@ void WindowResize_OnWindowMessage(void* hwndRaw, unsigned msg, unsigned long lon
 				(wParam == SIZE_MAXIMIZED) ? "maximised" : "resized", width, height, keepW, keepH);
 			++s_precisionDefends;
 			// Disarm before ShowWindow: restore dispatches WM_SIZE recursively too.
-			s_precisionHoldFrames = 0;
+			s_precisionHoldUntilMs = 0;
 			PrecisionGuard_Release(s_precisionHold);
 			if (IsZoomed(hwnd))
 				ShowWindow(hwnd, SW_RESTORE);
 			ReassertThroughSdl(keepW, keepH);
 			s_clientW = keepW;
 			s_clientH = keepH;
-			s_precisionHoldFrames = 0; // one refusal per drag; do not fight the user afterwards
+			PublishClientSize(keepW, keepH);
+			s_precisionHoldUntilMs = 0; // one refusal per drag; do not fight the user afterwards
 			PrecisionGuard_Release(s_precisionHold);
 			break;
 		}
 
 		const bool isOurCommit = (width == s_lastCommitW && height == s_lastCommitH)
-			|| s_commitCooldownFrames > 0;
+			|| (s_commitCooldownUntilMs != 0 && now < s_commitCooldownUntilMs);
 		LogSize(isOurCommit ? "size (our commit)" : "size", width, height);
 		if (isOurCommit)
 			break;
@@ -956,6 +999,7 @@ void WindowResize_OnWindowMessage(void* hwndRaw, unsigned msg, unsigned long lon
 		if (ClientSizeOf(hwnd, width, height)) {
 			s_clientW = width;
 			s_clientH = height;
+			PublishClientSize(width, height);
 		}
 
 		if (!wasResize || (width == s_modalEnterW && height == s_modalEnterH)) {
@@ -982,15 +1026,16 @@ void WindowResize_OnWindowMessage(void* hwndRaw, unsigned msg, unsigned long lon
 			height = keepH;
 			s_clientW = keepW;
 			s_clientH = keepH;
+			PublishClientSize(keepW, keepH);
 			ShowOverlayCentered(hwnd, width, height, s_lastNote);
+			WindowSizeOverlay_HideAfter(kOverlayHoldMs);
 		}
 		if (s_precision.active) {
 			s_precisionHold = s_precision;
-			s_precisionHoldFrames = kPrecisionHoldFrames;
+			s_precisionHoldUntilMs = GetTickCount64() + kPrecisionHoldMs;
 		}
 		PrecisionGuard_Release(s_precision);
 
-		WindowSizeOverlay_HideAfter(kOverlayHoldMs);
 		ArmVerify(width, height, "drag", false);
 		break;
 	}
@@ -1011,23 +1056,33 @@ void WindowResize_PumpMainThread() {
 		if (!RenderResolution_SwapChainSize(swapW, swapH) || swapW != width || swapH != height)
 			ReassertThroughSdl(width, height);
 	}
-	if (s_precisionHoldFrames > 0 && --s_precisionHoldFrames == 0)
+	const unsigned long long now = GetTickCount64();
+	if (s_precisionHoldUntilMs != 0 && now >= s_precisionHoldUntilMs) {
+		s_precisionHoldUntilMs = 0;
 		PrecisionGuard_Release(s_precisionHold);
-	PumpLeaveFullscreen();
-	PumpApplyStyle();
-	PumpCommit();
-	PumpVerify();
+	}
+	PumpLeaveFullscreen(now);
+	PumpApplyStyle(now);
+	PumpCommit(now);
+	PumpVerify(now);
 }
 
 void WindowResize_Shutdown() {
 	s_sdlPending = false;
 	s_leaveFullscreenPending = false;
+	s_leaveWindowedSinceMs = 0;
 	s_mainThreadStarted = false;
 	WindowSizeOverlay_Shutdown();
 	s_verifyPending = false;
-	s_videoModeRetryFrames = 0;
+	s_verifyDeadlineMs = 0;
+	s_verifyNextPollMs = 0;
+	s_commitCooldownUntilMs = 0;
+	s_videoModeRetryDeadlineMs = 0;
+	s_precisionHoldUntilMs = 0;
+	PrecisionGuard_Release(s_precisionHold);
 	s_inModalLoop = false;
 	s_resizedInModalLoop = false;
+	s_cachedClientSize.store(0, std::memory_order_release);
 }
 
 bool WindowResize_Enabled() {
@@ -1035,7 +1090,17 @@ bool WindowResize_Enabled() {
 }
 
 bool WindowResize_GetClientSize(int& outWidth, int& outHeight) {
-	return ClientSizeOf(GameWindow(), outWidth, outHeight);
+	const uint64_t packed = s_cachedClientSize.load(std::memory_order_acquire);
+	if (packed != 0) {
+		outWidth = (int)(packed >> 32);
+		outHeight = (int)(packed & 0xFFFFFFFFu);
+		return outWidth > 0 && outHeight > 0;
+	}
+	if (ClientSizeOf(GameWindow(), outWidth, outHeight)) {
+		PublishClientSize(outWidth, outHeight);
+		return true;
+	}
+	return false;
 }
 
 void WindowResize_SetEnabled(bool enabled) {
@@ -1043,7 +1108,7 @@ void WindowResize_SetEnabled(bool enabled) {
 		return;
 	s_enabled = enabled;
 	s_lastStyleCheckMs = 0; // apply now rather than up to half a second later
-	PumpApplyStyle();
+	PumpApplyStyle(GetTickCount64());
 }
 
 std::string WindowResize_Describe() {
@@ -1095,16 +1160,18 @@ std::string WindowResize_Describe() {
 		out << line;
 		out << "  (full D3D picture: \"" << "mirv_filmmaker render res report" << "\")\n";
 	}
-	if (s_videoModeRetryFrames > 0) {
+	const unsigned long long now = GetTickCount64();
+	if (s_videoModeRetryDeadlineMs > now) {
 		char line[128];
-		snprintf(line, sizeof(line), "  commit         : waiting for the UI, %d frames left\n",
-			s_videoModeRetryFrames);
+		snprintf(line, sizeof(line), "  commit         : waiting for the UI, %llu ms left\n",
+			s_videoModeRetryDeadlineMs - now);
 		out << line;
 	}
 	if (s_verifyPending) {
 		char line[128];
-		snprintf(line, sizeof(line), "  verifying      : %dx%d, %d frames left\n",
-			s_verifyW, s_verifyH, s_verifyFramesLeft);
+		const unsigned long long remaining = (s_verifyDeadlineMs > now) ? (s_verifyDeadlineMs - now) : 0;
+		snprintf(line, sizeof(line), "  verifying      : %dx%d, %llu ms left\n",
+			s_verifyW, s_verifyH, remaining);
 		out << line;
 	}
 	return out.str();

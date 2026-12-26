@@ -832,8 +832,8 @@ bool Cosmetics_GetSpectatedWeaponMeshHud(CosmeticMeshHudInfo* out) {
 
 	// Viewmodel: the strict scene-child resolver only finds HOLSTERED weapons on this client build
 	// (the actively-held weapon's first-person model is a pooled high-index C_CS2HudModelWeapon, not
-	// a scene-node child of the arms entity -- see the wide-scan fallback in
-	// CosmeticModelSwap.cpp:RefreshViewmodelWeapons, which this mirrors read-only).
+	// a scene-node child of the arms entity). Reuse the shared event-driven HUD-weapon collector
+	// instead of a broken 0x4000..0x8000 brute-force loop.
 	int vmIdx = -1, vmPaint = -1;
 	uint64_t vmMesh = 0;
 	bool vmFound = ReadActiveViewmodelWeaponState((unsigned char*)pawn, cls, &vmIdx, &vmPaint, &vmMesh);
@@ -841,21 +841,11 @@ bool Cosmetics_GetSpectatedWeaponMeshHud(CosmeticMeshHudInfo* out) {
 		ModelNameResult worldModel;
 		ReadEntityModelName(weapon, &worldModel);
 		if (worldModel.ok && worldModel.name[0]) {
-			for (int idx = 0x4000; idx < 0x8000 && !vmFound; ++idx) {
-				CEntityInstance* hud = EntFromIndex(idx);
+			CEntityInstance* hudWeapons[32];
+			const int hudCount = CosmeticCollectHudModelWeapons(hudWeapons, 32);
+			for (int hi = 0; hi < hudCount && !vmFound; ++hi) {
+				CEntityInstance* hud = hudWeapons[hi];
 				if (!hud)
-					continue;
-				const char* hcls = nullptr;
-				const char* hccls = nullptr;
-				__try {
-					hcls = hud->GetClassName();
-					hccls = hud->GetClientClassName();
-				} __except (1) {
-					continue;
-				}
-				const bool isHudWeapon = (hcls && std::strstr(hcls, "hudmodel_weapon"))
-					|| (hccls && std::strstr(hccls, "HudModelWeapon"));
-				if (!isHudWeapon)
 					continue;
 				ModelNameResult hudModel;
 				ReadEntityModelName(hud, &hudModel);

@@ -148,11 +148,14 @@ uint64_t ResolveCurrentWeaponProfileOwner(CEntityInstance* ent, uint32_t weaponH
 
 } // namespace
 
-CosmeticRecordedWeapon* CosmeticOverrideSystem::ObserveRecordedWeapon(CEntityInstance* ent, uint64_t owner, int definition) {
+CosmeticRecordedWeapon* CosmeticOverrideSystem::ObserveRecordedWeapon(CEntityInstance* ent, unsigned char* itemView, uint64_t econXuid, uint64_t owner, int definition) {
+    if (!ent || !itemView || !CanRemoveCosmeticLocalAttributes()) return nullptr;
     WeaponEconRead econ;
+    econ.xuid = econXuid;
+    econ.itemView = itemView;
+    econ.liveDef = definition;
     CosmeticRecordedWeapon live;
-    if (!CanRemoveCosmeticLocalAttributes() || !ReadIdentity(ent, &econ)
-        || econ.liveDef != definition || !ReadWeaponSnapshot(ent, econ, &live)) return nullptr;
+    if (!ReadWeaponSnapshot(ent, econ, &live)) return nullptr;
     auto& saved = m_recordedWeapons[live.handle];
     const bool fresh = !saved.Matches(live.entity, live.handle, live.owner, live.definition);
     const bool changed = saved.Observe(live);
@@ -163,7 +166,7 @@ CosmeticRecordedWeapon* CosmeticOverrideSystem::ObserveRecordedWeapon(CEntityIns
     saved.dueFrame = 0;
     // Preserve the native material cooldown for a full-identity survivor across seeks.
     if (saved.lastCompositeFrame)
-        m_lastCompositeFrameByIdx[ent->GetHandle().GetEntryIndex()] = saved.lastCompositeFrame;
+        m_lastCompositeFrameByIdx[SOURCESDK::CS2::CBaseHandle(live.handle).GetEntryIndex()] = saved.lastCompositeFrame;
     if ((fresh || changed) && MvmDebugLog_Active()) {
         const auto& o = g_clientDllOffsets;
         MvmDebugLog_Linef("cosmetics.weapon.recorded", "observe handle=%u entity=%p item=%p def=%d fresh=%d changed=%d original={paint=%u seedBits=0x%08x network=0x%x local=0x%x mesh=%llu} offsets={local=0x%llx network=0x%llx value=0x%llx}",
@@ -193,7 +196,7 @@ void CosmeticOverrideSystem::MarkRecordedWeaponRestores(uint64_t owner, int defi
 
 void CosmeticOverrideSystem::RunRecordedWeaponRestores() {
     m_weaponMaterialBusy = false;
-    if (!InDemoContext() || !g_cosmeticsOffsetsOk || m_seekSettleFrames || !m_meshSwapStable
+    if (m_recordedWeapons.empty() || !InDemoContext() || !g_cosmeticsOffsetsOk || m_seekSettleFrames || !m_meshSwapStable
         || !g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex) return;
     const auto& o = g_clientDllOffsets;
     const bool paused = g_pEngineToClient && g_pEngineToClient->GetDemoFile()

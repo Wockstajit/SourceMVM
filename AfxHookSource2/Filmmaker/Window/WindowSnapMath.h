@@ -40,44 +40,61 @@ struct StandardResolution {
 
 // Standard sizes worth landing exactly on, grouped by the ratio they belong to. Only sizes people
 // actually name -- a longer list makes the snap feel random rather than helpful.
+inline constexpr StandardResolution kWindowSnapTable[] = {
+	// 16:9
+	{ 1280,  720, "720p"        },
+	{ 1600,  900, "900p"        },
+	{ 1920, 1080, "1080p"       },
+	{ 2560, 1440, "1440p"       },
+	{ 3840, 2160, "4K UHD"      },
+	// 16:10
+	{ 1280,  800, "16:10"       },
+	{ 1680, 1050, "16:10"       },
+	{ 1920, 1200, "16:10"       },
+	{ 2560, 1600, "16:10"       },
+	// 4:3
+	{ 1024,  768, "XGA"         },
+	{ 1280,  960, "4:3"         },
+	{ 1600, 1200, "UXGA"        },
+	// 5:4
+	{ 1280, 1024, "SXGA"        },
+	// 3:2
+	{ 1620, 1080, "3:2"         },
+	{ 2160, 1440, "3:2"         },
+	// ultrawide
+	{ 2560, 1080, "UW-FHD"      },
+	{ 3440, 1440, "UW-QHD"      },
+	// cinema
+	{ 1998, 1080, "DCI flat"    },
+	{ 2048,  858, "DCI scope"   },
+	{ 1920,  804, "2.39:1 HD"   },
+	{ 3840, 1608, "2.39:1 UHD"  },
+	{ 1920,  960, "2:1 HD"      },
+	{ 2560, 1280, "2:1 QHD"     },
+	// square / vertical
+	{ 1080, 1080, "1:1"         },
+	{ 1080, 1920, "9:16"        },
+};
+inline constexpr std::size_t kWindowSnapTableCount = sizeof(kWindowSnapTable) / sizeof(kWindowSnapTable[0]);
+
 inline const StandardResolution* WindowSnap_Table(std::size_t& outCount) {
-	static const StandardResolution kTable[] = {
-		// 16:9
-		{ 1280,  720, "720p"        },
-		{ 1600,  900, "900p"        },
-		{ 1920, 1080, "1080p"       },
-		{ 2560, 1440, "1440p"       },
-		{ 3840, 2160, "4K UHD"      },
-		// 16:10
-		{ 1280,  800, "16:10"       },
-		{ 1680, 1050, "16:10"       },
-		{ 1920, 1200, "16:10"       },
-		{ 2560, 1600, "16:10"       },
-		// 4:3
-		{ 1024,  768, "XGA"         },
-		{ 1280,  960, "4:3"         },
-		{ 1600, 1200, "UXGA"        },
-		// 5:4
-		{ 1280, 1024, "SXGA"        },
-		// 3:2
-		{ 1620, 1080, "3:2"         },
-		{ 2160, 1440, "3:2"         },
-		// ultrawide
-		{ 2560, 1080, "UW-FHD"      },
-		{ 3440, 1440, "UW-QHD"      },
-		// cinema
-		{ 1998, 1080, "DCI flat"    },
-		{ 2048,  858, "DCI scope"   },
-		{ 1920,  804, "2.39:1 HD"   },
-		{ 3840, 1608, "2.39:1 UHD"  },
-		{ 1920,  960, "2:1 HD"      },
-		{ 2560, 1280, "2:1 QHD"     },
-		// square / vertical
-		{ 1080, 1080, "1:1"         },
-		{ 1080, 1920, "9:16"        },
-	};
-	outCount = sizeof(kTable) / sizeof(kTable[0]);
-	return kTable;
+	outCount = kWindowSnapTableCount;
+	return kWindowSnapTable;
+}
+
+// Precomputed AspectRatioEntry* per constant kWindowSnapTable row so WindowSnap_Solve does not
+// re-run 25 AspectRatio_Match() calls (500 std::log()s + 25 GCDs) on every WM_SIZING pixel step.
+inline const AspectRatioEntry* const* WindowSnap_EntryMap() {
+	static const struct EntryMap {
+		const AspectRatioEntry* entries[kWindowSnapTableCount];
+		EntryMap() {
+			for (std::size_t i = 0; i < kWindowSnapTableCount; ++i) {
+				const AspectMatch m = AspectRatio_Match(kWindowSnapTable[i].width, kWindowSnapTable[i].height);
+				entries[i] = m.valid ? m.entry : nullptr;
+			}
+		}
+	} s_map;
+	return s_map.entries;
 }
 
 // Base pull toward a standard resolution, in pixels of summed width+height error. Scaled with the
@@ -139,14 +156,14 @@ inline SnapResult WindowSnap_Solve(int width, int height, SnapAxis axis,
 	if (snapResolution) {
 		std::size_t count = 0;
 		const StandardResolution* table = WindowSnap_Table(count);
+		const AspectRatioEntry* const* entryMap = WindowSnap_EntryMap();
 		const StandardResolution* best = nullptr;
 		int bestDistance = 0;
 		const int pull = WindowSnap_ResolutionPull(out.width);
 		for (std::size_t i = 0; i < count; ++i) {
 			// Only consider standard sizes of the SAME named ratio, so a 2.39:1 drag can never be
 			// yanked onto a 16:9 resolution just because the pixel counts happen to be close.
-			const AspectMatch entryMatch = AspectRatio_Match(table[i].width, table[i].height);
-			if (!entryMatch.valid || entryMatch.entry != match.entry)
+			if (entryMap[i] != match.entry)
 				continue;
 			const int dw = table[i].width - out.width;
 			const int dh = table[i].height - out.height;

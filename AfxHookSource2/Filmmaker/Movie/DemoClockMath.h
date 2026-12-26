@@ -53,7 +53,12 @@ struct FractionalDemoClock {
 			offset = std::floor(rel + kBoundarySlack);
 			learned = true;
 		}
-		return clientTicks - offset;
+		const double result = clientTicks - offset;
+		// Right after a seek while paused, the client clock can stay stuck on the pre-seek tick
+		// within kRelearnTicks; fall back to the authoritative whole tick when >2 ticks stale.
+		if (paused && std::fabs(result - (double)tick) > 2.0)
+			return (double)tick;
+		return result;
 	}
 	void Reset() { learned = false; offset = 0.0; }
 };

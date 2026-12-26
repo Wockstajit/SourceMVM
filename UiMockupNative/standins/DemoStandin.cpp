@@ -262,6 +262,7 @@ void Tick(Model& m, float dt) {
 	}
 	UpdateCamera(m);
 	SyncTimeline(m);
+	SyncSceneKeys(m);
 }
 
 } // namespace Mock

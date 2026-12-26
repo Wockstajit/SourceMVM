@@ -31,6 +31,11 @@ contextBridge.exposeInMainWorld('sourceMvm', {
     return () => ipcRenderer.removeListener('blender:progress', listener);
   },
   launchCs2: (settings) => ipcRenderer.invoke('cs2:launch', settings),
+  onCs2StateChanged: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('cs2:state-changed', listener);
+    return () => ipcRenderer.removeListener('cs2:state-changed', listener);
+  },
   onCs2StartupExit: (callback) => {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on('cs2-startup-exit', listener);
@@ -55,7 +60,7 @@ contextBridge.exposeInMainWorld('sourceMvm', {
     ipcRenderer.on('ffmpeg-status', listener);
     return () => ipcRenderer.removeListener('ffmpeg-status', listener);
   },
-  getDlssStatus: () => ipcRenderer.invoke('dlss:status'),
+  getDlssStatus: (options) => ipcRenderer.invoke('dlss:status', options),
   detectDlss: () => ipcRenderer.invoke('dlss:detect'),
   chooseDlssPayload: () => ipcRenderer.invoke('dlss:choose-payload'),
   chooseReShade: () => ipcRenderer.invoke('dlss:choose-reshade'),

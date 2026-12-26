@@ -3,7 +3,6 @@
 #include "DemoProjectPath.h"
 
 #include "../Debug/MvmDebugLog.h"
-#include "../Config/PracticeSessionFlag.h" // a practice session writes nothing
 #include "../Platform/AtomicFile.h"
 #include "../Platform/JsonBuilder.h"
 #include "../Platform/JsonParser.h"
@@ -14,8 +13,8 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
-#include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Filmmaker {
@@ -25,7 +24,31 @@ namespace fs = std::filesystem;
 
 std::mutex g_mutex;
 ProjectIndex g_index;
+std::unordered_map<std::wstring, size_t> g_indexByPath; // lowercase demoPath -> g_index.entries index
 bool g_indexLoaded = false;
+bool g_indexDirty = false; // changed since the last save that worked: a failed save is tried again
+
+std::wstring LowerWide(const std::wstring& s) {
+	std::wstring out;
+	out.resize(s.size());
+	for (size_t i = 0; i < s.size(); ++i)
+		out[i] = (wchar_t)towlower(s[i]);
+	return out;
+}
+
+void RebuildIndexMapLocked() {
+	g_indexByPath.clear();
+	g_indexByPath.reserve(g_index.entries.size());
+	for (size_t i = 0; i < g_index.entries.size(); ++i)
+		g_indexByPath.emplace(LowerWide(g_index.entries[i].demoPath), i);
+}
+
+ProjectIndexEntry* FindIndexEntryLocked(const std::wstring& demoPath) {
+	auto it = g_indexByPath.find(LowerWide(demoPath));
+	if (it != g_indexByPath.end() && it->second < g_index.entries.size())
+		return &g_index.entries[it->second];
+	return nullptr;
+}
 
 std::wstring TrailingSlash(std::wstring path) {
 	if (!path.empty() && path.back() != L'\\' && path.back() != L'/')
@@ -46,24 +69,40 @@ std::wstring IndexPath(const std::wstring& root) {
 
 bool FileExists(const std::wstring& path) {
 	if (path.empty()) return false;
-	std::error_code ec;
-	return fs::is_regular_file(fs::path(path), ec);
+	const DWORD a = GetFileAttributesW(path.c_str());
+	return a != INVALID_FILE_ATTRIBUTES && 0 == (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool ReadFileBytes(const fs::path& path, std::string& out) {
+	std::ifstream in(path, std::ios::binary | std::ios::ate);
+	if (!in) return false;
+	const std::streamoff sz = in.tellg();
+	if (sz < 0) return false;
+	out.resize((size_t)sz);
+	if (sz > 0) {
+		in.seekg(0, std::ios::beg);
+		if (!in.read(out.data(), sz)) {
+			out.clear();
+			return false;
+		}
+	}
+	return true;
 }
 
 void LoadIndexLocked(const std::wstring& root) {
 	if (g_indexLoaded) return;
 	g_indexLoaded = true;
 	g_index = {};
-	std::ifstream in(IndexPath(root), std::ios::binary);
-	if (!in) return;
-	std::ostringstream buf;
-	buf << in.rdbuf();
+	g_indexByPath.clear();
+	std::string text;
+	if (!ReadFileBytes(IndexPath(root), text)) return;
 	JsonValue rootJson;
-	if (!JsonParse(buf.str(), rootJson) || rootJson.type != JsonValue::Type::Object) return;
+	if (!JsonParse(text, rootJson) || rootJson.type != JsonValue::Type::Object) return;
 	if (const JsonValue* version = rootJson.Find("version"))
 		g_index.version = version->AsInt(1);
 	const JsonValue* entries = rootJson.Find("entries");
 	if (!entries || entries->type != JsonValue::Type::Array) return;
+	g_index.entries.reserve(entries->arr.size());
 	for (const JsonValue& item : entries->arr) {
 		if (item.type != JsonValue::Type::Object) continue;
 		const JsonValue* demoPath = item.Find("demoPath");
@@ -81,6 +120,7 @@ void LoadIndexLocked(const std::wstring& root) {
 		if (!entry.demoPath.empty() && !entry.folderName.empty())
 			g_index.entries.push_back(std::move(entry));
 	}
+	RebuildIndexMapLocked();
 }
 
 bool SaveIndexLocked(const std::wstring& root) {
@@ -115,19 +155,10 @@ std::string ProjectInfoJson(ProjectGame game, const std::wstring& demoPath) {
 	return json.Str();
 }
 
-bool ReadFileBytes(const fs::path& path, std::string& out) {
-	std::ifstream in(path, std::ios::binary);
-	if (!in) return false;
-	std::ostringstream buf;
-	buf << in.rdbuf();
-	out = buf.str();
-	return true;
-}
-
 // Temp file in the same folder, flushed, then renamed over the target.
-bool WriteFileAtomic(const fs::path& target, const std::string& bytes) {
+bool WriteFileAtomic(const fs::path& target, const std::string& bytes, bool invalidatePathCache) {
 	const bool published = ::Filmmaker::WriteFileAtomic(target.wstring(), bytes) == ERROR_SUCCESS;
-	if (published) InvalidateDemoProjectPathCache();
+	if (published && invalidatePathCache) InvalidateDemoProjectPathCache();
 	return published;
 }
 
@@ -168,16 +199,39 @@ bool WriteProjectFileLocked(const fs::path& dir, ProjectGame game, const std::ws
 	ProjectFile file;
 	LoadContainerLocked(target, game, file);
 	SetProjectSection(file, kProjectFileInfoTag, ProjectInfoJson(game, demoPath));
-	return WriteFileAtomic(target, EncodeProjectFile(file));
+	return WriteFileAtomic(target, EncodeProjectFile(file), true);
 }
 
 std::wstring EnsureDirectoryLocked(ProjectGame game, const std::wstring& demoPath, std::wstring& rootOut) {
 	rootOut = DemoProjectStore_Root();
 	if (rootOut.empty() || demoPath.empty()) return {};
 	LoadIndexLocked(rootOut);
-	const std::wstring folder = AllocateFolderName(g_index, game, demoPath);
-	UpsertIndexEntry(g_index, game, demoPath, folder);
-	if (!SaveIndexLocked(rootOut)) return {};
+	std::wstring folder;
+	bool indexChanged = g_indexDirty;
+	if (ProjectIndexEntry* existing = FindIndexEntryLocked(demoPath)) {
+		if (existing->game == game && !existing->folderName.empty()) {
+			folder = existing->folderName;
+			if (existing->demoPath != demoPath) {
+				existing->demoPath = demoPath;
+				indexChanged = true;
+			}
+		} else {
+			folder = AllocateFolderName(g_index, game, demoPath);
+			existing->game = game;
+			existing->folderName = folder;
+			existing->demoPath = demoPath;
+			indexChanged = true;
+		}
+	} else {
+		folder = AllocateFolderName(g_index, game, demoPath);
+		if (UpsertIndexEntry(g_index, game, demoPath, folder)) {
+			indexChanged = true;
+			g_indexByPath[LowerWide(demoPath)] = g_index.entries.size() - 1;
+		}
+	}
+	g_indexDirty = indexChanged;
+	if (indexChanged && !SaveIndexLocked(rootOut)) return {};
+	g_indexDirty = false;
 	const fs::path dir = fs::path(rootOut) / L"demos" / ProjectGameDir(game) / folder;
 	// The folder IS the project once it has a container: the scanner keys on project.mvm,
 	// so it must exist even when only generated caches have been written so far.
@@ -189,9 +243,12 @@ std::wstring EnsureDirectoryLocked(ProjectGame game, const std::wstring& demoPat
 } // namespace
 
 std::wstring DemoProjectStore_Root() {
-	const std::wstring hlae = RoamingHlae();
-	if (hlae.empty()) return {};
-	return TrailingSlash(hlae) + L"source_mvm";
+	static const std::wstring s_root = []() -> std::wstring {
+		const std::wstring hlae = RoamingHlae();
+		if (hlae.empty()) return {};
+		return TrailingSlash(hlae) + L"source_mvm";
+	}();
+	return s_root;
 }
 
 std::wstring DemoProjectStore_ProjectDirectory(ProjectGame game, const std::wstring& demoPath) {
@@ -199,7 +256,7 @@ std::wstring DemoProjectStore_ProjectDirectory(ProjectGame game, const std::wstr
 	const std::wstring root = DemoProjectStore_Root();
 	if (root.empty() || demoPath.empty()) return {};
 	LoadIndexLocked(root);
-	if (const ProjectIndexEntry* entry = FindIndexEntry(g_index, demoPath)) {
+	if (const ProjectIndexEntry* entry = FindIndexEntryLocked(demoPath)) {
 		if (entry->game == game)
 			return (fs::path(root) / L"demos" / ProjectGameDir(game) / entry->folderName).wstring();
 	}
@@ -242,13 +299,11 @@ std::wstring DemoProjectStore_EnsureProjectFile(ProjectGame game, const std::wst
 bool DemoProjectStore_ReadSection(ProjectGame game, const std::wstring& demoPath,
 	ProjectSection section, std::string& payload) {
 	payload.clear();
-	// A practice session starts every demo empty: nothing the user saved for it is read.
-	if (PracticeSession_Active()) return false;
 	std::lock_guard<std::mutex> lock(g_mutex);
 	const std::wstring root = DemoProjectStore_Root();
 	if (root.empty() || demoPath.empty()) return false;
 	LoadIndexLocked(root);
-	const ProjectIndexEntry* entry = FindIndexEntry(g_index, demoPath);
+	const ProjectIndexEntry* entry = FindIndexEntryLocked(demoPath);
 	if (!entry || entry->game != game) return false;
 	const fs::path file = fs::path(root) / L"demos" / ProjectGameDir(game) / entry->folderName
 		/ kProjectFileName;
@@ -269,19 +324,20 @@ bool DemoProjectStore_ReadSection(ProjectGame game, const std::wstring& demoPath
 
 bool DemoProjectStore_WriteSection(ProjectGame game, const std::wstring& demoPath,
 	ProjectSection section, const std::string& payload) {
-	// A practice session keeps its edits in memory. Reported as written, so no module holds
-	// them back to retry later (SceneKeys would, on shutdown).
-	if (PracticeSession_Active()) return true;
 	std::lock_guard<std::mutex> lock(g_mutex);
 	std::wstring root;
 	const std::wstring dir = EnsureDirectoryLocked(game, demoPath, root);
 	if (dir.empty()) return false;
 	const fs::path target = fs::path(dir) / kProjectFileName;
+	const bool existed = FileExists(target.wstring());
 	ProjectFile file;
 	LoadContainerLocked(target, game, file);
-	SetProjectSection(file, kProjectFileInfoTag, ProjectInfoJson(game, demoPath));
+	const std::string infoJson = ProjectInfoJson(game, demoPath);
+	const ProjectFileSection* prevInfo = FindProjectSection(file, kProjectFileInfoTag);
+	const bool infoChanged = !existed || !prevInfo || prevInfo->payload != infoJson;
+	SetProjectSection(file, kProjectFileInfoTag, infoJson);
 	SetProjectSection(file, ProjectSectionTag(section), payload);
-	if (!WriteFileAtomic(target, EncodeProjectFile(file))) {
+	if (!WriteFileAtomic(target, EncodeProjectFile(file), infoChanged)) {
 		MvmDebugLog_LinefAlways("project.store", "could not write %s",
 			WideToUtf8(target.wstring()).c_str());
 		return false;
@@ -346,6 +402,7 @@ void DemoProjectStore_NoteRenamed(ProjectGame game, const std::wstring& oldPath,
 	const fs::path live = fs::exists(to, ec) ? to : from;
 	if (fs::exists(live, ec))
 		WriteProjectFileLocked(live, game, newPath);
+	RebuildIndexMapLocked();
 	SaveIndexLocked(root);
 }
 

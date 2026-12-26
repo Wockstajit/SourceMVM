@@ -67,6 +67,12 @@ std::wstring FindCsgoPortHelper() {
 	if (const wchar_t* env = _wgetenv(L"MIRV_FILMMAKER_CSGOPORT")) {
 		if (*env && fs::exists(env)) return env;
 	}
+	static std::mutex s_mx;
+	static bool s_probed = false;
+	static std::wstring s_cached;
+	std::lock_guard<std::mutex> lock(s_mx);
+	if (s_probed) return s_cached;
+
 	HMODULE self = nullptr;
 	if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 			reinterpret_cast<LPCWSTR>(&FindCsgoPortHelper), &self) && self) {
@@ -74,12 +80,15 @@ std::wstring FindCsgoPortHelper() {
 		if (GetModuleFileNameW(self, buf, MAX_PATH) > 0) {
 			fs::path dir = fs::path(buf).parent_path();
 			fs::path cand = dir / L"FilmmakerDemoCsgoPort" / L"FilmmakerDemoCsgoPort.exe";
-			if (fs::exists(cand)) return cand.wstring();
-			cand = dir / L"FilmmakerDemoCsgoPort.exe";
-			if (fs::exists(cand)) return cand.wstring();
+			if (fs::exists(cand)) s_cached = cand.wstring();
+			else {
+				cand = dir / L"FilmmakerDemoCsgoPort.exe";
+				if (fs::exists(cand)) s_cached = cand.wstring();
+			}
 		}
 	}
-	return {};
+	s_probed = true;
+	return s_cached;
 }
 
 std::wstring QuoteArg(const std::wstring& s) {
@@ -122,10 +131,11 @@ std::string ExtractHelperError(const std::string& stdoutStr, const char* fallbac
 	return first.empty() ? std::string(fallback) : first;
 }
 
-bool RunHelperProcess(const std::wstring& exe, const std::wstring& args, std::string& outStdout, DWORD& outExitCode) {
+bool RunHelperProcess(const std::wstring& exe, const std::wstring& args, std::string& outStdout, DWORD& outExitCode,
+		const std::atomic<bool>* cancel = nullptr) {
 	outStdout.clear();
 	outExitCode = 1;
-	if (g_shuttingDown.load(std::memory_order_relaxed)) return false;
+	if (g_shuttingDown.load(std::memory_order_relaxed) || (cancel && cancel->load(std::memory_order_relaxed))) return false;
 
 	SECURITY_ATTRIBUTES sa{};
 	sa.nLength = sizeof(sa);
@@ -201,11 +211,12 @@ bool RunHelperProcess(const std::wstring& exe, const std::wstring& args, std::st
 	char chunk[4096];
 	DWORD got = 0;
 	constexpr size_t kMaxStdout = 2 * 1024 * 1024;
-	// Poll, so a helper that stops writing without exiting is still ended at the time limit.
+	// Drain pipe BEFORE waiting on the process handle so a verbose child never stalls on a full
+	// pipe buffer, and honour cancel / shutdown immediately by terminating the job object.
 	const ULONGLONG start = GetTickCount64();
 	bool timedOut = false;
-	for (;;) {
-		const bool exited = WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0;
+	bool cancelled = false;
+	auto drainPipe = [&]() {
 		DWORD avail = 0;
 		while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0
 			&& ReadFile(rd, chunk, sizeof(chunk), &got, nullptr) && got > 0) {
@@ -214,7 +225,19 @@ bool RunHelperProcess(const std::wstring& exe, const std::wstring& args, std::st
 				outStdout.append(chunk, take);
 			}
 		}
-		if (exited) break;
+	};
+	for (;;) {
+		drainPipe();
+		if (g_shuttingDown.load(std::memory_order_relaxed) || (cancel && cancel->load(std::memory_order_relaxed))) {
+			cancelled = true;
+			TerminateJobObject(job, 1);
+			WaitForSingleObject(pi.hProcess, 2000);
+			break;
+		}
+		if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
+			drainPipe();
+			break;
+		}
 		if (GetTickCount64() - start > kDemoConvertTimeoutMs) {
 			timedOut = true;
 			TerminateJobObject(job, 1);
@@ -234,7 +257,7 @@ bool RunHelperProcess(const std::wstring& exe, const std::wstring& args, std::st
 	CloseHandle(pi.hThread);
 	CloseHandle(pi.hProcess);
 	CloseHandle(job);
-	return !g_shuttingDown.load(std::memory_order_relaxed);
+	return !cancelled && !g_shuttingDown.load(std::memory_order_relaxed);
 }
 
 struct TargetMapOption {
@@ -351,16 +374,26 @@ struct TargetPicture {
 	std::string error;
 };
 
+constexpr size_t kPicCacheMaxEntries = 6;
 std::mutex g_picCacheMx;
-std::map<std::pair<std::string, std::string>, std::shared_ptr<TargetPicture>> g_picCache;
+using PicCacheKey = std::pair<std::string, std::string>;
+std::map<PicCacheKey, std::shared_ptr<TargetPicture>> g_picCache;
+std::vector<PicCacheKey> g_picCacheLru;
+
+void TouchPicCacheLocked(const PicCacheKey& key) {
+	g_picCacheLru.erase(std::remove(g_picCacheLru.begin(), g_picCacheLru.end(), key), g_picCacheLru.end());
+	g_picCacheLru.push_back(key);
+}
 
 std::shared_ptr<TargetPicture> FindCachedTargetPicture(const std::string& map, const std::string& addon, bool needView) {
 	std::lock_guard<std::mutex> lock(g_picCacheMx);
-	auto it = g_picCache.find({ map, addon });
+	const PicCacheKey key{ map, addon };
+	auto it = g_picCache.find(key);
 	if (it == g_picCache.end() || !it->second || !it->second->error.empty() || !it->second->align.Valid())
 		return nullptr;
 	if (needView && !it->second->view.Valid())
 		return nullptr;
+	TouchPicCacheLocked(key);
 	return it->second;
 }
 
@@ -368,8 +401,10 @@ std::shared_ptr<TargetPicture> BuildTargetPicture(const std::string& map, const 
 	std::shared_ptr<TargetPicture> cached;
 	{
 		std::lock_guard<std::mutex> lock(g_picCacheMx);
-		auto it = g_picCache.find({ map, addon });
+		const PicCacheKey key{ map, addon };
+		auto it = g_picCache.find(key);
 		if (it != g_picCache.end() && it->second && it->second->error.empty() && it->second->align.Valid()) {
+			TouchPicCacheLocked(key);
 			if (!needView || it->second->view.Valid()) return it->second;
 			cached = it->second;
 		}
@@ -394,8 +429,13 @@ std::shared_ptr<TargetPicture> BuildTargetPicture(const std::string& map, const 
 		pic->error = "Target map has no walkable floor geometry.";
 	} else {
 		std::lock_guard<std::mutex> lock(g_picCacheMx);
-		if (g_picCache.size() >= 64) g_picCache.clear();
-		g_picCache[{ map, addon }] = pic;
+		const PicCacheKey key{ map, addon };
+		while (g_picCache.size() >= kPicCacheMaxEntries && !g_picCacheLru.empty()) {
+			g_picCache.erase(g_picCacheLru.front());
+			g_picCacheLru.erase(g_picCacheLru.begin());
+		}
+		g_picCache[key] = pic;
+		TouchPicCacheLocked(key);
 	}
 	return pic;
 }
@@ -465,7 +505,7 @@ struct ProbeResult {
 	FloorRaster raster;
 };
 
-ProbeResult RunLegacyProbe(const std::wstring& demoPath) {
+ProbeResult RunLegacyProbe(const std::wstring& demoPath, const std::atomic<bool>* cancel) {
 	ProbeResult r;
 	const std::wstring exe = FindCsgoPortHelper();
 	if (exe.empty()) {
@@ -485,7 +525,7 @@ ProbeResult RunLegacyProbe(const std::wstring& demoPath) {
 		std::wstring args = L"-in " + QuoteArg(demoPath) + L" -probe-paths " + QuoteArg(probeFile.wstring()) + L" -json";
 		std::string stdoutStr;
 		DWORD exitCode = 1;
-		if (!RunHelperProcess(exe, args, stdoutStr, exitCode) || exitCode != 0) {
+		if (!RunHelperProcess(exe, args, stdoutStr, exitCode, cancel) || exitCode != 0) {
 			r.error = ExtractHelperError(stdoutStr, "Failed to scan CS:GO demo paths");
 			return r;
 		}
@@ -638,7 +678,8 @@ bool WriteCachedCollision(const std::string& map, const std::string& addon, cons
 	return !payload->bad() && static_cast<bool>(collision);
 }
 
-ConvertResult RunConvertJob(std::wstring original, std::string map, std::string addon, Alignment align) {
+ConvertResult RunConvertJob(std::wstring original, std::string map, std::string addon, Alignment align,
+		const std::atomic<bool>* cancel) {
 	ConvertResult r;
 	r.original = original;
 	const std::wstring exe = FindCsgoPortHelper();
@@ -720,7 +761,7 @@ ConvertResult RunConvertJob(std::wstring original, std::string map, std::string 
 
 	std::string stdoutStr;
 	DWORD exitCode = 1;
-	const bool helperRan = RunHelperProcess(exe, args.str(), stdoutStr, exitCode);
+	const bool helperRan = RunHelperProcess(exe, args.str(), stdoutStr, exitCode, cancel);
 	fs::remove(collisionPath, ec);
 	if (!helperRan || exitCode != 0 || !fs::exists(outPath, ec)) {
 		r.error = ExtractHelperError(stdoutStr, "CS:GO demo conversion failed");
@@ -760,11 +801,14 @@ struct State {
 	std::atomic<bool> cancel{false};
 
 	int checkingIndex = -1;
+	bool previewDirty = false;
+	bool idleCleaned = true;
 	std::future<std::vector<TargetMapOption>> mapsJob;
 	std::future<ProbeResult> probeJob;
 	std::future<MapCheck> mapJob;
 	std::future<ConvertResult> convertJob;
 	std::future<std::pair<AltEnvironment::MapInfo, std::string>> resolveJob;
+	std::future<std::string> previewJob;
 	std::atomic<uint64_t> version{1};
 };
 
@@ -777,13 +821,30 @@ void Bump() {
 	S().version.fetch_add(1, std::memory_order_relaxed);
 }
 
+void StartPreviewJobIfNeeded() {
+	auto& s = S();
+	if (!s.open || !s.previewDirty || s.previewJob.valid()) return;
+	if (!s.targetPic || !s.targetPic->view.Valid()) { s.previewDirty = false; return; }
+	s.previewDirty = false;
+	auto pic = s.targetPic;
+	auto paths = s.paths;
+	const Alignment align = s.align;
+	s.previewJob = std::async(std::launch::async, [pic = std::move(pic), paths = std::move(paths), align]() {
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+		static const std::vector<Vec3> empty;
+		const auto& feet = paths ? paths->feet : empty;
+		return RenderCompositePreviewPng(*pic, feet, align);
+	});
+}
+
 void RefreshPreview() {
 	auto& s = S();
 	if (!s.targetPic || !s.targetPic->view.Valid()) return;
 	static const std::vector<Vec3> empty;
 	const auto& feet = s.paths ? s.paths->feet : empty;
 	s.fitPercent = FloorMatch(s.targetPic->align, feet, s.align);
-	PublishPreviewPng(RenderCompositePreviewPng(*s.targetPic, feet, s.align));
+	s.previewDirty = true;
+	StartPreviewJobIfNeeded();
 }
 
 void SelectMap(int index) {
@@ -845,13 +906,31 @@ template <class T> bool Ready(const std::future<T>& f) {
 }
 
 bool HasJobs(const State& s) {
-	return s.mapsJob.valid() || s.probeJob.valid() || s.mapJob.valid() || s.convertJob.valid() || s.resolveJob.valid();
+	return s.mapsJob.valid() || s.probeJob.valid() || s.mapJob.valid() || s.convertJob.valid()
+		|| s.resolveJob.valid() || s.previewJob.valid();
+}
+
+void ReleaseIdleBuffers(State& s) {
+	if (s.paths) s.paths.reset();
+	if (s.targetPic) s.targetPic.reset();
+	if (!s.maps.empty()) { s.maps.clear(); s.maps.shrink_to_fit(); }
+	if (!s.mapsToCheck.empty()) { s.mapsToCheck.clear(); s.mapsToCheck.shrink_to_fit(); }
+	{
+		std::lock_guard<std::mutex> lock(g_imgMx);
+		if (!g_previewPng.empty()) { g_previewPng.clear(); g_previewPng.shrink_to_fit(); }
+	}
+	{
+		std::lock_guard<std::mutex> lock(g_picCacheMx);
+		g_picCache.clear();
+		g_picCacheLru.clear();
+	}
 }
 
 void StartPicker(const std::wstring& demoPath) {
 	auto& s = S();
 	const auto header = ReadDemoHeader(demoPath);
 	s.open = true;
+	s.idleCleaned = false;
 	++s.session;
 	s.legacy = header.isCsgo;
 	s.demoPath = demoPath;
@@ -874,7 +953,7 @@ void StartPicker(const std::wstring& demoPath) {
 			return ScanTargetMaps(header.map, header.addons, header.isCsgo);
 		});
 		s.probeJob = std::async(std::launch::async, [demoPath, legacy = s.legacy, &cancel = s.cancel] {
-			return legacy ? RunLegacyProbe(demoPath) : RunNativeProbe(demoPath, &cancel);
+			return legacy ? RunLegacyProbe(demoPath, &cancel) : RunNativeProbe(demoPath, &cancel);
 		});
 	}
 	Bump();
@@ -907,7 +986,18 @@ void DemoCsgoPort_Close() {
 	s.requestedDemo.clear();
 	if (!s.open) return;
 	s.open = false;
+	s.previewDirty = false;
 	s.cancel = true;
+	s.mapsToCheck.clear();
+	{
+		std::lock_guard<std::mutex> lock(g_imgMx);
+		g_previewPng.clear();
+		g_previewPng.shrink_to_fit();
+	}
+	if (!HasJobs(s)) {
+		ReleaseIdleBuffers(s);
+		s.idleCleaned = true;
+	}
 	Bump();
 }
 
@@ -1025,8 +1115,8 @@ bool DemoCsgoPort_HandleCommand(const std::string& line) {
 		s.converting = true;
 		s.error.clear();
 		if (s.legacy) {
-			s.convertJob = std::async(std::launch::async, [orig = s.demoPath, info = m.info, al = s.align] {
-				return RunConvertJob(orig, info.map, info.addon, al);
+			s.convertJob = std::async(std::launch::async, [orig = s.demoPath, info = m.info, al = s.align, &cancel = s.cancel] {
+				return RunConvertJob(orig, info.map, info.addon, al, &cancel);
 			});
 		} else {
 			s.resolveJob = std::async(std::launch::async, [info = m.info]() mutable {
@@ -1129,6 +1219,22 @@ void DemoCsgoPort_Tick() {
 			}
 		}
 	}
+	if (Ready(s.previewJob)) {
+		std::string png = s.previewJob.get();
+		if (s.open && !png.empty()) {
+			PublishPreviewPng(std::move(png));
+			Bump();
+		}
+		if (s.open && s.previewDirty)
+			StartPreviewJobIfNeeded();
+	}
+	if (!s.open && s.requestedDemo.empty() && !HasJobs(s)) {
+		if (!s.idleCleaned) {
+			ReleaseIdleBuffers(s);
+			s.idleCleaned = true;
+		}
+		return;
+	}
 	if (!s.requestedDemo.empty() && !HasJobs(s)) {
 		auto path = std::exchange(s.requestedDemo, {});
 		StartPicker(path);
@@ -1151,10 +1257,8 @@ void DemoCsgoPort_Shutdown() {
 	if (s.mapJob.valid()) s.mapJob.wait();
 	if (s.convertJob.valid()) s.convertJob.wait();
 	if (s.resolveJob.valid()) s.resolveJob.wait();
-	{
-		std::lock_guard<std::mutex> lock(g_picCacheMx);
-		g_picCache.clear();
-	}
+	if (s.previewJob.valid()) s.previewJob.wait();
+	ReleaseIdleBuffers(s);
 }
 
 } // namespace Filmmaker

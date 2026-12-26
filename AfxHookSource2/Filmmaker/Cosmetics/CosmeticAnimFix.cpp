@@ -51,12 +51,14 @@ size_t FindClientPattern(const char* pattern) {
 
 void* __fastcall Hook_BuildAnim(void* animCtx, void* modelKey, void** out1, void** out2) {
 	void* ret = g_origBuildAnim(animCtx, modelKey, out1, out2);
-	const unsigned long long callNo = g_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-	if (MvmDebugLog_Active() && callNo <= 32) {
-		MvmDebugLog_LinefAlways("knife.animfix.call",
-			"call=%llu out1=%p val1=%p out2=%p val2=%p ret=%p thread=%lu",
-			callNo, (void*)out1, out1 ? *out1 : nullptr, (void*)out2, out2 ? *out2 : nullptr,
-			ret, (unsigned long)GetCurrentThreadId());
+	if (MvmDebugLog_Active() && g_calls.load(std::memory_order_relaxed) < 32) {
+		const unsigned long long callNo = g_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (callNo <= 32) {
+			MvmDebugLog_LinefAlways("knife.animfix.call",
+				"call=%llu out1=%p val1=%p out2=%p val2=%p ret=%p thread=%lu",
+				callNo, (void*)out1, out1 ? *out1 : nullptr, (void*)out2, out2 ? *out2 : nullptr,
+				ret, (unsigned long)GetCurrentThreadId());
+		}
 	}
 	if (g_animFixOn) {
 		bool filled = false;

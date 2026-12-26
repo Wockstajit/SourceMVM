@@ -22,6 +22,7 @@ struct Pending {
 	float force[3] = {};
 };
 Pending g_pending[kMaxPending];
+int g_pendingCount = 0;
 
 bool Resolve() {
 	if (g_resolved) return g_apply != nullptr;
@@ -62,6 +63,7 @@ void RagdollWeaponArmPhysics_Queue(CEntityInstance* corpse, int userId,
 		if (!p.corpse && !target) target = &p;
 	}
 	if (!target) return;
+	if (!target->corpse) ++g_pendingCount;
 	target->corpse = corpse;
 	target->userId = userId;
 	std::memcpy(target->force, impulse.force, sizeof(target->force));
@@ -70,7 +72,7 @@ void RagdollWeaponArmPhysics_Queue(CEntityInstance* corpse, int userId,
 void RagdollWeaponArmPhysics_BeforeClientStage(int stage) {
 	// Verified stage order: 6 precedes stage-7 ragdoll updates and simulation.
 	// Waiting here also prevents applying impulses to a paused render-only frame.
-	if (stage != 6 || !g_apply) return;
+	if (stage != 6 || g_pendingCount == 0 || !g_apply) return;
 	for (auto& p : g_pending) {
 		if (!p.corpse) continue;
 		__try {
@@ -90,12 +92,21 @@ void RagdollWeaponArmPhysics_BeforeClientStage(int stage) {
 		}
 		p = Pending{};
 	}
+	g_pendingCount = 0;
 }
 
 void RagdollWeaponArmPhysics_Forget(CEntityInstance* entity) {
-	for (auto& p : g_pending) if (p.corpse == entity) p = Pending{};
+	if (g_pendingCount == 0) return;
+	for (auto& p : g_pending) {
+		if (p.corpse == entity) {
+			p = Pending{};
+			if (g_pendingCount > 0) --g_pendingCount;
+		}
+	}
 }
 void RagdollWeaponArmPhysics_Clear() {
+	if (g_pendingCount == 0) return;
 	for (auto& p : g_pending) p = Pending{};
+	g_pendingCount = 0;
 }
 } // namespace Filmmaker

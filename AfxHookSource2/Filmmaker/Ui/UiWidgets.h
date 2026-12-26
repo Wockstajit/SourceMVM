@@ -120,8 +120,8 @@ bool Segmented(const char* id, const Rect& r, const char* const* labels, int n, 
 // On/off switch drawn at the right end of r (vertically centred). Returns true when toggled.
 bool Switch(const char* id, const Rect& r, bool& on, bool enabled = true);
 
-// Horizontal slider on r. Drag, or click to jump; Ctrl+click types a value is left to the caller's
-// row (it owns the text). Returns true while the value changes.
+// Horizontal slider on r. A drag moves the value from where it is, wherever it is pressed (Shift: five
+// times finer); a click on the track sets the value there. Returns true when the value changed.
 struct SliderSpec {
 	float min = 0.0f, max = 1.0f;
 	float step = 0.0f;       // snap (0: continuous)
@@ -133,6 +133,9 @@ bool Slider(const char* id, const Rect& r, float& v, const SliderSpec& spec, boo
 Rect SliderTravel(const Rect& r);
 
 // The rows panels are made of: label column, control, value column.
+//
+// A slider row's value can be typed: double-click or Ctrl+click it. The number typed is v itself, in the
+// unit valueText shows, so give v in that unit (percent as 0..100, not 0..1).
 bool SliderRow(const char* id, Column& col, const char* label, float& v, const SliderSpec& spec, const char* valueText,
 	bool enabled = true);
 bool SwitchRow(const char* id, Column& col, const char* label, bool& on, const char* stateText = nullptr, bool enabled = true);

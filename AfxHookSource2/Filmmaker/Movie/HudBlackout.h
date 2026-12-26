@@ -31,6 +31,9 @@ namespace Filmmaker {
 // timeline/config state JSON for the Panorama side).
 bool HudBlackout_Active();
 
+// The first seconds of a blackout, while a note on screen says how to leave it.
+bool HudBlackout_HintShowing();
+
 void HudBlackout_Set(bool on);
 void HudBlackout_Toggle();
 

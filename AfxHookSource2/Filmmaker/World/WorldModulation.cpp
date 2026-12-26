@@ -41,6 +41,7 @@ struct MaterialTintSnapshot {
 	float* param = nullptr;
 	float authored[4] = { 1, 1, 1, 1 };
 	float applied[4] = { 1, 1, 1, 1 };
+	uint32_t lastRgbaKey = 0xFFFFFFFFu;
 };
 
 struct CharacterSheenSnapshot {
@@ -48,6 +49,7 @@ struct CharacterSheenSnapshot {
 	float* param = nullptr;
 	float authored[4] = { 1, 1, 1, 1 };
 	float applied[4] = { 1, 1, 1, 1 };
+	uint32_t lastRgbaKey = 0xFFFFFFFFu;
 };
 
 struct CharacterModelTintSnapshot {
@@ -77,8 +79,11 @@ struct Float4KeyHash {
 };
 struct AuthoredValue { float v[4]; };
 std::unordered_map<Float4Key, AuthoredValue, Float4KeyHash> g_appliedToAuthored;
+std::unordered_map<Float4Key, AuthoredValue, Float4KeyHash> g_sheenAppliedToAuthored;
+std::unordered_map<uint32_t, float> g_modelAmountAppliedToAuthored;
 
 Float4Key KeyOf(const float f[4]) { Float4Key k; std::memcpy(k.v, f, sizeof(k.v)); return k; }
+uint32_t FloatBits(float f) { uint32_t u; std::memcpy(&u, &f, sizeof(u)); return u; }
 
 void RememberApplied(const float applied[4], const float authored[4]) {
 	if (g_appliedToAuthored.size() > 8192) g_appliedToAuthored.clear(); // bounded; a fresh apply refills it
@@ -91,6 +96,31 @@ bool AuthoredForApplied(const float current[4], float out[4]) {
 	auto it = g_appliedToAuthored.find(KeyOf(current));
 	if (it == g_appliedToAuthored.end()) return false;
 	std::memcpy(out, it->second.v, sizeof(it->second.v));
+	return true;
+}
+
+void RememberSheenApplied(const float applied[4], const float authored[4]) {
+	if (g_sheenAppliedToAuthored.size() > 4096) g_sheenAppliedToAuthored.clear();
+	AuthoredValue a; std::memcpy(a.v, authored, sizeof(a.v));
+	g_sheenAppliedToAuthored[KeyOf(applied)] = a;
+}
+
+bool AuthoredForSheenApplied(const float current[4], float out[4]) {
+	auto it = g_sheenAppliedToAuthored.find(KeyOf(current));
+	if (it == g_sheenAppliedToAuthored.end()) return false;
+	std::memcpy(out, it->second.v, sizeof(it->second.v));
+	return true;
+}
+
+void RememberModelAmountApplied(float applied, float authored) {
+	if (g_modelAmountAppliedToAuthored.size() > 256) g_modelAmountAppliedToAuthored.clear();
+	g_modelAmountAppliedToAuthored[FloatBits(applied)] = authored;
+}
+
+bool AuthoredForModelAmountApplied(float current, float* out) {
+	auto it = g_modelAmountAppliedToAuthored.find(FloatBits(current));
+	if (it == g_modelAmountAppliedToAuthored.end()) return false;
+	*out = it->second;
 	return true;
 }
 int g_carriedSnapshots = 0;  // diagnostics: copies whose authored value was recovered
@@ -267,7 +297,7 @@ bool IsCharacterMaterial(const char* name) {
 // g_flModelTintAmount=0, which disables model tint, and armor/sleeves can light glossy lobes
 // through the separate g_flSheenTintColor. These are supported named parameters, not offsets.
 bool ApplyCharacterMaterialExtras(CMaterial2* material, const std::string& name,
-	const float tintSrgb[3], bool restore, bool* outChanged, int* faults) {
+	const float tintSrgb[3], uint32_t rgbaKey, bool restore, bool* outChanged, int* faults) {
 	*outChanged = false;
 	if (!IsCharacterMaterial(name.c_str())) return true;
 
@@ -290,22 +320,19 @@ bool ApplyCharacterMaterialExtras(CMaterial2* material, const std::string& name,
 		auto it = g_characterSheenSnapshots.find(name);
 		if (restore) {
 			float current[4];
-			const CharacterSheenSnapshot* restoreSnap = nullptr;
+			float authoredToRestore[4];
+			bool haveRestore = false;
 			if (ReadFloat4Raw(sheenParam, current)) {
 				if (it != g_characterSheenSnapshots.end()
 					&& it->second.material == material && it->second.param == sheenParam
 					&& Float4Equal(current, it->second.applied)) {
-					restoreSnap = &it->second;
-				} else {
-					for (const auto& entry : g_characterSheenSnapshots) {
-						if (Float4Equal(current, entry.second.applied)) {
-							restoreSnap = &entry.second;
-							break;
-						}
-					}
+					std::memcpy(authoredToRestore, it->second.authored, sizeof(authoredToRestore));
+					haveRestore = true;
+				} else if (AuthoredForSheenApplied(current, authoredToRestore)) {
+					haveRestore = true;
 				}
-				if (restoreSnap && !Float4Equal(current, restoreSnap->authored)
-					&& WriteFloat4Raw(sheenParam, restoreSnap->authored)) wroteSheen = true;
+				if (haveRestore && !Float4Equal(current, authoredToRestore)
+					&& WriteFloat4Raw(sheenParam, authoredToRestore)) wroteSheen = true;
 			}
 			if (it != g_characterSheenSnapshots.end()) g_characterSheenSnapshots.erase(it);
 		} else {
@@ -316,26 +343,26 @@ bool ApplyCharacterMaterialExtras(CMaterial2* material, const std::string& name,
 				CharacterSheenSnapshot snap;
 				snap.material = material;
 				snap.param = sheenParam;
-				const CharacterSheenSnapshot* inherited = nullptr;
-				for (const auto& entry : g_characterSheenSnapshots) {
-					if (Float4Equal(current, entry.second.applied)) { inherited = &entry.second; break; }
-				}
-				std::memcpy(snap.authored, inherited ? inherited->authored : current,
-					sizeof(snap.authored));
+				float inheritedAuthored[4];
+				if (AuthoredForSheenApplied(current, inheritedAuthored))
+					std::memcpy(snap.authored, inheritedAuthored, sizeof(snap.authored));
+				else
+					std::memcpy(snap.authored, current, sizeof(snap.authored));
 				it = g_characterSheenSnapshots.insert_or_assign(name, snap).first;
 			}
 			sheenSnap = &it->second;
-			const float value[4] = {
-				ComposeWorldSrgbTint(sheenSnap->authored[0], tintSrgb[0]),
-				ComposeWorldSrgbTint(sheenSnap->authored[1], tintSrgb[1]),
-				ComposeWorldSrgbTint(sheenSnap->authored[2], tintSrgb[2]),
-				sheenSnap->authored[3]
-			};
-			std::memcpy(sheenSnap->applied, value, sizeof(value));
+			if (sheenSnap->lastRgbaKey != rgbaKey) {
+				sheenSnap->applied[0] = ComposeWorldSrgbTint(sheenSnap->authored[0], tintSrgb[0]);
+				sheenSnap->applied[1] = ComposeWorldSrgbTint(sheenSnap->authored[1], tintSrgb[1]);
+				sheenSnap->applied[2] = ComposeWorldSrgbTint(sheenSnap->authored[2], tintSrgb[2]);
+				sheenSnap->applied[3] = sheenSnap->authored[3];
+				sheenSnap->lastRgbaKey = rgbaKey;
+				RememberSheenApplied(sheenSnap->applied, sheenSnap->authored);
+			}
 			float current[4];
 			if (!ReadFloat4Raw(sheenParam, current)) { ++*faults; return false; }
-			if (!Float4Equal(current, value)) {
-				if (!WriteFloat4Raw(sheenParam, value)) { ++*faults; return false; }
+			if (!Float4Equal(current, sheenSnap->applied)) {
+				if (!WriteFloat4Raw(sheenParam, sheenSnap->applied)) { ++*faults; return false; }
 				wroteSheen = true;
 			}
 		}
@@ -345,26 +372,22 @@ bool ApplyCharacterMaterialExtras(CMaterial2* material, const std::string& name,
 		auto it = g_characterModelTintSnapshots.find(name);
 		if (restore) {
 			float current = 0.0f;
-			const CharacterModelTintSnapshot* restoreSnap = nullptr;
+			float authoredToRestore = 0.0f;
+			bool haveRestore = false;
 			if (ReadFloatRaw(modelAmountParam, &current)) {
 				if (it != g_characterModelTintSnapshots.end()
 					&& it->second.material == material && it->second.param == modelAmountParam
 					&& FloatEqual(current, it->second.applied)) {
-					restoreSnap = &it->second;
-				} else {
-					for (const auto& entry : g_characterModelTintSnapshots) {
-						if (FloatEqual(current, entry.second.applied)) {
-							restoreSnap = &entry.second;
-							break;
-						}
-					}
+					authoredToRestore = it->second.authored;
+					logAmountApplied = it->second.applied;
+					haveRestore = true;
+				} else if (AuthoredForModelAmountApplied(current, &authoredToRestore)) {
+					logAmountApplied = current;
+					haveRestore = true;
 				}
-				if (restoreSnap && !FloatEqual(current, restoreSnap->authored)
-					&& WriteFloatRaw(modelAmountParam, restoreSnap->authored)) wroteAmount = true;
-				if (restoreSnap) {
-					logAmountAuthored = restoreSnap->authored;
-					logAmountApplied = restoreSnap->applied;
-				}
+				if (haveRestore && !FloatEqual(current, authoredToRestore)
+					&& WriteFloatRaw(modelAmountParam, authoredToRestore)) wroteAmount = true;
+				if (haveRestore) logAmountAuthored = authoredToRestore;
 			}
 			if (it != g_characterModelTintSnapshots.end()) g_characterModelTintSnapshots.erase(it);
 		} else {
@@ -375,11 +398,8 @@ bool ApplyCharacterMaterialExtras(CMaterial2* material, const std::string& name,
 				CharacterModelTintSnapshot snap;
 				snap.material = material;
 				snap.param = modelAmountParam;
-				const CharacterModelTintSnapshot* inherited = nullptr;
-				for (const auto& entry : g_characterModelTintSnapshots) {
-					if (FloatEqual(current, entry.second.applied)) { inherited = &entry.second; break; }
-				}
-				snap.authored = inherited ? inherited->authored : current;
+				float inheritedAuthored = current;
+				snap.authored = AuthoredForModelAmountApplied(current, &inheritedAuthored) ? inheritedAuthored : current;
 				it = g_characterModelTintSnapshots.insert_or_assign(name, snap).first;
 			}
 			amountSnap = &it->second;
@@ -388,6 +408,7 @@ bool ApplyCharacterMaterialExtras(CMaterial2* material, const std::string& name,
 				|| tintSrgb[1] < 0.99999f || tintSrgb[2] < 0.99999f;
 			amountSnap->applied = tintChangesColor ? 1.0f : amountSnap->authored;
 			logAmountApplied = amountSnap->applied;
+			RememberModelAmountApplied(amountSnap->applied, amountSnap->authored);
 			float current = 0.0f;
 			if (!ReadFloatRaw(modelAmountParam, &current)) { ++*faults; return false; }
 			if (!FloatEqual(current, amountSnap->applied)) {
@@ -546,12 +567,42 @@ void ApplyMaterialTints(bool restoreAll) {
 	const bool countChanged = g_lastLoggedMaterialCount != materials.count;
 	g_lastLoggedMaterialCount = materials.count;
 
+	// Pre-resolve all category tints once per pass instead of 5x WorldTransient lookups per material.
+	struct ResolvedCategoryTint {
+		bool enabled = false;
+		unsigned char rgba[4] = { 255, 255, 255, 255 };
+		uint32_t rgbaKey = 0xFFFFFFu;
+		float charTint[3] = { 1.0f, 1.0f, 1.0f };
+		float linearTint[3] = { 1.0f, 1.0f, 1.0f };
+	};
+	ResolvedCategoryTint catTints[kCount];
+	if (!restoreAll) {
+		for (int c = 0; c < kCount; ++c) {
+			if (!UsesMaterialPath((ModCategory)c)) continue;
+			if (ColorForCategory((ModCategory)c, catTints[c].rgba)) {
+				catTints[c].enabled = true;
+				catTints[c].rgbaKey = (uint32_t(catTints[c].rgba[0]) << 16)
+					| (uint32_t(catTints[c].rgba[1]) << 8)
+					| uint32_t(catTints[c].rgba[2]);
+				catTints[c].charTint[0] = (float)catTints[c].rgba[0] / 255.0f;
+				catTints[c].charTint[1] = (float)catTints[c].rgba[1] / 255.0f;
+				catTints[c].charTint[2] = (float)catTints[c].rgba[2] / 255.0f;
+				catTints[c].linearTint[0] = WorldSrgbByteToLinear(catTints[c].rgba[0]);
+				catTints[c].linearTint[1] = WorldSrgbByteToLinear(catTints[c].rgba[1]);
+				catTints[c].linearTint[2] = WorldSrgbByteToLinear(catTints[c].rgba[2]);
+			}
+		}
+	}
+
+	const bool trackLiveNames = !restoreAll && (!g_materialSnapshots.empty()
+		|| !g_characterSheenSnapshots.empty() || !g_characterModelTintSnapshots.empty());
 	int applied = 0;
 	int restored = 0;
 	int faults = 0;
 	bool loggedWrite = false;
 	int ownershipOverflow = 0;
 	std::unordered_set<std::string> liveNames;
+	if (trackLiveNames) liveNames.reserve((size_t)materials.count);
 	g_materialTintOwnership.BeginUpdate();
 	for (uint64_t i = 0; i < materials.count; ++i) {
 		CMaterial2* mat = nullptr;
@@ -565,33 +616,27 @@ void ApplyMaterialTints(bool restoreAll) {
 		// reserve the per-draw path for transient particle/effect draws.
 		const ModCategory category = Classify(rawName);
 		if (!UsesMaterialPath(category)) continue;
+		const ResolvedCategoryTint& ct = catTints[(int)category];
+		const bool shouldApply = !restoreAll && ct.enabled;
+		if (!shouldApply && g_materialSnapshots.empty() && g_appliedToAuthored.empty()
+			&& g_characterSheenSnapshots.empty() && g_characterModelTintSnapshots.empty()
+			&& g_sheenAppliedToAuthored.empty() && g_modelAmountAppliedToAuthored.empty())
+			continue;
+
 		const std::string name(rawName);
-		liveNames.insert(name);
+		if (trackLiveNames) liveNames.insert(name);
 		float* p = nullptr;
 		if (!FindMaterialParamRaw(mat, "g_vColorTint", &p)) { ++faults; continue; }
 
-		unsigned char rgba[4] = { 255, 255, 255, 255 };
-		const bool shouldApply = !restoreAll && ColorForCategory(category, rgba);
 		auto it = g_materialSnapshots.find(name);
 
 		if (shouldApply) {
 			// Character accessories are not guaranteed to expose g_vColorTint. Apply the
 			// shader's secondary tint controls even when the primary parameter is absent;
 			// otherwise boots, gloves, and armor plates keep their authored colour.
-			const bool character = IsCharacterMaterial(name.c_str());
-			const float linearTint[3] = {
-				WorldSrgbByteToLinear(rgba[0]),
-				WorldSrgbByteToLinear(rgba[1]),
-				WorldSrgbByteToLinear(rgba[2])
-			};
-			const float characterTint[3] = {
-				(float)rgba[0] / 255.0f,
-				(float)rgba[1] / 255.0f,
-				(float)rgba[2] / 255.0f
-			};
-			const float* shaderTint = characterTint;
+			const bool character = IsCharacterMaterial(rawName);
 			bool extrasChanged = false;
-			if (!ApplyCharacterMaterialExtras(mat, name, shaderTint, false, &extrasChanged, &faults))
+			if (!ApplyCharacterMaterialExtras(mat, name, ct.charTint, ct.rgbaKey, false, &extrasChanged, &faults))
 				continue;
 			if (extrasChanged) ++applied;
 			if (!p) continue;
@@ -626,25 +671,21 @@ void ApplyMaterialTints(bool restoreAll) {
 			// parameter is stored in display/sRGB space and the shader converts it once when it
 			// binds the uniform. Keep that contract here. The selected UI colour is multiplied in
 			// linear space, then encoded back to sRGB before writing the material.
-			const float value[4] = {
-				// Character materials already use g_flModelTintAmount as the shader's uniform
-				// model-colour path, so write the selected sRGB colour directly. For map/sky
-				// materials preserve their authored tint while applying the selected colour in
-				// linear space.
-				character ? shaderTint[0] : ComposeWorldSrgbTint(snap.authored[0], characterTint[0]),
-				character ? shaderTint[1] : ComposeWorldSrgbTint(snap.authored[1], characterTint[1]),
-				character ? shaderTint[2] : ComposeWorldSrgbTint(snap.authored[2], characterTint[2]),
-				snap.authored[3]
-			};
-			std::memcpy(snap.applied, value, sizeof(value));
-			RememberApplied(value, snap.authored);
+			if (snap.lastRgbaKey != ct.rgbaKey) {
+				snap.applied[0] = character ? ct.charTint[0] : ComposeWorldSrgbTint(snap.authored[0], ct.charTint[0]);
+				snap.applied[1] = character ? ct.charTint[1] : ComposeWorldSrgbTint(snap.authored[1], ct.charTint[1]);
+				snap.applied[2] = character ? ct.charTint[2] : ComposeWorldSrgbTint(snap.authored[2], ct.charTint[2]);
+				snap.applied[3] = snap.authored[3];
+				snap.lastRgbaKey = ct.rgbaKey;
+				RememberApplied(snap.applied, snap.authored);
+			}
 			float current[4];
 			if (!ReadFloat4Raw(p, current)) continue;
-			if (Float4Equal(current, value)) {
+			if (Float4Equal(current, snap.applied)) {
 				if (!g_materialTintOwnership.Add(name.c_str())) ++ownershipOverflow;
 				continue;
 			}
-			const bool wrote = WriteFloat4Raw(p, value);
+			const bool wrote = WriteFloat4Raw(p, snap.applied);
 			if (wrote) {
 				if (UpdateMaterialRaw(mat)) {
 					++applied;
@@ -655,10 +696,10 @@ void ApplyMaterialTints(bool restoreAll) {
 							"uiRGB=(%u %u %u) linear=(%.4f %.4f %.4f) "
 							"authored=(%.4f %.4f %.4f %.4f) wrote=(%.4f %.4f %.4f %.4f)",
 							CategoryKey(category), (void*)mat, name.c_str(), (void*)p,
-							(unsigned)rgba[0], (unsigned)rgba[1], (unsigned)rgba[2],
-							linearTint[0], linearTint[1], linearTint[2],
+							(unsigned)ct.rgba[0], (unsigned)ct.rgba[1], (unsigned)ct.rgba[2],
+							ct.linearTint[0], ct.linearTint[1], ct.linearTint[2],
 							snap.authored[0], snap.authored[1], snap.authored[2], snap.authored[3],
-							value[0], value[1], value[2], value[3]);
+							snap.applied[0], snap.applied[1], snap.applied[2], snap.applied[3]);
 						loggedWrite = true;
 					}
 				}
@@ -669,7 +710,7 @@ void ApplyMaterialTints(bool restoreAll) {
 
 		const float restoreTint[3] = { 1.0f, 1.0f, 1.0f };
 		bool extrasChanged = false;
-		if (!ApplyCharacterMaterialExtras(mat, name, restoreTint, true, &extrasChanged, &faults))
+		if (!ApplyCharacterMaterialExtras(mat, name, restoreTint, 0xFFFFFFu, true, &extrasChanged, &faults))
 			continue;
 		if (extrasChanged) ++restored;
 		if (!p) continue;
@@ -712,24 +753,23 @@ void ApplyMaterialTints(bool restoreAll) {
 
 	// Material objects from the previous map are intentionally forgotten without dereferencing
 	// their pointers. Anything still live remains in GetMaterials and was handled above.
-	for (auto it = g_materialSnapshots.begin(); it != g_materialSnapshots.end();) {
-		if (restoreAll || liveNames.find(it->first) == liveNames.end())
-			it = g_materialSnapshots.erase(it);
-		else
-			++it;
-	}
-	for (auto it = g_characterSheenSnapshots.begin(); it != g_characterSheenSnapshots.end();) {
-		if (restoreAll || liveNames.find(it->first) == liveNames.end())
-			it = g_characterSheenSnapshots.erase(it);
-		else
-			++it;
-	}
-	for (auto it = g_characterModelTintSnapshots.begin();
-		it != g_characterModelTintSnapshots.end();) {
-		if (restoreAll || liveNames.find(it->first) == liveNames.end())
-			it = g_characterModelTintSnapshots.erase(it);
-		else
-			++it;
+	if (restoreAll) {
+		g_materialSnapshots.clear();
+		g_characterSheenSnapshots.clear();
+		g_characterModelTintSnapshots.clear();
+	} else if (trackLiveNames) {
+		for (auto it = g_materialSnapshots.begin(); it != g_materialSnapshots.end();) {
+			if (liveNames.find(it->first) == liveNames.end()) it = g_materialSnapshots.erase(it);
+			else ++it;
+		}
+		for (auto it = g_characterSheenSnapshots.begin(); it != g_characterSheenSnapshots.end();) {
+			if (liveNames.find(it->first) == liveNames.end()) it = g_characterSheenSnapshots.erase(it);
+			else ++it;
+		}
+		for (auto it = g_characterModelTintSnapshots.begin(); it != g_characterModelTintSnapshots.end();) {
+			if (liveNames.find(it->first) == liveNames.end()) it = g_characterModelTintSnapshots.erase(it);
+			else ++it;
+		}
 	}
 	g_materialTintOwnership.Publish();
 	g_materialDirty = false;
@@ -988,8 +1028,8 @@ int WorldModulation_AggregateApply(void* batchArray, int count) {
 	// Aggregates ARE the static world, so they take the World colour; there is no per-instance
 	// material to classify against and nothing else would be right.
 	unsigned char rgba[4];
-	const bool tinting = WorldModulation_ColorFor("", rgba)
-		&& g_aggWrite.load(std::memory_order_relaxed);
+	const bool tinting = g_aggWrite.load(std::memory_order_relaxed)
+		&& WorldModulation_ColorFor("", rgba);
 	if (!tinting && !probing && !scanning) return 0;
 
 	// STRENGTH blends the tint toward WHITE, not toward each slot's own colour. White is the neutral
@@ -1119,7 +1159,7 @@ static void LogBucketNames(unsigned bits, unsigned value, int maxLines) {
 bool WorldModulation_ColorFor(const char* materialName, unsigned char outRgba[4]) {
 	if (!g_anyOn.load(std::memory_order_relaxed)) return false;
 	const ModCategory c = Classify(materialName);
-	if (IsCharacterMaterial(materialName) && MvmDebugLog_Active()) {
+	if (MvmDebugLog_Active() && IsCharacterMaterial(materialName)) {
 		static std::atomic<unsigned> s_characterDrawLog{ 0 };
 		const unsigned n = s_characterDrawLog.fetch_add(1, std::memory_order_relaxed);
 		if (n < 64) {
@@ -1181,8 +1221,16 @@ void WorldModulation_GetTint(ModCategory c, int* r, int* g, int* b, bool* enable
     const auto p=g_rgb[(int)c].load();*r=(p>>16)&255;*g=(p>>8)&255;*b=p&255;*enabled=g_on[(int)c].load();
 }
 void WorldModulation_OnLevelInit() {
-    ApplyMaterialTints(true);WorldModulation_AggregateRestoreAll();
-    g_materialStableSinceMs=0;g_observedMaterialCount=0;g_materialDirty=true;
+	if (!g_materialSnapshots.empty() || !g_characterSheenSnapshots.empty() || !g_characterModelTintSnapshots.empty()
+		|| !g_appliedToAuthored.empty())
+		ApplyMaterialTints(true);
+	g_appliedToAuthored.clear();
+	g_sheenAppliedToAuthored.clear();
+	g_modelAmountAppliedToAuthored.clear();
+	WorldModulation_AggregateRestoreAll();
+	g_materialStableSinceMs = 0;
+	g_observedMaterialCount = 0;
+	g_materialDirty = AnyMaterialTintEnabled();
 }
 void WorldModulation_Reset() {
     ApplyMaterialTints(true);

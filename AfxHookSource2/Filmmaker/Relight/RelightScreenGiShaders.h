@@ -36,7 +36,8 @@ float3 Normal(int2 pixel,float3 p){
     [loop]for(uint corner=0;corner<27;++corner){
         int3 offset=int3(corner%3,(corner/3)%3,corner/9)-1;
         int3 cell=clamp(base+offset,0,63);float3 delta=q-(float3(cell)+.5);
-        float code=distances.Load(int4(cell,0)).w;
+        float4 band0=distances.Load(int4(cell,0));
+        float code=band0.w;
         uint axis=(uint)floor(abs(code));float amount=frac(abs(code))*(code>=0?1:-1);
         delta-=float3(axis==1,axis==2,axis==3)*amount;
         float rawSquared=dot(delta,delta),d2=max(rawSquared,.0001);
@@ -44,7 +45,7 @@ float3 Normal(int2 pixel,float3 p){
         float visibility=0,valid=0;
         [unroll]for(uint a=0;a<3;++a){
             uint band=a+(delta[a]>=0?0:3);
-            float4 m=distances.Load(int4(cell.xy,cell.z+band*64,0));
+            float4 m=band==0?band0:distances.Load(int4(cell.xy,cell.z+band*64,0));
             float beyond=max(sqrt(d2)-m.x,0),variance=max(m.y-m.x*m.x,.0001);
             float v=variance/(variance+beyond*beyond);
             visibility+=angular[a]*v*v*v*m.z;valid=max(valid,m.z);

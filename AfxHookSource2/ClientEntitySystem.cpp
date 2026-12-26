@@ -14,6 +14,7 @@
 #include "../Shared/StringTools.h"
 
 #include "AfxHookSource2Rs.h"
+#include "MirvTime.h"
 #include "SchemaSystem.h"
 #include "Filmmaker/Movie/RagdollWeapon.h" // pair death ragdolls with their dropped world weapon
 #include "Filmmaker/Movie/ParticleFx.h" // smoke-trail particle tracking (forget on entity removed)
@@ -21,8 +22,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include "../Deps/release/Detours/src/detours.h"
 
-#include <map>
 #include <algorithm>
+#include <cstring>
+#include <intrin.h>
+#include <map>
+#include <vector>
 
 void ** g_pEntityList = nullptr;
 GetHighestEntityIndex_t  g_GetHighestEntityIndex = nullptr;
@@ -289,6 +293,14 @@ public:
         }        
     }
 
+    static void InvalidateAll() {
+        if(m_Map.empty()) return;
+        for (auto& kv : m_Map) {
+            if (kv.second) kv.second->m_pInstance = nullptr;
+        }
+        m_Map.clear();
+    }
+
     CEntityInstance * GetInstance() {
         return m_pInstance;
     }
@@ -326,6 +338,334 @@ private:
 
 std::map<CEntityInstance *,CAfxEntityInstanceRef *> CAfxEntityInstanceRef::m_Map;
 
+namespace {
+
+constexpr int kMaxEntitySlots = 32768;
+constexpr int kLowEntityLimit = 0x4000;
+
+constexpr uint8_t kBucketPawn       = 1u << 0;
+constexpr uint8_t kBucketController = 1u << 1;
+constexpr uint8_t kBucketWeapon     = 1u << 2;
+constexpr uint8_t kBucketProjectile = 1u << 3;
+constexpr uint8_t kBucketRagdoll    = 1u << 4;
+constexpr uint8_t kBucketHudModel   = 1u << 5;
+constexpr uint8_t kBucketHigh       = 1u << 6;
+
+bool g_entityHooksInstalled = false;
+bool g_registrySeeded = false;
+uint64_t g_registryEpoch = 1;
+int g_highestLowIndex = -1;
+uint8_t g_slotMask[kMaxEntitySlots] = {};
+uint64_t g_activeLowBits[kLowEntityLimit / 64] = {};
+
+std::vector<AfxTrackedEntity> g_playerPawns;
+std::vector<AfxTrackedEntity> g_playerControllers;
+std::vector<AfxTrackedEntity> g_weapons;
+std::vector<AfxTrackedEntity> g_projectiles;
+std::vector<AfxTrackedEntity> g_ragdolls;
+std::vector<AfxTrackedEntity> g_hudModels;
+std::vector<AfxTrackedEntity> g_highEntities;
+
+struct SpectatedPawnCache {
+    bool valid = false;
+    int frameCount = 0;
+    double camX = 0.0, camY = 0.0, camZ = 0.0;
+    uint64_t epoch = 0;
+    int pawnIndex = -1;
+};
+
+struct SpectatedUserIdCache {
+    bool valid = false;
+    int frameCount = 0;
+    uint64_t epoch = 0;
+    int pawnIndex = -1;
+    int userId = -1;
+};
+
+SpectatedPawnCache g_spectatedPawnCache;
+SpectatedUserIdCache g_spectatedUserIdCache;
+int g_heldPawnLastGood = -1;
+ULONGLONG g_heldPawnLastGoodMs = 0;
+int g_heldUserIdLastGood = -1;
+ULONGLONG g_heldUserIdLastGoodMs = 0;
+
+uint32_t ReadHandleSeh(CEntityInstance* ent) {
+    if (!ent) return SOURCESDK_CS2_INVALID_EHANDLE_INDEX;
+    __try {
+        return static_cast<uint32_t>(ent->GetHandle().ToInt());
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return SOURCESDK_CS2_INVALID_EHANDLE_INDEX;
+    }
+}
+
+CEntityInstance* GetEntityFromIndexSeh(int index) {
+    if (index < 0 || index >= kMaxEntitySlots || !g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex)
+        return nullptr;
+    __try {
+        return (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, index);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+uint8_t ClassifyEntitySeh(CEntityInstance* ent, int idx) {
+    if (!ent) return 0;
+    uint8_t mask = (idx >= kLowEntityLimit) ? kBucketHigh : 0;
+    __try {
+        if (ent->IsPlayerPawn()) mask |= kBucketPawn;
+        if (ent->IsPlayerController()) mask |= kBucketController;
+        const char* cls = ent->GetClassName();
+        const char* ccls = ent->GetClientClassName();
+        if (cls && *cls) {
+            if (0 == std::strncmp(cls, "weapon_", 7)) {
+                mask |= kBucketWeapon;
+            } else if (0 == std::strcmp(cls, "inferno")
+                || 0 == std::strcmp(cls, "planted_c4")
+                || nullptr != std::strstr(cls, "_projectile")) {
+                mask |= kBucketProjectile;
+            } else if (0 == std::strcmp(cls, "cs_ragdoll")) {
+                mask |= kBucketRagdoll;
+            } else if (nullptr != std::strstr(cls, "viewmodel")
+                || nullptr != std::strstr(cls, "hud_model")
+                || nullptr != std::strstr(cls, "hudmodel")) {
+                mask |= kBucketHudModel;
+            }
+        }
+        if (ccls && *ccls) {
+            if (!(mask & kBucketWeapon) && (
+                0 == std::strncmp(ccls, "C_Weapon", 8)
+                || 0 == std::strncmp(ccls, "C_CSWeapon", 10)
+                || 0 == std::strcmp(ccls, "C_Knife")
+                || 0 == std::strcmp(ccls, "C_AK47")
+                || 0 == std::strcmp(ccls, "C_DEagle")
+                || 0 == std::strcmp(ccls, "C_C4")
+                || 0 == std::strncmp(ccls, "C_BaseCSGrenade", 15)
+                || 0 == std::strcmp(ccls, "C_Flashbang")
+                || 0 == std::strcmp(ccls, "C_HEGrenade")
+                || 0 == std::strcmp(ccls, "C_SmokeGrenade")
+                || 0 == std::strcmp(ccls, "C_MolotovGrenade")
+                || 0 == std::strcmp(ccls, "C_IncendiaryGrenade")
+                || 0 == std::strcmp(ccls, "C_DecoyGrenade"))) {
+                mask |= kBucketWeapon;
+            }
+            if (!(mask & kBucketProjectile) && (
+                0 == std::strcmp(ccls, "C_Inferno")
+                || 0 == std::strcmp(ccls, "C_PlantedC4")
+                || nullptr != std::strstr(ccls, "Projectile"))) {
+                mask |= kBucketProjectile;
+            }
+            if (!(mask & kBucketRagdoll) && (
+                0 == std::strcmp(ccls, "C_CSRagdoll")
+                || nullptr != std::strstr(ccls, "Ragdoll"))) {
+                mask |= kBucketRagdoll;
+            }
+            if (!(mask & kBucketHudModel) && (
+                nullptr != std::strstr(ccls, "HudModel")
+                || nullptr != std::strstr(ccls, "ViewModel")
+                || nullptr != std::strstr(ccls, "Viewmodel"))) {
+                mask |= kBucketHudModel;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    // The index scans these lists replaced stopped below the client-only range. That range holds
+    // look-alikes: "c_cs_observer_for_precache" is a player pawn riding on the watched player with
+    // no velocity, and picking it made the first-person camera, bob and Smooth View flip each frame.
+    if (idx >= kLowEntityLimit) mask &= kBucketHigh | kBucketHudModel;
+    return mask;
+}
+
+void EraseFromBucket(std::vector<AfxTrackedEntity>& bucket, int idx) {
+    for (size_t i = 0; i < bucket.size(); ++i) {
+        if (bucket[i].index == idx) {
+            bucket[i] = bucket.back();
+            bucket.pop_back();
+            return;
+        }
+    }
+}
+
+void RegistryEraseBuckets(int idx, uint8_t mask) {
+    if (mask & kBucketPawn) EraseFromBucket(g_playerPawns, idx);
+    if (mask & kBucketController) EraseFromBucket(g_playerControllers, idx);
+    if (mask & kBucketWeapon) EraseFromBucket(g_weapons, idx);
+    if (mask & kBucketProjectile) EraseFromBucket(g_projectiles, idx);
+    if (mask & kBucketRagdoll) EraseFromBucket(g_ragdolls, idx);
+    if (mask & kBucketHudModel) EraseFromBucket(g_hudModels, idx);
+    if (mask & kBucketHigh) EraseFromBucket(g_highEntities, idx);
+}
+
+void RegistryOnAdd(CEntityInstance* pInstance, uint32_t handle) {
+    if (!pInstance) return;
+    const SOURCESDK::CS2::CBaseHandle h(handle);
+    if (!h.IsValid()) return;
+    const int idx = h.GetEntryIndex();
+    if (idx < 0 || idx >= kMaxEntitySlots) return;
+
+    if (const uint8_t oldMask = g_slotMask[idx]; oldMask != 0) {
+        RegistryEraseBuckets(idx, oldMask);
+        g_slotMask[idx] = 0;
+    }
+
+    if (idx < kLowEntityLimit) {
+        g_activeLowBits[idx >> 6] |= (1ull << (idx & 63));
+        if (idx > g_highestLowIndex) g_highestLowIndex = idx;
+    }
+
+    const uint8_t mask = ClassifyEntitySeh(pInstance, idx);
+    if (mask != 0) {
+        g_slotMask[idx] = mask;
+        const AfxTrackedEntity entry{ idx, handle };
+        if (mask & kBucketPawn) g_playerPawns.push_back(entry);
+        if (mask & kBucketController) g_playerControllers.push_back(entry);
+        if (mask & kBucketWeapon) g_weapons.push_back(entry);
+        if (mask & kBucketProjectile) g_projectiles.push_back(entry);
+        if (mask & kBucketRagdoll) g_ragdolls.push_back(entry);
+        if (mask & kBucketHudModel) g_hudModels.push_back(entry);
+        if (mask & kBucketHigh) g_highEntities.push_back(entry);
+    }
+
+    ++g_registryEpoch;
+    if (mask & (kBucketPawn | kBucketController)) {
+        g_spectatedPawnCache.valid = false;
+        g_spectatedUserIdCache.valid = false;
+    }
+}
+
+void RegistryOnRemove(uint32_t handle) {
+    const SOURCESDK::CS2::CBaseHandle h(handle);
+    if (!h.IsValid()) return;
+    const int idx = h.GetEntryIndex();
+    if (idx < 0 || idx >= kMaxEntitySlots) return;
+
+    if (idx < kLowEntityLimit) {
+        g_activeLowBits[idx >> 6] &= ~(1ull << (idx & 63));
+        if (idx == g_highestLowIndex) {
+            int highest = -1;
+            for (int w = idx >> 6; w >= 0; --w) {
+                unsigned long bit = 0;
+                if (_BitScanReverse64(&bit, g_activeLowBits[w])) {
+                    highest = (w << 6) | static_cast<int>(bit);
+                    break;
+                }
+            }
+            g_highestLowIndex = highest;
+        }
+    }
+
+    const uint8_t mask = g_slotMask[idx];
+    if (mask != 0) {
+        RegistryEraseBuckets(idx, mask);
+        g_slotMask[idx] = 0;
+    }
+
+    ++g_registryEpoch;
+    if (idx == g_spectatedPawnCache.pawnIndex || (mask & (kBucketPawn | kBucketController))) {
+        g_spectatedPawnCache.valid = false;
+        g_spectatedUserIdCache.valid = false;
+    }
+    if (idx == g_heldPawnLastGood) {
+        g_heldPawnLastGood = -1;
+    }
+}
+
+void EnsureRegistrySeeded() {
+    if (g_registrySeeded) return;
+    g_registrySeeded = true;
+    if (!g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex) return;
+    const int highest = GetHighestEntityIndex();
+    for (int i = 0; i <= highest; ++i) {
+        CEntityInstance* ent = GetEntityFromIndexSeh(i);
+        if (!ent) continue;
+        const uint32_t handle = ReadHandleSeh(ent);
+        if (handle != SOURCESDK_CS2_INVALID_EHANDLE_INDEX)
+            RegistryOnAdd(ent, handle);
+    }
+}
+
+} // namespace
+
+void ClientEntitySystem_OnLevelInit() {
+    g_playerPawns.clear();
+    g_playerControllers.clear();
+    g_weapons.clear();
+    g_projectiles.clear();
+    g_ragdolls.clear();
+    g_hudModels.clear();
+    g_highEntities.clear();
+    std::memset(g_slotMask, 0, sizeof(g_slotMask));
+    std::memset(g_activeLowBits, 0, sizeof(g_activeLowBits));
+    g_highestLowIndex = -1;
+    g_registrySeeded = g_entityHooksInstalled;
+    ++g_registryEpoch;
+    g_spectatedPawnCache = {};
+    g_spectatedUserIdCache = {};
+    g_heldPawnLastGood = -1;
+    g_heldPawnLastGoodMs = 0;
+    g_heldUserIdLastGood = -1;
+    g_heldUserIdLastGoodMs = 0;
+    CAfxEntityInstanceRef::InvalidateAll();
+}
+
+bool AfxEntityRegistry_Ready() {
+    return g_entityHooksInstalled;
+}
+
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_PlayerPawns() {
+    EnsureRegistrySeeded();
+    return g_playerPawns;
+}
+
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_PlayerControllers() {
+    EnsureRegistrySeeded();
+    return g_playerControllers;
+}
+
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_Weapons() {
+    EnsureRegistrySeeded();
+    return g_weapons;
+}
+
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_Projectiles() {
+    EnsureRegistrySeeded();
+    return g_projectiles;
+}
+
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_Ragdolls() {
+    EnsureRegistrySeeded();
+    return g_ragdolls;
+}
+
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_HudModels() {
+    EnsureRegistrySeeded();
+    return g_hudModels;
+}
+
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_HighEntities() {
+    EnsureRegistrySeeded();
+    return g_highEntities;
+}
+
+int AfxEntityRegistry_HighestIndex() {
+    EnsureRegistrySeeded();
+    return g_highestLowIndex;
+}
+
+uint64_t AfxEntityRegistry_Epoch() {
+    return g_registryEpoch;
+}
+
+CEntityInstance* AfxGetEntityFromIndexSafe(int index) {
+    return GetEntityFromIndexSeh(index);
+}
+
+CEntityInstance* AfxResolveTrackedEntity(const AfxTrackedEntity& entry) {
+    CEntityInstance* ent = GetEntityFromIndexSeh(entry.index);
+    if (!ent) return nullptr;
+    if (ReadHandleSeh(ent) != entry.handle) return nullptr;
+    return ent;
+}
+
 
 typedef void* (__fastcall * OnAddEntity_t)(void* This, CEntityInstance* pInstance, SOURCESDK::uint32 handle);
 OnAddEntity_t g_Org_OnAddEntity = nullptr;
@@ -335,10 +675,13 @@ void* __fastcall New_OnAddEntity(void* This, CEntityInstance* pInstance, SOURCES
 
     void * result =  g_Org_OnAddEntity(This,pInstance,handle);
 
-    // Creation tap: fires for CLIENT-ONLY entities (index >= 0x4000) too, which the 2048-capped
-    // index scans can never see. Not gated on g_b_on_add_entity (that toggles a separate
-    // mirv-script feature).
-    if(pInstance) Filmmaker::RagdollWeapon_OnEntityAdded(pInstance, handle);
+    if (pInstance) {
+        RegistryOnAdd(pInstance, handle);
+        // Creation tap: fires for CLIENT-ONLY entities (index >= 0x4000) too, which the 2048-capped
+        // index scans can never see. Not gated on g_b_on_add_entity (that toggles a separate
+        // mirv-script feature).
+        Filmmaker::RagdollWeapon_OnEntityAdded(pInstance, handle);
+    }
 
     if(g_b_on_add_entity && pInstance) {
         auto pRef = CAfxEntityInstanceRef::Aquire(pInstance);
@@ -354,6 +697,7 @@ OnRemoveEntity_t g_Org_OnRemoveEntity = nullptr;
 
 void* __fastcall New_OnRemoveEntity(void* This, CEntityInstance* pInstance, SOURCESDK::uint32 handle) {
 
+    RegistryOnRemove(handle);
     if(pInstance) Filmmaker::RagdollWeapon_OnEntityRemoved(pInstance); // drop held-weapon/ragdoll ptrs
     if(pInstance) Filmmaker::ParticleFx_SmokeTrailForget(pInstance); // drop smoke native-dispatch sentinel
 
@@ -393,7 +737,8 @@ bool Hook_ClientEntitySystem2() {
     static bool firstResult = false;
     static bool firstRun = true;
 
-    if(g_pEntityList && *g_pEntityList) {
+    if(firstRun && g_pEntityList && *g_pEntityList) {
+        firstRun = false;
         // https://github.com/bruhmoment21/cs2-sdk
         void ** vtable = **(void****)g_pEntityList;
         g_Org_OnAddEntity = (OnAddEntity_t)vtable[15];
@@ -403,6 +748,7 @@ bool Hook_ClientEntitySystem2() {
         DetourAttach(&(PVOID&)g_Org_OnAddEntity, New_OnAddEntity);
         DetourAttach(&(PVOID&)g_Org_OnRemoveEntity, New_OnRemoveEntity);
         firstResult = NO_ERROR == DetourTransactionCommit();
+        g_entityHooksInstalled = firstResult;
     }
 
     return firstResult;    
@@ -804,7 +1150,7 @@ int AfxGetSpectatedPawnIndex() {
     if (!g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex)
         return -1;
 
-    // Primary: engine observer-services target, validated to be a player pawn.
+    // Primary: engine observer-services target, validated to be a player pawn (O(1)).
     int target = -1;
     AfxGetLocalObserverState(&target);
     if (target >= 0 && target <= GetHighestEntityIndex()) {
@@ -820,60 +1166,79 @@ int AfxGetSpectatedPawnIndex() {
     // still), so the spectated player resolved to nobody for most of a round and weapon recoil
     // dropped 32 of 59 shots. 12 units still never reaches a chase or free camera, which sits tens
     // to hundreds of units off any eye; the nearest eye wins if two heads are that close.
-    constexpr double kFirstPersonEyeUnits = 12.0;
+    const int frameCount = g_MirvTime.framecount_get();
     const double* camO = g_CurrentGameCamera.origin;
+    if (g_spectatedPawnCache.valid
+        && g_spectatedPawnCache.frameCount == frameCount
+        && g_spectatedPawnCache.epoch == g_registryEpoch
+        && g_spectatedPawnCache.camX == camO[0]
+        && g_spectatedPawnCache.camY == camO[1]
+        && g_spectatedPawnCache.camZ == camO[2]) {
+        return g_spectatedPawnCache.pawnIndex;
+    }
+
+    constexpr double kFirstPersonEyeUnits = 12.0;
     int nearest = -1;
     double best = kFirstPersonEyeUnits * kFirstPersonEyeUnits;
-    const int highest = GetHighestEntityIndex();
-    for (int i = 0; i <= highest; ++i) {
-        CEntityInstance* ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, i);
-        if (!ent || !ent->IsPlayerPawn())
-            continue;
-        float o[3] = {}; ent->GetRenderEyeOrigin(o);
-        const double dx = o[0] - camO[0], dy = o[1] - camO[1], dz = o[2] - camO[2];
-        const double d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 < best) { best = d2; nearest = i; }
+    if (g_entityHooksInstalled) {
+        const auto& pawns = AfxEntityRegistry_PlayerPawns();
+        for (const AfxTrackedEntity& entry : pawns) {
+            CEntityInstance* ent = AfxResolveTrackedEntity(entry);
+            if (!ent || !ent->IsPlayerPawn())
+                continue;
+            float o[3] = {}; ent->GetRenderEyeOrigin(o);
+            const double dx = o[0] - camO[0], dy = o[1] - camO[1], dz = o[2] - camO[2];
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < best) { best = d2; nearest = entry.index; }
+        }
+    } else {
+        const int highest = GetHighestEntityIndex();
+        for (int i = 0; i <= highest; ++i) {
+            CEntityInstance* ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, i);
+            if (!ent || !ent->IsPlayerPawn())
+                continue;
+            float o[3] = {}; ent->GetRenderEyeOrigin(o);
+            const double dx = o[0] - camO[0], dy = o[1] - camO[1], dz = o[2] - camO[2];
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < best) { best = d2; nearest = i; }
+        }
     }
-    if (nearest >= 0)
-        return nearest;
-    return -1;
+
+    g_spectatedPawnCache.valid = true;
+    g_spectatedPawnCache.frameCount = frameCount;
+    g_spectatedPawnCache.camX = camO[0];
+    g_spectatedPawnCache.camY = camO[1];
+    g_spectatedPawnCache.camZ = camO[2];
+    g_spectatedPawnCache.epoch = g_registryEpoch;
+    g_spectatedPawnCache.pawnIndex = nearest;
+    return nearest;
 }
 
 int AfxGetSpectatedPawnIndexHeld() {
-    static int s_lastGood = -1;
-    static ULONGLONG s_lastGoodMs = 0;
     constexpr ULONGLONG kHoldMs = 1000;
 
     const int live = AfxGetSpectatedPawnIndex();
     const ULONGLONG now = GetTickCount64();
     if (live >= 0) {
-        s_lastGood = live;
-        s_lastGoodMs = now;
+        g_heldPawnLastGood = live;
+        g_heldPawnLastGoodMs = now;
         return live;
     }
-    if (s_lastGood >= 0 && now - s_lastGoodMs <= kHoldMs && g_pEntityList && *g_pEntityList && g_GetEntityFromIndex
-        && s_lastGood <= GetHighestEntityIndex()) {
-        CEntityInstance* pawn = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, s_lastGood);
+    if (g_heldPawnLastGood >= 0 && now - g_heldPawnLastGoodMs <= kHoldMs && g_pEntityList && *g_pEntityList && g_GetEntityFromIndex
+        && g_heldPawnLastGood <= GetHighestEntityIndex()) {
+        CEntityInstance* pawn = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, g_heldPawnLastGood);
         if (pawn && pawn->IsPlayerPawn())
-            return s_lastGood;
+            return g_heldPawnLastGood;
     }
-    s_lastGood = -1;
+    g_heldPawnLastGood = -1;
     return -1;
 }
 
-// Game-event userid for the spectated pawn. Walks the controllers to find the one owning that
-// pawn; userid is its entity index minus one.
+// Game-event userid for the spectated pawn. Resolves via O(1) m_hController first, then falls back
+// to tracked player controllers; userid is controller entity index minus one.
 static int AfxResolveSpectatedUserIdNow() {
     if (!g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex)
         return -1;
-
-    // Probe (throttled, gated). "No spectated player" silently disables a lot -- Customize
-    // Player greys out, and every first-person effect refuses to fire -- and until now the only
-    // symptom was a -1 with no way to tell WHICH of the three resolution stages failed: the
-    // engine observer target, the render-eye match, or the controller lookup that turns a pawn
-    // index into a user id.
-    int dbgObserver = -1;
-    AfxGetLocalObserverState(&dbgObserver);
 
     int pawn = AfxGetSpectatedPawnIndex();
     if (pawn < 0) {
@@ -892,17 +1257,30 @@ static int AfxResolveSpectatedUserIdNow() {
             const ULONGLONG now = GetTickCount64();
             if (now - s_lastMs >= 1000) {
                 s_lastMs = now;
+                int dbgObserver = -1;
+                AfxGetLocalObserverState(&dbgObserver);
                 // The nearest pawn eye to the camera, so a near miss (a few units) reads apart
                 // from no candidate at all.
                 int nearest = -1; double best = 1e30;
                 float bestEye[3] = {};
-                for (int i = 0, n = GetHighestEntityIndex(); i <= n; ++i) {
-                    CEntityInstance* ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, i);
-                    if (!ent || !ent->IsPlayerPawn()) continue;
-                    float o[3] = {}; ent->GetRenderEyeOrigin(o);
-                    const double dx = o[0] - g_CurrentGameCamera.origin[0], dy = o[1] - g_CurrentGameCamera.origin[1],
-                        dz = o[2] - g_CurrentGameCamera.origin[2], d = sqrt(dx * dx + dy * dy + dz * dz);
-                    if (d < best) { best = d; nearest = i; bestEye[0] = o[0]; bestEye[1] = o[1]; bestEye[2] = o[2]; }
+                if (g_entityHooksInstalled) {
+                    for (const AfxTrackedEntity& entry : AfxEntityRegistry_PlayerPawns()) {
+                        CEntityInstance* ent = AfxResolveTrackedEntity(entry);
+                        if (!ent || !ent->IsPlayerPawn()) continue;
+                        float o[3] = {}; ent->GetRenderEyeOrigin(o);
+                        const double dx = o[0] - g_CurrentGameCamera.origin[0], dy = o[1] - g_CurrentGameCamera.origin[1],
+                            dz = o[2] - g_CurrentGameCamera.origin[2], d = sqrt(dx * dx + dy * dy + dz * dz);
+                        if (d < best) { best = d; nearest = entry.index; bestEye[0] = o[0]; bestEye[1] = o[1]; bestEye[2] = o[2]; }
+                    }
+                } else {
+                    for (int i = 0, n = GetHighestEntityIndex(); i <= n; ++i) {
+                        CEntityInstance* ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, i);
+                        if (!ent || !ent->IsPlayerPawn()) continue;
+                        float o[3] = {}; ent->GetRenderEyeOrigin(o);
+                        const double dx = o[0] - g_CurrentGameCamera.origin[0], dy = o[1] - g_CurrentGameCamera.origin[1],
+                            dz = o[2] - g_CurrentGameCamera.origin[2], d = sqrt(dx * dx + dy * dy + dz * dz);
+                        if (d < best) { best = d; nearest = i; bestEye[0] = o[0]; bestEye[1] = o[1]; bestEye[2] = o[2]; }
+                    }
                 }
                 Filmmaker::MvmDebugLog_LinefAlways("spectate.resolve",
                     "FAILED at pawn stage: observerTarget=%d (engine observer target unusable, "
@@ -915,25 +1293,69 @@ static int AfxResolveSpectatedUserIdNow() {
         return -1;
     }
 
-    const int highest = GetHighestEntityIndex();
-    for (int i = 0; i <= highest; ++i) {
-        CEntityInstance* ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, i);
-        if (!ent || !ent->IsPlayerController())
-            continue;
-        if (ent->GetPlayerPawnHandle().GetEntryIndex() == pawn)
-            return i - 1;
+    const int frameCount = g_MirvTime.framecount_get();
+    if (g_spectatedUserIdCache.valid
+        && g_spectatedUserIdCache.frameCount == frameCount
+        && g_spectatedUserIdCache.epoch == g_registryEpoch
+        && g_spectatedUserIdCache.pawnIndex == pawn) {
+        return g_spectatedUserIdCache.userId;
     }
-    if (Filmmaker::MvmDebugLog_Active()) {
+
+    int resolvedUserId = -1;
+    // O(1) direct path: read m_hController off the pawn itself.
+    if (CEntityInstance* pPawn = AfxGetEntityFromIndexSafe(pawn); pPawn && pPawn->IsPlayerPawn()) {
+        const auto ch = pPawn->GetPlayerControllerHandle();
+        if (ch.IsValid()) {
+            const int ci = ch.GetEntryIndex();
+            CEntityInstance* ctrl = AfxGetEntityFromIndexSafe(ci);
+            if (ctrl && ctrl->IsPlayerController() && ctrl->GetPlayerPawnHandle().GetEntryIndex() == pawn)
+                resolvedUserId = ci - 1;
+        }
+    }
+
+    // Fallback: iterate only tracked player controllers (~10 entries vs 0..2048).
+    if (resolvedUserId < 0) {
+        if (g_entityHooksInstalled) {
+            for (const AfxTrackedEntity& entry : AfxEntityRegistry_PlayerControllers()) {
+                CEntityInstance* ent = AfxResolveTrackedEntity(entry);
+                if (!ent || !ent->IsPlayerController()) continue;
+                if (ent->GetPlayerPawnHandle().GetEntryIndex() == pawn) {
+                    resolvedUserId = entry.index - 1;
+                    break;
+                }
+            }
+        } else {
+            const int highest = GetHighestEntityIndex();
+            for (int i = 0; i <= highest; ++i) {
+                CEntityInstance* ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, i);
+                if (!ent || !ent->IsPlayerController()) continue;
+                if (ent->GetPlayerPawnHandle().GetEntryIndex() == pawn) {
+                    resolvedUserId = i - 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    g_spectatedUserIdCache.valid = true;
+    g_spectatedUserIdCache.frameCount = frameCount;
+    g_spectatedUserIdCache.epoch = g_registryEpoch;
+    g_spectatedUserIdCache.pawnIndex = pawn;
+    g_spectatedUserIdCache.userId = resolvedUserId;
+
+    if (resolvedUserId < 0 && Filmmaker::MvmDebugLog_Active()) {
         static ULONGLONG s_lastMs = 0;
         const ULONGLONG now = GetTickCount64();
         if (now - s_lastMs >= 1000) {
             s_lastMs = now;
+            int dbgObserver = -1;
+            AfxGetLocalObserverState(&dbgObserver);
             Filmmaker::MvmDebugLog_LinefAlways("spectate.resolve",
                 "FAILED at controller lookup: observerTarget=%d pawn=%d (no controller owns that pawn)",
                 dbgObserver, pawn);
         }
     }
-    return -1;
+    return resolvedUserId;
 }
 
 // Sticky wrapper around the resolve above.
@@ -948,20 +1370,18 @@ static int AfxResolveSpectatedUserIdNow() {
 // So a successful resolve is held briefly. Short enough that genuinely leaving a POV (free cam,
 // end of round) still reports -1 promptly, long enough to ride out the per-frame dropouts.
 int AfxGetSpectatedUserId() {
-    static int s_lastGood = -1;
-    static ULONGLONG s_lastGoodMs = 0;
     constexpr ULONGLONG kHoldMs = 1000;
 
     const int live = AfxResolveSpectatedUserIdNow();
     const ULONGLONG now = GetTickCount64();
     if (live >= 0) {
-        s_lastGood = live;
-        s_lastGoodMs = now;
+        g_heldUserIdLastGood = live;
+        g_heldUserIdLastGoodMs = now;
         return live;
     }
-    if (s_lastGood >= 0 && now - s_lastGoodMs <= kHoldMs)
-        return s_lastGood;
-    s_lastGood = -1;
+    if (g_heldUserIdLastGood >= 0 && now - g_heldUserIdLastGoodMs <= kHoldMs)
+        return g_heldUserIdLastGood;
+    g_heldUserIdLastGood = -1;
     return -1;
 }
 

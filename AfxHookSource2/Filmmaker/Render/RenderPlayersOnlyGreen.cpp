@@ -13,6 +13,7 @@
 #include "../../../Deps/release/prop/cs2/sdk_src/public/icvar.h"
 
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -90,14 +91,76 @@ struct SuppressedMaterialState {
 	bool hasTint = false;
 	float tint[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
 };
+// Lock-free double-buffered pointer hash set published from the main-thread material pump
+// and queried on render worker threads without acquiring g_suppressMutex.
+class AtomicMaterialPtrSet {
+public:
+	void ClearAll() {
+		const unsigned next = 1u - m_active.load(std::memory_order_acquire);
+		for (size_t i = 0; i < kCap; ++i) m_tables[next][i].store(0, std::memory_order_relaxed);
+		m_active.store(next, std::memory_order_release);
+		m_nonEmpty.store(false, std::memory_order_release);
+	}
+
+	template <typename Iter>
+	void PublishFrom(Iter begin, Iter end) {
+		const unsigned next = 1u - m_active.load(std::memory_order_acquire);
+		for (size_t i = 0; i < kCap; ++i) m_tables[next][i].store(0, std::memory_order_relaxed);
+		bool any = false;
+		for (auto it = begin; it != end; ++it) {
+			const uintptr_t key = reinterpret_cast<uintptr_t>(*it);
+			if (!key) continue;
+			size_t slot = HashPtr(key) & (kCap - 1);
+			for (size_t probe = 0; probe < kCap; ++probe) {
+				const uintptr_t cur = m_tables[next][slot].load(std::memory_order_relaxed);
+				if (cur == key || cur == 0) {
+					m_tables[next][slot].store(key, std::memory_order_relaxed);
+					any = true;
+					break;
+				}
+				slot = (slot + 1) & (kCap - 1);
+			}
+		}
+		m_active.store(next, std::memory_order_release);
+		m_nonEmpty.store(any, std::memory_order_release);
+	}
+
+	bool Contains(CMaterial2* material) const {
+		if (!material || !m_nonEmpty.load(std::memory_order_relaxed)) return false;
+		const uintptr_t key = reinterpret_cast<uintptr_t>(material);
+		const unsigned tbl = m_active.load(std::memory_order_acquire);
+		size_t slot = HashPtr(key) & (kCap - 1);
+		for (size_t probe = 0; probe < kCap; ++probe) {
+			const uintptr_t cur = m_tables[tbl][slot].load(std::memory_order_relaxed);
+			if (cur == key) return true;
+			if (cur == 0) return false;
+			slot = (slot + 1) & (kCap - 1);
+		}
+		return false;
+	}
+
+private:
+	static constexpr size_t kCap = 1024;
+	static size_t HashPtr(uintptr_t v) {
+		v ^= v >> 33;
+		v *= 0xff51afd7ed558ccdull;
+		v ^= v >> 33;
+		return static_cast<size_t>(v);
+	}
+	std::atomic<uintptr_t> m_tables[2][kCap];
+	std::atomic<unsigned> m_active{ 0 };
+	std::atomic<bool> m_nonEmpty{ false };
+};
+
 std::mutex g_suppressMutex;
 std::vector<CMaterial2*> g_suppressPending;
 std::unordered_map<CMaterial2*, SuppressedMaterialState> g_suppressed;
 // Skip-class materials WITHOUT an alpha-test reference are opaque (rock/cloth debris chunks).
 // The alpha poke cannot remove those, but the ordinary chroma swap is safe on them -- the
 // black-splat failure mode only exists for alpha-tested/translucent atlases. The pump publishes
-// this verdict; the render-thread Apply loop queries it under the same mutex.
+// this verdict into the lock-free double-buffered set below for render worker queries.
 std::unordered_set<CMaterial2*> g_suppressedWantsChroma;
+AtomicMaterialPtrSet g_suppressedWantsChromaFast;
 
 // Runtime-extendable shader-skip vocabulary (see RenderPlayersOnlyGreen_ShaderNameIsSkipped).
 // The builtins live in the query function; this list is the console-driven experimentation
@@ -322,6 +385,7 @@ void PumpSuppressedMaterials() {
 		std::lock_guard<std::mutex> lock(g_suppressMutex);
 		pending.swap(g_suppressPending);
 	}
+	bool wantsChromaDirty = false;
 	for (CMaterial2* material : pending) {
 		if (!material || g_suppressed.count(material)) continue;
 		SuppressedMaterialState state;
@@ -340,19 +404,16 @@ void PumpSuppressedMaterials() {
 		}
 		if (changed) SceneSystem_UpdateMaterial(material);
 		g_suppressed.emplace(material, state);
-		{
-			// EVERY skip-class material goes back onto the chroma repaint, alpha-tested ones
-			// included. The alpha-test poke alone cannot erase them: the engine clamps
-			// g_flAlphaTestReference to [0,1], so solid leaf interiors still pass and the sprite
-			// renders as a dark silhouette (measured on de_cache detail foliage 2026-08-20).
-			// Swapping to the chroma material draws the whole quad flat emissive green, which is
-			// invisible against the plate. This is only safe because the chroma material now
-			// kills its lit term (black colour tint + albedo factor 0); the black splats this
-			// used to cause came from the older lit chroma, not from the swap itself.
-			std::lock_guard<std::mutex> lock(g_suppressMutex);
-			g_suppressedWantsChroma.insert(material);
-		}
-	if (MvmDebugLog_Active()) {
+		// EVERY skip-class material goes back onto the chroma repaint, alpha-tested ones
+		// included. The alpha-test poke alone cannot erase them: the engine clamps
+		// g_flAlphaTestReference to [0,1], so solid leaf interiors still pass and the sprite
+		// renders as a dark silhouette (measured on de_cache detail foliage 2026-08-20).
+		// Swapping to the chroma material draws the whole quad flat emissive green, which is
+		// invisible against the plate. This is only safe because the chroma material now
+		// kills its lit term (black colour tint + albedo factor 0); the black splats this
+		// used to cause came from the older lit chroma, not from the swap itself.
+		if (g_suppressedWantsChroma.insert(material).second) wantsChromaDirty = true;
+		if (MvmDebugLog_Active()) {
 			char name[256] = {};
 			SceneSystem_MaterialName(material, name, sizeof(name));
 			MvmDebugLog_Linef("render.playersonlygreen.suppress",
@@ -361,6 +422,10 @@ void PumpSuppressedMaterials() {
 				state.hasTint ? 1 : 0, state.hasAlphaRef ? 0 : 1, changed ? 1 : 0,
 				(unsigned)g_suppressed.size());
 		}
+	}
+	if (wantsChromaDirty) {
+		g_suppressedWantsChromaFast.PublishFrom(
+			g_suppressedWantsChroma.begin(), g_suppressedWantsChroma.end());
 	}
 }
 
@@ -391,24 +456,23 @@ void RestoreSuppressedMaterials() {
 		MvmDebugLog_LinefAlways("render.playersonlygreen.suppress",
 			"restored %u suppressed material(s)", restored);
 	g_suppressed.clear();
+	g_suppressedWantsChroma.clear();
+	g_suppressedWantsChromaFast.ClearAll();
 	std::lock_guard<std::mutex> lock(g_suppressMutex);
 	g_suppressPending.clear();
-	g_suppressedWantsChroma.clear();
 }
 
 } // namespace
 
 void RenderPlayersOnlyGreen_NoteSkipClassMaterial(CMaterial2* material) {
-	if (!material) return;
+	if (!material || g_suppressedWantsChromaFast.Contains(material)) return;
 	std::lock_guard<std::mutex> lock(g_suppressMutex);
 	if (g_suppressPending.size() < 512)
 		g_suppressPending.push_back(material);
 }
 
 bool RenderPlayersOnlyGreen_SkipClassWantsChroma(CMaterial2* material) {
-	if (!material) return false;
-	std::lock_guard<std::mutex> lock(g_suppressMutex);
-	return g_suppressedWantsChroma.count(material) != 0;
+	return g_suppressedWantsChromaFast.Contains(material);
 }
 
 bool RenderPlayersOnlyGreen_PrepareMaterial() {
@@ -507,10 +571,11 @@ void RenderPlayersOnlyGreen_OnLevelInit() {
 	// Level teardown: the suppressed-material pointers die with the level. Clear WITHOUT
 	// restoring -- writing into freed material memory is the crash, not the leak.
 	g_suppressed.clear();
+	g_suppressedWantsChroma.clear();
+	g_suppressedWantsChromaFast.ClearAll();
 	{
 		std::lock_guard<std::mutex> lock(g_suppressMutex);
 		g_suppressPending.clear();
-		g_suppressedWantsChroma.clear();
 	}
 	SceneSystem_RestorePlayersOnlyGreenMaterials();
 	g_renderActive.store(false, std::memory_order_release);
@@ -599,6 +664,7 @@ void RenderPlayersOnlyGreen_SetRenderPassActive(bool active, int passOrdinal, bo
 }
 
 bool RenderPlayersOnlyGreen_RenderActive() {
+	if (!g_renderActive.load(std::memory_order_relaxed)) return false;
 	// No recorded render repaints anything any more: a job's Players Only is masked by depth
 	// (RenderPassPlan.h), so the chroma repaint belongs to the live workspace view alone.
 	if (AfxStreams_CurrentPassRenderKey() >= 0) return false;

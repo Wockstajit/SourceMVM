@@ -49,8 +49,8 @@ Opening `index.html` from disk will not work.
 | Workshop Maps (`workshop`) | Native map grid with the shared Workshop filters, keyword editor and the GO mode popup |
 | Custom Resolution (`videoresolution`) | The control injected into CS2 Video settings |
 | Demo Bar Buttons (`demobar`) | The controls Source MVM docks onto CS2's own demo bar |
-| Easter Eggs (`eastereggs`) | Gen X hints, E-girl sparkles, Sony Vegas intervention, Clippy |
-| Onboarding (`onboarding`) | Clippy the clapperboard and the sample lesson |
+| Easter Eggs (`eastereggs`) | Gen X hints, E-girl sparkles, Sony Vegas intervention, the paperclip |
+| Onboarding (`onboarding`) | Clappy the clapperboard and his first-launch tour |
 
 The **Context** rows at the top of the sidebar swap the stage between the in-game surfaces and the
 menu-context ones, which are a different Panorama context in game.

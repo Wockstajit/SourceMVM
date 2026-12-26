@@ -21,23 +21,27 @@ RWStructuredBuffer<float4> nativePlanes:register(u4);
     nativePlanes[id.x*4+2]=float4(0,1,-item.rectangle.y,0);
     nativePlanes[id.x*4+3]=float4(0,-1,item.rectangle.w,0);
 }
-[numthreads(64,1,1)]void NativeFinalize(uint3 id:SV_DispatchThreadID){
+[numthreads(64,1,1)]void NativeFinalize(uint3 id:SV_DispatchThreadID,uint3 gtid:SV_GroupThreadID,uint3 gid:SV_GroupID){
     uint tiles=grid.y*grid.z;
-    if(id.x==tiles+grid.w&&nearbyList.x){
+    uint total=tiles+grid.w;
+    if(nearbyList.x&&gid.x==(total>>6)){
         uint occupied=0;
         for(uint word=0;word<list.y;++word){
-            uint bits=0;
-            [loop]for(uint bit=0;bit<32;++bit){
-                uint record=word*32+bit;if(record>=list.x)break;
-                if(FirstPersonLight(lights[record]))bits|=1u<<bit;
+            uint record=word*32+gtid.x;
+            uint hit=(gtid.x<32&&record<list.x&&FirstPersonLight(lights[record]))?(1u<<gtid.x):0u;
+            if(gtid.x<32)s_fpBits[gtid.x]=hit;
+            GroupMemoryBarrierWithGroupSync();
+            if(gtid.x==0){
+                uint bits=0;
+                [unroll]for(uint b=0;b<32;++b)bits|=s_fpBits[b];
+                masks[nearbyList.x+word]=bits;
+                if(bits&&word<32)occupied|=1u<<word;
             }
-            masks[nearbyList.x+word]=bits;
-            if(bits&&word<32)occupied|=1u<<word;
+            GroupMemoryBarrierWithGroupSync();
         }
-        if(control.w)for(uint word=0;word<list.y;++word)masks[control.w+nearbyList.x+word]=occupied;
-        return;
+        if(control.w&&gtid.x==0)for(uint word=0;word<list.y;++word)masks[control.w+nearbyList.x+word]=occupied;
     }
-    if(id.x>=tiles+grid.w||!control.w)return;
+    if(id.x>=total||!control.w)return;
     uint base=id.x<tiles?list.z+id.x*list.y:list.w+(id.x-tiles)*list.y;
     uint occupied=0;
     for(uint word=0;word<list.y;++word)if(masks[base+word]&&word<32)occupied|=1u<<word;

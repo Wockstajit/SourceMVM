@@ -89,7 +89,7 @@ CON_COMMAND(mirv_noflash, "Disables flash overlay.")
 
 bool g_bMirvFovEnabled = false;
 float g_fMirvFovValue = 90.0;
-float g_bMirvFovHandleZoom = true;
+bool g_bMirvFovHandleZoom = true;
 float g_fMirvFovMinUnzoomedFov = 90.0;
 
 extern float GetLastCameraFov();
@@ -213,78 +213,107 @@ CON_COMMAND(mirv_fov,"allows overriding FOV (Field Of View) of the camera")
 	}
 }
 
-bool shouldGlowProjectile(const char* className, int team) {
-	if (team != 2 && team != 3) return true;
+static SOURCESDK::CS2::Cvar_s* GetShowXrayCvar() {
+	if (!SOURCESDK::CS2::g_pCVar) return nullptr;
+	static SOURCESDK::CS2::ConVarHandle s_handle;
+	if (!s_handle.IsValid()) {
+		s_handle = SOURCESDK::CS2::g_pCVar->FindConVar("spec_show_xray", false);
+		if (!s_handle.IsValid()) return nullptr;
+	}
+	return SOURCESDK::CS2::g_pCVar->GetCvar(s_handle.Get());
+}
 
-	bool shouldGlow = true;
-	std::string teamStr = team == 2 ? "t" : "ct";
+bool shouldGlowProjectile(const char* className, int team) {
+	if (!g_MirvGlow.anyNadeDisabled.load(std::memory_order_relaxed)) return true;
+	if (!className || (team != 2 && team != 3)) return true;
+
+	const int teamIdx = (team == 2) ? 0 : 1;
 
 	if (!_stricmp(className, "smokegrenade_projectile")) {
-		shouldGlow = g_MirvGlow.nades["smokes"][teamStr];
-
+		return g_MirvGlow.nades[MirvGlow::Nade_Smokes][teamIdx];
 	} else if (!_stricmp(className, "hegrenade_projectile")) {
-		shouldGlow = g_MirvGlow.nades["grenades"][teamStr];
-
+		return g_MirvGlow.nades[MirvGlow::Nade_Grenades][teamIdx];
 	} else if (!_stricmp(className, "flashbang_projectile")) {
-		shouldGlow = g_MirvGlow.nades["flashbangs"][teamStr];
-
+		return g_MirvGlow.nades[MirvGlow::Nade_Flashbangs][teamIdx];
 	} else if (!_stricmp(className, "molotov_projectile")) {
-		shouldGlow = g_MirvGlow.nades["molotovs"][teamStr];
-
+		return g_MirvGlow.nades[MirvGlow::Nade_Molotovs][teamIdx];
 	} else if (!_stricmp(className, "decoy_projectile")) {
-		shouldGlow = g_MirvGlow.nades["decoys"][teamStr];
+		return g_MirvGlow.nades[MirvGlow::Nade_Decoys][teamIdx];
 	}
 
-	return shouldGlow;
+	return true;
 }
 
 typedef void (__fastcall *g_Original_setGlowProps_t)(u_char* glowProperty, int param_2, float param_3);
 g_Original_setGlowProps_t g_Original_setGlowProps = nullptr;
 
 void new_setGlowProps (u_char* glowProperty, int param_2, float param_3) {
-	SOURCESDK::CS2::Cvar_s * handle_show_xray = SOURCESDK::CS2::g_pCVar->GetCvar(SOURCESDK::CS2::g_pCVar->FindConVar("spec_show_xray", false).Get());
+	if (!g_MirvGlow.hasAnyOverride.load(std::memory_order_relaxed))
+		return g_Original_setGlowProps(glowProperty, param_2, param_3);
+
+	SOURCESDK::CS2::Cvar_s * handle_show_xray = GetShowXrayCvar();
 
 	if (handle_show_xray != nullptr && handle_show_xray->m_Value.m_bValue == true) {
-		auto shouldGlow = true;
-		CEntityInstance* resolvedPlayerPawn = 0;
+		bool shouldGlow = true;
+		bool matchedEntity = false;
 
 		auto ent = (CEntityInstance*)(glowProperty - g_clientDllOffsets.C_BaseModelEntity.m_Glow);
-		auto name = ent->GetClassName();
-		auto team = ent->GetTeam();
-		auto handle = ent->GetHandle();
 
-		if (handle.IsValid() && g_MirvGlow.entities.find(handle.ToInt()) != g_MirvGlow.entities.end()) {
-			shouldGlow = g_MirvGlow.entities[handle.ToInt()];
-		} else if (StringEndsWith(name, "_projectile") && (team == 2 || team == 3)) {
-			shouldGlow = shouldGlowProjectile(name, team);
-		} else if (ent->IsPlayerPawn()) {
-			resolvedPlayerPawn = ent;
-		} else {
-			auto ownerHandle = SOURCESDK::CS2::CEntityHandle::CEntityHandle(*(uint32_t*)((u_char*)ent + g_clientDllOffsets.C_BaseEntity.m_hOwnerEntity));
-			if (ownerHandle.IsValid()) {
-				auto ownerEnt = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,ownerHandle.GetEntryIndex());
-				if (0 != ownerEnt && ownerEnt->IsPlayerPawn()) {
-					resolvedPlayerPawn = ownerEnt;
+		if (!g_MirvGlow.entities.empty()) {
+			auto handle = ent->GetHandle();
+			if (handle.IsValid()) {
+				auto it = g_MirvGlow.entities.find(handle.ToInt());
+				if (it != g_MirvGlow.entities.end()) {
+					shouldGlow = it->second;
+					matchedEntity = true;
 				}
-			} else {
-				auto sceneNode = *(u_char**)(ent + g_clientDllOffsets.C_BaseEntity.m_pGameSceneNode);
-				auto parentNode = *(u_char**)(sceneNode + g_clientDllOffsets.CGameSceneNode.m_pParent);
-				if (0 != parentNode) {
-					auto parentEnt = *(CEntityInstance**)(parentNode + g_clientDllOffsets.CGameSceneNode.m_pOwner);
-					if (0 != parentEnt && parentEnt->IsPlayerPawn()) {
-						resolvedPlayerPawn = parentEnt;
-					}
-				};
 			}
 		}
 
-		if (0 != resolvedPlayerPawn) {
-			auto controllerHandle = resolvedPlayerPawn->GetPlayerControllerHandle();
-			if (controllerHandle.IsValid()) {
-				if(auto controller = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,controllerHandle.GetEntryIndex())) {
-					auto steamId = controller->GetSteamId();
+		if (!matchedEntity) {
+			const bool hasPlayers = !g_MirvGlow.players.empty();
+			const bool hasNades = g_MirvGlow.anyNadeDisabled.load(std::memory_order_relaxed);
+			if (hasPlayers || hasNades) {
+				auto name = ent->GetClassName();
+				auto team = ent->GetTeam();
+				if (StringEndsWith(name, "_projectile") && (team == 2 || team == 3)) {
+					if (hasNades)
+						shouldGlow = shouldGlowProjectile(name, team);
+				} else if (hasPlayers) {
+					CEntityInstance* resolvedPlayerPawn = 0;
+					if (ent->IsPlayerPawn()) {
+						resolvedPlayerPawn = ent;
+					} else {
+						auto ownerHandle = SOURCESDK::CS2::CEntityHandle::CEntityHandle(*(uint32_t*)((u_char*)ent + g_clientDllOffsets.C_BaseEntity.m_hOwnerEntity));
+						if (ownerHandle.IsValid()) {
+							auto ownerEnt = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, ownerHandle.GetEntryIndex());
+							if (0 != ownerEnt && ownerEnt->IsPlayerPawn()) {
+								resolvedPlayerPawn = ownerEnt;
+							}
+						} else {
+							auto sceneNode = *(u_char**)(ent + g_clientDllOffsets.C_BaseEntity.m_pGameSceneNode);
+							if (0 != sceneNode) {
+								auto parentNode = *(u_char**)(sceneNode + g_clientDllOffsets.CGameSceneNode.m_pParent);
+								if (0 != parentNode) {
+									auto parentEnt = *(CEntityInstance**)(parentNode + g_clientDllOffsets.CGameSceneNode.m_pOwner);
+									if (0 != parentEnt && parentEnt->IsPlayerPawn()) {
+										resolvedPlayerPawn = parentEnt;
+									}
+								}
+							}
+						}
+					}
 
-					if (g_MirvGlow.players.find(steamId) != g_MirvGlow.players.end()) shouldGlow = g_MirvGlow.players[steamId];
+					if (0 != resolvedPlayerPawn) {
+						auto controllerHandle = resolvedPlayerPawn->GetPlayerControllerHandle();
+						if (controllerHandle.IsValid()) {
+							if (auto controller = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, controllerHandle.GetEntryIndex())) {
+								auto steamId = controller->GetSteamId();
+								auto it = g_MirvGlow.players.find(steamId);
+								if (it != g_MirvGlow.players.end()) shouldGlow = it->second;
+							}
+						}
+					}
 				}
 			}
 		}
@@ -300,6 +329,7 @@ org_shouldGlow_t org_shouldGlow = nullptr;
 
 bool new_shouldGlow(u_char* glowProperty) {
 	auto result = org_shouldGlow(glowProperty);
+	if (g_MirvGlow.entities.empty()) return result;
 	// see where this function is called, in the block where result of this fn is true
 	// if (*(longlong **)(param_1 + 0x18) != (longlong *)0x0) {
     //   lVar7 = (**(code **)(**(longlong **)(param_1 + 0x18) + 0x1a8))();
@@ -309,8 +339,11 @@ bool new_shouldGlow(u_char* glowProperty) {
 	auto ent = (CEntityInstance*)(glowProperty - g_clientDllOffsets.C_BaseModelEntity.m_Glow);
 	auto handle = ent->GetHandle();
 
-	if (handle.IsValid() && g_MirvGlow.entities.find(handle.ToInt()) != g_MirvGlow.entities.end()) {
-		result = g_MirvGlow.entities[handle.ToInt()];
+	if (handle.IsValid()) {
+		auto it = g_MirvGlow.entities.find(handle.ToInt());
+		if (it != g_MirvGlow.entities.end()) {
+			result = it->second;
+		}
 	}
 
 	return result;
@@ -324,22 +357,36 @@ CON_COMMAND(mirv_glow, "Manage glow drawing.")
     if (2 <= argC) {
         const char * arg1 = args->ArgV(1);
         if (!_stricmp("projectiles", arg1)) {
+            static constexpr const char* kNadeNames[MirvGlow::Nade_Count] = {
+                "smokes", "grenades", "flashbangs", "molotovs", "decoys"
+            };
             if (3 <= argC) {
-                auto arg2 = afxUtils::stringToLowerCase(args->ArgV(2));
+                const char* arg2 = args->ArgV(2);
+                int nadeIdx = -1;
+                for (int i = 0; i < MirvGlow::Nade_Count; ++i) {
+                    if (!_stricmp(arg2, kNadeNames[i])) {
+                        nadeIdx = i;
+                        break;
+                    }
+                }
 
-				if (g_MirvGlow.nades.find(arg2) != g_MirvGlow.nades.end()) {
+				if (nadeIdx >= 0) {
 					if (4 <= argC) {
-						auto arg3 = afxUtils::stringToLowerCase(args->ArgV(3));
-						auto nade = g_MirvGlow.nades[arg2];
-						if (nade.find(arg3) != nade.end()) {
+						const char* arg3 = args->ArgV(3);
+						int teamIdx = -1;
+						if (!_stricmp(arg3, "t")) teamIdx = 0;
+						else if (!_stricmp(arg3, "ct")) teamIdx = 1;
+						if (teamIdx >= 0) {
 							if (5 <= argC) {
-								g_MirvGlow.nades[arg2][arg3] = 0 != atoi(args->ArgV(4));
+								g_MirvGlow.nades[nadeIdx][teamIdx] = 0 != atoi(args->ArgV(4));
+								g_MirvGlow.RefreshFlags();
 								return;
 							}
 							advancedfx::Message(
 								"%s %s %s %s 0|1\n"
 								"Current Value: %s\n"
-								, arg0, arg1, arg2.c_str(), arg3.c_str(), nade[arg3] ? "1" : "0"
+								, arg0, arg1, kNadeNames[nadeIdx], teamIdx == 0 ? "t" : "ct",
+								g_MirvGlow.nades[nadeIdx][teamIdx] ? "1" : "0"
 							);
 							return;
 						}
@@ -348,8 +395,8 @@ CON_COMMAND(mirv_glow, "Manage glow drawing.")
 					advancedfx::Message(
 						"%s %s %s T  0|1 - Enable (1) / disable (0) glow for T %s.\n"
 						"%s %s %s CT 0|1 - Enable (1) / disable (0) glow for CT %s.\n"
-						, arg0, arg1, arg2.c_str(), arg1
-						, arg0, arg1, arg2.c_str(), arg1
+						, arg0, arg1, kNadeNames[nadeIdx], arg1
+						, arg0, arg1, kNadeNames[nadeIdx], arg1
 					);
 					return;
 				}
@@ -385,12 +432,14 @@ CON_COMMAND(mirv_glow, "Manage glow drawing.")
                     const char * arg3 = args->ArgV(3);
                     if(StringIBeginsWith(arg3,"x")) arg3++;
                     g_MirvGlow.players[strtoull(arg3,nullptr,10)] = 0 != atoi(args->ArgV(4));
+                    g_MirvGlow.RefreshFlags();
                     return;
                 }
                 else if (!_stricmp("remove", arg2) && 4 <= argC) {
                     const char * arg3 = args->ArgV(3);
                     if(StringIBeginsWith(arg3,"x")) arg3++;                    
                     g_MirvGlow.players.erase(strtoull(arg3,nullptr,10));
+                    g_MirvGlow.RefreshFlags();
                     return;
                 }
                 else if (!_stricmp("print", arg2)) {
@@ -421,11 +470,13 @@ CON_COMMAND(mirv_glow, "Manage glow drawing.")
                 if (!_stricmp("set", arg2) && 5 <= argC) {
                     auto arg3 = atoi(args->ArgV(3));
                     g_MirvGlow.entities[arg3] = 0 != atoi(args->ArgV(4));
+                    g_MirvGlow.RefreshFlags();
                     return;
                 }
                 else if (!_stricmp("remove", arg2) && 4 <= argC) {
                     auto arg3 = atoi(args->ArgV(3));
                     g_MirvGlow.entities.erase(arg3);
+                    g_MirvGlow.RefreshFlags();
                     return;
                 }
                 else if (!_stricmp("print", arg2)) {

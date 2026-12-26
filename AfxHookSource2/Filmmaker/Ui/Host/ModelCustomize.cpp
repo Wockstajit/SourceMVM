@@ -17,8 +17,7 @@
 #include "../../Cosmetics/CustomizeTarget.h"
 #include "../../Platform/JsonParser.h"
 
-#include <cstdlib>
-#include <cstring>
+#include <cstdint>
 #include <string>
 
 namespace Filmmaker {
@@ -28,79 +27,24 @@ namespace {
 
 using CM = CustomizeModel;
 
-// A JSON string starting at s (the opening quote), decoded; end gets the index after its closing quote.
-bool ReadString(const std::string& line, size_t s, std::string& out, size_t& end) {
-	if (s >= line.size() || line[s] != '"') return false;
-	size_t q = s + 1;
-	while (q < line.size() && line[q] != '"') q += line[q] == '\\' ? 2 : 1;
-	if (q >= line.size()) return false;
-	JsonValue v;
-	if (!JsonParse(line.substr(s, q - s + 1), v)) return false;
-	out = v.AsString();
-	end = q + 1;
-	return true;
-}
-
-// `"key":<number>` in the row's meta object.
-bool Number(const std::string& line, const char* key, double& out) {
-	const std::string k = std::string("\"") + key + "\":";
-	const size_t at = line.find(k);
-	if (at == std::string::npos) return false;
-	const char* p = line.c_str() + at + k.size();
-	char* e = nullptr;
-	const double v = std::strtod(p, &e);
-	if (e == p) return false;
-	out = v;
-	return true;
-}
-
-// `"key":"text"` in the row's meta object.
-std::string Text(const std::string& line, const char* key) {
-	const std::string k = std::string("\"") + key + "\":\"";
-	const size_t at = line.find(k);
-	if (at == std::string::npos) return std::string();
-	const size_t s = at + k.size(), e = line.find('"', s);
-	return e == std::string::npos ? std::string() : line.substr(s, e - s);
-}
-
-// One catalog row: ["Name","value",{"color":rarColor(6),"def":7,"paint":801,"wearMin":0.05,...}],
-bool ReadItem(const std::string& line, size_t first, CM::Item& it) {
-	size_t end = 0;
-	if (!ReadString(line, first + 1, it.name, end)) return false;
-	const size_t v = line.find('"', end);
-	if (v == std::string::npos || !ReadString(line, v, it.value, end)) return false;
-	const size_t tier = line.find("rarColor(", end);
-	it.tier = tier != std::string::npos ? std::atoi(line.c_str() + tier + 9) : -1;
-	double n = 0.0;
-	if (Number(line, "def", n)) it.def = (int)n;
-	if (Number(line, "paint", n)) it.paint = (int)n;
-	if (Number(line, "wearMin", n)) it.wearMin = (float)n;
-	if (Number(line, "wearMax", n)) it.wearMax = (float)n;
-	const std::string team = Text(line, "team");
-	it.team = team == "CT" ? 3 : (team == "T" ? 2 : 0);
-	it.model = Text(line, "model");
-	it.img = Text(line, "img");
-	return true;
-}
-
-// Every slot list of the catalog, read once.
+// Every slot list of the catalog, read once from CosmeticsCatalog_Entries (shared single-parse).
 void ReadCatalog(std::vector<CM::Item> (&out)[CM::SlotCount]) {
-	static const char* const kLists[CM::SlotCount] = { "agent: [", "primary: [", "secondary: [", "knife: [", "gloves: [" };
 	for (int s = 0; s < CM::SlotCount; ++s) {
-		const char* p = std::strstr(CosmeticsCatalog_Text(), kLists[s]);
-		if (!p) continue;
-		p = std::strchr(p, '\n');
-		while (p && *p) {
-			++p;
-			const char* end = std::strchr(p, '\n');
-			const std::string line(p, end ? (size_t)(end - p) : std::strlen(p));
-			p = end;
-			const size_t first = line.find_first_not_of(" \t\r");
-			if (first == std::string::npos) continue;
-			if (line[first] == ']') break;                 // the end of this slot's list
-			if (line.compare(first, 2, "[\"") != 0) continue; // the raw-string seams between rows
+		const auto& src = CosmeticsCatalog_Entries(static_cast<CosmeticCatalogSlot>(s));
+		out[s].reserve(src.size());
+		for (const CosmeticCatalogEntry& e : src) {
 			CM::Item it;
-			if (ReadItem(line, first, it)) out[s].push_back(std::move(it));
+			it.name = e.name;
+			it.value = e.value;
+			it.def = e.def;
+			it.paint = e.paint;
+			it.tier = e.tier;
+			it.team = e.team;
+			it.wearMin = e.wearMin;
+			it.wearMax = e.wearMax;
+			it.model = e.model;
+			it.img = e.img;
+			out[s].push_back(std::move(it));
 		}
 	}
 }
@@ -187,13 +131,16 @@ void FillCustomizeModel(CustomizeModel& out) {
 
 	out.ogViewmodel = BowieOgViewmodel_Enabled();
 
-	// ---- the roster and the target, parsed when the text changed
-	static std::string last;
+	// ---- the roster and the target, parsed only when the published revision changed
+	static bool haveRev = false;
+	static uint64_t lastRev = 0;
 	static const CustomizeModel* lastOut = nullptr;
-	const std::string& json = CustomizeTarget_StateJson();
-	if (json == last && lastOut == &out) return;
-	last = json;
+	const uint64_t rev = CustomizeTarget_StateRevision();
+	if (haveRev && rev == lastRev && lastOut == &out) return;
+	haveRev = true;
+	lastRev = rev;
 	lastOut = &out;
+	const std::string& json = CustomizeTarget_StateJson();
 	JsonValue root;
 	if (JsonParse(json, root)) ReadState(root, out);
 }

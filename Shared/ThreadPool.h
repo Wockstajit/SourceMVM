@@ -17,6 +17,11 @@ namespace advancedfx {
 			}
 
 			virtual void Execute() = 0;
+
+			// Default ownership deletes heap-allocated tasks; stack/pooled tasks can override.
+			virtual void Release() {
+				delete this;
+			}
 		};
 
 		static size_t GetDefaultThreadCount() {
@@ -42,7 +47,7 @@ namespace advancedfx {
 		void QueueTask(class CTask* task) {
 			if (m_Threads.size() == 0) {
 				task->Execute();
-				delete task;
+				task->Release();
 				return;
 			}
 
@@ -51,21 +56,28 @@ namespace advancedfx {
 			m_QueueCv.notify_one();
 		}
 
-		void QueueTasks(const std::vector<class CTask*> & tasks) {
+		void QueueTasks(CTask* const* tasks, size_t count) {
+			if (count == 0) return;
 			if (m_Threads.size() == 0) {
-				for (size_t i = 0; i < tasks.size(); i++) {
+				for (size_t i = 0; i < count; i++) {
 					CTask* task = tasks[i];
 					task->Execute();
-					delete task;
+					task->Release();
 				}
 				return;
 			}
 
 			std::unique_lock<std::mutex> lock(m_QueueMutex);
-			for (size_t i = 0; i < tasks.size(); i++) {
+			for (size_t i = 0; i < count; i++) {
 				m_Queue.push(tasks[i]);
 			}
-			m_QueueCv.notify_one();
+			if (count > 1) m_QueueCv.notify_all();
+			else m_QueueCv.notify_one();
+		}
+
+		void QueueTasks(const std::vector<class CTask*> & tasks) {
+			if (!tasks.empty())
+				QueueTasks(tasks.data(), tasks.size());
 		}
 
 		size_t GetThreadCount() {
@@ -89,7 +101,7 @@ namespace advancedfx {
 					if (!m_Queue.empty()) m_QueueCv.notify_one();
 					lock.unlock();
 					task->Execute();
-					delete task;
+					task->Release();
 					lock.lock();
 				}
 				else {

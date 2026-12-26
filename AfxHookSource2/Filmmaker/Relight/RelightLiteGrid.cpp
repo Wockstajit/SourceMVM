@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -48,9 +49,10 @@ struct Request {
     std::shared_ptr<const Environment::OcclusionMesh> world;
     LiteGridLayout layout;
     std::vector<LiteLamp> lamps;
+    std::vector<LiteLamp> sceneLamps;
     uint64_t lampKey=0;
     Vec3 towardSun{};
-    bool sunUp=false;
+    bool sunUp=false,sunLit=false;
     LiteGridColours colours;
 };
 struct Result {
@@ -72,17 +74,53 @@ struct Worker {
     std::mutex mutex;
     std::condition_variable wake;
     Request wanted;
-    bool hasWanted=false,stop=false;
+    bool hasWanted=false,clearWorld=false,stop=false;
     std::unique_ptr<Result> ready;
     std::string status="idle";
     // Bumped when the newest request differs in that input: a stage that depends on it gives up.
     std::atomic<uint64_t> worldSerial{0},lampSerial{0},sunSerial{0};
     std::atomic<bool> stopping{false};
     std::thread thread;
+
+    // Persistent worker pool reused across all bake/compose stages to avoid per-stage OS thread churn.
+    std::mutex poolMutex;
+    std::condition_variable poolWake,poolDone;
+    std::vector<std::thread> poolThreads;
+    std::function<void()> poolTask;
+    uint64_t poolEpoch=0;
+    unsigned poolPending=0;
+    bool poolStop=false;
+
+    Worker() {
+        const unsigned helpers=WorkerThreads()-1;
+        poolThreads.reserve(helpers);
+        for(unsigned i=0;i<helpers;++i){
+            poolThreads.emplace_back([this]{
+                SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+                uint64_t seen=0;
+                for(;;){
+                    {
+                        std::unique_lock<std::mutex> lock(poolMutex);
+                        poolWake.wait(lock,[&]{return poolStop||poolEpoch!=seen;});
+                        if(poolStop)return;
+                        seen=poolEpoch;
+                    }
+                    poolTask();
+                    {
+                        std::lock_guard<std::mutex> lock(poolMutex);
+                        if(--poolPending==0)poolDone.notify_one();
+                    }
+                }
+            });
+        }
+    }
     ~Worker() {
         {std::lock_guard<std::mutex> lock(mutex);stop=true;}
         stopping=true;wake.notify_all();
         if(thread.joinable())thread.join();
+        {std::lock_guard<std::mutex> lock(poolMutex);poolStop=true;}
+        poolWake.notify_all();
+        for(auto& helper:poolThreads)if(helper.joinable())helper.join();
     }
 
     void Say(const std::string& text) {std::lock_guard<std::mutex> lock(mutex);status=text;}
@@ -90,7 +128,6 @@ struct Worker {
         std::atomic<size_t> next{0};std::atomic<bool> aborted{false};
         constexpr size_t chunk=64;
         auto run=[&]{
-            SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
             for(;;){
                 if(stopping.load(std::memory_order_relaxed)||stale()){aborted=true;return;}
                 const size_t first=next.fetch_add(chunk);
@@ -98,41 +135,66 @@ struct Worker {
                 body(first,(std::min)(count,first+chunk));
             }
         };
-        std::vector<std::thread> pool;
-        for(unsigned i=1;i<WorkerThreads();++i)pool.emplace_back(run);
+        if(poolThreads.empty()||count<=chunk){
+            run();
+            return !aborted;
+        }
+        {
+            std::lock_guard<std::mutex> lock(poolMutex);
+            poolTask=run;
+            poolPending=unsigned(poolThreads.size());
+            ++poolEpoch;
+        }
+        poolWake.notify_all();
         run();
-        for(auto& thread:pool)thread.join();
+        {
+            std::unique_lock<std::mutex> lock(poolMutex);
+            poolDone.wait(lock,[&]{return poolPending==0;});
+            poolTask={};
+        }
         return !aborted;
     }
     void Run() {
         std::shared_ptr<const Environment::OcclusionMesh> world;
         Environment::SurfaceRayGrid rays;LiteGridBake bake;
-        bool traced=false,lampsDone=false,sunDone=false,sunUp=false;
-        uint64_t lampKey=0;Vec3 towardSun{},fallback{};Geometry geometry;
+        std::vector<Vec3> first,bands,next;
+        bool traced=false,lampsDone=false,sunDone=false,sunUp=false,hasFallbackHit=false;
+        uint64_t lampKey=0;Vec3 towardSun{},lampFallback{},sunFallback{};Geometry geometry;
         double traceMs=0,lampMs=0,sunMs=0;
         using Clock=std::chrono::steady_clock;
         auto since=[](Clock::time_point from){return std::chrono::duration<double,std::milli>(Clock::now()-from).count();};
         for(;;){
-            Request r;uint64_t worldAt,lampAt,sunAt;
+            Request r;uint64_t worldAt,lampAt,sunAt;bool doClear=false;
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 // The ray grid over a map's render triangles is tens of megabytes; an idle worker
                 // gives it back and rebuilds it (a second or two) the next time the sun moves.
-                while(!wake.wait_for(lock,std::chrono::seconds(30),[&]{return stop||hasWanted;}))
+                while(!wake.wait_for(lock,std::chrono::seconds(30),[&]{return stop||hasWanted||clearWorld;}))
                     if(rays.Valid()){lock.unlock();rays=Environment::SurfaceRayGrid{};lock.lock();}
                 if(stop)return;
-                r=std::move(wanted);hasWanted=false;
+                if(clearWorld){doClear=true;clearWorld=false;hasWanted=false;wanted=Request{};ready.reset();status="idle";}
+                else {r=std::move(wanted);hasWanted=false;}
                 worldAt=worldSerial.load();lampAt=lampSerial.load();sunAt=sunSerial.load();
+            }
+            if(doClear){
+                world.reset();rays=Environment::SurfaceRayGrid{};bake=LiteGridBake{};
+                first.clear();first.shrink_to_fit();bands.clear();bands.shrink_to_fit();next.clear();next.shrink_to_fit();
+                traced=lampsDone=sunDone=sunUp=hasFallbackHit=false;lampKey=0;towardSun={};lampFallback={};sunFallback={};geometry={};
+                continue;
             }
             if(!r.world)continue;
             if(r.world!=world){
-                world=r.world;traced=lampsDone=sunDone=false;rays=Environment::SurfaceRayGrid{};
+                world=r.world;traced=lampsDone=sunDone=sunUp=hasFallbackHit=false;rays=Environment::SurfaceRayGrid{};
+                lampFallback={};sunFallback={};
                 geometry=GeometryOf(*world);bake.Resize(r.layout);
             }
-            const bool recolour=fallback.x!=r.colours.albedo.x||fallback.y!=r.colours.albedo.y||fallback.z!=r.colours.albedo.z;
-            const bool sunMoved=sunUp!=r.sunUp||towardSun.x!=r.towardSun.x||towardSun.y!=r.towardSun.y||towardSun.z!=r.towardSun.z;
-            const bool needLamps=!lampsDone||lampKey!=r.lampKey||recolour,needSun=!sunDone||sunMoved||recolour;
-            if((!traced||needLamps||(needSun&&r.sunUp))&&!rays.Valid()){
+            const bool recolourLamps=hasFallbackHit&&(lampFallback.x!=r.colours.albedo.x||lampFallback.y!=r.colours.albedo.y||lampFallback.z!=r.colours.albedo.z);
+            const bool recolourSun=hasFallbackHit&&(sunFallback.x!=r.colours.albedo.x||sunFallback.y!=r.colours.albedo.y||sunFallback.z!=r.colours.albedo.z);
+            const bool sunDirChanged=sunUp!=r.sunUp||towardSun.x!=r.towardSun.x||towardSun.y!=r.towardSun.y||towardSun.z!=r.towardSun.z;
+            const bool needLamps=!lampsDone||lampKey!=r.lampKey||recolourLamps;
+            // Dimming the sun to zero keeps bake.sun warm; a night map that starts at sun=0 skips tracing sun rays until lit.
+            const bool needSun=r.sunUp?(r.sunLit&&(!sunDone||sunDirChanged||recolourSun)):(!sunDone||sunUp);
+            if((!traced||needLamps||(needSun&&r.sunUp&&r.sunLit))&&!rays.Valid()){
                 Say("bounce grid: reading the map's triangles");
                 const auto start=Clock::now();
                 if(geometry.indices->size()<3||!Environment::BuildSurfaceRayGrid(*geometry.positions,*geometry.indices,rays)){
@@ -151,7 +213,11 @@ struct Worker {
                 // Render triangles are wound for back-face culling, so a back is evidence. Collision
                 // triangles are only trusted if most of what the probes see is a front.
                 size_t fronts=0,backs=0,inside=0;
-                for(const auto& hit:bake.hits){fronts+=hit.kind==LiteHitFront;backs+=hit.kind==LiteHitBack;}
+                hasFallbackHit=geometry.albedo==nullptr;
+                for(const auto& hit:bake.hits){
+                    fronts+=hit.kind==LiteHitFront;backs+=hit.kind==LiteHitBack;
+                    if(!hasFallbackHit&&LiteHitLit(hit.kind)&&hit.albedo==LiteHitNoAlbedo)hasFallbackHit=true;
+                }
                 if(!geometry.albedo&&backs*3>fronts+backs)std::fill(bake.inside.begin(),bake.inside.end(),uint8_t(0));
                 for(const auto flag:bake.inside)inside+=flag;
                 MvmDebugLog_LinefAlways("relight.lite.grid","probes=%ux%ux%u triangles=%zu threads=%u traceMs=%.0f fronts=%zu backs=%zu inside=%zu",
@@ -161,11 +227,20 @@ struct Worker {
                 lampsDone=false;
                 Say("bounce grid: lamps");
                 const auto start=Clock::now();
-                const auto bins=BinLiteLamps(r.lamps,bake.layout.low,bake.layout.high);
-                if(!Parallel(cells,[&](size_t a,size_t b){LiteGridLamps(mesh,bake,r.lamps,bins,r.colours.albedo,a,b);},
-                    [&]{return newWorld()||lampSerial.load(std::memory_order_relaxed)!=lampAt;}))continue;
-                lampsDone=true;lampKey=r.lampKey;lampMs=since(start);
-                MvmDebugLog_LinefAlways("relight.lite.grid","lamps=%zu lampMs=%.0f",r.lamps.size(),lampMs);
+                auto lampsStale=[&]{return newWorld()||lampSerial.load(std::memory_order_relaxed)!=lampAt;};
+                if(r.lamps.empty())std::fill(bake.lamps.begin(),bake.lamps.end(),Vec3{});
+                else {
+                    const auto bins=BinLiteLamps(r.lamps,bake.layout.low,bake.layout.high);
+                    if(!Parallel(cells,[&](size_t a,size_t b){LiteGridLampsInto(mesh,bake,r.lamps,bins,r.colours.albedo,a,b,bake.lamps);},lampsStale))continue;
+                }
+                if(r.sceneLamps.empty())bake.sceneLamps.clear();
+                else {
+                    bake.sceneLamps.resize(cells*6);
+                    const auto sceneBins=BinLiteLamps(r.sceneLamps,bake.layout.low,bake.layout.high);
+                    if(!Parallel(cells,[&](size_t a,size_t b){LiteGridLampsInto(mesh,bake,r.sceneLamps,sceneBins,r.colours.albedo,a,b,bake.sceneLamps);},lampsStale))continue;
+                }
+                lampsDone=true;lampKey=r.lampKey;lampFallback=r.colours.albedo;lampMs=since(start);
+                MvmDebugLog_LinefAlways("relight.lite.grid","lamps=%zu sceneLamps=%zu lampMs=%.0f",r.lamps.size(),r.sceneLamps.size(),lampMs);
             }
             if(needSun){
                 sunDone=false;
@@ -174,14 +249,30 @@ struct Worker {
                 if(!r.sunUp)std::fill(bake.sun.begin(),bake.sun.end(),Vec3{});
                 else if(!Parallel(cells,[&](size_t a,size_t b){LiteGridSun(mesh,bake,r.towardSun,r.colours.albedo,a,b);},
                     [&]{return newWorld()||sunSerial.load(std::memory_order_relaxed)!=sunAt;}))continue;
-                sunDone=true;sunUp=r.sunUp;towardSun=r.towardSun;sunMs=since(start);
+                sunDone=true;sunUp=r.sunUp;towardSun=r.towardSun;
+                if(r.sunUp)sunFallback=r.colours.albedo;
+                sunMs=since(start);
                 MvmDebugLog_LinefAlways("relight.lite.grid","sunUp=%u sunMs=%.0f",unsigned(sunUp),sunMs);
             }
-            fallback=r.colours.albedo;
             const auto start=Clock::now();
+            first.resize(cells*6);bands.resize(cells*6);next.resize(cells*6);
+            if(!Parallel(cells,[&](size_t a,size_t b){LiteGridComposeFirstRange(bake,r.colours,first,a,b);},newWorld))continue;
+            LiteGridFillInside(bake.layout,first,bake.inside);
+            bands=first;
+            const float reach=(std::min)({bake.layout.Cell().x,bake.layout.Cell().y,bake.layout.Cell().z})*.5f;
+            bool aborted=false;
+            for(unsigned pass=0;pass<LiteGridFeedbackPasses;++pass){
+                if(!Parallel(cells,[&](size_t a,size_t b){LiteGridComposeFeedbackRange(bake,r.colours,first,bands,next,reach,a,b);},newWorld)){
+                    aborted=true;break;
+                }
+                LiteGridFillInside(bake.layout,next,bake.inside);
+                bands.swap(next);
+            }
+            if(aborted)continue;
             auto result=std::make_unique<Result>();
             result->layout=bake.layout;
-            result->texels=LiteGridTexels(bake.layout,LiteGridCompose(bake,r.colours));
+            result->texels.resize(cells*6*4);
+            if(!Parallel(cells,[&](size_t a,size_t b){LiteGridTexelsRange(bake.layout,bands,result->texels,a,b);},newWorld))continue;
             char text[200];
             std::snprintf(text,sizeof(text),"ready: %ux%ux%u probes, %u threads; map %.1f s, lamps %.1f s, sun %.1f s, colours %.0f ms",
                 bake.layout.nx,bake.layout.ny,bake.layout.nz,WorkerThreads(),traceMs/1000,lampMs/1000,sunMs/1000,since(start));
@@ -199,14 +290,16 @@ struct Gpu {
     ProbePacking packing{};
     bool published=false;
 };
-std::unique_ptr<Worker> g_worker;
+std::mutex g_workerMutex;
+std::shared_ptr<Worker> g_worker;
+std::atomic<bool> g_gpuTeardownPending{false};
 Gpu g_gpu;
 // What the newest request was made from.
 std::shared_ptr<const Environment::OcclusionMesh> g_world;
 LiteGridLayout g_layout;
 uint64_t g_key=0,g_lampKey=0;
 Vec3 g_towardSun{};
-bool g_sunUp=false;
+bool g_sunUp=false,g_sunLit=false;
 
 bool Upload(ID3D11Device* device,const Result& result) {
     auto& g=g_gpu;
@@ -232,17 +325,49 @@ bool Upload(ID3D11Device* device,const Result& result) {
     return true;
 }
 }
+void ReleaseLiteGridCpuState() {
+    std::shared_ptr<Worker> worker;
+    {std::lock_guard<std::mutex> lock(g_workerMutex);worker=g_worker;}
+    if(!worker)return;
+    {
+        std::lock_guard<std::mutex> lock(worker->mutex);
+        ++worker->worldSerial;
+        worker->clearWorld=true;
+        worker->hasWanted=false;
+        worker->wanted=Request{};
+        worker->ready.reset();
+    }
+    worker->wake.notify_one();
+}
+void RequestLiteGridGpuTeardown() {
+    g_gpuTeardownPending.store(true,std::memory_order_release);
+}
+void ServiceLiteGridGpuTeardown() {
+    if(g_gpuTeardownPending.exchange(false,std::memory_order_acq_rel))EndLiteGrid();
+}
 void EndLiteGrid() {
-    g_worker.reset();
-    g_gpu=Gpu{};g_world.reset();g_layout=LiteGridLayout{};g_key=g_lampKey=0;g_towardSun={};g_sunUp=false;
+    g_gpuTeardownPending.store(false,std::memory_order_relaxed);
+    std::shared_ptr<Worker> old;
+    {std::lock_guard<std::mutex> lock(g_workerMutex);old=std::move(g_worker);}
+    if(old){
+        {std::lock_guard<std::mutex> lock(old->mutex);old->stop=true;}
+        old->stopping=true;old->wake.notify_all();
+    }
+    old.reset();
+    g_gpu=Gpu{};g_world.reset();g_layout=LiteGridLayout{};g_key=g_lampKey=0;g_towardSun={};g_sunUp=false;g_sunLit=false;
 }
 std::string LiteGridStatus() {
-    if(!g_worker)return "off";
-    std::lock_guard<std::mutex> lock(g_worker->mutex);
-    return g_worker->status;
+    std::shared_ptr<Worker> worker;
+    {std::lock_guard<std::mutex> lock(g_workerMutex);worker=g_worker;}
+    if(!worker)return "off";
+    std::lock_guard<std::mutex> lock(worker->mutex);
+    return worker->status;
 }
 ProbeBinding PrepareLiteGrid(ID3D11Device* device,const std::shared_ptr<const Environment::OcclusionMesh>& world,
     const Scene& scene) {
+    if(g_gpuTeardownPending.exchange(false,std::memory_order_acq_rel)){
+        g_gpu=Gpu{};g_world.reset();g_layout=LiteGridLayout{};g_key=g_lampKey=0;g_towardSun={};g_sunUp=false;g_sunLit=false;
+    }
     if(!device||!world)return {};
     if(g_gpu.device.Get()!=device){g_gpu=Gpu{};g_gpu.device=device;}
     // Everything the grid is made from. Effect lights (fire, muzzle flashes) are left out, so they
@@ -251,18 +376,23 @@ ProbeBinding PrepareLiteGrid(ID3D11Device* device,const std::shared_ptr<const En
     uint64_t key=Hash(&sky,sizeof(sky));key=Hash(&sun,sizeof(sun),key);
     key=Hash(&scene.sunAngles,sizeof(scene.sunAngles),key);key=Hash(&scene.albedo,sizeof(scene.albedo),key);
     key=Hash(&scene.liteBounce,sizeof(scene.liteBounce),key);key=Hash(&scene.intensity,sizeof(scene.intensity),key);
-    key=Hash(&scene.localLights,sizeof(scene.localLights),key);
+    key=Hash(&scene.localLights,sizeof(scene.localLights),key);key=Hash(&scene.hasSun,sizeof(scene.hasSun),key);
     for(const auto& light:scene.lights){
         if(light.transient)continue;
         for(const auto* field:{&light.position,&light.angles,&light.color})key=Hash(field,sizeof(Vec3),key);
         for(const float value:{light.lumens,light.brightnessScale,light.range,light.sourceRadius,light.sizeX,light.sizeY,
             light.innerAngle,light.outerAngle,light.skirtNear,light.skirtFar,light.bounceScale,float(light.enabled),float(light.sceneObject)})key=Hash(&value,sizeof(value),key);
     }
-    if(!g_worker){
-        g_worker=std::make_unique<Worker>();
-        g_worker->thread=std::thread([worker=g_worker.get()]{
-            SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);worker->Run();});
-        g_world.reset();g_key=0;
+    std::shared_ptr<Worker> worker;
+    {
+        std::lock_guard<std::mutex> lock(g_workerMutex);
+        if(!g_worker){
+            g_worker=std::make_shared<Worker>();
+            g_worker->thread=std::thread([w=g_worker.get()]{
+                SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);w->Run();});
+            g_world.reset();g_key=0;
+        }
+        worker=g_worker;
     }
     if(world!=g_world||key!=g_key){
         if(world!=g_world)g_layout=LayoutOf(*world);
@@ -270,30 +400,37 @@ ProbeBinding PrepareLiteGrid(ID3D11Device* device,const std::shared_ptr<const En
         unsigned off=0,effects=0,dark=0;
         if(scene.localLights)for(const auto& light:scene.lights){
             LiteLamp lamp;
-            if(MakeLiteLamp(light,scene.intensity,lamp))r.lamps.push_back(lamp);
+            // Bake at unit map intensity and apply scene.intensity in compose so intensity edits need zero raytracing.
+            if(MakeLiteLamp(light,1.f,lamp)){
+                if(light.sceneObject&&!HasFixtureProjection(light))r.sceneLamps.push_back(lamp);
+                else r.lamps.push_back(lamp);
+            }
             else if(!light.enabled)++off;else if(light.transient)++effects;else ++dark;
         }
-        if(MvmDebugLog_Active())MvmDebugLog_LinefAlways("relight.lite.grid","request lights=%zu lamps=%zu off=%u effects=%u noLight=%u",
-            scene.lights.size(),r.lamps.size(),off,effects,dark);
-        r.lampKey=Hash(r.lamps.data(),r.lamps.size()*sizeof(LiteLamp),r.lamps.size()+1);
+        if(MvmDebugLog_Active())MvmDebugLog_LinefAlways("relight.lite.grid","request lights=%zu lamps=%zu sceneLamps=%zu off=%u effects=%u noLight=%u",
+            scene.lights.size(),r.lamps.size(),r.sceneLamps.size(),off,effects,dark);
+        uint64_t lkey=Hash(r.lamps.data(),r.lamps.size()*sizeof(LiteLamp),r.lamps.size()+1);
+        lkey=Hash(r.sceneLamps.data(),r.sceneLamps.size()*sizeof(LiteLamp),lkey^(r.sceneLamps.size()*2654435761ull));
+        r.lampKey=lkey;
         r.towardSun=SunDirection(scene.sunAngles);
-        r.sunUp=scene.hasSun&&r.towardSun.z>0&&(sun.x>0||sun.y>0||sun.z>0);
-        r.colours=MakeLiteGridColours(sky,sun,scene.albedo,scene.liteBounce);
+        r.sunUp=scene.hasSun&&r.towardSun.z>0;
+        r.sunLit=sun.x>0||sun.y>0||sun.z>0;
+        r.colours=MakeLiteGridColours(sky,sun,scene.albedo,scene.liteBounce,(std::max)(0.f,scene.intensity));
         const bool sunMoved=r.sunUp!=g_sunUp||r.towardSun.x!=g_towardSun.x||r.towardSun.y!=g_towardSun.y||r.towardSun.z!=g_towardSun.z;
         const bool newWorld=world!=g_world,newLamps=r.lampKey!=g_lampKey;
-        g_world=world;g_key=key;g_lampKey=r.lampKey;g_towardSun=r.towardSun;g_sunUp=r.sunUp;
+        g_world=world;g_key=key;g_lampKey=r.lampKey;g_towardSun=r.towardSun;g_sunUp=r.sunUp;g_sunLit=r.sunLit;
         {
             // With the request, so the worker never pairs an old request with the new serials.
-            std::lock_guard<std::mutex> lock(g_worker->mutex);
-            if(newWorld)++g_worker->worldSerial;
-            if(newLamps)++g_worker->lampSerial;
-            if(sunMoved)++g_worker->sunSerial;
-            g_worker->wanted=std::move(r);g_worker->hasWanted=true;
+            std::lock_guard<std::mutex> lock(worker->mutex);
+            if(newWorld)++worker->worldSerial;
+            if(newLamps)++worker->lampSerial;
+            if(sunMoved)++worker->sunSerial;
+            worker->wanted=std::move(r);worker->hasWanted=true;worker->clearWorld=false;
         }
-        g_worker->wake.notify_one();
+        worker->wake.notify_one();
     }
     std::unique_ptr<Result> ready;
-    {std::lock_guard<std::mutex> lock(g_worker->mutex);ready=std::move(g_worker->ready);}
+    {std::lock_guard<std::mutex> lock(worker->mutex);ready=std::move(worker->ready);}
     if(ready)Upload(device,*ready);
     // A grid made for another map must not light this one.
     if(!g_gpu.published||!(g_gpu.layout==g_layout))return {};

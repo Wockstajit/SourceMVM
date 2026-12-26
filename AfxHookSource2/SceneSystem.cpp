@@ -23,11 +23,13 @@
 #include "../Deps/release/Detours/src/detours.h"
 #include "../Deps/release/prop/cs2/sdk_src/public/tier1/bufferstring.h"
 #include <unordered_map>
+#include <unordered_set>
 #include <map>
 #include <cmath>
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -64,7 +66,7 @@ struct CustomSkyState {
 
 	MyColor color;
 	MyColor colorClouds;
-	bool drawClouds = true;
+	std::atomic<bool> drawClouds{ true };
 	bool drawSun = true;
 	float brightness = 1.0f;
 } g_CustomSky;
@@ -242,6 +244,9 @@ struct SkyOriginal {
 std::map<std::pair<void*, int>, SkyOriginal> g_skyOriginals;
 std::mutex g_skyOriginalsMutex;
 std::unordered_map<std::string, bool> cachedMaterials = {};
+std::unordered_set<void*> g_pinnedMaterialHandles = {};
+std::vector<std::pair<void*, int>> g_cachedSkyEntities = {};
+std::atomic<uint32_t> g_materialCacheEpoch{ 1 };
 std::atomic<bool> g_playersOnlyGreenPolicy{false};
 // Sky/cloud draws are not scene-object material batches, so the green policy needs one narrow
 // render-thread bit in addition to its per-element material substitution. It is deliberately
@@ -270,7 +275,9 @@ std::unordered_map<void*, unsigned int> g_playersOnlyGreenPendingColorRestores;
 void resetCachedMaterials () {
 	{ std::lock_guard<std::mutex> lock(g_skyOriginalsMutex); g_skyOriginals.clear(); g_CustomSky.currentSkyName.clear(); }
 	cachedMaterials.clear();
-
+	g_pinnedMaterialHandles.clear();
+	g_cachedSkyEntities.clear();
+	g_materialCacheEpoch.fetch_add(1, std::memory_order_release);
 }
 
 // The sky material the dome should currently show: the green-pass override wins while active,
@@ -329,6 +336,14 @@ void* new_ForceUpdateSkybox(void* This) {
     return org_ForceUpdateSkybox(This);
 }
 
+static bool IsSkyEntityInstance(CEntityInstance* ent) {
+	if (!ent) return false;
+	const char* entClassName = ent->GetClassName();
+	const char* entClientClassName = ent->GetClientClassName();
+	return (entClassName && 0 == _stricmp("env_sky", entClassName))
+		|| (entClientClassName && 0 == _stricmp("C_EnvSky", entClientClassName));
+}
+
 void updateSkyboxEntities() {
 	const std::string effectiveSkyName = EffectiveSkyMaterialName();
 	if (effectiveSkyName.size() != 0) {
@@ -337,6 +352,36 @@ void updateSkyboxEntities() {
 				cachedMaterials.insert({effectiveSkyName, true});
 			}
 		}
+	}
+
+	// Fast path: reuse cached env_sky entities (validated by slot index + complete serial handle)
+	// so sky colour/material slider drags and SceneKeys playback avoid walking all entities every tick.
+	// Only while no entity came or went since the walk: a map has several env_sky entities, and one
+	// created after the walk (level load, seek) would otherwise keep the old sky.
+	static uint64_t s_skyCacheEpoch = 0;
+	const uint64_t entityEpoch = AfxEntityRegistry_Epoch();
+	const bool sameEntities = AfxEntityRegistry_Ready() && s_skyCacheEpoch == entityEpoch;
+	s_skyCacheEpoch = entityEpoch;
+	if (!sameEntities) g_cachedSkyEntities.clear();
+	if (!g_cachedSkyEntities.empty() && g_pEntityList && *g_pEntityList && g_GetEntityFromIndex) {
+		bool allValid = true;
+		for (const auto& entry : g_cachedSkyEntities) {
+			const int idx = entry.second & 0x7FFF;
+			auto* ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, idx);
+			if (ent != entry.first || !ent || ent->GetHandle().ToInt() != entry.second || !IsSkyEntityInstance(ent)) {
+				allValid = false;
+				break;
+			}
+		}
+		if (allValid) {
+			for (const auto& entry : g_cachedSkyEntities) {
+				auto* ent = (CEntityInstance*)entry.first;
+				*(void**)((u_char*)ent + g_Skybox_UnkPtr_Offset) = nullptr;
+				new_ForceUpdateSkybox(ent);
+			}
+			return;
+		}
+		g_cachedSkyEntities.clear();
 	}
 
 	int highestIndex = GetHighestEntityIndex();
@@ -352,12 +397,9 @@ void updateSkyboxEntities() {
 			// mirv_sky silently did nothing -- the whole skybox changer was dead. Verified by
 			// before/after screenshots being byte-identical after a material swap.
 			// The client-class spelling is kept in case a future build populates the leaf class.
-			const char* entClassName = ent->GetClassName();
-			const char* entClientClassName = ent->GetClientClassName();
-			const bool isSky =
-				(entClassName && 0 == _stricmp("env_sky", entClassName)) ||
-				(entClientClassName && 0 == _stricmp("C_EnvSky", entClientClassName));
-			if (!isSky) continue;
+			if (!IsSkyEntityInstance(ent)) continue;
+
+			g_cachedSkyEntities.emplace_back((void*)ent, ent->GetHandle().ToInt());
 
 			// we have to remove pointer to object, so it can update
 			// see dissasembly for the update function
@@ -420,6 +462,61 @@ const char* ProbeReadMaterialName(CMaterial2* material) {
 	} __except (1) {
 		return "<fault>";
 	}
+}
+
+// Combined SEH helper for element 0 of a batch: reads sceneData->material and (if non-null)
+// material->GetName() in a single guard instead of two separate calls.
+bool ProbeFirstBatchMaterial(CBaseSceneData* sceneData, CMaterial2** outMaterial, const char** outName) {
+	if (!sceneData || !outMaterial || !outName) return false;
+	*outMaterial = nullptr;
+	*outName = nullptr;
+	__try {
+		CMaterial2* mat = *(CMaterial2**)((unsigned char*)sceneData + offsetof(CBaseSceneData, material));
+		*outMaterial = mat;
+		if (mat) {
+			const char* n = mat->GetName();
+			*outName = n ? n : "?";
+		}
+		return true;
+	} __except (1) {
+		*outMaterial = nullptr;
+		*outName = nullptr;
+		return false;
+	}
+}
+
+// Raw SEH-guarded GetName() returning nullptr on null/fault (for exact pointer validation in caches).
+const char* ProbeRawMaterialNamePtr(CMaterial2* material) {
+	if (!material) return nullptr;
+	__try {
+		return material->GetName();
+	} __except (1) {
+		return nullptr;
+	}
+}
+
+bool ContainsAsciiNoCase(const char* hay, const char* needle) {
+	if (!hay || !needle || !*needle) return false;
+	const unsigned char first = (unsigned char)needle[0];
+	const unsigned char firstLo = (first >= 'A' && first <= 'Z') ? (unsigned char)(first + 32) : first;
+	const unsigned char firstHi = (firstLo >= 'a' && firstLo <= 'z') ? (unsigned char)(firstLo - 32) : firstLo;
+	for (const char* p = hay; *p; ++p) {
+		const unsigned char c = (unsigned char)*p;
+		if (c != firstLo && c != firstHi) continue;
+		const char* a = p + 1;
+		const char* b = needle + 1;
+		while (*b && *a) {
+			unsigned char ca = (unsigned char)*a;
+			unsigned char cb = (unsigned char)*b;
+			if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32);
+			if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
+			if (ca != cb) break;
+			++a;
+			++b;
+		}
+		if (!*b) return true;
+	}
+	return false;
 }
 
 } // namespace
@@ -538,22 +635,24 @@ int CollectBatchMaterialNames(CBaseSceneData* sceneData, int count, const char* 
 
 // Blood suppression: a batch whose every material is a blood one (CS2's floor/wall splats). Mixed
 // batches draw as usual -- never hide a bullet hole or a wall because it shares a batch.
-bool IsBloodOnlyBatch(CBaseSceneData* sceneData, int count) {
+bool IsBloodOnlyBatch(CBaseSceneData* sceneData, int count, const char* rawMaterialName0 = nullptr) {
 	if (!Filmmaker::ParticleFx_BloodSuppressed()) return false;
+	static std::atomic<int> s_logged{ 0 };
+	const bool wantDebugLog = Filmmaker::MvmDebugLog_Active() && s_logged.load(std::memory_order_relaxed) < 40;
+	// Fast-reject on element 0 (already read in DrawBaseSceneObject) before walking elements 1..7.
+	if (rawMaterialName0 && !wantDebugLog && !ContainsAsciiNoCase(rawMaterialName0, "blood"))
+		return false;
 	const char* names[kMaxBatchNames] = {};
 	const int n = CollectBatchMaterialNames(sceneData, count, names);
 	if (n <= 0) return false;
 	for (int i = 0; i < n; ++i) {
 		if (!names[i]) return false;
-		char low[160];
-		int k = 0;
-		for (; k < 159 && names[i][k]; ++k) low[k] = (char)tolower((unsigned char)names[i][k]);
-		low[k] = 0;
-		if (Filmmaker::MvmDebugLog_Active() && (std::strstr(low, "blood") || std::strstr(low, "decal"))) {
-			static std::atomic<int> s_logged{ 0 };
-			if (s_logged.fetch_add(1) < 40) Filmmaker::MvmDebugLog_LinefAlways("egg.uwu.decal", "material %s", names[i]);
+		const bool isBlood = ContainsAsciiNoCase(names[i], "blood");
+		if (wantDebugLog && (isBlood || ContainsAsciiNoCase(names[i], "decal"))) {
+			if (s_logged.fetch_add(1, std::memory_order_relaxed) < 40)
+				Filmmaker::MvmDebugLog_LinefAlways("egg.uwu.decal", "material %s", names[i]);
 		}
-		if (!std::strstr(low, "blood")) return false;
+		if (!isBlood) return false;
 	}
 	return true;
 }
@@ -572,6 +671,49 @@ int CollectBatchMaterialNames(CBaseSceneData* sceneData, int count, const char* 
 	return n;
 }
 
+// Per-worker-thread classification cache for PlayersOnlyGreen. Validated on BOTH (material, namePtr)
+// and g_materialCacheEpoch so pointer reuse (e.g. regenerated compmats) can never return a stale
+// domain/skip verdict, while repeated draws of the same material skip ~35 substring scans + strncpy.
+struct GreenMaterialCacheSlot {
+	CMaterial2* material = nullptr;
+	const char* namePtr = nullptr;
+	uint32_t epoch = 0;
+	Filmmaker::PlayersOnlyGreenDomain domain = Filmmaker::PlayersOnlyGreenDomain::Unknown;
+	bool skipClass = false;
+};
+
+static constexpr size_t kGreenMaterialCacheCap = 512;
+
+static void ClassifyGreenMaterialCached(CMaterial2* material, const char* rawName,
+	Filmmaker::PlayersOnlyGreenDomain& outDomain, bool& outSkipClass) {
+	if (!material || !rawName) {
+		outDomain = Filmmaker::PlayersOnlyGreenDomain::Unknown;
+		outSkipClass = false;
+		return;
+	}
+	thread_local GreenMaterialCacheSlot t_cache[kGreenMaterialCacheCap];
+	const uint32_t epoch = g_materialCacheEpoch.load(std::memory_order_relaxed);
+	uintptr_t h = reinterpret_cast<uintptr_t>(material);
+	h ^= h >> 16;
+	h *= 0x45d9f3bu;
+	h ^= h >> 16;
+	GreenMaterialCacheSlot& slot = t_cache[h & (kGreenMaterialCacheCap - 1)];
+	if (slot.material == material && slot.namePtr == rawName && slot.epoch == epoch) {
+		outDomain = slot.domain;
+		outSkipClass = slot.skipClass;
+		return;
+	}
+	char nameBuf[512];
+	const char* materialName = SceneSystem_MaterialName(material, nameBuf, sizeof(nameBuf)) ? nameBuf : nullptr;
+	outDomain = Filmmaker::RenderPlayersOnlyGreen_Classify(materialName);
+	outSkipClass = Filmmaker::RenderPlayersOnlyGreen_IsSkippedSceneMaterial(materialName);
+	slot.material = material;
+	slot.namePtr = rawName;
+	slot.epoch = epoch;
+	slot.domain = outDomain;
+	slot.skipClass = outSkipClass;
+}
+
 // Decals and detail overlays are submitted as their own scene batches on the maps we have
 // measured, and both need the batch DROPPED rather than repainted: a decal's translucent atlas
 // painted with chroma_unlit shows splats/halos, and detail foliage/debris ignores the per-element
@@ -583,15 +725,20 @@ bool IsEntirelyPlayersOnlyGreenSkippedBatch(CBaseSceneData* sceneData, int count
 	const char** outFirstName) {
 	if (outFirstName) *outFirstName = nullptr;
 	if (!sceneData || count <= 0 || count > 256) return false;
+	CMaterial2* firstMat = nullptr;
 	for (int i = 0; i < count; ++i) {
 		CMaterial2* material = nullptr;
 		if (!ProbeReadPointerAt(sceneData + i, offsetof(CBaseSceneData, material), (void**)&material)
 			|| !material)
 			return false;
-		const char* name = ProbeReadMaterialName(material);
-		if (!Filmmaker::RenderPlayersOnlyGreen_IsSkippedSceneMaterial(name)) return false;
-		if (outFirstName && i == 0) *outFirstName = name;
+		const char* rawName = ProbeRawMaterialNamePtr(material);
+		Filmmaker::PlayersOnlyGreenDomain domain;
+		bool skipClass = false;
+		ClassifyGreenMaterialCached(material, rawName, domain, skipClass);
+		if (!skipClass) return false;
+		if (i == 0) firstMat = material;
 	}
+	if (outFirstName && firstMat) *outFirstName = ProbeReadMaterialName(firstMat);
 	return true;
 }
 
@@ -680,12 +827,15 @@ int ApplyPlayersOnlyGreenMaterials(CBaseSceneData* sceneData, int count,
 	CMaterial2* green = Filmmaker::RenderPlayersOnlyGreen_Material();
 	CMaterial2* invisible = Filmmaker::RenderPlayersOnlyGreen_InvisibleMaterial();
 	CMaterial2* skipChroma = Filmmaker::RenderPlayersOnlyGreen_SkipMaterial();
+	const bool renderActive = Filmmaker::RenderPlayersOnlyGreen_RenderActive();
+	const bool debugActive = Filmmaker::MvmDebugLog_Active();
 	int writes = 0;
+	bool anyColorWrote = false;
 	// Bounded composition dump: whenever a batch carries at least one skip-class element but was
 	// NOT batch-skipped, record what else is riding in it. This is the evidence channel for "why
 	// did the whole-batch skip not fire" -- read it before widening the vocabulary.
 	bool anySkipClass = false;
-	char mixedNames[8][96] = {};
+	char mixedNames[8][96];
 	int mixedCount = 0;
 	for (int i = 0; i < limit; ++i) {
 		saved[i] = GreenMaterialRestore{};
@@ -693,11 +843,10 @@ int ApplyPlayersOnlyGreenMaterials(CBaseSceneData* sceneData, int count,
 		if (!ProbeReadPointerAt(sceneData + i, offsetof(CBaseSceneData, material), (void**)&material))
 			continue;
 		saved[i].original = material;
-		char name[512] = {};
-		const bool named = material && SceneSystem_MaterialName(material, name, sizeof(name));
-		const char* materialName = named ? name : nullptr;
-		const Filmmaker::PlayersOnlyGreenDomain domain =
-			Filmmaker::RenderPlayersOnlyGreen_Classify(materialName);
+		const char* rawName = ProbeRawMaterialNamePtr(material);
+		Filmmaker::PlayersOnlyGreenDomain domain = Filmmaker::PlayersOnlyGreenDomain::Unknown;
+		bool skipClass = false;
+		ClassifyGreenMaterialCached(material, rawName, domain, skipClass);
 		const bool admitted = Filmmaker::RenderPlayersOnlyGreen_Admits(domain);
 		// Skip-class elements in MIXED batches cannot be dropped with the batch and must not be
 		// material-swapped either: pipelines that consume the swap render the substitute's actual
@@ -705,7 +854,6 @@ int ApplyPlayersOnlyGreenMaterials(CBaseSceneData* sceneData, int count,
 		// measured in job output 2026-08-20), and the grass-tuft pipeline ignores the swap
 		// entirely. They keep their ORIGINAL material -- original alpha behaviour intact -- and
 		// are neutralised purely by the green colour modulate below.
-		const bool skipClass = Filmmaker::RenderPlayersOnlyGreen_IsSkippedSceneMaterial(materialName);
 		// Opaque skip-class materials (pump verdict: no alpha-test reference) rejoin the chroma
 		// repaint -- that is the only treatment that turns a dark rock/cloth chunk flat green.
 		const bool skipWantsChroma = skipClass
@@ -721,10 +869,10 @@ int ApplyPlayersOnlyGreenMaterials(CBaseSceneData* sceneData, int count,
 			if (ProbeReadPointerAt(sceneData + i, offsetof(CBaseSceneData, material), (void**)&current)
 				&& current == material
 				&& ProbeWritePointerAt(sceneData + i, offsetof(CBaseSceneData, material), target)) {
-					saved[i].wrote = true;
-					replaced = true;
+				saved[i].wrote = true;
+				replaced = true;
 				++writes;
-				if (Filmmaker::RenderPlayersOnlyGreen_RenderActive())
+				if (renderActive)
 					DeferPlayersOnlyGreenRestore(&sceneData[i].material, material);
 			}
 		}
@@ -734,10 +882,19 @@ int ApplyPlayersOnlyGreenMaterials(CBaseSceneData* sceneData, int count,
 			// command-list draws (see RenderPlayersOnlyGreen_NoteSkipClassMaterial).
 			Filmmaker::RenderPlayersOnlyGreen_NoteSkipClassMaterial(material);
 		}
-		if (mixedCount < 8) {
+		char debugNameBuf[512];
+		const char* debugMaterialName = nullptr;
+		auto ensureDebugName = [&]() -> const char* {
+			if (debugMaterialName) return debugMaterialName;
+			debugMaterialName = (material && SceneSystem_MaterialName(material, debugNameBuf, sizeof(debugNameBuf)))
+				? debugNameBuf : "";
+			return debugMaterialName;
+		};
+		if (debugActive && mixedCount < 8) {
+			const char* mn = ensureDebugName();
 			_snprintf_s(mixedNames[mixedCount], sizeof(mixedNames[mixedCount]), _TRUNCATE,
 				"%s%s", skipClass ? "*" : "",
-				materialName && *materialName ? materialName : "<unnamed>");
+				(mn && *mn) ? mn : "<unnamed>");
 			++mixedCount;
 		}
 		// The colour write is what actually removes draws that ignore the material pointer (see
@@ -749,20 +906,23 @@ int ApplyPlayersOnlyGreenMaterials(CBaseSceneData* sceneData, int count,
 				saved[i].originalColor = currentColor;
 				sceneData[i].color = kPlayersOnlyGreenInvisibleColor;
 				saved[i].wroteColor = true;
-				if (Filmmaker::RenderPlayersOnlyGreen_RenderActive())
+				anyColorWrote = true;
+				if (renderActive)
 					DeferPlayersOnlyGreenColorRestore(&sceneData[i].color, currentColor);
 			}
 		}
 		if (domain == Filmmaker::PlayersOnlyGreenDomain::Unknown)
-			Filmmaker::RenderPlayersOnlyGreen_NoteUnknown(materialName);
+			Filmmaker::RenderPlayersOnlyGreen_NoteUnknown(debugActive ? ensureDebugName() : nullptr);
 		Filmmaker::RenderPlayersOnlyGreen_NoteDraw(domain, replaced);
-		if (Filmmaker::MvmDebugLog_Active() && replaced && writes <= 4)
+		if (debugActive && replaced && writes <= 4) {
+			const char* mn = ensureDebugName();
 			Filmmaker::MvmDebugLog_Linef("render.playersonlygreen.draw",
 				"via=%s index=%d material='%s' domain=%d replaced=1",
-				source ? source : "?", i, materialName && *materialName ? materialName : "<unknown>",
+				source ? source : "?", i, (mn && *mn) ? mn : "<unknown>",
 				(int)domain);
+		}
 	}
-	if (anySkipClass && Filmmaker::MvmDebugLog_Active()) {
+	if (anySkipClass && debugActive) {
 		static std::atomic<unsigned> s_mixedLogged{0};
 		if (s_mixedLogged.fetch_add(1, std::memory_order_relaxed) < 24) {
 			char line[900] = {};
@@ -777,7 +937,7 @@ int ApplyPlayersOnlyGreenMaterials(CBaseSceneData* sceneData, int count,
 				source ? source : "?", count, mixedCount, line);
 		}
 	}
-	return limit;
+	return (writes > 0 || anyColorWrote) ? limit : 0;
 }
 
 void RestorePlayersOnlyGreenMaterials(CBaseSceneData* sceneData, int count,
@@ -804,130 +964,188 @@ void RestorePlayersOnlyGreenMaterials(CBaseSceneData* sceneData, int count,
 	}
 }
 
+static inline bool IsCloudsHiddenFast() {
+	if (g_playersOnlyGreenCloudsSuppressed.load(std::memory_order_relaxed)) return true;
+	const int transientVis = Filmmaker::WorldTransient::CloudsVisibleOverride();
+	if (transientVis >= 0) return transientVis == 0;
+	return !g_CustomSky.drawClouds.load(std::memory_order_relaxed);
+}
+
+static inline bool IsPlayersOnlyGreenActiveFast() {
+	// SceneSystem_SetPlayersOnlyGreenPolicy(true) is published before both live arm and render
+	// pass activation, so a single local relaxed load short-circuits the idle path completely.
+	if (!g_playersOnlyGreenPolicy.load(std::memory_order_relaxed)) return false;
+	return Filmmaker::RenderPlayersOnlyGreen_RenderActive()
+		|| (SceneSystem_PlayersOnlyGreenPolicyActive() && Filmmaker::RenderPlayersOnlyGreen_IsArmed());
+}
+
+static void DrawBaseSceneObjectImpl(DrawBaseSceneObject_t original, const char* knownDescTag,
+	void* This, void* a2, CBaseSceneData* sceneData, int a4, int a5, void* a6, void* a7,
+	bool skipAltEnvHiding);
+
+// Slow-path helpers marked noinline so the hot draw hook stack frame stays well under 4 KB
+// (no _chkstk probe, no 6 KB GreenMaterialRestore[256] init loop, and no TLS guard on idle draws).
+__declspec(noinline)
+static bool HandleAltEnvHiddenProps(DrawBaseSceneObject_t original, const char* knownDescTag,
+	void* This, void* a2, CBaseSceneData* sceneData, int a4, int a5, void* a6, void* a7) {
+	const int hidden = Filmmaker::AltEnvironment::Props::HiddenInBatch(
+		sceneData, a4, sizeof(CBaseSceneData), offsetof(CBaseSceneData, sceneObject));
+	if (hidden == a4) return true;
+	if (hidden > 0 && a4 <= 4096) {
+		thread_local std::vector<unsigned char> saved;
+		saved.resize(size_t(a4) * sizeof(CBaseSceneData));
+		const int shown = Filmmaker::AltEnvironment::Props::CompactBatch(
+			sceneData, a4, sizeof(CBaseSceneData), offsetof(CBaseSceneData, sceneObject), saved.data());
+		if (shown < a4) {
+			DrawBaseSceneObjectImpl(original, knownDescTag, This, a2, sceneData, shown, a5, a6, a7, true);
+			Filmmaker::AltEnvironment::Props::RestoreBatch(sceneData, a4, sizeof(CBaseSceneData), saved.data());
+			return true;
+		}
+	}
+	return false;
+}
+
+__declspec(noinline)
+static void DrawBaseSceneObject_Slow(DrawBaseSceneObject_t original, const char* knownDescTag,
+	void* This, void* a2, CBaseSceneData* sceneData, int a4, int a5, void* a6, void* a7,
+	const char* rawMaterialName, bool greenPolicy, bool worldModActive) {
+	const char* descTag = knownDescTag ? knownDescTag : DrawDescriptorTag(This);
+	GreenMaterialRestore greenSaved[256]; // initialized [0..limit-1] inside ApplyPlayersOnlyGreenMaterials
+	int greenCount = 0;
+	if (greenPolicy) {
+		const char* skipFirstName = nullptr;
+		if (IsEntirelyPlayersOnlyGreenSkippedBatch(sceneData, a4, &skipFirstName)) {
+			Filmmaker::RenderPlayersOnlyGreen_NoteBatchSkipped(descTag, a4, skipFirstName);
+			return;
+		}
+		greenCount = ApplyPlayersOnlyGreenMaterials(sceneData, a4, greenSaved, descTag);
+	}
+
+	// ---- world / prop / sun-cloud colour modulation ----------------------------------------
+	// OVERRIDE, CALL, RESTORE. The colour is assigned rather than blended so it cannot compound,
+	// but the batch buffer belongs to the engine and may be reused; leaving our colour behind would
+	// tint draws we never classified.
+	if (worldModActive) {
+		Filmmaker::WorldModulation_ProbeBatch(sceneData, a4, rawMaterialName);
+		unsigned char modRgba[4];
+		if (Filmmaker::WorldModulation_ColorFor(rawMaterialName, modRgba) && a4 > 0 && a4 <= 256) {
+			unsigned int saved[256];
+			for (int i = 0; i < a4; ++i) {
+				saved[i] = sceneData[i].color;
+				unsigned char* c = (unsigned char*)&sceneData[i].color;
+				c[0] = modRgba[0]; c[1] = modRgba[1]; c[2] = modRgba[2]; c[3] = modRgba[3];
+			}
+			if (Filmmaker::MvmDebugLog_Active()) {
+				static std::atomic<unsigned long long> s_modWriteIndex{ 0 };
+				if (((s_modWriteIndex.fetch_add(1, std::memory_order_relaxed) + 1) % 2048ull) == 1) {
+					Filmmaker::MvmDebugLog_Linef("world.mod.draw.write",
+						"material='%s' target=%p colorOffset=0x%llx count=%d "
+						"input0=0x%08x wrote=(%u %u %u %u)",
+						rawMaterialName ? rawMaterialName : "", (void*)sceneData,
+						(unsigned long long)offsetof(CBaseSceneData, color), a4, saved[0],
+						(unsigned)modRgba[0], (unsigned)modRgba[1],
+						(unsigned)modRgba[2], (unsigned)modRgba[3]);
+				}
+			}
+			original(This, a2, sceneData, a4, a5, a6, a7);
+			for (int i = 0; i < a4; ++i) sceneData[i].color = saved[i];
+			if (greenCount) RestorePlayersOnlyGreenMaterials(sceneData, greenCount, greenSaved);
+			return;
+		}
+	}
+
+	original(This, a2, sceneData, a4, a5, a6, a7);
+	if (greenCount) RestorePlayersOnlyGreenMaterials(sceneData, greenCount, greenSaved);
+}
+
 // sceneData is actually array and can be iterated, a4 is count
 // Color and textures can be replace here, but there are some issues with that,
 // so we only "toggle" on/off here for now.
-void new_DrawBaseSceneObject(void* This, void* a2, CBaseSceneData* sceneData, int a4, int a5, void* a6, void* a7) {
-	DrawBaseSceneObject_t original = FindDrawDescriptorOriginal(This);
+static void DrawBaseSceneObjectImpl(DrawBaseSceneObject_t original, const char* knownDescTag,
+	void* This, void* a2, CBaseSceneData* sceneData, int a4, int a5, void* a6, void* a7,
+	bool skipAltEnvHiding) {
 	if (!original) return;
 	// Now that every drawable descriptor routes here, the batch pointer can no longer be assumed
 	// non-null: the two original types always supplied one, the newly covered ones are not ours to
 	// promise. A descriptor with no batch has no material to classify, so pass it straight through
 	// rather than filtering a draw we cannot identify.
 	if (!sceneData) return original(This, a2, sceneData, a4, a5, a6, a7);
+
 	// The alternative environment's hidden props (the demo map's own entities on another map): a batch
 	// whose draws all belong to hidden entities is not drawn, shadow passes included. A batch that mixes
 	// them with shown draws has the shown ones moved to its front and drawn through the rest of this
 	// hook, then the engine's batch is put back as it was.
-	if (Filmmaker::AltEnvironment::Props::Hiding() && a4 > 0) {
-		const int hidden = Filmmaker::AltEnvironment::Props::HiddenInBatch(sceneData, a4, sizeof(CBaseSceneData), offsetof(CBaseSceneData, sceneObject));
-		if (hidden == a4) return;
-		if (hidden > 0 && a4 <= 4096) {
-			thread_local std::vector<unsigned char> saved;
-			saved.resize(size_t(a4) * sizeof(CBaseSceneData));
-			const int shown = Filmmaker::AltEnvironment::Props::CompactBatch(sceneData, a4, sizeof(CBaseSceneData),
-				offsetof(CBaseSceneData, sceneObject), saved.data());
-			if (shown < a4) {
-				new_DrawBaseSceneObject(This, a2, sceneData, shown, a5, a6, a7);
-				Filmmaker::AltEnvironment::Props::RestoreBatch(sceneData, a4, sizeof(CBaseSceneData), saved.data());
-				return;
-			}
-		}
-	}
-	// SEH-guarded rather than a direct field read. More than one descriptor class routes here now,
-	// and "the batch pointer always has this layout" is an assumption per class, not a fact -- a
-	// bad one must degrade to an unfiltered pass-through, never fault in the render worker.
-	CMaterial2* batchMaterial = nullptr;
-	if (!ProbeReadPointerAt(sceneData, offsetof(CBaseSceneData, material), (void**)&batchMaterial))
-		return original(This, a2, sceneData, a4, a5, a6, a7);
-	const char* rawMaterialName = batchMaterial ? ProbeReadMaterialName(batchMaterial) : nullptr;
-	Filmmaker::RagdollWeapon_ProbeDraw(sceneData, a4, rawMaterialName);
-	// Research only (`altenv sceneprobe`): which scene objects the world draws through.
-	if (Filmmaker::AltEnvironment_SceneProbeArmed())
-		Filmmaker::AltEnvironment_SceneProbeNote(sceneData, a4, sizeof(CBaseSceneData), offsetof(CBaseSceneData, sceneObject), "base");
-	if (batchMaterial == 0) return original(This, a2, sceneData, a4, a5, a6, a7);
-	// Debug only (`world modulate hide`): drop this batch when its material name falls in the chosen hash
-	// bucket, so a screenshot bisect can name the material behind a pixel.
-	if (Filmmaker::WorldModulation_HideDraw(rawMaterialName)) return;
-	if (IsBloodOnlyBatch(sceneData, a4)) { Filmmaker::ParticleFx_NoteBloodDecalSkipped(); return; }
-
-	// ---- World Only capture pass ------------------------------------------------------------
-	// Draw-level subject rejection. This hook is the only place every drawable batch passes
-	// through, so it is where a "which subjects are in this plate" question has to be answered --
-	// but the POLICY lives entirely in Filmmaker::RenderWorldOnly, which this file knows nothing
-	// about beyond one boolean. Idle cost is a single relaxed atomic load.
-	if (Filmmaker::RenderWorldOnly_Active()) {
-		const char* names[kMaxBatchNames] = {};
-		const int nameCount = CollectBatchMaterialNames(sceneData, a4, names);
-		if (Filmmaker::RenderWorldOnly_RejectsBatchFrom(names, nameCount, DrawDescriptorTag(This)))
+	if (!skipAltEnvHiding && Filmmaker::AltEnvironment::Props::Hiding() && a4 > 0) {
+		if (HandleAltEnvHiddenProps(original, knownDescTag, This, a2, sceneData, a4, a5, a6, a7))
 			return;
 	}
 
-	std::string matName = rawMaterialName ? rawMaterialName : "";
+	const bool debugActive = Filmmaker::MvmDebugLog_Active();
+	const bool sceneProbe = Filmmaker::AltEnvironment_SceneProbeArmed();
+	const bool bloodSuppressed = Filmmaker::ParticleFx_BloodSuppressed();
+	const bool worldOnly = Filmmaker::RenderWorldOnly_Active();
+	const bool cloudsHidden = IsCloudsHiddenFast();
+	const bool greenPolicy = IsPlayersOnlyGreenActiveFast();
+	const bool worldModActive = Filmmaker::WorldModulation_Active();
+
+	// Single SEH-guarded read of element 0's material + name pointer (needed for WorldModulation_HideDraw
+	// and active filters; Wave 2 B6 can gate even this read behind WorldModulation_HideDrawActive()).
+	CMaterial2* batchMaterial = nullptr;
+	const char* rawMaterialName = nullptr;
+	if (!ProbeFirstBatchMaterial(sceneData, &batchMaterial, &rawMaterialName))
+		return original(This, a2, sceneData, a4, a5, a6, a7);
+
+	if (debugActive && rawMaterialName)
+		Filmmaker::RagdollWeapon_ProbeDraw(sceneData, a4, rawMaterialName);
+	// Research only (`altenv sceneprobe`): which scene objects the world draws through.
+	if (sceneProbe)
+		Filmmaker::AltEnvironment_SceneProbeNote(sceneData, a4, sizeof(CBaseSceneData), offsetof(CBaseSceneData, sceneObject), "base");
+	if (!batchMaterial) return original(This, a2, sceneData, a4, a5, a6, a7);
+	// Debug only (`world modulate hide`): drop this batch when its material name falls in the chosen hash
+	// bucket, so a screenshot bisect can name the material behind a pixel.
+	if (Filmmaker::WorldModulation_HideDraw(rawMaterialName)) return;
+
+	// Zero-allocation idle fast-path when no draw-level feature is active.
+	if (!bloodSuppressed && !worldOnly && !cloudsHidden && !greenPolicy && !worldModActive) {
+		return original(This, a2, sceneData, a4, a5, a6, a7);
+	}
+
+	if (bloodSuppressed && IsBloodOnlyBatch(sceneData, a4, rawMaterialName)) {
+		Filmmaker::ParticleFx_NoteBloodDecalSkipped();
+		return;
+	}
+
+	// ---- World Only capture pass ------------------------------------------------------------
+	if (worldOnly) {
+		const char* names[kMaxBatchNames] = {};
+		const int nameCount = CollectBatchMaterialNames(sceneData, a4, names);
+		if (Filmmaker::RenderWorldOnly_RejectsBatchFrom(names, nameCount,
+				knownDescTag ? knownDescTag : DrawDescriptorTag(This)))
+			return;
+	}
 
 	// Clouds keep their own visibility control.  Sun visibility is owned by SunFx's material
 	// contribution (irradiance/opacity), so hiding the sun cannot accidentally cull the sky/cloud
 	// draw when the camera crosses the zenith.
-	if ((!Filmmaker::WorldTransient::Number("cloudsVisible",g_CustomSky.drawClouds) || g_playersOnlyGreenCloudsSuppressed.load(std::memory_order_acquire))
-		&& matName.find("clouds") != -1) return;
-
-	// A recorded Players render decides by the pass schedule; the live preview by its policy bit.
-	const bool greenPolicy = Filmmaker::RenderPlayersOnlyGreen_RenderActive()
-		|| (SceneSystem_PlayersOnlyGreenPolicyActive() && Filmmaker::RenderPlayersOnlyGreen_IsArmed());
-	const char* skipFirstName = nullptr;
-	if (greenPolicy && IsEntirelyPlayersOnlyGreenSkippedBatch(sceneData, a4, &skipFirstName)) {
-		Filmmaker::RenderPlayersOnlyGreen_NoteBatchSkipped(DrawDescriptorTag(This), a4, skipFirstName);
+	if (cloudsHidden && rawMaterialName && std::strstr(rawMaterialName, "clouds") != nullptr)
 		return;
-	}
-	GreenMaterialRestore greenSaved[256] = {};
-	const int greenCount = greenPolicy
-		? ApplyPlayersOnlyGreenMaterials(sceneData, a4, greenSaved, DrawDescriptorTag(This)) : 0;
 
-	// ---- world / prop / sun-cloud colour modulation ----------------------------------------
-	// This hook is the home for scene-draw work, so the write happens here; Filmmaker::
-	// WorldModulation owns the categories and the colours (see Docs/effects/README.md 2.1 for why
-	// this is the one deliberate hook-sharing exception).
-	//
-	// OVERRIDE, CALL, RESTORE. a4 is the batch count. The colour is assigned rather than blended,
-	// so it would not compound -- but the batch buffer belongs to the engine and may be reused, and
-	// leaving our colour in it would tint things we never classified.
-	// The whole batch, now that the 0x70 stride is MEASURED rather than assumed (see the struct).
-	// `a4` is the count -- ProbeDrawBatch above already names that parameter, from earlier RE here.
-	//
-	// OVERRIDE, CALL, RESTORE. The colour is assigned rather than blended so it cannot compound,
-	// but the batch buffer belongs to the engine and may be reused; leaving our colour behind would
-	// tint draws we never classified.
-	Filmmaker::WorldModulation_ProbeBatch(sceneData, a4, rawMaterialName);
-	unsigned char modRgba[4];
-	if (Filmmaker::WorldModulation_Active()
-		&& Filmmaker::WorldModulation_ColorFor(rawMaterialName, modRgba)
-		&& a4 > 0 && a4 <= 256) {
-		unsigned int saved[256];
-		for (int i = 0; i < a4; ++i) {
-			saved[i] = sceneData[i].color;
-			unsigned char* c = (unsigned char*)&sceneData[i].color;
-			c[0] = modRgba[0]; c[1] = modRgba[1]; c[2] = modRgba[2]; c[3] = modRgba[3];
-		}
-		if (Filmmaker::MvmDebugLog_Active()) {
-			static unsigned long long s_modWriteIndex = 0;
-			if ((++s_modWriteIndex % 2048ull) == 1) {
-				Filmmaker::MvmDebugLog_Linef("world.mod.draw.write",
-					"material='%s' target=%p colorOffset=0x%llx count=%d "
-					"input0=0x%08x wrote=(%u %u %u %u)",
-					rawMaterialName ? rawMaterialName : "", (void*)sceneData,
-					(unsigned long long)offsetof(CBaseSceneData, color), a4, saved[0],
-					(unsigned)modRgba[0], (unsigned)modRgba[1],
-					(unsigned)modRgba[2], (unsigned)modRgba[3]);
-			}
-		}
-		original(This, a2, sceneData, a4, a5, a6, a7);
-		for (int i = 0; i < a4; ++i) sceneData[i].color = saved[i];
-		if (greenCount) RestorePlayersOnlyGreenMaterials(sceneData, greenCount, greenSaved);
+	if (greenPolicy || worldModActive) {
+		DrawBaseSceneObject_Slow(original, knownDescTag, This, a2, sceneData, a4, a5, a6, a7,
+			rawMaterialName, greenPolicy, worldModActive);
 		return;
 	}
 
 	original(This, a2, sceneData, a4, a5, a6, a7);
-	if (greenCount) RestorePlayersOnlyGreenMaterials(sceneData, greenCount, greenSaved);
+}
+
+void __fastcall new_DrawBaseSceneObject_Base(void* This, void* a2, CBaseSceneData* sceneData, int a4, int a5, void* a6, void* a7) {
+	const char* knownTag = g_DrawDescriptorHooks[1].attach ? "base" : nullptr;
+	DrawBaseSceneObjectImpl(g_DrawDescriptorHooks[0].original, knownTag, This, a2, sceneData, a4, a5, a6, a7, false);
+}
+
+void __fastcall new_DrawBaseSceneObject_Anim(void* This, void* a2, CBaseSceneData* sceneData, int a4, int a5, void* a6, void* a7) {
+	DrawBaseSceneObjectImpl(g_DrawDescriptorHooks[1].original, "anim", This, a2, sceneData, a4, a5, a6, a7, false);
 }
 
 // ---- AGGREGATE SCENE OBJECTS ------------------------------------------------------------------
@@ -939,64 +1157,75 @@ void new_DrawBaseSceneObject(void* This, void* a2, CBaseSceneData* sceneData, in
 DrawBaseSceneObject_t g_AggregateOriginal = nullptr;
 void** g_AggregateVtable = nullptr;
 
+__declspec(noinline)
+static void DrawAggregateSceneObject_WithGreen(void* This, void* a2, CBaseSceneData* sceneData,
+	int a4, int a5, void* a6, void* a7, bool worldModActive) {
+	const char* skipFirstName = nullptr;
+	if (IsEntirelyPlayersOnlyGreenSkippedBatch(sceneData, a4, &skipFirstName)) {
+		Filmmaker::RenderPlayersOnlyGreen_NoteBatchSkipped("agg", a4, skipFirstName);
+		return;
+	}
+	GreenMaterialRestore greenSaved[256]; // initialized [0..limit-1] inside ApplyPlayersOnlyGreenMaterials
+	const int greenCount = ApplyPlayersOnlyGreenMaterials(sceneData, a4, greenSaved, "agg");
+	if (worldModActive)
+		Filmmaker::WorldModulation_AggregateApply(sceneData, a4);
+	g_AggregateOriginal(This, a2, sceneData, a4, a5, a6, a7);
+	if (greenCount) RestorePlayersOnlyGreenMaterials(sceneData, greenCount, greenSaved);
+}
+
 void __fastcall new_DrawAggregateSceneObject(void* This, void* a2, CBaseSceneData* sceneData, int a4, int a5, void* a6, void* a7) {
 	if (!g_AggregateOriginal) return;
+	if (!sceneData) return g_AggregateOriginal(This, a2, sceneData, a4, a5, a6, a7);
+
+	const bool sceneProbe = Filmmaker::AltEnvironment_SceneProbeArmed();
+	const bool greenCloudsSuppressed = g_playersOnlyGreenCloudsSuppressed.load(std::memory_order_relaxed);
+	const bool bloodSuppressed = Filmmaker::ParticleFx_BloodSuppressed();
+	const bool worldOnly = Filmmaker::RenderWorldOnly_Active();
+	const bool greenPolicy = IsPlayersOnlyGreenActiveFast();
+	const bool worldModActive = Filmmaker::WorldModulation_Active();
+
 	// Research only (`altenv sceneprobe`): which scene objects the world draws through.
-	if (sceneData && Filmmaker::AltEnvironment_SceneProbeArmed())
+	if (sceneProbe)
 		Filmmaker::AltEnvironment_SceneProbeNote(sceneData, a4, sizeof(CBaseSceneData), offsetof(CBaseSceneData, sceneObject), "agg");
-	// Debug only (`world modulate hide`): most of a map draws through this aggregate path, so the
-	// bucket filter has to cover it as well to name the material behind a pixel.
-	if (sceneData) {
-		CMaterial2* hideMaterial = nullptr;
-		if (ProbeReadPointerAt(sceneData, offsetof(CBaseSceneData, material), (void**)&hideMaterial) && hideMaterial
-			&& Filmmaker::WorldModulation_HideDraw(ProbeReadMaterialName(hideMaterial))) return;
-	}
-	if (g_playersOnlyGreenCloudsSuppressed.load(std::memory_order_acquire) && sceneData) {
-		CMaterial2* aggregateMaterial = nullptr;
-		if (ProbeReadPointerAt(sceneData, offsetof(CBaseSceneData, material), (void**)&aggregateMaterial)
-			&& aggregateMaterial) {
-			const char* name = ProbeReadMaterialName(aggregateMaterial);
-			if (name && std::strstr(name, "clouds")) return;
-		}
+
+	// Debug only (`world modulate hide`): single SEH read for element 0 material + name pointer.
+	// Wave 2 B6 can gate this read behind WorldModulation_HideDrawActive() for a pure 1-load idle path.
+	CMaterial2* firstMaterial = nullptr;
+	const char* firstMaterialName = nullptr;
+	if (ProbeFirstBatchMaterial(sceneData, &firstMaterial, &firstMaterialName) && firstMaterial) {
+		if (Filmmaker::WorldModulation_HideDraw(firstMaterialName)) return;
+		if (greenCloudsSuppressed && firstMaterialName && std::strstr(firstMaterialName, "clouds")) return;
 	}
 
-	if (sceneData && IsBloodOnlyBatch(sceneData, a4)) { Filmmaker::ParticleFx_NoteBloodDecalSkipped(); return; }
+	// Zero-allocation idle fast-path when no aggregate draw feature is active.
+	if (!bloodSuppressed && !worldOnly && !greenPolicy && !worldModActive) {
+		return g_AggregateOriginal(This, a2, sceneData, a4, a5, a6, a7);
+	}
 
-	// World Only also has to cover this path. Aggregates are mostly baked map geometry (which the
-	// filter keeps anyway), but "mostly" is not a guarantee -- Mirage's electric_cables01 is a prop
-	// aggregate, and a subject filter that only covers one submission path silently repaints the
-	// plate with whatever the other path draws. Read-only: the draw is either passed on or skipped.
-	if (Filmmaker::RenderWorldOnly_Active()) {
+	if (bloodSuppressed && IsBloodOnlyBatch(sceneData, a4, firstMaterialName)) {
+		Filmmaker::ParticleFx_NoteBloodDecalSkipped();
+		return;
+	}
+
+	// World Only also has to cover this path.
+	if (worldOnly) {
 		const char* names[kMaxBatchNames] = {};
 		const int nameCount = CollectBatchMaterialNames(sceneData, a4, names);
 		if (Filmmaker::RenderWorldOnly_RejectsBatchFrom(names, nameCount, "agg"))
 			return;
 	}
 
-	// A recorded Players render decides by the pass schedule; the live preview by its policy bit.
-	const bool greenPolicy = Filmmaker::RenderPlayersOnlyGreen_RenderActive()
-		|| (SceneSystem_PlayersOnlyGreenPolicyActive() && Filmmaker::RenderPlayersOnlyGreen_IsArmed());
-	const char* skipFirstName = nullptr;
-	if (greenPolicy && IsEntirelyPlayersOnlyGreenSkippedBatch(sceneData, a4, &skipFirstName)) {
-		Filmmaker::RenderPlayersOnlyGreen_NoteBatchSkipped("agg", a4, skipFirstName);
-		return;
-	}
-	GreenMaterialRestore greenSaved[256] = {};
-	const int greenCount = greenPolicy
-		? ApplyPlayersOnlyGreenMaterials(sceneData, a4, greenSaved, "agg") : 0;
-
-	if (!Filmmaker::WorldModulation_Active()) {
-		g_AggregateOriginal(This, a2, sceneData, a4, a5, a6, a7);
-		if (greenCount) RestorePlayersOnlyGreenMaterials(sceneData, greenCount, greenSaved);
+	if (greenPolicy) {
+		DrawAggregateSceneObject_WithGreen(This, a2, sceneData, a4, a5, a6, a7, worldModActive);
 		return;
 	}
 
 	// Write and leave it -- NO restore around this call. Aggregate objects are shared between render
 	// threads, so a save/restore straddling the original tears: one thread saves another's tint as
 	// the "original". The module remembers the true originals and puts them back on reset instead.
-	Filmmaker::WorldModulation_AggregateApply(sceneData, a4);
+	if (worldModActive)
+		Filmmaker::WorldModulation_AggregateApply(sceneData, a4);
 	g_AggregateOriginal(This, a2, sceneData, a4, a5, a6, a7);
-	if (greenCount) RestorePlayersOnlyGreenMaterials(sceneData, greenCount, greenSaved);
 }
 
 size_t g_SceneObject_pSceneObjectDesc_Offset = -1;
@@ -1045,22 +1274,33 @@ std::atomic<SceneObjectDrawPolicy> g_SceneSemanticPolicies[(int)SceneSemanticGro
 	SceneObjectDrawPolicy::Draw
 };
 
+// Split layer-level filtering (InitDrawingData: Xhair, Overlays) from per-primitive filtering
+// (DrawSceneData: object/semantic/debug/picker). BeforeUi streams only hide Xhair, which is handled
+// solely in InitDrawingData; keeping DrawSceneData inactive preserves native Source 2 draw batching.
 std::atomic_bool g_bSceneFilterSystemActive = false;
+std::atomic_bool g_bDrawSceneDataFilterActive = false;
+
+static void ClearBlockedSoftwareCommandLists();
 
 void UpdateSceneFilterSystemActive() {
-	bool bActive =
-		0 < g_iSceneFilterDebug
-		|| g_BaseSceneObjectsPolicy != SceneObjectDrawPolicy::Draw
-		|| g_AnimatableSceneObjectsPolicy != SceneObjectDrawPolicy::Draw
-		|| g_AggregateSceneObjectsPolicy != SceneObjectDrawPolicy::Draw
-		|| g_OverlaysPolicy != SceneObjectDrawPolicy::Draw
-		|| g_PickerActive;
+	bool bDrawDataActive =
+		0 < g_iSceneFilterDebug.load(std::memory_order_relaxed)
+		|| g_BaseSceneObjectsPolicy.load(std::memory_order_relaxed) != SceneObjectDrawPolicy::Draw
+		|| g_AnimatableSceneObjectsPolicy.load(std::memory_order_relaxed) != SceneObjectDrawPolicy::Draw
+		|| g_AggregateSceneObjectsPolicy.load(std::memory_order_relaxed) != SceneObjectDrawPolicy::Draw
+		|| g_PickerActive.load(std::memory_order_relaxed);
 
-	for(int i = 0; !bActive && i < (int)SceneSemanticGroup::Count; i++) {
-		bActive = g_SceneSemanticPolicies[i] != SceneObjectDrawPolicy::Draw;
+	for (int i = 0; !bDrawDataActive && i < (int)SceneSemanticGroup::Count; i++) {
+		if (i == (int)SceneSemanticGroup::Xhair) continue;
+		bDrawDataActive = g_SceneSemanticPolicies[i].load(std::memory_order_relaxed) != SceneObjectDrawPolicy::Draw;
 	}
 
-	g_bSceneFilterSystemActive = bActive;
+	const bool bInitActive = bDrawDataActive
+		|| g_OverlaysPolicy.load(std::memory_order_relaxed) != SceneObjectDrawPolicy::Draw
+		|| g_SceneSemanticPolicies[(int)SceneSemanticGroup::Xhair].load(std::memory_order_relaxed) != SceneObjectDrawPolicy::Draw;
+
+	g_bDrawSceneDataFilterActive.store(bDrawDataActive, std::memory_order_release);
+	g_bSceneFilterSystemActive.store(bInitActive, std::memory_order_release);
 }
 
 void ClearSceneFliterSystemPolicies() {
@@ -1074,12 +1314,14 @@ void ClearSceneFliterSystemPolicies() {
 	}
 
 	UpdateSceneFilterSystemActive();
+	ClearBlockedSoftwareCommandLists();
 }
 
 void SetupSceneFilterPolicies(const class CStreamSettings & settings) {
-	if (settings.Capture == CStreamSettings::Capture_e::BeforeUi) {
-		g_SceneSemanticPolicies[(int)SceneSemanticGroup::Xhair] = SceneObjectDrawPolicy::Hide;
-	}
+	g_SceneSemanticPolicies[(int)SceneSemanticGroup::Xhair] =
+		(settings.Capture == CStreamSettings::Capture_e::BeforeUi)
+		? SceneObjectDrawPolicy::Hide
+		: SceneObjectDrawPolicy::Draw;
 
 	switch(settings.ViewModelAction) {
 	case CStreamSettings::Action::NoDraw:
@@ -1210,12 +1452,43 @@ enum class SceneObjectFilterClass {
 	Unknown
 };
 
-std::map<void**,SceneObjectFilterClass> g_VtableToSceneObjectFilterClass;
+struct VtableFilterClassEntry {
+	void** vtable = nullptr;
+	SceneObjectFilterClass filterClass = SceneObjectFilterClass::Unknown;
+};
+constexpr size_t kMaxVtableFilterClasses = 16;
+VtableFilterClassEntry g_VtableFilterClasses[kMaxVtableFilterClasses];
+std::atomic<size_t> g_VtableFilterClassCount{ 0 };
+
+static SceneObjectFilterClass LookupVtableFilterClass(void** vtable) {
+	const size_t n = g_VtableFilterClassCount.load(std::memory_order_acquire);
+	for (size_t i = 0; i < n; ++i) {
+		if (g_VtableFilterClasses[i].vtable == vtable)
+			return g_VtableFilterClasses[i].filterClass;
+	}
+	return SceneObjectFilterClass::Unknown;
+}
+
+enum SceneLayerBit : uint16_t {
+	kLayerViewModel = 1u << 0,
+	kLayerFirstPersonLegs = 1u << 1,
+	kLayerSky = 1u << 2,
+	kLayerVisibility = 1u << 3,
+	kLayerPlayers = 1u << 4,
+	kLayerShadowPass = 1u << 5,
+	kLayerDecals = 1u << 6,
+	kLayerStencil = 1u << 7,
+	kLayerCables = 1u << 8,
+	kLayerDepthPass = 1u << 9,
+	kLayerDepthExcluded = 1u << 10,
+};
 
 struct SceneLayerContext {
 	const char* ViewName = nullptr;
 	const char* ViewPass = nullptr;
 	uint32_t Flags = 0;
+	uint16_t CachedBits = 0;
+	bool HasCachedBits = false;
 };
 
 static const char* SceneObjectFilterClassToString(SceneObjectFilterClass filterClass) {
@@ -1345,57 +1618,88 @@ static bool StringContains(const char* value, const char* pattern) {
 	return value && pattern && nullptr != strstr(value, pattern);
 }
 
+static uint16_t ClassifySceneLayerBits(const char* viewName, const char* viewPass) {
+	uint16_t bits = 0;
+	if (StringContains(viewPass, "ViewModel")) bits |= kLayerViewModel;
+	if (StringContains(viewPass, "FirstpersonLegs")) bits |= kLayerFirstPersonLegs;
+	if (StringContains(viewName, "Csgo3DSkyboxView")
+		|| StringContains(viewPass, "3DSkybox")
+		|| StringContains(viewPass, "Skybox")
+		|| StringContains(viewPass, "Sky")) bits |= kLayerSky;
+	if (StringContains(viewPass, "Visibility")
+		|| StringContains(viewPass, "Occlusion")) bits |= kLayerVisibility;
+	if (StringContains(viewPass, "Characters")
+		|| StringContains(viewPass, "Player")) bits |= kLayerPlayers;
+	if (StringContains(viewName, "CSM")
+		|| StringContains(viewName, "DrawShadowMapsForLight")
+		|| StringContains(viewPass, "DrawShadowMapsForLight")) bits |= kLayerShadowPass;
+	if (StringContains(viewPass, "Decals")) bits |= kLayerDecals;
+	if (StringContains(viewPass, "Stencil")) bits |= kLayerStencil;
+	if (StringContains(viewPass, "Cables")) bits |= kLayerCables;
+	if (StringContains(viewName, "CSM")
+		|| StringContains(viewPass, "DrawDepthOpaque")
+		|| StringContains(viewPass, "Depth Prepass")
+		|| StringContains(viewPass, "Depth prepass")) bits |= kLayerDepthPass;
+	if ((bits & (kLayerDecals | kLayerCables | kLayerStencil)) != 0
+		|| StringContains(viewPass, "Translucent")
+		|| StringContains(viewPass, "Overlay")) bits |= kLayerDepthExcluded;
+	return bits;
+}
+
 static bool SceneLayerContextIsViewModel(const SceneLayerContext& context) {
-	return StringContains(context.ViewPass, "ViewModel");
+	return context.HasCachedBits ? (context.CachedBits & kLayerViewModel) != 0 : StringContains(context.ViewPass, "ViewModel");
 }
 
 static bool SceneLayerContextIsFirstPersonLegs(const SceneLayerContext& context) {
-	return StringContains(context.ViewPass, "FirstpersonLegs");
+	return context.HasCachedBits ? (context.CachedBits & kLayerFirstPersonLegs) != 0 : StringContains(context.ViewPass, "FirstpersonLegs");
 }
 
 static bool SceneLayerContextIsSky(const SceneLayerContext& context) {
-	return StringContains(context.ViewName, "Csgo3DSkyboxView")
+	return context.HasCachedBits ? (context.CachedBits & kLayerSky) != 0 : (
+		StringContains(context.ViewName, "Csgo3DSkyboxView")
 		|| StringContains(context.ViewPass, "3DSkybox")
 		|| StringContains(context.ViewPass, "Skybox")
-		|| StringContains(context.ViewPass, "Sky");
+		|| StringContains(context.ViewPass, "Sky"));
 }
 
 static bool SceneLayerContextIsVisiblity(const SceneLayerContext& context) {
-	return StringContains(context.ViewPass, "Visibility") // e.g. PlayerVisibility...
-		|| StringContains(context.ViewPass, "Occlusion") // e.g. PlayerOcclusion...
-	;
+	return context.HasCachedBits ? (context.CachedBits & kLayerVisibility) != 0 : (
+		StringContains(context.ViewPass, "Visibility") // e.g. PlayerVisibility...
+		|| StringContains(context.ViewPass, "Occlusion")); // e.g. PlayerOcclusion...
 }
 
 static bool SceneLayerContextIsPlayers(const SceneLayerContext& context) {
-	return StringContains(context.ViewPass, "Characters")
-		|| StringContains(context.ViewPass, "Player");
+	return context.HasCachedBits ? (context.CachedBits & kLayerPlayers) != 0 : (
+		StringContains(context.ViewPass, "Characters")
+		|| StringContains(context.ViewPass, "Player"));
 }
 
 static bool SceneLayerContextIsShadowPass(const SceneLayerContext& context) {
-	return StringContains(context.ViewName, "CSM")
+	return context.HasCachedBits ? (context.CachedBits & kLayerShadowPass) != 0 : (
+		StringContains(context.ViewName, "CSM")
 		|| StringContains(context.ViewName, "DrawShadowMapsForLight")
-		|| StringContains(context.ViewPass, "DrawShadowMapsForLight");
+		|| StringContains(context.ViewPass, "DrawShadowMapsForLight"));
 }
 
 static bool SceneLayerContextIsDecals(const SceneLayerContext& context) {
-	return StringContains(context.ViewPass, "Decals");
+	return context.HasCachedBits ? (context.CachedBits & kLayerDecals) != 0 : StringContains(context.ViewPass, "Decals");
 }
 
 static bool SceneLayerContextIsStencil(const SceneLayerContext& context) {
-	return StringContains(context.ViewPass, "Stencil");
-
+	return context.HasCachedBits ? (context.CachedBits & kLayerStencil) != 0 : StringContains(context.ViewPass, "Stencil");
 }
 
 static bool SceneLayerContextIsCables(const SceneLayerContext& context) {
-	return StringContains(context.ViewPass, "Cables") ;
+	return context.HasCachedBits ? (context.CachedBits & kLayerCables) != 0 : StringContains(context.ViewPass, "Cables");
 }
 
 static bool SceneLayerContextIsDepthPassesOnlyExcluded(const SceneLayerContext& context) {
-	return SceneLayerContextIsDecals(context)
+	return context.HasCachedBits ? (context.CachedBits & kLayerDepthExcluded) != 0 : (
+		SceneLayerContextIsDecals(context)
 		|| SceneLayerContextIsCables(context)
 		|| SceneLayerContextIsStencil(context)
 		|| StringContains(context.ViewPass, "Translucent")
-		|| StringContains(context.ViewPass, "Overlay");
+		|| StringContains(context.ViewPass, "Overlay"));
 }
 
 static bool SceneDataMaterialIsPlayer(SceneObjectFilterClass filterClass, const char* materialName) {
@@ -1480,6 +1784,7 @@ static SceneSemanticGroup ClassifySceneObject(SceneObjectFilterClass filterClass
 }
 
 static bool SceneLayerContextIsDepthPass(const SceneLayerContext& context) {
+	if (context.HasCachedBits) return (context.CachedBits & kLayerDepthPass) != 0;
 	if (StringContains(context.ViewName, "CSM")) return true;
 	if (StringContains(context.ViewPass, "DrawDepthOpaque")) return true;
 	if (StringContains(context.ViewPass, "Depth Prepass")) return true;
@@ -1638,9 +1943,8 @@ static SceneObjectDrawPolicy GetSceneDataPolicy(SceneObjectFilterClass filterCla
 	// There is some z fight going on, when camera is pointed to sun
 	// e.g. clouds draw regardless, so have to hide some sun materials too
 	// Don't have much time to fix it properly, this does the job 99% of times
-	if (!g_CustomSky.drawClouds) {
-		std::string matName = materialName;
-		if (matName.find("clouds") != std::string::npos || matName.find("sun_disc_glow") != std::string::npos) {
+	if (!g_CustomSky.drawClouds.load(std::memory_order_relaxed)) {
+		if (std::strstr(materialName, "clouds") != nullptr || std::strstr(materialName, "sun_disc_glow") != nullptr) {
 			return SceneObjectDrawPolicy::Hide;
 		}
 	}	
@@ -1650,17 +1954,25 @@ static SceneObjectDrawPolicy GetSceneDataPolicy(SceneObjectFilterClass filterCla
 	return ApplyLayerAwarePolicy(filterClass, context, materialName, GetSceneObjectClassPolicy(filterClass));
 }
 
-std::shared_timed_mutex g_BlockedSoftwareCommandListsMutex;
+std::shared_mutex g_BlockedSoftwareCommandListsMutex;
 std::set<void *> g_BlockedSoftwareCommandLists;
+std::atomic<size_t> g_BlockedSoftwareCommandListCount{ 0 };
+std::atomic<uint64_t> g_SceneLayerCacheEpoch{ 1 };
+thread_local uint64_t t_InitDrawingDataGen = 0;
+
+static void ClearBlockedSoftwareCommandLists() {
+	if (g_BlockedSoftwareCommandListCount.load(std::memory_order_relaxed) == 0) return;
+	std::unique_lock<std::shared_mutex> lock(g_BlockedSoftwareCommandListsMutex);
+	g_BlockedSoftwareCommandLists.clear();
+	g_BlockedSoftwareCommandListCount.store(0, std::memory_order_release);
+}
 
 void ClearThreadSceneLayerContexts(){
-	if(g_bSceneFilterSystemActive) {
+	g_SceneLayerCacheEpoch.fetch_add(1, std::memory_order_release);
+	if (g_bSceneFilterSystemActive.load(std::memory_order_relaxed)) {
 		g_PickerPrint = false;
-		{
-			std::unique_lock<std::shared_timed_mutex> lock(g_BlockedSoftwareCommandListsMutex);
-			g_BlockedSoftwareCommandLists.clear();
-		}
 	}
+	ClearBlockedSoftwareCommandLists();
 }
 
 extern bool BlockColorDepth(void * pCRenderContextDx11_SoftwareCommandList, bool bColor, bool bDepth);
@@ -1695,28 +2007,33 @@ void __fastcall new_RenderLayerDrawListPart(void * pSceneSystem, void * param_2,
 void BlockColorDepth(void * pThisSoftwareCommandList){
 	bool blocked = false;
 	{
-		std::unique_lock<std::shared_timed_mutex> lock(g_BlockedSoftwareCommandListsMutex);
-		blocked = !g_BlockedSoftwareCommandLists.emplace(pThisSoftwareCommandList).second;
+		std::unique_lock<std::shared_mutex> lock(g_BlockedSoftwareCommandListsMutex);
+		const bool inserted = g_BlockedSoftwareCommandLists.emplace(pThisSoftwareCommandList).second;
+		blocked = !inserted;
+		if (inserted) g_BlockedSoftwareCommandListCount.store(g_BlockedSoftwareCommandLists.size(), std::memory_order_release);
 	}
 	if(!blocked) BlockColorDepth(pThisSoftwareCommandList,true,true);
 }
 
 void CheckAndDo_Untoggle_BlockColorDepth(void * pThisSoftwareCommandList) {
-	if(g_bSceneFilterSystemActive) {
-		bool blocked;
-		{
-			std::shared_lock<std::shared_timed_mutex> lock(g_BlockedSoftwareCommandListsMutex);
-			blocked = g_BlockedSoftwareCommandLists.find(pThisSoftwareCommandList) != g_BlockedSoftwareCommandLists.end();
-		}
+	if (!g_bSceneFilterSystemActive.load(std::memory_order_relaxed)) return;
+	if (g_BlockedSoftwareCommandListCount.load(std::memory_order_acquire) == 0) return;
+	bool blocked;
+	{
+		std::shared_lock<std::shared_mutex> lock(g_BlockedSoftwareCommandListsMutex);
+		blocked = g_BlockedSoftwareCommandLists.find(pThisSoftwareCommandList) != g_BlockedSoftwareCommandLists.end();
+	}
+	if(blocked) {
+		std::unique_lock<std::shared_mutex> lock(g_BlockedSoftwareCommandListsMutex);
+		auto it = g_BlockedSoftwareCommandLists.find(pThisSoftwareCommandList);
+		blocked = it != g_BlockedSoftwareCommandLists.end();
 		if(blocked) {
-			std::unique_lock<std::shared_timed_mutex> lock(g_BlockedSoftwareCommandListsMutex);
-			auto it = g_BlockedSoftwareCommandLists.find(pThisSoftwareCommandList);
-			blocked = it != g_BlockedSoftwareCommandLists.end();
-			if(blocked) g_BlockedSoftwareCommandLists.erase(it);
+			g_BlockedSoftwareCommandLists.erase(it);
+			g_BlockedSoftwareCommandListCount.store(g_BlockedSoftwareCommandLists.size(), std::memory_order_release);
 		}
-		if(blocked) {
-			BlockColorDepth(pThisSoftwareCommandList,false,false);
-		}
+	}
+	if(blocked) {
+		BlockColorDepth(pThisSoftwareCommandList,false,false);
 	}
 }
 
@@ -1736,7 +2053,43 @@ void SetContextFromDrawingData(SceneLayerContext & context, void * pDrawingData)
 
 	context.ViewPass = (const char*)pSceneLayer + g_SceneLayer_pszViewPass_Offset;
 
-	context.Flags = *(uint32_t*)((unsigned char*)pSceneLayer + g_SceneLayer_Flags_Offset);	
+	context.Flags = *(uint32_t*)((unsigned char*)pSceneLayer + g_SceneLayer_Flags_Offset);
+	context.CachedBits = ClassifySceneLayerBits(context.ViewName, context.ViewPass);
+	context.HasCachedBits = true;
+}
+
+static void GetCachedContextFromDrawingData(SceneLayerContext& context, void* pDrawingData) {
+	struct CachedLayerEntry {
+		void* drawingData = nullptr;
+		void* sceneView = nullptr;
+		void* sceneLayer = nullptr;
+		uint32_t flags = 0;
+		uint64_t initGen = 0;
+		uint64_t epoch = 0;
+		SceneLayerContext ctx;
+	};
+	thread_local CachedLayerEntry t_cached;
+	void* pSceneView = ((void**)pDrawingData)[0];
+	void* pSceneLayer = ((void**)pDrawingData)[1];
+	const uint32_t flags = *(uint32_t*)((unsigned char*)pSceneLayer + g_SceneLayer_Flags_Offset);
+	const uint64_t epoch = g_SceneLayerCacheEpoch.load(std::memory_order_relaxed);
+	if (t_cached.drawingData == pDrawingData
+		&& t_cached.sceneView == pSceneView
+		&& t_cached.sceneLayer == pSceneLayer
+		&& t_cached.flags == flags
+		&& t_cached.initGen == t_InitDrawingDataGen
+		&& t_cached.epoch == epoch) {
+		context = t_cached.ctx;
+		return;
+	}
+	SetContextFromDrawingData(context, pDrawingData);
+	t_cached.drawingData = pDrawingData;
+	t_cached.sceneView = pSceneView;
+	t_cached.sceneLayer = pSceneLayer;
+	t_cached.flags = flags;
+	t_cached.initGen = t_InitDrawingDataGen;
+	t_cached.epoch = epoch;
+	t_cached.ctx = context;
 }
 
 // Since the 2026-09-23 build there is a 5th (stack) argument: optional name suffix, formatted as "/%s" when not null.
@@ -1746,39 +2099,36 @@ InitDrawingData_t org_InitDrawingData = nullptr;
 void __fastcall new_InitDrawingData(unsigned char * pDrawingData,void *pSceneView,void *pSceneLayer,uint32_t unkFlags4,const char *pszNameSuffix) {
 	org_InitDrawingData(pDrawingData,pSceneView,pSceneLayer,unkFlags4,pszNameSuffix);
 
-	if(g_bSceneFilterSystemActive && pDrawingData) {
+	if(g_bSceneFilterSystemActive.load(std::memory_order_relaxed) && pDrawingData) {
+		++t_InitDrawingDataGen;
 		void * pCRenderContextDx11_SoftwareCommandList = ((void **)pDrawingData)[4];
 		CheckAndDo_Untoggle_BlockColorDepth(pCRenderContextDx11_SoftwareCommandList);
-		if(org_SoftwareCommandList_Commit == nullptr) {
-			void** vtable = *(void***)pCRenderContextDx11_SoftwareCommandList;
-			org_SoftwareCommandList_Commit = (SoftwareCommandList_Commit_t)vtable[11];
+		static std::once_flag s_commitHookOnce;
+		static std::atomic_bool s_commitHookDone{ false };
+		if (!s_commitHookDone.load(std::memory_order_acquire)) {
+			std::call_once(s_commitHookOnce, [pCRenderContextDx11_SoftwareCommandList]() {
+				void** vtable = *(void***)pCRenderContextDx11_SoftwareCommandList;
+				org_SoftwareCommandList_Commit = (SoftwareCommandList_Commit_t)vtable[11];
 
-			DetourTransactionBegin();
-			DetourUpdateThread(GetCurrentThread());
+				DetourTransactionBegin();
+				DetourUpdateThread(GetCurrentThread());
 
-			DetourAttach(&(PVOID&)org_SoftwareCommandList_Commit, new_SoftwareCommandList_Commit);
+				DetourAttach(&(PVOID&)org_SoftwareCommandList_Commit, new_SoftwareCommandList_Commit);
 
-			if(NO_ERROR != DetourTransactionCommit()) {
-				ErrorBox("Failed to detour SoftwareCommandList::Commit.");
-				return;
-			}				
+				if(NO_ERROR != DetourTransactionCommit()) {
+					org_SoftwareCommandList_Commit = nullptr;
+					ErrorBox("Failed to detour SoftwareCommandList::Commit.");
+					return;
+				}
+				s_commitHookDone.store(true, std::memory_order_release);
+			});
 		}
 
-		/*void** pSceneViewVtable = *(void***)pSceneView;
-		SceneLayerContext context;
-		context.ViewName = ((const char* (__fastcall*)(void*))pSceneViewVtable[0])(pSceneView); // see DebugSceneData function for how to know it's fist function in vtable.
-		context.ViewPass = (const char*)pSceneLayer + g_SceneLayer_pszViewPass_Offset;
-		context.Flags = *(uint32_t*)((unsigned char*)pSceneLayer + g_SceneLayer_Flags_Offset);*/
-		/*{
-			std::unique_lock<std::shared_timed_mutex> lock(g_RenderParam4ToSceneLayerContextsMutex);
-			auto result = g_RenderParam4ToSceneLayerContexts.emplace(pDrawingData, context);
-			if(!result.second) result.first->second = context;
-		}*/
+		const char* viewPass = (const char*)pSceneLayer + g_SceneLayer_pszViewPass_Offset;
 
-		SceneLayerContext context;
-		SetContextFromDrawingData(context, pDrawingData);
-
-		if(0 < g_iSceneFilterDebug) {
+		if(0 < g_iSceneFilterDebug.load(std::memory_order_relaxed)) {
+			SceneLayerContext context;
+			SetContextFromDrawingData(context, pDrawingData);
 			advancedfx::Message("AFXDEBUG: InitDrawingData layer=%s:%s flags=0x%08x unkFlags4=0x%08x\n",
 				context.ViewName ? context.ViewName : "?",
 				context.ViewPass ? context.ViewPass : "?",
@@ -1787,17 +2137,17 @@ void __fastcall new_InitDrawingData(unsigned char * pDrawingData,void *pSceneVie
 			);
 		}
 
-		if (0 == strcmp(context.ViewPass, "CSGOCrosshair")) {
-			SceneObjectDrawPolicy policy = g_SceneSemanticPolicies[(int)SceneSemanticGroup::Xhair];
+		if (viewPass && 0 == strcmp(viewPass, "CSGOCrosshair")) {
+			SceneObjectDrawPolicy policy = g_SceneSemanticPolicies[(int)SceneSemanticGroup::Xhair].load(std::memory_order_relaxed);
 			if (policy == SceneObjectDrawPolicy::Hide) {
 				BlockColorDepth(pCRenderContextDx11_SoftwareCommandList);
 			}
 		}
 
-		if(g_OverlaysPolicy != SceneObjectDrawPolicy::Draw && context.ViewPass && (
-			0 == strcmp(context.ViewPass,"OverlaySmoke") // We want to let through "OverlaySmokeUpdate"
-			|| StringContains(context.ViewPass,"FlashbangOverlay")
-			|| StringContains(context.ViewPass,"Fade To Black")
+		if(g_OverlaysPolicy.load(std::memory_order_relaxed) != SceneObjectDrawPolicy::Draw && viewPass && (
+			0 == strcmp(viewPass,"OverlaySmoke") // We want to let through "OverlaySmokeUpdate"
+			|| StringContains(viewPass,"FlashbangOverlay")
+			|| StringContains(viewPass,"Fade To Black")
 			)
 		) {	
 			BlockColorDepth(pCRenderContextDx11_SoftwareCommandList);
@@ -1813,17 +2163,15 @@ DrawCurrentPrimitives_t org_DrawCurrentPrimitives = nullptr;
 
 void __fastcall new_DrawSceneData(void * pDrawingData, CBaseSceneData* pSceneData) {
 
-	if(g_bSceneFilterSystemActive && nullptr != pDrawingData) {
+	if(g_bDrawSceneDataFilterActive.load(std::memory_order_relaxed) && nullptr != pDrawingData) {
 		SceneLayerContext context;
-		SetContextFromDrawingData(context, pDrawingData);
+		GetCachedContextFromDrawingData(context, pDrawingData);
 
 		SceneObjectFilterClass filterClass = SceneObjectFilterClass::Unknown;
 		if(pSceneData != nullptr && pSceneData->sceneObject) {
 			if(void* desc = *(void**)((unsigned char*)pSceneData->sceneObject + g_SceneObject_pSceneObjectDesc_Offset)) {
 				void** vtable = *(void***)desc;
-				auto it = g_VtableToSceneObjectFilterClass.find(vtable);
-				if(it != g_VtableToSceneObjectFilterClass.end())
-					filterClass = it->second;
+				filterClass = LookupVtableFilterClass(vtable);
 			}
 		}
 		
@@ -1834,29 +2182,23 @@ void __fastcall new_DrawSceneData(void * pDrawingData, CBaseSceneData* pSceneDat
 			policy = SceneObjectDrawPolicy::Hide;
 		}
 
+		// Preserve native Source 2 primitive batching for consecutive Draw primitives:
+		// only flush pending Draw primitives when transitioning into/out of a blocked state.
+		if (policy == SceneObjectDrawPolicy::Draw) {
+			org_DrawSceneData(pDrawingData, pSceneData);
+			return;
+		}
+
+		org_DrawCurrentPrimitives(pDrawingData); // Flush prior unblocked primitives before blocking.
 		void * pCRenderContextDx11_SoftwareCommandList = ((void **)pDrawingData)[4];
-		switch (policy) {
-		default:
-		case SceneObjectDrawPolicy::Draw:
-			break;
-		case SceneObjectDrawPolicy::DepthPassesOnly:
+		if (policy == SceneObjectDrawPolicy::DepthPassesOnly) {
 			BlockColorDepth(pCRenderContextDx11_SoftwareCommandList, true, false);
-			break;
-		case SceneObjectDrawPolicy::Hide:
+		} else {
 			BlockColorDepth(pCRenderContextDx11_SoftwareCommandList, true, true);
-			break;
 		}
 		org_DrawSceneData(pDrawingData, pSceneData);
-		org_DrawCurrentPrimitives(pDrawingData); // Force draw to prevent merging and get correct state.
-		switch (policy) {
-		default:
-		case SceneObjectDrawPolicy::Draw:
-			break;
-		case SceneObjectDrawPolicy::DepthPassesOnly:
-		case SceneObjectDrawPolicy::Hide:
-			BlockColorDepth(pCRenderContextDx11_SoftwareCommandList, false, false);
-			break;
-		}
+		org_DrawCurrentPrimitives(pDrawingData); // Flush blocked primitive before unblocking.
+		BlockColorDepth(pCRenderContextDx11_SoftwareCommandList, false, false);
 		return;
 	}
 
@@ -1977,9 +2319,12 @@ CMaterial2* SceneSystem_ResolveMaterial(const char* name) {
 	}
 	CMaterial2** handle = GuardedFindMaterialRaw(name);
 	if (!handle || (uintptr_t)handle == (uintptr_t)-1) return nullptr;
-	// Pin: bump the handle's strong count exactly like new_ForceUpdateSkybox does, so a level
-	// transition cannot free the material while a render job still swaps draws to it.
-	*(uint32_t*)((u_char*)handle + 0x20) += 1;
+	// Pin ONCE per handle per level: bump the handle's strong count like new_ForceUpdateSkybox does,
+	// so a level transition cannot free the material while a render job still swaps draws to it,
+	// without leaking refcounts on repeat resolves of the same handle.
+	if (g_pinnedMaterialHandles.insert((void*)handle).second) {
+		*(uint32_t*)((u_char*)handle + 0x20) += 1;
+	}
 	CMaterial2* material = *handle;
 	return ((uintptr_t)material == (uintptr_t)-1) ? nullptr : material;
 }
@@ -2039,7 +2384,8 @@ void SceneSystem_RestorePlayersOnlyGreenMaterials() {
 		CMaterial2** slot = reinterpret_cast<CMaterial2**>(entry.first);
 		CMaterial2* current = nullptr;
 		if (ProbeReadPointerAt(slot, 0, (void**)&current)
-			&& (current == green || (invisible && current == invisible))
+			&& (current == green || (skipChroma && current == skipChroma)
+				|| (invisible && current == invisible))
 			&& ProbeWritePointerAt(slot, 0, entry.second))
 			++restored;
 	}
@@ -2068,10 +2414,17 @@ bool SceneSystem_MaterialName(CMaterial2* material, char* buf, size_t bufLen) {
 
 void updateCloudMaterials() {
 	if (!g_pCResourceSystem) return;
+	const bool useCloudTint = Filmmaker::WorldTransient::Number("cloudTint", g_CustomSky.colorClouds.use) != 0.0;
+	if (!useCloudTint && defaultCloudColors.empty()) return;
+
 	GetMaterialsArrayResult materials = {0};
 	g_pCResourceSystem->GetMaterials(&materials);
 
-	for (int i = 0; i < materials.count; i++) {
+	const float tintR = useCloudTint ? float(Filmmaker::WorldTransient::Number("cloudColor", g_CustomSky.colorClouds.value.r, 0)) / 255.0f : 0.0f;
+	const float tintG = useCloudTint ? float(Filmmaker::WorldTransient::Number("cloudColor", g_CustomSky.colorClouds.value.g, 1)) / 255.0f : 0.0f;
+	const float tintB = useCloudTint ? float(Filmmaker::WorldTransient::Number("cloudColor", g_CustomSky.colorClouds.value.b, 2)) / 255.0f : 0.0f;
+
+	for (uint64_t i = 0; i < materials.count; i++) {
 		// During a level load this array is walked while the resource system is still growing
 		// it; freed/pending slots carry a -1 sentinel instead of a pointer. Dereferencing one
 		// was a real crash (ACCESS_VIOLATION reading 0xFFFFFFFFFFFFFFFF in materialsystem2,
@@ -2082,32 +2435,31 @@ void updateCloudMaterials() {
 		if (!pMat || (uintptr_t)pMat == (uintptr_t)-1) continue;
 		char nameBuf[512];
 		if (!SceneSystem_MaterialName(pMat, nameBuf, sizeof(nameBuf)) || !nameBuf[0]) continue;
-		std::string matName = nameBuf;
-		if (matName.find("clouds") != -1) {
-			auto colorParam = SceneSystem_FindMaterialParam(pMat, "g_vColorTint");
-			if (0 != colorParam) {
-                const auto colorKey = std::make_pair(pMat, matName);
-                if (!Filmmaker::WorldTransient::Number("cloudTint",g_CustomSky.colorClouds.use) && defaultCloudColors.find(colorKey) == defaultCloudColors.end()) continue;
-				if (defaultCloudColors.find(colorKey) == defaultCloudColors.end()) {
-					defaultCloudColors[colorKey] = FloatColor { colorParam[0], colorParam[1], colorParam[2], colorParam[3] };
-				}
-
-				if (Filmmaker::WorldTransient::Number("cloudTint",g_CustomSky.colorClouds.use)) {
-					colorParam[0] = float(Filmmaker::WorldTransient::Number("cloudColor",g_CustomSky.colorClouds.value.r,0)) / 255.0f;
-					colorParam[1] = float(Filmmaker::WorldTransient::Number("cloudColor",g_CustomSky.colorClouds.value.g,1)) / 255.0f;
-					colorParam[2] = float(Filmmaker::WorldTransient::Number("cloudColor",g_CustomSky.colorClouds.value.b,2)) / 255.0f;
-					colorParam[3] = 1.0f; // this doesnt seem to do anything
-				} else if (defaultCloudColors.find(colorKey) != defaultCloudColors.end()) {
-					auto defaultColor = defaultCloudColors[colorKey];
-					colorParam[0] = defaultColor.r;
-					colorParam[1] = defaultColor.g;
-					colorParam[2] = defaultColor.b;
-					colorParam[3] = defaultColor.a;
-                    defaultCloudColors.erase(colorKey);
-				}
-
-				SceneSystem_UpdateMaterial(pMat);
+		if (std::strstr(nameBuf, "clouds") == nullptr) continue;
+		auto colorParam = SceneSystem_FindMaterialParam(pMat, "g_vColorTint");
+		if (0 != colorParam) {
+			const auto colorKey = std::make_pair(pMat, std::string(nameBuf));
+			auto it = defaultCloudColors.find(colorKey);
+			if (!useCloudTint && it == defaultCloudColors.end()) continue;
+			if (it == defaultCloudColors.end()) {
+				it = defaultCloudColors.emplace(colorKey, FloatColor { colorParam[0], colorParam[1], colorParam[2], colorParam[3] }).first;
 			}
+
+			if (useCloudTint) {
+				colorParam[0] = tintR;
+				colorParam[1] = tintG;
+				colorParam[2] = tintB;
+				colorParam[3] = 1.0f; // this doesnt seem to do anything
+			} else {
+				const FloatColor defaultColor = it->second;
+				colorParam[0] = defaultColor.r;
+				colorParam[1] = defaultColor.g;
+				colorParam[2] = defaultColor.b;
+				colorParam[3] = defaultColor.a;
+				defaultCloudColors.erase(it);
+			}
+
+			SceneSystem_UpdateMaterial(pMat);
 		}
 	}
 
@@ -2124,17 +2476,18 @@ void SceneSystem_SetSkyColor(bool clouds,bool enabled,const int rgba[4]) {
     { std::lock_guard<std::mutex> lock(g_skyOriginalsMutex);
     auto& color=clouds?g_CustomSky.colorClouds:g_CustomSky.color;
     if(enabled) {
-        advancedfx::CFakeCommandArgs args("color");
-        for(int i=0;i<3;++i) args.AddArg(std::to_string(rgba[i]).c_str());
-        color.setColor(&args);
+        color.value = { (uint8_t)rgba[0], (uint8_t)rgba[1], (uint8_t)rgba[2], 255 };
+        char buf[32];
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d %d %d", rgba[0], rgba[1], rgba[2]);
+        color.userValue = buf;
     }
     color.use=enabled;
     if(!clouds)g_CustomSky.brightness=(std::max)(.000001f,rgba[3]/255.f);
     }
     if(clouds) updateCloudMaterials(); else updateSkyboxEntities();
 }
-bool SceneSystem_CloudsVisible() {return g_CustomSky.drawClouds;}
-void SceneSystem_SetCloudsVisible(bool visible) {g_CustomSky.drawClouds=visible;}
+bool SceneSystem_CloudsVisible() {return g_CustomSky.drawClouds.load(std::memory_order_relaxed);}
+void SceneSystem_SetCloudsVisible(bool visible) {g_CustomSky.drawClouds.store(visible, std::memory_order_release);}
 void SceneSystem_SetSkyMaterial(const char* material) {
     {std::lock_guard<std::mutex> lock(g_skyOriginalsMutex);g_CustomSky.currentSkyName = material ? material : "";}
     updateSkyboxEntities();
@@ -2247,7 +2600,7 @@ CON_COMMAND(mirv_sky, "")
 				if (!_stricmp(arg2, "draw")) {
 					if (4 <= argc)
 					{
-						g_CustomSky.drawClouds = 0 != atoi(args->ArgV(3));
+						g_CustomSky.drawClouds.store(0 != atoi(args->ArgV(3)), std::memory_order_release);
 						return;
 					}
 
@@ -2256,7 +2609,7 @@ CON_COMMAND(mirv_sky, "")
 						"%s %s %s 0|1 - Enable (1) / disable (0) drawing of clouds.\n"
 						"Current value: %s\n"
 						, arg0, arg1, arg2
-						, g_CustomSky.drawClouds ? "1" : "0"
+						, g_CustomSky.drawClouds.load(std::memory_order_relaxed) ? "1" : "0"
 					);
 					return;
 				}
@@ -2516,7 +2869,17 @@ void GetSceneObjectVtable(HMODULE dll, const char * mangledClass, SceneObjectFil
 		// vtable[0] - GetDesc()
 		// vtable[1] - DrawArray()
 		// vtable[3] - DrawSingle()
-		g_VtableToSceneObjectFilterClass[vtable] = filterClass;
+		const size_t count = g_VtableFilterClassCount.load(std::memory_order_relaxed);
+		for (size_t i = 0; i < count; ++i) {
+			if (g_VtableFilterClasses[i].vtable == vtable) {
+				g_VtableFilterClasses[i].filterClass = filterClass;
+				return;
+			}
+		}
+		if (count < kMaxVtableFilterClasses) {
+			g_VtableFilterClasses[count] = { vtable, filterClass };
+			g_VtableFilterClassCount.store(count + 1, std::memory_order_release);
+		}
 	} else {
 		ErrorBox(MkErrStr(__FILE__, __LINE__));
 		ErrorBox(mangledClass);
@@ -2583,9 +2946,15 @@ void HookSceneSystem(HMODULE sceneSystemDll) {
 	DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
 
+	static const DrawBaseSceneObject_t kDrawBaseThunks[2] = {
+		new_DrawBaseSceneObject_Base,
+		new_DrawBaseSceneObject_Anim,
+	};
+	static_assert(sizeof(g_DrawDescriptorHooks) / sizeof(g_DrawDescriptorHooks[0]) == 2,
+		"Update kDrawBaseThunks when changing g_DrawDescriptorHooks.");
 	for (size_t i = 0; i < hookCount; ++i) {
 		if (g_DrawDescriptorHooks[i].attach)
-			DetourAttach(&(PVOID&)g_DrawDescriptorHooks[i].original, new_DrawBaseSceneObject);
+			DetourAttach(&(PVOID&)g_DrawDescriptorHooks[i].original, kDrawBaseThunks[i]);
 	}
 
 	if(NO_ERROR != DetourTransactionCommit()) {
@@ -2830,4 +3199,6 @@ void FUN_18009c880(longlong param_1,longlong param_2)
 	}
 }
 
+void SceneSystem_RefreshTransientSkyDome() { updateSkyboxEntities(); }
+void SceneSystem_RefreshTransientClouds() { updateCloudMaterials(); }
 void SceneSystem_RefreshTransientSky() { updateSkyboxEntities(); updateCloudMaterials(); }

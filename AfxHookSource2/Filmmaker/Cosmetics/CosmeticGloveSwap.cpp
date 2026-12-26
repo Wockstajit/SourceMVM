@@ -327,6 +327,16 @@ bool SafeApplyGloves(unsigned char* pawn, int gloveDef, int paintKit, float wear
 constexpr const char* kGloveCallSitePattern =
 	"48 8D 8B ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B ?? ?? ?? ?? ?? 4C 8B B4 24";
 
+size_t FindGloveCallSiteOnce() {
+	static bool s_searched = false;
+	static size_t s_site = 0;
+	if (!s_searched) {
+		s_searched = true;
+		s_site = FindClientPattern(kGloveCallSitePattern);
+	}
+	return s_site;
+}
+
 typedef void(__fastcall* PawnGloveUpdate_t)(void* helper);
 
 struct PawnGloveUpdateFns {
@@ -341,7 +351,7 @@ const PawnGloveUpdateFns& ResolvePawnGloveUpdate() {
 	if (g_gloveUpdate.attempted)
 		return g_gloveUpdate;
 	g_gloveUpdate.attempted = true;
-	const size_t site = FindClientPattern(kGloveCallSitePattern);
+	const size_t site = FindGloveCallSiteOnce();
 	if (!site)
 		return g_gloveUpdate;
 	const ptrdiff_t helperOff = *(int32_t*)(site + 3);
@@ -379,7 +389,7 @@ const PreviewThink& ResolvePreviewThink() {
 	HMODULE client = GetModuleHandleA("client.dll");
 	if (!client)
 		return g_previewThink;
-	const size_t site = FindClientPattern(kGloveCallSitePattern);
+	const size_t site = FindGloveCallSiteOnce();
 	if (!site)
 		return g_previewThink;
 	// The site may sit in a cold fragment; getFunctionStart follows the chain to the primary entry.

@@ -1,6 +1,4 @@
 #include "../Takes/Takes.h"
-#include "../Config/FilmmakerSettingsStore.h"
-#include "../Onboarding/Onboarding.h" // Onboarding_BlocksKey: linear tutorial steps
 #include "../Environment/EnvironmentScene.h"
 #include "../Props/Props.h"
 #include "MovieMode.h"
@@ -37,7 +35,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <sstream>
 
 // Provided by main.cpp (same global the Filmmaker "Watch" action uses).
 extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
@@ -68,11 +65,11 @@ namespace {
 	constexpr int kVK_G = 0x47;     // toggle cursor in Scene Editor
 	constexpr int kVK_D = 0x44;     // free-cam movement: while a path plays, any of W/A/S/D stops it
 	constexpr int kVK_INSERT = 0x2D; // mvm_test FX menu toggle (offline live match)
-	constexpr int kVK_Z = 0x5A;     // Ctrl+Z: undo the last scene key edit
 	constexpr int kVK_A = 0x41;
 	constexpr int kVK_J = 0x4A;     // arm / play / stop the camera path
 	constexpr int kVK_W = 0x57;     // free-cam movement: while a path plays, any of W/A/S/D stops it
 	constexpr int kVK_S = 0x53;
+	constexpr int kVK_T = 0x54;     // recoil test shot while Config is open (KeybindsMath "recoil.test")
 
 	constexpr int kSkipSeconds = 5; // demo skip step: arrow keys and the bar's -/+ buttons
 
@@ -103,18 +100,13 @@ namespace {
 }
 
 // Skip the demo backward/forward by kSkipSeconds via an absolute demo_gototick (CS2 has no
-// relative skip command). Tick rate is derived from MirvTime rather than hard-coded.
+// relative skip command). Coalesced on the main thread in FlushActions() so rapid taps accumulate
+// cleanly instead of flooding stale pre-seek ticks.
 void MovieMode::SkipSeconds(int direction) {
-	int tick = 0;
-	if (direction == 0 || !g_MirvTime.GetCurrentDemoTick(tick)) return;
-	float ipt = g_MirvTime.interval_per_tick_get();
-	int ticksPerSec = (ipt > 0.0f) ? (int)(1.0f / ipt + 0.5f) : 64;
-	int delta = kSkipSeconds * ticksPerSec;
-	int target = tick + (direction > 0 ? +delta : -delta);
-	std::ostringstream oss;
-	if (target < 0) target = 0;
-	oss << "demo_gototick " << target;
-	EnqueueCmd(oss.str());
+	if (direction == 0) return;
+	std::lock_guard<std::mutex> lk(m_mutex);
+	m_pendingSkipSteps += (direction > 0) ? +1 : -1;
+	m_hasPendingWork.store(true, std::memory_order_release);
 }
 
 MovieMode& MovieModeRef() {
@@ -125,6 +117,7 @@ MovieMode& MovieModeRef() {
 void MovieMode::EnqueueCmd(const std::string& c) {
 	std::lock_guard<std::mutex> lk(m_mutex);
 	m_cmdQueue.push_back(c);
+	m_hasPendingWork.store(true, std::memory_order_release);
 }
 
 bool MovieMode::OnMouseWheel(int delta, bool shiftDown, bool ctrlDown, int x, int y) {
@@ -140,7 +133,7 @@ bool MovieMode::OnMouseWheel(int delta, bool shiftDown, bool ctrlDown, int x, in
 	if (SceneEditor_Enabled()) {
 		if (!SceneEditor_WantsCursor() && CameraBridge_GetFreeCamEnabled()) {
 			if (delta != 0) {
-				if (ctrlDown || m_controlDown) CameraBridge_AdjustFreeCamFov(delta > 0 ? +1 : -1);
+				if (ctrlDown) CameraBridge_AdjustFreeCamFov(delta > 0 ? +1 : -1);
 				else CameraBridge_AdjustFreeCamSpeed(delta > 0 ? +1 : -1);
 			}
 			return true;
@@ -165,8 +158,7 @@ bool MovieMode::OnMouseWheel(int delta, bool shiftDown, bool ctrlDown, int x, in
 
 	// Plain wheel: over the game it always steps CS2's camera. A notch over one of the native UI's
 	// panels never gets here (Ui/Host/UiInput.h takes it first).
-	ctrlDown = ctrlDown || m_controlDown;
-	shiftDown = shiftDown || m_shiftDown;
+	// The caller reads the real keys. Our own m_controlDown is not asked: it can miss a release.
 	const bool modifier = ctrlDown || shiftDown;
 	if (MvmDebugLog_Active())
 		MvmDebugLog_Linef("movie.wheel", "delta=%d at %d,%d shift=%d ctrl=%d -> %s",
@@ -178,6 +170,7 @@ bool MovieMode::OnMouseWheel(int delta, bool shiftDown, bool ctrlDown, int x, in
 		std::lock_guard<std::mutex> lk(m_mutex);
 		if (ctrlDown) m_pendingFov += delta > 0 ? +1 : -1;
 		else m_pendingSpeed += delta > 0 ? +1 : -1;
+		m_hasPendingWork.store(true, std::memory_order_release);
 		return true;
 	}
 
@@ -196,6 +189,7 @@ bool MovieMode::OnMouseWheel(int delta, bool shiftDown, bool ctrlDown, int x, in
 	}
 	std::lock_guard<std::mutex> lk(m_mutex);
 	m_pendingCycle += delta > 0 ? +1 : -1;
+	m_hasPendingWork.store(true, std::memory_order_release);
 	return true;
 }
 
@@ -334,6 +328,12 @@ void MovieMode::OnButtonUp(int button) {
 	}
 }
 
+void MovieMode::OnFocusLost() {
+	m_controlDown = m_shiftDown = m_spaceDown = m_leftDown = m_rightDown = false;
+	m_rollLeft.store(false, std::memory_order_relaxed);
+	m_rollRight.store(false, std::memory_order_relaxed);
+}
+
 bool MovieMode::OnKey(int vkey, bool down) {
 	if (vkey == kVK_CONTROL) {
 		const bool changed = m_controlDown != down;
@@ -378,6 +378,20 @@ bool MovieMode::OnKey(int vkey, bool down) {
 		}
 		renderEscapeHeld = down;
 		return true;
+	}
+	// The blackout (F8) hides everything that could end it, cards, tools and modes included, so Esc ends
+	// the blackout before it closes anything the user cannot see. Both edges are held.
+	if (vkey == kVK_ESC) {
+		static bool blackoutEscapeHeld = false;
+		if (!down && blackoutEscapeHeld) {
+			blackoutEscapeHeld = false;
+			return true;
+		}
+		if (down && HudBlackout_Active()) {
+			HudBlackout_Set(false);
+			blackoutEscapeHeld = true;
+		}
+		if (down && blackoutEscapeHeld) return true; // key repeat of the same press
 	}
 
     // The light editor (Lighting > Edit lights) owns F and Esc while it is on.
@@ -451,14 +465,23 @@ bool MovieMode::OnKey(int vkey, bool down) {
 		}
 	}
 
+	// T fires one kick with the recoil settings being edited, while Config is up (Config > Camera, Test
+	// Shot). In a private match only while the UI has the mouse: with it on the player, T is the game's.
+	{
+		static bool testShotHeld = false;
+		if (vkey == kVK_T && (down || testShotHeld)) {
+			const bool ours = NativeUi_ConfigUp() && !m_controlDown && !HudBlackout_Active() && !Render_IsJobActive()
+				&& (IsDemoActive() || NativeUi_LiveWantsMouse());
+			if (testShotHeld || ours) {
+				if (!testShotHeld) EnqueueCmd("mirv_filmmaker weaponrecoil test");
+				testShotHeld = down;
+				return true;
+			}
+		}
+	}
+
 	if (!IsDemoActive())
 		return false; // director keys only act while a demo plays
-
-	// Clippy's onboarding is linear: while a lesson step is up, the director hotkeys it does not
-	// name (Space, arrows, J, K, T, Esc, F8...) do nothing. Swallowed, so they reach neither the
-	// director nor the game. Movement and mouse look are untouched (Onboarding/Onboarding.h).
-	if (Onboarding_BlocksKey(vkey))
-		return true;
 
 	// A running render owns the keyboard: any key reaching CS2 can draw into the capture (Shift+F2
 	// opened the native demo bar over a render, user report 2026-10-13; Tab, binds, ...). The job's
@@ -472,15 +495,6 @@ bool MovieMode::OnKey(int vkey, bool down) {
 	if (vkey == kVK_SPACE) {
 		if (down && m_spaceDown) return true;
 		m_spaceDown = down;
-	}
-
-	// Ctrl+Z follows the inspector: SCENE KEYS undoes scene edits. (The native timeline takes its own
-	// undo before MovieMode is asked, Ui/Host/UiInput.h.)
-	const bool sceneKeys = FilmmakerSettings_UiString("editor.inspector", "path") == "scene";
-	if (vkey == kVK_Z && down && m_controlDown && sceneKeys) {
-		const bool redo = m_shiftDown;
-		EnqueueCmd(redo ? "mirv_filmmaker scenekeys redo" : "mirv_filmmaker scenekeys undo");
-		return true;
 	}
 
 	// Ctrl chords are not the single-letter director keys: Ctrl+K searches the editor and must not
@@ -609,7 +623,17 @@ bool MovieMode::OnKey(int vkey, bool down) {
 	}
 
 	if (vkey == kVK_LEFT || vkey == kVK_RIGHT) {
-		if (down) SkipSeconds(vkey == kVK_RIGHT ? +1 : -1);
+		bool& keyDown = (vkey == kVK_RIGHT) ? m_rightDown : m_leftDown;
+		if (!down) {
+			keyDown = false;
+			return true;
+		}
+		const auto now = std::chrono::steady_clock::now();
+		if (!keyDown || now - m_lastArrowSkip >= std::chrono::milliseconds(200)) {
+			keyDown = true;
+			m_lastArrowSkip = now;
+			SkipSeconds(vkey == kVK_RIGHT ? +1 : -1);
+		}
 		return true;
 	}
 
@@ -631,10 +655,22 @@ bool MovieMode::OnKey(int vkey, bool down) {
 	// Roll has its own two codes (Input/KeybindsMath.h): X and Z out of the box, wherever the
 	// user put them otherwise.
 	if ((vkey == kVK_ROLL_RIGHT || vkey == kVK_ROLL_LEFT) && !CameraBridge_GetFreeCamEnabled()) {
-		std::lock_guard<std::mutex> lk(m_mutex);
-		bool& held = vkey == kVK_ROLL_RIGHT ? m_rollRight : m_rollLeft;
-		if (!down && held) { held = false; return true; }
-		if (down && !m_controlDown && m_mode == Mode::FreeCam) { held = true; return true; }
+		std::atomic<bool>& held = vkey == kVK_ROLL_RIGHT ? m_rollRight : m_rollLeft;
+		if (!down && held.load(std::memory_order_relaxed)) {
+			held.store(false, std::memory_order_relaxed);
+			return true;
+		}
+		if (down && !m_controlDown) {
+			Mode cur;
+			{
+				std::lock_guard<std::mutex> lk(m_mutex);
+				cur = m_mode;
+			}
+			if (cur == Mode::FreeCam) {
+				held.store(true, std::memory_order_relaxed);
+				return true;
+			}
+		}
 	}
 
 	if (vkey == kVK_X) {
@@ -707,20 +743,30 @@ namespace {
 	std::atomic<float> g_nativeFov{ 0.f };  // Ctrl+wheel FOV in CS2's cameras; 0 = off (MovieMode_NativeCameraFov)
 
 	// A float convar's value, 0 when it cannot be read.
-	double ReadFloatCvar(const char* name) {
-		if (!SOURCESDK::CS2::g_pCVar) return 0.0;
-		SOURCESDK::CS2::ConVarHandle h = SOURCESDK::CS2::g_pCVar->FindConVar(name, false);
-		if (!h.IsValid()) return 0.0;
+	double ReadFloatCvarHandle(SOURCESDK::CS2::ConVarHandle h) {
+		if (!SOURCESDK::CS2::g_pCVar || !h.IsValid()) return 0.0;
 		const SOURCESDK::CS2::Cvar_s* cv = SOURCESDK::CS2::g_pCVar->GetCvar(h.Get());
 		if (!cv) return 0.0;
 		if (cv->m_eVarType == SOURCESDK::CS2::EConVarType_Float32) return cv->m_Value.m_flValue;
 		if (cv->m_eVarType == SOURCESDK::CS2::EConVarType_Float64) return cv->m_Value.m_dbValue;
 		return 0.0;
 	}
+	double ReadFloatCvar(const char* name) {
+		if (!SOURCESDK::CS2::g_pCVar) return 0.0;
+		return ReadFloatCvarHandle(SOURCESDK::CS2::g_pCVar->FindConVar(name, false));
+	}
 	// CS2's demo free cam flies at `sv_noclipspeed` units/s (sv_specspeed has no effect on it,
 	// measured 2026-10-15). Shown and stepped as a multiple of the 1200 default, like our free cam.
 	constexpr double kNoclipSpeedDefault = 1200.0;
-	double ReadNativeFreeCamSpeed() { return ReadFloatCvar("sv_noclipspeed") / kNoclipSpeedDefault; }
+	double ReadNativeFreeCamSpeed() {
+		static SOURCESDK::CS2::ICvar* s_cvar = nullptr;
+		static SOURCESDK::CS2::ConVarHandle s_noclipHandle{};
+		if (SOURCESDK::CS2::g_pCVar != s_cvar || !s_noclipHandle.IsValid()) {
+			s_cvar = SOURCESDK::CS2::g_pCVar;
+			s_noclipHandle = s_cvar ? s_cvar->FindConVar("sv_noclipspeed", false) : SOURCESDK::CS2::ConVarHandle{};
+		}
+		return ReadFloatCvarHandle(s_noclipHandle) / kNoclipSpeedDefault;
+	}
 
 	// mvm_debug: how fast CS2's free cam actually moves (units/s, measured from the rendered camera)
 	// next to the convars that might drive it. Twice a second.
@@ -778,12 +824,15 @@ void MovieMode::ApplyNativeCameraControls(Mode current, int speedSteps, int fovS
 	// Now it ends the moment its camera does: the wheel, CS2's camera button, a player step, or our
 	// free cam taking the view. The roll below follows the same rule.
 	const bool native = IsDemoActive() && !CameraBridge_GetFreeCamEnabled();
-	if (m_wheelFovOn && (!native || current != m_wheelFovMode)) {
+	const int watched = m_wheelFovOn && native && current != Mode::FreeCam ? AfxGetSpectatedPawnIndexHeld() : -1;
+	const bool stepped = watched >= 0 && m_wheelFovPawn >= 0 && watched != m_wheelFovPawn;
+	if (m_wheelFovOn && (!native || current != m_wheelFovMode || stepped)) {
 		m_wheelFovOn = false;
 		g_nativeFov.store(0.f, std::memory_order_relaxed);
 		if (MvmDebugLog_Active())
 			MvmDebugLog_Linef("movie.fov", "wheel fov released: %s (camera %s, native %d)",
-				native ? "camera changed" : "our camera took the view", SpecModeCommand(current), native ? 1 : 0);
+				!native ? "our camera took the view" : stepped ? "another player" : "camera changed",
+				SpecModeCommand(current), native ? 1 : 0);
 	}
 	if (!native) {
 		g_nativeRoll.store(0.f, std::memory_order_relaxed);
@@ -803,7 +852,8 @@ void MovieMode::ApplyNativeCameraControls(Mode current, int speedSteps, int fovS
 		CameraBridge_NoteFreeCamAdjust(1, dir);
 	}
 
-	if (fovSteps != 0) {
+	// A scope's zoom is the game's: a step from it would be kept as the zoom for after the scope.
+	if (fovSteps != 0 && !CameraBridge_GameIsZoomed()) {
 		// From what is on screen: this zoom, else the shot override, else the game's own FOV.
 		const float base = m_wheelFovOn ? m_wheelFov
 			: (MirvFov_Enabled() ? MirvFov_Value() : CameraBridge_GetGameCameraFov());
@@ -812,6 +862,7 @@ void MovieMode::ApplyNativeCameraControls(Mode current, int speedSteps, int fovS
 		m_wheelFov = fov;
 		m_wheelFovOn = true;
 		m_wheelFovMode = current;
+		m_wheelFovPawn = current != Mode::FreeCam ? AfxGetSpectatedPawnIndexHeld() : -1;
 		g_nativeFov.store(fov, std::memory_order_relaxed);
 		CameraBridge_NoteFreeCamAdjust(2, fovSteps > 0 ? +1 : -1);
 		if (MvmDebugLog_Active())
@@ -835,11 +886,24 @@ bool MovieMode::OwnsWheel() {
 }
 
 void MovieMode::FlushActions() {
+	const bool demoActive = IsDemoActive();
+	const int roll = (m_rollRight.load(std::memory_order_relaxed) ? 1 : 0)
+		- (m_rollLeft.load(std::memory_order_relaxed) ? 1 : 0);
+
+	// Lock-free idle fast path at main menu / live game when nothing is queued.
+	if (!demoActive && roll == 0 && !m_hasPendingWork.load(std::memory_order_acquire)) {
+		if (m_wheelFovOn || m_roll != 0.f)
+			ApplyNativeCameraControls(m_mainMode, 0, 0, 0);
+		if (!m_xrayDefaultPath.empty())
+			ApplyXrayDefault();
+		return;
+	}
+
 	std::vector<std::string> cmds;
 	bool modeDirty = false;
 	Mode pending = Mode::Default;
-	int cycle = 0, speedSteps = 0, fovSteps = 0, roll = 0;
-	{
+	int cycle = 0, speedSteps = 0, fovSteps = 0, skipSteps = 0;
+	if (m_hasPendingWork.exchange(false, std::memory_order_acq_rel)) {
 		std::lock_guard<std::mutex> lk(m_mutex);
 		cmds.swap(m_cmdQueue);
 		modeDirty = m_modeDirty;
@@ -847,10 +911,11 @@ void MovieMode::FlushActions() {
 		cycle = m_pendingCycle;
 		speedSteps = m_pendingSpeed;
 		fovSteps = m_pendingFov;
-		roll = (m_rollRight ? 1 : 0) - (m_rollLeft ? 1 : 0);
+		skipSteps = m_pendingSkipSteps;
 		m_pendingCycle = 0;
 		m_pendingSpeed = 0;
 		m_pendingFov = 0;
+		m_pendingSkipSteps = 0;
 		m_modeDirty = false;
 	}
 
@@ -860,9 +925,9 @@ void MovieMode::FlushActions() {
 	// camera label is the source (NativeDemoBar.h reads it). A mode we just asked for takes a few
 	// frames to land, so for a short while after a switch it stands in for the stale read.
 	static int s_holdFrames = 0;
-	const uint8_t obs = IsDemoActive() ? AfxGetLocalObserverState(nullptr) : 0;
-	const int label = NativeDemoBar_CameraMode();
-	Mode current = GetMode();
+	const uint8_t obs = demoActive ? AfxGetLocalObserverState(nullptr) : 0;
+	const int label = demoActive ? NativeDemoBar_CameraMode() : -1;
+	Mode current = m_mainMode;
 	if (obs != 0 || label >= 0) {
 		const Mode live = obs != 0 ? ModeFromObserver(obs) : (Mode)label;
 		if (s_holdFrames > 0 && live != current) --s_holdFrames;
@@ -892,14 +957,35 @@ void MovieMode::FlushActions() {
 			MvmDebugLog_Linef("movie.mode", "wheel %+d -> spec_mode x%d, expect %s (observer %d, label %d)",
 				cycle, forward, SpecModeCommand(current), (int)obs, label);
 	}
-	{
+	if (current != m_mainMode) {
+		m_mainMode = current;
 		std::lock_guard<std::mutex> lk(m_mutex);
 		if (!m_modeDirty && m_pendingCycle == 0) m_mode = current;
 	}
 
-	ApplyNativeCameraControls(current, speedSteps, fovSteps, roll);
+	if (demoActive || m_wheelFovOn || m_roll != 0.f || speedSteps != 0 || fovSteps != 0 || roll != 0)
+		ApplyNativeCameraControls(current, speedSteps, fovSteps, roll);
 
-	ApplyXrayDefault();
+	if (demoActive || !m_xrayDefaultPath.empty())
+		ApplyXrayDefault();
+
+	if (skipSteps != 0 && g_pEngineToClient) {
+		int tick = 0;
+		if (g_MirvTime.GetCurrentDemoTick(tick)) {
+			const float ipt = g_MirvTime.interval_per_tick_get();
+			const int ticksPerSec = (ipt > 0.0f) ? (int)(1.0f / ipt + 0.5f) : 64;
+			const int delta = kSkipSeconds * ticksPerSec;
+			const auto now = std::chrono::steady_clock::now();
+			const bool chain = m_skipBaseTick >= 0 && (now - m_lastSkipSent) < std::chrono::milliseconds(600);
+			int target = (chain ? m_skipBaseTick : tick) + skipSteps * delta;
+			if (target < 0) target = 0;
+			m_skipBaseTick = target;
+			m_lastSkipSent = now;
+			char cmd[64];
+			snprintf(cmd, sizeof(cmd), "demo_gototick %d", target);
+			g_pEngineToClient->ExecuteClientCmd(0, cmd, true);
+		}
+	}
 
 	if (g_pEngineToClient)
 		for (const std::string& c : cmds)
@@ -965,6 +1051,7 @@ void MovieMode::SetMode(Mode mode) {
 		m_pendingMode = mode;
 		m_pendingCycle = 0;
 		m_modeDirty = true;
+		m_hasPendingWork.store(true, std::memory_order_release);
 	}
 	// Logged OUTSIDE the lock (the log takes its own mutex and flushes per line).
 	if (MvmDebugLog_Active())

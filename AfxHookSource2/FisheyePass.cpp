@@ -2,6 +2,7 @@
 #include "Filmmaker/Debug/GpuPassProfiler.h"
 
 #include "FisheyePass.h"
+#include "Filmmaker/Render/PostPassShared.h"
 
 #include "AfxShaders.h"
 #include "WrpConsole.h" // advancedfx::Message (outcome-change diagnostics)
@@ -195,11 +196,10 @@ void CFisheyePass::BeginDevice(ID3D11Device* device) {
 }
 
 void CFisheyePass::ReleaseTemp() {
-	if (m_TempSrv) { m_TempSrv->Release(); m_TempSrv = nullptr; }
-	if (m_TempTexture) { m_TempTexture->Release(); m_TempTexture = nullptr; }
-	m_TempWidth = 0;
-	m_TempHeight = 0;
-	m_TempFormat = DXGI_FORMAT_UNKNOWN;
+	m_LastCbWidth = 0;
+	m_LastCbHeight = 0;
+	m_LastCbStrength = -1.0f;
+	m_CbValid = false;
 }
 
 void CFisheyePass::EndDevice() {
@@ -219,52 +219,28 @@ void CFisheyePass::EndDevice() {
 	if (m_Device) { m_Device->Release(); m_Device = nullptr; }
 }
 
-bool CFisheyePass::EnsureTemp(const D3D11_TEXTURE2D_DESC& bb, DXGI_FORMAT viewFormat) {
-	if (m_TempTexture && m_TempSrv
-		&& m_TempWidth == bb.Width && m_TempHeight == bb.Height && m_TempFormat == viewFormat)
-		return true;
-
-	ReleaseTemp();
-
-	D3D11_TEXTURE2D_DESC td = {};
-	td.Width = bb.Width;
-	td.Height = bb.Height;
-	td.MipLevels = 1;
-	td.ArraySize = 1;
-	td.Format = viewFormat;
-	td.SampleDesc.Count = 1; // single-sample so it can back an SRV
-	td.SampleDesc.Quality = 0;
-	td.Usage = D3D11_USAGE_DEFAULT;
-	td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-	if (FAILED(m_Device->CreateTexture2D(&td, nullptr, &m_TempTexture)) || !m_TempTexture) {
-		ReleaseTemp();
-		return false;
-	}
-
-	D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
-	sd.Format = viewFormat;
-	sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-	sd.Texture2D.MostDetailedMip = 0;
-	sd.Texture2D.MipLevels = 1;
-	if (FAILED(m_Device->CreateShaderResourceView(m_TempTexture, &sd, &m_TempSrv)) || !m_TempSrv) {
-		ReleaseTemp();
-		return false;
-	}
-
-	m_TempWidth = bb.Width;
-	m_TempHeight = bb.Height;
-	m_TempFormat = viewFormat;
-	return true;
+void CFisheyePass::Apply(ID3D11DeviceContext* pImmediateContext, ID3D11RenderTargetView* pTarget,
+	float strength) {
+	if (!Ready() || !pImmediateContext || !pTarget || !(strength > 0.0f))
+		return;
+	ID3D11Texture2D* pBackbuffer = nullptr;
+	D3D11_TEXTURE2D_DESC bbDesc = {};
+	DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN;
+	if (!Filmmaker::PostPassShared::ResolveTargetInfo(pTarget, &pBackbuffer, bbDesc, viewFmt) || !pBackbuffer)
+		return;
+	Apply(pImmediateContext, pTarget, pBackbuffer, bbDesc, viewFmt, strength);
+	pBackbuffer->Release();
 }
 
 void CFisheyePass::Apply(ID3D11DeviceContext* pImmediateContext, ID3D11RenderTargetView* pTarget,
+	ID3D11Texture2D* pBackbuffer, const D3D11_TEXTURE2D_DESC& bbDesc, DXGI_FORMAT viewFmt,
 	float strength) {
 	// Diagnostics: only emit when the OUTCOME changes (no per-frame spam) -- same pattern as
 	// CViewportScaler::Blit.
 	static int s_prevCode = -999;
 	auto changed = [&](int code) { if (s_prevCode != code) { s_prevCode = code; return true; } return false; };
 
-	if (!Ready() || !pImmediateContext || !pTarget) {
+	if (!Ready() || !pImmediateContext || !pTarget || !pBackbuffer) {
 		if (changed(1)) advancedfx::Message("[fisheye] SKIP: ready=%d ctx=%p tgt=%p\n",
 			(int)Ready(), (void*)pImmediateContext, (void*)pTarget);
 		return;
@@ -272,51 +248,32 @@ void CFisheyePass::Apply(ID3D11DeviceContext* pImmediateContext, ID3D11RenderTar
 	if (!(strength > 0.0f))
 		return;
 
-	ID3D11Resource* pResource = nullptr;
-	pTarget->GetResource(&pResource);
-	if (!pResource)
-		return;
-
-	ID3D11Texture2D* pBackbuffer = nullptr;
-	if (FAILED(pResource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&pBackbuffer)) || !pBackbuffer) {
-		if (changed(2)) advancedfx::Message("[fisheye] SKIP: RTV resource is not a Texture2D\n");
-		pResource->Release();
-		return;
-	}
-
-	D3D11_TEXTURE2D_DESC bbDesc;
-	pBackbuffer->GetDesc(&bbDesc);
-
-	D3D11_RENDER_TARGET_VIEW_DESC rtvDesc;
-	pTarget->GetDesc(&rtvDesc);
-	DXGI_FORMAT viewFmt = rtvDesc.Format;
 	if (viewFmt == DXGI_FORMAT_UNKNOWN) viewFmt = TypedFromTypeless(bbDesc.Format);
 
-	if (!EnsureTemp(bbDesc, viewFmt)) {
-		if (changed(3)) advancedfx::Message("[fisheye] SKIP: EnsureTemp failed (%ux%u bbfmt=%d viewfmt=%d)\n",
+	// 1. Snapshot the rendered frame into the shared single-sample scratch texture.
+	Filmmaker::PostPassShared::ColorCopyView copy{};
+	if (!Filmmaker::PostPassShared::AcquireColorCopyFromTexture(
+			m_Device, pImmediateContext, pBackbuffer, bbDesc, viewFmt, copy)) {
+		if (changed(3)) advancedfx::Message("[fisheye] SKIP: AcquireColorCopy failed (%ux%u bbfmt=%d viewfmt=%d)\n",
 			bbDesc.Width, bbDesc.Height, (int)bbDesc.Format, (int)viewFmt);
-		pBackbuffer->Release();
-		pResource->Release();
 		return;
 	}
 
 	if (changed(5)) advancedfx::Message("[fisheye] RUN: bb=%ux%u strength=%.2f\n",
 		bbDesc.Width, bbDesc.Height, strength);
 
-	// 1. Snapshot the rendered frame (resolve if the backbuffer is MSAA).
-	if (bbDesc.SampleDesc.Count > 1)
-		m_DeviceContext->ResolveSubresource(m_TempTexture, 0, pBackbuffer, 0, viewFmt);
-	else
-		m_DeviceContext->CopyResource(m_TempTexture, pBackbuffer);
-
-	// 2. Update the distortion constants for this frame.
-	{
+	// 2. Upload distortion constants only when resolution or strength changes.
+	if (!m_CbValid || m_LastCbWidth != bbDesc.Width || m_LastCbHeight != bbDesc.Height || m_LastCbStrength != strength) {
 		PS_CONSTANT_BUFFER cb = {};
 		cb.k1 = kBaseK1 * strength;
 		cb.k2 = kBaseK2 * strength;
 		cb.aspect = bbDesc.Height > 0 ? (float)bbDesc.Width / (float)bbDesc.Height : 1.0f;
 		cb.unused = 0.0f;
-		m_DeviceContext->UpdateSubresource(m_PsConstantBuffer, 0, nullptr, &cb, 0, 0);
+		pImmediateContext->UpdateSubresource(m_PsConstantBuffer, 0, nullptr, &cb, 0, 0);
+		m_LastCbWidth = bbDesc.Width;
+		m_LastCbHeight = bbDesc.Height;
+		m_LastCbStrength = strength;
+		m_CbValid = true;
 	}
 
 	// 3. Redraw the whole frame through the distortion shader (full-backbuffer viewport).
@@ -342,7 +299,7 @@ void CFisheyePass::Apply(ID3D11DeviceContext* pImmediateContext, ID3D11RenderTar
 	m_DeviceContext->VSSetConstantBuffers(0, 1, &m_VsConstantBuffer);
 	m_DeviceContext->PSSetShader(m_PixelShader, nullptr, 0);
 	m_DeviceContext->PSSetConstantBuffers(0, 1, &m_PsConstantBuffer);
-	m_DeviceContext->PSSetShaderResources(0, 1, &m_TempSrv);
+	m_DeviceContext->PSSetShaderResources(0, 1, &copy.srv);
 	m_DeviceContext->PSSetSamplers(0, 1, &m_SamplerState);
 
 	m_DeviceContext->RSSetState(m_RasterizerState);
@@ -359,8 +316,6 @@ void CFisheyePass::Apply(ID3D11DeviceContext* pImmediateContext, ID3D11RenderTar
 		GPU_PASS_SCOPE(pImmediateContext, "fisheye");
 		pImmediateContext->ExecuteCommandList(pCommandList, TRUE);
 		pCommandList->Release();
+		Filmmaker::PostPassShared::InvalidateSceneColor();
 	}
-
-	pBackbuffer->Release();
-	pResource->Release();
 }

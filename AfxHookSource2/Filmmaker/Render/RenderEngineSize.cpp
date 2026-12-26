@@ -55,6 +55,7 @@ SceneScratchAllocate_t s_origSceneScratchAllocate = nullptr;
 ClientTargetBuilder_t s_origClientTargetBuilder = nullptr;
 std::atomic<float> s_factor{ 1.0f };
 std::atomic<bool> s_installed{ false };
+std::atomic<bool> s_envDisabled{ false };
 std::atomic<bool> s_targetBuilderGatewayInstalled{ false };
 std::atomic<bool> s_sceneScratchBridgeInstalled{ false };
 std::string s_status = "not installed";
@@ -365,7 +366,7 @@ void* __fastcall New_SizeQuery(void* pThis, uintptr_t nSelector) {
 
 } // namespace
 
-float RenderEngineSize_Factor() { return s_factor.load(); }
+float RenderEngineSize_Factor() { return s_factor.load(std::memory_order_relaxed); }
 
 bool RenderEngineSize_TargetDimensions(
 	unsigned& sourceWidth, unsigned& sourceHeight,
@@ -398,7 +399,9 @@ float ReadEnvFactorOnce() {
 }
 
 bool RenderEngineSize_EnsureInstalled() {
-	if (s_installed.load()) {
+	if (s_envDisabled.load(std::memory_order_relaxed))
+		return false;
+	if (s_installed.load(std::memory_order_acquire)) {
 		if (!s_hSceneSystem)
 			s_hSceneSystem = ::GetModuleHandleA("scenesystem.dll");
 		TryInstallSceneScratchBridge();
@@ -413,6 +416,7 @@ bool RenderEngineSize_EnsureInstalled() {
 	const float requestedFactor = ReadEnvFactorOnce();
 	if (requestedFactor <= 1.0f) {
 		s_status = "not installed (set MVM_RENDER_ENGINESIZE=<factor> before launch to enable)";
+		s_envDisabled.store(true, std::memory_order_relaxed);
 		return false;
 	}
 	// Store the factor even when the client interface is not ready yet. The CreateTexture2D hook

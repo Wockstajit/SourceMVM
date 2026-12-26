@@ -3,6 +3,7 @@
 #include "DeathAnimationsMath.h"
 #include "../Debug/MvmDebugLog.h"
 #include <map>
+#include <vector>
 #include <cstring>
 #include <cmath>
 
@@ -14,6 +15,7 @@ constexpr ptrdiff_t kBuffers[] = {0x18,0x48,0x80}; // local, local copy, rendere
 constexpr int kMaxHeadBones=64;
 struct Rig { int head=-1, eyes[2]={-1,-1}, target=-1, headBones[kMaxHeadBones]={}, headBoneCount=0; };
 struct Saved {
+    CEntityInstance* entity=nullptr;
     const void* model=nullptr;
     unsigned int handle=0;
     float* buffers[3]={};
@@ -30,10 +32,29 @@ struct Saved {
     bool active=false;
 };
 std::map<const void*,Rig> rigs;
-std::map<CEntityInstance*,Saved> saved;
+std::vector<Saved> savedPool;
+size_t activeSavedCount=0;
 unsigned long long writes=0, faults=0;
 
-Rig FindRig(const void* model) {
+Saved* FindSaved(CEntityInstance* entity) {
+    for(Saved& s:savedPool) if(s.active && s.entity==entity) return &s;
+    return nullptr;
+}
+Saved& AcquireSavedSlot(CEntityInstance* entity) {
+    for(Saved& s:savedPool) {
+        if(!s.active) {
+            s.entity=entity;s.model=nullptr;s.handle=0;
+            s.targetApplied=false;s.headApplied=false;s.headBoneCount=0;
+            return s;
+        }
+    }
+    savedPool.emplace_back();
+    Saved& s=savedPool.back();
+    s.entity=entity;
+    return s;
+}
+
+const Rig& FindRig(const void* model) {
     auto found=rigs.find(model); if(found!=rigs.end()) return found->second;
     Rig rig;
     const char* const* names=nullptr; const int16_t* parents=nullptr;
@@ -56,10 +77,10 @@ Rig FindRig(const void* model) {
         if(eyeParents[0]!=rig.head || eyeParents[1]!=rig.head || targetParent!=rig.head) rig=Rig();
         else if(tooMany) rig.headBoneCount=0;
     }
-    rigs[model]=rig;
+    auto res=rigs.emplace(model,rig);
     MvmDebugLog_LinefAlways("acting.rig","model=%p names@0x168 parents@0x180 head=%d eyes=%d,%d target=%d",
         model,rig.head,rig.eyes[0],rig.eyes[1],rig.target);
-    return rig;
+    return res.first->second;
 }
 bool Buffers(unsigned char* ms,float* out[3]) {
     __try {
@@ -195,25 +216,28 @@ bool WriteRaw(float* const buffers[3],const Rig& rig,const FaceView& view,Method
 }
 bool ReadFace(CEntityInstance* entity,FaceView& view) {
     auto* ms=ModelStateOf(entity);const void* model=ModelOf(ms);if(!model)return false;
-    const Rig rig=FindRig(model);if(rig.head<0||rig.eyes[0]<0||rig.eyes[1]<0||rig.target<0)return false;
+    const Rig& rig=FindRig(model);if(rig.head<0||rig.eyes[0]<0||rig.eyes[1]<0||rig.target<0)return false;
     float* buffers[3];return Buffers(ms,buffers)&&ReadRaw(buffers,rig,view);
 }
 void Release(CEntityInstance* entity,bool force) {
-    auto it=saved.find(entity);if(it==saved.end())return;
-    Saved& s=it->second;auto* ms=ModelStateOf(entity);
+    Saved* sp=FindSaved(entity);if(!sp)return;
+    Saved& s=*sp;auto* ms=ModelStateOf(entity);
     if(s.active && ModelOf(ms)==s.model && entity->GetHandle().ToInt()==s.handle) {
         float* buffers[3];if(Buffers(ms,buffers))RestoreRaw(buffers,s,force);
     }
-    saved.erase(it);
+    s.active=false;s.entity=nullptr;
+    if(activeSavedCount>0) --activeSavedCount;
 }
 bool Apply(CEntityInstance* entity,MethodActingMath::Gaze gaze,double headYaw,bool moveEyeTarget) {
     Release(entity);
     auto* ms=ModelStateOf(entity);const void* model=ModelOf(ms);if(!model)return false;
-    const Rig rig=FindRig(model);if(rig.head<0||rig.eyes[0]<0||rig.eyes[1]<0||rig.target<0)return false;
+    const Rig& rig=FindRig(model);if(rig.head<0||rig.eyes[0]<0||rig.eyes[1]<0||rig.target<0)return false;
     float* buffers[3];FaceView view;
     if(!Buffers(ms,buffers)||!ReadRaw(buffers,rig,view))return false;
-    Saved& s=saved[entity];s.model=model;s.handle=entity->GetHandle().ToInt();
+    Saved& s=AcquireSavedSlot(entity);s.model=model;s.handle=entity->GetHandle().ToInt();
     const bool ok=WriteRaw(buffers,rig,view,gaze,headYaw,moveEyeTarget,s);
+    if(ok) ++activeSavedCount;
+    else { s.active=false; s.entity=nullptr; }
     if(MvmDebugLog_Active() && writes%240==1) MvmDebugLog_Linef("acting.gaze",
         "entity=%p modelState=%p local@0x18=%p copy@0x48=%p world@0x80=%p eyes=%d,%d yaw=%.2f up=%.2f head=%.2f applied=%d bones=%d q=%.4f,%.4f,%.4f,%.4f ok=%d",
         entity,ms,buffers[0],buffers[1],buffers[2],rig.eyes[0],rig.eyes[1],gaze.yaw,gaze.up,headYaw,(int)s.headApplied,s.headBoneCount,
@@ -221,14 +245,29 @@ bool Apply(CEntityInstance* entity,MethodActingMath::Gaze gaze,double headYaw,bo
     return ok;
 }
 void ReleaseAll(bool force) {
+    if(activeSavedCount==0) return;
     // Resolve each saved handle again; never dereference a freed pawn from an old frame.
-    for(auto it=saved.begin();it!=saved.end();) {
-        auto* e=it->first;const unsigned int handle=it->second.handle;++it;
+    for(Saved& s:savedPool) {
+        if(!s.active) continue;
+        auto* e=s.entity;const unsigned int handle=s.handle;
         const int idx=handle&0x7fff;
         auto* current=(g_pEntityList&&*g_pEntityList&&g_GetEntityFromIndex)?
             (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,idx):nullptr;
-        if(current==e && current->GetHandle().ToInt()==handle)Release(e,force);else saved.erase(e);
+        if(current==e && current->GetHandle().ToInt()==handle) {
+            auto* ms=ModelStateOf(e);
+            if(ModelOf(ms)==s.model) {
+                float* buffers[3];if(Buffers(ms,buffers))RestoreRaw(buffers,s,force);
+            }
+        }
+        s.active=false;s.entity=nullptr;
     }
+    activeSavedCount=0;
+}
+void ClearCaches() {
+    ReleaseAll(true);
+    rigs.clear();
+    savedPool.clear();
+    savedPool.shrink_to_fit();
 }
 unsigned long long Writes(){return writes;}
 unsigned long long Faults(){return faults;}

@@ -17,6 +17,7 @@
 #include "../Movie/DemoScrub.h" // DemoScrub_Active: a scrub needs the picture revision every frame
 #include "../../ViewModel.h" // CAMERA tab: VIEWMODEL card (per-player vs one universal)
 #include "../../MirvCommands.h" // CAMERA tab: shot FOV (`mirv_fov`)
+#include "../Input/Keybinds.h"
 #include "../Panorama/AimCrosshairHud.h"
 #include "../Movie/ParticleFx.h" // a config preset carries the particle effects
 #include "../Environment/EnvironmentScene.h" // and the environment
@@ -32,6 +33,7 @@
 #include "../World/AutoExposure.h"
 #include "../World/SkyOrient.h"
 #include "../World/SunFx.h"
+#include "../Platform/AsyncDurableWriter.h"
 #include "../Platform/AtomicFile.h"
 #include "../Platform/JsonBuilder.h"
 #include "../Platform/TextEncoding.h"
@@ -61,26 +63,34 @@ constexpr unsigned long long kSaveDebounceMs = 500;
 constexpr unsigned long long kSnapshotMs = 150;
 
 std::map<std::string, std::string> g_ui;
+uint64_t g_uiRevision = 1;
 // Every module's constructed state, captured before the saved file is read. See
-// FilmmakerSettings_ResetGroup.
+// FilmmakerSettings_ResetGroup. Parsed once into g_defaultRoot so group resets avoid reparsing.
 std::string g_defaultSnapshot;
+JsonValue g_defaultRoot;
+bool g_defaultRootValid = false;
 std::string g_savedSnapshot;
 std::string g_pendingSnapshot;
+uint64_t g_pictureHash = 0;
+uint64_t g_savedPictureHash = 0;
+uint64_t g_pendingPictureHash = 0;
+uint64_t g_savedUiRev = 0;
+uint64_t g_pendingUiRev = 0;
 unsigned long long g_lastChangeMs = 0;
 bool g_loaded = false;
 bool g_dirty = false;
-// A practice session is up (FilmmakerSettings_BeginPractice): the modules hold the defaults and the
-// file is not written, whatever changes.
-bool g_practice = false;
+bool g_explicitDirty = false;
 
 // ---- quiet-reset window (see FilmmakerSettings_BeginQuietReset) -------------------------------
 // 0 = off. While settling we are waiting for the reset's console commands to actually land (they
-// go through ExecuteClientCmd, so they are not visible in the very next BuildSnapshot); after that
-// g_quietSnapshot is the post-reset state and the window ends the moment the live state differs
-// from it -- that difference can only be the operator editing something, which must be saved.
+// go through ExecuteClientCmd, so they are not visible in the very next snapshot); after that
+// g_quietSnapshot / hashes hold the post-reset state and the window ends the moment live state
+// moves away from it -- that difference can only be the operator editing something, which must be saved.
 bool g_quiet = false;
 int g_quietSettleFrames = 0;
 std::string g_quietSnapshot;
+uint64_t g_quietPictureHash = 0;
+uint64_t g_quietUiRev = 0;
 constexpr int kQuietSettleFrames = 12;
 
 std::wstring SettingsPath() {
@@ -327,9 +337,20 @@ void LoadSmokeAppearance(const JsonValue* object) {
     SmokeAppearance::Configure(on && on->type == JsonValue::Type::Bool && on->boolean, p);
 }
 
-std::string BuildSnapshot() {
-	JsonBuilder b;
-	b.BeginObject();
+const std::string& CachedRenderOutputFolderUtf8() {
+	static std::wstring s_lastWide;
+	static std::string s_lastUtf8;
+	const std::wstring& cur = RenderOutputSettingsRef().folder;
+	if (cur != s_lastWide) {
+		s_lastWide = cur;
+		s_lastUtf8 = WideToUtf8(cur);
+	}
+	return s_lastUtf8;
+}
+
+// Writes every persistent setting EXCEPT the UI disclosure map. Shared by both ComputePictureHash()
+// (zero-allocation HashOnly mode) and BuildSnapshot() (JSON text) so the two can never drift.
+void WritePictureFields(JsonBuilder& b) {
 	b.IntField("version", 1);
 	WriteViewFx(b);
 	WriteSmoothView(b);
@@ -344,7 +365,7 @@ std::string BuildSnapshot() {
 	WriteLighting(b);
 	WriteSmokeAppearance(b);
 	// The render workspace opens on the last output folder used instead of asking every session.
-	b.StringField("renderOutputFolder", WideToUtf8(RenderOutputSettingsRef().folder));
+	b.StringField("renderOutputFolder", CachedRenderOutputFolderUtf8());
 	b.BoolField("renderDoneSound", RenderDoneSound_Enabled());
 	b.IntField("renderDoneSoundVolume", RenderDoneSound_Volume());
 	b.BoolField("fisheye", Fisheye_Enabled());
@@ -395,6 +416,21 @@ std::string BuildSnapshot() {
 	b.StringField("hudView", GameHudView_SettingName(GameHudView_User()));
 	b.BoolField("debugOverlay", GameHudView_DebugOverlay());
 	b.EndObject();
+}
+
+uint64_t ComputePictureHash() {
+	JsonBuilder b(JsonBuilder::Mode::HashOnly);
+	b.BeginObject();
+	WritePictureFields(b);
+	b.EndObject();
+	return b.Hash();
+}
+
+std::string BuildSnapshot() {
+	JsonBuilder b;
+	b.Reserve(4096);
+	b.BeginObject();
+	WritePictureFields(b);
 	b.Key("ui"); b.BeginObject();
 	for (const auto& entry : g_ui)
 		b.StringField(entry.first.c_str(), entry.second);
@@ -403,11 +439,8 @@ std::string BuildSnapshot() {
 	return b.Str();
 }
 
-bool SaveSnapshot(const std::string& snapshot) {
-	const std::filesystem::path file(SettingsPath());
-	std::error_code ec;
-	std::filesystem::create_directories(file.parent_path(), ec);
-	return WriteFileAtomic(file.wstring(), snapshot) == ERROR_SUCCESS;
+void EnqueueSaveSnapshot(std::string snapshot) {
+	AsyncDurableWriter_Enqueue(SettingsPath(), std::move(snapshot), /*createParentDirs=*/true);
 }
 
 void LoadViewFx(const JsonValue* object) {
@@ -660,6 +693,8 @@ static void ApplySettingsRoot(const JsonValue& root) {
             g_ui["config.environment.tab"]=legacy=="atmos"?"atmosphere":legacy=="weather"?"sky":"lighting";
         }
     }
+	++g_uiRevision;
+	Keybinds_MarkSettingsDirty();
 }
 
 void FilmmakerSettings_Load() {
@@ -669,89 +704,85 @@ void FilmmakerSettings_Load() {
 	// defaults on this line, and this is the only moment that is true. Everything "reset to
 	// defaults" ever means is replayed from here.
 	g_defaultSnapshot = BuildSnapshot();
+	g_defaultRootValid = JsonParse(g_defaultSnapshot, g_defaultRoot) && g_defaultRoot.type == JsonValue::Type::Object;
 	JsonValue root;
 	if (ReadSettingsFile(root)) ApplySettingsRoot(root);
 	g_savedSnapshot = BuildSnapshot();
 	g_pendingSnapshot = g_savedSnapshot;
-}
-
-void FilmmakerSettings_BeginPractice() {
-	if (!g_loaded || g_practice) return;
-	// The user's last edits reach the file before the hold starts: it is what End reads back.
-	g_quiet = false; g_quietSnapshot.clear();
-	FilmmakerSettings_Flush();
-	g_practice = true;
-	JsonValue defaults;
-	if (JsonParse(g_defaultSnapshot, defaults) && defaults.type == JsonValue::Type::Object)
-		ApplySettingsRoot(defaults);
-	g_dirty = false;
-}
-
-void FilmmakerSettings_EndPractice() {
-	if (!g_loaded || !g_practice) return;
-	g_practice = false;
-	// Defaults first, then the file over them: a key the file does not have ends where a fresh
-	// launch would leave it, not where the tutorial left it.
-	JsonValue defaults, saved;
-	if (JsonParse(g_defaultSnapshot, defaults) && defaults.type == JsonValue::Type::Object)
-		ApplySettingsRoot(defaults);
-	if (ReadSettingsFile(saved)) ApplySettingsRoot(saved);
-	// On screen is the file again: nothing to save.
-	g_savedSnapshot = BuildSnapshot();
-	g_pendingSnapshot = g_savedSnapshot;
-	g_dirty = false;
+	g_pictureHash = ComputePictureHash();
+	g_savedPictureHash = g_pictureHash;
+	g_pendingPictureHash = g_pictureHash;
+	g_savedUiRev = g_uiRevision;
+	g_pendingUiRev = g_uiRevision;
 }
 
 static uint64_t g_pictureRevision = 1;
-static std::string g_pictureSnapshot;
 
 uint64_t FilmmakerSettings_PictureRevision() { return g_pictureRevision; }
+uint64_t FilmmakerSettings_UiRevision() { return g_uiRevision; }
+const std::map<std::string, std::string>& FilmmakerSettings_UiMap() { return g_ui; }
+void FilmmakerSettings_MarkDirty() { g_explicitDirty = true; }
 
 void FilmmakerSettings_RunFrame() {
 	if (!g_loaded) return;
-	if (g_practice) { g_dirty = false; return; } // the practice session saves nothing
 	const unsigned long long now = GetTickCount64();
-	// Every frame while scrubbing (the frame cache keys on the picture revision) and while a quiet
-	// reset settles (counted in frames).
+	// Fast zero-allocation state fingerprint every 150 ms (and every frame while scrubbing or
+	// settling a quiet reset). Full JSON serialization runs ONLY when the 500 ms save debounce fires.
 	static unsigned long long s_builtMs = 0;
-	if (now - s_builtMs < kSnapshotMs && !DemoScrub_Active() && !(g_quiet && g_quietSettleFrames > 0))
-		return;
-	s_builtMs = now;
-	const std::string snapshot = BuildSnapshot();
-	{
-		// The "ui" object is written last and holds panel disclosure state only.
-		const size_t ui = snapshot.rfind("\"ui\":");
-		const size_t len = ui == std::string::npos ? snapshot.size() : ui;
-		if (snapshot.compare(0, len, g_pictureSnapshot) != 0) {
-			g_pictureSnapshot.assign(snapshot, 0, len);
+	const bool uiChanged = (g_uiRevision != g_pendingUiRev);
+	const bool shouldPoll = g_explicitDirty || uiChanged || DemoScrub_Active()
+		|| (g_quiet && g_quietSettleFrames > 0) || (now - s_builtMs >= kSnapshotMs);
+	if (shouldPoll) {
+		s_builtMs = now;
+		g_explicitDirty = false;
+		const uint64_t picHash = ComputePictureHash();
+		if (picHash != g_pictureHash) {
+			g_pictureHash = picHash;
 			++g_pictureRevision;
 		}
-	}
-	if (g_quiet) {
-		if (g_quietSettleFrames > 0) {
-			// The reset commands are still draining out of the engine's command queue. Nothing is
-			// saved and nothing is compared yet -- a snapshot taken mid-drain would be adopted as
-			// "the post-reset state" and the window would end on the reset's own remaining writes.
-			if (--g_quietSettleFrames == 0) g_quietSnapshot = snapshot;
-			g_pendingSnapshot = snapshot;
-			return;
+		if (g_quiet) {
+			if (g_quietSettleFrames > 0) {
+				// The reset commands are still draining out of the engine's command queue.
+				if (--g_quietSettleFrames == 0) {
+					g_quietPictureHash = picHash;
+					g_quietUiRev = g_uiRevision;
+					g_quietSnapshot = BuildSnapshot();
+				}
+				g_pendingPictureHash = picHash;
+				g_pendingUiRev = g_uiRevision;
+				return;
+			}
+			if (picHash == g_quietPictureHash && g_uiRevision == g_quietUiRev) {
+				// Still exactly what the reset produced: hold the file as it was.
+				return;
+			}
+			// Confirm against the text snapshot before lifting the quiet hold.
+			const std::string snapshot = BuildSnapshot();
+			if (snapshot == g_quietSnapshot) {
+				g_quietPictureHash = picHash;
+				g_quietUiRev = g_uiRevision;
+				return;
+			}
+			// The operator has moved something. Resume normal autosave from here.
+			g_quiet = false;
+			g_quietSnapshot.clear();
 		}
-		if (snapshot == g_quietSnapshot) {
-			// Still exactly what the reset produced: hold the file as it was.
-			g_pendingSnapshot = snapshot;
-			return;
+		if (picHash != g_pendingPictureHash || g_uiRevision != g_pendingUiRev) {
+			g_pendingPictureHash = picHash;
+			g_pendingUiRev = g_uiRevision;
+			g_lastChangeMs = now;
+			g_dirty = true;
 		}
-		// The operator has moved something. Resume normal autosave from here.
-		g_quiet = false;
-		g_quietSnapshot.clear();
 	}
-	if (snapshot != g_pendingSnapshot) {
-		g_pendingSnapshot = snapshot;
-		g_lastChangeMs = now;
-		g_dirty = true;
-	}
-	if (g_dirty && now - g_lastChangeMs >= kSaveDebounceMs && SaveSnapshot(g_pendingSnapshot)) {
-		g_savedSnapshot = g_pendingSnapshot;
+	if (g_dirty && !g_quiet && now - g_lastChangeMs >= kSaveDebounceMs) {
+		const std::string snapshot = BuildSnapshot();
+		if (snapshot != g_savedSnapshot) {
+			g_savedSnapshot = snapshot;
+			EnqueueSaveSnapshot(snapshot);
+		}
+		g_pendingSnapshot = g_savedSnapshot;
+		g_savedPictureHash = g_pendingPictureHash;
+		g_savedUiRev = g_pendingUiRev;
 		g_dirty = false;
 	}
 }
@@ -761,8 +792,12 @@ void FilmmakerSettings_BeginQuietReset() {
 	g_quiet = true;
 	g_quietSettleFrames = kQuietSettleFrames;
 	g_quietSnapshot.clear();
+	g_quietPictureHash = 0;
+	g_quietUiRev = 0;
 	g_dirty = false;                 // drop anything the reset itself already marked
 	g_pendingSnapshot = g_savedSnapshot;
+	g_pendingPictureHash = g_savedPictureHash;
+	g_pendingUiRev = g_savedUiRev;
 }
 
 void FilmmakerSettings_AcceptCurrent() {
@@ -771,7 +806,10 @@ void FilmmakerSettings_AcceptCurrent() {
 }
 
 void FilmmakerSettings_Flush() {
-	if (!g_loaded) return;
+	if (!g_loaded) {
+		AsyncDurableWriter_Flush(500);
+		return;
+	}
 	// Shutdown runs through here. Flushing inside a quiet window would write the level-local reset
 	// to disk on exit -- the exact loss the window exists to prevent. `settings save` clears the
 	// window first, so an explicit save still saves whatever is on screen.
@@ -780,11 +818,26 @@ void FilmmakerSettings_Flush() {
 		g_quiet = false;
 		g_quietSnapshot.clear();
 	}
-	if (g_quiet || g_practice) { g_dirty = false; return; }
-	g_pendingSnapshot = BuildSnapshot();
-	if (g_pendingSnapshot != g_savedSnapshot && SaveSnapshot(g_pendingSnapshot))
-		g_savedSnapshot = g_pendingSnapshot;
+	if (g_quiet) {
+		g_dirty = false;
+		// Still drain other queued stores (demo organizer, folders, hidden demos) without writing settings.json.
+		AsyncDurableWriter_Flush(500);
+		return;
+	}
+	const std::string snapshot = BuildSnapshot();
+	g_pendingSnapshot = snapshot;
+	if (snapshot != g_savedSnapshot) {
+		g_savedSnapshot = snapshot;
+		EnqueueSaveSnapshot(snapshot);
+	}
+	g_pictureHash = ComputePictureHash();
+	g_savedPictureHash = g_pictureHash;
+	g_pendingPictureHash = g_pictureHash;
+	g_savedUiRev = g_uiRevision;
+	g_pendingUiRev = g_uiRevision;
 	g_dirty = false;
+	// Drain queued durable writes within the bounded shutdown budget (<= 500 ms).
+	AsyncDurableWriter_Flush(500);
 }
 
 bool FilmmakerSettings_UiBool(const char* key, bool fallback) {
@@ -799,11 +852,9 @@ std::string FilmmakerSettings_UiString(const char* key, const char* fallback) {
 }
 
 bool FilmmakerSettings_ResetGroup(const char* group) {
-	if (!group || !*group || g_defaultSnapshot.empty()) return false;
+	if (!group || !*group || !g_defaultRootValid) return false;
 
-	JsonValue root;
-	if (!JsonParse(g_defaultSnapshot, root) || root.type != JsonValue::Type::Object)
-		return false;
+	const JsonValue& root = g_defaultRoot;
 
 	const bool all = (0 == _stricmp(group, "all"));
 	bool matched = all;
@@ -887,8 +938,11 @@ void FilmmakerSettings_AppendUiJson(std::ostringstream& o) {
 
 void FilmmakerSettings_SetUi(const char* key, const char* value) {
 	if (!ValidUiToken(key, true) || !ValidUiToken(value, false)) return;
-	if (g_ui[key] == value) return;
-	g_ui[key] = value;
+	auto& slot = g_ui[key];
+	if (slot == value) return;
+	slot = value;
+	++g_uiRevision;
+	Keybinds_MarkSettingsDirty();
 	g_dirty = true;
 	g_lastChangeMs = GetTickCount64();
 }
@@ -920,7 +974,8 @@ void ReadPresets() {
 	std::error_code ec;
 	for (const auto& entry : std::filesystem::directory_iterator(PresetFolder(), ec)) {
 		if (!entry.is_directory(ec) || !std::filesystem::exists(entry.path() / L"settings.json", ec)) continue;
-		const std::string name = entry.path().filename().string();
+		// Not path::string(): it throws on a folder renamed to letters outside the system code page.
+		const std::string name = WideToUtf8(entry.path().filename().wstring());
 		if (ValidPresetName(name)) g_presets.push_back(name);
 	}
 	std::sort(g_presets.begin(), g_presets.end(), [](const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) < 0; });
@@ -944,7 +999,7 @@ bool SavePreset(const std::string& name, std::string& error) {
 	const auto folder = PresetFolder() / Utf8ToWide(name);
 	std::error_code ec;
 	std::filesystem::create_directories(folder, ec);
-	if (ec) { error = "could not create " + folder.string(); return false; }
+	if (ec) { error = "could not create " + WideToUtf8(folder.wstring()); return false; }
 	if (!WriteText(folder / L"settings.json", BuildSnapshot()) ||
 		!WriteText(folder / L"effects.json", ParticleFxRef().PresetJson()) ||
 		!WriteText(folder / L"environment.json", Environment::ConfigPresetSceneJson())) {
@@ -956,7 +1011,7 @@ bool SavePreset(const std::string& name, std::string& error) {
 bool LoadPreset(const std::string& name, std::string& error) {
 	const auto folder = PresetFolder() / Utf8ToWide(name);
 	std::string settings, effects, environment;
-	JsonValue root, defaults;
+	JsonValue root;
 	if (!ReadText(folder / L"settings.json", settings) || !JsonParse(settings, root) || root.type != JsonValue::Type::Object) {
 		error = "the preset is missing or damaged";
 		return false;
@@ -966,9 +1021,11 @@ bool LoadPreset(const std::string& name, std::string& error) {
 	// user's, not the preset's.
 	const auto ui = g_ui;
 	const auto folderBefore = RenderOutputSettingsRef().folder;
-	if (JsonParse(g_defaultSnapshot, defaults) && defaults.type == JsonValue::Type::Object) ApplySettingsRoot(defaults);
+	if (g_defaultRootValid) ApplySettingsRoot(g_defaultRoot);
 	ApplySettingsRoot(root);
 	g_ui = ui;
+	++g_uiRevision;
+	Keybinds_MarkSettingsDirty();
 	RenderOutputSettingsRef().folder = folderBefore;
 	FilmmakerSettings_AcceptCurrent();
 	if (ReadText(folder / L"effects.json", effects)) ParticleFxRef().ApplyPresetJson(effects);
@@ -980,12 +1037,11 @@ bool LoadPreset(const std::string& name, std::string& error) {
 }
 } // namespace
 
-void FilmmakerSettings_AppendPresetJson(std::ostringstream& o) {
+const std::vector<std::string>& FilmmakerSettings_Presets() {
 	if (!g_presetsRead) ReadPresets();
-	o << ",\"configPresets\":[";
-	for (size_t i = 0; i < g_presets.size(); ++i) o << (i ? "," : "") << "\"" << g_presets[i] << "\"";
-	o << "],\"configPreset\":\"" << g_preset << "\"";
+	return g_presets;
 }
+const std::string& FilmmakerSettings_Preset() { return g_preset; }
 
 void FilmmakerSettings_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 	const char* action = argc >= 3 ? args->ArgV(2) : "";

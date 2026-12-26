@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <process.h>
 #include <string>
 #include <d3dcompiler.h>
 #include <filesystem>
@@ -110,6 +111,51 @@ inline EnvironmentShaderCachePaths DefaultEnvironmentShaderCachePaths() {
     }
     return paths;
 }
+// The compiler recurses as deep as a program's longest chain of expressions. On an ordinary
+// one-megabyte thread stack the largest programs ran out of it inside D3DCompile and took CS2 down
+// with them (2026-12-26). Every compile runs on a thread of its own with this much stack reserved
+// (reserved, not committed: a small program costs a few pages), at the caller's priority.
+constexpr unsigned EnvironmentShaderStackBytes = 256u << 20;
+inline HRESULT CompileOnDeepStack(pD3DCompile compile, const void *source, size_t size, const char *name,
+                                  const D3D_SHADER_MACRO *macros, const char *entry, const char *profile,
+                                  UINT flags, ID3DBlob **code, ID3DBlob **errors) {
+    struct Job {
+        pD3DCompile compile;
+        const void *source;
+        size_t size;
+        const char *name;
+        const D3D_SHADER_MACRO *macros;
+        const char *entry, *profile;
+        UINT flags;
+        ID3DBlob **code, **errors;
+        HRESULT result;
+    } job{compile, source, size, name, macros, entry, profile, flags, code, errors, E_FAIL};
+    const auto thread = reinterpret_cast<HANDLE>(_beginthreadex(
+        nullptr, EnvironmentShaderStackBytes,
+        [](void *data) -> unsigned {
+            auto &j = *static_cast<Job *>(data);
+            // Some programs send the compiler round for ever (see WeatherCoverFull), and no stack is
+            // enough for those. The thread ends there, and the program counts as not compiled.
+            __try {
+                j.result = j.compile(j.source, j.size, j.name, j.macros, nullptr, j.entry, j.profile, j.flags, 0,
+                                     j.code, j.errors);
+            } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW || GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                            ? EXCEPTION_EXECUTE_HANDLER
+                            : EXCEPTION_CONTINUE_SEARCH) {
+                j.result = E_FAIL;
+            }
+            return 0;
+        },
+        &job, STACK_SIZE_PARAM_IS_A_RESERVATION | CREATE_SUSPENDED, nullptr));
+    // Without the thread the program is not compiled: a missing effect, never a lost game.
+    if (!thread)
+        return E_OUTOFMEMORY;
+    SetThreadPriority(thread, GetThreadPriority(GetCurrentThread()));
+    ResumeThread(thread);
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    return job.result;
+}
 inline HRESULT CompileEnvironmentShader(const void *source, size_t size, const char *name,
                                         const D3D_SHADER_MACRO *macros, const char *entry,
                                         const char *profile, UINT flags, ID3DBlob **code, ID3DBlob **errors,
@@ -164,7 +210,7 @@ inline HRESULT CompileEnvironmentShader(const void *source, size_t size, const c
     // Packaged bytecode uses the same exact-input and checksum validation as the
     // writable cache. Missing, stale or corrupt bundles still compile normally.
     if(read(paths.writable,false)||read(paths.bundled,true))return S_OK;
-    HRESULT hr = compile(source, size, name, macros, nullptr, entry, profile, flags, 0, code, errors);
+    HRESULT hr = CompileOnDeepStack(compile, source, size, name, macros, entry, profile, flags, code, errors);
     if (SUCCEEDED(hr) && *code && !paths.writable.empty())
         try {
             std::filesystem::create_directories(paths.writable);

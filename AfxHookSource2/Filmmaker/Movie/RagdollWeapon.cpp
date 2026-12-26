@@ -3,8 +3,11 @@
 #include "RagdollWeaponRates.h"
 #include "RagdollWeaponArmPhysics.h"
 #include "RagdollWeaponPhysics.h"
+#include "RagdollWeaponGround.h"
+#include "RagdollBodies.h"
 
 #include "../Debug/MvmDebugLog.h"
+#include "../Environment/MapCollisionGrid.h"
 #include "../Platform/JsonParser.h"
 #include "../../ClientEntitySystem.h"
 #include "../../MirvTime.h"
@@ -97,6 +100,11 @@ struct DeathSlot {
 	RagdollWeaponPhysicsState physics;
 	float previousHeldPose[8] = {}, releaseVelocity[3] = {}, releaseAngular[3] = {};
 	double previousHeldTime = -1.0;
+	// The last point of the gun's path known to be on the open side of the map's surfaces.
+	bool haveClear = false;
+	float clear[3] = {};
+	double mapCheckTime = -1.0;
+	int mapSaves = 0;
 	float deathOrigin[3] = {};
 	char weaponClass[96] = {};
 	CEntityInstance* weapon = nullptr;
@@ -124,6 +132,14 @@ struct DeathSlot {
 };
 
 DeathSlot g_deaths[kMaxDeaths];
+int g_activeSlots = 0;
+bool g_hasLastHeld = false;
+double g_lastCacheNow = -1e9;
+
+void ClearSlot(DeathSlot& slot) {
+	if (slot.used && g_activeSlots > 0) --g_activeSlots;
+	slot = DeathSlot{};
+}
 
 struct LastHeld {
 	double sampleTime = -1000.0;
@@ -145,32 +161,12 @@ struct DrawProbeTarget {
 std::mutex g_drawProbeMutex;
 DrawProbeTarget g_drawProbeTargets[kMaxDeaths] = {};
 int g_drawProbeCount = 0;
-
-typedef bool (*SaveKV3AsJSON_t)(const SOURCESDK::CS2::KeyValues3*,
-	SOURCESDK::CS2::CUtlString*, SOURCESDK::CS2::CUtlString*);
-
-SaveKV3AsJSON_t GetSaveKV3AsJSON() {
-	static bool tried = false;
-	static SaveKV3AsJSON_t fn = nullptr;
-	if (!tried) {
-		tried = true;
-		if (HMODULE tier0 = GetModuleHandleA("tier0.dll"))
-			fn = (SaveKV3AsJSON_t)GetProcAddress(tier0,
-				"?SaveKV3AsJSON@@YA_NPEBVKeyValues3@@PEAVCUtlString@@1@Z");
-	}
-	return fn;
-}
+std::atomic<int> g_drawProbeCountAtomic{0};
 
 bool DeathUserId(SOURCESDK::CS2::CGameEvent* event, int& out) {
-	SaveKV3AsJSON_t fn = GetSaveKV3AsJSON();
-	if (!event || !fn) return false;
-	SOURCESDK::CS2::CUtlString error, text;
-	if (!fn(event->GetDataKeys(), &error, &text) || !text.Get()) return false;
 	JsonValue root;
-	if (!JsonParse(text.Get(), root) || root.type != JsonValue::Type::Object) return false;
-	const JsonValue* value = root.Find("userid");
-	if (!value) return false;
-	out = value->AsInt(-1);
+	if (!RagdollBodies::EventJson(event, root)) return false;
+	out = RagdollBodies::JInt(root, "userid", -1);
 	return out >= 0;
 }
 
@@ -460,9 +456,106 @@ bool ReleaseIfPickedUp(DeathSlot& slot) {
 			*(bool*)((unsigned char*)slot.weapon + g_clientDllOffsets.C_BaseModelEntity.m_bNoInterpolate)=slot.noInterpolate;
 		MvmDebugLog_LinefAlways("ragdoll.weapon.release", "userid=%d weapon=%p owner=%p ownerHandle=%u ownerOff=%td health=%u reason=pickup",
 			slot.userId,slot.weapon,owner,ownerHandle.ToInt(),g_clientDllOffsets.C_BaseEntity.m_hOwnerEntity,owner->GetHealth());
-		slot = DeathSlot{};
+		ClearSlot(slot);
 		return true;
 	} __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+constexpr float kMapClearance = 2.0f;   // units a corrected gun is left in front of the surface
+constexpr float kMapTolerance = 3.0f;   // a gun lying flat may keep its origin this far below it
+constexpr float kMapRestitution = 0.35f;
+constexpr float kMapMinBounce = 70.0f;  // units a second away from the surface
+constexpr int kMaxMapSaves = 12;        // after this many the gun is left lying where it was saved
+
+// The map surface between two points, with its normal facing `from`. False when the way is open or
+// the map collision is not ready.
+bool MapBetween(const float from[3], const float to[3], float hit[3], float normal[3]) {
+	float dir[3] = {to[0]-from[0], to[1]-from[1], to[2]-from[2]};
+	const float length = std::sqrt(dir[0]*dir[0] + dir[1]*dir[1] + dir[2]*dir[2]);
+	if (!std::isfinite(length) || length < 0.01f) return false;
+	for (float& d : dir) d /= length;
+	if (!RagdollWeaponGround_Ray(from, dir, length, hit, normal)) return false;
+	if (dir[0]*normal[0] + dir[1]*normal[1] + dir[2]*normal[2] > 0)
+		for (int i = 0; i < 3; ++i) normal[i] = -normal[i];
+	return true;
+}
+
+// Follows the gun with slot.clear. True when the gun is behind a surface, with how deep it is.
+bool GunBehindMap(DeathSlot& slot, const float position[3], float hit[3], float normal[3], float& depth) {
+	if (!Environment::MapCollisionGrid_Ready()) return false;
+	if (!slot.haveClear) {
+		// The victim's chest was in the open when they died; the gun may already be in a wall.
+		slot.haveClear = true;
+		for (int i = 0; i < 3; ++i) slot.clear[i] = slot.deathOrigin[i];
+		slot.clear[2] += 40.0f;
+	}
+	if (!MapBetween(slot.clear, position, hit, normal)) {
+		std::memcpy(slot.clear, position, sizeof(slot.clear));
+		return false;
+	}
+	depth = RagdollWeaponDepth(hit, normal, position);
+	// Barely under the surface: keep following it, just above.
+	if (depth <= kMapTolerance)
+		for (int i = 0; i < 3; ++i) slot.clear[i] = position[i] + normal[i]*(depth + 1.0f);
+	return true;
+}
+
+// A dying hand often ends up inside the floor or a wall. A gun that starts its physics there falls
+// out of the map instead of landing, so the gun and both its ends are moved to the open side first,
+// and its speed into the surface becomes a bounce.
+void ClearReleaseOfMap(DeathSlot& slot, float pose[8], float velocity[3]) {
+	const float start[3] = {pose[0], pose[1], pose[2]};
+	float hit[3], normal[3], depth = 0;
+	bool moved = false;
+	if (GunBehindMap(slot, pose, hit, normal, depth)) {
+		for (int i = 0; i < 3; ++i) pose[i] = hit[i] + normal[i]*kMapClearance;
+		RagdollWeaponBounce(velocity, normal, kMapRestitution, kMapMinBounce);
+		moved = true;
+	}
+	RagdollWeaponQuat q{pose[4], pose[5], pose[6], pose[7]};
+	const double muzzle[3] = {slot.muzzleLocal[0], slot.muzzleLocal[1], slot.muzzleLocal[2]};
+	const double reach = std::sqrt(muzzle[0]*muzzle[0] + muzzle[1]*muzzle[1] + muzzle[2]*muzzle[2]);
+	if (slot.haveMuzzleLocal && reach > 1.0 && reach < 80.0 && RagdollWeaponNormalize(q)) {
+		double forward[3]; Rotate(q, muzzle, forward);
+		for (const double end : {1.0, -0.5}) { // the muzzle, then roughly the stock
+			const float tip[3] = {(float)(pose[0]+forward[0]*end), (float)(pose[1]+forward[1]*end), (float)(pose[2]+forward[2]*end)};
+			if (!MapBetween(pose, tip, hit, normal)) continue;
+			const float push = RagdollWeaponDepth(hit, normal, tip) + kMapClearance;
+			const float target[3] = {pose[0]+normal[0]*push, pose[1]+normal[1]*push, pose[2]+normal[2]*push};
+			float otherHit[3], otherNormal[3];
+			if (MapBetween(pose, target, otherHit, otherNormal)) continue; // no room that way
+			std::memcpy(pose, target, sizeof(target));
+			RagdollWeaponBounce(velocity, normal, kMapRestitution, kMapMinBounce);
+			moved = true;
+		}
+	}
+	std::memcpy(slot.clear, pose, sizeof(slot.clear));
+	if (moved) MvmDebugLog_LinefAlways("ragdoll.weapon.map",
+		"phase=release userid=%d weapon=%p depth=%.3f from=(%.3f %.3f %.3f) to=(%.3f %.3f %.3f) v=(%.3f %.3f %.3f)",
+		slot.userId, slot.weapon, depth, start[0], start[1], start[2], pose[0], pose[1], pose[2], velocity[0], velocity[1], velocity[2]);
+}
+
+// A thin or fast gun can still pass through a surface between two physics steps: put it back on the
+// open side and bounce it.
+void KeepReleasedInMap(DeathSlot& slot, float pose[8], double now) {
+	if (now <= slot.mapCheckTime || slot.mapSaves > kMaxMapSaves) return;
+	slot.mapCheckTime = now;
+	float hit[3], normal[3], velocity[3], depth = 0;
+	if (!GunBehindMap(slot, pose, hit, normal, depth) || depth <= kMapTolerance) return;
+	if (!RagdollWeaponPhysics_ReadVelocity(slot.physics, velocity)) return;
+	const bool hold = ++slot.mapSaves > kMaxMapSaves;
+	float fixed[8];
+	std::memcpy(fixed, pose, sizeof(fixed));
+	for (int i = 0; i < 3; ++i) fixed[i] = hit[i] + normal[i]*kMapClearance;
+	if (hold) for (float& v : velocity) v = 0;
+	else RagdollWeaponBounce(velocity, normal, kMapRestitution, kMapMinBounce);
+	if (!RagdollWeaponPhysics_Move(slot.physics, fixed, velocity, hold)) return;
+	MvmDebugLog_LinefAlways("ragdoll.weapon.map",
+		"phase=fall userid=%d weapon=%p save=%d hold=%d depth=%.3f from=(%.3f %.3f %.3f) to=(%.3f %.3f %.3f) v=(%.3f %.3f %.3f)",
+		slot.userId, slot.weapon, slot.mapSaves, hold ? 1 : 0, depth, pose[0], pose[1], pose[2],
+		fixed[0], fixed[1], fixed[2], velocity[0], velocity[1], velocity[2]);
+	std::memcpy(pose, fixed, sizeof(fixed));
+	std::memcpy(slot.clear, fixed, sizeof(slot.clear));
 }
 
 bool ApplyToHand(DeathSlot& slot, const float handPos[3], const float handQ[4], double kick) {
@@ -575,6 +668,8 @@ bool ApplyToHand(DeathSlot& slot, const float handPos[3], const float handQ[4], 
 			RagdollWeaponReleaseVelocity(slot.previousHeldPose,slot.expected,now-slot.previousHeldTime,slot.releaseVelocity,slot.releaseAngular);
 			std::memcpy(slot.previousHeldPose,slot.expected,sizeof(slot.previousHeldPose));
 			slot.previousHeldTime=now;
+			float hit[3],normal[3],depth=0;
+			GunBehindMap(slot,slot.expected,hit,normal,depth);
 		}
 	}
 	if (MvmDebugLog_Active() && 0 == std::strcmp(g_writePhase, "post")
@@ -591,6 +686,24 @@ bool ApplyToHand(DeathSlot& slot, const float handPos[3], const float handQ[4], 
 	return true;
 }
 
+bool PoseMatches7(const float a[8], const float b[8]) {
+	for (int i = 0; i < 3; ++i) if (std::fabs(a[i] - b[i]) > 1e-4f) return false;
+	for (int i = 4; i < 8; ++i) if (std::fabs(a[i] - b[i]) > 1e-4f) return false;
+	return true;
+}
+
+bool RootMatchesPose(unsigned char* root, const float pose[8]) {
+	const auto& o = g_clientDllOffsets.CGameSceneNode;
+	if (!root || !o.m_nodeToWorld || !o.m_vecOrigin) return false;
+	__try {
+		const float* cur = (const float*)(root + o.m_nodeToWorld);
+		const float* org = (const float*)(root + o.m_vecOrigin);
+		if (!PoseMatches7(cur, pose)) return false;
+		for (int i = 0; i < 3; ++i) if (std::fabs(org[i] - pose[i]) > 1e-4f) return false;
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // The engine advances the native body. Mirror its pose into the scene sources so
 // the demo's network interpolation cannot restore the recorded drop trajectory.
 bool ApplyReleased(DeathSlot& slot, double now) {
@@ -601,11 +714,14 @@ bool ApplyReleased(DeathSlot& slot, double now) {
 		slot.physicsWarned=true;
 		return true;
 	}
+	KeepReleasedInMap(slot,pose,now);
 	if(MvmDebugLog_Active() && GetTickCount64()-slot.dropProbeMs>=100) {
 		slot.dropProbeMs=GetTickCount64();
 		RagdollWeaponPhysics_Probe(slot.physics,slot.userId,g_writePhase);
 		ProbeWeaponTree(slot.weapon,slot.userId,"released");
 	}
+	if (slot.wroteTransform && PoseMatches7(pose, slot.expected) && RootMatchesPose(SceneNode(slot.weapon), pose))
+		return true;
 	ApplyToHand(slot,pose,pose+4,0);
 	return true;
 }
@@ -614,7 +730,11 @@ void BeginRelease(DeathSlot& slot, double now) {
 	if(slot.released || !slot.wroteTransform || slot.attachedTime<0 || now-slot.attachedTime<slot.holdSeconds) return;
 	if(now<slot.nextPhysicsTry) return;
 	slot.nextPhysicsTry=now+0.5;
-	if(!RagdollWeaponPhysics_Release(slot.physics,slot.weapon,slot.expected,slot.releaseVelocity,slot.releaseAngular,slot.userId)) {
+	alignas(16) float pose[8]; float velocity[3];
+	std::memcpy(pose,slot.expected,sizeof(pose));
+	std::memcpy(velocity,slot.releaseVelocity,sizeof(velocity));
+	ClearReleaseOfMap(slot,pose,velocity);
+	if(!RagdollWeaponPhysics_Release(slot.physics,slot.weapon,pose,velocity,slot.releaseAngular,slot.userId)) {
 		if(!slot.physicsWarned) {
 			slot.physicsWarned=true;
 			MvmDebugLog_LinefAlways("ragdoll.weapon.drop","userid=%d waiting for verified native physics body",slot.userId);
@@ -774,7 +894,7 @@ DeathSlot& AllocateSlot() {
 	DeathSlot& oldest = *std::min_element(g_deaths, g_deaths + kMaxDeaths,
 		[](const DeathSlot& a, const DeathSlot& b) { return a.deathTime < b.deathTime; });
 	Restore(oldest);
-	oldest = DeathSlot{};
+	ClearSlot(oldest);
 	return oldest;
 }
 
@@ -784,17 +904,21 @@ void RestoreAll() {
 		if (slot.used) Restore(slot);
 		slot = DeathSlot{};
 	}
+	g_activeSlots = 0;
+	g_lastCacheNow = -1e9;
 }
 
 void CacheLivingWeapons(double now) {
 	static ULONGLONG nextTree=0;
 	const bool treeProbe=MvmDebugLog_Active() && GetTickCount64()>=nextTree;
 	if(treeProbe) nextTree=GetTickCount64()+500;
+	if (!treeProbe && now == g_lastCacheNow) return;
+	g_lastCacheNow = now;
 	// CEntityHandle has a 15-bit entry index; cosmetic entities live above the
 	// legacy GetHighestEntityIndex() bound. Read-only, throttled diagnostic only.
 	if(treeProbe && g_pEntityList && *g_pEntityList && g_GetEntityFromIndex) {
 		__try {
-			for(int i=GetHighestEntityIndex()+1;i<(1<<15);++i) {
+			for(int i=0;i<(1<<15);++i) {
 				auto* entity=(CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,i);
 				const char* cls=SafeClass(entity);
 				if(cls && (std::strstr(cls,"keychain") || std::strstr(cls,"Keychain"))) ProbeWeaponTree(entity,-1,"charm");
@@ -803,22 +927,14 @@ void CacheLivingWeapons(double now) {
 	}
 	int pawnCount = 0;
 	int armedCount = 0;
-	for (int i = 0; i <= GetHighestEntityIndex(); ++i) {
-		CEntityInstance* pawn = EntityAt(i);
-		const char* probeClass=treeProbe?SafeClass(pawn):nullptr;
-		if(probeClass && (std::strstr(probeClass,"keychain") || std::strstr(probeClass,"Keychain"))) ProbeWeaponTree(pawn,-1,"charm");
+	for (int userId = 0; userId < 64 && userId < kMaxUsers; ++userId) {
+		CEntityInstance* pawn = RagdollBodies::PawnOfUser(userId, nullptr);
 		bool isPawn = false;
 		__try { isPawn = pawn && pawn->IsPlayerPawn(); }
 		__except (EXCEPTION_EXECUTE_HANDLER) { isPawn = false; }
 		unsigned health = 0;
 		if (!isPawn || !SafeHealth(pawn, health) || health == 0) continue;
 		++pawnCount;
-		int userId = -1;
-		__try {
-			const auto controller = pawn->GetPlayerControllerHandle();
-			if (controller.IsValid()) userId = controller.GetEntryIndex() - 1;
-		} __except (EXCEPTION_EXECUTE_HANDLER) { userId = -1; }
-		if (userId < 0 || userId >= kMaxUsers) continue;
 		CEntityInstance* weapon = SafeActiveWeapon(pawn);
 		const char* cls = SafeClass(weapon);
 		if (!weapon || !IsGunClass(cls)) continue;
@@ -827,13 +943,17 @@ void CacheLivingWeapons(double now) {
 		float origin[3];
 		if (!SafeOrigin(pawn, origin)) continue;
 		LastHeld& held = g_lastHeld[userId];
+		const bool sameWeapon = (held.weapon == weapon && held.haveMuzzleLocal);
 		held.sampleTime = now;
 		held.pawn = pawn;
 		held.weapon = weapon;
 		std::memcpy(held.origin, origin, sizeof(origin));
 		std::snprintf(held.weaponClass, sizeof(held.weaponClass), "%s", cls);
-		CaptureAttachmentLocal(weapon,"muzzle_flash","muzzle",held.haveMuzzleLocal,held.muzzleLocal,held.muzzleLocalQ);
-		CaptureAttachmentLocal(weapon,"shell_eject","shell",held.haveShellLocal,held.shellLocal,nullptr);
+		if (!sameWeapon) {
+			CaptureAttachmentLocal(weapon,"muzzle_flash","muzzle",held.haveMuzzleLocal,held.muzzleLocal,held.muzzleLocalQ);
+			CaptureAttachmentLocal(weapon,"shell_eject","shell",held.haveShellLocal,held.shellLocal,nullptr);
+		}
+		g_hasLastHeld = true;
 	}
 	if (MvmDebugLog_Active()) {
 		static ULONGLONG lastLog = 0;
@@ -908,13 +1028,14 @@ void RagdollWeapon_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
 	// must never leave two slots writing competing poses into one scene node.
 	for (DeathSlot& old : g_deaths) {
 		if (old.used && (old.weapon == weapon || old.userId == userId)) {
-			Restore(old); old=DeathSlot{};
+			Restore(old); ClearSlot(old);
 		}
 	}
 
 	DeathSlot& slot = AllocateSlot();
 	slot = DeathSlot{};
 	slot.used = true;
+	++g_activeSlots;
 	slot.userId = userId;
 	slot.deathTime = now;
 	int tick = 0;
@@ -940,7 +1061,7 @@ void RagdollWeapon_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
 }
 
 void RagdollWeapon_OnEntityAdded(CEntityInstance* entity, unsigned int handle) {
-	if (!g_keep || !entity) return;
+	if (!g_keep || g_activeSlots == 0 || !entity) return;
 	const int index = SOURCESDK::CS2::CBaseHandle(handle).GetEntryIndex();
 	if (index < 0) return;
 	const double now = g_MirvTime.curtime_get();
@@ -953,23 +1074,34 @@ void RagdollWeapon_OnEntityAdded(CEntityInstance* entity, unsigned int handle) {
 void RagdollWeapon_OnEntityRemoved(CEntityInstance* entity) {
 	if (!entity) return;
 	RagdollWeaponArmPhysics_Forget(entity);
-	for (DeathSlot& slot : g_deaths) {
-		if (!slot.used) continue;
-		if (slot.weapon == entity) { slot = DeathSlot{}; continue; }
-		if (slot.victimPawn == entity || slot.ragdoll == entity) {
-			if(slot.released) { slot.victimPawn=nullptr; slot.ragdoll=nullptr; }
-			else { Restore(slot); slot=DeathSlot{}; continue; }
+	if (g_activeSlots == 0 && !g_hasLastHeld) return;
+	if (g_activeSlots > 0) {
+		unsigned char* removedNode = nullptr;
+		bool resolvedRemovedNode = false;
+		for (DeathSlot& slot : g_deaths) {
+			if (!slot.used) continue;
+			if (slot.weapon == entity) { ClearSlot(slot); continue; }
+			if (slot.victimPawn == entity || slot.ragdoll == entity) {
+				if(slot.released) { slot.victimPawn=nullptr; slot.ragdoll=nullptr; }
+				else { Restore(slot); ClearSlot(slot); continue; }
+			}
+			for (int i = 0; i < slot.candidateCount; ++i) if (slot.candidates[i] == entity) slot.candidates[i] = nullptr;
+			// Child scene nodes can disappear independently of the weapon. Forget their saved
+			// addresses before the engine frees them; never restore a stale child pointer.
+			if (slot.savedCount > 0) {
+				if (!resolvedRemovedNode) { removedNode = SceneNode(entity); resolvedRemovedNode = true; }
+				if (removedNode) {
+					for (int i = 0; i < slot.savedCount; ++i)
+						if (slot.saved[i].node == removedNode) slot.saved[i].node = nullptr;
+				}
+			}
 		}
-		for (int i = 0; i < slot.candidateCount; ++i) if (slot.candidates[i] == entity) slot.candidates[i] = nullptr;
-		// Child scene nodes can disappear independently of the weapon. Forget their saved
-		// addresses before the engine frees them; never restore a stale child pointer.
-		unsigned char* removedNode = SceneNode(entity);
-		for (int i = 0; i < slot.savedCount; ++i)
-			if (slot.saved[i].node == removedNode) slot.saved[i].node = nullptr;
 	}
-	for (LastHeld& held : g_lastHeld) {
-		if (held.weapon == entity) held.weapon = nullptr;
-		if (held.pawn == entity) held.pawn = nullptr;
+	if (g_hasLastHeld) {
+		for (LastHeld& held : g_lastHeld) {
+			if (held.weapon == entity) held.weapon = nullptr;
+			if (held.pawn == entity) held.pawn = nullptr;
+		}
 	}
 }
 
@@ -980,6 +1112,7 @@ void RagdollWeapon_RunFrame() {
 	if (now < previousTime - 0.1) {
 		RestoreAll();
 		for (LastHeld& held : g_lastHeld) held=LastHeld{};
+		g_hasLastHeld = false;
 	}
 	previousTime = now;
 	if (g_fire && !g_effectsReady) {
@@ -990,7 +1123,9 @@ void RagdollWeapon_RunFrame() {
 			MvmDebugLog_Linef("ragdoll.weapon.precache","ready=%d",g_effectsReady);
 		}
 	}
+	Environment::MapCollisionGrid_Pump(); // built before the first death, for the released guns
 	CacheLivingWeapons(now);
+	if (g_activeSlots == 0) return;
 	for (DeathSlot& slot : g_deaths) {
 		if (!slot.used) continue;
 		if (ReleaseIfPickedUp(slot)) continue;
@@ -1004,7 +1139,7 @@ void RagdollWeapon_RunFrame() {
 }
 
 static void RagdollWeapon_RunLateFrameInternal() {
-	if (!g_keep) return;
+	if (!g_keep || g_activeSlots == 0) return;
 	const double now = g_MirvTime.curtime_get();
 	for (DeathSlot& slot : g_deaths) {
 		if (!slot.used) continue;
@@ -1020,7 +1155,7 @@ static void RagdollWeapon_RunLateFrameInternal() {
 		if(ApplyReleased(slot,now)) continue;
 		ResolveRagdoll(slot);
 		if (!slot.ragdoll) {
-			if (now - slot.deathTime > kResolveWindow) slot = DeathSlot{};
+			if (now - slot.deathTime > kResolveWindow) ClearSlot(slot);
 			continue;
 		}
 		float handPos[3], handQ[4];
@@ -1037,7 +1172,10 @@ static void RagdollWeapon_RunLateFrameInternal() {
 				std::sqrt(dx * dx + dy * dy + dz * dz));
 		}
 		ResolveWeapon(slot, handPos);
-		if (!slot.weapon) continue;
+		if (!slot.weapon) {
+			if (now - slot.deathTime > kResolveWindow) { Restore(slot); ClearSlot(slot); }
+			continue;
+		}
 		SuspendMovement(slot);
 
 		if(slot.attachedTime<0) slot.attachedTime=now;
@@ -1068,7 +1206,7 @@ static void RagdollWeapon_RunLateFrameInternal() {
 			slot.armProbeShot = slot.shotNumber + 1;
 			slot.lastShotTime=now;
 			++slot.shotNumber;
-			slot.nextShotTime=now+slot.fireProfile->cycle;
+			slot.nextShotTime=RagdollWeaponNextShot(now,slot.nextShotTime,slot.fireProfile->cycle,slot.shotNumber==1);
 			MvmDebugLog_LinefAlways("ragdoll.weapon","visual-fire userid=%d shot=%u class=%s ageMs=%.3f durationMs=%.3f dispatched=%d",
 				slot.userId,slot.shotNumber,slot.weaponClass,fireAge*1000,slot.fireSeconds*1000,dispatched);
 		}
@@ -1084,9 +1222,16 @@ void RagdollWeapon_RunLateFrame() {
 void RagdollWeapon_RunPostFrame() {
 	g_writePhase = "post";
 	RagdollWeapon_RunLateFrameInternal();
+	if (!g_keep || !MvmDebugLog_Active() || g_activeSlots == 0) {
+		if (g_drawProbeCountAtomic.load(std::memory_order_acquire) != 0) {
+			std::lock_guard<std::mutex> lock(g_drawProbeMutex);
+			g_drawProbeCount = 0;
+			g_drawProbeCountAtomic.store(0, std::memory_order_release);
+		}
+		return;
+	}
 	std::lock_guard<std::mutex> lock(g_drawProbeMutex);
 	g_drawProbeCount = 0;
-	if (!g_keep || !MvmDebugLog_Active()) return;
 	for (const DeathSlot& slot : g_deaths) {
 		if (!slot.used || !slot.wroteTransform || !slot.weapon) continue;
 		auto& target = g_drawProbeTargets[g_drawProbeCount];
@@ -1095,6 +1240,7 @@ void RagdollWeapon_RunPostFrame() {
 		std::memcpy(target.expected, slot.expected, sizeof(target.expected));
 		++g_drawProbeCount;
 	}
+	g_drawProbeCountAtomic.store(g_drawProbeCount, std::memory_order_release);
 }
 
 // Read at the actual scene draw without calling attachment/animation functions or writing a pose.
@@ -1114,7 +1260,7 @@ static bool ReadProbeSources(unsigned char* node,float origin[3],float angles[3]
 	} __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 void RagdollWeapon_ProbeDraw(void* batch, int count, const char* material) {
-	if (!MvmDebugLog_Active() || !material || !std::strstr(material, "weapon")) return;
+	if (g_drawProbeCountAtomic.load(std::memory_order_acquire) == 0 || !MvmDebugLog_Active() || !material || !std::strstr(material, "weapon")) return;
 	DrawProbeTarget targets[kMaxDeaths]; int n;
 	{ std::lock_guard<std::mutex> lock(g_drawProbeMutex);
 		n = g_drawProbeCount; std::memcpy(targets, g_drawProbeTargets, n * sizeof(targets[0])); }

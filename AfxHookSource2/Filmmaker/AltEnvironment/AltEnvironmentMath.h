@@ -168,10 +168,11 @@ inline double CellFor(double extent, int maxCells, double minCell) {
 }
 
 // Rasterises triangles (float xyz triples, uint32 indices) whose normal points up by at least
-// minNormalZ. Each cell keeps the surfaces over its centre as layers. Cells under a triangle's
-// corners and centroid are marked too, so a sliver narrower than a cell still shows.
+// minNormalZ. Each cell keeps the surfaces over its centre as layers (when keepLayers is true).
+// Cells under a triangle's corners and centroid are marked too, so a sliver narrower than a cell
+// still shows.
 inline FloorRaster BuildFloorRaster(const float *xyz, size_t vertexCount, const uint32_t *indices, size_t indexCount,
-                                    double cell, double minNormalZ = 0.6) {
+                                    double cell, double minNormalZ = 0.6, bool keepLayers = true) {
     FloorRaster r;
     if (!xyz || !indices || vertexCount < 3 || indexCount < 3 || !(cell > 0)) return r;
     double lx = (std::numeric_limits<double>::max)(), ly = lx, hx = -lx, hy = -lx;
@@ -190,12 +191,17 @@ inline FloorRaster BuildFloorRaster(const float *xyz, size_t vertexCount, const 
     r.height = int(std::floor((hy - r.minY) / cell)) + 1;
     if (r.width <= 0 || r.height <= 0 || double(r.width) * r.height > 64.0e6) return FloorRaster{};
     r.top.assign(size_t(r.width) * size_t(r.height), NAN);
-    r.layers.assign(r.top.size() * FloorRaster::kLayers, NAN);
-    auto keep = [&r](int i, int j, double z) {
+    if (keepLayers) r.layers.assign(r.top.size() * FloorRaster::kLayers, NAN);
+    auto keep = [&r, keepLayers](int i, int j, double z) {
         if (!r.Inside(i, j)) return;
         const size_t cell = size_t(j) * size_t(r.width) + size_t(i);
-        KeepLayer(r.layers.data() + cell * FloorRaster::kLayers, float(z));
-        r.top[cell] = r.layers[cell * FloorRaster::kLayers];
+        const float fz = float(z);
+        if (keepLayers) {
+            KeepLayer(r.layers.data() + cell * FloorRaster::kLayers, fz);
+            r.top[cell] = r.layers[cell * FloorRaster::kLayers];
+        } else {
+            if (std::isnan(r.top[cell]) || fz > r.top[cell]) r.top[cell] = fz;
+        }
     };
     for (size_t t = 0; t + 2 < indexCount; t += 3) {
         const float *a = xyz + size_t(indices[t]) * 3, *b = xyz + size_t(indices[t + 1]) * 3, *c = xyz + size_t(indices[t + 2]) * 3;
@@ -333,13 +339,15 @@ struct Fit {
 inline bool BestHeightStep(const FloorRaster &demo, const FloorRaster &target, const Alignment &a, int stride, double &step) {
     constexpr double kBin = 8;
     const bool layered = target.layers.size() == target.top.size() * FloorRaster::kLayers;
+    const double rad = a.yaw * kPi / 180.0, cy = std::cos(rad), sy = std::sin(rad);
     std::vector<double> diffs;
-    for (int j = 0; j < demo.height; j += stride)
+    for (int j = 0; j < demo.height; j += stride) {
+        const double py = demo.CenterY(j);
         for (int i = 0; i < demo.width; i += stride) {
             const float v = demo.At(i, j);
             if (std::isnan(v)) continue;
-            const Vec3 m = DemoToMap({a.x, a.y, 0, a.yaw}, {demo.CenterX(i), demo.CenterY(j), 0});
-            const int ti = target.CellX(m.x), tj = target.CellY(m.y);
+            const double px = demo.CenterX(i);
+            const int ti = target.CellX(cy * px - sy * py + a.x), tj = target.CellY(sy * px + cy * py + a.y);
             if (!target.Inside(ti, tj)) continue;
             if (layered) {
                 const float *l = target.layers.data() + (size_t(tj) * size_t(target.width) + size_t(ti)) * FloorRaster::kLayers;
@@ -350,6 +358,7 @@ inline bool BestHeightStep(const FloorRaster &demo, const FloorRaster &target, c
                 if (!std::isnan(t)) diffs.push_back(double(t) - v);
             }
         }
+    }
     if (diffs.empty()) return false;
     std::sort(diffs.begin(), diffs.end());
     size_t bestStart = 0, bestCount = 0;
@@ -382,21 +391,23 @@ inline bool BestHeightStep(const FloorRaster &demo, const FloorRaster &target, c
 inline Fit Evaluate(const FloorRaster &demo, const FloorRaster &target, const std::vector<Vec3> &feet, const Alignment &a,
                     int stride = 1, double heightTolerance = 24, double footBelow = 48, double footAbove = 16) {
     Fit fit;
+    const double rad = a.yaw * kPi / 180.0, cy = std::cos(rad), sy = std::sin(rad);
     size_t total = 0, hit = 0;
-    for (int j = 0; j < demo.height; j += stride)
+    for (int j = 0; j < demo.height; j += stride) {
+        const double py = demo.CenterY(j);
         for (int i = 0; i < demo.width; i += stride) {
             const float v = demo.At(i, j);
             if (std::isnan(v)) continue;
             ++total;
-            const Vec3 m = DemoToMap(a, {demo.CenterX(i), demo.CenterY(j), v});
-            if (target.FloorNearAt(m.x, m.y, m.z, heightTolerance, heightTolerance)) ++hit;
+            const double px = demo.CenterX(i);
+            if (target.FloorNearAt(cy * px - sy * py + a.x, sy * px + cy * py + a.y, double(v) + a.z, heightTolerance, heightTolerance)) ++hit;
         }
+    }
     fit.floorCells = total;
     fit.floor = total ? double(hit) / double(total) : 0;
     size_t feetHit = 0;
     for (const Vec3 &p : feet) {
-        const Vec3 m = DemoToMap(a, p);
-        if (target.FloorNearAt(m.x, m.y, m.z, footBelow, footAbove)) ++feetHit;
+        if (target.FloorNearAt(cy * p.x - sy * p.y + a.x, sy * p.x + cy * p.y + a.y, p.z + a.z, footBelow, footAbove)) ++feetHit;
     }
     fit.playerSamples = feet.size();
     fit.players = feet.empty() ? 0 : double(feetHit) / double(feet.size());
@@ -435,7 +446,9 @@ struct Landings {
 
 inline Landings CountLandings(const FloorRaster &target, const std::vector<Vec3> &feet, const Alignment &a) {
     Landings c;
-    for (const Vec3 &p : feet) c.Add(LandingAt(target, DemoToMap(a, p)));
+    const double rad = a.yaw * kPi / 180.0, cy = std::cos(rad), sy = std::sin(rad);
+    for (const Vec3 &p : feet)
+        c.Add(LandingAt(target, {cy * p.x - sy * p.y + a.x, sy * p.x + cy * p.y + a.y, p.z + a.z}));
     return c;
 }
 
@@ -455,18 +468,22 @@ inline Rgba LandingColor(Landing l, uint8_t alpha) {
 inline std::vector<uint8_t> LandingPicture(const FloorRaster &demo, const FloorRaster &target, const std::vector<Vec3> &feet,
                                            const Alignment &a, Landings *counts) {
     auto px = ShadeFloor(demo, {0, 0, 0, 0}, {0, 0, 0, 0}, {236, 240, 244, 220});
-    for (int j = 0; j < demo.height; ++j)
+    const double rad = a.yaw * kPi / 180.0, cy = std::cos(rad), sy = std::sin(rad);
+    for (int j = 0; j < demo.height; ++j) {
+        const double py = demo.CenterY(j);
         for (int i = 0; i < demo.width; ++i) {
             const float v = demo.At(i, j);
             uint8_t *o = px.data() + (size_t(demo.height - 1 - j) * size_t(demo.width) + size_t(i)) * 4;
             if (std::isnan(v) || o[3] != 0) continue; // no floor, or a wall's outline
-            const Rgba c = LandingColor(LandingAt(target, DemoToMap(a, {demo.CenterX(i), demo.CenterY(j), v})), 72);
+            const double pxw = demo.CenterX(i);
+            const Rgba c = LandingColor(LandingAt(target, {cy * pxw - sy * py + a.x, sy * pxw + cy * py + a.y, double(v) + a.z}), 72);
             o[0] = c.r, o[1] = c.g, o[2] = c.b, o[3] = c.a;
         }
+    }
     Landings c;
     std::vector<Vec3> kind[4];
     for (const Vec3 &p : feet) {
-        const Landing l = LandingAt(target, DemoToMap(a, p));
+        const Landing l = LandingAt(target, {cy * p.x - sy * p.y + a.x, sy * p.x + cy * p.y + a.y, p.z + a.z});
         c.Add(l);
         kind[int(l)].push_back(p);
     }
@@ -578,11 +595,14 @@ inline Turned Turn(const FloorRaster &demo, double yaw, double cell) {
     t.width = int(std::ceil((hx - t.minX) / cell)) + 1;
     t.height = int(std::ceil((hy - t.minY) / cell)) + 1;
     t.weight.assign(size_t(t.width) * size_t(t.height), 0.f);
-    for (int j = 0; j < t.height; ++j)
+    const double invRad = -yaw * kPi / 180.0, cy = std::cos(invRad), sy = std::sin(invRad);
+    for (int j = 0; j < t.height; ++j) {
+        const double qy = t.minY + (j + 0.5) * cell;
         for (int i = 0; i < t.width; ++i) {
-            const Vec3 p = RotateYaw({t.minX + (i + 0.5) * cell, t.minY + (j + 0.5) * cell, 0}, -yaw);
-            if (!std::isnan(demo.Sample(p.x, p.y))) t.weight[size_t(j) * size_t(t.width) + size_t(i)] = 1.f;
+            const double qx = t.minX + (i + 0.5) * cell;
+            if (!std::isnan(demo.Sample(cy * qx - sy * qy, sy * qx + cy * qy))) t.weight[size_t(j) * size_t(t.width) + size_t(i)] = 1.f;
         }
+    }
     return t;
 }
 

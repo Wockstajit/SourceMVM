@@ -4,7 +4,6 @@
 #include "../Environment/EnvironmentShaderCompiler.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Platform/AtomicFile.h"
-#include "../Config/PracticeSessionFlag.h" // a practice session writes nothing
 #include <cstdlib>
 #include <wrl/client.h>
 #include <d3dcompiler.h>
@@ -13,8 +12,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <set>
+#include <string_view>
 
 namespace Filmmaker::Relight {
 using Microsoft::WRL::ComPtr;
@@ -27,12 +28,29 @@ struct Shown {
 };
 std::mutex g_lock;
 std::atomic<bool> g_active{false};
-std::string g_map;                 // map whose choices are loaded
-std::set<std::string> g_off;       // keys switched off on g_map
-std::vector<Shown> g_shown;        // the frame's lights, for the markers
-std::vector<LightMarker> g_markers;// last drawn markers, for F
+std::atomic<bool> g_hasOff{false};
+std::atomic<bool> g_mapNeedsLoad{true};
+std::atomic<bool> g_gpuReleasePending{false};
+std::atomic<uint64_t> g_loadedMapHash{0};
+std::string g_map;                                 // map whose choices are loaded
+std::set<std::string, std::less<>> g_off;          // keys switched off on g_map (transparent lookup)
+std::vector<Shown> g_shown;                        // the frame's lights, for the markers
+std::vector<LightMarker> g_markers;                // last drawn markers, for F
 float g_width = 0, g_height = 0;
-std::string g_aimed;               // key under the crosshair last frame
+std::string g_aimed;                               // key under the crosshair last frame
+
+uint64_t MapHash(const std::string& map) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : map) h = (h ^ c) * 1099511628211ull;
+    return h;
+}
+std::string_view LightEditorKeyView(const Light& light, char (&buf)[96]) {
+    if (!light.identity.empty()) return light.identity;
+    const int n = std::snprintf(buf, sizeof(buf), "%s@%d,%d,%d", light.kind.c_str(), int(std::lround(light.position.x)),
+                                int(std::lround(light.position.y)), int(std::lround(light.position.z)));
+    if (n <= 0) return {};
+    return {buf, size_t((std::min)(n, int(sizeof(buf) - 1)))};
+}
 
 std::filesystem::path ChoicesPath(const std::string& map) {
     // %APPDATA%/HLAE, the same root as GetHlaeRoamingAppDataFolderW (not linked into the unit tests).
@@ -41,18 +59,22 @@ std::filesystem::path ChoicesPath(const std::string& map) {
            (std::filesystem::path(map).filename().wstring() + L".txt");
 }
 void LoadLocked(const std::string& map) {
-    if (map == g_map) return;
+    if (!g_mapNeedsLoad.load(std::memory_order_relaxed) && map == g_map) return;
     g_map = map;
     g_off.clear();
-    if (map.empty() || PracticeSession_Active()) return;
-    std::ifstream in(ChoicesPath(map));
-    for (std::string line; std::getline(in, line);) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-        if (!line.empty()) g_off.insert(line);
+    if (!map.empty()) {
+        std::ifstream in(ChoicesPath(map));
+        for (std::string line; std::getline(in, line);) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            if (!line.empty()) g_off.insert(std::move(line));
+        }
     }
+    g_hasOff.store(!g_off.empty(), std::memory_order_release);
+    g_loadedMapHash.store(MapHash(g_map), std::memory_order_release);
+    g_mapNeedsLoad.store(false, std::memory_order_release);
 }
 void SaveLocked() {
-    if (g_map.empty() || PracticeSession_Active()) return;
+    if (g_map.empty()) return;
     std::error_code error;
     const auto path = ChoicesPath(g_map);
     if (g_off.empty()) { std::filesystem::remove(path, error); return; }
@@ -143,40 +165,55 @@ bool GpuReady(ID3D11Device* device) {
 } // namespace
 
 void SetLightEditor(bool on) {
-    g_active = on;
-    if (!on) { std::lock_guard<std::mutex> lock(g_lock); g_markers.clear(); g_aimed.clear(); }
+    g_active.store(on, std::memory_order_release);
+    if (!on) {
+        g_gpuReleasePending.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(g_lock);
+        g_shown.clear();
+        g_markers.clear();
+        g_aimed.clear();
+    }
 }
-bool LightEditorActive() { return g_active; }
+bool LightEditorActive() { return g_active.load(std::memory_order_acquire); }
 
 void ApplyLightChoices(Scene& scene) {
+    const bool editing = g_active.load(std::memory_order_acquire);
+    const uint64_t mapHash = MapHash(scene.map);
+    if (!editing && !g_mapNeedsLoad.load(std::memory_order_acquire) &&
+        mapHash == g_loadedMapHash.load(std::memory_order_acquire) &&
+        (!scene.enabled || !g_hasOff.load(std::memory_order_acquire))) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_lock);
     LoadLocked(scene.map);
-    const bool editing = g_active;
-    if (editing) g_shown.clear();
+    const bool stillEditing = g_active.load(std::memory_order_acquire);
+    if (!stillEditing && g_off.empty()) return;
+    if (stillEditing) {
+        g_shown.clear();
+        g_shown.reserve(scene.lights.size());
+    }
+    char keyBuf[96];
     for (auto& light : scene.lights) {
-        const auto key = LightEditorKey(light);
-        const bool off = g_off.count(key) != 0;
+        const auto key = LightEditorKeyView(light, keyBuf);
+        const bool off = !g_off.empty() && g_off.find(key) != g_off.end();
         if (off) light.enabled = false;
-        if (editing) g_shown.push_back({key, light.position, light.enabled, off});
+        if (stillEditing) g_shown.push_back({std::string(key), light.position, light.enabled, off});
     }
 }
 void ResetLightChoices() {
     std::lock_guard<std::mutex> lock(g_lock);
     g_off.clear();
+    g_hasOff.store(false, std::memory_order_release);
     SaveLocked();
 }
-void ReloadLightChoices() {
-    std::lock_guard<std::mutex> lock(g_lock);
-    g_map.clear();
-    g_off.clear();
-}
 unsigned LightsSwitchedOff() {
+    if (!g_hasOff.load(std::memory_order_acquire)) return 0;
     std::lock_guard<std::mutex> lock(g_lock);
     return unsigned(g_off.size());
 }
 
 bool LightEditorKey(int vkey, bool down) {
-    if (!g_active) return false;
+    if (!g_active.load(std::memory_order_acquire)) return false;
     constexpr int kF = 0x46, kEscape = 0x1B;
     if (vkey == kEscape) {
         if (down) SetLightEditor(false);
@@ -196,15 +233,23 @@ bool LightEditorKey(int vkey, bool down) {
     if (g_aimed.empty()) return true;
     const bool nowOff = g_off.insert(g_aimed).second;
     if (!nowOff) g_off.erase(g_aimed);
+    g_hasOff.store(!g_off.empty(), std::memory_order_release);
     SaveLocked();
     MvmDebugLog_LinefAlways("relight.lighteditor", "map=%s light=%s %s off=%zu", g_map.c_str(), g_aimed.c_str(),
                             nowOff ? "switched off" : "switched on", g_off.size());
     return true;
 }
 
+void ServiceLightEditorGpuTeardown() {
+    if (g_gpuReleasePending.exchange(false, std::memory_order_acq_rel) && !g_active.load(std::memory_order_acquire)) {
+        g_gpu = Gpu{};
+    }
+}
+
 void DrawLightMarkers(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target, const float* worldToClip, Vec3 camera,
                       float width, float height) {
-    if (!g_active || !immediate || !target || !(width > 0) || !(height > 0)) return;
+    ServiceLightEditorGpuTeardown();
+    if (!g_active.load(std::memory_order_acquire) || !immediate || !target || !(width > 0) || !(height > 0)) return;
     ComPtr<ID3D11Device> device;
     immediate->GetDevice(&device);
     if (!GpuReady(device.Get())) return;
@@ -267,8 +312,23 @@ void DrawLightMarkers(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* ta
     if (SUCCEEDED(ctx->FinishCommandList(FALSE, &list))) immediate->ExecuteCommandList(list.Get(), TRUE);
 }
 
+void OnLightEditorLevelChanged() {
+    g_active.store(false, std::memory_order_release);
+    g_gpuReleasePending.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_map.clear();
+    g_off.clear();
+    g_markers.clear();
+    g_shown.clear();
+    g_aimed.clear();
+    g_mapNeedsLoad.store(true, std::memory_order_release);
+    g_loadedMapHash.store(0, std::memory_order_release);
+    g_hasOff.store(false, std::memory_order_release);
+}
+
 void EndLightEditor() {
-    g_active = false;
+    g_active.store(false, std::memory_order_release);
+    g_gpuReleasePending.store(false, std::memory_order_relaxed);
     g_gpu = Gpu{};
     std::lock_guard<std::mutex> lock(g_lock);
     g_markers.clear(); g_shown.clear(); g_aimed.clear();

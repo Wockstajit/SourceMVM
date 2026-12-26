@@ -68,9 +68,9 @@ function bundledPayloadDir() {
   return fs.existsSync(path.join(dir, 'streamline')) ? dir : '';
 }
 
-// Display adapter names. PowerShell's CIM query fails on some machines (blocked, slow WMI, a
-// broken repository), which reported a present RTX 5070 Ti as "No NVIDIA GPU was found", so the
-// display-class registry keys and nvidia-smi are asked too.
+// Display adapter names. Prefer nvidia-smi (queries live NVML directly in ~30 ms without waking
+// PowerShell/WMI) and the display-class registry keys (~10 ms) before falling back to PowerShell's
+// CIM query, which is slow and fails on machines with broken/blocked WMI repositories.
 async function adapterNames() {
   const run = async (file, args) => {
     try {
@@ -79,9 +79,10 @@ async function adapterNames() {
     } catch { return ''; }
   };
   const names = [];
-  (await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-    '(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join "|"']))
-    .split('|').forEach((n) => names.push(n.trim()));
+  (await run('nvidia-smi.exe', ['-L'])).split(/\r?\n/).forEach((line) => {
+    const m = /^GPU \d+:\s*(.+?)\s*\(UUID/i.exec(line.trim());
+    if (m) names.push(/nvidia/i.test(m[1]) ? m[1] : `NVIDIA ${m[1]}`);
+  });
   if (!names.some((n) => /nvidia/i.test(n))) {
     (await run('reg.exe', ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}',
       '/s', '/v', 'DriverDesc'])).split(/\r?\n/).forEach((line) => {
@@ -89,27 +90,40 @@ async function adapterNames() {
       if (m) names.push(m[1].trim());
     });
   }
-  if (!names.some((n) => /nvidia/i.test(n))) {
-    (await run('nvidia-smi.exe', ['-L'])).split(/\r?\n/).forEach((line) => {
-      const m = /^GPU \d+:\s*(.+?)\s*\(UUID/i.exec(line.trim());
-      if (m) names.push(/nvidia/i.test(m[1]) ? m[1] : `NVIDIA ${m[1]}`);
-    });
+  if (!names.length) {
+    (await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      '(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join "|"']))
+      .split('|').forEach((n) => names.push(n.trim()));
   }
   return [...new Set(names.filter(Boolean))];
 }
 
 // The NVIDIA GPU, from Windows' own adapter list. RTX 50-series (Blackwell) runs NVIDIA's signed
 // runtime; RTX 20/30/40 need the compatible build. Anything else cannot run DLSS 5.
+// A GPU that can run it is remembered for the process lifetime. Anything else is asked again, so
+// installing the NVIDIA driver with the launcher open is enough.
+let cachedVariantPromise = null;
 async function detectVariant() {
-  const names = await adapterNames();
-  const nvidia = names.filter((n) => /nvidia/i.test(n));
-  const rtx = (n) => { const m = /RTX\s*(?:PRO\s*)?(\d{2})\d{2}/i.exec(n); return m ? Number(m[1]) : 0; };
-  const series = nvidia.map(rtx).filter(Boolean).sort((a, b) => b - a);
-  const gpu = nvidia[0] || names[0] || '';
-  if (series[0] >= 50) return { gpu, variant: 'NVIDIA original', supported: true };
-  if (series[0] >= 20) return { gpu, variant: 'RTX 40, 30, 20 compatible', supported: true };
-  return { gpu, variant: '', supported: false,
-    reason: gpu ? `${gpu} cannot run DLSS 5: it needs an NVIDIA RTX 20-series or newer.` : 'No NVIDIA GPU was found.' };
+  if (!cachedVariantPromise) {
+    cachedVariantPromise = (async () => {
+      const names = await adapterNames();
+      const nvidia = names.filter((n) => /nvidia/i.test(n));
+      const rtx = (n) => { const m = /RTX\s*(?:PRO\s*)?(\d{2})\d{2}/i.exec(n); return m ? Number(m[1]) : 0; };
+      const series = nvidia.map(rtx).filter(Boolean).sort((a, b) => b - a);
+      const gpu = nvidia[0] || names[0] || '';
+      if (series[0] >= 50) return { gpu, variant: 'NVIDIA original', supported: true };
+      if (series[0] >= 20) return { gpu, variant: 'RTX 40, 30, 20 compatible', supported: true };
+      return { gpu, variant: '', supported: false,
+        reason: gpu ? `${gpu} cannot run DLSS 5: it needs an NVIDIA RTX 20-series or newer.` : 'No NVIDIA GPU was found.' };
+    })().then((found) => {
+      if (!found.supported) cachedVariantPromise = null;
+      return found;
+    }, (error) => {
+      cachedVariantPromise = null;
+      throw error;
+    });
+  }
+  return cachedVariantPromise;
 }
 
 let dataRoot = '';
@@ -127,8 +141,15 @@ function isReparse(p) { try { return fs.lstatSync(p).isSymbolicLink(); } catch {
 function sameFile(a, b) {
   try {
     const sa = fs.statSync(a); const sb = fs.statSync(b);
-    return sa.size === sb.size && Math.abs(sa.mtimeMs - sb.mtimeMs) < 2000;
+    return sa.size === sb.size && sa.mtimeMs > 0 && sb.mtimeMs > 0 && Math.abs(sa.mtimeMs - sb.mtimeMs) < 2000;
   } catch { return false; }
+}
+
+function syncMtime(from, to) {
+  try {
+    const st = fs.statSync(from);
+    if (Number.isFinite(st.mtimeMs) && st.mtimeMs > 0) fs.utimesSync(to, st.atime, st.mtime);
+  } catch (_) { /* best effort */ }
 }
 
 // ---- Steam's folder: what must not be there ---------------------------------------------------
@@ -547,9 +568,9 @@ function refreshReShade(payloadDir = bundledPayloadDir()) {
   const from = path.join(payloadDir, 'ReShade64.dll');
   const to = path.join(bin, 'd3d11.dll');
   try {
-    if (fs.existsSync(from) && (!fs.existsSync(to) || sha256(from) !== sha256(to))) {
-      fs.copyFileSync(from, to);
-    }
+    if (!fs.existsSync(from) || sameFile(from, to)) return;
+    if (!fs.existsSync(to) || sha256(from) !== sha256(to)) fs.copyFileSync(from, to);
+    syncMtime(from, to);
   } catch (_) { /* in use or unreadable: the existing ReShade still loads */ }
 }
 
@@ -559,12 +580,14 @@ function refreshStateAddon() {
   const from = path.join(ASSET_DIR, 'mvm_reshade_state.addon64');
   const to = path.join(privateBin(), 'mvm_reshade_state.addon64');
   try {
+    if (sameFile(from, to)) return;
     if (!fs.existsSync(to) || sha256(from) !== sha256(to)) fs.copyFileSync(from, to);
+    syncMtime(from, to);
   } catch (_) { /* in use or unreadable: the old add-on still loads, and the in-game note says so */ }
 }
 
 // ---- Status / install / uninstall ---------------------------------------------------------------
-function status(cs2Exe) {
+function status(cs2Exe, { includeReshade = true } = {}) {
   const manifest = readJson(manifestPath());
   const installed = Boolean(manifest) && fs.existsSync(privateExe()) && fs.existsSync(path.join(privateBin(), 'd3d11.dll'));
   let outOfDate = false;
@@ -583,7 +606,7 @@ function status(cs2Exe) {
     steamLeftovers: steamLeftovers(cs2Exe),
     variants: VARIANTS,
     bundled: Boolean(bundledPayloadDir()),
-    reshade: installed ? reshadeInfo() : null,
+    reshade: installed && includeReshade ? reshadeInfo() : null,
   };
 }
 
@@ -649,7 +672,10 @@ async function install({ cs2Exe, payloadDir, reshadePath, variant, onProgress })
   for (const [name, from] of Object.entries(sources)) {
     if (!sameFile(from, path.join(bin, name))) fs.copyFileSync(from, path.join(bin, name));
   }
-  fs.copyFileSync(path.join(ASSET_DIR, 'mvm_reshade_state.addon64'), path.join(bin, 'mvm_reshade_state.addon64'));
+  const stateAddonFrom = path.join(ASSET_DIR, 'mvm_reshade_state.addon64');
+  const stateAddonTo = path.join(bin, 'mvm_reshade_state.addon64');
+  fs.copyFileSync(stateAddonFrom, stateAddonTo);
+  syncMtime(stateAddonFrom, stateAddonTo);
   fs.rmSync(path.join(bin, 'renodx-dlss5.addon64'), { force: true });
   ensureReShadeConfig();
   const movedIni = cleaned.moved.find((n) => /^reshade\.ini$/i.test(n));
@@ -695,7 +721,7 @@ function compressReShadeLog() {
 }
 
 function prepareLaunch(cs2Exe) {
-  const s = status(cs2Exe);
+  const s = status(cs2Exe, { includeReshade: false });
   if (!s.installed) throw new Error('DLSS 5 is switched on but not installed. Install it in ADVANCED > DLSS 5, or switch it off.');
   syncBinaries(cs2Exe);
   refreshReShade();

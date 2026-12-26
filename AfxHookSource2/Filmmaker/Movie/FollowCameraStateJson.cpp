@@ -140,7 +140,37 @@ std::string FollowCamera::BuildStateJson() const {
 	}
 	o << "]";
 	o << ",\"candidates\":[";
-	auto candidates = Candidates();
+	std::vector<FollowTargetCandidate> candidates;
+	if (m_state.targetType == FollowTargetType::Player) {
+		// Reuse the sorted player list already scanned above instead of scanning twice.
+		candidates = std::move(players);
+		const size_t limitAttach = (std::min<size_t>)(candidates.size(), 24);
+		if (m_state.mode == FollowMode::Attach) {
+			for (size_t i = 0; i < limitAttach; ++i) {
+				candidates[i].attachPoints = AttachPointsOf(candidates[i].entityIndex, FollowTargetType::Player);
+				candidates[i].attachments = AttachPointIds(candidates[i].attachPoints);
+			}
+		}
+	} else {
+		candidates = CandidatesImpl(false);
+		const size_t limitAttach = (std::min<size_t>)(candidates.size(), 24);
+		if (m_state.targetType == FollowTargetType::Grenade) {
+			for (size_t i = 0; i < limitAttach; ++i) {
+				if (candidates[i].alive) {
+					candidates[i].attachPoints = AttachPointsOf(candidates[i].entityIndex, FollowTargetType::Grenade);
+					candidates[i].attachments = AttachPointIds(candidates[i].attachPoints);
+				} else {
+					candidates[i].attachPoints.push_back(MakeAttachPoint("entity", "Entity", "entity", true, 0, "recorded-grenade"));
+					candidates[i].attachments = AttachPointIds(candidates[i].attachPoints);
+				}
+			}
+		} else if (m_state.mode == FollowMode::Attach) {
+			for (size_t i = 0; i < limitAttach; ++i) {
+				candidates[i].attachPoints = AttachPointsOf(candidates[i].entityIndex, m_state.targetType);
+				candidates[i].attachments = AttachPointIds(candidates[i].attachPoints);
+			}
+		}
+	}
 	const size_t limit = (std::min<size_t>)(candidates.size(), 24);
 	for (size_t i = 0; i < limit; ++i) {
 		if (i) o << ",";
@@ -209,10 +239,13 @@ std::string FollowCamera::BuildStateJson() const {
 		// frame); keep the original index so eventselect maps back to the full list.
 		std::vector<size_t> order(events.size());
 		for (size_t i = 0; i < events.size(); ++i) order[i] = i;
-		std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+		auto byDistance = [&](size_t a, size_t b) {
 			return std::abs(events[a].tick - curTick) < std::abs(events[b].tick - curTick);
-		});
-		if (order.size() > 60) order.resize(60);
+		};
+		if (order.size() > 60) {
+			std::partial_sort(order.begin(), order.begin() + 60, order.end(), byDistance);
+			order.resize(60);
+		}
 		std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
 			return events[a].tick < events[b].tick;
 		});

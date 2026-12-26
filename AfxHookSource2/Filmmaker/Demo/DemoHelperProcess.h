@@ -52,6 +52,32 @@ inline HANDLE CreateDemoHelperJob(SIZE_T memoryLimit) {
 	return job;
 }
 
+// Shared process-wide concurrency semaphore for all demo helper subprocesses (Info, Repair,
+// Keyframes) so parallel background helpers stay bounded beside a running CS2.
+inline HANDLE DemoHelperConcurrencySemaphore() {
+	static const HANDLE slots = CreateSemaphoreW(nullptr, kDemoHelperConcurrency, kDemoHelperConcurrency, nullptr);
+	return slots;
+}
+
+struct DemoHelperSlotGuard {
+	HANDLE semaphore = nullptr;
+	bool acquired = false;
+	explicit DemoHelperSlotGuard(const std::atomic<bool>* cancel) : semaphore(DemoHelperConcurrencySemaphore()) {
+		if (!semaphore) return;
+		for (;;) {
+			if (cancel && cancel->load()) return;
+			const DWORD wait = WaitForSingleObject(semaphore, 50);
+			if (wait == WAIT_OBJECT_0) { acquired = true; return; }
+			if (wait != WAIT_TIMEOUT) return;
+		}
+	}
+	~DemoHelperSlotGuard() {
+		if (acquired && semaphore) ReleaseSemaphore(semaphore, 1, nullptr);
+	}
+	DemoHelperSlotGuard(const DemoHelperSlotGuard&) = delete;
+	DemoHelperSlotGuard& operator=(const DemoHelperSlotGuard&) = delete;
+};
+
 // Waits for one of the kDemoHelperConcurrency slots, so call RunDemoHelper from a worker thread only,
 // never the main or render thread. The wait ends early when cancel is set; maxRunMs starts after it.
 // cmdLine is the full command line, program name included. The drain is bounded and poll-based: a
@@ -63,17 +89,9 @@ inline DemoHelperRun RunDemoHelper(const std::wstring& exe, const std::wstring& 
 	SIZE_T memoryLimit, ULONGLONG maxRunMs, const std::atomic<bool>* cancel) {
 	DemoHelperRun run;
 
-	static const HANDLE slots = CreateSemaphoreW(nullptr, kDemoHelperConcurrency, kDemoHelperConcurrency, nullptr);
-	for (;;) {
-		if (cancel && cancel->load())
-			return run;
-		const DWORD wait = WaitForSingleObject(slots, 50);
-		if (wait == WAIT_OBJECT_0)
-			break;
-		if (wait != WAIT_TIMEOUT)
-			return run;
-	}
-	struct Slot { HANDLE semaphore; ~Slot() { ReleaseSemaphore(semaphore, 1, nullptr); } } slot{ slots };
+	DemoHelperSlotGuard slot(cancel);
+	if (!slot.acquired)
+		return run;
 
 	HANDLE job = CreateDemoHelperJob(memoryLimit);
 	if (!job)

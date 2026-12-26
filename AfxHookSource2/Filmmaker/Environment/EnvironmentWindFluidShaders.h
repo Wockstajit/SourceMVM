@@ -122,7 +122,11 @@ float Sheltered(int2 q) { return lerp(.5, 1, Open(q)); }
     if (Solid(q)) { stateOut[q] = float4(0, 0, 0, 1); return; }
     float4 s = State(q);
     float2 world = gridInfo.xy + (float2(q) + .5) * stepInfo.y;
-    float2 target = Target(world) * Sheltered(q);
+    float front = .3 + .7 * Front(world);
+    float sheltered = Sheltered(q);
+    float windSpeed = length(windInfo.xy);
+    float2 along = windSpeed > 1 ? windInfo.xy / windSpeed : float2(1, 0);
+    float2 target = along * (windSpeed + (140 + windSpeed) * 1.7 * front) * sheltered;
     float2 v = s.xy + (target - s.xy) * windInfo.w;
     // Vorticity confinement: the grid smears eddies away, this winds them back up.
     float2 slope = float2(abs(Scalar(q + int2(1, 0))) - abs(Scalar(q - int2(1, 0))), abs(Scalar(q + int2(0, 1))) - abs(Scalar(q - int2(0, 1))));
@@ -134,7 +138,7 @@ float Sheltered(int2 q) { return lerp(.5, 1, Open(q)); }
           CurlNoise(world * .04 + 9.1 + stepInfo.z * float2(.4, .3)) * .7) * length(v) * .9 * stepInfo.x;
     // Round turbulence, swirls about 490 units across rolling slowly downwind: the big eddies a gust
     // bank is turned by.
-    v += CurlNoise((world - Along() * stepInfo.z * windInfo.z * .25) / 490) * length(v) * 1.4 * stepInfo.x;
+    v += CurlNoise((world - along * stepInfo.z * windInfo.z * .25) / 490) * length(v) * 1.4 * stepInfo.x;
     // Players drag the air with them.
     int count = int(bodyInfo.x);
     for (int i = 0; i < count; ++i) {
@@ -144,13 +148,13 @@ float Sheltered(int2 q) { return lerp(.5, 1, Open(q)); }
     }
     // What the wind lifts is put in where a bank passes (Banks), torn by the foam pattern (Lifted),
     // more while a front passes, and thins out over a few seconds; the flow draws it out and curls it.
-    float front = .3 + .7 * Front(world);
-    float lift = (.35 + .65 * Banks(world)) * (.55 + .45 * saturate(Lifted(world) * 3)) * front * Sheltered(q);
+    float lift = (.35 + .65 * Banks(world)) * (.55 + .45 * saturate(Lifted(world) * 3)) * front * sheltered;
     float carried = s.z * bodyInfo.z + lift * 1.4 * stepInfo.x;
     // The edge of the map is open air: the wind comes in there as it is.
     if (any(q < 2) || any(q >= Cells() - 2)) v = target;
     stateOut[q] = float4(v, min(carried, 2), 0);
 }
+)HLSL" R"HLSL(
 [numthreads(8, 8, 1)] void Advect(uint3 id : SV_DispatchThreadID) {
     int2 q = int2(id.xy);
     if (Outside(q)) return;
@@ -190,6 +194,53 @@ float Pressure(int2 q, float here) { return Solid(q) ? here : pressureIn.Load(in
     float here = pressureIn.Load(int3(q, 0));
     scalarOut[q] = (Pressure(q + int2(1, 0), here) + Pressure(q - int2(1, 0), here) + Pressure(q + int2(0, 1), here) + Pressure(q - int2(0, 1), here) -
                     Scalar(q) * stepInfo.y * stepInfo.y) * .25;
+}
+// Two exact Jacobi relaxations per dispatch using 12x12 pressure/solid + 10x10 divergence/mid LDS tiles.
+groupshared float sWindP0[12][12];
+groupshared uint sWindSolid[12][12];
+groupshared float sWindDiv[10][10];
+groupshared float sWindP1[10][10];
+[numthreads(8, 8, 1)] void Jacobi2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    int2 base = int2(gid.xy) * 8;
+    int2 cells = Cells();
+    uint flat = gtid.y * 8 + gtid.x;
+    for (uint k = flat; k < 144; k += 64) {
+        int tx = int(k % 12), ty = int(k / 12);
+        int2 c = clamp(base + int2(tx - 2, ty - 2), int2(0, 0), cells - 1);
+        sWindP0[ty][tx] = pressureIn.Load(int3(c, 0));
+        sWindSolid[ty][tx] = (bodyInfo.y > .5 && obstacleIn.Load(int3(c, 0)) > .5) ? 1u : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float h2 = stepInfo.y * stepInfo.y;
+    for (uint k = flat; k < 100; k += 64) {
+        int ux = int(k % 10), uy = int(k / 10);
+        int2 u = base + int2(ux - 1, uy - 1);
+        if (u.x >= 0 && u.y >= 0 && u.x < cells.x && u.y < cells.y) {
+            int tx = ux + 1, ty = uy + 1;
+            float here = sWindP0[ty][tx];
+            float pR = sWindSolid[ty][tx + 1] ? here : sWindP0[ty][tx + 1];
+            float pL = sWindSolid[ty][tx - 1] ? here : sWindP0[ty][tx - 1];
+            float pU = sWindSolid[ty + 1][tx] ? here : sWindP0[ty + 1][tx];
+            float pD = sWindSolid[ty - 1][tx] ? here : sWindP0[ty - 1][tx];
+            float div = scalarIn.Load(int3(u, 0)) * h2;
+            sWindDiv[uy][ux] = div;
+            sWindP1[uy][ux] = (pR + pL + pU + pD - div) * .25;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    int2 q = base + int2(gtid.xy);
+    if (any(q >= cells)) return;
+    int ux = int(gtid.x) + 1, uy = int(gtid.y) + 1;
+    float here = sWindP1[uy][ux];
+    int2 cR = clamp(q + int2(1, 0), int2(0, 0), cells - 1) - base + 1;
+    int2 cL = clamp(q - int2(1, 0), int2(0, 0), cells - 1) - base + 1;
+    int2 cU = clamp(q + int2(0, 1), int2(0, 0), cells - 1) - base + 1;
+    int2 cD = clamp(q - int2(0, 1), int2(0, 0), cells - 1) - base + 1;
+    float pR = sWindSolid[cR.y + 1][cR.x + 1] ? here : sWindP1[cR.y][cR.x];
+    float pL = sWindSolid[cL.y + 1][cL.x + 1] ? here : sWindP1[cL.y][cL.x];
+    float pU = sWindSolid[cU.y + 1][cU.x + 1] ? here : sWindP1[cU.y][cU.x];
+    float pD = sWindSolid[cD.y + 1][cD.x + 1] ? here : sWindP1[cD.y][cD.x];
+    scalarOut[q] = (pR + pL + pU + pD - sWindDiv[uy][ux]) * .25;
 }
 [numthreads(8, 8, 1)] void Project(uint3 id : SV_DispatchThreadID) {
     int2 q = int2(id.xy);
@@ -231,6 +282,6 @@ float4 OverlayPS(OverlayVertex i) : SV_Target {
     return float4(colour, .92);
 }
 )HLSL";
-inline constexpr const char *WindFluidShaderEntries[] = {"Curl", "Force", "Advect", "Divergence", "Jacobi", "Project"};
+inline constexpr const char *WindFluidShaderEntries[] = {"Curl", "Force", "Advect", "Divergence", "Jacobi", "Jacobi2", "Project"};
 inline constexpr int WindFluidShaderEntryCount = int(sizeof(WindFluidShaderEntries) / sizeof(WindFluidShaderEntries[0]));
 } // namespace Filmmaker::Environment

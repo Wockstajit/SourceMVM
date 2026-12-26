@@ -3,7 +3,9 @@
 #include "UiInput.h"
 
 #include "../../Debug/MvmDebugLog.h"
+#include "../../Input/Keybinds.h"
 #include "../../MouseCapture.h"
+#include "../UiTimeline.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -13,6 +15,7 @@
 #include <atomic>
 #include <bitset>
 #include <cfloat>
+#include <cstring>
 #include <mutex>
 
 namespace Filmmaker {
@@ -24,6 +27,7 @@ enum class EvKind : unsigned char { Pos, Button, Wheel, Key, Char, Focus };
 struct Ev {
 	EvKind kind = EvKind::Pos;
 	unsigned char mods = 0;  // bit 0 ctrl, 1 shift, 2 alt, 3 super, as GetKeyState saw them
+	bool hasMods = false;    // false for EvKind::Pos / off-thread raw releases (no GetKeyState call)
 	bool down = false;
 	int a = 0, b = 0;        // Pos: x y. Button: index. Key: vk, scancode. Char: utf-16 unit. Focus: focused
 	float fx = 0.0f, fy = 0.0f; // Wheel
@@ -31,10 +35,12 @@ struct Ev {
 
 std::mutex g_queueMutex;
 std::vector<Ev> g_queue;
+std::atomic<bool> g_queueNonEmpty{ false };
 
 // Published by the main thread once a frame.
 std::atomic<bool> g_visible{ false };
 std::atomic<bool> g_wantText{ false };
+std::atomic<int> g_timelineKeys{ 0 };
 std::atomic<bool> g_popup{ false };
 std::atomic<bool> g_grab{ false };   // a camera is being repositioned: input is the game's (SetCameraGrab)
 std::mutex g_rectMutex;
@@ -56,15 +62,26 @@ unsigned char CurrentMods() {
 	return m;
 }
 
-void Push(Ev ev) {
-	ev.mods = CurrentMods();
+void Push(Ev ev, bool readMods = true) {
+	if (readMods && ev.kind != EvKind::Pos) {
+		ev.mods = CurrentMods();
+		ev.hasMods = true;
+	}
 	std::lock_guard<std::mutex> lk(g_queueMutex);
+	// Coalesce consecutive cursor moves so high-polling-rate mice (1-8 kHz) do not pile up
+	// thousands of stale Pos events between frames.
+	if (ev.kind == EvKind::Pos && !g_queue.empty() && g_queue.back().kind == EvKind::Pos) {
+		g_queue.back().a = ev.a;
+		g_queue.back().b = ev.b;
+		return;
+	}
 	// A stalled main thread (a level load) must not grow this without end; moves are the ones to lose.
 	if (g_queue.size() >= 4096 && ev.kind == EvKind::Pos) return;
 	g_queue.push_back(ev);
+	g_queueNonEmpty.store(true, std::memory_order_release);
 }
 
-void PushPos(int x, int y) { Ev e; e.kind = EvKind::Pos; e.a = x; e.b = y; Push(e); }
+void PushPos(int x, int y) { Ev e; e.kind = EvKind::Pos; e.a = x; e.b = y; Push(e, false); }
 
 enum class Hit : unsigned char { None, Panel, LookThrough };
 
@@ -86,20 +103,29 @@ bool OnPanel(float x, float y) { return HitAt(x, y) != Hit::None; }
 
 // A right press on a look-through view goes to the game for its look-around. A short one is also the
 // view's own click (a pick, its menu): on release it reaches the UI as a click where it was pressed.
-// Window thread, and the raw input thread's release (same plain-flag race as g_pressOnGame).
+// Guarded by g_lookMutex so window-thread presses and raw-input-thread releases cannot race.
 struct LookPress { bool held = false; int x = 0, y = 0; ULONGLONG at = 0; };
+std::mutex g_lookMutex;
 LookPress g_lookPress;
 constexpr ULONGLONG kLookClickMs = 250;
 
-void EndLookPress() {
-	if (!g_lookPress.held) return;
-	g_lookPress.held = false;
-	if (GetTickCount64() - g_lookPress.at > kLookClickMs) return;
-	PushPos(g_lookPress.x, g_lookPress.y);
-	Ev e; e.kind = EvKind::Button; e.a = 1; e.down = true; Push(e);
-	e.down = false; Push(e);
+void EndLookPress(bool fromWindowThread) {
+	int lx = 0, ly = 0;
+	ULONGLONG at = 0;
+	{
+		std::lock_guard<std::mutex> lk(g_lookMutex);
+		if (!g_lookPress.held) return;
+		g_lookPress.held = false;
+		lx = g_lookPress.x;
+		ly = g_lookPress.y;
+		at = g_lookPress.at;
+	}
+	if (GetTickCount64() - at > kLookClickMs) return;
+	PushPos(lx, ly);
+	Ev e; e.kind = EvKind::Button; e.a = 1; e.down = true; Push(e, fromWindowThread);
+	e.down = false; Push(e, fromWindowThread);
 	if (MvmDebugLog_Active())
-		MvmDebugLog_Linef("nativeui.input", "short right press on a view at %d,%d -> UI click", g_lookPress.x, g_lookPress.y);
+		MvmDebugLog_Linef("nativeui.input", "short right press on a view at %d,%d -> UI click", lx, ly);
 }
 
 void SyncHeldFlags() {
@@ -110,7 +136,10 @@ void SyncHeldFlags() {
 void ResetHeld(const char* why) {
 	const bool any = g_pressOnUi[0] || g_pressOnUi[1] || g_pressOnUi[2] || g_keyTaken.any();
 	for (int i = 0; i < 3; ++i) g_pressOnUi[i] = g_pressOnGame[i] = false;
-	g_lookPress.held = false;
+	{
+		std::lock_guard<std::mutex> lk(g_lookMutex);
+		g_lookPress.held = false;
+	}
 	g_keyTaken.reset();
 	SyncHeldFlags();
 	if (any && MvmDebugLog_Active()) MvmDebugLog_Linef("nativeui.input", "held presses cleared (%s)", why);
@@ -194,7 +223,7 @@ bool PointerOnUiAt(HWND hwnd, POINT screen) {
 	return OnPanel((float)pt.x, (float)pt.y);
 }
 
-HWND g_hwnd = nullptr;
+std::atomic<HWND> g_hwnd{ nullptr };
 
 } // namespace
 
@@ -217,7 +246,7 @@ void NativeUiInput_OnRawButtonUp(int button) {
 	// Raw input may be read off the window thread. The flags are plain bools: the worst a race does
 	// is release the pointer one message early or late, and the WM_xBUTTONUP path ends it as well.
 	EndGamePress(button, "native ui: game press released (raw)");
-	if (button == 1) EndLookPress();
+	if (button == 1) EndLookPress(false);
 }
 
 bool NativeUiInput_PointerOnUi() {
@@ -225,13 +254,13 @@ bool NativeUiInput_PointerOnUi() {
 	if (g_anyPressOnUi.load(std::memory_order_relaxed)) return true;
 	POINT pt = {};
 	if (!GetCursorPos(&pt)) return false;
-	return PointerOnUiAt(g_hwnd, pt);
+	return PointerOnUiAt(g_hwnd.load(std::memory_order_relaxed), pt);
 }
 
 bool NativeUiInput_OnWindowMessage(void* hwndV, unsigned msg, unsigned long long wParam, long long lParam, bool consoleOpen,
 	long long& outResult) {
 	HWND hwnd = (HWND)hwndV;
-	g_hwnd = hwnd;
+	g_hwnd.store(hwnd, std::memory_order_relaxed);
 	const bool visible = g_visible.load(std::memory_order_relaxed);
 	const int x = (short)LOWORD((DWORD)lParam), y = (short)HIWORD((DWORD)lParam);
 	// A reposition flies the free cam: the mouse, the wheel and the keys are the game's alone (MovieMode
@@ -280,7 +309,8 @@ bool NativeUiInput_OnWindowMessage(void* hwndV, unsigned msg, unsigned long long
 		if (visible && LOWORD((DWORD)lParam) == HTCLIENT && !consoleOpen) {
 			POINT pt = {};
 			if (GetCursorPos(&pt) && PointerOnUiAt(hwnd, pt)) {
-				SetCursor(LoadCursor(nullptr, IDC_ARROW));
+				static HCURSOR s_arrow = LoadCursor(nullptr, IDC_ARROW);
+				SetCursor(s_arrow);
 				outResult = 1;
 				return true;
 			}
@@ -311,7 +341,10 @@ bool NativeUiInput_OnWindowMessage(void* hwndV, unsigned msg, unsigned long long
 			outResult = 0;
 			return true;
 		}
-		if (hit == Hit::LookThrough) { g_lookPress.held = true; g_lookPress.x = x; g_lookPress.y = y; g_lookPress.at = GetTickCount64(); }
+		if (hit == Hit::LookThrough) {
+			std::lock_guard<std::mutex> lk(g_lookMutex);
+			g_lookPress.held = true; g_lookPress.x = x; g_lookPress.y = y; g_lookPress.at = GetTickCount64();
+		}
 		g_pressOnGame[b] = true;
 		SyncHeldFlags();
 		g_passed.fetch_add(1);
@@ -332,7 +365,7 @@ bool NativeUiInput_OnWindowMessage(void* hwndV, unsigned msg, unsigned long long
 			return true;
 		}
 		if (EndGamePress(b, "native ui: game press released") && visible) PushPos(x, y);
-		if (b == 1) EndLookPress();
+		if (b == 1) EndLookPress(true);
 		g_passed.fetch_add(1);
 		return false;
 	}
@@ -356,7 +389,14 @@ bool NativeUiInput_OnWindowMessage(void* hwndV, unsigned msg, unsigned long long
 		Ev e; e.kind = EvKind::Key; e.a = vk; e.b = (int)((lParam >> 16) & 0x1ff); e.down = true; Push(e);
 		// Typing goes to the field alone (no director hotkey fires under it); Esc is the UI's while
 		// it is up (close a popup, clear the search, leave), never CS2's pause menu as well.
-		const bool take = msg == WM_KEYDOWN && (g_wantText.load(std::memory_order_relaxed) || vk == VK_ESCAPE);
+		bool take = msg == WM_KEYDOWN && (g_wantText.load(std::memory_order_relaxed) || vk == VK_ESCAPE);
+		// The timeline's shortcuts, or CS2 would open its team menu under M and the director seek under
+		// Alt+arrow. A director key the user moved onto a plain one of them wins.
+		if (!take) {
+			const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0, alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+			take = Ui::TimelineTakesKey(g_timelineKeys.load(std::memory_order_relaxed), Ui::InputKeyOf(vk), ctrl, alt)
+				&& (ctrl || alt || !Keybinds_Uses(vk));
+		}
 		if (!take) { g_passed.fetch_add(1); return false; }
 		g_keyTaken.set((size_t)vk);
 		g_consumed.fetch_add(1);
@@ -366,8 +406,11 @@ bool NativeUiInput_OnWindowMessage(void* hwndV, unsigned msg, unsigned long long
 
 	case WM_KEYUP: case WM_SYSKEYUP: {
 		const int vk = (int)(wParam & 0xff);
-		Ev e; e.kind = EvKind::Key; e.a = vk; e.b = (int)((lParam >> 16) & 0x1ff); e.down = false; Push(e);
-		if (g_keyTaken.test((size_t)vk)) {
+		const bool taken = g_keyTaken.test((size_t)vk);
+		if (visible || taken) {
+			Ev e; e.kind = EvKind::Key; e.a = vk; e.b = (int)((lParam >> 16) & 0x1ff); e.down = false; Push(e);
+		}
+		if (taken) {
 			g_keyTaken.reset((size_t)vk);
 			g_consumed.fetch_add(1);
 			outResult = 0;
@@ -390,19 +433,33 @@ bool NativeUiInput_OnWindowMessage(void* hwndV, unsigned msg, unsigned long long
 
 namespace Ui {
 
+int InputKeyOf(int vk) { return (int)KeyFromVk(vk); }
+
+namespace { bool g_skippedFrames = false; } // main thread: InputDiscard ran since the last InputApply
+
 void InputApply(ImGuiIO& io, bool pointerAvailable) {
 	static std::vector<Ev> s_events;
 	s_events.clear();
-	{
+	if (g_queueNonEmpty.load(std::memory_order_acquire)) {
 		std::lock_guard<std::mutex> lk(g_queueMutex);
 		s_events.swap(g_queue);
+		g_queueNonEmpty.store(false, std::memory_order_relaxed);
 	}
 	static unsigned char s_mods = 0;
+	if (g_skippedFrames) {
+		// Releases may have gone by while no frame ran: nothing pressed back then is still held here, or a
+		// slider would go on following the pointer and the first Esc would be taken for a held one.
+		g_skippedFrames = false;
+		io.ClearEventsQueue();
+		io.ClearInputKeys();
+		io.ClearInputMouse();
+		s_mods = 0;
+	}
 	static bool s_pointerWasAvailable = true;
 	const bool uiPress = g_anyPressOnUi.load(std::memory_order_relaxed);
 	const bool pointer = pointerAvailable || uiPress;
 	for (const Ev& e : s_events) {
-		if (e.mods != s_mods) {
+		if (e.hasMods && e.mods != s_mods) {
 			io.AddKeyEvent(ImGuiMod_Ctrl, (e.mods & 1) != 0);
 			io.AddKeyEvent(ImGuiMod_Shift, (e.mods & 2) != 0);
 			io.AddKeyEvent(ImGuiMod_Alt, (e.mods & 4) != 0);
@@ -440,8 +497,23 @@ void InputApply(ImGuiIO& io, bool pointerAvailable) {
 	s_pointerWasAvailable = pointer;
 }
 
-void InputPublish(bool visible, bool wantText, bool popupOpen, const std::vector<PanelRect>& panels) {
-	{
+void InputDiscard() {
+	g_skippedFrames = true;
+	if (!g_queueNonEmpty.load(std::memory_order_acquire)) return;
+	std::lock_guard<std::mutex> lk(g_queueMutex);
+	g_queue.clear();
+	g_queueNonEmpty.store(false, std::memory_order_relaxed);
+}
+
+void InputPublish(bool visible, bool wantText, bool popupOpen, const std::vector<PanelRect>& panels, int timelineKeys) {
+	g_timelineKeys.store(visible && !popupOpen ? timelineKeys : 0, std::memory_order_relaxed);
+	static std::vector<PanelRect> s_lastPanels;
+	static bool s_hasPublished = false;
+	const bool panelsChanged = !s_hasPublished || panels.size() != s_lastPanels.size()
+		|| (!panels.empty() && std::memcmp(panels.data(), s_lastPanels.data(), panels.size() * sizeof(PanelRect)) != 0);
+	if (panelsChanged) {
+		s_hasPublished = true;
+		s_lastPanels = panels;
 		std::lock_guard<std::mutex> lk(g_rectMutex);
 		g_panels = panels;
 	}

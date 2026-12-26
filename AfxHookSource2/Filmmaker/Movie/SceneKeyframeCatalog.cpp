@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <iterator>
 #include <map>
+#include <unordered_map>
 // TX marks English text the native UI translates later (Ui/UiText.h); the localization catalog reads
 // these literals from this file, so every label and group title below is a key of the language tables.
 #ifndef TX
@@ -274,11 +275,25 @@ const std::vector<ChannelSpec>& Catalog() {
                     dof ? "dof" : rain ? "rain" : "flare",
                     std::string("lens.") + key, std::string(key) == "dof.rotation" ? ChannelType::Angle : ChannelType::Float,
                     spec.min, spec.max, 1, 0, {{double(spec.def)}, {}});
+                out.back().lensParamIndex = p;
+                break;
             }
         // Keep the inspector in CONFIG's tab/card order, regardless of schema order.
         std::stable_sort(out.begin(), out.end(), [](const ChannelSpec& a, const ChannelSpec& b) { return Rank(a) < Rank(b); });
         return out;
     }();
     return catalog;
+}
+const ChannelSpec* FindCatalogSpec(const std::string& id) {
+    if (id.rfind("obj.", 0) == 0) return ObjectSpecById(id);
+    static const auto index = [] {
+        std::unordered_map<std::string, const ChannelSpec*> m;
+        const auto& cat = Catalog();
+        m.reserve(cat.size() * 2);
+        for (const auto& s : cat) m.emplace(s.id, &s);
+        return m;
+    }();
+    auto it = index.find(id);
+    return it != index.end() ? it->second : ObjectSpecById(id);
 }
 }

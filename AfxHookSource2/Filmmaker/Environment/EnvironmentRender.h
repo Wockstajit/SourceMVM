@@ -21,8 +21,9 @@ bool SmokeDebugView();
 // matters -- it marks surfaces no cascade projects, which therefore cannot be shadowed at all.
 void SetShadowCascadeView(bool on);
 bool ShadowCascadeView();
-void SetRainExposureView(bool on);
-bool RainExposureView();
+// 0 off, 1 the weather cover and traffic, 2 what the drifts read (narrow sky, walls, corners).
+void SetRainExposureView(int view);
+int RainExposureView();
 // Debug: a cross on every foot as it is read (green down, red lifted) and a ring where and when
 // each footfall is taken to happen, drawn over the frame.
 void SetFootView(bool on);

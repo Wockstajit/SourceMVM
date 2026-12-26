@@ -12,6 +12,36 @@ and every change is one `- ` bullet under a `### ` group. Releases older than 0.
 - A demo the scoreboard reader cannot follow can no longer use up the PC's memory and freeze or
   crash CS2. Each reader is capped at 2 GB, fewer run at once, and a demo that fails is not read
   again on every launch (thanks @MrEgg1gg for reporting and @koruprod-wq for tracking it down, #235).
+- Converted 2014 CS:GO demos no longer crash CS2 when they load. Convert older ones again to get the fix.
+
+### World effects
+
+- Little Planet, Inception, Horizon, Wave and World Fold bend only the world. The camera, your weapon
+  and the HUD behave as normal. Little Planet is now a ball you stand on.
+- New weather: rain, snow, ash, sand, sandstorm and storm. Snow settles on steps and ledges and
+  leaves walls bare. Rain stays out of roofed places.
+- Relighting lights smokes properly.
+
+### Timeline
+
+- Right-click the timeline or a track for its menu, fold or hide tracks, and choose what is shown
+  from TRACKS.
+- Camera shake has its own rows with undo, and undo takes one step at a time across the camera path,
+  graph and scene keys.
+- The timeline stays where you scroll it while the demo plays.
+
+### Getting around
+
+- Clappy, a new guide, shows you around in a minute. Type `mvm_onboarding` to see the tour again.
+- Escape closes the blackout, the easter eggs and the other modes that hide the UI. Opening the editor
+  also ends the blackout.
+- A private match started from a demo opens in your own view, not in the free camera you left behind.
+
+### Playback
+
+- Death animations and ragdolls keep their real speed when your frame rate is low. Renders are unchanged.
+- A gun a dying player holds no longer drops through the floor or into a wall. It is moved clear of the
+  map when it leaves the hand, and bounces.
 
 ### Rendering
 

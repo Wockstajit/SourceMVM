@@ -3,6 +3,7 @@
 #include "../../SceneSystem.h" // g_pCResourceSystem: blocking model precache
 #include "../Debug/MvmDebugLog.h"
 #include <Windows.h>
+#include <intrin.h>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -51,8 +52,85 @@ struct Api {
 };
 Api api;
 bool resolved = false, available = false;
-size_t Scan(HMODULE module, const char *pattern) { return getAddress(module, pattern); }
 uintptr_t Rel(size_t match, int at) { return match ? match + at + 4 + *reinterpret_cast<int32_t *>(match + at) : 0; }
+
+// Single-pass multi-pattern scanner over client.dll's .text section (identical MemRange to getAddress).
+// Reads .text once instead of 14 separate scans (~20 ms vs ~504 ms).
+struct CompiledSig {
+    uint8_t bytes[192] = {};
+    uint8_t mask[192] = {};
+    size_t len = 0;
+    size_t found = 0;
+};
+
+bool CompileSig(const char *pat, CompiledSig &out) {
+    out.len = 0;
+    out.found = 0;
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    const char *p = pat;
+    while (*p && out.len < sizeof(out.bytes)) {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p) break;
+        if (*p == '?') {
+            out.bytes[out.len] = 0;
+            out.mask[out.len] = 0;
+            ++out.len;
+            ++p;
+            if (*p == '?') ++p;
+        } else {
+            const int hi = hexVal(p[0]);
+            const int lo = p[1] ? hexVal(p[1]) : -1;
+            if (hi < 0 || lo < 0) return false;
+            out.bytes[out.len] = uint8_t((hi << 4) | lo);
+            out.mask[out.len] = 1;
+            ++out.len;
+            p += 2;
+        }
+    }
+    return out.len > 0 && out.mask[0] == 1;
+}
+
+void ScanAll(HMODULE module, CompiledSig *sigs, size_t count) {
+    Afx::BinUtils::ImageSectionsReader sections(module);
+    const Afx::BinUtils::MemRange range = sections.GetMemRange();
+    if (range.IsEmpty() || count == 0 || count > 16) return;
+    uint16_t byFirst[256] = {};
+    size_t remaining = 0;
+    for (size_t k = 0; k < count; ++k) {
+        if (sigs[k].len > 0 && sigs[k].mask[0]) {
+            byFirst[sigs[k].bytes[0]] |= uint16_t(1u << k);
+            ++remaining;
+        }
+    }
+    const uint8_t *base = reinterpret_cast<const uint8_t *>(range.Start);
+    const size_t total = range.End - range.Start;
+    for (size_t i = 0; i < total && remaining > 0; ++i) {
+        uint16_t m = byFirst[base[i]];
+        while (m) {
+            unsigned long bit = 0;
+            _BitScanForward(&bit, m);
+            m &= uint16_t(m - 1);
+            CompiledSig &sig = sigs[bit];
+            if (sig.found || i + sig.len > total) continue;
+            if (sig.len > 1 && sig.mask[1] && base[i + 1] != sig.bytes[1]) continue;
+            bool ok = true;
+            for (size_t j = 2; j < sig.len; ++j) {
+                if (sig.mask[j] && base[i + j] != sig.bytes[j]) { ok = false; break; }
+            }
+            if (ok) {
+                sig.found = range.Start + i;
+                byFirst[sig.bytes[0]] &= uint16_t(~(1u << bit));
+                --remaining;
+            }
+        }
+    }
+}
+
 bool Resolve() {
     if (resolved)
         return available;
@@ -61,47 +139,60 @@ bool Resolve() {
     if (!module)
         return false;
     client = reinterpret_cast<unsigned char *>(module);
-    auto direct = [&](const char *pattern) { return static_cast<uintptr_t>(Scan(module, pattern)); };
-    api.allocKeyValues = reinterpret_cast<decltype(api.allocKeyValues)>(
-        Rel(Scan(module, "44 89 7D C7 48 8B 10 48 8D 05 ?? ?? ?? ?? 48 3B D0 75 07 E8"), 20));
-    api.findMember = reinterpret_cast<decltype(api.findMember)>(direct("48 83 EC 38 8B 02 45 33 C0 89 44 24 20 8B 42 04"));
-    api.setString = reinterpret_cast<decltype(api.setString)>(direct(
-        "48 89 5C 24 10 48 89 6C 24 18 56 48 83 EC 20 48 83 39 00 49 8B F0 48 8B EA 48 8B D9 75 ?? 0F B6 41 25"));
-    api.setVector = reinterpret_cast<decltype(api.setVector)>(direct(
-        "40 53 48 83 EC 40 8B 02 49 8B D8 89 44 24 30 8B 42 04 89 44 24 34 48 8B 42 08 48 8D 54 24 30 48 89 44 24 38 "
-        "E8 ?? ?? ?? ?? 48 85 C0 74 ?? F3 0F 10 03 4C 8D 44 24 20 F3 0F 10 4B 04 41 B1 1D"));
-    api.setTyped = reinterpret_cast<decltype(api.setTyped)>(direct("48 83 EC 58 C6 44 24 40 18 C6 44 24 38 05 44 88 4C 24 30"));
-    api.findClass = reinterpret_cast<decltype(api.findClass)>(direct(
-        "48 89 5C 24 08 48 89 74 24 18 48 89 54 24 10 57 48 83 EC 20 49 8B D8 48 8B F9 48 85 D2 0F 84 ?? ?? ?? ?? "
-        "80 3A 00 0F 84 ?? ?? ?? ?? 48 81 C1 B0 0A 00 00"));
-    api.create = reinterpret_cast<decltype(api.create)>(direct(
-        "48 89 5C 24 08 48 89 6C 24 10 56 57 41 56 48 83 EC 40 4D 8B F1 49 8B D8 8B EA 48 8B F1 4D 85 C0 75"));
+
+    static const char *const kPatterns[14] = {
+        /* 0 allocKeyValues */ "44 89 7D C7 48 8B 10 48 8D 05 ?? ?? ?? ?? 48 3B D0 75 07 E8",
+        /* 1 findMember */     "48 83 EC 38 8B 02 45 33 C0 89 44 24 20 8B 42 04",
+        /* 2 setString */      "48 89 5C 24 10 48 89 6C 24 18 56 48 83 EC 20 48 83 39 00 49 8B F0 48 8B EA 48 8B D9 75 ?? 0F B6 41 25",
+        /* 3 setVector */      "40 53 48 83 EC 40 8B 02 49 8B D8 89 44 24 30 8B 42 04 89 44 24 34 48 8B 42 08 48 8D 54 24 30 48 89 44 24 38 "
+                               "E8 ?? ?? ?? ?? 48 85 C0 74 ?? F3 0F 10 03 4C 8D 44 24 20 F3 0F 10 4B 04 41 B1 1D",
+        /* 4 setTyped */       "48 83 EC 58 C6 44 24 40 18 C6 44 24 38 05 44 88 4C 24 30",
+        /* 5 findClass */      "48 89 5C 24 08 48 89 74 24 18 48 89 54 24 10 57 48 83 EC 20 49 8B D8 48 8B F9 48 85 D2 0F 84 ?? ?? ?? ?? "
+                               "80 3A 00 0F 84 ?? ?? ?? ?? 48 81 C1 B0 0A 00 00",
+        /* 6 create */         "48 89 5C 24 08 48 89 6C 24 10 56 57 41 56 48 83 EC 40 4D 8B F1 49 8B D8 8B EA 48 8B F1 4D 85 C0 75",
+        /* 7 finish */         "48 89 5C 24 08 57 48 81 EC 00 01 00 00 FF 81 48 0C 00 00",
+        /* 8 release */        "66 FF 4B 20 66 83 7B 20 00 7F ?? 48 8B CB E8 ?? ?? ?? ?? BA 38 00 00 00 48 8B CB E8 ?? ?? ?? ?? "
+                               "48 83 7D 98 00 74 ?? 48 8D 4D 98 FF 15 ?? ?? ?? ?? 49 8B C4 48 81 C4 50 01 00 00",
+        /* 9 spawner */        "41 BE FF FF FF FF 48 8B 0D ?? ?? ?? ?? 48 8D 55 B0 44 89 6C 24 60 4C 8D 4C 24 50 C7 44 24 64 FF FF 01 00 "
+                               "41 B8 01 00 00 00 49 8B 47 10 48 89 44 24 50 48 8B 45 80 48 89 44 24 58 48 8B 01 48 89 54 24 20 8B 55 A4 "
+                               "FF 90 18 01 00 00 49 8B 47 10 8B 48 30 C1 E9 09 F6 C1 01 0F 85 ?? ?? ?? ?? 4C 8B 45 80 49 8B D7 48 8B 0D "
+                               "?? ?? ?? ?? E8 ?? ?? ?? ?? 48 39 75 00 75 ?? 48 8B 0D ?? ?? ?? ?? E8",
+        /* 10 kvContextOff */  "48 89 75 98 4C 8D B1 ?? ?? ?? ?? 40 88 75 E1 48 89 75 E8 48 89 44 24 70",
+        /* 11 kvSymbols */     "48 8B 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 0F 29 45 D0 48 89 75 80 4C 89 75 88 48 89 45 90",
+        /* 12 group/ctx */     "83 FB FF 75 ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 89 45 A4 E8 ?? ?? ?? ?? 0F 28 00 0F 29 45 B0",
+        /* 13 remove */        "48 83 EC 28 48 85 C9 0F 84 ?? ?? ?? ?? 48 8B 51 10 8B 42 30 0F BA E0 0B 73 07 C1 E8 06 24 01 EB",
+    };
+    CompiledSig sigs[14];
+    for (int i = 0; i < 14; ++i) CompileSig(kPatterns[i], sigs[i]);
+    ScanAll(module, sigs, 14);
+
+    api.allocKeyValues = reinterpret_cast<decltype(api.allocKeyValues)>(Rel(sigs[0].found, 20));
+    api.findMember = reinterpret_cast<decltype(api.findMember)>(sigs[1].found);
+    api.setString = reinterpret_cast<decltype(api.setString)>(sigs[2].found);
+    api.setVector = reinterpret_cast<decltype(api.setVector)>(sigs[3].found);
+    api.setTyped = reinterpret_cast<decltype(api.setTyped)>(sigs[4].found);
+    api.findClass = reinterpret_cast<decltype(api.findClass)>(sigs[5].found);
+    api.create = reinterpret_cast<decltype(api.create)>(sigs[6].found);
     // Build 14182 moved CGameEntitySystem's finish counter from +0xBC0 to +0xC48.
-    api.finish = reinterpret_cast<decltype(api.finish)>(direct("48 89 5C 24 08 57 48 81 EC 00 01 00 00 FF 81 48 0C 00 00"));
+    api.finish = reinterpret_cast<decltype(api.finish)>(sigs[7].found);
     // Release site: `dec word [kv+20h]; jg; call KvDestruct; mov edx,38h; call Free`.
-    size_t release = Scan(module, "66 FF 4B 20 66 83 7B 20 00 7F ?? 48 8B CB E8 ?? ?? ?? ?? BA 38 00 00 00 48 8B CB E8 ?? ?? ?? ?? "
-                                  "48 83 7D 98 00 74 ?? 48 8D 4D 98 FF 15 ?? ?? ?? ?? 49 8B C4 48 81 C4 50 01 00 00");
+    const size_t release = sigs[8].found;
     api.destroyKeyValues = reinterpret_cast<decltype(api.destroyKeyValues)>(Rel(release, 15));
     api.free = reinterpret_cast<decltype(api.free)>(Rel(release, 28));
     // Inside the engine's spawn routine: the init interface, the Spawn thunk and the entity system.
-    size_t spawner = Scan(module,
-        "41 BE FF FF FF FF 48 8B 0D ?? ?? ?? ?? 48 8D 55 B0 44 89 6C 24 60 4C 8D 4C 24 50 C7 44 24 64 FF FF 01 00 "
-        "41 B8 01 00 00 00 49 8B 47 10 48 89 44 24 50 48 8B 45 80 48 89 44 24 58 48 8B 01 48 89 54 24 20 8B 55 A4 "
-        "FF 90 18 01 00 00 49 8B 47 10 8B 48 30 C1 E9 09 F6 C1 01 0F 85 ?? ?? ?? ?? 4C 8B 45 80 49 8B D7 48 8B 0D "
-        "?? ?? ?? ?? E8 ?? ?? ?? ?? 48 39 75 00 75 ?? 48 8B 0D ?? ?? ?? ?? E8");
+    const size_t spawner = sigs[9].found;
     api.spawnApi = reinterpret_cast<void ***>(Rel(spawner, 9));
     api.spawn = reinterpret_cast<decltype(api.spawn)>(Rel(spawner, 110));
     api.system = reinterpret_cast<unsigned char **>(Rel(spawner, 105));
-    if (size_t at = Scan(module, "48 89 75 98 4C 8D B1 ?? ?? ?? ?? 40 88 75 E1 48 89 75 E8 48 89 44 24 70"))
+    if (size_t at = sigs[10].found)
         api.kvContextOffset = *reinterpret_cast<uint32_t *>(at + 7);
-    if (size_t at = Scan(module, "48 8B 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 0F 29 45 D0 48 89 75 80 4C 89 75 88 48 89 45 90"))
+    if (size_t at = sigs[11].found)
         api.kvSymbols = reinterpret_cast<uintptr_t *>(Rel(at, 10));
-    if (size_t at = Scan(module, "83 FB FF 75 ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 89 45 A4 E8 ?? ?? ?? ?? 0F 28 00 0F 29 45 B0")) {
+    if (size_t at = sigs[12].found) {
         api.currentGroup = reinterpret_cast<decltype(api.currentGroup)>(Rel(at, 6));
         api.currentContext = reinterpret_cast<decltype(api.currentContext)>(Rel(at, 21));
     }
-    api.remove = reinterpret_cast<decltype(api.remove)>(direct(
-        "48 83 EC 28 48 85 C9 0F 84 ?? ?? ?? ?? 48 8B 51 10 8B 42 30 0F BA E0 0B 73 07 C1 E8 06 24 01 EB"));
+    api.remove = reinterpret_cast<decltype(api.remove)>(sigs[13].found);
     available = api.remove && api.kvContextOffset && api.kvSymbols && api.currentGroup && api.currentContext &&
                 api.allocKeyValues && api.findMember && api.setString && api.setVector && api.setTyped &&
                 api.findClass && api.create && api.spawn && api.finish && api.destroyKeyValues && api.free &&

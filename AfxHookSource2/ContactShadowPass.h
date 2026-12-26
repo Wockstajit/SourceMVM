@@ -24,7 +24,6 @@ private:
 	void ReleaseColorTemp();
 	void ReleaseDepthTemp();
 	bool EnsureColorTemp(const D3D11_TEXTURE2D_DESC& backbufferDesc, DXGI_FORMAT viewFormat);
-	bool EnsureDepthTemp(UINT width, UINT height);
 	bool CopyDepthToTemp(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* dsv,
 		UINT width, UINT height);
 
@@ -49,7 +48,7 @@ private:
 	UINT m_ColorHeight = 0;
 	DXGI_FORMAT m_ColorFormat = DXGI_FORMAT_UNKNOWN;
 
-	ID3D11Texture2D* m_DepthTemp = nullptr;
+	ID3D11Texture2D* m_DepthSourceTex = nullptr;
 	ID3D11ShaderResourceView* m_DepthSrv = nullptr;
 	UINT m_DepthWidth = 0;
 	UINT m_DepthHeight = 0;

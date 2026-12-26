@@ -85,8 +85,45 @@ inline LegStyle LegStyleOfClip(const std::string &clip) {
 
 // The pelvis and legs of a clip on the CS2 bind pose, grounded like ApplyPoseToSkeleton grounds them.
 inline void ClipLegs(const Library &lib, const Clip &clip, float timeSec, LegPose &out) {
-	SampledPose s;
-	SampleClip(clip, timeSec, true, s.pelvisDelta, s.rotDelta, s.dir, &s.groundLift);
+	float rotDelta[kCoreBones][4];
+	float dir[kCoreBones][3];
+	float groundLift = 0.f;
+	const size_t nFrames = clip.FrameCount();
+	const float dur = clip.Duration();
+	if (nFrames == 0 || dur <= 1e-6f) {
+		for (int i = 0; i < 7; ++i) {
+			const int c = kLegCores[i];
+			QuatIdentity(rotDelta[c]);
+			dir[c][0] = dir[c][1] = dir[c][2] = 0.f;
+		}
+	} else {
+		float t = std::fmod(timeSec, dur);
+		if (t < 0.f) t += dur;
+		const float fPos = t * clip.fps;
+		const size_t f0 = std::min<size_t>(size_t(std::floor(fPos)), nFrames - 1);
+		const size_t f1 = std::min<size_t>(f0 + 1, nFrames - 1);
+		const float alpha = std::clamp(fPos - float(f0), 0.f, 1.f);
+		const auto &a = clip.FrameAt(f0);
+		const auto &b = clip.FrameAt(f1);
+		groundLift = a.groundLift + alpha * (b.groundLift - a.groundLift);
+		for (int i = 0; i < 7; ++i) {
+			const int c = kLegCores[i];
+			QuatSlerp(a.rotDelta[c], b.rotDelta[c], alpha, rotDelta[c]);
+			if (kCoreChild[c] >= 0) {
+				float d[3];
+				for (int k = 0; k < 3; ++k) d[k] = a.dir[c][k] + alpha * (b.dir[c][k] - a.dir[c][k]);
+				const float n2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+				if (n2 > 1e-10f) {
+					const float inv = 1.f / std::sqrt(n2);
+					for (int k = 0; k < 3; ++k) dir[c][k] = d[k] * inv;
+				} else {
+					dir[c][0] = dir[c][1] = dir[c][2] = 0.f;
+				}
+			} else {
+				dir[c][0] = dir[c][1] = dir[c][2] = 0.f;
+			}
+		}
+	}
 	const Pose *bind = lib.csBind;
 	Pose world[kCoreBones];
 	float corr[kCoreBones][4];
@@ -100,16 +137,16 @@ inline void ClipLegs(const Library &lib, const Clip &clip, float timeSec, LegPos
 			LocalFromWorld(bind[parent], bind[c], local);
 			ComposePose(world[parent], local, world[c]);
 		}
-		CoreAimCorrection(bind, s.rotDelta, s.dir, c, corr);
+		CoreAimCorrection(bind, rotDelta, dir, c, corr);
 		float q[4];
-		QuatMul(s.rotDelta[c], bind[c].q, q);
+		QuatMul(rotDelta[c], bind[c].q, q);
 		QuatMul(corr[c], q, world[c].q);
 		QuatNorm(world[c].q, world[c].q);
 		for (int k = 0; k < 4; ++k) out.q[i][k] = world[c].q[k];
 	}
 	const float floorZ = std::min(bind[kCoreAnkleL].p[2], bind[kCoreAnkleR].p[2]);
 	const float lowest = std::min(world[kCoreAnkleL].p[2], world[kCoreAnkleR].p[2]);
-	out.pelvisZ = floorZ + std::max(-1.5f, s.groundLift) - lowest;
+	out.pelvisZ = floorZ + std::max(-1.5f, groundLift) - lowest;
 	for (int f = 0; f < 2; ++f) {
 		const Pose &a = world[f == 0 ? kCoreAnkleL : kCoreAnkleR];
 		out.ankle[f][0] = a.p[0];
@@ -355,6 +392,9 @@ struct LegsState {
 	float pelvisXY[2] = {};
 	float ground[2] = {};
 	float normal[2][3] = {{0.f, 0.f, 1.f}, {0.f, 0.f, 1.f}};
+	float originZ = 0.f;
+	float under[2][2] = {};   // where each foot was over the ground last time, world XY
+	bool onGround[2] = {};    // and whether there was ground under it
 	FootLock foot[2];
 	LegPose pose;          // ready to apply: planted feet and ground heights are in it
 	float turn[2] = {};    // how far each planted foot stays behind a turning body, radians
@@ -376,12 +416,15 @@ inline void UpdateLegs(const GaitLibrary &gaits, LegsState &s, const LegsInput &
 		s.time = in.time;
 		s.origin[0] = in.origin[0];
 		s.origin[1] = in.origin[1];
+		s.originZ = in.origin[2];
 		s.duck = in.duck;
 		for (int k = 0; k < 2; ++k) s.pelvisXY[k] = in.pelvisXY[k];
 		return;
 	}
 	if (dt < 1e-5f) return; // paused, or a second look at the same frame
 	s.time = in.time;
+	const float rose = in.origin[2] - s.originZ;
+	s.originZ = in.origin[2];
 	for (int k = 0; k < 2; ++k) {
 		s.origin[k] = in.origin[k];
 		s.velocity[k] += (moved[k] / dt - s.velocity[k]) * Ease(dt, 0.05f);
@@ -401,6 +444,7 @@ inline void UpdateLegs(const GaitLibrary &gaits, LegsState &s, const LegsInput &
 	if (target <= 0.f && s.weight < 0.005f) {
 		s.weight = 0.f;
 		s.foot[0] = s.foot[1] = FootLock{};
+		s.onGround[0] = s.onGround[1] = false;
 		return;
 	}
 
@@ -427,6 +471,8 @@ inline void UpdateLegs(const GaitLibrary &gaits, LegsState &s, const LegsInput &
 		s.turn[f] = s.foot[f].turn;
 
 		float height = 0.f, normal[3] = {0.f, 0.f, 1.f};
+		const bool stood = s.onGround[f];
+		s.onGround[f] = false;
 		if (ground) {
 			const float under[2] = {w[0] + s.foot[f].offset[0], w[1] + s.foot[f].offset[1]};
 			float n[3] = {0.f, 0.f, 1.f};
@@ -435,6 +481,16 @@ inline void UpdateLegs(const GaitLibrary &gaits, LegsState &s, const LegsInput &
 				float yawed[2];
 				RotateXY(-in.yaw, n, yawed);
 				normal[0] = yawed[0]; normal[1] = yawed[1]; normal[2] = n[2];
+				// The height is over the body's own floor, which climbs with it on a ramp and hops up a
+				// stair. Easing alone left the feet behind by that much: over the ground going up, in it
+				// going down. So the known part is followed at once and only the rest is eased.
+				if (in.allow) {
+					if (stood)
+						s.ground[f] -= rose + (n[0] * (under[0] - s.under[f][0]) + n[1] * (under[1] - s.under[f][1])) / n[2];
+					s.under[f][0] = under[0];
+					s.under[f][1] = under[1];
+					s.onGround[f] = true;
+				}
 			} else {
 				height = 0.f;
 			}

@@ -20,6 +20,7 @@
 //   * Picking a player switches the view to first person on them: CS2's own spectate for a living
 //     player, our free cam on the body's eye for a dead one (CS2 refuses to spectate the dead).
 
+#include <cstdint>
 #include <string>
 
 namespace advancedfx { class ICommandArgs; }
@@ -38,6 +39,9 @@ void CustomizeTarget_LevelInit();
 //  "players":[{"controller","pawn","alive","team","slot","name","key","steamId","lastSeen",
 //  "loadout":<BuildCustomizeTargetJson or null>}, ...]} -- T first, then CT, each by name.
 const std::string& CustomizeTarget_StateJson();
+
+// Monotonic revision bumped whenever the published roster/target/loadout state changes.
+uint64_t CustomizeTarget_StateRevision();
 
 // At least one T or CT player to customize. CONFIG greys its button when there is nobody.
 bool CustomizeTarget_Available();

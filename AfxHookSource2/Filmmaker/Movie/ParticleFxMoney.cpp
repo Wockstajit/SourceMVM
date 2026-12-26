@@ -31,6 +31,7 @@
 #include "FxAlign.h"                       // FxAlign_Enabled (weapon_fire window arming)
 #include "RagdollBodies.h"                 // PawnOfUser
 #include "../../ClientEntitySystem.h"      // CEntityInstance: the victim's render eye
+#include "../../GameEvents.h"              // dispatch-scoped KV3->JSON cache
 #include "../Debug/MvmDebugLog.h" // MvmDebugLog_* (thread-safe flight recorder)
 #include "../Platform/JsonParser.h"
 #include "../Environment/EnvironmentVfxLighting.h"
@@ -50,6 +51,12 @@
 namespace Filmmaker {
 namespace fx {
 
+// Lock-free atomic mirrors defined in ParticleFx.cpp.
+bool IsFxEnabledFast();
+bool IsFlashbangOnFast();
+bool IsMoneyHeadshotActiveFast();
+void NoteFlashbangQueuedFast();
+
 std::atomic<int> g_helmetMoneyTick{ -1000 };
 
 namespace {
@@ -58,6 +65,7 @@ namespace {
 struct PendingMoneyShot { int userid = 0; int tick = -1; unsigned long long wallMs = 0; };
 std::mutex g_moneyShotMx;
 std::vector<PendingMoneyShot> g_moneyShots;
+std::atomic<bool> g_hasPendingMoneyShots{ false };
 // A seek replays the events it skips over: those are not hits on screen now (same rule as the
 // flashbang detonations, ParticleFxFlashbang.cpp).
 constexpr int kMoneyStaleTicks = 8;
@@ -150,11 +158,7 @@ struct MoneyHeadshotGateEvent {
 	unsigned long long signature = 0;
 };
 
-bool GameEventIsValidMoneyHeadshot(SOURCESDK::CS2::CGameEvent* event, const char* name, MoneyHeadshotGateEvent& out) {
-	JsonValue root;
-	if (!GameEventDataToJson(event, root))
-		return false;
-
+bool GameEventIsValidMoneyHeadshotFromJson(const JsonValue& root, const char* name, MoneyHeadshotGateEvent& out) {
 	out.userid = JsonEventInt(root, "userid");
 	out.attacker = JsonEventInt(root, "attacker");
 	if (out.userid <= 0 || out.attacker <= 0 || out.userid == out.attacker)
@@ -195,16 +199,20 @@ bool IsMoneyHeadshotCandidateLower(const char* n) {
 }
 
 void MoneyShot_PumpMainThread() {
+	if (!g_hasPendingMoneyShots.load(std::memory_order_acquire))
+		return;
 	std::vector<PendingMoneyShot> pending;
 	{
 		std::lock_guard<std::mutex> lock(g_moneyShotMx);
-		if (g_moneyShots.empty()) return;
+		if (g_moneyShots.empty()) {
+			g_hasPendingMoneyShots.store(false, std::memory_order_release);
+			return;
+		}
 		pending.swap(g_moneyShots);
+		g_hasPendingMoneyShots.store(false, std::memory_order_release);
 	}
-	{
-		std::lock_guard<std::mutex> lock(g_mx);
-		if (!g_enabled || !g_moneyHeadshot) return;
-	}
+	if (!IsMoneyHeadshotActiveFast())
+		return;
 	const int tickNow = g_demoTickNow.load(std::memory_order_relaxed);
 	const int helmetTick = g_helmetMoneyTick.load(std::memory_order_relaxed);
 	const unsigned long long now = GetTickCount64();
@@ -239,34 +247,63 @@ void ParticleFx_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
 	if (!event)
 		return;
 	const char* name = event->GetName();
-	if (!name)
+	if (!name || !*name)
 		return;
+
+	// Parse KV3 -> JSON at most once per event (reusing GameEvents' dispatch-scoped cache).
+	bool triedLocalParse = false;
+	const JsonValue* cachedData = nullptr;
+	JsonValue localData;
+	auto getData = [&]() -> const JsonValue* {
+		if (!cachedData && !triedLocalParse) {
+			cachedData = AfxGameEvent_GetParsedJson(event);
+			if (!cachedData) {
+				triedLocalParse = true;
+				if (GameEventDataToJson(event, localData))
+					cachedData = &localData;
+			}
+		}
+		return cachedData;
+	};
+
 	if (Environment::IsVfxLightingEvent(name)) {
-		JsonValue data;
-		if (GameEventDataToJson(event,data)) Environment::OnVfxLightingEvent(name,data);
+		if (const JsonValue* data = getData())
+			Environment::OnVfxLightingEvent(name, *data);
 	}
-    if (!_stricmp(name,"hegrenade_detonate") || !_stricmp(name,"flashbang_detonate")) {
-        JsonValue data;const JsonValue *x,*y,*z;
-        if(GameEventDataToJson(event,data)&&(x=data.Find("x"))&&(y=data.Find("y"))&&(z=data.Find("z"))){
-            const auto id=data.Find("entityid");
-            NativeLightFx_OnDetonate(!_stricmp(name,"flashbang_detonate"),id?int(id->AsNumber(-1)):-1,
-                float(x->AsNumber(0)),float(y->AsNumber(0)),float(z->AsNumber(0)));
-        }
-    }
-	if (0 == _stricmp(name, "flashbang_detonate")) {
-		JsonValue data;
-		const JsonValue *x, *y, *z;
-		if (GameEventDataToJson(event, data) && (x = data.Find("x")) && (y = data.Find("y")) && (z = data.Find("z")))
-			FlashbangFx_OnDetonate((float)x->AsNumber(0), (float)y->AsNumber(0), (float)z->AsNumber(0));
+
+	const bool isFlash = (0 == _stricmp(name, "flashbang_detonate"));
+	const bool isHe = (!isFlash && 0 == _stricmp(name, "hegrenade_detonate"));
+	if (isFlash || isHe) {
+		const bool wantNativeLight = IsFxEnabledFast()
+			&& (isFlash ? g_flashLights.load(std::memory_order_relaxed) : g_heLights.load(std::memory_order_relaxed));
+		const bool wantFlashFx = isFlash && IsFlashbangOnFast();
+		if (wantNativeLight || wantFlashFx) {
+			const JsonValue* data = getData();
+			const JsonValue *x = data ? data->Find("x") : nullptr;
+			const JsonValue *y = data ? data->Find("y") : nullptr;
+			const JsonValue *z = data ? data->Find("z") : nullptr;
+			if (x && y && z) {
+				const float fx = float(x->AsNumber(0));
+				const float fy = float(y->AsNumber(0));
+				const float fz = float(z->AsNumber(0));
+				if (wantNativeLight) {
+					const auto id = data->Find("entityid");
+					NativeLightFx_OnDetonate(isFlash, id ? int(id->AsNumber(-1)) : -1, fx, fy, fz);
+				}
+				if (wantFlashFx) {
+					NoteFlashbangQueuedFast();
+					FlashbangFx_OnDetonate(fx, fy, fz);
+				}
+			}
+		}
 	}
 
 	// FxDebugHud + FxAlign: only the spectated POV player's weapon_fire should drive the
 	// squares / attribute alignment samples, so the fire tick is tracked while either is on.
 	if ((g_debugHudEnabled.load(std::memory_order_relaxed) || FxAlign_Enabled())
 		&& 0 == _stricmp(name, "weapon_fire")) {
-		JsonValue root;
-		if (GameEventDataToJson(event, root)) {
-			const int uid = JsonEventInt(root, "userid");
+		if (const JsonValue* root = getData()) {
+			const int uid = JsonEventInt(*root, "userid");
 			const int watched = g_watchedUserId.load(std::memory_order_relaxed);
 			if (watched >= 0 && uid == watched) {
 				const int tick = g_demoTickNow.load(std::memory_order_relaxed);
@@ -279,16 +316,16 @@ void ParticleFx_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
 		}
 	}
 
-	{
-		std::lock_guard<std::mutex> lock(g_mx);
-		if (!g_enabled || !g_moneyHeadshot)
-			return;
-	}
+	if (!IsMoneyHeadshotActiveFast())
+		return;
 	if (0 != _stricmp(name, "player_hurt") && 0 != _stricmp(name, "player_death"))
 		return;
 
+	const JsonValue* root = getData();
+	if (!root)
+		return;
 	MoneyHeadshotGateEvent gate;
-	if (!GameEventIsValidMoneyHeadshot(event, name, gate))
+	if (!GameEventIsValidMoneyHeadshotFromJson(*root, name, gate))
 		return;
 	if (MoneyHeadshotEventIsDuplicate(gate.signature))
 		return;
@@ -298,6 +335,7 @@ void ParticleFx_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
 		std::lock_guard<std::mutex> lock(g_moneyShotMx);
 		if (g_moneyShots.size() >= 16) g_moneyShots.erase(g_moneyShots.begin());
 		g_moneyShots.push_back({ gate.userid, g_demoTickNow.load(std::memory_order_relaxed), GetTickCount64() });
+		g_hasPendingMoneyShots.store(true, std::memory_order_release);
 	}
 
 	// Debug breadcrumb only: the swap itself is no longer event-gated (headshot particles

@@ -46,6 +46,81 @@ void ResolveOwner(CEntityInstance* entity, int& ownerIndex, std::string& ownerNa
 		ownerName = owner->IsPlayerPawn() ? "Player pawn" : "Entity";
 }
 
+// Every player, or every weapon and the C4, in the world now. No attach points: the caller looks
+// those up for the rows it keeps.
+std::vector<FollowTargetCandidate> FindTargets(FollowTargetType type, const FollowVec3& from) {
+	std::vector<FollowTargetCandidate> out;
+	if (type == FollowTargetType::Grenade || !g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex)
+		return out;
+
+	const int highest = GetHighestEntityIndex();
+	const int startIndex = (type == FollowTargetType::Player) ? 1 : 0;
+	const int endIndex = (type == FollowTargetType::Player) ? (std::min)(64, highest) : highest;
+	for (int i = startIndex; i <= endIndex; ++i) {
+		CEntityInstance* entity = EntityAt(i);
+		if (!entity) continue;
+
+		FollowTargetCandidate candidate;
+		CEntityInstance* target = entity;
+		if (type == FollowTargetType::Player) {
+			if (!entity->IsPlayerController()) continue;
+			const auto pawnHandle = entity->GetPlayerPawnHandle();
+			if (!pawnHandle.IsValid()) continue;
+			target = EntityAt(pawnHandle.GetEntryIndex());
+			if (!target || !target->IsPlayerPawn()) continue;
+			candidate.entityIndex = pawnHandle.GetEntryIndex();
+			const char* playerName = entity->GetPlayerName();
+			candidate.name = playerName && *playerName ? playerName : "Player";
+			candidate.team = target->GetTeam();
+			candidate.alive = target->GetHealth() > 0;
+			candidate.status = candidate.alive ? "alive" : "dead";
+		} else { // Weapon: dropped + held weapons and the C4
+			// Classify and name off the DESIGNER class ("weapon_ak47"): the client class is
+			// "C_CSWeaponBaseGun" for nearly every gun, which named most of this list
+			// "CSWeaponBaseGun". Falls back to the client class when the designer name is missing.
+			const char* designerRaw = entity->GetClassName();
+			const char* clsRaw = (designerRaw && *designerRaw) ? designerRaw : entity->GetClientClassName();
+			if (!IsWeaponOrBombCStr(clsRaw)) continue;
+			const std::string cls = clsRaw ? clsRaw : "";
+			candidate.entityIndex = i;
+			candidate.className = cls;
+			candidate.isWeapon = IsWeaponClassCStr(clsRaw);
+			candidate.isBomb = IsBombClassCStr(clsRaw);
+			ResolveOwner(entity, candidate.ownerIndex, candidate.ownerName, candidate.team);
+			candidate.held = candidate.ownerIndex >= 0;
+			candidate.dropped = !candidate.held;
+			if (candidate.held) {
+				if (CEntityInstance* ownerPawn = EntityAt(candidate.ownerIndex)) {
+					const auto active = ownerPawn->GetActiveWeaponHandle();
+					candidate.current = active.IsValid() && active.GetEntryIndex() == i;
+				}
+			}
+			candidate.name = candidate.isBomb ? "C4" : (cls.empty() ? "Weapon" : PrettyWeaponName(cls));
+			candidate.alive = true;
+			if (candidate.held)
+				candidate.status = std::string(candidate.current ? "current · " : "inventory · ")
+					+ (candidate.isBomb ? "C4 carried by " : "held by ")
+					+ (candidate.ownerName.empty() ? "player" : candidate.ownerName);
+			else
+				candidate.status = candidate.isBomb ? "C4 on the ground" : "dropped on floor";
+		}
+
+		FollowVec3 position;
+		if (type == FollowTargetType::Player) {
+			float eye[3] = {};
+			target->GetRenderEyeOrigin(eye);
+			position = FollowVec3{ eye[0], eye[1], eye[2] };
+		} else if (!ReadOrigin(target, position)) {
+			continue;
+		}
+		candidate.distance = FollowDistance(from, position);
+		const auto handle = target->GetHandle();
+		candidate.handle = handle.IsValid() ? (uint64_t)(uint32_t)handle.ToInt() : 0;
+		out.push_back(candidate);
+	}
+	return out;
+}
+
 } // namespace
 
 // The grenades come from the shared index (GrenadeIndex_Update, FollowTargetProviders.h) -- the
@@ -67,10 +142,10 @@ void FollowCamera::UpdateGrenadeCache() const {
 }
 
 std::vector<FollowTargetCandidate> FollowCamera::Candidates() const {
-	std::vector<FollowTargetCandidate> out;
-	if (!g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex)
-		return out;
+	return CandidatesImpl(m_state.mode == FollowMode::Attach);
+}
 
+std::vector<FollowTargetCandidate> FollowCamera::CandidatesImpl(bool includeAttachPoints) const {
 	// Distance is measured from the LIVE view (where the operator is flying / looking), not the
 	// placed lock-on camera -- so "Select Nearest" picks the target nearest the current shot and
 	// the list readout reflects how close the operator is. Falls back to the placed camera only
@@ -83,6 +158,8 @@ std::vector<FollowTargetCandidate> FollowCamera::Candidates() const {
 			reference = FollowVec3{ vpos[0], vpos[1], vpos[2] };
 	}
 
+	std::vector<FollowTargetCandidate> out;
+	if (!g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex) return out;
 	if (m_state.targetType == FollowTargetType::Grenade) {
 		UpdateGrenadeCache();
 		int currentTick = 0;
@@ -107,13 +184,14 @@ std::vector<FollowTargetCandidate> FollowCamera::Candidates() const {
 			candidate.status = record.active ? "active projectile" : "recorded nearby";
 			candidate.alive = record.active;
 			if (record.active) {
-				CEntityInstance* grenade = EntityAt(record.entityIndex);
-				candidate.attachPoints = AvailableAttachPoints(grenade, FollowTargetType::Grenade, false, false);
-				candidate.attachments = AttachPointIds(candidate.attachPoints);
+				if (includeAttachPoints) {
+					candidate.attachPoints = AttachPointsOf(record.entityIndex, FollowTargetType::Grenade);
+					candidate.attachments = AttachPointIds(candidate.attachPoints);
+				}
 				FollowVec3 position;
-				if (ReadOrigin(grenade, position))
+				if (ReadOrigin(EntityAt(record.entityIndex), position))
 					candidate.distance = FollowDistance(reference, position);
-			} else {
+			} else if (includeAttachPoints) {
 				candidate.attachPoints.push_back(MakeAttachPoint("entity", "Entity", "entity", true, 0, "recorded-grenade"));
 				candidate.attachments = AttachPointIds(candidate.attachPoints);
 			}
@@ -126,75 +204,9 @@ std::vector<FollowTargetCandidate> FollowCamera::Candidates() const {
 		return out;
 	}
 
-	for (int i = 0; i <= GetHighestEntityIndex(); ++i) {
-		CEntityInstance* entity = EntityAt(i);
-		if (!entity) continue;
-
-		FollowTargetCandidate candidate;
-		CEntityInstance* target = entity;
-		if (m_state.targetType == FollowTargetType::Player) {
-			if (!entity->IsPlayerController()) continue;
-			const auto pawnHandle = entity->GetPlayerPawnHandle();
-			if (!pawnHandle.IsValid()) continue;
-			target = EntityAt(pawnHandle.GetEntryIndex());
-			if (!target || !target->IsPlayerPawn()) continue;
-			candidate.entityIndex = pawnHandle.GetEntryIndex();
-			const char* playerName = entity->GetPlayerName();
-			candidate.name = playerName && *playerName ? playerName : "Player";
-			candidate.team = target->GetTeam();
-			candidate.alive = target->GetHealth() > 0;
-			candidate.status = candidate.alive ? "alive" : "dead";
-			if (m_state.mode == FollowMode::Attach) {
-				candidate.attachPoints = AvailableAttachPoints(target, FollowTargetType::Player, false, false);
-				candidate.attachments = AttachPointIds(candidate.attachPoints);
-			}
-		} else { // Weapon: dropped + held weapons and the C4
-			// Classify and name off the DESIGNER class ("weapon_ak47"): the client class is
-			// "C_CSWeaponBaseGun" for nearly every gun, which named most of this list
-			// "CSWeaponBaseGun". Falls back to the client class when the designer name is missing.
-			const std::string designer = DesignerClass(entity);
-			const std::string cls = designer.empty() ? EntityClass(entity) : designer;
-			if (!IsWeaponOrBomb(cls)) continue;
-			candidate.entityIndex = i;
-			candidate.className = cls;
-			candidate.isWeapon = IsWeaponClass(cls);
-			candidate.isBomb = IsBombClass(cls);
-			ResolveOwner(entity, candidate.ownerIndex, candidate.ownerName, candidate.team);
-			candidate.held = candidate.ownerIndex >= 0;
-			candidate.dropped = !candidate.held;
-			if (candidate.held) {
-				if (CEntityInstance* ownerPawn = EntityAt(candidate.ownerIndex)) {
-					const auto active = ownerPawn->GetActiveWeaponHandle();
-					candidate.current = active.IsValid() && active.GetEntryIndex() == i;
-				}
-			}
-			candidate.name = candidate.isBomb ? "C4" : (cls.empty() ? "Weapon" : PrettyWeaponName(cls));
-			candidate.alive = true;
-			if (candidate.held)
-				candidate.status = std::string(candidate.current ? "current · " : "inventory · ")
-					+ (candidate.isBomb ? "C4 carried by " : "held by ")
-					+ (candidate.ownerName.empty() ? "player" : candidate.ownerName);
-			else
-				candidate.status = candidate.isBomb ? "C4 on the ground" : "dropped on floor";
-			if (m_state.mode == FollowMode::Attach) {
-				candidate.attachPoints = AvailableAttachPoints(entity, FollowTargetType::Weapon, candidate.isWeapon, candidate.isBomb);
-				candidate.attachments = AttachPointIds(candidate.attachPoints);
-			}
-		}
-
-		FollowVec3 position;
-		if (m_state.targetType == FollowTargetType::Player) {
-			float eye[3] = {};
-			target->GetRenderEyeOrigin(eye);
-			position = FollowVec3{ eye[0], eye[1], eye[2] };
-		} else if (!ReadOrigin(target, position)) {
-			continue;
-		}
-		candidate.distance = FollowDistance(reference, position);
-		const auto handle = target->GetHandle();
-		candidate.handle = handle.IsValid() ? (uint64_t)(uint32_t)handle.ToInt() : 0;
-		out.push_back(candidate);
-	}
+	// Query targets without per-entity attachment lookups first so filtered-out weapons never
+	// pay for repeated LookupAttachment calls.
+	out = FindTargets(m_state.targetType, reference);
 
 	// Weapon list: keep it to the player being watched. The scan above walks the WHOLE entity
 	// list, so on a full server it returns every gun in the round -- dozens of entries, capped at
@@ -240,31 +252,22 @@ std::vector<FollowTargetCandidate> FollowCamera::Candidates() const {
 		if (a.held != b.held) return a.held;
 		return a.distance < b.distance;
 	});
+	if (includeAttachPoints) {
+		for (auto& c : out) {
+			c.attachPoints = AttachPointsOf(c.entityIndex, m_state.targetType);
+			c.attachments = AttachPointIds(c.attachPoints);
+		}
+	}
 	return out;
 }
 
 std::vector<FollowTargetCandidate> FollowCamera::Players() const {
-	std::vector<FollowTargetCandidate> out;
-	if (!g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex) return out;
+	FollowVec3 reference = m_state.cameraPosition;
 	double pos[3] = {}, ang[3] = {}, fov = 90.0;
 	CameraBridge_GetCurrentCamera(pos, ang, fov);
-	const FollowVec3 reference{ pos[0], pos[1], pos[2] };
-	for (int i = 0; i <= GetHighestEntityIndex(); ++i) {
-		CEntityInstance* controller = EntityAt(i);
-		if (!controller || !controller->IsPlayerController()) continue;
-		const auto pawnHandle = controller->GetPlayerPawnHandle();
-		if (!pawnHandle.IsValid()) continue;
-		CEntityInstance* pawn = EntityAt(pawnHandle.GetEntryIndex());
-		if (!pawn || !pawn->IsPlayerPawn()) continue;
-		FollowTargetCandidate c;
-		c.entityIndex = pawnHandle.GetEntryIndex();
-		const char* name = controller->GetPlayerName();
-		c.name = name && *name ? name : "Player";
-		c.team = pawn->GetTeam(); c.alive = pawn->GetHealth() > 0;
-		float eye[3] = {}; pawn->GetRenderEyeOrigin(eye);
-		c.distance = FollowDistance(reference, FollowVec3{ eye[0], eye[1], eye[2] });
-		out.push_back(std::move(c));
-	}
+	if (std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2]))
+		reference = FollowVec3{ pos[0], pos[1], pos[2] };
+	std::vector<FollowTargetCandidate> out = FindTargets(FollowTargetType::Player, reference);
 	std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.distance < b.distance; });
 	return out;
 }
@@ -302,7 +305,7 @@ bool FollowCamera::SelectCandidate(const FollowTargetCandidate& candidate) {
 }
 
 bool FollowCamera::SelectNearest() {
-	auto candidates = Candidates();
+	auto candidates = CandidatesImpl(false);
 	if (candidates.empty()) {
 		advancedfx::Warning("[followcam] no %s target found.\n", FollowTargetTypeName(m_state.targetType));
 		return false;
@@ -316,7 +319,7 @@ bool FollowCamera::SelectNearest() {
 }
 
 bool FollowCamera::SelectEntity(int entityIndex) {
-	auto candidates = Candidates();
+	auto candidates = CandidatesImpl(false);
 	for (const auto& candidate : candidates)
 		if (candidate.entityIndex == entityIndex)
 			return SelectCandidate(candidate);

@@ -112,14 +112,24 @@ R"CMJS(
     badge.SetPanelEvent('onactivate', function () { C.sound(); C.cmd('hctracker'); });
     C.badge = badge;
     // Its real width once laid out (the eye image and the wordmark), then kept there.
+    // Only writes style.marginLeft on change, and backs off to 1 Hz once settled so it never
+    // dirties Panorama layout at 10 Hz during gameplay.
+    var lastBadgeX = -1, badgeSettled = 0;
     (function placeBadge() {
       if (!badge.IsValid()) return;
       var w = (badge.actuallayoutwidth || 0) / (badge.actualuiscale_x || 1);
       if (w > 0) {
         C.badgeSlot = mvmHeaderSlot(1, w, mvmHeaderBarWidth(root));
-        badge.style.marginLeft = Math.round(C.badgeSlot.x) + 'px';
+        var x = Math.round(C.badgeSlot.x);
+        if (x !== lastBadgeX) {
+          lastBadgeX = x;
+          badgeSettled = 0;
+          badge.style.marginLeft = x + 'px';
+        } else if (badgeSettled < 2) {
+          ++badgeSettled;
+        }
       }
-      $.Schedule(0.1, placeBadge);
+      $.Schedule(badgeSettled >= 2 ? 1.0 : 0.1, placeBadge);
     })();
   }
 
@@ -165,7 +175,7 @@ R"CMJS(
     var open = menu.BHasClass('mainmenu-content--open');
     if (bug.visible === open) bug.visible = !open;
     applySide(sidebarOpenNow());
-    $.Schedule(0.1, watchLayers);
+    $.Schedule(0.25, watchLayers);
   })();
   function applySide(sideOpen) {
     if (!bug.IsValid()) return;
@@ -619,21 +629,33 @@ R"CMJS(
     fill(); place(); drop.visible = true;
   }
   function hide() { if (drop && drop.IsValid()) drop.visible = false; }
-  // Hover opens it, polled the way CS2 polls its own friends bar (BHasHoverStyle, mainmenu.js):
-  // mouse-over/out events fire unevenly across child panels and the gap under the badge. It stays
-  // open while the badge OR the dropdown is hovered, with a short grace to cross the gap.
-  var lastHover = 0, GRACE_MS = 350, pinned = false;
-  (function watchHover() {
-    if (!badge.IsValid()) return;
+  // Hover opens it, polled ONLY while hovered, dropdown open, or pinned (0 Hz while idle):
+  // badge onmouseover / C.hcPin(true) wakes the watcher, which stops rescheduling once hidden.
+  var lastHover = 0, GRACE_MS = 350, pinned = false, hoverWatching = false;
+  function watchHover() {
+    if (!badge.IsValid()) { hoverWatching = false; return; }
     var hovered = !C.sidebarOpen && (pinned || badge.BHasHoverStyle() || !!(drop && drop.IsValid() && drop.visible && drop.BHasHoverStyle()));
     var now = Date.now();
     if (hovered) { lastHover = now; if (!drop || !drop.IsValid() || !drop.visible) show(); }
     else if (drop && drop.IsValid() && drop.visible && (C.sidebarOpen || now - lastHover > GRACE_MS)) hide();
-    $.Schedule(0.05, watchHover);
-  })();
-  C.hcHover = function (on, force) { if (force) hide(); };
+    if (hovered || (drop && drop.IsValid() && drop.visible)) {
+      $.Schedule(0.05, watchHover);
+    } else {
+      hoverWatching = false;
+    }
+  }
+  function startHoverWatch() {
+    if (!hoverWatching && badge.IsValid()) {
+      hoverWatching = true;
+      watchHover();
+    }
+  }
+  C.hcHover = function (on, force) {
+    if (force) { hide(); return; }
+    if (on) { lastHover = Date.now(); startHoverWatch(); }
+  };
   // Live checks without a mouse (synthetic input never reaches Panorama): hold it open, report hover.
-  C.hcPin = function (on) { pinned = !!on; };
+  C.hcPin = function (on) { pinned = !!on; if (pinned) startHoverWatch(); };
   C.hcHoverState = function () {
     return 'badgeHover=' + badge.BHasHoverStyle() + ' dropOpen=' + !!(drop && drop.IsValid() && drop.visible);
   };

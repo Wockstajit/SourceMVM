@@ -18,6 +18,9 @@ const wchar_t * AfxStreams_GetTakeDir();
 bool AfxStreams_RecordingCapturesAfterUi();
 
 void AfxStreams_ShutDown();
+// True while one or more stopped CAfxCapture encoder threads are still flushing/closing their
+// output streams asynchronously (non-blocking shutdown off the render thread).
+bool AfxStreams_HasPendingCaptureFinalization();
 
 // What the D3D detours themselves cost in the latest sampled frame, in wall milliseconds, EXCLUDING the native
 // calls they forward to. `mirv_filmmaker health` prints it so a frame-rate complaint can be

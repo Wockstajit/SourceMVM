@@ -226,6 +226,7 @@ interface Window {
     exportBlenderTake: (request: BlenderTakeRequest) => Promise<string>;
     onBlenderExportProgress: (callback: (message: string) => void) => () => void;
     launchCs2: (settings: LauncherSettings) => Promise<{ ok: boolean; output?: string; processId?: number }>;
+    onCs2StateChanged: (callback: (status: { running: boolean }) => void) => () => void;
     onCs2StartupExit: (callback: (status: { message: string }) => void) => () => void;
     getIntroVideoUrl: () => Promise<string>;
     getUpdateStatus: () => Promise<UpdateStatus>;
@@ -242,7 +243,7 @@ interface Window {
     getPayloadStatus: () => Promise<PayloadLocalStatus>;
     checkPayload: () => Promise<PayloadCheck>;
     installPayload: (only?: string[]) => Promise<PayloadCheck>;
-    getDlssStatus: () => Promise<DlssStatus>;
+    getDlssStatus: (options?: { includeReshade?: boolean }) => Promise<DlssStatus>;
     chooseDlssPayload: () => Promise<string>;
     chooseReShade: () => Promise<string>;
     installDlss: (options: { payloadDir?: string; reshadePath?: string; variant?: string }) => Promise<DlssStatus & { error?: string; code?: string }>;

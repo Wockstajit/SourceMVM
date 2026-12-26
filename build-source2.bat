@@ -80,40 +80,49 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [5/8] Building demo helpers ^(info + legacy repair + scrub keyframes + CS:GO port^)...
+echo [5/8] Building demo helpers ^(legacy repair + CS:GO port; CMake builds info/smoke/keyframes^)...
 where go >nul 2>nul
 if errorlevel 1 (
     echo   WARNING: 'go' not on PATH - demo helpers NOT rebuilt. Install Go ^(https://go.dev/dl/^).
 ) else (
+    REM CMake step 4 already builds and installs FilmmakerDemoInfo.exe, BlenderSmokeDemo.exe,
+    REM and FilmmakerDemoKeyframes.exe. Only build them here as a fallback if missing, and
+    REM never rmdir FilmmakerDemoInfo\ (which would wipe BlenderSmokeDemo.exe).
     set "FM_HELPER_DIR=%FM_STAGE_ROOT%\bin\x64\FilmmakerDemoInfo"
-    if exist "!FM_HELPER_DIR!" rmdir /s /q "!FM_HELPER_DIR!"
-    mkdir "!FM_HELPER_DIR!"
-    pushd "%~dp0FilmmakerDemoInfoGo"
-    go build -o "!FM_HELPER_DIR!\FilmmakerDemoInfo.exe" .
-    if errorlevel 1 echo   WARNING: helper failed to build - demo names/sides/MVPs unavailable.
-    popd
+    if not exist "!FM_HELPER_DIR!" mkdir "!FM_HELPER_DIR!"
+    if not exist "!FM_HELPER_DIR!\FilmmakerDemoInfo.exe" (
+        pushd "%~dp0FilmmakerDemoInfoGo"
+        go build -ldflags "-s -w" -o "!FM_HELPER_DIR!\FilmmakerDemoInfo.exe" .
+        if errorlevel 1 echo   WARNING: helper failed to build - demo names/sides/MVPs unavailable.
+        popd
+    )
+    if not exist "!FM_HELPER_DIR!\BlenderSmokeDemo.exe" (
+        pushd "%~dp0FilmmakerDemoInfoGo"
+        go build -ldflags "-s -w" -o "!FM_HELPER_DIR!\BlenderSmokeDemo.exe" ./blendersmoke
+        if errorlevel 1 echo   WARNING: Blender smoke helper failed to build - editable Blender smoke unavailable.
+        popd
+    )
 
     set "FM_REPAIR_DIR=%FM_STAGE_ROOT%\bin\x64\FilmmakerDemoRepair"
-    if exist "!FM_REPAIR_DIR!" rmdir /s /q "!FM_REPAIR_DIR!"
-    mkdir "!FM_REPAIR_DIR!"
+    if not exist "!FM_REPAIR_DIR!" mkdir "!FM_REPAIR_DIR!"
     pushd "%~dp0FilmmakerDemoRepairGo"
-    go build -o "!FM_REPAIR_DIR!\FilmmakerDemoRepair.exe" .
+    go build -ldflags "-s -w" -o "!FM_REPAIR_DIR!\FilmmakerDemoRepair.exe" .
     if errorlevel 1 echo   WARNING: repair helper failed to build - affected legacy demos play unrepaired.
     popd
 
     set "FM_KEYFRAMES_DIR=%FM_STAGE_ROOT%\bin\x64\FilmmakerDemoKeyframes"
-    if exist "!FM_KEYFRAMES_DIR!" rmdir /s /q "!FM_KEYFRAMES_DIR!"
-    mkdir "!FM_KEYFRAMES_DIR!"
-    pushd "%~dp0FilmmakerDemoKeyframesGo"
-    go build -o "!FM_KEYFRAMES_DIR!\FilmmakerDemoKeyframes.exe" .
-    if errorlevel 1 echo   WARNING: keyframes helper failed to build - backward seeks stay slow.
-    popd
+    if not exist "!FM_KEYFRAMES_DIR!" mkdir "!FM_KEYFRAMES_DIR!"
+    if not exist "!FM_KEYFRAMES_DIR!\FilmmakerDemoKeyframes.exe" (
+        pushd "%~dp0FilmmakerDemoKeyframesGo"
+        go build -ldflags "-s -w" -o "!FM_KEYFRAMES_DIR!\FilmmakerDemoKeyframes.exe" .
+        if errorlevel 1 echo   WARNING: keyframes helper failed to build - backward seeks stay slow.
+        popd
+    )
 
     set "FM_CSGOPORT_DIR=%FM_STAGE_ROOT%\bin\x64\FilmmakerDemoCsgoPort"
-    if exist "!FM_CSGOPORT_DIR!" rmdir /s /q "!FM_CSGOPORT_DIR!"
-    mkdir "!FM_CSGOPORT_DIR!"
+    if not exist "!FM_CSGOPORT_DIR!" mkdir "!FM_CSGOPORT_DIR!"
     pushd "%~dp0FilmmakerDemoCsgoPortGo"
-    go build -ldflags "-X google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=ignore" -o "!FM_CSGOPORT_DIR!\FilmmakerDemoCsgoPort.exe" .
+    go build -ldflags "-s -w -X google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=ignore" -o "!FM_CSGOPORT_DIR!\FilmmakerDemoCsgoPort.exe" .
     if errorlevel 1 echo   WARNING: CS:GO port helper failed to build - CS:GO demo porting unavailable.
     popd
 )

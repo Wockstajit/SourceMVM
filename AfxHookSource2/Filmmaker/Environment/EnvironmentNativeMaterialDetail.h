@@ -88,6 +88,19 @@ constexpr GUID SparseClusterShaderTag={0x4ac1e69b,0x03cf,0x4eb0,{0x95,0x6d,0x81,
 constexpr GUID ScaledColorCodeTag={0x2b8f6e1d,0x91c4,0x4d27,{0xa6,0x3e,0x5f,0x0b,0x72,0xd9,0x14,0xc8}};
 constexpr GUID ScaledColorShaderTag={0x8d71a2c5,0x3f0e,0x4b9a,{0x8e,0x52,0x16,0xc7,0xa4,0x3b,0x90,0x6f}};
 constexpr GUID ScaledColorWantedTag={0x5e9c0a47,0xd2b3,0x4f18,{0xb4,0x0d,0x7a,0x61,0xe8,0x25,0xc3,0x9e}};
+// Lazy fallback bytecode tags: avoid eager driver compilation of NativeAtmosphere (4 variants)
+// and Coverage/BlackCoverage (2 variants) when DynamicIrradiance already covers live lighting,
+// while guaranteeing on-demand creation if a draw ever falls back or runs bindingCheck/replay.
+constexpr GUID LazyAtmosphereCodeTag={0x7a2f4b18,0x39e4,0x4c11,{0x8b,0x5a,0x11,0xe9,0x4c,0x20,0x71,0x3d}};
+constexpr GUID LazyCoverageSourceTag={0x4c91e6b2,0x82a7,0x4f03,{0x9d,0x14,0x5e,0x38,0xa2,0x6c,0x09,0xfa}};
+constexpr GUID LazyCoverageFlagsTag={0x93d4a7c1,0x50b8,0x4e62,{0xa1,0x73,0x6f,0x42,0xc8,0x15,0xbe,0x04}};
+// Vertex shader family classification cached in COM private data (immune to raw-pointer ABA).
+constexpr GUID VsClassTag={0x6f18c3a9,0x24d5,0x49e7,{0x84,0x2c,0x7d,0x91,0x3e,0x5a,0x0b,0x86}};
+inline constexpr uint8_t VsClassCharacter=1u<<0;
+inline constexpr uint8_t VsClassEffects=1u<<1;
+inline constexpr uint8_t VsClassUnlitGeneric=1u<<2;
+inline constexpr uint8_t VsClassSpritecard=1u<<3;
+inline constexpr uint8_t VsClassComputed=1u<<7;
 struct Sun {float direction[4]{},radiance[4]{};};
 inline std::map<uint64_t,std::vector<uint8_t>>& programRecord(){static std::map<uint64_t,std::vector<uint8_t>> record;return record;}
 inline std::mutex& programRecordMutex(){static std::mutex lock;return lock;}
@@ -125,6 +138,7 @@ struct SharedLightingCopy {UINT offset,bytes;ID3D11Buffer* source;};
 struct SharedLightingBuffer {
     ComPtr<ID3D11Buffer> raw,constants;
     std::vector<uint8_t> key;
+    uint64_t keyHash=0;
 };
 struct State {
     ConstantPatchBatch constantPatches;
@@ -132,8 +146,16 @@ struct State {
     std::vector<SharedLightingBuffer> sharedLightingPool;
     std::vector<ConstantPatchBatch::Range> lightingCovered;
     std::vector<uint8_t> lightingKey;
+    std::vector<uint8_t> sharedLightingStaging;
     unsigned sharedLightingUsed=0;
     ComPtr<ID3D11Buffer> previousSharedLighting;bool sharedLightingActive=false;
+    ComPtr<ID3D11Buffer> unlitCardConstants;float unlitCardLast[2]{-1.f,-1.f};
+    std::vector<std::pair<D3D11_BLEND_DESC,ComPtr<ID3D11BlendState>>> unlitCardBlends;
+    Matrix frameInvWorldToClip{};bool frameHasInvWorldToClip=false;
+    Vec3 frameSunDir{},frameSunRadiance{};
+    std::array<float,12> frameAmbient{};
+    std::array<float,16> frameFilterRows{};
+    unsigned idleFrames=0;
     bool wanted=false,requested=false,active=false,captured=false,postActive=false,toned=false;
     // Live lighting: the engine's own draw is lit with our inputs in place, no replay.
     bool live=false;
@@ -196,7 +218,12 @@ struct State {
     std::array<float,4> sharedAoRow{};
     ComPtr<ID3D11ShaderResourceView> proofLocalLightSrv;
     ComPtr<ID3D11UnorderedAccessView> proofLocalLightUav,sunCascadeUav;
-    UINT proofRecordCount=0,proofMaskWords=1;
+    UINT proofRecordCount=0,proofRecordCapacity=0,proofMaskWords=1,proofMaskCapacity=0;
+    ComPtr<ID3D11Buffer> proofMaskUpload;
+    UINT proofMaskUploadWords=0;
+    Relight::ClusterGrid proofMaskGrid{};
+    bool proofMaskSummaries=false,proofMaskInitialized=false;
+    std::vector<uint32_t> proofMaskOneScratch;
     ComPtr<ID3D11DeviceContext> proofContext;
     ComPtr<ID3D11Buffer> proofPreparedView,proofPreparedViewport;
     D3D11_VIEWPORT proofViewport{};
@@ -265,6 +292,8 @@ struct State {
     ComPtr<ID3D11Buffer> smokeLights,smokeConstants,smokeProbes;
     ComPtr<ID3D11ShaderResourceView> smokeLightSrv;
     std::vector<Relight::LightRecord> smokeRecords;
+    std::array<Relight::ProbeRow,8> smokeUploadedPacking{};
+    float smokeUploadedBias=-1.f;
     uint64_t smokeFrame=~0ull;
     std::map<UINT,std::array<ComPtr<ID3D11Buffer>,2>> constantClonePool;
     ComPtr<ID3D11Buffer> irradianceConstants;
@@ -307,7 +336,10 @@ inline void EndTiming(ID3D11DeviceContext* ctx){auto& t=state.timing;if(t.active
 inline void NextTimingFrame(){
     auto& t=state.timing;if(!t.context)return;
     if(t.measuring){t.context->End(t.disjoint.Get());t.measuring=false;t.pending=true;}
-    if(!t.pending)return;
+    if(!t.pending){
+        if(!MvmDebugLog_Active()&&!GpuProfile::Enabled()&&t.disjoint)t=MaterialTiming{};
+        return;
+    }
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};
     if(t.context->GetData(t.disjoint.Get(),&d,sizeof(d),D3D11_ASYNC_GETDATA_DONOTFLUSH)!=S_OK)return;
     double material=0,post=0,live=0;unsigned liveCount=0;
@@ -345,6 +377,7 @@ inline void NextTimingFrame(){
             i+1,(unsigned long long)programs[i].first,programs[i].second.passes,programs[i].second.ms);
     }
     t.pending=false;
+    if(!MvmDebugLog_Active()&&!GpuProfile::Enabled())t=MaterialTiming{};
 }
 inline void Evidence(const char* reason,UINT bytes=0){
     if(!MvmDebugLog_Active())return;
@@ -358,6 +391,9 @@ bool Resources(ID3D11Device* device,const D3D11_TEXTURE2D_DESC& source,const D3D
 bool EnsureUnbakeResources(ID3D11Device* device,ID3D11DeviceContext* ctx);
 bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VIEWPORT& viewport);
 bool BeginTonemap(ID3D11DeviceContext* ctx,const D3D11_VIEWPORT& vp);
+// Lazy fallback derivation, defined in EnvironmentNativeMaterialDerive.cpp.
+ComPtr<ID3D11PixelShader> EnsureNativeAtmosphereShader(ID3D11PixelShader* ps);
+ComPtr<ID3D11PixelShader> EnsureCoverageShader(ID3D11PixelShader* ps,bool black);
 } // namespace NativeDetail
 // Moves a program to the front of the derivation queue (EnvironmentNativeMaterialDerive.cpp).
 void PrioritizeNativeMaterial(ID3D11PixelShader* shader);

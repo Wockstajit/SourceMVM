@@ -83,3 +83,5 @@ void SceneSystem_ReportDrawCoverage();
 void SceneSystem_SetSkyMaterial(const char* material);
 
 void SceneSystem_RefreshTransientSky();
+void SceneSystem_RefreshTransientSkyDome();
+void SceneSystem_RefreshTransientClouds();

@@ -15,7 +15,8 @@
 
 #include "../Debug/MvmDebugLog.h"
 #include "../Platform/JsonParser.h"
-#include "../../ClientEntitySystem.h" // AfxGetSpectatedUserId
+#include "../../ClientEntitySystem.h" // AfxGetSpectatedUserId + tracked player pawns
+#include "../../GameEvents.h" // dispatch-scoped KV3->JSON cache
 #include "../Cosmetics/CosmeticEntityAccess.h" // CosmeticEntFromIndex: reach the firing weapon
 #include "../../SchemaSystem.h" // C_BasePlayerWeapon::m_iClip1 -- did a bullet actually leave?
 #include "GunWeaponMath.h"
@@ -233,12 +234,18 @@ SaveKV3AsJSON_t GetSaveKV3AsJSON() {
 
 // One parse for both fields we care about. `weapon_fire` carries the firing player AND the
 // weapon; the KV3->JSON conversion is the expensive part, so reading them separately would pay
-// for it twice per shot.
+// for it twice per shot. Inside FireEvent / FireEventClientSide the parse GameEvents already made
+// for this event is reused.
 struct FireEvent {
 	int userId = -1;
 	std::string weapon;
 };
 bool ParseFireEvent(SOURCESDK::CS2::CGameEvent* event, FireEvent& out) {
+	if (const JsonValue* cached = AfxGameEvent_GetParsedJson(event)) {
+		if (const JsonValue* v = cached->Find("userid")) out.userId = v->AsInt(-1);
+		if (const JsonValue* w = cached->Find("weapon")) out.weapon = w->AsString("");
+		return true;
+	}
 	SaveKV3AsJSON_t fn = GetSaveKV3AsJSON();
 	if (!fn) return false;
 	SOURCESDK::CS2::CUtlString error;
@@ -431,10 +438,17 @@ CEntityInstance* ResolveBodyPawn(double x, double y, double z) {
 		// attach shot) only pays for it a few times a second.
 		if (g_bodyScanCooldown > 0) { --g_bodyScanCooldown; return nullptr; }
 		g_bodyScanCooldown = 12;
-		const int highest = GetHighestEntityIndex();
-		for (int i = 0; i <= highest && !pawn; ++i) {
-			CEntityInstance* ent = CosmeticEntFromIndex(i);
-			if (PawnEyeNear(ent, x, y, z, kBodyScanRadius)) { pawn = ent; idx = i; }
+		if (AfxEntityRegistry_Ready()) {
+			for (const AfxTrackedEntity& entry : AfxEntityRegistry_PlayerPawns()) {
+				CEntityInstance* ent = AfxResolveTrackedEntity(entry);
+				if (PawnEyeNear(ent, x, y, z, kBodyScanRadius)) { pawn = ent; idx = entry.index; break; }
+			}
+		} else {
+			const int highest = GetHighestEntityIndex();
+			for (int i = 0; i <= highest && !pawn; ++i) {
+				CEntityInstance* ent = CosmeticEntFromIndex(i);
+				if (PawnEyeNear(ent, x, y, z, kBodyScanRadius)) { pawn = ent; idx = i; }
+			}
 		}
 		if (!pawn) return nullptr;
 	}
@@ -468,6 +482,11 @@ void SampleBody(ShakeInput& in) {
 		in.haveBody = false;
 	}
 }
+
+// Whether CameraShake_Apply has published a non-zero kick or pivot marker since the last clear.
+// Edge-gating the idle clear avoids redundant atomic/mutex traffic on every disabled SetupView.
+bool g_kickOrMarkerPublished = false;
+bool g_pivotMarkerCleared[kWeaponPivotOwnerCount] = { true, true };
 
 } // namespace
 
@@ -526,6 +545,11 @@ void CameraShake_Reset() {
 	WeaponRecoilRef().Reset();
 	WeaponBobRef().Reset();
 	ViewFxVm_SetWeaponKick(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+	if (g_kickOrMarkerPublished) {
+		RecoilPivotMarker_ClearAll();
+		for (int i = 0; i < kWeaponPivotOwnerCount; ++i) g_pivotMarkerCleared[i] = true;
+		g_kickOrMarkerPublished = false;
+	}
 }
 
 bool CameraShake_Apply(
@@ -539,11 +563,15 @@ bool CameraShake_Apply(
 	g_applyCalls.fetch_add(1, std::memory_order_relaxed);
 	if (!CameraShake_Active()) {
 		// Nothing on: keep the tracker cold so enabling mid-demo starts from a fresh sample
-		// rather than integrating across however long it was off. The weapon kick is a
-		// replace-every-frame contract, so a skipped frame must also publish zero.
+		// rather than integrating across however long it was off. Clear kick/markers once on
+		// transition from active to idle.
 		g_tracker.have = false;
-		ViewFxVm_SetWeaponKick(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-		RecoilPivotMarker_ClearAll();
+		if (g_kickOrMarkerPublished) {
+			ViewFxVm_SetWeaponKick(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+			RecoilPivotMarker_ClearAll();
+			for (int i = 0; i < kWeaponPivotOwnerCount; ++i) g_pivotMarkerCleared[i] = true;
+			g_kickOrMarkerPublished = false;
+		}
 		return false;
 	}
 
@@ -551,17 +579,23 @@ bool CameraShake_Apply(
 		// Gated. Invalidate the tracker so returning to POV/attach is a fresh sample -- a free
 		// cam fly-by must never poison the velocity estimate the modules read.
 		g_tracker.have = false;
-		ViewFxVm_SetWeaponKick(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-		RecoilPivotMarker_ClearAll();
+		if (g_kickOrMarkerPublished) {
+			ViewFxVm_SetWeaponKick(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+			RecoilPivotMarker_ClearAll();
+			for (int i = 0; i < kWeaponPivotOwnerCount; ++i) g_pivotMarkerCleared[i] = true;
+			g_kickOrMarkerPublished = false;
+		}
 		return false;
 	}
+
+	g_kickOrMarkerPublished = true;
 
 	const double renderDt = RenderDtSeconds();
 	ShakeInput in = Track(curTime, x, y, z, pitch, yaw, roll, renderDt);
     auto* demo=g_pEngineToClient?g_pEngineToClient->GetDemoFile():nullptr;
     in.aimDt=WeaponBobAimInterval(in.dt,renderDt,demo?DemoTimescale_Get():1.0,
         AfxStreams_IsRcording(),demo&&demo->IsDemoPaused());
-	if (!in.fresh) SampleBody(in);
+	if (!in.fresh && WeaponBobRef().Enabled()) SampleBody(in);
 	if (MvmDebugLog_Active()) {
 		// Every frame, not throttled: the clock jitter this diagnoses is a per-frame pattern.
 		MvmDebugLog_LinefAlways("camera.shake.clock",
@@ -623,7 +657,14 @@ bool CameraShake_Apply(
 			const WeaponPivotOwner owner = (WeaponPivotOwner)ownerIdx;
 			const bool ownerOn = (owner == WeaponPivotOwner::Recoil)
 				? WeaponRecoilRef().Enabled() : WeaponBobRef().Enabled();
-			if (!ownerOn) { RecoilPivotMarker_Clear(owner); continue; }
+			if (!ownerOn) {
+				if (!g_pivotMarkerCleared[ownerIdx]) {
+					RecoilPivotMarker_Clear(owner);
+					g_pivotMarkerCleared[ownerIdx] = true;
+				}
+				continue;
+			}
+			g_pivotMarkerCleared[ownerIdx] = false;
 
 			const WeaponPivotStore& store = WeaponPivotRef(owner);
 			const WeaponPivotPoint hinge = store.ResolveActive();
@@ -717,6 +758,7 @@ bool CameraShake_Apply(
 
 void CameraShake_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
 	if (!event) return;
+	if (!CameraShake_Active() && !MvmDebugLog_Active()) return;
 
 	const char* name = event->GetName();
 	if (!name) return;
@@ -891,11 +933,16 @@ void CameraShake_RunFrame() {
 	// here rather than shared: they are unrelated features that happen to need the same question
 	// answered, and the read below is the thing that defines what "usable" means for this one.
 	if (EntityContextLive()) {
+		static std::string s_lastLiveWeapon;
+		static WeaponPivotClass s_lastLiveClass = WeaponPivotClass::Rifle;
 		std::string live;
 		if (CameraShake_SpectatedWeapon(live) && !live.empty()) {
-			const WeaponPivotClass c = WeaponPivotClassOf(live);
-			WeaponPivotRecoilRef().NoteActive(c, live);
-			WeaponPivotBobRef().NoteActive(c, live);
+			if (live != s_lastLiveWeapon) {
+				s_lastLiveWeapon = live;
+				s_lastLiveClass = WeaponPivotClassOf(live);
+				WeaponPivotRecoilRef().NoteActive(s_lastLiveClass, live);
+				WeaponPivotBobRef().NoteActive(s_lastLiveClass, live);
+			}
 		}
 	}
 }

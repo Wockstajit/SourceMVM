@@ -4,6 +4,8 @@
 //   node UiMockup/capture-mock.mjs                     # every view in VIEWS
 //   node UiMockup/capture-mock.mjs filmmakergui        # only these
 //   node UiMockup/capture-mock.mjs --out some/dir --port 8823
+//   node UiMockup/capture-mock.mjs tour_opening --width 960 --height 540   # as a small game window
+//   node UiMockup/capture-mock.mjs tour_opening --lang german              # in another language
 //
 // It serves ui-mockup itself, so nothing has to be running first. Chrome is found via CHROME_EXE
 // or the usual install locations.
@@ -29,6 +31,22 @@ const VIEWS = {
   demobar:                'surface=demobar',
   eastereggs:             'surface=eastereggs',
   onboarding:             'surface=onboarding',
+  // Clappy's tour: the opening, every card, the ending, the goodbye. The two cards that point at the
+  // main menu are shot over the Demos tab.
+  tour_opening:           'surface=onboarding&cmd=mirv_filmmaker onboarding restart&hold=2600',
+  tour_1_demos:           'surface=filmmakergui&cmd=mirv_filmmaker onboarding go tour 0&hold=3500',
+  tour_2_watch:           'surface=filmmakergui&cmd=mirv_filmmaker onboarding go tour 1&hold=3500',
+  tour_3_editor:          'surface=onboarding&cmd=mirv_filmmaker onboarding go tour 2&hold=3500',
+  tour_4_workspaces:      'surface=onboarding&cmd=mirv_filmmaker onboarding go tour 3&hold=3500',
+  tour_5_shot:            'surface=onboarding&cmd=mirv_filmmaker onboarding go tour 4&hold=3500',
+  tour_6_room:            'surface=onboarding&cmd=mirv_filmmaker onboarding go tour 5&hold=3500',
+  tour_7_bots:            'surface=onboarding&cmd=mirv_filmmaker onboarding go tour 6&hold=3500',
+  tour_end:               'surface=onboarding&cmd=mirv_filmmaker onboarding go tour 7&hold=4200',
+  tour_goodbye:           'surface=onboarding&cmd=mirv_filmmaker onboarding go tour 3;mirv_filmmaker onboarding off&hold=300',
+  // The paperclip, with a usual, a long and a short line.
+  paperclip:              'surface=eastereggs&cmd=mirv_filmmaker egg clippy show 0&hold=2500',
+  paperclip_long:         'surface=eastereggs&cmd=mirv_filmmaker egg clippy show 1&hold=2500',
+  paperclip_short:        'surface=eastereggs&cmd=mirv_filmmaker egg clippy show 2&hold=2500',
   filmmakergui:           'surface=filmmakergui',
   downloaded_menu:       'surface=filmmakergui&aspect=1440&zoom=fit&click=pid:fm-tile-1',
   workshop_menu:         'surface=workshop&aspect=1440&zoom=fit',
@@ -96,7 +114,7 @@ function shoot(chrome, url, out, budgetMs) {
 
 const argv = process.argv.slice(2);
 let outDir = path.join(ROOT, 'Automation/output/ui-compare/mock');
-let port = 8899, budget = 9000, width = 1920, height = 1080;
+let port = 8899, budget = 9000, width = 1920, height = 1080, lang = '';
 const want = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === '--out') outDir = path.resolve(argv[++i]);
@@ -104,6 +122,7 @@ for (let i = 0; i < argv.length; i++) {
   else if (argv[i] === '--budget') budget = Number(argv[++i]);
   else if (argv[i] === '--width') width = Number(argv[++i]);
   else if (argv[i] === '--height') height = Number(argv[++i]);
+  else if (argv[i] === '--lang') lang = argv[++i];
   else want.push(argv[i]);
 }
 const names = want.length ? want.filter((n) => { if (VIEWS[n]) return true; console.error('unknown view: ' + n); return false; }) : Object.keys(VIEWS);
@@ -124,7 +143,9 @@ console.log('serving ui-mockup on http://127.0.0.1:' + port + '  ->  ' + outDir)
 
 let bad = 0;
 for (const name of names) {
-  const url = `http://127.0.0.1:${port}/index.html?bare=1&${VIEWS[name]}`;
+  // CS2 scales Panorama with the window's height, so a smaller shot is the same stage, smaller.
+  const scale = height !== 1080 && !/zoom=/.test(VIEWS[name]) ? `&zoom=${height / 1080}` : '';
+  const url = encodeURI(`http://127.0.0.1:${port}/index.html?bare=1&${VIEWS[name]}${scale}${lang ? '&lang=' + lang : ''}`);
   const out = path.join(outDir, name + '.png');
   const t0 = Date.now();
   const r = await shoot(chrome, url, out, budget);

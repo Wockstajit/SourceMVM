@@ -602,15 +602,20 @@ void SetPlayerName(void *controller, const char *name) {
 	}
 }
 
-// The proxy entity is looked up rarely: it lives as long as the map, and a miss is cheap to retry.
+// The proxy entity is looked up rarely: it lives as long as the map, and a miss is throttled too
+// so callers do not scan 4096 entities every frame while waiting for the map to spawn rules.
 static void *GameRules() {
 	const int tick = TickCount();
-	if (!g_gameRules || tick < g_gameRulesCheckedAtTick || tick - g_gameRulesCheckedAtTick > 640) {
+	const bool expired = tick < g_gameRulesCheckedAtTick ||
+	    (g_gameRules ? (tick - g_gameRulesCheckedAtTick > 640) : (tick - g_gameRulesCheckedAtTick >= 32));
+	if (expired) {
 		g_gameRulesCheckedAtTick = tick;
 		g_gameRules = nullptr;
-		for (int i = 1; i < 4096 && !g_gameRules; ++i) {
-			void *e = api.entityByIndex(*api.entitySystem, i);
-			if (e && 0 == strcmp(ClassNameOf(e), "cs_gamerules")) g_gameRules = Read<void *>(e, off.gameRulesProxy);
+		if (api.entityByIndex && api.entitySystem && *api.entitySystem) {
+			for (int i = 1; i < 4096 && !g_gameRules; ++i) {
+				void *e = api.entityByIndex(*api.entitySystem, i);
+				if (e && 0 == strcmp(ClassNameOf(e), "cs_gamerules")) g_gameRules = Read<void *>(e, off.gameRulesProxy);
+			}
 		}
 	}
 	return g_gameRules;
@@ -627,6 +632,7 @@ bool MatchSettling() {
 		return false;
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 		g_gameRules = nullptr;
+		g_gameRulesCheckedAtTick = -1000000;
 		return false;
 	}
 }
@@ -637,6 +643,7 @@ bool TeamIntro() {
 		return rules && Read<uint8_t>(rules, off.teamIntro);
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 		g_gameRules = nullptr;
+		g_gameRulesCheckedAtTick = -1000000;
 		return false;
 	}
 }
@@ -651,6 +658,7 @@ void HurryMatch() {
 			Write<float>(rules, off.roundStartTime, now);
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 		g_gameRules = nullptr;
+		g_gameRulesCheckedAtTick = -1000000;
 	}
 }
 
@@ -664,6 +672,7 @@ static void WriteMatchLine(char *text, size_t size) {
 		}
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 		g_gameRules = nullptr;
+		g_gameRulesCheckedAtTick = -1000000;
 	}
 }
 
@@ -833,10 +842,19 @@ void ListWeapons(void *pawn, std::vector<void *> &out) {
 }
 
 void *FindWeapon(void *pawn, const char *className) {
-	std::vector<void *> weapons;
-	ListWeapons(pawn, weapons);
-	for (void *w : weapons)
-		if (0 == strcmp(ClassNameOf(w), className)) return w;
+	if (!pawn || !className) return nullptr;
+	__try {
+		void *services = Read<void *>(pawn, api.weaponServicesAt);
+		if (!services) return nullptr;
+		const int count = Read<int>(services, off.myWeapons);
+		auto *handles = Read<uint32_t *>(services, off.myWeapons + 8);
+		if (count <= 0 || count > 64 || !handles) return nullptr;
+		for (int i = 0; i < count; ++i) {
+			void *w = EntityFromHandle(handles[i]);
+			if (w && 0 == strcmp(ClassNameOf(w), className)) return w;
+		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+	}
 	return nullptr;
 }
 

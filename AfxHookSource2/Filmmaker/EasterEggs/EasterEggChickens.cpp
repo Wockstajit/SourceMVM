@@ -163,7 +163,9 @@ void EasterEggChickens_Set(bool on) {
 		g_spawnAccum = 0.0;
 		g_lastMs = GetTickCount64();
 	} else {
-		// Birds already in the air finish their fall; only new drops stop.
+		// Off means off at once (Escape, a render): the birds in the air go too.
+		for (Chicken& c : g_birds) Remove(c);
+		g_birds.clear();
 	}
 	MvmDebugLog_LinefAlways("egg.chickens", "%s live=%zu spawned=%llu failed=%llu", on ? "on" : "off",
 		g_birds.size(), g_spawned, g_failed);

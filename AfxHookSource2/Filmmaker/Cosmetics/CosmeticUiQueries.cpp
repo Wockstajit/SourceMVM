@@ -8,24 +8,34 @@
 #include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
 #include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
 
+#include <cstdio>
 #include <cstring>
-#include <sstream>
 #include <string>
 
 namespace Filmmaker {
 
 namespace {
 
-// Local copy of CameraEditorHud.cpp's rounding helper (same 4-line implementation) -- kept
-// file-local rather than shared via a header for a helper this small.
-double r2(double v) {
-	if (!(v == v) || v > 1e15 || v < -1e15) return 0.0; // NaN/inf -> keep JSON valid
-	double s = (v < 0) ? -1.0 : 1.0; return s * (long long)(v * s * 100.0 + 0.5) / 100.0;
+int64_t WearToCenti(double v) {
+	if (!(v == v) || v > 1e15 || v < -1e15) return 0; // NaN/inf -> keep JSON valid
+	return v < 0.0 ? -(int64_t)(-v * 100.0 + 0.5) : (int64_t)(v * 100.0 + 0.5);
 }
 
-std::string JsonEscape(const char* value) {
-	std::string out;
-	if (!value) return out;
+double r2(double v) {
+	const int64_t centi = WearToCenti(v);
+	return centi == 0 ? 0.0 : (double)centi / 100.0;
+}
+
+void CopyCString(char* dst, size_t cap, const char* src) {
+	if (!dst || cap == 0) return;
+	if (!src) { dst[0] = '\0'; return; }
+	size_t i = 0;
+	for (; src[i] && i + 1 < cap; ++i) dst[i] = src[i];
+	dst[i] = '\0';
+}
+
+void AppendEscaped(std::string& out, const char* value) {
+	if (!value) return;
 	for (const unsigned char* p = (const unsigned char*)value; *p; ++p) {
 		switch (*p) {
 		case '\\': out += "\\\\"; break;
@@ -36,10 +46,35 @@ std::string JsonEscape(const char* value) {
 		case '\r': out += "\\r"; break;
 		case '\t': out += "\\t"; break;
 		default:
-			if (*p >= 0x20) out += (char)*p;
+			if (*p >= 0x20) out.push_back((char)*p);
 			break;
 		}
 	}
+}
+
+void AppendInt(std::string& out, int v) {
+	char buf[24];
+	const int n = std::snprintf(buf, sizeof(buf), "%d", v);
+	if (n > 0) out.append(buf, (size_t)n);
+}
+
+void AppendUint64(std::string& out, uint64_t v) {
+	char buf[32];
+	const int n = std::snprintf(buf, sizeof(buf), "%llu", (unsigned long long)v);
+	if (n > 0) out.append(buf, (size_t)n);
+}
+
+void AppendR2(std::string& out, double v) {
+	char buf[32];
+	const int n = std::snprintf(buf, sizeof(buf), "%.6g", r2(v));
+	if (n > 0) out.append(buf, (size_t)n);
+}
+
+std::string JsonEscape(const char* value) {
+	std::string out;
+	if (!value) return out;
+	out.reserve(std::strlen(value));
+	AppendEscaped(out, value);
 	return out;
 }
 
@@ -71,16 +106,7 @@ enum class CustomizeWeaponSlot {
 	Knife
 };
 
-struct CustomizeWeaponInfo {
-	int entityIndex = -1;
-	int defIndex = 0;
-	int paintKit = 0;
-	float wear = 0.0f;
-	uint64_t ownerXuid = 0; // original owner (m_OriginalOwnerXuid*); 0 = unknown/unavailable
-};
-
 uint64_t ReadWeaponOwnerXuid(int weaponEntityIndex);
-const char* NameForSteamId(uint64_t steamId);
 
 constexpr int kPaintKitAttributeId = 6;
 constexpr int kPaintWearAttributeId = 8;
@@ -210,72 +236,98 @@ bool LooksLikeWeaponEntity(CEntityInstance* entity) {
 		|| (clientClass && std::strstr(clientClass, "Weapon"));
 }
 
-bool ReadWeaponInfo(int entityIndex, CustomizeWeaponInfo& out) {
-	CEntityInstance* weapon = EntityFromIndex(entityIndex);
+bool ReadWeaponInfoFromEntity(CEntityInstance* weapon, int entityIndex, CosmeticWeaponSnapshot& out) {
+	out = CosmeticWeaponSnapshot{};
 	if (!weapon || !LooksLikeWeaponEntity(weapon) || !g_cosmeticsOffsetsOk)
 		return false;
 
 	const ClientDllOffsets_t& offsets = g_clientDllOffsets;
 	unsigned char* w = (unsigned char*)weapon;
-	unsigned char* itemView = w + offsets.C_EconEntity.m_AttributeManager + offsets.C_AttributeContainer.m_Item;
-	const int defIndex = (int)*(uint16_t*)(itemView + offsets.C_EconItemView.m_iItemDefinitionIndex);
+	int defIndex = 0;
+	int fbPaint = 0;
+	float fbWear = 0.0f;
+	unsigned char* itemView = nullptr;
+	__try {
+		itemView = w + offsets.C_EconEntity.m_AttributeManager + offsets.C_AttributeContainer.m_Item;
+		defIndex = (int)*(uint16_t*)(itemView + offsets.C_EconItemView.m_iItemDefinitionIndex);
+		fbPaint = *(int32_t*)(w + offsets.C_EconEntity.m_nFallbackPaintKit);
+		fbWear = *(float*)(w + offsets.C_EconEntity.m_flFallbackWear);
+	} __except (1) {
+		return false;
+	}
 	if (SlotForWeaponDef(defIndex) == CustomizeWeaponSlot::None)
 		return false;
 
 	out.entityIndex = entityIndex;
 	out.defIndex = defIndex;
-	out.paintKit = ReadItemAttributeInt(itemView, kPaintKitAttributeId, *(int32_t*)(w + offsets.C_EconEntity.m_nFallbackPaintKit));
-	out.wear = ReadItemAttributeFloat(itemView, kPaintWearAttributeId, *(float*)(w + offsets.C_EconEntity.m_flFallbackWear));
+	out.paintKit = ReadItemAttributeInt(itemView, kPaintKitAttributeId, fbPaint);
+	out.wear = ReadItemAttributeFloat(itemView, kPaintWearAttributeId, fbWear);
+	out.wearCenti = WearToCenti(out.wear);
 	out.ownerXuid = ReadWeaponOwnerXuid(entityIndex);
 	return true;
 }
 
-void AssignLoadoutSlot(CustomizeWeaponInfo slots[3], const CustomizeWeaponInfo& info) {
+void AssignLoadoutSlot(CosmeticLoadoutSnapshot& snap, const CosmeticWeaponSnapshot& info) {
 	switch (SlotForWeaponDef(info.defIndex)) {
 	case CustomizeWeaponSlot::Primary:
-		slots[0] = info;
+		snap.primary = info;
 		break;
 	case CustomizeWeaponSlot::Secondary:
-		slots[1] = info;
+		snap.secondary = info;
 		break;
 	case CustomizeWeaponSlot::Knife:
-		slots[2] = info;
+		snap.knife = info;
 		break;
 	default:
 		break;
 	}
 }
 
-void BuildLoadoutSlots(CEntityInstance* pawn, int pawnIndex, CustomizeWeaponInfo slots[3]) {
-	if (!pawn)
-		return;
+struct PlayerNameSlot {
+	uint64_t steamId = 0;
+	char name[128] = "";
+};
 
-	SOURCESDK::CS2::CBaseHandle activeWeaponHandle = pawn->GetActiveWeaponHandle();
-	if (activeWeaponHandle.IsValid()) {
-		CustomizeWeaponInfo active;
-		if (ReadWeaponInfo(activeWeaponHandle.GetEntryIndex(), active))
-			AssignLoadoutSlot(slots, active);
+int CollectPlayerNameTable(PlayerNameSlot* out, int maxOut) {
+	int count = 0;
+	auto addController = [&](CEntityInstance* ctrl) {
+		if (count >= maxOut || !ctrl || !ctrl->IsPlayerController())
+			return;
+		const uint64_t sid = ctrl->GetSteamId();
+		if (sid == 0)
+			return;
+		const char* name = ctrl->GetSanitizedPlayerName();
+		if (!name || !*name) name = ctrl->GetPlayerName();
+		if (!name || !*name) return;
+		out[count].steamId = sid;
+		CopyCString(out[count].name, sizeof(out[count].name), name);
+		++count;
+	};
+	if (AfxEntityRegistry_Ready()) {
+		for (const AfxTrackedEntity& te : AfxEntityRegistry_PlayerControllers())
+			addController(AfxResolveTrackedEntity(te));
+	} else {
+		const int highest = GetHighestEntityIndex();
+		for (int i = 0; i <= highest && count < maxOut; ++i)
+			addController(EntityFromIndex(i));
 	}
+	return count;
+}
 
-	const int highest = GetHighestEntityIndex();
-	for (int i = 0; i <= highest; ++i) {
-		CEntityInstance* entity = EntityFromIndex(i);
-		if (!entity || !LooksLikeWeaponEntity(entity))
-			continue;
-		SOURCESDK::CS2::CBaseHandle owner = entity->GetOwnerEntityHandle();
-		if (!owner.IsValid() || owner.GetEntryIndex() != pawnIndex)
-			continue;
-		CustomizeWeaponInfo info;
-		if (ReadWeaponInfo(i, info))
-			AssignLoadoutSlot(slots, info);
+const char* LookupPlayerName(const PlayerNameSlot* table, int count, uint64_t steamId) {
+	if (steamId == 0) return nullptr;
+	for (int i = 0; i < count; ++i) {
+		if (table[i].steamId == steamId)
+			return table[i].name;
 	}
+	return nullptr;
 }
 
 // Reads the spectated player's equipped glove item view. Unlike weapons, gloves do not have
 // C_EconEntity fallback fields on the pawn; their finish is stored as econ attributes on
 // C_EconItemView.m_AttributeList (paint kit = 6, wear = 8).
-bool ReadGloveInfo(CEntityInstance* pawn, CustomizeWeaponInfo& out) {
-	out = CustomizeWeaponInfo{};
+bool ReadGloveInfo(CEntityInstance* pawn, CosmeticWeaponSnapshot& out) {
+	out = CosmeticWeaponSnapshot{};
 	if (!pawn || !g_cosmeticsOffsetsOk)
 		return false;
 	const ClientDllOffsets_t& offsets = g_clientDllOffsets;
@@ -309,6 +361,7 @@ bool ReadGloveInfo(CEntityInstance* pawn, CustomizeWeaponInfo& out) {
 	out.defIndex = defIndex;
 	out.paintKit = paintKit;
 	out.wear = ReadItemAttributeFloat(gloveView, kPaintWearAttributeId, 0.22f);
+	out.wearCenti = WearToCenti(out.wear);
 	return true;
 }
 
@@ -316,27 +369,34 @@ bool ReadGloveInfo(CEntityInstance* pawn, CustomizeWeaponInfo& out) {
 // primary/secondary -- knives/gloves can't be picked up from another player, so allowPickup=false
 // keeps them permanently warning-free). pickup is derived from the WEAPON ENTITY's original-owner
 // xuid vs the HOLDER's steam id, so it stays correct regardless of which weapon is actively held.
-void WriteWeaponSlotBody(std::ostringstream& o, const CustomizeWeaponInfo& info, uint64_t holderSteamId, bool allowPickup) {
+void AppendWeaponSlotBody(std::string& o, const CosmeticWeaponSnapshot& info, uint64_t holderSteamId, bool allowPickup) {
 	if (info.defIndex <= 0) {
-		o << "null";
+		o += "null";
 		return;
 	}
 	const bool pickup = allowPickup && holderSteamId != 0 && info.ownerXuid != 0 && info.ownerXuid != holderSteamId;
-	const char* ownerName = pickup ? NameForSteamId(info.ownerXuid) : nullptr;
-	o << "{";
-	o << "\"entityIndex\":" << info.entityIndex;
-	o << ",\"defIndex\":" << info.defIndex;
-	o << ",\"paintKit\":" << info.paintKit;
-	o << ",\"wear\":" << r2(info.wear);
-	o << ",\"pickup\":" << (pickup ? "true" : "false");
-	o << ",\"ownerSteamId\":\"" << (pickup ? std::to_string(info.ownerXuid) : "") << "\"";
-	o << ",\"ownerName\":\"" << JsonEscape(ownerName ? ownerName : "") << "\"";
-	o << "}";
+	o += "{\"entityIndex\":";
+	AppendInt(o, info.entityIndex);
+	o += ",\"defIndex\":";
+	AppendInt(o, info.defIndex);
+	o += ",\"paintKit\":";
+	AppendInt(o, info.paintKit);
+	o += ",\"wear\":";
+	AppendR2(o, info.wear);
+	o += ",\"pickup\":";
+	o += (pickup ? "true" : "false");
+	o += ",\"ownerSteamId\":\"";
+	if (pickup) AppendUint64(o, info.ownerXuid);
+	o += "\",\"ownerName\":\"";
+	if (pickup && info.ownerName[0]) AppendEscaped(o, info.ownerName);
+	o += "\"}";
 }
 
-void WriteWeaponSlotJson(std::ostringstream& o, const char* name, const CustomizeWeaponInfo& info, uint64_t holderSteamId, bool allowPickup) {
-	o << ",\"" << name << "\":";
-	WriteWeaponSlotBody(o, info, holderSteamId, allowPickup);
+void AppendWeaponSlotJson(std::string& o, const char* name, const CosmeticWeaponSnapshot& info, uint64_t holderSteamId, bool allowPickup) {
+	o += ",\"";
+	o += name;
+	o += "\":";
+	AppendWeaponSlotBody(o, info, holderSteamId, allowPickup);
 }
 
 // Reads the player's agent/player-model path (read-only) via the model-state chain, for the modal's
@@ -385,25 +445,6 @@ uint64_t ReadWeaponOwnerXuid(int weaponEntityIndex) {
 	} __except (1) {
 		return 0;
 	}
-}
-
-const char* NameForSteamId(uint64_t steamId) {
-	if (steamId == 0)
-		return nullptr;
-	const int highest = GetHighestEntityIndex();
-	for (int i = 0; i <= highest; ++i) {
-		CEntityInstance* ctrl = EntityFromIndex(i);
-		if (!ctrl || !ctrl->IsPlayerController() || ctrl->GetSteamId() != steamId)
-			continue;
-		const char* name = ctrl->GetSanitizedPlayerName();
-		if (name && *name)
-			return name;
-		name = ctrl->GetPlayerName();
-		if (name && *name)
-			return name;
-		return nullptr;
-	}
-	return nullptr;
 }
 
 constexpr int kPaintSeedAttributeId = 7;
@@ -499,69 +540,190 @@ bool ReadPawnGloveFinish(CEntityInstance* pawn, EconFinish& out) {
 	return out.def > 0 && out.paintKit > 0;
 }
 
-std::string BuildCustomizeTargetJson(int pawnIndex) {
-	CEntityInstance* pawn = EntityFromIndex(pawnIndex);
-	if (!pawn || !pawn->IsPlayerPawn())
-		return "null";
+void BuildCustomizeLoadoutsBatch(const int* pawnIndices, int count, CosmeticLoadoutSnapshot* out) {
+	if (!pawnIndices || !out || count <= 0)
+		return;
 
-	CEntityInstance* controller = nullptr;
-	SOURCESDK::CS2::CBaseHandle controllerHandle = pawn->GetPlayerControllerHandle();
-	if (controllerHandle.IsValid())
-		controller = EntityFromIndex(controllerHandle.GetEntryIndex());
+	bool anyValid = false;
+	for (int k = 0; k < count; ++k) {
+		CosmeticLoadoutSnapshot& snap = out[k];
+		snap = CosmeticLoadoutSnapshot{};
+		const int pawnIndex = pawnIndices[k];
+		CEntityInstance* pawn = EntityFromIndex(pawnIndex);
+		if (!pawn || !pawn->IsPlayerPawn())
+			continue;
 
-	const char* name = nullptr;
-	uint64_t steamId = 0;
-	if (controller && controller->IsPlayerController()) {
-		name = controller->GetSanitizedPlayerName();
-		if (!name || !*name) name = controller->GetPlayerName();
-		steamId = controller->GetSteamId();
+		anyValid = true;
+		snap.valid = true;
+		snap.pawnIndex = pawnIndex;
+
+		CEntityInstance* controller = nullptr;
+		SOURCESDK::CS2::CBaseHandle controllerHandle = pawn->GetPlayerControllerHandle();
+		if (controllerHandle.IsValid()) {
+			snap.controllerIndex = controllerHandle.GetEntryIndex();
+			controller = EntityFromIndex(snap.controllerIndex);
+		}
+
+		const char* name = nullptr;
+		if (controller && controller->IsPlayerController()) {
+			name = controller->GetSanitizedPlayerName();
+			if (!name || !*name) name = controller->GetPlayerName();
+			snap.steamId = controller->GetSteamId();
+		}
+		CopyCString(snap.name, sizeof(snap.name), (name && *name) ? name : "Player");
+		snap.team = pawn->GetTeam();
+
+		SOURCESDK::CS2::CBaseHandle activeWeaponHandle = pawn->GetActiveWeaponHandle();
+		if (activeWeaponHandle.IsValid()) {
+			snap.activeWeaponIndex = activeWeaponHandle.GetEntryIndex();
+			snap.activeWeaponDefIndex = ActiveWeaponDefIndex(pawn);
+			snap.activeWeaponOwnerXuid = ReadWeaponOwnerXuid(snap.activeWeaponIndex);
+			CEntityInstance* activeWeapon = EntityFromIndex(snap.activeWeaponIndex);
+			CosmeticWeaponSnapshot activeInfo;
+			if (ReadWeaponInfoFromEntity(activeWeapon, snap.activeWeaponIndex, activeInfo))
+				AssignLoadoutSlot(snap, activeInfo);
+		}
+
+		snap.hasGloves = ReadGloveInfo(pawn, snap.gloves);
+		ReadAgentModelPath(pawn, snap.agentModel, sizeof(snap.agentModel));
 	}
-	if (!name || !*name)
-		name = "Player";
 
-	int activeWeaponIndex = -1;
-	SOURCESDK::CS2::CBaseHandle activeWeaponHandle = pawn->GetActiveWeaponHandle();
-	if (activeWeaponHandle.IsValid())
-		activeWeaponIndex = activeWeaponHandle.GetEntryIndex();
+	if (!anyValid)
+		return;
 
-	CustomizeWeaponInfo loadout[3];
-	BuildLoadoutSlots(pawn, pawnIndex, loadout);
+	// Single pass over all weapon entities, bucketing directly by m_hOwnerEntity pawn index.
+	auto visitWeapon = [&](int idx, CEntityInstance* entity) {
+		if (!entity || !LooksLikeWeaponEntity(entity))
+			return;
+		SOURCESDK::CS2::CBaseHandle owner = entity->GetOwnerEntityHandle();
+		if (!owner.IsValid())
+			return;
+		const int ownerPawnIdx = owner.GetEntryIndex();
+		int match = -1;
+		for (int k = 0; k < count; ++k) {
+			if (out[k].valid && pawnIndices[k] == ownerPawnIdx) {
+				match = k;
+				break;
+			}
+		}
+		if (match < 0)
+			return;
+		CosmeticWeaponSnapshot info;
+		if (ReadWeaponInfoFromEntity(entity, idx, info))
+			AssignLoadoutSlot(out[match], info);
+	};
 
-	std::ostringstream o;
-	o << "{";
-	o << "\"pawnIndex\":" << pawnIndex;
-	o << ",\"controllerIndex\":" << (controllerHandle.IsValid() ? controllerHandle.GetEntryIndex() : -1);
-	o << ",\"key\":\"" << (steamId ? ("steam:" + std::to_string(steamId)) : ("pawn:" + std::to_string(pawnIndex))) << "\"";
-	o << ",\"steamId\":\"" << (steamId ? std::to_string(steamId) : "") << "\"";
-	o << ",\"name\":\"" << JsonEscape(name) << "\"";
-	o << ",\"team\":" << pawn->GetTeam();
-	o << ",\"activeWeaponIndex\":" << activeWeaponIndex;
-	o << ",\"activeWeaponDefIndex\":" << ActiveWeaponDefIndex(pawn);
-	uint64_t activeOwnerXuid = (activeWeaponIndex >= 0) ? ReadWeaponOwnerXuid(activeWeaponIndex) : 0;
-	const bool activeWeaponPickup = (steamId != 0 && activeOwnerXuid != 0 && activeOwnerXuid != steamId);
-	const char* activeOwnerName = activeWeaponPickup ? NameForSteamId(activeOwnerXuid) : nullptr;
-	o << ",\"activeWeaponOwnerSteamId\":\"" << (activeOwnerXuid ? std::to_string(activeOwnerXuid) : "") << "\"";
-	o << ",\"activeWeaponOwnerName\":\"" << JsonEscape(activeOwnerName ? activeOwnerName : "") << "\"";
-	o << ",\"activeWeaponPickup\":" << (activeWeaponPickup ? "true" : "false");
-	o << ",\"weapons\":{";
-	o << "\"primary\":";
-	WriteWeaponSlotBody(o, loadout[0], steamId, true);
-	WriteWeaponSlotJson(o, "secondary", loadout[1], steamId, true);
-	WriteWeaponSlotJson(o, "knife", loadout[2], steamId, false);
-	CustomizeWeaponInfo gloveInfo;
-	const bool hasGloves = ReadGloveInfo(pawn, gloveInfo);
-	o << ",\"gloves\":";
-	if (hasGloves)
-		o << "{\"defIndex\":" << gloveInfo.defIndex << ",\"paintKit\":" << gloveInfo.paintKit << ",\"wear\":" << r2(gloveInfo.wear) << "}";
-	else
-		o << "null";
-	o << "}";
-	// Read-only agent/player-model path for the AGENT slot display (matched to the catalog in JS).
-	char agentModel[256] = {};
-	ReadAgentModelPath(pawn, agentModel, sizeof(agentModel));
-	o << ",\"agentModel\":\"" << JsonEscape(agentModel) << "\"";
-	o << "}";
-	return o.str();
+	if (AfxEntityRegistry_Ready()) {
+		for (const AfxTrackedEntity& te : AfxEntityRegistry_Weapons())
+			visitWeapon(te.index, AfxResolveTrackedEntity(te));
+	} else {
+		const int highest = GetHighestEntityIndex();
+		for (int i = 0; i <= highest; ++i)
+			visitWeapon(i, EntityFromIndex(i));
+	}
+
+	// Only walk controllers once if at least one pickup needs an owner display name.
+	bool needOwnerNames = false;
+	for (int k = 0; k < count && !needOwnerNames; ++k) {
+		const CosmeticLoadoutSnapshot& s = out[k];
+		if (!s.valid || s.steamId == 0) continue;
+		if ((s.activeWeaponOwnerXuid != 0 && s.activeWeaponOwnerXuid != s.steamId)
+			|| (s.primary.defIndex > 0 && s.primary.ownerXuid != 0 && s.primary.ownerXuid != s.steamId)
+			|| (s.secondary.defIndex > 0 && s.secondary.ownerXuid != 0 && s.secondary.ownerXuid != s.steamId))
+			needOwnerNames = true;
+	}
+	if (!needOwnerNames)
+		return;
+
+	PlayerNameSlot names[64];
+	const int nameCount = CollectPlayerNameTable(names, 64);
+	for (int k = 0; k < count; ++k) {
+		CosmeticLoadoutSnapshot& s = out[k];
+		if (!s.valid || s.steamId == 0) continue;
+		if (s.activeWeaponOwnerXuid != 0 && s.activeWeaponOwnerXuid != s.steamId) {
+			if (const char* n = LookupPlayerName(names, nameCount, s.activeWeaponOwnerXuid))
+				CopyCString(s.activeWeaponOwnerName, sizeof(s.activeWeaponOwnerName), n);
+		}
+		if (s.primary.defIndex > 0 && s.primary.ownerXuid != 0 && s.primary.ownerXuid != s.steamId) {
+			if (const char* n = LookupPlayerName(names, nameCount, s.primary.ownerXuid))
+				CopyCString(s.primary.ownerName, sizeof(s.primary.ownerName), n);
+		}
+		if (s.secondary.defIndex > 0 && s.secondary.ownerXuid != 0 && s.secondary.ownerXuid != s.steamId) {
+			if (const char* n = LookupPlayerName(names, nameCount, s.secondary.ownerXuid))
+				CopyCString(s.secondary.ownerName, sizeof(s.secondary.ownerName), n);
+		}
+	}
+}
+
+void AppendCustomizeLoadoutJson(std::string& o, const CosmeticLoadoutSnapshot& snap) {
+	if (!snap.valid) {
+		o += "null";
+		return;
+	}
+	const bool activeWeaponPickup = (snap.steamId != 0 && snap.activeWeaponOwnerXuid != 0
+		&& snap.activeWeaponOwnerXuid != snap.steamId);
+	o += "{\"pawnIndex\":";
+	AppendInt(o, snap.pawnIndex);
+	o += ",\"controllerIndex\":";
+	AppendInt(o, snap.controllerIndex);
+	o += ",\"key\":\"";
+	if (snap.steamId) {
+		o += "steam:";
+		AppendUint64(o, snap.steamId);
+	} else {
+		o += "pawn:";
+		AppendInt(o, snap.pawnIndex);
+	}
+	o += "\",\"steamId\":\"";
+	if (snap.steamId) AppendUint64(o, snap.steamId);
+	o += "\",\"name\":\"";
+	AppendEscaped(o, snap.name);
+	o += "\",\"team\":";
+	AppendInt(o, snap.team);
+	o += ",\"activeWeaponIndex\":";
+	AppendInt(o, snap.activeWeaponIndex);
+	o += ",\"activeWeaponDefIndex\":";
+	AppendInt(o, snap.activeWeaponDefIndex);
+	o += ",\"activeWeaponOwnerSteamId\":\"";
+	if (snap.activeWeaponOwnerXuid) AppendUint64(o, snap.activeWeaponOwnerXuid);
+	o += "\",\"activeWeaponOwnerName\":\"";
+	if (activeWeaponPickup && snap.activeWeaponOwnerName[0]) AppendEscaped(o, snap.activeWeaponOwnerName);
+	o += "\",\"activeWeaponPickup\":";
+	o += (activeWeaponPickup ? "true" : "false");
+	o += ",\"weapons\":{\"primary\":";
+	AppendWeaponSlotBody(o, snap.primary, snap.steamId, true);
+	AppendWeaponSlotJson(o, "secondary", snap.secondary, snap.steamId, true);
+	AppendWeaponSlotJson(o, "knife", snap.knife, snap.steamId, false);
+	o += ",\"gloves\":";
+	if (snap.hasGloves) {
+		o += "{\"defIndex\":";
+		AppendInt(o, snap.gloves.defIndex);
+		o += ",\"paintKit\":";
+		AppendInt(o, snap.gloves.paintKit);
+		o += ",\"wear\":";
+		AppendR2(o, snap.gloves.wear);
+		o += '}';
+	} else {
+		o += "null";
+	}
+	o += "},\"agentModel\":\"";
+	AppendEscaped(o, snap.agentModel);
+	o += "\"}";
+}
+
+void AppendCustomizeJsonEscaped(std::string& out, const char* value) {
+	AppendEscaped(out, value);
+}
+
+std::string BuildCustomizeTargetJson(int pawnIndex) {
+	CosmeticLoadoutSnapshot snap;
+	BuildCustomizeLoadoutsBatch(&pawnIndex, 1, &snap);
+	if (!snap.valid)
+		return "null";
+	std::string out;
+	out.reserve(768);
+	AppendCustomizeLoadoutJson(out, snap);
+	return out;
 }
 
 // Zeroes the flashbang whiteout fields (m_flFlashMaxAlpha / m_flFlashDuration) on every player
@@ -573,11 +735,9 @@ void CustomizeSuppressFlashTick() {
 	const ClientDllOffsets_t& o = g_clientDllOffsets;
 	if (o.C_CSPlayerPawn.m_flFlashMaxAlpha == 0 && o.C_CSPlayerPawn.m_flFlashDuration == 0)
 		return;
-	const int highest = GetHighestEntityIndex();
-	for (int i = 0; i <= highest; ++i) {
-		CEntityInstance* pawn = EntityFromIndex(i);
+	auto clearPawn = [&o](int i, CEntityInstance* pawn) {
 		if (!pawn || !pawn->IsPlayerPawn())
-			continue;
+			return;
 		unsigned char* p = (unsigned char*)pawn;
 		__try {
 			bool zeroed = false;
@@ -592,6 +752,14 @@ void CustomizeSuppressFlashTick() {
 			if (zeroed)
 				MvmDebugLog_Linef("customize.flash", "suppressed flash on pawn %d", i);
 		} __except (1) {}
+	};
+	if (AfxEntityRegistry_Ready()) {
+		for (const AfxTrackedEntity& te : AfxEntityRegistry_PlayerPawns())
+			clearPawn(te.index, AfxResolveTrackedEntity(te));
+	} else {
+		const int highest = GetHighestEntityIndex();
+		for (int i = 0; i <= highest; ++i)
+			clearPawn(i, EntityFromIndex(i));
 	}
 }
 

@@ -193,13 +193,6 @@ void WarpRow(PanelCtx& c, Column& col, const CfgCam::SliderDef& d, const char* k
 	if (CfgCam::ValueRow(col, d, cur, v, enabled)) c.act.Run("mirv_filmmaker worldwarp set %s %.*f", key, d.decimals, (double)v);
 }
 
-// A percentage row over a 0..1 setting (Edge detail, Sky rim softness): the value goes out as v / 100.
-void WarpPercentRow(PanelCtx& c, Column& col, const CfgCam::SliderDef& d, const char* key, float cur01, bool enabled) {
-	const float cur = std::round(cur01 * 100.0f);
-	float v = cur;
-	if (CfgCam::ValueRow(col, d, cur, v, enabled)) c.act.Run("mirv_filmmaker worldwarp set %s %.3f", key, (double)(v / 100.0f));
-}
-
 // A World effects switch: `mirv_filmmaker worldwarp set <key> 0|1`.
 void WarpSwitch(PanelCtx& c, Column& col, const char* id, const char* label, const char* key, bool on, const char* tip, bool enabled) {
 	if (Look::SwitchPress(col, id, label, on, tip, enabled)) c.act.Run("mirv_filmmaker worldwarp set %s %d", key, on ? 0 : 1);
@@ -447,17 +440,10 @@ void WorldWarpCard(PanelCtx& c, Column& col) {
 
 	const bool planet = mode == M::LittlePlanet;
 	if (Group(c, col, "config.effects.ww.planet", T("Little Planet"), false, GroupNote(planet))) {
-		WarpRow(c, col, { "scale", TX("Planet zoom"), 0.35f, 2.5f, 2, "x", false,
-			TX("Controls how much of the street and surrounding buildings fill the planet disc.") }, "planetScale", w.planetScale, planet);
-		WarpRow(c, col, { "spin", TX("Spin"), -180, 180, 0, kDeg, false, TX("Rotates the planet around the center street."), true },
-			"planetSpin", w.planetSpin, planet);
-		WarpRow(c, col, { "tilt", TX("Pole tilt"), -45, 45, 0, kDeg, false, TX("Shifts the center pole slightly away from straight down."), true },
-			"planetTilt", w.planetTilt, planet);
-		WarpPercentRow(c, col, { "conformal", TX("Edge detail"), 0, 100, 0, "%", false,
-			TX("Higher keeps rooftops and buildings near the rim recognizable.") },
-			"planetConformal", w.planetConformal, planet);
-		WarpPercentRow(c, col, { "rim", TX("Sky rim softness"), 0, 100, 0, "%", false,
-			TX("Softens the sky wrapping around the outer rim of the planet.") }, "planetRimSoftness", w.planetRimSoftness, planet);
+		WarpRow(c, col, { "radius", TX("Planet size"), 300, 4000, 0, "u", false,
+			TX("Radius of the ball you stand on. Smaller brings the edge of the world closer.") }, "planetRadius", w.planetRadius, planet);
+		WarpRow(c, col, { "flat", TX("Flat zone"), 0, 1500, 0, "u", false, TX("Distance around the subject kept flat before the bend begins.") },
+			"planetFlatRadius", w.planetFlatRadius, planet);
 	}
 
 	const bool horizon = mode == M::Inception || mode == M::RollingHorizon;
@@ -496,22 +482,23 @@ void WorldWarpCard(PanelCtx& c, Column& col) {
 			"foldAxisYaw", w.foldAxisYaw, fold);
 		WarpRow(c, col, { "offset", TX("Axis distance"), -2000, 2000, 0, "u", false, TX("Slides the fold hinge forward or back across the street."), true },
 			"foldOffset", w.foldOffset, fold);
-		WarpRow(c, col, { "soft", TX("Hinge softness"), 0, 800, 0, "u", false, TX("How smoothly the ground curves into the lifted wall.") },
+		WarpRow(c, col, { "soft", TX("Hinge softness"), 0, 2000, 0, "u", false, TX("How smoothly the ground curves into the lifted wall.") },
 			"foldSoftness", w.foldSoftness, fold);
 		WarpSwitch(c, col, "flip", TX("Flip lifted side"), "foldFlipSide", w.foldFlipSide, TX("Lifts the opposite side of the hinge axis."), fold);
 	}
 
-	// Rolling Horizon, World Wave and World Fold bend around one point: the camera, or a pinned spot.
-	const bool origin = mode >= M::Inception;
+	// Where the bend stands: a pinned spot, or placed by itself (WorldWarpMath.h BendAnchor).
+	const bool origin = mode != M::WarpOff;
+	const bool walksAlong = planet || horizon;
 	if (Group(c, col, "config.effects.ww.origin", T("Scene origin"), false, GroupNote(origin))) {
-		const char* labels[2] = { T("Place at camera"), T("Follow camera") };
+		const char* labels[2] = { T("Place at camera"), T("Auto") };
 		const bool enabled[2] = { origin, origin };
 		const int press = FitButtonRow(col, "origin", T("Origin"), labels, 2, nullptr, enabled);
 		if (press == 0) c.act.Run("mirv_filmmaker worldwarp origin camera");
 		else if (press == 1) c.act.Run("mirv_filmmaker worldwarp origin clear");
 		Look::Status(col, w.useSceneOrigin
 			? TF("Pinned in scene at ({0}, {1}, {2})", (int)std::lround(w.origin[0]), (int)std::lround(w.origin[1]), (int)std::lround(w.origin[2]))
-			: T("Following camera position."), Ink::Faint);
+			: walksAlong ? T("Walks along with the player you watch.") : T("Stays where you switched it on."), Ink::Faint);
 	}
 }
 

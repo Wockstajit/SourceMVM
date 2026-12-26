@@ -51,7 +51,12 @@ R"FMJS(
     var bar = null;                 // our sidebar root
     var hideBtn = null, hideMark = null, hideKnob = null, sortDrop = null;
     var lastOrderSig = '';          // sort mode + tile count; reordering is not free
+    var lastApplySig = '';          // tile count + filter text + data revision
+    var dataRev = 1;
     var searchHooked = false;
+    var containerCache = null, searchBarCache = null, searchEntryCache = null;
+
+    function validPanel(p) { try { return !!(p && (!p.IsValid || p.IsValid())); } catch (e) { return false; } }
 
     M.wsData = function () { return data; };
 
@@ -64,16 +69,20 @@ R"FMJS(
         if (!data.words) data.words = [];
         if (!data.items) data.items = {};
       } catch (e) { return; }
+      dataRev++;
       syncControls();
       if (M.wsSyncEditor) M.wsSyncEditor();
       lastOrderSig = '';   // a new sort mode must re-order even if the tile set did not change
-      apply();
+      lastApplySig = '';
+      apply(true);
     };
 
     // ---- tile helpers --------------------------------------------------------------------
     function container() {
+      if (validPanel(containerCache)) return containerCache;
       var c = M.find(WS_PANEL);
-      return (c && c.IsValid && c.IsValid()) ? c : null;
+      containerCache = validPanel(c) ? c : null;
+      return containerCache;
     }
     function tilesOf(c) {
       var out = [];
@@ -87,9 +96,13 @@ R"FMJS(
       return out;
     }
     function titleOf(p) {
+      if (p.__mvmTitle) return p.__mvmTitle;
       try {
         var lbl = p.FindChildTraverse('MapGroupName');
-        if (lbl && lbl.text) return ('' + lbl.text).toLowerCase();
+        if (lbl && lbl.text) {
+          p.__mvmTitle = ('' + lbl.text).toLowerCase();
+          return p.__mvmTitle;
+        }
       } catch (e) {}
       try { return p.GetAttributeString('mapname', '').toLowerCase(); } catch (e) {}
       return '';
@@ -97,9 +110,13 @@ R"FMJS(
     // What a KEYWORD may match: the @workshop/<id>/<map> path and the workshop title. Nothing
     // else -- see the header note on why the description is deliberately excluded.
     function nameHay(p) {
+      var t = titleOf(p);
+      if (p.__mvmNameHay && p.__mvmNameHayTitle === t) return p.__mvmNameHay;
       var s = '';
       try { s += p.GetAttributeString('mapname', '') + ' '; } catch (e) {}
-      return (s + titleOf(p)).toLowerCase();
+      p.__mvmNameHayTitle = t;
+      p.__mvmNameHay = (s + t).toLowerCase();
+      return p.__mvmNameHay;
     }
     // What the SEARCH BOX may match: everything native searches.
     function searchHay(p) {
@@ -139,7 +156,7 @@ R"FMJS(
     // ---- apply ---------------------------------------------------------------------------
     function currentFilterText() {
       try {
-        var el = M.find('WorkshopSearchTextEntry');
+        var el = validPanel(searchEntryCache) ? searchEntryCache : (searchEntryCache = M.find('WorkshopSearchTextEntry'));
         if (el && el.text) return ('' + el.text).toLowerCase();
       } catch (e) {}
       return '';
@@ -147,7 +164,7 @@ R"FMJS(
 
     function sortTiles(c, tiles) {
       var mode = data.sort || 'name';
-      var sig = mode + '|' + tiles.length;
+      var sig = mode + '|' + tiles.length + '|' + dataRev;
       if (sig === lastOrderSig) return;
       lastOrderSig = sig;
 
@@ -177,12 +194,15 @@ R"FMJS(
       } catch (e) {}
     }
 
-    function apply() {
+    function apply(force) {
       var c = container();
       if (!c) return false;
       var tiles = tilesOf(c);
       if (!tiles.length) return false;
       var filter = currentFilterText();
+      var sig = tiles.length + '|' + filter + '|' + dataRev + '|' + (data.sort || 'name') + '|' + (data.hideTraining ? 1 : 0);
+      if (!force && sig === lastApplySig) return true;
+      lastApplySig = sig;
       sortTiles(c, tiles);
       for (var i = 0; i < tiles.length; ++i) {
         var p = tiles[i];
@@ -191,7 +211,7 @@ R"FMJS(
       }
       return true;
     }
-    M.wsApply = apply;
+    M.wsApply = function () { dataRev++; return apply(true); };
 
     // ---- sidebar UI ----------------------------------------------------------------------
     // Deliberately four controls in a narrow column. An earlier version put seven category
@@ -274,9 +294,10 @@ R"FMJS(
         if (!sel) return;
         var mode = ('' + sel.id).replace('mvmws_', '');
         data.sort = mode;
+        dataRev++;
         lastOrderSig = '';
         M.cmd('ws sort ' + mode);
-        apply();
+        apply(true);
       });
 
       // The switch row: label left (wraps in a long language), 32x18 switch right. The whole row is
@@ -318,9 +339,10 @@ R"FMJS(
         var on = false;
         try { on = !data.hideTraining; } catch (e) {}
         data.hideTraining = on;
+        dataRev++;
         syncControls();
         M.cmd('ws hide ' + (on ? 1 : 0));
-        apply();
+        apply(true);
       });
 
       // Wraps: two buttons that do not fit side by side in a long language stack instead.
@@ -381,7 +403,10 @@ inline const char* kWorkshopFilterJsTail = R"FMJS(
       var tiles = tilesOf(c);
       for (var i = 0; i < tiles.length; ++i) {
         try {
-          var own = ('' + tiles[i].GetAttributeString('data-workshop-modes', '')).split(',');
+          var p = tiles[i];
+          var cur = '' + p.GetAttributeString('data-workshop-modes', '');
+          if (p.__mvmModesStr === cur) continue;
+          var own = cur.split(',');
           var list = [];
           for (var o = 0; o < own.length; ++o) {
             if (own[o] && list.indexOf(own[o]) < 0) list.push(own[o]);
@@ -392,7 +417,9 @@ inline const char* kWorkshopFilterJsTail = R"FMJS(
           }
           // Only write when it actually changed: SetAttributeString every tick on every tile is
           // work native does not need to see.
-          if (added) tiles[i].SetAttributeString('data-workshop-modes', list.join(','));
+          var joined = added ? list.join(',') : cur;
+          if (added) p.SetAttributeString('data-workshop-modes', joined);
+          p.__mvmModesStr = joined;
         } catch (e) {}
       }
     }
@@ -402,60 +429,49 @@ inline const char* kWorkshopFilterJsTail = R"FMJS(
     // play page, the tiles on the first visit to the Workshop tab), and both are destroyed
     // when the page unloads -- so every tick re-checks rather than assuming.
     M.hooks.push(function () {
-      var search = M.find('WorkshopSearchBar');
+      var search = validPanel(searchBarCache) ? searchBarCache : (searchBarCache = M.find('WorkshopSearchBar'));
       var alive = false;
       try { alive = !!(bar && bar.IsValid()); } catch (e) { alive = false; }
       if (!alive) {
-        bar = null; hideBtn = null; hideMark = null; hideKnob = null; sortDrop = null; lastOrderSig = ''; searchHooked = false;
+        bar = null; hideBtn = null; hideMark = null; hideKnob = null; sortDrop = null;
+        lastOrderSig = ''; lastApplySig = ''; searchHooked = false;
         if (search) buildBar();
       }
       // Our controls belong to the workshop tab only; native owns that decision for its own
       // search box, so just follow it.
       var onWorkshop = false;
       try { onWorkshop = !!(search && search.visible); } catch (e) {}
-      if (bar && search) { try { bar.visible = onWorkshop; } catch (e) {} }
+      if (bar && search) { try { if (bar.visible !== onWorkshop) bar.visible = onWorkshop; } catch (e) {} }
+      if (!onWorkshop) return;
 
       // GAME MODES ON WORKSHOP MAPS.
-      //
-      // Native hides the game-mode row on the Workshop tab (a `gamemode-workshop` class switch)
-      // and disables every radio in it:
-      //   element.enabled = element.enabled && !isWorkshop && ...   (mainmenu_play.js)
-      // The effect is that a workshop map launches in whatever mode was last selected, which for
-      // most people is Wingman -- a 2-player mode with no room to add bots. Since bots are the
-      // entire point of this build, put the row back: the mode buttons keep their native
-      // handlers, so picking Casual or Deathmatch here goes through CS2's own bookkeeping.
-      //
-      // Re-asserted every tick rather than once, because native re-runs the disabling pass on
-      // every tab switch and would take it away again.
-      if (onWorkshop) {
-        offerEveryMode();
-        var row = M.find('id-navbar-tabs');
-        if (row) { try { row.visible = true; } catch (e) {} }
-        var radios = M.find('GameModeSelectionRadios');
-        if (radios) {
-          try { radios.visible = true; } catch (e) {}
-          try {
-            for (var r = 0; r < radios.GetChildCount(); ++r) {
-              var kid = radios.GetChild(r);
-              if (kid) kid.enabled = true;
-            }
-          } catch (e) {}
-        }
+      offerEveryMode();
+      var row = M.find('id-navbar-tabs');
+      if (row) { try { if (!row.visible) row.visible = true; } catch (e) {} }
+      var radios = M.find('GameModeSelectionRadios');
+      if (radios) {
+        try { if (!radios.visible) radios.visible = true; } catch (e) {}
+        try {
+          for (var r = 0; r < radios.GetChildCount(); ++r) {
+            var kid = radios.GetChild(r);
+            if (kid && !kid.enabled) kid.enabled = true;
+          }
+        } catch (e) {}
       }
 
       // Re-apply as soon as the search text changes, instead of waiting for the next tick.
       // RegisterEventHandler runs ALONGSIDE the native ontextentrychange handler; replacing it
       // with SetPanelEvent would break the native filter and its clear button.
       if (!searchHooked) {
-        var entry = M.find('WorkshopSearchTextEntry');
+        var entry = validPanel(searchEntryCache) ? searchEntryCache : (searchEntryCache = M.find('WorkshopSearchTextEntry'));
         if (entry) {
           try {
-            $.RegisterEventHandler('TextEntryChanged', entry, function () { $.Schedule(0.0, apply); });
+            $.RegisterEventHandler('TextEntryChanged', entry, function () { $.Schedule(0.0, function () { apply(true); }); });
             searchHooked = true;
           } catch (e) {}
         }
       }
-      apply();
+      apply(false);
     });
 
     // ---- netcon report -------------------------------------------------------------------
