@@ -162,6 +162,13 @@ bool g_autosaveQuiet = false;
 bool g_autosaveEditPending = false; // coalesced edit flag observed on 250ms poll or flush
 std::mutex g_autosaveErrorMutex;
 std::string g_autosaveLastError;
+// Saves run on the writer thread after the queue counts them as done. One that fails lands here
+// (g_autosaveErrorMutex) and RequeueFailedAutosaves gives it back, unless a newer save of the same
+// map has been handed over since.
+struct FailedAutosave { uint64_t ticket = 0; std::string bytes; };
+std::map<std::string,FailedAutosave> g_failedAutosaves;
+std::map<std::string,uint64_t> g_autosaveTickets; // the newest save handed over, per map
+uint64_t g_nextAutosaveTicket = 0;
 std::string g_mapDataDemandMap;
 std::string g_loadedOcclusionMap;
 std::string g_cacheCheckMap;
@@ -324,19 +331,39 @@ void SaveQueuedScene(SceneSaveQueue &queue,uint64_t now,bool force) {
     std::string bytes = queue.pending;
     std::string mapCopy = queue.map;
     const uint64_t gen = g_sceneGeneration;
+    const uint64_t ticket = ++g_nextAutosaveTicket;
+    g_autosaveTickets[queue.map] = ticket;
     queue.Complete(true,now);
-    AsyncDurableWriter_EnqueueCustom(std::move(key), [targetPath, bytes = std::move(bytes), mapCopy = std::move(mapCopy), gen]() {
+    AsyncDurableWriter_EnqueueRetry(std::move(key), [targetPath, bytes = std::move(bytes), mapCopy = std::move(mapCopy), gen, ticket]() {
         std::string error;
         bool saved = false;
         try { saved = AtomicSave(targetPath, bytes, error); }
         catch (const std::exception& e) { error = e.what(); }
         MvmDebugLog_LinefAlways("environment.autosave","map=%s saved=%d generation=%llu error=%s",
             mapCopy.c_str(),int(saved),gen,error.c_str());
-        if(!saved) {
-            std::lock_guard<std::mutex> errLock(g_autosaveErrorMutex);
+        std::lock_guard<std::mutex> errLock(g_autosaveErrorMutex);
+        if(saved) g_failedAutosaves.erase(mapCopy);
+        else {
             g_autosaveLastError = "Lighting autosave failed: " + error;
+            g_failedAutosaves[mapCopy] = {ticket, bytes};
         }
+        return saved;
     });
+}
+void RequeueFailedAutosaves(uint64_t now) {
+    std::map<std::string,FailedAutosave> failed;
+    {
+        std::lock_guard<std::mutex> errLock(g_autosaveErrorMutex);
+        failed.swap(g_failedAutosaves);
+    }
+    for(const auto& [map,save]:failed) {
+        const auto newest=g_autosaveTickets.find(map);
+        if(newest==g_autosaveTickets.end() || newest->second!=save.ticket)continue;
+        if(map==g_autosave.map) { g_autosave.Requeue(save.bytes,now); continue; }
+        SceneSaveQueue& queue=g_unsavedMaps[map];
+        if(queue.map.empty())queue.Bind(map);
+        queue.Requeue(save.bytes,now);
+    }
 }
 void ObservePendingEditLocked(uint64_t now) {
     if (!g_autosaveEditPending || g_drag.active) return;
@@ -356,6 +383,7 @@ void ObservePendingEditLocked(uint64_t now) {
 }
 void FlushAutosave(bool force) {
     const auto now=GetTickCount64();
+    RequeueFailedAutosaves(now);
     if (force) ObservePendingEditLocked(now);
     for(auto it=g_unsavedMaps.begin();it!=g_unsavedMaps.end();){
         SaveQueuedScene(it->second,now,force);

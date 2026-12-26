@@ -5,6 +5,7 @@
 
 #include "../../AfxHookSource2/Filmmaker/Platform/AsyncDurableWriter.h"
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -60,6 +61,20 @@ int main() {
 	CloseHandle(held);
 	CHECK(AsyncDurableWriter_Flush(5000));
 	CHECK(Read(settings) == "fourth");
+
+	// A custom task that fails is tried again until it works; a newer one replaces it.
+	int tries = 0;
+	AsyncDurableWriter_EnqueueRetry(L"task", [&tries] { return ++tries == 3; });
+	CHECK(AsyncDurableWriter_Flush(5000));
+	CHECK(tries == 3);
+	std::atomic<int> old{ 0 }, newer{ 0 };
+	AsyncDurableWriter_EnqueueRetry(L"task", [&old] { ++old; return false; });
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+	AsyncDurableWriter_EnqueueRetry(L"task", [&newer] { ++newer; return true; });
+	CHECK(AsyncDurableWriter_Flush(5000));
+	const int stopped = old;
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+	CHECK(stopped >= 1 && old == stopped && newer == 1);
 
 	AsyncDurableWriter_Shutdown(1000);
 	std::error_code ec;

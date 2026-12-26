@@ -396,6 +396,9 @@ public:
     std::set<int> selected;
     std::map<std::string, bool> hidden, solo;
     int revision = 1;
+    // Another demo's track. The revision goes on rather than back to 1: readers keep what they built
+    // for a revision, and would take the new demo's keys for the old one's.
+    void Reset() { const int next = revision + 1; *this = SceneKeyframeTrack{}; revision = next; }
     void BeginEdit() { if (!editing) { before = data; editing = true; } }
     bool EndEdit() {
         if (!editing) return false;

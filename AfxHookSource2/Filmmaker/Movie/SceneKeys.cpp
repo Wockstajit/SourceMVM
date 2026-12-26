@@ -144,7 +144,7 @@ void PrepareAssets() {
     }
 }
 void Load() {
-    g_track = SceneKeyframeTrack{}; g_dirty = false; g_failed = false; g_error.clear(); g_gesture = false;
+    g_track.Reset(); g_dirty = false; g_failed = false; g_error.clear(); g_gesture = false;
     g_hasApplied = false;
     g_selectedEvent = -1; g_activeChannel = -1; g_haveValidSky = false; g_preparedSkies.clear(); g_preparedSkies[""] = "";
     auto cached = g_unsaved.find(g_demo);

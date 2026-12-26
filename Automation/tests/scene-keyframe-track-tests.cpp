@@ -229,5 +229,17 @@ int main(int argc,char** argv) {try {
         Check(EditOrder::NextRedo(camera3,scene2,camera2,scene1)==History::Both,"and redone on both sides");
         Check(EditOrder::NextUndo(0,0)==History::None,"nothing to undo");
     }
+    // Another demo's track starts empty, and never at a revision the last demo already had.
+    {
+        SceneKeyframeTrack track;
+        const int fresh=track.revision;
+        track.Reset();
+        const int first=track.revision;
+        track.BeginEdit();track.data.armed.insert("sky");track.EndEdit();
+        const int edited=track.revision;
+        track.Reset();
+        Check(first!=fresh&&edited!=first&&track.revision>edited,"a loaded track has a new revision");
+        Check(track.data.armed.empty()&&!track.CanUndo(),"and nothing of the old one");
+    }
     std::cout<<"Scene key catalog, sampling, transactions and serialization passed.\n";return 0;
 } catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

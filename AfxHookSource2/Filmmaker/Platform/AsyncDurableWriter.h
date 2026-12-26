@@ -7,7 +7,7 @@
 // game's main and render threads. Multiple writes targeting the same path while the worker is busy
 // coalesce so only the newest payload hits disk.
 //
-// Header-only so CS2, Deadlock and standalone native tests share it without build changes.
+// Header-only so every hook and the standalone native tests share it without build changes.
 // Uses an immortal heap-allocated state struct so a hard DLL unload or a Flush timeout on a wedged
 // disk can never destroy synchronization primitives still referenced by the worker thread.
 
@@ -32,7 +32,7 @@ struct Job {
 	std::string bytes;
 	bool createParentDirs = true;
 	std::function<void(DWORD)> onComplete;
-	std::function<void()> customTask;
+	std::function<bool()> customTask; // false: failed, try again
 	uint64_t firstGen = 0; // earliest enqueued generation represented by this pending write
 	int failures = 0;      // tries that failed; the next one waits a moment first
 };
@@ -82,36 +82,37 @@ struct State {
 				self->inFlightFirstGen = job.firstGen;
 			}
 
+			// The caller already counts this as saved, so a failed write (a virus scanner or backup
+			// tool holding the file) goes to the back of the queue and is tried again until it lands
+			// or a newer payload replaces it. Other files are written in between.
+			if (job.failures) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			DWORD err = ERROR_SUCCESS;
 			if (job.customTask) {
-				job.customTask();
+				if (!job.customTask()) err = ERROR_WRITE_FAULT;
 			} else {
 				if (job.createParentDirs) {
 					std::error_code ec;
 					const std::filesystem::path p(job.path);
 					if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
 				}
-				// The caller already counts this as saved, so a failed write (a virus scanner or backup
-				// tool holding the file) goes to the back of the queue and is tried again until it lands
-				// or a newer payload replaces it. Other files are written in between.
-				if (job.failures) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-				const DWORD err = WriteFileAtomic(job.path, job.bytes, /*durable=*/true);
-				if (err != ERROR_SUCCESS && job.failures < kMaxRetries) {
-					std::lock_guard<std::mutex> lock(self->mutex);
-					self->busy = false;
-					self->inFlightFirstGen = 0;
-					auto newer = self->pending.find(job.path);
-					if (newer != self->pending.end()) {
-						newer->second.firstGen = job.firstGen;
-					} else {
-						++job.failures;
-						self->order.push_back(job.path);
-						std::wstring key = job.path;
-						self->pending.emplace(std::move(key), std::move(job));
-					}
-					continue;
-				}
-				if (job.onComplete) job.onComplete(err);
+				err = WriteFileAtomic(job.path, job.bytes, /*durable=*/true);
 			}
+			if (err != ERROR_SUCCESS && job.failures < kMaxRetries) {
+				std::lock_guard<std::mutex> lock(self->mutex);
+				self->busy = false;
+				self->inFlightFirstGen = 0;
+				auto newer = self->pending.find(job.path);
+				if (newer != self->pending.end()) {
+					newer->second.firstGen = job.firstGen;
+				} else {
+					++job.failures;
+					self->order.push_back(job.path);
+					std::wstring key = job.path;
+					self->pending.emplace(std::move(key), std::move(job));
+				}
+				continue;
+			}
+			if (job.onComplete) job.onComplete(err);
 
 			{
 				std::lock_guard<std::mutex> lock(self->mutex);
@@ -174,8 +175,9 @@ inline void AsyncDurableWriter_Enqueue(
 }
 
 // Enqueues a coalesced custom durable persistence task keyed by `key` (e.g., an autosave that
-// maintains a `.bak` recovery copy alongside the primary file).
-inline void AsyncDurableWriter_EnqueueCustom(std::wstring key, std::function<void()> task) {
+// maintains a `.bak` recovery copy alongside the primary file). A task that returns false is tried
+// again like a failed write, until it succeeds, a newer task replaces it, or the tries run out.
+inline void AsyncDurableWriter_EnqueueRetry(std::wstring key, std::function<bool()> task) {
 	if (key.empty() || !task) return;
 	auto& s = AsyncDurableWriterDetail::GetState();
 	{
@@ -197,6 +199,12 @@ inline void AsyncDurableWriter_EnqueueCustom(std::wstring key, std::function<voi
 		}
 	}
 	s.cvWork.notify_one();
+}
+
+// The same for a task that runs once and has no failure to report.
+inline void AsyncDurableWriter_EnqueueCustom(std::wstring key, std::function<void()> task) {
+	if (!task) return;
+	AsyncDurableWriter_EnqueueRetry(std::move(key), [task = std::move(task)] { task(); return true; });
 }
 
 // Waits up to `timeoutMs` (default 500 ms) for all queued and in-flight writes to complete.
