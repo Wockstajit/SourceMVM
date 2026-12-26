@@ -1,6 +1,7 @@
 // Death-animation clip on the Config picker's player-model preview. Contract: DeathAnimPreview.h.
 
 #include "DeathAnimPreview.h"
+#include "PreviewPawnCache.h"
 #include "../Movie/ModelPoseAccess.h"
 
 #include "../Movie/DeathAnimations.h"
@@ -25,7 +26,6 @@ using namespace DeathAnimationsMath;
 using namespace ModelPoseAccess;
 
 constexpr int kMaxBones = 160;
-constexpr int kClientOnlyBase = 0x4000;
 constexpr int kMaxHandleIndex = 0x8000;
 constexpr ptrdiff_t kLocalPose = 0x18;      // CModelState: parent-local pose the engine draws from
 constexpr ptrdiff_t kLocalPoseCopy = 0x48;  // CModelState: second copy of the same pose
@@ -174,11 +174,10 @@ void Relative(const Pose& parent, const Pose& world, Pose& out) {
 }
 
 void RefreshPawnList() {
-	g_pawnCount = 0;
-	for (int i = kClientOnlyBase; i < kMaxHandleIndex && g_pawnCount < 16; ++i) {
-		CEntityInstance* e = WideResolve(i);
-		if (e && IsPreviewPawn(e)) g_pawnList[g_pawnCount++] = i;
-	}
+	const PreviewPawnSnapshot& snap = PreviewPawnCache_Get(false);
+	g_pawnCount = snap.count;
+	for (int i = 0; i < snap.count; ++i)
+		g_pawnList[i] = snap.indices[i];
 }
 
 void PosePawn(int index, double seconds) {
@@ -266,6 +265,11 @@ void DeathAnimPreview_Set(const char* clip) {
 	g_why = on ? "waiting for the preview pawn" : "idle";
 	g_seconds = 0;
 	g_frame = 0;
+	if (!on) {
+		g_pawns.clear();
+		g_skeletons.clear();
+		g_pawnCount = 0;
+	}
 }
 
 void DeathAnimPreview_ForgetPawns() {

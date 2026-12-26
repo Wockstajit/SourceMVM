@@ -1,6 +1,7 @@
 #include "UiWidgets.h"
 
 #include "UiFonts.h"
+#include "UiText.h"
 
 #include <imgui_internal.h>
 
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -285,8 +287,11 @@ bool Button(const char* id, const Rect& r, const char* label, ButtonKind kind, b
 	const float hot = Tween(iid + 1, hovered ? 1.0f : 0.0f, Motion::Hover);
 	ButtonPaint(r, kind, hovered, held, enabled, hot);
 	const ImU32 ink = ButtonInk(kind, enabled);
-	const float lw = TextSize(FontRole::SmallStrong, label).x;
 	const float nw = (note && *note) ? S(6.0f) + TextSize(FontRole::Tiny, note).x : 0.0f;
+	// A long translation in a shared row ends in dots inside the button instead of running over its edges.
+	char cut[160];
+	label = Ellipsize(FontRole::SmallStrong, label, std::max(S(8.0f), r.W() - nw - S(6.0f)), cut, (int)sizeof(cut));
+	const float lw = TextSize(FontRole::SmallStrong, label).x;
 	// Centred in the button whatever its width: a compact button (narrower than the label plus the usual
 	// padding) used to keep a 10 px left inset and push the label against its right edge.
 	const float x = std::floor(r.min.x + std::max(0.0f, (r.W() - lw - nw) * 0.5f));
@@ -328,7 +333,26 @@ bool Segmented(const char* id, const Rect& rIn, const char* const* labels, int n
 	const float inner = r.W() - pad * 2.0f;
 	float natural[16], width[16];
 	const int m = std::min(n, 16);
-	for (int i = 0; i < m; ++i) natural[i] = TextSize(FontRole::SmallStrong, labels[i]).x + S(16.0f);
+	float total = 0.0f;
+	for (int i = 0; i < m; ++i) total += natural[i] = TextSize(FontRole::SmallStrong, labels[i]).x + S(16.0f);
+	const bool tight = total > inner;
+	if (tight) {
+		// Long names in a narrow panel: the space around them goes first, then the longest are cut, so the
+		// last segment never runs off the panel.
+		for (int i = 0; i < m; ++i) natural[i] -= S(10.0f);
+		float cap = inner / (float)m;
+		for (int pass = 0; pass < m; ++pass) {
+			float used = 0.0f;
+			int wide = 0;
+			for (int i = 0; i < m; ++i) {
+				if (natural[i] <= cap) used += natural[i];
+				else ++wide;
+			}
+			if (!wide) break;
+			cap = std::max(cap, (inner - used) / (float)wide);
+		}
+		for (int i = 0; i < m; ++i) natural[i] = std::min(natural[i], cap);
+	}
 	bool fixed[16] = {};
 	float free = inner;
 	int left = m;
@@ -369,7 +393,10 @@ bool Segmented(const char* id, const Rect& rIn, const char* const* labels, int n
 		if (pressed && value != i) { value = i; changed = true; }
 		ImU32 ink = (i == value) ? s.segOnInk : (hovered ? Ink::Body : s.segInk);
 		if (!enabled) ink = Fade(ink, 0.45f);
-		TextIn(DL(), FontRole::SmallStrong, seg, ink, labels[i], 0.5f);
+		char cut[96];
+		const char* shown = tight ? Ellipsize(FontRole::SmallStrong, labels[i], seg.W() - S(4.0f), cut, (int)sizeof(cut)) : labels[i];
+		if (shown != labels[i] && !(tips && tips[i])) Tooltip(labels[i]);
+		TextIn(DL(), FontRole::SmallStrong, seg, ink, shown, 0.5f);
 	}
 	ImGui::PopID();
 	return changed;
@@ -417,6 +444,22 @@ Rect SliderTravel(const Rect& r) {
 	return Rect(r.min.x + kr, r.min.y, r.max.x - kr, r.max.y);
 }
 
+// The press a slider is following (the pointer has only one).
+//
+// A drag is relative: the value moves with the pointer from where it was, one travel of the pointer for
+// the whole range, and with Shift a fifth of that. It never jumps to the press, so a nudge stays a
+// nudge. A plain click on the track (pressed and let go in place, off the knob) sets the value there.
+struct SliderPress {
+	ImGuiID id = 0;
+	float x = 0.0f;      // the pointer where t was taken
+	float t = 0.0f;      // the knob's place then, 0..1 along the travel, before snapping
+	float sent = 0.0f;   // the last value handed out: the model answers a frame or more later
+	bool fine = false, moved = false, onKnob = false;
+};
+static SliderPress g_press;
+constexpr float kSliderFine = 0.2f;
+constexpr float kSliderSlop = 2.0f; // px before a press is a drag and not a click
+
 bool Slider(const char* id, const Rect& r, float& v, const SliderSpec& spec, bool enabled) {
 	const ImGuiID iid = ImGui::GetID(id);
 	const float kd = S(Metric::KnobD);
@@ -424,11 +467,41 @@ bool Slider(const char* id, const Rect& r, float& v, const SliderSpec& spec, boo
 	// hanging into the label or value beside the slider.
 	const Rect travel = SliderTravel(r);
 	bool hovered, held;
-	Behave(iid, r, enabled, &hovered, &held, ImGuiButtonFlags_PressedOnClick);
+	const bool pressed = Behave(iid, r, enabled, &hovered, &held, ImGuiButtonFlags_PressedOnClick);
 	bool changed = false;
-	if (held && travel.W() > 1.0f) {
-		const float nv = FromT((ImGui::GetIO().MousePos.x - travel.min.x) / travel.W(), spec);
-		if (nv != v) { v = nv; changed = true; }
+	const float mx = ImGui::GetIO().MousePos.x, span = std::max(1.0f, travel.W());
+	if (pressed) {
+		g_press.id = iid;
+		g_press.x = mx;
+		g_press.t = ToT(v, spec);
+		g_press.sent = v;
+		g_press.fine = ImGui::GetIO().KeyShift;
+		g_press.moved = false;
+		g_press.onKnob = std::fabs(mx - (travel.min.x + travel.W() * g_press.t)) <= kd * 0.5f + S(3.0f);
+	}
+	if (held && g_press.id == iid) {
+		if (std::fabs(mx - g_press.x) > kSliderSlop) g_press.moved = true;
+		if (g_press.moved) {
+			const float t = std::clamp(g_press.t + (mx - g_press.x) / span * (g_press.fine ? kSliderFine : 1.0f), 0.0f, 1.0f);
+			if (g_press.fine != ImGui::GetIO().KeyShift) {
+				// Shift went down or up: the new scale starts from here, so nothing jumps.
+				g_press.fine = !g_press.fine;
+				g_press.t = t;
+				g_press.x = mx;
+			}
+			v = FromT(t, spec);
+			changed = v != g_press.sent;
+			g_press.sent = v;
+		}
+	} else if (g_press.id == iid) {
+		g_press.id = 0;
+		// Only a release the UI saw counts as a click: one lost while the UI was hidden (UiInput.cpp,
+		// InputDiscard) must not move the slider when it comes back.
+		if (enabled && !g_press.moved && !g_press.onKnob && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+			const float nv = FromT((mx - travel.min.x) / span, spec);
+			changed = nv != v;
+			v = nv;
+		}
 	}
 	const float cy = r.Center().y;
 	const float th = S(Metric::TrackH);
@@ -459,7 +532,8 @@ bool Slider(const char* id, const Rect& r, float& v, const SliderSpec& spec, boo
 static float ValueColumnWidth(const char* id, const char* text, const SliderSpec& spec) {
 	float w = S(Metric::ValueW);
 	if (!text || !*text) return w;
-	std::string widest;
+	char widest[128];
+	widest[0] = '\0';
 	const char* p = text;
 	while (*p && !(*p >= '0' && *p <= '9')) ++p;
 	if (*p) {
@@ -469,19 +543,137 @@ static float ValueColumnWidth(const char* id, const char* text, const SliderSpec
 		int digits = 1;
 		for (double b = big; b >= 10.0 && digits < 9; b /= 10.0) ++digits;
 		const bool hasMinus = std::strchr(text, '-') || std::strstr(text, "\xE2\x88\x92");
-		widest.assign(text, p);
-		if (spec.min < 0.0f && !hasMinus) widest += '-';
-		widest.append((size_t)std::max<std::ptrdiff_t>(q - p, digits), '0');
-		widest += q;
+		const size_t preLen = (size_t)(p - text);
+		const size_t digLen = (size_t)std::max<std::ptrdiff_t>(q - p, digits);
+		const size_t sufLen = std::strlen(q);
+		const size_t minusLen = (spec.min < 0.0f && !hasMinus) ? 1u : 0u;
+		if (preLen + minusLen + digLen + sufLen < sizeof(widest)) {
+			char* dst = widest;
+			if (preLen) { std::memcpy(dst, text, preLen); dst += preLen; }
+			if (minusLen) *dst++ = '-';
+			std::memset(dst, '0', digLen); dst += digLen;
+			if (sufLen) { std::memcpy(dst, q, sufLen); dst += sufLen; }
+			*dst = '\0';
+		}
 	}
 	w = std::max(w, TextSize(FontRole::Num, text).x + S(4.0f));
-	if (!widest.empty()) w = std::max(w, TextSize(FontRole::Num, widest.c_str()).x + S(4.0f));
+	if (widest[0]) w = std::max(w, TextSize(FontRole::Num, widest).x + S(4.0f));
 	ImGuiStorage* st = ImGui::GetStateStorage();
 	const ImGuiID key = ImGui::GetID(id) ^ 0x76616c77u; // "valw"
 	const float unit = S(1.0f);
 	w = std::max(w, st->GetFloat(key, 0.0f) * unit);
 	st->SetFloat(key, w / unit);
 	return std::ceil(w);
+}
+
+// The number being typed into a slider row's value (one field at a time).
+struct ValueTyping {
+	ImGuiID id = 0;
+	char buf[24] = {};
+	char was[24] = {};   // what the field opened with: leaving it unchanged changes nothing
+	int frame = 0;       // the last frame its row drew
+	int opened = 0;
+	bool active = false; // the field has had the keyboard
+};
+static ValueTyping g_typing;
+
+// The number at the start of a readout, without its unit: "−1.6°" gives "-1.6". Empty when there is none
+// ("Auto").
+static void ReadoutNumber(const char* text, char* out, size_t size) {
+	size_t n = 0;
+	const char* p = text ? text : "";
+	bool minus = false;
+	for (; *p && !(*p >= '0' && *p <= '9'); ++p)
+		if (*p == '-' || std::strncmp(p, "\xE2\x88\x92", 3) == 0) minus = true;
+	if (*p && minus && n + 1 < size) out[n++] = '-';
+	for (; ((*p >= '0' && *p <= '9') || *p == '.' || *p == ':') && n + 1 < size; ++p) out[n++] = *p;
+	out[n] = '\0';
+}
+
+// Reads a typed number: a comma works as the decimal point, "14:30" is 14.5 (the clock rows), and a unit
+// after the number is ignored.
+static bool ParseTyped(const char* text, float& out) {
+	char s[32];
+	size_t n = 0;
+	for (const char* p = text; *p && n + 1 < sizeof(s); ++p) {
+		if (*p == ' ') continue;
+		if (std::strncmp(p, "\xE2\x88\x92", 3) == 0) { s[n++] = '-'; p += 2; continue; }
+		s[n++] = *p == ',' ? '.' : *p;
+	}
+	s[n] = '\0';
+	const char* d = s;
+	if (*d == '-' || *d == '+') ++d;
+	if (*d == '.') ++d;
+	if (!(*d >= '0' && *d <= '9')) return false; // also keeps out "inf" and "nan"
+	char* end = nullptr;
+	double v = std::strtod(s, &end);
+	if (*end == ':') v += (s[0] == '-' ? -1.0 : 1.0) * std::strtod(end + 1, nullptr) / 60.0;
+	if (!std::isfinite(v)) return false;
+	out = (float)v;
+	return true;
+}
+
+// A slider row's value. Double-click or Ctrl+click opens it as a field: Enter (or a click elsewhere)
+// applies the number, held to the slider's range, and Esc leaves the value as it was. True when a
+// number was applied to v.
+static bool ValueField(const char* id, const Rect& r, const char* text, float& v, const SliderSpec& spec, bool enabled) {
+	ImGui::PushID(id);
+	const ImGuiID iid = ImGui::GetID("value");
+	const int frame = ImGui::GetFrameCount();
+	ValueTyping& ty = g_typing;
+	if (ty.id == iid && (!enabled || ty.frame < frame - 1)) ty.id = 0; // its row went away meanwhile
+	const float h = std::min(r.H(), S(Metric::SegH));
+	const Rect box(r.min.x - S(4.0f), r.Center().y - h * 0.5f, r.max.x + S(4.0f), r.Center().y + h * 0.5f);
+	const float rad = S(Surf().controlRadius);
+	bool applied = false;
+	if (ty.id != iid) {
+		bool hovered, held;
+		Behave(iid, box, enabled, &hovered, &held, ImGuiButtonFlags_PressedOnClick);
+		if (hovered) DL()->AddRectFilled(box.min, box.max, Surf().field, rad);
+		TextIn(DL(), FontRole::Num, r, enabled ? Ink::Strong : Fade(Ink::Strong, 0.45f), text, 1.0f);
+		if (enabled) Tooltip(T("Double-click or Ctrl+click to type a number. Hold Shift while dragging a slider for finer steps."));
+		if (hovered && (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)
+				|| (ImGui::GetIO().KeyCtrl && ImGui::IsMouseClicked(ImGuiMouseButton_Left)))) {
+			ty = ValueTyping();
+			ty.id = iid;
+			ty.frame = ty.opened = frame;
+			ReadoutNumber(text, ty.buf, sizeof(ty.buf));
+			if (!ty.buf[0]) std::snprintf(ty.buf, sizeof(ty.buf), "%.4g", (double)v);
+			std::memcpy(ty.was, ty.buf, sizeof(ty.was));
+		}
+		ImGui::PopID();
+		return false;
+	}
+	ty.frame = frame;
+	DL()->AddRectFilled(box.min, box.max, Surf().field, rad);
+	DL()->AddRect(box.min, box.max, Acc().base, rad, 0, 1.0f);
+	ImGui::PushFont(Font(FontRole::Num));
+	ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+	ImGui::PushStyleColor(ImGuiCol_Text, Ink::Strong);
+	ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, Fade(Acc().base, 0.35f));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
+	ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+	ImGui::SetCursorScreenPos(ImVec2(box.min.x + S(6.0f), r.Center().y - ImGui::GetFontSize() * 0.5f));
+	ImGui::SetNextItemWidth(std::max(S(20.0f), box.W() - S(12.0f)));
+	if (!ty.active) ImGui::SetKeyboardFocusHere();
+	ImGui::InputText("##type", ty.buf, sizeof(ty.buf), ImGuiInputTextFlags_AutoSelectAll);
+	if (ImGui::IsItemActive()) ty.active = true;
+	const bool done = ty.active ? ImGui::IsItemDeactivated() : frame - ty.opened > 30;
+	ImGui::PopStyleVar(2);
+	ImGui::PopStyleColor(3);
+	ImGui::PopFont();
+	if (done) {
+		float typed = 0.0f;
+		if (ty.active && !ImGui::IsKeyPressed(ImGuiKey_Escape, false) && std::strcmp(ty.buf, ty.was) != 0 && ParseTyped(ty.buf, typed)) {
+			if (spec.step >= 1.0f) typed = std::round(typed); // a whole-number slider
+			typed = std::clamp(typed, std::min(spec.min, spec.max), std::max(spec.min, spec.max));
+			applied = typed != v;
+			v = typed;
+		}
+		ty.id = 0;
+	}
+	ImGui::PopID();
+	return applied;
 }
 
 bool SliderRow(const char* id, Column& col, const char* label, float& v, const SliderSpec& spec, const char* valueText,
@@ -491,10 +683,13 @@ bool SliderRow(const char* id, Column& col, const char* label, float& v, const S
 	RowLabel(row, label, enabled);
 	const float vw = ValueColumnWidth(id, valueText, spec);
 	const Rect bar(row.min.x + lw + S(4.0f), row.min.y, row.max.x - vw - S(8.0f), row.max.y);
-	const bool changed = Slider(id, bar, v, spec, enabled);
-	if (valueText)
-		TextIn(DL(), FontRole::Num, Rect(row.max.x - vw, row.min.y, row.max.x, row.max.y),
-			enabled ? Ink::Strong : Fade(Ink::Strong, 0.45f), valueText, 1.0f);
+	bool changed = Slider(id, bar, v, spec, enabled);
+	if (valueText) {
+		// The slider stays the row's last item: callers put its tooltip on it and ask whether it is held.
+		const ImGuiLastItemData slider = ImGui::GetCurrentContext()->LastItemData;
+		changed = ValueField(id, Rect(row.max.x - vw, row.min.y, row.max.x, row.max.y), valueText, v, spec, enabled) || changed;
+		ImGui::GetCurrentContext()->LastItemData = slider;
+	}
 	return changed;
 }
 
@@ -561,49 +756,54 @@ int Dropdown(const char* id, const Rect& rIn, const char* const* options, int n,
 	DrawIcon(DL(), Icon::ChevronDown, ImVec2(r.max.x - S(12.0f), r.Center().y), S(12.0f), Ink::Faint, 2.2f);
 
 	int picked = -1;
-	const float rowH = S(28.0f);
-	float popupW = r.W();
-	for (int i = 0; i < n; ++i) popupW = std::max(popupW, TextSize(FontRole::Body, options[i]).x + S(44.0f));
-	const ImVec2 disp = ImGui::GetIO().DisplaySize;
-	const float margin = S(6.0f);
-	const float popupH = std::min(rowH * (float)n + S(8.0f), std::min(S(360.0f), std::max(S(100.0f), disp.y - margin * 2.0f)));
-	popupW = std::min(popupW, std::max(S(120.0f), disp.x - margin * 2.0f));
-	float px = std::clamp(r.min.x, margin, std::max(margin, disp.x - popupW - margin));
-	float py = r.max.y + S(4.0f);
-	if (py + popupH > disp.y - margin) {
-		const float above = r.min.y - S(4.0f) - popupH;
-		py = above >= margin ? above : std::max(margin, disp.y - margin - popupH);
-	}
-	ImGui::SetNextWindowPos(ImVec2(px, py));
-	ImGui::SetNextWindowSize(ImVec2(popupW, popupH));
-	ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(0, 0, 0, 0));
-	ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-	ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
-	if (ImGui::BeginPopup("##list", ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-		const Rect pr(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + popupW, ImGui::GetWindowPos().y + popupH));
-		Shadow(DL(), pr, S(8.0f), S(14.0f), IM_COL32(0, 0, 0, 0x80));
-		DL()->AddRectFilled(pr.min, pr.max, vf ? Rgb(0x14171c, 0xf5) : Rgb(0x1a1d22), S(vf ? 8.0f : s.controlRadius));
-		DL()->AddRect(pr.min, pr.max, s.panelLine, S(vf ? 8.0f : s.controlRadius), 0, 1.0f);
-		const Rect inner = pr.Inset(0.0f, S(4.0f));
-		const float scroll = BeginScroll("list", inner);
-		for (int i = 0; i < n; ++i) {
-			const Rect row(inner.min.x + S(4.0f), inner.min.y - scroll + rowH * (float)i, inner.max.x - S(4.0f),
-				inner.min.y - scroll + rowH * (float)(i + 1));
-			bool h, hd;
-			ImGui::PushID(i);
-			if (Behave(ImGui::GetID("o"), row, true, &h, &hd)) { picked = i; ImGui::CloseCurrentPopup(); }
-			ImGui::PopID();
-			if (h) DL()->AddRectFilled(row.min, row.max, s.controlHover, S(4.0f));
-			if (i == current) DrawIcon(DL(), Icon::Check, ImVec2(row.min.x + S(13.0f), row.Center().y), S(14.0f), Acc().base, 2.4f);
-			TextIn(DL(), FontRole::Body, Rect(row.min.x + S(28.0f), row.min.y, row.max.x, row.max.y),
-				i == current ? Ink::Strong : Ink::Body, options[i], 0.0f);
+	// Only measure options and lay out the popup when it is actually open.
+	if (ImGui::IsPopupOpen("##list")) {
+		const float rowH = S(28.0f);
+		float popupW = r.W();
+		for (int i = 0; i < n; ++i) popupW = std::max(popupW, TextSize(FontRole::Body, options[i]).x + S(44.0f));
+		const ImVec2 disp = ImGui::GetIO().DisplaySize;
+		const float margin = S(6.0f);
+		const float popupH = std::min(rowH * (float)n + S(8.0f), std::min(S(360.0f), std::max(S(100.0f), disp.y - margin * 2.0f)));
+		popupW = std::min(popupW, std::max(S(120.0f), disp.x - margin * 2.0f));
+		float px = std::clamp(r.min.x, margin, std::max(margin, disp.x - popupW - margin));
+		float py = r.max.y + S(4.0f);
+		if (py + popupH > disp.y - margin) {
+			const float above = r.min.y - S(4.0f) - popupH;
+			py = above >= margin ? above : std::max(margin, disp.y - margin - popupH);
 		}
-		EndScroll("list", inner, rowH * (float)n);
-		ImGui::EndPopup();
+		ImGui::SetNextWindowPos(ImVec2(px, py));
+		ImGui::SetNextWindowSize(ImVec2(popupW, popupH));
+		ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(0, 0, 0, 0));
+		ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+		ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
+		if (ImGui::BeginPopup("##list", ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+			const Rect pr(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + popupW, ImGui::GetWindowPos().y + popupH));
+			Shadow(DL(), pr, S(8.0f), S(14.0f), IM_COL32(0, 0, 0, 0x80));
+			DL()->AddRectFilled(pr.min, pr.max, vf ? Rgb(0x14171c, 0xf5) : Rgb(0x1a1d22), S(vf ? 8.0f : s.controlRadius));
+			DL()->AddRect(pr.min, pr.max, s.panelLine, S(vf ? 8.0f : s.controlRadius), 0, 1.0f);
+			const Rect inner = pr.Inset(0.0f, S(4.0f));
+			const float scroll = BeginScroll("list", inner);
+			const int first = std::max(0, (int)std::floor(scroll / rowH));
+			const int last = std::min(n, (int)std::ceil((scroll + inner.H()) / rowH) + 1);
+			for (int i = first; i < last; ++i) {
+				const Rect row(inner.min.x + S(4.0f), inner.min.y - scroll + rowH * (float)i, inner.max.x - S(4.0f),
+					inner.min.y - scroll + rowH * (float)(i + 1));
+				bool h, hd;
+				ImGui::PushID(i);
+				if (Behave(ImGui::GetID("o"), row, true, &h, &hd)) { picked = i; ImGui::CloseCurrentPopup(); }
+				ImGui::PopID();
+				if (h) DL()->AddRectFilled(row.min, row.max, s.controlHover, S(4.0f));
+				if (i == current) DrawIcon(DL(), Icon::Check, ImVec2(row.min.x + S(13.0f), row.Center().y), S(14.0f), Acc().base, 2.4f);
+				TextIn(DL(), FontRole::Body, Rect(row.min.x + S(28.0f), row.min.y, row.max.x, row.max.y),
+					i == current ? Ink::Strong : Ink::Body, options[i], 0.0f);
+			}
+			EndScroll("list", inner, rowH * (float)n);
+			ImGui::EndPopup();
+		}
+		ImGui::PopStyleVar(2);
+		ImGui::PopStyleColor(2);
 	}
-	ImGui::PopStyleVar(2);
-	ImGui::PopStyleColor(2);
 	ImGui::PopID();
 	return (picked >= 0 && picked != current) ? picked : -1;
 }
@@ -624,12 +824,30 @@ int ButtonsRow(const char* id, Column& col, const char* label, const char* const
 	ImGui::PushID(id);
 	const float gap = S(6.0f);
 	const Rect area(row.min.x + lw, row.min.y, row.max.x, row.max.y);
-	const float w = (area.W() - gap * (float)(n - 1)) / (float)std::max(1, n);
+	const float room = area.W() - gap * (float)(n - 1), equal = room / (float)std::max(1, n);
+	// Equal buttons, unless a long translation needs more than its share: then the short ones give theirs up.
+	float cap = equal, used = 0.0f;
+	int wide = 0;
+	for (int pass = 0; pass < n; ++pass) {
+		used = 0.0f;
+		wide = 0;
+		for (int i = 0; i < n; ++i) {
+			const float need = ButtonWidth(labels[i]);
+			if (need <= cap) used += need;
+			else ++wide;
+		}
+		if (!wide) break;
+		cap = std::max(equal, (room - used) / (float)wide);
+	}
+	const bool same = cap <= equal;
+	const float spare = wide ? 0.0f : std::max(0.0f, room - used) / (float)std::max(1, n);
 	const float h = std::min(row.H(), S(Surf().controlH));
 	int clicked = -1;
+	float x = area.min.x;
 	for (int i = 0; i < n; ++i) {
-		const float x = area.min.x + (w + gap) * (float)i;
+		const float w = same ? equal : std::min(ButtonWidth(labels[i]), cap) + spare;
 		const Rect b = CenterH(Rect(x, row.min.y, x + w, row.max.y), h);
+		x += w + gap;
 		ImGui::PushID(i);
 		if (Button("b", b, labels[i], kinds ? kinds[i] : ButtonKind::Plain, enabled ? enabled[i] : true)) clicked = i;
 		ImGui::PopID();
@@ -821,7 +1039,8 @@ void ShortcutRow(ImDrawList* dl, const Rect& r, const char* const* keys, int nKe
 		Keycap(dl, Rect(x, y, x + w, y + h), keys[i]);
 		x += w + S(i + 1 < nKeys ? 4.0f : 8.0f);
 	}
-	TextIn(dl, FontRole::Small, Rect(x, r.min.y, r.max.x, r.max.y), Ink::Muted, action, 0.0f);
+	char cut[120];
+	TextIn(dl, FontRole::Small, Rect(x, r.min.y, r.max.x, r.max.y), Ink::Muted, Ellipsize(FontRole::Small, action, r.max.x - x, cut, (int)sizeof(cut)), 0.0f);
 }
 
 // ---------------------------------------------------------------------------------------------- Bars
@@ -881,7 +1100,13 @@ bool RailItem(const char* id, const Rect& r, Icon icon, const char* label, bool 
 	const float maxW = r.W() - S(6.0f);
 	const char* starts[3] = { label, label, label };
 	const char* ends[3] = { label, label, label };
-	const int lines = std::max(1, WrapLines(role, label, maxW, starts, ends, 3));
+	int lines = std::max(1, WrapLines(role, label, maxW, starts, ends, 3));
+	// A word cut in two ("Настройк/а игрока") takes a little of the card's margin instead. Characters
+	// of three bytes are the scripts that do break anywhere.
+	bool cutWord = false;
+	for (int i = 0; vf && i + 1 < lines; ++i)
+		cutWord = cutWord || (starts[i + 1] == ends[i] && ends[i] > label && ends[i][-1] != ' ' && (unsigned char)*ends[i] < 0xE0);
+	if (cutWord) lines = std::max(1, WrapLines(role, label, r.W() + S(8.0f), starts, ends, 3));
 	float iconS = S(lines >= 3 ? (vf ? 15.0f : 16.0f) : (vf ? 18.0f : 20.0f));
 	float gap = S(lines >= 3 ? 3.0f : 4.0f);
 	// An item shortened to fit a small rail takes a smaller icon, then drops its label for a tooltip.
@@ -932,8 +1157,11 @@ bool SearchField(const char* id, const Rect& r, char* buf, int bufSize, const ch
 	ImGui::SetNextItemWidth(std::max(S(20.0f), right - tx));
 	if (focusNow) ImGui::SetKeyboardFocusHere();
 	const bool changed = ImGui::InputText("##q", buf, (size_t)bufSize);
-	if (!buf[0] && !ImGui::IsItemActive())
-		DL()->AddText(Font(FontRole::Body), th, ImVec2(tx, r.Center().y - th * 0.5f), Ink::Faint, hint);
+	if (!buf[0] && !ImGui::IsItemActive()) {
+		char fit[160];
+		DL()->AddText(Font(FontRole::Body), th, ImVec2(tx, r.Center().y - th * 0.5f), Ink::Faint,
+			Ellipsize(FontRole::Body, hint, right - tx, fit, sizeof(fit)));
+	}
 	ImGui::PopStyleVar(2);
 	ImGui::PopStyleColor(3);
 	ImGui::PopFont();
@@ -944,16 +1172,23 @@ bool SearchField(const char* id, const Rect& r, char* buf, int bufSize, const ch
 void Tooltip(const char* text) {
 	if (!text || !*text || !ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) return;
 	const ImVec2 m = ImGui::GetIO().MousePos;
-	const ImVec2 sz = TextSize(FontRole::Small, text);
-	Rect r = Rect::XYWH(m.x + S(14.0f), m.y + S(18.0f), sz.x + S(16.0f), sz.y + S(10.0f));
-	// Kept on screen: a control at the right or bottom edge puts its tip on the other side.
 	const ImVec2 ds = ImGui::GetIO().DisplaySize;
+	// A long tip wraps, so it stays readable and never runs off a narrow screen.
+	const char* starts[8];
+	const char* ends[8];
+	const int lines = std::max(1, WrapLines(FontRole::Small, text, std::min(S(460.0f), ds.x - S(32.0f)), starts, ends, 8));
+	const float lineH = TextSize(FontRole::Small, "Ag").y;
+	float textW = 0.0f;
+	for (int i = 0; i < lines; ++i) textW = std::max(textW, TextSize(FontRole::Small, starts[i], ends[i]).x);
+	Rect r = Rect::XYWH(m.x + S(14.0f), m.y + S(18.0f), textW + S(16.0f), lineH * (float)lines + S(10.0f));
+	// Kept on screen: a control at the right or bottom edge puts its tip on the other side.
 	if (r.max.x > ds.x - S(4.0f)) r = Rect::XYWH(std::max(S(4.0f), m.x - S(8.0f) - r.W()), r.min.y, r.W(), r.H());
 	if (r.max.y > ds.y - S(4.0f)) r = Rect::XYWH(r.min.x, m.y - S(8.0f) - r.H(), r.W(), r.H());
 	ImDrawList* dl = ImGui::GetForegroundDrawList();
 	dl->AddRectFilled(r.min, r.max, Rgb(0x1a1d22, 0xf5), S(4.0f));
 	dl->AddRect(r.min, r.max, Rgb(0xffffff, 0x1f), S(4.0f), 0, 1.0f);
-	Text(dl, FontRole::Small, ImVec2(r.min.x + S(8.0f), r.min.y + S(5.0f)), Ink::Body, text);
+	for (int i = 0; i < lines; ++i)
+		Text(dl, FontRole::Small, ImVec2(r.min.x + S(8.0f), r.min.y + S(5.0f) + lineH * (float)i), Ink::Body, starts[i], ends[i]);
 }
 
 bool AnyHovered() { return ImGui::GetIO().WantCaptureMouse; }

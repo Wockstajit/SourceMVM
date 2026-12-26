@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -76,6 +77,7 @@ struct Live {
 	double lightRest[Rig::kLightChannels] = {};
 	double light[Rig::kLightChannels] = {};
 	unsigned lightKeyed = 0;
+	unsigned seenFrame = 0;
 	bool Camera() const { return info.kind == "camera"; }
 	bool Animated() const { return keyed || armed; }
 	bool Rigged() const { return attached || keyed; }
@@ -144,7 +146,9 @@ std::string ControllerName(CEntityInstance* pawnOrController) {
 void ScanPlayers() {
 	g_players.clear();
 	if (!EntitiesReady()) return;
-	for (int i = 0, n = GetHighestEntityIndex(); i <= n; ++i) {
+	// Player controllers occupy indices 1..64 in Source 2 (no need to scan 0..2048/16384).
+	const int limit = (std::min)(64, GetHighestEntityIndex());
+	for (int i = 1; i <= limit; ++i) {
 		CEntityInstance* controller = EntityAt(i);
 		if (!controller || !controller->IsPlayerController()) continue;
 		const auto pawnHandle = controller->GetPlayerPawnHandle();
@@ -356,7 +360,14 @@ void ResolveAll() {
 	}
 }
 
+bool g_publishedNonEmpty = false;
+
 void Publish() {
+	bool any = false;
+	for (const auto& e : g_live) {
+		if (e.second.Rigged() || e.second.lightKeyed) { any = true; break; }
+	}
+	if (!any && !g_publishedNonEmpty) return;
 	RigTransient::State state;
 	for (const auto& e : g_live) {
 		const Live& l = e.second;
@@ -377,6 +388,7 @@ void Publish() {
 		}
 		state.objects[e.first] = entry;
 	}
+	g_publishedNonEmpty = !state.objects.empty();
 	RigTransient::Publish(std::move(state));
 }
 
@@ -387,6 +399,8 @@ void Publish() {
 // the drawer keeps it out of every captured frame. `rig overlay on|off`.
 bool g_overlayOn = true;
 bool g_overlayShown = false;
+uint64_t g_lastOverlayHash = 0;
+bool g_hasOverlayHash = false;
 // A keyed object's path is re-sampled only when its keys or its rest pose change.
 struct PathCache { int revision = -1; double rest[3] = {}; std::vector<std::array<double, 3>> points, keys; };
 std::map<int, PathCache> g_pathCache;
@@ -402,6 +416,8 @@ const PathCache& PathOf(int id, const Live& l, const TrackData& data, int revisi
 }
 
 void HideOverlay() {
+	g_hasOverlayHash = false;
+	g_lastOverlayHash = 0;
 	if (!g_overlayShown) return;
 	CameraBridge_SetSceneOverlay(nullptr);
 	g_overlayShown = false;
@@ -432,10 +448,51 @@ void PublishOverlay() {
 		LogOverlay(hidden, nullptr);
 		return;
 	}
-	auto overlay = std::make_shared<SceneOverlay>();
 	const TrackData& data = SceneKeys_Data();
 	const int revision = SceneKeys_Revision();
 	const int selected = Environment::SelectedObject();
+
+	// Fingerprint the overlay content first: skip shared_ptr<SceneOverlay> allocation, up to 4096
+	// path-point copies, and CampathDrawer mutex lock when static objects/paths have not changed.
+	uint64_t hash = 0xcbf29ce484222325ull;
+	auto mixU64 = [&hash](uint64_t v) { hash = (hash ^ v) * 0x100000001b3ull; };
+	auto mixF32 = [&mixU64](float v) { uint32_t bits = 0; std::memcpy(&bits, &v, sizeof(bits)); mixU64(bits); };
+	bool anyDrawable = false;
+	for (const auto& e : g_live) {
+		const Live& l = e.second;
+		const bool camera = l.Camera();
+		const bool light = l.info.kind == "point" || l.info.kind == "spot" || l.info.kind == "area";
+		if ((!camera && !light) || !l.info.enabled) continue;
+		const bool isSelected = (e.first == selected);
+		const bool hasPath = l.keyed && !l.attached;
+		const bool hasGlyph = l.visible && e.first != g_lookThrough && !l.resolved.view;
+		if (!hasPath && !hasGlyph) continue;
+		anyDrawable = true;
+		mixU64((uint64_t)(uint32_t)e.first);
+		mixU64((uint64_t)(camera ? 1 : (l.info.kind == "spot" ? 2 : l.info.kind == "area" ? 3 : 4)));
+		mixU64((uint64_t)(isSelected ? 1 : 0) | ((uint64_t)(hasPath ? 2 : 0)) | ((uint64_t)(hasGlyph ? 4 : 0)));
+		if (hasPath) {
+			mixU64((uint64_t)(int64_t)revision);
+			mixF32(float(l.rest[0])); mixF32(float(l.rest[1])); mixF32(float(l.rest[2]));
+		}
+		if (hasGlyph) {
+			mixF32(l.info.color.x); mixF32(l.info.color.y); mixF32(l.info.color.z);
+			mixF32(l.info.cone); mixF32(l.info.width); mixF32(l.info.height);
+			mixF32(float(l.world.pos.x)); mixF32(float(l.world.pos.y)); mixF32(float(l.world.pos.z));
+			mixF32(float(l.world.ang.pitch)); mixF32(float(l.world.ang.yaw)); mixF32(float(l.world.ang.roll));
+			mixF32(float(l.local[Rig::Fov]));
+		}
+	}
+	if (!anyDrawable) {
+		for (auto it = g_pathCache.begin(); it != g_pathCache.end();) it = g_live.count(it->first) ? std::next(it) : g_pathCache.erase(it);
+		HideOverlay();
+		LogOverlay("nothing to draw (no enabled light or camera)", nullptr);
+		return;
+	}
+	if (g_overlayShown && g_hasOverlayHash && hash == g_lastOverlayHash)
+		return;
+
+	auto overlay = std::make_shared<SceneOverlay>();
 	for (const auto& e : g_live) {
 		const Live& l = e.second;
 		const bool camera = l.Camera();
@@ -487,6 +544,8 @@ void PublishOverlay() {
 	LogOverlay("published", overlay.get());
 	CameraBridge_SetSceneOverlay(std::move(overlay));
 	g_overlayShown = true;
+	g_lastOverlayHash = hash;
+	g_hasOverlayHash = true;
 }
 
 // ---- Go to camera / Look through: its tick -------------------------------------------------
@@ -820,16 +879,30 @@ void SceneRig_RunMainThreadFrame() {
 	++g_frame;
 	if (g_sliderGesture && GetTickCount64() - g_sliderEditAt > 600) { g_sliderGesture = false; SceneKeys_EndGesture(true); }
 	const auto objects = Environment::ObjectSummaries();
+	// Fast idle exit: when no placed objects exist in the scene and nothing is pending.
+	if (objects.empty() && g_live.empty() && g_cameraRidesPending.empty() && !g_goto.id) {
+		if (g_publishedNonEmpty) Publish();
+		if (g_overlayShown) HideOverlay();
+		return;
+	}
 	const TrackData& data = SceneKeys_Data();
 	const double tick = SceneKeys_AppliedTick();
-	std::map<int, Live> next;
+	const bool anyTrackFields = !data.fields.empty();
+	const bool anyTrackArmed = !data.armed.empty();
+	const bool checkChannels = anyTrackFields || anyTrackArmed;
+	// Update g_live in-place instead of allocating and swapping a fresh std::map every frame.
 	for (const auto& info : objects) {
-		Live l;
-		if (const Live* old = Find(info.id)) { l.playerPose = old->playerPose; l.hold = old->hold; l.parent = old->parent; }
+		Live& l = g_live[info.id];
+		l.seenFrame = g_frame;
 		l.info = info;
+		l.keyed = false;
+		l.armed = false;
+		l.keys = 0;
+		l.lightKeyed = 0;
 		const auto a = data.attach.find(info.id);
 		l.attached = a != data.attach.end();
 		if (l.attached) l.att = a->second;
+		else l.att = Rig::Attachment{};
 		if (l.attached) Rig::PoseToChannels(l.att.offset, info.fov, l.rest);
 		else {
 			Pose base;
@@ -837,32 +910,42 @@ void SceneRig_RunMainThreadFrame() {
 			base.ang = {info.angles.x, info.angles.y, info.angles.z};
 			Rig::PoseToChannels(base, info.fov, l.rest);
 		}
-		for (int c = 0; c < Rig::kPoseChannels; ++c) {
-			const ChannelSpec* spec = ObjectSpec(info.id, c);
-			l.local[c] = l.rest[c];
-			if (data.armed.count(spec->id)) l.armed = true;
-			const auto f = data.fields.find(spec->id);
-			if (f == data.fields.end() || f->second.empty()) continue;
-			l.keys = (std::max)(l.keys, int(f->second.size()));
-			if (data.muted.count(spec->id)) continue;
-			l.local[c] = Sample(*spec, f->second, tick, Value{{l.rest[c]}, {}}).numbers[0];
-			l.keyed = true;
+		if (checkChannels) {
+			for (int c = 0; c < Rig::kPoseChannels; ++c) {
+				const ChannelSpec* spec = ObjectSpec(info.id, c);
+				l.local[c] = l.rest[c];
+				if (anyTrackArmed && data.armed.count(spec->id)) l.armed = true;
+				if (!anyTrackFields) continue;
+				const auto f = data.fields.find(spec->id);
+				if (f == data.fields.end() || f->second.empty()) continue;
+				l.keys = (std::max)(l.keys, int(f->second.size()));
+				if (data.muted.count(spec->id)) continue;
+				l.local[c] = Sample(*spec, f->second, tick, Value{{l.rest[c]}, {}}).numbers[0];
+				l.keyed = true;
+			}
+		} else {
+			std::copy(l.rest, l.rest + Rig::kPoseChannels, l.local);
 		}
 		const double lightRest[Rig::kLightChannels] = {info.intensity, info.range, info.cone, info.radius, info.width, info.height,
 			info.color.x * 255.0, info.color.y * 255.0, info.color.z * 255.0};
-		for (int i = 0; i < Rig::kLightChannels; ++i) {
-			l.lightRest[i] = l.light[i] = lightRest[i];
-			if (!Rig::IsLightKind(info.kind)) continue;
-			const ChannelSpec* spec = ObjectSpec(info.id, Rig::kPoseChannels + i);
-			if (data.armed.count(spec->id)) l.armed = true;
-			const auto f = data.fields.find(spec->id);
-			if (f == data.fields.end() || f->second.empty() || data.muted.count(spec->id)) continue;
-			l.light[i] = Sample(*spec, f->second, tick, Value{{lightRest[i]}, {}}).numbers[0];
-			l.lightKeyed |= 1u << i;
+		std::copy(lightRest, lightRest + Rig::kLightChannels, l.lightRest);
+		std::copy(lightRest, lightRest + Rig::kLightChannels, l.light);
+		if (checkChannels && Rig::IsLightKind(info.kind)) {
+			for (int i = 0; i < Rig::kLightChannels; ++i) {
+				const ChannelSpec* spec = ObjectSpec(info.id, Rig::kPoseChannels + i);
+				if (anyTrackArmed && data.armed.count(spec->id)) l.armed = true;
+				if (!anyTrackFields) continue;
+				const auto f = data.fields.find(spec->id);
+				if (f == data.fields.end() || f->second.empty() || data.muted.count(spec->id)) continue;
+				l.light[i] = Sample(*spec, f->second, tick, Value{{lightRest[i]}, {}}).numbers[0];
+				l.lightKeyed |= 1u << i;
+			}
 		}
-		next[info.id] = std::move(l);
 	}
-	g_live.swap(next);
+	for (auto it = g_live.begin(); it != g_live.end();) {
+		if (it->second.seenFrame != g_frame) it = g_live.erase(it);
+		else ++it;
+	}
 	ReadBridgeView();
 	if (!g_cameraRidesPending.empty()) {
 		std::vector<int> waiting;
@@ -933,6 +1016,7 @@ void SceneRig_Reset() {
 	GrenadeIndex_Reset(); // another demo: its grenades are not this one's
 	g_live.clear();
 	g_lookThrough = 0;
+	g_publishedNonEmpty = false;
 	RigTransient::Publish(RigTransient::State{});
 	g_pathCache.clear();
 	HideOverlay();

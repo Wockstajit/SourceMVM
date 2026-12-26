@@ -190,16 +190,22 @@ inline float LightVisibleReach(const LightRecord& light,float radius,float cutof
 // held items; beams, cookies and lights without a proven finite range are always listed.
 inline constexpr float FirstPersonLightReach=96.f;
 inline bool FirstPersonLight(const LightRecord& light,const Vec3& camera,float reach=FirstPersonLightReach,float cutoff=0) {
-    ClusterHull cookie;
-    if(light[80]>0||GlassClusterHull(light,cookie))return true;
+    if(light[80]>0)return true;
+    if(light[35]==0&&light[43]>0){ClusterHull cookie;if(GlassClusterHull(light,cookie))return true;}
     if(!(light[37]<0)||!std::isfinite(light[36])||!std::isfinite(light[37]))return true;
     float radius=-light[36]/light[37];
     if(!(radius>=0)||!std::isfinite(radius))return true;
-    radius=LightVisibleReach(light,radius,cutoff);
     const Vec3 delta=Vec3{light[32],light[33],light[34]}-camera;
     const float distance=Dot(delta,delta);
     if(!std::isfinite(distance))return true;
-    return distance<=(radius+reach)*(radius+reach);
+    const float fullReach=radius+reach;
+    if(distance>fullReach*fullReach)return false;
+    if(cutoff>0){
+        radius=LightVisibleReach(light,radius,cutoff);
+        const float visibleReach=radius+reach;
+        return distance<=visibleReach*visibleReach;
+    }
+    return true;
 }
 // Exact projected sphere tangents, intersected with the existing conservative cone/box.
 // The eye-plane crossing case retains the clipped hull; dividing by a nearly zero tangent

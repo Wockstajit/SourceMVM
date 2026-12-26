@@ -196,20 +196,21 @@ public:
 private:
 	// The frame whose removal leaves the smallest bridgeable gap between two frames of one take, or -1.
 	int ThinSlot(uint64_t revision) const {
-		std::vector<int> order;
-		order.reserve(m_entries.size());
+		m_orderScratch.clear();
+		if (m_orderScratch.capacity() < m_entries.size())
+			m_orderScratch.reserve(m_entries.size());
 		for (int i = 0; i < (int)m_entries.size(); ++i)
-			if (m_entries[i].used && m_entries[i].revision == revision) order.push_back(i);
-		std::sort(order.begin(), order.end(), [this](int a, int b) { return m_entries[a].worldTime < m_entries[b].worldTime; });
+			if (m_entries[i].used && m_entries[i].revision == revision) m_orderScratch.push_back(i);
+		std::sort(m_orderScratch.begin(), m_orderScratch.end(), [this](int a, int b) { return m_entries[a].worldTime < m_entries[b].worldTime; });
 		int best = -1;
 		double bestGap = kServeBridgeTicks + 1e-9;
-		for (size_t k = 1; k + 1 < order.size(); ++k) {
-			const Entry& p = m_entries[order[k - 1]];
-			const Entry& e = m_entries[order[k]];
-			const Entry& n = m_entries[order[k + 1]];
+		for (size_t k = 1; k + 1 < m_orderScratch.size(); ++k) {
+			const Entry& p = m_entries[m_orderScratch[k - 1]];
+			const Entry& e = m_entries[m_orderScratch[k]];
+			const Entry& n = m_entries[m_orderScratch[k + 1]];
 			if (p.take != e.take || n.take != e.take) continue;
 			const double gap = n.worldTime - p.worldTime;
-			if (gap < bestGap) { bestGap = gap; best = order[k]; }
+			if (gap < bestGap) { bestGap = gap; best = m_orderScratch[k]; }
 		}
 		return best;
 	}
@@ -302,6 +303,7 @@ public:
 
 private:
 	std::vector<Entry> m_entries;
+	mutable std::vector<int> m_orderScratch;
 };
 
 // A take that started at or before the shot's first key (+1 for a seek landing one past) is

@@ -32,16 +32,17 @@ public:
 
 	// Distort the whole backbuffer in place. strength is a plain multiplier on the reference
 	// k1/k2 coefficients (1.0 = default look). Runs on the render thread with
-	// the immediate context + backbuffer RTV delivered by the BeforeUi2 callback.
+	// the immediate context + backbuffer RTV delivered by the BeforeUi callback.
 	void Apply(ID3D11DeviceContext* pImmediateContext, ID3D11RenderTargetView* pTarget,
 		float strength);
+	void Apply(ID3D11DeviceContext* pImmediateContext, ID3D11RenderTargetView* pTarget,
+		ID3D11Texture2D* pBackbuffer, const D3D11_TEXTURE2D_DESC& bbDesc, DXGI_FORMAT viewFmt,
+		float strength);
+
+	// Releases any cached transient target state (shared colour scratch is owned by PostPassShared).
+	void ReleaseTemp();
 
 private:
-	void ReleaseTemp();
-	// viewFormat is the TYPED format used for the temp texture + SRV (the backbuffer itself may
-	// be TYPELESS, which cannot back an SRV); it comes from the render-target view's format.
-	bool EnsureTemp(const D3D11_TEXTURE2D_DESC& backbufferDesc, DXGI_FORMAT viewFormat);
-
 	ID3D11Device* m_Device = nullptr;
 	ID3D11DeviceContext* m_DeviceContext = nullptr; // deferred
 
@@ -50,17 +51,16 @@ private:
 	ID3D11InputLayout* m_InputLayout = nullptr;
 	ID3D11Buffer* m_VertexBuffer = nullptr;         // static 4-vertex NDC quad
 	ID3D11Buffer* m_VsConstantBuffer = nullptr;     // static identity matrix
-	ID3D11Buffer* m_PsConstantBuffer = nullptr;     // per-frame k1/k2/aspect (UpdateSubresource)
+	ID3D11Buffer* m_PsConstantBuffer = nullptr;     // cached k1/k2/aspect
 	ID3D11SamplerState* m_SamplerState = nullptr;   // linear clamp
 	ID3D11RasterizerState* m_RasterizerState = nullptr; // solid, cull none
 	ID3D11DepthStencilState* m_DepthStencilState = nullptr; // depth off
 	ID3D11BlendState* m_BlendState = nullptr;       // opaque overwrite
 
-	ID3D11Texture2D* m_TempTexture = nullptr;       // single-sample copy of the backbuffer
-	ID3D11ShaderResourceView* m_TempSrv = nullptr;
-	UINT m_TempWidth = 0;
-	UINT m_TempHeight = 0;
-	DXGI_FORMAT m_TempFormat = DXGI_FORMAT_UNKNOWN;
+	UINT m_LastCbWidth = 0;
+	UINT m_LastCbHeight = 0;
+	float m_LastCbStrength = -1.0f;
+	bool m_CbValid = false;
 };
 
 // Free-function bridge used by the filmmaker module (main/UI thread), which

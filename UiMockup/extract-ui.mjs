@@ -30,8 +30,8 @@ export const SURFACES = [
   // now (Ui/, reviewed in UiMockupNative), and so are the marker, movie, aim-crosshair and FX debug
   // HUDs: none of them has a Panorama script to extract.
   { id: 'demobar',        file: 'DemoBarButtonsJs.h',         api: null,           label: 'Demo Bar Buttons',        group: 'ingame', note: 'Buttons docked onto the native CS2 demo playback bar' },
-  { id: 'eastereggs',     file: 'EasterEggOverlayJs.h',       api: 'MvmEggs',      label: 'Easter Eggs',             group: 'ingame', note: 'Gen X hints, E-girl sparkles, Sony Vegas intervention, Clippy' },
-  { id: 'onboarding',     file: 'OnboardingJs.h',             api: 'MvmOnboarding', label: 'Onboarding (Clippy)',    group: 'ingame', note: 'Clippy the clapperboard and the sample lesson; open it with mvm_onboarding' },
+  { id: 'eastereggs',     file: 'EasterEggOverlayJs.h',       api: 'MvmEggs',      label: 'Easter Eggs',             group: 'ingame', note: 'Gen X hints, E-girl sparkles, Sony Vegas intervention, the paperclip' },
+  { id: 'onboarding',     file: 'OnboardingJs.h',             api: 'MvmOnboarding', label: 'Onboarding (Clappy)',    group: 'ingame', note: "Clappy the clapperboard and his short tour; opens on the first launch, or with mvm_onboarding" },
   { id: 'filmmakergui',   file: 'FilmmakerGuiJs.h',           api: 'Filmmaker',    label: 'Demos Tab (main menu)',   group: 'menu',   note: 'Main-menu demo library + organizer. Menu context, not in-game.' },
   { id: 'workshop', file: 'WorkshopFilterJs.h', files: ['PlayMenuStripJs.h', 'WorkshopFilterJs.h', 'WorkshopKeywordEditorJs.h'], sourceDir: '../PlayMenu', api: 'MvmPlay', label: 'Workshop Maps', group: 'menu', note: 'Native map grid with shared Workshop filters and keyword editor.' },
   { id: 'videoresolution',file: 'VideoSettingsResolutionJs.h',api: 'MvmResolutionSettings', label: 'Custom Resolution (video settings)', group: 'menu', note: 'Injected into CS2 Video settings. Menu context, not in-game.' },

@@ -301,11 +301,19 @@ async function writeIniFor(runtimeDir, ffmpegExe) {
   if (!runtimeDir || !ffmpegExe) return { ok: false, message: 'Nothing to point at.' };
   const iniDir = path.join(runtimeDir, 'ffmpeg');
   const ini = path.join(iniDir, 'ffmpeg.ini');
-  await fsp.mkdir(iniDir, { recursive: true });
   // GetPrivateProfileStringW reads this, so it must be a plain INI. No quoting around the path:
   // the Win32 profile API takes the rest of the line verbatim, and quotes would become part of
   // the value.
-  await fsp.writeFile(ini, `[Ffmpeg]\r\nPath=${ffmpegExe}\r\n`, 'utf8');
+  // UTF-16 with a byte order mark: Windows reads any other INI in the system's ANSI code page, and
+  // a path through a user folder with an accented name (Jürgen) then names no file.
+  const content = `\ufeff[Ffmpeg]\r\nPath=${ffmpegExe}\r\n`;
+  try {
+    if (await fsp.readFile(ini, 'utf16le') === content) return { ok: true, ini, path: ffmpegExe };
+  } catch {
+    // Missing or unreadable: create/overwrite below.
+  }
+  await fsp.mkdir(iniDir, { recursive: true });
+  await fsp.writeFile(ini, content, 'utf16le');
   return { ok: true, ini, path: ffmpegExe };
 }
 

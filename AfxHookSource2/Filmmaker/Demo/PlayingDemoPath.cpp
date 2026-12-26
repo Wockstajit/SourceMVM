@@ -15,6 +15,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <algorithm>
 #include <mutex>
@@ -230,21 +231,23 @@ std::wstring ResolvePlayingDemoPath() {
 	static std::wstring s_lastPath;
 	static DemoPathCache<std::string> s_enginePath;
 
-	if (!demo || !demo->IsPlayingDemo()) { s_lastDemo = nullptr; s_lastPath.clear(); s_enginePath.Clear(); return L""; }
+	if (!demo || !(demo->IsPlayingDemo() || demo->IsDemoPaused())) { s_lastDemo = nullptr; s_lastPath.clear(); return L""; }
 
 	// Primary: the engine's own getter (exact + robust). Fall back to the guarded object scan
 	// only if it yields nothing, so behaviour never regresses on an SDK the slot doesn't match.
+	// Keep s_enginePath warm across transient seek blips and use a 15 s TTL (writers already bump
+	// DemoProjectPathRevision() on every marker/rename change).
 	std::wstring resolved;
 	char ebuf[1024];
 	int en = SafeGetEngineDemoPath(ebuf, (int)sizeof(ebuf));
 	if (en > 0) {
-		const std::string raw(ebuf, en);
+		const std::string_view raw(ebuf, (size_t)en);
 		resolved = s_enginePath.Get(raw, reinterpret_cast<uintptr_t>(demo),
 			DemoProjectPathRevision(), GetTickCount64(), [&] {
-				std::wstring abs = ResolveAbsolute(Utf8ToWide(raw));
+				std::wstring abs = ResolveAbsolute(Utf8ToWide(std::string(raw)));
 				if (!EndsWithDemCI(abs)) abs += L".dem";
 				return CanonicalDemoPath(abs);
-			});
+			}, 15000);
 	} else {
 		s_enginePath.Clear();
 	}

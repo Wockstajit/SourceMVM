@@ -67,6 +67,21 @@ ViewFxPoseDeltas ViewFx::TrackAndPoseDeltas(float curTime, double x, double y, d
 	++m_dbgCalls;
 	ViewFxPoseDeltas out;
 
+	if (!AnyEnabled()) {
+		if (m_haveTrackSample) {
+			m_haveTrackSample = false;
+			m_velX = m_velY = 0.0; m_speed = 0.0;
+			++m_speedSerial;
+			m_teleportStreak = 0;
+			m_pendingDt = 0.0;
+			m_weaponSway.Reset();
+			m_weaponFloat.Reset();
+			m_deadzoneAim.Reset();
+			ViewFxVm_SetFreeAim(0.0, 0.0);
+		}
+		return out;
+	}
+
 	// Fresh sample on the first call OR any big clock jump -- IN EITHER DIRECTION. A demo
 	// seek BACKWARD moves curTime behind m_lastTrackTime; a forward-only gap check missed that,
 	// so the same-tick hold below then returned "held" forever (until playback crawled past the

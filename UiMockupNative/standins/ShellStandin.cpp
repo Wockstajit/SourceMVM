@@ -50,6 +50,8 @@ void InitShell(Model& m) {
 	s.camX = -214.0f; s.camY = 1337.0f; s.camZ = 145.0f;
 	s.camPitch = 1.1f; s.camYaw = 70.1f; s.camRoll = -1.6f;
 	s.camFov = 36.5f;
+	s.configPresets = { "Clean night look", "Default movie", "Handheld frag" };
+	s.configPreset = "Default movie";
 	s.language = "english";
 	s.version = "0.4.1";
 }
@@ -66,11 +68,37 @@ bool SimulateShell(Model& m, const std::string& line) {
 	}
 	// True view is the engine's demo prediction: 0 off, 1 and 2 show the predicted frame.
 	if (Is(w[0], "cl_demo_predict")) {
-		s.trueView = w.size() >= 2 ? std::atoi(w[1].c_str()) > 0 : !s.trueView;
+		const int level = w.size() >= 2 ? std::atoi(w[1].c_str()) : (s.trueView ? 0 : 1);
+		s.trueView = level > 0;
+		s.trueViewMismatch = level >= 2;
+		return true;
+	}
+	if (Is(w[0], "cl_trueview_show_doa_predictions")) {
+		s.trueViewDoa = w.size() >= 2 ? std::atoi(w[1].c_str()) != 0 : !s.trueViewDoa;
 		return true;
 	}
 	if (!Is(w[0], "mirv_filmmaker") || w.size() < 2) return false;
 	const std::string& sub = w[1];
+
+	// Config presets: settings preset save|load|delete "<name>".
+	if (Is(sub, "settings") && w.size() >= 5 && Is(w[2], "preset")) {
+		const size_t open = line.find('"'), close = line.rfind('"');
+		if (open == std::string::npos || close <= open) return true;
+		const std::string name = line.substr(open + 1, close - open - 1);
+		std::vector<std::string>& all = s.configPresets;
+		const auto at = std::find(all.begin(), all.end(), name);
+		if (Is(w[3], "save")) {
+			if (at == all.end()) all.push_back(name);
+			std::sort(all.begin(), all.end());
+			s.configPreset = name;
+		} else if (Is(w[3], "load") && at != all.end()) {
+			s.configPreset = name;
+		} else if (Is(w[3], "delete") && at != all.end()) {
+			all.erase(at);
+			if (s.configPreset == name) s.configPreset.clear();
+		}
+		return true;
+	}
 
 	// The mockup's own switch to an offline private match (the game's host picks it from MvmTest):
 	// `mirv_filmmaker mockup live on|off`, e.g. capture.mjs --run "mirv_filmmaker mockup live on".

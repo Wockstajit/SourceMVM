@@ -5,6 +5,7 @@
 
 #include <stack>
 #include <mutex>
+#include <vector>
 
 namespace advancedfx {
 
@@ -33,6 +34,23 @@ namespace advancedfx {
 		virtual void ReleaseBuffer(CGrowingBuffer* buffer) {
 			std::unique_lock<std::mutex> lock(m_BuffersMutex);
 			m_Buffers.push(buffer);
+		}
+
+		void Trim(size_t maxKeep = 0) {
+			std::vector<CGrowingBuffer*> toDelete;
+			{
+				std::unique_lock<std::mutex> lock(m_BuffersMutex);
+				while (m_Buffers.size() > maxKeep) {
+					toDelete.push_back(m_Buffers.top());
+					m_Buffers.pop();
+				}
+			}
+			for (CGrowingBuffer* buffer : toDelete)
+				delete buffer;
+		}
+
+		void Clear() {
+			Trim(0);
 		}
 
 	private:

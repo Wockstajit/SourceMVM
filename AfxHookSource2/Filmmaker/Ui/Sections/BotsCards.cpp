@@ -299,7 +299,7 @@ void DirectingRows(PanelCtx& c, Column& col, int sel) {
 
 	const std::vector<const char*> walk = options({ own, T("After you") });
 	const int w = CfgCam::PickRow(col, "walk", T("Walks"), walk.data(), (int)walk.size(), current(t.walk, t.walkTake, 2),
-		T("a take that is gone"), ok, TX("Has the bot follow someone, through the same doors and jumps, until you press Stop. It does not shoot while it follows."));
+		T("a take that is gone"), ok, TX("Has the bot come along with someone until you press Stop. It keeps its own place near them and shoots at enemies it sees."));
 	if (w == 0) c.act.Run("mirv_filmmaker takes walk %d off", n);
 	else if (w == 1) c.act.Run("mirv_filmmaker takes walk %d you", n);
 	else if (w > 1) c.act.Run("mirv_filmmaker takes walk %d take %d", n, others[w - 2] + 1);
@@ -696,8 +696,15 @@ void ActorsCard(PanelCtx& c, Column& col) {
 			T("Places a bot under your crosshair, facing you.")))
 			c.act.Run("mirv_filmmaker takes actor place");
 		if (WideButton(col, "follower", T("Add a bot that follows you"), ButtonKind::Plain, ok,
-			T("Adds a bot behind you that walks where you walk until you press Stop. Takes > Directing changes who it follows and how closely.")))
+			T("Adds a bot that comes along with you until you press Stop and shoots at enemies it sees. Takes > Directing changes who it follows and how closely.")))
 			c.act.Run("mirv_filmmaker takes actor follow");
+		float spread = m.botSpread;
+		if (CfgCam::ValueRow(col, { "botspread", TX("How far they spread"), 0, 3000, 0, "u", false,
+				TX("How far from you bots may go to take their own route. At 0 they stay near you.") }, m.botSpread, spread, ok))
+			c.act.Run("mirv_filmmaker takes botspread %.0f", (double)spread);
+		if (Look::SwitchPress(col, "botdamage", TX("Following bots do damage"), m.botDamage,
+			TX("When off, their shots hurt nobody and only you can kill them."), ok))
+			c.act.Run("mirv_filmmaker takes botdamage %s", m.botDamage ? "off" : "on");
 		if (Look::SwitchPress(col, "thirdperson", TX("Third-person preview"), m.thirdPerson,
 			TX("Shows your character from behind, so you can watch its animation while you move or record."), ok))
 			c.act.Run("mirv_filmmaker takes thirdperson %s", m.thirdPerson ? "off" : "on");

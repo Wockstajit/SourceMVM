@@ -6,8 +6,12 @@
 
 #include <Windows.h>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cwctype>
 #include <fstream>
-#include <sstream>
+#include <mutex>
+#include <unordered_set>
 #include <vector>
 
 namespace Filmmaker {
@@ -63,29 +67,85 @@ std::string WideToUtf8(const std::wstring& s) {
 }
 
 // Locates FilmmakerDemoInfo.exe. An explicit override wins, then a few staging
-// layouts relative to this DLL are tried.
+// layouts relative to this DLL are tried (cached once per process).
 std::wstring FindHelperExe() {
 	wchar_t over[MAX_PATH];
 	DWORD n = GetEnvironmentVariableW(L"MIRV_FILMMAKER_DEMOINFO", over, MAX_PATH);
 	if (n > 0 && n < MAX_PATH && FileExists(over))
 		return std::wstring(over, n);
 
-	std::wstring dir = SelfModuleDir();
-	if (dir.empty())
-		return std::wstring();
+	static std::mutex s_exeMx;
+	static bool s_probed = false;
+	static std::wstring s_cached;
+	std::lock_guard<std::mutex> lock(s_exeMx);
+	if (s_probed)
+		return s_cached;
 
-	const wchar_t* rels[] = {
-		L"\\FilmmakerDemoInfo\\FilmmakerDemoInfo.exe", // <dir>\FilmmakerDemoInfo\...
-		L"\\FilmmakerDemoInfo.exe",                    // <dir>\FilmmakerDemoInfo.exe
-		L"\\..\\FilmmakerDemoInfo\\FilmmakerDemoInfo.exe", // <dir>\..\FilmmakerDemoInfo\...
-	};
-	for (const wchar_t* rel : rels) {
-		std::wstring cand = dir + rel;
-		if (FileExists(cand))
-			return cand;
+	std::wstring dir = SelfModuleDir();
+	if (!dir.empty()) {
+		const wchar_t* rels[] = {
+			L"\\FilmmakerDemoInfo\\FilmmakerDemoInfo.exe", // <dir>\FilmmakerDemoInfo\...
+			L"\\FilmmakerDemoInfo.exe",                    // <dir>\FilmmakerDemoInfo.exe
+			L"\\..\\FilmmakerDemoInfo\\FilmmakerDemoInfo.exe", // <dir>\..\FilmmakerDemoInfo\...
+		};
+		for (const wchar_t* rel : rels) {
+			std::wstring cand = dir + rel;
+			if (FileExists(cand)) {
+				s_cached = std::move(cand);
+				break;
+			}
+		}
 	}
-	return std::wstring();
+	s_probed = true;
+	return s_cached;
 }
+
+// Per-demo in-flight deduplication so concurrent callers (DemoLibrary Phase 2, DemoScan,
+// RoundHeatmap) share one subprocess execution and read the freshly written cache instead of
+// spawning duplicate FilmmakerDemoInfo.exe processes for the same uncached demo.
+std::mutex g_inflightMx;
+std::condition_variable g_inflightCv;
+std::unordered_set<std::wstring> g_inflightKeys;
+
+std::wstring MakeInflightKey(const std::wstring& demoPath, const wchar_t* mode) {
+	std::wstring key;
+	key.reserve(demoPath.size() + 8);
+	for (wchar_t c : demoPath)
+		key.push_back((wchar_t)towlower(c == L'/' ? L'\\' : c));
+	key.push_back(L'|');
+	key.append(mode);
+	return key;
+}
+
+struct InflightSlot {
+	std::wstring key;
+	bool owned = false;
+	bool waited = false; // true if another thread ran while we waited -> caller should re-check cache
+
+	InflightSlot(const std::wstring& k, const std::atomic<bool>* cancel) : key(k) {
+		std::unique_lock<std::mutex> lk(g_inflightMx);
+		while (g_inflightKeys.count(key)) {
+			waited = true;
+			if (cancel && cancel->load()) return;
+			g_inflightCv.wait_for(lk, std::chrono::milliseconds(50));
+		}
+		if (cancel && cancel->load()) return;
+		g_inflightKeys.insert(key);
+		owned = true;
+	}
+	~InflightSlot() { Release(); }
+	void Release() {
+		if (!owned) return;
+		{
+			std::lock_guard<std::mutex> lk(g_inflightMx);
+			g_inflightKeys.erase(key);
+		}
+		owned = false;
+		g_inflightCv.notify_all();
+	}
+	InflightSlot(const InflightSlot&) = delete;
+	InflightSlot& operator=(const InflightSlot&) = delete;
+};
 
 bool GetWriteTime(const std::wstring& path, ULONGLONG& out) {
 	WIN32_FILE_ATTRIBUTE_DATA fad;
@@ -99,12 +159,17 @@ bool GetWriteTime(const std::wstring& path, ULONGLONG& out) {
 }
 
 std::string ReadFileUtf8(const std::wstring& path) {
-	std::ifstream f(path, std::ios::binary);
+	std::ifstream f(path, std::ios::binary | std::ios::ate);
 	if (!f)
 		return std::string();
-	std::ostringstream ss;
-	ss << f.rdbuf();
-	return ss.str();
+	const std::streamoff sz = f.tellg();
+	if (sz <= 0)
+		return std::string();
+	std::string out((size_t)sz, '\0');
+	f.seekg(0, std::ios::beg);
+	if (!f.read(out.data(), sz))
+		return std::string();
+	return out;
 }
 
 // Writes a temporary file next to path, then moves it over path in one step. Two scans of the same
@@ -153,9 +218,8 @@ std::string RunCaptureStdoutArgs(const std::wstring& exe, const std::vector<std:
 	return run.out;
 }
 
-bool ParseJson(const std::string& json, DemoHelperResult& out) {
-	JsonValue root;
-	if (!JsonParse(json, root) || root.type != JsonValue::Type::Object) {
+bool ParseJsonRoot(const JsonValue& root, DemoHelperResult& out) {
+	if (root.type != JsonValue::Type::Object) {
 		out.error = "helper output was not valid JSON";
 		return false;
 	}
@@ -225,6 +289,47 @@ bool ParseJson(const std::string& json, DemoHelperResult& out) {
 	return true;
 }
 
+bool ParseJson(const std::string& json, DemoHelperResult& out) {
+	JsonValue root;
+	if (!JsonParse(json, root) || root.type != JsonValue::Type::Object) {
+		out.error = "helper output was not valid JSON";
+		return false;
+	}
+	return ParseJsonRoot(root, out);
+}
+
+bool TryLoadCachedScoreboard(const std::wstring& cachePath, const std::wstring& exe,
+	bool haveDemoTime, ULONGLONG demoTime, bool haveHelperTime, ULONGLONG helperTime,
+	bool wantNamesFast, DemoHelperResult& out) {
+	ULONGLONG cacheTime = 0;
+	if (!GetWriteTime(cachePath, cacheTime)
+		|| (haveDemoTime && cacheTime < demoTime)
+		|| (haveHelperTime && cacheTime < helperTime))
+		return false;
+	std::string cachedJson = ReadFileUtf8(cachePath);
+	JsonValue cachedRoot;
+	if (cachedJson.empty() || !JsonParse(cachedJson, cachedRoot)
+		|| cachedRoot.type != JsonValue::Type::Object)
+		return false;
+	const JsonValue* okv = cachedRoot.Find("ok");
+	if (!okv || !okv->AsBool(false)) {
+		if (const JsonValue* e = cachedRoot.Find("error"))
+			out.error = e->AsString("cached helper result is ok=false");
+		else
+			out.error = "cached helper result is ok=false";
+		return true; // cached negative result (ok == false)
+	}
+	DemoHelperResult cached;
+	if (ParseJsonRoot(cachedRoot, cached)
+		&& cached.schemaVersion == kSchemaVersion
+		&& (wantNamesFast || !cached.namesOnly)) {
+		cached.helperPath = WideToUtf8(exe);
+		out = std::move(cached);
+		return true;
+	}
+	return false;
+}
+
 } // namespace
 
 DemoHelperResult ReadDemoInfoViaHelper(const std::wstring& demoPath,
@@ -238,7 +343,7 @@ DemoHelperResult ReadDemoInfoViaHelper(const std::wstring& demoPath,
 	const std::wstring exe = FindHelperExe();
 	result.helperPath = WideToUtf8(exe);
 
-	ULONGLONG demoTime = 0, cacheTime = 0, helperTime = 0;
+	ULONGLONG demoTime = 0, helperTime = 0;
 	const bool haveDemoTime = GetWriteTime(demoPath, demoTime);
 	const bool haveHelperTime = !exe.empty() && GetWriteTime(exe, helperTime);
 
@@ -247,38 +352,24 @@ DemoHelperResult ReadDemoInfoViaHelper(const std::wstring& demoPath,
 	// matches the current schema, and actually has the data this call needs (a
 	// names-only cache cannot satisfy a full-parse request from a demo that has no
 	// matchmaking sidecar).
-	if (GetWriteTime(cachePath, cacheTime)
-		&& (!haveDemoTime || cacheTime >= demoTime)
-		&& (!haveHelperTime || cacheTime >= helperTime)) {
-		std::string cachedJson = ReadFileUtf8(cachePath);
-		JsonValue cachedRoot;
-		if (!cachedJson.empty() && JsonParse(cachedJson, cachedRoot)
-			&& cachedRoot.type == JsonValue::Type::Object) {
-			const JsonValue* okv = cachedRoot.Find("ok");
-			if (!okv || !okv->AsBool(false)) {
-				// Cached NEGATIVE: the helper ran but couldn't parse this demo. The
-				// freshness gate above already discards it once the demo or helper exe
-				// changes, so honoring it here stops us re-launching the (slow, external)
-				// helper on every scan for a permanently unparseable demo.
-				if (const JsonValue* e = cachedRoot.Find("error"))
-					result.error = e->AsString("cached helper result is ok=false");
-				else
-					result.error = "cached helper result is ok=false";
-				return result; // ok == false
-			}
-			DemoHelperResult cached;
-			if (ParseJson(cachedJson, cached)
-				&& cached.schemaVersion == kSchemaVersion
-				&& (wantNamesFast || !cached.namesOnly)) {
-				cached.helperPath = WideToUtf8(exe);
-				return cached;
-			}
-		}
-	}
+	if (TryLoadCachedScoreboard(cachePath, exe, haveDemoTime, demoTime, haveHelperTime, helperTime, wantNamesFast, result))
+		return result;
 
 	if (exe.empty()) {
 		result.error = "FilmmakerDemoInfo helper executable was not found";
 		return result; // no helper -> caller falls back to the sidecar
+	}
+
+	// Deduplicate concurrent parses of the same uncached demo across threads.
+	InflightSlot inflight(MakeInflightKey(demoPath, L"info"), cancel);
+	if (!inflight.owned) {
+		result.error = "demo info helper was cancelled";
+		return result;
+	}
+	if (inflight.waited) {
+		cachePath = DemoProjectStore_GeneratedForLoad(ProjectGame::Cs2, demoPath, ProjectGenerated::Scoreboard);
+		if (TryLoadCachedScoreboard(cachePath, exe, haveDemoTime, demoTime, haveHelperTime, helperTime, wantNamesFast, result))
+			return result;
 	}
 
 	std::wstring idsArg;
@@ -328,6 +419,21 @@ std::string ReadRoundPathsViaHelper(const std::wstring& demoPath, std::string& e
 		error = "FilmmakerDemoInfo helper executable was not found";
 		return {};
 	}
+	InflightSlot inflight(MakeInflightKey(demoPath, L"paths"), cancel);
+	if (!inflight.owned) {
+		error = "round paths scan was cancelled";
+		return {};
+	}
+	if (inflight.waited) {
+		const std::wstring refreshed = DemoProjectStore_GeneratedForLoad(ProjectGame::Cs2, demoPath, ProjectGenerated::RoundPaths);
+		if (GetWriteTime(refreshed, cacheTime)
+			&& (!haveDemoTime || cacheTime >= demoTime)
+			&& (!haveHelperTime || cacheTime >= helperTime)) {
+			std::string cached = ReadFileUtf8(refreshed);
+			if (!cached.empty())
+				return cached;
+		}
+	}
 	std::string out = RunCaptureStdoutArgs(exe, { demoPath, L"-paths" }, cancel);
 	if (out.empty()) {
 		error = cancel && cancel->load() ? "round paths scan was cancelled" : "round paths scan produced nothing";
@@ -346,52 +452,68 @@ void ReadDemoInfoAndPathsViaHelper(const std::wstring& demoPath,
 	ULONGLONG demoTime = 0, scoreTime = 0, pathsTime = 0, helperTime = 0;
 	const bool haveDemoTime = GetWriteTime(demoPath, demoTime);
 	const bool haveHelperTime = !exe.empty() && GetWriteTime(exe, helperTime);
-	const std::wstring scoreCache = DemoProjectStore_GeneratedForLoad(ProjectGame::Cs2, demoPath, ProjectGenerated::Scoreboard);
-	const std::wstring pathsCache = DemoProjectStore_GeneratedForLoad(ProjectGame::Cs2, demoPath, ProjectGenerated::RoundPaths);
+	std::wstring scoreCache = DemoProjectStore_GeneratedForLoad(ProjectGame::Cs2, demoPath, ProjectGenerated::Scoreboard);
+	std::wstring pathsCache = DemoProjectStore_GeneratedForLoad(ProjectGame::Cs2, demoPath, ProjectGenerated::RoundPaths);
 
-	const bool scoreFresh = GetWriteTime(scoreCache, scoreTime)
+	bool scoreFresh = GetWriteTime(scoreCache, scoreTime)
 		&& (!haveDemoTime || scoreTime >= demoTime)
 		&& (!haveHelperTime || scoreTime >= helperTime);
-	const bool pathsFresh = GetWriteTime(pathsCache, pathsTime)
+	bool pathsFresh = GetWriteTime(pathsCache, pathsTime)
 		&& (!haveDemoTime || pathsTime >= demoTime)
 		&& (!haveHelperTime || pathsTime >= helperTime);
 
 	// Fast path: when BOTH caches are missing/stale and the helper is available, run ONE -both pass.
 	if (!scoreFresh && !pathsFresh && !exe.empty()) {
-		const std::wstring scoreSave = DemoProjectStore_GeneratedForSave(ProjectGame::Cs2, demoPath, ProjectGenerated::Scoreboard);
-		const std::wstring pathsSave = DemoProjectStore_GeneratedForSave(ProjectGame::Cs2, demoPath, ProjectGenerated::RoundPaths);
-		if (!scoreSave.empty() && !pathsSave.empty()) {
-			const std::wstring suffix = L"." + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetCurrentThreadId()) + L".tmp";
-			const std::wstring scoreTmp = scoreSave + suffix;
-			const std::wstring pathsTmp = pathsSave + suffix;
-			std::string stdoutJson = RunCaptureStdoutArgs(exe, { demoPath, L"-both", scoreTmp, pathsTmp }, cancel);
-			if (cancel && cancel->load()) {
+		InflightSlot infoSlot(MakeInflightKey(demoPath, L"info"), cancel);
+		if (!infoSlot.owned) return;
+		InflightSlot pathsSlot(MakeInflightKey(demoPath, L"paths"), cancel);
+		if (!pathsSlot.owned) return;
+		if (infoSlot.waited || pathsSlot.waited) {
+			scoreCache = DemoProjectStore_GeneratedForLoad(ProjectGame::Cs2, demoPath, ProjectGenerated::Scoreboard);
+			pathsCache = DemoProjectStore_GeneratedForLoad(ProjectGame::Cs2, demoPath, ProjectGenerated::RoundPaths);
+			scoreFresh = GetWriteTime(scoreCache, scoreTime)
+				&& (!haveDemoTime || scoreTime >= demoTime)
+				&& (!haveHelperTime || scoreTime >= helperTime);
+			pathsFresh = GetWriteTime(pathsCache, pathsTime)
+				&& (!haveDemoTime || pathsTime >= demoTime)
+				&& (!haveHelperTime || pathsTime >= helperTime);
+		}
+		if (!scoreFresh && !pathsFresh) {
+			const std::wstring scoreSave = DemoProjectStore_GeneratedForSave(ProjectGame::Cs2, demoPath, ProjectGenerated::Scoreboard);
+			const std::wstring pathsSave = DemoProjectStore_GeneratedForSave(ProjectGame::Cs2, demoPath, ProjectGenerated::RoundPaths);
+			if (!scoreSave.empty() && !pathsSave.empty()) {
+				const std::wstring suffix = L"." + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+				const std::wstring scoreTmp = scoreSave + suffix;
+				const std::wstring pathsTmp = pathsSave + suffix;
+				std::string stdoutJson = RunCaptureStdoutArgs(exe, { demoPath, L"-both", scoreTmp, pathsTmp }, cancel);
+				if (cancel && cancel->load()) {
+					DeleteFileW(scoreTmp.c_str());
+					DeleteFileW(pathsTmp.c_str());
+					return;
+				}
+				if (stdoutJson == kGaveUpJson || stdoutJson == kTimedOutJson) {
+					// Running either single mode now would parse the demo that just failed again.
+					DeleteFileW(scoreTmp.c_str());
+					DeleteFileW(pathsTmp.c_str());
+					CacheResult(scoreSave, stdoutJson);
+					CacheResult(pathsSave, stdoutJson);
+					ParseJson(stdoutJson, outInfo);
+					outInfo.helperPath = WideToUtf8(exe);
+					outPathsBytes = stdoutJson;
+					return;
+				}
+				std::string pathsBytes = ReadFileUtf8(pathsTmp);
+				if (!stdoutJson.empty() && !pathsBytes.empty()) {
+					MoveFileExW(scoreTmp.c_str(), scoreSave.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+					MoveFileExW(pathsTmp.c_str(), pathsSave.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+					ParseJson(stdoutJson, outInfo);
+					outInfo.helperPath = WideToUtf8(exe);
+					outPathsBytes = std::move(pathsBytes);
+					return;
+				}
 				DeleteFileW(scoreTmp.c_str());
 				DeleteFileW(pathsTmp.c_str());
-				return;
 			}
-			if (stdoutJson == kGaveUpJson || stdoutJson == kTimedOutJson) {
-				// Running either single mode now would parse the demo that just failed again.
-				DeleteFileW(scoreTmp.c_str());
-				DeleteFileW(pathsTmp.c_str());
-				CacheResult(scoreSave, stdoutJson);
-				CacheResult(pathsSave, stdoutJson);
-				ParseJson(stdoutJson, outInfo);
-				outInfo.helperPath = WideToUtf8(exe);
-				outPathsBytes = stdoutJson;
-				return;
-			}
-			std::string pathsBytes = ReadFileUtf8(pathsTmp);
-			if (!stdoutJson.empty() && !pathsBytes.empty()) {
-				MoveFileExW(scoreTmp.c_str(), scoreSave.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-				MoveFileExW(pathsTmp.c_str(), pathsSave.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-				ParseJson(stdoutJson, outInfo);
-				outInfo.helperPath = WideToUtf8(exe);
-				outPathsBytes = std::move(pathsBytes);
-				return;
-			}
-			DeleteFileW(scoreTmp.c_str());
-			DeleteFileW(pathsTmp.c_str());
 		}
 	}
 

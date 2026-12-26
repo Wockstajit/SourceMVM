@@ -129,6 +129,7 @@ public:
 
 	CosmeticProfileStore& Store() { return m_store; }
 	const CosmeticProfileStore& Store() const { return m_store; }
+	uint64_t ProfileRevision() const { return m_profileRevision; }
 	const CosmeticFrameStats& LastFrameStats() const { return m_lastStats; }
 
 	// --- spectate resolution (for "target current" and debug) ---
@@ -363,7 +364,7 @@ private:
 	// Per-demo persistence (the "cosmetics" section of the playing demo's project.mvm). Every profile
 	// edit marks the store dirty; AdvanceFrameClocks writes it once edits go quiet, and a session change
 	// writes it to the OUTGOING demo before the store is cleared. LoadDemoProfiles binds the new demo.
-	void MarkProfilesChanged() { m_profilesDirty = true; m_profilesChangedFrame = m_frameCounter; }
+	void MarkProfilesChanged() { m_profilesDirty = true; m_profilesChangedFrame = m_frameCounter; ++m_profileRevision; }
 	void FlushProfiles();
 	void LoadDemoProfiles();
 	int ResolveSpectatedPaintkitOverride() const;
@@ -404,6 +405,7 @@ private:
 		uintptr_t entity;
 		uint32_t handle;
 		uint64_t mask;
+		uint64_t expectedField;
 	};
 	std::vector<LateWeaponMesh> m_lateMeshReassert;
 	// A native mesh selection is required exactly once per live entity+target. After that, demo
@@ -462,7 +464,7 @@ private:
 	std::unordered_map<uint32_t, CosmeticThemePawn> m_themeOriginalModels;
 	void InvalidateAgentStates();
 	std::unordered_map<uint32_t, CosmeticRecordedWeapon> m_recordedWeapons;
-	CosmeticRecordedWeapon* ObserveRecordedWeapon(CEntityInstance* entity, uint64_t owner, int definition);
+	CosmeticRecordedWeapon* ObserveRecordedWeapon(CEntityInstance* entity, unsigned char* itemView, uint64_t econXuid, uint64_t owner, int definition);
 	void MarkRecordedWeaponRestores(uint64_t owner = 0, int definition = 0);
 	void RunRecordedWeaponRestores();
 	bool m_weaponMaterialBusy = false; // deployed material work must finish before our pause resumes
@@ -498,6 +500,8 @@ private:
 	uint64_t m_nudgeRequestFrame = 0; // m_frameCounter at the last profile change (debounce anchor)
 	uint64_t m_totalNudges = 0;       // cumulative nudges completed (status/proof)
 	bool m_armed = false;             // start-clean: overrides apply only after reapplied this demo
+	bool m_inDemo = false;            // per-frame cached demo-context flag (updated in AdvanceFrameClocks)
+	uint64_t m_profileRevision = 0;   // bumped on profile/theme/bot-agent changes or session load/reset
 	std::wstring m_lastDemoPath;      // detect demo load/close (path change) -> clear the runtime store
 	bool m_portedDemo = false;
 	uint32_t m_refreshedPortedWeapon = 0;

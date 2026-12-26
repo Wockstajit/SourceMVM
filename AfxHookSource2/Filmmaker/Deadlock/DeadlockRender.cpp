@@ -105,7 +105,144 @@ std::wstring g_takeDir;
 // The render thread reads these; the main thread writes them. A capture is a coarse state change
 // rather than a per-frame handshake, so an atomic flag plus a tick target is enough.
 std::atomic<bool> g_captureArmed{ false };
+std::atomic<bool> g_ringDrainRequested{ false };
+std::atomic<size_t> g_ringPendingCount{ 0 };
+ULONGLONG g_finishingStartMs = 0;
 uint64_t g_frameLimit = 0;
+
+// Deferred 3-slot staging ring (render thread only, guarded by g_captureMutex) avoids per-frame
+// CreateTexture2D and synchronous Map() pipeline flushes while releasing 100% of VRAM on stop.
+constexpr size_t kDeadlockRingSlots = 3;
+struct DeadlockStagingSlot {
+	ID3D11Texture2D* staging = nullptr;
+	UINT w = 0, h = 0;
+	bool bgra = true;
+	bool inFlight = false;
+};
+ID3D11Device* g_ringDevice = nullptr; // non-owning identity check for device reset
+ID3D11Texture2D* g_resolveTex = nullptr;
+UINT g_ringW = 0, g_ringH = 0;
+DXGI_FORMAT g_ringFmt = DXGI_FORMAT_UNKNOWN;
+DeadlockStagingSlot g_ring[kDeadlockRingSlots];
+size_t g_ringHead = 0, g_ringTail = 0, g_ringCount = 0;
+
+void ReleaseDeadlockRing() {
+	if (g_resolveTex) { g_resolveTex->Release(); g_resolveTex = nullptr; }
+	for (DeadlockStagingSlot& slot : g_ring) {
+		if (slot.staging) { slot.staging->Release(); slot.staging = nullptr; }
+		slot.w = slot.h = 0;
+		slot.inFlight = false;
+	}
+	g_ringHead = g_ringTail = g_ringCount = 0;
+	g_ringPendingCount.store(0, std::memory_order_release);
+	g_ringDevice = nullptr;
+	g_ringW = g_ringH = 0;
+	g_ringFmt = DXGI_FORMAT_UNKNOWN;
+}
+
+bool EnsureDeadlockRing(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& desc) {
+	if (g_ringDevice == device && g_ringW == desc.Width && g_ringH == desc.Height
+		&& g_ringFmt == desc.Format && g_ring[0].staging != nullptr) {
+		if (desc.SampleDesc.Count <= 1 || g_resolveTex != nullptr)
+			return true;
+	}
+	ReleaseDeadlockRing();
+	if (desc.SampleDesc.Count > 1) {
+		D3D11_TEXTURE2D_DESC rd = desc;
+		rd.Usage = D3D11_USAGE_DEFAULT;
+		rd.BindFlags = 0;
+		rd.CPUAccessFlags = 0;
+		rd.MiscFlags = 0;
+		rd.SampleDesc.Count = 1;
+		rd.SampleDesc.Quality = 0;
+		if (FAILED(device->CreateTexture2D(&rd, nullptr, &g_resolveTex)) || !g_resolveTex) {
+			ReleaseDeadlockRing();
+			return false;
+		}
+	}
+	D3D11_TEXTURE2D_DESC staging = desc;
+	staging.Usage = D3D11_USAGE_STAGING;
+	staging.BindFlags = 0;
+	staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	staging.MiscFlags = 0;
+	staging.SampleDesc.Count = 1;
+	staging.SampleDesc.Quality = 0;
+	for (size_t i = 0; i < kDeadlockRingSlots; ++i) {
+		if (FAILED(device->CreateTexture2D(&staging, nullptr, &g_ring[i].staging)) || !g_ring[i].staging) {
+			ReleaseDeadlockRing();
+			return false;
+		}
+	}
+	g_ringDevice = device;
+	g_ringW = desc.Width;
+	g_ringH = desc.Height;
+	g_ringFmt = desc.Format;
+	return true;
+}
+
+// Drains completed staging slots from head of ring into DeadlockEncoder_Write. Returns false if
+// any slot failed to map or write.
+bool DrainDeadlockRing(ID3D11DeviceContext* context, bool blocking, bool discard, size_t maxDrain = kDeadlockRingSlots) {
+	bool ok = true;
+	size_t drained = 0;
+	while (g_ringCount > 0 && drained < maxDrain) {
+		DeadlockStagingSlot& slot = g_ring[g_ringHead];
+		if (!slot.inFlight || !slot.staging || discard) {
+			slot.inFlight = false;
+			g_ringHead = (g_ringHead + 1) % kDeadlockRingSlots;
+			--g_ringCount;
+			++drained;
+			continue;
+		}
+		D3D11_MAPPED_SUBRESOURCE mapped{};
+		const UINT flags = blocking ? 0u : D3D11_MAP_FLAG_DO_NOT_WAIT;
+		const HRESULT hr = context->Map(slot.staging, 0, D3D11_MAP_READ, flags, &mapped);
+		if (hr == DXGI_ERROR_WAS_STILL_DRAWING) break;
+		if (FAILED(hr) || !mapped.pData) {
+			ok = false;
+		} else {
+			const bool wrote = DeadlockEncoder_Write(mapped.pData, mapped.RowPitch, slot.w, slot.h, slot.bgra);
+			context->Unmap(slot.staging, 0);
+			if (!wrote) ok = false;
+		}
+		slot.inFlight = false;
+		g_ringHead = (g_ringHead + 1) % kDeadlockRingSlots;
+		--g_ringCount;
+		++drained;
+	}
+	g_ringPendingCount.store(g_ringCount, std::memory_order_release);
+	return ok;
+}
+
+void DrainDeadlockRingFromSwapChain(void* swapChainPtr, bool discard) {
+	if (g_ringCount == 0) return;
+	if (!discard && swapChainPtr) {
+		IDXGISwapChain* swapChain = static_cast<IDXGISwapChain*>(swapChainPtr);
+		ID3D11Texture2D* backBuffer = nullptr;
+		if (SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) && backBuffer) {
+			ID3D11Device* device = nullptr;
+			backBuffer->GetDevice(&device);
+			if (device) {
+				ID3D11DeviceContext* context = nullptr;
+				device->GetImmediateContext(&context);
+				if (context) {
+					if (!DrainDeadlockRing(context, true, false)) {
+						g_framesDropped.fetch_add(1);
+						g_writeFailed.store(true);
+					}
+					context->Release();
+				}
+				device->Release();
+			}
+			backBuffer->Release();
+		}
+	}
+	if (g_ringCount > 0) {
+		for (DeadlockStagingSlot& slot : g_ring) slot.inFlight = false;
+		g_ringHead = g_ringTail = g_ringCount = 0;
+		g_ringPendingCount.store(0, std::memory_order_release);
+	}
+}
 
 std::wstring DefaultOutputRoot() {
 	PWSTR videos = nullptr;
@@ -168,7 +305,8 @@ bool AllocateTakeDir() {
 	return false;
 }
 
-// Copies the back buffer into a staging texture and writes it. Called on the render thread.
+// Copies the back buffer into a deferred staging ring slot and drains any ready older slot into
+// the async encoder queue. Called on the render thread.
 bool CaptureBackBuffer(void* swapChainPtr) {
 	IDXGISwapChain* swapChain = (IDXGISwapChain*)swapChainPtr;
 	if (!swapChain) return false;
@@ -187,35 +325,46 @@ bool CaptureBackBuffer(void* swapChainPtr) {
 
 	D3D11_TEXTURE2D_DESC desc = {};
 	backBuffer->GetDesc(&desc);
+	const bool bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+	const bool rgba = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 
-	D3D11_TEXTURE2D_DESC staging = desc;
-	staging.Usage = D3D11_USAGE_STAGING;
-	staging.BindFlags = 0;
-	staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-	staging.MiscFlags = 0;
-	staging.SampleDesc.Count = 1;
-	staging.SampleDesc.Quality = 0;
-
-	ID3D11Texture2D* staged = nullptr;
 	bool ok = false;
-	if (context && SUCCEEDED(device->CreateTexture2D(&staging, nullptr, &staged)) && staged) {
-		if (desc.SampleDesc.Count > 1) {
-			// A multisampled back buffer cannot be copied straight to staging. Deadlock's
-			// gameinfo sets SupportsMSAA 0, so this is a guard rather than a code path in use.
-			context->ResolveSubresource(staged, 0, backBuffer, 0, desc.Format);
-		} else {
-			context->CopyResource(staged, backBuffer);
+	if (context && (bgra || rgba)) {
+		if (g_ringDevice != device || g_ringW != desc.Width || g_ringH != desc.Height || g_ringFmt != desc.Format) {
+			if (g_ringCount > 0 && !DrainDeadlockRing(context, true, false)) {
+				context->Release();
+				device->Release();
+				backBuffer->Release();
+				return false;
+			}
 		}
-		D3D11_MAPPED_SUBRESOURCE mapped{};
-        const bool bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-        const bool rgba = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-        if ((bgra || rgba) && SUCCEEDED(context->Map(staged, 0, D3D11_MAP_READ, 0, &mapped))) {
-            ok = DeadlockEncoder_Write(mapped.pData, mapped.RowPitch, desc.Width, desc.Height, bgra);
-            context->Unmap(staged, 0);
-        }
+		if (EnsureDeadlockRing(device, desc)) {
+			// Non-blocking drain of completed older frames; only block on the single oldest slot
+			// if all kDeadlockRingSlots are in flight.
+			bool drainedOk = DrainDeadlockRing(context, false, false);
+			if (drainedOk && g_ringCount >= kDeadlockRingSlots)
+				drainedOk = DrainDeadlockRing(context, true, false, 1);
+
+			if (drainedOk) {
+				DeadlockStagingSlot& slot = g_ring[g_ringTail];
+				if (desc.SampleDesc.Count > 1 && g_resolveTex) {
+					context->ResolveSubresource(g_resolveTex, 0, backBuffer, 0, desc.Format);
+					context->CopyResource(slot.staging, g_resolveTex);
+				} else {
+					context->CopyResource(slot.staging, backBuffer);
+				}
+				slot.w = desc.Width;
+				slot.h = desc.Height;
+				slot.bgra = bgra;
+				slot.inFlight = true;
+				g_ringTail = (g_ringTail + 1) % kDeadlockRingSlots;
+				++g_ringCount;
+				g_ringPendingCount.store(g_ringCount, std::memory_order_release);
+				ok = true;
+			}
+		}
 	}
 
-	if (staged) staged->Release();
 	if (context) context->Release();
 	device->Release();
 	backBuffer->Release();
@@ -261,15 +410,32 @@ void Render_RunMainThreadFrame() {
 	case RenderState::Capturing: {
 		const bool atEnd = g_frameLimit && g_framesWritten.load() >= g_frameLimit;
 		if (!Deadlock::Engine_IsPlayingDemo() || g_writeFailed.load() || atEnd) {
-			g_captureArmed.store(false);
+			g_captureArmed.store(false, std::memory_order_release);
+			g_ringDrainRequested.store(true, std::memory_order_release);
+			g_finishingStartMs = GetTickCount64();
 			g_state = RenderState::Finishing;
 		}
 		break;
 	}
 
     case RenderState::Finishing: {
+        g_captureArmed.store(false, std::memory_order_release);
+        g_ringDrainRequested.store(true, std::memory_order_release);
+        // Wait for the render thread's next Present to drain the remaining 1..3 staging ring
+        // slots and release staging VRAM before signalling EOF to FFmpeg.
+        const bool timedOut = (GetTickCount64() - g_finishingStartMs) >= 2000;
+        if (g_ringPendingCount.load(std::memory_order_acquire) > 0 && !timedOut) {
+            break;
+        }
         std::lock_guard<std::mutex> captureLock(g_captureMutex);
-        g_captureArmed.store(false);
+        if (g_ringCount > 0) {
+            // Drain timeout fired without a Present: clear in-flight metadata so stale slots can
+            // never feed a subsequent take; keep g_ringDrainRequested set so render thread frees VRAM.
+            for (DeadlockStagingSlot& slot : g_ring) slot.inFlight = false;
+            g_ringHead = g_ringTail = g_ringCount = 0;
+            g_ringPendingCount.store(0, std::memory_order_release);
+            g_ringDrainRequested.store(true, std::memory_order_release);
+        }
         DeadlockEncoder_Finish();
         const int done = DeadlockEncoder_Poll();
         if (!done) break;
@@ -289,7 +455,14 @@ void Render_RunMainThreadFrame() {
 
 bool Render_RunRenderFrame(void* swapChain) {
 	std::lock_guard<std::mutex> captureLock(g_captureMutex);
-	if (!g_captureArmed.load()) return false;
+	if (!g_captureArmed.load(std::memory_order_acquire)) {
+		if (g_ringDrainRequested.exchange(false, std::memory_order_acq_rel)
+			|| g_ringCount > 0 || g_ring[0].staging != nullptr) {
+			DrainDeadlockRingFromSwapChain(swapChain, g_writeFailed.load(std::memory_order_acquire));
+			ReleaseDeadlockRing();
+		}
+		return false;
+	}
 
 	const int tick = Deadlock::Engine_DemoTick();
 	if (tick < 0) return false;
@@ -460,7 +633,9 @@ bool Render_Start() {
 
 void Render_Stop() {
     if (g_state == RenderState::Idle || g_state == RenderState::Failed) return;
-    g_captureArmed.store(false);
+    g_captureArmed.store(false, std::memory_order_release);
+    g_ringDrainRequested.store(true, std::memory_order_release);
+    g_finishingStartMs = GetTickCount64();
     g_state = RenderState::Finishing;
 }
 

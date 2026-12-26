@@ -28,29 +28,49 @@ const char* const kQuietChannels[] = {
 };
 
 bool g_done = false;
+ULONGLONG g_firstAttemptMs = 0;
+ULONGLONG g_lastAttemptMs = 0;
+LoggingSystem_FindChannel_t g_findChannel = nullptr;
+LoggingSystem_SetChannelVerbosityByName_t g_setByName = nullptr;
+LoggingSystem_GetChannelVerbosity_t g_getVerbosity = nullptr;
+
+constexpr ULONGLONG kRetryIntervalMs = 1000;
+constexpr ULONGLONG kRetryWindowMs = 60000;
 
 } // namespace
 
 void Filmmaker::EngineLogQuiet_RunMainThreadFrame() {
 	if (g_done) return;
 
-	HMODULE tier0 = GetModuleHandleW(L"tier0.dll");
-	if (!tier0) return;
+	const ULONGLONG now = GetTickCount64();
+	if (g_lastAttemptMs != 0 && now - g_lastAttemptMs < kRetryIntervalMs) return;
+	if (g_firstAttemptMs == 0) g_firstAttemptMs = now;
+	g_lastAttemptMs = now;
 
-	auto findChannel = (LoggingSystem_FindChannel_t)GetProcAddress(tier0, "LoggingSystem_FindChannel");
-	auto setByName = (LoggingSystem_SetChannelVerbosityByName_t)GetProcAddress(tier0, "LoggingSystem_SetChannelVerbosityByName");
-	auto getVerbosity = (LoggingSystem_GetChannelVerbosity_t)GetProcAddress(tier0, "LoggingSystem_GetChannelVerbosity");
-	if (!findChannel || !setByName) { g_done = true; return; }
+	if (!g_findChannel || !g_setByName) {
+		HMODULE tier0 = GetModuleHandleW(L"tier0.dll");
+		if (!tier0) {
+			if (now - g_firstAttemptMs >= kRetryWindowMs) g_done = true;
+			return;
+		}
+		g_findChannel = (LoggingSystem_FindChannel_t)GetProcAddress(tier0, "LoggingSystem_FindChannel");
+		g_setByName = (LoggingSystem_SetChannelVerbosityByName_t)GetProcAddress(tier0, "LoggingSystem_SetChannelVerbosityByName");
+		g_getVerbosity = (LoggingSystem_GetChannelVerbosity_t)GetProcAddress(tier0, "LoggingSystem_GetChannelVerbosity");
+		if (!g_findChannel || !g_setByName) { g_done = true; return; }
+	}
 
 	// Wait until every target channel has been registered by its owning module; setting the
 	// verbosity of a channel that registers afterwards would be lost.
 	for (const char* name : kQuietChannels) {
-		if (findChannel(name) < 0) return; // not yet -- retry next pump
+		if (g_findChannel(name) < 0) {
+			if (now - g_firstAttemptMs >= kRetryWindowMs) g_done = true;
+			return; // not yet -- retry after interval
+		}
 	}
 
 	for (const char* name : kQuietChannels) {
-		const int before = getVerbosity ? getVerbosity(findChannel(name)) : -1;
-		setByName(name, kVerbosityOff);
+		const int before = g_getVerbosity ? g_getVerbosity(g_findChannel(name)) : -1;
+		g_setByName(name, kVerbosityOff);
 		advancedfx::DevMessage(1, "EngineLogQuiet: channel %s verbosity %d -> off\n", name, before);
 	}
 	g_done = true;

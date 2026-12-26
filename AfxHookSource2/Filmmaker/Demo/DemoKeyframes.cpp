@@ -1,10 +1,12 @@
 #include "DemoKeyframes.h"
 
 #include "DemoHeaderReader.h"
+#include "DemoHelperProcess.h"
 #include "DemoProjectPath.h"
 #include "DemoKeyframesMath.h"
 #include "DemoProjectStore.h"
 #include "DemoRepair.h" // DemoRepair_ResolvePlayable: the source of a rebuild during a session
+#include "../Platform/AsyncDurableWriter.h"
 #include "../Platform/TextEncoding.h"
 #include "../../../Shared/AfxConsole.h"
 
@@ -15,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <cwctype>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -31,6 +34,7 @@ std::wstring g_activeDemo;
 std::thread g_worker;
 std::atomic<bool> g_busy{ false };
 std::atomic<bool> g_cancel{ false };
+std::atomic<uint64_t> g_keepOnlyEpoch{ 0 }; // invalidates queued/running async KeepOnly on demo switch/build/reset
 HANDLE g_activeJob = nullptr; // guarded by g_mx while RunHelper waits
 // The file the engine is playing, as DemoKeyframes_RunFrame last saw it (under g_mx). CS2 opens a
 // demo with FILE_SHARE_DELETE, so deleting the copy it plays SUCCEEDS: the copy's .src went with
@@ -77,23 +81,33 @@ std::wstring SelfModuleDir() {
 	return slash == std::wstring::npos ? std::wstring() : p.substr(0, slash);
 }
 
-// Same lookup shape as the repair and info helpers: env override, then the staged layouts.
+// Same lookup shape as the repair and info helpers: env override, then the staged layouts
+// (cached once per process).
 std::wstring FindKeyframesExe() {
 	wchar_t over[MAX_PATH];
 	const DWORD n = GetEnvironmentVariableW(L"MIRV_FILMMAKER_DEMOKEYFRAMES", over, MAX_PATH);
 	if (n > 0 && n < MAX_PATH && FileExists(over)) return std::wstring(over, n);
+
+	static std::mutex s_mx;
+	static bool s_probed = false;
+	static std::wstring s_cached;
+	std::lock_guard<std::mutex> lock(s_mx);
+	if (s_probed) return s_cached;
+
 	const std::wstring dir = SelfModuleDir();
-	if (dir.empty()) return std::wstring();
-	const wchar_t* rels[] = {
-		L"\\FilmmakerDemoKeyframes\\FilmmakerDemoKeyframes.exe",
-		L"\\FilmmakerDemoKeyframes.exe",
-		L"\\..\\FilmmakerDemoKeyframes\\FilmmakerDemoKeyframes.exe",
-	};
-	for (const wchar_t* rel : rels) {
-		std::wstring cand = dir + rel;
-		if (FileExists(cand)) return cand;
+	if (!dir.empty()) {
+		const wchar_t* rels[] = {
+			L"\\FilmmakerDemoKeyframes\\FilmmakerDemoKeyframes.exe",
+			L"\\FilmmakerDemoKeyframes.exe",
+			L"\\..\\FilmmakerDemoKeyframes\\FilmmakerDemoKeyframes.exe",
+		};
+		for (const wchar_t* rel : rels) {
+			std::wstring cand = dir + rel;
+			if (FileExists(cand)) { s_cached = std::move(cand); break; }
+		}
 	}
-	return std::wstring();
+	s_probed = true;
+	return s_cached;
 }
 
 // "<original size:mtime>|<helper size:mtime>|<dense windows>" beside the copy. A copy of a
@@ -185,6 +199,8 @@ std::vector<wchar_t> EnvironmentWith(const std::wstring& name, const std::wstrin
 int RunHelper(const std::wstring& exe, const std::wstring& args, const std::wstring& logPath,
 	unsigned long long capBytes, unsigned long long softLimitMB) {
 	if (g_cancel.load()) return -1;
+	DemoHelperSlotGuard slot(&g_cancel);
+	if (!slot.acquired) return -1;
 	std::vector<wchar_t> environment = EnvironmentWith(L"GOMEMLIMIT", std::to_wstring(softLimitMB) + L"MiB");
 	std::wstring cmd = L"\"" + exe + L"\" " + args;
 	std::vector<wchar_t> buf(cmd.begin(), cmd.end());
@@ -314,11 +330,14 @@ int ReadySlot(const std::wstring& demoPath) {
 }
 
 // The engine reports its own spelling of the playing file (forward slashes, its own case).
-bool SamePath(std::wstring a, std::wstring b) {
-	if (a.empty() || b.empty()) return false;
-	for (auto& c : a) if (c == L'/') c = L'\\';
-	for (auto& c : b) if (c == L'/') c = L'\\';
-	return _wcsicmp(a.c_str(), b.c_str()) == 0;
+bool SamePath(const std::wstring& a, const std::wstring& b) {
+	if (a.empty() || a.size() != b.size()) return false;
+	for (size_t i = 0; i < a.size(); ++i) {
+		const wchar_t ca = a[i] == L'/' ? L'\\' : (wchar_t)towlower(a[i]);
+		const wchar_t cb = b[i] == L'/' ? L'\\' : (wchar_t)towlower(b[i]);
+		if (ca != cb) return false;
+	}
+	return true;
 }
 
 // Set by a finished build, read by DemoKeyframes_RunFrame on the main thread.
@@ -427,16 +446,40 @@ void DemoKeyframes_EmbedConvertedSeekPoints(const std::wstring& demoPath) {
 	DeleteFileW(log.c_str());
 }
 
+std::string DemoKeyframes_FindDamage(const std::wstring& demoPath) {
+	const std::wstring exe = FindKeyframesExe();
+	if (exe.empty()) return {};
+	const unsigned long long bytes = FileSize(demoPath);
+	const std::wstring log = demoPath + L".check.log";
+	const int code = RunHelper(exe, L"-check \"" + demoPath + L"\"", log,
+		KeyframeHelperBudget::HardCapBytes(bytes), KeyframeHelperBudget::SoftLimitMB(bytes));
+	const std::string said = LastLogLine(log);
+	DeleteFileW(log.c_str());
+	if (code != 1) return {}; // only exit 1 is a verdict on the demo
+	return said.empty() ? "its data cannot be read" : said;
+}
+
 // ONE COPY. Every keyframed copy is ~1.8x its demo and nothing ever removed them, so a few weeks
 // of demos held gigabytes of copies the user never asked for, and a three-copy LRU still held two
 // copies nobody had open. Only the demo being opened keeps one; a demo whose copy was deleted
 // rebuilds it in the background the next time it plays.
-void DemoKeyframes_KeepOnly(const std::wstring& demoPath, const std::wstring& playingFile) {
+namespace {
+void KeepOnlyImpl(const std::wstring& demoPath, const std::wstring& playingFile, bool asyncCleanup, uint64_t expectedEpoch) {
+	auto aborted = [&]() {
+		return asyncCleanup && (g_keepOnlyEpoch.load(std::memory_order_acquire) != expectedEpoch
+			|| g_busy.load(std::memory_order_acquire)
+			|| g_cancel.load(std::memory_order_acquire));
+	};
+	if (aborted()) return;
+
 	for (const std::wstring& dir : DemoProjectStore_OtherProjectDirectories(ProjectGame::Cs2, demoPath)) {
+		if (aborted()) return;
 		bool removed = false;
+		const std::wstring livePlaying = PlayingFile();
 		for (int slot = 0; slot < 2; ++slot) {
+			if (aborted()) return;
 			const std::wstring copy = dir + L"\\" + ProjectGeneratedFileName(kSlots[slot]);
-			if (SamePath(copy, playingFile)) continue;
+			if (SamePath(copy, playingFile) || SamePath(copy, livePlaying)) continue;
 			// A first build that failed leaves only its .failed marker; opening this demo clears it too.
 			if (FileExists(copy) || FileExists(MarkerPath(copy)) || FileExists(copy + L".part") || FileExists(copy + L".failed"))
 				removed = DeleteSlot(copy) || removed;
@@ -446,16 +489,26 @@ void DemoKeyframes_KeepOnly(const std::wstring& demoPath, const std::wstring& pl
 				WideToUtf8(dir).c_str());
 	}
 
+	if (aborted()) return;
 	// This demo: the newest valid slot and the one the engine is playing stay. A superseded slot
 	// goes once the engine lets go of it (the next RunFrame after the play switches).
 	const int ready = ReadySlot(demoPath);
+	const std::wstring livePlaying = PlayingFile();
 	for (int slot = 0; slot < 2; ++slot) {
 		if (slot == ready) continue;
+		if (aborted()) return;
 		const std::wstring copy = SlotPath(demoPath, slot, false);
-		if (copy.empty() || SamePath(copy, playingFile) || !FileExists(copy)) continue;
-		if (g_busy.load()) continue; // a build may be writing this slot right now
+		if (copy.empty() || SamePath(copy, playingFile) || SamePath(copy, livePlaying) || !FileExists(copy)) continue;
+		if (g_busy.load(std::memory_order_acquire)) continue; // a build may be writing this slot right now
 		DeleteSlot(copy);
 	}
+}
+} // namespace
+
+void DemoKeyframes_KeepOnly(const std::wstring& demoPath, const std::wstring& playingFile) {
+	// A cleanup still queued for the demo that was open would delete this one's copy.
+	g_keepOnlyEpoch.fetch_add(1, std::memory_order_acq_rel);
+	KeepOnlyImpl(demoPath, playingFile, false, 0);
 }
 
 void DemoKeyframes_Build(const std::wstring& demoPath, const std::wstring& sourcePath,
@@ -477,6 +530,7 @@ void DemoKeyframes_Build(const std::wstring& demoPath, const std::wstring& sourc
 	bool expected = false;
 	if (!g_busy.compare_exchange_strong(expected, true))
 		return; // one build at a time; the next play, prepare or marker change asks again
+	g_keepOnlyEpoch.fetch_add(1, std::memory_order_acq_rel);
 	if (g_worker.joinable()) g_worker.join();
 	{
 		std::lock_guard<std::mutex> lock(g_mx);
@@ -610,8 +664,14 @@ bool DemoKeyframes_RunFrame(const std::wstring& demoPath, const std::wstring& pl
 		const bool sameDemo = SamePath(demoPath, s_demo);
 		s_demo = demoPath;
 		s_playing = playingFile;
+		const uint64_t epoch = g_keepOnlyEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
 		if (!sameDemo) { s_ticks = markerTicks; s_changedAtMs = 0; }
-		if (!demoPath.empty()) DemoKeyframes_KeepOnly(demoPath, playingFile);
+		if (!demoPath.empty()) {
+			// Offload multi-hundred-MB stale copy cleanup so demo open/switch never stalls the main thread.
+			AsyncDurableWriter_EnqueueCustom(L"keyframes.keeponly", [demoPath, playingFile, epoch]() {
+				KeepOnlyImpl(demoPath, playingFile, true, epoch);
+			});
+		}
 	}
 	if (demoPath.empty()) return false;
 	if (markerTicks != s_ticks) {
@@ -657,6 +717,7 @@ std::string DemoKeyframes_StatusText() {
 }
 
 void DemoKeyframes_Reset() {
+	g_keepOnlyEpoch.fetch_add(1, std::memory_order_acq_rel);
 	g_cancel.store(true);
 	{
 		std::lock_guard<std::mutex> lock(g_mx);

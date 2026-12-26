@@ -28,7 +28,9 @@ class CasterShadowCuller {
     Microsoft::WRL::ComPtr<ID3D11Device> device;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> measure, cull;
     Buffer constants;
+    bool initialized=false, initFailed=false;
     std::map<ID3D11Buffer*,Entry> entries;
+    bool EnsureInitialized();
 public:
     static constexpr UINT BatchFaces=16;
     bool Initialize(ID3D11Device*);

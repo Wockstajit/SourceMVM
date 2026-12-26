@@ -10,6 +10,8 @@ namespace Filmmaker::Environment {
 
 void BeginRaySun(ID3D11Device *device);
 void EndRaySun();
+// Render-thread poll to safely release D3D12/BLAS/TLAS/shared resources after SetDxrSunEnabled(false).
+void PollRaySunRelease();
 
 void SetDxrSunEnabled(bool enabled);
 bool DxrSunEnabled();

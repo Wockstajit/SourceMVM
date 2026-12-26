@@ -28,6 +28,7 @@
 // which is what lets the two sides join without a second path field in the demo payload.
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <cstdint>
 
@@ -89,11 +90,13 @@ private:
 	const DemoOrganizerRecord* Find(const std::wstring& key) const;
 	// Drops records that carry no information (never played, no folder).
 	void PruneEmpty();
+	void RebuildIndex();
 
 	std::string m_sort = "date";
 	bool m_rootCollapsed = false;
 	std::vector<DemoOrganizerGroup> m_groups;
 	std::vector<DemoOrganizerRecord> m_records;
+	std::unordered_map<std::wstring, size_t> m_recordIndex;
 	int m_nextGroupId = 1;
 };
 

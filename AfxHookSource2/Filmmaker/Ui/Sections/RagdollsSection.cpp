@@ -168,6 +168,17 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	const char* CardWords(int card) override {
+		switch (card) {
+		case kDeathAnim: return "Death animations";
+		case kNervous: return "Reactions;Twitches;Writhing";
+		case kWeapon: return "Death weapon";
+		case kPhysics: return "Physics;Gravity";
+		case kActing: return "Natural eye reactions";
+		default: return nullptr;
+		}
+	}
+
 	int Tabs(PanelCtx&, const InspectorTab*& out) override {
 		static const InspectorTab picker[] = {
 			{ TX("Players"), "config.ragdolls.picker.assign" },

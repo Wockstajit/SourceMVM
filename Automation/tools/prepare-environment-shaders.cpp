@@ -129,7 +129,7 @@ int wmain(int argc,wchar_t** argv){
                     ComPtr<ID3DBlob> wholeCode,wholeError;
                     if(j.allowWholeFallback&&j.data!=source.data()){
                         if(const auto compile=compilerMod?reinterpret_cast<pD3DCompile>(GetProcAddress(compilerMod,"D3DCompile")):nullptr)
-                            compile(source.data(),source.size(),j.sourceName,macroPtr,nullptr,j.entry,j.profile,j.flags,0,&wholeCode,&wholeError);
+                            CompileOnDeepStack(compile,source.data(),source.size(),j.sourceName,macroPtr,j.entry,j.profile,j.flags,&wholeCode,&wholeError);
                     }
                     const auto& shown=wholeError?wholeError:error;
                     ++failures;std::lock_guard<std::mutex> lock(output);std::cerr<<"["<<done<<"/"<<jobsSpec.size()<<"] FAILED "<<j.entry<<": "<<(shown?static_cast<const char*>(shown->GetBufferPointer()):"compile failed")<<std::endl;
@@ -164,16 +164,20 @@ int wmain(int argc,wchar_t** argv){
             CloseHandle(job);
         }
         if(failures){std::cerr<<"Shader bundle preparation failed: "<<failures<<" entries\n";return 1;}
-        // Remove only obsolete cache filenames previously recorded by this builder.
-        // No recursive cleanup and no paths supplied by a manifest are trusted.
+        // Remove obsolete hash-named .cso files in this bundle folder not in the current manifest.
+        // Non-recursive, regular files only, strict hex-name check: never touches unrelated files.
         const std::set<std::string> current(filenames.begin(),filenames.end());
-        std::ifstream previous(folder/"manifest.txt");std::string name;
-        while(std::getline(previous,name)){
-            if(name.size()<=4||name.size()>20||name.substr(name.size()-4)!=".cso")continue;
-            if(name.substr(0,name.size()-4).find_first_not_of("0123456789abcdef")!=std::string::npos)continue;
-            if(!current.count(name))std::filesystem::remove(folder/name);
+        if(!current.empty()){
+            std::error_code iterEc;
+            for(const auto& entry:std::filesystem::directory_iterator(folder,iterEc)){
+                std::error_code ec;
+                if(!entry.is_regular_file(ec))continue;
+                const std::string name=entry.path().filename().string();
+                if(name.size()<=4||name.size()>20||name.substr(name.size()-4)!=".cso")continue;
+                if(name.substr(0,name.size()-4).find_first_not_of("0123456789abcdef")!=std::string::npos)continue;
+                if(!current.count(name))std::filesystem::remove(entry.path(),ec);
+            }
         }
-        previous.close();
         std::ofstream manifest(folder/"manifest.txt",std::ios::trunc);
         for(const auto& file:filenames)manifest<<file<<'\n';manifest.close();
         if(!manifest)throw std::runtime_error("Could not write shader manifest");

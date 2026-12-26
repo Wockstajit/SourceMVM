@@ -14,11 +14,14 @@ struct PlayerMaskTarget {
     bool valid = false;
 } playerMask;
 } // namespace
-void EndShadowMaps() { EndWeatherCover();playerMask = PlayerMaskTarget{};mapBeamMatrices.clear();mapBeamFrame=Frame{};mapBeamFrameReady=false;mapBeamKey=0;mapBeamCount=0;ResetFoliageInputs();EndAnimatedCasters();state = State{};proofState=State{};proofContext.Reset();proofAtlas.Reset();proofAtlasView.Reset();proofSun.Reset();proofSunDepth.Reset();proofTransfer.Reset();mapAtlas.Reset();mapAtlasView.Reset();lampPyramid=LampPyramid{};mapSunTransfer.Reset();mapSunWorldBackup.Reset();mapSunViewmodelActive=false;
+void EndShadowMaps() { EndWeatherCover();playerMask = PlayerMaskTarget{};mapBeamMatrices.clear();mapBeamWorld.reset();mapBeamFrameReady=false;mapBeamKey=0;mapBeamCount=0;ResetFoliageInputs();EndAnimatedCasters();sharedMapGeo=SharedMapGeo{};state = State{};proofState=State{};proofContext.Reset();proofAtlas.Reset();proofAtlasView.Reset();proofSun.Reset();proofSunDepth.Reset();proofTransfer.Reset();mapAtlas.Reset();mapAtlasView.Reset();lampPyramid=LampPyramid{};sunPyramid=LampPyramid{};mapSunTransfer.Reset();mapSunWorldBackup.Reset();mapSunViewmodelActive=false;
+    viewerVertex.Reset();viewerPixel.Reset();viewerConstants.Reset();viewerGeneration=~0ull;viewerFailed=false;
     mapSunTexture.Reset();mapSunDepth.Reset();mapStaticDepth.Reset();mapStaticTransfer.Reset();mapStaticDsv.Reset();mapStaticBase.Reset();ResetLitBounds();ResetTileRefresh();mapStaticScratch={};mapSlotCount=0;
-    mapStaticKey=0;mapStaticDone=0;mapStaticMatrices.clear();mapFaceDynamic.clear();mapFaceRefresh.clear();mapRefreshFrame=0;mapFoliageFaces.clear();mapFoliageDraws.clear();
+    mapAtlasLocalKeys={};mapAtlasLocalSizes={};mapSunTileRevision=0;
+    mapStaticKey=0;mapStaticDone=0;mapLastExtentKey=0;mapStaticSlotKeys.clear();mapStaticFaceDone.clear();mapStaticMatrices.clear();mapFaceDynamic.clear();mapFaceRefresh.clear();mapRefreshFrame=0;mapFoliageFaces.clear();mapFoliageDraws.clear();
+    mapPreviousBounds.clear();mapPosedBoundsScratch.clear();mapMovingBoundsScratch.clear();mapRefreshScratch.clear();mapFaceDynamicScratch.clear();mapRealtimeFacesScratch.clear();mapActorFacesScratch.clear();mapStaticReachScratch.clear();mapStaticShadowReachScratch.clear();
     skyArray.Reset();skyDepth.Reset();skyDsv.Reset();skyArrayView.Reset();skyKey=0;skyDone=0;
-    skyboxState=State{};skyboxSunTexture.Reset();skyboxSunDepth.Reset();skyboxSunView.Reset();skyboxSunReady=false; }
+    skyboxState=State{};skyboxState.isSkybox=true;skyboxSunTexture.Reset();skyboxSunDepth.Reset();skyboxSunView.Reset();skyboxSunReady=false;skyboxSunGeometryKey=0;skyboxSunPoseKey=0;skyboxSunStaticValid=false; }
 void BeginShadowMaps(ID3D11Device *device) {
     EndShadowMaps();
     if (!device)
@@ -153,12 +156,57 @@ void PrepareShadowMaps(ID3D11DeviceContext *ctx, const Frame &f, bool viewmodel,
     for (const auto &o : f.scene.objects)
         if (o.enabled && o.IsLight() && o.shadows)
             ++requested;
+    state.redrawnLocalMask = 0;
     if (!f.occlusion || (!requireWorld && !sun && !requested && !shelter)) {
         RequestFoliageInputs(false);
         RequestAnimatedCasters(f.proof.enabled);
+        if (state.idleFrames < 120) ++state.idleFrames;
+        // Release pinned OcclusionMesh and map GPU geometry on map unload or sustained idle.
+        if (!f.occlusion || (state.idleFrames >= 120 && !requireWorld)) {
+            auto clearStateWorld = [](State &s) {
+                if (!s.world) return;
+                s.world.reset();
+                s.worldVertices.Reset();
+                s.worldIndices.Reset();
+                s.worldRanges.clear();
+                s.casters.clear();
+                s.props.clear();
+                for (auto &cache : s.cached) { cache.valid = false; cache.composed = false; }
+                std::fill(std::begin(s.localKeys), std::end(s.localKeys), 0);
+                s.sunKey = 0; s.shelterKey = 0; s.nearSunKey = 0;
+            };
+            clearStateWorld(state);
+            if (!state.isSkybox && !requireWorld &&
+                (!f.occlusion || (state.idleFrames >= 120 && !f.relight.enabled && !f.proof.enabled))) {
+                clearStateWorld(proofState);
+                clearStateWorld(skyboxState);
+                sharedMapGeo = SharedMapGeo{};
+                skyboxSunReady = false;
+                skyboxSunGeometryKey = 0;
+                skyboxSunPoseKey = 0;
+                skyboxSunStaticValid = false;
+                mapAtlasLocalKeys = {};
+                mapAtlasLocalSizes = {};
+                mapSunTileRevision = 0;
+                mapStaticSlotKeys.clear();
+                mapStaticFaceDone.clear();
+                mapStaticMatrices.clear();
+                mapFaceDynamic.clear();
+                mapFaceRefresh.clear();
+                mapFoliageFaces.clear();
+                mapFoliageDraws.clear();
+                mapStaticKey = 0;
+                mapStaticDone = 0;
+                mapBeamWorld.reset();
+                mapBeamFrameReady = false;
+                mapBeamKey = 0;
+                mapBeamCount = 0;
+            }
+        }
         upload();
         return;
     }
+    state.idleFrames = 0;
     // Retain allocations between camera-mode switches, but never expose stale
     // contents. Every receiver layer is keyed to the same geometry/pose cache.
     // Native relighting owns the near cascades. This pass then samples only its
@@ -175,6 +223,13 @@ void PrepareShadowMaps(ID3D11DeviceContext *ctx, const Frame &f, bool viewmodel,
         for(auto &cache:state.cached){cache.valid=false;cache.composed=false;}
         std::fill(std::begin(state.localKeys), std::end(state.localKeys), 0);
         state.sunKey = 0;state.shelterKey=0;state.nearSunKey=0;
+        if (!state.isSkybox && sharedMapGeo.world == f.occlusion && sharedMapGeo.worldVertices && sharedMapGeo.worldIndices) {
+            state.world = sharedMapGeo.world;
+            state.worldVertices = sharedMapGeo.worldVertices;
+            state.worldIndices = sharedMapGeo.worldIndices;
+            state.worldRanges = sharedMapGeo.worldRanges;
+            state.casters = sharedMapGeo.casters;
+        } else {
         RigidShadowGeometry scratch;ShadowSpatialIndices worldIndices;
         const auto rigid=[&]()->std::optional<RigidShadowView>{
             // A whole map's geometry is large. Near the commit limit (8x MSAA at 1440p under
@@ -203,6 +258,17 @@ void PrepareShadowMaps(ID3D11DeviceContext *ctx, const Frame &f, bool viewmodel,
         if(f.occlusion->visual){
             size_t triangles=0;
             CasterAlphaImageIndex alphaIndex;
+            struct AlphaPtrKey {
+                const std::vector<unsigned char>* ptr;
+                uint32_t width,height;
+                bool operator==(const AlphaPtrKey& o)const{return ptr==o.ptr&&width==o.width&&height==o.height;}
+            };
+            struct AlphaPtrKeyHash {
+                size_t operator()(const AlphaPtrKey& k)const{
+                    return std::hash<const void*>{}(k.ptr)^(size_t(k.width)*2654435761u)^(size_t(k.height)*2246822519u);
+                }
+            };
+            std::unordered_map<AlphaPtrKey,unsigned,AlphaPtrKeyHash> alphaPtrCache;
             std::vector<ComPtr<ID3D11ShaderResourceView>> alphaViews;
             uint64_t alphaBytes=0,uniqueAlphaBytes=0;
             for(const auto &source:f.occlusion->visual->batches){
@@ -227,8 +293,18 @@ void PrepareShadowMaps(ID3D11DeviceContext *ctx, const Frame &f, bool viewmodel,
                    FAILED(state.device->CreateSamplerState(&sd,&caster.sampler))){
                     state.casters.clear();upload();return;
                 }
-                const auto fingerprint=CasterAlphaFingerprint(source.width,source.height,source.alpha);
-                const unsigned image=alphaIndex.Intern(source.width,source.height,source.alpha,fingerprint);
+                unsigned image=~0u;
+                uint64_t fingerprint=0;
+                const auto* sharedPtr=source.alpha.Shared().get();
+                if(sharedPtr){
+                    const auto it=alphaPtrCache.find(AlphaPtrKey{sharedPtr,source.width,source.height});
+                    if(it!=alphaPtrCache.end())image=it->second;
+                }
+                if(image==~0u){
+                    fingerprint=CasterAlphaFingerprint(source.width,source.height,source.alpha.Vector());
+                    image=alphaIndex.Intern(source.width,source.height,source.alpha.Vector(),fingerprint);
+                    if(sharedPtr)alphaPtrCache.emplace(AlphaPtrKey{sharedPtr,source.width,source.height},image);
+                }
                 alphaBytes+=source.alpha.size();
                 if(image==alphaViews.size()){
                     if(FAILED(state.device->CreateTexture2D(&td,&initial,&texture))||
@@ -249,6 +325,14 @@ void PrepareShadowMaps(ID3D11DeviceContext *ctx, const Frame &f, bool viewmodel,
                 unsigned(f.occlusion->visual->renderGeometry),rigid->indices.size()/3,state.worldRanges.size(),unsigned(!f.occlusion->visual->renderGeometry));
         }
         state.world = f.occlusion;
+        if (!state.isSkybox) {
+            sharedMapGeo.world = state.world;
+            sharedMapGeo.worldVertices = state.worldVertices;
+            sharedMapGeo.worldIndices = state.worldIndices;
+            sharedMapGeo.worldRanges = state.worldRanges;
+            sharedMapGeo.casters = state.casters;
+        }
+        }
     }
     uint64_t key = 1469598103934665603ull;
     auto ptr = state.world.get();
@@ -307,20 +391,34 @@ void PrepareShadowMaps(ID3D11DeviceContext *ctx, const Frame &f, bool viewmodel,
             key = Hash(key, &mesh, sizeof(mesh));
             auto model = ModelMatrix(o.position, o.angles, o.scale);
             key = Hash(key, model.data(), sizeof(model));
-            if (!state.props.count(mesh)) {
+            auto propIt = state.props.find(mesh);
+            if (propIt == state.props.end()) {
                 GpuMesh gpu;
                 gpu.source = o.mesh;
+                if (!o.mesh->vertices.empty()) {
+                    Vec3 plo = o.mesh->vertices[0].position, phi = plo;
+                    for (const auto &v : o.mesh->vertices) {
+                        plo = {(std::min)(plo.x, v.position.x), (std::min)(plo.y, v.position.y), (std::min)(plo.z, v.position.z)};
+                        phi = {(std::max)(phi.x, v.position.x), (std::max)(phi.y, v.position.y), (std::max)(phi.z, v.position.z)};
+                    }
+                    gpu.low = plo; gpu.high = phi; gpu.hasBounds = true;
+                }
                 if (!Buffer(UINT(o.mesh->vertices.size() * sizeof(Vertex)), D3D11_BIND_VERTEX_BUFFER,
                             gpu.vertices, o.mesh->vertices.data())) {
                     upload();
                     return;
                 }
-                state.props.emplace(mesh, std::move(gpu));
+                propIt = state.props.emplace(mesh, std::move(gpu)).first;
             }
-            for (const auto &v : o.mesh->vertices) {
-                auto p = Transform(model, v.position);
-                low = {std::min(low.x, p.x), std::min(low.y, p.y), std::min(low.z, p.z)};
-                high = {std::max(high.x, p.x), std::max(high.y, p.y), std::max(high.z, p.z)};
+            if (propIt->second.hasBounds) {
+                const Vec3& plo = propIt->second.low;
+                const Vec3& phi = propIt->second.high;
+                for (int corner = 0; corner < 8; ++corner) {
+                    const Vec3 c{(corner & 1) ? phi.x : plo.x, (corner & 2) ? phi.y : plo.y, (corner & 4) ? phi.z : plo.z};
+                    const Vec3 p = Transform(model, c);
+                    low = {(std::min)(low.x, p.x), (std::min)(low.y, p.y), (std::min)(low.z, p.z)};
+                    high = {(std::max)(high.x, p.x), (std::max)(high.y, p.y), (std::max)(high.z, p.z)};
+                }
             }
         }
     for (auto it = state.props.begin(); it != state.props.end();)
@@ -371,6 +469,7 @@ void PrepareShadowMaps(ID3D11DeviceContext *ctx, const Frame &f, bool viewmodel,
                     const auto& matrix=faceMatrices[face];const auto faceHash=faceHashes[face];
                     c.local[first + face] = matrix;
                     if (DrawCached(ctx,f,matrix,state.localDsv[first+face].Get(),LocalResolution,first+face,faceHash,pose,animated)) {
+                        state.redrawnLocalMask |= (1u << (first + face));
                         ++draws;
                     }
                 }
@@ -615,8 +714,6 @@ Varying VS(float3 p:POSITION){Varying o;o.position=mul(transform,float4(p,1));o.
 void PS(Varying i){float3 d=i.world-viewer.xyz;
     if(dot(d.xy,d.xy)<viewer.w*viewer.w&&d.z<extent.x&&d.z>-extent.y)discard;}
 )HLSL";
-ComPtr<ID3D11VertexShader> viewerVertex;ComPtr<ID3D11PixelShader> viewerPixel;ComPtr<ID3D11Buffer> viewerConstants;
-uint64_t viewerGeneration=~0ull;bool viewerFailed=false;
 bool ViewerShaders(ID3D11Device* device){
     if(viewerVertex&&viewerPixel&&viewerConstants)return true;if(viewerFailed)return false;viewerFailed=true;
     ComPtr<ID3DBlob> vs,ps,errors;
@@ -635,16 +732,18 @@ void SetActorShadowFacesPerFrame(unsigned faces){g_actorShadowFacesPerFrame=face
 void RequestSunCascadeDump(const char* path){g_sunDumpPath=path?path:"";}
 unsigned PrepareGlassBeamShadows(ID3D11DeviceContext* immediate,const Matrix* matrices,unsigned count){
     count=(std::min)(count,Relight::GlassBeamTiles);
-    if(!immediate||!matrices||!count||!mapBeamFrameReady||!mapAtlas||!mapStaticDsv||!mapStaticTransfer||!proofContext)return 0;
+    auto world=mapBeamWorld.lock();
+    if(!immediate||!matrices||!count||!mapBeamFrameReady||!world||!mapAtlas||!mapStaticDsv||!mapStaticTransfer||!proofContext)return 0;
     uint64_t key=1469598103934665603ull;key=Hash(key,matrices,sizeof(Matrix)*count);key=Hash(key,&count,sizeof(count));
-    const auto* world=mapBeamFrame.occlusion.get();key=Hash(key,&world,sizeof(world));
+    const auto* worldPtr=world.get();key=Hash(key,&worldPtr,sizeof(worldPtr));
     if(key==mapBeamKey)return mapBeamCount;
     struct Scope {Scope(){std::swap(state,proofState);}~Scope(){std::swap(state,proofState);}} scope;
     if(!state.ready)return 0;
+    Frame beamFrame;beamFrame.occlusion=std::move(world);
     auto ctx=proofContext.Get();ctx->ClearState();
     g_clipOrthographic=true;
     for(unsigned i=0;i<count;++i){
-        Draw(ctx,mapBeamFrame,matrices[i],mapStaticDsv.Get(),Relight::StaticSize);
+        Draw(ctx,beamFrame,matrices[i],mapStaticDsv.Get(),Relight::StaticSize);
         ctx->OMSetRenderTargets(0,nullptr,nullptr);
         ctx->CopyResource(mapStaticTransfer.Get(),mapStaticDepth.Get());
         unsigned x=0,y=0,size=0;Relight::TileOrigin(Relight::GlassBeamTile+i,x,y,size);
@@ -660,6 +759,7 @@ unsigned PrepareGlassBeamShadows(ID3D11DeviceContext* immediate,const Matrix* ma
     MvmDebugLog_LinefAlways("environment.shadow.glassbeams","rendered %u stained glass beam shadow maps",count);
     return count;
 }
+uint64_t MapSunTileRevision(){return mapSunTileRevision;}
 bool PrepareViewmodelSunShadow(ID3D11DeviceContext* immediate){
     if(!immediate||!mapCloseReady||!mapAtlas||!mapSunDepth||!mapSunTexture||!mapSunTransfer||!proofContext)return false;
     const uint64_t generation=AnimatedCasterGeneration();
@@ -702,9 +802,9 @@ bool PrepareViewmodelSunShadow(ID3D11DeviceContext* immediate){
     ComPtr<ID3D11CommandList> list;if(FAILED(ctx->FinishCommandList(FALSE,&list)))return false;
     {GPU_PASS_SCOPE(immediate,"shadows: viewmodel sun");immediate->ExecuteCommandList(list.Get(),TRUE);}
     mapSunViewmodelActive=backup;
-    // The tile now holds the first-person version: the map pass must rebuild the world's version
-    // next frame instead of keeping the tile as current.
-    state.cached[27].composed=false;
+    // When backed up, RestoreWorldSunTile puts the world's close cascade back into mapAtlas,
+    // so only invalidate state.cached[27].composed when no backup exists.
+    if(!backup)state.cached[27].composed=false;
     if(MvmDebugLog_Active()){static ULONGLONG last=0;const auto now=GetTickCount64();if(now-last>=3000){last=now;
         MvmDebugLog_LinefAlways("environment.shadow.viewmodel","redrawn close=%ux%u actors=%u viewmodel=%u cache=%u camera=(%.0f %.0f %.0f)",size,size,
             AnimatedCasterVertexCount(AnimatedCasterSubset::Actors),AnimatedCasterVertexCount(AnimatedCasterSubset::Viewmodel),unsigned(cache.texture&&cache.valid),

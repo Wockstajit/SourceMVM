@@ -15,9 +15,11 @@ namespace {
 
 std::mutex g_mutex;
 NodeGraph g_graph = BuildPreset("color_subject_desat_world", false);
-CompiledPlan g_plan;
+std::shared_ptr<const CompiledPlan> g_plan = std::make_shared<const CompiledPlan>();
+bool g_editedFromPreset = false;
 std::atomic<bool> g_active{ false };
 std::atomic<bool> g_needsWorldDepth{ false };
+std::atomic<void (*)()> g_idleReleaseHook{ nullptr };
 bool g_graphCanvasOpen = false;
 // The last refused edit, for the graph editor to show over the canvas. `g_noteSeq` advances with
 // every new note so the same text twice still shows twice.
@@ -43,9 +45,25 @@ bool ConnectLocked(int fromId, int toId, int toPort) {
 }
 
 void RecompileLocked() {
-	g_plan = CompileGraph(g_graph);
-	g_active.store(g_plan.enabled && !g_plan.steps.empty(), std::memory_order_release);
-	g_needsWorldDepth.store(g_plan.enabled && g_plan.needsWorldDepthRef, std::memory_order_release);
+	auto next = std::make_shared<CompiledPlan>(CompileGraph(g_graph));
+	const bool active = next->enabled && next->effectCount > 0;
+	g_active.store(active, std::memory_order_release);
+	g_needsWorldDepth.store(active && next->needsWorldDepthRef, std::memory_order_release);
+	g_plan = std::move(next);
+	g_editedFromPreset = EditedFromPreset(g_graph);
+}
+
+void UpdatePlanParamLocked(int nodeId, int idx, float val) {
+	if (!g_plan || g_plan->steps.empty()) return;
+	auto next = std::make_shared<CompiledPlan>(*g_plan);
+	bool changed = false;
+	for (CompiledStep& st : next->steps) {
+		if (st.nodeId == nodeId) {
+			st.p[idx] = val;
+			changed = true;
+		}
+	}
+	if (changed) g_plan = std::move(next);
 }
 
 Node* FindNodeLocked(int id) {
@@ -56,8 +74,16 @@ Node* FindNodeLocked(int id) {
 
 } // namespace
 
+void SetIdleReleaseHook(void (*fn)()) {
+	g_idleReleaseHook.store(fn, std::memory_order_release);
+}
+
 bool Active() {
-	return g_active.load(std::memory_order_acquire);
+	const bool active = g_active.load(std::memory_order_acquire);
+	if (!active) {
+		if (auto fn = g_idleReleaseHook.load(std::memory_order_acquire)) fn();
+	}
+	return active;
 }
 
 bool NeedsWorldDepthRef() {
@@ -65,6 +91,11 @@ bool NeedsWorldDepthRef() {
 }
 
 CompiledPlan SnapshotPlan() {
+	std::lock_guard<std::mutex> lock(g_mutex);
+	return g_plan ? *g_plan : CompiledPlan{};
+}
+
+std::shared_ptr<const CompiledPlan> SnapshotPlanPtr() {
 	std::lock_guard<std::mutex> lock(g_mutex);
 	return g_plan;
 }
@@ -95,8 +126,8 @@ void AppendStateJson(std::ostringstream& out) {
 		<< ",\"canvasOpen\":" << (g_graphCanvasOpen ? "true" : "false")
 		<< ",\"preset\":\"" << JsonBuilder::Escape(g_graph.presetName) << "\""
 		<< ",\"selected\":" << g_graph.selectedNodeId
-		<< ",\"edited\":" << (EditedFromPreset(g_graph) ? "true" : "false")
-		<< ",\"steps\":" << g_plan.steps.size()
+		<< ",\"edited\":" << (g_editedFromPreset ? "true" : "false")
+		<< ",\"steps\":" << (g_plan ? g_plan->steps.size() : 0)
 		<< ",\"note\":\"" << JsonBuilder::Escape(g_note) << "\",\"noteSeq\":" << g_noteSeq
 		<< ",\"nodes\":[";
 	for (size_t i = 0; i < g_graph.nodes.size(); ++i) {
@@ -276,7 +307,20 @@ void RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 		const float val = (float)std::atof(args->ArgV(5));
 		std::lock_guard<std::mutex> lock(g_mutex);
 		if (idx >= 0 && idx < 8) {
-			if (Node* n = FindNodeLocked(id)) { n->p[idx] = val; RecompileLocked(); }
+			if (Node* n = FindNodeLocked(id)) {
+				if (n->p[idx] == val) return;
+				const bool structural =
+					(n->type == NodeType::Output && idx == 0)
+					|| (n->type == NodeType::Thermal && idx == 2)
+					|| (n->type == NodeType::PlayerMatte && idx == 3);
+				n->p[idx] = val;
+				if (structural) {
+					RecompileLocked();
+				} else {
+					UpdatePlanParamLocked(id, idx, val);
+					g_editedFromPreset = EditedFromPreset(g_graph);
+				}
+			}
 		}
 		return;
 	}

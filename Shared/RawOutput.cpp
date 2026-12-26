@@ -4,6 +4,16 @@
 
 #include <windows.h>
 #include <stdio.h>
+#include <vector>
+
+namespace {
+void AttachIoBuffer(FILE* pFile) {
+	thread_local std::vector<char> s_ioBuf;
+	constexpr size_t kBufBytes = 1u << 20;
+	if (s_ioBuf.size() < kBufBytes) s_ioBuf.resize(kBufBytes);
+	setvbuf(pFile, s_ioBuf.data(), _IOFBF, s_ioBuf.size());
+}
+} // namespace
 
 int CalcPitch(int width, unsigned char bytePerPixel, int byteAlignment)
 {
@@ -30,11 +40,12 @@ bool WriteRawBitmap(
 	bool bTopDown
 )
 {
-	if(ucBpp > 24) return false;
+	if(ucBpp > 24 || usHeight == 0) return false;
 
 	FILE *pFile;
 	_wfopen_s(&pFile, fileName, L"wb");
 	if (!pFile) return false;
+	AttachIoBuffer(pFile);
 
 	BITMAPINFOHEADER bmInfoH;
 	BITMAPFILEHEADER bmFileH;
@@ -79,33 +90,33 @@ bool WriteRawBitmap(
 	//
 	//	write out headers:
 
-	fwrite(&bmFileH, sizeof(BITMAPFILEHEADER), 1, pFile);
-	fwrite(&bmInfoH, sizeof(BITMAPINFOHEADER), 1, pFile);
+	bool ok = fwrite(&bmFileH, sizeof(BITMAPFILEHEADER), 1, pFile) == 1
+		&& fwrite(&bmInfoH, sizeof(BITMAPINFOHEADER), 1, pFile) == 1;
 
 	//
 	//	write out fake pallete if required:
 
 	RGBQUAD rgbquad;
 	rgbquad.rgbReserved = 0;
-	if( bmInfoH.biClrUsed <= 256)
+	if( ok && bmInfoH.biClrUsed <= 256)
 	{
 		// gray fade (okay may have some rounding errors hehe):
 		float tmpf = (BYTE)(255.0f / (bmInfoH.biClrUsed-1)); // TODO: check if the BYTE conversion is correct
-		for( DWORD cols = 0; cols<bmInfoH.biClrUsed; cols++)
+		for( DWORD cols = 0; ok && cols<bmInfoH.biClrUsed; cols++)
 		{
 			rgbquad.rgbRed = (BYTE)((float)cols * tmpf);
 			rgbquad.rgbGreen = rgbquad.rgbRed;
 			rgbquad.rgbBlue = rgbquad.rgbRed;
-			fwrite(&rgbquad,sizeof(rgbquad),1,pFile);
+			ok = fwrite(&rgbquad,sizeof(rgbquad),1,pFile) == 1;
 		}
-	} else {
+	} else if (ok) {
 		// simply encode it into RGB:
-		for( DWORD cols = 0; cols<bmInfoH.biClrUsed; cols++)
+		for( DWORD cols = 0; ok && cols<bmInfoH.biClrUsed; cols++)
 		{
 			rgbquad.rgbRed = (BYTE)(cols & 0xFF0000);
 			rgbquad.rgbGreen = (BYTE)(cols & 0x00FF00);
 			rgbquad.rgbBlue = (BYTE)(cols & 0x0000FF);
-			fwrite(&rgbquad,sizeof(rgbquad),1,pFile);
+			ok = fwrite(&rgbquad,sizeof(rgbquad),1,pFile) == 1;
 		}
 	}
 
@@ -114,32 +125,36 @@ bool WriteRawBitmap(
 
 	LONG realLineSize = bmInfoH.biSizeImage / usHeight;
 
-	if(pitch == realLineSize)
+	if(ok && pitch == realLineSize)
 	{
-		fwrite(pData, sizeof(unsigned char), bmInfoH.biSizeImage, pFile);
-		fclose(pFile);
-		return true;
+		ok = fwrite(pData, sizeof(unsigned char), bmInfoH.biSizeImage, pFile) == (size_t)bmInfoH.biSizeImage;
 	}
-	else if(pitch <  realLineSize)
+	else if(ok && pitch < realLineSize)
 	{
-		int iPaddings = realLineSize-pitch;
-		char pad=0x00;
+		const size_t iPaddings = (size_t)(realLineSize - pitch);
+		static const unsigned char kZeroPad[4] = { 0, 0, 0, 0 };
 
-		for( LONG line=0; line<usHeight; line++)
+		for( LONG line=0; ok && line<usHeight; line++)
 		{
-			fwrite(pData, sizeof(unsigned char), pitch, pFile);
+			ok = fwrite(pData, sizeof(unsigned char), (size_t)pitch, pFile) == (size_t)pitch;
 			pData += pitch;
-			
-			for(int i=0;i<iPaddings;i++)
-				fwrite(&pad, 1, 1, pFile);
+			if (ok && iPaddings > 0) {
+				size_t rem = iPaddings;
+				while (ok && rem > 0) {
+					const size_t chunk = rem > sizeof(kZeroPad) ? sizeof(kZeroPad) : rem;
+					ok = fwrite(kZeroPad, 1, chunk, pFile) == chunk;
+					rem -= chunk;
+				}
+			}
 		}
-
-		fclose(pFile);
-		return true;
+	}
+	else
+	{
+		ok = false;
 	}
 
-	fclose(pFile);
-	return false;
+	if (fclose(pFile) != 0) ok = false;
+	return ok;
 }
 
 // see RawOutput.h
@@ -165,24 +180,29 @@ bool WriteRawTarga(
 	_wfopen_s(&pFile, fileName, L"wb");
 	if (NULL != pFile)
 	{
-		fwrite(szTgaheader, sizeof(unsigned char), 12, pFile);
-		fwrite(szHeader, sizeof(unsigned char), 6, pFile);
+		AttachIoBuffer(pFile);
+		bool ok = fwrite(szTgaheader, sizeof(unsigned char), 12, pFile) == 12
+			&& fwrite(szHeader, sizeof(unsigned char), 6, pFile) == 6;
 
-		if(usWidth * ucBppCeilDiv8 == pitch)
-			// already packed
-			fwrite(pData, sizeof(unsigned char), usWidth * usHeight * ucBppCeilDiv8, pFile);
-		else
+		const size_t rowBytes = (size_t)usWidth * (size_t)ucBppCeilDiv8;
+		if(ok && rowBytes == (size_t)pitch)
 		{
-			for(unsigned short i = 0; i<usHeight; i++)
+			// already packed
+			const size_t totalBytes = rowBytes * (size_t)usHeight;
+			ok = fwrite(pData, sizeof(unsigned char), totalBytes, pFile) == totalBytes;
+		}
+		else if (ok)
+		{
+			for(unsigned short i = 0; ok && i<usHeight; i++)
 			{
-				fwrite(pData, sizeof(unsigned char), usWidth * ucBppCeilDiv8, pFile);
+				ok = fwrite(pData, sizeof(unsigned char), rowBytes, pFile) == rowBytes;
 				pData += pitch;
 			}
 		}
 
-		fclose(pFile);
+		if (fclose(pFile) != 0) ok = false;
 
-		return true;
+		return ok;
 	}
 
 	return false;

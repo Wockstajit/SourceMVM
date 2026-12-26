@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/gob"
 	"fmt"
 	"io"
@@ -111,96 +110,11 @@ func loadWeaponAppearance(cs2Dir string) (weaponAppearance, error) {
 }
 
 func readItemsGame(csgo string) ([]byte, error) {
-	index, err := os.Open(filepath.Join(csgo, "pak01_dir.vpk"))
+	vpk, err := openGameVPK(csgo, func(dir, ext string) bool { return dir == "scripts/items" && ext == "txt" })
 	if err != nil {
 		return nil, err
 	}
-	defer index.Close()
-	var header [7]uint32
-	if err := binary.Read(index, binary.LittleEndian, &header); err != nil {
-		return nil, err
-	}
-	if header[0] != 0x55aa1234 || header[1] != 2 || header[2] > 64<<20 {
-		return nil, fmt.Errorf("invalid CS2 VPK directory")
-	}
-	tree := make([]byte, header[2])
-	if _, err := io.ReadFull(index, tree); err != nil {
-		return nil, err
-	}
-	pos := 0
-	readCStr := func() ([]byte, error) {
-		idx := bytes.IndexByte(tree[pos:], 0)
-		if idx < 0 {
-			return nil, io.EOF
-		}
-		s := tree[pos : pos+idx]
-		pos += idx + 1
-		return s, nil
-	}
-	for {
-		ext, err := readCStr()
-		if err != nil || len(ext) == 0 {
-			break
-		}
-		isTxt := string(ext) == "txt"
-		for {
-			dir, err := readCStr()
-			if err != nil {
-				return nil, err
-			}
-			if len(dir) == 0 {
-				break
-			}
-			isItemsDir := isTxt && string(dir) == "scripts/items"
-			for {
-				name, err := readCStr()
-				if err != nil {
-					return nil, err
-				}
-				if len(name) == 0 {
-					break
-				}
-				if pos+18 > len(tree) {
-					return nil, fmt.Errorf("invalid CS2 VPK entry")
-				}
-				entry := tree[pos : pos+18]
-				pos += 18
-				if binary.LittleEndian.Uint16(entry[16:]) != 0xffff {
-					return nil, fmt.Errorf("invalid CS2 VPK entry")
-				}
-				preloadLen := int(binary.LittleEndian.Uint16(entry[4:]))
-				if pos+preloadLen > len(tree) {
-					return nil, fmt.Errorf("invalid CS2 VPK entry")
-				}
-				preload := tree[pos : pos+preloadLen]
-				pos += preloadLen
-				if !isItemsDir || string(name) != "items_game" {
-					continue
-				}
-				archive := binary.LittleEndian.Uint16(entry[6:])
-				offset := int64(binary.LittleEndian.Uint32(entry[8:]))
-				length := binary.LittleEndian.Uint32(entry[12:])
-				if length > 64<<20 {
-					return nil, fmt.Errorf("invalid items_game size")
-				}
-				file := index
-				if archive == 0x7fff {
-					offset += 28 + int64(len(tree))
-				} else {
-					file, err = os.Open(filepath.Join(csgo, fmt.Sprintf("pak01_%03d.vpk", archive)))
-					if err != nil {
-						return nil, err
-					}
-					defer file.Close()
-				}
-				data := make([]byte, len(preload)+int(length))
-				copy(data, preload)
-				_, err = io.ReadFull(io.NewSectionReader(file, offset, int64(length)), data[len(preload):])
-				return data, err
-			}
-		}
-	}
-	return nil, fmt.Errorf("items_game.txt is missing from the CS2 VPK")
+	return vpk.read("scripts/items/items_game.txt")
 }
 
 func parseWeaponAppearance(data []byte) (weaponAppearance, error) {

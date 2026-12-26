@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "RenderPlayerMatte.h"
+#include "RenderCommand.h"
 
 #include "../Movie/CameraBridge.h"
 #include "../Movie/NativeDemoBar.h" // the roster and the spectated player, from CS2's own demo bar
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Filmmaker {
@@ -36,6 +38,7 @@ struct RosterPlayer {
 	int slot = -1;
 	uint64_t steam = 0;
 	std::string name;
+	std::string sortKey;
 };
 
 std::mutex g_snapMutex;
@@ -47,6 +50,7 @@ int g_selectedTeam = 0;
 PlayerMatte::HighlightSettings g_highlight;
 std::vector<RosterPlayer> g_roster;
 int g_spectatedController = -1;
+ULONGLONG g_lastRosterMs = 0;
 
 CEntityInstance* SafeEnt(int index) {
 	if (index < 0 || !g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex || index > GetHighestEntityIndex())
@@ -105,16 +109,9 @@ bool SafeOrigin(CEntityInstance* ent, float out[3]) {
 	return true;
 }
 
-int ResolveBodyPawn(int controller) {
-	CEntityInstance* ctrl = SafeEnt(controller);
+int ResolveDirectBodyPawn(CEntityInstance* ctrl) {
 	const int viaCtrl = SafeHandleIndexAt(ctrl, g_clientDllOffsets.CCSPlayerController.m_hPlayerPawn);
 	if (viaCtrl >= 0 && SafeIsBodyPawn(SafeEnt(viaCtrl))) return viaCtrl;
-	const ptrdiff_t origOff = g_clientDllOffsets.C_CSPlayerPawn.m_hOriginalController;
-	if (origOff == 0) return -1;
-	for (int i = 0, n = GetHighestEntityIndex(); i <= n; ++i) {
-		CEntityInstance* e = SafeEnt(i);
-		if (SafeIsBodyPawn(e) && SafeHandleIndexAt(e, origOff) == controller) return i;
-	}
 	return -1;
 }
 
@@ -164,11 +161,15 @@ std::string LowerStr(const std::string& s) {
 }
 
 void RefreshRoster() {
+	g_lastRosterMs = GetTickCount64();
 	g_roster.clear();
 	g_spectatedController = -1;
 	namespace TM = CustomizeTargetMath;
+	const ptrdiff_t origOff = g_clientDllOffsets.C_CSPlayerPawn.m_hOriginalController;
 	const std::vector<TM::DemoPlayer> rows = TM::ParseDemoPlayers(NativeDemoBar_Players());
 	if (!rows.empty()) {
+		bool needOrigScan = false;
+		g_roster.reserve(rows.size());
 		for (const TM::DemoPlayer& row : rows) {
 			CEntityInstance* ctrl = SafeEnt(row.controller);
 			if (!SafeIsController(ctrl)) continue;
@@ -177,10 +178,28 @@ void RefreshRoster() {
 			p.alive = row.alive;
 			p.team = row.team;
 			p.slot = row.slot;
-			p.pawn = row.alive ? row.pawn : ResolveBodyPawn(row.controller);
+			p.pawn = row.alive ? row.pawn : ResolveDirectBodyPawn(ctrl);
+			if (p.pawn < 0 && origOff != 0) needOrigScan = true;
 			const char* nm = SafeControllerName(ctrl, &p.steam);
 			p.name = (nm && *nm) ? nm : ("Player " + std::to_string(p.controller));
-			g_roster.push_back(p);
+			p.sortKey = LowerStr(p.name);
+			g_roster.push_back(std::move(p));
+		}
+		if (needOrigScan) {
+			// Single-pass pawn->original-controller lookup replaces O(P * E) nested entity scans.
+			std::unordered_map<int, int> origCtrlToPawn;
+			origCtrlToPawn.reserve(32);
+			for (int i = 0, n = GetHighestEntityIndex(); i <= n; ++i) {
+				CEntityInstance* e = SafeEnt(i);
+				if (!SafeIsBodyPawn(e)) continue;
+				const int orig = SafeHandleIndexAt(e, origOff);
+				if (orig >= 0) origCtrlToPawn.try_emplace(orig, i);
+			}
+			for (RosterPlayer& p : g_roster) {
+				if (p.pawn >= 0) continue;
+				const auto it = origCtrlToPawn.find(p.controller);
+				if (it != origCtrlToPawn.end()) p.pawn = it->second;
+			}
 		}
 		const int specPawn = NativeDemoBar_SpectatedPawn();
 		if (specPawn >= 0) {
@@ -189,24 +208,39 @@ void RefreshRoster() {
 			}
 		}
 	} else {
+		// Single-pass scan gathers both controllers and body pawns simultaneously.
+		std::unordered_map<int, int> origCtrlToPawn;
+		if (origOff != 0) origCtrlToPawn.reserve(32);
 		for (int i = 0, n = GetHighestEntityIndex(); i <= n; ++i) {
-			CEntityInstance* ctrl = SafeEnt(i);
-			if (!SafeIsController(ctrl)) continue;
-			const int team = SafeTeam(ctrl);
-			if (team != 2 && team != 3) continue;
-			RosterPlayer p;
-			p.controller = i;
-			p.team = team;
-			p.pawn = ResolveBodyPawn(i);
-			p.alive = SafeIsAlivePawn(SafeEnt(p.pawn));
-			const char* nm = SafeControllerName(ctrl, &p.steam);
-			p.name = (nm && *nm) ? nm : ("Player " + std::to_string(i));
-			g_roster.push_back(p);
+			CEntityInstance* ent = SafeEnt(i);
+			if (!ent) continue;
+			if (SafeIsController(ent)) {
+				const int team = SafeTeam(ent);
+				if (team != 2 && team != 3) continue;
+				RosterPlayer p;
+				p.controller = i;
+				p.team = team;
+				p.pawn = ResolveDirectBodyPawn(ent);
+				const char* nm = SafeControllerName(ent, &p.steam);
+				p.name = (nm && *nm) ? nm : ("Player " + std::to_string(i));
+				p.sortKey = LowerStr(p.name);
+				g_roster.push_back(std::move(p));
+			} else if (origOff != 0 && SafeIsBodyPawn(ent)) {
+				const int orig = SafeHandleIndexAt(ent, origOff);
+				if (orig >= 0) origCtrlToPawn.try_emplace(orig, i);
+			}
+		}
+		for (RosterPlayer& p : g_roster) {
+			if (p.pawn < 0 && !origCtrlToPawn.empty()) {
+				const auto it = origCtrlToPawn.find(p.controller);
+				if (it != origCtrlToPawn.end()) p.pawn = it->second;
+			}
+			p.alive = p.pawn >= 0 && SafeIsAlivePawn(SafeEnt(p.pawn));
 		}
 	}
 	std::stable_sort(g_roster.begin(), g_roster.end(), [](const RosterPlayer& a, const RosterPlayer& b) {
 		if (a.team != b.team) return a.team < b.team;
-		return LowerStr(a.name) < LowerStr(b.name);
+		return a.sortKey < b.sortKey;
 	});
 }
 
@@ -224,24 +258,25 @@ void RenderPlayerMatte_OnLevelInit() {
 	g_selectedTeam = 0;
 	g_roster.clear();
 	g_spectatedController = -1;
+	g_lastRosterMs = 0;
 	std::lock_guard<std::mutex> lock(g_snapMutex);
 	g_snapshot = {};
 	g_snapshot.highlight = g_highlight;
 }
 
 void RenderPlayerMatte_RunMainThreadFrame() {
-	static ULONGLONG s_lastRosterMs = 0;
-	const ULONGLONG nowMs = GetTickCount64();
-	if (nowMs - s_lastRosterMs >= 250 || g_selectedController >= 0) {
-		if (nowMs - s_lastRosterMs >= 250) {
-			s_lastRosterMs = nowMs;
-			RefreshRoster();
-		}
-	}
 	// Effect Nodes too: a Player Matte keeps only what stands near a player's body, so a plant that
 	// swayed between the scene and the world reference does not light up.
 	const bool nodes = EffectNodes::Active();
 	const bool needCapsules = g_selectedController >= 0 || g_highlight.enabled || WorldDecals::AnyEnabled() || nodes;
+	const bool modalOpen = Render_IsModalOpen();
+	if (!needCapsules && !modalOpen)
+		return;
+
+	const ULONGLONG nowMs = GetTickCount64();
+	if (g_lastRosterMs == 0 || nowMs - g_lastRosterMs >= 250)
+		RefreshRoster();
+
 	if (!needCapsules)
 		return;
 
@@ -338,6 +373,8 @@ PlayerMatte::RenderSnapshot RenderPlayerMatte_Snapshot() {
 }
 
 void RenderPlayerMatte_AppendStateJson(std::ostringstream& out) {
+	if (g_lastRosterMs == 0)
+		RefreshRoster();
 	out << ",\"playerMatte\":{"
 		<< "\"controller\":" << g_selectedController
 		<< ",\"name\":\"" << JsonBuilder::Escape(g_selectedName) << "\""

@@ -107,6 +107,8 @@ uint RegionVoxel(int3 cell) {
     return staticVoxels[s];
 }
 
+)HLSL"
+R"HLSL(
 // ---- direct + fed-back indirect injection ----
 struct Light {float4 row[30];};
 StructuredBuffer<Light> lights:register(t1);
@@ -124,6 +126,9 @@ Texture3D<float4> giRadiance:register(t3);
 Texture3D<float4> giDirection:register(t4);
 Texture3D<float4> giBackRadiance:register(t19);
 RWTexture3D<float4> backRadianceOutput:register(u6);
+ByteAddressBuffer visibleList:register(t18);
+// Reused by independent entry points: normalization row, compact visible list, or occupied brick list.
+RWByteAddressBuffer reflectionNormOutput:register(u7);
 // Gather history through the same distance visibility used by material receivers.
 // Hardware trilinear filtering alone blends the far side of walls into every bounce.
 float3 ProbeIrradiance(float3 p,float3 n) {
@@ -135,7 +140,8 @@ float3 ProbeIrradiance(float3 p,float3 n) {
         int3 offset=int3(corner&1,(corner>>1)&1,(corner>>2)&1);
         int3 cell=clamp(base+offset,0,(int)resolution-1);
         float3 delta=q-(float3(cell)+.5);
-        float originCode=distanceHistory.Load(int4(cell,0)).w;
+        float4 band0=distanceHistory.Load(int4(cell,0));
+        float originCode=band0.w;
         float code=abs(originCode),magnitude=frac(code)*(originCode>=0?1:-1);
         uint relocatedAxis=(uint)floor(code);
         delta-=float3(relocatedAxis==1,relocatedAxis==2,relocatedAxis==3)*magnitude;
@@ -144,7 +150,7 @@ float3 ProbeIrradiance(float3 p,float3 n) {
         float visibility=0;
         [unroll]for(uint axis=0;axis<3;++axis){
             uint band=axis+(delta[axis]>=0?0:3);
-            float4 moments=distanceHistory.Load(int4(cell.xy,cell.z+band*(uint)resolution,0));
+            float4 moments=band==0?band0:distanceHistory.Load(int4(cell.xy,cell.z+band*(uint)resolution,0));
             float beyond=max(sqrt(distanceSquared)-moments.x,0);
             float variance=max(moments.y-moments.x*moments.x,.0001);
             float v=variance/(variance+beyond*beyond);
@@ -193,18 +199,26 @@ float CubeShadowVisibility(Light light,float3 p) {
     }
     return visibility;
 }
-float3 InjectSurface(uint3 id,float3 p,float3 n) {
-    float3 radiance=0;
-    uint brick=((id.z/8)*16+(id.y/8))*16+(id.x/8);
+// Each light faces at most one side (+n or -n) of a coarse wall cell; routing by dot(n, l)
+// before projection/shadow/cookie lookups evaluates each light once instead of twice.
+void InjectVoxel(uint3 id,uint packed,uint brick) {
+    float3 n=VoxelNormal(packed),color=VoxelAlbedo(packed);
+    float3 p=gridLowSize.xyz+(float3(id)+.5)*gridInfo.y;
+    float coverage=VoxelIsPorous(packed)?.35:1;
+    float3 front=0,back=0;
     uint first=brickOffsets[brick],last=brickOffsets[brick+1];
     [loop]for(uint k=first;k<last;++k) {
         Light light=lights[brickRecords[k]];bool local=light.row[8].w>0;
         float3 delta=local?light.row[8].xyz-p:light.row[8].xyz;
         float d2=max(dot(delta,delta),1e-5);float3 l=delta*rsqrt(d2);
+        float ndotl=dot(n,l);
+        if(ndotl==0)continue;
         float attenuation=local?saturate(light.row[9].x+light.row[9].y*sqrt(d2)):1;
         if(attenuation<=0)continue;
         attenuation=attenuation*attenuation*(3-2*attenuation);
-        float4 position4=float4(p+n*gridInfo.y*.5,1);
+        float3 faceNormal=ndotl>0?n:-n;
+        float facing=abs(ndotl);
+        float4 position4=float4(p+faceNormal*gridInfo.y*.5,1);
         float4 clip=float4(dot(light.row[0],position4),dot(light.row[1],position4),dot(light.row[2],position4),dot(light.row[3],position4));
         // Face records share radiance: reject outside their frustum to avoid sixfold energy.
         // Stained glass beams (directional with a cookie) light only their beam, in its colours.
@@ -243,28 +257,58 @@ float3 InjectSurface(uint3 id,float3 p,float3 n) {
         if(local)attenuation*=light.row[8].w/max(light.row[8].w,d2);
         float3 tint=1;
         if(beam)tint=glassCookies.SampleLevel(giSampler,float3(clip.xy/clip.w*float2(.5,-.5)+.5,light.row[10].w),0).rgb;
-        radiance+=light.row[10].rgb*tint*(attenuation*max(dot(n,l),0)*visibility);
+        float3 contrib=light.row[10].rgb*tint*(attenuation*facing*visibility);
+        if(ndotl>0)front+=contrib;else back+=contrib;
     }
     // Light arriving from the previous bounce solution: surfaces lit only by bounce relight
     // their surroundings in turn (converges to multiple bounces over successive frames).
-    radiance+=ProbeIrradiance(p+n*gridInfo.y,n)*probeInfo.z;
-    return radiance;
-}
-[numthreads(8,8,1)]
-void InjectCS(uint3 id:SV_DispatchThreadID) {
-    uint packed=RegionVoxel(int3(id));
-    if(!(packed&0x80000000u)){radianceOutput[id]=0;backRadianceOutput[id]=0;directionOutput[id]=0;return;}
-    float3 n=VoxelNormal(packed),color=VoxelAlbedo(packed);
-    float3 p=gridLowSize.xyz+(float3(id)+.5)*gridInfo.y;
-    float coverage=VoxelIsPorous(packed)?.35:1;
-    // A coarse wall cell represents both faces. Keep their outgoing radiance
-    // separate so a lamp in a room cannot illuminate the exterior face.
-    float3 front=InjectSurface(id,p,n),back=InjectSurface(id,p,-n);
+    if(probeInfo.z>0){
+        front+=ProbeIrradiance(p+n*gridInfo.y,n)*probeInfo.z;
+        back+=ProbeIrradiance(p-n*gridInfo.y,-n)*probeInfo.z;
+    }
     // Cloth is the one surface whose faces share their light (VOXEL_CLOTH).
     float share=VoxelIsCloth(packed)?CLOTH_PASS:0;
     radianceOutput[id]=float4(min((front+back*share)*color,64)*coverage,coverage);
     backRadianceOutput[id]=float4(min((back+front*share)*color,64)*coverage,coverage);
     directionOutput[id]=float4(n,0);
+}
+[numthreads(8,8,1)]
+void InjectCS(uint3 id:SV_DispatchThreadID) {
+    uint packed=RegionVoxel(int3(id));
+    if(!(packed&0x80000000u)){radianceOutput[id]=0;backRadianceOutput[id]=0;directionOutput[id]=0;return;}
+    uint brick=((id.z/8)*16+(id.y/8))*16+(id.x/8);
+    InjectVoxel(id,packed,brick);
+}
+// Runs once when the static region shifts: clears empty voxels once and builds the compact
+// list of occupied 8x8x8 bricks so per-frame injection skips empty air completely.
+groupshared uint s_brickOccupied;
+[numthreads(8,8,1)]
+void CompactBricksCS(uint3 gid:SV_GroupID,uint3 gtid:SV_GroupThreadID) {
+    if(gtid.x==0&&gtid.y==0)s_brickOccupied=0;
+    GroupMemoryBarrierWithGroupSync();
+    uint anySolid=0;
+    [unroll]for(uint lz=0;lz<8;++lz){
+        uint3 id=uint3(gid.xy*8+gtid.xy,gid.z*8+lz);
+        uint packed=RegionVoxel(int3(id));
+        if(packed&0x80000000u)anySolid=1;
+        else {radianceOutput[id]=0;backRadianceOutput[id]=0;directionOutput[id]=0;}
+    }
+    if(anySolid)InterlockedOr(s_brickOccupied,1);
+    GroupMemoryBarrierWithGroupSync();
+    if(gtid.x==0&&gtid.y==0&&s_brickOccupied){
+        uint brick=(gid.z*16+gid.y)*16+gid.x;
+        uint index;reflectionNormOutput.InterlockedAdd(0,1,index);
+        reflectionNormOutput.Store(16+index*4,brick);
+    }
+}
+[numthreads(8,8,1)]
+void InjectCompactCS(uint3 gid:SV_GroupID,uint3 gtid:SV_GroupThreadID) {
+    uint brick=visibleList.Load(16+gid.x*4);
+    uint3 b=uint3(brick&15u,(brick>>4)&15u,brick>>8);
+    uint3 id=uint3(b.xy*8+gtid.xy,b.z*8+gid.y);
+    uint packed=RegionVoxel(int3(id));
+    if(!(packed&0x80000000u))return;
+    InjectVoxel(id,packed,brick);
 }
 )HLSL"
 #include "../Environment/EnvironmentGiTraceCoreShaders.h"
@@ -361,9 +405,6 @@ float4 Hemisphere(float3 p,float3 n,float rotation,out float2 moments) {
 Texture3D<float4> historyInput:register(t12);
 Texture2D<float4> visiblePositions:register(t16);
 Texture3D<uint> visibleProbes:register(t17);
-ByteAddressBuffer visibleList:register(t18);
-// Reused by independent entry points: normalization row or compact visible list.
-RWByteAddressBuffer reflectionNormOutput:register(u7);
 // A receiver needs the corners of its NORMAL-BIASED cage and composition neighbours.
 // Mark on the GPU, without readback or allocating rays for every frustum probe.
 [numthreads(8,8,1)]
@@ -512,8 +553,8 @@ float3 ProbeOrigin(int3 q) {
     uint axis=(uint)floor(abs(code));float amount=frac(abs(code))*(code>=0?1:-1);
     return gridLowSize.xyz+(float3(q)+.5+float3(axis==1,axis==2,axis==3)*amount)*spacing;
 }
-bool ProbeWallBetween(int3 q,int3 offset) {
-    float3 start=ProbeOrigin(q),segment=ProbeOrigin(q+offset)-start;
+bool ProbeWallBetween(float3 start,int3 q,int3 offset) {
+    float3 segment=ProbeOrigin(q+offset)-start;
     uint steps=max(1u,(uint)ceil(length(segment)/(gridInfo.y*.5)));
     [loop]for(uint i=1;i<steps;++i){
         float3 p=start+segment*(float(i)/steps);
@@ -528,9 +569,10 @@ void ComposeCS(uint3 id:SV_DispatchThreadID) {
     // neighbour connection once, then reuse its visibility for every band.
     const uint resolution=PROBE_RESOLUTION;const int3 q=int3(id);
     const int3 offsets[6]={int3(1,0,0),int3(-1,0,0),int3(0,1,0),int3(0,-1,0),int3(0,0,1),int3(0,0,-1)};
+    const float3 origin=ProbeOrigin(q);
     uint visible=0;
     [unroll]for(uint i=0;i<6;++i){int3 n=q+offsets[i];
-        if(all(n>=0)&&all(n<(int)resolution)&&!ProbeWallBetween(q,offsets[i]))visible|=1u<<i;
+        if(all(n>=0)&&all(n<(int)resolution)&&!ProbeWallBetween(origin,q,offsets[i]))visible|=1u<<i;
     }
     float4 bandVal[6];
     bool bandOk[6];

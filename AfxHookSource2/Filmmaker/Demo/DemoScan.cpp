@@ -4,6 +4,7 @@
 #include "../Debug/MvmDebugLog.h"
 #include "../Filmmaker.h"
 #include "../Heatmap/RoundHeatmapMath.h"
+#include "../Movie/DemoScrub.h"
 
 #include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
 #include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
@@ -42,6 +43,7 @@ struct State {
 	std::vector<DemoKill> collectedKills;   // from player_death
 	int openRoundStart = -1;                // a round_start without its round_end yet
 	std::string collectedDemo;              // the demo the collected lists belong to
+	int closedFrames = 0;                   // consecutive !DemoPlaying() frames; outlasts seek blips
 	unsigned revision = 0;
 };
 
@@ -163,22 +165,29 @@ void AddCollectedRound(int start, int end) {
 void DemoScan_Frame() {
 	State& s = St();
 	if (!DemoPlaying()) {
+		// IsPlayingDemo()/IsDemoPaused() both blip false for a few frames during demo_gototick
+		// seeks. Keep the cached rounds/kills and any in-flight scan alive across seek blips.
+		if (DemoScrub_Active() || s.closedFrames < 60) {
+			if (!DemoScrub_Active()) ++s.closedFrames;
+			return;
+		}
 		ForgetCollected();
 		s.collectedDemo.clear();
 		if (!s.jobDemo.empty()) StartJob(std::wstring());
 		return;
 	}
+	s.closedFrames = 0;
 	// A different demo: what was collected belongs to the old one.
 	{
 		const char* path = g_pEngineToClient->GetDemoFilePath();
 		const std::string now = path ? path : "";
-		if (now != s.collectedDemo) {
+		if (!now.empty() && now != s.collectedDemo) {
 			s.collectedDemo = now;
 			ForgetCollected();
 		}
 	}
 	const std::wstring demo = PlayingDemoPath();
-	if (demo != s.jobDemo) StartJob(demo);
+	if (!demo.empty() && demo != s.jobDemo) StartJob(demo);
 	const std::shared_ptr<Job> job = s.job; // keeps the job (and its mutex) alive past reset()
 	if (!job) return;
 	bool finished = false;

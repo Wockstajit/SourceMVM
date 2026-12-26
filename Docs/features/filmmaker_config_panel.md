@@ -38,6 +38,7 @@ All paths below are under `AfxHookSource2/Filmmaker/`.
 | --- | --- |
 | `Ui/Sections/`, `Ui/Host/` | The native sections and the models the host fills each frame |
 | `Config/FilmmakerSettingsStore.{h,cpp}` | Persistent feature and UI preferences |
+| `Config/CameraFeelSettings.{h,cpp}` | The camera feel groups (Smooth View, Handheld, Weapon Recoil and its presets, Weapon Bob), written and read the same by CS2's store and the Source 1 hook's |
 | `Config/EffectsPersistence.{h,cpp}` | Carrying EFFECTS state across a demo change |
 
 ## Persistence
@@ -128,7 +129,9 @@ Walk, Look and Pivot. The first two Recoil tabs hold:
 
 - **Applies to** and **Style** sit at the top of the page, and **Test Shot** is the header action,
   so all three are visible whatever you are tuning. They are not a third topic. They say what the
-  groups below are editing, and you fire a test while tuning any of them.
+  groups below are editing, and you fire a test while tuning any of them. **T** (rebindable,
+  `recoil.test`) does the same while Config is open; in a private match only while the menu has the
+  mouse.
 
 The scope picker is **All / Slot / Type**.
 Picking Slot or Type preselects the category of the gun currently in shot, and the note under the
@@ -324,6 +327,12 @@ The attachment updates both the interpolated scene-node source pose and its deri
 transform. CS2 can rebuild the latter after frame-stage callbacks, so writing only the final
 transform causes the recorded dropped position and rotation to reappear during scene drawing.
 
+A dying hand often ends inside the floor or a wall. When the hold ends, the gun and both its ends are
+moved to the open side of the map collision before its physics starts, and its speed into the surface
+becomes a bounce. A released gun that still passes through a surface is put back and bounced; after 12
+of those it is left where it lies. Until the map collision grid is ready, guns drop from the hand as
+they are. `ragdoll.weapon.map` in the debug log shows each correction.
+
 For runtime verification, enable `mvm_debug start`, replay a death, then `mvm_debug stop`.
 `Python/research/analyze_ragdoll_weapon_probe.py <log>` checks independent `ragdoll.weapon.draw`
 samples against the intended held or falling prop pose, including quaternion sign equivalence.
@@ -356,8 +365,9 @@ are still loading.") are the only standing text allowed.
 
 ## Presets and contracts
 
-- **Config presets** (the PRESETS chip, left of Game UI). Save everything set in CONFIG under a name
-  and load it back with one click; a row's × deletes it after a confirmation. A preset is a folder
+- **Config presets** (**Presets**, left of Game UI in Studio; the folder button in Viewfinder and in a
+  private match). Save everything set in CONFIG under a name and load it back. Loading replaces what is
+  set and has no undo, so it asks first, and so does deleting. A preset is a folder
   under `%APPDATA%\HLAE\source_mvm\config_presets` with what each owner saves: `settings.json`
   (`FilmmakerSettingsStore`: camera, effects lighting, ragdolls), `effects.json` (particle effects)
   and `environment.json` (the environment scene, as a scene preset holds it). Loading puts the

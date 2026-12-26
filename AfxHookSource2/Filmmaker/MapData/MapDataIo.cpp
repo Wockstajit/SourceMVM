@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <unordered_map>
 
 #pragma comment(lib, "bcrypt.lib")
 
@@ -35,13 +36,16 @@ struct Cursor {
         at += sizeof(T);
         return v;
     }
-    std::string CStr() {
+    std::string_view CStrView() {
         const size_t start = at;
-        while (true) {
-            Need(1);
-            if (!p[at++]) break;
-        }
-        return std::string(reinterpret_cast<const char *>(p + start), at - start - 1);
+        const uint8_t *zero = static_cast<const uint8_t *>(std::memchr(p + at, 0, n - at));
+        if (!zero) Fail("truncated data");
+        at = size_t(zero - p) + 1;
+        return std::string_view(reinterpret_cast<const char *>(p + start), size_t(zero - (p + start)));
+    }
+    std::string CStr() {
+        const auto sv = CStrView();
+        return std::string(sv.data(), sv.size());
     }
     const uint8_t *Take(size_t k) {
         Need(k);
@@ -51,10 +55,36 @@ struct Cursor {
     }
 };
 
+inline char AsciiLower(char c) { return (c >= 'A' && c <= 'Z') ? char(c | 0x20) : c; }
+
 std::string Lower(std::string s) {
-    for (char &c : s)
-        if (c >= 'A' && c <= 'Z') c = char(c | 0x20);
+    for (char &c : s) c = AsciiLower(c);
     return s;
+}
+
+uint64_t HashPathLower(std::string_view s) {
+    uint64_t h = 14695981039346656037ull;
+    for (char c : s) {
+        h ^= uint8_t(c);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+uint64_t HashPathNoCase(std::string_view s) {
+    uint64_t h = 14695981039346656037ull;
+    for (char c : s) {
+        h ^= uint8_t(AsciiLower(c));
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+bool EqualPathNoCase(std::string_view lowerStored, std::string_view query) {
+    if (lowerStored.size() != query.size()) return false;
+    for (size_t i = 0; i < query.size(); ++i)
+        if (lowerStored[i] != AsciiLower(query[i])) return false;
+    return true;
 }
 
 bool ReadFileRange(const std::filesystem::path &path, uint64_t offset, uint64_t size, uint8_t *out) {
@@ -65,47 +95,89 @@ bool ReadFileRange(const std::filesystem::path &path, uint64_t offset, uint64_t 
     return bool(in) && uint64_t(in.gcount()) == size;
 }
 
+bool ReadHandleRange(HANDLE handle, uint64_t offset, uint64_t size, uint8_t *out) {
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    while (size > 0) {
+        const DWORD chunk = DWORD(std::min<uint64_t>(size, 1u << 30));
+        OVERLAPPED at{};
+        at.Offset = DWORD(offset & 0xFFFFFFFFull);
+        at.OffsetHigh = DWORD(offset >> 32);
+        DWORD got = 0;
+        if (!ReadFile(handle, out, chunk, &got, &at) || got != chunk) return false;
+        offset += chunk;
+        out += chunk;
+        size -= chunk;
+    }
+    return true;
+}
+
 const Kv3 &NullValue() {
     static const Kv3 value;
     return value;
 }
 
+struct ZstdContextGuard {
+    ZSTD_DCtx *ctx = nullptr;
+    ZstdContextGuard() : ctx(ZSTD_createDCtx()) {}
+    ~ZstdContextGuard() {
+        if (ctx) ZSTD_freeDCtx(ctx);
+    }
+};
+
 } // namespace
+
+size_t ZstdDecompress(const uint8_t *src, size_t srcSize, uint8_t *dst, size_t dstSize) {
+    thread_local ZstdContextGuard guard;
+    const size_t written = guard.ctx ? ZSTD_decompressDCtx(guard.ctx, dst, dstSize, src, srcSize)
+                                     : ZSTD_decompress(dst, dstSize, src, srcSize);
+    if (ZSTD_isError(written)) Fail("ZSTD decompression failed");
+    return written;
+}
 
 // ==========================================================================================
 // VPK
 
 struct Vpk::FileHandles {
     std::mutex mutex;
-    std::unordered_map<std::wstring, HANDLE> open;
+    HANDLE dirHandle = INVALID_HANDLE_VALUE;
+    bool dirTried = false;
+    // Fast flat cache indexed by VPK archive index (0..999) avoids formatting wstrings on every read.
+    std::vector<HANDLE> archives;
+    std::vector<uint8_t> archiveTried;
+    std::unordered_map<std::wstring, HANDLE> extra;
     ~FileHandles() {
-        for (auto &entry : open)
+        if (dirHandle != INVALID_HANDLE_VALUE) CloseHandle(dirHandle);
+        for (HANDLE h : archives)
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        for (auto &entry : extra)
             if (entry.second != INVALID_HANDLE_VALUE) CloseHandle(entry.second);
     }
 };
 
 Vpk::Vpk(const std::filesystem::path &path) : m_path(path), m_files(std::make_shared<FileHandles>()) {
-    if (m_onFileRead) m_onFileRead(path);
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) Fail("cannot open package " + path.u8string());
-    const uint64_t fileSize = uint64_t(in.tellg());
-    in.seekg(0);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) Fail("cannot open package " + path.u8string());
+    m_files->dirHandle = h;
+    m_files->dirTried = true;
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(h, &li) || li.QuadPart < 12) Fail("not a VPK: " + path.u8string());
+    const uint64_t fileSize = uint64_t(li.QuadPart);
     uint32_t header[7] = {};
-    in.read(reinterpret_cast<char *>(header), 12);
-    if (!in || header[0] != 0x55AA1234u) Fail("not a VPK: " + path.u8string());
+    if (!ReadHandleRange(h, 0, 12, reinterpret_cast<uint8_t *>(header)) || header[0] != 0x55AA1234u)
+        Fail("not a VPK: " + path.u8string());
     const uint32_t version = header[1], treeSize = header[2];
     size_t headerSize = 12;
     if (version == 2) {
-        in.read(reinterpret_cast<char *>(header + 3), 16);
-        if (!in) Fail("truncated VPK header");
+        if (fileSize < 28 || !ReadHandleRange(h, 12, 16, reinterpret_cast<uint8_t *>(header + 3)))
+            Fail("truncated VPK header");
         headerSize = 28;
     } else if (version != 1) {
         Fail("unsupported VPK version");
     }
     if (treeSize > fileSize - headerSize) Fail("VPK tree larger than file");
     std::vector<uint8_t> tree(treeSize);
-    in.read(reinterpret_cast<char *>(tree.data()), treeSize);
-    if (!in) Fail("truncated VPK tree");
+    if (treeSize && !ReadHandleRange(h, headerSize, treeSize, tree.data())) Fail("truncated VPK tree");
     m_dataStart = headerSize + treeSize;
     Parse(tree.data(), tree.size(), headerSize);
 }
@@ -129,16 +201,59 @@ Vpk::Vpk(std::vector<uint8_t> bytes, std::string name) : m_path(std::move(name))
     Parse(m_bytes.data() + headerSize, treeSize, headerSize);
 }
 
+Vpk::Vpk(std::shared_ptr<FileHandles> files, std::filesystem::path backingFile, uint64_t sliceOffset, uint64_t sliceSize,
+         std::string name)
+    : m_path(std::move(name)), m_backingFile(std::move(backingFile)), m_sliceOffset(sliceOffset), m_sliceSize(sliceSize),
+      m_files(std::move(files)) {
+    if (m_sliceSize < 12) Fail("not a VPK: " + m_path.u8string());
+    uint32_t header[7] = {};
+    if (!ReadRange(0x7FFEu, m_backingFile, m_sliceOffset, 12, reinterpret_cast<uint8_t *>(header)) || header[0] != 0x55AA1234u)
+        Fail("not a VPK: " + m_path.u8string());
+    const uint32_t version = header[1], treeSize = header[2];
+    size_t headerSize = 12;
+    if (version == 2) {
+        if (m_sliceSize < 28 || !ReadRange(0x7FFEu, m_backingFile, m_sliceOffset + 12, 16, reinterpret_cast<uint8_t *>(header + 3)))
+            Fail("truncated VPK header");
+        headerSize = 28;
+    } else if (version != 1) {
+        Fail("unsupported VPK version");
+    }
+    if (treeSize > m_sliceSize - headerSize) Fail("VPK tree larger than package");
+    std::vector<uint8_t> tree(treeSize);
+    if (treeSize && !ReadRange(0x7FFEu, m_backingFile, m_sliceOffset + headerSize, treeSize, tree.data()))
+        Fail("truncated VPK tree");
+    m_dataStart = headerSize + treeSize;
+    Parse(tree.data(), tree.size(), headerSize);
+}
+
 void Vpk::Parse(const uint8_t *data, size_t treeSize, size_t headerSize) {
+    // Pre-size flat arena & dense entry vector from tree size to avoid 15-20 rehashes on pak01_dir.vpk.
+    m_entries.reserve(std::max<size_t>(64, treeSize / 40));
+    m_pathArena.reserve(treeSize + treeSize / 2);
     Cursor c{data, treeSize};
+    std::string lowerExt, lowerDir;
     while (true) {
-        const std::string ext = c.CStr();
+        const std::string_view ext = c.CStrView();
         if (ext.empty()) break;
+        const bool hasExt = ext != " ";
+        lowerExt.clear();
+        if (hasExt) {
+            lowerExt.reserve(ext.size() + 1);
+            lowerExt.push_back('.');
+            for (char ch : ext) lowerExt.push_back(AsciiLower(ch));
+        }
         while (true) {
-            const std::string dir = c.CStr();
+            const std::string_view dir = c.CStrView();
             if (dir.empty()) break;
+            const bool hasDir = dir != " ";
+            lowerDir.clear();
+            if (hasDir) {
+                lowerDir.reserve(dir.size() + 1);
+                for (char ch : dir) lowerDir.push_back(AsciiLower(ch));
+                lowerDir.push_back('/');
+            }
             while (true) {
-                const std::string name = c.CStr();
+                const std::string_view name = c.CStrView();
                 if (name.empty()) break;
                 Entry e;
                 e.crc = c.Get<uint32_t>();
@@ -149,13 +264,46 @@ void Vpk::Parse(const uint8_t *data, size_t treeSize, size_t headerSize) {
                 if (c.Get<uint16_t>() != 0xFFFF) Fail("bad VPK entry terminator");
                 e.preloadOffset = headerSize + c.at;
                 c.Take(e.preloadBytes);
-                std::string full;
-                if (dir != " ") full = dir + "/";
-                full += name;
-                if (ext != " ") full += "." + ext;
-                m_entries.emplace(Lower(full), e);
+                e.pathOffset = uint32_t(m_pathArena.size());
+                if (hasDir) m_pathArena.append(lowerDir);
+                for (char ch : name) m_pathArena.push_back(AsciiLower(ch));
+                if (hasExt) m_pathArena.append(lowerExt);
+                e.pathLen = uint32_t(m_pathArena.size()) - e.pathOffset;
+                m_entries.push_back(e);
             }
         }
+    }
+    BuildIndex();
+}
+
+void Vpk::BuildIndex() {
+    if (m_entries.empty()) return;
+    size_t cap = 16;
+    while (cap * 2 < m_entries.size() * 3) cap <<= 1; // <= 0.67 load factor
+    m_buckets.assign(cap, 0);
+    const size_t mask = cap - 1;
+    for (uint32_t idx = 0; idx < uint32_t(m_entries.size()); ++idx) {
+        const std::string_view key = EntryPath(m_entries[idx]);
+        size_t slot = size_t(HashPathLower(key)) & mask;
+        while (m_buckets[slot] != 0) {
+            if (EntryPath(m_entries[m_buckets[slot] - 1]) == key) break; // keep first entry matching emplace semantics
+            slot = (slot + 1) & mask;
+        }
+        if (m_buckets[slot] == 0) m_buckets[slot] = idx + 1;
+    }
+}
+
+const Vpk::Entry *Vpk::FindEntry(std::string_view path, bool alreadyLower) const {
+    if (m_buckets.empty()) return nullptr;
+    const size_t mask = m_buckets.size() - 1;
+    size_t slot = size_t(alreadyLower ? HashPathLower(path) : HashPathNoCase(path)) & mask;
+    while (true) {
+        const uint32_t stored = m_buckets[slot];
+        if (stored == 0) return nullptr;
+        const Entry &e = m_entries[stored - 1];
+        const std::string_view key = EntryPath(e);
+        if (alreadyLower ? (key == path) : EqualPathNoCase(key, path)) return &e;
+        slot = (slot + 1) & mask;
     }
 }
 
@@ -167,88 +315,179 @@ std::filesystem::path Vpk::ArchivePath(uint16_t index) const {
     return m_path.parent_path() / (stem + suffix);
 }
 
-bool Vpk::Contains(const std::string &path) const { return m_entries.count(Lower(path)) != 0; }
+bool Vpk::Contains(const std::string &path) const { return FindEntry(path, false) != nullptr; }
+bool Vpk::ContainsLower(std::string_view lowerPath) const { return FindEntry(lowerPath, true) != nullptr; }
 
 uint64_t Vpk::Size(const std::string &path) const {
-    const auto it = m_entries.find(Lower(path));
-    return it == m_entries.end() ? 0 : uint64_t(it->second.preloadBytes) + it->second.length;
+    const Entry *e = FindEntry(path, false);
+    return !e ? 0 : uint64_t(e->preloadBytes) + e->length;
 }
 
 // Positional reads (OVERLAPPED offset) on a cached handle: no seek state, so concurrent readers of
 // one package do not need to serialize anything but the handle lookup.
-bool Vpk::ReadRange(const std::filesystem::path &file, uint64_t offset, uint64_t size, uint8_t *out) const {
+bool Vpk::ReadRange(uint16_t archive, const std::filesystem::path &file, uint64_t offset, uint64_t size, uint8_t *out) const {
     if (!m_files) return ReadFileRange(file, offset, size, out);
     HANDLE handle = INVALID_HANDLE_VALUE;
     {
         std::lock_guard<std::mutex> lock(m_files->mutex);
-        auto it = m_files->open.find(file.native());
-        if (it == m_files->open.end()) {
-            HANDLE opened = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-            it = m_files->open.emplace(file.native(), opened).first;
+        if (archive == 0x7FFF && m_backingFile.empty()) {
+            if (!m_files->dirTried) {
+                m_files->dirHandle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                m_files->dirTried = true;
+            }
+            handle = m_files->dirHandle;
+        } else if (archive < 1024 && m_backingFile.empty()) {
+            if (archive >= m_files->archives.size()) {
+                m_files->archives.resize(size_t(archive) + 1, INVALID_HANDLE_VALUE);
+                m_files->archiveTried.resize(size_t(archive) + 1, 0);
+            }
+            if (!m_files->archiveTried[archive]) {
+                const auto archiveFile = file.empty() ? ArchivePath(archive) : file;
+                m_files->archives[archive] = CreateFileW(archiveFile.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS,
+                                                         nullptr);
+                m_files->archiveTried[archive] = 1;
+            }
+            handle = m_files->archives[archive];
+        } else {
+            const auto actualFile = file.empty() ? ArchivePath(archive) : file;
+            auto it = m_files->extra.find(actualFile.native());
+            if (it == m_files->extra.end()) {
+                HANDLE opened = CreateFileW(actualFile.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                it = m_files->extra.emplace(actualFile.native(), opened).first;
+            }
+            handle = it->second;
         }
-        handle = it->second;
     }
-    if (handle == INVALID_HANDLE_VALUE) return false;
-    while (size > 0) {
-        const DWORD chunk = DWORD(std::min<uint64_t>(size, 1u << 30));
-        OVERLAPPED at{};
-        at.Offset = DWORD(offset & 0xFFFFFFFFull);
-        at.OffsetHigh = DWORD(offset >> 32);
-        DWORD got = 0;
-        if (!ReadFile(handle, out, chunk, &got, &at) || got != chunk) return false;
-        offset += chunk;
-        out += chunk;
-        size -= chunk;
+    return ReadHandleRange(handle, offset, size, out);
+}
+
+bool Vpk::ReadEntry(const Entry &e, std::string_view pathForErr, std::vector<uint8_t> &out) const {
+    const auto readSlice = [&](uint16_t archive, const std::filesystem::path &file, uint64_t offset, uint64_t size, uint8_t *dst) {
+        if (!m_bytes.empty()) {
+            if (offset > m_bytes.size() || size > m_bytes.size() - offset)
+                Fail("VPK entry out of range: " + std::string(pathForErr));
+            std::memcpy(dst, m_bytes.data() + offset, size_t(size));
+            return;
+        }
+        if (!m_backingFile.empty()) {
+            if (offset > m_sliceSize || size > m_sliceSize - offset)
+                Fail("VPK entry out of range: " + std::string(pathForErr));
+            if (m_onFileRead) m_onFileRead(m_backingFile);
+            if (!ReadRange(0x7FFEu, m_backingFile, m_sliceOffset + offset, size, dst))
+                Fail("cannot read VPK entry " + std::string(pathForErr));
+            return;
+        }
+        if (m_onFileRead) m_onFileRead(file.empty() ? ArchivePath(archive) : file);
+        if (!ReadRange(archive, file, offset, size, dst)) Fail("cannot read VPK entry " + std::string(pathForErr));
+    };
+    out.resize(size_t(e.preloadBytes) + e.length);
+    // Preload bytes always live in the directory file itself, right after the entry record.
+    if (e.preloadBytes) readSlice(0x7FFF, m_path, e.preloadOffset, e.preloadBytes, out.data());
+    if (e.length) {
+        if (e.archive != 0x7FFF && (!m_bytes.empty() || !m_backingFile.empty()))
+            Fail("nested VPK references an archive file");
+        const std::filesystem::path emptyPath;
+        const std::filesystem::path &file = e.archive == 0x7FFF ? m_path : emptyPath;
+        readSlice(e.archive, file, e.archive == 0x7FFF ? m_dataStart + e.offset : e.offset, e.length,
+                  out.data() + e.preloadBytes);
     }
     return true;
 }
 
 bool Vpk::Read(const std::string &path, std::vector<uint8_t> &out) const {
-    const auto it = m_entries.find(Lower(path));
-    if (it == m_entries.end()) return false;
-    const Entry &e = it->second;
-    const auto readRange = [&](const std::filesystem::path &file, uint64_t offset, uint64_t size, uint8_t *dst) {
-        if (!m_bytes.empty()) {
-            if (offset > m_bytes.size() || size > m_bytes.size() - offset) Fail("VPK entry out of range: " + path);
-            std::memcpy(dst, m_bytes.data() + offset, size_t(size));
-            return;
-        }
-        if (m_onFileRead) m_onFileRead(file);
-        if (!ReadRange(file, offset, size, dst)) Fail("cannot read VPK entry " + path);
-    };
-    out.resize(size_t(e.preloadBytes) + e.length);
-    // Preload bytes always live in the directory file itself, right after the entry record.
-    if (e.preloadBytes) readRange(m_path, e.preloadOffset, e.preloadBytes, out.data());
-    if (e.length) {
-        if (e.archive != 0x7FFF && !m_bytes.empty()) Fail("nested VPK references an archive file");
-        const auto file = e.archive == 0x7FFF ? m_path : ArchivePath(e.archive);
-        readRange(file, e.archive == 0x7FFF ? m_dataStart + e.offset : e.offset, e.length, out.data() + e.preloadBytes);
+    const Entry *e = FindEntry(path, false);
+    if (!e) return false;
+    return ReadEntry(*e, path, out);
+}
+
+bool Vpk::ReadLower(std::string_view lowerPath, std::vector<uint8_t> &out) const {
+    const Entry *e = FindEntry(lowerPath, true);
+    if (!e) return false;
+    return ReadEntry(*e, lowerPath, out);
+}
+
+std::shared_ptr<Vpk> Vpk::OpenNestedVpk(const std::string &path) const {
+    const Entry *e = FindEntry(path, false);
+    if (!e) return nullptr;
+    // Slice-backed when the nested VPK sits contiguously on disk (no preload split, not in-memory).
+    if (m_bytes.empty() && m_backingFile.empty() && e->preloadBytes == 0 && e->length >= 12 && m_files) {
+        const std::filesystem::path container = e->archive == 0x7FFF ? m_path : ArchivePath(e->archive);
+        const uint64_t baseOffset = e->archive == 0x7FFF ? m_dataStart + e->offset : e->offset;
+        return std::shared_ptr<Vpk>(new Vpk(m_files, container, baseOffset, e->length, path));
     }
-    return true;
+    std::vector<uint8_t> bytes;
+    if (!ReadEntry(*e, path, bytes)) return nullptr;
+    return std::make_shared<Vpk>(std::move(bytes), path);
+}
+
+std::string Vpk::Sha256Entry(const std::string &path) const {
+    const Entry *e = FindEntry(path, false);
+    if (!e) return {};
+    if (!m_bytes.empty()) {
+        std::vector<uint8_t> tmp;
+        ReadEntry(*e, path, tmp);
+        return Sha256Bytes(tmp.data(), tmp.size());
+    }
+    Sha256Hasher sha;
+    if (e->preloadBytes) {
+        std::vector<uint8_t> preload(e->preloadBytes);
+        if (!m_backingFile.empty()) {
+            if (!ReadRange(0x7FFEu, m_backingFile, m_sliceOffset + e->preloadOffset, e->preloadBytes, preload.data()))
+                Fail("cannot read VPK entry " + path);
+        } else if (!ReadRange(0x7FFF, m_path, e->preloadOffset, e->preloadBytes, preload.data())) {
+            Fail("cannot read VPK entry " + path);
+        }
+        sha.Update(preload.data(), preload.size());
+    }
+    if (e->length) {
+        const uint64_t total = e->length;
+        const size_t chunkMax = size_t(std::min<uint64_t>(total, 4u << 20));
+        std::vector<uint8_t> buf(chunkMax);
+        const std::filesystem::path emptyPath;
+        const std::filesystem::path &file = !m_backingFile.empty() ? m_backingFile : (e->archive == 0x7FFF ? m_path : emptyPath);
+        const uint16_t arch = !m_backingFile.empty() ? 0x7FFEu : e->archive;
+        uint64_t base = !m_backingFile.empty() ? m_sliceOffset + m_dataStart + e->offset
+                                                : (e->archive == 0x7FFF ? m_dataStart + e->offset : e->offset);
+        uint64_t done = 0;
+        while (done < total) {
+            const size_t n = size_t(std::min<uint64_t>(chunkMax, total - done));
+            if (!ReadRange(arch, file, base + done, n, buf.data())) Fail("cannot read VPK entry " + path);
+            sha.Update(buf.data(), n);
+            done += n;
+        }
+    }
+    return sha.FinishHex();
 }
 
 std::vector<std::string> Vpk::List(const std::string &extension) const {
     std::vector<std::string> out;
     const std::string suffix = "." + Lower(extension);
-    for (const auto &[name, entry] : m_entries)
+    for (const Entry &e : m_entries) {
+        const std::string_view name = EntryPath(e);
         if (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
-            out.push_back(name);
+            out.emplace_back(name);
+    }
     std::sort(out.begin(), out.end());
     return out;
 }
 
 std::vector<std::string> Vpk::ListAll() const {
     std::vector<std::string> out;
-    for (const auto &[name, entry] : m_entries) out.push_back(name);
+    out.reserve(m_entries.size());
+    for (const Entry &e : m_entries) out.emplace_back(EntryPath(e));
     std::sort(out.begin(), out.end());
     return out;
 }
 
 std::string CompiledResourcePath(std::string path) {
-    path = Lower(path);
+    path = Lower(std::move(path));
     std::replace(path.begin(), path.end(), '\\', '/');
-    while (!path.empty() && path.front() == '/') path.erase(path.begin());
+    size_t lead = 0;
+    while (lead < path.size() && path[lead] == '/') ++lead;
+    if (lead) path.erase(0, lead);
     if (path.size() < 2 || path.compare(path.size() - 2, 2, "_c") != 0) path += "_c";
     return path;
 }
@@ -256,7 +495,7 @@ std::string CompiledResourcePath(std::string path) {
 bool PackageSet::Read(const std::string &resourcePath, std::vector<uint8_t> &out) const {
     const std::string compiled = CompiledResourcePath(resourcePath);
     for (const auto &vpk : m_packages)
-        if (vpk->Read(compiled, out)) return true;
+        if (vpk->ReadLower(compiled, out)) return true;
     for (const auto &folder : m_diskPaths) {
         const auto file = folder / std::filesystem::u8path(compiled);
         if (!std::filesystem::is_regular_file(file)) continue;
@@ -275,16 +514,19 @@ bool PackageSet::Read(const std::string &resourcePath, std::vector<uint8_t> &out
 bool PackageSet::Contains(const std::string &resourcePath) const {
     const std::string compiled = CompiledResourcePath(resourcePath);
     for (const auto &vpk : m_packages)
-        if (vpk->Contains(compiled)) return true;
+        if (vpk->ContainsLower(compiled)) return true;
     for (const auto &folder : m_diskPaths)
         if (std::filesystem::is_regular_file(folder / std::filesystem::u8path(compiled))) return true;
     return false;
 }
 
 std::vector<std::string> GameInfoSearchPaths(const std::filesystem::path &gameInfo) {
-    std::ifstream in(gameInfo, std::ios::binary);
+    std::ifstream in(gameInfo, std::ios::binary | std::ios::ate);
     if (!in) Fail("cannot open " + gameInfo.u8string());
-    const std::string text((std::istreambuf_iterator<char>(in)), {});
+    const auto len = in.tellg();
+    std::string text(len > 0 ? size_t(len) : 0, '\0');
+    in.seekg(0);
+    if (!text.empty()) in.read(text.data(), std::streamsize(text.size()));
     // Tokenise the KeyValues1 text, then walk FileSystem { SearchPaths { Game <path> ... } }.
     std::vector<std::string> tokens;
     for (size_t i = 0; i < text.size();) {
@@ -381,7 +623,7 @@ int64_t Kv3::Integer(int64_t fallback) const {
 
 const std::string &Kv3::Str() const {
     static const std::string empty;
-    return type == Type::String ? s : empty;
+    return type == Type::String ? s.Ref() : empty;
 }
 
 const Kv3 &Kv3::At(size_t index) const { return type == Type::Array && index < arr.size() ? arr[index] : NullValue(); }
@@ -427,15 +669,15 @@ struct Buffers {
 struct Context {
     int version = 0;
     Span types, objectLengths, blobs, blobLengths;
-    std::vector<std::string> strings;
+    std::vector<std::string_view> strings; // zero-copy views into buffer1
     Buffers buffer, aux;
 };
 
 void Align(size_t &offset, size_t alignment) { offset = (offset + alignment - 1) & ~(alignment - 1); }
 
 // Negative and out-of-range ids, including -1 for an empty string, resolve to an empty string.
-std::string ReadString(Context &ctx, int32_t id) {
-    return id >= 0 && size_t(id) < ctx.strings.size() ? ctx.strings[size_t(id)] : std::string();
+std::string_view ReadStringView(const Context &ctx, int32_t id) {
+    return id >= 0 && size_t(id) < ctx.strings.size() ? ctx.strings[size_t(id)] : std::string_view();
 }
 
 // Flag byte -> ValveKeyValue KVFlag (resource=1, resource_name=2, panorama=3, soundevent=4,
@@ -474,24 +716,34 @@ std::pair<uint8_t, uint8_t> ReadType(Context &ctx) {
 Kv3 ReadValue(Context &ctx, uint8_t type, uint8_t flag);
 
 // A repeated member name replaces the earlier value, keeping its position.
-void AddMember(Kv3 &parent, std::string name, Kv3 value) {
+// For objects with >16 members, callers pass an O(1) index map keyed by string_view into ctx.strings.
+void AddMember(Kv3 &parent, std::string_view name, Kv3 value, std::unordered_map<std::string_view, size_t> *index = nullptr) {
+    if (index) {
+        const auto [it, inserted] = index->emplace(name, parent.obj.size());
+        if (!inserted) {
+            parent.obj[it->second].second = std::move(value);
+            return;
+        }
+        parent.obj.emplace_back(std::string(name), std::move(value));
+        return;
+    }
     for (auto &[k, v] : parent.obj)
         if (k == name) {
             v = std::move(value);
             return;
         }
-    parent.obj.emplace_back(std::move(name), std::move(value));
+    parent.obj.emplace_back(std::string(name), std::move(value));
 }
 
-void ParseMember(Context &ctx, Kv3 &parent) {
+void ParseMember(Context &ctx, Kv3 &parent, std::unordered_map<std::string_view, size_t> *index = nullptr) {
     const auto [type, flag] = ReadType(ctx);
     if (parent.type == Kv3::Type::Array) {
         parent.arr.push_back(ReadValue(ctx, type, flag));
         return;
     }
     const int32_t id = ctx.buffer.b4.Pop<int32_t>();
-    std::string name = ReadString(ctx, id);
-    AddMember(parent, std::move(name), ReadValue(ctx, type, flag));
+    const std::string_view name = ReadStringView(ctx, id);
+    AddMember(parent, name, ReadValue(ctx, type, flag), index);
 }
 
 Kv3 ReadValue(Context &ctx, uint8_t type, uint8_t flag) {
@@ -520,18 +772,23 @@ Kv3 ReadValue(Context &ctx, uint8_t type, uint8_t flag) {
     case KV_INT64: v.type = Kv3::Type::Int; v.i = buf.b8.Pop<int64_t>(); break;
     case KV_UINT64: v.type = Kv3::Type::UInt; v.u = buf.b8.Pop<uint64_t>(); break;
     case KV_DOUBLE: v.type = Kv3::Type::Double; v.d = buf.b8.Pop<double>(); break;
-    case KV_STRING: v.type = Kv3::Type::String; v.s = ReadString(ctx, buf.b4.Pop<int32_t>()); break;
+    case KV_STRING: {
+        v.type = Kv3::Type::String;
+        const std::string_view sv = ReadStringView(ctx, buf.b4.Pop<int32_t>());
+        if (!sv.empty()) v.s = std::string(sv);
+        break;
+    }
     case KV_BLOB: {
         v.type = Kv3::Type::Blob;
         if (ctx.version < 2) {
             const int32_t length = buf.b4.Pop<int32_t>();
             if (length < 0 || size_t(length) > buf.b1.n) Fail("KV3 blob out of range");
-            v.blob.assign(buf.b1.p, buf.b1.p + length);
+            if (length > 0) v.blob.assign(buf.b1.p, buf.b1.p + length);
             buf.b1 = buf.b1.Slice(size_t(length), buf.b1.n);
         } else {
             const int32_t length = ctx.blobLengths.Pop<int32_t>();
             if (length < 0 || size_t(length) > ctx.blobs.n) Fail("KV3 blob out of range");
-            v.blob.assign(ctx.blobs.p, ctx.blobs.p + length);
+            if (length > 0) v.blob.assign(ctx.blobs.p, ctx.blobs.p + length);
             ctx.blobs = ctx.blobs.Slice(size_t(length), ctx.blobs.n);
         }
         break;
@@ -569,7 +826,13 @@ Kv3 ReadValue(Context &ctx, uint8_t type, uint8_t flag) {
         const int32_t length = ctx.version >= 5 ? ctx.objectLengths.Pop<int32_t>() : buf.b4.Pop<int32_t>();
         if (length < 0) Fail("negative KV3 object length");
         v.obj.reserve(size_t(length));
-        for (int32_t k = 0; k < length; ++k) ParseMember(ctx, v);
+        if (length > 16) {
+            std::unordered_map<std::string_view, size_t> index;
+            index.reserve(size_t(length));
+            for (int32_t k = 0; k < length; ++k) ParseMember(ctx, v, &index);
+        } else {
+            for (int32_t k = 0; k < length; ++k) ParseMember(ctx, v);
+        }
         break;
     }
     default: Fail("unknown KV3 node type " + std::to_string(type));
@@ -583,12 +846,11 @@ void Lz4Exact(const uint8_t *src, size_t srcSize, uint8_t *dst, size_t dstSize) 
 }
 
 void ZstdExact(const uint8_t *src, size_t srcSize, uint8_t *dst, size_t dstSize) {
-    const size_t written = ZSTD_decompress(dst, dstSize, src, srcSize);
-    if (ZSTD_isError(written) || written != dstSize) Fail("ZSTD decompression failed");
+    if (ZstdDecompress(src, srcSize, dst, dstSize) != dstSize) Fail("ZSTD decompression failed");
 }
 
-std::vector<std::string> ReadStrings(Span &s, int count) {
-    std::vector<std::string> out;
+std::vector<std::string_view> ReadStrings(Span &s, int count) {
+    std::vector<std::string_view> out;
     out.reserve(size_t(count));
     for (int k = 0; k < count; ++k) {
         const uint8_t *end = static_cast<const uint8_t *>(std::memchr(s.p, 0, s.n));
@@ -602,7 +864,7 @@ std::vector<std::string> ReadStrings(Span &s, int count) {
 // Legacy (VKV3) reader.
 struct LegacyReader {
     Cursor c;
-    std::vector<std::string> strings;
+    std::vector<std::string_view> strings;
     std::pair<uint8_t, uint8_t> Type() {
         uint8_t t = c.Get<uint8_t>(), f = 0;
         if (t & 0x80) {
@@ -611,14 +873,14 @@ struct LegacyReader {
         }
         return {t, f};
     }
-    std::string Str(int32_t id) { return id >= 0 && size_t(id) < strings.size() ? strings[size_t(id)] : std::string(); }
-    void Member(Kv3 &parent) {
-        std::string name;
+    std::string_view Str(int32_t id) const { return id >= 0 && size_t(id) < strings.size() ? strings[size_t(id)] : std::string_view(); }
+    void Member(Kv3 &parent, std::unordered_map<std::string_view, size_t> *index = nullptr) {
+        std::string_view name;
         const bool object = parent.type == Kv3::Type::Object;
         if (object) name = Str(c.Get<int32_t>());
         const auto [t, f] = Type();
         Kv3 v = Value(t, f);
-        if (object) AddMember(parent, std::move(name), std::move(v));
+        if (object) AddMember(parent, name, std::move(v), index);
         else parent.arr.push_back(std::move(v));
     }
     Kv3 Value(uint8_t t, uint8_t f) {
@@ -638,32 +900,49 @@ struct LegacyReader {
         case KV_DOUBLE: v.type = Kv3::Type::Double; v.d = c.Get<double>(); break;
         case KV_DOUBLE_ZERO: v.type = Kv3::Type::Double; break;
         case KV_DOUBLE_ONE: v.type = Kv3::Type::Double; v.d = 1; break;
-        case KV_STRING: v.type = Kv3::Type::String; v.s = Str(c.Get<int32_t>()); break;
+        case KV_STRING: {
+            v.type = Kv3::Type::String;
+            const std::string_view sv = Str(c.Get<int32_t>());
+            if (!sv.empty()) v.s = std::string(sv);
+            break;
+        }
         case KV_BLOB: {
             v.type = Kv3::Type::Blob;
             const int32_t length = c.Get<int32_t>();
             if (length < 0) Fail("negative KV3 blob");
             const uint8_t *p = c.Take(size_t(length));
-            v.blob.assign(p, p + length);
+            if (length > 0) v.blob.assign(p, p + length);
             break;
         }
         case KV_ARRAY: {
             v.type = Kv3::Type::Array;
             const int32_t length = c.Get<int32_t>();
+            if (length < 0 || size_t(length) > c.n - c.at) Fail("bad legacy KV3 array length");
+            v.arr.reserve(size_t(length));
             for (int32_t k = 0; k < length; ++k) Member(v);
             break;
         }
         case KV_ARRAY_TYPED: {
             v.type = Kv3::Type::Array;
             const int32_t length = c.Get<int32_t>();
+            if (length < 0 || size_t(length) > c.n - c.at) Fail("bad legacy KV3 array length");
             const auto [st, sf] = Type();
+            v.arr.reserve(size_t(length));
             for (int32_t k = 0; k < length; ++k) v.arr.push_back(Value(st, sf));
             break;
         }
         case KV_OBJECT: {
             v.type = Kv3::Type::Object;
             const int32_t length = c.Get<int32_t>();
-            for (int32_t k = 0; k < length; ++k) Member(v);
+            if (length < 0 || size_t(length) > c.n - c.at) Fail("bad legacy KV3 object length");
+            v.obj.reserve(size_t(length));
+            if (length > 16) {
+                std::unordered_map<std::string_view, size_t> index;
+                index.reserve(size_t(length));
+                for (int32_t k = 0; k < length; ++k) Member(v, &index);
+            } else {
+                for (int32_t k = 0; k < length; ++k) Member(v);
+            }
             break;
         }
         default: Fail("unknown legacy KV3 node type");
@@ -679,19 +958,25 @@ Kv3 DecodeLegacy(Cursor c) {
     const uint8_t *encoding = c.Take(16);
     c.Take(16); // format
     std::vector<uint8_t> raw;
+    const uint8_t *bufPtr = nullptr;
+    size_t bufSize = 0;
     if (!std::memcmp(encoding, kEncodingLz4, 16)) {
         const int32_t outSize = c.Get<int32_t>();
         if (outSize < 0 || outSize > 1024 * 1024 * 1024) Fail("bad legacy KV3 size");
         raw.resize(size_t(outSize));
         Lz4Exact(c.p + c.at, c.n - c.at, raw.data(), raw.size());
+        bufPtr = raw.data();
+        bufSize = raw.size();
     } else if (!std::memcmp(encoding, kEncodingBinary, 16)) {
-        raw.assign(c.p + c.at, c.p + c.n);
+        bufPtr = c.p + c.at;
+        bufSize = c.n - c.at;
     } else {
         Fail("unsupported legacy KV3 encoding");
     }
-    LegacyReader r{Cursor{raw.data(), raw.size()}};
+    LegacyReader r{Cursor{bufPtr, bufSize}};
     const uint32_t count = r.c.Get<uint32_t>();
-    for (uint32_t k = 0; k < count; ++k) r.strings.push_back(r.c.CStr());
+    r.strings.reserve(count);
+    for (uint32_t k = 0; k < count; ++k) r.strings.push_back(r.c.CStrView());
     const auto [t, f] = r.Type();
     Kv3 root = r.Value(t, f);
     if (r.c.Get<uint32_t>() != 0xFFFFFFFFu) Fail("bad legacy KV3 trailer");
@@ -759,17 +1044,22 @@ Kv3 DecodeKv3(const uint8_t *data, size_t size) {
     if (!sane(sizeU1) || !sane(sizeC1) || !sane(sizeU2) || !sane(sizeC2) || !sane(sizeBlobs) || countBlocks < 0)
         Fail("KV3 sizes out of range");
 
-    // Buffer 1
+    // Buffer 1 (zero-copy slice when uncompressed)
     const bool zstdWithBlobs = version < 5 && compression == 2;
-    std::vector<uint8_t> buffer1(size_t(sizeU1) + (zstdWithBlobs ? size_t(sizeBlobs) : 0));
+    std::vector<uint8_t> buffer1;
+    const uint8_t *b1Ptr = nullptr;
     if (compression == 0) {
-        std::memcpy(buffer1.data(), c.Take(size_t(sizeU1)), size_t(sizeU1));
+        b1Ptr = c.Take(size_t(sizeU1));
     } else if (compression == 1) {
+        buffer1.resize(size_t(sizeU1));
         Lz4Exact(c.Take(size_t(sizeC1)), size_t(sizeC1), buffer1.data(), size_t(sizeU1));
+        b1Ptr = buffer1.data();
     } else {
+        buffer1.resize(size_t(sizeU1) + (zstdWithBlobs ? size_t(sizeBlobs) : 0));
         ZstdExact(c.Take(size_t(sizeC1)), size_t(sizeC1), buffer1.data(), buffer1.size());
+        b1Ptr = buffer1.data();
     }
-    Span s1{buffer1.data(), size_t(sizeU1)};
+    Span s1{b1Ptr, size_t(sizeU1)};
     Buffers b1;
     size_t offset = 0;
     if (countBytes1 > 0) { b1.b1 = s1.Slice(offset, offset + size_t(countBytes1)); offset += size_t(countBytes1); }
@@ -803,14 +1093,19 @@ Kv3 DecodeKv3(const uint8_t *data, size_t size) {
         }
     }
 
-    // Buffer 2
+    // Buffer 2 (zero-copy slice when uncompressed)
     std::vector<uint8_t> buffer2;
     if (version >= 5) {
-        buffer2.resize(size_t(sizeU2));
-        if (compression == 0) std::memcpy(buffer2.data(), c.Take(size_t(sizeU2)), size_t(sizeU2));
-        else if (compression == 1) Lz4Exact(c.Take(size_t(sizeC2)), size_t(sizeC2), buffer2.data(), size_t(sizeU2));
-        else ZstdExact(c.Take(size_t(sizeC2)), size_t(sizeC2), buffer2.data(), size_t(sizeU2));
-        Span s2{buffer2.data(), buffer2.size()};
+        const uint8_t *b2Ptr = nullptr;
+        if (compression == 0) {
+            b2Ptr = c.Take(size_t(sizeU2));
+        } else {
+            buffer2.resize(size_t(sizeU2));
+            if (compression == 1) Lz4Exact(c.Take(size_t(sizeC2)), size_t(sizeC2), buffer2.data(), size_t(sizeU2));
+            else ZstdExact(c.Take(size_t(sizeC2)), size_t(sizeC2), buffer2.data(), size_t(sizeU2));
+            b2Ptr = buffer2.data();
+        }
+        Span s2{b2Ptr, size_t(sizeU2)};
         size_t o = size_t(b2objects) * 4;
         ctx.objectLengths = s2.Slice(0, o);
         Buffers b;
@@ -829,19 +1124,17 @@ Kv3 DecodeKv3(const uint8_t *data, size_t size) {
         }
     }
 
-    // Binary blobs
+    // Binary blobs (avoid triple copy for uncompressed and version<5 zstdWithBlobs)
     std::vector<uint8_t> blobs;
     if (countBlocks > 0) {
         ctx.blobLengths = blobSizes.Slice(0, size_t(countBlocks) * 4);
         blobSizes = blobSizes.Slice(size_t(countBlocks) * 4, blobSizes.n);
         if (blobSizes.Pop<uint32_t>() != 0xFFEEDD00u) Fail("bad KV3 blob trailer");
-        blobs.resize(size_t(sizeBlobs));
         if (compression == 0) {
-            std::memcpy(blobs.data(), c.Take(size_t(sizeBlobs)), size_t(sizeBlobs));
+            ctx.blobs = Span{c.Take(size_t(sizeBlobs)), size_t(sizeBlobs)};
         } else if (compression == 1) {
+            blobs.resize(size_t(sizeBlobs));
             // Chained LZ4 frames: each frame may reference the previously decoded output.
-            // Each blob is split into frames of up to frameSize bytes; a frame never spans two blobs, and the
-            // frames are chained so later frames can reference earlier blobs.
             LZ4_streamDecode_t *stream = LZ4_createStreamDecode();
             size_t written = 0;
             try {
@@ -866,14 +1159,17 @@ Kv3 DecodeKv3(const uint8_t *data, size_t size) {
             }
             LZ4_freeStreamDecode(stream);
             if (written != blobs.size()) Fail("LZ4 blob size mismatch");
+            ctx.blobs = Span{blobs.data(), blobs.size()};
         } else if (version >= 5) {
+            blobs.resize(size_t(sizeBlobs));
             const int32_t compressedBlobs = sizeCompressedTotal - sizeC1 - sizeC2;
             if (compressedBlobs < 0) Fail("bad KV3 blob size");
             ZstdExact(c.Take(size_t(compressedBlobs)), size_t(compressedBlobs), blobs.data(), blobs.size());
+            ctx.blobs = Span{blobs.data(), blobs.size()};
         } else {
-            std::memcpy(blobs.data(), buffer1.data() + sizeU1, size_t(sizeBlobs));
+            // Blobs are already decoded inline at buffer1 + sizeU1; slice directly without copying.
+            ctx.blobs = Span{buffer1.data() + sizeU1, size_t(sizeBlobs)};
         }
-        ctx.blobs = Span{blobs.data(), blobs.size()};
         if (c.Get<uint32_t>() != 0xFFEEDD00u) Fail("bad KV3 blob trailer");
     }
 
@@ -884,9 +1180,14 @@ Kv3 DecodeKv3(const uint8_t *data, size_t size) {
 // ==========================================================================================
 // Resource
 
-Resource::Resource(std::vector<uint8_t> bytes) : m_bytes(std::move(bytes)) {
-    Cursor c{m_bytes.data(), m_bytes.size()};
-    m_declaredSize = c.Get<uint32_t>();
+namespace {
+uint32_t FourCC(const char f[4]) {
+    return uint32_t(uint8_t(f[0])) | uint32_t(uint8_t(f[1])) << 8 | uint32_t(uint8_t(f[2])) << 16 | uint32_t(uint8_t(f[3])) << 24;
+}
+
+void ParseResourceTable(const uint8_t *data, size_t size, std::vector<ResourceBlock> &blocks, uint32_t &declaredSize) {
+    Cursor c{data, size};
+    declaredSize = c.Get<uint32_t>();
     if (c.Get<uint16_t>() != 12) Fail("not a compiled resource");
     c.Get<uint16_t>(); // version
     const size_t blockOffsetField = c.at;
@@ -894,6 +1195,7 @@ Resource::Resource(std::vector<uint8_t> bytes) : m_bytes(std::move(bytes)) {
     const uint32_t blockCount = c.Get<uint32_t>();
     if (blockCount > 256) Fail("too many resource blocks");
     c.at = blockOffsetField + blockOffset;
+    blocks.reserve(blockCount);
     for (uint32_t k = 0; k < blockCount; ++k) {
         ResourceBlock b;
         b.type = c.Get<uint32_t>();
@@ -901,17 +1203,46 @@ Resource::Resource(std::vector<uint8_t> bytes) : m_bytes(std::move(bytes)) {
         b.offset = uint32_t(field + c.Get<uint32_t>());
         b.size = c.Get<uint32_t>();
         // Empty blocks stay, so block indices (m_nBlockIndex, data_block, vbib_block) match the file.
-        if (b.size && (b.offset > m_bytes.size() || b.size > m_bytes.size() - b.offset)) Fail("resource block out of range");
+        if (b.size && (b.offset > size || b.size > size - b.offset)) Fail("resource block out of range");
         if (!b.size) b.offset = 0;
-        m_blocks.push_back(b);
+        blocks.push_back(b);
     }
 }
-
-namespace {
-uint32_t FourCC(const char f[4]) {
-    return uint32_t(uint8_t(f[0])) | uint32_t(uint8_t(f[1])) << 8 | uint32_t(uint8_t(f[2])) << 16 | uint32_t(uint8_t(f[3])) << 24;
-}
 } // namespace
+
+ResourceView::ResourceView(const uint8_t *data, size_t size) : m_data(data), m_size(size) {
+    ParseResourceTable(m_data, m_size, m_blocks, m_declaredSize);
+}
+
+const ResourceBlock *ResourceView::Block(const char fourcc[4]) const {
+    const uint32_t type = FourCC(fourcc);
+    for (const auto &b : m_blocks)
+        if (b.type == type && b.size) return &b;
+    return nullptr;
+}
+
+std::vector<const ResourceBlock *> ResourceView::BlocksOfType(const char fourcc[4]) const {
+    std::vector<const ResourceBlock *> out;
+    const uint32_t type = FourCC(fourcc);
+    for (const auto &b : m_blocks)
+        if (b.type == type && b.size) out.push_back(&b);
+    return out;
+}
+
+Kv3 ResourceView::Kv3Block(const char fourcc[4]) const {
+    const ResourceBlock *b = Block(fourcc);
+    if (!b) Fail(std::string("resource has no ") + std::string(fourcc, 4) + " block");
+    return Kv3Block(*b);
+}
+
+Kv3 ResourceView::Kv3Block(const ResourceBlock &block) const {
+    if (!IsKv3Magic(Data(block), block.size)) Fail("resource block is not KV3");
+    return DecodeKv3(Data(block), block.size);
+}
+
+Resource::Resource(std::vector<uint8_t> bytes) : m_bytes(std::move(bytes)) {
+    ParseResourceTable(m_bytes.data(), m_bytes.size(), m_blocks, m_declaredSize);
+}
 
 const ResourceBlock *Resource::Block(const char fourcc[4]) const {
     const uint32_t type = FourCC(fourcc);
@@ -942,16 +1273,13 @@ Kv3 Resource::Kv3Block(const ResourceBlock &block) const {
 // ==========================================================================================
 // Hashing
 
-uint32_t StringToken(const std::string &text) {
+uint32_t StringToken(std::string_view text) {
     const uint32_t m = 0x5bd1e995u;
     const size_t length = text.size();
     if (!length) return 0;
-    std::string lower = text;
-    for (char &ch : lower)
-        if (ch >= 'A' && ch <= 'Z') ch = char(ch | 0x20);
     uint32_t h = 0x31415926u ^ uint32_t(length);
     size_t at = 0, left = length;
-    const auto byte = [&](size_t k) { return uint32_t(uint8_t(lower[k])); };
+    const auto byte = [&](size_t k) { return uint32_t(uint8_t(AsciiLower(text[k]))); };
     while (left >= 4) {
         uint32_t k = byte(at) | byte(at + 1) << 8 | byte(at + 2) << 16 | byte(at + 3) << 24;
         at += 4;
@@ -974,58 +1302,63 @@ uint32_t StringToken(const std::string &text) {
     return h;
 }
 
-namespace {
-struct Sha256 {
+Sha256Hasher::Sha256Hasher() {
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
-    Sha256() {
-        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0 ||
-            BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) != 0)
-            Fail("SHA-256 unavailable");
-    }
-    ~Sha256() {
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0 ||
+        BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) != 0) {
         if (hash) BCryptDestroyHash(hash);
         if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+        Fail("SHA-256 unavailable");
     }
-    void Add(const void *p, size_t n) {
-        const uint8_t *bytes = static_cast<const uint8_t *>(p);
-        while (n) {
-            const ULONG chunk = ULONG(std::min<size_t>(n, 1u << 30));
-            if (BCryptHashData(hash, const_cast<PUCHAR>(bytes), chunk, 0) != 0) Fail("SHA-256 failed");
-            bytes += chunk;
-            n -= chunk;
-        }
+    m_alg = alg;
+    m_hash = hash;
+}
+
+Sha256Hasher::~Sha256Hasher() {
+    if (m_hash) BCryptDestroyHash(static_cast<BCRYPT_HASH_HANDLE>(m_hash));
+    if (m_alg) BCryptCloseAlgorithmProvider(static_cast<BCRYPT_ALG_HANDLE>(m_alg), 0);
+}
+
+void Sha256Hasher::Update(const void *data, size_t size) {
+    const uint8_t *bytes = static_cast<const uint8_t *>(data);
+    while (size) {
+        const ULONG chunk = ULONG(std::min<size_t>(size, 1u << 30));
+        if (BCryptHashData(static_cast<BCRYPT_HASH_HANDLE>(m_hash), const_cast<PUCHAR>(bytes), chunk, 0) != 0)
+            Fail("SHA-256 failed");
+        bytes += chunk;
+        size -= chunk;
     }
-    std::string Hex() {
-        uint8_t digest[32];
-        if (BCryptFinishHash(hash, digest, 32, 0) != 0) Fail("SHA-256 failed");
-        static const char *digits = "0123456789abcdef";
-        std::string out(64, '0');
-        for (int k = 0; k < 32; ++k) {
-            out[size_t(k) * 2] = digits[digest[k] >> 4];
-            out[size_t(k) * 2 + 1] = digits[digest[k] & 15];
-        }
-        return out;
+}
+
+std::string Sha256Hasher::FinishHex() {
+    uint8_t digest[32];
+    if (BCryptFinishHash(static_cast<BCRYPT_HASH_HANDLE>(m_hash), digest, 32, 0) != 0) Fail("SHA-256 failed");
+    static const char *digits = "0123456789abcdef";
+    std::string out(64, '0');
+    for (int k = 0; k < 32; ++k) {
+        out[size_t(k) * 2] = digits[digest[k] >> 4];
+        out[size_t(k) * 2 + 1] = digits[digest[k] & 15];
     }
-};
-} // namespace
+    return out;
+}
 
 std::string Sha256Bytes(const void *data, size_t size) {
-    Sha256 sha;
-    sha.Add(data, size);
-    return sha.Hex();
+    Sha256Hasher sha;
+    sha.Update(data, size);
+    return sha.FinishHex();
 }
 
 std::string Sha256File(const std::filesystem::path &path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) Fail("cannot open " + path.u8string());
-    Sha256 sha;
+    Sha256Hasher sha;
     std::vector<char> chunk(4 * 1024 * 1024);
     while (in) {
         in.read(chunk.data(), std::streamsize(chunk.size()));
-        if (in.gcount() > 0) sha.Add(chunk.data(), size_t(in.gcount()));
+        if (in.gcount() > 0) sha.Update(chunk.data(), size_t(in.gcount()));
     }
-    return sha.Hex();
+    return sha.FinishHex();
 }
 
 } // namespace Filmmaker::MapData

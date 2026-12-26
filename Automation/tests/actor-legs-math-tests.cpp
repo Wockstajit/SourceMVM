@@ -275,6 +275,64 @@ bool Cliff(void *, const float *, float, float *height, float *normal) {
 	return true;
 }
 
+// A ramp that climbs along +x by `*user` per unit.
+bool Ramp(void *user, const float *at, float floorZ, float *height, float *normal) {
+	const float slope = *static_cast<const float *>(user);
+	*height = at[0] * slope - floorZ;
+	const float n = 1.f / std::sqrt(1.f + slope * slope);
+	normal[0] = -slope * n;
+	normal[1] = 0.f;
+	normal[2] = n;
+	return true;
+}
+// Stairs of 8 high and 16 deep, along +x.
+float StairAt(float x) { return 8.f * std::floor(x / 16.f); }
+bool Stairs(void *, const float *at, float floorZ, float *height, float *normal) {
+	*height = StairAt(at[0]) - floorZ;
+	normal[0] = normal[1] = 0.f;
+	normal[2] = 1.f;
+	return true;
+}
+
+void TestSlopesAndStairs() {
+	for (float slope : {0.36f, -0.36f}) for (const float speed : {110.f, 230.f}) {
+		Walker w;
+		float worst = 0.f;
+		for (int i = 0; i < 320; ++i) {
+			w.in.time += kDt;
+			w.in.origin[0] += speed * kDt;
+			w.in.origin[2] = w.in.origin[0] * slope;
+			UpdateLegs(Gaits(), w.s, w.in, Ramp, &slope);
+			if (i < 96) continue;
+			for (int f = 0; f < 2; ++f) {
+				if (!w.s.foot[f].held) continue;
+				float at[2];
+				w.FootWorld(f, at);
+				worst = std::max(worst, std::fabs(w.in.origin[2] + w.s.ground[f] - at[0] * slope));
+			}
+		}
+		Check(worst < 0.3f, slope > 0.f ? "feet stand on a ramp going up" : "feet stand on a ramp going down");
+	}
+	// The body hops a whole stair at once. A foot that stands does not go with it.
+	Walker w;
+	float worst = 0.f, held[2] = {};
+	bool was[2] = {};
+	for (int i = 0; i < 320; ++i) {
+		w.in.time += kDt;
+		w.in.origin[0] += 110.f * kDt;
+		const float up = StairAt(w.in.origin[0]) - w.in.origin[2];
+		w.in.origin[2] += up;
+		UpdateLegs(Gaits(), w.s, w.in, Stairs);
+		for (int f = 0; f < 2; ++f) {
+			const float z = w.in.origin[2] + w.s.ground[f];
+			if (up > 0.f && i > 96 && was[f] && w.s.foot[f].held) worst = std::max(worst, std::fabs(z - held[f]));
+			held[f] = z;
+			was[f] = w.s.foot[f].held;
+		}
+	}
+	Check(worst < 2.5f, "a standing foot is not carried up by the stair the body takes");
+}
+
 void TestGroundAndCrouch() {
 	for (const bool cliff : {false, true}) {
 		Walker w;
@@ -313,6 +371,7 @@ int main() {
 	TestFootLock();
 	TestLayer();
 	TestGroundAndCrouch();
+	TestSlopesAndStairs();
 	TestStyles();
 	if (g_fails == 0) std::printf("ActorLegsMathTests: ALL PASSED\n");
 	return g_fails ? 1 : 0;

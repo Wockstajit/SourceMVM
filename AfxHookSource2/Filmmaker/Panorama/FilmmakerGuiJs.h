@@ -553,10 +553,10 @@ R"FMJS(
           repairPanel.style.flowChildren = 'down';
           repairPanel.style.verticalAlign = 'center';
           repairPanel.style.marginRight = '14px';
-          repairPanel.style.width = '330px';
-          // This is the primary compatibility readout, not caption copy. Keep a fixed footprint
-          // so the larger type remains readable without making the native Watch row jump.
-          repairPanel.style.height = '50px';
+          repairPanel.style.width = '420px';
+          // This is the primary compatibility readout, not caption copy. One line of detail keeps the
+          // old footprint; a long message wraps and the panel grows, so it is never cut off.
+          repairPanel.style.minHeight = '50px'; repairPanel.style.height = 'fit-children';
           repairLbl = repairPanel.FindChildTraverse('FmRepairStatusText');
           if (!repairLbl) repairLbl = mvmLabel(repairPanel, 'FmRepairStatusText', {});
           repairLbl.style.fontFamily = 'Stratum2, "Arial Unicode MS"';
@@ -571,7 +571,7 @@ R"FMJS(
           repairDetailLbl.style.fontSize = '14px';
           repairDetailLbl.style.color = '#aeb8c2ff';
           repairDetailLbl.style.width = '100%';
-          repairDetailLbl.style.textOverflow = 'ellipsis';
+          repairDetailLbl.style.whiteSpace = 'normal';
           repairTrack = repairPanel.FindChildTraverse('FmRepairProgressTrack');
           if (!repairTrack) repairTrack = $.CreatePanel('Panel', repairPanel, 'FmRepairProgressTrack', {});
           repairTrack.style.width = '100%'; repairTrack.style.height = '4px';

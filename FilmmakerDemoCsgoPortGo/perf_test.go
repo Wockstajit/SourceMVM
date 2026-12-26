@@ -134,35 +134,6 @@ func TestReadDemoFileHeader(t *testing.T) {
 	}
 }
 
-func TestAG2CacheRoundTrip(t *testing.T) {
-	cachePath := filepath.Join(t.TempDir(), "ag2_test.gob")
-	orig := &ag2MotionBank{
-		graphDefAG2:    123456789,
-		primaryGraphID: 987654321,
-		slots:          [][]byte{{1, 2, 3}, {4, 5, 6, 7}},
-		slotByTopo:     map[string]uint32{string([]byte{1, 2, 3}): 0, string([]byte{4, 5, 6, 7}): 1},
-		clips: map[ag2ClipKey][]ag2Frame{
-			{wepCat: "rifle", moveState: "run_fwd"}: {
-				{slotIdx: 0, dyn: []byte{1, 0, 0, 0, 9}},
-				{slotIdx: 1, dyn: []byte{2, 0, 0, 0, 8}},
-			},
-		},
-	}
-	saveAG2Cache(cachePath, orig)
-	loaded := loadAG2Cache(cachePath)
-	if loaded == nil {
-		t.Fatal("loadAG2Cache returned nil")
-	}
-	if loaded.graphDefAG2 != orig.graphDefAG2 || loaded.primaryGraphID != orig.primaryGraphID ||
-		len(loaded.slots) != len(orig.slots) || len(loaded.clips) != len(orig.clips) {
-		t.Fatalf("cache mismatch: %+v vs %+v", loaded, orig)
-	}
-	gotFrames := loaded.clips[ag2ClipKey{wepCat: "rifle", moveState: "run_fwd"}]
-	if len(gotFrames) != 2 || gotFrames[1].slotIdx != 1 || !bytes.Equal(gotFrames[1].dyn, []byte{2, 0, 0, 0, 8}) {
-		t.Fatalf("frames mismatch: %+v", gotFrames)
-	}
-}
-
 func TestPerfRealDonorTiming(t *testing.T) {
 	if os.Getenv("CSGOPORT_BENCH") == "" {
 		t.Skip("set CSGOPORT_BENCH=1 to run real-donor timing check")
@@ -193,22 +164,13 @@ func TestPerfRealDonorTiming(t *testing.T) {
 	}
 	t.Logf("readDemoFileHeader: %v (map=%q)", dHdr, fh.GetMapName())
 
-	// 3. extractDonorAG2Bank cold vs warm
-	if cp := ag2CacheFilePath(donorPath); cp != "" {
-		_ = os.Remove(cp)
-	}
+	// 3. loadAnimClips
 	t0 = time.Now()
-	bankCold := extractDonorAG2Bank(donorPath)
-	dAG2Cold := time.Since(t0)
-	t0 = time.Now()
-	bankWarm := extractDonorAG2Bank(donorPath)
-	dAG2Warm := time.Since(t0)
-	t.Logf("extractDonorAG2Bank: cold=%v warm=%v (slots=%d clips=%d)",
-		dAG2Cold, dAG2Warm, len(bankWarm.slots), len(bankWarm.clips))
-	if len(bankCold.slots) != len(bankWarm.slots) || len(bankCold.clips) != len(bankWarm.clips) {
-		t.Fatalf("AG2 cold/warm mismatch: (%d,%d) vs (%d,%d)",
-			len(bankCold.slots), len(bankCold.clips), len(bankWarm.slots), len(bankWarm.clips))
+	clips, err := loadAnimClips(cs2Dir, ds.animResources)
+	if err != nil {
+		t.Fatalf("loadAnimClips: %v", err)
 	}
+	t.Logf("loadAnimClips: %v (clips=%d bits=%d)", time.Since(t0), len(clips.index), clips.bits)
 
 	// 4. loadWeaponAppearance cold vs warm
 	vpkPath := filepath.Join(cs2Dir, "game", "csgo", "pak01_dir.vpk")

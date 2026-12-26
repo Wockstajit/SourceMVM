@@ -2,8 +2,11 @@
 
 // <sstream> in full, not a forward declaration: std::ostringstream is a TYPEDEF, so declaring it
 // by hand is ill-formed.
+#include <cstdint>
+#include <map>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace advancedfx { class ICommandArgs; }
 
@@ -20,6 +23,15 @@ void FilmmakerSettings_AcceptCurrent();
 bool FilmmakerSettings_UiBool(const char* key, bool fallback);
 std::string FilmmakerSettings_UiString(const char* key, const char* fallback);
 void FilmmakerSettings_SetUi(const char* key, const char* value);
+// Monotonic counter bumped whenever any UI key in the settings store changes (FilmmakerSettings_SetUi,
+// Load, ApplySettingsRoot). Lets consumers (Keybinds, Localization,
+// UiModelFill) skip polling unchanged UI keys with a single O(1) integer compare.
+uint64_t FilmmakerSettings_UiRevision();
+// Direct read-only view of stored UI keys (main thread), avoiding JSON round-trips.
+const std::map<std::string, std::string>& FilmmakerSettings_UiMap();
+// Optional hint that a non-UI setting changed so RunFrame samples immediately instead of waiting
+// for the next poll interval.
+void FilmmakerSettings_MarkDirty();
 // Bumped whenever a persistent setting changes, UI-only keys excepted: what a frame looks like may
 // have changed (the scrub frame cache drops older frames, ScrubFrameCache.cpp).
 uint64_t FilmmakerSettings_PictureRevision();
@@ -31,9 +43,10 @@ uint64_t FilmmakerSettings_PictureRevision();
 // stored as "0". That is what lets a panel leave a control the operator has never touched at its
 // build-time default instead of forcing every default to be duplicated on the C++ side.
 void FilmmakerSettings_AppendUiJson(std::ostringstream& o);
-// Appends ",\"configPresets\":[...],\"configPreset\":\"<name>\"": the saved config presets and the
-// one last saved or loaded (see `settings preset` in FilmmakerSettingsStore.cpp).
-void FilmmakerSettings_AppendPresetJson(std::ostringstream& o);
+// The saved config presets by name, and the one last saved or loaded, "" for none (main thread; see
+// `settings preset` in FilmmakerSettingsStore.cpp).
+const std::vector<std::string>& FilmmakerSettings_Presets();
+const std::string& FilmmakerSettings_Preset();
 
 // Restore one group of settings to the values the modules were CONSTRUCTED with.
 //
@@ -59,13 +72,6 @@ bool FilmmakerSettings_ResetGroup(const char* group);
 // i.e. until the operator actually edits something, which is saved normally. Idempotent; calling
 // it again just restarts the window.
 void FilmmakerSettings_BeginQuietReset();
-
-// A practice session (Clippy's tutorial, Config/PracticeSessionFlag.h). Begin writes the user's
-// pending edits, then puts every setting back to its construction default (the UI keys and the
-// editor layout included; the render output folder is kept) and saves nothing until End. End
-// applies the settings file again, so the user's settings are exactly what they were. Main thread.
-void FilmmakerSettings_BeginPractice();
-void FilmmakerSettings_EndPractice();
 
 // Console entry used by Panorama to persist UI-only state:
 //   mirv_filmmaker settings ui <key> <value>

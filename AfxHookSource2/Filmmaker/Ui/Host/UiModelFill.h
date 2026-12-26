@@ -15,9 +15,9 @@ namespace Filmmaker {
 namespace Ui {
 
 // Host/UiModelFill.cpp: the surfaces below. `shown` is the section key the editor shows this frame,
-// nullptr while it is closed (or outside a demo): what is on screen is filled every frame, the rest
-// less often or not at all.
-void FillModel(Model& m, const char* shown);
+// nullptr while it is closed: what is on screen is filled every frame, the rest not at all. `live`: a
+// private match, whose bar shows the bots and the scene editor over every section.
+void FillModel(Model& m, const char* shown, bool live);
 
 // Environment::AppendStateJson then Props_AppendStateJson (",\"key\":{...}" members), built once per
 // FillModel: the Look and Scene objects surfaces both read it. Host/UiModelFill.cpp.

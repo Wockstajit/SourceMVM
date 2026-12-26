@@ -15,6 +15,7 @@
 #include <map>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace Filmmaker::Environment {
 namespace {
@@ -57,6 +58,7 @@ struct AppliedGradientFog {
 };
 
 std::map<std::pair<CEntityInstance *, int>, GradientFogSnapshot> g_snapshots;
+std::vector<int> g_cachedIndices;
 std::atomic<bool> g_nativeAlyxFogActive{false};
 AppliedGradientFog g_lastLogged{};
 bool g_haveLastLogged = false;
@@ -228,18 +230,33 @@ void UpdateNativeFog(const Scene &scene, const std::string &map, bool active, Ve
             }
         }
         g_snapshots.clear();
+        g_cachedIndices.clear();
         g_haveLastLogged = false;
+        g_lastRescanMs = 0;
         return;
     }
 
     const AppliedGradientFog target = ComputeAlyxGradientFog(scene, camera, cameraValid);
     const ULONGLONG now = GetTickCount64();
-    const bool rescan = g_snapshots.empty() || (now - g_lastRescanMs > 1000);
-    if (rescan) g_lastRescanMs = now;
+    const int highest = GetHighestEntityIndex();
+    bool rescan = g_cachedIndices.empty() || g_snapshots.empty() || (now - g_lastRescanMs > 1000);
+    if (!rescan) {
+        for (int idx : g_cachedIndices) {
+            CEntityInstance *ent = (idx >= 0 && idx <= highest) ? (CEntityInstance *)g_GetEntityFromIndex(*g_pEntityList, idx) : nullptr;
+            if (!ValidFogEntity(ent)) { rescan = true; break; }
+        }
+    }
+    if (rescan) {
+        g_lastRescanMs = now;
+        g_cachedIndices.clear();
+        for (int i = 0; i <= highest; ++i) {
+            CEntityInstance *ent = (CEntityInstance *)g_GetEntityFromIndex(*g_pEntityList, i);
+            if (ValidFogEntity(ent)) g_cachedIndices.push_back(i);
+        }
+    }
 
     int drivenCount = 0;
-    const int highest = GetHighestEntityIndex();
-    for (int i = 0; i <= highest; ++i) {
+    for (int i : g_cachedIndices) {
         CEntityInstance *ent = (CEntityInstance *)g_GetEntityFromIndex(*g_pEntityList, i);
         if (!ValidFogEntity(ent)) continue;
         const auto key = std::make_pair(ent, ent->GetHandle().ToInt());
@@ -263,19 +280,21 @@ void UpdateNativeFog(const Scene &scene, const std::string &map, bool active, Ve
             FieldDiffers(base, gf.m_flFogStrength, target.strength, 0.002f) ||
             FieldDiffers(base, gf.m_flFogMaxOpacity, target.maxOpacity, 0.002f);
 
-        WriteField(base, gf.m_bFogEnable, true);
-        WriteField(base, gf.m_bStartDisabled, false);
-        WriteField(base, gf.m_bHeightFogEnabled, true);
-        WriteField(base, gf.m_FogColor, target.colorRgba);
-        WriteField(base, gf.m_flFogStart, target.fogStart);
-        WriteField(base, gf.m_flFogEnd, target.fogEnd);
-        WriteField(base, gf.m_flFogFalloffExponent, target.falloffExp);
-        WriteField(base, gf.m_flFogStartHeight, target.startHeight);
-        WriteField(base, gf.m_flFogEndHeight, target.endHeight);
-        WriteField(base, gf.m_flFogVerticalExponent, target.verticalExp);
-        WriteField(base, gf.m_flFogStrength, target.strength);
-        WriteField(base, gf.m_flFogMaxOpacity, target.maxOpacity);
-        if (dirty && gf.m_bGradientFogNeedsTextures) WriteField(base, gf.m_bGradientFogNeedsTextures, true);
+        if (dirty) {
+            WriteField(base, gf.m_bFogEnable, true);
+            WriteField(base, gf.m_bStartDisabled, false);
+            WriteField(base, gf.m_bHeightFogEnabled, true);
+            WriteField(base, gf.m_FogColor, target.colorRgba);
+            WriteField(base, gf.m_flFogStart, target.fogStart);
+            WriteField(base, gf.m_flFogEnd, target.fogEnd);
+            WriteField(base, gf.m_flFogFalloffExponent, target.falloffExp);
+            WriteField(base, gf.m_flFogStartHeight, target.startHeight);
+            WriteField(base, gf.m_flFogEndHeight, target.endHeight);
+            WriteField(base, gf.m_flFogVerticalExponent, target.verticalExp);
+            WriteField(base, gf.m_flFogStrength, target.strength);
+            WriteField(base, gf.m_flFogMaxOpacity, target.maxOpacity);
+            if (gf.m_bGradientFogNeedsTextures) WriteField(base, gf.m_bGradientFogNeedsTextures, true);
+        }
         ++drivenCount;
 
         if (!g_haveLastLogged || !SameApplied(target, g_lastLogged)) {
@@ -294,6 +313,7 @@ void UpdateNativeFog(const Scene &scene, const std::string &map, bool active, Ve
 
 void ResetNativeFog() {
     g_snapshots.clear();
+    g_cachedIndices.clear();
     g_nativeAlyxFogActive.store(false, std::memory_order_relaxed);
     g_haveLastLogged = false;
     g_lastRescanMs = 0;

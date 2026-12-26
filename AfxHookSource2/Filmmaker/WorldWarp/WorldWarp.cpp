@@ -1,21 +1,20 @@
 #define NOMINMAX
 #include "WorldWarp.h"
+#include "WorldWarpConvars.h"
 #include "WorldWarpRender.h"
 
+#include "../WorldReady.h"
 #include "../Movie/CameraBridge.h"
-#include "../Debug/MvmDebugLog.h"
-#include "../Render/RenderSessionDriver.h" // a render owns playback: no Little Planet hold
-#include "../../RenderSystemDX11Hooks.h"         // AfxStreams_IsRcording
-#include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
-#include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
+#include "../Movie/NativeDemoBar.h"
+#include "../Environment/MapCollisionGrid.h"
+#include "../../ClientEntitySystem.h"
 #include "../../../Shared/AfxConsole.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-
-extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
 
 namespace Filmmaker {
 namespace {
@@ -24,20 +23,25 @@ std::mutex g_mutex;
 WorldWarp::Settings g_settings;
 std::atomic<int> g_activeMode{ 0 };
 std::atomic<uint32_t> g_settingsGen{ 1 };
-std::atomic<int> g_cubemapFace{ -1 };
-std::atomic<float> g_cubemapBaseYaw{ 0.0f };
+std::atomic<bool> g_onScreen{ false };        // a demo or map is shown, not the main menu or a loading screen
+std::atomic<bool> g_placeAgain{ true };       // the next view places the bend anew
+std::atomic<uint32_t> g_renderFlags{ WorldWarp::kDefaultFlags };
 
-// Little Planet set tracking (render thread) and the demo hold that keeps one demo time for a set
-// (main thread). See CubemapSetTracker in WorldWarpMath.h.
-std::mutex g_cubeMutex;
-WorldWarp::CubemapSetTracker g_cubeSet;
-std::atomic<bool> g_cubeMidSet{ false };
-std::atomic<bool> g_cubeDemoClock{ false };   // a demo is open: sets must share one demo time
-std::atomic<uint32_t> g_cubePublished{ 0 };
-bool g_holdOwned = false;                     // main thread: we paused the demo for a set
-uint32_t g_holdPublished = 0;
-int g_holdFrames = 0;
-constexpr int kMaxHoldFrames = 120;           // a set takes 6 frames; past this the demo plays on
+// Where the bend stands, worked out with the view (main thread) and handed to the renderer with the
+// frame that shows it (engine thread).
+struct Placement {
+	WorldWarp::Vec3 anchor;
+	bool onPlayer = false;
+	bool valid = false;
+};
+std::mutex g_placementMutex;
+Placement g_placement;
+
+float FloorBelow(WorldWarp::Vec3 eye) {
+	Environment::SurfaceHit hit;
+	if (Environment::MapCollisionRaycast({ eye.x, eye.y, eye.z }, { 0.0f, 0.0f, -1.0f }, 8192.0f, hit)) return hit.position.z;
+	return eye.z - WorldWarp::kEyeHeight;
+}
 
 } // namespace
 
@@ -50,39 +54,29 @@ bool WorldWarp_Active() {
 	return g_activeMode.load(std::memory_order_relaxed) != (int)WorldWarp::Mode::Off;
 }
 
-bool WorldWarp_WantsCubemap() {
-	return g_activeMode.load(std::memory_order_relaxed) == (int)WorldWarp::Mode::LittlePlanet;
-}
-
-bool WorldWarp_WantsVertexWarp() {
-	const int m = g_activeMode.load(std::memory_order_relaxed);
-	return m >= (int)WorldWarp::Mode::Inception && m <= (int)WorldWarp::Mode::WorldFold;
-}
-
 uint32_t WorldWarp_SettingsGeneration() {
 	return g_settingsGen.load(std::memory_order_acquire);
 }
 
 void WorldWarp_SetMode(WorldWarp::Mode m, bool applyPresetDefaults) {
 	std::lock_guard<std::mutex> lock(g_mutex);
+	if (applyPresetDefaults || g_settings.mode != m) g_placeAgain.store(true, std::memory_order_release);
 	if (applyPresetDefaults) {
-		const bool keepOrigin = g_settings.useSceneOrigin;
-		const float ox = g_settings.origin[0], oy = g_settings.origin[1], oz = g_settings.origin[2];
-		g_settings = WorldWarp::PresetFor(m);
-		g_settings.useSceneOrigin = keepOrigin;
-		g_settings.origin[0] = ox; g_settings.origin[1] = oy; g_settings.origin[2] = oz;
+		WorldWarp::Settings s = WorldWarp::PresetFor(m);
+		if (m == WorldWarp::Mode::WorldFold) { // the street in view is the one that stands up
+			double origin[3] = {}, angles[3] = {}, fov = 90.0;
+			CameraBridge_GetCurrentCamera(origin, angles, fov);
+			if (std::isfinite(angles[1])) s.foldAxisYaw = WorldWarp::FoldYawAhead((float)angles[1]);
+		}
+		s.useSceneOrigin = g_settings.useSceneOrigin;
+		std::memcpy(s.origin, g_settings.origin, sizeof(s.origin));
+		g_settings = s;
 	} else {
 		g_settings.mode = m;
 	}
 	g_activeMode.store((int)g_settings.mode, std::memory_order_release);
 	g_settingsGen.fetch_add(1, std::memory_order_release);
-	if (g_settings.mode == WorldWarp::Mode::LittlePlanet)
-		g_cubemapFace.store(0, std::memory_order_release);
-	else
-		g_cubemapFace.store(-1, std::memory_order_release);
-	std::lock_guard<std::mutex> cube(g_cubeMutex);
-	g_cubeSet = WorldWarp::CubemapSetTracker{};
-	g_cubeMidSet.store(false, std::memory_order_release);
+	if (g_settings.mode != WorldWarp::Mode::Off) WorldWarp::EnsureWorker();
 }
 
 void WorldWarp_Reset() {
@@ -90,7 +84,6 @@ void WorldWarp_Reset() {
 	g_settings = WorldWarp::Settings{};
 	g_activeMode.store((int)WorldWarp::Mode::Off, std::memory_order_release);
 	g_settingsGen.fetch_add(1, std::memory_order_release);
-	g_cubemapFace.store(-1, std::memory_order_release);
 }
 
 bool WorldWarp_PlaceOriginAtCamera() {
@@ -98,137 +91,88 @@ bool WorldWarp_PlaceOriginAtCamera() {
 	CameraBridge_GetCurrentCamera(origin, angles, fov);
 	std::lock_guard<std::mutex> lock(g_mutex);
 	g_settings.useSceneOrigin = true;
-	g_settings.origin[0] = (float)origin[0];
-	g_settings.origin[1] = (float)origin[1];
-	g_settings.origin[2] = (float)origin[2];
+	for (int i = 0; i < 3; ++i) g_settings.origin[i] = (float)origin[i];
 	g_settingsGen.fetch_add(1, std::memory_order_release);
 	return true;
 }
 
-int WorldWarp_PeekCubemapFace(float baseYaw) {
-	if (!WorldWarp_WantsCubemap()) return -1;
-	int f = g_cubemapFace.load(std::memory_order_acquire);
-	if (f < 0 || f >= 6) {
-		f = 0;
-		g_cubemapFace.store(0, std::memory_order_release);
-	}
-	g_cubemapBaseYaw.store(baseYaw, std::memory_order_relaxed);
-	return f;
-}
-
-int WorldWarp_ConsumeCapturedFace(double demoTime, bool& outPublish) {
-	outPublish = false;
-	if (!WorldWarp_WantsCubemap()) return -1;
-	int f = g_cubemapFace.load(std::memory_order_acquire);
-	if (f < 0 || f >= 6) f = 0;
-	std::lock_guard<std::mutex> lock(g_cubeMutex);
-	const auto step = g_cubeSet.OnFace(f, demoTime, g_cubeDemoClock.load(std::memory_order_acquire));
-	g_cubemapFace.store(g_cubeSet.next, std::memory_order_release);
-	g_cubeMidSet.store(g_cubeSet.MidSet(), std::memory_order_release);
-	if (step == WorldWarp::CubemapSetTracker::Step::Discard) {
-		if (MvmDebugLog_Active())
-			MvmDebugLog_Linef("worldwarp.cube", "face %d at t=%.6f dropped: the set's demo time moved", f, demoTime);
-		return -1;
-	}
-	if (step == WorldWarp::CubemapSetTracker::Step::CaptureAndPublish) {
-		outPublish = true;
-		g_cubePublished.fetch_add(1, std::memory_order_release);
-	}
-	return f;
-}
-
-// Main thread. While a Little Planet set is mid-way through its six faces and the demo is playing,
-// the demo is held paused so faces 1..5 render at face 0's time; it plays on as soon as the set is
-// published. A user pause is left alone, and a render job owns playback itself.
-void WorldWarp_RunMainThreadFrame() {
-	auto* demo = g_pEngineToClient ? g_pEngineToClient->GetDemoFile() : nullptr;
-	const bool demoOpen = demo && (demo->IsPlayingDemo() || demo->IsDemoPaused());
-	g_cubeDemoClock.store(demoOpen, std::memory_order_release);
-	const bool paused = demoOpen && demo->IsDemoPaused();
-	const bool recorderOwns = RenderSessionDriver_IsActive() || AfxStreams_IsRcording();
-	const uint32_t published = g_cubePublished.load(std::memory_order_acquire);
-
-	if (g_holdOwned) {
-		++g_holdFrames;
-		const bool setDone = published != g_holdPublished;
-		const bool release = !WorldWarp_WantsCubemap() || !demoOpen || recorderOwns || setDone
-			|| g_holdFrames > kMaxHoldFrames;
-		if (release) {
-			if (paused && g_pEngineToClient) g_pEngineToClient->ExecuteClientCmd(0, "demo_resume", true);
-			if (MvmDebugLog_Active())
-				MvmDebugLog_Linef("worldwarp.cube", "hold released after %d frames (%s)", g_holdFrames,
-					setDone ? "set published" : g_holdFrames > kMaxHoldFrames ? "timeout" : "mode off or recorder");
-			g_holdOwned = false;
+void WorldWarp_NoteView(bool gameCamera, const float origin[3]) {
+	static WorldWarp::BendAnchor s_bend;
+	Placement now;
+	if (WorldWarp_Active() && g_onScreen.load(std::memory_order_relaxed)) {
+		WorldWarp::Vec3 eye{ origin[0], origin[1], origin[2] };
+		if (gameCamera) {
+			constexpr int kFixed = 1, kChase = 3, kRoaming = 4;
+			// The demo HUD knows both for sure; without one (offline play) the engine is asked.
+			int mode = NativeDemoBar_ObserverMode(), pawn = NativeDemoBar_SpectatedPawn();
+			if (mode < 0 || pawn < 0) {
+				mode = AfxGetLocalObserverState(nullptr);
+				pawn = AfxGetSpectatedPawnIndex();
+			}
+			now.onPlayer = pawn >= 0 && mode != kFixed && mode != kRoaming;
+			// A chase camera circles its player: the bend stays under the player, not under the camera.
+			if (now.onPlayer && mode == kChase)
+				if (auto* player = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, pawn)) {
+					float at[3] = {};
+					player->GetRenderEyeOrigin(at);
+					eye = { at[0], at[1], at[2] };
+				}
 		}
-		return;
+		if (g_placeAgain.exchange(false, std::memory_order_acq_rel)) s_bend = {};
+		now.anchor = s_bend.Update(WorldWarp_Get(), eye, now.onPlayer, FloorBelow);
+		now.valid = true;
 	}
-	if (WorldWarp_WantsCubemap() && demoOpen && !paused && !recorderOwns
-		&& g_cubeMidSet.load(std::memory_order_acquire) && g_pEngineToClient) {
-		// demo_pause toggles: only sent while the demo is playing.
-		g_pEngineToClient->ExecuteClientCmd(0, "demo_pause", true);
-		g_holdOwned = true;
-		g_holdPublished = published;
-		g_holdFrames = 0;
-	}
+	std::lock_guard<std::mutex> lock(g_placementMutex);
+	g_placement = now;
 }
 
-void WorldWarp_SetActiveCubemapFace(int faceIndex, float baseYaw) {
-	g_cubemapBaseYaw.store(baseYaw, std::memory_order_relaxed);
-	g_cubemapFace.store(faceIndex, std::memory_order_release);
-}
-
-int WorldWarp_ActiveCubemapFace(float* outBaseYaw) {
-	const int face = g_cubemapFace.load(std::memory_order_acquire);
-	if (outBaseYaw) *outBaseYaw = g_cubemapBaseYaw.load(std::memory_order_relaxed);
-	return face;
-}
-
-bool WorldWarp_OverrideCubemapFaceView(int faceIndex, float baseYaw,
-	float& pitch, float& yaw, float& roll, float& fov) {
-	if (faceIndex < 0 || faceIndex >= 6) return false;
-	// 108 deg 4:3 horizontal FOV ensures > 90 deg vertical FOV even on 16:9 displays
-	// so every face covers the full 90x90 cubemap quadrant with zero clamping seams.
-	fov = 108.0f;
-	roll = 0.0f;
-	switch (faceIndex) {
-	case 0: pitch =  89.95f; yaw = baseYaw;          break; // Down (-Z, center street)
-	case 1: pitch =   0.0f;  yaw = baseYaw;          break; // Forward (+X)
-	case 2: pitch =   0.0f;  yaw = baseYaw + 90.0f;  break; // Left (+Y)
-	case 3: pitch =   0.0f;  yaw = baseYaw + 180.0f; break; // Back (-X)
-	case 4: pitch =   0.0f;  yaw = baseYaw - 90.0f;  break; // Right (-Y)
-	case 5: pitch = -89.95f; yaw = baseYaw;          break; // Up (+Z, sky rim)
-	default: return false;
-	}
-	return true;
-}
-
-void WorldWarp_AppendStateJson(std::ostringstream& out) {
+bool WorldWarp_PrepareFrame(const float worldToClip[16], double demoTime, float skyboxScale, WorldWarp::FrameInput& out) {
+	static bool s_sent = false;
+	double camera[3] = {};
+	if (!WorldWarp_Active() && !s_sent) return false;
+	out = {};
 	const WorldWarp::Settings s = WorldWarp_Get();
-	out << ",\"worldWarp\":{"
-		<< "\"mode\":\"" << WorldWarp::ModeToken(s.mode) << "\""
-		<< ",\"on\":" << (s.mode != WorldWarp::Mode::Off ? "true" : "false")
-		<< ",\"planetScale\":" << s.planetScale
-		<< ",\"planetSpin\":" << s.planetSpin
-		<< ",\"planetTilt\":" << s.planetTilt
-		<< ",\"planetConformal\":" << s.planetConformal
-		<< ",\"planetRimSoftness\":" << s.planetRimSoftness
-		<< ",\"horizonBend\":" << s.horizonBend
-		<< ",\"horizonFlatRadius\":" << s.horizonFlatRadius
-		<< ",\"horizonCurve\":" << s.horizonCurve
-		<< ",\"waveHeight\":" << s.waveHeight
-		<< ",\"waveLength\":" << s.waveLength
-		<< ",\"waveSpeed\":" << s.waveSpeed
-		<< ",\"waveDirection\":" << s.waveDirection
-		<< ",\"waveRadial\":" << (s.waveRadial ? "true" : "false")
-		<< ",\"waveFlatRadius\":" << s.waveFlatRadius
-		<< ",\"foldAngle\":" << s.foldAngle
-		<< ",\"foldAxisYaw\":" << s.foldAxisYaw
-		<< ",\"foldOffset\":" << s.foldOffset
-		<< ",\"foldSoftness\":" << s.foldSoftness
-		<< ",\"foldFlipSide\":" << (s.foldFlipSide ? "true" : "false")
-		<< ",\"useSceneOrigin\":" << (s.useSceneOrigin ? "true" : "false")
-		<< ",\"origin\":[" << s.origin[0] << "," << s.origin[1] << "," << s.origin[2] << "]"
-		<< "}";
+	out.flags = g_renderFlags.load(std::memory_order_relaxed);
+	Placement placement;
+	{
+		std::lock_guard<std::mutex> lock(g_placementMutex);
+		placement = g_placement;
+	}
+	if (WorldWarp_Active() && placement.valid && WorldWarp::CameraFromWorldToClip(worldToClip, camera)) {
+		out.bend = true;
+		std::memcpy(out.worldToClip, worldToClip, sizeof(out.worldToClip));
+		const WorldWarp::Vec3 eye{ (float)camera[0], (float)camera[1], (float)camera[2] };
+		out.world = WorldWarp::BuildWarp(s, eye, placement.anchor, demoTime, placement.onPlayer);
+		if ((out.flags & WorldWarp::kFlagSkybox) && WorldWarp::SkyboxFollows(s)) {
+			out.skyFollows = true;
+			out.sky = out.world;
+			out.sky.skyScale = skyboxScale > 0.0f ? skyboxScale : 16.0f; // 16 is what CS2's maps use
+		}
+	}
+	const bool send = out.bend || s_sent; // once more after the last one, so the renderer lets go
+	s_sent = out.bend;
+	return send;
+}
+
+void WorldWarp_RunMainThreadFrame() {
+	const bool onScreen = WorldReady();
+	if (onScreen != g_onScreen.exchange(onScreen, std::memory_order_relaxed)) g_placeAgain.store(true, std::memory_order_release);
+	WorldWarp::Convars_Run(onScreen && WorldWarp_Active());
+}
+
+static bool SetDebug(const char* name, bool on) {
+	static const struct { const char* name; uint32_t flag; } kFlags[] = {
+		{ "tess", WorldWarp::kFlagTessellate }, { "prepass", WorldWarp::kFlagPrepass }, { "exactdepth", WorldWarp::kFlagExactDepth },
+		{ "skybox", WorldWarp::kFlagSkybox }, { "backfaces", WorldWarp::kFlagBackfaces },
+		{ "picture", WorldWarp::kFlagPicture }, { "straight", WorldWarp::kFlagStraight },
+	};
+	for (const auto& f : kFlags) {
+		if (0 != _stricmp(name, f.name)) continue;
+		if (on) g_renderFlags.fetch_or(f.flag, std::memory_order_relaxed);
+		else g_renderFlags.fetch_and(~f.flag, std::memory_order_relaxed);
+		return true;
+	}
+	return WorldWarp::Convars_SetGroup(name, on);
 }
 
 void WorldWarp_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
@@ -237,7 +181,10 @@ void WorldWarp_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* 
 			"%s worldwarp mode <off|littleplanet|inception|horizon|wave|fold> [preset]\n"
 			"%s worldwarp set <key> <value>\n"
 			"%s worldwarp origin camera|clear|<x> <y> <z>\n"
-			"%s worldwarp reset | status\n", cmd, cmd, cmd, cmd);
+			"%s worldwarp reset | status\n"
+			"%s worldwarp debug <tess|prepass|exactdepth|skybox|backfaces|picture|straight|cull|gpu|occlusion|size|light|hud> <0|1>\n"
+			"%s worldwarp probe\n",
+			cmd, cmd, cmd, cmd, cmd, cmd);
 		return;
 	}
 	const char* sub = args->ArgV(2);
@@ -270,6 +217,7 @@ void WorldWarp_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* 
 		if (0 == _stricmp(a, "clear") || 0 == _stricmp(a, "off")) {
 			std::lock_guard<std::mutex> lock(g_mutex);
 			g_settings.useSceneOrigin = false;
+			g_placeAgain.store(true, std::memory_order_release);
 			g_settingsGen.fetch_add(1, std::memory_order_release);
 			return;
 		}
@@ -287,13 +235,11 @@ void WorldWarp_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* 
 	if (0 == _stricmp(sub, "set") && argc >= 5) {
 		const char* k = args->ArgV(3);
 		const float v = (float)std::atof(args->ArgV(4));
+		if (!std::isfinite(v)) return;
 		using WorldWarp::Clamp;
 		std::lock_guard<std::mutex> lock(g_mutex);
-		if (0 == _stricmp(k, "planetScale")) g_settings.planetScale = Clamp(v, 0.25f, 3.0f);
-		else if (0 == _stricmp(k, "planetSpin")) g_settings.planetSpin = Clamp(v, -180.0f, 180.0f);
-		else if (0 == _stricmp(k, "planetTilt")) g_settings.planetTilt = Clamp(v, -60.0f, 60.0f);
-		else if (0 == _stricmp(k, "planetConformal")) g_settings.planetConformal = Clamp(v, 0.0f, 1.0f);
-		else if (0 == _stricmp(k, "planetRimSoftness")) g_settings.planetRimSoftness = Clamp(v, 0.0f, 1.0f);
+		if (0 == _stricmp(k, "planetRadius")) g_settings.planetRadius = Clamp(v, 300.0f, 4000.0f);
+		else if (0 == _stricmp(k, "planetFlatRadius")) g_settings.planetFlatRadius = Clamp(v, 0.0f, 1500.0f);
 		else if (0 == _stricmp(k, "horizonBend")) g_settings.horizonBend = Clamp(v, -2.5f, 2.5f);
 		else if (0 == _stricmp(k, "horizonFlatRadius")) g_settings.horizonFlatRadius = Clamp(v, 0.0f, 2500.0f);
 		else if (0 == _stricmp(k, "horizonCurve")) g_settings.horizonCurve = Clamp(v, 1.1f, 3.5f);
@@ -306,21 +252,44 @@ void WorldWarp_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* 
 		else if (0 == _stricmp(k, "foldAngle")) g_settings.foldAngle = Clamp(v, -180.0f, 180.0f);
 		else if (0 == _stricmp(k, "foldAxisYaw")) g_settings.foldAxisYaw = Clamp(v, 0.0f, 360.0f);
 		else if (0 == _stricmp(k, "foldOffset")) g_settings.foldOffset = Clamp(v, -2500.0f, 2500.0f);
-		else if (0 == _stricmp(k, "foldSoftness")) g_settings.foldSoftness = Clamp(v, 0.0f, 1000.0f);
+		else if (0 == _stricmp(k, "foldSoftness")) g_settings.foldSoftness = Clamp(v, 0.0f, 2000.0f);
 		else if (0 == _stricmp(k, "foldFlipSide")) g_settings.foldFlipSide = v > 0.5f;
 		else if (0 == _stricmp(k, "useSceneOrigin")) g_settings.useSceneOrigin = v > 0.5f;
 		else advancedfx::Warning("%s worldwarp: unknown key '%s'.\n", cmd, k);
 		g_settingsGen.fetch_add(1, std::memory_order_release);
 		return;
 	}
+	if (0 == _stricmp(sub, "debug") && argc >= 5) {
+		const bool on = std::atoi(args->ArgV(4)) != 0;
+		if (!SetDebug(args->ArgV(3), on)) {
+			advancedfx::Warning("%s worldwarp: unknown debug switch '%s'.\n", cmd, args->ArgV(3));
+			return;
+		}
+		g_settingsGen.fetch_add(1, std::memory_order_release);
+		advancedfx::Message("worldwarp: %s %s\n", args->ArgV(3), on ? "on" : "off");
+		return;
+	}
+	if (0 == _stricmp(sub, "probe")) {
+		WorldWarp::RequestProbe();
+		advancedfx::Message("worldwarp: the next bent frame is read back, see worldwarp.probe in the mvm_debug log\n");
+		return;
+	}
 	if (0 == _stricmp(sub, "status")) {
 		const WorldWarp::Settings s = WorldWarp_Get();
-		uint32_t vsTracked = 0, vsPatched = 0, vsDraws = 0;
-		WorldWarp::GetVertexWarpStats(vsTracked, vsPatched, vsDraws);
-		advancedfx::Message("worldwarp: mode=%s scale=%.2f bend=%.2f waveH=%.1f fold=%.1fdeg origin=%d (%.0f %.0f %.0f) vsTracked=%u vsPatched=%u vsDraws=%u\n",
-			WorldWarp::ModeToken(s.mode), s.planetScale, s.horizonBend, s.waveHeight, s.foldAngle,
-			s.useSceneOrigin ? 1 : 0, s.origin[0], s.origin[1], s.origin[2],
-			vsTracked, vsPatched, vsDraws);
+		const uint32_t flags = g_renderFlags.load(std::memory_order_relaxed);
+		Placement at;
+		{
+			std::lock_guard<std::mutex> lock(g_placementMutex);
+			at = g_placement;
+		}
+		advancedfx::Message("worldwarp: mode=%s onScreen=%d pinned=%d stands at (%.0f %.0f %.0f) onPlayer=%d\n",
+			WorldWarp::ModeToken(s.mode), g_onScreen.load() ? 1 : 0, s.useSceneOrigin ? 1 : 0,
+			at.anchor.x, at.anchor.y, at.anchor.z, at.onPlayer ? 1 : 0);
+		advancedfx::Message("worldwarp: tess=%d prepass=%d exactdepth=%d skybox=%d backfaces=%d\n",
+			flags & WorldWarp::kFlagTessellate ? 1 : 0, flags & WorldWarp::kFlagPrepass ? 1 : 0, flags & WorldWarp::kFlagExactDepth ? 1 : 0,
+			flags & WorldWarp::kFlagSkybox ? 1 : 0, flags & WorldWarp::kFlagBackfaces ? 1 : 0);
+		advancedfx::Message("worldwarp: %s\n", WorldWarp::DescribeRenderer().c_str());
+		advancedfx::Message("worldwarp: %s\n", WorldWarp::Convars_Describe().c_str());
 		return;
 	}
 	// Shorthand: `mirv_filmmaker worldwarp littleplanet`

@@ -8,6 +8,8 @@
 #include <mutex>
 #include <atomic>
 #include <vector>
+#include <unordered_map>
+#include <thread>
 #include <ctime>
 #include <cctype>
 #include <cwctype>
@@ -31,15 +33,18 @@ struct WorkshopItem {
 	int64_t installed = 0;   // unix seconds, newest mtime seen in the item folder
 };
 
-std::mutex g_mutex;          // the store is touched from the main pump and the UI poll
+std::mutex g_mutex;          // the store is touched from the main pump, scan worker, and UI poll
 WorkshopOrganizerStore g_store;
 std::atomic<uint64_t> g_version{ 0 };
 bool g_loaded = false;
 
-bool g_scanned = false;                              // first scan is lazy; see WorkshopOrganizer_Rescan
+bool g_scanned = false;                              // first scan is lazy and asynchronous
+bool g_scanning = false;
+bool g_rescanQueued = false;
 std::wstring g_contentRoot;                          // ...\steamapps\workshop\content\730
 std::vector<WorkshopItem> g_items;
-std::vector<std::pair<std::string, std::string>> g_mapToId; // lower-case map name -> workshop id
+std::unordered_map<std::string, std::string> g_mapToId; // lower-case map name -> workshop id
+std::string g_pendingLevelKey;                       // level loaded before first scan completed
 
 std::string g_lastSeenLevel;                         // PollLevel edge detection (main thread only)
 
@@ -60,11 +65,11 @@ bool IsAllDigits(const std::wstring& s) {
 	return true;
 }
 
-int64_t ToUnixSeconds(fs::file_time_type t) {
+int64_t ToUnixSeconds(fs::file_time_type t, fs::file_time_type fileNow, std::chrono::system_clock::time_point sysNow) {
 	// clock_cast is C++20 and the file clock's epoch is not the system clock's, so go through
-	// the duration difference instead -- portable across the toolchains this repo builds with.
+	// the duration difference using a snapshot pair taken once per scan.
 	const auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-		t - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+		t - fileNow + sysNow);
 	return (int64_t)std::chrono::duration_cast<std::chrono::seconds>(sys.time_since_epoch()).count();
 }
 
@@ -170,16 +175,19 @@ std::wstring ResolveWorkshopContentRoot() {
 	return std::wstring();
 }
 
-void ScanLocked() {
-	g_scanned = true;
-	g_items.clear();
-	g_mapToId.clear();
-	g_contentRoot = ResolveWorkshopContentRoot();
-	if (g_contentRoot.empty())
+void RunScanOffThread(std::wstring& outRoot, std::vector<WorkshopItem>& outItems,
+	std::unordered_map<std::string, std::string>& outMapToId) {
+	outItems.clear();
+	outMapToId.clear();
+	outRoot = ResolveWorkshopContentRoot();
+	if (outRoot.empty())
 		return;
 
+	const auto fileNow = fs::file_time_type::clock::now();
+	const auto sysNow = std::chrono::system_clock::now();
+
 	std::error_code ec;
-	for (fs::directory_iterator it(fs::path(g_contentRoot), ec), end; it != end; it.increment(ec)) {
+	for (fs::directory_iterator it(fs::path(outRoot), ec), end; it != end; it.increment(ec)) {
 		if (ec)
 			break;
 		if (!it->is_directory(ec))
@@ -196,7 +204,7 @@ void ScanLocked() {
 		// stamp seen anywhere in the item.
 		const auto folderTime = fs::last_write_time(it->path(), ec);
 		if (!ec)
-			item.installed = ToUnixSeconds(folderTime);
+			item.installed = ToUnixSeconds(folderTime, fileNow, sysNow);
 
 		std::error_code innerEc;
 		for (fs::directory_iterator f(it->path(), innerEc), fend; f != fend; f.increment(innerEc)) {
@@ -206,7 +214,7 @@ void ScanLocked() {
 				continue;
 			const auto fileTime = fs::last_write_time(f->path(), innerEc);
 			if (!innerEc) {
-				const int64_t stamp = ToUnixSeconds(fileTime);
+				const int64_t stamp = ToUnixSeconds(fileTime, fileNow, sysNow);
 				if (stamp > item.installed)
 					item.installed = stamp;
 			}
@@ -219,20 +227,63 @@ void ScanLocked() {
 				continue;
 			const std::string mapName = LowerAscii(WideToUtf8(f->path().stem().wstring()));
 			if (!mapName.empty())
-				g_mapToId.emplace_back(mapName, item.id);
+				outMapToId.emplace(mapName, item.id);
 		}
 
-		g_items.push_back(item);
+		outItems.push_back(std::move(item));
 	}
 }
 
-void EnsureLoadedLocked() {
+void StartScanAsyncLocked(bool force) {
+	if (!force && (g_scanned || g_scanning))
+		return;
+	if (g_scanning) {
+		g_rescanQueued = true;
+		return;
+	}
+	g_scanning = true;
+	g_rescanQueued = false;
+	std::thread([] {
+		for (;;) {
+			std::wstring root;
+			std::vector<WorkshopItem> items;
+			std::unordered_map<std::string, std::string> mapToId;
+			try {
+				RunScanOffThread(root, items, mapToId);
+			} catch (...) {
+			}
+			bool again = false;
+			{
+				std::lock_guard<std::mutex> lock(g_mutex);
+				g_contentRoot = std::move(root);
+				g_items = std::move(items);
+				g_mapToId = std::move(mapToId);
+				g_scanned = true;
+				if (!g_pendingLevelKey.empty()) {
+					auto it = g_mapToId.find(g_pendingLevelKey);
+					g_pendingLevelKey.clear();
+					if (it != g_mapToId.end() && g_store.SetLastPlayed(it->second, (int64_t)std::time(nullptr)))
+						g_store.Save();
+				}
+				g_version.fetch_add(1);
+				if (g_rescanQueued) {
+					g_rescanQueued = false;
+					again = true;
+				} else {
+					g_scanning = false;
+				}
+			}
+			if (!again)
+				break;
+		}
+	}).detach();
+}
+
+void EnsureStoreLoadedLocked() {
 	if (!g_loaded) {
 		g_store.Load();
 		g_loaded = true;
 	}
-	if (!g_scanned)
-		ScanLocked();
 }
 
 void BumpAndSaveLocked(bool changed) {
@@ -267,9 +318,9 @@ void WorkshopOrganizer_Init() {
 		return;
 	g_store.Load();
 	g_loaded = true;
-	// The folder scan stays lazy on purpose: it walks ~200 directories and Init runs on the
-	// startup pump, where a cold-cache stall would be a visible hitch. The first BuildJson (the
-	// user opening the Play page) or the first PollLevel pays for it instead.
+	// The folder scan stays lazy and asynchronous: Init runs on the startup pump, where a
+	// synchronous scan would hitch cold boot. The first BuildJson or PollLevel kicks it off
+	// on a worker thread and bumps g_version when results arrive.
 	g_version.fetch_add(1);
 }
 
@@ -279,8 +330,8 @@ uint64_t WorkshopOrganizer_Version() {
 
 void WorkshopOrganizer_Rescan() {
 	std::lock_guard<std::mutex> lock(g_mutex);
-	ScanLocked();
-	g_version.fetch_add(1);
+	EnsureStoreLoadedLocked();
+	StartScanAsyncLocked(true);
 }
 
 void WorkshopOrganizer_PollLevel(const std::string& levelNameShort) {
@@ -292,13 +343,15 @@ void WorkshopOrganizer_PollLevel(const std::string& levelNameShort) {
 
 	const std::string key = LowerAscii(levelNameShort);
 	std::lock_guard<std::mutex> lock(g_mutex);
-	EnsureLoadedLocked();
-	for (const auto& entry : g_mapToId) {
-		if (entry.first != key)
-			continue;
-		BumpAndSaveLocked(g_store.SetLastPlayed(entry.second, (int64_t)std::time(nullptr)));
+	EnsureStoreLoadedLocked();
+	if (!g_scanned) {
+		g_pendingLevelKey = key;
+		StartScanAsyncLocked(false);
 		return;
 	}
+	auto it = g_mapToId.find(key);
+	if (it != g_mapToId.end())
+		BumpAndSaveLocked(g_store.SetLastPlayed(it->second, (int64_t)std::time(nullptr)));
 }
 
 bool WorkshopOrganizer_HandleCommand(const std::string& line) {
@@ -315,7 +368,9 @@ bool WorkshopOrganizer_HandleCommand(const std::string& line) {
 	}
 
 	std::lock_guard<std::mutex> lock(g_mutex);
-	EnsureLoadedLocked();
+	EnsureStoreLoadedLocked();
+	if (!g_scanned)
+		StartScanAsyncLocked(false);
 
 	if (verb == "sort") {
 		BumpAndSaveLocked(g_store.SetSort(rest));
@@ -332,7 +387,15 @@ bool WorkshopOrganizer_HandleCommand(const std::string& line) {
 
 std::string WorkshopOrganizer_BuildJson() {
 	std::lock_guard<std::mutex> lock(g_mutex);
-	EnsureLoadedLocked();
+	EnsureStoreLoadedLocked();
+	if (!g_scanned)
+		StartScanAsyncLocked(false);
+
+	const auto& records = g_store.PlayRecords();
+	std::unordered_map<std::string, int64_t> playedById;
+	playedById.reserve(records.size());
+	for (const auto& r : records)
+		playedById.emplace(r.id, r.lastPlayed);
 
 	JsonBuilder j;
 	j.BeginObject();
@@ -350,13 +413,8 @@ std::string WorkshopOrganizer_BuildJson() {
 	j.Key("items");
 	j.BeginObject();
 	for (const auto& item : g_items) {
-		int64_t played = 0;
-		for (const auto& r : g_store.PlayRecords()) {
-			if (r.id == item.id) {
-				played = r.lastPlayed;
-				break;
-			}
-		}
+		auto it = playedById.find(item.id);
+		const int64_t played = (it != playedById.end()) ? it->second : 0;
 		j.Key(item.id.c_str());
 		j.BeginObject();
 		j.IntField("installed", item.installed);
@@ -371,10 +429,13 @@ std::string WorkshopOrganizer_BuildJson() {
 
 std::string WorkshopOrganizer_Describe() {
 	std::lock_guard<std::mutex> lock(g_mutex);
-	EnsureLoadedLocked();
+	EnsureStoreLoadedLocked();
+	if (!g_scanned)
+		StartScanAsyncLocked(false);
 	std::ostringstream out;
 	out << "workshop: " << g_items.size() << " item(s), " << g_mapToId.size() << " map name(s), sort '"
-	    << g_store.Sort() << "', hide training " << (g_store.HideTraining() ? "ON" : "off") << "\n";
+	    << g_store.Sort() << "', hide training " << (g_store.HideTraining() ? "ON" : "off")
+	    << (g_scanning ? " (scanning...)" : "") << "\n";
 	out << "  content root: " << (g_contentRoot.empty() ? std::string("<not found>") : WideToUtf8(g_contentRoot)) << "\n";
 	out << "  keywords: " << g_store.WordsJoined() << "\n";
 	return out.str();

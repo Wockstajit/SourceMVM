@@ -56,6 +56,14 @@ inline bool RagdollWeaponShotDue(double age, double duration, unsigned shots,
 	return duration > 0 && age >= 0 && age < duration && now >= next && (!singleShot || shots == 0);
 }
 
+// When the next shot is due. A frame rarely lands on the due time, so counting the cycle from the
+// frame that fired slowed the gun down with the frame rate: it is counted from the due time instead.
+// The first shot, or a frame a whole cycle late, starts the count again (one shot per frame at most).
+inline double RagdollWeaponNextShot(double now, double due, double cycle, bool firstShot) {
+	const double next = due + cycle;
+	return !firstShot && now >= due && next > now ? next : now + cycle;
+}
+
 inline double RagdollWeaponFallZ(double start, double ground, double elapsed) {
 	const double t = (std::max)(0.0, elapsed);
 	return (std::max)(ground, start - 400.0*t*t);
@@ -104,6 +112,19 @@ inline void RagdollWeaponReleaseVelocity(const float before[8], const float afte
 		if(!std::isfinite(speed)) {for(int i=0;i<3;++i)pair.first[i]=0;}
 		else if(speed>pair.second) {for(int i=0;i<3;++i)pair.first[i]=(float)(pair.first[i]*pair.second/speed);}
 	}
+}
+
+// How far `point` lies behind a surface (0 or less: in front of it, or on it).
+inline float RagdollWeaponDepth(const float surface[3], const float normal[3], const float point[3]) {
+	return (surface[0]-point[0])*normal[0]+(surface[1]-point[1])*normal[1]+(surface[2]-point[2])*normal[2];
+}
+
+// A gun that met a surface leaves it: the speed into the surface comes back at `restitution`, never
+// below `minSpeed`. Speed along the surface is kept, and a gun already leaving faster is untouched.
+inline void RagdollWeaponBounce(float velocity[3], const float normal[3], float restitution, float minSpeed) {
+	const float into=velocity[0]*normal[0]+velocity[1]*normal[1]+velocity[2]*normal[2];
+	const float out=(std::max)(minSpeed,into<0?-into*restitution:into);
+	for(int i=0;i<3;++i) velocity[i]+=normal[i]*(out-into);
 }
 
 inline double RagdollWeaponFallTime(double start, double ground) {

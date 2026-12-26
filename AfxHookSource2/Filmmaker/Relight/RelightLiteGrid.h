@@ -13,6 +13,12 @@ ProbeBinding PrepareLiteGrid(ID3D11Device* device,const std::shared_ptr<const En
     const Scene& scene);
 // One line for `mirv_relight`: what the worker is doing and how long the last bake took.
 std::string LiteGridStatus();
-// Stops the worker and frees the grid.
+// Main-thread safe: cancels any active bake and drops CPU worker buffers (no D3D11 calls).
+void ReleaseLiteGridCpuState();
+// Requests render-thread GPU teardown for the next ServiceLiteGridGpuTeardown() / PrepareLiteGrid().
+void RequestLiteGridGpuTeardown();
+// Render thread: executes any deferred GPU teardown.
+void ServiceLiteGridGpuTeardown();
+// Stops the worker and frees the grid (render thread).
 void EndLiteGrid();
 }

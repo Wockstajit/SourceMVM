@@ -16,7 +16,6 @@
 #include "../../SceneSystem.h"
 #include "../Relight/RelightStainedGlass.h"
 #include "EnvironmentPersistenceMath.h"
-#include "../Config/PracticeSessionFlag.h" // a practice session neither restores nor saves scenes
 #include "EnvironmentCoatingMath.h"
 #include "EnvironmentRender.h"
 #include "EnvironmentNativeMaterial.h" // NativeExposureScale
@@ -45,6 +44,9 @@
 #include "../../SchemaSystem.h"          // g_clientDllOffsets: smoke detonation positions
 #include "../Platform/JsonBuilder.h"
 #include "../Platform/JsonParser.h"
+#include "../Platform/AsyncDurableWriter.h"
+#include "../Panorama/PanoramaPerfProbe.h"
+#include "../MapData/MapExtract.h"
 #include "../Relight/Relight.h"
 #include "../Relight/RelightEnvironmentMath.h"
 #include "../Relight/RelightLightEditor.h"
@@ -67,6 +69,7 @@ bool AfxStreams_IsRcording(); // RenderSystemDX11Hooks: a recording is running
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <mutex>
 #include <future>
 #include <chrono>
@@ -79,23 +82,27 @@ namespace Filmmaker::Relight {
 namespace {
 struct GlassMaterialSnapshot {float brightness;};
 std::map<std::pair<CMaterial2*,std::string>,GlassMaterialSnapshot> glassMaterials;
+uint64_t g_lastGlassMaterialCount = ~0ull;
+bool g_lastGlassOwned = false;
 int WriteGlassBrightness(float* parameter,float desired,float* original) {
     __try {if(original)*original=*parameter; if(*parameter==desired)return 0; *parameter=desired;return 1;}
     __except(EXCEPTION_EXECUTE_HANDLER){return -1;}
 }
 }
 void UpdateStainedGlassMaterials(bool owned) {
-    if(!owned&&glassMaterials.empty())return;
+    if(!owned&&glassMaterials.empty()){g_lastGlassOwned=false;g_lastGlassMaterialCount=~0ull;return;}
     // Discover late-loaded materials without updating GPU state when the value is unchanged.
     static ULONGLONG last=0;const auto now=GetTickCount64();
-    if(owned&&now-last<500)return;last=now;
+    if(owned&&g_lastGlassOwned&&now-last<500)return;
     GetMaterialsArrayResult materials{};if(!g_pCResourceSystem)return;
     g_pCResourceSystem->GetMaterials(&materials);
+    if(owned&&g_lastGlassOwned&&materials.count==g_lastGlassMaterialCount){last=now;return;}
+    last=now;
     for(uint64_t i=0;i<materials.count;++i){
         auto slot=materials.pArrMaterials[i];if(!slot||uintptr_t(slot)==~uintptr_t(0))continue;
         auto material=*slot;if(!material||uintptr_t(material)==~uintptr_t(0))continue;
         char name[512]{};if(!SceneSystem_MaterialName(material,name,sizeof(name)))continue;
-        if(std::string(name).find("glass_stained")==std::string::npos)continue;
+        if(!std::strstr(name,"glass_stained"))continue;
         // Brightness is an exposure value: zero still emits. Scale zero removes emission.
         bool materialChanged=false;
         for(const char* property:{"g_flSelfIllumBrightness","g_flSelfIllumScale"}){
@@ -110,9 +117,10 @@ void UpdateStainedGlassMaterials(bool owned) {
         }
         if(materialChanged)SceneSystem_UpdateMaterial(material);
     }
-    if(!owned)glassMaterials.clear();
+    if(!owned){glassMaterials.clear();g_lastGlassOwned=false;g_lastGlassMaterialCount=~0ull;}
+    else{g_lastGlassOwned=true;g_lastGlassMaterialCount=materials.count;}
 }
-void ResetStainedGlassMaterials(){UpdateStainedGlassMaterials(false);glassMaterials.clear();}
+void ResetStainedGlassMaterials(){UpdateStainedGlassMaterials(false);glassMaterials.clear();g_lastGlassOwned=false;g_lastGlassMaterialCount=~0ull;}
 }
 namespace Filmmaker::Environment {
 namespace {
@@ -151,6 +159,27 @@ ULONGLONG g_nextAutosavePoll = 0;
 // for a while after a level load, so "unchanged" cannot be judged by comparing snapshots. Only an
 // actual edit (AdoptValidatedScene, QueueCommittedScene) lifts it.
 bool g_autosaveQuiet = false;
+bool g_autosaveEditPending = false; // coalesced edit flag observed on 250ms poll or flush
+std::mutex g_autosaveErrorMutex;
+std::string g_autosaveLastError;
+// Saves run on the writer thread after the queue counts them as done. One that fails lands here
+// (g_autosaveErrorMutex) and RequeueFailedAutosaves gives it back, unless a newer save of the same
+// map has been handed over since.
+struct FailedAutosave { uint64_t ticket = 0; std::string bytes; };
+std::map<std::string,FailedAutosave> g_failedAutosaves;
+std::map<std::string,uint64_t> g_autosaveTickets; // the newest save handed over, per map
+uint64_t g_nextAutosaveTicket = 0;
+std::string g_mapDataDemandMap;
+std::string g_loadedOcclusionMap;
+std::string g_cacheCheckMap;
+bool g_cacheCheckCurrent = false;
+bool g_cacheCheckValid = false;
+std::string g_autosaveFileMap;
+bool g_autosaveFileExists = false;
+thread_local bool g_suppressMapDataDemand = false;
+std::string g_stainedGlassMap;
+uint64_t g_stainedGlassGen = 0;
+bool g_stainedGlassActive = false;
 uint64_t g_sceneGeneration = 1;
 unsigned long long g_draws = 0;
 bool g_scanned = false;
@@ -297,18 +326,65 @@ bool IsSceneMap(const std::string& map) {
 }
 void SaveQueuedScene(SceneSaveQueue &queue,uint64_t now,bool force) {
     if(!queue.Due(now,force))return;
-    // A practice session's scene stays in memory: taken as saved, so nothing retries it later.
-    if(PracticeSession_Active()){queue.Complete(true,now);return;}
-    std::string error;bool saved=false;
-    try{saved=AtomicSave(Root()/"autosaves"/(queue.map+".json"),queue.pending,error);}
-    catch(const std::exception& e){error=e.what();}
-    queue.Complete(saved,now);
-    MvmDebugLog_LinefAlways("environment.autosave","map=%s saved=%d generation=%llu error=%s",
-        queue.map.c_str(),int(saved),g_sceneGeneration,error.c_str());
-    if(!saved)g_message="Lighting autosave failed: "+error;
+    const std::filesystem::path targetPath = Root()/"autosaves"/(queue.map+".json");
+    std::wstring key = targetPath.wstring();
+    std::string bytes = queue.pending;
+    std::string mapCopy = queue.map;
+    const uint64_t gen = g_sceneGeneration;
+    const uint64_t ticket = ++g_nextAutosaveTicket;
+    g_autosaveTickets[queue.map] = ticket;
+    queue.Complete(true,now);
+    AsyncDurableWriter_EnqueueRetry(std::move(key), [targetPath, bytes = std::move(bytes), mapCopy = std::move(mapCopy), gen, ticket]() {
+        std::string error;
+        bool saved = false;
+        try { saved = AtomicSave(targetPath, bytes, error); }
+        catch (const std::exception& e) { error = e.what(); }
+        MvmDebugLog_LinefAlways("environment.autosave","map=%s saved=%d generation=%llu error=%s",
+            mapCopy.c_str(),int(saved),gen,error.c_str());
+        std::lock_guard<std::mutex> errLock(g_autosaveErrorMutex);
+        if(saved) g_failedAutosaves.erase(mapCopy);
+        else {
+            g_autosaveLastError = "Lighting autosave failed: " + error;
+            g_failedAutosaves[mapCopy] = {ticket, bytes};
+        }
+        return saved;
+    });
+}
+void RequeueFailedAutosaves(uint64_t now) {
+    std::map<std::string,FailedAutosave> failed;
+    {
+        std::lock_guard<std::mutex> errLock(g_autosaveErrorMutex);
+        failed.swap(g_failedAutosaves);
+    }
+    for(const auto& [map,save]:failed) {
+        const auto newest=g_autosaveTickets.find(map);
+        if(newest==g_autosaveTickets.end() || newest->second!=save.ticket)continue;
+        if(map==g_autosave.map) { g_autosave.Requeue(save.bytes,now); continue; }
+        SceneSaveQueue& queue=g_unsavedMaps[map];
+        if(queue.map.empty())queue.Bind(map);
+        queue.Requeue(save.bytes,now);
+    }
+}
+void ObservePendingEditLocked(uint64_t now) {
+    if (!g_autosaveEditPending || g_drag.active) return;
+    g_autosaveEditPending = false;
+    Scene committed = LiveScene();
+    if (committed.map.empty()) committed.map = CurrentMap();
+    if (!IsSceneMap(committed.map)) return;
+    if (g_autosave.map != committed.map) {
+        for (auto it = g_unsavedMaps.begin(); it != g_unsavedMaps.end();) {
+            SaveQueuedScene(it->second, now, true);
+            if (!it->second.dirty) it = g_unsavedMaps.erase(it); else ++it;
+        }
+        SaveQueuedScene(g_autosave, now, true);
+        BindSceneSaveQueue(g_autosave, g_unsavedMaps, committed.map);
+    }
+    g_autosave.Observe(SerializeScene(committed), now);
 }
 void FlushAutosave(bool force) {
     const auto now=GetTickCount64();
+    RequeueFailedAutosaves(now);
+    if (force) ObservePendingEditLocked(now);
     for(auto it=g_unsavedMaps.begin();it!=g_unsavedMaps.end();){
         SaveQueuedScene(it->second,now,force);
         if(!it->second.dirty)it=g_unsavedMaps.erase(it);else ++it;
@@ -319,17 +395,138 @@ void BindAutosave(const std::string& map) {
     // A failed disk write must survive leaving the map, including repeated switches.
     BindSceneSaveQueue(g_autosave,g_unsavedMaps,map);
 }
+bool ValidateScene(Scene &s, std::string &error) {
+    auto fail = [&](const std::string &msg) { error = msg; return false; };
+    auto checkNum = [&](float n, float lo, float hi, const char *key) {
+        if (!std::isfinite(n) || n < lo || n > hi) { error = std::string("Out of range: ") + key; return false; }
+        return true;
+    };
+    auto checkVec = [&](const Vec3 &v, float lo, float hi, const char *key) {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z) ||
+            v.x < lo || v.x > hi || v.y < lo || v.y > hi || v.z < lo || v.z > hi) {
+            error = std::string("Invalid vector: ") + key;
+            return false;
+        }
+        return true;
+    };
+    for (int i = 0; i < ClimateCount; ++i)
+        if (!ClimateValueValid(i, s.climate.values[i]))
+            return fail(std::string("Invalid climate value: ") + ClimateSpecs()[i].key);
+    s.climate[CL_ssr] = 0;
+    s.climate[CL_gi] = 0;
+    if (s.map.size() > 128) return fail("Invalid map name");
+    if (!checkNum(s.exposure, .05f, 4.f, "exposure") || !checkNum(s.ambient, 0.f, 2.f, "ambient") ||
+        !checkVec(s.fogColor, 0.f, 1.f, "fogColor") || !checkVec(s.tint, 0.f, 1.f, "tint"))
+        return false;
+    if (s.held.size() > size_t(ClimateCount) + 1) return fail("Invalid held values");
+    for (const auto &h : s.held) {
+        if (h.first == HeldWeatherTypeKey()) {
+            if (!std::isfinite(h.second) || h.second < 0.f || h.second > 7.f || std::floor(h.second) != h.second)
+                return fail("Invalid held weather type");
+        } else {
+            int field = -1;
+            for (int i = 0; i < ClimateCount; ++i)
+                if (h.first == ClimateSpecs()[i].key) { field = i; break; }
+            if (!ClimateValueValid(field, h.second)) return fail("Invalid held value: " + h.first);
+        }
+    }
+    const auto &w = s.weather;
+    if (w.type < 0 || w.type > 7) return fail("Expected bounded integer: type");
+    if (w.count < 0 || w.count > 6000) return fail("Expected bounded integer: count");
+    if (w.seed < 0 || w.seed > 65535) return fail("Expected bounded integer: seed");
+    if (!checkNum(w.radius, 64.f, 4096.f, "radius") || !checkNum(w.height, 64.f, 4096.f, "height") ||
+        !checkNum(w.speed, 0.f, 1500.f, "speed") || !checkNum(w.size, .1f, 12.f, "size") ||
+        !checkNum(w.windX, -1000.f, 1000.f, "windX") || !checkNum(w.windY, -1000.f, 1000.f, "windY") ||
+        !checkVec(w.center, -32768.f, 32768.f, "center") || !checkVec(w.color, 0.f, 1.f, "color"))
+        return false;
+    if (s.objects.size() > 80) return fail("Scene exceeds object limit");
+    std::set<int> ids;
+    int lights = 0, props = 0, cameras = 0, shadowLights = 0;
+    int nextId = 1;
+    for (auto &o : s.objects) {
+        if (o.id < 1 || o.id > 1000000) return fail("Expected bounded integer: id");
+        if (!ids.insert(o.id).second) return fail("Duplicate object ID");
+        if (o.kind != "box" && o.kind != "sphere" && o.kind != "cylinder" && o.kind != "beveledbox" && o.kind != "obj" &&
+            !o.IsLight() && !o.IsCamera())
+            return fail("Unknown object kind");
+        if (o.kind == "obj" && !ValidName(o.asset)) return fail("Invalid mesh asset name");
+        if (o.IsLight()) ++lights;
+        else if (o.IsCamera()) ++cameras;
+        else ++props;
+        if (!checkVec(o.position, -32768.f, 32768.f, "position") ||
+            !checkVec(o.angles, -360.f, 360.f, "angles") ||
+            !checkVec(o.scale, .1f, 2048.f, "scale") ||
+            !checkVec(o.color, 0.f, 1.f, "color") ||
+            !checkNum(o.intensity, 0.f, 8.f, "intensity") ||
+            !checkNum(o.range, 16.f, 4096.f, "range") ||
+            !checkNum(o.cone, 5.f, 170.f, "cone"))
+            return false;
+        const auto &st = o.studio;
+        if (!checkNum(st.width, 1.f, 1024.f, "width") || !checkNum(st.height, 1.f, 1024.f, "height") ||
+            !checkNum(st.sourceRadius, 0.f, 64.f, "sourceRadius") ||
+            st.pattern < 0 || st.pattern > 4 || st.profile < 0 || st.profile > 3 || st.cue < 0 || st.cue > 4 ||
+            !checkNum(st.patternScale, .1f, 32.f, "patternScale") || !checkNum(st.rate, 0.f, 20.f, "rate") ||
+            !checkNum(st.amount, 0.f, 1.f, "amount") || !checkNum(st.phase, 0.f, 1.f, "phase"))
+            return fail("Out of range: studio light");
+        if (o.kind == "point" && (st.pattern || st.profile))
+            return fail("Projectors and directional profiles require a spot or area light");
+        const auto &m = o.material;
+        if (!checkNum(m.roughness, .05f, 1.f, "roughness") || !checkNum(m.metallic, 0.f, 1.f, "metallic") ||
+            !checkNum(m.coat, 0.f, 1.f, "coat") || !checkNum(m.coatRoughness, .05f, 1.f, "coatRoughness") ||
+            !checkNum(m.anisotropy, -.9f, .9f, "anisotropy") || !checkNum(m.emission, 0.f, 16.f, "emission") ||
+            !checkNum(m.normalStrength, 0.f, 4.f, "normalStrength") || !checkNum(m.uvScale, .01f, 100.f, "uvScale"))
+            return false;
+        for (const auto *tex : {&m.albedoTexture, &m.normalTexture, &m.roughnessTexture})
+            if (!tex->empty() && !ValidName(*tex)) return fail("Invalid texture asset name");
+        if (!o.IsProp() && (!o.cameraVisible || m.enabled))
+            return fail("Surface material and camera visibility belong to props");
+        if (o.group.size() > 40) return fail("Group names are at most 40 characters");
+        if (o.clip.size() > 128) return fail("Clip names are at most 128 characters");
+        o.clipSpeed = std::clamp(o.clipSpeed, -4.f, 4.f);
+        if (o.IsCamera() && !checkNum(o.fov, 1.f, 179.f, "fov")) return false;
+        if (o.shadows && !o.IsLight()) return fail("Shadow enable belongs to lights");
+        if (o.shadows) ++shadowLights;
+        nextId = (std::max)(nextId, o.id + 1);
+    }
+    if (lights > 16 || props > 64 || cameras > 16)
+        return fail("Maximum 16 lights, 64 props and 16 cameras");
+    if (shadowLights > 4)
+        return fail("Maximum four shadow-casting added lights; disable shadows on another light first");
+    if (s.nextObjectId < 1 || s.nextObjectId > 1000001) return fail("Invalid next object ID");
+    s.nextObjectId = (std::max)(s.nextObjectId, nextId);
+    error.clear();
+    return true;
+}
+bool MapCacheIsWarmLocked(const std::string &map) {
+    if (g_cacheCheckValid && g_cacheCheckMap == map) return g_cacheCheckCurrent;
+    g_cacheCheckMap = map;
+    g_cacheCheckCurrent = MapData::CacheCurrent(MapData::CacheManifestPath(MapDataFolder(), map), map);
+    g_cacheCheckValid = true;
+    return g_cacheCheckCurrent;
+}
+bool HasSavedAutosaveLocked(const std::string &map) {
+    if (g_autosaveFileMap == map) return g_autosaveFileExists;
+    g_autosaveFileMap = map;
+    std::error_code ec;
+    const auto dir = Root() / "autosaves";
+    g_autosaveFileExists = std::filesystem::exists(dir / (map + ".json"), ec) ||
+                           std::filesystem::exists(dir / (map + ".json.bak"), ec);
+    return g_autosaveFileExists;
+}
 
 void QueueCommittedScene() {
     if (g_drag.active) return;
     g_autosaveQuiet = false;
-    Scene committed = LiveScene();
-    if (committed.map.empty()) committed.map = CurrentMap();
-    if (!IsSceneMap(committed.map)) return;
-    if (g_autosave.map != committed.map) { FlushAutosave(true); BindAutosave(committed.map); }
-    g_autosave.Observe(SerializeScene(committed), GetTickCount64());
+    g_autosaveEditPending = true;
 }
 void UpdateAutosave(const std::string& map) {
+    {
+        std::lock_guard<std::mutex> errLock(g_autosaveErrorMutex);
+        if (!g_autosaveLastError.empty()) {
+            g_message = std::move(g_autosaveLastError);
+            g_autosaveLastError.clear();
+        }
+    }
     if (map != g_autosave.map) {
         FlushAutosave(true);
         BindAutosave(IsSceneMap(map) ? map : "");
@@ -349,15 +546,6 @@ void UpdateAutosave(const std::string& map) {
         std::error_code ec;
         std::filesystem::remove(RestoringMarker(g_restoreMap), ec);
         g_restoreSettling = false;
-    }
-    if (g_restoreAutosave && PracticeSession_Active()) {
-        // A practice session starts every map without the user's saved environment.
-        g_restoreAutosave = false;
-        g_scene = Scene{};
-        ++g_sceneGeneration; SceneRig_CancelCameraRides();
-        Scene initial = LiveScene(); initial.map = map;
-        g_autosave.Bind(map, SerializeScene(initial));
-        MvmDebugLog_LinefAlways("environment.autosave", "restore skipped map=%s (practice session)", map.c_str());
     }
     if (g_restoreAutosave && !EffectsPersistence_Keep("effects")) {
         // Keep between demos OFF: this demo starts from the defaults (OnLevelInit emptied the scene),
@@ -460,8 +648,9 @@ void UpdateAutosave(const std::string& map) {
         MvmDebugLog_LinefAlways("environment.autosave", "restore map=%s success=%d error=%s", map.c_str(), int(restored), error.c_str());
     }
     const auto now = GetTickCount64();
-    if (now >= g_nextAutosavePoll && !g_drag.active && !g_autosaveQuiet) {
+    if ((now >= g_nextAutosavePoll || g_autosaveEditPending) && now >= g_nextAutosavePoll && !g_drag.active && !g_autosaveQuiet) {
         g_nextAutosavePoll = now + 250;
+        g_autosaveEditPending = false;
         Scene committed = LiveScene();
         if (committed.map.empty() || committed.map == map) {
             committed.map = map;
@@ -610,42 +799,60 @@ static std::pair<double, double> WindPolar(double x, double y) {
 // Overlay a copy: CONFIG, undo snapshots and autosaves retain authored values.
 static Scene AnimatedScene(Scene scene) {
     const auto rig = RigTransient::Read();
-    for (auto &o : scene.objects) ApplyRig(o, *rig);
     const auto state = WorldTransient::Read();
+    if (rig->objects.empty() && state->fields.empty()) return scene;
+    for (auto &o : scene.objects) ApplyRig(o, *rig);
+    if (state->fields.empty()) return scene;
+    static const auto kClimateEnvKeys = []() {
+        std::array<std::string, ClimateCount> keys;
+        for (int i = 0; i < ClimateCount; ++i) keys[i] = std::string("env.") + ClimateSpecs()[i].key;
+        return keys;
+    }();
+    static const auto kColourEnvKeys = []() {
+        std::vector<std::string> keys;
+        const auto &cols = ClimateColours();
+        keys.reserve(cols.size());
+        for (const auto &k : cols) keys.push_back(std::string("env.") + k.id);
+        return keys;
+    }();
     auto number = [&](const std::string& id, double base, size_t component = 0) {
         auto f = state->fields.find(id);
         return f != state->fields.end() && component < f->second.size() ? f->second[component] : base;
     };
-    if (!state->fields.empty()) {
-        for (int i=0;i<ClimateCount;++i) scene.climate.values[i]=float(number(std::string("env.")+ClimateSpecs()[i].key,scene.climate.values[i]));
-        // A climate colour keyed as one colour (ClimateColours) writes its three fields.
-        for (const auto& k : ClimateColours()) {
-            const auto f = state->fields.find(std::string("env.") + k.id);
-            if (f == state->fields.end() || f->second.size() < 3) continue;
-            for (int c = 0; c < 3; ++c) scene.climate.values[k.red + c] = ClimateColourFromKey(k, c, f->second[c]);
-        }
-        // Keyed time of day moves both sun and moon. Keyed sun angles do the same through
-        // TimeOfDayFromSun, as they do when set through the console.
-        auto keyed = [&](ClimateField f) { return state->fields.count(std::string("env.") + ClimateSpecs()[f].key) != 0; };
-        if (keyed(CL_timeOfDay) || keyed(CL_sunPath) || keyed(CL_sunHeight)) ApplyTimeOfDay(scene.climate);
-        else if (keyed(CL_sunAzimuth) || keyed(CL_sunElevation)) { TimeOfDayFromSun(scene.climate); ApplyTimeOfDay(scene.climate); }
+    for (int i=0;i<ClimateCount;++i) scene.climate.values[i]=float(number(kClimateEnvKeys[i],scene.climate.values[i]));
+    // A climate colour keyed as one colour (ClimateColours) writes its three fields.
+    const auto &colourSpecs = ClimateColours();
+    for (size_t idx = 0; idx < colourSpecs.size(); ++idx) {
+        const auto f = state->fields.find(kColourEnvKeys[idx]);
+        if (f == state->fields.end() || f->second.size() < 3) continue;
+        for (int c = 0; c < 3; ++c) scene.climate.values[colourSpecs[idx].red + c] = ClimateColourFromKey(colourSpecs[idx], c, f->second[c]);
     }
-    scene.enabled=number("env.enabled",scene.enabled)!=0;
-    scene.exposure=float(number("env.exposure",scene.exposure));
-    auto color=[&](const char* id,Vec3 c) {return Vec3{float(number(id,c.x*255,0)/255),float(number(id,c.y*255,1)/255),float(number(id,c.z*255,2)/255)};};
-    scene.fogColor=color("env.fogColor",scene.fogColor);scene.tint=color("env.tint",scene.tint);
-    scene.weather.color=color("env.weather.color",scene.weather.color);
-    scene.weather.type=int(number("env.weather.type",scene.weather.type));
-    scene.weather.speed=float(number("env.weather.speed",scene.weather.speed));
-    scene.weather.size=float(number("env.weather.size",scene.weather.size));
+    // Keyed time of day moves both sun and moon. Keyed sun angles do the same through
+    // TimeOfDayFromSun, as they do when set through the console.
+    auto keyed = [&](ClimateField f) { return state->fields.count(kClimateEnvKeys[f]) != 0; };
+    if (keyed(CL_timeOfDay) || keyed(CL_sunPath) || keyed(CL_sunHeight)) ApplyTimeOfDay(scene.climate);
+    else if (keyed(CL_sunAzimuth) || keyed(CL_sunElevation)) { TimeOfDayFromSun(scene.climate); ApplyTimeOfDay(scene.climate); }
+    static const std::string kEnvEnabled = "env.enabled", kEnvExposure = "env.exposure",
+        kEnvFogColor = "env.fogColor", kEnvTint = "env.tint", kEnvWeatherColor = "env.weather.color",
+        kEnvWeatherType = "env.weather.type", kEnvWeatherSpeed = "env.weather.speed",
+        kEnvWeatherSize = "env.weather.size", kEnvWeatherCount = "env.weather.count",
+        kEnvWindSpeed = "env.weather.windSpeed", kEnvWindDir = "env.weather.windDirection";
+    scene.enabled=number(kEnvEnabled,scene.enabled)!=0;
+    scene.exposure=float(number(kEnvExposure,scene.exposure));
+    auto color=[&](const std::string& id,Vec3 c) {return Vec3{float(number(id,c.x*255,0)/255),float(number(id,c.y*255,1)/255),float(number(id,c.z*255,2)/255)};};
+    scene.fogColor=color(kEnvFogColor,scene.fogColor);scene.tint=color(kEnvTint,scene.tint);
+    scene.weather.color=color(kEnvWeatherColor,scene.weather.color);
+    scene.weather.type=int(number(kEnvWeatherType,scene.weather.type));
+    scene.weather.speed=float(number(kEnvWeatherSpeed,scene.weather.speed));
+    scene.weather.size=float(number(kEnvWeatherSize,scene.weather.size));
     // Intensity is keyed in CONFIG's percent; the field stores the particle count (percent * 60).
-    if (state->fields.count("env.weather.count"))
-        scene.weather.count=int(std::lround(std::clamp(number("env.weather.count",0.0),0.0,100.0)*60.0));
+    if (state->fields.count(kEnvWeatherCount))
+        scene.weather.count=int(std::lround(std::clamp(number(kEnvWeatherCount,0.0),0.0,100.0)*60.0));
     // Wind is keyed as CONFIG's speed and compass direction (`weather wind`); either one keyed
     // keeps the other at the authored wind's.
-    if (state->fields.count("env.weather.windSpeed") || state->fields.count("env.weather.windDirection")) {
+    if (state->fields.count(kEnvWindSpeed) || state->fields.count(kEnvWindDir)) {
         const auto polar = WindPolar(scene.weather.windX, scene.weather.windY);
-        const double speed = number("env.weather.windSpeed", polar.first), direction = Radians(float(number("env.weather.windDirection", polar.second)));
+        const double speed = number(kEnvWindSpeed, polar.first), direction = Radians(float(number(kEnvWindDir, polar.second)));
         scene.weather.windX=float(speed*std::cos(direction));
         scene.weather.windY=float(speed*std::sin(direction));
     }
@@ -667,15 +874,49 @@ std::map<std::string,std::vector<double>> CaptureAnimationValues() {
 }
 float RunMainThreadFrame() {
     bool pumpCollisionGrid = false;
+    bool cleanupCollisionGrid = false;
     const float rainWet = [&]() -> float {
     std::lock_guard<std::mutex> lock(g_mutex);
     auto map = CurrentMap();
+    const auto relightStatus = Relight::CaptureSceneStatus(map);
     // A replacement world placed at an offset (AltEnvironment.h) is not where its map data says it
     // is, and shadows or relighting from that data would land beside the walls they belong to.
-    if (AltEnvironment::WorldMoved())
-        HoldMapOcclusion("Map data off: this demo plays on " + map + " moved to line up with the demo, and the map data is not moved with it.");
-    else
+    if (!IsSceneMap(map)) {
+        g_mapDataDemandMap.clear();
+        g_loadedOcclusionMap.clear();
         UpdateMapOcclusion(map, MapDataFolder());
+        if (MapCollisionGrid_Ready()) cleanupCollisionGrid = true;
+    } else if (AltEnvironment::WorldMoved()) {
+        g_loadedOcclusionMap.clear();
+        HoldMapOcclusion("Map data off: this demo plays on " + map + " moved to line up with the demo, and the map data is not moved with it.");
+        if (MapCollisionGrid_Ready()) cleanupCollisionGrid = true;
+    } else {
+        // First-time uncached map extraction still runs eagerly (zero first-enable stutter);
+        // when the on-disk cache is already current and every consumer is idle, skip loading
+        // 170-709 MiB of map meshes into RAM until a feature or raycast consumer actually asks.
+        const bool cacheWarm = MapCacheIsWarmLocked(map);
+        const auto wtState = WorldTransient::Read();
+        static const std::string kEnvEnabledKey = "env.enabled";
+        bool keyedEnabled = false;
+        if (!wtState->fields.empty()) {
+            const auto it = wtState->fields.find(kEnvEnabledKey);
+            if (it != wtState->fields.end() && !it->second.empty())
+                keyedEnabled = it->second[0] != 0.0;
+        }
+        const bool needMapData = !cacheWarm || g_scene.enabled || keyedEnabled || !g_scene.objects.empty() ||
+                                 relightStatus.enabled || (g_proof.enabled && g_proof.map == map) ||
+                                 g_mapDataDemandMap == map || Heatmap::Enabled() || MapOcclusionPreparing() ||
+                                 (g_restoreAutosave && EffectsPersistence_Keep("effects") &&
+                                  HasSavedAutosaveLocked(map));
+        if (needMapData) {
+            UpdateMapOcclusion(map, MapDataFolder());
+            g_loadedOcclusionMap = map;
+        } else if (!g_loadedOcclusionMap.empty() && g_loadedOcclusionMap != map) {
+            g_loadedOcclusionMap.clear();
+            UpdateMapOcclusion("", MapDataFolder());
+            if (MapCollisionGrid_Ready()) cleanupCollisionGrid = true;
+        }
+    }
     UpdateAutosave(map);
     if (g_restoreAutosave) return 0.f;
     const auto geometry=MapOcclusion();
@@ -687,12 +928,16 @@ float RunMainThreadFrame() {
             TimeOfDayFromSun(g_scene.climate);ApplyTimeOfDay(g_scene.climate);
         }
     }
-    g_liveWorld=CaptureWorldLook();
     // AnimatedScene copies the whole scene; with no rig and no keyed value it changes nothing.
     const bool animating = !RigTransient::Read()->objects.empty() || !WorldTransient::Read()->fields.empty();
     Scene overlaid;
     if (animating) overlaid = AnimatedScene(g_scene);
     const Scene &animated = animating ? overlaid : g_scene;
+    bool active = animated.enabled && !map.empty() && map.rfind("ui/", 0) != 0 && map.rfind("ui_", 0) != 0 &&
+                  (animated.map.empty() || animated.map == map);
+    const auto relightStatusAfter = Relight::CaptureSceneStatus(map);
+    if (active || relightStatusAfter.enabled || (g_proof.enabled && g_proof.map == map) || NativeUi_ConfigUp())
+        g_liveWorld = CaptureWorldLook();
     // What the keyed values hand the renderer this frame (keyed sun/moon/fog colours and the 2026-11
     // keyable looks). Read from the animated copy, so a key that never reaches it shows as CONFIG's.
     if (MvmDebugLog_Active() && !WorldTransient::Read()->fields.empty()) {
@@ -712,8 +957,6 @@ float RunMainThreadFrame() {
                 a[CL_snowDepth], a[CL_stormStrength], a[CL_cloudRain], a[CL_hideMapClouds]);
         }
     }
-    bool active = animated.enabled && !map.empty() && map.rfind("ui/", 0) != 0 && map.rfind("ui_", 0) != 0 &&
-                  (animated.map.empty() || animated.map == map);
     auto climate = EffectiveClimate(animated.climate);
     // Keep the native image intact until its replacement can actually render. This also
     // restores native lighting on device loss, rather than showing an unlit preparation frame.
@@ -730,22 +973,32 @@ float RunMainThreadFrame() {
     // Baked lighting is not an engine switch: CL_bakedSuppressed substitutes the lightmap inputs
     // inside the native-material replay (EnvironmentNativeMaterial.cpp), so nothing is asked of
     // the engine here for it.
-    const auto authoredLighting=Relight::CaptureScene(map);
-    const bool lightingReady=Relight::MapLightingReady(authoredLighting,map,bool(geometry));
+    const bool lightingReady = bool(geometry) && !map.empty() && relightStatusAfter.mapLoaded;
     // The map's lighting is only taken over when Lighting is switched on (CL_relighting) or the
     // light editor has map lights to own. Weather, fog, sky or grading alone leave CS2's own
     // lighting in place: switching on rain must not relight the map.
     const bool relightingOn=active && climate[CL_relighting]>.5f;
-    const bool ownedLighting=(lightingReady && (relightingOn || authoredLighting.enabled)) ||
+    const bool ownedLighting=(lightingReady && (relightingOn || relightStatusAfter.enabled)) ||
                              (geometry && g_proof.enabled && g_proof.map==map);
     SetEngineLightingTakeover(g_cameraValid && RendererReady() && ownedLighting);
     // The panes lose their baked emission only while their beams light the room in its place.
-    Relight::UpdateStainedGlassMaterials((active || authoredLighting.enabled) && authoredLighting.stainedGlass > 0 && RendererReady());
+    bool stainedGlassOwned = false;
+    if ((active || relightStatusAfter.enabled) && RendererReady() && relightStatusAfter.mapLoaded) {
+        if (g_stainedGlassMap != map || g_stainedGlassGen != relightStatusAfter.generation) {
+            g_stainedGlassMap = map;
+            g_stainedGlassGen = relightStatusAfter.generation;
+            g_stainedGlassActive = Relight::CaptureScene(map).stainedGlass > 0;
+        }
+        stainedGlassOwned = g_stainedGlassActive;
+    }
+    Relight::UpdateStainedGlassMaterials(stainedGlassOwned);
     UpdateNativeWater(animated,map);
     UpdateNativeRain(animated, map, active, g_camera, g_cameraValid);
     UpdateNativeFog(animated, map, active, g_camera, g_cameraValid);
-    pumpCollisionGrid = active && animated.climate[CL_tumbleweeds] > 0;
     const Weather &weather = animated.weather;
+    // Rain needs the walls too: they tell whether a roof keeps the drops off the lens (below).
+    pumpCollisionGrid = active && (animated.climate[CL_tumbleweeds] > 0 ||
+        (weather.type == kPrecipitationRain && weather.count > 0 && weather.shelter));
     if (!active || !g_cameraValid || weather.type != kPrecipitationRain || weather.count <= 0) return 0.f;
     const auto layout = PrecipitationLattice(weather.radius, std::clamp(weather.count / 3000.f, 0.f, 1.f),
         bool(geometry), geometry ? geometry->low : Vec3{}, geometry ? geometry->high : Vec3{}, weather.height);
@@ -759,7 +1012,13 @@ float RunMainThreadFrame() {
     return std::clamp(weather.count / 6000.f, 0.f, 1.f);
     }();
     // MapCollisionGrid_Pump calls CollisionGeometrySnapshot which acquires g_mutex; run after unlock.
-    if (pumpCollisionGrid) MapCollisionGrid_Pump();
+    if (pumpCollisionGrid) {
+        MapCollisionGrid_Pump();
+    } else if (cleanupCollisionGrid) {
+        g_suppressMapDataDemand = true;
+        MapCollisionGrid_Pump();
+        g_suppressMapDataDemand = false;
+    }
     return rainWet;
 }
 bool PositionEditing() { std::lock_guard<std::mutex> lock(g_mutex); return g_editing!=0; }
@@ -775,9 +1034,12 @@ void StopPositionEditing() {
     g_editing=0;++g_editRevision;
 }
 void FlushCommittedEdits() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    // The queue contains accepted snapshots, never an in-progress gizmo drag.
-    FlushAutosave(true);
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        // The queue contains accepted snapshots, never an in-progress gizmo drag.
+        FlushAutosave(true);
+    }
+    AsyncDurableWriter_Flush(500);
 }
 bool SceneEnabled() {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -787,67 +1049,74 @@ bool StormCentreSet() {
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_scene.climate[CL_stormX] != 0 || g_scene.climate[CL_stormY] != 0 || g_scene.climate[CL_stormZ] != 0;
 }
-void BeginPractice() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    FlushAutosave(true); // the user's last edits reach their file before the session holds it
-}
-void EndPractice() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    // The session's scene was never written; drop it and let UpdateAutosave restore the map's
-    // saved one once the world is ready, exactly as after a level load. Nothing is observed for
-    // saving until that restore has run, so the empty scene cannot overwrite the user's file.
-    if (g_drag.active) g_scene = g_dragBefore;
-    g_drag = {};
-    g_scene = Scene{};
-    ++g_sceneGeneration; SceneRig_CancelCameraRides();
-    g_selected = 0; g_editing = 0; ++g_editRevision;
-    g_undo.clear();
-    g_undoStamps.clear();
-    g_autosave.dirty = false;
-    g_restoreAutosave = true;
-    g_restoreGate.Reset();
-}
 std::string CurrentMapName() { return CurrentMap(); }
 std::shared_ptr<const OcclusionMesh> CollisionGeometrySnapshot() {
-    std::lock_guard<std::mutex> lock(g_mutex); return MapOcclusion();
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto occ = MapOcclusion();
+    if (!occ && !g_suppressMapDataDemand) {
+        const auto map = CurrentMap();
+        if (IsSceneMap(map) && !AltEnvironment::WorldMoved()) {
+            g_mapDataDemandMap = map;
+            g_loadedOcclusionMap = map;
+            UpdateMapOcclusion(map, MapDataFolder());
+            occ = MapOcclusion();
+        }
+    }
+    return occ;
 }
 void OnLevelInit() {
     Relight::ResetStainedGlassMaterials();
     ResetEngineLightingTakeover();
     ResetEngineSunDiscSuppression();
-    std::lock_guard<std::mutex> lock(g_mutex);
-    FlushAutosave(true);
-    // An orderly reload, including the same map, is not a crashed process.
-    // Keep an orphaned marker from a previous process for UpdateAutosave to hold.
-    if (g_restoreSettling) {
-        std::error_code ec;
-        std::filesystem::remove(RestoringMarker(g_restoreMap), ec);
-        g_restoreSettling = false;
-    }
-    g_proof.enabled=false;
-    Relight::OnLevelChanged();
-    g_restoreAutosave = true;
-    g_autosaveQuiet = false;
-    g_restoreGate.Reset();
-    ++g_sceneGeneration; SceneRig_CancelCameraRides();
-    ResetNativeWater();
-    ResetNativeRain();
-    ResetNativeFog();
-    g_cameraValid = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        FlushAutosave(true);
+        // An orderly reload, including the same map, is not a crashed process.
+        // Keep an orphaned marker from a previous process for UpdateAutosave to hold.
+        if (g_restoreSettling) {
+            std::error_code ec;
+            std::filesystem::remove(RestoringMarker(g_restoreMap), ec);
+            g_restoreSettling = false;
+        }
+        g_proof.enabled=false;
+        Relight::OnLevelChanged();
+        g_restoreAutosave = true;
+        g_autosaveQuiet = false;
+        g_autosaveEditPending = false;
+        g_mapDataDemandMap.clear();
+        g_loadedOcclusionMap.clear();
+        g_cacheCheckValid = false;
+        g_autosaveFileMap.clear();
+        g_stainedGlassMap.clear();
+        g_stainedGlassGen = 0;
+        g_stainedGlassActive = false;
+        g_restoreGate.Reset();
+        ++g_sceneGeneration; SceneRig_CancelCameraRides();
+        ResetNativeWater();
+        ResetNativeRain();
+        ResetNativeFog();
+        g_cameraValid = false;
 
-    ReloadMapOcclusion();
-    if (g_drag.active) g_scene = g_dragBefore;
-    g_selected = 0; g_editing = 0; g_drag = {}; ++g_editRevision;
-    g_undo.clear();
-    g_undoStamps.clear();
-    if (!EffectsPersistence_Keep("effects"))
-        g_scene = Scene{};
-    // Keep-on leaves the previous scene in memory until the autosave replaces it.
-    // Either way dynamic lighting stays off across the demo change; the restore
-    // path disarms the saved switch again after it copies the saved values in.
-    HoldRestoredPasses(g_scene.climate, g_scene.weather.type, g_scene.held);
-    MvmDebugLog_LinefAlways("environment.level", "cleared=%d mapBinding=%s relighting=0",
-                            !EffectsPersistence_Keep("effects"), g_scene.map.c_str());
+        ReloadMapOcclusion();
+        if (g_drag.active) g_scene = g_dragBefore;
+        g_selected = 0; g_editing = 0; g_drag = {}; ++g_editRevision;
+        g_undo.clear();
+        g_undoStamps.clear();
+        if (!EffectsPersistence_Keep("effects"))
+            g_scene = Scene{};
+        // Keep-on leaves the previous scene in memory until the autosave replaces it.
+        // Either way dynamic lighting stays off across the demo change; the restore
+        // path disarms the saved switch again after it copies the saved values in.
+        HoldRestoredPasses(g_scene.climate, g_scene.weather.type, g_scene.held);
+        MvmDebugLog_LinefAlways("environment.level", "cleared=%d mapBinding=%s relighting=0",
+                                !EffectsPersistence_Keep("effects"), g_scene.map.c_str());
+    }
+    // Drain any queued autosave of the previous map without holding g_mutex so a same-map reload
+    // sees its latest file on disk, and release the old collision grid.
+    AsyncDurableWriter_Flush(250);
+    g_suppressMapDataDemand = true;
+    MapCollisionGrid_Pump();
+    g_suppressMapDataDemand = false;
 }
 void SetRenderStatus(const char *status, bool drawn) {
     std::lock_guard<std::mutex> lock(g_statusMutex);
@@ -1080,9 +1349,34 @@ void CaptureFirstPersonHead(Frame &f) {
     }
 }
 } // namespace
-// SEH-guarded and index-scanned for the same reason the cosmetics code is: a stale entity in the
-// list must read as "no actor", not take the render thread down. Failing to find anyone is not an
-// error -- nothing is excluded.
+static void AppendCoatingPawn(Frame &f, int i, CEntityInstance *ent) {
+    if (!ent || !ent->IsPlayerPawn())
+        return;
+    if (ent->GetHealth() == 0) {
+        FallenBody body;
+        body.entity = i;
+        if ((int)f.fallen.size() < Frame::kMaxActors && ReadFallen(ent, body.bones)) f.fallen.push_back(body);
+        return;
+    }
+    if ((int)f.actors.size() >= Frame::kMaxActors)
+        return;
+    float x = 0, y = 0, z = 0;
+    ent->GetOrigin(x, y, z);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+        return;
+    CoatingActor a;
+    a.origin = {x, y, z};
+    // Body-sized: the shader's CoatingActor also rejects floor and walls, but a wider
+    // column still let the ground around the feet read as body.
+    a.radius = kCoatingBodyRadius;
+    a.entity = i;
+    ReadFeet(ent, a);
+    // The body's bones keep the coatings off it (BonesClaim) and shape its shadow on the ground fog.
+    ReadLiveBody(ent, a);
+    f.actors.push_back(a);
+}
+// SEH-guarded for the same reason the cosmetics code is: a stale entity in the list must read as
+// "no actor", not take the thread down. Failing to find anyone is not an error -- nothing is excluded.
 void CaptureCoatingActors(Frame &f) {
     f.actors.clear();
     f.fallen.clear();
@@ -1094,31 +1388,18 @@ void CaptureCoatingActors(Frame &f) {
         c[CL_groundFog] > 0);
     if (!weatherNeedsActors && !Heatmap::Enabled()) return;
     __try {
-        const int highest = GetHighestEntityIndex();
-        for (int i = 1; i <= highest && (int)f.actors.size() < Frame::kMaxActors; ++i) {
-            CEntityInstance *ent = CosmeticEntFromIndex(i);
-            if (!ent || !ent->IsPlayerPawn())
-                continue;
-            if (ent->GetHealth() == 0) {
-                FallenBody body;
-                body.entity = i;
-                if ((int)f.fallen.size() < Frame::kMaxActors && ReadFallen(ent, body.bones)) f.fallen.push_back(body);
-                continue;
+        if (AfxEntityRegistry_Ready()) {
+            const auto &pawns = AfxEntityRegistry_PlayerPawns();
+            for (size_t k = 0; k < pawns.size(); ++k) {
+                if ((int)f.actors.size() >= Frame::kMaxActors && (int)f.fallen.size() >= Frame::kMaxActors)
+                    break;
+                CEntityInstance *ent = AfxResolveTrackedEntity(pawns[k]);
+                if (ent) AppendCoatingPawn(f, pawns[k].index, ent);
             }
-            float x = 0, y = 0, z = 0;
-            ent->GetOrigin(x, y, z);
-            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
-                continue;
-            CoatingActor a;
-            a.origin = {x, y, z};
-            // Body-sized: the shader's CoatingActor also rejects floor and walls, but a wider
-            // column still let the ground around the feet read as body.
-            a.radius = kCoatingBodyRadius;
-            a.entity = i;
-            ReadFeet(ent, a);
-            // The body's bones keep the coatings off it (BonesClaim) and shape its shadow on the ground fog.
-            ReadLiveBody(ent, a);
-            f.actors.push_back(a);
+        } else {
+            const int highest = GetHighestEntityIndex();
+            for (int i = 1; i <= highest && (int)f.actors.size() < Frame::kMaxActors; ++i)
+                AppendCoatingPawn(f, i, CosmeticEntFromIndex(i));
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         f.actors.clear();
@@ -1157,17 +1438,26 @@ void CaptureSmokeVolumes(std::vector<SmokeVolume> &out) {
     const auto &o = g_clientDllOffsets.C_SmokeGrenadeProjectile;
     if (!o.m_vSmokeDetonationPos || !o.m_bDidSmokeEffect)
         return;
-    const int highest = GetHighestEntityIndex();
-    for (int i = 1; i <= highest && (int)out.size() < Frame::kMaxSmokes; ++i) {
-        CEntityInstance *ent = CosmeticEntFromIndex(i);
+    auto inspect = [&](CEntityInstance *ent) {
         if (!ent)
-            continue;
+            return;
         const char *cls = ent->GetClassName();
         if (!cls || std::strcmp(cls, "smokegrenade_projectile") != 0)
-            continue;
+            return;
         SmokeVolume v;
         if (SmokeVolumeOf(ent, v))
             out.push_back(v);
+    };
+    if (AfxEntityRegistry_Ready()) {
+        for (const auto &tracked : AfxEntityRegistry_Projectiles()) {
+            if ((int)out.size() >= Frame::kMaxSmokes)
+                break;
+            inspect(AfxResolveTrackedEntity(tracked));
+        }
+    } else {
+        const int highest = GetHighestEntityIndex();
+        for (int i = 1; i <= highest && (int)out.size() < Frame::kMaxSmokes; ++i)
+            inspect(CosmeticEntFromIndex(i));
     }
 }
 // Clock evidence for the frame time (issue 135): a burst of consecutive frames every 20 seconds,
@@ -1202,7 +1492,47 @@ static void LogFrameClock(double used) {
 Frame CaptureFrame(const Matrix &projection, const Matrix &worldToClip) {
     Frame f;
     std::lock_guard<std::mutex> lock(g_mutex);
-    f.scene = AnimatedScene(g_scene);
+    f.projection = projection;
+    f.worldToClip = worldToClip;
+    g_gizmoProjection = worldToClip;
+    f.hasWorldToClip = true;
+    Matrix inverse;
+    g_cameraValid = Inverse(worldToClip, inverse);
+    Vec3 up{};
+    bool upValid = false;
+    if (g_cameraValid) {
+        Matrix inverseView = Multiply(inverse, projection);
+        g_camera = Transform(inverseView, {0, 0, 0});
+        g_forward = Normalize(Transform(inverseView, {0, 0, -1}) - g_camera);
+        g_angles = {std::asin(std::clamp(-g_forward.z, -1.f, 1.f)) / Radians(1),
+                    std::atan2(g_forward.y, g_forward.x) / Radians(1), 0};
+        g_cameraValid = Finite(g_camera) && Finite(g_forward);
+        f.camera = g_camera;
+        f.angles = g_angles;
+        up = Normalize(Transform(inverseView, {0, 1, 0}) - g_camera);
+        upValid = g_cameraValid && Finite(up);
+    }
+    auto map = CurrentMap();
+    const bool validMap = !map.empty() && map.rfind("ui/", 0) != 0 && map.rfind("ui_", 0) != 0;
+    const auto relightStatus = Relight::CaptureSceneStatus(map);
+    const bool proofWanted = !g_restoreAutosave && g_proof.enabled && g_proof.map == map && validMap;
+    f.occlusion = MapOcclusion();
+    const bool lightingReadyFast = bool(f.occlusion) && validMap && relightStatus.mapLoaded;
+    const bool relightWanted = !g_restoreAutosave && lightingReadyFast && relightStatus.enabled;
+    const bool hasTransient = !RigTransient::Read()->objects.empty() || !WorldTransient::Read()->fields.empty();
+    const bool mightBeSceneActive = !g_restoreAutosave && validMap && (g_scene.enabled || hasTransient) &&
+                                    (g_scene.map.empty() || g_scene.map == map);
+    if (!mightBeSceneActive && !proofWanted && !relightWanted) {
+        AutoExposure_SetEnvironment(false, 0.f);
+        SetVfxConsumersActive(false);
+        f.generation = g_sceneGeneration;
+        f.active = false;
+        if (!g_MirvTime.GetFractionalDemoTime(f.time))
+            f.time = g_MirvTime.curtime_get();
+        if (Heatmap::Enabled()) CaptureCoatingActors(f);
+        return f;
+    }
+    f.scene = hasTransient ? AnimatedScene(g_scene) : g_scene;
     // Same-map reloads retain authored state, but must render the native world
     // during the buffer instead of immediately reusing the previous scene.
     if (g_restoreAutosave) f.scene = Scene{};
@@ -1212,38 +1542,44 @@ Frame CaptureFrame(const Matrix &projection, const Matrix &worldToClip) {
         f.scene.objects.erase(std::remove_if(f.scene.objects.begin(), f.scene.objects.end(),
             [](const Object &o) { return !o.render; }), f.scene.objects.end());
     f.generation = g_sceneGeneration;
-    f.occlusion = MapOcclusion();
-    auto map = CurrentMap();
-    f.proof=g_proof;f.proof.enabled=g_proof.enabled&&g_proof.map==map;
-    f.relight=Relight::CaptureScene(map);
-    {
-        // The exposure CS2's tonemapper applies this frame: a pinned one (Night mode, the Exposure
-        // slider), else our adaptation's, else CS2's own adaptation as its per-view constants carry
-        // it (NativeExposureScale). Unknown (0) keeps every authored range.
-        const float pinned=NightMode_Exposure();
-        float exposure=pinned!=kExposureAuto?pinned:AutoExposure_CurrentScale();
-        if(!(exposure>0))exposure=NativeExposureScale();
-        f.relight.visibleRadiance=Relight::VisibleRadianceCutoff(f.relight.reach,exposure);
-        // Never inside the visible reach: shadows always cover every light that is drawn.
-        f.relight.shadowRadiance=f.relight.shadowReach>0?
-            Relight::VisibleRadianceCutoff((std::max)(f.relight.shadowReach,f.relight.reach),exposure):0.f;
+    f.proof=g_proof;f.proof.enabled=proofWanted;
+    const bool sceneActive=!g_restoreAutosave && validMap && f.scene.enabled&&(f.scene.map.empty()||f.scene.map==map);
+    const bool relightingOn=sceneActive && EffectiveClimate(f.scene.climate)[CL_relighting]>.5f;
+    if (!sceneActive && !proofWanted && !relightWanted) {
+        AutoExposure_SetEnvironment(false, 0.f);
+        SetVfxConsumersActive(false);
+        f.active = false;
+        if (!g_MirvTime.GetFractionalDemoTime(f.time))
+            f.time = g_MirvTime.curtime_get();
+        if (Heatmap::Enabled()) CaptureCoatingActors(f);
+        return f;
+    }
+    // Capture full Relight::Scene only when relighting/proof/scene lighting actually needs it.
+    if (relightWanted || (sceneActive && lightingReadyFast) || proofWanted) {
+        f.relight=Relight::CaptureScene(map);
+        {
+            // The exposure CS2's tonemapper applies this frame: a pinned one (Night mode, the Exposure
+            // slider), else our adaptation's, else CS2's own adaptation as its per-view constants carry
+            // it (NativeExposureScale). Unknown (0) keeps every authored range.
+            const float pinned=NightMode_Exposure();
+            float exposure=pinned!=kExposureAuto?pinned:AutoExposure_CurrentScale();
+            if(!(exposure>0))exposure=NativeExposureScale();
+            f.relight.visibleRadiance=Relight::VisibleRadianceCutoff(f.relight.reach,exposure);
+            // Never inside the visible reach: shadows always cover every light that is drawn.
+            f.relight.shadowRadiance=f.relight.shadowReach>0?
+                Relight::VisibleRadianceCutoff((std::max)(f.relight.shadowReach,f.relight.reach),exposure):0.f;
+        }
     }
     if (g_restoreAutosave) { f.relight.enabled = false; f.proof.enabled = false; }
-    const bool sceneActive=f.scene.enabled&&(f.scene.map.empty()||f.scene.map==map);
     const bool lightingReady=Relight::MapLightingReady(f.relight,map,bool(f.occlusion));
     if(!lightingReady)f.relight.enabled=false;
-    // Only the Lighting switch hands the map's lighting to the Environment. Weather, fog, sky or
-    // grading alone keep CS2's own lighting: applying the Environment's sun, sky light and bounce
-    // whenever the pass was on is what made switching on Weather "turn on the sky lighting and GI"
-    // (user report, 2026-10-09). Same rule as the engine-side takeover in RunMainThreadFrame.
-    const bool relightingOn=EffectiveClimate(f.scene.climate)[CL_relighting]>.5f;
     // The Environment's own auto exposure: only while its lighting has the map (see AutoExposure.h).
     AutoExposure_SetEnvironment(sceneActive&&lightingReady&&relightingOn&&f.scene.climate[CL_autoExposure]>.5f,f.scene.climate[CL_exposureBias]);
     if(sceneActive){
         if(lightingReady&&relightingOn){
-            const auto authored=f.relight;
+            const auto authoredTerms=Relight::CaptureDaylightTerms(f.relight);
             Relight::ApplyEnvironmentLighting(f.relight,f.scene.climate,f.scene.world);
-            f.bakedDaylight=Relight::DaylightEnergyRatio(authored,f.relight);
+            f.bakedDaylight=Relight::DaylightEnergyRatio(authoredTerms,f.relight);
         }
         else if(f.relight.enabled)Relight::ApplyGlobalLighting(f.relight,f.scene.world);
         // The native material path now owns all illumination. The differential
@@ -1255,31 +1591,13 @@ Frame CaptureFrame(const Matrix &projection, const Matrix &worldToClip) {
         f.scene.climate[CL_worldGi]=0;
     }
     else if(f.relight.enabled)Relight::ApplyGlobalLighting(f.relight,f.scene.world);
-    Relight::ApplyLightChoices(f.relight);
-    f.active = (sceneActive||f.proof.enabled||f.relight.enabled) && !map.empty() &&
-               map.rfind("ui/", 0) != 0 && map.rfind("ui_", 0) != 0;
+    if (f.relight.enabled || !f.relight.lights.empty()) Relight::ApplyLightChoices(f.relight);
+    f.active = (sceneActive||f.proof.enabled||f.relight.enabled) && validMap;
     // Relight is independent of saved Environment enablement. An inactive or other-map
     // Environment scene must not contribute objects/weather just because Relight runs.
     if(!sceneActive&&(f.proof.enabled||f.relight.enabled))f.scene=Scene{};
-    f.projection = projection;
-    f.worldToClip = worldToClip;
-    g_gizmoProjection = worldToClip;
-    f.hasWorldToClip = true;
-    Matrix inverse;
-    g_cameraValid = Inverse(worldToClip, inverse);
-    if (g_cameraValid) {
-        Matrix inverseView = Multiply(inverse, projection);
-        g_camera = Transform(inverseView, {0, 0, 0});
-        g_forward = Normalize(Transform(inverseView, {0, 0, -1}) - g_camera);
-        g_angles = {std::asin(std::clamp(-g_forward.z, -1.f, 1.f)) / Radians(1),
-                    std::atan2(g_forward.y, g_forward.x) / Radians(1), 0};
-        g_cameraValid = Finite(g_camera) && Finite(g_forward);
-        f.camera = g_camera;
-        f.angles = g_angles;
-        const Vec3 up = Normalize(Transform(inverseView, {0, 1, 0}) - g_camera);
-        if (g_cameraValid && Finite(up))
-            RideFrameView(f.scene.objects, *RigTransient::Read(), g_camera, g_forward, up);
-    }
+    if (upValid && !f.scene.objects.empty())
+        RideFrameView(f.scene.objects, *RigTransient::Read(), g_camera, g_forward, up);
     if (!g_cameraValid)
         f.active = false;
     // The FRACTIONAL demo time: whole-tick time held precipitation, storm flashes and light cues
@@ -1315,20 +1633,32 @@ Frame CaptureFrame(const Matrix &projection, const Matrix &worldToClip) {
     }
     CaptureVfxLights(f.relight,f.time,map,f.active);
     CaptureCoatingActors(f);
-    CaptureFirstPersonHead(f);
-    if (f.active)
+    if (f.active && (f.relight.enabled || f.proof.enabled))
+        CaptureFirstPersonHead(f);
+    const auto &cl = f.scene.climate;
+    const bool hasProps = std::any_of(f.scene.objects.begin(), f.scene.objects.end(),
+        [](const Object &o) { return o.enabled && o.IsProp() && o.cameraVisible; });
+    // Relighting takes the sun out of CS2's own smoke and lights the clouds itself, so without this
+    // list (PrepareSmokeInputs) a relit smoke is a flat, sunless shape.
+    const bool smokeConsumer = f.relight.enabled || cl[CL_fogDensity] > 0 || cl[CL_groundFog] > 0 || cl[CL_gusts] > 0 ||
+        cl[CL_snow] > 0 || cl[CL_sand] > 0 || cl[CL_wet] > 0 || cl[CL_puddles] > 0 ||
+        (f.scene.weather.type > 0 && f.scene.weather.count > 0) || hasProps ||
+        cl[CL_tumbleweeds] > 0 || SmokeDebugView();
+    if (f.active && smokeConsumer)
         CaptureSmokeVolumes(f.smokes);
     f.snowHeat.clear();
     const bool snowLies = f.scene.climate[CL_snow] > 0 && f.scene.climate[CL_snow] >= f.scene.climate[CL_sand];
     const bool sandLies = f.scene.climate[CL_sand] > 0 && f.scene.climate[CL_sand] > f.scene.climate[CL_snow];
+    const bool groundFog = f.active && f.scene.climate[CL_groundFog] > 0;
+    const std::vector<VfxBlast> vfxBlasts =
+        (f.active && (snowLies || sandLies || groundFog)) ? CaptureVfxBlasts(f.time) : std::vector<VfxBlast>{};
     if (f.active && (snowLies || sandLies)) {
         // Every flame melts the snow round it, on the floor it burns on (sand does not melt in fire).
         // Explosions throw both snow and sand clear and leave a shallow crater.
         if (snowLies)
             for (const auto &flame : CaptureBurningFires()) f.snowHeat.push_back({flame, 60.f, -1.f});
-        for (const auto &b : CaptureVfxBlasts(f.time)) f.snowHeat.push_back({b.position, 150.f, b.age});
+        for (const auto &b : vfxBlasts) f.snowHeat.push_back({b.position, 150.f, b.age});
     }
-    const bool groundFog = f.active && f.scene.climate[CL_groundFog] > 0;
     if (groundFog || (f.active && f.scene.climate[CL_fogDensity] > 0)) {
         const auto burning = CaptureMollyLightSources();
         for (const auto &s : burning) f.fogEffects.push_back({s.position, !strcmp(s.kind, "vfx:fire") ? kGroundFogFireRadius : 48.f});
@@ -1337,7 +1667,7 @@ Frame CaptureFrame(const Matrix &projection, const Matrix &worldToClip) {
         KeepNearestFogEffects(f.fogEffects, f.camera);
         if (groundFog) {
             // What moves the ground fog: blasts push it, fires and smokes hold it back.
-            for (const auto &b : CaptureVfxBlasts(f.time)) f.fogBlasts.push_back(GroundFogExplosion(b.position, b.age));
+            for (const auto &b : vfxBlasts) f.fogBlasts.push_back(GroundFogExplosion(b.position, b.age));
             for (const auto &s : burning)
                 if (!strcmp(s.kind, "vfx:fire")) f.fogBlasts.push_back({s.position, kGroundFogFireRadius, kGroundFogFirePush});
             for (const auto &s : f.smokes) f.fogBlasts.push_back({s.center, s.radius * kGroundFogSmokeShare, 0.f});
@@ -1429,10 +1759,25 @@ void AppendStateJson(std::ostringstream &out) {
             g_message = e.what();
         }
     }
-    out << ",\"environment\":" << SerializeScene(LiveScene()) << ",\"envSelected\":" << g_selected
+    const Scene live = LiveScene();
+    static uint64_t s_cachedSceneGen = 0;
+    static uint64_t s_cachedEditRev = 0;
+    static WorldLook s_cachedWorld;
+    static bool s_cachedValid = false;
+    static std::string s_cachedSceneJson;
+    if (g_drag.active || !s_cachedValid || s_cachedSceneGen != g_sceneGeneration ||
+        s_cachedEditRev != g_editRevision ||
+        s_cachedWorld.sky != live.world.sky || s_cachedWorld.fields != live.world.fields) {
+        s_cachedSceneJson = SerializeScene(live);
+        s_cachedSceneGen = g_sceneGeneration;
+        s_cachedEditRev = g_editRevision;
+        s_cachedWorld = live.world;
+        s_cachedValid = !g_drag.active;
+    }
+    out << ",\"environment\":" << s_cachedSceneJson << ",\"envSelected\":" << g_selected
         << ",\"envMessage\":\"" << JsonBuilder::Escape(g_message) << "\",\"envSaved\":\""
         << JsonBuilder::Escape(g_savedName)
-        << "\",\"envDirty\":" << (SerializeScene(LiveScene()) != g_savedJson ? "true" : "false")
+        << "\",\"envDirty\":" << (s_cachedSceneJson != g_savedJson ? "true" : "false")
         << ",\"envUndo\":" << (!g_undo.empty() ? "true" : "false") << ",\"envMap\":\""
         << JsonBuilder::Escape(CurrentMap()) << "\"";
     auto list = [&](const char *name, const std::vector<std::string> &items) {
@@ -1472,7 +1817,6 @@ void AppendStateJson(std::ostringstream &out) {
     // The Effects > Lighting switch mirrors the climate rather than an engine cvar: baked
     // lighting is off exactly when an enabled scene asks for the lightmap substitution.
     {
-        const auto& live = LiveScene();
         const bool suppressed = live.enabled && EffectiveClimate(live.climate)[CL_bakedSuppressed] > .5f;
         out << ",\"bakedLighting\":" << (suppressed ? "false" : "true") << ",\"bakedLightingOk\":true";
     }
@@ -1546,17 +1890,14 @@ bool UndoLastEdit(std::string &error) {
 }
 namespace {
 // The tail of every committed edit, under g_mutex: the validated scene becomes the live one, and
-// the map's autosave hears about it.
+// the map's autosave hears about it on the next coalesced poll/flush (zero per-slider JSON spam).
 void AdoptValidatedScene(Scene validated) {
     g_autosaveQuiet = false; // an edit: from here the map's file follows the scene again
     g_scene = std::move(validated);
     g_restoreAutosave = false;
     ++g_sceneGeneration; SceneRig_CancelCameraRides();
-    if (IsSceneMap(CurrentMap())) {
-        Scene committed = LiveScene(); committed.map = CurrentMap();
-        if (g_autosave.map != committed.map) { FlushAutosave(true); BindAutosave(committed.map); }
-        g_autosave.Observe(SerializeScene(committed), GetTickCount64());
-    }
+    g_autosaveEditPending = true;
+    PanoramaPerf_NoteParamApplied();
 }
 } // namespace
 std::vector<ObjectSummary> ObjectSummaries() {
@@ -1582,17 +1923,16 @@ bool SetObjectRestPose(int id, const Vec3 &position, const Vec3 &angles, float f
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_drag.active) { error = "Finish the drag first"; return false; }
     if (!g_scene.map.empty() && g_scene.map != CurrentMap()) { error = "Object belongs to another map"; return false; }
-    Scene next = LiveScene();
+    Scene next = g_scene;
     auto it = std::find_if(next.objects.begin(), next.objects.end(), [&](const Object &o) { return o.id == id; });
     if (it == next.objects.end()) { error = "Object no longer exists"; return false; }
     auto wrap = [](float a) { a = std::fmod(a, 360.f); return a > 180.f ? a - 360.f : a <= -180.f ? a + 360.f : a; };
     it->position = position;
     it->angles = {wrap(angles.x), wrap(angles.y), wrap(angles.z)};
     if (it->IsCamera()) it->fov = std::clamp(fov, 1.f, 179.f);
-    Scene validated;
-    if (!ParseScene(SerializeScene(next), validated, error) || !Resolve(validated, error)) return false;
+    if (!ValidateScene(next, error)) return false;
     Remember();
-    AdoptValidatedScene(std::move(validated));
+    AdoptValidatedScene(std::move(next));
     g_message = "Scene updated.";
     MvmDebugLog_LinefAlways("environment.edit", "op=restpose id=%d pos=%.1f %.1f %.1f ang=%.1f %.1f %.1f",
         id, position.x, position.y, position.z, angles.x, angles.y, angles.z);
@@ -1618,12 +1958,11 @@ bool LoadConfigPresetScene(const std::string &bytes, std::string &error) {
             next.climate[CL_stormX] = g_camera.x; next.climate[CL_stormY] = g_camera.y; next.climate[CL_stormZ] = g_camera.z - 64;
         }
     }
-    Scene validated;
-    if (!ParseScene(SerializeScene(next), validated, error) || !Resolve(validated, error) || !PrepareWorldLook(validated.world, error))
+    if (!ValidateScene(next, error) || !Resolve(next, error) || !PrepareWorldLook(next.world, error))
         return false;
     Remember();
-    ApplyWorldLook(validated.world, "all");
-    AdoptValidatedScene(std::move(validated));
+    ApplyWorldLook(next.world, "all");
+    AdoptValidatedScene(std::move(next));
     g_selected = 0;
     g_message = "Config preset loaded.";
     return true;
@@ -1717,7 +2056,7 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                 " environment weather wind <speed> <direction-degrees>\n"
                 " environment reset [all|lighting|sky|atmosphere|weather|props]\n"
                 " environment weather clear|rain|snow|ash|sand|sandstorm|storm|embers|motes|smoke\n"
-                " environment rainview on|off|toggle - weather cover view (grey open sky, green reached, blue sheltered)\n"
+                " environment rainview on|2|off|toggle - weather cover view (grey open sky, green reached, blue sheltered); 2 = what the drifts read\n"
                 " environment footview on|off|toggle - feet as read (green down, red lifted) and a ring at each footfall\n"
                 " environment coverplan <file.ppm> - the walkable floor from above, coloured by weather cover\n"
                 " environment look clear|storm|winter|sunset|night|sandstorm; climate <field> <value>\n"
@@ -1878,8 +2217,8 @@ void RunCommand(advancedfx::ICommandArgs *args) {
             // Debug: what reaches each surface (WeatherCover). Grey = open sky, green = open air under cover,
             // dark blue = sheltered; doorways and arches facing the wind show the graded fringe.
             const std::string v = argc > 3 ? arg(3) : "toggle";
-            SetRainExposureView(v == "on" || v == "1" || (v == "toggle" && !RainExposureView()));
-            g_message = RainExposureView() ? "Weather cover view on (grey open sky, green reached under cover, dark blue sheltered)" : "Rain exposure view off";
+            SetRainExposureView(v == "2" ? 2 : v == "on" || v == "1" || (v == "toggle" && !RainExposureView()) ? 1 : 0);
+            g_message = RainExposureView() == 2 ? "Drift view on (teal narrow sky, orange near a wall, purple in a corner)" : RainExposureView() ?"Weather cover view on (grey open sky, green reached under cover, dark blue sheltered)" : "Rain exposure view off";
             return;
         }
         if (op == "footview") {
@@ -1957,6 +2296,8 @@ void RunCommand(advancedfx::ICommandArgs *args) {
         }
         if (op == "reload-geometry") {
             required(3);
+            g_cacheCheckValid = false;
+            g_mapDataDemandMap = CurrentMap();
             ReloadMapOcclusion();
             g_message = "Reloading map data";
             return;
@@ -2043,7 +2384,10 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                 }
             }
         }
-        Scene next = LiveScene();
+        const bool needsWorldLook = (op == "reset" || op == "load");
+        const bool needsResolve = (op == "reset" || op == "load" || op == "add" || op == "remove" ||
+                                   op == "duplicate" || op == "texture");
+        Scene next = needsWorldLook ? LiveScene() : g_scene;
         std::string resetPage = "all";
         int nextSelected = g_selected;
         if (op == "on" || op == "off") {
@@ -2340,6 +2684,9 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                 next.climate[CL_stormX]=g_camera.x;next.climate[CL_stormY]=g_camera.y;next.climate[CL_stormZ]=g_camera.z-64;
             }
             next.climate.values[field] = float(n);
+            // Without the climate the relit map has no sun (EffectiveClimate): the editor's switches turn it
+            // on first, so the typed command does too.
+            if (field == CL_relighting && n > 0.5) next.climate[CL_enabled] = 1.0f;
             if (field == CL_alyxFog && n > 0.5) {
                 if (next.climate[CL_fogDensity] <= 1e-4f) {
                     next.climate[CL_fogDensity] = 0.45f;
@@ -2657,17 +3004,16 @@ void RunCommand(advancedfx::ICommandArgs *args) {
         } else
             throw std::runtime_error("Unknown operation; use environment help");
         std::string error;
-        Scene validated;
-        if (!ParseScene(SerializeScene(next), validated, error) || !Resolve(validated, error))
+        if (!ValidateScene(next, error) || (needsResolve && !Resolve(next, error)))
             throw std::runtime_error(error);
-        if ((op == "load" || op == "reset") && !PrepareWorldLook(validated.world, error))
+        if ((op == "load" || op == "reset") && !PrepareWorldLook(next.world, error))
             throw std::runtime_error(error);
         Remember();
         if (op == "load" || op == "reset") {
-            ApplyWorldLook(validated.world, op == "reset" ? resetPage : "all");
+            ApplyWorldLook(next.world, op == "reset" ? resetPage : "all");
             FilmmakerSettings_AcceptCurrent();
         }
-        AdoptValidatedScene(std::move(validated));
+        AdoptValidatedScene(std::move(next));
         g_selected = nextSelected;
         if (op == "load") {
             g_savedName = arg(3);

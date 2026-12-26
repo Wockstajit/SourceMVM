@@ -68,6 +68,12 @@ self-shading and is not added to the replacement. Directional probe bands blend
 for multiple scattering, and direct shadows use filtered comparisons. Unexpected shader
 layouts retain the native program rather than applying an unverified patch.
 
+Two inputs decide whether a smoke is relit. The frame has to list the placed smokes, which it does
+whenever relighting, fog or weather is on. Every size CS2 draws the cloud at has to be taken too:
+with the camera close, that is half or quarter size, well under the 256-pixel limit other lit draws
+have. When either is missed, a cloud keeps CS2's own shader with its sun removed and looks like a
+flat grey shape. `mvm_debug` writes `environment.smoke.lighting` once a second while smokes are relit.
+
 Gunfire, HE/flash detonations and planted-bomb explosions create bounded, short-lived
 Environment lights from game events before VFX-pack selection. Suppressed firearms emit
 less light. The muzzle follows the rendered first-person attachment for the viewed pawn,

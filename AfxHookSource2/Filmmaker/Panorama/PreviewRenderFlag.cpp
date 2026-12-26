@@ -2,6 +2,7 @@
 // found it, and the scope rule: see PreviewRenderFlag.h.
 
 #include "PreviewRenderFlag.h"
+#include "PreviewPawnCache.h"
 
 #include "../Debug/MvmDebugLog.h" // MvmDebugLog_* (the mandatory runtime-diagnosis channel)
 #include "../Cosmetics/CosmeticModelSwap.h" // PawnGloveEntityIndex (the preview's hands)
@@ -26,7 +27,6 @@ namespace {
 // Client-only entities start at 0x4000; every preview pawn observed lives above it, so the periodic
 // rescan never walks the networked range. Same bounds PreviewAnimTick uses.
 constexpr int kMaxHandleIndex = 0x8000;
-constexpr int kClientOnlyBase = 0x4000;
 constexpr const char* kPreviewClass = "previewplayer";
 constexpr int kMaxPreviewPawns = 16;
 
@@ -105,13 +105,11 @@ bool WriteByteIfDifferent(CEntityInstance* ent, ptrdiff_t off, uint8_t value, bo
 	} __except (1) { return false; }
 }
 
-void Rescan() {
-	g_pawnCount = 0;
-	for (int i = kClientOnlyBase; i < kMaxHandleIndex && g_pawnCount < kMaxPreviewPawns; ++i) {
-		CEntityInstance* e = WideResolve(i);
-		if (e && IsPreviewPawn(e))
-			g_pawnIdx[g_pawnCount++] = i;
-	}
+void Rescan(bool force = false) {
+	const PreviewPawnSnapshot& snap = PreviewPawnCache_Get(force);
+	g_pawnCount = snap.count;
+	for (int i = 0; i < snap.count; ++i)
+		g_pawnIdx[i] = snap.indices[i];
 	g_gloveCount = 0;
 	for (int i = 0; i < g_pawnCount && g_gloveCount < kMaxPreviewPawns; ++i) {
 		const int glove = PawnGloveEntityIndex((unsigned char*)WideResolve(g_pawnIdx[i]));
@@ -165,7 +163,7 @@ void SetArmed(bool armed) {
 		// Release the override on whatever preview pawns still exist. They are UI-only entities and
 		// are usually destroyed with the panel, but leaving a forced render flag behind would be a
 		// state change the modal never undid.
-		Rescan();
+		Rescan(true);
 		ApplyToPawns(0);
 	}
 	if (MvmDebugLog_Active())
@@ -216,7 +214,7 @@ void PreviewRenderFlag_RunCommand(int argc, advancedfx::ICommandArgs* args, cons
 		return;
 	}
 	if (0 == _stricmp(arg, "scan")) {
-		Rescan();
+		Rescan(true);
 		advancedfx::Message("%s: preview pawns=%d\n", cmd, g_pawnCount);
 		const ptrdiff_t offInterp = g_clientDllOffsets.C_BaseEntity.m_bHasSuccessfullyInterpolated;
 		const ptrdiff_t offOverride = g_clientDllOffsets.C_BaseEntity.m_bRenderEvenWhenNotSuccessfullyInterpolated;

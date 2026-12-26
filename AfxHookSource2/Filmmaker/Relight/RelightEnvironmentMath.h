@@ -22,7 +22,8 @@ inline void ApplyGlobalLighting(Scene& out,const Environment::WorldLook& world) 
     const Vec3 tint{value("lightColor",0,255)/255,value("lightColor",1,255)/255,value("lightColor",2,255)/255};
     const float amount=(std::max)(0.f,value("lightAmount",0,1));
     out.intensity*=amount;
-    for(auto& light:out.lights)light.color={light.color.x*tint.x,light.color.y*tint.y,light.color.z*tint.z};
+    if(tint.x!=1.f||tint.y!=1.f||tint.z!=1.f)
+        for(auto& light:out.lights)light.color={light.color.x*tint.x,light.color.y*tint.y,light.color.z*tint.z};
     out.sunColor={out.sunColor.x*tint.x,out.sunColor.y*tint.y,out.sunColor.z*tint.z};
     out.sun*=amount*(std::max)(0.f,value("sunBrightness",0,1));
     if(value("skyTint",0,0)!=0)out.skyColor={out.skyColor.x*value("skyColor",0,255)/255,
@@ -129,16 +130,35 @@ inline unsigned ApplySceneObjectLights(Scene& out,const std::vector<Environment:
 // albedo has daylight painted in (the 3D skybox) are scaled by it so they dim exactly as far
 // as the relit world does. A sun-height curve alone left Vertigo's skyline about 12x brighter
 // than the foreground at night, because a night look also turns the ambient right down.
-inline float DaylightEnergyRatio(const Scene& authored,const Scene& lit) {
-    auto incident=[](const Scene& s){
-        const auto sun=SunRadiance(s);
-        const float height=(std::max)(0.f,SunDirection(s.sunAngles).z);
-        const auto sky=SkyAmbient(s,s.indirect);
+// Lightweight sun/sky snapshot for DaylightEnergyRatio without copying Scene::lights.
+struct DaylightTerms {
+    Vec3 sunAngles{}, sunColor{1, 1, 1};
+    float sunBrightness = 0, sun = 1;
+    Vec3 skyColor{.5f, .7f, 1};
+    float skyIntensity = 1, indirect = .3f;
+};
+inline DaylightTerms CaptureDaylightTerms(const Scene& s) {
+    return {s.sunAngles, s.sunColor, s.sunBrightness, s.sun, s.skyColor, s.skyIntensity, s.indirect};
+}
+inline float DaylightEnergyRatio(const DaylightTerms& authored,const Scene& lit) {
+    auto incident=[](Vec3 sunAngles,Vec3 sunColor,float sunBrightness,float sunScale,Vec3 skyColor,float skyIntensity,float indirect){
+        const float horizon=std::clamp(sunAngles.x,0.f,1.f);
+        const float visibility=horizon*horizon*(3-2*horizon);
+        const float power=(std::max)(0.f,sunBrightness)*(std::max)(0.f,sunScale)*visibility;
+        const Vec3 sun{Linear(sunColor.x)*power,Linear(sunColor.y)*power,Linear(sunColor.z)*power};
+        const float height=(std::max)(0.f,SunDirection(sunAngles).z);
+        const Vec3 sky=skyColor*((std::max)(0.f,skyIntensity)*(std::max)(0.f,indirect));
         auto luminance=[](Vec3 v){return .2126f*v.x+.7152f*v.y+.0722f*v.z;};
         return luminance(sun)*height+luminance(sky);
     };
-    const float reference=incident(authored);
+    const float reference=incident(authored.sunAngles,authored.sunColor,authored.sunBrightness,authored.sun,
+        authored.skyColor,authored.skyIntensity,authored.indirect);
     if(!(reference>1e-6f))return 1.f;
-    return std::clamp(incident(lit)/reference,0.f,1.f);
+    const float current=incident(lit.sunAngles,lit.sunColor,lit.sunBrightness,lit.sun,
+        lit.skyColor,lit.skyIntensity,lit.indirect);
+    return std::clamp(current/reference,0.f,1.f);
+}
+inline float DaylightEnergyRatio(const Scene& authored,const Scene& lit) {
+    return DaylightEnergyRatio(CaptureDaylightTerms(authored),lit);
 }
 }

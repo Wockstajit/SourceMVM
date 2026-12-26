@@ -69,6 +69,7 @@ bool SetWeight(void* entity, int index, float value);
 // looking it up by name. Negative clears it. Diagnostics only.
 void SetIndexOverride(int index);
 int  IndexOverride();
+void ClearCache();
 
 } // namespace MethodActingFlex
 } // namespace Filmmaker

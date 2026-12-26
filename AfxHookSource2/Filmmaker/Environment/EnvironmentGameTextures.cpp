@@ -120,8 +120,28 @@ struct State {
     ComPtr<ID3D11ShaderResourceView> color, normal, height, droplets;
     std::array<SandSlot, kSandStyleCount> sand{};
     ComPtr<ID3D11SamplerState> sampler;
+    unsigned idleFrames = 0;
     std::string gameStatus = "not loaded", sandStatus = "sand not loaded";
 } g_state;
+template <typename T>
+std::vector<std::future<T>> &RetiringTexFutures() {
+    static auto *s = new std::vector<std::future<T>>();
+    return *s;
+}
+template <typename T>
+void RetireTexFuture(std::future<T> &f) {
+    if (f.valid()) RetiringTexFutures<T>().push_back(std::move(f));
+    auto &vec = RetiringTexFutures<T>();
+    for (size_t i = 0; i < vec.size();) {
+        if (vec[i].wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            try { vec[i].get(); } catch (...) {}
+            vec[i] = std::move(vec.back());
+            vec.pop_back();
+        } else {
+            ++i;
+        }
+    }
+}
 // The console reads the status on the main thread.
 std::mutex g_statusLock;
 std::string g_status = "not loaded";
@@ -154,7 +174,16 @@ GameTexturesBound BindGameTextures(ID3D11Device *device, ID3D11DeviceContext *ct
                                    bool wantDroplets, int sandStyle) {
     GameTexturesBound bound;
     auto &s = g_state;
-    if (!device || !ctx || !(wantSnow || wantSand || wantDroplets)) return bound;
+    if (!device || !ctx) return bound;
+    if (!(wantSnow || wantSand || wantDroplets)) {
+        constexpr unsigned kIdleReleaseFrames = 300;
+        if (s.device && ++s.idleFrames == kIdleReleaseFrames) {
+            ReleaseGameTextures();
+            MvmDebugLog_LinefAlways("environment.gametextures", "released unused game/sand textures after %u idle frames", kIdleReleaseFrames);
+        }
+        return bound;
+    }
+    s.idleFrames = 0;
     if (s.device.Get() != device) {
         ReleaseGameTextures();
         s.device = device;
@@ -220,9 +249,21 @@ GameTexturesBound BindGameTextures(ID3D11Device *device, ID3D11DeviceContext *ct
     }
     const SandSlot *activeSand = nullptr;
     if (wantSand && s.sampler) {
-        if (s.sand[size_t(style)].Ready())
+        if (s.sand[size_t(style)].Ready()) {
             activeSand = &s.sand[size_t(style)];
-        else if (s.sand[0].Ready())
+            // Evict inactive sand styles once the requested style is ready (keep at most 1 style resident).
+            bool evicted = false;
+            for (int j = 0; j < kSandStyleCount; ++j) {
+                if (j == style) continue;
+                auto &other = s.sand[size_t(j)];
+                if (other.color || other.normal || other.height) {
+                    RetireTexFuture(other.pending);
+                    other = SandSlot{};
+                    evicted = true;
+                }
+            }
+            if (evicted) RefreshSandStatus();
+        } else if (s.sand[0].Ready())
             activeSand = &s.sand[0];
         else
             for (const auto &slot : s.sand)
@@ -251,10 +292,9 @@ std::string GameTexturesStatus() {
 
 void ReleaseGameTextures() {
     auto &s = g_state;
-    // A read in flight finishes on its own; its result is simply not used by a new device.
-    if (s.pending.valid()) s.pending.wait();
-    for (auto &slot : s.sand)
-        if (slot.pending.valid()) slot.pending.wait();
+    // Retire any in-flight reads non-blockingly so device changes/idle eviction never stall the render thread.
+    RetireTexFuture(s.pending);
+    for (auto &slot : s.sand) RetireTexFuture(slot.pending);
     s = State{};
     SetStatus();
 }

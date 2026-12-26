@@ -53,14 +53,6 @@ constexpr const char* kLightDirectionBuildPattern =
 	"48 89 5c 24 08 48 89 74 24 10 57 48 83 ec 20 "
 	"80 ba 03 02 00 00 00 49 8b f8 48 8b da 48 8b f1";
 
-// Parent shadow-record builder. This is the function that gates the helper above on
-// lb_allow_shadow_rotation and the light's material/shadow flags. It is diagnostic-only:
-// keeping the mutation at the smaller helper means the parent can be observed without
-// touching its large stack frame or persistent scene-light object.
-constexpr const char* kShadowBuildParentPattern =
-	"48 89 54 24 10 55 41 54 41 56 48 8d ac 24 ?? ?? ?? ?? "
-	"48 81 ec ?? ?? ?? ?? 48 8b 05 ?? ?? ?? ?? 4d 8b f0 4c 8b e1";
-
 // Offsets into the scene light object (arg2). Read straight out of the disassembly.
 constexpr std::ptrdiff_t kOffColorR = 0xE4;
 constexpr std::ptrdiff_t kOffColorG = 0xE8;
@@ -135,8 +127,6 @@ typedef void* (__fastcall* LightSubmit_t)(void* a1, void* lightObject, void* a3)
 LightSubmit_t g_original = nullptr;
 typedef void (__fastcall* LightDirectionBuild_t)(void* sceneSystem, void* buildRecord, void* source);
 LightDirectionBuild_t g_originalDirectionBuild = nullptr;
-typedef void (__fastcall* ShadowBuildParent_t)(void* sceneSystem, void* sourceId, void* source, void* unused);
-ShadowBuildParent_t g_originalShadowBuildParent = nullptr;
 
 std::string g_unavailableReason;
 bool g_installed = false;
@@ -164,6 +154,9 @@ std::atomic<unsigned long long> g_persistentRotationWrites{ 0 };
 struct TrackedLightDirection {
 	SunRotationMath::Vec3 base{};
 	SunRotationMath::Vec3 written{};
+	SunRotationMath::Vec3 lastRef{};
+	float lastYaw = NAN;
+	float lastPitch = NAN;
 	bool hasWritten = false;
 };
 // Entries are never dropped before the next map: a light can sit unsubmitted (culled, dormant) for
@@ -191,36 +184,162 @@ SOURCESDK::CS2::ConVarHandle g_rotationHandle;
 // the engine-authored channels by the tint. Neither mode can add HDR energy or create glow.
 std::atomic<bool> g_uniform{ true };
 
-bool AnyColorOverride() {
-	return g_environmentSunSuppressed.load(std::memory_order_relaxed) || !g_sceneLightsEnabled.load(std::memory_order_relaxed) || (float(WorldTransient::Number("lightAmount", g_amount.load(std::memory_order_relaxed), 0)) > 0.0f
-		&& (float(WorldTransient::Number("lightColor", g_tintR.load(), 0)) != 255 || float(WorldTransient::Number("lightColor", g_tintG.load(), 1)) != 255 || float(WorldTransient::Number("lightColor", g_tintB.load(), 2)) != 255));
-}
-bool AnyRotation() { return float(WorldTransient::Number("lightDirection", g_yaw.load(), 0)) != 0.0f || float(WorldTransient::Number("lightDirection", g_pitch.load(), 1)) != 0.0f; }
-bool AnyOverride() { return AnyColorOverride() || AnyRotation(); }
-// The submit hook asks this once per light: six string-keyed WorldTransient lookups each time.
-// The answer only changes when a setting does, so it is worked out once per presented frame.
-bool AnyOverrideThisFrame() {
-	static std::atomic<unsigned long long> s_frame{ ~0ull };
-	static std::atomic<bool> s_value{ false };
-	const unsigned long long frame = RenderCompletedPresents();
-	if (s_frame.load(std::memory_order_acquire) != frame) {
-		s_value.store(AnyOverride(), std::memory_order_relaxed);
-		s_frame.store(frame, std::memory_order_release);
-	}
-	return s_value.load(std::memory_order_relaxed);
-}
-
-bool RotationObjectTracked(void* object) {
-	if (g_rotationTracked.load(std::memory_order_relaxed) == 0) return false;
-	std::lock_guard<std::mutex> lock(g_rotationObjectMutex);
-	return g_rotationObjectBases.find(object) != g_rotationObjectBases.end();
-}
-
 float SrgbByteToLinear(int value) {
 	const float srgb = (float)value / 255.0f;
 	return srgb <= 0.04045f
 		? srgb / 12.92f
 		: powf((srgb + 0.055f) / 1.055f, 2.4f);
+}
+
+struct LightFrameSnapshot {
+	bool anyOverride = false;
+	bool anyColor = false;
+	bool anyRotation = false;
+	bool envSunSuppressed = false;
+	bool sceneLightsEnabled = true;
+	bool uniform = true;
+	int tintR = 255, tintG = 255, tintB = 255;
+	float amount = 1.0f;
+	float linearR = 1.0f, linearG = 1.0f, linearB = 1.0f;
+	float yaw = 0.0f, pitch = 0.0f;
+};
+
+struct AtomicLightFrameSnapshot {
+	std::atomic<bool> anyOverride{ false };
+	std::atomic<bool> anyColor{ false };
+	std::atomic<bool> anyRotation{ false };
+	std::atomic<bool> envSunSuppressed{ false };
+	std::atomic<bool> sceneLightsEnabled{ true };
+	std::atomic<bool> uniform{ true };
+	std::atomic<int> tintR{ 255 }, tintG{ 255 }, tintB{ 255 };
+	std::atomic<float> amount{ 1.0f };
+	std::atomic<float> linearR{ 1.0f }, linearG{ 1.0f }, linearB{ 1.0f };
+	std::atomic<float> yaw{ 0.0f }, pitch{ 0.0f };
+
+	void StoreRelaxed(const LightFrameSnapshot& s) noexcept {
+		anyOverride.store(s.anyOverride, std::memory_order_relaxed);
+		anyColor.store(s.anyColor, std::memory_order_relaxed);
+		anyRotation.store(s.anyRotation, std::memory_order_relaxed);
+		envSunSuppressed.store(s.envSunSuppressed, std::memory_order_relaxed);
+		sceneLightsEnabled.store(s.sceneLightsEnabled, std::memory_order_relaxed);
+		uniform.store(s.uniform, std::memory_order_relaxed);
+		tintR.store(s.tintR, std::memory_order_relaxed);
+		tintG.store(s.tintG, std::memory_order_relaxed);
+		tintB.store(s.tintB, std::memory_order_relaxed);
+		amount.store(s.amount, std::memory_order_relaxed);
+		linearR.store(s.linearR, std::memory_order_relaxed);
+		linearG.store(s.linearG, std::memory_order_relaxed);
+		linearB.store(s.linearB, std::memory_order_relaxed);
+		yaw.store(s.yaw, std::memory_order_relaxed);
+		pitch.store(s.pitch, std::memory_order_relaxed);
+	}
+
+	LightFrameSnapshot LoadRelaxed() const noexcept {
+		LightFrameSnapshot s;
+		s.anyOverride = anyOverride.load(std::memory_order_relaxed);
+		s.anyColor = anyColor.load(std::memory_order_relaxed);
+		s.anyRotation = anyRotation.load(std::memory_order_relaxed);
+		s.envSunSuppressed = envSunSuppressed.load(std::memory_order_relaxed);
+		s.sceneLightsEnabled = sceneLightsEnabled.load(std::memory_order_relaxed);
+		s.uniform = uniform.load(std::memory_order_relaxed);
+		s.tintR = tintR.load(std::memory_order_relaxed);
+		s.tintG = tintG.load(std::memory_order_relaxed);
+		s.tintB = tintB.load(std::memory_order_relaxed);
+		s.amount = amount.load(std::memory_order_relaxed);
+		s.linearR = linearR.load(std::memory_order_relaxed);
+		s.linearG = linearG.load(std::memory_order_relaxed);
+		s.linearB = linearB.load(std::memory_order_relaxed);
+		s.yaw = yaw.load(std::memory_order_relaxed);
+		s.pitch = pitch.load(std::memory_order_relaxed);
+		return s;
+	}
+};
+
+struct LightFrameCacheState {
+	std::atomic<unsigned long long> frame{ ~0ull };
+	std::atomic<unsigned long long> version{ 1ull };
+	std::atomic<unsigned long long> cachedVersion{ 0ull };
+	std::atomic<uint64_t> cachedTransientSeq{ ~0ull };
+	std::atomic<uint64_t> seq{ 0ull };
+	std::mutex buildMutex;
+	AtomicLightFrameSnapshot data{};
+} g_frameCache;
+
+void InvalidateLightFrameCache() {
+	g_frameCache.version.fetch_add(1ull, std::memory_order_release);
+}
+
+LightFrameSnapshot ResolveLightFrameNow() {
+	LightFrameSnapshot s;
+	s.envSunSuppressed = g_environmentSunSuppressed.load(std::memory_order_relaxed);
+	s.sceneLightsEnabled = g_sceneLightsEnabled.load(std::memory_order_relaxed);
+	s.amount = float(WorldTransient::Number("lightAmount", g_amount.load(std::memory_order_relaxed), 0));
+	s.tintR = (int)float(WorldTransient::Number("lightColor", g_tintR.load(std::memory_order_relaxed), 0));
+	s.tintG = (int)float(WorldTransient::Number("lightColor", g_tintG.load(std::memory_order_relaxed), 1));
+	s.tintB = (int)float(WorldTransient::Number("lightColor", g_tintB.load(std::memory_order_relaxed), 2));
+	s.uniform = float(WorldTransient::Number("lightUniform", g_uniform.load(std::memory_order_relaxed), 0)) != 0.0f;
+	s.yaw = float(WorldTransient::Number("lightDirection", g_yaw.load(std::memory_order_relaxed), 0));
+	s.pitch = float(WorldTransient::Number("lightDirection", g_pitch.load(std::memory_order_relaxed), 1));
+	s.anyColor = s.envSunSuppressed || !s.sceneLightsEnabled
+		|| (s.amount > 0.0f && (s.tintR != 255 || s.tintG != 255 || s.tintB != 255));
+	s.anyRotation = (s.yaw != 0.0f || s.pitch != 0.0f);
+	s.anyOverride = s.anyColor || s.anyRotation;
+	if (s.anyColor) {
+		s.linearR = SrgbByteToLinear(s.tintR);
+		s.linearG = SrgbByteToLinear(s.tintG);
+		s.linearB = SrgbByteToLinear(s.tintB);
+	}
+	return s;
+}
+
+// Per-frame lock-free atomic seqlock snapshot: replaces 8-15 WorldTransient lookups and 3x powf per light.
+LightFrameSnapshot GetLightFrameSnapshot() {
+	const unsigned long long frame = RenderCompletedPresents();
+	const unsigned long long ver = g_frameCache.version.load(std::memory_order_acquire);
+	const uint64_t tSeq = WorldTransient::detail::flatTable.seq.load(std::memory_order_acquire);
+	if (g_frameCache.frame.load(std::memory_order_acquire) != frame
+		|| g_frameCache.cachedVersion.load(std::memory_order_acquire) != ver
+		|| (tSeq & 1ull) != 0ull
+		|| g_frameCache.cachedTransientSeq.load(std::memory_order_acquire) != tSeq) {
+		std::lock_guard<std::mutex> lock(g_frameCache.buildMutex);
+		const unsigned long long lockedVer = g_frameCache.version.load(std::memory_order_acquire);
+		const uint64_t lockedTSeq = WorldTransient::detail::flatTable.seq.load(std::memory_order_acquire);
+		if (g_frameCache.frame.load(std::memory_order_relaxed) != frame
+			|| g_frameCache.cachedVersion.load(std::memory_order_relaxed) != lockedVer
+			|| (lockedTSeq & 1ull) != 0ull
+			|| g_frameCache.cachedTransientSeq.load(std::memory_order_relaxed) != lockedTSeq) {
+			const LightFrameSnapshot next = ResolveLightFrameNow();
+			const uint64_t endTSeq = WorldTransient::detail::flatTable.seq.load(std::memory_order_acquire);
+			const uint64_t s = g_frameCache.seq.load(std::memory_order_relaxed);
+			g_frameCache.seq.store(s + 1ull, std::memory_order_relaxed);
+			std::atomic_thread_fence(std::memory_order_release);
+			g_frameCache.data.StoreRelaxed(next);
+			std::atomic_thread_fence(std::memory_order_release);
+			g_frameCache.seq.store(s + 2ull, std::memory_order_relaxed);
+			const uint64_t publishTSeq = ((lockedTSeq & 1ull) == 0ull && endTSeq == lockedTSeq) ? lockedTSeq : ~0ull;
+			g_frameCache.cachedTransientSeq.store(publishTSeq, std::memory_order_release);
+			g_frameCache.cachedVersion.store(lockedVer, std::memory_order_release);
+			g_frameCache.frame.store(frame, std::memory_order_release);
+			return next;
+		}
+	}
+	for (;;) {
+		const uint64_t s1 = g_frameCache.seq.load(std::memory_order_acquire);
+		if (s1 & 1ull) continue;
+		const LightFrameSnapshot copy = g_frameCache.data.LoadRelaxed();
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (g_frameCache.seq.load(std::memory_order_relaxed) == s1) return copy;
+	}
+}
+
+bool AnyColorOverride() { return ResolveLightFrameNow().anyColor; }
+bool AnyRotation() { return ResolveLightFrameNow().anyRotation; }
+bool AnyOverride() { return ResolveLightFrameNow().anyOverride; }
+
+bool RotationObjectTracked(void* object) {
+	if (g_rotationTracked.load(std::memory_order_relaxed) == 0) return false;
+	std::lock_guard<std::mutex> lock(g_rotationObjectMutex);
+	return g_rotationObjectBases.find(object) != g_rotationObjectBases.end();
 }
 
 std::atomic<unsigned long long> g_lightsRotated{ 0 };
@@ -361,38 +480,43 @@ static bool RotateSubmittedDirection(void* object, float yaw, float pitch,
 	SunRotationMath::Vec3* baseOut = nullptr, SunRotationMath::Vec3* rotatedOut = nullptr) {
 	SunRotationMath::Vec3 current{};
 	if (!ReadUnitDirection(object, &current)) return false;
+	std::lock_guard<std::mutex> lock(g_rotationObjectMutex);
 	SunRotationMath::Vec3 base = current;
-	{
-		std::lock_guard<std::mutex> lock(g_rotationObjectMutex);
-		auto found = g_rotationObjectBases.find(object);
-		// A field holding neither our value nor the remembered authored one belongs to a different
-		// light at a reused address (or the engine rewrote it): its current value is the authored one.
-		if (found != g_rotationObjectBases.end()) {
-			if (SunRotationMath::ClassifyTrackedDirection(current, found->second.base, found->second.written,
-				found->second.hasWritten) != SunRotationMath::TrackedDirection::Foreign)
-				base = found->second.base;
-			else
-				g_rotationForeign.fetch_add(1, std::memory_order_relaxed);
-		} else if (g_rotationObjectBases.size() >= kTrackedLightCap) {
-			// Only reached when lights are created faster than the allocator reuses addresses.
-			if (!g_trackedLightsFull.exchange(true, std::memory_order_relaxed))
-				MvmDebugLog_LinefAlways("world.light.rotation",
-					"tracked light table full (%zu): new lights stay unrotated until the next map",
-					g_rotationObjectBases.size());
-			return false;
+	auto found = g_rotationObjectBases.find(object);
+	if (found != g_rotationObjectBases.end()) {
+		const auto cls = SunRotationMath::ClassifyTrackedDirection(current, found->second.base, found->second.written,
+			found->second.hasWritten);
+		if (cls != SunRotationMath::TrackedDirection::Foreign) {
+			base = found->second.base;
+			const SunRotationMath::Vec3 ref = SunReferenceFor(base);
+			if (cls == SunRotationMath::TrackedDirection::Ours
+				&& found->second.lastYaw == yaw && found->second.lastPitch == pitch
+				&& found->second.lastRef.x == ref.x && found->second.lastRef.y == ref.y && found->second.lastRef.z == ref.z) {
+				if (baseOut) *baseOut = base;
+				if (rotatedOut) *rotatedOut = found->second.written;
+				return true;
+			}
+		} else {
+			g_rotationForeign.fetch_add(1, std::memory_order_relaxed);
 		}
+	} else if (g_rotationObjectBases.size() >= kTrackedLightCap) {
+		// Only reached when lights are created faster than the allocator reuses addresses.
+		if (!g_trackedLightsFull.exchange(true, std::memory_order_relaxed))
+			MvmDebugLog_LinefAlways("world.light.rotation",
+				"tracked light table full (%zu): new lights stay unrotated until the next map",
+				g_rotationObjectBases.size());
+		return false;
 	}
-	const SunRotationMath::Vec3 rotated = SunRotationMath::Rotate(base, yaw, pitch, SunReferenceFor(base));
+	const SunRotationMath::Vec3 ref = SunReferenceFor(base);
+	const SunRotationMath::Vec3 rotated = SunRotationMath::Rotate(base, yaw, pitch, ref);
 	if (baseOut) *baseOut = base;
 	if (rotatedOut) *rotatedOut = rotated;
-	const bool wrote = WriteUnitDirection(object, rotated);
-	std::lock_guard<std::mutex> lock(g_rotationObjectMutex);
-	if (!wrote) {
-		g_rotationObjectBases.erase(object);
+	if (!WriteUnitDirection(object, rotated)) {
+		if (found != g_rotationObjectBases.end()) g_rotationObjectBases.erase(found);
 		g_rotationTracked.store(g_rotationObjectBases.size(), std::memory_order_relaxed);
 		return false;
 	}
-	g_rotationObjectBases[object] = { base, rotated, true };
+	g_rotationObjectBases[object] = { base, rotated, ref, yaw, pitch, true };
 	g_rotationTracked.store(g_rotationObjectBases.size(), std::memory_order_relaxed);
 	return true;
 }
@@ -436,37 +560,28 @@ void* __fastcall new_LightSubmit(void* a1, void* lightObject, void* a3) {
 	unsigned char bakedIndex = 0xFF;
 	unsigned char lightType = 0xFF;
 	unsigned char bakedFlag = 0xFF;
-	if (!SehReadBakedIndexFields(lightBytes, &bakedIndex, &lightType, &bakedFlag)) {
-		bakedIndex = lightType = bakedFlag = 0xFE;
+	bool readBakedFields = false;
+	if (g_bakedIndexLog.load(std::memory_order_relaxed) && MvmDebugLog_Active()) {
+		if (!SehReadBakedIndexFields(lightBytes, &bakedIndex, &lightType, &bakedFlag)) {
+			bakedIndex = lightType = bakedFlag = 0xFE;
+		}
+		readBakedFields = true;
+		static std::mutex seenMutex;
+		static std::unordered_map<void*, unsigned> seen;
+		std::lock_guard<std::mutex> lock(seenMutex);
+		const unsigned signature = unsigned(lightType) | (unsigned(bakedIndex) << 8) | (unsigned(bakedFlag) << 16);
+		auto found = seen.find(lightObject);
+		if (seen.size() < 2048 && (found == seen.end() || found->second != signature)) {
+			seen[lightObject] = signature;
+			MvmDebugLog_LinefAlways("world.light.bakedindex",
+				"object=%p typeOffset=0x%zx type=%u indexOffset=0x%zx index=%u flag=%u rgb=(%.4f %.4f %.4f)",
+				lightObject, size_t(kOffLightTypeByte), unsigned(lightType), size_t(kOffBakedShadowIndex), unsigned(bakedIndex), unsigned(bakedFlag),
+				*(float*)(lightBytes+kOffColorR), *(float*)(lightBytes+kOffColorG), *(float*)(lightBytes+kOffColorB));
+		}
 	}
-    if (g_bakedIndexLog.load(std::memory_order_relaxed) && MvmDebugLog_Active()) {
-        static std::mutex seenMutex;
-        static std::unordered_map<void*, unsigned> seen;
-        std::lock_guard<std::mutex> lock(seenMutex);
-        const unsigned signature = unsigned(lightType) | (unsigned(bakedIndex) << 8) | (unsigned(bakedFlag) << 16);
-        auto found = seen.find(lightObject);
-        if (seen.size() < 2048 && (found == seen.end() || found->second != signature)) {
-            seen[lightObject] = signature;
-            MvmDebugLog_LinefAlways("world.light.bakedindex",
-                "object=%p typeOffset=0x%zx type=%u indexOffset=0x%zx index=%u flag=%u rgb=(%.4f %.4f %.4f)",
-                lightObject, size_t(kOffLightTypeByte), unsigned(lightType), size_t(kOffBakedShadowIndex), unsigned(bakedIndex), unsigned(bakedFlag),
-                *(float*)(lightBytes+kOffColorR), *(float*)(lightBytes+kOffColorG), *(float*)(lightBytes+kOffColorB));
-        }
-    }
 	const bool rotationTracked = RotationObjectTracked(lightObject);
-	if (!AnyOverrideThisFrame() && !rotationTracked) return g_original(a1, lightObject, a3);
-
-	const float amount = float(WorldTransient::Number("lightAmount", g_amount.load(std::memory_order_relaxed), 0));
-	const int tintR = float(WorldTransient::Number("lightColor", g_tintR.load(std::memory_order_relaxed), 0));
-	const int tintG = float(WorldTransient::Number("lightColor", g_tintG.load(std::memory_order_relaxed), 1));
-	const int tintB = float(WorldTransient::Number("lightColor", g_tintB.load(std::memory_order_relaxed), 2));
-	// Panorama's picker reports display/sRGB bytes. Scene light radiance is LINEAR HDR. Treating
-	// 60 as 60/255 linear makes that channel about five times too bright and turns saturated
-	// magenta into the measured pastel pink. Primary RGB did not expose this because 0 and 255 are
-	// fixed points of both transfer functions.
-	const float linearR = SrgbByteToLinear(tintR);
-	const float linearG = SrgbByteToLinear(tintG);
-	const float linearB = SrgbByteToLinear(tintB);
+	const LightFrameSnapshot frame = GetLightFrameSnapshot();
+	if (!frame.anyOverride && !rotationTracked) return g_original(a1, lightObject, a3);
 
 	unsigned char* p = (unsigned char*)lightObject;
 	float* pr = (float*)(p + kOffColorR);
@@ -484,12 +599,16 @@ void* __fastcall new_LightSubmit(void* a1, void* lightObject, void* a3) {
 	// Saving and restoring around the original call keeps every frame relative to the map's own
 	// value, needs no per-object bookkeeping, and leaves nothing to clean up when the feature is off.
 	const float sr = *pr, sg = *pg, sb = *pb;
-	if (AnyColorOverride()) {
-		const LightTintMode mode = float(WorldTransient::Number("lightUniform", g_uniform.load(std::memory_order_relaxed), 0))
-			? LightTintMode::Uniform : LightTintMode::Filtered;
-		const bool suppressSun = lightType == 0 && g_environmentSunSuppressed.load(std::memory_order_relaxed);
-		const LightTintRgb wrote = g_sceneLightsEnabled.load(std::memory_order_relaxed) && !suppressSun ? ApplyLightTint(
-			{ sr, sg, sb }, { linearR, linearG, linearB }, amount, mode) : LightTintRgb{0,0,0};
+	if (frame.anyColor) {
+		if (!readBakedFields && frame.envSunSuppressed) {
+			if (!SehReadBakedIndexFields(lightBytes, &bakedIndex, &lightType, &bakedFlag)) {
+				bakedIndex = lightType = bakedFlag = 0xFE;
+			}
+		}
+		const LightTintMode mode = frame.uniform ? LightTintMode::Uniform : LightTintMode::Filtered;
+		const bool suppressSun = frame.envSunSuppressed && lightType == 0;
+		const LightTintRgb wrote = frame.sceneLightsEnabled && !suppressSun ? ApplyLightTint(
+			{ sr, sg, sb }, { frame.linearR, frame.linearG, frame.linearB }, frame.amount, mode) : LightTintRgb{0,0,0};
 		*pr = wrote.r; *pg = wrote.g; *pb = wrote.b;
 		if (MvmDebugLog_Active() && (lightIndex % 2048ull) == 0) {
 			MvmDebugLog_Linef("world.light.write",
@@ -497,16 +616,15 @@ void* __fastcall new_LightSubmit(void* a1, void* lightObject, void* a3) {
 				"linear=(%.4f %.4f %.4f) amount=%.3f src=(%.3f %.3f %.3f) wrote=(%.3f %.3f %.3f)",
 				(void*)p, (unsigned long long)kOffColorR, (unsigned long long)kOffColorG,
 				(unsigned long long)kOffColorB,
-				float(WorldTransient::Number("lightUniform", g_uniform.load(std::memory_order_relaxed), 0)) ? "uniform" : "filtered",
-				tintR, tintG, tintB, linearR, linearG, linearB, amount,
+				frame.uniform ? "uniform" : "filtered",
+				frame.tintR, frame.tintG, frame.tintB, frame.linearR, frame.linearG, frame.linearB, frame.amount,
 				sr, sg, sb, *pr, *pg, *pb);
 		}
 	}
 
-	if (AnyRotation()) {
+	if (frame.anyRotation) {
 		SunRotationMath::Vec3 base{}, rotated{};
-		if (RotateSubmittedDirection(lightObject, float(WorldTransient::Number("lightDirection", g_yaw.load(std::memory_order_relaxed), 0)),
-			float(WorldTransient::Number("lightDirection", g_pitch.load(std::memory_order_relaxed), 1)), &base, &rotated)) {
+		if (RotateSubmittedDirection(lightObject, frame.yaw, frame.pitch, &base, &rotated)) {
 			const unsigned long long writes = g_persistentRotationWrites.fetch_add(1, std::memory_order_relaxed) + 1;
 			if (MvmDebugLog_Active() && (writes % 256ull) == 1ull) {
 				// Toward-sun azimuth/elevation before and after: yaw must change only the azimuth,
@@ -514,15 +632,13 @@ void* __fastcall new_LightSubmit(void* a1, void* lightObject, void* a3) {
 				const SunRotationMath::SunAngles from = SunRotationMath::ReferenceAngles(base);
 				const SunRotationMath::SunAngles to = SunRotationMath::ReferenceAngles(rotated);
 				MvmDebugLog_Linef("world.light.rotation", "sun write=%llu yaw=%.1f pitch=%.1f azimuth %.1f->%.1f elevation %.1f->%.1f reference=%d",
-					writes, float(WorldTransient::Number("lightDirection", g_yaw.load(std::memory_order_relaxed), 0)),
-					float(WorldTransient::Number("lightDirection", g_pitch.load(std::memory_order_relaxed), 1)),
+					writes, frame.yaw, frame.pitch,
 					from.azimuth, to.azimuth, from.elevation, to.elevation, g_referenceValid.load(std::memory_order_relaxed) ? 1 : 0);
 			}
 			g_lightsRotated.fetch_add(1, std::memory_order_relaxed);
 			if (MvmDebugLog_Active() && writes <= 4ull) {
 				MvmDebugLog_Linef("world.light.rotation", "persistent obj=%p offset=0x%llx yaw=%.2f pitch=%.2f",
-					lightObject, (unsigned long long)kOffDirection,
-					float(WorldTransient::Number("lightDirection", g_yaw.load(std::memory_order_relaxed), 0)), float(WorldTransient::Number("lightDirection", g_pitch.load(std::memory_order_relaxed), 1)));
+					lightObject, (unsigned long long)kOffDirection, frame.yaw, frame.pitch);
 			}
 		}
 	} else if (rotationTracked) {
@@ -560,12 +676,11 @@ static bool RotateBuildDirection(void* buildRecord, float yaw, float pitch,
 void __fastcall new_LightDirectionBuild(void* sceneSystem, void* buildRecord, void* source) {
 	if (g_originalDirectionBuild) g_originalDirectionBuild(sceneSystem, buildRecord, source);
 	const unsigned long long build = g_rotationBuilds.fetch_add(1, std::memory_order_relaxed) + 1;
-	if (!AnyRotation()) return;
+	const LightFrameSnapshot frame = GetLightFrameSnapshot();
+	if (!frame.anyRotation) return;
 
 	float oldDir[3] = {}, newDir[3] = {};
-	const bool wrote = RotateBuildDirection(buildRecord,
-		float(WorldTransient::Number("lightDirection", g_yaw.load(std::memory_order_relaxed), 0)), float(WorldTransient::Number("lightDirection", g_pitch.load(std::memory_order_relaxed), 1)),
-		oldDir, newDir);
+	const bool wrote = RotateBuildDirection(buildRecord, frame.yaw, frame.pitch, oldDir, newDir);
 	if (wrote) {
 		g_lightsRotated.fetch_add(1, std::memory_order_relaxed);
 		if (MvmDebugLog_Active() && (build % 256ull) == 0) {
@@ -573,18 +688,9 @@ void __fastcall new_LightDirectionBuild(void* sceneSystem, void* buildRecord, vo
 				"build=%llu record=%p source=%p offset=0x%llx yaw=%.2f pitch=%.2f "
 				"old=(%.4f %.4f %.4f) new=(%.4f %.4f %.4f)",
 				build, buildRecord, source, (unsigned long long)kOffBuildDirection,
-				float(WorldTransient::Number("lightDirection", g_yaw.load(std::memory_order_relaxed), 0)), float(WorldTransient::Number("lightDirection", g_pitch.load(std::memory_order_relaxed), 1)),
+				frame.yaw, frame.pitch,
 				oldDir[0], oldDir[1], oldDir[2], newDir[0], newDir[1], newDir[2]);
 		}
-	}
-}
-
-void __fastcall new_ShadowBuildParent(void* sceneSystem, void* sourceId, void* source, void* unused) {
-	if (g_originalShadowBuildParent) g_originalShadowBuildParent(sceneSystem, sourceId, source, unused);
-	const unsigned long long parent = g_shadowBuildParents.fetch_add(1, std::memory_order_relaxed) + 1;
-	if (MvmDebugLog_Active() && parent <= 4ull) {
-		MvmDebugLog_Linef("world.light.rotation", "shadow parent entry=%llu scene=%p sourceId=%p source=%p",
-			parent, sceneSystem, sourceId, source);
 	}
 }
 
@@ -624,24 +730,14 @@ void LightFx_Install(void* sceneSystemDll) {
 			"rotation builder pattern not found; color hook remains available. "
 			"Re-derive from lb_allow_shadow_rotation.");
 	}
-	MemRange parentFound = FindPatternString(textRange, kShadowBuildParentPattern);
-	if (!parentFound.IsEmpty()) {
-		g_originalShadowBuildParent = (ShadowBuildParent_t)parentFound.Start;
-	} else {
-		MvmDebugLog_LinefAlways("world.light.rotation", "shadow parent pattern not found; helper diagnostics unavailable");
-	}
-
 	DetourTransactionBegin();
 	DetourUpdateThread(GetCurrentThread());
 	DetourAttach(&(PVOID&)g_original, new_LightSubmit);
 	if (g_originalDirectionBuild)
 		DetourAttach(&(PVOID&)g_originalDirectionBuild, new_LightDirectionBuild);
-	if (g_originalShadowBuildParent)
-		DetourAttach(&(PVOID&)g_originalShadowBuildParent, new_ShadowBuildParent);
 	if (NO_ERROR != DetourTransactionCommit()) {
 		g_original = nullptr;
 		g_originalDirectionBuild = nullptr;
-		g_originalShadowBuildParent = nullptr;
 		g_unavailableReason = "DetourTransactionCommit failed for the light-submit hook.";
 		MvmDebugLog_LinefAlways("world.light", "install FAILED: %s", g_unavailableReason.c_str());
 		return;
@@ -680,6 +776,7 @@ void LightFx_SetTint(int r, int g, int b) {
 	g_tintR.store(ClampI(r, 0, 255));
 	g_tintG.store(ClampI(g, 0, 255));
 	g_tintB.store(ClampI(b, 0, 255));
+	InvalidateLightFrameCache();
 	SyncSunAppearance();
 }
 
@@ -688,11 +785,13 @@ void LightFx_SetAmount(float amount) {
 	if (amount < 0.0f) amount = 0.0f;
 	if (amount > 1.0f) amount = 1.0f;
 	g_amount.store(amount);
+	InvalidateLightFrameCache();
 	SyncSunAppearance();
 }
 
 void LightFx_SetUniform(bool uniform) {
 	g_uniform.store(uniform, std::memory_order_relaxed);
+	InvalidateLightFrameCache();
 	SyncSunAppearance();
 }
 
@@ -765,12 +864,14 @@ void LightFx_OnLevelInit() {
     g_trackedLightsFull.store(false, std::memory_order_relaxed);
     ReleaseRotationCvar();
     g_referenceValid.store(false, std::memory_order_relaxed); // the new map publishes its own sun
+    InvalidateLightFrameCache();
 }
 void LightFx_Reset() {
 	g_sceneLightsEnabled=true;
 	g_tintR.store(255); g_tintG.store(255); g_tintB.store(255);
 	g_amount.store(1.0f); g_uniform.store(true);
     g_yaw.store(0.0f); g_pitch.store(0.0f);
+    InvalidateLightFrameCache();
     // No writes here: each live tracked light gets its authored direction back at its next submit
     // (RestoreSubmittedDirection). Lights the engine already freed are never touched.
     size_t tracked = 0;
@@ -789,11 +890,13 @@ void LightFx_Reset() {
 
 void LightFx_SetSunYaw(float deg) {
 	g_yaw.store(SunRotationMath::WrapYaw(deg));
+	InvalidateLightFrameCache();
 	EnsureShadowRotationEnabled();
 	SunFx_SetSceneLightRotation(LightFx_SunYaw(), LightFx_SunPitch());
 }
 void LightFx_SetSunPitch(float deg) {
 	g_pitch.store(SunRotationMath::ClampPitch(deg));
+	InvalidateLightFrameCache();
 	EnsureShadowRotationEnabled();
 	SunFx_SetSceneLightRotation(LightFx_SunYaw(), LightFx_SunPitch());
 }
@@ -823,9 +926,13 @@ float LightFx_Amount() { return g_amount.load(); }
 bool  LightFx_Uniform() { return g_uniform.load(std::memory_order_relaxed); }
 bool  LightFx_Enabled()   { return AnyOverride(); }
 bool LightFx_SceneLightsEnabled(){return g_sceneLightsEnabled.load();}
-void LightFx_SetEnvironmentSunSuppressed(bool suppressed) { g_environmentSunSuppressed.store(suppressed, std::memory_order_relaxed); }
+void LightFx_SetEnvironmentSunSuppressed(bool suppressed) {
+    g_environmentSunSuppressed.store(suppressed, std::memory_order_relaxed);
+    InvalidateLightFrameCache();
+}
 void LightFx_SetSceneLightsEnabled(bool enabled){
     g_sceneLightsEnabled=enabled;
+    InvalidateLightFrameCache();
     MvmDebugLog_LinefAlways("world.light","sceneLightsEnabled=%d shadowSwitchesUnchanged=1 bakedLightingUnchanged=1",int(enabled));
 }
 unsigned long long LightFx_LightsSeen() { return g_lightsSeen.load(); }

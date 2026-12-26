@@ -144,20 +144,38 @@ BugReport::LineRing g_recorder(BugReport::kRecorderBytes);
 
 } // namespace
 
-void BugReport_Record(const char* category, const std::string& raw) {
+void BugReport_RecordSpan(const char* category, const char* raw, size_t rawLen) {
+	if (!raw || rawLen == 0) return;
 	// Console lines arrive single-lined with " | " for their breaks; a trailing one is noise.
-	std::string line = raw;
-	while (line.size() >= 2 && line.compare(line.size() - 2, 2, " |") == 0) line.resize(line.size() - 2);
-	if (line.empty()) return;
+	while (rawLen >= 2 && raw[rawLen - 2] == ' ' && raw[rawLen - 1] == '|') rawLen -= 2;
+	if (rawLen == 0) return;
 	SYSTEMTIME st;
 	GetLocalTime(&st);
-	char stamp[48];
-	snprintf(stamp, sizeof(stamp), "%02u:%02u:%02u.%03u [%s] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-		category ? category : "?");
-	std::string full = stamp + line;
+	char stamp[64];
+	const int stampLen = snprintf(stamp, sizeof(stamp), "%02u:%02u:%02u.%03u [%s] ",
+		st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, category ? category : "?");
+	if (stampLen <= 0) return;
+	const size_t prefixLen = (size_t)stampLen < sizeof(stamp) ? (size_t)stampLen : sizeof(stamp) - 1;
+	const size_t totalWithNl = prefixLen + rawLen + 1;
+
+	char stackBuf[1280];
+	std::string heapBuf;
+	char* dst = stackBuf;
+	if (totalWithNl > sizeof(stackBuf)) {
+		heapBuf.resize(totalWithNl);
+		dst = heapBuf.data();
+	}
+	memcpy(dst, stamp, prefixLen);
+	memcpy(dst + prefixLen, raw, rawLen);
+	dst[prefixLen + rawLen] = '\n';
+
 	std::lock_guard<std::mutex> lock(g_recorderMutex);
-	CrashReport_SessionLogLine(full);
-	g_recorder.Add(std::move(full));
+	CrashReport_SessionLogSpan(dst, totalWithNl);
+	g_recorder.AddSpan(dst, totalWithNl - 1);
+}
+
+void BugReport_Record(const char* category, const std::string& raw) {
+	BugReport_RecordSpan(category, raw.data(), raw.size());
 }
 
 std::wstring BugReport_Folder() {
@@ -323,13 +341,17 @@ void BugReport_NoteLocalPlayerName() {
 }
 
 std::string BugReport_ScrubPrivate(const std::string& text) {
-	wchar_t profile[MAX_PATH] = {};
-	const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+	if (text.empty()) return {};
+	static const std::string s_profile = [] {
+		wchar_t profile[MAX_PATH] = {};
+		const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+		return (n > 0 && n < MAX_PATH) ? WideToUtf8(profile) : std::string();
+	}();
 	char name[sizeof(g_localPlayerName)];
 	memcpy(name, g_localPlayerName, sizeof(name));
 	name[sizeof(name) - 1] = '\0';
 	return BugReport::ScrubSteamIdentity(
-		BugReport::ScrubUserPaths(text, (n > 0 && n < MAX_PATH) ? WideToUtf8(profile) : std::string()), name);
+		BugReport::ScrubUserPaths(text, s_profile), name);
 }
 
 std::string BugReport_HookModuleName() {

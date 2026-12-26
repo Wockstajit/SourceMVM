@@ -95,11 +95,8 @@ void FillEffectsModel(EffectsModel& out) {
 		EffectsModel::WorldWarp& w = out.warp;
 		w.mode = std::clamp((int)s.mode, 0, (int)EffectsModel::WarpModeCount - 1);
 		w.on = s.mode != WorldWarp::Mode::Off;
-		w.planetScale = s.planetScale;
-		w.planetSpin = s.planetSpin;
-		w.planetTilt = s.planetTilt;
-		w.planetConformal = s.planetConformal;
-		w.planetRimSoftness = s.planetRimSoftness;
+		w.planetRadius = s.planetRadius;
+		w.planetFlatRadius = s.planetFlatRadius;
 		w.horizonBend = s.horizonBend;
 		w.horizonFlatRadius = s.horizonFlatRadius;
 		w.horizonCurve = s.horizonCurve;

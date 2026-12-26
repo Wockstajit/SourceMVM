@@ -18,41 +18,43 @@ struct ScopedOwnShaderWork {
     ~ScopedOwnShaderWork(){RenderShaderCost_OwnWork(false);}
 };
 bool NativeSmokeAbi(const NativeSunAbiInfo& info){return info.cb3Count==1990&&!info.lightSlot&&info.flags==31;}
-// The lighting variants of one CS2 material program: atmosphere, dynamic irradiance, shared AO and
-// lighting, sparse cluster, coverage and smoke. Runs on the derivation worker below.
+std::mutex& LazyCompileMutex(){static std::mutex lock;return lock;}
+HRESULT CreateDerivedPixelShader(ID3D11Device* device,const std::vector<uint8_t>& bytecode,ComPtr<ID3D11PixelShader>& out){
+    ScopedCreatingCoverage guard;
+    return device->CreatePixelShader(bytecode.data(),bytecode.size(),nullptr,&out);
+}
+void AttachSharedLighting(ID3D11Device* device,ID3D11PixelShader* original,const std::vector<uint8_t>& program){
+    auto create=[&](const std::vector<uint8_t>& candidate,ComPtr<ID3D11PixelShader>& shared){
+        std::vector<uint8_t> sharedCode;NativeSharedLightingInfo layout;
+        if(!NativeSharedLightingProgram(candidate.data(),candidate.size(),sharedCode,layout))return false;
+        const auto hr=CreateDerivedPixelShader(device,sharedCode,shared);
+        if(FAILED(hr))return false;shared->SetPrivateData(SharedLightingInfoTag,sizeof(layout),&layout);return true;
+    };
+    ComPtr<ID3D11PixelShader> shared;
+    if(create(program,shared))::Filmmaker::SetOwnedInterface(original,SharedLightingShaderTag,shared.Get());
+    std::vector<uint8_t> sparseCode;
+    if(NativeSparseClusterProgram(program.data(),program.size(),sparseCode)){
+        shared.Reset();if(create(sparseCode,shared)){
+            const UINT enabled=1;shared->SetPrivateData(SparseClusterInfoTag,sizeof(enabled),&enabled);
+            ::Filmmaker::SetOwnedInterface(original,SparseClusterShaderTag,shared.Get());
+        }
+    }
+}
+void AttachSharedAo(ID3D11Device* device,ID3D11PixelShader* original,const std::vector<uint8_t>& program){
+    std::vector<uint8_t> sharedCode;
+    bool unchanged=false;
+    if(!NativeSharedAoProgram(program.data(),program.size(),sharedCode,&unchanged)){
+        if(unchanged){const UINT valid=1;original->SetPrivateData(UnchangedAoViewTag,sizeof(valid),&valid);}
+        AttachSharedLighting(device,original,program);return;
+    }
+    ComPtr<ID3D11PixelShader> shared;
+    const auto hr=CreateDerivedPixelShader(device,sharedCode,shared);
+    if(SUCCEEDED(hr)){AttachSharedLighting(device,shared.Get(),sharedCode);::Filmmaker::SetOwnedInterface(original,SharedAoShaderTag,shared.Get());}
+}
+// The lighting variants of one CS2 material program: dynamic irradiance first, with atmosphere
+// and coverage variants built lazily on demand when dynamic irradiance already covers live draws.
+// Runs on the derivation worker below.
 void DeriveNativeMaterialShaders(ID3D11PixelShader* shader,const void* code,size_t bytes,const bool sunAbi,NativeSunAbiInfo info){
-    auto createDerived=[](ID3D11Device* device,const std::vector<uint8_t>& bytecode,ComPtr<ID3D11PixelShader>& out){
-        ScopedCreatingCoverage guard;
-        return device->CreatePixelShader(bytecode.data(),bytecode.size(),nullptr,&out);
-    };
-    auto shareLighting=[&](ID3D11Device* device,ID3D11PixelShader* original,const std::vector<uint8_t>& program){
-        auto create=[&](const std::vector<uint8_t>& candidate,ComPtr<ID3D11PixelShader>& shared){
-            std::vector<uint8_t> sharedCode;NativeSharedLightingInfo layout;
-            if(!NativeSharedLightingProgram(candidate.data(),candidate.size(),sharedCode,layout))return false;
-            const auto hr=createDerived(device,sharedCode,shared);
-            if(FAILED(hr))return false;shared->SetPrivateData(SharedLightingInfoTag,sizeof(layout),&layout);return true;
-        };
-        ComPtr<ID3D11PixelShader> shared;
-        if(create(program,shared))::Filmmaker::SetOwnedInterface(original,SharedLightingShaderTag,shared.Get());
-        std::vector<uint8_t> sparseCode;
-        if(NativeSparseClusterProgram(program.data(),program.size(),sparseCode)){
-            shared.Reset();if(create(sparseCode,shared)){
-                const UINT enabled=1;shared->SetPrivateData(SparseClusterInfoTag,sizeof(enabled),&enabled);
-                ::Filmmaker::SetOwnedInterface(original,SparseClusterShaderTag,shared.Get());
-            }
-        }
-    };
-    auto shareAo=[&](ID3D11Device* device,ID3D11PixelShader* original,const std::vector<uint8_t>& program){
-        std::vector<uint8_t> sharedCode;
-        bool unchanged=false;
-        if(!NativeSharedAoProgram(program.data(),program.size(),sharedCode,&unchanged)){
-            if(unchanged){const UINT valid=1;original->SetPrivateData(UnchangedAoViewTag,sizeof(valid),&valid);}
-            shareLighting(device,original,program);return;
-        }
-        ComPtr<ID3D11PixelShader> shared;
-        const auto hr=createDerived(device,sharedCode,shared);
-        if(SUCCEEDED(hr)){shareLighting(device,shared.Get(),sharedCode);::Filmmaker::SetOwnedInterface(original,SharedAoShaderTag,shared.Get());}
-    };
     if(sunAbi||info.lightSlot){
         std::vector<uint8_t> atmosphereCode;
         bool ownedCascades=false;uint32_t screenShadowSlot=0;
@@ -61,40 +63,59 @@ void DeriveNativeMaterialShaders(ID3D11PixelShader* shader,const void* code,size
         // One owned program that cannot read cube shadow records keeps every light on face records.
         if(atmosphere&&!lampCube&&!g_cubeShadowUnsupported.exchange(true))
             MvmDebugLog_LinefAlways("relight.cube.unsupported","hash=%016llx: lights stay six face records",info.programHash);
-        if(atmosphere){
-            ComPtr<ID3D11Device> device;shader->GetDevice(&device);ComPtr<ID3D11PixelShader> owned;
-            const auto hr=createDerived(device.Get(),atmosphereCode,owned);
-            if(SUCCEEDED(hr)){shareAo(device.Get(),owned.Get(),atmosphereCode);::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),NativeAtmosphereTag,owned.Get());info.ownedCascades=ownedCascades;info.screenShadowSlot=screenShadowSlot;}
-            MvmDebugLog_LinefAlways("relight.atmosphere.shader","hash=%016llx valid=%d hr=%08x",info.programHash,SUCCEEDED(hr),unsigned(hr));
-        }
+        ComPtr<ID3D11Device> device;shader->GetDevice(&device);
+        bool dynamicCreated=false;
         if((info.lightmapArrayMask&2)||info.probeSlot){
             std::vector<uint8_t> dynamicCode;Relight::IrradianceProgramInfo query;
             if(Relight::DynamicIrradianceProgram(atmosphere?atmosphereCode.data():code,
                 atmosphere?atmosphereCode.size():bytes,dynamicCode,&query,info.probeSlot)){
-                ComPtr<ID3D11Device> device;shader->GetDevice(&device);ComPtr<ID3D11PixelShader> dynamic;
-                const auto hr=createDerived(device.Get(),dynamicCode,dynamic);
+                ComPtr<ID3D11PixelShader> dynamic;
+                const auto hr=CreateDerivedPixelShader(device.Get(),dynamicCode,dynamic);
                 if(SUCCEEDED(hr)){
                     info.ownedCascades=ownedCascades;info.screenShadowSlot=screenShadowSlot;
-                    shareAo(device.Get(),dynamic.Get(),dynamicCode);
+                    AttachSharedAo(device.Get(),dynamic.Get(),dynamicCode);
                     dynamic->SetPrivateData(SunAbiInfoTag,sizeof(info),&info);
                     ::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),DynamicIrradianceTag,dynamic.Get());
+                    dynamicCreated=true;
                 }
                 MvmDebugLog_LinefAlways("relight.irradiance.shader","hash=%016llx queries=%u evaluations=%u position=%u normal=%u valid=%d hr=%08x",
                     info.programHash,query.queries,query.evaluations,query.position,query.normal,SUCCEEDED(hr),unsigned(hr));
             }else MvmDebugLog_LinefAlways("relight.irradiance.shader","hash=%016llx unsupported=1 bakedFallback=0",info.programHash);
         }
+        if(atmosphere){
+            if(!dynamicCreated||atmosphereCode.size()>512*1024){
+                ComPtr<ID3D11PixelShader> owned;
+                const auto hr=CreateDerivedPixelShader(device.Get(),atmosphereCode,owned);
+                if(SUCCEEDED(hr)){AttachSharedAo(device.Get(),owned.Get(),atmosphereCode);::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),NativeAtmosphereTag,owned.Get());info.ownedCascades=ownedCascades;info.screenShadowSlot=screenShadowSlot;}
+                MvmDebugLog_LinefAlways("relight.atmosphere.shader","hash=%016llx valid=%d hr=%08x",info.programHash,SUCCEEDED(hr),unsigned(hr));
+            }else{
+                // DynamicIrradiance already covers normal live draws; keep atmosphere DXBC on the
+                // shader so EnsureNativeAtmosphereShader compiles it on demand if !probe.irradiance.
+                shader->SetPrivateData(LazyAtmosphereCodeTag,UINT(atmosphereCode.size()),atmosphereCode.data());
+                info.ownedCascades=ownedCascades;info.screenShadowSlot=screenShadowSlot;
+            }
+        }
         std::vector<uint8_t> coverageCode;
         if(NativeCoverageProgram(code,bytes,coverageCode)){
-            ComPtr<ID3D11Device> device;shader->GetDevice(&device);ComPtr<ID3D11PixelShader> coverage;
-            const auto hr=createDerived(device.Get(),coverageCode,coverage);
-            if(SUCCEEDED(hr)){
-                ::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),CoverageShaderTag,coverage.Get());
+            if(bytes<=512*1024){
+                uint8_t flags=1u;
+                std::vector<uint8_t> blackCode;
+                if(NativeCoverageProgram(code,bytes,blackCode,true))flags|=2u;
+                shader->SetPrivateData(LazyCoverageFlagsTag,sizeof(flags),&flags);
+                shader->SetPrivateData(LazyCoverageSourceTag,UINT(bytes),code);
                 const UINT valid=1;shader->SetPrivateData(SunAbiTag,sizeof(valid),&valid);
-            }
-            if(NativeCoverageProgram(code,bytes,coverageCode,true)){
-                coverage.Reset();
-                const auto blackHr=createDerived(device.Get(),coverageCode,coverage);
-                if(SUCCEEDED(blackHr))::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),BlackCoverageShaderTag,coverage.Get());
+            }else{
+                ComPtr<ID3D11PixelShader> coverage;
+                const auto hr=CreateDerivedPixelShader(device.Get(),coverageCode,coverage);
+                if(SUCCEEDED(hr)){
+                    ::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),CoverageShaderTag,coverage.Get());
+                    const UINT valid=1;shader->SetPrivateData(SunAbiTag,sizeof(valid),&valid);
+                }
+                if(NativeCoverageProgram(code,bytes,coverageCode,true)){
+                    coverage.Reset();
+                    const auto blackHr=CreateDerivedPixelShader(device.Get(),coverageCode,coverage);
+                    if(SUCCEEDED(blackHr))::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),BlackCoverageShaderTag,coverage.Get());
+                }
             }
         }
     }
@@ -109,7 +130,7 @@ void DeriveNativeMaterialShaders(ID3D11PixelShader* shader,const void* code,size
             std::vector<uint8_t> patched;unsigned queries=0;
             if(NativeSmokeProgram(code,bytes,kernel->GetBufferPointer(),kernel->GetBufferSize(),patched,&queries)){
                 ComPtr<ID3D11Device> device;shader->GetDevice(&device);ComPtr<ID3D11PixelShader> smoke;
-                const auto hr=createDerived(device.Get(),patched,smoke);
+                const auto hr=CreateDerivedPixelShader(device.Get(),patched,smoke);
                 if(SUCCEEDED(hr))::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),NativeSmokeTag,smoke.Get());
                 MvmDebugLog_LinefAlways("environment.smoke.shader","hash=%016llx queries=%u hr=%08x",info.programHash,queries,unsigned(hr));
             }
@@ -157,6 +178,7 @@ void DeriveScaledColor(ID3D11PixelShader* shader,const std::vector<uint8_t>& cod
         {ScopedCreatingCoverage guard;hr=device->CreatePixelShader(scaled.data(),scaled.size(),nullptr,&variant);}
         if(SUCCEEDED(hr))::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(shader),ScaledColorShaderTag,variant.Get());
     }
+    shader->SetPrivateData(ScaledColorCodeTag,0,nullptr);
     MvmDebugLog_LinefAlways("environment.skybox.unlit.shader","bytes=%zu patched=%d hr=%08x",code.size(),patched?1:0,unsigned(hr));
 }
 struct DerivationQueue {
@@ -246,10 +268,9 @@ void NoteNativeMaterialPixelShader(ID3D11PixelShader* shader,const void* code,si
         const bool sunAbi=HasNativeSunMaterialAbi(code,bytes,&info);
         if(!sunAbi&&!info.lightSlot&&!NativeSmokeAbi(info)){
             shader->SetPrivateData(SunAbiInfoTag,sizeof(info),&info);
-            // The effect family (csgo_effects, sprite cards: a 36- or 39-row cb3, the skybox's and the main
-            // view's, and no light slot) keeps its bytecode, on the program itself so it goes with it, for
-            // the alpha-blended haze cards at night (QueueScaledColorVariant). Nothing is compiled until
-            // such a card is drawn.
+            // Keep the bytecode on unlit/effect shaders (so it frees with the program) for
+            // alpha-blended 3D skybox unlit cards and world haze cards (QueueScaledColorVariant);
+            // freed in DeriveScaledColor once derived. Nothing is compiled until such a card draws.
             if(bytes<=256*1024)shader->SetPrivateData(ScaledColorCodeTag,UINT(bytes),code);
             return;
         }
@@ -340,4 +361,57 @@ unsigned DumpNativePrograms(const char* directory){
     }
     return written;
 }
+namespace NativeDetail {
+ComPtr<ID3D11PixelShader> EnsureNativeAtmosphereShader(ID3D11PixelShader* ps){
+    ComPtr<ID3D11PixelShader> owned;
+    if(!ps)return owned;
+    UINT bytes=sizeof(ID3D11PixelShader*);
+    if(SUCCEEDED(::Filmmaker::GetOwnedInterface(::Filmmaker::RawOwner(ps),NativeAtmosphereTag,&bytes,(void**)owned.GetAddressOf()))&&owned)return owned;
+    std::lock_guard<std::mutex> lock(LazyCompileMutex());
+    bytes=sizeof(ID3D11PixelShader*);
+    if(SUCCEEDED(::Filmmaker::GetOwnedInterface(::Filmmaker::RawOwner(ps),NativeAtmosphereTag,&bytes,(void**)owned.GetAddressOf()))&&owned)return owned;
+    UINT codeBytes=0;
+    if(ps->GetPrivateData(LazyAtmosphereCodeTag,&codeBytes,nullptr)!=S_OK||!codeBytes)return owned;
+    std::vector<uint8_t> atmosphereCode(codeBytes);
+    if(FAILED(ps->GetPrivateData(LazyAtmosphereCodeTag,&codeBytes,atmosphereCode.data())))return owned;
+    ComPtr<ID3D11Device> device;ps->GetDevice(&device);
+    if(!device)return owned;
+    ScopedOwnShaderWork ownWork;
+    const auto hr=CreateDerivedPixelShader(device.Get(),atmosphereCode,owned);
+    if(SUCCEEDED(hr)&&owned){
+        AttachSharedAo(device.Get(),owned.Get(),atmosphereCode);
+        ::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(ps),NativeAtmosphereTag,owned.Get());
+        ps->SetPrivateData(LazyAtmosphereCodeTag,0,nullptr);
+    }
+    return owned;
+}
+ComPtr<ID3D11PixelShader> EnsureCoverageShader(ID3D11PixelShader* ps,bool black){
+    ComPtr<ID3D11PixelShader> coverage;
+    if(!ps)return coverage;
+    const auto& tag=black?BlackCoverageShaderTag:CoverageShaderTag;
+    UINT bytes=sizeof(ID3D11PixelShader*);
+    if(SUCCEEDED(::Filmmaker::GetOwnedInterface(::Filmmaker::RawOwner(ps),tag,&bytes,(void**)coverage.GetAddressOf()))&&coverage)return coverage;
+    std::lock_guard<std::mutex> lock(LazyCompileMutex());
+    bytes=sizeof(ID3D11PixelShader*);
+    if(SUCCEEDED(::Filmmaker::GetOwnedInterface(::Filmmaker::RawOwner(ps),tag,&bytes,(void**)coverage.GetAddressOf()))&&coverage)return coverage;
+    uint8_t flags=0;UINT flagBytes=sizeof(flags);
+    if(FAILED(ps->GetPrivateData(LazyCoverageFlagsTag,&flagBytes,&flags))||flagBytes!=sizeof(flags))return coverage;
+    const uint8_t wantBit=black?2u:1u;
+    if(!(flags&wantBit))return coverage;
+    UINT srcBytes=0;
+    if(ps->GetPrivateData(LazyCoverageSourceTag,&srcBytes,nullptr)!=S_OK||!srcBytes)return coverage;
+    std::vector<uint8_t> source(srcBytes),coverageCode;
+    if(FAILED(ps->GetPrivateData(LazyCoverageSourceTag,&srcBytes,source.data()))||!NativeCoverageProgram(source.data(),source.size(),coverageCode,black))return coverage;
+    ComPtr<ID3D11Device> device;ps->GetDevice(&device);
+    if(!device)return coverage;
+    ScopedOwnShaderWork ownWork;
+    if(SUCCEEDED(CreateDerivedPixelShader(device.Get(),coverageCode,coverage))&&coverage){
+        ::Filmmaker::SetOwnedInterface(::Filmmaker::RawOwner(ps),tag,coverage.Get());
+        flags&=~wantBit;
+        ps->SetPrivateData(LazyCoverageFlagsTag,sizeof(flags),&flags);
+        if(!flags)ps->SetPrivateData(LazyCoverageSourceTag,0,nullptr);
+    }
+    return coverage;
+}
+} // namespace NativeDetail
 } // namespace Filmmaker::Environment

@@ -1,6 +1,6 @@
 #include "WorkshopOrganizerStore.h"
 
-#include "../Platform/AtomicFile.h"
+#include "../Platform/AsyncDurableWriter.h"
 #include "../../hlaeFolder.h"
 
 #include <fstream>
@@ -152,9 +152,6 @@ void WorkshopOrganizerStore::Load() {
 }
 
 bool WorkshopOrganizerStore::Save() const {
-	const std::filesystem::path file(FilePath());
-	std::error_code ec;
-	std::filesystem::create_directories(file.parent_path(), ec);
 	std::ostringstream out;
 	out << "v 2\n";
 	out << "sort " << m_sort << "\n";
@@ -165,7 +162,8 @@ bool WorkshopOrganizerStore::Save() const {
 			continue;
 		out << "p " << r.lastPlayed << " " << r.id << "\n";
 	}
-	return WriteFileAtomic(file.wstring(), out.str()) == ERROR_SUCCESS;
+	AsyncDurableWriter_Enqueue(FilePath(), out.str(), /*createParentDirs=*/true);
+	return true;
 }
 
 std::string WorkshopOrganizerStore::WordsJoined() const {

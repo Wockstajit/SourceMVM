@@ -33,6 +33,10 @@ bool IsWeaponClass(const std::string& className);
 bool IsDroppedWeapon(CEntityInstance* entity, const std::string& className);
 bool IsWeaponOrBomb(const std::string& className);
 std::string GrenadeTypeName(const std::string& className);
+// Zero-allocation C-string variants for entity-list scans.
+bool IsBombClassCStr(const char* className);
+bool IsWeaponClassCStr(const char* className);
+bool IsWeaponOrBombCStr(const char* className);
 
 // ---- thrown grenades: ONE index for every picker (the Follow Camera's Grenade target, the scene
 // objects' "attach to a grenade") -------------------------------------------------------------
@@ -68,6 +72,8 @@ FollowAttachPoint MakeAttachPoint(const char* id, const char* label, const char*
 void AddAttachmentIfValid(std::vector<FollowAttachPoint>& out, CEntityInstance* entity,
 	const char* id, const char* label, const char* kind);
 std::vector<FollowAttachPoint> AvailableAttachPoints(CEntityInstance* entity, FollowTargetType type, bool weapon, bool bomb);
+// The same by entity index, classifying the entity itself.
+std::vector<FollowAttachPoint> AttachPointsOf(int entityIndex, FollowTargetType type);
 std::vector<std::string> AttachPointIds(const std::vector<FollowAttachPoint>& points);
 
 struct AttachTransformResult {

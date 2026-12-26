@@ -11,13 +11,13 @@ namespace Filmmaker {
 template<class Key>
 class DemoPathCache {
 public:
-    template<class Resolve>
-    const std::wstring& Get(const Key& key, uintptr_t owner, uint64_t revision,
-        uint64_t nowMs, Resolve resolve) {
+    template<class KeyView, class Resolve>
+    const std::wstring& Get(const KeyView& key, uintptr_t owner, uint64_t revision,
+        uint64_t nowMs, Resolve resolve, uint64_t ttlMs = 1000) {
         if (!m_valid || key != m_key || owner != m_owner || revision != m_revision
-            || nowMs < m_checkedMs || nowMs - m_checkedMs >= 1000) {
+            || nowMs < m_checkedMs || nowMs - m_checkedMs >= ttlMs) {
             m_value = resolve();
-            m_key = key;
+            m_key = Key(key);
             m_owner = owner;
             m_revision = revision;
             m_checkedMs = nowMs;

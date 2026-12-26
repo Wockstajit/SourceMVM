@@ -133,30 +133,31 @@ inline bool BuildSurfaceRayGrid(const std::vector<Vec3> &positions, const std::v
 	}
 
 	const size_t cells = (size_t)out.dim[0] * out.dim[1] * out.dim[2];
-	std::vector<uint32_t> counts(cells + 1, 0);
+	out.cellStart.assign(cells + 1, 0);
 	int lo[3], hi[3];
 	for (size_t t = 0; t < triangleCount; ++t) {
 		const uint32_t i0 = world.indices[t * 3], i1 = world.indices[t * 3 + 1],
 			i2 = world.indices[t * 3 + 2];
 		if (i0 >= world.positions.size() || i1 >= world.positions.size()
-			|| i2 >= world.positions.size())
+			|| i2 >= world.positions.size()) {
+			out = SurfaceRayGrid{};
 			return false;
+		}
 		if (!inside(t)) continue;
 		detail::TriangleCellRange(world.positions[i0], world.positions[i1], world.positions[i2],
 			out, lo, hi);
 		for (int z = lo[2]; z <= hi[2]; ++z)
 			for (int y = lo[1]; y <= hi[1]; ++y)
-				for (int x = lo[0]; x <= hi[0]; ++x) ++counts[out.Index(x, y, z)];
+				for (int x = lo[0]; x <= hi[0]; ++x) ++out.cellStart[out.Index(x, y, z)];
 	}
-	out.cellStart.assign(cells + 1, 0);
 	uint32_t running = 0;
 	for (size_t i = 0; i < cells; ++i) {
+		const uint32_t count = out.cellStart[i];
 		out.cellStart[i] = running;
-		running += counts[i];
+		running += count;
 	}
 	out.cellStart[cells] = running;
-	out.triangles.assign(running, 0);
-	std::vector<uint32_t> cursor(out.cellStart.begin(), out.cellStart.end() - 1);
+	out.triangles.resize(running);
 	for (size_t t = 0; t < triangleCount; ++t) {
 		if (!inside(t)) continue;
 		detail::TriangleCellRange(world.positions[world.indices[t * 3]],
@@ -165,8 +166,10 @@ inline bool BuildSurfaceRayGrid(const std::vector<Vec3> &positions, const std::v
 		for (int z = lo[2]; z <= hi[2]; ++z)
 			for (int y = lo[1]; y <= hi[1]; ++y)
 				for (int x = lo[0]; x <= hi[0]; ++x)
-					out.triangles[cursor[out.Index(x, y, z)]++] = (uint32_t)t;
+					out.triangles[out.cellStart[out.Index(x, y, z)]++] = (uint32_t)t;
 	}
+	for (size_t i = cells; i > 0; --i) out.cellStart[i] = out.cellStart[i - 1];
+	out.cellStart[0] = 0;
 	return out.Valid();
 }
 
@@ -226,15 +229,19 @@ inline bool SurfaceRaycastGrid(const OcclusionMesh &world, const SurfaceRayGrid 
 	bool found = false;
 	float nearest = range;
 	// A triangle bucketed into several cells must not be tested several times.
-	static thread_local std::vector<uint32_t> stamp;
-	static thread_local uint32_t generation = 0;
+	static thread_local std::vector<uint16_t> stamp;
+	static thread_local uint16_t generation = 0;
 	const size_t triangleCount = world.indices.size() / 3;
 	if (stamp.size() != triangleCount) {
-		stamp.assign(triangleCount, 0);
+		if (stamp.capacity() > triangleCount * 4 && stamp.capacity() > 65536) {
+			std::vector<uint16_t>(triangleCount, 0).swap(stamp);
+		} else {
+			stamp.assign(triangleCount, 0);
+		}
 		generation = 0;
 	}
 	if (++generation == 0) {
-		std::fill(stamp.begin(), stamp.end(), 0);
+		std::fill(stamp.begin(), stamp.end(), uint16_t(0));
 		generation = 1;
 	}
 

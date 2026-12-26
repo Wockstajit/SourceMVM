@@ -32,12 +32,12 @@ cbuffer LensConstants : register(b0) {
     float4 flareTint;   // rgb flare tint
     float4 streakTint;  // rgb streak tint
     float4 lowRes;      // xy quarter-res size, zw eighth-res size
-    float4 tileInfo;    // xy tile grid size, z dilate radius (tiles), w unused
+    float4 tileInfo;    // xy tile grid size, z dilate radius (tiles), w weapon-mask mode (0 legacy, 1 check, 2 all-world)
     float4 passInfo;    // xy source texel size for the current downsample step
-    float4 modes;       // x dof active, y flare active, z aspect (w/h), w unused
-    float4 dofBand;     // x sharp band either side of the focus (units), y focal length (mm), z foreground blur (0..1), w unused
+    float4 modes;       // x dof active, y flare active, z aspect (w/h), w precomputed brightArea (t3)
+    float4 dofBand;     // x sharp band either side of the focus (units), y focal length (mm), z foreground blur (0..1), w weapon dilate X (tiles)
     float4 smokeInfo;   // x smoke spheres, y absorbance bound, zw absorbance size (px)
-    float4 cameraPos;   // xyz camera position (world), w unused
+    float4 cameraPos;   // xyz camera position (world), w weapon dilate Y (tiles)
     float4 smokeSpheres[8]; // xyz centre, w radius (kLensMaxSmokes)
     float4 sunInfo;     // xy the sun's screen uv (bit 1 of w), z sun flare strength (0 = no sun), w bits (SunInfoBits)
 };
@@ -100,6 +100,7 @@ VOut VS(uint id : SV_VertexID) {
     o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
     return o;
 }
+#define LENS_D3D11 1
 float Luma(float3 c) { return dot(c, float3(.2126, .7152, .0722)); }
 float3 ToLinear(float3 c) { return pow(max(c, 0), 2.2); }
 float3 ToDisplay(float3 c) { return pow(max(c, 0), 1.0 / 2.2); }
@@ -376,46 +377,119 @@ CocOut MipPS(VOut i) {
 float TilePS(VOut i) : SV_Target {
     int2 base = int2(i.pos.xy) * 16;
     float m = 0;
+#ifdef LENS_D3D11
+    bool checkWeapon = tileInfo.w > .5 && tileInfo.w < 1.5;
+    bool hasW = false;
+    [loop] for (int y = 0; y < 8; ++y)
+        [loop] for (int x = 0; x < 8; ++x) {
+            int2 q = min(base + int2(x, y) * 2, int2(dims.xy) - 1);
+            m = max(m, abs(cocTex.Load(int3(q, 0)).a));
+            if (checkWeapon && !hasW) {
+                if (worldMask.SampleLevel(linearClamp, (float2(q) + 1.0) / dims.xy, 0) < .999) hasW = true;
+            }
+        }
+    return hasW ? -max(m, .001) : m;
+#else
     [loop] for (int y = 0; y < 8; ++y)
         [loop] for (int x = 0; x < 8; ++x) {
             int2 q = min(base + int2(x, y) * 2, int2(dims.xy) - 1);
             m = max(m, abs(cocTex.Load(int3(q, 0)).a));
         }
     return m;
+#endif
 }
 float DilateHPS(VOut i) : SV_Target {
     int2 p = int2(i.pos.xy);
     int r = (int)tileInfo.z;
     float m = 0;
+#ifdef LENS_D3D11
+    bool checkWeapon = tileInfo.w > .5 && tileInfo.w < 1.5;
+    int rW = checkWeapon ? max(r, (int)dofBand.w) : r;
+    bool hasW = false;
+    [loop] for (int k = -rW; k <= rW; ++k) {
+        float v = tileTex.Load(int3(clamp(p + int2(k, 0), int2(0, 0), int2(tileInfo.xy) - 1), 0));
+        if (abs(k) <= r) m = max(m, abs(v));
+        if (checkWeapon && v < 0) hasW = true;
+    }
+    return hasW ? -max(m, .001) : m;
+#else
     [loop] for (int k = -r; k <= r; ++k) m = max(m, tileTex.Load(int3(clamp(p + int2(k, 0), int2(0, 0), int2(tileInfo.xy) - 1), 0)));
     return m;
+#endif
 }
 float DilateVPS(VOut i) : SV_Target {
     int2 p = int2(i.pos.xy);
     int r = (int)tileInfo.z;
     float m = 0;
+#ifdef LENS_D3D11
+    bool checkWeapon = tileInfo.w > .5 && tileInfo.w < 1.5;
+    int rW = checkWeapon ? max(r, (int)cameraPos.w) : r;
+    bool hasW = false;
+    [loop] for (int k = -rW; k <= rW; ++k) {
+        float v = tileTex.Load(int3(clamp(p + int2(0, k), int2(0, 0), int2(tileInfo.xy) - 1), 0));
+        if (abs(k) <= r) m = max(m, abs(v));
+        if (checkWeapon && v < 0) hasW = true;
+    }
+    return hasW ? -max(m, .001) : m;
+#else
     [loop] for (int k = -r; k <= r; ++k) m = max(m, tileTex.Load(int3(clamp(p + int2(0, k), int2(0, 0), int2(tileInfo.xy) - 1), 0)));
     return m;
+#endif
 }
 
+)HLSL" R"HLSL(
 // ---- the iris -------------------------------------------------------------------------------
+struct IrisPrecomp {
+    int shape;
+    float sq, invSq;
+    float cr, sr;
+    float sector, cosPiOverBlades, polyRot;
+    float2 heartShift;
+    float invSqrtN;
+};
+IrisPrecomp MakeIrisPrecomp(int n) {
+    IrisPrecomp ip;
+    ip.shape = (int)irisA.x;
+    ip.sq = sqrt(irisB.x);
+    ip.invSq = 1.0 / ip.sq;
+    ip.cr = cos(irisA.z);
+    ip.sr = sin(irisA.z);
+    ip.sector = 2 * kPi / irisA.y;
+    ip.cosPiOverBlades = cos(kPi / irisA.y);
+    ip.polyRot = irisA.z - kPi * .5;
+    ip.heartShift = float2(ip.sr, -ip.cr) * kHeartCentroid;
+    ip.invSqrtN = 1.0 / sqrt((float)n);
+    return ip;
+}
+#ifdef LENS_D3D11
+float PolyRFast(float th, float sector, float cosPiOverBlades, float rot) {
+    float t = th - rot;
+    t = t - sector * floor(t / sector);
+    return cosPiOverBlades / cos(t - sector * .5);
+}
+#else
 float PolyR(float th, float blades, float rot) {
     float sector = 2 * kPi / blades;
     float t = th - rot;
     t = t - sector * floor(t / sector);
     return cos(kPi / blades) / cos(t - sector * .5);
 }
+#endif
 // Kernel boundary. The gather reflects the kernel through its centre (a lamp at L lights L + d when
 // the kernel has a tap at -d), so the shapes are designed in SCREEN space and `ph` is the screen angle
 // this kernel angle maps to: polygon and star point up, the heart's tip points down, positive
 // rotation turns clockwise. Mirrors IrisRadius in LensFxMath.h.
-float IrisR(float th) {
-    int shape = (int)irisA.x;
+float IrisR(float th, IrisPrecomp ip) {
     float ph = th + kPi;
+#ifdef LENS_D3D11
+    if (ip.shape == 1) { float p = PolyRFast(ph, ip.sector, ip.cosPiOverBlades, ip.polyRot); return p + (1 - p) * irisA.w; }
+    if (ip.shape == 2) { float k = .5 + .5 * cos(irisA.y * (ph - ip.polyRot)); return .4 + .6 * pow(k, 1.6); }
+#else
     float top = -kPi * .5;
-    if (shape == 1) { float p = PolyR(ph, irisA.y, irisA.z + top); return p + (1 - p) * irisA.w; }
-    if (shape == 2) { float k = .5 + .5 * cos(irisA.y * (ph - irisA.z - top)); return .4 + .6 * pow(k, 1.6); }
-    if (shape == 3) {
+    if (ip.shape == 1) { float p = PolyR(ph, irisA.y, irisA.z + top); return p + (1 - p) * irisA.w; }
+    if (ip.shape == 2) { float k = .5 + .5 * cos(irisA.y * (ph - irisA.z - top)); return .4 + .6 * pow(k, 1.6); }
+#endif
+    if (ip.shape == 3) {
         float t = ph - irisA.z;
         float s = -sin(t);
         float r = 2 - 2 * s + s * sqrt(abs(cos(t))) / (s + 1.4);
@@ -424,39 +498,36 @@ float IrisR(float th) {
     return 1;
 }
 // Tap idx of n: offset in gather-radius units, radius in disc space, shape weight.
-void IrisTap(int idx, int n, float jit, out float2 off, out float discR, out float w) {
-    int shape = (int)irisA.x;
-    float sq = sqrt(irisB.x);
-    if (shape == 5 && irisB.w > .5) {
+void IrisTap(int idx, int n, float jit, IrisPrecomp ip, out float2 off, out float discR, out float w) {
+    if (ip.shape == 5 && irisB.w > .5) {
         // Custom image: low-discrepancy points over the image's square, shrunk to sit inside the disc.
         float2 q = float2((idx + .5) / n, 0);
         uint b = idx; b = (b << 16) | (b >> 16); b = ((b & 0x55555555u) << 1) | ((b & 0xAAAAAAAAu) >> 1);
         b = ((b & 0x33333333u) << 2) | ((b & 0xCCCCCCCCu) >> 2); b = ((b & 0x0F0F0F0Fu) << 4) | ((b & 0xF0F0F0F0u) >> 4);
         b = ((b & 0x00FF00FFu) << 8) | ((b & 0xFF00FF00u) >> 8);
         q.y = float(b) * 2.3283064365386963e-10;
-        float2 p = (q + (jit - .5) / sqrt((float)n)) * 2 - 1;
-        float cr = cos(irisA.z), sr = sin(irisA.z);
-        p = float2(p.x * cr - p.y * sr, p.x * sr + p.y * cr) * .70710678;
+        float2 p = (q + (jit - .5) * ip.invSqrtN) * 2 - 1;
+        p = float2(p.x * ip.cr - p.y * ip.sr, p.x * ip.sr + p.y * ip.cr) * .70710678;
         // The disc on screen is the kernel reflected through its centre, so the image is read at -p.
         float m = irisMask.SampleLevel(linearClamp, float2(-p.x, -p.y) / .70710678 * .5 + .5, 0).r;
-        off = float2(p.x / sq, p.y * sq);
+        off = float2(p.x * ip.invSq, p.y * ip.sq);
         discR = min(length(p), 1);
         w = m;
         return;
     }
     float u = sqrt((idx + .5) / n);
     float th = idx * 2.39996323 + jit * 6.2831853;
-    float bd = IrisR(th);
+    float bd = IrisR(th, ip);
     float r = u * bd;
     off = float2(cos(th), sin(th)) * r;
     // The heart's polar curve is drawn about its notch, not its middle, so the disc would sit below its light.
     // Move the area centroid onto the tap centre (it turns with the shape) and scale up to a size that matches the
     // other shapes. Mirrors HeartCentroid / kHeartScale in LensFxMath.h.
-    if (shape == 3) off = (off - float2(sin(irisA.z), -cos(irisA.z)) * kHeartCentroid) * kHeartScale;
-    off = float2(off.x / sq, off.y * sq);
+    if (ip.shape == 3) off = (off - ip.heartShift) * kHeartScale;
+    off = float2(off.x * ip.invSq, off.y * ip.sq);
     discR = u;
     w = bd * bd;
-    if (shape == 4) w *= smoothstep(kRingHole - .06, kRingHole + .06, u);
+    if (ip.shape == 4) w *= smoothstep(kRingHole - .06, kRingHole + .06, u);
     if (irisB.y > 0) w *= 1 + irisB.y * smoothstep(1 - kEdgeSoft, 1, u);
     else if (irisB.y < 0) w *= 1 + irisB.y * u * u;   // soft centre-weighted disc
 }
@@ -469,27 +540,86 @@ float4 GatherPS(VOut i) : SV_Target {
     float2 pix = i.pos.xy;
     int2 p = int2(pix);
     float4 c0 = cocTex.Load(int3(p, 0));
-    if (worldMask.Load(int3(p, 0)) < .5) return 0;   // the sharp weapon: the composite keeps it as drawn
     int2 tp = min(p >> 4, int2(tileInfo.xy) - 1);
+#ifdef LENS_D3D11
+    float tileVal = tileTex.Load(int3(tp, 0));
+    bool hasWeapon = tileInfo.w < .5 || (tileInfo.w < 1.5 && tileVal < 0);
+    if (hasWeapon) { if (worldMask.Load(int3(p, 0)) < .5) return 0; }   // the sharp weapon: the composite keeps it as drawn
+    float R = min(abs(tileVal), dofC.x);
+#else
+    if (worldMask.Load(int3(p, 0)) < .5) return 0;   // the sharp weapon: the composite keeps it as drawn
     float R = min(tileTex.Load(int3(tp, 0)), dofC.x);
+#endif
     if (R < .6) return float4(c0.rgb, 0);
     int n = (int)irisB.z;
+    IrisPrecomp ip = MakeIrisPrecomp(n);
     float jit = lerp(.5, PixelNoise(pix), kGatherJitter);
     // Mip level from the tap SPACING (mirrors GatherLod): each tap averages about the cell it stands
     // in, so a small bright light is seen by some tap wherever it sits and the disc comes out solid.
     float lod = log2(max(R * sqrt(kPi / n) * kGatherFootprint, 1));
-    if ((int)irisA.x == 4) lod -= kRingLodBias;   // the Ring's hole is filled by the spill of a coarse tap otherwise
+    if (ip.shape == 4) lod -= kRingLodBias;   // the Ring's hole is filled by the spill of a coarse tap otherwise
     lod = clamp(lod, 0, 5);
     float soft = max(1.0, exp2(lod) * .5);
     float c0far = max(c0.a, 0), c0near = max(-c0.a, 0);
     float3 nearAcc = 0, farAcc = 0;
     float nearW = 0, farW = 0;
     float tapScale = R * R / n;
+    float2 invDims = 1.0 / dims.xy;
+#ifdef LENS_D3D11
+    if (hasWeapon) {
+        [loop] for (int k = 0; k < n; ++k) {
+            float2 off; float discR, kw;
+            IrisTap(k, n, jit, ip, off, discR, kw);
+            float ur = discR * R;
+            float2 tuv = (pix + off * R) * invDims;
+            float4 s = cocTex.SampleLevel(linearClamp, tuv, lod);
+            float wm = worldMask.SampleLevel(linearClamp, tuv, lod);
+            if (wm < 1e-3) continue;                     // all weapon: nothing of the world to gather here
+            float3 col = s.rgb / wm;
+            float cs = s.a / wm, as = abs(cs);
+            float reach = as;
+            if (cs > 0 && cs > c0far) reach = min(as, max(c0far, .5));
+            float cover = saturate(reach - ur + soft);
+            float w = cover * kw * tapScale / max(as * as, .25) * wm;
+            if (w <= 0) continue;
+            // (The highlight lift already happened in CocPS, before the mips: see HighlightBoost.)
+            if (cs < 0) { nearAcc += col * w; nearW += w; }
+            else { farAcc += col * w; farW += w; }
+        }
+    } else {
+        [loop] for (int k = 0; k < n; ++k) {
+            float2 off; float discR, kw;
+            IrisTap(k, n, jit, ip, off, discR, kw);
+            float ur = discR * R;
+            float2 tuv = (pix + off * R) * invDims;
+            float4 s = cocTex.SampleLevel(linearClamp, tuv, lod);
+            float3 col = s.rgb;
+            float cs = s.a, as = abs(cs);
+            float reach = as;
+            if (cs > 0 && cs > c0far) reach = min(as, max(c0far, .5));
+            float cover = saturate(reach - ur + soft);
+            float w = cover * kw * tapScale / max(as * as, .25);
+            if (w <= 0) continue;
+            if (cs < 0) { nearAcc += col * w; nearW += w; }
+            else { farAcc += col * w; farW += w; }
+        }
+    }
+    // The centre pixel is one more sample, and belongs to whichever layer it is in.
+    float wc = tapScale / max(c0.a * c0.a, .25);
+    // Read at the taps' own mip level: a full-resolution read would put a sharp bright dot at the centre of every lifted disc.
+    float3 cCentre;
+    if (hasWeapon) {
+        float wmC = worldMask.SampleLevel(linearClamp, pix * invDims, lod);
+        cCentre = wmC > 1e-3 ? cocTex.SampleLevel(linearClamp, pix * invDims, lod).rgb / wmC : c0.rgb;
+    } else {
+        cCentre = cocTex.SampleLevel(linearClamp, pix * invDims, lod).rgb;
+    }
+#else
     [loop] for (int k = 0; k < n; ++k) {
         float2 off; float discR, kw;
-        IrisTap(k, n, jit, off, discR, kw);
+        IrisTap(k, n, jit, ip, off, discR, kw);
         float ur = discR * R;
-        float2 tuv = (pix + off * R) / dims.xy;
+        float2 tuv = (pix + off * R) * invDims;
         float4 s = cocTex.SampleLevel(linearClamp, tuv, lod);
         float wm = worldMask.SampleLevel(linearClamp, tuv, lod);
         if (wm < 1e-3) continue;                     // all weapon: nothing of the world to gather here
@@ -507,8 +637,9 @@ float4 GatherPS(VOut i) : SV_Target {
     // The centre pixel is one more sample, and belongs to whichever layer it is in.
     float wc = tapScale / max(c0.a * c0.a, .25);
     // Read at the taps' own mip level: a full-resolution read would put a sharp bright dot at the centre of every lifted disc.
-    float wmC = worldMask.SampleLevel(linearClamp, pix / dims.xy, lod);
-    float3 cCentre = wmC > 1e-3 ? cocTex.SampleLevel(linearClamp, pix / dims.xy, lod).rgb / wmC : c0.rgb;
+    float wmC = worldMask.SampleLevel(linearClamp, pix * invDims, lod);
+    float3 cCentre = wmC > 1e-3 ? cocTex.SampleLevel(linearClamp, pix * invDims, lod).rgb / wmC : c0.rgb;
+#endif
     if (c0.a < 0) { nearAcc += cCentre * wc; nearW += wc; }
     else { farAcc += cCentre * wc; farW += wc; }
     float3 farCol = farW > 1e-6 ? farAcc / farW : c0.rgb;
@@ -651,36 +782,42 @@ float4 Down13PS(VOut i) : SV_Target {
 // the threshold, so raising the threshold can only take light away. Faded toward the frame edge
 // (FlareBorderFadeUv) and thinned below a size floor (FlareSourceFloor).
 float4 SourcePS(VOut i) : SV_Target {
-    float3 s = brightTex.SampleLevel(linearClamp, i.uv, 0).rgb;
-    // This source's peak luminance: nine taps of the frame spanning the quarter-resolution texel.
-    float2 t = 3.0 / dims.xy;
-    float peak = 0;
-    [unroll] for (int y = -1; y <= 1; ++y)
-        [unroll] for (int x = -1; x <= 1; ++x)
-            peak = max(peak, Luma(dofTex.SampleLevel(linearClamp, i.uv + float2(x, y) * t, 0).rgb));
-    float2 ringUv = float2(dims.y / dims.x, 1) * kFlareIsoRadius;
-    float ring = 0;
-    [unroll] for (int k = 0; k < 16; ++k) {
-        float a = (k + .5) * (2 * kPi / 16);
-        float l = bright8Tex.SampleLevel(linearClamp, i.uv + float2(cos(a), sin(a)) * ringUv, 0).a;
-        ring += smoothstep(peak - kFlareRelMargin - kFlareRelSoft, peak - kFlareRelMargin, l);
-    }
-    float iso = 1 - smoothstep(kFlareIsoLo, kFlareIsoHi, ring / 16);
-    // A second, much wider ring: a source inside a large bright area (an opening full of sky, a lit window
-    // wall) is not a point light even where its immediate surround is darker. Mirrors FlareWideRingWeight /
-    // FlareWideIsolation. It reads the frame only, never the threshold.
-    float2 wideUv = float2(dims.y / dims.x, 1) * kFlareWideRadius;
-    float wideRing = 0;
-    [unroll] for (int m = 0; m < 16; ++m) {
-        float a = (m + .5) * (2 * kPi / 16);
-        float l = bright8Tex.SampleLevel(linearClamp, i.uv + float2(cos(a), sin(a)) * wideUv, 0).a;
-        wideRing += smoothstep(peak * kFlareWideLo, peak * kFlareWideHi, l);
-    }
-    iso *= 1 - smoothstep(kFlareWideIsoLo, kFlareWideIsoHi, wideRing / 16);
-    // Specks a few pixels wide (sparkles on a brick wall) are not lights: they fade out below a size floor.
-    float floorW = smoothstep(kFlareMinLo, kFlareMinHi, Luma(s));
     // Sun only: the frame's lamps and hot spots are left out, the sun below is the only source.
-    float3 outc = ((uint)sunInfo.w & 4u) ? 0 : s * iso * floorW * BorderFade(i.uv);
+    float3 outc = 0;
+    if (!((uint)sunInfo.w & 4u)) {
+        float3 s = brightTex.SampleLevel(linearClamp, i.uv, 0).rgb;
+        // Specks a few pixels wide (sparkles on a brick wall) are not lights: they fade out below a size floor.
+        float floorW = smoothstep(kFlareMinLo, kFlareMinHi, Luma(s));
+        float borderW = BorderFade(i.uv);
+        if (floorW * borderW > 0) {
+            // This source's peak luminance: nine taps of the frame spanning the quarter-resolution texel.
+            float2 t = 3.0 / dims.xy;
+            float peak = 0;
+            [unroll] for (int y = -1; y <= 1; ++y)
+                [unroll] for (int x = -1; x <= 1; ++x)
+                    peak = max(peak, Luma(dofTex.SampleLevel(linearClamp, i.uv + float2(x, y) * t, 0).rgb));
+            float2 ringUv = float2(dims.y / dims.x, 1) * kFlareIsoRadius;
+            float ring = 0;
+            [unroll] for (int k = 0; k < 16; ++k) {
+                float a = (k + .5) * (2 * kPi / 16);
+                float l = bright8Tex.SampleLevel(linearClamp, i.uv + float2(cos(a), sin(a)) * ringUv, 0).a;
+                ring += smoothstep(peak - kFlareRelMargin - kFlareRelSoft, peak - kFlareRelMargin, l);
+            }
+            float iso = 1 - smoothstep(kFlareIsoLo, kFlareIsoHi, ring / 16);
+            // A second, much wider ring: a source inside a large bright area (an opening full of sky, a lit window
+            // wall) is not a point light even where its immediate surround is darker. Mirrors FlareWideRingWeight /
+            // FlareWideIsolation. It reads the frame only, never the threshold.
+            float2 wideUv = float2(dims.y / dims.x, 1) * kFlareWideRadius;
+            float wideRing = 0;
+            [unroll] for (int m = 0; m < 16; ++m) {
+                float a = (m + .5) * (2 * kPi / 16);
+                float l = bright8Tex.SampleLevel(linearClamp, i.uv + float2(cos(a), sin(a)) * wideUv, 0).a;
+                wideRing += smoothstep(peak * kFlareWideLo, peak * kFlareWideHi, l);
+            }
+            iso *= 1 - smoothstep(kFlareWideIsoLo, kFlareWideIsoHi, wideRing / 16);
+            outc = s * iso * floorW * borderW;
+        }
+    }
     // The sun, found from the sky (SunPS): never dropped as part of a bright area. Mirrors SunSourceBlob.
     float2 sunUv;
     if (sunInfo.z > 0 && SunUv(sunUv)) {
@@ -712,6 +849,7 @@ float4 ApertureBlurPS(VOut i) : SV_Target {
     float R = kGhostRadius * lowRes.x;
     float2 t = 1.0 / lowRes.xy;
     float sector = 2 * kPi / flareB.w;
+    float cosHalf = cos(kPi / flareB.w);
     float3 acc = 0;
     float wsum = 0;
     float footprint = kGhostRadius * dims.x * sqrt(kPi / 256.0) * lowRes.z / dims.x;
@@ -720,7 +858,7 @@ float4 ApertureBlurPS(VOut i) : SV_Target {
         float u = sqrt((k + .5) / 256.0);
         float th = k * 2.39996323;
         float tt = th - sector * floor(th / sector);
-        float p = cos(kPi / flareB.w) / cos(tt - sector * .5);
+        float p = cosHalf / cos(tt - sector * .5);
         float bd = p + (1 - p) * kBladeRoundness;
         float w = bd * bd;
         acc += source8Tex.SampleLevel(linearClamp, i.uv + float2(cos(th), sin(th)) * (u * bd * R) * t, lod).rgb * w;
@@ -758,6 +896,20 @@ float4 GhostPS(VOut i) : SV_Target {
     if (flareA.w > 0) {
         float r = length((i.uv - cen) * asp);
         float blobs = 2 * kPi * r / (2 * kGhostRadius * modes.z);
+#ifdef LENS_D3D11
+        float rR = r * (1 + kHaloFringe);
+        float rG = r;
+        float rB = r * (1 - kHaloFringe);
+        float3 sum = 0;
+        [loop] for (int j = 0; j < 128; ++j) {
+            float a = (j + .5) * (2 * kPi / 128);
+            float2 dir = float2(cos(a), sin(a)) / asp;
+            sum.r += Blob(cen + dir * rR).r;
+            sum.g += Blob(cen + dir * rG).g;
+            sum.b += Blob(cen + dir * rB).b;
+        }
+        halo = (sum / 128) * blobs * kHaloGain * flareA.w;
+#else
         [unroll] for (int c = 0; c < 3; ++c) {
             float rr = r * (1 + (1 - c) * kHaloFringe);
             float sum = 0;
@@ -769,6 +921,7 @@ float4 GhostPS(VOut i) : SV_Target {
             halo[c] = sum / 128;
         }
         halo *= blobs * kHaloGain * flareA.w;
+#endif
     }
     return float4(acc + halo, 1);
 }
@@ -782,6 +935,18 @@ float3 LineSum(Texture2D<float4> tex, float2 uv, float2 dirPx, float reachPx, fl
     // camera changes only the smooth kernel weights, never which gaps get sampled.
     if (dirPx.y == 0) {
         float3 sum = 0;
+#ifdef LENS_D3D11
+        float reachUv = reachPx / dims.x;
+        int sxMin = max(0, (int)floor((uv.x - reachUv) * tw - .5));
+        int sxMax = min((int)tw - 1, (int)ceil((uv.x + reachUv) * tw - .5));
+        [loop] for (int sx = sxMin; sx <= sxMax; ++sx) {
+            float x = abs((sx + .5) / tw - uv.x) * dims.x;
+            if (x >= reachPx) continue;
+            float u = x / reachPx;
+            float w = exp(-falloff * u) * (1 - smoothstep(kLineTaper, 1, u));
+            sum += tex.SampleLevel(linearClamp, float2((sx + .5) / tw, uv.y), 0).rgb * w;
+        }
+#else
         [loop] for (uint sx = 0; sx < tw; ++sx) {
             float x = abs((sx + .5) / tw - uv.x) * dims.x;
             if (x >= reachPx) continue;
@@ -789,6 +954,7 @@ float3 LineSum(Texture2D<float4> tex, float2 uv, float2 dirPx, float reachPx, fl
             float w = exp(-falloff * u) * (1 - smoothstep(kLineTaper, 1, u));
             sum += tex.SampleLevel(linearClamp, float2((sx + .5) / tw, uv.y), 0).rgb * w;
         }
+#endif
         return sum / tw;
     }
     float sourceStep = max(abs(dirPx.x) * tw / dims.x, abs(dirPx.y) * th / dims.y);
@@ -916,7 +1082,11 @@ float4 CompositePS(VOut i
         float dirt = 1 + flareC.y * Dirt(uv) * kDirtBoost;
         // A frame with a lot of near-white area (a sky-filled opening) would get streaks and glare from all of it, so
         // the flare's strength is a budget: full while that area is small, falling as it grows.
+#ifdef LENS_D3D11
+        float area = modes.w > .5 ? focusPrev.Load(int3(0, 0, 0)) : BrightArea();
+#else
         float area = BrightArea();
+#endif
         float budget = pow(saturate(kFlareBudgetArea / max(area, 1e-9)), kFlareBudgetPow);
         // The sun sits on a bright sky, which is exactly what the budget turns down: while it shows it keeps the flare.
         if (sunInfo.z > 0) budget = max(budget, sunVisTex.Load(int3(0, 0, 0)));
@@ -926,6 +1096,17 @@ float4 CompositePS(VOut i
     }
     return float4(saturate(col), origA.a);
 }
+#ifdef LENS_D3D11
+float BrightAreaPS(VOut i) : SV_Target { return BrightArea(); }
+struct CompositeDualOut { float4 add : SV_Target0; float4 factor : SV_Target1; };
+CompositeDualOut CompositeDualPS(VOut i) {
+    LensComposite outc = CompositeAffine(i);
+    CompositeDualOut o;
+    o.add = float4(saturate(outc.add), 0);
+    o.factor = float4(saturate(outc.factor), 1);
+    return o;
+}
+#endif
 )HLSL";
 
 } // namespace Filmmaker::Lens

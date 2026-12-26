@@ -31,4 +31,11 @@ std::vector<uint8_t> CompressCachePayload(const std::vector<uint8_t> &raw);
 // missing or is not a valid container; a block that fails to decode sets the stream's failbit.
 std::unique_ptr<std::istream> OpenCachePayload(const std::filesystem::path &path, std::string &error);
 
+// Single-pass verified + parallel-decoded stream: reads `path` sequentially once (enforcing
+// `sizeLimit`), hashes the container bytes with SHA-256 as blocks arrive, and decodes 4 MiB blocks
+// in parallel. If the file's SHA-256 differs from `expectedDigest` or trailing bytes exist, the
+// final block fails and `error` receives the reason.
+std::unique_ptr<std::istream> OpenVerifiedCachePayload(const std::filesystem::path &path, const std::string &expectedDigest,
+                                                       uint64_t sizeLimit, std::string &error);
+
 } // namespace Filmmaker::MapData

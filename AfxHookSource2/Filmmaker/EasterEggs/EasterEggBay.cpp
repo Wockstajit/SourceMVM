@@ -52,6 +52,7 @@ std::atomic<bool> g_on{ false };
 bool g_precacheWanted = false;
 std::mutex g_mx;
 std::vector<Death> g_queue;
+std::atomic<bool> g_hasQueued{ false };
 unsigned long long g_lastUserMs[128] = {};
 std::atomic<int> g_blasts{ 0 };
 
@@ -68,6 +69,7 @@ void EasterEggBay_Set(bool on) {
 	if (on) g_precacheWanted = true;
 	std::lock_guard<std::mutex> lock(g_mx);
 	g_queue.clear();
+	g_hasQueued.store(false, std::memory_order_relaxed);
 }
 
 void EasterEggBay_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
@@ -82,14 +84,18 @@ void EasterEggBay_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
 	if (userid < 0 || userid >= 128) return;
 	std::lock_guard<std::mutex> lock(g_mx);
 	g_queue.push_back({ userid, GetTickCount64() });
+	g_hasQueued.store(true, std::memory_order_release);
 }
 
 void EasterEggBay_RunFrame() {
+	if (!g_precacheWanted && !g_hasQueued.load(std::memory_order_acquire)) return;
 	if (g_precacheWanted) { g_precacheWanted = false; PrecacheParts(); }
+	if (!g_hasQueued.load(std::memory_order_acquire)) return;
 	std::vector<Death> pending;
 	{
 		std::lock_guard<std::mutex> lock(g_mx);
 		pending.swap(g_queue);
+		g_hasQueued.store(false, std::memory_order_relaxed);
 	}
 	if (pending.empty() || !g_on.load()) return;
 	if ((int)pending.size() > kBurstLimit) {

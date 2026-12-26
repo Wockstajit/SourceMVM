@@ -3,6 +3,7 @@
 #include <fstream>
 #include <string>
 #include <array>
+#include <vector>
 #include <windows.h>
 #include <bcrypt.h>
 namespace Filmmaker::Environment {
@@ -20,10 +21,10 @@ inline std::string CacheFileDigest(const std::filesystem::path &path, uint64_t l
     BCRYPT_HASH_HANDLE hash=nullptr;
     if(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0) return {};
     bool ok=BCryptCreateHash(algorithm,&hash,nullptr,0,nullptr,0,0)>=0;
-    std::array<unsigned char,65536> block{};
+    std::vector<unsigned char> block(256*1024);
     uint64_t total=0;
     while(ok && in) {
-        in.read(reinterpret_cast<char*>(block.data()),block.size());
+        in.read(reinterpret_cast<char*>(block.data()),std::streamsize(block.size()));
         auto count=in.gcount(); total+=count;
         if(total>limit || (count && BCryptHashData(hash,block.data(),ULONG(count),0)<0)) ok=false;
     }
@@ -34,6 +35,7 @@ inline std::string CacheFileDigest(const std::filesystem::path &path, uint64_t l
     if(!ok) return {};
     const char hex[]="0123456789abcdef";
     std::string result;
+    result.reserve(64);
     for(auto b:digest){result+=hex[b>>4];result+=hex[b&15];}
     return result;
 }
@@ -85,6 +87,22 @@ inline bool CacheFileTimeMatches(const std::filesystem::path &path, const std::s
                   utc.wHour, utc.wMinute, utc.wSecond) != 19)
         return false;
     return isoUtc.compare(0, 19, stamp) == 0;
+}
+// Validates digest syntax and file size without hashing the file separately; pair with
+// MapData::OpenVerifiedCachePayload to verify SHA-256 in a single pass while decoding.
+inline bool CachePayloadPath(const std::filesystem::path &folder,const std::string &digest,
+                             const char *extension,uint64_t limit,std::filesystem::path &path) {
+    if(!CacheDigestValid(digest))return false;
+    auto candidate=folder/(digest+extension);
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if(!GetFileAttributesExW(candidate.c_str(),GetFileExInfoStandard,&data)||
+       (data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))
+        return false;
+    ULARGE_INTEGER bytes{};
+    bytes.LowPart=data.nFileSizeLow;
+    bytes.HighPart=data.nFileSizeHigh;
+    if(bytes.QuadPart>limit)return false;
+    path=std::move(candidate);return true;
 }
 inline bool CachePayloadValid(const std::filesystem::path &folder,const std::string &digest,
                               const char *extension,uint64_t limit,std::filesystem::path &path) {

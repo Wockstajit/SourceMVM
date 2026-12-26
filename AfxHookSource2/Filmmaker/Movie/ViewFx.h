@@ -45,6 +45,9 @@ public:
 	const ViewFxWeaponSway& WeaponSway() const { return m_weaponSway; }
 	const ViewFxWeaponFloat& WeaponFloat() const { return m_weaponFloat; }
 	const ViewFxDeadzoneAim& DeadzoneAim() const { return m_deadzoneAim; }
+	bool AnyEnabled() const {
+		return m_weaponSway.Enabled() || m_weaponFloat.Enabled() || m_deadzoneAim.Enabled();
+	}
 
 	// Called once per view-setup frame, ONLY when nothing else already owns the camera pose this
 	// frame -- (x, y) is the planar view origin, (pitchDeg, yawDeg) the view angles, all still

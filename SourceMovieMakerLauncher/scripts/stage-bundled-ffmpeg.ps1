@@ -28,9 +28,9 @@ $root = Get-ChildItem -LiteralPath $unpacked -Directory | Where-Object { Test-Pa
 if (-not $root -or -not (Test-Path -LiteralPath (Join-Path $root.FullName 'LICENSE')) -or
     -not (Test-Path -LiteralPath (Join-Path $root.FullName 'README.txt'))) { throw 'Incomplete FFmpeg archive.' }
 New-Item -ItemType Directory -Path (Join-Path $target 'bin') -Force | Out-Null
-foreach ($name in 'ffmpeg.exe', 'ffprobe.exe') {
-    Copy-Item -LiteralPath (Join-Path $root.FullName ('bin\' + $name)) -Destination (Join-Path $target 'bin') -Force
-}
+# Only ffmpeg.exe is invoked at runtime (AfxOutStreams.cpp, RenderEncoderDetect.cpp, ffmpeg-tool.cjs);
+# omitting the unused ~100 MB ffprobe.exe trims ~100 MB from every installer bundle.
+Copy-Item -LiteralPath (Join-Path $root.FullName 'bin\ffmpeg.exe') -Destination (Join-Path $target 'bin') -Force
 foreach ($name in 'LICENSE', 'README.txt') { Copy-Item -LiteralPath (Join-Path $root.FullName $name) -Destination $target -Force }
 Set-Content -LiteralPath (Join-Path $target 'archive.sha256') -Value $expected -Encoding ASCII
 $versionOutput = & (Join-Path $target 'bin\ffmpeg.exe') -hide_banner -version

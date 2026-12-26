@@ -57,6 +57,7 @@ BlinkParams  g_blink;    // interval / close / open
 bool g_dirty = false;
 
 int g_lastTick = -1;
+uint64_t g_stateRev = 1;
 
 struct PlayerFace {
     unsigned int handle = 0;
@@ -72,7 +73,30 @@ struct PlayerFace {
 	double lastShotTime = -1.0; // demo seconds; <0 = has not fired
 	double squint = 0.0;        // integrated, 0..1
 	int    lastSeenTick = -1;
+	int    cachedTick = -1;
+	uint64_t cachedStateRev = 0;
+	bool   cachedGridReady = false;
+	bool   cachedHasGaze = false;
+	double cachedWeight = 0.0;
 };
+
+struct TrackedPawn {
+	int index = -1;
+	CEntityInstance* entity = nullptr;
+};
+
+int CollectPlayerPawns(TrackedPawn out[64]) {
+	int count = 0;
+	for (int u = 0; u < 64 && count < 64; ++u) {
+		int idx = -1;
+		CEntityInstance* pawn = RagdollBodies::PawnOfUser(u, &idx);
+		if (!pawn || idx < 0 || idx >= kMaxTrackedEntities || !pawn->IsPlayerPawn()) continue;
+		bool dup = false;
+		for (int k = 0; k < count; ++k) if (out[k].index == idx) { dup = true; break; }
+		if (!dup) out[count++] = {idx, pawn};
+	}
+	return count;
+}
 
 std::unordered_map<int, PlayerFace> g_faces;
 
@@ -112,6 +136,7 @@ void MarkEvent(CEntityInstance* pawn, double now, bool threat) {
     if(face.handle!=handle) {face=PlayerFace();face.handle=handle;}
     if(threat) face.lastThreatTime=now;
     else face.lastShotTime=now;
+    ++g_stateRev;
 }
 
 bool BulletWeapon(const std::string& weapon) {
@@ -128,27 +153,37 @@ int ReadShotsFired(CEntityInstance* entity) {
 	return *(int*)((unsigned char*)entity + off);
 }
 
+void ReleaseCarrierFlex(CEntityInstance* entity) {
+	if (!entity || !entity->IsPlayerPawn()) return;
+	// The pawn can have no facial model while its client ragdoll still does.
+	// Restore each carrier independently, including paused corpses.
+	CEntityInstance* carriers[2] = { entity, RagdollBodies::ClientRagdollOf(entity) };
+	for (auto* carrier : carriers) {
+		MethodActingFlex::EyeIndices eyes;
+		if (!carrier || !MethodActingFlex::FindEyeIndices(carrier, &eyes)) continue;
+		if (eyes.blink >= 0) MethodActingFlex::SetWeight(carrier, eyes.blink, 0);
+		if (eyes.lookUp >= 0) MethodActingFlex::SetWeight(carrier, eyes.lookUp, 0);
+		if (eyes.lookDown >= 0) MethodActingFlex::SetWeight(carrier, eyes.lookDown, 0);
+	}
+}
+
 // Hand every face we have touched back to the engine. Called when the feature is switched off and
 // when the last of it is torn down, so a disabled toggle never leaves a player squinting forever.
 void ReleaseAll() {
     MethodActingGaze::ReleaseAll(true);
-	const int highest = GetHighestEntityIndex();
-	for (int i = 0; i <= highest && i < kMaxTrackedEntities; ++i) {
-		CEntityInstance* entity = EntityAt(i);
-		if (!entity || !entity->IsPlayerPawn()) continue;
-        // The pawn can have no facial model while its client ragdoll still does.
-        // Restore each carrier independently, including paused corpses.
-        CEntityInstance* carriers[2]={entity,RagdollBodies::ClientRagdollOf(entity)};
-        for(auto* carrier:carriers) {
-            MethodActingFlex::EyeIndices eyes;
-            if(!carrier || !MethodActingFlex::FindEyeIndices(carrier,&eyes))continue;
-            if(eyes.blink>=0) MethodActingFlex::SetWeight(carrier,eyes.blink,0);
-            if(eyes.lookUp>=0) MethodActingFlex::SetWeight(carrier,eyes.lookUp,0);
-            if(eyes.lookDown>=0) MethodActingFlex::SetWeight(carrier,eyes.lookDown,0);
-        }
+	TrackedPawn pawns[64];
+	const int pawnCount = CollectPlayerPawns(pawns);
+	for (int p = 0; p < pawnCount; ++p) ReleaseCarrierFlex(pawns[p].entity);
+	for (const auto& kv : g_faces) {
+		bool seen = false;
+		for (int p = 0; p < pawnCount; ++p) if (pawns[p].index == kv.first) { seen = true; break; }
+		if (seen) continue;
+		CEntityInstance* entity = EntityAt(kv.first);
+		if (entity && entity->GetHandle().ToInt() == kv.second.handle) ReleaseCarrierFlex(entity);
 	}
 	g_faces.clear();
 	g_dirty = false;
+	++g_stateRev;
 	MvmDebugLog_LinefAlways("acting", "released all faces");
 }
 
@@ -173,11 +208,12 @@ void MethodActing_SetEnabled(bool enabled) {
 }
 
 bool MethodActing_BlinkEnabled() { return g_blinkEnabled; }
-void MethodActing_SetBlinkEnabled(bool enabled) { g_blinkEnabled = enabled; }
+void MethodActing_SetBlinkEnabled(bool enabled) { g_blinkEnabled = enabled; ++g_stateRev; }
 
 double MethodActing_SquintLevel() { return g_squint.level; }
 void   MethodActing_SetSquintLevel(double level) {
 	g_squint.level = level < 0.0 ? 0.0 : (level > 1.0 ? 1.0 : level);
+	++g_stateRev;
 }
 
 double MethodActing_HoldMs() { return g_squint.holdSec * 1000.0; }
@@ -185,6 +221,7 @@ void   MethodActing_SetHoldMs(double ms) {
 	if (ms < 0.0) ms = 0.0;
 	if (ms > 5000.0) ms = 5000.0;
 	g_squint.holdSec = ms / 1000.0;
+	++g_stateRev;
 }
 
 double MethodActing_AttackMs() { return g_squint.attackSec * 1000.0; }
@@ -192,6 +229,7 @@ void   MethodActing_SetAttackMs(double ms) {
 	if (ms < 1.0) ms = 1.0;
 	if (ms > 2000.0) ms = 2000.0;
 	g_squint.attackSec = ms / 1000.0;
+	++g_stateRev;
 }
 
 double MethodActing_ReleaseMs() { return g_squint.releaseSec * 1000.0; }
@@ -199,14 +237,16 @@ void   MethodActing_SetReleaseMs(double ms) {
 	if (ms < 1.0) ms = 1.0;
 	if (ms > 5000.0) ms = 5000.0;
 	g_squint.releaseSec = ms / 1000.0;
+	++g_stateRev;
 }
 
 bool MethodActing_SettleEyes() { return g_settleEyes; }
-void MethodActing_SetSettleEyes(bool enabled) { g_settleEyes = enabled; }
+void MethodActing_SetSettleEyes(bool enabled) { g_settleEyes = enabled; ++g_stateRev; }
 
 double MethodActing_DoubleBlinkChance() { return g_blink.doubleChance; }
 void   MethodActing_SetDoubleBlinkChance(double chance) {
 	g_blink.doubleChance = chance < 0.0 ? 0.0 : (chance > 1.0 ? 1.0 : chance);
+	++g_stateRev;
 }
 
 double MethodActing_BlinkIntervalSec() { return g_blink.intervalSec; }
@@ -214,12 +254,13 @@ void   MethodActing_SetBlinkIntervalSec(double seconds) {
 	if (seconds < 0.5) seconds = 0.5;
 	if (seconds > 30.0) seconds = 30.0;
 	g_blink.intervalSec = seconds;
+	++g_stateRev;
 }
 
 bool MethodActing_GazeEnabled() { return g_gazeEnabled; }
-void MethodActing_SetGazeEnabled(bool enabled) { g_gazeEnabled=enabled; if(!enabled) MethodActingGaze::ReleaseAll(true); }
+void MethodActing_SetGazeEnabled(bool enabled) { g_gazeEnabled=enabled; ++g_stateRev; if(!enabled) MethodActingGaze::ReleaseAll(true); }
 bool MethodActing_DeathEyesEnabled() { return g_deathEyes; }
-void MethodActing_SetDeathEyesEnabled(bool enabled) { if(g_deathEyes!=enabled) ReleaseAll(); g_deathEyes=enabled; }
+void MethodActing_SetDeathEyesEnabled(bool enabled) { if(g_deathEyes!=enabled) ReleaseAll(); g_deathEyes=enabled; ++g_stateRev; }
 
 void MethodActing_ResetAll() {
 	MethodActing_SetEnabled(false);
@@ -228,6 +269,7 @@ void MethodActing_ResetAll() {
     g_gazeEnabled = g_deathEyes = true;
 	g_squint = SquintParams();
 	g_blink = BlinkParams();
+	++g_stateRev;
 }
 
 void MethodActing_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
@@ -264,6 +306,7 @@ void MethodActing_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
             if(!std::isfinite(duration)||duration<=0)return;
             face.flashUntil=(std::max)(face.flashUntil,now+(std::min)(6.0,duration));
         }
+        ++g_stateRev;
         MvmDebugLog_Linef("acting.reaction","event=%s tick=%d userid=%d target=%p handle=%u hurtTime=%.3f flashUntil=%.3f",
             name,tick,userid,pawn,handle,face.lastHurtTime,face.flashUntil);
         return;
@@ -281,10 +324,12 @@ void MethodActing_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
         const float localForward[3]={0,1,0};float forward[3],end[3];
         DeathAnimationsMath::QuatRotate(shooter.headRotation,localForward,forward);
         for(int k=0;k<3;++k)end[k]=shooter.position[k]+forward[k]*900.0f;
-        const int highest=GetHighestEntityIndex();
-        for(int i=0;i<=highest && i<kMaxTrackedEntities;++i) {
-            CEntityInstance* target=EntityAt(i);
-            if(!target || target==pawn || !target->IsPlayerPawn() || target->GetHealth()<=0 ||
+        TrackedPawn pawns[64];
+        const int pawnCount = CollectPlayerPawns(pawns);
+        for(int p=0;p<pawnCount;++p) {
+            const int i = pawns[p].index;
+            CEntityInstance* target = pawns[p].entity;
+            if(!target || target==pawn || target->GetHealth()<=0 ||
                target->GetTeam()==team)continue;
             float point[3];MethodActingGaze::FaceView view;
             if(MethodActingGaze::ReadFace(target,view))
@@ -316,10 +361,12 @@ void MethodActing_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
     }
     const int team=pawn->GetTeam();
     if(team!=2 && team!=3)return;
-    const int highest=GetHighestEntityIndex();
-    for(int i=0;i<=highest && i<kMaxTrackedEntities;++i) {
-        CEntityInstance* target=EntityAt(i);
-        if(!target || target==pawn || !target->IsPlayerPawn() || target->GetHealth()<=0 ||
+    TrackedPawn pawns[64];
+    const int pawnCount = CollectPlayerPawns(pawns);
+    for(int p=0;p<pawnCount;++p) {
+        const int i = pawns[p].index;
+        CEntityInstance* target = pawns[p].entity;
+        if(!target || target==pawn || target->GetHealth()<=0 ||
            target->GetTeam()==team) continue;
         float face[3];MethodActingGaze::FaceView view;
         if(MethodActingGaze::ReadFace(target,view))
@@ -348,8 +395,12 @@ void MethodActing_RunLateFrame(bool afterAnimation) {
 	if (tick < 0) {
 		// Not in a demo (or between levels). Drop integrated state so re-entering a demo starts
 		// from a relaxed face rather than resuming a burst that ended minutes ago.
-		g_lastTick = -1;
-		g_faces.clear();
+		if (g_lastTick >= 0 || !g_faces.empty()) {
+			g_lastTick = -1;
+			g_faces.clear();
+			MethodActingGaze::ClearCaches();
+			MethodActingFlex::ClearCache();
+		}
 		return;
 	}
 
@@ -366,17 +417,45 @@ void MethodActing_RunLateFrame(bool afterAnimation) {
 	g_lastTick = tick;
 	++g_framesRun;
 
-    const int highest = GetHighestEntityIndex();
     if(g_gazeEnabled) Environment::MapCollisionGrid_Pump();
-    struct Nearby { CEntityInstance* entity; MethodActingGaze::FaceView view; };
-    std::vector<Nearby> nearby;
-    if(g_gazeEnabled) for(int i=0;i<=highest && i<kMaxTrackedEntities;++i) {
-        auto* e=EntityAt(i); MethodActingGaze::FaceView view;
-        if(e && e->IsPlayerPawn() && e->GetHealth()>0 && MethodActingGaze::ReadFace(e,view)) nearby.push_back({e,view});
+    const bool gridReady = g_gazeEnabled && Environment::MapCollisionGrid_Ready();
+    TrackedPawn pawns[64];
+    const int pawnCount = CollectPlayerPawns(pawns);
+
+    // Check whether any living pawn needs fresh gaze/LOS evaluation on this call.
+    // On afterAnimation == true (2nd pass of the same frame) and paused frames, dt == 0 and
+    // per-tick envelopes/gaze targets are already cached, skipping all ReadFace + LOS raycasts.
+    bool needNearby = false;
+    if (g_gazeEnabled) {
+        for (int p = 0; p < pawnCount; ++p) {
+            CEntityInstance* entity = pawns[p].entity;
+            if (entity->GetHealth() <= 0) continue;
+            auto it = g_faces.find(pawns[p].index);
+            if (it == g_faces.end() || seek || it->second.handle != entity->GetHandle().ToInt() ||
+                it->second.cachedTick != tick || it->second.cachedStateRev != g_stateRev ||
+                it->second.cachedGridReady != gridReady || it->second.lastHealth != entity->GetHealth() ||
+                it->second.lastShots != ReadShotsFired(entity)) {
+                needNearby = true;
+                break;
+            }
+        }
     }
-    for (int i = 0; i <= highest && i < kMaxTrackedEntities; ++i) {
-        CEntityInstance* entity = EntityAt(i);
-        if (!entity || !entity->IsPlayerPawn()) continue;
+
+    struct Nearby { CEntityInstance* entity; MethodActingGaze::FaceView view; };
+    Nearby nearby[64];
+    int nearbyCount = 0;
+    if (g_gazeEnabled && needNearby) {
+        for (int p = 0; p < pawnCount; ++p) {
+            auto* e = pawns[p].entity;
+            MethodActingGaze::FaceView view;
+            if (e->GetHealth() > 0 && MethodActingGaze::ReadFace(e, view))
+                nearby[nearbyCount++] = { e, view };
+        }
+    }
+
+    for (int p = 0; p < pawnCount; ++p) {
+        const int i = pawns[p].index;
+        CEntityInstance* entity = pawns[p].entity;
 
         PlayerFace& face = g_faces[i];
         const auto handle=entity->GetHandle().ToInt();
@@ -384,6 +463,7 @@ void MethodActing_RunLateFrame(bool afterAnimation) {
         const bool alive=entity->GetHealth()>0;
         if(!alive) {
             face.lastHealth=-1;
+            face.cachedTick=-1;
             if(face.deathTime<0) face.deathTime=face.wasAlive?now:now-2.0;
             face.wasAlive=false;
             if(!g_deathEyes) continue;
@@ -410,8 +490,32 @@ void MethodActing_RunLateFrame(bool afterAnimation) {
             continue;
         }
         face.wasAlive=true;face.deathTime=-1;
-        // Demo health updates are a fallback when the victim's hurt event is absent.
         const int health=entity->GetHealth();
+        const int shots = ReadShotsFired(entity);
+        const bool canReuseTick = !seek && face.cachedTick == tick && face.cachedStateRev == g_stateRev &&
+            face.cachedGridReady == gridReady && face.lastHealth == health && face.lastShots == shots;
+
+        if (canReuseTick) {
+            MethodActingFlex::EyeIndices eyes;
+            if (!MethodActingFlex::FindEyeIndices(entity, &eyes) || eyes.blink < 0)
+                continue;
+            if (MethodActingFlex::SetWeight(entity, eyes.blink, (float)face.cachedWeight) && face.cachedWeight > 0.0)
+                g_dirty = true;
+            if (g_gazeEnabled) {
+                if (face.cachedHasGaze) {
+                    MethodActingGaze::Apply(entity, face.gaze, afterAnimation ? face.headYaw : 0.0);
+                    if (eyes.lookUp >= 0) MethodActingFlex::SetWeight(entity, eyes.lookUp, (float)Clamp01(face.gaze.up / 20));
+                    if (eyes.lookDown >= 0) MethodActingFlex::SetWeight(entity, eyes.lookDown, (float)Clamp01(-face.gaze.up / 20));
+                    g_dirty = true;
+                }
+            } else if (g_settleEyes && face.squint > .001) {
+                if (eyes.lookUp >= 0) MethodActingFlex::SetWeight(entity, eyes.lookUp, 0);
+                if (eyes.lookDown >= 0) MethodActingFlex::SetWeight(entity, eyes.lookDown, 0);
+            }
+            continue;
+        }
+
+        // Demo health updates are a fallback when the victim's hurt event is absent.
         if(!seek && face.lastHealth>=0 && health<face.lastHealth) {
             face.lastHurtTime=now;
             MvmDebugLog_Linef("acting.reaction","event=health_drop tick=%d target=%p handle=%u health=%d->%d",
@@ -423,7 +527,6 @@ void MethodActing_RunLateFrame(bool afterAnimation) {
 		// m_iShotsFired counts up through a burst and resets to 0 when the trigger is released,
 		// so any CHANGE to a non-zero value is one round leaving the barrel. On a seek the
 		// counter jumps arbitrarily, so the change is recorded but never treated as a shot.
-		const int shots = ReadShotsFired(entity);
 		if (shots >= 0) {
 			const bool fired = !seek && face.lastShots >= 0 && shots != face.lastShots && shots > 0;
 			if (fired) {
@@ -452,6 +555,11 @@ void MethodActing_RunLateFrame(bool afterAnimation) {
 		const double blink = g_blinkEnabled ? BlinkWeight(now, SeedFor(i), g_blink) : 0.0;
 		const double weight = Combine(face.squint, blink);
 		face.lastSeenTick = tick;
+		face.cachedWeight = weight;
+		face.cachedTick = tick;
+		face.cachedStateRev = g_stateRev;
+		face.cachedGridReady = gridReady;
+		face.cachedHasGaze = false;
 
 		MethodActingFlex::EyeIndices eyes;
 		if (!MethodActingFlex::FindEyeIndices(entity, &eyes) || eyes.blink < 0)
@@ -462,9 +570,15 @@ void MethodActing_RunLateFrame(bool afterAnimation) {
 
         if(g_gazeEnabled) {
             MethodActingGaze::FaceView view;
-            if(MethodActingGaze::ReadFace(entity,view)) {
+            bool haveView = false;
+            for (int n = 0; n < nearbyCount; ++n) {
+                if (nearby[n].entity == entity) { view = nearby[n].view; haveView = true; break; }
+            }
+            if (!haveView) haveView = MethodActingGaze::ReadFace(entity, view);
+            if(haveView) {
                 bool fighting=shots>0 || (ownAge>=0 && ownAge<2.5) || (threatAge>=0 && threatAge<1.5);
-                if(!fighting) for(const auto& other:nearby) {
+                if(!fighting) for(int n=0;n<nearbyCount;++n) {
+                    const auto& other = nearby[n];
                     if(other.entity==entity || ReadShotsFired(other.entity)<=0) continue;
                     double distance2=0;
                     for(int k=0;k<3;++k) {
@@ -479,9 +593,10 @@ void MethodActing_RunLateFrame(bool afterAnimation) {
                 // Each glance has a rest period; people do not stare at the nearest player forever.
                 const double phase=std::fmod(now+Unit01(Hash32(SeedFor(i),7))*5,5.0);
                 if(recovering) target={0,0};
-                else if(!fighting && phase<2.4 && Environment::MapCollisionGrid_Ready()) {
+                else if(!fighting && phase<2.4 && gridReady) {
                     double nearest=221;
-                    for(const auto& other:nearby) {
+                    for(int n=0;n<nearbyCount;++n) {
+                        const auto& other = nearby[n];
                         if(other.entity==entity)continue;
                         float d[3],local[3],inv[4];double dist2=0;
                         for(int k=0;k<3;++k){d[k]=other.view.position[k]-view.position[k];dist2+=d[k]*d[k];}
@@ -499,6 +614,7 @@ void MethodActing_RunLateFrame(bool afterAnimation) {
                 if(!face.haveGaze || seek) {face.gaze=target;face.headYaw=targetHead;}
                 else {face.gaze=GazeStep(face.gaze,target,dt);face.headYaw=HeadStep(face.headYaw,targetHead,dt);}
                 face.haveGaze=true;
+                face.cachedHasGaze=true;
                 MethodActingGaze::Apply(entity,face.gaze,afterAnimation?face.headYaw:0.0);
                 if(eyes.lookUp>=0) MethodActingFlex::SetWeight(entity,eyes.lookUp,(float)Clamp01(face.gaze.up/20));
                 if(eyes.lookDown>=0) MethodActingFlex::SetWeight(entity,eyes.lookDown,(float)Clamp01(-face.gaze.up/20));

@@ -17,6 +17,7 @@
 #include "../../Shared/AfxConsole.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -45,12 +46,15 @@ SOCKET g_listenSocket = INVALID_SOCKET;
 
 std::mutex g_clientsMutex;
 std::vector<SOCKET> g_clients;
+std::atomic<int> g_clientCount{ 0 };
 
 std::mutex g_outMutex;
+std::condition_variable g_outCv;
 std::deque<std::string> g_outQueue;
 
 std::mutex g_inMutex;
 std::deque<std::string> g_inQueue;
+std::atomic<bool> g_hasPendingCommands{ false };
 
 std::thread g_acceptThread;
 std::thread g_writeThread;
@@ -108,11 +112,14 @@ void DropAllClients() {
 	std::lock_guard<std::mutex> lock(g_clientsMutex);
 	for (SOCKET s : g_clients) CloseClient(s);
 	g_clients.clear();
+	g_clientCount.store(0, std::memory_order_relaxed);
 }
 
 // Reads whatever a client has sent and splits it into lines. Partial lines are held per client
 // until the terminator arrives, because a batched send can land split across recv boundaries.
 void ServiceClientReads() {
+	if (g_clientCount.load(std::memory_order_relaxed) == 0) return;
+
 	std::vector<SOCKET> dead;
 	static std::vector<std::pair<SOCKET, std::string>> partials;
 
@@ -153,7 +160,10 @@ void ServiceClientReads() {
 					line.pop_back();
 				if (!line.empty()) {
 					std::lock_guard<std::mutex> lock(g_inMutex);
-					if (g_inQueue.size() < kMaxQueuedLines) g_inQueue.push_back(line);
+					if (g_inQueue.size() < kMaxQueuedLines) {
+						g_inQueue.push_back(std::move(line));
+						g_hasPendingCommands.store(true, std::memory_order_release);
+					}
 				}
 			}
 			if (held->size() > 64 * 1024) held->clear(); // a client sending no newlines at all
@@ -168,6 +178,7 @@ void ServiceClientReads() {
 			}
 			CloseClient(s);
 		}
+		g_clientCount.store((int)g_clients.size(), std::memory_order_relaxed);
 		for (auto it = partials.begin(); it != partials.end();) {
 			bool isDead = false;
 			for (SOCKET s : dead) if (it->first == s) { isDead = true; break; }
@@ -197,6 +208,7 @@ void AcceptThread() {
 				{
 					std::lock_guard<std::mutex> lock(g_clientsMutex);
 					g_clients.push_back(client);
+					g_clientCount.store((int)g_clients.size(), std::memory_order_relaxed);
 				}
 				// The CS2 netcon client drains a banner for a moment after connecting and then
 				// starts sending, so announce ourselves the same way. It also makes "did I connect
@@ -212,21 +224,18 @@ void AcceptThread() {
 
 void WriteThread() {
 	DL_BOOT("netcon: write thread running");
-	while (!g_stopping.load()) {
+	while (!g_stopping.load(std::memory_order_acquire)) {
 		std::string line;
-		bool have = false;
 		{
-			std::lock_guard<std::mutex> lock(g_outMutex);
-			if (!g_outQueue.empty()) {
-				line = g_outQueue.front();
-				g_outQueue.pop_front();
-				have = true;
-			}
+			std::unique_lock<std::mutex> lock(g_outMutex);
+			g_outCv.wait(lock, [] {
+				return g_stopping.load(std::memory_order_acquire) || !g_outQueue.empty();
+			});
+			if (g_outQueue.empty()) continue;
+			line = std::move(g_outQueue.front());
+			g_outQueue.pop_front();
 		}
-		if (!have) {
-			Sleep(5);
-			continue;
-		}
+		if (line.empty()) continue;
 
 		// Serialize socket lifetime with the reader: a copied SOCKET can be closed and
 		// reused by accept before send reaches it. Every send is nonblocking; a stalled
@@ -326,7 +335,11 @@ bool Netcon_Start(unsigned short port) {
 
 void Netcon_Stop() {
 	if (!g_running.load()) return;
-	g_stopping.store(true);
+	{
+		std::lock_guard<std::mutex> lock(g_outMutex);
+		g_stopping.store(true, std::memory_order_release);
+	}
+	g_outCv.notify_all();
 
 	UnregisterLogListener();
 
@@ -349,27 +362,31 @@ bool Netcon_Active() { return g_running.load(); }
 unsigned short Netcon_Port() { return g_port; }
 
 int Netcon_ClientCount() {
-	std::lock_guard<std::mutex> lock(g_clientsMutex);
-	return (int)g_clients.size();
+	return g_clientCount.load(std::memory_order_relaxed);
 }
 
 void Netcon_Write(const char* text) {
-	if (!text || !g_running.load()) return;
+	if (!text || !*text || !g_running.load(std::memory_order_relaxed)) return;
+	if (g_clientCount.load(std::memory_order_relaxed) == 0) return;
 	static bool firstQueued = true;
 	if (firstQueued) {
 		firstQueued = false;
 		DL_BOOT("netcon: first line queued for writing");
 	}
-	std::lock_guard<std::mutex> lock(g_outMutex);
-	if (g_outQueue.size() >= kMaxQueuedLines) {
-		g_linesDropped.fetch_add(1);
-		return;
+	{
+		std::lock_guard<std::mutex> lock(g_outMutex);
+		if (g_outQueue.size() >= kMaxQueuedLines) {
+			g_linesDropped.fetch_add(1);
+			return;
+		}
+		g_outQueue.emplace_back(text);
 	}
-	g_outQueue.push_back(std::string(text));
+	g_outCv.notify_one();
 }
 
 void Netcon_PumpMainThread() {
-	if (!g_running.load()) return;
+	if (!g_running.load(std::memory_order_relaxed)) return;
+	if (!g_hasPendingCommands.load(std::memory_order_acquire)) return;
 
 	// Drain the whole queue each frame, but under a cap: a client that pastes a thousand commands
 	// should not stall one frame for all of them.
@@ -377,9 +394,14 @@ void Netcon_PumpMainThread() {
 		std::string cmd;
 		{
 			std::lock_guard<std::mutex> lock(g_inMutex);
-			if (g_inQueue.empty()) return;
-			cmd = g_inQueue.front();
+			if (g_inQueue.empty()) {
+				g_hasPendingCommands.store(false, std::memory_order_relaxed);
+				return;
+			}
+			cmd = std::move(g_inQueue.front());
 			g_inQueue.pop_front();
+			if (g_inQueue.empty())
+				g_hasPendingCommands.store(false, std::memory_order_relaxed);
 		}
 		// Our own commands are dispatched here, not through the engine. Engine_ExecuteClientCmd
 		// goes through a vtable slot that is still a hypothesis on Deadlock, and a wrong slot does

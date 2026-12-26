@@ -4,6 +4,7 @@
 #include "../../../Shared/CamPath.h"   // CamPath / CamPathValue / QEulerAngles (+ g_CamPath)
 #include "../../../Shared/AfxConsole.h"
 
+#include <algorithm>
 #include <cmath>
 
 // Owned by main.cpp; shared with the mirv_campath console command and the
@@ -132,19 +133,29 @@ bool CamPathEval::EvalCurves(const CamMarkers& mk, int seg, double p, Pose& out)
 	return true;
 }
 
+bool CamPathEval::CurvePointAtSegment(const CamMarkers& mk, int seg, double p, double outPos[3]) const {
+	const int n = mk.Count();
+	if (!m_curves || n < 2 || seg < 0 || seg > n - 2)
+		return false;
+	if (p < 0.0) p = 0.0; else if (p > 1.0) p = 1.0;
+	const CamMarker& a = mk.At(seg);
+	const CamMarker& b = mk.At(seg + 1);
+	const double tick = (double)a.tick + p * (double)(b.tick - a.tick);
+	outPos[0] = GraphCurve::SegmentValue((double)a.tick, a.x, a.out[0], (double)b.tick, b.x, b.in[0], tick);
+	outPos[1] = GraphCurve::SegmentValue((double)a.tick, a.y, a.out[1], (double)b.tick, b.y, b.in[1], tick);
+	outPos[2] = GraphCurve::SegmentValue((double)a.tick, a.z, a.out[2], (double)b.tick, b.z, b.in[2], tick);
+	return true;
+}
+
 bool CamPathEval::CurvePointAtShape(const CamMarkers& mk, double s, double outPos[3]) const {
 	const int n = mk.Count();
 	if (!m_curves || n < 2 || (int)m_shapeS.size() != n)
 		return false;
-	int seg = 0;
-	while (seg < n - 2 && s >= m_shapeS[seg + 1]) ++seg;
+	auto it = std::upper_bound(m_shapeS.begin() + 1, m_shapeS.begin() + (n - 1), s);
+	const int seg = (int)(it - m_shapeS.begin()) - 1;
 	const double s0 = m_shapeS[seg], s1 = m_shapeS[seg + 1];
 	double p = (s1 > s0) ? (s - s0) / (s1 - s0) : 1.0;
-	if (p < 0.0) p = 0.0; else if (p > 1.0) p = 1.0;
-	Pose pose;
-	EvalCurves(mk, seg, p, pose);
-	outPos[0] = pose.x; outPos[1] = pose.y; outPos[2] = pose.z;
-	return true;
+	return CurvePointAtSegment(mk, seg, p, outPos);
 }
 
 bool CamPathEval::CanEval() const {
@@ -191,8 +202,8 @@ CamPathEval::Pose CamPathEval::EvalAtTiming(const CamMarkers& mk, double t) cons
 	if (n < 2 || m_duration <= 0.0 || (int)m_keyT.size() != n)
 		return Pose{};
 	if (t < 0.0) t = 0.0; else if (t > m_duration) t = m_duration;
-	int seg = 0;
-	while (seg < n - 2 && t >= m_keyT[seg + 1]) ++seg;
+	auto it = std::upper_bound(m_keyT.begin() + 1, m_keyT.begin() + (n - 1), t);
+	const int seg = (int)(it - m_keyT.begin()) - 1;
 	const double la = m_keyT[seg], lb = m_keyT[seg + 1];
 	const double p = (lb > la) ? (t - la) / (lb - la) : 1.0;
 	return EvalSegP(mk, seg, p);
@@ -202,9 +213,11 @@ CamPathEval::Pose CamPathEval::EvalAtDemoTime(const CamMarkers& mk, double demoT
 	const int n = mk.Count();
 	if (n < 2)
 		return Pose{};
-	int seg = 0;
-	while (seg < n - 2 && demoTime >= mk.At(seg + 1).time) ++seg;
-	const double ta = mk.At(seg).time, tb = mk.At(seg + 1).time;
+	const auto& all = mk.All();
+	auto it = std::upper_bound(all.begin() + 1, all.begin() + (n - 1), demoTime,
+		[](double val, const CamMarker& m) { return val < m.time; });
+	const int seg = (int)(it - all.begin()) - 1;
+	const double ta = all[seg].time, tb = all[seg + 1].time;
 	const double p = (tb > ta) ? (demoTime - ta) / (tb - ta) : 1.0;
 	return EvalSegP(mk, seg, p);
 }
@@ -213,9 +226,11 @@ CamPathEval::Pose CamPathEval::EvalAtTick(const CamMarkers& mk, double tick) con
 	const int n = mk.Count();
 	if (n < 2)
 		return Pose{};
-	int seg = 0;
-	while (seg < n - 2 && tick >= (double)mk.At(seg + 1).tick) ++seg;
-	const double ta = (double)mk.At(seg).tick, tb = (double)mk.At(seg + 1).tick;
+	const auto& all = mk.All();
+	auto it = std::upper_bound(all.begin() + 1, all.begin() + (n - 1), tick,
+		[](double val, const CamMarker& m) { return val < (double)m.tick; });
+	const int seg = (int)(it - all.begin()) - 1;
+	const double ta = (double)all[seg].tick, tb = (double)all[seg + 1].tick;
 	const double p = (tb > ta) ? (tick - ta) / (tb - ta) : 1.0;
 	return EvalSegP(mk, seg, p);
 }
@@ -224,9 +239,11 @@ double CamPathEval::TimingAtTick(const CamMarkers& mk, double tick) const {
 	const int n = mk.Count();
 	if (n < 2 || (int)m_keyT.size() != n)
 		return 0.0;
-	int seg = 0;
-	while (seg < n - 2 && tick >= (double)mk.At(seg + 1).tick) ++seg;
-	const double ta = (double)mk.At(seg).tick, tb = (double)mk.At(seg + 1).tick;
+	const auto& all = mk.All();
+	auto it = std::upper_bound(all.begin() + 1, all.begin() + (n - 1), tick,
+		[](double val, const CamMarker& m) { return val < (double)m.tick; });
+	const int seg = (int)(it - all.begin()) - 1;
+	const double ta = (double)all[seg].tick, tb = (double)all[seg + 1].tick;
 	double p = (tb > ta) ? (tick - ta) / (tb - ta) : 1.0;
 	if (p < 0.0) p = 0.0; else if (p > 1.0) p = 1.0;
 	return m_keyT[seg] + p * (m_keyT[seg + 1] - m_keyT[seg]);

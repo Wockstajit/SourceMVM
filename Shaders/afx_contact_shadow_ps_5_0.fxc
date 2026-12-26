@@ -147,16 +147,32 @@ float4 main(PS_INPUT i) : SV_TARGET
 	float tile = max(atlasInfo.z, 1.0);
 	float2 baseUv = CascadeUv(lightNDC.xy, cascade, atlasSize, tile);
 
+	static const float2 kGoldenDirs[16] =
+	{
+		float2(1.0000000f, 0.0000000f),
+		float2(-0.7373687f, 0.6754905f),
+		float2(0.0874253f, -0.9961711f),
+		float2(0.6084394f, 0.7936003f),
+		float2(-0.9847136f, -0.1741810f),
+		float2(0.8437547f, -0.5367290f),
+		float2(-0.2596030f, 0.9657154f),
+		float2(-0.4609085f, -0.8874477f),
+		float2(0.9393219f, 0.3430369f),
+		float2(-0.9243448f, 0.3815583f),
+		float2(0.4238439f, -0.9057352f),
+		float2(0.2992863f, 0.9541634f),
+		float2(-0.8652126f, -0.5014052f),
+		float2(0.9766751f, -0.2147223f),
+		float2(-0.5751268f, 0.8180643f),
+		float2(-0.1285141f, -0.9917077f)
+	};
 	float shadow = 0.0;
 	float invTaps = 1.0 / (float)taps;
-	float2 texel = soft / atlasSize;
+	float2 softStep = (soft * invTaps) / atlasSize;
 	[loop]
 	for (int t = 0; t < taps; ++t)
 	{
-		float ang = (float)t * 2.399963; // golden angle
-		float rad = texel.x * (0.35 + 0.65 * ((float)t + 1.0) * invTaps);
-		float2 offset = float2(cos(ang), sin(ang)) * rad * atlasSize.x; // in pixels via later /atlas
-		offset = float2(cos(ang), sin(ang)) * (soft * ((float)t + 1.0) * invTaps) / atlasSize;
+		float2 offset = kGoldenDirs[t] * ((float)(t + 1) * softStep);
 		shadow += SampleShadow(baseUv + offset, lightNDC.z, bias);
 	}
 	shadow *= invTaps;

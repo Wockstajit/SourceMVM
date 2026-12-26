@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Globals.h"
+#include <atomic>
+#include <unordered_map>
 #include <windows.h>
 #include "../Deps/release/Detours/src/detours.h"
 
@@ -9,16 +11,41 @@ void HookMirvCommands(HMODULE clientDll);
 bool shouldGlowProjectile(const char* className, int team);
 
 struct MirvGlow {
-	std::map<uint64_t,bool> players;
-	std::map<int32_t,bool> entities;
-
-	std::map<std::string, std::map<std::string, bool>> nades {
-		{ "smokes",     { {"ct", true}, {"t", true} } },
-		{ "grenades",   { {"ct", true}, {"t", true} } },
-		{ "flashbangs", { {"ct", true}, {"t", true} } },
-		{ "molotovs",   { {"ct", true}, {"t", true} } },
-		{ "decoys",     { {"ct", true}, {"t", true} } }
+	enum NadeKind {
+		Nade_Smokes = 0,
+		Nade_Grenades,
+		Nade_Flashbangs,
+		Nade_Molotovs,
+		Nade_Decoys,
+		Nade_Count
 	};
+
+	std::unordered_map<uint64_t, bool> players;
+	std::unordered_map<int32_t, bool> entities;
+
+	// [nadeKind][0 = T, 1 = CT]; all enabled by default.
+	bool nades[Nade_Count][2] = {
+		{ true, true },
+		{ true, true },
+		{ true, true },
+		{ true, true },
+		{ true, true },
+	};
+
+	std::atomic<bool> anyNadeDisabled{ false };
+	std::atomic<bool> hasAnyOverride{ false };
+
+	void RefreshFlags() {
+		bool nadeOff = false;
+		for (int i = 0; i < Nade_Count; ++i) {
+			if (!nades[i][0] || !nades[i][1]) {
+				nadeOff = true;
+				break;
+			}
+		}
+		anyNadeDisabled.store(nadeOff, std::memory_order_relaxed);
+		hasAnyOverride.store(nadeOff || !players.empty() || !entities.empty(), std::memory_order_relaxed);
+	}
 };
 
 extern MirvGlow g_MirvGlow;

@@ -29,6 +29,17 @@ namespace advancedfx {
             m_Buffers.push(buffer);
         }
 
+        void Trim(size_t maxKeep = 0) {
+            while (m_Buffers.size() > maxKeep) {
+                delete m_Buffers.top();
+                m_Buffers.pop();
+            }
+        }
+
+        void Clear() {
+            Trim(0);
+        }
+
     private:
         std::stack<CGrowingBuffer*> m_Buffers;
     };

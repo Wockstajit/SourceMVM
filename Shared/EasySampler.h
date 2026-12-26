@@ -179,7 +179,7 @@ private:
 
 		~Frame()
 		{
-			delete Data;
+			delete[] Data;
 		}
 
 		float * Data;

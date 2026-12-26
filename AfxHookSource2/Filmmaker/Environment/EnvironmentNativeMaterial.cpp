@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include <limits>
 #include "EnvironmentNativeMaterialDetail.h"
+#include "../Relight/Relight.h"
 #include "../Relight/RelightLiteGrid.h"
 namespace Filmmaker::Environment {
 std::atomic<bool> NativeAoRepairReuse{true};
@@ -123,7 +124,7 @@ bool ClusterResources(ID3D11Device* device) {
         }
     }
     if(!state.clusterExtents) {
-        D3D11_BUFFER_DESC d{};d.ByteWidth=state.proofRecordCount*sizeof(Relight::ClusterExtent);
+        D3D11_BUFFER_DESC d{};d.ByteWidth=state.proofRecordCapacity*sizeof(Relight::ClusterExtent);
         d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;
         d.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;d.StructureByteStride=sizeof(Relight::ClusterExtent);
         if(FAILED(device->CreateBuffer(&d,nullptr,&state.clusterExtents))||
@@ -307,19 +308,7 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
         if(!state.proofPrepared){
             state.proofNearby=Relight::StableShadowBudget(set.lights,state.frame.camera,
                 set.shadows&&localEnergy?Relight::ShadowBudgetLimit:0u,state.proofNearby);
-            // How far each close lamp is from being swapped out (Relight::NearShadowKeep): the nearest
-            // eligible lamp outside the budget, against each lamp inside it.
-            {
-                const auto ranked=Relight::ShadowBudget(set.lights,state.frame.camera,unsigned(set.lights.size()));
-                const auto distanceTo=[&](unsigned i){const auto d=set.lights[i].position-state.frame.camera;return std::sqrt(Dot(d,d));};
-                float outsider=std::numeric_limits<float>::infinity();
-                for(auto index:ranked)
-                    if(!set.lights[index].transient&&!set.lights[index].sceneObject&&
-                       std::find(state.proofNearby.begin(),state.proofNearby.end(),index)==state.proofNearby.end()){outsider=distanceTo(index);break;}
-                for(unsigned k=0;k<Relight::ShadowBudgetLimit;++k){
-                    Relight::NearShadowKeeps[k]=1.f;
-                }
-            }
+            for(unsigned k=0;k<Relight::ShadowBudgetLimit;++k)Relight::NearShadowKeeps[k]=1.f;
             state.proofCached=set.shadows&&(localEnergy||fillEnergy)?Relight::StaticShadowSet(set.lights,state.proofNearby,
                 (std::min)(set.staticShadows,Relight::StaticShadowLimit)):std::vector<unsigned>{};
             const auto& shadowed=state.proofNearby;const auto& cached=state.proofCached;
@@ -406,11 +395,18 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
             if(ownWick||(viewport.MaxDepth<=.1f+1e-6f&&VfxOwnMuzzle(light))){append(Relight::ToRecord(light,set.intensity));continue;}
             if(first==~0u){if(!set.shadows||!light.transient)append(Relight::ToRecord(light,set.intensity));continue;}
             // Shadow reach: receivers past it skip this light's shadow lookup (ShadowReachDepth).
+            const bool needCube=set.cubeShadows&&!g_cubeShadowUnsupported.load(std::memory_order_relaxed);
+            Relight::LightRecord baseRecord{};
+            bool hasBaseRecord=false;
+            auto ensureBaseRecord=[&]()->const Relight::LightRecord&{
+                if(!hasBaseRecord){baseRecord=Relight::ToRecord(light,set.intensity);hasBaseRecord=true;}
+                return baseRecord;
+            };
             const float shadowReach=set.shadowRadiance>0&&!Relight::HasFixtureProjection(light)?
-                Relight::LightVisibleReach(Relight::ToRecord(light,set.intensity),light.range,set.shadowRadiance):0.f;
+                Relight::LightVisibleReach(ensureBaseRecord(),light.range,set.shadowRadiance):0.f;
             // One cube record instead of six face records (Relight::ToCubeShadowRecord).
             Relight::LightRecord cube{};
-            if(set.cubeShadows&&!g_cubeShadowUnsupported.load(std::memory_order_relaxed)&&
+            if(needCube&&
                Relight::ToCubeShadowRecord(light,set.intensity,state.proofMatrices[first].data(),first,cube)){
                 if(shadowReach>0&&shadowReach<light.range)cube[Relight::ShadowReachSlot]=Relight::ShadowReachDepth(cube,shadowReach);
                 if(set.shadowReach<0)cube[Relight::ShadowReachSlot]=1e-7f; // diagnostic: no lookups
@@ -421,8 +417,9 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
                     litRows.resize(records.size());litRows.back()=Relight::ToLitBoundsRow({litLow,litHigh,true});}
                 continue;
             }
+            const auto& sharedBase=ensureBaseRecord();
             for(unsigned face=0;face<Relight::FixtureFaces(light);++face){
-                auto record=Relight::ToShadowedRecord(light,set.intensity,
+                auto record=Relight::ToShadowedRecord(sharedBase,light,
                     state.proofMatrices[first+face].data(),first+face);
                 if(shadowReach>0&&shadowReach<light.range)
                     record[Relight::ShadowReachSlot]=Relight::ShadowReachDepth(record,shadowReach);
@@ -447,7 +444,7 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
             state.glassCookies=nullptr;
             if(set.stainedGlass>0&&state.frame.occlusion->visual){
                 const auto beams=Relight::PrepareStainedGlass(device,ctx,state.frame.occlusion->visual,&records.back(),
-                    state.proofAtlas.Get(),state.proofComparison.Get(),direction,radiance*set.stainedGlass,state.probeFrame);
+                    state.proofAtlas.Get(),state.proofComparison.Get(),direction,radiance*set.stainedGlass,state.probeFrame,MapSunTileRevision());
                 if(beams.cookies&&!beams.records.empty()){
                     // Each beam is stopped by the world behind its glass (its own shadow map). A beam
                     // without one is dropped rather than lighting through walls.
@@ -487,37 +484,51 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
     const bool gridBudget=grid.size<=16*1024*1024/(sizeof(UINT)*(wantSummaries?2:1));
     if(!gridBudget)grid=Relight::MakeClusterGrid(1,1,recordCount,farDistance);
     const bool summaries=gridBudget&&wantSummaries;
-    if(grid.size!=state.clusterGrid.size||summaries!=state.clusterSummaries) {
-        state.proofMasks.Reset();state.proofMaskSrv.Reset();state.clusterMaskUav.Reset();
-        state.proofViewGate.Invalidate();
-    }
+    const UINT neededMaskWords=summaries?grid.size*2:grid.size;
     state.clusterGrid=grid;
     state.clusterSummaries=summaries;
-    if(state.proofRecordCount!=recordCount){
-        state.proofRecordCount=recordCount;
+    state.proofRecordCount=recordCount;
+    // Grow-only capacities avoid destroying/recreating 6 GPU buffers + 16 MiB fallback mask
+    // twice per frame when transient muzzle/molotov records or the viewmodel pass alter recordCount.
+    if(recordCount>state.proofRecordCapacity){
+        state.proofRecordCapacity=(std::max)(recordCount,state.proofRecordCapacity?state.proofRecordCapacity*2:64u);
         state.proofLightUav.Reset();state.proofLights.Reset();state.proofLightSrv.Reset();
         state.proofLocalLights.Reset();state.proofLocalLightSrv.Reset();state.proofLocalLightUav.Reset();
-        state.proofMasks.Reset();state.proofMaskSrv.Reset();state.clusterMaskUav.Reset();
         state.clusterExtents.Reset();state.clusterExtentSrv.Reset();state.clusterExtentUav.Reset();
         state.proofAuthored.Reset();state.proofAuthoredSrv.Reset();
         state.proofLitBounds.Reset();state.proofLitBoundsSrv.Reset();state.proofUploadedLitBounds.clear();state.proofLitBoundsUploaded=false;
         state.proofUploadedRecords.clear();state.proofViewGate.Invalidate();
     }
-    if(!state.proofLights||!state.proofMasks||!state.proofAuthored||!state.proofLightSrv||!state.proofMaskSrv||!state.proofAuthoredSrv){
-        state.proofLightUav.Reset();state.proofLights.Reset();state.proofMasks.Reset();state.proofAuthored.Reset();
-        state.proofUploadedRecords.clear();state.proofViewGate.Invalidate();
-        state.proofLightSrv.Reset();state.proofMaskSrv.Reset();state.proofAuthoredSrv.Reset();
-        auto buffer=[&](UINT stride,UINT count,const void* data,bool unordered,ComPtr<ID3D11Buffer>& out,ComPtr<ID3D11ShaderResourceView>& srv){
+    if(neededMaskWords>state.proofMaskCapacity){
+        state.proofMaskCapacity=(std::max)(neededMaskWords,state.proofMaskCapacity?state.proofMaskCapacity+state.proofMaskCapacity/2:neededMaskWords);
+        state.proofMasks.Reset();state.proofMaskSrv.Reset();state.clusterMaskUav.Reset();
+        state.proofMaskInitialized=false;state.proofViewGate.Invalidate();
+    }
+    const bool maskLayoutChanged=!state.proofMaskInitialized||
+        grid.size!=state.proofMaskGrid.size||grid.lights.count!=state.proofMaskGrid.lights.count||
+        grid.lights.words!=state.proofMaskGrid.lights.words||grid.tilesX!=state.proofMaskGrid.tilesX||
+        grid.tilesY!=state.proofMaskGrid.tilesY||grid.sliceCount!=state.proofMaskGrid.sliceCount||
+        summaries!=state.proofMaskSummaries;
+    if(maskLayoutChanged)state.proofViewGate.Invalidate();
+    if(!state.proofLights||!state.proofMasks||!state.proofAuthored||!state.proofLightSrv||!state.proofMaskSrv||!state.proofAuthoredSrv||!state.clusterMaskUav){
+        auto buffer=[&](UINT stride,UINT count,bool unordered,ComPtr<ID3D11Buffer>& out,ComPtr<ID3D11ShaderResourceView>& srv){
             D3D11_BUFFER_DESC d{};d.ByteWidth=stride*count;d.BindFlags=D3D11_BIND_SHADER_RESOURCE|(unordered?D3D11_BIND_UNORDERED_ACCESS:0);d.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;d.StructureByteStride=stride;
-            D3D11_SUBRESOURCE_DATA initial{};initial.pSysMem=data;return SUCCEEDED(device->CreateBuffer(&d,data?&initial:nullptr,&out))&&SUCCEEDED(device->CreateShaderResourceView(out.Get(),nullptr,&srv));
+            return SUCCEEDED(device->CreateBuffer(&d,nullptr,&out))&&SUCCEEDED(device->CreateShaderResourceView(out.Get(),nullptr,&srv));
         };
-        // Every record is live in every cluster: the shader's own per-record
-        // frustum and box test culls, which is correct but costs a test per
-        // light per pixel. Real cluster addressing is the performance answer.
-        const auto masks=state.clusterSummaries?Relight::ClusterSummaryFallback(state.clusterGrid):Relight::ClusterFallback(state.clusterGrid);
-        if(!buffer(480,recordCount,nullptr,true,state.proofLights,state.proofLightSrv)||
-           !buffer(480,recordCount,nullptr,false,state.proofAuthored,state.proofAuthoredSrv)||
-           !buffer(4,UINT(masks.size()),masks.data(),true,state.proofMasks,state.proofMaskSrv))return false;
+        if(!state.proofLights||!state.proofLightSrv){
+            state.proofLightUav.Reset();state.proofLights.Reset();state.proofLightSrv.Reset();state.proofViewGate.Invalidate();
+            if(!buffer(480,state.proofRecordCapacity,true,state.proofLights,state.proofLightSrv))return false;
+        }
+        if(!state.proofAuthored||!state.proofAuthoredSrv){
+            state.proofAuthored.Reset();state.proofAuthoredSrv.Reset();state.proofUploadedRecords.clear();state.proofViewGate.Invalidate();
+            if(!buffer(480,state.proofRecordCapacity,false,state.proofAuthored,state.proofAuthoredSrv))return false;
+        }
+        if(!state.proofMasks||!state.proofMaskSrv||!state.clusterMaskUav){
+            state.proofMasks.Reset();state.proofMaskSrv.Reset();state.clusterMaskUav.Reset();
+            state.proofMaskInitialized=false;state.proofViewGate.Invalidate();
+            if(!buffer(4,state.proofMaskCapacity,true,state.proofMasks,state.proofMaskSrv)||
+               FAILED(device->CreateUnorderedAccessView(state.proofMasks.Get(),nullptr,&state.clusterMaskUav)))return false;
+        }
     }
     if(!state.proofBlackCube||!state.proofBlackCubeArray||!state.proofBlack2d||!state.proofBlackArray){
         const float black[4]{};D3D11_SUBRESOURCE_DATA initial[6]{};for(auto& i:initial){i.pSysMem=black;i.SysMemPitch=16;}
@@ -618,13 +629,14 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
                     state.engineLightmapWidth,state.engineLightmapHeight,state.engineLightmapArray);
         }
     }
-    if(!state.proofLocalLights){D3D11_BUFFER_DESC d{};d.ByteWidth=recordCount*480;d.StructureByteStride=480;
+    if(!state.proofLocalLights){D3D11_BUFFER_DESC d{};d.ByteWidth=state.proofRecordCapacity*480;d.StructureByteStride=480;
         d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;d.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
         if(FAILED(device->CreateBuffer(&d,nullptr,&state.proofLocalLights))||
            FAILED(device->CreateShaderResourceView(state.proofLocalLights.Get(),nullptr,&state.proofLocalLightSrv))||
            FAILED(device->CreateUnorderedAccessView(state.proofLocalLights.Get(),nullptr,&state.proofLocalLightUav)))return false;}
-    if(!state.sunCascadeParams){D3D11_BUFFER_DESC d{};d.ByteWidth=4*sizeof(Matrix);d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+    if(!state.sunCascadeParams){D3D11_BUFFER_DESC d{};d.ByteWidth=8*sizeof(Matrix);d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         if(FAILED(device->CreateBuffer(&d,nullptr,&state.sunCascadeParams)))return false;
+        d.ByteWidth=4*sizeof(Matrix);
         d.BindFlags=D3D11_BIND_UNORDERED_ACCESS;d.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
         D3D11_UNORDERED_ACCESS_VIEW_DESC u{};u.Format=DXGI_FORMAT_R32_TYPELESS;u.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
         u.Buffer.NumElements=d.ByteWidth/4;u.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;
@@ -646,13 +658,62 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
     work->UpdateSubresource(state.proofRebaseParams.Get(),0,nullptr,rebaseParams,0,0);
     const bool authoredChanged=!state.frame.relight.hoist||state.proofUploadedRecords.size()!=records.size()||
         std::memcmp(state.proofUploadedRecords.data(),records.data(),records.size()*sizeof(records[0]))!=0;
-    if(authoredChanged)work->UpdateSubresource(state.proofAuthored.Get(),0,nullptr,records.data(),0,0);
+    if(authoredChanged){
+        const D3D11_BOX range{0,0,0,UINT(records.size()*sizeof(records[0])),1,1};
+        work->UpdateSubresource(state.proofAuthored.Get(),0,&range,records.data(),0,0);
+    }
+    if(maskLayoutChanged||!state.proofMaskInitialized){
+        // GPU-clear the mask buffer to zero and upload only the small non-zero fallback ranges
+        // (ones, nearby, and contiguous probes+reflections tiles/slices) — bit-identical to
+        // ClusterFallback / ClusterSummaryFallback without a 16 MiB CPU vector allocation.
+        // Stage through proofMaskUpload with left=0 + CopySubresourceRegion so deferred contexts
+        // never hit the D3D11 non-DCL UpdateSubresource(non-zero pDstBox->left) runtime bug.
+        const UINT onesStart=grid.probes.tiles;
+        const UINT onesEnd=grid.reflections.slices+grid.sliceCount*grid.reflections.words;
+        const UINT onesCount=onesEnd>onesStart?onesEnd-onesStart:0u;
+        const UINT maxChunk=(std::max)({grid.lights.words,grid.probes.words,grid.reflections.words,onesCount,32u});
+        if(!state.proofMaskUpload||state.proofMaskUploadWords<maxChunk){
+            state.proofMaskUpload.Reset();state.proofMaskUploadWords=0;
+            D3D11_BUFFER_DESC ud{};ud.ByteWidth=maxChunk*4;ud.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+            ud.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;ud.StructureByteStride=4;
+            if(FAILED(device->CreateBuffer(&ud,nullptr,&state.proofMaskUpload)))return false;
+            state.proofMaskUploadWords=maxChunk;
+        }
+        const UINT zero[4]{};
+        work->ClearUnorderedAccessViewUint(state.clusterMaskUav.Get(),zero);
+        auto uploadWords=[&](UINT startWord,const uint32_t* data,UINT count){
+            if(!count)return;
+            const D3D11_BOX srcBox{0,0,0,count*4,1,1};
+            work->UpdateSubresource(state.proofMaskUpload.Get(),0,&srcBox,data,0,0);
+            work->CopySubresourceRegion(state.proofMasks.Get(),0,startWord*4,0,0,state.proofMaskUpload.Get(),0,&srcBox);
+        };
+        const auto lightOnes=Relight::FullMask(grid.lights.count,1);
+        const auto probeOnes=Relight::FullMask(grid.probes.count,1);
+        const auto reflOnes=Relight::FullMask(grid.reflections.count,1);
+        uploadWords(grid.lights.ones,lightOnes.data(),UINT(lightOnes.size()));
+        uploadWords(grid.probes.ones,probeOnes.data(),UINT(probeOnes.size()));
+        uploadWords(grid.reflections.ones,reflOnes.data(),UINT(reflOnes.size()));
+        uploadWords(grid.lights.nearby,lightOnes.data(),UINT(lightOnes.size()));
+        if(onesCount){
+            if(state.proofMaskOneScratch.size()<onesCount)state.proofMaskOneScratch.assign(onesCount,1u);
+            uploadWords(onesStart,state.proofMaskOneScratch.data(),onesCount);
+        }
+        if(summaries&&grid.lights.words<=32){
+            uint32_t occupied=0;
+            for(uint32_t w=0;w<grid.lights.words;++w)if(lightOnes[w])occupied|=1u<<w;
+            std::array<uint32_t,32> summaryRow{};
+            summaryRow.fill(occupied);
+            uploadWords(grid.size+grid.lights.ones,summaryRow.data(),grid.lights.words);
+            uploadWords(grid.size+grid.lights.nearby,summaryRow.data(),grid.lights.words);
+        }
+        state.proofMaskGrid=grid;state.proofMaskSummaries=summaries;state.proofMaskInitialized=true;
+    }
     // The records' lit bounds for the cluster bounds pass: one row per record, uploaded when they change.
     static const std::vector<Relight::LitBoundsRow> noLitBounds;
     const auto& litRows=relight&&recordCache.litBounds.size()==recordCount?recordCache.litBounds:noLitBounds;
     bool litBoundsActive=false,litBoundsChanged=false;
     if(!litRows.empty()){
-        if(!state.proofLitBounds){D3D11_BUFFER_DESC d{};d.ByteWidth=recordCount*UINT(sizeof(Relight::LitBoundsRow));
+        if(!state.proofLitBounds){D3D11_BUFFER_DESC d{};d.ByteWidth=state.proofRecordCapacity*UINT(sizeof(Relight::LitBoundsRow));
             d.StructureByteStride=sizeof(Relight::LitBoundsRow);d.BindFlags=D3D11_BIND_SHADER_RESOURCE;d.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
             if(FAILED(device->CreateBuffer(&d,nullptr,&state.proofLitBounds))||
                FAILED(device->CreateShaderResourceView(state.proofLitBounds.Get(),nullptr,&state.proofLitBoundsSrv))){
@@ -662,7 +723,10 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
             litBoundsActive=true;
             litBoundsChanged=!state.proofLitBoundsUploaded||state.proofUploadedLitBounds.size()!=litRows.size()||
                 std::memcmp(state.proofUploadedLitBounds.data(),litRows.data(),litRows.size()*sizeof(litRows[0]))!=0;
-            if(litBoundsChanged)work->UpdateSubresource(state.proofLitBounds.Get(),0,nullptr,litRows.data(),0,0);
+            if(litBoundsChanged){
+                const D3D11_BOX range{0,0,0,UINT(litRows.size()*sizeof(litRows[0])),1,1};
+                work->UpdateSubresource(state.proofLitBounds.Get(),0,&range,litRows.data(),0,0);
+            }
         }
     }
     // Bounds that were in use and no longer are (the switch, a shadow reach) rebuild the lists too.
@@ -670,8 +734,7 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
     auto cb=state.proofRebaseParams.Get();auto native=view.Get();
     auto uav=state.proofLightUav.Get();auto authored=state.proofAuthoredSrv.Get();const UINT keep=~0u;
     // The same cascades for player bodies, moved toward the sun so a body never shadows itself (see
-    // RelightSettings::characterSelfShadowUnits). Run FIRST: the rebase pass also writes the light
-    // records, and the normal pass below must be the one whose values remain.
+    // RelightSettings::characterSelfShadowUnits). Rebased alongside normal cascades in one dispatch.
     Matrix characterMatrices[4]{};for(unsigned i=0;i<4;++i)characterMatrices[i]=state.proofMatrices[OwnedSunTiles[i]];
     if(viewport.MinDepth>0&&SkyboxSunShadow(&skyboxMatrix))for(auto& matrix:characterMatrices)matrix=skyboxMatrix;
     for(auto& matrix:characterMatrices)
@@ -701,27 +764,18 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
         {(recordCount+63)/64,clustered?(recordCount+63)/64:0u,clustered?fillGroups:0u},authoredChanged||litBoundsChanged,engineClustered?Relight::NativeClusterDispatches(grid):std::array<UINT,4>{});
     if(!gated)state.proofViewGate.Invalidate();
     auto dispatch=[&](unsigned pass,UINT groups){if(gated)work->DispatchIndirect(state.proofViewGate.Arguments(),pass*12);else work->Dispatch(groups,1,1);};
-    {
-        work->UpdateSubresource(state.sunCascadeParams.Get(),0,nullptr,characterMatrices,0,0);
-        work->CSSetShader(state.proofRebase.Get(),nullptr,0);
-        cb=state.proofRebaseParams.Get();work->CSSetConstantBuffers(0,1,&cb);
-        cb=state.sunCascadeParams.Get();work->CSSetConstantBuffers(2,1,&cb);
-        work->CSSetConstantBuffers(4,1,&native);work->CSSetShaderResources(0,1,&authored);
-        ID3D11UnorderedAccessView* characterOutputs[]{state.characterSunCascadeUav.Get(),state.proofLocalLightUav.Get()};
-        work->CSSetUnorderedAccessViews(1,2,characterOutputs,nullptr);
-        auto lightUav=state.proofLightUav.Get();work->CSSetUnorderedAccessViews(0,1,&lightUav,&keep);
-        dispatch(0,(recordCount+63)/64);
-        ID3D11UnorderedAccessView* clearCharacter[2]{};work->CSSetUnorderedAccessViews(1,2,clearCharacter,nullptr);
-    }
-    work->UpdateSubresource(state.sunCascadeParams.Get(),0,nullptr,sunMatrices,0,0);
+    Matrix bothSunMatrices[8]{};
+    std::copy(std::begin(sunMatrices),std::end(sunMatrices),bothSunMatrices);
+    std::copy(std::begin(characterMatrices),std::end(characterMatrices),bothSunMatrices+4);
+    work->UpdateSubresource(state.sunCascadeParams.Get(),0,nullptr,bothSunMatrices,0,0);
     cb=state.proofRebaseParams.Get();
     work->CSSetShader(state.proofRebase.Get(),nullptr,0);work->CSSetConstantBuffers(0,1,&cb);
     work->CSSetConstantBuffers(4,1,&native);work->CSSetShaderResources(0,1,&authored);
     cb=state.sunCascadeParams.Get();work->CSSetConstantBuffers(2,1,&cb);
-    ID3D11UnorderedAccessView* sunOutputs[]{state.sunCascadeUav.Get(),state.proofLocalLightUav.Get()};
-    work->CSSetUnorderedAccessViews(1,2,sunOutputs,nullptr);
+    ID3D11UnorderedAccessView* sunOutputs[]{state.sunCascadeUav.Get(),state.proofLocalLightUav.Get(),state.characterSunCascadeUav.Get()};
+    work->CSSetUnorderedAccessViews(1,3,sunOutputs,nullptr);
     work->CSSetUnorderedAccessViews(0,1,&uav,&keep);dispatch(0,(recordCount+63)/64);
-    ID3D11UnorderedAccessView* noSunOutputs[2]{};work->CSSetUnorderedAccessViews(1,2,noSunOutputs,nullptr);
+    ID3D11UnorderedAccessView* noSunOutputs[3]{};work->CSSetUnorderedAccessViews(1,3,noSunOutputs,nullptr);
     if(clustered) {
         work->UpdateSubresource(state.clusterParams.Get(),0,nullptr,&params,0,0);
         cb=state.clusterParams.Get();auto b1=nativeViewport.Get();
@@ -757,46 +811,47 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
         }
     }
     ComPtr<ID3D11CommandList> commands;
-    if(FAILED(work->FinishCommandList(FALSE,&commands))){state.proofViewGate.Invalidate();return false;}
+    if(FAILED(work->FinishCommandList(FALSE,&commands))){state.proofViewGate.Invalidate();state.proofMaskInitialized=false;return false;}
     {GPU_PASS_SCOPE(ctx,"lights: rebase + clusters");ctx->ExecuteCommandList(commands.Get(),TRUE);}
     if(engineClustered)state.nativeClusters.Commit();
     if(gated)state.proofViewGate.Commit();
     if(authoredChanged){state.proofUploadedRecords=records;++state.proofAuthoredUploads;state.proofAuthoredBytes+=records.size()*sizeof(records[0]);}
     if(litBoundsActive&&litBoundsChanged){state.proofUploadedLitBounds=litRows;state.proofLitBoundsUploaded=true;}
     state.proofLitBoundsActive=litBoundsActive;
+    state.probeTraced=false;
+    state.liteGrid=false;
+    // Lite keeps no bounce volume: drop the traced one's memory when the mode is switched on.
+    if(relight&&state.frame.relight.lite&&!state.liteReleasedProbes){Relight::EndProbeGi();Relight::EndScreenGi();}
+    if(relight&&!state.frame.relight.lite&&state.liteReleasedProbes)Relight::EndLiteGrid();
+    state.liteReleasedProbes=relight&&state.frame.relight.lite;
     if(relight){
         const Vec3 low=state.frame.occlusion?state.frame.occlusion->low:Vec3{-32768,-32768,-32768};
         const Vec3 high=state.frame.occlusion?state.frame.occlusion->high:Vec3{32768,32768,32768};
-        state.probeBinding=Relight::AmbientProbe(device,low,high,Relight::AmbientFill(state.frame.relight));
-        // Lite: the bounce grid once its first bake is done, the map-wide fill until then.
-        state.liteGrid=false;
-        if(state.frame.relight.lite&&state.frame.occlusion&&state.probeBinding.constants){
+        if(state.frame.relight.probeCheck==2&&state.frame.occlusion){
+            const auto margin=Vec3{32,32,32};
+            state.probeBinding=Relight::NeutralProbe(device,state.frame.occlusion->low-margin,state.frame.occlusion->high+margin);
+        }else if(state.frame.relight.gi&&!state.frame.relight.lite&&(!state.frame.relight.probeCheck||state.frame.relight.probeCheck>=3)&&state.frame.relight.cost==0){
+            const auto traced=Relight::PrepareProbeGi(device,ctx,state.frame.occlusion,state.frame.relight,
+                recordCache.bounceRecords,state.proofAtlas.Get(),state.proofComparison.Get(),state.probeFrame,state.proofStaticLights,state.frame.camera,state.glassCookies,
+                ViewForward(state.frame.angles));
+            if(traced.constants){
+                state.probeBinding=traced;state.probeTraced=true;
+                // Diagnostics 5/6: the traced binding with the ambient probe's texture, or with its constants.
+                if(state.frame.relight.probeCheck>=5){
+                    const auto ambient=Relight::AmbientProbe(device,low,high,Relight::AmbientFill(state.frame.relight));
+                    if(state.frame.relight.probeCheck==5)state.probeBinding.irradiance=ambient.irradiance;
+                    else{state.probeBinding.constants=ambient.constants;state.probeBinding.packing=ambient.packing;}
+                }
+            }
+        }else if(state.frame.relight.lite&&state.frame.occlusion){
             const auto grid=Relight::PrepareLiteGrid(device,state.frame.occlusion,state.frame.relight);
             if(grid.constants){state.probeBinding=grid;state.liteGrid=true;}
-        }else if(!state.frame.relight.lite&&state.liteReleasedProbes)Relight::EndLiteGrid();
+        }
+        // Only build the fallback ambient probe when neither NeutralProbe, ProbeGi, nor LiteGrid supplied one.
+        if(!state.probeBinding.constants)
+            state.probeBinding=Relight::AmbientProbe(device,low,high,Relight::AmbientFill(state.frame.relight));
         if(state.frame.relight.lite&&state.probeBinding.constants&&state.frame.relight.reflections>0)
             Relight::AddLiteReflection(device,state.frame.relight,state.frame.camera,state.probeBinding);
-    }
-    if(relight&&state.frame.relight.probeCheck==2&&state.frame.occlusion) {
-        const auto margin=Vec3{32,32,32};
-        state.probeBinding=Relight::NeutralProbe(device,state.frame.occlusion->low-margin,state.frame.occlusion->high+margin);
-    }
-    state.probeTraced=false;
-    // Lite keeps no bounce volume: drop the traced one's memory when the mode is switched on.
-    if(relight&&state.frame.relight.lite&&!state.liteReleasedProbes){Relight::EndProbeGi();Relight::EndScreenGi();}
-    state.liteReleasedProbes=relight&&state.frame.relight.lite;
-    if(relight&&state.frame.relight.gi&&!state.frame.relight.lite&&(!state.frame.relight.probeCheck||state.frame.relight.probeCheck>=3)&&state.frame.relight.cost==0) {
-        const auto traced=Relight::PrepareProbeGi(device,ctx,state.frame.occlusion,state.frame.relight,
-            recordCache.bounceRecords,state.proofAtlas.Get(),state.proofComparison.Get(),state.probeFrame,state.proofStaticLights,state.frame.camera,state.glassCookies,
-            ViewForward(state.frame.angles));
-        if(traced.constants){state.probeBinding=traced;state.probeTraced=true;}
-        // Diagnostics 5/6: the traced binding with the ambient probe's texture, or with its constants.
-        if(traced.constants&&state.frame.relight.probeCheck>=5){
-            const Vec3 low=state.frame.occlusion?state.frame.occlusion->low:Vec3{-32768,-32768,-32768},high=state.frame.occlusion?state.frame.occlusion->high:Vec3{32768,32768,32768};
-            const auto ambient=Relight::AmbientProbe(device,low,high,Relight::AmbientFill(state.frame.relight));
-            if(state.frame.relight.probeCheck==5)state.probeBinding.irradiance=ambient.irradiance;
-            else{state.probeBinding.constants=ambient.constants;state.probeBinding.packing=ambient.packing;}
-        }
     }
     if(relight){
         const auto skybox=state.frame.occlusion?state.frame.occlusion->skybox:nullptr;
@@ -1033,8 +1088,8 @@ NativeMaterialSunScope::NativeMaterialSunScope(ID3D11DeviceContext* ctx,bool ena
     if(!supported)return;
     ComPtr<ID3D11PixelShader> ps;ctx->PSGetShader(&ps,nullptr,nullptr);UINT tag=0;size=sizeof(tag);
     if(!ps||FAILED(ps->GetPrivateData(SunAbiTag,&size,&tag))||tag!=1)return;
-    ComPtr<ID3D11PixelShader> coverage;size=sizeof(ID3D11PixelShader*);
-    if(FAILED(::Filmmaker::GetOwnedInterface(::Filmmaker::RawOwner(ps),CoverageShaderTag,&size,(void**)coverage.GetAddressOf()))||!coverage)return;
+    ComPtr<ID3D11PixelShader> coverage=EnsureCoverageShader(ps.Get(),false);
+    if(!coverage)return;
     ComPtr<ID3D11GeometryShader> gs;ctx->GSGetShader(&gs,nullptr,nullptr);
     ComPtr<ID3D11HullShader> hs;ctx->HSGetShader(&hs,nullptr,nullptr);
     ComPtr<ID3D11DomainShader> ds;ctx->DSGetShader(&ds,nullptr,nullptr);
@@ -1094,6 +1149,7 @@ Sun FrameSun(const Frame& frame){
 }
 }
 void PrepareNativeMaterialFrame(const Frame& frame){
+    Relight::ServiceRenderTeardown();
     state.skyApplied=false;
     NextAmbientOcclusionFrame();
     NextSunVisibilityFrame();
@@ -1101,7 +1157,9 @@ void PrepareNativeMaterialFrame(const Frame& frame){
     state.proofPrepared=false;state.proofResourcesReady=false;state.proofPreparedView.Reset();state.proofPreparedViewport.Reset();state.proofUploads=0;
     for(auto& cache:state.proofRecordCache)cache.valid=false;
     state.litDraws=0;
-    state.proofAuthoredUploads=0;state.proofAuthoredBytes=0;state.proofViewGate.Invalidate();
+    state.proofAuthoredUploads=0;state.proofAuthoredBytes=0;
+    // Keep state.proofViewGate valid across frames: LightingViewGateShader compares the exact
+    // GPU view/viewport rows and CPU keys, so paused/static frames skip redundant GPU rebasing.
     const auto climate=EffectiveClimate(frame.scene.climate);
     state.skyEnabled=climate[CL_sky]>0;
     // Owned lighting substitutes the lightmap itself, with its own fill; the plain unbake is for
@@ -1116,8 +1174,32 @@ void PrepareNativeMaterialFrame(const Frame& frame){
     state.requested=frame.active&&(frame.proof.enabled||climate[CL_relighting]>.5f);
     state.wanted=state.requested;
     state.fixturePass=state.requested&&!frame.proof.enabled&&!frame.relight.enabled&&std::abs(climate[CL_ambient]-1.f)>1e-6f;
+    if(!frame.active&&!state.wanted&&!state.unbake&&!state.live){
+        state.frame=Frame{};
+        state.sceneTarget=nullptr;
+        state.frameHasInvWorldToClip=false;
+        if(state.idleFrames<120)++state.idleFrames;
+        if(state.idleFrames>=120&&!state.timing.measuring&&!state.timing.pending&&
+           (state.proofLights||state.proofMasks||state.color||state.relightAmbient||state.probeBinding.constants||!state.sharedLightingPool.empty())){
+            ResetNativeMaterial();
+        }
+        return;
+    }
+    state.idleFrames=0;
     state.next=FrameSun(frame);state.generation=frame.generation;state.frame=frame;
     state.sceneTarget=nullptr; // the first main-view lit draw of this frame records it again
+    state.frameHasInvWorldToClip=frame.hasWorldToClip&&Inverse(frame.worldToClip,state.frameInvWorldToClip);
+    if(frame.relight.enabled){
+        const auto& set=frame.relight;
+        state.frameSunDir=Relight::SunDirection(set.sunAngles);
+        state.frameSunRadiance=Relight::SunRadiance(set);
+        if(set.probeCheck==1||set.probeCheck==2)Relight::AmbientRows(Relight::ProbeNeutral,Relight::ProbeNeutral,state.frameAmbient.data());
+        else{const auto fill=Relight::AmbientFill(set);Relight::AmbientRows(fill[2],fill[5],state.frameAmbient.data());}
+        Relight::ShadowFilterRows(Relight::LampFilterTexels(set.lampAngle,set.shadowSoftness),state.frameFilterRows.data());
+        state.frameFilterRows[0]=2*std::tan(std::clamp(set.lampAngle,0.f,5.f)*.00872664626f)*std::clamp(set.shadowSoftness,0.f,4.f);
+        state.frameFilterRows[1]=Relight::FaceGuardTexels/Relight::AtlasWidth;
+        state.frameFilterRows[2]=Relight::FaceGuardTexels/Relight::AtlasHeight;
+    }
 }
 bool BindNativeMaterial(ID3D11DeviceContext* ctx,ID3D11Texture2D* target,ID3D11Texture2D* depth,const Frame& frame,ID3D11Texture2D* nativeHdrSource){
     const auto climate=EffectiveClimate(frame.scene.climate);

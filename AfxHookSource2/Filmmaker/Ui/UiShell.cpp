@@ -21,6 +21,7 @@
 #include "UiSection.h"
 #include "UiTimeline.h"
 #include "Sections/BotsDeck.h"
+#include "Sections/ConfigCameraUi.h"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -212,9 +213,17 @@ void CycleGameUi(PanelCtx& c) {
 	SetGameUi(c.act, (ShellModel::GameUi)next);
 }
 
-void ToggleTrueView(PanelCtx& c) { c.act.Run("cl_demo_predict %d", c.m.shell.trueView ? 0 : 1); }
+// True view keeps its "another demo version" choice while it is off, so on brings back the same one.
+bool& MismatchChoice(PanelCtx& c) { return c.Flag("shell.trueview.mismatch", false); }
+void ToggleTrueView(PanelCtx& c) {
+	bool& mismatch = MismatchChoice(c);
+	if (c.m.shell.trueView && mismatch != c.m.shell.trueViewMismatch) { mismatch = c.m.shell.trueViewMismatch; c.ui.Touch(); }
+	c.act.Run("cl_demo_predict %d", c.m.shell.trueView ? 0 : mismatch ? 2 : 1);
+}
 void ToggleXray(PanelCtx& c) { c.act.Run("mirv_filmmaker xray %s", c.m.shell.xray ? "off" : "on"); }
 void ToggleBlackout(PanelCtx& c) { c.act.Run("mirv_filmmaker blackout toggle"); }
+// The key that toggles it, as bound now (hud.hide).
+const char* BlackoutKey(const Model& m) { return m.hud.movie.keyHide.empty() ? "F8" : m.hud.movie.keyHide.c_str(); }
 
 void SwitchLayout(ShellState& st) {
 	st.layout = st.layout == Layout::Studio ? Layout::Viewfinder : Layout::Studio;
@@ -445,14 +454,27 @@ float ShortcutHints(ImDrawList* dl, const Rect& r, const Shortcut* keys, int n, 
 	return y + lh - r.min.y;
 }
 
+// Reads one UTF-8 letter and moves `p` past it, in lower case: Latin, Greek and Cyrillic, so a Russian
+// search finds a word that starts with a capital.
+unsigned FoldedChar(const char*& p) {
+	unsigned ch = 0;
+	p += std::max(1, ImTextCharFromUtf8(&ch, p, nullptr));
+	if (ch < 0x80) return (unsigned)std::tolower((int)ch);
+	if ((ch >= 0xC0 && ch <= 0xDE && ch != 0xD7) || (ch >= 0x391 && ch <= 0x3A9) || (ch >= 0x410 && ch <= 0x42F)) return ch + 32;
+	if (ch >= 0x400 && ch <= 0x40F) return ch + 80;
+	return ch;
+}
+
 bool ContainsNoCase(const char* hay, const char* needle) {
 	if (!needle || !*needle) return true;
 	if (!hay) return false;
-	const size_t n = strlen(needle);
-	for (const char* p = hay; *p; ++p) {
-		size_t i = 0;
-		while (i < n && p[i] && std::tolower((unsigned char)p[i]) == std::tolower((unsigned char)needle[i])) ++i;
-		if (i == n) return true;
+	while (*hay) {
+		const char* a = hay;
+		const char* b = needle;
+		bool same = true;
+		while (same && *b) same = *a && FoldedChar(a) == FoldedChar(b);
+		if (same) return true;
+		FoldedChar(hay);
 	}
 	return false;
 }
@@ -501,11 +523,23 @@ const char* MatchedWord(const char* sectionKey, const char* needle) {
 	return nullptr;
 }
 
+// The inspector's title with its note, cut with an ellipsis at `right`, where the head's buttons start.
+void HeadTitle(ImDrawList* dl, ImVec2 at, float right, const char* title, const char* note, ImU32 ink, ImU32 noteInk) {
+	char cut[160], cutNote[160];
+	const char* shown = Ellipsize(FontRole::Title, title, right - at.x, cut, (int)sizeof(cut));
+	Text(dl, FontRole::Title, at, ink, shown);
+	const float nx = at.x + TextSize(FontRole::Title, shown).x + S(6.0f);
+	if (!note || !*note || right - nx < S(24.0f)) return; // a long title leaves the note no room
+	Text(dl, FontRole::BodyStrong, ImVec2(nx, at.y + LineH(FontRole::Title) - LineH(FontRole::BodyStrong) - S(1.0f)), noteInk,
+		Ellipsize(FontRole::BodyStrong, note, right - nx, cutNote, (int)sizeof(cutNote)));
+}
+
 } // namespace
 
 // ============================================================================================ Frame
 
 void Shell::Frame(const Model& m, Actions& act, ShellState& st) {
+	st.timelineKeys = 0; // set again by the timeline when it draws
 	const Rect scr = Screen();
 	m_gameRect = scr;
 	m_gameFramed = false;
@@ -523,6 +557,7 @@ void Shell::Frame(const Model& m, Actions& act, ShellState& st) {
 	// A private match always uses the test layout, drawn with Viewfinder's floating cards; its
 	// workspace is Config (the host shows nothing else there).
 	const bool live = m.shell.Live();
+	if (st.workspace != Workspace::Render) m_beforeRender = st.workspace;
 	Scope scope;
 	scope.layout = live ? Layout::Viewfinder : st.layout;
 	scope.workspace = live ? Workspace::Config : st.workspace;
@@ -564,9 +599,10 @@ void Shell::Frame(const Model& m, Actions& act, ShellState& st) {
 // The HUDs (UiHud.h) over the game picture. Display-only ones draw on the background list, so they sit
 // under every panel; an interactive one keeps the pointer for the UI while it shows.
 void Shell::DrawHuds(PanelCtx& c) {
-	if (c.m.shell.blackout || c.m.shell.worldCovered) return;
+	if (c.m.shell.worldCovered) return;
 	const bool capturing = c.m.shell.capturing;
 	for (Hud* h : Huds()) {
+		if (c.m.shell.blackout && !h->InBlackout(c)) continue;
 		if (!h->Visible(c)) continue;
 		if (capturing && !h->InRenders(c)) continue;
 		if (!capturing && h->Interactive(c)) m_visible = true;
@@ -574,16 +610,30 @@ void Shell::DrawHuds(PanelCtx& c) {
 	}
 }
 
-// Keys the shell owns: Ctrl+K searches; Esc goes to the section first (it may be placing or dragging),
-// then clears the search, then leaves.
+// Keys the shell owns: Ctrl+K searches; Esc goes back one layer a press. From the top: a text field
+// being typed in, the open popup, the section's tool (placing, dragging), the search, a playing camera
+// path, the Render workspace (back to the one before it), and last the editor itself. (Blackout is ahead
+// of all of them: it hides the UI, so MovieMode.cpp takes that Esc.)
 void Shell::Keys(PanelCtx& c) {
 	ImGuiIO& io = ImGui::GetIO();
 	if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_K, false)) c.ui.focusSearch = true;
-	if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
-		if (m_shown && !io.WantTextInput && m_shown->Escape(c)) return;
-		if (c.ui.search[0]) { c.ui.search[0] = '\0'; ImGui::ClearActiveID(); }
-		else if (!ImGui::IsAnyItemActive()) Exit(c);
+	if (!ImGui::IsKeyPressed(ImGuiKey_Escape, false)) return;
+	const bool live = c.m.shell.Live();
+	if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+		// A field in the popup takes the press itself.
+		if (!io.WantTextInput) ImGui::ClosePopupToLevel(ImGui::GetCurrentContext()->OpenPopupStack.Size - 1, true);
+		return;
 	}
+	if (io.WantTextInput && !m_searchTyping) return; // the field being typed in takes it
+	if (m_shown && !io.WantTextInput && m_shown->Escape(c)) return;
+	if (c.ui.search[0]) { c.ui.search[0] = '\0'; ImGui::ClearActiveID(); }
+	else if (ImGui::IsAnyItemActive()) return;
+	else if (!live && c.m.path.live) c.act.Run("mirv_filmmaker marker previewstop");
+	else if (!live && c.ui.workspace == Workspace::Render) {
+		// A running render keeps its workspace: its Cancel button is the way out.
+		if (!c.m.render.jobActive) SelectWorkspace(c.ui, m_beforeRender);
+	}
+	else Exit(c);
 }
 
 // ============================================================================================ Search
@@ -593,7 +643,8 @@ void Shell::Search(PanelCtx& c, const Rect& field, const char* hint) {
 	const bool focus = st.focusSearch;
 	st.focusSearch = false;
 	if (SearchField("search", field, st.search, (int)sizeof(st.search), hint, T("Ctrl K"), focus)) m_searchPick = 0;
-	const bool typing = ImGui::IsItemActive() || ImGui::IsItemDeactivated();
+	m_searchTyping = ImGui::IsItemActive();
+	const bool typing = m_searchTyping || ImGui::IsItemDeactivated();
 	if (!st.search[0]) return;
 
 	// What can be found: every section by name, then by a setting it holds (the result names which),
@@ -681,36 +732,47 @@ void Shell::Search(PanelCtx& c, const Rect& field, const char* hint) {
 	}
 }
 
-// ============================================================================================ Display popup
+// ============================================================================================ Popups
 
-// The gear's popup: the layout, the UI size, motion, the game's own HUD and blackout. Opened with
-// ImGui::OpenPopup("display") in the same ID scope.
-void Shell::DisplayPopup(PanelCtx& c, const Rect& anchor) {
-	ShellState& st = c.ui;
-	const float w = S(320.0f);
-	const float h = S(14.0f) + S(18.0f) + S(6.0f) + (S(Metric::RowH) + S(Metric::RowGap)) * 5.0f + S(12.0f);
-	float x = anchor.max.x - w;
-	x = std::clamp(x, S(8.0f), Screen().max.x - S(8.0f) - w);
-	ImGui::SetNextWindowPos(ImVec2(x, anchor.max.y + S(8.0f)));
+// A bar's popup: a card under its button (over it when the bar was dragged to the bottom), right edges in
+// line. Opened with ImGui::OpenPopup(id) in the same ID scope; EndPopup closes the frame when true.
+static bool BeginBarPopup(const char* id, const Rect& anchor, float w, float h, Rect& box) {
+	const Rect scr = Screen();
+	const float edge = S(8.0f);
+	const float x = std::max(scr.min.x + edge, std::min(anchor.max.x - w, scr.max.x - edge - w));
+	float y = anchor.max.y + edge;
+	if (y + h > scr.max.y - edge) y = std::max(scr.min.y + edge, anchor.min.y - edge - h);
+	box = Rect::XYWH(x, y, w, h);
+	ImGui::SetNextWindowPos(box.min);
 	ImGui::SetNextWindowSize(ImVec2(w, h));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
 	ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
 	ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(0, 0, 0, 0));
-	const bool open = ImGui::BeginPopup("display", ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings
+	const bool open = ImGui::BeginPopup(id, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings
 		| ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav);
 	ImGui::PopStyleColor();
 	ImGui::PopStyleVar(2);
-	if (!open) return;
+	if (open) Chrome(ImGui::GetWindowDrawList(), box, S(Surf().panelRadius > 0.0f ? 10.0f : 4.0f), Mix(Surf().panel, Rgb(0x0c0e12), 0.6f));
+	return open;
+}
 
-	const Rect box = Rect::XYWH(x, anchor.max.y + S(8.0f), w, h);
-	ImDrawList* dl = ImGui::GetWindowDrawList();
-	Chrome(dl, box, S(Surf().panelRadius > 0.0f ? 10.0f : 4.0f), Mix(Surf().panel, Rgb(0x0c0e12), 0.6f));
+static void PopupTitle(Column& col, const char* title) {
+	const Rect r = col.Take(18.0f);
+	Caption(ImGui::GetWindowDrawList(), ImVec2(r.min.x, r.Center().y - LineH(FontRole::Caption) * 0.5f), Ink::Muted, title);
+	col.Gap(6.0f);
+}
+
+// The gear's popup: the layout, the UI size, motion, the game's own HUD, true view's options and blackout.
+void Shell::DisplayPopup(PanelCtx& c, const Rect& anchor) {
+	ShellState& st = c.ui;
+	const bool demo = !c.m.shell.Live(); // true view replays a demo's own predictions
+	const float rows = demo ? 8.0f : 5.0f;
+	const float h = S(14.0f) + S(18.0f) + S(6.0f) + (S(Metric::RowH) + S(Metric::RowGap)) * rows + S(12.0f);
+	Rect box;
+	if (!BeginBarPopup("display", anchor, S(360.0f), h, box)) return;
+
 	Column col(Rect(box.min.x, box.min.y + S(14.0f), box.max.x, box.max.y));
-	{
-		const Rect r = col.Take(18.0f);
-		Caption(dl, ImVec2(r.min.x, r.Center().y - LineH(FontRole::Caption) * 0.5f), Ink::Muted, T("Display"));
-		col.Gap(6.0f);
-	}
+	PopupTitle(col, T("Display"));
 	{
 		const char* labels[] = { T("Studio"), T("Viewfinder") };
 		int v = (int)st.layout;
@@ -732,10 +794,120 @@ void Shell::DisplayPopup(PanelCtx& c, const Rect& anchor) {
 		int v = (int)c.m.shell.gameUi;
 		if (SegmentedRow("gameui", col, T("Game UI"), labels, 3, v)) SetGameUi(c.act, (ShellModel::GameUi)v);
 	}
+	if (demo) {
+		const ShellModel& m = c.m.shell;
+		bool on = m.trueView;
+		if (SwitchRow("trueview", col, T("True view"), on)) ToggleTrueView(c);
+		Tooltip(T("Smooths player movement between ticks. It changes what the video shows."));
+		bool doa = m.trueViewDoa;
+		if (SwitchRow("doa", col, T("Include DOA actions"), doa, nullptr, m.trueView))
+			c.act.Run("cl_trueview_show_doa_predictions %d", m.trueViewDoa ? 0 : 1);
+		Tooltip(T("Predict dead-or-alive actions (needs True View)."));
+		bool mismatch = m.trueView ? m.trueViewMismatch : MismatchChoice(c);
+		if (SwitchRow("mismatch", col, T("Allow demo mismatch versions"), mismatch, nullptr, m.trueView)) {
+			MismatchChoice(c) = !m.trueViewMismatch;
+			st.Touch();
+			c.act.Run("cl_demo_predict %d", m.trueViewMismatch ? 1 : 2);
+		}
+		Tooltip(T("Apply True View even on a mismatched demo build."));
+	}
 	{
 		bool b = c.m.shell.blackout;
-		if (SwitchRow("blackout", col, T("Blackout"), b, T("F8"))) ToggleBlackout(c);
+		if (SwitchRow("blackout", col, T("Blackout"), b, BlackoutKey(c.m))) ToggleBlackout(c);
 	}
+	ImGui::EndPopup();
+}
+
+// The config presets' names go into a console line and name a folder: ASCII letters, digits, space, - and _
+// (ValidPresetName, Config/FilmmakerSettingsStore.cpp).
+static int PresetNameFilter(ImGuiInputTextCallbackData* d) {
+	const ImWchar ch = d->EventChar;
+	return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == ' ' || ch == '-' || ch == '_' ? 0 : 1;
+}
+
+// Everything set in Config under a name: save it, load it back, delete it. Loading replaces what is set now
+// and has no undo, so it asks first, as deleting does.
+void Shell::PresetsPopup(PanelCtx& c, const Rect& anchor) {
+	const std::vector<std::string>& all = c.m.shell.configPresets;
+	const int kRows = 8; // more than these scroll
+	const float step = S(Metric::RowH) + S(Metric::RowGap);
+	const float listH = step * (float)std::min((int)all.size(), kRows);
+	// The height it measured last frame; before that, the rows without a question under them.
+	const float h = m_presetsH > 0.0f ? m_presetsH * S(1.0f) : S(14.0f + 18.0f + 6.0f + 12.0f) + step + std::max(step, listH);
+	Rect box;
+	if (!BeginBarPopup("presets", anchor, S(360.0f), h, box)) {
+		m_presetAsk.clear();
+		m_presetsH = 0.0f;
+		return;
+	}
+	if (ImGui::IsWindowAppearing()) snprintf(m_presetName, sizeof(m_presetName), "%s", c.m.shell.configPreset.c_str());
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	Column col(Rect(box.min.x, box.min.y + S(14.0f), box.max.x, box.max.y));
+	PopupTitle(col, T("Config presets"));
+
+	const float bh = S(Surf().controlH), gap = S(6.0f);
+	{
+		std::string name = m_presetName;
+		while (!name.empty() && name.back() == ' ') name.pop_back();
+		name.erase(0, std::min(name.find_first_not_of(' '), name.size()));
+		const Rect row = col.Row();
+		const float bw = ButtonWidth(T("Save"));
+		const float y = row.Center().y - bh * 0.5f;
+		bool save = CfgCam::NameField("name", Rect(row.min.x, row.min.y, row.max.x - bw - gap, row.max.y), m_presetName,
+			(int)sizeof(m_presetName), T("Name this preset"), PresetNameFilter);
+		save = Button("save", Rect(row.max.x - bw, y, row.max.x, y + bh), T("Save"), ButtonKind::Primary, !name.empty()) || save;
+		Tooltip(T("Saves everything set in Config under this name. A preset with the same name is replaced."));
+		if (save && !name.empty()) {
+			c.act.Run("mirv_filmmaker settings preset save \"%s\"", name.c_str());
+			m_presetAsk.clear();
+		}
+	}
+
+	if (all.empty()) NoteRow(col, T("No saved presets yet."));
+	else {
+		const Rect area = col.Take(listH / Scale());
+		const float right = area.max.x - ((int)all.size() > kRows ? S(12.0f) : 0.0f); // the scroll bar's room
+		const float scroll = BeginScroll("list", area);
+		for (size_t i = 0; i < all.size(); ++i) {
+			const Rect row = Rect::XYWH(area.min.x, area.min.y - scroll + step * (float)i, right - area.min.x, S(Metric::RowH));
+			if (row.max.y < area.min.y || row.min.y > area.max.y) continue;
+			const std::string& name = all[i];
+			ImGui::PushID((int)i);
+			const float y = row.Center().y - bh * 0.5f, lw = ButtonWidth(T("Load"));
+			const Rect text(row.min.x, row.min.y, right - bh - gap - lw - gap, row.max.y);
+			char cut[96];
+			const char* shown = Ellipsize(FontRole::BodyStrong, name.c_str(), text.W(), cut, (int)sizeof(cut));
+			TextIn(dl, FontRole::BodyStrong, text, name == c.m.shell.configPreset ? Acc().base : Ink::Body, shown);
+			if (name != shown && ImGui::ItemAdd(ImRect(text.min, text.max), ImGui::GetID("name"))) Tooltip(name.c_str());
+			if (Button("load", Rect(right - bh - gap - lw, y, right - bh - gap, y + bh), T("Load"), ButtonKind::Quiet)) {
+				m_presetAsk = name;
+				m_presetAskDelete = false;
+			}
+			if (IconButton("delete", Rect(right - bh, y, right, y + bh), Icon::Trash, ButtonKind::Quiet)) {
+				m_presetAsk = name;
+				m_presetAskDelete = true;
+			}
+			Tooltip(T("Delete this preset"));
+			ImGui::PopID();
+		}
+		EndScroll("list", area, step * (float)all.size());
+	}
+
+	if (!m_presetAsk.empty()) {
+		// The answers sit under the list, away from the button that asked.
+		col.Gap(4.0f);
+		NoteRow(col, m_presetAskDelete ? TF("Delete the preset {0}?", m_presetAsk.c_str())
+			: TF("Load {0}? It replaces everything set in Config.", m_presetAsk.c_str()), Ink::Warn);
+		const char* labels[2] = { m_presetAskDelete ? T("Delete for good") : T("Load"), m_presetAskDelete ? T("Keep it") : T("Cancel") };
+		const ButtonKind kinds[2] = { m_presetAskDelete ? ButtonKind::Danger : ButtonKind::Primary, ButtonKind::Plain };
+		const int hit = ButtonsRow("ask", col, "", labels, kinds, 2);
+		if (hit == 0) {
+			c.act.Run("mirv_filmmaker settings preset %s \"%s\"", m_presetAskDelete ? "delete" : "load", m_presetAsk.c_str());
+			if (!m_presetAskDelete) ImGui::CloseCurrentPopup(); // the picture shows the result
+		}
+		if (hit >= 0) m_presetAsk.clear();
+	}
+	m_presetsH = (S(14.0f) + col.Used() + S(12.0f)) / S(1.0f);
 	ImGui::EndPopup();
 }
 
@@ -788,17 +960,17 @@ void Shell::Studio(PanelCtx& c) {
 	m_gameFramed = frame.W() > 8.0f && frame.H() > 8.0f;
 	SetBackdrop(scr.max, aspect, true);
 
-	// Behind everything: the blurred game, darkened, so the frame around the viewer keeps its colour,
-	// and over it the line map washed in the workspace's accent (the old editor's preview frame). The
-	// panels' fill lets only a whisper of it through. Drawn around the viewer only (four bands), so the
-	// scaled game picture inside it stays clear.
+	// Behind the viewer margins: the blurred game, darkened, so the frame around the viewer keeps its
+	// colour, and over it the line map washed in the workspace's accent. Clipped strictly to `viewer`
+	// (the docked panels — top, rail, list, inspector, timeline — each draw their own opaque BackdropFill
+	// in Chrome(), so drawing full-screen bands behind them was 100% invisible double-overdraw).
 	{
 		ImDrawList* bg = ImGui::GetBackgroundDrawList();
 		const Rect bands[4] = {
-			Rect(scr.min.x, scr.min.y, scr.max.x, m_gameFramed ? frame.min.y : scr.max.y),
-			Rect(scr.min.x, frame.max.y, scr.max.x, scr.max.y),
-			Rect(scr.min.x, frame.min.y, frame.min.x, frame.max.y),
-			Rect(frame.max.x, frame.min.y, scr.max.x, frame.max.y),
+			Rect(viewer.min.x, viewer.min.y, viewer.max.x, m_gameFramed ? frame.min.y : viewer.max.y),
+			Rect(viewer.min.x, frame.max.y, viewer.max.x, viewer.max.y),
+			Rect(viewer.min.x, frame.min.y, frame.min.x, frame.max.y),
+			Rect(frame.max.x, frame.min.y, viewer.max.x, frame.max.y),
 		};
 		const ImU32 wash = Fade(Acc().base, 0.26f);
 		const double now = ImGui::GetTime();
@@ -838,7 +1010,9 @@ void Shell::Studio(PanelCtx& c) {
 		const float by = top.Center().y - bh * 0.5f;
 		float r = top.max.x - pad;
 		const float exitW = ButtonWidth(T("Exit"), T("Esc"));
-		if (Button("exit", Rect(r - exitW, by, r, by + bh), T("Exit"), ButtonKind::Plain, true, T("Esc"))) Exit(ctx);
+		// In Render, Esc goes back to the workspace before it, so the button does not claim the key there.
+		if (Button("exit", Rect(r - exitW, by, r, by + bh), T("Exit"), ButtonKind::Plain, true,
+			st.workspace == Workspace::Render ? nullptr : T("Esc"))) Exit(ctx);
 		r -= exitW + S(8.0f);
 		const Rect gear(r - bh, by, r, by + bh);
 		if (IconButton("gear", gear, Icon::Gear, ButtonKind::Ghost, true, T("Display"))) ImGui::OpenPopup("display");
@@ -851,7 +1025,13 @@ void Shell::Studio(PanelCtx& c) {
 		const float guW = ButtonWidth(gameUi);
 		if (Button("gameui", Rect(r - guW, by, r, by + bh), gameUi, ButtonKind::Quiet)) CycleGameUi(ctx);
 		Tooltip(T("The game's own HUD behind the editor: all of it, the in-game view only, or none."));
-		r -= guW + S(14.0f);
+		r -= guW + S(8.0f);
+		const float prW = ButtonWidth(T("Presets"));
+		const Rect presets(r - prW, by, r, by + bh);
+		if (Button("presetsbtn", presets, T("Presets"), ButtonKind::Quiet)) ImGui::OpenPopup("presets");
+		Tooltip(T("Config presets"));
+		PresetsPopup(ctx, presets);
+		r -= prW + S(14.0f);
 		const float searchW = std::min(S(300.0f), std::max(S(160.0f), (r - x) * 0.45f));
 		const Rect field(r - searchW, top.Center().y - S(15.0f), r, top.Center().y + S(15.0f));
 		Search(ctx, field, T("Search settings and actions"));
@@ -919,8 +1099,11 @@ void Shell::Studio(PanelCtx& c) {
 		const float actY = ownRow ? capRow.max.y + S(13.0f) : capRow.Center().y;
 		Caption(dl, ImVec2(x, capRow.Center().y - LineH(FontRole::Caption) * 0.5f), Ink::Muted, title);
 		x += CaptionWidth(title) + S(8.0f);
-		if (const char* note = sec->ListNote(ctx))
-			TextIn(dl, FontRole::Small, Rect(x, capRow.min.y, ownRow ? ar : ar - aw - S(6.0f), capRow.max.y), Ink::Faint, note, 0.0f);
+		if (const char* note = sec->ListNote(ctx)) {
+			const Rect nr(x, capRow.min.y, ownRow ? ar : ar - aw - S(6.0f), capRow.max.y);
+			char cut[120];
+			TextIn(dl, FontRole::Small, nr, Ink::Faint, Ellipsize(FontRole::Small, note, nr.W(), cut, (int)sizeof(cut)), 0.0f);
+		}
 		if (aw > 0.0f) sec->ListActions(ctx, Rect(ar - aw, actY - S(13.0f), ar, actY + S(13.0f)));
 
 		const float keysH = ShortcutsBlockH(nKeys);
@@ -947,9 +1130,12 @@ void Shell::Studio(PanelCtx& c) {
 		// Right: the view chips.
 		const float ch = S(26.0f), cy = bar.Center().y - ch * 0.5f;
 		float r = bar.max.x - S(16.0f);
-		const float bw = ButtonWidth(T("Blackout"), T("F8"));
-		if (Chip("blackout", Rect(r - bw, cy, r, cy + ch), T("Blackout"), m.shell.blackout, T("F8"))) ToggleBlackout(ctx);
-		Tooltip(T("Clear every overlay, the editor included. F8 brings it back."));
+		const char* key = BlackoutKey(m);
+		const float bw = ButtonWidth(T("Blackout"), key);
+		if (Chip("blackout", Rect(r - bw, cy, r, cy + ch), T("Blackout"), m.shell.blackout, key)) ToggleBlackout(ctx);
+		std::string tip = T("Clear every overlay, the editor included. F8 brings it back.");
+		if (const size_t at = tip.find("F8"); at != std::string::npos) tip.replace(at, 2, key);
+		Tooltip(tip.c_str());
 		r -= bw + S(6.0f);
 		const float xw = ButtonWidth(T("X-ray"));
 		if (Chip("xray", Rect(r - xw, cy, r, cy + ch), T("X-ray"), m.shell.xray)) ToggleXray(ctx);
@@ -997,12 +1183,7 @@ void Shell::Studio(PanelCtx& c) {
 		float y = head.min.y + S(12.0f);
 		if (h.caption && *h.caption) Caption(dl, ImVec2(x, y), Ink::Muted, h.caption);
 		y += capH + S(2.0f);
-		Text(dl, FontRole::Title, ImVec2(x, y), Ink::Strong, h.title);
-		if (h.titleNote && *h.titleNote) {
-			const float tw = TextSize(FontRole::Title, h.title).x;
-			const float nh = LineH(FontRole::BodyStrong);
-			Text(dl, FontRole::BodyStrong, ImVec2(x + tw + S(6.0f), y + titleH - nh - S(1.0f)), Ink::Muted, h.titleNote);
-		}
+		HeadTitle(dl, ImVec2(x, y), aw > 0.0f ? ar - aw - S(8.0f) : ar, h.title, h.titleNote, Ink::Strong, Ink::Muted);
 		if (aw > 0.0f) sec->HeadActions(ctx, Rect(ar - aw, head.min.y + S(12.0f), ar, head.max.y - S(10.0f)));
 
 		const float keysH = hasList ? 0.0f : ShortcutsBlockH(nKeys);
@@ -1111,7 +1292,7 @@ void Shell::Viewfinder(PanelCtx& c) {
 	const float pillH = S(30.0f), pillGap = S(8.0f);
 	const float exitW = PillWidth(T("Exit"), T("Esc"));
 	const float tvW = PillWidth(T("True view"), nullptr), xrW = PillWidth(T("X-ray"), nullptr);
-	const float pillsW = tvW + xrW + pillH * 2.0f + exitW + pillGap * 4.0f;
+	const float pillsW = tvW + xrW + pillH * 3.0f + exitW + pillGap * 5.0f;
 	const float rowGap = S(12.0f);
 	const float minBarW = tabsW + S(16.0f) + S(220.0f);
 	float barW = std::max(S(700.0f), tabsW + S(360.0f));
@@ -1154,6 +1335,10 @@ void Shell::Viewfinder(PanelCtx& c) {
 			T("See players through walls.")))
 			ToggleXray(ctx);
 		x += xrW + gap;
+		const Rect presets(x, row.min.y, x + ph, row.max.y);
+		if (Pill("presetsbtn", presets, "", false, nullptr, Icon::Folder, T("Config presets"))) ImGui::OpenPopup("presets");
+		PresetsPopup(ctx, presets);
+		x += ph + gap;
 		if (Pill("layout", Rect(x, row.min.y, x + ph, row.max.y), "", false, nullptr, Icon::Layout, LayoutSwitchTip(st.layout)))
 			SwitchLayout(st);
 		x += ph + gap;
@@ -1161,7 +1346,8 @@ void Shell::Viewfinder(PanelCtx& c) {
 		if (Pill("gear", gear, "", false, nullptr, Icon::Gear, T("Display"))) ImGui::OpenPopup("display");
 		DisplayPopup(ctx, gear);
 		x += ph + gap;
-		if (Pill("exit", Rect(x, row.min.y, x + exitW, row.max.y), T("Exit"), false, T("Esc"))) Exit(ctx);
+		if (Pill("exit", Rect(x, row.min.y, x + exitW, row.max.y), T("Exit"), false,
+			st.workspace == Workspace::Render ? nullptr : T("Esc"))) Exit(ctx);
 		EndPanel();
 	}
 
@@ -1186,12 +1372,15 @@ void Shell::Viewfinder(PanelCtx& c) {
 		Caption(dl, ImVec2(x + S(17.0f), y), Ink::Strong, mode, 1.6f, FontRole::BodyBold);
 		if (sl.badge && *sl.badge) TextIn(dl, FontRole::SmallStrong, Rect(x, y, right, y + h1), Acc().base, sl.badge, 1.0f);
 		y += h1 + S(6.0f);
-		char fitted[160];
-		Text(dl, FontRole::Display, ImVec2(x, y), Rgb(0xeef1f4), Ellipsize(FontRole::Display, headline, right - x, fitted, (int)sizeof(fitted)));
+		char fitted[160], noteFitted[160];
+		const char* shownHead = Ellipsize(FontRole::Display, headline, right - x, fitted, (int)sizeof(fitted));
+		Text(dl, FontRole::Display, ImVec2(x, y), Rgb(0xeef1f4), shownHead);
 		if (sl.headlineNote && *sl.headlineNote) {
-			const float hw = TextSize(FontRole::Display, headline).x;
+			const float nx = x + TextSize(FontRole::Display, shownHead).x + S(6.0f);
 			const float nh = LineH(FontRole::Body);
-			Text(dl, FontRole::Body, ImVec2(x + hw + S(6.0f), y + h2 - nh - S(2.0f)), Rgb(0xaab2bd), Fmt("\xC2\xB7 %s", sl.headlineNote));
+			if (right - nx > S(24.0f)) // a long headline leaves it no room
+				Text(dl, FontRole::Body, ImVec2(nx, y + h2 - nh - S(2.0f)), Rgb(0xaab2bd),
+					Ellipsize(FontRole::Body, Fmt("\xC2\xB7 %s", sl.headlineNote), right - nx, noteFitted, (int)sizeof(noteFitted)));
 		}
 		y += h2;
 		for (int i = 0; i < dLines; ++i) Text(dl, FontRole::Body, ImVec2(x, y + S(2.0f) + h3 * (float)i), Rgb(0xc9d0d8), dStarts[i], dEnds[i]);
@@ -1358,14 +1547,10 @@ void Shell::InspectorCards(PanelCtx& c, Section* sec, float bottom, const Shortc
 				st.listOpen = !st.listOpen;
 				st.Touch();
 			}
+			ar -= bh + S(6.0f);
 		}
 		if (hasCap) { Caption(dl, ImVec2(x, y), Rgb(0xaab2bd), h.caption, 1.6f, FontRole::Tiny); y += capH + S(4.0f); }
-		Text(dl, FontRole::Title, ImVec2(x, y), Rgb(0xeef1f4), h.title);
-		if (h.titleNote && *h.titleNote) {
-			const float tw = TextSize(FontRole::Title, h.title).x;
-			const float nh = LineH(FontRole::BodyStrong);
-			Text(dl, FontRole::BodyStrong, ImVec2(x + tw + S(6.0f), y + titleH - nh - S(1.0f)), Rgb(0xaab2bd), h.titleNote);
-		}
+		HeadTitle(dl, ImVec2(x, y), ar, h.title, h.titleNote, Rgb(0xeef1f4), Rgb(0xaab2bd));
 		y += titleH;
 		for (int i = 0; i < sumLines; ++i) {
 			Text(dl, FontRole::Small, ImVec2(x, y), Rgb(0xaab2bd), sumStarts[i], sumEnds[i]);
@@ -1439,8 +1624,11 @@ void Shell::InspectorCards(PanelCtx& c, Section* sec, float bottom, const Shortc
 		x += CaptionWidth(title, 1.6f, FontRole::Tiny) + S(8.0f);
 		const float ar = head.max.x - S(10.0f);
 		const float actY = ownRow ? capRow.max.y + S(12.0f) : capRow.Center().y;
-		if (const char* note = sec->ListNote(ctx))
-			TextIn(dl, FontRole::Small, Rect(x, capRow.min.y, ownRow ? ar : ar - aw - S(6.0f), capRow.max.y), Rgb(0xaab2bd), note, 0.0f);
+		if (const char* note = sec->ListNote(ctx)) {
+			const Rect nr(x, capRow.min.y, ownRow ? ar : ar - aw - S(6.0f), capRow.max.y);
+			char cut[120];
+			TextIn(dl, FontRole::Small, nr, Rgb(0xaab2bd), Ellipsize(FontRole::Small, note, nr.W(), cut, (int)sizeof(cut)), 0.0f);
+		}
 		if (aw > 0.0f) sec->ListActions(ctx, Rect(ar - aw, actY - S(13.0f), ar, actY + S(13.0f)));
 		const Rect area(card.min.x, head.max.y, card.max.x, card.max.y - S(10.0f));
 		const float scroll = BeginScroll("list", area);
@@ -1510,7 +1698,7 @@ void Shell::Live(PanelCtx& c) {
 		const float exitW = ButtonWidth(T("Exit"), "Ins");
 		const auto widthOf = [&](bool info) {
 			return pad + (info ? infoW + groupGap : 0.0f) + pillW + groupGap + recW + gap + stopW + gap + playW + groupGap + loopW + gap
-				+ takesW + groupGap + mouseW + groupGap + bh + gap + exitW + pad;
+				+ takesW + groupGap + mouseW + groupGap + (bh + gap) * 2.0f + exitW + pad;
 		};
 		// A narrow screen drops the map before it lets the bar run off the edge.
 		const bool showInfo = widthOf(true) <= scr.W() - S(32.0f);
@@ -1628,6 +1816,10 @@ void Shell::Live(PanelCtx& c) {
 			: T("G switches the mouse between this menu and aiming the player."));
 		x += mouseW + groupGap;
 
+		const Rect presets(x, by, x + bh, by + bh);
+		if (IconButton("presetsbtn", presets, Icon::Folder, ButtonKind::Ghost, true, T("Config presets"))) ImGui::OpenPopup("presets");
+		PresetsPopup(ctx, presets);
+		x += bh + gap;
 		const Rect gear(x, by, x + bh, by + bh);
 		if (IconButton("gear", gear, Icon::Gear, ButtonKind::Ghost, true, T("Display"))) ImGui::OpenPopup("display");
 		DisplayPopup(ctx, gear);

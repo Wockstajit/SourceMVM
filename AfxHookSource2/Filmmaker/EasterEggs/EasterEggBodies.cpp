@@ -215,8 +215,11 @@ void EasterEggBodies_LevelInit() {
 
 int EasterEggBodies_CachedModels() { return static_cast<int>(g_headRig.size()); }
 
-void EasterEggBodies_RunLateFrame() {
+void EasterEggBodies_RunMainThreadInit() {
 	if (!g_moonCheckedLeftover) RestoreMoonLeftover();
+}
+
+void EasterEggBodies_RunLateFrame() {
 	if (g_bigHead) { ForEachHead(kHeadScale, 0.0f); return; }
 	if (g_releasePending) {
 		// Only records still holding our value: a frame the engine already rebuilt is left alone.

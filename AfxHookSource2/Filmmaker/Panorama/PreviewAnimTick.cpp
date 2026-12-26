@@ -2,6 +2,7 @@
 // Rationale, the disproven global-clock approach, and the scope rule: see PreviewAnimTick.h.
 
 #include "PreviewAnimTick.h"
+#include "PreviewPawnCache.h"
 
 #include "../Debug/MvmDebugLog.h" // MvmDebugLog_* (the mandatory runtime-diagnosis channel)
 #include "../Cosmetics/CosmeticModelSwap.h" // UpdatePawnGlovesNow (paused preview hands/gloves)
@@ -45,11 +46,8 @@ constexpr ptrdiff_t kListEntriesOffset = 0x10;
 constexpr size_t    kListEntryStride = 0x60;
 constexpr uint32_t  kHandleIndexMask = 0x7FFF;
 
-// Preview pawn discovery. Client-only entities start at 0x4000; the pooled + live preview pawns all
-// live above it, so the periodic rescan never touches the networked range.
+// Preview pawn discovery bounds (shared scan lives in PreviewPawnCache.h).
 constexpr int kMaxHandleIndex = 0x8000;
-constexpr int kClientOnlyBase = 0x4000;
-constexpr const char* kPreviewClass = "previewplayer";
 constexpr int kMaxPreviewPawns = 16;
 
 // A forced frame's dt is clamped hard: a stall (loading, alt-tab, a breakpoint) must never hand the
@@ -297,34 +295,12 @@ const char* SafeClassName(CEntityInstance* e) {
 	__try { return e->GetClassName(); } __except (1) { return nullptr; }
 }
 
-const char* SafeClientClassName(CEntityInstance* e) {
-	if (!e) return nullptr;
-	__try { return e->GetClientClassName(); } __except (1) { return nullptr; }
-}
-
-bool ContainsNoCase(const char* haystack, const char* needle) {
-	if (!haystack || !needle || !*needle) return false;
-	const size_t n = std::strlen(needle);
-	for (const char* p = haystack; *p; ++p)
-		if (0 == _strnicmp(p, needle, n)) return true;
-	return false;
-}
-
-bool IsPreviewPawn(int index) {
-	CEntityInstance* e = WideResolve(index);
-	if (!e) return false;
-	return ContainsNoCase(SafeClassName(e), kPreviewClass)
-		|| ContainsNoCase(SafeClientClassName(e), kPreviewClass);
-}
-
-// Rebuilds the preview index set. Only the client-only range is walked, and only every N frames --
-// the set is stable while the modal is open and the panel is rebuilt at most on a model change.
-void RescanPreviewPawns() {
-	g_previewCount = 0;
-	for (int i = kClientOnlyBase; i < kMaxHandleIndex && g_previewCount < kMaxPreviewPawns; ++i) {
-		if (IsPreviewPawn(i))
-			g_previewIdx[g_previewCount++] = i;
-	}
+// Rebuilds the preview index set via the shared preview-pawn snapshot cache.
+void RescanPreviewPawns(bool force = false) {
+	const PreviewPawnSnapshot& snap = PreviewPawnCache_Get(force);
+	g_previewCount = snap.count;
+	for (int i = 0; i < snap.count; ++i)
+		g_previewIdx[i] = snap.indices[i];
 	// Each pawn's glove model (its hands -- agents have none) is a separate bone-merged entity. It must
 	// share the paused tick or it is never posed and stays invisible.
 	g_previewGloveCount = 0;
@@ -414,6 +390,22 @@ std::atomic<int> g_forcedScope{ 0 };
 std::atomic<int> g_forcedTicks{ 0 };
 // Armed + paused: grant the learned preview objects a delta during the engine's own tick.
 std::atomic<int> g_grantOnEngineTick{ 0 };
+// Single relaxed-load fast gate for Hook_TickDelta (runs on every AG2 worker entity).
+std::atomic<bool> g_hookActive{ false };
+
+void UpdateHookActive() {
+	const bool active = g_forcedScope.load(std::memory_order_relaxed) != 0
+		|| g_grantOnEngineTick.load(std::memory_order_relaxed) != 0;
+	if (g_hookActive.load(std::memory_order_relaxed) != active)
+		g_hookActive.store(active, std::memory_order_release);
+}
+
+void SetGrantOnEngineTick(int value) {
+	if (g_grantOnEngineTick.load(std::memory_order_relaxed) != value) {
+		g_grantOnEngineTick.store(value, std::memory_order_release);
+		UpdateHookActive();
+	}
+}
 
 bool DemoPaused() {
 	if (!g_pEngineToClient) return false;
@@ -529,6 +521,9 @@ void __fastcall Hook_AnimTick(void* self, int mode) {
 
 void __fastcall Hook_BuildList(void* self, void* outList) {
 	g_origBuildList(self, outList);
+	// Fast exit on every engine animgraph tick once layout is validated and we are not filtering/probing.
+	if (g_layoutValidated && !g_probe && g_forcedScope.load(std::memory_order_acquire) == 0)
+		return;
 
 	ListView view;
 	ReadList(outList, &view);
@@ -608,6 +603,8 @@ void __fastcall Hook_BuildList(void* self, void* outList) {
 // ticks are completely unaffected. Inside it, every entity being evaluated is a preview pawn (the
 // list builder above already dropped everything else), so a blanket positive delta is exactly scoped.
 int __fastcall Hook_TickDelta(void* animObj, int currentTick) {
+	if (!g_hookActive.load(std::memory_order_relaxed))
+		return g_origTickDelta(animObj, currentTick);
 	const int real = g_origTickDelta(animObj, currentTick);
 	const int ticks = g_forcedTicks.load(std::memory_order_relaxed);
 	const bool forced = g_forcedScope.load(std::memory_order_acquire) != 0;
@@ -669,10 +666,13 @@ void ForcedTick(void* self, int mode, bool* outFaulted) {
 	*outFaulted = false;
 	__try {
 		g_forcedScope.store(1, std::memory_order_release);
+		g_hookActive.store(true, std::memory_order_release);
 		g_origAnimTick(self, mode);
 		g_forcedScope.store(0, std::memory_order_release);
+		UpdateHookActive();
 	} __except (1) {
 		g_forcedScope.store(0, std::memory_order_release);
+		UpdateHookActive();
 		*outFaulted = true;
 	}
 }
@@ -695,7 +695,7 @@ void SetArmed(bool armed) {
 		// Stop granting the moment we disarm, and drop the learned objects: the panel (and with it the
 		// pawn and its animation object) is rebuilt between modal opens, so a stale pointer must never
 		// be handed a delta.
-		g_grantOnEngineTick.store(0, std::memory_order_release);
+		SetGrantOnEngineTick(0);
 		ForgetObjs();
 	}
 	if (armed) Install();
@@ -713,19 +713,19 @@ void PreviewAnimTick_RunFrame(bool customizeModalOpen) {
 	SetArmed(!g_faulted && ((g_mode < 0) ? g_modalOpen : (g_mode == 1)));
 
 	if (!g_enabled || !g_installed) {
-		g_grantOnEngineTick.store(0, std::memory_order_release);
+		SetGrantOnEngineTick(0);
 		return;
 	}
 	if (!InDemo() || !DemoPaused()) {
 		// Playing: the engine supplies real deltas. Stop granting so playback is untouched, and drop
 		// the learned set so it is re-learned against whatever pawn exists next time we pause.
-		g_grantOnEngineTick.store(0, std::memory_order_release);
+		SetGrantOnEngineTick(0);
 		ForgetObjs();
 		g_lastCounter = 0;
 		return;
 	}
 	if (!g_gameSystem || g_clientMode < 0) {
-		g_grantOnEngineTick.store(0, std::memory_order_release);
+		SetGrantOnEngineTick(0);
 		return; // never saw a real call yet -- nothing safe to replay
 	}
 
@@ -763,7 +763,7 @@ void PreviewAnimTick_RunFrame(bool customizeModalOpen) {
 
 	g_forcedTicks.store(ticks, std::memory_order_relaxed);
 	// From here on the engine's own per-frame tick will grant this delta to the learned objects.
-	g_grantOnEngineTick.store(1, std::memory_order_release);
+	SetGrantOnEngineTick(1);
 
 	// Discovery only: one filtered forced tick every kLearnRefreshFrames, enough to (re)learn which
 	// animation objects belong to the preview pawns after a panel rebuild. The pose that this call
@@ -859,7 +859,7 @@ void PreviewAnimTick_RunCommand(int argc, advancedfx::ICommandArgs* args, const 
 		return;
 	}
 	if (0 == _stricmp(arg, "scan")) {
-		RescanPreviewPawns();
+		RescanPreviewPawns(true);
 		advancedfx::Message("%s: preview pawns=%d\n", cmd, g_previewCount);
 		for (int i = 0; i < g_previewCount; ++i) {
 			CEntityInstance* e = WideResolve(g_previewIdx[i]);

@@ -7,6 +7,7 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace Filmmaker {
@@ -151,9 +152,30 @@ Rect ClearDown(Rect r, const Rect& game, const std::vector<Rect>& panels) {
 		if (!moved) break;
 	}
 	if (r.max.y <= game.max.y) return r;
-	// No room below in a small window: beside the panels, or else where it was asked for. Never off the picture.
-	const Rect left = ClearLeft(want, game, panels);
-	return left.min.x >= game.min.x ? left : want;
+	// No room straight below in a small window: the free place nearest to where it was asked for, with an
+	// edge against a panel. Never off the picture; with no free place at all, where it was asked for.
+	const float w = want.W(), h = want.H(), gap = S(8.0f);
+	std::vector<float> xs{ want.min.x }, ys{ want.min.y };
+	for (const Rect& p : panels) {
+		xs.push_back(p.min.x - gap - w);
+		xs.push_back(p.max.x + gap);
+		ys.push_back(p.max.y + gap);
+	}
+	Rect best = want;
+	float bestD = -1.0f;
+	for (const float y : ys) {
+		if (y < want.min.y || y + h > game.max.y) continue;
+		for (const float x : xs) {
+			if (x < game.min.x || x + w > game.max.x) continue;
+			const float d = std::fabs(x - want.min.x) + std::fabs(y - want.min.y);
+			if (bestD >= 0.0f && d >= bestD) continue;
+			const Rect at = Rect::XYWH(std::floor(x), std::floor(y), w, h);
+			if (std::any_of(panels.begin(), panels.end(), [&](const Rect& p) { return Overlaps(at, p); })) continue;
+			best = at;
+			bestD = d;
+		}
+	}
+	return best;
 }
 
 Rect ClearLeft(Rect r, const Rect& game, const std::vector<Rect>& panels) {

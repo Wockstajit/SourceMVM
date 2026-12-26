@@ -84,6 +84,7 @@ cbuffer FrameConstants : register(b0) {
     // strength (0 with no key light).
     float4 sandInfo;
     float4 tumbleweeds[TUMBLEWEED_MAX]; // EnvironmentTumbleweedMath.h: xyz centre, w radius
+    float4 cloudSkyLight; // rgb: precomputed sky ambient for MarchClouds
 };
 cbuffer NativeViewmodel : register(b7) {
     column_major float4x4 nativeProjectionToWorld : packoffset(c4);
@@ -131,6 +132,7 @@ SamplerState groundFogSampler : register(s6);
 // far value, so a texel is either empty or the depth of the nearest player surface there.
 Texture2D<float> playerMask : register(t31);
 Texture2D<float4> footTexture : register(t41);
+Texture2D<float> footOccupancy : register(t61);
 Texture2D<float4> windFluid : register(t42);        // velocity xy (u/s), what the wind carries, 1 inside a building; EnvironmentWindFluid
 SamplerState windSampler : register(s8);            // linear clamp
 Texture3D<float> gustNoise : register(t49);         // the billow noise blown snow, spray and ash are torn by (GustNoiseVolume); repeats
@@ -285,8 +287,23 @@ float NormalizeDepth(float d) {
     if(n>=1)return lerp(.99999,.999999,saturate((d-depthRange.y)/max(1-depthRange.y,1e-7)));
     return saturate(n);
 }
+int2 DepthTexelAt(float2 pixel) {
+    return clamp(int2(pixel*dimensions.zw/dimensions.xy),int2(0,0),int2(dimensions.zw)-1);
+}
+// NORMALS UNDER RENDER SCALING. With FidelityFX Super Resolution on, the world and its depth are
+// drawn smaller than the frame, so one depth texel serves several frame pixels. The reads below
+// return the nearest texel. A depth is only exact at its own texel's centre: paired with a
+// neighbouring frame pixel, the positions stepped once per texel, and normals built from them turned
+// toward the eye along those steps, dark lines across every floor and up every wall. So normals are
+// built at DepthTexelCenter, in steps of DepthTexelStep, from depths that are all exact there, and
+// SurfacePointAt carries the point on to the pixel itself. At 100% the centre is the pixel and the
+// step is 1.
+float2 DepthTexelStep() { return max(dimensions.xy/max(dimensions.zw,1),1); }
+float2 DepthTexelCenter(float2 pixel) {
+    return any(dimensions.zw<dimensions.xy-.5)?(float2(DepthTexelAt(pixel))+.5)*dimensions.xy/dimensions.zw:pixel;
+}
 float ReadRawSampleDepth(float2 pixel,uint sample) {
-    int2 p=clamp(int2(pixel*dimensions.zw/dimensions.xy),int2(0,0),int2(dimensions.zw)-1);
+    int2 p=DepthTexelAt(pixel);
 #if DEPTH_MS
     uint w,h,count;sceneDepth.GetDimensions(w,h,count);
 #if COLOR_MS
@@ -303,7 +320,7 @@ float ReadRawSampleDepth(float2 pixel,uint sample) {
 }
 float ReadSampleDepth(float2 pixel,uint sample) { return NormalizeDepth(ReadRawSampleDepth(pixel,sample)); }
 float ReadScene(float2 pixel) {
-    int2 p=clamp(int2(pixel*dimensions.zw/dimensions.xy),int2(0,0),int2(dimensions.zw)-1);
+    int2 p=DepthTexelAt(pixel);
 #if DEPTH_MS
     uint w,h,samples; sceneDepth.GetDimensions(w,h,samples);
     float d=sceneDepth.Load(p,0);
@@ -374,15 +391,23 @@ float SmokeHides(float2 pixel,float3 world) {
     return 1-exp(-absorbance*fraction);
 }
 float ReadProp(float2 p,uint sample) {
+    if(lighting.w<.5)return camera.w>0?0:1;
 #if COLOR_MS
     return propDepth.Load(int2(p),sample);
 #else
     return propDepth.Load(int3(p,0));
 #endif
 }
-float ReadCombinedSample(float2 p,uint sample) {float a=ReadSampleDepth(p,sample),b=ReadProp(p,sample);return camera.w>0?max(a,b):min(a,b);}
+float ReadCombinedSample(float2 p,uint sample) {
+    float a=ReadSampleDepth(p,sample);
+    if(lighting.w<.5)return a;
+    float b=ReadProp(p,sample);
+    return camera.w>0?max(a,b):min(a,b);
+}
 float ReadDepth(float2 p) {
-    float a=ReadScene(p),b=ReadProp(p,0);
+    float a=ReadScene(p);
+    if(lighting.w<.5)return a;
+    float b=ReadProp(p,0);
 #if COLOR_MS
     uint w,h,n;propDepth.GetDimensions(w,h,n);
     for(uint i=1;i<n;++i)b=camera.w>0?max(b,ReadProp(p,i)):min(b,ReadProp(p,i));
@@ -459,7 +484,7 @@ float3 World(float2 pixel,float depth) {
 }
 bool IsViewmodelSample(float2 pixel,uint sample){
     if(viewmodelInfo.x<.5)return false;
-    int2 p=clamp(int2(pixel*dimensions.zw/dimensions.xy),int2(0,0),int2(dimensions.zw)-1);
+    int2 p=DepthTexelAt(pixel);
     float raw=ReadRawSampleDepth(pixel,sample);
     [branch] if(raw>.100001)return false;
 #if DEPTH_MS
@@ -494,22 +519,35 @@ float3 ReceiverPositionClassified(float2 pixel,float depth,uint sample,bool view
 float3 ReceiverPosition(float2 pixel,float depth,uint sample){
     return ReceiverPositionClassified(pixel,depth,sample,IsViewmodelSample(pixel,sample));
 }
+// The surface point a frame pixel sees, carried along the surface's plane from its depth texel's own
+// point (`center`, `normal`: see DepthTexelCenter). Nothing is taken from another texel, so it cannot
+// cross an edge. A plane seen edge-on is held to an eighth of the distance.
+float3 SurfacePointAt(float2 pixel,float3 center,float3 normal) {
+    float3 ray=normalize(World(pixel,camera.w>0?.00001:.99999)-camera.xyz),toward=center-camera.xyz;
+    float reach=length(toward),facing=dot(ray,normal);
+    float along=abs(facing)>1e-4?dot(toward,normal)/facing:reach;
+    return camera.xyz+ray*clamp(along,reach*.875,reach*1.125);
+}
 // One-sided derivatives choose neighbors on the same surface instead of crossing foliage/sky edges.
+// `pixel` and `center` are the depth texel's (DepthTexelCenter), here and in the functions below.
 float3 SurfaceNormalAt(float2 pixel,float depth,uint sample,bool combined,float3 center,bool viewmodel) {
     float3 v[4];float dist[4];
+    float2 step=DepthTexelStep();
     float2 delta[4]={float2(-1,0),float2(1,0),float2(0,-1),float2(0,1)};
     [unroll]for(int j=0;j<4;++j){
-        float2 q=clamp(pixel+delta[j],.5,dimensions.xy-.5);
+        float2 q=clamp(pixel+delta[j]*step,.5*step,dimensions.xy-.5*step);
         float d=combined?ReadCombinedSample(q,sample):ReadSampleDepth(q,sample);
         bool neighborViewmodel=IsViewmodelSample(q,sample);
         v[j]=ReceiverPositionClassified(q,d,sample,neighborViewmodel)-center;dist[j]=(IsSky(d)||all(q==pixel)||viewmodel!=neighborViewmodel)?1e20:dot(v[j],v[j]);
     }
     float3 dx=dist[0]<dist[1]?-v[0]:v[1],dy=dist[2]<dist[3]?-v[2]:v[3];
     float3 normal=cross(dx,dy);float length2=dot(normal,normal);
-    if(length2<1e-10||min(dist[0],dist[1])>max(4,dot(center-camera.xyz,center-camera.xyz)*.001)||min(dist[2],dist[3])>max(4,dot(center-camera.xyz,center-camera.xyz)*.001))return normalize(camera.xyz-center);
+    float apart=max(4,dot(center-camera.xyz,center-camera.xyz)*.001)*step.x*step.y;
+    if(length2<1e-10||min(dist[0],dist[1])>apart||min(dist[2],dist[3])>apart)return normalize(camera.xyz-center);
     normal*=rsqrt(length2);return dot(normal,camera.xyz-center)<0?-normal:normal;
 }
 float3 SurfaceNormal(float2 pixel,float depth,uint sample,bool combined) {
+    pixel=DepthTexelCenter(pixel);
     bool viewmodel=IsViewmodelSample(pixel,sample);
     float3 center=ReceiverPositionClassified(pixel,depth,sample,viewmodel);
     return SurfaceNormalAt(pixel,depth,sample,combined,center,viewmodel);
@@ -521,14 +559,15 @@ float3 SurfaceNormal(float2 pixel,float depth,uint sample,bool combined) {
 )HLSL"
 R"HLSL(
 float3 FilterSurfaceNormalAt(float2 pixel,float depth,uint sample,bool combined,float3 base,float radius,float limit,float3 center,bool viewmodel) {
-    float2 tap[8]={float2(-1,0),float2(1,0),float2(0,-1),float2(0,1),
+    static const float2 tap[8]={float2(-1,0),float2(1,0),float2(0,-1),float2(0,1),
                    float2(-.707,-.707),float2(.707,-.707),float2(-.707,.707),float2(.707,.707)};
     float3 x=0,y=0;float xx=0,xy=0,yy=0;
     // Fit one local tangent plane. Reconstructing a whole 4-neighbor normal at each
     // of these taps repeated depth/projection work and magnified quantization noise.
-    [unroll]for(int k=0;k<8;++k){
+    [loop]for(int k=0;k<8;++k){
         float2 q=SamplePixel(floor(pixel+tap[k]*radius)+.5,sample);
         if(any(q<.5)||any(q>dimensions.xy-.5))continue;
+        q=DepthTexelCenter(q);
         float d=combined?ReadCombinedSample(q,sample):ReadSampleDepth(q,sample);
         if(IsSky(d)||IsSkyboxGeometry(d)||viewmodel!=IsViewmodelSample(q,sample))continue;
         float3 qp=ReceiverPositionClassified(q,d,sample,viewmodel),delta=qp-center;
@@ -550,6 +589,7 @@ float3 FilterSurfaceNormal(float2 pixel,float depth,uint sample,bool combined,fl
     return FilterSurfaceNormalAt(pixel,depth,sample,combined,base,radius,limit,center,viewmodel);
 }
 float3 RelightNormal(float2 pixel,float depth,uint sample,bool combined) {
+    pixel=DepthTexelCenter(pixel);
     bool viewmodel=IsViewmodelSample(pixel,sample);
     float3 center=ReceiverPositionClassified(pixel,depth,sample,viewmodel);
     float3 base=SurfaceNormalAt(pixel,depth,sample,combined,center,viewmodel);
@@ -685,8 +725,12 @@ float TumbleweedShadow(float3 p,float3 normal) {
     float keep=1;
     [loop]for(int i=0;i<count;++i){
         float4 tw=tumbleweeds[i];
-        float r=max(tw.w,.001),on=step(.001,tw.w);
+        if(tw.w<=.001)continue;
+        float r=tw.w;
         float3 d=tw.xyz-p;
+        float maxReach=r*14.5+8.;
+        if(dot(d,d)>maxReach*maxReach)continue;
+        float on=1;
         float horiz=length(d.xy),below=d.z;
         float radial=1-smoothstep(r*.15,r*1.35,horiz);
         float vert=smoothstep(-r*.25,r*.2,below)*(1-smoothstep(r*.7,r*1.85,below));
@@ -700,9 +744,13 @@ float TumbleweedShadow(float3 p,float3 normal) {
     }
     return keep;
 }
+)HLSL"
+R"HLSL(
 float3 ShadeSample(float2 pixel,float depth,float3 color,uint sample) {
     bool sky=IsSky(depth);
-    float3 position=sky?camera.xyz:ReceiverPosition(pixel,depth,sample);
+    // Where this pixel's depth was measured (DepthTexelCenter); the pixel itself at 100% render scale.
+    float2 at=DepthTexelCenter(pixel);
+    float3 position=sky?camera.xyz:ReceiverPosition(at,depth,sample);
     float distance=sky?8000:length(position-camera.xyz);
     // A true clear-depth sample is the map's sky MATERIAL and must be replaced completely.
     // Trying to preserve colour detail here kept the stock sky's painted clouds, producing two
@@ -720,10 +768,13 @@ float3 ShadeSample(float2 pixel,float depth,float3 color,uint sample) {
     // 3D skybox leftover depth is not a reconstructable world surface.
     [branch] if(!sky && !IsSkyboxGeometry(depth) && (viewmodelInfo.w>.5 || (viewmodelInfo.z>.5 && mapLampInfo.x>0) || CL_snow>0 || CL_sand>0 || sandInfo.z>.5 || CL_wet>0 || CL_puddles>0 || CL_relight>0 || CL_sunRelight>0 ||
                        lighting.x>0 || weatherParams.z==1 || (CL_worldGi>=.5 && CL_bounce>0))) {
-        float3 normal=RelightNormal(pixel,depth,sample,false);
-        float3 coating=normal;
-        [branch] if(CL_snow>0||CL_sand>0||CL_wet>0||CL_puddles>0)coating=CoatingNormal(pixel,depth,sample,normal);
         bool viewmodel=IsViewmodelSample(pixel,sample);
+        bool needLitNormal=CL_relight>0||CL_sunRelight>0||lighting.x>0||(CL_worldGi>=.5&&CL_bounce>0)||viewmodelInfo.y>.5||viewmodelInfo.w>.5||shadowDebug.x>0||relightDebug.x>0;
+        float3 baseNormal=SurfaceNormalAt(at,depth,sample,false,position,viewmodel);
+        float3 normal=needLitNormal?FilterSurfaceNormalAt(at,depth,sample,false,baseNormal,viewmodel?12:6,max(1.5,distance*.01),position,viewmodel):baseNormal;
+        float3 coating=normal;
+        [branch] if(CL_snow>0||CL_sand>0||CL_wet>0||CL_puddles>0)coating=CoatingNormal(at,depth,sample,normal);
+        [branch] if(!viewmodel&&any(at!=pixel)){position=SurfacePointAt(pixel,position,baseNormal);distance=length(position-camera.xyz);}
         float contactOcclusion=1; // Preserve native hand/weapon contact shading; no synthetic self occlusion.
         float4 material=0;
         [branch]if(viewmodelInfo.y>.5){
@@ -750,7 +801,16 @@ float3 ShadeSample(float2 pixel,float depth,float3 color,uint sample) {
         // Weather cover view: grey under open sky, dark blue under cover, green where open air still
         // reaches in, red where people walk in and out (traffic).
         // Dark values on purpose: they still pass through CS2's exposure and tone map.
-        [branch]if(shadowDebug.y>0){float3 cover=WeatherCover(position,normal);return lerp(float3(.01,.015,.07),float3(.18,.18,.18),cover.x)+float3(0,.14,0)*(1-cover.x)*smoothstep(.03,.45,cover.y)+float3(.2,.02,0)*smoothstep(.06,.5,cover.z)+FootMarks(position).xyx*.5;}
+        // View 2 (rainview 2) shows what the drifts read instead of the traffic: teal where the sky is
+        // narrow (a yard, an alley), orange near a wall, purple in a corner.
+        [branch]if(shadowDebug.y>0){
+            WeatherCoverData wd=WeatherCoverFull(position,normal);float3 cover=wd.cover;
+            const bool drifts=shadowDebug.y>1.5;
+            float3 openCol=drifts?lerp(float3(.04,.14,.18),float3(.18,.18,.18),smoothstep(.45,.82,wd.skyHemisphere)):float3(.18,.18,.18);
+            float3 view=lerp(float3(.01,.015,.07),openCol,cover.x)+float3(0,.14,0)*(1-cover.x)*smoothstep(.03,.45,cover.y);
+            return view+(drifts?float3(.22,.11,0)*wd.wallProx+float3(.22,.02,.20)*wd.cornerConc
+                               :float3(.2,.02,0)*smoothstep(.06,.5,cover.z)+FootMarks(position).xyx*.5);
+        }
         [branch]if(shadowDebug.x>0){
             int cascade=SunCascadeAt(position);
             float visibility=CL_contactShadows>0?WorldSunShadowSoft(position+SunDirection()*shadowInfo.y,normal,IsViewmodelSample(pixel,sample)):1;
@@ -793,17 +853,21 @@ float3 ShadeSample(float2 pixel,float depth,float3 color,uint sample) {
         // Native materials own the frame: a lamp's bulb glows with its own light (LampHousingWeight).
         [branch]if(viewmodelInfo.z>.5&&!viewmodel&&!underWater){float3 glow;if(LampHousingWeight(position,pixel,glow)>0)color=max(color,glow);}
         [branch]if(underWater&&ourLighting)color=WaterSurfaceShade(color,position,waterLevel);
-        color=ApplyCoatings(color,position,normal,coating,mapLuminance,viewmodel);
+        float3 sharedCover;bool hasSharedCover;int actorState;
+        color=ApplyCoatingsEx(color,position,normal,coating,mapLuminance,viewmodel,pixel,sharedCover,hasSharedCover,actorState);
         // Impacts and tumbleweed shadows belong to map surfaces, never the first-person gun or
-        // player bodies. Share one CoatingActor check so fxc does not inline it twice in ShadeSample.
-        [branch]if(!viewmodel&&(sandInfo.z>.5||(weatherParams.z==1&&weatherColor.w>0))&&!CoatingActor(position,normal)){
-            [branch]if(sandInfo.z>.5)color*=TumbleweedShadow(position,normal);
-            [branch]if(weatherParams.z==1&&weatherColor.w>0)color=ActiveRainImpacts(color,position,normal,pixel,sample);
+        // player bodies. Reuse ApplyCoatingsEx actorState and WeatherCover when available.
+        [branch]if(!viewmodel&&(sandInfo.z>.5||(weatherParams.z==1&&weatherColor.w>0))){
+            bool isActor=actorState>=0?(actorState>0):CoatingActor(position,normal);
+            if(!isActor){
+                [branch]if(sandInfo.z>.5)color*=TumbleweedShadow(position,normal);
+                [branch]if(weatherParams.z==1&&weatherColor.w>0)color=ActiveRainImpactsWithCover(color,position,normal,pixel,sample,sharedCover,hasSharedCover);
+            }
         }
         // PLAYER FILL. Under dynamic lighting a player in shade is far darker than the wall beside
         // them. Their darkest shade is lifted by CL_playerFill, less the brighter the pixel already
         // is, so a player in the sun is left as lit.
-        if(CL_playerFill>1&&(CL_relight>0||viewmodelInfo.z>.5)&&!viewmodel&&PlayerMaskClaims(position))
+        if(CL_playerFill>1&&(CL_relight>0||viewmodelInfo.z>.5)&&!viewmodel&&PlayerMaskAtPixel(pixel,position))
             color*=lerp(CL_playerFill,1,saturate(dot(max(color,0),float3(.2126,.7152,.0722))/.3));
     }
     // On the composite-lit path 3D-skybox buildings and the white light shafts never take the
@@ -1158,19 +1222,27 @@ float FloorVolumeThrough(float3 world,int maxSteps){
     }
     return exp(-tau);
 }
-ParticleOutput WeatherVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
+)HLSL"
+R"HLSL(
+struct WeatherParticle {
+    float4 posAlpha;
+    float4 rightAxis;
+    float4 upAxis;
+    float4 rnd;
+    float4 light;
+};
+StructuredBuffer<WeatherParticle> weatherParticles : register(t62);
+RWStructuredBuffer<WeatherParticle> weatherParticlesOut : register(u2);
+WeatherParticle EvalWeatherParticle(uint instance) {
+    WeatherParticle wp=(WeatherParticle)0;
     uint n=instance*3+(uint)weatherParams.w*7919;
     float radius=weatherCenterRadius.w,height=weatherParams.x;
     float3 p;float alpha=1;
     float3 velocity=weatherVelocity.xyz;
-    float3 fallAxis=normalize(-velocity+float3(0,0,.0001)); // streak axis
+    float3 fallAxis=normalize(-velocity+float3(0,0,.0001));
     const bool flake=weatherParams.z==2||weatherParams.z==3;
     float gust=0;
     if(weatherParams.z==1||flake){
-        // One lattice, one density (PrecipitationLattice in EnvironmentWeatherMath.h), identical for
-        // rain, snow and ash. A particle's position is a function of its cell and absolute time only;
-        // the camera chooses which cells are drawn, never where a particle is, and the cell edge comes
-        // from the weather radius, so it does not change as the camera moves either.
         float cell=weatherLattice.x;
         uint across=(uint)weatherLattice.y,layers=(uint)weatherLattice.z;
         float3 motion=velocity*climateClock.x;
@@ -1179,27 +1251,24 @@ ParticleOutput WeatherVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
         n=(uint)id.x*73856093U^(uint)id.y*19349663U^(uint)id.z*83492791U^(uint)weatherParams.w*7919U;
         float3 jitter=float3(Random01(n),Random01(n+1),Random01(n+2));
         p=(float3(id)+jitter)*cell+motion;
-        // The swirl (WeatherSwirl), round the place the particle would be: rain, snow and ash
-        // turn in eddies. From its cell and absolute time only, so it stays camera-independent.
+        // Conservative 5-plane sphere frustum cull before swirl/shelter/cover/wind/gust fetches.
+        {
+            float gustPad=CL_gusts>0?(flake?480.:240.)*saturate(CL_gusts):0.;
+            float quadPad=max(CL_streak*weatherParams.y,weatherParams.y*(weatherParams.z==3?28.:4.))+24.;
+            float safeR=116.*WeatherSwirlStrength()+gustPad+quadPad;
+            float4 pc=mul(viewProjection,float4(p,1));
+            float3 r0=viewProjection[0].xyz,r1=viewProjection[1].xyz,r3=viewProjection[3].xyz;
+            if(pc.w<-safeR*length(r3)||
+               pc.w+pc.x<-safeR*length(r3+r0)||pc.w-pc.x<-safeR*length(r3-r0)||
+               pc.w+pc.y<-safeR*length(r3+r1)||pc.w-pc.y<-safeR*length(r3-r1))return wp;
+        }
         {
             float3 swirl;
             p+=WeatherSwirl((float3(id)+jitter)*cell,WeatherSwirlStrength(),swirl);
             velocity+=swirl;
             fallAxis=normalize(-velocity+float3(0,0,.0001));
         }
-        // Every cell holds a particle; count sets the cell size. The window edge fades out exactly as
-        // WeatherVeilPS fades the same density in, so distance never changes how thick it is. A
-        // particle under a roof is dropped whole, once, here rather than tested per pixel.
         alpha=(1-PrecipitationVeilWeight(p))*PrecipitationRegion(p);
-        // Each particle is tested against the sky map once. With the wind leaning, one in the open is
-        // dropped when the line it came down ran under a roof (the sheltered side of a wall).
-        // UNDER COVER it drifts in through the opening and thins out the further in it is: the cover
-        // volume's open air, which halves every 48 units in and never crosses a wall, a floor or a
-        // roof, so nothing comes down through a catwalk or into a room with no way in. Each particle
-        // has its own depth, so the edge is a thinning, not a line across an archway. Snow and ash
-        // drift in about three paces; rain only a pace in still air and further as the wind leans it,
-        // and an opening that faces the wind lets it straight in. (Before 2026-11-18 only the
-        // windward line counted, and the weather stopped dead at every roof's edge.)
         if(alpha>0){
             float open=PrecipitationOpenSky(p);
             float blown=smoothstep(.1,.55,saturate(coverWind.w));
@@ -1215,16 +1284,11 @@ ParticleOutput WeatherVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
             }
             alpha*=smoothstep(.3,.7,open);
         }
-        // A gust front passing: the particle is carried downwind and the strands it is torn into
-        // are thicker and thinner; rain leans over with it (snow is drawn out below).
         [branch]if(CL_gusts>0&&alpha>0){
             float4 air=WindAt(p);
             float open=1-saturate(air.w*2);
             gust=CL_gusts*saturate(air.z)*open;
-            // How much faster than the steady wind the air here moves: that is what carries it.
             float2 excess=(air.xy-weatherVelocity.xy)*open*CL_gusts;
-            // Still air in the lee of a house does not stand the rain up straight: what falls there
-            // came down through the wind above the roofs.
             float2 along=GustAlong();
             excess-=along*min(dot(excess,along)+.25*length(weatherVelocity.xy),0);
             float strand=GustStrands(p);
@@ -1242,14 +1306,10 @@ ParticleOutput WeatherVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
         p+=float3(sin(climateClock.x+Random01(n)*6.28),cos(climateClock.x*.7+Random01(n+1)*6.28),0)*5*CL_turbulence;
         alpha=saturate((radius-max(abs(p.x-weatherCenterRadius.x),abs(p.y-weatherCenterRadius.y)))/max(64,radius*.15));
     }
-    float2 corners[6]={float2(-1,-1),float2(-1,1),float2(1,1),float2(-1,-1),float2(1,1),float2(1,-1)};
-    float2 uv=corners[vertex];
+    if(alpha<=0)return wp;
     float variation=lerp(.65,1.4,Random01(n+7));
     float4 rnd=float4(Random01(n+11),Random01(n+12),Random01(n+13),Random01(n+14));
-    // Mostly small drops, a few up to the full size setting (RainDropVariation).
     if(weatherParams.z==1)variation=RainDropVariation(Random01(n+7));
-    // Snow is many small flakes and a few larger ones; ash is a spread of small flecks and some
-    // larger torn pieces.
     if(weatherParams.z==2)variation=lerp(.3,1.1,pow(Random01(n+7),2.2));
     if(weatherParams.z==3)variation=lerp(.4,2.3,pow(Random01(n+7),1.8));
     float3 right=cameraRight.xyz*weatherParams.y*variation,up=cameraUp.xyz*weatherParams.y*variation;
@@ -1258,38 +1318,20 @@ ParticleOutput WeatherVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
         float3 eye=normalize(camera.xyz-p),side=cross(streak,eye);
         float projected=length(side);side=projected>.01?side/projected:cameraRight.xyz;
         float pixel=2*length(camera.xyz-p)/max(1,dimensions.y*length(viewProjection[1].xyz));
-        float physical=weatherParams.y*.18*variation; // a real drop is a few millimetres across
-        // Most drops are thinner than a pixel. A fixed raster floor drew every one of them the same
-        // width, so the floor grows with the drop: big drops read as thicker streaks. Opacity is still
-        // scaled by physical/width, so a drop adds the coverage its real size gives it.
-        // A streak is never drawn wider than two pixels: a drop right at the lens is a thin line like
-        // the rest, not a white wedge across the frame.
+        float physical=weatherParams.y*.18*variation;
         float width=min(max(physical,pixel*(.35+.65*variation)),pixel*2);
-        alpha*=min(1.,physical/width); // conserve opacity as the raster footprint widens
+        alpha*=min(1.,physical/width);
         right=side*width;
-        // Big drops fall faster (terminal velocity rises with size and levels off), so their
-        // exposure-time streak is longer: about 3.5x between the smallest and the largest.
         float fall=(1-exp(-1.1*variation))/(1-exp(-1.1));
         float streakLength=max(physical*2,CL_streak*weatherParams.y*fall);
         up=streak*streakLength;
-        // MOTION BLUR. A streak is one drop smeared over the exposure, so its opacity is the drop's
-        // share of that length: long, fast streaks are faint and soft, as a camera records rain.
-        // Drawing every streak as opaque as a still drop is what read as fibreglass against the sky.
         alpha*=min(1.,RAIN_MOTION_BLUR*physical/streakLength);
         up+=cameraUp.xyz*width*(1-smoothstep(.0,.12,projected));
-        // Rain fades IN with distance (a third at the lens, all of it 787 units out): the streaks near
-        // the eye are faint and the storm thickens away from it. (Fading to nothing at the lens hid
-        // the rain in daylight.)
         alpha*=lerp(.35,1,saturate((length(camera.xyz-p)-24)/760));
     }
-    // ASH IS THREE THINGS, as a sand storm and a fire are: the torn flakes, fine dust blown through
-    // them (dim streaking motes, 4 in 10 particles) and a few embers still glowing (1 in 40). Passed
-    // to the pixel stage in rnd.x's whole part.
     float ashKind=0;
     if(weatherParams.z==3){
         if(sandInfo.y>.5){
-            // Blown sand weather: fine wind-streaked sand grains and subtle dust motes
-            // (no burnt-paper flakes, embers or oversized round blobs).
             ashKind=1;
             variation*=lerp(.22,.52,Random01(n+31));
         }else{
@@ -1298,9 +1340,6 @@ ParticleOutput WeatherVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
             if(ashKind>0)variation*=ashKind==2?.32:.4;
         }
     }
-    // ASH DUST AND EMBERS ARE DRAWN OUT ALONG THEIR FLIGHT: they face their velocity and grow with
-    // speed (2 times wider and 10 times longer at 787 units/s). Snow flakes stay round: drawn out,
-    // they read as smears rather than flakes (the owner, 2026-11-18). The eddies still carry them.
     if(weatherParams.z==2||ashKind>0){
         float speed=length(velocity);
         float grow=weatherParams.z==2?0:saturate(speed/787);
@@ -1310,62 +1349,89 @@ ParticleOutput WeatherVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
         float radius=weatherParams.y*variation;
         float widthR=max(radius,pixel*.8);
         alpha*=saturate(radius*radius/(widthR*widthR));
-        alpha*=smoothstep(10,48,dist); // nothing fills the lens
+        alpha*=smoothstep(10,48,dist);
         float3 eye=normalize(camera.xyz-p),side=cross(streak,eye);
         float projected=length(side);side=projected>.01?side/projected:cameraRight.xyz;
         float w=widthR*(1+(sandInfo.y>.5?.25:1)*grow),l=widthR*(1+(sandInfo.y>.5?11:9)*grow);
         right=side*w;
         up=streak*l+cameraUp.xyz*w*(1-smoothstep(.0,.12,projected));
-        // A flake smeared over its streak spreads the same snow over more of the frame.
         alpha*=lerp(1,.55,grow);
     }else if(weatherParams.z==3){
-        // Ash flakes tumble: each has its own spin, and they are torn, elongated fragments. The
-        // footprint never drops under a pixel (it would shimmer); when it is widened the opacity is
-        // reduced in step so the coverage a distant flake adds to the frame is unchanged.
         float spin=(rnd.y-.5)*3;
         float angle=rnd.x*6.2831853+climateClock.x*spin;
-        float aspect=1;
-        if(weatherParams.z==3){
-            // Ash is flat, torn paper: it flips end over end as it falls, so its outline narrows to an
-            // edge and opens again. That flicker, not the shape, is what reads as ash.
-            float flip=cos(climateClock.x*lerp(1.5,4.,rnd.w)+rnd.z*6.2831853);
-            aspect=lerp(1.1,1.8,rnd.z)*(.12+.88*abs(flip));
-        }
+        float flip=cos(climateClock.x*lerp(1.5,4.,rnd.w)+rnd.z*6.2831853);
+        float aspect=lerp(1.1,1.8,rnd.z)*(.12+.88*abs(flip));
         float dist=length(camera.xyz-p);
         float pixel=2*dist/max(1,dimensions.y*length(viewProjection[1].xyz));
         float radius=weatherParams.y*variation;
         float widthR=max(radius,pixel*.8);
         alpha*=saturate(radius*radius/(widthR*widthR));
-        alpha*=smoothstep(10,48,dist); // nothing fills the lens
+        alpha*=smoothstep(10,48,dist);
         float sn=sin(angle),cs=cos(angle);
-        // An edge-on flake keeps a pixel of footprint and gives up opacity instead (no shimmer).
         float wide=max(widthR*aspect,pixel*.8);
         alpha*=saturate(widthR*aspect/wide);
         right=(cameraRight.xyz*cs+cameraUp.xyz*sn)*wide;
         up=(-cameraRight.xyz*sn+cameraUp.xyz*cs)*widthR;
     }
+    if(alpha<=0)return wp;
+    float4 c0=mul(viewProjection,float4(p-right-up,1));
+    float4 c1=mul(viewProjection,float4(p-right+up,1));
+    float4 c2=mul(viewProjection,float4(p+right+up,1));
+    float4 c3=mul(viewProjection,float4(p+right-up,1));
+    bool off=(c0.w<=0&&c1.w<=0&&c2.w<=0&&c3.w<=0)||
+             (c0.x<-c0.w&&c1.x<-c1.w&&c2.x<-c2.w&&c3.x<-c3.w)||
+             (c0.x>c0.w&&c1.x>c1.w&&c2.x>c2.w&&c3.x>c3.w)||
+             (c0.y<-c0.w&&c1.y<-c1.w&&c2.y<-c2.w&&c3.y<-c3.w)||
+             (c0.y>c0.w&&c1.y>c1.w&&c2.y>c2.w&&c3.y>c3.w);
+    if(off)return wp;
+    alpha*=CL_particleOpacity*FloorVolumeThrough(p,80);
+    if(alpha<=0)return wp;
     rnd.x+=ashKind*2;
-    ParticleOutput o;o.world=p+right*uv.x+up*uv.y;o.position=mul(viewProjection,float4(o.world,1));o.uv=uv;o.rnd=rnd;
-    o.alpha=alpha*CL_particleOpacity;
-    o.light=1;
-    if(alpha<=0){o.position=float4(2,2,2,1);return o;}
-    // The same for every corner: measured to the particle's centre.
-    o.alpha*=FloorVolumeThrough(p,80);
-    // Rain, snow and ash take the map's light at the particle centre, once per particle.
+    float3 light=1;
     if(weatherParams.z>=1&&weatherParams.z<=3){
         float4 centre=mul(viewProjection,float4(p,1));
         float2 pixel=(centre.xy/max(centre.w,1e-4)*float2(.5,-.5)+.5)*dimensions.xy;
-        o.light=PrecipitationLighting(p,pixel);
-        // Snow takes the scene's brightness and hardly any of its colour: against the sky every flake
-        // was sky blue.
-        if(weatherParams.z==2)o.light=lerp(dot(o.light,float3(.2126,.7152,.0722)).xxx,o.light,.15);
+        light=PrecipitationLighting(p,pixel);
+        if(weatherParams.z==2)light=lerp(dot(light,float3(.2126,.7152,.0722)).xxx,light,.15);
     }
+    wp.posAlpha=float4(p,alpha);
+    wp.rightAxis=float4(right,0);
+    wp.upAxis=float4(up,0);
+    wp.rnd=rnd;
+    wp.light=float4(light,0);
+    return wp;
+}
+)HLSL"
+R"HLSL(
+[numthreads(64,1,1)] void WeatherPrepassCS(uint3 tid:SV_DispatchThreadID) {
+    uint instance=tid.x;
+    if(instance>=(uint)weatherRegionHigh.w)return;
+    WeatherParticle wp=EvalWeatherParticle(instance);
+    if(wp.posAlpha.w<=0)return;
+    uint slot=weatherParticlesOut.IncrementCounter();
+    if(slot<(uint)weatherRegionHigh.w)weatherParticlesOut[slot]=wp;
+}
+ParticleOutput WeatherVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
+    float2 corners[6]={float2(-1,-1),float2(-1,1),float2(1,1),float2(-1,-1),float2(1,1),float2(1,-1)};
+    float2 uv=corners[vertex];
+    WeatherParticle wp=(WeatherParticle)0;
+    [branch]if(((uint)weatherReach.w&1u)!=0u)wp=weatherParticles[instance];
+    else wp=EvalWeatherParticle(instance);
+    ParticleOutput o=(ParticleOutput)0;
+    if(wp.posAlpha.w<=0){o.position=float4(2,2,2,1);return o;}
+    o.world=wp.posAlpha.xyz+wp.rightAxis.xyz*uv.x+wp.upAxis.xyz*uv.y;
+    o.position=mul(viewProjection,float4(o.world,1));
+    o.uv=uv;
+    o.rnd=wp.rnd;
+    o.alpha=wp.posAlpha.w;
+    o.light=wp.light.rgb;
     return o;
 }
 )HLSL"
 R"HLSL(
 float4 WeatherPS(ParticleOutput i,uint sample:SV_SampleIndex):SV_Target {
-    if(Hidden(i.position.z,ReadCombinedSample(i.position.xy,sample))) discard;
+    float depthSample=ReadCombinedSample(i.position.xy,sample);
+    if(Hidden(i.position.z,depthSample)) discard;
     float smoke=SmokeHides(i.position.xy,i.world);
     if(smoke>=.999) discard;
     float a=weatherParams.z==1?pow(saturate(1-abs(i.uv.x)),2)*saturate(1-abs(i.uv.y)):saturate(1-dot(i.uv,i.uv));
@@ -1424,23 +1490,15 @@ float4 WeatherPS(ParticleOutput i,uint sample:SV_SampleIndex):SV_Target {
     // The distance is generous (and generous for rain, which arrives fast and should not pop): it
     // reads as the drop breaking up on impact rather than as a sprite being clipped. CL_softness
     // still scales it, so the old control means the same thing, just over a longer run-out.
-    float d=ReadCombinedSample(i.position.xy,sample);
-    if(!IsSky(d)) {
+    if(!IsSky(depthSample)) {
         float contact=max(CL_softness,1)*(weatherParams.z==1?4:2.5);
-        a*=saturate((length(World(i.position.xy,d)-camera.xyz)-length(i.world-camera.xyz))/contact);
+        a*=saturate((length(World(i.position.xy,depthSample)-camera.xyz)-length(i.world-camera.xyz))/contact);
     }
     float3 energy=0;
     if(weatherParams.z>=4)energy=FillLights(i.world,normalize(camera.xyz-i.world));
     float3 color=weatherColor.rgb*tone*(1+energy*CL_particleLight);
-    // Ash takes the map's light like rain does: pale flakes in sun, dim ones in shade, and the
-    // map's colour cast, instead of a fixed grey that floats over every scene at the same value.
-    // Both were lit per particle in WeatherVS.
     if(weatherParams.z==3)color=weatherColor.rgb*tone*i.light*2.4*tintExposure.rgb*tintExposure.w;
-    // An ember gives its own light: not the ash colour, and not dimmed by the shade it flies through.
     if(ember)color=tone*tintExposure.rgb*tintExposure.w;
-    // So does snow (issue 135). In its own colour, unlit and unexposed, it glowed white under a night
-    // sky and brightened the whole frame. Lit daylight saturates at that same white, so day snow is
-    // unchanged; under a dark sky it dims with the scene, and lamps still light it.
     if(weatherParams.z==2)color=weatherColor.rgb*tone*min(1,i.light*SNOW_BRIGHTNESS)*tintExposure.rgb*tintExposure.w;
     if(weatherParams.z==1){
         color=weatherColor.rgb*i.light*RAIN_BRIGHTNESS*tintExposure.rgb*tintExposure.w;
@@ -1448,8 +1506,9 @@ float4 WeatherPS(ParticleOutput i,uint sample:SV_SampleIndex):SV_Target {
         float distance=length(i.world-camera.xyz);
         float optical=max(0,distance-CL_fogStart)*CL_fogDensity*.001
             *exp(-max(0,i.world.z-CL_fogBase)/CL_fogHeight);
-        a*=exp(-optical);
-        color=lerp(color,fogColorDensity.rgb,1-exp(-optical));
+        float atten=exp(-optical);
+        a*=atten;
+        color=lerp(color,fogColorDensity.rgb,1-atten);
     }
     if(weatherParams.z==4)color*=1.7;
     // Snow and ash sink into the height fog with distance, as rain does above: the weather is drawn

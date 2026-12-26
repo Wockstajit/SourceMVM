@@ -154,8 +154,15 @@ bool IsDigit(char ch) { return ch >= '0' && ch <= '9'; }
 
 float DigitCell(ImFont* f) {
 	const float sz = FontDrawSize(f);
+	static ImFont* s_font = nullptr;
+	static float s_sz = -1.0f;
+	static float s_w = 0.0f;
+	if (f == s_font && sz == s_sz) return s_w;
 	float w = 0.0f;
 	for (char ch = '0'; ch <= '9'; ++ch) w = std::max(w, f->CalcTextSizeA(sz, FLT_MAX, 0.0f, &ch, &ch + 1).x);
+	s_font = f;
+	s_sz = sz;
+	s_w = w;
 	return w;
 }
 
@@ -252,16 +259,22 @@ void Caption(ImDrawList* dl, ImVec2 pos, ImU32 color, const char* text, float tr
 
 const char* Ellipsize(FontRole role, const char* text, float maxW, char* out, int outSize) {
 	if (!text) return "";
-	if (TextSize(role, text).x <= maxW) return text;
+	ImFont* f = Font(role);
+	const float sz = FontDrawSize(f);
+	if (f->CalcTextSizeA(sz, FLT_MAX, 0.0f, text).x <= maxW) return text;
 	static const char kDots[] = "\xE2\x80\xA6"; // …
-	const float dotsW = TextSize(role, kDots).x;
+	const float dotsW = f->CalcTextSizeA(sz, FLT_MAX, 0.0f, kDots).x;
+	const float budget = maxW - dotsW;
+	const float ts = GlobalFonts().TextScale();
 	const char* end = text + strlen(text);
 	const char* cut = text;
+	float w = 0.0f;
 	for (const char* p = text; p < end;) {
 		unsigned cp = 0;
 		const int n = ImTextCharFromUtf8(&cp, p, end);
 		const char* next = p + (n > 0 ? n : 1);
-		if (TextSize(role, text, next).x + dotsW > maxW) break;
+		w += f->GetCharAdvance((ImWchar)cp) * ts;
+		if (w > budget) break;
 		cut = next;
 		p = next;
 	}

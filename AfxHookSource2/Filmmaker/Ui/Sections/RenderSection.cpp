@@ -181,7 +181,7 @@ public:
 		for (size_t i = 0; i < m.takes.size(); ++i) {
 			const RenderModel::Take& t = m.takes[i];
 			std::string line1 = WhenText(t.when);
-			if (!t.status.empty() && t.status != "completed") line1 += "  \xC2\xB7  " + t.status;
+			if (!t.status.empty() && t.status != "completed") line1 += std::string("  \xC2\xB7  ") + QueueStatus(t.status);
 			const char* line2 = ShotLine(c, t.start, t.end, t.passes, t.fps, t.format);
 			const bool loaded = g_local.useIndex == (int)i && now - g_local.useAt < 1.5f;
 			ImGui::PushID(1000 + (int)i);

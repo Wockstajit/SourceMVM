@@ -8,8 +8,10 @@
 // Audio plays through Windows MCI on a thread of its own (an mp3 opens without stalling a frame);
 // .ogg audio is converted to mp3 once at import, with the bundled ffmpeg.
 //
-// Input while it is open: Z / X or the mouse buttons hit, the mouse aims, Esc pauses/backs out.
-// Everything typed or clicked is swallowed so the demo underneath never reacts.
+// Input while it is open: Z / X or the mouse buttons hit, the mouse aims, P pauses. Everything typed
+// or clicked is swallowed so the demo underneath never reacts. Escape closes it from any screen, mid
+// song too (EasterEggs_OnEscape). While the console is open the keys are the console's, and a song
+// that is playing pauses.
 //
 // Gameplay math (formulas, slider paths, judging) lives in OsuMath.h.
 

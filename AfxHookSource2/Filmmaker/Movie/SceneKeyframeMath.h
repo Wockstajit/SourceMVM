@@ -68,25 +68,47 @@ inline double Clamp01(double t) {
 
 inline double Lerp(double a, double b, double t) { return a + (b - a) * t; }
 
-// Cubic Bezier in value space (GraphExpModel-compatible): X(s)=tick fraction solved by bisection.
+// Cubic Bezier in value space (GraphExpModel-compatible): X(s)=tick fraction solved via
+// O(1) linear-X identity (tx == 1/3) or safeguarded Newton-Raphson (< 1e-12 parameter error).
 inline double BezierValue(double a, double b, double t,
 	const ControlPoint& ra, const ControlPoint& lb) {
 	if (!ra.active && !lb.active) return Lerp(a, b, t);
+	if (t <= 0.0) return a;
+	if (t >= 1.0) return b;
 	const double p0 = a;
 	const double p1 = a + (ra.active ? ra.dv : 0.0);
 	const double p2 = b + (lb.active ? lb.dv : 0.0);
 	const double p3 = b;
-	const double x0 = 0.0;
 	const double x1 = ra.active ? Clamp01(ra.tx) : (1.0 / 3.0);
 	const double x2 = lb.active ? (1.0 - Clamp01(lb.tx)) : (2.0 / 3.0);
-	const double x3 = 1.0;
-	double lo = 0.0, hi = 1.0, s = t;
-	for (int i = 0; i < 24; ++i) {
-		const double u = 1.0 - s;
-		const double x = u * u * u * x0 + 3 * u * u * s * x1 + 3 * u * s * s * x2 + s * s * s * x3;
-		if (x < t) lo = s;
-		else hi = s;
-		s = 0.5 * (lo + hi);
+	double s = t;
+	if (std::fabs(x1 - (1.0 / 3.0)) > 1e-12 || std::fabs(x2 - (2.0 / 3.0)) > 1e-12) {
+		double lo = 0.0, hi = 1.0;
+		const double dx01 = x1;
+		const double dx12 = x2 - x1;
+		const double dx23 = 1.0 - x2;
+		bool converged = false;
+		for (int i = 0; i < 12; ++i) {
+			const double u = 1.0 - s;
+			const double x = 3.0 * u * u * s * x1 + 3.0 * u * s * s * x2 + s * s * s;
+			const double err = x - t;
+			if (err < 0.0) lo = s; else hi = s;
+			const double dx = 3.0 * (u * u * dx01 + 2.0 * u * s * dx12 + s * s * dx23);
+			if (dx > 0.0 && std::fabs(err) <= 1e-12 * dx) { converged = true; break; }
+			double next = (dx > 1e-12) ? (s - err / dx) : 0.5 * (lo + hi);
+			if (next <= lo || next >= hi) next = 0.5 * (lo + hi);
+			if (hi - lo <= 1e-12) { s = next; converged = true; break; }
+			s = next;
+		}
+		if (!converged) {
+			for (int i = 0; i < 40 && (hi - lo) > 1e-12; ++i) {
+				s = 0.5 * (lo + hi);
+				const double u = 1.0 - s;
+				const double x = 3.0 * u * u * s * x1 + 3.0 * u * s * s * x2 + s * s * s;
+				if (x < t) lo = s; else hi = s;
+			}
+			s = 0.5 * (lo + hi);
+		}
 	}
 	const double u = 1.0 - s;
 	return u * u * u * p0 + 3 * u * u * s * p1 + 3 * u * s * s * p2 + s * s * s * p3;
@@ -119,15 +141,14 @@ inline double SampleFloatKeys(const std::vector<ScalarKey>& keys, double tick, d
 	if (outActive) *outActive = true;
 	if (tick <= keys.front().tick) return keys.front().value;
 	if (tick >= keys.back().tick) return keys.back().value;
-	for (size_t i = 0; i + 1 < keys.size(); ++i) {
-		const ScalarKey& a = keys[i];
-		const ScalarKey& b = keys[i + 1];
-		if (tick < a.tick || tick > b.tick) continue;
-		if (b.tick <= a.tick) return a.value;
-		const double u = (tick - a.tick) / (b.tick - a.tick);
-		return BezierValue(a.value, b.value, Clamp01(u), a.right, b.left);
-	}
-	return baseline;
+	auto it = std::lower_bound(keys.begin(), keys.end(), tick,
+		[](const ScalarKey& k, double t) { return k.tick < t; });
+	const size_t i = (it == keys.begin()) ? 0 : size_t((it - keys.begin()) - 1);
+	const ScalarKey& a = keys[i];
+	const ScalarKey& b = keys[i + 1];
+	if (b.tick <= a.tick) return a.value;
+	const double u = (tick - a.tick) / (b.tick - a.tick);
+	return BezierValue(a.value, b.value, Clamp01(u), a.right, b.left);
 }
 
 inline double SampleAngleKeys(const std::vector<ScalarKey>& keys, double tick, double baseline,
@@ -136,16 +157,15 @@ inline double SampleAngleKeys(const std::vector<ScalarKey>& keys, double tick, d
 	if (keys.size() < 2) return baseline;
 	if (tick < keys.front().tick || tick > keys.back().tick) return baseline;
 	if (outActive) *outActive = true;
-	for (size_t i = 0; i + 1 < keys.size(); ++i) {
-		const ScalarKey& a = keys[i];
-		const ScalarKey& b = keys[i + 1];
-		if (tick < a.tick || tick > b.tick) continue;
-		if (b.tick <= a.tick) return a.value;
-		const double u = (tick - a.tick) / (b.tick - a.tick);
-		const double ease = BezierValue(0.0, 1.0, Clamp01(u), a.right, b.left);
-		return a.value + AngleDelta(a.value, b.value, a.angleDir) * ease;
-	}
-	return baseline;
+	auto it = std::lower_bound(keys.begin(), keys.end(), tick,
+		[](const ScalarKey& k, double t) { return k.tick < t; });
+	const size_t i = (it == keys.begin()) ? 0 : size_t((it - keys.begin()) - 1);
+	const ScalarKey& a = keys[i];
+	const ScalarKey& b = keys[i + 1];
+	if (b.tick <= a.tick) return a.value;
+	const double u = (tick - a.tick) / (b.tick - a.tick);
+	const double ease = BezierValue(0.0, 1.0, Clamp01(u), a.right, b.left);
+	return a.value + AngleDelta(a.value, b.value, a.angleDir) * ease;
 }
 
 inline double SampleStepKeys(const std::vector<ScalarKey>& keys, double tick, double baseline,
@@ -154,12 +174,9 @@ inline double SampleStepKeys(const std::vector<ScalarKey>& keys, double tick, do
 	if (keys.size() < 2) return baseline;
 	if (tick < keys.front().tick || tick > keys.back().tick) return baseline;
 	if (outActive) *outActive = true;
-	double v = keys.front().value;
-	for (const auto& k : keys) {
-		if (tick < k.tick) break;
-		v = k.value;
-	}
-	return v;
+	auto it = std::upper_bound(keys.begin(), keys.end(), tick,
+		[](double t, const ScalarKey& k) { return t < k.tick; });
+	return (it == keys.begin()) ? keys.front().value : std::prev(it)->value;
 }
 
 // OKLab helpers (Björn Ottosson).
@@ -224,20 +241,19 @@ inline ColourSample SampleColourKeys(const std::vector<ColourKey>& keys, double 
 	if (keys.size() < 2) return out;
 	if (tick < keys.front().tick || tick > keys.back().tick) return out;
 	out.active = true;
-	for (size_t i = 0; i + 1 < keys.size(); ++i) {
-		const ColourKey& a = keys[i];
-		const ColourKey& b = keys[i + 1];
-		if (tick < a.tick || tick > b.tick) continue;
-		if (b.tick <= a.tick) {
-			out.r = a.r; out.g = a.g; out.b = a.b; out.a = a.a;
-			return out;
-		}
-		const double u = (tick - a.tick) / (b.tick - a.tick);
-		const double ease = BezierValue(0.0, 1.0, Clamp01(u), a.right, b.left);
-		LerpOklabRgb(a.r, a.g, a.b, b.r, b.g, b.b, ease, out.r, out.g, out.b);
-		out.a = Lerp(a.a, b.a, ease);
+	auto it = std::lower_bound(keys.begin(), keys.end(), tick,
+		[](const ColourKey& k, double t) { return k.tick < t; });
+	const size_t i = (it == keys.begin()) ? 0 : size_t((it - keys.begin()) - 1);
+	const ColourKey& a = keys[i];
+	const ColourKey& b = keys[i + 1];
+	if (b.tick <= a.tick) {
+		out.r = a.r; out.g = a.g; out.b = a.b; out.a = a.a;
 		return out;
 	}
+	const double u = (tick - a.tick) / (b.tick - a.tick);
+	const double ease = BezierValue(0.0, 1.0, Clamp01(u), a.right, b.left);
+	LerpOklabRgb(a.r, a.g, a.b, b.r, b.g, b.b, ease, out.r, out.g, out.b);
+	out.a = Lerp(a.a, b.a, ease);
 	return out;
 }
 

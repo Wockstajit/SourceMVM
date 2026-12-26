@@ -81,15 +81,20 @@ void FillNodesModel(NodesModel& out) {
 
 	static std::string s_text;
 	static NodesModel s_parsed;
+	static const NodesModel* s_lastOut = nullptr;
 	std::string text = members.str();
-	if (text != s_text) {
+	const bool changed = (text != s_text);
+	if (changed) {
 		s_text.swap(text);
 		s_parsed = NodesModel();
 		JsonValue root;
 		if (s_text.size() >= 2 && s_text[0] == ',' && JsonParse("{" + s_text.substr(1) + "}", root))
 			if (const JsonValue* g = root.Find("effectNodes")) Read(*g, s_parsed);
 	}
-	out = s_parsed;
+	if (changed || s_lastOut != &out) {
+		out = s_parsed;
+		s_lastOut = &out;
+	}
 }
 
 } // namespace Ui

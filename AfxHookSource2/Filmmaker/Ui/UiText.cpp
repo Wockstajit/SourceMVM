@@ -5,6 +5,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
+#include <unordered_map>
 
 namespace Filmmaker {
 namespace Ui {
@@ -12,7 +14,9 @@ namespace Ui {
 namespace {
 
 std::unordered_map<std::string, std::string> g_table;
+std::unordered_map<std::string_view, const char*> g_tableView;
 std::unordered_map<std::string, std::vector<std::string>> g_plurals;
+std::unordered_map<std::string_view, const std::vector<std::string>*> g_pluralView;
 std::string g_lang = "english";
 
 constexpr int kRing = 64;
@@ -72,11 +76,21 @@ int PluralIndex(const std::string& lang, int n) {
 
 } // namespace
 
-void SetTable(std::unordered_map<std::string, std::string> table) { g_table = std::move(table); }
+void SetTable(std::unordered_map<std::string, std::string> table) {
+	g_tableView.clear();
+	g_table = std::move(table);
+	g_tableView.reserve(g_table.size());
+	for (const auto& kv : g_table)
+		if (!kv.second.empty()) g_tableView.emplace(std::string_view(kv.first), kv.second.c_str());
+}
 
 void SetPlurals(const std::string& lang, std::unordered_map<std::string, std::vector<std::string>> plurals) {
 	g_lang = lang.empty() ? std::string("english") : lang;
+	g_pluralView.clear();
 	g_plurals = std::move(plurals);
+	g_pluralView.reserve(g_plurals.size());
+	for (const auto& kv : g_plurals)
+		if (!kv.second.empty()) g_pluralView.emplace(std::string_view(kv.first), &kv.second);
 }
 
 std::string TableText() {
@@ -89,9 +103,9 @@ std::string TableText() {
 
 const char* T(const char* english) {
 	if (!english) return "";
-	if (!g_table.empty()) {
-		auto it = g_table.find(english);
-		if (it != g_table.end() && !it->second.empty()) return it->second.c_str();
+	if (!g_tableView.empty()) {
+		auto it = g_tableView.find(std::string_view(english));
+		if (it != g_tableView.end()) return it->second;
 	}
 	const char* mark = strstr(english, "##");
 	if (!mark) return english;
@@ -105,12 +119,24 @@ const char* T(const char* english) {
 const char* TN(int count, const char* one, const char* other, const char* a1, const char* a2) {
 	const int n = count < 0 ? -count : count;
 	const char* form = n == 1 ? one : other;
-	if (!g_plurals.empty() && one && other) {
-		auto it = g_plurals.find(std::string(one) + " || " + other);
-		if (it != g_plurals.end() && !it->second.empty()) {
+	if (!g_pluralView.empty() && one && other) {
+		const size_t l1 = strlen(one), l2 = strlen(other);
+		const std::vector<std::string>* formsPtr = nullptr;
+		if (l1 + 4 + l2 < 512) {
+			char keyBuf[512];
+			memcpy(keyBuf, one, l1);
+			memcpy(keyBuf + l1, " || ", 4);
+			memcpy(keyBuf + l1 + 4, other, l2);
+			auto it = g_pluralView.find(std::string_view(keyBuf, l1 + 4 + l2));
+			if (it != g_pluralView.end()) formsPtr = it->second;
+		} else {
+			std::string key = std::string(one) + " || " + other;
+			auto it = g_pluralView.find(std::string_view(key));
+			if (it != g_pluralView.end()) formsPtr = it->second;
+		}
+		if (formsPtr && !formsPtr->empty()) {
 			const int i = PluralIndex(g_lang, n);
-			const auto& forms = it->second;
-			form = forms[(size_t)std::min(i, (int)forms.size() - 1)].c_str();
+			form = (*formsPtr)[(size_t)std::min(i, (int)formsPtr->size() - 1)].c_str();
 		}
 	}
 	char b0[16];

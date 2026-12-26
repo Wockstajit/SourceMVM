@@ -39,12 +39,16 @@ void WriteAtomic(const fs::path &path, const void *data, size_t size) {
         throw MapDataError("cannot publish " + path.u8string());
 }
 
-std::string Publish(const fs::path &dir, const std::vector<uint8_t> &bytes, const char *extension) {
-    const std::string digest = Sha256Bytes(bytes.data(), bytes.size());
+std::string PublishBytes(const fs::path &dir, const void *data, size_t size, const char *extension) {
+    const std::string digest = Sha256Bytes(data, size);
     const fs::path path = dir / (digest + extension);
     std::error_code ec;
-    if (!fs::exists(path, ec) || fs::file_size(path, ec) != bytes.size()) WriteAtomic(path, bytes.data(), bytes.size());
+    if (!fs::exists(path, ec) || fs::file_size(path, ec) != size) WriteAtomic(path, data, size);
     return digest;
+}
+
+std::string Publish(const fs::path &dir, const std::vector<uint8_t> &bytes, const char *extension) {
+    return PublishBytes(dir, bytes.data(), bytes.size(), extension);
 }
 
 std::string Bounds(const std::array<float, 3> &low, const std::array<float, 3> &high) {
@@ -85,41 +89,67 @@ ExtractSummary ExtractMap(const fs::path &cs2Root, const std::string &map, const
     MapSources sources = OpenMapSources(cs2Root, map, options.addon);
     fs::create_directories(outDir);
 
+    // Stage 1: Authored lights & environment -> publish and free immediately (keeping only skybox ref).
     progress("Reading authored lights and environment");
-    const auto entities = ReadMapEntities(*sources.package);
-    const std::string lights = BuildLightsJson(map, entities);
-    JsonValue lightsDoc;
-    if (JsonParse(lights, lightsDoc)) {
-        if (const auto *l = lightsDoc.Find("lights")) summary.lights = l->arr.size();
-        if (const auto *e = lightsDoc.Find("environment")) summary.environment = e->arr.size();
+    std::string lightsDigest;
+    std::vector<std::string> skyboxTargets;
+    {
+        const auto entities = ReadMapEntities(*sources.package, false);
+        const std::string lights = BuildLightsJson(map, entities, &summary.lights, &summary.environment);
+        for (const MapEntity &e : entities)
+            if (e.String("classname") == "skybox_reference") skyboxTargets.push_back(e.String("targetmapname"));
+        checkCancel();
+        lightsDigest = PublishBytes(outDir, lights.data(), lights.size(), ".lights.json");
     }
     checkCancel();
 
+    // Stage 2: World collision -> compress, publish, and release mesh before heavy caster build.
     progress("Reading world collision");
-    const OcclusionMesh collision = BuildOcclusionMesh(*sources.package, map);
-    summary.collisionTriangles = collision.indices.size() / 3;
+    std::string physicsDigest;
+    size_t collisionVertices = 0;
+    std::array<float, 3> collisionLow{}, collisionHigh{};
+    std::vector<std::string> collisionExcluded;
+    {
+        const OcclusionMesh collision = BuildOcclusionMesh(*sources.package, map);
+        collisionVertices = collision.vertices.size();
+        summary.collisionTriangles = collision.indices.size() / 3;
+        collisionLow = collision.low;
+        collisionHigh = collision.high;
+        collisionExcluded = collision.excluded;
+        checkCancel();
+        std::vector<uint8_t> raw = SerializeOcclusion(collision);
+        const std::vector<uint8_t> packed = CompressCachePayload(raw);
+        raw.clear();
+        raw.shrink_to_fit();
+        physicsDigest = Publish(outDir, packed, ".mvmocclusion");
+    }
     checkCancel();
 
+    // Stage 3: Visual casters -> compress, publish, and release 400-700 MiB buffer BEFORE skybox.
     progress("Reading world nodes");
     CasterProgress casterProgress{options.progress, options.cancel};
-    const auto casters = BuildVisualCasters(*sources.package, sources.resources, summary.visual, summary.warnings, casterProgress);
+    std::string visualDigest;
+    {
+        std::vector<uint8_t> casters = BuildVisualCasters(*sources.package, sources.resources, summary.visual, summary.warnings, casterProgress);
+        checkCancel();
+        progress("Writing map data cache");
+        const std::vector<uint8_t> packed = CompressCachePayload(casters);
+        casters.clear();
+        casters.shrink_to_fit();
+        visualDigest = Publish(outDir, packed, ".mvmcasters");
+    }
+    checkCancel();
 
-    // The 3D skybox lives in its own package; follow the authored reference, never a guess.
+    // Stage 4: The 3D skybox lives in its own package; follow the authored reference, never a guess.
     std::string skyboxJson;
-    std::vector<uint8_t> skyCasters;
-    CasterStats skyStats;
-    std::vector<const MapEntity *> references;
-    for (const MapEntity &e : entities)
-        if (e.String("classname") == "skybox_reference") references.push_back(&e);
-    if (references.size() > 1) summary.warnings.push_back("several skybox world groups; 3D skybox left out");
-    std::string skyPackage, skyCameraJson;
-    double skyScale = 0;
-    if (references.size() == 1) {
-        std::string target = references[0]->String("targetmapname");
+    if (skyboxTargets.size() > 1) summary.warnings.push_back("several skybox world groups; 3D skybox left out");
+    if (skyboxTargets.size() == 1) {
+        std::string target = skyboxTargets[0];
         for (char &c : target) if (c == '\\') c = '/';
         const bool valid = target.size() > 10 && target.compare(0, 5, "maps/") == 0 && target.compare(target.size() - 5, 5, ".vmap") == 0 &&
                            target.find("..") == std::string::npos &&
                            target.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/.") == std::string::npos;
+        std::string skyPackage;
         std::shared_ptr<Vpk> sky;
         if (valid) {
             skyPackage = target.substr(0, target.size() - 5) + ".vpk";
@@ -129,25 +159,37 @@ ExtractSummary ExtractMap(const fs::path &cs2Root, const std::string &map, const
             summary.warnings.push_back("3D skybox package not shipped (" + target + "); skybox casters skipped");
         } else {
             std::vector<const MapEntity *> cameras;
-            const auto skyEntities = ReadMapEntities(*sky);
+            const auto skyEntities = ReadMapEntities(*sky, false);
             for (const MapEntity &e : skyEntities)
                 if (e.String("classname") == "sky_camera") cameras.push_back(&e);
-            skyScale = cameras.size() == 1 ? cameras[0]->Float("scale", 0) : 0;
+            const double skyScale = cameras.size() == 1 ? cameras[0]->Float("scale", 0) : 0;
             if (cameras.size() != 1 || !(skyScale >= 1 && skyScale <= 1024)) {
                 summary.warnings.push_back("skybox needs exactly one sky_camera with scale 1-1024; 3D skybox left out");
             } else {
                 const auto origin = cameras[0]->Vector("origin");
-                skyCameraJson = "[" + JsonNumber(origin[0]) + "," + JsonNumber(origin[1]) + "," + JsonNumber(origin[2]) + "]";
+                const std::string skyCameraJson = "[" + JsonNumber(origin[0]) + "," + JsonNumber(origin[1]) + "," + JsonNumber(origin[2]) + "]";
                 PackageSet skyResources;
                 skyResources.Add(sky);
                 if (sources.addon) skyResources.Add(sources.addon);
                 for (size_t k = sources.addon ? 2 : 1; k < sources.resources.Packages().size(); ++k) skyResources.Add(sources.resources.Packages()[k]);
                 progress("Reading 3D skybox");
+                CasterStats skyStats;
+                std::vector<uint8_t> skyCasters;
                 try {
                     skyCasters = BuildVisualCasters(*sky, skyResources, skyStats, summary.warnings, casterProgress);
                 } catch (const MapDataError &e) {
                     if (options.cancel && options.cancel->load()) throw;
                     summary.warnings.push_back(std::string("3D skybox left out: ") + e.what());
+                }
+                if (!skyCasters.empty()) {
+                    checkCancel();
+                    const std::vector<uint8_t> packedSky = CompressCachePayload(skyCasters);
+                    skyCasters.clear();
+                    skyCasters.shrink_to_fit();
+                    summary.skybox = true;
+                    skyboxJson = "{\"package\":\"" + JsonEscape(skyPackage) + "\",\"visualDigest\":\"" +
+                                 Publish(outDir, packedSky, ".mvmcasters") + "\",\"cameraScale\":" + JsonNumber(skyScale) +
+                                 ",\"cameraOrigin\":" + skyCameraJson + ",\"visual\":" + VisualJson(skyStats) + "}";
                 }
             }
         }
@@ -165,23 +207,14 @@ ExtractSummary ExtractMap(const fs::path &cs2Root, const std::string &map, const
     }
     sourceJson << "]";
 
-    progress("Writing map data cache");
-    const std::string lightsDigest = Publish(outDir, std::vector<uint8_t>(lights.begin(), lights.end()), ".lights.json");
-    const std::string physicsDigest = Publish(outDir, CompressCachePayload(SerializeOcclusion(collision)), ".mvmocclusion");
-    const std::string visualDigest = Publish(outDir, CompressCachePayload(casters), ".mvmcasters");
-    if (!skyCasters.empty()) {
-        summary.skybox = true;
-        skyboxJson = "{\"package\":\"" + JsonEscape(skyPackage) + "\",\"visualDigest\":\"" + Publish(outDir, CompressCachePayload(skyCasters), ".mvmcasters") +
-                     "\",\"cameraScale\":" + JsonNumber(skyScale) + ",\"cameraOrigin\":" + skyCameraJson + ",\"visual\":" + VisualJson(skyStats) + "}";
-    }
     std::ostringstream excluded, warnings;
-    for (size_t k = 0; k < collision.excluded.size(); ++k) excluded << (k ? "," : "") << "\"" << JsonEscape(collision.excluded[k]) << "\"";
+    for (size_t k = 0; k < collisionExcluded.size(); ++k) excluded << (k ? "," : "") << "\"" << JsonEscape(collisionExcluded[k]) << "\"";
     for (size_t k = 0; k < summary.warnings.size(); ++k) warnings << (k ? "," : "") << "\"" << JsonEscape(summary.warnings[k]) << "\"";
     std::ostringstream manifest;
     manifest << "{\"format\":" << kManifestFormat << ",\"extractor\":" << kExtractorVersion << ",\"map\":\"" << JsonEscape(map)
              << "\",\"mapDigest\":\"" << sources.mapDigest << "\",\"sources\":" << sourceJson.str() << ",\"lightsDigest\":\"" << lightsDigest
              << "\",\"physicsDigest\":\"" << physicsDigest << "\",\"visualDigest\":\"" << visualDigest << "\",\"geometry\":{\"vertices\":"
-             << collision.vertices.size() << ",\"triangles\":" << collision.indices.size() / 3 << ",\"bounds\":" << Bounds(collision.low, collision.high)
+             << collisionVertices << ",\"triangles\":" << summary.collisionTriangles << ",\"bounds\":" << Bounds(collisionLow, collisionHigh)
              << ",\"excluded\":[" << excluded.str() << "]},\"visual\":" << VisualJson(summary.visual) << ",\"skyboxes\":["
              << skyboxJson << "],\"warnings\":[" << warnings.str() << "]}";
     const std::string text = manifest.str();

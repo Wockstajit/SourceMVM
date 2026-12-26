@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <climits>
 #include <string>
 
 namespace Filmmaker {
@@ -31,6 +32,18 @@ struct Overlay {
 	int fontDpi = 0;
 	std::wstring primary;
 	std::wstring secondary;
+	// Deduplication & cached GDI paint objects (avoids per-drag-pixel SetWindowRgn + 4 GDI allocs).
+	int lastX = INT_MIN, lastY = INT_MIN;
+	int lastW = 0, lastH = 0;
+	int rgnW = 0, rgnH = 0, rgnDpi = 0;
+	std::string lastPrimaryUtf8;
+	std::string lastSecondaryUtf8;
+	HDC memDC = nullptr;
+	HBITMAP memBitmap = nullptr;
+	HGDIOBJ memOldBitmap = nullptr;
+	int memW = 0, memH = 0;
+	HBRUSH bgBrush = nullptr;
+	HPEN borderPen = nullptr;
 };
 
 Overlay& Get() {
@@ -96,6 +109,68 @@ void EnsureFonts(Overlay& overlay) {
 	overlay.fontDpi = overlay.dpi;
 }
 
+void ReleasePaintCache(Overlay& overlay) {
+	if (overlay.memDC) {
+		if (overlay.memOldBitmap) {
+			SelectObject(overlay.memDC, overlay.memOldBitmap);
+			overlay.memOldBitmap = nullptr;
+		}
+		DeleteDC(overlay.memDC);
+		overlay.memDC = nullptr;
+	}
+	if (overlay.memBitmap) {
+		DeleteObject(overlay.memBitmap);
+		overlay.memBitmap = nullptr;
+	}
+	overlay.memW = 0;
+	overlay.memH = 0;
+	if (overlay.bgBrush) { DeleteObject(overlay.bgBrush); overlay.bgBrush = nullptr; }
+	if (overlay.borderPen) { DeleteObject(overlay.borderPen); overlay.borderPen = nullptr; }
+}
+
+bool EnsurePaintCache(Overlay& overlay, HDC hdc, int width, int height) {
+	if (width <= 0 || height <= 0)
+		return false;
+	if (!overlay.bgBrush)
+		overlay.bgBrush = CreateSolidBrush(RGB(16, 17, 20));
+	if (!overlay.borderPen)
+		overlay.borderPen = CreatePen(PS_SOLID, 1, RGB(72, 76, 84));
+	if (!overlay.bgBrush || !overlay.borderPen)
+		return false;
+	if (overlay.memDC && overlay.memBitmap && overlay.memW == width && overlay.memH == height)
+		return true;
+
+	if (overlay.memDC) {
+		if (overlay.memOldBitmap) {
+			SelectObject(overlay.memDC, overlay.memOldBitmap);
+			overlay.memOldBitmap = nullptr;
+		}
+		DeleteDC(overlay.memDC);
+		overlay.memDC = nullptr;
+	}
+	if (overlay.memBitmap) {
+		DeleteObject(overlay.memBitmap);
+		overlay.memBitmap = nullptr;
+	}
+	overlay.memW = 0;
+	overlay.memH = 0;
+
+	HDC mem = CreateCompatibleDC(hdc);
+	if (!mem)
+		return false;
+	HBITMAP bitmap = CreateCompatibleBitmap(hdc, width, height);
+	if (!bitmap) {
+		DeleteDC(mem);
+		return false;
+	}
+	overlay.memDC = mem;
+	overlay.memBitmap = bitmap;
+	overlay.memOldBitmap = SelectObject(mem, bitmap);
+	overlay.memW = width;
+	overlay.memH = height;
+	return true;
+}
+
 void Paint(HWND hwnd) {
 	Overlay& overlay = Get();
 
@@ -109,23 +184,20 @@ void Paint(HWND hwnd) {
 	const int width = client.right - client.left;
 	const int height = client.bottom - client.top;
 
-	// Double buffered: the overlay repaints on every WM_SIZING of a drag, and a direct-to-screen
-	// fill would flicker badly at that rate.
-	HDC mem = CreateCompatibleDC(hdc);
-	HBITMAP bitmap = CreateCompatibleBitmap(hdc, width, height);
-	HGDIOBJ oldBitmap = SelectObject(mem, bitmap);
+	// Double buffered with cached DC/bitmap/brush/pen (recreated only on size/DPI change).
+	if (!EnsurePaintCache(overlay, hdc, width, height)) {
+		EndPaint(hwnd, &ps);
+		return;
+	}
+	HDC mem = overlay.memDC;
 
-	HBRUSH background = CreateSolidBrush(RGB(16, 17, 20));
-	FillRect(mem, &client, background);
-	DeleteObject(background);
+	FillRect(mem, &client, overlay.bgBrush);
 
-	HPEN border = CreatePen(PS_SOLID, 1, RGB(72, 76, 84));
-	HGDIOBJ oldPen = SelectObject(mem, border);
+	HGDIOBJ oldPen = SelectObject(mem, overlay.borderPen);
 	HGDIOBJ oldBrush = SelectObject(mem, GetStockObject(NULL_BRUSH));
 	Rectangle(mem, 0, 0, width, height);
 	SelectObject(mem, oldBrush);
 	SelectObject(mem, oldPen);
-	DeleteObject(border);
 
 	EnsureFonts(overlay);
 	SetBkMode(mem, TRANSPARENT);
@@ -145,10 +217,6 @@ void Paint(HWND hwnd) {
 	SelectObject(mem, oldFont);
 
 	BitBlt(hdc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
-
-	SelectObject(mem, oldBitmap);
-	DeleteObject(bitmap);
-	DeleteDC(mem);
 	EndPaint(hwnd, &ps);
 }
 
@@ -168,10 +236,16 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 		break;
 	case WM_NCHITTEST:
 		return HTTRANSPARENT; // never steal a click from the game window underneath
-	case WM_DESTROY:
-		Get().hwnd = nullptr;
-		Get().visible = false;
+	case WM_DESTROY: {
+		Overlay& o = Get();
+		o.hwnd = nullptr;
+		o.visible = false;
+		o.lastX = INT_MIN; o.lastY = INT_MIN;
+		o.lastW = o.lastH = 0;
+		o.rgnW = o.rgnH = o.rgnDpi = 0;
+		ReleasePaintCache(o);
 		return 0;
+	}
 	}
 	return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -217,10 +291,16 @@ bool EnsureWindow(Overlay& overlay) {
 }
 
 void ApplyRoundedRegion(Overlay& overlay, int width, int height) {
+	if (overlay.rgnW == width && overlay.rgnH == height && overlay.rgnDpi == overlay.dpi)
+		return;
 	const int corner = Scaled(kBaseCorner, overlay.dpi);
 	HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, corner, corner);
-	if (region)
+	if (region) {
 		SetWindowRgn(overlay.hwnd, region, FALSE); // window owns the region now
+		overlay.rgnW = width;
+		overlay.rgnH = height;
+		overlay.rgnDpi = overlay.dpi;
+	}
 }
 
 } // namespace
@@ -230,28 +310,54 @@ void WindowSizeOverlay_Show(void* anchorHwnd, int centerX, int centerY,
 	Overlay& overlay = Get();
 	HWND anchor = (HWND)anchorHwnd;
 
+	const int prevDpi = overlay.dpi;
 	overlay.dpi = DpiForWindow(anchor);
 	if (!EnsureWindow(overlay))
 		return;
 
-	overlay.hideAt = 0;
-	overlay.primary = Widen(primary);
-	overlay.secondary = Widen(secondary);
-
 	const int width = Scaled(kBaseWidth, overlay.dpi);
 	const int height = Scaled(kBaseHeight, overlay.dpi);
-
 	const int x = centerX - width / 2;
 	const int y = centerY - height / 2;
 
-	KillTimer(overlay.hwnd, kHideTimerId);
-	SetWindowPos(overlay.hwnd, HWND_TOPMOST, x, y, width, height,
-		SWP_NOACTIVATE | (overlay.visible ? 0u : SWP_SHOWWINDOW));
+	const bool wasVisible = overlay.visible;
+	const bool posChanged = (x != overlay.lastX || y != overlay.lastY);
+	const bool sizeChanged = (width != overlay.lastW || height != overlay.lastH || prevDpi != overlay.dpi);
+	const bool textChanged = (primary != overlay.lastPrimaryUtf8 || secondary != overlay.lastSecondaryUtf8);
+
+	if (overlay.hideAt != 0) {
+		KillTimer(overlay.hwnd, kHideTimerId);
+		overlay.hideAt = 0;
+	}
+
+	// Shift-snapped drags emit many identical WM_SIZING steps in a row: skip Win32/GDI work entirely.
+	if (wasVisible && !posChanged && !sizeChanged && !textChanged)
+		return;
+
+	if (textChanged || (overlay.primary.empty() && !primary.empty())) {
+		overlay.lastPrimaryUtf8 = primary;
+		overlay.lastSecondaryUtf8 = secondary;
+		overlay.primary = Widen(primary);
+		overlay.secondary = Widen(secondary);
+	}
+
+	if (!wasVisible || posChanged || sizeChanged) {
+		UINT flags = SWP_NOACTIVATE;
+		if (!wasVisible) flags |= SWP_SHOWWINDOW;
+		if (wasVisible && !sizeChanged) flags |= SWP_NOSIZE;
+		if (wasVisible && !posChanged) flags |= SWP_NOMOVE;
+		SetWindowPos(overlay.hwnd, HWND_TOPMOST, x, y, width, height, flags);
+		overlay.lastX = x;
+		overlay.lastY = y;
+		overlay.lastW = width;
+		overlay.lastH = height;
+	}
 	ApplyRoundedRegion(overlay, width, height);
 	overlay.visible = true;
 
-	// Synchronous repaint: inside a modal resize loop there is no pump of ours to come back to.
-	RedrawWindow(overlay.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+	// Synchronous repaint only when newly shown or text/size/DPI actually changed.
+	if (!wasVisible || textChanged || sizeChanged)
+		RedrawWindow(overlay.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
 }
 
 void WindowSizeOverlay_MoveTo(int centerX, int centerY) {
@@ -261,11 +367,17 @@ void WindowSizeOverlay_MoveTo(int centerX, int centerY) {
 
 	const int width = Scaled(kBaseWidth, overlay.dpi);
 	const int height = Scaled(kBaseHeight, overlay.dpi);
+	const int x = centerX - width / 2;
+	const int y = centerY - height / 2;
+	if (x == overlay.lastX && y == overlay.lastY)
+		return;
 
 	// Position only: SWP_NOSIZE keeps the card as it is, and the hide timer is deliberately left
 	// running -- moving the window is not a reason for the readout to live longer.
-	SetWindowPos(overlay.hwnd, HWND_TOPMOST, centerX - width / 2, centerY - height / 2, 0, 0,
+	SetWindowPos(overlay.hwnd, HWND_TOPMOST, x, y, 0, 0,
 		SWP_NOACTIVATE | SWP_NOSIZE);
+	overlay.lastX = x;
+	overlay.lastY = y;
 }
 
 void WindowSizeOverlay_HideAfter(unsigned holdMs) {
@@ -292,6 +404,8 @@ void WindowSizeOverlay_Hide() {
 	overlay.hideAt = 0;
 	ShowWindow(overlay.hwnd, SW_HIDE);
 	overlay.visible = false;
+	// Release cached offscreen GDI bitmap/DC while hidden so idle GDI memory stays zero.
+	ReleasePaintCache(overlay);
 }
 
 bool WindowSizeOverlay_Visible() {
@@ -306,6 +420,12 @@ void WindowSizeOverlay_Shutdown() {
 		overlay.hwnd = nullptr;
 	}
 	overlay.visible = false;
+	overlay.lastX = INT_MIN; overlay.lastY = INT_MIN;
+	overlay.lastW = overlay.lastH = 0;
+	overlay.rgnW = overlay.rgnH = overlay.rgnDpi = 0;
+	overlay.lastPrimaryUtf8.clear();
+	overlay.lastSecondaryUtf8.clear();
+	ReleasePaintCache(overlay);
 	if (overlay.primaryFont) { DeleteObject(overlay.primaryFont); overlay.primaryFont = nullptr; }
 	if (overlay.secondaryFont) { DeleteObject(overlay.secondaryFont); overlay.secondaryFont = nullptr; }
 	overlay.fontDpi = 0;

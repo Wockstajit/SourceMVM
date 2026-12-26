@@ -17,10 +17,16 @@ pub struct BoxedContext {
     ptr: *mut Context
 }
 
-impl Finalize for BoxedContext {
-    fn finalize(&self) {
-        unsafe {
-            drop(Box::from_raw(self.ptr));
+impl Drop for BoxedContext {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let ptr = self.ptr;
+            self.ptr = std::ptr::null_mut();
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+            boa_gc::force_collect();
+            boa_gc::force_collect();
         }
     }
 }
@@ -52,11 +58,10 @@ impl ContextRef {
         context.get().insert_data(context_ref);
     }
 
-    pub fn get_from_context(context: &Context) -> Rc::<BoxedContext> {
-        context.get_data::<ContextRef>().unwrap().context.upgrade().unwrap()
-    }
-
     pub fn get_from_context_weak(context: &Context) -> Weak::<BoxedContext> {
-        context.get_data::<ContextRef>().unwrap().context.clone()
+        context
+            .get_data::<ContextRef>()
+            .map(|r| r.context.clone())
+            .unwrap_or_default()
     }
 }

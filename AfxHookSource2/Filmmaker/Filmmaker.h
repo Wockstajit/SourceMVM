@@ -116,6 +116,7 @@ bool PlayingCopyLanded();
 bool MovieInput_OnKey(int vkey, bool down);
 bool MovieInput_OnMouseButton(int button, bool down, int x, int y); // 0 = left, 1 = right; client px
 void MovieInput_ButtonUp(int button); // raw-input release, 0 = left, 1 = right (MovieMode::OnButtonUp)
+void MovieInput_FocusLost();          // the window lost the keyboard (MovieMode::OnFocusLost)
 // Left press at client (x, y): true = a game-mode click on our UI, now switching to UI mode; the
 // caller passes the press and its release straight to the game window (MovieMode::OnUiClick).
 bool MovieInput_OnUiClick(int button, int x, int y);

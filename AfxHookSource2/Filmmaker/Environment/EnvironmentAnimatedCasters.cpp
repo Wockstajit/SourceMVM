@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "EnvironmentAnimatedCasters.h"
+#include "EnvironmentFoliage.h"
 #include "OwnedInterface.h"
 #include "EnvironmentParticleShadows.h"
 #include "EnvironmentAnimatedCasterShaders.h"
@@ -61,6 +62,34 @@ struct PlacedBoxConstants { UINT count[4]; float low[MaxPlacedCasterBoxes][4]; f
 std::mutex placedBoxesMutex;
 std::vector<PlacedCasterBox> placedBoxesShared;
 constexpr GUID SkinInputTag={0x1d4b7217,0x2f6a,0x4b0d,{0xad,0x11,0x58,0xec,0x72,0x89,0x31,0x22}};
+// Cached vertex shader classification in COM private data to avoid repeated GetPrivateData(Name)+8x strcmp.
+constexpr GUID CasterVsKindTag={0x8a4e32f1,0x61b2,0x4c93,{0x85,0x2a,0x14,0xd9,0x7b,0x3c,0x5e,0x08}};
+enum class CasterVsKind : uint8_t {
+    Other = 1, Spritecard, Character, Weapon, DepthOnly, Placed, SceneVertexLit, SceneComplex, Cables, SceneSimple
+};
+CasterVsKind ClassifyCasterVs(ID3D11VertexShader* vs) {
+    if(!vs)return CasterVsKind::Other;
+    uint8_t raw=0;UINT bytes=sizeof(raw);
+    if(SUCCEEDED(vs->GetPrivateData(CasterVsKindTag,&bytes,&raw))&&bytes==sizeof(raw)&&raw!=0)
+        return static_cast<CasterVsKind>(raw);
+    char name[128]{};UINT nameBytes=sizeof(name)-1;
+    CasterVsKind kind=CasterVsKind::Other;
+    if(SUCCEEDED(vs->GetPrivateData(WKPDID_D3DDebugObjectName,&nameBytes,name))&&name[0]){
+        if(!strcmp(name,"spritecard.vfx_vs"))kind=CasterVsKind::Spritecard;
+        else if(!strcmp(name,"csgo_character.vfx_vs"))kind=CasterVsKind::Character;
+        else if(!strcmp(name,"csgo_weapon.vfx_vs"))kind=CasterVsKind::Weapon;
+        else if(!strcmp(name,"csgo_depth_only.vfx_vs"))kind=CasterVsKind::DepthOnly;
+        else if(!strcmp(name,"csgo_environment.vfx_vs")||!strcmp(name,"csgo_environment_blend.vfx_vs")||
+                !strcmp(name,"csgo_simple_3layer_parallax.vfx_vs"))kind=CasterVsKind::Placed;
+        else if(!strcmp(name,"csgo_vertexlitgeneric.vfx_vs"))kind=CasterVsKind::SceneVertexLit;
+        else if(!strcmp(name,"csgo_complex.vfx_vs"))kind=CasterVsKind::SceneComplex;
+        else if(!strcmp(name,"cables.vfx_vs"))kind=CasterVsKind::Cables;
+        else if(!strcmp(name,"csgo_simple.vfx_vs"))kind=CasterVsKind::SceneSimple;
+    }
+    raw=static_cast<uint8_t>(kind);
+    vs->SetPrivateData(CasterVsKindTag,sizeof(raw),&raw);
+    return kind;
+}
 constexpr GUID GlobalsScrubShaderTag={0x3e1c5f24,0x74fb,0x4a0a,{0x96,0xd0,0x24,0xc8,0x4e,0x91,0x0f,0x5b}};
 constexpr GUID GlobalsScrubInfoTag={0x9b32ad57,0xc33c,0x4540,{0x82,0x7a,0x1c,0xf8,0x2e,0xa9,0x65,0xd4}};
 constexpr UINT Capacity=2*1024*1024; // Capture limit; storage grows to the observed pose size.
@@ -352,15 +381,16 @@ void NoteAnimatedCasterPixelShader(ID3D11PixelShader* shader,const void* code,si
 }
 
 void NoteAnimatedCasterShader(ID3D11VertexShader* shader,const void* code,size_t bytes) {
+    struct ClearReflectGuard { ~ClearReflectGuard() { ClearVertexShaderReflectionCache(); } } clearReflect;
     NoteParticleShadowShader(shader,code,bytes);
     if(!shader||!code)return;
     const char* first=static_cast<const char*>(code),*field="g_matProjectionToWorld";
     if(std::search(first,first+bytes,field,field+strlen(field))==first+bytes)return;
     using Reflect=HRESULT(WINAPI*)(LPCVOID,SIZE_T,REFIID,void**);
     static auto library=EnvironmentShaderCompiler();
-    auto reflect=library?reinterpret_cast<Reflect>(GetProcAddress(library,"D3DReflect")):nullptr;
+    static auto reflect=library?reinterpret_cast<Reflect>(GetProcAddress(library,"D3DReflect")):nullptr;
     ComPtr<ID3D11ShaderReflection> r;
-    if(!reflect||FAILED(reflect(code,bytes,__uuidof(ID3D11ShaderReflection),&r)))return;
+    if(!reflect||FAILED(ReflectVertexShaderCached(code,bytes,&r)))return;
     D3D11_SHADER_INPUT_BIND_DESC binding{};
     if(FAILED(r->GetResourceBindingDescByName("PerViewConstantBuffer_t",&binding))||
        binding.Type!=D3D_SIT_CBUFFER||binding.BindPoint>=14)return;
@@ -591,9 +621,14 @@ void NextAnimatedCasterFrame(){
     if(state.wanted&&MvmDebugLog_Active()){
         static ULONGLONG last=0;auto now=GetTickCount64();if(now-last>3000){last=now;
             MvmDebugLog_LinefAlways("environment.caster.gates","attempts=%u world=%u tagged=%u character=%u color=%u lastDepth=%.5f..%.5f",state.attempts,state.world,state.tagged,state.character,state.color,state.lastMin,state.lastMax);}}
+    const bool hadAny = state.publishedCount || state.publishedWeaponCount || state.publishedViewmodelCount ||
+        state.publishedSceneCount || state.publishedPlacedCount;
+    const bool hasAny = state.count || state.weaponCount || state.viewmodelCount || state.sceneCount ||
+        state.placedCount || state.coverageCount || state.cutoutCount || state.indirectCount;
+    const bool activeCapture = state.wanted || state.requested || hadAny || hasAny;
     // Publish this frame's completed actor capture before the counters restart.
     // An overflowed frame still holds valid posed triangles, only not all of them.
-    if(state.device&&state.publishedVertices&&state.publishedWeaponVertices){
+    if(activeCapture&&state.device&&state.publishedVertices&&state.publishedWeaponVertices){
         ComPtr<ID3D11DeviceContext> immediate;state.device->GetImmediateContext(&immediate);
         auto publish=[&](ID3D11Buffer* from,ID3D11Buffer* to,UINT count,UINT& published){
             if(count){const D3D11_BOX box{0,0,0,count*12,1,1};immediate->CopySubresourceRegion(to,0,0,0,0,from,0,&box);}
@@ -606,7 +641,7 @@ void NextAnimatedCasterFrame(){
         // Keep their completed pose available to that early local-light shadow pass.
         if(state.publishedSceneVertices)publish(state.sceneVertices.Get(),state.publishedSceneVertices.Get(),state.sceneCount,state.publishedSceneCount);
         if(state.publishedPlacedVertices)publish(state.placedVertices.Get(),state.publishedPlacedVertices.Get(),state.placedCount,state.publishedPlacedCount);
-        if(state.placedBoxes){
+        if(state.placedBoxes&&(state.wanted||state.requested||state.placedBoxCount)){
             PlacedBoxConstants boxes{};
             {std::lock_guard<std::mutex> lock(placedBoxesMutex);
                 boxes.count[0]=UINT((std::min)(placedBoxesShared.size(),MaxPlacedCasterBoxes));
@@ -617,7 +652,8 @@ void NextAnimatedCasterFrame(){
             state.placedBoxCount=boxes.count[0];
         }
     }
-    state.count=state.weaponCount=state.viewmodelCount=state.sceneCount=state.coverageCount=state.batches=state.overflow=state.directOverflow=state.indirectOverflow=0;++state.generation;
+    state.count=state.weaponCount=state.viewmodelCount=state.sceneCount=state.coverageCount=state.batches=state.overflow=state.directOverflow=state.indirectOverflow=0;
+    if(hadAny||hasAny||ParticleShadowStream().count)++state.generation;
     state.shadowCuller.NextFrame(state.generation);
     state.placedCount=state.placedOverflow=0;
     for(UINT i=0;i<state.cutoutBatchCount;++i){state.cutouts[i].opacity.Reset();state.cutouts[i].sampler.Reset();}
@@ -634,7 +670,11 @@ void NextAnimatedCasterFrame(){
 bool BeginAnimatedCasterDraw(ID3D11DeviceContext* ctx,UINT indices,UINT instances){
     if(!state.wanted||state.active||!state.vertices||!ctx||!indices||!instances||indices%3||
        ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
-    if(BeginParticleShadowDraw(ctx,indices,instances))return true;
+    ComPtr<ID3D11VertexShader> vs;ctx->VSGetShader(&vs,nullptr,nullptr);
+    const CasterVsKind vsKind=ClassifyCasterVs(vs.Get());
+    if(vsKind==CasterVsKind::Spritecard)return BeginParticleShadowDraw(ctx,indices,instances);
+    const bool debug=MvmDebugLog_Active();
+    if(vsKind==CasterVsKind::Other&&!debug)return false;
     ++state.attempts;
     D3D11_VIEWPORT vp{};UINT count=1;ctx->RSGetViewports(&count,&vp);
     state.lastMin=vp.MinDepth;state.lastMax=vp.MaxDepth;
@@ -655,7 +695,6 @@ bool BeginAnimatedCasterDraw(ID3D11DeviceContext* ctx,UINT indices,UINT instance
         return false;
     }
     ++state.world;
-    const bool debug=MvmDebugLog_Active();
     D3D11_PRIMITIVE_TOPOLOGY topology=D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     ComPtr<ID3D11RenderTargetView> rtv;
     ComPtr<ID3D11DepthStencilView> dsv;
@@ -671,27 +710,33 @@ bool BeginAnimatedCasterDraw(ID3D11DeviceContext* ctx,UINT indices,UINT instance
     const auto evidence=[&](const char* name,bool hasTag,const char* reason,bool accepted){
         LogAnimatedCasterDrawEvidence(name,hasTag,reason,accepted,indices,instances,topology,
             !!rtv,!!dsv,depthInfo?td.Width:0,depthInfo?td.Height:0,vp.MinDepth,vp.MaxDepth);};
-    ComPtr<ID3D11VertexShader> vs;ctx->VSGetShader(&vs,nullptr,nullptr);
     if(!vs){evidence("<no-vertex-shader>",false,"missing-vertex-shader",false);return false;}
     UINT slot=~0u,size=sizeof(slot);
     const bool hasTag=SUCCEEDED(vs->GetPrivateData(ViewTag,&size,&slot))&&size==sizeof(slot);
     if(!hasTag&&!debug)return false;
-    char name[128]{};size=sizeof(name)-1;
-    const bool hasName=SUCCEEDED(vs->GetPrivateData(WKPDID_D3DDebugObjectName,&size,name))&&name[0];
-    if(!hasTag){evidence(hasName?name:"<unnamed>",false,"missing-reflection-tag",false);return false;}
-    if(slot>=14){evidence(hasName?name:"<unnamed>",true,"reflection-bindpoint-invalid",false);return false;}
+    char name[128]{};
+    const auto readName=[&](){
+        if(name[0])return true;
+        UINT nb=sizeof(name)-1;
+        return SUCCEEDED(vs->GetPrivateData(WKPDID_D3DDebugObjectName,&nb,name))&&name[0];
+    };
+    if(!hasTag){evidence(readName()?name:"<unnamed>",false,"missing-reflection-tag",false);return false;}
+    if(slot>=14){evidence(readName()?name:"<unnamed>",true,"reflection-bindpoint-invalid",false);return false;}
     ++state.tagged;
-    if(!hasName){evidence("<unnamed>",true,"missing-debug-name",false);return false;}
-    const bool depth=!strcmp(name,"csgo_depth_only.vfx_vs");
+    if(vsKind==CasterVsKind::Other){
+        if(!readName()){evidence("<unnamed>",true,"missing-debug-name",false);return false;}
+        evidence(name,true,"shader-class-not-allowlisted",false);return false;
+    }
+    if(debug)readName();
+    const bool depth=vsKind==CasterVsKind::DepthOnly;
     UINT skinInput=0,skinBytes=sizeof(skinInput);ComPtr<ID3D11PixelShader> depthPixel;
     if(depth)ctx->PSGetShader(&depthPixel,nullptr,nullptr);
     const bool depthPose=depth&&!depthPixel&&SUCCEEDED(vs->GetPrivateData(SkinInputTag,&skinBytes,&skinInput))&&skinBytes==sizeof(skinInput)&&skinInput==1;
     const bool cutout=depth&&!depthPose;
-    const bool placed=!strcmp(name,"csgo_environment.vfx_vs")||!strcmp(name,"csgo_environment_blend.vfx_vs")||
-        !strcmp(name,"csgo_simple_3layer_parallax.vfx_vs");
-    const bool scene=cutout||depthPose||placed||!strcmp(name,"csgo_vertexlitgeneric.vfx_vs")||!strcmp(name,"csgo_complex.vfx_vs")||!strcmp(name,"cables.vfx_vs")||!strcmp(name,"csgo_simple.vfx_vs");
-    if((viewmodel&&scene)||(!scene&&strcmp(name,"csgo_character.vfx_vs")&&strcmp(name,"csgo_weapon.vfx_vs"))){
-        evidence(name,true,"shader-class-not-allowlisted",false);return false;
+    const bool placed=vsKind==CasterVsKind::Placed;
+    const bool scene=cutout||depthPose||placed||vsKind==CasterVsKind::SceneVertexLit||vsKind==CasterVsKind::SceneComplex||vsKind==CasterVsKind::Cables||vsKind==CasterVsKind::SceneSimple;
+    if((viewmodel&&scene)||(!scene&&vsKind!=CasterVsKind::Character&&vsKind!=CasterVsKind::Weapon)){
+        evidence(readName()?name:"<unnamed>",true,"shader-class-not-allowlisted",false);return false;
     }
     if(placed&&!state.placedBoxCount){evidence(name,true,"static-material-without-placed-asset",false);return false;}
     bool sceneOpaqueAlpha=false,vertexCoverage=false;
@@ -721,7 +766,7 @@ bool BeginAnimatedCasterDraw(ID3D11DeviceContext* ctx,UINT indices,UINT instance
         UINT alpha=0,alphaSize=sizeof(alpha);
         sceneOpaqueAlpha=SUCCEEDED(ps->GetPrivateData(ConstantAlphaTag,&alphaSize,&alpha))&&alphaSize==sizeof(alpha)&&alpha==1;
         UINT semantic=~0u,semanticSize=sizeof(semantic),vsSemantic=~0u,vsSemanticSize=sizeof(vsSemantic);
-        vertexCoverage=!strcmp(name,"cables.vfx_vs")&&
+        vertexCoverage=vsKind==CasterVsKind::Cables&&
             SUCCEEDED(ps->GetPrivateData(VertexAlphaTag,&semanticSize,&semantic))&&semanticSize==sizeof(semantic)&&
             SUCCEEDED(vs->GetPrivateData(CoverageSemanticTag,&vsSemanticSize,&vsSemantic))&&vsSemanticSize==sizeof(vsSemantic)&&semantic==vsSemantic;
     }
@@ -749,7 +794,7 @@ bool BeginAnimatedCasterDraw(ID3D11DeviceContext* ctx,UINT indices,UINT instance
         // Complex cutouts can report alpha=1 in their color PS because a prior
         // depth pass already applied the texture mask. Color opacity is not a
         // proof of whole-mesh coverage for these alpha-to-coverage materials.
-        if(bd.AlphaToCoverageEnable&&!strcmp(name,"csgo_complex.vfx_vs"))sceneOpaqueAlpha=false;
+        if(bd.AlphaToCoverageEnable&&vsKind==CasterVsKind::SceneComplex)sceneOpaqueAlpha=false;
         const bool identityBlend=!target.BlendEnable||(target.BlendOp==D3D11_BLEND_OP_ADD&&
             ((target.SrcBlend==D3D11_BLEND_ONE&&target.DestBlend==D3D11_BLEND_ZERO)||
              (target.SrcBlend==D3D11_BLEND_SRC_ALPHA&&target.DestBlend==D3D11_BLEND_INV_SRC_ALPHA)));
@@ -770,7 +815,7 @@ bool BeginAnimatedCasterDraw(ID3D11DeviceContext* ctx,UINT indices,UINT instance
             char reason[160];std::snprintf(reason,sizeof(reason),"alpha-or-blend-enabled-a2c%u-blend%u-src%u-dst%u-ps%08x%08x%08x%08x",unsigned(bd.AlphaToCoverageEnable),unsigned(bd.RenderTarget[0].BlendEnable),unsigned(bd.RenderTarget[0].SrcBlend),unsigned(bd.RenderTarget[0].DestBlend),signature[0],signature[1],signature[2],signature[3]);
             evidence(name,true,reason,false);return false;}}
     else vertexCoverage=false;
-    const bool weapon=!strcmp(name,"csgo_weapon.vfx_vs");
+    const bool weapon=vsKind==CasterVsKind::Weapon;
     const uint64_t vertices=uint64_t(indices)*instances;
     const UINT classCount=cutout?state.cutoutCount:vertexCoverage?state.coverageCount:viewmodel?state.viewmodelCount:placed?state.placedCount:scene?state.sceneCount:weapon?state.weaponCount:state.count;
     if(vertices>(cutout?CutoutCapacity:vertexCoverage?CoverageCapacity:Capacity)-classCount||
@@ -814,7 +859,7 @@ bool BeginAnimatedCasterDraw(ID3D11DeviceContext* ctx,UINT indices,UINT instance
                 scratch=EnsureGlobalsScratch(device.Get(),globalsDesc.ByteWidth);
             if(scratch){
                 ctx->CopyResource(scratch->raw.Get(),globals.Get());
-                ComPtr<ID3D11ComputeShader> previousCs;ID3D11ClassInstance* previousInstances[256]{};UINT previousInstanceCount=256;
+                ComPtr<ID3D11ComputeShader> previousCs;ID3D11ClassInstance* previousInstances[256];UINT previousInstanceCount=256;
                 ctx->CSGetShader(previousCs.GetAddressOf(),previousInstances,&previousInstanceCount);
                 ComPtr<ID3D11UnorderedAccessView> previousUav;ctx->CSGetUnorderedAccessViews(0,1,previousUav.GetAddressOf());
                 auto scrubUav=scratch->uav.Get();UINT initialCount=~0u;
@@ -867,8 +912,8 @@ bool BeginAnimatedCasterDraw(ID3D11DeviceContext* ctx,UINT indices,UINT instance
     state.activeWeapon=weapon;
     state.activeScene=scene&&!cutout&&!vertexCoverage&&!placed;
     state.activeSample=debug&&!viewmodel&&!state.pending&&GetTickCount64()-state.probeTime>=3000&&
-        ((state.sampleClass==0&&!strcmp(name,"csgo_character.vfx_vs"))||
-         (state.sampleClass==1&&!strcmp(name,"csgo_weapon.vfx_vs"))||
+        ((state.sampleClass==0&&vsKind==CasterVsKind::Character)||
+         (state.sampleClass==1&&vsKind==CasterVsKind::Weapon)||
          (state.sampleClass==2&&state.activeScene));
     state.activeNativeSample=false;
     if(state.activeSample){
@@ -890,8 +935,8 @@ bool BeginAnimatedCasterIndirectDraw(ID3D11DeviceContext* ctx,ID3D11Buffer* argu
        ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
     ComPtr<ID3D11VertexShader> vs;ctx->VSGetShader(&vs,nullptr,nullptr);
     if(!vs)return false;
-    UINT skin=0,bytes=sizeof(skin);char name[128]{};UINT nameBytes=sizeof(name)-1;
-    if(FAILED(vs->GetPrivateData(WKPDID_D3DDebugObjectName,&nameBytes,name))||strcmp(name,"csgo_depth_only.vfx_vs"))return false;
+    UINT skin=0,bytes=sizeof(skin);
+    if(ClassifyCasterVs(vs.Get())!=CasterVsKind::DepthOnly)return false;
     const bool tagged=SUCCEEDED(vs->GetPrivateData(SkinInputTag,&bytes,&skin))&&bytes==sizeof(skin);
     ComPtr<ID3D11PixelShader> pixel;ctx->PSGetShader(&pixel,nullptr,nullptr);
     UINT cutout=0,cutoutBytes=sizeof(cutout);
@@ -968,7 +1013,7 @@ bool BeginAnimatedCasterIndirectDraw(ID3D11DeviceContext* ctx,ID3D11Buffer* argu
     // Counted on the immediate context itself, inside the engine's draw: replaying a deferred
     // command list here crashed ReShade's d3d11 wrapper (d3d11.dll+0x168d0c, RenoDX DLSS users,
     // 2026-10-13). Only the four compute slots the counter uses are saved and put back.
-    ComPtr<ID3D11ComputeShader> previousShader;ID3D11ClassInstance* previousInstances[256]{};UINT previousInstanceCount=256;
+    ComPtr<ID3D11ComputeShader> previousShader;ID3D11ClassInstance* previousInstances[256];UINT previousInstanceCount=256;
     ctx->CSGetShader(previousShader.GetAddressOf(),previousInstances,&previousInstanceCount);
     ID3D11Buffer* previousConstants=nullptr;ctx->CSGetConstantBuffers(0,1,&previousConstants);
     ID3D11ShaderResourceView* previousView=nullptr;ctx->CSGetShaderResources(0,1,&previousView);

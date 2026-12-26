@@ -25,6 +25,10 @@ namespace Filmmaker {
 // Main thread, once a frame: picks up binds changed by a settings load or reset.
 void Keybinds_MainThreadFrame();
 
+// Signals that the underlying settings store replaced UI keys (load, reset, preset)
+// so Keybinds_MainThreadFrame() reloads immediately on the next frame instead of polling.
+void Keybinds_MarkSettingsDirty();
+
 // Window-procedure thread. The keys MovieMode::OnKey should be shown for the key that was pressed
 // (up to 3, in order; the caller stops at the first one the handler takes). Returns the count.
 int Keybinds_Dispatch(int pressedKey, int* out);
@@ -44,6 +48,12 @@ uint64_t Keybinds_Revision();
 
 // `{"marker.place":"K",...}`: the cap text per action, for the panel scripts.
 std::string Keybinds_NamesJson();
+
+// The virtual-key code an action is on now ("key.ease"), 0 for an unknown action.
+int Keybinds_Key(const char* action);
+
+// Any thread. True when a director action is on this key now.
+bool Keybinds_Uses(int vk);
 
 // The settings page's rows: `{"rows":[["marker.place","K",1],...],"capture":"","conflict":["id","id"]}`.
 // The third value is 1 when the action is on its default key.

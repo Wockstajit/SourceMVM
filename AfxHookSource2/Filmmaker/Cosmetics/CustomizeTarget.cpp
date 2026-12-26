@@ -1,8 +1,9 @@
 #include "CustomizeTarget.h"
 
 #include "CustomizeTargetMath.h"
-#include "CosmeticOverrideSystem.h" // CosmeticsRef().InDemoContext()
-#include "CosmeticUiQueries.h"      // BuildCustomizeTargetJson, CustomizeJsonEscape
+#include "CosmeticModelSwap.h"      // CosmeticModelSwap_OnLevelInit()
+#include "CosmeticOverrideSystem.h" // CosmeticsRef().InDemoContext() / ProfileRevision()
+#include "CosmeticUiQueries.h"      // BuildCustomizeLoadoutsBatch, AppendCustomizeLoadoutJson
 
 #include "../Movie/NativeDemoBar.h" // CS2's own demo bar state: spectated player, roster, spectate
 #include "../Movie/CameraBridge.h"
@@ -13,17 +14,21 @@
 #include "../../ClientEntitySystem.h"
 #include "../../SchemaSystem.h"
 
+#include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
+#include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
 #include "../../../Shared/AfxConsole.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
-#include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
 
 namespace Filmmaker {
 
@@ -39,21 +44,45 @@ struct Player {
 	int slot = -1;
 	uint64_t steam = 0;
 	std::string name;
-	std::string key;    // steam:<id>, or ctrl:<controller> for a bot
+	std::string nameLower; // precomputed once per roster entry for zero-alloc sorting
+	std::string key;       // steam:<id>, or ctrl:<controller> for a bot
+
+	bool operator==(const Player& o) const {
+		return controller == o.controller && pawn == o.pawn && alive == o.alive
+			&& team == o.team && slot == o.slot && steam == o.steam
+			&& name == o.name && key == o.key;
+	}
+	bool operator!=(const Player& o) const { return !(*this == o); }
 };
 
 TM::TargetState g_state;
 TM::Target g_target;
 int g_spectated = -1;
 std::vector<Player> g_players;
+std::vector<Player> g_prevPlayers;
 std::string g_rows; // the demo bar's player string the roster was last built from
-// Player key -> loadout JSON. g_loadouts is what the modal shows; g_lastAlive keeps the last read
-// taken while the player was alive, because death drops their weapons.
-std::map<std::string, std::string> g_loadouts;
-std::map<std::string, std::string> g_lastAlive;
+// Player key -> POD loadout snapshot. g_loadouts is what the modal shows; g_lastAlive keeps the
+// last read taken while the player was alive (even when Customize UI is closed), because death
+// drops their weapons.
+std::unordered_map<std::string, CosmeticLoadoutSnapshot> g_loadouts;
+std::unordered_map<std::string, CosmeticLoadoutSnapshot> g_lastAlive;
 int g_loadoutAge = 0;
 const char* const kEmptyJson = "{\"target\":-1,\"source\":\"none\",\"spectated\":-1,\"players\":[]}";
 std::string g_json = kEmptyJson;
+bool g_jsonDirty = false;
+bool g_jsonIncludesLoadouts = false;
+bool g_wantLoadouts = false;
+uint64_t g_stateRevision = 0;
+uint64_t g_rosterRevision = 0;
+// Pause-aware skip state for RefreshLoadouts.
+bool g_hasLoadoutSnapshot = false;
+int g_lastLoadoutTick = -1;
+uint64_t g_lastLoadoutProfileRev = 0;
+uint64_t g_lastLoadoutEntityEpoch = 0;
+uint64_t g_lastLoadoutRosterRev = 0;
+// Fallback roster throttle when NativeDemoBar_Players() is empty.
+uint64_t g_lastFallbackEpoch = 0;
+int g_fallbackCooldown = 0;
 // A dead pick pins the free cam on the body's eye for a few frames: the pushed pose is consumed once
 // per frame and the free cam adopts it (CameraPath::HoldEditorAtMarker's pattern).
 int g_poseFrames = 0;
@@ -68,6 +97,25 @@ constexpr int kSeekSettleFrames = 32;  // pawns and their weapons arrive over a 
 
 constexpr int kLoadoutFramesActive = 8;  // ~8 reads a second while CONFIG or the editor is open
 constexpr int kLoadoutFramesIdle = 32;   // still caught before a death, so a dead player keeps theirs
+
+bool IsDemoPausedNow() {
+	if (!g_pEngineToClient) return false;
+	if (auto* demo = g_pEngineToClient->GetDemoFile())
+		return demo->IsDemoPaused();
+	return false;
+}
+
+void AppendInt(std::string& out, int v) {
+	char buf[24];
+	const int n = std::snprintf(buf, sizeof(buf), "%d", v);
+	if (n > 0) out.append(buf, (size_t)n);
+}
+
+void AppendUint64(std::string& out, uint64_t v) {
+	char buf[32];
+	const int n = std::snprintf(buf, sizeof(buf), "%llu", (unsigned long long)v);
+	if (n > 0) out.append(buf, (size_t)n);
+}
 
 CEntityInstance* Ent(int index) {
 	if (index < 0 || !g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex || index > GetHighestEntityIndex())
@@ -108,6 +156,13 @@ int BodyPawn(int controller) {
 	if (viaController >= 0 && IsBodyPawn(Ent(viaController))) return viaController;
 	const ptrdiff_t original = g_clientDllOffsets.C_CSPlayerPawn.m_hOriginalController;
 	if (original == 0) return -1;
+	if (AfxEntityRegistry_Ready()) {
+		for (const AfxTrackedEntity& te : AfxEntityRegistry_PlayerPawns()) {
+			CEntityInstance* e = AfxResolveTrackedEntity(te);
+			if (IsBodyPawn(e) && HandleIndexAt(e, original) == controller) return te.index;
+		}
+		return -1;
+	}
 	for (int i = 0, n = GetHighestEntityIndex(); i <= n; ++i) {
 		CEntityInstance* e = Ent(i);
 		if (IsBodyPawn(e) && HandleIndexAt(e, original) == controller) return i;
@@ -137,21 +192,21 @@ const char* ControllerName(CEntityInstance* e, uint64_t* steam) {
 void ReadController(CEntityInstance* ctrl, Player& p) {
 	const char* name = ControllerName(ctrl, &p.steam);
 	p.name = (name && *name) ? name : ("Player " + std::to_string(p.controller));
+	p.nameLower.resize(p.name.size());
+	for (size_t i = 0; i < p.name.size(); ++i)
+		p.nameLower[i] = (char)std::tolower((unsigned char)p.name[i]);
 	p.key = p.steam ? ("steam:" + std::to_string(p.steam)) : ("ctrl:" + std::to_string(p.controller));
 }
 
-std::string Lower(const std::string& s) {
-	std::string out(s);
-	for (char& c : out) c = (char)std::tolower((unsigned char)c);
-	return out;
-}
-
 // Every T and CT player, from CS2's own demo bar. The entity scan is the fallback for a demo whose
-// bar does not answer: every T/CT controller, alive by its body's health.
-void BuildRoster() {
+// bar does not answer: every T/CT controller, alive by its body's health. Returns true if the
+// roster contents changed.
+bool BuildRoster() {
+	g_prevPlayers.swap(g_players);
 	g_players.clear();
 	const std::vector<TM::DemoPlayer> rows = TM::ParseDemoPlayers(NativeDemoBar_Players());
 	if (!rows.empty()) {
+		g_players.reserve(rows.size());
 		for (const TM::DemoPlayer& row : rows) {
 			CEntityInstance* ctrl = Ent(row.controller);
 			if (!IsControllerEnt(ctrl)) continue;
@@ -159,26 +214,35 @@ void BuildRoster() {
 			p.controller = row.controller; p.alive = row.alive; p.team = row.team; p.slot = row.slot;
 			p.pawn = row.alive ? row.pawn : BodyPawn(row.controller);
 			ReadController(ctrl, p);
-			g_players.push_back(p);
+			g_players.push_back(std::move(p));
 		}
 	} else {
-		for (int i = 0, n = GetHighestEntityIndex(); i <= n; ++i) {
-			CEntityInstance* ctrl = Ent(i);
-			if (!IsControllerEnt(ctrl)) continue;
+		auto addFallbackController = [&](int i, CEntityInstance* ctrl) {
+			if (!IsControllerEnt(ctrl)) return;
 			const int team = ControllerTeam(ctrl);
-			if (team != 2 && team != 3) continue;
+			if (team != 2 && team != 3) return;
 			Player p;
 			p.controller = i; p.team = team;
 			p.pawn = BodyPawn(i);
 			p.alive = IsAlivePawn(Ent(p.pawn));
 			ReadController(ctrl, p);
-			g_players.push_back(p);
+			g_players.push_back(std::move(p));
+		};
+		if (AfxEntityRegistry_Ready()) {
+			for (const AfxTrackedEntity& te : AfxEntityRegistry_PlayerControllers())
+				addFallbackController(te.index, AfxResolveTrackedEntity(te));
+		} else {
+			for (int i = 0, n = GetHighestEntityIndex(); i <= n; ++i)
+				addFallbackController(i, Ent(i));
 		}
 	}
 	std::stable_sort(g_players.begin(), g_players.end(), [](const Player& a, const Player& b) {
 		if (a.team != b.team) return a.team < b.team;
-		return Lower(a.name) < Lower(b.name);
+		return a.nameLower < b.nameLower;
 	});
+	const bool changed = (g_players != g_prevPlayers);
+	if (changed) ++g_rosterRevision;
+	return changed;
 }
 
 const Player* Find(int controller) {
@@ -207,55 +271,134 @@ int SpectatedController(int* eyePawnOut) {
 	return -1;
 }
 
-void RefreshLoadouts() {
-	g_loadouts.clear();
-	for (const Player& p : g_players) {
-		std::string json = "null";
+// Refreshes POD loadouts in ONE single pass over tracked weapons. Preserves Guardrail #8 dead-player
+// lastSeen retention even when Customize UI is closed. Reports whether any loadout or lastSeen flag
+// changed.
+void RefreshLoadouts(bool& loadoutChangedOut, bool& lastSeenChangedOut) {
+	loadoutChangedOut = false;
+	lastSeenChangedOut = false;
+
+	const size_t playerCount = g_players.size();
+	// Collect only pawns that require a live entity read this tick (living players, plus dead
+	// players that do not yet have a saved g_lastAlive entry so their body's gloves/agent are read).
+	int queryPawns[64];
+	int queryPlayerIdx[64];
+	bool queryAlive[64];
+	int queryCount = 0;
+
+	for (size_t idx = 0; idx < playerCount && queryCount < 64; ++idx) {
+		const Player& p = g_players[idx];
 		// Health as well as CS2's alive flag: the flag can trail the death by a frame, and a read in
 		// that frame has the guns already dropped -- it would replace the last real loadout.
-		if (p.alive && p.pawn >= 0 && IsAlivePawn(Ent(p.pawn))) {
-			json = BuildCustomizeTargetJson(p.pawn);
+		const bool reallyAlive = p.alive && p.pawn >= 0 && IsAlivePawn(Ent(p.pawn));
+		if (reallyAlive) {
+			queryPawns[queryCount] = p.pawn;
+			queryPlayerIdx[queryCount] = (int)idx;
+			queryAlive[queryCount] = true;
+			++queryCount;
+		} else if (g_lastAlive.find(p.key) == g_lastAlive.end() && p.pawn >= 0) {
+			queryPawns[queryCount] = p.pawn;
+			queryPlayerIdx[queryCount] = (int)idx;
+			queryAlive[queryCount] = false;
+			++queryCount;
+		}
+	}
+
+	CosmeticLoadoutSnapshot batchResults[64];
+	if (queryCount > 0)
+		BuildCustomizeLoadoutsBatch(queryPawns, queryCount, batchResults);
+
+	// Map each player index -> batch result index (or -1 if served from g_lastAlive / invalid).
+	int playerToBatch[64];
+	for (size_t idx = 0; idx < playerCount && idx < 64; ++idx) playerToBatch[idx] = -1;
+	for (int q = 0; q < queryCount; ++q) {
+		const int pIdx = queryPlayerIdx[q];
+		playerToBatch[pIdx] = q;
+		if (queryAlive[q] && batchResults[q].valid && batchResults[q].HasGun() && g_seekSettleFrames == 0) {
 			// A copy needs a gun. In the demo's first frames the pawns have health but only a default
 			// knife, not always their own team's, and a seek past their death made that the loadout
 			// every dead player showed.
-			const bool hasGun = json.find("\"primary\":{") != std::string::npos
-				|| json.find("\"secondary\":{") != std::string::npos;
-			if (hasGun && g_seekSettleFrames == 0) g_lastAlive[p.key] = json;
-		} else {
-			auto it = g_lastAlive.find(p.key);
-			if (it != g_lastAlive.end()) json = it->second;
-			else if (p.pawn >= 0) json = BuildCustomizeTargetJson(p.pawn); // the body: gloves and agent
+			auto itLast = g_lastAlive.find(g_players[pIdx].key);
+			if (itLast == g_lastAlive.end()) {
+				g_lastAlive.emplace(g_players[pIdx].key, batchResults[q]);
+				if (!g_players[pIdx].alive) lastSeenChangedOut = true;
+			} else if (itLast->second != batchResults[q]) {
+				itLast->second = batchResults[q];
+			}
 		}
-		g_loadouts[p.key] = json;
 	}
+
+	std::unordered_map<std::string, CosmeticLoadoutSnapshot> nextLoadouts;
+	nextLoadouts.reserve(playerCount);
+	for (size_t idx = 0; idx < playerCount; ++idx) {
+		const Player& p = g_players[idx];
+		CosmeticLoadoutSnapshot snap;
+		const int q = (idx < 64) ? playerToBatch[idx] : -1;
+		if (q >= 0) {
+			snap = batchResults[q];
+		} else {
+			auto itLast = g_lastAlive.find(p.key);
+			if (itLast != g_lastAlive.end())
+				snap = itLast->second;
+		}
+		auto prevIt = g_loadouts.find(p.key);
+		if (prevIt == g_loadouts.end() || prevIt->second != snap)
+			loadoutChangedOut = true;
+		nextLoadouts.emplace(p.key, snap);
+	}
+	if (nextLoadouts.size() != g_loadouts.size())
+		loadoutChangedOut = true;
+	g_loadouts.swap(nextLoadouts);
 }
 
-void BuildJson() {
-	std::ostringstream o;
-	o << "{\"target\":" << g_target.controller
-	  << ",\"source\":\"" << TM::SourceName(g_target.source) << "\""
-	  << ",\"spectated\":" << g_spectated
-	  << ",\"players\":[";
+void BuildJson(bool includeLoadouts) {
+	g_json.clear();
+	g_json.reserve(includeLoadouts ? (256 + g_players.size() * 768) : (128 + g_players.size() * 160));
+	g_json += "{\"target\":";
+	AppendInt(g_json, g_target.controller);
+	g_json += ",\"source\":\"";
+	g_json += TM::SourceName(g_target.source);
+	g_json += "\",\"spectated\":";
+	AppendInt(g_json, g_spectated);
+	g_json += ",\"players\":[";
 	bool first = true;
 	for (const Player& p : g_players) {
-		if (!first) o << ',';
+		if (!first) g_json.push_back(',');
 		first = false;
-		auto it = g_loadouts.find(p.key);
 		const bool lastSeen = !p.alive && g_lastAlive.count(p.key) != 0;
-		o << "{\"controller\":" << p.controller
-		  << ",\"pawn\":" << p.pawn
-		  << ",\"alive\":" << (p.alive ? "true" : "false")
-		  << ",\"team\":" << p.team
-		  << ",\"slot\":" << p.slot
-		  << ",\"name\":\"" << CustomizeJsonEscape(p.name.c_str()) << "\""
-		  << ",\"key\":\"" << p.key << "\""
-		  << ",\"steamId\":\"" << (p.steam ? std::to_string(p.steam) : std::string()) << "\""
-		  << ",\"lastSeen\":" << (lastSeen ? "true" : "false")
-		  << ",\"loadout\":" << (it != g_loadouts.end() ? it->second : std::string("null"))
-		  << '}';
+		g_json += "{\"controller\":";
+		AppendInt(g_json, p.controller);
+		g_json += ",\"pawn\":";
+		AppendInt(g_json, p.pawn);
+		g_json += ",\"alive\":";
+		g_json += (p.alive ? "true" : "false");
+		g_json += ",\"team\":";
+		AppendInt(g_json, p.team);
+		g_json += ",\"slot\":";
+		AppendInt(g_json, p.slot);
+		g_json += ",\"name\":\"";
+		AppendCustomizeJsonEscaped(g_json, p.name.c_str());
+		g_json += "\",\"key\":\"";
+		g_json += p.key;
+		g_json += "\",\"steamId\":\"";
+		if (p.steam) AppendUint64(g_json, p.steam);
+		g_json += "\",\"lastSeen\":";
+		g_json += (lastSeen ? "true" : "false");
+		g_json += ",\"loadout\":";
+		if (includeLoadouts) {
+			auto it = g_loadouts.find(p.key);
+			if (it != g_loadouts.end() && it->second.valid)
+				AppendCustomizeLoadoutJson(g_json, it->second);
+			else
+				g_json += "null";
+		} else {
+			g_json += "null";
+		}
+		g_json.push_back('}');
 	}
-	o << "]}";
-	g_json = o.str();
+	g_json += "]}";
+	g_jsonDirty = false;
+	g_jsonIncludesLoadouts = includeLoadouts;
 }
 
 // A dead player's last view: the body's render eye, which keeps the eye position and angles it died
@@ -279,13 +422,27 @@ void ResetAll() {
 	g_target = TM::Target();
 	g_spectated = -1;
 	g_players.clear();
+	g_prevPlayers.clear();
+	g_rows.clear();
 	g_loadouts.clear();
 	g_lastAlive.clear();
 	g_loadoutAge = 0;
 	g_poseFrames = 0;
 	g_lastTick = -1;
 	g_seekSettleFrames = 0;
+	g_hasLoadoutSnapshot = false;
+	g_lastLoadoutTick = -1;
+	g_lastLoadoutProfileRev = 0;
+	g_lastLoadoutEntityEpoch = 0;
+	g_lastLoadoutRosterRev = 0;
+	g_lastFallbackEpoch = 0;
+	g_fallbackCooldown = 0;
 	g_json = kEmptyJson;
+	g_jsonDirty = false;
+	g_jsonIncludesLoadouts = false;
+	g_wantLoadouts = false;
+	++g_rosterRevision;
+	++g_stateRevision;
 }
 
 void TrackSeeks() {
@@ -296,8 +453,15 @@ void TrackSeeks() {
 		if (MvmDebugLog_Active())
 			MvmDebugLog_Linef("customize.seek", "tick %d -> %d: %s %d saved last-alive loadouts", g_lastTick, tick,
 				back ? "dropped" : "kept", (int)g_lastAlive.size());
-		if (back) g_lastAlive.clear();
+		if (back) {
+			if (!g_lastAlive.empty()) {
+				g_lastAlive.clear();
+				g_jsonDirty = true;
+				++g_stateRevision;
+			}
+		}
 		g_seekSettleFrames = kSeekSettleFrames;
+		g_hasLoadoutSnapshot = false;
 	} else if (g_seekSettleFrames > 0) {
 		--g_seekSettleFrames;
 	}
@@ -316,16 +480,41 @@ void CustomizeTarget_RunFrame(bool loadouts) {
 		CameraBridge_SetCameraPose(g_pose[0], g_pose[1], g_pose[2], g_pose[3], g_pose[4], g_pose[5], g_pose[6]);
 	}
 
+	g_wantLoadouts = loadouts;
+	if (loadouts && !g_jsonIncludesLoadouts) {
+		g_jsonDirty = true;
+		++g_stateRevision;
+	}
+
 	TrackSeeks();
 	// Rebuild the roster when the demo bar's rows change, and with each loadout read (entities can
-	// lag the rows). Without rows the entity scan is the only source, so it stays every frame.
+	// lag the rows). When rows are empty, throttle the fallback scan on entity-registry epoch (or
+	// every 16 frames if hooks are unavailable) rather than scanning every frame.
 	const std::string& rows = NativeDemoBar_Players();
-	const bool rowsChanged = rows.empty() || rows != g_rows;
-	bool rebuild = rowsChanged || g_loadoutAge <= 1;
-	if (rebuild) {
+	bool wantRosterRebuild = false;
+	if (rows.empty()) {
+		if (!g_rows.empty()) {
+			g_rows.clear();
+			wantRosterRebuild = true;
+		} else if (AfxEntityRegistry_Ready()) {
+			const uint64_t epoch = AfxEntityRegistry_Epoch();
+			if (epoch != g_lastFallbackEpoch || g_loadoutAge <= 1) {
+				g_lastFallbackEpoch = epoch;
+				wantRosterRebuild = true;
+			}
+		} else if (--g_fallbackCooldown <= 0 || g_loadoutAge <= 1) {
+			g_fallbackCooldown = 16;
+			wantRosterRebuild = true;
+		}
+	} else if (rows != g_rows || g_loadoutAge <= 1) {
 		g_rows = rows;
-		BuildRoster();
+		wantRosterRebuild = true;
 	}
+
+	bool rosterChanged = false;
+	if (wantRosterRebuild)
+		rosterChanged = BuildRoster();
+
 	int eyePawn = -1;
 	const int prevSpectated = g_spectated;
 	g_spectated = SpectatedController(&eyePawn);
@@ -333,10 +522,29 @@ void CustomizeTarget_RunFrame(bool loadouts) {
 	g_target = TM::Resolve(g_state, g_spectated, [](int c) { return Find(c) != nullptr; });
 
 	const bool changed = prev.controller != g_target.controller || prev.source != g_target.source;
+	bool loadoutChanged = false;
+	bool lastSeenChanged = false;
 	if (changed || --g_loadoutAge <= 0) {
-		RefreshLoadouts();
+		const auto& cos = CosmeticsRef();
+		const uint64_t profRev = cos.ProfileRevision();
+		const uint64_t entEpoch = AfxEntityRegistry_Epoch();
+		const bool cosmeticsBusy = cos.TickNudgeActive() || cos.WeaponMaterialBusy()
+			|| cos.PendingLivePicks() > 0 || cos.OwedCompositeCount() > 0;
+		const bool canSkipPaused = !changed && !rosterChanged && !cosmeticsBusy
+			&& g_hasLoadoutSnapshot && g_seekSettleFrames == 0 && IsDemoPausedNow()
+			&& g_lastTick == g_lastLoadoutTick
+			&& profRev == g_lastLoadoutProfileRev
+			&& entEpoch == g_lastLoadoutEntityEpoch
+			&& g_rosterRevision == g_lastLoadoutRosterRev;
+		if (!canSkipPaused) {
+			RefreshLoadouts(loadoutChanged, lastSeenChanged);
+			g_hasLoadoutSnapshot = true;
+			g_lastLoadoutTick = g_lastTick;
+			g_lastLoadoutProfileRev = profRev;
+			g_lastLoadoutEntityEpoch = entEpoch;
+			g_lastLoadoutRosterRev = g_rosterRevision;
+		}
 		g_loadoutAge = loadouts ? kLoadoutFramesActive : kLoadoutFramesIdle;
-		rebuild = true;
 	}
 	if (changed && MvmDebugLog_Active()) {
 		const Player* t = Find(g_target.controller);
@@ -346,18 +554,40 @@ void CustomizeTarget_RunFrame(bool loadouts) {
 			t && t->alive ? 1 : 0, t ? t->pawn : -1, g_spectated, NativeDemoBar_SpectatedPawn(),
 			NativeDemoBar_ObserverMode(), eyePawn, CameraBridge_GetFreeCamEnabled() ? 1 : 0, (int)g_players.size());
 	}
-	if (rebuild || g_spectated != prevSpectated) BuildJson();
+	// Mark JSON dirty only when a visible field changed. When Customize UI is closed (loadouts==false),
+	// weapon-only changes still update POD g_lastAlive above (Guardrail #8) without churning JSON for
+	// ModelDemo.cpp. JSON is materialized lazily inside CustomizeTarget_StateJson().
+	if (rosterChanged || changed || g_spectated != prevSpectated || lastSeenChanged || (loadouts && loadoutChanged)) {
+		g_jsonDirty = true;
+		++g_stateRevision;
+	} else if (!loadouts && loadoutChanged) {
+		// Cached g_json still holds pre-close loadouts; force a fresh BuildJson(true) on reopen
+		// without churning JSON while the Customize UI stays closed.
+		g_jsonIncludesLoadouts = false;
+	}
 }
 
-void CustomizeTarget_LevelInit() { ResetAll(); }
+void CustomizeTarget_LevelInit() {
+	ResetAll();
+	CosmeticModelSwap_OnLevelInit();
+}
 
-const std::string& CustomizeTarget_StateJson() { return g_json; }
+const std::string& CustomizeTarget_StateJson() {
+	if (g_jsonDirty)
+		BuildJson(g_wantLoadouts);
+	return g_json;
+}
+
+uint64_t CustomizeTarget_StateRevision() { return g_stateRevision; }
 
 bool CustomizeTarget_Available() { return !g_players.empty(); }
 
 bool CustomizeTarget_Pick(int controller) {
 	if (!CosmeticsRef().InDemoContext()) return false;
-	BuildRoster();
+	if (BuildRoster()) {
+		g_jsonDirty = true;
+		++g_stateRevision;
+	}
 	const Player* p = Find(controller);
 	if (!p) {
 		MvmDebugLog_Linef("customize.pick", "REFUSED controller=%d (not a T/CT player of this demo, %d players)",
@@ -379,6 +609,9 @@ bool CustomizeTarget_Pick(int controller) {
 		view = true;
 	}
 	g_loadoutAge = 0; // the modal reseeds from this player's loadout on the next frame
+	g_hasLoadoutSnapshot = false;
+	g_jsonDirty = true;
+	++g_stateRevision;
 	MvmDebugLog_Linef("customize.pick", "controller=%d name='%s' alive=%d pawn=%d view=%s eye=%.1f %.1f %.1f ang=%.1f %.1f",
 		controller, p->name.c_str(), p->alive ? 1 : 0, p->pawn,
 		!view ? "unchanged (no body found)" : (p->alive ? "first person (CS2 spectate)" : "first person (free cam on the body)"),
@@ -391,6 +624,8 @@ void CustomizeTarget_RunPickCommand(int argc, advancedfx::ICommandArgs* args, co
 	const char* a = (argc >= 4) ? args->ArgV(3) : "";
 	if (0 == _stricmp(a, "clear")) {
 		TM::ClearPick(g_state);
+		g_jsonDirty = true;
+		++g_stateRevision;
 		advancedfx::Message("%s cosmetics pick: cleared; Customize follows the spectated player again.\n", cmd);
 		return;
 	}

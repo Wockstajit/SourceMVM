@@ -11,6 +11,7 @@
 #include "../Demo/PlayingDemoPath.h"
 #include "../Demo/DemoProjectStoreMath.h" // IsKeyframedCopyFileName: either slot of a keyframed copy
 #include "../AltEnvironment/AltEnvironment.h" // IsKeyframedCopy
+#include "../Panorama/PanoramaPerfProbe.h" // PanoramaPerf_NoteSeekStart / NoteSeekLanded
 #include "../Render/RenderCommand.h" // Render_IsJobActive: a render job owns the demo clock
 #include "../../ViewportScaler.h"     // AfxViewportScaler::SetHoldPreview: no raw restore on screen
 
@@ -77,6 +78,7 @@ int g_heldFrames = 0;        // frames in a row the tick has not changed while i
 int g_pendingTick = -1;      // the tick seen last frame while it is pending
 bool g_keyframed = false;    // the playing file is a keyframed copy: restores take a frame or two
 double g_timescale = 1.0;    // the demo_timescale the scrub last set
+bool g_timescaleModified = false; // true only when Play or Step changed demo_timescale
 int g_seeks = 0, g_steps = 0, g_plays = 0;
 // IsDemoPaused reads true a frame or two before the demo clock stops: a step issued then started
 // from a still-moving demo and ran ~2 ticks past its goal, and the re-aim seek/step repeated that
@@ -102,6 +104,39 @@ bool PrimaryMouseDown() {
 
 void Cmd(const char* c) {
 	if (g_pEngineToClient) g_pEngineToClient->ExecuteClientCmd(0, c, true);
+}
+
+// Cached per playing demo path, so scrub clicks and drags never read the demo header from disk.
+std::wstring g_cachedMetaPath;
+bool g_cachedKeyframed = false;
+bool g_cachedIsCsgoPort = false;
+
+void EnsureDemoMetaCached() {
+	const std::wstring file = ResolvePlayingDemoPath();
+	if (file == g_cachedMetaPath) return;
+	g_cachedMetaPath = file;
+	if (file.empty()) {
+		g_cachedKeyframed = false;
+		g_cachedIsCsgoPort = false;
+		return;
+	}
+	const size_t slash = file.find_last_of(L"\\/");
+	g_cachedKeyframed = IsKeyframedCopyFileName(slash == std::wstring::npos ? file : file.substr(slash + 1))
+		|| AltEnvironment::IsKeyframedCopy(file); // the other-map copy of a keyframed copy keeps its keyframes
+	g_cachedIsCsgoPort = ReadDemoHeader(file).isCsgoPort;
+}
+
+// The seek the UI's performance probe is timing.
+bool g_perfSeekInFlight = false;
+
+void PublishHold() {
+	if (!g_active) g_hold = false;
+	if (g_perfSeekInFlight && !DemoScrub_SeekInFlight()) {
+		g_perfSeekInFlight = false;
+		if (g_pEngineToClient && g_pEngineToClient->GetDemoFile())
+			PanoramaPerf_NoteSeekLanded();
+	}
+	AfxViewportScaler::SetHoldPreview(g_hold);
 }
 
 // The world's demo time in ticks, FRACTIONAL. A paused demo can rest between two ticks
@@ -149,19 +184,19 @@ void Begin() {
 	g_dragMouseUpFrames = 0;
 	g_wasPlaying = !paused;
 	g_timescale = DemoTimescale_Get();
-	// Per scrub, not per frame: resolving the playing file is not free.
-	const std::wstring file = ResolvePlayingDemoPath();
-	g_demoReleaseLeadTicks = !file.empty() && ReadDemoHeader(file).isCsgoPort
-		? kCsgoPortPlayInTicks : kScrubSettleLeadTicks;
-	const size_t slash = file.find_last_of(L"\\/");
-	g_keyframed = IsKeyframedCopyFileName(slash == std::wstring::npos ? file : file.substr(slash + 1))
-		|| AltEnvironment::IsKeyframedCopy(file); // the other-map copy of a keyframed copy keeps its keyframes
+	g_timescaleModified = false;
+	EnsureDemoMetaCached(); // per scrub, not per frame: resolving the playing file is not free
+	g_keyframed = g_cachedKeyframed;
+	g_demoReleaseLeadTicks = g_cachedIsCsgoPort ? kCsgoPortPlayInTicks : kScrubSettleLeadTicks;
 	Log("begin now=%.3f wasPlaying=%d keyframed=%d", now, g_wasPlaying ? 1 : 0, g_keyframed ? 1 : 0);
 }
 
 void Finish(double now, bool paused) {
 	// Back to the user's own speed, and play if they were playing.
-	DemoTimescale_Set(DemoTimescale_Get());
+	if (g_timescaleModified) {
+		DemoTimescale_Set(DemoTimescale_Get());
+		g_timescaleModified = false;
+	}
 	if (g_wasPlaying && paused) Cmd("demo_resume");
 	else if (!g_wasPlaying && !paused) Cmd("demo_pause");
 	// Landed on a cached tick: keep showing the recorded take's frame there (ScrubFrameCache_Park).
@@ -240,7 +275,10 @@ bool DemoScrub_Target(double& tick) {
 
 void DemoScrub_Cancel() {
 	if (!g_active) return;
-	DemoTimescale_Set(DemoTimescale_Get());
+	if (g_timescaleModified) {
+		DemoTimescale_Set(DemoTimescale_Get());
+		g_timescaleModified = false;
+	}
 	Log("cancelled target=%.3f seeks=%d steps=%d", g_target, g_seeks, g_steps);
 	g_active = false;
 	g_released = false;
@@ -252,7 +290,7 @@ void DemoScrub_Cancel() {
 
 void DemoScrub_RunFrame() {
 	// Published on every path out, including the early ones: a hold must never outlive the scrub.
-	struct PublishHold { ~PublishHold() { if (!g_active) g_hold = false; AfxViewportScaler::SetHoldPreview(g_hold); } } publish;
+	struct PublishOnExit { ~PublishOnExit() { PublishHold(); } } publish;
 	if (!g_active) return;
 	if (!g_released) {
 		const bool mouseDown = PrimaryMouseDown();
@@ -271,7 +309,7 @@ void DemoScrub_RunFrame() {
 	int tick = 0; double now = 0.0; bool paused = true;
 	if (!DemoState(tick, now, paused) || Render_IsJobActive()) {
 		// The demo went away (or a render took the clock): drop the scrub without touching it.
-		g_active = false; g_pending = Pending::None;
+		g_active = false; g_pending = Pending::None; g_timescaleModified = false;
 		return;
 	}
 	if (paused && g_prevNow >= 0.0 && std::fabs(now - g_prevNow) < 1e-4) ++g_stillFrames;
@@ -448,13 +486,10 @@ void DemoScrub_RunFrame() {
 	case ScrubAction::Play:
 		// Glide: the world plays toward the playhead, slowing as it gets close (DemoScrubMath.h).
 		g_timescale = d.timescale;
-		if (paused) {
-			_snprintf_s(c, sizeof(c), _TRUNCATE, "demo_timescale %.4f;demo_resume", d.timescale);
-			Issue(Pending::Resume, -1);
-		} else {
-			_snprintf_s(c, sizeof(c), _TRUNCATE, "demo_timescale %.4f", d.timescale);
-		}
+		g_timescaleModified = true;
+		_snprintf_s(c, sizeof(c), _TRUNCATE, paused ? "demo_timescale %.4f;demo_resume" : "demo_timescale %.4f", d.timescale);
 		Cmd(c);
+		if (paused) Issue(Pending::Resume, -1);
 		if ((g_plays++ % 16) == 0)
 			Log("play %.3fx from %.3f target=%.3f", d.timescale, now, g_target);
 		break;
@@ -469,6 +504,7 @@ void DemoScrub_RunFrame() {
 		_snprintf_s(c, sizeof(c), _TRUNCATE, "demo_timescale %.3f;demo_step_tick %d", d.timescale, d.ticks);
 		Cmd(c);
 		g_timescale = d.timescale;
+		g_timescaleModified = true;
 		Issue(Pending::Step, tick + d.ticks, tick);
 		++g_steps;
 		Log("step %d ticks at %.2fx from %.3f target=%.3f released=%d", d.ticks, d.timescale, now, g_target, g_released ? 1 : 0);
@@ -484,6 +520,9 @@ void DemoScrub_RunFrame() {
 		// then played on past every click, the seek was judged lost two ticks past its target,
 		// and a backward restore followed (2026-10-19). If something else resumes the demo
 		// meanwhile, the handler above pauses it once.
+		if (g_perfSeekInFlight) PanoramaPerf_NoteSeekLanded();
+		g_perfSeekInFlight = true;
+		PanoramaPerf_NoteSeekStart();
 		_snprintf_s(c, sizeof(c), _TRUNCATE, "demo_gototick %d", d.seekTick);
 		Cmd(c);
 		Issue(Pending::Seek, d.seekTick, tick);

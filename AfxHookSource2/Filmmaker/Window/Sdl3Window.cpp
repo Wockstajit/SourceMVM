@@ -41,12 +41,13 @@ Api& Get() {
 	return s_api;
 }
 
-// Resolution is retried until it succeeds: this can be called before SDL3.dll is loaded during
-// startup, and a permanent "no" cached from frame 1 would disable the feature for the session.
+// Resolution is retried while SDL3.dll is not loaded yet during startup. Once SDL3.dll IS loaded,
+// cache the result (even if an export is missing) so we do not repeat 10 GetProcAddress calls
+// every 500 ms for the rest of the session.
 bool Resolve() {
 	Api& api = Get();
-	if (api.ok)
-		return true;
+	if (api.tried)
+		return api.ok;
 
 	HMODULE sdl = GetModuleHandleW(L"SDL3.dll");
 	if (!sdl) {

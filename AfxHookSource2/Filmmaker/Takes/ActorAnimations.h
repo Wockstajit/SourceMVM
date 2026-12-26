@@ -66,6 +66,8 @@ std::string CompanionStatus();
 
 // Late-frame skeleton pose pass: runs on main thread AFTER AnimGraph2 (Filmmaker::RunMainThreadLateFrame).
 void RunLateFrame(bool panelOpen);
+// Post-frame / post-view-setup pose re-assertion (Filmmaker::RunMainThreadPostFrame).
+void RunPostFrame(bool panelOpen);
 
 // How fast the local player really moves along the ground (inches per second), fed every frame by Takes.
 // A full-body walk with a pace of its own (a patrol) runs at that speed over the clip's root speed, and

@@ -32,7 +32,10 @@ void OnLevelInit();
 void Shutdown();
 
 bool AnyEnabled();
+bool HasEnabledDecals();
+bool ConsumeGpuReleaseRequest();
 std::vector<RenderItem> RenderSnapshot();
+std::shared_ptr<const std::vector<RenderItem>> RenderSnapshotShared();
 
 void AppendStateJson(std::ostringstream& out);
 void RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd);

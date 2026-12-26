@@ -259,26 +259,30 @@ public:
 			spec.marker = ListRowSpec::Marker::None;
 			ListRow("none", Rect(area.min.x, y, area.max.x, y + rowH), spec);
 			y += rowH;
-		}
-		for (int i = 0; i < n; ++i) {
-			const FM::Candidate& cand = f.candidates[(size_t)i];
-			std::string name, meta;
-			CandidateParts(f, cand, name, meta);
-			ListRowSpec spec;
-			spec.name = name.c_str();
-			spec.meta = meta.c_str();
-			std::string trailing = Fmt("%.0fu", cand.distance);
-			spec.trailing = trailing.c_str();
-			spec.selected = IsSelected(f, cand);
-			if (f.type == FM::Type::Player) {
-				spec.marker = ListRowSpec::Marker::Dot;
-				spec.markerColor = cand.team == "CT" ? FollowTeamColor(3) : cand.team == "T" ? FollowTeamColor(2) : 0;
+		} else {
+			const int first = std::max(0, (int)std::floor(scroll / rowH));
+			const int last = std::min(n, std::max(0, (int)std::ceil((scroll + area.H()) / rowH)));
+			for (int i = first; i < last; ++i) {
+				const float ry = y + (float)i * rowH;
+				const FM::Candidate& cand = f.candidates[(size_t)i];
+				std::string name, meta;
+				CandidateParts(f, cand, name, meta);
+				ListRowSpec spec;
+				spec.name = name.c_str();
+				spec.meta = meta.c_str();
+				std::string trailing = Fmt("%.0fu", cand.distance);
+				spec.trailing = trailing.c_str();
+				spec.selected = IsSelected(f, cand);
+				if (f.type == FM::Type::Player) {
+					spec.marker = ListRowSpec::Marker::Dot;
+					spec.markerColor = cand.team == "CT" ? FollowTeamColor(3) : cand.team == "T" ? FollowTeamColor(2) : 0;
+				}
+				if (cand.distanceLevel >= 2) spec.markerColor = Ink::Warn;
+				ImGui::PushID(i);
+				if (ListRow("cand", Rect(area.min.x, ry, area.max.x, ry + rowH), spec)) Choose(c, cand);
+				ImGui::PopID();
 			}
-			if (cand.distanceLevel >= 2) spec.markerColor = Ink::Warn;
-			ImGui::PushID(i);
-			if (ListRow("cand", Rect(area.min.x, y, area.max.x, y + rowH), spec)) Choose(c, cand);
-			ImGui::PopID();
-			y += rowH;
+			y += (float)n * rowH;
 		}
 		y += S(8.0f);
 		return y - (area.min.y - scroll);

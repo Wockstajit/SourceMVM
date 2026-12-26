@@ -13,6 +13,7 @@
 #include "OsuPlatform.h"
 #include "OsuSkin.h"
 
+#include "../EasterEggs.h" // EasterEggs_KeyboardElsewhere
 #include "../../Filmmaker.h"
 #include "../../MouseCapture.h"
 #include "../../Render/RenderSessionDriver.h"
@@ -61,8 +62,8 @@ const char* ModeName(Mode m) {
 enum { kInHit = 1, kInRelease, kInKey, kInChar, kInClick, kInWheel, kInVolWheel };
 enum { kKeyK1 = 0, kKeyK2, kKeyM1, kKeyM2 };
 enum Key {
-	kUp = 1, kDown, kLeft, kRight, kEnter, kEsc, kBackspace, kDelete, kF1, kF2, kShiftF2, kTab, kSpace,
-	kPgUp, kPgDn, kHome, kEnd, kKeyR, kKeyQ,
+	kUp = 1, kDown, kLeft, kRight, kEnter, kBackspace, kDelete, kF1, kF2, kShiftF2, kTab, kSpace,
+	kPgUp, kPgDn, kHome, kEnd, kKeyP, kKeyR, kKeyQ,
 };
 struct Input { int kind; int code; double qpc; int x, y; };
 std::mutex g_inMx;
@@ -920,8 +921,8 @@ void MenuNav(int key, int count, const char* const* actions) {
 void HandleKey(int key) {
 	switch (g_m) {
 	case Mode::Select:
-		if (g_modsOpen && (key == kEsc || key == kF1 || key == kEnter)) { g_modsOpen = false; g_viewRev++; return; }
-		if (g_optionsOpen && (key == kEsc || key == kEnter)) { g_optionsOpen = false; g_viewRev++; return; }
+		if (g_modsOpen && (key == kF1 || key == kEnter)) { g_modsOpen = false; g_viewRev++; return; }
+		if (g_optionsOpen && key == kEnter) { g_optionsOpen = false; g_viewRev++; return; }
 		switch (key) {
 		case kUp: MoveDiff(-1); break;
 		case kDown: MoveDiff(+1); break;
@@ -938,20 +939,16 @@ void HandleKey(int key) {
 		case kTab: Act("sort"); break;
 		case kBackspace: if (!g_search.empty()) { do { g_search.pop_back(); } while (!g_search.empty() && ((unsigned char)g_search.back() & 0xC0) == 0x80); Refilter(); } break;
 		case kDelete: if (!g_search.empty()) { g_search.clear(); Refilter(); } break;
-		case kEsc: if (!g_search.empty()) { g_search.clear(); Refilter(); } else Osu_Close(); break;
 		default: break;
 		}
 		break;
-	case Mode::Loading:
-		if (key == kEsc) ToSelect();
-		break;
 	case Mode::Play:
-		if (key == kEsc) { g_m = Mode::Pause; g_menuSel = 0; OsuAudio::Pause(); }
+		if (key == kKeyP) Act("pause");
 		else if (key == kSpace) Skip();
 		break;
 	case Mode::Pause: {
 		static const char* const acts[] = { "continue", "retry", "quit" };
-		if (key == kEsc) Act("continue");
+		if (key == kKeyP) Act("continue");
 		else if (key == kKeyR) Act("retry");
 		else if (key == kKeyQ) Act("quit");
 		else MenuNav(key, 3, acts);
@@ -959,7 +956,7 @@ void HandleKey(int key) {
 	}
 	case Mode::Fail: case Mode::Results: {
 		static const char* const acts[] = { "retry", "quit" };
-		if (key == kEsc) Act("quit");
+		if (key == kKeyQ) Act("quit");
 		else if (key == kKeyR) Act("retry");
 		else MenuNav(key, 2, acts);
 		break;
@@ -1121,6 +1118,7 @@ void Osu_Open() {
 void Osu_Close() {
 	if (!Osu_Active()) return;
 	OsuAudio::Stop();
+	OsuHitsounds::Unload();
 	g_m = Mode::Closed;
 	g_modeAtomic.store((int)g_m);
 	g_modsOpen = false; g_modsOpenAtomic.store(false); g_optionsOpen = false;
@@ -1129,6 +1127,12 @@ void Osu_Close() {
 	if (g_prevClickToCapture) { MouseCapture_SetClickToCapture(true); if (!g_prevMouseFree) MouseCapture_TakeForCamera("osu closed"); }
 	else MouseCapture_SetFree(g_prevMouseFree);
 	{ std::lock_guard<std::mutex> lock(g_inMx); g_inQueue.clear(); }
+	// Release per-play session buffers (beatmap/hit-object state/pops); keep OsuLibrary cache intact.
+	g_map = Beatmap{};
+	g_state.clear(); g_state.shrink_to_fit();
+	g_pops.clear();
+	g_objsSig.clear(); g_objsSig.shrink_to_fit();
+	g_filtered.clear(); g_filtered.shrink_to_fit();
 }
 
 void Osu_RunFrame() {
@@ -1137,6 +1141,11 @@ void Osu_RunFrame() {
 	// -- unless the job captures after the UI draws (HUD Game/Full), where the overlay is hidden and
 	// would otherwise be baked into the take.
 	if (RenderSessionDriver_WantsChromeHidden()) { Osu_Close(); return; }
+	// The console opened mid-song: its keys no longer reach us, so the song waits.
+	if (g_m == Mode::Play && EasterEggs_KeyboardElsewhere()) {
+		Act("pause");
+		for (auto& h : g_held) h.store(false);
+	}
 
 	if (g_srDirty.exchange(false)) g_viewRev++;
 	if (OsuLibrary::Revision() != g_libRev) {
@@ -1245,6 +1254,7 @@ bool Osu_OnWindowMessage(unsigned msg, unsigned long long wParam, long long lPar
 		const bool down = msg != WM_KEYUP;
 		const int vk = (int)wParam;
 		if (vk == VK_OEM_3) return false; // the console key stays CS2's
+		if (vk == VK_ESCAPE) return false; // the way out (EasterEggs_OnEscape)
 		if (playing && (vk == 'Z' || vk == 'X')) { hitKey(vk == 'Z' ? kKeyK1 : kKeyK2, down); return true; }
 		if (!playing && (vk == 'Z' || vk == 'X') && !down) { g_held[vk == 'Z' ? kKeyK1 : kKeyK2].store(false); }
 		if (!down) return true;
@@ -1252,7 +1262,7 @@ bool Osu_OnWindowMessage(unsigned msg, unsigned long long wParam, long long lPar
 		switch (vk) {
 		case VK_UP: key = kUp; break; case VK_DOWN: key = kDown; break;
 		case VK_LEFT: key = kLeft; break; case VK_RIGHT: key = kRight; break;
-		case VK_RETURN: key = kEnter; break; case VK_ESCAPE: key = kEsc; break;
+		case VK_RETURN: key = kEnter; break;
 		case VK_BACK: key = kBackspace; break; case VK_DELETE: key = kDelete; break;
 		case VK_F1: key = kF1; break;
 		case VK_F2: key = (GetKeyState(VK_SHIFT) & 0x8000) ? kShiftF2 : kF2; break;
@@ -1260,6 +1270,7 @@ bool Osu_OnWindowMessage(unsigned msg, unsigned long long wParam, long long lPar
 		case VK_SPACE: key = playing ? kSpace : 0; break;
 		case VK_PRIOR: key = kPgUp; break; case VK_NEXT: key = kPgDn; break;
 		case VK_HOME: key = kHome; break; case VK_END: key = kEnd; break;
+		case 'P': key = mode == (int)Mode::Select ? 0 : kKeyP; break;
 		case 'R': key = mode == (int)Mode::Select ? 0 : kKeyR; break;
 		case 'Q': key = mode == (int)Mode::Select ? 0 : kKeyQ; break;
 		default: break;

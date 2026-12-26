@@ -52,9 +52,9 @@ RowState StateOf(const SM::Property& p, int tick) {
 	const int n = (int)p.keys.size();
 	if (n == 0) return p.on ? RowState{ T("on \xC2\xB7 no keys yet"), Ink::Soft } : RowState{ T("off"), Ink::Faint };
 	if (n == 1) return { T("1 key \xC2\xB7 needs another"), Ink::Danger };
-	for (int k : p.keys)
-		if (k == tick) return { TN(n, "{0} key \xC2\xB7 at key", "{0} keys \xC2\xB7 at key"), Acc().base };
-	if (tick > p.keys.front() && tick < p.keys.back())
+	for (const SM::Key& k : p.keys)
+		if (k.tick == tick) return { TN(n, "{0} key \xC2\xB7 at key", "{0} keys \xC2\xB7 at key"), Acc().base };
+	if (tick > p.keys.front().tick && tick < p.keys.back().tick)
 		return { TN(n, "{0} key \xC2\xB7 between keys", "{0} keys \xC2\xB7 between keys"), Ink::Strong };
 	return { TN(n, "{0} key \xC2\xB7 follows CONFIG", "{0} keys \xC2\xB7 follows CONFIG"), Ink::Muted };
 }
@@ -108,6 +108,7 @@ public:
 	float List(PanelCtx& c, const Rect& area, float scroll) override {
 		const SM& m = c.m.sceneKeys;
 		const float rowH = S(Metric::ListRowH);
+		const float capH = TextSize(FontRole::Caption, "A").y;
 		float y = area.min.y - scroll;
 		const int sel = Selected(c);
 		int family = -1;
@@ -117,10 +118,13 @@ public:
 			if (g.family != family) {
 				family = g.family;
 				y += S(6.0f);
-				const float capH = TextSize(FontRole::Caption, "A").y;
-				Caption(dl, ImVec2(area.min.x + S(Metric::PadX), y + S(4.0f)), Ink::Muted, FamilyName(family));
+				if (y + capH + S(10.0f) >= area.min.y && y <= area.max.y)
+					Caption(dl, ImVec2(area.min.x + S(Metric::PadX), y + S(4.0f)), Ink::Muted, FamilyName(family));
 				y += capH + S(10.0f);
 			}
+			const float ry = y;
+			y += rowH;
+			if (ry + rowH < area.min.y || ry > area.max.y) continue;
 			const Counts n = CountGroup(m, g);
 			std::string meta = (n.on || n.keys) ? std::string(TF("{0} of {1} on", n.on, (int)g.props.size())) + kDot + Keys(n.keys)
 				: std::string(T("Nothing animated"));
@@ -131,12 +135,11 @@ public:
 			spec.trailing = n.on ? trailing.c_str() : nullptr;
 			spec.selected = i == sel;
 			ImGui::PushID(i);
-			if (ListRow("group", Rect(area.min.x, y, area.max.x, y + rowH), spec)) {
+			if (ListRow("group", Rect(area.min.x, ry, area.max.x, ry + rowH), spec)) {
 				c.Value("camera.scenekeys.group", 0.0f) = (float)i;
 				c.ui.Touch();
 			}
 			ImGui::PopID();
-			y += rowH;
 		}
 		y += S(8.0f);
 		return y - (area.min.y - scroll);
@@ -224,12 +227,14 @@ private:
 	static void QuickGroup(PanelCtx& c, Column& col, const Counts& all) {
 		const SM& m = c.m.sceneKeys;
 		{
-			// Scene keys are layers on the one timeline, next to the camera path.
-			const char* labels[] = { T("Open Timeline"), T("Key every strip") };
-			const ButtonKind kinds[] = { ButtonKind::Primary, ButtonKind::Plain };
-			const int b = ButtonsRow("tools", col, "", labels, kinds, 2);
-			if (b == 0) c.act.Run("mirv_filmmaker dock timeline");
-			if (b == 1) c.act.Run("mirv_filmmaker scenekeys add");
+			// Scene keys are layers on the one timeline, next to the camera path. Studio always shows it;
+			// Viewfinder folds it into a strip, so there the first button opens it.
+			const char* labels[] = { T("Key every strip"), T("Open Timeline") };
+			const ButtonKind kinds[] = { ButtonKind::Plain, ButtonKind::Primary };
+			const bool enabled[] = { true, !c.ui.timelineExpanded };
+			const int b = ButtonsRow("tools", col, "", labels, kinds, c.ui.layout == Layout::Viewfinder ? 2 : 1, enabled);
+			if (b == 0) c.act.Run("mirv_filmmaker scenekeys add");
+			if (b == 1) { c.ui.timelineExpanded = true; c.ui.Touch(); }
 		}
 		// ONE line: what is on, and whether it is saved.
 		{

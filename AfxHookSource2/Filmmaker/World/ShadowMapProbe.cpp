@@ -437,6 +437,7 @@ void ShadowMapProbe_RunCommand(int argc, advancedfx::ICommandArgs* args, const c
 	}
 	if (0 == _stricmp(mode, "off") || 0 == _stricmp(mode, "disarm")) {
 		g_armed.store(false, std::memory_order_release);
+		ClearSeen();
 		advancedfx::Message("shadow-map resource probe disarmed.\n");
 		return;
 	}

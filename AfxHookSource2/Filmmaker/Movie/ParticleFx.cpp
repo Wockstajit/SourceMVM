@@ -52,6 +52,34 @@ bool g_moneyHeadshot = false; // guarded by g_mx
 std::atomic<bool> g_noFlashBlind{ false };
 std::atomic<bool> g_mollyLights{ false };
 std::atomic<bool> g_heLights{ false }, g_flashLights{ false };
+// Lock-free mirrors of g_mx-protected settings so hot paths (PumpMainThread, OnGameEvent,
+// MirvColors, OnRemoveEntity) avoid taking g_mx on every frame/event. Updated under g_mx via
+// SyncFxAtomicsLocked().
+std::atomic<bool> g_enabledAtomic{ false };
+std::atomic<bool> g_loggingAtomic{ false };
+std::atomic<bool> g_moneyHeadshotAtomic{ false };
+std::atomic<bool> g_moneyHeadshotActiveAtomic{ false };
+std::atomic<bool> g_nadeTrailsAtomic{ false };
+std::atomic<bool> g_flashbangOnAtomic{ false };
+std::atomic<bool> g_wantsHookAtomic{ false };
+std::atomic<bool> g_flashbangQueuedAtomic{ false };
+std::atomic<bool> g_atomicsSyncedOnce{ false };
+
+void SyncFxAtomicsLocked() {
+	g_enabledAtomic.store(g_enabled, std::memory_order_relaxed);
+	g_loggingAtomic.store(g_logging, std::memory_order_relaxed);
+	g_moneyHeadshotAtomic.store(g_moneyHeadshot, std::memory_order_relaxed);
+	g_moneyHeadshotActiveAtomic.store(g_enabled && g_moneyHeadshot, std::memory_order_relaxed);
+	g_nadeTrailsAtomic.store(g_enabled && g_modes[kFxMolotov] != FxMode::Off, std::memory_order_relaxed);
+	g_flashbangOnAtomic.store(g_enabled && g_modes[kFxFlashbang] != FxMode::Off, std::memory_order_relaxed);
+	g_wantsHookAtomic.store(g_logging || HasActiveFxLocked(), std::memory_order_relaxed);
+	g_atomicsSyncedOnce.store(true, std::memory_order_release);
+}
+
+bool IsFxEnabledFast() { return g_enabledAtomic.load(std::memory_order_relaxed); }
+bool IsFlashbangOnFast() { return g_flashbangOnAtomic.load(std::memory_order_relaxed); }
+bool IsMoneyHeadshotActiveFast() { return g_moneyHeadshotActiveAtomic.load(std::memory_order_relaxed); }
+void NoteFlashbangQueuedFast() { g_flashbangQueuedAtomic.store(true, std::memory_order_release); }
 // Published by PumpMainThread each frame: the hook runs on whatever thread creates
 // particles, and polling the engine's demo interface there is not established as
 // safe, so it reads this atomic instead.
@@ -436,8 +464,7 @@ void ParticleFx_NoteBloodDecalSkipped() { g_bloodDecalsSkipped.fetch_add(1, std:
 unsigned long long ParticleFx_BloodDecalsSkipped() { return g_bloodDecalsSkipped.load(std::memory_order_relaxed); }
 
 bool ParticleFx_NadeTrailsEnabled() {
-	std::lock_guard<std::mutex> lock(g_mx);
-	return g_enabled && g_modes[kFxMolotov] != FxMode::Off;
+	return g_nadeTrailsAtomic.load(std::memory_order_relaxed);
 }
 
 // ---- smoke-trail particle bookkeeping (see ParticleFx.h) --------------------------------
@@ -449,10 +476,11 @@ struct TrackedSmokeTrail {
 };
 std::mutex g_smokeTrailMx;
 TrackedSmokeTrail g_smokeTrails[kMaxTrackedSmokeTrails];
+std::atomic<int> g_smokeTrailCount{ 0 };
 } // namespace
 
 int ParticleFx_SmokeTrailLookup(CEntityInstance* ent) {
-	if (!ent) return -1;
+	if (!ent || g_smokeTrailCount.load(std::memory_order_relaxed) == 0) return -1;
 	std::lock_guard<std::mutex> lock(g_smokeTrailMx);
 	for (auto& t : g_smokeTrails)
 		if (t.ent == ent) return t.particleIndex;
@@ -466,7 +494,11 @@ void ParticleFx_SmokeTrailTrack(CEntityInstance* ent, int particleIndex) {
 		if (t.ent == ent) { t.particleIndex = particleIndex; return; }
 	}
 	for (auto& t : g_smokeTrails) {
-		if (!t.ent) { t = { ent, particleIndex }; return; }
+		if (!t.ent) {
+			t = { ent, particleIndex };
+			g_smokeTrailCount.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
 	}
 	// Table full (>16 smoke grenades airborne at once never happens in practice): overwrite
 	// the oldest slot rather than silently dropping tracking for this entity.
@@ -474,17 +506,24 @@ void ParticleFx_SmokeTrailTrack(CEntityInstance* ent, int particleIndex) {
 }
 
 void ParticleFx_SmokeTrailForget(CEntityInstance* ent) {
-	if (!ent) return;
+	if (!ent || g_smokeTrailCount.load(std::memory_order_relaxed) == 0) return;
 	std::lock_guard<std::mutex> lock(g_smokeTrailMx);
-	for (auto& t : g_smokeTrails)
-		if (t.ent == ent) { t.ent = nullptr; t.particleIndex = -1; }
+	for (auto& t : g_smokeTrails) {
+		if (t.ent == ent) {
+			t.ent = nullptr;
+			t.particleIndex = -1;
+			g_smokeTrailCount.fetch_sub(1, std::memory_order_relaxed);
+		}
+	}
 }
 
 bool ParticleFx::WantsHook() const {
+	return g_wantsHookAtomic.load(std::memory_order_relaxed);
+}
+
+void ParticleFx::SyncAtomics() {
 	std::lock_guard<std::mutex> lock(g_mx);
-	if (g_logging)
-		return true;
-	return HasActiveFxLocked();
+	SyncFxAtomicsLocked();
 }
 
 bool ParticleFx::MollyLights() const { return g_mollyLights.load(); }
@@ -493,13 +532,14 @@ void ParticleFx::SetMollyLights(bool on) {
     {
         std::lock_guard<std::mutex> lock(g_mx);
         g_mollyLights.store(on);if(on)g_enabled=true;
+        SyncFxAtomicsLocked();
     }
     if(on){EnsureInstalled();if(DemoIsPaused())RequestApplyReseek();}
     SaveSettings();
 }
 bool ParticleFx::GrenadeLights(bool flash) const { return (flash?g_flashLights:g_heLights).load(); }
 void ParticleFx::SetGrenadeLights(bool flash,bool on) {
-    {std::lock_guard<std::mutex> lock(g_mx);(flash?g_flashLights:g_heLights).store(on);if(on)g_enabled=true;}
+    {std::lock_guard<std::mutex> lock(g_mx);(flash?g_flashLights:g_heLights).store(on);if(on)g_enabled=true;SyncFxAtomicsLocked();}
     if(on){EnsureInstalled();if(DemoIsPaused())RequestApplyReseek();}
     SaveSettings();
 }
@@ -511,8 +551,7 @@ void ParticleFx::SetFlashBlind(bool on) {
 }
 
 bool ParticleFx::MoneyHeadshot() const {
-	std::lock_guard<std::mutex> lock(g_mx);
-	return g_moneyHeadshot;
+	return g_moneyHeadshotAtomic.load(std::memory_order_relaxed);
 }
 
 void ParticleFx::SetMoneyHeadshot(bool on) {
@@ -525,6 +564,7 @@ void ParticleFx::SetMoneyHeadshot(bool on) {
 		if (on)
 			g_enabled = true;
 		RebuildActiveSwapTargetsLocked(changed || enablingMaster);
+		SyncFxAtomicsLocked();
 		wantsHook = HasActiveFxLocked();
 	}
 	if (wantsHook)
@@ -536,6 +576,8 @@ void ParticleFx::SetMoneyHeadshot(bool on) {
 }
 
 void ParticleFx::PumpMainThread() {
+	if (!g_atomicsSyncedOnce.load(std::memory_order_acquire))
+		SyncAtomics();
 	g_sceneActive.store(FxMainThreadContextActive(), std::memory_order_relaxed);
 	// Spray-heat clock for the create hook (safe engine access is main-thread/pump
 	// only; the hook reads the atomic). Live mvm_test uses a synthetic tick.
@@ -548,12 +590,13 @@ void ParticleFx::PumpMainThread() {
 	g_demoTickNow.store(tickNow, std::memory_order_relaxed);
 	// Smoke flight trails use C_MolotovProjectile's real entity-owned particle dispatch.
 	// Keep this on the normal FrameStageNotify pump; it does not depend on spectator/X-ray.
-	MirvColors_PumpSmokeGrenadeTrails();
+	if (ParticleFx_NadeTrailsEnabled())
+		MirvColors_PumpSmokeGrenadeTrails();
 	// The spectated-pawn -> userid lookup intermittently misses for single frames during
 	// playback (observed live 2026-07-04: it flickered to -1 BETWEEN weapon_fire events,
-	// so the FxDebugHud/FxAlign fire-window never armed). Hold the last good value for a
-	// short decay so one bad frame doesn't drop the watched player.
-	{
+	// so the FxDebugHud/FxAlign fire-window never armed). Only consumed by FxDebugHud and
+	// FxAlign, so skip the per-frame lookup when both diagnostics are off.
+	if (g_debugHudEnabled.load(std::memory_order_relaxed) || FxAlign_Enabled()) {
 		static int s_lastGoodUid = -1;                 // main-thread only
 		static unsigned long long s_lastGoodMs = 0;
 		int uid = DemoIsPlaying() ? UserIdForSpectatedPawn() : -1;
@@ -565,17 +608,31 @@ void ParticleFx::PumpMainThread() {
 			uid = s_lastGoodUid;
 		}
 		g_watchedUserId.store(uid, std::memory_order_relaxed);
+	} else if (g_watchedUserId.load(std::memory_order_relaxed) != -1) {
+		g_watchedUserId.store(-1, std::memory_order_relaxed);
 	}
 	// Alignment probe: drain queued swap creations (entity + attachment resolution is
 	// main-thread work). No-op while "fx align" is off.
 	FxAlign_PumpMainThread();
 	// Flash grenade On: place the MW2019 flash at each queued detonation.
-	FlashbangFx_PumpMainThread();
+	if (g_flashbangQueuedAtomic.exchange(false, std::memory_order_acq_rel))
+		FlashbangFx_PumpMainThread();
 	MoneyShot_PumpMainThread();
-	MollyFx_PumpMainThread();
+	{
+		const bool lightsOn = g_enabledAtomic.load(std::memory_order_relaxed)
+			&& (g_mollyLights.load(std::memory_order_relaxed)
+				|| g_heLights.load(std::memory_order_relaxed)
+				|| g_flashLights.load(std::memory_order_relaxed));
+		static bool s_wasLightsOn = false;
+		if (lightsOn || s_wasLightsOn) {
+			MollyFx_PumpMainThread();
+			s_wasLightsOn = lightsOn;
+		}
+	}
 	// Cache the firing weapon for PerWeaponFx_Override. Must be main-thread: the particle
 	// hook resolves swaps on whatever thread creates particles, where entity access is unsafe.
-	PerWeaponFx_SampleMainThread();
+	if (g_enabledAtomic.load(std::memory_order_relaxed))
+		PerWeaponFx_SampleMainThread();
 	if (g_installed.load()) {
 		// Backstop for CRASH LESSON 7: the engine's global frame counter only ever goes
 		// BACKWARDS when the level is torn down and rebuilt. ParticleFx_OnLevelInit is the
@@ -659,8 +716,7 @@ void ParticleFx::PumpMainThread() {
 }
 
 bool ParticleFx::Enabled() const {
-	std::lock_guard<std::mutex> lock(g_mx);
-	return g_enabled;
+	return g_enabledAtomic.load(std::memory_order_relaxed);
 }
 
 void ParticleFx::SetEnabled(bool on) {
@@ -670,6 +726,7 @@ void ParticleFx::SetEnabled(bool on) {
 		const bool changed = g_enabled != on;
 		g_enabled = on;
 		RebuildActiveSwapTargetsLocked(changed && on);
+		SyncFxAtomicsLocked();
 		wantsHook = HasActiveFxLocked();
 	}
 	if (!on)
@@ -704,6 +761,7 @@ void ParticleFx::SetMode(FxCategory cat, FxMode mode) {
 		if (mode != FxMode::Off)
 			g_enabled = true;
 		RebuildActiveSwapTargetsLocked(changed || enablingMaster);
+		SyncFxAtomicsLocked();
 		wantsHook = HasActiveFxLocked();
 	}
 	if (wantsHook)
@@ -714,7 +772,7 @@ void ParticleFx::SetMode(FxCategory cat, FxMode mode) {
 		ArmWarmup(false);
 }
 
-// The settings were replaced wholesale (ResetSettingsToDefaults / ReloadSettings): the same
+// The settings were replaced wholesale (ApplyPresetJson): the same
 // follow-up SetMode does, so effects switched on in the middle of a demo are installed, the demo is
 // re-seeked to apply them and their systems are precached.
 void ParticleFx::AfterSettingsReplaced() {
@@ -722,6 +780,7 @@ void ParticleFx::AfterSettingsReplaced() {
 	{
 		std::lock_guard<std::mutex> lock(g_mx);
 		RebuildActiveSwapTargetsLocked(true);
+		SyncFxAtomicsLocked();
 		wantsHook = HasActiveFxLocked();
 	}
 	if (wantsHook)
@@ -735,14 +794,14 @@ void ParticleFx::SetLogging(bool on) {
 	{
 		std::lock_guard<std::mutex> lock(g_mx);
 		g_logging = on;
+		SyncFxAtomicsLocked();
 	}
 	if (on)
 		EnsureInstalled();
 }
 
 bool ParticleFx::Logging() const {
-	std::lock_guard<std::mutex> lock(g_mx);
-	return g_logging;
+	return g_loggingAtomic.load(std::memory_order_relaxed);
 }
 
 std::string ParticleFx::DebugStateJson() const {
@@ -1001,6 +1060,7 @@ void ParticleFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*
 			g_customRules.push_back(r);
 			g_enabled = true;
 			RebuildActiveSwapTargetsLocked(true);
+			SyncFxAtomicsLocked();
 		}
 		fx.EnsureInstalled();
 		fx.SaveSettings();
@@ -1024,6 +1084,7 @@ void ParticleFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*
 				[&](const CustomRule& r) { return r.match == match; }), g_customRules.end());
 			removed = before - g_customRules.size();
 			RebuildActiveSwapTargetsLocked(removed != 0);
+			SyncFxAtomicsLocked();
 		}
 		fx.SaveSettings();
 		RequestApplyReseek();

@@ -1,5 +1,7 @@
 #pragma once
 #include "../Environment/SurfaceRayGridMath.h"
+#include <algorithm>
+#include <cmath>
 #include <queue>
 #include <limits>
 
@@ -45,6 +47,15 @@ inline std::vector<WarpCell> GrowVolume(const Environment::OcclusionMesh& mesh,
     auto position=[&](int i){return volume.center+Vec3{((i%side)+.5f)*cell-half,(((i/side)%side)+.5f)*cell-half,((i/(side*side))+.5f)*cell-half};};
     auto clear=[&](Vec3 a,Vec3 b){const auto d=b-a;const float distance=std::sqrt(Environment::Dot(d,d));Environment::SurfaceHit hit;
         return distance<.001f||!Environment::SurfaceRaycastGrid(mesh,grid,a,d*(1/distance),distance+.01f,hit);};
+    struct NeighborStep { int dx, dy, dz; float dist; Vec3 dir; };
+    NeighborStep neighbors[26];
+    int neighborCount=0;
+    for(int dz=-1;dz<=1;++dz)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
+        if(!dx&&!dy&&!dz)continue;
+        const float len=std::sqrt(float(dx*dx+dy*dy+dz*dz));
+        const float invLen=1.f/len;
+        neighbors[neighborCount++]={dx,dy,dz,cell*len,Vec3{dx*invLen,dy*invLen,dz*invLen}};
+    }
     const float infinity=std::numeric_limits<float>::infinity();
     std::vector<float> distances(count,infinity);std::vector<int> parents(count,-1);
     using Entry=std::pair<float,int>;std::priority_queue<Entry,std::vector<Entry>,std::greater<Entry>> pending;
@@ -54,15 +65,18 @@ inline std::vector<WarpCell> GrowVolume(const Environment::OcclusionMesh& mesh,
         const int i=index(x,y,z);const auto p=position(i);if(!clear(volume.center,p))continue;
         distances[i]=std::sqrt(Environment::Dot(p-volume.center,p-volume.center));pending.push({distances[i],i});
     }
+    Environment::SurfaceHit hit;
     while(!pending.empty()){
         const auto [distance,i]=pending.top();pending.pop();if(distance!=distances[i])continue;
         const int x=i%side,y=(i/side)%side,z=i/(side*side);const auto from=position(i);
-        for(int dz=-1;dz<=1;++dz)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
-            if(!dx&&!dy&&!dz)continue;const int xx=x+dx,yy=y+dy,zz=z+dz;
+        for(int k=0;k<neighborCount;++k){
+            const auto& nb=neighbors[k];
+            const int xx=x+nb.dx,yy=y+nb.dy,zz=z+nb.dz;
             if(xx<0||xx>=side||yy<0||yy>=side||zz<0||zz>=side)continue;
-            const int j=index(xx,yy,zz);const float next=distance+cell*std::sqrt(float(dx*dx+dy*dy+dz*dz));
+            const int j=index(xx,yy,zz);const float next=distance+nb.dist;
             if(next>=distances[j]||next>half+cell)continue;
-            if(!clear(from,position(j)))continue;distances[j]=next;parents[j]=i;pending.push({next,j});
+            if(nb.dist>=.001f&&Environment::SurfaceRaycastGrid(mesh,grid,from,nb.dir,nb.dist+.01f,hit))continue;
+            distances[j]=next;parents[j]=i;pending.push({next,j});
         }
     }
     std::vector<WarpCell> result(count);
@@ -89,6 +103,23 @@ inline void IdentityWarp(std::vector<WarpCell>& atlas){
         const int slot=x/WarpStride,local=x%WarpStride;
         atlas[(size_t(z)*WarpSide+y)*WarpWidth+x]={float(slot*34+(std::min(local,WarpSide-1)+.5f)*.5f)/542.f,(y+.5f)/WarpSide,(z+.5f)/WarpSide,1};
     }
+}
+inline int WarpSlotWidth(unsigned slot){
+    if(slot>=16)return 0;
+    const int x0=int(slot*WarpStride);
+    return (std::min)(WarpStride,WarpWidth-x0);
+}
+inline void IdentityWarpSlot(std::vector<WarpCell>& slice,unsigned slot){
+    const int w=WarpSlotWidth(slot);if(w<=0){slice.clear();return;}
+    slice.resize(size_t(w)*WarpSide*WarpSide);
+    for(int z=0;z<WarpSide;++z)for(int y=0;y<WarpSide;++y)for(int x=0;x<w;++x)
+        slice[(size_t(z)*WarpSide+y)*w+x]={float(slot*34+((std::min)(x,WarpSide-1)+.5f)*.5f)/542.f,(y+.5f)/WarpSide,(z+.5f)/WarpSide,1};
+}
+inline void PackWarpSlot(std::vector<WarpCell>& slice,unsigned slot,const std::vector<WarpCell>& cells){
+    const int w=WarpSlotWidth(slot);if(w<=0||cells.size()!=WarpSide*WarpSide*WarpSide){slice.clear();return;}
+    slice.resize(size_t(w)*WarpSide*WarpSide);
+    for(int z=0;z<WarpSide;++z)for(int y=0;y<WarpSide;++y)for(int x=0;x<w;++x)
+        slice[(size_t(z)*WarpSide+y)*w+x]=cells[(z*WarpSide+y)*WarpSide+(std::min)(x,WarpSide-1)];
 }
 inline void StoreWarp(std::vector<WarpCell>& atlas,unsigned slot,const std::vector<WarpCell>& cells){
     if(slot>=16||cells.size()!=WarpSide*WarpSide*WarpSide||atlas.size()!=size_t(WarpWidth)*WarpSide*WarpSide)return;

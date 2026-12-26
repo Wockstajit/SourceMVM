@@ -17,14 +17,15 @@ bool LightEditorActive();
 void ApplyLightChoices(Scene& scene);
 // Switches every light of the current map back on.
 void ResetLightChoices();
-// A practice session begins or ends: the current map's choices are read again when next applied
-// (during the session there are none, and none are saved).
-void ReloadLightChoices();
 unsigned LightsSwitchedOff();
 // Window-thread key hook. True when the key was used by the editor.
 bool LightEditorKey(int vkey, bool down);
 // Draws the markers over the finished frame (render thread). No-op unless the editor is on.
 void DrawLightMarkers(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target, const float* worldToClip,
                       Vec3 camera, float width, float height);
+// Main-thread safe: exits editor, drops CPU markers/choices, and schedules render-thread GPU release.
+void OnLightEditorLevelChanged();
+// Render thread: releases deferred marker GPU resources when the editor is inactive.
+void ServiceLightEditorGpuTeardown();
 void EndLightEditor();
 } // namespace Filmmaker::Relight

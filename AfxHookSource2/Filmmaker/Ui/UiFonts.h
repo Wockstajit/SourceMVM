@@ -64,6 +64,11 @@ struct FontBuildResult {
 	int texW = 0, texH = 0;
 };
 
+// Inspects the seed/extra/pending glyph sets to determine whether heavy optional script fallbacks
+// (CJK Han/Kana, Korean Hangul, Thai) need to be loaded into FontSources before building the atlas.
+void RequiredScriptFallbacks(const std::string& seed, const std::unordered_set<unsigned>& extra,
+	const std::unordered_set<unsigned>& pending, bool& needCjk, bool& needKr, bool& needThai);
+
 // Builds a fresh ImFontAtlas off the main thread without touching global state. `sources` must stay
 // alive and immutable for the duration of the call.
 FontBuildResult BuildAtlasStandalone(const FontSources& sources, float scale, const std::string& seed,
@@ -96,6 +101,11 @@ public:
 	void NoteText(const char* utf8, const char* end = nullptr);
 	// True when NoteText found characters worth a rebuild.
 	bool WantsRebuild() const { return !m_pending.empty(); }
+	// Checks which optional script fallbacks (CJK / Korean / Thai) are needed by seed + extra + pending.
+	void QueryScriptFallbacks(bool& needCjk, bool& needKr, bool& needThai) const;
+	// Clears cached unavailable glyphs after new fallback font files are lazily loaded so previously
+	// missing codepoints can now be rasterized.
+	void ClearUnavailable() { m_unavailable.clear(); }
 
 private:
 	void BuildRanges(ImVector<ImWchar>& out) const;

@@ -300,7 +300,7 @@ void SmokeFx_RunFrame() {
 
 	const std::ptrdiff_t off = g_clientDllOffsets.C_SmokeGrenadeProjectile.m_vSmokeColor;
 	if (0 == off) return;
-	if (!g_pEntityList || !g_GetEntityFromIndex) return;
+	if (!g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex) return;
 
 	const char* tName  = MirvColors_GetSmokeColorName(false);
 	const char* ctName = MirvColors_GetSmokeColorName(true);
@@ -343,6 +343,13 @@ void SmokeFx_RunFrame() {
 	// Nothing to assert unless at least one team has an override -- otherwise this would fight
 	// the game for control of the default colour every frame for no reason.
 	if (!tOn && !ctOn) return;
+
+	// Measured: CS2 does not overwrite m_vSmokeColor after MirvColors tints at spawn, so a
+	// 250 ms cadence suffices when debug logging is off (avoids a full entity scan every frame).
+	static unsigned long long s_lastScanMs = 0;
+	const unsigned long long scanNow = GetTickCount64();
+	if (!MvmDebugLog_Active() && s_lastScanMs != 0 && scanNow - s_lastScanMs < 250) return;
+	s_lastScanMs = scanNow;
 
 	const int highest = GetHighestEntityIndex();
 	for (int i = 0; i <= highest; ++i) {
@@ -418,7 +425,7 @@ int SmokeFx_Reapply() {
 	const std::ptrdiff_t offColor = g_clientDllOffsets.C_SmokeGrenadeProjectile.m_vSmokeColor;
 	const std::ptrdiff_t offTick  = WorldSchema_Offset(kWF_Smoke_EffectTickBegin);
 	if (0 == offColor || 0 == offTick) return 0;
-	if (!g_pEntityList || !g_GetEntityFromIndex) return 0;
+	if (!g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex) return 0;
 
 	int tick = 0;
 	if (!g_MirvTime.GetCurrentDemoTick(tick)) return 0;

@@ -26,34 +26,16 @@ namespace Ui {
 
 namespace {
 
-// The agents in the catalog: every `["Name","id",{..."model":"agents/..."...}]` line of its agent list.
+// The agents in the catalog: read once from the shared single-parse CosmeticsCatalog_Entries.
 const std::vector<BotsModel::Agent>& Agents() {
 	static std::vector<BotsModel::Agent> agents;
 	static bool parsed = false;
 	if (parsed) return agents;
 	parsed = true;
-	const char* p = std::strstr(CosmeticsCatalog_Text(), "agent: [");
-	if (!p) return agents;
-	p = std::strchr(p, '\n');
-	while (p && *p) {
-		++p;
-		const char* end = std::strchr(p, '\n');
-		const std::string line(p, end ? (size_t)(end - p) : std::strlen(p));
-		p = end;
-		const size_t first = line.find_first_not_of(" \t\r");
-		if (first == std::string::npos) continue;
-		if (line[first] == ']') break;                // the end of the agent list
-		if (line.compare(first, 2, "[\"") != 0) continue;
-		// The name: the first JSON string (its \u escapes decoded by the JSON parser).
-		size_t q = first + 2;
-		while (q < line.size() && line[q] != '"') q += line[q] == '\\' ? 2 : 1;
-		JsonValue name;
-		if (q >= line.size() || !JsonParse(line.substr(first + 1, q - first), name)) continue;
-		const size_t m = line.find("\"model\":\"");
-		if (m == std::string::npos) continue;
-		const size_t ms = m + 9, me = line.find('"', ms);
-		if (me == std::string::npos || me == ms) continue;
-		agents.push_back({ line.substr(ms, me - ms), name.AsString() });
+	const auto& entries = CosmeticsCatalog_Entries(CosmeticCatalogSlot::Agent);
+	agents.reserve(entries.size());
+	for (const CosmeticCatalogEntry& e : entries) {
+		if (!e.model.empty()) agents.push_back({ e.model, e.name });
 	}
 	return agents;
 }
@@ -82,6 +64,8 @@ void ReadTakes(const JsonValue& k, BotsModel& out) {
 	out.loop = Bool(k, "loop");
 	out.follow = Str(k, "follow", "auto");
 	out.showPaths = Bool(k, "showPaths", true);
+	out.botDamage = Bool(k, "botDamage");
+	out.botSpread = Num(k, "botSpread", 1000.0f);
 	out.noSpread = Bool(k, "noSpread");
 	out.recoilRandom = Num(k, "recoilRandom", 100.0f);
 	out.demoRecording = Bool(k, "demoRecording");
@@ -140,6 +124,8 @@ void FillBotsModel(BotsModel& out) {
 	static std::string lastText;
 	static Clock::time_point lastBuild;
 	static bool built = false;
+	static const BotsModel* s_lastOut = nullptr;
+	bool sceneChanged = false;
 	const Clock::time_point now = Clock::now();
 	if (!built || now - lastBuild >= std::chrono::milliseconds(100)) {
 		built = true;
@@ -152,6 +138,7 @@ void FillBotsModel(BotsModel& out) {
 			JsonValue root;
 			if (lastText.size() > 1 && lastText[0] == ',' && JsonParse("{" + lastText.substr(1) + "}", root))
 				if (const JsonValue* k = root.Find("takes")) ReadTakes(*k, scene);
+			sceneChanged = true;
 		}
 	}
 
@@ -190,20 +177,24 @@ void FillBotsModel(BotsModel& out) {
 		}
 	}
 
-	// The catalog and the agents never change once read: keep the copies the model already holds.
-	std::vector<BotsModel::Clip> keepClips;
-	std::vector<BotsModel::Agent> keepAgents;
-	keepClips.swap(out.clips);
-	keepAgents.swap(out.agents);
-	out = scene;
-	out.clips.swap(keepClips);
-	out.agents.swap(keepAgents);
+	// Copy takes only when the throttled JSON changed or the destination object changed;
+	// keep the immutable clip & agent catalogs in place.
+	if (sceneChanged || s_lastOut != &out) {
+		s_lastOut = &out;
+		std::vector<BotsModel::Clip> keepClips;
+		std::vector<BotsModel::Agent> keepAgents;
+		keepClips.swap(out.clips);
+		keepAgents.swap(out.agents);
+		out = scene;
+		out.clips.swap(keepClips);
+		out.agents.swap(keepAgents);
+	}
 	if (out.clips.size() != clips.size()) out.clips = clips;
 	if (out.agents.empty()) out.agents = Agents();
-	out.recordKey = recordKey;
-	out.playKey = playKey;
+	if (out.recordKey != recordKey) out.recordKey = recordKey;
+	if (out.playKey != playKey) out.playKey = playKey;
 	out.catalogLoaded = catalogRead;
-	out.catalogStatus = catalogStatus;
+	if (out.catalogStatus != catalogStatus) out.catalogStatus = catalogStatus;
 }
 
 } // namespace Ui

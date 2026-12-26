@@ -5,6 +5,8 @@
 #include "../Deps/release/prop/cs2/sdk_src/public/tier1/convar.h"
 #include "../Deps/release/prop/cs2/sdk_src/public/icvar.h"
 
+#include <string>
+
 class CCommandCallbackArgsRs :
     public advancedfx::ICommandArgs
 {
@@ -37,17 +39,19 @@ class CConCommandRs
 : public SOURCESDK::CS2::ICommandCallback {
 public:
     CConCommandRs(const char * psz_name, const char * psz_help_string, int64_t flags, int64_t additional_flags, CommandCallbackRs p_callback, void * p_user_data)
-        : m_Callback(p_callback)
+        : m_Name(psz_name ? psz_name : "")
+        , m_HelpString(psz_help_string ? psz_help_string : "")
+        , m_Callback(p_callback)
         , m_p_user_data(p_user_data)
     {
         if(SOURCESDK::CS2::g_pCVar) {
-            m_Cmd = new SOURCESDK::CS2::CCmd(psz_name, psz_help_string, flags, this);
+            m_Cmd = new SOURCESDK::CS2::CCmd(m_Name.c_str(), m_HelpString.c_str(), flags, this);
             m_Handle = SOURCESDK::CS2::g_pCVar->RegisterConCommand(m_Cmd, additional_flags).GetIndex();
         }
     }
 
     ~CConCommandRs() {
-        if(SOURCESDK::CS2::g_pCVar) {
+        if(SOURCESDK::CS2::g_pCVar && m_Cmd) {
             SOURCESDK::CS2::g_pCVar->UnregisterConCommand(m_Handle);
             delete m_Cmd;
         }
@@ -59,6 +63,8 @@ public:
 	}
 
 private:
+    std::string m_Name;
+    std::string m_HelpString;
     SOURCESDK::CS2::CCmd * m_Cmd = nullptr;
     CommandCallbackRs m_Callback;
     void * m_p_user_data;

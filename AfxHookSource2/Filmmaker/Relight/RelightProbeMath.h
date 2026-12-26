@@ -141,12 +141,42 @@ inline float GiRecordRange(const LightRecord& r) {
     if(!(r[35]>0))return std::numeric_limits<float>::infinity();
     return r[37]<0?(std::max)(0.f,-r[36]/r[37]):std::numeric_limits<float>::infinity();
 }
+// Spatial hash of only the fields that affect brick membership in BinGiLights.
+// Color/intensity/sky/sun-angle edits leave brick membership identical, avoiding CPU rebinning
+// and GPU buffer churn on slider drags.
+inline uint64_t GiLightSpatialKey(const std::vector<LightRecord>& records,const GiRegion& region) {
+    uint64_t hash=1469598103934665603ull;
+    auto add=[&](const void* p,size_t bytes){const auto* b=static_cast<const unsigned char*>(p);
+        for(size_t i=0;i<bytes;++i)hash=(hash^b[i])*1099511628211ull;};
+    add(&region.low,sizeof(region.low));add(&region.size,sizeof(region.size));
+    const uint64_t count=records.size();add(&count,sizeof(count));
+    for(const auto& r:records){
+        const bool fixture=r[80]>0;add(&fixture,sizeof(fixture));
+        if(fixture){add(r.data(),16*sizeof(float));}
+        else{
+            const bool local=r[35]>0;add(&local,sizeof(local));
+            if(local){
+                add(&r[32],3*sizeof(float));add(&r[36],2*sizeof(float));
+                // Include perspective face projection rows when present so cube-face cone bounds track changes.
+                const bool hasPersp=r[12]!=0||r[13]!=0||r[14]!=0;add(&hasPersp,sizeof(hasPersp));
+                if(hasPersp){add(&r[0],8*sizeof(float));add(&r[12],4*sizeof(float));}
+            }
+        }
+    }
+    return hash;
+}
 inline GiBricks BinGiLights(const std::vector<LightRecord>& records,const GiRegion& region) {
-    constexpr unsigned n=GiBrickResolution;const float brick=region.size/n;
-    std::vector<std::vector<uint32_t>> lists(n*n*n);
+    constexpr unsigned n=GiBrickResolution;constexpr size_t totalBricks=n*n*n;
+    const float brick=region.size/n;
+    const float pad=region.size/GiVoxelResolution;
+    const float low[3]{region.low.x,region.low.y,region.low.z};
+    struct Span {uint8_t lo[3],hi[3];bool active;};
+    std::vector<Span> spans(records.size());
+    std::vector<uint32_t> counts(totalBricks+1,0);
     for(uint32_t i=0;i<records.size();++i){
         const auto& r=records[i];const float range=GiRecordRange(r);
         unsigned lo[3]{0,0,0},hi[3]{n-1,n-1,n-1};
+        bool outside=false;
         if(r[80]>0){
             Environment::Matrix projection{},inverse{};std::copy_n(r.begin(),16,projection.begin());
             if(Environment::Inverse(projection,inverse)){
@@ -161,32 +191,65 @@ inline GiBricks BinGiLights(const std::vector<LightRecord>& records,const GiRegi
                     b={(std::max)(b.x,p.x),(std::max)(b.y,p.y),(std::max)(b.z,p.z)};
                 }
                 // Injection biases a voxel receiver toward its normal.
-                const float pad=region.size/GiVoxelResolution;
-                const float low[3]{region.low.x,region.low.y,region.low.z},min[3]{a.x-pad,a.y-pad,a.z-pad},max[3]{b.x+pad,b.y+pad,b.z+pad};
-                bool outside=false;
+                const float minB[3]{a.x-pad,a.y-pad,a.z-pad},maxB[3]{b.x+pad,b.y+pad,b.z+pad};
                 for(unsigned axis=0;axis<3;++axis){
-                    const float x=std::floor((min[axis]-low[axis])/brick),y=std::floor((max[axis]-low[axis])/brick);
+                    const float x=std::floor((minB[axis]-low[axis])/brick),y=std::floor((maxB[axis]-low[axis])/brick);
                     if(y<0||x>=float(n)){outside=true;break;}
                     lo[axis]=unsigned((std::max)(0.f,x));hi[axis]=unsigned((std::min)(float(n-1),y));
                 }
-                if(outside)continue;
             }
         }else if(std::isfinite(range)){
-            const float centre[3]{r[32],r[33],r[34]},low[3]{region.low.x,region.low.y,region.low.z};
-            bool outside=false;
-            for(unsigned axis=0;axis<3;++axis){
-                const float a=std::floor((centre[axis]-range-low[axis])/brick),b=std::floor((centre[axis]+range-low[axis])/brick);
+            const Vec3 c{r[32],r[33],r[34]};
+            float minB[3]{c.x-range,c.y-range,c.z-range};
+            float maxB[3]{c.x+range,c.y+range,c.z+range};
+            // A verified perspective shadow face only illuminates inside its 90-degree cone
+            // (mirrors LightClusterHull). Intersect its padded cone AABB with the range box so
+            // six face records do not over-bin every brick of the full sphere.
+            const Vec3 x{r[0],r[1],r[2]},y{r[4],r[5],r[6]},f{r[12],r[13],r[14]};
+            const float xx=Dot(x,x),yy=Dot(y,y),ff=Dot(f,f);
+            if(r[35]>0&&std::isfinite(xx+yy+ff)&&xx>=1e-4f&&yy>=1e-4f&&std::abs(ff-1)<=1e-4f&&
+               std::abs(Dot(x,y))<=1e-4f*std::sqrt(xx*yy)&&std::abs(Dot(x,f))<=1e-4f*std::sqrt(xx)&&
+               std::abs(Dot(y,f))<=1e-4f*std::sqrt(yy)&&std::abs(Dot(x,c)+r[3])<=.25f&&
+               std::abs(Dot(y,c)+r[7])<=.25f&&std::abs(Dot(f,c)+r[15])<=.25f){
+                const float cpad=1+range*.001f;
+                const Vec3 side=x*(1/xx),up=y*(1/yy),farCenter=c+f*(range+cpad);
+                Vec3 a=c-f*cpad,b=a;
+                for(unsigned corner=0;corner<4;++corner){
+                    const Vec3 p=farCenter+side*((corner&1)?range+3*cpad:-range-3*cpad)+up*((corner&2)?range+3*cpad:-range-3*cpad);
+                    a={(std::min)(a.x,p.x),(std::min)(a.y,p.y),(std::min)(a.z,p.z)};
+                    b={(std::max)(b.x,p.x),(std::max)(b.y,p.y),(std::max)(b.z,p.z)};
+                }
+                const float ca[3]{a.x-pad,a.y-pad,a.z-pad},cb[3]{b.x+pad,b.y+pad,b.z+pad};
+                for(unsigned axis=0;axis<3;++axis){
+                    minB[axis]=(std::max)(minB[axis],ca[axis]);
+                    maxB[axis]=(std::min)(maxB[axis],cb[axis]);
+                    if(minB[axis]>maxB[axis]){outside=true;break;}
+                }
+            }
+            if(!outside)for(unsigned axis=0;axis<3;++axis){
+                const float a=std::floor((minB[axis]-low[axis])/brick),b=std::floor((maxB[axis]-low[axis])/brick);
                 if(b<0||a>=float(n)){outside=true;break;}
                 lo[axis]=unsigned((std::max)(0.f,a));hi[axis]=unsigned((std::min)(float(n-1),b));
             }
-            if(outside)continue;
         }
+        if(outside){spans[i].active=false;continue;}
+        spans[i]={{uint8_t(lo[0]),uint8_t(lo[1]),uint8_t(lo[2])},{uint8_t(hi[0]),uint8_t(hi[1]),uint8_t(hi[2])},true};
         for(unsigned z=lo[2];z<=hi[2];++z)for(unsigned y=lo[1];y<=hi[1];++y)for(unsigned x=lo[0];x<=hi[0];++x)
-            lists[(z*n+y)*n+x].push_back(i);
+            ++counts[(z*n+y)*n+x];
     }
-    GiBricks out;out.offsets.reserve(lists.size()+1);out.offsets.push_back(0);
-    for(const auto& list:lists){out.records.insert(out.records.end(),list.begin(),list.end());out.offsets.push_back(uint32_t(out.records.size()));}
-    if(out.records.empty())out.records.push_back(0); // a structured buffer cannot be empty
+    GiBricks out;out.offsets.resize(totalBricks+1);
+    uint32_t running=0;
+    for(size_t b=0;b<totalBricks;++b){out.offsets[b]=running;running+=counts[b];}
+    out.offsets[totalBricks]=running;
+    out.records.resize(running?running:1u,0);
+    if(running){
+        std::copy(out.offsets.begin(),out.offsets.end(),counts.begin());
+        for(uint32_t i=0;i<records.size();++i){
+            const auto& s=spans[i];if(!s.active)continue;
+            for(unsigned z=s.lo[2];z<=s.hi[2];++z)for(unsigned y=s.lo[1];y<=s.hi[1];++y)for(unsigned x=s.lo[0];x<=s.hi[0];++x)
+                out.records[counts[(z*n+y)*n+x]++]=i;
+        }
+    }
     return out;
 }
 // Native clustered reflection record, cb3[25+9n .. 33+9n] (decoded from the shipped material

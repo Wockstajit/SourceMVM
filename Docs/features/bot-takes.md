@@ -66,8 +66,8 @@ The **Directing** group changes where a bot looks and where it goes. The recordi
 | Looks at: You | The bot keeps its head and gun on you. It still walks and shoots when you did |
 | Looks at: another take | The same, on that take's bot |
 | Looks at: The spot you look at now | Aims at the point under your crosshair at the moment you pick it |
-| Walks: After you, or another take | The bot follows on the leader's own trail, through the same doors and jumps, until you press Stop. It does not shoot while it follows |
-| Stays behind by | How far behind it walks, in game units |
+| Walks: After you, or another take | The bot comes along with the leader until you press Stop ([how](#bots-that-come-along)) |
+| Stays behind by | About how far from the leader its place is, in game units |
 | Change its walk | Opens Scene in **Walk** mode with this walk drawn on the ground |
 | Straighten | Removes every change to the walk |
 
@@ -77,11 +77,32 @@ second at most, so the inspector warns when a part of the line needs more: the b
 catches up. Click a dot to select a point, **Remove point** takes it out, and Esc cancels a drag.
 **Done, back to my view** goes back to your own eyes and opens Bots again.
 
-A follower that meets its leader head on stops and lets them pass, then falls in behind. If its leader's
-take is deleted while it plays, it goes back to its own recording.
-
 **Show walk paths** (Playback) draws every bot's walk on the ground while the menu is open or while you fly:
 in the tool's free camera, or in the game's `noclip`. On foot the lines are gone, and a recording never has them.
+
+### Bots that come along
+
+A bot added with **Add a bot that follows you**, or told to walk after someone, fills the scene like a
+teammate would. Several of them spread out around the leader, each in its own place, and look around.
+
+- **Their own routes.** While the leader keeps running, a bot guesses where they are heading and takes
+  another way there, or looks into a place beside the way, holds it for a few seconds and comes back. With
+  three or more bots, one always stays with the leader. The routes run over the map's nav mesh, so a map
+  without one has none.
+- **How far they spread** (0 to 3000 units, 1000 by default) is how far from the leader's way such a route
+  may go. At 0 they stay near the leader. A bot that gets further away turns back by the shortest way. Nobody
+  runs faster than the leader, so one that is still 500 units past the limit goes on from a place on the
+  leader's way that is out of the leader's sight.
+- **They shoot at enemies they see**, after a moment to react, in bursts, with some error, and they step aside
+  and reload. They hold fire while somebody they are not aiming at is in the line of fire.
+- **Following bots do damage** is off by default: their shots hurt nobody, and only you can hurt them. Turned
+  on, they deal and take damage like anyone. Bots that replay a take are not affected. If a game update
+  moves the damage function, followers hold fire until the toggle is on.
+
+Without room for its place, or on a map without collision data, a bot walks the leader's own trail through
+the same doors and jumps. If its leader's take is deleted while it plays, it goes back to its own
+recording. Bots that start on the same spot step apart. One added before the map's collision has loaded gets
+its spot when the pass starts, which waits for the collision (at most 10 seconds).
 
 ### Skins
 
@@ -172,6 +193,7 @@ Everything in the panel is `mirv_filmmaker takes ...`. `mirv_filmmaker takes hel
 | `status` | The match state, and each bot's health, position, gun, magazine, drift and deaths |
 | `trace on` | One line per bot command in the `mvm_debug` log, against the take |
 | `look <n> off\|you\|take <m>\|here`, `walk <n> off\|you\|take <m>`, `distance <n> <units>` | Directing, for take `n` |
+| `botspread <0-3000>`, `botdamage on\|off` | How far bots that come along may go on their own routes; whether their shots hurt |
 | `straighten <n>`, `paths on\|off` | Undo the changes to a walk; show the walks in the world |
 | `anim legs on\|off\|all\|status` | Alyx walking; `all` shows it in demos that are not takes too |
 | `demo [name]` | One pass as a GOTV demo |
@@ -184,6 +206,8 @@ Everything in the panel is `mirv_filmmaker takes ...`. `mirv_filmmaker takes hel
 | --- | --- |
 | `Filmmaker/Takes/TakesMath.h` | Engine-free: the command rewrite, the scene clock, the file format. `Automation/tests/takes-math-tests.cpp` |
 | `Filmmaker/Takes/TakesSteerMath.h` | Engine-free: steering a directed bot along a trail or a changed walk. Tested in the same file |
+| `Filmmaker/Takes/TakesCompanionMath.h` | Engine-free: where a bot that comes along stands, looks and how it fights. Tested in the same file |
+| `Filmmaker/Takes/TakesRouteMath.h` | Engine-free: its own routes over the nav mesh. Tested in the same file |
 | `Filmmaker/Takes/TakesServer.cpp` | The only door into `server.dll`: signatures, detours, entities |
 | `Filmmaker/Takes/Takes.cpp` | Recording, the pass state machine, objects, settings, commands, panel state |
 | `Filmmaker/Ui/Huds/TakesLineHud.cpp` | The status line at the top of the screen (native UI) |
@@ -201,13 +225,14 @@ would not let in, so `FPlayerCanRespawn` is asked first and a refused player kee
 is cleared, as the join code does. The round start time reads as now for that one call, because with players
 on both teams the check refuses anyone later than `mp_join_grace_time` into a round, and that cvar stops at 30.
 
-The three detours go in on first use, so a session that only watches demos never touches `server.dll`:
+The detours go in on first use, so a session that only watches demos never touches `server.dll`:
 
 | Function | Why |
 | --- | --- |
 | The `bot_mimic` check inside the bot's command builder | Replaces the bot's command for the tick |
 | `CCSPlayer_MovementServices` slot after a command runs | Records the player's command and where it left them |
 | `CCSBot::Update` | Skips the AI for performers |
+| `CBaseEntity::TakeDamage` (optional) | Drops the damage bots that come along deal, and what others deal to them |
 
 ### Traps worth knowing
 

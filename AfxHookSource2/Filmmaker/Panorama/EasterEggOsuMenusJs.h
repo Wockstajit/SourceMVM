@@ -90,7 +90,7 @@ R"EGJS(
     for (var omg = 0; omg < 3; omg++) { var gb = osuPanel(osuModsLayer, null); gb.style.borderRadius = '2px'; osuMdGroups.push({ bar: gb, name: osuDLabel(osuModsLayer) }); }
     var osuMdCircles = [];
     for (var omc = 0; omc < 12; omc++) osuMdCircles.push(osuHC(osuModsLayer));
-    var osuMdHint = osuDLabel(osuModsLayer), osuMdBack = osuFitLabel(osuModsLayer), osuMdCapF1 = osuCap(osuModsLayer), osuMdCapEsc = osuCap(osuModsLayer);
+    var osuMdHint = osuDLabel(osuModsLayer), osuMdBack = osuFitLabel(osuModsLayer), osuMdCapF1 = osuCap(osuModsLayer);
     var osuMdOpenAt = -1, osuMdWas = false;
 
     function osuDrawMods(t, sz) {
@@ -128,13 +128,12 @@ R"EGJS(
           label: M.a, ls: 46, name: OSU_MOD_NAMES[M.n] || M.n, ns: 19, sub: M.m.toFixed(2) + 'x', key: M.k, cmd: 'mod ' + M.a });
       }
       for (; used < osuMdCircles.length; used++) osuHCHide(osuMdCircles[used]);
-      // Footer row: the hint left, [F1] [esc] back to song select right (right edge 1800).
+      // Footer row: the hint left, [F1] back to song select right (right edge 1800).
       osuDText(osuMdHint, 120, 1006, 600, 26, T('click a circle or hit its key'), 16, '#ffffff73', 0);
       osuFs(osuMdBack.l, 16); oS(osuMdBack.l, 'color', '#ffffffcc'); oT(osuMdBack.l, T('back to song select'));
       var bw = osuFitWidth(osuMdBack, 150), bx = 1800 - bw;
       osuAt(osuMdBack.p, dX(bx), dY(1008));
-      var ew = osuCapDraw(osuMdCapEsc, bx - 10 - 34, 1005, 'esc', null, false);
-      osuCapDraw(osuMdCapF1, bx - 10 - ew - 8 - 30, 1005, 'F1', null, false);
+      osuCapDraw(osuMdCapF1, bx - 10 - 32, 1005, 'F1', null, false);
     }
 )EGJS"
 // Split: MSVC caps one raw string literal at ~16 KB (C2026); adjacent literals concatenate.
@@ -161,8 +160,7 @@ R"EGJS(
     }
     var osuOpSkinCap = osuFitLabel(osuOptLayer), osuOpSkin = osuDLabel(osuOptLayer), osuOpHint = osuDLabel(osuOptLayer);
     var osuOpDone = { p: osuPanel(osuOptLayer, '#ff5fc8') };
-    osuOpDone.l = osuAligned(osuOpDone.p, '#120a1c', 22, 'left', 'center');
-    osuOpDone.cap = osuCap(osuOptLayer);
+    osuOpDone.l = osuCentered(osuOpDone.p, '#120a1c', 22);
     var osuOpOpenAt = -1, osuOpWas = false;
     // Dial drag: press on a dial and drag -- up or right raises it, down or left lowers it, linearly
     // (400 design px sweep the whole range); shift is 5x finer. Per-frame deltas, so shift can change
@@ -241,13 +239,12 @@ R"EGJS(
       var kw = osuFitWidth(osuOpSkinCap, 40);
       osuDText(osuOpSkin, 120 + kw + 12, 958, 900, 30, opt.skin || T('built-in'), 20, '#ffffff', 0);
       osuDText(osuOpHint, 120, 988, 1400, 24, T('Drag a dial up or right to raise it (shift for fine). In game, scroll for volume (hover a meter to pick it); in song select, alt + scroll.'), 15, '#ffffff66', 0);
-      // Done: a pink pill, right edge 1800, top 962, 140 x 56, with a dark [esc] cap.
+      // Done: a pink pill, right edge 1800, top 962, 140 x 56.
       var dx0 = 1800 - 140, over = osuOver(dX(dx0), dY(962), dS(140), dS(56));
       osuBox(osuOpDone.p, dX(dx0), dY(962), dS(140), dS(56));
       oS(osuOpDone.p, 'borderRadius', oPx(dS(28)));
       oS(osuOpDone.p, 'backgroundColor', over ? '#ff7fd4' : '#ff5fc8');
-      osuBox(osuOpDone.l.p, dS(30), 0, dS(80), dS(56)); osuFs(osuOpDone.l.l, 22); oT(osuOpDone.l.l, T('done'));
-      osuCapDraw(osuOpDone.cap, dx0 + 140 - 16 - 34, 962 + 14, 'esc', null, true);
+      osuBox(osuOpDone.l.p, 0, 0, dS(140), dS(56)); osuFs(osuOpDone.l.l, 22); oT(osuOpDone.l.l, T('done'));
       osuHit(dX(dx0), dY(962), dS(140), dS(56), 'act options');
     }
 )EGJS"

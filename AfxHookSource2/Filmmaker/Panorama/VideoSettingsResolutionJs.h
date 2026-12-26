@@ -23,13 +23,15 @@ R"MVMRES(
   try { if (priorApi && priorApi.state) priorState = priorApi.state(); } catch (e) { priorState = null; }
   // An older instance may still have a scheduled tick in a live-edited Panorama context.
   // Neutralize that closure before replacing it so it cannot keep re-injecting stale panels.
-  if (priorApi) { priorApi.tick = function () {}; priorApi.setPresets = function () {}; }
+  if (priorApi) { priorApi.dead = true; priorApi.tick = function () {}; priorApi.setPresets = function () {}; priorApi.onPresets = function () {}; }
 
-  var api = {};
+  var api = { dead: false };
   var presets = (priorState && priorState.presets) ? priorState.presets.slice(0) : [];
   var popup = null;
   var fitMode = 'exact';
   var widthField = null, heightField = null, preview = null, errorLabel = null, presetList = null, applyButton = null;
+  var cachedResolution = null, cachedActionRow = null, cachedActionStatus = null, cachedActionCaption = null;
+  var lastStatusText = null, lastCaptionText = null;
   var activeCustom = (priorState && priorState.active) || null;
   var ratios = [
     ['9:16',T('Vertical (mobile)'),9/16], ['4:5',T('Portrait (social)'),4/5],
@@ -49,6 +51,7 @@ R"MVMRES(
     return panel;
   }
   function find(id) { try { return root().FindChildTraverse(id); } catch (e) { return null; } }
+  function valid(p) { try { return !!p && (!p.IsValid || p.IsValid()); } catch (e) { return false; } }
   function send(command) { try { GameInterfaceAPI.ConsoleCommand(command); } catch (e) {} }
   function even(value) { var n = 2 * Math.floor(value / 2 + 0.5); return n < 2 ? 2 : n; }
   function validSize(width, height) { return width >= 640 && height >= 360 && width <= 16384 && height <= 16384; }
@@ -132,21 +135,31 @@ R"MVMRES(
   }
 
   function paintAction() {
-    var status = find('MvmResolutionActionStatus');
+    var status = valid(cachedActionStatus) ? cachedActionStatus : (cachedActionStatus = find('MvmResolutionActionStatus'));
     if (!status) return;
-    status.text = activeCustom
+    var nextStatus = activeCustom
       ? activeCustom.width + ' × ' + activeCustom.height + ' · ' + aspectText(activeCustom.width, activeCustom.height, false)
       : '';
-    status.style.color = TK.acc;
-    var caption = find('MvmResolutionActionCaption');
-    if (caption) caption.text = activeCustom ? T('EDIT CUSTOM…') : T('SET CUSTOM…');
+    if (nextStatus !== lastStatusText) {
+      lastStatusText = nextStatus;
+      status.text = nextStatus;
+      status.style.color = TK.acc;
+    }
+    var caption = valid(cachedActionCaption) ? cachedActionCaption : (cachedActionCaption = find('MvmResolutionActionCaption'));
+    if (caption) {
+      var nextCaption = activeCustom ? T('EDIT CUSTOM…') : T('SET CUSTOM…');
+      if (nextCaption !== lastCaptionText) { lastCaptionText = nextCaption; caption.text = nextCaption; }
+    }
   }
   function ensureActionRow(resolution) {
     var nativeRow = resolution.GetParent(), list = nativeRow && nativeRow.GetParent();
     if (!nativeRow || !list) return;
-    var row = find('MvmResolutionActionRow');
+    var row = valid(cachedActionRow) ? cachedActionRow : (cachedActionRow = find('MvmResolutionActionRow'));
     if (!row || row.__mvmStale) {
       row = $.CreatePanel('Panel', list, 'MvmResolutionActionRow', {});
+      cachedActionRow = row;
+      cachedActionStatus = null; cachedActionCaption = null;
+      lastStatusText = null; lastCaptionText = null;
       row.AddClass('SettingsMenuDropdownContainer');
       row.style.flowChildren = 'right';
       var title = mvmLabel(row, 'MvmResolutionActionTitle', {});
@@ -460,14 +473,47 @@ R"MVMRES(
     renderPresets();
     api.tick();
   };
+  api.onPresets = function () {
+    try { api.setPresets($.GetContextPanel().GetAttributeString('mvmvidrespresets', '')); } catch (e) {}
+  };
   api.version = 3;
   api.rev = $.MvmI18n.rev;
   api.state = function () { return { active: activeCustom, presets: presets }; };
   api.open = openPopup;
-  api.tick = function () { var resolution = find('ResolutionEnum'); if (resolution) hookResolution(resolution); };
+  api.tick = function () {
+    var resolution = valid(cachedResolution) ? cachedResolution : (cachedResolution = find('ResolutionEnum'));
+    if (resolution) { hookResolution(resolution); return true; }
+    return false;
+  };
   $.MvmResolutionSettings = api;
-  api.tick();
-  (function repeat() { api.tick(); try { $.Schedule(0.35, repeat); } catch (e) {} })();
+
+  var menuShown = true;
+  try {
+    var initMap = GameStateAPI.GetMapBSPName() || '';
+    var initPaused = $.GetContextPanel().BHasClass('MainMenuRootPanel--PauseMenuMode');
+    if (initMap && initMap.charAt(0) !== '<' && !initPaused) menuShown = false;
+  } catch (e) {}
+  var scheduled = false;
+  function repeat() {
+    scheduled = false;
+    if (api.dead || !menuShown) return;
+    var active = api.tick();
+    scheduled = true;
+    try { $.Schedule(active ? 0.35 : 0.6, repeat); } catch (e) { scheduled = false; }
+  }
+  function wake() {
+    if (api.dead) return;
+    menuShown = true;
+    if (!scheduled) { scheduled = true; try { $.Schedule(0.05, repeat); } catch (e) { scheduled = false; } }
+  }
+  function sleep() { menuShown = false; }
+  try {
+    $.RegisterForUnhandledEvent('CSGOShowMainMenu', wake);
+    $.RegisterForUnhandledEvent('CSGOShowPauseMenu', wake);
+    $.RegisterForUnhandledEvent('CSGOHideMainMenu', sleep);
+    $.RegisterForUnhandledEvent('CSGOHidePauseMenu', sleep);
+  } catch (e) {}
+  if (menuShown) repeat();
 })();
 )MVMRES";
 

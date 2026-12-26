@@ -21,6 +21,7 @@ Texture2D<float4> rawVisibility:register(t1);
 Texture2D<float4> preparedPositions:register(t3);
 cbuffer Sky:register(b1) {
     row_major float4x4 skyMatrix[SKY_DIRECTIONS];
+    float4 skyDirBias[SKY_DIRECTIONS]; // xyz = -normalize(skyMatrix[i][2].xyz), w = length(skyMatrix[i][2].xyz) * skyParams.w
     float4 skyParams; // enabled, strength, normal offset (units), depth bias (units)
 }
 Texture2DArray<float> skyMaps:register(t2);
@@ -40,8 +41,8 @@ float SkyVisibilityAt(float3 p,float3 n) {
     float radius=skyParams.z*SKY_SOFT_TEXELS;
     float sum=0,weight=0;
     [loop]for(uint i=0;i<SKY_DIRECTIONS;++i){
-        float3 depthAxis=skyMatrix[i][2].xyz;float3 toSky=-normalize(depthAxis);
-        float w=max(0,dot(n,toSky))+.02;float bias=length(depthAxis)*skyParams.w;float visible=0,covered=0;
+        float4 dirBias=skyDirBias[i];
+        float w=max(0,dot(n,dirBias.xyz))+.02;float bias=dirBias.w;float visible=0,covered=0;
         // A lookup that leaves the map's coverage says nothing: the others decide. Only a receiver
         // with every lookup outside is open sky.
         [unroll]for(uint t=0;t<4;++t){

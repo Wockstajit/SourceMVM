@@ -49,6 +49,8 @@ void  CameraBridge_SetFreeCamSlow(bool slow);
 
 // Current (post-override) camera FOV, for the HUD readout.
 float CameraBridge_GetGameCameraFov();
+// The game itself is zooming this frame (a scope), whatever FOV of ours is on top.
+bool CameraBridge_GameIsZoomed();
 
 // Read the current (post-override) camera pose. Used by the camera-marker system
 // to snapshot the free cam when placing / repositioning a marker. Angles are

@@ -38,13 +38,18 @@ short PanoramaBridge::MakeSymbol(const char* name) const {
 	return makeSymbol(*m_engine, 0, name);
 }
 
-std::string PanoramaBridge::GetAttributeString(void* uiPanel, short symbol, const char* defaultValue) const {
+const char* PanoramaBridge::GetAttributeCString(void* uiPanel, short symbol, const char* defaultValue) const {
+	const char* fallback = defaultValue ? defaultValue : "";
 	if (EngineQuitting() || !uiPanel || CS2::PanoramaUIPanel::getAttributeString == 0)
-		return defaultValue ? defaultValue : "";
+		return fallback;
 	typedef const char* (__fastcall* getAttributeString_t)(void* panel, short attr, const char* def);
 	const auto fn = *(getAttributeString_t*)(*(unsigned char**)uiPanel + CS2::PanoramaUIPanel::getAttributeString);
-	const char* v = fn(uiPanel, symbol, defaultValue ? defaultValue : "");
-	return v ? std::string(v) : std::string();
+	const char* v = fn(uiPanel, symbol, fallback);
+	return v ? v : "";
+}
+
+std::string PanoramaBridge::GetAttributeString(void* uiPanel, short symbol, const char* defaultValue) const {
+	return std::string(GetAttributeCString(uiPanel, symbol, defaultValue));
 }
 
 void PanoramaBridge::SetAttributeString(void* uiPanel, short symbol, const char* value) const {

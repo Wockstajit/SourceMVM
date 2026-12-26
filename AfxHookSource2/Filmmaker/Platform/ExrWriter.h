@@ -11,11 +11,23 @@
 // apart. Alpha is dropped. Rows are written top-down (INCREASING_Y line order).
 
 #include <cstdint>
+#include <vector>
 
 namespace Filmmaker {
+
+// Reusable scratch buffers for multi-frame EXR sequences so each frame makes zero heap
+// allocations. Pass one thread-local / worker-owned instance across frames.
+struct ExrWriterScratch {
+	std::vector<uint8_t> fileBuf;
+	std::vector<uint16_t> plane;
+};
 
 // Writes `path` (UTF-16, overwritten). Returns false on any I/O failure.
 bool ExrWriteHalfRgba(const wchar_t* path, const uint16_t* rgbaHalf, int width, int height,
 	int rowPitchBytes);
+
+// Same output, reusing caller-owned scratch buffers across frames.
+bool ExrWriteHalfRgbaWithScratch(const wchar_t* path, const uint16_t* rgbaHalf, int width, int height,
+	int rowPitchBytes, ExrWriterScratch& scratch);
 
 } // namespace Filmmaker

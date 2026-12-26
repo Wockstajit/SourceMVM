@@ -50,7 +50,7 @@ async function findCs2Processes(exec = defaultExec) {
 // true when nothing blocks installing; otherwise the sentence the launcher shows.
 function installBlocker({ launching, launchedPid, found }) {
   if (launching) return 'CS2 is being launched. Close it once it has started.';
-  const ids = found.ids || [];
+  const ids = Array.isArray(found.ids) ? [...found.ids] : [];
   if (launchedPid && !ids.includes(launchedPid)) ids.unshift(launchedPid);
   if (ids.length) {
     const which = ids.length === 1 ? `cs2.exe (PID ${ids[0]}) is` : `cs2.exe (PIDs ${ids.join(', ')}) are`;

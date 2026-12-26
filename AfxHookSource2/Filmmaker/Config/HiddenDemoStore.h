@@ -13,6 +13,7 @@
 // different list with a different lifetime.
 
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace Filmmaker {
@@ -47,6 +48,7 @@ private:
 	std::wstring FilePath() const;
 
 	std::vector<std::wstring> m_paths;
+	std::unordered_set<std::wstring> m_keys;
 };
 
 } // namespace Filmmaker

@@ -3,6 +3,7 @@
 #include "EffectNodes.h"
 
 #include "../Debug/GpuPassProfiler.h"
+#include "../Render/PostPassShared.h"
 #include "../Render/WorldDepthExtentMath.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentMath.h"
@@ -46,6 +47,10 @@ cbuffer NodeConstants : register(b0) {
     float4 pmOthers[16];
     float4 smokes[8];    // the smoke grenades: center xyz, radius
     int4   smokeInfo;    // smoke count, 0, 0, 0
+    float4 aux0;         // CPU-precomputed per-frame uniform terms (Sway/ABC/CameraShake/FilmDamage)
+    float4 aux1;
+    float4 aux2;
+    float4 aux3;
 };
 
 Texture2D<float4> colorIn : register(t0);
@@ -86,9 +91,15 @@ float RawDepth(int2 p) {
 #endif
 }
 
+// Below 100% render scale one depth texel covers several pixels. Its depth is exact only at its own
+// centre, so points are built there, and neighbours are taken whole texels away (DepthStep): closer
+// ones would read the same texel again and draw stripes over every slanted surface.
+bool ScaledDepth() { return any(dims.zw < dims.xy - 0.5); }
+float2 DepthStep(float2 tx) { return ScaledDepth() ? max(round(tx * dims.zw), 1.0) / dims.zw : tx; }
 bool WorldAtUv(float2 uv, out float3 world) {
     world = cameraTime.xyz;
     int2 p = clamp(int2(uv * dims.zw), int2(0, 0), int2(dims.zw) - 1);
+    if (ScaledDepth()) uv = (float2(p) + 0.5) / dims.zw;
     float d = RawDepth(p);
     if (Reversed() ? d < 1e-7 : d > 0.9999999) return false;
     if (!Reversed() && d <= 0.100001) return false;
@@ -262,11 +273,16 @@ float TubeMask(float2 uv, float2 c, int mode, out float rimDist) {
     return 1.0 - smoothstep(R - 0.012, R + 0.004, r);
 }
 // Surface normal rebuilt from depth: the cross of the slopes to the right and down.
-float3 NormalAtUv(float2 uv, float2 tx) {
-    float3 c, x, y;
-    if (!WorldAtUv(uv, c) || !WorldAtUv(saturate(uv + float2(tx.x, 0)), x) || !WorldAtUv(saturate(uv + float2(0, tx.y)), y))
+float3 NormalFromCenter(bool okC, float3 c, float2 uv, float2 tx) {
+    float3 x, y;
+    tx = DepthStep(tx);
+    if (!okC || !WorldAtUv(saturate(uv + float2(tx.x, 0)), x) || !WorldAtUv(saturate(uv + float2(0, tx.y)), y))
         return float3(0, 0, 0);
     return normalize(cross(x - c, y - c) + 1e-6);
+}
+float3 NormalAtUv(float2 uv, float2 tx) {
+    float3 c;
+    return NormalFromCenter(WorldAtUv(uv, c), c, uv, tx);
 }
 // 1 on a player: through the world reference when the graph has one, else from the player capsules.
 float PeopleAt(float2 uv) {
@@ -402,7 +418,7 @@ float MaskPS(VsOut i) : SV_Target {
         if (p0.w > 0.5) m = 1.0 - m;
     } else if (type == 15) {
         // EdgeMask: where depth jumps (silhouettes, corners). threshold=p0.x, thickness=p0.y px, invert=p0.z
-        float2 tx = max(p0.y, 0.5) / max(dims.xy, float2(1.0, 1.0));
+        float2 tx = DepthStep(max(p0.y, 0.5) / max(dims.xy, float2(1.0, 1.0)));
         float dc = DistOrFar(i.uv);
         float gx = abs(DistOrFar(saturate(i.uv + float2(tx.x, 0))) - DistOrFar(saturate(i.uv - float2(tx.x, 0))));
         float gy = abs(DistOrFar(saturate(i.uv + float2(0, tx.y))) - DistOrFar(saturate(i.uv - float2(0, tx.y))));
@@ -468,7 +484,7 @@ float MaskPS(VsOut i) : SV_Target {
         // 4 edge-on), tolerance=p0.y, softness=p0.z, invert=p0.w. Normals rebuilt from depth.
         float3 w;
         if (WorldAtUv(i.uv, w)) {
-            float3 n = NormalAtUv(i.uv, 1.5 / max(dims.xy, float2(1.0, 1.0)));
+            float3 n = NormalFromCenter(true, w, i.uv, 1.5 / max(dims.xy, float2(1.0, 1.0)));
             if (dot(n, n) > 0.5) {
                 float3 toCam = normalize(cameraTime.xyz - w);
                 if (dot(n, toCam) < 0.0) n = -n;
@@ -509,6 +525,9 @@ float4 EffectPS(VsOut i) : SV_Target {
     float4 src = colorIn.SampleLevel(linearClamp, i.uv, 0);
     float m = camFwd.w > 0.5 ? maskA.SampleLevel(linearClamp, i.uv, 0) : 1.0;
     float3 outRgb = src.rgb;
+    float3 fx = src.rgb;
+    float mixv = -1.0;
+    float aspect = dims.x / max(dims.y, 1.0);
 
     if (type == 6) {
         // ColorGrade: sat=p0.x, contrast=p0.y, exp=p0.z, temp=p0.w, tint=p1.xyz, mix=p1.w
@@ -559,8 +578,9 @@ float4 EffectPS(VsOut i) : SV_Target {
             edge = smoothstep(p0.y * 0.5, max(p0.y, 0.05), grad);
         } else {
             float dc = CameraDistAtUv(i.uv);
-            float d0 = CameraDistAtUv(saturate(i.uv + float2(th, 0) * texel));
-            float d1 = CameraDistAtUv(saturate(i.uv + float2(0, th) * texel));
+            float2 st = DepthStep(th * texel);
+            float d0 = CameraDistAtUv(saturate(i.uv + float2(st.x, 0)));
+            float d1 = CameraDistAtUv(saturate(i.uv + float2(0, st.y)));
             float rel = (abs(d0 - dc) + abs(d1 - dc)) / max(dc, 20.0);
             edge = smoothstep(p0.y * 0.25, max(p0.y * 0.6, 0.05), rel);
         }
@@ -593,14 +613,10 @@ float4 EffectPS(VsOut i) : SV_Target {
         dcol.b = colorIn.SampleLevel(linearClamp, saturate(duv - dir), 0).b;
         outRgb = lerp(src.rgb, dcol, saturate(m * p1.y));
     }
-
     // The later effects: each sets `fx` and its mix; the mask and mix blend it over the input.
 )HLSL"
 R"HLSL(
-    float3 fx = src.rgb;
-    float mixv = -1.0;
-    float aspect = dims.x / max(dims.y, 1.0);
-    if (type == 19) {
+    else if (type == 19) {
         // Blur: radius=p0.x px, mix=p0.y
         fx = BlurAt(i.uv, p0.x); mixv = p0.y;
     } else if (type == 20) {
@@ -693,7 +709,7 @@ R"HLSL(
         // sway=p1.z, mix=p1.w
         float rt = RealTime();
         int scope = int(p1.y + 0.5);
-        float2 c = float2(0.5, 0.5) + (scope > 0 ? Sway(rt, p1.z) : float2(0, 0));
+        float2 c = float2(0.5, 0.5) + (scope > 0 ? aux0.xy : float2(0, 0));
         float rim = 0.0;
         float inScope = scope > 0 ? TubeMask(i.uv, c, 1, rim) : 1.0;
         // A microbolometer resolves little: a soft picture.
@@ -746,7 +762,7 @@ R"HLSL(
         // NightVision: gain=p0.x, scintillation=p0.y, halo=p0.z, tube=p0.w, phosphor=p1.x, sway=p1.y, mix=p1.z
         float rt = RealTime();
         int tube = int(p0.w + 0.5);
-        float2 c = float2(0.5, 0.5) + (tube > 0 ? Sway(rt, p1.y) : float2(0, 0));
+        float2 c = float2(0.5, 0.5) + (tube > 0 ? aux0.xy : float2(0, 0));
         float rim = 0.0;
         float inTube = tube > 0 ? TubeMask(i.uv, c, tube, rim) : 1.0;
         if (tube == 0) rim = length((i.uv - 0.5) * float2(aspect, 1.0)) / 0.9;
@@ -759,8 +775,8 @@ R"HLSL(
         // Bright sources bloom into wide halos.
         float halo = smoothstep(0.55, 1.0, Luma(BlurAt(suv, 10.0))) * 0.6 + smoothstep(0.45, 1.0, Luma(BlurAt(suv, 28.0))) * 0.7;
         v += halo * p0.z;
-        // Automatic brightness control breathing.
-        v *= 1.0 + 0.04 * (Noise3(float3(rt * 3.1, 0.0, 0.0)) - 0.5);
+        // Automatic brightness control breathing (CPU-precomputed in aux0.z).
+        v *= aux0.z;
         // Scintillation: per-pixel sparkle at about 60 Hz, strongest in the dark.
         float2 px = floor(i.uv * dims.xy);
         float f = floor(rt * 60.0);
@@ -829,7 +845,7 @@ R"HLSL(
     }
 )HLSL"
 R"HLSL(
-    if (type == 40) {
+    else if (type == 40) {
         // LensDistortion: distortion=p0.x, dispersion=p0.y, fit=p0.z, mix=p0.w
         float2 o = i.uv - 0.5;
         float r2 = dot(o * float2(aspect, 1.0), o * float2(aspect, 1.0)) / (aspect * aspect * 0.25 + 0.25);
@@ -917,14 +933,21 @@ R"HLSL(
     } else if (type == 46) {
         // Kuwahara: radius=p0.x px, mix=p0.y. Each pixel takes the mean of whichever of its four
         // quadrants varies least, so flat regions merge and edges stay: a painted look.
+        // Sample the 7x7 grid once (49 taps) and reuse shared center/axis taps across all 4 quadrants.
         float2 tx = max(p0.x, 1.0) / 3.0 / max(dims.xy, float2(1.0, 1.0));
+        float3 grid[7][7];
+        [unroll] for (int gy = 0; gy < 7; ++gy) {
+            [unroll] for (int gx = 0; gx < 7; ++gx)
+                grid[gy][gx] = colorIn.SampleLevel(linearClamp, saturate(i.uv + float2(gx - 3, gy - 3) * tx), 0).rgb;
+        }
         float best = 1e9;
         [unroll] for (int q = 0; q < 4; ++q) {
-            float2 sgn = float2((q & 1) ? 1.0 : -1.0, (q & 2) ? 1.0 : -1.0);
+            int ox = (q & 1) ? 3 : 0;
+            int oy = (q & 2) ? 3 : 0;
             float3 s1 = float3(0, 0, 0), s2 = float3(0, 0, 0);
             [unroll] for (int y = 0; y < 4; ++y) {
                 [unroll] for (int x = 0; x < 4; ++x) {
-                    float3 cc = colorIn.SampleLevel(linearClamp, saturate(i.uv + float2(x, y) * sgn * tx), 0).rgb;
+                    float3 cc = grid[oy + y][ox + x];
                     s1 += cc; s2 += cc * cc;
                 }
             }
@@ -936,10 +959,10 @@ R"HLSL(
     }
 )HLSL"
 R"HLSL(
-    if (type == 47) {
+    else if (type == 47) {
         // CelShade (a comic look like Borderlands): bands=p0.x, outline=p0.y px, outline strength=p0.z,
         // depth edges=p0.w, normal edges=p1.x, hatching=p1.y, saturation=p1.z, mix=p1.w
-        float2 tx = max(p0.y, 0.5) / max(dims.xy, float2(1.0, 1.0));
+        float2 tx = DepthStep(max(p0.y, 0.5) / max(dims.xy, float2(1.0, 1.0)));
         // Shading in flat bands; the colour kept and pushed more saturated, like comic print.
         float l = Luma(src.rgb);
         float bands = max(p0.x, 2.0);
@@ -948,15 +971,28 @@ R"HLSL(
         float lc = Luma(col);
         col = saturate(lerp(float3(lc, lc, lc), col, p1.z));
         // Ink where depth jumps (silhouettes) and where the surface turns (creases).
-        float dc = DistOrFar(i.uv);
-        float lap = abs(DistOrFar(saturate(i.uv - float2(tx.x, 0))) + DistOrFar(saturate(i.uv + float2(tx.x, 0)))
-                      + DistOrFar(saturate(i.uv - float2(0, tx.y))) + DistOrFar(saturate(i.uv + float2(0, tx.y))) - 4.0 * dc) / max(dc, 20.0);
+        // Reuse the 5 world-space samples across both depth Laplacian and normal crease tests.
+        float2 uvL = saturate(i.uv - float2(tx.x, 0)), uvR = saturate(i.uv + float2(tx.x, 0));
+        float2 uvU = saturate(i.uv - float2(0, tx.y)), uvD = saturate(i.uv + float2(0, tx.y));
+        float3 wC, wL, wR, wU, wD;
+        bool okC = WorldAtUv(i.uv, wC);
+        bool okL = WorldAtUv(uvL, wL), okR = WorldAtUv(uvR, wR);
+        bool okU = WorldAtUv(uvU, wU), okD = WorldAtUv(uvD, wD);
+        float dc = okC ? min(dot(wC - cameraTime.xyz, camFwd.xyz), 1e5) : 1e5;
+        float dL = okL ? min(dot(wL - cameraTime.xyz, camFwd.xyz), 1e5) : 1e5;
+        float dR = okR ? min(dot(wR - cameraTime.xyz, camFwd.xyz), 1e5) : 1e5;
+        float dU = okU ? min(dot(wU - cameraTime.xyz, camFwd.xyz), 1e5) : 1e5;
+        float dD = okD ? min(dot(wD - cameraTime.xyz, camFwd.xyz), 1e5) : 1e5;
+        float lap = abs(dL + dR + dU + dD - 4.0 * dc) / max(dc, 20.0);
         float edgeD = smoothstep(p0.w, p0.w * 2.0 + 0.001, lap);
         float2 ntx = 1.0 / max(dims.xy, float2(1.0, 1.0));
-        float3 nc = NormalAtUv(i.uv, ntx);
-        float crease = (1.0 - dot(NormalAtUv(saturate(i.uv - float2(tx.x, 0)), ntx), NormalAtUv(saturate(i.uv + float2(tx.x, 0)), ntx)))
-                     + (1.0 - dot(NormalAtUv(saturate(i.uv - float2(0, tx.y)), ntx), NormalAtUv(saturate(i.uv + float2(0, tx.y)), ntx)));
-        float edgeN = dot(nc, nc) < 0.5 ? 0.0 : smoothstep(p1.x, p1.x * 2.0 + 0.001, crease * 0.5);
+        float3 nc = NormalFromCenter(okC, wC, i.uv, ntx);
+        float edgeN = 0.0;
+        if (dot(nc, nc) >= 0.5) {
+            float crease = (1.0 - dot(NormalFromCenter(okL, wL, uvL, ntx), NormalFromCenter(okR, wR, uvR, ntx)))
+                         + (1.0 - dot(NormalFromCenter(okU, wU, uvU, ntx), NormalFromCenter(okD, wD, uvD, ntx)));
+            edgeN = smoothstep(p1.x, p1.x * 2.0 + 0.001, crease * 0.5);
+        }
         float ink = saturate(max(edgeD, edgeN) * p0.z);
         // Pen hatching in the darker bands: one diagonal, then a cross-hatch in the darkest.
         float2 px = i.uv * dims.xy;
@@ -985,21 +1021,19 @@ R"HLSL(
         mixv = p1.y;
     } else if (type == 49) {
         // FilmDamage: scratches=p0.x, dust=p0.y, flicker=p0.z, gate weave=p0.w, age=p1.x, mix=p1.y
-        float t = cameraTime.w, fr = floor(t * 24.0);
-        // Gate weave: the frame drifts by a pixel or a few.
-        float2 weave = (float2(Noise3(float3(t * 1.7, 0, 0)), Noise3(float3(0, t * 1.3, 2.0))) - 0.5) * p0.w * 6.0 / max(dims.xy, float2(1.0, 1.0));
-        float3 c = colorIn.SampleLevel(linearClamp, saturate(i.uv + weave), 0).rgb;
-        // Flicker: exposure wobbles frame to frame.
-        c *= 1.0 + (Hash21(float2(fr, 3.1)) - 0.5) * 0.25 * p0.z;
-        // Scratches: a few thin vertical lines that live for a while and drift.
+        // Gate weave, flicker and scratch positions are frame-uniform (CPU-precomputed in aux0..aux3).
+        float fr = floor(cameraTime.w * 24.0);
+        float3 c = colorIn.SampleLevel(linearClamp, saturate(i.uv + aux0.xy), 0).rgb;
+        c *= aux0.z;
+        float4 sc[3] = { aux1, aux2, aux3 };
         float scr = 0.0;
         [unroll] for (int k = 0; k < 3; ++k) {
-            float seed = floor(t * (0.8 + k * 0.37)) + k * 17.0;
-            float on = step(1.0 - p0.x * 0.8, Hash21(float2(seed, 1.0 + k)));
-            float x = Hash21(float2(seed, 5.0 + k)) + sin(t * 3.0 + k) * 0.002;
-            float w = 0.6 / max(dims.x, 1.0) * (1.0 + Hash21(float2(seed, 9.0)) * 1.5);
-            float ln = (1.0 - smoothstep(w * 0.5, w * 1.5, abs(i.uv.x - x))) * (0.6 + 0.4 * Noise3(float3(i.uv.y * 40.0, seed, 0)));
-            scr = max(scr, ln * on);
+            if (sc[k].y > 0.5) {
+                float w = sc[k].w;
+                float edgeW = 1.0 - smoothstep(w * 0.5, w * 1.5, abs(i.uv.x - sc[k].z));
+                if (edgeW > 0.0)
+                    scr = max(scr, edgeW * (0.6 + 0.4 * Noise3(float3(i.uv.y * 40.0, sc[k].x, 0))));
+            }
         }
         // Dust: dark specks that change every frame.
         float2 g = i.uv * float2(aspect, 1.0) * 60.0, cell = floor(g);
@@ -1076,7 +1110,7 @@ R"HLSL(
     }
 )HLSL"
 R"HLSL(
-    if (type == 58) {
+    else if (type == 58) {
         // Silhouette: colour=p0.xyz, detail=p0.w, rim=p1.x px, rim strength=p1.y, mix=p1.z.
         // A flat fill -- wire a Player Matte to the mask for solid-colour players -- with some of the
         // picture's own shading if asked, and a bright rim along the inside of the mask's edge.
@@ -1111,21 +1145,15 @@ R"HLSL(
         fx = lerp(src.rgb, float3(p0.w, p1.x, p1.y), bar); m = 1.0; mixv = p1.z;
     } else if (type == 60) {
         // CameraShake: amount=p0.x px, rotation=p0.y deg, speed=p0.z, zoom to hide edges=p0.w,
-        // motion blur=p1.x, mix=p1.y. A handheld drift on the demo clock, so a render repeats it.
-        float t = cameraTime.w * max(p0.z, 0.0), t2 = t - 0.04 * max(p0.z, 0.0);
-        float2 sh = float2(Fbm(float3(t, 1.3, 0.0)), Fbm(float3(4.7, t, 0.0))) - 0.5;
-        float2 sh2 = float2(Fbm(float3(t2, 1.3, 0.0)), Fbm(float3(4.7, t2, 0.0))) - 0.5;
-        float rot = (Fbm(float3(t * 0.8, 9.2, 0.0)) - 0.5) * radians(p0.y) * 2.0;
-        float2 px2uv = 2.0 * p0.x / max(dims.xy, float2(1.0, 1.0));
-        float2 off = sh * px2uv, vel = (sh - sh2) * px2uv * p1.x * 4.0;
-        float zoom = p0.w > 0.5 ? 1.0 + 2.0 * p0.x / max(dims.y, 1.0) + abs(radians(p0.y)) * 0.6 : 1.0;
-        float cs = cos(rot), sn = sin(rot);
+        // motion blur=p1.x, mix=p1.y. Frame-uniform Fbm offset/velocity/rotation precomputed on CPU.
+        float2 off = aux0.xy, vel = aux0.zw;
+        float cs = aux1.x, sn = aux1.y, zoom = aux1.z;
+        float2 d = (i.uv - 0.5) * float2(aspect, 1.0);
+        d = float2(cs * d.x - sn * d.y, sn * d.x + cs * d.y) / zoom;
+        float2 baseUv = 0.5 + d / float2(aspect, 1.0) + off;
         float3 acc = float3(0, 0, 0);
-        [unroll] for (int s = 0; s < 6; ++s) {
-            float2 d = (i.uv - 0.5) * float2(aspect, 1.0);
-            d = float2(cs * d.x - sn * d.y, sn * d.x + cs * d.y) / zoom;
-            acc += colorIn.SampleLevel(linearClamp, saturate(0.5 + d / float2(aspect, 1.0) + off + vel * (float(s) / 5.0 - 0.5)), 0).rgb;
-        }
+        [unroll] for (int s = 0; s < 6; ++s)
+            acc += colorIn.SampleLevel(linearClamp, saturate(baseUv + vel * (float(s) / 5.0 - 0.5)), 0).rgb;
         fx = acc / 6.0; mixv = p1.y;
     } else if (type == 61) {
         // Warp: mode=p0.x (0 ripple, 1 swirl, 2 wave, 3 bulge, 4 pinch), strength=p0.y, radius=p0.z,
@@ -1181,7 +1209,7 @@ R"HLSL(
     }
 )HLSL"
 R"HLSL(
-    if (type == 65) {
+    else if (type == 65) {
         // ColorRamp: palette=p0.x, offset=p0.y, contrast=p0.z, reverse=p0.w, mix=p1.x (Blender's
         // Color Ramp on the picture's brightness).
         float t = (Luma(src.rgb) - 0.5) * p0.z + 0.5 + p0.y;
@@ -1193,12 +1221,13 @@ R"HLSL(
         float2 tx = max(p0.x, 0.0) / max(dims.xy, float2(1.0, 1.0));
         int blades = int(p0.w + 0.5);
         float rotA = radians(p1.x), seg = 6.2831853 / max(float(blades), 3.0);
+        float cosHalfSeg = cos(seg * 0.5);
         float3 acc = float3(0, 0, 0);
         float wsum = 0.0;
         [loop] for (int k = 0; k < 48; ++k) {
             float rr = sqrt((float(k) + 0.5) / 48.0), ang = float(k) * 2.39996323;
             float edge = 1.0;
-            if (blades >= 3) edge = cos(seg * 0.5) / cos(fmod(ang - rotA + 100.0 * seg, seg) - seg * 0.5);
+            if (blades >= 3) edge = cosHalfSeg / cos(fmod(ang - rotA + 100.0 * seg, seg) - seg * 0.5);
             float3 cc = colorIn.SampleLevel(linearClamp, saturate(i.uv + float2(cos(ang), sin(ang)) * rr * edge * tx), 0).rgb;
             float hl = smoothstep(p0.y, 1.0, Luma(cc));
             float w = 1.0 + p0.z * hl * hl * 4.0;
@@ -1272,7 +1301,7 @@ R"HLSL(
     }
 )HLSL"
 R"HLSL(
-    if (type == 70) {
+    else if (type == 70) {
         // Watercolor: radius=p0.x px, edge darkening=p0.y, paper=p0.z, bleed=p0.w, saturation=p1.x, mix=p1.y.
         // Soft, wobbling washes with flattened tones, pigment pooling where the tone changes, and a
         // cold-pressed paper grain that shows white in the lightest washes.
@@ -1314,8 +1343,9 @@ R"HLSL(
         // LensFlare: source=p0.xy, intensity=p0.z, ghosts=p0.w, streak=p1.x, warmth=p1.y,
         // hide when blocked=p1.z, mix=p1.w. A core and glow at the source, an anamorphic streak,
         // ghosts along the line through the centre and a halo ring.
+        // Source visibility is evaluated once into a 1x1 target (LensFlareVisPS) bound at slot t6.
         float2 pos = p0.xy, dv = (i.uv - pos) * float2(aspect, 1.0);
-        float vis = p1.z > 0.5 ? smoothstep(0.45, 0.9, Luma(BlurAt(pos, 6.0))) : 1.0;
+        float vis = p1.z > 0.5 ? history.Load(int3(0, 0, 0)).r : 1.0;
         float3 tint = lerp(float3(0.7, 0.85, 1.1), float3(1.15, 0.85, 0.6), saturate(p1.y * 0.5 + 0.5));
         float d = length(dv);
         float3 add = tint * (exp(-d * 9.0) * 0.9 + exp(-d * 30.0) * 1.5);
@@ -1363,6 +1393,11 @@ R"HLSL(
     return float4(outRgb, 1.0);
 }
 
+// ---- LensFlare 1x1 Visibility Prepass ----
+float LensFlareVisPS(VsOut i) : SV_Target {
+    return smoothstep(0.45, 0.9, Luma(BlurAt(p0.xy, 6.0)));
+}
+
 // ---- Final Output Mix Pass ----
 float4 OutputPS(VsOut i) : SV_Target {
     float3 a = origColor.SampleLevel(linearClamp, i.uv, 0).rgb;
@@ -1390,17 +1425,99 @@ struct Constants {
 	float pmOthers[16][4];
 	float smokes[8][4];
 	int smokeInfo[4];
+	float aux0[4];
+	float aux1[4];
+	float aux2[4];
+	float aux3[4];
 };
 static_assert(sizeof(Constants) % 16 == 0, "cb alignment");
 
+float CpuFrac(float x) { return x - std::floor(x); }
+float CpuLerp(float a, float b, float t) { return a + (b - a) * t; }
+float CpuHash21(float px, float py) {
+	px = CpuFrac(px * 123.34f);
+	py = CpuFrac(py * 456.21f);
+	const float d = px * (px + 45.32f) + py * (py + 45.32f);
+	px += d; py += d;
+	return CpuFrac(px * py);
+}
+float CpuNoise3(float px, float py, float pz) {
+	const float ix = std::floor(px), iy = std::floor(py), iz = std::floor(pz);
+	float fx = px - ix, fy = py - iy, fz = pz - iz;
+	fx = fx * fx * (3.0f - 2.0f * fx);
+	fy = fy * fy * (3.0f - 2.0f * fy);
+	fz = fz * fz * (3.0f - 2.0f * fz);
+	const float z0 = iz * 17.0f, z1 = z0 + 17.0f;
+	const float a = CpuLerp(
+		CpuLerp(CpuHash21(ix + z0, iy + z0), CpuHash21(ix + 1.0f + z0, iy + z0), fx),
+		CpuLerp(CpuHash21(ix + z0, iy + 1.0f + z0), CpuHash21(ix + 1.0f + z0, iy + 1.0f + z0), fx), fy);
+	const float c = CpuLerp(
+		CpuLerp(CpuHash21(ix + z1, iy + z1), CpuHash21(ix + 1.0f + z1, iy + z1), fx),
+		CpuLerp(CpuHash21(ix + z1, iy + 1.0f + z1), CpuHash21(ix + 1.0f + z1, iy + 1.0f + z1), fx), fy);
+	return CpuLerp(a, c, fz);
+}
+float CpuFbm(float px, float py, float pz) {
+	float v = 0.0f, amp = 0.5f;
+	for (int o = 0; o < 4; ++o) {
+		v += CpuNoise3(px, py, pz) * amp;
+		const float nx = (px * 0.8f - py * 0.6f) * 2.03f + 11.7f;
+		const float ny = (px * 0.6f + py * 0.8f) * 2.03f + 11.7f;
+		const float nz = pz * 2.03f + 11.7f;
+		px = nx; py = ny; pz = nz;
+		amp *= 0.5f;
+	}
+	return v / 0.9375f;
+}
+void CpuSway(float t, float amount, float& sx, float& sy) {
+	sx = (CpuNoise3(t * 0.31f, 1.7f, 0.0f) - 0.5f) + (CpuNoise3(t * 2.3f, 9.1f, 0.0f) - 0.5f) * 0.12f;
+	sy = (CpuNoise3(4.2f, t * 0.27f, 0.0f) - 0.5f) + (CpuNoise3(3.3f, t * 2.1f, 0.0f) - 0.5f) * 0.12f;
+	sx *= 0.05f * amount;
+	sy *= 0.05f * amount;
+}
+
 struct Blobs {
-	ComPtr<ID3DBlob> vs, maskPS[2], effectPS[2], outputPS;
+	ComPtr<ID3DBlob> vs, maskPS[2], effectPS[2], outputPS, flareVisPS;
 	bool ok = false;
 };
 std::mutex g_blobLock;
 std::shared_ptr<const Blobs> g_blobs;
 std::atomic<bool> g_compileStarted{ false };
-std::thread g_compiler;
+std::atomic<bool> g_compilerDone{ false };
+std::atomic<bool> g_compilerPendingJoin{ false };
+std::atomic<DWORD> g_renderThreadId{ 0 };
+std::atomic<bool> g_hasTargets{ false };
+
+void CompileAll();
+
+struct CompilerThread {
+	std::mutex lock;
+	std::thread thread;
+	void Start() {
+		std::lock_guard<std::mutex> g(lock);
+		if (!thread.joinable()) {
+			g_compilerPendingJoin.store(true, std::memory_order_release);
+			thread = std::thread(CompileAll);
+		}
+	}
+	void Join(bool wait) {
+		if (!wait && !g_compilerPendingJoin.load(std::memory_order_acquire)) return;
+		if (!wait && !g_compilerDone.load(std::memory_order_acquire)) return;
+		std::lock_guard<std::mutex> g(lock);
+		if (!thread.joinable()) {
+			g_compilerPendingJoin.store(false, std::memory_order_release);
+			return;
+		}
+		if (!wait && !g_compilerDone.load(std::memory_order_acquire)) return;
+		thread.join();
+		g_compilerPendingJoin.store(false, std::memory_order_release);
+	}
+	~CompilerThread() {
+		if (thread.joinable()) {
+			if (g_compilerDone.load(std::memory_order_acquire)) thread.join();
+			else thread.detach();
+		}
+	}
+} g_compiler;
 
 struct RtSurface {
 	ComPtr<ID3D11Texture2D> tex;
@@ -1410,7 +1527,8 @@ struct RtSurface {
 	DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
 
 	void Reset() { rtv.Reset(); srv.Reset(); tex.Reset(); w = h = 0; fmt = DXGI_FORMAT_UNKNOWN; }
-	bool Ensure(ID3D11Device* dev, UINT width, UINT height, DXGI_FORMAT format) {
+	bool Ensure(ID3D11Device* dev, UINT width, UINT height, DXGI_FORMAT format, bool* recreated = nullptr) {
+		if (recreated) *recreated = false;
 		if (tex && w == width && h == height && fmt == format) return true;
 		Reset();
 		RenderPrivateTextureScope priv;
@@ -1425,6 +1543,7 @@ struct RtSurface {
 			return false;
 		}
 		w = width; h = height; fmt = format;
+		if (recreated) *recreated = true;
 		return true;
 	}
 };
@@ -1433,66 +1552,58 @@ struct Gpu {
 	ComPtr<ID3D11Device> device;
 	ComPtr<ID3D11DeviceContext> ctx;
 	ComPtr<ID3D11VertexShader> vs;
-	ComPtr<ID3D11PixelShader> maskPS[2], effectPS[2], outputPS;
+	ComPtr<ID3D11PixelShader> maskPS[2], effectPS[2], outputPS, flareVisPS;
 	ComPtr<ID3D11Buffer> cb;
 	ComPtr<ID3D11SamplerState> sampler;
 	ComPtr<ID3D11RasterizerState> raster;
 	ComPtr<ID3D11DepthStencilState> dsOff;
 	ComPtr<ID3D11BlendState> blendOpaque;
 
-	RtSurface orig, ping[2], masks[kMaskSlots];
+	RtSurface ping[2], masks[kMaskSlots], flareVis;
 	// Frames kept for Echo Trails (a trail buffer, ping-ponged) and Stop Motion (the held frame),
-	// one slot per node, freed when its node leaves the plan.
+	// one slot per node, freed when its node leaves the plan or when Effect Nodes goes idle.
 	struct HistorySlot {
 		RtSurface buf[2];
 		int nodeId = -1, key = -1, cur = 0;
 		bool valid = false, used = false;
 		double bucket = -1e300, lastDemo = -1e300;
+		void Release() {
+			buf[0].Reset(); buf[1].Reset();
+			nodeId = -1; key = -1; cur = 0;
+			valid = false; used = false;
+			bucket = -1e300; lastDemo = -1e300;
+		}
 	} history[8];
 	double lastDemoTime = -1e300;
-	ComPtr<ID3D11Texture2D> depthCopy;
-	ComPtr<ID3D11ShaderResourceView> depthSrv;
-	D3D11_TEXTURE2D_DESC depthDesc{};
 	bool failed = false;
 } g_gpu;
 
-DXGI_FORMAT TypedColorFormat(DXGI_FORMAT f) {
-	switch (f) {
-	case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
-	case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
-	case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
-	case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
-	case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-	default: return f;
+void UpdateHasTargetsFlag() {
+	bool any = g_gpu.ping[0].tex || g_gpu.ping[1].tex || g_gpu.flareVis.tex;
+	for (int m = 0; m < kMaskSlots && !any; ++m) any = g_gpu.masks[m].tex != nullptr;
+	for (const auto& h : g_gpu.history) {
+		if (any) break;
+		any = h.buf[0].tex || h.buf[1].tex;
 	}
+	g_hasTargets.store(any, std::memory_order_release);
 }
 
-DXGI_FORMAT DepthSrvFormat(DXGI_FORMAT f) {
-	switch (f) {
-	case DXGI_FORMAT_D24_UNORM_S8_UINT:
-	case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-	case DXGI_FORMAT_D32_FLOAT:
-	case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
-	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-	case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-	case DXGI_FORMAT_D16_UNORM:
-	case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_UNORM;
-	default: return DXGI_FORMAT_UNKNOWN;
-	}
+void ReleaseTargets() {
+	g_gpu.ping[0].Reset();
+	g_gpu.ping[1].Reset();
+	g_gpu.flareVis.Reset();
+	for (int m = 0; m < kMaskSlots; ++m) g_gpu.masks[m].Reset();
+	for (auto& h : g_gpu.history) h.Release();
+	g_hasTargets.store(false, std::memory_order_release);
 }
 
-DXGI_FORMAT DepthTypelessFormat(DXGI_FORMAT f) {
-	switch (f) {
-	case DXGI_FORMAT_D24_UNORM_S8_UINT:
-	case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_R24G8_TYPELESS;
-	case DXGI_FORMAT_D32_FLOAT:
-	case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_TYPELESS;
-	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-	case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_R32G8X24_TYPELESS;
-	case DXGI_FORMAT_D16_UNORM:
-	case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_TYPELESS;
-	default: return DXGI_FORMAT_UNKNOWN;
-	}
+void OnIdleCheck() {
+	if (g_compilerPendingJoin.load(std::memory_order_acquire) && g_compilerDone.load(std::memory_order_acquire))
+		g_compiler.Join(false);
+	if (!g_hasTargets.load(std::memory_order_acquire)) return;
+	const DWORD rtid = g_renderThreadId.load(std::memory_order_relaxed);
+	if (rtid == 0 || GetCurrentThreadId() != rtid) return;
+	ReleaseTargets();
 }
 
 void CompileAll() {
@@ -1501,17 +1612,22 @@ void CompileAll() {
 	const D3D_SHADER_MACRO s0[] = { { "DEPTH_MS", "0" }, { nullptr, nullptr } };
 	const D3D_SHADER_MACRO s1[] = { { "DEPTH_MS", "1" }, { nullptr, nullptr } };
 	const size_t n = sizeof(kShader) - 1;
-	b->ok = SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "VS", "vs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, &b->vs, &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "MaskPS", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, &b->maskPS[0], &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s1, "MaskPS", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, &b->maskPS[1], &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "EffectPS", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, &b->effectPS[0], &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s1, "EffectPS", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, &b->effectPS[1], &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "OutputPS", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, &b->outputPS, &err));
+	const UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+	b->ok = SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "VS", "vs_5_0", flags, &b->vs, &err))
+		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "MaskPS", "ps_5_0", flags, &b->maskPS[0], &err))
+		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s1, "MaskPS", "ps_5_0", flags, &b->maskPS[1], &err))
+		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "EffectPS", "ps_5_0", flags, &b->effectPS[0], &err))
+		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s1, "EffectPS", "ps_5_0", flags, &b->effectPS[1], &err))
+		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "OutputPS", "ps_5_0", flags, &b->outputPS, &err))
+		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "LensFlareVisPS", "ps_5_0", flags, &b->flareVisPS, &err));
 	if (!b->ok)
 		MvmDebugLog_LinefAlways("effectnodes", "shader compile failed: %s",
 			err ? static_cast<const char*>(err->GetBufferPointer()) : "compiler unavailable");
-	std::lock_guard<std::mutex> lock(g_blobLock);
-	g_blobs = b;
+	{
+		std::lock_guard<std::mutex> lock(g_blobLock);
+		g_blobs = b;
+	}
+	g_compilerDone.store(true, std::memory_order_release);
 }
 
 bool EnsureShaders() {
@@ -1520,6 +1636,7 @@ bool EnsureShaders() {
 	std::shared_ptr<const Blobs> b;
 	{ std::lock_guard<std::mutex> lock(g_blobLock); b = g_blobs; }
 	if (!b) return false;
+	g_compiler.Join(false);
 	if (!b->ok) { g_gpu.failed = true; return false; }
 
 	RenderPrivateTextureScope priv;
@@ -1529,7 +1646,8 @@ bool EnsureShaders() {
 		&& SUCCEEDED(d->CreatePixelShader(b->maskPS[1]->GetBufferPointer(), b->maskPS[1]->GetBufferSize(), nullptr, &g_gpu.maskPS[1]))
 		&& SUCCEEDED(d->CreatePixelShader(b->effectPS[0]->GetBufferPointer(), b->effectPS[0]->GetBufferSize(), nullptr, &g_gpu.effectPS[0]))
 		&& SUCCEEDED(d->CreatePixelShader(b->effectPS[1]->GetBufferPointer(), b->effectPS[1]->GetBufferSize(), nullptr, &g_gpu.effectPS[1]))
-		&& SUCCEEDED(d->CreatePixelShader(b->outputPS->GetBufferPointer(), b->outputPS->GetBufferSize(), nullptr, &g_gpu.outputPS));
+		&& SUCCEEDED(d->CreatePixelShader(b->outputPS->GetBufferPointer(), b->outputPS->GetBufferSize(), nullptr, &g_gpu.outputPS))
+		&& SUCCEEDED(d->CreatePixelShader(b->flareVisPS->GetBufferPointer(), b->flareVisPS->GetBufferSize(), nullptr, &g_gpu.flareVisPS));
 	if (!ok) { g_gpu.failed = true; return false; }
 
 	D3D11_BUFFER_DESC cbd{}; cbd.ByteWidth = sizeof(Constants); cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -1546,34 +1664,6 @@ bool EnsureShaders() {
 	return g_gpu.cb && g_gpu.sampler && g_gpu.raster && g_gpu.dsOff && g_gpu.blendOpaque;
 }
 
-bool EnsureDepthCopy(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* dsv, bool& isMsaa, UINT& w, UINT& h) {
-	if (!dsv) return false;
-	ComPtr<ID3D11Resource> res; dsv->GetResource(&res);
-	ComPtr<ID3D11Texture2D> tex; if (!res || FAILED(res.As(&tex))) return false;
-	D3D11_TEXTURE2D_DESC d{}; tex->GetDesc(&d);
-	const DXGI_FORMAT typeless = DepthTypelessFormat(d.Format);
-	const DXGI_FORMAT srvFmt = DepthSrvFormat(d.Format);
-	if (typeless == DXGI_FORMAT_UNKNOWN || srvFmt == DXGI_FORMAT_UNKNOWN) return false;
-	isMsaa = d.SampleDesc.Count > 1;
-	w = d.Width; h = d.Height;
-	if (!g_gpu.depthCopy || g_gpu.depthDesc.Width != d.Width || g_gpu.depthDesc.Height != d.Height
-		|| g_gpu.depthDesc.Format != typeless || g_gpu.depthDesc.SampleDesc.Count != d.SampleDesc.Count) {
-		RenderPrivateTextureScope priv;
-		g_gpu.depthCopy.Reset(); g_gpu.depthSrv.Reset();
-		D3D11_TEXTURE2D_DESC td = d;
-		td.Format = typeless; td.BindFlags = D3D11_BIND_SHADER_RESOURCE; td.Usage = D3D11_USAGE_DEFAULT; td.CPUAccessFlags = 0; td.MiscFlags = 0;
-		D3D11_SHADER_RESOURCE_VIEW_DESC sd{}; sd.Format = srvFmt;
-		sd.ViewDimension = isMsaa ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
-		if (!isMsaa) sd.Texture2D.MipLevels = 1;
-		if (FAILED(g_gpu.device->CreateTexture2D(&td, nullptr, &g_gpu.depthCopy))
-			|| FAILED(g_gpu.device->CreateShaderResourceView(g_gpu.depthCopy.Get(), &sd, &g_gpu.depthSrv)))
-			return false;
-		g_gpu.depthDesc = td;
-	}
-	ctx->CopyResource(g_gpu.depthCopy.Get(), tex.Get());
-	return true;
-}
-
 } // namespace
 
 void BeginDevice(ID3D11Device* device) {
@@ -1582,13 +1672,16 @@ void BeginDevice(ID3D11Device* device) {
 	g_gpu.device = device;
 	g_gpu.failed = false;
 	device->CreateDeferredContext(0, &g_gpu.ctx);
-	if (!g_compileStarted.exchange(true)) {
-		g_compiler = std::thread(CompileAll);
-		g_compiler.detach();
-	}
+	SetIdleReleaseHook(&OnIdleCheck);
+	if (!g_compileStarted.exchange(true))
+		g_compiler.Start();
 }
 
 void EndDevice() {
+	SetIdleReleaseHook(nullptr);
+	g_compiler.Join(true);
+	g_renderThreadId.store(0, std::memory_order_relaxed);
+	g_hasTargets.store(false, std::memory_order_release);
 	g_gpu = {};
 }
 
@@ -1607,17 +1700,22 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 	const float camera[3], const float forward[3],
 	float depthMin, float depthMax, double demoTime,
 	int historyKey) {
+	g_renderThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
 	// mvm_debug: why a frame drew nothing, or that it ran, at most every 2 s.
 	static double s_probeAt = 0.0;
-	const auto probe = [&](const char* what) {
-		if (!MvmDebugLog_Active()) return;
+	const auto shouldProbe = [&]() -> bool {
+		if (!MvmDebugLog_Active()) return false;
 		const double now = (double)GetTickCount64() / 1000.0;
-		if (now - s_probeAt < 2.0) return;
+		if (now - s_probeAt < 2.0) return false;
 		s_probeAt = now;
+		return true;
+	};
+	const auto probe = [&](const char* what) {
+		if (!shouldProbe()) return;
 		MvmDebugLog_Linef("effectnodes", "render %s: active=%d target=%p depth=%p w2c=%p ctx=%p", what, Active() ? 1 : 0,
 			(void*)target, (void*)depth, (void*)worldToClip, (void*)g_gpu.ctx.Get());
 	};
-	if (!Active() || !immediate || !target || !depth || !worldToClip || !g_gpu.ctx) {
+	if (!Active() || !immediate || !target || !g_gpu.ctx) {
 		probe("skipped (inputs)");
 		return false;
 	}
@@ -1626,52 +1724,75 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 		return false;
 	}
 
-	const CompiledPlan plan = SnapshotPlan();
-	if (!plan.enabled || plan.steps.empty()) {
-		probe(plan.enabled ? "skipped (no steps)" : "skipped (plan off)");
+	const auto plan = SnapshotPlanPtr();
+	if (!plan || !plan->enabled || plan->steps.empty() || plan->effectCount <= 0) {
+		ReleaseTargets();
+		probe((plan && plan->enabled) ? "skipped (no steps)" : "skipped (plan off)");
+		return false;
+	}
+	if (plan->needsDepth && (!depth || !worldToClip)) {
+		probe("skipped (depth inputs)");
 		return false;
 	}
 
-	ComPtr<ID3D11Resource> res; target->GetResource(&res);
-	ComPtr<ID3D11Texture2D> src; if (!res || FAILED(res.As(&src))) return false;
-	D3D11_TEXTURE2D_DESC sd{}; src->GetDesc(&sd);
-	D3D11_RENDER_TARGET_VIEW_DESC rtvd{}; target->GetDesc(&rtvd);
-	const DXGI_FORMAT colorFmt = TypedColorFormat(rtvd.Format != DXGI_FORMAT_UNKNOWN ? rtvd.Format : sd.Format);
+	ComPtr<ID3D11Texture2D> src;
+	D3D11_TEXTURE2D_DESC sd{};
+	DXGI_FORMAT colorFmt = DXGI_FORMAT_UNKNOWN;
+	if (!PostPassShared::ResolveTargetInfo(target, &src, sd, colorFmt) || !src) return false;
 	const UINT W = sd.Width, H = sd.Height;
 
-	if (!g_gpu.orig.Ensure(g_gpu.device.Get(), W, H, colorFmt)
-		|| !g_gpu.ping[0].Ensure(g_gpu.device.Get(), W, H, colorFmt)
-		|| !g_gpu.ping[1].Ensure(g_gpu.device.Get(), W, H, colorFmt))
+	int lastEffectIdx = -1;
+	for (int idx = (int)plan->steps.size() - 1; idx >= 0; --idx) {
+		if (IsEffectNode(plan->steps[idx].type)) { lastEffectIdx = idx; break; }
+	}
+	if (lastEffectIdx < 0) { ReleaseTargets(); return false; }
+	const bool lastEffectIsStopMotion = plan->steps[lastEffectIdx].type == NodeType::StopMotion;
+	const bool directToTarget = (plan->masterMix >= 0.9999f) && !lastEffectIsStopMotion;
+	const int neededPings = directToTarget ? std::min(plan->effectCount - 1, 2) : std::min(plan->effectCount, 2);
+	for (int i = 0; i < 2; ++i) {
+		if (i < neededPings) {
+			if (!g_gpu.ping[i].Ensure(g_gpu.device.Get(), W, H, colorFmt)) { UpdateHasTargetsFlag(); return false; }
+		} else {
+			g_gpu.ping[i].Reset();
+		}
+	}
+	for (int m = 0; m < kMaskSlots; ++m) {
+		if (m <= plan->maxMaskSlot) {
+			if (!g_gpu.masks[m].Ensure(g_gpu.device.Get(), W, H, DXGI_FORMAT_R8_UNORM)) { UpdateHasTargetsFlag(); return false; }
+		} else {
+			g_gpu.masks[m].Reset();
+		}
+	}
+	UpdateHasTargetsFlag();
+
+	// Acquire shared colour & (only when needed) depth copies on the immediate context before recording.
+	PostPassShared::ColorCopyView colorCopy{};
+	if (!PostPassShared::AcquireColorCopyFromTexture(g_gpu.device.Get(), immediate, src.Get(), sd, colorFmt, colorCopy, /*needMips=*/false)) {
+		probe("skipped (color copy)");
 		return false;
-	for (int m = 0; m < kMaskSlots; ++m)
-		if (!g_gpu.masks[m].Ensure(g_gpu.device.Get(), W, H, DXGI_FORMAT_R8_UNORM)) return false;
+	}
+	PostPassShared::DepthCopyView depthCopy{};
+	if (plan->needsDepth) {
+		if (!PostPassShared::AcquireDepthCopy(g_gpu.device.Get(), immediate, depth, depthCopy)) {
+			probe("skipped (depth copy)");
+			return false;
+		}
+	}
+	if (shouldProbe()) {
+		MvmDebugLog_Linef("effectnodes", "render runs %zu steps %ux%u: active=1 target=%p depth=%p w2c=%p ctx=%p",
+			plan->steps.size(), W, H, (void*)target, (void*)depth, (void*)worldToClip, (void*)g_gpu.ctx.Get());
+	}
+
+	Environment::Matrix inv{};
+	if (plan->needsDepth && worldToClip) {
+		Environment::Matrix vp{};
+		std::memcpy(vp.data(), worldToClip, sizeof(float) * 16);
+		Environment::Inverse(vp, inv);
+	}
+	const bool reversed = projection && projection[10] < 0.0f;
+	const PlayerMatte::RenderSnapshot pm = plan->needsPlayerMatte ? RenderPlayerMatte_Snapshot() : PlayerMatte::RenderSnapshot{};
 
 	auto* c = g_gpu.ctx.Get();
-	bool isMsaa = false;
-	UINT dw = W, dh = H;
-	if (!EnsureDepthCopy(c, depth, isMsaa, dw, dh)) {
-		ComPtr<ID3D11CommandList> drop; c->FinishCommandList(FALSE, &drop);
-		probe("skipped (depth copy)");
-		return false;
-	}
-	if (MvmDebugLog_Active()) {
-		const std::string why = "runs " + std::to_string(plan.steps.size()) + " steps " + std::to_string(W) + "x" + std::to_string(H);
-		probe(why.c_str());
-	}
-
-	if (sd.SampleDesc.Count > 1) {
-		c->ResolveSubresource(g_gpu.orig.tex.Get(), 0, src.Get(), 0, colorFmt);
-	} else {
-		c->CopyResource(g_gpu.orig.tex.Get(), src.Get());
-	}
-	c->CopyResource(g_gpu.ping[0].tex.Get(), g_gpu.orig.tex.Get());
-
-	Environment::Matrix vp{}, inv{};
-	std::memcpy(vp.data(), worldToClip, sizeof(float) * 16);
-	Environment::Inverse(vp, inv);
-	const bool reversed = projection && projection[10] < 0.0f;
-	const auto pm = RenderPlayerMatte_Snapshot();
-
 	D3D11_VIEWPORT vpRect{}; vpRect.Width = (float)W; vpRect.Height = (float)H; vpRect.MaxDepth = 1.0f;
 	c->RSSetViewports(1, &vpRect);
 	c->RSSetState(g_gpu.raster.Get());
@@ -1683,21 +1804,28 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 	c->VSSetShader(g_gpu.vs.Get(), nullptr, 0);
 	ID3D11SamplerState* smps[1] = { g_gpu.sampler.Get() };
 	c->PSSetSamplers(0, 1, smps);
+	ID3D11Buffer* cbs[1] = { g_gpu.cb.Get() };
+	c->PSSetConstantBuffers(0, 1, cbs);
 
-	const int msIdx = isMsaa ? 1 : 0;
-	int curPing = 0;
+	const int msIdx = (plan->needsDepth && depthCopy.isMsaa) ? 1 : 0;
+	int curPing = -1;
+	ID3D11ShaderResourceView* curColorSrv = colorCopy.srv;
 
 	Constants baseCb{};
 	std::memcpy(baseCb.invViewProj, inv.data(), sizeof(float) * 16);
 	Environment::Matrix refVp{}, refInv{};
-	if (worldDepthSrv && refWorldToClip) {
+	if (plan->needsWorldDepthRef && worldDepthSrv && refWorldToClip) {
 		std::memcpy(refVp.data(), refWorldToClip, sizeof(float) * 16);
 		if (!Environment::Inverse(refVp, refInv)) worldDepthSrv = nullptr;
-	} else worldDepthSrv = nullptr;
+	} else {
+		worldDepthSrv = nullptr;
+	}
 	std::memcpy(baseCb.refViewProj, refVp.data(), sizeof(float) * 16);
 	std::memcpy(baseCb.refInvViewProj, refInv.data(), sizeof(float) * 16);
 	baseCb.refInfo[0] = refDepthMin; baseCb.refInfo[1] = refDepthMax;
 	baseCb.dims[0] = (float)W; baseCb.dims[1] = (float)H;
+	const UINT dw = plan->needsDepth ? depthCopy.width : W;
+	const UINT dh = plan->needsDepth ? depthCopy.height : H;
 	const DepthExtent used = UsedDepthExtent(dw, dh, g_worldViewport);
 	baseCb.dims[2] = used.width; baseCb.dims[3] = used.height;
 	baseCb.depthInfo[0] = depthMin; baseCb.depthInfo[1] = depthMax;
@@ -1718,21 +1846,25 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 	baseCb.camFwd[0] = forward ? forward[0] : 1.0f;
 	baseCb.camFwd[1] = forward ? forward[1] : 0.0f;
 	baseCb.camFwd[2] = forward ? forward[2] : 0.0f;
-	baseCb.pmCounts[0] = pm.hasTarget ? 1 : 0;
-	baseCb.pmCounts[1] = pm.targetBoneCount;
-	baseCb.pmCounts[2] = pm.otherCount;
-	for (int k = 0; k < 4; ++k) {
-		baseCb.pmBounds[k] = pm.targetBoundsCenter[k];
-		baseCb.pmCapsule[k] = pm.targetCapsule[k];
-	}
-	for (int i = 0; i < 16; ++i) {
+	if (plan->needsPlayerMatte) {
+		baseCb.pmCounts[0] = pm.hasTarget ? 1 : 0;
+		baseCb.pmCounts[1] = pm.targetBoneCount;
+		baseCb.pmCounts[2] = pm.otherCount;
 		for (int k = 0; k < 4; ++k) {
-			baseCb.pmBones[i][k] = pm.targetBones[i][k];
-			baseCb.pmOthers[i][k] = pm.otherCapsules[i][k];
+			baseCb.pmBounds[k] = pm.targetBoundsCenter[k];
+			baseCb.pmCapsule[k] = pm.targetCapsule[k];
+		}
+		for (int i = 0; i < 16; ++i) {
+			for (int k = 0; k < 4; ++k) {
+				baseCb.pmBones[i][k] = pm.targetBones[i][k];
+				baseCb.pmOthers[i][k] = pm.otherCapsules[i][k];
+			}
 		}
 	}
-	baseCb.smokeInfo[0] = g_smokeCount;
-	std::memcpy(baseCb.smokes, g_smokes, sizeof(g_smokes));
+	if (plan->needsSmokes) {
+		baseCb.smokeInfo[0] = g_smokeCount;
+		std::memcpy(baseCb.smokes, g_smokes, sizeof(g_smokes));
+	}
 
 	ID3D11ShaderResourceView* nullSrvs[7] = {};
 
@@ -1744,47 +1876,103 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 	// A slot whose render stopped happening (a finished job's extra render) is freed once its
 	// demo time falls behind.
 	for (auto& h : g_gpu.history) {
-		if (h.nodeId >= 0 && std::fabs(demoTime - h.lastDemo) > 2.0) { h.nodeId = -1; h.key = -1; h.valid = false; }
+		if (h.nodeId >= 0 && std::fabs(demoTime - h.lastDemo) > 2.0) h.Release();
 		if (h.key == historyKey) h.used = false;
 	}
-	auto historyFor = [&](int nodeId) -> Gpu::HistorySlot* {
+	auto historyFor = [&](int nodeId, bool needTwoBuffers) -> Gpu::HistorySlot* {
 		Gpu::HistorySlot* slot = nullptr;
 		for (auto& h : g_gpu.history) if (h.nodeId == nodeId && h.key == historyKey) { slot = &h; break; }
 		if (!slot) for (auto& h : g_gpu.history) if (h.nodeId < 0) { slot = &h; slot->nodeId = nodeId; slot->key = historyKey; slot->valid = false; break; }
 		if (!slot) return nullptr;   // more such nodes than slots: the rest pass the picture through
-		if (!slot->buf[0].Ensure(g_gpu.device.Get(), W, H, colorFmt) || !slot->buf[1].Ensure(g_gpu.device.Get(), W, H, colorFmt)) {
+		bool rec0 = false, rec1 = false;
+		if (!slot->buf[0].Ensure(g_gpu.device.Get(), W, H, colorFmt, &rec0)) {
 			slot->valid = false;
 			return nullptr;
 		}
+		if (needTwoBuffers) {
+			if (!slot->buf[1].Ensure(g_gpu.device.Get(), W, H, colorFmt, &rec1)) {
+				slot->valid = false;
+				return nullptr;
+			}
+		} else {
+			slot->buf[1].Reset();
+		}
+		if (rec0 || rec1) slot->valid = false;
 		slot->used = true; slot->lastDemo = demoTime;
 		return slot;
 	};
 	ID3D11RenderTargetView* nullRt[1] = {};
+	bool usedFlareVis = false;
 
-	for (const CompiledStep& st : plan.steps) {
+	for (int stepIdx = 0; stepIdx < (int)plan->steps.size(); ++stepIdx) {
+		const CompiledStep& st = plan->steps[stepIdx];
 		Constants cb = baseCb;
 		cb.stepInfo[0] = (float)(int)st.type;
 		cb.camFwd[3] = st.maskSlotA >= 0 ? 1.0f : 0.0f;
 		cb.stepInfo[1] = st.maskSlotB >= 0 ? 1.0f : 0.0f;
-		cb.stepInfo[2] = plan.masterMix;
+		cb.stepInfo[2] = plan->masterMix;
 		for (int k = 0; k < 4; ++k) {
 			cb.p0[k] = st.p[k];
 			cb.p1[k] = st.p[k + 4];
 		}
-		c->UpdateSubresource(g_gpu.cb.Get(), 0, nullptr, &cb, 0, 0);
-		ID3D11Buffer* cbs[1] = { g_gpu.cb.Get() };
-		c->PSSetConstantBuffers(0, 1, cbs);
+
+		// Precompute frame-uniform noise/trig constants on CPU for heavy procedural effects.
+		if (st.type == NodeType::Thermal) {
+			if (int(st.p[5] + 0.5f) > 0)
+				CpuSway(cb.stepInfo[3], st.p[6], cb.aux0[0], cb.aux0[1]);
+		} else if (st.type == NodeType::NightVision) {
+			if (int(st.p[3] + 0.5f) > 0)
+				CpuSway(cb.stepInfo[3], st.p[5], cb.aux0[0], cb.aux0[1]);
+			cb.aux0[2] = 1.0f + 0.04f * (CpuNoise3(cb.stepInfo[3] * 3.1f, 0.0f, 0.0f) - 0.5f);
+		} else if (st.type == NodeType::FilmDamage) {
+			const float t = cb.cameraTime[3];
+			const float fr = std::floor(t * 24.0f);
+			const float invW = 1.0f / std::max((float)W, 1.0f);
+			const float invH = 1.0f / std::max((float)H, 1.0f);
+			cb.aux0[0] = (CpuNoise3(t * 1.7f, 0.0f, 0.0f) - 0.5f) * st.p[3] * 6.0f * invW;
+			cb.aux0[1] = (CpuNoise3(0.0f, t * 1.3f, 2.0f) - 0.5f) * st.p[3] * 6.0f * invH;
+			cb.aux0[2] = 1.0f + (CpuHash21(fr, 3.1f) - 0.5f) * 0.25f * st.p[2];
+			float* scAux[3] = { cb.aux1, cb.aux2, cb.aux3 };
+			for (int k = 0; k < 3; ++k) {
+				const float seed = std::floor(t * (0.8f + k * 0.37f)) + k * 17.0f;
+				const float on = (CpuHash21(seed, 1.0f + k) >= 1.0f - st.p[0] * 0.8f) ? 1.0f : 0.0f;
+				const float x = CpuHash21(seed, 5.0f + k) + std::sin(t * 3.0f + k) * 0.002f;
+				const float w = 0.6f * invW * (1.0f + CpuHash21(seed, 9.0f) * 1.5f);
+				scAux[k][0] = seed; scAux[k][1] = on; scAux[k][2] = x; scAux[k][3] = w;
+			}
+		} else if (st.type == NodeType::CameraShake) {
+			const float spd = std::max(st.p[2], 0.0f);
+			const float t = cb.cameraTime[3] * spd;
+			const float t2 = t - 0.04f * spd;
+			const float shx = CpuFbm(t, 1.3f, 0.0f) - 0.5f;
+			const float shy = CpuFbm(4.7f, t, 0.0f) - 0.5f;
+			const float sh2x = CpuFbm(t2, 1.3f, 0.0f) - 0.5f;
+			const float sh2y = CpuFbm(4.7f, t2, 0.0f) - 0.5f;
+			const float deg2rad = 3.14159265358979323846f / 180.0f;
+			const float rotRad = st.p[1] * deg2rad;
+			const float rot = (CpuFbm(t * 0.8f, 9.2f, 0.0f) - 0.5f) * rotRad * 2.0f;
+			const float px2uvX = 2.0f * st.p[0] / std::max((float)W, 1.0f);
+			const float px2uvY = 2.0f * st.p[0] / std::max((float)H, 1.0f);
+			cb.aux0[0] = shx * px2uvX;
+			cb.aux0[1] = shy * px2uvY;
+			cb.aux0[2] = (shx - sh2x) * px2uvX * st.p[4] * 4.0f;
+			cb.aux0[3] = (shy - sh2y) * px2uvY * st.p[4] * 4.0f;
+			cb.aux1[0] = std::cos(rot);
+			cb.aux1[1] = std::sin(rot);
+			cb.aux1[2] = st.p[3] > 0.5f ? (1.0f + 2.0f * st.p[0] / std::max((float)H, 1.0f) + std::fabs(rotRad) * 0.6f) : 1.0f;
+		}
 
 		ID3D11ShaderResourceView* srvs[6] = {
-			g_gpu.ping[curPing].srv.Get(),
-			g_gpu.depthSrv.Get(),
+			curColorSrv,
+			depthCopy.srv,
 			worldDepthSrv,
 			st.maskSlotA >= 0 ? g_gpu.masks[st.maskSlotA].srv.Get() : nullptr,
 			st.maskSlotB >= 0 ? g_gpu.masks[st.maskSlotB].srv.Get() : nullptr,
-			g_gpu.orig.srv.Get()
+			colorCopy.srv
 		};
 
 		if (IsMaskNode(st.type) && st.outMaskSlot >= 0 && st.outMaskSlot < kMaskSlots) {
+			c->UpdateSubresource(g_gpu.cb.Get(), 0, nullptr, &cb, 0, 0);
 			ID3D11RenderTargetView* rts[1] = { g_gpu.masks[st.outMaskSlot].rtv.Get() };
 			c->OMSetRenderTargets(1, rts, nullptr);
 			c->PSSetShader(g_gpu.maskPS[msIdx].Get(), nullptr, 0);
@@ -1793,7 +1981,9 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 			c->PSSetShaderResources(0, 7, nullSrvs);
 			c->OMSetRenderTargets(1, nullRt, nullptr);
 		} else if (IsEffectNode(st.type)) {
-			const int nextPing = 1 - curPing;
+			const bool isFinalDirect = directToTarget && (stepIdx == lastEffectIdx);
+			const int nextPing = (curPing < 0) ? 0 : (1 - curPing);
+			ID3D11RenderTargetView* dstRtv = isFinalDirect ? target : g_gpu.ping[nextPing].rtv.Get();
 			auto drawInto = [&](ID3D11RenderTargetView* rtv, const Constants& k, ID3D11ShaderResourceView* hist) {
 				c->UpdateSubresource(g_gpu.cb.Get(), 0, nullptr, &k, 0, 0);
 				ID3D11RenderTargetView* rts[1] = { rtv };
@@ -1805,7 +1995,7 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 				c->PSSetShaderResources(0, 7, nullSrvs);
 				c->OMSetRenderTargets(1, nullRt, nullptr);
 			};
-			Gpu::HistorySlot* hs = NeedsHistory(st.type) ? historyFor(st.nodeId) : nullptr;
+			Gpu::HistorySlot* hs = NeedsHistory(st.type) ? historyFor(st.nodeId, st.type == NodeType::EchoTrails) : nullptr;
 			if (hs && st.type == NodeType::EchoTrails) {
 				// Pass 1: the new trail from the old one; pass 2: the picture with the trail on top.
 				Constants k = cb;
@@ -1814,7 +2004,7 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 				drawInto(hs->buf[next].rtv.Get(), k, hs->valid ? hs->buf[hs->cur].srv.Get() : nullptr);
 				hs->cur = next; hs->valid = true;
 				k.refInfo[2] = 1.0f; k.refInfo[3] = 1.0f;
-				drawInto(g_gpu.ping[nextPing].rtv.Get(), k, hs->buf[hs->cur].srv.Get());
+				drawInto(dstRtv, k, hs->buf[hs->cur].srv.Get());
 			} else if (hs && st.type == NodeType::StopMotion) {
 				// A new frame is captured when the demo clock enters the next step at this rate;
 				// in between the held one shows.
@@ -1822,40 +2012,64 @@ bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
 				const bool hold = hs->valid && bucket == hs->bucket;
 				Constants k = cb;
 				k.refInfo[2] = hold ? 1.0f : 0.0f; k.refInfo[3] = hs->valid ? 1.0f : 0.0f;
-				drawInto(g_gpu.ping[nextPing].rtv.Get(), k, hs->valid ? hs->buf[0].srv.Get() : nullptr);
+				drawInto(dstRtv, k, hs->valid ? hs->buf[0].srv.Get() : nullptr);
 				if (!hold) {
 					c->CopyResource(hs->buf[0].tex.Get(), g_gpu.ping[nextPing].tex.Get());
 					hs->valid = true; hs->bucket = bucket;
 				}
+			} else if (st.type == NodeType::LensFlare && st.p[6] > 0.5f) {
+				ID3D11ShaderResourceView* visSrv = nullptr;
+				if (g_gpu.flareVis.Ensure(g_gpu.device.Get(), 1, 1, DXGI_FORMAT_R16_FLOAT)) {
+					usedFlareVis = true;
+					c->UpdateSubresource(g_gpu.cb.Get(), 0, nullptr, &cb, 0, 0);
+					D3D11_VIEWPORT vp1{ 0, 0, 1.0f, 1.0f, 0.0f, 1.0f };
+					c->RSSetViewports(1, &vp1);
+					ID3D11RenderTargetView* visRt[1] = { g_gpu.flareVis.rtv.Get() };
+					c->OMSetRenderTargets(1, visRt, nullptr);
+					c->PSSetShader(g_gpu.flareVisPS.Get(), nullptr, 0);
+					c->PSSetShaderResources(0, 1, &srvs[0]);
+					c->Draw(3, 0);
+					c->PSSetShaderResources(0, 7, nullSrvs);
+					c->OMSetRenderTargets(1, nullRt, nullptr);
+					c->RSSetViewports(1, &vpRect);
+					visSrv = g_gpu.flareVis.srv.Get();
+				}
+				drawInto(dstRtv, cb, visSrv);
 			} else {
-				drawInto(g_gpu.ping[nextPing].rtv.Get(), cb, nullptr);
+				drawInto(dstRtv, cb, nullptr);
 			}
-			curPing = nextPing;
+			if (!isFinalDirect) {
+				curPing = nextPing;
+				curColorSrv = g_gpu.ping[curPing].srv.Get();
+			}
 		}
 	}
 
-	for (auto& h : g_gpu.history) if (h.key == historyKey && !h.used) { h.nodeId = -1; h.key = -1; h.valid = false; }
+	if (!usedFlareVis) g_gpu.flareVis.Reset();
+	for (auto& h : g_gpu.history) if (h.key == historyKey && !h.used) h.Release();
+	UpdateHasTargetsFlag();
 
-	// Final composite into the scene render target with masterMix.
-	Constants finalCb = baseCb;
-	finalCb.stepInfo[2] = plan.masterMix;
-	c->UpdateSubresource(g_gpu.cb.Get(), 0, nullptr, &finalCb, 0, 0);
-	ID3D11Buffer* cbs[1] = { g_gpu.cb.Get() };
-	c->PSSetConstantBuffers(0, 1, cbs);
-	ID3D11RenderTargetView* outRt[1] = { target };
-	c->OMSetRenderTargets(1, outRt, nullptr);
-	c->PSSetShader(g_gpu.outputPS.Get(), nullptr, 0);
-	ID3D11ShaderResourceView* outSrvs[6] = {
-		g_gpu.ping[curPing].srv.Get(), nullptr, nullptr, nullptr, nullptr, g_gpu.orig.srv.Get()
-	};
-	c->PSSetShaderResources(0, 6, outSrvs);
-	c->Draw(3, 0);
-	c->PSSetShaderResources(0, 6, nullSrvs);
-	c->OMSetRenderTargets(1, nullRt, nullptr);
+	// Final composite into the scene render target when masterMix < 1 (or StopMotion needed ping).
+	if (!directToTarget) {
+		Constants finalCb = baseCb;
+		finalCb.stepInfo[2] = plan->masterMix;
+		c->UpdateSubresource(g_gpu.cb.Get(), 0, nullptr, &finalCb, 0, 0);
+		ID3D11RenderTargetView* outRt[1] = { target };
+		c->OMSetRenderTargets(1, outRt, nullptr);
+		c->PSSetShader(g_gpu.outputPS.Get(), nullptr, 0);
+		ID3D11ShaderResourceView* outSrvs[6] = {
+			curColorSrv, nullptr, nullptr, nullptr, nullptr, colorCopy.srv
+		};
+		c->PSSetShaderResources(0, 6, outSrvs);
+		c->Draw(3, 0);
+		c->PSSetShaderResources(0, 6, nullSrvs);
+		c->OMSetRenderTargets(1, nullRt, nullptr);
+	}
 
 	ComPtr<ID3D11CommandList> cl;
 	if (FAILED(c->FinishCommandList(FALSE, &cl)) || !cl) return false;
 	{ GPU_PASS_SCOPE(immediate, "effect nodes"); immediate->ExecuteCommandList(cl.Get(), TRUE); }
+	PostPassShared::InvalidateSceneColor();
 	return true;
 }
 

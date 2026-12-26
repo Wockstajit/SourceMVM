@@ -4,14 +4,66 @@
 #include "Globals.h"
 #include "Filmmaker/World/WorldSchema.h" // World/Effects field resolution, before the map is cleared
 #include <winsock.h>
+#include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 ClientDllOffsets_t g_clientDllOffsets;
 
-// module name -> class name -> field name -> offset
-std::unordered_map<std::string, std::unordered_map<std::string, std::unordered_map<std::string, std::ptrdiff_t>>> g_SchemaSystemOffsets;
-std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> g_SchemaSystemClassSizes;
+namespace {
+
+struct SchemaFieldKey {
+	std::string_view cls;
+	std::string_view field;
+	bool operator==(const SchemaFieldKey& o) const noexcept {
+		return cls == o.cls && field == o.field;
+	}
+};
+
+struct SchemaFieldKeyHash {
+	size_t operator()(const SchemaFieldKey& k) const noexcept {
+		const size_t h1 = std::hash<std::string_view>{}(k.cls);
+		const size_t h2 = std::hash<std::string_view>{}(k.field);
+		return h1 ^ (h2 + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2));
+	}
+};
+
+// Zero-copy view into client.dll schema literals, cleared at the end of HookSchemaSystem.
+std::unordered_map<SchemaFieldKey, std::ptrdiff_t, SchemaFieldKeyHash> g_ClientFieldOffsets;
+std::unordered_map<std::string_view, uint32_t> g_ClientClassSizes;
+std::vector<const SDK::CSchemaClass*> g_ClientDeclaredClasses;
+
+bool IsValidAsciiName(const char* s, size_t& outLen) {
+	if (!s || !*s) return false;
+	size_t n = 0;
+	for (; s[n] != '\0'; ++n) {
+		if (!isascii(static_cast<unsigned char>(s[n]))) return false;
+	}
+	outLen = n;
+	return n > 0;
+}
+
+bool getOffsetFast(ptrdiff_t* offset, std::string_view moduleName, std::string_view className, std::string_view fieldName) {
+	if (moduleName != "client.dll" || g_ClientFieldOffsets.empty()) return false;
+	const auto it = g_ClientFieldOffsets.find(SchemaFieldKey{ className, fieldName });
+	if (it == g_ClientFieldOffsets.end()) return false;
+	*offset = it->second;
+	return true;
+}
+
+bool getClassSizeFast(uint32_t* size, std::string_view moduleName, std::string_view className) {
+	if (moduleName != "client.dll" || g_ClientClassSizes.empty()) return false;
+	const auto it = g_ClientClassSizes.find(className);
+	if (it == g_ClientClassSizes.end()) return false;
+	*size = it->second;
+	return true;
+}
+
+} // namespace
 
 void getOffsetsFromSchemaSystem(SDK::CSchemaSystem* pSchemaSystem)
 {
@@ -27,19 +79,24 @@ void getOffsetsFromSchemaSystem(SDK::CSchemaSystem* pSchemaSystem)
 			continue;
 		}
 
-		std::vector<SDK::CSchemaDeclaredClassEntry> declaredClassEntries(pSchemaScope->m_nNumDeclaredClasses);
-		memcpy(declaredClassEntries.data(), pSchemaScope->m_pDeclaredClasses, (pSchemaScope->m_nNumDeclaredClasses) * sizeof(SDK::CSchemaDeclaredClassEntry));
+		const uint16_t numClasses = pSchemaScope->m_nNumDeclaredClasses;
+		const SDK::CSchemaDeclaredClassEntry* declaredClassEntries = pSchemaScope->m_pDeclaredClasses;
 
-		for (uint16_t j = 0; j < pSchemaScope->m_nNumDeclaredClasses; ++j)
+		g_ClientClassSizes.reserve(g_ClientClassSizes.size() + numClasses);
+		g_ClientFieldOffsets.reserve(g_ClientFieldOffsets.size() + static_cast<size_t>(numClasses) * 8);
+		g_ClientDeclaredClasses.reserve(g_ClientDeclaredClasses.size() + numClasses);
+
+		for (uint16_t j = 0; j < numClasses; ++j)
 		{
 			SDK::CSchemaDeclaredClass* pDeclaredClass = declaredClassEntries[j].m_pDeclaredClass;
 			if (!pDeclaredClass) continue;
 
 			SDK::CSchemaClass* pClass = pDeclaredClass->m_Class;
-			if (!pClass) continue;
+			if (!pClass || !pClass->m_szName) continue;
 
-			const char* className = pClass->m_szName;
-			g_SchemaSystemClassSizes[pSchemaScope->m_szName][className] = pClass->m_nSize;
+			const std::string_view className(pClass->m_szName);
+			g_ClientClassSizes[className] = pClass->m_nSize;
+			g_ClientDeclaredClasses.push_back(pClass);
 
 			uintptr_t pClassFields = (uintptr_t)(pClass->m_pFields);
 			if (pClassFields)
@@ -49,83 +106,171 @@ void getOffsetsFromSchemaSystem(SDK::CSchemaSystem* pSchemaSystem)
 					SDK::CSchemaField* pField = (SDK::CSchemaField*)(pClassFields + sizeof(SDK::CSchemaField) * k);
 
 					if (!pField) continue;
-					if (!pField->m_pType) continue; 
+					if (!pField->m_pType) continue;
 					if (!pField->m_szName) continue;
 
-					auto fieldName = pField->m_szName;
-		
-					size_t fieldNameSize = strlen(fieldName);
-					bool isNameValid = (fieldNameSize > 0);
+					size_t fieldNameSize = 0;
+					if (!IsValidAsciiName(pField->m_szName, fieldNameSize)) continue;
 
-					for (size_t n = 0; n < fieldNameSize; ++n) {
-						if (!isascii(fieldName[n])) {
-							isNameValid = false;
-							break;
-						}
-					}
-
-					if (!isNameValid) continue;
-
-					g_SchemaSystemOffsets[pSchemaScope->m_szName][className][fieldName] = pField->m_nOffset;
+					g_ClientFieldOffsets[SchemaFieldKey{ className, std::string_view(pField->m_szName, fieldNameSize) }] = pField->m_nOffset;
 				}
 			}
-		
 		}
 	}
 }
 
 bool getOffset(ptrdiff_t* offset, std::string moduleName, std::string className, std::string fieldName)
 {
-	if(g_SchemaSystemOffsets.find(moduleName) == g_SchemaSystemOffsets.end()) return false;
-	auto& module = g_SchemaSystemOffsets.at(moduleName);
-
-	if(module.find(className) == module.end()) return false;
-	auto& classFields = module.at(className);
-
-	if(classFields.find(fieldName) == classFields.end()) return false;
-	*offset = classFields.at(fieldName);
-
-	return true;
+	return getOffsetFast(offset, moduleName, className, fieldName);
 }
 
 bool getClassSize(uint32_t* size, std::string moduleName, std::string className)
 {
-	if(g_SchemaSystemClassSizes.find(moduleName) == g_SchemaSystemClassSizes.end()) return false;
-	auto& module = g_SchemaSystemClassSizes.at(moduleName);
-
-	if(module.find(className) == module.end()) return false;
-	*size = module.at(className);
-
-	return true;
+	return getClassSizeFast(size, moduleName, className);
 }
 
 static SDK::CSchemaSystem* g_pLiveSchemaSystem = nullptr;
 
-bool schemaLiveOffset(const char* moduleName, const char* className, const char* fieldName, ptrdiff_t* outOffset)
-{
-	if (!g_pLiveSchemaSystem || !g_pLiveSchemaSystem->m_pScopeArray) return false;
+namespace {
+
+std::mutex g_liveSchemaCacheMutex;
+const SDK::CSchemaSystemTypeScope* g_liveCachedScope = nullptr;
+bool g_liveCachedScopeComplete = false;
+std::unordered_map<SchemaFieldKey, ptrdiff_t, SchemaFieldKeyHash> g_liveCachedOffsets;
+
+SDK::CSchemaSystemTypeScope* FindLiveScopeSeh(const char* moduleName) {
+	if (!g_pLiveSchemaSystem || !g_pLiveSchemaSystem->m_pScopeArray || !moduleName) return nullptr;
 	__try {
 		for (uint64_t i = 0; i < g_pLiveSchemaSystem->m_nScopeSize; ++i) {
 			SDK::CSchemaSystemTypeScope* pScope = g_pLiveSchemaSystem->m_pScopeArray[i];
-			if (!pScope || !pScope->m_pDeclaredClasses || 0 != strcmp(pScope->m_szName, moduleName)) continue;
-			for (uint16_t j = 0; j < pScope->m_nNumDeclaredClasses; ++j) {
-				SDK::CSchemaDeclaredClass* pDeclared = pScope->m_pDeclaredClasses[j].m_pDeclaredClass;
-				SDK::CSchemaClass* pClass = pDeclared ? pDeclared->m_Class : nullptr;
-				if (!pClass || !pClass->m_szName || 0 != strcmp(pClass->m_szName, className) || !pClass->m_pFields) continue;
-				uintptr_t fields = (uintptr_t)(pClass->m_pFields);
-				for (uint16_t k = 0; k < pClass->m_nNumFields; ++k) {
-					SDK::CSchemaField* pField = (SDK::CSchemaField*)(fields + sizeof(SDK::CSchemaField) * k);
-					if (pField->m_szName && 0 == strcmp(pField->m_szName, fieldName)) {
-						*outOffset = pField->m_nOffset;
-						return true;
-					}
+			if (pScope && pScope->m_pDeclaredClasses && 0 == strcmp(pScope->m_szName, moduleName))
+				return pScope;
+		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+	}
+	return nullptr;
+}
+
+bool ScanLiveScopeFieldSeh(SDK::CSchemaSystemTypeScope* pScope, const char* className, const char* fieldName, ptrdiff_t* outOffset) {
+	__try {
+		for (uint16_t j = 0; j < pScope->m_nNumDeclaredClasses; ++j) {
+			SDK::CSchemaDeclaredClass* pDeclared = pScope->m_pDeclaredClasses[j].m_pDeclaredClass;
+			SDK::CSchemaClass* pClass = pDeclared ? pDeclared->m_Class : nullptr;
+			if (!pClass || !pClass->m_szName || 0 != strcmp(pClass->m_szName, className) || !pClass->m_pFields) continue;
+			uintptr_t fields = (uintptr_t)(pClass->m_pFields);
+			for (uint16_t k = 0; k < pClass->m_nNumFields; ++k) {
+				SDK::CSchemaField* pField = (SDK::CSchemaField*)(fields + sizeof(SDK::CSchemaField) * k);
+				if (pField->m_szName && 0 == strcmp(pField->m_szName, fieldName)) {
+					*outOffset = pField->m_nOffset;
+					return true;
 				}
-				return false;
 			}
+			return false;
 		}
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 	}
 	return false;
+}
+
+bool IndexLiveScopeSeh(SDK::CSchemaSystemTypeScope* pScope, const SDK::CSchemaClass** outClasses, uint16_t& outCount, uint16_t& outTotalDeclared, uint16_t maxCount) {
+	outCount = 0;
+	outTotalDeclared = 0;
+	__try {
+		outTotalDeclared = pScope->m_nNumDeclaredClasses;
+		const uint16_t n = outTotalDeclared < maxCount ? outTotalDeclared : maxCount;
+		for (uint16_t j = 0; j < n; ++j) {
+			SDK::CSchemaDeclaredClass* pDeclared = pScope->m_pDeclaredClasses[j].m_pDeclaredClass;
+			SDK::CSchemaClass* pClass = pDeclared ? pDeclared->m_Class : nullptr;
+			if (pClass && pClass->m_szName && pClass->m_pFields && pClass->m_nNumFields > 0)
+				outClasses[outCount++] = pClass;
+		}
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		outCount = 0;
+		outTotalDeclared = 0;
+		return false;
+	}
+}
+
+bool ReadClassFieldsSeh(const SDK::CSchemaClass* pClass, const char** outNames, ptrdiff_t* outOffsets, uint16_t& outCount, uint16_t& outTotalFields, uint16_t maxCount) {
+	outCount = 0;
+	outTotalFields = 0;
+	__try {
+		outTotalFields = pClass->m_nNumFields;
+		const uint16_t n = outTotalFields < maxCount ? outTotalFields : maxCount;
+		uintptr_t fields = (uintptr_t)(pClass->m_pFields);
+		for (uint16_t k = 0; k < n; ++k) {
+			SDK::CSchemaField* pField = (SDK::CSchemaField*)(fields + sizeof(SDK::CSchemaField) * k);
+			if (pField->m_szName) {
+				outNames[outCount] = pField->m_szName;
+				outOffsets[outCount] = pField->m_nOffset;
+				++outCount;
+			}
+		}
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		outCount = 0;
+		outTotalFields = 0;
+		return false;
+	}
+}
+
+} // namespace
+
+bool schemaLiveOffset(const char* moduleName, const char* className, const char* fieldName, ptrdiff_t* outOffset)
+{
+	if (!g_pLiveSchemaSystem || !g_pLiveSchemaSystem->m_pScopeArray || !moduleName || !className || !fieldName || !outOffset)
+		return false;
+	SDK::CSchemaSystemTypeScope* pScope = FindLiveScopeSeh(moduleName);
+	if (!pScope) return false;
+
+	{
+		std::lock_guard<std::mutex> lock(g_liveSchemaCacheMutex);
+		if (g_liveCachedScope != pScope) {
+			g_liveCachedOffsets.clear();
+			g_liveCachedScope = pScope;
+			g_liveCachedScopeComplete = false;
+			// Bulk-index the scope once so batch server.dll / live offset queries are O(1).
+			constexpr uint16_t kMaxClasses = 8192;
+			std::vector<const SDK::CSchemaClass*> classes(kMaxClasses);
+			uint16_t classCount = 0;
+			uint16_t totalDeclared = 0;
+			if (IndexLiveScopeSeh(pScope, classes.data(), classCount, totalDeclared, kMaxClasses)) {
+				bool complete = (totalDeclared <= kMaxClasses);
+				g_liveCachedOffsets.reserve(static_cast<size_t>(classCount) * 8);
+				constexpr uint16_t kMaxFields = 2048;
+				std::vector<const char*> names(kMaxFields);
+				std::vector<ptrdiff_t> offsets(kMaxFields);
+				for (uint16_t c = 0; c < classCount; ++c) {
+					const std::string_view clsView(classes[c]->m_szName);
+					uint16_t fieldCount = 0;
+					uint16_t totalFields = 0;
+					if (!ReadClassFieldsSeh(classes[c], names.data(), offsets.data(), fieldCount, totalFields, kMaxFields)) {
+						complete = false;
+						continue;
+					}
+					if (totalFields > kMaxFields)
+						complete = false;
+					for (uint16_t f = 0; f < fieldCount; ++f) {
+						g_liveCachedOffsets[SchemaFieldKey{ clsView, std::string_view(names[f]) }] = offsets[f];
+					}
+				}
+				g_liveCachedScopeComplete = complete;
+			}
+		}
+		if (!g_liveCachedOffsets.empty()) {
+			const auto it = g_liveCachedOffsets.find(SchemaFieldKey{ std::string_view(className), std::string_view(fieldName) });
+			if (it != g_liveCachedOffsets.end()) {
+				*outOffset = it->second;
+				return true;
+			}
+			// Short-circuit misses only when the entire scope indexed cleanly within bounds.
+			if (g_liveCachedScopeComplete)
+				return false;
+		}
+	}
+
+	return ScanLiveScopeFieldSeh(pScope, className, fieldName, outOffset);
 }
 
 void initSchemaSystemOffsets()
@@ -377,37 +522,36 @@ void dumpEconSchemaToFile()
 	std::ofstream f(path, std::ios::trunc);
 	if (!f) return;
 
-	auto modIt = g_SchemaSystemOffsets.find("client.dll");
-	if (modIt == g_SchemaSystemOffsets.end()) { f << "no client.dll schema scope\n"; return; }
+	if (g_ClientDeclaredClasses.empty()) { f << "no client.dll schema scope\n"; return; }
 
-	for (const auto& classEntry : modIt->second) {
-		const std::string& className = classEntry.first;
+	for (const SDK::CSchemaClass* pClass : g_ClientDeclaredClasses) {
+		const std::string_view className(pClass->m_szName);
 		// Econ/attribute classes (skin read) + the model-state chain (agent/player-model read:
 		// C_BaseEntity -> body component -> skeleton instance -> CModelState::m_ModelName).
-		if (className.find("Econ") == std::string::npos
-			&& className.find("Attribute") == std::string::npos
-			&& className.find("Skeleton") == std::string::npos
-			&& className.find("ModelState") == std::string::npos
-			&& className.find("BodyComponent") == std::string::npos
-			&& className.find("SceneNode") == std::string::npos
-			&& className.find("Physics") == std::string::npos
-			&& className.find("Keychain") == std::string::npos
-			&& className.find("KeyChain") == std::string::npos
+		if (className.find("Econ") == std::string_view::npos
+			&& className.find("Attribute") == std::string_view::npos
+			&& className.find("Skeleton") == std::string_view::npos
+			&& className.find("ModelState") == std::string_view::npos
+			&& className.find("BodyComponent") == std::string_view::npos
+			&& className.find("SceneNode") == std::string_view::npos
+			&& className.find("Physics") == std::string_view::npos
+			&& className.find("Keychain") == std::string_view::npos
+			&& className.find("KeyChain") == std::string_view::npos
 			&& className != "C_CSPlayerPawn"
 			&& className != "C_BaseEntity"
 			&& className != "C_BaseModelEntity")
 			continue;
 
-		uint32_t sz = 0;
-		if (g_SchemaSystemClassSizes.count("client.dll")) {
-			auto& sizes = g_SchemaSystemClassSizes.at("client.dll");
-			auto szIt = sizes.find(className);
-			if (szIt != sizes.end()) sz = szIt->second;
+		f << "=== " << className << " (size=" << pClass->m_nSize << ") ===\n";
+		uintptr_t pClassFields = (uintptr_t)(pClass->m_pFields);
+		if (!pClassFields) continue;
+		for (uint16_t k = 0; k < pClass->m_nNumFields; ++k) {
+			SDK::CSchemaField* pField = (SDK::CSchemaField*)(pClassFields + sizeof(SDK::CSchemaField) * k);
+			if (!pField || !pField->m_pType || !pField->m_szName) continue;
+			size_t len = 0;
+			if (!IsValidAsciiName(pField->m_szName, len)) continue;
+			f << "  " << std::string_view(pField->m_szName, len) << " @ 0x" << std::hex << pField->m_nOffset << std::dec << "\n";
 		}
-
-		f << "=== " << className << " (size=" << sz << ") ===\n";
-		for (const auto& fieldEntry : classEntry.second)
-			f << "  " << fieldEntry.first << " @ 0x" << std::hex << fieldEntry.second << std::dec << "\n";
 	}
 }
 
@@ -452,6 +596,7 @@ void HookSchemaSystem(HMODULE schemaSystemDll)
 	Filmmaker::Props::ClientEntitySpawn_InitSchema();
 	dumpEconSchemaToFile(); // TEMP diagnostic; must run before the schema map is cleared below
 
-	g_SchemaSystemOffsets.clear();
-	g_SchemaSystemClassSizes.clear();
+	g_ClientFieldOffsets.clear();
+	g_ClientClassSizes.clear();
+	g_ClientDeclaredClasses.clear();
 }

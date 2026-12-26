@@ -228,13 +228,37 @@ R"FMJS(
         whatsNewOpen();
       });
       wnHeader = b;
+      wnLastMarginLeft = null;
       // One placement loop per button: a rebuilt button ends the previous one.
+      // Pauses while hidden in-demo (0 Hz) and backs off to 1.0 s once placed so the menu sits idle.
       var loop = ++wnPlaceLoop;
-      (function tick() {
+      var wnMenuShown = true;
+      try {
+        var initMap = GameStateAPI.GetMapBSPName() || '';
+        var initPaused = ctx.BHasClass('MainMenuRootPanel--PauseMenuMode');
+        if (initMap && initMap.charAt(0) !== '<' && !initPaused) wnMenuShown = false;
+      } catch (e) {}
+      var wnScheduled = false;
+      function tick() {
+        wnScheduled = false;
+        if (loop !== wnPlaceLoop || !b.IsValid() || !wnMenuShown) return;
+        var settled = wnHeaderPlace();
+        wnScheduled = true;
+        $.Schedule(settled ? 1.0 : 0.1, tick);
+      }
+      function wnWake() {
         if (loop !== wnPlaceLoop || !b.IsValid()) return;
-        wnHeaderPlace();
-        $.Schedule(0.1, tick);
-      })();
+        wnMenuShown = true;
+        if (!wnScheduled) { wnScheduled = true; $.Schedule(0.05, tick); }
+      }
+      function wnSleep() { wnMenuShown = false; }
+      try {
+        $.RegisterForUnhandledEvent('CSGOShowMainMenu', wnWake);
+        $.RegisterForUnhandledEvent('CSGOShowPauseMenu', wnWake);
+        $.RegisterForUnhandledEvent('CSGOHideMainMenu', wnSleep);
+        $.RegisterForUnhandledEvent('CSGOHidePauseMenu', wnSleep);
+      } catch (e) {}
+      if (wnMenuShown) tick();
       return b;
     }
 
@@ -250,19 +274,26 @@ R"FMJS(
     // before the gaps would close up, and comes back once the full button fits again.
     var WN_MIN_GAP = 28;
     var wnFullW = 0;   // the button's width with the version, kept while the version is dropped
+    var wnLastMarginLeft = null;
     function wnHeaderPlace() {
-      if (!wnHeader || !wnHeader.IsValid()) return;
+      if (!wnHeader || !wnHeader.IsValid()) return false;
       var uis = wnHeader.actualuiscale_x || 1;
       var w = (wnHeader.actuallayoutwidth || 0) / uis;
-      if (w <= 0) return;   // not laid out yet
-      var slot = mvmHeaderSlot(-1, w, mvmHeaderBarWidth(root3));
+      if (w <= 0) return false;   // not laid out yet
+      var barW = mvmHeaderBarWidth(root3);
+      var slot = mvmHeaderSlot(-1, w, barW);
       // Each change of the version's visibility re-measures on the next tick.
       if (wnHeaderVersion.visible) {
-        if (slot.before < WN_MIN_GAP) { wnFullW = w; wnHeaderVersion.visible = false; return; }
-      } else if (wnFullW > 0 && mvmHeaderSlot(-1, wnFullW, mvmHeaderBarWidth(root3)).before >= WN_MIN_GAP) {
-        wnFullW = 0; wnHeaderVersion.visible = true; return;
+        if (slot.before < WN_MIN_GAP) { wnFullW = w; wnHeaderVersion.visible = false; return false; }
+      } else if (wnFullW > 0 && mvmHeaderSlot(-1, wnFullW, barW).before >= WN_MIN_GAP) {
+        wnFullW = 0; wnHeaderVersion.visible = true; return false;
       }
       wnGaps = [Math.round(slot.before), Math.round(slot.after)];
-      wnHeader.style.marginLeft = Math.round(slot.x) + 'px';
+      var ml = Math.round(slot.x);
+      if (ml !== wnLastMarginLeft) {
+        wnLastMarginLeft = ml;
+        wnHeader.style.marginLeft = ml + 'px';
+      }
+      return true;
     }
 )FMJS"

@@ -192,7 +192,7 @@ void spline(double x[], double y[], int n, bool y1Natural, double yp1, bool ynNa
     for (k = n - 2; k >= 0; k--)
         y2[k] = y2[k] * y2[k + 1] + u[k];
 
-	delete u;
+	delete [] u;
 }
 
 // NUMERICAL RECIPES IN C: THE ART OF SCIENTIFIC COMPUTING (ISBN 0-521-43108-5)
@@ -237,22 +237,32 @@ void rf(
 	double e[], double dtheta, double win[], double rhs[]
 );
 
+struct Slew3Coeffs
+{
+	double a[3][3];
+	double b[3][3];
+	double c[2][3];
+	double d[3];
+};
+
 void slew3_init(
-	double dt, double dtheta, double e[], double wi[], double ai[],
-	double wf[], double af[]
+	Slew3Coeffs & coeffs,
+	double dt, double dtheta, const double e[], const double wi[], double ai[],
+	const double wf[], double af[]
 );
 
 void slew3(
-	double t, double dt, double qi[], double q[],
+	const Slew3Coeffs & coeffs,
+	double t, double dt, const double qi[], double q[],
 	double omega[], double alpha[], double jerk[]
 );
 
 double unvec(
-	double a[], double au[]
+	const double a[], double au[]
 );
 
 void crossp(
-	double b[], double c[], double a[]
+	const double b[], const double c[], double a[]
 );
 
 // Note: This function is based on the qspline CC0 project by James McEnnan:
@@ -305,9 +315,9 @@ void qspline_init(
 
   rates(n,maxit,tol,wi,wf,h,a,b,c,dtheta,e,w,wprev);
 
-  delete c;
-  delete b;
-  delete a;
+  delete [] c;
+  delete [] b;
+  delete [] a;
   delete [] wprev;
 }
 
@@ -348,9 +358,10 @@ void qspline_interp(
 
 	/* interpolate and output results. */
 
-	slew3_init(h[klo],dtheta[klo],e[klo],w[klo],dum1,w[klo+1],dum2);
+	Slew3Coeffs coeffs;
+	slew3_init(coeffs, h[klo],dtheta[klo],e[klo],w[klo],dum1,w[klo+1],dum2);
 
-    slew3(xi - x[klo],h[klo],y[klo],q,omega,alpha,dum1);
+    slew3(coeffs, xi - x[klo],h[klo],y[klo],q,omega,alpha,dum1);
 }
 
 // Note: This function has been slighlty modified from it's original (definition only).
@@ -738,12 +749,89 @@ COPYRIGHT (C) 2003 by James McEnnan
   }
 }
 
-static double a[3][3], b[3][3], c[2][3], d[3];
+void slew3_init_quat(
+	double dt, double dtheta, const double e[3], const double wi[3], const double wf[3],
+	Slew3QuatCoeffs & outCoeffs
+)
+{
+  int i;
+  double sa, ca, c1, c2;
+  double b0, bvec1[3], bvec2[3], bvec[3];
+
+  if(dt <= 0.0)
+  {
+    for(i = 0; i < 3; ++i)
+    {
+      outCoeffs.a[0][i] = 0.0;
+      outCoeffs.a[1][i] = 0.0;
+      outCoeffs.a[2][i] = 0.0;
+    }
+    return;
+  }
+
+  sa = sin(dtheta);
+  ca = cos(dtheta);
+
+  if(dtheta > AFX_MATH_EPS)
+  {
+    c1 = 0.5*sa*dtheta/(1.0 - ca);
+    c2 = 0.5*dtheta;
+    b0 = e[0]*wf[0] + e[1]*wf[1] + e[2]*wf[2];
+
+    crossp(e,wf,bvec2);
+    crossp(bvec2,e,bvec1);
+
+    for(i = 0;i < 3;i++)
+      bvec[i] = b0*e[i] + c1*bvec1[i] + c2*bvec2[i];
+  }
+  else
+  {
+    for(i = 0;i < 3;i++)
+      bvec[i] = wf[i];
+  }
+
+  for(i = 0;i < 3;i++)
+  {
+    outCoeffs.a[2][i] = e[i]*dtheta;
+    outCoeffs.a[0][i] = wi[i]*dt;
+    outCoeffs.a[1][i] = (bvec[i]*dt - 3.0*outCoeffs.a[2][i]);
+  }
+}
+
+void slew3_eval_quat(
+	const Slew3QuatCoeffs & coeffs, double t, double dt, const double qi[4], double q[4]
+)
+{
+  if(dt <= 0.0)
+  {
+    q[0] = qi[0]; q[1] = qi[1]; q[2] = qi[2]; q[3] = qi[3];
+    return;
+  }
+
+  const double x = t/dt;
+  const double x1_0 = x - 1.0;
+  const double x1_1 = x1_0*x1_0;
+
+  double th0[3];
+  for(int i = 0; i < 3; ++i)
+    th0[i] = ((x*coeffs.a[2][i] + x1_0*coeffs.a[1][i])*x + x1_1*coeffs.a[0][i])*x;
+
+  double u[3];
+  const double ang = unvec(th0, u);
+  const double ca = cos(0.5*ang);
+  const double sa = sin(0.5*ang);
+
+  q[0] = ca*qi[0] + sa*( u[2]*qi[1] - u[1]*qi[2] + u[0]*qi[3]);
+  q[1] = ca*qi[1] + sa*(-u[2]*qi[0] + u[0]*qi[2] + u[1]*qi[3]);
+  q[2] = ca*qi[2] + sa*( u[1]*qi[0] - u[0]*qi[1] + u[2]*qi[3]);
+  q[3] = ca*qi[3] + sa*(-u[0]*qi[0] - u[1]*qi[1] - u[2]*qi[2]);
+}
 
 // Note: This function has been slighlty modified from it's original (definition only).
 void slew3_init(
-	double dt, double dtheta, double e[], double wi[], double ai[],
-	double wf[], double af[]
+	Slew3Coeffs & coeffs,
+	double dt, double dtheta, const double e[], const double wi[], double ai[],
+	const double wf[], double af[]
 )
 /*
 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -835,24 +923,25 @@ COPYRIGHT (C) 2003 by James McEnnan
 
   for(i = 0;i < 3;i++)
   {
-    b[0][i] = wi[i];
-    a[2][i] = e[i]*dtheta;
-    b[2][i] = bvec[i];
+    coeffs.b[0][i] = wi[i];
+    coeffs.a[2][i] = e[i]*dtheta;
+    coeffs.b[2][i] = bvec[i];
 
-    a[0][i] =  b[0][i]*dt;
-    a[1][i] = (b[2][i]*dt - 3.0*a[2][i]);
+    coeffs.a[0][i] =  coeffs.b[0][i]*dt;
+    coeffs.a[1][i] = (coeffs.b[2][i]*dt - 3.0*coeffs.a[2][i]);
 
-    b[1][i] = (2.0*a[0][i] + 2.0*a[1][i])/dt;
-    c[0][i] = (2.0*b[0][i] +     b[1][i])/dt;
-    c[1][i] = (    b[1][i] + 2.0*b[2][i])/dt;
+    coeffs.b[1][i] = (2.0*coeffs.a[0][i] + 2.0*coeffs.a[1][i])/dt;
+    coeffs.c[0][i] = (2.0*coeffs.b[0][i] +     coeffs.b[1][i])/dt;
+    coeffs.c[1][i] = (    coeffs.b[1][i] + 2.0*coeffs.b[2][i])/dt;
 
-       d[i] = (    c[0][i] +     c[1][i])/dt;
+       coeffs.d[i] = (    coeffs.c[0][i] +     coeffs.c[1][i])/dt;
   }
 }
 
 // Note: This function has been slighlty modified from it's original (definition only).
 void slew3(
-	double t, double dt, double qi[], double q[],
+	const Slew3Coeffs & coeffs,
+	double t, double dt, const double qi[], double q[],
 	double omega[], double alpha[], double jerk[]
 )
 /*
@@ -924,13 +1013,13 @@ COPYRIGHT (C) 2003 by James McEnnan
 
   for(i = 0;i < 3;i++)
   {
-    th0[i] = ((x*a[2][i] + x1[0]*a[1][i])*x + x1[1]*a[0][i])*x;
+    th0[i] = ((x*coeffs.a[2][i] + x1[0]*coeffs.a[1][i])*x + x1[1]*coeffs.a[0][i])*x;
 
-    th1[i] = (x*b[2][i] + x1[0]*b[1][i])*x + x1[1]*b[0][i];
+    th1[i] = (x*coeffs.b[2][i] + x1[0]*coeffs.b[1][i])*x + x1[1]*coeffs.b[0][i];
 
-    th2[i] = x*c[1][i] + x1[0]*c[0][i];
+    th2[i] = x*coeffs.c[1][i] + x1[0]*coeffs.c[0][i];
 
-    th3[i] = d[i];
+    th3[i] = coeffs.d[i];
   }
 
   ang = unvec(th0,u);
@@ -1038,7 +1127,7 @@ COPYRIGHT (C) 2003 by James McEnnan
 
 // Note: This function has been slighlty modified from it's original (definition only).
 double unvec(
-	double a[], double au[]
+	const double a[], double au[]
 )
 /*
 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -1101,7 +1190,7 @@ COPYRIGHT (C) 2003 by James McEnnan
 
 // Note: This function has been slighlty modified from it's original (definition only).
 void crossp(
-	double b[], double c[], double a[]
+	const double b[], const double c[], double a[]
 )
 /*
 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++

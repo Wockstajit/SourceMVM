@@ -636,11 +636,67 @@ struct CompiledStep {
 struct CompiledPlan {
 	bool enabled = false;
 	bool needsWorldDepthRef = false;
+	bool needsDepth = false;
+	bool needsPlayerMatte = false;
+	bool needsSmokes = false;
+	bool needsOrigColor = false;
+	int maxMaskSlot = -1;
+	int effectCount = 0;
 	float masterMix = 1.0f;
 	// Steps dropped because more than kMaskSlots masks would have to be alive at once.
 	int droppedForMaskSlots = 0;
 	std::vector<CompiledStep> steps;
 };
+
+inline bool StepUsesDepth(const CompiledStep& st) {
+	switch (st.type) {
+	case NodeType::DepthRange:
+	case NodeType::SkyMask:
+	case NodeType::PlayerMatte:
+	case NodeType::FogMask:
+	case NodeType::HeightMask:
+	case NodeType::EdgeMask:
+	case NodeType::PlayerRadius:
+	case NodeType::NormalMask:
+	case NodeType::DepthFog:
+	case NodeType::Thermal:
+	case NodeType::DepthBlur:
+	case NodeType::CelShade:
+		return true;
+	case NodeType::Outline:
+		return st.maskSlotA < 0;
+	default:
+		return false;
+	}
+}
+
+inline void RefreshPlanUsage(CompiledPlan& plan) {
+	plan.needsWorldDepthRef = false;
+	plan.needsDepth = false;
+	plan.needsPlayerMatte = false;
+	plan.needsSmokes = false;
+	plan.maxMaskSlot = -1;
+	plan.effectCount = 0;
+	for (const CompiledStep& st : plan.steps) {
+		if (IsMaskNode(st.type) && st.outMaskSlot > plan.maxMaskSlot)
+			plan.maxMaskSlot = st.outMaskSlot;
+		if (IsEffectNode(st.type))
+			++plan.effectCount;
+		if (StepUsesDepth(st))
+			plan.needsDepth = true;
+		if (st.type == NodeType::PlayerMatte) {
+			plan.needsWorldDepthRef = true;
+			plan.needsPlayerMatte = true;
+			if (st.p[3] < 0.5f) plan.needsSmokes = true;
+		} else if (st.type == NodeType::PlayerRadius) {
+			plan.needsPlayerMatte = true;
+		} else if (st.type == NodeType::Thermal && st.p[2] > 0.001f) {
+			plan.needsWorldDepthRef = true;
+			plan.needsPlayerMatte = true;
+		}
+	}
+	plan.needsOrigColor = plan.masterMix < 0.9999f;
+}
 
 // Gives every mask step a slot that no mask still waiting for a reader holds. A slot is free again
 // only after the last step that reads its mask has run, so a mask feeding several effects, or the
@@ -766,6 +822,7 @@ inline CompiledPlan CompileGraph(const NodeGraph& g) {
 
 	visit(visit, outputNode->id);
 	AssignMaskSlots(plan);
+	RefreshPlanUsage(plan);
 	return plan;
 }
 

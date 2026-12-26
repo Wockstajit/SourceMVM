@@ -38,7 +38,34 @@ This tool is for offline demo and movie work only, so the feature just sets the 
 that thread needs adds cost and gives no benefit here. An AOB is exactly the kind of pattern that
 breaks on every CS2 update. Skipping it is why this feature needs no update triage.
 
-## 3. Known gaps
+## 3. Low frame rates
+
+- Module: `AfxHookSource2/Filmmaker/Movie/LowFpsSim.{cpp,h}`, math and tests in `LowFpsSimMath.h`
+- Command: `mirv_filmmaker lowfps [on|off|status]`, default **on**. `mirv_filmmaker health` has its line.
+- Status: built and unit-tested. **Not verified in game yet.**
+
+CS2's client physics steps 1/64 s per simulate (`cl_phys_assume_fixed_tick_interval`, default on), and
+the engine simulates the client once per rendered frame, however many 64 Hz ticks the frame covers.
+Below 64 fps the ticks in between are never simulated, so ragdolls and physics props run at
+fps / 64 of real speed: 75 % at 48 fps, 50 % at 32, 37.5 % at 24.
+
+The engine has its own switch, `engine_allow_multiple_simulates_per_frame` (default off). The module
+holds it on during demo playback and in matches this PC hosts. It gives the engine its value back during
+a render or recording, while `host_framerate` is set, during a seek or timeline drag, and in
+fast-forward. CS2 clamps a frame to 0.1 s, so a frame simulates at most 7 ticks at normal speed. Below
+10 fps that clamp still slows the whole game, demo included.
+
+A render without the switch keeps the engine's behavior: one physics step per captured frame. A capture
+below 64 frames per second (blur samples included) therefore still has slow ragdolls.
+
+Death Animations writes a velocity once per frame, so it aims that velocity across the steps the next
+frame will run (`LowFpsSim_StepsPerFrame`, exactly 1 at 64 fps and above).
+
+With `mvm_debug` running, `lowfps.sim` logs one line per second. `speed` is physics time over demo time
+(1 = right), worked out from the ticks. `measuredSpeed` is the same from a count of CS2's own physics
+steps, and proves the switch works. `perWall` is simulated seconds per wall second.
+
+## 4. Known gaps
 
 - **The RAGDOLLS tab will not switch by console command** (Panorama tab hydration). Clicking it
   works. Open bug, deferred.

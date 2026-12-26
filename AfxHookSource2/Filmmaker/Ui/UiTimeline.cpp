@@ -11,6 +11,7 @@
 
 #include "UiTimelineInternal.h"
 
+#include "Sections/RenderCommon.h"
 #include "UiShell.h"
 
 #include <imgui_internal.h>
@@ -39,6 +40,8 @@ Gesture g_gesture;
 std::vector<int> g_selTicks;   // the selected camera keys, by tick, ascending
 int g_lastPrimaryTick = INT_MIN;
 std::vector<int> g_scratch;    // SelectedKeys' reusable buffer
+std::vector<int> g_awaited;    // keys about to exist (a paste): selected as they turn up
+double g_awaitUntil = 0.0;
 
 double TickRate(const DemoModel& d) { return d.tickRate > 1.0 ? d.tickRate : 64.0; }
 
@@ -273,8 +276,10 @@ double SnapTick(const TimelineModel& tl, const View& v, double t) {
 // ============================================================================================ selection
 
 int KeyAtTick(const CameraPathModel& p, int tick) {
-	for (size_t i = 0; i < p.keys.size(); ++i)
-		if (p.keys[i].tick == tick) return (int)i;
+	// Camera keys are stored sorted by tick; binary search avoids O(K^2) scans in lane loops.
+	auto it = std::lower_bound(p.keys.begin(), p.keys.end(), tick,
+		[](const CameraPathModel::Key& k, int t) { return k.tick < t; });
+	if (it != p.keys.end() && it->tick == tick) return (int)(it - p.keys.begin());
 	return -1;
 }
 
@@ -290,6 +295,19 @@ void SyncSelection(const CameraPathModel& p) {
 		if (KeyAtTick(p, g_selTicks[i]) < 0) g_selTicks.erase(g_selTicks.begin() + (long)i);
 		else ++i;
 	}
+	if (g_awaited.empty()) return;
+	bool all = true;
+	for (int t : g_awaited) all = all && KeyAtTick(p, t) >= 0;
+	if (all) {
+		g_selTicks.clear();
+		for (int t : g_awaited) AddTick(t);
+	}
+	if (all || ImGui::GetTime() > g_awaitUntil) g_awaited.clear();
+}
+
+void SelectTicks(const std::vector<int>& ticks) {
+	g_awaited = ticks;
+	g_awaitUntil = ImGui::GetTime() + 1.0;
 }
 
 bool KeySelected(const CameraPathModel& p, int index) {
@@ -318,6 +336,8 @@ void SelectKey(PanelCtx& c, int index, bool add) {
 		else AddTick(tick);
 		return;
 	}
+	ClearSceneSelection(c);
+	ClearShakeSelection();
 	g_selTicks.clear();
 	g_selTicks.push_back(tick);
 	// The old timeline only re-selected a key that was not the path's selected one (it seeks).
@@ -372,7 +392,7 @@ void TogglePlay(PanelCtx& c) {
 	else c.act.Run(c.m.demo.paused ? "demo_resume" : "demo_pause");
 }
 
-void JumpKey(PanelCtx& c, int dir) {
+void JumpKey(PanelCtx& c, int dir, bool marks) {
 	const double ph = PlayheadTick(c);
 	double best = dir < 0 ? -1e300 : 1e300;
 	bool found = false;
@@ -382,17 +402,50 @@ void JumpKey(PanelCtx& c, int dir) {
 	for (const CameraPathModel::Key& k : c.m.path.keys) consider(k.tick);
 	for (const SceneKeysModel::Property& p : c.m.sceneKeys.props)
 		if (p.on)
-			for (int t : p.keys) consider(t);
+			for (const SceneKeysModel::Key& k : p.keys) consider(k.tick);
+	if (marks) {
+		for (const TimelineModel::Cue& q : c.m.timeline.cues) consider(q.tick);
+		for (const CameraPathModel::Cut& q : c.m.path.cuts) consider(q.tick);
+	}
 	if (found) SeekTo(c, best);
 }
 
+bool PlainKeyFree(const PanelCtx& c, ImGuiKey key) {
+	const std::vector<int>& taken = c.m.hud.movie.directorKeys;
+	return std::find(taken.begin(), taken.end(), (int)key) == taken.end();
+}
+
+void SetRange(PanelCtx& c, bool in, int tick) {
+	const TimelineModel& tl = c.m.timeline;
+	double d0, d1;
+	Domain(c, d0, d1);
+	if (in) c.act.Run("mirv_filmmaker render range custom %d %d", tick, tl.renderRange && tl.renderOut > tick ? tl.renderOut : std::max(tick + 1, (int)d1));
+	else c.act.Run("mirv_filmmaker render range custom %d %d", tl.renderRange && tl.renderIn <= tick ? tl.renderIn : std::min((int)d0, tick), tick + 1); // Out is the tick after the last
+}
+
+void SelectRow(PanelCtx& c, int row) {
+	ClearSelection(c);
+	if (row >= kRowPath && row <= kRowFov) SelectAllCamera(c);
+	else if (row >= kRowShake && row <= kRowSpeed) {
+		for (const TimelineModel::Shake& s : c.m.timeline.shakes) SelectShake(s.tick, true);
+	} else if (row == kRowScene) {
+		std::vector<SceneKeyRef> keys;
+		RowKeys(c.m.sceneKeys, nullptr, 0, true, keys);
+		if (!keys.empty()) SelectSceneKeys(c, keys, SelMode::Replace);
+	}
+}
+
 void EaseSelection(PanelCtx& c, const char* mode) {
+	if (SceneSelCount(c) > 0) c.act.Run("mirv_filmmaker scenekeys graph ease %s", mode);
 	if (GraphDomain(c)) {
 		if (c.m.timeline.graphSelCount > 0) c.act.Run("mirv_filmmaker grapheditor ease %s", mode);
 		return;
 	}
 	SelectedKeys(c.m.path, g_scratch);
+	if (g_scratch.empty()) return;
+	c.act.Run("mirv_filmmaker camtl editbegin"); // one undo step for all of them
 	for (int i : g_scratch) c.act.Run("mirv_filmmaker camtl ease %d %s", i, mode);
+	c.act.Run("mirv_filmmaker camtl editend");
 }
 
 void InterpSelection(PanelCtx& c, bool smooth) {
@@ -405,17 +458,29 @@ void InterpSelection(PanelCtx& c, bool smooth) {
 }
 
 void DeleteSelection(PanelCtx& c) {
+	if (SceneSelCount(c) > 0) c.act.Run("mirv_filmmaker scenekeys graph delsel");
 	if (GraphDomain(c)) {
+		DeleteShakeSelection(c);
 		if (c.m.timeline.graphSelCount > 0) c.act.Run("mirv_filmmaker grapheditor delsel");
 		return;
 	}
 	SelectedKeys(c.m.path, g_scratch);
+	if (g_scratch.empty() && ShakeSelCount() == 0) return;
+	c.act.Run("mirv_filmmaker camtl editbegin");
+	DeleteShakeSelection(c); // before the camera keys they sit on
+
 	// Highest index first, so the indices still to go stay valid.
 	for (size_t i = g_scratch.size(); i-- > 0;) c.act.Run("mirv_filmmaker camtl delkey %d", g_scratch[i]);
+	c.act.Run("mirv_filmmaker camtl editend");
 	ClearKeySelection();
 }
 
 void UndoRedo(PanelCtx& c, bool redo) {
+	// The newest edit first, whichever list it is in: a scene key's, or the camera path's below.
+	const SceneKeysModel& sk = c.m.sceneKeys;
+	const bool scene = redo ? sk.redoNext : sk.undoNext, both = redo ? sk.redoShared : sk.undoShared;
+	if (scene || both) c.act.Run("mirv_filmmaker scenekeys %s", redo ? "redo" : "undo");
+	if (scene) return;
 	if (GraphDomain(c)) {
 		const TimelineModel& tl = c.m.timeline;
 		if (redo ? tl.graphCanRedo : tl.graphCanUndo) c.act.Run("mirv_filmmaker grapheditor %s", redo ? "redo" : "undo");
@@ -424,15 +489,64 @@ void UndoRedo(PanelCtx& c, bool redo) {
 	c.act.Run("mirv_filmmaker camtl %s", redo ? "redo" : "undo");
 }
 
-void SelectAll(PanelCtx& c) {
+void SelectAllCamera(PanelCtx& c) {
 	if (GraphDomain(c)) { c.act.Run("mirv_filmmaker grapheditor selall"); return; }
 	g_selTicks.clear();
 	for (const CameraPathModel::Key& k : c.m.path.keys) AddTick(k.tick);
 }
 
+void SelectAll(PanelCtx& c) {
+	SelectAllCamera(c);
+	// Only keys in sight, so a Del that follows takes nothing else: the slim strip shows no scene keys,
+	// the graph those of its curves, the lanes those of the rows that are not hidden.
+	if (SlimMode()) return;
+	std::vector<SceneKeyRef> keys, row;
+	if (c.m.timeline.view == TimelineModel::View::Graph) GraphSceneKeys(c, keys);
+	else {
+		if (FixedHidden(c, kRowPath)) ClearKeySelection();
+		if (FixedHidden(c, kRowScene)) return;
+		// A fold hides no keys: its row shows them.
+		RowKeys(c.m.sceneKeys, nullptr, 0, true, keys);
+	}
+	if (!keys.empty()) SelectSceneKeys(c, keys, SelMode::Replace);
+}
+
 void ClearSelection(PanelCtx& c) {
 	if (GraphDomain(c) && c.m.timeline.graphSelCount > 0) c.act.Run("mirv_filmmaker grapheditor selclear");
 	ClearKeySelection();
+	ClearSceneSelection(c);
+	ClearShakeSelection();
+}
+
+bool CancelGesture(PanelCtx& c) {
+	const Gesture g = g_gesture;
+	switch (g.type) {
+	case Gesture::Box:
+	case Gesture::Keys: // sent on release only
+	case Gesture::RangeIn:
+	case Gesture::RangeOut:
+	case Gesture::RangeMove:
+	case Gesture::LoopIn:
+	case Gesture::LoopOut:
+	case Gesture::Stretch:
+		break;
+	case Gesture::GraphKeys: // with the graph model running every step went out; undo takes it back whole
+	case Gesture::Handle:
+		if (g.moved && (g.type == Gesture::Handle || g.lastTick >= 0.0)) c.act.Run("mirv_filmmaker grapheditor undo");
+		break;
+	case Gesture::ShakeValue:
+		if (g.lastTick >= 0.0) c.act.Run("mirv_filmmaker camtl editcancel");
+		break;
+	case Gesture::SceneGraphKeys:
+		if (g.lastTick >= 0.0) c.act.Run("mirv_filmmaker scenekeys editcancel");
+		break;
+	case Gesture::SceneHandle:
+		c.act.Run("mirv_filmmaker scenekeys editcancel");
+		break;
+	default: return false;
+	}
+	End();
+	return true;
 }
 
 int ClampKeyShift(const CameraPathModel& p, int firstTick, int dt) {
@@ -452,10 +566,12 @@ int ClampKeyShift(const CameraPathModel& p, int firstTick, int dt) {
 	return std::clamp(dt, lo, hi);
 }
 
-void MoveSelectedKeys(PanelCtx& c, int dt) {
+void MoveSelectedKeys(PanelCtx& c, int dt, bool inEdit) {
 	if (dt == 0) return;
 	const CameraPathModel& p = c.m.path;
 	SelectedKeys(p, g_scratch);
+	if (g_scratch.empty()) return;
+	if (!inEdit) c.act.Run("mirv_filmmaker camtl editbegin"); // one undo step for all of them
 	// Moving right, the last key goes first (and the reverse), so no key lands on another's tick.
 	if (dt > 0)
 		for (size_t i = g_scratch.size(); i-- > 0;) {
@@ -464,8 +580,78 @@ void MoveSelectedKeys(PanelCtx& c, int dt) {
 		}
 	else
 		for (int idx : g_scratch) c.act.Run("mirv_filmmaker camtl movekey %d %d", idx, p.keys[(size_t)idx].tick + dt);
+	if (!inEdit) c.act.Run("mirv_filmmaker camtl editend");
 	for (int& t : g_selTicks) t += dt;
 	if (g_lastPrimaryTick != INT_MIN && HasTick(g_lastPrimaryTick + dt)) g_lastPrimaryTick += dt;
+}
+
+void Nudge(PanelCtx& c, int dt) {
+	const int want = dt;
+	if (SelectedKeyCount(c.m.path) > 0) dt = ClampKeyShift(c.m.path, c.m.demo.firstTick, dt);
+	if (SceneSelCount(c) > 0) dt = ClampSceneShift(c.m.sceneKeys, c.m.demo.firstTick, dt);
+	if (dt == 0 || (dt > 0) != (want > 0)) return;
+	MoveSelectedKeys(c, dt);
+	if (SceneSelCount(c) > 0) MoveSceneSelection(c, dt);
+}
+
+int StretchedTick(int tick, double pivot, double factor) { return (int)std::lround(pivot + ((double)tick - pivot) * factor); }
+
+bool SelectionEnds(const PanelCtx& c, int& a, int& b) {
+	a = INT_MAX;
+	b = INT_MIN;
+	auto take = [&](int t) { a = std::min(a, t); b = std::max(b, t); };
+	for (const CameraPathModel::Key& k : c.m.path.keys)
+		if (HasTick(k.tick)) take(k.tick);
+	if (SceneSelCount(c) > 0)
+		for (const SceneKeysModel::Property& p : c.m.sceneKeys.props)
+			for (const SceneKeysModel::Key& k : p.keys)
+				if (k.sel) take(k.tick);
+	return b > a;
+}
+
+bool CanStretch(const PanelCtx& c, double pivot, double factor) {
+	if (!(factor > 0.0)) return false;
+	// On every track the keys keep their order, and a selected one never reaches one that stays.
+	int last = INT_MIN;
+	for (const CameraPathModel::Key& k : c.m.path.keys) {
+		const int t = HasTick(k.tick) ? StretchedTick(k.tick, pivot, factor) : k.tick;
+		if (t <= last || t < 0) return false;
+		last = t;
+	}
+	if (SceneSelCount(c) > 0)
+		for (const SceneKeysModel::Property& p : c.m.sceneKeys.props) {
+			last = INT_MIN;
+			for (const SceneKeysModel::Key& k : p.keys) {
+				const int t = k.sel ? StretchedTick(k.tick, pivot, factor) : k.tick;
+				if (t <= last || t < 0) return false;
+				last = t;
+			}
+		}
+	return true;
+}
+
+void StretchSelection(PanelCtx& c, double pivot, double factor) {
+	if (factor == 1.0 || !CanStretch(c, pivot, factor)) return;
+	const CameraPathModel& p = c.m.path;
+	SelectedKeys(p, g_scratch);
+	if (!g_scratch.empty()) {
+		c.act.Run("mirv_filmmaker camtl editbegin");
+		// Keys going right move last first, those going left first first: none crosses another on the way.
+		auto move = [&](int idx, bool right) {
+			const int from = p.keys[(size_t)idx].tick, to = StretchedTick(from, pivot, factor);
+			if (to != from && (to > from) == right) c.act.Run("mirv_filmmaker camtl movekey %d %d", idx, to);
+		};
+		for (size_t i = g_scratch.size(); i-- > 0;) move(g_scratch[i], true);
+		for (int idx : g_scratch) move(idx, false);
+		c.act.Run("mirv_filmmaker camtl editend");
+		if (g_lastPrimaryTick != INT_MIN && HasTick(g_lastPrimaryTick)) g_lastPrimaryTick = StretchedTick(g_lastPrimaryTick, pivot, factor);
+		for (int& t : g_selTicks) t = StretchedTick(t, pivot, factor);
+	}
+	if (SceneSelCount(c) > 0) {
+		c.act.Run("mirv_filmmaker scenekeys editbegin");
+		c.act.Run("mirv_filmmaker scenekeys graph scalesel %.2f %.8f", pivot, factor);
+		c.act.Run("mirv_filmmaker scenekeys editend");
+	}
 }
 
 void Fit(PanelCtx& c, View& v) {
@@ -473,6 +659,10 @@ void Fit(PanelCtx& c, View& v) {
 	double a = 1e300, b = -1e300;
 	for (const CameraPathModel::Key& k : p.keys)
 		if (HasTick(k.tick)) { a = std::min(a, (double)k.tick); b = std::max(b, (double)k.tick); }
+	if (SceneSelCount(c) > 0)
+		for (const SceneKeysModel::Property& sp : c.m.sceneKeys.props)
+			for (const SceneKeysModel::Key& k : sp.keys)
+				if (k.sel) { a = std::min(a, (double)k.tick); b = std::max(b, (double)k.tick); }
 	if (a > b)
 		for (const CameraPathModel::Key& k : p.keys) { a = std::min(a, (double)k.tick); b = std::max(b, (double)k.tick); }
 	if (a > b) {
@@ -672,6 +862,7 @@ void EndMenu() {
 }
 
 int ListMenu(ImGuiID id, const char* const* labels, int n, int current, float w, const char* title) {
+	if (!ImGui::IsPopupOpen(id, ImGuiPopupFlags_None)) return -1;
 	static std::vector<MenuItem> items;
 	items.clear();
 	if (title) {
@@ -896,6 +1087,16 @@ void ExpandButton(PanelCtx& c, const Rect& r) {
 
 // ---------------------------------------------------------------------------------------- transport
 
+// Snap > Custom: a small field for any step of ticks.
+int g_snapFrames = 0;
+void SnapCustom(PanelCtx& c, ImVec2 at) {
+	const int now = std::atoi(c.m.timeline.snap.c_str());
+	std::string typed;
+	if (!FieldPopup(MenuId("tl.snapcustom"), at, T("TIME SNAP (TICKS)"), Fmt("%d", now > 0 ? now : 32), true, g_snapFrames, typed)) return;
+	const int n = std::atoi(typed.c_str());
+	if (n > 0) c.act.Run("mirv_filmmaker settings ui editor.graph.snap %d", std::min(n, 100000));
+}
+
 void DockTransport(PanelCtx& c, const Rect& r, View& v, TimelineMode mode) {
 	const DemoModel& d = c.m.demo;
 	const TimelineModel& tl = c.m.timeline;
@@ -925,7 +1126,7 @@ void DockTransport(PanelCtx& c, const Rect& r, View& v, TimelineMode mode) {
 	Tooltip(T("Fit the selected keys, else the selected layer or row; press again for every key"));
 	x -= S(6.0f) + cueW;
 	if (Button("cue", Rect(x, y0, x + cueW, y1), T("+ Cue"), ButtonKind::Plain, d.loaded))
-		c.act.Run("mirv_filmmaker cue add %d", (int)std::lround(PlayheadTick(c)));
+		AddCue(c, (int)std::lround(PlayheadTick(c)));
 	Tooltip(T("Puts a marker on the ruler at the playhead so you can find this moment again. Click a marker to jump to it; right-click it to remove it"));
 	// The playback loop (the old dock's green loop button and flags): a review region, not the render
 	// range. The menu turns it on and off and sets its ends; the green line under the ruler shows it.
@@ -964,12 +1165,14 @@ void DockTransport(PanelCtx& c, const Rect& r, View& v, TimelineMode mode) {
 		OpenMenuAt(MenuId("tl.snap"), ImVec2(snapX, y1 + S(4.0f)));
 	{
 		static const char* const values[] = { "auto", "1", "10", "100", "1000", "off" };
-		const char* labels[] = { T("Auto"), "1", "10", "100", "1000", T("Off") };
-		int cur = -1;
+		const char* labels[] = { T("Auto"), "1", "10", "100", "1000", T("Off"), T("Custom") };
+		int cur = 6;
 		for (int i = 0; i < 6; ++i)
 			if (tl.snap == values[i] || (i == 5 && (tl.snap.empty() || tl.snap == "0"))) cur = i;
-		const int pick = ListMenu(MenuId("tl.snap"), labels, 6, cur, S(168.0f), T("TIME SNAP (TICKS)"));
-		if (pick >= 0) c.act.Run("mirv_filmmaker settings ui editor.graph.snap %s", values[pick]);
+		const int pick = ListMenu(MenuId("tl.snap"), labels, 7, cur, S(168.0f), T("TIME SNAP (TICKS)"));
+		if (pick >= 0 && pick < 6) c.act.Run("mirv_filmmaker settings ui editor.graph.snap %s", values[pick]);
+		if (pick == 6) { g_snapFrames = 0; OpenMenuAt(MenuId("tl.snapcustom"), ImVec2(snapX, y1 + S(4.0f))); }
+		SnapCustom(c, ImVec2(snapX, y1 + S(4.0f)));
 	}
 	x -= S(10.0f) + segW;
 	int view = tl.view == TimelineModel::View::Graph ? 1 : 0;
@@ -982,31 +1185,45 @@ void DockTransport(PanelCtx& c, const Rect& r, View& v, TimelineMode mode) {
 	// The left cluster: |◀ −5 ▶ +5 ▶|, the clock, the pickers.
 	x = r.min.x + S(12.0f);
 	const float ib = S(30.0f);
-	if (IconButton("prevkey", Rect(x, y0, x + ib, y1), Icon::SkipBack, ButtonKind::Quiet, true,
+	// A row too narrow for all of it (Viewfinder's card in a small window) drops the 1-tick steps, then
+	// the 5-second ones, so the clock never runs under the right cluster.
+	const float clockEnd = x + (ib + S(2.0f)) * 7.0f + S(10.0f) + gap
+		+ TextSize(FontRole::Clock, TimeText(d, std::max((double)d.lastTick, PlayheadTick(c)), true)).x;
+	const bool tickSteps = clockEnd <= rightX;
+	const bool secondSteps = tickSteps || clockEnd - (ib + S(2.0f)) * 2.0f <= rightX;
+	if (IconButton("prevkey",Rect(x, y0, x + ib, y1), Icon::SkipBack, ButtonKind::Quiet, true,
 			T("Previous keyframe on the selected layer")))
 		JumpKey(c, -1);
 	x += ib + S(2.0f);
-	if (Button("back", Rect(x, y0, x + ib, y1), "\xE2\x88\x92" "5", ButtonKind::Quiet, d.loaded)) c.act.Run("mirv_filmmaker skip back");
-	Tooltip(T("Back 5 seconds"));
-	x += ib + S(2.0f);
+	if (secondSteps) {
+		if (Button("back", Rect(x, y0, x + ib, y1), "\xE2\x88\x92" "5", ButtonKind::Quiet, d.loaded)) c.act.Run("mirv_filmmaker skip back");
+		Tooltip(T("Back 5 seconds"));
+		x += ib + S(2.0f);
+	}
 	// One tick at a time (the old dock's ◀ 1 and 1 ▶): seeks the world too, like a released scrub.
 	const int stepFrom = (int)std::lround(PlayheadTick(c));
-	if (Button("back1", Rect(x, y0, x + ib, y1), "\xE2\x88\x92" "1", ButtonKind::Quiet, d.loaded))
-		c.act.Run("mirv_filmmaker camtl scrub %d", std::max(0, stepFrom - 1));
-	Tooltip(T("Back 1 tick"));
-	x += ib + S(2.0f);
+	if (tickSteps) {
+		if (Button("back1", Rect(x, y0, x + ib, y1), "\xE2\x88\x92" "1", ButtonKind::Quiet, d.loaded))
+			c.act.Run("mirv_filmmaker camtl scrub %d", std::max(0, stepFrom - 1));
+		Tooltip(T("Back 1 tick"));
+		x += ib + S(2.0f);
+	}
 	const bool playing = c.m.path.playing || !d.paused;
 	if (IconButton("play", Rect(x, y0, x + ib, y1), playing ? Icon::Pause : Icon::Play, ButtonKind::Primary, d.loaded,
 			TF("Play / pause ({0})", "SPACE")))
 		TogglePlay(c);
 	x += ib + S(2.0f);
-	if (Button("fwd1", Rect(x, y0, x + ib, y1), "+1", ButtonKind::Quiet, d.loaded))
-		c.act.Run("mirv_filmmaker camtl scrub %d", std::min(d.lastTick, stepFrom + 1));
-	Tooltip(T("Forward 1 tick"));
-	x += ib + S(2.0f);
-	if (Button("fwd", Rect(x, y0, x + ib, y1), "+5", ButtonKind::Quiet, d.loaded)) c.act.Run("mirv_filmmaker skip forward");
-	Tooltip(T("Forward 5 seconds"));
-	x += ib + S(2.0f);
+	if (tickSteps) {
+		if (Button("fwd1", Rect(x, y0, x + ib, y1), "+1", ButtonKind::Quiet, d.loaded))
+			c.act.Run("mirv_filmmaker camtl scrub %d", std::min(d.lastTick, stepFrom + 1));
+		Tooltip(T("Forward 1 tick"));
+		x += ib + S(2.0f);
+	}
+	if (secondSteps) {
+		if (Button("fwd", Rect(x, y0, x + ib, y1), "+5", ButtonKind::Quiet, d.loaded)) c.act.Run("mirv_filmmaker skip forward");
+		Tooltip(T("Forward 5 seconds"));
+		x += ib + S(2.0f);
+	}
 	if (IconButton("nextkey", Rect(x, y0, x + ib, y1), Icon::SkipForward, ButtonKind::Quiet, true,
 			T("Next keyframe on the selected layer")))
 		JumpKey(c, 1);
@@ -1097,15 +1314,8 @@ void SlimTransport(PanelCtx& c, const Rect& r) {
 
 // ---------------------------------------------------------------------------------------- tracks column
 
-std::vector<int> g_sceneRows;
-
-const char* ShakeAtPlayhead(const PanelCtx& c, double ph) {
-	const TimelineModel::Shake* run = nullptr;
-	for (const TimelineModel::Shake& s : c.m.timeline.shakes)
-		if (s.tick <= ph + 0.5 && (!run || s.tick > run->tick)) run = &s;
-	if (!run || run->style < 0) return nullptr;
-	return c.m.timeline.ShakeLabel(run->style);
-}
+std::vector<SceneRow> g_sceneRows;
+View g_view; // the docked timeline's window this frame, for the shortcuts
 
 int KillsInRound(const DemoModel& d, const DemoModel::Round* r) {
 	if (!r) return 0;
@@ -1123,30 +1333,62 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 	const float pad = S(12.0f);
 	const int graphRow = GraphRow(c);
 	ImDrawList* dl = DL();
-	dl->PushClipRect(ImVec2(col.min.x, rows.clipY0), ImVec2(col.max.x, rows.clipY1), true);
+	// The clip holds for the pointer too: a row scrolled half out never takes a press meant for the ruler.
+	ImGui::PushClipRect(ImVec2(col.min.x, rows.clipY0), ImVec2(col.max.x, rows.clipY1), true);
 	for (int i = 0; i < rows.count; ++i) {
+		if (!rows.Shown(i)) continue;
 		const Rect row(col.min.x, rows.Y(i), col.max.x, rows.Y(i) + rows.h);
-		if (row.max.y < rows.clipY0 || row.min.y > rows.clipY1) continue;
+		if (row.max.y <= rows.clipY0 || row.min.y >= rows.clipY1) continue;
+		if (i == kRowStrength || i == kRowSpeed || i >= kRowFixed) {
+			dl->AddLine(ImVec2(row.min.x, row.max.y - 0.5f), ImVec2(row.max.x, row.max.y - 0.5f), s.lineFaint, 1.0f);
+			if (const SceneRow* sr = rows.Scene(i)) {
+				// By name, so a drag in a row survives another row coming or going.
+				ImGui::PushID(RowId(c.m.sceneKeys, *sr).c_str());
+				SceneRowColumn(c, row, *sr);
+				ImGui::PopID();
+			} else if (i < kRowFixed) {
+				ImGui::PushID(i);
+				ShakeRowColumn(c, row, i == kRowSpeed);
+				ImGui::PopID();
+			}
+			continue;
+		}
 		const bool camRow = i >= kRowPath && i <= kRowFov;
 		if (graph && camRow && i == graphRow) dl->AddRectFilled(row.min, row.max, Acc().tint);
 		dl->AddLine(ImVec2(row.min.x, row.max.y - 0.5f), ImVec2(row.max.x, row.max.y - 0.5f), s.lineFaint, 1.0f);
-		const float lx = row.min.x + ((i >= kRowPos && i <= kRowShake) || i >= kRowFixed ? S(30.0f) : pad);
+		const float lx = row.min.x + (i == kRowKills ? pad : i >= kRowPos && i <= kRowFov ? S(44.0f) : S(30.0f));
 		const Rect vr(row.min.x, row.min.y, row.max.x - pad, row.max.y);
 		// The row's own button (Auto, + Track) goes in before the row, so it takes the hover.
 		const char* btnLabel = i == kRowPath ? T("Auto") : (i == kRowScene ? T("+ Track") : nullptr);
 		Rect btn;
 		bool btnHov = false, btnPressed = false;
 		ImGui::PushID(i);
+		float right = vr.max.x; // the name ends here
+		if (i == kRowPath) right = CameraNav(c, row) - S(4.0f);
+		if (i == kRowShake) right = ShakeNav(c, row) - S(8.0f);
+		if (i >= kRowPos && i <= kRowFov) right = CameraRowColumn(c, row, i) - S(6.0f);
 		if (btnLabel) {
 			const float aw = TextSize(FontRole::BodyStrong, btnLabel).x + S(12.0f);
-			btn = Rect(vr.max.x - aw, row.min.y + S(4.0f), vr.max.x + S(6.0f), row.max.y - S(4.0f));
+			btn = Rect(right - aw, row.min.y + S(4.0f), right + S(6.0f), row.max.y - S(4.0f));
+			right = btn.min.x - S(6.0f);
 			bool bh;
 			ImGuiID bid;
 			btnPressed = Hit("btn", btn, &btnHov, &bh, &bid) && PressedButton() == 0;
 		}
 		bool hov = false, held = false;
 		ImGuiID iid;
-		const bool pressed = Hit("row", row, &hov, &held, &iid) && PressedButton() == 0;
+		// Camera path, Camera shake and Scene keys fold to one row with the arrow at their left.
+		bool* open = FoldOf(c, i);
+		const Rect fold(row.min.x + S(6.0f), row.min.y, row.min.x + S(26.0f), row.max.y);
+		if (open) {
+			bool foldHov, foldHeld;
+			ImGuiID fid;
+			if (Hit("fold", fold, &foldHov, &foldHeld, &fid) && PressedButton() == 0) { *open = !*open; c.ui.Touch(); }
+			DrawIcon(dl, *open ? Icon::ChevronDown : Icon::ChevronRight, fold.Center(), S(12.0f), foldHov ? Ink::Strong : Ink::Soft, 2.2f);
+		}
+		const bool anyPress = Hit("row", row, &hov, &held, &iid);
+		const bool pressed = anyPress && PressedButton() == 0;
+		if (anyPress && PressedButton() == 1) OpenRowMenu(i, (int)std::lround(PlayheadTick(c)), ImGui::GetIO().MousePos);
 		ImGui::PopID();
 		if (hov) dl->AddRectFilled(row.min, row.max, Wash(0x08));
 		const char* name = "";
@@ -1165,13 +1407,15 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 			name = T("Camera path");
 			nameInk = Ink::Strong;
 			const float sq = S(9.0f);
-			const ImVec2 cc(row.min.x + pad + sq * 0.5f, row.Center().y);
+			const ImVec2 cc(lx + sq * 0.5f, row.Center().y);
 			dl->AddRectFilled(ImVec2(cc.x - sq * 0.5f, cc.y - sq * 0.5f), ImVec2(cc.x + sq * 0.5f, cc.y + sq * 0.5f), Acc().base, S(2.0f));
-			const float nx = row.min.x + pad + sq + S(8.0f);
+			const float nx = lx + sq + S(8.0f);
 			const float nw = TextSize(FontRole::BodyBold, name).x;
 			TextIn(dl, FontRole::BodyBold, Rect(nx, row.min.y, nx + nw, row.max.y), nameInk, name, 0.0f);
-			TextIn(dl, FontRole::Body, Rect(nx + nw + S(6.0f), row.min.y, row.max.x, row.max.y), Ink::Muted,
-				TN((int)p.keys.size(), "{0} key", "{0} keys"), 0.0f);
+			// The count gives way when a long name leaves it no room.
+			const char* count = TN((int)p.keys.size(), "{0} key", "{0} keys");
+			if (nx + nw + S(6.0f) + TextSize(FontRole::Body, count).x <= right)
+				TextIn(dl, FontRole::Body, Rect(nx + nw + S(6.0f), row.min.y, right, row.max.y), Ink::Muted, count, 0.0f);
 			// AUTO: while the timeline plays, the view follows the camera path inside its keys.
 			if (btnHov) dl->AddRectFilled(btn.min, btn.max, s.controlHover, S(4.0f));
 			TextIn(dl, FontRole::BodyStrong, Rect(btn.min.x, btn.min.y, btn.max.x - S(6.0f), btn.max.y),
@@ -1182,71 +1426,49 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 		}
 		case kRowPos:
 			name = T("Position");
-			value = Fmt("%s  %s  %s", Num(tl.live[0], 0), Num(tl.live[1], 0), Num(tl.live[2], 0));
 			break;
 		case kRowRot:
 			name = T("Rotation");
-			value = Fmt("%s  %s  %s", Num(tl.live[3], 1, "\xC2\xB0"), Num(tl.live[4], 1, "\xC2\xB0"), Num(tl.live[5], 1, "\xC2\xB0"));
 			break;
 		case kRowFov:
 			name = T("Field of view");
-			value = Num(tl.live[6], 1);
 			break;
-		case kRowShake: {
+		case kRowShake:
 			name = T("Camera shake");
-			const char* sh = ShakeAtPlayhead(c, PlayheadTick(c));
-			value = sh ? sh : T("Off");
-			valueInk = sh ? Ink::Strong : Ink::Muted;
+			nameInk = Ink::Strong;
 			break;
-		}
 		case kRowScene: {
 			name = T("Scene keys");
-			nameInk = Ink::Muted;
+			nameInk = Ink::Strong;
 			if (btnHov) dl->AddRectFilled(btn.min, btn.max, s.controlHover, S(4.0f));
 			TextIn(dl, FontRole::BodyStrong, Rect(btn.min.x, btn.min.y, btn.max.x - S(6.0f), btn.max.y),
 				btnHov ? Ink::Strong : Ink::Muted, btnLabel, 1.0f);
-			if (btnPressed) {
-				// The Scene keys section arms properties; armed ones get a row here.
-				c.ui.workspace = Workspace::Camera;
-				c.ui.section[(int)Workspace::Camera] = "camera.scenekeys";
-				c.ui.Touch();
-			}
+			if (btnPressed) OpenTrackMenu(ImVec2(btn.min.x, btn.max.y + S(2.0f)));
 			break;
 		}
-		default: {
-			const int pi = rows.SceneProp(i);
-			if (pi >= 0) {
-				const SceneKeysModel::Property& pr = c.m.sceneKeys.props[(size_t)pi];
-				name = T(pr.label.c_str());
-				value = TN((int)pr.keys.size(), "{0} key", "{0} keys");
-				valueInk = Ink::Muted;
-			}
-			break;
-		}
+		default: break;
 		}
 		if (name) {
 			const float nx = i == kRowKills ? lx + S(15.0f) : lx;
-			char buf[256];
 			const float vw = value ? TextSize(FontRole::Num, value).x + S(12.0f) : 0.0f;
-			TextIn(dl, FontRole::Body, Rect(nx, row.min.y, vr.max.x - vw, row.max.y), nameInk,
-				i >= kRowFixed ? Ellipsize(FontRole::Body, name, vr.max.x - vw - nx, buf, sizeof(buf)) : name, 0.0f);
+			TextIn(dl, FontRole::Body, Rect(nx, row.min.y, right - vw, row.max.y), nameInk, name, 0.0f);
 		}
 		if (value) TextIn(dl, FontRole::Num, vr, valueInk, value, 1.0f);
-		if (pressed) {
+		if (pressed && open && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+			*open = !*open;
+			c.ui.Touch();
+		} else if (pressed) {
+			// A click on a layer's name picks all its keys (the old dock's pickRow).
+			if (i == kRowKills) OpenMenuAt(MenuId("tl.killmarks"), ImVec2(row.min.x + pad, row.max.y + S(2.0f)));
+			else SelectRow(c, i);
 			if (camRow) {
 				SetGraphRow(c, i);
-				// A click on the layer's name picks the whole layer (the old dock's pickRow).
-				if (i == kRowPath) SelectAll(c);
-			} else if (i == kRowShake) {
-				const int k = KeyAtTick(p, (int)std::lround(PlayheadTick(c)));
-				if (k >= 0) OpenShakeMenu(p.keys[(size_t)k].tick, ImGui::GetIO().MousePos);
-			} else if (i == kRowKills) {
-				OpenMenuAt(MenuId("tl.killmarks"), ImVec2(row.min.x + pad, row.max.y + S(2.0f)));
-			}
+				if (graph) c.Flag("tl.graph.hideCam", false) = false;
+			} else if (graph && i == kRowShake) ShowOnGraph(c, i, nullptr);
 		}
 		if (hov && i == kRowKills) Tooltip(T("Click to set how big the kill and death marks are"));
 	}
-	dl->PopClipRect();
+	ImGui::PopClipRect();
 	// The size of the kill and death marks (the watched player's are always the bigger ones).
 	if (ImGui::IsPopupOpen(MenuId("tl.killmarks"), ImGuiPopupFlags_None)) {
 		static const float sizes[4] = { 0.75f, 1.0f, 1.5f, 2.0f };
@@ -1259,7 +1481,7 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 		if (pick >= 0) { scale = sizes[pick]; c.ui.Touch(); }
 	}
 	// Rows past the area scroll with the wheel over the column.
-	const float contentH = rows.h * (float)rows.count;
+	const float contentH = rows.h * (float)rows.Slots();
 	const float areaH = rows.clipY1 - rows.clipY0;
 	if (contentH > areaH && col.Contains(ImGui::GetIO().MousePos) && ImGui::GetIO().MouseWheel != 0.0f && ImGui::IsWindowHovered()) {
 		float& sc = c.Value("tl.rowScroll", 0.0f);
@@ -1335,14 +1557,14 @@ void Footer(PanelCtx& c, const Rect& r, bool graph) {
 	const TimelineModel& tl = c.m.timeline;
 	const float pad = S(12.0f);
 	const char* hint;
-	const int n = GraphDomain(c) ? tl.graphSelCount : SelectedKeyCount(c.m.path);
+	const int n = (GraphDomain(c) ? tl.graphSelCount : SelectedKeyCount(c.m.path)) + SceneSelCount(c) + ShakeSelCount();
 	if (n > 0)
 		hint = Fmt("%s \xC2\xB7 %s \xC2\xB7 %s \xC2\xB7 %s", TN(n, "{0} key selected", "{0} keys selected"),
-			T("drag to move"), T("F9 eases"), T("Del deletes"));
+			T("drag to move"), TF("{0} eases", c.m.hud.movie.keyEase.c_str()), T("Del deletes"));
 	else if (graph)
 		hint = T("Click a key to select it \xC2\xB7 drag a key or a handle to change the curve \xC2\xB7 wheel zooms");
 	else
-		hint = T("Click a key to select it \xC2\xB7 drag the ruler to scrub \xC2\xB7 wheel zooms");
+		hint = T("Drag over keys to select them \xC2\xB7 right-click for more \xC2\xB7 wheel zooms, Shift+wheel scrolls");
 	const char* range = tl.renderRange
 		? TF("Render range {0} \xE2\x80\x93 {1}", TimeText(c.m.demo, tl.renderIn, true), TimeText(c.m.demo, tl.renderOut, true))
 		: nullptr;
@@ -1354,14 +1576,21 @@ void Footer(PanelCtx& c, const Rect& r, bool graph) {
 // ---------------------------------------------------------------------------------------- docked
 
 void FollowPlayback(PanelCtx& c, View& v) {
-	static double s_last = -1.0;
+	static double s_last = -1.0, s_playedAt = -1.0;
 	const double ph = PlayheadTick(c);
+	const bool playing = !c.m.demo.paused || c.m.path.playing;
+	if (playing) s_playedAt = ImGui::GetTime();
+	// Pausing runs on for a tick or two after the demo says so: that is no seek.
+	const bool rolling = playing || (s_playedAt >= 0.0 && ImGui::GetTime() - s_playedAt < 0.5);
 	if (G().type == Gesture::None) {
-		const bool playing = !c.m.demo.paused || c.m.path.playing;
 		const double span = v.Span();
 		const bool out = ph > v.t1 || ph < v.t0;
-		// While the demo plays the window pages; a seek out of view brings the playhead back in.
-		if (out && (playing || std::fabs(ph - s_last) > 0.5)) {
+		// While the demo plays the window pages as the playhead runs off its edge. A window you scrolled
+		// away from the playhead stays where you put it until the playhead is in it again. A seek out
+		// of view brings the playhead back in.
+		const bool ranOff = playing && s_last >= v.t0 && s_last <= v.t1;
+		const bool seeked = std::fabs(ph - s_last) > (rolling ? 2.0 * TickRate(c.m.demo) : 0.5);
+		if (out && (ranOff || seeked)) {
 			v.t0 = ph - (playing ? span * 0.05 : span * 0.5);
 			v.t1 = v.t0 + span;
 			Clamp(c, v);
@@ -1392,7 +1621,8 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 
 	// The tracks column's header and the ruler beside it.
 	const Rect colHead(area.min.x, header.min.y, lanesX0, header.max.y);
-	Caption(dl, ImVec2(colHead.min.x + S(12.0f), colHead.min.y + S(7.0f)), Ink::Faint, T("TRACKS"));
+	RowsButton(c, colHead);
+	MagnetLine() = -1.0;
 	{
 		const char* vl = T("VALUE");
 		const float vw = CaptionWidth(vl);
@@ -1401,19 +1631,21 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 	dl->AddLine(ImVec2(area.min.x, header.max.y - 0.5f), ImVec2(area.max.x, header.max.y - 0.5f), Wash(0x0d), 1.0f);
 	dl->AddLine(ImVec2(lanesX0 - 0.5f, header.min.y), ImVec2(lanesX0 - 0.5f, body.max.y), Wash(0x12), 1.0f);
 
-	// The rows: the fixed camera rows, then one per armed scene property.
-	g_sceneRows.clear();
-	for (size_t i = 0; i < c.m.sceneKeys.props.size(); ++i)
-		if (c.m.sceneKeys.props[i].on) g_sceneRows.push_back((int)i);
+	// The rows: the fixed camera rows, then the animated scene properties and the placed objects.
+	if (*FoldOf(c, kRowScene) && !FixedHidden(c, kRowScene)) BuildSceneRows(c, g_sceneRows);
+	else g_sceneRows.clear();
 	Rows rows;
 	rows.h = S(Metric::LaneH);
 	rows.count = kRowFixed + (int)g_sceneRows.size();
-	rows.sceneProps = &g_sceneRows;
+	rows.scene = &g_sceneRows;
+	rows.folded[kRowPos] = rows.folded[kRowRot] = rows.folded[kRowFov] = !*FoldOf(c, kRowPath);
+	rows.folded[kRowStrength] = rows.folded[kRowSpeed] = !*FoldOf(c, kRowShake);
+	for (int i = 0; i < kRowFixed; ++i) rows.folded[i] = rows.folded[i] || FixedHidden(c, i);
 	rows.clipY0 = body.min.y;
 	rows.clipY1 = body.max.y;
 	{
 		float& sc = c.Value("tl.rowScroll", 0.0f);
-		sc = std::clamp(sc, 0.0f, std::max(0.0f, rows.h * (float)rows.count - body.H()));
+		sc = std::clamp(sc, 0.0f, std::max(0.0f, rows.h * (float)rows.Slots() - body.H()));
 		rows.top = body.min.y - sc;
 	}
 	const bool graph = c.m.timeline.view == TimelineModel::View::Graph;
@@ -1427,6 +1659,10 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 	if (graph) Graph(c, lanes, v, GraphRow(c));
 	else Lanes(c, lanes, v, rows);
 	Playhead(c, v, ruler.min.y, lanes.max.y, true);
+	if (MagnetLine() >= 0.0 && v.Visible(MagnetLine())) {
+		const float x = std::floor(v.X(MagnetLine())) + 0.5f;
+		dl->AddLine(ImVec2(x, ruler.min.y), ImVec2(x, lanes.max.y), Acc().base, 1.0f);
+	}
 	if (graph) GraphLegend(c, lanes, GraphRow(c));
 
 	// The whole demo, with the window you are looking at.
@@ -1439,6 +1675,8 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 	}
 	dl->AddLine(ImVec2(area.min.x, footer.min.y + 0.5f), ImVec2(area.max.x, footer.min.y + 0.5f), Wash(0x0d), 1.0f);
 	Footer(c, footer, graph);
+	SceneMenus(c, &v);
+	g_view = v;
 	(void)s;
 }
 
@@ -1575,26 +1813,78 @@ void Slim(PanelCtx& c, const Rect& area) {
 // ---------------------------------------------------------------------------------------- keys
 
 // The timeline's shortcuts (the old dock's `grapheditor key ...` set): Del, Ctrl+Z / Ctrl+Shift+Z /
-// Ctrl+Y, Ctrl+A, F9 / Shift+F9 / Ctrl+Shift+F9. Space, J, K, L and the arrows stay CS2's director
-// keys (MovieMode), which still receive them. They act while the pointer is over the timeline or the
-// last click landed in it, so Del in a section (a scene object, a graph node) never deletes keys too.
+// Ctrl+Y, Ctrl+A, the ease key (F9 unless rebound) alone, with Shift and with Ctrl+Shift, Ctrl+C, Ctrl+X
+// and Ctrl+V, Esc to drop a drag, and an editor's plain keys: Up / Down for the previous / next key,
+// marker or cut, Alt+arrows to nudge what is selected (Shift: ten ticks), M a marker, I / O the render
+// range, U only the rows with keys, \ Fit. A plain key gives way to a director key on the same key
+// (Space, J, K, L and Left / Right are MovieMode's). They act while the pointer is over the timeline or
+// the last click landed in it, so Del in a section (a scene object, a graph node) never deletes keys too.
+// timelineKeys tells the host which presses to keep from the game.
 void Keys(PanelCtx& c, const Rect& area) {
+	c.ui.timelineKeys = kTimelineKeysNone;
 	ImGuiIO& io = ImGui::GetIO();
 	const bool over = area.Contains(io.MousePos);
 	static bool s_focus = false;
 	for (int b = 0; b < 3; ++b)
 		if (ImGui::IsMouseClicked(b)) s_focus = over;
 	if (io.WantTextInput || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return;
-	if (!over && !s_focus) return;
+	if (G().type != Gesture::None) {
+		if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) CancelGesture(c);
+		return; // a drag keeps the keys it started with
+	}
+	if (!over && !s_focus) {
+		// Undo reaches the camera path and the scene keys from the Camera tab's sections too.
+		if (c.ui.workspace != Workspace::Camera) return;
+		c.ui.timelineKeys = kTimelineKeysUndo;
+		if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false)) UndoRedo(c, io.KeyShift);
+		if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false)) UndoRedo(c, true);
+		return;
+	}
+	c.ui.timelineKeys = kTimelineKeysAll;
 	if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) DeleteSelection(c);
 	if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false)) UndoRedo(c, io.KeyShift);
 	if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false)) UndoRedo(c, true);
 	if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_A, false)) SelectAll(c);
-	if (ImGui::IsKeyPressed(ImGuiKey_F9, false))
+	const int ph = (int)std::lround(PlayheadTick(c));
+	if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_C, false)) CopySelection(c);
+	if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_X, false)) { CopySelection(c); DeleteSelection(c); }
+	if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_V, false) && !SlimMode()) PasteAt(c, ph);
+	if (io.KeyAlt && !io.KeyCtrl) {
+		const int by = io.KeyShift ? 10 : 1;
+		if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true)) Nudge(c, -by);
+		if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, true)) Nudge(c, by);
+	}
+	if (!io.KeyCtrl && !io.KeyAlt && !io.KeyShift && !SlimMode()) {
+		auto plain = [&](ImGuiKey key) { return PlainKeyFree(c, key) && ImGui::IsKeyPressed(key, false); };
+		if (plain(ImGuiKey_UpArrow)) JumpKey(c, -1, true);
+		if (plain(ImGuiKey_DownArrow)) JumpKey(c, 1, true);
+		if (plain(ImGuiKey_M)) AddCue(c, ph);
+		if (plain(ImGuiKey_I)) SetRange(c, true, ph);
+		if (plain(ImGuiKey_O)) SetRange(c, false, ph);
+		if (plain(ImGuiKey_U)) { bool& f = c.Flag("tl.onlyKeyed", false); f = !f; c.ui.Touch(); }
+		if (plain(ImGuiKey_Backslash)) Fit(c, g_view);
+	}
+	const ImGuiKey ease = c.m.hud.movie.easeKey > 0 ? (ImGuiKey)c.m.hud.movie.easeKey : ImGuiKey_F9;
+	if (ImGui::IsKeyPressed(ease, false))
 		EaseSelection(c, io.KeyShift ? (io.KeyCtrl ? "out" : "in") : "inout");
 }
 
 } // namespace
+
+bool TimelineTakesKey(int level, int key, bool ctrl, bool alt) {
+	if (level == kTimelineKeysNone) return false;
+	if (ctrl && !alt) {
+		if (key == ImGuiKey_Z || key == ImGuiKey_Y) return true;
+		return level == kTimelineKeysAll && (key == ImGuiKey_A || key == ImGuiKey_C || key == ImGuiKey_V || key == ImGuiKey_X);
+	}
+	if (level != kTimelineKeysAll || ctrl) return false;
+	if (alt) return key == ImGuiKey_LeftArrow || key == ImGuiKey_RightArrow;
+	switch (key) {
+	case ImGuiKey_Delete: case ImGuiKey_Backspace: case ImGuiKey_UpArrow: case ImGuiKey_DownArrow:
+	case ImGuiKey_U: case ImGuiKey_M: case ImGuiKey_I: case ImGuiKey_O: case ImGuiKey_Backslash: return true;
+	default: return false;
+	}
+}
 
 float TimelineHeight(TimelineMode mode) {
 	switch (mode) {
@@ -1608,6 +1898,7 @@ void Timeline(PanelCtx& c, const Rect& area, TimelineMode mode) {
 	if (!area.Valid()) return;
 	ImGui::PushID("timeline");
 	SyncSelection(c.m.path);
+	SlimMode() = mode == TimelineMode::Slim;
 	if (mode == TimelineMode::Slim) Slim(c, area);
 	else Docked(c, area, mode);
 	KeyMenus(c);

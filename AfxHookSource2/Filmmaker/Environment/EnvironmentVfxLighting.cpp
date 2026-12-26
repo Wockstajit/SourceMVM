@@ -10,16 +10,29 @@
 #include "../../MirvTime.h"
 #include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
 #include <Windows.h>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <cstring>
 
 namespace Filmmaker::Environment {
 namespace {
+std::atomic<bool> g_vfxConsumersActive{false};
 std::mutex mutex;
 std::vector<VfxLightPulse> pulses;
 std::string currentMap;
 double lastTime = -1;
+uint64_t vfxEventEpoch = 1;
+struct MollyCache {
+    bool valid = false;
+    bool demoTimeValid = false;
+    double time = 0;
+    int frameCount = -1;
+    uint64_t entityEpoch = 0;
+    uint64_t eventEpoch = 0;
+    CEntityInstance* viewer = nullptr;
+    std::vector<MollyLightSource> sources;
+} mollyCache;
 struct InfernoSource {int index=-1;uint32_t handle=0;bool ending=false;};
 std::vector<InfernoSource> infernos;
 struct RecentBlast {Vec3 position{};double time=0;bool flash=false;};
@@ -42,14 +55,21 @@ bool ReadAttachment(CEntityInstance* entity,const char* name,Vec3& position) {
         position={origin.x,origin.y,origin.z};return Finite(position);
     } __except(EXCEPTION_EXECUTE_HANDLER){return false;}
 }
-bool PawnSource(CEntityInstance* pawn,const char* attachment,SourcePose& pose) {
+CEntityInstance* ResolveViewerPawn() {
+    __try {
+        auto viewer=CosmeticEntFromIndex(AfxGetSpectatedPawnIndex());
+        if(!viewer)viewer=AfxGetLocalViewerPawn();
+        return viewer;
+    } __except(EXCEPTION_EXECUTE_HANDLER){return nullptr;}
+}
+bool PawnSource(CEntityInstance* pawn,const char* attachment,SourcePose& pose,CEntityInstance* viewer=nullptr) {
     __try {
         if(!pawn||!pawn->IsPlayerPawn())return false;
         float eye[3]{},angles[3]{};pawn->GetRenderEyeOrigin(eye);pawn->GetRenderEyeAngles(angles);
         pose.eye={eye[0],eye[1],eye[2]};
         const auto handle=pawn->GetActiveWeaponHandle();
         auto weapon=handle.IsValid()?CosmeticEntFromIndex(handle.GetEntryIndex()):nullptr;
-        auto viewer=CosmeticEntFromIndex(AfxGetSpectatedPawnIndex());if(!viewer)viewer=AfxGetLocalViewerPawn();
+        if(!viewer){viewer=CosmeticEntFromIndex(AfxGetSpectatedPawnIndex());if(!viewer)viewer=AfxGetLocalViewerPawn();}
         void* viewmodel=nullptr;
         if(viewer==pawn)ResolveViewmodelWeaponEntityIndex(reinterpret_cast<unsigned char*>(pawn),nullptr,nullptr,0,&viewmodel);
         CEntityInstance* candidates[2]{static_cast<CEntityInstance*>(viewmodel),weapon};
@@ -68,11 +88,11 @@ bool PawnSource(CEntityInstance* pawn,const char* attachment,SourcePose& pose) {
         pose.source="eye";pose.target=pawn;return Finite(pose.position);
     } __except(EXCEPTION_EXECUTE_HANDLER){return false;}
 }
-bool MuzzlePosition(int userid,SourcePose& pose) {
+bool MuzzlePosition(int userid,SourcePose& pose,CEntityInstance* viewer=nullptr) {
     __try {
         auto controller=CosmeticEntFromIndex(userid+1);if(!controller||!controller->IsPlayerController())return false;
         const auto handle=controller->GetPlayerPawnHandle();
-        return handle.IsValid()&&PawnSource(CosmeticEntFromIndex(handle.GetEntryIndex()),"muzzle",pose);
+        return handle.IsValid()&&PawnSource(CosmeticEntFromIndex(handle.GetEntryIndex()),"muzzle",pose,viewer);
     } __except(EXCEPTION_EXECUTE_HANDLER){return false;}
 }
 // The rounds in a player's active weapon and that weapon's entity index; false when either cannot
@@ -113,14 +133,14 @@ bool ReadFire(CEntityInstance* entity,FireSnapshot& fire) {
         return true;
     } __except(EXCEPTION_EXECUTE_HANDLER){return false;}
 }
-bool HeldFire(CEntityInstance* pawn,SourcePose& pose,int& weaponIndex) {
+bool HeldFire(CEntityInstance* pawn,SourcePose& pose,int& weaponIndex,CEntityInstance* viewer) {
     __try {
         if(!pawn||!pawn->IsPlayerPawn())return false;const auto handle=pawn->GetActiveWeaponHandle();
         auto weapon=handle.IsValid()?CosmeticEntFromIndex(handle.GetEntryIndex()):nullptr;
         if(!weapon||!weapon->GetClassName()||strcmp(weapon->GetClassName(),"weapon_molotov"))return false;
         const auto offset=g_clientDllOffsets.EnvironmentVfx.grenadePinPulled;
         if(!offset||!*reinterpret_cast<bool*>(reinterpret_cast<unsigned char*>(weapon)+offset))return false;
-        weaponIndex=handle.GetEntryIndex();return PawnSource(pawn,"molotov_particle",pose);
+        weaponIndex=handle.GetEntryIndex();return PawnSource(pawn,"molotov_particle",pose,viewer);
     } __except(EXCEPTION_EXECUTE_HANDLER){return false;}
 }
 bool FlyingFire(CEntityInstance* entity,Vec3& position) {
@@ -144,6 +164,21 @@ void TrackFire(int entity,unsigned slot,const char* kind,Vec3 position,float lum
     fire.pulse.light=VfxEmitter(kind,position,{1,.52f,.16f},lumens,range,radius);fires.push_back(fire);
 }
 void GatherMollySources(std::vector<MollyLightSource>& sources,bool log) {
+    double nowTime = 0;
+    const bool demoTimeValid = g_MirvTime.GetFractionalDemoTime(nowTime);
+    if (!demoTimeValid) nowTime = g_MirvTime.curtime_get();
+    const int frameCount = g_MirvTime.framecount_get();
+    const uint64_t entityEpoch = AfxEntityRegistry_Epoch();
+    CEntityInstance* const viewer = ResolveViewerPawn();
+    if (!log && mollyCache.valid &&
+        mollyCache.entityEpoch == entityEpoch &&
+        mollyCache.eventEpoch == vfxEventEpoch &&
+        mollyCache.viewer == viewer &&
+        mollyCache.demoTimeValid == demoTimeValid &&
+        ((demoTimeValid && mollyCache.time == nowTime) || (!demoTimeValid && mollyCache.frameCount == frameCount && mollyCache.time == nowTime))) {
+        sources = mollyCache.sources;
+        return;
+    }
     // Client-only infernos have no script classname and report their network base
     // class. The creation event supplies their actual handle; validate its serial
     // every frame before reading the schema's burning arrays.
@@ -164,27 +199,66 @@ void GatherMollySources(std::vector<MollyLightSource>& sources,bool log) {
     infernos.erase(std::remove_if(infernos.begin(),infernos.end(),[&](const auto& source){
         return source.ending;
     }),infernos.end());
-    const int highest=(std::min)(GetHighestEntityIndex(),32768);
-    for(int index=0;index<=highest;++index){auto entity=CosmeticEntFromIndex(index);if(!entity)continue;
-        const char* kind=VfxEntityClass(entity);if(!kind)continue;
-        if(!strcmp(kind,"molotov_projectile")||!strcmp(kind,"C_MolotovProjectile")){Vec3 position{};
-            if(FlyingFire(entity,position))sources.push_back({EntityHandle(entity),0,index,"vfx:bottle",position,900,220,16});
-        } else if(entity->IsPlayerPawn()){
-            SourcePose pose;int weapon=-1;if(HeldFire(entity,pose,weapon)){
-                sources.push_back({EntityHandle(CosmeticEntFromIndex(weapon)),0,weapon,"vfx:held",pose.position,900,220,16});
-                if(log)MvmDebugLog_LinefAlways("environment.vfx.held","entity=%d source=%s target=%p pinOffset=%td position=%.2f,%.2f,%.2f",weapon,pose.source,pose.target,g_clientDllOffsets.EnvironmentVfx.grenadePinPulled,pose.position.x,pose.position.y,pose.position.z);
+    if (AfxEntityRegistry_Ready()) {
+        for (const auto& entry : AfxEntityRegistry_Projectiles()) {
+            auto* entity = AfxResolveTrackedEntity(entry);
+            if (!entity) continue;
+            const char* kind = VfxEntityClass(entity);
+            if (!kind) continue;
+            if (!strcmp(kind, "molotov_projectile") || !strcmp(kind, "C_MolotovProjectile")) {
+                Vec3 position{};
+                if (FlyingFire(entity, position))
+                    sources.push_back({entry.handle, 0, entry.index, "vfx:bottle", position, 900, 220, 16});
+            }
+        }
+        for (const auto& entry : AfxEntityRegistry_PlayerPawns()) {
+            auto* entity = AfxResolveTrackedEntity(entry);
+            if (!entity) continue;
+            SourcePose pose; int weapon = -1;
+            if (HeldFire(entity, pose, weapon, viewer)) {
+                sources.push_back({EntityHandle(CosmeticEntFromIndex(weapon)), 0, weapon, "vfx:held", pose.position, 900, 220, 16});
+                if (log) MvmDebugLog_LinefAlways("environment.vfx.held","entity=%d source=%s target=%p pinOffset=%td position=%.2f,%.2f,%.2f",weapon,pose.source,pose.target,g_clientDllOffsets.EnvironmentVfx.grenadePinPulled,pose.position.x,pose.position.y,pose.position.z);
+            }
+        }
+    } else {
+        const int highest=(std::min)(GetHighestEntityIndex(),32768);
+        for(int index=0;index<=highest;++index){auto entity=CosmeticEntFromIndex(index);if(!entity)continue;
+            const char* kind=VfxEntityClass(entity);if(!kind)continue;
+            if(!strcmp(kind,"molotov_projectile")||!strcmp(kind,"C_MolotovProjectile")){Vec3 position{};
+                if(FlyingFire(entity,position))sources.push_back({EntityHandle(entity),0,index,"vfx:bottle",position,900,220,16});
+            } else if(entity->IsPlayerPawn()){
+                SourcePose pose;int weapon=-1;if(HeldFire(entity,pose,weapon,viewer)){
+                    sources.push_back({EntityHandle(CosmeticEntFromIndex(weapon)),0,weapon,"vfx:held",pose.position,900,220,16});
+                    if(log)MvmDebugLog_LinefAlways("environment.vfx.held","entity=%d source=%s target=%p pinOffset=%td position=%.2f,%.2f,%.2f",weapon,pose.source,pose.target,g_clientDllOffsets.EnvironmentVfx.grenadePinPulled,pose.position.x,pose.position.y,pose.position.z);
+                }
             }
         }
     }
     if(sources.size()>128)sources.resize(128);
+    mollyCache.valid = true;
+    mollyCache.demoTimeValid = demoTimeValid;
+    mollyCache.time = nowTime;
+    mollyCache.frameCount = frameCount;
+    mollyCache.entityEpoch = entityEpoch;
+    mollyCache.eventEpoch = vfxEventEpoch;
+    mollyCache.viewer = viewer;
+    mollyCache.sources = sources;
 }
 bool EffectPosition(int entity,bool bomb,Vec3& position) {
     __try {
         auto effect=entity>=0?CosmeticEntFromIndex(entity):nullptr;
         if(!effect&&bomb){
-            const int highest=(std::min)(GetHighestEntityIndex(),32768);
-            for(int i=0;i<=highest;++i){auto candidate=CosmeticEntFromIndex(i);
-                if(candidate&&candidate->GetClassName()&&!strcmp(candidate->GetClassName(),"planted_c4")){effect=candidate;break;}}
+            if(AfxEntityRegistry_Ready()){
+                for(const auto& entry:AfxEntityRegistry_Projectiles()){
+                    auto candidate=AfxResolveTrackedEntity(entry);
+                    const char* kind=candidate?VfxEntityClass(candidate):nullptr;
+                    if(kind&&(!strcmp(kind,"planted_c4")||!strcmp(kind,"C_PlantedC4"))){effect=candidate;break;}
+                }
+            }else{
+                const int highest=(std::min)(GetHighestEntityIndex(),32768);
+                for(int i=0;i<=highest;++i){auto candidate=CosmeticEntFromIndex(i);
+                    if(candidate&&candidate->GetClassName()&&!strcmp(candidate->GetClassName(),"planted_c4")){effect=candidate;break;}}
+            }
         }
         if(!effect)return false;
         effect->GetOrigin(position.x,position.y,position.z);return Finite(position);
@@ -192,8 +266,13 @@ bool EffectPosition(int entity,bool bomb,Vec3& position) {
 }
 }
 void ResetVfxLightingSources() {
+    g_vfxConsumersActive.store(false, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(mutex);
     pulses.clear();fires.clear();infernos.clear();blasts.clear();shots.clear();shotMemory.clear();currentMap.clear();lastTime=-1;
+    ++vfxEventEpoch;mollyCache.valid=false;mollyCache.sources.clear();
+}
+void SetVfxConsumersActive(bool active) {
+    g_vfxConsumersActive.store(active, std::memory_order_relaxed);
 }
 std::vector<VfxBlast> CaptureVfxBlasts(double time) {
     std::lock_guard<std::mutex> lock(mutex);
@@ -243,16 +322,21 @@ bool IsVfxLightingEvent(const char* name) {
         !strcmp(name,"bomb_exploded") || !strcmp(name,"round_start"));
 }
 void OnVfxLightingEvent(const char* name, const JsonValue& data) {
+    // High-frequency gunfire events only feed short-lived muzzle lights and fog-shot points,
+    // which are consumed only while Environment is active. Skip SEH/attachment/viewmodel work
+    // when Environment is off while keeping inferno and blast tracking intact for mid-round enable.
+    if (!strcmp(name,"weapon_fire") && !g_vfxConsumersActive.load(std::memory_order_relaxed)) return;
     // The Environment frame's own clock (CaptureFrame), so a pulse starts on the time it is drawn at.
     double time = 0;
     if (!g_MirvTime.GetFractionalDemoTime(time)) time = g_MirvTime.curtime_get();
     if (!std::isfinite(time)) return;
     const int entity = int(Number(data,"entityid",-1));
     std::lock_guard<std::mutex> lock(mutex);
-    if (!strcmp(name,"round_start")) { pulses.clear(); fires.clear(); infernos.clear(); blasts.clear(); shots.clear(); shotMemory.clear(); lastTime=-1; return; }
+    if (!strcmp(name,"round_start")) { pulses.clear(); fires.clear(); infernos.clear(); blasts.clear(); shots.clear(); shotMemory.clear(); lastTime=-1; ++vfxEventEpoch; mollyCache.valid=false; return; }
     if (!strcmp(name,"inferno_expire") || !strcmp(name,"inferno_extinguish")) {
         for(auto& source:infernos)if(entity<0||source.index==entity)source.ending=true;
         for(auto& fire:fires)if(fire.pulse.light.identity=="vfx:fire"&&(entity<0||fire.pulse.entity==entity))EndVfxPulse(fire.pulse,time);
+        ++vfxEventEpoch;mollyCache.valid=false;
         if(MvmDebugLog_Active())MvmDebugLog_LinefAlways("environment.vfx","event=%s time=%.3f entity=%d fade=%.2f",name,time,entity,VfxExtinguishFade);
         return;
     }
@@ -261,6 +345,7 @@ void OnVfxLightingEvent(const char* name, const JsonValue& data) {
         if(source&&read&&infernos.size()<32){
             infernos.erase(std::remove_if(infernos.begin(),infernos.end(),[&](const auto& old){return old.index==entity;}),infernos.end());
             infernos.push_back({entity,EntityHandle(source),false});
+            ++vfxEventEpoch;mollyCache.valid=false;
         }
         if(MvmDebugLog_Active()){const auto& o=g_clientDllOffsets.EnvironmentVfx;MvmDebugLog_LinefAlways("environment.vfx.fire.read","entity=%d target=%p class=%s read=%d count=%d posOff=%td burnOff=%td countOff=%td",entity,source,source?VfxEntityClass(source):"none",read,fire.count,o.firePositions,o.fireBurning,o.fireCount);}
         return; // The native burning patches own emission.
@@ -304,9 +389,10 @@ void OnVfxLightingEvent(const char* name, const JsonValue& data) {
     if (MvmDebugLog_Active()) MvmDebugLog_LinefAlways("environment.vfx","event=%s time=%.3f entity=%d position=%.2f,%.2f,%.2f lumens=%.0f duration=%.2f",name,time,entity,position.x,position.y,position.z,pulse.light.lumens,pulse.duration);
 }
 void CaptureVfxLights(Relight::Scene& scene,double time,const std::string& map,bool active) {
+    g_vfxConsumersActive.store(active, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(mutex);
     const bool mapChanged=!currentMap.empty()&&currentMap!=map;
-    if (mapChanged || (lastTime>=0 && time<lastTime-.001)) {pulses.clear();fires.clear();}
+    if (mapChanged || (lastTime>=0 && time<lastTime-.001)) {pulses.clear();fires.clear();++vfxEventEpoch;mollyCache.valid=false;}
     // A backward seek replays inferno_startburn before this render capture. Do not
     // discard those fresh sources; GatherMollySources validates their entity serials.
     if(mapChanged)infernos.clear();
@@ -322,8 +408,9 @@ void CaptureVfxLights(Relight::Scene& scene,double time,const std::string& map,b
     for(auto& fire:fires){if(!fire.seen)EndVfxPulse(fire.pulse,time);
         auto light=fire.pulse.light;light.transientGroup=fire.pulse.entity;light.brightnessScale*=VfxLightEnergy(fire.pulse,time)*VfxFireFlicker(time,unsigned(fire.pulse.entity)*4+fire.slot);if(light.brightnessScale>0)scene.lights.push_back(std::move(light));}
     fires.erase(std::remove_if(fires.begin(),fires.end(),[&](const auto& fire){return VfxLightExpired(fire.pulse,time);}),fires.end());
+    CEntityInstance* const viewer = pulses.empty() ? nullptr : ResolveViewerPawn();
     for (auto& pulse:pulses) {
-        if(pulse.userid>=0){SourcePose pose;if(MuzzlePosition(pulse.userid,pose)){pulse.light.position=pose.position;pulse.light.viewmodelEmitter=!strcmp(pose.source,"viewmodel");}}
+        if(pulse.userid>=0){SourcePose pose;if(MuzzlePosition(pulse.userid,pose,viewer)){pulse.light.position=pose.position;pulse.light.viewmodelEmitter=!strcmp(pose.source,"viewmodel");}}
 
         auto light=pulse.light;
         light.brightnessScale*=VfxLightEnergy(pulse,time);

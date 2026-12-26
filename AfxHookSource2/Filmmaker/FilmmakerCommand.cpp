@@ -48,6 +48,7 @@
 #include "Movie/WeaponBob.h"
 #include "Movie/WeaponPivot.h"
 #include "Movie/ParticleFx.h"
+#include "Movie/LowFpsSim.h"      // "lowfps": ragdolls at real speed below 64 fps
 #include "Movie/RagdollPhysics.h" // "ragdollphys": gravity/friction/limit/collide convar knobs
 #include "Movie/RagdollWeapon.h"  // "ragdollweapon": held death weapon + visual discharge
 #include "Movie/DeathAnimations.h" // "deathanim": clip-exact death animations, then ragdoll
@@ -87,12 +88,37 @@
 #include "../../Shared/AfxConsole.h"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 namespace {
+
+struct SubcmdHash {
+	size_t operator()(const char* s) const noexcept {
+		if (!s) return 0;
+		uint64_t h = 14695981039346656037ULL;
+		for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+			unsigned char c = *p;
+			if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
+			h ^= c;
+			h *= 1099511628211ULL;
+		}
+		return static_cast<size_t>(h);
+	}
+};
+
+struct SubcmdEq {
+	bool operator()(const char* a, const char* b) const noexcept {
+		if (a == b) return true;
+		if (!a || !b) return false;
+		return 0 == _stricmp(a, b);
+	}
+};
+
+using SubcmdHandler = void(*)(int argc, advancedfx::ICommandArgs* args, const char* cmd);
 
 std::string FormatDuration(int seconds) {
 	if (seconds <= 0)
@@ -190,7 +216,7 @@ void PrintHelp(const char* cmd) {
 		"%s pathshake [...] - GTA V shake styles ON A CAMERA KEYFRAME (right-click a timeline diamond; run for sub-help).\n"
 		"%s render [...] - camera-editor render workflow (status, range, camera, start, cancel; run for sub-help).\n"
 		"%s window [...] - free window resizing + the live size/aspect-ratio readout (run for sub-help).\n"
-		"%s onboarding [...] - Clippy's onboarding tutorial prototype, also mvm_onboarding (run status for state).\n"
+		"%s onboarding [...] - Clappy's short tour, also mvm_onboarding (restart, off, reset, status).\n"
 		, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd
 	);
 	advancedfx::Message("%s legs [on|off|toggle] - draw your legs in first person (also in Config > Viewmodel).\n", cmd);
@@ -279,363 +305,301 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 	}
 
 	const char* sub = args->ArgV(1);
+	if (!sub) {
+		PrintHelp(cmd);
+		return;
+	}
 
-	if (0 == _stricmp(sub, "scan") || 0 == _stricmp(sub, "rescan")) {
+	auto handleScan = [](int, advancedfx::ICommandArgs*, const char*) {
 		Filmmaker::RequestRescan();
 		advancedfx::Message("mirv_filmmaker: scan requested.\n");
-	} else if (0 == _stricmp(sub, "list")) {
-		DoList();
-	} else if (0 == _stricmp(sub, "folders")) {
-		DoFolders();
-	} else if (0 == _stricmp(sub, "addfolder")) {
-		if (argc >= 3) {
-			const auto folder = Filmmaker::Utf8ToWide(args->ArgV(2));
-			std::error_code ec;
-			if (!std::filesystem::is_directory(std::filesystem::path(folder), ec)) {
-				advancedfx::Warning("mirv_filmmaker: folder does not exist or cannot be read.\n");
+	};
+
+	static const std::unordered_map<const char*, SubcmdHandler, SubcmdHash, SubcmdEq> kDispatch = {
+		{ "scan", handleScan },
+		{ "rescan", handleScan },
+		{ "list", [](int, advancedfx::ICommandArgs*, const char*) { DoList(); } },
+		{ "folders", [](int, advancedfx::ICommandArgs*, const char*) { DoFolders(); } },
+		{ "addfolder", [](int argc, advancedfx::ICommandArgs* args, const char*) {
+			if (argc >= 3) {
+				const auto folder = Filmmaker::Utf8ToWide(args->ArgV(2));
+				std::error_code ec;
+				if (!std::filesystem::is_directory(std::filesystem::path(folder), ec)) {
+					advancedfx::Warning("mirv_filmmaker: folder does not exist or cannot be read.\n");
+					return;
+				}
+				Filmmaker::Library().AddFolder(folder);
+				Filmmaker::RequestRescan();
+				advancedfx::Message("mirv_filmmaker: demo folder added; scan requested.\n");
+			} else {
+				Filmmaker::RequestAddFolder();
+				advancedfx::Message("mirv_filmmaker: opening folder picker...\n");
+			}
+		} },
+		{ "removefolder", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			if (argc < 3) { advancedfx::Warning("usage: %s removefolder <index>\n", cmd); return; }
+			DoRemoveFolder(args->ArgV(2));
+		} },
+		{ "watch", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			if (argc < 3) { advancedfx::Warning("usage: %s watch <index>\n", cmd); return; }
+			Filmmaker::Watch((size_t)atoi(args->ArgV(2)));
+		} },
+		{ "project", [](int, advancedfx::ICommandArgs*, const char*) {
+			const std::wstring root = Filmmaker::DemoProjectStore_Root();
+			const std::wstring playing = Filmmaker::PlayingDemoPath();
+			std::wstring dir;
+			if (!playing.empty())
+				dir = Filmmaker::DemoProjectStore_ProjectDirectory(Filmmaker::ProjectGame::Cs2, playing);
+			advancedfx::Message("mirv_filmmaker: project root %s\n", Filmmaker::WideToUtf8(root).c_str());
+			if (!playing.empty())
+				advancedfx::Message("  playing %s\n  folder  %s\n",
+					Filmmaker::WideToUtf8(playing).c_str(), Filmmaker::WideToUtf8(dir).c_str());
+			else
+				advancedfx::Message("  no demo playing\n");
+		} },
+		{ "hide", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			if (argc < 3) { advancedfx::Warning("usage: %s hide <index>\n", cmd); return; }
+			const size_t idx = (size_t)atoi(args->ArgV(2));
+			if (Filmmaker::Library().HideDemo(idx))
+				advancedfx::Message("mirv_filmmaker: removed demo %zu from the list (file kept on disk).\n", idx);
+			else
+				advancedfx::Warning("mirv_filmmaker: no demo at index %zu (or already removed).\n", idx);
+		} },
+		{ "fphide", [](int argc, advancedfx::ICommandArgs* args, const char*) {
+			if (argc < 3) {
+				advancedfx::Message("mirv_filmmaker: fphide = %s (hide first-person arms/gun while free cam is detached).\n",
+					Filmmaker::FpHideWhenDetached() ? "on" : "off");
 				return;
 			}
-			Filmmaker::Library().AddFolder(folder);
-			Filmmaker::RequestRescan();
-			advancedfx::Message("mirv_filmmaker: demo folder added; scan requested.\n");
-		} else {
-			Filmmaker::RequestAddFolder();
-			advancedfx::Message("mirv_filmmaker: opening folder picker...\n");
-		}
-	} else if (0 == _stricmp(sub, "removefolder")) {
-		if (argc < 3) { advancedfx::Warning("usage: %s removefolder <index>\n", cmd); return; }
-		DoRemoveFolder(args->ArgV(2));
-	} else if (0 == _stricmp(sub, "watch")) {
-		if (argc < 3) { advancedfx::Warning("usage: %s watch <index>\n", cmd); return; }
-		Filmmaker::Watch((size_t)atoi(args->ArgV(2)));
-	} else if (0 == _stricmp(sub, "project")) {
-		const std::wstring root = Filmmaker::DemoProjectStore_Root();
-		const std::wstring playing = Filmmaker::PlayingDemoPath();
-		std::wstring dir;
-		if (!playing.empty())
-			dir = Filmmaker::DemoProjectStore_ProjectDirectory(Filmmaker::ProjectGame::Cs2, playing);
-		advancedfx::Message("mirv_filmmaker: project root %s\n", Filmmaker::WideToUtf8(root).c_str());
-		if (!playing.empty())
-			advancedfx::Message("  playing %s\n  folder  %s\n",
-				Filmmaker::WideToUtf8(playing).c_str(), Filmmaker::WideToUtf8(dir).c_str());
-		else
-			advancedfx::Message("  no demo playing\n");
-	} else if (0 == _stricmp(sub, "hide")) {
-		if (argc < 3) { advancedfx::Warning("usage: %s hide <index>\n", cmd); return; }
-		const size_t idx = (size_t)atoi(args->ArgV(2));
-		if (Filmmaker::Library().HideDemo(idx))
-			advancedfx::Message("mirv_filmmaker: removed demo %zu from the list (file kept on disk).\n", idx);
-		else
-			advancedfx::Warning("mirv_filmmaker: no demo at index %zu (or already removed).\n", idx);
-	} else if (0 == _stricmp(sub, "fphide")) {
-		if (argc < 3) {
-			advancedfx::Message("mirv_filmmaker: fphide = %s (hide first-person arms/gun while free cam is detached).\n",
-				Filmmaker::FpHideWhenDetached() ? "on" : "off");
-			return;
-		}
-		const char* v = args->ArgV(2);
-		const bool on = (0 == _stricmp(v, "toggle")) ? !Filmmaker::FpHideWhenDetached() : (0 == _stricmp(v, "on"));
-		Filmmaker::SetFpHideWhenDetached(on);
-		advancedfx::Message("mirv_filmmaker: fphide = %s.\n", on ? "on" : "off");
-	} else if (0 == _stricmp(sub, "legs")) {
-		if (argc >= 3) {
 			const char* v = args->ArgV(2);
-			if (0 == _stricmp(v, "toggle")) Filmmaker::FirstPersonLegs_SetShown(!Filmmaker::FirstPersonLegs_Shown());
-			else if (0 == _stricmp(v, "on")) Filmmaker::FirstPersonLegs_SetShown(true);
-			else if (0 == _stricmp(v, "off")) Filmmaker::FirstPersonLegs_SetShown(false);
-			else { advancedfx::Warning("usage: %s legs [on|off|toggle]\n", cmd); return; }
-		}
-		advancedfx::Message("mirv_filmmaker: first-person legs = %s (third person always keeps them).\n",
-			Filmmaker::FirstPersonLegs_Shown() ? "on" : "off");
-	} else if (0 == _stricmp(sub, "world")) {
-		Filmmaker::World_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "environment")) {
-		Filmmaker::Environment::RunCommand(args);
-	} else if (0 == _stricmp(sub, "heatmap")) {
-		Filmmaker::Heatmap::RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "altenv")) {
-		Filmmaker::AltEnvironment::RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "csgoport")) {
-		Filmmaker::DemoCsgoPort_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "worldwarp")) {
-		Filmmaker::WorldWarp_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "decals")) {
-		Filmmaker::WorldDecals::RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "nodes")) {
-		Filmmaker::EffectNodes::RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "eventfx")) {
-		Filmmaker::EventFx_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "ragdollphys")) {
-		Filmmaker::RagdollPhysics_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "deathanim")) {
-		Filmmaker::DeathAnimations_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "nervous")) {
-		Filmmaker::NervousSystem_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "ragdollweapon")) {
-		Filmmaker::RagdollWeapon_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "methodacting")) {
-		Filmmaker::MethodActing_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "health")) {
-		Filmmaker::Filmmaker_RunHealthCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "gpuprofile")) {
-		const char* mode = argc >= 3 ? args->ArgV(2) : "";
-		if (0 == _stricmp(mode, "on")) Filmmaker::GpuProfile::SetEnabled(true);
-		else if (0 == _stricmp(mode, "off")) Filmmaker::GpuProfile::SetEnabled(false);
-		else if (0 == _stricmp(mode, "reset")) Filmmaker::GpuProfile::Reset();
-		else if (*mode) { advancedfx::Message("%s gpuprofile [on|off|reset]\n", cmd); return; }
-		Filmmaker::GpuProfile::Print();
-	} else if (0 == _stricmp(sub, "pumpstatus")) {
-		uint64_t renderCalls = 0, mainCalls = 0, scans = 0;
-		Filmmaker::PumpStatus(renderCalls, mainCalls, scans);
-		auto entries = Filmmaker::Library().Snapshot();
-		advancedfx::Message("filmmaker pumps:\n");
-		advancedfx::Message("  render pump (Before_Present): %llu\n", (unsigned long long)renderCalls);
-		advancedfx::Message("  main pump                   : %llu\n", (unsigned long long)mainCalls);
-		advancedfx::Message("  scans started               : %llu\n", (unsigned long long)scans);
-		advancedfx::Message("  scanning now                : %s\n", Filmmaker::Library().IsScanning() ? "yes" : "no");
-		advancedfx::Message("  demos in list               : %zu\n", entries.size());
-		if (renderCalls == 0)
-			advancedfx::Warning("  RENDER PUMP IS DEAD - the Present/scenesystem hooks did not install.\n");
-	} else if (0 == _stricmp(sub, "hidden")) {
-		auto hidden = Filmmaker::Library().HiddenDemos();
-		if (hidden.empty()) {
-			advancedfx::Message("mirv_filmmaker: no removed demos.\n");
-		} else {
-			advancedfx::Message("mirv_filmmaker: %zu removed demo(s) (re-add the folder to restore):\n", hidden.size());
-			for (const auto& p : hidden)
-				advancedfx::Message("  %s\n", Filmmaker::WideToUtf8(p).c_str());
-		}
-	} else if (0 == _stricmp(sub, "unhideall")) {
-		const size_t n = Filmmaker::Library().UnhideAll();
-		advancedfx::Message("mirv_filmmaker: restored %zu removed demo(s).\n", n);
-		Filmmaker::RequestRescan();
-	} else if (0 == _stricmp(sub, "ui") && argc >= 3) {
-		// CS2's native UI: open [camera|config|render] | close | toggle | status (Ui/Host/NativeUiHost.h).
-		Filmmaker::NativeUi_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "ui")) {
-		Filmmaker::Menu().RequestShow();
-		advancedfx::Message("mirv_filmmaker: opening demos page (must be in a demo/map).\n");
-	} else if (0 == _stricmp(sub, "whatsnew")) {
-		const bool reset = argc >= 3 && 0 == _stricmp(args->ArgV(2), "reset");
-		Filmmaker::Menu().RequestWhatsNew(reset);
-		advancedfx::Message("mirv_filmmaker: SOURCE:MVM %s%s. What's new opens on the main menu.\n",
-			Filmmaker::ToolVersion_Label().c_str(), reset ? ", last seen version forgotten" : "");
-	} else if (0 == _stricmp(sub, "demoprobe")) {
-		// Diagnostic: dump the demo-path candidates the engine-scan finds for the playing demo,
-		// plus the final resolved path. Used to verify / tune ResolvePlayingDemoPath().
-		Filmmaker::DebugProbePlayingDemoPath();
-	} else if (0 == _stricmp(sub, "ui_status")) {
-		DoUiStatus();
-	} else if (0 == _stricmp(sub, "ui_context")) {
-		if (argc < 3) { advancedfx::Warning("usage: %s ui_context <hex>\n", cmd); return; }
-		Filmmaker::Menu().Bridge().SetContextPanel((void*)(uintptr_t)strtoull(args->ArgV(2), nullptr, 16));
-		Filmmaker::Menu().RequestRebuild();
-		DoUiStatus();
-	} else if (0 == _stricmp(sub, "ui_rebuild")) {
-		Filmmaker::Menu().RequestRebuild();
-		advancedfx::Message("mirv_filmmaker: UI rebuild requested.\n");
-	} else if (0 == _stricmp(sub, "ui_eval")) {
-		if (argc < 3) { advancedfx::Warning("usage: %s ui_eval <panorama js>\n", cmd); return; }
-		std::string js;
-		for (int i = 2; i < argc; ++i) { if (i > 2) js += ' '; js += args->ArgV(i); }
-		Filmmaker::Menu().RequestEval(js);
-		advancedfx::Message("mirv_filmmaker: queued ui_eval (%zu chars).\n", js.size());
-	} else if (0 == _stricmp(sub, "hud")) {
-		// Show/hide the in-game movie-director help/status panel.
-		// Bind it to a key, e.g.  bind "h" "mirv_filmmaker hud toggle"
-		const char* arg = (argc >= 3) ? args->ArgV(2) : "toggle";
-		if (0 == _stricmp(arg, "on") || 0 == _stricmp(arg, "1")) Filmmaker::MovieHud_Set(true);
-		else if (0 == _stricmp(arg, "off") || 0 == _stricmp(arg, "0")) Filmmaker::MovieHud_Set(false);
-		else Filmmaker::MovieHud_Toggle();
-		advancedfx::Message("mirv_filmmaker: movie HUD %s.\n", Filmmaker::MovieHud_Visible() ? "shown" : "hidden");
-	} else if (0 == _stricmp(sub, "speedbar")) {
-		// Inline demo-bar speed buttons; off restores the native timescale dropdown.
-		const char* arg = (argc >= 3) ? args->ArgV(2) : "toggle";
-		if (0 == _stricmp(arg, "on") || 0 == _stricmp(arg, "1")) Filmmaker::DemoSpeedBar_Set(true);
-		else if (0 == _stricmp(arg, "off") || 0 == _stricmp(arg, "0")) Filmmaker::DemoSpeedBar_Set(false);
-		else Filmmaker::DemoSpeedBar_Toggle();
-		advancedfx::Message("mirv_filmmaker: demo speed buttons %s.\n", Filmmaker::DemoSpeedBar_Enabled() ? "on" : "off");
-	} else if (0 == _stricmp(sub, "play")) {
-		// Main-menu Play page: the Practice + Workshop Maps strip and the workshop map sidebar.
-		Filmmaker::PlayMenu_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "community")) {
-		// Main-menu HC Tracker badge and Report Bugs (writes a bug report to send on Discord).
-		Filmmaker::Community_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "killfeed")) {
-		// The death notices for movies: players shown under other names, only the watched player's kills.
-		Filmmaker::KillFeed_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "blackout")) {
-		// F8's console twin: clear every overlay (ours, the gameplay HUD and the demo bar).
-		// NOT named "hud" -- that subcommand already exists above and toggles only the
-		// movie-director CONTROLS card, so a second "hud" branch here was simply unreachable.
-		Filmmaker::HudBlackout_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "xray")) {
-		// The X-ray chip: on / off / toggle. Goes through MovieMode so the X key and the chip share one state
-		// (a bare spec_show_xray left the chip reading "off" forever, so it could only ever turn X-ray on).
-		Filmmaker::MovieMode& mm = Filmmaker::MovieModeRef();
-		const char* how = argc >= 3 ? args->ArgV(2) : "toggle";
-		const bool on = 0 == _stricmp(how, "on") || 0 == strcmp(how, "1") ? true
-			: 0 == _stricmp(how, "off") || 0 == strcmp(how, "0") ? false : !mm.GetXray();
-		mm.SetXray(on);
-		if (Filmmaker::MvmDebugLog_Active()) Filmmaker::MvmDebugLog_Linef("movie.xray", "chip -> %s", on ? "on" : "off");
-	} else if (0 == _stricmp(sub, "mouse")) {
-		Filmmaker::MouseCapture_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "window")) {
-		// Free resizing of the CS2 window + the size/aspect readout shown while you drag.
-		Filmmaker::WindowResize_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "keyframes")) {
-		// Keyframed demo copies for one-frame backward seeks -- see Demo/DemoKeyframes.h.
-		if (argc >= 4 && 0 == _stricmp(args->ArgV(3), "switch")) Filmmaker::DemoKeyframes_SwitchNow();
-		else Filmmaker::DemoKeyframes_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "scrub")) {
-		// Live timeline scrubbing: the world follows a drag -- see Movie/DemoScrub.h.
-		Filmmaker::DemoScrub_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "timescale")) {
-		// Demo speed. Goes through here (not straight to `demo_timescale`) so all three speed
-		// scrubbers read the same value -- see Movie/DemoTimescale.h.
-		Filmmaker::DemoTimescale_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "endhold")) {
-		// Stops playback before the match-over screens (and before the demo's stop record);
-		// pressing play while held restarts the demo from the beginning. Default: on.
-		Filmmaker::DemoEndHold_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "skip")) {
-		// The native bar's -/+ buttons and the arrow keys share one step and one path.
-		const char* dir = (argc >= 3) ? args->ArgV(2) : "";
-		if (0 == _stricmp(dir, "back")) Filmmaker::MovieModeRef().SkipSeconds(-1);
-		else if (0 == _stricmp(dir, "forward")) Filmmaker::MovieModeRef().SkipSeconds(+1);
-		else advancedfx::Message("%s skip back|forward\n", cmd);
-	} else if (0 == _stricmp(sub, "loop")) {
-		// Playback loop region. Deliberately NOT the render or export range -- see PlaybackLoop.h.
-		Filmmaker::PlaybackLoop_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "cue")) {
-		Filmmaker::TimelineCues_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "marker")) {
-		Filmmaker::Marker_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "camtl")) {
-		Filmmaker::CameraTimeline_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "camtracks")) {
-		Filmmaker::CameraTracks_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "follow")) {
-		Filmmaker::Follow_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "cosmetics")) {
-		DoCosmetics(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "grapheditor")) {
-		Filmmaker::GraphEditor_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "scenekeys")) {
-		Filmmaker::SceneKeys_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "rig")) {
-		// Scene object rigs: attach placed lights / meshes / cameras, key their pose, look through.
-		Filmmaker::SceneRig_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "takes")) {
-		Filmmaker::Takes::RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "props")) {
-		Filmmaker::Props_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "layout")) {
-		// The native UI's Studio (docked around the framed game) or Viewfinder (glass cards over the
-		// full-screen game). Ui/Host/UiLayoutSetting.h keeps the stored choice.
-		Filmmaker::UiLayout_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "keybind")) {
-		// Rebindable shortcuts (Input/Keybinds.h).
-		Filmmaker::Keybinds_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "language")) {
-		// The language of the panels: a CS2 language id, or auto to follow the game
-		// (Localization/Localization.h).
-		Filmmaker::Localization_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "editor")) {
-		// Dedicated camera-editor workspace. Bind it to a key, e.g.
-		//   bind "F9" "mirv_filmmaker editor toggle"
-		// `editor render` opens the native UI's Render workspace (on/off/toggle reach it through
-		// CameraEditor_Set).
-		if (!Filmmaker::NativeUi_HandleEditorVerb(argc >= 3 ? args->ArgV(2) : nullptr))
-			Filmmaker::CameraEditor_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "config")) {
-		// In a demo or a private match, on/off/toggle open the native UI's Config workspace.
-		const char* what = argc >= 3 ? args->ArgV(2) : "toggle";
-		if (!Filmmaker::NativeUi_HandleConfigVerb(what)) {
-			if (0 == _stricmp(what, "on") || 0 == _stricmp(what, "open") || 0 == _stricmp(what, "1")
-				|| 0 == _stricmp(what, "off") || 0 == _stricmp(what, "close") || 0 == _stricmp(what, "0")
-				|| 0 == _stricmp(what, "toggle") || 0 == _stricmp(what, "customize"))
-				advancedfx::Message("mirv_filmmaker: the editor opens in a demo or a private match.\n");
-			else
-				advancedfx::Warning("%s config: unknown action '%s' (on|off|toggle).\n", cmd, what);
-		}
-	} else if (0 == _stricmp(sub, "settings")) {
-		Filmmaker::FilmmakerSettings_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "viewfx")) {
-		// Camera "feel" modifiers: Quake/Doom-style strafe roll + weapon sway/bob.
-		Filmmaker::ViewFx_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "fx")) {
-		// Particle-effect modifiers: category-specific On/Off/Modern modes over impacts, tracers, muzzle
-		// fx, blood, explosions, molotov, map ambience (runtime particle-create hook).
-		Filmmaker::ParticleFx_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "effects")) {
-		// Whether the whole EFFECTS tab (particles, lighting, atmosphere, weather & sky) carries
-		// into the next demo or resets to the map default. NOT the particle switches themselves --
-		// those stay under "fx".
-		Filmmaker::EffectsPersistence_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "fisheye")) {
-		Filmmaker::Fisheye_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "lens")) {
-		// Depth of field + bokeh iris + cinematic lens flare (a post pass over the world frame).
-		Filmmaker::LensFx_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "pivotorb")) {
-		// Weapon Recoil pivot orb: shows where the gun hinges while you set Pivot.
-		Filmmaker::RecoilPivotMarker_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "osu")) {
-		// The osu! easter egg: open/close, beatmap library, offset, volume.
-		Filmmaker::Osu_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "egg")) {
-		// Easter eggs: status, hint preview, Vegas test, Clippy (automation surface).
-		Filmmaker::EasterEggs_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "onboarding")) {
-		// Clippy's onboarding tutorial (prototype); also `mvm_onboarding`. Its buttons use this.
-		Filmmaker::Onboarding_RunCommand(argc, args, "mirv_filmmaker onboarding", 2);
-	} else if (0 == _stricmp(sub, "xhair")) {
-		// True-aim crosshair: drawn where the shots actually go, not at screen centre.
-		Filmmaker::AimCrosshair_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "smoothview")) {
-		Filmmaker::SmoothView_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "aimresample")) {
-		// Rebuilds the demo's recorded aim into a continuous per-frame signal. Standalone: it
-		// feeds Smooth View but owns no Smooth View state.
-		Filmmaker::DemoAimResampler_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "smoothtest")) {
-		// One-shot live-vs-demo capture: arms SmoothView's + DemoAimResampler's own traces
-		// together under one settings-snapshotted mvm_debug log. Owns no state of its own.
-		Filmmaker::SmoothViewTest_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "handheld")) {
-		// Handheld camera: procedural drift + baked motion-capture curves (CameraShakeStack).
-		Filmmaker::HandheldCam_RunCommand(argc, args, cmd);
-		} else if (0 == _stricmp(sub, "weaponrecoil")) {
-		// Procedural viewmodel recoil (MW-style spring kick on the gun itself).
-		Filmmaker::WeaponRecoil_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "pivot")) {
-		// Where the weapon hinges. Shared by Weapon Recoil and Weapon Bob, and what the
-		// pivot orb draws -- All base plus per-weapon-class overrides.
-		Filmmaker::WeaponPivot_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "weaponbob")) {
-		// The gun's walk cycle. Separate module from weaponrecoil; they share only the transport.
-		Filmmaker::WeaponBob_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "bobprobe")) {
-		// Phase 0 weapon-bob / reload-impact RESEARCH probe. Read-only, writes nothing.
-		Filmmaker::WeaponBobProbe_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "camshake")) {
-		// Stack-level diagnostics for the layers above.
-		Filmmaker::CameraShake_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "pathshake")) {
-		// AUTHORED, per-camera-keyframe GTA V shake. Unrelated to "camshake" above: that stack
-		// is a live spectator effect and is gated off during camera-path playback; this one IS
-		// the shot. Rides on top of the path pose and never touches the camera graph.
-		Filmmaker::CamPathShake_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "render")) {
-		Filmmaker::Render_RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "sceneeditor")) {
-		Filmmaker::SceneEditor::RunCommand(argc, args, cmd);
-	} else if (0 == _stricmp(sub, "snapshot")) {
-		if (argc >= 3) RenderSystemDX11_RequestPresentSnapshot(args->ArgV(2));
-		else advancedfx::Warning("usage: %s snapshot <path.bmp>\n", cmd);
-	} else if (0 == _stricmp(sub, "livejs")) {
-		Filmmaker::UiLive_RunCommand(argc, args, cmd);
+			const bool on = (0 == _stricmp(v, "toggle")) ? !Filmmaker::FpHideWhenDetached() : (0 == _stricmp(v, "on"));
+			Filmmaker::SetFpHideWhenDetached(on);
+			advancedfx::Message("mirv_filmmaker: fphide = %s.\n", on ? "on" : "off");
+		} },
+		{ "legs", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			if (argc >= 3) {
+				const char* v = args->ArgV(2);
+				if (0 == _stricmp(v, "toggle")) Filmmaker::FirstPersonLegs_SetShown(!Filmmaker::FirstPersonLegs_Shown());
+				else if (0 == _stricmp(v, "on")) Filmmaker::FirstPersonLegs_SetShown(true);
+				else if (0 == _stricmp(v, "off")) Filmmaker::FirstPersonLegs_SetShown(false);
+				else { advancedfx::Warning("usage: %s legs [on|off|toggle]\n", cmd); return; }
+			}
+			advancedfx::Message("mirv_filmmaker: first-person legs = %s (third person always keeps them).\n",
+				Filmmaker::FirstPersonLegs_Shown() ? "on" : "off");
+		} },
+		{ "world", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::World_RunCommand(argc, args, cmd); } },
+		{ "environment", [](int, advancedfx::ICommandArgs* args, const char*) { Filmmaker::Environment::RunCommand(args); } },
+		{ "heatmap", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::Heatmap::RunCommand(argc, args, cmd); } },
+		{ "altenv", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::AltEnvironment::RunCommand(argc, args, cmd); } },
+		{ "csgoport", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::DemoCsgoPort_RunCommand(argc, args, cmd); } },
+		{ "worldwarp", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::WorldWarp_RunCommand(argc, args, cmd); } },
+		{ "decals", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::WorldDecals::RunCommand(argc, args, cmd); } },
+		{ "nodes", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::EffectNodes::RunCommand(argc, args, cmd); } },
+		{ "eventfx", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::EventFx_RunCommand(argc, args, cmd); } },
+		{ "lowfps", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::LowFpsSim_RunCommand(argc, args, cmd); } },
+		{ "ragdollphys", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::RagdollPhysics_RunCommand(argc, args, cmd); } },
+		{ "deathanim", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::DeathAnimations_RunCommand(argc, args, cmd); } },
+		{ "nervous", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::NervousSystem_RunCommand(argc, args, cmd); } },
+		{ "ragdollweapon", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::RagdollWeapon_RunCommand(argc, args, cmd); } },
+		{ "methodacting", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::MethodActing_RunCommand(argc, args, cmd); } },
+		{ "health", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::Filmmaker_RunHealthCommand(argc, args, cmd); } },
+		{ "gpuprofile", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			const char* mode = argc >= 3 ? args->ArgV(2) : "";
+			if (0 == _stricmp(mode, "on")) Filmmaker::GpuProfile::SetEnabled(true);
+			else if (0 == _stricmp(mode, "off")) Filmmaker::GpuProfile::SetEnabled(false);
+			else if (0 == _stricmp(mode, "reset")) Filmmaker::GpuProfile::Reset();
+			else if (*mode) { advancedfx::Message("%s gpuprofile [on|off|reset]\n", cmd); return; }
+			Filmmaker::GpuProfile::Print();
+		} },
+		{ "pumpstatus", [](int, advancedfx::ICommandArgs*, const char*) {
+			uint64_t renderCalls = 0, mainCalls = 0, scans = 0;
+			Filmmaker::PumpStatus(renderCalls, mainCalls, scans);
+			auto entries = Filmmaker::Library().Snapshot();
+			advancedfx::Message("filmmaker pumps:\n");
+			advancedfx::Message("  render pump (Before_Present): %llu\n", (unsigned long long)renderCalls);
+			advancedfx::Message("  main pump                   : %llu\n", (unsigned long long)mainCalls);
+			advancedfx::Message("  scans started               : %llu\n", (unsigned long long)scans);
+			advancedfx::Message("  scanning now                : %s\n", Filmmaker::Library().IsScanning() ? "yes" : "no");
+			advancedfx::Message("  demos in list               : %zu\n", entries.size());
+			if (renderCalls == 0)
+				advancedfx::Warning("  RENDER PUMP IS DEAD - the Present/scenesystem hooks did not install.\n");
+		} },
+		{ "hidden", [](int, advancedfx::ICommandArgs*, const char*) {
+			auto hidden = Filmmaker::Library().HiddenDemos();
+			if (hidden.empty()) {
+				advancedfx::Message("mirv_filmmaker: no removed demos.\n");
+			} else {
+				advancedfx::Message("mirv_filmmaker: %zu removed demo(s) (re-add the folder to restore):\n", hidden.size());
+				for (const auto& p : hidden)
+					advancedfx::Message("  %s\n", Filmmaker::WideToUtf8(p).c_str());
+			}
+		} },
+		{ "unhideall", [](int, advancedfx::ICommandArgs*, const char*) {
+			const size_t n = Filmmaker::Library().UnhideAll();
+			advancedfx::Message("mirv_filmmaker: restored %zu removed demo(s).\n", n);
+			Filmmaker::RequestRescan();
+		} },
+		{ "ui", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			if (argc >= 3) {
+				// CS2's native UI: open [camera|config|render] | close | toggle | status (Ui/Host/NativeUiHost.h).
+				Filmmaker::NativeUi_RunCommand(argc, args, cmd);
+			} else {
+				Filmmaker::Menu().RequestShow();
+				advancedfx::Message("mirv_filmmaker: opening demos page (must be in a demo/map).\n");
+			}
+		} },
+		{ "whatsnew", [](int argc, advancedfx::ICommandArgs* args, const char*) {
+			const bool reset = argc >= 3 && 0 == _stricmp(args->ArgV(2), "reset");
+			Filmmaker::Menu().RequestWhatsNew(reset);
+			advancedfx::Message("mirv_filmmaker: SOURCE:MVM %s%s. What's new opens on the main menu.\n",
+				Filmmaker::ToolVersion_Label().c_str(), reset ? ", last seen version forgotten" : "");
+		} },
+		{ "demoprobe", [](int, advancedfx::ICommandArgs*, const char*) {
+			// Diagnostic: dump the demo-path candidates the engine-scan finds for the playing demo,
+			// plus the final resolved path. Used to verify / tune ResolvePlayingDemoPath().
+			Filmmaker::DebugProbePlayingDemoPath();
+		} },
+		{ "ui_status", [](int, advancedfx::ICommandArgs*, const char*) { DoUiStatus(); } },
+		{ "ui_context", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			if (argc < 3) { advancedfx::Warning("usage: %s ui_context <hex>\n", cmd); return; }
+			Filmmaker::Menu().Bridge().SetContextPanel((void*)(uintptr_t)strtoull(args->ArgV(2), nullptr, 16));
+			Filmmaker::Menu().RequestRebuild();
+			DoUiStatus();
+		} },
+		{ "ui_rebuild", [](int, advancedfx::ICommandArgs*, const char*) {
+			Filmmaker::Menu().RequestRebuild();
+			advancedfx::Message("mirv_filmmaker: UI rebuild requested.\n");
+		} },
+		{ "ui_eval", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			if (argc < 3) { advancedfx::Warning("usage: %s ui_eval <panorama js>\n", cmd); return; }
+			std::string js;
+			for (int i = 2; i < argc; ++i) { if (i > 2) js += ' '; js += args->ArgV(i); }
+			Filmmaker::Menu().RequestEval(js);
+			advancedfx::Message("mirv_filmmaker: queued ui_eval (%zu chars).\n", js.size());
+		} },
+		{ "hud", [](int argc, advancedfx::ICommandArgs* args, const char*) {
+			// Show/hide the in-game movie-director help/status panel.
+			// Bind it to a key, e.g.  bind "h" "mirv_filmmaker hud toggle"
+			const char* arg = (argc >= 3) ? args->ArgV(2) : "toggle";
+			if (0 == _stricmp(arg, "on") || 0 == _stricmp(arg, "1")) Filmmaker::MovieHud_Set(true);
+			else if (0 == _stricmp(arg, "off") || 0 == _stricmp(arg, "0")) Filmmaker::MovieHud_Set(false);
+			else Filmmaker::MovieHud_Toggle();
+			advancedfx::Message("mirv_filmmaker: movie HUD %s.\n", Filmmaker::MovieHud_Visible() ? "shown" : "hidden");
+		} },
+		{ "speedbar", [](int argc, advancedfx::ICommandArgs* args, const char*) {
+			// Inline demo-bar speed buttons; off restores the native timescale dropdown.
+			const char* arg = (argc >= 3) ? args->ArgV(2) : "toggle";
+			if (0 == _stricmp(arg, "on") || 0 == _stricmp(arg, "1")) Filmmaker::DemoSpeedBar_Set(true);
+			else if (0 == _stricmp(arg, "off") || 0 == _stricmp(arg, "0")) Filmmaker::DemoSpeedBar_Set(false);
+			else Filmmaker::DemoSpeedBar_Toggle();
+			advancedfx::Message("mirv_filmmaker: demo speed buttons %s.\n", Filmmaker::DemoSpeedBar_Enabled() ? "on" : "off");
+		} },
+		{ "play", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::PlayMenu_RunCommand(argc, args, cmd); } },
+		{ "community", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::Community_RunCommand(argc, args, cmd); } },
+		{ "killfeed", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::KillFeed_RunCommand(argc, args, cmd); } },
+		{ "blackout", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			// F8's console twin: clear every overlay (ours, the gameplay HUD and the demo bar).
+			// NOT named "hud" -- that subcommand already exists above and toggles only the
+			// movie-director CONTROLS card, so a second "hud" branch here was simply unreachable.
+			Filmmaker::HudBlackout_RunCommand(argc, args, cmd);
+		} },
+		{ "xray", [](int argc, advancedfx::ICommandArgs* args, const char*) {
+			// The X-ray chip: on / off / toggle. Goes through MovieMode so the X key and the chip share one state
+			// (a bare spec_show_xray left the chip reading "off" forever, so it could only ever turn X-ray on).
+			Filmmaker::MovieMode& mm = Filmmaker::MovieModeRef();
+			const char* how = argc >= 3 ? args->ArgV(2) : "toggle";
+			const bool on = 0 == _stricmp(how, "on") || 0 == strcmp(how, "1") ? true
+				: 0 == _stricmp(how, "off") || 0 == strcmp(how, "0") ? false : !mm.GetXray();
+			mm.SetXray(on);
+			if (Filmmaker::MvmDebugLog_Active()) Filmmaker::MvmDebugLog_Linef("movie.xray", "chip -> %s", on ? "on" : "off");
+		} },
+		{ "mouse", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::MouseCapture_RunCommand(argc, args, cmd); } },
+		{ "window", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::WindowResize_RunCommand(argc, args, cmd); } },
+		{ "keyframes", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			// Keyframed demo copies for one-frame backward seeks -- see Demo/DemoKeyframes.h.
+			if (argc >= 4 && 0 == _stricmp(args->ArgV(3), "switch")) Filmmaker::DemoKeyframes_SwitchNow();
+			else Filmmaker::DemoKeyframes_RunCommand(argc, args, cmd);
+		} },
+		{ "scrub", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::DemoScrub_RunCommand(argc, args, cmd); } },
+		{ "timescale", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::DemoTimescale_RunCommand(argc, args, cmd); } },
+		{ "endhold", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::DemoEndHold_RunCommand(argc, args, cmd); } },
+		{ "skip", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			// The native bar's -/+ buttons and the arrow keys share one step and one path.
+			const char* dir = (argc >= 3) ? args->ArgV(2) : "";
+			if (0 == _stricmp(dir, "back")) Filmmaker::MovieModeRef().SkipSeconds(-1);
+			else if (0 == _stricmp(dir, "forward")) Filmmaker::MovieModeRef().SkipSeconds(+1);
+			else advancedfx::Message("%s skip back|forward\n", cmd);
+		} },
+		{ "loop", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::PlaybackLoop_RunCommand(argc, args, cmd); } },
+		{ "cue", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::TimelineCues_RunCommand(argc, args, cmd); } },
+		{ "marker", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::Marker_RunCommand(argc, args, cmd); } },
+		{ "camtl", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::CameraTimeline_RunCommand(argc, args, cmd); } },
+		{ "camtracks", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::CameraTracks_RunCommand(argc, args, cmd); } },
+		{ "follow", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::Follow_RunCommand(argc, args, cmd); } },
+		{ "cosmetics", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { DoCosmetics(argc, args, cmd); } },
+		{ "grapheditor", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::GraphEditor_RunCommand(argc, args, cmd); } },
+		{ "scenekeys", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::SceneKeys_RunCommand(argc, args, cmd); } },
+		{ "rig", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::SceneRig_RunCommand(argc, args, cmd); } },
+		{ "takes", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::Takes::RunCommand(argc, args, cmd); } },
+		{ "props", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::Props_RunCommand(argc, args, cmd); } },
+		{ "layout", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::UiLayout_RunCommand(argc, args, cmd); } },
+		{ "keybind", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::Keybinds_RunCommand(argc, args, cmd); } },
+		{ "language", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::Localization_RunCommand(argc, args, cmd); } },
+		{ "editor", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			// Dedicated camera-editor workspace. Bind it to a key, e.g.
+			//   bind "F9" "mirv_filmmaker editor toggle"
+			// `editor render` opens the native UI's Render workspace (on/off/toggle reach it through
+			// CameraEditor_Set).
+			if (!Filmmaker::NativeUi_HandleEditorVerb(argc >= 3 ? args->ArgV(2) : nullptr))
+				Filmmaker::CameraEditor_RunCommand(argc, args, cmd);
+		} },
+		{ "config", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			// In a demo or a private match, on/off/toggle open the native UI's Config workspace.
+			const char* what = argc >= 3 ? args->ArgV(2) : "toggle";
+			if (!Filmmaker::NativeUi_HandleConfigVerb(what)) {
+				if (0 == _stricmp(what, "on") || 0 == _stricmp(what, "open") || 0 == _stricmp(what, "1")
+					|| 0 == _stricmp(what, "off") || 0 == _stricmp(what, "close") || 0 == _stricmp(what, "0")
+					|| 0 == _stricmp(what, "toggle") || 0 == _stricmp(what, "customize"))
+					advancedfx::Message("mirv_filmmaker: the editor opens in a demo or a private match.\n");
+				else
+					advancedfx::Warning("%s config: unknown action '%s' (on|off|toggle).\n", cmd, what);
+			}
+		} },
+		{ "settings", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::FilmmakerSettings_RunCommand(argc, args, cmd); } },
+		{ "viewfx", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::ViewFx_RunCommand(argc, args, cmd); } },
+		{ "fx", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::ParticleFx_RunCommand(argc, args, cmd); } },
+		{ "effects", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::EffectsPersistence_RunCommand(argc, args, cmd); } },
+		{ "fisheye", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::Fisheye_RunCommand(argc, args, cmd); } },
+		{ "lens", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::LensFx_RunCommand(argc, args, cmd); } },
+		{ "pivotorb", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::RecoilPivotMarker_RunCommand(argc, args, cmd); } },
+		{ "osu", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::Osu_RunCommand(argc, args, cmd); } },
+		{ "egg", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::EasterEggs_RunCommand(argc, args, cmd); } },
+		{ "onboarding", [](int argc, advancedfx::ICommandArgs* args, const char*) {
+			Filmmaker::Onboarding_RunCommand(argc, args, "mirv_filmmaker onboarding", 2);
+		} },
+		{ "xhair", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::AimCrosshair_RunCommand(argc, args, cmd); } },
+		{ "smoothview", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::SmoothView_RunCommand(argc, args, cmd); } },
+		{ "aimresample", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::DemoAimResampler_RunCommand(argc, args, cmd); } },
+		{ "smoothtest", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::SmoothViewTest_RunCommand(argc, args, cmd); } },
+		{ "handheld", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::HandheldCam_RunCommand(argc, args, cmd); } },
+		{ "weaponrecoil", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::WeaponRecoil_RunCommand(argc, args, cmd); } },
+		{ "pivot", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::WeaponPivot_RunCommand(argc, args, cmd); } },
+		{ "weaponbob", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::WeaponBob_RunCommand(argc, args, cmd); } },
+		{ "bobprobe", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::WeaponBobProbe_RunCommand(argc, args, cmd); } },
+		{ "camshake", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::CameraShake_RunCommand(argc, args, cmd); } },
+		{ "pathshake", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::CamPathShake_RunCommand(argc, args, cmd); } },
+		{ "render", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::Render_RunCommand(argc, args, cmd); } },
+		{ "sceneeditor", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::SceneEditor::RunCommand(argc, args, cmd); } },
+		{ "snapshot", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) {
+			if (argc >= 3) RenderSystemDX11_RequestPresentSnapshot(args->ArgV(2));
+			else advancedfx::Warning("usage: %s snapshot <path.bmp>\n", cmd);
+		} },
+		{ "livejs", [](int argc, advancedfx::ICommandArgs* args, const char* cmd) { Filmmaker::UiLive_RunCommand(argc, args, cmd); } },
+	};
+
+	auto it = kDispatch.find(sub);
+	if (it != kDispatch.end()) {
+		it->second(argc, args, cmd);
 	} else {
 		PrintHelp(cmd);
 	}

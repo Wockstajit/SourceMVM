@@ -206,7 +206,7 @@ if (-not (Test-StagedFfmpeg $bin)) {
         Write-Host "Staged the FFmpeg setup from $ffmpegDonor"
     } elseif ($onPath = Get-Command ffmpeg.exe -ErrorAction SilentlyContinue | Select-Object -First 1) {
         New-Item -ItemType Directory -Force -Path (Join-Path $bin 'ffmpeg') | Out-Null
-        Set-Content -LiteralPath (Join-Path $bin 'ffmpeg\ffmpeg.ini') -Value @('[Ffmpeg]', "Path=$($onPath.Source)") -Encoding ASCII
+        Set-Content -LiteralPath (Join-Path $bin 'ffmpeg\ffmpeg.ini') -Value @('[Ffmpeg]', "Path=$($onPath.Source)") -Encoding Unicode
         Write-Host "Pointed rendering at $($onPath.Source)"
     } else {
         Write-Host 'No FFmpeg found for this stage: renders will fail until bin\ffmpeg has one (see bin\ffmpeg\readme.advancedfx.txt).' -ForegroundColor Yellow

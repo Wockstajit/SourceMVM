@@ -100,35 +100,38 @@ const std::string& SceneStateJson() {
 	return s_text;
 }
 
-void FillModel(Model& m, const char* shown) {
+void FillModel(Model& m, const char* shown, bool live) {
 	++g_fillFrame;
 	static Probe probe;
 	probe.Begin();
 
-	// Every frame: the shell, the timeline (demo, camera path, scene keys) and the HUDs read these.
+	// Always fill the shell and HUDs when a frame runs (HUD-only frames when closed need only these).
 	FillShellModel(m.shell); probe.Lap(0);
+	FillHudModel(m.hud); probe.Lap(15);
+
+	// Closed / HUD-only / teardown frames skip the editor timeline and all section fillers.
+	if (!shown) {
+		probe.End();
+		return;
+	}
+
+	// Editor is open: fill shared timeline/demo/path/scenekeys models and ONLY the active section.
 	FillDemoModel(m.demo); probe.Lap(1);
 	FillPathModel(m.path); probe.Lap(2);
 	FillTimelineModel(m.timeline); probe.Lap(3);
 	FillSceneKeysModel(m.sceneKeys); probe.Lap(5);
-	FillHudModel(m.hud); probe.Lap(15);
 
-	// A section's own surfaces every frame while it shows. The others take turns, one a frame, while the
-	// editor is up (a section may read another's model: Bots reads Follow, the timeline the render
-	// range), so each stays a few frames fresh at the cost of one; none while the editor is closed. A key
-	// the shell has not resolved yet fills everything.
-	constexpr int kTurns = 11;
-	const std::string key = shown ? shown : "";
-	const bool all = shown && !FindSection(key.c_str());
-	static int s_turn = 0;
-	const int turn = shown ? s_turn++ % kTurns : -1;
-	auto shows = [&](int i, const char* a, const char* b = nullptr) { return all || i == turn || key == a || (b && key == b); };
+	const std::string key = shown;
+	const bool all = !FindSection(key.c_str());
+	auto shows = [&](const char* a, const char* b = nullptr) { return all || key == a || (b && key == b); };
+	// The test bar and the takes card of a private match read these two whatever section is up (Shell::Live).
+	auto showsOrLive = [&](const char* a) { return live || shows(a); };
 
-	if (shows(0, "camera.follow", "config.bots")) FillFollowModel(m.follow);
+	if (shows("camera.follow")) FillFollowModel(m.follow);
 	probe.Lap(4);
-	if (shows(1, "camera.customize", "config.customize")) {
+	if (shows("camera.customize", "config.customize")) {
 		FillCustomizeModel(m.customize);
-		// Queue the catalog's agent models for warming (Filmmaker.cpp loads one a frame while Customize is up).
+		// Queue the catalog's agent models for warming only when the user actually opens Customize.
 		static unsigned s_warmedRevision = 0;
 		if (m.customize.catalogRevision != s_warmedRevision && !m.customize.catalog[CustomizeModel::Agent].empty()) {
 			s_warmedRevision = m.customize.catalogRevision;
@@ -136,23 +139,23 @@ void FillModel(Model& m, const char* shown) {
 		}
 	}
 	probe.Lap(6);
-	if (shows(2, "config.camera")) FillConfigCameraModel(m.configCamera);
+	if (shows("config.camera")) FillConfigCameraModel(m.configCamera);
 	probe.Lap(7);
-	if (shows(3, "config.look")) FillLookModel(m.look);
+	if (shows("config.look")) FillLookModel(m.look);
 	probe.Lap(8);
-	if (shows(4, "config.look", "config.scene")) FillSceneObjectsModel(m.sceneObjects);
+	if (shows("config.look", "config.scene")) FillSceneObjectsModel(m.sceneObjects);
 	probe.Lap(9);
-	if (shows(5, "config.effects")) FillEffectsModel(m.effects);
+	if (shows("config.effects")) FillEffectsModel(m.effects);
 	probe.Lap(10);
-	if (shows(6, "config.nodes")) FillNodesModel(m.nodes);
+	if (shows("config.nodes")) FillNodesModel(m.nodes);
 	probe.Lap(11);
-	if (shows(7, "config.ragdolls")) FillRagdollsModel(m.ragdolls);
+	if (shows("config.ragdolls")) FillRagdollsModel(m.ragdolls);
 	probe.Lap(12);
-	if (shows(8, "config.bots")) FillBotsModel(m.bots);
+	if (showsOrLive("config.bots")) FillBotsModel(m.bots);
 	probe.Lap(13);
-	if (shows(9, "render")) FillRenderModel(m.render);
+	if (shows("render")) FillRenderModel(m.render);
 	probe.Lap(14);
-	if (shows(10, "config.scene")) FillSceneEditorModel(m.sceneEditor);
+	if (showsOrLive("config.scene")) FillSceneEditorModel(m.sceneEditor);
 	probe.Lap(16);
 	probe.End();
 }

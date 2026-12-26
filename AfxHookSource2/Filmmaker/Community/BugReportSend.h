@@ -38,5 +38,7 @@ bool BugReportSend_PostAttachments(const std::string& payloadJson, const std::ve
 
 // Where the latest send is. `detail` receives a short reason on failure.
 BugReportSendState BugReportSend_State(std::string* detail = nullptr);
+// Monotonic version bumped whenever the send state changes (lock-free dirty check for UI).
+uint64_t BugReportSend_Version();
 
 } // namespace Filmmaker

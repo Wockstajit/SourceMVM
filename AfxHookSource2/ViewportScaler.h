@@ -50,14 +50,10 @@ public:
 		return m_LastBlitRan;
 	}
 
-	// Frees the full-backbuffer temp copy while scaling is off (the preview closed). Render thread.
+	// Frees any cached temp target state (shared colour scratch is owned by PostPassShared). Render thread.
 	void ReleaseTemp();
 
 private:
-	// viewFormat is the TYPED format used for the temp texture + SRV (the backbuffer itself may
-	// be TYPELESS, which cannot back an SRV); it comes from the render-target view's format.
-	bool EnsureTemp(const D3D11_TEXTURE2D_DESC& backbufferDesc, DXGI_FORMAT viewFormat);
-
 	ID3D11Device* m_Device = nullptr;
 	ID3D11DeviceContext* m_DeviceContext = nullptr; // deferred
 
@@ -70,12 +66,6 @@ private:
 	ID3D11RasterizerState* m_RasterizerState = nullptr; // solid, cull none
 	ID3D11DepthStencilState* m_DepthStencilState = nullptr; // depth off
 	ID3D11BlendState* m_BlendState = nullptr;       // opaque overwrite
-
-	ID3D11Texture2D* m_TempTexture = nullptr;       // single-sample copy of the backbuffer
-	ID3D11ShaderResourceView* m_TempSrv = nullptr;
-	UINT m_TempWidth = 0;
-	UINT m_TempHeight = 0;
-	DXGI_FORMAT m_TempFormat = DXGI_FORMAT_UNKNOWN;
 
 	// Last blit's actual numbers (debug overlay readout; see GetLastBlit).
 	UINT m_LastBbWidth = 0, m_LastBbHeight = 0;
@@ -114,6 +104,10 @@ namespace AfxViewportScaler {
 	// present against VpScaleBreakMath.h (each break is numbered in the mvm_debug log as
 	// vpscale.break, with the state it started in and how long it lasted).
 	void RenderThread_OnPresent();
+
+	// Render thread: release held preview and scrub cache VRAM on device teardown or backbuffer resize.
+	void EndDevice();
+	void OnResize();
 
 	// Main thread (DemoScrub, every frame): hold the workspace preview on its last settled frame.
 	// While held -- and for any present whose scale blit was missed -- the render thread copies the
