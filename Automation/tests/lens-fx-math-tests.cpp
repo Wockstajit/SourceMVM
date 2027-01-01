@@ -1158,6 +1158,8 @@ static void TestShaderSource() {
 	// Bounded composite: a soft limiter on the flare sum, screen-blended onto the picture.
 	CHECK(src.find("float3 f = 1 - exp(-max(((gh + gl) * flareTint.rgb * dirt + st) * flareA.x * budget, 0));") != std::string::npos);
 	CHECK(src.find("outc.factor *= 1 - f; outc.add = 1 - (1 - outc.add) * (1 - f);") != std::string::npos);
+	// The dual-source pass calls this; without it no lens shader compiles at all.
+	CHECK(src.find("LensComposite CompositeAffine(VOut i) {") != std::string::npos);
 	// What was removed from the shaders is gone.
 	for (const char* gone : { "Spectrum(", "WarpUv", "SampleGhost", "float4 flareD", "float4 flareE", "float4 flareF", "float4 flareG",
 		"float4 flareH", "float4 flareI", "float Rnd(", "flareG.", "flareH.", "flareI." })
