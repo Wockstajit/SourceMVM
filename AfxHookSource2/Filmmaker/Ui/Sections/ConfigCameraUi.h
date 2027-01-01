@@ -227,7 +227,8 @@ inline int NameFilter(ImGuiInputTextCallbackData* d) {
 }
 
 // A one-line text field. Returns true when Enter was pressed in it.
-inline bool NameField(const char* id, const Rect& rIn, char* buf, int size, const char* hint) {
+inline bool NameField(const char* id, const Rect& rIn, char* buf, int size, const char* hint,
+	ImGuiInputTextCallback filter = NameFilter) {
 	const Surface& s = Surf();
 	const bool vf = CurrentScope().layout == Layout::Viewfinder;
 	const float h = std::min(rIn.H(), S(Metric::SegH));
@@ -247,7 +248,7 @@ inline bool NameField(const char* id, const Rect& rIn, char* buf, int size, cons
 	ImGui::SetCursorScreenPos(ImVec2(tx, r.Center().y - th * 0.5f));
 	ImGui::SetNextItemWidth(std::max(S(20.0f), r.max.x - S(9.0f) - tx));
 	const bool enter = ImGui::InputText("##name", buf, (size_t)size,
-		ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCharFilter, NameFilter);
+		ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCharFilter, filter);
 	const bool active = ImGui::IsItemActive();
 	if (!buf[0] && !active) dl->AddText(Font(FontRole::Body), th, ImVec2(tx, r.Center().y - th * 0.5f), Ink::Faint, hint);
 	ImGui::PopStyleVar(2);

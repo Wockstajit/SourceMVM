@@ -1,8 +1,8 @@
 #pragma once
 
 #include <cstddef>
-#include <map>
 #include <string>
+#include <unordered_map>
 
 namespace Filmmaker {
 
@@ -11,7 +11,7 @@ namespace Filmmaker {
 template<class Event>
 class DebugLogDedupCache {
 public:
-    using Events = std::map<std::string, Event>;
+    using Events = std::unordered_map<std::string, Event>;
     explicit DebugLogDedupCache(size_t maxEntries = 4096, size_t maxPayloadBytes = 4 * 1024 * 1024)
         : maxEntries_(maxEntries), maxPayloadBytes_(maxPayloadBytes) {}
 

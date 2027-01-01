@@ -29,9 +29,12 @@ struct State {
     ComPtr<ID3D11ShaderResourceView> resultSrv;
     ComPtr<ID3D11UnorderedAccessView> resultUav;
     ComPtr<ID3D11Texture2D> preparedDepth;
+    ComPtr<ID3D11DepthStencilView> preparedDsv;
     ID3D11ShaderResourceView* preparedResult=nullptr;
     D3D11_TEXTURE2D_DESC depthDesc{};
     UINT width=0,height=0;
+    unsigned idleFrames=0;
+    bool visibilityFailed[4]{};
     bool prepared=false,ready=false;
     bool provisional=false; // the last call answered "no result yet this frame"
 } state;
@@ -51,17 +54,19 @@ bool Compile(ID3D11Device* device,unsigned samples,ComPtr<ID3D11ComputeShader>& 
     }
     return SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader));
 }
-bool Targets(ID3D11Texture2D* input,const D3D11_TEXTURE2D_DESC& source) {
-    if(!state.depthRead.Prepare(state.device.Get(),input))return false;
-    if(state.depthRead.View()&&state.depthDesc.Width==source.Width&&state.depthDesc.Height==source.Height&&
-       state.depthDesc.Format==source.Format&&state.depthDesc.SampleDesc.Count==source.SampleDesc.Count&&
-       state.depthDesc.SampleDesc.Quality==source.SampleDesc.Quality)return true;
+bool PrepareDepthRead(ID3D11Texture2D* input) {
+    return state.depthRead.Prepare(state.device.Get(),input)&&state.depthRead.View()!=nullptr;
+}
+bool EnsureRasterTarget(const D3D11_TEXTURE2D_DESC& source) {
+    if(state.result&&state.resultSrv&&state.resultUav&&state.width==source.Width&&state.height==source.Height)return true;
     state.result.Reset();state.resultSrv.Reset();state.resultUav.Reset();
     D3D11_TEXTURE2D_DESC d{};d.Width=source.Width;d.Height=source.Height;d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
     d.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;
     if(FAILED(state.device->CreateTexture2D(&d,nullptr,&state.result))||
        FAILED(state.device->CreateShaderResourceView(state.result.Get(),nullptr,&state.resultSrv))||
-       FAILED(state.device->CreateUnorderedAccessView(state.result.Get(),nullptr,&state.resultUav)))return false;
+       FAILED(state.device->CreateUnorderedAccessView(state.result.Get(),nullptr,&state.resultUav))){
+        state.width=state.height=0;return false;
+    }
     state.width=source.Width;state.height=source.Height;state.depthDesc=source;return true;
 }
 }
@@ -70,14 +75,24 @@ void BeginSunVisibility(ID3D11Device* device){
     EndSunVisibility();if(!device)return;
     RenderPrivateTextureScope privateTextures;state.device=device;
     BeginRaySun(device);
-    for(unsigned i=0;i<4;++i)if(!Compile(device,1u<<i,state.visibility[i]))return;
     D3D11_BUFFER_DESC cb{};cb.ByteWidth=sizeof(Parameters);cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
     D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
     sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.ComparisonFunc=D3D11_COMPARISON_LESS_EQUAL;sd.MaxLOD=D3D11_FLOAT32_MAX;
     state.ready=SUCCEEDED(device->CreateBuffer(&cb,nullptr,&state.constants))&&
         SUCCEEDED(device->CreateSamplerState(&sd,&state.comparison));
 }
-void NextSunVisibilityFrame(){state.prepared=false;state.preparedDepth.Reset();state.preparedResult=nullptr;state.provisional=false;}
+void NextSunVisibilityFrame(){
+    PollRaySunRelease();
+    if(state.prepared){state.idleFrames=0;}
+    else if(state.result||state.depthRead.View()){
+        if(++state.idleFrames>=120){
+            state.result.Reset();state.resultSrv.Reset();state.resultUav.Reset();
+            state.depthRead=DepthReadTarget{};state.depthDesc={};state.width=state.height=0;
+            state.idleFrames=0;
+        }
+    }
+    state.prepared=false;state.preparedDepth.Reset();state.preparedDsv.Reset();state.preparedResult=nullptr;state.provisional=false;
+}
 bool SunVisibilityProvisional(){return state.provisional;}
 ID3D11ShaderResourceView* SunVisibility(ID3D11DeviceContext* immediate,const D3D11_VIEWPORT& vp,const SunVisibilityInput& in){
     state.provisional=false;
@@ -85,18 +100,20 @@ ID3D11ShaderResourceView* SunVisibility(ID3D11DeviceContext* immediate,const D3D
     if(!state.ready||!immediate||!in.clipToWorld||(!allowDxr&&(!in.cascades||!in.rects||!in.atlas))||
        !AmbientViewport(vp.Width,vp.Height,vp.MinDepth,vp.MaxDepth))return nullptr;
     ComPtr<ID3D11DepthStencilView> dsv;immediate->OMGetRenderTargets(0,nullptr,&dsv);
-    ComPtr<ID3D11Resource> resource;if(dsv)dsv->GetResource(&resource);
-    ComPtr<ID3D11Texture2D> depth;if(!resource||FAILED(resource.As(&depth)))return nullptr;
+    if(!dsv)return nullptr;
     // The result holds the visibility of the nearest opaque surface at each pixel. A blended draw
     // (glass, decals, particles) shades a different surface there, so it keeps the native filter.
     ComPtr<ID3D11BlendState> blend;FLOAT factor[4];UINT mask=0;immediate->OMGetBlendState(&blend,factor,&mask);
     if(blend){D3D11_BLEND_DESC bd{};blend->GetDesc(&bd);if(bd.RenderTarget[0].BlendEnable)return nullptr;}
+    if(state.prepared&&dsv.Get()==state.preparedDsv.Get())return state.preparedResult;
+    ComPtr<ID3D11Resource> resource;dsv->GetResource(&resource);
+    ComPtr<ID3D11Texture2D> depth;if(!resource||FAILED(resource.As(&depth)))return nullptr;
     if(state.prepared)return state.preparedDepth.Get()==depth.Get()?state.preparedResult:nullptr;
     D3D11_TEXTURE2D_DESC source{};depth->GetDesc(&source);
     if(source.ArraySize!=1||source.MipLevels!=1||source.Width!=UINT(vp.Width)||source.Height!=UINT(vp.Height)||vp.TopLeftX!=0||vp.TopLeftY!=0)
         return nullptr;
     const unsigned samples=source.SampleDesc.Count;
-    unsigned shader=0;while(shader<4&&(1u<<shader)!=samples)++shader;if(shader==4||!state.visibility[shader])return nullptr;
+    unsigned shader=0;while(shader<4&&(1u<<shader)!=samples)++shader;if(shader==4)return nullptr;
     // Only after the main depth prepass: before it the depth buffer is incomplete and the result
     // would be cached for the whole frame.
     ComPtr<ID3D11DepthStencilState> depthState;UINT stencil=0;immediate->OMGetDepthStencilState(&depthState,&stencil);
@@ -104,7 +121,7 @@ ID3D11ShaderResourceView* SunVisibility(ID3D11DeviceContext* immediate,const D3D
     // Not yet: a later draw of this frame, after the prepass, gets the result.
     if(!dd.DepthEnable||(dd.DepthWriteMask!=D3D11_DEPTH_WRITE_MASK_ZERO&&dd.DepthFunc!=D3D11_COMPARISON_EQUAL)){state.provisional=true;return nullptr;}
     const bool reversed=dd.DepthFunc==D3D11_COMPARISON_GREATER||dd.DepthFunc==D3D11_COMPARISON_GREATER_EQUAL;
-    RenderPrivateTextureScope privateTextures;if(!Targets(depth.Get(),source))return nullptr;
+    RenderPrivateTextureScope privateTextures;if(!PrepareDepthRead(depth.Get()))return nullptr;
     if(allowDxr){
         DepthReadScope depthReadScope(immediate,state.depthRead);
         ID3D11ShaderResourceView* dxrSrv=nullptr;
@@ -114,7 +131,8 @@ ID3D11ShaderResourceView* SunVisibility(ID3D11DeviceContext* immediate,const D3D
                                  *in.clipToWorld,in.camera,in.sunDirection,in.tanHalfAngle,in.occlusion,dynStreams,
                                  in.hasFirstPersonHead,in.firstPersonHead,in.firstPersonNeck);}
         if(dxrSrv){
-            state.prepared=true;state.preparedDepth=depth;state.preparedResult=dxrSrv;
+            if(state.result){state.result.Reset();state.resultSrv.Reset();state.resultUav.Reset();state.width=state.height=0;}
+            state.prepared=true;state.preparedDepth=depth;state.preparedDsv=dsv;state.preparedResult=dxrSrv;
             if(MvmDebugLog_Active()){
                 static ULONGLONG lastDxr=0;const auto now=GetTickCount64();
                 if(now-lastDxr>=3000){lastDxr=now;
@@ -125,6 +143,12 @@ ID3D11ShaderResourceView* SunVisibility(ID3D11DeviceContext* immediate,const D3D
         }
         if(!in.cascades||!in.rects||!in.atlas)return nullptr;
     }
+    if(!state.visibility[shader]){
+        if(state.visibilityFailed[shader]||!Compile(state.device.Get(),samples,state.visibility[shader])){
+            state.visibilityFailed[shader]=true;return nullptr;
+        }
+    }
+    if(!EnsureRasterTarget(source))return nullptr;
     Parameters p{};p.clipToWorld=*in.clipToWorld;
     for(unsigned i=0;i<4;++i){p.cascade[i]=in.cascades[i];std::memcpy(&p.rect[i],in.rects+i*4,sizeof(Row));}
     p.thresholds={.985f,.985f,.985f,1.f};
@@ -142,7 +166,7 @@ ID3D11ShaderResourceView* SunVisibility(ID3D11DeviceContext* immediate,const D3D
     // FinishCommandList/ExecuteCommandList costs CPU every lit frame and is the replay ReShade's
     // d3d11 wrapper crashes in. Only the compute slots used here are saved and restored.
     auto ctx=immediate;
-    ComPtr<ID3D11ComputeShader> previousShader;ID3D11ClassInstance* previousInstances[256]{};UINT previousInstanceCount=256;
+    ComPtr<ID3D11ComputeShader> previousShader;ID3D11ClassInstance* previousInstances[256];UINT previousInstanceCount=256;
     ctx->CSGetShader(previousShader.GetAddressOf(),previousInstances,&previousInstanceCount);
     ID3D11Buffer* previousConstants=nullptr;ctx->CSGetConstantBuffers(0,1,&previousConstants);
     ID3D11SamplerState* previousSampler=nullptr;ctx->CSGetSamplers(0,1,&previousSampler);
@@ -166,7 +190,7 @@ ID3D11ShaderResourceView* SunVisibility(ID3D11DeviceContext* immediate,const D3D
     if(previousConstants)previousConstants->Release();
     if(previousSampler)previousSampler->Release();
     if(previousUav)previousUav->Release();
-    state.prepared=true;state.preparedDepth=depth;state.preparedResult=state.resultSrv.Get();
+    state.prepared=true;state.preparedDepth=depth;state.preparedDsv=dsv;state.preparedResult=state.resultSrv.Get();
     if(MvmDebugLog_Active()){
         static ULONGLONG last=0;const auto now=GetTickCount64();
         if(now-last>=3000){last=now;

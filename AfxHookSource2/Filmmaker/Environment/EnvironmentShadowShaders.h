@@ -25,7 +25,9 @@ cbuffer ShadowConstants : register(b2) {
     float4 coverSize;  // xyz voxel counts
     float4 coverWind;  // xyz unit vector toward where the weather comes from, w its lean (0 straight down)
 };
-Texture3D<float2> coverTexture:register(t30);
+Texture3D<float4> coverTexture:register(t30);
+SamplerComparisonState shelterCmpSampler:register(s11);
+SamplerState coverLinearSampler:register(s12);
 Texture2DArray<float> localShadowTexture : register(t5);
 Texture2D<float> sunShadowTexture : register(t6);
 Texture2D<float> shelterTexture:register(t13);
@@ -58,33 +60,57 @@ static const float2 kSoftTaps[12]={
     float2(-.326,-.406),float2(-.840,-.074),float2(-.696,.457),float2(-.203,.621),
     float2(.962,-.195),float2(.473,-.480),float2(.519,.767),float2(.185,-.893),
     float2(.507,.064),float2(.896,.412),float2(-.322,-.933),float2(-.792,-.598)};
-float ShelterCompare(float2 texel,float z,int resolution){
-    int2 base=(int2)floor(texel);float2 blend=frac(texel);float lit=0;
-    [unroll]for(int y=0;y<2;++y)[unroll]for(int x=0;x<2;++x){
-        float d=shelterTexture.Load(int3(clamp(base+int2(x,y),0,resolution-1),0));
-        lit+=(z<=d+.000001?1:0)*(x?blend.x:1-blend.x)*(y?blend.y:1-blend.y);
-    }
-    return lit;
+float ShelterCompareUv(float2 uv,float z){
+    return shelterTexture.SampleCmpLevelZero(shelterCmpSampler,uv,z-.000001);
 }
-// Open sky straight above a surface, 0..1. `slope` is the surface's rise over run (0 for flat
-// ground): the taps spread sideways, and on a pitched roof or a flight of steps the ones uphill
-// would find the surface itself above them, so the point is lifted by what the disc can climb.
-// The base lift (shelterInfo.z) is a thickness margin: a kerb, a step or a roof tile's own relief
-// is not a roof. A share under a third is a seam between two meshes, not an opening.
-// FAILS OPEN: with no sky map (shelterInfo.x <= 0) everything is under open sky, so weather still
-// falls on a map whose geometry has not been read yet.
-float SkyOpen(float3 world,float slope){
+float ShelterCompare(float2 texel,float z,int resolution){
+    return ShelterCompareUv((texel+.5)/max((float)resolution,1.),z);
+}
+// Open sky straight above a surface, 0..1, plus exact overhead roof clearance in world units
+// (0 when open to the sky). Uses hardware SampleCmpLevelZero with a 5-tap early-out (~95% of
+// pixels exit in 5-6 hardware ops); only the roof-eave/gap transition fringe runs the soft
+// clearance-scaled penumbra disc. FAILS OPEN when shelterInfo.x <= 0.
+float SkyOpenEx(float3 world,float slope,out float roofClearance){
+    roofClearance=0;
     if(shelterInfo.x<=0)return 1;
     float radius=max(shelterInfo.w,1);
     world.z+=shelterInfo.z+min(slope,2)*radius*shelterDirection.w;
     float4 clip=mul(shelterMatrix,float4(world,1));
     float3 ndc=clip.xyz/clip.w;float2 uv=ndc.xy*float2(.5,-.5)+.5;
     if(any(uv<0)||any(uv>1)||ndc.z<0)return 1;
-    int resolution=(int)shelterInfo.y;
-    float2 texel=uv*resolution-.5;
+    float resolution=max(shelterInfo.y,1.);
+    float rFast=max(radius*2.4,2.5)/resolution;
+    float c0=ShelterCompareUv(uv,ndc.z);
+    float fast=c0
+        +ShelterCompareUv(uv+float2( rFast, rFast),ndc.z)
+        +ShelterCompareUv(uv+float2(-rFast, rFast),ndc.z)
+        +ShelterCompareUv(uv+float2( rFast,-rFast),ndc.z)
+        +ShelterCompareUv(uv+float2(-rFast,-rFast),ndc.z);
+    if(fast>=4.99)return 1;
+    int resI=(int)resolution;
+    float zPerDepth=1./max(abs(shelterMatrix[2].z),1e-6);
+    float rawD=shelterTexture.Load(int3(clamp(int2(uv*resolution),0,resI-1),0));
+    if(rawD<ndc.z)roofClearance=max(0.,(ndc.z-rawD)*zPerDepth)+shelterInfo.z;
+    if(fast<=.01)return 0;
+    // Fringe pixel on a roof eave or open-top gap edge: if centre was open, sample the nearest
+    // diagonal occluder depth so clearance-scaled penumbra softens smoothly on both sides of the edge.
+    if(roofClearance<=0){
+        float dMin=rawD;
+        dMin=min(dMin,shelterTexture.Load(int3(clamp(int2((uv+float2( rFast, rFast))*resolution),0,resI-1),0)));
+        dMin=min(dMin,shelterTexture.Load(int3(clamp(int2((uv+float2(-rFast, rFast))*resolution),0,resI-1),0)));
+        dMin=min(dMin,shelterTexture.Load(int3(clamp(int2((uv+float2( rFast,-rFast))*resolution),0,resI-1),0)));
+        dMin=min(dMin,shelterTexture.Load(int3(clamp(int2((uv+float2(-rFast,-rFast))*resolution),0,resI-1),0)));
+        if(dMin<ndc.z)roofClearance=max(0.,(ndc.z-dMin)*zPerDepth)+shelterInfo.z;
+    }
+    float rWorld=lerp(6.,22.,saturate((roofClearance-80.)/240.));
+    float rUv=clamp(rWorld/max(shelterDirection.w,.25),radius,14.)/resolution;
     float lit=0;
-    [unroll]for(int i=0;i<12;++i)lit+=ShelterCompare(texel+kSoftTaps[i]*radius,ndc.z,resolution);
-    return smoothstep(.3,.85,lit/12);
+    [unroll]for(int i=0;i<12;++i)lit+=ShelterCompareUv(uv+kSoftTaps[i]*rUv,ndc.z);
+    return smoothstep(.24,.88,lit/12.);
+}
+float SkyOpen(float3 world,float slope){
+    float clearance;
+    return SkyOpenEx(world,slope,clearance);
 }
 // One comparison against the sky map: is this point in the air under open sky.
 float SkyTap(float3 world){
@@ -92,77 +118,81 @@ float SkyTap(float3 world){
     float4 clip=mul(shelterMatrix,float4(world,1));
     float3 ndc=clip.xyz/clip.w;float2 uv=ndc.xy*float2(.5,-.5)+.5;
     if(any(uv<0)||any(uv>1)||ndc.z<0)return 1;
-    int resolution=(int)shelterInfo.y;
-    return ShelterCompare(uv*resolution-.5,ndc.z,resolution);
+    return ShelterCompareUv(uv,ndc.z);
 }
-// The cover volume at a point: x = open air that reaches it under cover (1 beside open sky, falling
-// with every step under a roof, 0 behind a wall), y = traffic (1 indoors, falling over a few steps
-// out of a doorway, 0 in the open away from any way in). Eight loads and a hand-made trilinear
-// blend (it is read from vertex shaders too); both are stored as eighth roots (WeatherCoverEncode).
-float2 CoverReach(float3 world){
-    if(coverLow.w<.5)return 0;
+// 2-slab RGBA8 cover volume (Width = 2*nx, Height = ny, Depth = nz) via hardware 3D trilinear
+// SampleLevel with slab-safe X clamping so Slab 0 and Slab 1 never bleed across their shared seam.
+// Slab 0: (exposure [8th-root], traffic [8th-root], wallProx [linear], cornerConc [linear]).
+// Slab 1: (slantN, slantE, slantS, slantW [all linear]).
+void CoverReach8(float3 world,out float4 slab0,out float4 slab1){
+    slab0=0;slab1=float4(1,1,1,1);
     float3 g=(world-coverLow.xyz)*coverScale.xyz-.5,top=coverSize.xyz-1;
-    if(any(g<-1)||any(g>top+1))return 0;
-    g=clamp(g,0,top);
-    int3 a=min((int3)g,(int3)top),b=min(a+1,(int3)top);float3 f=g-a;
-    float2 s=lerp(
-        lerp(lerp(coverTexture.Load(int4(a.x,a.y,a.z,0)),coverTexture.Load(int4(b.x,a.y,a.z,0)),f.x),
-             lerp(coverTexture.Load(int4(a.x,b.y,a.z,0)),coverTexture.Load(int4(b.x,b.y,a.z,0)),f.x),f.y),
-        lerp(lerp(coverTexture.Load(int4(a.x,a.y,b.z,0)),coverTexture.Load(int4(b.x,a.y,b.z,0)),f.x),
-             lerp(coverTexture.Load(int4(a.x,b.y,b.z,0)),coverTexture.Load(int4(b.x,b.y,b.z,0)),f.x),f.y),f.z);
-    s*=s;s*=s;return s*s;
-}
-// WHAT REACHES A SURFACE: x = open sky above it (the sky map), y = open air reaching in under cover,
-// z = traffic (the last two from the cover volume). The sky map is exact where the sky is open; the
-// volume is what lets snow and wet thin out a short way past a doorway and never cross a wall. Both
-// are read a little off the surface: the sky map out from a wall, the volume half a voxel out and
-// up, where its nearest voxels are air.
-//
-// THE WIND'S ANGLE MOVES WHERE WEATHER LANDS. Weather arrives along coverWind, not straight down:
-//  - in the open, a place is missed when the line back toward the weather runs under a roof. Six
-//    points up that line are tested and the share that are clear is what reaches it, so the
-//    sheltered side of a wall FALLS OFF: nearly bare at its foot, more with every step out, and the
-//    strip widens as the wind leans further. Snow turns that share into patches that thin out, the
-//    way it does at a doorway (SnowLies). (Two points and the lesser of them was a yes or a no, and
-//    drew the strip's edge as a ruled line across a yard.)
-//  - under cover, the volume is read a step upwind, so an opening that faces the wind takes snow
-//    and wet further in and one that faces away takes less.
-// With no lean both are exactly the straight-down answers.
-// `lee` is how much the wind's angle counts (1 for what falls now). Snow that lies has come down over
-// hours of shifting wind, so its sheltered side is only thinned (ApplyCoatings passes an eighth):
-// cleared in full, a strong wind left a doorstep bare in the middle of a snowed-in yard. That goes for
-// both rules: read a step upwind in full, a crate standing upwind under a shop's awning left a bare
-// patch the crate's shape behind it, cut with a hard edge, in a street of snow (2026-11-18).
-float3 WeatherCover(float3 world,float3 normal,float lee=1){
-    if(shelterInfo.x<=0)return float3(1,0,0);
-    float up=saturate(normal.z);
-    float slope=sqrt(saturate(1-up*up))/max(up,.35);
-    float3 q=world+normal*(6*(1-up));
-    float sky=SkyOpen(q,up>.35?slope:0);
-    // A light lean (snow drifting down) only thins the sheltered side; a strong one clears it.
-    float lean=saturate(coverWind.w),blown=smoothstep(.1,.55,lean);
-    [branch]if(blown>0&&sky>0){
-        float3 from=q+float3(0,0,shelterInfo.z+6);
-        static const float kLee[6]={30,60,95,135,180,230};
-        // Each point is three taps across and along the wind line, spread wider the further up it is
-        // (a penumbra), so the share falls off smoothly. Single taps stepped it in sixths, each step
-        // on a straight line that is the roof edge carried along the wind, and snow cut its patches
-        // off along those lines beside containers and under ledges (2026-11-18).
-        float2 along=normalize(coverWind.xy+float2(1e-5,0)),across=float2(-along.y,along.x);
-        float clear=0;
-        [loop]for(int k=0;k<6;++k){
-            float3 at=from+coverWind.xyz*kLee[k];float spread=kLee[k]*.22;
-            clear+=(SkyTap(at+float3(across*-.8*spread+along*.35*spread,0))+SkyTap(at+float3(along*-.5*spread,0))
-                   +SkyTap(at+float3(across*.8*spread+along*.35*spread,0)))/3;
-        }
-        sky*=lerp(1,clear/6,blown*lee);
+    const bool over=coverLow.w>.5&&all(g.xy>=-1)&&all(g.xy<=top.xy+1)&&g.z>=-1;
+    [branch]if(over){
+        float3 uvw=(world-coverLow.xyz)*coverScale.xyz/max(coverSize.xyz,1.);
+        float hx=.5/max(coverSize.x,1.);
+        float uc=clamp(uvw.x,hx,1.-hx);
+        float2 yz=saturate(uvw.yz);
+        float4 s0=coverTexture.SampleLevel(coverLinearSampler,float3(uc*.5,yz),0);
+        float4 s1=coverTexture.SampleLevel(coverLinearSampler,float3(.5+uc*.5,yz),0);
+        s0.xy*=s0.xy;s0.xy*=s0.xy;s0.xy*=s0.xy;
+        // Above the volume there is nothing but open sky.
+        const bool above=g.z>top.z+1;
+        slab0=above?float4(1,0,0,0):s0;slab1=above?float4(1,1,1,1):s1;
     }
-    float3 half=.5/max(coverScale.xyz,1e-4);
-    float3 at=world+normal*half.x+float3(0,0,half.z);
-    float2 here=CoverReach(at);
-    float2 upwind=blown>0?CoverReach(at+float3(coverWind.xy,0)*(lean*90)):here;
-    // Upwind decides how much comes in; it cannot put weather where no open air reaches at all.
-    return float3(sky,lerp(here.x,min(upwind.x,here.x*4+.02),blown*lee),here.y);
+}
+float2 CoverReach(float3 world){
+    float4 s0,s1;CoverReach8(world,s0,s1);
+    return s0.xy;
+}
+struct WeatherCoverData {
+    float3 cover;        // x = skyOpen, y = openAir, z = traffic
+    float wallProx;      // 0..1 3D solid-wall proximity
+    float cornerConc;    // 0..1 3D concave inner-corner pocket
+    float skyHemisphere; // 0..1 mean 4-bearing slant sky (roof ~0.95 vs courtyard ~0.2-0.6)
+    float windSlant;     // 0..1 slant sky along oncoming coverWind.xy
+    float roofClearance; // world units to overhead roof (0 if open sky)
+};
+WeatherCoverData WeatherCoverFull(float3 world,float3 normal,float lee=1){
+    WeatherCoverData d;
+    d.cover=float3(1,0,0);d.wallProx=0;d.cornerConc=0;
+    d.skyHemisphere=1;d.windSlant=1;d.roofClearance=0;
+    // KEEP THIS FLAT: one exit, and no `if` inside another here. With the wind's step written as an `if`
+    // on `openAir` inside `if(coverLow.w>.5)`, any caller that itself stood in a branch sent the HLSL
+    // compiler (d3dcompiler_47) round in circles until its thread's stack was gone, whatever its size,
+    // and CS2 went with it (2026-12-26). Without a cover volume CoverReach8 answers 0 and 1, which
+    // leaves every line below without effect, so no test for it is needed.
+    [branch]if(shelterInfo.x>0){
+        float up=saturate(normal.z);
+        float slope=sqrt(saturate(1-up*up))/max(up,.35);
+        float3 q=world+normal*(6*(1-up));
+        float sky=SkyOpenEx(q,up>.35?slope:0,d.roofClearance);
+        float lean=saturate(coverWind.w),blown=smoothstep(.1,.55,lean)*lee;
+        float3 half=.5/max(coverScale.xyz,1e-4);
+        float3 at=world+normal*half.x+float3(0,0,half.z);
+        // Three places in the volume: here, close to the wall, and upwind.
+        // Close to the wall: a half-voxel probe off a wall's normal is held against one 4 units out, so
+        // doorway jambs and thin partition walls never bleed street snow indoors.
+        float4 here0,here1,near0,near1,wind0,wind1;
+        CoverReach8(at,here0,here1);
+        CoverReach8(world+normal*4.+float3(0,0,4.),near0,near1);
+        CoverReach8(at+float3(coverWind.xy,0)*(lean*72.),wind0,wind1);
+        float openAir=abs(normal.z)<.7?min(lerp(near0.x,here0.x,.5),near0.x*2.5):here0.x;
+        openAir=lerp(openAir,min(wind0.x,openAir*4+.02),openAir>.002&&openAir<.995?blown:0);
+        d.wallProx=here0.z;
+        d.cornerConc=here0.w;
+        d.skyHemisphere=.25*(here1.x+here1.y+here1.z+here1.w);
+        float2 wd=normalize(coverWind.xy+float2(1e-5,0));
+        float wSlant=(max(wd.y,0.)*here1.x+max(wd.x,0.)*here1.y+max(-wd.y,0.)*here1.z+max(-wd.x,0.)*here1.w)
+                    /max(abs(wd.x)+abs(wd.y),1e-4);
+        d.windSlant=saturate(wSlant);
+        sky*=lerp(1.,d.windSlant,blown);
+        d.cover=float3(sky,openAir,here0.y);
+    }
+    return d;
+}
+float3 WeatherCover(float3 world,float3 normal,float lee=1){
+    return WeatherCoverFull(world,normal,lee).cover;
 }
 // Rain wets what it lands on and a little further: water runs, splashes and is walked in.
 float WetReach(float3 cover){return max(cover.x,smoothstep(.03,.3,cover.y));}
@@ -188,6 +218,20 @@ float WorldSunShadow(float3 p) {
     if(shadowInfo.x<.5)return 1;
     return CompareMap(mul(sunShadowMatrix,float4(p,1)),0,true);
 }
+// Hardware 2x2 PCF comparison for unsplit sun cascades in surface/coating shaders (where s11 is
+// bound). Split viewmodel frames fall back to CompareMapBias to preserve exact min(env, actors).
+float CompareSunFast(float4 clip,float bias,bool nearSun,bool closeSun,bool detailSun,bool viewmodel){
+    if(viewmodel||viewmodelShadowInfo.x>.5)
+        return CompareMapBias(clip,0,true,bias,nearSun,closeSun,detailSun,viewmodel);
+    if(clip.w<=0)return 1;
+    float3 ndc=clip.xyz/clip.w;float2 uv=ndc.xy*float2(.5,-.5)+.5;
+    if(any(uv<0)||any(uv>1)||ndc.z<0||ndc.z>1)return 1;
+    float cmp=ndc.z-bias;
+    if(detailSun)return detailSunShadowTexture.SampleCmpLevelZero(shelterCmpSampler,uv,cmp);
+    if(closeSun)return closeSunShadowTexture.SampleCmpLevelZero(shelterCmpSampler,uv,cmp);
+    if(nearSun)return nearSunShadowTexture.SampleCmpLevelZero(shelterCmpSampler,uv,cmp);
+    return sunShadowTexture.SampleCmpLevelZero(shelterCmpSampler,uv,cmp);
+}
 // Surface receivers use a compact filtered comparison with a slope-scaled depth allowance.
 // Fog and GI deliberately keep the full-map lookup so their cached radiance is camera-independent.
 float SurfaceSunShadow(float3 p,float3 n,float4x4 lightProjection,bool nearSun,bool closeSun=false,bool detailSun=false,bool viewmodel=false) {
@@ -204,20 +248,21 @@ float SurfaceSunShadow(float3 p,float3 n,float4x4 lightProjection,bool nearSun,b
     float4 clip=mul(lightProjection,float4(p,1));
     // Keep sun shadow softness consistent in world space across cascades (so close cascades are
     // not razor-sharp while coarse cascades are blurry), clamped in texels to avoid aliasing.
-    float radius=sunFilterInfo.x;
-    if(radius<=0)return CompareMapBias(clip,0,true,bias,nearSun,closeSun,detailSun,viewmodel);
-    float worldSoft=radius*.45;
-    radius=clamp(worldSoft/max(texelWorld,1e-4),.85,4.5);
+    // Filter radius 0 is one comparison, unshifted. (The same loop, once round: a second written-out
+    // comparison for it nearly doubled every program that asks for the sun's shadow.)
+    const int taps=sunFilterInfo.x>0?12:1;
+    float worldSoft=sunFilterInfo.x*.45;
+    float radius=taps>1?clamp(worldSoft/max(texelWorld,1e-4),.85,4.5):0;
     float lit=0;
     // [loop], not [unroll]: each tap expands to CompareMapBias's own unrolled 2x2, and
     // WorldSunShadowSoft can call this for two cascades, so unrolling twelve taps multiplies into
     // hundreds of inlined fetches and the compiler gives up on whole entry points.
-    [loop]for(int i=0;i<12;++i){
+    [loop]for(int i=0;i<taps;++i){
         float4 shifted=clip;
         shifted.xy+=kSoftTaps[i]*(radius/resolution)*float2(2,-2)*clip.w;
-        lit+=CompareMapBias(shifted,0,true,bias,nearSun,closeSun,detailSun,viewmodel);
+        lit+=CompareSunFast(shifted,bias,nearSun,closeSun,detailSun,viewmodel);
     }
-    return lit/12;
+    return lit/taps;
 }
 float SunRegionWeight(float3 p,float4x4 projection,float available,float start) {
     if(available<.5)return 0;
@@ -277,7 +322,7 @@ float WorldSunShadowQuick(float3 p,float3 n,bool viewmodel=false) {
     float slope=min(sqrt(max(0,1-facing*facing))/max(facing,.15),6);
     p+=n*texelWorld*.5;
     float bias=(texelWorld*slope+texelWorld*.25)*length(m[2].xyz)+.000005;
-    return CompareMapBias(mul(m,float4(p,1)),0,true,bias,close||detail||nearSun,close,detail,viewmodel);
+    return CompareSunFast(mul(m,float4(p,1)),bias,close||detail||nearSun,close,detail,viewmodel);
 }
 // Fixed light-space disk taps: no screen-space noise or camera-dependent history.
 float SoftLocalShadow(float4 clip,int slice,float sourceRadius,float range,bool viewmodel=false) {

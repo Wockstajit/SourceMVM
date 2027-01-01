@@ -10,7 +10,7 @@ they disagree, follow the intent, then update the implementation and the documen
 | --- | --- |
 | Cloning, building and launching on a new machine | [`collaborator-setup.md`](setup/collaborator-setup.md) |
 | First local launch | [`local-quickstart.md`](features/local-quickstart.md) |
-| Onboarding tutorial (Clippy prototype, `mvm_onboarding`) | [`filmmaker_onboarding.md`](features/filmmaker_onboarding.md) |
+| Clappy's first-launch tour (`mvm_onboarding`) | [`filmmaker_onboarding.md`](features/filmmaker_onboarding.md) |
 | Build and repository layout | [`../BUILDING.md`](../BUILDING.md), [`../CONTENTS.md`](../CONTENTS.md), [`../CLAUDE.md`](../CLAUDE.md) |
 | Demo browser | [`filmmaker_demos_feature.md`](features/filmmaker_demos_feature.md) |
 | Blender export for installed maps and demo clips | [`blender-take.md`](features/blender-take.md) |
@@ -81,6 +81,8 @@ Every document lives in exactly one of these folders. Nothing but this index sit
 - [Continuous integration](setup/ci.md) covers which CI jobs a change runs, the native build caches and `ci-gate`.
 - [Publishing releases](setup/publishing-releases.md) covers builds, the direct executable scan and public assets.
 - [Repository audit roadmap](setup/audit-roadmap.md) tracks multi-batch bug, performance, launcher and UI improvements across sessions.
+- [Performance audit report](setup/performance-audit-report.md) records the 22-batch zero-trade-off performance optimization pass, live before/after benchmarks across all 10 metrics, and the segregated trade-off decision queue.
+- [Preventative performance optimization standards](setup/performance-optimization-standards.md) defines the enforceable engineering rules and PR performance checklist for SOURCE:MVM.
 - [Automation hygiene](../Automation/docs/AUTOMATION_HYGIENE.md) covers generated output and retained evidence.
 - [Relighting regression fixtures](../Automation/fixtures/relight-regressions/README.md) describe saved visual checks.
 

@@ -1,5 +1,4 @@
 #include "DemoOrganizer.h"
-#include "../Config/PracticeSessionFlag.h" // a practice session writes nothing
 
 #include "DemoProjectPath.h"
 #include "../Config/DemoOrganizerStore.h"
@@ -22,6 +21,7 @@ std::atomic<uint64_t> g_version{ 0 };
 bool g_loaded = false;
 
 std::wstring g_lastSeenPlaying;     // PollPlaying edge detection (main thread only)
+int g_emptyPlayingPolls = 0;        // debounce transient empty path during seek blips
 
 // A demo played through the automatic repair path runs from a cached copy in a "repaired"
 // sub-folder. That copy is not what the browser lists, so fold it back onto the original the
@@ -94,7 +94,7 @@ void DemoOrganizer_NoteRenamed(const std::wstring& oldPath, const std::wstring& 
 }
 
 void DemoOrganizer_NotePlayed(const std::wstring& demoPath) {
-	if (demoPath.empty() || PracticeSession_Active())
+	if (demoPath.empty())
 		return;
 	const std::wstring path = StripRepairedSegment(demoPath);
 	std::lock_guard<std::mutex> lock(g_mutex);
@@ -106,11 +106,16 @@ void DemoOrganizer_NotePlayed(const std::wstring& demoPath) {
 }
 
 void DemoOrganizer_PollPlaying(const std::wstring& playingPath) {
+	if (playingPath.empty()) {
+		if (!g_lastSeenPlaying.empty() && ++g_emptyPlayingPolls >= 5)
+			g_lastSeenPlaying.clear();
+		return;
+	}
+	g_emptyPlayingPolls = 0;
 	if (playingPath == g_lastSeenPlaying)
 		return;
 	g_lastSeenPlaying = playingPath;
-	if (!playingPath.empty())
-		DemoOrganizer_NotePlayed(playingPath);
+	DemoOrganizer_NotePlayed(playingPath);
 }
 
 bool DemoOrganizer_HandleCommand(const std::string& line) {

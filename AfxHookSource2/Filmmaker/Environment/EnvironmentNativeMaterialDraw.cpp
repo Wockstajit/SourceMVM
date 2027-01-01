@@ -189,16 +189,26 @@ void InspectLiveInputs(ID3D11DeviceContext* ctx,ID3D11Device* device,const Nativ
 // clustered records with their shadow atlas, the cluster masks, the ambient rows, and every
 // baked input (lightmap, probe list, reflection cubes) neutralised. The engine's shader does the
 // shading; this only changes what it reads. Leaves the patched buffer in state.clone.
-// Player bodies: CS2's skinned character vertex shader. Cached per shader object.
+// Classify vertex shader family once into COM private data (immune to raw-pointer ABA).
+uint8_t ClassifyVertexShader(ID3D11VertexShader* vs){
+    if(!vs)return 0;
+    uint8_t cls=0;UINT size=sizeof(cls);
+    if(SUCCEEDED(vs->GetPrivateData(VsClassTag,&size,&cls))&&size==sizeof(cls)&&(cls&VsClassComputed))return cls;
+    char name[128]{};UINT nameBytes=sizeof(name)-1;
+    cls=VsClassComputed;
+    if(SUCCEEDED(vs->GetPrivateData(WKPDID_D3DDebugObjectName,&nameBytes,name))&&name[0]){
+        if(strstr(name,"csgo_character"))cls|=VsClassCharacter;
+        else if(!strcmp(name,"csgo_effects.vfx_vs"))cls|=VsClassEffects;
+        else if(!strcmp(name,"csgo_unlitgeneric.vfx_vs"))cls|=VsClassUnlitGeneric;
+        else if(!strcmp(name,"spritecard.vfx_vs"))cls|=VsClassSpritecard;
+    }
+    vs->SetPrivateData(VsClassTag,sizeof(cls),&cls);
+    return cls;
+}
+// Player bodies: CS2's skinned character vertex shader.
 bool CharacterDraw(ID3D11DeviceContext* ctx){
     ComPtr<ID3D11VertexShader> vs;ctx->VSGetShader(&vs,nullptr,nullptr);
-    if(!vs)return false;
-    static ID3D11VertexShader* lastShader=nullptr;static bool lastResult=false;
-    if(vs.Get()==lastShader)return lastResult;
-    char name[128]{};UINT size=sizeof(name)-1;
-    lastShader=vs.Get();
-    lastResult=SUCCEEDED(vs->GetPrivateData(WKPDID_D3DDebugObjectName,&size,name))&&strstr(name,"csgo_character")!=nullptr;
-    return lastResult;
+    return (ClassifyVertexShader(vs.Get())&VsClassCharacter)!=0;
 }
 // Repair only the AO addressing triple. Verified shaders read it from a shared
 // buffer uploaded when resolution/viewport changes; unfamiliar programs retain
@@ -276,9 +286,10 @@ bool BindOwnedInputs(ID3D11DeviceContext* ctx,ID3D11Device* device,const D3D11_V
     const bool skybox=vp.MinDepth>0;
     auto skyboxShadow=skybox?SkyboxSunShadow(nullptr):nullptr;
     const bool ownedSun=info.ownedCascades;
+    const bool characterDraw=CharacterDraw(ctx);
     ID3D11ShaderResourceView* sunVisibility=nullptr;
     if(ownedSun){
-        const auto direction=Relight::SunDirection(set.sunAngles),radiance=Relight::SunRadiance(set);
+        const auto& direction=state.frameSunDir;const auto& radiance=state.frameSunRadiance;
         const float sunDirection[4]{direction.x,direction.y,direction.z,0};
         patchRange(NativeSunDirectionOffset,sizeof(sunDirection),sunDirection);
         patchRange(NativeSunRadianceOffset,sizeof(radiance),&radiance);
@@ -292,13 +303,13 @@ bool BindOwnedInputs(ID3D11DeviceContext* ctx,ID3D11Device* device,const D3D11_V
         // which on a moving body turned every self-shadow terminator into stair-stepped teeth that
         // crawled frame to frame, and its receiver tolerance cannot carry the body's pose-lag bias.
         // The native loop uses the vertex normal and the character bias (cb3[1953].z) instead.
-        if(count&&!skybox&&info.screenShadowSlot&&set.sunCascade<0&&!CharacterDraw(ctx)){
+        if(count&&!skybox&&info.screenShadowSlot&&set.sunCascade<0&&!characterDraw){
             Matrix cascades[4];for(unsigned i=0;i<4;++i)cascades[i]=state.proofMatrices[OwnedSunTiles[i]];
-            const auto rects=NativeSunRects();Matrix toWorld{};
-            if(state.frame.hasWorldToClip&&Inverse(state.frame.worldToClip,toWorld)){
+            const auto rects=NativeSunRects();
+            if(state.frameHasInvWorldToClip){
                 SunVisibilityInput input;input.cascades=cascades;input.rects=rects.data();input.atlas=state.proofAtlas.Get();
                 input.atlasWidth=float(Relight::AtlasWidth);input.atlasHeight=float(Relight::AtlasHeight);
-                input.tileSize=float(Relight::SunCascadeSize);input.camera=state.frame.camera;input.sunDirection=direction;input.clipToWorld=&toWorld;
+                input.tileSize=float(Relight::SunCascadeSize);input.camera=state.frame.camera;input.sunDirection=direction;input.clipToWorld=&state.frameInvWorldToClip;
                 input.tanHalfAngle=SunTanHalfAngle(set.sunAngle)*set.shadowSoftness;input.bias=set.shadowBias;
                 input.summary=SunShadowPyramid(input.atlas);input.summaryLevels=SunShadowPyramidLevels;
                 input.occlusion=state.frame.occlusion;
@@ -316,7 +327,7 @@ bool BindOwnedInputs(ID3D11DeviceContext* ctx,ID3D11Device* device,const D3D11_V
         if(set.sunCascade>=0)for(int i=0;i<4;++i)if(i!=set.sunCascade)thresholds[i]=0;
         const float blend[4]{-7.333333f,8.333333f,0,0};
         patchRange(1954*16,sizeof(thresholds),thresholds);patchRange(1955*16,sizeof(blend),blend);
-        auto columnSource=CharacterDraw(ctx)&&state.characterSunCascadeColumns?state.characterSunCascadeColumns.Get():state.sunCascadeColumns.Get();
+        auto columnSource=characterDraw&&state.characterSunCascadeColumns?state.characterSunCascadeColumns.Get():state.sunCascadeColumns.Get();
         copyRange(1956*16,columnSource,4*UINT(sizeof(Matrix)));
         auto rects=NativeSunRects();
         if(skyboxShadow)for(unsigned i=0;i<4;++i)std::copy(NativeSkyboxSunRect.begin(),NativeSkyboxSunRect.end(),rects.begin()+i*4);
@@ -329,17 +340,14 @@ bool BindOwnedInputs(ID3D11DeviceContext* ctx,ID3D11Device* device,const D3D11_V
                 count,Relight::SunCascadeSize,info.programHash,state.frame.camera.x,state.frame.camera.y,state.frame.camera.z);}}
     }
     // cb3[0..3] carry the shadow filter kernel; zeroing them collapses every tap onto one texel.
-    float filterRows[16];Relight::ShadowFilterRows(Relight::LampFilterTexels(set.lampAngle,set.shadowSoftness),filterRows);
-    filterRows[0]=2*std::tan(std::clamp(set.lampAngle,0.f,5.f)*.00872664626f)*std::clamp(set.shadowSoftness,0.f,4.f);
-    filterRows[1]=Relight::FaceGuardTexels/Relight::AtlasWidth;
-    filterRows[2]=Relight::FaceGuardTexels/Relight::AtlasHeight;
     if(skyboxShadow){
+        float filterRows[16];
         Relight::ShadowFilterRows(Relight::NativeFilterTexels*1.85f*set.sunAngle/.53f*set.shadowSoftness,filterRows);
         filterRows[9]*=float(Relight::AtlasWidth)/Relight::SunCascadeSize;filterRows[10]=-filterRows[9];
         filterRows[13]*=float(Relight::AtlasHeight)/Relight::SunCascadeSize;filterRows[14]=-filterRows[13];
-    }
-    patchRange(0,sizeof(filterRows),filterRows);
-    const float bias=-(CharacterDraw(ctx)?CharacterLocalBias(set):set.shadowBias);patchRange(1953*16+8,4,&bias);
+        patchRange(0,sizeof(filterRows),filterRows);
+    }else patchRange(0,UINT(sizeof(state.frameFilterRows)),state.frameFilterRows.data());
+    const float bias=-(characterDraw?CharacterLocalBias(set):set.shadowBias);patchRange(1953*16+8,4,&bias);
     // cb3[19].z is how many 32-bit mask words the clustered loop reads: capacity is 32 * words.
     const UINT words=skybox&&ownedSun?0u:set.cost==1?1:state.proofMaskWords;
     auto cull=state.clusterGrid.ListRow(state.clusterGrid.lights,state.clusterMode);cull[2]=words;
@@ -353,10 +361,8 @@ bool BindOwnedInputs(ID3D11DeviceContext* ctx,ID3D11Device* device,const D3D11_V
     patchRange(22*16,16,tiles.data());patchRange(23*16,16,slices.data());
     if(state.clusterMode&&!(skybox&&ownedSun))copyRange(19*16,state.clusterRows.Get(),80);
     // Sky-over-ground hemisphere rows; the shader multiplies them by albedo itself.
-    float ambient[12]{};
-    {const auto fill=Relight::AmbientFill(set);Relight::AmbientRows(fill[2],fill[5],ambient);}
-    if(set.probeCheck==1||set.probeCheck==2)Relight::AmbientRows(Relight::ProbeNeutral,Relight::ProbeNeutral,ambient);
-    patchRange(7*16,sizeof(ambient),ambient);
+    const auto& ambient=state.frameAmbient;
+    patchRange(7*16,UINT(sizeof(ambient)),ambient.data());
     // cb3[18] is a flat floor added regardless of orientation or occlusion; only the ground term
     // may go there, and never where the lightmap already carries the fill.
     const float floorTerm[4]{ambient[3]-ambient[2],ambient[7]-ambient[6],ambient[11]-ambient[10],0};
@@ -411,9 +417,9 @@ bool BindOwnedInputs(ID3D11DeviceContext* ctx,ID3D11Device* device,const D3D11_V
     }
     Matrix skyMatrices[SkyVisibilityDirections]{};SkyVisibilityInput sky{};
     if(set.skyOcclusion>0&&!state.probeTraced&&!state.liteGrid&&skyVisibilitySource&&skyVisibilitySource(&sky.maps,skyMatrices)){sky.matrices=skyMatrices;sky.strength=Relight::LiteSkyOcclusion(set);}
-    Matrix clipToWorld{};const bool unprojects=state.frame.hasWorldToClip&&Inverse(state.frame.worldToClip,clipToWorld);
+    const bool unprojects=state.frameHasInvWorldToClip;
     LiveLap(0);
-    auto ao=AmbientOcclusion(ctx,state.frame.camera,vp,nativeView.Get(),clipToWorld,unprojects?set.ao:0.f,unprojects?&sky:nullptr,unprojects&&state.probeTraced&&!skybox);
+    auto ao=AmbientOcclusion(ctx,state.frame.camera,vp,nativeView.Get(),state.frameInvWorldToClip,unprojects?set.ao:0.f,unprojects?&sky:nullptr,unprojects&&state.probeTraced&&!skybox);
     state.inputsProvisional=state.inputsProvisional||AmbientOcclusionProvisional();
     LiveLap(2);
     if(state.probeTraced&&!skybox&&!set.probeCheck){
@@ -501,8 +507,10 @@ bool FinalizeOwnedConstants(ID3D11DeviceContext* ctx,ID3D11Device* device,ID3D11
         append(&cpuRanges,sizeof(cpuRanges));append(&gpuRanges,sizeof(gpuRanges));
         state.constantPatches.Flush([&](UINT offset,UINT size,const void* value){append(&offset,sizeof(offset));append(&size,sizeof(size));append(value,size);});
         for(const auto& copy:state.lightingCopies){append(&copy.offset,sizeof(copy.offset));append(&copy.bytes,sizeof(copy.bytes));append(&copy.source,sizeof(copy.source));}
+        uint64_t keyHash=1469598103934665603ull;
+        for(uint8_t b:key)keyHash=(keyHash^b)*1099511628211ull;
         SharedLightingBuffer* entry=nullptr;
-        for(unsigned i=0;i<state.sharedLightingUsed;++i)if(state.sharedLightingPool[i].key==key){entry=&state.sharedLightingPool[i];break;}
+        for(unsigned i=0;i<state.sharedLightingUsed;++i)if(state.sharedLightingPool[i].keyHash==keyHash&&state.sharedLightingPool[i].key==key){entry=&state.sharedLightingPool[i];break;}
         if(!entry&&state.sharedLightingUsed<64){
             if(state.sharedLightingUsed==state.sharedLightingPool.size())state.sharedLightingPool.emplace_back();
             entry=&state.sharedLightingPool[state.sharedLightingUsed];
@@ -513,9 +521,9 @@ bool FinalizeOwnedConstants(ID3D11DeviceContext* ctx,ID3D11Device* device,ID3D11
                 if(!entry->constants)device->CreateBuffer(&d,nullptr,&entry->constants);
             }
             if(entry->raw&&entry->constants){
-                std::array<uint8_t,NativeLightingRows*16> data{};
-                state.constantPatches.Flush([&](UINT offset,UINT size,const void* value){std::memcpy(data.data()+offset,value,size);});
-                ctx->UpdateSubresource(entry->raw.Get(),0,nullptr,data.data(),0,0);
+                state.sharedLightingStaging.assign(NativeLightingRows*16,0);
+                state.constantPatches.Flush([&](UINT offset,UINT size,const void* value){std::memcpy(state.sharedLightingStaging.data()+offset,value,size);});
+                ctx->UpdateSubresource(entry->raw.Get(),0,nullptr,state.sharedLightingStaging.data(),0,0);
                 for(const auto& copy:state.lightingCopies)
                     state.constantPatches.ForEachUnwritten(copy.offset,copy.bytes,[&](UINT offset,UINT size){
                         const UINT sourceOffset=offset-copy.offset;
@@ -526,7 +534,7 @@ bool FinalizeOwnedConstants(ID3D11DeviceContext* ctx,ID3D11Device* device,ID3D11
                 // Enable occupancy only for the selected, validated shared variant.
                 const D3D11_BOX summaryFlag{19*16+12,0,0,19*16+16,1,1};
                 if(summaryOffset)ctx->UpdateSubresource(entry->raw.Get(),0,&summaryFlag,&summaryOffset,0,0);
-                ctx->CopyResource(entry->constants.Get(),entry->raw.Get());entry->key=key;++state.sharedLightingUsed;++sharedUploads;
+                ctx->CopyResource(entry->constants.Get(),entry->raw.Get());entry->key=key;entry->keyHash=keyHash;++state.sharedLightingUsed;++sharedUploads;
             }else entry=nullptr;
         }
         if(entry){
@@ -561,12 +569,13 @@ NativeMaterialSkyScope::NativeMaterialSkyScope(ID3D11DeviceContext* ctx,bool ena
     if(std::strcmp(name,"sky.vfx_ps")&&std::strcmp(name,"sky_pc_50_ps"))return;
     D3D11_VIEWPORT vp{};UINT count=1;ctx->RSGetViewports(&count,&vp);
     if(count!=1||vp.Width<256||vp.Height<256)return;
-    Matrix inverse{};if(!Inverse(state.frame.worldToClip,inverse))return;
+    if(!state.frameHasInvWorldToClip)return;
+    const Matrix& inverse=state.frameInvWorldToClip;
     ComPtr<ID3D11Device> device;ctx->GetDevice(&device);
     if(!state.skyShader){
         ComPtr<ID3DBlob> code,error;
         if(FAILED(CompileEnvironmentShader(NativeSkyShader,sizeof(NativeSkyShader)-1,"EnvironmentNativeSky",nullptr,
-            "NativeSkyPS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,&code,&error))||
+            "NativeSkyPS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,&code,&error))||
            FAILED(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&state.skyShader))){
             Evidence("native-sky:compile-failed");return;
         }
@@ -615,15 +624,17 @@ bool PrepareSmokeInputs(ID3D11Device* device,ID3D11DeviceContext* ctx){
         ranked.push_back({nearest-(light.transient||light.sceneObject?100000.f:0.f),i});
     }
     std::stable_sort(ranked.begin(),ranked.end());if(ranked.size()>8)ranked.resize(8);
-    state.smokeRecords.clear();
+    std::vector<Relight::LightRecord> builtRecords;
+    builtRecords.reserve(64);
     for(const auto& entry:ranked){const unsigned index=entry.second;const auto& light=set.lights[index];
         const unsigned first=index<state.proofFirstTiles.size()?state.proofFirstTiles[index]:~0u;
-        if(first==~0u){if(!set.shadows||(!light.transient&&!light.runtimeShadows))state.smokeRecords.push_back(Relight::ToRecord(light,set.intensity));continue;}
+        if(first==~0u){if(!set.shadows||(!light.transient&&!light.runtimeShadows))builtRecords.push_back(Relight::ToRecord(light,set.intensity));continue;}
         for(unsigned face=0;face<Relight::FixtureFaces(light);++face)
-            state.smokeRecords.push_back(Relight::ToShadowedRecord(light,set.intensity,state.proofMatrices[first+face].data(),first+face));
+            builtRecords.push_back(Relight::ToShadowedRecord(light,set.intensity,state.proofMatrices[first+face].data(),first+face));
     }
-    state.smokeRecords.push_back(Relight::SunRecord(Relight::SunDirection(set.sunAngles),Relight::SunRadiance(set),
+    builtRecords.push_back(Relight::SunRecord(state.frameSunDir,state.frameSunRadiance,
         state.proofMatrices[Relight::SunTile].data(),state.proofSunShadowed&&set.shadows&&set.sunShadows));
+    bool created=false;
     if(!state.smokeLights||!state.smokeLightSrv||!state.smokeConstants||!state.smokeProbes){
         state.smokeLights.Reset();state.smokeLightSrv.Reset();state.smokeConstants.Reset();state.smokeProbes.Reset();
         D3D11_BUFFER_DESC d{};d.ByteWidth=64*sizeof(Relight::LightRecord);d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
@@ -634,16 +645,28 @@ bool PrepareSmokeInputs(ID3D11Device* device,ID3D11DeviceContext* ctx){
         d={};d.ByteWidth=16;d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         if(FAILED(device->CreateBuffer(&d,nullptr,&state.smokeConstants)))return false;
         d.ByteWidth=8*16;if(FAILED(device->CreateBuffer(&d,nullptr,&state.smokeProbes)))return false;
+        created=true;
     }
-    const D3D11_BOX range{0,0,0,UINT(state.smokeRecords.size()*sizeof(Relight::LightRecord)),1,1};
-    ctx->UpdateSubresource(state.smokeLights.Get(),0,&range,state.smokeRecords.data(),0,0);
-    struct Constants{UINT count;float bias,padding[2];} constants{UINT(state.smokeRecords.size()),set.shadowBias,{}};
-    ctx->UpdateSubresource(state.smokeConstants.Get(),0,nullptr,&constants,0,0);
+    const bool recordsChanged=created||builtRecords.size()!=state.smokeRecords.size()||
+        (!builtRecords.empty()&&std::memcmp(builtRecords.data(),state.smokeRecords.data(),builtRecords.size()*sizeof(Relight::LightRecord))!=0);
+    if(recordsChanged){
+        const D3D11_BOX range{0,0,0,UINT(builtRecords.size()*sizeof(Relight::LightRecord)),1,1};
+        ctx->UpdateSubresource(state.smokeLights.Get(),0,&range,builtRecords.data(),0,0);
+        state.smokeRecords=std::move(builtRecords);
+    }
+    if(recordsChanged||set.shadowBias!=state.smokeUploadedBias){
+        struct Constants{UINT count;float bias,padding[2];} constants{UINT(state.smokeRecords.size()),set.shadowBias,{}};
+        ctx->UpdateSubresource(state.smokeConstants.Get(),0,nullptr,&constants,0,0);
+        state.smokeUploadedBias=set.shadowBias;
+    }
     const auto& packing=state.probeBinding.packing;std::array<Relight::ProbeRow,8> rows{};
     for(unsigned axis=0;axis<3;++axis){rows[0][axis]=packing.probe[axis][axis];rows[1][axis]=packing.probe[axis][3];
         rows[2][axis]=packing.volume[3][axis]*(axis==2?6.f:1.f);rows[3][axis]=packing.volume[4][axis]*(axis==2?6.f:1.f);}
     rows[4]=packing.volume[5];rows[6]=packing.volume[6];rows[7]=packing.volume[7];
-    ctx->UpdateSubresource(state.smokeProbes.Get(),0,nullptr,rows.data(),0,0);
+    if(created||rows!=state.smokeUploadedPacking){
+        ctx->UpdateSubresource(state.smokeProbes.Get(),0,nullptr,rows.data(),0,0);
+        state.smokeUploadedPacking=rows;
+    }
     state.smokeFrame=state.probeFrame;
     if(MvmDebugLog_Active()){static ULONGLONG last=0;const auto now=GetTickCount64();if(now-last>=1000){last=now;
         MvmDebugLog_LinefAlways("environment.smoke.lighting","records=%zu lights=%zu clouds=%zu liveGi=1 atlas=%d",state.smokeRecords.size(),ranked.size(),state.frame.smokes.size(),bool(state.proofAtlas));}}
@@ -708,8 +731,8 @@ void NativeMaterialLiveScope::UnlitCardDim(ID3D11DeviceContext* ctx,bool world){
         if(ps&&FAILED(::Filmmaker::GetOwnedInterface(::Filmmaker::RawOwner(ps.Get()),ScaledColorShaderTag,&bytes,(void**)scaledPs.GetAddressOf())))scaledPs.Reset();
         if(ps&&!scaledPs)variantPending=QueueScaledColorVariant(ps.Get());
         if(scaledPs){
-            // One 16-byte buffer, rewritten when the factors change (they move with the time of day).
-            static ComPtr<ID3D11Buffer> constants;static float last[2]{-1,-1};
+            // One 16-byte buffer in State (freed on ResetNativeMaterial), rewritten when factors move.
+            auto& constants=state.unlitCardConstants;auto& last=state.unlitCardLast;
             if(!constants){ComPtr<ID3D11Device> device;ctx->GetDevice(&device);
                 D3D11_BUFFER_DESC d{};d.ByteWidth=16;d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;if(device)device->CreateBuffer(&d,nullptr,&constants);}
             const float factors[4]{k,(std::max)(std::sqrt(k),.25f),0,0};
@@ -723,8 +746,8 @@ void NativeMaterialLiveScope::UnlitCardDim(ID3D11DeviceContext* ctx,bool world){
         }
     }
     if(!skip&&exact){
-        // A few blend states per map; render thread only.
-        static std::vector<std::pair<D3D11_BLEND_DESC,ComPtr<ID3D11BlendState>>> made;
+        // A few blend states per map, stored in State so ResetNativeMaterial releases them cleanly.
+        auto& made=state.unlitCardBlends;
         for(auto& entry:made)if(!std::memcmp(&entry.first,&scaled,sizeof(scaled))){applied=entry.second.Get();break;}
         if(!applied&&made.size()<64){
             ComPtr<ID3D11Device> device;ctx->GetDevice(&device);ComPtr<ID3D11BlendState> created;
@@ -774,11 +797,13 @@ NativeMaterialLiveScope::NativeMaterialLiveScope(ID3D11DeviceContext* ctx,bool e
         }
         PixelStateLayer::Flush(PixelStateLayer::End::Ineligible);
     }
-    // THE 3D SKYBOX'S UNLIT DRAWS next, apart from everything below that concerns lit draws: taken
-    // after it, Mirage's haze cards were skipped on some frames and runs without a trace.
+    // One viewport query serves both the 3D skybox unlit check and the lit path below.
+    D3D11_VIEWPORT vp{};UINT count=0;
     if(ctx&&state.live&&ctx->GetType()==D3D11_DEVICE_CONTEXT_IMMEDIATE){
-        D3D11_VIEWPORT sv{};UINT n=1;ctx->RSGetViewports(&n,&sv);
-        if(n==1&&sv.MinDepth>.5f&&sv.MinDepth<1&&NativeLightingViewport(sv.Width,sv.Height,sv.MinDepth,sv.MaxDepth)){
+        count=1;ctx->RSGetViewports(&count,&vp);
+        // THE 3D SKYBOX'S UNLIT DRAWS next, apart from everything below that concerns lit draws: taken
+        // after it, Mirage's haze cards were skipped on some frames and runs without a trace.
+        if(count==1&&vp.MinDepth>.5f&&vp.MinDepth<1&&NativeLightingViewport(vp.Width,vp.Height,vp.MinDepth,vp.MaxDepth)){
             ComPtr<ID3D11PixelShader> ps;ctx->PSGetShader(&ps,nullptr,nullptr);
             NativeSunAbiInfo info{};UINT size=sizeof(info);
             const bool unlit=ps&&SUCCEEDED(ps->GetPrivateData(SunAbiInfoTag,&size,&info))&&size==sizeof(info)&&
@@ -797,22 +822,23 @@ NativeMaterialLiveScope::NativeMaterialLiveScope(ID3D11DeviceContext* ctx,bool e
     }
     // One bool decides the common case: with live lighting off this costs a single test.
     if(!enabled&&ctx&&state.live&&MvmDebugLog_Active()){
-        D3D11_VIEWPORT diagnostic{};UINT n=1;ctx->RSGetViewports(&n,&diagnostic);
-        if(n==1)Census(ctx,"live-disabled-hook",diagnostic);
+        if(count==1)Census(ctx,"live-disabled-hook",vp);
     }
     if(!enabled||!ctx||!state.live||state.proofActive||state.reuseActive||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return;
     LiveLapStart();
     struct LapTail{~LapTail(){LiveLap(0);}} lapTail;
-    D3D11_VIEWPORT vp{};UINT count=1;ctx->RSGetViewports(&count,&vp);
     // Distant 3D skybox meshes are real surfaces too. Their separate .95..1
     // depth interval must not let baked lightmaps and probes escape replacement.
-    if(count!=1||!NativeLightingViewport(vp.Width,vp.Height,vp.MinDepth,vp.MaxDepth))return;
+    if(count!=1||!NativeLightingViewport(vp.Width,vp.Height,vp.MinDepth,vp.MaxDepth,NativeSmokeViewSmallest))return;
     ComPtr<ID3D11PixelShader> ps;ctx->PSGetShader(&ps,nullptr,nullptr);
     if(!ps)return;
     // The clustered-light interface is derived from each program's bytecode, so any material
     // family that carries it is lit, whatever its vertex shader is called.
     NativeSunAbiInfo info{};UINT size=sizeof(info);
     if(FAILED(ps->GetPrivateData(SunAbiInfoTag,&size,&info))||size!=sizeof(info))return;
+    // Only smoke is lit in a view this small. Its reduced passes have to match the full-size pass CS2
+    // redraws depth edges with, or those edges stand out as a dotted bright line.
+    if((info.lightSlot||info.cb3Count!=1990)&&!NativeLightingViewport(vp.Width,vp.Height,vp.MinDepth,vp.MaxDepth))return;
     // Depth/stencil passes still need their native shader for alpha rejection,
     // but have no colour output to relight. Leave every native binding intact.
     // A bound target whose blend state masks every channel is a depth pass too.
@@ -852,14 +878,13 @@ NativeMaterialLiveScope::NativeMaterialLiveScope(ID3D11DeviceContext* ctx,bool e
         // draws were taken at the top of this scope (UnlitCardDim).
         if(vp.MinDepth<.5f&&state.frame.relight.enabled){
             ComPtr<ID3D11VertexShader> vs;ctx->VSGetShader(&vs,nullptr,nullptr);
-            char name[96]{};UINT nameBytes=sizeof(name)-1;
-            const bool named=vs&&SUCCEEDED(vs->GetPrivateData(WKPDID_D3DDebugObjectName,&nameBytes,name));
+            const uint8_t vsCls=ClassifyVertexShader(vs.Get());
             // The map's own effect cards (Mirage's haze over the far rooftops, drawn through CS2's
             // order-independent transparency) and unlit cards, in the main view, not the gun's.
-            if(named&&vp.MaxDepth>.5f&&(!strcmp(name,"csgo_effects.vfx_vs")||!strcmp(name,"csgo_unlitgeneric.vfx_vs"))){
+            if(vp.MaxDepth>.5f&&(vsCls&(VsClassEffects|VsClassUnlitGeneric))){
                 UnlitCardDim(ctx,true);if(skyboxScaled)return;
             }
-            const bool sprite=named&&(!strcmp(name,"spritecard.vfx_vs")||!strcmp(name,"csgo_effects.vfx_vs"));
+            const bool sprite=(vsCls&(VsClassSpritecard|VsClassEffects))!=0;
             if(sprite){
                 ComPtr<ID3D11BlendState> blend;float factor[4]{};UINT mask=0xffffffff;
                 ctx->OMGetBlendState(&blend,factor,&mask);
@@ -885,7 +910,7 @@ NativeMaterialLiveScope::NativeMaterialLiveScope(ID3D11DeviceContext* ctx,bool e
                         ctx->OMSetBlendState(state.unlitOverlayBlend.Get(),dim,mask);
                         overlayScaled=true;context=ctx;
                         if(MvmDebugLog_Active()){static ULONGLONG last=0;const auto now=GetTickCount64();
-                            if(now-last>1000){last=now;MvmDebugLog_LinefAlways("environment.unlit.overlay","shader=%s scale=%.3f elevation=%.2f",name,scale,state.frame.relight.sunAngles.x);}}
+                            if(now-last>1000){last=now;MvmDebugLog_LinefAlways("environment.unlit.overlay","shader=%s scale=%.3f elevation=%.2f",(vsCls&VsClassSpritecard)?"spritecard.vfx_vs":"csgo_effects.vfx_vs",scale,state.frame.relight.sunAngles.x);}}
                     }
                 }
             }
@@ -920,9 +945,8 @@ NativeMaterialLiveScope::NativeMaterialLiveScope(ID3D11DeviceContext* ctx,bool e
     // restored to it, so every body near the camera lost its sun shadow in first person (2026-10-13).
     if(viewmodelShadowPass&&vp.MaxDepth<=.1f+1e-6f&&state.frame.relight.shadows&&state.frame.relight.sunShadows)viewmodelShadowPass(ctx);
     if(state.frame.relight.bindingCheck){
-        ComPtr<ID3D11PixelShader> coverage;UINT bytes=sizeof(ID3D11PixelShader*);
-        const auto& tag=state.frame.relight.bindingCheck==2?BlackCoverageShaderTag:CoverageShaderTag;
-        if(SUCCEEDED(::Filmmaker::GetOwnedInterface(::Filmmaker::RawOwner(ps),tag,&bytes,(void**)coverage.GetAddressOf()))&&coverage){
+        ComPtr<ID3D11PixelShader> coverage=EnsureCoverageShader(ps.Get(),state.frame.relight.bindingCheck==2);
+        if(coverage){
             originalShader=ps.Detach();ctx->PSSetShader(coverage.Get(),nullptr,0);
         }
     }else if((info.lightmapArrayMask&2)||info.probeSlot){
@@ -972,8 +996,8 @@ NativeMaterialLiveScope::NativeMaterialLiveScope(ID3D11DeviceContext* ctx,bool e
         }else Census(ctx,"live-irradiance-unsupported",vp);
     }
     if(!originalShader){
-        ComPtr<ID3D11PixelShader> atmosphere;UINT bytes=sizeof(ID3D11PixelShader*);
-        if(SUCCEEDED(::Filmmaker::GetOwnedInterface(::Filmmaker::RawOwner(ps),NativeAtmosphereTag,&bytes,(void**)atmosphere.GetAddressOf()))&&atmosphere){
+        ComPtr<ID3D11PixelShader> atmosphere=EnsureNativeAtmosphereShader(ps.Get());
+        if(atmosphere){
             originalShader=ps.Detach();ctx->PSSetShader(atmosphere.Get(),nullptr,0);
         }
     }
@@ -1114,8 +1138,8 @@ bool BeginNativeMaterialDraw(ID3D11DeviceContext* ctx){
     if(state.fixturePass&&!state.fixtureAbi)Evidence("unsupported-fixture-abi:retained-native-baseline");
     const bool owned=state.frame.proof.enabled||state.frame.relight.enabled;
     if(owned&&!fixtureInfo.lightSlot){Evidence("owned:no-derived-fixture-abi-native-retained");return false;}
-    state.coveragePs.Reset();size=sizeof(ID3D11PixelShader*);
-    if(FAILED(::Filmmaker::GetOwnedInterface(::Filmmaker::RawOwner(ps),CoverageShaderTag,&size,(void**)state.coveragePs.GetAddressOf()))||!state.coveragePs){Evidence("unsupported-native-coverage");return false;}
+    state.coveragePs=EnsureCoverageShader(ps.Get(),false);
+    if(!state.coveragePs){Evidence("unsupported-native-coverage");return false;}
     ComPtr<ID3D11Buffer> native;ctx->PSGetConstantBuffers(3,1,&native);D3D11_BUFFER_DESC bufferDesc{};
     if(native)native->GetDesc(&bufferDesc);
     if(bufferDesc.ByteWidth<NativeSunBufferBytes||bufferDesc.ByteWidth>65536||bufferDesc.ByteWidth%16){Evidence("lighting-buffer-size",bufferDesc.ByteWidth);return false;}

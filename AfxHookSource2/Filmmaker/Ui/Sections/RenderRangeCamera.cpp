@@ -32,17 +32,18 @@ bool RangeBlocked(const RenderModel& r, int mode) {
 	return false;
 }
 
-const char* RangeBlockReason(int mode) {
-	if (mode == 2) return TF("Camera Path needs 2+ camera keys. Place them with {0}.", "K");
+const char* RangeBlockReason(const PanelCtx& c, int mode) {
+	if (mode == 2) return TF("Camera Path needs 2+ camera keys. Place them with {0}.", c.m.hud.movie.keyPlace.c_str());
 	if (mode == 3) return T("Segment needs a camera key selected that has a NEXT key.");
 	return nullptr;
 }
 
 // Why a camera source cannot be used right now; nullptr when it can.
-const char* CameraBlockReason(const RenderModel& r, const Local& local, int source) {
+const char* CameraBlockReason(const PanelCtx& c, const Local& local, int source) {
+	const RenderModel& r = c.m.render;
 	const bool spectated = r.avail.spectating || local.everSpectated;
 	if ((source == 1 || source == 2) && !spectated) return T("Needs a spectated player \xE2\x80\x94 click one in the preview.");
-	if (source == 4 && r.avail.pathKeys < 2) return TF("Needs 2+ camera keys. Place them with {0}.", "K");
+	if (source == 4 && r.avail.pathKeys < 2) return TF("Needs 2+ camera keys. Place them with {0}.", c.m.hud.movie.keyPlace.c_str());
 	if (source == 5 && !r.avail.followReady)
 		return T("No follow camera placed yet \xE2\x80\x94 set one up in Camera > Follow.");
 	return nullptr;
@@ -114,9 +115,15 @@ void SpanCard(PanelCtx& c, Column& col, const JobView& job) {
 	for (const Side& sd : sides) {
 		const float right = sd.x + half - (sd.in ? S(8.0f) : 0.0f);
 		const Rect line(sd.x, y, right, y + bh);
-		Caption(DL(), ImVec2(sd.x, line.Center().y - LineH(FontRole::Tiny) * 0.5f), Ink::Faint, sd.caption, 1.3f, FontRole::Tiny);
-		const float vx = sd.x + CaptionWidth(sd.caption, 1.3f, FontRole::Tiny) + S(6.0f);
 		const float bx = right - bw * 2.0f - gap;
+		// The tick is what matters: a long caption is cut so the number never runs under the buttons.
+		char capBuf[64];
+		const char* cap = sd.caption;
+		const float capW = CaptionWidth(cap, 1.3f, FontRole::Tiny);
+		const float room = bx - S(4.0f) - TextSize(FontRole::BodyStrong, sd.value).x - S(6.0f) - sd.x;
+		if (capW > room) cap = Ellipsize(FontRole::Tiny, cap, room * TextSize(FontRole::Tiny, cap).x / capW, capBuf, sizeof(capBuf));
+		Caption(DL(), ImVec2(sd.x, line.Center().y - LineH(FontRole::Tiny) * 0.5f), Ink::Faint, cap, 1.3f, FontRole::Tiny);
+		const float vx = sd.x + CaptionWidth(cap, 1.3f, FontRole::Tiny) + S(6.0f);
 		TextIn(DL(), FontRole::BodyStrong, Rect(vx, line.min.y, bx - S(4.0f), line.max.y), ink, sd.value, 0.0f);
 		ImGui::PushID(sd.in ? "in" : "out");
 		for (int k = 0; k < 2; ++k) {
@@ -231,14 +238,14 @@ void RangeGroup(PanelCtx& c, Column& col, Local& local, const JobView& job) {
 			c.act.Run("mirv_filmmaker settings ui render.range %d", pick);
 		}
 	}
-	if (local.blockedRange >= 0) NoteRow(col, RangeBlockReason(local.blockedRange), Ink::Warn);
+	if (local.blockedRange >= 0) NoteRow(col, RangeBlockReason(c, local.blockedRange), Ink::Warn);
 
 	SpanCard(c, col, job);
 	if (!job.ticksOk) {
 		const char* why = mode == 4 ? T("No In / Out set. Move the playhead and use Set In and Set Out below.")
 			: mode == 0 ? T("Demo bounds unavailable.")
 			: mode == 1 ? T("No round markers on the timeline yet.")
-			: (RangeBlockReason(mode) ? RangeBlockReason(mode) : T("Nothing to render in this range."));
+			: (RangeBlockReason(c, mode) ? RangeBlockReason(c, mode) : T("Nothing to render in this range."));
 		NoteRow(col, why, Ink::Danger);
 	}
 	NoteRow(col, Fmt("%s %s", RangeTip(mode), T("The Out frame is excluded. Change the span from the playhead bar below.")), Ink::Muted);
@@ -279,7 +286,7 @@ void CameraGroup(PanelCtx& c, Column& col, Local& local) {
 	if (!Group(c, col, "render.camera", T("CAMERA"), true, CameraLabel(source))) return;
 
 	for (int i = 0; i < kCameraSources; ++i) {
-		const char* why = CameraBlockReason(r, local, i);
+		const char* why = CameraBlockReason(c, local, i);
 		ImGui::PushID(i);
 		if (RadioRow("source", col, CameraLabel(i), CameraSub(r, i, why != nullptr), i == source, why != nullptr)) {
 			if (why) {
@@ -293,7 +300,7 @@ void CameraGroup(PanelCtx& c, Column& col, Local& local) {
 		ImGui::PopID();
 	}
 	if (local.blockedCamera >= 0) {
-		const char* why = CameraBlockReason(r, local, local.blockedCamera);
+		const char* why = CameraBlockReason(c, local, local.blockedCamera);
 		if (why) NoteRow(col, why, Ink::Warn);
 	}
 

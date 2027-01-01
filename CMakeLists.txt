@@ -15,6 +15,17 @@ if(MSVC AND CMAKE_GENERATOR MATCHES "^Visual Studio")
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/MP>)
 endif()
 
+# Package functions and global data into individual COMDATs and drop unreferenced inline
+# definitions in MSVC Release builds so linker /OPT:REF and /OPT:ICF can strip dead code/data
+# and shrink .obj/.pdb files with zero runtime trade-off.
+if(MSVC)
+    add_compile_options(
+        $<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release>>:/Gy>
+        $<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release>>:/Gw>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Zc:inline>
+    )
+endif()
+
 # The Visual Studio presets name the platform (-A x64 or -A Win32). Ninja presets have no
 # platform, so take it from the compiler that the developer prompt selected.
 if(CMAKE_GENERATOR_PLATFORM)

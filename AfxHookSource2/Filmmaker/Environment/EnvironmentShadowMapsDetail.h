@@ -75,6 +75,8 @@ struct Constants {
 struct GpuMesh {
     std::shared_ptr<const Mesh> source;
     ComPtr<ID3D11Buffer> vertices;
+    Vec3 low{}, high{};
+    bool hasBounds = false;
 };
 struct GpuCaster {
     ComPtr<ID3D11Buffer> vertices, indices;
@@ -94,7 +96,17 @@ struct StaticDepth {
     bool valid=false, composed=false;
     bool receiverValid=false, split=false;
 };
+struct SharedMapGeo {
+    std::shared_ptr<const OcclusionMesh> world;
+    ComPtr<ID3D11Buffer> worldVertices, worldIndices;
+    std::vector<ShadowDrawRange> worldRanges;
+    std::vector<GpuCaster> casters;
+};
+inline SharedMapGeo sharedMapGeo;
 struct State {
+    bool isSkybox = false;
+    uint32_t redrawnLocalMask = 0;
+    unsigned idleFrames = 0;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11VertexShader> vertex;
     ComPtr<ID3D11InputLayout> layout;
@@ -203,9 +215,24 @@ inline void RecordSunPyramid(ID3D11DeviceContext* ctx){
         MvmDebugLog_LinefAlways("environment.shadow.sunpyramid","updated cells=%u",cells);}}
 }
 inline Matrix mapCloseMatrix{};inline Vec3 mapCloseCamera{};inline bool mapCloseReady=false;
-// The map pass's static world (no posed casters), kept for the stained glass beam shadows.
+// Monotonic revision of Relight::SunTile in mapAtlas (0 until drawn on the current device).
+inline uint64_t mapSunTileRevision=0;
+inline uint64_t mapSunTileRevisionCounter=0;
+// The map pass's static world (no posed casters), kept weakly so map unload frees OcclusionMesh.
 inline std::vector<Matrix> mapBeamMatrices;
-inline Frame mapBeamFrame;inline bool mapBeamFrameReady=false;inline uint64_t mapBeamKey=0;inline unsigned mapBeamCount=0;
+inline std::weak_ptr<const OcclusionMesh> mapBeamWorld;inline bool mapBeamFrameReady=false;inline uint64_t mapBeamKey=0;inline unsigned mapBeamCount=0;
+// First-person close-sun viewer cutout shaders (reset in EndShadowMaps).
+inline ComPtr<ID3D11VertexShader> viewerVertex;
+inline ComPtr<ID3D11PixelShader> viewerPixel;
+inline ComPtr<ID3D11Buffer> viewerConstants;
+inline uint64_t viewerGeneration=~0ull;
+inline bool viewerFailed=false;
+// Track what is currently packed into each budgeted near-lamp atlas tile to skip unchanged copies.
+inline std::array<uint64_t,24> mapAtlasLocalKeys{};
+inline std::array<unsigned,24> mapAtlasLocalSizes{};
+// 3D skybox sun shadow cache (avoids unconditional 2048^2 redraws on static/paused frames).
+inline uint64_t skyboxSunGeometryKey=0,skyboxSunPoseKey=0;
+inline bool skyboxSunStaticValid=false;
 // Draw keeps depth clipping for an orthographic projection while this is set: a beam's near
 // plane sits just behind its glass, and the glass must not shadow its own beam.
 inline bool g_clipOrthographic=false;
@@ -305,10 +332,19 @@ inline std::vector<bool> mapFoliageFaces;
 struct FoliageDraw {size_t caster;std::vector<size_t> ranges;};
 using FoliageDrawList=std::vector<FoliageDraw>;
 inline std::vector<FoliageDrawList> mapFoliageDraws;
-// Which set of lights the resident faces belong to, and how many of them are drawn. Faces
-// survive in the atlas across frames, so this is the only state saying which are valid.
+// Per-slot dirty tracking for the static shadow tier so editing one lamp invalidates only its
+// six faces instead of wiping all resident static faces across the map.
 inline uint64_t mapStaticKey=0;inline unsigned mapStaticDone=0;
+inline uint64_t mapLastExtentKey=0;
+inline std::vector<uint64_t> mapStaticSlotKeys;
+inline std::vector<uint8_t> mapStaticFaceDone;
 inline std::vector<Matrix> mapStaticMatrices;
+// Reusable per-frame scratch buffers for PrepareMapLightShadows (eliminates 8 heap allocs/frame).
+inline std::vector<CasterBounds> mapPosedBoundsScratch,mapMovingBoundsScratch;
+inline std::vector<ShadowRefreshCandidate> mapRefreshScratch;
+inline std::vector<uint8_t> mapFaceDynamicScratch;
+inline std::vector<unsigned> mapRealtimeFacesScratch,mapActorFacesScratch;
+inline std::vector<float> mapStaticReachScratch,mapStaticShadowReachScratch;
 // Last frame's posed caster bounds, sorted bytewise (the moving-caster test of the lamp face refresh).
 inline std::vector<CasterBounds> mapPreviousBounds;
 inline ComPtr<ID3D11ShaderResourceView> proofAtlasView;
@@ -444,9 +480,24 @@ inline void Draw(ID3D11DeviceContext *ctx, const Frame &f, const Matrix &vp, ID3
     stride = sizeof(Vertex);
     for (const auto &o : f.scene.objects)
         if (o.enabled && !o.IsLight() && o.mesh) {
-            auto transform = Multiply(vp, ModelMatrix(o.position, o.angles, o.scale));
+            const auto found = state.props.find(o.mesh.get());
+            if (found == state.props.end()) continue;
+            const auto model = ModelMatrix(o.position, o.angles, o.scale);
+            if (found->second.hasBounds) {
+                const Vec3& lo = found->second.low;
+                const Vec3& hi = found->second.high;
+                Vec3 wlo{1e30f, 1e30f, 1e30f}, whi{-1e30f, -1e30f, -1e30f};
+                for (int corner = 0; corner < 8; ++corner) {
+                    const Vec3 c{(corner & 1) ? hi.x : lo.x, (corner & 2) ? hi.y : lo.y, (corner & 4) ? hi.z : lo.z};
+                    const Vec3 p = Transform(model, c);
+                    wlo = {(std::min)(wlo.x, p.x), (std::min)(wlo.y, p.y), (std::min)(wlo.z, p.z)};
+                    whi = {(std::max)(whi.x, p.x), (std::max)(whi.y, p.y), (std::max)(whi.z, p.z)};
+                }
+                if (!frustum.Intersects(wlo, whi)) continue;
+            }
+            auto transform = Multiply(vp, model);
             ctx->UpdateSubresource(cb, 0, nullptr, transform.data(), 0, 0);
-            vb = state.props.at(o.mesh.get()).vertices.Get();
+            vb = found->second.vertices.Get();
             ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
             ctx->Draw(UINT(o.mesh->vertices.size()), 0);
         }

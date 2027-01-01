@@ -16,6 +16,7 @@ namespace Filmmaker {
 namespace {
 
 std::atomic<bool> g_active{ false };
+std::atomic<unsigned long long> g_since{ 0 }; // GetTickCount64 when it was turned on
 
 // A PAUSED demo is still an active demo. IsPlayingDemo() alone flips false on pause, and pausing
 // to compose a shot is exactly when a clean screen is wanted -- reading it that way would drop the
@@ -42,9 +43,14 @@ void ExecClientCmd(const char* cmd) {
 bool ReadCrosshairOn() {
 	using namespace SOURCESDK::CS2;
 	if (!g_pCVar) return true;
-	Cvar_s* handle = g_pCVar->GetCvar(g_pCVar->FindConVar("crosshair", false).Get());
-	if (!handle) return true;
-	return handle->m_Value.m_bValue;
+	static ConVarHandle s_handle;
+	if (!s_handle.IsValid()) {
+		s_handle = g_pCVar->FindConVar("crosshair", false);
+		if (!s_handle.IsValid()) return true;
+	}
+	Cvar_s* cvar = g_pCVar->GetCvar(s_handle.Get());
+	if (!cvar) return true;
+	return cvar->m_Value.m_bValue;
 }
 
 // Called on the ON and OFF edges only -- never per frame. Writing a convar every frame would
@@ -55,10 +61,12 @@ void ApplyCrosshair(bool blackedOut) {
 			g_crosshairWasOn = ReadCrosshairOn();
 			g_crosshairSaved = true;
 		}
-		ExecClientCmd("crosshair 0");
+		if (ReadCrosshairOn())
+			ExecClientCmd("crosshair 0");
 	} else if (g_crosshairSaved) {
 		g_crosshairSaved = false;
-		ExecClientCmd(g_crosshairWasOn ? "crosshair 1" : "crosshair 0");
+		if (ReadCrosshairOn() != g_crosshairWasOn)
+			ExecClientCmd(g_crosshairWasOn ? "crosshair 1" : "crosshair 0");
 	}
 }
 
@@ -66,7 +74,12 @@ void ApplyCrosshair(bool blackedOut) {
 
 bool HudBlackout_Active() { return g_active.load(std::memory_order_relaxed); }
 
+bool HudBlackout_HintShowing() {
+	return HudBlackout_Active() && GetTickCount64() - g_since.load(std::memory_order_relaxed) < 3000;
+}
+
 void HudBlackout_Set(bool on) {
+	if (on && !HudBlackout_Active()) g_since.store(GetTickCount64(), std::memory_order_relaxed);
 	const bool was = g_active.exchange(on, std::memory_order_relaxed);
 	if (was != on) ApplyCrosshair(on);
 }
@@ -75,15 +88,46 @@ void HudBlackout_Toggle() { HudBlackout_Set(!HudBlackout_Active()); }
 
 int HudBlackout_ForceDrawSetting(const char* cvarName) {
 	using namespace SOURCESDK::CS2;
-	if (!g_pCVar || !cvarName) return 0;
-	Cvar_s* handle = g_pCVar->GetCvar(g_pCVar->FindConVar(cvarName, false).Get());
-	if (!handle) return 0;
-	switch (handle->m_eVarType) {
-	case EConVarType_Bool: return handle->m_Value.m_bValue ? 1 : 0;
-	case EConVarType_Int16: return handle->m_Value.m_i16Value;
-	case EConVarType_Int32: return handle->m_Value.m_i32Value;
-	case EConVarType_Int64: return (int)handle->m_Value.m_i64Value;
-	case EConVarType_Float32: return (int)handle->m_Value.m_flValue;
+	if (!g_pCVar || !cvarName || !*cvarName) return 0;
+
+	struct CachedHandle {
+		char name[64]{};
+		ConVarHandle handle;
+	};
+	static CachedHandle s_cache[8]{};
+	static int s_cacheCount = 0;
+
+	ConVarHandle handle;
+	bool found = false;
+	for (int i = 0; i < s_cacheCount; ++i) {
+		if (0 == std::strcmp(s_cache[i].name, cvarName)) {
+			if (!s_cache[i].handle.IsValid())
+				s_cache[i].handle = g_pCVar->FindConVar(cvarName, false);
+			handle = s_cache[i].handle;
+			found = true;
+			break;
+		}
+	}
+	if (!found) {
+		handle = g_pCVar->FindConVar(cvarName, false);
+		if (handle.IsValid() && s_cacheCount < (int)(sizeof(s_cache) / sizeof(s_cache[0]))) {
+			const size_t len = std::strlen(cvarName);
+			if (len < sizeof(s_cache[0].name)) {
+				auto& slot = s_cache[s_cacheCount++];
+				std::memcpy(slot.name, cvarName, len + 1);
+				slot.handle = handle;
+			}
+		}
+	}
+	if (!handle.IsValid()) return 0;
+	Cvar_s* cvar = g_pCVar->GetCvar(handle.Get());
+	if (!cvar) return 0;
+	switch (cvar->m_eVarType) {
+	case EConVarType_Bool: return cvar->m_Value.m_bValue ? 1 : 0;
+	case EConVarType_Int16: return cvar->m_Value.m_i16Value;
+	case EConVarType_Int32: return cvar->m_Value.m_i32Value;
+	case EConVarType_Int64: return (int)cvar->m_Value.m_i64Value;
+	case EConVarType_Float32: return (int)cvar->m_Value.m_flValue;
 	default: return 0;
 	}
 }

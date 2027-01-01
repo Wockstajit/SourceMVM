@@ -222,26 +222,85 @@ void Trace(uint3 id : SV_DispatchThreadID) {
     outVis[px] = float4(vis, vis, vis, 1.0);
 }
 
+groupshared float4 s_filterPos[14][14];
+groupshared float4 s_filterNormVis[12][12]; // xyz = normal, w = rawVis.r when valid else -1.0
+
 [numthreads(8, 8, 1)]
-void Filter(uint3 id : SV_DispatchThreadID) {
+void Filter(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    int2 size = int2(dims.xy);
+    int2 tileOrigin = int2(gid.xy * 8u);
+    uint linearIdx = gtid.y * 8u + gtid.x;
+
+    // 1. Collaboratively load 14x14 posValid halo (8x8 + 2 filter radius + 1 normal radius).
+    for (uint i = linearIdx; i < 196u; i += 64u) {
+        uint ly = i / 14u;
+        uint lx = i - ly * 14u;
+        int2 coord = clamp(tileOrigin - 3 + int2(int(lx), int(ly)), int2(0, 0), size - 1);
+        s_filterPos[ly][lx] = posValid.Load(int3(coord, 0));
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 2. Collaboratively reconstruct normals and load rawVis for the 12x12 filter tile.
+    for (uint i = linearIdx; i < 144u; i += 64u) {
+        uint ly = i / 12u;
+        uint lx = i - ly * 12u;
+        int2 unclamped = tileOrigin - 2 + int2(int(lx), int(ly));
+        int2 q = clamp(unclamped, int2(0, 0), size - 1);
+        float4 qv = rawVis.Load(int3(q, 0));
+        float3 qn = float3(0.0, 0.0, 1.0);
+        if (qv.a >= 0.5) {
+            float3 qp = s_filterPos[ly + 1u][lx + 1u].xyz;
+            // Fast shared-memory normal reconstruction for all interior pixels; exact fallback on
+            // the 2-pixel screen border so clamped neighbor offsets stay bit-identical.
+            if (unclamped.x > 0 && unclamped.x < size.x - 1 && unclamped.y > 0 && unclamped.y < size.y - 1) {
+                float4 l = s_filterPos[ly + 1u][lx];
+                float4 r = s_filterPos[ly + 1u][lx + 2u];
+                float4 u = s_filterPos[ly][lx + 1u];
+                float4 d = s_filterPos[ly + 2u][lx + 1u];
+                bool vl = l.w > 0.5, vr = r.w > 0.5, vu = u.w > 0.5, vd = d.w > 0.5;
+                float3 toCam = normalize(cameraBias.xyz - qp);
+                if (!(vl || vr) || !(vu || vd)) {
+                    qn = toCam;
+                } else {
+                    float3 dx = vr && (!vl || length(r.xyz - qp) < length(qp - l.xyz)) ? (r.xyz - qp) : (qp - l.xyz);
+                    float3 dy = vd && (!vu || length(d.xyz - qp) < length(qp - u.xyz)) ? (d.xyz - qp) : (qp - u.xyz);
+                    float3 cn = cross(dx, dy);
+                    float n2 = dot(cn, cn);
+                    if (n2 < 1e-12 || !all(isfinite(cn))) {
+                        qn = toCam;
+                    } else {
+                        cn *= rsqrt(n2);
+                        if (dot(cn, toCam) < 0.0)
+                            cn = -cn;
+                        qn = cn;
+                    }
+                }
+            } else {
+                qn = ReconstructNormal(q, qp, size);
+            }
+        }
+        s_filterNormVis[ly][lx] = float4(qn, qv.a >= 0.5 ? qv.r : -1.0);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     if (id.x >= dims.x || id.y >= dims.y)
         return;
     int2 px = int2(id.xy);
-    int2 size = int2(dims.xy);
-    float4 centerVis = rawVis.Load(int3(px, 0));
-    if (centerVis.a < 0.5) {
-        outVis[px] = centerVis;
+    uint cx = gtid.x + 2u;
+    uint cy = gtid.y + 2u;
+    float4 centerNV = s_filterNormVis[cy][cx];
+    if (centerNV.w < 0.0) {
+        outVis[px] = rawVis.Load(int3(px, 0));
         return;
     }
 
     if (sunDirTan.w <= 1e-5) {
-        outVis[px] = centerVis;
+        outVis[px] = float4(centerNV.w, centerNV.w, centerNV.w, 1.0);
         return;
     }
 
-    float4 centerPos = posValid.Load(int3(px, 0));
-    float3 p = centerPos.xyz;
-    float3 n = ReconstructNormal(px, p, size);
+    float3 p = s_filterPos[cy + 1u][cx + 1u].xyz;
+    float3 n = centerNV.xyz;
     float viewDist = length(p - cameraBias.xyz);
     float planeEps = max(0.3, viewDist * 0.0025);
     float distEps = max(3.0, viewDist * 0.02);
@@ -254,25 +313,25 @@ void Filter(uint3 id : SV_DispatchThreadID) {
     for (int dy = -2; dy <= 2; ++dy) {
         [unroll]
         for (int dx = -2; dx <= 2; ++dx) {
-            int2 q = clamp(px + int2(dx, dy), int2(0, 0), size - 1);
-            float4 qv = rawVis.Load(int3(q, 0));
-            if (qv.a < 0.5)
+            uint sx = uint(int(cx) + dx);
+            uint sy = uint(int(cy) + dy);
+            float4 qnv = s_filterNormVis[sy][sx];
+            if (qnv.w < 0.0)
                 continue;
-            float4 qp = posValid.Load(int3(q, 0));
-            float3 delta = qp.xyz - p;
+            float3 qp = s_filterPos[sy + 1u][sx + 1u].xyz;
+            float3 delta = qp - p;
             float planeDist = abs(dot(delta, n));
             float worldDist = length(delta);
-            float3 qn = ReconstructNormal(q, qp.xyz, size);
-            float normW = pow(saturate(dot(n, qn)), 8.0);
+            float normW = pow(saturate(dot(n, qnv.xyz)), 8.0);
             float w = kKernel[dx + 2] * kKernel[dy + 2]
                     * normW
                     * exp(-planeDist / planeEps)
                     * exp(-worldDist / distEps);
-            sum += qv.r * w;
+            sum += qnv.w * w;
             weightSum += w;
         }
     }
 
-    float vis = weightSum > 1e-5 ? (sum / weightSum) : centerVis.r;
+    float vis = weightSum > 1e-5 ? (sum / weightSum) : centerNV.w;
     outVis[px] = float4(vis, vis, vis, 1.0);
 }

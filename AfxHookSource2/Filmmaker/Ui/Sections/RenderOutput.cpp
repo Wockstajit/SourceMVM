@@ -353,12 +353,11 @@ void WhenEndsGroup(PanelCtx& c, Column& col, Local& local) {
 		local.soundDragged = true;
 		c.act.Run("mirv_filmmaker render sound volume %d", (int)std::lround(volume));
 	}
-	// A drag ends with the chime at the new volume.
-	if (local.soundWasActive && !active && local.soundDragged) {
+	// A drag, a click or a typed number ends with the chime at the new volume.
+	if (!active && local.soundDragged) {
 		c.act.Run("mirv_filmmaker render sound test");
 		local.soundDragged = false;
 	}
-	local.soundWasActive = active;
 	Tooltip(T("How loud the chime is. It plays through Windows, so the game volume does not change it."));
 
 	const char* labels[1] = { T("Play the sound") };

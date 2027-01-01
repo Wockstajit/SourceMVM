@@ -6,6 +6,7 @@
 #include "../../Shared/AfxConsole.h"
 #include "../ClientEntitySystem.h"
 #include "../RenderSystemDX11Hooks.h"
+#include "../WrpConsole.h"
 #include "AltEnvironment/AltEnvironment.h"
 #include "Environment/EnvironmentScene.h"
 #include "Filmmaker.h"
@@ -32,19 +33,32 @@ extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
 namespace Filmmaker {
 namespace {
 
+class StackCommandArgs final : public advancedfx::ICommandArgs {
+public:
+	StackCommandArgs(const char* const* argv, int argc) : m_argv(argv), m_argc(argc) {}
+	int ArgC() override { return m_argc; }
+	char const* ArgV(int i) override { return (i >= 0 && i < m_argc) ? m_argv[i] : ""; }
+private:
+	const char* const* m_argv;
+	int m_argc;
+};
+
 void Reply(std::string_view nonce, const JsonBuilder& json) {
 	constexpr char hex[] = "0123456789abcdef";
 	const auto& bytes = json.Str();
 	// CS2 wraps console/netcon output lines around 255 bytes; 80 raw bytes = 160 hex chars
 	// plus the "MVM_AGENT <nonce> " prefix stays safely under 200 bytes per line.
+	char chunk[161];
 	for (size_t offset = 0; offset < bytes.size(); offset += 80) {
-		std::string chunk;
-		for (size_t i = offset; i < bytes.size() && i < offset + 80; ++i) {
+		size_t outLen = 0;
+		const size_t end = (std::min)(bytes.size(), offset + 80);
+		for (size_t i = offset; i < end; ++i) {
 			const auto c = static_cast<unsigned char>(bytes[i]);
-			chunk.push_back(hex[c >> 4]);
-			chunk.push_back(hex[c & 15]);
+			chunk[outLen++] = hex[c >> 4];
+			chunk[outLen++] = hex[c & 15];
 		}
-		advancedfx::Message("MVM_AGENT %.*s %s\n", int(nonce.size()), nonce.data(), chunk.c_str());
+		chunk[outLen] = '\0';
+		advancedfx::Message("MVM_AGENT %.*s %s\n", int(nonce.size()), nonce.data(), chunk);
 	}
 	advancedfx::Message("MVM_AGENT %.*s END\n", int(nonce.size()), nonce.data());
 }
@@ -187,7 +201,13 @@ void Agent_RunCommand(advancedfx::ICommandArgs* args) {
 				const double yaw = Number(args->ArgV(9), -180, 180);
 				const double roll = Number(args->ArgV(10), -180, 180);
 				const double fov = Number(args->ArgV(11), 1, 179);
-				g_pEngineToClient->ExecuteClientCmd(0, "mirv_input cfg offsetMode ownLast", true);
+				if (auto mirvInput = WrpFindCommandCallback("mirv_input")) {
+					static constexpr const char* kOffsetArgs[] = { "mirv_input", "cfg", "offsetMode", "ownLast" };
+					StackCommandArgs offsetArgs(kOffsetArgs, 4);
+					mirvInput(&offsetArgs);
+				} else {
+					g_pEngineToClient->ExecuteClientCmd(0, "mirv_input cfg offsetMode ownLast", true);
+				}
 				CameraBridge_SetFreeCamEnabled(true);
 				CameraBridge_SetCameraPose(x, y, z, pitch, yaw, roll, fov);
 				out.BoolField("queued", true);

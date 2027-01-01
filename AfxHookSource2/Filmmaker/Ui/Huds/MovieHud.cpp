@@ -106,7 +106,7 @@ struct Control { const char* key; const char* desc; };
 int Controls(PanelCtx& c, Control* out) {
 	const MV& m = c.m.hud.movie;
 	int n = 0;
-	out[n++] = { m.keyHide.c_str(), T("Show / hide this panel") };
+	out[n++] = { m.keyHide.c_str(), T("Blackout") };
 	out[n++] = { T("Scroll"), T("First person / Chase / Free cam") };
 	out[n++] = { T("Hold click"), T("Look around (Chase, Free cam)") };
 	out[n++] = { Fmt("%s / %s", m.keyBack.c_str(), m.keyForward.c_str()), T("Skip 5s") };
@@ -158,8 +158,9 @@ private:
 	void Director(PanelCtx& c, const Rect& game, ImDrawList* dl) {
 		const MV& m = c.m.hud.movie;
 		const DirectorText t = Texts(c);
-		Rect card;
-		if (!DirectorCardRect(c, game, card)) return;
+		float w = 0.0f, h = 0.0f;
+		DirectorSize(c, t, w, h);
+		const Rect card = Rect::XYWH(game.max.x - S(kSide) - w, game.min.y + S(kTop), w, h);
 		GlassCard(dl, card);
 		const float pad = S(kPad);
 		const float x0 = card.min.x + pad, x1 = card.max.x - pad;

@@ -275,11 +275,25 @@ public:
 			const float tw = ButtonWidth(T("Test Shot"));
 			if (Button("test", Rect(x - tw, y, x, y + h), T("Test Shot"), ButtonKind::Primary, true, nullptr))
 				c.act.Run("mirv_filmmaker weaponrecoil test");
-			Tooltip(TF("Fires one kick with the settings you are editing. Shortcut: press {0} while Config is open.", "T"));
+			Tooltip(TF("Fires one kick with the settings you are editing. Shortcut: press {0} while Config is open.", c.m.shell.keyRecoilTest.c_str()));
 		}
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	const char* CardWords(int card) override {
+		switch (card) {
+		case kSmooth: return "Smooth view;Fisheye Lens;Strafe Tilt;Breathing";
+		case kHandheld: return "Handheld camera";
+		case kRecoil: return "Weapon recoil";
+		case kBob: return "Weapon bob";
+		case kViewmodel: return "Viewmodel;Field of view;Weapon FOV;First-person legs;Left-handed";
+		case kDof: return "Depth of field";
+		case kFlare: return "Lens flare";
+		case kRain: return "Lens rain";
+		default: return nullptr;
+		}
+	}
+
 	int Tabs(PanelCtx& c, const InspectorTab*& out) override {
 		static const InspectorTab handheld[] = {
 			{ TX("Movement"), "config.camera.hh.general config.camera.hh.movement" },
@@ -297,12 +311,12 @@ public:
 			{ TX("Pivot"), "config.camera.wb.pivot" },
 		};
 		static const InspectorTab dof[] = {
-			{ TX("Focus"), "config.camera.dof.focus" },
+			{ TX("Focus"), "config.camera.dof.focus", "Focus distance;Aperture;Focal length" },
 			{ TX("Bokeh"), "config.camera.dof.bokeh" },
 		};
 		static const InspectorTab flare[] = {
 			{ TX("Look"), "config.camera.flare.look" },
-			{ TX("Detail"), "config.camera.flare.detail" },
+			{ TX("Detail"), "config.camera.flare.detail", "Lens dirt" },
 		};
 		switch (Selected(c)) {
 		case kHandheld: out = handheld; return 3;
@@ -364,10 +378,11 @@ public:
 		s.detail = m_on.empty() ? nullptr : m_on.c_str();
 	}
 
-	int Shortcuts(PanelCtx&, const Shortcut*& out) override {
-		static const Shortcut keys[] = {
+	int Shortcuts(PanelCtx& c, const Shortcut*& out) override {
+		static Shortcut keys[] = {
 			{ { "T" }, 1, TX("Test Shot") },
 		};
+		keys[0].keys[0] = c.m.shell.keyRecoilTest.c_str();
 		out = keys;
 		return (int)(sizeof(keys) / sizeof(keys[0]));
 	}

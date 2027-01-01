@@ -255,6 +255,7 @@ public:
 	std::vector<FollowEventRecord> EventsSnapshot() const;
 
 private:
+	std::vector<FollowTargetCandidate> CandidatesImpl(bool includeAttachPoints) const;
 	std::unique_ptr<IFollowTargetProvider> MakeProvider() const;
 	std::unique_ptr<IFollowTargetProvider> MakeMountProvider() const;
 	bool SelectCandidate(const FollowTargetCandidate& candidate);
@@ -291,6 +292,8 @@ private:
 	                             // while stationary doesn't re-add the trim each frame (spin fix)
 	int m_lastFrameTick = -1;    // last demo tick seen in RunFrame; used to detect a paused demo
 	bool m_wantTargetHighlight = false; // a target box is currently being published
+	bool m_followMarkerShown = false;   // edge-gate CameraBridge_SetFollowCameraMarker(false, ...)
+	bool m_targetBoxShown = false;      // edge-gate CameraBridge_SetFollowTargetBox(false, ...)
 	// The box shows for kTargetHighlightMs after a target is picked (FollowCamera.cpp), then goes.
 	int m_highlightTarget = -2;
 	FollowTargetType m_highlightType = FollowTargetType::Player;

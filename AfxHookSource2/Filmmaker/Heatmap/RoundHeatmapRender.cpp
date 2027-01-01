@@ -3,6 +3,8 @@
 #include "RoundHeatmapMath.h"
 
 #include "../Debug/GpuPassProfiler.h"
+#include "../Render/PostPassShared.h"
+#include "../Render/RenderPrivateTextureScope.h"
 #include "../Render/WorldDepthExtentMath.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentMath.h"
@@ -66,9 +68,13 @@ float RawDepth(int2 p) {
 }
 // The world point under a pixel. False for the sky, CS2's 3D skybox band (outside the viewport's
 // depth range) and the first-person weapon's own band (raw depth up to 0.1, forward depth only).
+// Below 100% render scale one depth texel covers several pixels. Its depth is exact only at its own
+// centre, so the point is built there and SurfaceAt carries it on to the pixel along the surface.
+bool ScaledDepth() { return any(dims.zw < dims.xy - .5); }
 bool WorldAt(float2 pixel, out float3 world) {
     world = float3(0, 0, 0);
     int2 p = clamp(int2(pixel * dims.zw / dims.xy), int2(0, 0), int2(dims.zw) - 1);
+    if (ScaledDepth()) pixel = (float2(p) + .5) * dims.xy / dims.zw;
     float d = RawDepth(p);
     if (Reversed() ? d < 1e-7 : d > .9999999) return false;
     if (!Reversed() && d <= .100001) return false;
@@ -82,8 +88,14 @@ bool WorldAt(float2 pixel, out float3 world) {
 // the camera, so a ceiling seen from below points down and is never taken for a floor.
 float3 SurfaceNormal(float2 pixel, float3 c) {
     float3 r, l, d, u;
-    bool hr = WorldAt(pixel + float2(1, 0), r), hl = WorldAt(pixel - float2(1, 0), l);
-    bool hd = WorldAt(pixel + float2(0, 1), d), hu = WorldAt(pixel - float2(0, 1), u);
+    float2 s = max(dims.xy / max(dims.zw, 1), 1);
+    if (ScaledDepth()) {
+        // From the texel's centre in whole-texel steps, so no neighbour is the same texel again.
+        pixel = (floor(pixel / s) + .5) * s;
+        WorldAt(pixel, c);
+    }
+    bool hr = WorldAt(pixel + float2(s.x, 0), r), hl = WorldAt(pixel - float2(s.x, 0), l);
+    bool hd = WorldAt(pixel + float2(0, s.y), d), hu = WorldAt(pixel - float2(0, s.y), u);
     if (!(hr || hl) || !(hd || hu)) return float3(0, 0, 0);
     float3 xr = r - c, xl = c - l, yd = d - c, yu = c - u;
     float3 dx = hr && (!hl || dot(xr, xr) < dot(xl, xl)) ? xr : xl;
@@ -93,6 +105,19 @@ float3 SurfaceNormal(float2 pixel, float3 c) {
     if (len < 1e-8) return float3(0, 0, 0);
     n /= len;
     return dot(n, cameraRadius.xyz - c) < 0 ? -n : n;
+}
+// The world point under this very pixel.
+bool SurfaceAt(float2 pixel, out float3 world) {
+    if (!WorldAt(pixel, world)) return false;
+    if (ScaledDepth()) {
+        float3 n = SurfaceNormal(pixel, world), toward = world - cameraRadius.xyz;
+        float4 h = mul(inverseViewProjection, float4(pixel / dims.xy * float2(2, -2) + float2(-1, 1), .5, 1));
+        float3 ray = normalize(h.xyz / h.w - cameraRadius.xyz);
+        float reach = length(toward), facing = dot(ray, n);
+        float along = abs(facing) > 1e-4 ? dot(toward, n) / facing : reach;
+        world = cameraRadius.xyz + ray * clamp(along, reach * .875, reach * 1.125);
+    }
+    return true;
 }
 // The stored feet height is the floor; stairs and ramps sit within a step of it.
 float Band(float dz) { return 1 - smoothstep(12, 20, abs(dz)); }
@@ -124,7 +149,7 @@ void HeatAt(float3 w, out float cover, out float visits) {
 
 float4 PS(float4 pos : SV_Position) : SV_Target {
     float3 w;
-    if (!WorldAt(pos.xy, w)) discard;
+    if (!SurfaceAt(pos.xy, w)) discard;
     float fade = 1 - smoothstep(cameraRadius.w * .85, cameraRadius.w, length(w.xy - cameraRadius.xy));
     if (fade <= 0) discard;
     float cover, visits;
@@ -162,6 +187,8 @@ std::mutex g_blobLock;
 std::shared_ptr<const Blobs> g_blobs;
 std::thread g_compiler;
 std::atomic<bool> g_compileStarted{ false };
+std::atomic<DWORD> g_renderThreadId{ 0 };
+std::atomic<bool> g_gpuReleasePending{ false };
 
 struct Gpu {
 	ComPtr<ID3D11Device> device;
@@ -177,9 +204,6 @@ struct Gpu {
 	int heatSize = 0;
 	uint64_t heatSerial = ~0ull;
 	bool heatValid = false;
-	ComPtr<ID3D11Texture2D> depthCopy;
-	ComPtr<ID3D11ShaderResourceView> depthSrv;
-	D3D11_TEXTURE2D_DESC depthDesc{};
 	bool failed = false;
 } g_gpu; // render thread only
 
@@ -189,12 +213,13 @@ void CompileAll() {
 	const D3D_SHADER_MACRO single[] = { { "DEPTH_MS", "0" }, { nullptr, nullptr } };
 	const D3D_SHADER_MACRO multi[] = { { "DEPTH_MS", "1" }, { nullptr, nullptr } };
 	const size_t n = sizeof(kShader) - 1;
+	const UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
 	blobs->ok = SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "RoundHeatmap", single, "VS", "vs_5_0",
-					D3DCOMPILE_ENABLE_STRICTNESS, &blobs->vs, &errors))
+					flags, &blobs->vs, &errors))
 		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "RoundHeatmap", single, "PS", "ps_5_0",
-			D3DCOMPILE_ENABLE_STRICTNESS, &blobs->ps[0], &errors))
+			flags, &blobs->ps[0], &errors))
 		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "RoundHeatmap", multi, "PS", "ps_5_0",
-			D3DCOMPILE_ENABLE_STRICTNESS, &blobs->ps[1], &errors));
+			flags, &blobs->ps[1], &errors));
 	if (!blobs->ok)
 		MvmDebugLog_LinefAlways("heatmap", "shader failed: %s",
 			errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compiler unavailable");
@@ -248,43 +273,6 @@ bool GpuReady(ID3D11Device* device) {
 	return true;
 }
 
-// A shader-readable copy of the scene depth, matching its size, format and sample count.
-bool EnsureDepthCopy(const D3D11_TEXTURE2D_DESC& src) {
-	const auto& have = g_gpu.depthDesc;
-	if (g_gpu.depthCopy && have.Width == src.Width && have.Height == src.Height && have.Format == src.Format
-		&& have.SampleDesc.Count == src.SampleDesc.Count && have.SampleDesc.Quality == src.SampleDesc.Quality)
-		return true;
-	g_gpu.depthCopy.Reset();
-	g_gpu.depthSrv.Reset();
-	D3D11_TEXTURE2D_DESC d = src;
-	d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE; d.CPUAccessFlags = 0; d.MiscFlags = 0;
-	d.MipLevels = 1; d.ArraySize = 1;
-	DXGI_FORMAT view;
-	switch (src.Format) {
-	case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_TYPELESS:
-		d.Format = DXGI_FORMAT_R32_TYPELESS; view = DXGI_FORMAT_R32_FLOAT; break;
-	case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24G8_TYPELESS:
-		d.Format = DXGI_FORMAT_R24G8_TYPELESS; view = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; break;
-	case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_TYPELESS:
-		d.Format = DXGI_FORMAT_R16_TYPELESS; view = DXGI_FORMAT_R16_UNORM; break;
-	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32G8X24_TYPELESS:
-		d.Format = DXGI_FORMAT_R32G8X24_TYPELESS; view = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
-	default: return false;
-	}
-	D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
-	sv.Format = view;
-	sv.ViewDimension = d.SampleDesc.Count > 1 ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
-	sv.Texture2D.MipLevels = 1;
-	if (FAILED(g_gpu.device->CreateTexture2D(&d, nullptr, &g_gpu.depthCopy))
-		|| FAILED(g_gpu.device->CreateShaderResourceView(g_gpu.depthCopy.Get(), &sv, &g_gpu.depthSrv))) {
-		g_gpu.depthCopy.Reset();
-		g_gpu.depthSrv.Reset();
-		return false;
-	}
-	g_gpu.depthDesc = src;
-	return true;
-}
-
 // The grid's placement, kept with the texture it was uploaded into.
 struct Placement { float x0 = 0, y0 = 0, cell = 0, baseZ = 0, radius = 0; int size = 0; };
 Placement g_placement;
@@ -292,10 +280,16 @@ Placement g_placement;
 // The published grid in a texture, uploaded once per new grid.
 bool UploadGrid(ID3D11DeviceContext* immediate, const std::shared_ptr<const GpuGrid>& grid, uint64_t serial) {
 	if (serial == g_gpu.heatSerial) return g_gpu.heatValid;
+	if (grid && grid->size > 0 && grid->texels.empty()) {
+		// CPU copy was released after an earlier upload, then the GPU lost its texture (device reset).
+		RequestGridRebuild();
+		return false;
+	}
 	g_gpu.heatSerial = serial;
 	g_gpu.heatValid = false;
 	if (!grid || grid->size <= 0 || grid->texels.size() != size_t(grid->size) * size_t(grid->size) * 4) return false;
 	if (!g_gpu.heat || g_gpu.heatSize != grid->size) {
+		RenderPrivateTextureScope priv;
 		g_gpu.heat.Reset();
 		g_gpu.heatSrv.Reset();
 		D3D11_TEXTURE2D_DESC d{};
@@ -317,6 +311,8 @@ bool UploadGrid(ID3D11DeviceContext* immediate, const std::shared_ptr<const GpuG
 	immediate->UpdateSubresource(g_gpu.heat.Get(), 0, nullptr, grid->texels.data(), UINT(grid->size) * 8u, 0);
 	g_placement = { grid->x0, grid->y0, grid->cell, grid->baseZ, grid->radius, grid->size };
 	g_gpu.heatValid = true;
+	// Free the 8 MB CPU half-float vector once uploaded to VRAM.
+	ReleaseUploadedGridCpu(serial);
 	return true;
 }
 
@@ -329,14 +325,22 @@ void PrepareShaders() {
 
 void ShutdownRender() {
 	if (g_compiler.joinable()) g_compiler.join();
-	ReleaseGpu();
+	const DWORD rtid = g_renderThreadId.load(std::memory_order_relaxed);
+	if (rtid != 0 && GetCurrentThreadId() == rtid) {
+		g_gpuReleasePending.store(false, std::memory_order_relaxed);
+		ReleaseGpu();
+	} else {
+		// Guardrail #5: defer D3D11 COM release to the render thread instead of mutating g_gpu off-thread.
+		g_gpuReleasePending.store(true, std::memory_order_release);
+	}
 }
 
 void Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target, ID3D11DepthStencilView* depth,
 	const float* worldToClip, const float* projection, const float camera[3], float depthMin, float depthMax,
 	const float* actors, int actorCount, bool recording) {
+	g_renderThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
 	if (camera && worldToClip) NoteCamera(camera[0], camera[1], camera[2]);
-	if (!Enabled()) {
+	if (g_gpuReleasePending.exchange(false, std::memory_order_acq_rel) || !Enabled()) {
 		if (g_gpu.device) ReleaseGpu();
 		return;
 	}
@@ -349,15 +353,12 @@ void Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target, ID3D
 	const auto grid = PublishedGrid(serial);
 	if (!UploadGrid(immediate, grid, serial)) return;
 
-	ComPtr<ID3D11Resource> depthRes, targetRes;
-	ComPtr<ID3D11Texture2D> depthTex, targetTex;
-	depth->GetResource(&depthRes);
-	target->GetResource(&targetRes);
-	if (!depthRes || FAILED(depthRes.As(&depthTex)) || !targetRes || FAILED(targetRes.As(&targetTex))) return;
-	D3D11_TEXTURE2D_DESC dd{}, td{};
-	depthTex->GetDesc(&dd);
-	targetTex->GetDesc(&td);
-	if (dd.ArraySize != 1 || !EnsureDepthCopy(dd)) return;
+	ComPtr<ID3D11Texture2D> targetTex;
+	D3D11_TEXTURE2D_DESC td{};
+	DXGI_FORMAT colorFmt = DXGI_FORMAT_UNKNOWN;
+	if (!PostPassShared::ResolveTargetInfo(target, &targetTex, td, colorFmt) || !targetTex) return;
+	PostPassShared::DepthCopyView depthCopy{};
+	if (!PostPassShared::AcquireDepthCopy(device.Get(), immediate, depth, depthCopy)) return;
 
 	Environment::Matrix vp{}, inverse{}, proj{};
 	std::memcpy(vp.data(), worldToClip, sizeof(float) * 16);
@@ -371,7 +372,7 @@ void Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target, ID3D
 	if (FAILED(ctx->Map(g_gpu.constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
 	Constants c{};
 	std::memcpy(c.inverseViewProjection, inverse.data(), sizeof(c.inverseViewProjection));
-	const DepthExtent used = UsedDepthExtent(dd.Width, dd.Height, g_worldViewport);
+	const DepthExtent used = UsedDepthExtent(depthCopy.width, depthCopy.height, g_worldViewport);
 	c.dims[0] = float(td.Width); c.dims[1] = float(td.Height); c.dims[2] = used.width; c.dims[3] = used.height;
 	const int count = actors ? (std::min)(actorCount, kMaxActors) : 0;
 	c.depthInfo[0] = depthMin; c.depthInfo[1] = depthMax; c.depthInfo[2] = reversed ? 1.f : 0.f; c.depthInfo[3] = float(count);
@@ -386,7 +387,6 @@ void Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target, ID3D
 	std::memcpy(mapped.pData, &c, sizeof(c));
 	ctx->Unmap(g_gpu.constants.Get(), 0);
 
-	ctx->CopyResource(g_gpu.depthCopy.Get(), depthTex.Get());
 	const D3D11_VIEWPORT viewport{ 0, 0, float(td.Width), float(td.Height), 0, 1 };
 	ctx->RSSetViewports(1, &viewport);
 	ctx->RSSetState(g_gpu.raster.Get());
@@ -395,24 +395,25 @@ void Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target, ID3D
 	ctx->OMSetDepthStencilState(g_gpu.noDepth.Get(), 0);
 	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	ctx->VSSetShader(g_gpu.vs.Get(), nullptr, 0);
-	ctx->PSSetShader(g_gpu.ps[dd.SampleDesc.Count > 1 ? 1 : 0].Get(), nullptr, 0);
+	ctx->PSSetShader(g_gpu.ps[depthCopy.isMsaa ? 1 : 0].Get(), nullptr, 0);
 	ID3D11Buffer* cb = g_gpu.constants.Get();
 	ctx->PSSetConstantBuffers(0, 1, &cb);
-	ID3D11ShaderResourceView* srvs[2] = { g_gpu.depthSrv.Get(), g_gpu.heatSrv.Get() };
+	ID3D11ShaderResourceView* srvs[2] = { depthCopy.srv, g_gpu.heatSrv.Get() };
 	ctx->PSSetShaderResources(0, 2, srvs);
 	ctx->Draw(3, 0);
 	ctx->ClearState();
 	ComPtr<ID3D11CommandList> list;
 	if (FAILED(ctx->FinishCommandList(FALSE, &list))) return;
 	{ GPU_PASS_SCOPE(immediate, "heatmap: floor"); immediate->ExecuteCommandList(list.Get(), TRUE); }
+	PostPassShared::InvalidateSceneColor();
 
 	if (MvmDebugLog_Active()) {
 		static ULONGLONG last = 0;
 		const ULONGLONG now = GetTickCount64();
 		if (now - last >= 3000) {
 			last = now;
-			MvmDebugLog_LinefAlways("heatmap", "drew target=%ux%u depth=%ux%u fmt=%u samples=%u reversed=%d range=%.3f-%.3f grid=%d cell=%.2f origin=(%.0f %.0f) baseZ=%.0f camera=(%.0f %.0f %.0f) radius=%.0f players=%d",
-				td.Width, td.Height, dd.Width, dd.Height, unsigned(dd.Format), dd.SampleDesc.Count, int(reversed), depthMin, depthMax,
+			MvmDebugLog_LinefAlways("heatmap", "drew target=%ux%u depth=%ux%u msaa=%d reversed=%d range=%.3f-%.3f grid=%d cell=%.2f origin=(%.0f %.0f) baseZ=%.0f camera=(%.0f %.0f %.0f) radius=%.0f players=%d",
+				td.Width, td.Height, depthCopy.width, depthCopy.height, int(depthCopy.isMsaa), int(reversed), depthMin, depthMax,
 				g_placement.size, g_placement.cell, g_placement.x0, g_placement.y0, g_placement.baseZ, camera[0], camera[1], camera[2],
 				g_placement.radius, count);
 		}

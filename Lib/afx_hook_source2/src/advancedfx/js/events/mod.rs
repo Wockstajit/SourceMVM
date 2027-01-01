@@ -21,7 +21,6 @@ use boa_engine::object::builtins::JsMap;
 use boa_engine::property::Attribute;
 use boa_engine::property::PropertyDescriptor;
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::vec::Vec;
 
 pub fn register_global_classes(context: &mut Context) {
@@ -103,6 +102,10 @@ impl EventListener {
 }
 
 struct EventPriority(f64);
+impl Finalize for EventPriority {}
+unsafe impl Trace for EventPriority {
+    boa_gc::empty_trace!();
+}
 impl PartialEq for EventPriority {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == std::cmp::Ordering::Equal
@@ -123,7 +126,6 @@ impl Ord for EventPriority{
 #[derive(Trace, Finalize, JsData)]
 pub struct EventSource
 {
-    #[unsafe_ignore_trace]
     listeners: BTreeMap<EventPriority,Vec<EventListener>>,
 
     on_empty_changed: Option<NativeFunction>
@@ -142,7 +144,10 @@ impl EventSource {
     }
 
     pub fn obj_new(event_source: Self, context: &mut Context) -> JsObject<Self> {
-        EventSource::from_data(event_source, context).unwrap().downcast::<Self>().unwrap()
+        EventSource::from_data(event_source, context)
+            .expect("AdvancedfxEventSource class should be registered")
+            .downcast::<Self>()
+            .expect("EventSource downcast should succeed")
     }
 
     pub fn obj_on(obj: &JsObject<Self>, context: &mut Context, name: String, callback: JsFunction, priority_opt: Option<f64>) -> Option<JsFunction> {
@@ -155,47 +160,38 @@ impl EventSource {
         obj.borrow_mut().data_mut().off(&this, context, name, priority_opt)        
     }    
 
-    pub fn obj_dispatch(obj: &JsObject<Self>, context: &mut boa_engine::Context, default_result: JsValue, properties: HashMap<JsString,JsValue>) -> JsResult<JsValue> {
-        match Event::from_data(Event::new(default_result), context) {
-            Ok(event) => {
-                let attribute = Attribute::all();
-                for (k,v) in properties {
-                    let property = PropertyDescriptor::builder()
-                        .value(v)
-                        .writable(attribute.writable())
-                        .enumerable(attribute.enumerable())
-                        .configurable(attribute.configurable());
-                    let _ = event.insert_property(k,property);
-                }
-                let callbacks = obj.borrow_mut().data_mut().get_callbacks();
-                for callback in callbacks {
-                    let result = callback.call(&JsValue::undefined(), &[js_value!(event.clone())], context);
-                    match result {
-                        Ok(val) =>{
-                            match val.variant() {
-                                JsVariant::Undefined => {
-                                    // continue unaltered
-                                },
-                                _ => {
-                                    event.downcast_mut::<Event>().unwrap().set_result(val);
-                                }
-                            }
-
-                        }
-                        Err(e) => {
-                            return Err(e);
-                        }
-                    }                
-                    if event.downcast_ref::<Event>().unwrap().get_abort() {
-                        break;
+    pub fn obj_dispatch(obj: &JsObject<Self>, context: &mut boa_engine::Context, default_result: JsValue, properties: &[(JsString, JsValue)]) -> JsResult<JsValue> {
+        let event = Event::from_data(Event::new(default_result), context)?;
+        let attribute = Attribute::all();
+        for (k, v) in properties {
+            let property = PropertyDescriptor::builder()
+                .value(v.clone())
+                .writable(attribute.writable())
+                .enumerable(attribute.enumerable())
+                .configurable(attribute.configurable());
+            let _ = event.insert_property(k.clone(), property);
+        }
+        let callbacks = obj.borrow().data().get_callbacks();
+        for callback in callbacks {
+            let val = callback.call(&JsValue::undefined(), &[js_value!(event.clone())], context)?;
+            match val.variant() {
+                JsVariant::Undefined => {
+                    // continue unaltered
+                },
+                _ => {
+                    if let Some(mut ev) = event.downcast_mut::<Event>() {
+                        ev.set_result(val);
                     }
                 }
-                return Ok(event.downcast_ref::<Event>().unwrap().get_result().clone());
             }
-            Err(e) => {
-                return Err(e);
+            if event.downcast_ref::<Event>().is_some_and(|ev| ev.get_abort()) {
+                break;
             }
-        }  
+        }
+        if let Some(ev) = event.downcast_ref::<Event>() {
+            return Ok(ev.get_result());
+        }
+        Ok(JsValue::undefined())
     }
     
     pub fn get_callbacks(&self) -> Vec<JsFunction> {
@@ -216,11 +212,11 @@ impl EventSource {
             if let Some(listener_vec) = self.listeners.get(&priority) {
                 if let Some(name) = name_opt {
                     if let Some(listener) = listener_vec.iter().find(|&listener| listener.name == name) {
-                        arr.push(js_value!(EventListener::from_data(listener.clone(), context).unwrap()), context)?;
+                        arr.push(js_value!(EventListener::from_data(listener.clone(), context)?), context)?;
                     }
                 } else {
                     for listener in listener_vec {
-                        arr.push(js_value!(EventListener::from_data(listener.clone(), context).unwrap()), context)?;
+                        arr.push(js_value!(EventListener::from_data(listener.clone(), context)?), context)?;
                     }                    
                 }
                 map.set(js_value!(priority.0), arr, context)?;
@@ -230,11 +226,11 @@ impl EventSource {
                 let arr = JsArray::new(context)?;
                 if let Some(ref name) = name_opt {
                     if let Some(listener) = listener_vec.iter().find(|&listener| listener.name == *name) {
-                        arr.push(js_value!(EventListener::from_data(listener.clone(), context).unwrap()), context)?;
+                        arr.push(js_value!(EventListener::from_data(listener.clone(), context)?), context)?;
                     }
                 } else {
                     for listener in listener_vec {
-                        arr.push(js_value!(EventListener::from_data(listener.clone(), context).unwrap()), context)?;
+                        arr.push(js_value!(EventListener::from_data(listener.clone(), context)?), context)?;
                     }                    
                 }
                 map.set(js_value!(priority.0), arr, context)?;

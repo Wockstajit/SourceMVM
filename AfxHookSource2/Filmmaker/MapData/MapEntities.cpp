@@ -10,8 +10,11 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Filmmaker::MapData {
 namespace {
@@ -23,29 +26,53 @@ std::string Lower(std::string s) {
 }
 
 // ----------------------------------------------------------------------------
-// StringToken inverse lookup: the known entity keys plus every key the process
-// has stored, matching VRF StringToken.InvertedTable (first writer wins).
+// Thread-safe StringToken inverse lookup: immutable compile-time known keys
+// (zero heap string copies, lock-free reads) plus a mutex-guarded overflow map
+// for dynamically seen entity lump keys (first writer wins, matching VRF).
 
-std::unordered_map<uint32_t, std::string> &TokenTable() {
-    static std::unordered_map<uint32_t, std::string> table = [] {
-        std::unordered_map<uint32_t, std::string> t;
-        for (const char *key : kEntityLumpKnownKeys) t.emplace(StringToken(key), key);
+const std::unordered_map<uint32_t, std::string_view> &StaticTokenTable() {
+    static const std::unordered_map<uint32_t, std::string_view> table = [] {
+        std::unordered_map<uint32_t, std::string_view> t;
+        t.reserve(std::size(kEntityLumpKnownKeys));
+        for (const char *key : kEntityLumpKnownKeys) t.emplace(StringToken(key), std::string_view(key));
         return t;
     }();
     return table;
 }
 
+struct DynamicTokenTable {
+    std::shared_mutex mutex;
+    std::unordered_map<uint32_t, std::string> entries;
+};
+
+DynamicTokenTable &DynamicTokens() {
+    static DynamicTokenTable table;
+    return table;
+}
+
 uint32_t TokenStore(const std::string &key) {
     const uint32_t token = StringToken(key);
-    auto &table = TokenTable();
-    if (table.find(token) == table.end()) table.emplace(token, key);
+    const auto &staticTable = StaticTokenTable();
+    if (staticTable.find(token) != staticTable.end()) return token;
+    auto &dyn = DynamicTokens();
+    {
+        std::shared_lock<std::shared_mutex> readLock(dyn.mutex);
+        if (dyn.entries.find(token) != dyn.entries.end()) return token;
+    }
+    std::unique_lock<std::shared_mutex> writeLock(dyn.mutex);
+    dyn.entries.emplace(token, key);
     return token;
 }
 
 std::string KnownString(uint32_t hash) {
-    const auto &table = TokenTable();
-    const auto it = table.find(hash);
-    return it != table.end() ? it->second : "vrf_unknown_key_" + std::to_string(hash);
+    const auto &staticTable = StaticTokenTable();
+    if (const auto it = staticTable.find(hash); it != staticTable.end()) return std::string(it->second);
+    auto &dyn = DynamicTokens();
+    {
+        std::shared_lock<std::shared_mutex> readLock(dyn.mutex);
+        if (const auto it = dyn.entries.find(hash); it != dyn.entries.end()) return it->second;
+    }
+    return "vrf_unknown_key_" + std::to_string(hash);
 }
 
 // ----------------------------------------------------------------------------
@@ -204,7 +231,7 @@ struct Kv3Writer {
         case Kv3::Type::Int: out += std::to_string(v.i); break;
         case Kv3::Type::UInt: out += std::to_string(v.u); break;
         case Kv3::Type::Double: out += KvDouble(v.d); break;
-        case Kv3::Type::String: WriteText(out, v.s); break;
+        case Kv3::Type::String: WriteText(out, v.Str()); break;
         case Kv3::Type::Blob: Blob(v, inArray); break;
         default: break;
         }
@@ -302,6 +329,7 @@ std::string StringifyValue(const Kv3 &v) {
     size_t a = 0, b = s.size();
     while (a < b && whitespace(s[a])) ++a;
     while (b > a && whitespace(s[b - 1])) --b;
+    if (a == 0 && b == s.size()) return s;
     return s.substr(a, b - a);
 }
 
@@ -399,11 +427,12 @@ void ReadHashedValues(const std::vector<uint8_t> &bytes, std::map<std::string, K
         case 0x9: { // Color32 -> array of four byte integers
             v.type = Kv3::Type::Array;
             need(4);
+            v.arr.reserve(4);
             for (int k = 0; k < 4; ++k) {
                 Kv3 c;
                 c.type = Kv3::Type::Int;
                 c.i = bytes[at++];
-                v.arr.push_back(c);
+                v.arr.push_back(std::move(c));
             }
             break;
         }
@@ -445,6 +474,7 @@ void ReadHashedValues(const std::vector<uint8_t> &bytes, std::map<std::string, K
 // System.Text.Json default escaping, needed only for content-hash identities.
 std::string StjEscape(const std::string &utf8) {
     std::string out;
+    out.reserve(utf8.size());
     for (size_t k = 0; k < utf8.size();) {
         const unsigned char c = static_cast<unsigned char>(utf8[k]);
         uint32_t cp = c;
@@ -488,14 +518,23 @@ std::string StjEscape(const std::string &utf8) {
 }
 
 std::string PropertiesJson(const std::vector<EntityProperty> &properties) {
-    std::string out = "{";
+    std::string out;
+    out.reserve(properties.size() * 48 + 2);
+    out += '{';
     for (size_t k = 0; k < properties.size(); ++k) {
         const auto &p = properties[k];
-        if (k) out += ",";
-        out += "\"" + StjEscape(p.key) + "\":{\"type\":\"" + StjEscape(p.type) + "\",\"value\":\"" +
-               StjEscape(p.value) + "\"}";
+        if (k) out += ',';
+        const std::string val = p.value.empty() ? StringifyValue(p.raw) : p.value;
+        out += '"';
+        out += StjEscape(p.key);
+        out += "\":{\"type\":\"";
+        out += StjEscape(p.type);
+        out += "\",\"value\":\"";
+        out += StjEscape(val);
+        out += "\"}";
     }
-    return out + "}";
+    out += '}';
+    return out;
 }
 
 std::string UpperHex(std::string hex) {
@@ -506,9 +545,10 @@ std::string UpperHex(std::string hex) {
 
 bool Related(const std::string &kind) {
     if (kind.rfind("env_", 0) == 0) return true;
+    const std::string lower = Lower(kind);
     for (const char *token : {"light", "probe", "beam", "cubemap", "sky", "fog", "glow", "exposure", "tonemap",
                               "color_correction"})
-        if (Lower(kind).find(token) != std::string::npos) return true;
+        if (lower.find(token) != std::string::npos) return true;
     return false;
 }
 
@@ -521,14 +561,15 @@ std::string VecJson(const std::array<float, 3> &v) {
 std::string KnownEntityString(uint32_t hash) { return KnownString(hash); }
 
 const EntityProperty *MapEntity::Find(const char *key) const {
-    for (const auto &p : properties)
-        if (p.key == key) return &p;
+    const auto it = std::lower_bound(properties.begin(), properties.end(), std::string_view(key),
+                                     [](const EntityProperty &p, std::string_view k) { return std::string_view(p.key) < k; });
+    if (it != properties.end() && it->key == key) return &*it;
     return nullptr;
 }
 
 std::string MapEntity::String(const char *key) const {
     const EntityProperty *p = Find(key);
-    return p && p->raw.type == Kv3::Type::String ? p->raw.s : std::string();
+    return p && p->raw.type == Kv3::Type::String ? p->raw.Str() : std::string();
 }
 
 float MapEntity::Float(const char *key, float fallback) const {
@@ -590,41 +631,56 @@ std::array<float, 3> MapEntity::Vector(const char *key, std::array<float, 3> fal
     return fallback;
 }
 
-std::vector<MapEntity> ReadMapEntities(const Vpk &package) {
+std::vector<MapEntity> ReadMapEntities(const Vpk &package, bool stringifyAll) {
     std::vector<MapEntity> out;
     for (const std::string &path : package.List("vents_c")) {
         std::vector<uint8_t> bytes;
-        if (!package.Read(path, bytes)) continue;
-        Resource resource(std::move(bytes));
-        const Kv3 data = resource.Kv3Block("DATA");
-        for (const Kv3 &entry : data["m_entityKeyValues"].arr) {
+        if (!package.ReadLower(path, bytes)) continue;
+        ResourceView resource(bytes.data(), bytes.size());
+        Kv3 data = resource.Kv3Block("DATA");
+        // Traverse mutable entity entries so Kv3 values can be moved without deep-copying.
+        Kv3 *entList = nullptr;
+        for (auto &[k, v] : data.obj)
+            if (k == "m_entityKeyValues") { entList = &v; break; }
+        if (!entList || entList->type != Kv3::Type::Array) continue;
+        out.reserve(out.size() + entList->arr.size());
+        for (Kv3 &entry : entList->arr) {
             std::map<std::string, Kv3> values;
-            if (const Kv3 *kv3 = entry.Find("keyValues3Data")) {
+            Kv3 *kv3 = nullptr;
+            Kv3 *blob = nullptr;
+            for (auto &[k, v] : entry.obj) {
+                if (k == "keyValues3Data") kv3 = &v;
+                else if (k == "m_keyValuesData") blob = &v;
+            }
+            if (kv3) {
                 if ((*kv3)["version"].Integer(-1) != 1) throw MapDataError("unsupported entity data version");
                 // CEntityKeyValues attributes are not keyvalues (VRF 21.1 no longer merges them).
-                for (const char *section : {"values"}) {
-                    const Kv3 &group = (*kv3)[section];
-                    if (group.IsNull()) continue;
-                    if (group.type != Kv3::Type::Object) throw MapDataError("unsupported entity data values type");
-                    for (const auto &[key, value] : group.obj) {
+                Kv3 *group = nullptr;
+                for (auto &[k, v] : kv3->obj)
+                    if (k == "values") { group = &v; break; }
+                if (group && !group->IsNull()) {
+                    if (group->type != Kv3::Type::Object) throw MapDataError("unsupported entity data values type");
+                    for (auto &[key, value] : group->obj) {
                         const std::string lower = Lower(key);
                         TokenStore(lower);
-                        values[lower] = value;
+                        values[lower] = std::move(value);
                     }
                 }
-            } else {
-                const Kv3 &blob = entry["m_keyValuesData"];
-                if (blob.type == Kv3::Type::Blob) ReadHashedValues(blob.blob, values);
+            } else if (blob && blob->type == Kv3::Type::Blob) {
+                ReadHashedValues(blob->blob, values);
             }
-            if (!values.count("classname")) continue;
+            const auto clsIt = values.find("classname");
+            if (clsIt == values.end()) continue;
+            const bool needStrings = stringifyAll || (clsIt->second.type == Kv3::Type::String && Related(clsIt->second.Str()));
             MapEntity entity;
             entity.resource = path;
+            entity.properties.reserve(values.size());
             for (auto &[key, value] : values) {
                 EntityProperty p;
                 p.key = key;
                 p.type = KvTypeName(value);
-                p.value = StringifyValue(value);
-                p.raw = value;
+                if (needStrings) p.value = StringifyValue(value);
+                p.raw = std::move(value);
                 entity.properties.push_back(std::move(p));
             }
             out.push_back(std::move(entity));
@@ -689,59 +745,121 @@ std::string FindSkyboxWorld(const std::vector<MapEntity> &entities) {
     return {};
 }
 
-std::string BuildLightsJson(const std::string &map, const std::vector<MapEntity> &entities) {
-    std::ostringstream lights, environment;
-    bool firstLight = true, firstEnvironment = true;
-    std::vector<std::string> identities;
+std::string BuildLightsJson(const std::string &map, const std::vector<MapEntity> &entities,
+                            size_t *outLights, size_t *outEnvironment) {
+    std::string lights, environment;
+    lights.reserve(entities.size() * 256);
+    environment.reserve(entities.size() * 64);
+    size_t lightCount = 0, envCount = 0;
+    std::unordered_set<std::string> identities;
+    identities.reserve(entities.size());
+    std::string propsBuf;
     for (const MapEntity &e : entities) {
         const std::string kind = e.String("classname");
         if (!Related(kind)) continue;
         const EntityProperty *authoredProp = e.Find("hammeruniqueid");
         const bool hasAuthored = authoredProp && authoredProp->raw.type == Kv3::Type::String;
-        const std::string authored = hasAuthored ? authoredProp->raw.s : "";
-        const std::string identity = e.resource + ":" +
-            (authored.empty()
-                 ? "content:" + UpperHex(Sha256Bytes(PropertiesJson(e.properties).data(), PropertiesJson(e.properties).size()))
-                 : "hammer:" + authored);
-        if (std::find(identities.begin(), identities.end(), identity) != identities.end())
+        const std::string authored = hasAuthored ? authoredProp->raw.Str() : std::string();
+        std::string identity = e.resource + ":";
+        if (authored.empty()) {
+            const std::string propsForHash = PropertiesJson(e.properties);
+            identity += "content:" + UpperHex(Sha256Bytes(propsForHash.data(), propsForHash.size()));
+        } else {
+            identity += "hammer:" + authored;
+        }
+        if (!identities.insert(identity).second)
             throw MapDataError("Ambiguous authored light identity: " + identity);
-        identities.push_back(identity);
-        const std::string properties = [&] {
-            std::string out = "{";
-            for (size_t k = 0; k < e.properties.size(); ++k) {
-                const auto &p = e.properties[k];
-                if (k) out += ",";
-                out += "\"" + JsonEscape(p.key) + "\":{\"type\":\"" + JsonEscape(p.type) + "\",\"value\":\"" +
-                       JsonEscape(p.value) + "\"}";
-            }
-            return out + "}";
-        }();
-        const std::string head = "{\"identity\":\"" + JsonEscape(identity) + "\",\"resource\":\"" +
-                                 JsonEscape(e.resource) + "\",\"kind\":\"" + JsonEscape(kind) + "\"";
+        propsBuf.clear();
+        propsBuf += '{';
+        for (size_t k = 0; k < e.properties.size(); ++k) {
+            const auto &p = e.properties[k];
+            if (k) propsBuf += ',';
+            const std::string val = p.value.empty() ? StringifyValue(p.raw) : p.value;
+            propsBuf += '"';
+            propsBuf += JsonEscape(p.key);
+            propsBuf += "\":{\"type\":\"";
+            propsBuf += JsonEscape(p.type);
+            propsBuf += "\",\"value\":\"";
+            propsBuf += JsonEscape(val);
+            propsBuf += "\"}";
+        }
+        propsBuf += '}';
         if (kind.rfind("light_", 0) != 0) {
-            environment << (firstEnvironment ? "" : ",") << head << ",\"origin\":" << VecJson(e.Vector("origin"))
-                        << ",\"angles\":" << VecJson(e.Vector("angles")) << ",\"properties\":" << properties << "}";
-            firstEnvironment = false;
+            if (envCount++) environment += ',';
+            environment += "{\"identity\":\"";
+            environment += JsonEscape(identity);
+            environment += "\",\"resource\":\"";
+            environment += JsonEscape(e.resource);
+            environment += "\",\"kind\":\"";
+            environment += JsonEscape(kind);
+            environment += "\",\"origin\":";
+            environment += VecJson(e.Vector("origin"));
+            environment += ",\"angles\":";
+            environment += VecJson(e.Vector("angles"));
+            environment += ",\"properties\":";
+            environment += propsBuf;
+            environment += '}';
             continue;
         }
-        lights << (firstLight ? "" : ",") << head;
-        if (hasAuthored) lights << ",\"authored\":\"" << JsonEscape(authored) << "\"";
-        else lights << ",\"authored\":null";
-        lights << ",\"origin\":" << VecJson(e.Vector("origin")) << ",\"angles\":" << VecJson(e.Vector("angles"))
-               << ",\"color\":" << VecJson(e.Vector("color"));
-        if (e.Has("brightness")) lights << ",\"brightness\":" << JsonNumber(e.Float("brightness", 0));
-        else lights << ",\"brightness\":null";
-        if (e.Has("brightness_lumens")) lights << ",\"brightnessLumens\":" << JsonNumber(e.Float("brightness_lumens", 0));
-        else lights << ",\"brightnessLumens\":null";
-        lights << ",\"brightnessScale\":" << JsonNumber(e.Float("brightnessscale", 1))
-               << ",\"range\":" << JsonNumber(e.Float("range", 512))
-               << ",\"bakedLightIndex\":" << e.Integer("bakelightindex", -1)
-               << ",\"bakedShadowIndex\":" << e.Integer("bakedshadowindex", -1)
-               << ",\"directLight\":" << e.Integer("directlight", -1) << ",\"properties\":" << properties << "}";
-        firstLight = false;
+        if (lightCount++) lights += ',';
+        lights += "{\"identity\":\"";
+        lights += JsonEscape(identity);
+        lights += "\",\"resource\":\"";
+        lights += JsonEscape(e.resource);
+        lights += "\",\"kind\":\"";
+        lights += JsonEscape(kind);
+        lights += "\"";
+        if (hasAuthored) {
+            lights += ",\"authored\":\"";
+            lights += JsonEscape(authored);
+            lights += '"';
+        } else {
+            lights += ",\"authored\":null";
+        }
+        lights += ",\"origin\":";
+        lights += VecJson(e.Vector("origin"));
+        lights += ",\"angles\":";
+        lights += VecJson(e.Vector("angles"));
+        lights += ",\"color\":";
+        lights += VecJson(e.Vector("color"));
+        if (e.Has("brightness")) {
+            lights += ",\"brightness\":";
+            lights += JsonNumber(e.Float("brightness", 0));
+        } else {
+            lights += ",\"brightness\":null";
+        }
+        if (e.Has("brightness_lumens")) {
+            lights += ",\"brightnessLumens\":";
+            lights += JsonNumber(e.Float("brightness_lumens", 0));
+        } else {
+            lights += ",\"brightnessLumens\":null";
+        }
+        lights += ",\"brightnessScale\":";
+        lights += JsonNumber(e.Float("brightnessscale", 1));
+        lights += ",\"range\":";
+        lights += JsonNumber(e.Float("range", 512));
+        lights += ",\"bakedLightIndex\":";
+        lights += std::to_string(e.Integer("bakelightindex", -1));
+        lights += ",\"bakedShadowIndex\":";
+        lights += std::to_string(e.Integer("bakedshadowindex", -1));
+        lights += ",\"directLight\":";
+        lights += std::to_string(e.Integer("directlight", -1));
+        lights += ",\"properties\":";
+        lights += propsBuf;
+        lights += '}';
     }
-    return "{\"format\":1,\"map\":\"" + JsonEscape(map) + "\",\"lights\":[" + lights.str() + "],\"environment\":[" +
-           environment.str() + "]}";
+    if (outLights) *outLights = lightCount;
+    if (outEnvironment) *outEnvironment = envCount;
+    std::string out;
+    out.reserve(map.size() + lights.size() + environment.size() + 64);
+    out += "{\"format\":1,\"map\":\"";
+    out += JsonEscape(map);
+    out += "\",\"lights\":[";
+    out += lights;
+    out += "],\"environment\":[";
+    out += environment;
+    out += "]}";
+    return out;
 }
 
 } // namespace Filmmaker::MapData

@@ -317,7 +317,9 @@ void Step(Nerve& n, double t, const DeathAnimationsMath::Pose actual[kBodies]) {
 	const double blend = ReactionBlend(t, n.life, g_blendIn, g_blendOut);
 	const double amount = blend * MuscleWeight(accel);
 	const bool hold = settled && amount > 1e-3;
-	const double step = DeathAnimationsMath::kPhysicsStep;
+	// A nudge covers all of dt, so the correction brakes across it too: braked across one physics step it
+	// closed a larger share of the error the lower the frame rate, and overshot.
+	const double step = (std::max)(DeathAnimationsMath::kPhysicsStep, dt);
 	const bool faceDown = FaceDown(n.frame);
 	const bool keepDown = faceDown; // protect the floor until the roll exposes the chest
 	const V3 pelvis = P(p, kPelvis), pelvisVel = physLin[kPelvis];

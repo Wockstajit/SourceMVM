@@ -12,6 +12,11 @@
 #include "../../SceneSystem.h"
 #include "../../../Shared/AfxConsole.h"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +24,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace Filmmaker {
 
@@ -52,7 +58,7 @@ float g_sceneLightPitch = 0.0f;
 float g_size = kSunMulDefault;
 float g_brightness = kSunMulDefault;
 float g_glow = kSunMulDefault;
-float g_glowSize = kSunMulDefault;
+std::atomic<float> g_glowSize{ kSunMulDefault };
 bool  g_visible = true;
 int   g_sceneTintR = 255, g_sceneTintG = 255, g_sceneTintB = 255;
 float g_sceneTintAmount = 1.0f;
@@ -62,6 +68,44 @@ int g_skyCount = 0;
 int g_glowCount = 0;
 int g_solarPositionCount = 0;
 bool g_probeArmed = false;
+bool g_sunDirty = false;
+bool g_sunLightCountSettled = false;
+unsigned long long g_lastSunLightScanMs = 0;
+
+struct CachedSunMat {
+	CMaterial2* mat = nullptr;
+	std::string name;
+};
+uint64_t g_cachedMatCount = 0;
+std::vector<CachedSunMat> g_cachedSkies;
+std::vector<CachedSunMat> g_cachedGlows;
+// A slot can finish loading, or swap materials, without the count moving, so a list this old is read again.
+constexpr unsigned long long kMaterialCacheMs = 1000;
+unsigned long long g_cachedMatMs = 0;
+
+static bool GetMaterialsSeh(GetMaterialsArrayResult* out) {
+	__try {
+		g_pCResourceSystem->GetMaterials(out);
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool ReadSunSlotSeh(CMaterial2*** slots, uint64_t index, CMaterial2** out) {
+	__try {
+		CMaterial2** slot = slots ? slots[index] : nullptr;
+		if (!slot || (uintptr_t)slot == (uintptr_t)-1) { *out = nullptr; return true; }
+		CMaterial2* mat = *slot;
+		if (!mat || (uintptr_t)mat == (uintptr_t)-1) { *out = nullptr; return true; }
+		*out = mat;
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) { *out = nullptr; return false; }
+}
+
+static bool ReadSunNameSeh(CMaterial2* mat, char* buf, size_t cap) {
+	__try {
+		return SceneSystem_MaterialName(mat, buf, cap) && buf[0] != '\0';
+	} __except (EXCEPTION_EXECUTE_HANDLER) { buf[0] = '\0'; return false; }
+}
 
 struct SkySnapshot {
 	float position[3] = { 0.0f, 0.0f, 1.0f };
@@ -86,7 +130,7 @@ bool AnyOverride() {
         || g_sceneTintR != 255 || g_sceneTintG != 255 || g_sceneTintB != 255
         || g_posOverridden || g_size != kSunMulDefault
 		|| g_brightness != kSunMulDefault || g_glow != kSunMulDefault
-		|| g_glowSize != kSunMulDefault;
+		|| g_glowSize.load(std::memory_order_relaxed) != kSunMulDefault;
 }
 
 float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -127,24 +171,17 @@ void DirectionToAngles(const float d[3], float* azDeg, float* elDeg) {
 	*azDeg = (float)az;
 }
 
-bool NameContains(const std::string& s, const char* needle) {
-	return s.find(needle) != std::string::npos;
-}
-
-// The sky dome material. Matched on the path rather than the shader because the shader is not
-// reachable from CMaterial2 -- every stock sky lives under materials/skybox/, and so does every
-// skybox this tool imports (materials/skybox/filmmaker/...).
-bool IsSkyMaterial(const std::string& n) { return NameContains(n, "skybox/"); }
+bool IsSkyMaterial(const char* n) { return n && std::strstr(n, "skybox/") != nullptr; }
 
 // The halo ring. Several variants ship (sun_disc_glow_001..004, sun_glow_001, and a per-map
 // train one), so match the family rather than an exact name.
-bool IsGlowMaterial(const std::string& n) {
-	return NameContains(n, "sun_disc_glow") || NameContains(n, "sun_glow");
+bool IsGlowMaterial(const char* n) {
+	return n && (std::strstr(n, "sun_disc_glow") != nullptr || std::strstr(n, "sun_glow") != nullptr);
 }
 
-void ApplyToSky(CMaterial2* mat, const std::string& name, bool restore) {
+bool ApplyToSky(CMaterial2* mat, const std::string& name, bool restore) {
 	const auto key=std::make_pair(mat,name);
-    if (restore && g_skySnaps.find(key)==g_skySnaps.end()) return;
+    if (restore && g_skySnaps.find(key)==g_skySnaps.end()) return false;
     SkySnapshot& snap = g_skySnaps[key];
 
 	float* pos = SceneSystem_FindMaterialParam(mat, kParamSolarPosition);
@@ -231,6 +268,7 @@ void ApplyToSky(CMaterial2* mat, const std::string& name, bool restore) {
 	}
 
 	SceneSystem_UpdateMaterial(mat);
+	return pos != nullptr;
 }
 
 void ApplyToGlow(CMaterial2* mat, const std::string& name, bool restore) {
@@ -285,30 +323,57 @@ bool g_visibleSunHave = false;
 float g_visibleSun[3] = {};
 int g_visibleSunWait = 0; // refreshes left before the next walk
 
+void RebuildSunMaterialCache(const GetMaterialsArrayResult& materials) {
+	g_cachedSkies.clear();
+	g_cachedGlows.clear();
+	for (uint64_t i = 0; i < materials.count; ++i) {
+		CMaterial2* mat = nullptr;
+		if (!ReadSunSlotSeh(materials.pArrMaterials, i, &mat) || !mat) continue;
+		char nameBuf[512];
+		if (!ReadSunNameSeh(mat, nameBuf, sizeof(nameBuf))) continue;
+		if (IsSkyMaterial(nameBuf)) g_cachedSkies.push_back(CachedSunMat{ mat, std::string(nameBuf) });
+		else if (IsGlowMaterial(nameBuf)) g_cachedGlows.push_back(CachedSunMat{ mat, std::string(nameBuf) });
+	}
+	g_cachedMatCount = materials.count;
+	g_cachedMatMs = GetTickCount64();
+}
+
+void EnsureSunMaterialCache(const GetMaterialsArrayResult& materials, bool forceRescan) {
+	if (forceRescan || materials.count != g_cachedMatCount || GetTickCount64() - g_cachedMatMs >= kMaterialCacheMs
+		|| (g_cachedSkies.empty() && g_cachedGlows.empty() && materials.count > 0)) {
+		RebuildSunMaterialCache(materials);
+		return;
+	}
+	for (const auto& entry : g_cachedSkies) {
+		char nameBuf[512];
+		if (!ReadSunNameSeh(entry.mat, nameBuf, sizeof(nameBuf)) || entry.name != nameBuf) {
+			RebuildSunMaterialCache(materials);
+			return;
+		}
+	}
+	for (const auto& entry : g_cachedGlows) {
+		char nameBuf[512];
+		if (!ReadSunNameSeh(entry.mat, nameBuf, sizeof(nameBuf)) || entry.name != nameBuf) {
+			RebuildSunMaterialCache(materials);
+			return;
+		}
+	}
+}
+
 void ForEachSunMaterial(bool restore) {
 	if (!g_pCResourceSystem) return;
 	GetMaterialsArrayResult materials = { 0 };
-	g_pCResourceSystem->GetMaterials(&materials);
+	if (!GetMaterialsSeh(&materials)) return;
+	EnsureSunMaterialCache(materials, g_probeArmed);
 
 	int skies = 0, glows = 0, solarPosition = 0;
-	for (uint64_t i = 0; i < materials.count; ++i) {
-		// Freed/pending slots carry a -1 sentinel while the resource system grows this array
-		// during a level load; dereferencing one crashed (crash.veh 2026-08-07, read of
-		// 0xFFFFFFFFFFFFFFFF in materialsystem2 during the demo-start effects reset).
-		CMaterial2** slot = materials.pArrMaterials[i];
-		if (!slot || (uintptr_t)slot == (uintptr_t)-1) continue;
-		CMaterial2* mat = *slot;
-		if (!mat || (uintptr_t)mat == (uintptr_t)-1) continue;
-		char nameBuf[512];
-		if (!SceneSystem_MaterialName(mat, nameBuf, sizeof(nameBuf)) || !nameBuf[0]) continue;
-		std::string name(nameBuf);
-
-		if (IsSkyMaterial(name))       {
-			ApplyToSky(mat, name, restore);
-			++skies;
-			if (SceneSystem_FindMaterialParam(mat, kParamSolarPosition)) ++solarPosition;
-		}
-		else if (IsGlowMaterial(name)) { ApplyToGlow(mat, name, restore); ++glows; }
+	for (const auto& entry : g_cachedSkies) {
+		if (ApplyToSky(entry.mat, entry.name, restore)) ++solarPosition;
+		++skies;
+	}
+	for (const auto& entry : g_cachedGlows) {
+		ApplyToGlow(entry.mat, entry.name, restore);
+		++glows;
 	}
 	g_skyCount = skies;
 	g_glowCount = glows;
@@ -387,27 +452,30 @@ unsigned char* SceneNodeOf(CEntityInstance* ent) {
 } // namespace
 
 void SunFx_RunFrame() {
+	if (g_sunDirty) {
+		g_sunDirty = false;
+		ForEachSunMaterial(false);
+	}
 	const bool active = kSunLightRotationProven && (g_lightYaw != 0.0f || g_lightPitch != 0.0f);
-	// Even with the experimental entity-writer disabled, keep the per-map detector alive. The
-	// GPU sun-disc hook needs to know whether this map has a light_environment or only a baked
-	// SolarPosition sprite; returning before enumeration made that branch silently fall back on
-	// every map.
 	if (!active && g_lightSnaps.empty()) {
-		// Once a second is enough for a count that only changes with the map.
-		static unsigned long long s_lastCount = 0;
+		// One-shot map detector: scan once after level load until entities exist, then stop polling.
+		if (g_sunLightCountSettled) return;
 		const unsigned long long now = GetTickCount64();
-		if (now - s_lastCount < 1000) return;
-		s_lastCount = now;
+		if (g_lastSunLightScanMs != 0 && now - g_lastSunLightScanMs < 1500) return;
+		g_lastSunLightScanMs = now;
 		int found = 0;
-		if (g_pEntityList && g_GetEntityFromIndex) {
+		if (g_pEntityList && *g_pEntityList && g_GetEntityFromIndex) {
 			const int highest = GetHighestEntityIndex();
-			for (int i = 0; i <= highest; ++i) {
-				CEntityInstance* ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, i);
-				if (ent && WorldEntity_Matches(ent, kSunLightClasses,
-					sizeof(kSunLightClasses) / sizeof(kSunLightClasses[0]))) ++found;
+			if (highest > 0) {
+				for (int i = 0; i <= highest; ++i) {
+					CEntityInstance* ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, i);
+					if (ent && WorldEntity_Matches(ent, kSunLightClasses,
+						sizeof(kSunLightClasses) / sizeof(kSunLightClasses[0]))) ++found;
+				}
+				g_sunLightCount = found;
+				if (found > 0) g_sunLightCountSettled = true;
 			}
 		}
-		g_sunLightCount = found;
 		return;
 	}
 
@@ -469,18 +537,29 @@ int  SunFx_SolarPositionCount() { return g_solarPositionCount; }
 void SunFx_ResetLightAngles() { g_lightYaw = 0.0f; g_lightPitch = 0.0f; SunFx_RunFrame(); g_lightSnaps.clear(); }
 
 void SunFx_SetSceneLightRotation(float yawDegrees, float pitchDegrees) {
-	g_sceneLightYaw = SunRotationMath::WrapYaw(yawDegrees);
-	g_sceneLightPitch = SunRotationMath::ClampPitch(pitchDegrees);
-	SunFx_Apply();
+	const float y = SunRotationMath::WrapYaw(yawDegrees);
+	const float p = SunRotationMath::ClampPitch(pitchDegrees);
+	if (y != g_sceneLightYaw || p != g_sceneLightPitch || !g_skySnaps.empty()) {
+		g_sceneLightYaw = y;
+		g_sceneLightPitch = p;
+		g_sunDirty = true;
+	}
 }
 
 void SunFx_SetSceneLightTint(int r, int g, int b, float amount, bool colorOnly) {
-	g_sceneTintR = r < 0 ? 0 : (r > 255 ? 255 : r);
-	g_sceneTintG = g < 0 ? 0 : (g > 255 ? 255 : g);
-	g_sceneTintB = b < 0 ? 0 : (b > 255 ? 255 : b);
-	g_sceneTintAmount = std::isfinite(amount) ? Clamp(amount, 0.0f, 1.0f) : 0.0f;
-	g_sceneTintColorOnly = colorOnly;
-	SunFx_Apply();
+	const int cr = r < 0 ? 0 : (r > 255 ? 255 : r);
+	const int cg = g < 0 ? 0 : (g > 255 ? 255 : g);
+	const int cb = b < 0 ? 0 : (b > 255 ? 255 : b);
+	const float ca = std::isfinite(amount) ? Clamp(amount, 0.0f, 1.0f) : 0.0f;
+	if (cr != g_sceneTintR || cg != g_sceneTintG || cb != g_sceneTintB
+		|| ca != g_sceneTintAmount || colorOnly != g_sceneTintColorOnly || !g_skySnaps.empty() || !g_glowSnaps.empty()) {
+		g_sceneTintR = cr;
+		g_sceneTintG = cg;
+		g_sceneTintB = cb;
+		g_sceneTintAmount = ca;
+		g_sceneTintColorOnly = colorOnly;
+		g_sunDirty = true;
+	}
 }
 
 void SunFx_RefreshVisibleSun() {
@@ -490,22 +569,18 @@ void SunFx_RefreshVisibleSun() {
 	float dir[3] = {};
 	if (g_pCResourceSystem) {
 		GetMaterialsArrayResult materials = { 0 };
-		g_pCResourceSystem->GetMaterials(&materials);
-		for (uint64_t i = 0; i < materials.count && !have; ++i) {
-			// Same sentinel guards as ForEachSunMaterial: a level load grows this array under us.
-			CMaterial2** slot = materials.pArrMaterials[i];
-			if (!slot || (uintptr_t)slot == (uintptr_t)-1) continue;
-			CMaterial2* mat = *slot;
-			if (!mat || (uintptr_t)mat == (uintptr_t)-1) continue;
-			char nameBuf[512];
-			if (!SceneSystem_MaterialName(mat, nameBuf, sizeof(nameBuf)) || !IsSkyMaterial(nameBuf)) continue;
-			const float* pos = SceneSystem_FindMaterialParam(mat, kParamSolarPosition);
-			const float* irr = SceneSystem_FindMaterialParam(mat, kParamSolarIrradiance);
-			if (!pos || (irr && irr[0] + irr[1] + irr[2] <= 0.0f)) continue; // no sun, or hidden
-			const float len = sqrtf(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
-			if (!(len > 1e-4f) || !std::isfinite(len)) continue;
-			for (int c = 0; c < 3; ++c) dir[c] = pos[c] / len;
-			have = true;
+		if (GetMaterialsSeh(&materials)) {
+			EnsureSunMaterialCache(materials, false);
+			for (const auto& entry : g_cachedSkies) {
+				const float* pos = SceneSystem_FindMaterialParam(entry.mat, kParamSolarPosition);
+				const float* irr = SceneSystem_FindMaterialParam(entry.mat, kParamSolarIrradiance);
+				if (!pos || (irr && irr[0] + irr[1] + irr[2] <= 0.0f)) continue; // no sun, or hidden
+				const float len = sqrtf(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
+				if (!(len > 1e-4f) || !std::isfinite(len)) continue;
+				for (int c = 0; c < 3; ++c) dir[c] = pos[c] / len;
+				have = true;
+				break;
+			}
 		}
 	}
 	std::lock_guard<std::mutex> lock(g_visibleSunMutex);
@@ -527,20 +602,24 @@ void SunFx_OnLevelInit() {
 	}
     if (!g_skySnaps.empty() || !g_glowSnaps.empty()) ForEachSunMaterial(true);
     g_skySnaps.clear();g_glowSnaps.clear();g_lightSnaps.clear();g_haveBaseline=false;
+    g_cachedSkies.clear();g_cachedGlows.clear();g_cachedMatCount=0;
+    g_sunDirty=false;g_sunLightCountSettled=false;g_lastSunLightScanMs=0;g_sunLightCount=0;
     MvmDebugLog_Linef("environment.baseline","sun materials restored and generation released");
 }
 bool SunFx_PositionOverridden() { return g_posOverridden; }
-void SunFx_Apply() { ForEachSunMaterial(false); }
+void SunFx_Apply() { g_sunDirty = false; ForEachSunMaterial(false); }
 
 bool SunFx_HasOverride() { return AnyOverride(); }
 
 void SunFx_ResetAll() {
+	g_sunDirty = false;
 	if (!g_skySnaps.empty() || !g_glowSnaps.empty()) {
 		ForEachSunMaterial(true);
 		g_skySnaps.clear();
 		g_glowSnaps.clear();
 	}
-	g_size = g_brightness = g_glow = g_glowSize = kSunMulDefault;
+	g_size = g_brightness = g_glow = kSunMulDefault;
+	g_glowSize.store(kSunMulDefault, std::memory_order_relaxed);
 	g_posOverridden = false;
 	g_haveBaseline = false;
 	g_sceneLightYaw = 0.0f;
@@ -555,27 +634,27 @@ void SunFx_SetAzimuth(float degrees) {
 	if (degrees >= 360.0f) degrees = 0.0f;
 	g_azimuth = degrees;
 	g_posOverridden = true;
-	SunFx_Apply();
+	g_sunDirty = true;
 }
 
 void SunFx_SetElevation(float degrees) {
 	g_elevation = Clamp(degrees, -20.0f, 90.0f);
 	g_posOverridden = true;
-	SunFx_Apply();
+	g_sunDirty = true;
 }
 
-void SunFx_SetSize(float mul)       { g_size = Clamp(mul, 0.05f, 20.0f); SunFx_Apply(); }
-void SunFx_SetBrightness(float mul) { g_brightness = Clamp(mul, 0.0f, 5.0f); SunFx_Apply(); }
-void SunFx_SetGlow(float mul)       { g_glow = Clamp(mul, 0.0f, 3.0f); SunFx_Apply(); }
-void SunFx_SetGlowSize(float mul)   { g_glowSize = Clamp(mul, 0.05f, 8.0f); }
-void SunFx_SetVisible(bool visible) { g_visible = visible; SunFx_Apply(); }
+void SunFx_SetSize(float mul)       { g_size = Clamp(mul, 0.05f, 20.0f); g_sunDirty = true; }
+void SunFx_SetBrightness(float mul) { g_brightness = Clamp(mul, 0.0f, 5.0f); g_sunDirty = true; }
+void SunFx_SetGlow(float mul)       { g_glow = Clamp(mul, 0.0f, 3.0f); g_sunDirty = true; }
+void SunFx_SetGlowSize(float mul)   { g_glowSize.store(Clamp(mul, 0.05f, 8.0f), std::memory_order_relaxed); }
+void SunFx_SetVisible(bool visible) { if (visible != g_visible || !g_skySnaps.empty() || !g_glowSnaps.empty()) { g_visible = visible; g_sunDirty = true; } }
 
 float SunFx_Azimuth()    { return g_azimuth; }
 float SunFx_Elevation()  { return g_elevation; }
 float SunFx_Size()       { return g_size; }
 float SunFx_Brightness() { return g_brightness; }
 float SunFx_Glow()       { return g_glow; }
-float SunFx_GlowSize()   { return g_glowSize; }
+float SunFx_GlowSize()   { return g_glowSize.load(std::memory_order_relaxed); }
 bool  SunFx_Visible()    { return g_visible; }
 bool  SunFx_HasBaseline(){ return g_haveBaseline; }
 int   SunFx_SkyMaterialCount()  { return g_skyCount; }
@@ -592,7 +671,7 @@ void SunFx_AppendStateJson(std::ostringstream& o) {
 	o << ",\"sunSize\":" << g_size;
 	o << ",\"sunBright\":" << g_brightness;
 	o << ",\"sunGlow\":" << g_glow;
-	o << ",\"sunGlowSize\":" << g_glowSize;
+	o << ",\"sunGlowSize\":" << g_glowSize.load(std::memory_order_relaxed);
 	o << ",\"sunVisible\":" << (g_visible ? "true" : "false");
 	o << ",\"sunSkyMats\":" << g_skyCount;
 	o << ",\"sunGlowMats\":" << g_glowCount;
@@ -672,9 +751,11 @@ void SunFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd)
 		if (argc >= 5) {
 			k.set((float)atof(args->ArgV(4)));
 			const bool quiet = (argc >= 6) && (0 == _stricmp(args->ArgV(5), "quiet"));
-			if (!quiet)
+			if (!quiet) {
+				if (g_sunDirty) SunFx_Apply();
 				advancedfx::Message("Sun %s %.2f%s (%d sky, %d glow material(s)).\n",
 					k.name, k.get(), k.unit, g_skyCount, g_glowCount);
+			}
 			return;
 		}
 		advancedfx::Message("Sun %s is %.2f%s.\n", k.name, k.get(), k.unit);
@@ -697,7 +778,7 @@ void SunFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd)
 		"Position is absolute and seeded from the map's own sun.\n"
 		"Current: az %.1f el %.1f size %.2f bright %.2f glow %.2f glowSize %.2f | %d sky, %d glow material(s).\n",
 		cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd,
-		g_azimuth, g_elevation, g_size, g_brightness, g_glow, g_glowSize, g_skyCount, g_glowCount);
+		g_azimuth, g_elevation, g_size, g_brightness, g_glow, g_glowSize.load(std::memory_order_relaxed), g_skyCount, g_glowCount);
 }
 
 } // namespace Filmmaker

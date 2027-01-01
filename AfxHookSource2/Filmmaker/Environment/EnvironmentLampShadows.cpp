@@ -268,7 +268,8 @@ bool RelightPrivateShadowState(const std::shared_ptr<const OcclusionMesh>& world
         proofState.worldRanges.clear();proofState.casters.clear();
     }
     for(auto& cache:proofState.cached){cache.valid=false;cache.composed=false;}
-    mapStaticKey=0;mapStaticDone=0;mapStaticMatrices.clear();mapFaceDynamic.clear();mapFaceRefresh.clear();mapRefreshFrame=0;mapFoliageFaces.clear();mapFoliageDraws.clear();
+    mapAtlasLocalKeys={};mapAtlasLocalSizes={};
+    mapStaticKey=0;mapStaticDone=0;mapLastExtentKey=0;mapStaticSlotKeys.clear();mapStaticFaceDone.clear();mapStaticMatrices.clear();mapFaceDynamic.clear();mapFaceRefresh.clear();mapRefreshFrame=0;mapFoliageFaces.clear();mapFoliageDraws.clear();
     skyKey=0;skyDone=0;
     return proofContext||SUCCEEDED(state.device->CreateDeferredContext(0,&proofContext));
 }
@@ -277,7 +278,12 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
                                 const float* staticRanges,unsigned staticLights,Vec3 sunDirection,
                                 Matrix* matrices,unsigned* staticReady,ID3D11ShaderResourceView** atlas) {
     if(staticReady)*staticReady=0;
-    if(immediate)DumpSunCascades(immediate);
+    if(immediate){
+        // Restore world close sun tile before caching/dumping so a previous viewmodel pass
+        // does not leave the atlas holding the first-person tile.
+        RestoreWorldSunTile(immediate);
+        DumpSunCascades(immediate);
+    }
     skyboxSunReady=false;
     if(!immediate||!matrices||!atlas||!state.ready||!input.occlusion)return 0;
     if(lights&&(!positions||!ranges))return 0;
@@ -303,6 +309,7 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
         sr.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;sr.Texture2D.MipLevels=1;
         if(FAILED(state.device->CreateTexture2D(&d,nullptr,&mapAtlas))||
            FAILED(state.device->CreateShaderResourceView(mapAtlas.Get(),&sr,&mapAtlasView)))return 0;
+        mapSunTileRevision=0;
     }
     if(!mapStaticDsv||!mapStaticTransfer){
         D3D11_TEXTURE2D_DESC d{};d.Width=d.Height=Relight::StaticSize;
@@ -337,23 +344,41 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
         if(!mapSunDepth&&(FAILED(state.device->CreateTexture2D(&d,nullptr,&mapSunTexture))||
            FAILED(state.device->CreateDepthStencilView(mapSunTexture.Get(),&ds,&mapSunDepth))))return 0;
     }
-    // Borrow the ordinary point-light path: it already caches static depth per face and
-    // layers animated casters over it, which is what keeps this affordable once the
-    // map's lights have each been drawn once.
-    Frame frame=input;frame.proof.enabled=false;frame.relight.enabled=false;frame.scene.weather.type=0;
+    // Build a lightweight shadow frame without deep-copying relight.lights, smokes, fog, or snowHeat.
+    Frame frame;
+    frame.active=input.active;frame.occlusion=input.occlusion;frame.camera=input.camera;frame.angles=input.angles;
+    frame.time=input.time;frame.hasWorldToClip=input.hasWorldToClip;frame.worldToClip=input.worldToClip;frame.exporting=input.exporting;
+    frame.scene.climate=input.scene.climate;
     frame.scene.climate[CL_contactShadows]=0;frame.scene.climate[CL_sunPower]=0;
-    frame.scene.objects.erase(std::remove_if(frame.scene.objects.begin(),frame.scene.objects.end(),
-        [](const Object& o){return o.IsLight();}),frame.scene.objects.end());
+    frame.scene.objects.reserve(input.scene.objects.size()+lights);
+    bool hasProps=false;
+    for(const auto& o:input.scene.objects)if(!o.IsLight()){
+        if(o.enabled&&o.mesh)hasProps=true;
+        frame.scene.objects.push_back(o);
+    }
+    // Index authored relight lights by position once (O(M)) instead of repeated O(N*M) scans.
+    struct PosKey {
+        uint32_t x,y,z;
+        bool operator<(const PosKey& o)const{return x!=o.x?x<o.x:y!=o.y?y<o.y:z<o.z;}
+    };
+    auto posKey=[](Vec3 p){
+        PosKey k{};std::memcpy(&k.x,&p.x,4);std::memcpy(&k.y,&p.y,4);std::memcpy(&k.z,&p.z,4);return k;
+    };
+    std::map<PosKey,const Relight::Light*> firstByPos,projectedByPos;
+    for(const auto& light:input.relight.lights){
+        const auto pk=posKey(light.position);
+        firstByPos.emplace(pk,&light);
+        if(Relight::HasFixtureProjection(light))projectedByPos.emplace(pk,&light);
+    }
+    const auto findSource=[&](Vec3 position)->const Relight::Light*{
+        const auto it=firstByPos.find(posKey(position));return it!=firstByPos.end()?it->second:nullptr;
+    };
     const auto sourceNearClip=[&](Vec3 position){
-        for(const auto& light:input.relight.lights)
-            if(light.position.x==position.x&&light.position.y==position.y&&light.position.z==position.z)
-                return Relight::AuthoredShadowNearClip(light);
+        if(const auto* l=findSource(position))return Relight::AuthoredShadowNearClip(*l);
         return 1.f;
     };
     const auto projectedSource=[&](Vec3 position)->const Relight::Light*{
-        for(const auto& light:input.relight.lights)
-            if(Relight::HasFixtureProjection(light)&&light.position.x==position.x&&light.position.y==position.y&&light.position.z==position.z)return &light;
-        return nullptr;
+        const auto it=projectedByPos.find(posKey(position));return it!=projectedByPos.end()?it->second:nullptr;
     };
     // Budgeted lights keep the cache slot they had: a transient light entering at the front of the
     // budget used to shift every other light to a new slot, and each slot's caches are keyed by
@@ -373,11 +398,11 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
     mapSlotCount=lights;
     for(unsigned slot=0;slot<lights;++slot){const unsigned i=order[slot];
         Object lamp;lamp.kind="point";lamp.position=positions[i];
-        if(const auto* source=projectedSource(positions[i])){lamp.kind="spot";lamp.angles=source->angles;}
+        if(const auto* source=projectedSource(positions[i])){lamp.kind="spot";lamp.angles=source->angles;frame.relight.lights.push_back(*source);}
         lamp.shadowNearClip=sourceNearClip(positions[i]);
         lamp.range=(std::max)(1.f,ranges[i]);lamp.shadows=true;frame.scene.objects.push_back(lamp);
     }
-    std::vector<CasterBounds> posedBounds;
+    auto& posedBounds=mapPosedBoundsScratch;posedBounds.clear();
     const auto boundsStarted=GetTickCount64();
     // Preview cannot stall the CPU until all preceding GPU draws finish merely
     // to exclude a few faces. Unavailable current bounds retain every caster;
@@ -385,15 +410,13 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
     bool posedBoundsComplete=false;
     {GPU_PASS_SCOPE(immediate,"casters: bounds readback");
      posedBoundsComplete=ReadAnimatedCasterBounds(immediate,posedBounds,input.exporting);}
-    // Casters that moved since the last frame. The capture takes props every frame too (a parked
-    // truck, a flower pot), and a block of triangles whose bounds are exactly last frame's has not
-    // moved: its shadow in a cached face is already right, so it does not earn that face the
-    // every-frame refresh a walking player does. Such a face still refreshes in the rotation.
-    std::vector<CasterBounds> movingBounds;
+    // Casters that moved since the last frame. Only compute & sort mapPreviousBounds when
+    // ShadowMovingActors is actually enabled.
+    auto& movingBounds=mapMovingBoundsScratch;movingBounds.clear();
     const bool movingOnly=ShadowMovingActors.load(std::memory_order_relaxed)&&posedBoundsComplete;
-    if(posedBoundsComplete){
+    if(movingOnly){
         const auto less=[](const CasterBounds& a,const CasterBounds& b){return std::memcmp(&a,&b,sizeof(CasterBounds))<0;};
-        if(movingOnly)for(const auto& bounds:posedBounds)
+        for(const auto& bounds:posedBounds)
             if(!ValidCasterBounds(bounds)||!std::binary_search(mapPreviousBounds.begin(),mapPreviousBounds.end(),bounds,less))movingBounds.push_back(bounds);
         mapPreviousBounds=posedBounds;std::sort(mapPreviousBounds.begin(),mapPreviousBounds.end(),less);
     }
@@ -407,10 +430,14 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
         for(unsigned i=0;i<lights;++i){
             const float weight=i<Relight::ShadowBudgetLimit?Relight::NearShadowKeeps[i]:1.f;
             const unsigned size=Relight::NearShadowSize(weight);
-            // Whether this lamp's far-tier faces are all drawn (the tier fills in order).
+            // Whether this lamp's far-tier faces are all drawn.
             bool hadFar=false;
-            for(unsigned k=0;k<staticLights&&k<mapStaticDone/Relight::ShadowFaces;++k)
-                if(staticPositions[k].x==positions[i].x&&staticPositions[k].y==positions[i].y&&staticPositions[k].z==positions[i].z){hadFar=true;break;}
+            for(unsigned k=0;k<staticLights&&k<mapStaticSlotKeys.size();++k)
+                if(staticPositions[k].x==positions[i].x&&staticPositions[k].y==positions[i].y&&staticPositions[k].z==positions[i].z){
+                    bool complete=true;
+                    for(unsigned f=0;f<Relight::ShadowFaces;++f)if(!mapStaticFaceDone[k*Relight::ShadowFaces+f]){complete=false;break;}
+                    if(complete){hadFar=true;break;}
+                }
             const float strength=hadFar?1.f:weight;
             for(unsigned face=0;face<Relight::ShadowFaces;++face){const unsigned tile=i*6+face;
                 if(tile>=Relight::LocalColumns*Relight::LocalRows)continue;
@@ -433,11 +460,19 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
             matrices[tile]=state.constants.local[first+face];
             Relight::GuardFace(matrices[tile].data(),1/Relight::LocalFaceGuard);
             unsigned tileX=0,tileY=0,tileSize=0;Relight::TileOrigin(tile,tileX,tileY,tileSize);
+            const bool redrew=(state.redrawnLocalMask&(1u<<(first+face)))!=0;
+            const auto& cache=state.cached[first+face];
+            uint64_t tileKey=Hash(1469598103934665603ull,&first,sizeof(first));
+            tileKey=Hash(tileKey,&face,sizeof(face));
+            tileKey=Hash(tileKey,&cache.geometry,sizeof(cache.geometry));
+            tileKey=Hash(tileKey,&cache.pose,sizeof(cache.pose));
+            if(!redrew&&tile<mapAtlasLocalKeys.size()&&mapAtlasLocalKeys[tile]==tileKey&&mapAtlasLocalSizes[tile]==tileSize)continue;
             ctx->CopySubresourceRegion(proofTransfer.Get(),0,0,0,0,state.local.Get(),first+face,nullptr);
             if(!ReduceFaceInto(ctx,tileX,tileY,tileSize)){
                 Relight::LocalFaceSizes[tile]=Relight::LocalSize;tileSize=Relight::LocalSize;
                 ctx->CopySubresourceRegion(mapAtlas.Get(),0,tileX,tileY,0,proofTransfer.Get(),0,nullptr);
             }
+            if(tile<mapAtlasLocalKeys.size()){mapAtlasLocalKeys[tile]=tileKey;mapAtlasLocalSizes[tile]=tileSize;}
             MarkLampTile(tileX,tileY,tileSize);
         }
         ++rendered;
@@ -456,6 +491,7 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
     matrices[Relight::SunMiddleTile]=NativeSunCropMatrix(matrices[Relight::SunTile],input.camera,forward,crops.middle,cascadeSize,low.z,high.z);
     matrices[Relight::SunDetailTile]=NativeSunCropMatrix(matrices[Relight::SunTile],input.camera,forward,crops.detail,cascadeSize,low.z,high.z);
     matrices[Relight::SunCloseTile]=NativeSunCropMatrix(matrices[Relight::SunTile],input.camera,forward,crops.close,cascadeSize,low.z,high.z);
+    bool sunTileRedrew=false;
     if(input.relight.sunShadows&&Relight::HasRadiance(Relight::SunRadiance(input.relight))){
         GPU_PASS_SCOPE(ctx,"shadows: sun cascades");
         const bool animated=state.animate||HasAnimatedCasterGeometry();
@@ -474,6 +510,7 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
                        AnimatedCasterGeneration(),animated);}
             if(!redrew)continue;
             anySunRedrew=true;
+            if(tile==Relight::SunTile)sunTileRedrew=true;
             GPU_PASS_SCOPE(ctx,"shadows: sun cascade copies");
             ctx->OMSetRenderTargets(0,nullptr,nullptr);ctx->CopyResource(mapSunTransfer.Get(),mapSunTexture.Get());
             unsigned x=0,y=0,size=0;Relight::TileOrigin(tile,x,y,size);
@@ -484,91 +521,126 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
         // The first-person pass redraws the close cascade for itself (PrepareViewmodelSunShadow).
         mapCloseMatrix=matrices[Relight::SunCloseTile];mapCloseCamera=input.camera;mapCloseReady=true;
     }else mapCloseReady=false;
-    // The static tier. A map light never moves and map geometry never changes, so a face
-    // here is drawn once from static world geometry and then lives in the atlas for the
-    // rest of the session; only the set of lights or a different map invalidates it.
-    // Drawing several hundred of them in one frame would hitch, so a fixed number are done
-    // per frame and a light reports as shadowed only once all six of its faces are in.
+    // The static tier. Per-slot keys invalidate only edited/moved lamps (6 faces = 1 frame)
+    // instead of wiping all resident static faces when a single lamp's parameters change.
     {
-        uint64_t key=Hash(0,&input.occlusion,sizeof(const void*));
-        key=Hash(key,&staticLights,sizeof(staticLights));
-        if(staticLights){
-            key=Hash(key,staticPositions,staticLights*sizeof(Vec3));
-            key=Hash(key,staticRanges,staticLights*sizeof(float));
-            for(unsigned i=0;i<staticLights;++i){const float nearClip=sourceNearClip(staticPositions[i]);key=Hash(key,&nearClip,sizeof(nearClip));}
-            for(unsigned i=0;i<staticLights;++i)if(const auto* source=projectedSource(staticPositions[i])){
-                const auto projection=Relight::FixtureProjection(*source);key=Hash(key,projection.data(),sizeof(Matrix));}
+        const unsigned wanted=staticLights*Relight::ShadowFaces;
+        const size_t prevSlots=mapStaticSlotKeys.size();
+        const uint64_t worldKey=Hash(0,&input.occlusion,sizeof(const void*));
+        if(mapStaticSlotKeys.size()!=staticLights){
+            mapStaticSlotKeys.resize(staticLights,0);
+            mapStaticFaceDone.resize(wanted,0);
+            mapStaticMatrices.resize(wanted,Matrix{});
+            mapFaceDynamic.resize(wanted,false);
+            mapFaceRefresh.resize(wanted,0);
+            mapFoliageFaces.resize(wanted,false);
+            mapFoliageDraws.resize(wanted,FoliageDrawList{});
         }
-        if(key!=mapStaticKey){mapStaticKey=key;mapStaticDone=0;
-            mapStaticMatrices.assign(size_t(staticLights)*Relight::ShadowFaces,Matrix{});
-            mapFaceDynamic.assign(size_t(staticLights)*Relight::ShadowFaces,false);
-            mapFaceRefresh.assign(size_t(staticLights)*Relight::ShadowFaces,0);mapRefreshFrame=0;
-            mapFoliageFaces.assign(size_t(staticLights)*Relight::ShadowFaces,false);
-            mapFoliageDraws.assign(size_t(staticLights)*Relight::ShadowFaces,FoliageDrawList{});}
+        uint64_t key=Hash(worldKey,&staticLights,sizeof(staticLights));
+        for(unsigned l=0;l<staticLights;++l){
+            uint64_t slotKey=Hash(worldKey,&staticPositions[l],sizeof(Vec3));
+            slotKey=Hash(slotKey,&staticRanges[l],sizeof(float));
+            const float nearClip=sourceNearClip(staticPositions[l]);
+            slotKey=Hash(slotKey,&nearClip,sizeof(nearClip));
+            if(const auto* source=projectedSource(staticPositions[l])){
+                const auto projection=Relight::FixtureProjection(*source);
+                slotKey=Hash(slotKey,projection.data(),sizeof(Matrix));
+            }
+            key=Hash(key,&slotKey,sizeof(slotKey));
+            if(l>=prevSlots||mapStaticSlotKeys[l]!=slotKey){
+                mapStaticSlotKeys[l]=slotKey;
+                const unsigned base=l*Relight::ShadowFaces;
+                for(unsigned f=0;f<Relight::ShadowFaces;++f){
+                    mapStaticFaceDone[base+f]=0;
+                    mapFaceDynamic[base+f]=false;
+                    mapFaceRefresh[base+f]=0;
+                    mapFoliageFaces[base+f]=false;
+                    mapFoliageDraws[base+f].clear();
+                }
+            }
+        }
+        mapStaticKey=key;
         // Wind bounds are independent of animation time. Re-evaluate resident
         // face membership only when a material's proven displacement changes.
         uint64_t extentKey=1469598103934665603ull;
         for(const auto& caster:state.casters)extentKey=Hash(extentKey,&caster.padding,sizeof(caster.padding));
-        static uint64_t lastExtentKey=0;
         const auto cullStarted=GetTickCount64();
-        if(extentKey!=lastExtentKey){lastExtentKey=extentKey;
-            for(unsigned i=0;i<mapStaticDone;++i){PrepareFoliageDraws(mapStaticMatrices[i],mapFoliageDraws[i]);mapFoliageFaces[i]=!mapFoliageDraws[i].empty();}}
+        if(extentKey!=mapLastExtentKey){mapLastExtentKey=extentKey;
+            for(unsigned i=0;i<wanted;++i)if(mapStaticFaceDone[i]){PrepareFoliageDraws(mapStaticMatrices[i],mapFoliageDraws[i]);mapFoliageFaces[i]=!mapFoliageDraws[i].empty();}}
         const auto cullMs=GetTickCount64()-cullStarted;
-        const unsigned wanted=staticLights*Relight::ShadowFaces;
-        Frame rigid=frame;rigid.scene.objects.clear();
-        mapBeamFrame=rigid;mapBeamFrameReady=true;
-        if(mapStaticDone<wanted){GPU_PASS_SCOPE(ctx,"shadows: static faces (first draw)");
-        for(unsigned drawn=0;mapStaticDone<wanted&&drawn<StaticFacesPerFrame;++drawn,++mapStaticDone){
-            const unsigned light=mapStaticDone/Relight::ShadowFaces,face=mapStaticDone%Relight::ShadowFaces;
+        Frame rigid;rigid.occlusion=input.occlusion;rigid.camera=input.camera;rigid.time=input.time;
+        mapBeamWorld=input.occlusion;mapBeamFrameReady=true;
+        unsigned dirtyRemaining=0;
+        for(unsigned i=0;i<wanted;++i)if(!mapStaticFaceDone[i])++dirtyRemaining;
+        if(dirtyRemaining){GPU_PASS_SCOPE(ctx,"shadows: static faces (first draw)");
+        unsigned drawn=0;
+        for(unsigned i=0;i<wanted&&drawn<StaticFacesPerFrame;++i){
+            if(mapStaticFaceDone[i])continue;
+            const unsigned light=i/Relight::ShadowFaces,face=i%Relight::ShadowFaces;
             const auto* source=projectedSource(staticPositions[light]);
-            if(source&&face)continue;
+            if(source&&face){mapStaticFaceDone[i]=1;continue;}
             const auto matrix=source?Relight::FixtureProjection(*source):LocalShadowMatrix(staticPositions[light],PointShadowDirection(face),90,
                                                 (std::max)(1.f,staticRanges[light]),sourceNearClip(staticPositions[light]));
             // Rendered with the guard band; records get the exact face (Relight::TileRect).
             auto guarded=matrix;Relight::GuardStaticFace(guarded.data());
-            mapStaticMatrices[mapStaticDone]=guarded;
-            PrepareFoliageDraws(guarded,mapFoliageDraws[mapStaticDone]);
-            mapFoliageFaces[mapStaticDone]=!mapFoliageDraws[mapStaticDone].empty();
+            mapStaticMatrices[i]=guarded;
+            PrepareFoliageDraws(guarded,mapFoliageDraws[i]);
+            mapFoliageFaces[i]=!mapFoliageDraws[i].empty();
             Draw(ctx,rigid,guarded,mapStaticDsv.Get(),Relight::StaticSize);
             ctx->OMSetRenderTargets(0,nullptr,nullptr);
-            ctx->CopySubresourceRegion(mapStaticBase.Get(),mapStaticDone,0,0,0,mapStaticDepth.Get(),0,nullptr);
+            ctx->CopySubresourceRegion(mapStaticBase.Get(),i,0,0,0,mapStaticDepth.Get(),0,nullptr);
             ctx->CopyResource(mapStaticTransfer.Get(),mapStaticDepth.Get());
-            unsigned x=0,y=0,size=0;Relight::TileOrigin(Relight::StaticTile+mapStaticDone,x,y,size);
+            unsigned x=0,y=0,size=0;Relight::TileOrigin(Relight::StaticTile+i,x,y,size);
             ctx->CopySubresourceRegion(mapAtlas.Get(),0,x,y,0,mapStaticTransfer.Get(),0,nullptr);
             MarkLampTile(x,y,size);
+            mapStaticFaceDone[i]=1;++drawn;
         }}
+        unsigned residentFaces=0,readyPrefix=0;
+        bool prefixOpen=true;
+        for(unsigned l=0;l<staticLights;++l){
+            bool slotComplete=true;
+            for(unsigned f=0;f<Relight::ShadowFaces;++f){
+                if(mapStaticFaceDone[l*Relight::ShadowFaces+f])++residentFaces;
+                else slotComplete=false;
+            }
+            if(prefixOpen&&slotComplete)++readyPrefix;else prefixOpen=false;
+        }
+        mapStaticDone=residentFaces;
         // Every resident fixture receives the current posed geometry and editable
         // objects. Copying rigid depth first removes the previous pose completely.
         // These depths are generated in this session; no map-baked shadows are read.
         unsigned updatedFaces=0;const auto dynamicStarted=GetTickCount64();
-        const bool props=std::any_of(frame.scene.objects.begin(),frame.scene.objects.end(),
-            [](const Object& o){return o.enabled&&!o.IsLight()&&o.mesh;});
+        const bool props=hasProps;
         ++mapRefreshFrame;
-        std::vector<ShadowRefreshCandidate> refresh;refresh.reserve(mapStaticDone);
-        std::vector<bool> faceDynamic(mapStaticDone);
-        std::vector<unsigned> realtimeFaces,actorFaceList;unsigned actorFaces=0;
+        auto& refresh=mapRefreshScratch;refresh.clear();refresh.reserve(wanted);
+        auto& faceDynamic=mapFaceDynamicScratch;faceDynamic.assign(wanted,0);
+        auto& realtimeFaces=mapRealtimeFacesScratch;realtimeFaces.clear();
+        auto& actorFaceList=mapActorFacesScratch;actorFaceList.clear();
+        unsigned actorFaces=0;
         const ShadowFrustum receivers(input.worldToClip);
         // Visible reach (RelightClusterMath.h, the same record the light clusters cull with): past
         // it a light cannot change the picture, so a face earns on-screen priority and an
         // every-frame refresh only while that reach, not the authored range, meets the view.
         // With a shadow reach, receivers past it never read the face at all: it bounds instead.
         // staticShadowReach: the half size of the cube a moving caster must reach into (0 = any).
-        std::vector<float> staticReach(staticLights),staticShadowReach(staticLights);
+        auto& staticReach=mapStaticReachScratch;staticReach.resize(staticLights);
+        auto& staticShadowReach=mapStaticShadowReachScratch;staticShadowReach.assign(staticLights,0.f);
         for(unsigned l=0;l<staticLights;++l){staticReach[l]=(std::max)(1.f,staticRanges[l]);
-            for(const auto& light:input.relight.lights)
-                if(light.position.x==staticPositions[l].x&&light.position.y==staticPositions[l].y&&light.position.z==staticPositions[l].z){
-                    const bool reach=input.relight.shadowRadiance>0&&!Relight::HasFixtureProjection(light);
-                    staticReach[l]=Relight::LightVisibleReach(Relight::ToRecord(light,input.relight.intensity),staticReach[l],
-                        reach?input.relight.shadowRadiance:input.relight.visibleRadiance);
-                    if(reach)staticShadowReach[l]=staticReach[l];break;}}
-        for(unsigned i=0;i<mapStaticDone;++i){
-            if(i%Relight::ShadowFaces&&projectedSource(staticPositions[i/Relight::ShadowFaces]))continue;
+            if(const auto* light=findSource(staticPositions[l])){
+                const bool reach=input.relight.shadowRadiance>0&&!Relight::HasFixtureProjection(*light);
+                staticReach[l]=Relight::LightVisibleReach(Relight::ToRecord(*light,input.relight.intensity),staticReach[l],
+                    reach?input.relight.shadowRadiance:input.relight.visibleRadiance);
+                if(reach)staticShadowReach[l]=staticReach[l];
+            }}
+        for(unsigned i=0;i<wanted;++i){
+            if(!mapStaticFaceDone[i])continue;
             const unsigned owner=i/Relight::ShadowFaces;
+            if(i%Relight::ShadowFaces&&projectedSource(staticPositions[owner]))continue;
             const bool actor=CasterBoundsIntersect(posedBounds,mapStaticMatrices[i],posedBoundsComplete,staticPositions[owner],
                 staticShadowReach[owner]);
             const bool dynamic=props||mapFoliageFaces[i]||actor;
-            faceDynamic[i]=dynamic;if(!dynamic&&!mapFaceDynamic[i])continue;
-            const unsigned light=i/Relight::ShadowFaces;
+            faceDynamic[i]=dynamic?1:0;if(!dynamic&&!mapFaceDynamic[i])continue;
+            const unsigned light=owner;
             const Vec3 p=staticPositions[light];const float range=staticReach[light];
             const Vec3 extent{range,range,range};const float distance=std::sqrt(Dot(p-input.camera,p-input.camera));
             const bool visible=!input.hasWorldToClip||receivers.Intersects(p-extent,p+extent);
@@ -583,13 +655,16 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
             refresh.push_back({i,mapFaceRefresh[i],1/(1+distance/range),visible,!dynamic,realtime,knownActor});
         }
         // Movie frames must contain current casters in every resident face.
-        const unsigned refreshBudget=input.exporting?mapStaticDone:32;
+        const unsigned refreshBudget=input.exporting?residentFaces:32;
         const auto selected=SelectShadowRefresh(std::move(refresh),mapRefreshFrame,refreshBudget,16,
             input.exporting?0u:g_actorShadowFacesPerFrame);
         if(!selected.empty()){GPU_PASS_SCOPE(ctx,"shadows: lamp face refresh");
         constexpr unsigned batchSize=StaticRefreshBatch;
-        const bool batched=ShadowFaceBatching.load(std::memory_order_relaxed)&&EnsureStaticScratch(state.device.Get());
-        const bool tiled=batched&&ShadowTileRefresh.load(std::memory_order_relaxed)&&EnsureTileRefresh();
+        // Check ShadowTileRefresh before EnsureStaticScratch so the 32 fallback scratch textures
+        // are never allocated when tiled refresh (default on) is active.
+        const bool wantBatch=ShadowFaceBatching.load(std::memory_order_relaxed);
+        const bool tiled=wantBatch&&ShadowTileRefresh.load(std::memory_order_relaxed)&&EnsureTileRefresh();
+        const bool batched=!tiled&&wantBatch&&EnsureStaticScratch(state.device.Get());
         for(size_t batch=0;batch<selected.size();batch+=batchSize){
         const auto count=unsigned((std::min)(size_t(batchSize),selected.size()-batch));
         std::array<Matrix,batchSize> cullMatrices{};
@@ -626,7 +701,7 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
                 const D3D11_BOX box{at[0],at[1],0,at[0]+Relight::StaticSize,at[1]+Relight::StaticSize,1};
                 ctx->CopySubresourceRegion(mapAtlas.Get(),0,x,y,0,t.transfer.Get(),0,&box);
                 MarkLampTile(x,y,size);
-                mapFaceDynamic[i]=faceDynamic[i];mapFaceRefresh[i]=mapRefreshFrame;++updatedFaces;
+                mapFaceDynamic[i]=faceDynamic[i]!=0;mapFaceRefresh[i]=mapRefreshFrame;++updatedFaces;
             }
             continue;
         }
@@ -645,12 +720,12 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
                 unsigned x=0,y=0,size=0;Relight::TileOrigin(Relight::StaticTile+i,x,y,size);
                 ctx->CopySubresourceRegion(mapAtlas.Get(),0,x,y,0,mapStaticScratch[j].transfer.Get(),0,nullptr);
                 MarkLampTile(x,y,size);
-                mapFaceDynamic[i]=faceDynamic[i];mapFaceRefresh[i]=mapRefreshFrame;++updatedFaces;
+                mapFaceDynamic[i]=faceDynamic[i]!=0;mapFaceRefresh[i]=mapRefreshFrame;++updatedFaces;
             }
             continue;
         }
         for(unsigned j=0;j<count;++j){const unsigned i=selected[batch+j];
-            const bool dynamic=faceDynamic[i];
+            const bool dynamic=faceDynamic[i]!=0;
             ctx->CopySubresourceRegion(mapStaticDepth.Get(),0,0,0,0,mapStaticBase.Get(),i,nullptr);
             if(dynamic)Draw(ctx,frame,mapStaticMatrices[i],mapStaticDsv.Get(),Relight::StaticSize,true,AnimatedCasterSubset::All,true,&mapFoliageDraws[i]);
             ctx->OMSetRenderTargets(0,nullptr,nullptr);
@@ -668,8 +743,8 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
                 "residentFaces=%u updatedFaces=%u backgroundBudget=%u realtimeFaces=%zu actorFaces=%u actorAge=%llu realtimeAge=%llu geometryChunks=%zu posedBounds=%zu movingBounds=%zu movingOnly=%u boundsComplete=%u boundsMs=%llu cullMs=%llu dynamicMs=%llu",mapStaticDone,updatedFaces,refreshBudget,realtimeFaces.size(),actorFaces,actorAge,realtimeAge,state.worldRanges.size(),posedBounds.size(),movingBounds.size(),unsigned(movingOnly),unsigned(posedBoundsComplete),boundsMilliseconds,cullMs,GetTickCount64()-dynamicStarted);}
         }
         // Hand back every resident face, not just the ones drawn this frame.
-        for(unsigned i=0;i<mapStaticDone;++i){auto exact=mapStaticMatrices[i];Relight::GuardStaticFace(exact.data(),1/Relight::StaticFaceGuard);matrices[Relight::StaticTile+i]=exact;}
-        if(staticReady)*staticReady=mapStaticDone/Relight::ShadowFaces;
+        for(unsigned i=0;i<wanted;++i)if(mapStaticFaceDone[i]){auto exact=mapStaticMatrices[i];Relight::GuardStaticFace(exact.data(),1/Relight::StaticFaceGuard);matrices[Relight::StaticTile+i]=exact;}
+        if(staticReady)*staticReady=readyPrefix;
         // The complete tier's depth summary for the lit bounds, once per set of lights.
         if(ShadowLitBounds.load(std::memory_order_relaxed)&&wanted&&mapStaticDone==wanted&&!litBounds.pending&&
            litBounds.resolved.key!=mapStaticKey&&EnsureLitBounds()){
@@ -700,7 +775,7 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
                 skyArray.Reset();skyArrayView.Reset();skyDepth.Reset();skyDsv.Reset();}
         }
         if(skyArrayView&&skyDone<SkyVisibilityDirections){GPU_PASS_SCOPE(ctx,"shadows: sky visibility");
-            const auto directions=SkyVisibilityDirectionSet();Frame rigid=frame;rigid.scene.objects.clear();
+            const auto directions=SkyVisibilityDirectionSet();Frame rigid;rigid.occlusion=input.occlusion;rigid.camera=input.camera;rigid.time=input.time;
             for(unsigned drawn=0;skyDone<SkyVisibilityDirections&&drawn<2;++drawn,++skyDone){
                 skyMatrices[skyDone]=SunShadowMatrix(low,high,directions[skyDone]);
                 Draw(ctx,rigid,skyMatrices[skyDone],skyDsv.Get(),SkyVisibilitySize);
@@ -712,6 +787,7 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
     if(input.occlusion->skybox&&input.relight.sunShadows&&Relight::HasRadiance(Relight::SunRadiance(input.relight))){
         // Skybox geometry uses the engine's miniature coordinates. It must never enter the
         // foreground bounds, local-light cubes, rain shelter or world-space bounce volume.
+        skyboxState.isSkybox=true;
         skyboxState.device=state.device;skyboxState.vertex=state.vertex;skyboxState.layout=state.layout;
         skyboxState.cutoutVertex=state.cutoutVertex;skyboxState.cutoutPixel=state.cutoutPixel;
         skyboxState.cutoutLayout=state.cutoutLayout;skyboxState.cutoutSampler=state.cutoutSampler;
@@ -732,14 +808,38 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
                 SUCCEEDED(state.device->CreateShaderResourceView(skyboxSunTexture.Get(),&sr,&skyboxSunView));
         }
         if(ready){GPU_PASS_SCOPE(ctx,"shadows: 3D skybox sun");
-            auto skyFrame=frame;skyFrame.occlusion=input.occlusion->skybox;skyFrame.scene.objects.clear();
+            Frame skyFrame;skyFrame.occlusion=input.occlusion->skybox;skyFrame.camera=input.camera;skyFrame.time=input.time;
             PrepareShadowMaps(ctx,skyFrame,false,true);
             if(state.world==skyFrame.occlusion&&skyboxSunView){
                 skyboxSunMatrix=NativeSkyboxSunMatrix(SunShadowMatrix(state.world->low,state.world->high,sunDirection),
                     input.camera,state.world->skyboxOrigin,state.world->skyboxScale,
                     input.occlusion->low.z,input.occlusion->high.z,float(Relight::SunCascadeSize));
-                Draw(ctx,skyFrame,skyboxSunMatrix,skyboxSunDepth.Get(),Relight::SunCascadeSize,false,AnimatedCasterSubset::FoliageOnly);
-                Draw(ctx,skyFrame,skyboxSunMatrix,skyboxSunDepth.Get(),Relight::SunCascadeSize,true,AnimatedCasterSubset::FoliageOnly);
+                const uint64_t skyGeoKey=Hash(state.worldKey,skyboxSunMatrix.data(),sizeof(Matrix));
+                bool skyAnimated=false;
+                for(const auto& caster:state.casters)skyAnimated|=caster.animation.Active();
+                unsigned long long foliageSerial=0;
+                const bool skyFoliageBound=skyAnimated&&state.animate&&BindFoliageInputs(ctx,foliageSerial);
+                const uint64_t skyPoseKey=skyFoliageBound?Hash(foliageSerial,&skyFoliageBound,sizeof(skyFoliageBound)):0ull;
+                auto& skyCache=state.cached[24];
+                if(!skyboxSunStaticValid||skyboxSunGeometryKey!=skyGeoKey||(skyAnimated&&skyboxSunPoseKey!=skyPoseKey)){
+                    if(skyAnimated&&!skyCache.texture){
+                        D3D11_TEXTURE2D_DESC td{};td.Width=td.Height=Relight::SunCascadeSize;td.MipLevels=td.ArraySize=td.SampleDesc.Count=1;
+                        td.Format=DXGI_FORMAT_R32_TYPELESS;td.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+                        D3D11_DEPTH_STENCIL_VIEW_DESC vd{};vd.Format=DXGI_FORMAT_D32_FLOAT;vd.ViewDimension=D3D11_DSV_DIMENSION_TEXTURE2D;
+                        if(FAILED(state.device->CreateTexture2D(&td,nullptr,&skyCache.texture))||
+                           FAILED(state.device->CreateDepthStencilView(skyCache.texture.Get(),&vd,&skyCache.view))){
+                            skyCache.texture.Reset();skyCache.view.Reset();
+                        }
+                        skyboxSunStaticValid=false;
+                    }
+                    if(!skyboxSunStaticValid||skyboxSunGeometryKey!=skyGeoKey||!skyCache.texture){
+                        Draw(ctx,skyFrame,skyboxSunMatrix,skyCache.view?skyCache.view.Get():skyboxSunDepth.Get(),Relight::SunCascadeSize,false,AnimatedCasterSubset::FoliageOnly);
+                        skyboxSunGeometryKey=skyGeoKey;skyboxSunStaticValid=true;
+                    }
+                    if(skyCache.texture)ctx->CopyResource(skyboxSunTexture.Get(),skyCache.texture.Get());
+                    if(skyAnimated)Draw(ctx,skyFrame,skyboxSunMatrix,skyboxSunDepth.Get(),Relight::SunCascadeSize,true,AnimatedCasterSubset::FoliageOnly);
+                    skyboxSunPoseKey=skyPoseKey;
+                }
                 skyboxSunReady=true;
                 if(MvmDebugLog_Active()){static ULONGLONG last=0;const auto now=GetTickCount64();if(now-last>=3000){last=now;
                     MvmDebugLog_LinefAlways("environment.skybox.shadow","ready=1 resolution=%u rigidTriangles=%zu foliageBatches=%zu separateCoordinates=1",
@@ -750,6 +850,7 @@ unsigned PrepareMapLightShadows(ID3D11DeviceContext* immediate,const Frame& inpu
     {GPU_PASS_SCOPE(ctx,"shadows: lamp summary");RecordLampPyramid(ctx);}
     ComPtr<ID3D11CommandList> list;if(FAILED(ctx->FinishCommandList(FALSE,&list))){skyboxSunReady=false;return 0;}
     {GPU_PASS_SCOPE(immediate,"shadows (map pass, total)");immediate->ExecuteCommandList(list.Get(),TRUE);}
+    if(sunTileRedrew)mapSunTileRevision=++mapSunTileRevisionCounter;
     if(litBlocksRecorded)litBounds.pending=true;
     *atlas=mapAtlasView.Get();
     if(MvmDebugLog_Active()){

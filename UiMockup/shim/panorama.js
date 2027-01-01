@@ -53,7 +53,8 @@
     return out;
   }
 
-  function gradientToCss(v) {
+  // `box` is the panel's size in px ({ w, h }), or null while it is not known.
+  function gradientToCss(v, box) {
     var m = /^gradient\s*\(([\s\S]*)\)\s*$/i.exec(v.trim());
     if (!m) return v;
     var args = splitArgs(m[1]);
@@ -82,16 +83,37 @@
     var a0 = (geom[0] || '0% 0%').split(/\s+/), a1 = (geom[1] || '0% 100%').split(/\s+/);
     var x1 = parseFloat(a0[0]), y1 = parseFloat(a0[1]);
     var x2 = parseFloat(a1[0]), y2 = parseFloat(a1[1]);
+    // Any other line than edge to edge: Panorama runs the gradient between the two points, CSS along
+    // an angle through the centre. Same line, so place each stop where its point falls on it.
+    var edge = function (n) { return n === 0 || n === 100; };
+    var straight = (x1 === x2 && edge(y1) && edge(y2)) || (y1 === y2 && edge(x1) && edge(x2));
+    if (!straight && box && box.w > 0 && box.h > 0) {
+      var ax = x1 / 100 * box.w, ay = y1 / 100 * box.h;
+      var dx = x2 / 100 * box.w - ax, dy = y2 / 100 * box.h - ay, len = Math.sqrt(dx * dx + dy * dy);
+      if (len > 0) {
+        var ux = dx / len, uy = dy / len, line = Math.abs(box.w * ux) + Math.abs(box.h * uy);
+        var start = (ax - box.w / 2) * ux + (ay - box.h / 2) * uy + line / 2;
+        return 'linear-gradient(' + (Math.atan2(ux, -uy) * 180 / Math.PI).toFixed(3) + 'deg, '
+          + stops.map(function (s) { return s.color + ' ' + (start + s.pos * len).toFixed(3) + 'px'; }).join(', ') + ')';
+      }
+    }
     var dir = 'to bottom';
     if (Math.abs(x2 - x1) >= Math.abs(y2 - y1)) dir = (x2 >= x1) ? 'to right' : 'to left';
     else dir = (y2 >= y1) ? 'to bottom' : 'to top';
     return 'linear-gradient(' + dir + ', ' + list + ')';
   }
 
-  function colorValue(v) {
+  function colorValue(v, box) {
     if (typeof v !== 'string') return v;
-    if (/^gradient\s*\(/i.test(v.trim())) return gradientToCss(v);
+    if (/^gradient\s*\(/i.test(v.trim())) return gradientToCss(v, box);
     return v;
+  }
+
+  // The size a panel was given in px, or null. A diagonal gradient needs it.
+  function givenSize(sty) {
+    var w = /px$/.test(sty.width || '') ? parseFloat(sty.width) : 0;
+    var h = /px$/.test(sty.height || '') ? parseFloat(sty.height) : 0;
+    return w > 0 && h > 0 ? { w: w, h: h } : null;
   }
 
   // Panorama textShadow is "x y blur strength color"; CSS has no strength component.
@@ -373,7 +395,7 @@
         if (!this._sty.transformOrigin) el.style.transformOrigin = '0 0';
         return;
       }
-      case 'backgroundColor': this._bg.color = colorValue(v); this._applyBackground(); return;
+      case 'backgroundColor': this._bg.color = colorValue(v, givenSize(this._sty)); this._applyBackground(); return;
       case 'textShadow': el.style.textShadow = textShadowToCss(v); return;
       // Panorama only trims a label when it is told to; an unconstrained one just takes the width
       // it needs. The shim used to clip every label unconditionally, so anywhere Chrome measured

@@ -272,13 +272,14 @@ void LibraryPage(PanelCtx& c, Column& col) {
 		dl->AddRect(box.min, box.max, Surf().fieldLine, S(4.0f));
 		const Rect area = box.Inset(S(3.0f));
 		const float scroll = BeginScroll("results", area);
-		float y = area.min.y - scroll;
 		const float rowH = S(kResultH);
-		for (size_t i = 0; i < n; ++i) {
+		const int first = n > 0 ? std::max(0, (int)std::floor(scroll / rowH)) : 0;
+		const int last = n > 0 ? std::min((int)n, std::max(0, (int)std::ceil((scroll + area.H()) / rowH))) : 0;
+		for (int idx = first; idx < last; ++idx) {
+			const size_t i = (size_t)idx;
+			const float y = area.min.y - scroll + rowH * (float)idx;
 			const Rect rr(area.min.x, y, area.max.x, y + rowH - S(1.0f));
-			y += rowH;
-			if (rr.max.y < area.min.y || rr.min.y > area.max.y) continue;
-			ImGui::PushID((int)i);
+			ImGui::PushID(idx);
 			if (s.mine) {
 				const std::string& name = m.meshFiles[i];
 				const int hit = ResultRow("r", rr, Icon::Diamond, kKindMesh, name, "meshes", name == s.meshPick, false);
@@ -461,13 +462,15 @@ void DecalsPage(PanelCtx& c, Column& col) {
 		const Rect area(box.min.x, head.max.y, box.max.x, head.max.y + S(listH));
 		if (n == 0) TextIn(dl, FontRole::Small, Rect(area.min.x + S(12.0f), area.min.y, area.max.x, area.max.y), Ink::Muted, T("Nothing yet"), 0.0f);
 		const float scroll = BeginScroll("decals", area);
-		float y = area.min.y - scroll;
-		for (size_t i = 0; i < n; ++i) {
+		const float sRowH = S(rowH);
+		const int first = n > 0 ? std::max(0, (int)std::floor(scroll / sRowH)) : 0;
+		const int last = n > 0 ? std::min((int)n, std::max(0, (int)std::ceil((scroll + area.H()) / sRowH))) : 0;
+		for (int idx = first; idx < last; ++idx) {
+			const size_t i = (size_t)idx;
 			const SO::Decal& d = m.decals[i];
-			const Rect r(area.min.x, y, area.max.x, y + S(rowH));
-			y += S(rowH);
-			if (r.max.y < area.min.y || r.min.y > area.max.y) continue;
-			ImGui::PushID((int)i);
+			const float y = area.min.y - scroll + sRowH * (float)idx;
+			const Rect r(area.min.x, y, area.max.x, y + sRowH);
+			ImGui::PushID(idx);
 			const bool on = d.id == m.selectedDecal;
 			const float a = d.enabled ? 1.0f : 0.45f;
 			if (on) dl->AddRectFilled(r.min, r.max, Acc().tint);

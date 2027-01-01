@@ -5,6 +5,7 @@
 
 #include "EffectNodesMath.h"
 
+#include <memory>
 #include <sstream>
 #include <string>
 
@@ -14,7 +15,9 @@ namespace Filmmaker::EffectNodes {
 
 bool Active();
 bool NeedsWorldDepthRef();
+void SetIdleReleaseHook(void (*fn)());
 CompiledPlan SnapshotPlan();
+std::shared_ptr<const CompiledPlan> SnapshotPlanPtr();
 
 void LoadPreset(const std::string& presetName, bool enable = true);
 void SetEnabled(bool on);

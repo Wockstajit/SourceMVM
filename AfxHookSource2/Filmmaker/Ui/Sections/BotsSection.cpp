@@ -120,6 +120,11 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	const char* CardWords(int card) override {
+		if (card < 0 || card >= kCardCount) return nullptr;
+		return card == kObjects ? "Place props" : card == kGun ? "Gun randomness" : "";
+	}
+
 	int Tabs(PanelCtx& c, const InspectorTab*& out) override {
 		static const InspectorTab takes[] = {
 			{ TX("Takes"), "config.bots.takes.play config.bots.takes.list", "Record and play" },

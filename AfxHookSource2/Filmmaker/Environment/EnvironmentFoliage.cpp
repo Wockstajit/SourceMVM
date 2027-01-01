@@ -33,7 +33,8 @@ std::atomic<bool> requested{false},nextRequested{false},complete{false};
 // tracking last started again may be old, so it carries the epoch it was taken in and only the
 // current epoch counts; a stale one takes the fail-open path, as a missing one does.
 std::atomic<unsigned> trackingEpoch{1};
-void StartTracking(){trackingEpoch.fetch_add(1,std::memory_order_relaxed);}
+std::atomic<bool> anyCpuWindTagged{false};
+void StartTracking(){anyCpuWindTagged.store(false,std::memory_order_relaxed);trackingEpoch.fetch_add(1,std::memory_order_relaxed);}
 bool Current(const CpuWind& cpu){return cpu.epoch==trackingEpoch.load(std::memory_order_relaxed);}
 std::mutex guard;
 ComPtr<ID3D11Buffer> clockBuffer,windBuffer;
@@ -41,6 +42,15 @@ Vec3 cachedWind{};float cachedStrength=0;bool cachedWindValid=false;
 ComPtr<ID3D11ShaderResourceView> noise;
 bool gotTime=false,gotWind=false;
 unsigned long long generation=0;
+unsigned idleFrames=0;
+constexpr unsigned kIdleReleaseFrames=120;
+struct ThreadLocalVsReflection {
+    const void *code=nullptr;
+    size_t bytes=0;
+    ComPtr<ID3D11ShaderReflection> reflection;
+    bool attempted=false;
+};
+thread_local ThreadLocalVsReflection tlVsReflection;
 std::atomic<unsigned> registered{0},draws{0},tagged{0},deferred{0};
 bool Has(const void *code,size_t bytes,const char *word) {
     const char *first=static_cast<const char*>(code);
@@ -71,9 +81,10 @@ bool CopyBuffer(ID3D11DeviceContext *ctx,UINT slot,UINT minimum,ComPtr<ID3D11Buf
 void NoteFoliageConstantMap(ID3D11Resource* resource,D3D11_MAP type,const void* data) {
     if(!requested.load(std::memory_order_relaxed)||!data||type==D3D11_MAP_READ||!ConstantBuffer(resource))return;
     CpuWind cpu;cpu.mapped=data;cpu.epoch=trackingEpoch.load(std::memory_order_relaxed);resource->SetPrivateData(CpuWindTag,sizeof(cpu),&cpu);
+    anyCpuWindTagged.store(true,std::memory_order_relaxed);
 }
 void NoteFoliageConstantUnmap(ID3D11Resource* resource) {
-    if(!requested.load(std::memory_order_relaxed))return; // a buffer left "mapped" counts as missing
+    if(!requested.load(std::memory_order_relaxed)||!anyCpuWindTagged.load(std::memory_order_relaxed))return; // a buffer left "mapped" counts as missing
     CpuWind cpu;if(!CpuSnapshot(resource,cpu)||!cpu.mapped)return;
     // Mapped before tracking last started (tracking stopped between this buffer's Map and its
     // Unmap, so the Unmap was not seen): the pointer died with that Unmap. Drop the snapshot.
@@ -91,17 +102,38 @@ void NoteFoliageConstantUpdate(ID3D11Resource* resource,const D3D11_BOX* box,con
         std::memcpy(cpu.values,static_cast<const char*>(data)+(272-first),sizeof(cpu.values));cpu.valid=true;
     }
     resource->SetPrivateData(CpuWindTag,sizeof(cpu),&cpu);
+    anyCpuWindTagged.store(true,std::memory_order_relaxed);
 }
 void InvalidateFoliageConstantCopy(ID3D11Resource* resource) {
+    // Any tag written before tracking restarted is already rejected by trackingEpoch,
+    // so when tracking is inactive or no CB was tagged in this epoch we can exit lock-free.
+    if(!resource||!requested.load(std::memory_order_relaxed)||!anyCpuWindTagged.load(std::memory_order_relaxed))return;
     CpuWind cpu;if(CpuSnapshot(resource,cpu))resource->SetPrivateData(CpuWindTag,0,nullptr);
+}
+HRESULT ReflectVertexShaderCached(const void *code,size_t bytes,ID3D11ShaderReflection **out) {
+    if(!out)return E_POINTER;
+    *out=nullptr;
+    if(!code||!bytes)return E_INVALIDARG;
+    if(tlVsReflection.code==code&&tlVsReflection.bytes==bytes&&tlVsReflection.attempted){
+        if(!tlVsReflection.reflection)return E_FAIL;
+        *out=tlVsReflection.reflection.Get();(*out)->AddRef();return S_OK;
+    }
+    tlVsReflection.code=code;tlVsReflection.bytes=bytes;tlVsReflection.reflection.Reset();tlVsReflection.attempted=true;
+    static HMODULE compiler=EnvironmentShaderCompiler();
+    using Reflect=HRESULT(WINAPI*)(LPCVOID,SIZE_T,REFIID,void**);
+    static auto reflect=compiler?reinterpret_cast<Reflect>(GetProcAddress(compiler,"D3DReflect")):nullptr;
+    if(!reflect)return E_FAIL;
+    const HRESULT hr=reflect(code,bytes,__uuidof(ID3D11ShaderReflection),&tlVsReflection.reflection);
+    if(FAILED(hr)||!tlVsReflection.reflection){tlVsReflection.reflection.Reset();return FAILED(hr)?hr:E_FAIL;}
+    *out=tlVsReflection.reflection.Get();(*out)->AddRef();return S_OK;
+}
+void ClearVertexShaderReflectionCache() {
+    tlVsReflection.reflection.Reset();tlVsReflection.code=nullptr;tlVsReflection.bytes=0;tlVsReflection.attempted=false;
 }
 void NoteFoliageShader(ID3D11VertexShader *shader,const void *code,size_t bytes) {
     if(!shader||!code||!Has(code,bytes,"g_flGameTime"))return;
-    static HMODULE compiler=EnvironmentShaderCompiler();
-    using Reflect=HRESULT(WINAPI*)(LPCVOID,SIZE_T,REFIID,void**);
-    auto reflect=compiler?reinterpret_cast<Reflect>(GetProcAddress(compiler,"D3DReflect")):nullptr;
     ComPtr<ID3D11ShaderReflection> reflection;
-    if(!reflect||FAILED(reflect(code,bytes,__uuidof(ID3D11ShaderReflection),&reflection)))return;
+    if(FAILED(ReflectVertexShaderCached(code,bytes,&reflection)))return;
     auto cb=[&](const char *buffer,const char *variable,UINT offset,UINT bytes)->UINT {
         D3D11_SHADER_INPUT_BIND_DESC binding{};D3D11_SHADER_VARIABLE_DESC value{};
         auto constant=reflection->GetConstantBufferByName(buffer);
@@ -143,7 +175,16 @@ void ObserveFoliageInputs(ID3D11DeviceContext *ctx) {
 }
 void NextFoliageFrame(){
     const bool needed=nextRequested.exchange(false,std::memory_order_relaxed);
-    if(!requested.exchange(needed,std::memory_order_relaxed)&&needed)StartTracking();
+    const bool wasRequested=requested.exchange(needed,std::memory_order_relaxed);
+    if(!wasRequested&&needed)StartTracking();
+    if(!needed&&!wasRequested){
+        if(++idleFrames==kIdleReleaseFrames){
+            std::lock_guard<std::mutex> lock(guard);
+            clockBuffer.Reset();windBuffer.Reset();noise.Reset();gotTime=gotWind=false;complete=false;cachedWindValid=false;
+        }
+        return;
+    }
+    idleFrames=0;
     std::lock_guard<std::mutex> lock(guard);gotTime=gotWind=false;complete=false;
 }
 void RequestFoliageInputs(bool value){
@@ -152,9 +193,9 @@ void RequestFoliageInputs(bool value){
     if(value){if(!requested.exchange(true))StartTracking();nextRequested=true;}
 }
 void ResetFoliageInputs(){
-    requested=nextRequested=false;std::lock_guard<std::mutex> lock(guard);
+    requested=nextRequested=false;anyCpuWindTagged.store(false,std::memory_order_relaxed);std::lock_guard<std::mutex> lock(guard);
     clockBuffer.Reset();windBuffer.Reset();noise.Reset();gotTime=gotWind=false;complete=false;generation=0;
-    cachedWindValid=false;
+    cachedWindValid=false;idleFrames=0;
 }
 bool BindFoliageInputs(ID3D11DeviceContext *ctx,unsigned long long &serial){
     nextRequested=true; // An active consumer also needs a fresh snapshot next frame.

@@ -39,6 +39,7 @@ struct CachedUpload {
 struct ActiveMap {
 	ID3D11Resource* resource = nullptr;
 	const unsigned char* data = nullptr;
+	unsigned byteWidth = 0;
 };
 
 // Last upload per small dynamic buffer. A 64-slot ring used to hold these, but CS2 rewrites
@@ -48,9 +49,13 @@ struct ActiveMap {
 // the cap (level changes free and reallocate buffers).
 std::mutex s_uploadsMutex;
 std::unordered_map<ID3D11Resource*, std::unique_ptr<CachedUpload>> s_uploads;
+std::atomic<bool> s_uploadsHeld{ false };
 constexpr size_t kMaxCachedUploads = 4096;
 thread_local ActiveMap s_activeMap;
+std::mutex s_rotatedConstantsMutex;
 ID3D11Buffer* s_rotatedConstants = nullptr;
+ID3D11Device* s_rotatedConstantsDevice = nullptr; // AddRef'd while s_rotatedConstants != nullptr
+std::atomic<bool> s_rotatedConstantsHeld{ false };
 bool s_loggedSkyBuffers = false;
 
 enum class SunDrawKind { None, Disc, LargeGlow };
@@ -101,9 +106,59 @@ struct SunVertexCache {
 	bool mirror = false;
 	bool transformed = false;
 	float camera[3] = {};
+	SunRotationMath::Vec3 lastReference{};
+	SunRotationMath::Vec3 lastScaleCenter{};
 };
 
+std::mutex s_sunCacheMutex;
 SunVertexCache s_sunVertexCaches[64] = {};
+ID3D11Device* s_sunCacheDevice = nullptr; // AddRef'd while caches are held
+std::atomic<bool> s_sunCacheHeld{ false };
+
+void ReleaseSunVertexCaches_NoLock() {
+	for (SunVertexCache& cache : s_sunVertexCaches) {
+		if (cache.source) cache.source->Release();
+		if (cache.clone) cache.clone->Release();
+		cache = {};
+	}
+	if (s_sunCacheDevice) {
+		s_sunCacheDevice->Release();
+		s_sunCacheDevice = nullptr;
+	}
+	s_sunCacheHeld.store(false, std::memory_order_relaxed);
+}
+
+void ReleaseSunVertexCachesIfHeld() {
+	if (!s_sunCacheHeld.load(std::memory_order_relaxed)) return;
+	std::lock_guard<std::mutex> lock(s_sunCacheMutex);
+	ReleaseSunVertexCaches_NoLock();
+	s_sunDrawAnchor = {};
+}
+
+void ReleaseUploadsIfHeld() {
+	if (!s_uploadsHeld.load(std::memory_order_relaxed)) return;
+	std::lock_guard<std::mutex> lock(s_uploadsMutex);
+	s_uploads.clear();
+	s_uploadsHeld.store(false, std::memory_order_relaxed);
+}
+
+void ReleaseRotatedConstants_NoLock() {
+	if (s_rotatedConstants) {
+		s_rotatedConstants->Release();
+		s_rotatedConstants = nullptr;
+	}
+	if (s_rotatedConstantsDevice) {
+		s_rotatedConstantsDevice->Release();
+		s_rotatedConstantsDevice = nullptr;
+	}
+	s_rotatedConstantsHeld.store(false, std::memory_order_relaxed);
+}
+
+void ReleaseRotatedConstantsIfHeld() {
+	if (!s_rotatedConstantsHeld.load(std::memory_order_relaxed)) return;
+	std::lock_guard<std::mutex> lock(s_rotatedConstantsMutex);
+	ReleaseRotatedConstants_NoLock();
+}
 
 bool HasSkyOrientationOverride() {
 	return SkyOrient_SkyEnabled() && (std::fabs(SkyOrient_Yaw()) > 0.001f
@@ -170,9 +225,9 @@ unsigned char BoundShaderTags(ID3D11DeviceContext* context) {
 }
 
 bool IsSunSpriteCandidate(ID3D11DeviceContext* context, ID3D11Buffer** outVertexBuffer,
-	unsigned* outStride, unsigned* outOffset) {
+	unsigned* outStride, unsigned* outOffset, bool tagAlreadyVerified = false) {
 	if (!context) return false;
-	if (!(BoundShaderTags(context) & kTagEffects)) return false;
+	if (!tagAlreadyVerified && !(BoundShaderTags(context) & kTagEffects)) return false;
 	ID3D11Buffer* vb = nullptr;
 	UINT stride = 0, offset = 0;
 	context->IAGetVertexBuffers(0, 1, &vb, &stride, &offset);
@@ -238,18 +293,31 @@ void RotateSkyMatrix(unsigned char* bytes, unsigned matrixOffset,
 	}
 }
 
-bool EnsureRotatedConstants(ID3D11DeviceContext* context) {
-	if (s_rotatedConstants) return true;
+ID3D11Buffer* AcquireRotatedConstants(ID3D11DeviceContext* context) {
 	ID3D11Device* device = nullptr;
 	context->GetDevice(&device);
-	if (!device) return false;
+	if (!device) return nullptr;
+	std::lock_guard<std::mutex> lock(s_rotatedConstantsMutex);
+	if (s_rotatedConstants && s_rotatedConstantsDevice == device) {
+		s_rotatedConstants->AddRef();
+		ID3D11Buffer* out = s_rotatedConstants;
+		device->Release();
+		return out;
+	}
+	ReleaseRotatedConstants_NoLock();
 	D3D11_BUFFER_DESC desc = {};
 	desc.ByteWidth = 128;
 	desc.Usage = D3D11_USAGE_DEFAULT;
 	desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 	const HRESULT result = device->CreateBuffer(&desc, nullptr, &s_rotatedConstants);
+	if (SUCCEEDED(result) && s_rotatedConstants) {
+		s_rotatedConstantsDevice = device; // transfers GetDevice ref
+		s_rotatedConstantsHeld.store(true, std::memory_order_relaxed);
+		s_rotatedConstants->AddRef();
+		return s_rotatedConstants;
+	}
 	device->Release();
-	return SUCCEEDED(result) && s_rotatedConstants;
+	return nullptr;
 }
 
 bool ReadCameraPosition(ID3D11DeviceContext* context, float out[3]) {
@@ -268,7 +336,9 @@ bool ReadCameraPosition(ID3D11DeviceContext* context, float out[3]) {
 
 bool ReadBufferToCpu(ID3D11DeviceContext* context, ID3D11Buffer* source,
 	std::vector<unsigned char>& out, unsigned bytes) {
-	if (!context || !source || bytes == 0 || bytes > 1024u * 1024u) return false;
+	if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE
+		|| !source || bytes == 0 || bytes > 1024u * 1024u)
+		return false;
 	ID3D11Device* device = nullptr;
 	context->GetDevice(&device);
 	if (!device) return false;
@@ -398,10 +468,19 @@ float ReadEffectColorBoost(ID3D11DeviceContext* context) {
 	return colorBoost;
 }
 
-SunVertexCache* GetSunVertexCache(ID3D11DeviceContext* context, ID3D11Buffer* source,
+SunVertexCache* GetSunVertexCache_NoLock(ID3D11DeviceContext* context, ID3D11Buffer* source,
 	unsigned bytes, unsigned stride) {
-	for (SunVertexCache& cache : s_sunVertexCaches)
-		if (cache.source == source) return &cache;
+	ID3D11Device* device = nullptr;
+	context->GetDevice(&device);
+	if (!device) return nullptr;
+	if (s_sunCacheDevice && s_sunCacheDevice != device)
+		ReleaseSunVertexCaches_NoLock();
+	for (SunVertexCache& cache : s_sunVertexCaches) {
+		if (cache.source == source) {
+			device->Release();
+			return &cache;
+		}
+	}
 	SunVertexCache* selected = nullptr;
 	for (SunVertexCache& cache : s_sunVertexCaches) {
 		if (!cache.source) { selected = &cache; break; }
@@ -417,11 +496,9 @@ SunVertexCache* GetSunVertexCache(ID3D11DeviceContext* context, ID3D11Buffer* so
 	if (!ReadBufferToCpu(context, source, selected->original, bytes)) {
 		selected->source->Release();
 		selected->source = nullptr;
+		device->Release();
 		return nullptr;
 	}
-	ID3D11Device* device = nullptr;
-	context->GetDevice(&device);
-	if (!device) { selected->source->Release(); selected->source = nullptr; return nullptr; }
 	D3D11_BUFFER_DESC desc = {};
 	desc.ByteWidth = bytes;
 	desc.Usage = D3D11_USAGE_DEFAULT;
@@ -429,6 +506,13 @@ SunVertexCache* GetSunVertexCache(ID3D11DeviceContext* context, ID3D11Buffer* so
 	D3D11_SUBRESOURCE_DATA initial = {};
 	initial.pSysMem = selected->original.data();
 	const HRESULT result = device->CreateBuffer(&desc, &initial, &selected->clone);
+	if (SUCCEEDED(result) && selected->clone) {
+		if (!s_sunCacheDevice) {
+			s_sunCacheDevice = device;
+			device->AddRef();
+		}
+		s_sunCacheHeld.store(true, std::memory_order_relaxed);
+	}
 	device->Release();
 	if (FAILED(result) || !selected->clone) {
 		selected->source->Release();
@@ -441,7 +525,9 @@ SunVertexCache* GetSunVertexCache(ID3D11DeviceContext* context, ID3D11Buffer* so
 
 bool ApplySunVertexRotation(ID3D11DeviceContext* context, SkyGpuRotationScope& scope,
 	ID3D11Buffer* source, unsigned stride, unsigned offset) {
-	if (!context || !source || stride < 12) return false;
+	if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE
+		|| !source || stride < 12)
+		return false;
 	D3D11_BUFFER_DESC sourceDesc = {};
 	source->GetDesc(&sourceDesc);
 	// Reject before touching vertex data. Every small effects quad reaches this point, and reading
@@ -458,7 +544,8 @@ bool ApplySunVertexRotation(ID3D11DeviceContext* context, SkyGpuRotationScope& s
 		&& s_sunDrawAnchor.camera[1] == camera[1]
 		&& s_sunDrawAnchor.camera[2] == camera[2];
 	if (!boostDisc && !(boostGlowBand && camMatch)) return false;
-	SunVertexCache* cache = GetSunVertexCache(context, source, sourceDesc.ByteWidth, stride);
+	std::lock_guard<std::mutex> sunLock(s_sunCacheMutex);
+	SunVertexCache* cache = GetSunVertexCache_NoLock(context, source, sourceDesc.ByteWidth, stride);
 	if (!cache || !cache->clone) return false;
 	// Always refresh from the live VB. Never write transformed verts back into source: a prior
 	// cull-proxy experiment did that and turned the sun into sky-sized white triangles.
@@ -468,16 +555,27 @@ bool ApplySunVertexRotation(ID3D11DeviceContext* context, SkyGpuRotationScope& s
 	CachedUpload cachedVertices{};
 	static unsigned s_served[4] = {}; // immutable, dynamic copy, readback (dynamic), readback (other)
 	static ULONGLONG s_servedLog = 0;
+	bool sourceChanged = false;
 	if (sourceDesc.Usage == D3D11_USAGE_IMMUTABLE && cache->original.size() >= sourceDesc.ByteWidth) {
 		++s_served[0];
 	} else if (sourceDesc.Usage == D3D11_USAGE_DYNAMIC && FindUpload(source, cachedVertices)
 		&& cachedVertices.bytesUsed >= sourceDesc.ByteWidth) {
 		++s_served[1];
-		cache->original.assign(cachedVertices.bytes, cachedVertices.bytes + sourceDesc.ByteWidth);
+		if (cache->original.size() != sourceDesc.ByteWidth
+			|| std::memcmp(cache->original.data(), cachedVertices.bytes, sourceDesc.ByteWidth) != 0) {
+			cache->original.assign(cachedVertices.bytes, cachedVertices.bytes + sourceDesc.ByteWidth);
+			sourceChanged = true;
+		}
 	} else {
 		++s_served[sourceDesc.Usage == D3D11_USAGE_DYNAMIC ? 2 : 3];
-		if (!ReadBufferToCpu(context, source, cache->original, sourceDesc.ByteWidth)
-			|| cache->original.size() < sourceDesc.ByteWidth) return false;
+		std::vector<unsigned char> fresh;
+		if (!ReadBufferToCpu(context, source, fresh, sourceDesc.ByteWidth)
+			|| fresh.size() < sourceDesc.ByteWidth) return false;
+		if (cache->original.size() != fresh.size()
+			|| std::memcmp(cache->original.data(), fresh.data(), fresh.size()) != 0) {
+			cache->original = std::move(fresh);
+			sourceChanged = true;
+		}
 	}
 	if (MvmDebugLog_Active() && GetTickCount64() - s_servedLog > 2000) {
 		s_servedLog = GetTickCount64();
@@ -551,35 +649,51 @@ bool ApplySunVertexRotation(ID3D11DeviceContext* context, SkyGpuRotationScope& s
 	const SunRotationMath::Vec3 reference = haveReference
 		? SunRotationMath::Vec3{ referenceSun[0], referenceSun[1], referenceSun[2] }
 		: SunRotationMath::Vec3{ center.x - camera[0], center.y - camera[1], center.z - camera[2] };
-	std::vector<unsigned char> transformed = cache->original;
-	const SunRotationMath::Vec3 movedCenter = SunRotationMath::RotateAroundPoint(center,
-		{ camera[0], camera[1], camera[2] }, yaw, pitch, reference);
-	for (unsigned i = 0; i < count; ++i) {
-		float* position = reinterpret_cast<float*>(transformed.data() + i * stride);
-		// Disc pair + companion glow scale around the shared disc midpoint, then every vertex is
-		// rigidly rotated around the camera from the engine's fresh view-aligned snapshot.
-		const SunRotationMath::Vec3 scaled{
-			scaleCenter.x + (position[0] - scaleCenter.x) * glowSize,
-			scaleCenter.y + (position[1] - scaleCenter.y) * glowSize,
-			scaleCenter.z + (position[2] - scaleCenter.z) * glowSize };
-		const SunRotationMath::Vec3 rotated = SunRotationMath::RotateAroundPoint(scaled,
-			{ camera[0], camera[1], camera[2] }, yaw, pitch, reference);
-		position[0] = rotated.x;
-		position[1] = rotated.y;
-		position[2] = rotated.z;
-	}
-	context->UpdateSubresource(cache->clone, 0, nullptr, transformed.data(), 0, 0);
-	const bool loggedChange = !cache->transformed || cache->yaw != yaw || cache->pitch != pitch
+	const bool paramsChanged = !cache->transformed || cache->yaw != yaw || cache->pitch != pitch
 		|| cache->glowSize != glowSize || cache->mirror != mirror
 		|| cache->camera[0] != camera[0] || cache->camera[1] != camera[1]
-		|| cache->camera[2] != camera[2];
+		|| cache->camera[2] != camera[2]
+		|| cache->lastReference.x != reference.x || cache->lastReference.y != reference.y || cache->lastReference.z != reference.z
+		|| cache->lastScaleCenter.x != scaleCenter.x || cache->lastScaleCenter.y != scaleCenter.y || cache->lastScaleCenter.z != scaleCenter.z;
+	if (sourceChanged || paramsChanged) {
+		unsigned char stackBuf[1024];
+		std::vector<unsigned char> heapBuf;
+		unsigned char* transformedPtr = nullptr;
+		if (sourceDesc.ByteWidth <= sizeof(stackBuf)) {
+			std::memcpy(stackBuf, cache->original.data(), sourceDesc.ByteWidth);
+			transformedPtr = stackBuf;
+		} else {
+			heapBuf = cache->original;
+			transformedPtr = heapBuf.data();
+		}
+		for (unsigned i = 0; i < count; ++i) {
+			float* position = reinterpret_cast<float*>(transformedPtr + i * stride);
+			// Disc pair + companion glow scale around the shared disc midpoint, then every vertex is
+			// rigidly rotated around the camera from the engine's fresh view-aligned snapshot.
+			const SunRotationMath::Vec3 scaled{
+				scaleCenter.x + (position[0] - scaleCenter.x) * glowSize,
+				scaleCenter.y + (position[1] - scaleCenter.y) * glowSize,
+				scaleCenter.z + (position[2] - scaleCenter.z) * glowSize };
+			const SunRotationMath::Vec3 rotated = SunRotationMath::RotateAroundPoint(scaled,
+				{ camera[0], camera[1], camera[2] }, yaw, pitch, reference);
+			position[0] = rotated.x;
+			position[1] = rotated.y;
+			position[2] = rotated.z;
+		}
+		context->UpdateSubresource(cache->clone, 0, nullptr, transformedPtr, 0, 0);
+	}
+	const bool loggedChange = paramsChanged;
 	cache->yaw = yaw;
 	cache->pitch = pitch;
 	cache->glowSize = glowSize;
 	cache->mirror = mirror;
 	cache->camera[0] = camera[0]; cache->camera[1] = camera[1]; cache->camera[2] = camera[2];
+	cache->lastReference = reference;
+	cache->lastScaleCenter = scaleCenter;
 	cache->transformed = true;
-	if (loggedChange && MvmDebugLog_Active())
+	if (loggedChange && MvmDebugLog_Active()) {
+		const SunRotationMath::Vec3 movedCenter = SunRotationMath::RotateAroundPoint(center,
+			{ camera[0], camera[1], camera[2] }, yaw, pitch, reference);
 		MvmDebugLog_LinefAlways("world.skygpu.rotation",
 			"sun billboard transform kind=%s source=%p clone=%p boost=%.3f yaw=%.3f pitch=%.3f size=%.3f source=scene-lights camera=(%.1f %.1f %.1f) center=(%.1f %.1f %.1f)->(%.1f %.1f %.1f) scaleAnchor=(%.1f %.1f %.1f)",
 			kind == SunDrawKind::Disc ? "disc" : "large-glow",
@@ -587,6 +701,7 @@ bool ApplySunVertexRotation(ID3D11DeviceContext* context, SkyGpuRotationScope& s
 			camera[0], camera[1], camera[2], center.x, center.y, center.z,
 			movedCenter.x, movedCenter.y, movedCenter.z,
 			scaleCenter.x, scaleCenter.y, scaleCenter.z);
+	}
 	UINT strides = stride, offsets = offset;
 	context->IASetVertexBuffers(0, 1, &cache->clone, &strides, &offsets);
 	scope.originalSunVertexBuffer = source;
@@ -596,6 +711,13 @@ bool ApplySunVertexRotation(ID3D11DeviceContext* context, SkyGpuRotationScope& s
 }
 
 } // namespace
+
+void SkyGpuRotation_EndDevice() {
+	ReleaseBoostProbesIfHeld();
+	ReleaseSunVertexCachesIfHeld();
+	ReleaseUploadsIfHeld();
+	ReleaseRotatedConstantsIfHeld();
+}
 
 void SkyGpuRotation_NoteMap(ID3D11Resource* resource, void* data) {
 	if ((!HasSkyOrientationOverride() && !HasSunOrientationOverride()) || !resource || !data) return;
@@ -612,20 +734,13 @@ void SkyGpuRotation_NoteMap(ID3D11Resource* resource, void* data) {
 		&& HasSunOrientationOverride();
 	if (desc.ByteWidth == 0 || desc.ByteWidth > kSkyUploadBytes || desc.Usage != D3D11_USAGE_DYNAMIC
 		|| !(constants || sunVertices)) return;
-	s_activeMap = { resource, static_cast<const unsigned char*>(data) };
+	s_activeMap = { resource, static_cast<const unsigned char*>(data), desc.ByteWidth };
 }
 
 void SkyGpuRotation_NoteUnmap(ID3D11Resource* resource) {
 	if (!resource || s_activeMap.resource != resource || !s_activeMap.data) return;
-	ID3D11Buffer* buffer = nullptr;
-	if (FAILED(resource->QueryInterface(__uuidof(ID3D11Buffer), (void**)&buffer)) || !buffer) {
-		s_activeMap = {};
-		return;
-	}
-	D3D11_BUFFER_DESC desc = {};
-	buffer->GetDesc(&desc);
-	buffer->Release();
-	if (desc.ByteWidth == 0 || desc.ByteWidth > kSkyUploadBytes) {
+	const unsigned byteWidth = s_activeMap.byteWidth;
+	if (byteWidth == 0 || byteWidth > kSkyUploadBytes) {
 		s_activeMap = {};
 		return;
 	}
@@ -636,8 +751,9 @@ void SkyGpuRotation_NoteUnmap(ID3D11Resource* resource) {
 		if (!slot) slot = std::make_unique<CachedUpload>();
 		CachedUpload& upload = *slot;
 		upload.resource = resource;
-		upload.bytesUsed = desc.ByteWidth;
-		std::memcpy(upload.bytes, s_activeMap.data, upload.bytesUsed);
+		upload.bytesUsed = byteWidth;
+		std::memcpy(upload.bytes, s_activeMap.data, byteWidth);
+		s_uploadsHeld.store(true, std::memory_order_relaxed);
 	}
 	s_activeMap = {};
 }
@@ -645,22 +761,35 @@ void SkyGpuRotation_NoteUnmap(ID3D11Resource* resource) {
 SkyGpuRotationScope SkyGpuRotation_BeginDraw(ID3D11DeviceContext* context) {
 	SkyGpuRotationScope scope;
 	if (!context) return scope;
-	if (!HasSunOrientationOverride()) ReleaseBoostProbesIfHeld();
-	if (!HasSkyOrientationOverride() && !HasSunOrientationOverride()) return scope;
+	const bool isImmediate = (context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE);
+	const bool skyOverride = HasSkyOrientationOverride();
+	const bool sunOverride = HasSunOrientationOverride();
+	if (!sunOverride && isImmediate) {
+		ReleaseBoostProbesIfHeld();
+		ReleaseSunVertexCachesIfHeld();
+	}
+	if (!skyOverride && !sunOverride) {
+		if (isImmediate) {
+			ReleaseUploadsIfHeld();
+			ReleaseRotatedConstantsIfHeld();
+		}
+		return scope;
+	}
 	const unsigned char tags = BoundShaderTags(context);
 	if (!(tags & kTagSky)) {
 		// Neither the sky nor a possible sun sprite (the common case), or a sky-only rotation: the
-		// sun path reads buffers back from the GPU, so it runs only when the sun itself is changed.
-		if (!(tags & kTagEffects) || !HasSunOrientationOverride()) return scope;
+		// sun path reads buffers back from the GPU, so it runs only on the immediate context when
+		// the sun itself is changed.
+		if (!isImmediate || !(tags & kTagEffects) || !sunOverride) return scope;
 		ID3D11Buffer* sunVertexBuffer = nullptr;
 		unsigned sunStride = 0, sunOffset = 0;
-		if (IsSunSpriteCandidate(context, &sunVertexBuffer, &sunStride, &sunOffset)) {
+		if (IsSunSpriteCandidate(context, &sunVertexBuffer, &sunStride, &sunOffset, true)) {
 			if (!ApplySunVertexRotation(context, scope, sunVertexBuffer, sunStride, sunOffset))
 				sunVertexBuffer->Release();
 		}
 		return scope;
 	}
-	if (!HasSkyOrientationOverride()) return scope;
+	if (!skyOverride) return scope;
 
 	ID3D11Buffer* originalVs = nullptr;
 	context->VSGetConstantBuffers(0, 1, &originalVs);
@@ -706,7 +835,8 @@ SkyGpuRotationScope SkyGpuRotation_BeginDraw(ID3D11DeviceContext* context) {
 		if (originalVs) originalVs->Release();
 		return scope;
 	}
-	if (!EnsureRotatedConstants(context)) {
+	ID3D11Buffer* rotatedCb = AcquireRotatedConstants(context);
+	if (!rotatedCb) {
 		if (originalVs) originalVs->Release();
 		return scope;
 	}
@@ -717,8 +847,8 @@ SkyGpuRotationScope SkyGpuRotation_BeginDraw(ID3D11DeviceContext* context) {
 	// orientation into that matrix while leaving PerViewConstantBuffer_t (cb1) untouched, so the
 	// sky cube remains full-screen and only the cubemap lookup direction moves.
 	RotateSkyMatrix(rotated, 0, SkyGpuDelta(), SkyOrient_Mirror());
-	context->UpdateSubresource(s_rotatedConstants, 0, nullptr, rotated, 0, 0);
-	context->VSSetConstantBuffers(0, 1, &s_rotatedConstants);
+	context->UpdateSubresource(rotatedCb, 0, nullptr, rotated, 0, 0);
+	context->VSSetConstantBuffers(0, 1, &rotatedCb);
 	scope.originalVsSlot0 = originalVs;
 	originalVs = nullptr;
 	if (originalVs) originalVs->Release();
@@ -738,7 +868,7 @@ SkyGpuRotationScope SkyGpuRotation_BeginDraw(ID3D11DeviceContext* context) {
 				"applied yaw=%.3f pitch=%.3f mirror=%d gpuQuat=(%.5f %.5f %.5f %.5f) vsSource=%p vsClone=%p target=VS.cb0.g_matSkyWsToOs",
 				yaw, pitch, mirror ? 1 : 0,
 				q.x, q.y, q.z, q.w,
-				(void*)scope.originalVsSlot0, (void*)s_rotatedConstants);
+				(void*)scope.originalVsSlot0, (void*)rotatedCb);
 			s_lastYaw = yaw;
 			s_lastPitch = pitch;
 			s_lastMirror = mirror;
@@ -747,6 +877,7 @@ SkyGpuRotationScope SkyGpuRotation_BeginDraw(ID3D11DeviceContext* context) {
 	} else {
 		s_loggedApplied = false;
 	}
+	rotatedCb->Release();
 	return scope;
 }
 

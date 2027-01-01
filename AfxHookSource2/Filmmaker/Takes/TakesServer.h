@@ -20,6 +20,8 @@ struct Hooks {
 	void (*commandRan)(void *pawn, void *cmd) = nullptr;
 	// A bot's AI is about to think. True skips it: a performing bot must not buy, aim or decide.
 	bool (*skipBotThink)(void *pawn) = nullptr;
+	// Something is about to be hurt. False makes the hit do nothing. `attacker` is null for the world.
+	bool (*allowDamage)(void *victim, void *attacker) = nullptr;
 };
 
 // Finds every function this needs. False if a game update moved one; ResolveError() names it.
@@ -28,6 +30,9 @@ const char *ResolveError();
 // Puts the detours in. Needs a human with a live pawn, because the movement vtable is read from it.
 bool InstallHooks(const Hooks &hooks);
 bool HooksInstalled();
+// allowDamage is asked. False when a game update moved the function: a bot that must not hurt anyone may
+// not shoot then.
+bool FiltersDamage();
 
 // -- World -----------------------------------------------------------------------------------------
 bool Active();            // a local server has an entity system and a human on it
@@ -101,6 +106,7 @@ std::string ModelOf(void *pawn);
 void SetArmor(void *pawn, int armor);
 // Rounds in the magazine, or -1.
 int ClipOf(void *weapon);
+void SetClip(void *weapon, int rounds);
 // What holds this entity: nullptr for a gun lying on the floor.
 void *OwnerOf(void *entity);
 // Takes it out of the world, the way the script API's Entity.Remove does.

@@ -44,30 +44,44 @@ struct AspectRatioEntry {
 // 2.370:1 and 3440x1440 is 2.389:1, so a real ultrawide window matches the scope entries rather
 // than the literal 21:9 row. That is the honest answer for a movie tool, and the scope entry's
 // name says so.
+inline constexpr AspectRatioEntry kAspectRatioTable[] = {
+	{ "9:16",    "Vertical (mobile)",            9.0 / 16.0,  AspectFamily::Social   },
+	{ "4:5",     "Portrait (social)",            4.0 / 5.0,   AspectFamily::Social   },
+	{ "1:1",     "Square",                       1.0,         AspectFamily::Social   },
+	{ "5:4",     "5:4",                          5.0 / 4.0,   AspectFamily::Standard },
+	{ "4:3",     "Full frame / 1.33:1",          4.0 / 3.0,   AspectFamily::Standard },
+	{ "1.375:1", "Academy",                      1.375,       AspectFamily::Cinema   },
+	{ "1.43:1",  "IMAX film",                    1.43,        AspectFamily::Cinema   },
+	{ "3:2",     "3:2 (35mm still)",             3.0 / 2.0,   AspectFamily::Standard },
+	{ "16:10",   "16:10",                        16.0 / 10.0, AspectFamily::Standard },
+	{ "1.66:1",  "European widescreen",          5.0 / 3.0,   AspectFamily::Cinema   },
+	{ "16:9",    "Widescreen HD",                16.0 / 9.0,  AspectFamily::Standard },
+	{ "1.85:1",  "US widescreen (flat)",         1.85,        AspectFamily::Cinema   },
+	{ "1.90:1",  "IMAX digital",                 1.90,        AspectFamily::Cinema   },
+	{ "2:1",     "Univisium",                    2.0,         AspectFamily::Cinema   },
+	{ "2.20:1",  "70mm",                         2.20,        AspectFamily::Cinema   },
+	{ "21:9",    "Ultrawide (literal 21:9)",     21.0 / 9.0,  AspectFamily::Standard },
+	{ "2.35:1",  "CinemaScope (pre-1970)",       2.35,        AspectFamily::Cinema   },
+	{ "2.39:1",  "Anamorphic scope / 21:9 UW",   2.39,        AspectFamily::Cinema   },
+	{ "2.76:1",  "Ultra Panavision 70",          2.76,        AspectFamily::Cinema   },
+};
+inline constexpr std::size_t kAspectRatioTableCount = sizeof(kAspectRatioTable) / sizeof(kAspectRatioTable[0]);
+
 inline const AspectRatioEntry* AspectRatio_Table(std::size_t& outCount) {
-	static const AspectRatioEntry kTable[] = {
-		{ "9:16",    "Vertical (mobile)",            9.0 / 16.0,  AspectFamily::Social   },
-		{ "4:5",     "Portrait (social)",            4.0 / 5.0,   AspectFamily::Social   },
-		{ "1:1",     "Square",                       1.0,         AspectFamily::Social   },
-		{ "5:4",     "5:4",                          5.0 / 4.0,   AspectFamily::Standard },
-		{ "4:3",     "Full frame / 1.33:1",          4.0 / 3.0,   AspectFamily::Standard },
-		{ "1.375:1", "Academy",                      1.375,       AspectFamily::Cinema   },
-		{ "1.43:1",  "IMAX film",                    1.43,        AspectFamily::Cinema   },
-		{ "3:2",     "3:2 (35mm still)",             3.0 / 2.0,   AspectFamily::Standard },
-		{ "16:10",   "16:10",                        16.0 / 10.0, AspectFamily::Standard },
-		{ "1.66:1",  "European widescreen",          5.0 / 3.0,   AspectFamily::Cinema   },
-		{ "16:9",    "Widescreen HD",                16.0 / 9.0,  AspectFamily::Standard },
-		{ "1.85:1",  "US widescreen (flat)",         1.85,        AspectFamily::Cinema   },
-		{ "1.90:1",  "IMAX digital",                 1.90,        AspectFamily::Cinema   },
-		{ "2:1",     "Univisium",                    2.0,         AspectFamily::Cinema   },
-		{ "2.20:1",  "70mm",                         2.20,        AspectFamily::Cinema   },
-		{ "21:9",    "Ultrawide (literal 21:9)",     21.0 / 9.0,  AspectFamily::Standard },
-		{ "2.35:1",  "CinemaScope (pre-1970)",       2.35,        AspectFamily::Cinema   },
-		{ "2.39:1",  "Anamorphic scope / 21:9 UW",   2.39,        AspectFamily::Cinema   },
-		{ "2.76:1",  "Ultra Panavision 70",          2.76,        AspectFamily::Cinema   },
-	};
-	outCount = sizeof(kTable) / sizeof(kTable[0]);
-	return kTable;
+	outCount = kAspectRatioTableCount;
+	return kAspectRatioTable;
+}
+
+// Precomputed log(ratio) for kAspectRatioTable so AspectRatio_Match runs 1 std::log() instead of 20.
+inline const double* AspectRatio_LogTable() {
+	static const struct LogTable {
+		double values[kAspectRatioTableCount];
+		LogTable() {
+			for (std::size_t i = 0; i < kAspectRatioTableCount; ++i)
+				values[i] = std::log(kAspectRatioTable[i].ratio);
+		}
+	} s_logs;
+	return s_logs.values;
 }
 
 struct AspectMatch {
@@ -110,9 +124,10 @@ inline AspectMatch AspectRatio_Match(int width, int height) {
 	const AspectRatioEntry* table = AspectRatio_Table(count);
 
 	const double measuredLog = std::log(out.ratio);
+	const double* logTable = AspectRatio_LogTable();
 	double bestDistance = 0.0;
 	for (std::size_t i = 0; i < count; ++i) {
-		const double distance = std::fabs(measuredLog - std::log(table[i].ratio));
+		const double distance = std::fabs(measuredLog - logTable[i]);
 		if (out.entry == nullptr || distance < bestDistance) {
 			bestDistance = distance;
 			out.entry = &table[i];

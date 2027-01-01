@@ -20,9 +20,10 @@ use boa_engine::object::ObjectInitializer;
 use boa_engine::object::builtins::JsFunction;
 use boa_engine::property::Attribute;
 use boa_engine::property::PropertyDescriptor;
+use boa_gc::GcRefCell;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
+use std::rc::Weak;
 #[derive(Trace, Finalize, JsData)]
 pub struct Value {
     #[unsafe_ignore_trace]
@@ -359,12 +360,12 @@ struct CampathChangedCallback {
     event_source: JsObject<EventSource>,
 
     #[unsafe_ignore_trace]
-    context: Rc<advancedfx::js::BoxedContext>
+    context: Weak<advancedfx::js::BoxedContext>
 }
 
 impl CampathChangedCallback {
     #[must_use]
-    fn new(event_source: JsObject<EventSource>, context: Rc<advancedfx::js::BoxedContext>) -> Self {
+    fn new(event_source: JsObject<EventSource>, context: Weak<advancedfx::js::BoxedContext>) -> Self {
         Self {
             event_source: event_source,
             context: context
@@ -374,14 +375,16 @@ impl CampathChangedCallback {
 
 impl advancedfx::campath::CampathChangedObserver for CampathChangedCallback {
     fn notify(&mut self) {
-        let context = (*self.context).get();
+        if let Some(context_rc) = self.context.upgrade() {
+            let context = (*context_rc).get();
 
-        let _ = EventSource::obj_dispatch(
-            &self.event_source,
-            context,
-            JsValue::undefined(),
-            HashMap::from([])
-        );
+            let _ = EventSource::obj_dispatch(
+                &self.event_source,
+                context,
+                JsValue::undefined(),
+                &[]
+            );
+        }
     }
 }
 
@@ -393,7 +396,6 @@ struct CampathInner {
     #[unsafe_ignore_trace]
     callback: Option<Rc<RefCell<CampathChangedCallback>>>,
 
-    #[unsafe_ignore_trace]
     event_source: JsObject<EventSource>,   
 }
 
@@ -403,8 +405,7 @@ const CAMPATH_ON_CHANGED_STR: &'static str = "AdvancedfxCampath.onChanged";
 pub struct Campath {
     inner: JsObject<CampathInner>,
 
-    #[unsafe_ignore_trace]
-    on_changed: RefCell<Option<JsFunction>>,
+    on_changed: GcRefCell<Option<JsFunction>>,
 }
 
 impl Campath {
@@ -417,8 +418,8 @@ impl Campath {
         });
 
         Self {
-            inner: inner.downcast::<CampathInner>().unwrap(),
-            on_changed: RefCell::<Option<JsFunction>>::new(None)
+            inner: inner.downcast::<CampathInner>().expect("CampathInner downcast should succeed"),
+            on_changed: GcRefCell::<Option<JsFunction>>::new(None)
         }
     }
 
@@ -859,7 +860,7 @@ impl Campath {
                     let self_ = Self::downcast_from_this(this,context)?;
                     let borrow = self_.borrow();
                     let campath = &borrow.data();
-                    campath.on_changed.replace(None);
+                    *campath.on_changed.borrow_mut() = None;
                     let event_source = campath.inner.borrow().data().event_source.clone();
                     drop(borrow);
                     drop(self_);
@@ -871,7 +872,7 @@ impl Campath {
                         let self_ = Self::downcast_from_this(this,context)?;
                         let borrow = self_.borrow();
                         let campath = &borrow.data();
-                        campath.on_changed.replace(Some(callback.clone()));
+                        *campath.on_changed.borrow_mut() = Some(callback.clone());
                         let event_source = campath.inner.borrow().data().event_source.clone();
                         drop(borrow);
                         drop(self_);                        
@@ -921,9 +922,12 @@ impl Class for Campath {
         drop(borrow);
 
         let on_empty_changed = NativeFunction::from_copy_closure_with_captures(|_,args,obj_inner,context| {
+            let Some(is_empty) = args.first().and_then(JsValue::as_boolean) else {
+                return Ok(JsValue::undefined());
+            };
             let mut inner_borrow_mut = obj_inner.borrow_mut();
             let inner = &mut inner_borrow_mut.data_mut();
-            if args[0].as_boolean().unwrap() {
+            if is_empty {
                 // empty.
                 if let Some(callback) = &inner.callback {
                     let observer =  callback.clone() as Rc<RefCell<dyn advancedfx::campath::CampathChangedObserver>>;
@@ -937,7 +941,7 @@ impl Class for Campath {
                 }
                 let callback = Rc::<RefCell<CampathChangedCallback>>::new(RefCell::<CampathChangedCallback>::new(CampathChangedCallback::new(
                     inner.event_source.clone(),
-                    advancedfx::js::ContextRef::get_from_context(context)
+                    advancedfx::js::ContextRef::get_from_context_weak(context)
                 )));
                 let observer =  callback.clone() as Rc<RefCell<dyn advancedfx::campath::CampathChangedObserver>>;
                 inner.native.register(Rc::downgrade(&observer));                                    

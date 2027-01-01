@@ -15,6 +15,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -374,8 +375,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "usage: %s [flags] <in.dem> <out.dem>\n", os.Args[0])
 		flag.PrintDefaults()
 	}
+	check := flag.Bool("check", false, "only read <in.dem> to the end and report whether its data can be decoded; writes nothing")
 	flag.Parse()
-	if flag.NArg() != 2 {
+	if flag.NArg() != 2 && !(*check && flag.NArg() == 1) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -384,7 +386,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "FAILED:", err)
 		os.Exit(2)
 	}
-	if err := run(flag.Arg(0), flag.Arg(1), g, *verifyEvery); err != nil {
+	outPath := flag.Arg(1)
+	if *check {
+		outPath = ""
+	}
+	if err := run(flag.Arg(0), outPath, g, *verifyEvery); err != nil {
 		fmt.Fprintln(os.Stderr, "FAILED:", err)
 		// Exit 1 is a verdict on this demo: the game does not rebuild it until the demo or the
 		// helper changes. A read or write that failed may pass on a later try, so it exits 3.
@@ -403,65 +409,119 @@ type ioError struct{ err error }
 func (e ioError) Error() string { return e.err.Error() }
 func (e ioError) Unwrap() error { return e.err }
 
+// run writes the keyframed copy. With no outPath it only decodes the demo: a demo it cannot decode
+// is one CS2 stops on.
 func run(inPath, outPath string, g grid, verifyEvery int) (err error) {
+	checkOnly := outPath == ""
 	t0 := time.Now()
-	data, err := os.ReadFile(inPath)
-	if err != nil {
-		return ioError{err}
-	}
-	frames, err := readFrames(data)
-	if err != nil {
-		return err
-	}
 	if os.Getenv("KF_CENSUS") != "" {
+		data, rerr := os.ReadFile(inPath)
+		if rerr != nil {
+			return ioError{rerr}
+		}
+		frames, ferr := readFrames(data)
+		if ferr != nil {
+			return ferr
+		}
 		census(frames)
 		return nil
 	}
-	s := &state{ents: st2.NewParser(nil), tables: newStringTables(), valveDiffs: map[string]int{}}
-	st2.TraceField = os.Getenv("KF_TRACE")
-	// The copy streams to disk and only the header is patched at the end. Building the whole ~2x
-	// copy in memory first was most of the helper's peak.
-	file, err := os.Create(outPath)
+	inFile, err := os.Open(inPath)
 	if err != nil {
 		return ioError{err}
 	}
-	defer func() {
-		if cerr := file.Close(); err == nil && cerr != nil {
-			err = ioError{cerr}
+	defer inFile.Close()
+	var inSize int64
+	if st, serr := inFile.Stat(); serr == nil {
+		inSize = st.Size()
+		// The input is read while the output is written, so writing onto it would destroy the demo.
+		if dst, derr := os.Stat(outPath); derr == nil && os.SameFile(st, dst) {
+			return ioError{fmt.Errorf("the output is the input demo: %s", outPath)}
 		}
-		if err != nil {
-			os.Remove(outPath)
+	}
+	inBuf := bufio.NewReaderSize(inFile, 4<<20)
+	var origHeader [demHeaderSize]byte
+	if _, err := io.ReadFull(inBuf, origHeader[:]); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return fmt.Errorf("not a CS2 demo (PBDEMS2 header missing)")
 		}
-	}()
-	out := bufio.NewWriterSize(file, 4<<20)
-	written := 0
+		return ioError{err}
+	}
+	if string(origHeader[:8]) != "PBDEMS2\x00" {
+		return fmt.Errorf("not a CS2 demo (PBDEMS2 header missing)")
+	}
+	sr := streamFrameReader{r: inBuf, off: demHeaderSize}
+
+	s := &state{ents: st2.NewParser(nil), tables: newStringTables(), valveDiffs: map[string]int{}}
+	st2.TraceField = os.Getenv("KF_TRACE")
+	// Both input and output stream through 4 MiB buffers and only the 16-byte header is patched
+	// at the end, avoiding holding the whole input demo or ~2x output copy in memory.
+	var file *os.File
+	var out *bufio.Writer
+	if !checkOnly {
+		if file, err = os.Create(outPath); err != nil {
+			return ioError{err}
+		}
+		defer func() {
+			if cerr := file.Close(); err == nil && cerr != nil {
+				err = ioError{cerr}
+			}
+			if err != nil {
+				os.Remove(outPath)
+			}
+		}()
+		out = bufio.NewWriterSize(file, 4<<20)
+	}
+	var written int64
 	write := func(b []byte) error {
+		if checkOnly {
+			return nil
+		}
 		n, err := out.Write(b)
-		written += n
+		written += int64(n)
 		if err != nil {
 			return ioError{err}
 		}
 		return nil
 	}
-	if err := write(data[:demHeaderSize]); err != nil {
+	if err := write(origHeader[:]); err != nil {
 		return err
 	}
 	type insertion struct{ at, n int }
 	var inserts []insertion
 	made, verified, valveChecks := 0, 0, 0
-	for i, f := range frames {
-		st2.TraceTick = f.tick
-		if err := write(f.raw); err != nil {
-			return err
-		}
-		var payload []byte
-		switch f.cmd {
-		case demSendTables, demClassInfo, demStringTables, demPacket, demSignonPacket, demFullPacket:
-			if payload, err = f.payload(); err != nil {
+
+	// 1-frame lookahead with two reusable frame buffers so we can still skip emitting a keyframe
+	// when Valve's own DEM_FullPacket immediately follows at the same tick.
+	var cur, nxt frame
+	hasCur, err := sr.next(&cur)
+	if err != nil {
+		return err
+	}
+	var decBuf, encBuf, frameBuf []byte
+	for hasCur {
+		hasNext := false
+		if cur.cmd != demStop {
+			hasNext, err = sr.next(&nxt)
+			if err != nil {
 				return err
 			}
 		}
-		switch f.cmd {
+		st2.TraceTick = cur.tick
+		if err := write(cur.raw); err != nil {
+			return err
+		}
+		var payload []byte
+		switch cur.cmd {
+		case demSendTables, demClassInfo, demStringTables, demPacket, demSignonPacket, demFullPacket:
+			if payload, err = cur.payloadInto(decBuf); err != nil {
+				return err
+			}
+			if cur.compressed {
+				decBuf = payload
+			}
+		}
+		switch cur.cmd {
 		case demSendTables:
 			var m msg.CDemoSendTables
 			if err := proto.Unmarshal(payload, &m); err != nil {
@@ -491,54 +551,61 @@ func run(inPath, outPath string, g grid, verifyEvery int) (err error) {
 				return err
 			}
 			if err := s.onPacket(m.GetData(), false); err != nil {
-				return fmt.Errorf("tick %d: %v", f.tick, err)
+				return fmt.Errorf("tick %d: %v", cur.tick, err)
 			}
 		case demFullPacket:
 			var m msg.CDemoFullPacket
 			if err := proto.Unmarshal(payload, &m); err != nil {
 				return err
 			}
-			if s.haveFull {
+			if s.haveFull && !checkOnly {
 				if err := s.checkAgainstValve(&m); err != nil {
-					return fmt.Errorf("tick %d: %v", f.tick, err)
+					return fmt.Errorf("tick %d: %v", cur.tick, err)
 				}
 				valveChecks++
 			}
 		}
 		// A keyframe goes right after the tick's DEM_Packet, where Valve puts its own -- unless
 		// Valve's is the next frame.
-		if f.cmd != demPacket || !s.haveFull || f.tick == tickNone || !g.keyframeAt(int(f.tick)) {
-			continue
+		if !checkOnly && cur.cmd == demPacket && s.haveFull && cur.tick != tickNone && g.keyframeAt(int(cur.tick)) {
+			if !(hasNext && nxt.cmd == demFullPacket && nxt.tick == cur.tick) {
+				verify := verifyEvery > 0 && made%verifyEvery == 0
+				fpPayload, err := s.buildFullPacket(cur.tick, verify)
+				if err != nil {
+					return fmt.Errorf("keyframe at tick %d: %v", cur.tick, err)
+				}
+				frameBuf, encBuf = encodeFrameInto(encBuf, frameBuf, demFullPacket, cur.tick, fpPayload)
+				inserts = append(inserts, insertion{cur.off + len(cur.raw), len(frameBuf)})
+				if err := write(frameBuf); err != nil {
+					return err
+				}
+				made++
+				if verify {
+					verified++
+				}
+			}
 		}
-		if i+1 < len(frames) && frames[i+1].cmd == demFullPacket && frames[i+1].tick == f.tick {
-			continue
+		if cur.cmd == demStop {
+			break
 		}
-		verify := verifyEvery > 0 && made%verifyEvery == 0
-		payload, err := s.buildFullPacket(f.tick, verify)
-		if err != nil {
-			return fmt.Errorf("keyframe at tick %d: %v", f.tick, err)
-		}
-		fr := encodeFrame(demFullPacket, f.tick, payload)
-		inserts = append(inserts, insertion{f.off + len(f.raw), len(fr)})
-		if err := write(fr); err != nil {
-			return err
-		}
-		made++
-		if verify {
-			verified++
-		}
+		cur, nxt = nxt, cur
+		hasCur = hasNext
 	}
-	// FileInfo and SpawnGroups follow the Stop frame; the header points at them.
-	if len(frames) > 0 {
-		last := frames[len(frames)-1]
-		if err := write(data[last.off+len(last.raw):]); err != nil {
-			return err
-		}
+	if checkOnly {
+		fmt.Printf("check: every update can be decoded (%.1f MB in %.1fs)\n", float64(inSize)/1e6, time.Since(t0).Seconds())
+		return nil
+	}
+	// FileInfo and SpawnGroups follow the Stop frame; stream the remaining tail verbatim.
+	tailBuf := make([]byte, 256<<10)
+	copied, copyErr := io.CopyBuffer(out, inBuf, tailBuf)
+	written += copied
+	if copyErr != nil {
+		return ioError{copyErr}
 	}
 	if err := out.Flush(); err != nil {
 		return ioError{err}
 	}
-	header := append([]byte(nil), data[:demHeaderSize]...)
+	header := append([]byte(nil), origHeader[:]...)
 	patchHeader(header, func(old int) int {
 		n := old
 		for _, in := range inserts {
@@ -554,7 +621,7 @@ func run(inPath, outPath string, g grid, verifyEvery int) (err error) {
 	fmt.Printf("keyframes: %d written %s (%d re-decoded and matched)\n", made, g.describe(), verified)
 	fmt.Printf("valve: %d full packets checked, same entities, %d of %d fields differ, plus %d scoreboard or stale-time fields (client-held stale values, listed below)\n",
 		valveChecks, s.valveDiffering, s.valveFields, s.valveExplained)
-	fmt.Printf("size: %.1f MB -> %.1f MB in %.1fs\n", float64(len(data))/1e6, float64(written)/1e6, time.Since(t0).Seconds())
+	fmt.Printf("size: %.1f MB -> %.1f MB in %.1fs\n", float64(inSize)/1e6, float64(written)/1e6, time.Since(t0).Seconds())
 	keys := make([]string, 0, len(s.valveDiffs))
 	for k := range s.valveDiffs {
 		keys = append(keys, k)

@@ -27,5 +27,13 @@ float TimelineHeight(TimelineMode mode);
 // ui.timelineExpanded; in Expanded mode one that clears it.
 void Timeline(PanelCtx& c, const Rect& area, TimelineMode mode);
 
+// Which keys are the timeline's own right now (ShellState::timelineKeys), so the host does not also give
+// them to the game: Undo while the Camera workspace is up, All while the pointer is over the timeline
+// or the last click landed in it.
+enum : int { kTimelineKeysNone = 0, kTimelineKeysUndo, kTimelineKeysAll };
+// Whether a press belongs to the timeline at that level. key is an ImGuiKey. Any thread. The director
+// keys (place a key, play, ...) come first where the user has put one on the same key: the caller asks.
+bool TimelineTakesKey(int level, int key, bool ctrl, bool alt);
+
 } // namespace Ui
 } // namespace Filmmaker

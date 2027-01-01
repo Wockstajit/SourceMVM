@@ -14,9 +14,13 @@ namespace Filmmaker {
 namespace {
 
 bool HasDemExtension(const fs::path& p) {
-	std::wstring ext = p.extension().wstring();
-	std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t c) { return towlower(c); });
-	return ext == L".dem";
+	const std::wstring& s = p.native();
+	const size_t n = s.size();
+	if (n < 4) return false;
+	return s[n - 4] == L'.'
+		&& (s[n - 3] == L'd' || s[n - 3] == L'D')
+		&& (s[n - 2] == L'e' || s[n - 2] == L'E')
+		&& (s[n - 1] == L'm' || s[n - 1] == L'M');
 }
 
 std::wstring KeyFor(const fs::path& p) {
@@ -25,11 +29,24 @@ std::wstring KeyFor(const fs::path& p) {
 	return s;
 }
 
+// A folder's key for the skip list: lower case, backslash separators, no trailing separator.
+std::wstring FolderKey(const fs::path& p) {
+	std::wstring s = KeyFor(p.lexically_normal());
+	std::replace(s.begin(), s.end(), L'/', L'\\');
+	while (s.size() > 1 && s.back() == L'\\')
+		s.pop_back();
+	return s;
+}
+
 } // namespace
 
-std::vector<std::wstring> DemoScanner::Scan(const std::vector<std::wstring>& roots, const std::atomic<bool>& cancel) {
+std::vector<std::wstring> DemoScanner::Scan(const std::vector<std::wstring>& roots, const std::atomic<bool>& cancel,
+	const std::vector<std::wstring>& skip) {
 	std::vector<std::wstring> found;
 	std::unordered_set<std::wstring> seen;
+	std::unordered_set<std::wstring> skipped;
+	for (const auto& folder : skip)
+		skipped.insert(FolderKey(fs::path(folder)));
 
 	for (const auto& root : roots) {
 		if (cancel.load())
@@ -54,7 +71,8 @@ std::vector<std::wstring> DemoScanner::Scan(const std::vector<std::wstring>& roo
 			// Generated copies are not demos: skip leftover "repaired\" folders and the source_mvm
 			// project copies (repaired.dem, keyframed.dem -- those sit next to project.mvm).
 			if (entry.is_directory(statEc)) {
-				if (IsLegacyRepairedFolderName(entry.path().filename().wstring())) {
+				if (IsLegacyRepairedFolderName(entry.path().filename().wstring())
+					|| (!skipped.empty() && skipped.count(FolderKey(entry.path())))) {
 					it.disable_recursion_pending();
 				}
 				continue;

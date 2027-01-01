@@ -36,6 +36,7 @@
 // in the .cpp for the full note.
 
 #include <cstdint>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -68,6 +69,8 @@ struct CamPathShakeSetting {
 // Main-thread pump: follows the active demo (load/save its project.mvm section), follows keyframe retimes,
 // and drops settings whose keyframe no longer exists. Called from Filmmaker::RunMainThreadFrame.
 void CamPathShake_RunFrame();
+// Flush any pending debounced project.mvm write immediately (called on demo switch / shutdown).
+void CamPathShake_Flush();
 
 // --- shake tracks --------------------------------------------------------------------------
 //
@@ -78,6 +81,11 @@ void CamPathShake_RunFrame();
 // -- the same style ramps to it, any other hands over, a STOP ends it -- or to the end of the
 // shot. Keys are addressed by TICK here; the console also takes the path's marker index.
 CamPathShakeSetting CamPathShake_GetAt(int owner, int tick);
+// The path's whole track, for the camera path's undo steps (CameraPath::CurveUndoState): a step holds the
+// camera keys and their shakes. Restore goes right after the camera keys were put back.
+using CamPathShakeTrack = std::map<int, CamPathShakeSetting>;
+const CamPathShakeTrack& CamPathShake_PathTrack();
+void CamPathShake_RestorePathTrack(const CamPathShakeTrack& track);
 // style -1 removes the key; kCamPathShakeStop writes a stop. A path key must sit on a camera key.
 bool CamPathShake_SetAt(int owner, int tick, const CamPathShakeSetting& s);
 void CamPathShake_ClearTrack(int owner);
@@ -91,9 +99,6 @@ CamPathShakeSetting CamPathShake_Get(int markerIndex);
 void CamPathShake_Set(int markerIndex, const CamPathShakeSetting& s);
 void CamPathShake_Clear(int markerIndex);
 void CamPathShake_ClearAll();
-// A practice session begins or ends: drop the shakes in memory without saving them and read the
-// playing demo's project again on the next frame (CameraPath::ReloadProject).
-void CamPathShake_ReloadProject();
 int  CamPathShake_Count();          // how many keyframes currently carry a shake
 // Copy one keyframe's shake onto EVERY keyframe. Returns how many were written. The usual way to
 // shake a whole shot: dial one keyframe in, then push it across instead of repeating the edit.

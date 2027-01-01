@@ -35,6 +35,14 @@ let blenderExporting = false;
 let exportCancelFile = '';
 let updateService = null;
 let cachedSteamInstallPath = null;
+// PIDs last confirmed as cs2.exe by findCs2Processes(). Checking a live PID in-process avoids
+// spawning tasklist.exe every 5 s while the updater waits for CS2 to exit.
+const OBSERVED_PID_REVERIFY_MS = 120000;
+let observedCs2Pids = [];
+let observedCs2VerifiedAt = 0;
+const CS2_WATCH_INTERVAL_MS = 3000;
+let cs2WatchTimer = null;
+let cs2WatchActive = false;
 // What closing the window would cut short, besides a launch or an export: installs the user
 // started (installsRunning) and the runtime install a start or update check runs (payloadBusy).
 let installsRunning = 0;
@@ -462,6 +470,15 @@ async function pathSize(target, measured) {
   if (!stat.isDirectory()) return stat.size;
   let total = 0;
   const pending = [target];
+  const filesToStat = [];
+  const flushStats = async () => {
+    if (!filesToStat.length) return;
+    const batch = filesToStat.splice(0, filesToStat.length);
+    const sizes = await Promise.all(batch.map(async (file) => {
+      try { return (await fs.promises.stat(file)).size; } catch { return 0; }
+    }));
+    for (const size of sizes) total += size;
+  };
   while (pending.length) {
     const directory = pending.pop();
     let entries = [];
@@ -473,10 +490,12 @@ async function pathSize(target, measured) {
       if (measured.has(full)) total += measured.get(full);
       else if (entry.isDirectory()) pending.push(full);
       else {
-        try { total += (await fs.promises.stat(full)).size; } catch { /* vanished mid-walk */ }
+        filesToStat.push(full);
+        if (filesToStat.length >= 32) await flushStats();
       }
     }
   }
+  await flushStats();
   return total;
 }
 
@@ -572,11 +591,41 @@ function showOpenDialog(options) {
     : dialog.showOpenDialog(options);
 }
 
+function liveObservedCs2Pids() {
+  const alive = [];
+  if (isProcessRunning(launchedCs2ProcessId)) alive.push(launchedCs2ProcessId);
+  for (const pid of observedCs2Pids) {
+    if (pid && !alive.includes(pid) && isProcessRunning(pid)) alive.push(pid);
+  }
+  observedCs2Pids = alive.filter((pid) => pid !== launchedCs2ProcessId);
+  return alive;
+}
+
+async function probeCs2Processes({ useCache = false } = {}) {
+  if (useCache) {
+    if (isProcessRunning(launchedCs2ProcessId)) return { ids: [launchedCs2ProcessId] };
+    if (observedCs2Pids.length && Date.now() - observedCs2VerifiedAt < OBSERVED_PID_REVERIFY_MS) {
+      const alive = liveObservedCs2Pids();
+      if (alive.length) return { ids: alive };
+    }
+  }
+  const found = await findCs2Processes();
+  if (Array.isArray(found.ids)) {
+    observedCs2Pids = [...new Set(found.ids.filter((pid) => Number.isInteger(pid) && pid > 0))];
+    observedCs2VerifiedAt = Date.now();
+  }
+  return found;
+}
+
 async function checkCs2InstallBlocker() {
+  const launchedPid = isProcessRunning(launchedCs2ProcessId) ? launchedCs2ProcessId : 0;
+  if (launchInProgress || launchedPid) {
+    return installBlocker({ launching: launchInProgress, launchedPid, found: {} });
+  }
   return installBlocker({
-    launching: launchInProgress,
-    launchedPid: isProcessRunning(launchedCs2ProcessId) ? launchedCs2ProcessId : 0,
-    found: launchInProgress ? {} : await findCs2Processes(),
+    launching: false,
+    launchedPid: 0,
+    found: await probeCs2Processes(),
   });
 }
 
@@ -704,7 +753,7 @@ function configureUpdater() {
     automaticUpdates: () => Boolean(settings && settings.autoUpdate),
     log: message => console.warn(message),
     canInstall: checkCs2InstallBlocker,
-    isGameRunning: async () => ((await findCs2Processes()).ids?.length || 0) > 0,
+    isGameRunning: async () => ((await probeCs2Processes({ useCache: true })).ids?.length || 0) > 0,
     loadReleases: async () => {
       const url = `https://api.github.com/repos/${runtimePayload.RELEASE_OWNER}/${runtimePayload.RELEASE_REPO}/releases?per_page=20`;
       const response = await net.fetch(url, { signal: AbortSignal.timeout(15000), headers: {
@@ -767,8 +816,54 @@ function configureUpdater() {
 // Startup to the main menu fits well inside this; a later exit is the user quitting.
 const STARTUP_WATCH_MS = 30000;
 
+function stopCs2Watch() {
+  cs2WatchActive = false;
+  if (cs2WatchTimer !== null) {
+    clearTimeout(cs2WatchTimer);
+    cs2WatchTimer = null;
+  }
+}
+
+function scheduleCs2Watch() {
+  if (!cs2WatchActive || cs2WatchTimer !== null) return;
+  cs2WatchTimer = setTimeout(() => {
+    cs2WatchTimer = null;
+    checkLaunchedCs2State();
+  }, CS2_WATCH_INTERVAL_MS);
+  if (typeof cs2WatchTimer.unref === 'function') cs2WatchTimer.unref();
+}
+
+function checkLaunchedCs2State() {
+  if (!cs2WatchActive) return;
+  if (startupWatchPending || isProcessRunning(launchedCs2ProcessId)) {
+    if (!startupWatchPending) scheduleCs2Watch();
+    return;
+  }
+  stopCs2Watch();
+  sendToWindow('cs2:state-changed', { running: false });
+}
+
+function startCs2Watch() {
+  stopCs2Watch();
+  if (!launchedCs2ProcessId && !startupWatchPending) return;
+  cs2WatchActive = true;
+  // Wait for hostExited before starting the periodic check: startupWatchPending keeps the running
+  // state alive until the startup watch finishes anyway.
+  if (!startupWatchPending) scheduleCs2Watch();
+}
+
+function refreshCs2WatchNow() {
+  if (!cs2WatchActive) return;
+  if (cs2WatchTimer !== null) {
+    clearTimeout(cs2WatchTimer);
+    cs2WatchTimer = null;
+  }
+  checkLaunchedCs2State();
+}
+
 function reportStartupExit(message, processId) {
   if (launchedCs2ProcessId === processId) launchedCs2ProcessId = 0;
+  stopCs2Watch();
   sendToWindow('cs2-startup-exit', { message });
 }
 
@@ -862,7 +957,11 @@ async function launchWithSettings(current, commandLineOverride, extraEnv = [], w
   // CS2 stops answering as "running" while it tears down, before the host's wait returns its exit
   // code. Holding the running state until then keeps READY from flashing ahead of the error.
   startupWatchPending = true;
-  result.hostExited.then(() => { startupWatchPending = false; });
+  if (watchStartup && typeof startCs2Watch === 'function') startCs2Watch();
+  result.hostExited.then(() => {
+    startupWatchPending = false;
+    if (typeof checkLaunchedCs2State === 'function') checkLaunchedCs2State();
+  });
   return { ok: result.ok, output: result.output, processId: result.processId };
 }
 
@@ -897,7 +996,11 @@ function createWindow() {
   } else {
     mainWindow.loadFile(path.join(__dirname, '..', 'renderer-dist', 'index.html'));
   }
+  mainWindow.on('focus', refreshCs2WatchNow);
+  mainWindow.on('restore', refreshCs2WatchNow);
+  mainWindow.on('show', refreshCs2WatchNow);
   mainWindow.on('closed', () => {
+    stopCs2Watch();
     mainWindow = null;
   });
   guardWindowClose(mainWindow);
@@ -1055,7 +1158,7 @@ function registerIpc() {
     });
     return result.canceled ? '' : result.filePaths[0];
   });
-  ipcMain.handle('dlss:status', () => dlssTool.status(settings && settings.cs2Exe));
+  ipcMain.handle('dlss:status', (_event, options) => dlssTool.status(settings && settings.cs2Exe, options));
   // The GPU and the runtime it gets (RTX 50 -> NVIDIA original, RTX 20/30/40 -> compatible).
   ipcMain.handle('dlss:detect', () => dlssTool.detectVariant());
   ipcMain.handle('dlss:choose-payload', async () => {

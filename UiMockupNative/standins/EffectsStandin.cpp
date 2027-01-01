@@ -129,15 +129,14 @@ int WarpMode(const std::string& word) {
 bool WarpSet(M::WorldWarp& w, const std::string& k, float v) {
 	struct Key { const char* name; float M::WorldWarp::* member; float lo, hi; };
 	static const Key keys[] = {
-		{ "planetScale", &M::WorldWarp::planetScale, 0.25f, 3.0f }, { "planetSpin", &M::WorldWarp::planetSpin, -180, 180 },
-		{ "planetTilt", &M::WorldWarp::planetTilt, -60, 60 }, { "planetConformal", &M::WorldWarp::planetConformal, 0, 1 },
-		{ "planetRimSoftness", &M::WorldWarp::planetRimSoftness, 0, 1 }, { "horizonBend", &M::WorldWarp::horizonBend, -2.5f, 2.5f },
+		{ "planetRadius", &M::WorldWarp::planetRadius, 300, 4000 }, { "planetFlatRadius", &M::WorldWarp::planetFlatRadius, 0, 1500 },
+		{ "horizonBend", &M::WorldWarp::horizonBend, -2.5f, 2.5f },
 		{ "horizonFlatRadius", &M::WorldWarp::horizonFlatRadius, 0, 2500 }, { "horizonCurve", &M::WorldWarp::horizonCurve, 1.1f, 3.5f },
 		{ "waveHeight", &M::WorldWarp::waveHeight, 0, 600 }, { "waveLength", &M::WorldWarp::waveLength, 64, 4000 },
 		{ "waveSpeed", &M::WorldWarp::waveSpeed, -20, 20 }, { "waveDirection", &M::WorldWarp::waveDirection, 0, 360 },
 		{ "waveFlatRadius", &M::WorldWarp::waveFlatRadius, 0, 1500 }, { "foldAngle", &M::WorldWarp::foldAngle, -180, 180 },
 		{ "foldAxisYaw", &M::WorldWarp::foldAxisYaw, 0, 360 }, { "foldOffset", &M::WorldWarp::foldOffset, -2500, 2500 },
-		{ "foldSoftness", &M::WorldWarp::foldSoftness, 0, 1000 },
+		{ "foldSoftness", &M::WorldWarp::foldSoftness, 0, 2000 },
 	};
 	if (k == "waveRadial") { w.waveRadial = v > 0.5f; return true; }
 	if (k == "foldFlipSide") { w.foldFlipSide = v > 0.5f; return true; }

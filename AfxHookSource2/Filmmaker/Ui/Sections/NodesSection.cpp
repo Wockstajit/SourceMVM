@@ -16,6 +16,9 @@
 #include "EffectsButtonRow.h"
 #include "NodesGraph.h"
 
+#include <algorithm>
+#include <cmath>
+
 namespace Filmmaker {
 namespace Ui {
 
@@ -137,7 +140,11 @@ public:
 		col.Gap(4.0f);
 		ListCaption(col, T("Graph nodes"));
 		const int sel = NodesGraph::SelectedId(m);
+		const float clipMinY = dl->GetClipRectMin().y;
+		const float clipMaxY = dl->GetClipRectMax().y;
 		for (const Node& n : m.nodes) {
+			const Rect rowR = col.Take(Metric::ListRowH, true);
+			if (rowR.max.y < clipMinY || rowR.min.y > clipMaxY) continue;
 			const std::string meta = std::string(TagOf(n)) + " \xC2\xB7 " + TypeName(n);
 			bool on = n.enabled;
 			bool toggled = false;
@@ -151,7 +158,7 @@ public:
 			spec.switchOn = &on;
 			spec.switchChanged = &toggled;
 			ImGui::PushID(n.id);
-			const bool clicked = ListRow("node", col.Take(Metric::ListRowH, true), spec);
+			const bool clicked = ListRow("node", rowR, spec);
 			ImGui::PopID();
 			if (clicked && n.id != sel) c.act.Run("mirv_filmmaker nodes select %d", n.id);
 			if (toggled) c.act.Run("mirv_filmmaker nodes enable %d %d", n.id, n.enabled ? 0 : 1);
@@ -308,13 +315,15 @@ private:
 
 		const float scroll = BeginScroll("addbox", inner);
 		const float right = inner.max.x - (contentH > inner.H() + 1.0f ? S(10.0f) : 0.0f);
-		for (size_t i = 0; i < rows.size(); ++i) {
+		const int rn = (int)rows.size();
+		const int first = std::max(0, (int)std::floor(scroll / rowH));
+		const int last = std::min(rn, std::max(0, (int)std::ceil((scroll + inner.H()) / rowH)));
+		for (int i = first; i < last; ++i) {
 			const float y = inner.min.y - scroll + rowH * (float)i;
 			const Rect r(inner.min.x, y, right, y + rowH);
-			if (r.max.y < inner.min.y || r.min.y > inner.max.y) continue;
-			const AddRow& row = rows[i];
+			const AddRow& row = rows[(size_t)i];
 			bool hovered = false;
-			ImGui::PushID((int)i);
+			ImGui::PushID(i);
 			if (!row.type) {
 				// A category head: the fold arrow, the name, and how many types it holds.
 				bool& openRef = CatOpen(c, row.cat);

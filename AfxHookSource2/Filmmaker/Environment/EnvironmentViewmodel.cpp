@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "EnvironmentViewmodel.h"
+#include "EnvironmentFoliage.h"
 #include "EnvironmentShaderCompiler.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Render/RenderSceneCapture.h"
@@ -22,7 +23,9 @@ bool sceneCopyPending = false;
 int sceneFrameIndex = -1;
 ComPtr<ID3D11Texture2D> beforeDepth,sourceDepth;
 ComPtr<ID3D11ShaderResourceView> beforeSrv;
-bool wanted=false,captured=false;
+bool wanted=false,nextWanted=false,captured=false,scaled=false;
+unsigned idleFrames=0;
+constexpr unsigned kIdleReleaseFrames=60;
 struct Probe {
     ComPtr<ID3D11DeviceContext> commands;
     ComPtr<ID3D11ComputeShader> shader;
@@ -35,11 +38,8 @@ struct Probe {
 void NoteViewmodelShader(ID3D11VertexShader *shader,const void *code,size_t bytes){
     const char *name="g_matProjectionToWorld",*first=static_cast<const char*>(code);
     if(!shader||!code||std::search(first,first+bytes,name,name+strlen(name))==first+bytes)return;
-    static HMODULE library=EnvironmentShaderCompiler();
-    using Reflect=HRESULT(WINAPI*)(LPCVOID,SIZE_T,REFIID,void**);
-    auto reflect=library?reinterpret_cast<Reflect>(GetProcAddress(library,"D3DReflect")):nullptr;
     ComPtr<ID3D11ShaderReflection> r;
-    if(!reflect||FAILED(reflect(code,bytes,__uuidof(ID3D11ShaderReflection),&r)))return;
+    if(FAILED(ReflectVertexShaderCached(code,bytes,&r)))return;
     const char *buffer="PerViewConstantBuffer_t";
     auto cb=r->GetConstantBufferByName(buffer);D3D11_SHADER_INPUT_BIND_DESC binding{};
     if(!cb||FAILED(r->GetResourceBindingDescByName(buffer,&binding))||binding.Type!=D3D_SIT_CBUFFER)return;
@@ -82,7 +82,11 @@ void ObserveViewmodel(ID3D11DeviceContext *ctx){
     ComPtr<ID3D11Resource> resource;dsv->GetResource(&resource);
     ComPtr<ID3D11Texture2D> texture;if(FAILED(resource.As(&texture)))return;
     D3D11_TEXTURE2D_DESC td{};texture->GetDesc(&td);
-    if(td.Width!=UINT(vp.Width)||td.Height!=UINT(vp.Height)||td.ArraySize!=1||td.MipLevels!=1)return;
+    // Below 100% render scale (FSR) the weapon, like the world, is drawn into the top left part of the
+    // texture. The whole texture is kept, and the shader reads it where it reads the scene's depth.
+    if(vp.TopLeftX!=0||vp.TopLeftY!=0||UINT(vp.Width)>td.Width||UINT(vp.Height)>td.Height||
+       std::abs(vp.Width/td.Width-vp.Height/td.Height)>.02f||td.ArraySize!=1||td.MipLevels!=1)return;
+    scaled=td.Width!=UINT(vp.Width)||td.Height!=UINT(vp.Height);
     DXGI_FORMAT view=td.Format==DXGI_FORMAT_R32_TYPELESS||td.Format==DXGI_FORMAT_D32_FLOAT?DXGI_FORMAT_R32_FLOAT:
         td.Format==DXGI_FORMAT_R24G8_TYPELESS||td.Format==DXGI_FORMAT_D24_UNORM_S8_UINT?DXGI_FORMAT_R24_UNORM_X8_TYPELESS:DXGI_FORMAT_UNKNOWN;
     if(view==DXGI_FORMAT_UNKNOWN)return;
@@ -109,10 +113,24 @@ void ObserveViewmodel(ID3D11DeviceContext *ctx){
             MvmDebugLog_LinefAlways("environment.viewmodel","captured=1 size=%ux%u samples=%u depthMax=0.1 inverseOffset=64 cameraOffset=384 slot=%u",td.Width,td.Height,td.SampleDesc.Count,slot);}}
 }
 void NextViewmodelFrame(){
+    // Frame-scope viewmodel capture so disabling Environment immediately stops full-res MSAA
+    // depth copies and releases the private copy targets after brief idle.
+    wanted=nextWanted;
+    nextWanted=false;
     captured=false;
-    if(!sceneCopyPending)return;
+    if(wanted){
+        idleFrames=0;
+    }else if(++idleFrames==kIdleReleaseFrames){
+        projection.Reset();beforeDepth.Reset();beforeSrv.Reset();sourceDepth.Reset();probe=Probe{};
+    }
+    if(!sceneCopyPending){
+        if(!RenderSceneCapture_WantsProjection()&&(sceneReadback||sceneContext)){
+            sceneReadback.Reset();sceneContext.Reset();
+        }
+        return;
+    }
     sceneCopyPending=false;
-    if(!RenderSceneCapture_WantsProjection())return;
+    if(!RenderSceneCapture_WantsProjection()){sceneReadback.Reset();sceneContext.Reset();return;}
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if(SUCCEEDED(sceneContext->Map(sceneReadback.Get(),0,D3D11_MAP_READ,0,&mapped))){
         const float *values=static_cast<const float*>(mapped.pData);
@@ -121,11 +139,11 @@ void NextViewmodelFrame(){
     }
 }
 void ResetViewmodel(){
-    wanted=captured=false;projection.Reset();beforeDepth.Reset();beforeSrv.Reset();sourceDepth.Reset();probe=Probe{};
+    wanted=nextWanted=captured=false;idleFrames=0;projection.Reset();beforeDepth.Reset();beforeSrv.Reset();sourceDepth.Reset();probe=Probe{};
     sceneCopyPending=false;sceneReadback.Reset();sceneContext.Reset();
 }
 bool BindViewmodel(ID3D11DeviceContext *ctx,ID3D11Texture2D *depth){
-    wanted=true;bool valid=captured&&depth==sourceDepth.Get();
+    wanted=nextWanted=true;idleFrames=0;bool valid=captured&&depth==sourceDepth.Get();
     auto cb=valid?projection.Get():nullptr;auto srv=valid?beforeSrv.Get():nullptr;
     ctx->PSSetConstantBuffers(7,1,&cb);ctx->PSSetShaderResources(17,1,&srv);return valid;
 }
@@ -147,7 +165,8 @@ void ProbeViewmodel(ID3D11DeviceContext *immediate,ID3D11Texture2D *depth,float 
         }
         return;
     }
-    auto now=GetTickCount64();if(now-probe.last<3000||!captured||depth!=sourceDepth.Get())return;probe.last=now;
+    // (The probe reads the whole texture as the picture, which it is only at 100% render scale.)
+    auto now=GetTickCount64();if(now-probe.last<3000||!captured||scaled||depth!=sourceDepth.Get())return;probe.last=now;
     ComPtr<ID3D11Device> device;immediate->GetDevice(&device);D3D11_TEXTURE2D_DESC td{};depth->GetDesc(&td);
     if(!probe.shader||probe.samples!=td.SampleDesc.Count){
         probe=Probe{};probe.last=now;probe.samples=td.SampleDesc.Count;

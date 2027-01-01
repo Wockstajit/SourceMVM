@@ -26,8 +26,11 @@
 
 namespace Filmmaker {
 
-MvmCommandTrace::MvmCommandTrace(advancedfx::ICommandArgs* args)
-	: m_sub(args && args->ArgC() >= 2 ? args->ArgV(1) : "") {
+MvmCommandTrace::MvmCommandTrace(advancedfx::ICommandArgs* args) {
+	if (!Filmmaker::MvmDebugLog_Active())
+		return;
+	if (args && args->ArgC() >= 2 && args->ArgV(1))
+		m_sub = args->ArgV(1);
 	Filmmaker::MvmDebugLog_Command(args);
 }
 

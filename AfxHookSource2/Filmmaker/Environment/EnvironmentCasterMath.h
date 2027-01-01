@@ -1,7 +1,13 @@
 #pragma once
 #include "EnvironmentMath.h"
 #include "../MapData/MapCasterLimits.h"
+#include <algorithm>
+#include <cstdint>
 #include <istream>
+#include <initializer_list>
+#include <memory>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 #include <string>
 #include <cstring>
@@ -13,10 +19,55 @@ struct CasterAnimation {
     float sway[4]{0,0,1,1}, flutter[4]{0,0,1,1};
     bool Active() const { return sway[0]>0 || flutter[0]>0; }
 };
+// Read-shared cutout alpha mask storage: batches referencing identical alpha textures share one
+// immutable backing buffer in RAM (saving ~200+ MiB on dense foliage maps) while remaining
+// drop-in source-compatible with `const std::vector<unsigned char>&` consumers and test literals.
+class SharedAlphaMask {
+    std::shared_ptr<const std::vector<unsigned char>> storage;
+    static const std::vector<unsigned char> &Empty() {
+        static const std::vector<unsigned char> empty;
+        return empty;
+    }
+    const std::vector<unsigned char> &Ref() const { return storage ? *storage : Empty(); }
+public:
+    using value_type = unsigned char;
+    using const_iterator = std::vector<unsigned char>::const_iterator;
+    SharedAlphaMask() = default;
+    SharedAlphaMask(std::initializer_list<unsigned char> init)
+        : storage(init.size() ? std::make_shared<std::vector<unsigned char>>(init) : nullptr) {}
+    SharedAlphaMask(std::vector<unsigned char> pixels)
+        : storage(pixels.empty() ? nullptr : std::make_shared<std::vector<unsigned char>>(std::move(pixels))) {}
+    static SharedAlphaMask FromShared(std::shared_ptr<const std::vector<unsigned char>> shared) {
+        SharedAlphaMask mask;
+        mask.storage = std::move(shared);
+        return mask;
+    }
+    SharedAlphaMask &operator=(std::initializer_list<unsigned char> init) {
+        storage = init.size() ? std::make_shared<std::vector<unsigned char>>(init) : nullptr;
+        return *this;
+    }
+    operator const std::vector<unsigned char> &() const { return Ref(); }
+    const std::vector<unsigned char> &Vector() const { return Ref(); }
+    const std::shared_ptr<const std::vector<unsigned char>> &Shared() const { return storage; }
+    const unsigned char *data() const { return Ref().data(); }
+    size_t size() const { return Ref().size(); }
+    bool empty() const { return !storage || storage->empty(); }
+    const_iterator begin() const { return Ref().begin(); }
+    const_iterator end() const { return Ref().end(); }
+    const_iterator cbegin() const { return Ref().cbegin(); }
+    const_iterator cend() const { return Ref().cend(); }
+    unsigned char operator[](size_t i) const { return Ref()[i]; }
+    void clear() { storage.reset(); }
+    bool operator==(const SharedAlphaMask &other) const { return storage == other.storage || Ref() == other.Ref(); }
+    bool operator!=(const SharedAlphaMask &other) const { return !(*this == other); }
+    bool operator==(const std::vector<unsigned char> &other) const { return Ref() == other; }
+    bool operator!=(const std::vector<unsigned char> &other) const { return Ref() != other; }
+};
 struct CutoutCaster {
     std::vector<CasterVertex> vertices;
     std::vector<uint32_t> indices;
-    std::vector<unsigned char> alpha;
+    SharedAlphaMask alpha;
+    uint32_t alphaIndex=0; // index into VisualCasters::alphaMasks when loaded via ReadVisualCasters
     uint32_t width=0, height=0;
     float cutoff=.5f;
     CasterAnimation animation;
@@ -35,6 +86,7 @@ struct StainedGlass {
 };
 struct VisualCasters {
     std::vector<CutoutCaster> batches;
+    std::vector<std::shared_ptr<const std::vector<unsigned char>>> alphaMasks; // deduplicated backing masks
     std::vector<StainedGlass> glass;
     bool renderGeometry=false;
     std::vector<Vec3> rigidPositions;
@@ -47,6 +99,25 @@ inline bool ReadVisualCasters(std::istream &in, VisualCasters &out, std::string 
     VisualCasters result;
     auto fail=[&](const char *message){error=message;return false;};
     auto read=[&](void *p,size_t n){in.read(static_cast<char*>(p),n);return bool(in);};
+    auto hashAlpha=[](uint32_t width, uint32_t height, const std::vector<unsigned char> &pixels) {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+        mix((uint64_t(width) << 32) | height);
+        const unsigned char *p = pixels.data();
+        const size_t n = pixels.size();
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            uint64_t word = 0;
+            std::memcpy(&word, p + i, 8);
+            mix(word);
+        }
+        if (i < n) {
+            uint64_t tail = 0;
+            std::memcpy(&tail, p + i, n - i);
+            mix(tail ^ (uint64_t(n - i) << 56));
+        }
+        return h;
+    };
     char magic[8];uint32_t count=0;
     // Only version 7 (render geometry, material albedo, stained glass, water surfaces). Older packs
     // are rebuilt by map preparation, never read with a guessed reflectance or missing water.
@@ -71,6 +142,10 @@ inline bool ReadVisualCasters(std::istream &in, VisualCasters &out, std::string 
         }
         for(auto i:result.rigidIndices)if(i>=nv)return fail("Invalid rigid render index");
     }
+    result.batches.reserve(count);
+    std::vector<unsigned char> alphaScratch;
+    std::vector<std::pair<uint32_t,uint32_t>> alphaDims;
+    std::unordered_map<uint64_t,std::vector<uint32_t>> alphaBuckets;
     for(uint32_t b=0;b<count;++b){
         CutoutCaster c;uint32_t nv=0,ni=0;
         if(!read(&nv,4)||!read(&ni,4)||!read(&c.width,4)||!read(&c.height,4)||!read(&c.cutoff,4)||
@@ -84,11 +159,29 @@ inline bool ReadVisualCasters(std::istream &in, VisualCasters &out, std::string 
         for(auto values:{c.animation.sway,c.animation.flutter})
             for(int i=0;i<4;++i)if(!std::isfinite(values[i])||values[i]<0||values[i]>100)
                 return fail("Invalid caster animation");
-        bytes+=uint64_t(nv)*sizeof(CasterVertex)+uint64_t(ni)*4+uint64_t(c.width)*c.height;
+        const size_t alphaSize=size_t(c.width)*c.height;
+        bytes+=uint64_t(nv)*sizeof(CasterVertex)+uint64_t(ni)*4+uint64_t(alphaSize);
         if(bytes>MapData::kVisualCasterMemoryLimit)return fail("Visual caster cache exceeds memory limit");
-        c.vertices.resize(nv);c.indices.resize(ni);c.alpha.resize(size_t(c.width)*c.height);
-        if(!read(c.vertices.data(),nv*sizeof(CasterVertex))||!read(c.indices.data(),ni*4)||!read(c.alpha.data(),c.alpha.size()))
+        c.vertices.resize(nv);c.indices.resize(ni);alphaScratch.resize(alphaSize);
+        if(!read(c.vertices.data(),nv*sizeof(CasterVertex))||!read(c.indices.data(),ni*4)||!read(alphaScratch.data(),alphaSize))
             return fail("Truncated visual caster cache");
+        const uint64_t fp=hashAlpha(c.width,c.height,alphaScratch);
+        auto &bucket=alphaBuckets[fp];
+        uint32_t matched=UINT32_MAX;
+        for(uint32_t idx:bucket){
+            if(alphaDims[idx].first==c.width&&alphaDims[idx].second==c.height&&*result.alphaMasks[idx]==alphaScratch){
+                matched=idx;
+                break;
+            }
+        }
+        if(matched==UINT32_MAX){
+            matched=uint32_t(result.alphaMasks.size());
+            result.alphaMasks.push_back(std::make_shared<std::vector<unsigned char>>(alphaScratch));
+            alphaDims.push_back({c.width,c.height});
+            bucket.push_back(matched);
+        }
+        c.alphaIndex=matched;
+        c.alpha=SharedAlphaMask::FromShared(result.alphaMasks[matched]);
         for(const auto &v:c.vertices){
             const auto p=v.position;
             if(!Finite(p)||std::abs(p.x)>100000||std::abs(p.y)>100000||std::abs(p.z)>100000||
@@ -102,8 +195,10 @@ inline bool ReadVisualCasters(std::istream &in, VisualCasters &out, std::string 
         for(auto i:c.indices)if(i>=nv)return fail("Invalid visual caster index");
         result.batches.push_back(std::move(c));
     }
+    alphaScratch={};
     uint32_t glassCount=0;
     if(!read(&glassCount,4)||glassCount>256)return fail("Invalid stained glass count");
+    result.glass.reserve(glassCount);
     for(uint32_t g=0;g<glassCount;++g){
         StainedGlass glass;uint32_t nv=0,ni=0;
         if(!read(&nv,4)||!read(&ni,4)||!read(&glass.width,4)||!read(&glass.height,4)||nv<3||nv>2000000||ni<3||ni>6000000||ni%3||

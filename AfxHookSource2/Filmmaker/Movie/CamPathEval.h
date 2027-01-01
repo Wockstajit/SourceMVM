@@ -74,6 +74,8 @@ public:
 	// The position at shape-axis parameter s, from the graph's curves -- for the in-world
 	// trajectory line, which samples the shape axis. False when the path has no curves.
 	bool CurvePointAtShape(const CamMarkers& markers, double s, double outPos[3]) const;
+	// Direct O(1) XYZ-only curve evaluation on a known segment [seg, seg+1] at normalized p in [0,1].
+	bool CurvePointAtSegment(const CamMarkers& markers, int seg, double p, double outPos[3]) const;
 
 private:
 	CamPath& Path() const;

@@ -36,6 +36,8 @@ struct Hidden {
 std::vector<Hidden> g_hidden;
 // Read by the render threads: one bit per entity index, and whether any is set at all.
 std::atomic<uint32_t> g_bits[kMaxEntities / 32];
+// Non-hidden entities already checked for the current (g_demoMap, g_wasShow) with a non-empty model.
+CEntityInstance* g_inspectedEnt[kMaxEntities]{};
 std::atomic<bool> g_hiding{false};
 std::atomic<uint32_t> g_mixedBatches{0}; // batches that held hidden and shown draws (only the shown ones drawn)
 int g_frame = 0;
@@ -71,14 +73,14 @@ bool StartsWithNoCase(const char* s, const std::string& prefix) {
 	return s && _strnicmp(s, prefix.c_str(), prefix.size()) == 0;
 }
 
-bool Tracked(int index, CEntityInstance* ent) {
-	for (const Hidden& h : g_hidden)
-		if (h.index == index && h.ent == ent) return true;
-	return false;
+bool IsBitSet(int index) {
+	if (index <= 0 || index >= kMaxEntities) return false;
+	return (g_bits[index >> 5].load(std::memory_order_relaxed) & (1u << (index & 31))) != 0;
 }
 
 void Drop(size_t i) {
 	SetBit(g_hidden[i].index, false);
+	if (g_hidden[i].index > 0 && g_hidden[i].index < kMaxEntities) g_inspectedEnt[g_hidden[i].index] = nullptr;
 	g_hidden.erase(g_hidden.begin() + long(i));
 }
 
@@ -92,14 +94,26 @@ void Scan(bool showProps) {
 	int added = 0, addedBroken = 0;
 	for (int i = 1; i <= highest && i < kMaxEntities; ++i) {
 		CEntityInstance* ent = CosmeticEntFromIndex(i);
-		if (!ent || Tracked(i, ent) || ent->IsPlayerPawn() || ent->IsPlayerController()) continue;
+		if (!ent) {
+			g_inspectedEnt[i] = nullptr;
+			continue;
+		}
+		if (IsBitSet(i) || g_inspectedEnt[i] == ent) continue;
+		if (ent->IsPlayerPawn() || ent->IsPlayerController()) {
+			g_inspectedEnt[i] = ent;
+			continue;
+		}
 		char model[260] = {};
 		CosmeticReadEntityModelPath(ent, model, sizeof(model));
 		const bool broken = !g_demoMap.empty() && StartsWithNoCase(model, ownPackage);
 		const bool prop = StartsWithNoCase(model, kPropModels);
-		if (!broken && !(prop && !showProps)) continue;
+		if (!broken && !(prop && !showProps)) {
+			if (model[0]) g_inspectedEnt[i] = ent;
+			continue;
+		}
 		g_hidden.push_back({ i, ent, broken });
 		SetBit(i, true);
+		g_inspectedEnt[i] = nullptr;
 		++added;
 		if (broken) ++addedBroken;
 		if (MvmDebugLog_Active() && (added <= 4 || (broken && addedBroken <= 64))) {
@@ -177,7 +191,10 @@ void Update(bool active, bool showProps, const std::string& demoMap) {
 		Publish();
 		MvmDebugLog_LinefAlways("altenv.props", "props shown, %zu broken stay hidden", g_hidden.size());
 	}
-	if (g_wasActive && !showProps && g_wasShow) g_frame = kScanEvery;
+	if (g_wasActive && !showProps && g_wasShow) {
+		std::memset(g_inspectedEnt, 0, sizeof(g_inspectedEnt));
+		g_frame = kScanEvery;
+	}
 	g_wasActive = true;
 	g_wasShow = showProps;
 	if (++g_frame >= kScanEvery) {
@@ -190,6 +207,7 @@ void RestoreAll() {
 	for (const Hidden& h : g_hidden) SetBit(h.index, false);
 	if (!g_hidden.empty()) MvmDebugLog_LinefAlways("altenv.props", "shown again: %zu", g_hidden.size());
 	g_hidden.clear();
+	std::memset(g_inspectedEnt, 0, sizeof(g_inspectedEnt));
 	Publish();
 }
 

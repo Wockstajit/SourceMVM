@@ -36,14 +36,44 @@ void* ResolveRelCall(size_t callAddr) {
 	return (void*)(callAddr + 5 + rel);
 }
 
-size_t FindClientTextPattern(const char* pattern) {
+Afx::BinUtils::MemRange GetClientTextRange() {
+	static HMODULE s_client = nullptr;
+	static Afx::BinUtils::MemRange s_text(0, 0);
 	HMODULE client = GetModuleHandleA("client.dll");
 	if (!client)
+		return Afx::BinUtils::MemRange(0, 0);
+	if (client != s_client) {
+		s_client = client;
+		Afx::BinUtils::ImageSectionsReader sections(client);
+		s_text = sections.Eof() ? Afx::BinUtils::MemRange(0, 0) : sections.GetMemRange();
+	}
+	return s_text;
+}
+
+bool GetClientImageRange(uintptr_t& base, uintptr_t& size) {
+	static HMODULE s_client = nullptr;
+	static uintptr_t s_base = 0;
+	static uintptr_t s_size = 0;
+	HMODULE client = GetModuleHandleA("client.dll");
+	if (!client)
+		return false;
+	if (client != s_client) {
+		const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)((const unsigned char*)client
+			+ ((const IMAGE_DOS_HEADER*)client)->e_lfanew);
+		s_client = client;
+		s_base = (uintptr_t)client;
+		s_size = nt->OptionalHeader.SizeOfImage;
+	}
+	base = s_base;
+	size = s_size;
+	return s_size != 0;
+}
+
+size_t FindClientTextPattern(const char* pattern) {
+	Afx::BinUtils::MemRange text = GetClientTextRange();
+	if (text.IsEmpty())
 		return 0;
-	Afx::BinUtils::ImageSectionsReader sections(client);
-	if (sections.Eof())
-		return 0;
-	Afx::BinUtils::MemRange result = Afx::BinUtils::FindPatternString(sections.GetMemRange(), pattern);
+	Afx::BinUtils::MemRange result = Afx::BinUtils::FindPatternString(text, pattern);
 	return result.IsEmpty() ? 0 : result.Start;
 }
 
@@ -124,21 +154,46 @@ ptrdiff_t FindCompositeOwnerOffsetUnsafe(unsigned char* weapon, uintptr_t base, 
 	return found;
 }
 
+struct VptrOwnerOffsetEntry {
+	uintptr_t vptr = 0;
+	ptrdiff_t offset = -1;
+};
+VptrOwnerOffsetEntry s_vptrCache[16] = {};
+int s_vptrCacheCount = 0;
+uintptr_t s_vptrCacheBase = 0;
+
+ptrdiff_t FindCompositeOwnerOffsetCachedUnsafe(unsigned char* entity, uintptr_t base, uintptr_t size, bool log) {
+	if (s_vptrCacheBase != base) {
+		s_vptrCacheBase = base;
+		s_vptrCacheCount = 0;
+	}
+	const uintptr_t vptr = *(uintptr_t*)entity;
+	if (!InClientImage(vptr, base, size))
+		return -1;
+	for (int i = 0; i < s_vptrCacheCount; ++i) {
+		if (s_vptrCache[i].vptr == vptr)
+			return s_vptrCache[i].offset;
+	}
+	const ptrdiff_t found = FindCompositeOwnerOffsetUnsafe(entity, base, size, log);
+	if (s_vptrCacheCount < 16) {
+		s_vptrCache[s_vptrCacheCount].offset = found;
+		s_vptrCache[s_vptrCacheCount].vptr = vptr;
+		++s_vptrCacheCount;
+	}
+	return found;
+}
+
 ptrdiff_t s_ownerOffset = -1; // -1 = not resolved yet
 
 ptrdiff_t ResolveCompositeOwnerOffset(unsigned char* weapon, ptrdiff_t fallback) {
 	if (s_ownerOffset >= 0)
 		return s_ownerOffset;
-	HMODULE client = GetModuleHandleA("client.dll");
-	if (!client || !weapon)
+	uintptr_t base = 0, size = 0;
+	if (!weapon || !GetClientImageRange(base, size))
 		return fallback;
-	const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)((const unsigned char*)client
-		+ ((const IMAGE_DOS_HEADER*)client)->e_lfanew);
-	const uintptr_t base = (uintptr_t)client;
-	const uintptr_t size = nt->OptionalHeader.SizeOfImage;
 	ptrdiff_t found = -1;
 	__try {
-		found = FindCompositeOwnerOffsetUnsafe(weapon, base, size, true);
+		found = FindCompositeOwnerOffsetCachedUnsafe(weapon, base, size, true);
 	} __except (1) {
 		found = -1;
 	}
@@ -162,14 +217,11 @@ uint32_t GetDirectCompositeStageMask() {
 }
 
 bool ReadCompositeOwnerCounts(unsigned char* entity, int* built, int* pending) {
-	HMODULE client = GetModuleHandleA("client.dll");
-	if (!entity || !client)
+	uintptr_t base = 0, size = 0;
+	if (!entity || !GetClientImageRange(base, size))
 		return false;
-	const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)((const unsigned char*)client
-		+ ((const IMAGE_DOS_HEADER*)client)->e_lfanew);
 	__try {
-		const ptrdiff_t off = FindCompositeOwnerOffsetUnsafe(entity, (uintptr_t)client,
-			nt->OptionalHeader.SizeOfImage, false);
+		const ptrdiff_t off = FindCompositeOwnerOffsetCachedUnsafe(entity, base, size, false);
 		if (off <= 0)
 			return false;
 		// CCompositeMaterialOwner: built materials CUtlVector count @ +0x4A0, in-flight requests @ +0x4B8
@@ -184,14 +236,11 @@ bool ReadCompositeOwnerCounts(unsigned char* entity, int* built, int* pending) {
 
 bool ReleaseEntityCompositeMaterials(unsigned char* entity) {
 	const DirectCompositeFns& fns = ResolveDirectCompositeFns();
-	HMODULE client = GetModuleHandleA("client.dll");
-	if (!entity || !client || !fns.updateCompositeMaterial)
+	uintptr_t base = 0, size = 0;
+	if (!entity || !fns.updateCompositeMaterial || !GetClientImageRange(base, size))
 		return false;
-	const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)((const unsigned char*)client
-		+ ((const IMAGE_DOS_HEADER*)client)->e_lfanew);
 	__try {
-		const ptrdiff_t off = FindCompositeOwnerOffsetUnsafe(entity, (uintptr_t)client,
-			nt->OptionalHeader.SizeOfImage, false);
+		const ptrdiff_t off = FindCompositeOwnerOffsetCachedUnsafe(entity, base, size, false);
 		if (off <= 0)
 			return false;
 		fns.updateCompositeMaterial(entity + off, true);
@@ -207,6 +256,10 @@ ptrdiff_t DirectCompositeOwnerOffset() {
 
 bool DirectCompositeResolved() {
 	return ResolveDirectCompositeFns().resolved;
+}
+
+void* DirectComposite_GetSetAttributeValueByName() {
+	return (void*)ResolveDirectCompositeFns().setAttributeValueByName;
 }
 
 bool FireNamedSkinAttributes(unsigned char* itemView, int paintKit, float wear, int seed, int statTrak) {
@@ -235,19 +288,27 @@ static size_t RemoveCosmeticAttributeAddress() {
 }
 
 bool CanRemoveCosmeticLocalAttributes() {
-	const size_t address = RemoveCosmeticAttributeAddress();
+	static int s_cached = -1;
+	if (s_cached >= 0)
+		return s_cached != 0;
 	const auto& o = g_clientDllOffsets;
-	if (!address || !o.C_EconItemView.m_AttributeList || !o.C_AttributeList.m_Attributes
+	if (!o.C_EconItemView.m_AttributeList || !o.C_AttributeList.m_Attributes
 		|| !o.CEconItemAttribute.m_iAttributeDefinitionIndex || !o.CEconItemAttribute.m_size)
 		return false;
+	const size_t address = RemoveCosmeticAttributeAddress();
+	if (!address) {
+		s_cached = 0;
+		return false;
+	}
+	bool ok = false;
 	__try {
-		if (*(int32_t*)(address + 9) != o.C_EconItemView.m_AttributeList + o.C_AttributeList.m_Attributes
-			|| *(int32_t*)(address + 35) != o.C_EconItemView.m_AttributeList + o.C_AttributeList.m_Attributes + 8
-			|| *(uint8_t*)(address + 42) != o.CEconItemAttribute.m_iAttributeDefinitionIndex
-			|| *(uint8_t*)(address + 62) != o.CEconItemAttribute.m_size)
-			return false;
-		return true;
-	} __except (1) { return false; }
+		ok = *(int32_t*)(address + 9) == o.C_EconItemView.m_AttributeList + o.C_AttributeList.m_Attributes
+			&& *(int32_t*)(address + 35) == o.C_EconItemView.m_AttributeList + o.C_AttributeList.m_Attributes + 8
+			&& *(uint8_t*)(address + 42) == o.CEconItemAttribute.m_iAttributeDefinitionIndex
+			&& *(uint8_t*)(address + 62) == o.CEconItemAttribute.m_size;
+	} __except (1) { ok = false; }
+	s_cached = ok ? 1 : 0;
+	return ok;
 }
 
 bool RemoveCosmeticLocalAttribute(unsigned char* itemView, unsigned definition) {

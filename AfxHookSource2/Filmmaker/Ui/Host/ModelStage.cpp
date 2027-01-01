@@ -240,8 +240,10 @@ bool PlacePanel(const std::string& model) {
 		StopPose();
 		DeathAnimPreview_ForgetPawns();
 		if (newSize) {
-			// The ids start over, so the renderer replaces the old pictures instead of keeping both.
-			g.stills.clear();
+			if (!g.stills.empty()) {
+				g.stills.clear();
+				RendererRef().ReleaseAllShots();
+			}
 			g.nextTexture = kTexFirstShot + 1;
 		}
 		g.model = model;
@@ -376,6 +378,11 @@ void ModelStage_MainThreadFrame() {
 			&& FindChildById(g.context, "MvmStageRoot"))
 			g.bridge.RunScript("$.MvmStage && $.MvmStage.drop();");
 		if (g.rootUp) Forget();
+		if (!g.stills.empty()) {
+			g.stills.clear();
+			g.nextTexture = kTexFirstShot + 1;
+			RendererRef().ReleaseAllShots();
+		}
 		return;
 	}
 	const Want* main = g.stageAsked ? &g.stage : (g.liveAsked ? &g.live : (g.rows.empty() ? nullptr : &g.rows[0]));

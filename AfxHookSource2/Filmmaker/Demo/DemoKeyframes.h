@@ -66,6 +66,10 @@ bool DemoKeyframes_HelperAvailable();
 // Replaces that file atomically after adding and verifying native full packets.
 void DemoKeyframes_EmbedConvertedSeekPoints(const std::wstring& demoPath);
 
+// Decodes the whole demo in the helper and returns what it could not decode. Empty when all of it
+// decodes, or when the helper is missing or could not run. Blocks for seconds on a full match.
+std::string DemoKeyframes_FindDamage(const std::wstring& demoPath);
+
 // Waits for an in-flight build (shutdown).
 void DemoKeyframes_Reset();
 

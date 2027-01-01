@@ -33,14 +33,24 @@ bool CosmeticLooksLikeWeaponEntity(CEntityInstance* entity) {
 unsigned char* CosmeticPawnForSteamId(uint64_t steamId) {
 	if (steamId == 0)
 		return nullptr;
-	const int highest = GetHighestEntityIndex();
-	for (int i = 0; i <= highest; ++i) {
-		CEntityInstance* controller = CosmeticEntFromIndex(i);
+	auto checkController = [&](CEntityInstance* controller) -> unsigned char* {
 		if (!controller || !controller->IsPlayerController() || controller->GetSteamId() != steamId)
-			continue;
+			return nullptr;
 		SOURCESDK::CS2::CBaseHandle handle = controller->GetPlayerPawnHandle();
 		CEntityInstance* pawn = handle.IsValid() ? CosmeticEntFromIndex(handle.GetEntryIndex()) : nullptr;
 		return pawn && pawn->IsPlayerPawn() ? (unsigned char*)pawn : nullptr;
+	};
+	if (AfxEntityRegistry_Ready()) {
+		for (const AfxTrackedEntity& entry : AfxEntityRegistry_PlayerControllers()) {
+			if (unsigned char* pawn = checkController(AfxResolveTrackedEntity(entry)))
+				return pawn;
+		}
+		return nullptr;
+	}
+	const int highest = GetHighestEntityIndex();
+	for (int i = 0; i <= highest; ++i) {
+		if (unsigned char* pawn = checkController(CosmeticEntFromIndex(i)))
+			return pawn;
 	}
 	return nullptr;
 }
@@ -49,24 +59,32 @@ void CosmeticEnumeratePlayers(CosmeticPlayerRef* out, int maxOut, int* outCount)
 	if (outCount) *outCount = 0;
 	if (!out || maxOut <= 0) return;
 	int n = 0;
-	const int highest = GetHighestEntityIndex();
-	for (int i = 0; i <= highest && n < maxOut; ++i) {
-		CEntityInstance* controller = CosmeticEntFromIndex(i);
+	auto visitController = [&](CEntityInstance* controller) {
 		if (!controller || !controller->IsPlayerController())
-			continue;
+			return;
 		const uint64_t steamId = controller->GetSteamId();
 		// Team comes from the PAWN, not the controller: an override must never put a T model on a
 		// CT player, and the pawn is the copy that is correct on the frame we are reading.
 		SOURCESDK::CS2::CBaseHandle handle = controller->GetPlayerPawnHandle();
 		CEntityInstance* pawn = handle.IsValid() ? CosmeticEntFromIndex(handle.GetEntryIndex()) : nullptr;
 		const int team = (pawn && pawn->IsPlayerPawn()) ? pawn->GetTeam() : 0;
-		if (team != 2 && team != 3) continue; // no playable pawn / spectator
+		if (team != 2 && team != 3) return; // no playable pawn / spectator
 		const auto controllerHandle = controller->GetHandle();
-		if (!controllerHandle.IsValid()) continue;
+		if (!controllerHandle.IsValid()) return;
 		out[n].controllerHandle = controllerHandle.ToInt();
 		out[n].steamId = steamId;
 		out[n].team = team;
 		++n;
+	};
+	if (AfxEntityRegistry_Ready()) {
+		for (const AfxTrackedEntity& entry : AfxEntityRegistry_PlayerControllers()) {
+			if (n >= maxOut) break;
+			visitController(AfxResolveTrackedEntity(entry));
+		}
+	} else {
+		const int highest = GetHighestEntityIndex();
+		for (int i = 0; i <= highest && n < maxOut; ++i)
+			visitController(CosmeticEntFromIndex(i));
 	}
 	if (outCount) *outCount = n;
 }

@@ -35,7 +35,7 @@
 #include "Filmmaker/Movie/CameraShakeStack.h" // handheld / recoil shake layers
 #include "Filmmaker/Movie/CamPathShake.h"
 #include "Filmmaker/EventFx/EventFx.h"
-#include "Filmmaker/WorldWarp/WorldWarp.h"     // per-keyframe camera-path shake (frame shaker)
+#include "Filmmaker/WorldWarp/WorldWarp.h"     // where the bend of World Effects stands
 #include "Filmmaker/Movie/ParticleFx.h"       // level-init handle-cache invalidation
 #include "Filmmaker/Movie/RagdollWeaponArmPhysics.h" // physical death-weapon recoil stage bridge
 #include "Filmmaker/Config/EffectsPersistence.h" // level-init: keep or drop EFFECTS state
@@ -86,8 +86,13 @@ namespace Filmmaker { namespace Environment { void Tumbleweeds_SetFilmmakerCamer
 #include <math.h>
 
 #include <stdlib.h>
+#include <atomic>
+#include <cstring>
+#include <cwchar>
 #include <sstream>
 #include <mutex>
+
+void AfxEnsureRecordingThreadPool();
 
 HMODULE g_h_engine2Dll = 0;
 HMODULE g_H_ClientDll = 0;
@@ -457,6 +462,7 @@ thread_local struct { bool valid; bool pathShake; float origin[3], angles[3]; } 
 
 bool CS2_Client_CSetupView_Trampoline_IsPlayingDemo(void *ThisCViewSetup) {
 	if(!g_pEngineToClient) return false;
+	if(AfxStreams_IsRcording()) AfxEnsureRecordingThreadPool();
 
 	bool originOrAnglesOverriden = false;
 
@@ -583,16 +589,22 @@ bool CS2_Client_CSetupView_Trampoline_IsPlayingDemo(void *ThisCViewSetup) {
 	{
 		MirvInput* mirvInput = g_MirvInputEx.m_MirvInput;
 		const bool wantRaw = mirvInput->WantsRawMouse();
-		Filmmaker::RawMouse_Claim(Filmmaker::kRawMouseFreeCam, wantRaw);
+		static bool s_lastWantRaw = false;
+		if (wantRaw != s_lastWantRaw) {
+			s_lastWantRaw = wantRaw;
+			Filmmaker::RawMouse_Claim(Filmmaker::kRawMouseFreeCam, wantRaw);
+		}
 		const bool rawOn = wantRaw && Filmmaker::RawMouse_State() > 0;
 		static bool s_rawWasOn = false;
 		static long long s_rawX = 0, s_rawY = 0;
-		long long rawX = 0, rawY = 0;
-		Filmmaker::RawMouse_Totals(rawX, rawY);
 		mirvInput->SetExternalRawMouse(rawOn);
-		if (rawOn && s_rawWasOn) mirvInput->Supply_RawMouseCounts(rawX - s_rawX, rawY - s_rawY);
+		if (rawOn) {
+			long long rawX = 0, rawY = 0;
+			Filmmaker::RawMouse_Totals(rawX, rawY);
+			if (s_rawWasOn) mirvInput->Supply_RawMouseCounts(rawX - s_rawX, rawY - s_rawY);
+			s_rawX = rawX; s_rawY = rawY;
+		}
 		s_rawWasOn = rawOn;
-		s_rawX = rawX; s_rawY = rawY;
 	}
 	const bool inputOverride = g_MirvInputEx.m_MirvInput->Override(camDeltaT, Tx,Ty,Tz,Rx,Ry,Rz,Fov);
 	if(inputOverride) { originOrAnglesOverriden = true; owner.freeCam = true; }
@@ -796,14 +808,6 @@ bool CS2_Client_CSetupView_Trampoline_IsPlayingDemo(void *ThisCViewSetup) {
 		if (shook) originOrAnglesOverriden = true;
 	}
 
-	// Little Planet 360 cubemap capture: cycle through the 6 cube faces in lock-step with BeforeUi.
-	if (Filmmaker::WorldWarp_WantsCubemap()) {
-		const float baseYaw = Ry;
-		const int cubeFace = Filmmaker::WorldWarp_PeekCubemapFace(baseYaw);
-		if (cubeFace >= 0 && Filmmaker::WorldWarp_OverrideCubemapFaceView(cubeFace, baseYaw, Rx, Ry, Rz, Fov))
-			originOrAnglesOverriden = true;
-	}
-
 	// Build one absolute camera-motion delta for CalcViewModelView. Its hook temporarily removes
 	// this delta from the viewmodel's eye inputs, then restores them after the engine has built
 	// the complete animated arms/weapon pose. Repeated calls therefore start from the same input.
@@ -892,22 +896,34 @@ bool CS2_Client_CSetupView_Trampoline_IsPlayingDemo(void *ThisCViewSetup) {
 	g_MirvInputEx.LastHeight = height;
 
 	// Free-cam mouse look at the game's own aim sensitivity (sensitivity * m_yaw / m_pitch, read
-	// once a second): the same hand movement turns the camera as much as it turns your aim.
+	// once a second while free-cam is active): the same hand movement turns the camera as much as
+	// it turns your aim. Caches the three Cvar_s* handles instead of running FindConVar every second.
 	{
+		static bool s_wasCamCtl = false;
 		static ULONGLONG lastSensRead = 0;
-		const ULONGLONG nowSensRead = GetTickCount64();
-		if (nowSensRead - lastSensRead >= 1000 && SOURCESDK::CS2::g_pCVar) {
-			lastSensRead = nowSensRead;
-			auto readFloat = [](const char* name, float fallback) {
-				using namespace SOURCESDK::CS2;
-				Cvar_s* handle = g_pCVar->GetCvar(g_pCVar->FindConVar(name, false).Get());
-				return handle ? handle->m_Value.m_flValue : fallback;
-			};
-			const double sensitivity = readFloat("sensitivity", 1.25f);
-			const double yaw = readFloat("m_yaw", 0.022f), pitch = readFloat("m_pitch", 0.022f);
-			if (sensitivity > 0 && yaw > 0 && pitch > 0)
-				g_MirvInputEx.m_MirvInput->SetGameMouseDegreesPerCount(sensitivity * yaw, sensitivity * pitch);
+		static SOURCESDK::CS2::Cvar_s* s_cvarSens = nullptr;
+		static SOURCESDK::CS2::Cvar_s* s_cvarYaw = nullptr;
+		static SOURCESDK::CS2::Cvar_s* s_cvarPitch = nullptr;
+		const bool camCtl = g_MirvInputEx.m_MirvInput->GetCameraControlMode();
+		if (camCtl && SOURCESDK::CS2::g_pCVar) {
+			const ULONGLONG nowSensRead = GetTickCount64();
+			if (!s_wasCamCtl || nowSensRead - lastSensRead >= 1000) {
+				lastSensRead = nowSensRead;
+				auto ensureCvar = [](SOURCESDK::CS2::Cvar_s*& slot, const char* name) {
+					if (!slot)
+						slot = SOURCESDK::CS2::g_pCVar->GetCvar(SOURCESDK::CS2::g_pCVar->FindConVar(name, false).Get());
+				};
+				ensureCvar(s_cvarSens, "sensitivity");
+				ensureCvar(s_cvarYaw, "m_yaw");
+				ensureCvar(s_cvarPitch, "m_pitch");
+				const double sensitivity = s_cvarSens ? s_cvarSens->m_Value.m_flValue : 1.25;
+				const double yaw = s_cvarYaw ? s_cvarYaw->m_Value.m_flValue : 0.022;
+				const double pitch = s_cvarPitch ? s_cvarPitch->m_Value.m_flValue : 0.022;
+				if (sensitivity > 0 && yaw > 0 && pitch > 0)
+					g_MirvInputEx.m_MirvInput->SetGameMouseDegreesPerCount(sensitivity * yaw, sensitivity * pitch);
+			}
 		}
+		s_wasCamCtl = camCtl;
 	}
 	g_MirvInputEx.m_MirvInput->Supply_MouseFrameEnd();
 	// Free-cam mouse source, once a second: raw input or cursor deltas (different units; a free
@@ -999,20 +1015,19 @@ void CS2_Client_CSetupView_PostDemoApply() {
 	float finalFov = *pFov;
 
 	Filmmaker::SmoothView& smoothView = Filmmaker::SmoothViewRef();
-	Filmmaker::ViewFxVm_SetPovContext(pending.povViewForAim, pending.povViewForAim ? AfxGetSpectatedPawnIndex() : -1);
-	smoothView.SetPovContext(
-		pending.povViewForAim,
-		pending.povViewForAim ? AfxGetSpectatedPawnIndex() : -1);
-	bool playbackPaused = false;
-	if (g_pEngineToClient) {
-		if (auto demo = g_pEngineToClient->GetDemoFile())
-			playbackPaused = demo->IsDemoPaused();
-	}
+	const int spectatedPawn = pending.povViewForAim ? AfxGetSpectatedPawnIndex() : -1;
+	Filmmaker::ViewFxVm_SetPovContext(pending.povViewForAim, spectatedPawn);
+	smoothView.SetPovContext(pending.povViewForAim, spectatedPawn);
 	// OUR CAMERAS EXCLUDED: Smooth View is the spectated player's own view. On a camera path, a
 	// Follow attach or a looked-through camera object its breathing, lean and sway moved the camera
 	// off the gun or player it rides, so the rider swam in frame (user report 2026-10-18: "when you
 	// attach a camera to a gun, the player jitters"; logged up to 4 degrees with pov=0).
 	if (smoothView.Enabled() && !pending.filmmakerCamera && !g_MirvInputEx.m_MirvInput->GetCameraControlMode()) {
+		bool playbackPaused = false;
+		if (g_pEngineToClient) {
+			if (auto demo = g_pEngineToClient->GetDemoFile())
+				playbackPaused = demo->IsDemoPaused();
+		}
 		// This is the actual post-demo camera pose. Sampling it here is the only way the angle
 		// filter follows the POV the user sees instead of the stale pre-override camera.
 		// FREE CAM EXCLUDED (same rule as CameraShakeStack): the chase filter would smooth the
@@ -1082,6 +1097,11 @@ void CS2_Client_CSetupView_PostDemoApply() {
 			Filmmaker::AimCrosshair_Invalidate();
 		}
 	}
+
+	// World Effects bend the world around the finished view; they never change it.
+	// Not povViewForAim: it is false as soon as Smooth View or a camera shake touches the player's view.
+	Filmmaker::WorldWarp_NoteView(!pending.filmmakerCamera
+		&& !g_MirvInputEx.m_MirvInput->GetCameraControlMode(), pViewOrigin);
 }
 
 // The 14182 join starts with a seven-byte RIP-relative load, then prepares RSI/RBP.
@@ -1870,8 +1890,8 @@ CCS2_Client_Shutdown_t old_CCS2_Client_Shutdown;
 void new_CCS2_Client_Shutdown(void* This) {
 	// Each step leaves a session-log line. A quit that hung until Windows ended it (player report
 	// 2026-10-15, last line "ShutdownSource2Logging") then shows whether it stopped in our steps.
-	Filmmaker::BugReport_Record("shutdown", "client shutdown: saving environment edits");
-	Filmmaker::Environment::FlushCommittedEdits();
+	Filmmaker::BugReport_Record("shutdown", "client shutdown: flushing filmmaker settings and stopping workers");
+	Filmmaker::Shutdown();
 	Filmmaker::Props_OnShutdown();
 	Filmmaker::BugReport_Record("shutdown", "client shutdown: our steps done; CS2 continues its shutdown");
 	// A quit reaches here, but CS2 then ends the process without DLL detach, so the lock removed
@@ -1955,12 +1975,13 @@ namespace Filmmaker {
 }
 
 static void *g_CS2_ClientIface = nullptr;
-static int g_ForceCommandReregisterFrames = 0;
 void CS2_HookClientDllInterface(void * iface);
 
 typedef void * (* CS2_Client_LevelInitPreEntity_t)(void* This, void * pUnk1, void * pUnk2);
 CS2_Client_LevelInitPreEntity_t old_CS2_Client_LevelInitPreEntity;
 void * new_CS2_Client_LevelInitPreEntity(void* This, void * pUnk1, void * pUnk2) {
+	ClientEntitySystem_OnLevelInit();
+	g_MirvTime.ResetFractionalClock();
 	Filmmaker::Environment::WorldLook_OnLevelInit();
 	resetDefaultCloudColors();
 	resetCachedMaterials();
@@ -1984,7 +2005,6 @@ void * new_CS2_Client_LevelInitPreEntity(void* This, void * pUnk1, void * pUnk2)
 	// Do not touch ICvar during LevelInit — unregister/re-register here has crashed map
 	// loads. Defer ensure for a few seconds so the engine finishes rebuilding console tables.
 	WrpDeferCommandEnsure(3000);
-	g_ForceCommandReregisterFrames = 300;
 	return result;
 }
 
@@ -2019,137 +2039,6 @@ void  new_CS2_Client_FrameStageNotify(void* This, SOURCESDK::CS2::ClientFrameSta
 		}
 	}*/
 
-	// Work around demoui cursor sheningans:
-	// - Always manually fetch cursor pos.
-	// - Make room to move the cursor.
-	// - Hide cursor (can do this way because SDL3 never hides it, uses invisible one instead).
-	static bool bCursorHidden = false;
-	static bool bUiCursorForcedVisible = false;
-	const bool bLiveUiCursor = Filmmaker::LiveFxMenu_WantsGameMouseReleased();
-	const bool bGlobalFreeMouse = Filmmaker::MouseCapture_IsFree();
-	const bool bCursorReleased = bLiveUiCursor || bGlobalFreeMouse;
-	if (Filmmaker::MvmDebugLog_Active()) {
-		static int s_lastCursorReleased = -1;
-		const int current = bCursorReleased ? 1 : 0;
-		if (current != s_lastCursorReleased) {
-			s_lastCursorReleased = current;
-			Filmmaker::MvmDebugLog_Linef("input.capture",
-				"cursor release=%d globalFree=%d liveUi=%d mirvActive=%d",
-				current, bGlobalFreeMouse ? 1 : 0, bLiveUiCursor ? 1 : 0,
-				g_MirvInputEx.m_MirvInput->IsActive() ? 1 : 0);
-		}
-	}
-	if(bCursorReleased) {
-		// Returning false from CCSGOInput::MouseInputEnabled stops player aim capture, but
-		// the old demoui workaround below could still hide/park the Win32 cursor every frame.
-		if (bCursorHidden) {
-			bCursorHidden = false;
-			ShowCursor(TRUE);
-		}
-		// EVERY FRAME, not once on entry: CS2's gameplay mouse mode re-asserts capture and
-		// re-clips the cursor continuously. Releasing only on the opening transition let it
-		// re-confine the pointer immediately afterwards, which is why the sidebar cursor could
-		// not be moved at all (opening the scoreboard "fixed" it precisely because that makes
-		// CS2 drop its own gameplay mouse grab). Both calls are cheap and idempotent.
-		ReleaseCapture();
-		// ClipCursor is DESKTOP-GLOBAL: there is one clip rectangle per desktop, and
-		// ClipCursor(nullptr) clears whatever the FOREGROUND application installed -- not just
-		// ours. This block runs EVERY FRAME and it also runs while CS2 is unfocused: alt-tabbing
-		// away SETS free-mouse (MouseCapture_OnActivate's "deactivate rearm"), and UnfocusedRate
-		// deliberately keeps the frame pump at full rate when we do not own focus. So a
-		// backgrounded CS2 was wiping the cursor confinement of whatever game the user had
-		// alt-tabbed INTO, tens of times a second, and their pointer kept escaping that window.
-		// Only release the clip while it is plausibly OURS to release.
-		if (nullptr != g_UiCursorProbe.hwnd && GetForegroundWindow() == g_UiCursorProbe.hwnd)
-			ClipCursor(nullptr);
-		if (!bUiCursorForcedVisible) {
-			// ShowCursor is a REFERENCE COUNT, so it must stay one-shot -- calling it per frame
-			// would run the counter away and break the hide on exit.
-			while (ShowCursor(TRUE) < 0) {}
-			// CS2 can leave SDL's invisible cursor shape installed after relative-input mode.
-			// Give the Panorama sidebar a normal Win32 arrow on the same transition.
-			SetCursor(LoadCursor(nullptr, IDC_ARROW));
-			bUiCursorForcedVisible = true;
-		}
-	}
-	else {
-		bUiCursorForcedVisible = false;
-	if(g_MirvInputEx.m_MirvInput->IsActive()) {
-		HWND hWnd = GetActiveWindow();
-		// input.park probe: this block PARKS the OS cursor at the window centre every frame, so
-		// it is the prime suspect whenever the pointer will not stay where the user put it.
-		// GetActiveWindow() is thread-local and is NOT guaranteed to be the game window -- if it
-		// ever differs from the WndProc-captured HWND, the centre is computed against the wrong
-		// window and the cursor is warped somewhere else entirely. Log the identity comparison
-		// and the decision inputs; change-gated so this costs nothing per frame.
-		if (Filmmaker::MvmDebugLog_Active()) {
-			static int s_sig = -1;
-			const HWND probeHwnd = g_UiCursorProbe.hwnd;
-			const int sig = (hWnd == probeHwnd ? 1 : 0)
-				| (NULL != hWnd ? 2 : 0)
-				| (g_MirvInputEx.m_MirvInput->GetCameraControlMode() ? 4 : 0)
-					| (Filmmaker::CameraEditor_Active() ? 32 : 0)
-				| (bCursorHidden ? 64 : 0);
-			if (sig != s_sig) {
-				s_sig = sig;
-				RECT probeRect = {}; RECT activeRect = {};
-				if (probeHwnd) GetClientRect(probeHwnd, &probeRect);
-				if (hWnd) GetClientRect(hWnd, &activeRect);
-				Filmmaker::MvmDebugLog_LinefAlways("input.park",
-					"ACTIVE active=%p probe=%p same=%d camCtl=%d editor=%d"
-					" activeClient=%ldx%ld probeClient=%ldx%ld hidden=%d",
-					(void*)hWnd, (void*)probeHwnd, hWnd == probeHwnd ? 1 : 0,
-					g_MirvInputEx.m_MirvInput->GetCameraControlMode() ? 1 : 0,
-					Filmmaker::CameraEditor_Active() ? 1 : 0,
-					activeRect.right - activeRect.left, activeRect.bottom - activeRect.top,
-					probeRect.right - probeRect.left, probeRect.bottom - probeRect.top,
-					bCursorHidden ? 1 : 0);
-			}
-		}
-		if(NULL != hWnd) {
-			POINT point;
-			const bool bHavePoint = 0 != GetCursorPos(&point);
-			// new_GetCursorPos FAKES the position it is handed while a capture mode is on
-			// (Supply_GetCursorPos), so keep the REAL cursor position for the orbit delta.
-			const POINT realPoint = point;
-			if(!bCursorHidden) ShowCursor(FALSE);
-			else if(bHavePoint) {
-				new_GetCursorPos(&point);
-			}
-			RECT rect;
-			if(GetClientRect(hWnd, &rect)) {
-				POINT pt {(rect.left+rect.right)/2,(rect.top+rect.bottom)/2};
-				if(ClientToScreen(hWnd,&pt)) {
-					// Where the cursor actually is vs where we are about to slam it. Throttled
-					// (this runs every frame while parking); a large persistent delta is the
-					// signature of the pointer being dragged away from the user's hand.
-					if (Filmmaker::MvmDebugLog_Active()) {
-						static int s_throttle = 0;
-						if (0 == (s_throttle++ % 120))
-							Filmmaker::MvmDebugLog_LinefAlways("input.park",
-								"warp real=(%ld,%ld) -> centre=(%ld,%ld) delta=(%ld,%ld) client=%ldx%ld",
-								realPoint.x, realPoint.y, pt.x, pt.y,
-								realPoint.x - pt.x, realPoint.y - pt.y,
-								rect.right - rect.left, rect.bottom - rect.top);
-					}
-					new_SetCursorPos(pt.x, pt.y);
-				}
-			}
-		}
-		bCursorHidden = true;
-	}
-	else if(bCursorHidden) {
-		bCursorHidden = false;
-		ShowCursor(TRUE);
-		// The other edge: parking stopped. Pairs with the ACTIVE line above so the log shows
-		// exactly which frames owned the cursor.
-		if (Filmmaker::MvmDebugLog_Active())
-			Filmmaker::MvmDebugLog_LinefAlways("input.park",
-				"RELEASED (MirvInput inactive) editor=%d",
-				Filmmaker::CameraEditor_Active() ? 1 : 0);
-	}
-	}
-
 	switch(curStage) {
 	case 0:
 		if(g_bForceClInterpRatio && g_pEngineToClient && g_pEngineToClient->IsPlayingDemo()){
@@ -2161,16 +2050,124 @@ void  new_CS2_Client_FrameStageNotify(void* This, SOURCESDK::CS2::ClientFrameSta
 			}
 		}
 		break;
-	case SOURCESDK::CS2::FRAME_RENDER_PASS:
+	case SOURCESDK::CS2::FRAME_RENDER_PASS: {
+		// Work around demoui cursor sheningans (once per rendered frame, not 6-9x across all
+		// ClientFrameStage_t stages -- WindowInputHooks already intercepts SetCapture/ClipCursor
+		// synchronously on the IAT):
+		// - Always manually fetch cursor pos.
+		// - Make room to move the cursor.
+		// - Hide cursor (can do this way because SDL3 never hides it, uses invisible one instead).
+		static bool bCursorHidden = false;
+		static bool bUiCursorForcedVisible = false;
+		const bool bLiveUiCursor = Filmmaker::LiveFxMenu_WantsGameMouseReleased();
+		const bool bGlobalFreeMouse = Filmmaker::MouseCapture_IsFree();
+		const bool bCursorReleased = bLiveUiCursor || bGlobalFreeMouse;
+		if (Filmmaker::MvmDebugLog_Active()) {
+			static int s_lastCursorReleased = -1;
+			const int current = bCursorReleased ? 1 : 0;
+			if (current != s_lastCursorReleased) {
+				s_lastCursorReleased = current;
+				Filmmaker::MvmDebugLog_Linef("input.capture",
+					"cursor release=%d globalFree=%d liveUi=%d mirvActive=%d",
+					current, bGlobalFreeMouse ? 1 : 0, bLiveUiCursor ? 1 : 0,
+					g_MirvInputEx.m_MirvInput->IsActive() ? 1 : 0);
+			}
+		}
+		if(bCursorReleased) {
+			// Returning false from CCSGOInput::MouseInputEnabled stops player aim capture, but
+			// the old demoui workaround below could still hide/park the Win32 cursor every frame.
+			if (bCursorHidden) {
+				bCursorHidden = false;
+				ShowCursor(TRUE);
+			}
+			// EVERY FRAME, not once on entry: CS2's gameplay mouse mode re-asserts capture and
+			// re-clips the cursor continuously. Releasing only on the opening transition let it
+			// re-confine the pointer immediately afterwards, which is why the sidebar cursor could
+			// not be moved at all (opening the scoreboard "fixed" it precisely because that makes
+			// CS2 drop its own gameplay mouse grab). Both calls are cheap and idempotent.
+			ReleaseCapture();
+			// ClipCursor is DESKTOP-GLOBAL: only release the clip while it is plausibly OURS.
+			if (nullptr != g_UiCursorProbe.hwnd && GetForegroundWindow() == g_UiCursorProbe.hwnd)
+				ClipCursor(nullptr);
+			if (!bUiCursorForcedVisible) {
+				// ShowCursor is a REFERENCE COUNT, so it must stay one-shot.
+				while (ShowCursor(TRUE) < 0) {}
+				// CS2 can leave SDL's invisible cursor shape installed after relative-input mode.
+				SetCursor(LoadCursor(nullptr, IDC_ARROW));
+				bUiCursorForcedVisible = true;
+			}
+		}
+		else {
+			bUiCursorForcedVisible = false;
+			if(g_MirvInputEx.m_MirvInput->IsActive()) {
+				HWND hWnd = GetActiveWindow();
+				if (Filmmaker::MvmDebugLog_Active()) {
+					static int s_sig = -1;
+					const HWND probeHwnd = g_UiCursorProbe.hwnd;
+					const int sig = (hWnd == probeHwnd ? 1 : 0)
+						| (NULL != hWnd ? 2 : 0)
+						| (g_MirvInputEx.m_MirvInput->GetCameraControlMode() ? 4 : 0)
+						| (Filmmaker::CameraEditor_Active() ? 32 : 0)
+						| (bCursorHidden ? 64 : 0);
+					if (sig != s_sig) {
+						s_sig = sig;
+						RECT probeRect = {}; RECT activeRect = {};
+						if (probeHwnd) GetClientRect(probeHwnd, &probeRect);
+						if (hWnd) GetClientRect(hWnd, &activeRect);
+						Filmmaker::MvmDebugLog_LinefAlways("input.park",
+							"ACTIVE active=%p probe=%p same=%d camCtl=%d editor=%d"
+							" activeClient=%ldx%ld probeClient=%ldx%ld hidden=%d",
+							(void*)hWnd, (void*)probeHwnd, hWnd == probeHwnd ? 1 : 0,
+							g_MirvInputEx.m_MirvInput->GetCameraControlMode() ? 1 : 0,
+							Filmmaker::CameraEditor_Active() ? 1 : 0,
+							activeRect.right - activeRect.left, activeRect.bottom - activeRect.top,
+							probeRect.right - probeRect.left, probeRect.bottom - probeRect.top,
+							bCursorHidden ? 1 : 0);
+					}
+				}
+				if(NULL != hWnd) {
+					POINT point;
+					const bool bHavePoint = 0 != GetCursorPos(&point);
+					const POINT realPoint = point;
+					if(!bCursorHidden) ShowCursor(FALSE);
+					else if(bHavePoint) {
+						new_GetCursorPos(&point);
+					}
+					RECT rect;
+					if(GetClientRect(hWnd, &rect)) {
+						POINT pt {(rect.left+rect.right)/2,(rect.top+rect.bottom)/2};
+						if(ClientToScreen(hWnd,&pt)) {
+							if (Filmmaker::MvmDebugLog_Active()) {
+								static int s_throttle = 0;
+								if (0 == (s_throttle++ % 120))
+									Filmmaker::MvmDebugLog_LinefAlways("input.park",
+										"warp real=(%ld,%ld) -> centre=(%ld,%ld) delta=(%ld,%ld) client=%ldx%ld",
+										realPoint.x, realPoint.y, pt.x, pt.y,
+										realPoint.x - pt.x, realPoint.y - pt.y,
+										rect.right - rect.left, rect.bottom - rect.top);
+							}
+							new_SetCursorPos(pt.x, pt.y);
+						}
+					}
+				}
+				bCursorHidden = true;
+			}
+			else if(bCursorHidden) {
+				bCursorHidden = false;
+				ShowCursor(TRUE);
+				if (Filmmaker::MvmDebugLog_Active())
+					Filmmaker::MvmDebugLog_LinefAlways("input.park",
+						"RELEASED (MirvInput inactive) editor=%d",
+						Filmmaker::CameraEditor_Active() ? 1 : 0);
+			}
+		}
+
 		g_CommandSystem.OnExecuteCommands();
 		if(g_SleepMs) Sleep(g_SleepMs);
 		Filmmaker::RunMainThreadFrame(); // Panorama UI work on the main thread
-		if(g_ForceCommandReregisterFrames > 0) {
-			--g_ForceCommandReregisterFrames;
-			// Probe only; ForceReregister is expensive and unsafe if the name hash is healthy.
-			WrpEnsureCommandsRegistered();
-		}
+		if(AfxStreams_IsRcording()) AfxEnsureRecordingThreadPool();
 		break;
+	}
 	}
 
 	Filmmaker::RagdollWeaponArmPhysics_BeforeClientStage(static_cast<int>(curStage));
@@ -2351,6 +2348,15 @@ CAfxImportFuncHook<HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES,
 CAfxImportFuncHook<BOOL(WINAPI*)(LPCWSTR, LPSECURITY_ATTRIBUTES)> g_Import_tier0_KERNEL32_CreateDirectoryW("CreateDirectoryW", &new_CreateDirectoryW);
 CAfxImportFuncHook<BOOL(WINAPI*)(LPCWSTR, GET_FILEEX_INFO_LEVELS, LPVOID)> g_Import_tier0_KERNEL32_GetFileAttributesExW("GetFileAttributesExW", &new_GetFileAttributesExW);
 
+static bool EndsWithStartMovieWavKey(LPCWSTR lpFileName) {
+	if (!lpFileName) return false;
+	static constexpr wchar_t kSuffix[] = L"" ADVANCEDFX_STARTMOVIE_WAV_KEY ".wav";
+	static constexpr size_t kSuffixLen = (sizeof(kSuffix) / sizeof(wchar_t)) - 1;
+	const size_t len = std::wcslen(lpFileName);
+	if (len < kSuffixLen) return false;
+	return 0 == _wcsicmp(lpFileName + (len - kSuffixLen), kSuffix);
+}
+
 HANDLE WINAPI new_CreateFileW(
 	_In_ LPCWSTR lpFileName,
 	_In_ DWORD dwDesiredAccess,
@@ -2361,13 +2367,13 @@ HANDLE WINAPI new_CreateFileW(
 	_In_opt_ HANDLE hTemplateFile
 )
 {
-	static bool bWasRecording = false; // allow startmovie wav-fixup by engine to get through one more time.
-	if (AfxStreams_IsRcording() || bWasRecording) {
-		std::wstring strFileName(lpFileName);
-		for (auto& c : strFileName) c = std::tolower(c);
-		if (StringEndsWithW(strFileName.c_str(), L"" ADVANCEDFX_STARTMOVIE_WAV_KEY ".wav")) {
-			// Detours our wav to our folder.			
-			bWasRecording = AfxStreams_IsRcording();
+	static std::atomic<bool> bWasRecording{ false }; // allow startmovie wav-fixup by engine to get through one more time.
+	const bool recording = AfxStreams_IsRcording();
+	if (recording || bWasRecording.load(std::memory_order_relaxed)) {
+		if (recording) AfxEnsureRecordingThreadPool();
+		if (EndsWithStartMovieWavKey(lpFileName)) {
+			// Detours our wav to our folder.
+			bWasRecording.store(recording, std::memory_order_relaxed);
 			std::wstring newPath(AfxStreams_GetTakeDir());
 			newPath.append(L"\\audio.wav");
 			return g_Import_tier0_KERNEL32_CreateFileW.TrueFunc(newPath.c_str(), dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
@@ -2384,11 +2390,15 @@ new_CreateDirectoryW(
     ) {
 
 	if (AfxStreams_IsRcording()) {
+		AfxEnsureRecordingThreadPool();
 		// Do not create dummy movie folders while recording startmovie wav.
-		std::wstring strMovieFolder(L"\\\\?\\");
-		strMovieFolder.append(GetProcessFolderW());
-		strMovieFolder.append(L"csgo\\movie\\");
-		if(StringBeginsWithW(lpPathName,strMovieFolder.c_str())) return TRUE;
+		static const std::wstring s_movieFolder = []() {
+			std::wstring s(L"\\\\?\\");
+			s.append(GetProcessFolderW());
+			s.append(L"csgo\\movie\\");
+			return s;
+		}();
+		if (lpPathName && StringBeginsWithW(lpPathName, s_movieFolder.c_str())) return TRUE;
 	}
 
 	return g_Import_tier0_KERNEL32_CreateDirectoryW.TrueFunc(lpPathName,lpSecurityAttributes);
@@ -2403,10 +2413,9 @@ new_GetFileAttributesExW(
     ) {
 
 	if (AfxStreams_IsRcording()) {
-		std::wstring strFileName(lpFileName);
-		for (auto& c : strFileName) c = std::tolower(c);
-		if (StringEndsWithW(strFileName.c_str(), L"" ADVANCEDFX_STARTMOVIE_WAV_KEY ".wav")) {
-			// Detours our wav to our folder.			
+		AfxEnsureRecordingThreadPool();
+		if (EndsWithStartMovieWavKey(lpFileName)) {
+			// Detours our wav to our folder.
 			std::wstring newPath(AfxStreams_GetTakeDir());
 			newPath.append(L"\\audio.wav");
 			return g_Import_tier0_KERNEL32_GetFileAttributesExW.TrueFunc(newPath.c_str(),fInfoLevelId,lpFileInformation);
@@ -2885,16 +2894,46 @@ static HMODULE WINAPI New_LoadLibraryExW_Inline(LPCWSTR lpLibFileName, HANDLE hF
 // between tier0 and kernel32, so the caller seen here is then renderdoc.dll; its CreateInterface
 // lookups are tier0's, forwarded.
 static FARPROC(WINAPI *g_Org_GetProcAddress_Inline)(HMODULE, LPCSTR) = nullptr;
+static std::atomic<HMODULE> g_H_Tier0_Cached{ nullptr };
+static std::atomic<HMODULE> g_H_RenderDoc_Cached{ nullptr };
 
 static FARPROC WINAPI New_GetProcAddress_Inline(HMODULE hModule, LPCSTR lpProcName) {
 	FARPROC result = g_Org_GetProcAddress_Inline(hModule, lpProcName);
-	if (result && HIWORD(lpProcName)) {
-		HMODULE caller = nullptr;
-		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-				(LPCWSTR)_ReturnAddress(), &caller) && caller) {
-			const bool fromTier0 = caller == GetModuleHandleW(L"tier0.dll");
-			const bool fromRenderDoc = caller == GetModuleHandleW(L"renderdoc.dll");
-			if (fromTier0 || (fromRenderDoc && 0 == lstrcmpA(lpProcName, "CreateInterface")))
+	if (!result || !HIWORD(lpProcName))
+		return result;
+
+	// Fast filter BEFORE GetModuleHandleExW (which takes the Windows Loader Lock):
+	// Tier0GetProcAddressFilter only ever rewrites "GetProcAddress" or "CreateInterface"
+	// for client.dll / resourcesystem.dll / filesystem_stdio.dll.
+	const char c0 = lpProcName[0];
+	const bool isCreateInterface = (c0 == 'C'
+		&& hModule != nullptr
+		&& (hModule == g_H_ClientDll || hModule == g_H_ResourceSystemDll || hModule == g_H_FileSystem_stdio)
+		&& 0 == std::strcmp(lpProcName, "CreateInterface"));
+	const bool isGetProcAddress = (!isCreateInterface
+		&& c0 == 'G'
+		&& 0 == std::strcmp(lpProcName, "GetProcAddress"));
+	if (!isCreateInterface && !isGetProcAddress)
+		return result;
+
+	HMODULE caller = nullptr;
+	if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			(LPCWSTR)_ReturnAddress(), &caller) && caller) {
+		HMODULE hTier0 = g_H_Tier0_Cached.load(std::memory_order_relaxed);
+		if (!hTier0) {
+			hTier0 = GetModuleHandleW(L"tier0.dll");
+			if (hTier0) g_H_Tier0_Cached.store(hTier0, std::memory_order_relaxed);
+		}
+		if (caller == hTier0)
+			return Tier0GetProcAddressFilter(hModule, lpProcName, result);
+
+		if (isCreateInterface) {
+			HMODULE hRenderDoc = g_H_RenderDoc_Cached.load(std::memory_order_relaxed);
+			if (!hRenderDoc) {
+				hRenderDoc = GetModuleHandleW(L"renderdoc.dll");
+				if (hRenderDoc) g_H_RenderDoc_Cached.store(hRenderDoc, std::memory_order_relaxed);
+			}
+			if (caller == hRenderDoc)
 				return Tier0GetProcAddressFilter(hModule, lpProcName, result);
 		}
 	}
@@ -2936,6 +2975,26 @@ CAfxImportsHook g_Import_PROCESS(CAfxImportsHooks({
 
 advancedfx::CThreadPool * g_pThreadPool = nullptr;
 advancedfx::CGrowingBufferPoolThreadSafe * g_pImageBufferPoolThreadSafe = nullptr;
+
+namespace {
+std::atomic<bool> g_ThreadPoolReady{ false };
+std::mutex g_ThreadPoolInitMutex;
+size_t g_ThreadPoolThreadCount = 0;
+bool g_ThreadPoolCountInitialized = false;
+}
+
+void AfxEnsureRecordingThreadPool() {
+	if (g_ThreadPoolReady.load(std::memory_order_acquire))
+		return;
+	std::lock_guard<std::mutex> lock(g_ThreadPoolInitMutex);
+	if (!g_pThreadPool) {
+		const size_t count = g_ThreadPoolCountInitialized
+			? g_ThreadPoolThreadCount
+			: advancedfx::CThreadPool::GetDefaultThreadCount();
+		g_pThreadPool = new advancedfx::CThreadPool(count);
+	}
+	g_ThreadPoolReady.store(true, std::memory_order_release);
+}
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
 {
@@ -2998,7 +3057,11 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
 					thread_pool_thread_count = (size_t)wcstoul( g_CommandLine->GetArgV(idx + 1), nullptr, 10);
 				}
 			}
-			g_pThreadPool = new advancedfx::CThreadPool(thread_pool_thread_count);
+			// Defer thread-pool creation out of DllMain (avoids spawning up to 31 idle worker
+			// threads under the OS loader lock when recording is never used; initialized lazily
+			// via AfxEnsureRecordingThreadPool() as soon as recording begins).
+			g_ThreadPoolThreadCount = thread_pool_thread_count;
+			g_ThreadPoolCountInitialized = true;
 
 			g_pImageBufferPoolThreadSafe = new advancedfx::CGrowingBufferPoolThreadSafe();
 

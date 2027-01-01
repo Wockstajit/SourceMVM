@@ -82,23 +82,27 @@ public:
 		if (n == 0) {
 			ListRowSpec spec;
 			spec.name = T("No camera keys");
-			spec.meta = TF("Press {0} to place one", "K");
+			spec.meta = TF("Press {0} to place one", c.m.hud.movie.keyPlace.c_str());
 			ListRow("none", Rect(area.min.x, y, area.max.x, y + rowH), spec);
 			y += rowH;
-		}
-		for (int i = 0; i < n; ++i) {
-			const CameraPathModel::Key& k = p.keys[(size_t)i];
-			ListRowSpec spec;
-			spec.name = TF("Camera key {0}", i + 1);
-			spec.meta = (i == p.selected)
-				? Fmt("%s \xC2\xB7 %s \xC2\xB7 %s", TF("Tick {0}", k.tick), p.smooth ? T("Smooth") : T("Linear"), TF("FOV {0}", Fmt("%.1f", k.fov)))
-				: Fmt("%s \xC2\xB7 %s", TF("Tick {0}", k.tick), p.smooth ? T("Smooth") : T("Linear"));
-			spec.trailing = ClockText(c.m.demo.Seconds(k.tick));
-			spec.selected = i == p.selected;
-			ImGui::PushID(i);
-			if (ListRow("key", Rect(area.min.x, y, area.max.x, y + rowH), spec)) c.act.Run("mirv_filmmaker camtl select %d", i);
-			ImGui::PopID();
-			y += rowH;
+		} else {
+			const int first = std::max(0, (int)std::floor(scroll / rowH));
+			const int last = std::min(n, std::max(0, (int)std::ceil((scroll + area.H()) / rowH)));
+			for (int i = first; i < last; ++i) {
+				const float ry = y + (float)i * rowH;
+				const CameraPathModel::Key& k = p.keys[(size_t)i];
+				ListRowSpec spec;
+				spec.name = TF("Camera key {0}", i + 1);
+				spec.meta = (i == p.selected)
+					? Fmt("%s \xC2\xB7 %s \xC2\xB7 %s", TF("Tick {0}", k.tick), p.smooth ? T("Smooth") : T("Linear"), TF("FOV {0}", Fmt("%.1f", k.fov)))
+					: Fmt("%s \xC2\xB7 %s", TF("Tick {0}", k.tick), p.smooth ? T("Smooth") : T("Linear"));
+				spec.trailing = ClockText(c.m.demo.Seconds(k.tick));
+				spec.selected = i == p.selected;
+				ImGui::PushID(i);
+				if (ListRow("key", Rect(area.min.x, ry, area.max.x, ry + rowH), spec)) c.act.Run("mirv_filmmaker camtl select %d", i);
+				ImGui::PopID();
+			}
+			y += (float)n * rowH;
 		}
 		// Clear all: a second press within three seconds confirms.
 		y += S(8.0f);
@@ -169,10 +173,13 @@ public:
 			const Rect row = col.Row(Surf().controlH);
 			const float gap = S(6.0f);
 			const float delW = ButtonWidth(T("Delete"));
-			const float w = (row.W() - delW - gap * 2.0f) * 0.5f;
+			// Equal halves, unless a long translation needs more of the row than its half.
+			const float both = row.W() - delW - gap * 2.0f, half = both * 0.5f;
+			const float need1 = ButtonWidth(T("Reposition")), need2 = ButtonWidth(T("Move to playhead"));
+			const float w = need2 > half ? std::max(std::min(half, need1), both - need2) : need1 > half ? std::min(need1, both - need2) : half;
 			if (Button("repos", Rect(row.min.x, row.min.y, row.min.x + w, row.max.y), T("Reposition"), ButtonKind::Plain, has))
 				c.act.Run("mirv_filmmaker marker reposition");
-			if (Button("retime", Rect(row.min.x + w + gap, row.min.y, row.min.x + w * 2.0f + gap, row.max.y), T("Move to playhead"),
+			if (Button("retime", Rect(row.min.x + w + gap, row.min.y, row.min.x + both + gap, row.max.y), T("Move to playhead"),
 				ButtonKind::Plain, has))
 				c.act.Run("mirv_filmmaker camtl movekey %d %d", p.selected, c.m.demo.tick);
 			if (Button("del", Rect(row.max.x - delW, row.min.y, row.max.x, row.max.y), T("Delete"), ButtonKind::Danger, has))
@@ -190,15 +197,15 @@ public:
 			float fov = has ? k->fov : 90.0f;
 			SliderSpec fovSpec;
 			fovSpec.min = 1.0f; fovSpec.max = 170.0f; fovSpec.step = 0.1f;
-			if (SliderRow("fov", col, T("FOV"), fov, fovSpec, has ? Fmt("%.1f", k->fov) : "\xE2\x80\x94", has))
-				c.act.Run("mirv_filmmaker camtl setvalpreview %d %d %.3f", p.selected, kChFov, fov);
-			EditSpan(c, "fov");
+			const bool fovSet = SliderRow("fov", col, T("FOV"), fov, fovSpec, has ? Fmt("%.1f", k->fov) : "\xE2\x80\x94", has);
+			if (fovSet) c.act.Run("mirv_filmmaker camtl setvalpreview %d %d %.3f", p.selected, kChFov, fov);
+			EditSpan(c, "fov", fovSet);
 			float roll = has ? k->roll : 0.0f;
 			SliderSpec rollSpec;
 			rollSpec.min = -180.0f; rollSpec.max = 180.0f; rollSpec.step = 0.1f; rollSpec.fillFromZero = true;
-			if (SliderRow("roll", col, T("Roll"), roll, rollSpec, has ? RollText(k->roll) : "\xE2\x80\x94", has))
-				c.act.Run("mirv_filmmaker camtl setvalpreview %d %d %.3f", p.selected, kChRoll, roll);
-			EditSpan(c, "roll");
+			const bool rollSet = SliderRow("roll", col, T("Roll"), roll, rollSpec, has ? RollText(k->roll) : "\xE2\x80\x94", has);
+			if (rollSet) c.act.Run("mirv_filmmaker camtl setvalpreview %d %d %.3f", p.selected, kChRoll, roll);
+			EditSpan(c, "roll", rollSet);
 			if (!has) NoteRow(col, T("Select a key to edit its lens."));
 		}
 
@@ -285,12 +292,12 @@ public:
 		} else {
 			s.headline = p.keys.empty() ? T("No camera keys") : T("No key selected");
 			s.headlineNote = nullptr;
-			s.detail = p.keys.empty() ? TF("Press {0} to place one", "K") : nullptr;
+			s.detail = p.keys.empty() ? TF("Press {0} to place one", c.m.hud.movie.keyPlace.c_str()) : nullptr;
 		}
 	}
 
-	int Shortcuts(PanelCtx&, const Shortcut*& out) override {
-		static const Shortcut keys[] = {
+	int Shortcuts(PanelCtx& c, const Shortcut*& out) override {
+		static Shortcut keys[] = {
 			{ { "K" }, 1, TX("Place key") },
 			{ { "J" }, 1, TX("Play path") },
 			{ { "L" }, 1, TX("Delete key") },
@@ -301,17 +308,24 @@ public:
 			{ { "Ctrl" }, 1, TX("+ scroll: FOV") },
 			{ { "X / Z" }, 1, TX("Roll right / left") },
 		};
+		// The keys these are bound to now.
+		const HudModel::Movie& mv = c.m.hud.movie;
+		keys[0].keys[0] = mv.keyPlace.c_str();
+		keys[1].keys[0] = mv.keyPlay.c_str();
+		keys[2].keys[0] = mv.keyDelete.c_str();
+		keys[3].keys[0] = mv.keyEdit.c_str();
 		out = keys;
 		return (int)(sizeof(keys) / sizeof(keys[0]));
 	}
 
 private:
-	// Wraps the last slider's drag in editbegin / editend so one drag is one undo step.
-	static void EditSpan(PanelCtx& c, const char* id) {
+	// Wraps the last slider's drag in editbegin / editend so one drag is one undo step. A typed value
+	// (changed without the slider being held) opened its own edit, which ends here too.
+	static void EditSpan(PanelCtx& c, const char* id, bool changed) {
 		const bool active = ImGui::IsItemActive();
 		bool& was = c.Flag(Fmt("camera.path.edit.%s", id), false);
 		if (active && !was) c.act.Run("mirv_filmmaker camtl editbegin");
-		if (!active && was) c.act.Run("mirv_filmmaker camtl editend");
+		if (!active && (was || changed)) c.act.Run("mirv_filmmaker camtl editend");
 		was = active;
 	}
 
@@ -500,7 +514,7 @@ private:
 			}
 			NoteRow(col, msg.c_str(), ok ? Ink::Body : Ink::Danger);
 		} else {
-			NoteRow(col, TF("Replaces keys within the shot. Press {0} to play the camera path.", "J"), Ink::Faint);
+			NoteRow(col, TF("Replaces keys within the shot. Press {0} to play the camera path.", c.m.hud.movie.keyPlay.c_str()), Ink::Faint);
 		}
 	}
 };

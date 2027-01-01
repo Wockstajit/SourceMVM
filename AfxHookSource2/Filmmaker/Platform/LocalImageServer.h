@@ -27,4 +27,7 @@ std::string Url(const std::string &prefix);
 int Port();
 unsigned Served();
 
+// Closes the listening socket and stops the loopback server thread cleanly.
+void Shutdown();
+
 } // namespace Filmmaker::LocalImageServer

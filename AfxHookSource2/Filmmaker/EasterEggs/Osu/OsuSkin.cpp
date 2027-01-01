@@ -108,9 +108,14 @@ bool FromLazer(std::string& name, std::map<std::string, fs::path>& files, bool& 
 	std::string id = Lower(IniValue(ini, "Skin"));
 	id.erase(std::remove(id.begin(), id.end(), '-'), id.end());
 	if (id.size() != 32) return false;
-	const std::string realm = OsuPlatform::ReadFile(root / L"client.realm");
-	if (realm.empty()) return false;
-	const std::vector<uint8_t> data(realm.begin(), realm.end());
+	std::ifstream rf(root / L"client.realm", std::ios::binary | std::ios::ate);
+	if (!rf) return false;
+	const auto realmSize = rf.tellg();
+	if (realmSize <= 0) return false;
+	std::vector<uint8_t> data(static_cast<size_t>(realmSize));
+	rf.seekg(0);
+	if (!rf.read(reinterpret_cast<char*>(data.data()), realmSize)) return false;
+	rf.close();
 	OsuRealm::Reader r(data);
 	std::vector<OsuRealm::SkinFiles> skins;
 	std::string err;

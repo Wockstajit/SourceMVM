@@ -7,10 +7,12 @@
 #include "../Props/PropEditMath.h"
 #include "../Environment/EnvironmentScene.h"
 #include "../Movie/CameraBridge.h"
+#include "../Ui/Host/NativeUiHost.h"
 #include "../Platform/JsonBuilder.h"
 #include "../Platform/TextEncoding.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../../MirvTime.h"
+#include "../../RenderSystemDX11Hooks.h" // AfxStreams_IsRcording
 #include "../../../Shared/AfxConsole.h"
 
 #include <windows.h>
@@ -23,13 +25,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 namespace Filmmaker::WorldDecals {
 using Microsoft::WRL::ComPtr;
@@ -40,6 +46,7 @@ struct MfApi {
 	HMODULE mfplat = nullptr;
 	HMODULE mfreadwrite = nullptr;
 	HRESULT (WINAPI* Startup)(ULONG, DWORD) = nullptr;
+	HRESULT (WINAPI* Shutdown)() = nullptr;
 	HRESULT (WINAPI* CreateAttributes)(IMFAttributes**, UINT32) = nullptr;
 	HRESULT (WINAPI* CreateMediaType)(IMFMediaType**) = nullptr;
 	HRESULT (WINAPI* CreateSourceReaderFromURL)(LPCWSTR, IMFAttributes*, IMFSourceReader**) = nullptr;
@@ -53,6 +60,7 @@ struct MfApi {
 		mfreadwrite = LoadLibraryW(L"mfreadwrite.dll");
 		if (!mfplat || !mfreadwrite) return false;
 		Startup = reinterpret_cast<decltype(Startup)>(GetProcAddress(mfplat, "MFStartup"));
+		Shutdown = reinterpret_cast<decltype(Shutdown)>(GetProcAddress(mfplat, "MFShutdown"));
 		CreateAttributes = reinterpret_cast<decltype(CreateAttributes)>(GetProcAddress(mfplat, "MFCreateAttributes"));
 		CreateMediaType = reinterpret_cast<decltype(CreateMediaType)>(GetProcAddress(mfplat, "MFCreateMediaType"));
 		CreateSourceReaderFromURL = reinterpret_cast<decltype(CreateSourceReaderFromURL)>(
@@ -62,35 +70,48 @@ struct MfApi {
 		ready = SUCCEEDED(hr);
 		return ready;
 	}
+
+	void Uninit() {
+		if (ready && Shutdown) Shutdown();
+		ready = false;
+		tried = false;
+	}
 } g_mf;
 
 struct VideoDecoder {
 	std::wstring path;
+	std::wstring failedPath;
 	ComPtr<IMFSourceReader> reader;
 	uint32_t width = 0, height = 0;
 	double durationSec = 0.0;
 	double lastDecodedSec = -1e9;
 	bool ok = false;
-	std::shared_ptr<TextureBitmap> currentFrame;
+	std::shared_ptr<TextureBitmap> ring[2];
+	int ringIdx = 0;
+	std::shared_ptr<const TextureBitmap> currentFrame;
 
-	bool Open(const std::wstring& filePath) {
+	bool Open(const std::wstring& filePath, uint64_t initialRevision) {
+		auto fail = [&]() {
+			Close();
+			failedPath = filePath;
+			return false;
+		};
 		Close();
 		path = filePath;
-		if (!g_mf.Ensure()) return false;
-		CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		failedPath.clear();
+		if (!g_mf.Ensure()) return fail();
 		ComPtr<IMFAttributes> attrs;
-		if (FAILED(g_mf.CreateAttributes(&attrs, 1))) return false;
+		if (FAILED(g_mf.CreateAttributes(&attrs, 1))) return fail();
 		attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
 		if (FAILED(g_mf.CreateSourceReaderFromURL(filePath.c_str(), attrs.Get(), &reader)) || !reader)
-			return false;
+			return fail();
 
 		ComPtr<IMFMediaType> type;
-		if (FAILED(g_mf.CreateMediaType(&type))) { Close(); return false; }
+		if (FAILED(g_mf.CreateMediaType(&type))) return fail();
 		type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
 		type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-		if (FAILED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, type.Get()))) {
-			Close(); return false;
-		}
+		if (FAILED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, type.Get())))
+			return fail();
 		ComPtr<IMFMediaType> outType;
 		if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &outType)) && outType) {
 			UINT64 sizeVal = 0;
@@ -106,22 +127,25 @@ struct VideoDecoder {
 			else if (var.vt == VT_I8) durationSec = (double)var.hVal.QuadPart / 10000000.0;
 		}
 		PropVariantClear(&var);
-		if (width == 0 || height == 0 || width > 4096 || height > 4096) { Close(); return false; }
+		if (width == 0 || height == 0 || width > 4096 || height > 4096) return fail();
 		ok = true;
-		DecodeAt(0.0, 1);
-		return ok;
+		DecodeAt(0.0, initialRevision);
+		if (!ok || !currentFrame) return fail();
+		return true;
 	}
 
 	void Close() {
 		reader.Reset();
 		currentFrame.reset();
+		ring[0].reset();
+		ring[1].reset();
 		width = height = 0;
 		durationSec = 0.0;
 		lastDecodedSec = -1e9;
 		ok = false;
 	}
 
-	// Decodes the video frame nearest `targetSec` into RGBA8.
+	// Decodes the video frame nearest `targetSec` into RGBA8 (runs strictly on the video worker thread).
 	bool DecodeAt(double targetSec, uint64_t nextRevision) {
 		if (!ok || !reader) return false;
 		if (targetSec < 0.0) targetSec = 0.0;
@@ -162,19 +186,24 @@ struct VideoDecoder {
 			if (FAILED(buf->Lock(&raw, &maxLen, &curLen)) || !raw) break;
 			const size_t expected = (size_t)width * height * 4;
 			if (curLen >= expected) {
-				auto bmp = std::make_shared<TextureBitmap>();
-				bmp->width = width;
-				bmp->height = height;
-				bmp->revision = nextRevision;
-				bmp->rgba.resize(expected);
+				// Reuse a ping-pong buffer when the renderer is done with the inactive slot.
+				ringIdx ^= 1;
+				std::shared_ptr<TextureBitmap>& slot = ring[ringIdx];
+				if (!slot || slot.use_count() > 1)
+					slot = std::make_shared<TextureBitmap>();
+				slot->width = width;
+				slot->height = height;
+				slot->revision = nextRevision;
+				slot->rgba.resize(expected);
+				uint8_t* dst = slot->rgba.data();
 				// MFVideoFormat_RGB32 is BGRX; convert to RGBA with alpha = 255.
 				for (size_t p = 0; p < expected; p += 4) {
-					bmp->rgba[p + 0] = raw[p + 2];
-					bmp->rgba[p + 1] = raw[p + 1];
-					bmp->rgba[p + 2] = raw[p + 0];
-					bmp->rgba[p + 3] = 255;
+					dst[p + 0] = raw[p + 2];
+					dst[p + 1] = raw[p + 1];
+					dst[p + 2] = raw[p + 0];
+					dst[p + 3] = 255;
 				}
-				currentFrame = std::move(bmp);
+				currentFrame = slot;
 				lastDecodedSec = sampleSec;
 			}
 			buf->Unlock();
@@ -271,10 +300,37 @@ std::shared_ptr<TextureBitmap> RasterizeTextDecal(const Decal& d, uint64_t rev) 
 	return bmp;
 }
 
-std::shared_ptr<TextureBitmap> LoadImageDecal(const std::string& utf8Path, uint64_t rev) {
+struct CachedImageEntry {
+	uint64_t fileSize = 0;
+	int64_t mtimeTicks = 0;
+	std::weak_ptr<const TextureBitmap> bitmap;
+};
+std::mutex g_imageCacheMutex;
+std::unordered_map<std::string, CachedImageEntry> g_imageCache;
+
+std::shared_ptr<const TextureBitmap> LoadImageDecal(const std::string& utf8Path, uint64_t rev) {
 	if (utf8Path.empty()) return nullptr;
 	std::wstring wp = Utf8ToWide(utf8Path);
 	if (wp.empty()) return nullptr;
+
+	uint64_t fsize = 0;
+	int64_t mtime = 0;
+	bool haveStat = false;
+	WIN32_FILE_ATTRIBUTE_DATA fad{};
+	if (GetFileAttributesExW(wp.c_str(), GetFileExInfoStandard, &fad)) {
+		fsize = (uint64_t(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+		mtime = (int64_t(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+		haveStat = true;
+	}
+	if (haveStat) {
+		std::lock_guard<std::mutex> lock(g_imageCacheMutex);
+		auto it = g_imageCache.find(utf8Path);
+		if (it != g_imageCache.end() && it->second.fileSize == fsize && it->second.mtimeTicks == mtime) {
+			if (auto cached = it->second.bitmap.lock())
+				return cached;
+		}
+	}
+
 	Environment::MaterialImage img;
 	std::string err;
 	if (!Environment::LoadMaterialImage(wp, img, err)) {
@@ -286,30 +342,63 @@ std::shared_ptr<TextureBitmap> LoadImageDecal(const std::string& utf8Path, uint6
 	bmp->height = img.height;
 	bmp->revision = rev;
 	bmp->rgba = std::move(img.rgba);
+	if (haveStat) {
+		std::lock_guard<std::mutex> lock(g_imageCacheMutex);
+		g_imageCache[utf8Path] = CachedImageEntry{ fsize, mtime, bmp };
+	}
 	return bmp;
 }
 
 struct Entry {
 	Decal decal;
 	std::shared_ptr<const TextureBitmap> texture;
-	std::shared_ptr<VideoDecoder> video;
+	uint64_t videoGeneration = 0;
+	double lastVideoRequestSec = -1e9;
 	bool dirtyTexture = true;
 };
 
 std::mutex g_mutex;
 std::vector<Entry> g_entries;
+std::shared_ptr<const std::vector<RenderItem>> g_publishedSnapshot;
 int g_nextId = 1;
 int g_selectedId = -1;
 int g_grabId = -1;     // the decal being dragged in the view, -1 when none
 Decal g_grabBefore;    // its pose when the drag started, for cancel
-uint64_t g_texRevision = 1;
+std::atomic<uint64_t> g_texRevision{ 1 };
+std::atomic<uint64_t> g_videoGenCounter{ 1 };
 std::atomic<bool> g_anyEnabled{ false };
+std::atomic<bool> g_gpuReleasePending{ false };
 std::atomic<bool> g_pickerPending{ false };
+std::atomic<bool> g_pickerHasResultAtomic{ false };
 std::mutex g_pickerResultMutex;
 int g_pickerTargetId = -1;
 bool g_pickerIsVideo = false;
 std::string g_pickerChosenPath;
 bool g_pickerHasResult = false;
+
+// Dedicated async Media Foundation decode worker so seeking / decoding never stalls the main thread.
+struct VideoRequest {
+	int decalId = 0;
+	uint64_t generation = 0;
+	std::string mediaPath;
+	double demoTime = 0.0;
+	double videoStartTime = 0.0;
+	double videoSpeed = 1.0;
+	bool videoLoop = true;
+	bool reopen = false;
+};
+struct VideoWorkerState {
+	std::mutex lock;
+	std::condition_variable cv;
+	std::condition_variable cvIdle;
+	std::thread thread;
+	bool started = false;
+	bool busy = false; // decoding the batch it took
+	bool stop = false;
+	bool closeAll = false;
+	std::vector<int> closeIds;
+	std::unordered_map<int, VideoRequest> pending;
+} g_videoWorker;
 
 Entry* FindLocked(int id) {
 	for (auto& e : g_entries)
@@ -317,11 +406,121 @@ Entry* FindLocked(int id) {
 	return nullptr;
 }
 
-void UpdateEnabledFlagLocked() {
+void PublishSnapshotLocked() {
+	auto snap = std::make_shared<std::vector<RenderItem>>();
+	snap->reserve(g_entries.size());
 	bool any = false;
-	for (const auto& e : g_entries)
-		if (e.decal.enabled) { any = true; break; }
-	g_anyEnabled.store(any, std::memory_order_release);
+	for (const auto& e : g_entries) {
+		if (!e.decal.enabled) continue;
+		any = true;
+		snap->push_back(RenderItem{ e.decal, e.texture });
+	}
+	const bool prev = g_anyEnabled.exchange(any, std::memory_order_acq_rel);
+	if (prev && !any)
+		g_gpuReleasePending.store(true, std::memory_order_release);
+	g_publishedSnapshot = std::move(snap);
+}
+
+void UpdateEnabledFlagLocked() {
+	PublishSnapshotLocked();
+}
+
+void VideoWorkerLoop() {
+	const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	std::unordered_map<int, VideoDecoder> decoders;
+	for (;;) {
+		bool doCloseAll = false;
+		std::vector<int> toClose;
+		std::unordered_map<int, VideoRequest> batch;
+		{
+			std::unique_lock<std::mutex> lk(g_videoWorker.lock);
+			g_videoWorker.busy = false;
+			g_videoWorker.cvIdle.notify_all();
+			g_videoWorker.cv.wait(lk, []() {
+				return g_videoWorker.stop || g_videoWorker.closeAll
+					|| !g_videoWorker.closeIds.empty() || !g_videoWorker.pending.empty();
+			});
+			if (g_videoWorker.stop) break;
+			doCloseAll = g_videoWorker.closeAll;
+			g_videoWorker.closeAll = false;
+			toClose.swap(g_videoWorker.closeIds);
+			batch.swap(g_videoWorker.pending);
+			g_videoWorker.busy = true;
+		}
+		if (doCloseAll) decoders.clear();
+		for (int id : toClose) decoders.erase(id);
+		for (const auto& kv : batch) {
+			const VideoRequest& req = kv.second;
+			auto& dec = decoders[req.decalId];
+			const std::wstring wp = req.mediaPath.empty() ? std::wstring{} : Utf8ToWide(req.mediaPath);
+			if (wp.empty()) continue;
+			if (req.reopen) dec.failedPath.clear();
+			if (!req.reopen && !dec.ok && wp == dec.failedPath) continue;
+			const bool needOpen = req.reopen || !dec.ok || dec.path != wp;
+			if (needOpen) {
+				const uint64_t openRev = g_texRevision.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (!dec.Open(wp, openRev)) continue;
+			}
+			double t = (req.demoTime - req.videoStartTime) * req.videoSpeed;
+			if (t < 0.0) t = 0.0;
+			if (req.videoLoop && dec.durationSec > 0.05)
+				t = std::fmod(t, dec.durationSec);
+			const uint64_t nextRev = g_texRevision.fetch_add(1, std::memory_order_relaxed) + 1;
+			const bool decoded = dec.DecodeAt(t, nextRev);
+			if (!decoded && !needOpen) continue;
+			if (!dec.currentFrame) continue;
+			auto frame = dec.currentFrame;
+			std::lock_guard<std::mutex> lk(g_mutex);
+			Entry* e = FindLocked(req.decalId);
+			if (!e || e->dirtyTexture || e->videoGeneration != req.generation) continue;
+			e->decal.textureRevision = frame->revision;
+			e->texture = std::move(frame);
+			PublishSnapshotLocked();
+		}
+	}
+	decoders.clear();
+	g_mf.Uninit();
+	if (SUCCEEDED(comHr)) CoUninitialize();
+}
+
+void EnsureVideoWorkerStarted() {
+	std::lock_guard<std::mutex> lk(g_videoWorker.lock);
+	if (g_videoWorker.started) return;
+	g_videoWorker.stop = false;
+	g_videoWorker.started = true;
+	g_videoWorker.thread = std::thread(VideoWorkerLoop);
+}
+
+void StopVideoWorker() {
+	std::thread toJoin;
+	{
+		std::lock_guard<std::mutex> lk(g_videoWorker.lock);
+		if (!g_videoWorker.started) return;
+		g_videoWorker.stop = true;
+		g_videoWorker.pending.clear();
+		g_videoWorker.closeIds.clear();
+		g_videoWorker.closeAll = false;
+		g_videoWorker.started = false;
+		toJoin = std::move(g_videoWorker.thread);
+	}
+	g_videoWorker.cv.notify_all();
+	if (toJoin.joinable()) toJoin.join();
+}
+
+void EnqueueVideoCloseAll() {
+	std::lock_guard<std::mutex> lk(g_videoWorker.lock);
+	if (!g_videoWorker.started) return;
+	g_videoWorker.closeAll = true;
+	g_videoWorker.pending.clear();
+	g_videoWorker.cv.notify_one();
+}
+
+void EnqueueVideoClose(int id) {
+	std::lock_guard<std::mutex> lk(g_videoWorker.lock);
+	if (!g_videoWorker.started) return;
+	g_videoWorker.pending.erase(id);
+	g_videoWorker.closeIds.push_back(id);
+	g_videoWorker.cv.notify_one();
 }
 
 // The map surface under viewport point (u, v): the hit and its normal turned toward the camera.
@@ -410,6 +609,7 @@ void StartMediaPicker(int decalId, bool isVideo) {
 			g_pickerIsVideo = isVideo;
 			g_pickerChosenPath = std::move(utf8);
 			g_pickerHasResult = true;
+			g_pickerHasResultAtomic.store(true, std::memory_order_release);
 		}
 		g_pickerPending.store(false, std::memory_order_release);
 	}).detach();
@@ -418,37 +618,74 @@ void StartMediaPicker(int decalId, bool isVideo) {
 } // namespace
 
 void OnLevelInit() {
-	std::lock_guard<std::mutex> lock(g_mutex);
-	g_entries.clear();
-	g_selectedId = -1;
-	g_grabId = -1;
-	g_nextId = 1;
-	g_anyEnabled.store(false, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		g_entries.clear();
+		g_selectedId = -1;
+		g_grabId = -1;
+		g_nextId = 1;
+		g_publishedSnapshot.reset();
+		g_anyEnabled.store(false, std::memory_order_release);
+		g_gpuReleasePending.store(true, std::memory_order_release);
+	}
+	EnqueueVideoCloseAll();
+	{
+		std::lock_guard<std::mutex> lk(g_imageCacheMutex);
+		g_imageCache.clear();
+	}
 }
 
 void Shutdown() {
 	OnLevelInit();
+	StopVideoWorker();
 }
 
 bool AnyEnabled() {
+	return g_anyEnabled.load(std::memory_order_acquire)
+		|| g_gpuReleasePending.load(std::memory_order_acquire);
+}
+
+bool HasEnabledDecals() {
 	return g_anyEnabled.load(std::memory_order_acquire);
 }
 
+bool ConsumeGpuReleaseRequest() {
+	return g_gpuReleasePending.exchange(false, std::memory_order_acq_rel);
+}
+
 void RunMainThreadFrame() {
+	const bool hasPicker = g_pickerHasResultAtomic.load(std::memory_order_acquire);
+	// The map's collision has to be loaded before the first decal is placed or dragged: without it
+	// the decal floats in front of the camera instead of lying on the wall.
+	if (g_anyEnabled.load(std::memory_order_acquire) || NativeUi_ConfigUp()) Environment::MapCollisionGrid_Pump();
+	if (!g_anyEnabled.load(std::memory_order_acquire) && !hasPicker)
+		return;
+
 	// Consume any completed native file picker result.
-	{
+	if (hasPicker) {
 		std::lock_guard<std::mutex> plock(g_pickerResultMutex);
 		if (g_pickerHasResult) {
 			g_pickerHasResult = false;
-			std::lock_guard<std::mutex> lock(g_mutex);
-			if (Entry* e = FindLocked(g_pickerTargetId)) {
-				e->decal.mediaPath = g_pickerChosenPath;
-				e->decal.kind = g_pickerIsVideo ? DecalKind::Video : DecalKind::Image;
-				e->dirtyTexture = true;
-				e->video.reset();
+			g_pickerHasResultAtomic.store(false, std::memory_order_relaxed);
+			int closeVideoId = -1;
+			{
+				std::lock_guard<std::mutex> lock(g_mutex);
+				if (Entry* e = FindLocked(g_pickerTargetId)) {
+					e->decal.mediaPath = g_pickerChosenPath;
+					e->decal.kind = g_pickerIsVideo ? DecalKind::Video : DecalKind::Image;
+					e->dirtyTexture = true;
+					e->videoGeneration = g_videoGenCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+					e->lastVideoRequestSec = -1e9;
+					closeVideoId = e->decal.id;
+					PublishSnapshotLocked();
+				}
 			}
+			if (closeVideoId >= 0) EnqueueVideoClose(closeVideoId);
 		}
 	}
+
+	if (!g_anyEnabled.load(std::memory_order_acquire))
+		return;
 
 	double demoTime = 0.0;
 	if (!g_MirvTime.GetCurrentDemoTime(demoTime)) demoTime = g_MirvTime.curtime_get();
@@ -458,13 +695,13 @@ void RunMainThreadFrame() {
 	// collects the work here and publishes each result below.
 	struct Job {
 		Decal decal;
-		std::shared_ptr<VideoDecoder> video; // keeps the decoder alive if its entry is removed
-		bool rebuild;
 		uint64_t revision;
 	};
 	std::vector<Job> jobs;
+	std::vector<VideoRequest> videoReqs;
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);
+		bool poseChanged = false;
 		for (auto& e : g_entries) {
 			if (!e.decal.enabled) continue;
 
@@ -473,23 +710,70 @@ void RunMainThreadFrame() {
 			if (e.decal.attachObjectId > 0) {
 				float parentPos[3] = {}, parentAng[3] = {};
 				if (Environment::ObjectWorldPose(e.decal.attachObjectId, parentPos, parentAng)) {
+					float newPos[3] = {}, newAng[3] = {};
 					ComposeAttachedPose(parentPos, parentAng,
 						e.decal.attachOffset, e.decal.attachAngles,
-						e.decal.position, e.decal.angles);
+						newPos, newAng);
+					if (std::memcmp(e.decal.position, newPos, sizeof(newPos)) != 0
+						|| std::memcmp(e.decal.angles, newAng, sizeof(newAng)) != 0) {
+						std::memcpy(e.decal.position, newPos, sizeof(newPos));
+						std::memcpy(e.decal.angles, newAng, sizeof(newAng));
+						poseChanged = true;
+					}
 				}
 			}
 
-			// Rebuild text / image / video textures as needed.
+			// Rebuild text / image textures synchronously (one-shot on edit); dispatch video frames to worker.
 			const bool video = e.decal.kind == DecalKind::Video;
 			const bool rebuild = e.dirtyTexture
 				&& (video || e.decal.kind == DecalKind::Text || e.decal.kind == DecalKind::Image);
-			if (rebuild) {
-				e.dirtyTexture = false;
-				if (video && !e.video) e.video = std::make_shared<VideoDecoder>();
+			if (rebuild) e.dirtyTexture = false;
+
+			if (video) {
+				if (rebuild && e.videoGeneration == 0)
+					e.videoGeneration = g_videoGenCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+				const double targetSec = std::max(0.0, (demoTime - e.decal.videoStartTime) * e.decal.videoSpeed);
+				if (rebuild || (!e.decal.mediaPath.empty() && std::fabs(targetSec - e.lastVideoRequestSec) >= 0.014)) {
+					e.lastVideoRequestSec = targetSec;
+					VideoRequest vr{};
+					vr.decalId = e.decal.id;
+					vr.generation = e.videoGeneration;
+					vr.mediaPath = e.decal.mediaPath;
+					vr.demoTime = demoTime;
+					vr.videoStartTime = e.decal.videoStartTime;
+					vr.videoSpeed = e.decal.videoSpeed;
+					vr.videoLoop = e.decal.videoLoop;
+					vr.reopen = rebuild;
+					videoReqs.push_back(std::move(vr));
+				}
+			} else if (rebuild) {
+				const uint64_t nextRev = g_texRevision.fetch_add(1, std::memory_order_relaxed) + 1;
+				jobs.push_back(Job{ e.decal, nextRev });
 			}
-			if (rebuild || (video && e.video))
-				jobs.push_back(Job{ e.decal, video ? e.video : nullptr, rebuild, ++g_texRevision });
 		}
+		if (poseChanged) PublishSnapshotLocked();
+	}
+
+	if (!videoReqs.empty()) {
+		EnsureVideoWorkerStarted();
+		{
+			std::lock_guard<std::mutex> lk(g_videoWorker.lock);
+			for (auto& vr : videoReqs) {
+				auto it = g_videoWorker.pending.find(vr.decalId);
+				if (it != g_videoWorker.pending.end() && it->second.reopen)
+					vr.reopen = true;
+				g_videoWorker.pending[vr.decalId] = std::move(vr);
+			}
+		}
+		g_videoWorker.cv.notify_one();
+	}
+	// A recorded frame shows the video frame of its own time: live playback may show a late one.
+	if (AfxStreams_IsRcording()) {
+		std::unique_lock<std::mutex> lk(g_videoWorker.lock);
+		if (g_videoWorker.started)
+			g_videoWorker.cvIdle.wait_for(lk, std::chrono::seconds(2), []() {
+				return g_videoWorker.pending.empty() && !g_videoWorker.busy;
+			});
 	}
 
 	for (const Job& job : jobs) {
@@ -498,40 +782,27 @@ void RunMainThreadFrame() {
 			texture = RasterizeTextDecal(job.decal, job.revision);
 		} else if (job.decal.kind == DecalKind::Image) {
 			texture = LoadImageDecal(job.decal.mediaPath, job.revision);
-		} else {
-			VideoDecoder& decoder = *job.video; // only this function touches a decoder
-			if (job.rebuild) {
-				std::wstring wp = job.decal.mediaPath.empty() ? std::wstring{} : Utf8ToWide(job.decal.mediaPath);
-				if (!wp.empty())
-					decoder.Open(wp);
-			}
-			if (!decoder.ok) continue;
-			double t = (demoTime - job.decal.videoStartTime) * job.decal.videoSpeed;
-			if (t < 0.0) t = 0.0;
-			if (job.decal.videoLoop && decoder.durationSec > 0.05)
-				t = std::fmod(t, decoder.durationSec);
-			if (!decoder.DecodeAt(t, job.revision)) continue;
-			texture = decoder.currentFrame;
 		}
+		if (!texture) continue;
 
 		std::lock_guard<std::mutex> lock(g_mutex);
 		Entry* e = FindLocked(job.decal.id);
-		// Removed, or changed while the work ran (dirty again, or a new decoder): drop the result.
-		if (!e || e->dirtyTexture || (job.video && e->video != job.video)) continue;
-		e->decal.textureRevision = job.revision;
+		// Removed, or changed while the work ran (dirty again): drop the result.
+		if (!e || e->dirtyTexture) continue;
+		e->decal.textureRevision = texture->revision;
 		e->texture = std::move(texture);
+		PublishSnapshotLocked();
 	}
 }
 
-std::vector<RenderItem> RenderSnapshot() {
+std::shared_ptr<const std::vector<RenderItem>> RenderSnapshotShared() {
 	std::lock_guard<std::mutex> lock(g_mutex);
-	std::vector<RenderItem> out;
-	out.reserve(g_entries.size());
-	for (const auto& e : g_entries) {
-		if (!e.decal.enabled) continue;
-		out.push_back(RenderItem{ e.decal, e.texture });
-	}
-	return out;
+	return g_publishedSnapshot;
+}
+
+std::vector<RenderItem> RenderSnapshot() {
+	auto snap = RenderSnapshotShared();
+	return snap ? *snap : std::vector<RenderItem>{};
 }
 
 void AppendStateJson(std::ostringstream& out) {
@@ -653,11 +924,14 @@ void RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 	}
 	if (0 == _stricmp(sub, "remove") && argc >= 4) {
 		const int id = std::atoi(args->ArgV(3));
-		std::lock_guard<std::mutex> lock(g_mutex);
-		g_entries.erase(std::remove_if(g_entries.begin(), g_entries.end(),
-			[id](const Entry& e) { return e.decal.id == id; }), g_entries.end());
-		if (g_selectedId == id) g_selectedId = g_entries.empty() ? -1 : g_entries.back().decal.id;
-		UpdateEnabledFlagLocked();
+		{
+			std::lock_guard<std::mutex> lock(g_mutex);
+			g_entries.erase(std::remove_if(g_entries.begin(), g_entries.end(),
+				[id](const Entry& e) { return e.decal.id == id; }), g_entries.end());
+			if (g_selectedId == id) g_selectedId = g_entries.empty() ? -1 : g_entries.back().decal.id;
+			UpdateEnabledFlagLocked();
+		}
+		EnqueueVideoClose(id);
 		return;
 	}
 	if (0 == _stricmp(sub, "duplicate") && argc >= 4) {
@@ -670,7 +944,13 @@ void RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 		copy.decal.id = g_nextId++;
 		copy.decal.name += " copy";
 		copy.decal.position[0] += 16.0f;
-		copy.dirtyTexture = true;
+		if ((copy.decal.kind == DecalKind::Text || copy.decal.kind == DecalKind::Image)
+			&& !src->dirtyTexture && src->texture) {
+			copy.texture = src->texture;
+			copy.dirtyTexture = false;
+		} else {
+			copy.dirtyTexture = true;
+		}
 		g_selectedId = copy.decal.id;
 		g_entries.push_back(std::move(copy));
 		UpdateEnabledFlagLocked();
@@ -702,6 +982,7 @@ void RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 		if (!e) { g_grabId = -1; return; }
 		e->decal.attachObjectId = -1;
 		DragDecalToSurface(hit, normal, yaw, e->decal);
+		PublishSnapshotLocked();
 		return;
 	}
 	if (0 == _stricmp(sub, "release")) {
@@ -712,7 +993,7 @@ void RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 	if (0 == _stricmp(sub, "cancel")) {
 		std::lock_guard<std::mutex> lock(g_mutex);
 		if (g_grabId >= 0) {
-			if (Entry* e = FindLocked(g_grabId)) e->decal = g_grabBefore;
+			if (Entry* e = FindLocked(g_grabId)) { e->decal = g_grabBefore; PublishSnapshotLocked(); }
 		}
 		g_grabId = -1;
 		return;
@@ -735,6 +1016,7 @@ void RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 				} else {
 					PlaceAheadOfCamera(e->decal, std::fabs(e->decal.angles[0]) > 80.0f);
 				}
+				PublishSnapshotLocked();
 			}
 			return;
 		}
@@ -743,6 +1025,7 @@ void RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 		if (Entry* e = FindLocked(id)) {
 			e->decal.attachObjectId = -1;
 			PlaceAheadOfCamera(e->decal, onFloor);
+			PublishSnapshotLocked();
 		}
 		return;
 	}
@@ -762,6 +1045,7 @@ void RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 			} else {
 				e->decal.attachObjectId = std::atoi(target);
 			}
+			PublishSnapshotLocked();
 		}
 		return;
 	}
@@ -796,6 +1080,7 @@ void RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 			e->decal.routeStartTime = (float)demoTime;
 			e->decal.routeAnimate = true;
 		}
+		PublishSnapshotLocked();
 		return;
 	}
 	if (0 == _stricmp(sub, "set") && argc >= 6) {
@@ -803,59 +1088,70 @@ void RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 		const char* f = args->ArgV(4);
 		const char* val = args->ArgV(5);
 		const float fv = (float)std::atof(val);
-		std::lock_guard<std::mutex> lock(g_mutex);
-		Entry* e = FindLocked(id);
-		if (!e) return;
-		Decal& d = e->decal;
-		if (0 == _stricmp(f, "enabled")) { d.enabled = fv > 0.5f || 0 == _stricmp(val, "on") || 0 == _stricmp(val, "true"); UpdateEnabledFlagLocked(); }
-		else if (0 == _stricmp(f, "render")) d.render = fv > 0.5f;
-		else if (0 == _stricmp(f, "x")) d.position[0] = fv;
-		else if (0 == _stricmp(f, "y")) d.position[1] = fv;
-		else if (0 == _stricmp(f, "z")) d.position[2] = fv;
-		else if (0 == _stricmp(f, "pitch")) d.angles[0] = Clamp(fv, -180.0f, 180.0f);
-		else if (0 == _stricmp(f, "yaw")) d.angles[1] = Clamp(fv, -180.0f, 180.0f);
-		else if (0 == _stricmp(f, "roll")) d.angles[2] = Clamp(fv, -180.0f, 180.0f);
-		else if (0 == _stricmp(f, "width")) d.width = Clamp(fv, 4.0f, 2048.0f);
-		else if (0 == _stricmp(f, "height")) d.height = Clamp(fv, 4.0f, 2048.0f);
-		else if (0 == _stricmp(f, "depth")) d.depth = Clamp(fv, 4.0f, 512.0f);
-		else if (0 == _stricmp(f, "opacity")) d.color[3] = Clamp(fv, 0.0f, 1.0f);
-		else if (0 == _stricmp(f, "color") && argc >= 8) {
-			d.color[0] = Clamp((float)std::atof(args->ArgV(5)), 0.0f, 1.0f);
-			d.color[1] = Clamp((float)std::atof(args->ArgV(6)), 0.0f, 1.0f);
-			d.color[2] = Clamp((float)std::atof(args->ArgV(7)), 0.0f, 1.0f);
-		}
-		else if (0 == _stricmp(f, "blend")) BlendFromToken(val, d.blend);
-		else if (0 == _stricmp(f, "normalFade")) d.normalFade = Clamp(fv, 0.0f, 0.99f);
-		else if (0 == _stricmp(f, "skipPlayers")) d.skipPlayers = fv > 0.5f;
-		else if (0 == _stricmp(f, "text")) {
-			std::string joined;
-			for (int a = 5; a < argc; ++a) {
-				if (a > 5) joined += ' ';
-				joined += args->ArgV(a);
+		int closeVideoId = -1;
+		{
+			std::lock_guard<std::mutex> lock(g_mutex);
+			Entry* e = FindLocked(id);
+			if (!e) return;
+			Decal& d = e->decal;
+			if (0 == _stricmp(f, "enabled")) { d.enabled = fv > 0.5f || 0 == _stricmp(val, "on") || 0 == _stricmp(val, "true"); }
+			else if (0 == _stricmp(f, "render")) d.render = fv > 0.5f;
+			else if (0 == _stricmp(f, "x")) d.position[0] = fv;
+			else if (0 == _stricmp(f, "y")) d.position[1] = fv;
+			else if (0 == _stricmp(f, "z")) d.position[2] = fv;
+			else if (0 == _stricmp(f, "pitch")) d.angles[0] = Clamp(fv, -180.0f, 180.0f);
+			else if (0 == _stricmp(f, "yaw")) d.angles[1] = Clamp(fv, -180.0f, 180.0f);
+			else if (0 == _stricmp(f, "roll")) d.angles[2] = Clamp(fv, -180.0f, 180.0f);
+			else if (0 == _stricmp(f, "width")) d.width = Clamp(fv, 4.0f, 2048.0f);
+			else if (0 == _stricmp(f, "height")) d.height = Clamp(fv, 4.0f, 2048.0f);
+			else if (0 == _stricmp(f, "depth")) d.depth = Clamp(fv, 4.0f, 512.0f);
+			else if (0 == _stricmp(f, "opacity")) d.color[3] = Clamp(fv, 0.0f, 1.0f);
+			else if (0 == _stricmp(f, "color") && argc >= 8) {
+				d.color[0] = Clamp((float)std::atof(args->ArgV(5)), 0.0f, 1.0f);
+				d.color[1] = Clamp((float)std::atof(args->ArgV(6)), 0.0f, 1.0f);
+				d.color[2] = Clamp((float)std::atof(args->ArgV(7)), 0.0f, 1.0f);
 			}
-			d.text = joined;
-			e->dirtyTexture = true;
+			else if (0 == _stricmp(f, "blend")) BlendFromToken(val, d.blend);
+			else if (0 == _stricmp(f, "normalFade")) d.normalFade = Clamp(fv, 0.0f, 0.99f);
+			else if (0 == _stricmp(f, "skipPlayers")) d.skipPlayers = fv > 0.5f;
+			else if (0 == _stricmp(f, "text")) {
+				std::string joined;
+				for (int a = 5; a < argc; ++a) {
+					if (a > 5) joined += ' ';
+					joined += args->ArgV(a);
+				}
+				d.text = joined;
+				e->dirtyTexture = true;
+			}
+			else if (0 == _stricmp(f, "fontSize")) { d.fontSize = std::clamp((int)fv, 16, 180); e->dirtyTexture = true; }
+			else if (0 == _stricmp(f, "bold")) { d.bold = fv > 0.5f; e->dirtyTexture = true; }
+			else if (0 == _stricmp(f, "outline")) { d.outline = fv > 0.5f; e->dirtyTexture = true; }
+			else if (0 == _stricmp(f, "media")) {
+				d.mediaPath = val;
+				e->dirtyTexture = true;
+				e->videoGeneration = g_videoGenCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+				e->lastVideoRequestSec = -1e9;
+				closeVideoId = e->decal.id;
+			}
+			else if (0 == _stricmp(f, "videoSpeed")) { d.videoSpeed = Clamp(fv, 0.05f, 4.0f); e->lastVideoRequestSec = -1e9; }
+			else if (0 == _stricmp(f, "videoStart")) { d.videoStartTime = fv; e->lastVideoRequestSec = -1e9; }
+			else if (0 == _stricmp(f, "videoLoop")) { d.videoLoop = fv > 0.5f; e->lastVideoRequestSec = -1e9; }
+			else if (0 == _stricmp(f, "arrowHead")) d.arrowHead = Clamp(fv, 0.1f, 0.8f);
+			else if (0 == _stricmp(f, "arrowShaft")) d.arrowShaft = Clamp(fv, 0.05f, 0.6f);
+			else if (0 == _stricmp(f, "arrowDashed")) d.arrowDashed = fv > 0.5f;
+			else if (0 == _stricmp(f, "arrowPulse")) d.arrowPulse = Clamp(fv, 0.0f, 10.0f);
+			else if (0 == _stricmp(f, "routeWidth")) d.routeWidth = Clamp(fv, 2.0f, 128.0f);
+			else if (0 == _stricmp(f, "routeProgress")) d.routeProgress = Clamp(fv, 0.0f, 1.0f);
+			else if (0 == _stricmp(f, "routeAnimate")) d.routeAnimate = fv > 0.5f;
+			else if (0 == _stricmp(f, "routeDuration")) d.routeDuration = Clamp(fv, 0.1f, 60.0f);
+			else if (0 == _stricmp(f, "routeDashed")) d.routeDashed = fv > 0.5f;
+			else if (0 == _stricmp(f, "routeArrowCap")) d.routeArrowCap = fv > 0.5f;
+			else if (0 == _stricmp(f, "attachX")) d.attachOffset[0] = fv;
+			else if (0 == _stricmp(f, "attachY")) d.attachOffset[1] = fv;
+			else if (0 == _stricmp(f, "attachZ")) d.attachOffset[2] = fv;
+			PublishSnapshotLocked();
 		}
-		else if (0 == _stricmp(f, "fontSize")) { d.fontSize = std::clamp((int)fv, 16, 180); e->dirtyTexture = true; }
-		else if (0 == _stricmp(f, "bold")) { d.bold = fv > 0.5f; e->dirtyTexture = true; }
-		else if (0 == _stricmp(f, "outline")) { d.outline = fv > 0.5f; e->dirtyTexture = true; }
-		else if (0 == _stricmp(f, "media")) { d.mediaPath = val; e->dirtyTexture = true; e->video.reset(); }
-		else if (0 == _stricmp(f, "videoSpeed")) d.videoSpeed = Clamp(fv, 0.05f, 4.0f);
-		else if (0 == _stricmp(f, "videoStart")) d.videoStartTime = fv;
-		else if (0 == _stricmp(f, "videoLoop")) d.videoLoop = fv > 0.5f;
-		else if (0 == _stricmp(f, "arrowHead")) d.arrowHead = Clamp(fv, 0.1f, 0.8f);
-		else if (0 == _stricmp(f, "arrowShaft")) d.arrowShaft = Clamp(fv, 0.05f, 0.6f);
-		else if (0 == _stricmp(f, "arrowDashed")) d.arrowDashed = fv > 0.5f;
-		else if (0 == _stricmp(f, "arrowPulse")) d.arrowPulse = Clamp(fv, 0.0f, 10.0f);
-		else if (0 == _stricmp(f, "routeWidth")) d.routeWidth = Clamp(fv, 2.0f, 128.0f);
-		else if (0 == _stricmp(f, "routeProgress")) d.routeProgress = Clamp(fv, 0.0f, 1.0f);
-		else if (0 == _stricmp(f, "routeAnimate")) d.routeAnimate = fv > 0.5f;
-		else if (0 == _stricmp(f, "routeDuration")) d.routeDuration = Clamp(fv, 0.1f, 60.0f);
-		else if (0 == _stricmp(f, "routeDashed")) d.routeDashed = fv > 0.5f;
-		else if (0 == _stricmp(f, "routeArrowCap")) d.routeArrowCap = fv > 0.5f;
-		else if (0 == _stricmp(f, "attachX")) d.attachOffset[0] = fv;
-		else if (0 == _stricmp(f, "attachY")) d.attachOffset[1] = fv;
-		else if (0 == _stricmp(f, "attachZ")) d.attachOffset[2] = fv;
+		if (closeVideoId >= 0) EnqueueVideoClose(closeVideoId);
 		return;
 	}
 	advancedfx::Warning("%s decals: unknown subcommand '%s'.\n", cmd, sub);

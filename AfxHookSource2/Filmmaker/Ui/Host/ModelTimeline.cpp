@@ -152,15 +152,16 @@ void SceneCurve(const SceneKeys::ChannelSpec& s, const std::vector<SceneKeys::Ke
 // The graph's other curves, rebuilt only when the scene keys, the path shake or the path's end change.
 void FillCurves(TimelineModel& out, int lastPathTick) {
 	static int sceneRev = -1, lastTick = -1;
-	static uint64_t shakeRev = ~0ull;
-	static size_t shakeCount = ~(size_t)0;
+	static uint64_t shakeHash = 0;
 	const int sr = SceneKeys_Revision();
-	const uint64_t kr = CamPathShake_Revision();
-	if (sr == sceneRev && kr == shakeRev && lastTick == lastPathTick && shakeCount == out.shakes.size() && !out.curves.empty()) return;
+	// The shake keys themselves: CamPathShake_Revision() stays 0 while the shake is off.
+	uint64_t kh = 0xcbf29ce484222325ull;
+	auto mix = [&kh](int v) { kh = (kh ^ (uint64_t)(uint32_t)v) * 0x100000001b3ull; };
+	for (const TimelineModel::Shake& sh : out.shakes) { mix(sh.tick); mix(sh.style); mix(sh.intensity); mix(sh.speed); }
+	if (sr == sceneRev && kh == shakeHash && lastTick == lastPathTick && !out.curves.empty()) return;
 	sceneRev = sr;
-	shakeRev = kr;
+	shakeHash = kh;
 	lastTick = lastPathTick;
-	shakeCount = out.shakes.size();
 
 	size_t n = 0;
 	auto next = [&]() -> TimelineModel::Curve& {
@@ -210,13 +211,22 @@ void FillTimelineModel(TimelineModel& out) {
 	out.autoPath = CameraPath_AutoPath();
 	out.scrubCache = ScrubFrameCache_Enabled();
 
-	// The dock's settings (settings ui editor.timeline.view / editor.graph.snap). Two short strings;
-	// the snap string is only reassigned when it changed.
+	// The dock's settings (settings ui editor.timeline.view / editor.graph.snap), synced only when
+	// FilmmakerSettings_UiRevision() advances (zero per-frame map lookups or string copies).
 	{
-		const std::string view = FilmmakerSettings_UiString("editor.timeline.view", "keys");
-		out.view = view == "graph" ? TimelineModel::View::Graph : TimelineModel::View::Keys;
-		std::string snap = FilmmakerSettings_UiString("editor.graph.snap", "off");
-		if (out.snap != snap) out.snap.swap(snap);
+		static uint64_t s_uiRev = ~0ull;
+		static const TimelineModel* s_uiOut = nullptr;
+		const uint64_t rev = FilmmakerSettings_UiRevision();
+		if (rev != s_uiRev || s_uiOut != &out) {
+			s_uiRev = rev;
+			s_uiOut = &out;
+			const auto& ui = FilmmakerSettings_UiMap();
+			const auto itView = ui.find("editor.timeline.view");
+			out.view = (itView != ui.end() && itView->second == "graph") ? TimelineModel::View::Graph : TimelineModel::View::Keys;
+			const auto itSnap = ui.find("editor.graph.snap");
+			const char* snapVal = (itSnap != ui.end()) ? itSnap->second.c_str() : "off";
+			if (out.snap != snapVal) out.snap = snapVal;
+		}
 	}
 
 	// The render range, resolved to ticks (Round from the playhead and the demo scan's rounds).
@@ -248,18 +258,34 @@ void FillTimelineModel(TimelineModel& out) {
 
 	// The path's camera shake: the keys that carry one, in key order.
 	FillShakeTable(out);
-	out.shakes.clear();
-	for (const CamMarker& m : mk) {
-		const CamPathShakeSetting s = CamPathShake_GetAt(0, m.tick);
-		if (!s.IsKey()) continue;
-		TimelineModel::Shake sh;
-		sh.tick = m.tick;
-		sh.style = s.Stop() ? TimelineModel::kShakeStop : s.style;
-		sh.intensity = s.intensity;
-		sh.speed = s.speed;
-		out.shakes.push_back(sh);
+	{
+		static uint64_t s_shakeRev = ~0ull;
+		static size_t s_mkCount = ~(size_t)0;
+		static int s_mkLastTick = -1;
+		static const TimelineModel* s_shakeOut = nullptr;
+		const uint64_t sr = CamPathShake_Revision();
+		const int lastTick = mk.empty() ? 0 : mk.back().tick;
+		// 0: the shake is off or no key moves the view, so an edit does not change the revision.
+		if (sr == 0 || sr != s_shakeRev || mk.size() != s_mkCount || lastTick != s_mkLastTick || s_shakeOut != &out) {
+			s_shakeRev = sr;
+			s_mkCount = mk.size();
+			s_mkLastTick = lastTick;
+			s_shakeOut = &out;
+			out.shakes.clear();
+			for (const CamMarker& m : mk) {
+				const CamPathShakeSetting s = CamPathShake_GetAt(0, m.tick);
+				if (!s.IsKey()) continue;
+				TimelineModel::Shake sh;
+				sh.tick = m.tick;
+				sh.style = s.Stop() ? TimelineModel::kShakeStop : s.style;
+				sh.intensity = s.intensity;
+				sh.speed = s.speed;
+				out.shakes.push_back(sh);
+			}
+		}
 	}
-	FillCurves(out, mk.empty() ? 0 : mk.back().tick);
+	if (out.view == TimelineModel::View::Graph)
+		FillCurves(out, mk.empty() ? 0 : mk.back().tick);
 
 	// The graph: the graph model while it runs (its ids and selection), else the camera keys.
 	const GraphExpHost& hud = GraphExpHostRef();

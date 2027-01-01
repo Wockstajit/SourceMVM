@@ -14,6 +14,8 @@ public:
 	float curtime_get(void);
 	void curtime_set(float value);
 	int framecount_get(void);
+	// The client's 64 Hz simulation tick. Steps by one per tick played and holds while paused.
+	int tickcount_get(void);
 	float frametime_get(void);
 	// Client-globals frametime write. Pairs with curtime_set: a client-side animgraph advances by
 	// frametime, so a paused demo (frametime 0) freezes it. See Filmmaker/Panorama/PreviewAnimClock.h.
@@ -32,6 +34,9 @@ public:
 	bool GetFractionalDemoTick(double& outTick);
 	// GetFractionalDemoTick in seconds.
 	bool GetFractionalDemoTime(double& outDemoTime);
+	// Reset fractional demo-clock state on level init, demo switch, or disconnect so offsets from
+	// a previous demo never leak into the next session.
+	void ResetFractionalClock(void);
 };
 
 extern CMirvTime g_MirvTime;

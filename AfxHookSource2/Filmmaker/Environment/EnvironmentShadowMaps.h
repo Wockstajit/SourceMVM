@@ -84,5 +84,8 @@ void SetLampShadowSummary(bool enabled);
 // Depth of the static world in each stained glass beam's projection, into the atlas's beam tiles
 // (Relight::GlassBeamTile + i). Cached until the beams change. Returns how many are ready.
 unsigned PrepareGlassBeamShadows(ID3D11DeviceContext* immediate,const Matrix* matrices,unsigned count);
+// Monotonically increasing revision of the map atlas's whole-map sun cascade tile (Relight::SunTile).
+// Returns 0 until the tile has been drawn on the current device.
+uint64_t MapSunTileRevision();
 
 } // namespace Filmmaker::Environment

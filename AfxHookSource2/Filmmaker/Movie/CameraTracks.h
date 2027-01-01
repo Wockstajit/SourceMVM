@@ -46,10 +46,8 @@ int CameraTracks_TrackAt(double tick);
 // first key). No-op when the program is not active or it already is.
 void CameraTracks_EditTrackAt(double tick);
 
-// CameraPath::RunFrame calls this after it loaded the edited track of a newly opened demo, and
-// CameraTracks_Reset when a practice session drops the project from memory.
+// CameraPath::RunFrame calls this after it loaded the edited track of a newly opened demo.
 void CameraTracks_OnDemoLoaded(const std::wstring& demoPath);
-void CameraTracks_Reset();
 // Every key tick of the cameras that are not being edited (CameraPath_SavedMarkerTicks adds them).
 std::vector<int> CameraTracks_SavedOtherTicks(const std::wstring& demoPath);
 

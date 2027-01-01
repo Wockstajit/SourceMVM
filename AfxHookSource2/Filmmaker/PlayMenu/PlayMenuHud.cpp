@@ -9,14 +9,25 @@
 #include "../Workshop/WorkshopOrganizer.h"
 
 #include "../../DeathMsg.h" // AfxHookSource2_GetPanoramaMainMenuPanel
+#include "../../UiInputGate.h"
+#include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
+#include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
 
+#include <cstring>
 #include <string>
 #include <vector>
 #include <sstream>
 
+extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
+
 namespace Filmmaker {
 
 namespace {
+
+bool IsLevelLoaded() {
+	const char* level = g_pEngineToClient ? g_pEngineToClient->GetLevelNameShort() : nullptr;
+	return level && level[0] && std::strcmp(level, "<empty>") != 0;
+}
 
 PanoramaBridge g_bridge;
 bool g_built = false;
@@ -61,16 +72,17 @@ void PushWorkshop() {
 		return;
 	const std::string json = WorkshopOrganizer_BuildJson();
 	g_bridge.SetAttributeString(g_host, g_symWs, json.c_str());
-	g_bridge.RunScript("$.MvmPlay && $.MvmPlay.renderWs();");
+	g_bridge.RunScriptCached("$.MvmPlay && $.MvmPlay.renderWs();", "mvm/play.renderWs");
 }
 
 void PollCommands() {
 	if (!g_host || g_symCmd < 0)
 		return;
 
-	std::string queued = g_bridge.GetAttributeString(g_host, g_symCmd, "");
-	if (queued.empty())
+	const char* raw = g_bridge.GetAttributeCString(g_host, g_symCmd, "");
+	if (!raw[0])
 		return;
+	std::string queued(raw);
 	g_bridge.SetAttributeString(g_host, g_symCmd, "");
 
 	std::istringstream iss(queued);
@@ -123,6 +135,11 @@ void PlayMenu_RunMainThreadFrame() {
 			g_bridge.RunScript(js);
 		g_evalQueue.clear();
 	}
+
+	// CS2 keeps the main-menu panel tree alive behind in-demo gameplay as the pause menu.
+	// The Play tab is only reachable at the main menu (not while a level is loaded).
+	if (IsLevelLoaded())
+		return;
 
 	if (!g_built) {
 		if (!g_buildAttempted && g_bridge.CanRunScript())

@@ -49,12 +49,40 @@ inline Segment MakeSegment(double t0, double v0, const Handle& outA, double t1, 
 
 // The Bezier parameter whose X is `t` (X is monotonic for handles inside the segment).
 inline double SolveS(const Segment& g, double t) {
-	double lo = 0.0, hi = 1.0, s = 0.5;
-	for (int i = 0; i < 40; ++i) {
+	const double span = g.x[3] - g.x[0];
+	if (span <= 1e-12) return 0.0;
+	if (t <= g.x[0]) return 0.0;
+	if (t >= g.x[3]) return 1.0;
+	// Exact O(1) algebraic identity: when x1 = t0 + span/3 and x2 = t1 - span/3
+	// (all AutoTangent / Smooth and Easy Ease handles), X(s) == t0 + s * span identically.
+	const double third = span / 3.0;
+	if (std::fabs((g.x[1] - g.x[0]) - third) <= 1e-12 * span &&
+		std::fabs((g.x[3] - g.x[2]) - third) <= 1e-12 * span) {
+		return Clamp01((t - g.x[0]) / span);
+	}
+	// Safeguarded Newton-Raphson with bracket [lo, hi]; early-exits only when |s - s*| <= 1e-12.
+	double lo = 0.0, hi = 1.0;
+	double s = (t - g.x[0]) / span;
+	const double dx01 = g.x[1] - g.x[0];
+	const double dx12 = g.x[2] - g.x[1];
+	const double dx23 = g.x[3] - g.x[2];
+	for (int i = 0; i < 12; ++i) {
+		const double u = 1.0 - s;
+		const double x = u * u * u * g.x[0] + 3.0 * u * u * s * g.x[1] + 3.0 * u * s * s * g.x[2] + s * s * s * g.x[3];
+		const double err = x - t;
+		if (err < 0.0) lo = s; else hi = s;
+		const double dx = 3.0 * (u * u * dx01 + 2.0 * u * s * dx12 + s * s * dx23);
+		if (dx > 0.0 && std::fabs(err) <= 1e-12 * dx) return s;
+		double next = (dx > 1e-12 * span) ? (s - err / dx) : 0.5 * (lo + hi);
+		if (next <= lo || next >= hi) next = 0.5 * (lo + hi);
+		if (hi - lo <= 1e-12) return next;
+		s = next;
+	}
+	for (int i = 0; i < 40 && (hi - lo) > 1e-12; ++i) {
 		s = 0.5 * (lo + hi);
 		if (Bez(g.x[0], g.x[1], g.x[2], g.x[3], s) < t) lo = s; else hi = s;
 	}
-	return s;
+	return 0.5 * (lo + hi);
 }
 
 // The value between two keys at tick t: linear when neither inner handle is active, else the

@@ -44,9 +44,16 @@ FollowModel::AttachPoint ParseAttachPoint(const JsonValue& p) {
 } // namespace
 
 void FillFollowModel(FollowModel& out) {
+	static std::string s_lastJson;
+	static const FollowModel* s_lastOut = nullptr;
+	std::string json = FollowCameraRef().BuildStateJson();
+	if (json == s_lastJson && s_lastOut == &out) return;
+	s_lastJson.swap(json);
+	s_lastOut = &out;
+
 	out = FollowModel();
 	JsonValue root;
-	if (!JsonParse(FollowCameraRef().BuildStateJson(), root) || root.type != JsonValue::Type::Object) return;
+	if (!JsonParse(s_lastJson, root) || root.type != JsonValue::Type::Object) return;
 
 	out.enabled = Bool(root, "enabled");
 	out.hasCamera = Bool(root, "hasCamera");

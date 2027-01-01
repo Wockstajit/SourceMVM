@@ -59,8 +59,16 @@ const char* TrackKind(const SE::Track& t) { return t.placedActor ? T("Placed act
 
 bool Contains(const std::string& hay, const std::string& needle) {
 	if (needle.empty()) return true;
-	auto low = [](std::string s) { for (char& ch : s) ch = (char)std::tolower((unsigned char)ch); return s; };
-	return low(hay).find(low(needle)) != std::string::npos;
+	if (needle.size() > hay.size()) return false;
+	const size_t limit = hay.size() - needle.size();
+	for (size_t i = 0; i <= limit; ++i) {
+		size_t j = 0;
+		while (j < needle.size()
+			&& std::tolower((unsigned char)hay[i + j]) == std::tolower((unsigned char)needle[j]))
+			++j;
+		if (j == needle.size()) return true;
+	}
+	return false;
 }
 
 double Rate(const SE& se) { return (double)std::max(1.0f, se.tickRate); }
@@ -134,6 +142,13 @@ public:
 		ImGui::BeginDisabled(!on);
 		for (size_t i = 0; i < se.tracks.size(); ++i) {
 			const SE::Track& t = se.tracks[i];
+			const Rect r(area.min.x, y, area.max.x, y + rowH);
+			y += rowH;
+			const bool armed = m_delTake == (int)i && m_delName == t.name;
+			if (r.max.y < area.min.y || r.min.y > area.max.y) {
+				if (armed && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) m_delTake = -1;
+				continue;
+			}
 			const bool sel = se.selKind == SE::Sel::Track && se.selTrack == (int)i;
 			ListRowSpec spec;
 			spec.name = t.name.c_str();
@@ -143,8 +158,6 @@ public:
 			spec.selected = sel;
 			spec.marker = ListRowSpec::Marker::Dot;
 			spec.markerColor = t.enabled ? TrackInk(t) : Ink::Faint;
-			const Rect r(area.min.x, y, area.max.x, y + rowH);
-			const bool armed = m_delTake == (int)i && m_delName == t.name;
 			if (armed) spec.meta = T("Click again to delete this take");
 			ImGui::PushID((int)i);
 			if (ListRow("track", Rect(r.min.x, r.min.y, r.max.x - delW, r.max.y), spec) && on)
@@ -165,30 +178,35 @@ public:
 				}
 			}
 			ImGui::PopID();
-			y += rowH;
 		}
-		for (size_t i = 0; i < so.props.size(); ++i) {
-			const SO::Prop& p = so.props[i];
-			const bool sel = se.selKind == SE::Sel::Prop && se.selProp == p.id;
-			ListRowSpec spec;
-			spec.name = p.name.empty() ? p.model.c_str() : p.name.c_str();
-			spec.meta = p.solid ? Fmt("%s \xC2\xB7 %s", T("CS2 asset"), T("Solid")) : T("CS2 asset");
-			spec.selected = sel;
-			spec.marker = ListRowSpec::Marker::Square;
-			spec.markerColor = p.solid ? Ink::Ok : Edge::View;
-			const Rect r(area.min.x, y, area.max.x, y + rowH);
-			ImGui::PushID(1000 + (int)i);
-			if (ListRow("prop", Rect(r.min.x, r.min.y, r.max.x - delW, r.max.y), spec) && on) {
-				c.act.Run("mirv_filmmaker props select %d", p.id);
-				c.act.Run("mirv_filmmaker sceneeditor select prop %d", p.id);
+		if (!so.props.empty()) {
+			const int pn = (int)so.props.size();
+			const int first = std::max(0, (int)std::floor((area.min.y - y) / rowH));
+			const int last = std::min(pn, std::max(0, (int)std::ceil((area.max.y - y) / rowH)));
+			for (int i = first; i < last; ++i) {
+				const float ry = y + (float)i * rowH;
+				const SO::Prop& p = so.props[(size_t)i];
+				const bool sel = se.selKind == SE::Sel::Prop && se.selProp == p.id;
+				ListRowSpec spec;
+				spec.name = p.name.empty() ? p.model.c_str() : p.name.c_str();
+				spec.meta = p.solid ? Fmt("%s \xC2\xB7 %s", T("CS2 asset"), T("Solid")) : T("CS2 asset");
+				spec.selected = sel;
+				spec.marker = ListRowSpec::Marker::Square;
+				spec.markerColor = p.solid ? Ink::Ok : Edge::View;
+				const Rect r(area.min.x, ry, area.max.x, ry + rowH);
+				ImGui::PushID(1000 + i);
+				if (ListRow("prop", Rect(r.min.x, r.min.y, r.max.x - delW, r.max.y), spec) && on) {
+					c.act.Run("mirv_filmmaker props select %d", p.id);
+					c.act.Run("mirv_filmmaker sceneeditor select prop %d", p.id);
+				}
+				if (sel) ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(r.max.x - delW, r.min.y), r.max, Acc().tint);
+				const float bs = S(26.0f);
+				if (IconButton("del", Rect(r.max.x - delW + (delW - bs) * 0.5f, r.Center().y - bs * 0.5f, r.max.x - (delW - bs) * 0.5f, r.Center().y + bs * 0.5f),
+						Icon::Trash, ButtonKind::Ghost, on, T("Delete")))
+					c.act.Run("mirv_filmmaker props remove %d", p.id);
+				ImGui::PopID();
 			}
-			if (sel) ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(r.max.x - delW, r.min.y), r.max, Acc().tint);
-			const float bs = S(26.0f);
-			if (IconButton("del", Rect(r.max.x - delW + (delW - bs) * 0.5f, r.Center().y - bs * 0.5f, r.max.x - (delW - bs) * 0.5f, r.Center().y + bs * 0.5f),
-					Icon::Trash, ButtonKind::Ghost, on, T("Delete")))
-				c.act.Run("mirv_filmmaker props remove %d", p.id);
-			ImGui::PopID();
-			y += rowH;
+			y += (float)pn * rowH;
 		}
 		ImGui::EndDisabled();
 		return y - (area.min.y - scroll) + S(8.0f);

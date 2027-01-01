@@ -87,6 +87,9 @@ public:
 	void SetFont(const unsigned char* alpha, int w, int h);
 	// An RGBA8 image for texture id (>= kTexFirstImage). Copied. w or h 0 removes it.
 	void SetImage(uint64_t id, const unsigned char* rgba, int w, int h);
+	// Queues releasing a kept shot texture (or all of them) on the render thread.
+	void ReleaseShot(uint64_t id);
+	void ReleaseAllShots();
 
 	// ---- render thread
 	// Draws the newest snapshot over the swap chain's back buffer. Cheap no-op with nothing to draw.
@@ -98,8 +101,10 @@ public:
 	RendererStats Stats() const;
 	// The newest DrawSnapshot::Shot taken, and a number that changes when every kept picture was lost
 	// with its device.
-	uint64_t ShotDone() const { return m_shotDone.load(); }
-	uint32_t ShotEpoch() const { return m_shotEpoch.load(); }
+	uint64_t ShotDone() const { return m_shotDone.load(std::memory_order_relaxed); }
+	uint32_t ShotEpoch() const { return m_shotEpoch.load(std::memory_order_relaxed); }
+	// Bumped whenever the D3D11 device resets or changes (font & image caches re-upload cleanly).
+	uint32_t DeviceEpoch() const { return m_deviceEpoch.load(std::memory_order_relaxed); }
 
 private:
 	struct Impl;
@@ -107,18 +112,24 @@ private:
 
 	DrawSnapshot m_buf[3];
 	int m_write = 0, m_ready = 1, m_read = 2; // m_write: main thread only; m_read: render thread only
-	bool m_fresh = false;                     // m_ready holds a snapshot the render thread has not taken
+	std::atomic<bool> m_fresh{ false };       // m_ready holds a snapshot the render thread has not taken
 	mutable std::mutex m_swapMutex;
 
 	struct PendingFont { std::vector<unsigned char> alpha; int w = 0, h = 0; uint64_t version = 0; };
-	struct PendingImage { std::vector<unsigned char> rgba; int w = 0, h = 0; uint64_t version = 0; };
+	struct PendingImage { std::vector<unsigned char> rgba; int w = 0, h = 0; uint64_t version = 0; bool remove = false; };
 	std::mutex m_texMutex;
 	PendingFont m_font;
 	std::unordered_map<uint64_t, PendingImage> m_images;
+	std::vector<uint64_t> m_releaseShots;
+	bool m_releaseAllShots = false;
 	uint64_t m_texVersion = 0;
 
 	std::atomic<uint64_t> m_shotDone{ 0 };
 	std::atomic<uint32_t> m_shotEpoch{ 0 };
+	std::atomic<uint32_t> m_deviceEpoch{ 0 };
+	std::atomic<bool> m_hasBackdrop{ false };
+	std::atomic<bool> m_hasPendingReleases{ false };
+	std::atomic<uint64_t> m_calls{ 0 };
 
 	mutable std::mutex m_statsMutex;
 	RendererStats m_stats;

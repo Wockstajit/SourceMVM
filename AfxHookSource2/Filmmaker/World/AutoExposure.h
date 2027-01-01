@@ -15,6 +15,7 @@ namespace Filmmaker {
 
 // Render thread, at the before-UI boundary (the HDR scene is complete). Cheap no-op while off.
 void AutoExposure_RenderThread(ID3D11DeviceContext* immediate);
+void AutoExposure_EndDevice();
 
 // Main thread, once per frame. True while adaptation is driving the tonemapper; outScale is the
 // exposure to apply this frame.

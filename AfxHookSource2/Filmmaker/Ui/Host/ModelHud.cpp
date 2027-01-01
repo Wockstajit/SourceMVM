@@ -4,6 +4,7 @@
 
 #include "UiModelFill.h"
 #include "NativeUiHost.h"
+#include "UiInput.h"
 
 #include "../../Filmmaker.h"
 #include "../../SceneEditor/SceneEditor.h"
@@ -124,7 +125,8 @@ void FillMovie(HudModel::Movie& m, HudModel::Toast& t) {
 	// The keys the CONTROLS card names, re-read when a binding changes.
 	static uint64_t s_keyRevision = ~0ull;
 	static HudModel::Movie s_keys;
-	if (Keybinds_Revision() != s_keyRevision) {
+	const bool keysChanged = (Keybinds_Revision() != s_keyRevision);
+	if (keysChanged) {
 		s_keyRevision = Keybinds_Revision();
 		JsonValue names;
 		if (JsonParse(Keybinds_NamesJson(), names)) {
@@ -136,10 +138,19 @@ void FillMovie(HudModel::Movie& m, HudModel::Toast& t) {
 			s_keys.keyPlay = Str(names, "path.play", "J");
 			s_keys.keyDelete = Str(names, "marker.delete", "L");
 			s_keys.keyEdit = Str(names, "marker.edit", "F");
+			s_keys.keyEase = Str(names, "key.ease", "F9");
+			s_keys.easeKey = InputKeyOf(Keybinds_Key("key.ease"));
 		}
+		s_keys.directorKeys.clear();
+		for (int vk = 1; vk < 255; ++vk)
+			if (Keybinds_Uses(vk)) s_keys.directorKeys.push_back(InputKeyOf(vk));
 	}
-	m.keyHide = s_keys.keyHide; m.keyBack = s_keys.keyBack; m.keyForward = s_keys.keyForward; m.keyXray = s_keys.keyXray;
-	m.keyPlace = s_keys.keyPlace; m.keyPlay = s_keys.keyPlay; m.keyDelete = s_keys.keyDelete; m.keyEdit = s_keys.keyEdit;
+	if (keysChanged || m.keyHide.empty()) {
+		m.keyHide = s_keys.keyHide; m.keyBack = s_keys.keyBack; m.keyForward = s_keys.keyForward; m.keyXray = s_keys.keyXray;
+		m.keyPlace = s_keys.keyPlace; m.keyPlay = s_keys.keyPlay; m.keyDelete = s_keys.keyDelete; m.keyEdit = s_keys.keyEdit;
+		m.keyEase = s_keys.keyEase; m.easeKey = s_keys.easeKey;
+		m.directorKeys = s_keys.directorKeys;
+	}
 
 	// The speed / FOV toast: the last wheel step.
 	CameraBridge_LastFreeCamAdjust(t.seq, t.kind, t.dir);
@@ -198,8 +209,8 @@ void FillTakes(HudModel::Takes& t, const std::string& recordKey, const std::stri
 	using TK = HudModel::Takes;
 	using K = Filmmaker::Takes::HudStatus::Kind;
 	const Filmmaker::Takes::HudStatus st = Filmmaker::Takes::GetHudStatus();
-	t.recordKey = recordKey;
-	t.playKey = playKey;
+	if (t.recordKey != recordKey) t.recordKey = recordKey;
+	if (t.playKey != playKey) t.playKey = playKey;
 	switch (st.kind) {
 	case K::Recording: t.kind = TK::Kind::Recording; break;
 	case K::Playing: t.kind = TK::Kind::Playing; break;
@@ -210,15 +221,21 @@ void FillTakes(HudModel::Takes& t, const std::string& recordKey, const std::stri
 	case K::DeadPlays: t.kind = TK::Kind::DeadPlays; break;
 	default: t.kind = TK::Kind::None; break;
 	}
+	if (t.kind == TK::Kind::None) {
+		if (!t.a.empty()) t.a.clear();
+		if (!t.b.empty()) t.b.clear();
+		return;
+	}
 	t.a = Clock(st.elapsedSec);
-	t.b = st.lengthSec < 0 ? std::string() : Clock(st.lengthSec); // a follower's scene has no end
+	if (st.lengthSec < 0) { if (!t.b.empty()) t.b.clear(); }
+	else t.b = Clock(st.lengthSec); // a follower's scene has no end
 }
 
 // Any private match on this PC, whether or not the menu was ever opened in it (Insert sets it up).
 void FillMatchHint(HudModel::MatchHint& h, const HudModel::Takes& takes, const std::string& key) {
 	h.shown = Filmmaker::Takes::JoinedMatch() && !NativeUi_Up() && takes.kind == HudModel::Takes::Kind::None
 		&& MovieHud_Visible() && !SceneEditor::Enabled();
-	h.key = key;
+	if (h.key != key) h.key = key;
 }
 
 // ---------------------------------------------------------------------------------------- viewport

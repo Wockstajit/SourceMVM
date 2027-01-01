@@ -10,16 +10,22 @@
 #include "../Ui/Host/UiLayoutSetting.h"
 
 #include "../../DeathMsg.h"
+#include "../../UiInputGate.h"
 #include "../../../Shared/AfxConsole.h"
+#include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
+#include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 #include <cctype>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <string>
 #include <tuple>
+
+extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
 
 namespace Filmmaker {
 namespace {
@@ -30,11 +36,12 @@ const char* const kRuntimeOpen = "(function () {\n"
 	;
 
 constexpr const char* kSettingKey = "language";
-constexpr unsigned kProbeEveryFrames = 60;
+constexpr unsigned kProbeEveryFrames = 180;
 
 // One Panorama context (menu or HUD): the panel scripts run in, and what is known to be in it.
 struct Context {
 	const char* name;
+	const char* probeOrigin;
 	PanoramaBridge bridge;
 	void* panel = nullptr;
 	short symStamp = -1;
@@ -43,11 +50,13 @@ struct Context {
 	std::string pushedStamp;
 };
 
-Context g_menu{ "menu" };
-Context g_hud{ "hud" };
+Context g_menu{ "menu", "mvm/i18n.probe.menu" };
+Context g_hud{ "hud", "mvm/i18n.probe.hud" };
 
 std::string g_setting = "auto";       // as stored
 std::string g_gameLanguage;           // "" until Panorama told us
+std::string g_lastGameLanguage;       // Resolve() revision gate
+uint64_t g_lastUiRev = UINT64_MAX;    // Resolve() revision gate against FilmmakerSettings_UiRevision()
 std::string g_active = "english";     // the table in use
 std::string g_tableJson = "{}";       // that table's JSON text
 std::string g_tableStamp = "english:0";   // language, table size and key names: what a context holds
@@ -63,7 +72,14 @@ bool g_resolved = false;
 // The settings tab (menu context only).
 void* g_tabContext = nullptr;
 unsigned g_tabFrames = 0;
+short g_symTabPresent = -1;
+short g_symTabState = -1;
 std::tuple<std::string, std::string, bool, uint64_t> g_tabInputs; // what the last pushed state was built from
+
+bool IsLevelLoaded() {
+	const char* level = g_pEngineToClient ? g_pEngineToClient->GetLevelNameShort() : nullptr;
+	return level && level[0] && std::strcmp(level, "<empty>") != 0;
+}
 
 std::string UpperAscii(const char* text) {
 	std::string out(text);
@@ -93,6 +109,13 @@ bool LoadTable(const char* id, std::string& out) {
 // Picks the active language from the setting and the game's language, and loads its table. A
 // change bumps the epoch so every panel rebuilds.
 void Resolve() {
+	const uint64_t uiRev = FilmmakerSettings_UiRevision();
+	const uint64_t keyRev = Keybinds_Revision();
+	if (g_resolved && uiRev == g_lastUiRev && keyRev == g_keyRevision && g_gameLanguage == g_lastGameLanguage)
+		return;
+	g_lastUiRev = uiRev;
+	g_lastGameLanguage = g_gameLanguage;
+
 	g_setting = FilmmakerSettings_UiString(kSettingKey, "auto");
 	const LocalizationLanguage* language = nullptr;
 	if (g_setting != "auto") language = LocalizationLanguage_Find(g_setting.c_str());
@@ -104,8 +127,8 @@ void Resolve() {
 	// A rebound shortcut changes the key names the panels print, so it rebuilds them the way a
 	// language change does.
 	bool keysChanged = false;
-	if (const uint64_t revision = Keybinds_Revision(); revision != g_keyRevision) {
-		g_keyRevision = revision;
+	if (keyRev != g_keyRevision) {
+		g_keyRevision = keyRev;
 		std::string keyNames = Keybinds_NamesJson();
 		keysChanged = keyNames != g_keyNames;
 		g_keyNames = std::move(keyNames);
@@ -151,19 +174,21 @@ void PumpContext(Context& context, void* panel) {
 		context.symStamp = context.bridge.MakeSymbol("mvmi18nstamp");
 		context.symGameLanguage = context.bridge.MakeSymbol("mvmgamelanguage");
 	}
-	if (!context.bridge.RunScript(
-			"(function(){var p=$.GetContextPanel();"
-			"p.SetAttributeString('mvmi18nstamp',($.MvmI18n&&$.MvmI18n.stamp)||'');"
-			"var l='';try{l=''+$.Language();}catch(e){}"
-			"p.SetAttributeString('mvmgamelanguage',l);})();"))
+	static const char* const kProbeJs =
+		"(function(){var p=$.GetContextPanel();"
+		"p.SetAttributeString('mvmi18nstamp',($.MvmI18n&&$.MvmI18n.stamp)||'');"
+		"var l='';try{l=''+$.Language();}catch(e){}"
+		"p.SetAttributeString('mvmgamelanguage',l);})();";
+	if (!context.bridge.RunScriptCached(kProbeJs, context.probeOrigin))
 		return;
 
 	if (g_gameLanguage.empty()) {
-		const std::string reported = context.bridge.GetAttributeString(panel, context.symGameLanguage, "");
-		if (!reported.empty()) { g_gameLanguage = reported; Resolve(); }
+		const char* reported = context.bridge.GetAttributeCString(panel, context.symGameLanguage, "");
+		if (reported[0]) { g_gameLanguage = reported; Resolve(); }
 	}
-	const std::string inContext = context.bridge.GetAttributeString(panel, context.symStamp, "");
-	if (inContext == g_tableStamp) { context.pushedStamp = g_tableStamp; return; }
+	const char* inContext = context.bridge.GetAttributeCString(panel, context.symStamp, "");
+	if (g_tableStamp == inContext) { context.pushedStamp = g_tableStamp; return; }
+	const std::string hadStamp = MvmDebugLog_Active() ? std::string(inContext) : std::string();
 
 	std::string script;
 	script.reserve(g_tableJson.size() + 8192);
@@ -181,7 +206,7 @@ void PumpContext(Context& context, void* panel) {
 	if (ok) context.pushedStamp = g_tableStamp;
 	if (MvmDebugLog_Active()) {
 		MvmDebugLog_Linef("i18n", "push context=%s panel=%p lang=%s stamp=%s had=\"%s\" ok=%d",
-			context.name, panel, g_active.c_str(), g_tableStamp.c_str(), inContext.c_str(), ok ? 1 : 0);
+			context.name, panel, g_active.c_str(), g_tableStamp.c_str(), hadStamp.c_str(), ok ? 1 : 0);
 	}
 }
 
@@ -193,15 +218,10 @@ void PumpContext(Context& context, void* panel) {
 // reports them gone: each then builds exactly once, into a context with no old root in it.
 // Telling them on a fixed delay was not enough: a driver that noticed its root missing rebuilt on
 // its own, and the late epoch rebuilt it a second time straight into the same race.
-// The ids are the ones each driver looks its root up by.
+// The ids are the ones each live Panorama driver looks its root up by.
 const char* const kRebuildRoots[] = {
-	"CamEditorRoot", "CamTimelineRoot", "ConfigHudRoot", "MvmEggRoot",
-	"GraphExpRoot", "MvmOnboardingRoot", "MvmHeaderRoot",
+	"MvmEggRoot", "MvmOnboardingRoot",
 	"FilmmakerMenuTab", "MvmPlayMenuHost", "MvmCommunityHost",
-	"CamEditorDebugRoot", "CamEditorConfirmRoot", "CamEditorSettingsRoot", "CamEditorRenderRoot",
-	"CamEditorCustomizeRoot", "CamEditorCustomizeConfirmRoot", "ConfigEditorSettingsRoot",
-	"ConfigHudOverlayRoot", "CamTimelineRangeRoot", "MvmBarTipRoot", "MvmHeaderSettingsRoot",
-	"MvmCamToast",
 };
 
 bool AnyRebuildRootLeft(void* contextPanel) {
@@ -213,17 +233,14 @@ bool AnyRebuildRootLeft(void* contextPanel) {
 void PumpRebuild() {
 	if (g_publicEpoch == g_epoch) { g_rebuildFrames = -1; return; }
 	if (g_rebuildFrames < 0) {
-		std::string script =
+		static const char* const kRebuildDeleteJs =
 			"(function(){"
-			"if($.ConfigHudDap)try{$.ConfigHudDap.close();}catch(e){}"
-			"if($.ConfigHudAap)try{$.ConfigHudAap.close();}catch(e){}"
-			"if($.ConfigHud&&$.ConfigHud.releaseDeny)try{$.ConfigHud.releaseDeny();}catch(e){}"
-			"if($.CamTimeline&&$.CamTimeline.restoreNative)try{$.CamTimeline.restoreNative();}catch(e){}"
-			"var ids=[";
-		for (const char* id : kRebuildRoots) { script += '\''; script += id; script += "',"; }
-		script += "];for(var i=0;i<ids.length;i++){try{var p=$('#'+ids[i]);if(p)p.DeleteAsync(0);}catch(e){}}})();";
-		if (g_menu.panel && g_menu.bridge.CanRunScript()) g_menu.bridge.RunScript(script);
-		if (g_hud.panel && g_hud.bridge.CanRunScript()) g_hud.bridge.RunScript(script);
+			"var ids=['MvmEggRoot','MvmOnboardingRoot','FilmmakerMenuTab','MvmPlayMenuHost','MvmCommunityHost'];"
+			"for(var i=0;i<ids.length;i++){try{var p=$('#'+ids[i]);if(p)p.DeleteAsync(0);}catch(e){}}})();";
+		if (g_menu.panel && g_menu.bridge.CanRunScript())
+			g_menu.bridge.RunScriptCached(kRebuildDeleteJs, "mvm/i18n.rebuild.menu");
+		if (g_hud.panel && g_hud.bridge.CanRunScript())
+			g_hud.bridge.RunScriptCached(kRebuildDeleteJs, "mvm/i18n.rebuild.hud");
 		g_rebuildFrames = 0;
 		if (MvmDebugLog_Active()) MvmDebugLog_Linef("i18n", "rebuild: roots deleted for epoch %llu", static_cast<unsigned long long>(g_epoch));
 		return;
@@ -255,23 +272,41 @@ std::string TabStateJson() {
 }
 
 // The SOURCE:MVM tab lives in CS2's settings menu, which is part of the main-menu tree at the
-// main menu and in a map (there it is the pause menu). The script is idempotent and re-ticks
-// itself; it is re-run on a context change and now and then to repair a discarded script global.
-void PumpSettingsTab() {
+// main menu and in a map (there it is the pause menu). A lightweight cached probe checks whether
+// $.MvmSettingsTab is still alive instead of recompiling the 25.5 KB script every 120 frames, and
+// state updates ride a panel attribute + cached 1-liner.
+void PumpSettingsTab(bool menuInteractive) {
 	if (!g_menu.panel || !g_menu.bridge.CanRunScript()) { g_tabContext = nullptr; g_tabFrames = 0; return; }
 	const bool changed = g_menu.panel != g_tabContext;
+	if (!menuInteractive && !changed) return;
 	g_tabContext = g_menu.panel;
 	++g_tabFrames;
-	const bool repair = changed || (g_tabFrames % 120) == 0;
-	if (repair && !g_menu.bridge.RunScript(kSettingsTabJs)) return;
+
+	if (g_symTabPresent < 0) {
+		g_symTabPresent = g_menu.bridge.MakeSymbol("mvmsettab");
+		g_symTabState = g_menu.bridge.MakeSymbol("mvmsettabstate");
+	}
+
+	bool needInject = changed;
+	if (!needInject && (g_tabFrames % kProbeEveryFrames) == 0) {
+		static const char* const kTabProbeJs =
+			"(function(){var p=$.GetContextPanel();"
+			"p.SetAttributeString('mvmsettab',($.MvmSettingsTab&&$.MvmSettingsTab.version===1)?'1':'0');})();";
+		if (g_menu.bridge.RunScriptCached(kTabProbeJs, "mvm/settab.probe")) {
+			const char* present = g_menu.bridge.GetAttributeCString(g_menu.panel, g_symTabPresent, "");
+			needInject = (std::strcmp(present, "1") != 0);
+		}
+	}
+	if (needInject && !g_menu.bridge.RunScript(kSettingsTabJs)) return;
 
 	// Everything TabStateJson reads; a key capture or a bind bumps the revision.
 	const bool viewfinder = UiLayout_Viewfinder();
 	const uint64_t revision = Keybinds_Revision();
-	if (!repair && std::tie(g_setting, g_gameLanguage, viewfinder, revision) == g_tabInputs) return;
+	if (!needInject && std::tie(g_setting, g_gameLanguage, viewfinder, revision) == g_tabInputs) return;
 	g_tabInputs = std::tie(g_setting, g_gameLanguage, viewfinder, revision);
 	const std::string state = TabStateJson();
-	g_menu.bridge.RunScript("$.MvmSettingsTab && $.MvmSettingsTab.setState(" + state + ");");
+	g_menu.bridge.SetAttributeString(g_menu.panel, g_symTabState, state.c_str());
+	g_menu.bridge.RunScriptCached("$.MvmSettingsTab && $.MvmSettingsTab.onState && $.MvmSettingsTab.onState();", "mvm/settab.state");
 }
 
 } // namespace
@@ -279,10 +314,14 @@ void PumpSettingsTab() {
 void Localization_RunMainThreadFrame() {
 	Keybinds_MainThreadFrame();
 	Resolve();
-	PumpContext(g_menu, AfxHookSource2_GetPanoramaMainMenuPanel());
+	const bool loaded = IsLevelLoaded();
+	const bool menuInteractive = !loaded || UiInputGate_PauseMenuOpen();
+	unsigned char* menuPanel = AfxHookSource2_GetPanoramaMainMenuPanel();
+	if (menuInteractive || !menuPanel || g_menu.panel != menuPanel || g_menu.pushedStamp != g_tableStamp)
+		PumpContext(g_menu, menuPanel);
 	PumpContext(g_hud, AfxHookSource2_GetPanoramaHudPanel());
 	PumpRebuild();
-	PumpSettingsTab();
+	PumpSettingsTab(menuInteractive);
 }
 
 bool Localization_TakeUiEpoch(uint64_t& seen) {

@@ -11,6 +11,7 @@ CRenderCommands::~CRenderCommands() {
             delete m_CommandsQueue.front();
             m_CommandsQueue.pop();
         }
+        m_HasQueuedCommands.store(false, std::memory_order_release);
     }
     {
         std::unique_lock<std::mutex> lock(m_ReusableMutex);
@@ -18,7 +19,11 @@ CRenderCommands::~CRenderCommands() {
             delete m_Reusable.front();
             m_Reusable.pop();
         }
-    }    
+    }
+    delete m_EngineThreadCommands;
+    m_EngineThreadCommands = nullptr;
+    delete m_RenderThreadCommands;
+    m_RenderThreadCommands = nullptr;
 }
 
 CRenderCommands::CRenderPassCommands & CRenderCommands::EngineThread_GetCommands() {
@@ -35,6 +40,7 @@ void CRenderCommands::EngineThread_EndFrame() {
     {
         std::unique_lock<std::mutex> lock(m_CommandsQueueMutex);
         m_CommandsQueue.emplace(pRenderPassCommands);
+        m_HasQueuedCommands.store(true, std::memory_order_release);
     }
 
     // Prepare next frame:
@@ -51,9 +57,9 @@ void CRenderCommands::EngineThread_EndFrame() {
 }
 
 void CRenderCommands::RenderThread_BeginFrame() {
-    m_RenderThread_FrameBegun = true;
-    m_CurrentThreadId = GetCurrentThreadId();
+    m_CurrentThreadId.store(GetCurrentThreadId(), std::memory_order_release);
     m_RenderThreadCommands = nullptr;
+    m_RenderThread_FrameBegun.store(true, std::memory_order_release);
 
     RenderThread_EnsureCommands();
 }
@@ -61,13 +67,18 @@ void CRenderCommands::RenderThread_BeginFrame() {
 void CRenderCommands::RenderThread_EnsureCommands() {
     // Only meaningful between BeginFrame and EndFrame, and only when BeginFrame's own dequeue
     // came back empty (the engine thread had not submitted the pass yet at Present time).
-    if (!m_RenderThread_FrameBegun || m_RenderThreadCommands) return;
+    if (!m_RenderThread_FrameBegun.load(std::memory_order_relaxed) || m_RenderThreadCommands) return;
+    if (!m_HasQueuedCommands.load(std::memory_order_acquire)) return;
 
     {
         std::unique_lock<std::mutex> lock(m_CommandsQueueMutex);
-        if (m_CommandsQueue.empty()) return;
+        if (m_CommandsQueue.empty()) {
+            m_HasQueuedCommands.store(false, std::memory_order_release);
+            return;
+        }
         m_RenderThreadCommands = m_CommandsQueue.front();
         m_CommandsQueue.pop();
+        m_HasQueuedCommands.store(!m_CommandsQueue.empty(), std::memory_order_release);
     }
 
     // Anchor the in-stream pass ordinal to the object's engine-side tag. This is the ONLY
@@ -90,7 +101,7 @@ CRenderCommands::CRenderPassCommands * CRenderCommands::RenderThread_GetCommands
 }
 
 bool CRenderCommands::RenderThread_FrameBegun() {
-    return m_RenderThread_FrameBegun;
+    return m_RenderThread_FrameBegun.load(std::memory_order_acquire);
 }
 
 void CRenderCommands::RenderThread_EndFrame() {
@@ -107,9 +118,10 @@ void CRenderCommands::RenderThread_EndFrame() {
         m_RenderThreadCommands = nullptr;
     }
 
-    m_RenderThread_FrameBegun = false;
+    m_RenderThread_FrameBegun.store(false, std::memory_order_release);
 }
 
 bool CRenderCommands::CurrentThreadIsRenderThread() const {
-    return m_RenderThread_FrameBegun &&  GetCurrentThreadId() == m_CurrentThreadId;
+    return m_RenderThread_FrameBegun.load(std::memory_order_acquire)
+        && GetCurrentThreadId() == m_CurrentThreadId.load(std::memory_order_acquire);
 }

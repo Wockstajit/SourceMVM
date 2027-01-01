@@ -10,6 +10,7 @@ bool Apply(CEntityInstance* entity, MethodActingMath::Gaze gaze, double headYaw 
 // Per-frame release only restores values still matching our writes.
 void Release(CEntityInstance* entity,bool force = false);
 void ReleaseAll(bool force = false);
+void ClearCaches();
 unsigned long long Writes();
 unsigned long long Faults();
 } }

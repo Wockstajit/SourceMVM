@@ -3,6 +3,7 @@
 #include "UiLinemap.h"
 
 #include "UiTheme.h"
+#include "UiWidgets.h"
 
 #include <algorithm>
 #include <cmath>
@@ -144,6 +145,9 @@ void Linemap_Draw(ImDrawList* dl, const Rect& r, ImU32 tint, double time) {
 		}
 	}
 	dl->PopTextureID();
+
+	// Respect reducedMotion: keep the static survey contour tile without pulsing cell flashes.
+	if (CurrentScope().reducedMotion) return;
 
 	// Cells that light up and fade: one shape per block at most, each block on its own clock.
 	const float unit = (float)g_map.fine * 2.0f;

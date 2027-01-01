@@ -21,6 +21,8 @@ namespace advancedfx {
             {
                 void * newBuffer = realloc(m_pBuffer, minSizeBytes);
                 if (nullptr == newBuffer) {
+                    free(m_pBuffer);
+                    m_pBuffer = nullptr;
                     m_BufferBytesAllocated = 0;
                     return false;
                 }

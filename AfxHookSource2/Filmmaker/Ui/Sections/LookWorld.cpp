@@ -135,6 +135,8 @@ void SkyGrid(PanelCtx& c, Column& col, bool builtin) {
 	const float picH = std::floor(w * 0.5f);
 	const float lineH = TextSize(FontRole::SmallStrong, "Ag").y;
 	ImDrawList* dl = ImGui::GetWindowDrawList();
+	const float clipMinY = dl->GetClipRectMin().y;
+	const float clipMaxY = dl->GetClipRectMax().y;
 	const float rad = S(Surf().controlRadius);
 	ImGui::PushID(builtin ? "stock" : "custom");
 	for (size_t i = 0; i < list.size(); i += perRow) {
@@ -149,6 +151,8 @@ void SkyGrid(PanelCtx& c, Column& col, bool builtin) {
 			tallest = std::max(tallest, lines[k]);
 		}
 		const Rect row = col.Row((picH + S(6.0f) + lineH * (float)tallest + S(6.0f)) / Scale());
+		// Skip off-screen rows BEFORE calling RequestImage("sky:...") or submitting draw commands.
+		if (row.max.y < clipMinY || row.min.y > clipMaxY) continue;
 		for (int k = 0; k < perRow && i + k < list.size(); ++k) {
 			const M::Skybox& e = *list[i + k];
 			const float x = row.min.x + (w + gap) * (float)k;

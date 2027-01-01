@@ -1,5 +1,6 @@
 #include "DemoRepair.h"
 
+#include "DemoCsgoPort.h"
 #include "DemoHeaderReader.h"
 #include "DemoProjectPath.h"
 #include "DemoProjectStore.h"
@@ -13,6 +14,8 @@
 
 #include <atomic>
 #include <filesystem>
+#include <fstream>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -31,6 +34,8 @@ std::thread g_worker;
 std::atomic<bool> g_busy{ false };
 std::atomic<bool> g_cancel{ false };
 HANDLE g_activeJob = nullptr; // guarded by g_mx while RunHelper waits
+struct PortVerdict { std::string stamp; bool damaged = false; };
+std::map<std::wstring, PortVerdict> g_portVerdicts; // converted demos read this session, under g_mx
 
 constexpr int kDecalBugFixedFromProtocol = 14172;
 constexpr int kRejectedAtOrBelowProtocol = 14141;
@@ -149,44 +154,62 @@ std::wstring SelfModuleDir() {
 	return slash == std::wstring::npos ? std::wstring() : p.substr(0, slash);
 }
 
-// Same lookup shape as DemoInfoHelper's: env override wins, then staging layouts next to us.
+// Same lookup shape as DemoInfoHelper's: env override wins, then staging layouts next to us
+// (cached once per process).
 std::wstring FindRepairExe() {
 	wchar_t over[MAX_PATH];
 	const DWORD n = GetEnvironmentVariableW(L"MIRV_FILMMAKER_DEMOREPAIR", over, MAX_PATH);
 	if (n > 0 && n < MAX_PATH && FileExists(over)) return std::wstring(over, n);
 
+	static std::mutex s_mx;
+	static bool s_probed = false;
+	static std::wstring s_cached;
+	std::lock_guard<std::mutex> lock(s_mx);
+	if (s_probed) return s_cached;
+
 	const std::wstring dir = SelfModuleDir();
-	if (dir.empty()) return std::wstring();
-	const wchar_t* rels[] = {
-		L"\\FilmmakerDemoRepair\\FilmmakerDemoRepair.exe",
-		L"\\FilmmakerDemoRepair.exe",
-		L"\\..\\FilmmakerDemoRepair\\FilmmakerDemoRepair.exe",
-	};
-	for (const wchar_t* rel : rels) {
-		std::wstring cand = dir + rel;
-		if (FileExists(cand)) return cand;
+	if (!dir.empty()) {
+		const wchar_t* rels[] = {
+			L"\\FilmmakerDemoRepair\\FilmmakerDemoRepair.exe",
+			L"\\FilmmakerDemoRepair.exe",
+			L"\\..\\FilmmakerDemoRepair\\FilmmakerDemoRepair.exe",
+		};
+		for (const wchar_t* rel : rels) {
+			std::wstring cand = dir + rel;
+			if (FileExists(cand)) { s_cached = std::move(cand); break; }
+		}
 	}
-	return std::wstring();
+	s_probed = true;
+	return s_cached;
 }
 
-// Pre-AG2 legacy demo upgrader lookup (env override, then staged beside AfxHookSource2.dll).
+// Pre-AG2 legacy demo upgrader lookup (env override, then staged beside AfxHookSource2.dll;
+// cached once per process).
 std::wstring FindUpgradeExe() {
 	wchar_t over[MAX_PATH];
 	const DWORD n = GetEnvironmentVariableW(L"MIRV_FILMMAKER_DEMOUPGRADE", over, MAX_PATH);
 	if (n > 0 && n < MAX_PATH && FileExists(over)) return std::wstring(over, n);
 
+	static std::mutex s_mx;
+	static bool s_probed = false;
+	static std::wstring s_cached;
+	std::lock_guard<std::mutex> lock(s_mx);
+	if (s_probed) return s_cached;
+
 	const std::wstring dir = SelfModuleDir();
-	if (dir.empty()) return std::wstring();
-	const wchar_t* rels[] = {
-		L"\\FilmmakerDemoUpgrade\\cs2-demo-upgrade.exe",
-		L"\\cs2-demo-upgrade.exe",
-		L"\\..\\FilmmakerDemoUpgrade\\cs2-demo-upgrade.exe",
-	};
-	for (const wchar_t* rel : rels) {
-		std::wstring cand = dir + rel;
-		if (FileExists(cand)) return cand;
+	if (!dir.empty()) {
+		const wchar_t* rels[] = {
+			L"\\FilmmakerDemoUpgrade\\cs2-demo-upgrade.exe",
+			L"\\cs2-demo-upgrade.exe",
+			L"\\..\\FilmmakerDemoUpgrade\\cs2-demo-upgrade.exe",
+		};
+		for (const wchar_t* rel : rels) {
+			std::wstring cand = dir + rel;
+			if (FileExists(cand)) { s_cached = std::move(cand); break; }
+		}
 	}
-	return std::wstring();
+	s_probed = true;
+	return s_cached;
 }
 
 // Is the freshly written copy actually a demo? The helper reported success, but "os.WriteFile
@@ -238,7 +261,8 @@ void SetState(RepairState s, const std::string& text) {
 }
 
 // Runs the helper in a capped job and waits. Returns its exit code (1 when stopped at the time
-// limit), or -1 if it could not be started or was cancelled.
+// limit), or -1 if it could not be started or was cancelled. No helper slot: the user is waiting for
+// this demo to play, so it never queues behind the library's background parses.
 int RunHelper(const std::wstring& exe, const std::wstring& args) {
 	if (g_cancel.load()) return -1;
 	std::wstring cmd = L"\"" + exe + L"\" " + args;
@@ -374,6 +398,47 @@ std::wstring DemoRepair_ResolvePlayable(const std::wstring& demoPath) {
 		&& header.networkProtocol >= kMinUpgradeableProtocol
 		&& header.networkProtocol <= kRejectedAtOrBelowProtocol
 		&& !upgradeExe.empty();
+	if (header.ok && header.isCsgoPort) {
+		// A converted demo opened by itself, without its original. CS2 crashes or freezes on data it
+		// cannot decode, so read all of it once per session before CS2 does.
+		const std::string stamp = FileStamp(demoPath);
+		bool known = false, damaged = false;
+		{
+			std::lock_guard<std::mutex> lock(g_mx);
+			const auto it = g_portVerdicts.find(demoPath);
+			known = it != g_portVerdicts.end() && it->second.stamp == stamp;
+			damaged = known && it->second.damaged;
+			if (damaged) {
+				g_activeDemo = demoPath;
+				g_resolved = demoPath;
+				g_state = RepairState::Unsupported;
+				g_status = "This converted demo is damaged and would freeze CS2. Play the original CS:GO demo to convert it again.";
+			}
+		}
+		if (damaged) return demoPath;
+		if (!known) {
+			bool expected = false;
+			if (!g_busy.compare_exchange_strong(expected, true)) return std::wstring();
+			if (g_worker.joinable()) g_worker.join();
+			{
+				std::lock_guard<std::mutex> lock(g_mx);
+				g_activeDemo = demoPath;
+				g_resolved.clear();
+				g_state = RepairState::Checking;
+				g_status = "Checking this converted CS:GO demo...";
+			}
+			g_worker = std::thread([demoPath, stamp] {
+				const std::string damage = DemoCsgoPort_FindDamage(demoPath);
+				if (!damage.empty()) advancedfx::Warning("mirv_filmmaker: converted demo is damaged: %s\n", damage.c_str());
+				{
+					std::lock_guard<std::mutex> lock(g_mx);
+					g_portVerdicts[demoPath] = { stamp, !damage.empty() };
+				}
+				g_busy.store(false);
+			});
+			return std::wstring();
+		}
+	}
 	if (header.ok && header.networkProtocol > 0) {
 		char note[192];
 		const DemoCompatibility compatibility = DemoRepair_ClassifyProtocol(header.networkProtocol);

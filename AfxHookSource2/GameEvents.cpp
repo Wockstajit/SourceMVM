@@ -10,6 +10,7 @@
 #include "../Shared/binutils.h"
 
 #include "AfxHookSource2Rs.h"
+#include "Filmmaker/Debug/MvmDebugLog.h"
 #include "Filmmaker/Movie/ParticleFx.h"
 #include "Filmmaker/Movie/RagdollWeapon.h"
 #include "Filmmaker/Movie/DeathAnimations.h"
@@ -19,11 +20,16 @@
 #include "Filmmaker/Movie/WeaponBobProbe.h"
 #include "Filmmaker/EasterEggs/EasterEggs.h"
 #include "Filmmaker/EventFx/EventFx.h"
+#include "Filmmaker/Platform/JsonParser.h"
 #include "Filmmaker/Render/RenderSceneCapture.h"
 #include "Filmmaker/Ui/Host/NativeUiHost.h"
 
 #include <Windows.h>
 #include "../Deps/release/Detours/src/detours.h"
+
+#include <cstdint>
+#include <cstring>
+#include <string>
 
 enum CS2GameEventKeyType
 {
@@ -59,67 +65,286 @@ typedef bool ( * SaveKV3AsJSON_t)( const struct SOURCESDK::CS2::KeyValues3* kv, 
 //DebugPrintKV3_t g_DebugPrintKV3 = nullptr;
 SaveKV3AsJSON_t g_SaveKV3AsJSON = nullptr;
 
+extern bool g_b_on_game_event;
 
-void SendGameEvent(SOURCESDK::CS2::CGameEvent *event, bool forwardToScript, bool captureScene) {
+namespace {
 
+enum class EventKind : uint8_t {
+    Other = 0,
+    WeaponFire,
+    WeaponReload,
+    PlayerFootstep,
+    BulletImpact,
+    PlayerHurt,
+    PlayerDeath,
+    PlayerBlind,
+    HegrenadeDetonate,
+    FlashbangDetonate,
+    SmokegrenadeDetonate,
+    InfernoStartburn,
+    InfernoExpire,
+    InfernoExtinguish,
+    BombPlanted,
+    BombDefused,
+    BombExploded,
+    RoundStart,
+    RoundEnd,
+    RoundFreezeEnd,
+};
+
+EventKind ClassifyEventName(const char* name) {
+    if (!name || !*name) return EventKind::Other;
+    switch (name[0]) {
+    case 'w':
+    case 'W':
+        if (0 == _stricmp(name, "weapon_fire")) return EventKind::WeaponFire;
+        if (0 == _stricmp(name, "weapon_reload")) return EventKind::WeaponReload;
+        return EventKind::Other;
+    case 'p':
+    case 'P':
+        if (0 == _stricmp(name, "player_footstep")) return EventKind::PlayerFootstep;
+        if (0 == _stricmp(name, "player_hurt")) return EventKind::PlayerHurt;
+        if (0 == _stricmp(name, "player_death")) return EventKind::PlayerDeath;
+        if (0 == _stricmp(name, "player_blind")) return EventKind::PlayerBlind;
+        return EventKind::Other;
+    case 'b':
+    case 'B':
+        if (0 == _stricmp(name, "bullet_impact")) return EventKind::BulletImpact;
+        if (0 == _stricmp(name, "bomb_planted")) return EventKind::BombPlanted;
+        if (0 == _stricmp(name, "bomb_defused")) return EventKind::BombDefused;
+        if (0 == _stricmp(name, "bomb_exploded")) return EventKind::BombExploded;
+        return EventKind::Other;
+    case 'r':
+    case 'R':
+        if (0 == _stricmp(name, "round_start")) return EventKind::RoundStart;
+        if (0 == _stricmp(name, "round_end")) return EventKind::RoundEnd;
+        if (0 == _stricmp(name, "round_freeze_end")) return EventKind::RoundFreezeEnd;
+        return EventKind::Other;
+    case 'i':
+    case 'I':
+        if (0 == _stricmp(name, "inferno_startburn")) return EventKind::InfernoStartburn;
+        if (0 == _stricmp(name, "inferno_expire")) return EventKind::InfernoExpire;
+        if (0 == _stricmp(name, "inferno_extinguish")) return EventKind::InfernoExtinguish;
+        return EventKind::Other;
+    case 'f':
+    case 'F':
+        if (0 == _stricmp(name, "flashbang_detonate")) return EventKind::FlashbangDetonate;
+        return EventKind::Other;
+    case 'h':
+    case 'H':
+        if (0 == _stricmp(name, "hegrenade_detonate")) return EventKind::HegrenadeDetonate;
+        return EventKind::Other;
+    case 's':
+    case 'S':
+        if (0 == _stricmp(name, "smokegrenade_detonate")) return EventKind::SmokegrenadeDetonate;
+        return EventKind::Other;
+    default:
+        return EventKind::Other;
+    }
+}
+
+void EnsureSaveKV3Resolved() {
     static bool firstRun = true;
-    if(firstRun) {
+    if (firstRun) {
         firstRun = false;
-		HMODULE hModule = GetModuleHandleA("tier0.dll");
-		if (hModule)
-		{
-            //g_DebugPrintKV3 = (DebugPrintKV3_t)GetProcAddress(hModule,"?DebugPrintKV3@@YAXPEBVKeyValues3@@@Z");
-			g_SaveKV3AsJSON = (SaveKV3AsJSON_t)GetProcAddress(hModule, "?SaveKV3AsJSON@@YA_NPEBVKeyValues3@@PEAVCUtlString@@1@Z");
-		}        
+        if (HMODULE hModule = GetModuleHandleA("tier0.dll")) {
+            g_SaveKV3AsJSON = (SaveKV3AsJSON_t)GetProcAddress(hModule, "?SaveKV3AsJSON@@YA_NPEBVKeyValues3@@PEAVCUtlString@@1@Z");
+        }
+    }
+}
+
+struct ActiveEventScope;
+thread_local ActiveEventScope* t_activeEventScope = nullptr;
+
+struct ActiveEventScope {
+    SOURCESDK::CS2::CGameEvent* event = nullptr;
+    bool jsonTried = false;
+    bool jsonOk = false;
+    std::string jsonStr;
+    bool parseTried = false;
+    bool parseOk = false;
+    Filmmaker::JsonValue parsed;
+    ActiveEventScope* prev = nullptr;
+
+    ~ActiveEventScope() {
+        if (t_activeEventScope == this)
+            t_activeEventScope = prev;
     }
 
-    SOURCESDK::CS2::CUtlString error;
-    SOURCESDK::CS2::CUtlString output;
-
-    if (g_SaveKV3AsJSON && g_SaveKV3AsJSON(event->GetDataKeys(), &error, &output) && output.Get()) {
-        if (captureScene) Filmmaker::RenderSceneCapture_GameEvent(event->GetName(), output.Get());
-        if (forwardToScript) AfxHookSourceRs_Engine_OnGameEvent(event->GetName(), event->GetID(), output.Get());
-    } else {
-        advancedfx::Warning("Event: \"%s\" (%i): SaveKV3AsJSON failed: \"%s\"\n", event->GetName(), event->GetID(), error.Get() ? error.Get() : "[nullptr]");
+    const char* EnsureJson(std::string* outError = nullptr) {
+        if (!jsonTried) {
+            jsonTried = true;
+            EnsureSaveKV3Resolved();
+            SOURCESDK::CS2::CUtlString error;
+            SOURCESDK::CS2::CUtlString output;
+            if (g_SaveKV3AsJSON && event && g_SaveKV3AsJSON(event->GetDataKeys(), &error, &output) && output.Get()) {
+                jsonStr.assign(output.Get());
+                jsonOk = true;
+            } else if (outError) {
+                *outError = error.Get() ? error.Get() : "[nullptr]";
+            }
+        }
+        return jsonOk ? jsonStr.c_str() : nullptr;
     }
+
+    const Filmmaker::JsonValue* EnsureParsed() {
+        if (!parseTried) {
+            parseTried = true;
+            const char* text = EnsureJson();
+            if (text) {
+                parseOk = Filmmaker::JsonParse(text, parsed)
+                    && parsed.type == Filmmaker::JsonValue::Type::Object;
+            }
+        }
+        return parseOk ? &parsed : nullptr;
+    }
+};
+
+void DispatchGameEvent(SOURCESDK::CS2::CGameEvent* event, bool clientSide) {
+    if (!event) return;
+    const char* name = event->GetName();
+    if (!name || !*name) return;
+
+    ActiveEventScope scope;
+    scope.event = event;
+    scope.prev = t_activeEventScope;
+    t_activeEventScope = &scope;
+
+    const EventKind kind = ClassifyEventName(name);
+
+    // ParticleFx + EnvironmentVfxLighting
+    switch (kind) {
+    case EventKind::WeaponFire:
+    case EventKind::HegrenadeDetonate:
+    case EventKind::FlashbangDetonate:
+    case EventKind::InfernoStartburn:
+    case EventKind::InfernoExpire:
+    case EventKind::InfernoExtinguish:
+    case EventKind::BombExploded:
+    case EventKind::RoundStart:
+    case EventKind::PlayerHurt:
+    case EventKind::PlayerDeath:
+        Filmmaker::ParticleFx_OnGameEvent(event);
+        break;
+    default:
+        break;
+    }
+
+    // RagdollWeapon: keep victim's gun + optional visual discharge (round_start / player_death)
+    if ((kind == EventKind::PlayerDeath || kind == EventKind::RoundStart)
+        && Filmmaker::RagdollWeapon_KeepEnabled()) {
+        Filmmaker::RagdollWeapon_OnGameEvent(event);
+    }
+
+    // DeathAnimations + NervousSystem (player_hurt / player_death)
+    if (kind == EventKind::PlayerHurt || kind == EventKind::PlayerDeath) {
+        if (Filmmaker::DeathAnimations_Enabled()) {
+            Filmmaker::DeathAnimations_OnGameEvent(event);
+            if (Filmmaker::NervousSystem_Enabled())
+                Filmmaker::NervousSystem_OnGameEvent(event);
+        }
+    }
+
+    // MethodActing (weapon_fire, bullet_impact, player_hurt, player_blind)
+    if ((kind == EventKind::WeaponFire || kind == EventKind::BulletImpact
+        || kind == EventKind::PlayerHurt || kind == EventKind::PlayerBlind)
+        && Filmmaker::MethodActing_Enabled()) {
+        Filmmaker::MethodActing_OnGameEvent(event);
+    }
+
+    // CameraShake: weapon_fire -> recoil (+ mvm_debug fire trace), player_footstep -> step bob
+    if ((kind == EventKind::WeaponFire || kind == EventKind::PlayerFootstep)
+        && (Filmmaker::CameraShake_Active() || Filmmaker::MvmDebugLog_Active())) {
+        Filmmaker::CameraShake_OnGameEvent(event);
+    }
+
+    // WeaponBobProbe: Phase 0 research probe (armed + mvm_debug only)
+    if ((kind == EventKind::WeaponReload || kind == EventKind::PlayerFootstep || kind == EventKind::WeaponFire)
+        && Filmmaker::MvmDebugLog_Active()) {
+        Filmmaker::WeaponBobProbe_OnGameEvent(event);
+    }
+
+    // EasterEggs: Michael Bay (death), UwU (death/fire), Wes Anderson (round_freeze_end)
+    if (Filmmaker::EasterEgg_Active(Filmmaker::EasterEgg::MichaelBay)
+        || Filmmaker::EasterEgg_Active(Filmmaker::EasterEgg::EGirl)
+        || Filmmaker::EasterEgg_Active(Filmmaker::EasterEgg::WesAnderson)) {
+        Filmmaker::EasterEggs_OnGameEvent(event);
+    }
+
+    // EventFx: kill, headshot, grenade pops, bomb planted/exploded, round_start
+    switch (kind) {
+    case EventKind::PlayerDeath:
+    case EventKind::FlashbangDetonate:
+    case EventKind::HegrenadeDetonate:
+    case EventKind::SmokegrenadeDetonate:
+    case EventKind::InfernoStartburn:
+    case EventKind::BombPlanted:
+    case EventKind::BombExploded:
+    case EventKind::RoundStart:
+        Filmmaker::EventFx_OnGameEvent(event);
+        break;
+    default:
+        break;
+    }
+
+    // NativeUi timeline kill, round, and bomb markers
+    switch (kind) {
+    case EventKind::RoundStart:
+    case EventKind::RoundEnd:
+    case EventKind::BombPlanted:
+    case EventKind::BombDefused:
+    case EventKind::BombExploded:
+    case EventKind::PlayerDeath:
+        Filmmaker::NativeUi_OnGameEvent(event);
+        break;
+    default:
+        break;
+    }
+
+    if (clientSide) {
+        const bool captureScene = Filmmaker::RenderSceneCapture_WantsEvent(name);
+        if (g_b_on_game_event || captureScene) {
+            std::string err;
+            const char* jsonText = scope.EnsureJson(&err);
+            if (jsonText) {
+                if (captureScene) Filmmaker::RenderSceneCapture_GameEvent(name, jsonText);
+                if (g_b_on_game_event) AfxHookSourceRs_Engine_OnGameEvent(name, event->GetID(), jsonText);
+            } else {
+                advancedfx::Warning("Event: \"%s\" (%i): SaveKV3AsJSON failed: \"%s\"\n", name, event->GetID(), err.c_str());
+            }
+        }
+    }
+}
+
+} // namespace
+
+const char* AfxGameEvent_GetJsonString(SOURCESDK::CS2::CGameEvent* event) {
+    if (!event) return nullptr;
+    if (t_activeEventScope && t_activeEventScope->event == event)
+        return t_activeEventScope->EnsureJson();
+    return nullptr;
+}
+
+const Filmmaker::JsonValue* AfxGameEvent_GetParsedJson(SOURCESDK::CS2::CGameEvent* event) {
+    if (!event) return nullptr;
+    if (t_activeEventScope && t_activeEventScope->event == event)
+        return t_activeEventScope->EnsureParsed();
+    return nullptr;
 }
 
 bool New_CGameEventManager_FireEvent( void * This, SOURCESDK::CS2::CGameEvent *event, bool bDontBroadcast /*= false*/ ) {
     g_pGameEventManager = This;
 
     //advancedfx::Message("Server Event: %s\n", event->GetName());
-    Filmmaker::ParticleFx_OnGameEvent(event);
-    Filmmaker::RagdollWeapon_OnGameEvent(event);   // keep the victim's gun + optional visual discharge
-    Filmmaker::DeathAnimations_OnGameEvent(event); // player_hurt hit location, player_death -> clip
-    Filmmaker::NervousSystem_OnGameEvent(event);   // player_hurt hit location, player_death -> reaction
-    Filmmaker::MethodActing_OnGameEvent(event);    // firing, incoming shots, injury and player_blind -> eye reactions
-    Filmmaker::CameraShake_OnGameEvent(event);     // weapon_fire -> recoil, player_hurt -> step bob, player_footstep -> step bob
-    Filmmaker::WeaponBobProbe_OnGameEvent(event);  // Phase 0 research probe: weapon_reload / player_footstep arrival
-    Filmmaker::EasterEggs_OnGameEvent(event);      // player_death -> Michael Bay, round_start -> Wes chapter
-    Filmmaker::EventFx_OnGameEvent(event);         // event-driven FX presets (kill, grenade pops, bomb)
-    Filmmaker::NativeUi_OnGameEvent(event);        // the native timeline's kill and bomb markers
+    DispatchGameEvent(event, false);
 
     return g_Old_CGameEventManager_FireEvent(This, event, bDontBroadcast);
 }
 
-extern bool g_b_on_game_event;
-
 bool New_CGameEventManager_FireEventClientSide( void * This, SOURCESDK::CS2::CGameEvent *event ) {
     g_pGameEventManager = This;
 
-    Filmmaker::ParticleFx_OnGameEvent(event);
-    Filmmaker::RagdollWeapon_OnGameEvent(event);   // duplicate delivery is deduped by demo time/userid
-    Filmmaker::DeathAnimations_OnGameEvent(event); // deduped by userid and demo time
-    Filmmaker::NervousSystem_OnGameEvent(event);   // deduped by userid and demo time
-    Filmmaker::MethodActing_OnGameEvent(event);
-    Filmmaker::CameraShake_OnGameEvent(event);     // weapon_fire/player_hurt/player_footstep — demo events also arrive here (deduped)
-    Filmmaker::WeaponBobProbe_OnGameEvent(event);  // Phase 0 research probe: weapon_reload / player_footstep arrival
-    Filmmaker::EasterEggs_OnGameEvent(event);      // deduped per userid / per chapter
-    Filmmaker::EventFx_OnGameEvent(event);         // deduped per trigger / tick
-    Filmmaker::NativeUi_OnGameEvent(event);        // deduped by tick, kind and text
-
-    const bool captureScene = Filmmaker::RenderSceneCapture_WantsEvent(event->GetName());
-    if (g_b_on_game_event || captureScene) SendGameEvent(event, g_b_on_game_event, captureScene);
+    DispatchGameEvent(event, true);
 
     return g_Old_CGameEventManager_FireEventClientSide(This, event);
 }

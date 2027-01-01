@@ -19,7 +19,7 @@ cbuffer GroundFogStep : register(b0) {
     float4 bodyVelocity[BODIES]; // xy velocity (u/s)
     float4 cameraInfo;  // overlay: camera xy (world), view direction xy
     float4 floorInfo;   // overlay: floor map origin xy, texel size, 1 = bound
-    float4 floorSize;   // overlay: floor map texels xy
+    float4 floorSize;   // overlay: floor map texels xy; FrontMask: zw the share of the frame the world is drawn into
     float4 restInfo;    // billow drift xy (u), floor coverage (1 = unbroken sheet), previous coverage
     float4 overlayInfo; // overlay: centre xy (world), span xy (world units across)
     float4 blasts[BLASTS]; // explosions, fires, smokes: xy world position, z radius, w outward push (u/s)
@@ -209,18 +209,33 @@ float CatmullFog(float2 pos) {
 
 // A soft copy of the fog amount at a quarter of the grid, which the top of the layer follows: the fine
 // marbling stays in the density, and the surface stays a gentle dune instead of spiking along it.
-[numthreads(8, 8, 1)] void Smooth(uint3 id : SV_DispatchThreadID) {
+// Separable 1D+1D evaluation of the exact (3-|x|)(3-|y|) tent kernel (weights 1,2,3,2,1 / 9).
+// SmoothX writes into the scratch scalar buffer at quarter width x (H/2 + 1) rows covering every
+// clamped even row plus the final boundary row; SmoothY finishes vertically into the smooth target.
+[numthreads(8, 8, 1)] void SmoothX(uint3 id : SV_DispatchThreadID) {
+    int2 cells = Cells();
     int2 q = int2(id.xy);
-    if (any(q >= (Cells() + 3) / 4)) return;
-    int2 c = q * 4 + 2;
-    float sum = 0, weight = 0;
-    [unroll] for (int y = -2; y <= 2; ++y) [unroll] for (int x = -2; x <= 2; ++x) {
-        float w = (3 - abs(x)) * (3 - abs(y));
-        sum += State(c + int2(x, y) * 2).z * w;
-        weight += w;
-    }
-    scalarOut[q] = sum / weight;
+    if (q.x >= (cells.x + 3) / 4 || q.y > cells.y / 2) return;
+    int cx = q.x * 4 + 2;
+    int cy = min(q.y * 2, cells.y - 1);
+    float sum = State(int2(cx - 4, cy)).z + 2 * State(int2(cx - 2, cy)).z + 3 * State(int2(cx, cy)).z +
+                2 * State(int2(cx + 2, cy)).z + State(int2(cx + 4, cy)).z;
+    scalarOut[q] = sum * (1.0 / 9.0);
 }
+[numthreads(8, 8, 1)] void SmoothY(uint3 id : SV_DispatchThreadID) {
+    int2 cells = Cells();
+    int2 q = int2(id.xy);
+    if (any(q >= (cells + 3) / 4)) return;
+    int maxRow = cells.y / 2;
+    int cy = q.y * 2 + 1;
+    float sum = scalarIn.Load(int3(q.x, clamp(cy - 2, 0, maxRow), 0)) +
+                2 * scalarIn.Load(int3(q.x, clamp(cy - 1, 0, maxRow), 0)) +
+                3 * scalarIn.Load(int3(q.x, clamp(cy, 0, maxRow), 0)) +
+                2 * scalarIn.Load(int3(q.x, clamp(cy + 1, 0, maxRow), 0)) +
+                scalarIn.Load(int3(q.x, clamp(cy + 2, 0, maxRow), 0));
+    scalarOut[q] = sum * (1.0 / 9.0);
+}
+)HLSL" R"HLSL(
 
 // WHAT THE TRANSPARENT EFFECTS DID TO THE FRAME. Particles write no depth, so the fog cannot tell a close
 // flame or explosion cloud from the wall behind it. The finished HDR frame (stateIn) against the same
@@ -229,7 +244,9 @@ float CatmullFog(float2 pos) {
 // g: the share of what was behind it an effect hid (explosion smoke, glass).
 // Both are shares, not cut-offs: a thresholded mask broke a flame into hard-edged chunks.
 [numthreads(8, 8, 1)] void FrontMask(uint3 id : SV_DispatchThreadID) {
-    int3 q = int3(id.xy, 0);
+    // The mask covers the finished picture; below 100% render scale the frame it is taken from was drawn
+    // into the top left part of its texture.
+    int3 q = int3((id.xy + .5) * floorSize.zw, 0);
     const float3 kLuma = float3(.2126, .7152, .0722);
     float3 after = max(stateIn.Load(q).rgb, 0), before = max(beforeIn.Load(q).rgb, 0);
     // By channel: a gold object over grey stone has about the same brightness, and still hides the stone.
@@ -238,7 +255,7 @@ float CatmullFog(float2 pos) {
     // Light counts by how it stands against what it was added to: a flame or a tracer swamps the
     // scene behind it, a puff of muzzle smoke or a spent case only lightens it a little. Counted alike,
     // every pale puff cut a clear hole in the fog and the ground showed through it unfogged.
-    stateOut[q.xy] = float4(saturate(added / (added + 1.1 * dot(before, kLuma) + .12)) * smoothstep(.02, .14, added),
+    stateOut[id.xy] = float4(saturate(added / (added + 1.1 * dot(before, kLuma) + .12)) * smoothstep(.02, .14, added),
                             saturate(max(hid.r, max(hid.g, hid.b))) * smoothstep(.004, .04, removed),
                             // b, a: for the snow and wet painted on the ground behind an effect (Atmosphere
                             // in EnvironmentShaders.h). b is how many times brighter or darker the effect
@@ -276,6 +293,53 @@ float CatmullFog(float2 pos) {
     float here = Pressure(q);
     scalarOut[q] = (PressureBy(q + int2(1, 0), here) + PressureBy(q - int2(1, 0), here) + PressureBy(q + int2(0, 1), here) +
                     PressureBy(q - int2(0, 1), here) - Scalar(q)) * .25;
+}
+
+// Two exact Jacobi relaxations per dispatch using 12x12 pressure/wall + 10x10 divergence/mid LDS tiles.
+groupshared float sFogP0[12][12];
+groupshared uint sFogWall[12][12];
+groupshared float sFogDiv[10][10];
+groupshared float sFogP1[10][10];
+[numthreads(8, 8, 1)] void Jacobi2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    int2 base = int2(gid.xy) * 8;
+    int2 cells = Cells();
+    uint flat = gtid.y * 8 + gtid.x;
+    for (uint k = flat; k < 144; k += 64) {
+        int tx = int(k % 12), ty = int(k / 12);
+        int2 c = clamp(base + int2(tx - 2, ty - 2), int2(0, 0), cells - 1);
+        sFogP0[ty][tx] = pressureIn.Load(int3(c, 0));
+        sFogWall[ty][tx] = (bodyInfo.w > .5 && wallIn.Load(int3(c, 0)) > .5) ? 1u : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint k = flat; k < 100; k += 64) {
+        int ux = int(k % 10), uy = int(k / 10);
+        int2 u = base + int2(ux - 1, uy - 1);
+        if (u.x >= 0 && u.y >= 0 && u.x < cells.x && u.y < cells.y) {
+            int tx = ux + 1, ty = uy + 1;
+            float here = sFogP0[ty][tx];
+            float pR = sFogWall[ty][tx + 1] ? here : sFogP0[ty][tx + 1];
+            float pL = sFogWall[ty][tx - 1] ? here : sFogP0[ty][tx - 1];
+            float pU = sFogWall[ty + 1][tx] ? here : sFogP0[ty + 1][tx];
+            float pD = sFogWall[ty - 1][tx] ? here : sFogP0[ty - 1][tx];
+            float div = scalarIn.Load(int3(u, 0));
+            sFogDiv[uy][ux] = div;
+            sFogP1[uy][ux] = (pR + pL + pU + pD - div) * .25;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    int2 q = base + int2(gtid.xy);
+    if (any(q >= cells)) return;
+    int ux = int(gtid.x) + 1, uy = int(gtid.y) + 1;
+    float here = sFogP1[uy][ux];
+    int2 cR = clamp(q + int2(1, 0), int2(0, 0), cells - 1) - base + 1;
+    int2 cL = clamp(q - int2(1, 0), int2(0, 0), cells - 1) - base + 1;
+    int2 cU = clamp(q + int2(0, 1), int2(0, 0), cells - 1) - base + 1;
+    int2 cD = clamp(q - int2(0, 1), int2(0, 0), cells - 1) - base + 1;
+    float pR = sFogWall[cR.y + 1][cR.x + 1] ? here : sFogP1[cR.y][cR.x];
+    float pL = sFogWall[cL.y + 1][cL.x + 1] ? here : sFogP1[cL.y][cL.x];
+    float pU = sFogWall[cU.y + 1][cU.x + 1] ? here : sFogP1[cU.y][cU.x];
+    float pD = sFogWall[cD.y + 1][cD.x + 1] ? here : sFogP1[cD.y][cD.x];
+    scalarOut[q] = (pR + pL + pU + pD - sFogDiv[uy][ux]) * .25;
 }
 
 // Subtract the pressure gradient: the flow goes around and past instead of piling up.
@@ -342,6 +406,6 @@ float4 OverlayPS(OverlayVertex i) : SV_Target {
     return float4(pow(max(color, 0), 2.2), 1);
 }
 )HLSL";
-inline constexpr const char *GroundFogShaderEntries[] = {"Curl", "Force", "Advect", "Divergence", "Jacobi", "Project", "Init", "Rebase", "Smooth", "FrontMask", "FrontNearby"};
+inline constexpr const char *GroundFogShaderEntries[] = {"Curl", "Force", "Advect", "Divergence", "Jacobi", "Jacobi2", "Project", "Init", "Rebase", "SmoothX", "SmoothY", "FrontMask", "FrontNearby"};
 inline constexpr int GroundFogShaderEntryCount = int(sizeof(GroundFogShaderEntries) / sizeof(GroundFogShaderEntries[0]));
 } // namespace Filmmaker::Environment

@@ -15,6 +15,7 @@
 
 #include "../../../Shared/AfxConsole.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -24,6 +25,10 @@
 #include <mutex>
 #include <sstream>
 #include <vector>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
 
 namespace Filmmaker {
 
@@ -60,13 +65,25 @@ struct Store {
 	std::wstring demoPath;
 	std::vector<int> lastTicks; // previous frame's keyframe ticks, for retime detection
 	bool dirty = false;
+	ULONGLONG saveAt = 0;
 	bool enabled = true;
 	bool loaded = false;
+	uint64_t storeRev = 1;
+	uint64_t markersRev = 1;
+	uint64_t lastPubStoreRev = 0;
+	uint64_t lastPubMarkersRev = 0;
+	double lastPubSpt = 0.0;
 };
 
 Store& S() {
 	static Store s;
 	return s;
+}
+
+void MarkDirty(Store& s) {
+	s.dirty = true;
+	s.saveAt = GetTickCount64() + 300;
+	++s.storeRev;
 }
 
 void Save() {
@@ -163,6 +180,7 @@ void Load() {
 	if (!s.byTick.empty() || !s.objects.empty() || skipped)
 		advancedfx::Message("[pathshake] loaded %d path shake keys and %d camera object tracks%s.\n",
 			(int)s.byTick.size(), (int)s.objects.size(), skipped ? " (some styles unknown, dropped)" : "");
+	++s.storeRev;
 }
 
 // Marker index -> tick, and back. Both go through the live marker list so they can never
@@ -192,12 +210,18 @@ void SyncToMarkers() {
 	Store& s = S();
 	const std::vector<CamMarker>& mk = CameraPathRef().Markers();
 
+	// Fast zero-allocation equality check before touching any vector.
+	if (mk.size() == s.lastTicks.size()) {
+		bool same = true;
+		for (size_t i = 0; i < mk.size(); ++i) {
+			if (mk[i].tick != s.lastTicks[i]) { same = false; break; }
+		}
+		if (same) return;
+	}
+
 	std::vector<int> ticks;
 	ticks.reserve(mk.size());
 	for (const CamMarker& m : mk) ticks.push_back(m.tick);
-
-	if (ticks == s.lastTicks)
-		return;
 
 	// An EMPTY keyframe list means "there is nothing to sync against", never "delete everything".
 	// Without this the prune below would wipe a freshly loaded sidecar and save the empty result
@@ -206,6 +230,7 @@ void SyncToMarkers() {
 	// symptom until the user reopens the demo.
 	if (ticks.empty()) {
 		s.lastTicks.clear();
+		++s.markersRev;
 		return;
 	}
 
@@ -220,7 +245,7 @@ void SyncToMarkers() {
 		}
 		if (moved != s.byTick) {
 			s.byTick.swap(moved);
-			s.dirty = true;
+			MarkDirty(s);
 		}
 	} else if (!s.byTick.empty()) {
 		// Count changed (insert / delete / graph rebake): keep only settings whose keyframe is
@@ -232,11 +257,12 @@ void SyncToMarkers() {
 		}
 		if (kept.size() != s.byTick.size()) {
 			s.byTick.swap(kept);
-			s.dirty = true;
+			MarkDirty(s);
 		}
 	}
 
 	s.lastTicks.swap(ticks);
+	++s.markersRev;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -267,17 +293,66 @@ struct SnapKey {
 	bool Active() const { return style >= 0 && intensity > 0; }
 };
 
+struct PreparedTrack {
+	std::vector<SnapKey> keys;               // only active or STOP keys, sorted by tick
+	std::vector<ShakeRamp::ClockKey> clock;  // precomputed phase-clock descriptors (1:1 with keys)
+	std::vector<int> runStart;               // precomputed run start index per key
+};
+
+PreparedTrack BuildPreparedTrack(std::vector<SnapKey>&& activeKeys) {
+	PreparedTrack pt;
+	pt.keys = std::move(activeKeys);
+	const int m = (int)pt.keys.size();
+	pt.clock.resize((size_t)m);
+	pt.runStart.resize((size_t)m);
+	for (int j = 0; j < m; ++j) {
+		const SnapKey& k = pt.keys[(size_t)j];
+		const bool oneShot = k.Active() && RageShake_Finished(RageShake_Style(k.style), 1.0e6, 1.0);
+		pt.clock[(size_t)j].tick = (double)k.tick;
+		pt.clock[(size_t)j].speed = (double)k.speed;
+		pt.clock[(size_t)j].rampsToNext = k.Active() && j + 1 < m && pt.keys[(size_t)j + 1].style == k.style && !oneShot;
+		pt.runStart[(size_t)j] = (j > 0 && pt.clock[(size_t)j - 1].rampsToNext) ? pt.runStart[(size_t)j - 1] : j;
+	}
+	return pt;
+}
+
 std::mutex g_snapMutex;
-std::vector<SnapKey> g_snapKeys;            // guarded by g_snapMutex; the path's keys, by tick
-std::map<int, std::vector<SnapKey>> g_snapObjects; // guarded: camera objects' keys, by tick
-double g_snapSecondsPerTick = 1.0 / 64.0;   // guarded
-bool g_snapEnabled = false;                 // guarded
-bool g_snapAnyShake = false;                // guarded: at least one key is Active()
-uint64_t g_snapRevision = 0;                // main thread only: hash of what the view applies
+PreparedTrack g_snapPath;                             // guarded by g_snapMutex; the path's prepared track
+std::map<int, PreparedTrack> g_snapObjects;           // guarded: camera objects' prepared tracks
+double g_snapSecondsPerTick = 1.0 / 64.0;             // guarded
+bool g_snapEnabled = false;                           // guarded
+bool g_snapAnyShake = false;                          // guarded: at least one key is Active()
+std::atomic<bool> g_snapActiveAtomic{ false };        // lock-free fast-path for ApplyToView
+std::atomic<uint64_t> g_snapSeq{ 1 };                 // bumped on publish so view thread skips mutex when steady
+uint64_t g_snapRevision = 0;                          // main thread only: hash of what the view applies
 
 // Main thread, once per frame from CamPathShake_RunFrame.
 void PublishSnapshot() {
 	Store& s = S();
+	const double secondsPerTick = SecondsPerTick();
+
+	// Skip rebuilding/locking completely when nothing changed since last publish.
+	if (s.storeRev == s.lastPubStoreRev && s.markersRev == s.lastPubMarkersRev && secondsPerTick == s.lastPubSpt)
+		return;
+	s.lastPubStoreRev = s.storeRev;
+	s.lastPubMarkersRev = s.markersRev;
+	s.lastPubSpt = secondsPerTick;
+
+	if (s.byTick.empty() && s.objects.empty()) {
+		g_snapRevision = 0;
+		if (!g_snapActiveAtomic.load(std::memory_order_relaxed) && !g_snapAnyShake)
+			return;
+		std::lock_guard<std::mutex> lock(g_snapMutex);
+		g_snapPath = PreparedTrack{};
+		g_snapObjects.clear();
+		g_snapSecondsPerTick = secondsPerTick;
+		g_snapEnabled = s.enabled;
+		g_snapAnyShake = false;
+		g_snapActiveAtomic.store(false, std::memory_order_release);
+		g_snapSeq.fetch_add(1, std::memory_order_release);
+		return;
+	}
+
 	const std::vector<CamMarker>& mk = CameraPathRef().Markers();
 
 	// Only the shake keys: a key runs to the next key of its track, so camera keys without a shake
@@ -285,6 +360,7 @@ void PublishSnapshot() {
 	bool any = false;
 	auto snapTrack = [&any](const std::map<int, CamPathShakeSetting>& track, const std::vector<CamMarker>* onMarkers) {
 		std::vector<SnapKey> out;
+		out.reserve(track.size());
 		for (const auto& kv : track) {
 			if (!kv.second.IsKey()) continue;
 			if (onMarkers) {
@@ -297,18 +373,17 @@ void PublishSnapshot() {
 			if (k.Active()) any = true;
 			out.push_back(k);
 		}
-		return out;
+		return BuildPreparedTrack(std::move(out));
 	};
-	std::vector<SnapKey> next = snapTrack(s.byTick, &mk);
-	std::map<int, std::vector<SnapKey>> nextObjects;
+	PreparedTrack nextPath = snapTrack(s.byTick, &mk);
+	std::map<int, PreparedTrack> nextObjects;
 	for (const auto& o : s.objects) {
-		std::vector<SnapKey> t = snapTrack(o.second, nullptr);
-		if (!t.empty()) nextObjects[o.first] = std::move(t);
+		PreparedTrack t = snapTrack(o.second, nullptr);
+		if (!t.keys.empty()) nextObjects[o.first] = std::move(t);
 	}
 
 	// The scrub frame cache keeps frames with the shake they were rendered with, and its pose check
 	// compares the unshaken path, so any change to the applied shake must change this revision.
-	const double secondsPerTick = SecondsPerTick();
 	uint64_t rev = 0;
 	if (s.enabled && any) {
 		rev = 0xcbf29ce484222325ull;
@@ -324,33 +399,41 @@ void PublishSnapshot() {
 				mix((uint64_t)(int64_t)k.speed);
 			}
 		};
-		mixTrack(next);
-		for (const auto& o : nextObjects) { mix((uint64_t)(uint32_t)o.first); mixTrack(o.second); }
+		mixTrack(nextPath.keys);
+		for (const auto& o : nextObjects) { mix((uint64_t)(uint32_t)o.first); mixTrack(o.second.keys); }
 	}
 	g_snapRevision = rev;
 
-	std::lock_guard<std::mutex> lock(g_snapMutex);
-	g_snapKeys.swap(next);
-	g_snapObjects.swap(nextObjects);
-	g_snapSecondsPerTick = secondsPerTick;
-	g_snapEnabled = s.enabled;
-	g_snapAnyShake = any;
+	{
+		std::lock_guard<std::mutex> lock(g_snapMutex);
+		g_snapPath = std::move(nextPath);
+		g_snapObjects.swap(nextObjects);
+		g_snapSecondsPerTick = secondsPerTick;
+		g_snapEnabled = s.enabled;
+		g_snapAnyShake = any;
+		g_snapActiveAtomic.store(s.enabled && any, std::memory_order_release);
+		g_snapSeq.fetch_add(1, std::memory_order_release);
+	}
 }
 
-// Any thread. Copies one track (owner 0 = the path) into `out` (reusing its capacity, so the
+// Any thread. Copies one prepared track (owner 0 = the path) into `out` (reusing its capacity, so the
 // steady state does not allocate). Returns false when there is nothing to apply.
-bool ReadSnapshot(int owner, std::vector<SnapKey>& out, double& outSecondsPerTick) {
+bool ReadSnapshot(int owner, PreparedTrack& out, double& outSecondsPerTick) {
+	if (!g_snapActiveAtomic.load(std::memory_order_acquire))
+		return false;
 	std::lock_guard<std::mutex> lock(g_snapMutex);
 	if (!g_snapEnabled || !g_snapAnyShake)
 		return false;
-	const std::vector<SnapKey>* track = &g_snapKeys;
+	const PreparedTrack* track = &g_snapPath;
 	if (owner) {
 		const auto f = g_snapObjects.find(owner);
 		if (f == g_snapObjects.end()) return false;
 		track = &f->second;
 	}
-	if (track->empty()) return false;
-	out.assign(track->begin(), track->end());
+	if (track->keys.empty()) return false;
+	out.keys.assign(track->keys.begin(), track->keys.end());
+	out.clock.assign(track->clock.begin(), track->clock.end());
+	out.runStart.assign(track->runStart.begin(), track->runStart.end());
 	outSecondsPerTick = g_snapSecondsPerTick;
 	return true;
 }
@@ -373,13 +456,16 @@ void CamPathShake_SetEnabled(bool on) {
 	Store& s = S();
 	if (s.enabled == on) return;
 	s.enabled = on;
-	s.dirty = true;
+	MarkDirty(s);
 }
 
-void CamPathShake_ReloadProject() {
+void CamPathShake_Flush() {
 	Store& s = S();
-	s.dirty = false;
-	s.loaded = false;
+	if (s.dirty && !s.demoPath.empty()) {
+		Save();
+		s.dirty = false;
+		s.saveAt = 0;
+	}
 }
 
 void CamPathShake_RunFrame() {
@@ -389,9 +475,10 @@ void CamPathShake_RunFrame() {
 	// keyframes they belong to are always loaded from the same .dem.
 	std::wstring cur = PlayingDemoPath();
 	if (cur != s.demoPath || !s.loaded) {
-		if (s.dirty && !s.demoPath.empty()) { Save(); s.dirty = false; }
+		if (s.dirty && !s.demoPath.empty()) { Save(); s.dirty = false; s.saveAt = 0; }
 		s.demoPath = cur;
 		s.lastTicks.clear();
+		++s.markersRev;
 		Load();
 		s.loaded = true;
 	}
@@ -402,7 +489,12 @@ void CamPathShake_RunFrame() {
 	// snapshot matches the keyframes as they are this frame.
 	PublishSnapshot();
 
-	if (s.dirty) { Save(); s.dirty = false; }
+	// Debounced persistence (300 ms): avoids synchronous project.mvm writes on every slider tick.
+	if (s.dirty && GetTickCount64() >= s.saveAt) {
+		Save();
+		s.dirty = false;
+		s.saveAt = 0;
+	}
 }
 
 namespace {
@@ -437,18 +529,35 @@ bool CamPathShake_SetAt(int owner, int tick, const CamPathShakeSetting& in) {
 	cfg.speed = ClampInt(cfg.speed, 10, 100);
 	auto* track = TrackOf(owner, cfg.style != -1);
 	if (!track) return true; // removing a key from a track that does not exist
+	const auto had = track->find(tick);
+	if (had == track->end() ? cfg.style == -1 : had->second == cfg) return true; // nothing changes
+	if (!owner) CameraPathRef().PushShakeUndo();
 	if (cfg.style == -1) track->erase(tick);
 	else (*track)[tick] = cfg;
 	if (owner && track->empty()) S().objects.erase(owner);
-	S().dirty = true;
+	MarkDirty(S());
 	return true;
 }
 
 void CamPathShake_ClearTrack(int owner) {
 	Store& s = S();
-	if (!owner) { if (s.byTick.empty()) return; s.byTick.clear(); }
+	if (!owner) { if (s.byTick.empty()) return; CameraPathRef().PushShakeUndo(); s.byTick.clear(); }
 	else if (!s.objects.erase(owner)) return;
-	s.dirty = true;
+	MarkDirty(s);
+}
+
+const CamPathShakeTrack& CamPathShake_PathTrack() { return S().byTick; }
+
+void CamPathShake_RestorePathTrack(const CamPathShakeTrack& track) {
+	Store& s = S();
+	// The restored keys are the ones SyncToMarkers compares with next, or it would take the change for a
+	// retime and move the shakes once more.
+	s.lastTicks.clear();
+	for (const CamMarker& m : CameraPathRef().Markers()) s.lastTicks.push_back(m.tick);
+	++s.markersRev;
+	if (s.byTick == track) return;
+	s.byTick = track;
+	MarkDirty(s);
 }
 
 int CamPathShake_TrackKeys(int owner) {
@@ -485,68 +594,42 @@ int CamPathShake_ApplyToAll(int fromMarkerIndex) {
 	for (const CamMarker& m : mk) {
 		auto it = s.byTick.find(m.tick);
 		if (it != s.byTick.end() && it->second == src) continue; // already identical
+		if (!written) CameraPathRef().PushShakeUndo();
 		s.byTick[m.tick] = src;
 		++written;
 	}
 	// Every keyframe now carries the same style, so the whole path is ONE continuous run: the
 	// run-start walk in Apply() will not restart the oscillator at each key, and looping styles
 	// hold across the entire shot instead of re-attacking on every diamond.
-	if (written > 0) s.dirty = true;
+	if (written > 0) MarkDirty(s);
 	return written;
 }
 
-// The evaluator. Works ONLY on a snapshot, so it is safe on any thread and cannot be affected by
-// the main thread editing keyframes underneath it.
-bool CamPathShake_EvalSnapshot(const std::vector<SnapKey>& keys, double secondsPerTick,
+// The evaluator. Works ONLY on a precomputed PreparedTrack snapshot, so it performs zero heap
+// allocations and O(log M) binary search on any thread.
+bool CamPathShake_EvalSnapshot(const PreparedTrack& pt, double secondsPerTick,
 	double lookupTick,
 	double& x, double& y, double& z,
 	double& pitch, double& yaw, double& roll, double& fov) {
-	const int n = (int)keys.size();
-	if (n == 0) return false;
-	if (lookupTick < (double)keys[0].tick)
+	const int m = (int)pt.keys.size();
+	if (m == 0) return false;
+	if (lookupTick < pt.clock[0].tick)
 		return false; // before the first shake key: nothing has been triggered yet
 
-	// Seconds derived from ticks, so the shake is a pure function of the path tick: scrub,
-	// preview and render all agree, and re-renders are frame-identical.
 	const double spt = secondsPerTick;
+	const auto& keys = pt.keys;
+	const auto& clock = pt.clock;
+	const auto& runStart = pt.runStart;
+	auto endOf = [&](int idx) { return idx + 1 < m ? clock[(size_t)idx + 1].tick : 1.0e300; };
 
-	// The track's keys, in order: shakes and stops. A shake key and the next one with the same
-	// style are one run: its intensity and speed glide from one to the other along an eased ramp
-	// on the run's own clock (CamPathShakeRampMath.h), which is what lets a shot start slow and
-	// gentle and build up without a jolt. Any other key runs UNTIL THE NEXT KEY of the track -- a
-	// different style hands over, a STOP ends it -- or, with none after it, to the end of the shot.
-	// Camera keys without a shake play no part: they used to end a shake, so one put on a path's
-	// first key stopped at its second key however many keys were added later (2026-10-17). A
-	// one-shot never chains: each burst fires on its own key.
-	std::vector<int> sk;
-	for (int i = 0; i < n; ++i) if (keys[(size_t)i].Active() || keys[(size_t)i].style == kCamPathShakeStop) sk.push_back(i);
-	const int m = (int)sk.size();
-	if (m == 0) return false;
-	auto oneShot = [&](int j) {
-		const SnapKey& k = keys[(size_t)sk[(size_t)j]];
-		return k.Active() && RageShake_Finished(RageShake_Style(k.style), 1.0e6, 1.0);
-	};
-	std::vector<ShakeRamp::ClockKey> clock((size_t)m);
-	for (int j = 0; j < m; ++j) {
-		const SnapKey& k = keys[(size_t)sk[(size_t)j]];
-		clock[(size_t)j].tick = (double)k.tick;
-		clock[(size_t)j].speed = (double)k.speed;
-		clock[(size_t)j].rampsToNext = k.Active() && j + 1 < m && keys[(size_t)sk[(size_t)j + 1]].style == k.style && !oneShot(j);
-	}
-	auto runStartOf = [&](int j) { while (j > 0 && clock[(size_t)j - 1].rampsToNext) --j; return j; };
-	// Where key j's shake stops when its run does not carry on: the next key of the track.
-	auto endOf = [&](int j) { return j + 1 < m ? clock[(size_t)j + 1].tick : 1.0e300; };
-
-	// The last shake key at or before the lookup.
-	int j = -1;
-	for (int q = 0; q < m; ++q) {
-		if (clock[(size_t)q].tick <= lookupTick) j = q;
-		else break;
-	}
+	// The last shake key at or before the lookup: O(log M) upper_bound.
+	auto it = std::upper_bound(clock.begin(), clock.end(), lookupTick,
+		[](double t, const ShakeRamp::ClockKey& ck) { return t < ck.tick; });
+	const int j = (int)(it - clock.begin()) - 1;
 	if (j < 0) return false;
 
 	RageShakePose sum;
-	const SnapKey& cur = keys[(size_t)sk[(size_t)j]];
+	const SnapKey& cur = keys[(size_t)j];
 	const bool ramps = clock[(size_t)j].rampsToNext;
 	const double curEnd = ramps ? 1.0e300 : endOf(j);
 	if (cur.Active() && lookupTick < curEnd) {
@@ -554,16 +637,16 @@ bool CamPathShake_EvalSnapshot(const std::vector<SnapKey>& keys, double secondsP
 		if (ramps) {
 			const double span = clock[(size_t)j + 1].tick - clock[(size_t)j].tick;
 			const double u = (span > 0.0) ? (lookupTick - clock[(size_t)j].tick) / span : 0.0;
-			intensity = ShakeRamp::Value(intensity, (double)keys[(size_t)sk[(size_t)j + 1]].intensity, u);
+			intensity = ShakeRamp::Value(intensity, (double)keys[(size_t)j + 1].intensity, u);
 		}
-		const double clockSec = ShakeRamp::ClockSeconds(clock.data(), m, runStartOf(j), lookupTick, spt);
+		const double clockSec = ShakeRamp::ClockSeconds(clock.data(), m, runStart[(size_t)j], lookupTick, spt);
 		sum.AddScaled(EvalStyle(cur.style, intensity, clockSec), 1.0);
 		if (MvmDebugLog_Active()) {
 			static std::atomic<unsigned> s_n{ 0 };
 			if ((s_n.fetch_add(1, std::memory_order_relaxed) % 30) == 0)
 				MvmDebugLog_Linef("pathshake.ramp",
 					"tick=%.1f key=%d runFrom=%d style=%d ramps=%d intensity=%.3f speedNow=%.2f clock=%.4fs",
-					lookupTick, sk[(size_t)j], sk[(size_t)runStartOf(j)], cur.style, ramps ? 1 : 0, intensity,
+					lookupTick, j, runStart[(size_t)j], cur.style, ramps ? 1 : 0, intensity,
 					ramps ? ShakeRamp::Value(clock[(size_t)j].speed, clock[(size_t)j + 1].speed,
 						(lookupTick - clock[(size_t)j].tick) / (clock[(size_t)j + 1].tick - clock[(size_t)j].tick)) : clock[(size_t)j].speed,
 					clockSec);
@@ -575,12 +658,12 @@ bool CamPathShake_EvalSnapshot(const std::vector<SnapKey>& keys, double secondsP
 	// the previous key's run when this key starts a different one.
 	for (int p = j; p >= 0 && p >= j - 1; --p) {
 		if (clock[(size_t)p].rampsToNext) continue;   // its run carries on: not ended
-		const SnapKey& pk = keys[(size_t)sk[(size_t)p]];
+		const SnapKey& pk = keys[(size_t)p];
 		if (!pk.Active()) continue;                    // a stop has nothing to fade
 		const double since = (lookupTick - endOf(p)) * spt;
 		if (since < 0.0 || since >= kHandoverSec) continue;
 		sum.AddScaled(EvalStyle(pk.style, (double)pk.intensity,
-			ShakeRamp::ClockSeconds(clock.data(), m, runStartOf(p), lookupTick, spt)), 1.0 - since / kHandoverSec);
+			ShakeRamp::ClockSeconds(clock.data(), m, runStart[(size_t)p], lookupTick, spt)), 1.0 - since / kHandoverSec);
 	}
 
 	if (!sum.Any())
@@ -614,29 +697,18 @@ bool CamPathShake_EvalSnapshot(const std::vector<SnapKey>& keys, double secondsP
 bool CamPathShake_Apply(double lookupTick,
 	double& x, double& y, double& z,
 	double& pitch, double& yaw, double& roll, double& fov) {
-	std::vector<SnapKey> keys;
+	PreparedTrack track;
 	double spt = 1.0 / 64.0;
-	if (!ReadSnapshot(0, keys, spt))
+	if (!ReadSnapshot(0, track, spt))
 		return false;
-	return CamPathShake_EvalSnapshot(keys, spt, lookupTick, x, y, z, pitch, yaw, roll, fov);
+	return CamPathShake_EvalSnapshot(track, spt, lookupTick, x, y, z, pitch, yaw, roll, fov);
 }
 
 bool CamPathShake_ApplyToView(
 	float& x, float& y, float& z,
 	float& pitch, float& yaw, float& roll, float& fov, int sceneCamera) {
-	// GATE ON OUR OWN CAMERA PATH -- deliberately NOT on ShakeCamMode.
-	//
-	// This looks like it should ask `owner.Resolve() == ShakeCamMode::CameraPath`, and doing that
-	// silently disabled the entire feature. `owner.path` is set only by the LEGACY HLAE campath
-	// (`g_CamPath.Enabled_get()` in main.cpp). The filmmaker path never enables g_CamPath -- see
-	// CamPathEval::Rebuild's `g_CamPath.Enabled_set(false)` -- it publishes its pose through
-	// CameraBridge_SetCameraPose, which reaches the view as a MirvInput override and sets
-	// `owner.freeCam`. So a filmmaker dolly shot resolves to ShakeCamMode::FreeCam, the check
-	// never matched, and the shake never ran once.
-	//
-	// The authoritative question is "is the dolly driving the view right now?", and CameraPath
-	// answers it directly: CurrentPathTick() succeeds only while playing or scrubbing, which is
-	// exactly when the pose in x/y/z/pitch/yaw/roll came from the path.
+	if (!g_snapActiveAtomic.load(std::memory_order_acquire))
+		return false;
 	double lookupTick = 0.0;
 	// A looked-through camera object outranks the path (scene-object-rigs.md): its own track shakes
 	// it at the scene keys' tick -- the tick its pose keys use, so scrubbing and rendering agree --
@@ -648,21 +720,25 @@ bool CamPathShake_ApplyToView(
 	else if (!CameraPathRef().CurrentPathTick(lookupTick) && !Render_PathCameraTick(lookupTick))
 		return false;
 
-	// EVERYTHING below runs on the view thread, so it touches only the published snapshot and
-	// plain scalars -- never Store::byTick and never CameraPath's marker vector. Reading those
-	// here is what crashed the game on demo load (see PublishSnapshot).
-	//
-	// Reused across calls so the steady state performs no allocation. thread_local because the
-	// view trampoline can be entered from more than one thread (main.cpp keeps its own per-call
-	// state thread_local for the same reason).
-	static thread_local std::vector<SnapKey> s_keys;
-	double spt = 1.0 / 64.0;
-	if (!ReadSnapshot(owner, s_keys, spt))
+	// Reused per-thread cache refreshed only when g_snapSeq or owner changes -> zero mutex lock
+	// and zero heap allocations in steady-state playback/scrubbing.
+	static thread_local PreparedTrack s_track;
+	static thread_local uint64_t s_cachedSeq = 0;
+	static thread_local int s_cachedOwner = -1;
+	static thread_local double s_cachedSpt = 1.0 / 64.0;
+	static thread_local bool s_cachedOk = false;
+	const uint64_t seq = g_snapSeq.load(std::memory_order_acquire);
+	if (seq != s_cachedSeq || owner != s_cachedOwner) {
+		s_cachedOk = ReadSnapshot(owner, s_track, s_cachedSpt);
+		s_cachedSeq = seq;
+		s_cachedOwner = owner;
+	}
+	if (!s_cachedOk)
 		return false;
 
 	double dx = x, dy = y, dz = z;
 	double dPitch = pitch, dYaw = yaw, dRoll = roll, dFov = fov;
-	if (!CamPathShake_EvalSnapshot(s_keys, spt, lookupTick, dx, dy, dz, dPitch, dYaw, dRoll, dFov))
+	if (!CamPathShake_EvalSnapshot(s_track, s_cachedSpt, lookupTick, dx, dy, dz, dPitch, dYaw, dRoll, dFov))
 		return false;
 
 	if (MvmDebugLog_Active()) {
@@ -670,7 +746,7 @@ bool CamPathShake_ApplyToView(
 		if ((s_n.fetch_add(1, std::memory_order_relaxed) % 30) == 0)
 			MvmDebugLog_Linef("pathshake.view",
 				"owner=%d tick=%.1f keys=%d dPos=(%.2f %.2f %.2f) dAng=(%.3f %.3f %.3f) dFov=%.3f",
-				owner, lookupTick, (int)s_keys.size(),
+				owner, lookupTick, (int)s_track.keys.size(),
 				dx - (double)x, dy - (double)y, dz - (double)z,
 				dPitch - (double)pitch, dYaw - (double)yaw, dRoll - (double)roll,
 				dFov - (double)fov);

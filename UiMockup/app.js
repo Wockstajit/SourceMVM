@@ -629,7 +629,7 @@
         feed.click = state.mclick || 0; // the C++ side counts button-downs only, not moves
         break;
       case 'onboarding':
-        // OnboardingHud::RunFrame: the tutorial state (Onboarding.cpp), the cursor in client
+        // OnboardingHud::RunFrame: the tour's state (Onboarding.cpp), the cursor in client
         // fractions, the held left button, and the bottom band in the dock's 1080 units.
         Object.assign(feed, state.onboarding);
         var menuCtx = state.nav.context !== 'ingame';
@@ -639,15 +639,6 @@
         feed.cx = (state.mx == null ? -1920 : state.mx) / 1920; feed.cy = (state.my == null ? -1080 : state.my) / 1080;
         feed.cvis = state.mx != null && feed.cx >= 0 && feed.cx <= 1 && feed.cy >= 0 && feed.cy <= 1;
         feed.lmb = !!state.lmb;
-        // The game state a lesson step waits on. The mockup has no rendered camera, so the
-        // world markers (vp / eye) never draw here.
-        if (!menuCtx) feed.app = {
-          editor: false, config: false, render: false,
-          graph: false, dock: 'native', insp: 'path',
-          keys: (state.markers || []).length, pathPlaying: !!state.playing,
-          sceneRev: state.sceneKeys ? state.sceneKeys.rev : 0, recoil: !!state.wrOn, bob: !!state.wbOn,
-          weapon: 'ak47', demo: !!state.demo, paused: !state.demoPlaying, tick: state.tick || 0
-        };
         break;
       case 'filmmakergui':
         feed.enabled = true; feed.demo = false;
@@ -878,8 +869,8 @@
       ['Hint (loud)', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker egg hint 1 loud'); }],
       ['E-girl mode', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker egg egirl toggle'); }],
       ['Sony Vegas intervention', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker egg vegas test'); }],
-      ['Clippy', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker egg clippy show'); }],
-      ['Onboarding tutorial (Clippy)', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker onboarding restart'); }],
+      ['The paperclip', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker egg clippy show'); }],
+      ["Clappy's tour", [], function () { window.PanoramaShim.onCommand('mirv_filmmaker onboarding restart'); }],
       ['Disco inferno', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker egg disco toggle'); }],
       ['Michael Bay blast', [], function () { window.PanoramaShim.onCommand('mirv_filmmaker egg michaelbay'); }],
       ['Wes Anderson (+ next chapter)', [], function () { window.PanoramaShim.onCommand(state.eggs.wes.on ? 'mirv_filmmaker egg chapter' : 'mirv_filmmaker egg wes on'); }]

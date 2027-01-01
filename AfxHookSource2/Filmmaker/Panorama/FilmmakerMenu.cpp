@@ -13,12 +13,25 @@
 
 #include "../../DeathMsg.h" // CS2::PanoramaUIPanel offsets
 #include "../../UiInputGate.h" // pause-menu level for the director input gate
+#include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
+#include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
 
 #include <cstring>
 #include <cstdlib>
 #include <sstream>
 
+extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
+
 namespace Filmmaker {
+
+namespace {
+
+bool IsLevelLoaded() {
+	const char* level = g_pEngineToClient ? g_pEngineToClient->GetLevelNameShort() : nullptr;
+	return level && level[0] && std::strcmp(level, "<empty>") != 0;
+}
+
+} // namespace
 
 void* FilmmakerMenu::FindRootPanel() {
 	void* ctx = m_bridge.ContextPanel();
@@ -43,7 +56,8 @@ void FilmmakerMenu::BuildUi() {
 	m_lastOrgVersion = (uint64_t)-1;
 	m_lastCsgoPortVersion = (uint64_t)-1;
 	m_whatsNewPushed = false;
-	m_lastRepairSignature.clear();
+	m_lastRepairState = -1;
+	m_lastRepairText.clear();
 
 	// Intentionally do NOT pin the context to our page: $.Filmmaker lives in the
 	// (stable) main-menu JS context, and keeping that context lets FindRootPanel
@@ -59,7 +73,7 @@ void FilmmakerMenu::PushData(DemoLibrary& library) {
 
 	const std::string json = library.BuildJson();
 	m_bridge.SetAttributeString(m_rootPanel, m_symDemos, json.c_str());
-	m_bridge.RunScript("$.Filmmaker && $.Filmmaker.render();");
+	m_bridge.RunScriptCached("$.Filmmaker && $.Filmmaker.render();", "mvm/fm.render");
 }
 
 void FilmmakerMenu::PushOrganizer() {
@@ -70,7 +84,7 @@ void FilmmakerMenu::PushOrganizer() {
 
 	const std::string json = DemoOrganizer_BuildJson();
 	m_bridge.SetAttributeString(m_rootPanel, m_symOrg, json.c_str());
-	m_bridge.RunScript("$.Filmmaker && $.Filmmaker.renderOrg();");
+	m_bridge.RunScriptCached("$.Filmmaker && $.Filmmaker.renderOrg();", "mvm/fm.renderOrg");
 }
 
 void FilmmakerMenu::PushCsgoPort() {
@@ -81,7 +95,7 @@ void FilmmakerMenu::PushCsgoPort() {
 
 	const std::string json = DemoCsgoPort_BuildJson();
 	m_bridge.SetAttributeString(m_rootPanel, m_symCsgoPort, json.c_str());
-	m_bridge.RunScript("$.Filmmaker && $.Filmmaker.renderCsgoPort && $.Filmmaker.renderCsgoPort();");
+	m_bridge.RunScriptCached("$.Filmmaker && $.Filmmaker.renderCsgoPort && $.Filmmaker.renderCsgoPort();", "mvm/fm.renderCsgoPort");
 }
 
 void FilmmakerMenu::PushWhatsNew() {
@@ -89,10 +103,10 @@ void FilmmakerMenu::PushWhatsNew() {
 		return;
 	const std::string json = ToolVersion_WhatsNewJson();
 	m_bridge.SetAttributeString(m_rootPanel, m_symWhatsNew, json.c_str());
-	m_bridge.RunScript("$.Filmmaker && $.Filmmaker.renderWhatsNew && $.Filmmaker.renderWhatsNew();");
+	m_bridge.RunScriptCached("$.Filmmaker && $.Filmmaker.renderWhatsNew && $.Filmmaker.renderWhatsNew();", "mvm/fm.renderWhatsNew");
 	if (m_whatsNewOpen) {
 		m_whatsNewOpen = false;
-		m_bridge.RunScript("$.Filmmaker && $.Filmmaker.whatsNew && $.Filmmaker.whatsNew();");
+		m_bridge.RunScriptCached("$.Filmmaker && $.Filmmaker.whatsNew && $.Filmmaker.whatsNew();", "mvm/fm.whatsNew");
 	}
 	m_whatsNewPushed = true;
 }
@@ -107,9 +121,10 @@ void FilmmakerMenu::PollCommands(DemoLibrary& library) {
 	if (!m_rootPanel || m_symCmd < 0)
 		return;
 
-	std::string queued = m_bridge.GetAttributeString(m_rootPanel, m_symCmd, "");
-	if (queued.empty())
+	const char* raw = m_bridge.GetAttributeCString(m_rootPanel, m_symCmd, "");
+	if (!raw[0])
 		return;
+	std::string queued(raw);
 	m_bridge.SetAttributeString(m_rootPanel, m_symCmd, "");
 
 	std::istringstream iss(queued);
@@ -210,12 +225,12 @@ void FilmmakerMenu::RunFrame(DemoLibrary& library) {
 				m_symLoadingScreen = m_bridge.MakeSymbol("mvmLoadingScreen");
 			}
 		} else if (m_symPauseMenu >= 0) {
-			const std::string v =
-				m_bridge.GetAttributeString(m_bridge.ContextPanel(), m_symPauseMenu, "");
-			if (!v.empty())
-				UiInputGate_SupplyPauseMenuOpen(v == "1");
+			const char* v =
+				m_bridge.GetAttributeCString(m_bridge.ContextPanel(), m_symPauseMenu, "");
+			if (v[0])
+				UiInputGate_SupplyPauseMenuOpen(v[0] == '1' && v[1] == '\0');
 			if (m_symLoadingScreen >= 0)
-				WorldReady_SupplyLoadingScreen(std::atoi(m_bridge.GetAttributeString(m_bridge.ContextPanel(), m_symLoadingScreen, "0").c_str()));
+				WorldReady_SupplyLoadingScreen(std::atoi(m_bridge.GetAttributeCString(m_bridge.ContextPanel(), m_symLoadingScreen, "0")));
 		}
 	}
 
@@ -224,6 +239,14 @@ void FilmmakerMenu::RunFrame(DemoLibrary& library) {
 	// re-injection (which would spam). RequestRebuild() resets this.
 	// A language change rebuilds the script, which is what re-reads its text (Localization.h).
 	{ static uint64_t uiEpoch = 0; if (Localization_TakeUiEpoch(uiEpoch)) { m_built = false; m_buildAttempted = false; } }
+
+	// While playing a demo/map with the pause menu closed, the Demos tab is hidden behind the
+	// level. Skip per-frame panel tree walks, repair/organizer polls, and command polling until
+	// the menu becomes visible (or an explicit console command opens it).
+	const bool menuInteractive = !IsLevelLoaded() || UiInputGate_PauseMenuOpen();
+	if (!menuInteractive && !m_showRequested && !m_whatsNewOpen)
+		return;
+
 	if (!m_built) {
 		if (!m_buildAttempted && m_bridge.CanRunScript() && m_bridge.ContextPanel())
 			BuildUi();
@@ -244,12 +267,13 @@ void FilmmakerMenu::RunFrame(DemoLibrary& library) {
 	// Repair runs independently of the library scan, so its status must also
 	// invalidate the UI payload or the Watch-row label would never advance.
 	const uint64_t version = library.Version();
-	const std::string repairSignature =
-		std::to_string((int)DemoRepair_State()) + "|" + DemoRepair_StatusText();
-	if (version != m_lastVersion || repairSignature != m_lastRepairSignature) {
+	const int repairState = (int)DemoRepair_State();
+	const std::string repairText = DemoRepair_StatusText();
+	if (version != m_lastVersion || repairState != m_lastRepairState || repairText != m_lastRepairText) {
 		PushData(library);
 		m_lastVersion = version;
-		m_lastRepairSignature = repairSignature;
+		m_lastRepairState = repairState;
+		m_lastRepairText = repairText;
 	}
 
 	// Organiser state (sort mode, demo folders, last-played times) moves independently of the
@@ -274,7 +298,7 @@ void FilmmakerMenu::RunFrame(DemoLibrary& library) {
 	// Show the page on request (console "mirv_filmmaker ui").
 	if (m_showRequested) {
 		m_showRequested = false;
-		m_bridge.RunScript("$.Filmmaker && $.Filmmaker.show();");
+		m_bridge.RunScriptCached("$.Filmmaker && $.Filmmaker.show();", "mvm/fm.show");
 	}
 }
 

@@ -46,7 +46,10 @@ struct ModelData {
     bool InLod(int meshIndex, int level) const;
 };
 
-ModelData LoadModel(std::vector<uint8_t> bytes);
+// `onlyLod`: -1 loads all embedded meshes; -2 loads only LowestLod(); >=0 loads only that LOD.
+// Skipped embedded meshes keep their slot with a null `mesh` pointer so positional pairing with
+// `lodMasks` stays identical.
+ModelData LoadModel(std::vector<uint8_t> bytes, int onlyLod = -1);
 std::shared_ptr<MeshData> LoadMesh(std::vector<uint8_t> bytes);
 
 // Attribute readers (VBIB.GetVector*AttributeArray). Return false for unsupported formats.
@@ -56,6 +59,18 @@ bool ReadFloat4(const GpuBuffer &b, const VertexAttribute &a, std::vector<std::a
 // NORMAL in any of its encodings (float3, CS2 packed frame, legacy byte pairs). With
 // `fixNonUnit`, vectors that are not unit length become (0, 0, -1) as the glTF exporter does.
 bool ReadNormals(const GpuBuffer &b, const VertexAttribute &a, std::vector<std::array<float, 3>> &out, bool fixNonUnit = true);
+
+// Single-vertex indexed attribute readers (O(1) per referenced vertex, zero temporary vectors).
+// Call CanRead* once per draw call to validate format and buffer bounds across [0, b.count).
+bool CanReadFloat3(const GpuBuffer &b, const VertexAttribute &a);
+bool CanReadFloat2(const GpuBuffer &b, const VertexAttribute &a);
+bool CanReadFloat4(const GpuBuffer &b, const VertexAttribute &a);
+bool CanReadNormals(const GpuBuffer &b, const VertexAttribute &a);
+std::array<float, 3> ReadFloat3At(const GpuBuffer &b, const VertexAttribute &a, uint32_t index);
+std::array<float, 2> ReadFloat2At(const GpuBuffer &b, const VertexAttribute &a, uint32_t index);
+std::array<float, 4> ReadFloat4At(const GpuBuffer &b, const VertexAttribute &a, uint32_t index);
+std::array<float, 3> ReadNormalAt(const GpuBuffer &b, const VertexAttribute &a, uint32_t index, bool fixNonUnit = true);
+
 // Component count of a DXGI vertex format, 0 when unknown.
 int FormatComponents(uint32_t format);
 

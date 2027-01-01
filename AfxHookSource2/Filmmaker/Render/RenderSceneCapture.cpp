@@ -13,19 +13,23 @@
 
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <mutex>
-#include <set>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace Filmmaker {
 namespace {
 
 constexpr int kMaxBones = 256;
+constexpr size_t kMaxQueuedFrames = 64;
 
 struct Transform {
 	float p[3];
@@ -33,9 +37,37 @@ struct Transform {
 	float q[4]; // Source quaternion order, xyzw
 };
 
-struct Asset {
-	int id;
+struct AssetRecord {
+	int id = 0;
+	std::string path;
+	uint64_t mask = 0;
+	size_t boneCount = 0;
+};
+
+struct CapturedAssetDef {
+	int id = 0;
+	std::string model;
+	uint64_t mask = 0;
 	std::vector<std::string> bones;
+};
+
+struct CapturedEntity {
+	uint32_t handle = 0;
+	int entityIndex = -1;
+	int assetId = 0;
+	const char* role = "";
+	std::string label;
+	bool hasWearer = false;
+	uint32_t wearerHandle = 0;
+	Transform world{};
+	uint32_t boneOffset = 0;
+	uint32_t boneCount = 0;
+	bool hasFinish = false;
+	EconFinish finish{};
+	bool hasExtras = false;
+	EconItemExtras extras{};
+	bool hasMuzzle = false;
+	Transform muzzle{};
 };
 
 struct ViewmodelProjection {
@@ -47,23 +79,112 @@ struct ViewmodelProjection {
 	float worldOffset[3]{};
 };
 
-struct RenderedModels {
-	JsonBuilder assets;
-	JsonBuilder entities;
-	JsonBuilder events;
+struct CapturedFrame {
+	int frameIndex = 0;
+	int demoTick = 0;
 	uint64_t viewer = 0;
+	ViewmodelProjection projection{};
+	std::vector<CapturedAssetDef> assets;
+	std::vector<CapturedEntity> entities;
+	std::vector<Transform> bonePool;
+	std::vector<JsonBuilder> events;
+};
+
+struct ModelMaskKey {
+	const void* model;
+	uint64_t mask;
+	bool operator==(const ModelMaskKey& o) const { return model == o.model && mask == o.mask; }
+};
+
+struct ModelMaskKeyHash {
+	size_t operator()(const ModelMaskKey& k) const {
+		size_t h = std::hash<const void*>{}(k.model);
+		return h ^ (std::hash<uint64_t>{}(k.mask) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+	}
+};
+
+struct AssetPathKey {
+	std::string path;
+	uint64_t mask = 0;
+};
+
+struct AssetPathView {
+	std::string_view path;
+	uint64_t mask = 0;
+};
+
+struct AssetPathLess {
+	using is_transparent = void;
+	static bool Less(std::string_view ap, uint64_t am, std::string_view bp, uint64_t bm) {
+		if (am != bm) return am < bm;
+		return ap < bp;
+	}
+	bool operator()(const AssetPathKey& a, const AssetPathKey& b) const { return Less(a.path, a.mask, b.path, b.mask); }
+	bool operator()(const AssetPathKey& a, const AssetPathView& b) const { return Less(a.path, a.mask, b.path, b.mask); }
+	bool operator()(const AssetPathView& a, const AssetPathKey& b) const { return Less(a.path, a.mask, b.path, b.mask); }
 };
 
 FILE* s_file = nullptr;
+std::vector<char> s_fileBuf;
 bool s_enabled = false;
 uint64_t s_requestedPov = 0;
-std::map<std::string, Asset> s_assets;
-std::map<int, RenderedModels> s_frames;
+std::vector<AssetRecord> s_assetRecords;
+std::unordered_map<ModelMaskKey, int, ModelMaskKeyHash> s_assetsByModel;
+std::map<AssetPathKey, int, AssetPathLess> s_assetsByPath;
+std::map<int, CapturedFrame> s_frames;
 std::atomic<bool> s_recording{false};
 std::mutex s_projectionMutex;
 ViewmodelProjection s_projection;
 std::mutex s_eventsMutex;
 std::vector<JsonBuilder> s_events;
+
+// Background JSON formatting & buffered disk writer thread.
+std::mutex s_writerMutex;
+std::condition_variable s_writerCv;
+std::condition_variable s_writerFreeCv;
+std::deque<CapturedFrame> s_writerQueue;
+std::thread s_writerThread;
+bool s_writerRunning = false;
+bool s_writerStop = false;
+std::atomic<bool> s_writeFailed{false};
+
+inline unsigned char AsciiLower(unsigned char c) {
+	return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+bool ContainsAsciiNoCase(const char* haystack, const char* needle) {
+	if (!haystack || !needle) return false;
+	if (!*needle) return true;
+	const unsigned char n0 = AsciiLower((unsigned char)needle[0]);
+	for (const char* p = haystack; *p; ++p) {
+		if (AsciiLower((unsigned char)*p) != n0) continue;
+		const char* h = p + 1;
+		const char* q = needle + 1;
+		while (*q && *h && AsciiLower((unsigned char)*h) == AsciiLower((unsigned char)*q)) {
+			++h;
+			++q;
+		}
+		if (!*q) return true;
+	}
+	return false;
+}
+
+bool IsGrenadeClassCStr(const char* s) {
+	if (!s || !*s || !ContainsAsciiNoCase(s, "projectile")) return false;
+	return ContainsAsciiNoCase(s, "grenade") || ContainsAsciiNoCase(s, "flashbang")
+		|| ContainsAsciiNoCase(s, "molotov") || ContainsAsciiNoCase(s, "incendiary")
+		|| ContainsAsciiNoCase(s, "decoy");
+}
+
+bool IsDroppedWeaponCStr(CEntityInstance* entity, const char* cls) {
+	return entity && cls && IsWeaponClassCStr(cls) && !entity->GetOwnerEntityHandle().IsValid();
+}
+
+const char* DesignerClassCStr(CEntityInstance* entity) {
+	if (!entity) return "";
+	const char* cls = entity->GetClassName();
+	return cls ? cls : "";
+}
 
 bool ReadSceneTransform(CEntityInstance* entity, Transform& out) {
 	const auto& offsets = g_clientDllOffsets;
@@ -96,13 +217,28 @@ void WriteTransform(JsonBuilder& json, const Transform* transform) {
 	json.EndArray();
 }
 
-const Asset& DefineAsset(JsonBuilder& definitions, const std::string& path, uint64_t mask,
+const AssetRecord& DefineAsset(std::vector<CapturedAssetDef>& definitions, const char* path, uint64_t mask,
 	const void* model) {
-	std::string maskText = std::to_string(mask);
-	const auto [entry, inserted] = s_assets.try_emplace(path + '|' + maskText,
-		Asset{ static_cast<int>(s_assets.size()), {} });
-	Asset& asset = entry->second;
-	if (!inserted) return asset;
+	const std::string_view pathView(path);
+	if (model) {
+		const auto byModel = s_assetsByModel.find(ModelMaskKey{ model, mask });
+		if (byModel != s_assetsByModel.end()) {
+			const AssetRecord& rec = s_assetRecords[(size_t)byModel->second];
+			if (rec.path == pathView) return rec;
+		}
+	}
+	const auto byPath = s_assetsByPath.find(AssetPathView{ pathView, mask });
+	if (byPath != s_assetsByPath.end()) {
+		const int id = byPath->second;
+		if (model) s_assetsByModel.try_emplace(ModelMaskKey{ model, mask }, id);
+		return s_assetRecords[(size_t)id];
+	}
+
+	const int id = static_cast<int>(s_assetRecords.size());
+	CapturedAssetDef def;
+	def.id = id;
+	def.model.assign(pathView);
+	def.mask = mask;
 
 	const char* const* names = nullptr;
 	const int16_t* parents = nullptr;
@@ -112,19 +248,20 @@ const Asset& DefineAsset(JsonBuilder& definitions, const std::string& path, uint
 			int parent = 0;
 			if (!ModelPoseAccess::ReadBoneEntry(names, parents, i, name, sizeof(name), parent)
 				|| parent < -1 || parent >= i) break;
-			asset.bones.emplace_back(name);
+			def.bones.emplace_back(name);
 		}
 	}
-	definitions.BeginObject();
-	definitions.IntField("id", asset.id);
-	definitions.StringField("model", path);
-	definitions.StringField("meshMask", maskText);
-	definitions.Key("bones");
-	definitions.BeginArray();
-	for (const auto& bone : asset.bones) definitions.ValueString(bone);
-	definitions.EndArray();
-	definitions.EndObject();
-	return asset;
+
+	AssetRecord rec;
+	rec.id = id;
+	rec.path = def.model;
+	rec.mask = mask;
+	rec.boneCount = def.bones.size();
+	s_assetRecords.push_back(std::move(rec));
+	s_assetsByPath.emplace(AssetPathKey{ def.model, mask }, id);
+	if (model) s_assetsByModel.try_emplace(ModelMaskKey{ model, mask }, id);
+	definitions.push_back(std::move(def));
+	return s_assetRecords[(size_t)id];
 }
 
 bool ReadWorldPose(const unsigned char* state, size_t count, Transform* transforms) {
@@ -132,7 +269,7 @@ bool ReadWorldPose(const unsigned char* state, size_t count, Transform* transfor
 	__try {
 		const auto* bones = *reinterpret_cast<const Transform* const*>(state + kWorldPose);
 		if (reinterpret_cast<uintptr_t>(bones) < 0x10000) return false;
-		for (size_t index = 0; index < count; ++index) transforms[index] = bones[index];
+		std::memcpy(transforms, bones, count * sizeof(Transform));
 		return true;
 	} __except (1) { return false; }
 }
@@ -196,7 +333,7 @@ void WriteExtras(JsonBuilder& json, const EconItemExtras& item) {
 // A first-person copy takes both from the item it shows, because the copy itself is not an econ
 // entity. `wearer` is the player a glove model is worn by, so the reader knows whose default gloves
 // it replaces; for a weapon module it is the weapon that carries it.
-void WriteEntity(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstance* entity,
+void CaptureEntity(CapturedFrame& frame, CEntityInstance* entity,
 	const char* role, bool weapon = false, std::string_view label = {}, const EconFinish* finish = nullptr,
 	CEntityInstance* wearer = nullptr, const EconItemExtras* extras = nullptr) {
 	if (!entity) return;
@@ -209,43 +346,45 @@ void WriteEntity(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstanc
 	if (!ReadSceneTransform(entity, root) || !ValidTransform(root)) return;
 	auto* state = ModelPoseAccess::ModelStateOf(entity);
 	const void* model = ModelPoseAccess::ModelOf(state);
-	const Asset& asset = DefineAsset(definitions, path, ReadEntityMeshGroupMask(entity), model);
+	const AssetRecord& asset = DefineAsset(frame.assets, path, ReadEntityMeshGroupMask(entity), model);
 
-	entities.BeginObject();
-	entities.IntField("handle", static_cast<uint32_t>(handle.ToInt()));
-	entities.IntField("asset", asset.id);
-	entities.StringField("role", role);
-	if (std::string_view(role) == "breakable") entities.IntField("entityIndex", handle.GetEntryIndex());
-	if (!label.empty()) entities.StringField("label", std::string(label));
-	if (wearer && wearer->GetHandle().IsValid())
-		entities.IntField("wearer", static_cast<uint32_t>(wearer->GetHandle().ToInt()));
-	entities.Key("world");
-	WriteTransform(entities, &root);
-	entities.Key("bones");
-	entities.BeginArray();
-	Transform poses[kMaxBones];
-	if (state && !asset.bones.empty() && ReadWorldPose(state, asset.bones.size(), poses)) {
-		for (size_t i = 0; i < asset.bones.size(); ++i) WriteTransform(entities, &poses[i]);
+	CapturedEntity ce;
+	ce.handle = static_cast<uint32_t>(handle.ToInt());
+	ce.entityIndex = handle.GetEntryIndex();
+	ce.assetId = asset.id;
+	ce.role = role;
+	if (!label.empty()) ce.label.assign(label);
+	if (wearer && wearer->GetHandle().IsValid()) {
+		ce.hasWearer = true;
+		ce.wearerHandle = static_cast<uint32_t>(wearer->GetHandle().ToInt());
 	}
-	entities.EndArray();
+	ce.world = root;
+	if (state && asset.boneCount > 0) {
+		const size_t offset = frame.bonePool.size();
+		frame.bonePool.resize(offset + asset.boneCount);
+		if (ReadWorldPose(state, asset.boneCount, frame.bonePool.data() + offset)) {
+			ce.boneOffset = static_cast<uint32_t>(offset);
+			ce.boneCount = static_cast<uint32_t>(asset.boneCount);
+		} else {
+			frame.bonePool.resize(offset);
+		}
+	}
 	if (finish && finish->paintKit > 0) {
-		entities.Key("finish");
-		entities.BeginObject();
-		entities.IntField("item", finish->def);
-		entities.IntField("paintKit", finish->paintKit);
-		entities.IntField("seed", finish->seed);
-		entities.DoubleField("wear", finish->wear);
-		entities.EndObject();
+		ce.hasFinish = true;
+		ce.finish = *finish;
 	}
-	if (extras) WriteExtras(entities, *extras);
+	if (extras) {
+		ce.hasExtras = true;
+		ce.extras = *extras;
+	}
 	if (weapon) {
 		Transform muzzle;
 		if (ReadAttachment(entity, "muzzle", muzzle) || ReadAttachment(entity, "muzzle_flash", muzzle)) {
-			entities.Key("muzzle");
-			WriteTransform(entities, &muzzle);
+			ce.hasMuzzle = true;
+			ce.muzzle = muzzle;
 		}
 	}
-	entities.EndObject();
+	frame.entities.push_back(std::move(ce));
 }
 
 CEntityInstance* WeaponFor(CEntityInstance* pawn) {
@@ -307,7 +446,7 @@ void LogChild(const char* role, CEntityInstance* child) {
 
 // The StatTrak counter, name plate and charm are client-side models the game parents to the weapon.
 // Recording them keeps the placement and charm swing the game computed.
-void WriteWeaponModules(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstance* weapon, bool log) {
+void CaptureWeaponModules(CapturedFrame& frame, CEntityInstance* weapon, bool log) {
 	constexpr int kMaxChildren = 16;
 	CEntityInstance* children[kMaxChildren];
 	int total = ReadChildOwners(weapon, children, kMaxChildren);
@@ -318,34 +457,41 @@ void WriteWeaponModules(JsonBuilder& entities, JsonBuilder& definitions, CEntity
 		CosmeticReadEntityModelPath(child, path, sizeof(path));
 		if (std::strstr(path, "weapons/models/shared/stattrak/") || std::strstr(path, "weapons/models/shared/nametag/")
 			|| std::strstr(path, "weapons/keychains/"))
-			WriteEntity(entities, definitions, child, "weaponModule", false, {}, nullptr, weapon);
+			CaptureEntity(frame, child, "weaponModule", false, {}, nullptr, weapon);
 		total += ReadChildOwners(child, children + total, kMaxChildren - total);
 	}
 }
 
-void WriteWeapon(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstance* weapon, const char* role,
-	bool log) {
+void CaptureWeapon(CapturedFrame& frame, CEntityInstance* weapon, const char* role, bool log) {
 	EconFinish finish;
 	const bool painted = ReadEconEntityFinish(weapon, finish);
 	EconItemExtras extras;
 	const bool carries = ReadEconEntityExtras(weapon, extras);
 	if (log && carries) LogWeaponItem(role, weapon, extras);
-	WriteEntity(entities, definitions, weapon, role, true, {}, painted ? &finish : nullptr, nullptr,
+	CaptureEntity(frame, weapon, role, true, {}, painted ? &finish : nullptr, nullptr,
 		carries ? &extras : nullptr);
-	WriteWeaponModules(entities, definitions, weapon, log && carries);
+	CaptureWeaponModules(frame, weapon, log && carries);
 }
 
-void WriteViewmodelAttachments(JsonBuilder& entities, JsonBuilder& definitions,
-	CEntityInstance* arms, CEntityInstance* weapon, const EconFinish* gloves) {
+void CaptureViewmodelAttachments(CapturedFrame& frame, CEntityInstance* arms, CEntityInstance* weapon,
+	const EconFinish* gloves) {
 	constexpr int kMaxChildren = 32;
 	CEntityInstance* children[kMaxChildren];
 	int total = ReadChildOwners(arms, children, kMaxChildren);
 	total += ReadChildOwners(weapon, children + total, kMaxChildren - total);
-	std::set<CEntityInstance*> seen{arms, weapon};
+	CEntityInstance* seen[kMaxChildren + 2];
+	int seenCount = 0;
+	if (arms) seen[seenCount++] = arms;
+	if (weapon && weapon != arms) seen[seenCount++] = weapon;
 	for (int index = 0; index < total; ++index) {
 		CEntityInstance* child = children[index];
-		if (!seen.insert(child).second) continue;
-		WriteEntity(entities, definitions, child, "viewAttachment", false, {},
+		bool dup = false;
+		for (int s = 0; s < seenCount; ++s) {
+			if (seen[s] == child) { dup = true; break; }
+		}
+		if (dup) continue;
+		if (seenCount < kMaxChildren + 2) seen[seenCount++] = child;
+		CaptureEntity(frame, child, "viewAttachment", false, {},
 			gloves && IsGloveModel(child) ? gloves : nullptr);
 		total += ReadChildOwners(child, children + total, kMaxChildren - total);
 	}
@@ -357,7 +503,7 @@ bool IsBreakableModel(std::string_view designer) {
 		|| designer.rfind("prop_physics", 0) == 0 || designer.rfind("prop_breakable", 0) == 0;
 }
 
-void WriteDeathPose(JsonBuilder& entities, JsonBuilder& definitions, CEntityInstance* pawn) {
+void CaptureDeathPose(CapturedFrame& frame, CEntityInstance* pawn) {
 	// After death the controller can switch to a spectator before the body settles.
 	// Sample the client model's rendered bones, falling back to an in-place ragdoll.
 	auto* body = RagdollBodies::ClientRagdollOf(pawn);
@@ -367,12 +513,127 @@ void WriteDeathPose(JsonBuilder& entities, JsonBuilder& definitions, CEntityInst
 		if (!RagdollBodies::Acquire(pawn, bodies, why, sizeof(why))) return;
 		body = bodies.carrier;
 	}
-	if (body) WriteEntity(entities, definitions, body, "ragdoll");
+	if (body) CaptureEntity(frame, body, "ragdoll");
 }
 
 bool WriteLine(const std::string& line) {
-	return std::fwrite(line.data(), 1, line.size(), s_file) == line.size()
+	return s_file
+		&& std::fwrite(line.data(), 1, line.size(), s_file) == line.size()
 		&& std::fputc('\n', s_file) != EOF;
+}
+
+void SerializeFrameToJson(const CapturedFrame& sample, JsonBuilder& json) {
+	json.BeginObject();
+	json.IntField("frame", sample.frameIndex);
+	json.IntField("tick", sample.demoTick);
+	if (sample.viewer) json.StringField("viewedSteamId", std::to_string(sample.viewer));
+	const ViewmodelProjection& projection = sample.projection;
+	if (projection.fov > 0 && projection.fov < 180.0f) {
+		json.DoubleField("viewFov", projection.fov);
+		json.Key("viewOffsets");
+		json.BeginArray();
+		for (float offset : projection.offsets) json.ValueDouble(offset);
+		json.EndArray();
+	}
+	if (projection.leftHanded >= 0) json.BoolField("leftHanded", projection.leftHanded != 0);
+	if (projection.matrixFrame == sample.frameIndex) {
+		json.Key("viewProjectionToWorld");
+		json.BeginArray();
+		for (float element : projection.inverse) json.ValueDouble(element);
+		json.EndArray();
+		json.Key("viewWorldOffset");
+		json.BeginArray();
+		for (float element : projection.worldOffset) json.ValueDouble(element);
+		json.EndArray();
+	}
+
+	json.Key("assets");
+	json.BeginArray();
+	for (const CapturedAssetDef& def : sample.assets) {
+		json.BeginObject();
+		json.IntField("id", def.id);
+		json.StringField("model", def.model);
+		json.StringField("meshMask", std::to_string(def.mask));
+		json.Key("bones");
+		json.BeginArray();
+		for (const std::string& bone : def.bones) json.ValueString(bone);
+		json.EndArray();
+		json.EndObject();
+	}
+	json.EndArray();
+
+	json.Key("entities");
+	json.BeginArray();
+	for (const CapturedEntity& ce : sample.entities) {
+		json.BeginObject();
+		json.IntField("handle", ce.handle);
+		json.IntField("asset", ce.assetId);
+		json.StringField("role", ce.role);
+		if (std::string_view(ce.role) == "breakable") json.IntField("entityIndex", ce.entityIndex);
+		if (!ce.label.empty()) json.StringField("label", ce.label);
+		if (ce.hasWearer) json.IntField("wearer", ce.wearerHandle);
+		json.Key("world");
+		WriteTransform(json, &ce.world);
+		json.Key("bones");
+		json.BeginArray();
+		for (uint32_t i = 0; i < ce.boneCount; ++i)
+			WriteTransform(json, &sample.bonePool[(size_t)ce.boneOffset + i]);
+		json.EndArray();
+		if (ce.hasFinish) {
+			json.Key("finish");
+			json.BeginObject();
+			json.IntField("item", ce.finish.def);
+			json.IntField("paintKit", ce.finish.paintKit);
+			json.IntField("seed", ce.finish.seed);
+			json.DoubleField("wear", ce.finish.wear);
+			json.EndObject();
+		}
+		if (ce.hasExtras) WriteExtras(json, ce.extras);
+		if (ce.hasMuzzle) {
+			json.Key("muzzle");
+			WriteTransform(json, &ce.muzzle);
+		}
+		json.EndObject();
+	}
+	json.EndArray();
+
+	json.Key("events");
+	json.BeginArray();
+	for (const JsonBuilder& event : sample.events) json.ValueJson(event);
+	json.EndArray();
+	json.EndObject();
+}
+
+void WriterThreadMain() {
+	size_t reserveHint = 128u << 10;
+	for (;;) {
+		CapturedFrame frame;
+		{
+			std::unique_lock<std::mutex> lock(s_writerMutex);
+			s_writerCv.wait(lock, []() { return !s_writerQueue.empty() || s_writerStop; });
+			if (s_writerQueue.empty()) {
+				if (s_writerStop) break;
+				continue;
+			}
+			frame = std::move(s_writerQueue.front());
+			s_writerQueue.pop_front();
+			s_writerFreeCv.notify_one();
+		}
+
+		if (s_writeFailed.load(std::memory_order_relaxed))
+			continue;
+
+		JsonBuilder json;
+		json.Reserve(reserveHint);
+		SerializeFrameToJson(frame, json);
+		const std::string& line = json.Str();
+		if (line.size() > reserveHint)
+			reserveHint = line.size() + (line.size() >> 2);
+		if (!WriteLine(line))
+			s_writeFailed.store(true, std::memory_order_release);
+	}
+	std::lock_guard<std::mutex> lock(s_writerMutex);
+	s_writerRunning = false;
 }
 
 } // namespace
@@ -391,7 +652,22 @@ uint64_t RenderSceneCapture_Viewer(int frameIndex) {
 bool RenderSceneCapture_Open(const std::wstring& directory) {
 	RenderSceneCapture_Close();
 	if (_wfopen_s(&s_file, (directory + L"\\scene.jsonl").c_str(), L"wb") || !s_file) return false;
-	if (!WriteLine("{\"format\":\"SourceMVM scene\",\"version\":1}")) return false;
+	s_fileBuf.resize(1u << 20);
+	std::setvbuf(s_file, s_fileBuf.data(), _IOFBF, s_fileBuf.size());
+	if (!WriteLine("{\"format\":\"SourceMVM scene\",\"version\":1}")) {
+		std::fclose(s_file);
+		s_file = nullptr;
+		std::vector<char>().swap(s_fileBuf);
+		return false;
+	}
+	s_writeFailed.store(false, std::memory_order_relaxed);
+	{
+		std::lock_guard<std::mutex> lock(s_writerMutex);
+		s_writerQueue.clear();
+		s_writerStop = false;
+		s_writerRunning = true;
+		s_writerThread = std::thread(WriterThreadMain);
+	}
 	s_recording.store(true, std::memory_order_release);
 	return true;
 }
@@ -400,11 +676,11 @@ void RenderSceneCapture_Collect(int frameIndex) {
 	if (frameIndex < 0 || !RenderSceneCapture_WantsProjection()) return;
 	auto [entry, inserted] = s_frames.try_emplace(frameIndex);
 	if (!inserted) return;
-	auto& sample = entry->second;
-	auto& definitions = sample.assets;
-	auto& entities = sample.entities;
-	definitions.BeginArray();
-	entities.BeginArray();
+	CapturedFrame& sample = entry->second;
+	sample.frameIndex = frameIndex;
+	sample.entities.reserve(48);
+	sample.bonePool.reserve(2048);
+
 	CEntityInstance* viewer = EntityAt(AfxGetSpectatedPawnIndexHeld());
 	if (!viewer) viewer = AfxGetLocalViewerPawn();
 	if (viewer && viewer->IsPlayerPawn()) {
@@ -412,10 +688,10 @@ void RenderSceneCapture_Collect(int frameIndex) {
 		if (auto* controller = controllerHandle.IsValid() ? EntityAt(controllerHandle.GetEntryIndex()) : nullptr)
 			sample.viewer = controller->GetSteamId();
 		CEntityInstance* weapon = WeaponFor(viewer);
-		const std::string weaponClass = DesignerClass(weapon);
+		const char* weaponClass = DesignerClassCStr(weapon);
 		void* firstPersonWeapon = nullptr;
 		void* firstPersonArms = nullptr;
-		ResolveViewmodelWeaponEntityIndex(reinterpret_cast<unsigned char*>(viewer), weaponClass.c_str(),
+		ResolveViewmodelWeaponEntityIndex(reinterpret_cast<unsigned char*>(viewer), weaponClass,
 			nullptr, 0, &firstPersonWeapon, &firstPersonArms);
 		auto* viewArms = static_cast<CEntityInstance*>(firstPersonArms);
 		auto* viewWeapon = static_cast<CEntityInstance*>(firstPersonWeapon);
@@ -430,10 +706,10 @@ void RenderSceneCapture_Collect(int frameIndex) {
 			const int count = ReadChildOwners(viewWeapon, children, 16);
 			for (int index = 0; index < count; ++index) LogChild("viewWeapon", children[index]);
 		}
-		WriteEntity(entities, definitions, viewArms, "viewArms");
-		WriteEntity(entities, definitions, viewWeapon, "viewWeapon", true, {},
+		CaptureEntity(sample, viewArms, "viewArms");
+		CaptureEntity(sample, viewWeapon, "viewWeapon", true, {},
 			paintedWeapon ? &weaponFinish : nullptr, nullptr, carries ? &extras : nullptr);
-		WriteViewmodelAttachments(entities, definitions, viewArms, viewWeapon,
+		CaptureViewmodelAttachments(sample, viewArms, viewWeapon,
 			paintedGloves ? &gloveFinish : nullptr);
 	}
 	// Client controllers are the authoritative roster. Their pawns are replaced on respawn.
@@ -441,15 +717,21 @@ void RenderSceneCapture_Collect(int frameIndex) {
 		CEntityInstance* entity = EntityAt(index);
 		if (!entity) continue;
 		if (!entity->IsPlayerController()) {
-			const std::string designer = DesignerClass(entity);
-			if (entity->IsPlayerPawn() && !entity->GetHealth())
-				WriteDeathPose(entities, definitions, entity);
-			else if (IsBreakableModel(designer))
-				WriteEntity(entities, definitions, entity, "breakable");
-			else if (IsGrenadeClass(designer)) WriteEntity(entities, definitions, entity, "projectile");
-			else if (designer.rfind("weapon_", 0) == 0 && IsDroppedWeapon(entity, designer))
-				WriteWeapon(entities, definitions, entity, "droppedWeapon", frameIndex == 0);
-			else if (designer == "planted_c4") WriteEntity(entities, definitions, entity, "plantedBomb");
+			if (entity->IsPlayerPawn() && !entity->GetHealth()) {
+				CaptureDeathPose(sample, entity);
+				continue;
+			}
+			const char* rawCls = DesignerClassCStr(entity);
+			if (!rawCls[0]) continue;
+			const std::string_view designer(rawCls);
+			if (IsBreakableModel(designer))
+				CaptureEntity(sample, entity, "breakable");
+			else if (IsGrenadeClassCStr(rawCls))
+				CaptureEntity(sample, entity, "projectile");
+			else if (designer.rfind("weapon_", 0) == 0 && IsDroppedWeaponCStr(entity, rawCls))
+				CaptureWeapon(sample, entity, "droppedWeapon", frameIndex == 0);
+			else if (designer == "planted_c4")
+				CaptureEntity(sample, entity, "plantedBomb");
 			continue;
 		}
 		const auto handle = entity->GetPlayerPawnHandle();
@@ -457,9 +739,9 @@ void RenderSceneCapture_Collect(int frameIndex) {
 		if (!pawn || !pawn->IsPlayerPawn() || !pawn->GetHealth()) continue;
 		const bool pov = pawn == viewer;
 		const char* name = entity->GetPlayerName();
-		WriteEntity(entities, definitions, pawn, pov ? "povPlayer" : "player", false,
+		CaptureEntity(sample, pawn, pov ? "povPlayer" : "player", false,
 			name ? std::string_view(name, strnlen_s(name, 128)) : std::string_view{});
-		WriteWeapon(entities, definitions, WeaponFor(pawn), pov ? "povWeapon" : "weapon", frameIndex == 0);
+		CaptureWeapon(sample, WeaponFor(pawn), pov ? "povWeapon" : "weapon", frameIndex == 0);
 		// Skinned gloves are their own model, worn over a body that hides its default pair.
 		EconFinish gloveFinish;
 		const int gloves = PawnGloveEntityIndex(reinterpret_cast<unsigned char*>(pawn));
@@ -474,77 +756,80 @@ void RenderSceneCapture_Collect(int frameIndex) {
 				gloveFinish.paintKit, gloveFinish.seed, gloveFinish.wear);
 		}
 		if (gloveEntity && paintedGloves)
-			WriteEntity(entities, definitions, gloveEntity, pov ? "povGloves" : "gloves", false, {}, &gloveFinish, pawn);
+			CaptureEntity(sample, gloveEntity, pov ? "povGloves" : "gloves", false, {}, &gloveFinish, pawn);
 	}
-	entities.EndArray();
-	definitions.EndArray();
-	sample.events.BeginArray();
 	{
 		std::lock_guard lock(s_eventsMutex);
-		for (const auto& event : s_events) sample.events.ValueJson(event);
+		sample.events.swap(s_events);
 		s_events.clear();
 	}
-	sample.events.EndArray();
 }
 
 bool RenderSceneCapture_Append(int frameIndex, int demoTick) {
-	if (!s_file) return false;
+	if (!s_file || s_writeFailed.load(std::memory_order_acquire)) return false;
 	const auto found = s_frames.find(frameIndex);
 	if (found == s_frames.end()) return false;
-	const auto& sample = found->second;
-	ViewmodelProjection projection;
+
+	// Prune any skipped/older frames so unappended Collect() entries never leak RAM.
+	if (found != s_frames.begin())
+		s_frames.erase(s_frames.begin(), found);
+
+	CapturedFrame frame = std::move(found->second);
+	s_frames.erase(found);
+	frame.frameIndex = frameIndex;
+	frame.demoTick = demoTick;
 	{
 		std::lock_guard lock(s_projectionMutex);
-		projection = s_projection;
+		frame.projection = s_projection;
 	}
-	JsonBuilder timing;
-	timing.BeginObject();
-	timing.IntField("frame", frameIndex);
-	timing.IntField("tick", demoTick);
-	if (sample.viewer) timing.StringField("viewedSteamId", std::to_string(sample.viewer));
-	if (projection.fov > 0 && projection.fov < 180.0f) {
-		timing.DoubleField("viewFov", projection.fov);
-		timing.Key("viewOffsets");
-		timing.BeginArray();
-		for (float offset : projection.offsets) timing.ValueDouble(offset);
-		timing.EndArray();
+
+	{
+		std::unique_lock<std::mutex> lock(s_writerMutex);
+		s_writerFreeCv.wait(lock, []() {
+			return s_writerQueue.size() < kMaxQueuedFrames || s_writerStop || s_writeFailed.load(std::memory_order_relaxed);
+		});
+		if (s_writerStop || s_writeFailed.load(std::memory_order_acquire))
+			return false;
+		s_writerQueue.push_back(std::move(frame));
+		s_writerCv.notify_one();
 	}
-	if (projection.leftHanded >= 0) timing.BoolField("leftHanded", projection.leftHanded != 0);
-	if (projection.matrixFrame == frameIndex) {
-		timing.Key("viewProjectionToWorld");
-		timing.BeginArray();
-		for (float element : projection.inverse) timing.ValueDouble(element);
-		timing.EndArray();
-		timing.Key("viewWorldOffset");
-		timing.BeginArray();
-		for (float element : projection.worldOffset) timing.ValueDouble(element);
-		timing.EndArray();
-	}
-	timing.Key("assets");
-	timing.ValueJson(sample.assets);
-	timing.Key("entities");
-	timing.ValueJson(sample.entities);
-	timing.Key("events");
-	timing.ValueJson(sample.events);
-	timing.EndObject();
-	s_frames.erase(found);
-	return WriteLine(timing.Str());
+	return true;
 }
 
 bool RenderSceneCapture_Close() {
 	s_recording.store(false, std::memory_order_release);
+	std::thread toJoin;
+	{
+		std::lock_guard<std::mutex> lock(s_writerMutex);
+		s_writerStop = true;
+		s_writerCv.notify_all();
+		s_writerFreeCv.notify_all();
+		if (s_writerThread.joinable()) toJoin = std::move(s_writerThread);
+	}
+	if (toJoin.joinable()) toJoin.join();
+	{
+		std::lock_guard<std::mutex> lock(s_writerMutex);
+		s_writerQueue.clear();
+		s_writerStop = false;
+		s_writerRunning = false;
+	}
 	{
 		std::lock_guard lock(s_projectionMutex);
 		s_projection = {};
 	}
-	s_assets.clear();
+	s_assetRecords.clear();
+	s_assetsByModel.clear();
+	s_assetsByPath.clear();
 	s_frames.clear();
 	{
 		std::lock_guard lock(s_eventsMutex);
 		s_events.clear();
 	}
-	const bool closed = !s_file || std::fclose(s_file) == 0;
+	const bool writeOk = !s_writeFailed.load(std::memory_order_acquire);
+	const bool closed = (!s_file || std::fclose(s_file) == 0) && writeOk;
 	s_file = nullptr;
+	std::vector<char>().swap(s_fileBuf);
+	s_writeFailed.store(false, std::memory_order_relaxed);
 	return closed;
 }
 

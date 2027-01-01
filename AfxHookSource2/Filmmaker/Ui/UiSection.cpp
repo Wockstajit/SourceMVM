@@ -118,16 +118,35 @@ void ShowGroup(PanelCtx& c, const char* id) {
 }
 
 void ShowTabFor(PanelCtx& c, Section& sec, const char* word) {
-	const InspectorTab* tabs = nullptr;
-	const int n = sec.Tabs(c, tabs);
 	const std::string want = std::string(";") + word + ";";
-	for (int i = 0; n >= 2 && i < n; ++i) {
-		const std::string words = std::string(";") + tabs[i].label + ";" + (tabs[i].find ? tabs[i].find : "") + ";";
-		if (words.find(want) == std::string::npos) continue;
-		c.ui.values[TabKey(tabs, n)] = (float)i;
+	const auto pickTab = [&] {
+		const InspectorTab* tabs = nullptr;
+		const int n = sec.Tabs(c, tabs);
+		for (int i = 0; n >= 2 && i < n; ++i) {
+			const std::string words = std::string(";") + tabs[i].label + ";" + (tabs[i].find ? tabs[i].find : "") + ";";
+			if (words.find(want) == std::string::npos) continue;
+			c.ui.values[TabKey(tabs, n)] = (float)i;
+			c.ui.Touch();
+			return true;
+		}
+		return false;
+	};
+	// The card named for it, then the picked card's tabs, then any other card's.
+	const std::string cardKey = std::string(sec.Key()) + ".card";
+	for (int i = 0; const char* words = sec.CardWords(i); ++i) {
+		if ((std::string(";") + words + ";").find(want) == std::string::npos) continue;
+		c.ui.values[cardKey] = (float)i;
 		c.ui.Touch();
+		pickTab();
 		return;
 	}
+	if (pickTab() || !sec.CardWords(0)) return;
+	const float was = c.Value(cardKey.c_str(), 0.0f);
+	for (int i = 0; sec.CardWords(i); ++i) {
+		c.ui.values[cardKey] = (float)i;
+		if (pickTab()) return;
+	}
+	c.ui.values[cardKey] = was;
 }
 
 bool Group(PanelCtx& c, Column& col, const char* id, const char* title, bool primary, const char* summary) {

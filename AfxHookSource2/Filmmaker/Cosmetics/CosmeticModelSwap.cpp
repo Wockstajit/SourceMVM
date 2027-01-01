@@ -110,6 +110,62 @@ bool ViewmodelChildMatchesWeapon(const char* wantClass, const char* wantModel, c
 	return SameModelPath(wantModel, childModel);
 }
 
+bool IsHudModelArmsEnt(CEntityInstance* ent) {
+	if (!ent) return false;
+	__try {
+		const char* cls = ent->GetClassName();
+		const char* ccls = ent->GetClientClassName();
+		return (cls && std::strstr(cls, "HudModelArms") != nullptr)
+			|| (cls && std::strstr(cls, "hudmodel_arms") != nullptr)
+			|| (ccls && std::strstr(ccls, "HudModelArms") != nullptr);
+	} __except (1) {
+		return false;
+	}
+}
+
+bool IsHudModelWeaponEnt(CEntityInstance* ent) {
+	if (!ent) return false;
+	__try {
+		const char* cls = ent->GetClassName();
+		const char* ccls = ent->GetClientClassName();
+		return (cls && std::strstr(cls, "hudmodel_weapon") != nullptr)
+			|| (ccls && std::strstr(ccls, "HudModelWeapon") != nullptr);
+	} __except (1) {
+		return false;
+	}
+}
+
+// Cached high-index (0x4000..0x7FFF) C_CS2HudModelWeapon slots used ONLY as a fallback when
+// AfxEntityRegistry_HudModels() is unavailable or has not yet seen a pooled HUD weapon.
+constexpr int kCachedHudWeaponCap = 32;
+int g_cachedHudWeaponSlots[kCachedHudWeaponCap] = {};
+int g_cachedHudWeaponCount = 0;
+uint64_t g_cachedHudWeaponSweepEpoch = 0;
+uint32_t g_cachedHudWeaponFallbackCalls = 0;
+
+void SweepHighHudModelWeaponsSeh(int* outSlots, int maxSlots, int* outCount) {
+	*outCount = 0;
+	if (!g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex)
+		return;
+	void* entityList = *g_pEntityList;
+	int n = 0;
+	__try {
+		for (int idx = 0x4000; idx < 0x8000 && n < maxSlots; ++idx) {
+			CEntityInstance* ent = (CEntityInstance*)g_GetEntityFromIndex(entityList, idx);
+			if (!ent) continue;
+			const char* cls = ent->GetClassName();
+			const char* ccls = ent->GetClientClassName();
+			if ((cls && std::strstr(cls, "hudmodel_weapon") != nullptr)
+				|| (ccls && std::strstr(ccls, "HudModelWeapon") != nullptr)) {
+				outSlots[n++] = idx;
+			}
+		}
+	} __except (1) {
+		// Partial results collected before any transient fault remain valid on re-check.
+	}
+	*outCount = n;
+}
+
 } // namespace
 
 bool HudArmsOwnedByPawnIndex(unsigned char* arms, int pawnIdx) {
@@ -132,7 +188,7 @@ bool HudArmsOwnedByPawnIndex(unsigned char* arms, int pawnIdx) {
 	}
 }
 
-unsigned char* HudArmsForPawn(unsigned char* pawn) {
+unsigned char* HudArmsDirectForPawn(unsigned char* pawn) {
 	const ptrdiff_t offArms = g_clientDllOffsets.C_CSPlayerPawn.m_hHudModelArms;
 	if (!pawn || offArms == 0)
 		return nullptr;
@@ -154,7 +210,28 @@ unsigned char* HudArmsForPawn(unsigned char* pawn) {
 		}
 	} __except (1) {
 	}
+	return nullptr;
+}
+
+unsigned char* HudArmsForPawn(unsigned char* pawn) {
+	if (unsigned char* direct = HudArmsDirectForPawn(pawn))
+		return direct;
+	const ptrdiff_t offArms = g_clientDllOffsets.C_CSPlayerPawn.m_hHudModelArms;
+	if (!pawn || offArms == 0)
+		return nullptr;
+	SOURCESDK::CS2::CBaseHandle pawnHandle = ((CEntityInstance*)pawn)->GetHandle();
+	const int pawnIdx = pawnHandle.IsValid() ? pawnHandle.GetEntryIndex() : -1;
+	if (pawnIdx <= 0)
+		return nullptr;
 	// Demo/spectate: m_hHudModelArms can be stale while the arms entity still exists in the list.
+	if (AfxEntityRegistry_Ready()) {
+		for (const AfxTrackedEntity& entry : AfxEntityRegistry_HudModels()) {
+			CEntityInstance* ent = AfxResolveTrackedEntity(entry);
+			if (ent && HudArmsOwnedByPawnIndex((unsigned char*)ent, pawnIdx))
+				return (unsigned char*)ent;
+		}
+		return nullptr;
+	}
 	const int highest = GetHighestEntityIndex();
 	for (int i = 1; i <= highest; ++i) {
 		CEntityInstance* ent = (CEntityInstance*)EntFromIndex(i);
@@ -271,31 +348,48 @@ HudArmsResolve ResolveHudArmsForViewmodel(unsigned char* ownerPawn, const char* 
 			}
 		}
 	}
-	if (!r.arms && wantWeaponClass && *wantWeaponClass) {
-		const int highest = GetHighestEntityIndex();
-		for (int i = 1; i <= highest; ++i) {
-			CEntityInstance* ent = (CEntityInstance*)EntFromIndex(i);
-			if (!ent)
-				continue;
-			const char* cls = ent->GetClassName();
-			if (!cls || std::strstr(cls, "HudModelArms") == nullptr)
+	if (!r.arms && AfxEntityRegistry_Ready()) {
+		unsigned char* firstArms = nullptr;
+		for (const AfxTrackedEntity& entry : AfxEntityRegistry_HudModels()) {
+			CEntityInstance* ent = AfxResolveTrackedEntity(entry);
+			if (!ent || !IsHudModelArmsEnt(ent))
 				continue;
 			++r.hudArmsEntities;
-			if (HudArmsContainsWeaponClass((unsigned char*)ent, wantWeaponClass))
+			if (!firstArms) firstArms = (unsigned char*)ent;
+			if (wantWeaponClass && *wantWeaponClass && HudArmsContainsWeaponClass((unsigned char*)ent, wantWeaponClass)) {
 				finish((unsigned char*)ent, "entityScanClass");
+				break;
+			}
 		}
-	}
-	if (!r.arms) {
-		const int highest = GetHighestEntityIndex();
-		for (int i = 1; i <= highest; ++i) {
-			CEntityInstance* ent = (CEntityInstance*)EntFromIndex(i);
-			if (!ent)
-				continue;
-			const char* cls = ent->GetClassName();
-			if (!cls || std::strstr(cls, "HudModelArms") == nullptr)
-				continue;
-			finish((unsigned char*)ent, "entityScanAny");
-			break;
+		if (!r.arms && firstArms)
+			finish(firstArms, "entityScanAny");
+	} else {
+		if (!r.arms && wantWeaponClass && *wantWeaponClass) {
+			const int highest = GetHighestEntityIndex();
+			for (int i = 1; i <= highest; ++i) {
+				CEntityInstance* ent = (CEntityInstance*)EntFromIndex(i);
+				if (!ent)
+					continue;
+				const char* cls = ent->GetClassName();
+				if (!cls || std::strstr(cls, "HudModelArms") == nullptr)
+					continue;
+				++r.hudArmsEntities;
+				if (HudArmsContainsWeaponClass((unsigned char*)ent, wantWeaponClass))
+					finish((unsigned char*)ent, "entityScanClass");
+			}
+		}
+		if (!r.arms) {
+			const int highest = GetHighestEntityIndex();
+			for (int i = 1; i <= highest; ++i) {
+				CEntityInstance* ent = (CEntityInstance*)EntFromIndex(i);
+				if (!ent)
+					continue;
+				const char* cls = ent->GetClassName();
+				if (!cls || std::strstr(cls, "HudModelArms") == nullptr)
+					continue;
+				finish((unsigned char*)ent, "entityScanAny");
+				break;
+			}
 		}
 	}
 	return r;
@@ -602,30 +696,29 @@ int RefreshViewmodelWeapons(unsigned char* pawn, const char* model, uint64_t mes
 
 	// July 2026 client hierarchy: C_CS2HudModelWeapon instances are client-only high-index entities
 	// (typically 0x4000+) and are no longer scene-node children of m_hHudModelArms. The old child walk
-	// therefore finds nothing even though cl_ent_find reports the rendered HUD weapons. Fall back to
-	// those high handles and match by live model path; the generic class name cannot distinguish M4
-	// from pistol/knife, while the model path can. This is still mesh/model state only--never treat a
-	// HUD-model entity as C_EconEntity and never run the unsafe composite/econ writes on it.
+	// therefore finds nothing even though cl_ent_find reports the rendered HUD weapons. Resolve them
+	// via CosmeticCollectHudModelWeapons (event-driven entity registry + bounded slot cache instead of
+	// brute-forcing 16,384 slots every frame) and match by live model path; the generic class name
+	// cannot distinguish M4 from pistol/knife, while the model path can. This is still mesh/model state
+	// only--never treat a HUD-model entity as C_EconEntity and never run unsafe composite/econ writes.
 	if (!matchedAny && wantModel[0]) {
-		int hudCandidates = 0;
+		CEntityInstance* hudList[32];
+		const int hudCandidates = CosmeticCollectHudModelWeapons(hudList, 32);
 		int hudMatches = 0;
-		for (int idx = 0x4000; idx < 0x8000; ++idx) {
-			CEntityInstance* hud = (CEntityInstance*)EntFromIndex(idx);
+		for (int hi = 0; hi < hudCandidates; ++hi) {
+			CEntityInstance* hud = hudList[hi];
 			if (!hud)
 				continue;
 			const char* cls = nullptr;
 			const char* ccls = nullptr;
+			int idx = -1;
 			char hudModel[160];
 			hudModel[0] = '\0';
 			__try {
 				cls = hud->GetClassName();
 				ccls = hud->GetClientClassName();
-				const bool isHudWeapon =
-					(cls && std::strstr(cls, "hudmodel_weapon")) ||
-					(ccls && std::strstr(ccls, "HudModelWeapon"));
-				if (!isHudWeapon)
-					continue;
-				++hudCandidates;
+				SOURCESDK::CS2::CBaseHandle hh = hud->GetHandle();
+				if (hh.IsValid()) idx = hh.GetEntryIndex();
 				ReadEntityModelPath(hud, hudModel, sizeof(hudModel));
 				if (!SameModelPath(wantModel, hudModel))
 					continue;
@@ -668,6 +761,73 @@ int RefreshViewmodelWeapons(unsigned char* pawn, const char* model, uint64_t mes
 // ---- public API (declared in CosmeticModelSwap.h) ------------------------------------------------------
 
 using namespace modelswap;
+
+void CosmeticModelSwap_OnLevelInit() {
+	g_cachedHudWeaponCount = 0;
+	g_cachedHudWeaponSweepEpoch = 0;
+	g_cachedHudWeaponFallbackCalls = 0;
+	CosmeticKnifeSwap_OnLevelInit();
+}
+
+int CosmeticCollectHudModelWeapons(CEntityInstance** out, int maxOut) {
+	if (!out || maxOut <= 0)
+		return 0;
+	int count = 0;
+	auto appendUnique = [&](CEntityInstance* ent) {
+		if (!ent || count >= maxOut) return;
+		for (int k = 0; k < count; ++k)
+			if (out[k] == ent) return;
+		out[count++] = ent;
+	};
+
+	if (AfxEntityRegistry_Ready()) {
+		for (const AfxTrackedEntity& entry : AfxEntityRegistry_HudModels()) {
+			CEntityInstance* ent = AfxResolveTrackedEntity(entry);
+			if (ent && IsHudModelWeaponEnt(ent))
+				appendUnique(ent);
+		}
+		if (count > 0)
+			return count;
+	}
+
+	// Validate previously discovered high-index pooled slots first (O(k), k <= 32).
+	int liveCached = 0;
+	for (int i = 0; i < g_cachedHudWeaponCount; ++i) {
+		const int idx = g_cachedHudWeaponSlots[i];
+		CEntityInstance* ent = AfxGetEntityFromIndexSafe(idx);
+		if (ent && IsHudModelWeaponEnt(ent)) {
+			g_cachedHudWeaponSlots[liveCached++] = idx;
+			appendUnique(ent);
+		}
+	}
+	g_cachedHudWeaponCount = liveCached;
+	if (count > 0)
+		return count;
+
+	// Bounded fallback sweep ONLY when neither registry nor slot cache had a live HUD weapon:
+	// when the registry is active, sweep at most once per entity-epoch change; otherwise at most
+	// every 16 calls so third-person/freecam never brute-forces 16,384 slots every frame.
+	if (AfxEntityRegistry_Ready()) {
+		const uint64_t epoch = AfxEntityRegistry_Epoch();
+		if (epoch == g_cachedHudWeaponSweepEpoch)
+			return 0;
+		g_cachedHudWeaponSweepEpoch = epoch;
+	} else {
+		if ((g_cachedHudWeaponFallbackCalls++ & 15u) != 0)
+			return 0;
+	}
+
+	int foundSlots[kCachedHudWeaponCap];
+	int foundCount = 0;
+	SweepHighHudModelWeaponsSeh(foundSlots, kCachedHudWeaponCap, &foundCount);
+	g_cachedHudWeaponCount = foundCount;
+	for (int i = 0; i < foundCount; ++i) {
+		g_cachedHudWeaponSlots[i] = foundSlots[i];
+		if (CEntityInstance* ent = AfxGetEntityFromIndexSafe(foundSlots[i]))
+			appendUnique(ent);
+	}
+	return count;
+}
 
 bool IsValidAgentModelPath(const char* modelPath) {
 	return IsSupportedPlayerModelPath(modelPath);
@@ -790,24 +950,24 @@ void LogWeaponCompositeTrace(unsigned char* worldWeapon, unsigned char* pawn, in
 	int used = std::snprintf(line, sizeof(line), "idx=%d paint=%d active=%d world(mask=%llu built=%d pending=%d)",
 		entityIndex, paintKit, pawn ? 1 : 0,
 		(unsigned long long)ReadEntityMeshGroupMask((CEntityInstance*)worldWeapon), built, pending);
-	for (int idx = 0x4000; idx < 0x8000 && used > 0 && used < (int)sizeof(line) - 96; ++idx) {
-		CEntityInstance* hud = (CEntityInstance*)EntFromIndex(idx);
+	CEntityInstance* hudList[32];
+	const int hudCount = CosmeticCollectHudModelWeapons(hudList, 32);
+	for (int hi = 0; hi < hudCount && used > 0 && used < (int)sizeof(line) - 96; ++hi) {
+		CEntityInstance* hud = hudList[hi];
 		if (!hud)
 			continue;
 		char hudModel[160];
 		hudModel[0] = '\0';
-		bool isHud = false;
-		__try {
-			const char* cls = hud->GetClassName();
-			isHud = cls && std::strstr(cls, "hudmodel_weapon");
-		} __except (1) {
-			isHud = false;
-		}
-		if (!isHud)
-			continue;
 		ReadEntityModelPath(hud, hudModel, sizeof(hudModel));
 		if (!SameModelPath(wantModel, hudModel))
 			continue;
+		int idx = -1;
+		__try {
+			SOURCESDK::CS2::CBaseHandle hh = hud->GetHandle();
+			if (hh.IsValid()) idx = hh.GetEntryIndex();
+		} __except (1) {
+			idx = -1;
+		}
 		int hb = -1, hp = -1;
 		ReadCompositeOwnerCounts((unsigned char*)hud, &hb, &hp);
 		used += std::snprintf(line + used, sizeof(line) - used, " hud%d(mask=%llu built=%d pending=%d)", idx,

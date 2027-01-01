@@ -45,8 +45,7 @@ struct Reader {
 
 // Parses what one module appended. Every AppendStateJson writes members with a leading comma, so the
 // pieces are wrapped into one object.
-bool ParseMembers(const std::ostringstream& members, JsonValue& out) {
-	const std::string text = members.str();
+bool ParseMembers(const std::string& text, JsonValue& out) {
 	if (text.size() < 2 || text[0] != ',') return false;
 	return JsonParse("{" + text.substr(1) + "}", out);
 }
@@ -68,7 +67,9 @@ void ReadPivot(const Reader& r, const char* prefix, WeaponPivotModel& out) {
 } // namespace
 
 void FillConfigCameraModel(ConfigCameraModel& out) {
-	out = ConfigCameraModel();
+	static const ConfigCameraModel* s_lastOut = nullptr;
+	const bool resetOut = (s_lastOut != &out);
+	s_lastOut = &out;
 
 	// Smooth View: plain getters.
 	{
@@ -91,97 +92,127 @@ void FillConfigCameraModel(ConfigCameraModel& out) {
 		m.isDefault = sv.SettingsAreDefault() && !m.fisheye;
 	}
 
-	// Handheld.
+	// Handheld (parsed only when its state JSON changes).
 	{
+		static std::string s_hhText;
+		static ConfigCameraModel::Handheld s_hhParsed;
 		std::ostringstream members;
 		HandheldCamRef().AppendStateJson(members);
-		JsonValue root;
-		if (ParseMembers(members, root)) {
-			const Reader r{ &root };
-			ConfigCameraModel::Handheld& m = out.handheld;
-			m.on = r.Bool("handheldOn");
-			m.viewmodelDecoupled = r.Bool("hhVmDecoupled");
-			m.centerLockOn = r.Bool("hhCenterLockOn");
-			m.centerLock = r.Num("hhCenterLock", 100.0f);
-			m.drift = r.Num("hhDrift");
-			m.driftDir = r.Num("hhDriftDir");
-			m.tilt = r.Num("hhTilt");
-			m.variance = r.Num("hhVariance");
-			m.curve = r.Num("hhCurve");
-			m.speed = r.Num("hhSpeed", 100.0f);
-			m.regrip = r.Num("hhRegrip");
-			m.period = r.Num("hhPeriod", 10.0f);
-			m.idle = r.Str("hhIdle");
-			m.walk = r.Str("hhWalk");
-			m.run = r.Str("hhRun");
+		std::string text = members.str();
+		if (text != s_hhText) {
+			s_hhText.swap(text);
+			s_hhParsed = ConfigCameraModel::Handheld();
+			JsonValue root;
+			if (ParseMembers(s_hhText, root)) {
+				const Reader r{ &root };
+				ConfigCameraModel::Handheld& m = s_hhParsed;
+				m.on = r.Bool("handheldOn");
+				m.viewmodelDecoupled = r.Bool("hhVmDecoupled");
+				m.centerLockOn = r.Bool("hhCenterLockOn");
+				m.centerLock = r.Num("hhCenterLock", 100.0f);
+				m.drift = r.Num("hhDrift");
+				m.driftDir = r.Num("hhDriftDir");
+				m.tilt = r.Num("hhTilt");
+				m.variance = r.Num("hhVariance");
+				m.curve = r.Num("hhCurve");
+				m.speed = r.Num("hhSpeed", 100.0f);
+				m.regrip = r.Num("hhRegrip");
+				m.period = r.Num("hhPeriod", 10.0f);
+				m.idle = r.Str("hhIdle");
+				m.walk = r.Str("hhWalk");
+				m.run = r.Str("hhRun");
+			}
+			out.handheld = s_hhParsed;
+		} else if (resetOut) {
+			out.handheld = s_hhParsed;
 		}
 		out.handheld.isDefault = HandheldCamRef().SettingsAreDefault();
 	}
 
-	// Weapon Recoil, with its pivot hinge and the marker orb.
+	// Weapon Recoil, with its pivot hinge and the marker orb (parsed only when changed).
 	{
+		static std::string s_wrText;
+		static ConfigCameraModel::Recoil s_wrParsed;
 		std::ostringstream members;
 		WeaponRecoilRef().AppendStateJson(members);
 		WeaponPivotRecoilRef().AppendStateJson(members, "pvr");
-		JsonValue root;
-		if (ParseMembers(members, root)) {
-			const Reader r{ &root };
-			ConfigCameraModel::Recoil& m = out.recoil;
-			m.on = r.Bool("wrOn");
-			m.amount = r.Num("wrAmount");
-			m.punch = r.Num("wrPunch");
-			m.rotation = r.Num("wrRot");
-			m.snap = r.Num("wrSnap", 100.0f);
-			m.recovery = r.Num("wrRecovery", 100.0f);
-			m.camRot = r.Num("wrCamRot");
-			m.camPos = r.Num("wrCamPos");
-			m.camRoll = r.Num("wrCamRoll");
-			m.style = r.Str("wrStyle");
-			m.scope = r.Str("wrScope");
-			m.scopeKey = r.Str("wrScopeKey");
-			m.scopeOwn = r.Bool("wrScopeOwn");
-			m.scopeCovers = r.Bool("wrScopeCovers", true);
-			if (const JsonValue* ov = r.Get("wrOverrides")) m.overrides = (int)ov->arr.size();
-			m.live = r.Str("wrLive");
-			m.liveType = r.Str("wrLiveType");
-			m.liveSlot = r.Str("wrLiveSlot");
-			if (const JsonValue* presets = r.Get("wrPresets")) {
-				for (const JsonValue& p : presets->arr) {
-					const Reader pr{ &p };
-					ConfigCameraModel::Recoil::Preset e;
-					e.name = pr.Str("name");
-					e.scope = pr.Str("scope");
-					e.key = pr.Str("key");
-					m.presets.push_back(e);
+		std::string text = members.str();
+		if (text != s_wrText) {
+			s_wrText.swap(text);
+			s_wrParsed = ConfigCameraModel::Recoil();
+			JsonValue root;
+			if (ParseMembers(s_wrText, root)) {
+				const Reader r{ &root };
+				ConfigCameraModel::Recoil& m = s_wrParsed;
+				m.on = r.Bool("wrOn");
+				m.amount = r.Num("wrAmount");
+				m.punch = r.Num("wrPunch");
+				m.rotation = r.Num("wrRot");
+				m.snap = r.Num("wrSnap", 100.0f);
+				m.recovery = r.Num("wrRecovery", 100.0f);
+				m.camRot = r.Num("wrCamRot");
+				m.camPos = r.Num("wrCamPos");
+				m.camRoll = r.Num("wrCamRoll");
+				m.style = r.Str("wrStyle");
+				m.scope = r.Str("wrScope");
+				m.scopeKey = r.Str("wrScopeKey");
+				m.scopeOwn = r.Bool("wrScopeOwn");
+				m.scopeCovers = r.Bool("wrScopeCovers", true);
+				if (const JsonValue* ov = r.Get("wrOverrides")) m.overrides = (int)ov->arr.size();
+				m.live = r.Str("wrLive");
+				m.liveType = r.Str("wrLiveType");
+				m.liveSlot = r.Str("wrLiveSlot");
+				if (const JsonValue* presets = r.Get("wrPresets")) {
+					for (const JsonValue& p : presets->arr) {
+						const Reader pr{ &p };
+						ConfigCameraModel::Recoil::Preset e;
+						e.name = pr.Str("name");
+						e.scope = pr.Str("scope");
+						e.key = pr.Str("key");
+						m.presets.push_back(std::move(e));
+					}
 				}
+				ReadPivot(r, "pvr", m.pivot);
 			}
-			ReadPivot(r, "pvr", m.pivot);
+			out.recoil = s_wrParsed;
+		} else if (resetOut) {
+			out.recoil = s_wrParsed;
 		}
 		out.recoil.isDefault = WeaponRecoilRef().SettingsAreDefault();
 		out.recoil.pivot.marker = RecoilPivotMarkerRef().Enabled(WeaponPivotOwner::Recoil);
 		out.recoil.pivot.markerShowing = RecoilPivotMarkerRef().Showing(WeaponPivotOwner::Recoil);
 	}
 
-	// Weapon Bob, with its pivot hinge and the marker orb.
+	// Weapon Bob, with its pivot hinge and the marker orb (parsed only when changed).
 	{
+		static std::string s_wbText;
+		static ConfigCameraModel::Bob s_wbParsed;
 		std::ostringstream members;
 		WeaponBobRef().AppendStateJson(members);
 		WeaponPivotBobRef().AppendStateJson(members, "pvb");
-		JsonValue root;
-		if (ParseMembers(members, root)) {
-			const Reader r{ &root };
-			ConfigCameraModel::Bob& m = out.bob;
-			m.on = r.Bool("wbOn");
-			m.amount = r.Num("wbAmount");
-			m.sway = r.Num("wbSway");
-			m.tilt = r.Num("wbTilt");
-			m.rate = r.Num("wbRate", 100.0f);
-			m.stepSync = r.Num("wbStep");
-			m.lookSway = r.Num("wbLook");
-			m.inertia = r.Num("wbInertia");
-			m.idle = r.Num("wbIdle");
-			m.cameraShare = r.Num("wbCam");
-			ReadPivot(r, "pvb", m.pivot);
+		std::string text = members.str();
+		if (text != s_wbText) {
+			s_wbText.swap(text);
+			s_wbParsed = ConfigCameraModel::Bob();
+			JsonValue root;
+			if (ParseMembers(s_wbText, root)) {
+				const Reader r{ &root };
+				ConfigCameraModel::Bob& m = s_wbParsed;
+				m.on = r.Bool("wbOn");
+				m.amount = r.Num("wbAmount");
+				m.sway = r.Num("wbSway");
+				m.tilt = r.Num("wbTilt");
+				m.rate = r.Num("wbRate", 100.0f);
+				m.stepSync = r.Num("wbStep");
+				m.lookSway = r.Num("wbLook");
+				m.inertia = r.Num("wbInertia");
+				m.idle = r.Num("wbIdle");
+				m.cameraShare = r.Num("wbCam");
+				ReadPivot(r, "pvb", m.pivot);
+			}
+			out.bob = s_wbParsed;
+		} else if (resetOut) {
+			out.bob = s_wbParsed;
 		}
 		out.bob.isDefault = WeaponBobRef().SettingsAreDefault();
 		out.bob.pivot.marker = RecoilPivotMarkerRef().Enabled(WeaponPivotOwner::Bob);
@@ -206,24 +237,33 @@ void FillConfigCameraModel(ConfigCameraModel& out) {
 		m.isDefault = Viewmodel_IsDefault() && !m.camFovOn && m.fpLegs;
 	}
 
-	// Lens: every parameter, the per-group "at defaults" flags, the rain preview, the iris mask and the
-	// last lens frame's view.
+	// Lens: parsed only when its state JSON changes.
 	{
+		static std::string s_lensText;
+		static LensModel s_lensParsed;
 		std::ostringstream members;
 		LensFx_AppendStateJson(members);
-		JsonValue root;
-		if (ParseMembers(members, root)) {
-			const JsonValue* lens = root.Find("lens");
-			const Reader r{ lens };
-			LensModel& m = out.lens;
-			for (int i = 0; i < LensModel::Count; ++i) m.v[i] = r.Num(LensModel::KeyName(i));
-			m.dofDefault = r.Bool("dofDefault", true);
-			m.flareDefault = r.Bool("flareDefault", true);
-			m.rainDefault = r.Bool("rainDefault", true);
-			m.rainPreview = r.Bool("rainPreview");
-			m.irisMask = r.Str("irisMask");
-			m.hfov = r.Num("hfov");
-			m.focalNow = r.Num("focalNow");
+		std::string text = members.str();
+		if (text != s_lensText) {
+			s_lensText.swap(text);
+			s_lensParsed = LensModel();
+			JsonValue root;
+			if (ParseMembers(s_lensText, root)) {
+				const JsonValue* lens = root.Find("lens");
+				const Reader r{ lens };
+				LensModel& m = s_lensParsed;
+				for (int i = 0; i < LensModel::Count; ++i) m.v[i] = r.Num(LensModel::KeyName(i));
+				m.dofDefault = r.Bool("dofDefault", true);
+				m.flareDefault = r.Bool("flareDefault", true);
+				m.rainDefault = r.Bool("rainDefault", true);
+				m.rainPreview = r.Bool("rainPreview");
+				m.irisMask = r.Str("irisMask");
+				m.hfov = r.Num("hfov");
+				m.focalNow = r.Num("focalNow");
+			}
+			out.lens = s_lensParsed;
+		} else if (resetOut) {
+			out.lens = s_lensParsed;
 		}
 	}
 

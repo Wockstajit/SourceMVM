@@ -306,8 +306,8 @@ bool Clim(PanelCtx& c, Column& col, int key, bool enabled) {
 	ImGui::PopID();
 	if (!changed) return false;
 	EnsureEnabled(c);
-	if (In(kLightKeys, key)) Env(c, "climate relighting 1");
-	if (In(kSkyKeys, key)) Env(c, "climate sky 1");
+	if (In(kLightKeys, key) && !c.m.look.On(K::Relighting)) Env(c, "climate relighting 1");
+	if (In(kSkyKeys, key) && !c.m.look.On(K::Sky)) Env(c, "climate sky 1");
 	Env(c, "climate %s %s", LookModel::KeyName(key), NumQ(v, d.decimals));
 	return true;
 }

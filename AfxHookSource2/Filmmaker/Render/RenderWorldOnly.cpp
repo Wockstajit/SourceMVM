@@ -319,8 +319,11 @@ std::atomic<bool> g_armed{false};
 // Multipass: whether a job has a World Only render (keeps the bomb scan alive without the live arm).
 std::atomic<bool> g_jobUsesPass{false};
 char g_reason[64] = "";
-std::atomic<unsigned long long> g_kept[(int)WoClass::Count] = {};
-std::atomic<unsigned long long> g_dropped[(int)WoClass::Count] = {};
+struct alignas(64) AlignedCounter {
+	std::atomic<unsigned long long> value{0};
+};
+AlignedCounter g_kept[(int)WoClass::Count];
+AlignedCounter g_dropped[(int)WoClass::Count];
 
 // ---- bounded distinct-material probe -----------------------------------------------------------
 //
@@ -362,8 +365,8 @@ void ProbeNote(const char* materialName, WoClass cls, bool kept, const char* sou
 
 void ResetCounters() {
 	for (int i = 0; i < (int)WoClass::Count; ++i) {
-		g_kept[i].store(0, std::memory_order_relaxed);
-		g_dropped[i].store(0, std::memory_order_relaxed);
+		g_kept[i].value.store(0, std::memory_order_relaxed);
+		g_dropped[i].value.store(0, std::memory_order_relaxed);
 	}
 }
 
@@ -431,7 +434,7 @@ void RenderWorldOnly_SetJobUsesPass(bool uses) {
 bool RenderWorldOnly_RejectsMaterialFrom(const char* materialName, const char* source) {
 	const WoClass cls = Classify(materialName);
 	const bool keep = ClassIsKept(cls);
-	(keep ? g_kept : g_dropped)[(int)cls].fetch_add(1, std::memory_order_relaxed);
+	(keep ? g_kept : g_dropped)[(int)cls].value.fetch_add(1, std::memory_order_relaxed);
 	ProbeNote(materialName, cls, keep, source);
 	return !keep;
 }
@@ -445,29 +448,28 @@ bool RenderWorldOnly_RejectsBatchFrom(const char* const* names, int count, const
 
 	// One pass over the batch: reject only if nothing in it is world.
 	bool anyKept = false;
+	const char* firstDropped = nullptr;
+	bool sawDropped = false;
 	for (int i = 0; i < count; ++i) {
 		const WoClass cls = Classify(names[i]);
 		const bool keep = ClassIsKept(cls);
-		(keep ? g_kept : g_dropped)[(int)cls].fetch_add(1, std::memory_order_relaxed);
+		(keep ? g_kept : g_dropped)[(int)cls].value.fetch_add(1, std::memory_order_relaxed);
 		ProbeNote(names[i], cls, keep, source);
 		if (keep) anyKept = true;
+		else if (!sawDropped) { sawDropped = true; firstDropped = names[i]; }
 	}
 	if (!anyKept) return true;
 
 	// A batch that mixes world with subjects is kept whole. Worth reporting: it is the shape that
 	// silently ate the map before, and if it ever becomes common the whole-batch skip is the wrong
 	// granularity and the subject needs removing some other way.
-	if (count > 1 && MvmDebugLog_Active()) {
-		for (int i = 0; i < count; ++i) {
-			if (ClassIsKept(Classify(names[i]))) continue;
-			static std::atomic<int> s_mixedReports{0};
-			if (s_mixedReports.fetch_add(1, std::memory_order_relaxed) < 24)
-				MvmDebugLog_LinefAlways("render.worldonly",
-					"MIXED batch kept whole via=%s count=%d subject='%s' (a subject stays in the"
-					" plate so the world sharing its batch is not lost)",
-					source ? source : "?", count, names[i] ? names[i] : "<none>");
-			break;
-		}
+	if (count > 1 && sawDropped && MvmDebugLog_Active()) {
+		static std::atomic<int> s_mixedReports{0};
+		if (s_mixedReports.fetch_add(1, std::memory_order_relaxed) < 24)
+			MvmDebugLog_LinefAlways("render.worldonly",
+				"MIXED batch kept whole via=%s count=%d subject='%s' (a subject stays in the"
+				" plate so the world sharing its batch is not lost)",
+				source ? source : "?", count, firstDropped ? firstDropped : "<none>");
 	}
 	return false;
 }
@@ -535,8 +537,8 @@ void RenderWorldOnly_RunCommand(int argc, advancedfx::ICommandArgs* args, const 
 			(unsigned)g_bombOwnerHandle, BombPlanted() ? "KEPT" : "dropped");
 		for (int i = 0; i < (int)WoClass::Count; ++i)
 			advancedfx::Message("   %-10s kept=%llu dropped=%llu\n", ClassName((WoClass)i),
-				(unsigned long long)g_kept[i].load(std::memory_order_relaxed),
-				(unsigned long long)g_dropped[i].load(std::memory_order_relaxed));
+				(unsigned long long)g_kept[i].value.load(std::memory_order_relaxed),
+				(unsigned long long)g_dropped[i].value.load(std::memory_order_relaxed));
 		return;
 	}
 

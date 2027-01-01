@@ -15,6 +15,7 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -694,10 +695,13 @@ void OutlinerPage(PanelCtx& c, Column& col) {
 			if (std::find(groups.begin(), groups.end(), i.group) == groups.end()) groups.push_back(i.group);
 		}
 		std::sort(groups.begin(), groups.end(), [](const std::string& a, const std::string& b) {
-			std::string x = a, y = b;
-			for (char& ch : x) ch = (char)std::tolower((unsigned char)ch);
-			for (char& ch : y) ch = (char)std::tolower((unsigned char)ch);
-			return x < y;
+			const size_t n = std::min(a.size(), b.size());
+			for (size_t i = 0; i < n; ++i) {
+				const int ca = std::tolower((unsigned char)a[i]);
+				const int cb = std::tolower((unsigned char)b[i]);
+				if (ca != cb) return ca < cb;
+			}
+			return a.size() < b.size();
 		});
 		struct Line { RowSpec spec; const Item* item; std::string group; };
 		std::vector<Line> lines;
@@ -765,11 +769,13 @@ void OutlinerPage(PanelCtx& c, Column& col) {
 		dl->AddLine(ImVec2(box.min.x, head.max.y), ImVec2(box.max.x, head.max.y), Surf().lineFaint, 1.0f);
 		const Rect area(box.min.x, head.max.y, box.max.x, head.max.y + S(listH));
 		const float scroll = BeginScroll("olrows", area);
-		float y = area.min.y - scroll;
-		for (size_t li = 0; li < lines.size(); ++li) {
+		const float rowPx = S(kRowH);
+		const size_t first = (size_t)std::max(0, (int)std::floor(scroll / rowPx));
+		const size_t last = std::min(lines.size(), (size_t)std::max(0, (int)std::ceil((scroll + area.H()) / rowPx) + 1));
+		for (size_t li = first; li < last; ++li) {
 			const Line& l = lines[li];
-			const Rect r(area.min.x, y, area.max.x, y + S(kRowH));
-			y += S(kRowH);
+			const float y = area.min.y - scroll + rowPx * (float)li;
+			const Rect r(area.min.x, y, area.max.x, y + rowPx);
 			if (r.max.y < area.min.y || r.min.y > area.max.y) continue;
 			ImGui::PushID((int)li);
 			const RowHit hit = TreeRow("row", r, l.spec);
@@ -1230,10 +1236,11 @@ void RigCard(PanelCtx& c, Column& col, const SO::EnvObject& o) {
 			else Rig(c, "animate %d off", id);
 		}
 	}
-	{
+	// Studio always shows the timeline, and a private match has none; Viewfinder folds it into a strip.
+	if (c.ui.layout == Layout::Viewfinder && !c.m.shell.Live()) {
 		const char* lbl[1] = { T("Open timeline") };
-		const bool en[1] = { r.animated };
-		if (ButtonRow(col, "opentl", lbl, 1, nullptr, en) == 0) c.act.Run("mirv_filmmaker dock timeline");
+		const bool en[1] = { r.animated && !c.ui.timelineExpanded };
+		if (ButtonRow(col, "opentl", lbl, 1, nullptr, en) == 0) { c.ui.timelineExpanded = true; c.ui.Touch(); }
 	}
 	if (camera) {
 		const bool through = m.lookThrough == o.id;

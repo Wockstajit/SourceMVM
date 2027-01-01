@@ -19,6 +19,7 @@
 #include "../../../Deps/release/Detours/src/detours.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -28,6 +29,7 @@
 #include <fstream>
 #include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -104,11 +106,87 @@ struct PerformerEntry {
 	std::vector<Cue> cues;
 };
 
+struct MappedPackFile {
+	HANDLE file = INVALID_HANDLE_VALUE;
+	HANDLE mapping = nullptr;
+	const uint8_t *view = nullptr;
+	size_t size = 0;
+
+	MappedPackFile() = default;
+	MappedPackFile(const MappedPackFile &) = delete;
+	MappedPackFile &operator=(const MappedPackFile &) = delete;
+	MappedPackFile(MappedPackFile &&o) noexcept
+	    : file(o.file), mapping(o.mapping), view(o.view), size(o.size) {
+		o.file = INVALID_HANDLE_VALUE;
+		o.mapping = nullptr;
+		o.view = nullptr;
+		o.size = 0;
+	}
+	MappedPackFile &operator=(MappedPackFile &&o) noexcept {
+		if (this != &o) {
+			Close();
+			file = o.file;
+			mapping = o.mapping;
+			view = o.view;
+			size = o.size;
+			o.file = INVALID_HANDLE_VALUE;
+			o.mapping = nullptr;
+			o.view = nullptr;
+			o.size = 0;
+		}
+		return *this;
+	}
+	~MappedPackFile() { Close(); }
+
+	void Close() {
+		if (view) { UnmapViewOfFile(view); view = nullptr; }
+		if (mapping) { CloseHandle(mapping); mapping = nullptr; }
+		if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); file = INVALID_HANDLE_VALUE; }
+		size = 0;
+	}
+
+	bool OpenReadOnly(const std::filesystem::path &path) {
+		Close();
+		HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+		                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (hFile == INVALID_HANDLE_VALUE) return false;
+		LARGE_INTEGER li{};
+		if (!GetFileSizeEx(hFile, &li) || li.QuadPart <= 0 || li.QuadPart > (1LL << 31)) {
+			CloseHandle(hFile);
+			return false;
+		}
+		HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+		if (!hMap) {
+			CloseHandle(hFile);
+			return false;
+		}
+		const void *p = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+		if (!p) {
+			CloseHandle(hMap);
+			CloseHandle(hFile);
+			return false;
+		}
+		file = hFile;
+		mapping = hMap;
+		view = static_cast<const uint8_t *>(p);
+		size = static_cast<size_t>(li.QuadPart);
+		return true;
+	}
+};
+
+struct LoadedPack {
+	MappedPackFile map;
+	Library lib;
+	GaitLibrary gaits;
+	bool gaitsBuilt = false;
+};
+
 struct RuntimeState {
 	std::recursive_mutex mutex;
 	std::mutex targetMutex;
 	std::mutex poseMutex;
 	bool loadAttempted = false;
+	MappedPackFile packMap; // must outlive `lib` (zero-copy clip frame views point into `packMap.view`)
 	Library lib;
 
 	// Local player live playback / preview
@@ -158,9 +236,11 @@ struct RuntimeState {
 	CompanionSequence companion;
 	std::string lastAutoDemo;
 
-	// Active pose targets consumed by the CalcWorldSpaceBones detour
-	std::vector<ActiveTarget> activeTargets;
+	// Active pose targets consumed by the CalcWorldSpaceBones detour (shared immutable snapshot)
+	std::shared_ptr<const std::vector<ActiveTarget>> activeTargets;
 	uint64_t evalGen = 0;
+	bool ranLateThisFrame = false;
+	int postReassertCount = 0;
 
 	// Skeleton & rest pose caches (guarded by poseMutex)
 	std::map<const void *, SkeletonMap> skeletons;
@@ -178,6 +258,38 @@ struct RuntimeState {
 
 // The directional clips, measured for blending. Filled where the pack is read, before anyone sees the pack.
 GaitLibrary g_gaits;
+
+// Lock-free fast-path atomics for hot engine hooks (CalcWorldSpaceBones, RunLateFrame, SetLegs, SetSceneElapsed).
+std::atomic<uint64_t> g_activeEntMask{0};
+std::atomic<bool> g_mightHaveWork{false};
+std::atomic<bool> g_localActiveAtomic{false};
+std::atomic<bool> g_legsAtomic{false};
+std::atomic<bool> g_sceneRunningAtomic{false};
+
+inline uint64_t EntHashBit(const void *p) {
+	uintptr_t v = reinterpret_cast<uintptr_t>(p);
+	v ^= v >> 17;
+	v *= 0xbf58476d1ce4e5b9ULL;
+	v ^= v >> 31;
+	return (1ULL << (v & 63u)) | (1ULL << ((v >> 6) & 63u));
+}
+
+uint64_t ComputeEntMask(const std::vector<ActiveTarget> &targets) {
+	uint64_t mask = 0;
+	for (const ActiveTarget &t : targets) {
+		if (t.ent && ((t.sample.active && t.sample.weight > 1e-4f) || t.legsWeight > 1e-4f))
+			mask |= EntHashBit(t.ent);
+	}
+	return mask;
+}
+
+void RefreshMightHaveWork() {
+	g_localActiveAtomic.store(g.localActive, std::memory_order_release);
+	const bool any = g.previewActive || g.localActive || g.stanceWeight > 0.f ||
+	                 (g.sceneRunning && !g.performers.empty()) ||
+	                 (g.companionLoaded && !g.companion.actors.empty()) || g.legsOn;
+	g_mightHaveWork.store(any, std::memory_order_release);
+}
 
 bool NameEquals(const char *a, const char *b) {
 	for (; *a && *b; ++a, ++b) {
@@ -334,7 +446,7 @@ static uint8_t ClassifyClientWeaponName(const char *cls) {
 	if (std::strcmp(cls, "weapon_hegrenade") == 0 || std::strcmp(cls, "weapon_flashbang") == 0 ||
 	    std::strcmp(cls, "weapon_smokegrenade") == 0 || std::strcmp(cls, "weapon_molotov") == 0 ||
 	    std::strcmp(cls, "weapon_incgrenade") == 0 || std::strcmp(cls, "weapon_decoy") == 0 ||
-	    std::strcmp(cls, "weapon_knife") == 0 || std::strcmp(cls, "weapon_bayonet") == 0 ||
+	    std::strstr(cls, "knife") != nullptr || std::strcmp(cls, "weapon_bayonet") == 0 || // weapon_knife_t and the skinned ones too
 	    std::strcmp(cls, "weapon_c4") == 0 || std::strcmp(cls, "weapon_taser") == 0)
 		return uint8_t(WeaponClass::Grenade);
 	if (std::strncmp(cls, "weapon_", 7) == 0) return uint8_t(WeaponClass::Rifle);
@@ -661,33 +773,48 @@ void InvalidateSkeletonAndWeaponChildren(CEntityInstance *pawn) {
 }
 
 void __fastcall New_CalcWorldSpaceBones(void *skel, uint32_t boneMask) {
+	const uint64_t mask = g_activeEntMask.load(std::memory_order_acquire);
+	if (mask == 0) {
+		g_origCalcWorldSpaceBones(skel, boneMask);
+		return;
+	}
+	CEntityInstance *owner = SafeReadOwner(skel);
+	if (!owner) {
+		g_origCalcWorldSpaceBones(skel, boneMask);
+		return;
+	}
+	const uint64_t bits = EntHashBit(owner);
+	if ((mask & bits) != bits) {
+		g_origCalcWorldSpaceBones(skel, boneMask);
+		return;
+	}
+
 	const uint32_t beforeMask = SafeReadU32(skel, g_worldMaskOff);
 	g_origCalcWorldSpaceBones(skel, boneMask);
 
-	CEntityInstance *owner = SafeReadOwner(skel);
-	if (!owner) return;
-
-	ActiveTarget target;
-	bool found = false;
+	std::shared_ptr<const std::vector<ActiveTarget>> snap;
 	{
 		std::lock_guard<std::mutex> tlk(g.targetMutex);
-		for (const ActiveTarget &t : g.activeTargets) {
-			if (t.ent == owner) {
-				target = t;
-				found = true;
-				break;
-			}
+		snap = g.activeTargets;
+	}
+	if (!snap) return;
+
+	const ActiveTarget *target = nullptr;
+	for (const ActiveTarget &t : *snap) {
+		if (t.ent == owner) {
+			target = &t;
+			break;
 		}
 	}
-	if (!found || ((!target.sample.active || target.sample.weight <= 1e-4f) && target.legsWeight <= 1e-4f)) return;
+	if (!target || ((!target->sample.active || target->sample.weight <= 1e-4f) && target->legsWeight <= 1e-4f)) return;
 
 	const uint32_t req = boneMask & 0xfffffu;
 	const bool rebuilt = (beforeMask & req) != req;
 
 	std::lock_guard<std::mutex> plk(g.poseMutex);
-	RestCache &rc = g.restByKey[target.cacheKey];
-	if (!rebuilt && rc.appliedGen == target.evalGen) return;
-	ApplyPoseToSkeletonInstance(owner, target, rc, false);
+	RestCache &rc = g.restByKey[target->cacheKey];
+	if (!rebuilt && rc.appliedGen == target->evalGen) return;
+	ApplyPoseToSkeletonInstance(owner, *target, rc, false);
 }
 
 bool ResolveBoneHookTargets(HMODULE clientDll, void **&outVtable, CalcWorldSpaceBones_t &outCalc,
@@ -814,31 +941,32 @@ std::vector<std::filesystem::path> CandidatePackPaths() {
 	return out;
 }
 
-Library ReadPack() {
-	Library lib;
+LoadedPack ReadPack(bool buildGaits) {
+	LoadedPack out;
 	const auto from = std::chrono::steady_clock::now();
 	for (const auto &p : CandidatePackPaths()) {
-		std::ifstream f(p, std::ios::binary | std::ios::ate);
-		if (!f) continue;
-		std::vector<uint8_t> bytes((size_t)(std::max)(std::streamoff(0), std::streamoff(f.tellg())));
-		f.seekg(0);
-		if (!f.read(reinterpret_cast<char *>(bytes.data()), (std::streamsize)bytes.size())) continue;
-		if (LoadPack(bytes.data(), bytes.size(), lib)) {
-			const bool gaits = BuildGaits(lib, g_gaits);
+		MappedPackFile mf;
+		if (!mf.OpenReadOnly(p)) continue;
+		if (LoadPackMapped(mf.view, mf.size, out.lib)) {
+			out.map = std::move(mf);
+			if (buildGaits) {
+				out.gaitsBuilt = true;
+				BuildGaits(out.lib, out.gaits);
+			}
 			if (MvmDebugLog_Active())
-				MvmDebugLog_LinefAlways("actoranim", "loaded %zu clips from %s in %lld ms, walking %s", lib.clips.size(), p.string().c_str(),
+				MvmDebugLog_LinefAlways("actoranim", "mapped %zu clips from %s in %lld ms, walking %s", out.lib.clips.size(), WideToUtf8(p.wstring()).c_str(),
 					(long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count(),
-					gaits ? "ready" : "clips missing");
-			return lib;
+					(!buildGaits || out.gaits.ready) ? "ready" : "clips missing");
+			return out;
 		}
 	}
-	lib.status = "pack not found (run Python/fx/extract-alyx-anims.py)";
-	return lib;
+	out.lib.status = "pack not found (run Python/fx/extract-alyx-anims.py)";
+	return out;
 }
 
 // The pack being read on a worker thread. Never destroyed: the game may exit while the read runs.
-std::future<Library> &Preloading() {
-	static auto *const s_read = new std::future<Library>();
+std::future<LoadedPack> &Preloading() {
+	static auto *const s_read = new std::future<LoadedPack>();
 	return *s_read;
 }
 
@@ -846,14 +974,22 @@ std::future<Library> &Preloading() {
 
 void Preload() {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
-	if (!g.loadAttempted && !Preloading().valid()) Preloading() = std::async(std::launch::async, ReadPack);
+	if (!g.loadAttempted && !Preloading().valid()) {
+		const bool needGaits = !g_gaits.ready;
+		Preloading() = std::async(std::launch::async, ReadPack, needGaits);
+	}
 }
 
 bool EnsureLoaded() {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
 	if (g.loadAttempted) return !g.lib.clips.empty();
 	g.loadAttempted = true;
-	g.lib = Preloading().valid() ? Preloading().get() : ReadPack();
+	LoadedPack loaded = Preloading().valid() ? Preloading().get() : ReadPack(!g_gaits.ready);
+	// Destroy old library views BEFORE closing/replacing packMap.
+	g.lib = Library{};
+	g.packMap = std::move(loaded.map);
+	g.lib = std::move(loaded.lib);
+	if (loaded.gaitsBuilt) g_gaits = std::move(loaded.gaits);
 	return !g.lib.clips.empty();
 }
 
@@ -908,10 +1044,12 @@ bool PlayLocal(const Cue &cue) {
 	if (!g.localCue.loop && g.localCue.blendOut <= 0.f) {
 		g.localCue.blendOut = std::min(0.22f, c->Duration() * 0.35f);
 	}
+	if (!g_mightHaveWork.load(std::memory_order_relaxed)) g.lastCurtime = g_MirvTime.curtime_get();
 	g.localHasMovedYet = false;
 	g.localStart = g.clock;
 	g.localSyncTime = 0.0;
 	g.localActive = true;
+	RefreshMightHaveWork();
 	return true;
 }
 
@@ -921,9 +1059,16 @@ void StopLocal() {
 	g.localHasMovedYet = false;
 	g.localXfadeActive = false;
 	g.haveLastLocalPose = false;
+	RefreshMightHaveWork();
 	{
 		std::lock_guard<std::mutex> tlk(g.targetMutex);
-		for (ActiveTarget &t : g.activeTargets) if (t.cacheKey == kLocalKey) t.sample.active = false;
+		if (g.activeTargets && !g.activeTargets->empty()) {
+			auto updated = std::make_shared<std::vector<ActiveTarget>>(*g.activeTargets);
+			for (ActiveTarget &t : *updated) if (t.cacheKey == kLocalKey) t.sample.active = false;
+			const uint64_t mask = ComputeEntMask(*updated);
+			g.activeTargets = std::move(updated);
+			g_activeEntMask.store(mask, std::memory_order_release);
+		}
 	}
 	if (CEntityInstance *localPawn = FindLocalPlayerPawn())
 		InvalidateSkeletonAndWeaponChildren(localPawn);
@@ -936,14 +1081,26 @@ void LeaveMap() {
 	g.haveLastLocalPose = false;
 	g.stanceWeight = 0.f;
 	g.walkers.clear();
-	std::lock_guard<std::mutex> plk(g.poseMutex);
-	g.skeletons.clear();
-	g.restByKey.clear();
+	RefreshMightHaveWork();
+	{
+		std::lock_guard<std::mutex> tlk(g.targetMutex);
+		g.activeTargets.reset();
+		g_activeEntMask.store(0, std::memory_order_release);
+	}
+	{
+		std::lock_guard<std::mutex> plk(g.poseMutex);
+		g.skeletons.clear();
+		g.restByKey.clear();
+	}
+	if (g.loadAttempted && !g.previewActive && !g.companionLoaded && !Preloading().valid()) {
+		g.lib = Library{};
+		g.packMap.Close();
+		g.loadAttempted = false;
+	}
 }
 
 bool LocalActive() {
-	std::lock_guard<std::recursive_mutex> lk(g.mutex);
-	return g.localActive;
+	return g_localActiveAtomic.load(std::memory_order_acquire);
 }
 
 std::string LocalClip() {
@@ -952,8 +1109,12 @@ std::string LocalClip() {
 }
 
 void SetLegs(bool on) {
+	if (g_legsAtomic.load(std::memory_order_relaxed) == on) return;
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
+	if (on && !g_mightHaveWork.load(std::memory_order_relaxed)) g.lastCurtime = g_MirvTime.curtime_get();
 	g.legsOn = on;
+	g_legsAtomic.store(on, std::memory_order_release);
+	RefreshMightHaveWork();
 }
 
 std::string LegsStatus() {
@@ -978,11 +1139,17 @@ void ClearPerformers() {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
 	g.performers.clear();
 	g.sceneRunning = false;
+	g_sceneRunningAtomic.store(false, std::memory_order_release);
+	RefreshMightHaveWork();
 }
 
 void SetPerformer(uint64_t steamId, int delayTicks, bool placedActor, const std::vector<Cue> &cues, int controllerSlot) {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
-	if (cues.empty()) { g.performers.erase(steamId); return; }
+	if (cues.empty()) {
+		g.performers.erase(steamId);
+		RefreshMightHaveWork();
+		return;
+	}
 	PerformerEntry e;
 	e.steamId = steamId;
 	e.controllerSlot = controllerSlot;
@@ -990,12 +1157,16 @@ void SetPerformer(uint64_t steamId, int delayTicks, bool placedActor, const std:
 	e.placedActor = placedActor;
 	e.cues = cues;
 	g.performers[steamId] = std::move(e);
+	RefreshMightHaveWork();
 }
 
 void SetSceneElapsed(double elapsedSec, bool running) {
+	if (!running && !g_sceneRunningAtomic.load(std::memory_order_relaxed)) return;
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
 	g.sceneElapsedSec = elapsedSec;
 	g.sceneRunning = running;
+	g_sceneRunningAtomic.store(running, std::memory_order_release);
+	RefreshMightHaveWork();
 }
 
 void SetPreview(const std::string &clipId, float speed, bool loop, float startTime, float duration) {
@@ -1008,12 +1179,14 @@ void SetPreview(const std::string &clipId, float speed, bool loop, float startTi
 	g.previewDuration = std::max(0.f, duration);
 	g.previewStartMs = GetTickCount64();
 	g.previewActive = !clipId.empty() && g.lib.Find(clipId) != nullptr;
+	RefreshMightHaveWork();
 }
 
 void StopPreview() {
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
 	g.previewActive = false;
 	g.previewClip.clear();
+	RefreshMightHaveWork();
 }
 
 void SetPreviewHold(double seconds) {
@@ -1071,6 +1244,7 @@ bool LoadCompanionForDemo(const std::string &demoName) {
 	g.companion = std::move(seq);
 	g.companionDemo = stem;
 	g.companionLoaded = true;
+	RefreshMightHaveWork();
 	if (MvmDebugLog_Active())
 		MvmDebugLog_LinefAlways("actoranim", "loaded demo companion %s (%zu actors)", WideToUtf8(path.wstring()).c_str(),
 		                        g.companion.actors.size());
@@ -1082,6 +1256,7 @@ void ClearCompanion() {
 	g.companionLoaded = false;
 	g.companionDemo.clear();
 	g.companion = CompanionSequence{};
+	RefreshMightHaveWork();
 }
 
 bool CompanionLoaded() {
@@ -1325,6 +1500,12 @@ void PoseActor(CEntityInstance *pawn, uint64_t key, const std::vector<Cue> *cues
 } // namespace
 
 void RunLateFrame(bool panelOpen) {
+	g.ranLateThisFrame = true;
+	g.postReassertCount = 0;
+	if (!g_mightHaveWork.load(std::memory_order_acquire) &&
+	    g_activeEntMask.load(std::memory_order_relaxed) == 0)
+		return;
+
 	std::lock_guard<std::recursive_mutex> lk(g.mutex);
 	++g.frame;
 	AdvanceClock();
@@ -1336,8 +1517,11 @@ void RunLateFrame(bool panelOpen) {
 	const bool needClips = needPreview || needLocal || needLivePerformers || (needDemoCompanion && !g.companion.actors.empty());
 
 	if (!needClips && !g.legsOn) {
-		std::lock_guard<std::mutex> tlk(g.targetMutex);
-		g.activeTargets.clear();
+		if (g_activeEntMask.load(std::memory_order_relaxed) != 0) {
+			std::lock_guard<std::mutex> tlk(g.targetMutex);
+			g.activeTargets.reset();
+			g_activeEntMask.store(0, std::memory_order_release);
+		}
 		return;
 	}
 	// Walking alone never waits for the pack: it starts when the worker has read it.
@@ -1351,7 +1535,7 @@ void RunLateFrame(bool panelOpen) {
 
 	if (g_dbgMod > 1 && int(g.frame % uint64_t(g_dbgMod)) != g_dbgK) return;
 
-	std::vector<ActiveTarget> nextTargets;
+	auto nextTargets = std::make_shared<std::vector<ActiveTarget>>();
 
 	// 1. 3D Animation Picker Preview (MapPlayerPreviewPanel)
 	if (needPreview) {
@@ -1393,7 +1577,7 @@ void RunLateFrame(bool panelOpen) {
 					at.applyRootXY = (!pc->hasRootMotion && pc->category != uint8_t(Category::Locomotion) && !psp.upperBodyOnly);
 					at.hideWeapon = false;
 					at.turn = g.previewTurn;
-					nextTargets.push_back(std::move(at));
+					nextTargets->push_back(std::move(at));
 				}
 			}
 		}
@@ -1402,7 +1586,7 @@ void RunLateFrame(bool panelOpen) {
 	// 2. You, then everyone else: the clip each one wears, and Alyx legs for those who walk.
 	const bool demo = InDemo();
 	CEntityInstance *const localPawn = demo && !needLocal ? nullptr : FindLocalPlayerPawn();
-	if (localPawn && (needLocal || g.legsOn)) PoseLocal(localPawn, nextTargets);
+	if (localPawn && (needLocal || g.legsOn)) PoseLocal(localPawn, *nextTargets);
 	if (needLivePerformers || needDemoCompanion || g.legsOn) {
 		// The scene's start is a tick of the server that recorded it. A demo counts its own ticks from where
 		// the recording began, but its clock is still the server's.
@@ -1438,23 +1622,53 @@ void RunLateFrame(bool panelOpen) {
 					break;
 				}
 			}
-			if (cues || g.legsOn) PoseActor(pawn, key, cues, elapsed, placed, nextTargets);
+			if (cues || g.legsOn) PoseActor(pawn, key, cues, elapsed, placed, *nextTargets);
 		}
 	}
+	RefreshMightHaveWork();
 	if ((g.frame % 600) == 0) {
 		for (auto it = g.walkers.begin(); it != g.walkers.end();)
 			it = g.frame - it->second.seenFrame > 600 ? g.walkers.erase(it) : std::next(it);
 	}
 	if (g.legsOn && MvmDebugLog_Active() && (g.frame % 60) == 0) MvmDebugLog_Linef("actoranim.legs", "%s", LegsStatus().c_str());
 
+	const uint64_t mask = ComputeEntMask(*nextTargets);
 	{
 		std::lock_guard<std::mutex> tlk(g.targetMutex);
 		++g.evalGen;
-		for (ActiveTarget &at : nextTargets) at.evalGen = g.evalGen;
+		for (ActiveTarget &at : *nextTargets) at.evalGen = g.evalGen;
 		g.activeTargets = nextTargets;
+		g_activeEntMask.store(mask, std::memory_order_release);
 	}
 
-	for (const ActiveTarget &at : nextTargets) {
+	for (const ActiveTarget &at : *nextTargets) {
+		InvalidateSkeletonAndWeaponChildren(at.ent);
+		if (!g_boneHookOk || at.hideWeapon) {
+			std::lock_guard<std::mutex> plk(g.poseMutex);
+			RestCache &rc = g.restByKey[at.cacheKey];
+			ApplyPoseToSkeletonInstance(at.ent, at, rc, /*forceWriteLocal=*/true);
+		}
+	}
+}
+
+void RunPostFrame(bool panelOpen) {
+	if (!g.ranLateThisFrame) {
+		RunLateFrame(panelOpen);
+		return;
+	}
+	++g.postReassertCount;
+	if (g_activeEntMask.load(std::memory_order_acquire) == 0) return;
+	// Call #1 fires at the tail of FRAME_RENDER_PASS immediately after RunLateFrame; only call #2+
+	// (SetupViewDone, after entity interpolation) needs re-assertion when the bone hook is installed.
+	if (g.postReassertCount == 1 && g_boneHookOk) return;
+
+	std::shared_ptr<const std::vector<ActiveTarget>> snap;
+	{
+		std::lock_guard<std::mutex> tlk(g.targetMutex);
+		snap = g.activeTargets;
+	}
+	if (!snap || snap->empty()) return;
+	for (const ActiveTarget &at : *snap) {
 		InvalidateSkeletonAndWeaponChildren(at.ent);
 		if (!g_boneHookOk || at.hideWeapon) {
 			std::lock_guard<std::mutex> plk(g.poseMutex);

@@ -12,10 +12,12 @@ R"HLSL(
 // is the same surface and the other one crosses an edge. (After J. Turanszki, "Improved normal
 // reconstruction from depth", wickedengine.net 2019, and atyuwen, "Accurate Normal Reconstruction
 // from Depth Buffer", atyuwen.github.io 2021.)
+// (`pixel` is the depth texel's centre, DepthTexelCenter, and the steps are whole depth texels: read
+// at frame pixels of a smaller depth, two of them were often the same texel and no side was straight.)
 float3 CoatingBaseNormal(float2 pixel,float depth,uint sample,float3 center,float3 fallback){
-    float3 tangent[2];
+    float3 tangent[2];float2 step=DepthTexelStep();
     [unroll]for(int a=0;a<2;++a){
-        float2 s=a?float2(0,1):float2(1,0);
+        float2 s=a?float2(0,step.y):float2(step.x,0);
         float2 l1=pixel-s,l2=pixel-2*s,r1=pixel+s,r2=pixel+2*s;
         bool left=all(l2>.5)&&all(l2<dimensions.xy-.5),right=all(r2>.5)&&all(r2<dimensions.xy-.5);
         float dl1=left?ReadSampleDepth(l1,sample):0,dl2=left?ReadSampleDepth(l2,sample):0;

@@ -15,7 +15,7 @@
 #include "UiInputGate.h"
 #include "Filmmaker/Input/Keybinds.h"
 #include "Filmmaker/Movie/CameraBridge.h"
-#include "Filmmaker/Onboarding/Onboarding.h" // Onboarding_BlocksClick: linear tutorial steps
+#include "Filmmaker/Onboarding/Onboarding.h" // Onboarding_ClickOnAssistant: Clappy's own clicks
 #include "Filmmaker/Ui/Host/NativeUiHost.h" // NativeUi_ConfigUp (wheel log)
 #include "Filmmaker/Ui/Host/UiInput.h"// the native UI takes presses on its panels and typing in its fields
 
@@ -46,8 +46,8 @@ static void GameClick() {
 // Raw wheel notches the director took from CS2 (WindowInputHooks_FilterRawInput), waiting for the
 // main thread. Signed: +1 per notch up, -1 per notch down. A legacy WM_MOUSEWHEEL for the same
 // physical notch cancels its raw copy, so a notch that arrives both ways is handled once.
-static std::atomic<bool> s_directorOwnsWheel{ false };
-static std::atomic<int> s_rawWheelNotches{ 0 };
+alignas(64) static std::atomic<bool> s_directorOwnsWheel{ false };
+alignas(64) static std::atomic<int> s_rawWheelNotches{ 0 };
 
 // Take one raw notch of this sign back (its legacy message is being handled instead).
 static bool CancelRawNotch(int sign) {
@@ -93,8 +93,13 @@ void WindowInputHooks_FilterRawInput(RAWINPUT* raw) {
 }
 
 void WindowInputHooks_MainThreadFrame(bool directorOwnsWheel) {
-	s_directorOwnsWheel.store(directorOwnsWheel, std::memory_order_relaxed);
-	int notches = s_rawWheelNotches.exchange(0);
+	// Keep the ReShade overlay gate cache refreshed on the main thread (never in WndProc).
+	Filmmaker::UiInputGate_MainThreadFrame();
+	if (s_directorOwnsWheel.load(std::memory_order_relaxed) != directorOwnsWheel)
+		s_directorOwnsWheel.store(directorOwnsWheel, std::memory_order_relaxed);
+	if (s_rawWheelNotches.load(std::memory_order_relaxed) == 0)
+		return;
+	int notches = s_rawWheelNotches.exchange(0, std::memory_order_acq_rel);
 	if (!notches || !directorOwnsWheel) return;
 	// A mouse button held = a look-around drag: the notch is the game's wherever CS2 parked the
 	// pointer, so it goes in without a position (MovieMode::OnMouseWheel).
@@ -117,31 +122,15 @@ AfxUiCursorProbe g_UiCursorProbe;
 // A press went to the UI as a click-to-UI-mode click (MovieInput_OnUiClick): its release
 // follows it to the panel even though UI mode only switches on with the next frame.
 static bool s_uiClickHeld = false, s_uiRightClickHeld = false;
-// Clippy's onboarding: a press outside the zones a locked step allows is swallowed, and so is its
-// release, even if the lock changes in between (Filmmaker::Onboarding_BlocksClick).
-static bool s_onboardingSwallowL = false, s_onboardingSwallowR = false;
-static bool OnboardingGateClick(HWND hwnd, UINT uMsg, LPARAM lParam) {
-	const bool left = uMsg == WM_LBUTTONDOWN || uMsg == WM_LBUTTONUP;
-	bool& held = left ? s_onboardingSwallowL : s_onboardingSwallowR;
-	if (uMsg == WM_LBUTTONUP || uMsg == WM_RBUTTONUP) {
-		if (!held) return false;
-		held = false;
-		return true;
-	}
-	RECT rc{};
-	if (!GetClientRect(hwnd, &rc)) return false;
-	if (!Filmmaker::Onboarding_BlocksClick((short)LOWORD(lParam), (short)HIWORD(lParam), rc.right, rc.bottom)) return false;
-	held = true;
-	return true;
-}
-// A press on Clippy goes to Panorama only (Filmmaker::Onboarding_ClickOnAssistant). In game mode
+// A press on Clappy, the tour's guide, goes to Panorama only (Filmmaker::Onboarding_ClickOnAssistant). In game mode
 // the mouse is handed back to the UI first, so the bubble's button gets the click.
 static bool OnboardingAssistantPress(HWND hwnd, LPARAM lParam) {
-	RECT rc{};
-	if (!GetClientRect(hwnd, &rc)) return false;
-	if (!Filmmaker::Onboarding_ClickOnAssistant((short)LOWORD(lParam), (short)HIWORD(lParam), rc.right, rc.bottom)) return false;
+	(void)hwnd;
+	int clientW = 0, clientH = 0;
+	if (!Filmmaker::WindowResize_GetClientSize(clientW, clientH)) return false;
+	if (!Filmmaker::Onboarding_ClickOnAssistant((short)LOWORD(lParam), (short)HIWORD(lParam), clientW, clientH)) return false;
 	// For this click only: SetFree would switch click-to-capture off for good.
-	Filmmaker::MouseCapture_ReleaseForUi("click on Clippy");
+	Filmmaker::MouseCapture_ReleaseForUi("click on Clappy");
 	return true;
 }
 AfxClientRectOverride g_AfxClientRectOverride;
@@ -175,12 +164,83 @@ bool IsResizeHitTest(LPARAM lParam) {
 	}
 }
 
+HCURSOR CachedArrowCursor() {
+	static const HCURSOR s_arrow = LoadCursor(nullptr, IDC_ARROW);
+	return s_arrow;
+}
+
 bool IsResizeCursor(HCURSOR cursor) {
-	return cursor == LoadCursor(nullptr, IDC_SIZEWE)
-		|| cursor == LoadCursor(nullptr, IDC_SIZENS)
-		|| cursor == LoadCursor(nullptr, IDC_SIZENWSE)
-		|| cursor == LoadCursor(nullptr, IDC_SIZENESW)
-		|| cursor == LoadCursor(nullptr, IDC_SIZEALL);
+	if (!cursor) return false;
+	static const HCURSOR s_we   = LoadCursor(nullptr, IDC_SIZEWE);
+	static const HCURSOR s_ns   = LoadCursor(nullptr, IDC_SIZENS);
+	static const HCURSOR s_nwse = LoadCursor(nullptr, IDC_SIZENWSE);
+	static const HCURSOR s_nesw = LoadCursor(nullptr, IDC_SIZENESW);
+	static const HCURSOR s_all  = LoadCursor(nullptr, IDC_SIZEALL);
+	return cursor == s_we || cursor == s_ns || cursor == s_nwse || cursor == s_nesw || cursor == s_all;
+}
+
+bool IsWindowResizeMessage(UINT uMsg) {
+	switch (uMsg) {
+	case WM_ACTIVATEAPP: case WM_ACTIVATE: case WM_ENTERSIZEMOVE: case WM_SYSCOMMAND:
+	case WM_SIZING: case WM_WINDOWPOSCHANGING: case WM_SIZE: case WM_MOVING:
+	case WM_MOVE: case WM_EXITSIZEMOVE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool IsEasterEggsMessage(UINT uMsg) {
+	switch (uMsg) {
+	case WM_KEYDOWN: case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MOUSEWHEEL: case WM_CHAR:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool IsSnakeMessage(UINT uMsg) {
+	return uMsg == WM_KEYDOWN || uMsg == WM_KEYUP || uMsg == WM_SYSKEYDOWN;
+}
+
+bool IsOsuMessage(UINT uMsg) {
+	switch (uMsg) {
+	case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_CHAR:
+	case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_LBUTTONUP:
+	case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: case WM_RBUTTONUP:
+	case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MOUSEWHEEL:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool IsForeignUiGatedMessage(UINT uMsg) {
+	switch (uMsg) {
+	case WM_KEYDOWN: case WM_KEYUP: case WM_CHAR: case WM_MOUSEWHEEL:
+	case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+	case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
+	case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
+	case WM_MOUSEMOVE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool IsNativeUiMessage(UINT uMsg) {
+	switch (uMsg) {
+	case WM_KILLFOCUS: case WM_ACTIVATEAPP: case WM_SETFOCUS:
+	case WM_SETCURSOR: case WM_MOUSEMOVE:
+	case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_LBUTTONUP:
+	case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: case WM_RBUTTONUP:
+	case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: case WM_MBUTTONUP:
+	case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+	case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP: case WM_CHAR:
+		return true;
+	default:
+		return false;
+	}
 }
 }
 
@@ -197,6 +257,9 @@ BOOL WINAPI new_GetClientRect(
 	__out LPRECT lpRect
 )
 {
+	if (!g_AfxClientRectOverride.active)
+		return GetClientRect(hWnd, lpRect);
+
 	BOOL result = GetClientRect(hWnd, lpRect);
 
 	// Only the GAME window is ever lied to about, and only while the render-resolution override
@@ -207,7 +270,6 @@ BOOL WINAPI new_GetClientRect(
 	const bool windowMatches = hWnd
 		&& (g_UiCursorProbe.hwnd == nullptr || hWnd == g_UiCursorProbe.hwnd);
 	if (result && lpRect
-		&& g_AfxClientRectOverride.active
 		&& g_AfxClientRectOverride.width > 0 && g_AfxClientRectOverride.height > 0
 		&& windowMatches)
 	{
@@ -225,23 +287,32 @@ LRESULT CALLBACK new_Afx_WindowProc(
 	__in LPARAM lParam
 )
 {
-	g_UiCursorProbe.hwnd = hwnd;
+	if (g_UiCursorProbe.hwnd != hwnd)
+		g_UiCursorProbe.hwnd = hwnd;
 
 	// Free window resizing + the size/aspect readout. OBSERVES ONLY -- it never consumes a message,
 	// so it cannot change what the game sees, and it must run before the switch below because the
 	// resize messages arrive from inside Windows' modal resize loop (where the game's own frame
 	// loop is parked and nothing else of ours runs). See Filmmaker/Window/WindowResize.h.
-	Filmmaker::WindowResize_OnWindowMessage(hwnd, uMsg, (unsigned long long)wParam, (long long)lParam);
+	static HWND s_resizeHwnd = nullptr;
+	if (s_resizeHwnd != hwnd || IsWindowResizeMessage(uMsg)) {
+		s_resizeHwnd = hwnd;
+		Filmmaker::WindowResize_OnWindowMessage(hwnd, uMsg, (unsigned long long)wParam, (long long)lParam);
+	}
 	// Easter eggs: Konami detector, Clippy's idle timer, sparkle click bursts. Observe only.
-	Filmmaker::EasterEggs_OnWindowMessage(uMsg, (unsigned long long)wParam);
-	// The osu easter egg owns the keyboard and mouse buttons while it is open: nothing it uses may
-	// reach the demo (or the free cam) underneath.
-	// Long-render Snake: arrows / W A S D / Esc are its own while the board is up.
-	if (Filmmaker::Snake_OnWindowMessage(uMsg, (unsigned long long)wParam))
-		return 0;
-	if (Filmmaker::Osu_OnWindowMessage(uMsg, (unsigned long long)wParam, (long long)lParam))
-		return 0;
-	if (uMsg == WM_SETCURSOR && Filmmaker::Osu_HidesOsCursor() && LOWORD(lParam) == HTCLIENT) {
+	if (IsEasterEggsMessage(uMsg))
+		Filmmaker::EasterEggs_OnWindowMessage(uMsg, (unsigned long long)wParam);
+	// The osu easter egg owns the keyboard and mouse buttons while it is open, and long-render Snake
+	// its arrows / W A S D: nothing they use may reach the demo (or the free cam) underneath. Escape
+	// is not theirs (below), and neither is anything typed into the console or a text field.
+	if (IsOsuMessage(uMsg) && (Filmmaker::Snake_Active() || Filmmaker::Osu_Active())
+		&& !Filmmaker::EasterEggs_KeyboardElsewhere()) {
+		if (IsSnakeMessage(uMsg) && Filmmaker::Snake_OnWindowMessage(uMsg, (unsigned long long)wParam))
+			return 0;
+		if (Filmmaker::Osu_OnWindowMessage(uMsg, (unsigned long long)wParam, (long long)lParam))
+			return 0;
+	}
+	if (uMsg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT && Filmmaker::Osu_HidesOsCursor()) {
 		SetCursor(nullptr); // the game draws its own cursor
 		return 1;
 	}
@@ -257,45 +328,69 @@ LRESULT CALLBACK new_Afx_WindowProc(
 		g_UiCursorProbe.lmb = g_UiCursorProbe.rmb = false;
 		g_UiCursorProbe.seq++;
 		Filmmaker::MouseCapture_OnActivate(false);
+		Filmmaker::MovieInput_FocusLost();
 		g_MirvInputEx.m_MirvInput->Supply_Focus(false);
 		if (Filmmaker::MvmDebugLog_Active())
 			Filmmaker::MvmDebugLog_Linef("input.capture", "focus/cancel msg=%u: cleared button state", uMsg);
 	}
+
+	// Query IGameUIService::Con_IsVisible() at most once per message and only for messages that
+	// consult the foreign-UI gate, native UI, or director key handler.
+	bool consoleChecked = false;
+	bool consoleOpen = false;
+	auto getConsoleOpen = [&]() -> bool {
+		if (!consoleChecked) {
+			consoleOpen = g_pGameUIService && g_pGameUIService->Con_IsVisible();
+			consoleChecked = true;
+		}
+		return consoleOpen;
+	};
 
 	// While a foreign UI owns the screen (CS2's pause menu, the ReShade overlay), EVERY
 	// filmmaker input tap below stands down: no wheel camera-mode cycle, no Space pause
 	// toggle, no click player-switching, no director hotkeys, no MirvInput free-cam look.
 	// Input passes straight through; the menu/overlay handles it itself. See UiInputGate.h.
 	if (uMsg == WM_MOUSEWHEEL && Filmmaker::MvmDebugLog_Active())
-		Filmmaker::MvmDebugLog_Linef("config.input", "wheel delta=%d gated=%d config=%d", GET_WHEEL_DELTA_WPARAM(wParam), int(Filmmaker::UiInputGate_Active()), int(Filmmaker::NativeUi_ConfigUp()));
-	if (uMsg == WM_KEYDOWN)
+		Filmmaker::MvmDebugLog_Linef("config.input", "wheel delta=%d gated=%d config=%d", GET_WHEEL_DELTA_WPARAM(wParam), int(Filmmaker::UiInputGate_ForeignUiOpen(getConsoleOpen())), int(Filmmaker::NativeUi_ConfigUp()));
+	if (uMsg == WM_KEYDOWN) {
 		Filmmaker::UiInputGate_OnKeyDown((unsigned)wParam, (long long)lParam);
-	// The settings page is waiting for the key of a shortcut being rebound. Ahead of the menu
-	// gate, because that page is CS2's own menu, where every other director key stands down.
-	if (uMsg == WM_KEYDOWN && Filmmaker::Keybinds_OnKeyDown((int)wParam))
-		return 0;
-	switch (uMsg) {
-	case WM_KEYDOWN: case WM_KEYUP: case WM_CHAR: case WM_MOUSEWHEEL:
-	case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
-	case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
-	case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
-	case WM_MOUSEMOVE:
-		if (Filmmaker::UiInputGate_Active())
+		// The settings page is waiting for the key of a shortcut being rebound. Ahead of the menu
+		// gate, because that page is CS2's own menu, where every other director key stands down.
+		if (Filmmaker::Keybinds_OnKeyDown((int)wParam))
+			return 0;
+	}
+	// Escape ends an easter egg, or Clappy's tour, and goes no further: not to CS2's Esc menu and not
+	// to our UI. With neither up it is untouched, and it stays with whatever else has the keyboard.
+	if (wParam == VK_ESCAPE && (uMsg == WM_KEYDOWN || uMsg == WM_KEYUP)) {
+		const bool repeat = uMsg == WM_KEYDOWN && (lParam & (1 << 30)) != 0;
+		const bool elsewhere = Filmmaker::EasterEggs_KeyboardElsewhere();
+		if (Filmmaker::EasterEggs_OnEscape(uMsg, repeat, elsewhere)
+			|| Filmmaker::Onboarding_OnEscape(uMsg, repeat, elsewhere))
+			return 0;
+	}
+	if (IsForeignUiGatedMessage(uMsg)) {
+		if (Filmmaker::UiInputGate_ForeignUiOpen(getConsoleOpen()))
 			return PassToGame(hwnd, uMsg, wParam, lParam);
-		break;
-	default:
-		break;
 	}
 
 	// The native UI (Filmmaker/Ui/Host/UiInput.h): a press on one of its panels, the wheel over one,
 	// and typing while one of its fields is active are its alone. Everything else goes on below
 	// unchanged, so the game picture keeps the free cam, player clicks and director hotkeys.
 	{
-		const bool consoleOpen = g_pGameUIService && g_pGameUIService->Con_IsVisible();
-		long long nativeResult = 0;
-		if (Filmmaker::NativeUiInput_OnWindowMessage(hwnd, uMsg, (unsigned long long)wParam, (long long)lParam, consoleOpen,
-				nativeResult))
-			return (LRESULT)nativeResult;
+		static HWND s_nativeUiHwnd = nullptr;
+		const bool needNativeUi = (s_nativeUiHwnd != hwnd)
+			|| (IsNativeUiMessage(uMsg)
+				&& (Filmmaker::NativeUiInput_Visible()
+					|| (uMsg != WM_MOUSEMOVE && uMsg != WM_SETCURSOR && uMsg != WM_MOUSEWHEEL
+						&& uMsg != WM_MOUSEHWHEEL && uMsg != WM_KEYDOWN && uMsg != WM_SYSKEYDOWN
+						&& uMsg != WM_CHAR)));
+		if (needNativeUi) {
+			s_nativeUiHwnd = hwnd;
+			long long nativeResult = 0;
+			if (Filmmaker::NativeUiInput_OnWindowMessage(hwnd, uMsg, (unsigned long long)wParam, (long long)lParam,
+					getConsoleOpen(), nativeResult))
+				return (LRESULT)nativeResult;
+		}
 	}
 
 	switch(uMsg)
@@ -304,7 +399,7 @@ LRESULT CALLBACK new_Afx_WindowProc(
 		// CS2's relative-input path can immediately reinstall its invisible cursor after
 		// the UI has released the mouse. Keep the normal arrow while the mouse is the UI's.
 		if (!IsResizeHitTest(lParam) && Filmmaker::MouseCapture_IsFree()) {
-			SetCursor(LoadCursor(nullptr, IDC_ARROW));
+			SetCursor(CachedArrowCursor());
 			return 1;
 		}
 		// STEERING A CAMERA WITH THE MOUSE (free cam, third-person orbit): no cursor. While
@@ -333,7 +428,7 @@ LRESULT CALLBACK new_Afx_WindowProc(
 		// Typing in CS2's console is not a director key: Space there toggled the demo (user report
 		// 2026-10-13). The release still goes through below so held-key state stays balanced.
 		Filmmaker::Takes::NoteKeyRepeat(0 != (lParam & (1LL << 30))); // F6 / F7 act once per press
-		if(!(g_pGameUIService && g_pGameUIService->Con_IsVisible()) && Filmmaker::MovieInput_OnKey((int)wParam, true))
+		if(!getConsoleOpen() && Filmmaker::MovieInput_OnKey((int)wParam, true))
 			return 0;
 		if(g_MirvInputEx.m_MirvInput->Supply_KeyEvent(MirvInput::KS_DOWN, (WPARAM)Filmmaker::Keybinds_FreeCamKey((int)wParam), lParam))
 			return 0;
@@ -367,11 +462,8 @@ LRESULT CALLBACK new_Afx_WindowProc(
 			return 0;
 		break;
 	case WM_LBUTTONDOWN:
-		// Clippy's onboarding is linear: a click outside the lit control and his bubble does
-		// nothing at all, and neither does its release (OnboardingGateClick).
-		if (OnboardingGateClick(hwnd, uMsg, lParam)) return 0;
 		g_UiCursorProbe.lmb = true; g_UiCursorProbe.x = (short)LOWORD(lParam); g_UiCursorProbe.y = (short)HIWORD(lParam); g_UiCursorProbe.seq++;
-		// On Clippy: Panorama's alone, press and release (the release rides s_uiClickHeld).
+		// On Clappy: Panorama's alone, press and release (the release rides s_uiClickHeld).
 		if (OnboardingAssistantPress(hwnd, lParam)) { s_uiClickHeld = true; break; }
 		// GAME mode, and the click is on our UI: switch to UI mode and let the
 		// panel have the click (press AND release) instead of the camera grabbing the mouse.
@@ -385,14 +477,12 @@ LRESULT CALLBACK new_Afx_WindowProc(
 		break;
 	case WM_LBUTTONUP:
 		// s_gameHeld: everyone still hears of the release, and the game gets it as well.
-		if (OnboardingGateClick(hwnd, uMsg, lParam) && !s_gameHeld[0]) return 0;
 		g_UiCursorProbe.lmb = false; g_UiCursorProbe.x = (short)LOWORD(lParam); g_UiCursorProbe.y = (short)HIWORD(lParam); g_UiCursorProbe.seq++;
 		if (s_uiClickHeld) { s_uiClickHeld = false; break; } // the release of a click-to-UI-mode press
 		if(Filmmaker::MovieInput_OnMouseButton(0, false, (short)LOWORD(lParam), (short)HIWORD(lParam)) && !s_gameHeld[0]) return 0;
 		if (g_MirvInputEx.m_MirvInput->Supply_MouseEvent(uMsg, wParam, lParam) && !s_gameHeld[0]) return 0;
 		break;
 	case WM_RBUTTONDOWN:
-		if (OnboardingGateClick(hwnd, uMsg, lParam)) return 0;
 		g_UiCursorProbe.rmb = true; g_UiCursorProbe.x = (short)LOWORD(lParam); g_UiCursorProbe.y = (short)HIWORD(lParam); g_UiCursorProbe.seq++;
 		if (Filmmaker::MovieInput_OnUiClick(1, (short)LOWORD(lParam), (short)HIWORD(lParam))) {
 			s_uiRightClickHeld = true;
@@ -403,7 +493,6 @@ LRESULT CALLBACK new_Afx_WindowProc(
 		GameClick();
 		break;
 	case WM_RBUTTONUP:
-		if (OnboardingGateClick(hwnd, uMsg, lParam) && !s_gameHeld[1]) return 0;
 		g_UiCursorProbe.rmb = false; g_UiCursorProbe.x = (short)LOWORD(lParam); g_UiCursorProbe.y = (short)HIWORD(lParam); g_UiCursorProbe.seq++;
 		if (s_uiRightClickHeld) { s_uiRightClickHeld = false; break; }
 		if(Filmmaker::MovieInput_OnMouseButton(1, false, (short)LOWORD(lParam), (short)HIWORD(lParam)) && !s_gameHeld[1]) return 0;
@@ -510,7 +599,7 @@ BOOL WINAPI new_SetCursorPos(
 	//
 	// UiInputGate_Active covers the ReShade overlay / CS2 pause menu: the engine's re-centre
 	// warps fighting the overlay's pointer is the "two mouses on my screen" symptom.
-	if (Filmmaker::LiveFxMenu_WantsGameMouseReleased() || Filmmaker::MouseCapture_IsFree()
+	if (Filmmaker::MouseCapture_IsFree() || Filmmaker::LiveFxMenu_WantsGameMouseReleased()
 		|| Filmmaker::UiInputGate_Active())
 		return TRUE;
 
@@ -523,13 +612,13 @@ HCURSOR WINAPI new_SetCursor(__in_opt HCURSOR hCursor)
 {
 	// Same rule as WM_SETCURSOR: the engine re-shows its arrow while spectating; not while steering.
 	if (MouseSteeredCamera() && !IsResizeCursor(hCursor)) return SetCursor(nullptr);
-	const bool releaseMouse = Filmmaker::LiveFxMenu_WantsGameMouseReleased()
-		|| Filmmaker::MouseCapture_IsFree();
+	const bool releaseMouse = Filmmaker::MouseCapture_IsFree()
+		|| Filmmaker::LiveFxMenu_WantsGameMouseReleased();
 	if (Filmmaker::MvmDebugLog_Active())
 		Filmmaker::MvmDebugLog_Linef("input.capture", "SetCursor cursor=%p free=%d liveUi=%d",
 			hCursor, Filmmaker::MouseCapture_IsFree() ? 1 : 0,
 			Filmmaker::LiveFxMenu_WantsGameMouseReleased() ? 1 : 0);
-	return SetCursor(releaseMouse && !IsResizeCursor(hCursor) ? LoadCursor(nullptr, IDC_ARROW) : hCursor);
+	return SetCursor(releaseMouse && !IsResizeCursor(hCursor) ? CachedArrowCursor() : hCursor);
 }
 
 int WINAPI new_ShowCursor(BOOL bShow)
@@ -557,7 +646,7 @@ HWND WINAPI new_SetCapture(__in HWND hWnd)
 	// SDL/CS2 may try to reacquire the gameplay capture immediately after a click or
 	// activation. In free-mouse mode, report success without installing that capture;
 	// the main-thread release pass is still kept as a second line of defence.
-	if (Filmmaker::LiveFxMenu_WantsGameMouseReleased() || Filmmaker::MouseCapture_IsFree()
+	if (Filmmaker::MouseCapture_IsFree() || Filmmaker::LiveFxMenu_WantsGameMouseReleased()
 		|| Filmmaker::UiInputGate_Active())
 		return hWnd;
 	return SetCapture(hWnd);
@@ -593,7 +682,7 @@ BOOL WINAPI new_ClipCursor(__in_opt const RECT* lpRect)
 
 	// Returning success prevents CS2 from re-clipping the desktop cursor between
 	// main-thread release passes.
-	if (Filmmaker::LiveFxMenu_WantsGameMouseReleased() || Filmmaker::MouseCapture_IsFree()
+	if (Filmmaker::MouseCapture_IsFree() || Filmmaker::LiveFxMenu_WantsGameMouseReleased()
 		|| Filmmaker::UiInputGate_Active())
 		return TRUE;
 	return ClipCursor(lpRect);

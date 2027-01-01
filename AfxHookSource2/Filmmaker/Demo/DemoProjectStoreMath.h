@@ -153,19 +153,22 @@ inline std::wstring AllocateFolderName(const ProjectIndex& index, ProjectGame ga
 	return candidate;
 }
 
-inline void UpsertIndexEntry(ProjectIndex& index, ProjectGame game, const std::wstring& demoPath,
+inline bool UpsertIndexEntry(ProjectIndex& index, ProjectGame game, const std::wstring& demoPath,
 	const std::wstring& folderName) {
 	if (ProjectIndexEntry* existing = FindIndexEntry(index, demoPath)) {
+		if (existing->game == game && existing->folderName == folderName && existing->demoPath == demoPath)
+			return false;
 		existing->game = game;
 		existing->folderName = folderName;
 		existing->demoPath = demoPath;
-		return;
+		return true;
 	}
 	ProjectIndexEntry entry;
 	entry.demoPath = demoPath;
 	entry.game = game;
 	entry.folderName = folderName;
 	index.entries.push_back(std::move(entry));
+	return true;
 }
 
 inline ProjectRenamePlan PlanDemoRename(const ProjectIndex& index, ProjectGame game,

@@ -7,12 +7,16 @@
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
 #include "../Movie/CameraBridge.h"
+#include "../Render/PostPassShared.h"
+#include "../World/WorldTransient.h"
 #include "../../MirvTime.h"
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <mutex>
 #include <vector>
@@ -32,14 +36,33 @@ std::vector<LensRain::Drop> g_shared; // the latest drops, for the render thread
 float g_sharedAspect = 16.0f / 9.0f;
 float g_sharedSize = 0.7f, g_sharedTrails = 0.3f, g_sharedRefraction = 0.75f, g_sharedBlur = 0.48f;
 float g_sharedVisibility = 1.0f;
+std::atomic<bool> g_hasActiveWater{ false };
 
 LensRain::Sim g_sim;
 bool g_havePose = false;
 double g_prevOrigin[3] = {}, g_prevAngles[3] = {};
 double g_prevTime = 0;
 bool g_prevWasDemo = false;
-bool g_clearRequested = false;
+std::atomic<bool> g_clearRequested{ false };
 bool g_wasOn = false;
+
+bool ComputeHasActiveWaterLocked() {
+	const auto onScreen = [](float x, float y, float pad) {
+		const float padX = pad / g_sharedAspect;
+		return x >= -padX && x <= 1 + padX && y >= -pad && y <= 1 + pad;
+	};
+	for (const auto& drop : g_shared) {
+		const float pad = (std::max)(0.005f, 1.6f * LensRain::VisualRadius(drop, g_sharedSize));
+		if (LensRain::Opacity(drop) > 0.001f && onScreen(drop.x, drop.y, pad)) return true;
+		const auto path = LensRain::VisibleRunoff(drop, g_sharedTrails);
+		if (path.count < 2) continue;
+		for (int i = 0; i < path.count; ++i) {
+			const auto& point = path.points[i];
+			if (point.coverage > 0.001f && onScreen(point.x, point.y, pad)) return true;
+		}
+	}
+	return false;
+}
 
 double WallSeconds() {
 	return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -212,11 +235,10 @@ struct Gpu {
 	ComPtr<ID3D11RasterizerState> raster;
 	ComPtr<ID3D11DepthStencilState> noDepth;
 	ComPtr<ID3D11BlendState> blend;
-	// A mipmapped copy of the frame the drops look through.
-	ComPtr<ID3D11Texture2D> copy;
-	ComPtr<ID3D11ShaderResourceView> copySrv;
-	UINT cw = 0, ch = 0, levels = 0;
-	DXGI_FORMAT cFormat = DXGI_FORMAT_UNKNOWN, cTypeless = DXGI_FORMAT_UNKNOWN;
+	// Reusable render-thread scratch buffers (zero per-frame heap allocations).
+	std::vector<LensRain::Drop> scratchDrops;
+	std::vector<Constants::Water> scratchWater;
+	std::vector<F4> scratchPoints;
 	unsigned frames = 0;
 } g;
 
@@ -240,24 +262,15 @@ ComPtr<ID3DBlob> CompileStage(const char* entry, const char* profile) {
 	return code;
 }
 
-DXGI_FORMAT TypedFrom(DXGI_FORMAT f) {
-	switch (f) {
-	case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
-	case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
-	case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
-	case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-	default:                                return f;
-	}
-}
-
 bool CreateObjects(const Compiled& c) {
 	if (!c.vs || !c.ps) return false;
 	if (FAILED(g.device->CreateVertexShader(c.vs->GetBufferPointer(), c.vs->GetBufferSize(), nullptr, &g.vs))) return false;
 	if (FAILED(g.device->CreatePixelShader(c.ps->GetBufferPointer(), c.ps->GetBufferSize(), nullptr, &g.ps))) return false;
 	D3D11_BUFFER_DESC bd{};
 	bd.ByteWidth = sizeof(Constants);
-	bd.Usage = D3D11_USAGE_DEFAULT;
+	bd.Usage = D3D11_USAGE_DYNAMIC;
 	bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 	if (FAILED(g.device->CreateBuffer(&bd, nullptr, &g.cb))) return false;
 	D3D11_SAMPLER_DESC sd{};
 	sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -311,30 +324,6 @@ bool PumpDevice() {
 	return true;
 }
 
-// The scene copy: the target's size and format, with a full mip chain for the out-of-focus look.
-bool EnsureCopy(const D3D11_TEXTURE2D_DESC& td, DXGI_FORMAT typed) {
-	if (g.copy && g.cw == td.Width && g.ch == td.Height && g.cFormat == typed && g.cTypeless == td.Format) return true;
-	g.copy.Reset(); g.copySrv.Reset();
-	UINT levels = 1;
-	for (UINT s = (std::max)(td.Width, td.Height); s > 1; s >>= 1) ++levels;
-	levels = (std::min)(levels, 9u);
-	D3D11_TEXTURE2D_DESC d{};
-	d.Width = td.Width; d.Height = td.Height; d.MipLevels = levels; d.ArraySize = 1;
-	d.Format = td.Format; // copies need the same format family; views name the typed one
-	d.SampleDesc.Count = 1;
-	d.Usage = D3D11_USAGE_DEFAULT;
-	d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-	d.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
-	if (FAILED(g.device->CreateTexture2D(&d, nullptr, &g.copy))) return false;
-	D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
-	sv.Format = typed;
-	sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-	sv.Texture2D.MipLevels = levels;
-	if (FAILED(g.device->CreateShaderResourceView(g.copy.Get(), &sv, &g.copySrv))) { g.copy.Reset(); return false; }
-	g.cw = td.Width; g.ch = td.Height; g.levels = levels; g.cFormat = typed; g.cTypeless = td.Format;
-	return true;
-}
-
 } // namespace
 
 // ================================================================================================
@@ -342,33 +331,40 @@ bool EnsureCopy(const D3D11_TEXTURE2D_DESC& td, DXGI_FORMAT typed) {
 // ================================================================================================
 
 void LensRain_Clear() {
-	std::lock_guard<std::mutex> lock(g_mutex);
-	g_clearRequested = true;
+	g_clearRequested.store(true, std::memory_order_release);
 }
 
 void LensRain_RunMainThreadFrame(float rainIntensity) {
+	if (!g_wasOn && !g_clearRequested.load(std::memory_order_acquire) &&
+		(!(rainIntensity > 0.0f) || (!LensFx_RainOn() && !WorldTransient::detail::hasAnyFields.load(std::memory_order_acquire)))) {
+		return;
+	}
 	const Lens::Values L = LensFx_GetKeyed();
 	const bool enabled = L[Lens::RainOn] > 0.5f;
 	const bool on = enabled && rainIntensity > 0;
 	const bool transition = g_wasOn != on;
 	g_wasOn = on;
-	bool clear;
-	float aspect;
+	const bool clear = g_clearRequested.exchange(false, std::memory_order_acq_rel);
+	float aspect = 16.0f / 9.0f;
+	if (!on) {
+		if (transition || clear) {
+			g_sim.Reset();
+			std::lock_guard<std::mutex> lock(g_mutex);
+			g_shared.clear();
+			g_hasActiveWater.store(false, std::memory_order_release);
+		}
+		g_havePose = false;
+		if (transition && MvmDebugLog_Active())
+			MvmDebugLog_LinefAlways("lens.rain", "inactive: toggle=%d intensity=%.3f", enabled, rainIntensity);
+		return;
+	}
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);
-		clear = g_clearRequested;
-		g_clearRequested = false;
 		aspect = g_sharedAspect;
-		if (!on) g_shared.clear();
 	}
-	if (!on || clear) {
-		if (transition || clear) g_sim.Reset();
+	if (clear) {
+		g_sim.Reset();
 		g_havePose = false;
-		if (!on) {
-			if (transition && MvmDebugLog_Active())
-				MvmDebugLog_LinefAlways("lens.rain", "inactive: toggle=%d intensity=%.3f", enabled, rainIntensity);
-			return;
-		}
 	}
 
 	double origin[3] = {}, angles[3] = {}, fov = 90;
@@ -424,25 +420,11 @@ void LensRain_RunMainThreadFrame(float rainIntensity) {
 	g_sharedRefraction = L[Lens::RainRefraction];
 	g_sharedBlur = L[Lens::RainBlur];
 	g_sharedVisibility = L[Lens::RainVisibility];
+	g_hasActiveWater.store(ComputeHasActiveWaterLocked(), std::memory_order_release);
 }
 
 bool LensRain_Active() {
-	std::lock_guard<std::mutex> lock(g_mutex);
-	const auto onScreen = [](float x, float y, float pad) {
-		const float padX = pad / g_sharedAspect;
-		return x >= -padX && x <= 1 + padX && y >= -pad && y <= 1 + pad;
-	};
-	for (const auto& drop : g_shared) {
-		const float pad = (std::max)(0.005f, 1.6f * LensRain::VisualRadius(drop, g_sharedSize));
-		if (LensRain::Opacity(drop) > 0.001f && onScreen(drop.x, drop.y, pad)) return true;
-		const auto path = LensRain::VisibleRunoff(drop, g_sharedTrails);
-		if (path.count < 2) continue;
-		for (int i = 0; i < path.count; ++i) {
-			const auto& point = path.points[i];
-			if (point.coverage > 0.001f && onScreen(point.x, point.y, pad)) return true;
-		}
-	}
-	return false;
+	return g_hasActiveWater.load(std::memory_order_acquire);
 }
 
 // ================================================================================================
@@ -461,13 +443,13 @@ void LensRain_EndDevice() {
 }
 
 bool LensRain_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target, bool preview, bool scoped) {
-	std::vector<LensRain::Drop> drops;
+	if (!g_hasActiveWater.load(std::memory_order_acquire)) return false;
 	float size, trails, refraction, blur, visibility;
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);
 		visibility = g_sharedVisibility;
 		if (g_shared.empty()) return false;
-		drops = g_shared;
+		g.scratchDrops = g_shared;
 		size = g_sharedSize;
 		trails = g_sharedTrails;
 		refraction = g_sharedRefraction;
@@ -477,72 +459,76 @@ bool LensRain_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* tar
 	constexpr float black[4] = { 0, 0, 0, 1 };
 	if (!PumpDevice()) return false;
 
-	ComPtr<ID3D11Resource> res;
-	target->GetResource(&res);
 	ComPtr<ID3D11Texture2D> tex;
-	if (!res || FAILED(res.As(&tex))) return false;
 	D3D11_TEXTURE2D_DESC td{};
-	tex->GetDesc(&td);
+	DXGI_FORMAT typed = DXGI_FORMAT_UNKNOWN;
+	if (!PostPassShared::ResolveTargetInfo(target, &tex, td, typed) || !tex) return false;
 	if (td.ArraySize != 1 || td.Width < 16 || td.Height < 16) return false;
-	D3D11_RENDER_TARGET_VIEW_DESC rv{};
-	target->GetDesc(&rv);
-	const DXGI_FORMAT typed = rv.Format != DXGI_FORMAT_UNKNOWN ? rv.Format : TypedFrom(td.Format);
-	if (!EnsureCopy(td, typed)) return false;
 	const float aspect = (float)td.Width / (float)td.Height;
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);
 		g_sharedAspect = aspect;
 	}
 
-	Constants k{};
-	k.info = { aspect, (float)td.Height, (float)g.levels, scoped ? 1.0f : 0.0f };
-	k.look = { refraction, blur, preview ? 1.0f : 0.0f, visibility };
-	UINT n = 0, nextPoint = 0;
+	g.scratchWater.clear();
+	g.scratchPoints.clear();
 	const float pixelHeight = 1.0f / (float)td.Height;
 	auto addDrop = [&](const LensRain::Drop& d) {
 		const float opacity = LensRain::Opacity(d);
-		if (opacity <= 0.001f) return;
+		if (opacity <= 0.001f || g.scratchWater.size() >= kMaxDrops * 2) return;
 		const bool splash = d.kind == LensRain::Kind::Splash;
 		const float radius = LensRain::VisualRadius(d, size);
 		const float pad = 2.05f * (std::max)(radius, (preview ? 2.4f : 1.15f) * pixelHeight);
 		const float x = d.x * aspect, y = d.y;
-		k.water[n++] = {{x, y, radius, d.seed}, {x - pad, y - pad, x + pad, y + pad},
-			{splash ? 2.f : 0.f, opacity * (preview ? 1.0f : (splash ? 0.83f : 0.95f)), 0, 0}};
+		g.scratchWater.push_back({{x, y, radius, d.seed}, {x - pad, y - pad, x + pad, y + pad},
+			{splash ? 2.f : 0.f, opacity * (preview ? 1.0f : (splash ? 0.83f : 0.95f)), 0, 0}});
 	};
-	for (const auto& d : drops) {
+	for (const auto& d : g.scratchDrops) {
 		if (d.kind == LensRain::Kind::Splash) addDrop(d);
 	}
 	// Draw the deposited water below the living drop heads, including paths whose heads have drained.
-	for (const auto& d : drops) {
+	for (const auto& d : g.scratchDrops) {
+		if (g.scratchWater.size() >= kMaxDrops * 2) break;
 		const auto wet = LensRain::VisibleRunoff(d, trails);
 		if (wet.count < 2) continue;
 		const float radius = LensRain::VisualRadius(d, size);
 		const float pad = 2.05f * (std::max)(1.18f * radius, (preview ? 1.8f : 1.15f) * pixelHeight);
-		const UINT first = nextPoint;
+		const UINT first = (UINT)g.scratchPoints.size();
+		if (first + (UINT)wet.count > kMaxDrops * LensRain::kRunoffPoints) break;
 		F4 bounds{wet.points[0].x * aspect, wet.points[0].y, wet.points[0].x * aspect, wet.points[0].y};
 		for (int i = 0; i < wet.count; ++i) {
 			const auto& p = wet.points[i];
 			const float x = p.x * aspect;
 			bounds.x = (std::min)(bounds.x, x); bounds.y = (std::min)(bounds.y, p.y);
 			bounds.z = (std::max)(bounds.z, x); bounds.w = (std::max)(bounds.w, p.y);
-			k.points[nextPoint++] = {x, p.y, p.coverage, p.distance};
+			g.scratchPoints.push_back({x, p.y, p.coverage, p.distance});
 		}
 		bounds.x -= pad; bounds.y -= pad; bounds.z += pad; bounds.w += pad;
-		k.water[n++] = {{d.x * aspect, d.y, radius, d.seed}, bounds, {3.f, 1.f, (float)first, (float)wet.count}};
+		g.scratchWater.push_back({{d.x * aspect, d.y, radius, d.seed}, bounds, {3.f, 1.f, (float)first, (float)wet.count}});
 	}
-	for (const auto& d : drops) {
+	for (const auto& d : g.scratchDrops) {
 		if (d.kind != LensRain::Kind::Splash) addDrop(d);
 	}
+	const UINT n = (UINT)g.scratchWater.size();
 	if (!n) return false;
+
+	// Save the live scene before clearing the backdrop so the preview still refracts it.
+	PostPassShared::ColorCopyView colorCopy{};
+	if (!PostPassShared::AcquireColorCopyFromTexture(g.device.Get(), immediate, tex.Get(), td, typed, colorCopy, /*needMips=*/true))
+		return false;
 
 	ID3D11DeviceContext* c = g.ctx.Get();
 	c->ClearState();
-	// Save the live scene before clearing the backdrop so the preview still refracts it.
-	if (td.SampleDesc.Count > 1) c->ResolveSubresource(g.copy.Get(), 0, tex.Get(), 0, typed);
-	else c->CopySubresourceRegion(g.copy.Get(), 0, 0, 0, 0, tex.Get(), 0, nullptr);
-	c->GenerateMips(g.copySrv.Get());
 	if (preview) c->ClearRenderTargetView(target, black);
-	c->UpdateSubresource(g.cb.Get(), 0, nullptr, &k, 0, 0);
+	D3D11_MAPPED_SUBRESOURCE mapped{};
+	if (FAILED(c->Map(g.cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+	auto* dst = static_cast<Constants*>(mapped.pData);
+	dst->info = { aspect, (float)td.Height, (float)colorCopy.mipLevels, scoped ? 1.0f : 0.0f };
+	dst->look = { refraction, blur, preview ? 1.0f : 0.0f, visibility };
+	std::memcpy(dst->water, g.scratchWater.data(), n * sizeof(Constants::Water));
+	if (!g.scratchPoints.empty())
+		std::memcpy(dst->points, g.scratchPoints.data(), g.scratchPoints.size() * sizeof(F4));
+	c->Unmap(g.cb.Get(), 0);
 	c->IASetInputLayout(nullptr);
 	c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	c->VSSetShader(g.vs.Get(), nullptr, 0);
@@ -552,7 +538,7 @@ bool LensRain_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* tar
 	c->PSSetConstantBuffers(0, 1, cbs);
 	ID3D11SamplerState* samplers[] = { g.linear.Get() };
 	c->PSSetSamplers(0, 1, samplers);
-	ID3D11ShaderResourceView* srvs[] = { g.copySrv.Get() };
+	ID3D11ShaderResourceView* srvs[] = { colorCopy.srv };
 	c->PSSetShaderResources(0, 1, srvs);
 	c->RSSetState(g.raster.Get());
 	const D3D11_VIEWPORT vp{ 0, 0, (float)td.Width, (float)td.Height, 0, 1 };
@@ -565,10 +551,11 @@ bool LensRain_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* tar
 	ComPtr<ID3D11CommandList> list;
 	if (FAILED(c->FinishCommandList(FALSE, &list))) return false;
 	{ GPU_PASS_SCOPE(immediate, "lens: rain"); immediate->ExecuteCommandList(list.Get(), TRUE); }
+	PostPassShared::InvalidateSceneColor();
 
 	if (MvmDebugLog_Active() && (g.frames++ % 120) == 0)
 		MvmDebugLog_LinefAlways("lens.rain", "drew %u lens water shapes on %ux%u samples=%u fmt=%d mips=%u refraction=%.2f blur=%.2f",
-			n, td.Width, td.Height, td.SampleDesc.Count, (int)typed, g.levels, refraction, blur);
+			n, td.Width, td.Height, td.SampleDesc.Count, (int)typed, colorCopy.mipLevels, refraction, blur);
 	return true;
 }
 

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 
 	"github.com/golang/snappy"
 )
@@ -39,10 +42,18 @@ type frame struct {
 }
 
 func (f frame) payload() ([]byte, error) {
+	return f.payloadInto(nil)
+}
+
+func (f frame) payloadInto(dst []byte) ([]byte, error) {
 	if !f.compressed {
 		return f.body, nil
 	}
-	p, err := snappy.Decode(nil, f.body)
+	const maxDecodedFrame = 256 << 20
+	if dl, err := snappy.DecodedLen(f.body); err != nil || dl < 0 || dl > maxDecodedFrame {
+		return nil, fmt.Errorf("frame at %d: invalid snappy length", f.off)
+	}
+	p, err := snappy.Decode(dst, f.body)
 	if err != nil {
 		return nil, fmt.Errorf("frame at %d: %v", f.off, err)
 	}
@@ -111,11 +122,104 @@ func readFrames(data []byte) ([]frame, error) {
 }
 
 func encodeFrame(cmd, tick uint64, payload []byte) []byte {
-	c := snappy.Encode(nil, payload)
-	out := appendUvarint(nil, cmd|demIsCompressed)
-	out = appendUvarint(out, tick)
-	out = appendUvarint(out, uint64(len(c)))
-	return append(out, c...)
+	fr, _ := encodeFrameInto(nil, nil, cmd, tick, payload)
+	return fr
+}
+
+func encodeFrameInto(encBuf, frameBuf []byte, cmd, tick uint64, payload []byte) ([]byte, []byte) {
+	encBuf = snappy.Encode(encBuf, payload)
+	frameBuf = appendUvarint(frameBuf[:0], cmd|demIsCompressed)
+	frameBuf = appendUvarint(frameBuf, tick)
+	frameBuf = appendUvarint(frameBuf, uint64(len(encBuf)))
+	frameBuf = append(frameBuf, encBuf...)
+	return frameBuf, encBuf
+}
+
+type streamFrameReader struct {
+	r   *bufio.Reader
+	off int
+}
+
+func readStreamUvarint(r *bufio.Reader, dst *[]byte) (uint64, error) {
+	var v uint64
+	var s uint
+	for {
+		c, err := r.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		*dst = append(*dst, c)
+		v |= uint64(c&0x7f) << s
+		s += 7
+		if c&0x80 == 0 {
+			return v, nil
+		}
+		if s > 63 {
+			return 0, fmt.Errorf("varint overflow")
+		}
+	}
+}
+
+// next reads one frame into dst, reusing dst.raw's backing capacity across frames so large demos
+// stream with O(1) memory instead of loading the entire input file into RAM.
+func (sr *streamFrameReader) next(dst *frame) (bool, error) {
+	off := sr.off
+	buf := dst.raw[:0]
+	cmd, err := readStreamUvarint(sr.r, &buf)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			if len(buf) == 0 {
+				return false, nil
+			}
+			return false, fmt.Errorf("varint past end at %d", off)
+		}
+		return false, ioError{err}
+	}
+	tick, err := readStreamUvarint(sr.r, &buf)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return false, fmt.Errorf("varint past end at %d", off)
+		}
+		return false, ioError{err}
+	}
+	size, err := readStreamUvarint(sr.r, &buf)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return false, fmt.Errorf("varint past end at %d", off)
+		}
+		return false, ioError{err}
+	}
+	const maxFramePayload = 256 << 20
+	if size > maxFramePayload {
+		return false, fmt.Errorf("frame at %d exceeds size limit (%d bytes)", off, size)
+	}
+	hdrLen := len(buf)
+	need := hdrLen + int(size)
+	if cap(buf) < need {
+		grown := make([]byte, need)
+		copy(grown, buf)
+		buf = grown
+	} else {
+		buf = buf[:need]
+	}
+	if size > 0 {
+		if _, err := io.ReadFull(sr.r, buf[hdrLen:]); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return false, fmt.Errorf("frame at %d runs past the end of the file", off)
+			}
+			return false, ioError{err}
+		}
+	}
+	sr.off = off + need
+	*dst = frame{
+		cmd:        cmd &^ demIsCompressed,
+		tick:       tick,
+		off:        off,
+		raw:        buf,
+		body:       buf[hdrLen:],
+		compressed: cmd&demIsCompressed != 0,
+	}
+	return true, nil
 }
 
 // patchHeader moves the two header offsets past the bytes inserted before them.

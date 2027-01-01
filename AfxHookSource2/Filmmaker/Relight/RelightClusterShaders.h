@@ -192,49 +192,63 @@ bool GlassHull(Light light,out float3 hull[8]) {
 }
 // Mirrors RelightClusterMath.h FirstPersonLight.
 bool FirstPersonLight(Light light) {
-    float3 cookie[8];
-    if(light.rows[20].x>0||GlassHull(light,cookie))return true;
+    if(light.rows[20].x>0)return true;
+    if(light.rows[8].w==0&&light.rows[10].w>0){float3 cookie[8];if(GlassHull(light,cookie))return true;}
     if(!(light.rows[9].y<0)||!all(isfinite(light.rows[9].xy)))return true;
     float radius=-light.rows[9].x/light.rows[9].y;
     if(!(radius>=0)||!isfinite(radius))return true;
-    radius=VisibleReach(light,radius);
     float3 delta=light.rows[8].xyz-nearby.xyz;float distance=dot(delta,delta);
     if(!isfinite(distance))return true;
-    return distance<=(radius+nearby.w)*(radius+nearby.w);
+    float maxReach=radius+nearby.w;
+    if(distance>maxReach*maxReach)return false;
+    radius=VisibleReach(light,radius);
+    float visReach=radius+nearby.w;
+    return distance<=visReach*visReach;
 }
-[numthreads(64,1,1)] void Fill(uint3 id:SV_DispatchThreadID) {
+groupshared Extent s_extents[32];
+groupshared uint s_fpBits[32];
+[numthreads(64,1,1)] void Fill(uint3 id:SV_DispatchThreadID,uint3 gtid:SV_GroupThreadID,uint3 gid:SV_GroupID) {
     uint tiles=grid.y*grid.z;
-    if(id.x==tiles+grid.w&&nearbyList.x) {
+    uint total=tiles+grid.w;
+    if(nearbyList.x&&gid.x==(total>>6)) {
         uint listed=0;
         for(uint word=0;word<list.y;++word) {
-            uint bits=0;
-            [loop]for(uint bit=0;bit<32;++bit) {
-                uint record=word*32+bit;if(record>=list.x)break;
-                if(FirstPersonLight(lights[record]))bits|=1u<<bit;
+            uint record=word*32+gtid.x;
+            uint hit=(gtid.x<32&&record<list.x&&FirstPersonLight(lights[record]))?(1u<<gtid.x):0u;
+            if(gtid.x<32)s_fpBits[gtid.x]=hit;
+            GroupMemoryBarrierWithGroupSync();
+            if(gtid.x==0) {
+                uint bits=0;
+                [unroll]for(uint b=0;b<32;++b)bits|=s_fpBits[b];
+                masks[nearbyList.x+word]=bits;
+                if(bits&&word<32)listed|=1u<<word;
             }
-            masks[nearbyList.x+word]=bits;
-            if(bits&&word<32)listed|=1u<<word;
+            GroupMemoryBarrierWithGroupSync();
         }
-        if(control.w)for(uint word=0;word<list.y;++word)masks[control.w+nearbyList.x+word]=listed;
-        return;
+        if(control.w&&gtid.x==0)for(uint word=0;word<list.y;++word)masks[control.w+nearbyList.x+word]=listed;
     }
-    if(id.x>=tiles+grid.w)return;
+    bool active=id.x<total;
     bool tile=id.x<tiles;
     uint x=id.x%grid.y,y=id.x/grid.y,z=id.x-tiles;
     uint base=tile?list.z+id.x*list.y:list.w+z*list.y;
     uint occupied=0;
     for(uint word=0;word<list.y;++word) {
-        uint bits=0;
-        [loop]for(uint bit=0;bit<32;++bit) {
-            uint record=word*32+bit;if(record>=list.x)break;
-            Extent e=extents[record];
-            bool inside=tile?(e.z.z!=0||(x>=e.xy.x&&x<=e.xy.y&&y>=e.xy.z&&y<=e.xy.w)):(z>=e.z.x&&z<=e.z.y);
-            if(inside)bits|=1u<<bit;
+        uint count=min(32u,list.x>word*32?list.x-word*32:0u);
+        if(gtid.x<count)s_extents[gtid.x]=extents[word*32+gtid.x];
+        GroupMemoryBarrierWithGroupSync();
+        if(active) {
+            uint bits=0;
+            [loop]for(uint bit=0;bit<count;++bit) {
+                Extent e=s_extents[bit];
+                bool inside=tile?(e.z.z!=0||(x>=e.xy.x&&x<=e.xy.y&&y>=e.xy.z&&y<=e.xy.w)):(z>=e.z.x&&z<=e.z.y);
+                if(inside)bits|=1u<<bit;
+            }
+            masks[base+word]=bits;
+            if(bits&&word<32)occupied|=1u<<word;
         }
-        masks[base+word]=bits;
-        if(bits&&word<32)occupied|=1u<<word;
+        GroupMemoryBarrierWithGroupSync();
     }
-    if(control.w)for(uint word=0;word<list.y;++word)masks[control.w+base+word]=occupied;
+    if(active&&control.w)for(uint word=0;word<list.y;++word)masks[control.w+base+word]=occupied;
 }
 )HLSL";
 }

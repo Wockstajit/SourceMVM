@@ -217,8 +217,10 @@ void FillLookModel(LookModel& out) {
 
 	static std::string s_text;
 	static LookModel s_parsed;
+	static const LookModel* s_lastOut = nullptr;
 	std::string text = members.str();
-	if (text != s_text) {
+	const bool changed = (text != s_text);
+	if (changed) {
 		s_text.swap(text);
 		s_parsed = LookModel();
 		JsonValue root;
@@ -229,7 +231,10 @@ void FillLookModel(LookModel& out) {
 			ReadEventFx(r, s_parsed);
 		}
 	}
-	out = s_parsed;
+	if (changed || s_lastOut != &out) {
+		out = s_parsed;
+		s_lastOut = &out;
+	}
 
 	// Plain getters.
 	out.foliageWind = Props_WindStrength();

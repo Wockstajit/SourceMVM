@@ -6,6 +6,7 @@
 #include "../Debug/MvmDebugLog.h"
 #include <d3dcompiler.h>
 #include <wrl/client.h>
+#include <atomic>
 #include <cstring>
 #include <tuple>
 namespace Filmmaker::Relight {
@@ -56,10 +57,18 @@ struct State {
     std::weak_ptr<const Environment::VisualCasters> visual;
     std::vector<Window> windows;
     GlassBeams last;uint64_t frame=~0ull;bool failed=false,logged=false;
+    bool cookieCacheValid=false;
+    Vec3 cachedTowardSun{};
+    float cachedSunRows[16]{};
+    float cachedSunRect[4]{};
+    ID3D11ShaderResourceView* cachedAtlas=nullptr;
+    uint64_t cachedSunShadowRevision=0;
 } state;
+std::atomic<bool> g_stainedGlassTeardown{false};
 bool Build(const std::shared_ptr<const Environment::VisualCasters>& visual){
     auto d=state.device.Get();
     state.windows.clear();state.textures.clear();state.cookieRtv.clear();state.vertices.Reset();state.cookies.Reset();state.cookieSrv.Reset();
+    state.cookieCacheValid=false;
     state.visual=visual;
     if(!visual||visual->glass.empty())return true;
     // Flatten every glass triangle, group them into windows, then lay each window's triangles
@@ -134,20 +143,37 @@ bool Initialize(){
     state.failed=false;return true;
 }
 }
-void EndStainedGlass(){state=State{};}
+void RequestStainedGlassTeardown(){g_stainedGlassTeardown.store(true,std::memory_order_release);}
+void ServiceStainedGlassTeardown(){if(g_stainedGlassTeardown.exchange(false,std::memory_order_acq_rel))EndStainedGlass();}
+void EndStainedGlass(){
+    g_stainedGlassTeardown.store(false,std::memory_order_relaxed);
+    if(!state.device&&!state.vs&&!state.cookies&&state.windows.empty())return;
+    state=State{};
+}
 GlassBeams PrepareStainedGlass(ID3D11Device* device,ID3D11DeviceContext* immediate,
     const std::shared_ptr<const Environment::VisualCasters>& visual,const LightRecord* sun,
-    ID3D11ShaderResourceView* atlas,ID3D11SamplerState* comparison,Vec3 towardSun,Vec3 radiance,uint64_t frame){
+    ID3D11ShaderResourceView* atlas,ID3D11SamplerState* comparison,Vec3 towardSun,Vec3 radiance,uint64_t frame,
+    uint64_t sunShadowRevision){
+    if(g_stainedGlassTeardown.exchange(false,std::memory_order_acq_rel))EndStainedGlass();
     if(state.device.Get()!=device){EndStainedGlass();state.device=device;}
-    if(!visual||visual->glass.empty()||!HasRadiance(radiance)||!Initialize())return {};
-    if(state.frame==frame)return state.last;
-    state.frame=frame;state.last={};
+    const bool shadowed=sun&&atlas&&comparison&&(*sun)[54]>0;
+    // Transmission requires known incident sunlight, even if receiver shadows are disabled.
+    if(!visual||visual->glass.empty()||!HasRadiance(radiance)||!shadowed||!Initialize())return {};
     auto work=state.work.Get();
     if(state.visual.lock()!=visual&&!Build(visual)){state.windows.clear();return {};}
     if(state.windows.empty())return {};
-    const bool shadowed=sun&&atlas&&comparison&&(*sun)[54]>0;
-    // Transmission requires known incident sunlight, even if receiver shadows are disabled.
-    if(!shadowed)return {};
+    const bool sameCookies=state.cookieCacheValid&&
+        (state.frame==frame||(sunShadowRevision!=0&&state.cachedSunShadowRevision==sunShadowRevision))&&
+        state.cachedAtlas==atlas&&
+        state.cachedTowardSun.x==towardSun.x&&state.cachedTowardSun.y==towardSun.y&&state.cachedTowardSun.z==towardSun.z&&
+        std::memcmp(state.cachedSunRows,sun->data(),sizeof(state.cachedSunRows))==0&&
+        std::memcmp(state.cachedSunRect,sun->data()+52,sizeof(state.cachedSunRect))==0;
+    if(sameCookies){
+        state.frame=frame;
+        for(auto& rec:state.last.records){rec[40]=radiance.x;rec[41]=radiance.y;rec[42]=radiance.z;}
+        return state.last;
+    }
+    state.frame=frame;state.last={};
     Constants constants{};
     if(shadowed){for(int i=0;i<16;++i)constants.sunRows[i]=(*sun)[i];for(int i=0;i<4;++i)constants.sunRect[i]=(*sun)[52+i];}
     constants.towardSun[0]=towardSun.x;constants.towardSun[1]=towardSun.y;constants.towardSun[2]=towardSun.z;constants.towardSun[3]=4;
@@ -191,6 +217,12 @@ GlassBeams PrepareStainedGlass(ID3D11Device* device,ID3D11DeviceContext* immedia
     ComPtr<ID3D11CommandList> commands;if(FAILED(work->FinishCommandList(FALSE,&commands)))return {};
     {GPU_PASS_SCOPE(immediate,"stained glass cookies");immediate->ExecuteCommandList(commands.Get(),TRUE);}
     state.last.cookies=state.cookieSrv.Get();
+    state.cookieCacheValid=true;
+    state.cachedTowardSun=towardSun;
+    std::memcpy(state.cachedSunRows,sun->data(),sizeof(state.cachedSunRows));
+    std::memcpy(state.cachedSunRect,sun->data()+52,sizeof(state.cachedSunRect));
+    state.cachedAtlas=atlas;
+    state.cachedSunShadowRevision=sunShadowRevision;
     if(MvmDebugLog_Active()&&!state.logged){state.logged=true;
         MvmDebugLog_LinefAlways("relight.glass","windows=%zu beams=%u batches=%zu shadowTested=%u cookie=%ux%ux%zu",
             state.windows.size(),beams,visual->glass.size(),unsigned(shadowed),GlassCookieSize,GlassCookieSize,state.windows.size());}

@@ -37,6 +37,7 @@ struct EasterEggLightingState {
 EasterEggLightingState EasterEggLighting_UserState();
 
 // Bodies ----------------------------------------------------------------------------------------
+void EasterEggBodies_RunMainThreadInit(); // one-shot leftover moon stash recovery (main thread, not late-frame)
 void EasterEggBodies_SetBigHead(bool on);
 bool EasterEggBodies_SetMoon(bool on); // activation requires a committed recovery file
 const char* EasterEggBodies_MoonRecoveryStatus();

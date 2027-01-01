@@ -12,6 +12,46 @@ and every change is one `- ` bullet under a `### ` group. Releases older than 0.
 - A demo the scoreboard reader cannot follow can no longer use up the PC's memory and freeze or
   crash CS2. Each reader is capped at 2 GB, fewer run at once, and a demo that fails is not read
   again on every launch (thanks @MrEgg1gg for reporting and @koruprod-wq for tracking it down, #235).
+- Converted 2014 CS:GO demos no longer crash CS2 when they load. Convert older ones again to get the fix.
+- A damaged converted CS:GO demo no longer crashes or freezes CS2. It is checked before it plays, and
+  one that is damaged or did not load last time is deleted and converted again from the original.
+- The gun climbs during a spray in converted CS:GO demos, as it does in CS2.
+
+### World effects
+
+- Little Planet, Inception, Horizon, Wave and World Fold bend only the world. The camera, your weapon
+  and the HUD behave as normal. Little Planet is now a ball you stand on.
+- New weather: rain, snow, ash, sand, sandstorm and storm. Snow settles on steps and ledges and
+  leaves walls bare. Rain stays out of roofed places.
+- Relighting lights smokes properly.
+
+### Timeline
+
+- Right-click the timeline or a track for its menu, fold or hide tracks, and choose what is shown
+  from TRACKS.
+- Camera shake has its own rows with undo, and undo takes one step at a time across the camera path,
+  graph and scene keys.
+- The timeline stays where you scroll it while the demo plays.
+
+### Bots
+
+- Bots that follow you act like teammates now. They spread out, look around, take their own routes and
+  detours to where you are heading, and shoot at enemies they see.
+- Their shots hurt nobody and only you can kill them, unless you turn on Following bots do damage.
+  How far they spread sets how far from you they may go.
+
+### Getting around
+
+- Clappy, a new guide, shows you around in a minute. Type `mvm_onboarding` to see the tour again.
+- Escape closes the blackout, the easter eggs and the other modes that hide the UI. Opening the editor
+  also ends the blackout.
+- A private match started from a demo opens in your own view, not in the free camera you left behind.
+
+### Playback
+
+- Death animations and ragdolls keep their real speed when your frame rate is low. Renders are unchanged.
+- A gun a dying player holds no longer drops through the floor or into a wall. It is moved clear of the
+  map when it leaves the hand, and bounces.
 
 ### Rendering
 

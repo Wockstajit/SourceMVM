@@ -35,6 +35,26 @@ const ImWchar kBaseRanges[] = {
 	0,
 };
 
+// Strict numeric/time roles (Clock, Dial) only draw ASCII digits/punctuation and multiply/minus signs.
+const ImWchar kNumericRanges[] = {
+	0x0020, 0x007E,  // Basic ASCII (digits, :, ., s, x, space)
+	0x00D7, 0x00D7,  // multiplication sign
+	0x2212, 0x2212,  // minus sign
+	0xFFFD, 0xFFFD,  // replacement character
+	0,
+};
+
+bool IsThaiCp(unsigned cp) { return cp >= 0x0E00 && cp <= 0x0E7F; }
+bool IsKrCp(unsigned cp) {
+	return (cp >= 0x1100 && cp <= 0x11FF) || (cp >= 0x3130 && cp <= 0x318F)
+		|| (cp >= 0xA960 && cp <= 0xA97F) || (cp >= 0xAC00 && cp <= 0xD7FF);
+}
+bool IsCjkCp(unsigned cp) {
+	return (cp >= 0x2E80 && cp <= 0x312F) || (cp >= 0x3190 && cp <= 0x9FFF)
+		|| (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE4F)
+		|| (cp >= 0xFF00 && cp <= 0xFFEF);
+}
+
 bool InBaseRanges(unsigned cp) {
 	for (int i = 0; kBaseRanges[i]; i += 2)
 		if (cp >= kBaseRanges[i] && cp <= kBaseRanges[i + 1]) return true;
@@ -132,6 +152,8 @@ bool PopulateAtlas(ImFontAtlas* atlas, const FontSources& src, float scale, cons
 	atlas->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
 
 	for (const RoleFile& rf : roles) {
+		const bool numericOnly = (rf.role == FontRole::Clock || rf.role == FontRole::Dial);
+		const ImWchar* roleRanges = numericOnly ? kNumericRanges : ranges.Data;
 		const float css = FontSize(rf.role) * scale;
 		ImFontConfig cfg;
 		cfg.FontDataOwnedByAtlas = false;
@@ -141,21 +163,24 @@ bool PopulateAtlas(ImFontAtlas* atlas, const FontSources& src, float scale, cons
 		cfg.SizePixels = css * EmToHeight(*rf.file);
 		ImFormatString(cfg.Name, IM_ARRAYSIZE(cfg.Name), "%s %.0fpx", rf.file->name.c_str(), css);
 		ImFont* font = atlas->AddFontFromMemoryTTF((void*)rf.file->bytes.data(), (int)rf.file->bytes.size(),
-			cfg.SizePixels, &cfg, ranges.Data);
+			cfg.SizePixels, &cfg, roleRanges);
 		if (!font) continue;
 		// Noto for what Stratum2 lacks, scaled to the same em so mixed scripts sit on one line.
-		for (const FontFile& fb : src.fallbacks) {
-			if (!fb.Valid()) continue;
-			ImFontConfig m;
-			m.MergeMode = true;
-			m.FontDataOwnedByAtlas = false;
-			m.OversampleH = 1;
-			m.OversampleV = 1;
-			m.PixelSnapH = true;
-			m.SizePixels = css * EmToHeight(fb);
-			// Noto's line box is taller than Stratum2's; centre its glyphs on Stratum2's line.
-			m.GlyphOffset.y = (cfg.SizePixels - m.SizePixels) * 0.5f;
-			atlas->AddFontFromMemoryTTF((void*)fb.bytes.data(), (int)fb.bytes.size(), m.SizePixels, &m, ranges.Data);
+		// Strict numeric roles (Clock, Dial) skip merging multi-script fallbacks.
+		if (!numericOnly) {
+			for (const FontFile& fb : src.fallbacks) {
+				if (!fb.Valid()) continue;
+				ImFontConfig m;
+				m.MergeMode = true;
+				m.FontDataOwnedByAtlas = false;
+				m.OversampleH = 1;
+				m.OversampleV = 1;
+				m.PixelSnapH = true;
+				m.SizePixels = css * EmToHeight(fb);
+				// Noto's line box is taller than Stratum2's; centre its glyphs on Stratum2's line.
+				m.GlyphOffset.y = (cfg.SizePixels - m.SizePixels) * 0.5f;
+				atlas->AddFontFromMemoryTTF((void*)fb.bytes.data(), (int)fb.bytes.size(), m.SizePixels, &m, roleRanges);
+			}
 		}
 		outFonts[(int)rf.role] = font;
 	}
@@ -168,6 +193,29 @@ bool PopulateAtlas(ImFontAtlas* atlas, const FontSources& src, float scale, cons
 }
 
 } // namespace
+
+void RequiredScriptFallbacks(const std::string& seed, const std::unordered_set<unsigned>& extra,
+	const std::unordered_set<unsigned>& pending, bool& needCjk, bool& needKr, bool& needThai) {
+	needCjk = needKr = needThai = false;
+	auto check = [&](unsigned cp) {
+		if (!needThai && IsThaiCp(cp)) needThai = true;
+		else if (!needKr && IsKrCp(cp)) needKr = true;
+		else if (!needCjk && IsCjkCp(cp)) needCjk = true;
+	};
+	const char* p = seed.data();
+	const char* end = p + seed.size();
+	while (p < end && !(needCjk && needKr && needThai)) {
+		unsigned cp = 0;
+		p += DecodeUtf8(p, end, cp);
+		if (cp >= 0x0E00) check(cp);
+	}
+	for (unsigned cp : extra) { if (cp >= 0x0E00) check(cp); if (needCjk && needKr && needThai) return; }
+	for (unsigned cp : pending) { if (cp >= 0x0E00) check(cp); if (needCjk && needKr && needThai) return; }
+}
+
+void Fonts::QueryScriptFallbacks(bool& needCjk, bool& needKr, bool& needThai) const {
+	RequiredScriptFallbacks(m_seed, m_extra, m_pending, needCjk, needKr, needThai);
+}
 
 void UseNotoFaces(FontSources& sources, FontFile&& bold) {
 	if (sources.regular.Valid()) return;

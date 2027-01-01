@@ -21,6 +21,10 @@ add_executable(AtomicFileTests ../Automation/tests/atomic-file-tests.cpp)
 target_compile_features(AtomicFileTests PRIVATE cxx_std_17)
 add_test(NAME AtomicFileTests COMMAND AtomicFileTests)
 
+add_executable(AsyncDurableWriterTests ../Automation/tests/async-durable-writer-tests.cpp)
+target_compile_features(AsyncDurableWriterTests PRIVATE cxx_std_17)
+add_test(NAME AsyncDurableWriterTests COMMAND AsyncDurableWriterTests)
+
 add_executable(JsonParserTests
     ../Automation/tests/json-parser-tests.cpp
     Filmmaker/Platform/JsonParser.cpp
@@ -96,6 +100,16 @@ add_executable(DemoWorldSwapTests
 )
 target_compile_features(DemoWorldSwapTests PRIVATE cxx_std_17)
 add_test(NAME DemoWorldSwapTests COMMAND DemoWorldSwapTests)
+
+add_executable(CsgoPortCheckTests
+    ../Automation/tests/csgo-port-check-tests.cpp
+    Filmmaker/Demo/CsgoPortCheck.h
+    Filmmaker/Platform/ProtobufWire.cpp
+    Filmmaker/Platform/ProtobufWire.h
+    Filmmaker/Platform/SnappyDecode.h
+)
+target_compile_features(CsgoPortCheckTests PRIVATE cxx_std_17)
+add_test(NAME CsgoPortCheckTests COMMAND CsgoPortCheckTests)
 
 add_executable(DemoProjectPathTests
     ../Automation/tests/demo-project-path-tests.cpp
@@ -342,6 +356,15 @@ add_executable(DeathAnimationsMathTests
 target_compile_features(DeathAnimationsMathTests PRIVATE cxx_std_17)
 add_test(NAME DeathAnimationsMathTests COMMAND DeathAnimationsMathTests)
 
+add_executable(LowFpsSimMathTests
+    ../Automation/tests/low-fps-sim-math-tests.cpp
+    Filmmaker/Movie/LowFpsSimMath.h
+    Filmmaker/Movie/DeathAnimationsMath.h
+    Filmmaker/Movie/RagdollWeaponMath.h
+)
+target_compile_features(LowFpsSimMathTests PRIVATE cxx_std_17)
+add_test(NAME LowFpsSimMathTests COMMAND LowFpsSimMathTests)
+
 # --- Relight, environment & lens pure CPU math ---
 
 add_executable(EnvironmentMathTests
@@ -409,3 +432,7 @@ add_test(NAME CameraCutsMathTests COMMAND CameraCutsMathTests)
 add_executable(WorldDepthExtentMathTests ../Automation/tests/world-depth-extent-math-tests.cpp)
 target_compile_features(WorldDepthExtentMathTests PRIVATE cxx_std_17)
 add_test(NAME WorldDepthExtentMathTests COMMAND WorldDepthExtentMathTests)
+
+add_executable(WorldWarpMathTests ../Automation/tests/world-warp-math-tests.cpp)
+target_compile_features(WorldWarpMathTests PRIVATE cxx_std_17)
+add_test(NAME WorldWarpMathTests COMMAND WorldWarpMathTests)

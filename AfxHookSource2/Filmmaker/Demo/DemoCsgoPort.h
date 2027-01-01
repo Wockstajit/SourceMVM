@@ -36,6 +36,10 @@ void DemoCsgoPort_RunCommand(int argc, advancedfx::ICommandArgs* args, const cha
 // Main-thread per-frame pump (harvests completed background jobs and launches converted demos).
 void DemoCsgoPort_Tick();
 
+// Reads a converted demo to the end and says what in it would crash or freeze CS2; empty when it is
+// fine. Takes seconds for a full match, so call it from a worker.
+std::string DemoCsgoPort_FindDamage(const std::wstring& convertedDemo);
+
 // Joins background workers cleanly on DLL shutdown.
 void DemoCsgoPort_Shutdown();
 

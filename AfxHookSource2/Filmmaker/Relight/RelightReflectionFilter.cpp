@@ -29,8 +29,13 @@ float3 Direction(uint face,float2 uv){
 }
 )HLSL";
 }
+void ReflectionFilter::Reset(){
+    texture.Reset();view.Reset();shader.Reset();sampler.Reset();
+    outputs.clear();constants.clear();
+    mips=0;size=0;initialized=false;
+}
 bool ReflectionFilter::Initialize(ID3D11Device* device,unsigned inputSize){
-    initialized=false;
+    Reset();
     if(!device||!inputSize||(inputSize&(inputSize-1)))return false;
     size=inputSize;mips=1;for(auto n=size;n>1;n>>=1)++mips;
     ComPtr<ID3DBlob> code,error;

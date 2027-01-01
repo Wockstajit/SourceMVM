@@ -439,13 +439,23 @@ void MirvInput::SetCameraControlMode(bool enable)
 	m_CameraControlMode = enable;
 	if (enable)
 		SetThirdPersonOrbitMode(false);
+	else {
+		// Supply_MouseEvent / Supply_RawInput* early-out while inactive, so clear held button
+		// flags on exit so a release after leaving free-cam cannot leave mmove latched.
+		m_MouseInput.Normal.LeftButtonDown = false;
+		m_MouseInput.Normal.RightButtonDown = false;
+		m_MouseInput.Raw.LeftButtonDown = false;
+		m_MouseInput.Raw.RightButtonDown = false;
+		m_MNormalLeftButtonWasDown = false;
+		m_MNormalRightButtonWasDown = false;
+	}
 }
 
 void MirvInput::SetThirdPersonOrbitMode(bool enable)
 {
 	m_ThirdPersonOrbitMode = enable;
-	if (enable)
-		m_CameraControlMode = false;
+	if (enable && m_CameraControlMode)
+		SetCameraControlMode(false);
 	if (!enable) {
 		m_ThirdPersonOrbitYaw = 0.0;
 		m_ThirdPersonOrbitPitch = 0.0;
@@ -736,7 +746,7 @@ bool MirvInput::Supply_KeyEvent(KeyState keyState, WPARAM wParam, LPARAM lParam)
 		case VK_SUBTRACT:
 			return true;
 		case VK_ESCAPE:
-			if(KS_UP == keyState) m_CameraControlMode = false;
+			if(KS_UP == keyState) SetCameraControlMode(false);
 			return true;
 		case VK_CONTROL:
 			if(KS_UP == keyState) m_IgnoreNextKey = true;
@@ -810,6 +820,9 @@ bool MirvInput::Supply_KeyEvent(KeyState keyState, WPARAM wParam, LPARAM lParam)
 bool  MirvInput::Supply_MouseEvent(DWORD uMsg, WPARAM & wParam, LPARAM & lParam)
 {
 	if (!m_Focus)
+		return false;
+
+	if (!m_CameraControlMode && !m_ThirdPersonOrbitMode)
 		return false;
 
 	if (m_Dependencies->GetSuspendMirvInput())
@@ -1012,6 +1025,9 @@ UINT MirvInput::Supply_RawInputBuffer(UINT result, _Out_writes_bytes_opt_(*pcbSi
 	if(!m_Focus)
 		return result;
 
+	if(!m_CameraControlMode && !m_ThirdPersonOrbitMode)
+		return result;
+
 	if(m_Dependencies->GetSuspendMirvInput())
 		return result;
 
@@ -1028,6 +1044,9 @@ UINT MirvInput::Supply_RawInputBuffer(UINT result, _Out_writes_bytes_opt_(*pcbSi
 UINT MirvInput::Supply_RawInputData(UINT result, _In_ HRAWINPUT hRawInput, _In_ UINT uiCommand, _Out_writes_bytes_to_opt_(*pcbSize, return) LPVOID pData, _Inout_ PUINT pcbSize, _In_ UINT cbSizeHeader)
 {
 	if(!m_Focus)
+		return result;
+
+	if(!m_CameraControlMode && !m_ThirdPersonOrbitMode)
 		return result;
 
 	if(m_Dependencies->GetSuspendMirvInput())
@@ -1049,6 +1068,9 @@ void MirvInput::Supply_GetCursorPos(LPPOINT lpPoint)
 		return;
 
 	if(!m_Focus)
+		return;
+
+	if(!m_CameraControlMode && !m_ThirdPersonOrbitMode)
 		return;
 
 	if(m_Dependencies->GetSuspendMirvInput())

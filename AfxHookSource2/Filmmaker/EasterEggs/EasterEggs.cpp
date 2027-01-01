@@ -8,9 +8,14 @@
 #include "Osu/OsuGame.h"
 
 #include "../Filmmaker.h"
+#include "../Movie/HudBlackout.h"     // nothing pops up over a cleared screen (F8)
+#include "../Onboarding/Onboarding.h" // no egg over the tour
+#include "../WorldReady.h"            // no egg over a loading screen
 #include "../Render/RenderSessionDriver.h"
+#include "../../UiInputGate.h"           // CS2's Esc menu
+#include "../../RenderSystemDX11Hooks.h" // AfxStreams_IsRcording: a plain mirv_streams recording
 #include "../Ui/Host/NativeUiHost.h" // NativeUi_ShowsSection: customizing a player is busy
-#include "../Platform/AtomicFile.h"
+#include "../Platform/AsyncDurableWriter.h"
 #include "../Platform/JsonBuilder.h"
 #include "../Platform/JsonParser.h"
 #include "../Debug/MvmDebugLog.h"
@@ -23,6 +28,7 @@
 #include "../../../Shared/AfxConsole.h"
 #include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
 #include "../../../Deps/release/prop/cs2/sdk_src/public/igameevents.h"
+#include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
 
 #include <TlHelp32.h>
 
@@ -39,6 +45,9 @@
 
 // SchemaSystem.cpp: a client.dll field offset by class / field name.
 bool getOffset(ptrdiff_t* offset, std::string moduleName, std::string className, std::string fieldName);
+bool AfxConsoleVisible(); // main.cpp: the developer console is open
+
+extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
 
 namespace Filmmaker {
 namespace {
@@ -99,7 +108,7 @@ std::mutex g_mx; // guards everything below that the command thread can also tou
 EasterEggHint::State g_hint;
 EasterEggHint::Params g_hintParams;
 std::mt19937_64 g_rng{ (uint64_t)time(nullptr) ^ 0x9e3779b97f4a7c15ull };
-bool g_loaded = false;
+std::atomic<bool> g_loaded{ false };
 bool g_dirty = false;
 unsigned long long g_lastTickMs = 0;
 unsigned long long g_lastSaveMs = 0;
@@ -113,6 +122,14 @@ int g_vegasCancelledThrough = 0;
 unsigned long long g_vegasCheckGeneration = 0; // protected by g_mx
 int g_clippyId = 0; bool g_clippyVisible = false;
 unsigned long long g_animUntilMs = 0;
+
+// Lock-free mirrors for EasterEggs_OverlayNeeded() and idle fast-paths in RunMainThreadFrame().
+std::atomic<int> g_hintIdAtomic{ 0 };
+std::atomic<int> g_vegasIdAtomic{ 0 };
+std::atomic<bool> g_clippyVisibleAtomic{ false };
+std::atomic<bool> g_vegasPendingAtomic{ false };
+std::atomic<unsigned long long> g_animUntilMsAtomic{ 0 };
+std::atomic<bool> g_osuOpenPending{ false };
 
 // Wes chapters: bumped from the game-event thread, read when the overlay JSON is built.
 std::atomic<int> g_chapter{ 0 };
@@ -156,7 +173,7 @@ const ClippyLine kClippyLines[] = {
 		{ { "Less, please", "moon" }, { "I like gravity", "ok" }, { "", "" } } },
 	{ "Weather report:", "Clear skies. Mild breeze. Light poultry.", "(i don't make the forecast.)",
 		{ { "Bring it", "chickens" }, { "Stay inside", "ok" }, { "", "" } } },
-	{ "I've been here the whole time.", "Just so you know.", "(that's not creepy. i'm office software.)",
+	{ "I've been here the whole time.", "Just so you know.", "(that's not creepy. i'm office supplies.)",
 		{ { "...ok", "ok" }, { "", "" }, { "", "" } } },
 	{ "It looks like you're idle.", "Would you like something inspiring?", "\"every frag is a story.\" -- a paperclip",
 		{ { "Thanks", "ok" }, { "More", "absolutely" }, { "", "" } } },
@@ -184,6 +201,13 @@ std::atomic<unsigned> g_clickSeq{ 0 };
 std::atomic<int> g_escapeHits{ 0 };
 int g_escapeSeen = 0;
 std::atomic<bool> g_levelResetPending{ false };
+bool g_escapeHeld = false; // window thread: this press of Escape was spent on an egg
+// Until when a hint or banner / the Vegas clip is on screen (their lengths, EasterEggHintJs.h and
+// EasterEggVegasJs.h), so Escape knows there is something to take down.
+constexpr unsigned long long kLoudHintMs = 8900, kFaintHintMs = 9900, kVegasOnScreenMs = 19400;
+std::atomic<unsigned long long> g_hintUpUntilMs{ 0 };
+std::atomic<unsigned long long> g_vegasUpUntilMs{ 0 };
+std::atomic<unsigned long long> g_lastCharMs{ 0 }; // text was typed this recently
 
 const char* const kEggNames[(int)EasterEgg::Count] = {
 	"egirl", "disco", "moon", "bighead", "chickens", "michaelbay", "wes" };
@@ -234,7 +258,7 @@ std::wstring StatePath() {
 }
 
 void Load() {
-	g_loaded = true;
+	g_loaded.store(true, std::memory_order_release);
 	std::ifstream f(StatePath(), std::ios::binary);
 	if (!f) return;
 	std::stringstream ss; ss << f.rdbuf();
@@ -270,19 +294,18 @@ void Save() {
 	j.EndArray();
 	j.EndObject();
 	j.EndObject();
-	const std::filesystem::path file(StatePath());
-	std::error_code ec;
-	std::filesystem::create_directories(file.parent_path(), ec);
-	// Hint timers only: written from the main thread every minute, so skip the disk sync that
-	// cost a 25 ms frame on a hard disk. A power cut loses at most a minute of hint progress.
-	WriteFileAtomic(file.wstring(), j.Str(), false);
+	// Hint timers only: coalesced async write off the main thread (zero frame hitch on HDD/AV).
+	AsyncDurableWriter_Enqueue(StatePath(), j.Str(), true);
 	g_dirty = false;
 	g_lastSaveMs = NowMs();
 }
 
 void Animate(unsigned long long ms) {
 	const unsigned long long until = NowMs() + ms;
-	if (until > g_animUntilMs) g_animUntilMs = until;
+	if (until > g_animUntilMs) {
+		g_animUntilMs = until;
+		g_animUntilMsAtomic.store(until, std::memory_order_relaxed);
+	}
 }
 
 void ShowHint(int index, bool loud) {
@@ -290,6 +313,8 @@ void ShowHint(int index, bool loud) {
 	g_hintIndex = index;
 	g_hintLoud = loud;
 	g_hintId++;
+	g_hintIdAtomic.store(g_hintId, std::memory_order_relaxed);
+	g_hintUpUntilMs.store(NowMs() + (loud ? kLoudHintMs : kFaintHintMs), std::memory_order_relaxed);
 	Animate(12000);
 	if (MvmDebugLog_Active())
 		MvmDebugLog_LinefAlways("egg.hint", "show #%d loud=%d active=%.0fs today=%d", index, loud ? 1 : 0, g_hint.activeSeconds, g_hint.shownToday);
@@ -299,6 +324,8 @@ void ShowBanner(const char* title, const char* code, const char* sub) {
 	g_bannerTitle = title; g_bannerCode = code; g_bannerSub = sub ? sub : "";
 	g_hintLoud = true;
 	g_hintId++;
+	g_hintIdAtomic.store(g_hintId, std::memory_order_relaxed);
+	g_hintUpUntilMs.store(NowMs() + kLoudHintMs, std::memory_order_relaxed);
 	Animate(12000);
 }
 
@@ -307,18 +334,53 @@ bool GameForeground() {
 	return hwnd && GetForegroundWindow() == hwnd;
 }
 
-// The overlay must never be baked into a take; when a job could capture our chrome, nothing new
-// starts (an event already playing is hidden by the JS through "hidden").
-bool ChromeHidden() { return RenderSessionDriver_WantsChromeHidden(); }
+// The frames being recorded are taken after the UI is drawn, so an overlay would be in them. A render
+// with the HUD off is taken before it, and nothing of the overlay can reach its frames.
+bool ChromeHidden() { return RenderSessionDriver_WantsChromeHidden() || AfxStreams_RecordingCapturesAfterUi(); }
 
-bool QuietMoment() {
-	// Not while customizing a player (the native UI's Customize section).
-	return !RenderSessionDriver_IsActive() && !NativeUi_CustomizeUp() &&g_vegasCheck.load() != 2
-		&& !g_vegasPending && !g_clippyVisible && !Osu_Active();
+// WHAT MAY RUN WHEN. Two kinds of egg, two rules, each the reason it is off or nullptr. Main thread.
+//
+// Overlay eggs (hints, Clippy, Vegas, Snake, osu!) only draw over the game. They may run beside a
+// render as long as its frames cannot contain them: Snake is offered during long ones on purpose.
+const char* OverlayBlockedReason() {
+	if (ChromeHidden()) return "a recording that includes the UI";
+	if (Onboarding_State().on) return "the tour";
+	const char* level = g_pEngineToClient ? g_pEngineToClient->GetLevelNameShort() : nullptr;
+	if (level && level[0] && std::strcmp(level, "<empty>") != 0 && !WorldReady()) return "a map load";
+	return nullptr;
 }
 
-void TickHints(unsigned long long dtMs) {
-	if (GameForeground()) {
+// World eggs (everything in EasterEgg) change the scene itself, so any render or recording rules
+// them out.
+const char* WorldBlockedReason() {
+	if (RenderSessionDriver_IsActive() || AfxStreams_IsRcording()) return "a render or recording";
+	return OverlayBlockedReason();
+}
+
+bool AnyWorldEggOn() {
+	for (int i = 0; i < (int)EasterEgg::Count; ++i)
+		if (g_eggOn[i].load(std::memory_order_relaxed)) return true;
+	return false;
+}
+
+// Text was typed a moment ago. This covers CS2's own fields (the demo search box), which nothing reports.
+bool Typing() { return NowMs() - g_lastCharMs.load() < 5000; }
+
+// An overlay egg is on screen, or about to be. Any thread.
+bool AnyOverlayEggUp() {
+	const unsigned long long now = NowMs();
+	return Osu_Active() || Snake_Active() || g_osuOpenPending.load(std::memory_order_relaxed)
+		|| g_clippyVisibleAtomic.load(std::memory_order_relaxed)
+		|| now < g_hintUpUntilMs.load(std::memory_order_relaxed) || now < g_vegasUpUntilMs.load(std::memory_order_relaxed);
+}
+
+// Hints are the one overlay egg that also keeps out of renders: they say "look at this".
+bool QuietMoment() {
+	return EasterEggs_MayPopUp() && !WorldBlockedReason() && g_vegasCheck.load() != 2 && !g_vegasPending;
+}
+
+void TickHints(unsigned long long dtMs, bool foreground) {
+	if (foreground) {
 		g_hint.activeSeconds += dtMs / 1000.0;
 		g_dirty = true;
 	}
@@ -329,7 +391,7 @@ void TickHints(unsigned long long dtMs) {
 		g_dirty = true;
 		break;
 	case EasterEggHint::Verdict::Show:
-		if (QuietMoment() && GameForeground()) {
+		if (QuietMoment() && foreground) {
 			const int index = EasterEggHint::PickHint(g_hint, kHintCount, U01());
 			EasterEggHint::RecordShown(g_hint, index, (double)time(nullptr), U01(), g_hintParams);
 			ShowHint(index, U01() < 0.4);
@@ -372,8 +434,11 @@ void StartVegasCheck() {
 
 void TriggerVegas() {
 	g_vegasPending = false;
+	g_vegasPendingAtomic.store(false, std::memory_order_relaxed);
 	g_vegasLastMs = NowMs();
 	g_vegasId++;
+	g_vegasIdAtomic.store(g_vegasId, std::memory_order_relaxed);
+	g_vegasUpUntilMs.store(NowMs() + kVegasOnScreenMs, std::memory_order_relaxed);
 	Animate(25000);
 	MvmDebugLog_LinefAlways("egg.vegas", "intervention #%d", g_vegasId);
 }
@@ -382,25 +447,38 @@ void TickVegas() {
 	const int check = g_vegasCheck.load();
 	if (check == 2 || check == 3) {
 		g_vegasCheck.store(0);
-		if (check == 2 && (g_vegasLastMs == 0 || NowMs() - g_vegasLastMs >= kVegasCooldownMs))
+		if (check == 2 && (g_vegasLastMs == 0 || NowMs() - g_vegasLastMs >= kVegasCooldownMs)) {
 			g_vegasPending = true;
+			g_vegasPendingAtomic.store(true, std::memory_order_relaxed);
+		}
 		MvmDebugLog_LinefAlways("egg.vegas", "process check: %s", check == 2 ? "VEGAS RUNNING" : "clean");
 	}
-	// A take whose capture could include our chrome gets the intervention when it ends instead.
-	if (g_vegasPending && !ChromeHidden()) TriggerVegas();
+	// Found, but the frames would show it or something else is up: it waits for its moment.
+	if (g_vegasPending && EasterEggs_MayPopUp()) TriggerVegas();
 }
 
 // ---- Clippy -----------------------------------------------------------------------------------
+// Every answer of the line does something right now. While a render runs, the world eggs are off, so
+// only the lines that offer Snake, osu! or a goodbye are said.
+bool ClippyLineFits(int line, bool worldBlocked) {
+	if (!worldBlocked) return true;
+	for (const ClippyAnswer& a : kClippyLines[line].answers)
+		if (a.word[0] && strcmp(a.word, "ok") != 0 && strcmp(a.word, "snake") != 0 && strcmp(a.word, "osu") != 0) return false;
+	return true;
+}
+
 void ShowClippy(int line = -1) {
 	if (line < 0 || line >= kClippyLineCount) {
-		// Any line but the last one he said.
+		// Any line that fits but the last one he said.
+		const bool worldBlocked = WorldBlockedReason() != nullptr;
 		const int prev = g_clippyLine;
-		line = (int)(U01() * kClippyLineCount);
-		if (line >= kClippyLineCount) line = kClippyLineCount - 1;
-		if (kClippyLineCount > 1 && line == prev) line = (line + 1) % kClippyLineCount;
+		line = (int)(U01() * kClippyLineCount) % kClippyLineCount;
+		for (int n = 0; n < kClippyLineCount && (line == prev || !ClippyLineFits(line, worldBlocked)); ++n)
+			line = (line + 1) % kClippyLineCount;
 	}
 	g_clippyLine = line;
 	g_clippyVisible = true;
+	g_clippyVisibleAtomic.store(true, std::memory_order_relaxed);
 	g_clippyShownMs = NowMs();
 	g_clippyId++;
 	Animate(kClippyAutoHideMs + 2000);
@@ -409,26 +487,20 @@ void ShowClippy(int line = -1) {
 void HideClippy() {
 	if (!g_clippyVisible) return;
 	g_clippyVisible = false;
+	g_clippyVisibleAtomic.store(false, std::memory_order_relaxed);
 	Animate(1500);
 }
 
-void TickClippy() {
-	// The probe's sequence moves on every mouse move/click in the game window.
-	const unsigned seq = g_UiCursorProbe.seq;
-	if (seq != g_lastProbeSeq) { g_lastProbeSeq = seq; g_lastInputMs.store(NowMs()); }
-	const unsigned long long now = NowMs();
-	if (g_lastInputMs.load() == 0) g_lastInputMs.store(now);
+void TickClippy(unsigned long long now, bool foreground) {
+	if (g_lastInputMs.load(std::memory_order_relaxed) == 0) g_lastInputMs.store(now, std::memory_order_relaxed);
 	if (g_clippyVisible) {
 		if (now - g_clippyShownMs > kClippyAutoHideMs) HideClippy();
 		return;
 	}
-	// Anywhere -- menu, demo, editor, even during a render -- with the game in front. Never while a
-	// capture could include our chrome (he would be baked into the take); a render that keeps the
-	// chrome out of its frames is fine, and there his answers are visual only (see `egg clippy`).
-	const bool busy = NativeUi_CustomizeUp() ||g_vegasCheck.load() == 2 || g_vegasPending || Osu_Active();
-	if (busy || ChromeHidden() || !GameForeground()) return;
-	if (now - g_lastInputMs.load() < kClippyIdleMs) return;
-	g_lastInputMs.store(now); // the roll is spent: another 5 idle minutes for the next one
+	// Anywhere -- menu, demo, editor, beside a render -- with the game in front.
+	if (!foreground || g_vegasCheck.load() == 2 || g_vegasPending || !EasterEggs_MayPopUp()) return;
+	if (now - g_lastInputMs.load(std::memory_order_relaxed) < kClippyIdleMs) return;
+	g_lastInputMs.store(now, std::memory_order_relaxed); // the roll is spent: another 5 idle minutes for the next one
 	if (U01() < kClippyChance) ShowClippy();
 }
 
@@ -449,7 +521,7 @@ bool HintActiveJson(JsonBuilder& j) {
 }
 
 void EnsureLoaded() {
-	if (!g_loaded) Load();
+	if (!g_loaded.load(std::memory_order_acquire)) Load();
 }
 
 // Puts the egg's world effect on or off. Called with g_mx held; the world modules never call back.
@@ -472,11 +544,47 @@ void Toggle(EasterEgg egg) { EasterEgg_Set(egg, !EasterEgg_Active(egg)); }
 // while open, it closes.
 void OsuCheat() {
 	if (Osu_Active()) { Osu_Close(); return; }
-	if (ChromeHidden()) { MvmDebugLog_LinefAlways("egg.osu", "not opened: this render captures the UI"); return; }
+	if (const char* why = OverlayBlockedReason()) { MvmDebugLog_LinefAlways("egg.osu", "not opened: %s", why); return; }
 	std::lock_guard<std::mutex> lock(g_mx);
 	if (g_osuOpenAtMs) return; // already on its way
+	HideClippy();
 	ShowBanner("CLICK THE CIRCLES", "300 300 300", "ready when you are.");
 	g_osuOpenAtMs = NowMs() + 2200;
+	g_osuOpenPending.store(true, std::memory_order_relaxed);
+}
+
+// Switches the world eggs off and puts back what they changed, without a goodbye banner.
+void EndWorldEggs(const char* why) {
+	for (int i = 0; i < (int)EasterEgg::Count; ++i) { // no lock here: Set takes it
+		if (!EasterEgg_Active((EasterEgg)i)) continue;
+		MvmDebugLog_LinefAlways("egg.cancel", "%s: %s", kEggNames[i], why);
+		EasterEgg_Set((EasterEgg)i, false, false);
+	}
+}
+
+// Takes the overlay eggs off the screen, osu! and Snake included. `dropVegas` also forgets an
+// intervention still waiting to show (Escape, a new level); a blocked moment keeps it for later.
+void EndOverlayEggs(bool dropVegas, const char* why) {
+	Osu_Close();
+	Snake_Close();
+	{
+		std::lock_guard<std::mutex> lock(g_mx);
+		g_osuOpenAtMs = 0; // a pending `osu` pop-up does not open after all
+		g_osuOpenPending.store(false, std::memory_order_relaxed);
+		HideClippy();
+		g_vegasCancelledThrough = g_vegasId;
+		g_vegasUpUntilMs.store(0, std::memory_order_relaxed);
+		if (dropVegas) {
+			g_vegasPending = false;
+			g_vegasPendingAtomic.store(false, std::memory_order_relaxed);
+			++g_vegasCheckGeneration; // an in-flight process scan cannot revive a dismissed clip
+			g_vegasCheck.store(0);
+		}
+		g_hintCancelledThrough = g_hintId;
+		g_hintUpUntilMs.store(0, std::memory_order_relaxed);
+		Animate(500);
+		MvmDebugLog_LinefAlways("egg.cancel", "overlay: %s, vegas through #%d", why, g_vegasCancelledThrough);
+	}
 }
 
 } // namespace
@@ -494,6 +602,12 @@ bool EasterEgg_Active(EasterEgg egg) {
 void EasterEgg_Set(EasterEgg egg, bool on, bool announce) {
 	const int i = (int)egg;
 	if (i < 0 || i >= (int)EasterEgg::Count) return;
+	if (on) {
+		if (const char* why = WorldBlockedReason()) {
+			MvmDebugLog_LinefAlways("egg.toggle", "%s not turned on: %s", kEggNames[i], why);
+			return;
+		}
+	}
 	std::lock_guard<std::mutex> lock(g_mx);
 	EnsureLoaded();
 	if (!ApplyWorld(egg, on)) {
@@ -522,62 +636,69 @@ void EasterEgg_Set(EasterEgg egg, bool on, bool announce) {
 }
 
 void EasterEggs_RunMainThreadFrame() {
-	const bool levelReset = g_levelResetPending.exchange(false);
-	{
+	static bool s_bodiesInited = false;
+	if (!s_bodiesInited) { s_bodiesInited = true; EasterEggBodies_RunMainThreadInit(); }
+
+	const bool levelReset = g_levelResetPending.exchange(false, std::memory_order_acq_rel);
+	const int escapes = g_escapeHits.load(std::memory_order_relaxed);
+	const bool escape = escapes != g_escapeSeen;
+	g_escapeSeen = escapes;
+
+	const unsigned long long now = NowMs();
+	// A render or recording, a load or the tour began under something that may not be there for it.
+	const char* worldBlocked = AnyWorldEggOn() ? WorldBlockedReason() : nullptr;
+	const char* overlayBlocked = AnyOverlayEggUp() ? OverlayBlockedReason() : nullptr;
+	// The probe's sequence moves on every mouse move/click in the game window.
+	const unsigned seq = g_UiCursorProbe.seq;
+	if (seq != g_lastProbeSeq) { g_lastProbeSeq = seq; g_lastInputMs.store(now, std::memory_order_relaxed); }
+
+	bool openOsu = false;
+	const bool osuPending = g_osuOpenPending.load(std::memory_order_relaxed);
+	const bool vegasWork = g_vegasCheck.load(std::memory_order_relaxed) != 0
+		|| g_vegasPendingAtomic.load(std::memory_order_relaxed);
+	const bool tickDue = !g_loaded.load(std::memory_order_acquire) || g_lastTickMs == 0 || (now - g_lastTickMs) >= 250;
+
+	const char* ended = levelReset ? "a new level" : escape ? "escape" : nullptr;
+	if (ended || overlayBlocked) EndOverlayEggs(ended != nullptr, ended ? ended : overlayBlocked);
+	if (ended || worldBlocked) EndWorldEggs(ended ? ended : worldBlocked);
+	if (levelReset) {
+		g_lastInputMs.store(now, std::memory_order_relaxed); // do not immediately reopen idle Clippy on the new level
+		g_konamiPos.store(0);
+		g_konamiSeen = g_konamiHits.load();
+	}
+
+	if (tickDue || osuPending || vegasWork || g_clippyVisibleAtomic.load(std::memory_order_relaxed)) {
 		std::lock_guard<std::mutex> lock(g_mx);
 		EnsureLoaded();
-		const unsigned long long now = NowMs();
-		const unsigned long long dt = g_lastTickMs ? (now - g_lastTickMs) : 0;
-		g_lastTickMs = now;
-		// A hitch (load screen, debugger) is not play time.
-		TickHints(dt > 1000 ? 0 : dt);
-		TickVegas();
-		TickClippy();
-		if (g_dirty && now - g_lastSaveMs > 60000) Save();
-	}
-	bool openOsu = false;
-	const int escapes = g_escapeHits.load();
-	const bool escape = escapes != g_escapeSeen;
-	const bool cancel = escape || levelReset;
-	g_escapeSeen = escapes;
-	{
-		std::lock_guard<std::mutex> lock(g_mx);
-		if (cancel) {
-			g_osuOpenAtMs = 0; // a pending `osu` pop-up does not open after all
-			HideClippy();
-			g_vegasCancelledThrough = g_vegasId;
-			g_vegasPending = false;
-			++g_vegasCheckGeneration; // an in-flight process scan cannot revive a dismissed clip
-			g_vegasCheck.store(0);
-			if (levelReset) {
-				g_hintCancelledThrough = g_hintId;
-				g_lastInputMs.store(NowMs()); // do not immediately reopen idle Clippy on the new level
-				g_konamiPos.store(0);
-				g_konamiSeen = g_konamiHits.load();
-			}
-			Animate(500);
-			MvmDebugLog_LinefAlways("egg.cancel", "reason=%s vegas through #%d; pending check discarded",
-				levelReset ? "level change" : "escape", g_vegasCancelledThrough);
+		if (tickDue) {
+			const unsigned long long dt = g_lastTickMs ? (now - g_lastTickMs) : 0;
+			g_lastTickMs = now;
+			const bool fg = GameForeground();
+			// A hitch (load screen, debugger) is not play time.
+			TickHints(dt > 1000 ? 0 : dt, fg);
+			TickClippy(now, fg);
+			if (g_dirty && now - g_lastSaveMs > 60000) Save();
+		} else if (g_clippyVisible) {
+			TickClippy(now, false);
 		}
-		if (g_osuOpenAtMs && NowMs() >= g_osuOpenAtMs) { g_osuOpenAtMs = 0; openOsu = true; }
-	}
-	if (cancel) {
-		// Everything off; only the first one says goodbye (a stack of banners would be noise).
-		bool announced = false;
-		for (int i = 0; i < (int)EasterEgg::Count; ++i) {
-			if (!EasterEgg_Active((EasterEgg)i)) continue;
-			EasterEgg_Set((EasterEgg)i, false, !levelReset && !announced);
-			announced = true;
+		if (vegasWork) TickVegas();
+		if (g_clippyVisible && NativeUi_WantsKeyboard()) HideClippy(); // out of the way of a field
+		if (g_osuOpenAtMs && now >= g_osuOpenAtMs) {
+			g_osuOpenAtMs = 0;
+			g_osuOpenPending.store(false, std::memory_order_relaxed);
+			openOsu = true;
 		}
 	}
-	if (levelReset) { Osu_Close(); Snake_Close(); }
 	// Consume toggles before updating audio/cosmetic ownership or either mini-game.
 	EasterEggUwu_RunFrame();
 	Snake_RunFrame();
-	if (openOsu) Osu_Open();
-	// The Konami code is the disco's door (outside the lock: Set takes it).
+	if (openOsu) { Snake_Close(); Osu_Open(); }
+	// The Konami code is the disco's door (outside the lock: Set takes it). Not while typing.
 	const int hits = g_konamiHits.load();
-	if (hits != g_konamiSeen) { g_konamiSeen = hits; Toggle(EasterEgg::Disco); }
+	if (hits != g_konamiSeen) {
+		g_konamiSeen = hits;
+		if (!AfxConsoleVisible() && !NativeUi_WantsKeyboard() && !Osu_Active() && !Snake_Active()) Toggle(EasterEgg::Disco);
+	}
 
 	EasterEggLighting_RunFrame();
 	EasterEggChickens_RunFrame();
@@ -655,6 +776,7 @@ void NextChapter() {
 	{
 		std::lock_guard<std::mutex> lock(g_mx);
 		g_chapterTitle = title;
+		Animate(3500);
 	}
 	g_chapterMs.store(NowMs());
 	g_chapter.store(n);
@@ -683,8 +805,6 @@ void EasterEggs_OnWindowMessage(unsigned msg, unsigned long long wParam) {
 	case WM_KEYDOWN: {
 		g_lastInputMs.store(NowMs());
 		const int vk = (int)wParam;
-		// osu! and Snake own Escape while they are open (back / close).
-		if (vk == VK_ESCAPE && !Osu_Active() && !Snake_Active()) g_escapeHits.fetch_add(1);
 		int pos = g_konamiPos.load();
 		if (vk == kKonami[pos]) pos++;
 		else pos = (vk == kKonami[0]) ? 1 : 0;
@@ -698,15 +818,63 @@ void EasterEggs_OnWindowMessage(unsigned msg, unsigned long long wParam) {
 		g_lastInputMs.store(NowMs());
 		g_clickSeq.fetch_add(1);
 		break;
-	case WM_MOUSEWHEEL: case WM_CHAR:
+	case WM_CHAR:
+		if (wParam >= 32) g_lastCharMs.store(NowMs());
+		g_lastInputMs.store(NowMs());
+		break;
+	case WM_MOUSEWHEEL:
 		g_lastInputMs.store(NowMs());
 		break;
 	default: break;
 	}
 }
 
+bool EasterEggs_OnEscape(unsigned msg, bool repeat, bool elsewhere) {
+	if (msg == WM_KEYUP) {
+		const bool held = g_escapeHeld;
+		g_escapeHeld = false;
+		return held;
+	}
+	if (msg != WM_KEYDOWN) return false;
+	if (repeat) return g_escapeHeld; // a held key belongs to whoever took the press
+	g_escapeHeld = !elsewhere && (AnyWorldEggOn() || AnyOverlayEggUp());
+	if (g_escapeHeld) g_escapeHits.fetch_add(1);
+	return g_escapeHeld;
+}
+
+bool EasterEggs_KeyboardElsewhere() {
+	// CS2 reports its main menu as a pause menu too, so that one counts only over a map or demo.
+	return AfxConsoleVisible() || NativeUi_WantsKeyboard() || HudBlackout_Active()
+		|| (WorldReady() && UiInputGate_ForeignUiOpen(false));
+}
+
+bool EasterEggs_MayPopUp() {
+	return !OverlayBlockedReason() && !Typing() && !EasterEggs_KeyboardElsewhere()
+		&& !AnyOverlayEggUp() && !NativeUi_CustomizeUp();
+}
+
 void EasterEggs_OnRenderStarted() {
+	// Now, not next frame: the job records the look it has to put back in its first frames, and that
+	// must be the user's own.
+	EndWorldEggs("a render started");
 	StartVegasCheck();
+}
+
+bool EasterEggs_OverlayNeeded() {
+	if (Osu_Active() || Snake_Active()) return true;
+	if (g_clippyVisibleAtomic.load(std::memory_order_relaxed)) return true;
+	if (g_vegasPendingAtomic.load(std::memory_order_relaxed)) return true;
+	if (NowMs() < g_animUntilMsAtomic.load(std::memory_order_relaxed)) return true;
+	for (int i = 0; i < (int)EasterEgg::Count; ++i)
+		if (g_eggOn[i].load(std::memory_order_relaxed)) return true;
+	return false;
+}
+
+void EasterEggs_GetEventIds(int& hintId, int& vegasId, int& bayBlasts, int& chapter) {
+	hintId = g_hintIdAtomic.load(std::memory_order_relaxed);
+	vegasId = g_vegasIdAtomic.load(std::memory_order_relaxed);
+	bayBlasts = EasterEggBay_BlastCount();
+	chapter = g_chapter.load(std::memory_order_relaxed);
 }
 
 bool EasterEggs_BuildOverlayJson(std::string& out) {
@@ -716,18 +884,22 @@ bool EasterEggs_BuildOverlayJson(std::string& out) {
 
 	// Cursor in client fractions, and whether a pointer is actually on screen (steering the free
 	// cam hides it; then the sparkles drift ambiently instead of trailing a cursor nobody sees).
+	// Only queried when E-girl mode is active so moving the mouse while idle never churns Win32
+	// cursor APIs or invalidates the overlay JSON attribute.
 	double cx = 0.5, cy = 0.5;
 	bool cvis = false;
-	HWND hwnd = g_UiCursorProbe.hwnd;
-	RECT rc{};
-	if (hwnd && GetClientRect(hwnd, &rc) && rc.right > 0 && rc.bottom > 0) {
-		POINT pt{};
-		CURSORINFO ci{}; ci.cbSize = sizeof(ci);
-		if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt)) {
-			cx = (double)pt.x / rc.right;
-			cy = (double)pt.y / rc.bottom;
-			cvis = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor
-				&& cx >= 0.0 && cx <= 1.0 && cy >= 0.0 && cy <= 1.0 && GetForegroundWindow() == hwnd;
+	if (egirl) {
+		HWND hwnd = g_UiCursorProbe.hwnd;
+		RECT rc{};
+		if (hwnd && GetClientRect(hwnd, &rc) && rc.right > 0 && rc.bottom > 0) {
+			POINT pt{};
+			CURSORINFO ci{}; ci.cbSize = sizeof(ci);
+			if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt)) {
+				cx = (double)pt.x / rc.right;
+				cy = (double)pt.y / rc.bottom;
+				cvis = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor
+					&& cx >= 0.0 && cx <= 1.0 && cy >= 0.0 && cy <= 1.0 && GetForegroundWindow() == hwnd;
+			}
 		}
 	}
 
@@ -796,8 +968,7 @@ void EasterEggs_CheatCode(const char* code) {
 void EasterEggs_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 	const char* sub = argc >= 3 ? args->ArgV(2) : "status";
 	if (0 == _stricmp(sub, "cancel")) {
-		// Same queued main-thread path as Escape outside osu!, without synthesizing window input.
-		if (Osu_Active()) { advancedfx::Message("egg cancel: osu owns Escape; close osu first.\n"); return; }
+		// The same queued main-thread path as Escape, without synthesizing window input.
 		g_escapeHits.fetch_add(1);
 		advancedfx::Message("egg cancel: queued.\n");
 		return;
@@ -836,9 +1007,10 @@ void EasterEggs_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*
 		// snake [open|ask|yes|no|close]: ask = the long-render prompt, yes/no = its answers.
 		const char* a = argc >= 4 ? args->ArgV(3) : "open";
 		if (0 == _stricmp(a, "close")) Snake_Close();
+		else if (0 == _stricmp(a, "no")) Snake_Answer(false);
+		else if (const char* why = OverlayBlockedReason()) advancedfx::Message("snake: not during %s.\n", why);
 		else if (0 == _stricmp(a, "ask")) Snake_Ask();
 		else if (0 == _stricmp(a, "yes")) Snake_Answer(true);
-		else if (0 == _stricmp(a, "no")) Snake_Answer(false);
 		else Snake_Open();
 		advancedfx::Message("%s\n", Snake_Status().c_str());
 		return;
@@ -850,7 +1022,9 @@ void EasterEggs_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*
 	}
 	if (0 == _stricmp(sub, "boom")) {
 		// A Michael Bay blast in front of the camera, no death needed.
+		if (const char* why = WorldBlockedReason()) { advancedfx::Message("boom: not during %s.\n", why); return; }
 		EasterEggBay_TestBlast();
+		{ std::lock_guard<std::mutex> lock(g_mx); Animate(1000); }
 		return;
 	}
 	if (0 == _stricmp(sub, "chapter")) {
@@ -860,6 +1034,7 @@ void EasterEggs_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*
 	}
 	if (0 == _stricmp(sub, "hint")) {
 		// hint [index] [loud|faint]: preview a hint without touching the scheduler.
+		if (const char* why = OverlayBlockedReason()) { advancedfx::Message("hint: not during %s.\n", why); return; }
 		std::lock_guard<std::mutex> lock(g_mx);
 		int index = argc >= 4 ? atoi(args->ArgV(3)) : (int)(U01() * kHintCount);
 		if (index < 0 || index >= kHintCount) index = 0;
@@ -871,26 +1046,25 @@ void EasterEggs_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*
 	if (0 == _stricmp(sub, "vegas")) {
 		// vegas test = play the intervention now; vegas check = run the real process check.
 		if (argc >= 4 && 0 == _stricmp(args->ArgV(3), "check")) { StartVegasCheck(); advancedfx::Message("vegas: checking processes...\n"); }
+		else if (const char* why = OverlayBlockedReason()) advancedfx::Message("vegas: not during %s.\n", why);
 		else { std::lock_guard<std::mutex> lock(g_mx); TriggerVegas(); }
 		return;
 	}
 	if (0 == _stricmp(sub, "clippy")) {
 		const char* a = argc >= 4 ? args->ArgV(3) : "show";
+		const char* why = OverlayBlockedReason();
 		{
 			std::lock_guard<std::mutex> lock(g_mx);
 			// show [line]: a specific line (0-based) or a random one.
-			if (0 == _stricmp(a, "show")) { ShowClippy(argc >= 5 ? atoi(args->ArgV(4)) : -1); return; }
+			if (0 == _stricmp(a, "show")) {
+				if (why) advancedfx::Message("clippy: not during %s.\n", why);
+				else ShowClippy(argc >= 5 ? atoi(args->ArgV(4)) : -1);
+				return;
+			}
 			HideClippy();
 		}
-		// Every answer is a different door; "ok" (and anything unknown) just sends him away. During a
-		// render he is visual only: anything that would change the game (and so the take) is ignored --
-		// only the overlays (Snake, osu!) still open.
-		if (RenderSessionDriver_IsActive()) {
-			if (0 == _stricmp(a, "snake")) Snake_Open();
-			else if (0 == _stricmp(a, "osu")) OsuCheat();
-			else if (0 != _stricmp(a, "ok")) MvmDebugLog_LinefAlways("egg.clippy", "'%s' ignored: a render is running", a);
-			return;
-		}
+		// Every answer is a different door; "ok" (and anything unknown) just sends him away. The world
+		// eggs refuse by themselves while a render runs.
 		if (0 == _stricmp(a, "yes")) EasterEgg_Set(EasterEgg::EGirl, true);
 		else if (0 == _stricmp(a, "absolutely")) EasterEgg_Set(EasterEgg::MichaelBay, true);
 		else if (0 == _stricmp(a, "bass")) EasterEgg_Set(EasterEgg::Disco, true);
@@ -899,7 +1073,7 @@ void EasterEggs_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*
 		else if (0 == _stricmp(a, "bighead")) EasterEgg_Set(EasterEgg::BigHead, true);
 		else if (0 == _stricmp(a, "wes")) EasterEgg_Set(EasterEgg::WesAnderson, true);
 		else if (0 == _stricmp(a, "osu")) OsuCheat();
-		else if (0 == _stricmp(a, "snake")) Snake_Open();
+		else if (0 == _stricmp(a, "snake") && !why) Snake_Open();
 		return;
 	}
 	if (0 == _stricmp(sub, "resethints")) {

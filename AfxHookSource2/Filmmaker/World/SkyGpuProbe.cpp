@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cstdio>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,7 @@ struct ShaderRecord {
 	bool dumped = false;
 };
 
+std::mutex s_shaderMutex;
 std::map<void*, ShaderRecord> s_shaders;
 size_t s_shaderBytes = 0;
 constexpr size_t kShaderByteBudget = 128u * 1024u * 1024u;
@@ -187,6 +189,7 @@ void ClearCaptureState() {
 void RememberShader(void* shader, const void* bytecode, SIZE_T bytecodeBytes) {
 	if (!shader || !bytecode || bytecodeBytes == 0 || bytecodeBytes > 16u * 1024u * 1024u)
 		return;
+	std::lock_guard<std::mutex> lock(s_shaderMutex);
 	// Keep a bounded cache while the game creates shader variants. The sky shader is dumped on its
 	// first matching draw, well before this budget is reached.
 	while (s_shaderBytes + bytecodeBytes > kShaderByteBudget && !s_shaders.empty()) {
@@ -335,16 +338,17 @@ void SampleStructuredBuffer(ID3D11DeviceContext* context, ID3D11Resource* source
 void SampleEffectStructuredBuffers(ID3D11DeviceContext* context, unsigned candidate) {
 	if (!context || !s_effectsOnly.load(std::memory_order_acquire)
 		|| s_structuredSampled.exchange(true, std::memory_order_acq_rel)) return;
-	ID3D11ShaderResourceView* views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
-	context->VSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, views);
-	for (unsigned slot : { 12u, 13u }) {
-		ID3D11ShaderResourceView* view = views[slot];
+	// Fetch only slots 12 and 13 instead of all 128 slots so zero unrelated SRV refs leak.
+	ID3D11ShaderResourceView* views[2] = {};
+	context->VSGetShaderResources(12, 2, views);
+	for (unsigned i = 0; i < 2; ++i) {
+		ID3D11ShaderResourceView* view = views[i];
 		if (!view) continue;
 		D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
 		view->GetDesc(&desc);
 		ID3D11Resource* resource = nullptr;
 		view->GetResource(&resource);
-		SampleStructuredBuffer(context, resource, desc, candidate, slot);
+		SampleStructuredBuffer(context, resource, desc, candidate, 12u + i);
 		if (resource) resource->Release();
 		view->Release();
 	}
@@ -499,8 +503,14 @@ void SkyGpuProbe_NotePixelShaderCreated(ID3D11PixelShader* shader, const void* b
 
 void SkyGpuProbe_DumpBoundShader(ID3D11DeviceChild* shader, const char* stage) {
 	if (!shader || !stage || !MvmDebugLog_Active()) return;
-	auto it = s_shaders.find(shader);
-	if (it == s_shaders.end() || it->second.dumped || it->second.bytes.empty()) return;
+	std::vector<unsigned char> copyBytes;
+	{
+		std::lock_guard<std::mutex> lock(s_shaderMutex);
+		auto it = s_shaders.find(shader);
+		if (it == s_shaders.end() || it->second.dumped || it->second.bytes.empty()) return;
+		it->second.dumped = true;
+		copyBytes = it->second.bytes;
+	}
 	const std::string name = ShaderDebugName(shader);
 	char appData[MAX_PATH] = {};
 	DWORD n = GetEnvironmentVariableA("APPDATA", appData, sizeof(appData));
@@ -510,20 +520,28 @@ void SkyGpuProbe_DumpBoundShader(ID3D11DeviceChild* shader, const char* stage) {
 		appData, stage, (void*)shader);
 	FILE* file = nullptr;
 	if (fopen_s(&file, path, "wb") != 0 || !file) return;
-	fwrite(it->second.bytes.data(), 1, it->second.bytes.size(), file);
+	fwrite(copyBytes.data(), 1, copyBytes.size(), file);
 	fclose(file);
-	it->second.dumped = true;
 	MvmDebugLog_LinefAlways("world.skygpu",
 		"shaderDump stage=%s name='%s' bytes=%zu path='%s'", stage,
-		name.empty() ? "?" : name.c_str(), it->second.bytes.size(), path);
+		name.empty() ? "?" : name.c_str(), copyBytes.size(), path);
 }
 
 void SkyGpuProbe_LogShaderReflection(ID3D11DeviceChild* shader, const char* stage) {
 	if (!shader || !stage || !MvmDebugLog_Active()) return;
-	auto it = s_shaders.find(shader);
-	if (it == s_shaders.end() || it->second.bytes.empty()) {
+	std::vector<unsigned char> copyBytes;
+	bool recorded = false;
+	{
+		std::lock_guard<std::mutex> lock(s_shaderMutex);
+		auto it = s_shaders.find(shader);
+		if (it != s_shaders.end()) {
+			recorded = true;
+			copyBytes = it->second.bytes;
+		}
+	}
+	if (copyBytes.empty()) {
 		MvmDebugLog_LinefAlways("world.skygpu", "reflection stage=%s unavailable shader=%p recorded=%d",
-			stage, (void*)shader, it == s_shaders.end() ? 0 : 1);
+			stage, (void*)shader, recorded ? 1 : 0);
 		return;
 	}
 	D3DReflectFn reflect = ResolveD3DReflect();
@@ -532,11 +550,11 @@ void SkyGpuProbe_LogShaderReflection(ID3D11DeviceChild* shader, const char* stag
 		return;
 	}
 	ID3D11ShaderReflection* reflection = nullptr;
-	const HRESULT result = reflect(it->second.bytes.data(), it->second.bytes.size(),
+	const HRESULT result = reflect(copyBytes.data(), copyBytes.size(),
 		__uuidof(ID3D11ShaderReflection), reinterpret_cast<void**>(&reflection));
 	if (FAILED(result) || !reflection) {
 		MvmDebugLog_LinefAlways("world.skygpu", "reflection stage=%s failed hr=0x%08x bytes=%zu",
-			stage, (unsigned)result, it->second.bytes.size());
+			stage, (unsigned)result, copyBytes.size());
 		return;
 	}
 	D3D11_SHADER_DESC shaderDesc = {};

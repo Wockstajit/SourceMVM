@@ -24,6 +24,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 
 // Same engine pointer CosmeticDemoSync.cpp uses to read the demo's paused state.
 extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
@@ -204,8 +205,8 @@ void BindAttachment(CEntityInstance* ent) {
 constexpr size_t kDiffEntityBytes = 0x2000; // entity base window
 constexpr size_t kDiffBodyBytes = 0x1000;   // body-component window (skeleton/animgraph state)
 
-unsigned char g_snapEnt[kDiffEntityBytes];
-unsigned char g_snapBody[kDiffBodyBytes];
+std::unique_ptr<unsigned char[]> g_snapEnt;
+std::unique_ptr<unsigned char[]> g_snapBody;
 bool  g_haveSnap = false;
 int   g_diffIdx = -1;
 void* g_diffBody = nullptr;
@@ -242,10 +243,12 @@ void DiffSnapshot(int index) {
 	CEntityInstance* ent = WideResolve(index);
 	if (!ent) { advancedfx::Warning("mvm_previewprobe diff: idx %d does not resolve.\n", index); return; }
 	void* body = BodyComponentOf(ent);
-	memset(g_snapEnt, 0, sizeof(g_snapEnt));
-	memset(g_snapBody, 0, sizeof(g_snapBody));
-	const bool okEnt = SafeCopy(g_snapEnt, ent, kDiffEntityBytes);
-	const bool okBody = body ? SafeCopy(g_snapBody, body, kDiffBodyBytes) : false;
+	if (!g_snapEnt) g_snapEnt.reset(new unsigned char[kDiffEntityBytes]);
+	if (!g_snapBody) g_snapBody.reset(new unsigned char[kDiffBodyBytes]);
+	memset(g_snapEnt.get(), 0, kDiffEntityBytes);
+	memset(g_snapBody.get(), 0, kDiffBodyBytes);
+	const bool okEnt = SafeCopy(g_snapEnt.get(), ent, kDiffEntityBytes);
+	const bool okBody = body ? SafeCopy(g_snapBody.get(), body, kDiffBodyBytes) : false;
 	g_diffIdx = index;
 	g_diffBody = body;
 	g_haveSnap = okEnt;
@@ -255,26 +258,26 @@ void DiffSnapshot(int index) {
 }
 
 void DiffReport() {
-	if (!g_haveSnap || g_diffIdx < 0) {
+	if (!g_haveSnap || g_diffIdx < 0 || !g_snapEnt || !g_snapBody) {
 		advancedfx::Warning("mvm_previewprobe diff: no snapshot -- run `diff <index>` first.\n");
 		return;
 	}
 	CEntityInstance* ent = WideResolve(g_diffIdx);
 	if (!ent) { advancedfx::Warning("mvm_previewprobe diff: idx %d no longer resolves.\n", g_diffIdx); return; }
 
-	static unsigned char nowEnt[kDiffEntityBytes];
-	static unsigned char nowBody[kDiffBodyBytes];
-	const bool okEnt = SafeCopy(nowEnt, ent, kDiffEntityBytes);
+	std::unique_ptr<unsigned char[]> nowEnt(new unsigned char[kDiffEntityBytes]);
+	std::unique_ptr<unsigned char[]> nowBody(new unsigned char[kDiffBodyBytes]);
+	const bool okEnt = SafeCopy(nowEnt.get(), ent, kDiffEntityBytes);
 	void* body = BodyComponentOf(ent);
 	const bool sameBody = (body == g_diffBody) && body;
-	const bool okBody = sameBody ? SafeCopy(nowBody, body, kDiffBodyBytes) : false;
+	const bool okBody = sameBody ? SafeCopy(nowBody.get(), body, kDiffBodyBytes) : false;
 
 	int hitsEnt = 0, hitsBody = 0;
 	if (okEnt) {
 		for (size_t off = 0; off + 4 <= kDiffEntityBytes && hitsEnt < 24; off += 4) {
 			float a, b;
-			memcpy(&a, g_snapEnt + off, 4);
-			memcpy(&b, nowEnt + off, 4);
+			memcpy(&a, g_snapEnt.get() + off, 4);
+			memcpy(&b, nowEnt.get() + off, 4);
 			if (!FloatPlausibleClock(a, b)) continue;
 			++hitsEnt;
 			advancedfx::Message("  ENT +0x%04X  %.5f -> %.5f  (d=%.5f)\n", (unsigned)off, a, b, b - a);
@@ -286,8 +289,8 @@ void DiffReport() {
 	if (okBody) {
 		for (size_t off = 0; off + 4 <= kDiffBodyBytes && hitsBody < 24; off += 4) {
 			float a, b;
-			memcpy(&a, g_snapBody + off, 4);
-			memcpy(&b, nowBody + off, 4);
+			memcpy(&a, g_snapBody.get() + off, 4);
+			memcpy(&b, nowBody.get() + off, 4);
 			if (!FloatPlausibleClock(a, b)) continue;
 			++hitsBody;
 			advancedfx::Message("  BODY +0x%04X  %.5f -> %.5f  (d=%.5f)\n", (unsigned)off, a, b, b - a);
@@ -323,7 +326,12 @@ struct Snap {
 	unsigned char n[kSnapNodeBytes];
 };
 
-Snap g_snapA, g_snapB, g_snapC;
+std::unique_ptr<Snap> g_snapA, g_snapB, g_snapC;
+
+Snap& EnsureSnap(std::unique_ptr<Snap>& slot) {
+	if (!slot) slot = std::make_unique<Snap>();
+	return *slot;
+}
 
 bool TakeSnap(Snap& s, int idx) {
 	CEntityInstance* ent = WideResolve(idx);
@@ -369,36 +377,36 @@ void SnapReportWindow(const char* tag, const unsigned char* a, const unsigned ch
 }
 
 void SnapReport(int maxHits) {
-	if (!g_snapA.ok || !g_snapB.ok || !g_snapC.ok) {
+	if (!g_snapA || !g_snapB || !g_snapC || !g_snapA->ok || !g_snapB->ok || !g_snapC->ok) {
 		advancedfx::Warning("mvm_previewprobe snap: need all three snapshots"
 			" (snap a <idx> -> wait -> snap b -> fix -> snap c).\n");
 		return;
 	}
-	if (g_snapA.idx != g_snapB.idx || g_snapA.idx != g_snapC.idx
-		|| g_snapA.ent != g_snapB.ent || g_snapA.ent != g_snapC.ent) {
+	if (g_snapA->idx != g_snapB->idx || g_snapA->idx != g_snapC->idx
+		|| g_snapA->ent != g_snapB->ent || g_snapA->ent != g_snapC->ent) {
 		advancedfx::Warning("mvm_previewprobe snap: the pawn changed between snapshots"
 			" (A idx=%d ent=%p, B idx=%d ent=%p, C idx=%d ent=%p) -- retake them.\n",
-			g_snapA.idx, g_snapA.ent, g_snapB.idx, g_snapB.ent, g_snapC.idx, g_snapC.ent);
+			g_snapA->idx, g_snapA->ent, g_snapB->idx, g_snapB->ent, g_snapC->idx, g_snapC->ent);
 		return;
 	}
 	int hEnt = 0, hBody = 0, hNode = 0;
-	SnapReportWindow("ENT", g_snapA.e, g_snapB.e, g_snapC.e, kSnapEntBytes, maxHits, &hEnt);
-	if (g_snapA.body && g_snapA.body == g_snapB.body && g_snapA.body == g_snapC.body)
-		SnapReportWindow("BODY", g_snapA.b, g_snapB.b, g_snapC.b, kSnapBodyBytes, maxHits, &hBody);
-	if (g_snapA.node && g_snapA.node == g_snapB.node && g_snapA.node == g_snapC.node)
-		SnapReportWindow("NODE", g_snapA.n, g_snapB.n, g_snapC.n, kSnapNodeBytes, maxHits, &hNode);
+	SnapReportWindow("ENT", g_snapA->e, g_snapB->e, g_snapC->e, kSnapEntBytes, maxHits, &hEnt);
+	if (g_snapA->body && g_snapA->body == g_snapB->body && g_snapA->body == g_snapC->body)
+		SnapReportWindow("BODY", g_snapA->b, g_snapB->b, g_snapC->b, kSnapBodyBytes, maxHits, &hBody);
+	if (g_snapA->node && g_snapA->node == g_snapB->node && g_snapA->node == g_snapC->node)
+		SnapReportWindow("NODE", g_snapA->n, g_snapB->n, g_snapC->n, kSnapNodeBytes, maxHits, &hNode);
 	advancedfx::Message(
 		"mvm_previewprobe snap report: idx=%d ent=%p entHits=%d bodyHits=%d nodeHits=%d"
 		" meshMask A=0x%llx B=0x%llx C=0x%llx\n",
-		g_snapA.idx, g_snapA.ent, hEnt, hBody, hNode,
-		(unsigned long long)g_snapA.meshMask, (unsigned long long)g_snapB.meshMask,
-		(unsigned long long)g_snapC.meshMask);
+		g_snapA->idx, g_snapA->ent, hEnt, hBody, hNode,
+		(unsigned long long)g_snapA->meshMask, (unsigned long long)g_snapB->meshMask,
+		(unsigned long long)g_snapC->meshMask);
 	if (MvmDebugLog_Active())
 		MvmDebugLog_LinefAlways("preview.snap",
 			"REPORT idx=%d ent=%p entHits=%d bodyHits=%d nodeHits=%d maskA=0x%llx maskB=0x%llx maskC=0x%llx",
-			g_snapA.idx, g_snapA.ent, hEnt, hBody, hNode,
-			(unsigned long long)g_snapA.meshMask, (unsigned long long)g_snapB.meshMask,
-			(unsigned long long)g_snapC.meshMask);
+			g_snapA->idx, g_snapA->ent, hEnt, hBody, hNode,
+			(unsigned long long)g_snapA->meshMask, (unsigned long long)g_snapB->meshMask,
+			(unsigned long long)g_snapC->meshMask);
 }
 
 // ---- raw window read / write levers ----------------------------------------------------------
@@ -850,15 +858,15 @@ void PreviewSceneProbe_RunCommand(int argc, advancedfx::ICommandArgs* args, cons
 			return;
 		}
 		Snap* target = nullptr;
-		if (0 == _stricmp(which, "a")) target = &g_snapA;
-		else if (0 == _stricmp(which, "b")) target = &g_snapB;
-		else if (0 == _stricmp(which, "c")) target = &g_snapC;
+		if (0 == _stricmp(which, "a")) target = &EnsureSnap(g_snapA);
+		else if (0 == _stricmp(which, "b")) target = &EnsureSnap(g_snapB);
+		else if (0 == _stricmp(which, "c")) target = &EnsureSnap(g_snapC);
 		if (!target) {
 			advancedfx::Warning("usage: %s snap a <index> | %s snap b | %s snap c | %s snap report [max]\n",
 				cmd, cmd, cmd, cmd);
 			return;
 		}
-		int idx = (argc >= 4) ? std::atoi(args->ArgV(3)) : g_snapA.idx;
+		int idx = (argc >= 4) ? std::atoi(args->ArgV(3)) : (g_snapA ? g_snapA->idx : -1);
 		if (idx < 0) { advancedfx::Warning("%s: snap a needs an index first.\n", cmd); return; }
 		const bool ok = TakeSnap(*target, idx);
 		advancedfx::Message("%s: snap %s idx=%d ok=%d ent=%p body=%p node=%p meshMask=0x%llx paused=%d\n",

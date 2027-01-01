@@ -49,14 +49,16 @@ void DemoBarButtons::RestoreNative() {
 	// Delete our button row and un-hide the native dropdown. Only run while the
 	// context panel is valid (a demo is playing); the caller guarantees that.
 	if (m_injected && m_bridge.ContextPanel()) {
-		m_bridge.RunScript(
+		m_bridge.RunScriptCached(
 			"(function(){var c=$.GetContextPanel();"
 			"var r=c.FindChildTraverse('MirvSpeedRow'); if(r) r.DeleteAsync(0);"
 			"var t=c.FindChildTraverse('TimeScale'); if(t) t.visible=true;"
-			"var s=c.FindChildTraverse('SpeedSliderContainer'); if(s) s.visible=true;})();");
+			"var s=c.FindChildTraverse('SpeedSliderContainer'); if(s) s.visible=true;})();",
+			"mvm/speedbar.restore");
 	}
 	m_injected = false;
 	m_anchor = nullptr;
+	m_hasPublished = false;
 }
 
 void DemoBarButtons::RunFrame() {
@@ -97,21 +99,27 @@ void DemoBarButtons::RunFrame() {
 		return;
 	}
 
-	// Locate the native speed-controls container. Until the demo bar is built,
-	// do nothing -> the native dropdown stays fully functional (graceful fallback).
-	void* anchor = FindChildById(hud, "SpeedControls");
-	if (!anchor) {
-		m_injected = false;
-		m_anchor = nullptr;
-		return;
-	}
-	if (anchor != m_anchor) { // demo bar (re)built -> (re)inject
-		m_anchor = anchor;
-		m_injected = false;
+	// Locate the native speed-controls container. Once injected, re-verify every 30 frames
+	// instead of walking the full HUD panel tree every frame (and refresh mirvcursor at 2 Hz
+	// so livejs hot-reloads pick up the live timescale even when the mouse is stationary).
+	if (!m_injected || (++m_anchorCheckFrames % 30) == 0) {
+		void* anchor = FindChildById(hud, "SpeedControls");
+		if (!anchor) {
+			m_injected = false;
+			m_anchor = nullptr;
+			m_hasPublished = false;
+			return;
+		}
+		if (anchor != m_anchor) { // demo bar (re)built -> (re)inject
+			m_anchor = anchor;
+			m_injected = false;
+		}
+		m_hasPublished = false;
 	}
 
 	if (!m_injected) {
 		m_injected = Inject();
+		m_hasPublished = false;
 		if (m_injected && m_symCursor < 0)
 			m_symCursor = m_bridge.MakeSymbol("mirvcursor");
 	}
@@ -134,22 +142,22 @@ void DemoBarButtons::RunFrame() {
 void DemoBarButtons::PublishCursor(void* hud) {
 	if (m_symCursor < 0)
 		return;
-	// LOOK IT UP EVERY FRAME -- never cache the panel across frames.
-	//
-	// Anything else can replace #MirvSpeedRow without going through this class: the live-reload
-	// tool (`mirv_filmmaker livejs`) re-runs the injected script, which deletes the old row and
-	// builds a new one. A cached pointer then refers to freed memory and this function writes an
-	// attribute straight into it every frame -- a native fault, so the process exits with no crash
-	// dump. That was reproducible: `speedbar off/on` (which goes through this class and resets the
-	// cache) survived repeatedly, while the FIRST livejs re-injection killed it every time.
-	//
-	// The lookup is a tree walk, but RunFrame already does one for "SpeedControls" each frame, so
-	// this is the same order of cost and buys correctness against any external replacement.
+	int x = 0, y = 0; bool lmb = false, rmb = false, shift = false; unsigned seq = 0;
+	CameraBridge_GetUiCursor(x, y, lmb, rmb, shift, seq);
+	const double timescale = DemoTimescale_Get();
+	if (m_hasPublished && x == m_lastCursorX && y == m_lastCursorY && lmb == m_lastCursorLmb
+		&& seq == m_lastCursorSeq && timescale == m_lastTimescale)
+		return;
+	// LOOK IT UP WHEN PUBLISHING -- never cache the panel across frames (livejs can replace it).
 	void* row = FindChildById(hud, "MirvSpeedRow");
 	if (!row)
 		return;
-	int x = 0, y = 0; bool lmb = false, rmb = false, shift = false; unsigned seq = 0;
-	CameraBridge_GetUiCursor(x, y, lmb, rmb, shift, seq);
+	m_lastCursorX = x;
+	m_lastCursorY = y;
+	m_lastCursorLmb = lmb;
+	m_lastCursorSeq = seq;
+	m_lastTimescale = timescale;
+	m_hasPublished = true;
 	// Field 5 is the engine's demo speed, appended to this same per-frame string rather than given
 	// its own attribute: the script already parses this one every frame, and the two values are
 	// read together. It is here because the SAME scrubber is also mounted in the camera timeline
@@ -157,7 +165,7 @@ void DemoBarButtons::PublishCursor(void* hud) {
 	// GetDemoControllerState() is not available on this context panel (Movie/DemoTimescale.h).
 	char buf[128];
 	_snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d %d %d %u %g", x, y, lmb ? 1 : 0, seq,
-		DemoTimescale_Get());
+		timescale);
 	m_bridge.SetAttributeString(row, m_symCursor, buf);
 }
 

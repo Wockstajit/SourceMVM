@@ -45,24 +45,30 @@ struct StepConstants {
     float blasts[kGroundFogBlasts][4];
 };
 static_assert(sizeof(StepConstants) % 16 == 0, "D3D constant alignment");
-enum Entry { Curl, Force, Advect, Divergence, Jacobi, Project, Init, Rebase, Smooth, FrontMask, FrontNearby }; // the order of GroundFogShaderEntries
+enum Entry { Curl, Force, Advect, Divergence, Jacobi, Jacobi2, Project, Init, Rebase, SmoothX, SmoothY, FrontMask, FrontNearby }; // the order of GroundFogShaderEntries
 
+struct CompiledGroundFogShaders {
+    ComPtr<ID3DBlob> cs[GroundFogShaderEntryCount];
+    ComPtr<ID3DBlob> overlayVS, overlayPS;
+    bool ok = false;
+};
 struct State {
     ComPtr<ID3D11Device> device;
+    std::future<CompiledGroundFogShaders> shaderJob;
     ComPtr<ID3D11ComputeShader> shaders[GroundFogShaderEntryCount];
     ComPtr<ID3D11VertexShader> overlayVS;
     ComPtr<ID3D11PixelShader> overlayPS;
     ComPtr<ID3D11Buffer> constants;
     ComPtr<ID3D11SamplerState> sampler;
     Surface fluid[2], pressure[2], scalar, smooth;
-    // The walls: each cell's roof read from the weather cover a few rows a frame, then the mask.
+    // The walls: sampled and converted on a background worker from WeatherCoverSnapshot().
     ComPtr<ID3D11Texture2D> wallTexture;
     ComPtr<ID3D11ShaderResourceView> wallSrv;
-    std::vector<float> wallTops;
-    int wallRow = 0;
+    std::future<std::vector<uint8_t>> wallJob;
+    std::string wallPendingKey;
     bool wallsDone = false;
     int current = 0, currentPressure = 0;
-    bool ready = false;
+    bool ready = false, shaderJobStarted = false;
     // The grid and everything simulated on it. Cleared together.
     GroundFogGrid grid;
     std::string gridKey;
@@ -86,12 +92,32 @@ struct State {
     ComPtr<ID3D11Texture2D> frontBefore, frontAfter;
     ComPtr<ID3D11ShaderResourceView> frontBeforeSrv, frontAfterSrv;
     Surface frontMask, frontNearby;
-    unsigned frontWidth = 0, frontHeight = 0, frontAge = 0;
+    unsigned frontWidth = 0, frontHeight = 0, frontAge = 0, frontIdle = 0;
     bool frontWanted = false, frontPending = false, frontValid = false;
     unsigned idle = 0, fogIdle = 0; // frames with nothing on the floor; frames with the fog itself off
     // For GroundFogStatus and the debug log.
     unsigned steps = 0, bodies = 0, restarts = 0;
 } state;
+// Immortal retiring future pools so EndGroundFog / ReleaseFluid never block the render thread.
+template <typename T>
+std::vector<std::future<T>> &RetiringFutures() {
+    static auto *s = new std::vector<std::future<T>>();
+    return *s;
+}
+template <typename T>
+void RetireFuture(std::future<T> &f) {
+    if (f.valid()) RetiringFutures<T>().push_back(std::move(f));
+    auto &vec = RetiringFutures<T>();
+    for (size_t i = 0; i < vec.size();) {
+        if (vec[i].wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            try { vec[i].get(); } catch (...) {}
+            vec[i] = std::move(vec.back());
+            vec.pop_back();
+        } else {
+            ++i;
+        }
+    }
+}
 std::atomic<bool> g_dumpRequested{false}, g_overlay{false};
 std::atomic<float> g_overlaySpan{kGroundFogOverlaySpan};
 FogSceneTargetSource g_sceneSource = nullptr;
@@ -114,8 +140,8 @@ void ReleaseFluid() {
     state.smooth = Surface{};
     state.wallTexture.Reset();
     state.wallSrv.Reset();
-    state.wallTops.clear();
-    state.wallRow = 0;
+    RetireFuture(state.wallJob);
+    state.wallPendingKey.clear();
     state.wallsDone = false;
     state.fluidValid = false;
     state.grid = GroundFogGrid{};
@@ -249,14 +275,12 @@ void PumpFloorMap(const Frame &f) {
                         state.waterSrv = waterView;
                     }
                 }
-                state.floorInfo = *built;
-                state.floorInfo.layers.clear();
-                state.floorInfo.layers.shrink_to_fit();
-                state.floorInfo.thickness.clear();
-                state.floorInfo.thickness.shrink_to_fit();
-                state.floorInfo.drift.clear();
-                state.floorInfo.drift.shrink_to_fit();
-                state.floorInfo.water = WaterGrid{};
+                state.floorInfo = GroundFogFloorMap{};
+                state.floorInfo.originX = built->originX;
+                state.floorInfo.originY = built->originY;
+                state.floorInfo.cell = built->cell;
+                state.floorInfo.width = built->width;
+                state.floorInfo.height = built->height;
                 state.floorKey = key;
             }
         }
@@ -294,41 +318,52 @@ void PumpFloorMap(const Frame &f) {
 }
 
 // The walls (WindObstacles over the weather cover's roofs: a step 56 units
-// up within two cells is a wall to fog). Baked once a map, spread over frames.
+// up within two cells is a wall to fog). Baked once a map on a background worker.
 void PumpWalls(const Frame &f) {
     if (state.wallsDone || !state.grid.Valid() || !f.occlusion) return;
     const auto &grid = state.grid;
+    if (state.wallJob.valid()) {
+        if (state.wallJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        std::vector<uint8_t> solid;
+        try { solid = state.wallJob.get(); } catch (...) { solid.clear(); }
+        if (state.wallPendingKey != state.gridKey || solid.size() != size_t(grid.width) * grid.height) {
+            state.wallPendingKey.clear();
+            return;
+        }
+        state.wallPendingKey.clear();
+        state.wallsDone = true;
+        size_t walls = 0;
+        for (uint8_t s : solid) walls += s ? 1 : 0;
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = UINT(grid.width);
+        d.Height = UINT(grid.height);
+        d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+        d.Format = DXGI_FORMAT_R8_UNORM;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA data{solid.data(), UINT(grid.width), 0};
+        RenderPrivateTextureScope privateTextures;
+        if (FAILED(state.device->CreateTexture2D(&d, &data, &state.wallTexture)) ||
+            FAILED(state.device->CreateShaderResourceView(state.wallTexture.Get(), nullptr, &state.wallSrv))) {
+            state.wallTexture.Reset();
+            state.wallSrv.Reset();
+        }
+        MvmDebugLog_LinefAlways("environment.groundfog", "walls: %zu of %d cells, mask %s", walls, grid.width * grid.height, state.wallSrv ? "bound" : "FAILED");
+        return;
+    }
     PrepareWeatherCover(state.device.Get(), f.occlusion); // starts the bake when nothing else has
-    if (state.wallTops.empty()) {
-        if (!WeatherCoverReady()) return;
-        state.wallTops.assign(size_t(grid.width) * grid.height, f.occlusion->low.z);
-        state.wallRow = 0;
-    }
-    for (int n = 0; n < 12 && state.wallRow < grid.height; ++n, ++state.wallRow)
-        for (int x = 0; x < grid.width; ++x)
-            state.wallTops[size_t(state.wallRow) * grid.width + x] =
-                WeatherCoverTop(grid.originX + (x + .5f) * grid.cell, grid.originY + (state.wallRow + .5f) * grid.cell, f.occlusion->low.z, f.occlusion->high.z);
-    if (state.wallRow < grid.height) return;
-    const std::vector<uint8_t> solid = WindObstacles(state.wallTops, grid.width, grid.height, grid.cell, 56.f, (std::max)(24.f, grid.cell * 2));
-    state.wallTops.clear();
-    state.wallTops.shrink_to_fit();
-    state.wallsDone = true;
-    size_t walls = 0;
-    for (uint8_t s : solid) walls += s ? 1 : 0;
-    D3D11_TEXTURE2D_DESC d{};
-    d.Width = UINT(grid.width);
-    d.Height = UINT(grid.height);
-    d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
-    d.Format = DXGI_FORMAT_R8_UNORM;
-    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA data{solid.data(), UINT(grid.width), 0};
-    RenderPrivateTextureScope privateTextures;
-    if (FAILED(state.device->CreateTexture2D(&d, &data, &state.wallTexture)) ||
-        FAILED(state.device->CreateShaderResourceView(state.wallTexture.Get(), nullptr, &state.wallSrv))) {
-        state.wallTexture.Reset();
-        state.wallSrv.Reset();
-    }
-    MvmDebugLog_LinefAlways("environment.groundfog", "walls: %zu of %d cells, mask %s", walls, grid.width * grid.height, state.wallSrv ? "bound" : "FAILED");
+    const auto cover = WeatherCoverSnapshot();
+    if (!cover || cover->exposure.empty()) return;
+    const float lowZ = f.occlusion->low.z, highZ = f.occlusion->high.z;
+    state.wallPendingKey = state.gridKey;
+    state.wallJob = std::async(std::launch::async, [cover, grid, lowZ, highZ]() {
+        std::vector<float> tops(size_t(grid.width) * grid.height, lowZ);
+        for (int y = 0; y < grid.height; ++y) {
+            const float wy = grid.originY + (y + .5f) * grid.cell;
+            for (int x = 0; x < grid.width; ++x)
+                tops[size_t(y) * grid.width + x] = WeatherCoverTopOf(*cover, grid.originX + (x + .5f) * grid.cell, wy, lowZ, highZ);
+        }
+        return WindObstacles(tops, grid.width, grid.height, grid.cell, 56.f, (std::max)(24.f, grid.cell * 2));
+    });
 }
 void Dispatch(ID3D11DeviceContext *ctx, Entry entry, ID3D11ShaderResourceView *in0, ID3D11ShaderResourceView *in1,
               ID3D11ShaderResourceView *in2, ID3D11UnorderedAccessView *out0, ID3D11UnorderedAccessView *out1) {
@@ -339,8 +374,15 @@ void Dispatch(ID3D11DeviceContext *ctx, Entry entry, ID3D11ShaderResourceView *i
     ctx->CSSetShader(state.shaders[entry].Get(), nullptr, 0);
     ctx->CSSetShaderResources(0, 3, views);
     ctx->CSSetUnorderedAccessViews(0, 2, outs, nullptr);
-    const int divisor = entry == Smooth ? 4 : 1;
-    ctx->Dispatch((UINT(state.grid.width + divisor - 1) / divisor + 7) / 8, (UINT(state.grid.height + divisor - 1) / divisor + 7) / 8, 1);
+    UINT dispatchW = UINT(state.grid.width), dispatchH = UINT(state.grid.height);
+    if (entry == SmoothX) {
+        dispatchW = UINT(state.grid.width + 3) / 4;
+        dispatchH = UINT(state.grid.height / 2 + 1);
+    } else if (entry == SmoothY) {
+        dispatchW = UINT(state.grid.width + 3) / 4;
+        dispatchH = UINT(state.grid.height + 3) / 4;
+    }
+    ctx->Dispatch((dispatchW + 7) / 8, (dispatchH + 7) / 8, 1);
     // Unbind, so the next pass may read what this one wrote.
     ID3D11ShaderResourceView *noViews[3] = {};
     ID3D11UnorderedAccessView *noOuts[2] = {};
@@ -374,12 +416,48 @@ float HalfToFloat(uint16_t h) {
     std::memcpy(&f, &bits, 4);
     return f;
 }
+void StartGroundFogShadersAsync() {
+    if (state.ready || state.shaderJobStarted || !state.device) return;
+    state.shaderJobStarted = true;
+    state.shaderJob = std::async(std::launch::async, []() {
+        CompiledGroundFogShaders out;
+        for (int i = 0; i < GroundFogShaderEntryCount; ++i) {
+            if (!CompileGroundFog<ID3D11ComputeShader>(GroundFogShaderEntries[i], "cs_5_0", out.cs[i])) return out;
+        }
+        CompileGroundFog<ID3D11VertexShader>("OverlayVS", "vs_5_0", out.overlayVS);
+        CompileGroundFog<ID3D11PixelShader>("OverlayPS", "ps_5_0", out.overlayPS);
+        out.ok = true;
+        return out;
+    });
+}
+bool PumpGroundFogShaders() {
+    if (state.ready) return true;
+    if (!state.device || !state.shaderJob.valid()) return false;
+    if (state.shaderJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    CompiledGroundFogShaders compiled;
+    try { compiled = state.shaderJob.get(); } catch (...) { return false; }
+    if (!compiled.ok) return false;
+    for (int i = 0; i < GroundFogShaderEntryCount; ++i) {
+        if (!compiled.cs[i] ||
+            FAILED(state.device->CreateComputeShader(compiled.cs[i]->GetBufferPointer(), compiled.cs[i]->GetBufferSize(), nullptr, &state.shaders[i])))
+            return false;
+    }
+    if (compiled.overlayVS && compiled.overlayPS) {
+        state.device->CreateVertexShader(compiled.overlayVS->GetBufferPointer(), compiled.overlayVS->GetBufferSize(), nullptr, &state.overlayVS);
+        state.device->CreatePixelShader(compiled.overlayPS->GetBufferPointer(), compiled.overlayPS->GetBufferSize(), nullptr, &state.overlayPS);
+    }
+    D3D11_BUFFER_DESC cb{};
+    cb.ByteWidth = sizeof(StepConstants);
+    cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    state.ready = state.sampler && SUCCEEDED(state.device->CreateBuffer(&cb, nullptr, &state.constants));
+    return state.ready;
+}
 } // namespace
 
 void EndGroundFog() {
-    if (state.floorJob.valid()) {
-        try { state.floorJob.wait(); } catch (...) {}
-    }
+    RetireFuture(state.floorJob);
+    RetireFuture(state.wallJob);
+    RetireFuture(state.shaderJob);
     state = State{};
 }
 
@@ -387,46 +465,37 @@ void BeginGroundFog(ID3D11Device *device) {
     EndGroundFog();
     if (!device) return;
     state.device = device;
-    for (int i = 0; i < GroundFogShaderEntryCount; ++i) {
-        ComPtr<ID3DBlob> code;
-        if (!CompileGroundFog<ID3D11ComputeShader>(GroundFogShaderEntries[i], "cs_5_0", code) ||
-            FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &state.shaders[i])))
-            return;
-    }
-    {
-        // The overlay is a test view: without it the fog still runs.
-        ComPtr<ID3DBlob> vs, ps;
-        if (CompileGroundFog<ID3D11VertexShader>("OverlayVS", "vs_5_0", vs) && CompileGroundFog<ID3D11PixelShader>("OverlayPS", "ps_5_0", ps)) {
-            device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &state.overlayVS);
-            device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &state.overlayPS);
-        }
-    }
-    D3D11_BUFFER_DESC cb{};
-    cb.ByteWidth = sizeof(StepConstants);
-    cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    // Create groundFogSampler (s6) eagerly: BindGroundFog binds s6 for floor/drift/water textures
+    // even while ground-fog fluid shaders remain lazily uncompiled.
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd.MaxLOD = D3D11_FLOAT32_MAX;
-    state.ready = SUCCEEDED(device->CreateBuffer(&cb, nullptr, &state.constants)) &&
-                  SUCCEEDED(device->CreateSamplerState(&sd, &state.sampler));
+    state.device->CreateSamplerState(&sd, &state.sampler);
 }
 
 GroundFogFrameInfo PrepareGroundFog(ID3D11DeviceContext *ctx, const Frame &f, const Climate &climate, bool floorWanted) {
     GroundFogFrameInfo info;
-    const bool fogOn = state.ready && ctx && climate[CL_enabled] > 0 && climate[CL_groundFog] > 0;
-    const bool floorOn = state.ready && ctx && climate[CL_enabled] > 0 && floorWanted;
+    if (state.frontBefore && ++state.frontIdle >= kIdleFrames) {
+        ReleaseFront();
+        MvmDebugLog_LinefAlways("environment.groundfog", "released front mask after %u idle frames", kIdleFrames);
+    }
+    const bool fogRequested = state.device && ctx && climate[CL_enabled] > 0 && climate[CL_groundFog] > 0;
+    if (fogRequested) StartGroundFogShadersAsync();
+    PumpGroundFogShaders();
+    const bool fogOn = state.ready && fogRequested;
+    const bool floorOn = state.device && ctx && climate[CL_enabled] > 0 && floorWanted;
     if (!fogOn) {
         // The fog's own fluid goes after kIdleFrames without fog; the floor map after as many with
         // nothing lying on it.
-        if (state.ready && state.fluidValid && ++state.fogIdle == kIdleFrames) {
+        if (state.fluidValid && ++state.fogIdle == kIdleFrames) {
             ReleaseFluid();
             state.drift = GroundFogDrift{};
             ReleaseFront();
             MvmDebugLog_LinefAlways("environment.groundfog", "released fluid after %u frames off", kIdleFrames);
         }
         if (!floorOn) {
-            if (state.ready && ++state.idle == kIdleFrames) {
+            if ((state.fluidValid || state.floorSrv || state.frontBefore) && ++state.idle == kIdleFrames) {
                 ReleaseFluid();
                 state.drift = GroundFogDrift{};
                 ReleaseFloorMap();
@@ -530,7 +599,8 @@ GroundFogFrameInfo PrepareGroundFog(ID3D11DeviceContext *ctx, const Frame &f, co
     }
     info.fluid = true;
     const auto smoothField = [&] {
-        Dispatch(ctx, Smooth, state.fluid[state.current].srv.Get(), nullptr, nullptr, nullptr, state.smooth.uav.Get());
+        Dispatch(ctx, SmoothX, state.fluid[state.current].srv.Get(), nullptr, nullptr, nullptr, state.scalar.uav.Get());
+        Dispatch(ctx, SmoothY, nullptr, state.scalar.srv.Get(), nullptr, nullptr, state.smooth.uav.Get());
     };
     if (advance.dt <= 0 || advance.steps <= 0) {
         if (changed) smoothField();
@@ -579,7 +649,14 @@ GroundFogFrameInfo PrepareGroundFog(ID3D11DeviceContext *ctx, const Frame &f, co
         Dispatch(ctx, Advect, in(), nullptr, nullptr, out(), nullptr);
         swap();
         Dispatch(ctx, Divergence, in(), nullptr, nullptr, nullptr, state.scalar.uav.Get());
-        for (int j = 0; j < kJacobiIterations; ++j) {
+        int j = 0;
+        for (; j + 1 < kJacobiIterations; j += 2) {
+            const int next = 1 - state.currentPressure;
+            Dispatch(ctx, Jacobi2, nullptr, state.scalar.srv.Get(), state.pressure[state.currentPressure].srv.Get(), nullptr,
+                     state.pressure[next].uav.Get());
+            state.currentPressure = next;
+        }
+        if (j < kJacobiIterations) {
             const int next = 1 - state.currentPressure;
             Dispatch(ctx, Jacobi, nullptr, state.scalar.srv.Get(), state.pressure[state.currentPressure].srv.Get(), nullptr,
                      state.pressure[next].uav.Get());
@@ -629,6 +706,8 @@ void BindGroundFog(ID3D11DeviceContext *ctx) {
 
 void SetFogSceneTargetSource(FogSceneTargetSource source) { g_sceneSource = source; }
 void CaptureFogBeforeTransparents(ID3D11DeviceContext *immediate) {
+    if (state.frontWanted) StartGroundFogShadersAsync();
+    PumpGroundFogShaders();
     if (!state.ready || !immediate || !g_sceneSource || !state.frontWanted || !state.frontWidth) return;
     state.frontWanted = false;
     ComPtr<ID3D11Texture2D> scene;
@@ -649,14 +728,7 @@ void CaptureFogBeforeTransparents(ID3D11DeviceContext *immediate) {
         D3D11_TEXTURE2D_DESC m = d;
         m.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; // r, g: for the fog; b: for the ground coatings (FrontMask)
         m.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-        D3D11_TEXTURE2D_DESC n = m;
-        n.Width = (source.Width + 15) / 16;
-        n.Height = (source.Height + 15) / 16;
-        n.Format = DXGI_FORMAT_R16_FLOAT;
-        if (FAILED(state.device->CreateTexture2D(&n, nullptr, &state.frontNearby.texture)) ||
-            FAILED(state.device->CreateShaderResourceView(state.frontNearby.texture.Get(), nullptr, &state.frontNearby.srv)) ||
-            FAILED(state.device->CreateUnorderedAccessView(state.frontNearby.texture.Get(), nullptr, &state.frontNearby.uav)) ||
-            FAILED(state.device->CreateTexture2D(&d, nullptr, &state.frontBefore)) ||
+        if (FAILED(state.device->CreateTexture2D(&d, nullptr, &state.frontBefore)) ||
             FAILED(state.device->CreateShaderResourceView(state.frontBefore.Get(), nullptr, &state.frontBeforeSrv)) ||
             FAILED(state.device->CreateTexture2D(&d, nullptr, &state.frontAfter)) ||
             FAILED(state.device->CreateShaderResourceView(state.frontAfter.Get(), nullptr, &state.frontAfterSrv)) ||
@@ -672,10 +744,13 @@ void CaptureFogBeforeTransparents(ID3D11DeviceContext *immediate) {
     else immediate->CopyResource(state.frontBefore.Get(), scene.Get());
     state.frontPending = true;
 }
-bool PrepareFogFrontMask(ID3D11DeviceContext *ctx, unsigned width, unsigned height) {
+bool PrepareFogFrontMask(ID3D11DeviceContext *ctx, unsigned width, unsigned height, float worldX, float worldY, bool needNearby) {
+    StartGroundFogShadersAsync();
+    PumpGroundFogShaders();
     state.frontWidth = width;
     state.frontHeight = height;
     state.frontWanted = true;
+    state.frontIdle = 0;
     if (!state.ready || !ctx || !g_sceneSource) {
         state.frontValid = false;
         return false;
@@ -699,6 +774,12 @@ bool PrepareFogFrontMask(ID3D11DeviceContext *ctx, unsigned width, unsigned heig
     else ctx->CopyResource(state.frontAfter.Get(), scene.Get());
     ID3D11ShaderResourceView *after = state.frontAfterSrv.Get(), *before = state.frontBeforeSrv.Get();
     ID3D11UnorderedAccessView *mask = state.frontMask.uav.Get();
+    // (Every step of the fluid sends its own constants before it runs, so these are free to use here.)
+    state.k.floorSize[2] = worldX;
+    state.k.floorSize[3] = worldY;
+    ctx->UpdateSubresource(state.constants.Get(), 0, nullptr, &state.k, 0, 0);
+    ID3D11Buffer *share = state.constants.Get();
+    ctx->CSSetConstantBuffers(0, 1, &share);
     ctx->CSSetShader(state.shaders[FrontMask].Get(), nullptr, 0);
     ctx->CSSetShaderResources(0, 1, &after);
     ctx->CSSetShaderResources(4, 1, &before);
@@ -709,14 +790,38 @@ bool PrepareFogFrontMask(ID3D11DeviceContext *ctx, unsigned width, unsigned heig
     ctx->CSSetShaderResources(0, 1, &noView);
     ctx->CSSetShaderResources(4, 1, &noView);
     ctx->CSSetUnorderedAccessViews(0, 1, &noMask, nullptr);
-    ID3D11ShaderResourceView *shares = state.frontMask.srv.Get();
-    ID3D11UnorderedAccessView *nearby = state.frontNearby.uav.Get();
-    ctx->CSSetShader(state.shaders[FrontNearby].Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 1, &shares);
-    ctx->CSSetUnorderedAccessViews(1, 1, &nearby, nullptr);
-    ctx->Dispatch(((source.Width + 15) / 16 + 7) / 8, ((source.Height + 15) / 16 + 7) / 8, 1);
-    ctx->CSSetShaderResources(0, 1, &noView);
-    ctx->CSSetUnorderedAccessViews(1, 1, &noMask, nullptr);
+    if (needNearby) {
+        const UINT nw = (source.Width + 15) / 16, nh = (source.Height + 15) / 16;
+        D3D11_TEXTURE2D_DESC curN{};
+        if (state.frontNearby.texture) state.frontNearby.texture->GetDesc(&curN);
+        if (!state.frontNearby.texture || curN.Width != nw || curN.Height != nh) {
+            state.frontNearby = Surface{};
+            RenderPrivateTextureScope privateTextures;
+            D3D11_TEXTURE2D_DESC n{};
+            n.Width = nw;
+            n.Height = nh;
+            n.MipLevels = n.ArraySize = n.SampleDesc.Count = 1;
+            n.Format = DXGI_FORMAT_R16_FLOAT;
+            n.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+            if (FAILED(state.device->CreateTexture2D(&n, nullptr, &state.frontNearby.texture)) ||
+                FAILED(state.device->CreateShaderResourceView(state.frontNearby.texture.Get(), nullptr, &state.frontNearby.srv)) ||
+                FAILED(state.device->CreateUnorderedAccessView(state.frontNearby.texture.Get(), nullptr, &state.frontNearby.uav))) {
+                state.frontNearby = Surface{};
+            }
+        }
+        if (state.frontNearby.uav) {
+            ID3D11ShaderResourceView *shares = state.frontMask.srv.Get();
+            ID3D11UnorderedAccessView *nearby = state.frontNearby.uav.Get();
+            ctx->CSSetShader(state.shaders[FrontNearby].Get(), nullptr, 0);
+            ctx->CSSetShaderResources(0, 1, &shares);
+            ctx->CSSetUnorderedAccessViews(1, 1, &nearby, nullptr);
+            ctx->Dispatch((nw + 7) / 8, (nh + 7) / 8, 1);
+            ctx->CSSetShaderResources(0, 1, &noView);
+            ctx->CSSetUnorderedAccessViews(1, 1, &noMask, nullptr);
+        }
+    } else if (state.frontNearby.texture) {
+        state.frontNearby = Surface{};
+    }
     state.frontAge = 0;
     state.frontValid = true;
     return true;

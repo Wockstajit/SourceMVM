@@ -7,9 +7,11 @@
 #include <wrl/client.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -27,7 +29,7 @@ WeatherCoverLayout LayoutOf(const OcclusionMesh &world) {
             b = {(std::max)(b.x, p.x), (std::max)(b.y, p.y), (std::max)(b.z, p.z)};
         }
         low = {(std::max)(low.x, a.x - 384), (std::max)(low.y, a.y - 384), (std::max)(low.z, a.z - 96)};
-        high = {(std::min)(high.x, b.x + 384), (std::min)(high.y, b.y + 384), (std::min)(high.z, b.z + 384)};
+        high = {(std::min)(high.x, b.x + 384), (std::min)(high.y, b.y + 384), (std::min)(high.z, b.z + 512)};
     }
     return MakeWeatherCoverLayout(low, high);
 }
@@ -40,7 +42,7 @@ unsigned WorkerThreads() { return std::clamp(std::thread::hardware_concurrency()
 // vertex and index, the layout, and kCoverVersion) in <AppData>\HLAE\source_mvm\environment\cover
 // and read back the next time: a map that changes gets another fingerprint, and a bake that
 // changes must bump kCoverVersion. A file that does not read back whole is ignored and baked again.
-constexpr uint32_t kCoverVersion = 2; // 2: joins need most of five rays (no joins through cracks)
+constexpr uint32_t kCoverVersion = 4; // 3: 2-slab RGBA8 (3-of-5 gaps, wall/corner drift fields, 4-bearing slant sky); 4: thin walls between rays
 constexpr char kCoverMagic[8] = {'M', 'V', 'M', 'C', 'O', 'V', 'R', '1'};
 uint64_t Fingerprint(const void *data, size_t bytes, uint64_t h) {
     const auto *p = static_cast<const unsigned char *>(data);
@@ -71,7 +73,7 @@ bool ReadCover(const std::filesystem::path &path, const WeatherCoverLayout &layo
     uint32_t dims[3];
     if (!file.read(magic, 8) || std::memcmp(magic, kCoverMagic, 8) || !file.read(reinterpret_cast<char *>(dims), sizeof(dims))) return false;
     if (dims[0] != layout.nx || dims[1] != layout.ny || dims[2] != layout.nz) return false;
-    texels.resize(layout.Cells() * 2);
+    texels.resize(layout.Cells() * 8);
     if (!file.read(reinterpret_cast<char *>(texels.data()), std::streamsize(texels.size()))) return false;
     return file.peek() == std::ifstream::traits_type::eof();
 }
@@ -96,10 +98,89 @@ void WriteCover(const std::filesystem::path &path, const WeatherCoverLayout &lay
     std::filesystem::rename(partial, path, ignored);
     if (ignored) std::filesystem::remove(partial, ignored);
 }
+// Reusable worker pool alive for the duration of one WeatherCover bake (spawns once instead of ~960 times).
+struct BakePool {
+    std::vector<std::thread> threads;
+    std::mutex mutex;
+    std::condition_variable cvWork, cvDone;
+    std::function<void(size_t, size_t)> currentBody;
+    std::atomic<size_t> next{0};
+    size_t count = 0, chunk = 64;
+    uint64_t epoch = 0;
+    unsigned activeWorkers = 0;
+    bool shutdown = false;
+    const std::atomic<bool> *stopFlag = nullptr;
+
+    explicit BakePool(unsigned totalWorkers, const std::atomic<bool> *stop) : stopFlag(stop) {
+        const unsigned extra = totalWorkers > 1 ? totalWorkers - 1 : 0;
+        threads.reserve(extra);
+        for (unsigned i = 0; i < extra; ++i)
+            threads.emplace_back([this] { WorkerLoop(); });
+    }
+    ~BakePool() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            shutdown = true;
+        }
+        cvWork.notify_all();
+        for (auto &t : threads)
+            if (t.joinable()) t.join();
+    }
+    void RunChunks() {
+        for (;;) {
+            if (stopFlag && stopFlag->load(std::memory_order_relaxed)) return;
+            const size_t first = next.fetch_add(chunk, std::memory_order_relaxed);
+            if (first >= count) return;
+            currentBody(first, (std::min)(count, first + chunk));
+        }
+    }
+    void WorkerLoop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cvWork.wait(lock, [&] { return shutdown || epoch != seen; });
+                if (shutdown) return;
+                seen = epoch;
+            }
+            RunChunks();
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (--activeWorkers == 0) cvDone.notify_one();
+            }
+        }
+    }
+    template <class Body> void Run(size_t itemCount, Body &&body) {
+        if (!itemCount || (stopFlag && stopFlag->load(std::memory_order_relaxed))) return;
+        const unsigned total = unsigned(threads.size()) + 1;
+        if (threads.empty() || itemCount <= 64) {
+            body(0, itemCount);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            currentBody = std::ref(body);
+            count = itemCount;
+            chunk = (std::max)(size_t(64), itemCount / (total * 64));
+            next.store(0, std::memory_order_relaxed);
+            activeWorkers = unsigned(threads.size());
+            ++epoch;
+        }
+        cvWork.notify_all();
+        RunChunks();
+        std::unique_lock<std::mutex> lock(mutex);
+        cvDone.wait(lock, [&] { return activeWorkers == 0; });
+        currentBody = {};
+    }
+};
 struct Job {
-    std::shared_ptr<const OcclusionMesh> world;
+    std::shared_ptr<const OcclusionMesh> world; // cleared once Run() completes so finished jobs do not retain OcclusionMesh
+    const OcclusionMesh *worldIdentity = nullptr;
+    std::string worldContentKey;
     WeatherCoverLayout layout;
     std::atomic<bool> stop{false};
+    std::atomic<bool> done{false};
     std::mutex mutex;
     std::string status = "weather cover: starting";
     std::unique_ptr<std::vector<uint8_t>> texels;
@@ -112,26 +193,14 @@ struct Job {
         std::lock_guard<std::mutex> lock(mutex);
         status = text;
     }
-    template <class Body> void Parallel(size_t count, Body body) {
-        if (!count || stop.load(std::memory_order_relaxed)) return;
-        const unsigned workers = (std::min)(WorkerThreads(), unsigned((count + 63) / 64));
-        std::atomic<size_t> next{0};
-        const size_t chunk = (std::max)(size_t(64), count / (workers * 64));
-        auto run = [&] {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            for (;;) {
-                if (stop.load(std::memory_order_relaxed)) return;
-                const size_t first = next.fetch_add(chunk);
-                if (first >= count) return;
-                body(first, (std::min)(count, first + chunk));
-            }
-        };
-        std::vector<std::thread> pool;
-        for (unsigned i = 1; i < workers; ++i) pool.emplace_back(run);
-        run();
-        for (auto &t : pool) t.join();
-    }
     void Run() {
+        struct DoneGuard {
+            Job *job;
+            ~DoneGuard() {
+                job->world.reset();
+                job->done.store(true, std::memory_order_release);
+            }
+        } doneGuard{this};
         using Clock = std::chrono::steady_clock;
         auto since = [](Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); };
         const auto start = Clock::now();
@@ -170,21 +239,27 @@ struct Job {
             const double gridMs = since(start);
             const WeatherCoverMesh mesh{&source.positions, &source.indices, &rays};
             bake.Resize(layout);
+            const unsigned workerCount = WorkerThreads();
+            BakePool pool(workerCount, &stop);
             Say("weather cover: finding the roofs");
             auto at = Clock::now();
-            Parallel(size_t(layout.nx) * layout.ny, [&](size_t a, size_t b) { WeatherCoverColumns(mesh, bake, a, b); });
+            pool.Run(size_t(layout.nx) * layout.ny, [&](size_t a, size_t b) { WeatherCoverColumns(mesh, bake, a, b); });
             const double roofMs = since(at);
             Say("weather cover: finding the walls");
             at = Clock::now();
-            Parallel(layout.Cells(), [&](size_t a, size_t b) { WeatherCoverJoins(mesh, bake, a, b); });
+            pool.Run(layout.Cells(), [&](size_t a, size_t b) { WeatherCoverJoins(mesh, bake, a, b); });
             const double wallMs = since(at);
             if (stop) return;
             rays = SurfaceRayGrid{};
             Say("weather cover: spreading open air under cover");
             at = Clock::now();
-            WeatherCoverSolve(bake, [&](size_t count, auto body) { Parallel(count, body); });
+            WeatherCoverSolve(bake, [&](size_t count, auto body) { pool.Run(count, body); });
             if (stop) return;
-            WeatherCoverTraffic(bake, [&](size_t count, auto body) { Parallel(count, body); });
+            WeatherCoverTraffic(bake, [&](size_t count, auto body) { pool.Run(count, body); });
+            if (stop) return;
+            WeatherCoverDriftFields(bake, [&](size_t count, auto body) { pool.Run(count, body); });
+            if (stop) return;
+            WeatherCoverSlantSky(bake, [&](size_t count, auto body) { pool.Run(count, body); });
             const double spreadMs = since(at);
             if (stop) return;
             size_t open = 0, reached = 0;
@@ -196,7 +271,7 @@ struct Job {
             if (!stop) WriteCover(kept, layout, *result);
             char text[240];
             std::snprintf(text, sizeof(text), "weather cover ready: %ux%ux%u voxels, %u threads, %.1f s (triangles %.1f, roofs %.1f, walls %.1f, spread %.1f)",
-                          layout.nx, layout.ny, layout.nz, WorkerThreads(), since(start) / 1000, gridMs / 1000, roofMs / 1000,
+                          layout.nx, layout.ny, layout.nz, workerCount, since(start) / 1000, gridMs / 1000, roofMs / 1000,
                           wallMs / 1000, spreadMs / 1000);
             MvmDebugLog_LinefAlways("environment.cover", "%s triangles=%zu render=%u open=%zu underCover=%zu low=(%.0f %.0f %.0f) high=(%.0f %.0f %.0f)",
                                     text, source.indices.size() / 3, unsigned(world->visual && world->visual->renderGeometry), open, reached,
@@ -213,34 +288,86 @@ struct Gpu {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11Texture3D> texture;
     ComPtr<ID3D11ShaderResourceView> view;
-    WeatherCoverLayout layout;
-    std::vector<uint8_t> texels; // kept for WeatherCoverAt
+    std::shared_ptr<const WeatherCoverCpuData> cpu;
 };
-std::unique_ptr<Job> g_job;
+std::shared_ptr<Job> g_job;
+std::mutex g_jobMutex;
+std::mutex g_snapshotMutex;
+std::shared_ptr<const WeatherCoverCpuData> g_snapshot;
 Gpu g_gpu;
+// Immortal retiring queue so EndWeatherCover() never blocks the render thread on thread.join()
+// and DLL_PROCESS_DETACH cannot deadlock joining an OS thread under the loader lock.
+std::vector<std::shared_ptr<Job>> &RetiringJobs() {
+    static auto *s = new std::vector<std::shared_ptr<Job>>();
+    return *s;
+}
+void ReapRetiringJobs() {
+    auto &retiring = RetiringJobs();
+    for (size_t i = 0; i < retiring.size();) {
+        if (retiring[i]->done.load(std::memory_order_acquire)) {
+            retiring[i] = std::move(retiring.back());
+            retiring.pop_back();
+        } else {
+            ++i;
+        }
+    }
+}
 } // namespace
 void EndWeatherCover() {
-    g_job.reset();
+    std::shared_ptr<Job> oldJob;
+    {
+        std::lock_guard<std::mutex> lock(g_jobMutex);
+        oldJob = std::move(g_job);
+    }
+    if (oldJob) {
+        oldJob->stop.store(true, std::memory_order_relaxed);
+        if (!oldJob->done.load(std::memory_order_acquire))
+            RetiringJobs().push_back(std::move(oldJob));
+    }
+    ReapRetiringJobs();
+    {
+        std::lock_guard<std::mutex> lock(g_snapshotMutex);
+        g_snapshot.reset();
+    }
     g_gpu = Gpu{};
 }
 std::string WeatherCoverStatus() {
-    if (!g_job) return "weather cover: off";
-    std::lock_guard<std::mutex> lock(g_job->mutex);
-    return g_job->status;
+    std::shared_ptr<Job> job;
+    {
+        std::lock_guard<std::mutex> lock(g_jobMutex);
+        job = g_job;
+    }
+    if (!job) return "weather cover: off";
+    std::lock_guard<std::mutex> lock(job->mutex);
+    return job->status;
+}
+std::shared_ptr<const WeatherCoverCpuData> WeatherCoverSnapshot() {
+    std::lock_guard<std::mutex> lock(g_snapshotMutex);
+    return g_snapshot;
 }
 float WeatherCoverAt(Vec3 point) {
-    if (!g_gpu.view || g_gpu.texels.empty()) return 0;
-    return WeatherCoverSample(g_gpu.layout, g_gpu.texels, point);
+    const auto snap = WeatherCoverSnapshot();
+    if (!snap || snap->exposure.empty()) return 0;
+    return WeatherCoverSampleExposure(snap->layout, snap->exposure, point);
 }
-bool WeatherCoverReady() { return g_gpu.view && !g_gpu.texels.empty(); }
-float WeatherCoverTop(float x, float y, float low, float high, float step) {
-    if (!WeatherCoverReady()) return low;
+bool WeatherCoverReady() {
+    const auto snap = WeatherCoverSnapshot();
+    return snap && !snap->exposure.empty();
+}
+float WeatherCoverTopOf(const WeatherCoverCpuData &data, float x, float y, float low, float high, float step) {
+    if (data.exposure.empty()) return low;
     for (float z = high; z > low; z -= step)
-        if (WeatherCoverSample(g_gpu.layout, g_gpu.texels, {x, y, z}) < .35f) return z;
+        if (WeatherCoverSampleExposure(data.layout, data.exposure, {x, y, z}) < .35f) return z;
     return low;
 }
+float WeatherCoverTop(float x, float y, float low, float high, float step) {
+    const auto snap = WeatherCoverSnapshot();
+    if (!snap) return low;
+    return WeatherCoverTopOf(*snap, x, y, low, high, step);
+}
 bool WriteWeatherCoverPlan(const OcclusionMesh &world, const std::string &path, std::string &error) {
-    if (!g_gpu.view || g_gpu.texels.empty()) {
+    const auto snap = WeatherCoverSnapshot();
+    if (!snap || snap->exposure.empty()) {
         error = "The weather cover is not ready";
         return false;
     }
@@ -248,7 +375,8 @@ bool WriteWeatherCoverPlan(const OcclusionMesh &world, const std::string &path, 
         error = "This map has no nav mesh";
         return false;
     }
-    const auto &l = g_gpu.layout;
+    const auto &l = snap->layout;
+    const auto &exposure = snap->exposure;
     const float scale = 8;
     const int w = int(std::ceil((l.high.x - l.low.x) / scale)), h = int(std::ceil((l.high.y - l.low.y) / scale));
     std::vector<uint8_t> rgb(size_t(w) * h * 3, 0);
@@ -276,7 +404,7 @@ bool WriteWeatherCoverPlan(const OcclusionMesh &world, const std::string &path, 
                 const float u = ((b.x - px) * (c.y - py) - (c.x - px) * (b.y - py)) / area,
                             v = ((c.x - px) * (a.y - py) - (a.x - px) * (c.y - py)) / area, s = 1 - u - v;
                 if (u < -.02f || v < -.02f || s < -.02f) continue;
-                const float e = WeatherCoverSample(l, g_gpu.texels, {px, py, u * a.z + v * b.z + s * c.z + 8});
+                const float e = WeatherCoverSampleExposure(l, exposure, {px, py, u * a.z + v * b.z + s * c.z + 8});
                 uint8_t *out = &rgb[(size_t(h - 1 - y) * w + x) * 3];
                 if (e >= .97f) {
                     out[0] = out[1] = out[2] = 205;
@@ -311,17 +439,26 @@ bool WriteWeatherCoverPlan(const OcclusionMesh &world, const std::string &path, 
     return true;
 }
 WeatherCoverBinding PrepareWeatherCover(ID3D11Device *device, const std::shared_ptr<const OcclusionMesh> &world) {
-    if (!device || !world) return {};
-    if (g_gpu.device.Get() != device || (g_job && g_job->world != world)) EndWeatherCover();
+    ReapRetiringJobs();
+    if (!device || !world) {
+        if (!world && (g_gpu.view || g_job)) EndWeatherCover();
+        return {};
+    }
+    const bool sameWorld = g_job && g_job->worldIdentity == world.get() && g_job->worldContentKey == world->contentKey;
+    if (g_gpu.device.Get() != device || (g_job && !sameWorld)) EndWeatherCover();
     g_gpu.device = device;
     if (!g_job) {
-        g_job = std::make_unique<Job>();
-        g_job->world = world;
-        g_job->layout = LayoutOf(*world);
-        g_job->thread = std::thread([job = g_job.get()] {
+        auto job = std::make_shared<Job>();
+        job->world = world;
+        job->worldIdentity = world.get();
+        job->worldContentKey = world->contentKey;
+        job->layout = LayoutOf(*world);
+        job->thread = std::thread([job]() {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             job->Run();
         });
+        std::lock_guard<std::mutex> lock(g_jobMutex);
+        g_job = std::move(job);
     }
     std::unique_ptr<std::vector<uint8_t>> ready;
     {
@@ -331,30 +468,35 @@ WeatherCoverBinding PrepareWeatherCover(ID3D11Device *device, const std::shared_
     if (ready) {
         const auto &l = g_job->layout;
         D3D11_TEXTURE3D_DESC d{};
-        d.Width = l.nx;
+        d.Width = l.nx * 2;
         d.Height = l.ny;
         d.Depth = l.nz;
         d.MipLevels = 1;
-        d.Format = DXGI_FORMAT_R8G8_UNORM;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         d.Usage = D3D11_USAGE_IMMUTABLE;
         D3D11_SUBRESOURCE_DATA initial{};
         initial.pSysMem = ready->data();
-        initial.SysMemPitch = l.nx * 2;
-        initial.SysMemSlicePitch = l.nx * l.ny * 2;
+        initial.SysMemPitch = l.nx * 2 * 4;
+        initial.SysMemSlicePitch = l.nx * 2 * l.ny * 4;
         g_gpu.texture.Reset();
         g_gpu.view.Reset();
         if (SUCCEEDED(device->CreateTexture3D(&d, &initial, &g_gpu.texture)) &&
             SUCCEEDED(device->CreateShaderResourceView(g_gpu.texture.Get(), nullptr, &g_gpu.view))) {
-            g_gpu.layout = l;
-            g_gpu.texels = std::move(*ready);
+            auto snap = std::make_shared<WeatherCoverCpuData>();
+            snap->layout = l;
+            snap->exposure = WeatherCoverExposureTexels(l, *ready);
+            g_gpu.cpu = snap;
+            std::lock_guard<std::mutex> lock(g_snapshotMutex);
+            g_snapshot = std::move(snap);
         } else {
             g_gpu.texture.Reset();
             g_gpu.view.Reset();
+            g_gpu.cpu.reset();
         }
     }
-    if (!g_gpu.view) return {};
-    const auto &l = g_gpu.layout;
+    if (!g_gpu.view || !g_gpu.cpu) return {};
+    const auto &l = g_gpu.cpu->layout;
     const Vec3 cell = l.Cell();
     return {g_gpu.view.Get(), l.low, {1 / cell.x, 1 / cell.y, 1 / cell.z}, l.nx, l.ny, l.nz};
 }

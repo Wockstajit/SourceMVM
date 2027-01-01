@@ -174,11 +174,6 @@ void FlushCommittedEdits();
 bool SceneEnabled();
 // Whether the Lightning storm cell has been placed (CL_stormX/Y/Z not all 0).
 bool StormCentreSet();
-// A practice session (Clippy's tutorial, Config/PracticeSessionFlag.h). Begin writes the user's
-// pending edits; during the session no map gets its saved scene and nothing is saved. End drops
-// the session's scene and restores the current map's saved one, as on a level load.
-void BeginPractice();
-void EndPractice();
 std::map<std::string, std::vector<double>> CaptureAnimationValues();
 // Returns the effective rain intensity (0..1) for the lens on this frame.
 float RunMainThreadFrame();

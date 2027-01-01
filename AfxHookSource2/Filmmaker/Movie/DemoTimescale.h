@@ -35,6 +35,9 @@ float DemoTimescale_Get();
 // Record the speed and apply it to the engine. Non-positive / absurd values are ignored.
 void DemoTimescale_Set(float scale);
 
+// Reset tracked speed back to 1.0x when a demo closes or switches (engine resets its own speed).
+void DemoTimescale_Reset();
+
 // mirv_filmmaker timescale [<v>] -- set the demo speed, or report it.
 void DemoTimescale_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd);
 

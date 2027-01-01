@@ -1,13 +1,14 @@
 #pragma once
 
-// CLIPPY fragment of the easter-egg overlay (concatenated into kEasterEggOverlayJs, shares its
-// scope). Leave the game untouched for a few minutes -- anywhere -- and the Office 97 assistant
-// slides in with his yellow balloon, saying one of a rotating set of lines (C++ picks the line and
-// sends its text + answers in st.clippy). He is drawn from panels -- two nested rounded wire loops, googly eyes,
+// PAPERCLIP fragment of the easter-egg overlay (concatenated into kEasterEggOverlayJs, shares its
+// scope). Leave the game untouched for a few minutes -- anywhere -- and a paperclip slides in with
+// his yellow balloon, saying one of a rotating set of lines (C++ picks the line and sends its text
+// + answers in st.clippy). He is drawn from panels -- three nested rounded wire loops, googly eyes,
 // eyebrows -- because there is no image asset to ship and no glyph that looks like him.
 //
-// The balloon's answers and the close box are the only hittest panels on the whole overlay;
-// they issue `mirv_filmmaker egg clippy <answer>` and C++ hides him and does the honours.
+// The balloon grows with its text. Its answers and the close box are the only hittest panels on the
+// whole overlay; they issue `mirv_filmmaker egg clippy <answer>` and C++ hides him and does the
+// honours. Escape does the same without an answer.
 
 R"EGJS(
     var clippy = null, clippyShown = false, clippySeen = -1;
@@ -25,7 +26,8 @@ R"EGJS(
       // --- the balloon ---
       var bal = $.CreatePanel('Panel', c, '');
       bal.hittest = true;
-      bal.style.width = '400px'; bal.style.height = '250px';
+      // At least as tall as the tail needs: that points at him from a fixed height.
+      bal.style.width = '400px'; bal.style.height = 'fit-children'; bal.style.minHeight = '222px';
       bal.style.horizontalAlign = 'left'; bal.style.verticalAlign = 'top';
       bal.style.flowChildren = 'down';
       bal.style.backgroundColor = '#ffffe1';
@@ -33,21 +35,22 @@ R"EGJS(
       bal.style.borderRadius = '10px';
       bal.style.padding = '15px';
       bal.style.boxShadow = '#00000088 3px 4px 10px 0px';
-      function text(s, size, weight, mt) {
-        var l = lbl(bal, s, '#000000', size);
+      function text(size, weight, mt, width) {
+        var l = lbl(bal, '', '#000000', size);
         l.style.fontWeight = weight;
-        l.style.width = '100%';
+        l.style.width = width;
         l.style.marginTop = mt + 'px';
+        l.style.whiteSpace = 'normal'; // the main menu's own style keeps a label on one line
         return l;
       }
-      var tTitle = text('', 19, 'bold', 0);
-      var tBody = text('', 16, 'normal', 8);
-      var tAside = text('', 12, 'normal', 6); tAside.style.color = '#555555';
+      var tTitle = text(19, 'bold', 0, '340px'); // clear of the close box
+      var tBody = text(16, 'normal', 8, '100%');
+      var tAside = text(12, 'normal', 6, '100%'); tAside.style.color = '#555555';
 
       function answer(label, word) {
         var b = $.CreatePanel('Panel', answers, '');
         b.hittest = true;
-        b.style.width = '100%'; b.style.height = '30px'; b.style.marginTop = '7px';
+        b.style.width = '100%'; b.style.height = 'fit-children'; b.style.minHeight = '30px'; b.style.marginTop = '7px';
         b.style.flowChildren = 'right';
         var dot = $.CreatePanel('Panel', b, '');
         dot.hittest = false;
@@ -56,6 +59,7 @@ R"EGJS(
         dot.style.boxShadow = '#00000066 1px 1px 2px 0px';
         var l = lbl(b, label, '#1a3e9a', 16);
         l.style.verticalAlign = 'center';
+        l.style.width = 'fill-parent-flow(1.0)'; l.style.whiteSpace = 'normal';
         b.SetPanelEvent('onmouseover', function () { l.style.color = '#c8327a'; });
         b.SetPanelEvent('onmouseout', function () { l.style.color = '#1a3e9a'; });
         b.SetPanelEvent('onactivate', function () { cmd('mirv_filmmaker egg clippy ' + word); });
@@ -84,7 +88,7 @@ R"EGJS(
       tail.style.marginLeft = '392px'; tail.style.marginTop = '176px';
       tail.style.transform = 'rotateZ(-45deg)';
 
-      // --- Clippy himself ---
+      // --- the paperclip himself ---
       var guy = $.CreatePanel('Panel', c, '');
       guy.hittest = false;
       guy.style.width = '110px'; guy.style.height = '190px';
@@ -125,7 +129,7 @@ R"EGJS(
         return { pupil: p, brow: brow };
       }
       var eyes = [eye(26), eye(58)];
-      return { c: c, guy: guy, eyes: eyes, start: 0, title: tTitle, body: tBody, aside: tAside,
+      return { c: c, guy: guy, eyes: eyes, start: 0, gone: 0, title: tTitle, body: tBody, aside: tAside,
                answers: answers, answer: answer };
     }
 
@@ -142,7 +146,8 @@ R"EGJS(
         k.answer(eggText(list[i].substring(0, bar)), list[i].substring(bar + 1));
       }
     }
-
+)EGJS"
+R"EGJS(
     // His lines (kClippyLines in EasterEggs.cpp), by their exact English: title, body, aside, answers.
     (function () {
       var X = EGG_TEXT;
@@ -189,7 +194,7 @@ R"EGJS(
       X['Stay inside'] = T('Stay inside');
       X["I've been here the whole time."] = T("I've been here the whole time.");
       X['Just so you know.'] = T('Just so you know.');
-      X["(that's not creepy. i'm office software.)"] = T("(that's not creepy. i'm office software.)");
+      X["(that's not creepy. i'm office supplies.)"] = T("(that's not creepy. i'm office supplies.)");
       X['...ok'] = T('...ok');
       X["It looks like you're idle."] = T("It looks like you're idle.");
       X['Would you like something inspiring?'] = T('Would you like something inspiring?');
@@ -209,27 +214,29 @@ R"EGJS(
       X['Symmetry'] = T('Symmetry');
     })();
 
+    var CLIPPY_OUT = 0.28; // seconds to leave; C++ keeps drawing for 1.5 s after it hides him
     function clippyFrame(t, sz) {
       var show = !!(st.clippy && st.clippy.show);
       if (show && !clippyShown) {
         if (!clippy) clippy = clippyBuild();
-        clippy.start = t;
+        clippy.start = t; clippy.gone = 0;
         if (st.clippy.id !== clippySeen) { clippySeen = st.clippy.id; clippyFill(clippy, st.clippy); }
         clippy.c.visible = true;
+        clippy.c.hittestchildren = true;
       }
-      if (!show && clippyShown && clippy) clippy.c.visible = false;
+      if (!show && clippyShown && clippy) { clippy.gone = t; clippy.c.hittestchildren = false; }
       clippyShown = show;
-      if (!show || !clippy) return;
-      var ct = t - clippy.start;
+      if (!clippy || !clippy.c.visible) return;
+      var ct = t - clippy.start, out = clippy.gone ? clamp01((t - clippy.gone) / CLIPPY_OUT) : 0;
+      if (out >= 1) { clippy.c.visible = false; return; }
       // Slides in, then bobs and looks around like he owns the place. No blur: a gaussian that
       // settles at zero width made the whole panel draw nothing in game.
-      var inP = clamp01(ct / 0.9);
-      var x = (1 - expoOut(inP)) * 640;
-      clippy.c.style.transform = 'translate3d(' + x.toFixed(1) + 'px, 0px, 0px)';
-      clippy.c.style.opacity = clamp01(ct / 0.3).toFixed(3);
+      var x = (1 - expoOut(clamp01(ct / 0.9))) * 640;
+      clippy.c.style.transform = 'translate3d(' + x.toFixed(1) + 'px, ' + (out * out * 60).toFixed(1) + 'px, 0px)';
+      clippy.c.style.opacity = (clamp01(ct / 0.3) * (1 - out)).toFixed(3);
       clippy.guy.style.transform = 'translate3d(0px, ' + (Math.sin(ct * 2.2) * 5).toFixed(1) + 'px, 0px) rotateZ('
         + (Math.sin(ct * 1.3) * 4).toFixed(1) + 'deg)';
-      var look = Math.sin(ct * 0.7), lx = (look * 6).toFixed(1), ly = (Math.cos(ct * 1.1) * 3).toFixed(1);
+      var lx = (Math.sin(ct * 0.7) * 6).toFixed(1), ly = (Math.cos(ct * 1.1) * 3).toFixed(1);
       // Every few seconds the eyebrows go up. You know the look.
       var raise = (ct % 4.5) < 0.5 ? -6 * Math.sin(((ct % 4.5) / 0.5) * Math.PI) : 0;
       for (var i = 0; i < clippy.eyes.length; i++) {

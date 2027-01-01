@@ -48,14 +48,18 @@
 #include "Panorama/DemoBarButtons.h"
 #include "Panorama/PanoramaPerfProbe.h" // main-thread UI cost probe (mvm_debug / `mirv_filmmaker perf`)
 #include "PlayMenu/PlayMenuHud.h"
+#include "Community/BugReport.h"
 #include "Community/CommunityHud.h"
+#include "MvmTest.h"
 #include "Workshop/WorkshopOrganizer.h"
 #include "Movie/CameraBridge.h"
 #include "MouseCapture.h" // MouseCapture_ReleaseForUi: the UI cursor takes the mouse back from CS2
 #include "Render/RenderCommand.h"
 #include "Render/RenderBlender.h" // Render_IsJobActive: no keyframe rebuild during a render job
 #include "Movie/TimelinePlayhead.h" // TimelinePlayhead_Scrubbing: no copy switch mid-drag
+#include "../ClientEntitySystem.h"  // ClientEntitySystem_OnLevelInit: clear caches on sustained unload
 #include "../MirvTime.h"            // g_MirvTime: the tick a copy switch lands back on
+#include "../RenderSystemDX11Hooks.h" // AfxStreams_IsRcording: lazy recording thread-pool trigger
 #include "Debug/MvmDebugLog.h"      // MvmDebugLog_*: keyframes.switch
 #include "../SceneSystem.h"
 #include "../UiInputGate.h" // UiInputGate_Active: a foreign UI keeps the wheel
@@ -76,6 +80,7 @@
 #include "Movie/SmoothView.h"
 #include "Movie/CameraShakeStack.h"
 #include "Movie/ParticleFx.h"
+#include "Movie/LowFpsSim.h"      // ragdolls and physics props at real speed below 64 fps
 #include "Movie/RagdollPhysics.h" // ragdoll gravity/friction/limit (convar-driven)
 #include "World/WorldCommand.h" // World_RunFrame: lighting / atmosphere / weather modules
 #include "World/SunFx.h"        // SunFx_RefreshVisibleSun: the lens flare's sun
@@ -121,6 +126,9 @@
 #include "Config/EffectsPersistence.h" // EFFECTS state carry-over across a demo change
 #include "Heatmap/RoundHeatmap.h"
 #include "AltEnvironment/AltEnvironment.h" // the demo plays on another map
+#include "Platform/AsyncDurableWriter.h"
+#include "Platform/LocalImageServer.h"
+#include "Platform/SystemUsage.h"
 #include "Platform/FolderPicker.h"
 #include "Platform/DemoFilePicker.h"
 #include "Platform/TextEncoding.h"
@@ -131,14 +139,18 @@
 
 #include <Windows.h>
 #include <shellapi.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <thread>
-#include <atomic>
 #include <vector>
 #include <algorithm>
 
 // Provided by main.cpp.
 extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
+extern void AfxEnsureRecordingThreadPool();
 
 namespace Filmmaker {
 
@@ -147,7 +159,8 @@ namespace {
 DemoLibrary g_library;
 FilmmakerMenu g_menu;
 
-std::once_flag g_initOnce;
+std::once_flag g_backendInitOnce;
+std::once_flag g_mainInitOnce;
 std::atomic<bool> g_rescanRequested{ false };
 
 // Hide the first-person viewmodel + suppress its _fp weapon FX while the free cam is detached.
@@ -166,23 +179,24 @@ void PublishFisheye() {
 	AfxFisheye::SetRequest(s_fisheyeEnabled, 1.0f);
 }
 
-// Pump heartbeats. RunFrame() rides the render thread (Before_Present) and is what actually
-// STARTS every demo scan; RunMainThreadFrame() rides the main thread. When the demo list stays
-// empty and "scan requested" never produces results, the first question is always "is the
-// render-thread pump even running?" -- these answer it without a debugger.
-std::atomic<uint64_t> g_renderPumpCalls{ 0 };
-std::atomic<uint64_t> g_mainPumpCalls{ 0 };
-std::atomic<uint64_t> g_scansStarted{ 0 };
+// Pump heartbeats. RunFrame() rides the render thread (Before_Present); RunMainThreadFrame()
+// rides the main thread. Cache-line isolated so cross-thread increments never false-share.
+alignas(64) std::atomic<uint64_t> g_renderPumpCalls{ 0 };
+alignas(64) std::atomic<uint64_t> g_mainPumpCalls{ 0 };
+alignas(64) std::atomic<uint64_t> g_scansStarted{ 0 };
 std::atomic<bool> g_pickerOpen{ false };
 std::atomic<bool> g_shuttingDown{ false }; // set by Shutdown(); picker thread checks before committing
+std::atomic<bool> g_shutdownCalled{ false };
 
 std::mutex g_pendingMutex;
+std::atomic<bool> g_hasPendingPicks{ false };
 std::vector<std::wstring> g_pendingFolders;
 std::vector<std::wstring> g_pendingDemoFiles;
 
 // A Watch() that is waiting on a background demo repair. Polled from the main pump; cleared
 // once the repair resolves and playback is issued.
 std::mutex g_pendingWatchMutex;
+std::atomic<bool> g_hasPendingWatch{ false };
 std::wstring g_pendingWatchPath;
 
 // A demo switch waiting for the CURRENT demo to finish tearing down.
@@ -203,6 +217,7 @@ std::wstring g_pendingWatchPath;
 // It has to be DEFERRED. Sending `disconnect` and `playdemo` back-to-back loses the playdemo to
 // the host-state transition and lands on the main menu -- verified, it is not a theoretical race.
 std::mutex g_pendingSwitchMutex;
+std::atomic<bool> g_hasPendingSwitch{ false };
 std::wstring g_pendingSwitchOriginal;  // what the marker sidecar keys off
 std::wstring g_pendingSwitchPlayable;  // what the engine loads
 int g_pendingSwitchFrames = 0;         // frames waited, for the give-up fallback
@@ -239,14 +254,27 @@ struct CopySwitch {
 };
 CopySwitch g_copySwitch;
 
-void DoInit() {
+// Thread-safe backend init: may run from either RunFrame() (render thread) or main thread.
+void DoBackendInit() {
 	g_library.Init();
-	CosmeticsRef().Init(); // load persisted offline-demo cosmetic profiles (%APPDATA%\HLAE\)
-	ParticleFxRef().LoadSettings(); // effect toggles (%APPDATA%\HLAE\filmmaker_fx.json); hook arms lazily
-	FilmmakerSettings_Load(); // reusable Config + Camera Editor preferences
 	DemoOrganizer_Init(); // demo-list sort mode, user demo folders, last-played history
 	WorkshopOrganizer_Init(); // workshop map sort mode, category filters, last-played history
-	g_rescanRequested.store(true); // initial scan happens on the next RunFrame
+	g_rescanRequested.store(true, std::memory_order_release); // initial scan happens on next pump
+}
+
+// Main-thread-only init: loads persisted settings that invoke main-thread subsystem setters
+// (FilmmakerSettings_Load -> CameraFeel_Load / LoadLighting / FirstPersonLegs_SetShown,
+// CosmeticsRef().Init(), ParticleFxRef().LoadSettings()). Never called from Before_Present.
+void DoMainThreadInit() {
+	CosmeticsRef().Init(); // load persisted offline-demo cosmetic profiles (%APPDATA%\HLAE\)
+	ParticleFxRef().LoadSettings(); // effect toggles (%APPDATA%\HLAE\filmmaker_fx.json); hook arms lazily
+	ParticleFxRef().SyncAtomics();
+	FilmmakerSettings_Load(); // reusable Config + Camera Editor preferences
+}
+
+void EnsureMainThreadInitialized() {
+	std::call_once(g_backendInitOnce, DoBackendInit);
+	std::call_once(g_mainInitOnce, DoMainThreadInit);
 }
 
 // Builds a "playdemo" command for a demo path. Prefers a path relative to the
@@ -288,7 +316,7 @@ std::string BuildPlaydemoCommand(const std::wstring& path) {
 } // namespace
 
 void EnsureInitialized() {
-	std::call_once(g_initOnce, DoInit);
+	std::call_once(g_backendInitOnce, DoBackendInit);
 }
 
 DemoLibrary& Library() {
@@ -321,6 +349,7 @@ void RequestAddFolder() {
 		if (ok && !picked.empty() && !g_shuttingDown.load()) {
 			std::lock_guard<std::mutex> lock(g_pendingMutex);
 			g_pendingFolders.push_back(picked);
+			g_hasPendingPicks.store(true, std::memory_order_release);
 		}
 		g_pickerOpen.store(false);
 	}).detach();
@@ -340,6 +369,7 @@ void RequestAddDemo() {
 		if (ok && !picked.empty() && !g_shuttingDown.load()) {
 			std::lock_guard<std::mutex> lock(g_pendingMutex);
 			g_pendingDemoFiles.insert(g_pendingDemoFiles.end(), picked.begin(), picked.end());
+			g_hasPendingPicks.store(true, std::memory_order_release);
 		}
 		g_pickerOpen.store(false);
 	}).detach();
@@ -347,19 +377,17 @@ void RequestAddDemo() {
 
 namespace {
 
-// Applies everything the (detached) picker threads have queued. Called from BOTH pumps: the
-// render pump is not guaranteed to be up, and applying picks on only one of them is what made
-// "Add folder" silently do nothing in that case.
-//
-// Always rescans, even when the folder/file was already saved -- picking is an explicit "look
-// here again" from the user, and skipping the rescan made the button look broken on every use
-// after the first.
+// Applies everything the (detached) picker threads have queued. Fast-paths via atomic flag so
+// idle frames take zero mutex locks.
 void DrainPendingPicks() {
+	if (!g_hasPendingPicks.load(std::memory_order_acquire))
+		return;
 	std::vector<std::wstring> folders, files;
 	{
 		std::lock_guard<std::mutex> lock(g_pendingMutex);
 		folders.swap(g_pendingFolders);
 		files.swap(g_pendingDemoFiles);
+		g_hasPendingPicks.store(false, std::memory_order_release);
 	}
 	for (const auto& folder : folders) {
 		if (g_library.AddFolder(folder))
@@ -573,6 +601,7 @@ void WatchDemoPath(const std::wstring& path) {
 	if (playable.empty()) {
 		std::lock_guard<std::mutex> lock(g_pendingWatchMutex);
 		g_pendingWatchPath = path;
+		g_hasPendingWatch.store(true, std::memory_order_release);
 		advancedfx::Message("mirv_filmmaker: %s -- playback starts when it finishes.\n",
 			DemoRepair_StatusText().c_str());
 		return;
@@ -659,6 +688,7 @@ void PlayResolvedDemo(const std::wstring& original, const std::wstring& resolved
 			g_pendingSwitchOriginal = original;
 			g_pendingSwitchPlayable = file;
 			g_pendingSwitchFrames = 0;
+			g_hasPendingSwitch.store(true, std::memory_order_release);
 		}
 		BeginWorldReload();
 		g_pEngineToClient->ExecuteClientCmd(0, "disconnect", true);
@@ -681,10 +711,9 @@ std::wstring CurrentDemoPath() {
 	return g_currentDemoPath;
 }
 
-std::wstring PlayingDemoPath() {
-	// Authoritative source: the demo the engine is actually playing (works for our tab,
-	// native Your Matches, and console playdemo alike).
-	std::wstring eng = ResolvePlayingDemoPath();
+namespace {
+
+std::wstring PlayingDemoPathFromRaw(const std::wstring& eng) {
 	{
 		static std::mutex mutex;
 		static DemoPathCache<std::wstring> projectPath;
@@ -696,18 +725,18 @@ std::wstring PlayingDemoPath() {
 		projectPath.Clear();
 	}
 
-	// If no demo is currently playing, do NOT fall back to the last Watch() path. Returning a
-	// stale path here keeps CameraPath bound to the previous demo while CS2 is between demos,
-	// which lets the old markers bleed into the next session.
-	bool playing = false;
+	// If no demo is currently loaded (playing or paused), do NOT fall back to the last Watch()
+	// path. Returning a stale path here keeps CameraPath bound to the previous demo while CS2 is
+	// between demos, which lets the old markers bleed into the next session.
+	bool loaded = false;
 	if (g_pEngineToClient) {
 		if (auto pDemo = g_pEngineToClient->GetDemoFile())
-			playing = pDemo->IsPlayingDemo();
+			loaded = pDemo->IsPlayingDemo() || pDemo->IsDemoPaused();
 	}
-	if (!playing)
+	if (!loaded)
 		return L"";
 
-	// Fallback: a demo is playing but the engine path couldn't be recovered. Use the path our
+	// Fallback: a demo is loaded but the engine path couldn't be recovered. Use the path our
 	// own Watch() recorded (canonicalized so it matches the engine form when it does resolve),
 	// so a demo opened from our Downloaded tab is never worse off than before. Cached on the
 	// input string to avoid a CreateFile() every frame in this degraded path.
@@ -719,6 +748,14 @@ std::wstring PlayingDemoPath() {
 	static std::wstring s_lastIn, s_lastOut;
 	if (our != s_lastIn) { s_lastIn = our; s_lastOut = CanonicalDemoPath(our); }
 	return s_lastOut;
+}
+
+} // namespace
+
+std::wstring PlayingDemoPath() {
+	// Authoritative source: the demo the engine is actually playing (works for our tab,
+	// native Your Matches, and console playdemo alike).
+	return PlayingDemoPathFromRaw(ResolvePlayingDemoPath());
 }
 
 bool DemoKeyframes_SwitchNow() {
@@ -877,6 +914,9 @@ void PumpCopySwitch() {
 void RunFrame() {
 	g_renderPumpCalls.fetch_add(1, std::memory_order_relaxed);
 	EnsureInitialized();
+	// Lazily spin up the recording worker pool before BeforePresent captures its first frame.
+	if (AfxStreams_IsRcording())
+		AfxEnsureRecordingThreadPool();
 	// Before any map loads: a demo given at launch loads without a single main-thread frame.
 	static const bool s_listening = MvmConsoleCapture_Listen();
 	(void)s_listening;
@@ -884,17 +924,20 @@ void RunFrame() {
 	// ViewFxVm write-site 3 (render-thread pump; viewmodel-rotation experiment).
 	ViewFxVm_RenderPump();
 
-	// Apply any folders / demo files chosen by the picker threads.
-	DrainPendingPicks();
+	// Keep disk-flushing folder picks and DemoLibrary::TryStartScan (which joins the previous
+	// scan thread) off Before_Present whenever the main-thread pump is alive. Only fall back
+	// here if the main-thread pump has never ticked.
+	if (g_mainPumpCalls.load(std::memory_order_relaxed) == 0) {
+		DrainPendingPicks();
 
-	// Start a (re)scan on the render thread so scan lifetime is single-threaded.
-	bool wantScan = true;
-	if (g_rescanRequested.compare_exchange_strong(wantScan, false)) {
-		if (g_library.TryStartScan()) {
-			g_scansStarted.fetch_add(1, std::memory_order_relaxed);
+		bool wantScan = true;
+		if (g_rescanRequested.compare_exchange_strong(wantScan, false)) {
+			if (g_library.TryStartScan()) {
+				g_scansStarted.fetch_add(1, std::memory_order_relaxed);
+			}
+			else
+				g_rescanRequested.store(true); // retry next frame
 		}
-		else
-			g_rescanRequested.store(true); // retry next frame
 	}
 }
 
@@ -910,6 +953,7 @@ void PumpStatus(uint64_t& outRenderCalls, uint64_t& outMainCalls, uint64_t& outS
 // Last main-thread hook point before the draw. See Filmmaker.h for why the mesh-group selection has
 // to be re-asserted here rather than in RunMainThreadFrame.
 void RunMainThreadLateFrame() {
+	PanoramaPerf_Scope lateCost("main.late");
 	CosmeticsRef().ReassertMeshMasksLate();
 	// Paused-demo client animation clock. Same reason the mesh-mask reassert lives here: a write in
 	// RunMainThreadFrame is re-applied by the client's own FRAME_RENDER_PASS handler afterwards
@@ -934,6 +978,7 @@ void RunMainThreadLateFrame() {
 }
 
 void RunMainThreadPostFrame() {
+	PanoramaPerf_Scope postCost("main.post");
 	// Publish the final hand target for independent read-only scene-draw diagnostics.
 	RagdollWeapon_RunPostFrame();
 	Takes::RunMainThreadPostFrame(NativeUi_ConfigUp() || SceneEditor::Enabled());
@@ -943,8 +988,29 @@ void RunMainThreadFrame() {
 	{
 	PanoramaPerf_Scope mainCost("main.total");
 	g_mainPumpCalls.fetch_add(1, std::memory_order_relaxed);
-	EnsureInitialized();
+	EnsureMainThreadInitialized();
 	WorldReady_RunFrame();
+	EditOrder::TheClock().NewFrame();
+
+	// Sustained disconnect / world-unload transition: once both demo playback and offline live
+	// maps stay unloaded for ~1 second (ignoring brief seek blips and copy switches), reset
+	// entity-registry caches and the fractional demo clock so stale handles/offsets never linger.
+	{
+		static bool s_wasWorldLoaded = false;
+		static int s_unloadedFrames = 0;
+		const bool worldNow = EngineHasDemoLoaded() || MvmTest_LevelLoaded() || WorldReady();
+		if (worldNow) {
+			s_wasWorldLoaded = true;
+			s_unloadedFrames = 0;
+		} else if (s_wasWorldLoaded && !SwitchingPlayingCopy()) {
+			if (++s_unloadedFrames >= 60) {
+				s_wasWorldLoaded = false;
+				s_unloadedFrames = 0;
+				ClientEntitySystem_OnLevelInit();
+				g_MirvTime.ResetFractionalClock();
+			}
+		}
+	}
 
 	// RenderDoc F12 capture can drop our ConCommands from ICvar while the DLL stays mapped.
 	WrpEnsureCommandsRegistered();
@@ -999,16 +1065,17 @@ void RunMainThreadFrame() {
 		const ULONGLONG now = GetTickCount64();
 		if (now - s_lastPlayingPollMs >= 1000) {
 			s_lastPlayingPollMs = now;
-			DemoOrganizer_PollPlaying(PlayingDemoPath());
+			const std::wstring rawDemo = ResolvePlayingDemoPath();
+			const std::wstring demo = PlayingDemoPathFromRaw(rawDemo);
+			DemoOrganizer_PollPlaying(demo);
 			// Scrub keyframes follow the camera markers: a rebuild with denser windows once they
 			// have settled outside the copy's (Docs/features/filmmaker_demo_scrubbing.md), and a
 			// switch onto a copy that finished while its demo is open.
 			{
 				std::vector<int> markerTicks;
 				for (const CamMarker& m : CameraPathRef().Markers()) markerTicks.push_back(m.tick);
-				const std::wstring demo = PlayingDemoPath();
 				// A finished copy is announced, never switched to by itself (see CopySwitch).
-				DemoKeyframes_RunFrame(demo, ResolvePlayingDemoPath(), markerTicks, Render_IsJobActive());
+				DemoKeyframes_RunFrame(demo, rawDemo, markerTicks, Render_IsJobActive());
 			}
 			// Same idea for workshop maps: the Play page's "Recently played" sort needs to know
 			// which map is loaded, and a map started from CS2's own UI never goes through us.
@@ -1195,23 +1262,31 @@ void RunMainThreadFrame() {
 
 	// A Watch() that was waiting on the background demo repair: start playback the moment the
 	// repaired copy (or the "no repair needed" verdict) lands.
-	{
+	if (g_hasPendingWatch.load(std::memory_order_acquire)) {
 		std::wstring pending;
 		{
 			std::lock_guard<std::mutex> lock(g_pendingWatchMutex);
 			pending = g_pendingWatchPath;
+			if (pending.empty())
+				g_hasPendingWatch.store(false, std::memory_order_release);
 		}
 		if (!pending.empty()) {
 			const std::wstring playable = DemoRepair_ResolvePlayable(pending);
 			if (DemoRepair_State() == RepairState::Unsupported) {
 				std::lock_guard<std::mutex> lock(g_pendingWatchMutex);
-				g_pendingWatchPath.clear();
+				if (g_pendingWatchPath == pending) {
+					g_pendingWatchPath.clear();
+					g_hasPendingWatch.store(false, std::memory_order_release);
+				}
 				advancedfx::Warning("mirv_filmmaker: %s (not sending incompatible demo to CS2).\n",
 					DemoRepair_StatusText().c_str());
 			} else if (!playable.empty()) {
 				{
 					std::lock_guard<std::mutex> lock(g_pendingWatchMutex);
-					g_pendingWatchPath.clear();
+					if (g_pendingWatchPath == pending) {
+						g_pendingWatchPath.clear();
+						g_hasPendingWatch.store(false, std::memory_order_release);
+					}
 				}
 				PlayResolvedDemo(pending, playable);
 			}
@@ -1221,7 +1296,7 @@ void RunMainThreadFrame() {
 	// playdemo as soon as the engine reports no demo loaded. The frame counter is a give-up
 	// fallback -- if the teardown never reports done, play it anyway rather than swallow the
 	// user's click (worst case is the old behaviour, a demo with no round markers).
-	{
+	if (g_hasPendingSwitch.load(std::memory_order_acquire)) {
 		std::wstring original, playable;
 		bool fire = false;
 		{
@@ -1235,8 +1310,11 @@ void RunMainThreadFrame() {
 					g_pendingSwitchOriginal.clear();
 					g_pendingSwitchPlayable.clear();
 					g_pendingSwitchFrames = 0;
+					g_hasPendingSwitch.store(false, std::memory_order_release);
 					fire = true;
 				}
+			} else {
+				g_hasPendingSwitch.store(false, std::memory_order_release);
 			}
 		}
 		if (fire) IssuePlaydemo(original, playable);
@@ -1254,6 +1332,9 @@ void RunMainThreadFrame() {
 	{ PanoramaPerf_Scope _p("ragdoll"); RagdollWeapon_RunFrame(); }
 	// Supply eyelid weights before animation/render preparation, then reassert the final eye bones late.
 	{ PanoramaPerf_Scope _p("acting"); MethodActing_RunLateFrame(false); }
+	// Low FPS: physics steps once per tick instead of once per frame. Before the ragdoll features
+	// below, which ask it how many steps their velocities stand for.
+	LowFpsSim_RunFrame();
 	// Ragdoll PHYSICS (gravity/friction/limit/collide). Convar-driven, own module.
 	// No-op unless something is overridden.
 	RagdollPhysics_RunFrame();
@@ -1338,12 +1419,12 @@ void RunMainThreadFrame() {
 	GameplayHudLook_RunFrame(EngineHasDemoLoaded() && NativeUi_Up() && !HudBlackout_Active()
 		&& GameHudView_Get() == GameHudView::InGame);
 
-	// Easter eggs: rare hints, secret modes, Clippy, the Sony Vegas intervention. The overlay is
+	// Easter eggs: rare hints, secret modes, the paperclip, the Sony Vegas intervention. The overlay is
 	// the topmost root (z900) in whichever context is up, in-game HUD or main menu.
 	{ PanoramaPerf_Scope _p("eggsbackend"); EasterEggs_RunMainThreadFrame(); }
 	{ PanoramaPerf_Scope _p("eggs"); EasterEggOverlayHudRef().RunFrame(); }
 
-	// Clippy's onboarding tutorial (prototype). A no-op until `mvm_onboarding` opens it; then it
+	// Clappy's tour: opens by itself on the first launch of 1.0, or with `mvm_onboarding`, and
 	// follows whichever context is up, like the egg overlay.
 	{ PanoramaPerf_Scope _p("onboarding"); OnboardingHudRef().RunFrame(); }
 
@@ -1406,22 +1487,62 @@ void RunMainThreadFrame() {
 }
 
 void Shutdown() {
-    g_shuttingDown.store(true);
-    RenderBlender_Shutdown();
-    DemoRepair_Reset(); // join before DLL-owned repair code/state can be torn down
-    DemoCsgoPort_Shutdown();
-    DemoKeyframes_Reset();
-    WindowResize_Shutdown(); // destroys the resize readout window before the DLL goes away
+	if (g_shutdownCalled.exchange(true, std::memory_order_acq_rel))
+		return;
+	g_shuttingDown.store(true, std::memory_order_release);
+
+	// Phase A: fast, non-blocking main-thread flushes and lightweight cleanups. Always complete
+	// before waiting on any background workers so user edits and settings are never lost on quit.
+	FilmmakerSettings_Flush();
 	SceneKeys_Flush();
 	Environment::FlushCommittedEdits();
-	Environment::ShutdownNativeMaterialDerivation();
-	FilmmakerSettings_Flush();
-	FollowCameraRef().Shutdown(); // cancel + join the background loadout-event loader
-	Heatmap::Shutdown(); // cancel + join the round paths scan and the grid build
+	WindowResize_Shutdown(); // destroys the resize readout window before the DLL goes away
 	WorldDecals::Shutdown();
-	AltEnvironment::Shutdown(); // cancel + join the copy build, map pictures and AUTO ALIGN
 	SceneEditor::Shutdown();
-	g_library.Shutdown();
+	LocalImageServer::Shutdown();
+	SystemUsage_Shutdown(100);
+
+	// Phase B: worker/helper teardown under a strict wall-clock ceiling (<= 200 ms here + <= 100 ms
+	// SystemUsage + <= 200 ms AsyncDurableWriter = <= 500 ms total) so quit cannot reintroduce the
+	// 2026-10-15 shutdown hang even if an external helper or worker stalls.
+	struct ShutdownSync {
+		std::mutex mx;
+		std::condition_variable cv;
+		bool done = false;
+	};
+	auto sync = std::make_shared<ShutdownSync>();
+	std::thread worker([sync]() {
+		RenderBlender_Shutdown();
+		DemoRepair_Reset();
+		DemoCsgoPort_Shutdown();
+		DemoKeyframes_Reset();
+		Environment::ShutdownNativeMaterialDerivation();
+		FollowCameraRef().Shutdown();
+		Heatmap::Shutdown();
+		AltEnvironment::Shutdown();
+		g_library.Shutdown();
+		{
+			std::lock_guard<std::mutex> lock(sync->mx);
+			sync->done = true;
+		}
+		sync->cv.notify_one();
+	});
+
+	bool finished = false;
+	{
+		std::unique_lock<std::mutex> lock(sync->mx);
+		finished = sync->cv.wait_for(lock, std::chrono::milliseconds(200), [&]() { return sync->done; });
+	}
+	if (finished) {
+		worker.join();
+	} else {
+		BugReport_Record("shutdown", "Filmmaker::Shutdown worker teardown exceeded 200 ms ceiling; detaching");
+		worker.detach();
+	}
+
+	// Drain and stop the coalescing durable file writer last so every edit flushed above lands on
+	// disk before new_CCS2_Client_Shutdown -> CrashReport_CleanExit().
+	AsyncDurableWriter_Shutdown(200);
 }
 
 // --- Movie director input taps (forward to the MovieMode singleton) ---
@@ -1436,6 +1557,7 @@ bool MovieInput_OnKey(int vkey, bool down) {
 }
 bool MovieInput_OnMouseButton(int button, bool down, int x, int y) { return MovieModeRef().OnMouseButton(button, down, x, y); }
 void MovieInput_ButtonUp(int button) { MovieModeRef().OnButtonUp(button); }
+void MovieInput_FocusLost() { MovieModeRef().OnFocusLost(); }
 bool MovieInput_OnUiClick(int button, int x, int y) { return MovieModeRef().OnUiClick(button, x, y); }
 bool MovieInput_OnMouseWheel(int delta, bool shiftDown, bool ctrlDown, int x, int y) { return MovieModeRef().OnMouseWheel(delta, shiftDown, ctrlDown, x, y); }
 
@@ -1463,7 +1585,7 @@ bool MarkerMenu_WantsCursor() { return CameraPathRef().WantsCursor(); }
 //     (NativeUi_LiveWantsMouse, Ui/Host/NativeUiHost.h): G (Mouse: Game) drops its flag so
 //     aiming/shooting returns. While the Scene Editor is on, its own cursor flag decides.
 bool LiveFxMenu_WantsGameMouseReleased() {
-	return (MvmTest_CanUseMenu() && NativeUi_LiveWantsMouse()) ||
+	return (NativeUi_LiveWantsMouse() && MvmTest_CanUseMenu()) ||
 	       (SceneEditor::Enabled() && SceneEditor::WantsCursor());
 }
 

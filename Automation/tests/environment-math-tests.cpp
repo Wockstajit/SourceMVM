@@ -9,6 +9,8 @@
 #include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentShadowSpatialMath.h"
 #include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentFoliageMath.h"
 #include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentSkyVisibilityMath.h"
+#include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentWeatherCoverMath.h"
+#include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentNativeMaterialMath.h"
 #include <iostream>
 #include <cstdlib>
 #include <limits>
@@ -996,5 +998,134 @@ int main() {
             Check(!ReadVisualCasters(invalid,casters,why)&&casters.batches[0].alpha[2]==128,"Invalid caster cache preserves previous output");
         }
     }
+    {
+        // WeatherCover v3: 3-of-5 open gaps vs 1-ray roof crack, freestanding thin walls in joins,
+        // wallProximity/cornerConcavity (L-corner, 3-sided alcove, outer convex corner), 4-bearing
+        // slantSky (open roof vs courtyard gap vs overhang), and 2-slab RGBA8 + 1-byte exposure round-trip.
+        auto addBox = [](std::vector<Vec3> &pos, std::vector<uint32_t> &idx, Vec3 a, Vec3 b) {
+            const uint32_t base = uint32_t(pos.size());
+            const Vec3 v[8] = {
+                {a.x,a.y,a.z},{b.x,a.y,a.z},{b.x,b.y,a.z},{a.x,b.y,a.z},
+                {a.x,a.y,b.z},{b.x,a.y,b.z},{b.x,b.y,b.z},{a.x,b.y,b.z}};
+            for (const auto &p : v) pos.push_back(p);
+            const uint32_t f[36] = {
+                0,2,1,0,3,2, 4,5,6,4,6,7, 0,1,5,0,5,4,
+                2,3,7,2,7,6, 1,2,6,1,6,5, 3,0,4,3,4,7};
+            for (uint32_t k : f) idx.push_back(base + k);
+        };
+        auto seqRun = [](size_t count, auto body) { if (count) body(0, count); };
+        // 1. 3-of-5 narrow open-top gap vs 1-ray roof crack + freestanding thin outdoor wall.
+        {
+            std::vector<Vec3> pos;
+            std::vector<uint32_t> idx;
+            // Ground slab at z=[-4, 0]
+            addBox(pos, idx, {0, 0, -4}, {256, 256, 0});
+            // Roof at z=[64, 72] covering x=[0,128], y=[0,256] with a tiny 1-ray pinhole at (44, 44)
+            // (around voxel (2,2) corner ray at (44,44): split into 4 plates leaving only [42..46]x[42..46])
+            addBox(pos, idx, {0, 0, 64}, {42, 256, 72});
+            addBox(pos, idx, {46, 0, 64}, {128, 256, 72});
+            addBox(pos, idx, {42, 0, 64}, {46, 42, 72});
+            addBox(pos, idx, {42, 46, 64}, {46, 256, 72});
+            // Narrow 24u open-top gap at x=[128, 152], with another roof at x=[152, 256]
+            // (voxel x=8 spans [128,144] -> 5/5 clear; voxel x=9 spans [144,160] -> 3/5 rays clear at x=148,152)
+            addBox(pos, idx, {152, 0, 64}, {256, 256, 72});
+            // Thin 4u freestanding outdoor yard wall at x=[196, 200], y=[16, 128], z=[0, 48] above the open roof
+            // AND a freestanding outdoor yard wall in an open courtyard box below (tested in sub-test 2).
+            SurfaceRayGrid grid;
+            Check(BuildSurfaceRayGrid(pos, idx, grid, 8.f), "WeatherCover gap test grid built");
+            WeatherCoverLayout l = MakeWeatherCoverLayout({0, 0, 0}, {256, 256, 128});
+            WeatherCoverBake bake;
+            bake.Resize(l);
+            const WeatherCoverMesh wmesh{&pos, &idx, &grid};
+            WeatherCoverColumns(wmesh, bake, 0, size_t(l.nx) * l.ny);
+            WeatherCoverJoins(wmesh, bake, 0, l.Cells());
+            WeatherCoverSolve(bake, seqRun);
+            // Under the 1-ray pinhole at voxel (2,2,1): only 1 corner ray slipped through -> MUST stay closed!
+            Check(bake.open[l.Index(2, 2, 1)] == 0 && bake.openFrac[l.Index(2, 2, 1)] == 0.f,
+                  "1-ray roof mesh seam stays strictly closed (no indoor snow leak)");
+            // Under the narrow open-top gap at voxel (8,8,1): stays open!
+            Check(bake.open[l.Index(8, 8, 1)] == 1 && bake.exposure[l.Index(8, 8, 1)] > .8f,
+                  "Narrow open-top gap between roofs remains open");
+        }
+        // 2. Freestanding thin outdoor wall (open on both sides) + L-corner + 3-sided alcove + convex corner + slantSky.
+        {
+            std::vector<Vec3> pos;
+            std::vector<uint32_t> idx;
+            addBox(pos, idx, {0, 0, -4}, {256, 256, 0});
+            // Thin 4u freestanding outdoor wall at x=[78,82], y=[64,192], z=[0,64] (splits voxel x=4 & x=5 cleanly!)
+            addBox(pos, idx, {78, 64, 0}, {82, 192, 64});
+            // Perpendicular wall forming a 90-degree L-corner at (80, 64) facing +X, +Y (voxel (5,4,0))
+            addBox(pos, idx, {78, 62, 0}, {160, 66, 64});
+            // Third wall closing a 3-sided U-alcove on the north end around voxel (5,11,0): y=[190,194], x=[78,160]
+            // plus an east stub at x=[110,114], y=[160,194] creating a tight 3-sided alcove at voxel (5,11,0) & (6,11,0)
+            addBox(pos, idx, {78, 190, 0}, {160, 194, 64});
+            addBox(pos, idx, {94, 174, 0}, {98, 194, 64});
+            // Elevated building with roof at z=[64,72] and east overhang at x=[176,224], y=[64,160] (open east side)
+            addBox(pos, idx, {176, 64, 64}, {224, 160, 72});
+            addBox(pos, idx, {174, 64, 0}, {178, 160, 68}); // west back wall under overhang
+            SurfaceRayGrid grid;
+            Check(BuildSurfaceRayGrid(pos, idx, grid, 8.f), "WeatherCover drift test grid built");
+            WeatherCoverLayout l = MakeWeatherCoverLayout({0, 0, 0}, {256, 256, 128});
+            WeatherCoverBake bake;
+            bake.Resize(l);
+            const WeatherCoverMesh wmesh{&pos, &idx, &grid};
+            WeatherCoverColumns(wmesh, bake, 0, size_t(l.nx) * l.ny);
+            WeatherCoverJoins(wmesh, bake, 0, l.Cells());
+            WeatherCoverSolve(bake, seqRun);
+            WeatherCoverTraffic(bake, seqRun);
+            WeatherCoverDriftFields(bake, seqRun);
+            WeatherCoverSlantSky(bake, seqRun);
+            // Freestanding thin wall MUST block horizontal join between voxel (4,8,1) and (5,8,1) even though both are open!
+            Check((bake.joins[l.Index(4, 8, 1)] & kCoverJoinX) == 0,
+                  "Freestanding thin outdoor wall is captured in bake.joins despite open sky on both sides");
+            // Flat wall voxel (5,8,0): high wallProx, modest cornerConc
+            const float flatWall = bake.wallProx[l.Index(5, 8, 0)];
+            const float flatCorner = bake.cornerConc[l.Index(5, 8, 0)];
+            Check(flatWall > .9f && flatCorner > .15f && flatCorner < .45f,
+                  "Flat outdoor wall has high wallProximity and modest cornerConcavity");
+            // 90-degree L-inner corner voxel (5,4,0): high wallProx and strong cornerConc (>= 0.75)
+            const float lCorner = bake.cornerConc[l.Index(5, 4, 0)];
+            Check(lCorner >= .75f && lCorner > flatCorner + .3f,
+                  "90-degree inner corner gets strong concave corner boost over flat walls");
+            // 3-sided U-alcove voxel (5,11,0): blocked on -X (x=80), +X (x=96), +Y (y=192) -> 1.0
+            Check(bake.cornerConc[l.Index(5, 11, 0)] >= .95f,
+                  "3-sided alcove reaches full cornerConcavity");
+            // Outer convex corner diagonal voxel (4,3,0) outside (80,64): open yard / low concavity
+            Check(bake.cornerConc[l.Index(4, 3, 0)] < .35f && bake.cornerConc[l.Index(4, 3, 0)] < lCorner * .5f,
+                  "Outer convex corner stays low compared to concave inner corner");
+            // Exposed elevated roof at voxel (12,6,5) (above roof z=72): all 4 slant bearings near 1.0
+            const size_t roofIdx = l.Index(12, 6, 5);
+            const float roofHemi = .25f * (bake.slantN[roofIdx] + bake.slantE[roofIdx] + bake.slantS[roofIdx] + bake.slantW[roofIdx]);
+            Check(roofHemi > .92f, "Exposed elevated roof has near-full hemispherical slant-sky openness");
+            // Courtyard corner pocket at voxel (5,4,0): open straight up, walls block -X & -Y slant -> low hemisphere
+            const size_t pocketIdx = l.Index(5, 4, 0);
+            const float pocketHemi = .25f * (bake.slantN[pocketIdx] + bake.slantE[pocketIdx] + bake.slantS[pocketIdx] + bake.slantW[pocketIdx]);
+            Check(bake.open[pocketIdx] == 1 && pocketHemi < roofHemi - .25f,
+                  "Open-top courtyard pocket has distinctly lower slant hemisphere than an exposed roof");
+            // Under east-facing overhang at voxel (12,6,1): open east (+X) sees sky, west (-X) blocked by wall
+            const size_t overIdx = l.Index(12, 6, 1);
+            Check(bake.slantE[overIdx] > bake.slantW[overIdx] + .2f,
+                  "Overhang slant-sky sees open sky on its open side and stays blocked on its walled side");
+            // 2-slab RGBA8 + compact 1-byte exposure round-trip
+            const auto texels = WeatherCoverTexels(bake);
+            Check(texels.size() == l.Cells() * 8, "2-slab RGBA8 WeatherCoverTexels size is 8 bytes per voxel");
+            const auto exp1B = WeatherCoverExposureTexels(l, texels);
+            Check(exp1B.size() == l.Cells(), "Compact CPU exposure array is 1 byte per voxel");
+            const Vec3 probe = l.Centre(5, 4, 0);
+            Check(Near(WeatherCoverSample(l, texels, probe, 0, 0), WeatherCoverSampleExposure(l, exp1B, probe), .01f),
+                  "Compact 1-byte CPU exposure sample matches 2-slab RGBA8 slab-0 R");
+            Check(WeatherCoverSample(l, texels, probe, 2, 0) > .85f && WeatherCoverSample(l, texels, probe, 3, 0) > .70f,
+                  "2-slab RGBA8 round-trips wallProximity and cornerConcavity");
+            Check(WeatherCoverSample(l, texels, l.Centre(12, 6, 5), 0, 1) > .9f,
+                  "2-slab RGBA8 round-trips Slab 1 directional slant-sky");
+        }
+    }
+    // Close-up smoke is drawn at quarter size; every other lit draw keeps the 256-pixel limit.
+    Check(NativeLightingViewport(960, 540, 0, .95f) && !NativeLightingViewport(240, 135, 0, .95f),
+          "A small view is not a lit world view");
+    Check(NativeLightingViewport(240, 135, 0, .95f, NativeSmokeViewSmallest) &&
+          !NativeLightingViewport(32, 32, 0, .95f, NativeSmokeViewSmallest) &&
+          !NativeLightingViewport(240, 135, 0, 1, NativeSmokeViewSmallest),
+          "Smoke is lit at quarter size, in the world's depth range only");
     std::cout << "Environment math, document, validation and OBJ checks passed\n";
 }

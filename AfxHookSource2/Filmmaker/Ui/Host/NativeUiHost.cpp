@@ -26,16 +26,25 @@
 #include "../UiWidgets.h"
 
 #include "../../Debug/MvmDebugLog.h"
+#include "../../Filmmaker.h"                 // MovieHud_Visible
 #include "../../Localization/Localization.h"
 #include "../../MouseCapture.h"
 #include "../../MvmTest.h"                   // MvmTest_CanUseMenu: the Live context
 #include "../../WorldReady.h"                // nothing of ours over a loading screen
 #include "../../SceneEditor/SceneEditor.h"   // its own cursor while it is on (G flies)
 #include "../../Takes/Takes.h"               // JoinedMatch: past the team choice
-#include "../../Movie/GraphExpHost.h"    // the graph model for the timeline's Graph view
+#include "../../Movie/CameraPath.h"          // MarkerHud visibility & preview HUD hide
+#include "../../Movie/GameHudView.h"         // Crosshair & ViewportDebug visibility
+#include "../../Movie/GraphExpHost.h"        // the graph model for the timeline's Graph view
+#include "../../Movie/HudBlackout.h"         // F8 blackout hides all overlays
+#include "../../Movie/ParticleFx.h"          // FxDebugHud visibility
+#include "../../Panorama/AimCrosshairHud.h"  // CrosshairHud visibility
+#include "../../Panorama/PanoramaPerfProbe.h"// Param-update latency instrumentation
+#include "../../Render/RenderSessionDriver.h"// Chrome hidden while recording
 #include "../../Render/WorkspacePreview.h"
 #include "../../Render/RenderBlender.h"
 #include "../../Window/WindowResize.h"
+#include "../../../RenderSystemDX11Hooks.h"  // AfxStreams_RecordingCapturesAfterUi
 #include "../../../UiInputGate.h"            // CS2's pause menu: our UI hides under it
 #include "../../../WindowInputHooks.h"
 
@@ -48,6 +57,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -55,6 +65,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -81,6 +92,7 @@ struct Host {
 	bool fontsDirty = true;
 	bool atlasBuilt = false;
 	int atlasBuilds = 0;
+	uint32_t fontDeviceEpoch = 0;
 
 	// Async atlas rebuild worker (keeps UI scale / glyph rebuilds off the main thread).
 	std::thread atlasWorker;
@@ -115,6 +127,8 @@ struct Host {
 
 	bool lastVisible = false;
 	bool lastFramed = false;
+	bool hadActiveFrame = false;
+	bool publishedEmpty = false;
 	std::vector<Ui::PanelRect> panels;
 	std::string clipboard;
 };
@@ -270,6 +284,11 @@ void PumpFonts(float targetScale) {
 	}
 	Ui::Fonts& f = Ui::GlobalFonts();
 	ImGuiIO& io = ImGui::GetIO();
+	const uint32_t devEpoch = Ui::RendererRef().DeviceEpoch();
+	if (h.atlasBuilt && devEpoch != h.fontDeviceEpoch) {
+		h.fontsDirty = true;
+		h.fontDeviceEpoch = devEpoch;
+	}
 
 	// 1. Adopt any completed background atlas build between frames.
 	{
@@ -294,6 +313,8 @@ void PumpFonts(float targetScale) {
 			io.Fonts->SetTexID((ImTextureID)(uintptr_t)Ui::kTexFont);
 			f.Adopt(done);
 			Ui::RendererRef().SetFont(done.pixels, done.texW, done.texH);
+			h.atlas->ClearTexData(); // free duplicate CPU atlas pixels once handed to renderer
+			h.fontDeviceEpoch = devEpoch;
 			h.atlasBuilt = true;
 			++h.atlasBuilds;
 			if (MvmDebugLog_Active() || h.atlasBuilds <= 2)
@@ -305,6 +326,10 @@ void PumpFonts(float targetScale) {
 
 	// 2. First frame: build synchronously once so ImGui::NewFrame always has a built atlas.
 	if (!h.atlasBuilt) {
+		bool needCjk = false, needKr = false, needThai = false;
+		f.QueryScriptFallbacks(needCjk, needKr, needThai);
+		if (Ui::LoadOptionalFontFallbacks(h.fonts, h.fontFolder, needCjk, needKr, needThai))
+			f.ClearUnavailable();
 		const unsigned long long t0 = GetTickCount64();
 		const bool ok = f.Build(io.Fonts, h.fonts, targetScale);
 		io.Fonts->SetTexID((ImTextureID)(uintptr_t)Ui::kTexFont);
@@ -312,6 +337,8 @@ void PumpFonts(float targetScale) {
 		int w = 0, hgt = 0;
 		io.Fonts->GetTexDataAsAlpha8(&pixels, &w, &hgt);
 		Ui::RendererRef().SetFont(pixels, w, hgt);
+		io.Fonts->ClearTexData(); // free duplicate CPU atlas pixels once handed to renderer
+		h.fontDeviceEpoch = devEpoch;
 		h.atlasBuilt = true;
 		h.fontsDirty = false;
 		h.wantedAtlasScale = targetScale;
@@ -347,6 +374,13 @@ void PumpFonts(float targetScale) {
 	if (busy) return;
 
 	if (h.atlasWorker.joinable()) h.atlasWorker.join();
+	// Lazily load heavy CJK / Korean / Thai font files on demand before spawning the worker.
+	{
+		bool needCjk = false, needKr = false, needThai = false;
+		f.QueryScriptFallbacks(needCjk, needKr, needThai);
+		if (Ui::LoadOptionalFontFallbacks(h.fonts, h.fontFolder, needCjk, needKr, needThai))
+			f.ClearUnavailable();
+	}
 	std::string seed;
 	std::unordered_set<unsigned> extra, asked;
 	const bool wanted = f.WantsRebuild();
@@ -439,13 +473,115 @@ void CollectPanels(std::vector<Ui::PanelRect>& out) {
 	}
 }
 
+// Returns a coalescing key for continuous-drag / hover idempotent setter commands so at most one
+// command per control is dispatched per frame (non-setter / action commands return empty).
+std::string ActionCoalesceKey(const std::string& line) {
+	if (line.find(';') != std::string::npos) return {};
+	const char* p = line.c_str();
+	auto nextTok = [&](std::string& out) -> bool {
+		while (*p == ' ' || *p == '\t') ++p;
+		if (!*p) return false;
+		const char* s = p;
+		while (*p && *p != ' ' && *p != '\t') ++p;
+		out.assign(s, (size_t)(p - s));
+		return true;
+	};
+	std::string t0, t1, t2, t3, t4, t5;
+	if (!nextTok(t0)) return {};
+	if (t0 == "demo_timescale" && nextTok(t1)) return "demo_timescale";
+	if (t0 != "mirv_filmmaker" || !nextTok(t1)) return {};
+	if (t1 == "environment" && nextTok(t2)) {
+		if ((t2 == "climate" || t2 == "set") && nextTok(t3) && t3 != "reset" && nextTok(t4))
+			return "env." + t2 + "." + t3;
+		if (t2 == "object" && nextTok(t3) && nextTok(t4) && nextTok(t5))
+			return "env.obj." + t3 + "." + t4;
+		return {};
+	}
+	if (t1 == "props" && nextTok(t2) && t2 == "hoverat") return "props.hoverat";
+	if (t1 == "nodes" && nextTok(t2) && t2 == "param" && nextTok(t3) && nextTok(t4))
+		return "nodes.param." + t3 + "." + t4;
+	if (t1 == "world" && nextTok(t2)) {
+		if (t2 == "modulate" && nextTok(t3) && t3 != "reset") return "world.mod." + t3;
+		if (t2 == "smoke" && nextTok(t3) && t3 == "appearance" && nextTok(t4) && t4 != "toggle" && t4 != "reset" && nextTok(t5))
+			return "world.smoke." + t4;
+		// `exposure <EV>`, or one of its own settings (auto, adapt, speed, compensation): "auto" and "adapt off"
+		// go out together, and one must not swallow the other.
+		if (t2 == "exposure" && nextTok(t3)) return "world.exposure." + (std::isalpha((unsigned char)t3[0]) ? t3 : std::string());
+		return {};
+	}
+	if (t1 == "worldwarp" && nextTok(t2) && t2 == "set" && nextTok(t3) && nextTok(t4)) return "worldwarp." + t3;
+	if (t1 == "camtl" && nextTok(t2) && t2 == "setvalpreview" && nextTok(t3) && nextTok(t4)) return "camtl.prev." + t3 + "." + t4;
+	if (t1 == "grapheditor" && nextTok(t2) && t2 == "playhead" && nextTok(t3) && t3 != "release") return "graph.playhead";
+	if (t1 == "altenv" && nextTok(t2) && t2 == "align") return "altenv.align";
+	if (t1 == "heatmap" && nextTok(t2) && t2 == "radius") return "heatmap.radius";
+	if (t1 == "lens" && nextTok(t2) && t2 == "set" && nextTok(t3) && nextTok(t4)) return "lens." + t3;
+	if (t1 == "eventfx" && nextTok(t2) && t2 == "set" && nextTok(t3) && nextTok(t4) && nextTok(t5)) return "eventfx." + t3 + "." + t4;
+	if (t1 == "sceneeditor" && nextTok(t2) && t2 == "scrub") return "se.scrub";
+	return {};
+}
+
+// Fast closed-UI / recording pre-check matching Shell::DrawHuds & all 8 Hud::Visible/InRenders
+// predicates so closed/idle/recording frames skip fonts, model fills, ImGui, and draw snapshots.
+bool AnyHudVisible(bool demo, bool live, bool openInContext, bool capturing, bool blackout, bool worldCovered) {
+	if (worldCovered) return false;
+	if (blackout) return !capturing && HudBlackout_HintShowing();
+	const bool hideAll = GameHudView_Get() == GameHudView::HideAll;
+	const bool crosshairHidden = hideAll && (openInContext || RenderSessionDriver_IsActive());
+	if (capturing) {
+		// Only CrosshairHud overrides InRenders(c) == true.
+		return !crosshairHidden && AimCrosshairHudRef().Active();
+	}
+	if (!crosshairHidden && AimCrosshairHudRef().Active()) return true;
+	if (demo && !openInContext && MovieHud_Visible() && !CameraPath_PreviewHudHidden()) return true;
+	if (demo && ParticleFx_DebugHudEnabled()) return true;
+	const Takes::HudStatus::Kind takesKind = Takes::GetHudStatus().kind;
+	if (takesKind != Takes::HudStatus::Kind::None) return true;
+	if (Takes::JoinedMatch() && !openInContext && takesKind == Takes::HudStatus::Kind::None
+		&& MovieHud_Visible() && !SceneEditor::Enabled())
+		return true;
+	if (GameHudView_DebugOverlay()) return true;
+	if (demo) {
+		CameraPath& cp = CameraPathRef();
+		const CameraPath::Mode mode = cp.GetMode();
+		const char* notice = cp.Notice();
+		if ((mode == CameraPath::Mode::Editing && cp.MenuOpen())
+			|| mode == CameraPath::Mode::Reposition
+			|| (notice && *notice))
+			return true;
+	}
+	(void)live;
+	return false;
+}
+
 void RunActions() {
 	Host& h = H();
 	std::vector<std::string> lines = h.actions.Take();
-	for (const std::string& line : lines) {
+	if (lines.empty()) return;
+
+	// Coalesce duplicate continuous-drag setter commands within this frame (keep the latest value
+	// per control key, and drop exact duplicate idempotent lines) while preserving command order.
+	std::vector<bool> keep(lines.size(), true);
+	if (lines.size() > 1) {
+		std::unordered_map<std::string, size_t> lastByKey;
+		lastByKey.reserve(lines.size());
+		for (size_t i = 0; i < lines.size(); ++i) {
+			const std::string key = ActionCoalesceKey(lines[i]);
+			if (!key.empty()) {
+				auto it = lastByKey.find(key);
+				if (it != lastByKey.end()) keep[it->second] = false;
+				lastByKey[key] = i;
+			}
+		}
+	}
+
+	PanoramaPerf_NoteParamStart();
+	for (size_t i = 0; i < lines.size(); ++i) {
+		if (!keep[i]) continue;
+		const std::string& line = lines[i];
 		if (MvmDebugLog_Active()) MvmDebugLog_Linef("nativeui.action", "%s", line.c_str());
 		if (g_pEngineToClient) g_pEngineToClient->ExecuteClientCmd(0, line.c_str(), true);
 	}
+	PanoramaPerf_NoteParamApplied();
 }
 
 void PersistState() {
@@ -471,6 +607,8 @@ void ApplyOpen(bool open, NativeUiWorkspace workspace, const char* why) {
 	EnsureStateLoaded();
 	const bool wasOpen = h.state.open;
 	h.state.open = open;
+	// Asking for the editor always shows it: under the blackout it would open and stay invisible.
+	if (open) HudBlackout_Set(false);
 	if (open && workspace != NativeUiWorkspace::Keep) h.state.workspace = (Ui::Workspace)(int)workspace;
 	h.state.Touch();
 	SyncFlags();
@@ -499,7 +637,6 @@ NativeUiWorkspace ParseWorkspace(const char* s, bool& ok) {
 void NativeUi_MainThreadFrame() {
 	Host& h = H();
 	EnsureStateLoaded();
-	EnsureContext();
 
 	// The layout written by `mirv_filmmaker layout` or a settings load since the last frame.
 	{
@@ -514,43 +651,15 @@ void NativeUi_MainThreadFrame() {
 	int clientW = 0, clientH = 0;
 	if (!WindowResize_GetClientSize(clientW, clientH) || clientW < 64 || clientH < 64) {
 		// No window yet: nothing to draw, nothing to take.
-		Ui::RendererRef().WriteBuffer().Clear();
-		Ui::RendererRef().Publish();
-		Ui::InputPublish(false, false, false, {});
-		g_visible.store(false);
+		if (!h.publishedEmpty) {
+			Ui::RendererRef().WriteBuffer().Clear();
+			Ui::RendererRef().Publish();
+			Ui::InputPublish(false, false, false, {});
+			g_visible.store(false);
+			h.publishedEmpty = true;
+		}
 		return;
 	}
-
-	ImGuiIO& io = ImGui::GetIO();
-	LARGE_INTEGER now, freq;
-	QueryPerformanceCounter(&now);
-	QueryPerformanceFrequency(&freq);
-	float dt = (float)((double)(now.QuadPart - h.lastQpc.QuadPart) / (double)freq.QuadPart);
-	h.lastQpc = now;
-	if (!(dt > 0.0f)) dt = 1.0f / 60.0f;
-	if (dt > 0.25f) dt = 0.25f;
-
-	PumpLanguage();
-	const float targetScale = Ui::ScaleFor((float)clientH, h.state.uiSize);
-	if (!h.scaleInit || clientH != h.lastClientH) {
-		h.shownScale = targetScale;
-		h.scaleInit = true;
-		h.lastClientH = clientH;
-	} else if (std::fabs(targetScale - h.shownScale) > 5e-4f) {
-		const float k = 1.0f - std::exp(-dt * 18.0f);
-		h.shownScale += (targetScale - h.shownScale) * k;
-		if (std::fabs(targetScale - h.shownScale) <= 5e-4f) h.shownScale = targetScale;
-	} else {
-		h.shownScale = targetScale;
-	}
-	h.scale = h.shownScale;
-	PumpFonts(targetScale);
-
-	io.DisplaySize = ImVec2((float)clientW, (float)clientH);
-	io.DeltaTime = dt;
-	Ui::SetScale(h.scale);
-	io.FontGlobalScale = Ui::GlobalFonts().TextScale();
-	Ui::SetFrameTime(dt);
 
 	// Where the UI runs: a demo (the editor), an offline private match (the test layout, Config's
 	// sections only) or neither (the shell is told nothing is open; the HUDs still draw). A UI left
@@ -605,6 +714,73 @@ void NativeUi_MainThreadFrame() {
 		s_menuHadMouse = menuHasMouse;
 	}
 
+	g_inDemo.store(demo, std::memory_order_relaxed);
+	g_inLive.store(live, std::memory_order_relaxed);
+
+	const bool capturing = RenderSessionDriver_WantsChromeHidden() || AfxStreams_RecordingCapturesAfterUi();
+	const bool blackout = HudBlackout_Active();
+	const bool worldCovered = paused || !WorldReady();
+	const bool openInContext = (demo || live) && h.state.open;
+	const bool editorDraws = openInContext && !capturing && !blackout;
+	const bool hudsDraw = AnyHudVisible(demo, live, openInContext, capturing, blackout, worldCovered);
+
+	// Fast closed / idle / recording exit: skip font loading, all 6 model fillers, ImGui NewFrame/
+	// Render, panel collection, and draw snapshot publishing whenever nothing draws this frame
+	// (after running one clean transition frame when closing so Shell::Frame runs Leave/render close).
+	if (!editorDraws && !hudsDraw && !h.hadActiveFrame) {
+		GraphExpHostRef().SetUiModel(false);
+		Ui::InputDiscard();
+		if (!h.publishedEmpty) {
+			Ui::RendererRef().WriteBuffer().Clear();
+			Ui::RendererRef().Publish();
+			Ui::InputPublish(false, false, false, {});
+			g_visible.store(false);
+			WorkspacePreviewRef().Release(WorkspacePreview::Owner::NativeUi);
+			h.lastVertices = 0;
+			h.lastCmds = 0;
+			h.lastVisible = false;
+			h.lastFramed = false;
+			h.publishedEmpty = true;
+		}
+		PersistState();
+		SyncFlags();
+		++h.mainFrames;
+		return;
+	}
+
+	EnsureContext();
+
+	ImGuiIO& io = ImGui::GetIO();
+	LARGE_INTEGER now, freq;
+	QueryPerformanceCounter(&now);
+	QueryPerformanceFrequency(&freq);
+	float dt = (float)((double)(now.QuadPart - h.lastQpc.QuadPart) / (double)freq.QuadPart);
+	h.lastQpc = now;
+	if (!(dt > 0.0f)) dt = 1.0f / 60.0f;
+	if (dt > 0.25f) dt = 0.25f;
+
+	PumpLanguage();
+	const float targetScale = Ui::ScaleFor((float)clientH, h.state.uiSize);
+	if (!h.scaleInit || clientH != h.lastClientH) {
+		h.shownScale = targetScale;
+		h.scaleInit = true;
+		h.lastClientH = clientH;
+	} else if (std::fabs(targetScale - h.shownScale) > 5e-4f) {
+		const float k = 1.0f - std::exp(-dt * 18.0f);
+		h.shownScale += (targetScale - h.shownScale) * k;
+		if (std::fabs(targetScale - h.shownScale) <= 5e-4f) h.shownScale = targetScale;
+	} else {
+		h.shownScale = targetScale;
+	}
+	h.scale = h.shownScale;
+	PumpFonts(targetScale);
+
+	io.DisplaySize = ImVec2((float)clientW, (float)clientH);
+	io.DeltaTime = dt;
+	Ui::SetScale(h.scale);
+	io.FontGlobalScale = Ui::GlobalFonts().TextScale();
+	Ui::SetFrameTime(dt);
+
 	// The camera holds the mouse (free cam steered with it), or in a private match the mouse aims the
 	// player (G): no pointer for the UI.
 	Ui::InputApply(io, !WindowInputHooks_MouseSteersCamera() && (!live || liveCursor));
@@ -615,20 +791,18 @@ void NativeUi_MainThreadFrame() {
 	if (live) h.state.workspace = Ui::Workspace::Config;
 	{
 		const int ws = (int)h.state.workspace;
-		const bool shows = (demo || live) && h.state.open && ws >= 0 && ws < Ui::kWorkspaceCount;
-		Ui::FillModel(h.model, shows ? h.state.section[ws].c_str() : nullptr);
+		const bool shows = editorDraws && ws >= 0 && ws < Ui::kWorkspaceCount;
+		Ui::FillModel(h.model, shows ? h.state.section[ws].c_str() : nullptr, live);
 	}
 	h.model.shell.context = ctx;
-	h.model.shell.worldCovered = paused || !WorldReady();
+	h.model.shell.worldCovered = worldCovered;
 	h.model.shell.liveCursor = liveCursor;
-	g_inDemo.store(demo, std::memory_order_relaxed);
-	g_inLive.store(live, std::memory_order_relaxed);
 	const bool userOpen = h.state.open;
 	if (!demo && !live) h.state.open = false;
 
 	// The timeline's Graph view reads the graph model (Host/ModelTimeline.cpp): it runs while that
 	// view is up (Movie/GraphExpHost.h).
-	GraphExpHostRef().SetUiModel(demo && userOpen && h.model.timeline.view == Ui::TimelineModel::View::Graph);
+	GraphExpHostRef().SetUiModel(demo && editorDraws && h.model.timeline.view == Ui::TimelineModel::View::Graph);
 
 	ImGui::NewFrame();
 	const unsigned long long drawFrom = GetTickCount64();
@@ -651,10 +825,12 @@ void NativeUi_MainThreadFrame() {
 	const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
 	// In a private match with the mouse on the player, the cards stay drawn but take nothing: every
 	// press, the wheel and Esc are the game's.
-	Ui::InputPublish(visible && (!live || liveCursor), io.WantTextInput, popup, h.panels);
+	Ui::InputPublish(visible && (!live || liveCursor), io.WantTextInput, popup, h.panels, h.state.timelineKeys);
 	g_visible.store(visible);
 
 	Snapshot(ImGui::GetDrawData(), (float)clientW, (float)clientH);
+	h.publishedEmpty = (h.lastCmds == 0);
+	h.hadActiveFrame = editorDraws || hudsDraw;
 
 	// Studio frames the game: the engine viewport is scaled into the viewer.
 	const bool framed = visible && h.shell.GameFramed();
@@ -700,7 +876,8 @@ void NativeUi_Close() { ApplyOpen(false, NativeUiWorkspace::Keep, "close"); }
 void NativeUi_Toggle(NativeUiWorkspace workspace) {
 	Host& h = H();
 	EnsureStateLoaded();
-	const bool onIt = h.state.open && (workspace == NativeUiWorkspace::Keep || (int)h.state.workspace == (int)workspace);
+	const bool onIt = h.state.open && !HudBlackout_Active()
+		&& (workspace == NativeUiWorkspace::Keep || (int)h.state.workspace == (int)workspace);
 	ApplyOpen(!onIt, workspace, "toggle");
 }
 
@@ -753,12 +930,13 @@ bool NativeUi_HandleConfigVerb(const char* arg) {
 	// In a private match the UI is Config whatever workspace a demo left picked.
 	const bool live = ctx == Ui::ShellModel::Context::Live;
 	const bool onConfig = NativeUi_IsOpen() && (live || NativeUi_CurrentWorkspace() == NativeUiWorkspace::Config);
+	const bool hidden = HudBlackout_Active(); // open but not seen: asking for it shows it (ApplyOpen)
 	if (0 == _stricmp(arg, "on") || 0 == _stricmp(arg, "open") || 0 == _stricmp(arg, "1")) {
-		if (!onConfig) NativeUi_Open(live ? NativeUiWorkspace::Keep : NativeUiWorkspace::Config);
+		if (!onConfig || hidden) NativeUi_Open(live ? NativeUiWorkspace::Keep : NativeUiWorkspace::Config);
 	} else if (0 == _stricmp(arg, "off") || 0 == _stricmp(arg, "close") || 0 == _stricmp(arg, "0")) {
 		if (onConfig) NativeUi_Close();
 	} else if (0 == _stricmp(arg, "toggle")) {
-		if (onConfig) NativeUi_Close();
+		if (onConfig && !hidden) NativeUi_Close();
 		else NativeUi_Open(live ? NativeUiWorkspace::Keep : NativeUiWorkspace::Config);
 	} else return false;
 	advancedfx::Message("mirv_filmmaker: native UI %s (%s).\n", NativeUi_IsOpen() ? "open" : "closed",
@@ -843,9 +1021,11 @@ void NativeUi_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* c
 		r.shadersFailed ? "FAILED" : (r.shadersReady ? "ready" : "pending"), r.backdropW, r.backdropH);
 	advancedfx::Message("  input: %d panels, text %d, popup %d, held ui %d game %d, consumed %llu passed %llu\n", in.panels,
 		in.wantText ? 1 : 0, in.popupOpen ? 1 : 0, in.pressOnUi ? 1 : 0, in.pressOnGame ? 1 : 0, in.consumed, in.passed);
-	// The HUD model as last filled (Host/ModelHud.cpp, Host/ModelShell.cpp): the MOVIE DIRECTOR card's
-	// readout and the camera, for scripts (Automation/verify/verify-moviecam.ps1).
+	// The HUD model as last filled (Host/ModelHud.cpp, Host/ModelShell.cpp): refresh on demand so
+	// `ui status` always reports live readouts even when closed-UI frames were skipped.
 	{
+		Ui::FillShellModel(h.model.shell);
+		Ui::FillHudModel(h.model.hud);
 		const Ui::HudModel::Movie& mv = h.model.hud.movie;
 		const Ui::ShellModel& sh = h.model.shell;
 		const char* mode = mv.mode == Ui::HudModel::Movie::Mode::FreeCam ? "free"

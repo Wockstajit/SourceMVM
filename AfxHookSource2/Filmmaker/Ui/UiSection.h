@@ -104,6 +104,9 @@ public:
 	// can leave out what does not apply. Rows outside any group show on every tab. Fewer than two
 	// tabs: no strip, and every group in one column.
 	virtual int Tabs(PanelCtx&, const InspectorTab*& out) { out = nullptr; return 0; }
+	// A section whose list picks a card (kept as "<Key()>.card"): the search words that lead to card i,
+	// English, ';' between them, "" for none besides its tabs' own; nullptr past the last card.
+	virtual const char* CardWords(int /*card*/) { return nullptr; }
 
 	virtual void Status(PanelCtx&, StatusLine&) {}
 	virtual int Shortcuts(PanelCtx&, const Shortcut*& out) { out = nullptr; return 0; }
@@ -149,7 +152,7 @@ bool GroupOnTab(const char* id);
 // Brings a group on screen: picks its sub-tab, or opens its drawer.
 void ShowGroup(PanelCtx& c, const char* id);
 
-// Picks the sub-tab a search word leads to, when the section has one for it.
+// Picks the card and the sub-tab a search word leads to, when the section has one for it.
 void ShowTabFor(PanelCtx& c, Section& sec, const char* word);
 
 // The shell's side of the sub-tabs. InspectorTabs measures and draws the strip at the top of `area` (draw

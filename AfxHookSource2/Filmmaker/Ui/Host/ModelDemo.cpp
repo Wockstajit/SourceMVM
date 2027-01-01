@@ -26,7 +26,13 @@
 #include "../../Movie/RagdollBodies.h"
 #include "../../Platform/JsonParser.h"
 #include "../../Render/RenderCommand.h"
+#include "../../WorldReady.h"
 #include "../../../MirvTime.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include "../../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
 #include "../../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
@@ -61,6 +67,7 @@ Bombs& B() {
 // The roster: player slot -> name, the names in roster order, the spectated controller's name.
 struct Roster {
 	std::string json;                       // the CustomizeTarget state it was parsed from
+	unsigned revision = 0;
 	std::unordered_map<int, std::string> bySlot;
 	std::unordered_map<int, std::string> byController;
 	std::vector<std::string> names;
@@ -78,6 +85,7 @@ void RefreshRoster() {
 	const std::string& json = CustomizeTarget_StateJson();
 	if (json == r.json) return;
 	r.json = json;
+	++r.revision;
 	r.bySlot.clear();
 	r.byController.clear();
 	r.names.clear();
@@ -209,19 +217,36 @@ namespace Ui {
 void FillDemoModel(DemoModel& out) {
 	SOURCESDK::CS2::IDemoFile* demo = g_pEngineToClient ? g_pEngineToClient->GetDemoFile() : nullptr;
 	const bool loaded = demo && (demo->IsPlayingDemo() || demo->IsDemoPaused());
-	out.loaded = loaded;
+	static ULONGLONG s_unloadedAt = 0;
+	static unsigned s_lastRosterRev = ~0u;
+	static const DemoModel* s_lastOut = nullptr;
 	if (!loaded) {
+		// Seek-blip debounce: demo_gototick briefly reports !IsPlayingDemo() && !IsDemoPaused()
+		// mid-seek. Keep rounds/events/players intact across brief blips while the world is ready;
+		// wipe immediately on disconnect (!WorldReady()) or once unloaded persists > 1500 ms.
+		if (WorldReady() && out.loaded) {
+			const ULONGLONG nowMs = GetTickCount64();
+			if (!s_unloadedAt) s_unloadedAt = nowMs;
+			if (nowMs - s_unloadedAt < 1500ull) return;
+		}
+		s_unloadedAt = 0;
+		out.loaded = false;
 		if (!out.rounds.empty() || !out.events.empty() || !out.players.empty()) out = DemoModel();
 		if (!B().events.empty()) { B().events.clear(); ++B().revision; }
 		B().demo.clear();
+		s_lastRosterRev = ~0u;
 		return;
 	}
+	s_unloadedAt = 0;
+	out.loaded = true;
 
 	// A different demo: the bombs seen belong to the old one.
+	bool demoChanged = false;
 	{
 		const char* path = g_pEngineToClient->GetDemoFilePath();
 		const std::string now = path ? path : "";
 		if (now != B().demo) {
+			demoChanged = true;
 			B().demo = now;
 			B().events.clear();
 			++B().revision;
@@ -246,15 +271,16 @@ void FillDemoModel(DemoModel& out) {
 
 	{
 		static unsigned s_scan = ~0u, s_bombs = ~0u;
-		// The pre-scan's bomb plants (BuildEvents) load in the background: start the load, and look
-		// once a second whether its event count changed.
+		// The pre-scan's bomb plants (BuildEvents) load in the background: start the load, and poll
+		// less frequently once events have arrived to avoid repeated full-vector copies.
 		static size_t s_scanned = ~(size_t)0;
 		static int s_scannedPoll = 0;
+		if (demoChanged) { s_scanned = ~(size_t)0; s_scannedPoll = 0; }
 		size_t scanned = s_scanned;
 		if (s_scannedPoll-- <= 0) {
-			s_scannedPoll = 60;
 			FollowCameraRef().EnsureEventsLoaded();
 			scanned = FollowCameraRef().EventsSnapshot().size();
+			s_scannedPoll = (scanned > 0 && scanned != ~(size_t)0) ? 300 : 60;
 		}
 		if (DemoScan_Revision() != s_scan || B().revision != s_bombs || scanned != s_scanned) {
 			s_scan = DemoScan_Revision();
@@ -277,9 +303,13 @@ void FillDemoModel(DemoModel& out) {
 		if (out.tick >= r.startTick) out.round = r.number;
 
 	RefreshRoster();
-	if (out.spectated != R().spectated) out.spectated = R().spectated;
-	if (out.players != R().names) out.players = R().names;
-	if (out.playerList != R().playerList) out.playerList = R().playerList;
+	if (R().revision != s_lastRosterRev || s_lastOut != &out) {
+		s_lastRosterRev = R().revision;
+		s_lastOut = &out;
+		out.spectated = R().spectated;
+		out.players = R().names;
+		out.playerList = R().playerList;
+	}
 
 	if (CameraPathRef().OwnsView()) out.view = DemoModel::View::Path;
 	else if (FollowCameraRef().OwnsView()) out.view = DemoModel::View::Follow;

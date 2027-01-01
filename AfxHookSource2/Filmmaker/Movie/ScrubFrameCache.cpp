@@ -16,12 +16,17 @@
 
 #include "../../../Shared/AfxConsole.h"
 
+#include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
+#include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
+
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <windows.h>
+
+extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
 
 namespace Filmmaker {
 namespace {
@@ -38,6 +43,8 @@ int g_budgetMb = ScrubCache::kDefaultBudgetMb;
 ScrubCache::TakeTracker g_takes;
 uint64_t g_revision = 0;
 bool g_haveWorld = false;
+int g_noWorldFrames = 0;      // consecutive !g_haveWorld frames; clears stale cache after unload
+bool g_publishedValid = false; // avoids locking render request mutex every frame while idle
 double g_now = 0.0;
 int g_tick = 0;
 
@@ -74,6 +81,25 @@ uint64_t Mix(uint64_t h, uint64_t v) {
 	return h;
 }
 
+// Fast POD-only FNV-1a hash of the active engine demo path, so going straight from one demo to
+// another changes PictureRevision() at once and drops the earlier demo's frames.
+uint64_t SafeDemoPathHash() {
+	if (!g_pEngineToClient) return 0;
+	const char* p = nullptr;
+	__try { p = g_pEngineToClient->GetDemoFilePath(); }
+	__except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+	if (!p) return 0;
+	uint64_t h = 14695981039346656037ull;
+	__try {
+		for (int i = 0; i < 1024 && p[i] != '\0'; ++i) {
+			h ^= (uint64_t)(unsigned char)p[i];
+			h *= 1099511628211ull;
+		}
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+	return h;
+}
+
 // Everything other than time and the camera that changes what a frame shows.
 uint64_t PictureRevision() {
 	uint64_t h = 0x84222325cbf29ce4ull;
@@ -85,13 +111,21 @@ uint64_t PictureRevision() {
 	// The per-key shake is a view-stage layer the pose check cannot see (it compares the path).
 	h = Mix(h, CamPathShake_Revision());
 	h = Mix(h, Heatmap::PictureRevision());
+	h = Mix(h, SafeDemoPathHash());
 	return h ? h : 1;
 }
 
 // The toggle lives in the settings store (it may load after the first frame, and the UI writes it),
-// so it is read every frame; a change reaches the render thread at once.
+// so its revision is checked every frame; a change reaches the render thread at once.
 void ReadToggle() {
-	const bool want = FilmmakerSettings_UiBool(kUiKey, true);
+	static uint64_t s_uiRev = ~0ull;
+	static bool s_cached = true;
+	const uint64_t uiRev = FilmmakerSettings_UiRevision();
+	if (uiRev != s_uiRev) {
+		s_uiRev = uiRev;
+		s_cached = FilmmakerSettings_UiBool(kUiKey, true);
+	}
+	const bool want = s_cached;
 	if (g_configured && want == g_enabled) return;
 	g_configured = true;
 	g_enabled = want;
@@ -181,8 +215,14 @@ void ScrubFrameCache_BeginFrame() {
 	if (!g_haveWorld) {
 		g_takes.Reset();
 		Unpark("no demo or cache off");
+		// Outlast transient seek blips (~30 frames), then drop stale cross-demo slots once.
+		if (g_noWorldFrames <= 30 && ++g_noWorldFrames == 31) {
+			const int cleared = AfxViewportScaler::ScrubCache_Clear();
+			if (cleared > 0) Log("demo unloaded: cleared %d cached frame(s)", cleared);
+		}
 		return;
 	}
+	g_noWorldFrames = 0;
 	UpdateRevision();
 	const ScrubCache::TakeTracker::Event ev = g_takes.Observe(g_tick, g_now, DemoScrub_SeekInFlight());
 	if (ev.newTake) {
@@ -261,7 +301,9 @@ void ScrubFrameCache_EndFrame() {
 		else Unpark("frame no longer valid");
 	}
 	if (g_haveWorld) {
-		UpdateRevision();
+		g_publishedValid = true;
+		if (g_camNoted || g_serve || g_parked || DemoScrub_Active())
+			UpdateRevision();
 		f.id.valid = true;
 		f.id.worldTime = g_now;
 		f.id.cameraTick = g_camNoted ? g_camTick : -1.0;
@@ -293,8 +335,11 @@ void ScrubFrameCache_EndFrame() {
 		if (g_serve) ++g_servedFrames;
 		if (g_camNoted) ++g_notedFrames;
 		if (ScrubCache::Cacheable(f.id)) ++g_cacheableFrames;
+		AfxViewportScaler::ScrubCache_Publish(f);
+	} else if (g_publishedValid) {
+		g_publishedValid = false;
+		AfxViewportScaler::ScrubCache_Publish(f);
 	}
-	AfxViewportScaler::ScrubCache_Publish(f);
 
 	// Once a second while anything happened: the main-thread half of the story (the render thread
 	// logs stored/served per present as `scrub.cache present`).

@@ -14,6 +14,7 @@
 
 #include <Windows.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -36,13 +37,15 @@ const char* const kFogClasses[] = {
 	"env_gradient_fog", "gradient_fog", "C_GradientFog",
 };
 
-float g_yaw = 0.0f;
-float g_pitch = 0.0f;
-bool  g_mirror = false;
-bool  g_rotateSky = true;
-bool  g_rotateFog = true;
+std::atomic<float> g_yaw{ 0.0f };
+std::atomic<float> g_pitch{ 0.0f };
+std::atomic<bool>  g_mirror{ false };
+std::atomic<bool>  g_rotateSky{ true };
+std::atomic<bool>  g_rotateFog{ true };
 int   g_skyCount = 0;
 int   g_fogCount = 0;
+bool  g_countsSettled = false;
+unsigned long long g_lastCountScanMs = 0;
 unsigned long long g_lastLogMs = 0;
 
 struct Snapshot {
@@ -56,6 +59,9 @@ struct Snapshot {
 	// never consults it (the post-processing-volume dead end all over again)?
 	float wrote[3] = { 0.0f, 0.0f, 0.0f };
 	bool  wroteValid = false;
+	float wroteQuat[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	float wroteScale = 1.0f;
+	bool  wroteApplied = false;
 	// The ORIENTATION QUATERNION out of m_nodeToWorld -- the value the renderer actually samples.
 	float quat[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 	bool  quatTaken = false;
@@ -77,7 +83,11 @@ int g_probeFrames = 0;
 // override -- the reason the snapshot is taken once and never refreshed while active.
 std::map<std::pair<CEntityInstance*,int>, Snapshot> g_snapshots;
 
-bool AnyOverride() { return g_yaw != 0.0f || g_pitch != 0.0f || g_mirror; }
+bool AnyOverride() {
+	return g_yaw.load(std::memory_order_relaxed) != 0.0f
+		|| g_pitch.load(std::memory_order_relaxed) != 0.0f
+		|| g_mirror.load(std::memory_order_relaxed);
+}
 
 SunRotationMath::Quat ReadQuat(const float* values) {
 	return values ? SunRotationMath::Normalize({ values[0], values[1], values[2], values[3] })
@@ -145,36 +155,36 @@ void SkyOrient_SetYaw(float degrees) {
 	degrees = std::isfinite(degrees) ? std::fmod(degrees, 360.0f) : 0.0f;
 	if (degrees < 0.0f) degrees += 360.0f;
 	if (degrees >= 360.0f) degrees = 0.0f;
-	g_yaw = degrees;
+	g_yaw.store(degrees, std::memory_order_relaxed);
 }
 
 void SkyOrient_SetPitch(float degrees) {
 	if (degrees < -180.0f) degrees = -180.0f;
 	if (degrees > 180.0f) degrees = 180.0f;
-	g_pitch = degrees;
+	g_pitch.store(degrees, std::memory_order_relaxed);
 }
 
-void SkyOrient_SetMirror(bool mirrored) { g_mirror = mirrored; }
-void SkyOrient_SetSkyEnabled(bool enabled) { g_rotateSky = enabled; }
-void SkyOrient_SetFogEnabled(bool enabled) { g_rotateFog = enabled; }
+void SkyOrient_SetMirror(bool mirrored) { g_mirror.store(mirrored, std::memory_order_relaxed); }
+void SkyOrient_SetSkyEnabled(bool enabled) { g_rotateSky.store(enabled, std::memory_order_relaxed); }
+void SkyOrient_SetFogEnabled(bool enabled) { g_rotateFog.store(enabled, std::memory_order_relaxed); }
 
-float SkyOrient_Yaw()   { return g_yaw; }
-float SkyOrient_Pitch() { return g_pitch; }
-bool  SkyOrient_Mirror(){ return g_mirror; }
-bool  SkyOrient_SkyEnabled() { return g_rotateSky; }
-bool  SkyOrient_FogEnabled() { return g_rotateFog; }
+float SkyOrient_Yaw()   { return g_yaw.load(std::memory_order_relaxed); }
+float SkyOrient_Pitch() { return g_pitch.load(std::memory_order_relaxed); }
+bool  SkyOrient_Mirror(){ return g_mirror.load(std::memory_order_relaxed); }
+bool  SkyOrient_SkyEnabled() { return g_rotateSky.load(std::memory_order_relaxed); }
+bool  SkyOrient_FogEnabled() { return g_rotateFog.load(std::memory_order_relaxed); }
 int   SkyOrient_SkyCount() { return g_skyCount; }
 
-void SkyOrient_OnLevelInit() { g_snapshots.clear();g_skyCount=g_fogCount=0; }
+void SkyOrient_OnLevelInit() { g_snapshots.clear(); g_skyCount = g_fogCount = 0; g_countsSettled = false; g_lastCountScanMs = 0; }
 
 void SkyOrient_Reset() {
-	g_yaw = 0.0f;
-	g_pitch = 0.0f;
-	g_mirror = false;
+	g_yaw.store(0.0f, std::memory_order_relaxed);
+	g_pitch.store(0.0f, std::memory_order_relaxed);
+	g_mirror.store(false, std::memory_order_relaxed);
 	// Reset is a complete restore, including the two independent consumers.  Leaving either
 	// target disabled made the next drag look like a broken one-sided sky/fog rotation.
-	g_rotateSky = true;
-	g_rotateFog = true;
+	g_rotateSky.store(true, std::memory_order_relaxed);
+	g_rotateFog.store(true, std::memory_order_relaxed);
 	// One more pass writes the snapshots back; RunFrame handles the restore because it is the
 	// thing that knows how to find the entities.
 	SkyOrient_RunFrame();
@@ -182,22 +192,21 @@ void SkyOrient_Reset() {
 }
 
 void SkyOrient_RunFrame() {
- const auto effective_g_yaw = WorldTransient::Number("skyDirection", g_yaw, 0);
- const auto effective_g_pitch = WorldTransient::Number("skyDirection", g_pitch, 1);
- const auto effective_g_mirror = WorldTransient::Number("skyMirror", g_mirror, 0);
- const auto effective_g_rotateSky = WorldTransient::Number("skyTargets", g_rotateSky, 0);
- const auto effective_g_rotateFog = WorldTransient::Number("skyTargets", g_rotateFog, 1);
+ const auto effective_g_yaw = WorldTransient::Number("skyDirection", g_yaw.load(std::memory_order_relaxed), 0);
+ const auto effective_g_pitch = WorldTransient::Number("skyDirection", g_pitch.load(std::memory_order_relaxed), 1);
+ const auto effective_g_mirror = WorldTransient::Number("skyMirror", g_mirror.load(std::memory_order_relaxed), 0);
+ const auto effective_g_rotateSky = WorldTransient::Number("skyTargets", g_rotateSky.load(std::memory_order_relaxed), 0);
+ const auto effective_g_rotateFog = WorldTransient::Number("skyTargets", g_rotateFog.load(std::memory_order_relaxed), 1);
 	const bool active = effective_g_yaw != 0 || effective_g_pitch != 0 || effective_g_mirror != 0;
 	if (!SkyOrient_Available(nullptr)) return;
+	if (!g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex) return;
 	if (!active && g_snapshots.empty()) {
-		// Nothing overridden and nothing to restore: no writes. The sky count is still kept
-		// current (once a second), because the panel reads it to know a sky exists. Counting only
-		// while a rotation was applied left it at 0 after a reset or a new map, and the Sky
-		// Orientation page said "Waiting for a sky entity" on a loaded map.
-		static unsigned long long s_lastCount = 0;
+		// Nothing overridden and nothing to restore: scan once after map load until a sky entity
+		// is discovered, then stop polling every second until the next OnLevelInit.
+		if (g_countsSettled) return;
 		const unsigned long long now = GetTickCount64();
-		if (now - s_lastCount < 1000) return;
-		s_lastCount = now;
+		if (g_lastCountScanMs != 0 && now - g_lastCountScanMs < 1500) return;
+		g_lastCountScanMs = now;
 		int skies = 0, fogs = 0;
 		const int top = GetHighestEntityIndex();
 		for (int i = 0; i <= top; ++i) {
@@ -212,6 +221,7 @@ void SkyOrient_RunFrame() {
 		}
 		g_skyCount = skies;
 		g_fogCount = fogs;
+		if (skies > 0) g_countsSettled = true;
 		return;
 	}
 
@@ -295,43 +305,67 @@ void SkyOrient_RunFrame() {
 		}
 
 		const bool targetEnabled = (isSky && effective_g_rotateSky) || (isFog && effective_g_rotateFog);
+		bool skyNeedsRefresh = false;
 		if (active && targetEnabled) {
 			// The delta is the single source of truth.  Compose it with the map-authored quaternion,
 			// then project only for legacy angle fields.  No Euler addition occurs at the poles.
 			const SunRotationMath::Quat authored = ReadQuat(snap.quat);
 			const SunRotationMath::Quat delta = SunRotationMath::FromYawPitch(effective_g_yaw, effective_g_pitch);
 			const SunRotationMath::Quat consumerDelta = isFog ? FogDelta(delta) : delta;
-			const SunRotationMath::Quat output = SunRotationMath::Multiply(consumerDelta, authored);
-			float projected[3] = {};
-			SunRotationMath::ToSourceAngles(output, projected);
+			const SunRotationMath::Quat output = SunRotationMath::Normalize(SunRotationMath::Multiply(consumerDelta, authored));
+			const float targetScale = (offScale && isSky) ? (effective_g_mirror ? -snap.scale : snap.scale) : snap.scale;
 
-			WriteAngles(node, offRot, projected[0], projected[1], projected[2]);
-			if (offAbs)
-				WriteAngles(node, offAbs, projected[0], projected[1], projected[2]);
+			bool unchanged = snap.wroteApplied
+				&& (!offScale || !isSky || *(const float*)(node + offScale) == targetScale)
+				&& std::fabs(snap.wroteQuat[0] - output.x) < 1e-5f
+				&& std::fabs(snap.wroteQuat[1] - output.y) < 1e-5f
+				&& std::fabs(snap.wroteQuat[2] - output.z) < 1e-5f
+				&& std::fabs(snap.wroteQuat[3] - output.w) < 1e-5f;
+			if (unchanged && n2w) {
+				const float* curQ = n2w + kN2W_QuatFloatOffset;
+				unchanged = std::fabs(curQ[0] - output.x) < 1e-5f
+					&& std::fabs(curQ[1] - output.y) < 1e-5f
+					&& std::fabs(curQ[2] - output.z) < 1e-5f
+					&& std::fabs(curQ[3] - output.w) < 1e-5f;
+			}
 
-			if (n2w) WriteQuat(n2w + kN2W_QuatFloatOffset, output);
+			if (!unchanged) {
+				float projected[3] = {};
+				SunRotationMath::ToSourceAngles(output, projected);
+				WriteAngles(node, offRot, projected[0], projected[1], projected[2]);
+				if (offAbs)
+					WriteAngles(node, offAbs, projected[0], projected[1], projected[2]);
+				if (n2w) WriteQuat(n2w + kN2W_QuatFloatOffset, output);
+				// Negative scale mirrors the sky cubemap sampling -- no second texture needed.  Fog
+				// keeps its authored scale; only its orientation delta is shared.
+				if (offScale && isSky)
+					*(float*)(node + offScale) = targetScale;
 
-			// Negative scale mirrors the sky cubemap sampling -- no second texture needed.  Fog
-			// keeps its authored scale; only its orientation delta is shared.
-			if (offScale && isSky)
-				*(float*)(node + offScale) = effective_g_mirror ? -snap.scale : snap.scale;
-
-			snap.wrote[0] = projected[0]; snap.wrote[1] = projected[1]; snap.wrote[2] = projected[2];
-			snap.wroteValid = true;
+				snap.wrote[0] = projected[0]; snap.wrote[1] = projected[1]; snap.wrote[2] = projected[2];
+				snap.wroteQuat[0] = output.x; snap.wroteQuat[1] = output.y; snap.wroteQuat[2] = output.z; snap.wroteQuat[3] = output.w;
+				snap.wroteScale = targetScale;
+				snap.wroteValid = true;
+				snap.wroteApplied = true;
+				skyNeedsRefresh = true;
+			}
 		} else {
 			WriteAngles(node, offRot, snap.rot[0], snap.rot[1], snap.rot[2]);
 			if (offAbs) WriteAngles(node, offAbs, snap.absRot[0], snap.absRot[1], snap.absRot[2]);
 			if (n2w && snap.quatTaken)
 				for (int c = 0; c < 4; ++c) n2w[kN2W_QuatFloatOffset + c] = snap.quat[c];
 			if (offScale) *(float*)(node + offScale) = snap.scale;
+			if (snap.wroteApplied) {
+				snap.wroteApplied = false;
+				skyNeedsRefresh = true;
+			}
 		}
 
-		// The sky caches a resolved transform; without kicking it the write lands in memory and
-		// nothing on screen changes. This is the same refresh the existing material swap uses.
-		if (isSky) new_ForceUpdateSkybox(ent);
+		// The sky caches a resolved transform; refresh only when the transform changed or was reverted.
+		if (isSky && skyNeedsRefresh) new_ForceUpdateSkybox(ent);
 	}
 	g_skyCount = found;
 	g_fogCount = foundFog;
+	if (found > 0) g_countsSettled = true;
 	if (g_probeFrames > 0) --g_probeFrames;
 
 	// Throttled: this runs every frame, and MvmDebugLog flushes per line.
@@ -346,11 +380,11 @@ void SkyOrient_RunFrame() {
 }
 
 void SkyOrient_AppendStateJson(std::ostringstream& o) {
-	o << ",\"skyYaw\":" << g_yaw;
-	o << ",\"skyPitch\":" << g_pitch;
-	o << ",\"skyMirror\":" << (g_mirror ? "true" : "false");
-	o << ",\"skyMoveSky\":" << (g_rotateSky ? "true" : "false");
-	o << ",\"skyMoveFog\":" << (g_rotateFog ? "true" : "false");
+	o << ",\"skyYaw\":" << g_yaw.load(std::memory_order_relaxed);
+	o << ",\"skyPitch\":" << g_pitch.load(std::memory_order_relaxed);
+	o << ",\"skyMirror\":" << (g_mirror.load(std::memory_order_relaxed) ? "true" : "false");
+	o << ",\"skyMoveSky\":" << (g_rotateSky.load(std::memory_order_relaxed) ? "true" : "false");
+	o << ",\"skyMoveFog\":" << (g_rotateFog.load(std::memory_order_relaxed) ? "true" : "false");
 	o << ",\"skyEnts\":" << g_skyCount;
 	o << ",\"skyFogEnts\":" << g_fogCount;
 	o << ",\"skyOrientOk\":" << (SkyOrient_Available(nullptr) ? "true" : "false");
@@ -385,20 +419,20 @@ void SkyOrient_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* 
 			else       SkyOrient_SetPitch((float)atof(args->ArgV(4)));
 			if (!quiet)
 				advancedfx::Message("Sky %s %.1f deg (%d sky entit%s).\n", op,
-					isYaw ? g_yaw : g_pitch, g_skyCount, g_skyCount == 1 ? "y" : "ies");
+					isYaw ? SkyOrient_Yaw() : SkyOrient_Pitch(), g_skyCount, g_skyCount == 1 ? "y" : "ies");
 			return;
 		}
-		advancedfx::Message("Sky %s is %.1f deg.\n", op, isYaw ? g_yaw : g_pitch);
+		advancedfx::Message("Sky %s is %.1f deg.\n", op, isYaw ? SkyOrient_Yaw() : SkyOrient_Pitch());
 		return;
 	}
 
 	if (0 == _stricmp(op, "mirror")) {
 		if (argc >= 5) {
 			SkyOrient_SetMirror(0 != atoi(args->ArgV(4)));
-			if (!quiet) advancedfx::Message("Sky mirror %s.\n", g_mirror ? "on" : "off");
+			if (!quiet) advancedfx::Message("Sky mirror %s.\n", SkyOrient_Mirror() ? "on" : "off");
 			return;
 		}
-		advancedfx::Message("Sky mirror is %s.\n", g_mirror ? "on" : "off");
+		advancedfx::Message("Sky mirror is %s.\n", SkyOrient_Mirror() ? "on" : "off");
 		return;
 	}
 
@@ -418,7 +452,7 @@ void SkyOrient_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* 
 			return;
 		}
 		advancedfx::Message("Sky targets: sky=%s fog=%s.\n",
-			g_rotateSky ? "on" : "off", g_rotateFog ? "on" : "off");
+			SkyOrient_SkyEnabled() ? "on" : "off", SkyOrient_FogEnabled() ? "on" : "off");
 		return;
 	}
 
@@ -451,7 +485,7 @@ void SkyOrient_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* 
 		"Applies to the map's own sky and to any imported one alike through the live GPU draw path;\n"
 		"the env_sky transform is also maintained for map entities and fog compatibility.\n"
 		"Current: yaw %.1f, pitch %.1f, mirror %s, %d sky entit%s.\n",
-		cmd, cmd, cmd, cmd, cmd, cmd, cmd, g_yaw, g_pitch, g_mirror ? "on" : "off",
+		cmd, cmd, cmd, cmd, cmd, cmd, cmd, SkyOrient_Yaw(), SkyOrient_Pitch(), SkyOrient_Mirror() ? "on" : "off",
 		g_skyCount, g_skyCount == 1 ? "y" : "ies");
 }
 

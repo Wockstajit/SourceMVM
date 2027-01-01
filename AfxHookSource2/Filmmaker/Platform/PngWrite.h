@@ -46,31 +46,54 @@ inline std::string EncodePngRgba(int width, int height, const uint8_t *rgba) {
     chunk("IHDR", ihdr);
 
     // zlib stream: header, stored blocks of at most 65535 bytes, Adler-32 of the raw rows.
-    const size_t rowBytes = size_t(width) * 4 + 1;
+    const size_t pixelRowBytes = size_t(width) * 4;
+    const size_t rowBytes = pixelRowBytes + 1;
     const size_t total = rowBytes * size_t(height);
     std::string z("\x78\x01", 2);
-    z.reserve(total + total / 65535 * 5 + 16);
+    z.reserve(total + (total / 65535 + 1) * 5 + 16);
     uint32_t a = 1, b = 0;
-    size_t written = 0;
-    std::string block;
-    auto flush = [&](bool last) {
-        z.push_back(char(last ? 1 : 0));
-        const uint16_t len = uint16_t(block.size()), nlen = uint16_t(~len);
-        z.push_back(char(len & 0xff)), z.push_back(char(len >> 8));
-        z.push_back(char(nlen & 0xff)), z.push_back(char(nlen >> 8));
-        z += block;
-        block.clear();
-    };
-    for (int y = 0; y < height; ++y)
-        for (size_t x = 0; x < rowBytes; ++x) {
-            const uint8_t v = x == 0 ? 0 : rgba[size_t(y) * size_t(width) * 4 + (x - 1)];
-            a = (a + v) % 65521u;
-            b = (b + a) % 65521u;
-            block.push_back(char(v));
-            ++written;
-            if (block.size() == 65535) flush(written == total);
+    // Standard zlib deferred-modulo Adler-32 (max 5552 bytes before 32-bit b could overflow).
+    auto adlerUpdate = [&](const uint8_t *p, size_t n) {
+        while (n > 0) {
+            const size_t chunkLen = n > 5552 ? 5552 : n;
+            for (size_t i = 0; i < chunkLen; ++i) {
+                a += p[i];
+                b += a;
+            }
+            a %= 65521u;
+            b %= 65521u;
+            p += chunkLen;
+            n -= chunkLen;
         }
-    if (!block.empty() || written == 0) flush(true);
+    };
+    size_t remaining = total;
+    size_t blockRoom = 0;
+    auto openBlock = [&]() {
+        const uint16_t len = uint16_t(remaining > 65535 ? 65535 : remaining);
+        const uint16_t nlen = uint16_t(~len);
+        const bool last = remaining <= 65535;
+        z.push_back(char(last ? 1 : 0));
+        z.push_back(char(len & 0xff)); z.push_back(char(len >> 8));
+        z.push_back(char(nlen & 0xff)); z.push_back(char(nlen >> 8));
+        blockRoom = len;
+    };
+    auto emitSpan = [&](const uint8_t *p, size_t n) {
+        adlerUpdate(p, n);
+        while (n > 0) {
+            if (blockRoom == 0) openBlock();
+            const size_t take = n < blockRoom ? n : blockRoom;
+            z.append(reinterpret_cast<const char *>(p), take);
+            p += take;
+            n -= take;
+            blockRoom -= take;
+            remaining -= take;
+        }
+    };
+    const uint8_t filterZero = 0;
+    for (int y = 0; y < height; ++y) {
+        emitSpan(&filterZero, 1);
+        emitSpan(rgba + size_t(y) * pixelRowBytes, pixelRowBytes);
+    }
     be32(z, (b << 16) | a);
     chunk("IDAT", z);
     chunk("IEND", std::string());

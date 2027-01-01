@@ -214,6 +214,9 @@ void CamPath::SetHold(bool value)
 
 void CamPath::PositionInterpMethod_set(DoubleInterp value)
 {
+	if(value == m_PositionInterpMethod)
+		return;
+
 	delete m_XInterp;
 	delete m_YInterp;
 	delete m_ZInterp;
@@ -244,6 +247,9 @@ CamPath::DoubleInterp CamPath::PositionInterpMethod_get(void) const
 
 void CamPath::RotationInterpMethod_set(QuaternionInterp value)
 {
+	if(value == m_RotationInterpMethod)
+		return;
+
 	delete m_RInterp;
 
 	m_RotationInterpMethod = value;
@@ -268,6 +274,9 @@ CamPath::QuaternionInterp CamPath::RotationInterpMethod_get(void) const
 
 void CamPath::FovInterpMethod_set(DoubleInterp value)
 {
+	if(value == m_FovInterpMethod)
+		return;
+
 	delete m_FovInterp;
 
 	m_FovInterpMethod = value;
@@ -466,7 +475,7 @@ bool CamPath::Save(wchar_t const * fileName)
 
 	if (bOk)
 	{
-		ofs << doc;
+		ofs.write(xmlString.data(), xmlString.size());
 	}
 
 	if (ofs.fail())
@@ -606,7 +615,7 @@ bool CamPath::Load(wchar_t const * fileName)
 		}
 	}
 
-	delete pData;
+	delete [] pData;
 
 	fclose(pFile);
 

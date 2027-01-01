@@ -214,14 +214,19 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	const char* CardWords(int card) override {
+		if (card < 0 || card >= kCardCount) return nullptr;
+		return card == kLighting ? "Lighting" : card == kWeather ? "Weather" : "";
+	}
+
 	int Tabs(PanelCtx& c, const InspectorTab*& out) override {
 		static const InspectorTab presets[] = {
 			{ TX("Saved presets"), "config.look.presets.saved" },
 			{ TX("Starting looks"), "config.look.presets.looks" },
 		};
 		static const InspectorTab color[] = {
-			{ TX("Color"), "config.look.looks.color" },
-			{ TX("Lens"), "config.look.looks.lens" },
+			{ TX("Color"), "config.look.looks.color", "Contrast;Saturation" },
+			{ TX("Lens"), "config.look.looks.lens", "Bloom;Vignette;Film grain" },
 		};
 		static const InspectorTab sky[] = {
 			{ TX("Sun & sky"), "config.look.sky.sun" },

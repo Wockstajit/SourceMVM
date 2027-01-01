@@ -8,6 +8,7 @@
 #include "CrashReport.h"
 #include "HcTrackerFeed.h"
 #include "HcTrackerFeedMath.h"
+#include "../Config/EffectsPersistence.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Panorama/PanoramaBridge.h"
 #include "../Panorama/PanoramaFindPanel.h"
@@ -40,7 +41,16 @@ void* g_host = nullptr;
 short g_symCmd = -1;
 short g_symState = -1;
 std::string g_lastState;
-std::chrono::steady_clock::time_point g_pushedAt; // state is rebuilt a few times a second
+std::chrono::steady_clock::time_point g_pushedAt; // throttle pushes when versions change
+std::chrono::steady_clock::time_point g_lastScenePollAt; // in-demo panel-poll throttle
+bool g_pushedOnce = false;
+bool g_pushedDebug = false;
+int g_pushedReportSeq = -1;
+uint64_t g_pushedSendVer = 0;
+uint64_t g_pushedCrashVer = 0;
+unsigned g_pushedHcVer = 0;
+uint64_t g_sendRefusedSeq = 0;
+uint64_t g_pushedRefusedSeq = 0;
 std::vector<std::string> g_evalQueue;
 BugReportResult g_lastReport;
 int g_reportSeq = 0; // bumped per report, so the dialog waits for ITS result, not the last one
@@ -66,6 +76,7 @@ void BuildUi() {
 	g_built = g_host != nullptr;
 	g_lastState.clear(); // force a push
 	g_pushedAt = {};
+	g_pushedOnce = false;
 }
 
 std::string StateJson() {
@@ -103,8 +114,26 @@ std::string StateJson() {
 }
 
 void PushState() {
+	if (!g_host || g_symState < 0) return;
+	const bool debugNow = MvmDebugLog_Active();
+	const uint64_t sendVer = BugReportSend_Version();
+	const uint64_t crashVer = CrashReport_PendingVersion();
+	const unsigned hcVer = HcTrackerFeed_Version();
+	// Lock-free version check: skip JSON construction, 3 mutex locks, and path scrubbing when nothing changed.
+	if (g_pushedOnce && debugNow == g_pushedDebug && g_reportSeq == g_pushedReportSeq
+		&& sendVer == g_pushedSendVer && crashVer == g_pushedCrashVer
+		&& hcVer == g_pushedHcVer && g_sendRefusedSeq == g_pushedRefusedSeq) {
+		return;
+	}
+	g_pushedOnce = true;
+	g_pushedDebug = debugNow;
+	g_pushedReportSeq = g_reportSeq;
+	g_pushedSendVer = sendVer;
+	g_pushedCrashVer = crashVer;
+	g_pushedHcVer = hcVer;
+	g_pushedRefusedSeq = g_sendRefusedSeq;
 	const std::string json = StateJson();
-	if (json == g_lastState || !g_host || g_symState < 0) return;
+	if (json == g_lastState) return;
 	g_lastState = json;
 	g_bridge.SetAttributeString(g_host, g_symState, json.c_str());
 	g_bridge.RunScript("$.MvmCommunity && $.MvmCommunity.onState();");
@@ -115,6 +144,7 @@ void PushState() {
 void WriteReport(const std::string& description, const BugReportSender& sender) {
 	g_lastReport = BugReport_Write(description, sender);
 	g_sendRefused.clear();
+	++g_sendRefusedSeq;
 	if (g_lastReport.ok) {
 		advancedfx::Message("Bug report saved: %s (%zu KB).\n", WideToUtf8(g_lastReport.path).c_str(), (g_lastReport.bytes + 1023) / 1024);
 		if (!BugReportSend_Enabled()) ShowInExplorerAsync(g_lastReport.path);
@@ -129,7 +159,11 @@ void WriteReport(const std::string& description, const BugReportSender& sender) 
 void SendReport(int seq) {
 	if (!g_lastReport.ok || seq != g_reportSeq) return;
 	g_sendRefused.clear();
-	if (!BugReportSend_Start(g_lastReport, g_sendRefused)) ShowInExplorerAsync(g_lastReport.path);
+	++g_sendRefusedSeq;
+	if (!BugReportSend_Start(g_lastReport, g_sendRefused)) {
+		++g_sendRefusedSeq;
+		ShowInExplorerAsync(g_lastReport.path);
+	}
 }
 
 // "bugreport <description> <discord>": each part encodeURIComponent'd, "-" when empty.
@@ -218,13 +252,19 @@ void Community_RunMainThreadFrame() {
 		if (!g_buildAttempted && g_bridge.CanRunScript()) BuildUi();
 		if (!g_built) return;
 	}
-	// Re-found every frame: a menu reload drops it, and a stale pointer would be a use-after-free.
+	HcTrackerFeed_Tick();
+	const auto now = std::chrono::steady_clock::now();
+	// While a demo/scene is active, the main menu sits hidden behind gameplay as the pause menu:
+	// avoid walking the Panorama panel tree and reading attributes every single frame.
+	if (EffectsPersistence_SceneActive() && g_pushedOnce && now - g_lastScenePollAt < std::chrono::milliseconds(50)) {
+		return;
+	}
+	g_lastScenePollAt = now;
+	// Re-found before touching it: a menu reload drops it, and a stale pointer would be a use-after-free.
 	g_host = FindHost();
 	if (!g_host) { g_built = g_buildAttempted = false; return; }
-	HcTrackerFeed_Tick();
 	const bool handled = PollCommands();
-	const auto now = std::chrono::steady_clock::now();
-	if (handled || now - g_pushedAt >= std::chrono::milliseconds(250)) {
+	if (handled || !g_pushedOnce || now - g_pushedAt >= std::chrono::milliseconds(250)) {
 		g_pushedAt = now;
 		PushState();
 	}

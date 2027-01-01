@@ -151,6 +151,11 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	const char* CardWords(int card) override {
+		if (card < 0 || card >= kCardCount) return nullptr;
+		return card == kWorldWarp ? "Little Planet;Inception" : "";
+	}
+
 	int Tabs(PanelCtx& c, const InspectorTab*& out) override {
 		static const InspectorTab particles[] = {
 			{ TX("Gunfire"), "config.effects.fx.gun config.effects.fx.damage", "Bullet tracers;Bullet impacts;Muzzle & shells;Money on headshot" },

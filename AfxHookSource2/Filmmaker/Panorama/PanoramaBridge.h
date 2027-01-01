@@ -100,6 +100,7 @@ public:
 	bool RunScriptCached(const char* source, const char* originFile);
 
 	// Attribute IO on a CUIPanel* (reuses the resolved get/setAttributeString).
+	const char* GetAttributeCString(void* uiPanel, short symbol, const char* defaultValue = "") const;
 	std::string GetAttributeString(void* uiPanel, short symbol, const char* defaultValue = "") const;
 	void SetAttributeString(void* uiPanel, short symbol, const char* value) const;
 

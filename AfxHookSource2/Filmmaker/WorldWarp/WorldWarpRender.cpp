@@ -2,1119 +2,841 @@
 #include "WorldWarpRender.h"
 #include "WorldWarp.h"
 #include "WorldWarpDxbcMath.h"
+#include "WorldWarpShader.h"
 
-#include "../Debug/GpuPassProfiler.h"
-#include "../Render/WorldDepthExtentMath.h"
 #include "../Debug/MvmDebugLog.h"
-#include "../Environment/EnvironmentMath.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
 #include "../Render/RenderPrivateTextureScope.h"
+#include "../Render/WorldDepthExtentMath.h"
 
+#include <d3d11_1.h>
+#include <d3d11shader.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
-#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace Filmmaker::WorldWarp {
 using Microsoft::WRL::ComPtr;
+namespace Dx = WorldWarpDxbc;
 namespace {
 
-constexpr UINT kGridCols = 480;
-constexpr UINT kGridRows = 270;
-constexpr UINT kCubeSize = 1024;
+constexpr UINT kViewSlot = Dx::kSnippetNativeViewSlot; // b12 of the hull and domain shader
+constexpr UINT kWarpSlot = Dx::kWarpConstantSlot;      // b13
+constexpr float kRelaxedPull = 3e-7f;
+constexpr int kWarmPerFrame = 8;       // new hull/domain pairs the driver may see in one frame
+constexpr int kMaxWarmFrames = 600;    // past this the bend is shown whatever is still missing
 
-constexpr char kShader[] = R"HLSL(
-cbuffer WarpConstants : register(b0) {
-    row_major float4x4 viewProj;
-    row_major float4x4 invViewProj;
-    float4 dims;         // target w, h; depth w, h
-    float4 depthInfo;    // minDepth, maxDepth, reversed, mode
-    float4 cameraTime;   // cam xyz, demoTime
-    float4 originFlags;  // origin xyz, useSceneOrigin
-    float4 planetA;      // scale, spinRad, tiltRad, conformal
-    float4 planetB;      // rimSoftness, cubeReady, tanHalfX, tanHalfY
-    float4 horizonParams;// bend, flatRadius, curveExp, 0
-    float4 waveParams;   // height, wavelength, speed, dirRad
-    float4 waveExtra;    // radial, flatRadius, 0, 0
-    float4 foldParams;   // angleRad, axisYawRad, offset, softness
-    float4 foldExtra;    // flipSide, 0, 0, 0
+// ---- what is known about CS2's vertex shaders ------------------------------------------------------
+
+struct Layout { // one pair serves every vertex shader with the same output signature
+	ComPtr<ID3D11HullShader> hull;
+	ComPtr<ID3D11DomainShader> domain;
+	ID3D11PixelShader* picture = nullptr; // debug picture, owned by g_pictures
+	bool warm = false; // render thread: the driver has seen it in a draw
 };
 
-Texture2D<float4> sceneColor : register(t0);
-#if DEPTH_MS
-Texture2DMS<float> sceneDepth : register(t1);
-#else
-Texture2D<float> sceneDepth : register(t1);
-#endif
-Texture2DArray<float4> cubeFaces : register(t2);
-SamplerState linearClamp : register(s0);
+enum class State : uint8_t { New, Queued, Ready, Unusable };
+enum class Strip : uint8_t { None, Queued, Done };
 
-struct ScreenOut {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
+struct Program { // one per distinct bytecode; CS2 creates several shader objects from the same one
+	std::vector<uint8_t> code;
+	std::atomic<State> state{ State::New };
+	std::atomic<bool> urgent{ false };       // a draw is waiting for it
+	unsigned viewSlot = 0;                   // written before state becomes Ready
+	Layout* layout = nullptr;                // owned by g_layouts; null: no pair, strip path only
+	std::atomic<Strip> stripState{ Strip::None };
+	ID3D11VertexShader* strip = nullptr;     // owned by g_strips, written before stripState becomes Done
 };
 
-ScreenOut ScreenVS(uint id : SV_VertexID) {
-    ScreenOut o;
-    float2 p = float2((id << 1) & 2, id & 2);
-    o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
-    o.uv = p;
-    return o;
-}
+// {5A83C1D9-2B0E-4E61-9C4F-7E3B1D60A2F4}
+const GUID kProgramGuid = { 0x5a83c1d9, 0x2b0e, 0x4e61, { 0x9c, 0x4f, 0x7e, 0x3b, 0x1d, 0x60, 0xa2, 0xf4 } };
 
-bool Reversed() { return depthInfo.z > 0.5; }
-
-float SampleRawDepth(float2 uv) {
-    int2 p = clamp(int2(uv * dims.zw), int2(0, 0), int2(dims.zw) - 1);
-#if DEPTH_MS
-    return sceneDepth.Load(p, 0);
-#else
-    return sceneDepth.Load(int3(p, 0));
-#endif
-}
-
-bool UnprojectWorld(float2 uv, out float3 world, out bool isSky) {
-    world = cameraTime.xyz;
-    isSky = false;
-    float d = SampleRawDepth(uv);
-    if (Reversed() ? d < 1e-7 : d > 0.9999999) { isSky = true; return false; }
-    if (!Reversed() && d <= 0.100001) return false;
-    float span = max(depthInfo.y - depthInfo.x, 1e-12);
-    float n = (d - depthInfo.x) / span;
-    if (n < 0.0 || n > 1.0) { isSky = true; return false; }
-    float4 h = mul(invViewProj, float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, n, 1.0));
-    if (abs(h.w) < 1e-10) { isSky = true; return false; }
-    world = h.xyz / h.w;
-    return true;
-}
-
-float3 DeformWorld(float3 p) {
-    int mode = int(depthInfo.w + 0.5);
-    float3 anchor = originFlags.w > 0.5 ? originFlags.xyz : cameraTime.xyz;
-    if (mode == 2 || mode == 3) {
-        // Inception & Rolling Horizon
-        float d = length(p.xy - anchor.xy);
-        float flat = max(0.0, horizonParams.y);
-        if (d <= flat) return p;
-        float excess = (d - flat) * 0.001;
-        float lift = horizonParams.x * 480.0 * pow(excess, clamp(horizonParams.z, 1.1, 3.5));
-        return float3(p.x, p.y, p.z + lift);
-    }
-    if (mode == 4) {
-        // World Wave
-        float2 rel = p.xy - anchor.xy;
-        float2 dir = float2(cos(waveParams.w), sin(waveParams.w));
-        float coord = waveExtra.x > 0.5 ? length(rel) : dot(rel, dir);
-        float wl = max(waveParams.y, 32.0);
-        float phase = (6.2831853 * coord / wl) - waveParams.z * cameraTime.w;
-        float camD = length(p.xy - cameraTime.xy);
-        float ramp = waveExtra.y > 1.0 ? smoothstep(0.0, waveExtra.y, camD) : 1.0;
-        return float3(p.x, p.y, p.z + waveParams.x * sin(phase) * ramp);
-    }
-    if (mode == 5) {
-        // World Fold
-        float tx = cos(foldParams.y), ty = sin(foldParams.y);
-        float sideSign = foldExtra.x > 0.5 ? -1.0 : 1.0;
-        float2 n = float2(-ty * sideSign, tx * sideSign);
-        float2 hinge = anchor.xy + n * foldParams.z;
-        float u = dot(p.xy - hinge, n);
-        if (u <= 0.0) return p;
-        float blend = foldParams.w > 1e-3 ? smoothstep(0.0, foldParams.w, u) : 1.0;
-        float a = foldParams.x * blend;
-        float ca = cos(a), sa = sin(a);
-        float dz = p.z - anchor.z;
-        float uNew = u * ca - dz * sa;
-        float zNew = anchor.z + u * sa + dz * ca;
-        float2 xyNew = p.xy + n * (uNew - u);
-        return float3(xyNew.x, xyNew.y, zNew);
-    }
-    return p;
-}
-
-// Samples our 6-face Source-2 cubemap (0=Down -Z, 1=Fwd +X, 2=Left +Y, 3=Back -X, 4=Right -Y, 5=Up +Z)
-// using the exact projection half-tangents recorded during capture so faces stitch seamlessly.
-float4 SamplePlanetCube(float3 dir) {
-    float ax = abs(dir.x), ay = abs(dir.y), az = abs(dir.z);
-    float tanX = max(planetB.z, 0.2);
-    float tanY = max(planetB.w, 0.2);
-    int face = 0;
-    float u = 0.0, v = 0.0;
-    if (az >= ax && az >= ay) {
-        if (dir.z <= 0.0) {
-            // Face 0: Down (pitch +90, yaw 0 -> camera right = -Y, camera up = +X)
-            face = 0;
-            u = (-dir.y / max(az, 1e-5)) / tanX;
-            v = (-dir.x / max(az, 1e-5)) / tanY;
-        } else {
-            // Face 5: Up (pitch -90, yaw 0 -> camera right = -Y, camera up = -X)
-            face = 5;
-            u = (-dir.y / max(az, 1e-5)) / tanX;
-            v = ( dir.x / max(az, 1e-5)) / tanY;
-        }
-    } else if (ax >= ay) {
-        if (dir.x >= 0.0) {
-            // Face 1: Forward (+X -> camera right = -Y, camera up = +Z)
-            face = 1;
-            u = (-dir.y / max(ax, 1e-5)) / tanX;
-            v = (-dir.z / max(ax, 1e-5)) / tanY;
-        } else {
-            // Face 3: Back (-X -> camera right = +Y, camera up = +Z)
-            face = 3;
-            u = ( dir.y / max(ax, 1e-5)) / tanX;
-            v = (-dir.z / max(ax, 1e-5)) / tanY;
-        }
-    } else {
-        if (dir.y >= 0.0) {
-            // Face 2: Left (+Y -> camera right = +X, camera up = +Z)
-            face = 2;
-            u = ( dir.x / max(ay, 1e-5)) / tanX;
-            v = (-dir.z / max(ay, 1e-5)) / tanY;
-        } else {
-            // Face 4: Right (-Y -> camera right = -X, camera up = +Z)
-            face = 4;
-            u = (-dir.x / max(ay, 1e-5)) / tanX;
-            v = (-dir.z / max(ay, 1e-5)) / tanY;
-        }
-    }
-    float2 uv = float2(u * 0.5 + 0.5, v * 0.5 + 0.5);
-    return cubeFaces.SampleLevel(linearClamp, float3(saturate(uv), float(face)), 0);
-}
-
-// Little Planet pixel shader: conformal stereographic projection of the 360 cubemap.
-float4 LittlePlanetPS(ScreenOut i) : SV_Target {
-    float aspect = dims.x / max(dims.y, 1.0);
-    float2 p = (i.uv - 0.5) * 2.0;
-    p.x *= aspect;
-    float r = length(p);
-    float scale = max(planetA.x, 0.15);
-    float phi = atan2(p.y, p.x) + planetA.y;
-
-    float thetaStereo = 2.0 * atan(r / scale);
-    float thetaEqui = clamp((r / scale) * 1.5707963, 0.0, 3.14159265);
-    float theta = lerp(thetaEqui, thetaStereo, saturate(planetA.w));
-
-    float sinT = sin(theta), cosT = cos(theta);
-    float3 d = float3(sinT * cos(phi), sinT * sin(phi), -cosT);
-    if (abs(planetA.z) > 1e-4) {
-        float ct = cos(planetA.z), st = sin(planetA.z);
-        d = float3(d.x * ct + d.z * st, d.y, -d.x * st + d.z * ct);
-    }
-    d = normalize(d);
-
-    if (planetB.y > 0.5) {
-        float4 col = SamplePlanetCube(d);
-        // Subtle atmospheric sky softness around the outer rim (matches the reference's dreamy sky rim)
-        float rim = smoothstep(1.85, 2.85, theta) * saturate(planetB.x);
-        if (rim > 0.01) {
-            float3 s1 = SamplePlanetCube(normalize(d + float3(0.03, 0.02, 0.0))).rgb;
-            float3 s2 = SamplePlanetCube(normalize(d - float3(0.03, 0.02, 0.0))).rgb;
-            float3 s3 = SamplePlanetCube(normalize(d + float3(-0.02, 0.03, 0.0))).rgb;
-            float3 s4 = SamplePlanetCube(normalize(d - float3(-0.02, 0.03, 0.0))).rgb;
-            col.rgb = lerp(col.rgb, (col.rgb + s1 + s2 + s3 + s4) * 0.2, rim * 0.75);
-        }
-        return float4(col.rgb, 1.0);
-    }
-
-    // Fallback before the 6 cubemap faces complete their first capture: stereographic radial warp.
-    float2 fallbackUv = float2(0.5 + (p.x / max(aspect, 1e-4)) * 0.45 / (1.0 + 0.35 * r),
-                               0.5 + p.y * 0.45 / (1.0 + 0.35 * r));
-    return float4(sceneColor.SampleLevel(linearClamp, saturate(fallbackUv), 0).rgb, 1.0);
-}
-
-// Background sky-fill pass run before the 3D deformed mesh so areas revealed behind folded or
-// lifted buildings show natural sky/backdrop instead of black holes.
-float4 BackdropPS(ScreenOut i) : SV_Target {
-    return float4(sceneColor.SampleLevel(linearClamp, i.uv, 0).rgb, 1.0);
-}
-
-// 3D Depth-Displaced Mesh Reprojection for Inception, Rolling Horizon, World Wave, World Fold.
-struct MeshOut {
-    float4 pos   : SV_Position;
-    float2 uv    : TEXCOORD0;
-    float  dist  : TEXCOORD1;
-    float  valid : TEXCOORD2;
-};
-
-MeshOut DeformMeshVS(uint vid : SV_VertexID) {
-    const uint cols = 480;
-    const uint rows = 270;
-    uint quad = vid / 6;
-    uint corner = vid % 6;
-    uint gx = quad % cols;
-    uint gy = quad / cols;
-    uint ox = (corner == 1 || corner == 2 || corner == 4) ? 1 : 0;
-    uint oy = (corner == 2 || corner == 4 || corner == 5) ? 1 : 0;
-    float2 uv = float2(float(gx + ox) / float(cols), float(gy + oy) / float(rows));
-
-    MeshOut o;
-    o.uv = uv;
-    float3 w;
-    bool isSky;
-    if (!UnprojectWorld(uv, w, isSky)) {
-        o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.9999, 1.0);
-        o.dist = 30000.0;
-        o.valid = isSky ? 0.0 : 1.0;
-        return o;
-    }
-    float3 wDef = DeformWorld(w);
-    float4 clip = mul(viewProj, float4(wDef, 1.0));
-    if (clip.w <= 0.05) {
-        o.pos = float4(0, 0, 2, 1);
-        o.dist = 0;
-        o.valid = 0;
-        return o;
-    }
-    // Map depth to standard [0, 1] forward depth for our local D32F Z-buffer (near = 0, far = 1).
-    float camDist = length(wDef - cameraTime.xyz);
-    float zNorm = saturate(camDist / 18000.0);
-    o.pos = float4(clip.xy / clip.w, zNorm, 1.0);
-    o.dist = camDist;
-    o.valid = 1.0;
-    return o;
-}
-
-float4 DeformMeshPS(MeshOut i) : SV_Target {
-    if (i.valid < 0.95) discard;
-    // Discard stretched rubber-band triangles spanning sharp foreground/background depth jumps.
-    float grad = abs(ddx(i.dist)) + abs(ddy(i.dist));
-    if (grad > max(32.0, i.dist * 0.14)) discard;
-    return float4(sceneColor.SampleLevel(linearClamp, i.uv, 0).rgb, 1.0);
-}
-)HLSL";
-
-struct Constants {
-	float viewProj[16];
-	float invViewProj[16];
-	float dims[4];
-	float depthInfo[4];
-	float cameraTime[4];
-	float originFlags[4];
-	float planetA[4];
-	float planetB[4];
-	float horizonParams[4];
-	float waveParams[4];
-	float waveExtra[4];
-	float foldParams[4];
-	float foldExtra[4];
-};
-static_assert(sizeof(Constants) % 16 == 0, "cb alignment");
-
-struct VsWarpConstants {
-	float modeTime[4];       // x=mode, y=demoTime, z=useOrigin, w=activeFlag
-	float originPos[4];      // xyz=origin
-	float horizonParams[4];  // x=bend, y=flatRadius, z=curve
-	float waveParams[4];     // x=height, y=wavelength, z=speed, w=dirRad
-	float waveExtra[4];      // x=radial, y=flatRadius
-	float foldParams[4];     // x=angleRad, y=axisYawRad, z=offset, w=softness
-	float foldExtra[4];      // x=flipSide
-};
-static_assert(sizeof(VsWarpConstants) == WorldWarpDxbc::kWarpConstantRows * 16, "cb13 size");
-
-// Standalone SM5 vertex-shader snippet compiled once and spliced into CS2's 3D world vertex shaders
-// right before `ret` via WorldWarpDxbc::PatchVertexShaderDxbc.
-constexpr char kWarpSnippetHlsl[] = R"HLSL(
-cbuffer NativeView : register(b12) {
-    column_major float4x4 g_worldToProj : packoffset(c0);
-    column_major float4x4 g_projToWorld : packoffset(c4);
-};
-cbuffer WorldWarpCB : register(b13) {
-    float4 modeTime;
-    float4 originPos;
-    float4 horizonParams;
-    float4 waveParams;
-    float4 waveExtra;
-    float4 foldParams;
-    float4 foldExtra;
-};
-float4 WarpSnippetVS(float4 clipIn : POSITION) : SV_Position {
-    float4 outPos = clipIn;
-    float ndcZ = clipIn.z / max(abs(clipIn.w), 1e-5);
-    bool isSky = (clipIn.w > 1.0) && ((originPos.w > 0.5) ? (ndcZ < 1e-5) : (ndcZ > 0.9999));
-    if (modeTime.w > 0.5 && !isSky) {
-        float4 wp4 = mul(g_projToWorld, clipIn);
-        if (abs(wp4.w) > 1e-5) {
-            float3 p = wp4.xyz / wp4.w;
-            float4 eye4 = mul(g_projToWorld, float4(0.0, 0.0, 1.0, 0.0));
-            float3 cam = (abs(eye4.w) > 1e-5) ? (eye4.xyz / eye4.w) : p;
-            float camD = length(p - cam);
-            if (camD < 8000.0) {
-                float3 anchor = (modeTime.z > 0.5) ? originPos.xyz : cam;
-                int mode = int(modeTime.x + 0.5);
-                float3 pDef = p;
-                if (mode == 2 || mode == 3) {
-                    float d = length(p.xy - anchor.xy);
-                    float flat = max(0.0, horizonParams.y);
-                    if (d > flat) {
-                        float excess = (d - flat) / 1000.0;
-                        pDef.z += horizonParams.x * 480.0 * pow(max(excess, 0.0), clamp(horizonParams.z, 1.1, 3.5));
-                    }
-                } else if (mode == 4) {
-                    float2 rel = p.xy - anchor.xy;
-                    float2 dir = float2(cos(waveParams.w), sin(waveParams.w));
-                    float coord = (waveExtra.x > 0.5) ? length(rel) : dot(rel, dir);
-                    float wl = max(waveParams.y, 32.0);
-                    float phase = (6.2831853 * coord / wl) - waveParams.z * modeTime.y;
-                    float camXY = length(p.xy - cam.xy);
-                    float ramp = (waveExtra.y > 1.0) ? smoothstep(0.0, waveExtra.y, camXY) : 1.0;
-                    pDef.z += waveParams.x * sin(phase) * ramp;
-                } else if (mode == 5) {
-                    float tx = cos(foldParams.y), ty = sin(foldParams.y);
-                    float sideSign = (foldExtra.x > 0.5) ? -1.0 : 1.0;
-                    float2 n = float2(-ty * sideSign, tx * sideSign);
-                    float2 hinge = anchor.xy + n * foldParams.z;
-                    float u = dot(p.xy - hinge, n);
-                    if (u > 0.0) {
-                        float blend = (foldParams.w > 1e-3) ? smoothstep(0.0, foldParams.w, u) : 1.0;
-                        float a = foldParams.x * blend;
-                        float ca = cos(a), sa = sin(a);
-                        float dz = p.z - anchor.z;
-                        float uNew = u * ca - dz * sa;
-                        float zNew = anchor.z + u * sa + dz * ca;
-                        pDef = float3(p.xy + n * (uNew - u), zNew);
-                    }
-                }
-                float3 delta = pDef - p;
-                outPos = clipIn + wp4.w * mul(g_worldToProj, float4(delta, 0.0));
-            }
-        }
-    }
-    return outPos;
-}
-)HLSL";
-
-// Custom GUID for attaching TrackedVs metadata to CS2's ID3D11VertexShader objects.
-constexpr GUID kWarpVsGuid = { 0x9b4f21a3, 0x7e48, 0x4c19, { 0xa2, 0x6f, 0x51, 0x0d, 0x88, 0x3b, 0x19, 0xe4 } };
-
+// Attached to the game's shader object as private data. Holds no D3D object, so releasing it inside
+// D3D11's own destruction path is safe.
 struct TrackedVs final : public IUnknown {
 	std::atomic<ULONG> refs{ 1 };
-	std::mutex mx;
-	std::vector<uint8_t> bytecode;
-	unsigned perViewSlot = 0;
-	ComPtr<ID3D11VertexShader> patched;
-	bool tried = false;
-
+	std::shared_ptr<Program> program;
 	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
 		if (!ppv) return E_POINTER;
-		if (riid == __uuidof(IUnknown)) {
-			*ppv = static_cast<IUnknown*>(this);
-			AddRef();
-			return S_OK;
-		}
 		*ppv = nullptr;
-		return E_NOINTERFACE;
+		if (riid != __uuidof(IUnknown)) return E_NOINTERFACE;
+		*ppv = static_cast<IUnknown*>(this);
+		AddRef();
+		return S_OK;
 	}
 	ULONG STDMETHODCALLTYPE AddRef() override { return refs.fetch_add(1, std::memory_order_relaxed) + 1; }
 	ULONG STDMETHODCALLTYPE Release() override {
-		const ULONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-		if (r == 0) delete this;
-		return r;
+		const ULONG left = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+		if (left == 0) delete this;
+		return left;
 	}
 };
 
-thread_local bool g_creatingWarpShader = false;
-std::atomic<uint32_t> g_vsTrackedCount{ 0 };
-std::atomic<uint32_t> g_vsPatchedCount{ 0 };
-std::atomic<uint32_t> g_vsDrawsThisFrame{ 0 };
-std::atomic<uint32_t> g_vsDrawsLastFrame{ 0 };
-std::atomic<UINT> g_sceneW{ 0 };
-std::atomic<UINT> g_sceneH{ 0 };
-std::atomic<bool> g_reversedZ{ false };
-std::atomic<uint32_t> g_uploadedGen{ 0 };
-std::atomic<double> g_uploadedDemoTime{ -1.0 };
+std::mutex g_programLock;
+std::unordered_map<std::string, std::weak_ptr<Program>> g_programs; // by the DXBC digest and size
+thread_local bool g_creatingShader = false;
 
-bool HasBytes(const void* buf, size_t len, const char* needle) {
-	const char* first = static_cast<const char*>(buf);
-	const size_t nlen = std::strlen(needle);
-	return buf && len >= nlen && std::search(first, first + len, needle, needle + nlen) != first + len;
+bool HasBytes(const void* data, size_t size, const char* needle) {
+	const char* first = static_cast<const char*>(data);
+	const size_t length = std::strlen(needle);
+	return size >= length && std::search(first, first + size, needle, needle + length) != first + size;
 }
 
-struct Blobs {
-	ComPtr<ID3DBlob> screenVS, planetPS, backdropPS[2], meshVS[2], meshPS;
-	WorldWarpDxbc::WarpSnippet warpSnippet;
-	bool ok = false;
+// ---- the background worker -------------------------------------------------------------------------
+
+struct Job { std::shared_ptr<Program> program; bool strip = false; };
+
+std::mutex g_jobLock;
+std::condition_variable g_jobSignal;
+std::deque<Job> g_urgentJobs, g_jobs;
+bool g_stopWorker = false;            // under g_jobLock
+std::mutex g_workerLock;              // start and stop
+std::thread g_worker;
+std::atomic<bool> g_workerRunning{ false };
+std::atomic<bool> g_bendFailed{ false };
+
+// Worker thread only, cleared after it has stopped.
+std::unordered_map<std::string, std::unique_ptr<Layout>> g_layouts; // by the output signature
+std::vector<ComPtr<ID3D11VertexShader>> g_strips;
+
+std::atomic<uint32_t> g_countReady{ 0 }, g_countUnusable{ 0 }, g_countLayouts{ 0 }, g_countNoPair{ 0 }, g_countStrips{ 0 };
+
+struct Templates {
+	ComPtr<ID3DBlob> hull, domain, picture;
+	Dx::WarpSnippet snippet;
 };
-std::mutex g_blobLock;
-std::shared_ptr<const Blobs> g_blobs;
-std::atomic<bool> g_compileStarted{ false };
-std::thread g_compiler;
+
+ComPtr<ID3D11Device> g_device; // set in BeginDevice, cleared in EndDevice
+
+ComPtr<ID3D11PixelShader> g_pictures[32]; // debug picture by position register, worker only
+
+ComPtr<ID3DBlob> Compile(const char* source, size_t size, const char* entry, const char* profile) {
+	ComPtr<ID3DBlob> code, errors;
+	const HRESULT hr = Environment::CompileEnvironmentShader(source, size, "WorldWarp", nullptr, entry, profile,
+		D3DCOMPILE_OPTIMIZATION_LEVEL3, &code, &errors);
+	if (FAILED(hr) || !code) {
+		MvmDebugLog_LinefAlways("worldwarp", "compile %s failed: 0x%08x %s", entry, unsigned(hr),
+			errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+		return {};
+	}
+	return code;
+}
+
+// True when the shader really transforms with CS2's view: other shaders only declare the buffer (a
+// full-screen smoke, blur or fire pass) and must stay where they are.
+bool TransformsWithView(const Program& p, unsigned& slot) {
+	using Reflect = HRESULT(WINAPI*)(LPCVOID, SIZE_T, REFIID, void**);
+	static const Reflect reflect = []() -> Reflect {
+		HMODULE compiler = Environment::EnvironmentShaderCompiler();
+		return compiler ? reinterpret_cast<Reflect>(GetProcAddress(compiler, "D3DReflect")) : nullptr;
+	}();
+	// The sky dome is placed by its own matrix; the smoke and ambient-occlusion proxies cover boxes in
+	// screen space and rebuild the world from depth.
+	if (!reflect || HasBytes(p.code.data(), p.code.size(), "g_matSkyWsToOs") || HasBytes(p.code.data(), p.code.size(), "g_vMinBounds"))
+		return false;
+	ComPtr<ID3D11ShaderReflection> r;
+	if (FAILED(reflect(p.code.data(), p.code.size(), __uuidof(ID3D11ShaderReflection), &r)) || !r) return false;
+	const char* const name = "PerViewConstantBuffer_t";
+	D3D11_SHADER_INPUT_BIND_DESC bind{};
+	if (FAILED(r->GetResourceBindingDescByName(name, &bind)) || bind.Type != D3D_SIT_CBUFFER || bind.BindPoint >= kViewSlot) return false;
+	auto* cb = r->GetConstantBufferByName(name);
+	D3D11_SHADER_VARIABLE_DESC matrix{}, offset{};
+	if (!cb || FAILED(cb->GetVariableByName("g_matWorldToProjection")->GetDesc(&matrix))
+		|| matrix.StartOffset != 0 || matrix.Size != 64 || !(matrix.uFlags & D3D_SVF_USED)) return false;
+	D3D11_SHADER_TYPE_DESC type{};
+	if (FAILED(cb->GetVariableByName("g_matWorldToProjection")->GetType()->GetDesc(&type)) || type.Class != D3D_SVC_MATRIX_COLUMNS) return false;
+	if (SUCCEEDED(cb->GetVariableByName("g_vWorldToCameraOffset")->GetDesc(&offset)) && offset.StartOffset != 24 * 16) return false;
+	slot = bind.BindPoint;
+	return true;
+}
+
+void Analyze(ID3D11Device* device, const Templates& t, Program& p) {
+	unsigned slot = 0, position = 0;
+	std::vector<uint8_t> signature;
+	std::vector<Dx::SignatureElement> elements;
+	if (!TransformsWithView(p, slot)) {
+		g_countUnusable.fetch_add(1, std::memory_order_relaxed);
+		p.state.store(State::Unusable, std::memory_order_release);
+		return;
+	}
+	p.viewSlot = slot;
+	if (Dx::ReadOutputSignature(p.code.data(), p.code.size(), signature, elements, position)) {
+		auto& entry = g_layouts[std::string(signature.begin(), signature.end())];
+		if (!entry) {
+			entry = std::make_unique<Layout>();
+			std::vector<uint8_t> hull, domain;
+			if (Dx::BuildTessellationDxbc(t.hull->GetBufferPointer(), t.hull->GetBufferSize(), t.domain->GetBufferPointer(),
+					t.domain->GetBufferSize(), signature, elements, position, hull, domain)
+				&& SUCCEEDED(device->CreateHullShader(hull.data(), hull.size(), nullptr, &entry->hull))
+				&& SUCCEEDED(device->CreateDomainShader(domain.data(), domain.size(), nullptr, &entry->domain))) {
+				g_countLayouts.fetch_add(1, std::memory_order_relaxed);
+				auto& picture = g_pictures[position & 31];
+				std::vector<uint8_t> pixel;
+				if (!picture && t.picture && Dx::RetargetPixelPosition(t.picture->GetBufferPointer(), t.picture->GetBufferSize(), position, pixel))
+					device->CreatePixelShader(pixel.data(), pixel.size(), nullptr, &picture);
+				entry->picture = picture.Get();
+			} else {
+				entry->hull.Reset();
+				MvmDebugLog_LinefAlways("worldwarp", "no hull/domain pair for a signature of %zu elements", elements.size());
+			}
+		}
+		if (entry->hull) p.layout = entry.get();
+	}
+	if (!p.layout) g_countNoPair.fetch_add(1, std::memory_order_relaxed);
+	g_countReady.fetch_add(1, std::memory_order_relaxed);
+	p.state.store(State::Ready, std::memory_order_release);
+}
+
+void BuildStrip(ID3D11Device* device, const Templates& t, Program& p) {
+	std::vector<uint8_t> code;
+	ComPtr<ID3D11VertexShader> vs;
+	if (t.snippet.valid && Dx::PatchVertexShaderDxbc(p.code.data(), p.code.size(), p.viewSlot, t.snippet, code)) {
+		g_creatingShader = true;
+		const HRESULT hr = device->CreateVertexShader(code.data(), code.size(), nullptr, &vs);
+		g_creatingShader = false;
+		if (SUCCEEDED(hr) && vs) {
+			g_strips.push_back(vs);
+			p.strip = vs.Get();
+			g_countStrips.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	p.stripState.store(Strip::Done, std::memory_order_release);
+}
+
+void WorkerMain(ComPtr<ID3D11Device> device) {
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+	const ULONGLONG started = GetTickCount64();
+	RenderPrivateTextureScope priv;
+	Templates t;
+	t.hull = Compile(kWarpHlsl, sizeof(kWarpHlsl) - 1, "WarpHS", "hs_5_0");
+	t.domain = Compile(kWarpHlsl, sizeof(kWarpHlsl) - 1, "WarpDS", "ds_5_0");
+	const auto snippet = Compile(kWarpHlsl, sizeof(kWarpHlsl) - 1, "WarpSnippetVS", "vs_5_0");
+	if (!snippet || !Dx::ExtractWarpSnippet(snippet->GetBufferPointer(), snippet->GetBufferSize(), t.snippet))
+		MvmDebugLog_LinefAlways("worldwarp", "no vertex-shader bend for strips");
+	if (!t.hull || !t.domain) {
+		g_bendFailed.store(true, std::memory_order_release);
+		g_workerRunning.store(false, std::memory_order_release);
+		return;
+	}
+	t.picture = Compile(kWarpHlsl, sizeof(kWarpHlsl) - 1, "WarpPicturePS", "ps_5_0");
+	MvmDebugLog_LinefAlways("worldwarp", "shaders ready after %llu ms", GetTickCount64() - started);
+	bool wasBusy = true;
+	for (;;) {
+		Job job;
+		{
+			std::unique_lock<std::mutex> lock(g_jobLock);
+			if (wasBusy && !g_stopWorker && g_urgentJobs.empty() && g_jobs.empty()) {
+				wasBusy = false;
+				MvmDebugLog_LinefAlways("worldwarp", "vertex shaders examined after %llu ms: %u bend, %u stay, %u signatures, %u without a pair",
+					GetTickCount64() - started, g_countReady.load(), g_countUnusable.load(), g_countLayouts.load(), g_countNoPair.load());
+			}
+			g_jobSignal.wait(lock, [] { return g_stopWorker || !g_urgentJobs.empty() || !g_jobs.empty(); });
+			if (g_stopWorker) return;
+			auto& queue = g_urgentJobs.empty() ? g_jobs : g_urgentJobs;
+			job = std::move(queue.front());
+			queue.pop_front();
+		}
+		if (job.strip) BuildStrip(device.Get(), t, *job.program);
+		else if (job.program->state.load(std::memory_order_acquire) == State::Queued) Analyze(device.Get(), t, *job.program);
+	}
+}
+
+void Queue(const std::shared_ptr<Program>& program, bool strip, bool urgent) {
+	{
+		std::lock_guard<std::mutex> lock(g_jobLock);
+		(urgent ? g_urgentJobs : g_jobs).push_back({ program, strip });
+	}
+	g_jobSignal.notify_one();
+}
+
+// ---- render thread ---------------------------------------------------------------------------------
+
+struct Counters {
+	uint32_t world = 0, sky = 0, strips = 0; // bent draws
+	uint32_t pending = 0;                    // draws whose shader was not ready
+	uint32_t dropped = 0;                    // pending draws left out while the bend is shown
+	uint32_t untracked = 0, unusable = 0, foreignSize = 0, noDepth = 0, deferred = 0, patches = 0;
+};
+
+FrameInput g_frame;
+std::atomic<bool> g_bendActive{ false };
+bool g_showing = false;   // the scene is ready and bent; until then pairs are warmed with an identity bend
+int g_warmFrames = 0, g_warmedThisFrame = 0;
+Counters g_count;
+std::atomic<uint32_t> g_deferredDraws{ 0 };
+
+std::mutex g_reportLock;
+Counters g_lastCount;
+bool g_lastShowing = false;
+WarpConstants g_lastWorld;
+
+enum Cb { kCbWorld, kCbPulled, kCbSky, kCbIdentity, kCbCount };
+
+template <class Desc, class Object> struct StateCache {
+	std::vector<std::pair<Desc, ComPtr<Object>>> items;
+	Object* Find(const Desc& d) const {
+		for (const auto& i : items) if (std::memcmp(&i.first, &d, sizeof(d)) == 0) return i.second.Get();
+		return nullptr;
+	}
+	Object* Add(const Desc& d, ComPtr<Object> object) {
+		if (items.size() >= 256) items.clear();
+		items.emplace_back(d, std::move(object));
+		return items.back().second.Get();
+	}
+};
 
 struct Gpu {
-	ComPtr<ID3D11Device> device;
-	ComPtr<ID3D11DeviceContext> ctx;
-	ComPtr<ID3D11VertexShader> screenVS, meshVS[2];
-	ComPtr<ID3D11PixelShader> planetPS, backdropPS[2], meshPS;
-	ComPtr<ID3D11Buffer> cb, vsWarpCb;
-	ComPtr<ID3D11SamplerState> sampler;
-	ComPtr<ID3D11RasterizerState> raster;
-	ComPtr<ID3D11DepthStencilState> dsOff, dsTestWrite;
-	ComPtr<ID3D11BlendState> blendOpaque;
-
-	ComPtr<ID3D11Texture2D> colorCopy, depthCopy, meshZ;
-	ComPtr<ID3D11ShaderResourceView> colorSrv, depthSrv;
-	ComPtr<ID3D11DepthStencilView> meshZView;
-	UINT colorW = 0, colorH = 0;
-	DXGI_FORMAT colorFmt = DXGI_FORMAT_UNKNOWN;
-	D3D11_TEXTURE2D_DESC depthDesc{};
-
-	ComPtr<ID3D11Texture2D> cubeArray;
-	ComPtr<ID3D11ShaderResourceView> cubeSrv;
-	UINT cubeW = 0, cubeH = 0;
-	DXGI_FORMAT cubeFmt = DXGI_FORMAT_UNKNOWN;
-	// The six faces are captured into cubeArray and copied as a whole into cubeShow once all six
-	// share one demo time (WorldWarp_ConsumeCapturedFace), so the planet never mixes two moments.
-	ComPtr<ID3D11Texture2D> cubeShow;
-	ComPtr<ID3D11ShaderResourceView> cubeShowSrv;
-	bool cubeShown = false;
-	float tanHalfX = 1.0f, tanHalfY = 1.0f;
-	bool failed = false;
+	ComPtr<ID3D11Buffer> warp[kCbCount];
+	StateCache<D3D11_DEPTH_STENCIL_DESC, ID3D11DepthStencilState> depth;
+	StateCache<D3D11_RASTERIZER_DESC, ID3D11RasterizerState> raster;
 } g_gpu;
 
-std::mutex g_stateCacheLock;
-std::unordered_map<ID3D11DepthStencilState*, ComPtr<ID3D11DepthStencilState>> g_dssRelaxedCache[4];
-
-ID3D11DepthStencilState* GetRelaxedDepthStencil(ID3D11DepthStencilState* orig, const D3D11_DEPTH_STENCIL_DESC& desc, bool reversedZ, bool forceWrite) {
-	if (!g_gpu.device || !orig) return nullptr;
-	const int idx = (reversedZ ? 1 : 0) | (forceWrite ? 2 : 0);
-	std::lock_guard<std::mutex> lk(g_stateCacheLock);
-	auto& cache = g_dssRelaxedCache[idx];
-	auto it = cache.find(orig);
-	if (it != cache.end()) return it->second.Get();
-	D3D11_DEPTH_STENCIL_DESC mod = desc;
-	mod.DepthFunc = reversedZ ? D3D11_COMPARISON_GREATER_EQUAL : D3D11_COMPARISON_LESS_EQUAL;
-	if (forceWrite) mod.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
-	ComPtr<ID3D11DepthStencilState> created;
-	{
+bool UploadWarp(const FrameInput& f) {
+	if (!g_device) return false;
+	for (auto& cb : g_gpu.warp) {
+		if (cb) continue;
 		RenderPrivateTextureScope priv;
-		g_gpu.device->CreateDepthStencilState(&mod, &created);
+		const D3D11_BUFFER_DESC d{ sizeof(WarpConstants), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+		if (FAILED(g_device->CreateBuffer(&d, nullptr, &cb))) return false;
 	}
-	cache.emplace(orig, created);
-	return created.Get();
+	ComPtr<ID3D11DeviceContext> ctx;
+	g_device->GetImmediateContext(&ctx);
+	WarpConstants world = f.world, sky = f.sky;
+	world.viewWidth = sky.viewWidth = g_worldViewport.width;
+	world.viewHeight = sky.viewHeight = g_worldViewport.height;
+	if (f.flags & kFlagStraight) world.mode = sky.mode = 0.0f;
+	WarpConstants pulled = world, identity = world;
+	pulled.depthPull = kRelaxedPull;
+	identity.mode = 0.0f;
+	const WarpConstants* const source[kCbCount] = { &world, &pulled, &sky, &identity };
+	for (int i = 0; i < kCbCount; ++i) ctx->UpdateSubresource(g_gpu.warp[i].Get(), 0, nullptr, source[i], 0, 0);
+	return true;
 }
 
-DXGI_FORMAT TypedColorFormat(DXGI_FORMAT f) {
-	switch (f) {
-	case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
-	case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
-	case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
-	case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
-	case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-	default: return f;
-	}
+// The viewport of a world pass, or of one of the half and quarter size passes (particles) that belong
+// to it. The panels of the HUD and menus render models at sizes of their own.
+bool IsSceneSize(const D3D11_VIEWPORT& vp) {
+	const DepthExtent scene = g_worldViewport;
+	if (scene.width < 256.0f || scene.height < 256.0f) return vp.Width >= 256.0f && vp.Height >= 256.0f;
+	for (float d : { 1.0f, 2.0f, 4.0f })
+		if (std::fabs(vp.Width * d - scene.width) <= d && std::fabs(vp.Height * d - scene.height) <= d) return true;
+	return false;
 }
 
-DXGI_FORMAT DepthSrvFormat(DXGI_FORMAT f) {
-	switch (f) {
-	case DXGI_FORMAT_D24_UNORM_S8_UINT:
-	case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-	case DXGI_FORMAT_D32_FLOAT:
-	case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
-	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-	case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-	case DXGI_FORMAT_D16_UNORM:
-	case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_UNORM;
-	default: return DXGI_FORMAT_UNKNOWN;
-	}
-}
-
-DXGI_FORMAT DepthTypelessFormat(DXGI_FORMAT f) {
-	switch (f) {
-	case DXGI_FORMAT_D24_UNORM_S8_UINT:
-	case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_R24G8_TYPELESS;
-	case DXGI_FORMAT_D32_FLOAT:
-	case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_TYPELESS;
-	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-	case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_R32G8X24_TYPELESS;
-	case DXGI_FORMAT_D16_UNORM:
-	case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_TYPELESS;
-	default: return DXGI_FORMAT_UNKNOWN;
-	}
-}
-
-void CompileAll() {
-	auto b = std::make_shared<Blobs>();
-	ComPtr<ID3DBlob> err;
-	const D3D_SHADER_MACRO s0[] = { { "DEPTH_MS", "0" }, { nullptr, nullptr } };
-	const D3D_SHADER_MACRO s1[] = { { "DEPTH_MS", "1" }, { nullptr, nullptr } };
-	const size_t n = sizeof(kShader) - 1;
-	b->ok = SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "WorldWarp", s0, "ScreenVS", "vs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, &b->screenVS, &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "WorldWarp", s0, "LittlePlanetPS", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, &b->planetPS, &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "WorldWarp", s0, "BackdropPS", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, &b->backdropPS[0], &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "WorldWarp", s1, "BackdropPS", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, &b->backdropPS[1], &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "WorldWarp", s0, "DeformMeshVS", "vs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, &b->meshVS[0], &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "WorldWarp", s1, "DeformMeshVS", "vs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, &b->meshVS[1], &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "WorldWarp", s0, "DeformMeshPS", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, &b->meshPS, &err));
-	if (!b->ok)
-		MvmDebugLog_LinefAlways("worldwarp", "shader compile failed: %s",
-			err ? static_cast<const char*>(err->GetBufferPointer()) : "compiler unavailable");
-	ComPtr<ID3DBlob> snipBlob, snipErr;
-	if (SUCCEEDED(Environment::CompileEnvironmentShader(kWarpSnippetHlsl, sizeof(kWarpSnippetHlsl) - 1,
-		"WorldWarpSnippet", nullptr, "WarpSnippetVS", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL2, &snipBlob, &snipErr))
-		&& snipBlob) {
-		if (!WorldWarpDxbc::ExtractWarpSnippet(snipBlob->GetBufferPointer(), snipBlob->GetBufferSize(), b->warpSnippet))
-			MvmDebugLog_LinefAlways("worldwarp", "DXBC warp snippet extraction failed");
-	} else {
-		MvmDebugLog_LinefAlways("worldwarp", "DXBC warp snippet compile failed: %s",
-			snipErr ? static_cast<const char*>(snipErr->GetBufferPointer()) : "compiler unavailable");
-	}
-	std::lock_guard<std::mutex> lock(g_blobLock);
-	g_blobs = b;
-}
-
-bool EnsureShaders() {
-	if (g_gpu.screenVS) return true;
-	if (!g_gpu.device || g_gpu.failed) return false;
-	std::shared_ptr<const Blobs> b;
-	{ std::lock_guard<std::mutex> lock(g_blobLock); b = g_blobs; }
-	if (!b) return false;
-	if (!b->ok) { g_gpu.failed = true; return false; }
-
+ID3D11DepthStencilState* DepthVariant(D3D11_DEPTH_STENCIL_DESC d, bool write) {
+	d.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+	if (write) d.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+	if (auto* known = g_gpu.depth.Find(d)) return known;
 	RenderPrivateTextureScope priv;
-	auto* d = g_gpu.device.Get();
-	const bool ok = SUCCEEDED(d->CreateVertexShader(b->screenVS->GetBufferPointer(), b->screenVS->GetBufferSize(), nullptr, &g_gpu.screenVS))
-		&& SUCCEEDED(d->CreatePixelShader(b->planetPS->GetBufferPointer(), b->planetPS->GetBufferSize(), nullptr, &g_gpu.planetPS))
-		&& SUCCEEDED(d->CreatePixelShader(b->backdropPS[0]->GetBufferPointer(), b->backdropPS[0]->GetBufferSize(), nullptr, &g_gpu.backdropPS[0]))
-		&& SUCCEEDED(d->CreatePixelShader(b->backdropPS[1]->GetBufferPointer(), b->backdropPS[1]->GetBufferSize(), nullptr, &g_gpu.backdropPS[1]))
-		&& SUCCEEDED(d->CreateVertexShader(b->meshVS[0]->GetBufferPointer(), b->meshVS[0]->GetBufferSize(), nullptr, &g_gpu.meshVS[0]))
-		&& SUCCEEDED(d->CreateVertexShader(b->meshVS[1]->GetBufferPointer(), b->meshVS[1]->GetBufferSize(), nullptr, &g_gpu.meshVS[1]))
-		&& SUCCEEDED(d->CreatePixelShader(b->meshPS->GetBufferPointer(), b->meshPS->GetBufferSize(), nullptr, &g_gpu.meshPS));
-	if (!ok) { g_gpu.failed = true; return false; }
-
-	D3D11_BUFFER_DESC cbd{}; cbd.ByteWidth = sizeof(Constants); cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-	d->CreateBuffer(&cbd, nullptr, &g_gpu.cb);
-	D3D11_SAMPLER_DESC sd{}; sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-	sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD = D3D11_FLOAT32_MAX;
-	d->CreateSamplerState(&sd, &g_gpu.sampler);
-	D3D11_RASTERIZER_DESC rd{}; rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
-	d->CreateRasterizerState(&rd, &g_gpu.raster);
-	D3D11_DEPTH_STENCIL_DESC dd{}; dd.DepthEnable = FALSE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-	d->CreateDepthStencilState(&dd, &g_gpu.dsOff);
-	dd.DepthEnable = TRUE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; dd.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
-	d->CreateDepthStencilState(&dd, &g_gpu.dsTestWrite);
-	D3D11_BLEND_DESC bd{}; bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-	d->CreateBlendState(&bd, &g_gpu.blendOpaque);
-	return g_gpu.cb && g_gpu.sampler && g_gpu.raster && g_gpu.dsOff && g_gpu.dsTestWrite && g_gpu.blendOpaque;
+	ComPtr<ID3D11DepthStencilState> state;
+	if (FAILED(g_device->CreateDepthStencilState(&d, &state))) return nullptr;
+	return g_gpu.depth.Add(d, state);
 }
 
-bool EnsureColorCopy(ID3D11DeviceContext* ctx, ID3D11Texture2D* src, DXGI_FORMAT viewFmt) {
-	D3D11_TEXTURE2D_DESC d{}; src->GetDesc(&d);
-	const DXGI_FORMAT typed = TypedColorFormat(viewFmt != DXGI_FORMAT_UNKNOWN ? viewFmt : d.Format);
-	if (!g_gpu.colorCopy || g_gpu.colorW != d.Width || g_gpu.colorH != d.Height || g_gpu.colorFmt != typed) {
-		RenderPrivateTextureScope priv;
-		g_gpu.colorCopy.Reset(); g_gpu.colorSrv.Reset(); g_gpu.meshZ.Reset(); g_gpu.meshZView.Reset();
-		D3D11_TEXTURE2D_DESC td = d;
-		td.MipLevels = 1; td.ArraySize = 1; td.Format = typed; td.SampleDesc.Count = 1; td.SampleDesc.Quality = 0;
-		td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE; td.CPUAccessFlags = 0; td.MiscFlags = 0;
-		if (FAILED(g_gpu.device->CreateTexture2D(&td, nullptr, &g_gpu.colorCopy))
-			|| FAILED(g_gpu.device->CreateShaderResourceView(g_gpu.colorCopy.Get(), nullptr, &g_gpu.colorSrv)))
-			return false;
-		D3D11_TEXTURE2D_DESC zd = td;
-		zd.Format = DXGI_FORMAT_D32_FLOAT; zd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-		if (FAILED(g_gpu.device->CreateTexture2D(&zd, nullptr, &g_gpu.meshZ))
-			|| FAILED(g_gpu.device->CreateDepthStencilView(g_gpu.meshZ.Get(), nullptr, &g_gpu.meshZView)))
-			return false;
-		g_gpu.colorW = d.Width; g_gpu.colorH = d.Height; g_gpu.colorFmt = typed;
+ID3D11RasterizerState* TwoSided(D3D11_RASTERIZER_DESC d) {
+	d.CullMode = D3D11_CULL_NONE;
+	if (auto* known = g_gpu.raster.Find(d)) return known;
+	RenderPrivateTextureScope priv;
+	ComPtr<ID3D11RasterizerState> state;
+	if (FAILED(g_device->CreateRasterizerState(&d, &state))) return nullptr;
+	return g_gpu.raster.Add(d, state);
+}
+
+// The hull and domain shader read the same per-view constants the vertex shader was given, sub-range
+// included.
+void BindView(ID3D11DeviceContext* ctx, unsigned slot, ID3D11Buffer* warp) {
+	ComPtr<ID3D11Buffer> view;
+	UINT first = 0, count = 0;
+	ComPtr<ID3D11DeviceContext1> ctx1;
+	if (SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&ctx1)))) ctx1->VSGetConstantBuffers1(slot, 1, &view, &first, &count);
+	else ctx->VSGetConstantBuffers(slot, 1, &view);
+	if (ctx1 && first != 0) {
+		ctx1->HSSetConstantBuffers1(kViewSlot, 1, view.GetAddressOf(), &first, &count);
+		ctx1->DSSetConstantBuffers1(kViewSlot, 1, view.GetAddressOf(), &first, &count);
+		ctx->HSSetConstantBuffers(kWarpSlot, 1, &warp);
+		ctx->DSSetConstantBuffers(kWarpSlot, 1, &warp);
+		return;
 	}
-	if (d.SampleDesc.Count > 1) ctx->ResolveSubresource(g_gpu.colorCopy.Get(), 0, src, 0, typed);
-	else ctx->CopyResource(g_gpu.colorCopy.Get(), src);
-	return true;
+	static_assert(kWarpSlot == kViewSlot + 1, "bound as one range");
+	ID3D11Buffer* const both[2] = { view.Get(), warp };
+	ctx->HSSetConstantBuffers(kViewSlot, 2, both);
+	ctx->DSSetConstantBuffers(kViewSlot, 2, both);
 }
 
-bool EnsureDepthCopy(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* dsv, bool& isMsaa, UINT& w, UINT& h) {
-	if (!dsv) return false;
-	ComPtr<ID3D11Resource> res; dsv->GetResource(&res);
-	ComPtr<ID3D11Texture2D> tex; if (!res || FAILED(res.As(&tex))) return false;
-	D3D11_TEXTURE2D_DESC d{}; tex->GetDesc(&d);
-	const DXGI_FORMAT typeless = DepthTypelessFormat(d.Format);
-	const DXGI_FORMAT srvFmt = DepthSrvFormat(d.Format);
-	if (typeless == DXGI_FORMAT_UNKNOWN || srvFmt == DXGI_FORMAT_UNKNOWN) return false;
-	isMsaa = d.SampleDesc.Count > 1;
-	w = d.Width; h = d.Height;
-	if (!g_gpu.depthCopy || g_gpu.depthDesc.Width != d.Width || g_gpu.depthDesc.Height != d.Height
-		|| g_gpu.depthDesc.Format != typeless || g_gpu.depthDesc.SampleDesc.Count != d.SampleDesc.Count) {
-		RenderPrivateTextureScope priv;
-		g_gpu.depthCopy.Reset(); g_gpu.depthSrv.Reset();
-		D3D11_TEXTURE2D_DESC td = d;
-		td.Format = typeless; td.BindFlags = D3D11_BIND_SHADER_RESOURCE; td.Usage = D3D11_USAGE_DEFAULT; td.CPUAccessFlags = 0; td.MiscFlags = 0;
-		D3D11_SHADER_RESOURCE_VIEW_DESC sd{}; sd.Format = srvFmt;
-		sd.ViewDimension = isMsaa ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
-		if (!isMsaa) sd.Texture2D.MipLevels = 1;
-		if (FAILED(g_gpu.device->CreateTexture2D(&td, nullptr, &g_gpu.depthCopy))
-			|| FAILED(g_gpu.device->CreateShaderResourceView(g_gpu.depthCopy.Get(), &sd, &g_gpu.depthSrv)))
-			return false;
-		g_gpu.depthDesc = td;
+// ---- the probe: what the card really holds in a draw's per-view constants --------------------------
+
+struct ProbeSample {
+	ComPtr<ID3D11Buffer> copy;
+	ID3D11Buffer* view = nullptr; // identity only
+	UINT first = 0, count = 0;
+	D3D11_VIEWPORT vp{};
+	WarpConstants warp;
+	float worldToClip[16] = {};
+	char shader[96] = {};
+	uint32_t draws = 0;
+};
+constexpr size_t kProbeSamples = 12;
+std::atomic<bool> g_probeRequested{ false };
+bool g_probing = false;
+int g_probeAge = 0;
+std::vector<ProbeSample> g_probe;
+
+void ProbeDraw(ID3D11DeviceContext* ctx, ID3D11VertexShader* vs, unsigned slot, const D3D11_VIEWPORT& vp, bool sky) {
+	ComPtr<ID3D11Buffer> view;
+	UINT first = 0, count = 0;
+	ComPtr<ID3D11DeviceContext1> ctx1;
+	if (SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&ctx1)))) ctx1->VSGetConstantBuffers1(slot, 1, &view, &first, &count);
+	else ctx->VSGetConstantBuffers(slot, 1, &view);
+	if (!view) return;
+	for (auto& s : g_probe)
+		if (s.view == view.Get() && s.first == first && s.vp.MinDepth == vp.MinDepth && s.vp.Width == vp.Width) { ++s.draws; return; }
+	if (g_probe.size() >= kProbeSamples) return;
+	ProbeSample s;
+	D3D11_BUFFER_DESC d{};
+	view->GetDesc(&d);
+	d.Usage = D3D11_USAGE_STAGING;
+	d.BindFlags = d.MiscFlags = d.StructureByteStride = 0;
+	d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	RenderPrivateTextureScope priv;
+	if (FAILED(g_device->CreateBuffer(&d, nullptr, &s.copy))) return;
+	ctx->CopyResource(s.copy.Get(), view.Get());
+	s.view = view.Get();
+	s.first = first;
+	s.count = count;
+	s.vp = vp;
+	s.warp = sky ? g_frame.sky : g_frame.world;
+	std::memcpy(s.worldToClip, g_frame.worldToClip, sizeof(s.worldToClip));
+	UINT size = sizeof(s.shader) - 1;
+	if (FAILED(vs->GetPrivateData(WKPDID_D3DDebugObjectName, &size, s.shader))) size = 0;
+	s.shader[(std::min)(size, UINT(sizeof(s.shader) - 1))] = 0;
+	s.draws = 1;
+	g_probe.push_back(std::move(s));
+}
+
+void ReportProbe(ID3D11DeviceContext* ctx) {
+	MvmDebugLog_LinefAlways("worldwarp.probe", "%zu different per-view buffers in one frame of bent draws", g_probe.size());
+	for (const auto& s : g_probe) {
+		D3D11_MAPPED_SUBRESOURCE m{};
+		D3D11_BUFFER_DESC d{};
+		s.copy->GetDesc(&d);
+		if (d.ByteWidth < (s.first + 25) * 16 || FAILED(ctx->Map(s.copy.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+			MvmDebugLog_LinefAlways("worldwarp.probe", "  buffer of %u bytes, first %u: not readable", d.ByteWidth, s.first);
+			continue;
+		}
+		float r[25][4];
+		std::memcpy(r, static_cast<const char*>(m.pData) + size_t(s.first) * 16, sizeof(r));
+		ctx->Unmap(s.copy.Get(), 0);
+		// The game's own formula, once with the registers as columns and once as rows.
+		float columns[16], rows[16];
+		for (int i = 0; i < 4; ++i)
+			for (int j = 0; j < 4; ++j) { columns[i * 4 + j] = r[j][i]; rows[i * 4 + j] = r[i][j]; }
+		double eyeColumns[3] = {}, eyeRows[3] = {};
+		const bool haveColumns = CameraFromWorldToClip(columns, eyeColumns), haveRows = CameraFromWorldToClip(rows, eyeRows);
+		for (int i = 0; i < 3; ++i) { eyeColumns[i] -= r[24][i]; eyeRows[i] -= r[24][i]; }
+		// A point 512 units ahead: its place on screen by the draw's constants and by the engine's matrix.
+		const float* e = s.worldToClip;
+		const float length = std::sqrt(e[12] * e[12] + e[13] * e[13] + e[14] * e[14]);
+		const float k = length > 1e-6f ? 512.0f / length : 0.0f;
+		const float p[3] = { s.warp.camera[0] + e[12] * k + 40.0f, s.warp.camera[1] + e[13] * k, s.warp.camera[2] + e[14] * k + 20.0f };
+		const auto screen = [&](const float* a, const float* offset, float out[2]) {
+			float c[4];
+			for (int i = 0; i < 4; ++i)
+				c[i] = a[i * 4] * (p[0] + offset[0]) + a[i * 4 + 1] * (p[1] + offset[1]) + a[i * 4 + 2] * (p[2] + offset[2]) + a[i * 4 + 3];
+			out[0] = (c[0] / c[3] * 0.5f + 0.5f) * s.vp.Width;
+			out[1] = (0.5f - c[1] / c[3] * 0.5f) * s.vp.Height;
+		};
+		const float none[3] = {};
+		float byDraw[2], byEngine[2];
+		screen(columns, r[24], byDraw);
+		screen(e, none, byEngine);
+		MvmDebugLog_LinefAlways("worldwarp.probe",
+			"  draws=%u depth=%.2f-%.2f size=%.0fx%.0f first=%u count=%u bytes=%u skyScale=%.0f | engine eye (%.1f %.1f %.1f), by columns%s (%.1f %.1f %.1f), by rows%s (%.1f %.1f %.1f)"
+			" | point (%.0f %.0f %.0f) at pixel %.1f %.1f, engine %.1f %.1f | offset (%.1f %.1f %.1f %.1f) | %s",
+			s.draws, s.vp.MinDepth, s.vp.MaxDepth, s.vp.Width, s.vp.Height, s.first, s.count, d.ByteWidth, s.warp.skyScale,
+			s.warp.camera[0], s.warp.camera[1], s.warp.camera[2], haveColumns ? "" : " none", eyeColumns[0], eyeColumns[1], eyeColumns[2],
+			haveRows ? "" : " none", eyeRows[0], eyeRows[1], eyeRows[2], p[0], p[1], p[2], byDraw[0], byDraw[1], byEngine[0], byEngine[1],
+			r[24][0], r[24][1], r[24][2], r[24][3], s.shader[0] ? s.shader : "unnamed");
 	}
-	ctx->CopyResource(g_gpu.depthCopy.Get(), tex.Get());
-	return true;
-}
-
-void UploadVsWarpConstants(ID3D11DeviceContext* ctx, double demoTime) {
-	if (!ctx || !g_gpu.vsWarpCb) return;
-	const Settings s = WorldWarp_Get();
-	VsWarpConstants vcb{};
-	vcb.modeTime[0] = (float)(int)s.mode;
-	vcb.modeTime[1] = (float)demoTime;
-	vcb.modeTime[2] = s.useSceneOrigin ? 1.0f : 0.0f;
-	vcb.modeTime[3] = WorldWarp_WantsVertexWarp() ? 1.0f : 0.0f;
-	vcb.originPos[0] = s.origin[0]; vcb.originPos[1] = s.origin[1]; vcb.originPos[2] = s.origin[2];
-	vcb.originPos[3] = g_reversedZ.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
-	vcb.horizonParams[0] = s.horizonBend; vcb.horizonParams[1] = s.horizonFlatRadius; vcb.horizonParams[2] = s.horizonCurve;
-	vcb.waveParams[0] = s.waveHeight; vcb.waveParams[1] = s.waveLength;
-	vcb.waveParams[2] = s.waveSpeed; vcb.waveParams[3] = s.waveDirection * kDegToRad;
-	vcb.waveExtra[0] = s.waveRadial ? 1.0f : 0.0f; vcb.waveExtra[1] = s.waveFlatRadius;
-	vcb.foldParams[0] = s.foldAngle * kDegToRad; vcb.foldParams[1] = s.foldAxisYaw * kDegToRad;
-	vcb.foldParams[2] = s.foldOffset; vcb.foldParams[3] = s.foldSoftness;
-	vcb.foldExtra[0] = s.foldFlipSide ? 1.0f : 0.0f;
-	ctx->UpdateSubresource(g_gpu.vsWarpCb.Get(), 0, nullptr, &vcb, 0, 0);
-	g_uploadedGen.store(WorldWarp_SettingsGeneration(), std::memory_order_release);
-	g_uploadedDemoTime.store(demoTime, std::memory_order_release);
 }
 
 } // namespace
 
-bool CreatingShader() {
-	return g_creatingWarpShader;
+// ---- shaders ---------------------------------------------------------------------------------------
+
+bool CreatingShader() { return g_creatingShader; }
+
+void EnsureWorker() {
+	std::lock_guard<std::mutex> lock(g_workerLock);
+	if (g_worker.joinable() || !g_device) return;
+	if (g_device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) {
+		MvmDebugLog_LinefAlways("worldwarp", "single-threaded D3D11 device: no background shader work, World Effects stay off");
+		return;
+	}
+	g_worker = std::thread(WorkerMain, g_device);
+	g_workerRunning.store(true, std::memory_order_release);
+	std::vector<std::shared_ptr<Program>> known;
+	{
+		std::lock_guard<std::mutex> programs(g_programLock);
+		for (const auto& entry : g_programs)
+			if (auto p = entry.second.lock()) known.push_back(std::move(p));
+	}
+	for (const auto& p : known) {
+		State expected = State::New;
+		if (p->state.compare_exchange_strong(expected, State::Queued)) Queue(p, false, false);
+	}
 }
 
 void NoteVertexShader(ID3D11VertexShader* shader, const void* bytecode, size_t bytes) {
-	if (!shader || !bytecode || bytes < 64 || g_creatingWarpShader)
-		return;
-	// Sub-microsecond reject for 2D UI, post-process, and non-world shaders.
-	if (!HasBytes(bytecode, bytes, "PerViewConstantBuffer_t") || !HasBytes(bytecode, bytes, "g_matWorldToProjection"))
-		return;
-	static HMODULE compiler = Environment::EnvironmentShaderCompiler();
-	using ReflectFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, REFIID, void**);
-	auto reflect = compiler ? reinterpret_cast<ReflectFn>(GetProcAddress(compiler, "D3DReflect")) : nullptr;
-	if (!reflect) return;
-
-	ComPtr<ID3D11ShaderReflection> r;
-	if (FAILED(reflect(bytecode, bytes, __uuidof(ID3D11ShaderReflection), &r)) || !r)
-		return;
-	const char* cbName = "PerViewConstantBuffer_t";
-	auto* cb = r->GetConstantBufferByName(cbName);
-	D3D11_SHADER_INPUT_BIND_DESC bind{};
-	if (!cb || FAILED(r->GetResourceBindingDescByName(cbName, &bind))
-		|| bind.Type != D3D_SIT_CBUFFER || bind.BindPoint >= WorldWarpDxbc::kWarpConstantSlot)
-		return;
-	D3D11_SHADER_VARIABLE_DESC w2p{};
-	if (FAILED(cb->GetVariableByName("g_matWorldToProjection")->GetDesc(&w2p))
-		|| w2p.StartOffset != 0 || w2p.Size != 64)
-		return;
-	D3D11_SHADER_VARIABLE_DESC p2w{};
-	if (SUCCEEDED(cb->GetVariableByName("g_matProjectionToWorld")->GetDesc(&p2w))
-		&& (p2w.StartOffset != 64 || p2w.Size != 64))
-		return;
-
-	auto* tracker = new TrackedVs();
-	tracker->perViewSlot = bind.BindPoint;
-	tracker->bytecode.assign(static_cast<const uint8_t*>(bytecode), static_cast<const uint8_t*>(bytecode) + bytes);
-	if (SUCCEEDED(shader->SetPrivateDataInterface(kWarpVsGuid, tracker)))
-		g_vsTrackedCount.fetch_add(1, std::memory_order_relaxed);
-	tracker->Release();
-}
-
-void UpdateFrameConstants(ID3D11DeviceContext* immediate, double demoTime, UINT sceneW, UINT sceneH) {
-	if (sceneW >= 256 && sceneH >= 256) {
-		g_sceneW.store(sceneW, std::memory_order_relaxed);
-		g_sceneH.store(sceneH, std::memory_order_relaxed);
-	}
-	if (WorldWarp_WantsVertexWarp() && immediate && g_gpu.vsWarpCb) {
-		UploadVsWarpConstants(immediate, demoTime);
-	}
-}
-
-void GetVertexWarpStats(uint32_t& outTracked, uint32_t& outPatched, uint32_t& outLastFrameDraws) {
-	outTracked = g_vsTrackedCount.load(std::memory_order_relaxed);
-	outPatched = g_vsPatchedCount.load(std::memory_order_relaxed);
-	outLastFrameDraws = g_vsDrawsLastFrame.load(std::memory_order_relaxed);
-}
-
-void DrawScope::Enter(ID3D11DeviceContext* ctx) noexcept {
-	if (!ctx || !g_gpu.device || !g_gpu.vsWarpCb) return;
-
-	// Only warp main-camera 3D passes (skip viewmodel MaxDepth == 0.1, CSM shadow atlases,
-	// downsampled post-process passes, and 2D UI with no DSV).
-	D3D11_VIEWPORT vp{};
-	UINT vpCount = 1;
-	ctx->RSGetViewports(&vpCount, &vp);
-	if (vpCount == 0 || vp.Width < 256.0f || vp.Height < 256.0f || vp.MaxDepth < 0.5f)
-		return;
-	const UINT sw = g_sceneW.load(std::memory_order_relaxed);
-	const UINT sh = g_sceneH.load(std::memory_order_relaxed);
-	if (sw >= 256 && sh >= 256 && ((UINT)vp.Width != sw || (UINT)vp.Height != sh))
-		return;
-
-	ComPtr<ID3D11RenderTargetView> rtv0;
-	ComPtr<ID3D11DepthStencilView> dsv;
-	ctx->OMGetRenderTargets(1, &rtv0, &dsv);
-	if (!dsv) return;
-	const bool hasRtv = rtv0 != nullptr;
-
-	ID3D11VertexShader* origVs = nullptr;
-	ctx->VSGetShader(&origVs, nullptr, nullptr);
-	if (!origVs) return;
-
-	IUnknown* unk = nullptr;
-	UINT unkSize = sizeof(unk);
-	if (FAILED(origVs->GetPrivateData(kWarpVsGuid, &unkSize, &unk)) || !unk) {
-		origVs->Release();
-		return;
-	}
-	auto* tracker = static_cast<TrackedVs*>(unk);
-
-	ID3D11VertexShader* patchedVs = nullptr;
+	if (!shader || !bytecode || bytes < 64 || g_creatingShader) return;
+	if (!HasBytes(bytecode, bytes, "PerViewConstantBuffer_t") || !HasBytes(bytecode, bytes, "g_matWorldToProjection")) return;
+	const auto* raw = static_cast<const uint8_t*>(bytecode);
+	std::string key(reinterpret_cast<const char*>(raw + 4), 16); // the container's digest
+	key.append(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
+	std::shared_ptr<Program> program;
 	{
-		std::lock_guard<std::mutex> lk(tracker->mx);
-		if (!tracker->tried) {
-			std::shared_ptr<const Blobs> b;
-			{ std::lock_guard<std::mutex> bl(g_blobLock); b = g_blobs; }
-			if (b && b->warpSnippet.valid) {
-				tracker->tried = true;
-				std::vector<uint8_t> patchedDxbc;
-				if (WorldWarpDxbc::PatchVertexShaderDxbc(
-					tracker->bytecode.data(), tracker->bytecode.size(),
-					tracker->perViewSlot, b->warpSnippet, patchedDxbc)) {
-					g_creatingWarpShader = true;
-					const HRESULT hr = g_gpu.device->CreateVertexShader(
-						patchedDxbc.data(), patchedDxbc.size(), nullptr, &tracker->patched);
-					g_creatingWarpShader = false;
-					if (SUCCEEDED(hr) && tracker->patched)
-						g_vsPatchedCount.fetch_add(1, std::memory_order_relaxed);
-				}
-				std::vector<uint8_t>().swap(tracker->bytecode);
-			}
-		}
-		patchedVs = tracker->patched.Get();
-	}
-	tracker->Release();
-
-	if (!patchedVs) {
-		origVs->Release();
-		return;
-	}
-
-	ID3D11DepthStencilState* origDss = nullptr;
-	UINT origStencilRef = 0;
-	bool swappedDss = false;
-	ctx->OMGetDepthStencilState(&origDss, &origStencilRef);
-	D3D11_DEPTH_STENCIL_DESC dsd{};
-	if (origDss) {
-		origDss->GetDesc(&dsd);
-		if (dsd.DepthEnable && dsd.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL) {
-			if (dsd.DepthFunc == D3D11_COMPARISON_LESS || dsd.DepthFunc == D3D11_COMPARISON_LESS_EQUAL)
-				g_reversedZ.store(false, std::memory_order_relaxed);
-			else if (dsd.DepthFunc == D3D11_COMPARISON_GREATER || dsd.DepthFunc == D3D11_COMPARISON_GREATER_EQUAL)
-				g_reversedZ.store(true, std::memory_order_relaxed);
+		std::lock_guard<std::mutex> lock(g_programLock);
+		auto& entry = g_programs[key];
+		program = entry.lock();
+		if (!program) {
+			program = std::make_shared<Program>();
+			program->code.assign(raw, raw + bytes);
+			entry = program;
 		}
 	}
-
-	// CS2's Depth-Only Pre-Pass (rtv=0, DepthWrite=ALL) writes depth that can diverge from
-	// Forward Color Pass shaders under non-linear 3D vertex warping, causing solid black areas
-	// where the color pass fails Early-Z. Bypass tracked depth-only pre-pass draws while vertex
-	// warping is active and let opaque Forward Color Pass draws write their own exact warped
-	// depth directly into the Z-buffer in a single pass.
-	if (!hasRtv && origDss && dsd.DepthEnable && dsd.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL
-		&& dsd.DepthFunc != D3D11_COMPARISON_NEVER) {
-		origDss->Release();
-		origVs->Release();
-		m_skip = true;
-		return;
-	}
-
-	const bool revZ = g_reversedZ.load(std::memory_order_relaxed);
-	const bool isDepthEq = origDss && dsd.DepthEnable && dsd.DepthFunc == D3D11_COMPARISON_EQUAL;
-	bool promoteDepthWrite = false;
-	if (hasRtv && origDss && dsd.DepthEnable && dsd.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO) {
-		ComPtr<ID3D11PixelShader> ps;
-		ctx->PSGetShader(&ps, nullptr, nullptr);
-		if (ps) {
-			ComPtr<ID3D11BlendState> bs;
-			float bf[4] = {}; UINT sm = 0;
-			ctx->OMGetBlendState(&bs, bf, &sm);
-			if (!bs) {
-				promoteDepthWrite = true;
-			} else {
-				D3D11_BLEND_DESC bd{};
-				bs->GetDesc(&bd);
-				promoteDepthWrite = !bd.RenderTarget[0].BlendEnable
-					&& ((bd.RenderTarget[0].RenderTargetWriteMask & 0x7u) != 0);
-			}
-		}
-	}
-
-	if ((promoteDepthWrite || isDepthEq) && origDss) {
-		if (auto* relaxed = GetRelaxedDepthStencil(origDss, dsd, revZ, promoteDepthWrite)) {
-			ctx->OMSetDepthStencilState(relaxed, origStencilRef);
-			swappedDss = true;
-		}
-	}
-	if (!swappedDss && origDss) {
-		origDss->Release();
-		origDss = nullptr;
-	}
-
-	// Ensure cb13 holds the latest settings even on the first frame after a preset change.
-	if (ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE
-		&& g_uploadedGen.load(std::memory_order_acquire) != WorldWarp_SettingsGeneration()) {
-		UploadVsWarpConstants(ctx, g_uploadedDemoTime.load(std::memory_order_relaxed));
-	}
-
-	ID3D11Buffer* origCb13 = nullptr;
-	ctx->VSGetConstantBuffers(WorldWarpDxbc::kWarpConstantSlot, 1, &origCb13);
-	ID3D11Buffer* warpCb = g_gpu.vsWarpCb.Get();
-	ctx->VSSetShader(patchedVs, nullptr, 0);
-	ctx->VSSetConstantBuffers(WorldWarpDxbc::kWarpConstantSlot, 1, &warpCb);
-
-	m_ctx = ctx;
-	m_origVs = origVs;
-	m_origCb13 = origCb13;
-	m_origDss = origDss;
-	m_origStencilRef = origStencilRef;
-	m_swappedDss = swappedDss;
-	m_active = true;
-	g_vsDrawsThisFrame.fetch_add(1, std::memory_order_relaxed);
-}
-
-void DrawScope::Exit() noexcept {
-	m_ctx->VSSetShader(m_origVs, nullptr, 0);
-	m_ctx->VSSetConstantBuffers(WorldWarpDxbc::kWarpConstantSlot, 1, &m_origCb13);
-	if (m_swappedDss)
-		m_ctx->OMSetDepthStencilState(m_origDss, m_origStencilRef);
-	if (m_origVs) m_origVs->Release();
-	if (m_origCb13) m_origCb13->Release();
-	if (m_origDss) m_origDss->Release();
-	m_ctx = nullptr;
-	m_origVs = nullptr;
-	m_origCb13 = nullptr;
-	m_origDss = nullptr;
-	m_origStencilRef = 0;
-	m_swappedDss = false;
-	m_active = false;
+	auto* tracked = new TrackedVs();
+	tracked->program = program;
+	shader->SetPrivateDataInterface(kProgramGuid, tracked);
+	tracked->Release();
+	State expected = State::New;
+	if (g_workerRunning.load(std::memory_order_acquire) && program->state.compare_exchange_strong(expected, State::Queued))
+		Queue(program, false, false);
 }
 
 void BeginDevice(ID3D11Device* device) {
 	EndDevice();
-	if (!device) return;
-	g_gpu.device = device;
-	g_gpu.failed = false;
-	device->CreateDeferredContext(0, &g_gpu.ctx);
 	{
-		RenderPrivateTextureScope priv;
-		D3D11_BUFFER_DESC cbd{};
-		cbd.ByteWidth = sizeof(VsWarpConstants);
-		cbd.Usage = D3D11_USAGE_DEFAULT;
-		cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-		device->CreateBuffer(&cbd, nullptr, &g_gpu.vsWarpCb);
+		std::lock_guard<std::mutex> lock(g_workerLock);
+		g_device = device;
 	}
-	if (!g_compileStarted.exchange(true)) {
-		g_compiler = std::thread(CompileAll);
-		g_compiler.detach();
-	}
+	if (WorldWarp_Active()) EnsureWorker();
 }
 
 void EndDevice() {
 	{
-		std::lock_guard<std::mutex> lk(g_stateCacheLock);
-		for (int i = 0; i < 4; ++i)
-			g_dssRelaxedCache[i].clear();
+		std::lock_guard<std::mutex> lock(g_workerLock);
+		{
+			std::lock_guard<std::mutex> jobs(g_jobLock);
+			g_stopWorker = true;
+			g_urgentJobs.clear();
+			g_jobs.clear();
+		}
+		g_jobSignal.notify_all();
+		g_workerRunning.store(false, std::memory_order_release);
+		if (g_worker.joinable()) g_worker.join();
+		g_stopWorker = false;
+		g_device.Reset();
 	}
+	g_bendActive.store(false, std::memory_order_release);
+	g_showing = false;
+	g_frame = {};
+	{
+		std::lock_guard<std::mutex> lock(g_programLock);
+		for (auto it = g_programs.begin(); it != g_programs.end();) {
+			auto p = it->second.lock();
+			if (!p) { it = g_programs.erase(it); continue; }
+			p->state.store(State::New);
+			p->urgent.store(false);
+			p->stripState.store(Strip::None);
+			p->layout = nullptr;
+			p->strip = nullptr;
+			++it;
+		}
+	}
+	g_layouts.clear();
+	g_strips.clear();
+	g_probe.clear();
+	g_probing = false;
+	for (auto& picture : g_pictures) picture.Reset();
 	g_gpu = {};
-	g_uploadedGen.store(0, std::memory_order_relaxed);
+	for (auto* c : { &g_countReady, &g_countUnusable, &g_countLayouts, &g_countNoPair, &g_countStrips }) c->store(0);
+	g_bendFailed.store(false);
 }
 
-void PublishCubemap(ID3D11DeviceContext* immediate) {
-	if (!immediate || !g_gpu.cubeArray || !g_gpu.cubeShow) return;
-	immediate->CopyResource(g_gpu.cubeShow.Get(), g_gpu.cubeArray.Get());
-	g_gpu.cubeShown = true;
+// ---- frame -----------------------------------------------------------------------------------------
+
+bool HasFrame() noexcept { return g_bendActive.load(std::memory_order_relaxed); }
+
+void SetFrame(const FrameInput& frame) {
+	const bool wasBent = g_frame.bend;
+	g_count.deferred = g_deferredDraws.exchange(0, std::memory_order_relaxed);
+	const Counters last = g_count;
+	g_count = {};
+	g_warmedThisFrame = 0;
+	g_frame = frame;
+	if (!frame.bend || !wasBent) {
+		g_showing = false;
+		g_warmFrames = 0;
+	} else if (!g_showing) {
+		++g_warmFrames;
+		if ((last.world > 0 && last.pending == 0) || g_warmFrames > kMaxWarmFrames) {
+			g_showing = true;
+			MvmDebugLog_LinefAlways("worldwarp", "bend shown after %d frames (%u draws, %u still pending)", g_warmFrames, last.world, last.pending);
+		}
+	}
+	const bool active = frame.bend && !g_bendFailed.load(std::memory_order_acquire) && UploadWarp(frame);
+	g_bendActive.store(active, std::memory_order_relaxed);
+	if (!g_probe.empty() && ++g_probeAge >= 4 && g_device) {
+		ComPtr<ID3D11DeviceContext> ctx;
+		g_device->GetImmediateContext(&ctx);
+		ReportProbe(ctx.Get());
+		g_probe.clear();
+	}
+	g_probing = active && g_showing && g_probe.empty() && g_probeRequested.exchange(false, std::memory_order_relaxed);
+	if (g_probing) g_probeAge = 0;
+	{
+		std::lock_guard<std::mutex> lock(g_reportLock);
+		g_lastCount = last;
+		g_lastShowing = g_showing;
+		g_lastWorld = frame.world;
+	}
+	if (MvmDebugLog_Active() && frame.bend) {
+		static ULONGLONG s_last = 0;
+		const ULONGLONG now = GetTickCount64();
+		if (now - s_last >= 2000) {
+			s_last = now;
+			MvmDebugLog_Linef("worldwarp", "%s", DescribeRenderer().c_str());
+		}
+	}
 }
 
-void CaptureCubemapFace(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
-	int faceIndex, const float* projectionMatrix) {
-	if (!immediate || !target || !g_gpu.device || faceIndex < 0 || faceIndex >= 6) return;
-	ComPtr<ID3D11Resource> res; target->GetResource(&res);
-	ComPtr<ID3D11Texture2D> src; if (!res || FAILED(res.As(&src))) return;
-	D3D11_TEXTURE2D_DESC d{}; src->GetDesc(&d);
-	D3D11_RENDER_TARGET_VIEW_DESC rtvd{}; target->GetDesc(&rtvd);
-	const DXGI_FORMAT typed = TypedColorFormat(rtvd.Format != DXGI_FORMAT_UNKNOWN ? rtvd.Format : d.Format);
-	if (!g_gpu.cubeArray || g_gpu.cubeW != d.Width || g_gpu.cubeH != d.Height || g_gpu.cubeFmt != typed) {
-		RenderPrivateTextureScope priv;
-		g_gpu.cubeArray.Reset(); g_gpu.cubeSrv.Reset();
-		g_gpu.cubeShow.Reset(); g_gpu.cubeShowSrv.Reset(); g_gpu.cubeShown = false;
-		D3D11_TEXTURE2D_DESC td{};
-		td.Width = d.Width; td.Height = d.Height; td.MipLevels = 1; td.ArraySize = 6;
-		td.Format = typed; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
-		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-		D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
-		sd.Format = typed; sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-		sd.Texture2DArray.MipLevels = 1; sd.Texture2DArray.ArraySize = 6;
-		if (FAILED(g_gpu.device->CreateTexture2D(&td, nullptr, &g_gpu.cubeArray))
-			|| FAILED(g_gpu.device->CreateShaderResourceView(g_gpu.cubeArray.Get(), &sd, &g_gpu.cubeSrv))
-			|| FAILED(g_gpu.device->CreateTexture2D(&td, nullptr, &g_gpu.cubeShow))
-			|| FAILED(g_gpu.device->CreateShaderResourceView(g_gpu.cubeShow.Get(), &sd, &g_gpu.cubeShowSrv))) {
-			g_gpu.cubeArray.Reset(); g_gpu.cubeSrv.Reset(); g_gpu.cubeShow.Reset(); g_gpu.cubeShowSrv.Reset();
+void RequestProbe() { g_probeRequested.store(true, std::memory_order_relaxed); }
+
+std::string DescribeRenderer() {
+	Counters c;
+	bool showing;
+	WarpConstants w;
+	{
+		std::lock_guard<std::mutex> lock(g_reportLock);
+		c = g_lastCount;
+		showing = g_lastShowing;
+		w = g_lastWorld;
+	}
+	char text[1024];
+	std::snprintf(text, sizeof(text),
+		"shown=%d world=%u sky=%u strips=%u patches=%u | pending=%u dropped=%u untracked=%u stay=%u otherSize=%u noDepth=%u deferred=%u"
+		" | shaders bend=%u stay=%u signatures=%u noPair=%u strips=%u failed=%d | scene=%.0fx%.0f mode=%.0f ride=%.0f camera=(%.1f %.1f %.1f) anchor=(%.1f %.1f %.1f)",
+		showing ? 1 : 0, c.world, c.sky, c.strips, c.patches, c.pending, c.dropped, c.untracked, c.unusable, c.foreignSize, c.noDepth, c.deferred,
+		g_countReady.load(), g_countUnusable.load(), g_countLayouts.load(), g_countNoPair.load(), g_countStrips.load(),
+		g_bendFailed.load() ? 1 : 0, g_worldViewport.width, g_worldViewport.height,
+		w.mode, w.ride, w.camera[0], w.camera[1], w.camera[2], w.anchor[0], w.anchor[1], w.anchor[2]);
+	return text;
+}
+
+// ---- the bend, draw by draw ------------------------------------------------------------------------
+
+void DrawScope::Enter(ID3D11DeviceContext* ctx) noexcept {
+	if (!ctx) return;
+	if (ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+		g_deferredDraws.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	if (g_showing && g_frame.world.mode < 0.5f) return; // a bend of zero
+
+	// The world and the 3D skybox have depth ranges of their own; the arms and weapon, shadow maps and
+	// the interface are outside both.
+	D3D11_VIEWPORT vp{};
+	UINT count = 1;
+	ctx->RSGetViewports(&count, &vp);
+	if (count == 0) return;
+	const bool sky = vp.MinDepth >= 0.9f;
+	if (!sky && !IsWorldDepthBand(vp.MinDepth, vp.MaxDepth)) return;
+	if (sky && !g_frame.skyFollows) return;
+
+	ComPtr<ID3D11VertexShader> vs;
+	ctx->VSGetShader(&vs, nullptr, nullptr);
+	if (!vs) return;
+	IUnknown* tag = nullptr;
+	UINT size = sizeof(tag);
+	if (FAILED(vs->GetPrivateData(kProgramGuid, &size, &tag)) || !tag) { ++g_count.untracked; return; }
+	const std::shared_ptr<Program> program = static_cast<TrackedVs*>(tag)->program;
+	tag->Release();
+	Program& p = *program;
+	const State state = p.state.load(std::memory_order_acquire);
+	if (state == State::Unusable) { ++g_count.unusable; return; }
+
+	if (!IsSceneSize(vp)) { ++g_count.foreignSize; return; }
+	ComPtr<ID3D11RenderTargetView> target;
+	ComPtr<ID3D11DepthStencilView> depthView;
+	ctx->OMGetRenderTargets(1, &target, &depthView);
+	if (!depthView) { ++g_count.noDepth; return; }
+
+	// Not ready yet. Before the bend is shown the draw stays as it is and the bend waits for it; after,
+	// one object missing for a moment is better than one standing where the world no longer is.
+	const auto pending = [&] {
+		++g_count.pending;
+		if (g_showing) { ++g_count.dropped; m_skip = true; }
+	};
+	if (state != State::Ready) {
+		if (!p.urgent.exchange(true)) {
+			State expected = State::New;
+			p.state.compare_exchange_strong(expected, State::Queued);
+			Queue(program, false, true);
+		}
+		pending();
+		return;
+	}
+
+	D3D11_DEPTH_STENCIL_DESC depth{};
+	ComPtr<ID3D11DepthStencilState> depthState;
+	UINT stencilRef = 0;
+	const uint32_t flags = g_frame.flags;
+	const bool plainDepth = (flags & kFlagPrepass) && (flags & kFlagExactDepth);
+	if (g_showing && !plainDepth) {
+		ctx->OMGetDepthStencilState(&depthState, &stencilRef);
+		if (depthState) depthState->GetDesc(&depth);
+		if (!(flags & kFlagPrepass) && !target && depth.DepthEnable && depth.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL) {
+			m_skip = true;
 			return;
 		}
-		g_gpu.cubeW = d.Width; g_gpu.cubeH = d.Height; g_gpu.cubeFmt = typed;
 	}
-	if (d.SampleDesc.Count > 1) {
-		if (!EnsureColorCopy(immediate, src.Get(), typed)) return;
-		immediate->CopySubresourceRegion(g_gpu.cubeArray.Get(), faceIndex, 0, 0, 0, g_gpu.colorCopy.Get(), 0, nullptr);
+
+	ComPtr<ID3D11HullShader> hull;
+	ComPtr<ID3D11DomainShader> domain;
+	ComPtr<ID3D11GeometryShader> geometry;
+	ctx->HSGetShader(&hull, nullptr, nullptr);
+	ctx->DSGetShader(&domain, nullptr, nullptr);
+	ctx->GSGetShader(&geometry, nullptr, nullptr);
+	if (hull || domain || geometry) { ++g_count.unusable; return; }
+
+	D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+	ctx->IAGetPrimitiveTopology(&topology);
+	const bool tessellate = topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && p.layout && (flags & kFlagTessellate);
+	if (tessellate) {
+		if (!p.layout->warm) {
+			if (!g_showing) {
+				++g_count.pending;
+				if (g_warmedThisFrame >= kWarmPerFrame) return;
+				++g_warmedThisFrame;
+			}
+			p.layout->warm = true;
+		}
 	} else {
-		immediate->CopySubresourceRegion(g_gpu.cubeArray.Get(), faceIndex, 0, 0, 0, src.Get(), 0, nullptr);
+		const Strip strip = p.stripState.load(std::memory_order_acquire);
+		if (strip != Strip::Done) {
+			if (strip == Strip::None) {
+				p.stripState.store(Strip::Queued, std::memory_order_relaxed);
+				Queue(program, true, true);
+			}
+			pending();
+			return;
+		}
+		if (!p.strip) { ++g_count.unusable; return; }
 	}
-	if (projectionMatrix) {
-		const float p00 = std::fabs(projectionMatrix[0]);
-		const float p11 = std::fabs(projectionMatrix[5]);
-		if (p00 > 0.05f && p11 > 0.05f) {
-			g_gpu.tanHalfX = 1.0f / p00;
-			g_gpu.tanHalfY = 1.0f / p11;
+
+	const bool equal = depthState && depth.DepthEnable && depth.DepthFunc == D3D11_COMPARISON_EQUAL;
+	ID3D11Buffer* const warp = g_gpu.warp[!g_showing ? kCbIdentity : sky ? kCbSky : equal ? kCbPulled : kCbWorld].Get();
+	if (g_probing) ProbeDraw(ctx, vs.Get(), p.viewSlot, vp, sky);
+	m_ctx = ctx;
+	m_tessellated = tessellate;
+	if ((flags & kFlagPicture) && g_showing && target && p.layout && p.layout->picture) {
+		ctx->PSGetShader(&m_ps, nullptr, nullptr);
+		ctx->PSGetConstantBuffers(kViewSlot, 2, m_psCb);
+		ComPtr<ID3D11Buffer> view;
+		ctx->VSGetConstantBuffers(p.viewSlot, 1, &view); // the whole buffer: right only for first == 0, see the probe
+		ID3D11Buffer* const both[2] = { view.Get(), warp };
+		ctx->PSSetConstantBuffers(kViewSlot, 2, both);
+		ctx->PSSetShader(p.layout->picture, nullptr, 0);
+		m_painted = true;
+	}
+	if (tessellate) {
+		m_topology = topology;
+		BindView(ctx, p.viewSlot, warp);
+		ctx->HSSetShader(p.layout->hull.Get(), nullptr, 0);
+		ctx->DSSetShader(p.layout->domain.Get(), nullptr, 0);
+		ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+		++g_count.patches;
+	} else {
+		ctx->VSGetConstantBuffers(kWarpSlot, 1, &m_vsCb);
+		ctx->VSSetConstantBuffers(kWarpSlot, 1, &warp);
+		ctx->VSSetShader(p.strip, nullptr, 0);
+		m_vs = vs.Detach();
+		++g_count.strips;
+	}
+	if (equal) {
+		if (auto* relaxed = DepthVariant(depth, !(flags & kFlagPrepass))) {
+			ctx->OMSetDepthStencilState(relaxed, stencilRef);
+			m_depth = depthState.Detach();
+			m_stencilRef = stencilRef;
+			m_depthSwapped = true;
 		}
 	}
+	if (g_showing && (flags & kFlagBackfaces)) {
+		ComPtr<ID3D11RasterizerState> raster;
+		ctx->RSGetState(&raster);
+		D3D11_RASTERIZER_DESC d{ D3D11_FILL_SOLID, D3D11_CULL_BACK, FALSE, 0, 0.0f, 0.0f, TRUE, FALSE, FALSE, FALSE };
+		if (raster) raster->GetDesc(&d);
+		if (d.CullMode != D3D11_CULL_NONE) {
+			if (auto* both = TwoSided(d)) {
+				ctx->RSSetState(both);
+				m_raster = raster.Detach();
+				m_rasterSwapped = true;
+			}
+		}
+	}
+	++(sky ? g_count.sky : g_count.world);
 }
 
-bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
-	ID3D11DepthStencilView* depth, const float* worldToClip, const float* projection,
-	const float camera[3], float depthMin, float depthMax, double demoTime) {
-	const Settings s = WorldWarp_Get();
-	if (s.mode == Mode::Off || !immediate || !target)
-		return false;
-
-	ComPtr<ID3D11Resource> res; target->GetResource(&res);
-	ComPtr<ID3D11Texture2D> src; if (!res || FAILED(res.As(&src))) return false;
-	D3D11_TEXTURE2D_DESC srcDesc{}; src->GetDesc(&srcDesc);
-	UpdateFrameConstants(immediate, demoTime, srcDesc.Width, srcDesc.Height);
-
-	// For Inception / Rolling Horizon / World Wave / World Fold: if CS2's 3D world vertex shaders
-	// were already deformed natively in DrawScope this frame, skip the 2D post-process mesh so
-	// there is zero pixel stretching and zero disocclusion curtains.
-	if (s.mode != Mode::LittlePlanet) {
-		const uint32_t draws = g_vsDrawsThisFrame.exchange(0, std::memory_order_acq_rel);
-		g_vsDrawsLastFrame.store(draws, std::memory_order_relaxed);
-		if (draws > 0)
-			return true;
-	}
-
-	if (!g_gpu.ctx || !EnsureShaders())
-		return false;
-
-	D3D11_RENDER_TARGET_VIEW_DESC rtvd{}; target->GetDesc(&rtvd);
-	if (!EnsureColorCopy(g_gpu.ctx.Get(), src.Get(), rtvd.Format)) return false;
-
-	bool isMsaa = false;
-	UINT dw = g_gpu.colorW, dh = g_gpu.colorH;
-	const bool needDepth = (s.mode != Mode::LittlePlanet);
-	if (needDepth && !EnsureDepthCopy(g_gpu.ctx.Get(), depth, isMsaa, dw, dh)) {
-		ComPtr<ID3D11CommandList> drop; g_gpu.ctx->FinishCommandList(FALSE, &drop);
-		return false;
-	}
-
-	Environment::Matrix vp{}, inv{};
-	bool reversed = false;
-	if (worldToClip) {
-		std::memcpy(vp.data(), worldToClip, sizeof(float) * 16);
-		Environment::Inverse(vp, inv);
-	}
-	if (projection) reversed = projection[10] < 0.0f;
-
-	const bool cubeReady = g_gpu.cubeShown;
-
-	Constants cb{};
-	std::memcpy(cb.viewProj, vp.data(), sizeof(float) * 16);
-	std::memcpy(cb.invViewProj, inv.data(), sizeof(float) * 16);
-	cb.dims[0] = (float)g_gpu.colorW; cb.dims[1] = (float)g_gpu.colorH;
-	const DepthExtent used = UsedDepthExtent(dw, dh, g_worldViewport);
-	cb.dims[2] = used.width; cb.dims[3] = used.height;
-	cb.depthInfo[0] = depthMin; cb.depthInfo[1] = depthMax;
-	cb.depthInfo[2] = reversed ? 1.0f : 0.0f; cb.depthInfo[3] = (float)(int)s.mode;
-	cb.cameraTime[0] = camera ? camera[0] : 0.0f;
-	cb.cameraTime[1] = camera ? camera[1] : 0.0f;
-	cb.cameraTime[2] = camera ? camera[2] : 0.0f;
-	cb.cameraTime[3] = (float)demoTime;
-	cb.originFlags[0] = s.origin[0]; cb.originFlags[1] = s.origin[1]; cb.originFlags[2] = s.origin[2];
-	cb.originFlags[3] = s.useSceneOrigin ? 1.0f : 0.0f;
-	cb.planetA[0] = s.planetScale; cb.planetA[1] = s.planetSpin * kDegToRad;
-	cb.planetA[2] = s.planetTilt * kDegToRad; cb.planetA[3] = s.planetConformal;
-	cb.planetB[0] = s.planetRimSoftness; cb.planetB[1] = (cubeReady && g_gpu.cubeShowSrv) ? 1.0f : 0.0f;
-	cb.planetB[2] = g_gpu.tanHalfX; cb.planetB[3] = g_gpu.tanHalfY;
-	cb.horizonParams[0] = s.horizonBend; cb.horizonParams[1] = s.horizonFlatRadius; cb.horizonParams[2] = s.horizonCurve;
-	cb.waveParams[0] = s.waveHeight; cb.waveParams[1] = s.waveLength; cb.waveParams[2] = s.waveSpeed; cb.waveParams[3] = s.waveDirection * kDegToRad;
-	cb.waveExtra[0] = s.waveRadial ? 1.0f : 0.0f; cb.waveExtra[1] = s.waveFlatRadius;
-	cb.foldParams[0] = s.foldAngle * kDegToRad; cb.foldParams[1] = s.foldAxisYaw * kDegToRad;
-	cb.foldParams[2] = s.foldOffset; cb.foldParams[3] = s.foldSoftness;
-	cb.foldExtra[0] = s.foldFlipSide ? 1.0f : 0.0f;
-
-	auto* c = g_gpu.ctx.Get();
-	c->UpdateSubresource(g_gpu.cb.Get(), 0, nullptr, &cb, 0, 0);
-
-	D3D11_VIEWPORT vpRect{};
-	vpRect.Width = (float)g_gpu.colorW; vpRect.Height = (float)g_gpu.colorH; vpRect.MaxDepth = 1.0f;
-	c->RSSetViewports(1, &vpRect);
-	c->RSSetState(g_gpu.raster.Get());
-	const float bf[4] = {};
-	c->OMSetBlendState(g_gpu.blendOpaque.Get(), bf, 0xffffffff);
-	c->IASetInputLayout(nullptr);
-	c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-
-	ID3D11Buffer* cbs[1] = { g_gpu.cb.Get() };
-	ID3D11SamplerState* smps[1] = { g_gpu.sampler.Get() };
-	ID3D11ShaderResourceView* srvs[3] = {
-		g_gpu.colorSrv.Get(),
-		needDepth ? g_gpu.depthSrv.Get() : nullptr,
-		(cubeReady && g_gpu.cubeShowSrv) ? g_gpu.cubeShowSrv.Get() : nullptr
-	};
-
-	if (s.mode == Mode::LittlePlanet) {
-		ID3D11RenderTargetView* rts[1] = { target };
-		c->OMSetRenderTargets(1, rts, nullptr);
-		c->OMSetDepthStencilState(g_gpu.dsOff.Get(), 0);
-		c->VSSetShader(g_gpu.screenVS.Get(), nullptr, 0);
-		c->PSSetShader(g_gpu.planetPS.Get(), nullptr, 0);
-		c->PSSetConstantBuffers(0, 1, cbs);
-		c->PSSetSamplers(0, 1, smps);
-		c->PSSetShaderResources(0, 3, srvs);
-		c->Draw(3, 0);
+void DrawScope::Exit() noexcept {
+	if (m_tessellated) {
+		ID3D11Buffer* const none[2] = {};
+		m_ctx->HSSetShader(nullptr, nullptr, 0);
+		m_ctx->DSSetShader(nullptr, nullptr, 0);
+		m_ctx->HSSetConstantBuffers(kViewSlot, 2, none);
+		m_ctx->DSSetConstantBuffers(kViewSlot, 2, none);
+		m_ctx->IASetPrimitiveTopology(m_topology);
 	} else {
-		const int msIdx = isMsaa ? 1 : 0;
-		// Pass 1: clean sky/backdrop fill so disoccluded edges behind folded/lifted buildings show sky.
-		ID3D11RenderTargetView* rts[1] = { target };
-		c->OMSetRenderTargets(1, rts, nullptr);
-		c->OMSetDepthStencilState(g_gpu.dsOff.Get(), 0);
-		c->VSSetShader(g_gpu.screenVS.Get(), nullptr, 0);
-		c->PSSetShader(g_gpu.backdropPS[msIdx].Get(), nullptr, 0);
-		c->PSSetConstantBuffers(0, 1, cbs);
-		c->PSSetSamplers(0, 1, smps);
-		c->PSSetShaderResources(0, 2, srvs);
-		c->Draw(3, 0);
-
-		// Pass 2: Z-buffered 3D depth-reprojected deformed world mesh.
-		c->ClearDepthStencilView(g_gpu.meshZView.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
-		c->OMSetRenderTargets(1, rts, g_gpu.meshZView.Get());
-		c->OMSetDepthStencilState(g_gpu.dsTestWrite.Get(), 0);
-		c->VSSetShader(g_gpu.meshVS[msIdx].Get(), nullptr, 0);
-		c->VSSetConstantBuffers(0, 1, cbs);
-		c->VSSetShaderResources(0, 2, srvs);
-		c->PSSetShader(g_gpu.meshPS.Get(), nullptr, 0);
-		c->PSSetConstantBuffers(0, 1, cbs);
-		c->PSSetSamplers(0, 1, smps);
-		c->PSSetShaderResources(0, 2, srvs);
-		c->Draw(kGridCols * kGridRows * 6, 0);
+		m_ctx->VSSetShader(m_vs, nullptr, 0);
+		m_ctx->VSSetConstantBuffers(kWarpSlot, 1, &m_vsCb);
+		if (m_vs) m_vs->Release();
+		if (m_vsCb) m_vsCb->Release();
+		m_vs = nullptr;
+		m_vsCb = nullptr;
 	}
-
-	ID3D11ShaderResourceView* nullSrvs[3] = {};
-	c->VSSetShaderResources(0, 2, nullSrvs);
-	c->PSSetShaderResources(0, 3, nullSrvs);
-	ID3D11RenderTargetView* nullRt[1] = {};
-	c->OMSetRenderTargets(1, nullRt, nullptr);
-
-	ComPtr<ID3D11CommandList> cl;
-	if (FAILED(c->FinishCommandList(FALSE, &cl)) || !cl) return false;
-	{ GPU_PASS_SCOPE(immediate, "world warp"); immediate->ExecuteCommandList(cl.Get(), TRUE); }
-	return true;
+	if (m_painted) {
+		m_ctx->PSSetShader(m_ps, nullptr, 0);
+		m_ctx->PSSetConstantBuffers(kViewSlot, 2, m_psCb);
+		if (m_ps) m_ps->Release();
+		for (auto& cb : m_psCb) {
+			if (cb) cb->Release();
+			cb = nullptr;
+		}
+		m_ps = nullptr;
+		m_painted = false;
+	}
+	if (m_depthSwapped) {
+		m_ctx->OMSetDepthStencilState(m_depth, m_stencilRef);
+		if (m_depth) m_depth->Release();
+		m_depth = nullptr;
+		m_depthSwapped = false;
+	}
+	if (m_rasterSwapped) {
+		m_ctx->RSSetState(m_raster);
+		if (m_raster) m_raster->Release();
+		m_raster = nullptr;
+		m_rasterSwapped = false;
+	}
+	m_ctx = nullptr;
 }
 
 } // namespace Filmmaker::WorldWarp

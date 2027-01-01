@@ -23,6 +23,7 @@ struct SkyGpuRotationScope {
 
 void SkyGpuRotation_NoteMap(ID3D11Resource* resource, void* data);
 void SkyGpuRotation_NoteUnmap(ID3D11Resource* resource);
+void SkyGpuRotation_EndDevice();
 
 // Call immediately around an engine draw. Begin returns an empty scope unless the draw is sky.vfx
 // and the sky material's slot-0 transform upload is cached. The rotated copy is bound only to the

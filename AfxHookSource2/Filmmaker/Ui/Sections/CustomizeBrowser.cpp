@@ -313,14 +313,27 @@ void FinishList(PanelCtx& c, Column& col, State& st, float height) {
 
 	// The tiles that pass the search and the filter: three to a row, each the item's picture (the econ
 	// image the host loads; a rarity-tinted panel until it arrives), a strip in the rarity colour, and the
-	// name under it. Names wrap (never cut); a grid row is as tall as its tallest name.
+	// name under it. Cached across frames while slot/catalog/filter/width/scale are unchanged so we do
+	// not split and word-wrap 1,000+ skins every frame.
 	struct Entry {
 		int opt;
 		Lines name;
 		bool live, sel;
 		float x, y, w, h;
 	};
-	std::vector<Entry> entries;
+	struct FinishCache {
+		int slot = -1;
+		unsigned catRev = 0;
+		size_t optCount = 0;
+		int loadDef = -1;
+		std::string query;
+		int rarity = -1;
+		int fam = -999;
+		float gridL = 0.0f, tileW = 0.0f, imgH = 0.0f, nameH = 0.0f, scale = 0.0f;
+		float contentH = 0.0f;
+		std::vector<Entry> entries;
+	};
+	static FinishCache cache;
 	constexpr int kCols = 3;
 	const float inset = S(4.0f), gap = S(6.0f);
 	const float gridL = box.min.x + inset, gridR = box.max.x - inset - S(8.0f);   // room for the scroll thumb
@@ -329,38 +342,64 @@ void FinishList(PanelCtx& c, Column& col, State& st, float height) {
 	const float padX = S(6.0f);
 	const float nameH = LineH(FontRole::SmallStrong);
 	const char* currentTag = T("Current");
-	for (size_t i = 0; i < s.opts.size(); ++i) {
-		const Option& o = s.opts[i];
-		const CM::Item& it = ItemOf(m, st, slot, o);
-		if (!Matches(it.name, s.query)) continue;
-		if (!grouped && s.rarity && it.tier != s.rarity) continue;
-		if (grouped && !searching && (fam == kFamilyStock ? o.group >= 0 : o.group != fam)) continue;
-		Entry e;
-		e.opt = (int)i;
-		std::string base, variant;
-		SplitName(it, slot, base, variant);
-		// In a family (or a weapon's list) the finish alone; across families (a search) the whole name.
-		e.name.text = (grouped && searching) ? it.name : variant;
-		e.live = (int)i == s.live;
-		e.sel = (int)i == s.sel;
-		e.name.Wrap(FontRole::SmallStrong, tileW - padX * 2.0f, 4);
-		entries.push_back(std::move(e));
-	}
-	float contentH = inset;
-	for (size_t r0 = 0; r0 < entries.size(); r0 += kCols) {
-		int lines = 1;
-		for (size_t k = r0; k < std::min(entries.size(), r0 + kCols); ++k) lines = std::max(lines, entries[k].name.n);
-		const float h = imgH + S(5.0f) + nameH * (float)lines + S(7.0f);
-		for (size_t k = r0; k < std::min(entries.size(), r0 + kCols); ++k) {
-			Entry& e = entries[k];
-			e.x = gridL + (tileW + gap) * (float)(k - r0);
-			e.y = contentH;
-			e.w = tileW;
-			e.h = h;
+	const int loadDef = st.loadout[slot].def;
+	const bool rebuild = cache.slot != slot || cache.catRev != m.catalogRevision || cache.optCount != s.opts.size()
+		|| cache.loadDef != loadDef || cache.query != s.query || cache.rarity != s.rarity || cache.fam != fam
+		|| cache.gridL != gridL || cache.tileW != tileW || cache.imgH != imgH || cache.nameH != nameH || cache.scale != Scale();
+	if (rebuild) {
+		cache.slot = slot;
+		cache.catRev = m.catalogRevision;
+		cache.optCount = s.opts.size();
+		cache.loadDef = loadDef;
+		cache.query = s.query;
+		cache.rarity = s.rarity;
+		cache.fam = fam;
+		cache.gridL = gridL;
+		cache.tileW = tileW;
+		cache.imgH = imgH;
+		cache.nameH = nameH;
+		cache.scale = Scale();
+		cache.entries.clear();
+		for (size_t i = 0; i < s.opts.size(); ++i) {
+			const Option& o = s.opts[i];
+			const CM::Item& it = ItemOf(m, st, slot, o);
+			if (!Matches(it.name, s.query)) continue;
+			if (!grouped && s.rarity && it.tier != s.rarity) continue;
+			if (grouped && !searching && (fam == kFamilyStock ? o.group >= 0 : o.group != fam)) continue;
+			Entry e;
+			e.opt = (int)i;
+			std::string base, variant;
+			SplitName(it, slot, base, variant);
+			// In a family (or a weapon's list) the finish alone; across families (a search) the whole name.
+			e.name.text = (grouped && searching) ? it.name : variant;
+			e.live = (int)i == s.live;
+			e.sel = (int)i == s.sel;
+			e.name.Wrap(FontRole::SmallStrong, tileW - padX * 2.0f, 4);
+			cache.entries.push_back(std::move(e));
 		}
-		contentH += h + gap;
+		float contentH = inset;
+		for (size_t r0 = 0; r0 < cache.entries.size(); r0 += kCols) {
+			int lines = 1;
+			for (size_t k = r0; k < std::min(cache.entries.size(), r0 + kCols); ++k) lines = std::max(lines, cache.entries[k].name.n);
+			const float h = imgH + S(5.0f) + nameH * (float)lines + S(7.0f);
+			for (size_t k = r0; k < std::min(cache.entries.size(), r0 + kCols); ++k) {
+				Entry& e = cache.entries[k];
+				e.x = gridL + (tileW + gap) * (float)(k - r0);
+				e.y = contentH;
+				e.w = tileW;
+				e.h = h;
+			}
+			contentH += h + gap;
+		}
+		cache.contentH = contentH + inset;
+	} else {
+		for (Entry& e : cache.entries) {
+			e.live = e.opt == s.live;
+			e.sel = e.opt == s.sel;
+		}
 	}
-	contentH += inset;
+	std::vector<Entry>& entries = cache.entries;
+	const float contentH = cache.contentH;
 
 	ImGui::PushID(slot);
 	ImGui::PushID("finishes");
@@ -421,9 +460,14 @@ void FinishList(PanelCtx& c, Column& col, State& st, float height) {
 	const float scroll = BeginScroll("finishes", box);
 	const bool editable = CanEdit(m);
 	const float tileRad = S(4.0f);
-	for (const Entry& e : entries) {
+	// Entries are sorted by ascending y: binary-search the first visible tile and break past box.max.y.
+	auto startIt = std::lower_bound(entries.begin(), entries.end(), scroll,
+		[](const Entry& e, float topY) { return e.y + e.h < topY; });
+	for (auto itE = startIt; itE != entries.end(); ++itE) {
+		const Entry& e = *itE;
 		const Rect r(e.x, box.min.y - scroll + e.y, e.x + e.w, box.min.y - scroll + e.y + e.h);
-		if (r.max.y < box.min.y || r.min.y > box.max.y) continue;
+		if (r.min.y > box.max.y) break;
+		if (r.max.y < box.min.y) continue;
 		const CM::Item& it = ItemOf(m, st, slot, s.opts[(size_t)e.opt]);
 		const bool stock = IsStock(it, slot);
 		const ImU32 tier = stock ? Ink::Faint : ItemColor(it, slot);

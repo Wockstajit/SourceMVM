@@ -8,7 +8,7 @@
 // The shell draws every visible HUD each frame over Shell::GameRect(): Studio's viewer frame while the
 // editor is open in Studio, the whole screen otherwise. HUDs draw under the editor's panels and cards.
 // Nothing draws while a render records (unless the HUD says it belongs in renders) or while blackout
-// (F8) is on.
+// (F8) is on, except the note that says how to leave it.
 //
 // A display-only HUD draws on ImGui's background draw list and never takes the pointer. An interactive
 // one (Interactive() true while it shows) opens its own window over the game rect, the way
@@ -37,6 +37,8 @@ public:
 	virtual bool Interactive(PanelCtx&) { return false; }
 	// Whether it belongs in the recorded frames (only asked while a render records).
 	virtual bool InRenders(PanelCtx&) { return false; }
+	// Whether it draws through the blackout (F8), which clears everything else.
+	virtual bool InBlackout(PanelCtx&) { return false; }
 	virtual void Draw(PanelCtx& c, const Rect& game) = 0;
 };
 

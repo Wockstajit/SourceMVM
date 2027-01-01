@@ -963,6 +963,18 @@ inline bool TrackVelocity(const Pose& actual, const Pose& now, const Pose& ahead
 // whole 1/64 s tick.
 inline constexpr double kPhysicsStep = 1.0 / 64.0;
 
+// Below 64 fps one written velocity stands for several physics steps (LowFpsSim.h), so the drive aims
+// across all of them: aimed across one step, the body would run past its target by the others.
+inline double DriveSpan(double stepsPerFrame) { return (stepsPerFrame > 1.0 ? stepsPerFrame : 1.0) * kPhysicsStep; }
+
+// Seconds a body has moved since it was written `dt` ago, for the contact check. Physics moves it in
+// whole steps. A velocity-driven body is judged by the steps that ran. A body placed on its pose is
+// written every frame, so between steps it is judged by the time that passed, as the clip moved on.
+inline double MovedSeconds(bool velocityDriven, double dt, int steps) {
+	if (!velocityDriven && dt < kPhysicsStep) return dt;
+	return (steps > 1 ? steps : 1) * kPhysicsStep;
+}
+
 // ---- physics that plays a part: muscles, root drift, impact ------------------------------------
 // Muscles. Each body keeps the motion physics gave it (gravity, momentum, the push of the shot) and the
 // clip may only change that velocity as fast as its "muscles" can accelerate: MuscleLimit, which falls

@@ -1,6 +1,7 @@
 #include "GraphExpModel.h"
 
 #include "CamMarkers.h" // CamMarker (read-only seed source)
+#include "EditOrderMath.h"
 
 #include <algorithm>
 #include <cmath>
@@ -148,25 +149,37 @@ std::vector<CamMarker> GraphExpModel::BakeMarkers(const std::vector<CamMarker>& 
 	// Whole ticks: a marker IS a whole tick, so two keys 0.8 tick apart that both round to tick
 	// 100 must make one marker, not two markers sharing tick 100.
 	std::vector<int> ticks;
+	size_t totalKeys = 0;
+	for (int c = 0; c < kChannelCount; ++c) totalKeys += m_ch[c].keys.size();
+	ticks.reserve(totalKeys);
 	for (int c = 0; c < kChannelCount; ++c)
 		for (const Keyframe& k : m_ch[c].keys)
 			ticks.push_back((int)std::floor(k.tick + 0.5));
 	std::sort(ticks.begin(), ticks.end());
 	ticks.erase(std::unique(ticks.begin(), ticks.end()), ticks.end());
 
+	// Preserve ease/speedMul on exact tick match in O(M) instead of O(M^2).
+	const bool oldSorted = std::is_sorted(old.begin(), old.end(),
+		[](const CamMarker& a, const CamMarker& b) { return a.tick < b.tick; });
+	size_t oldCursor = 0;
+
 	std::vector<CamMarker> baked;
 	baked.reserve(ticks.size());
 	for (int tick : ticks) {
-		const double t = (double)tick;
 		CamMarker m;
 		m.tick = tick;
-		m.time = (intervalPerTick > 0.0) ? t * intervalPerTick : 0.0;
-		for (int c = 0; c < kChannelCount; ++c) {
-			double v = 0.0;
-			SetMarkerChannel(m, c, SampleChannel(c, t, v) ? v : (c == 6 ? 90.0 : 0.0));
-		}
-		for (const CamMarker& om : old) {
-			if (om.tick == tick) { m.ease = om.ease; m.speedMul = om.speedMul; break; }
+		m.time = (intervalPerTick > 0.0) ? (double)tick * intervalPerTick : 0.0;
+		m.fov = 90.0;
+		if (oldSorted) {
+			while (oldCursor < old.size() && old[oldCursor].tick < tick) ++oldCursor;
+			if (oldCursor < old.size() && old[oldCursor].tick == tick) {
+				m.ease = old[oldCursor].ease;
+				m.speedMul = old[oldCursor].speedMul;
+			}
+		} else {
+			for (const CamMarker& om : old) {
+				if (om.tick == tick) { m.ease = om.ease; m.speedMul = om.speedMul; break; }
+			}
 		}
 		baked.push_back(m);
 	}
@@ -175,21 +188,34 @@ std::vector<CamMarker> GraphExpModel::BakeMarkers(const std::vector<CamMarker>& 
 	// flies the curve drawn here (CamPathEval follows marker handles). A marker on a tick where this
 	// channel has no key splits the channel's segment there exactly (GraphCurve::SplitAt), so the
 	// curve between the keys is the same curve after the bake as before it.
+	// Note: Values before the first key / after the last key hold flat, and interior markers are
+	// populated directly by SplitAt (eliminating the redundant 7xM SampleChannel pre-pass).
 	auto index = [&](double keyTick) {
 		const int whole = (int)std::floor(keyTick + 0.5);
 		return (int)(std::lower_bound(ticks.begin(), ticks.end(), whole) - ticks.begin());
 	};
+	const int mCount = (int)baked.size();
 	for (int c = 0; c < kChannelCount; ++c) {
 		const std::vector<Keyframe>& keys = m_ch[c].keys;
-		if (keys.empty()) continue;
-		// Before the first key and after the last the channel holds flat (SampleChannel), so the
-		// outer handles stay inactive: a handle there would bend a segment the graph draws straight.
-		SetMarkerChannel(baked[index(keys.front().tick)], c, keys.front().value);
+		if (keys.empty()) {
+			const double defVal = (c == 6 ? 90.0 : 0.0);
+			for (int j = 0; j < mCount; ++j) SetMarkerChannel(baked[j], c, defVal);
+			continue;
+		}
+		const int firstIdx = index(keys.front().tick);
+		const int lastIdx = index(keys.back().tick);
+		for (int j = 0; j <= firstIdx; ++j) SetMarkerChannel(baked[j], c, keys.front().value);
+		for (int j = lastIdx + 1; j < mCount; ++j) SetMarkerChannel(baked[j], c, keys.back().value);
 		for (size_t i = 0; i + 1 < keys.size(); ++i) {
 			const Keyframe& A = keys[i];
 			const Keyframe& B = keys[i + 1];
 			const int ja = index(A.tick), jb = index(B.tick);
-			if (jb <= ja) continue; // two keys on one whole tick: one marker, already written
+			if (jb <= ja) {
+				// Rare degenerate case: two keys rounded to the same whole tick; match SampleChannel.
+				double v = A.value;
+				if (SampleChannel(c, (double)ticks[ja], v)) SetMarkerChannel(baked[ja], c, v);
+				continue;
+			}
 			double tL = A.tick, vL = A.value;
 			GraphCurve::Handle outL = ToHandle(A.cpRight), inR = ToHandle(B.cpLeft);
 			int jPrev = ja;
@@ -259,18 +285,15 @@ bool GraphExpModel::SampleChannel(int ch, double tick, double& out) const {
 	if (k.empty()) return false;
 	if (tick <= k.front().tick) { out = k.front().value; return true; } // flat before first
 	if (tick >= k.back().tick)  { out = k.back().value;  return true; } // flat after last
-	for (size_t i = 0; i + 1 < k.size(); ++i) {
-		if (tick >= k[i].tick && tick <= k[i + 1].tick) {
-			const Keyframe& a = k[i];
-			const Keyframe& b = k[i + 1];
-			if (a.cpRight.active || b.cpLeft.active) { out = BezierSegment(a, b, tick); return true; }
-			const double span = b.tick - a.tick;
-			const double f = (span > 1e-9) ? (tick - a.tick) / span : 0.0;
-			out = a.value + f * (b.value - a.value); // linear
-			return true;
-		}
-	}
-	out = k.back().value;
+	auto it = std::lower_bound(k.begin(), k.end(), tick,
+		[](const Keyframe& kf, double t) { return kf.tick < t; });
+	const size_t i = (it == k.begin()) ? 0 : size_t((it - k.begin()) - 1);
+	const Keyframe& a = k[i];
+	const Keyframe& b = k[i + 1];
+	if (a.cpRight.active || b.cpLeft.active) { out = BezierSegment(a, b, tick); return true; }
+	const double span = b.tick - a.tick;
+	const double f = (span > 1e-9) ? (tick - a.tick) / span : 0.0;
+	out = a.value + f * (b.value - a.value); // linear
 	return true;
 }
 
@@ -396,16 +419,29 @@ void GraphExpModel::SetEase(int mode, bool selectedOnly) {
 	}
 }
 
+namespace {
+// Stack-only O(1) AutoTangent window around key i of keys (identical to full-array AutoTangent).
+inline void ComputeAutoTangentAt(const std::vector<GraphExpModel::Keyframe>& keys, int i,
+	GraphCurve::Handle& in, GraphCurve::Handle& out) {
+	const int n = (int)keys.size();
+	double t3[3], v3[3];
+	int wn = 0, wi = 0;
+	if (i > 0) { t3[wn] = keys[i - 1].tick; v3[wn] = keys[i - 1].value; ++wn; }
+	wi = wn;
+	t3[wn] = keys[i].tick; v3[wn] = keys[i].value; ++wn;
+	if (i + 1 < n) { t3[wn] = keys[i + 1].tick; v3[wn] = keys[i + 1].value; ++wn; }
+	GraphCurve::AutoTangent(t3, v3, wn, wi, in, out);
+}
+}
+
 void GraphExpModel::AutoTangent(int ch, int i) {
 	std::vector<Keyframe>& keys = m_ch[Clamp(ch)].keys;
 	const int n = (int)keys.size();
 	if (i < 0 || i >= n) return;
 	// Catmull-Rom slope from the neighbours as 1/3-influence Bezier handles. The camera path's
 	// own Smooth (CameraPath::SetInterp) uses the same function, so both make the same curve.
-	std::vector<double> ticks(n), values(n);
-	for (int j = 0; j < n; ++j) { ticks[j] = keys[j].tick; values[j] = keys[j].value; }
 	GraphCurve::Handle in, out;
-	GraphCurve::AutoTangent(ticks.data(), values.data(), n, i, in, out);
+	ComputeAutoTangentAt(keys, i, in, out);
 	keys[i].cpLeft = ToControlPoint(in);
 	keys[i].cpRight = ToControlPoint(out);
 }
@@ -429,13 +465,11 @@ bool GraphExpModel::RefreshAutoTangents() {
 		std::vector<Keyframe>& keys = m_ch[c].keys;
 		const int n = (int)keys.size();
 		if (n < 2) continue;
-		std::vector<double> ticks(n), values(n);
-		for (int j = 0; j < n; ++j) { ticks[j] = keys[j].tick; values[j] = keys[j].value; }
 		for (int i = 0; i < n; ++i) {
 			Keyframe& k = keys[i];
 			if (!k.cpLeft.autoTan && !k.cpRight.autoTan) continue;
 			GraphCurve::Handle in, out;
-			GraphCurve::AutoTangent(ticks.data(), values.data(), n, i, in, out);
+			ComputeAutoTangentAt(keys, i, in, out);
 			if (k.cpLeft.autoTan && !SameHandle(ToHandle(k.cpLeft), in)) { k.cpLeft = ToControlPoint(in); changed = true; }
 			if (k.cpRight.autoTan && !SameHandle(ToHandle(k.cpRight), out)) { k.cpRight = ToControlPoint(out); changed = true; }
 		}
@@ -484,6 +518,7 @@ void GraphExpModel::RestoreSnapshot(const Snapshot& s) {
 
 void GraphExpModel::BeginEdit() {
 	m_undo.push_back(CaptureSnapshot());
+	m_undo.back().stamp = EditOrder::NextStamp(EditOrder::History::Camera);
 	if (m_undo.size() > 64) m_undo.erase(m_undo.begin());
 	m_redo.clear(); // a fresh edit invalidates anything that was previously undone
 }
@@ -491,6 +526,7 @@ void GraphExpModel::BeginEdit() {
 void GraphExpModel::Undo() {
 	if (m_undo.empty()) return;
 	m_redo.push_back(CaptureSnapshot());           // remember current state so Redo can return to it
+	m_redo.back().stamp = m_undo.back().stamp;
 	if (m_redo.size() > 64) m_redo.erase(m_redo.begin());
 	RestoreSnapshot(m_undo.back());
 	m_undo.pop_back();
@@ -499,6 +535,7 @@ void GraphExpModel::Undo() {
 void GraphExpModel::Redo() {
 	if (m_redo.empty()) return;
 	m_undo.push_back(CaptureSnapshot());
+	m_undo.back().stamp = m_redo.back().stamp;
 	if (m_undo.size() > 64) m_undo.erase(m_undo.begin());
 	RestoreSnapshot(m_redo.back());
 	m_redo.pop_back();

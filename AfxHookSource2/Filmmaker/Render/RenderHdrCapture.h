@@ -56,6 +56,12 @@ void RenderHdrCapture_RunCommand(int argc, advancedfx::ICommandArgs* args, const
 void RenderHdrCapture_BeginSequence(const wchar_t* dir);
 // Fired once per recorded source frame, render thread. No-op unless a sequence is armed.
 void RenderHdrCapture_OnRecordedFrameBeforeUi(ID3D11DeviceContext* ctx);
+// Signals the render thread to drain the remaining async staging ring slots and release its
+// temporary resolve/staging textures, while the background EXR writer finishes pending frames.
+void RenderHdrCapture_RequestDrain();
+// True while any ring slot is still awaiting render-thread readback or any EXR file is still
+// being written on the background writer thread.
+bool RenderHdrCapture_HasPendingWork();
 // Disarms and reports how many frames were written / failed. Idempotent.
 void RenderHdrCapture_EndSequence(unsigned* outWritten, unsigned* outFailed);
 bool RenderHdrCapture_SequenceActive();

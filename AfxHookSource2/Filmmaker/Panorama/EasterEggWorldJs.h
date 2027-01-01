@@ -10,31 +10,35 @@
 // Display-only and hittest=false like everything else here.
 
 R"EGJS(
-    var worldLayer = layer('MvmEggWorld', '3');
+    var worldLayer = null;
+    function ensureWorld() { if (!worldLayer) worldLayer = layer('MvmEggWorld', '3'); return worldLayer; }
     var BEAT = 60 / 120;
     var DISCO_COLORS = ['#ff28c8', '#28e6ff', '#ffe628', '#78ff3c', '#ff7814', '#a046ff'];
 
     // ---- disco ----
-    var discoLayer = $.CreatePanel('Panel', worldLayer, '');
-    discoLayer.hittest = false;
-    discoLayer.style.width = '100%'; discoLayer.style.height = '100%';
-    discoLayer.style.overflow = 'noclip noclip';
-    discoLayer.visible = false;
-    var strobe = $.CreatePanel('Panel', discoLayer, '');
-    strobe.hittest = false;
-    strobe.style.width = '100%'; strobe.style.height = '100%';
-    strobe.style.opacity = '0';
-    var beams = [];
-    for (var bi = 0; bi < 6; bi++) {
-      var bm = $.CreatePanel('Panel', discoLayer, '');
-      bm.hittest = false;
-      bm.style.width = '150px'; bm.style.height = '1600px';
-      bm.style.horizontalAlign = 'left'; bm.style.verticalAlign = 'top';
-      bm.style.transformOrigin = '50% 0%';
-      bm.style.opacity = '0.22';
-      beams.push({ p: bm, color: '', phase: bi * 1.1, speed: 0.6 + bi * 0.17, anchor: (bi + 0.5) / 6 });
-    }
+    var discoLayer = null, strobe = null, beams = [];
     var discoStart = 0, discoBeat = -1, glintAt = 0;
+    function ensureDisco() {
+      if (discoLayer) return;
+      discoLayer = $.CreatePanel('Panel', ensureWorld(), '');
+      discoLayer.hittest = false;
+      discoLayer.style.width = '100%'; discoLayer.style.height = '100%';
+      discoLayer.style.overflow = 'noclip noclip';
+      discoLayer.visible = false;
+      strobe = $.CreatePanel('Panel', discoLayer, '');
+      strobe.hittest = false;
+      strobe.style.width = '100%'; strobe.style.height = '100%';
+      strobe.style.opacity = '0';
+      for (var bi = 0; bi < 6; bi++) {
+        var bm = $.CreatePanel('Panel', discoLayer, '');
+        bm.hittest = false;
+        bm.style.width = '150px'; bm.style.height = '1600px';
+        bm.style.horizontalAlign = 'left'; bm.style.verticalAlign = 'top';
+        bm.style.transformOrigin = '50% 0%';
+        bm.style.opacity = '0.22';
+        beams.push({ p: bm, color: '', phase: bi * 1.1, speed: 0.6 + bi * 0.17, anchor: (bi + 0.5) / 6 });
+      }
+    }
     function beamPaint(b, col) {
       if (b.color === col) return;
       b.color = col;
@@ -44,6 +48,7 @@ R"EGJS(
     }
     function discoFrame(t, sz) {
       var on = !!st.disco;
+      if (!discoLayer) { if (!on) return; ensureDisco(); }
       discoLayer.visible = on;
       if (!on) { discoStart = 0; return; }
       if (!discoStart) { discoStart = t; discoBeat = -1; }
@@ -68,56 +73,64 @@ R"EGJS(
     }
 
     // ---- michael bay ----
-    var bayFlash = $.CreatePanel('Panel', worldLayer, '');
-    bayFlash.hittest = false;
-    bayFlash.style.width = '100%'; bayFlash.style.height = '100%';
-    // Flat, not a radial gradient: CS2 draws radial gradients as a hard-edged band.
-    bayFlash.style.backgroundColor = '#ffa64a';
-    bayFlash.style.opacity = '0';
-    bayFlash.visible = false;
-    var baySeen = 0, bayAt = -10;
+    var bayFlash = null, baySeen = 0, bayAt = -10;
+    function ensureBay() {
+      if (bayFlash) return;
+      bayFlash = $.CreatePanel('Panel', ensureWorld(), '');
+      bayFlash.hittest = false;
+      bayFlash.style.width = '100%'; bayFlash.style.height = '100%';
+      // Flat, not a radial gradient: CS2 draws radial gradients as a hard-edged band.
+      bayFlash.style.backgroundColor = '#ffa64a';
+      bayFlash.style.opacity = '0';
+      bayFlash.visible = false;
+    }
     function bayFrame(t) {
-      if ((st.bay || 0) !== baySeen) { baySeen = st.bay || 0; bayAt = t; }
+      if ((st.bay || 0) !== baySeen) { baySeen = st.bay || 0; bayAt = t; ensureBay(); }
+      if (!bayFlash) return;
       var k = (t - bayAt) / 0.55;
       bayFlash.visible = k < 1;
       if (k < 1) bayFlash.style.opacity = (0.45 * Math.pow(1 - k, 2)).toFixed(3);
     }
 
     // ---- wes anderson ----
-    var wesLayer = $.CreatePanel('Panel', worldLayer, '');
-    wesLayer.hittest = false;
-    wesLayer.style.width = '100%'; wesLayer.style.height = '100%';
-    wesLayer.visible = false;
-    var wesWash = $.CreatePanel('Panel', wesLayer, '');
-    wesWash.hittest = false;
-    wesWash.style.width = '100%'; wesWash.style.height = '100%';
-    wesWash.style.backgroundColor = '#ffcf9a16';
-    function wesBar(valign) {
-      var p = $.CreatePanel('Panel', wesLayer, '');
-      p.hittest = false;
-      p.style.width = '100%'; p.style.height = '0px';
-      p.style.horizontalAlign = 'left'; p.style.verticalAlign = valign;
-      p.style.backgroundColor = '#1b1410';
-      return p;
+    var wesLayer = null, wesTop = null, wesBottom = null, card = null, cardKicker = null, cardTitle = null;
+    function ensureWes() {
+      if (wesLayer) return;
+      wesLayer = $.CreatePanel('Panel', ensureWorld(), '');
+      wesLayer.hittest = false;
+      wesLayer.style.width = '100%'; wesLayer.style.height = '100%';
+      wesLayer.visible = false;
+      var wesWash = $.CreatePanel('Panel', wesLayer, '');
+      wesWash.hittest = false;
+      wesWash.style.width = '100%'; wesWash.style.height = '100%';
+      wesWash.style.backgroundColor = '#ffcf9a16';
+      function wesBar(valign) {
+        var p = $.CreatePanel('Panel', wesLayer, '');
+        p.hittest = false;
+        p.style.width = '100%'; p.style.height = '0px';
+        p.style.horizontalAlign = 'left'; p.style.verticalAlign = valign;
+        p.style.backgroundColor = '#1b1410';
+        return p;
+      }
+      wesTop = wesBar('top'); wesBottom = wesBar('bottom');
+      card = $.CreatePanel('Panel', wesLayer, '');
+      card.hittest = false;
+      card.style.width = '100%'; card.style.height = '100%';
+      card.style.backgroundColor = '#f4dca6';
+      card.style.opacity = '0';
+      card.visible = false;
+      cardKicker = lbl(card, '', '#a33b2b', 18);
+      cardKicker.style.horizontalAlign = 'center'; cardKicker.style.verticalAlign = 'center';
+      cardKicker.style.marginTop = '-70px'; cardKicker.style.letterSpacing = '9px'; cardKicker.style.fontWeight = 'bold';
+      cardTitle = lbl(card, '', '#3b2a1e', 52);
+      cardTitle.style.horizontalAlign = 'center'; cardTitle.style.verticalAlign = 'center';
+      cardTitle.style.marginTop = '10px'; cardTitle.style.letterSpacing = '3px'; cardTitle.style.fontWeight = 'bold';
+      var cardRule = $.CreatePanel('Panel', card, '');
+      cardRule.hittest = false;
+      cardRule.style.width = '120px'; cardRule.style.height = '2px';
+      cardRule.style.horizontalAlign = 'center'; cardRule.style.verticalAlign = 'center';
+      cardRule.style.marginTop = '82px'; cardRule.style.backgroundColor = '#a33b2b';
     }
-    var wesTop = wesBar('top'), wesBottom = wesBar('bottom');
-    var card = $.CreatePanel('Panel', wesLayer, '');
-    card.hittest = false;
-    card.style.width = '100%'; card.style.height = '100%';
-    card.style.backgroundColor = '#f4dca6';
-    card.style.opacity = '0';
-    card.visible = false;
-    var cardKicker = lbl(card, '', '#a33b2b', 18);
-    cardKicker.style.horizontalAlign = 'center'; cardKicker.style.verticalAlign = 'center';
-    cardKicker.style.marginTop = '-70px'; cardKicker.style.letterSpacing = '9px'; cardKicker.style.fontWeight = 'bold';
-    var cardTitle = lbl(card, '', '#3b2a1e', 52);
-    cardTitle.style.horizontalAlign = 'center'; cardTitle.style.verticalAlign = 'center';
-    cardTitle.style.marginTop = '10px'; cardTitle.style.letterSpacing = '3px'; cardTitle.style.fontWeight = 'bold';
-    var cardRule = $.CreatePanel('Panel', card, '');
-    cardRule.hittest = false;
-    cardRule.style.width = '120px'; cardRule.style.height = '2px';
-    cardRule.style.horizontalAlign = 'center'; cardRule.style.verticalAlign = 'center';
-    cardRule.style.marginTop = '82px'; cardRule.style.backgroundColor = '#a33b2b';
     var chapterSeen = 0, cardAt = -10;
     var NUMBERS = [T('ONE'), T('TWO'), T('THREE'), T('FOUR'), T('FIVE'), T('SIX'), T('SEVEN'), T('EIGHT'), T('NINE'), T('TEN'), T('ELEVEN'), T('TWELVE')];
     // The card titles C++ sends (kChapters in EasterEggs.cpp, Title() in EasterEggWesMath.h).
@@ -148,6 +161,7 @@ R"EGJS(
     })();
     function wesFrame(t, sz) {
       var w = st.wes || {};
+      if (!wesLayer) { if (!w.on) return; ensureWes(); }
       wesLayer.visible = !!w.on;
       if (!w.on) { card.visible = false; return; }
       // Letterbox to 2:1 -- never taller than the screen already is.

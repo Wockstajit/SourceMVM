@@ -4,6 +4,7 @@ use std::ffi::c_void;
 pub type CVar = c_void;
 
 #[repr(i16)]
+#[derive(Clone, Copy)]
 pub enum CVarType {
 	Invalid = -1,
 	Bool = 0,
@@ -81,11 +82,6 @@ impl std::convert::From<i16> for CVarType {
         }
     }
 }
-
-unsafe fn i16_to_cvar_type(value: i16) -> CVarType {
-    unsafe { std::mem::transmute(value) }
-}
-
 
 #[repr(i8)]
 pub enum CVarGetMode {
@@ -228,5 +224,5 @@ unsafe extern "C" {
 }
 
 pub(crate) fn afx_get_convar_type(p_cvar:  * mut CVar) -> CVarType {
-    return unsafe { i16_to_cvar_type( afx_hook_source2_get_convar_type(p_cvar) ) };
+    CVarType::from(unsafe { afx_hook_source2_get_convar_type(p_cvar) })
 }

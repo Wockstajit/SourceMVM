@@ -4,6 +4,8 @@
 #include "LensFxShaders.h"
 #include "LensSunLocator.h"
 #include "LensRain.h"
+#include "../Render/PostPassShared.h"
+#include "../Render/RenderPrivateTextureScope.h"
 #include "../Render/WorldDepthExtentMath.h"
 
 #include "../Environment/EnvironmentShaderCompiler.h"
@@ -50,20 +52,56 @@ std::mutex g_mutex;
 Values g_values;
 bool g_rainPreview = false;
 
+// Lock-free mirrors of the hot idle-check switches, kept in step under g_mutex.
+std::atomic<bool> g_dofOn{false};
+std::atomic<bool> g_flareOn{false};
+std::atomic<bool> g_rainOn{false};
+std::atomic<int> g_preview{static_cast<int>(LensPreview::Picture)};
+// Render-thread callback for LensFx_Active() seeing both effects off: it frees the idle lens VRAM.
+std::atomic<void (*)()> g_idleReleaseHook{nullptr};
+
+void SyncAtomicsLocked() {
+	const bool dof = g_values[DofOn] > 0.5f;
+	const bool flare = g_values[FlareOn] > 0.5f;
+	const bool rain = g_values[RainOn] > 0.5f;
+	LensPreview preview = LensPreview::Picture;
+	if (g_rainPreview) preview = LensPreview::Rain;
+	else if (flare && g_values[FlareDebug] > 0) preview = LensPreview::Flare;
+	else if (dof && g_values[DofDebug] > 0) preview = LensPreview::Dof;
+	g_dofOn.store(dof, std::memory_order_release);
+	g_flareOn.store(flare, std::memory_order_release);
+	g_rainOn.store(rain, std::memory_order_release);
+	g_preview.store(static_cast<int>(preview), std::memory_order_release);
+}
+
+void LensFx_SetIdleReleaseHook(void (*fn)()) {
+	g_idleReleaseHook.store(fn, std::memory_order_release);
+}
+
 // CONFIG's values with Scene Keys' keyed ones over them (`lens.<key>`, Movie/SceneKeyframeCatalog.cpp).
 // Only a copy changes: CONFIG, presets and `lens` reads keep the authored values.
 Values Keyed(Values v) {
+	if (!WorldTransient::detail::hasAnyFields.load(std::memory_order_acquire)) return v;
 	const auto state = WorldTransient::Read();
 	if (state->fields.empty()) return v;
-	for (int p = 0; p < ParamCount; ++p) {
-		const auto f = state->fields.find(std::string("lens.") + Specs()[p].key);
-		if (f != state->fields.end() && !f->second.empty()) v[p] = ClampParam(p, f->second[0]);
+	static const std::string kPrefix = "lens.";
+	for (auto it = state->fields.lower_bound(kPrefix); it != state->fields.end(); ++it) {
+		if (it->first.compare(0, kPrefix.size(), kPrefix) != 0) break;
+		if (it->first.size() == kPrefix.size() || it->second.empty()) continue;
+		const int p = FindParam(it->first.c_str() + kPrefix.size());
+		if (p >= 0) v[p] = ClampParam(p, it->second[0]);
 	}
 	return v;
 }
 MaskImage g_iris;
 MaskImage g_dirt;
 std::string g_status = "Off";
+void LensFx_SetRenderStatus(const char* status) {
+	const char* s = status ? status : "";
+	std::lock_guard<std::mutex> lock(g_mutex);
+	if (g_status == s) return;
+	g_status = s;
+}
 std::atomic<unsigned long long> g_frames{0};
 // The last frame's view and the focal length the depth of field used with it (render thread writes,
 // the panel reads): with dof.followFov on, this is the only place the panel learns the lens it gets.
@@ -158,7 +196,8 @@ std::vector<Request> ShaderRequests() {
 		r.push_back({ "SunPS", "ps_5_0", ms, 0 });
 	}
 	for (const char* e : { "MipPS", "TilePS", "DilateHPS", "DilateVPS", "GatherPS", "DenoisePS",
-		"BrightPS", "Down13PS", "SourcePS", "SourceHPS", "ApertureBlurPS", "GhostPS", "StreakPS", "GlowHPS", "GlowVPS" })
+		"BrightPS", "Down13PS", "SourcePS", "SourceHPS", "ApertureBlurPS", "GhostPS", "StreakPS", "GlowHPS", "GlowVPS",
+		"BrightAreaPS", "CompositeDualPS" })
 		r.push_back({ e, "ps_5_0", 0, 0 });
 	for (int cm = 0; cm < 2; ++cm) r.push_back({ "CompositePS", "ps_5_0", 0, cm });
 	return r;
@@ -212,11 +251,12 @@ struct Gpu {
 	ComPtr<ID3D11PixelShader> focusPS[2], cocPS[2], compositePS[2], sunPS[2];
 	ComPtr<ID3D11PixelShader> mipPS, tilePS, dilateH, dilateV, gatherPS, denoisePS;
 	ComPtr<ID3D11PixelShader> brightPS, down13PS, sourcePS, sourceHPS, apertureBlurPS, ghostPS, streakPS, glowH, glowV;
+	ComPtr<ID3D11PixelShader> brightAreaPS, compositeDualPS;
 	ComPtr<ID3D11Buffer> cb;
 	ComPtr<ID3D11SamplerState> linear;
 	ComPtr<ID3D11RasterizerState> raster;
 	ComPtr<ID3D11DepthStencilState> noDepth;
-	ComPtr<ID3D11BlendState> opaque;
+	ComPtr<ID3D11BlendState> opaque, dualBlend;
 
 	struct Tex {
 		ComPtr<ID3D11Texture2D> tex;
@@ -224,15 +264,23 @@ struct Gpu {
 		ComPtr<ID3D11RenderTargetView> rtv;
 		UINT w = 0, h = 0;
 	};
-	// Sized to the target; rebuilt when its size, format or sample count changes.
-	UINT tw = 0, th = 0, tSamples = 0, tQuality = 0, dw = 0, dh = 0, dSamples = 0, dQuality = 0;
-	bool targetsReady = false;
-	DXGI_FORMAT tFormat = DXGI_FORMAT_UNKNOWN, dFormat = DXGI_FORMAT_UNKNOWN;
-	Tex srcRes, msaaCopy, depthCopy, soft, gather;
+	// Sized to the target; rebuilt selectively per enabled effect (DOF / Flare / non-UNORM MSAA).
+	UINT dofW = 0, dofH = 0;
+	UINT flareW = 0, flareH = 0;
+	UINT msaaW = 0, msaaH = 0, msaaSamples = 0, msaaQuality = 0;
+	DXGI_FORMAT msaaFormat = DXGI_FORMAT_UNKNOWN;
+	UINT dw = 0, dh = 0, dSamples = 0, dQuality = 0;
+	DXGI_FORMAT dFormat = DXGI_FORMAT_UNKNOWN;
+	bool dofTargetsReady = false;
+	bool flareTargetsReady = false;
+	Tex msaaCopy, soft, gather;
 	Tex tile[2];
-	// The flare chain: bright pass (half) -> quarter -> eighth, the isolated source map (quarter and
-	// eighth), the aperture blobs (eighth), then the ghost/halo, streak/spike and glow layers.
-	Tex halfBright, quarterBright, eighthBright, sourceQ, sourceE, sourceH, ghostSrc, ghostOut, streakOut, glowA, glowB;
+	// Aliased flare chain:
+	// - halfBright is reused as streakOut after Down13PS(half -> quarter)
+	// - quarterBright is reused as ghostSrc after SourcePS
+	// - eighthBright is reused as glowB after BrightAreaPS + SourcePS
+	Tex halfBright, quarterBright, eighthBright, sourceQ, sourceE, sourceH, ghostOut, glowA;
+	Tex brightArea; // 1x1: precomputed BrightArea() for CompositeAffine
 	ComPtr<ID3D11Texture2D> coc;
 	ComPtr<ID3D11ShaderResourceView> cocAll, cocMip[kCocMipLevels];
 	ComPtr<ID3D11RenderTargetView> cocRtv[kCocMipLevels];
@@ -256,12 +304,70 @@ struct Gpu {
 	bool haveLastFrame = false;
 	unsigned probeCounter = 0;
 	float probedFocus = 0.0f;   // the last autofocus distance read back for mvm_debug (lens.coc)
+	const char* lastStatus = nullptr;
 } g;
 
 std::vector<PreparedShader> g_prepared;
 std::future<std::vector<PreparedShader>> g_pending;
 bool g_devicePending = false;
 bool g_prepFailed = false;
+std::atomic<DWORD> g_renderThreadId{ 0 };
+std::atomic<bool> g_hasAllocatedTargets{ false };
+
+void SetStatusCached(const char* status) {
+	if (g.lastStatus == status) return;
+	g.lastStatus = status;
+	LensFx_SetRenderStatus(status);
+}
+
+void UpdateAllocatedFlag() {
+	g_hasAllocatedTargets.store(g.dofTargetsReady || g.flareTargetsReady || g.msaaCopy.tex != nullptr, std::memory_order_release);
+}
+
+void ReleaseDofTargets() {
+	if (!g.dofTargetsReady && !g.coc && !g.gather.tex && !g.focusStaging) return;
+	g.dofTargetsReady = false;
+	g.dofW = g.dofH = 0;
+	g.soft = g.gather = Gpu::Tex{};
+	g.tile[0] = g.tile[1] = Gpu::Tex{};
+	g.coc.Reset(); g.cocAll.Reset(); g.worldMask.Reset(); g.worldAll.Reset();
+	for (int i = 0; i < kCocMipLevels; ++i) { g.cocMip[i].Reset(); g.cocRtv[i].Reset(); g.worldMip[i].Reset(); g.worldRtv[i].Reset(); }
+	g.focus[0] = g.focus[1] = Gpu::Tex{};
+	g.focusStaging.Reset();
+	g.focusValid = false;
+	UpdateAllocatedFlag();
+}
+
+void ReleaseFlareTargets() {
+	if (!g.flareTargetsReady && !g.halfBright.tex && !g.sunVis.tex) return;
+	g.flareTargetsReady = false;
+	g.flareW = g.flareH = 0;
+	g.halfBright = g.quarterBright = g.eighthBright = Gpu::Tex{};
+	g.sourceQ = g.sourceE = g.sourceH = g.ghostOut = g.glowA = Gpu::Tex{};
+	g.brightArea = g.sunVis = Gpu::Tex{};
+	UpdateAllocatedFlag();
+}
+
+void ReleaseMsaaCopy() {
+	if (!g.msaaCopy.tex) return;
+	g.msaaCopy = Gpu::Tex{};
+	g.msaaW = g.msaaH = g.msaaSamples = g.msaaQuality = 0;
+	g.msaaFormat = DXGI_FORMAT_UNKNOWN;
+	UpdateAllocatedFlag();
+}
+
+void ReleaseAllTargets() {
+	ReleaseDofTargets();
+	ReleaseFlareTargets();
+	ReleaseMsaaCopy();
+}
+
+void OnIdleCheck() {
+	if (!g_hasAllocatedTargets.load(std::memory_order_acquire)) return;
+	if (GetCurrentThreadId() != g_renderThreadId.load(std::memory_order_relaxed)) return;
+	ReleaseAllTargets();
+	SetStatusCached("Off");
+}
 
 const PreparedShader* Find(const char* entry, int dms, int cms) {
 	for (const auto& p : g_prepared)
@@ -287,7 +393,8 @@ bool CreateObjects() {
 		!MakePs("DenoisePS", 0, 0, g.denoisePS) ||
 		!MakePs("BrightPS", 0, 0, g.brightPS) || !MakePs("Down13PS", 0, 0, g.down13PS) || !MakePs("SourcePS", 0, 0, g.sourcePS) || !MakePs("SourceHPS", 0, 0, g.sourceHPS) ||
 		!MakePs("ApertureBlurPS", 0, 0, g.apertureBlurPS) || !MakePs("GhostPS", 0, 0, g.ghostPS) ||
-		!MakePs("StreakPS", 0, 0, g.streakPS) || !MakePs("GlowHPS", 0, 0, g.glowH) || !MakePs("GlowVPS", 0, 0, g.glowV))
+		!MakePs("StreakPS", 0, 0, g.streakPS) || !MakePs("GlowHPS", 0, 0, g.glowH) || !MakePs("GlowVPS", 0, 0, g.glowV) ||
+		!MakePs("BrightAreaPS", 0, 0, g.brightAreaPS) || !MakePs("CompositeDualPS", 0, 0, g.compositeDualPS))
 		return false;
 
 	D3D11_BUFFER_DESC bd{};
@@ -319,22 +426,39 @@ bool CreateObjects() {
 	bl.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
 	if (FAILED(g.device->CreateBlendState(&bl, &g.opaque))) return false;
 
+	D3D11_BLEND_DESC dbl{};
+	auto& drt = dbl.RenderTarget[0];
+	drt.BlendEnable = TRUE;
+	drt.SrcBlend = D3D11_BLEND_ONE;
+	drt.DestBlend = D3D11_BLEND_SRC1_COLOR;
+	drt.BlendOp = D3D11_BLEND_OP_ADD;
+	drt.SrcBlendAlpha = D3D11_BLEND_ZERO;
+	drt.DestBlendAlpha = D3D11_BLEND_ONE;
+	drt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+	drt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+	if (FAILED(g.device->CreateBlendState(&dbl, &g.dualBlend))) return false;
+
 	if (FAILED(g.device->CreateDeferredContext(0, &g.ctx))) return false;
 	return true;
 }
 
-
-DXGI_FORMAT TypedFrom(DXGI_FORMAT f) {
-	switch (f) {
-	case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
-	case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
-	case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
-	case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-	default:                                return f;
+bool IsUnormTarget(DXGI_FORMAT fmt) {
+	switch (fmt) {
+	case DXGI_FORMAT_R8G8B8A8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8A8_UNORM:
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8X8_UNORM:
+	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+	case DXGI_FORMAT_R10G10B10A2_UNORM:
+		return true;
+	default:
+		return false;
 	}
 }
 
 bool MakeTarget(Gpu::Tex& t, UINT w, UINT h, DXGI_FORMAT fmt, bool renderTarget = true, bool mipmapped = false) {
+	RenderPrivateTextureScope priv;
 	t = Gpu::Tex{};
 	t.w = std::max(w, 1u);
 	t.h = std::max(h, 1u);
@@ -352,6 +476,7 @@ bool MakeTarget(Gpu::Tex& t, UINT w, UINT h, DXGI_FORMAT fmt, bool renderTarget 
 }
 
 bool UploadMask(Gpu::Tex& t, const MaskImage& m) {
+	RenderPrivateTextureScope priv;
 	t = Gpu::Tex{};
 	if (m.pixels.empty() || m.width == 0 || m.height == 0) return false;
 	D3D11_TEXTURE2D_DESC d{};
@@ -367,68 +492,14 @@ bool UploadMask(Gpu::Tex& t, const MaskImage& m) {
 	return true;
 }
 
-// Everything that depends on the target's size, format or sample count. Returns false if any
-// allocation failed, in which case nothing has been drawn and the frame is left as the engine made it.
-bool EnsureTargets(const D3D11_TEXTURE2D_DESC& td, const D3D11_TEXTURE2D_DESC* dd, DXGI_FORMAT fmt) {
-	const DXGI_FORMAT dFmt = dd ? dd->Format : DXGI_FORMAT_UNKNOWN;
-	const UINT dSamples = dd ? dd->SampleDesc.Count : 0;
-	if (g.targetsReady && g.tw == td.Width && g.th == td.Height && g.tSamples == td.SampleDesc.Count &&
-		g.tQuality == td.SampleDesc.Quality && g.tFormat == fmt && g.dw == (dd ? dd->Width : 0) &&
-		g.dh == (dd ? dd->Height : 0) && g.dFormat == dFmt && g.dSamples == dSamples &&
-		g.dQuality == (dd ? dd->SampleDesc.Quality : 0))
-		return true;
-
-	g.targetsReady = false;
-	g.srcRes = g.msaaCopy = g.depthCopy = g.soft = g.gather = Gpu::Tex{};
-	g.tile[0] = g.tile[1] = g.halfBright = g.quarterBright = g.eighthBright = Gpu::Tex{};
-	g.sourceQ = g.sourceE = g.sourceH = Gpu::Tex{};
-	g.ghostSrc = g.ghostOut = g.streakOut = g.glowA = g.glowB = Gpu::Tex{};
-	g.coc.Reset(); g.cocAll.Reset(); g.worldMask.Reset(); g.worldAll.Reset();
-	for (int i = 0; i < kCocMipLevels; ++i) { g.cocMip[i].Reset(); g.cocRtv[i].Reset(); g.worldMip[i].Reset(); g.worldRtv[i].Reset(); }
-	g.focus[0] = g.focus[1] = Gpu::Tex{};
-	g.focusStaging.Reset();
-	g.focusValid = false;
-
-	const UINT w = td.Width, h = td.Height;
+bool EnsureDofTargets(UINT w, UINT h) {
+	if (g.dofTargetsReady && g.dofW == w && g.dofH == h) return true;
+	ReleaseDofTargets();
 	const DXGI_FORMAT hdr = DXGI_FORMAT_R16G16B16A16_FLOAT;
-	if (!MakeTarget(g.srcRes, w, h, fmt, false)) return false;
-	if (td.SampleDesc.Count > 1) {
-		D3D11_TEXTURE2D_DESC d = td;
-		d.Format = fmt; d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-		d.CPUAccessFlags = 0; d.MiscFlags = 0; d.MipLevels = 1; d.ArraySize = 1;
-		D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
-		sv.Format = fmt; sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
-		if (FAILED(g.device->CreateTexture2D(&d, nullptr, &g.msaaCopy.tex)) ||
-			FAILED(g.device->CreateShaderResourceView(g.msaaCopy.tex.Get(), &sv, &g.msaaCopy.srv)))
-			return false;
-	}
-	if (dd) {
-		D3D11_TEXTURE2D_DESC d = *dd;
-		d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE; d.CPUAccessFlags = 0; d.MiscFlags = 0;
-		DXGI_FORMAT view;
-		switch (d.Format) {
-		case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_TYPELESS:
-			d.Format = DXGI_FORMAT_R32_TYPELESS; view = DXGI_FORMAT_R32_FLOAT; break;
-		case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24G8_TYPELESS:
-			d.Format = DXGI_FORMAT_R24G8_TYPELESS; view = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; break;
-		case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_TYPELESS:
-			d.Format = DXGI_FORMAT_R16_TYPELESS; view = DXGI_FORMAT_R16_UNORM; break;
-		case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32G8X24_TYPELESS:
-			d.Format = DXGI_FORMAT_R32G8X24_TYPELESS; view = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
-		default: return false;
-		}
-		D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
-		sv.Format = view;
-		sv.ViewDimension = d.SampleDesc.Count > 1 ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
-		sv.Texture2D.MipLevels = 1;
-		if (FAILED(g.device->CreateTexture2D(&d, nullptr, &g.depthCopy.tex)) ||
-			FAILED(g.device->CreateShaderResourceView(g.depthCopy.tex.Get(), &sv, &g.depthCopy.srv)))
-			return false;
-	}
-
 	// The blur radius / linear-colour image carries a mip chain (up to kCocMipLevels) the wide gather
 	// reads from; a small target cannot hold all of them.
 	{
+		RenderPrivateTextureScope priv;
 		int levels = 1;
 		while (levels < kCocMipLevels && ((std::min)(w, h) >> levels) >= 1) ++levels;
 		g.cocLevels = levels;
@@ -454,36 +525,63 @@ bool EnsureTargets(const D3D11_TEXTURE2D_DESC& td, const D3D11_TEXTURE2D_DESC* d
 			return true;
 		};
 		if (!chain(hdr, g.coc, g.cocAll, g.cocMip, g.cocRtv) ||
-			!chain(DXGI_FORMAT_R16_FLOAT, g.worldMask, g.worldAll, g.worldMip, g.worldRtv))
+			!chain(DXGI_FORMAT_R16_FLOAT, g.worldMask, g.worldAll, g.worldMip, g.worldRtv)) {
+			ReleaseDofTargets();
 			return false;
+		}
 	}
 	const UINT gw = (w + 15) / 16, gh = (h + 15) / 16;
 	if (!MakeTarget(g.tile[0], gw, gh, DXGI_FORMAT_R16_FLOAT) || !MakeTarget(g.tile[1], gw, gh, DXGI_FORMAT_R16_FLOAT) ||
 		!MakeTarget(g.gather, w, h, hdr) || !MakeTarget(g.soft, w, h, hdr) ||
-		!MakeTarget(g.halfBright, (w + 1) / 2, (h + 1) / 2, hdr) ||
+		!MakeTarget(g.focus[0], 1, 1, DXGI_FORMAT_R32_FLOAT) || !MakeTarget(g.focus[1], 1, 1, DXGI_FORMAT_R32_FLOAT)) {
+		ReleaseDofTargets();
+		return false;
+	}
+	g.dofW = w; g.dofH = h; g.dofTargetsReady = true;
+	UpdateAllocatedFlag();
+	return true;
+}
+
+bool EnsureFlareTargets(UINT w, UINT h) {
+	if (g.flareTargetsReady && g.flareW == w && g.flareH == h) return true;
+	ReleaseFlareTargets();
+	const DXGI_FORMAT hdr = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	if (!MakeTarget(g.halfBright, (w + 1) / 2, (h + 1) / 2, hdr) ||
 		!MakeTarget(g.quarterBright, (w + 3) / 4, (h + 3) / 4, hdr) ||
 		!MakeTarget(g.eighthBright, (w + 7) / 8, (h + 7) / 8, hdr) ||
 		!MakeTarget(g.sourceQ, (w + 3) / 4, (h + 3) / 4, hdr) || !MakeTarget(g.sourceE, (w + 7) / 8, (h + 7) / 8, hdr, true, true) ||
 		!MakeTarget(g.sourceH, (w + 7) / 8, (h + 1) / 2, hdr) ||
-		!MakeTarget(g.ghostSrc, (w + 3) / 4, (h + 3) / 4, hdr) ||
 		!MakeTarget(g.ghostOut, (w + 3) / 4, (h + 3) / 4, hdr) ||
-		!MakeTarget(g.streakOut, (w + 1) / 2, (h + 1) / 2, hdr) ||
-		!MakeTarget(g.glowA, (w + 7) / 8, (h + 7) / 8, hdr) || !MakeTarget(g.glowB, (w + 7) / 8, (h + 7) / 8, hdr) ||
-		!MakeTarget(g.focus[0], 1, 1, DXGI_FORMAT_R32_FLOAT) || !MakeTarget(g.focus[1], 1, 1, DXGI_FORMAT_R32_FLOAT) ||
-		!MakeTarget(g.sunVis, 1, 1, DXGI_FORMAT_R16_FLOAT))
+		!MakeTarget(g.glowA, (w + 7) / 8, (h + 7) / 8, hdr) ||
+		!MakeTarget(g.brightArea, 1, 1, DXGI_FORMAT_R16_FLOAT) ||
+		!MakeTarget(g.sunVis, 1, 1, DXGI_FORMAT_R16_FLOAT)) {
+		ReleaseFlareTargets();
 		return false;
-	{
-		D3D11_TEXTURE2D_DESC d{};
-		d.Width = d.Height = 1; d.MipLevels = d.ArraySize = 1; d.Format = DXGI_FORMAT_R32_FLOAT;
-		d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-		g.device->CreateTexture2D(&d, nullptr, &g.focusStaging); // diagnostics only
 	}
-	g.tw = w; g.th = h; g.tSamples = td.SampleDesc.Count; g.tQuality = td.SampleDesc.Quality; g.tFormat = fmt;
-	g.dw = dd ? dd->Width : 0; g.dh = dd ? dd->Height : 0; g.dFormat = dFmt; g.dSamples = dSamples;
-	g.dQuality = dd ? dd->SampleDesc.Quality : 0; g.targetsReady = true;
-	if (MvmDebugLog_Active())
-		MvmDebugLog_LinefAlways("lens.targets", "target=%ux%u samples=%u quality=%u depthCopy=%ux%u depthSamples=%u depthQuality=%u",
-			g.tw, g.th, g.tSamples, g.tQuality, g.dw, g.dh, g.dSamples, g.dQuality);
+	g.flareW = w; g.flareH = h; g.flareTargetsReady = true;
+	UpdateAllocatedFlag();
+	return true;
+}
+
+bool EnsureMsaaCopy(const D3D11_TEXTURE2D_DESC& td, DXGI_FORMAT fmt) {
+	if (g.msaaCopy.tex && g.msaaW == td.Width && g.msaaH == td.Height &&
+		g.msaaSamples == td.SampleDesc.Count && g.msaaQuality == td.SampleDesc.Quality && g.msaaFormat == fmt)
+		return true;
+	ReleaseMsaaCopy();
+	RenderPrivateTextureScope priv;
+	D3D11_TEXTURE2D_DESC d = td;
+	d.Format = fmt; d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	d.CPUAccessFlags = 0; d.MiscFlags = 0; d.MipLevels = 1; d.ArraySize = 1;
+	D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+	sv.Format = fmt; sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+	if (FAILED(g.device->CreateTexture2D(&d, nullptr, &g.msaaCopy.tex)) ||
+		FAILED(g.device->CreateShaderResourceView(g.msaaCopy.tex.Get(), &sv, &g.msaaCopy.srv))) {
+		ReleaseMsaaCopy();
+		return false;
+	}
+	g.msaaW = td.Width; g.msaaH = td.Height; g.msaaSamples = td.SampleDesc.Count;
+	g.msaaQuality = td.SampleDesc.Quality; g.msaaFormat = fmt;
+	UpdateAllocatedFlag();
 	return true;
 }
 
@@ -495,15 +593,15 @@ bool PumpDevice() {
 			g_prepared = g_pending.get();
 			if (g.device && CreateObjects()) {
 				g.ready = true;
-				g_status = "Ready";
+				SetStatusCached("Ready");
 				MvmDebugLog_LinefAlways("lens.shader", "device ready");
 			} else {
 				g_prepFailed = true;
-				g_status = "Could not create lens render objects";
+				SetStatusCached("Could not create lens render objects");
 			}
 		} catch (const std::exception& e) {
 			g_prepFailed = true;
-			g_status = "Lens shader preparation failed; see mvm_debug";
+			SetStatusCached("Lens shader preparation failed; see mvm_debug");
 			MvmDebugLog_LinefAlways("lens.shader", "background preparation failed: %s", e.what());
 		}
 	}
@@ -558,6 +656,7 @@ bool LensFx_Set(const char* key, double value) {
 		g_values[p == FlareDebug ? DofDebug : FlareDebug] = 0;
 		g_rainPreview = false;
 	}
+	SyncAtomicsLocked();
 	return true;
 }
 
@@ -566,6 +665,7 @@ void LensFx_ResetGroup(Group group) {
 	ResetGroup(g_values, group);
 	g_values[GroupSwitch(group)] = 0;
 	if (group == Group::Rain) g_rainPreview = false;
+	SyncAtomicsLocked();
 }
 
 bool LensFx_Preset(Group group, const char* name) {
@@ -576,6 +676,7 @@ bool LensFx_Preset(Group group, const char* name) {
 		: group == Group::Flare ? ApplyFlarePreset(g_values, name) : ApplyRainPreset(g_values, name);
 	g_values[DofDebug] = dofPreview;
 	g_values[FlareDebug] = flarePreview;
+	SyncAtomicsLocked();
 	return applied;
 }
 
@@ -584,35 +685,26 @@ Values LensFx_GetKeyed() {
 	return Keyed(g_values);
 }
 
-bool LensFx_RainOn() {
-	std::lock_guard<std::mutex> lock(g_mutex);
-	return g_values[RainOn] > 0.5f;
-}
+bool LensFx_RainOn() { return g_rainOn.load(std::memory_order_acquire); }
 
 bool LensFx_Active() {
-	std::lock_guard<std::mutex> lock(g_mutex);
-	return g_values[DofOn] > 0.5f || g_values[FlareOn] > 0.5f;
+	const bool active = g_dofOn.load(std::memory_order_acquire) || g_flareOn.load(std::memory_order_acquire);
+	if (!active) {
+		if (auto fn = g_idleReleaseHook.load(std::memory_order_acquire)) fn();
+	}
+	return active;
 }
 
 LensPreview LensFx_GetPreview() {
-	std::lock_guard<std::mutex> lock(g_mutex);
-	if (g_rainPreview) return LensPreview::Rain;
-	if (g_values[FlareOn] > 0.5f && g_values[FlareDebug] > 0) return LensPreview::Flare;
-	if (g_values[DofOn] > 0.5f && g_values[DofDebug] > 0) return LensPreview::Dof;
-	return LensPreview::Picture;
+	return static_cast<LensPreview>(g_preview.load(std::memory_order_acquire));
 }
 
-bool LensFx_DofOn() {
-	std::lock_guard<std::mutex> lock(g_mutex);
-	return g_values[DofOn] > 0.5f;
-}
+bool LensFx_DofOn() { return g_dofOn.load(std::memory_order_acquire); }
 
-bool LensFx_FlareOn() {
-	std::lock_guard<std::mutex> lock(g_mutex);
-	return g_values[FlareOn] > 0.5f;
-}
+bool LensFx_FlareOn() { return g_flareOn.load(std::memory_order_acquire); }
 
 bool LensFx_SunFlares() {
+	if (!g_flareOn.load(std::memory_order_acquire)) return false;
 	std::lock_guard<std::mutex> lock(g_mutex);
 	return g_values[FlareOn] > 0.5f && Keyed(g_values)[FlareSun] > 0.0f;
 }
@@ -625,6 +717,7 @@ bool LensFx_SetBuiltInIris(const char* name) {
 	g_iris = BuildBuiltInMask(id);
 	g_iris.serial = serial;
 	g_values[DofShape] = (float)IrisCustom;
+	SyncAtomicsLocked();
 	return true;
 }
 
@@ -640,6 +733,7 @@ bool LensFx_LoadIrisFile(const char* path, std::string* error) {
 	m.serial = g_iris.serial + 1;
 	g_iris = std::move(m);
 	g_values[DofShape] = (float)IrisCustom;
+	SyncAtomicsLocked();
 	return true;
 }
 
@@ -746,6 +840,7 @@ void LensFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 			std::lock_guard<std::mutex> lock(g_mutex);
 			show = g_rainPreview = toggle ? !g_rainPreview : on;
 			if (show) g_values[DofDebug] = g_values[FlareDebug] = 0;
+			SyncAtomicsLocked();
 		}
 		if (!quiet()) advancedfx::Message("lens: rain only %s.\n", show ? "ON" : "off");
 		return;
@@ -833,23 +928,31 @@ void LensFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd
 // ================================================================================================
 
 void LensFx_BeginDevice(ID3D11Device* device) {
-	if (device && g.device.Get() == device && (g.ready || g_devicePending)) return;
+	g_renderThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
+	if (device && g.device.Get() == device && (g.ready || g_devicePending)) {
+		LensFx_SetIdleReleaseHook(&OnIdleCheck);
+		return;
+	}
 	LensFx_EndDevice();
 	if (!device) return;
 	g.device = device;
+	g_renderThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
+	LensFx_SetIdleReleaseHook(&OnIdleCheck);
 	if (g_prepared.empty()) {
 		if (g_prepFailed) return;
 		g_devicePending = true;
 		if (!g_pending.valid()) g_pending = std::async(std::launch::async, PrepareShaders);
-		g_status = "Preparing lens shaders in the background";
+		SetStatusCached("Preparing lens shaders in the background");
 		return;
 	}
-	if (CreateObjects()) { g.ready = true; g_status = "Ready"; }
-	else g_status = "Could not create lens render objects";
+	if (CreateObjects()) { g.ready = true; SetStatusCached("Ready"); }
+	else SetStatusCached("Could not create lens render objects");
 }
 
 void LensFx_EndDevice() {
+	LensFx_SetIdleReleaseHook(nullptr);
 	LensSunLocator_EndDevice();
+	g_hasAllocatedTargets.store(false, std::memory_order_relaxed);
 	g = Gpu{};
 	g_devicePending = false;
 }
@@ -857,6 +960,7 @@ void LensFx_EndDevice() {
 bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target, ID3D11DepthStencilView* depth,
 	const float* worldToClip, float depthMin, float depthMax, const LensSmoke& smoke, const LensSun& sun,
 	bool keyPass, bool holdFocus, LensPreview preview) {
+	g_renderThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
 	Values L;
 	MaskImage irisPending, dirtPending;
 	bool irisChanged = false, dirtChanged = false;
@@ -879,24 +983,21 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 		if ((s_held++ % 120) == 0)
 			MvmDebugLog_LinefAlways("lens.flare", "held back: key (green screen) pass, dof=%d frames=%u", (int)dofOn, s_held);
 	}
+	if (!dofOn) ReleaseDofTargets();
+	if (!flareWanted) ReleaseFlareTargets();
 	if (!dofOn && !flareOn) {
 		g.focusValid = false;
-		std::lock_guard<std::mutex> lock(g_mutex);
-		g_status = flareWanted ? "Flare held back on the green screen pass" : "Off";
+		if (!flareWanted) ReleaseMsaaCopy();
+		SetStatusCached(flareWanted ? "Flare held back on the green screen pass" : "Off");
 		return false;
 	}
 	if (!immediate || !target) return false;
 	if (!PumpDevice()) return false;
 
-	ComPtr<ID3D11Resource> targetRes;
-	target->GetResource(&targetRes);
 	ComPtr<ID3D11Texture2D> targetTex;
-	if (!targetRes || FAILED(targetRes.As(&targetTex))) return false;
 	D3D11_TEXTURE2D_DESC td{};
-	targetTex->GetDesc(&td);
-	D3D11_RENDER_TARGET_VIEW_DESC rv{};
-	target->GetDesc(&rv);
-	const DXGI_FORMAT fmt = rv.Format != DXGI_FORMAT_UNKNOWN ? rv.Format : TypedFrom(td.Format);
+	DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+	if (!PostPassShared::ResolveTargetInfo(target, &targetTex, td, fmt) || !targetTex) return false;
 	if (td.ArraySize != 1 || td.Width < 16 || td.Height < 16) return false;
 
 	// Depth: without a valid world depth the blur has nothing to follow, so DOF sits out the frame
@@ -915,17 +1016,39 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 		}
 	}
 	if (dofOn && !haveDepth) {
-		dofOn = false;
-		std::lock_guard<std::mutex> lock(g_mutex);
-		g_status = "Waiting for world depth";
+		dofOn = false; // the surfaces and the eased autofocus stay: one frame without depth is no reset
+		SetStatusCached("Waiting for world depth");
 		if (!flareOn) return false;
 	}
 
-	if (!EnsureTargets(td, haveDepth ? &dd : nullptr, fmt)) {
-		std::lock_guard<std::mutex> lock(g_mutex);
-		g_status = "Could not allocate lens surfaces";
+	const bool msaa = td.SampleDesc.Count > 1;
+	const bool useDualBlend = IsUnormTarget(fmt);
+	if (dofOn && !EnsureDofTargets(td.Width, td.Height)) {
+		SetStatusCached("Could not allocate lens surfaces");
 		return false;
 	}
+	if (flareOn && !EnsureFlareTargets(td.Width, td.Height)) {
+		SetStatusCached("Could not allocate lens surfaces");
+		return false;
+	}
+	if (msaa && !useDualBlend) {
+		if (!EnsureMsaaCopy(td, fmt)) {
+			SetStatusCached("Could not allocate lens surfaces");
+			return false;
+		}
+	} else {
+		ReleaseMsaaCopy();
+	}
+	const DXGI_FORMAT dFmt = haveDepth ? dd.Format : DXGI_FORMAT_UNKNOWN;
+	const UINT dSamples = haveDepth ? dd.SampleDesc.Count : 0;
+	const UINT dQuality = haveDepth ? dd.SampleDesc.Quality : 0;
+	const UINT dWidth = haveDepth ? dd.Width : 0;
+	const UINT dHeight = haveDepth ? dd.Height : 0;
+	if (g.dw != dWidth || g.dh != dHeight || g.dFormat != dFmt || g.dSamples != dSamples || g.dQuality != dQuality) {
+		g.dw = dWidth; g.dh = dHeight; g.dFormat = dFmt; g.dSamples = dSamples; g.dQuality = dQuality;
+		g.focusValid = false;
+	}
+
 	if (irisChanged) {
 		g.irisLoaded = UploadMask(g.irisTex, irisPending);
 		g.irisUploaded = irisPending.serial;
@@ -974,22 +1097,44 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 	k.flareC = { fc.c[0], fc.c[1], fc.c[2], fc.c[3] };
 	k.flareTint = { fc.tint[0], fc.tint[1], fc.tint[2], fc.tint[3] };
 	k.streakTint = { fc.streakTint[0], fc.streakTint[1], fc.streakTint[2], fc.streakTint[3] };
-	k.lowRes = { (float)qw, (float)qh, (float)ew, (float)eh };
-	const UINT gw = g.tile[0].w, gh = g.tile[0].h;
-	k.tileInfo = { (float)gw, (float)gh, std::ceil(maxPx / 16.0f) + 1.0f, 0 };
-	k.modes = { dofOn ? 1.f : 0.f, flareOn ? 1.f : 0.f, W / H, 0 };
+	// From the frame size, not the surfaces: an effect that is off has none.
+	k.lowRes = { (float)((td.Width + 3) / 4), (float)((td.Height + 3) / 4), (float)((td.Width + 7) / 8), (float)((td.Height + 7) / 8) };
+	k.tileInfo = { (float)((td.Width + 15) / 16), (float)((td.Height + 15) / 16), std::ceil(maxPx / 16.0f) + 1.0f, 0 };
+	k.modes = { dofOn ? 1.f : 0.f, flareOn ? 1.f : 0.f, W / H, 1.0f }; // w: BrightArea() precomputed into the 1x1 brightArea (slot t3)
+	const UINT gw = dofOn ? g.tile[0].w : 1u, gh = dofOn ? g.tile[0].h : 1u;
 	// The lens: the view actually drawn (CS2's 4:3 fov already widened to this frame) gives the focal
 	// length with dof.followFov on; the foreground scale goes to the shader as a fraction.
 	const float hFov = HorizontalFovDegrees(worldToClip);
 	const float focalMm = LensFocalLength(L, hFov);
-	g_liveHfov.store(hFov);
-	g_liveFocalMm.store(focalMm);
+	g_liveHfov.store(hFov, std::memory_order_relaxed);
+	g_liveFocalMm.store(focalMm, std::memory_order_relaxed);
 	k.dofBand = { L[DofRange], focalMm, L[DofForeground] * 0.01f, 0 };
+    if (dofOn) {
+        const bool blurWeapon = L[DofWeapon] > 0.5f;
+        k.tileInfo.w = blurWeapon ? 2.0f : 1.0f;
+        if (!blurWeapon) {
+            // Conservative exact tap reach (including iris shape, anamorphic squeeze, and mip-5 footprint)
+            // so GatherPS skips worldMask reads only on tiles guaranteed to never touch a weapon pixel.
+            float maxShapeR = 1.0f;
+            const int shape = (int)L[DofShape];
+            if (shape == IrisPolygon) {
+                const float pMax = 1.0f / std::cos((float)kPi / std::max(L[DofBlades], 3.0f));
+                maxShapeR = std::max(1.0f, pMax + (1.0f - pMax) * L[DofRoundness]);
+            } else if (shape == IrisHeart) {
+                maxShapeR = 2.4f;
+            } else if (shape == IrisCustom) {
+                maxShapeR = 1.0f + 1.0f / std::sqrt((float)TapCount(L));
+            }
+            const float sq = std::sqrt(std::max(L[DofSqueeze], 1.0f));
+            k.dofBand.w = std::ceil((maxPx * (maxShapeR / sq) + 64.0f) / 16.0f) + 1.0f;
+            k.cameraPos.w = std::ceil((maxPx * (maxShapeR * sq) + 64.0f) / 16.0f) + 1.0f;
+        }
+    }
 	// Smoke: only with all three parts (coverage, where the smokes are, where the camera is).
 	const int smokeCount = (smoke.absorbance && smoke.width && smoke.height && smoke.haveCamera && smoke.spheres)
 		? std::min(smoke.count, kLensMaxSmokes) : 0;
 	k.smokeInfo = { (float)smokeCount, smokeCount > 0 ? 1.f : 0.f, (float)smoke.width, (float)smoke.height };
-	k.cameraPos = { smoke.camera[0], smoke.camera[1], smoke.camera[2], 0 };
+	k.cameraPos.x = smoke.camera[0]; k.cameraPos.y = smoke.camera[1]; k.cameraPos.z = smoke.camera[2];
 	for (int i = 0; i < smokeCount; ++i)
 		k.smokeSpheres[i] = { smoke.spheres[i * 4], smoke.spheres[i * 4 + 1], smoke.spheres[i * 4 + 2], smoke.spheres[i * 4 + 3] };
 	ID3D11ShaderResourceView* smokeSrv = smokeCount > 0 ? smoke.absorbance : nullptr;
@@ -1001,6 +1146,21 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 	const bool sunOn = flareOn && haveDepth && L[FlareSun] > 0.0f && (sunDirection || sunLocated);
 	const bool sunOnly = L[FlareSunOnly] > 0.5f;
 	k.sunInfo = { sunU, sunV, sunOn ? L[FlareSun] : 0.0f, SunInfoBits(sunDirection, sunLocated != nullptr, sunOnly) };
+
+	// 1. Acquire shared resolved colour & depth copies on the immediate context before recording/executing
+	//    the deferred command list, sharing VRAM and copies with downstream post-passes.
+	PostPassShared::ColorCopyView colorCopy{};
+	if (!PostPassShared::AcquireColorCopyFromTexture(g.device.Get(), immediate, targetTex.Get(), td, fmt, colorCopy, /*needMips=*/false)) {
+		SetStatusCached("Could not allocate lens surfaces");
+		return false;
+	}
+	PostPassShared::DepthCopyView depthCopy{};
+	if (dofOn || sunOn) {
+		if (!PostPassShared::AcquireDepthCopy(g.device.Get(), immediate, depth, depthCopy)) {
+			SetStatusCached("Could not allocate lens surfaces");
+			return false;
+		}
+	}
 
 	ID3D11DeviceContext* c = g.ctx.Get();
 	c->ClearState();
@@ -1018,8 +1178,8 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 
 	struct Bind { UINT slot; ID3D11ShaderResourceView* srv; };
 	auto pass = [&](ID3D11PixelShader* ps, ID3D11RenderTargetView* rtv, UINT w, UINT h, std::initializer_list<Bind> binds) {
-		ID3D11ShaderResourceView* none[23] = {};
-		c->PSSetShaderResources(0, 23, none);
+		ID3D11ShaderResourceView* none[24] = {};
+		c->PSSetShaderResources(0, 24, none);
 		c->OMSetRenderTargets(1, &rtv, nullptr);
 		const D3D11_VIEWPORT vp{ 0, 0, (float)w, (float)h, 0, 1 };
 		c->RSSetViewports(1, &vp);
@@ -1030,8 +1190,8 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 	// The same with two targets: the CoC pass and its mips also write the world mask.
 	auto pass2 = [&](ID3D11PixelShader* ps, ID3D11RenderTargetView* rtv0, ID3D11RenderTargetView* rtv1, UINT w, UINT h,
 		std::initializer_list<Bind> binds) {
-		ID3D11ShaderResourceView* none[23] = {};
-		c->PSSetShaderResources(0, 23, none);
+		ID3D11ShaderResourceView* none[24] = {};
+		c->PSSetShaderResources(0, 24, none);
 		ID3D11RenderTargetView* rtvs[2] = { rtv0, rtv1 };
 		c->OMSetRenderTargets(2, rtvs, nullptr);
 		const D3D11_VIEWPORT vp{ 0, 0, (float)w, (float)h, 0, 1 };
@@ -1046,30 +1206,21 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 	};
 	c->UpdateSubresource(g.cb.Get(), 0, nullptr, &k, 0, 0);
 
-	// 1. Snapshot the frame. An MSAA target is resolved for the passes and also copied whole, so the
-	//    final composite can keep the engine's own per-sample edges wherever nothing was blurred.
-	const bool msaa = td.SampleDesc.Count > 1;
-	if (msaa) {
-		c->ResolveSubresource(g.srcRes.tex.Get(), 0, targetTex.Get(), 0, fmt);
-		c->CopyResource(g.msaaCopy.tex.Get(), targetTex.Get());
-	} else {
-		c->CopyResource(g.srcRes.tex.Get(), targetTex.Get());
-	}
-	const int dms = (haveDepth && dd.SampleDesc.Count > 1) ? 1 : 0;
-	if (dofOn || sunOn) c->CopyResource(g.depthCopy.tex.Get(), depthTex.Get());
+	if (msaa && !useDualBlend) c->CopyResource(g.msaaCopy.tex.Get(), targetTex.Get());
+	const int dms = (haveDepth && depthCopy.isMsaa) ? 1 : 0;
 
 	// 2. Depth of field.
 	if (dofOn) {
 		const int cur = advanceFocus ? 1 - g.focusCur : g.focusCur;
 		if (advanceFocus)
 			pass(g.focusPS[dms].Get(), g.focus[cur].rtv.Get(), 1, 1,
-				{ { 1, g.depthCopy.srv.Get() }, { 3, g.focus[g.focusCur].srv.Get() }, { 20, smokeSrv } });
+				{ { 1, depthCopy.srv }, { 3, g.focus[g.focusCur].srv.Get() }, { 20, smokeSrv } });
 		pass2(g.cocPS[dms].Get(), g.cocRtv[0].Get(), g.worldRtv[0].Get(), td.Width, td.Height,
-			{ { 0, g.srcRes.srv.Get() }, { 1, g.depthCopy.srv.Get() }, { 2, g.focus[cur].srv.Get() }, { 20, smokeSrv } });
+			{ { 0, colorCopy.srv }, { 1, depthCopy.srv }, { 2, g.focus[cur].srv.Get() }, { 20, smokeSrv } });
 		for (int m = 1; m < g.cocLevels; ++m)
 			pass2(g.mipPS.Get(), g.cocRtv[m].Get(), g.worldRtv[m].Get(), std::max(td.Width >> m, 1u), std::max(td.Height >> m, 1u),
 				{ { 4, g.cocMip[m - 1].Get() }, { 21, g.worldMip[m - 1].Get() } });
-		pass(g.tilePS.Get(), g.tile[0].rtv.Get(), gw, gh, { { 4, g.cocAll.Get() } });
+		pass(g.tilePS.Get(), g.tile[0].rtv.Get(), gw, gh, { { 4, g.cocAll.Get() }, { 21, g.worldAll.Get() } });
 		pass(g.dilateH.Get(), g.tile[1].rtv.Get(), gw, gh, { { 5, g.tile[0].srv.Get() } });
 		pass(g.dilateV.Get(), g.tile[0].rtv.Get(), gw, gh, { { 5, g.tile[1].srv.Get() } });
 		pass(g.gatherPS.Get(), g.gather.rtv.Get(), td.Width, td.Height,
@@ -1080,56 +1231,101 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 	}
 
 	// 3. Lens flare, from the (possibly already blurred) frame.
+	bool needGhostOrHalo = false;
+	bool needStreak = false;
+	bool needGlow = false;
 	if (flareOn) {
 		// The flare reads the SHARP frame, blurred or not: a lifted bokeh disc is a huge white shape, and a flare cast
 		// from it would be a wash. Light sources flare where they are, in focus or not.
-		ID3D11ShaderResourceView* flareSrc = g.srcRes.srv.Get();
+		ID3D11ShaderResourceView* flareSrc = colorCopy.srv;
 		if (sunOn) {
 			if (sunLocated) { c->OMSetRenderTargets(0, nullptr, nullptr); LensSunLocator_Resolve(c); }
-			pass(g.sunPS[dms].Get(), g.sunVis.rtv.Get(), 1, 1, { { 1, g.depthCopy.srv.Get() }, { 20, smokeSrv }, { 23, sunLocated } });
+			pass(g.sunPS[dms].Get(), g.sunVis.rtv.Get(), 1, 1, { { 1, depthCopy.srv }, { 20, smokeSrv }, { 23, sunLocated } });
 		}
 		pass(g.brightPS.Get(), g.halfBright.rtv.Get(), hw, hh, { { 8, flareSrc } });
 		setPassSource(hw, hh);
 		pass(g.down13PS.Get(), g.quarterBright.rtv.Get(), qw, qh, { { 9, g.halfBright.srv.Get() } });
 		setPassSource(qw, qh);
 		pass(g.down13PS.Get(), g.eighthBright.rtv.Get(), ew, eh, { { 9, g.quarterBright.srv.Get() } });
-		// The source map: the bright pass kept only where the source is small (a bright ring around it drops
-		// it) and faded at the frame edge. Everything after this reads the source map, never the bright pass.
-		pass(g.sourcePS.Get(), g.sourceQ.rtv.Get(), qw, qh,
-			{ { 8, flareSrc }, { 9, g.quarterBright.srv.Get() }, { 14, g.eighthBright.srv.Get() }, { 22, g.sunVis.srv.Get() }, { 23, sunLocated } });
-		pass(g.down13PS.Get(), g.sourceE.rtv.Get(), ew, eh, { { 9, g.sourceQ.srv.Get() } });
-		// Each aperture tap reads its full footprint, preventing sparse ghost dots.
-		c->OMSetRenderTargets(0, nullptr, nullptr);
-		c->GenerateMips(g.sourceE.srv.Get());
-		pass(g.sourceHPS.Get(), g.sourceH.rtv.Get(), ew, hh, { { 17, g.sourceQ.srv.Get() } });
-		pass(g.apertureBlurPS.Get(), g.ghostSrc.rtv.Get(), qw, qh, { { 18, g.sourceE.srv.Get() } });
-		pass(g.ghostPS.Get(), g.ghostOut.rtv.Get(), qw, qh, { { 16, g.ghostSrc.srv.Get() } });
-		pass(g.streakPS.Get(), g.streakOut.rtv.Get(), hw, hh, { { 17, g.sourceQ.srv.Get() }, { 19, g.sourceH.srv.Get() } });
-		pass(g.glowH.Get(), g.glowB.rtv.Get(), ew, eh, { { 18, g.sourceE.srv.Get() } });
-		pass(g.glowV.Get(), g.glowA.rtv.Get(), ew, eh, { { 12, g.glowB.srv.Get() } });
+		// Precompute the 256-tap BrightArea() once into a 1x1 target (read by CompositeAffine via slot t3).
+		pass(g.brightAreaPS.Get(), g.brightArea.rtv.Get(), 1, 1, { { 14, g.eighthBright.srv.Get() } });
+
+		const bool flareVisible = L[FlareIntensity] > 0.0f;
+		needGhostOrHalo = flareVisible && (L[FlareGhosts] > 0.5f || L[FlareHalo] > 0.0f);
+		needStreak = flareVisible && (L[FlareStreak] > 0.0f || L[FlareStar] > 0.0f);
+		needGlow = flareVisible && (L[FlareGlow] > 0.0f);
+		if (needGhostOrHalo || needStreak || needGlow) {
+			// The source map: the bright pass kept only where the source is small (a bright ring around it drops
+			// it) and faded at the frame edge. Everything after this reads the source map, never the bright pass.
+			pass(g.sourcePS.Get(), g.sourceQ.rtv.Get(), qw, qh,
+				{ { 8, flareSrc }, { 9, g.quarterBright.srv.Get() }, { 14, g.eighthBright.srv.Get() }, { 22, g.sunVis.srv.Get() }, { 23, sunLocated } });
+			if (needGhostOrHalo || needGlow) {
+				pass(g.down13PS.Get(), g.sourceE.rtv.Get(), ew, eh, { { 9, g.sourceQ.srv.Get() } });
+				if (needGhostOrHalo) {
+					// Each aperture tap reads its full footprint, preventing sparse ghost dots.
+					c->OMSetRenderTargets(0, nullptr, nullptr);
+					c->GenerateMips(g.sourceE.srv.Get());
+					// Reuse quarterBright as ghostSrc (no longer read after SourcePS).
+					pass(g.apertureBlurPS.Get(), g.quarterBright.rtv.Get(), qw, qh, { { 18, g.sourceE.srv.Get() } });
+					pass(g.ghostPS.Get(), g.ghostOut.rtv.Get(), qw, qh, { { 16, g.quarterBright.srv.Get() } });
+				}
+			}
+			if (needStreak) {
+				if (L[FlareStreak] > 0.0f)
+					pass(g.sourceHPS.Get(), g.sourceH.rtv.Get(), ew, hh, { { 17, g.sourceQ.srv.Get() } });
+				// Reuse halfBright as streakOut (no longer read after Down13PS).
+				pass(g.streakPS.Get(), g.halfBright.rtv.Get(), hw, hh,
+					{ { 17, g.sourceQ.srv.Get() }, { 19, L[FlareStreak] > 0.0f ? g.sourceH.srv.Get() : nullptr } });
+			}
+			if (needGlow) {
+				// Reuse eighthBright as glowB (no longer read after BrightAreaPS + SourcePS).
+				pass(g.glowH.Get(), g.eighthBright.rtv.Get(), ew, eh, { { 18, g.sourceE.srv.Get() } });
+				pass(g.glowV.Get(), g.glowA.rtv.Get(), ew, eh, { { 12, g.eighthBright.srv.Get() } });
+			}
+		}
 	}
 
 	// 4. Composite back onto the engine's target.
-	pass(g.compositePS[msaa ? 1 : 0].Get(), target, td.Width, td.Height,
-		{ { 0, g.srcRes.srv.Get() }, { 4, g.cocAll.Get() }, { 6, g.soft.srv.Get() },
-		  { 10, g.ghostOut.srv.Get() }, { 11, g.streakOut.srv.Get() }, { 12, g.glowA.srv.Get() },
-		  { 13, msaa ? g.msaaCopy.srv.Get() : nullptr }, { 15, g.dirtTex.srv.Get() },
-		  { 14, flareOn ? g.eighthBright.srv.Get() : nullptr }, { 22, sunOn ? g.sunVis.srv.Get() : nullptr } });
+	ID3D11ShaderResourceView* ghostSrv = needGhostOrHalo ? g.ghostOut.srv.Get() : nullptr;
+	ID3D11ShaderResourceView* streakSrv = needStreak ? g.halfBright.srv.Get() : nullptr;
+	ID3D11ShaderResourceView* glowSrv = needGlow ? g.glowA.srv.Get() : nullptr;
+	if (useDualBlend) {
+		c->OMSetBlendState(g.dualBlend.Get(), blendFactor, 0xffffffff);
+		pass(g.compositeDualPS.Get(), target, td.Width, td.Height,
+			{ { 3, flareOn ? g.brightArea.srv.Get() : nullptr },
+			  { 4, dofOn ? g.cocAll.Get() : nullptr }, { 6, dofOn ? g.soft.srv.Get() : nullptr },
+			  { 10, ghostSrv }, { 11, streakSrv }, { 12, glowSrv },
+			  { 15, g.dirtTex.srv.Get() }, { 22, sunOn ? g.sunVis.srv.Get() : nullptr } });
+	} else {
+		pass(g.compositePS[msaa ? 1 : 0].Get(), target, td.Width, td.Height,
+			{ { 0, colorCopy.srv }, { 3, flareOn ? g.brightArea.srv.Get() : nullptr },
+			  { 4, dofOn ? g.cocAll.Get() : nullptr }, { 6, dofOn ? g.soft.srv.Get() : nullptr },
+			  { 10, ghostSrv }, { 11, streakSrv }, { 12, glowSrv },
+			  { 13, msaa ? g.msaaCopy.srv.Get() : nullptr }, { 15, g.dirtTex.srv.Get() },
+			  { 22, sunOn ? g.sunVis.srv.Get() : nullptr } });
+	}
 	c->ClearState();
 	// The disc found for this render is used up: the next render finds its own.
 	if (sun.located) LensSunLocator_Clear(c);
 
 	ComPtr<ID3D11CommandList> list;
 	if (FAILED(c->FinishCommandList(FALSE, &list))) {
-		std::lock_guard<std::mutex> lock(g_mutex);
-		g_status = "Could not submit lens frame";
+		SetStatusCached("Could not submit lens frame");
 		return false;
 	}
 	{ GPU_PASS_SCOPE(immediate, "lens: depth of field, flare"); immediate->ExecuteCommandList(list.Get(), TRUE); }
-	g_frames.fetch_add(1);
+	PostPassShared::InvalidateSceneColor();
+	g_frames.fetch_add(1, std::memory_order_relaxed);
 
 	// Diagnostics: while mvm_debug runs, read back where autofocus is sitting and say what was drawn.
 	if (MvmDebugLog_Active()) {
+		if (autoFocus && !g.focusStaging) {
+			RenderPrivateTextureScope priv;
+			D3D11_TEXTURE2D_DESC d{};
+			d.Width = d.Height = 1; d.MipLevels = d.ArraySize = 1; d.Format = DXGI_FORMAT_R32_FLOAT;
+			d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+			g.device->CreateTexture2D(&d, nullptr, &g.focusStaging);
+		}
 		if (autoFocus && g.focusStaging) {
 			D3D11_MAPPED_SUBRESOURCE map{};
 			if (g.probeCounter > 0 && SUCCEEDED(immediate->Map(g.focusStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map))) {
@@ -1164,8 +1360,7 @@ bool LensFx_Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* targe
 			}
 		}
 	}
-	std::lock_guard<std::mutex> lock(g_mutex);
-	g_status = "Rendering";
+	SetStatusCached("Rendering");
 	return true;
 }
 

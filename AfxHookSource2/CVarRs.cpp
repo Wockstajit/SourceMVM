@@ -485,7 +485,7 @@ extern "C" FFIBool afx_hook_source2_set_convar_uint(CVarRs_t * p_cvar, CVarGetMo
             p_value->m_i32Value = (signed int)value;
             return FFIBOOL_TRUE;
         case SOURCESDK::CS2::EConVarType_UInt32:
-            p_value->m_u32Value = (unsigned short int)value;
+            p_value->m_u32Value = (uint32_t)value;
             return FFIBOOL_TRUE;
         case SOURCESDK::CS2::EConVarType_Int64:
             p_value->m_i64Value = (int64_t)value;

@@ -59,6 +59,11 @@ unsigned DumpNativeClusterPrograms(const std::string& directory){
         file.write(reinterpret_cast<const char*>(code.data()),code.size());if(file)++written;}
     return written;
 }
+void EndNativeCluster(){
+    auto& cache=Cache();std::lock_guard<std::mutex> lock(cache.lock);
+    cache.device.Reset();cache.depth.Reset();cache.tile.Reset();
+    cache.depthCode.clear();cache.tileCode.clear();
+}
 bool NativeClusterWork::Ensure(ID3D11Device* device,uint32_t count){
     {auto& cache=Cache();std::lock_guard<std::mutex> lock(cache.lock);
         if(cache.device.Get()!=device||!cache.depth||!cache.tile)return false;
@@ -71,8 +76,8 @@ bool NativeClusterWork::Ensure(ID3D11Device* device,uint32_t count){
                 FAILED(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader)))return false;}}
     if(!parameters){D3D11_BUFFER_DESC d{};d.ByteWidth=160;d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         if(FAILED(device->CreateBuffer(&d,nullptr,&parameters)))return false;}
-    const uint32_t padded=((count+31)/32)*32;
-    if(capacity!=padded){items.Reset();planes.Reset();itemSrv.Reset();planeSrv.Reset();itemUav.Reset();planeUav.Reset();capacity=0;
+    const uint32_t padded=(std::max)(32u,((count+31)/32)*32);
+    if(capacity<padded){items.Reset();planes.Reset();itemSrv.Reset();planeSrv.Reset();itemUav.Reset();planeUav.Reset();capacity=0;
         auto buffer=[&](UINT stride,UINT n,ComPtr<ID3D11Buffer>& b,ComPtr<ID3D11ShaderResourceView>& srv,ComPtr<ID3D11UnorderedAccessView>& uav){
             D3D11_BUFFER_DESC d{};d.ByteWidth=stride*n;d.StructureByteStride=stride;d.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
             d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;

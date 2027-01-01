@@ -18,6 +18,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <string_view>
 #include <unordered_map>
 
 namespace Filmmaker::MapData {
@@ -32,16 +33,21 @@ std::string FileStem(const std::string &path) {
     return dot == std::string::npos ? name : name.substr(0, dot);
 }
 
-std::string FileName(const std::string &path) {
+std::string_view FileNameView(std::string_view path) {
     const size_t slash = path.find_last_of("/\\");
-    return slash == std::string::npos ? path : path.substr(slash + 1);
+    return slash == std::string_view::npos ? path : path.substr(slash + 1);
 }
 
-bool ContainsNoCase(const std::string &text, const char *needle) {
-    std::string a = text, b = needle;
-    for (char &c : a) c = char(tolower(static_cast<unsigned char>(c)));
-    for (char &c : b) c = char(tolower(static_cast<unsigned char>(c)));
-    return a.find(b) != std::string::npos;
+bool ContainsNoCase(std::string_view text, std::string_view needle) {
+    if (needle.empty()) return true;
+    if (text.size() < needle.size()) return false;
+    auto low = [](char c) { return (c >= 'A' && c <= 'Z') ? char(c | 0x20) : c; };
+    for (size_t i = 0; i + needle.size() <= text.size(); ++i) {
+        size_t j = 0;
+        while (j < needle.size() && low(text[i + j]) == low(needle[j])) ++j;
+        if (j == needle.size()) return true;
+    }
+    return false;
 }
 
 float SrgbToLinear(float c) {
@@ -102,38 +108,38 @@ struct Material {
     }
 };
 
-const std::unordered_map<std::string, int> &GltfChannelOrder() {
-    // Valve input name -> first glTF channel that accepts it (BaseColor=0, ..., Emissive=5).
-    static const std::unordered_map<std::string, int> order = {
-        {"TextureColor", 0}, {"TextureTranslucency", 0}, {"TextureNormal", 1}, {"TextureRoughness", 2},
-        {"TextureMetalness", 2}, {"TextureSpecularMask", 3}, {"TextureAmbientOcclusion", 4}, {"TextureSelfIllumMask", 5},
-    };
-    return order;
-}
-
 // The glTF channel the exporter ties a texture parameter to: g_tX -> TextureX, matched exactly
 // or as a layered name (TextureXA, TextureX1, TextureX0, TextureLayer1X). -1 when none.
-int FirstGltfChannel(const std::string &param) {
-    std::string input = param;
-    if (input.compare(0, 3, "g_t") == 0) input = "Texture" + input.substr(3);
-    int best = -1;
-    for (const auto &[name, channel] : GltfChannelOrder()) {
-        bool match = input == name;
-        const std::string base = name.substr(7);
-        for (const char *tpl : {"Texture%sA", "Texture%s1", "Texture%s0", "TextureLayer1%s"}) {
-            char buffer[128];
-            snprintf(buffer, sizeof buffer, tpl, base.c_str());
-            match |= input == buffer;
+int FirstGltfChannel(std::string_view param) {
+    std::string_view tail = param;
+    if (tail.size() >= 3 && tail.compare(0, 3, "g_t") == 0) tail.remove_prefix(3);
+    else if (tail.size() >= 7 && tail.compare(0, 7, "Texture") == 0) tail.remove_prefix(7);
+    else return -1;
+    auto matchBase = [&](std::string_view base) {
+        if (tail == base) return true;
+        if (tail.size() == base.size() + 1 && tail.compare(0, base.size(), base) == 0) {
+            const char s = tail.back();
+            if (s == 'A' || s == '1' || s == '0') return true;
         }
-        if (match && (best < 0 || channel < best)) best = channel;
-    }
-    return best;
+        if (tail.size() == 6 + base.size() && tail.compare(0, 6, "Layer1") == 0 &&
+            tail.compare(6, base.size(), base) == 0)
+            return true;
+        return false;
+    };
+    // Sorted by ascending channel so first match equals minimum channel.
+    static constexpr std::pair<const char *, int> kOrder[] = {
+        {"Color", 0}, {"Translucency", 0}, {"Normal", 1}, {"Roughness", 2},
+        {"Metalness", 2}, {"SpecularMask", 3}, {"AmbientOcclusion", 4}, {"SelfIllumMask", 5},
+    };
+    for (const auto &[base, channel] : kOrder)
+        if (matchBase(base)) return channel;
+    return -1;
 }
 
 std::shared_ptr<Material> LoadMaterial(const PackageSet &resources, const std::string &path, const Vec4 &tint) {
     std::vector<uint8_t> bytes;
     if (path.empty() || !resources.Read(path, bytes)) return nullptr;
-    const Kv3 data = Resource(std::move(bytes)).Kv3Block("DATA");
+    const Kv3 data = ResourceView(bytes.data(), bytes.size()).Kv3Block("DATA");
     auto m = std::make_shared<Material>();
     m->name = FileStem(path);
     m->shader = data["m_shaderName"].Str();
@@ -142,7 +148,7 @@ std::shared_ptr<Material> LoadMaterial(const PackageSet &resources, const std::s
     for (const Kv3 &p : data["m_floatParams"].arr) m->floats[p["m_name"].Str()] = float(p["m_flValue"].Number());
     for (const Kv3 &p : data["m_vectorParams"].arr) vectors[p["m_name"].Str()] = ToVec4(p["m_value"], {0, 0, 0, 0});
     for (const Kv3 &p : data["m_textureParams"].arr) {
-        const std::string key = p["m_name"].Str(), value = p["m_pValue"].Str();
+        const std::string &key = p["m_name"].Str(), &value = p["m_pValue"].Str();
         auto it = std::find_if(m->textures.begin(), m->textures.end(), [&](const auto &t) { return t.first == key; });
         if (it != m->textures.end()) it->second = value;
         else m->textures.emplace_back(key, value);
@@ -178,16 +184,47 @@ std::shared_ptr<Material> LoadMaterial(const PackageSet &resources, const std::s
 // ---------------------------------------------------------------------------------------
 // Texture-derived caster inputs.
 
+std::array<double, 3> AverageColor(const Image &image) {
+    double r = 0, g = 0, b = 0, w = 0;
+    const int stepX = std::max(1, image.width / 256), stepY = std::max(1, image.height / 256);
+    static const auto table = [] {
+        std::array<double, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            const double c = i / 255.0;
+            t[size_t(i)] = c <= .04045 ? c / 12.92 : std::pow((c + .055) / 1.055, 2.4);
+        }
+        return t;
+    }();
+    for (int y = 0; y < image.height; y += stepY)
+        for (int x = 0; x < image.width; x += stepX) {
+            const uint8_t *p = image.rgba.data() + (size_t(y) * image.width + x) * 4;
+            const double a = p[3] / 255.0;
+            r += table[p[0]] * a;
+            g += table[p[1]] * a;
+            b += table[p[2]] * a;
+            w += a;
+        }
+    return w > 0 ? std::array<double, 3>{r / w, g / w, b / w} : std::array<double, 3>{.5, .5, .5};
+}
+
 struct TextureCache {
     const PackageSet &resources;
     std::vector<std::string> &warnings;
     std::unordered_map<std::string, std::shared_ptr<Image>> images;
-    // Decoded RGBA is kept only up to a byte budget, oldest first out: a big map decodes hundreds
-    // of full-resolution textures and used to hold every one until extraction ended. Evicting is
-    // safe because callers keep their own shared_ptr; a re-request decodes again.
+    // Opaque materials only ever need the 24-byte average linear color: keep it in a tiny dedicated
+    // map computed via selective mip-0 BC block decoding so opaque textures never touch the 256 MiB
+    // RGBA cache or evict cutout/stained-glass textures.
+    std::unordered_map<std::string, std::array<double, 3>> avgColors;
     static constexpr size_t kBudgetBytes = size_t(256) << 20;
     std::deque<std::string> order;
     size_t bytesHeld = 0;
+
+    void Clear() {
+        images.clear();
+        avgColors.clear();
+        order.clear();
+        bytesHeld = 0;
+    }
 
     void Remember(const std::string &path, const std::shared_ptr<Image> &image) {
         images[path] = image;
@@ -221,30 +258,27 @@ struct TextureCache {
         Remember(path, image);
         return image;
     }
-};
 
-std::array<double, 3> AverageColor(const Image &image) {
-    double r = 0, g = 0, b = 0, w = 0;
-    const int stepX = std::max(1, image.width / 256), stepY = std::max(1, image.height / 256);
-    static const auto table = [] {
-        std::array<double, 256> t{};
-        for (int i = 0; i < 256; ++i) {
-            const double c = i / 255.0;
-            t[size_t(i)] = c <= .04045 ? c / 12.92 : std::pow((c + .055) / 1.055, 2.4);
+    std::array<double, 3> GetAverageColor(const std::string &path) {
+        if (const auto it = avgColors.find(path); it != avgColors.end()) return it->second;
+        if (const auto it = images.find(path); it != images.end()) {
+            const std::array<double, 3> avg = it->second ? AverageColor(*it->second) : std::array<double, 3>{.5, .5, .5};
+            avgColors[path] = avg;
+            return avg;
         }
-        return t;
-    }();
-    for (int y = 0; y < image.height; y += stepY)
-        for (int x = 0; x < image.width; x += stepX) {
-            const uint8_t *p = image.rgba.data() + (size_t(y) * image.width + x) * 4;
-            const double a = p[3] / 255.0;
-            r += table[p[0]] * a;
-            g += table[p[1]] * a;
-            b += table[p[2]] * a;
-            w += a;
+        std::array<double, 3> avg{.5, .5, .5};
+        std::vector<uint8_t> bytes;
+        if (resources.Read(path, bytes)) {
+            try {
+                avg = ComputeTextureAverageColor(bytes);
+            } catch (const std::exception &e) {
+                warnings.push_back("texture " + path + ": " + e.what());
+            }
         }
-    return w > 0 ? std::array<double, 3>{r / w, g / w, b / w} : std::array<double, 3>{.5, .5, .5};
-}
+        avgColors[path] = avg;
+        return avg;
+    }
+};
 
 // Stained-glass transmission image: at most 512 on the long side, resampled with GDI+
 // high-quality bicubic exactly as the runtime cache has always been produced.
@@ -302,19 +336,23 @@ uint32_t PackAlbedo(const std::array<double, 3> &c) {
 // Batches (VisualShadowConverter).
 
 struct Batch {
-    std::vector<float> vertices; // x y z u v w0 w1 w2
+    bool fullVertices = false;     // true for cutout, animated, or stained batches (8 floats/vert)
+    std::vector<Float3> rigidVerts; // compact x y z (12 B/vert) for plain opaque batches
+    std::vector<float> vertices;   // x y z u v w0 w1 w2 (32 B/vert) when fullVertices == true
     std::vector<uint32_t> indices;
     std::vector<uint8_t> alpha{255};
     int width = 1, height = 1;
     float cutoff = 0;
     int addressU = 0, addressV = 0;
-    bool missingWeights = false, stained = false, dropped = false;
+    bool missingWeights = false, stained = false, dropped = false, invalidValue = false;
     bool transmissive = false; // the material lets light through to its back face (kRigidTransmissive)
     std::string material;
     float animation[8] = {0, 0, 1, 1, 0, 0, 1, 1};
     uint32_t albedo = 0x808080;
     std::vector<uint8_t> color;
     int colorWidth = 0, colorHeight = 0;
+
+    size_t VertexCount() const { return fullVertices ? vertices.size() / 8 : rigidVerts.size(); }
 };
 
 bool AllowedShader(const std::string &shader, bool &foliage, bool &blockerShader) {
@@ -358,15 +396,23 @@ OverrideHit FindOverride(const std::vector<MaterialOverride> &overrides, int mes
     return hit;
 }
 
+struct DrawCallStreams {
+    const GpuBuffer *position = nullptr, *normal = nullptr, *uv = nullptr, *color = nullptr;
+    const VertexAttribute *positionAttr = nullptr, *normalAttr = nullptr, *uvAttr = nullptr, *colorAttr = nullptr;
+    bool canPos = false, canNormal = false, canUv = false, canColor = false;
+    bool isTriangles = false;
+    int64_t ibIndex = -1, baseVertex = 0, startIndex = 0, indexCount = 0;
+};
+
+struct CachedMeshMeta {
+    std::vector<const Kv3 *> drawCalls;
+    std::vector<DrawCallStreams> streams;
+};
+
 struct Primitive {
     std::shared_ptr<MeshData> mesh;
     size_t drawCall = 0;
     int material = -1;
-};
-
-struct DrawCallStreams {
-    const GpuBuffer *position = nullptr, *normal = nullptr, *uv = nullptr, *color = nullptr;
-    const VertexAttribute *positionAttr = nullptr, *normalAttr = nullptr, *uvAttr = nullptr, *colorAttr = nullptr;
 };
 
 class NodeExporter {
@@ -375,6 +421,11 @@ public:
         : resources(r), textures(t), batches(b), water(wa), warnings(w) {}
 
     void Export(const Kv3 &node) {
+        // Keep exact per-node batching & mesh-tint grouping for 100% parity with compare-map-data.py,
+        // while preserving loaded models/meshes/materials/meshMeta across all world nodes.
+        exportedMeshes.clear();
+        grouped.clear();
+
         std::map<uint32_t, std::vector<MaterialOverride>> overrides;
         for (const Kv3 &o : node["m_materialOverrides"].arr) {
             MaterialOverride m;
@@ -390,7 +441,7 @@ public:
         const auto &sceneObjects = node["m_sceneObjects"].arr;
         for (size_t index = 0; index < sceneObjects.size(); ++index) {
             const Kv3 &so = sceneObjects[index];
-            const std::string model = so["m_renderableModel"].Str();
+            const std::string &model = so["m_renderableModel"].Str();
             if (model.empty()) continue;
             auto data = Model(model);
             if (!data) continue;
@@ -402,12 +453,26 @@ public:
             LoadModelNodes(*data, FileStem(model), ToPlacement(so["m_vTransform"]), tint, skin, it == overrides.end() ? none : it->second);
         }
         for (const Kv3 &so : node["m_aggregateSceneObjects"].arr) {
-            const std::string model = so["m_renderableModel"].Str();
+            const std::string &model = so["m_renderableModel"].Str();
             if (model.empty()) continue;
             auto data = Model(model);
             if (!data) continue;
             if (!AggregateFragments(*data, so)) LoadModelNodes(*data, FileStem(model), Placement{}, {1, 1, 1, 1});
         }
+    }
+
+    void ClearCaches() {
+        exportedMeshes.clear();
+        grouped.clear();
+        meshMeta.clear();
+        materialKeys.clear();
+        materials.clear();
+        models.clear();
+        meshes.clear();
+        remapStamp.clear();
+        remapStamp.shrink_to_fit();
+        remapValue.clear();
+        remapValue.shrink_to_fit();
     }
 
 private:
@@ -420,8 +485,13 @@ private:
     std::map<std::pair<std::string, Vec4>, int> materialKeys;
     std::vector<std::shared_ptr<Material>> materials;
     std::map<int64_t, size_t> grouped; // materialId*2+missingWeights -> batch index
-    std::map<std::string, std::shared_ptr<ModelData>> models;
-    std::map<std::string, std::shared_ptr<MeshData>> meshes;
+    std::unordered_map<std::string, std::shared_ptr<ModelData>> models;
+    std::unordered_map<std::string, std::shared_ptr<MeshData>> meshes;
+    std::unordered_map<const MeshData *, CachedMeshMeta> meshMeta;
+    // Flat generation-stamped vertex remap reused across every Emit() call (zero heap allocs).
+    std::vector<uint32_t> remapStamp;
+    std::vector<uint32_t> remapValue;
+    uint32_t remapGen = 0;
 
     std::shared_ptr<ModelData> Model(const std::string &path) {
         auto it = models.find(path);
@@ -430,7 +500,8 @@ private:
         std::vector<uint8_t> bytes;
         if (resources.Read(path, bytes)) {
             try {
-                m = std::make_shared<ModelData>(LoadModel(std::move(bytes)));
+                // Only decompress the lowest LOD embedded meshes (what MapCasters actually uses).
+                m = std::make_shared<ModelData>(LoadModel(std::move(bytes), -2));
             } catch (const std::exception &e) {
                 warnings.push_back("model " + path + ": " + e.what());
             }
@@ -455,15 +526,53 @@ private:
         return m;
     }
 
+    const CachedMeshMeta &MetaFor(const MeshData &mesh) {
+        auto it = meshMeta.find(&mesh);
+        if (it != meshMeta.end()) return it->second;
+        CachedMeshMeta meta;
+        for (const Kv3 &so : mesh.data["m_sceneObjects"].arr)
+            for (const Kv3 &dc : so["m_drawCalls"].arr) meta.drawCalls.push_back(&dc);
+        meta.streams.reserve(meta.drawCalls.size());
+        std::vector<const VertexAttribute *> attrs;
+        for (const Kv3 *dcPtr : meta.drawCalls) {
+            const Kv3 &dc = *dcPtr;
+            DrawCallStreams s;
+            const Kv3 &prim = dc["m_nPrimitiveType"];
+            s.isTriangles = prim.type == Kv3::Type::String ? prim.s == "RENDER_PRIM_TRIANGLES" : prim.Integer() == 5;
+            s.ibIndex = dc["m_indexBuffer"]["m_hBuffer"].Integer(-1);
+            s.baseVertex = dc["m_nBaseVertex"].Integer();
+            s.startIndex = dc["m_nStartIndex"].Integer();
+            s.indexCount = dc["m_nIndexCount"].Integer();
+            for (const Kv3 &vbInfo : dc["m_vertexBuffers"].arr) {
+                const int64_t index = vbInfo["m_hBuffer"].Integer(-1);
+                if (index < 0 || size_t(index) >= mesh.vertexBuffers.size()) continue;
+                const GpuBuffer &vb = mesh.vertexBuffers[size_t(index)];
+                if (vb.count == 0) continue;
+                attrs.clear();
+                attrs.reserve(vb.attributes.size());
+                for (const auto &a : vb.attributes) attrs.push_back(&a);
+                std::stable_sort(attrs.begin(), attrs.end(), [](const VertexAttribute *a, const VertexAttribute *b) {
+                    return a->semanticIndex != b->semanticIndex ? a->semanticIndex < b->semanticIndex : a->offset < b->offset;
+                });
+                for (const VertexAttribute *a : attrs) {
+                    const int components = FormatComponents(a->format);
+                    if (a->semantic == "POSITION") { s.position = &vb; s.positionAttr = a; }
+                    else if (a->semantic == "NORMAL") { s.normal = &vb; s.normalAttr = a; }
+                    else if (a->semantic == "TEXCOORD" && components == 2 && !s.uv) { s.uv = &vb; s.uvAttr = a; }
+                    else if (a->semantic == "COLOR" && a->semanticIndex == 0 && components > 1 && !s.color) { s.color = &vb; s.colorAttr = a; }
+                }
+            }
+            s.canPos = s.position && CanReadFloat3(*s.position, *s.positionAttr);
+            s.canNormal = s.normal && CanReadNormals(*s.normal, *s.normalAttr);
+            s.canUv = s.uv && CanReadFloat2(*s.uv, *s.uvAttr);
+            s.canColor = s.color && CanReadFloat4(*s.color, *s.colorAttr);
+            meta.streams.push_back(s);
+        }
+        return meshMeta.emplace(&mesh, std::move(meta)).first->second;
+    }
+
     // Embedded meshes pair positionally with the LOD mask list (shorter list wins).
     size_t EmbeddedCount(const ModelData &m) const { return std::min(m.embedded.size(), m.lodMasks.size()); }
-
-    static std::vector<const Kv3 *> DrawCalls(const MeshData &mesh) {
-        std::vector<const Kv3 *> out;
-        for (const Kv3 &so : mesh.data["m_sceneObjects"].arr)
-            for (const Kv3 &dc : so["m_drawCalls"].arr) out.push_back(&dc);
-        return out;
-    }
 
     static std::string OwnMaterial(const Kv3 &drawCall) {
         std::string path = drawCall["m_material"].Str();
@@ -523,7 +632,7 @@ private:
         };
         std::vector<Entry> list;
         for (size_t k = 0; k < EmbeddedCount(model); ++k)
-            if (model.InLod(model.embedded[k].meshIndex, lod))
+            if (model.InLod(model.embedded[k].meshIndex, lod) && model.embedded[k].mesh)
                 list.push_back({model.embedded[k].mesh, name + "." + model.embedded[k].name, model.embedded[k].meshIndex});
         for (size_t k = 0; k < model.refMeshes.size(); ++k) {
             if (model.refMeshes[k].empty() || !model.InLod(int(k), lod)) continue;
@@ -531,8 +640,8 @@ private:
             if (mesh) list.push_back({mesh, FileStem(model.refMeshes[k]), int(k)});
         }
         for (const Entry &entry : list) {
-            const auto drawCalls = DrawCalls(*entry.mesh);
             if (entry.mesh->data["m_sceneObjects"].arr.empty()) continue;
+            const auto &drawCalls = MetaFor(*entry.mesh).drawCalls;
             // A skinned or overridden mesh is cached under its own key. The key holds the materials
             // the skin resolves to (two models can share a mesh and a skin name but map it to
             // different materials) and the full override paths and tints, so nothing collides.
@@ -550,6 +659,7 @@ private:
             auto it = exportedMeshes.find(meshName);
             if (it == exportedMeshes.end()) {
                 std::vector<Primitive> prims;
+                prims.reserve(drawCalls.size());
                 for (size_t d = 0; d < drawCalls.size(); ++d) {
                     const OverrideHit hit = FindOverride(overrides, entry.meshIndex, d);
                     const std::string *replacement = hit.material;
@@ -587,9 +697,10 @@ private:
             mesh = Mesh(refs[0]);
             if (!mesh) return false;
         }
+        if (!mesh) return false;
         const auto &fragments = so["m_aggregateMeshes"].arr;
         if (!fragments.empty() && !fragments[0].Find("m_nDrawCallIndex")) return false;
-        const auto drawCalls = DrawCalls(*mesh);
+        const auto &drawCalls = MetaFor(*mesh).drawCalls;
         const auto &transforms = so["m_fragmentTransforms"].arr;
         size_t transformIndex = 0;
         for (const Kv3 &f : fragments) {
@@ -609,41 +720,17 @@ private:
         return true;
     }
 
-    DrawCallStreams Streams(const MeshData &mesh, const Kv3 &drawCall) {
-        DrawCallStreams s;
-        for (const Kv3 &vbInfo : drawCall["m_vertexBuffers"].arr) {
-            const int64_t index = vbInfo["m_hBuffer"].Integer(-1);
-            if (index < 0 || size_t(index) >= mesh.vertexBuffers.size()) continue;
-            const GpuBuffer &vb = mesh.vertexBuffers[size_t(index)];
-            if (vb.count == 0) continue;
-            std::vector<const VertexAttribute *> attrs;
-            for (const auto &a : vb.attributes) attrs.push_back(&a);
-            std::stable_sort(attrs.begin(), attrs.end(), [](const VertexAttribute *a, const VertexAttribute *b) {
-                return a->semanticIndex != b->semanticIndex ? a->semanticIndex < b->semanticIndex : a->offset < b->offset;
-            });
-            for (const VertexAttribute *a : attrs) {
-                const int components = FormatComponents(a->format);
-                if (a->semantic == "POSITION") { s.position = &vb; s.positionAttr = a; }
-                else if (a->semantic == "NORMAL") { s.normal = &vb; s.normalAttr = a; }
-                else if (a->semantic == "TEXCOORD" && components == 2 && !s.uv) { s.uv = &vb; s.uvAttr = a; }
-                else if (a->semantic == "COLOR" && a->semanticIndex == 0 && components > 1 && !s.color) { s.color = &vb; s.colorAttr = a; }
-            }
-        }
-        return s;
-    }
-
     void Emit(const Primitive &p, const Placement &placement) {
         if (p.material < 0) return;
         const Material &m = *materials[size_t(p.material)];
-        const auto drawCalls = DrawCalls(*p.mesh);
-        const Kv3 &dc = *drawCalls[p.drawCall];
-        const Kv3 &prim = dc["m_nPrimitiveType"];
-        if (!(prim.type == Kv3::Type::String ? prim.s == "RENDER_PRIM_TRIANGLES" : prim.Integer() == 5)) {
+        const CachedMeshMeta &meta = MetaFor(*p.mesh);
+        const DrawCallStreams &s = meta.streams[p.drawCall];
+        if (!s.isTriangles) {
             warnings.push_back("non-triangle draw call left out: " + m.name);
             return;
         }
         if (ContainsNoCase(m.shader, "water")) {
-            EmitWater(p, placement, dc);
+            EmitWater(p, placement, s);
             return;
         }
         bool foliage = false, blockerShader = false;
@@ -655,7 +742,6 @@ private:
         if (m.Int("F_DO_NOT_CAST_SHADOWS") != 0) return;
         if (m.Int("F_OVERLAY") != 0 || m.Int("F_TRANSLUCENT") != 0 || m.Int("F_ADDITIVE_BLEND") != 0 || m.blend) return;
 
-        const DrawCallStreams s = Streams(*p.mesh, dc);
         const bool missingWeights = m.Int("F_VERTEX_ANIMATION") != 0 && !s.color;
         const int64_t key = int64_t(p.material) * 2 + (missingWeights ? 1 : 0);
         auto found = grouped.find(key);
@@ -669,78 +755,100 @@ private:
         b.transmissive = m.Int("F_TRANSMISSIVE_BACKFACE_NDOTL") != 0;
 
         if (!s.position) { warnings.push_back("draw call without positions: " + m.name); return; }
-        std::vector<Float3> pos;
-        if (!ReadFloat3(*s.position, *s.positionAttr, pos)) { warnings.push_back("unsupported position format: " + m.name); return; }
-        // Overlay (decal) surfaces sit pushed out along their normals, as the exported scene has them.
-        std::vector<Float3> normals;
-        if (m.overlay && s.normal && ReadNormals(*s.normal, *s.normalAttr, normals) && normals.size() == pos.size()) {
-            constexpr double offset = double(0.01f / 0.0254f) / 0.0254;
-            for (size_t v = 0; v < pos.size(); ++v)
-                for (int c = 0; c < 3; ++c) pos[v][size_t(c)] = float(pos[v][size_t(c)] + normals[v][size_t(c)] * offset);
-        }
+        if (!s.canPos) { warnings.push_back("unsupported position format: " + m.name); return; }
+        const uint32_t posCount = s.position->count;
+        const bool useOverlay = m.overlay && s.canNormal && s.normal->count == posCount;
         const bool textured = b.cutoff > 0 || b.stained || cutout;
-        std::vector<std::array<float, 2>> uv;
-        if (textured) {
-            if (!s.uv || !ReadFloat2(*s.uv, *s.uvAttr, uv) || uv.size() != pos.size()) {
-                warnings.push_back("textured caster without usable UVs left out: " + m.name);
-                return;
-            }
+        if (textured && (!s.canUv || s.uv->count != posCount)) {
+            warnings.push_back("textured caster without usable UVs left out: " + m.name);
+            return;
         }
-        std::vector<std::array<float, 4>> colors;
-        if (s.color && !ReadFloat4(*s.color, *s.colorAttr, colors)) colors.clear();
-        if (!colors.empty() && colors.size() != pos.size()) colors.clear();
-        if ((b.animation[0] > 0 || b.animation[4] > 0) && colors.empty()) {
+        const bool hasColors = s.canColor && s.color->count == posCount;
+        if ((b.animation[0] > 0 || b.animation[4] > 0) && !hasColors) {
             warnings.push_back("animated foliage without weights kept static: " + m.name);
             b.animation[0] = b.animation[4] = 0;
         }
 
-        const int64_t ibIndex = dc["m_indexBuffer"]["m_hBuffer"].Integer(-1);
-        if (ibIndex < 0 || size_t(ibIndex) >= p.mesh->indexBuffers.size()) throw MapDataError("invalid index buffer");
-        const GpuBuffer &ib = p.mesh->indexBuffers[size_t(ibIndex)];
-        const int64_t baseVertex = dc["m_nBaseVertex"].Integer(), start = dc["m_nStartIndex"].Integer(), count = dc["m_nIndexCount"].Integer();
+        if (s.ibIndex < 0 || size_t(s.ibIndex) >= p.mesh->indexBuffers.size()) throw MapDataError("invalid index buffer");
+        const GpuBuffer &ib = p.mesh->indexBuffers[size_t(s.ibIndex)];
+        const int64_t baseVertex = s.baseVertex, start = s.startIndex, count = s.indexCount;
         if (start < 0 || count < 0 || (ib.stride != 2 && ib.stride != 4) || size_t(start + count) * ib.stride > ib.data.size())
             throw MapDataError("invalid index range");
         if (count % 3) throw MapDataError("invalid index count");
-        std::unordered_map<int64_t, uint32_t> remap;
+
+        // Flat generation-stamped remap avoids per-draw-call unordered_map and decodes ONLY
+        // vertices referenced by this draw call (O(indexCount) instead of O(vb.count)).
+        if (remapStamp.size() < posCount) {
+            remapStamp.resize(posCount, 0);
+            remapValue.resize(posCount, 0);
+        }
+        if (++remapGen == 0) {
+            std::fill(remapStamp.begin(), remapStamp.end(), 0);
+            remapGen = 1;
+        }
+        b.indices.reserve(b.indices.size() + size_t(count));
+        const bool fullVerts = b.fullVertices;
+        const bool readColors = fullVerts && hasColors;
+        const uint8_t *ibData = ib.data.data();
+        const bool stride4 = ib.stride == 4;
+        constexpr double overlayOffset = double(0.01f / 0.0254f) / 0.0254;
         for (int64_t i = 0; i < count; ++i) {
             int64_t vertex;
-            if (ib.stride == 4) {
+            if (stride4) {
                 int32_t v;
-                std::memcpy(&v, ib.data.data() + size_t(start + i) * 4, 4);
+                std::memcpy(&v, ibData + size_t(start + i) * 4, 4);
                 vertex = int64_t(int32_t(uint32_t(v) + uint32_t(baseVertex)));
             } else {
                 uint16_t v;
-                std::memcpy(&v, ib.data.data() + size_t(start + i) * 2, 2);
+                std::memcpy(&v, ibData + size_t(start + i) * 2, 2);
                 vertex = baseVertex + v;
             }
-            if (vertex < 0 || size_t(vertex) >= pos.size()) throw MapDataError("invalid visual index");
-            auto r = remap.find(vertex);
-            if (r == remap.end()) {
-                r = remap.emplace(vertex, uint32_t(b.vertices.size() / 8)).first;
-                const Float3 w = placement.Apply(pos[size_t(vertex)]);
-                b.vertices.insert(b.vertices.end(), {w[0], w[1], w[2]});
-                b.vertices.push_back(textured ? uv[size_t(vertex)][0] : 0.f);
-                b.vertices.push_back(textured ? uv[size_t(vertex)][1] : 0.f);
-                for (int c = 0; c < 3; ++c) {
-                    const float weight = colors.empty() ? 0.f : colors[size_t(vertex)][size_t(c)];
-                    b.vertices.push_back(std::isnan(weight) ? 0.f : std::clamp(weight, 0.f, 1.f));
+            if (vertex < 0 || size_t(vertex) >= posCount) throw MapDataError("invalid visual index");
+            const uint32_t vi = uint32_t(vertex);
+            if (remapStamp[vi] != remapGen) {
+                remapStamp[vi] = remapGen;
+                Float3 pos = ReadFloat3At(*s.position, *s.positionAttr, vi);
+                if (useOverlay) {
+                    const Float3 n = ReadNormalAt(*s.normal, *s.normalAttr, vi, true);
+                    for (int c = 0; c < 3; ++c) pos[size_t(c)] = float(pos[size_t(c)] + n[size_t(c)] * overlayOffset);
+                }
+                const Float3 w = placement.Apply(pos);
+                if (fullVerts) {
+                    remapValue[vi] = uint32_t(b.vertices.size() / 8);
+                    const std::array<float, 2> uvVal = textured ? ReadFloat2At(*s.uv, *s.uvAttr, vi) : std::array<float, 2>{0.f, 0.f};
+                    float w0 = 0.f, w1 = 0.f, w2 = 0.f;
+                    if (readColors) {
+                        const std::array<float, 4> col = ReadFloat4At(*s.color, *s.colorAttr, vi);
+                        w0 = std::isnan(col[0]) ? 0.f : std::clamp(col[0], 0.f, 1.f);
+                        w1 = std::isnan(col[1]) ? 0.f : std::clamp(col[1], 0.f, 1.f);
+                        w2 = std::isnan(col[2]) ? 0.f : std::clamp(col[2], 0.f, 1.f);
+                    }
+                    const float packed[8] = {w[0], w[1], w[2], uvVal[0], uvVal[1], w0, w1, w2};
+                    b.vertices.insert(b.vertices.end(), packed, packed + 8);
+                } else {
+                    remapValue[vi] = uint32_t(b.rigidVerts.size());
+                    b.rigidVerts.push_back(w);
+                    if (textured) {
+                        const std::array<float, 2> uvVal = ReadFloat2At(*s.uv, *s.uvAttr, vi);
+                        if (!std::isfinite(uvVal[0]) || std::fabs(uvVal[0]) > 100000 ||
+                            !std::isfinite(uvVal[1]) || std::fabs(uvVal[1]) > 100000)
+                            b.invalidValue = true;
+                    }
                 }
             }
-            b.indices.push_back(r->second);
+            b.indices.push_back(remapValue[vi]);
         }
     }
 
     // WATER SURFACES (CS2's water shaders) cast nothing, but the coatings and the relighting must know
     // where water lies: snow and sand are not laid over it, and it keeps the game's own shading. Only
     // the triangles' world positions are kept.
-    void EmitWater(const Primitive &p, const Placement &placement, const Kv3 &dc) {
-        const DrawCallStreams s = Streams(*p.mesh, dc);
-        std::vector<Float3> pos;
-        if (!s.position || !ReadFloat3(*s.position, *s.positionAttr, pos)) return;
-        const int64_t ibIndex = dc["m_indexBuffer"]["m_hBuffer"].Integer(-1);
-        if (ibIndex < 0 || size_t(ibIndex) >= p.mesh->indexBuffers.size()) return;
-        const GpuBuffer &ib = p.mesh->indexBuffers[size_t(ibIndex)];
-        const int64_t baseVertex = dc["m_nBaseVertex"].Integer(), start = dc["m_nStartIndex"].Integer(), count = dc["m_nIndexCount"].Integer();
+    void EmitWater(const Primitive &p, const Placement &placement, const DrawCallStreams &s) {
+        if (!s.canPos) return;
+        const uint32_t posCount = s.position->count;
+        if (s.ibIndex < 0 || size_t(s.ibIndex) >= p.mesh->indexBuffers.size()) return;
+        const GpuBuffer &ib = p.mesh->indexBuffers[size_t(s.ibIndex)];
+        const int64_t baseVertex = s.baseVertex, start = s.startIndex, count = s.indexCount;
         if (start < 0 || count < 0 || count % 3 || (ib.stride != 2 && ib.stride != 4) || size_t(start + count) * ib.stride > ib.data.size()) return;
         std::vector<Float3> tris;
         tris.reserve(size_t(count));
@@ -755,8 +863,8 @@ private:
                 std::memcpy(&v, ib.data.data() + size_t(start + i) * 2, 2);
                 vertex = baseVertex + v;
             }
-            if (vertex < 0 || size_t(vertex) >= pos.size()) return;
-            const Float3 w = placement.Apply(pos[size_t(vertex)]);
+            if (vertex < 0 || size_t(vertex) >= posCount) return;
+            const Float3 w = placement.Apply(ReadFloat3At(*s.position, *s.positionAttr, uint32_t(vertex)));
             if (!std::isfinite(w[0]) || !std::isfinite(w[1]) || !std::isfinite(w[2]) ||
                 std::fabs(w[0]) > 100000 || std::fabs(w[1]) > 100000 || std::fabs(w[2]) > 100000) return;
             tris.push_back(w);
@@ -777,13 +885,22 @@ private:
             warnings.push_back("invalid texture addressing, using wrap: " + m.name);
             b.addressU = b.addressV = 0;
         }
-        std::shared_ptr<Image> base = m.baseTexture.empty() ? nullptr : textures.Get(m.baseTexture);
+        // Only decode full RGBA when cutout/stained needs the pixel buffer; opaque materials use
+        // selective mip-0 BC block AverageColor (0 bytes RGBA, bit-identical).
+        std::shared_ptr<Image> base;
+        if (cutout || (stained && (m.emissiveTexture.empty() || m.Int("F_SELF_ILLUM") != 1))) {
+            base = m.baseTexture.empty() ? nullptr : textures.Get(m.baseTexture);
+        }
         if (blocker) {
             b.albedo = 0x404040;
         } else {
             std::array<double, 3> c{m.factor[0], m.factor[1], m.factor[2]};
             if (base) {
                 const auto avg = AverageColor(*base);
+                textures.avgColors.emplace(m.baseTexture, avg);
+                for (int i = 0; i < 3; ++i) c[size_t(i)] *= avg[size_t(i)];
+            } else if (!m.baseTexture.empty() && !cutout) {
+                const auto avg = textures.GetAverageColor(m.baseTexture);
                 for (int i = 0; i < 3; ++i) c[size_t(i)] *= avg[size_t(i)];
             } else {
                 for (double &v : c) v *= .5;
@@ -804,7 +921,7 @@ private:
                 values[i] = valid ? it->second : 0;
             }
             const auto noise = std::find_if(m.textures.begin(), m.textures.end(), [](const auto &t) { return t.first == "g_tNoiseMap"; });
-            valid &= noise != m.textures.end() && FileName(noise->second) == "perlin_a_z000_tga_8c53a467.vtex";
+            valid &= noise != m.textures.end() && FileNameView(noise->second) == "perlin_a_z000_tga_8c53a467.vtex";
             if (!valid) warnings.push_back("foliage sway parameters unsupported, kept static: " + m.name);
             else std::copy(values, values + 8, b.animation);
             b.missingWeights = missingWeights;
@@ -835,7 +952,7 @@ private:
         }
         if (stained) {
             const std::string &path = !m.emissiveTexture.empty() && m.Int("F_SELF_ILLUM") == 1 ? m.emissiveTexture : m.baseTexture;
-            std::shared_ptr<Image> image = path.empty() ? nullptr : textures.Get(path);
+            std::shared_ptr<Image> image = (path == m.baseTexture && base) ? base : (path.empty() ? nullptr : textures.Get(path));
             if (!image) {
                 warnings.push_back("stained glass without a colour texture left opaque: " + m.name);
             } else {
@@ -843,6 +960,7 @@ private:
                 b.color = ResizeColor(*image, b.colorWidth, b.colorHeight);
             }
         }
+        b.fullVertices = b.cutoff > 0 || b.animation[0] > 0 || b.animation[4] > 0 || b.stained;
         return b;
     }
 };
@@ -851,79 +969,123 @@ private:
 
 std::vector<uint8_t> BuildVisualCasters(const Vpk &package, const PackageSet &resources, CasterStats &stats,
                                         std::vector<std::string> &warnings, const CasterProgress &progress) {
+    static_assert(sizeof(Float3) == 12, "Float3 layout");
     std::vector<Batch> batches;
     std::vector<Float3> water;
-    TextureCache textures{resources, warnings, {}};
+    TextureCache textures{resources, warnings, {}, {}};
     const auto nodes = package.List("vwnod_c");
     if (nodes.empty()) throw MapDataError("no world nodes in map package");
-    for (size_t n = 0; n < nodes.size(); ++n) {
-        if (progress.cancel && progress.cancel->load()) throw MapDataError("cancelled");
-        if (progress.report) progress.report("Reading world nodes " + std::to_string(n + 1) + "/" + std::to_string(nodes.size()));
-        std::vector<uint8_t> bytes;
-        package.Read(nodes[n], bytes);
-        const Kv3 node = Resource(std::move(bytes)).Kv3Block("DATA");
-        NodeExporter(resources, textures, batches, water, warnings).Export(node);
+    {
+        NodeExporter exporter(resources, textures, batches, water, warnings);
+        for (size_t n = 0; n < nodes.size(); ++n) {
+            if (progress.cancel && progress.cancel->load()) throw MapDataError("cancelled");
+            if (progress.report) progress.report("Reading world nodes " + std::to_string(n + 1) + "/" + std::to_string(nodes.size()));
+            std::vector<uint8_t> bytes;
+            package.ReadLower(nodes[n], bytes);
+            const Kv3 node = ResourceView(bytes.data(), bytes.size()).Kv3Block("DATA");
+            exporter.Export(node);
+        }
+        exporter.ClearCaches();
     }
+    // Release up to 256 MiB RGBA texture cache immediately before rigid deduplication & serialization.
+    textures.Clear();
 
     // Validation (former converter bounds); offending batches are left out, not the map.
     for (Batch &b : batches) {
-        const size_t vc = b.vertices.size() / 8;
+        const size_t vc = b.VertexCount();
         const bool separate = b.cutoff > 0 || b.animation[0] > 0 || b.animation[4] > 0 || b.stained;
         // Opaque materials merge into one rigid mesh, so use its global limits here.
         // Applying the smaller cutout-batch limit drops entire walls on community maps.
-        bool bad = vc < 3 || vc > (separate ? 2000000 : kVisualCasterMaxVertices) ||
+        bool bad = b.invalidValue || vc < 3 || vc > (separate ? 2000000 : kVisualCasterMaxVertices) ||
                    b.indices.size() > (separate ? 6000000 : kVisualCasterMaxIndices) ||
                    std::isnan(b.cutoff) || b.cutoff < 0 || b.cutoff > 1;
-        for (float v : b.vertices) bad |= !std::isfinite(v) || std::fabs(v) > 100000;
+        if (!bad) {
+            if (b.fullVertices) {
+                for (float v : b.vertices)
+                    if (!std::isfinite(v) || std::fabs(v) > 100000) { bad = true; break; }
+            } else {
+                for (const Float3 &p : b.rigidVerts)
+                    if (!std::isfinite(p[0]) || std::fabs(p[0]) > 100000 ||
+                        !std::isfinite(p[1]) || std::fabs(p[1]) > 100000 ||
+                        !std::isfinite(p[2]) || std::fabs(p[2]) > 100000) { bad = true; break; }
+            }
+        }
         if (bad && vc > 0) warnings.push_back("caster batch outside runtime bounds left out: " + b.material);
         b.dropped = bad;
     }
     batches.erase(std::remove_if(batches.begin(), batches.end(), [](const Batch &b) { return b.dropped; }), batches.end());
     if (batches.size() > 4096) throw MapDataError("too many visual materials");
 
-    OccluderBuilder rigid;
-    std::vector<uint32_t> rigidAlbedo;
-    std::vector<const Batch *> cutouts, stained;
-    uint64_t bytes = 0;
+    size_t estRigidVerts = 0, estRigidIndices = 0;
     for (const Batch &b : batches) {
+        if (b.cutoff > 0 || b.animation[0] > 0 || b.animation[4] > 0) continue;
+        estRigidVerts += b.VertexCount();
+        estRigidIndices += b.indices.size();
+    }
+
+    OccluderBuilder rigid;
+    rigid.Reserve(std::min<size_t>(estRigidVerts, kVisualCasterMaxVertices), estRigidIndices);
+    std::vector<uint32_t> rigidAlbedo;
+    rigidAlbedo.reserve(estRigidIndices / 3);
+    std::vector<Batch *> cutouts, stained;
+    std::vector<uint32_t> remap;
+    uint64_t bytes = 0;
+    for (Batch &b : batches) {
         stats.triangles += b.indices.size() / 3;
         if (b.cutoff > 0 || b.animation[0] > 0 || b.animation[4] > 0) {
             cutouts.push_back(&b);
             bytes += b.vertices.size() * 4 + b.indices.size() * 4 + b.alpha.size();
             continue;
         }
-        std::vector<uint32_t> remap(b.vertices.size() / 8);
-        for (size_t v = 0; v < remap.size(); ++v) {
-            const Float3 p{b.vertices[v * 8], b.vertices[v * 8 + 1], b.vertices[v * 8 + 2]};
-            auto it = rigid.unique.find(p);
-            if (it == rigid.unique.end()) {
-                it = rigid.unique.emplace(p, uint32_t(rigid.vertices.size())).first;
-                rigid.vertices.push_back(p);
-            }
-            remap[v] = it->second;
+        const size_t vc = b.VertexCount();
+        remap.resize(vc);
+        if (b.fullVertices) {
+            for (size_t v = 0; v < vc; ++v)
+                remap[v] = rigid.FindOrInsert({b.vertices[v * 8], b.vertices[v * 8 + 1], b.vertices[v * 8 + 2]});
+        } else {
+            for (size_t v = 0; v < vc; ++v) remap[v] = rigid.FindOrInsert(b.rigidVerts[v]);
         }
         for (uint32_t i : b.indices) rigid.indices.push_back(remap[i]);
         rigidAlbedo.insert(rigidAlbedo.end(), b.indices.size() / 3, b.albedo | (b.transmissive ? kRigidTransmissive : 0u));
         if (b.stained) {
             stained.push_back(&b);
-            bytes += b.vertices.size() / 8 * 20 + b.indices.size() * 4 + b.color.size();
+            bytes += vc * 20 + b.indices.size() * 4 + b.color.size();
+        } else {
+            // Free merged opaque batch geometry immediately to keep extraction peak RAM low.
+            b.rigidVerts.clear(); b.rigidVerts.shrink_to_fit();
+            b.vertices.clear(); b.vertices.shrink_to_fit();
+            b.indices.clear(); b.indices.shrink_to_fit();
         }
     }
+    remap.clear();
+    remap.shrink_to_fit();
+    rigid.ClearLookup(); // Free open-addressing vertex hash table before allocating output buffer.
+
     bytes += rigid.vertices.size() * 12 + rigid.indices.size() * 4 + rigidAlbedo.size() * 4;
     if (rigid.vertices.size() < 3 || rigid.vertices.size() > kVisualCasterMaxVertices || rigid.indices.size() > kVisualCasterMaxIndices || bytes > kVisualCasterMemoryLimit)
         throw MapDataError("render geometry exceeds runtime bounds: " + std::to_string(bytes) + " bytes, " +
                            std::to_string(rigid.vertices.size()) + " vertices, " + std::to_string(rigid.indices.size()) + " indices");
 
+    // Pre-compute exact serialized MVMCAST7 byte count to eliminate ByteWriter reallocation doubling.
+    size_t outBytes = 8 + 4 * 4 + rigid.vertices.size() * 12 + rigid.indices.size() * 4 + rigidAlbedo.size() * 4;
+    for (const Batch *b : cutouts)
+        outBytes += 16 + 4 + sizeof(b->animation) + 12 + b->vertices.size() * 4 + b->indices.size() * 4 + b->alpha.size();
+    outBytes += 4;
+    for (const Batch *b : stained)
+        outBytes += 16 + (b->vertices.size() / 8) * 20 + b->indices.size() * 4 + b->color.size();
+    outBytes += 4 + water.size() * 12;
+
     ByteWriter w;
+    w.Reserve(outBytes);
     w.Bytes("MVMCAST7", 8);
     w.Put(int32_t(cutouts.size()));
     w.Put(int32_t(1));
     w.Put(int32_t(rigid.vertices.size()));
     w.Put(int32_t(rigid.indices.size()));
-    for (const Float3 &p : rigid.vertices) w.Bytes(p.data(), 12);
+    w.Bytes(rigid.vertices.data(), rigid.vertices.size() * 12);
     w.Bytes(rigid.indices.data(), rigid.indices.size() * 4);
     w.Bytes(rigidAlbedo.data(), rigidAlbedo.size() * 4);
-    for (const Batch *b : cutouts) {
+    for (Batch *b : cutouts) {
         w.Put(int32_t(b->vertices.size() / 8));
         w.Put(int32_t(b->indices.size()));
         w.Put(int32_t(b->width));
@@ -936,9 +1098,12 @@ std::vector<uint8_t> BuildVisualCasters(const Vpk &package, const PackageSet &re
         w.Bytes(b->vertices.data(), b->vertices.size() * 4);
         w.Bytes(b->indices.data(), b->indices.size() * 4);
         w.Bytes(b->alpha.data(), b->alpha.size());
+        b->vertices.clear(); b->vertices.shrink_to_fit();
+        b->indices.clear(); b->indices.shrink_to_fit();
+        b->alpha.clear(); b->alpha.shrink_to_fit();
     }
     w.Put(int32_t(stained.size()));
-    for (const Batch *b : stained) {
+    for (Batch *b : stained) {
         w.Put(int32_t(b->vertices.size() / 8));
         w.Put(int32_t(b->indices.size()));
         w.Put(int32_t(b->colorWidth));
@@ -946,9 +1111,12 @@ std::vector<uint8_t> BuildVisualCasters(const Vpk &package, const PackageSet &re
         for (size_t v = 0; v < b->vertices.size() / 8; ++v) w.Bytes(&b->vertices[v * 8], 20);
         w.Bytes(b->indices.data(), b->indices.size() * 4);
         w.Bytes(b->color.data(), b->color.size());
+        b->vertices.clear(); b->vertices.shrink_to_fit();
+        b->indices.clear(); b->indices.shrink_to_fit();
+        b->color.clear(); b->color.shrink_to_fit();
     }
     w.Put(int32_t(water.size() / 3));
-    for (const Float3 &p : water) w.Bytes(p.data(), 12);
+    w.Bytes(water.data(), water.size() * 12);
 
     stats.batches = batches.size();
     stats.cutoutBatches = cutouts.size();

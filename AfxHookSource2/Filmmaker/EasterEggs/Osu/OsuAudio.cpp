@@ -67,6 +67,15 @@ void KillVoice() {
 	g_playing.store(false);
 }
 
+void ShutdownEngine() {
+	KillVoice();
+	g_pcm.reset();
+	g_loopFrom = -1.0;
+	g_voicePaused = false;
+	if (g_master) { g_master->DestroyVoice(); g_master = nullptr; }
+	if (g_xa) { g_xa->Release(); g_xa = nullptr; }
+}
+
 uint64_t Frames() { return g_pcm ? g_pcm->size() / kChannels : 0; }
 uint64_t FrameAt(double songMs) {
 	const double f = std::max(0.0, songMs) / 1000.0 / g_rate.load() * kRateHz;
@@ -147,7 +156,10 @@ void ThreadMain() {
 		bool have = false;
 		{
 			std::unique_lock<std::mutex> lock(g_mx);
-			g_cv.wait_for(lock, std::chrono::milliseconds(2), [] { return !g_q.empty(); });
+			if (g_voice && !g_voicePaused && g_playing.load(std::memory_order_relaxed))
+				g_cv.wait_for(lock, std::chrono::milliseconds(2), [] { return !g_q.empty(); });
+			else
+				g_cv.wait(lock, [] { return !g_q.empty(); });
 			if (!g_q.empty()) { cmd = g_q.front(); g_q.pop_front(); have = true; }
 		}
 		if (have) switch (cmd.op) {
@@ -188,7 +200,7 @@ void ThreadMain() {
 				g_playing.store(true);
 			}
 			break;
-		case kStop: KillVoice(); g_pcm.reset(); g_loopFrom = -1.0; break;
+		case kStop: ShutdownEngine(); break;
 		case kVolume: if (g_voice) g_voice->SetVolume(g_volume.load() / 1000.0f); break;
 		}
 		Poll();

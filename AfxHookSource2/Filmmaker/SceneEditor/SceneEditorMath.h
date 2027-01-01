@@ -78,10 +78,9 @@ inline void SampleTrackPoseAtSceneTick(const Takes::Track &t, float tickRate, co
 			const double localSec = std::max(0.0, double(local - cue.startTick) / double(rate));
 			float offXY[2] = {0.f, 0.f};
 			ActorAnim::RootMotionOffset(*clip, cue, localSec, offXY);
-			float pel[3] = {}, rot[ActorAnim::kCoreBones][4] = {}, dir[ActorAnim::kCoreBones][3] = {};
-			float lift = 0.f;
-			if (!clip->frames.empty())
-				ActorAnim::SampleClip(*clip, float(localSec * cue.speed + cue.startTime), cue.loop, pel, rot, dir, &lift);
+			const float lift = clip->FrameCount() > 0
+			    ? ActorAnim::SampleClipGroundLift(*clip, float(localSec * cue.speed + cue.startTime), cue.loop)
+			    : 0.f;
 			const float yawRad = baseYaw * 0.017453292519943295f;
 			const float cs = std::cos(yawRad), sn = std::sin(yawRad);
 			outPos[0] = basePos[0] + offXY[0] * cs - offXY[1] * sn;

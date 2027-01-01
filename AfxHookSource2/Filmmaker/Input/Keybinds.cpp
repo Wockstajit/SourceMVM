@@ -9,42 +9,84 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
 
 namespace Filmmaker {
 namespace {
 
 using namespace KeybindsMath;
 
-// The live table, read on the window-procedure thread.
-std::atomic<int> g_bound[kActionCount];
-std::once_flag g_readyOnce;
+// Compile-time setting keys ("bind.<id>") so LoadFromSettings/Bind never heap-allocate key strings.
+constexpr const char* kSettingKeys[] = {
+	"bind.marker.place",
+	"bind.marker.delete",
+	"bind.marker.edit",
+	"bind.path.play",
+	"bind.demo.pause",
+	"bind.demo.back",
+	"bind.demo.forward",
+	"bind.hud.hide",
+	"bind.roll.right",
+	"bind.roll.left",
+	"bind.xray",
+	"bind.key.ease",
+	"bind.recoil.test",
+	"bind.takes.record",
+	"bind.takes.play",
+	"bind.test.menu",
+};
+static_assert(sizeof(kSettingKeys) / sizeof(kSettingKeys[0]) == kActionCount,
+	"kSettingKeys must stay aligned with KeybindsMath::kActions");
+
+// The live table, read on the window-procedure thread. Static-initialized to compile-time defaults
+// so every key event avoids std::call_once overhead.
+std::atomic<int> g_bound[kActionCount] = {
+	{ kActions[0].defaultKey },
+	{ kActions[1].defaultKey },
+	{ kActions[2].defaultKey },
+	{ kActions[3].defaultKey },
+	{ kActions[4].defaultKey },
+	{ kActions[5].defaultKey },
+	{ kActions[6].defaultKey },
+	{ kActions[7].defaultKey },
+	{ kActions[8].defaultKey },
+	{ kActions[9].defaultKey },
+	{ kActions[10].defaultKey },
+	{ kActions[11].defaultKey },
+	{ kActions[12].defaultKey },
+	{ kActions[13].defaultKey },
+	{ kActions[14].defaultKey },
+	{ kActions[15].defaultKey },
+};
+static_assert(kActionCount == 16, "Update g_bound initializer list when kActions changes");
+
 std::atomic<int> g_capture{ -1 };          // action waiting for a key, or -1
 // A key pressed during capture, handed from the window-procedure thread to the main thread
 // (which owns the settings store): the action in the high half, the key in the low half.
 std::atomic<int> g_pendingCapture{ -1 };
 std::atomic<uint64_t> g_revision{ 1 };
+std::atomic<bool> g_settingsDirty{ true }; // true at boot so frame 1 loads saved binds once
 
 // Main thread only.
 int g_conflictAction = -1, g_conflictWith = -1;
-unsigned g_frames = 0;
-
-std::string SettingKey(size_t index) { return std::string("bind.") + kActions[index].id; }
-
-void EnsureReady() {
-	std::call_once(g_readyOnce, []() {
-		for (size_t i = 0; i < kActionCount; ++i) g_bound[i].store(kActions[i].defaultKey, std::memory_order_relaxed);
-	});
-}
+unsigned long long g_lastSettingsPollMs = 0;
+// Wall-clock fallback interval until FilmmakerSettingsStore pushes dirty/UiRevision directly.
+constexpr unsigned long long kSettingsFallbackPollMs = 1000;
 
 // Reads the stored binds into the live table. A stored key that is reserved, or that an earlier
 // action already holds, falls back to the default so a hand-edited file cannot bind two actions
 // to one key.
 void LoadFromSettings() {
-	EnsureReady();
 	int next[kActionCount];
 	for (size_t i = 0; i < kActionCount; ++i) {
-		const std::string stored = FilmmakerSettings_UiString(SettingKey(i).c_str(), "");
+		const std::string stored = FilmmakerSettings_UiString(kSettingKeys[i], "");
 		const int key = stored.empty() ? 0 : std::atoi(stored.c_str());
 		next[i] = (key > 0 && !Reserved(key)) ? key : kActions[i].defaultKey;
 	}
@@ -53,13 +95,15 @@ void LoadFromSettings() {
 	}
 	bool changed = false;
 	for (size_t i = 0; i < kActionCount; ++i) {
-		if (g_bound[i].exchange(next[i], std::memory_order_relaxed) != next[i]) changed = true;
+		if (g_bound[i].load(std::memory_order_relaxed) != next[i]) {
+			g_bound[i].store(next[i], std::memory_order_relaxed);
+			changed = true;
+		}
 	}
 	if (changed) g_revision.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Snapshot(int* out) {
-	EnsureReady();
 	for (size_t i = 0; i < kActionCount; ++i) out[i] = g_bound[i].load(std::memory_order_relaxed);
 }
 
@@ -75,7 +119,7 @@ bool Bind(int action, int key) {
 		g_revision.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}
-	FilmmakerSettings_SetUi(SettingKey(action).c_str(), std::to_string(key).c_str());
+	FilmmakerSettings_SetUi(kSettingKeys[action], std::to_string(key).c_str());
 	g_bound[action].store(key, std::memory_order_relaxed);
 	g_revision.fetch_add(1, std::memory_order_relaxed);
 	if (MvmDebugLog_Active()) MvmDebugLog_Linef("keybind", "%s -> vk %d", kActions[action].id, key);
@@ -89,15 +133,27 @@ void SetCapture(int action) {
 
 } // namespace
 
+void Keybinds_MarkSettingsDirty() {
+	g_settingsDirty.store(true, std::memory_order_release);
+}
+
 void Keybinds_MainThreadFrame() {
-	EnsureReady();
-	const int pending = g_pendingCapture.exchange(-1, std::memory_order_relaxed);
-	if (pending >= 0) {
-		const int action = pending >> 16, key = pending & 0xFFFF;
-		if (action >= 0 && action < static_cast<int>(kActionCount)) Bind(action, key);
+	if (g_pendingCapture.load(std::memory_order_relaxed) >= 0) {
+		const int pending = g_pendingCapture.exchange(-1, std::memory_order_relaxed);
+		if (pending >= 0) {
+			const int action = pending >> 16, key = pending & 0xFFFF;
+			if (action >= 0 && action < static_cast<int>(kActionCount)) Bind(action, key);
+		}
 	}
-	// A settings load, a reset or a practice session replaces the stored keys behind our back.
-	if ((g_frames++ % 30) == 0) LoadFromSettings();
+	// Reload immediately when notified (including frame 1), plus a low-rate wall-clock fallback
+	// until FilmmakerSettingsStore pushes FilmmakerSettings_UiRevision() / Keybinds_MarkSettingsDirty().
+	const bool dirty = g_settingsDirty.load(std::memory_order_acquire)
+		&& g_settingsDirty.exchange(false, std::memory_order_acq_rel);
+	const unsigned long long now = GetTickCount64();
+	if (dirty || (now - g_lastSettingsPollMs) >= kSettingsFallbackPollMs) {
+		g_lastSettingsPollMs = now;
+		LoadFromSettings();
+	}
 }
 
 int Keybinds_Dispatch(int pressedKey, int* out) {
@@ -108,9 +164,11 @@ int Keybinds_Dispatch(int pressedKey, int* out) {
 
 int Keybinds_FreeCamKey(int pressedKey) {
 	static const int rollRight = FindAction("roll.right"), rollLeft = FindAction("roll.left");
-	int bound[kActionCount];
-	Snapshot(bound);
-	return FreeCamKey(bound, pressedKey, rollRight, rollLeft);
+	const int rr = g_bound[rollRight].load(std::memory_order_relaxed);
+	const int rl = g_bound[rollLeft].load(std::memory_order_relaxed);
+	if (rr == pressedKey) return 0x58;
+	if (rl == pressedKey) return 0x5A;
+	return (pressedKey == 0x58 || pressedKey == 0x5A) ? kUnboundKey : pressedKey;
 }
 
 bool Keybinds_OnKeyDown(int pressedKey) {
@@ -140,6 +198,18 @@ std::string Keybinds_NamesJson() {
 	return json;
 }
 
+int Keybinds_Key(const char* action) {
+	for (size_t i = 0; i < kActionCount; ++i)
+		if (std::strcmp(kActions[i].id, action) == 0) return g_bound[i].load(std::memory_order_relaxed);
+	return 0;
+}
+
+bool Keybinds_Uses(int vk) {
+	for (const std::atomic<int>& key : g_bound)
+		if (key.load(std::memory_order_relaxed) == vk) return true;
+	return false;
+}
+
 std::string Keybinds_PageJson() {
 	int bound[kActionCount];
 	Snapshot(bound);
@@ -164,7 +234,6 @@ std::string Keybinds_PageJson() {
 }
 
 void Keybinds_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
-	EnsureReady();
 	const char* arg = (argc >= 3) ? args->ArgV(2) : nullptr;
 	if (!arg) {
 		int bound[kActionCount];
@@ -181,7 +250,7 @@ void Keybinds_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* c
 	if (0 == _stricmp(arg, "cancel")) { SetCapture(-1); return; }
 	if (0 == _stricmp(arg, "reset")) {
 		for (size_t i = 0; i < kActionCount; ++i) {
-			FilmmakerSettings_SetUi(SettingKey(i).c_str(), std::to_string(kActions[i].defaultKey).c_str());
+			FilmmakerSettings_SetUi(kSettingKeys[i], std::to_string(kActions[i].defaultKey).c_str());
 			g_bound[i].store(kActions[i].defaultKey, std::memory_order_relaxed);
 		}
 		g_conflictAction = g_conflictWith = -1;

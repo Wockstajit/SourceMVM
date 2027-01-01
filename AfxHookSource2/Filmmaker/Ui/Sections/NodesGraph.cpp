@@ -347,7 +347,16 @@ void Pin(ImDrawList* dl, ImVec2 c, float r, ImU32 fill, ImU32 ring, float a) {
 	dl->AddCircle(c, r, Fade(ring, a), 16, std::max(1.0f, r * 0.36f));
 }
 
-void DrawCard(ImDrawList* dl, const State& s, const View& v, const Node& n, bool sel, bool pending, const std::string& hotPin,
+struct PinKey {
+	bool valid = false;
+	int nodeId = -1;
+	int port = 0;
+	bool isOut = false;
+	bool MatchIn(int id, int p) const { return valid && !isOut && nodeId == id && port == p; }
+	bool MatchOut(int id) const { return valid && isOut && nodeId == id; }
+};
+
+void DrawCard(ImDrawList* dl, const State& s, const View& v, const Node& n, bool sel, bool pending, const PinKey& hotPin,
 	const NodesModel& m) {
 	const ImVec2 p = PosOf(s, n);
 	const float k = v.k;
@@ -386,7 +395,7 @@ void DrawCard(ImDrawList* dl, const State& s, const View& v, const Node& n, bool
 		const int port = ins[j];
 		const ImVec2 pc = v.ToScreen(PinAt(s, n, port));
 		const ImU32 pcol = PortIsMask(n, port) ? kMaskColor : kFxColor;
-		const bool hot = hotPin == std::to_string(n.id) + ":in:" + std::to_string(port);
+		const bool hot = hotPin.MatchIn(n.id, port);
 		const bool wired = m.EdgeInto(n.id, port) != nullptr;
 		Pin(dl, pc, pinR, hot ? Ink::Strong : (wired ? pcol : kPinEmpty), pcol, al);
 		const char* lbl = T(PortLabel(n, port));
@@ -395,7 +404,7 @@ void DrawCard(ImDrawList* dl, const State& s, const View& v, const Node& n, bool
 	}
 	if (!n.Output()) {
 		const ImVec2 pc = v.ToScreen(PinAt(s, n, -1));
-		const bool hot = hotPin == std::to_string(n.id) + ":out";
+		const bool hot = hotPin.MatchOut(n.id);
 		Pin(dl, pc, pinR, (hot || pending) ? Ink::Strong : acc, acc, al);
 		const char* lbl = T("Out");
 		const float sz = FitSize(FontRole::Small, portSize, lbl, half);
@@ -475,6 +484,7 @@ float MenuWidth(const char* const* labels, const char* const* keys, int n) {
 }
 
 void NodeMenu(PanelCtx& c, State& s, const NodesModel& m) {
+	if (!ImGui::IsPopupOpen("##nodes.nodemenu", ImGuiPopupFlags_None)) return;
 	const Node* n = m.Find(s.menuNode);
 	const float rowH = S(28.0f), pad = S(4.0f);
 	if (!n) {
@@ -527,6 +537,7 @@ void NodeMenu(PanelCtx& c, State& s, const NodesModel& m) {
 }
 
 void WireMenu(PanelCtx& c, State& s) {
+	if (!ImGui::IsPopupOpen("##nodes.wiremenu", ImGuiPopupFlags_None)) return;
 	const char* labels[] = { T("Disconnect") };
 	const float rowH = S(28.0f), pad = S(4.0f);
 	Rect r;
@@ -553,6 +564,7 @@ void OpenAddMenu(State& s, float gx, float gy, int linkFrom) {
 // The add menu: a search line over every node type that fits, at the pointer (Nuke's Tab menu,
 // Blender's Shift+A search). With a wire dropped on empty space it lists only the types that take it.
 void AddMenu(PanelCtx& c, State& s, const NodesModel& m) {
+	if (!ImGui::IsPopupOpen("##nodes.addmenu", ImGuiPopupFlags_None)) return;
 	const Node* from = s.addLink > 0 ? m.Find(s.addLink) : nullptr;
 	std::vector<const TypeInfo*> shown;
 	for (const TypeInfo& ty : Types())
@@ -592,11 +604,14 @@ void AddMenu(PanelCtx& c, State& s, const NodesModel& m) {
 		const TypeInfo* ty = shown[i];
 		if (cats && (int)ty->cat != last) {
 			last = (int)ty->cat;
-			Caption(dl, ImVec2(area.min.x + S(8.0f), y + capH - TextSize(FontRole::Tiny, "A").y - S(3.0f)), Ink::Faint, T(CatName(ty->cat)), 1.0f,
-				FontRole::Tiny);
+			if (y + capH >= area.min.y && y <= area.max.y)
+				Caption(dl, ImVec2(area.min.x + S(8.0f), y + capH - TextSize(FontRole::Tiny, "A").y - S(3.0f)), Ink::Faint, T(CatName(ty->cat)), 1.0f,
+					FontRole::Tiny);
 			y += capH;
 		}
 		const Rect row(area.min.x, y, area.max.x, y + rowH);
+		y += rowH;
+		if (row.max.y < area.min.y || row.min.y > area.max.y) continue;
 		ImGui::PushID((int)i);
 		const ImGuiID iid = ImGui::GetID("t");
 		ImGui::ItemAdd(ImRect(row.min, row.max), iid);
@@ -607,7 +622,6 @@ void AddMenu(PanelCtx& c, State& s, const NodesModel& m) {
 		else if (i == 0) dl->AddRectFilled(row.min, row.max, Wash(0x10), S(3.0f));
 		dl->AddCircleFilled(ImVec2(row.min.x + S(12.0f), row.Center().y), S(4.0f), ty->mask ? kMaskColor : kFxColor);
 		TextIn(dl, FontRole::Body, Rect(row.min.x + S(25.0f), row.min.y, row.max.x, row.max.y), Ink::Body, T(ty->name), 0.0f);
-		y += rowH;
 	}
 	if (shown.empty()) TextIn(dl, FontRole::Small, Rect(area.min.x + S(8.0f), y, area.max.x, y + rowH), Ink::Muted, T("No results"), 0.0f);
 	EndScroll("list", area, contentH);
@@ -1006,18 +1020,26 @@ void Overlay(PanelCtx& c, const Rect& game) {
 		c.ui.Touch();
 	}
 
-	std::string hotPin;
-	if (hit.kind == Hit::Out) hotPin = std::to_string(hit.n->id) + ":out";
-	else if (hit.kind == Hit::In) hotPin = std::to_string(hit.n->id) + ":in:" + std::to_string(hit.port);
+	PinKey hotPin;
+	if (hit.kind == Hit::Out) hotPin = { true, hit.n->id, 0, true };
+	else if (hit.kind == Hit::In) hotPin = { true, hit.n->id, hit.port, false };
 
 	// ---- draw: wires under the cards, the live wire over them.
 	dl->PushClipRect(canvas.min, canvas.max, true);
 	const float wireW = std::max(1.0f, S(2.0f) * zoom);
 	for (const WirePoly& w : wires) {
+		ImVec2 pts[kCurvePts];
+		float minX = FLT_MAX, minY = FLT_MAX, maxX = -FLT_MAX, maxY = -FLT_MAX;
+		for (int i = 0; i < kCurvePts; ++i) {
+			pts[i] = v.ToScreen(w.pts[i]);
+			minX = std::min(minX, pts[i].x);
+			minY = std::min(minY, pts[i].y);
+			maxX = std::max(maxX, pts[i].x);
+			maxY = std::max(maxY, pts[i].y);
+		}
+		if (maxX + wireW < canvas.min.x || minX - wireW > canvas.max.x || maxY + wireW < canvas.min.y || minY - wireW > canvas.max.y) continue;
 		const Node* a = m.Find(w.e->from);
 		const ImU32 col = Fade(a && a->mask ? kMaskColor : kFxColor, a && a->enabled ? 0.87f : 0.4f);
-		ImVec2 pts[kCurvePts];
-		for (int i = 0; i < kCurvePts; ++i) pts[i] = v.ToScreen(w.pts[i]);
 		dl->AddPolyline(pts, kCurvePts, col, 0, wireW);
 	}
 	const int sel = SelectedId(m);

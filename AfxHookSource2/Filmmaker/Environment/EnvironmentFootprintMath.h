@@ -41,6 +41,10 @@ inline constexpr float kFootAnkle = 3.2f, kFootToe = .3f; // how far above the s
 inline constexpr float kFootLayer = 4.f;     // height is kept in steps of this, wrapping at 256
 inline constexpr int kFootTile = 32;         // active simulation tile size in texels
 inline constexpr int kFootTiles = kFootSize / kFootTile; // 64 x 64 active tiles across the image
+inline constexpr int kFootOccBlock = 16;     // occupancy texture cell size in texels (matches old mip 4)
+inline constexpr int kFootOccSize = kFootSize / kFootOccBlock; // 128 x 128 occupancy grid (16 KiB)
+inline constexpr uint8_t kTileHasMarks = 1u;
+inline constexpr uint8_t kTileNeedsSlump = 2u;
 inline constexpr float kFootBermScale = .35f; // max berm ridge height as a fraction of deep-pit scale (in signed height M = kFootBermScale*berm - press)
 inline constexpr int kFootSteps = 32;        // recent steps kept for ripples and splashes
 inline constexpr int kFootLive = 24;         // feet shown by the foot view: two a pawn (Frame::kMaxActors pawns)
@@ -238,14 +242,22 @@ inline float FootRough(int x, int y) {
         h ^= h >> 13;
         h *= 0x5bd1e995u;
         h ^= h >> 15;
-        return float(h & 0xffff) / 65535.f;
+        return float(h & 0xffff) * (1.f / 65535.f);
     };
-    const int cell = 6; // texels a lump
-    const int cx = int(std::floor(float(x) / cell)), cy = int(std::floor(float(y) / cell));
-    float fx = float(x - cx * cell) / cell, fy = float(y - cy * cell) / cell;
-    fx = fx * fx * (3 - 2 * fx);
-    fy = fy * fy * (3 - 2 * fy);
-    const float lump = (hash(cx, cy) * (1 - fx) + hash(cx + 1, cy) * fx) * (1 - fy) + (hash(cx, cy + 1) * (1 - fx) + hash(cx + 1, cy + 1) * fx) * fy;
+    const int rx = x % 6, ry = y % 6;
+    const int cx = x / 6 - (rx < 0), cy = y / 6 - (ry < 0);
+    const int ix = rx < 0 ? rx + 6 : rx, iy = ry < 0 ? ry + 6 : ry;
+    static constexpr float kSmooth6[6] = {
+        0.f,
+        (1.f / 6.f) * (1.f / 6.f) * (3.f - 2.f * (1.f / 6.f)),
+        (2.f / 6.f) * (2.f / 6.f) * (3.f - 2.f * (2.f / 6.f)),
+        (3.f / 6.f) * (3.f / 6.f) * (3.f - 2.f * (3.f / 6.f)),
+        (4.f / 6.f) * (4.f / 6.f) * (3.f - 2.f * (4.f / 6.f)),
+        (5.f / 6.f) * (5.f / 6.f) * (3.f - 2.f * (5.f / 6.f)),
+    };
+    const float fx = kSmooth6[ix], fy = kSmooth6[iy];
+    const float lump = (hash(cx, cy) * (1.f - fx) + hash(cx + 1, cy) * fx) * (1.f - fy) +
+                       (hash(cx, cy + 1) * (1.f - fx) + hash(cx + 1, cy + 1) * fx) * fy;
     return (lump - .5f) * .22f;
 }
 // Finer granular clump noise (0..1, ~2-texel scale) so displaced berms break into loose granules
@@ -256,14 +268,30 @@ inline float FootGrainNoise(int x, int y) {
         h ^= h >> 13;
         h *= 0x5bd1e995u;
         h ^= h >> 15;
-        return float(h & 0xffff) / 65535.f;
+        return float(h & 0xffff) * (1.f / 65535.f);
     };
-    const int cell = 2;
-    const int cx = int(std::floor(float(x) / cell)), cy = int(std::floor(float(y) / cell));
-    float fx = float(x - cx * cell) / cell, fy = float(y - cy * cell) / cell;
-    fx = fx * fx * (3 - 2 * fx);
-    fy = fy * fy * (3 - 2 * fy);
-    return (hash(cx, cy) * (1 - fx) + hash(cx + 1, cy) * fx) * (1 - fy) + (hash(cx, cy + 1) * (1 - fx) + hash(cx + 1, cy + 1) * fx) * fy;
+    const int ox = x & 1, oy = y & 1;
+    const int cx = (x - ox) / 2, cy = (y - oy) / 2;
+    if (!ox && !oy) return hash(cx, cy);
+    if (ox && !oy) return 0.5f * (hash(cx, cy) + hash(cx + 1, cy));
+    if (!ox && oy) return 0.5f * (hash(cx, cy) + hash(cx, cy + 1));
+    return 0.25f * (hash(cx, cy) + hash(cx + 1, cy) + hash(cx, cy + 1) + hash(cx + 1, cy + 1));
+}
+// Fast sin^2(pi * t) LUT on [0, 1] for berm hump profiles (max error < 2e-5, zero sinf calls).
+inline float FootSinSq(float t) {
+    static const auto kTable = []() {
+        struct Table { float v[257]; };
+        Table tbl{};
+        for (int i = 0; i <= 256; ++i) {
+            const float s = std::sin(float(i) * (3.14159265f / 256.f));
+            tbl.v[i] = s * s;
+        }
+        return tbl;
+    }();
+    const float f = std::clamp(t, 0.f, 1.f) * 256.f;
+    const int idx = int(f);
+    if (idx >= 256) return kTable.v[256];
+    return kTable.v[idx] + (kTable.v[idx + 1] - kTable.v[idx]) * (f - float(idx));
 }
 inline uint8_t FootLayer(float z) { return uint8_t(int(std::floor(z / kFootLayer)) & 255); }
 // Granular physical simulation parameters for smooth continuous per-frame refill and slumping.
@@ -319,17 +347,57 @@ inline FootGranularParams MakeFootGranularParams(bool sandLies, bool snowing, bo
 //   t[3] A: how far down deep snow/sand has been pressed here, 0..65535
 // A matching 16-bit `bermFine` array preserves smooth sub-byte berm dynamics across frames.
 struct FootImage {
-    std::vector<uint16_t> texels = std::vector<uint16_t>(size_t(kFootSize) * kFootSize * 4, 0);
-    std::vector<uint16_t> bermFine = std::vector<uint16_t>(size_t(kFootSize) * kFootSize, 0);
-    std::vector<uint8_t> activeTiles = std::vector<uint8_t>(size_t(kFootTiles) * kFootTiles, 0);
+    struct Lazy {};
+    std::vector<uint16_t> texels;
+    std::vector<uint16_t> bermFine;
+    std::vector<uint8_t> activeTiles;
+    std::vector<uint8_t> occ; // 128 x 128 coarse occupancy uploaded to GPU (replaces GenerateMips)
+    std::vector<uint8_t> dirtyTilesBuf;
+    std::vector<std::pair<int, int>> slumpListBuf;
+    bool occDirty = true;
+    float lastRepose = 1.f;
     double fillCarry[4] = {0.0, 0.0, 0.0, 0.0}; // fractional 16-bit refill accumulators: print, melt, press, berm
     int cellX = 0, cellY = 0; // the camera's texel, where the window was last centred
     bool centred = false;
+    FootImage() { EnsureAllocated(); }
+    explicit FootImage(Lazy) {}
+    bool Allocated() const { return !texels.empty(); }
+    void EnsureAllocated() {
+        if (!texels.empty()) return;
+        texels.assign(size_t(kFootSize) * kFootSize * 4, 0);
+        bermFine.assign(size_t(kFootSize) * kFootSize, 0);
+        activeTiles.assign(size_t(kFootTiles) * kFootTiles, 0);
+        occ.assign(size_t(kFootOccSize) * kFootOccSize, 0);
+        dirtyTilesBuf.assign(size_t(kFootTiles) * kFootTiles, 0);
+        all = true;
+        occDirty = true;
+        changed.clear();
+    }
+    void ReleaseMemory() {
+        std::vector<uint16_t>().swap(texels);
+        std::vector<uint16_t>().swap(bermFine);
+        std::vector<uint8_t>().swap(activeTiles);
+        std::vector<uint8_t>().swap(occ);
+        std::vector<uint8_t>().swap(dirtyTilesBuf);
+        std::vector<std::pair<int, int>>().swap(slumpListBuf);
+        std::vector<Box>().swap(changed);
+        std::fill(std::begin(fillCarry), std::end(fillCarry), 0.0);
+        centred = false;
+        all = true;
+        occDirty = true;
+        lastRepose = 1.f;
+    }
     static int Wrap(int v) { return v & (kFootSize - 1); }
     static int WrapTile(int v) { return v & (kFootTiles - 1); }
     static size_t CellIdx(int x, int y) { return size_t(Wrap(y)) * kFootSize + Wrap(x); }
-    uint16_t *At(int x, int y) { return &texels[CellIdx(x, y) * 4]; }
-    const uint16_t *At(int x, int y) const { return &texels[CellIdx(x, y) * 4]; }
+    uint16_t *At(int x, int y) {
+        EnsureAllocated();
+        return &texels[CellIdx(x, y) * 4];
+    }
+    const uint16_t *At(int x, int y) const {
+        static constexpr uint16_t kZero[4] = {0, 0, 0, 0};
+        return texels.empty() ? kZero : &texels[CellIdx(x, y) * 4];
+    }
     static uint8_t ToByte8(uint16_t v) { return uint8_t((uint32_t(v) * 255u + 32767u) / 65535u); }
     uint8_t Print8(int x, int y) const { return ToByte8(At(x, y)[0]); }
     uint8_t Melt8(int x, int y) const { return ToByte8(At(x, y)[1]); }
@@ -338,7 +406,7 @@ struct FootImage {
     uint8_t Press8(int x, int y) const { return ToByte8(At(x, y)[3]); }
     float PrintF(int x, int y) const { return At(x, y)[0] / 65535.f; }
     float PressF(int x, int y) const { return At(x, y)[3] / 65535.f; }
-    float BermF(int x, int y) const { return bermFine[CellIdx(x, y)] / 65535.f; }
+    float BermF(int x, int y) const { return bermFine.empty() ? 0.f : bermFine[CellIdx(x, y)] / 65535.f; }
     static void PackBlue(uint16_t *t, uint8_t layer, uint16_t berm16) {
         t[2] = uint16_t((uint16_t(layer) << 8) | uint16_t(ToByte8(berm16)));
     }
@@ -347,8 +415,22 @@ struct FootImage {
         for (uint8_t a : activeTiles) n += (a != 0);
         return n;
     }
+    void SetTileOcc(int wtx, int wty, uint8_t value) {
+        if (occ.empty()) return;
+        const int ox0 = wtx * 2, oy0 = wty * 2;
+        const size_t r0 = size_t(oy0) * kFootOccSize + ox0;
+        const size_t r1 = size_t(oy0 + 1) * kFootOccSize + ox0;
+        if (occ[r0] == value && occ[r0 + 1] == value && occ[r1] == value && occ[r1 + 1] == value) return;
+        occ[r0] = occ[r0 + 1] = occ[r1] = occ[r1 + 1] = value;
+        occDirty = true;
+    }
     void MarkActiveTile(int tx, int ty) {
-        activeTiles[size_t(WrapTile(ty)) * kFootTiles + WrapTile(tx)] = 1;
+        if (activeTiles.empty()) return;
+        const int wtx = WrapTile(tx), wty = WrapTile(ty);
+        const size_t tid = size_t(wty) * kFootTiles + wtx;
+        const uint8_t prev = activeTiles[tid];
+        activeTiles[tid] = kTileHasMarks | kTileNeedsSlump;
+        if (!prev) SetTileOcc(wtx, wty, 255);
     }
     void MarkActiveBox(int x0, int y0, int x1, int y1) {
         const int tx0 = int(std::floor(float(x0) / kFootTile)), ty0 = int(std::floor(float(y0) / kFootTile));
@@ -376,16 +458,21 @@ struct FootImage {
             for (int b = 0; b < ny; ++b) changed.push_back({xs[a][0], ys[b][0], xs[a][1], ys[b][1]});
     }
     void Clear() {
-        std::fill(texels.begin(), texels.end(), uint16_t(0));
-        std::fill(bermFine.begin(), bermFine.end(), uint16_t(0));
-        std::fill(activeTiles.begin(), activeTiles.end(), uint8_t(0));
+        if (!texels.empty()) {
+            std::fill(texels.begin(), texels.end(), uint16_t(0));
+            std::fill(bermFine.begin(), bermFine.end(), uint16_t(0));
+            std::fill(activeTiles.begin(), activeTiles.end(), uint8_t(0));
+            std::fill(occ.begin(), occ.end(), uint8_t(0));
+        }
         std::fill(std::begin(fillCarry), std::end(fillCarry), 0.0);
         all = true;
+        occDirty = true;
         changed.clear();
     }
     // Follows the camera: texels that leave the window on one side come back on the other, wiped.
     // Returns whether anything was wiped.
     bool Centre(Vec3 camera) {
+        EnsureAllocated();
         const int x = int(std::floor(camera.x / kFootTexel)), y = int(std::floor(camera.y / kFootTexel));
         if (!centred || std::abs(x - cellX) >= kFootSize || std::abs(y - cellY) >= kFootSize) {
             const bool had = centred;
@@ -399,8 +486,9 @@ struct FootImage {
         bool wiped = false;
         for (int step = x > cellX ? 1 : -1; cellX != x; cellX += step, wiped = true) {
             const int column = step > 0 ? cellX + half : cellX - half;
+            const int wx = Wrap(column);
             for (int row = 0; row < kFootSize; ++row) {
-                const size_t idx = CellIdx(column, row);
+                const size_t idx = size_t(row) * kFootSize + wx;
                 std::fill_n(&texels[idx * 4], 4, uint16_t(0));
                 bermFine[idx] = 0;
             }
@@ -408,11 +496,9 @@ struct FootImage {
         }
         for (int step = y > cellY ? 1 : -1; cellY != y; cellY += step, wiped = true) {
             const int row = step > 0 ? cellY + half : cellY - half;
-            for (int column = 0; column < kFootSize; ++column) {
-                const size_t idx = CellIdx(column, row);
-                std::fill_n(&texels[idx * 4], 4, uint16_t(0));
-                bermFine[idx] = 0;
-            }
+            const int wy = Wrap(row);
+            std::fill_n(&texels[size_t(wy) * kFootSize * 4], size_t(kFootSize) * 4, uint16_t(0));
+            std::fill_n(&bermFine[size_t(wy) * kFootSize], size_t(kFootSize), uint16_t(0));
             Touch(0, row, kFootSize - 1, row);
         }
         return wiped;
@@ -444,14 +530,21 @@ struct FootImage {
     }
     bool Melt(Vec3 at, float radius, float amount, bool add) {
         if (!Inside(at.x, at.y, radius + 2) || amount <= 0) return false;
+        EnsureAllocated();
         bool changed = false;
         const int reach = int(std::ceil(radius / kFootTexel));
         const int cx = int(std::floor(at.x / kFootTexel)), cy = int(std::floor(at.y / kFootTexel));
         const uint8_t layer = FootLayer(at.z);
-        for (int y = cy - reach; y <= cy + reach; ++y)
+        const float r2 = radius * radius, invR = 1.f / radius;
+        for (int y = cy - reach; y <= cy + reach; ++y) {
+            const float dy = (y + .5f) * kFootTexel - at.y;
+            const float dy2 = dy * dy;
+            if (dy2 >= r2) continue;
             for (int x = cx - reach; x <= cx + reach; ++x) {
-                const float dx = (x + .5f) * kFootTexel - at.x, dy = (y + .5f) * kFootTexel - at.y;
-                float w = std::clamp((1 - std::sqrt(dx * dx + dy * dy) / radius) * 1.6f, 0.f, 1.f);
+                const float dx = (x + .5f) * kFootTexel - at.x;
+                const float d2 = dx * dx + dy2;
+                if (d2 >= r2) continue;
+                float w = std::clamp((1 - std::sqrt(d2) * invR) * 1.6f, 0.f, 1.f);
                 w = w * w * (3 - 2 * w);
                 if (w <= 0) continue;
                 const size_t idx = CellIdx(x, y);
@@ -465,98 +558,119 @@ struct FootImage {
                 if (!t[0] && !t[3] && !bermFine[idx]) PackBlue(t, layer, 0);
                 changed = true;
             }
+        }
         if (changed) {
             Touch(cx - reach, cy - reach, cx + reach, cy + reach);
             MarkActiveBox(cx - reach, cy - reach, cx + reach, cy + reach);
         }
         return changed;
     }
+    static uint16_t BermCap(uint16_t pv) {
+        if (pv >= 6553u) return 0; // >= 10% pressed pit crushes displaced ridge flat
+        return uint16_t((uint32_t(6553u - pv) * 65535u) / 6553u);
+    }
+    bool WriteTexel(int x, int y, uint8_t layer, float depth, float pressed, float berm) {
+        if (depth <= 0.f && pressed <= 0.f && berm <= 0.f) return false;
+        const size_t idx = CellIdx(x, y);
+        uint16_t *t = &texels[idx * 4];
+        const uint16_t d = uint16_t(std::clamp(depth, 0.f, 1.f) * 65535.f);
+        const uint16_t h = uint16_t(std::clamp(pressed, 0.f, 1.f) * 65535.f + .5f);
+        const uint16_t b = uint16_t(std::clamp(berm, 0.f, 1.f) * 65535.f + .5f);
+        const uint8_t curLayer = uint8_t(t[2] >> 8);
+        uint16_t curBerm = bermFine[idx];
+        const bool hasMark = (t[0] || t[3] || curBerm);
+        const int apart = std::abs(int(int8_t(uint8_t(layer - curLayer))));
+        if (hasMark && apart * kFootLayer > 7) {
+            if (h <= t[3] && !(h == t[3] && d > t[0])) return false;
+            t[0] = d;
+            t[3] = h;
+            const uint16_t crushed = (std::min)(b, BermCap(h));
+            bermFine[idx] = crushed;
+            PackBlue(t, layer, crushed);
+            return true;
+        }
+        bool rowChanged = false;
+        uint8_t nextLayer = hasMark ? curLayer : layer;
+        if (d > t[0]) { t[0] = d; nextLayer = layer; rowChanged = true; }
+        if (h > t[3]) {
+            t[3] = h;
+            nextLayer = layer;
+            const uint16_t cap = BermCap(t[3]);
+            if (curBerm > cap) curBerm = cap;
+            rowChanged = true;
+        }
+        const uint16_t bAllowed = (std::min)(b, BermCap(t[3]));
+        if (bAllowed > curBerm) {
+            curBerm = bAllowed;
+            if (!t[0] && !t[3]) nextLayer = layer;
+            rowChanged = true;
+        }
+        if (!rowChanged) return false;
+        bermFine[idx] = curBerm;
+        PackBlue(t, nextLayer, curBerm);
+        return true;
+    }
     // An oval with half extents `length` along `heading` and `width` across it; the print in thin
     // snow/sand is the smaller oval `printLength` by `printWidth`. Around the depressed oval, displaced
     // material builds a granular berm (bermFine) that collapses if stepped over later.
     bool Stamp(Vec3 at, float heading, float length, float width, float press, float printLength, float printWidth, float bermStrength = 1.f) {
         const float bermReach = kFootWall + 2.5f;
-        const float around = (std::max)(length, width) + bermReach;
+        const float maxHalf = (std::max)((std::max)(length, width), (std::max)(printLength, printWidth));
+        const float around = maxHalf + bermReach;
         if (!Inside(at.x, at.y, around + 2)) return false;
+        EnsureAllocated();
         bool changed = false;
         const float c = std::cos(heading), s = std::sin(heading);
         const int reach = int(std::ceil((around + 1) / kFootTexel));
         const int cx = int(std::floor(at.x / kFootTexel)), cy = int(std::floor(at.y / kFootTexel));
         const uint8_t layer = FootLayer(at.z);
-        for (int y = cy - reach; y <= cy + reach; ++y)
-            for (int x = cx - reach; x <= cx + reach; ++x) {
-                const float dx = (x + .5f) * kFootTexel - at.x, dy = (y + .5f) * kFootTexel - at.y;
-                const float along = dx * c + dy * s, across = -dx * s + dy * c;
+        const float maxDistSq = (around + 1.f) * (around + 1.f);
+        const float invLength = 1.f / length, invWidth = 1.f / width;
+        const float invPrintLength = printLength > 0.f ? 1.f / printLength : 0.f;
+        const float invPrintWidth = printWidth > 0.f ? 1.f / printWidth : 0.f;
+        const float invWall = 1.f / kFootWall;
+        const float invBermSpan = 1.f / (bermReach - 0.1f);
+        const float invPlowLen = 1.f / (std::max)(length, 1.f);
+        const float roughLo = -0.11f * kFootWall, roughHi = 1.11f * kFootWall;
+        const float x0World = (cx - reach + .5f) * kFootTexel - at.x;
+        const float alongStep = kFootTexel * c, acrossStep = -kFootTexel * s;
+        for (int y = cy - reach; y <= cy + reach; ++y) {
+            const float dy = (y + .5f) * kFootTexel - at.y;
+            const float dy2 = dy * dy;
+            if (dy2 > maxDistSq) continue;
+            float along = x0World * c + dy * s;
+            float across = -x0World * s + dy * c;
+            for (int x = cx - reach; x <= cx + reach; ++x, along += alongStep, across += acrossStep) {
+                const float distSq = along * along + across * across;
+                if (distSq > maxDistSq) continue;
                 float depth = 0;
                 if (printLength > 0) {
-                    const float u = along / printLength, v = across / printWidth;
+                    const float u = along * invPrintLength, v = across * invPrintWidth;
                     depth = std::clamp((1 - (u * u + v * v)) * 2.2f, 0.f, 1.f);
                 }
-                const float hu = along / length, hv = across / width;
+                const float hu = along * invLength, hv = across * invWidth;
                 const float r = std::sqrt(hu * hu + hv * hv);
-                const float beyond = (r - 1) * (r > 1e-4f ? std::sqrt(along * along + across * across) / r : width);
-                float wall = std::clamp(1 - beyond / kFootWall + FootRough(x, y), 0.f, 1.f);
-                wall = wall * wall * (3 - 2 * wall);
+                const float beyond = (r - 1.f) * (r > 1e-4f ? std::sqrt(distSq) / r : width);
+                float wall;
+                if (beyond <= roughLo) wall = 1.f;
+                else if (beyond >= roughHi) wall = 0.f;
+                else {
+                    wall = std::clamp(1.f - beyond * invWall + FootRough(x, y), 0.f, 1.f);
+                    wall = wall * wall * (3.f - 2.f * wall);
+                }
                 const float pressed = press * wall;
 
                 float berm = 0.f;
                 if (bermStrength > 0.f && beyond > 0.1f && beyond < bermReach) {
-                    // Peak ridge just past the boot lip (~2.0u out), biased slightly ahead along heading.
-                    const float normB = (beyond - 0.1f) / (bermReach - 0.1f);
-                    const float hump = std::sin(std::clamp(normB, 0.f, 1.f) * 3.14159265f);
-                    const float plowBias = 0.85f + 0.30f * std::clamp(along / (std::max)(length, 1.f), -1.f, 1.f);
+                    const float normB = (beyond - 0.1f) * invBermSpan;
+                    const float humpSq = FootSinSq(normB);
+                    const float plowBias = 0.85f + 0.30f * std::clamp(along * invPlowLen, -1.f, 1.f);
                     const float grit = 0.65f + 0.70f * FootGrainNoise(x, y);
-                    berm = std::clamp(press * bermStrength * hump * hump * plowBias * grit * (1.f - wall * 0.75f), 0.f, 1.f);
+                    berm = std::clamp(press * bermStrength * humpSq * plowBias * grit * (1.f - wall * 0.75f), 0.f, 1.f);
                 }
-
-                if (depth <= 0 && pressed <= 0 && berm <= 0) continue;
-                const size_t idx = CellIdx(x, y);
-                uint16_t *t = &texels[idx * 4];
-                const uint16_t d = uint16_t(std::clamp(depth, 0.f, 1.f) * 65535.f);
-                const uint16_t h = uint16_t(std::clamp(pressed, 0.f, 1.f) * 65535.f + .5f);
-                const uint16_t b = uint16_t(std::clamp(berm, 0.f, 1.f) * 65535.f + .5f);
-                const uint8_t curLayer = uint8_t(t[2] >> 8);
-                uint16_t curBerm = bermFine[idx];
-                const bool hasMark = (t[0] || t[3] || curBerm);
-                const int apart = std::abs(int(int8_t(uint8_t(layer - curLayer))));
-
-                auto bermCap = [](uint16_t pv) -> uint16_t {
-                    if (pv >= 6553u) return 0; // >= 10% pressed pit crushes displaced ridge flat
-                    return uint16_t((uint32_t(6553u - pv) * 65535u) / 6553u);
-                };
-
-                if (hasMark && apart * kFootLayer > 7) {
-                    if (h <= t[3] && !(h == t[3] && d > t[0])) continue;
-                    t[0] = d;
-                    t[3] = h;
-                    const uint16_t crushed = (std::min)(b, bermCap(h));
-                    bermFine[idx] = crushed;
-                    PackBlue(t, layer, crushed);
-                    changed = true;
-                    continue;
-                }
-
-                bool rowChanged = false;
-                uint8_t nextLayer = hasMark ? curLayer : layer;
-                if (d > t[0]) { t[0] = d; nextLayer = layer; rowChanged = true; }
-                if (h > t[3]) {
-                    t[3] = h;
-                    nextLayer = layer;
-                    const uint16_t cap = bermCap(t[3]);
-                    if (curBerm > cap) curBerm = cap;
-                    rowChanged = true;
-                }
-                const uint16_t bAllowed = (std::min)(b, bermCap(t[3]));
-                if (bAllowed > curBerm) {
-                    curBerm = bAllowed;
-                    if (!t[0] && !t[3]) nextLayer = layer;
-                    rowChanged = true;
-                }
-                if (!rowChanged) continue;
-                bermFine[idx] = curBerm;
-                PackBlue(t, nextLayer, curBerm);
-                changed = true;
+                changed |= WriteTexel(x, y, layer, depth, pressed, berm);
             }
+        }
         if (changed) {
             Touch(cx - reach, cy - reach, cx + reach, cy + reach);
             MarkActiveBox(cx - reach, cy - reach, cx + reach, cy + reach);
@@ -564,13 +678,96 @@ struct FootImage {
         return changed;
     }
     // A foot moving from a to b, pressing `from` of the way down at a and `to` at b.
+    // Sweeps the boot oval along a..b in one union-bbox pass when both ends lie inside the window.
     bool Sweep(Vec3 a, Vec3 b, float heading, float from, float to, float bermStrength = 1.f) {
+        if (from <= .02f && to <= .02f) return false;
+        const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+        const float dist = std::sqrt(dx * dx + dy * dy);
+        if (dist <= 1.5f) return to > .02f ? Press(b, heading, to, false, bermStrength) : false;
+        const float length = kFootBootLength, width = kFootBootWidth;
+        const float bermReach = kFootWall + 2.5f;
+        const float around = (std::max)(length, width) + bermReach;
+        if (!Inside(a.x, a.y, around + 2) || !Inside(b.x, b.y, around + 2)) {
+            bool changed = false;
+            const int count = (std::max)(1, int(std::ceil(dist / 1.5f)));
+            for (int i = 1; i <= count; ++i) {
+                const float t = float(i) / count, press = from + (to - from) * t;
+                if (press > .02f) changed |= Press({a.x + dx * t, a.y + dy * t, a.z + dz * t}, heading, press, false, bermStrength);
+            }
+            return changed;
+        }
+        EnsureAllocated();
+        const int count = (std::max)(1, int(std::ceil(dist / 1.5f)));
+        const float tMin = 1.f / float(count);
+        const float c = std::cos(heading), s = std::sin(heading);
+        const float invLength = 1.f / length, invWidth = 1.f / width;
+        const float segAlong = dx * c + dy * s, segAcross = -dx * s + dy * c;
+        const float su = segAlong * invLength, sv = segAcross * invWidth;
+        const float s2 = su * su + sv * sv;
+        const float invS2 = s2 > 1e-8f ? 1.f / s2 : 0.f;
+        const int reach = int(std::ceil((around + 1) / kFootTexel));
+        const int ax0 = int(std::floor((std::min)(a.x, b.x) / kFootTexel)) - reach;
+        const int ax1 = int(std::floor((std::max)(a.x, b.x) / kFootTexel)) + reach;
+        const int ay0 = int(std::floor((std::min)(a.y, b.y) / kFootTexel)) - reach;
+        const int ay1 = int(std::floor((std::max)(a.y, b.y) / kFootTexel)) + reach;
+        const float maxDistSq = (around + 1.f) * (around + 1.f);
+        const float invWall = 1.f / kFootWall;
+        const float invBermSpan = 1.f / (bermReach - 0.1f);
+        const float invPlowLen = 1.f / (std::max)(length, 1.f);
+        const float roughLo = -0.11f * kFootWall, roughHi = 1.11f * kFootWall;
+        const bool varyingPress = std::abs(to - from) >= 0.05f;
+        const float pressSign = to >= from ? 1.f : -1.f;
+        const float x0World = (ax0 + .5f) * kFootTexel - a.x;
+        const float alongStep = kFootTexel * c, acrossStep = -kFootTexel * s;
         bool changed = false;
-        const float dx = b.x - a.x, dy = b.y - a.y;
-        const int count = (std::max)(1, int(std::ceil(std::sqrt(dx * dx + dy * dy) / 1.5f)));
-        for (int i = 1; i <= count; ++i) {
-            const float t = float(i) / count, press = from + (to - from) * t;
-            if (press > .02f) changed |= Press({a.x + dx * t, a.y + dy * t, a.z + (b.z - a.z) * t}, heading, press, false, bermStrength);
+        for (int y = ay0; y <= ay1; ++y) {
+            const float rdy = (y + .5f) * kFootTexel - a.y;
+            float daAlong = x0World * c + rdy * s;
+            float daAcross = -x0World * s + rdy * c;
+            for (int x = ax0; x <= ax1; ++x, daAlong += alongStep, daAcross += acrossStep) {
+                const float du = daAlong * invLength, dv = daAcross * invWidth;
+                float t = std::clamp((du * su + dv * sv) * invS2, tMin, 1.f);
+                float along = daAlong - t * segAlong;
+                float across = daAcross - t * segAcross;
+                float distSq = along * along + across * across;
+                if (distSq > maxDistSq) continue;
+                float hu = along * invLength, hv = across * invWidth;
+                float r2 = hu * hu + hv * hv;
+                if (varyingPress && r2 < 1.f && invS2 > 0.f) {
+                    const float dtShift = std::sqrt((1.f - r2) * invS2);
+                    t = std::clamp(t + pressSign * dtShift, tMin, 1.f);
+                    along = daAlong - t * segAlong;
+                    across = daAcross - t * segAcross;
+                    distSq = along * along + across * across;
+                    hu = along * invLength; hv = across * invWidth;
+                    r2 = hu * hu + hv * hv;
+                }
+                const float press = from + (to - from) * t;
+                if (press <= .02f) continue;
+                const float r = std::sqrt(r2);
+                const float beyond = (r - 1.f) * (r > 1e-4f ? std::sqrt(distSq) / r : width);
+                float wall;
+                if (beyond <= roughLo) wall = 1.f;
+                else if (beyond >= roughHi) wall = 0.f;
+                else {
+                    wall = std::clamp(1.f - beyond * invWall + FootRough(x, y), 0.f, 1.f);
+                    wall = wall * wall * (3.f - 2.f * wall);
+                }
+                const float pressed = press * wall;
+                float berm = 0.f;
+                if (bermStrength > 0.f && beyond > 0.1f && beyond < bermReach) {
+                    const float normB = (beyond - 0.1f) * invBermSpan;
+                    const float humpSq = FootSinSq(normB);
+                    const float plowBias = 0.85f + 0.30f * std::clamp(along * invPlowLen, -1.f, 1.f);
+                    const float grit = 0.65f + 0.70f * FootGrainNoise(x, y);
+                    berm = std::clamp(press * bermStrength * humpSq * plowBias * grit * (1.f - wall * 0.75f), 0.f, 1.f);
+                }
+                changed |= WriteTexel(x, y, FootLayer(a.z + dz * t), 0.f, pressed, berm);
+            }
+        }
+        if (changed) {
+            Touch(ax0, ay0, ax1, ay1);
+            MarkActiveBox(ax0, ay0, ax1, ay1);
         }
         return changed;
     }
@@ -580,10 +777,15 @@ struct FootImage {
     //   2. Smooth 16-bit fractional-carry refill restores prints, pits, berms, and craters smoothly
     bool StepGranular(float dt, const FootGranularParams &p) {
         dt = std::clamp(dt, 0.f, .1f);
-        if (dt <= 0.f) return false;
+        if (dt <= 0.f || texels.empty() || activeTiles.empty()) return false;
         const float windStrength = std::clamp(p.windBias, 0.f, .9f);
         const float slumpC = (p.slumpRate > 0.f) ? (std::min)(.14f, p.slumpRate * dt) : 0.f;
         const bool doSlump = slumpC > 1e-6f;
+        if (doSlump && p.repose < lastRepose - 1e-4f) {
+            for (uint8_t &a : activeTiles)
+                if (a) a |= kTileNeedsSlump;
+        }
+        if (doSlump) lastRepose = p.repose;
 
         auto takeCarry = [&](int slot, float rate) -> uint16_t {
             if (rate <= 0.f) return 0;
@@ -597,54 +799,67 @@ struct FootImage {
         const uint16_t dMelt = takeCarry(1, p.meltRate);
         const uint16_t dPress = takeCarry(2, p.pressRate);
         const uint16_t dBerm = takeCarry(3, p.bermRate);
+        const bool doDecay = (dPrint | dMelt | dPress | dBerm) != 0;
 
+        constexpr float kInv65535 = 1.f / 65535.f;
+        constexpr float kInvBermScale = 1.f / kFootBermScale;
         auto cellH = [&](size_t idx) -> float {
-            return kFootBermScale * (bermFine[idx] / 65535.f) - (texels[idx * 4 + 3] / 65535.f);
+            return kFootBermScale * (float(bermFine[idx]) * kInv65535) - (float(texels[idx * 4 + 3]) * kInv65535);
         };
         auto setH = [&](size_t idx, float m, uint8_t layer) {
             m = std::clamp(m, -1.f, kFootBermScale);
             if (m >= 0.f) {
                 texels[idx * 4 + 3] = 0;
-                bermFine[idx] = uint16_t(std::lround(std::clamp(m / kFootBermScale, 0.f, 1.f) * 65535.f));
+                bermFine[idx] = uint16_t(std::clamp(m * kInvBermScale, 0.f, 1.f) * 65535.f + 0.5f);
             } else {
-                texels[idx * 4 + 3] = uint16_t(std::lround(std::clamp(-m, 0.f, 1.f) * 65535.f));
+                texels[idx * 4 + 3] = uint16_t(std::clamp(-m, 0.f, 1.f) * 65535.f + 0.5f);
                 bermFine[idx] = 0;
             }
             PackBlue(&texels[idx * 4], layer, bermFine[idx]);
         };
 
-        std::vector<uint8_t> dirtyTiles(size_t(kFootTiles) * kFootTiles, 0);
+        if (dirtyTilesBuf.size() != size_t(kFootTiles) * kFootTiles)
+            dirtyTilesBuf.assign(size_t(kFootTiles) * kFootTiles, 0);
+        else
+            std::fill(dirtyTilesBuf.begin(), dirtyTilesBuf.end(), uint8_t(0));
         bool anyDirty = false;
-        std::vector<std::pair<int, int>> activeList;
-        activeList.reserve(128);
-        for (int ty = 0; ty < kFootTiles; ++ty)
-            for (int tx = 0; tx < kFootTiles; ++tx)
-                if (activeTiles[size_t(ty) * kFootTiles + tx]) activeList.push_back({tx, ty});
+        slumpListBuf.clear();
+        if (doSlump) {
+            for (int ty = 0; ty < kFootTiles; ++ty) {
+                const size_t rowBase = size_t(ty) * kFootTiles;
+                for (int tx = 0; tx < kFootTiles; ++tx)
+                    if (activeTiles[rowBase + tx] & kTileNeedsSlump) slumpListBuf.push_back({tx, ty});
+            }
+        }
 
-        if (doSlump && !activeList.empty()) {
+        if (doSlump && !slumpListBuf.empty()) {
             const int ox[4] = {1, -1, 0, 0};
             const int oy[4] = {0, 0, 1, -1};
             for (int parity = 0; parity < 2; ++parity) {
-                for (const auto &[tx, ty] : activeList) {
+                for (const auto &[tx, ty] : slumpListBuf) {
                     const int x0 = tx * kFootTile, y0 = ty * kFootTile;
+                    const size_t curTid = size_t(ty) * kFootTiles + tx;
                     for (int ly = 0; ly < kFootTile; ++ly) {
                         const int y = y0 + ly;
+                        const bool edgeY = (ly == 0 || ly == kFootTile - 1);
                         for (int lx = (ly & 1) ^ parity; lx < kFootTile; lx += 2) {
                             const int x = x0 + lx;
+                            const bool interior = !edgeY && lx > 0 && lx < kFootTile - 1;
                             const size_t iA = size_t(y) * kFootSize + x;
                             uint16_t *tA = &texels[iA * 4];
                             uint16_t bA = bermFine[iA];
-                            const bool hasA = (tA[3] > 0 || bA > 0);
+                            const bool hasA = (tA[3] | bA) != 0;
                             const uint8_t lA = uint8_t(tA[2] >> 8);
                             for (int d = 0; d < 4; ++d) {
-                                const int nx = Wrap(x + ox[d]), ny = Wrap(y + oy[d]);
+                                const int nx = interior ? (x + ox[d]) : Wrap(x + ox[d]);
+                                const int ny = interior ? (y + oy[d]) : Wrap(y + oy[d]);
                                 const size_t iB = size_t(ny) * kFootSize + nx;
                                 uint16_t *tB = &texels[iB * 4];
-                                uint16_t bB = bermFine[iB];
-                                if (!hasA && tB[3] == 0 && bB == 0) continue;
+                                const uint16_t bB = bermFine[iB];
+                                if (!hasA && (tB[3] | bB) == 0) continue;
                                 const uint8_t lB = uint8_t(tB[2] >> 8);
-                                const bool hasAnyA = (tA[0] || tA[3] || bA);
-                                const bool hasAnyB = (tB[0] || tB[3] || bB);
+                                const bool hasAnyA = (tA[0] | tA[3] | bA) != 0;
+                                const bool hasAnyB = (tB[0] | tB[3] | bB) != 0;
                                 if (hasAnyA && hasAnyB && std::abs(int(int8_t(uint8_t(lA - lB)))) * kFootLayer > 7) continue;
 
                                 const float hA = cellH(iA), hB = cellH(iB);
@@ -652,65 +867,75 @@ struct FootImage {
                                 const float absDiff = std::abs(diff);
                                 if (absDiff <= p.repose) continue;
 
-                                // Grains avalanche from higher cell -> lower cell. Wind boosts transfer
-                                // traveling downwind from a high edge into a pit or leeward slope.
                                 const float dirSign = diff > 0.f ? 1.f : -1.f;
                                 const float alignedWind = (float(ox[d]) * p.windDirX + float(oy[d]) * p.windDirY) * dirSign;
                                 const float windMult = (std::max)(0.25f, 1.f + windStrength * alignedWind);
                                 const float flow = dirSign * slumpC * (absDiff - p.repose) * windMult * 0.5f;
 
-                                const uint8_t sharedLayer = (hasAnyA && hasAnyB) ? (abs(hB) > abs(hA) ? lB : lA) : (hasAnyA ? lA : lB);
+                                const uint8_t sharedLayer = (hasAnyA && hasAnyB) ? (std::abs(hB) > std::abs(hA) ? lB : lA) : (hasAnyA ? lA : lB);
                                 setH(iA, hA - flow, sharedLayer);
                                 setH(iB, hB + flow, sharedLayer);
                                 bA = bermFine[iA];
 
-                                dirtyTiles[size_t(ty) * kFootTiles + tx] = 1;
-                                const int ntx = nx / kFootTile, nty = ny / kFootTile;
-                                dirtyTiles[size_t(nty) * kFootTiles + ntx] = 1;
-                                activeTiles[size_t(nty) * kFootTiles + ntx] = 1;
+                                dirtyTilesBuf[curTid] = 1;
+                                if (!interior) {
+                                    const int ntx = nx / kFootTile, nty = ny / kFootTile;
+                                    dirtyTilesBuf[size_t(nty) * kFootTiles + ntx] = 1;
+                                    MarkActiveTile(ntx, nty);
+                                }
                                 anyDirty = true;
                             }
                         }
                     }
                 }
             }
+            // Tiles whose slopes all settled below repose sleep until stamped again or repose drops.
+            for (const auto &[tx, ty] : slumpListBuf) {
+                const size_t tid = size_t(ty) * kFootTiles + tx;
+                if (!dirtyTilesBuf[tid]) activeTiles[tid] &= uint8_t(~kTileNeedsSlump);
+            }
         }
 
-        // Smooth decay + tile retirement sweep over all currently active tiles (including spilled neighbors).
-        for (int ty = 0; ty < kFootTiles; ++ty) {
-            for (int tx = 0; tx < kFootTiles; ++tx) {
-                const size_t tid = size_t(ty) * kFootTiles + tx;
-                if (!activeTiles[tid]) continue;
-                bool tileHasWork = false;
-                bool tileChanged = dirtyTiles[tid] != 0;
-                const int x0 = tx * kFootTile, y0 = ty * kFootTile;
-                for (int ly = 0; ly < kFootTile; ++ly) {
-                    const int y = y0 + ly;
-                    uint16_t *row = &texels[(size_t(y) * kFootSize + x0) * 4];
-                    uint16_t *bRow = &bermFine[size_t(y) * kFootSize + x0];
-                    for (int lx = 0; lx < kFootTile; ++lx, row += 4, ++bRow) {
-                        const uint16_t r0 = row[0], r1 = row[1], r3 = row[3], b0 = *bRow;
-                        if (!(r0 | r1 | r3 | b0)) continue;
-                        if (dPrint && row[0]) { row[0] = uint16_t(row[0] > dPrint ? row[0] - dPrint : 0); tileChanged = true; }
-                        if (dMelt && row[1]) { row[1] = uint16_t(row[1] > dMelt ? row[1] - dMelt : 0); tileChanged = true; }
-                        if (dPress && row[3]) { row[3] = uint16_t(row[3] > dPress ? row[3] - dPress : 0); tileChanged = true; }
-                        if (dBerm && *bRow) {
-                            *bRow = uint16_t(*bRow > dBerm ? *bRow - dBerm : 0);
-                            PackBlue(row, uint8_t(row[2] >> 8), *bRow);
-                            tileChanged = true;
-                        }
-                        if (row[0] | row[1] | row[3] | *bRow) {
-                            tileHasWork = true;
-                        } else {
-                            row[2] = 0; // clean layer when completely refilled
-                            tileChanged = true;
+        // Smooth decay + tile retirement sweep over all currently active tiles (skip completely when all carry steps are 0).
+        if (doDecay) {
+            for (int ty = 0; ty < kFootTiles; ++ty) {
+                for (int tx = 0; tx < kFootTiles; ++tx) {
+                    const size_t tid = size_t(ty) * kFootTiles + tx;
+                    if (!activeTiles[tid]) continue;
+                    bool tileHasWork = false;
+                    bool tileChanged = dirtyTilesBuf[tid] != 0;
+                    const int x0 = tx * kFootTile, y0 = ty * kFootTile;
+                    for (int ly = 0; ly < kFootTile; ++ly) {
+                        const int y = y0 + ly;
+                        uint16_t *row = &texels[(size_t(y) * kFootSize + x0) * 4];
+                        uint16_t *bRow = &bermFine[size_t(y) * kFootSize + x0];
+                        for (int lx = 0; lx < kFootTile; ++lx, row += 4, ++bRow) {
+                            const uint16_t r0 = row[0], r1 = row[1], r3 = row[3], b0 = *bRow;
+                            if (!(r0 | r1 | r3 | b0)) continue;
+                            if (dPrint && row[0]) { row[0] = uint16_t(row[0] > dPrint ? row[0] - dPrint : 0); tileChanged = true; }
+                            if (dMelt && row[1]) { row[1] = uint16_t(row[1] > dMelt ? row[1] - dMelt : 0); tileChanged = true; }
+                            if (dPress && row[3]) { row[3] = uint16_t(row[3] > dPress ? row[3] - dPress : 0); tileChanged = true; }
+                            if (dBerm && *bRow) {
+                                *bRow = uint16_t(*bRow > dBerm ? *bRow - dBerm : 0);
+                                PackBlue(row, uint8_t(row[2] >> 8), *bRow);
+                                tileChanged = true;
+                            }
+                            if (row[0] | row[1] | row[3] | *bRow) {
+                                tileHasWork = true;
+                            } else {
+                                row[2] = 0; // clean layer when completely refilled
+                                tileChanged = true;
+                            }
                         }
                     }
-                }
-                if (!tileHasWork) activeTiles[tid] = 0;
-                if (tileChanged) {
-                    dirtyTiles[tid] = 1;
-                    anyDirty = true;
+                    if (!tileHasWork) {
+                        activeTiles[tid] = 0;
+                        SetTileOcc(tx, ty, 0);
+                    }
+                    if (tileChanged) {
+                        dirtyTilesBuf[tid] = 1;
+                        anyDirty = true;
+                    }
                 }
             }
         }
@@ -719,7 +944,7 @@ struct FootImage {
             for (int ty = 0; ty < kFootTiles; ++ty) {
                 int runStart = -1;
                 for (int tx = 0; tx <= kFootTiles; ++tx) {
-                    const bool dirty = tx < kFootTiles && dirtyTiles[size_t(ty) * kFootTiles + tx] != 0;
+                    const bool dirty = tx < kFootTiles && dirtyTilesBuf[size_t(ty) * kFootTiles + tx] != 0;
                     if (dirty && runStart < 0) runStart = tx;
                     else if (!dirty && runStart >= 0) {
                         Touch(runStart * kFootTile, ty * kFootTile, tx * kFootTile - 1, (ty + 1) * kFootTile - 1);
@@ -732,6 +957,7 @@ struct FootImage {
     }
     void Fill(uint8_t amount) { FillRows(amount, 0, kFootSize); }
     void FillRows(uint8_t amount, int first, int count, uint8_t back = 0) {
+        EnsureAllocated();
         const uint16_t a16 = uint16_t(amount) * 257u;
         const uint16_t b16 = uint16_t(back) * 257u;
         const uint16_t slow = amount ? uint16_t((std::max)(1, int(amount) / 2) * 257) : uint16_t(0);

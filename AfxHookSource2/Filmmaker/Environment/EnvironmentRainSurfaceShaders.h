@@ -50,8 +50,8 @@ float3 RainLighting(float3 p,float2 pixel,uint sample) {
 // the surface it came from. Edges and grazing hits fade out instead of cutting.
 float SceneViewDepth(float2 pixel,float d) {
     float2 ndc=pixel/dimensions.xy*float2(2,-2)+float2(-1,1);
-    float4 h=mul(inverseViewProjection,float4(ndc,d,1));
-    return abs(1/max(abs(h.w),1e-9));
+    float hw=dot(inverseViewProjection[3],float4(ndc,d,1));
+    return abs(1/max(abs(hw),1e-9));
 }
 float2 ClipPixel(float4 c) { return (c.xy/c.w*float2(.5,-.5)+.5)*dimensions.xy; }
 // One depth sample per march step. ReadScene takes the nearest of every MSAA sample (four loads at
@@ -157,6 +157,8 @@ float3 WetScreenReflection(float3 p,float3 normal,float3 reflected,float3 fallba
     }
     return fallback;
 }
+)HLSL"
+R"HLSL(
 // WHAT WET GROUND MIRRORS OFF SCREEN (EnvironmentReflectionProbes.h). The trace above finds only what
 // is on screen: looking down at a puddle, the buildings it should hold are above the frame and it
 // showed its own colour. They come from CS2's own reflection probes (the map's baked 360 captures,
@@ -201,29 +203,104 @@ float3 OffScreenReflection(float3 p,float3 r,float roughness,out float found) {
     if(innerWeight>0){found=1;return ProbeToFrame(inner);}
     return 0;
 }
-// Finite-support droplets: an expanding capillary ring followed by a short gravity trail.
-// The derivative is analytical (not a darkening pulse), and footprint filtering removes
-// subpixel impulses before they become a glittering screen-space pattern.
+// Non-circular, stochastically sparse capillary ripples: skips ~68% of cell cycles (faster ALU
+// and natural density), perturbs rings with continuous 2/3/5-lobe harmonic wobble & broken crest
+// arcs, and early-outs completely once footprint >= 0.6.
 float2 RainImpulse(float2 uv,float footprint,float time) {
+    if(footprint>=.6)return 0;
     float2 base=floor(uv),gradient=0;
     [unroll]for(int y=-1;y<=1;++y)[unroll]for(int x=-1;x<=1;++x){
         float2 cell=base+float2(x,y);
         float seed=Hash31(float3(cell,weatherParams.w));
-        float cycle=time*1.35+seed*19;
+        float speed=.68+.38*Hash31(float3(cell+19.3,weatherParams.w+3.1));
+        float cycle=time*speed*1.35+seed*19.;
         float age=frac(cycle),event=floor(cycle);
-        float2 center=cell+.18+.64*float2(Hash31(float3(cell,event)),Hash31(float3(cell+47,event)));
-        float2 q=uv-center;float r=length(q),wave=r-age*.65;
-        float envelope=(1-smoothstep(.28,.7,age))*smoothstep(0,.035,age);
+        if(Hash31(float3(cell,event*1.73+11.7))<.68)continue;
+        float2 center=cell+.18+.64*float2(Hash31(float3(cell,event)),Hash31(float3(cell+47.,event)));
+        float2 q=uv-center;float r=length(q);
+        float ang=atan2(q.y,q.x);
+        float s1=seed*6.2831853,s2=Hash31(float3(cell+31.,event))*6.2831853;
+        float wob=1.+.14*sin(2.*ang+s1)+.11*sin(3.*ang-s2)+.07*cos(5.*ang+s1*1.7);
+        float rw=r*wob,wave=rw-age*.68;
+        float envelope=(1.-smoothstep(.26,.72,age))*smoothstep(0.,.035,age);
         float band=max(.045,footprint*.7);
-        float ring=-wave/band*exp(-wave*wave/(band*band))*envelope;
-        float bead=exp(-dot(q,q)/.009)*exp(-age*12);
-        gradient+=q/max(r,.001)*(ring*.16+bead*.22);
+        float arcBreak=smoothstep(.16,.84,.52+.48*sin(3.*ang+s2+age*4.));
+        float ring=-wave/band*exp(-wave*wave/(band*band))*envelope*arcBreak;
+        float bead=exp(-dot(q,q)/.005)*exp(-age*11.);
+        gradient+=q/max(r,.001)*(ring*.22+bead*.28);
     }
-    return gradient*(1-smoothstep(.15,.6,footprint));
+    return gradient*(1.-smoothstep(.15,.6,footprint));
 }
-float3 ActiveRainImpacts(float3 color,float3 p,float3 normal,float2 pixel,uint sample) {
+// Continuous metaball droplet-to-clump coalescence at eaves, doorways and drying edges (strictly
+// gated to transition band localWet in (0.02, 0.90) and dist < 700 HU).
+float RainDropCoalesce(float3 p,float localWet,float clumpBias,float dist) {
+    if(localWet<=.02||localWet>=.90||dist>=700.)return localWet;
+    float fade=1.-smoothstep(460.,700.,dist);
+    float2 u=p.xy*.24,base=floor(u);
+    float metaball=0;
+    [unroll]for(int y=-1;y<=1;++y)[unroll]for(int x=-1;x<=1;++x){
+        float2 cell=base+float2(x,y);
+        float h1=Hash31(float3(cell,17.3)),h2=Hash31(float3(cell+29.1,5.7));
+        float arrival=lerp(h1,1.-clumpBias,.44)*.72;
+        float growth=saturate((localWet-arrival)/max(1.-arrival,.15));
+        if(growth<=0)continue;
+        float2 ctr=cell+.16+.68*float2(h1,h2);
+        float2 d=u-ctr;float r=length(d);
+        float ang=atan2(d.y,d.x);
+        float wob=1.+.16*sin(3.*ang+h1*19.)+.08*cos(5.*ang-h2*13.);
+        float rad=lerp(.14,.74,pow(growth,.85));
+        float wick=1.-smoothstep(rad*.35,rad,r*wob);
+        metaball+=wick*(.68+.55*growth);
+    }
+    float2 su=p.xy*.55,sc=floor(su);
+    float sh1=Hash31(float3(sc,41.2)),sh2=Hash31(float3(sc+13.7,9.4));
+    float sArr=lerp(sh1,1.-clumpBias,.35)*.8;
+    float sGrow=saturate((localWet-sArr)/.35);
+    float speck=(1.-smoothstep(.08,.32*sGrow+.05,length(su-(sc+.2+.6*float2(sh1,sh2)))))*sGrow;
+    float coal=smoothstep(.42,.92,metaball+speck*.5);
+    return lerp(localWet,coal,fade);
+}
+// Stick-slip discrete sliding water beads on vertical rain walls: returns float4(domeNx, domeNy,
+// beadMask, darkCapillaryTrail). Distance-faded past 550 HU; flat-axis horizontal lane coord.
+float4 RainSlidingWallBeads(float3 p,float3 normal,float wet,float dist) {
+    if(wet<=.05||dist>=550.)return 0;
+    float fade=(1.-smoothstep(380.,550.,dist))*smoothstep(.05,.25,wet);
+    float laneH=abs(normal.x)>abs(normal.y)?p.y:p.x;
+    float2 uv=float2(laneH/3.2,p.z/22.);
+    float2 cell=floor(uv),f=frac(uv);
+    float seed=Hash31(float3(cell,73.1));
+    float period=lerp(5.0,8.5,seed);
+    float cyc=climateClock.x/period+seed*13.7;
+    float ev=floor(cyc),phase=frac(cyc);
+    if(Hash31(float3(cell,ev*2.17+19.4))<.40)return 0;
+    float slide=0,swell=0;
+    if(phase<.34){swell=smoothstep(0.,.34,phase);slide=0;}
+    else if(phase<.82){
+        float u=(phase-.34)/.48;
+        swell=1.;
+        slide=saturate(u*u*(1.55-.55*u)+sin(u*12.56637)*.028*(1.-u));
+    }else{
+        swell=1.-smoothstep(.82,1.,phase);
+        slide=1.;
+    }
+    float beadY=lerp(.86,.10,slide);
+    float meander=.5+(Hash31(float3(cell+7.3,ev))-.5)*.45+sin(slide*9.42+seed*6.28)*.09;
+    float2 q=float2((f.x-meander)*3.2,(f.y-beadY)*22.);
+    float rx=lerp(.46,.24,saturate(q.y*.45+.5));
+    float ry=.78;
+    float2 dq=float2(q.x/max(rx,.1),q.y/ry);
+    float r2=dot(dq,dq);
+    float beadMask=(1.-smoothstep(.55,1.05,r2))*swell*fade;
+    float2 domeN=beadMask>0?float2(-dq.x,-dq.y)*beadMask:float2(0,0);
+    float aboveBead=smoothstep(beadY-.02,beadY+.04,f.y)*(1.-smoothstep(.84,.94,f.y));
+    float trailWidth=1.-smoothstep(.16,.44,abs(f.x-meander)*3.2);
+    float trail=aboveBead*trailWidth*smoothstep(.05,.35,slide)*(1.-smoothstep(.86,1.,phase))*fade;
+    return float4(domeN,beadMask,trail);
+}
+float3 ActiveRainImpactsWithCover(float3 color,float3 p,float3 normal,float2 pixel,uint sample,float3 sharedCover,bool hasCover) {
     float distance=length(camera.xyz-p);
-    float exposure=RainExposure(p,normal);
+    float exposure=(weatherParams.z!=1||weatherColor.w<=0||shelterInfo.x<0)?0:
+        WetReach(hasCover?sharedCover:WeatherCover(p,normal))*saturate(weatherColor.w*2);
     if(exposure<=0)return color;
     float3 source=normalize(float3(-weatherVelocity.xy,max(1,-weatherVelocity.z)));
     float facing=smoothstep(-.12,.65,dot(normal,source));
@@ -254,5 +331,8 @@ float3 ActiveRainImpacts(float3 color,float3 p,float3 normal,float2 pixel,uint s
     float3 refracted=color;
     if(!IsSky(tapDepth)&&length(World(tap,tapDepth)-p)<max(1,distance*.002))refracted=ReadSource(tap,sample);
     return lerp(color,refracted,activity*.18)+light*(f*.7+highlight*.28)*activity;
+}
+float3 ActiveRainImpacts(float3 color,float3 p,float3 normal,float2 pixel,uint sample) {
+    return ActiveRainImpactsWithCover(color,p,normal,pixel,sample,0,false);
 }
 )HLSL"

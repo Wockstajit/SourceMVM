@@ -5,6 +5,10 @@
 #include "../../SceneSystem.h"
 #include "../../../Shared/AfxConsole.h"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,6 +44,7 @@ float g_brightness = kCloudDefault;
 float g_size       = kCloudDefault;
 float g_drift      = kCloudDefault;
 int   g_materialCount = 0;
+bool  g_cloudDirty = false;
 // The Environment's sky is up (CloudFx_SetEnvironmentHidden). `g_hiddenApplied`: the zero has been
 // written to this level's materials; `g_hiddenRetry` counts the frames to the next look for them.
 bool  g_environmentHidden = false, g_hiddenApplied = false;
@@ -48,10 +53,43 @@ int   g_hiddenRetry = 0, g_hiddenTries = 0;
 // again only when that number has changed, so a cloud material registered later is caught too.
 uint64_t g_hiddenTotal = 0;
 
+struct CachedCloudMat {
+	CMaterial2* mat = nullptr;
+	std::string name;
+};
+uint64_t g_cachedMatCount = 0;
+std::vector<CachedCloudMat> g_cachedClouds;
+// A slot can finish loading, or swap materials, without the count moving, so a list this old is read again.
+constexpr unsigned long long kMaterialCacheMs = 1000;
+unsigned long long g_cachedMatMs = 0;
+
+static bool GetMaterialsSeh(GetMaterialsArrayResult* out) {
+	__try {
+		g_pCResourceSystem->GetMaterials(out);
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool ReadCloudSlotSeh(CMaterial2*** slots, uint64_t index, CMaterial2** out) {
+	__try {
+		CMaterial2** slot = slots ? slots[index] : nullptr;
+		if (!slot || (uintptr_t)slot == (uintptr_t)-1) { *out = nullptr; return true; }
+		CMaterial2* mat = *slot;
+		if (!mat || (uintptr_t)mat == (uintptr_t)-1) { *out = nullptr; return true; }
+		*out = mat;
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) { *out = nullptr; return false; }
+}
+
+static bool ReadCloudNameSeh(CMaterial2* mat, char* buf, size_t cap) {
+	__try {
+		return SceneSystem_MaterialName(mat, buf, cap) && buf[0] != '\0';
+	} __except (EXCEPTION_EXECUTE_HANDLER) { buf[0] = '\0'; return false; }
+}
+
 uint64_t LoadedMaterialCount() {
 	GetMaterialsArrayResult materials = { 0 };
-	if (!g_pCResourceSystem) return 0;
-	g_pCResourceSystem->GetMaterials(&materials);
+	if (!g_pCResourceSystem || !GetMaterialsSeh(&materials)) return 0;
 	return materials.count;
 }
 
@@ -92,35 +130,52 @@ void ApplyGroup(CMaterial2* mat, const std::string& matName,
 	}
 }
 
+void RebuildCloudCache(const GetMaterialsArrayResult& materials) {
+	g_cachedClouds.clear();
+	for (uint64_t i = 0; i < materials.count; ++i) {
+		CMaterial2* mat = nullptr;
+		if (!ReadCloudSlotSeh(materials.pArrMaterials, i, &mat) || !mat) continue;
+		char nameBuf[512];
+		if (!ReadCloudNameSeh(mat, nameBuf, sizeof(nameBuf))) continue;
+		if (!std::strstr(nameBuf, "clouds")) continue;
+		g_cachedClouds.push_back(CachedCloudMat{ mat, std::string(nameBuf) });
+	}
+	g_cachedMatCount = materials.count;
+	g_cachedMatMs = GetTickCount64();
+}
+
 void ForEachCloudMaterial(bool restore) {
 	GetMaterialsArrayResult materials = { 0 };
-	if (!g_pCResourceSystem) return;
-	g_pCResourceSystem->GetMaterials(&materials);
+	if (!g_pCResourceSystem || !GetMaterialsSeh(&materials)) return;
+
+	if (materials.count != g_cachedMatCount || GetTickCount64() - g_cachedMatMs >= kMaterialCacheMs || (g_cachedClouds.empty() && materials.count > 0)) {
+		RebuildCloudCache(materials);
+	} else {
+		// Verify cached pointers still resolve to their expected material names.
+		bool valid = true;
+		for (const auto& entry : g_cachedClouds) {
+			char nameBuf[512];
+			if (!ReadCloudNameSeh(entry.mat, nameBuf, sizeof(nameBuf)) || entry.name != nameBuf) {
+				valid = false;
+				break;
+			}
+		}
+		if (!valid) RebuildCloudCache(materials);
+	}
+
+	const float effDensity    = g_environmentHidden ? 0.f : float(WorldTransient::Number("cloudDensity", g_density));
+	const float effBrightness = float(WorldTransient::Number("cloudBrightness", g_brightness));
+	const float effSize       = float(WorldTransient::Number("cloudSize", g_size));
+	const float effDrift      = float(WorldTransient::Number("cloudDrift", g_drift));
 
 	int touched = 0;
-	for (uint64_t i = 0; i < materials.count; ++i) {
-		// Freed/pending slots carry a -1 sentinel while the resource system grows this array
-		// during a level load; dereferencing one crashed (crash.veh 2026-08-07, read of
-		// 0xFFFFFFFFFFFFFFFF in materialsystem2 during the demo-start effects reset).
-		CMaterial2** slot = materials.pArrMaterials[i];
-		if (!slot || (uintptr_t)slot == (uintptr_t)-1) continue;
-		CMaterial2* mat = *slot;
-		if (!mat || (uintptr_t)mat == (uintptr_t)-1) continue;
-		char nameBuf[512];
-		if (!SceneSystem_MaterialName(mat, nameBuf, sizeof(nameBuf)) || !nameBuf[0]) continue;
-		std::string matName(nameBuf);
+	for (const auto& entry : g_cachedClouds) {
+		ApplyGroup(entry.mat, entry.name, kDensityParams,    1, effDensity,    restore);
+		ApplyGroup(entry.mat, entry.name, kBrightnessParams, 1, effBrightness, restore);
+		ApplyGroup(entry.mat, entry.name, kSizeParams,       3, effSize,       restore);
+		ApplyGroup(entry.mat, entry.name, kDriftParams,      3, effDrift,      restore);
 
-		// Same match the existing `mirv_sky clouds color` backend uses (SceneSystem.cpp): any
-		// loaded material whose name contains "clouds". That is what makes this map-adaptive with
-		// no per-map table -- whatever cloud materials this map loaded are the ones written.
-		if (matName.find("clouds") == std::string::npos) continue;
-
-		ApplyGroup(mat, matName, kDensityParams,    1, g_environmentHidden ? 0.f : float(WorldTransient::Number("cloudDensity", g_density)), restore);
-		ApplyGroup(mat, matName, kBrightnessParams, 1, float(WorldTransient::Number("cloudBrightness", g_brightness)), restore);
-		ApplyGroup(mat, matName, kSizeParams,       3, float(WorldTransient::Number("cloudSize", g_size)),       restore);
-		ApplyGroup(mat, matName, kDriftParams,      3, float(WorldTransient::Number("cloudDrift", g_drift)),      restore);
-
-		SceneSystem_UpdateMaterial(mat);
+		SceneSystem_UpdateMaterial(entry.mat);
 		++touched;
 	}
 	g_materialCount = touched;
@@ -133,12 +188,19 @@ void ForEachCloudMaterial(bool restore) {
 
 void CloudFx_OnLevelInit() {
     if (!g_snapshots.empty()) ForEachCloudMaterial(true);
-    g_snapshots.clear();g_materialCount=0;
+    g_snapshots.clear();g_materialCount=0;g_cloudDirty=false;
+    g_cachedClouds.clear();g_cachedMatCount=0;
     // A new level's materials come back as authored: the Environment's hide has to be written again.
     g_hiddenApplied=false;g_hiddenRetry=0;g_hiddenTries=0;g_hiddenTotal=0;
     MvmDebugLog_Linef("environment.baseline","cloud materials restored and generation released");
 }
-void CloudFx_Apply() { ForEachCloudMaterial(false); }
+void CloudFx_Apply() { g_cloudDirty = false; ForEachCloudMaterial(false); }
+void CloudFx_RunFrame() {
+	if (g_cloudDirty) {
+		g_cloudDirty = false;
+		ForEachCloudMaterial(false);
+	}
+}
 
 void CloudFx_SetEnvironmentHidden(bool hidden) {
 	if (hidden != g_environmentHidden) {
@@ -170,6 +232,7 @@ bool CloudFx_HasOverride() {
 }
 
 void CloudFx_ResetAll() {
+	g_cloudDirty = false;
 	if (!g_snapshots.empty()) {
 		// Restore with the CURRENT multipliers still in place -- ForEachCloudMaterial ignores them
 		// in restore mode -- then clear, so a later Apply() re-snapshots from clean values.
@@ -179,10 +242,10 @@ void CloudFx_ResetAll() {
 	g_density = g_brightness = g_size = g_drift = kCloudDefault;
 }
 
-void CloudFx_SetDensity(float mul)    { g_density    = Clamp(mul, 0.0f, 3.0f); CloudFx_Apply(); }
-void CloudFx_SetBrightness(float mul) { g_brightness = Clamp(mul, 0.0f, 3.0f); CloudFx_Apply(); }
-void CloudFx_SetSize(float mul)       { g_size       = Clamp(mul, 0.1f, 4.0f); CloudFx_Apply(); }
-void CloudFx_SetDrift(float mul)      { g_drift      = Clamp(mul, 0.0f, 8.0f); CloudFx_Apply(); }
+void CloudFx_SetDensity(float mul)    { const float v = Clamp(mul, 0.0f, 3.0f); if (v != g_density || !g_snapshots.empty()) { g_density = v; g_cloudDirty = true; } }
+void CloudFx_SetBrightness(float mul) { const float v = Clamp(mul, 0.0f, 3.0f); if (v != g_brightness || !g_snapshots.empty()) { g_brightness = v; g_cloudDirty = true; } }
+void CloudFx_SetSize(float mul)       { const float v = Clamp(mul, 0.1f, 4.0f); if (v != g_size || !g_snapshots.empty()) { g_size = v; g_cloudDirty = true; } }
+void CloudFx_SetDrift(float mul)      { const float v = Clamp(mul, 0.0f, 8.0f); if (v != g_drift || !g_snapshots.empty()) { g_drift = v; g_cloudDirty = true; } }
 
 float CloudFx_Density()    { return g_density; }
 float CloudFx_Brightness() { return g_brightness; }
@@ -229,6 +292,7 @@ void CloudFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cm
 			// other slider-backed commands.
 			const bool quiet = (argc >= 6) && (0 == _stricmp(args->ArgV(5), "quiet"));
 			if (!quiet) {
+				CloudFx_Apply();
 				advancedfx::Message("Cloud %s x%.2f on %d material(s).\n",
 					k.name, k.get(), g_materialCount);
 			}

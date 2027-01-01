@@ -316,10 +316,12 @@ R"DBBJS(
     // spacers trade width one-for-one, so re-measuring every frame converges; the 6px deadband
     // stops it hunting.
     var SPACER_KEEP = 48;
+    var cachedCtrlSpacer = null, cachedMvmSpacer = null, cachedSliderRow = null, cachedCtrlRow = null;
+    function validPanel(p) { try { return !!p && (!p.IsValid || p.IsValid()); } catch (e) { return false; } }
     function barFreeWidth(sx) {
-      var f = ctx.FindChildTraverse('ControlRowSpacer');
+      var f = validPanel(cachedCtrlSpacer) ? cachedCtrlSpacer : (cachedCtrlSpacer = ctx.FindChildTraverse('ControlRowSpacer'));
       if (!f || !f.visible) return 0;
-      var m = ctx.FindChildTraverse('MvmSpeedSpacer');
+      var m = validPanel(cachedMvmSpacer) ? cachedMvmSpacer : (cachedMvmSpacer = ctx.FindChildTraverse('MvmSpeedSpacer'));
       var w = (f.actuallayoutwidth || 0) + ((m && m.actuallayoutwidth) || 0);
       return w / sx - SPACER_KEEP;
     }
@@ -329,9 +331,10 @@ R"DBBJS(
       // TRANSPORT ROW HAS TO FIT THE DOCK"), and this strip is part of that content -- so keying
       // off the row would feed our own width back into the number that decides it. Contents is the
       // bar, which is what "a clamped share of the bar's live width" meant all along.
-      var slider = ctx.FindChildTraverse('SliderRow');
+      var slider = validPanel(cachedSliderRow) ? cachedSliderRow : (cachedSliderRow = ctx.FindChildTraverse('SliderRow'));
       var host = (slider && slider.GetParent && slider.GetParent())
-        || ctx.FindChildTraverse('ControlRow') || speed;
+        || (validPanel(cachedCtrlRow) ? cachedCtrlRow : (cachedCtrlRow = ctx.FindChildTraverse('ControlRow')))
+        || speed;
       if (!host) return false;
       var sx = host.actualuiscale_x || 1;
       var avail = (host.actuallayoutwidth || 0) / sx;
@@ -461,114 +464,124 @@ R"DBBJS(
 
     // ---- frame tick: input, motion, blur ----
     var alive = true;
+    var lastRaw = '', parsedMx = 0, parsedMy = 0, parsedLmb = false, hasCursor = false;
+    var tickToken = 0;
+    function scheduleTick(delay) {
+      var tok = ++tickToken;
+      $.Schedule(delay, function () { if (tok === tickToken) tick(); });
+    }
+    strip.SetPanelEvent('onmouseover', function () {
+      if (alive && $.MirvSpeedGen === myGen && !hot) scheduleTick(0.0);
+    });
     function tick() {
       // A newer injection owns the control now: stop, and do NOT reschedule. Without this the
       // superseded loop keeps poking deleted panels, which takes the game down natively.
       if (!alive || $.MirvSpeedGen !== myGen) return;
       if (strip.IsValid && !strip.IsValid()) { alive = false; return; }
+      var nextDelay = 0.016;
       try {
-        if (refitWidth()) { layout(curV); paintChrome(curV); }
+        var swRaw = strip.actuallayoutwidth || 0;
+        var visibleOnScreen = strip.visible && swRaw > 0;
+        if (visibleOnScreen && refitWidth()) { layout(curV); paintChrome(curV); }
 
         // -- raw cursor + demo speed from C++ (cursor in client device px) --
         var raw = row.GetAttributeString('mirvcursor', '');
         if (raw) {
-          var f = raw.split(' ');
-          var mx = parseInt(f[0], 10), my = parseInt(f[1], 10), lmb = (f[2] === '1');
-          // ONE SPEED, THREE BARS. Field 5 is the engine's demo_timescale. This scrubber is now
-          // also mounted in the camera timeline and the graph editor, and all three must show the
-          // same number -- this one used to read its speed once, at build, and then own its handle
-          // forever, so setting 0.25x in the camera dock left the demo bar reading 1x and the next
-          // click here silently snapped the speed back. (The obvious source,
-          // ctx.GetDemoControllerState(), does not exist on this context panel.)
-          //
-          // Idle only, and only on a real difference: reading back our own drag would fight it,
-          // and an exact compare would thrash on the 4 decimals applySpeed sends.
-          var esp = parseFloat(f[4]);
-          if (!dragging && isFinite(esp) && esp > 0 &&
-              (lastSent === null || Math.abs(esp - lastSent) > lastSent * 0.01)) {
-            lastSent = esp;
-            curV = sliderFor(esp);
-            layout(curV);
-            paintChrome(curV);
-          }
-          var a = strip.GetPositionWithinWindow ? strip.GetPositionWithinWindow() : null;
-          // The camera timeline scales the whole control row down to fit a docked demo bar
-          // (CameraTimelineJs, "THE TRANSPORT ROW HAS TO FIT THE DOCK"). GetPositionWithinWindow
-          // already answers in the scaled frame; actuallayoutwidth does NOT -- it is the layout
-          // size, which a transform never touches. Mixing the two would size the drag target to
-          // the strip we laid out rather than the one on screen, and every drag would be off by
-          // 1/k. $.MirvBarFitK is that factor, published by the panel that applies it.
-          var fit = $.MirvBarFitK;
-          if (!(typeof fit === 'number' && fit > 0.05 && fit <= 1)) fit = 1;
-          var sw = (strip.actuallayoutwidth || 0) * fit, sh = (strip.actuallayoutheight || 0) * fit;
-          if (a && sw > 0) {
-            var over = (mx >= a.x && mx <= a.x + sw && my >= a.y && my <= a.y + sh);
-            if (over !== hot) { hot = over; paintChrome(curV); }
-            hotZone = zoneAt((mx - a.x) / sw);
-            // Press must LAND on the strip to start a gesture; once started it keeps tracking even
-            // if the pointer leaves, so a fast flick past the edge does not drop the gesture.
-            if (lmb && !lastLmb && over) { dragging = true; pressX = mx; pressMoved = false; }
-            if (!lmb) {
-              // Released without travelling = a CLICK on a zone, not a scrub. Resolve it from
-              // where the press LANDED (pressX), not from where the pointer ended up, so a couple
-              // of px of hand-shake can never move the answer to the neighbouring zone.
-              if (dragging && !pressMoved) snapToZone((pressX - a.x) / sw);
-              dragging = false;
-            }
-            if (dragging) {
-              if (!pressMoved && Math.abs(mx - pressX) > CLICK_SLOP) pressMoved = true;
-              if (pressMoved) {
-                var nv = clamp01((mx - a.x) / sw);
-                vel = nv - curV;
-                if (Math.abs(vel) < 0.0004) vel = 0;   // held still mid-drag: stop smearing
-                if (vel !== 0) {
-                  curV = nv;
-                  setLineEase(Math.abs(vel) > 0.012);   // stop easing while the pointer is really moving
-                  layout(curV);
-                  paintChrome(curV);
-                  applySpeed(curV, false);
-                }
-              }
-            } else if (lineEaseFast) {
-              setLineEase(false);                     // settle: restore the morph easing
+          if (raw !== lastRaw) {
+            lastRaw = raw;
+            var f = raw.split(' ');
+            parsedMx = parseInt(f[0], 10); parsedMy = parseInt(f[1], 10); parsedLmb = (f[2] === '1');
+            hasCursor = true;
+            // ONE SPEED, THREE BARS. Field 5 is the engine's demo_timescale.
+            var esp = parseFloat(f[4]);
+            if (!dragging && isFinite(esp) && esp > 0 &&
+                (lastSent === null || Math.abs(esp - lastSent) > lastSent * 0.01)) {
+              lastSent = esp;
+              curV = sliderFor(esp);
               layout(curV);
+              paintChrome(curV);
             }
-            // After the gesture is resolved, so an in-progress scrub reads as a scrub: the zone
-            // overlay is a chooser, and it must get out of the way (and hand the readout back)
-            // the moment the user is actually dragging a value.
-            paintZones();
-            lastLmb = lmb;
+          }
+          if (hasCursor && visibleOnScreen) {
+            var mx = parsedMx, my = parsedMy, lmb = parsedLmb;
+            var a = strip.GetPositionWithinWindow ? strip.GetPositionWithinWindow() : null;
+            var fit = $.MirvBarFitK;
+            if (!(typeof fit === 'number' && fit > 0.05 && fit <= 1)) fit = 1;
+            var sw = swRaw * fit, sh = (strip.actuallayoutheight || 0) * fit;
+            if (a && sw > 0) {
+              var over = (mx >= a.x && mx <= a.x + sw && my >= a.y && my <= a.y + sh);
+              if (over !== hot) { hot = over; paintChrome(curV); }
+              hotZone = zoneAt((mx - a.x) / sw);
+              // Press must LAND on the strip to start a gesture; once started it keeps tracking even
+              // if the pointer leaves, so a fast flick past the edge does not drop the gesture.
+              if (lmb && !lastLmb && over) { dragging = true; pressX = mx; pressMoved = false; }
+              if (!lmb) {
+                // Released without travelling = a CLICK on a zone, not a scrub. Resolve it from
+                // where the press LANDED (pressX), not from where the pointer ended up, so a couple
+                // of px of hand-shake can never move the answer to the neighbouring zone.
+                if (dragging && !pressMoved) snapToZone((pressX - a.x) / sw);
+                dragging = false;
+              }
+              if (dragging) {
+                if (!pressMoved && Math.abs(mx - pressX) > CLICK_SLOP) pressMoved = true;
+                if (pressMoved) {
+                  var nv = clamp01((mx - a.x) / sw);
+                  vel = nv - curV;
+                  if (Math.abs(vel) < 0.0004) vel = 0;   // held still mid-drag: stop smearing
+                  if (vel !== 0) {
+                    curV = nv;
+                    setLineEase(Math.abs(vel) > 0.012);   // stop easing while the pointer is really moving
+                    layout(curV);
+                    paintChrome(curV);
+                    applySpeed(curV, false);
+                  }
+                }
+              } else if (lineEaseFast) {
+                setLineEase(false);                     // settle: restore the morph easing
+                layout(curV);
+              }
+              // After the gesture is resolved, so an in-progress scrub reads as a scrub: the zone
+              // overlay is a chooser, and it must get out of the way (and hand the readout back)
+              // the moment the user is actually dragging a value.
+              paintZones();
+              lastLmb = lmb;
+            }
           }
         }
 
         // -- flow: a RESPONSE to dragging, not a permanent animation --
         // Spin up from drag velocity, then coast to a full stop. Idle means idle: a strip that
         // keeps sliding while untouched reads as broken, not as alive.
-        var spacing = lerp(SP_SLOW, SP_FAST, curV);
-        flow += ((dragging ? vel * 900 : 0) - flow) * 0.18;
-        if (Math.abs(flow) < 0.05) flow = 0;
-        if (flow !== 0) {
-          scroll -= flow * 0.016;
-          if (scroll <= -spacing) scroll += spacing;
-          else if (scroll > 0) scroll -= spacing;
-          field.style.transform = 'translateX(' + scroll.toFixed(2) + 'px)';
+        if (dragging || flow !== 0) {
+          var spacing = lerp(SP_SLOW, SP_FAST, curV);
+          flow += ((dragging ? vel * 900 : 0) - flow) * 0.18;
+          if (Math.abs(flow) < 0.05) flow = 0;
+          if (flow !== 0) {
+            scroll -= flow * 0.016;
+            if (scroll <= -spacing) scroll += spacing;
+            else if (scroll > 0) scroll -= spacing;
+            field.style.transform = 'translateX(' + scroll.toFixed(2) + 'px)';
+          }
         }
 
         // -- smear: width + alpha, never a blur filter (see the note at the top of this file) --
-        // A gaussian rewritten per frame on this container is what took the game down; this
-        // produces the same read for free. `smear` is 0..1 and only the FIELD's opacity plus a
-        // one-shot width nudge respond to it, so there is nothing per-frame to allocate.
-        var target = dragging ? Math.min(1, Math.abs(vel) * 26) : 0;
-        smear += (target - smear) * 0.3;
-        if (smear < 0.01) smear = 0;
-        vel *= 0.80;
-        if (Math.abs(smear - lastSmear) > 0.04) {
-          lastSmear = smear;
-          field.style.opacity = (1 - 0.35 * smear).toFixed(3);
-          setLineSmear(smear);
+        if (dragging || smear > 0 || vel !== 0) {
+          var target = dragging ? Math.min(1, Math.abs(vel) * 26) : 0;
+          smear += (target - smear) * 0.3;
+          if (smear < 0.01) smear = 0;
+          vel *= 0.80;
+          if (Math.abs(vel) < 0.0001) vel = 0;
+          if (Math.abs(smear - lastSmear) > 0.04) {
+            lastSmear = smear;
+            field.style.opacity = (1 - 0.35 * smear).toFixed(3);
+            setLineSmear(smear);
+          }
         }
+
+        if (!dragging && !hot && flow === 0 && smear === 0 && !lineEaseFast)
+          nextDelay = visibleOnScreen ? 0.05 : 0.25;
       } catch (e) { alive = false; return; }
-      $.Schedule(0.016, tick);
+      scheduleTick(nextDelay);
     }
 
     // Built at 1x and corrected on the FIRST tick from the engine's value in the cursor string.

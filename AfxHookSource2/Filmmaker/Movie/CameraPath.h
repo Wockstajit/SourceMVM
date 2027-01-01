@@ -26,7 +26,9 @@
 
 #include "CamMarkers.h"
 #include "CamPathEval.h"
+#include "CamPathShake.h" // CamPathShakeTrack: an undo step holds the keys' shakes too
 #include "CamPlayback.h"
+#include "EditOrderMath.h"
 
 #include <atomic>
 #include <cstdint>
@@ -50,7 +52,7 @@ public:
 	// --- editing actions (main thread; dispatched from the console cmd) ---
 	void PlaceMarker();                 // K
 	// A key at a given tick and pose, without touching the live camera or the demo. Returns its
-	// index. The onboarding tutorial uses it to place the keys of a step the user skipped.
+	// index.
 	int PlaceMarkerAt(int tick, double x, double y, double z, double pitch, double yaw, double fov);
 	void DeleteIndex(int index);        // L (aimed) / menu
 	void DeleteAll(bool confirmed);     // menu (with confirm)
@@ -110,8 +112,17 @@ public:
 	void BeginCurveValueEdit();
 	void PreviewChannelValue(int index, int channel, double v);
 	void EndCurveValueEdit();
+	void CancelCurveValueEdit();     // Esc in the middle of a drag: back to where it began
+	// The timeline's clipboard: markers with their curves and eases. Paste puts the first one at
+	// `tick`; a marker already on one of the ticks is replaced. One undo step.
+	void CopyMarkers(const std::vector<int>& indices);
+	void PasteMarkers(int tick);
 	void UndoCurveEdit();
 	void RedoCurveEdit();
+	// A shake key is about to change (CamPathShake). Several in one frame, or one with a camera edit, are one step.
+	void PushShakeUndo();
+	uint64_t CurveUndoStamp() const { return m_curveUndo.empty() ? 0 : m_curveUndo.back().stamp; }
+	uint64_t CurveRedoStamp() const { return m_curveRedo.empty() ? 0 : m_curveRedo.back().stamp; }
 	void SetEaseIndex(int index, Ease e);
 	void SetSpeedMulIndex(int index, float mul);
 	// Pure pose at a demo tick (curve sampling + scrub readout). false => off-path.
@@ -119,6 +130,8 @@ public:
 	// The trajectory line's position at shape-axis s when the path flies the graph's curves
 	// (CamPathEval::CurvePointAtShape); false when it flies g_CamPath's spline.
 	bool CurvePointAtShape(double s, double out[3]) const { return m_eval.CurvePointAtShape(m_data, s, out); }
+	// Direct O(1) XYZ-only curve evaluation on a known segment [seg, seg+1] when g_CamPath matches.
+	bool CurvePointAtSegment(int seg, double s0, double s1, double p, double out[3]) const;
 	// Where the dolly is on its path RIGHT NOW, in demo ticks. True only while the path is
 	// actually driving (playing or scrubbing). The view-stage shake layer reads this so it keys
 	// off the same point on the path the pose was evaluated at.
@@ -126,6 +139,8 @@ public:
 	// Bumped by every edit (MarkDirty) and by any rebuild after which the path flies differently: the
 	// scrub frame cache drops frames of an older path (ScrubFrameCache.cpp).
 	uint64_t PathRevision() const { return m_pathRevision; }
+	// Monotonic sequence bumped on every RebuildCamPath/MarkDirty so GraphExpHost skips SameMarkers when idle.
+	uint64_t RebuildSeq() const { return m_rebuildSeq; }
 
 	// --- reads for the UI/HUD (main thread) ---
 	int Count() const { return m_data.Count(); }
@@ -204,16 +219,12 @@ public:
 	// SerializedPath is that section's JSON (markers + path settings).
 	std::string SerializedPath() const;
 	void Save();
+	void Flush();
 	void Load();
-	// A practice session begins or ends (Onboarding/PracticeSession.cpp): drop the markers in
-	// memory WITHOUT saving them, put the path settings back to their defaults, and read the
-	// playing demo's project again on the next frame. During the session the store answers
-	// "nothing saved", after it the user's own keys come back.
-	void ReloadProject();
 
 private:
 	void RebuildCamPath();   // m_eval.Rebuild(m_data, settings)
-	void MarkDirty() { m_dirty = true; ++m_pathRevision; }
+	void MarkDirty();
 	void EnsureDrawState();  // toggle the in-world gizmos with marker presence
 	void SyncDrawerStyle();  // push Freeze/Live colour + aimed-highlight to the drawer
 	void UpdateHover();      // crosshair pick -> m_hovered
@@ -249,7 +260,11 @@ private:
 	struct CurveUndoState {
 		std::vector<CamMarker> markers;
 		int selected = -1;
+		uint64_t stamp = 0; // when the edit was made, against the scene keys' history (EditOrderMath.h)
+		CamPathShakeTrack shakes; // the keys' shakes
 	};
+	CurveUndoState CaptureCurveState(uint64_t stamp) const;
+	void RestoreCurveState(const CurveUndoState& state);
 	std::vector<CurveUndoState> m_curveUndo;
 	std::vector<CurveUndoState> m_curveRedo; // states popped by Undo, for Redo (cleared on a new edit)
 
@@ -303,10 +318,21 @@ private:
 	bool m_curveEditActive = false;
 	bool m_curveEditChanged = false;
 	CurveUndoState m_curveEditStart;
+	std::vector<CamMarker> m_copied; // CopyMarkers, ticks from the first one
 	bool m_drawOn = false;
 	bool m_dirty = false;
+	unsigned long long m_saveAt = 0; // debounced autosave deadline (GetTickCount64)
 	uint64_t m_pathRevision = 1;
+	uint64_t m_rebuildSeq = 1;
 	uint64_t m_pathFingerprint = 0; // RebuildCamPath: the poses the path flew last time
+	bool m_drawerStyleInit = false;
+	bool m_lastDrawerHasData = false;
+	bool m_lastDrawerFreeze = false;
+	int m_lastDrawerHover = -2;
+	bool m_lastHeadInit = false;
+	bool m_lastHeadOn = false;
+	double m_lastHeadTick = -1.0;
+	uint64_t m_lastHeadRev = 0;
 
 	std::string m_notice;          // transient on-screen message
 	double m_noticeExpireSec = 0.0;// NowSec() after which the notice clears

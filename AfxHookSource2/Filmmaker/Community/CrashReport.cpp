@@ -7,6 +7,7 @@
 #include "../Demo/PlayingDemoPath.h"          // ResolvePlayingDemoPath
 #include "../Environment/EnvironmentScene.h"  // CurrentMapName
 #include "../Debug/MvmDebugLog.h"
+#include "../Platform/AsyncDurableWriter.h"
 #include "../Platform/TextEncoding.h"
 
 #include "../../../Shared/AfxConsole.h"
@@ -47,12 +48,13 @@ wchar_t g_dir[MAX_PATH] = {};       // ...\HLAE\bugreports\ (trailing backslash)
 char g_map[128] = {};
 char g_demo[260] = {};
 char g_modules[1024] = {};          // third-party graphics code in the process (NotableModule)
-double g_worstP95 = 0;              // worst heartbeat p95 frame time once it was slow (ms), else 0
+std::atomic<double> g_worstP95{0.0}; // worst heartbeat p95 frame time once it was slow (ms), else 0
 DWORD g_mainThreadId = 0;
 ULONGLONG g_sessionStartTick = 0;
 
 std::atomic<bool> g_handlersInstalled{false};
 std::atomic<bool> g_crashing{false};
+std::atomic<bool> g_cleanExited{false};
 std::atomic<bool> g_sessionStarted{false};
 
 HANDLE g_sessionLog = INVALID_HANDLE_VALUE;
@@ -98,6 +100,10 @@ std::string g_lastSend = "nothing sent this session";
 // Reports waiting for the player's decision (main menu prompt), refreshed off the main thread's
 // hot path. Guarded by g_statusMutex.
 CrashReportPending g_pending;
+std::atomic<uint64_t> g_pendingVersion{1};
+std::atomic<bool> g_hasStaleSession{false};
+std::atomic<bool> g_lateModuleScanQueued{false};
+std::mutex g_lockWriteMutex;
 
 void SetStatus(const std::string& s) {
 	std::lock_guard<std::mutex> lock(g_statusMutex);
@@ -502,14 +508,46 @@ std::string ScanNotableModules() {
 }
 
 // The lock names the session, plus what a later launch needs to describe it.
-void WriteLock() {
-	static int64_t start = int64_t(time(nullptr));
+std::string BuildLockText() {
+	static const int64_t start = int64_t(time(nullptr));
+	std::lock_guard<std::mutex> lock(g_lockWriteMutex);
 	std::ostringstream s;
 	s << FormatLock(GetCurrentProcessId(), start) << "\n"
 	  << "map=" << g_map << "\ndemo=" << g_demo << "\nmodules=" << g_modules << "\n";
-	if (g_worstP95 > 0) s << "slowp95=" << int(g_worstP95) << "\n";
-	const std::string text = s.str();
+	const double worstP95 = g_worstP95.load(std::memory_order_relaxed);
+	if (worstP95 > 0) s << "slowp95=" << int(worstP95) << "\n";
+	return s.str();
+}
+
+void WriteLock() {
+	const std::string text = BuildLockText();
 	WriteWholeFile(Path(L"session.lock").c_str(), text.data(), text.size());
+}
+
+void WriteLockAsync() {
+	if (g_cleanExited.load(std::memory_order_acquire) || g_crashing.load(std::memory_order_acquire)) return;
+	std::wstring lockPath = Path(L"session.lock");
+	std::wstring key = lockPath;
+	std::string text = BuildLockText();
+	AsyncDurableWriter_EnqueueCustom(std::move(key), [path = std::move(lockPath), payload = std::move(text)]() {
+		if (g_cleanExited.load(std::memory_order_acquire) || g_crashing.load(std::memory_order_acquire)) return;
+		WriteFileAtomic(path, payload, /*durable=*/true);
+		if (g_crashing.load(std::memory_order_acquire)) {
+			DeleteFileW(path.c_str());
+		} else if (g_cleanExited.load(std::memory_order_acquire)) {
+			if (!(g_worstP95.load(std::memory_order_relaxed) >= kSlowSessionP95Ms)) {
+				DeleteFileW(path.c_str());
+			} else {
+				const HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+				if (file != INVALID_HANDLE_VALUE) {
+					static const char kClean[] = "exit=clean\n";
+					DWORD written = 0;
+					WriteFile(file, kClean, DWORD(sizeof(kClean) - 1), &written, nullptr);
+					CloseHandle(file);
+				}
+			}
+		}
+	});
 }
 
 std::string LockValue(const std::string& lock, const char* key) {
@@ -563,18 +601,26 @@ std::vector<std::string> WindowsAppEvents(uint32_t pid, int64_t startUnix) {
 }
 
 // The previous session left its lock: it neither exited cleanly nor reached the crash handler.
+// Runs on the background worker (PreparePending) from the renamed previous.lock / previous.session.log
+// snapshot taken on frame 1 so .mdmp scans and wevtapi.dll queries never stall the main thread.
 void RecordUnexpectedExit() {
-	const std::string lock = ReadText(Path(L"session.lock"));
+	const std::wstring lockPath = Path(L"previous.lock");
+	const std::wstring logPath = Path(L"previous.session.log");
+	const std::string lock = ReadText(lockPath);
 	uint32_t pid = 0;
 	int64_t start = 0;
 	const bool parsed = ParseLock(lock, pid, start);
-	if (!IsUnexpectedExit(!lock.empty(), parsed, pid, parsed && ProcessAlive(pid), GetCurrentProcessId())) return;
+	if (!IsUnexpectedExit(!lock.empty(), parsed, pid, parsed && ProcessAlive(pid), GetCurrentProcessId())) {
+		DeleteFileW(lockPath.c_str());
+		DeleteFileW(logPath.c_str());
+		return;
+	}
 
 	// Named for when its log was last written: about when it died.
 	SYSTEMTIME st;
 	GetLocalTime(&st);
 	WIN32_FILE_ATTRIBUTE_DATA info{};
-	if (GetFileAttributesExW(Path(L"session.log").c_str(), GetFileExInfoStandard, &info)) {
+	if (GetFileAttributesExW(logPath.c_str(), GetFileExInfoStandard, &info)) {
 		FILETIME local{};
 		FileTimeToLocalFileTime(&info.ftLastWriteTime, &local);
 		FileTimeToSystemTime(&local, &st);
@@ -653,7 +699,8 @@ void RecordUnexpectedExit() {
 	}
 	const std::string header = h.str();
 	WriteWholeFile(Path(std::string(base) + ".pending").c_str(), header.data(), header.size());
-	MoveFileExW(Path(L"session.log").c_str(), Path(std::string(base) + ".session.log").c_str(), MOVEFILE_REPLACE_EXISTING);
+	MoveFileExW(logPath.c_str(), Path(std::string(base) + ".session.log").c_str(), MOVEFILE_REPLACE_EXISTING);
+	DeleteFileW(lockPath.c_str());
 }
 
 std::vector<std::string> PendingBases() {
@@ -678,6 +725,7 @@ void RefreshPending() {
 	g_pending.newestFile = ready.empty() ? std::string() : ready.front() + ".txt";
 	g_pending.newestSummary = ready.empty() ? std::string() : Field(ReadText(Path(ready.front() + ".pending")), "Summary");
 	g_pending.hasDump = !ready.empty() && fs::is_regular_file(Path(ready.front() + ".dmp"), ec);
+	g_pendingVersion.fetch_add(1, std::memory_order_release);
 }
 
 // Keeps the folder small (CrashReportMath kMaxKeptReports / kMaxKeptReportBytes): every file of an
@@ -715,9 +763,24 @@ int PruneOldReports() {
 	return removed;
 }
 
+void RefreshNotableModulesOnWorker() {
+	const std::string scanned = ScanNotableModules();
+	bool changed = false;
+	{
+		std::lock_guard<std::mutex> lock(g_lockWriteMutex);
+		if (scanned != g_modules) {
+			CopyText(g_modules, sizeof(g_modules), scanned);
+			changed = true;
+		}
+	}
+	if (changed) WriteLockAsync();
+}
+
 // On launch: earlier sessions' reports are written out locally for the player to review. The newest
 // few are offered; the rest stay on disk as .unsent. Nothing is sent here.
 void PreparePending() {
+	if (g_hasStaleSession.exchange(false)) RecordUnexpectedExit();
+	RefreshNotableModulesOnWorker();
 	const std::vector<std::string> bases = PendingBases();
 	const std::vector<std::string> picked = PickPendingToSend(bases);
 	for (const std::string& b : bases) {
@@ -810,8 +873,17 @@ void StartSession() {
 	CopyText(g_hookId, sizeof(g_hookId), g_hookModule + std::string("/") + BugReport_HookImageKey());
 	InstallDumpWriterHook(); // normally in already (DumpWriterHookThread); covers a thread that never started
 
-	RecordUnexpectedExit();
-	CopyText(g_modules, sizeof(g_modules), ScanNotableModules());
+	// Fast stale-lock check on frame 1 (no .mdmp scan or wevtapi on main thread): snapshot the dead
+	// session's files so PreparePending() processes RecordUnexpectedExit() on its worker thread.
+	const std::string prevLock = ReadText(Path(L"session.lock"));
+	uint32_t prevPid = 0;
+	int64_t prevStart = 0;
+	const bool prevParsed = ParseLock(prevLock, prevPid, prevStart);
+	if (IsUnexpectedExit(!prevLock.empty(), prevParsed, prevPid, prevParsed && ProcessAlive(prevPid), GetCurrentProcessId())) {
+		MoveFileExW(Path(L"session.lock").c_str(), Path(L"previous.lock").c_str(), MOVEFILE_REPLACE_EXISTING);
+		MoveFileExW(Path(L"session.log").c_str(), Path(L"previous.session.log").c_str(), MOVEFILE_REPLACE_EXISTING);
+		g_hasStaleSession.store(true, std::memory_order_release);
+	}
 	WriteLock();
 	g_sessionLog = CreateFileW(Path(L"session.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
 	                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -861,7 +933,14 @@ void CrashReport_InstallHandlers() {
 void CrashReport_MainThreadFrame() {
 	if (!g_sessionStarted.exchange(true)) {
 		StartSession();
-		RunPendingWork(PreparePending); // earlier sessions' reports, written out for the prompt
+		RunPendingWork(PreparePending); // earlier sessions' reports + initial module scan off main thread
+	}
+	// One follow-up module scan ~30 s after startup (off the main thread) catches late-injected
+	// overlays (ReShade/Discord) without running CreateToolhelp32Snapshot on the main thread.
+	if (!g_lateModuleScanQueued.load(std::memory_order_relaxed) && !g_pendingBusy.load(std::memory_order_relaxed)
+		&& g_sessionStartTick && GetTickCount64() - g_sessionStartTick >= 30000) {
+		if (!g_lateModuleScanQueued.exchange(true))
+			RunPendingWork(RefreshNotableModulesOnWorker);
 	}
 	// Remember where the player is, for a crash. Cheap getters, but not every frame.
 	if (++g_frame % 120 == 1) {
@@ -869,22 +948,26 @@ void CrashReport_MainThreadFrame() {
 		if (map.empty() || map == "<empty>") map = "(main menu)";
 		const std::wstring demo = ResolvePlayingDemoPath();
 		const std::string demoName = demo.empty() ? "" : WideToUtf8(fs::path(demo).filename().wstring());
-		// ReShade and overlays can load after the first frame: rescan now and then (~10 s).
-		const std::string modules = g_frame % 1200 == 1 ? ScanNotableModules() : std::string(g_modules);
-		if (map != g_map || demoName != g_demo || modules != g_modules) {
-			CopyText(g_map, sizeof(g_map), map);
-			CopyText(g_demo, sizeof(g_demo), demoName);
-			CopyText(g_modules, sizeof(g_modules), modules);
-			WriteLock();
+		bool changed = false;
+		{
+			std::lock_guard<std::mutex> lock(g_lockWriteMutex);
+			if (map != g_map || demoName != g_demo) {
+				CopyText(g_map, sizeof(g_map), map);
+				CopyText(g_demo, sizeof(g_demo), demoName);
+				changed = true;
+			}
 		}
+		if (changed) WriteLockAsync();
 	}
-	// A crash test in this session adds a report: notice it without waiting for a relaunch.
-	if (g_frame % 240 == 2 && !g_pendingBusy) RefreshPending();
 }
 
 CrashReportPending CrashReport_Pending() {
 	std::lock_guard<std::mutex> lock(g_statusMutex);
 	return g_pending;
+}
+
+uint64_t CrashReport_PendingVersion() {
+	return g_pendingVersion.load(std::memory_order_acquire);
 }
 
 void CrashReport_SendPending() {
@@ -894,6 +977,7 @@ void CrashReport_SendPending() {
 		if (g_pending.count == 0 || g_pending.send == "sending") return;
 		g_pending.send = "sending";
 		g_pending.sendDetail.clear();
+		g_pendingVersion.fetch_add(1, std::memory_order_release);
 	}
 	RunPendingWork(SendApproved);
 }
@@ -908,37 +992,62 @@ void CrashReport_DeclinePending() {
 	{
 		std::lock_guard<std::mutex> lock(g_statusMutex);
 		g_pending.send = "declined";
+		g_pendingVersion.fetch_add(1, std::memory_order_release);
 	}
 	RefreshPending();
 }
 
-void CrashReport_SessionLogLine(const std::string& line) {
+void CrashReport_SessionLogSpan(const char* lineWithNewline, size_t len) {
 	const HANDLE log = g_sessionLog;
-	if (log == INVALID_HANDLE_VALUE || g_sessionLogBytes > kSessionLogMaxBytes) return;
+	if (log == INVALID_HANDLE_VALUE || !lineWithNewline || len == 0 || g_sessionLogBytes > kSessionLogMaxBytes) return;
 	DWORD written = 0;
-	WriteFile(log, line.data(), DWORD(line.size()), &written, nullptr);
-	WriteFile(log, "\n", 1, &written, nullptr);
-	g_sessionLogBytes += line.size() + 1;
+	WriteFile(log, lineWithNewline, DWORD(len), &written, nullptr);
+	g_sessionLogBytes += len;
 	if (g_sessionLogBytes > kSessionLogMaxBytes) {
 		static const char kCap[] = "(session log reached its size cap; the in-memory recorder continues)\n";
 		WriteFile(log, kCap, DWORD(sizeof(kCap) - 1), &written, nullptr);
 	}
 }
 
-std::string CrashReport_InjectedModules() { return g_modules; }
+void CrashReport_SessionLogLine(const std::string& line) {
+	const HANDLE log = g_sessionLog;
+	if (log == INVALID_HANDLE_VALUE || g_sessionLogBytes > kSessionLogMaxBytes) return;
+	char stackBuf[1280];
+	if (line.size() + 1 <= sizeof(stackBuf)) {
+		memcpy(stackBuf, line.data(), line.size());
+		stackBuf[line.size()] = '\n';
+		CrashReport_SessionLogSpan(stackBuf, line.size() + 1);
+		return;
+	}
+	std::string withNl;
+	withNl.reserve(line.size() + 1);
+	withNl.append(line);
+	withNl.push_back('\n');
+	CrashReport_SessionLogSpan(withNl.data(), withNl.size());
+}
+
+std::string CrashReport_InjectedModules() {
+	std::lock_guard<std::mutex> lock(g_lockWriteMutex);
+	return g_modules;
+}
 
 void CrashReport_NoteFrameTime(double p95Ms, unsigned frames) {
 	// Only a new worst slow value rewrites the lock (main thread, as the heartbeat is).
-	if (!IsSlowHeartbeat(p95Ms, frames) || p95Ms <= g_worstP95 + 50.0) return;
-	g_worstP95 = p95Ms;
-	if (g_sessionStarted) WriteLock();
+	if (!IsSlowHeartbeat(p95Ms, frames) || p95Ms <= g_worstP95.load(std::memory_order_relaxed) + 50.0) return;
+	{
+		std::lock_guard<std::mutex> lock(g_lockWriteMutex);
+		if (p95Ms <= g_worstP95.load(std::memory_order_relaxed) + 50.0) return;
+		g_worstP95.store(p95Ms, std::memory_order_relaxed);
+	}
+	if (g_sessionStarted) WriteLockAsync();
 }
 
 void CrashReport_CleanExit() {
+	g_cleanExited.store(true, std::memory_order_release);
 	if (g_crashing || !g_dir[0]) return;
 	wchar_t lock[MAX_PATH + 32];
 	swprintf(lock, sizeof(lock) / sizeof(lock[0]), L"%ssession.lock", g_dir);
-	if (!(g_worstP95 >= kSlowSessionP95Ms)) {
+	if (!(g_worstP95.load(std::memory_order_relaxed) >= kSlowSessionP95Ms)) {
 		DeleteFileW(lock);
 		return;
 	}

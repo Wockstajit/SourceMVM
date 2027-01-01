@@ -26,7 +26,7 @@ namespace {
 const char kNativeDemoBarJs[] = R"NDBJS(
 (function () {
   if (!$.MvmDemoBar) {
-    var cache = {}, miss = {}, last = {}, playersAge = 0;
+    var cache = {}, miss = {}, last = {}, playersAge = 0, seq = 0, dirty = false;
     var find = function (id) {
       var hit = cache[id];
       if (hit) {
@@ -44,7 +44,14 @@ const char kNativeDemoBarJs[] = R"NDBJS(
     var put = function (k, v) {
       if (last[k] === v) return;
       last[k] = v;
+      dirty = true;
       try { $.GetContextPanel().SetAttributeString(k, v); } catch (e) {}
+    };
+    var flushSeq = function () {
+      if (!dirty) return;
+      dirty = false;
+      seq++;
+      try { $.GetContextPanel().SetAttributeString('mvmdemobar_seq', String(seq)); } catch (e) {}
     };
     $.MvmDemoBar = {
       publish: function () {
@@ -80,7 +87,7 @@ const char kNativeDemoBarJs[] = R"NDBJS(
           }
         } catch (e) { r = ''; }
         put('mvmdemobar_rect', r);
-        if (playersAge-- > 0) return;
+        if (playersAge-- > 0) { flushSeq(); return; }
         playersAge = 8;
         var rows = [];
         try {
@@ -91,6 +98,7 @@ const char kNativeDemoBarJs[] = R"NDBJS(
           }
         } catch (e) { rows = []; }
         put('mvmdemobar_players', rows.join(';'));
+        flushSeq();
       },
       spectate: function (controller) {
         var dc = find('HudDemoController');
@@ -106,7 +114,8 @@ const char kNativeDemoBarJs[] = R"NDBJS(
 PanoramaBridge g_bridge;
 void* g_hud = nullptr;        // the HUD panel the script last ran in
 bool g_defined = false;       // $.MvmDemoBar may exist in g_hud's context
-short g_symSpec = -1, g_symCam = -1, g_symRect = -1, g_symPlayers = -1;
+short g_symSpec = -1, g_symCam = -1, g_symRect = -1, g_symPlayers = -1, g_symSeq = -1;
+std::string g_lastSeq;
 
 int g_pawn = -1;
 int g_observer = -1;
@@ -134,6 +143,7 @@ void ResetValues() {
 	g_players.clear();
 	g_request = -1;
 	g_rectText.clear();
+	g_lastSeq.clear();
 	g_barValid.store(false);
 }
 
@@ -191,6 +201,7 @@ void NativeDemoBar_MainThreadFrame() {
 		g_bridge.SetContextPanel(hud);
 		if (g_defined) g_bridge.RunScript("$.MvmDemoBar = null;");
 		g_defined = false;
+		g_lastSeq.clear();
 	}
 	if (!g_bridge.CanRunScript() || !g_bridge.ContextPanel()) return;
 	if (g_symSpec < 0) {
@@ -198,18 +209,23 @@ void NativeDemoBar_MainThreadFrame() {
 		g_symCam = g_bridge.MakeSymbol("mvmdemobar_cam");
 		g_symRect = g_bridge.MakeSymbol("mvmdemobar_rect");
 		g_symPlayers = g_bridge.MakeSymbol("mvmdemobar_players");
+		g_symSeq = g_bridge.MakeSymbol("mvmdemobar_seq");
 	}
 
 	if (!g_bridge.RunScriptCached(kNativeDemoBarJs, "mvm/demobar.publish")) return;
 	g_defined = true;
 
-	const std::string spec = g_bridge.GetAttributeString(hud, g_symSpec, "-1 -1");
-	int pawn = -1, mode = -1;
-	if (2 == sscanf_s(spec.c_str(), "%d %d", &pawn, &mode)) { g_pawn = pawn; g_observer = mode; }
-	else { g_pawn = -1; g_observer = -1; }
-	g_camera = atoi(g_bridge.GetAttributeString(hud, g_symCam, "-1").c_str());
-	g_players = g_bridge.GetAttributeString(hud, g_symPlayers, "");
-	ReadRect(g_bridge.GetAttributeString(hud, g_symRect, ""));
+	const std::string seq = g_bridge.GetAttributeString(hud, g_symSeq, "");
+	if (seq.empty() || seq != g_lastSeq) {
+		g_lastSeq = seq;
+		const std::string spec = g_bridge.GetAttributeString(hud, g_symSpec, "-1 -1");
+		int pawn = -1, mode = -1;
+		if (2 == sscanf_s(spec.c_str(), "%d %d", &pawn, &mode)) { g_pawn = pawn; g_observer = mode; }
+		else { g_pawn = -1; g_observer = -1; }
+		g_camera = atoi(g_bridge.GetAttributeString(hud, g_symCam, "-1").c_str());
+		g_players = g_bridge.GetAttributeString(hud, g_symPlayers, "");
+		ReadRect(g_bridge.GetAttributeString(hud, g_symRect, ""));
+	}
 
 	if (g_request >= 0) {
 		std::ostringstream js;

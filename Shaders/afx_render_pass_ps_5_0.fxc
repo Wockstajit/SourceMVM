@@ -51,7 +51,7 @@ cbuffer PS_CONSTANT_BUFFER : register(b0)
 	float4 invViewProj2;
 	float4 invViewProj3;
 	float4 texel;         // xy = 1 / size, zw = size in pixels
-	float4 diff;          // x = diff threshold low, y = high (0..1 colour units), z = 1: target is sRGB
+	float4 diff;          // x = diff threshold low, y = high (0..1 colour units), z = 1: target is sRGB, w = 1: faceNormalTex pre-pass bound
 };
 
 cbuffer PS_PLAYER_MATTE_BUFFER : register(b1)
@@ -70,6 +70,7 @@ Texture2D<float> depthTex : register(t1);
 Texture2D<float4> refColorTex : register(t2);
 Texture2D<float> refDepthTex : register(t3);
 Texture2D<float> worldDepthTex : register(t4);
+Texture2D<float4> faceNormalTex : register(t5);
 
 struct PS_INPUT
 {
@@ -129,15 +130,13 @@ float CameraDepth(Texture2D<float> t, int2 px)
 	return dot(p - camera.xyz, forward.xyz);
 }
 
-float3 Normal(Texture2D<float> t, int2 px, out bool valid)
+float3 NormalFromCenter(Texture2D<float> t, int2 px, float3 c, out bool valid)
 {
-	float3 c, l, r, u, d;
-	valid = WorldPos(px, LoadRaw(t, px), c);
+	float3 l, r, u, d;
 	bool vl = WorldPos(px + int2(-1, 0), LoadRaw(t, px + int2(-1, 0)), l);
 	bool vr = WorldPos(px + int2( 1, 0), LoadRaw(t, px + int2( 1, 0)), r);
 	bool vu = WorldPos(px + int2(0, -1), LoadRaw(t, px + int2(0, -1)), u);
 	bool vd = WorldPos(px + int2(0,  1), LoadRaw(t, px + int2(0,  1)), d);
-	if (!valid) return float3(0, 0, 0);
 	// The neighbour on the same surface is the one closer in depth: taking it on each axis keeps
 	// silhouettes from smearing the foreground normal into the background.
 	float dc = dot(c - camera.xyz, forward.xyz);
@@ -152,8 +151,16 @@ float3 Normal(Texture2D<float> t, int2 px, out bool valid)
 	if (dot(n, n) < 1e-20) { valid = false; return float3(0, 0, 0); }
 	n = normalize(n);
 	if (dot(n, camera.xyz - c) < 0.0) n = -n; // face the camera
+	valid = true;
 	// World -> view axes: +X right, +Y up, +Z toward the camera.
 	return float3(dot(n, right.xyz), dot(n, up.xyz), -dot(n, forward.xyz));
+}
+
+float3 NormalWithPos(Texture2D<float> t, int2 px, out float3 c, out bool valid)
+{
+	valid = WorldPos(px, LoadRaw(t, px), c);
+	if (!valid) return float3(0, 0, 0);
+	return NormalFromCenter(t, px, c, valid);
 }
 
 // Depth only gives the FACE normal of each triangle, so a character came out as a faceted low-poly
@@ -164,10 +171,9 @@ float3 Normal(Texture2D<float> t, int2 px, out bool valid)
 // recoverable: CS2's forward renderer exposes no normal buffer.
 float3 SmoothNormal(Texture2D<float> t, int2 px, out bool valid)
 {
-	float3 nc = Normal(t, px, valid);
-	if (!valid) return nc;
 	float3 pc;
-	WorldPos(px, LoadRaw(t, px), pc);
+	float3 nc = NormalWithPos(t, px, pc, valid);
+	if (!valid) return nc;
 	float dist = dot(pc - camera.xyz, forward.xyz);
 	float tol = 0.5 + dist * 0.01;
 	float3 sum = nc;
@@ -175,16 +181,55 @@ float3 SmoothNormal(Texture2D<float> t, int2 px, out bool valid)
 		[loop] for (int x = -4; x <= 4; x += 2) {
 			if (x == 0 && y == 0) continue;
 			int2 q = px + int2(x, y);
-			bool vq;
-			float3 nq = Normal(t, q, vq);
-			if (!vq) continue;
 			float3 pq;
 			if (!WorldPos(q, LoadRaw(t, q), pq)) continue;
 			float3 d = pq - pc;
 			float3 dv = float3(dot(d, right.xyz), dot(d, up.xyz), -dot(d, forward.xyz));
 			float plane = abs(dot(dv, nc)) / tol;
-			float w = exp(-plane * plane) * smoothstep(0.7, 0.9, dot(nq, nc));
+			float plane2 = plane * plane;
+			// exp(-20) < 2.1e-9, below fp32 ulp relative to |sum| >= 1; skip 4 neighbour taps.
+			if (plane2 > 20.0) continue;
+			bool vq;
+			float3 nq = NormalFromCenter(t, q, pq, vq);
+			if (!vq) continue;
+			float w = exp(-plane2) * smoothstep(0.7, 0.9, dot(nq, nc));
 			sum += nq * w;
+		}
+	}
+	return normalize(sum);
+}
+
+// Two-pass smooth normal: reads precomputed per-pixel face normals from faceNormalTex (t5),
+// reducing 150 depth taps + 150 unprojections per pixel to 5 in pass 1 + <=25 in pass 2.
+float3 SmoothNormalPrecomputed(Texture2D<float> t, int2 px, out bool valid)
+{
+	float4 fc = faceNormalTex.Load(int3(px, 0));
+	valid = fc.a > 0.5;
+	if (!valid) return float3(0, 0, 0);
+	float3 nc = fc.xyz;
+	float3 pc;
+	if (!WorldPos(px, LoadRaw(t, px), pc)) { valid = false; return float3(0, 0, 0); }
+	float dist = dot(pc - camera.xyz, forward.xyz);
+	float tol = 0.5 + dist * 0.01;
+	int2 maxPx = int2(texel.zw) - 1;
+	float3 sum = nc;
+	[loop] for (int y = -4; y <= 4; y += 2) {
+		[loop] for (int x = -4; x <= 4; x += 2) {
+			if (x == 0 && y == 0) continue;
+			int2 q = px + int2(x, y);
+			int2 qc = clamp(q, int2(0, 0), maxPx);
+			float4 fq = faceNormalTex.Load(int3(qc, 0));
+			if (fq.a < 0.5) continue;
+			float nw = smoothstep(0.7, 0.9, dot(fq.xyz, nc));
+			if (nw <= 0.0) continue;
+			float3 pq;
+			if (!WorldPos(q, t.Load(int3(qc, 0)), pq)) continue;
+			float3 d = pq - pc;
+			float3 dv = float3(dot(d, right.xyz), dot(d, up.xyz), -dot(d, forward.xyz));
+			float plane = abs(dot(dv, nc)) / tol;
+			float plane2 = plane * plane;
+			if (plane2 > 20.0) continue;
+			sum += fq.xyz * (exp(-plane2) * nw);
 		}
 	}
 	return normalize(sum);
@@ -202,15 +247,40 @@ bool ViewmodelBand(float raw)
 	return raw <= max(depthRange.x, kViewmodelDepthMax);
 }
 
+static const float kNearVmRingScale[8] = {
+	0.0883883476, 0.125, 0.1767766953, 0.25,
+	0.3535533906, 0.5,   0.7071067812, 1.0
+};
+
+// 32 unit directions around the circle (steps of pi/16): index = (a * 2) + (r & 1).
+static const float2 kNearVmDir[32] = {
+	float2( 1.0000000,  0.0000000), float2( 0.9807853,  0.1950903),
+	float2( 0.9238795,  0.3826834), float2( 0.8314696,  0.5555702),
+	float2( 0.7071068,  0.7071068), float2( 0.5555702,  0.8314696),
+	float2( 0.3826834,  0.9238795), float2( 0.1950903,  0.9807853),
+	float2( 0.0000000,  1.0000000), float2(-0.1950903,  0.9807853),
+	float2(-0.3826834,  0.9238795), float2(-0.5555702,  0.8314696),
+	float2(-0.7071068,  0.7071068), float2(-0.8314696,  0.5555702),
+	float2(-0.9238795,  0.3826834), float2(-0.9807853,  0.1950903),
+	float2(-1.0000000,  0.0000000), float2(-0.9807853, -0.1950903),
+	float2(-0.9238795, -0.3826834), float2(-0.8314696, -0.5555702),
+	float2(-0.7071068, -0.7071068), float2(-0.5555702, -0.8314696),
+	float2(-0.3826834, -0.9238795), float2(-0.1950903, -0.9807853),
+	float2( 0.0000000, -1.0000000), float2( 0.1950903, -0.9807853),
+	float2( 0.3826834, -0.9238795), float2( 0.5555702, -0.8314696),
+	float2( 0.7071068, -0.7071068), float2( 0.8314696, -0.5555702),
+	float2( 0.9238795, -0.3826834), float2( 0.9807853, -0.1950903)
+};
+
 // Whether the reference render's viewmodel band lies within `radius` pixels of `px`: 16 directions
 // at 8 distances from radius/11 to radius, each ring turned half a step against the last.
 bool NearViewmodelBand(int2 px, float radius)
 {
 	[loop] for (int r = 0; r < 8; ++r) {
-		float dist = radius * exp2(((float)r - 7.0) * 0.5);
+		float dist = radius * kNearVmRingScale[r];
+		int odd = r & 1;
 		[loop] for (int a = 0; a < 16; ++a) {
-			float ang = ((float)a + 0.5 * (float)(r & 1)) * 0.39269908;
-			int2 q = px + int2(round(float2(cos(ang), sin(ang)) * dist));
+			int2 q = px + int2(round(kNearVmDir[(a << 1) | odd] * dist));
 			if (ViewmodelBand(LoadRaw(refDepthTex, q))) return true;
 		}
 	}
@@ -294,7 +364,17 @@ float4 ComposePixel(PS_INPUT i)
 	int mode = modeMask.x;
 	int mask = modeMask.y;
 
-	float4 col = colorTex.Load(int3(px, 0));
+	// Internal pre-pass for mode 2 (Normal): writes view-space face normal + valid flag.
+	if (mode == 7) {
+		bool valid;
+		float3 pc;
+		float3 nc = (mask == 2) ? NormalWithPos(refDepthTex, px, pc, valid)
+		                        : NormalWithPos(depthTex, px, pc, valid);
+		return float4(nc, valid ? 1.0 : 0.0);
+	}
+
+	float4 col = (mode == 0 || mode == 3 || mode == 5 || mask == 1)
+		? colorTex.Load(int3(px, 0)) : float4(0.0, 0.0, 0.0, 1.0);
 	float subject = 1.0;
 	bool useRef = false;
 	if (mask == 3) {
@@ -330,17 +410,18 @@ float4 ComposePixel(PS_INPUT i)
 		// which keyed scattered world edges into the plate (de_inferno, 2026-10-24).
 		// Depth and Normal take the band alone: a muzzle flash has no depth of its own, so its
 		// pixels carried the wall behind it into the gun's depth as white specks.
-		float4 ref = refColorTex.Load(int3(px, 0));
 		if (ViewmodelBand(LoadRaw(refDepthTex, px))) {
 			subject = 1.0;
+			if (mode == 0 || mode == 3) col = refColorTex.Load(int3(px, 0));
 		} else if (mode == 0 || mode == 3) {
+			float4 ref = refColorTex.Load(int3(px, 0));
 			float3 dc = abs(ref.rgb - col.rgb);
 			subject = smoothstep(diff.x, diff.y, max(max(dc.r, dc.g), dc.b));
 			if (subject > 0.0 && !NearViewmodelBand(px, texel.w * 0.15)) subject = 0.0;
+			col = ref;
 		} else {
 			subject = 0.0;
 		}
-		col = ref;
 		useRef = true;
 	} else if (mask == 4) {
 		// Live gun view: one render, so only the band (no muzzle flash, which needs the second render).
@@ -407,7 +488,9 @@ float4 ComposePixel(PS_INPUT i)
 
 	// mode 2: normals. Sky has no surface.
 	bool valid;
-	float3 n = useRef ? SmoothNormal(refDepthTex, px, valid) : SmoothNormal(depthTex, px, valid);
+	float3 n = (diff.w > 0.5)
+		? (useRef ? SmoothNormalPrecomputed(refDepthTex, px, valid) : SmoothNormalPrecomputed(depthTex, px, valid))
+		: (useRef ? SmoothNormal(refDepthTex, px, valid) : SmoothNormal(depthTex, px, valid));
 	if (!valid) return float4(0.0, 0.0, 0.0, 1.0);
 	return float4(n * 0.5 + 0.5, 1.0);
 }

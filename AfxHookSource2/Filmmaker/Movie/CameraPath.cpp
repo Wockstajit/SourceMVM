@@ -22,6 +22,7 @@
 #include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
 
 #include <Windows.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <sstream>
@@ -76,6 +77,21 @@ namespace {
 CameraPath& CameraPathRef() {
 	static CameraPath s_instance;
 	return s_instance;
+}
+
+void CameraPath::MarkDirty() {
+	m_dirty = true;
+	m_saveAt = GetTickCount64() + 300;
+	++m_pathRevision;
+	++m_rebuildSeq;
+}
+
+void CameraPath::Flush() {
+	if (m_dirty) {
+		Save();
+		m_dirty = false;
+		m_saveAt = 0;
+	}
 }
 
 // --- name / read helpers ---
@@ -237,6 +253,7 @@ bool CameraPath::OwnsView() const {
 // --- internal frame helpers ---
 
 void CameraPath::RebuildCamPath() {
+	++m_rebuildSeq;
 	m_eval.Rebuild(m_data, MakeSettings());
 	// The revision moves only when the path now FLIES differently: the pose at every key and every
 	// segment's middle tick. Entering a scrub rebuilds an unchanged path, and counting that as an
@@ -308,12 +325,36 @@ void CameraPath::EnsureDrawState() {
 }
 
 void CameraPath::SyncDrawerStyle() {
-	CameraBridge_SetMarkerStyle(!m_data.Empty(), m_timing == Timing::Freeze, m_hovered.load());
+	const bool hasData = !m_data.Empty();
+	const bool freeze = (m_timing == Timing::Freeze);
+	const int hov = m_hovered.load();
+	if (!m_drawerStyleInit || hasData != m_lastDrawerHasData || freeze != m_lastDrawerFreeze || hov != m_lastDrawerHover) {
+		m_drawerStyleInit = true;
+		m_lastDrawerHasData = hasData;
+		m_lastDrawerFreeze = freeze;
+		m_lastDrawerHover = hov;
+		CameraBridge_SetMarkerStyle(hasData, freeze, hov);
+	}
 	// The playhead's place on the path: shown inside its keys (the drawer hides it with the rest of
-	// the path's markers while a path plays).
-	double pose[7];
+	// the path's markers while a path plays). Skip evaluation when hidden or stationary on same rev.
+	if (!m_drawOn || !HasPathRange()) {
+		if (!m_lastHeadInit || m_lastHeadOn) {
+			m_lastHeadInit = true;
+			m_lastHeadOn = false;
+			CameraBridge_SetPathHead(false, 0, 0, 0);
+		}
+		m_lastHeadRev = 0; // shown again on the same tick (a Freeze path played): publish it again
+		return;
+	}
 	const double tick = TimelinePlayhead_Tick();
-	const bool head = HasPathRange() && tick >= FirstPathTick() && tick <= LastPathTick() && EvalPoseAtTick(tick, pose);
+	if (m_lastHeadInit && tick == m_lastHeadTick && m_pathRevision == m_lastHeadRev)
+		return;
+	m_lastHeadInit = true;
+	m_lastHeadTick = tick;
+	m_lastHeadRev = m_pathRevision;
+	double pose[7];
+	const bool head = tick >= FirstPathTick() && tick <= LastPathTick() && EvalPoseAtTick(tick, pose);
+	m_lastHeadOn = head;
 	CameraBridge_SetPathHead(head, head ? pose[0] : 0, head ? pose[1] : 0, head ? pose[2] : 0);
 }
 
@@ -1162,10 +1203,29 @@ void CameraPath::StopScrub() {
 }
 
 void CameraPath::PushCurveUndo() {
+	// Between editbegin and editend every edit is part of one step (several keys moved together).
+	if (m_curveEditActive) { m_curveEditChanged = true; return; }
 	if (m_curveUndo.size() >= 64)
 		m_curveUndo.erase(m_curveUndo.begin());
-	m_curveUndo.push_back({ m_data.All(), m_data.Selected() });
+	m_curveUndo.push_back(CaptureCurveState(EditOrder::NextStamp(EditOrder::History::Camera)));
 	m_curveRedo.clear(); // a fresh edit invalidates the redo stack
+}
+
+void CameraPath::PushShakeUndo() {
+	if (!m_curveEditActive && !m_curveUndo.empty() && EditOrder::TheClock().FromThisFrame(m_curveUndo.back().stamp)) return;
+	PushCurveUndo();
+}
+
+CameraPath::CurveUndoState CameraPath::CaptureCurveState(uint64_t stamp) const {
+	return { m_data.All(), m_data.Selected(), stamp, CamPathShake_PathTrack() };
+}
+
+void CameraPath::RestoreCurveState(const CurveUndoState& state) {
+	m_data.Restore(state.markers, state.selected);
+	CamPathShake_RestorePathTrack(state.shakes);
+	m_play.EndScrub();
+	RebuildCamPath();
+	MarkDirty();
 }
 
 double* CameraPath::ChannelTarget(CamMarker& marker, int channel) {
@@ -1183,7 +1243,7 @@ double* CameraPath::ChannelTarget(CamMarker& marker, int channel) {
 
 void CameraPath::BeginCurveValueEdit() {
 	if (m_curveEditActive) return;
-	m_curveEditStart = { m_data.All(), m_data.Selected() };
+	m_curveEditStart = CaptureCurveState(0);
 	m_curveEditActive = true;
 	m_curveEditChanged = false;
 }
@@ -1206,12 +1266,50 @@ void CameraPath::EndCurveValueEdit() {
 	if (!m_curveEditActive) return;
 	if (m_curveEditChanged) {
 		if (m_curveUndo.size() >= 64) m_curveUndo.erase(m_curveUndo.begin());
+		m_curveEditStart.stamp = EditOrder::NextStamp(EditOrder::History::Camera);
 		m_curveUndo.push_back(m_curveEditStart);
 		m_curveRedo.clear(); // a fresh edit invalidates the redo stack
 		MarkDirty();
 	}
 	m_curveEditActive = false;
 	m_curveEditChanged = false;
+}
+
+void CameraPath::CancelCurveValueEdit() {
+	if (!m_curveEditActive) return;
+	m_curveEditActive = false;
+	if (!m_curveEditChanged) return;
+	m_curveEditChanged = false;
+	RestoreCurveState(m_curveEditStart);
+}
+
+void CameraPath::CopyMarkers(const std::vector<int>& indices) {
+	std::vector<CamMarker> copied;
+	for (int i : indices)
+		if (m_data.ValidIndex(i)) copied.push_back(m_data.At(i));
+	if (copied.empty()) return;
+	std::sort(copied.begin(), copied.end(), [](const CamMarker& a, const CamMarker& b) { return a.tick < b.tick; });
+	const int first = copied.front().tick;
+	for (CamMarker& m : copied) m.tick -= first;
+	m_copied = std::move(copied);
+}
+
+void CameraPath::PasteMarkers(int tick) {
+	if (m_copied.empty() || tick < 0) return;
+	PushCurveUndo();
+	const float ipt = g_MirvTime.interval_per_tick_get();
+	for (CamMarker m : m_copied) {
+		m.tick += tick;
+		if (ipt > 0.0f) m.time = (double)m.tick * ipt;
+		// One marker per tick, as PlaceMarker keeps it.
+		for (int i = m_data.Count(); i-- > 0;)
+			if (m_data.At(i).tick == m.tick) m_data.DeleteIndex(i);
+		m_data.Add(m);
+	}
+	RebuildCamPath();
+	EnsureDrawState();
+	MarkDirty();
+	advancedfx::Message("[campath] %zu marker(s) pasted at tick %d.\n", m_copied.size(), tick);
 }
 
 void CameraPath::UndoCurveEdit() {
@@ -1221,13 +1319,10 @@ void CameraPath::UndoCurveEdit() {
 		return;
 	}
 	if (m_curveRedo.size() >= 64) m_curveRedo.erase(m_curveRedo.begin());
-	m_curveRedo.push_back({ m_data.All(), m_data.Selected() }); // current state, so Redo can return here
+	m_curveRedo.push_back(CaptureCurveState(m_curveUndo.back().stamp)); // current state, so Redo can return here
 	CurveUndoState state = m_curveUndo.back();
 	m_curveUndo.pop_back();
-	m_data.Restore(state.markers, state.selected);
-	m_play.EndScrub();
-	RebuildCamPath();
-	MarkDirty();
+	RestoreCurveState(state);
 	advancedfx::Message("[campath] curve edit undone.\n");
 }
 
@@ -1237,13 +1332,10 @@ void CameraPath::RedoCurveEdit() {
 		return;
 	}
 	if (m_curveUndo.size() >= 64) m_curveUndo.erase(m_curveUndo.begin());
-	m_curveUndo.push_back({ m_data.All(), m_data.Selected() }); // so this redo is itself undoable
+	m_curveUndo.push_back(CaptureCurveState(m_curveRedo.back().stamp)); // so this redo is itself undoable
 	CurveUndoState state = m_curveRedo.back();
 	m_curveRedo.pop_back();
-	m_data.Restore(state.markers, state.selected);
-	m_play.EndScrub();
-	RebuildCamPath();
-	MarkDirty();
+	RestoreCurveState(state);
 	advancedfx::Message("[campath] curve edit redone.\n");
 }
 
@@ -1339,6 +1431,17 @@ bool CameraPath::CurrentPathTick(double& outTick) const {
 		return false;
 	outTick = m_play.LastEvalTick();
 	return true;
+}
+
+bool CameraPath::CurvePointAtSegment(int seg, double s0, double s1, double p, double out[3]) const {
+	if (!m_eval.FollowsCurves() || seg < 0 || seg >= m_data.Count() - 1)
+		return false;
+	const auto& ss = m_eval.ShapeS();
+	if ((int)ss.size() != m_data.Count())
+		return false;
+	if (std::fabs(ss[seg] - s0) > 1e-6 || std::fabs(ss[seg + 1] - s1) > 1e-6)
+		return false;
+	return m_eval.CurvePointAtSegment(m_data, seg, p, out);
 }
 
 bool CameraPath::EvalPoseAtTick(double tick, double out[7]) const {
@@ -1574,7 +1677,13 @@ void CameraPath::RunFrame() {
 	EnsureDrawState(); // per-frame: tracks mode so visuals hide while playing, show while editing
 	SyncDrawerStyle();
 
-	if (m_dirty) { Save(); m_dirty = false; }
+	// Debounced persistence (300 ms): avoids synchronous project.mvm write+flush+rename on every
+	// 60 Hz drag frame; Flush() still runs immediately on demo switch, explicit Save(), and exit.
+	if (m_dirty && !m_curveEditActive && GetTickCount64() >= m_saveAt) {
+		Save();
+		m_dirty = false;
+		m_saveAt = 0;
+	}
 }
 
 // --- persistence (delegates the schema to CamMarkers) ---
@@ -1603,17 +1712,6 @@ std::vector<int> CameraPath_SavedMarkerTicks(const std::wstring& demoPath) {
 void CameraPath::Save() {
 	if (m_demoPath.empty()) return; // unknown demo -> memory only
 	DemoProjectStore_WriteSection(ProjectGame::Cs2, m_demoPath, ProjectSection::Campath, SerializedPath());
-}
-
-void CameraPath::ReloadProject() {
-	m_dirty = false;      // the outgoing markers are not saved: RunFrame's flush finds nothing
-	m_demoPath.clear();   // RunFrame treats the playing demo as newly opened and loads it
-	CameraTracks_Reset();
-	m_speedMode = SpeedMode::Manual;
-	m_timing = Timing::Live;
-	m_interp = Interp::Linear;
-	m_constSpeed = 1.0f;
-	m_autoSnap = false;
 }
 
 void CameraPath::Load() {
@@ -1645,4 +1743,7 @@ void CameraPath::Load() {
 // path flies the graph's curves it takes the positions from here instead.
 bool Filmmaker_CampathCurvePoint(double shapeT, double outPos[3]) {
 	return Filmmaker::CameraPathRef().CurvePointAtShape(shapeT, outPos);
+}
+bool Filmmaker_CampathCurvePosAtSegment(int seg, double s0, double s1, double p, double outPos[3]) {
+	return Filmmaker::CameraPathRef().CurvePointAtSegment(seg, s0, s1, p, outPos);
 }

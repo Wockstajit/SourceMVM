@@ -11,8 +11,9 @@
 #include <wrl/client.h>
 #include <d3dcompiler.h>
 #include <atomic>
+#include <chrono>
 #include <future>
-#include <map>
+#include <vector>
 
 namespace Filmmaker::Environment {
 using Microsoft::WRL::ComPtr;
@@ -21,12 +22,12 @@ constexpr int kJacobiIterations = 20; // the pressure carries over between steps
 constexpr int kBodies = 12;           // BODIES in the shader, Frame::kMaxActors
 constexpr float kBodyRadius = 44.f;   // how far round a player the air is dragged along
 constexpr unsigned kIdleFrames = 300; // frames with gusts off before the fluid is released
-constexpr int kObstacleRows = 8;      // rows of the building mask worked out a frame
-// After a restart (a new grid or a seek) the air is run this far ahead at once, so the gust fronts
-// are already blowing on the first frame, paused or not. Starting at rest, a paused demo or a
-// scrubbed frame showed no gusts at all: the air only filled while the demo played.
+// After a restart (a new grid or a seek) the air is run this far ahead so gust fronts are already
+// blowing. Export runs all 40 steps deterministically on the first frame; interactive live view
+// amortizes 8 steps/frame to avoid a 1000-dispatch seek hitch.
 constexpr float kPrewarmSeconds = 2.f;
 constexpr int kPrewarmSteps = 40;
+constexpr int kLivePrewarmPerFrame = 8;
 
 struct Surface {
     ComPtr<ID3D11Texture2D> texture;
@@ -40,10 +41,21 @@ struct StepConstants {
     float overlayInfo[4], cameraInfo[4];
 };
 static_assert(sizeof(StepConstants) % 16 == 0, "D3D constant alignment");
-enum Entry { Curl, Force, Advect, Divergence, Jacobi, Project }; // the order of WindFluidShaderEntries
+enum Entry { Curl, Force, Advect, Divergence, Jacobi, Jacobi2, Project }; // the order of WindFluidShaderEntries
 
+struct CompiledWindShaders {
+    ComPtr<ID3DBlob> cs[WindFluidShaderEntryCount];
+    ComPtr<ID3DBlob> overlayVS, overlayPS;
+    bool ok = false;
+};
+struct PawnSlot {
+    int entity = -1;
+    uint64_t seenFrame = 0;
+    Vec3 origin{};
+};
 struct State {
     ComPtr<ID3D11Device> device;
+    std::future<CompiledWindShaders> shaderJob;
     ComPtr<ID3D11ComputeShader> shaders[WindFluidShaderEntryCount];
     ComPtr<ID3D11VertexShader> overlayVS;
     ComPtr<ID3D11PixelShader> overlayPS;
@@ -52,25 +64,47 @@ struct State {
     Surface fluid[2], pressure[2], scalar;
     ComPtr<ID3D11Texture2D> obstacleTexture;
     ComPtr<ID3D11ShaderResourceView> obstacleSrv;
+    std::future<std::vector<uint8_t>> obstacleJob;
+    std::string obstaclePendingKey;
     int current = 0, currentPressure = 0;
-    bool ready = false, fluidValid = false;
+    bool ready = false, fluidValid = false, shaderJobStarted = false;
     WindGrid grid;
     std::string gridKey;
     float low = 0, high = 0; // the map's heights, for the building mask
-    // The building mask in the making: the top of each cell's open sky, a few rows a frame.
-    std::vector<float> tops;
-    int topsRow = 0;
     bool obstaclesDone = false;
     GroundFogClock clock;
-    std::map<int, Vec3> pawns; // where each player was at the last step
-    // The billow noise the gust volume is torn by (GustNoiseVolume), built on a worker when the
-    // device starts so turning gusts on never waits for it.
+    std::vector<PawnSlot> pawns; // where each player was at the last step
+    uint64_t pawnFrame = 0;
+    int prewarmRemaining = 0, prewarmDone = 0;
+    double prewarmBaseTime = 0.0;
+    // The billow noise the gust volume is torn by (GustNoiseVolume), built lazily on a worker the
+    // first time gusts are enabled (not on startup when gusts are off).
     std::future<std::vector<uint8_t>> noiseJob;
+    bool noiseStarted = false;
     ComPtr<ID3D11ShaderResourceView> noiseSrv;
     ComPtr<ID3D11SamplerState> noiseSampler;
     StepConstants k{};
     unsigned idle = 0, steps = 0, restarts = 0, solidCells = 0;
 } state;
+template <typename T>
+std::vector<std::future<T>> &RetiringWindFutures() {
+    static auto *s = new std::vector<std::future<T>>();
+    return *s;
+}
+template <typename T>
+void RetireWindFuture(std::future<T> &f) {
+    if (f.valid()) RetiringWindFutures<T>().push_back(std::move(f));
+    auto &vec = RetiringWindFutures<T>();
+    for (size_t i = 0; i < vec.size();) {
+        if (vec[i].wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            try { vec[i].get(); } catch (...) {}
+            vec[i] = std::move(vec.back());
+            vec.pop_back();
+        } else {
+            ++i;
+        }
+    }
+}
 std::atomic<bool> g_overlay{false};
 std::atomic<float> g_overlaySpan{1600.f};
 
@@ -91,13 +125,15 @@ void ReleaseFluid() {
     state.scalar = Surface{};
     state.obstacleTexture.Reset();
     state.obstacleSrv.Reset();
+    RetireWindFuture(state.obstacleJob);
+    state.obstaclePendingKey.clear();
     state.fluidValid = false;
     state.grid = WindGrid{};
     state.gridKey.clear();
     state.clock = GroundFogClock{};
     state.pawns.clear();
-    state.tops.clear();
-    state.topsRow = 0;
+    state.prewarmRemaining = 0;
+    state.prewarmDone = 0;
     state.obstaclesDone = false;
     state.solidCells = 0;
 }
@@ -127,42 +163,53 @@ bool PrepareGrid(const Frame &f) {
                             grid.originY);
     return true;
 }
-// THE BUILDINGS, from the weather cover volume (how open to the sky each point of the map is): each
-// cell's column is read from the top down to where the sky is shut off, a few rows a frame so no
-// frame pays for the whole map, and WindObstacles turns those tops into the mask. Until the cover
-// is baked and the mask is done the wind blows through everything.
+// THE BUILDINGS, from the weather cover volume: sampled and converted to WindAirMap on a
+// background worker using WeatherCoverSnapshot() so no render frame stalls.
 void PumpObstacles(const Frame &f) {
     if (state.obstaclesDone || !state.grid.Valid()) return;
     const auto &grid = state.grid;
-    if (state.tops.empty()) {
-        if (!WeatherCoverReady()) return;
-        state.tops.assign(size_t(grid.width) * grid.height, state.low);
-        state.topsRow = 0;
+    if (state.obstacleJob.valid()) {
+        if (state.obstacleJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        std::vector<uint8_t> solid;
+        try { solid = state.obstacleJob.get(); } catch (...) { solid.clear(); }
+        if (state.obstaclePendingKey != state.gridKey || solid.size() != size_t(grid.width) * grid.height) {
+            state.obstaclePendingKey.clear();
+            return;
+        }
+        state.obstaclePendingKey.clear();
+        state.obstaclesDone = true;
+        state.solidCells = 0;
+        for (uint8_t s : solid) state.solidCells += s > 127 ? 1 : 0;
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = UINT(grid.width);
+        d.Height = UINT(grid.height);
+        d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+        d.Format = DXGI_FORMAT_R8_UNORM;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA data{solid.data(), UINT(grid.width), 0};
+        RenderPrivateTextureScope privateTextures;
+        if (FAILED(state.device->CreateTexture2D(&d, &data, &state.obstacleTexture)) ||
+            FAILED(state.device->CreateShaderResourceView(state.obstacleTexture.Get(), nullptr, &state.obstacleSrv))) {
+            state.obstacleTexture.Reset();
+            state.obstacleSrv.Reset();
+        }
+        MvmDebugLog_LinefAlways("environment.wind", "buildings: %u of %d cells solid, mask %s", state.solidCells, grid.width * grid.height,
+                                state.obstacleSrv ? "bound" : "FAILED");
+        return;
     }
-    for (int n = 0; n < kObstacleRows && state.topsRow < grid.height; ++n, ++state.topsRow)
-        for (int x = 0; x < grid.width; ++x)
-            state.tops[size_t(state.topsRow) * grid.width + x] = WeatherCoverTop(grid.CentreX(x), grid.CentreY(state.topsRow), state.low, state.high);
-    if (state.topsRow < grid.height) return;
-    const std::vector<uint8_t> solid = WindAirMap(state.tops, grid.width, grid.height, grid.cell);
-    state.tops.clear();
-    state.tops.shrink_to_fit();
-    state.obstaclesDone = true;
-    for (uint8_t s : solid) state.solidCells += s > 127 ? 1 : 0;
-    D3D11_TEXTURE2D_DESC d{};
-    d.Width = UINT(grid.width);
-    d.Height = UINT(grid.height);
-    d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
-    d.Format = DXGI_FORMAT_R8_UNORM;
-    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA data{solid.data(), UINT(grid.width), 0};
-    RenderPrivateTextureScope privateTextures;
-    if (FAILED(state.device->CreateTexture2D(&d, &data, &state.obstacleTexture)) ||
-        FAILED(state.device->CreateShaderResourceView(state.obstacleTexture.Get(), nullptr, &state.obstacleSrv))) {
-        state.obstacleTexture.Reset();
-        state.obstacleSrv.Reset();
-    }
-    MvmDebugLog_LinefAlways("environment.wind", "buildings: %u of %d cells solid, mask %s", state.solidCells, grid.width * grid.height,
-                            state.obstacleSrv ? "bound" : "FAILED");
+    const auto cover = WeatherCoverSnapshot();
+    if (!cover || cover->exposure.empty()) return;
+    const float lowZ = state.low, highZ = state.high;
+    state.obstaclePendingKey = state.gridKey;
+    state.obstacleJob = std::async(std::launch::async, [cover, grid, lowZ, highZ]() {
+        std::vector<float> tops(size_t(grid.width) * grid.height, lowZ);
+        for (int y = 0; y < grid.height; ++y) {
+            const float wy = grid.CentreY(y);
+            for (int x = 0; x < grid.width; ++x)
+                tops[size_t(y) * grid.width + x] = WeatherCoverTopOf(*cover, grid.CentreX(x), wy, lowZ, highZ);
+        }
+        return WindAirMap(tops, grid.width, grid.height, grid.cell);
+    });
 }
 void Dispatch(ID3D11DeviceContext *ctx, Entry entry, ID3D11ShaderResourceView *in0, ID3D11ShaderResourceView *in1, ID3D11ShaderResourceView *in2,
               ID3D11UnorderedAccessView *out0, ID3D11UnorderedAccessView *out1) {
@@ -190,7 +237,13 @@ bool Compile(const char *entry, const char *profile, ComPtr<ID3DBlob> &code) {
 
 constexpr int kNoiseSize = 64;
 void PumpNoise() {
-    if (state.noiseSrv || !state.noiseJob.valid() || state.noiseJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    if (state.noiseSrv) return;
+    if (!state.noiseStarted) {
+        state.noiseStarted = true;
+        state.noiseJob = std::async(std::launch::async, [] { return GustNoiseVolume(kNoiseSize); });
+        return;
+    }
+    if (!state.noiseJob.valid() || state.noiseJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
     std::vector<uint8_t> voxels;
     try { voxels = state.noiseJob.get(); } catch (...) { voxels.clear(); }
     if (voxels.size() != size_t(kNoiseSize) * kNoiseSize * kNoiseSize || !state.device) return;
@@ -206,47 +259,72 @@ void PumpNoise() {
         state.noiseSrv.Reset();
     MvmDebugLog_LinefAlways("environment.wind", "gust noise %d^3 %s", kNoiseSize, state.noiseSrv ? "uploaded" : "FAILED");
 }
+void StartWindShadersAsync() {
+    if (state.ready || state.shaderJobStarted || !state.device) return;
+    state.shaderJobStarted = true;
+    state.shaderJob = std::async(std::launch::async, []() {
+        CompiledWindShaders out;
+        for (int i = 0; i < WindFluidShaderEntryCount; ++i) {
+            if (!Compile(WindFluidShaderEntries[i], "cs_5_0", out.cs[i])) return out;
+        }
+        Compile("OverlayVS", "vs_5_0", out.overlayVS);
+        Compile("OverlayPS", "ps_5_0", out.overlayPS);
+        out.ok = true;
+        return out;
+    });
+}
+bool PumpWindShaders() {
+    if (state.ready) return true;
+    if (!state.device || !state.shaderJob.valid()) return false;
+    if (state.shaderJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    CompiledWindShaders compiled;
+    try { compiled = state.shaderJob.get(); } catch (...) { return false; }
+    if (!compiled.ok) return false;
+    for (int i = 0; i < WindFluidShaderEntryCount; ++i) {
+        if (!compiled.cs[i] ||
+            FAILED(state.device->CreateComputeShader(compiled.cs[i]->GetBufferPointer(), compiled.cs[i]->GetBufferSize(), nullptr, &state.shaders[i])))
+            return false;
+    }
+    if (compiled.overlayVS && compiled.overlayPS) {
+        state.device->CreateVertexShader(compiled.overlayVS->GetBufferPointer(), compiled.overlayVS->GetBufferSize(), nullptr, &state.overlayVS);
+        state.device->CreatePixelShader(compiled.overlayPS->GetBufferPointer(), compiled.overlayPS->GetBufferSize(), nullptr, &state.overlayPS);
+    }
+    D3D11_BUFFER_DESC cb{};
+    cb.ByteWidth = sizeof(StepConstants);
+    cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    state.ready = state.sampler && SUCCEEDED(state.device->CreateBuffer(&cb, nullptr, &state.constants));
+    return state.ready;
+}
 
 void EndWindFluid() {
-    if (state.noiseJob.valid()) state.noiseJob.wait();
+    RetireWindFuture(state.noiseJob);
+    RetireWindFuture(state.obstacleJob);
+    RetireWindFuture(state.shaderJob);
     state = State{};
 }
 void BeginWindFluid(ID3D11Device *device) {
     EndWindFluid();
     if (!device) return;
     state.device = device;
-    for (int i = 0; i < WindFluidShaderEntryCount; ++i) {
-        ComPtr<ID3DBlob> code;
-        if (!Compile(WindFluidShaderEntries[i], "cs_5_0", code) ||
-            FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &state.shaders[i])))
-            return;
-    }
-    {
-        // The overlay is a test view: without it the wind still runs.
-        ComPtr<ID3DBlob> vs, ps;
-        if (Compile("OverlayVS", "vs_5_0", vs) && Compile("OverlayPS", "ps_5_0", ps)) {
-            device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &state.overlayVS);
-            device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &state.overlayPS);
-        }
-    }
-    D3D11_BUFFER_DESC cb{};
-    cb.ByteWidth = sizeof(StepConstants);
-    cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    // Create windSampler (s8) and gustNoiseSampler (s10) eagerly: ProbeToFrame samples
+    // reflectionTone with windSampler (s8) on wet/puddle/water reflections even when CL_gusts == 0.
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd.MaxLOD = D3D11_FLOAT32_MAX;
-    state.ready = SUCCEEDED(device->CreateBuffer(&cb, nullptr, &state.constants)) && SUCCEEDED(device->CreateSamplerState(&sd, &state.sampler));
+    state.device->CreateSamplerState(&sd, &state.sampler);
     D3D11_SAMPLER_DESC wrap = sd;
     wrap.AddressU = wrap.AddressV = wrap.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
-    device->CreateSamplerState(&wrap, &state.noiseSampler);
-    state.noiseJob = std::async(std::launch::async, [] { return GustNoiseVolume(kNoiseSize); });
+    state.device->CreateSamplerState(&wrap, &state.noiseSampler);
 }
 
 WindFluidFrameInfo PrepareWindFluid(ID3D11DeviceContext *ctx, const Frame &f, const Climate &climate, bool precipitating) {
     WindFluidFrameInfo info;
-    if (!state.ready || !ctx || climate[CL_enabled] <= 0 || climate[CL_gusts] <= 0 || !precipitating) {
-        if (state.ready && ++state.idle == kIdleFrames) {
+    const bool wanted = state.device && ctx && climate[CL_enabled] > 0 && climate[CL_gusts] > 0 && precipitating;
+    if (wanted) StartWindShadersAsync();
+    PumpWindShaders();
+    if (!state.ready || !wanted) {
+        if (state.fluidValid && ++state.idle == kIdleFrames) {
             ReleaseFluid();
             MvmDebugLog_LinefAlways("environment.wind", "released the fluid after %u frames off", kIdleFrames);
         }
@@ -289,7 +367,13 @@ WindFluidFrameInfo PrepareWindFluid(ID3D11DeviceContext *ctx, const Frame &f, co
         Dispatch(ctx, Advect, in(), nullptr, nullptr, out(), nullptr);
         swap();
         Dispatch(ctx, Divergence, in(), nullptr, nullptr, nullptr, state.scalar.uav.Get());
-        for (int j = 0; j < kJacobiIterations; ++j) {
+        int j = 0;
+        for (; j + 1 < kJacobiIterations; j += 2) {
+            const int next = 1 - state.currentPressure;
+            Dispatch(ctx, Jacobi2, nullptr, state.scalar.srv.Get(), state.pressure[state.currentPressure].srv.Get(), nullptr, state.pressure[next].uav.Get());
+            state.currentPressure = next;
+        }
+        if (j < kJacobiIterations) {
             const int next = 1 - state.currentPressure;
             Dispatch(ctx, Jacobi, nullptr, state.scalar.srv.Get(), state.pressure[state.currentPressure].srv.Get(), nullptr, state.pressure[next].uav.Get());
             state.currentPressure = next;
@@ -299,27 +383,36 @@ WindFluidFrameInfo PrepareWindFluid(ID3D11DeviceContext *ctx, const Frame &f, co
         ++state.steps;
     };
     if (!state.fluidValid || advance.reset) {
-        // A new grid or a seek: the air starts at rest and is run kPrewarmSeconds ahead at once, up
-        // to this frame's time, with no players in it.
+        // A new grid or a seek: clear fluid and schedule kPrewarmSteps. Export runs all steps
+        // synchronously for deterministic renders; interactive live scrubbing amortizes across frames.
         const float zero[4] = {0, 0, 0, 0};
         for (auto &s : state.fluid) ctx->ClearUnorderedAccessViewFloat(s.uav.Get(), zero);
         for (auto &p : state.pressure) ctx->ClearUnorderedAccessViewFloat(p.uav.Get(), zero);
         state.fluidValid = true;
         state.pawns.clear();
         ++state.restarts;
+        state.prewarmRemaining = kPrewarmSteps;
+        state.prewarmDone = 0;
+        state.prewarmBaseTime = f.time - kPrewarmSeconds;
+        MvmDebugLog_LinefAlways("environment.wind", "restart time=%.4f prewarm=%d steps over %.1f s exporting=%d",
+                                f.time, kPrewarmSteps, kPrewarmSeconds, int(f.exporting));
+    }
+    if (state.prewarmRemaining > 0) {
         const float dt = kPrewarmSeconds / kPrewarmSteps;
+        const int runNow = f.exporting ? state.prewarmRemaining : (std::min)(state.prewarmRemaining, kLivePrewarmPerFrame);
         k.bodyInfo[0] = 0;
         k.stepInfo[0] = dt;
         k.stepInfo[3] = 3.5f;
         k.windInfo[3] = 1.f - std::exp(-dt / 1.1f);
         k.bodyInfo[2] = std::exp(-dt / 3.f);
-        for (int s = 0; s < kPrewarmSteps; ++s) {
-            k.stepInfo[2] = float(std::fmod(f.time - kPrewarmSeconds + (s + 1) * dt, 10000.0));
+        for (int s = 0; s < runNow; ++s) {
+            ++state.prewarmDone;
+            --state.prewarmRemaining;
+            k.stepInfo[2] = float(std::fmod(state.prewarmBaseTime + state.prewarmDone * dt, 10000.0));
             ctx->UpdateSubresource(state.constants.Get(), 0, nullptr, &k, 0, 0);
             stepFluid();
         }
         k.stepInfo[2] = float(std::fmod(f.time, 10000.0));
-        MvmDebugLog_LinefAlways("environment.wind", "restart time=%.4f prewarm=%d steps over %.1f s", f.time, kPrewarmSteps, kPrewarmSeconds);
     }
     info.originX = grid.originX;
     info.originY = grid.originY;
@@ -328,22 +421,39 @@ WindFluidFrameInfo PrepareWindFluid(ID3D11DeviceContext *ctx, const Frame &f, co
     if (advance.dt <= 0 || advance.steps <= 0) return info;
 
     // The players, and how fast each moves: the air round them is dragged along.
-    std::map<int, Vec3> seen;
+    const uint64_t frameId = ++state.pawnFrame;
     int bodies = 0;
     for (const auto &a : f.actors) {
-        seen[a.entity] = a.origin;
-        const auto before = state.pawns.find(a.entity);
-        if (before == state.pawns.end() || bodies >= kBodies) continue;
-        const float vx = (a.origin.x - before->second.x) / advance.dt, vy = (a.origin.y - before->second.y) / advance.dt;
-        if (vx * vx + vy * vy > 900.f * 900.f) continue; // a respawn or a teleport, not a run
-        k.bodies[bodies][0] = a.origin.x;
-        k.bodies[bodies][1] = a.origin.y;
-        k.bodies[bodies][2] = (std::max)(kBodyRadius, grid.cell * 1.5f);
-        k.bodyVelocity[bodies][0] = vx;
-        k.bodyVelocity[bodies][1] = vy;
-        ++bodies;
+        PawnSlot *slot = nullptr;
+        for (auto &p : state.pawns)
+            if (p.entity == a.entity) { slot = &p; break; }
+        if (slot) {
+            const Vec3 prev = slot->origin;
+            slot->origin = a.origin;
+            slot->seenFrame = frameId;
+            if (bodies < kBodies) {
+                const float vx = (a.origin.x - prev.x) / advance.dt, vy = (a.origin.y - prev.y) / advance.dt;
+                if (vx * vx + vy * vy <= 900.f * 900.f) {
+                    k.bodies[bodies][0] = a.origin.x;
+                    k.bodies[bodies][1] = a.origin.y;
+                    k.bodies[bodies][2] = (std::max)(kBodyRadius, grid.cell * 1.5f);
+                    k.bodyVelocity[bodies][0] = vx;
+                    k.bodyVelocity[bodies][1] = vy;
+                    ++bodies;
+                }
+            }
+        } else {
+            state.pawns.push_back(PawnSlot{a.entity, frameId, a.origin});
+        }
     }
-    state.pawns.swap(seen);
+    for (size_t i = 0; i < state.pawns.size();) {
+        if (state.pawns[i].seenFrame != frameId) {
+            state.pawns[i] = state.pawns.back();
+            state.pawns.pop_back();
+        } else {
+            ++i;
+        }
+    }
     const float dt = advance.dt / float(advance.steps);
     k.stepInfo[0] = dt;
     k.stepInfo[3] = 3.5f;
@@ -378,7 +488,8 @@ void BindWindFluid(ID3D11DeviceContext *ctx) {
     ctx->VSSetSamplers(10, 1, &noiseSampler);
 }
 std::string WindFluidStatus() {
-    if (!state.ready) return "wind: shaders unavailable";
+    if (!state.shaderJobStarted && !state.ready) return "wind: off";
+    if (!state.ready) return state.shaderJob.valid() ? "wind: compiling" : "wind: shaders unavailable";
     if (!state.fluidValid) return "wind: off";
     char text[200];
     std::snprintf(text, sizeof(text), "wind: %dx%d cells of %.0f u, %u steps, buildings %s (%u cells)", state.grid.width, state.grid.height, state.grid.cell,

@@ -22,13 +22,24 @@ struct Loading {
     std::string path;
     std::shared_ptr<LightmapLayout> layout;
     std::string error;
+    std::atomic<bool> cancel{false};
     std::atomic<bool> done{false};
 };
 struct Constants { float boundsLow[4], boundsExtent[4], modeFill[4], spare[4]; };
 struct State {
     std::mutex lock;
+    // Shared between main thread and render thread (always guarded by lock):
     std::shared_ptr<Loading> loading;
+    std::thread loader;
     std::shared_ptr<LightmapLayout> layout;
+    std::string uploadedSource;
+    bool layoutUploaded = false;
+    uint64_t requestGeneration = 0;
+    std::string status = "no layout requested";
+    // Render-thread exclusive state:
+    LightmapHeader uploadedHeader{};
+    UINT uploadedTriangleIndices = 0;
+    uint64_t uploadedGeneration = 0;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> work;
     ComPtr<ID3D11VertexShader> vs;
@@ -38,33 +49,93 @@ struct State {
     ComPtr<ID3D11RasterizerState> exact, conservative;
     ComPtr<ID3D11DepthStencilState> depth;
     ComPtr<ID3D11BlendState> blend;
-    ComPtr<ID3D11Texture2D> atlas;
+    ComPtr<ID3D11Texture2D> atlas, verifyStaging;
     ComPtr<ID3D11RenderTargetView> rtv;
     ComPtr<ID3D11ShaderResourceView> srv;
     UINT width = 0, height = 0;
-    uint64_t drawn = ~0ull;
-    bool gpuFailed = false, conservativeSupported = false, verifyPending = false;
-    std::string status = "no layout requested";
+    bool hasDrawn = false;
+    unsigned drawnMode = 0;
+    Vec3 drawnFill{};
+    bool gpuFailed = false, conservativeSupported = false, verifyPending = false, verifyCopyIssued = false;
+    unsigned verifyBlock = 0;
+    ~State() {
+        std::thread old;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            if (loading) loading->cancel.store(true, std::memory_order_release);
+            old = std::move(loader);
+        }
+        if (old.joinable()) old.join();
+    }
 } g;
+std::atomic<bool> g_lightmapGpuTeardown{false};
 
-// Reads the file on a worker thread; parsing the ~100 MB layout must never sit in a frame.
+void SetStatus(const std::string &text) {
+    std::lock_guard<std::mutex> lock(g.lock);
+    g.status = text;
+}
+
+// Streams the file directly into the layout vectors on a joinable worker thread, avoiding a
+// second ~100 MB raw-byte buffer copy and checking cancel between chunks.
 void Read(std::shared_ptr<Loading> job) {
     try {
         std::ifstream file(std::filesystem::u8path(job->path), std::ios::binary | std::ios::ate);
         if (!file) throw std::runtime_error("cannot open " + job->path);
-        const auto size = size_t(file.tellg());
+        const auto pos = file.tellg();
+        if (pos < 0) throw std::runtime_error("cannot determine layout file size");
+        const auto size = size_t(pos);
+        if (size < sizeof(LightmapHeader)) throw std::runtime_error("truncated header");
         if (size > 1024ull * 1024 * 1024) throw std::runtime_error("layout file is implausibly large");
-        std::vector<uint8_t> bytes(size);
         file.seekg(0);
-        file.read(reinterpret_cast<char *>(bytes.data()), std::streamsize(size));
-        if (!file) throw std::runtime_error("short read");
+        LightmapHeader h{};
+        file.read(reinterpret_cast<char *>(&h), sizeof(h));
+        if (!file) throw std::runtime_error("truncated header");
+        if (std::memcmp(h.magic, "MVMLMAP2", 8) != 0 || h.version != 2)
+            throw std::runtime_error("not a lightmap layout (version 2)");
+        if (!h.atlasWidth || !h.atlasHeight || h.atlasPages == 0 || h.atlasWidth > 16384 || h.atlasHeight > 16384 ||
+            h.atlasPages > 64)
+            throw std::runtime_error("implausible atlas size");
+        const uint64_t vertices = uint64_t(h.vertexCount) + h.pointCount;
+        const uint64_t expected = sizeof(h) + vertices * sizeof(LightmapVertex) + uint64_t(h.indexCount) * 4;
+        if (expected != size) throw std::runtime_error("size does not match the header");
+        if (h.indexCount % 3) throw std::runtime_error("index count is not a multiple of three");
+        for (float v : {h.boundsLow[0], h.boundsLow[1], h.boundsLow[2], h.boundsHigh[0], h.boundsHigh[1], h.boundsHigh[2]})
+            if (!std::isfinite(v)) throw std::runtime_error("non-finite bounds");
+        if (job->cancel.load(std::memory_order_acquire)) {
+            job->done.store(true, std::memory_order_release);
+            return;
+        }
+        auto readChunked = [&](void *dst, size_t totalBytes) {
+            constexpr size_t kChunk = 4 * 1024 * 1024;
+            auto *out = static_cast<char *>(dst);
+            size_t offset = 0;
+            while (offset < totalBytes) {
+                if (job->cancel.load(std::memory_order_acquire)) return false;
+                const size_t step = (std::min)(kChunk, totalBytes - offset);
+                file.read(out + offset, std::streamsize(step));
+                if (!file) throw std::runtime_error("short read");
+                offset += step;
+            }
+            return true;
+        };
         auto layout = std::make_shared<LightmapLayout>();
         layout->source = job->path;
-        const auto reason = ParseLightmapLayout(bytes.data(), bytes.size(), *layout);
-        if (!reason.empty()) throw std::runtime_error(reason);
-        job->layout = std::move(layout);
+        layout->header = h;
+        layout->vertices.resize(size_t(vertices));
+        if (!readChunked(layout->vertices.data(), layout->vertices.size() * sizeof(LightmapVertex))) {
+            job->done.store(true, std::memory_order_release);
+            return;
+        }
+        layout->indices.resize(h.indexCount);
+        if (!readChunked(layout->indices.data(), layout->indices.size() * 4)) {
+            job->done.store(true, std::memory_order_release);
+            return;
+        }
+        for (auto idx : layout->indices)
+            if (idx >= h.vertexCount) throw std::runtime_error("index outside the triangle vertices");
+        if (!job->cancel.load(std::memory_order_acquire)) job->layout = std::move(layout);
     } catch (const std::exception &e) {
-        job->error = e.what();
+        if (!job->cancel.load(std::memory_order_acquire)) job->error = e.what();
     }
     job->done.store(true, std::memory_order_release);
 }
@@ -127,9 +198,8 @@ bool CreateStatic(ID3D11Device *device) {
     return true;
 }
 
-bool UploadLayout(ID3D11Device *device) {
+bool UploadLayout(ID3D11Device *device, const LightmapLayout &layout, uint64_t reqGen) {
     RenderPrivateTextureScope privateTextures;
-    const auto &layout = *g.layout;
     D3D11_BUFFER_DESC vb{};
     vb.ByteWidth = UINT(layout.vertices.size() * sizeof(LightmapVertex));
     vb.BindFlags = D3D11_BIND_VERTEX_BUFFER;
@@ -162,15 +232,33 @@ bool UploadLayout(ID3D11Device *device) {
         FAILED(device->CreateRenderTargetView(g.atlas.Get(), nullptr, g.rtv.ReleaseAndGetAddressOf())) ||
         FAILED(device->CreateShaderResourceView(g.atlas.Get(), &sv, g.srv.ReleaseAndGetAddressOf())))
         return false;
+    const size_t triCount = layout.indices.size() / 3;
+    const size_t vertBytes = layout.vertices.size() * sizeof(LightmapVertex);
+    g.uploadedHeader = layout.header;
+    g.uploadedTriangleIndices = UINT(layout.indices.size());
+    g.uploadedGeneration = reqGen;
+    g.hasDrawn = false;
+    g.verifyPending = true;
+    g.verifyBlock = 0;
+    g.verifyCopyIssued = false;
+    g.verifyStaging.Reset();
+    // Free the ~100 MB CPU vertex/index buffers once uploaded to immutable GPU buffers,
+    // only if no newer main-thread request or release superseded reqGen in the meantime.
+    {
+        std::lock_guard<std::mutex> lock(g.lock);
+        if (g.requestGeneration == reqGen) {
+            g.uploadedSource = layout.source;
+            g.layoutUploaded = true;
+            g.layout.reset();
+        }
+    }
     MvmDebugLog_LinefAlways("relight.lightmap.gpu", "uploaded triangles=%zu points=%u atlas=%ux%u vertexBytes=%zu",
-                            layout.indices.size() / 3, layout.header.pointCount, g.width, g.height,
-                            layout.vertices.size() * sizeof(LightmapVertex));
+                            triCount, g.uploadedHeader.pointCount, g.width, g.height, vertBytes);
     return true;
 }
 
 bool Draw(ID3D11DeviceContext *immediate, const LightmapParams &params) {
-    const auto &layout = *g.layout;
-    const auto &h = layout.header;
+    const auto &h = g.uploadedHeader;
     Constants c{};
     for (int i = 0; i < 3; ++i) {
         c.boundsLow[i] = h.boundsLow[i];
@@ -201,7 +289,7 @@ bool Draw(ID3D11DeviceContext *immediate, const LightmapParams &params) {
     work->OMSetBlendState(g.blend.Get(), factor, ~0u);
     const D3D11_VIEWPORT vp{0, 0, float(g.width), float(g.height), 0, 1};
     work->RSSetViewports(1, &vp);
-    const UINT triangleIndices = UINT(layout.indices.size());
+    const UINT triangleIndices = g.uploadedTriangleIndices;
     // 1. Padded triangles, 2. one point per texel-sized object, 3. exact triangles on top, so a
     // neighbour's padding can never overwrite a texel that a chart really owns.
     if (g.conservativeSupported && triangleIndices) {
@@ -226,28 +314,80 @@ bool Draw(ID3D11DeviceContext *immediate, const LightmapParams &params) {
 } // namespace
 
 void LightmapRequest(const std::string &path) {
-    std::lock_guard<std::mutex> lock(g.lock);
-    if (g.loading && g.loading->path == path) return;
-    if (!g.loading && g.layout && g.layout->source == path) return;
-    auto job = std::make_shared<Loading>();
-    job->path = path;
-    g.loading = job;
-    g.layout.reset();
-    g.drawn = ~0ull;
-    g.status = "loading " + path;
-    std::thread(Read, job).detach();
+    std::thread oldLoader;
+    std::shared_ptr<Loading> job;
+    {
+        std::lock_guard<std::mutex> lock(g.lock);
+        if (g.loading && g.loading->path == path) return;
+        if (!g.loading && ((g.layout && g.layout->source == path) || (g.layoutUploaded && g.uploadedSource == path))) return;
+        if (g.loading) g.loading->cancel.store(true, std::memory_order_release);
+        oldLoader = std::move(g.loader);
+    }
+    if (oldLoader.joinable()) oldLoader.join();
+    {
+        std::lock_guard<std::mutex> lock(g.lock);
+        job = std::make_shared<Loading>();
+        job->path = path;
+        g.loading = job;
+        g.layout.reset();
+        g.layoutUploaded = false;
+        g.uploadedSource.clear();
+        ++g.requestGeneration;
+        g.status = "loading " + path;
+        g.loader = std::thread(Read, job);
+    }
+}
+
+void ReleaseLightmapCpu() {
+    std::thread oldLoader;
+    {
+        std::lock_guard<std::mutex> lock(g.lock);
+        if (g.loading) g.loading->cancel.store(true, std::memory_order_release);
+        oldLoader = std::move(g.loader);
+        g.loading.reset();
+        g.layout.reset();
+        g.layoutUploaded = false;
+        g.uploadedSource.clear();
+        ++g.requestGeneration;
+        g.status = "no layout requested";
+    }
+    if (oldLoader.joinable()) oldLoader.join();
+}
+
+void RequestLightmapGpuTeardown() {
+    g_lightmapGpuTeardown.store(true, std::memory_order_release);
+}
+
+void ServiceLightmapGpuTeardown() {
+    if (g_lightmapGpuTeardown.exchange(false, std::memory_order_acq_rel)) EndLightmap();
 }
 
 ID3D11ShaderResourceView *LightmapAtlas(ID3D11Device *device, ID3D11DeviceContext *immediate,
                                         const LightmapParams &params) {
+    if (g_lightmapGpuTeardown.exchange(false, std::memory_order_acq_rel)) EndLightmap();
     if (!device || !immediate) return nullptr;
     if (g.device.Get() != device) {
+        std::string reloadPath;
+        {
+            std::lock_guard<std::mutex> lock(g.lock);
+            if (g.layoutUploaded && !g.uploadedSource.empty()) reloadPath = g.uploadedSource;
+            g.layoutUploaded = false;
+            g.uploadedSource.clear();
+            ++g.requestGeneration;
+        }
         g.vs.Reset(); g.ps.Reset(); g.input.Reset(); g.vertices.Reset(); g.indices.Reset(); g.constants.Reset();
-        g.exact.Reset(); g.conservative.Reset(); g.depth.Reset(); g.blend.Reset(); g.atlas.Reset(); g.rtv.Reset();
-        g.srv.Reset(); g.work.Reset(); g.drawn = ~0ull; g.gpuFailed = false; g.conservativeSupported = false;
+        g.exact.Reset(); g.conservative.Reset(); g.depth.Reset(); g.blend.Reset(); g.atlas.Reset(); g.verifyStaging.Reset();
+        g.rtv.Reset(); g.srv.Reset(); g.work.Reset();
+        g.hasDrawn = false; g.gpuFailed = false; g.conservativeSupported = false;
+        g.verifyPending = false; g.verifyCopyIssued = false; g.verifyBlock = 0;
+        g.uploadedGeneration = 0;
         g.device = device;
-        if (g.layout) g.vertices.Reset();
+        if (!reloadPath.empty()) LightmapRequest(reloadPath);
     }
+    std::thread finishedLoader;
+    std::shared_ptr<LightmapLayout> pendingLayout;
+    bool isUploaded = false;
+    uint64_t reqGen = 0;
     {
         std::lock_guard<std::mutex> lock(g.lock);
         if (g.loading && g.loading->done.load(std::memory_order_acquire)) {
@@ -255,71 +395,112 @@ ID3D11ShaderResourceView *LightmapAtlas(ID3D11Device *device, ID3D11DeviceContex
                 g.layout = g.loading->layout;
                 g.status = "layout loaded: " + std::to_string(g.layout->header.vertexCount) + " triangle vertices, " +
                            std::to_string(g.layout->header.pointCount) + " points";
-                g.vertices.Reset();
-                g.drawn = ~0ull;
-            } else {
+                g.layoutUploaded = false;
+                ++g.requestGeneration;
+            } else if (!g.loading->error.empty()) {
                 g.status = "layout failed: " + g.loading->error;
                 MvmDebugLog_LinefAlways("relight.lightmap.gpu", "%s", g.status.c_str());
             }
             g.loading.reset();
+            finishedLoader = std::move(g.loader);
         }
+        pendingLayout = g.layout;
+        isUploaded = g.layoutUploaded;
+        reqGen = g.requestGeneration;
     }
-    if (!g.layout || g.gpuFailed) return nullptr;
-    if (!CreateStatic(device) || (!g.vertices && !UploadLayout(device))) {
+    if (finishedLoader.joinable()) finishedLoader.join();
+    if ((!pendingLayout && !isUploaded) || g.gpuFailed) return nullptr;
+    const bool needUpload = !g.vertices || g.uploadedGeneration != reqGen;
+    if (needUpload && !pendingLayout) return nullptr;
+    if (!CreateStatic(device) || (needUpload && !UploadLayout(device, *pendingLayout, reqGen))) {
         g.gpuFailed = true;
-        g.status = "GPU setup failed";
+        SetStatus("GPU setup failed");
         return nullptr;
     }
-    const uint64_t key = params.generation * 8 + params.mode;
-    if (g.drawn != key) {
-        if (!Draw(immediate, params)) { g.gpuFailed = true; g.status = "atlas draw failed"; return nullptr; }
-        g.drawn = key;
+    const bool fillChanged = params.mode != 1 &&
+                             (g.drawnFill.x != params.fill.x || g.drawnFill.y != params.fill.y || g.drawnFill.z != params.fill.z);
+    if (!g.hasDrawn || g.drawnMode != params.mode || fillChanged) {
+        if (!Draw(immediate, params)) { g.gpuFailed = true; SetStatus("atlas draw failed"); return nullptr; }
+        g.hasDrawn = true;
+        g.drawnMode = params.mode;
+        g.drawnFill = params.fill;
         MvmDebugLog_LinefAlways("relight.lightmap.gpu", "atlas drawn mode=%u generation=%llu", params.mode,
                                 static_cast<unsigned long long>(params.generation));
-        g.verifyPending = true;
     }
-    if (g.verifyPending && MvmDebugLog_Active()) {
-        // Evidence that the atlas holds something: how many texels of a few 512x512 blocks are non-zero.
-        g.verifyPending = false;
-        D3D11_TEXTURE2D_DESC sd{};
-        sd.Width = sd.Height = 512;
-        sd.MipLevels = sd.ArraySize = 1;
-        sd.Format = DXGI_FORMAT_R11G11B10_FLOAT;
-        sd.SampleDesc.Count = 1;
-        sd.Usage = D3D11_USAGE_STAGING;
-        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        ComPtr<ID3D11Texture2D> staging;
-        if (SUCCEEDED(device->CreateTexture2D(&sd, nullptr, &staging))) {
-            const UINT origins[4][2]{{0, 0}, {g.width / 2, 0}, {0, g.height / 4}, {g.width / 2, g.height / 2}};
-            for (auto &origin : origins) {
+    if (g.verifyPending && MvmDebugLog_Active() && g.width >= 512 && g.height >= 512) {
+        // Non-blocking readback of four 512x512 blocks across frames (zero GPU pipeline stall).
+        const UINT origins[4][2]{{0, 0}, {g.width / 2, 0}, {0, g.height / 4}, {g.width / 2, g.height / 2}};
+        if (!g.verifyStaging) {
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width = sd.Height = 512;
+            sd.MipLevels = sd.ArraySize = 1;
+            sd.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+            sd.SampleDesc.Count = 1;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(device->CreateTexture2D(&sd, nullptr, &g.verifyStaging))) g.verifyPending = false;
+        }
+        if (g.verifyPending && g.verifyStaging) {
+            if (!g.verifyCopyIssued) {
+                const auto &origin = origins[g.verifyBlock];
                 const D3D11_BOX box{origin[0], origin[1], 0, origin[0] + 512, origin[1] + 512, 1};
-                immediate->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, g.atlas.Get(), 0, &box);
+                immediate->CopySubresourceRegion(g.verifyStaging.Get(), 0, 0, 0, 0, g.atlas.Get(), 0, &box);
+                g.verifyCopyIssued = true;
+            } else {
                 D3D11_MAPPED_SUBRESOURCE m{};
-                if (FAILED(immediate->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) continue;
-                unsigned nonzero = 0;
-                for (UINT y = 0; y < 512; ++y) {
-                    const auto *row = reinterpret_cast<const uint32_t *>(static_cast<const char *>(m.pData) + y * m.RowPitch);
-                    for (UINT x = 0; x < 512; ++x) nonzero += row[x] != 0;
+                const HRESULT hr = immediate->Map(g.verifyStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+                if (SUCCEEDED(hr)) {
+                    unsigned nonzero = 0;
+                    for (UINT y = 0; y < 512; ++y) {
+                        const auto *row = reinterpret_cast<const uint32_t *>(static_cast<const char *>(m.pData) + y * m.RowPitch);
+                        for (UINT x = 0; x < 512; ++x) nonzero += row[x] != 0;
+                    }
+                    immediate->Unmap(g.verifyStaging.Get(), 0);
+                    const auto &origin = origins[g.verifyBlock];
+                    MvmDebugLog_LinefAlways("relight.lightmap.gpu", "block(%u,%u) nonzero=%u/262144", origin[0], origin[1], nonzero);
+                    ++g.verifyBlock;
+                    g.verifyCopyIssued = false;
+                    if (g.verifyBlock >= 4) {
+                        g.verifyPending = false;
+                        g.verifyStaging.Reset();
+                    }
+                } else if (hr != DXGI_ERROR_WAS_STILL_DRAWING) {
+                    g.verifyPending = false;
+                    g.verifyCopyIssued = false;
+                    g.verifyStaging.Reset();
                 }
-                immediate->Unmap(staging.Get(), 0);
-                MvmDebugLog_LinefAlways("relight.lightmap.gpu", "block(%u,%u) nonzero=%u/262144", origin[0], origin[1], nonzero);
             }
         }
     }
     return g.srv.Get();
 }
 
-std::string LightmapStatus() { return g.status; }
+std::string LightmapStatus() {
+    std::lock_guard<std::mutex> lock(g.lock);
+    return g.status;
+}
 
 void EndLightmap() {
-    std::lock_guard<std::mutex> lock(g.lock);
-    g.loading.reset();
-    g.layout.reset();
+    g_lightmapGpuTeardown.store(false, std::memory_order_relaxed);
+    std::thread oldLoader;
+    {
+        std::lock_guard<std::mutex> lock(g.lock);
+        if (g.loading) g.loading->cancel.store(true, std::memory_order_release);
+        oldLoader = std::move(g.loader);
+        g.loading.reset();
+        g.layout.reset();
+        g.layoutUploaded = false;
+        g.uploadedSource.clear();
+        ++g.requestGeneration;
+        g.status = "no layout requested";
+    }
+    if (oldLoader.joinable()) oldLoader.join();
     g.vs.Reset(); g.ps.Reset(); g.input.Reset(); g.vertices.Reset(); g.indices.Reset(); g.constants.Reset();
-    g.exact.Reset(); g.conservative.Reset(); g.depth.Reset(); g.blend.Reset(); g.atlas.Reset(); g.rtv.Reset();
-    g.srv.Reset(); g.work.Reset(); g.device.Reset();
-    g.drawn = ~0ull; g.gpuFailed = false;
-    g.status = "no layout requested";
+    g.exact.Reset(); g.conservative.Reset(); g.depth.Reset(); g.blend.Reset(); g.atlas.Reset(); g.verifyStaging.Reset();
+    g.rtv.Reset(); g.srv.Reset(); g.work.Reset(); g.device.Reset();
+    g.hasDrawn = false; g.gpuFailed = false; g.conservativeSupported = false;
+    g.uploadedGeneration = 0;
+    g.verifyPending = false; g.verifyCopyIssued = false; g.verifyBlock = 0;
 }
 
 } // namespace Filmmaker::Relight

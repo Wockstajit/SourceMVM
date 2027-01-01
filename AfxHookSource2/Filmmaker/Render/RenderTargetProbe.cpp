@@ -30,29 +30,97 @@ typedef HRESULT(STDMETHODCALLTYPE* CreateTexture2D_t)(
 	const D3D11_TEXTURE2D_DESC* pDesc,
 	const D3D11_SUBRESOURCE_DATA* pInitialData,
 	ID3D11Texture2D** ppTexture2D);
+typedef HRESULT(STDMETHODCALLTYPE* CreateBuffer_t)(ID3D11Device*,const D3D11_BUFFER_DESC*,const D3D11_SUBRESOURCE_DATA*,ID3D11Buffer**);
+typedef HRESULT(STDMETHODCALLTYPE* CreateTexture3D_t)(ID3D11Device*,const D3D11_TEXTURE3D_DESC*,const D3D11_SUBRESOURCE_DATA*,ID3D11Texture3D**);
 
 // ReShade proxies and native devices can coexist. A vtable replacement stays installed
 // on both, so dispatch must use the original belonging to THIS object's vtable.
+// Lock-free fast-path covers all realistic device vtables (1-2 in practice) without taking
+// a global mutex on every CS2 CreateBuffer/CreateTexture2D/CreateTexture3D call.
+struct DeviceHookSlot {
+    std::atomic<void**> vtable{ nullptr };
+    std::atomic<CreateBuffer_t> createBuffer{ nullptr };
+    std::atomic<CreateTexture2D_t> createTexture2D{ nullptr };
+    std::atomic<CreateTexture3D_t> createTexture3D{ nullptr };
+};
+constexpr size_t kMaxFastDeviceHooks = 16;
+DeviceHookSlot s_fastHooks[kMaxFastDeviceHooks];
+std::atomic<size_t> s_fastHookCount{ 0 };
+
 std::mutex s_textureHooksMutex;
 std::unordered_map<void**, CreateTexture2D_t> s_textureHooks;
+std::unordered_map<void**, CreateBuffer_t> s_bufferHooks;
+std::unordered_map<void**, CreateTexture3D_t> s_texture3DHooks;
+std::atomic<bool> s_hasOverflowHooks{ false };
+
+inline const DeviceHookSlot* FindFastHookSlot(void** vtable) {
+    const size_t n = s_fastHookCount.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i) {
+        if (s_fastHooks[i].vtable.load(std::memory_order_relaxed) == vtable)
+            return &s_fastHooks[i];
+    }
+    return nullptr;
+}
+
+// s_textureHooksMutex held.
+DeviceHookSlot* GetOrCreateFastHookSlotLocked(void** vtable) {
+    const size_t n = s_fastHookCount.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < n; ++i) {
+        if (s_fastHooks[i].vtable.load(std::memory_order_relaxed) == vtable)
+            return &s_fastHooks[i];
+    }
+    if (n >= kMaxFastDeviceHooks) return nullptr;
+    s_fastHooks[n].vtable.store(vtable, std::memory_order_release);
+    s_fastHookCount.store(n + 1, std::memory_order_release);
+    return &s_fastHooks[n];
+}
+
 CreateTexture2D_t OriginalCreateTexture2D(ID3D11Device* device) {
+    void** vt = *(void***)device;
+    if (const DeviceHookSlot* slot = FindFastHookSlot(vt)) {
+        if (CreateTexture2D_t fn = slot->createTexture2D.load(std::memory_order_acquire))
+            return fn;
+    }
+    if (!s_hasOverflowHooks.load(std::memory_order_acquire)) return nullptr;
     std::lock_guard<std::mutex> lock(s_textureHooksMutex);
-    auto found = s_textureHooks.find(*(void***)device);
+    auto found = s_textureHooks.find(vt);
     return found == s_textureHooks.end() ? nullptr : found->second;
 }
+
+CreateBuffer_t OriginalCreateBuffer(ID3D11Device* device) {
+    void** vt = *(void***)device;
+    if (const DeviceHookSlot* slot = FindFastHookSlot(vt)) {
+        if (CreateBuffer_t fn = slot->createBuffer.load(std::memory_order_acquire))
+            return fn;
+    }
+    if (!s_hasOverflowHooks.load(std::memory_order_acquire)) return nullptr;
+    std::lock_guard<std::mutex> lock(s_textureHooksMutex);
+    auto found = s_bufferHooks.find(vt);
+    return found == s_bufferHooks.end() ? nullptr : found->second;
+}
+
+CreateTexture3D_t OriginalCreateTexture3D(ID3D11Device* device) {
+    void** vt = *(void***)device;
+    if (const DeviceHookSlot* slot = FindFastHookSlot(vt)) {
+        if (CreateTexture3D_t fn = slot->createTexture3D.load(std::memory_order_acquire))
+            return fn;
+    }
+    if (!s_hasOverflowHooks.load(std::memory_order_acquire)) return nullptr;
+    std::lock_guard<std::mutex> lock(s_textureHooksMutex);
+    auto found = s_texture3DHooks.find(vt);
+    return found == s_texture3DHooks.end() ? nullptr : found->second;
+}
+
 std::atomic<bool> s_enabled{ false };
 
 // ---- Owned GPU memory: every buffer/texture this DLL creates, by creating call site ----------
 // A sentinel interface rides each owned resource as private data; D3D releases it when the
 // resource is destroyed, which is what takes the bytes back off its site. Engine creations are
 // recognised by their return address and cost one compare.
-typedef HRESULT(STDMETHODCALLTYPE* CreateBuffer_t)(ID3D11Device*,const D3D11_BUFFER_DESC*,const D3D11_SUBRESOURCE_DATA*,ID3D11Buffer**);
-typedef HRESULT(STDMETHODCALLTYPE* CreateTexture3D_t)(ID3D11Device*,const D3D11_TEXTURE3D_DESC*,const D3D11_SUBRESOURCE_DATA*,ID3D11Texture3D**);
-std::unordered_map<void**, CreateBuffer_t> s_bufferHooks;
-std::unordered_map<void**, CreateTexture3D_t> s_texture3DHooks;
 // {b3c1d27e-5f4a-4e0b-9d61-2a7c0e8f4d15}
 const GUID OwnedMemoryTag={0xb3c1d27e,0x5f4a,0x4e0b,{0x9d,0x61,0x2a,0x7c,0x0e,0x8f,0x4d,0x15}};
-uintptr_t s_selfBase=0,s_selfEnd=0;
+std::atomic<uintptr_t> s_selfBase{0}, s_selfEnd{0};
+std::once_flag s_selfBoundsOnce;
 struct OwnedSite{unsigned long long bytes=0;unsigned live=0;};
 // Immortal on purpose: D3D11 objects released during static destruction (other TUs, process exit) still
 // run OwnedSentinel::Release, which must find a live map and mutex. Ordinary statics crashed there.
@@ -60,14 +128,24 @@ std::mutex& s_ownedMutex=*new std::mutex;
 std::unordered_map<uintptr_t,OwnedSite>& s_ownedSites=*new std::unordered_map<uintptr_t,OwnedSite>; // keyed by caller RVA in this DLL
 std::atomic<unsigned long long> s_ownedBytes{0};
 std::atomic<unsigned> s_ownedResources{0};
-bool OwnedCaller(void* address){
-    if(!s_selfBase){
+void InitSelfModuleBounds(){
+    std::call_once(s_selfBoundsOnce, [](){
         HMODULE self=nullptr;
-        if(::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCSTR)&OwnedCaller,&self)&&self){
-            MODULEINFO info{};if(::GetModuleInformation(::GetCurrentProcess(),self,&info,sizeof(info))){
-                s_selfEnd=uintptr_t(self)+info.SizeOfImage;s_selfBase=uintptr_t(self);}}
-    }
-    return uintptr_t(address)>=s_selfBase&&uintptr_t(address)<s_selfEnd;
+        if(::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCSTR)&InitSelfModuleBounds,&self)&&self){
+            MODULEINFO info{};
+            if(::GetModuleInformation(::GetCurrentProcess(),self,&info,sizeof(info))){
+                s_selfEnd.store(uintptr_t(self)+info.SizeOfImage,std::memory_order_relaxed);
+                s_selfBase.store(uintptr_t(self),std::memory_order_release);
+            }
+        }
+    });
+}
+bool OwnedCaller(void* address){
+    uintptr_t base=s_selfBase.load(std::memory_order_acquire);
+    if(!base){ InitSelfModuleBounds(); base=s_selfBase.load(std::memory_order_acquire); }
+    const uintptr_t end=s_selfEnd.load(std::memory_order_relaxed);
+    const uintptr_t addr=uintptr_t(address);
+    return base && addr>=base && addr<end;
 }
 struct OwnedSentinel final:IUnknown{
     std::atomic<ULONG> references{1};uintptr_t site;unsigned long long bytes;
@@ -91,7 +169,7 @@ struct OwnedSentinel final:IUnknown{
 };
 void TrackOwned(ID3D11DeviceChild* resource,void* caller,unsigned long long bytes){
     if(!resource||!OwnedCaller(caller))return;
-    const uintptr_t site=uintptr_t(caller)-s_selfBase;
+    const uintptr_t site=uintptr_t(caller)-s_selfBase.load(std::memory_order_relaxed);
     auto* sentinel=new OwnedSentinel(site,bytes);
     {std::lock_guard<std::mutex> lock(s_ownedMutex);auto& entry=s_ownedSites[site];entry.bytes+=bytes;++entry.live;}
     s_ownedBytes.fetch_add(bytes,std::memory_order_relaxed);s_ownedResources.fetch_add(1,std::memory_order_relaxed);
@@ -116,16 +194,14 @@ double FormatBytes(DXGI_FORMAT f){
 }
 unsigned long long MipFactorBytes(double level,UINT mips){return (unsigned long long)(mips==1?level:level*4/3);}
 HRESULT STDMETHODCALLTYPE New_CreateBuffer(ID3D11Device* This,const D3D11_BUFFER_DESC* desc,const D3D11_SUBRESOURCE_DATA* data,ID3D11Buffer** out){
-    CreateBuffer_t original=nullptr;
-    {std::lock_guard<std::mutex> lock(s_textureHooksMutex);auto found=s_bufferHooks.find(*(void***)This);if(found!=s_bufferHooks.end())original=found->second;}
+    const CreateBuffer_t original=OriginalCreateBuffer(This);
     if(!original){if(out)*out=nullptr;return E_UNEXPECTED;}
     const HRESULT hr=original(This,desc,data,out);
     if(SUCCEEDED(hr)&&desc&&out&&*out&&desc->Usage!=D3D11_USAGE_STAGING)TrackOwned(*out,_ReturnAddress(),desc->ByteWidth);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE New_CreateTexture3D(ID3D11Device* This,const D3D11_TEXTURE3D_DESC* desc,const D3D11_SUBRESOURCE_DATA* data,ID3D11Texture3D** out){
-    CreateTexture3D_t original=nullptr;
-    {std::lock_guard<std::mutex> lock(s_textureHooksMutex);auto found=s_texture3DHooks.find(*(void***)This);if(found!=s_texture3DHooks.end())original=found->second;}
+    const CreateTexture3D_t original=OriginalCreateTexture3D(This);
     if(!original){if(out)*out=nullptr;return E_UNEXPECTED;}
     const HRESULT hr=original(This,desc,data,out);
     if(SUCCEEDED(hr)&&desc&&out&&*out&&desc->Usage!=D3D11_USAGE_STAGING)
@@ -288,24 +364,41 @@ void RenderTargetProbe_AttachDevice(ID3D11Device* pDevice) {
 	}
 	// ID3D11Device vtable: 0 QueryInterface, 1 AddRef, 2 Release, 3 CreateBuffer,
 	// 4 CreateTexture1D, 5 CreateTexture2D.
+	InitSelfModuleBounds();
 	void** vtable = *(void***)pDevice;
     std::lock_guard<std::mutex> lock(s_textureHooksMutex);
+    DeviceHookSlot* fastSlot = GetOrCreateFastHookSlotLocked(vtable);
+    if (!fastSlot) s_hasOverflowHooks.store(true, std::memory_order_release);
     // Owned-memory accounting: CreateBuffer (3) and CreateTexture3D (6), same per-vtable dispatch.
     if ((void*)vtable[3] != (void*)New_CreateBuffer) {
-        s_bufferHooks[vtable] = (CreateBuffer_t)vtable[3];
-        if (!AfxDetourPtr(&(vtable[3]), New_CreateBuffer, nullptr) && vtable[3] != (void*)New_CreateBuffer) s_bufferHooks.erase(vtable);
+        const auto origBuf = (CreateBuffer_t)vtable[3];
+        if (fastSlot) fastSlot->createBuffer.store(origBuf, std::memory_order_release);
+        s_bufferHooks[vtable] = origBuf;
+        if (!AfxDetourPtr(&(vtable[3]), New_CreateBuffer, nullptr) && vtable[3] != (void*)New_CreateBuffer) {
+            if (fastSlot) fastSlot->createBuffer.store(nullptr, std::memory_order_release);
+            s_bufferHooks.erase(vtable);
+        }
     }
     if ((void*)vtable[6] != (void*)New_CreateTexture3D) {
-        s_texture3DHooks[vtable] = (CreateTexture3D_t)vtable[6];
-        if (!AfxDetourPtr(&(vtable[6]), New_CreateTexture3D, nullptr) && vtable[6] != (void*)New_CreateTexture3D) s_texture3DHooks.erase(vtable);
+        const auto orig3D = (CreateTexture3D_t)vtable[6];
+        if (fastSlot) fastSlot->createTexture3D.store(orig3D, std::memory_order_release);
+        s_texture3DHooks[vtable] = orig3D;
+        if (!AfxDetourPtr(&(vtable[6]), New_CreateTexture3D, nullptr) && vtable[6] != (void*)New_CreateTexture3D) {
+            if (fastSlot) fastSlot->createTexture3D.store(nullptr, std::memory_order_release);
+            s_texture3DHooks.erase(vtable);
+        }
     }
     const auto target = (CreateTexture2D_t)vtable[5];
     if (target == New_CreateTexture2D)
         return; // already patched: do not replace its original with our own callback
+    if (fastSlot) fastSlot->createTexture2D.store(target, std::memory_order_release);
     s_textureHooks[vtable] = target; // publish before any thread can enter the replacement
     if (!AfxDetourPtr(&(vtable[5]), New_CreateTexture2D, nullptr)) {
         // VirtualProtect may fail after the pointer was written; preserve dispatch in that case.
-        if (vtable[5] != (void*)New_CreateTexture2D) s_textureHooks.erase(vtable);
+        if (vtable[5] != (void*)New_CreateTexture2D) {
+            if (fastSlot) fastSlot->createTexture2D.store(nullptr, std::memory_order_release);
+            s_textureHooks.erase(vtable);
+        }
         return;
     }
 

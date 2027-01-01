@@ -39,6 +39,13 @@ private:
 	short m_symCursor = -1;
 	bool m_injected = false;
 	bool m_enabled = true;
+	unsigned m_anchorCheckFrames = 0;
+	int m_lastCursorX = -100000;
+	int m_lastCursorY = -100000;
+	bool m_lastCursorLmb = false;
+	unsigned m_lastCursorSeq = 0;
+	double m_lastTimescale = -1.0;
+	bool m_hasPublished = false;
 };
 
 DemoBarButtons& DemoBarButtonsRef();

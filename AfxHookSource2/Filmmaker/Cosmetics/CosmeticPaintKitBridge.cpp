@@ -20,10 +20,16 @@ namespace {
 SOURCESDK::CS2::Cvar_s* FindPaintkitOverrideCvar() {
 	if (!SOURCESDK::CS2::g_pCVar)
 		return nullptr;
+	static SOURCESDK::CS2::ICvar* s_cachedCvarIface = nullptr;
+	static SOURCESDK::CS2::Cvar_s* s_cachedCvar = nullptr;
+	if (s_cachedCvarIface == SOURCESDK::CS2::g_pCVar && s_cachedCvar != nullptr)
+		return s_cachedCvar;
 	SOURCESDK::CS2::ConVarHandle handle = SOURCESDK::CS2::g_pCVar->FindConVar("cl_paintkit_override", false);
 	if (!handle.IsValid())
 		return nullptr;
-	return SOURCESDK::CS2::g_pCVar->GetCvar(handle.Get());
+	s_cachedCvarIface = SOURCESDK::CS2::g_pCVar;
+	s_cachedCvar = SOURCESDK::CS2::g_pCVar->GetCvar(handle.Get());
+	return s_cachedCvar;
 }
 
 bool ReadCvarInt(SOURCESDK::CS2::Cvar_s* cvar, int* out) {
@@ -173,6 +179,14 @@ void CosmeticOverrideSystem::RestorePaintkitBridgeCvar() {
 void CosmeticOverrideSystem::UpdatePaintkitBridge() {
 	if (!m_paintkitBridge) {
 		m_lastStats.paintkitBridgeValue = 0;
+		return;
+	}
+
+	if (m_paintkitBridgeForcedValue <= 0 && (m_store.Empty() || !InDemoContext())) {
+		if (m_paintkitBridgeHaveOriginal)
+			RestorePaintkitBridgeCvar();
+		else
+			m_lastStats.paintkitBridgeValue = 0;
 		return;
 	}
 

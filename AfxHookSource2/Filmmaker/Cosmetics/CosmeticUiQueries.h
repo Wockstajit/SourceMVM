@@ -2,6 +2,8 @@
 
 #include "EconExtrasMath.h"
 
+#include <cstdint>
+#include <cstring>
 #include <string>
 
 class CEntityInstance;
@@ -36,6 +38,69 @@ struct EconItemExtras {
 	char nameTag[161] = "";
 };
 bool ReadEconEntityExtras(CEntityInstance* entity, EconItemExtras& out);
+
+// Self-contained POD weapon & loadout snapshots for single-pass batch queries (CustomizeTarget).
+struct CosmeticWeaponSnapshot {
+	int entityIndex = -1;
+	int defIndex = 0;
+	int paintKit = 0;
+	float wear = 0.0f;
+	int64_t wearCenti = 0;
+	uint64_t ownerXuid = 0;
+	char ownerName[128] = "";
+
+	bool operator==(const CosmeticWeaponSnapshot& o) const {
+		return entityIndex == o.entityIndex && defIndex == o.defIndex
+			&& paintKit == o.paintKit && wearCenti == o.wearCenti
+			&& ownerXuid == o.ownerXuid && std::strcmp(ownerName, o.ownerName) == 0;
+	}
+	bool operator!=(const CosmeticWeaponSnapshot& o) const { return !(*this == o); }
+};
+
+struct CosmeticLoadoutSnapshot {
+	bool valid = false;
+	int pawnIndex = -1;
+	int controllerIndex = -1;
+	int team = 0;
+	uint64_t steamId = 0;
+	int activeWeaponIndex = -1;
+	int activeWeaponDefIndex = 0;
+	uint64_t activeWeaponOwnerXuid = 0;
+	bool hasGloves = false;
+	CosmeticWeaponSnapshot primary;
+	CosmeticWeaponSnapshot secondary;
+	CosmeticWeaponSnapshot knife;
+	CosmeticWeaponSnapshot gloves;
+	char name[128] = "";
+	char activeWeaponOwnerName[128] = "";
+	char agentModel[256] = "";
+
+	bool HasGun() const { return primary.defIndex > 0 || secondary.defIndex > 0; }
+	bool operator==(const CosmeticLoadoutSnapshot& o) const {
+		return valid == o.valid && pawnIndex == o.pawnIndex
+			&& controllerIndex == o.controllerIndex && team == o.team
+			&& steamId == o.steamId && activeWeaponIndex == o.activeWeaponIndex
+			&& activeWeaponDefIndex == o.activeWeaponDefIndex
+			&& activeWeaponOwnerXuid == o.activeWeaponOwnerXuid
+			&& hasGloves == o.hasGloves
+			&& primary == o.primary && secondary == o.secondary
+			&& knife == o.knife && gloves == o.gloves
+			&& std::strcmp(name, o.name) == 0
+			&& std::strcmp(activeWeaponOwnerName, o.activeWeaponOwnerName) == 0
+			&& std::strcmp(agentModel, o.agentModel) == 0;
+	}
+	bool operator!=(const CosmeticLoadoutSnapshot& o) const { return !(*this == o); }
+};
+
+// Single-pass batch loadout query for `count` pawns: walks tracked weapons ONCE and player
+// controllers ONCE instead of O(P * N) per-pawn entity scans.
+void BuildCustomizeLoadoutsBatch(const int* pawnIndices, int count, CosmeticLoadoutSnapshot* out);
+
+// Appends the exact JSON representation of a snapshot (or "null" if !snap.valid) directly to `out`.
+void AppendCustomizeLoadoutJson(std::string& out, const CosmeticLoadoutSnapshot& snap);
+
+// Appends a JSON-escaped string body (no surrounding quotes) directly to `out`.
+void AppendCustomizeJsonEscaped(std::string& out, const char* value);
 
 // pawnIndex -> full loadout JSON (weapons/gloves/agent model + active-weapon pickup info) for the
 // CUSTOMIZE modal. Returns the literal string "null" if pawnIndex isn't a valid player pawn.

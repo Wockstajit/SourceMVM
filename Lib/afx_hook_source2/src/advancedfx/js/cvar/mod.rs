@@ -30,14 +30,18 @@ use boa_engine::{
 #[derive(Trace, Finalize, JsData)]
 pub struct CVar {
     #[unsafe_ignore_trace]
-    pub native: * mut advancedfx::cvar::CVar
+    pub native: * mut advancedfx::cvar::CVar,
+    #[unsafe_ignore_trace]
+    cvar_type: advancedfx::cvar::CVarType,
 }
 
 impl CVar {
     #[must_use]
     pub fn new(native: * mut advancedfx::cvar::CVar) -> Self {        
+        let cvar_type = advancedfx::cvar::afx_get_convar_type(native);
         Self {
-            native: native
+            native: native,
+            cvar_type: cvar_type,
         }
     }
 
@@ -47,8 +51,8 @@ impl CVar {
             .expect("the AdvancedfxCVar builtin shouldn't exist");        
     }
 
-    fn error_typ(context: &Context) -> JsResult<JsValue> {
-        Err(advancedfx::js::errors::make_error!(JsNativeError::typ(), "'this' is not a AdvancedfxCVar object", context).into())
+    fn error_typ_err(context: &Context) -> JsError {
+        advancedfx::js::errors::make_error!(JsNativeError::typ(), "'this' is not a AdvancedfxCVar object", context).into()
     }
 
     fn get_index_from_name(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -56,7 +60,9 @@ impl CVar {
 
         let value = args[0].to_string(context).or_else(|_| Err(advancedfx::js::errors::error_arguments(context)))?;
 
-        let c_string = std::ffi::CString::new(value.to_std_string_escaped()).unwrap();
+        let Ok(c_string) = std::ffi::CString::new(value.to_std_string_escaped()) else {
+            return Ok(JsValue::undefined());
+        };
         let index = unsafe {advancedfx::cvar::afx_hook_source2_find_convar_index(c_string.as_ptr())};
         if usize::MAX == index {
             return Ok(JsValue::undefined());
@@ -66,12 +72,12 @@ impl CVar {
     }
 
     fn get_value_ex(this: &JsValue, context: &mut Context, get_mode: advancedfx::cvar::CVarGetMode) -> JsResult<JsValue> {
-        let object = this.as_object().ok_or_else(|| Self::error_typ(context).unwrap_err())?;
-        let object_inner = object.downcast_ref::<CVar>().ok_or_else(|| Self::error_typ(context).unwrap_err())?;
+        let object = this.as_object().ok_or_else(|| Self::error_typ_err(context))?;
+        let object_inner = object.downcast_ref::<CVar>().ok_or_else(|| Self::error_typ_err(context))?;
 
         let p_cvar = object_inner.native;
         let get_mode_i8 = get_mode as i8;
-        let cvar_type = advancedfx::cvar::afx_get_convar_type(p_cvar);
+        let cvar_type = object_inner.cvar_type;
 
         match cvar_type {
             advancedfx::cvar::CVarType::Invalid => {
@@ -134,48 +140,51 @@ impl CVar {
             advancedfx::cvar::CVarType::String => {
                 let mut result: *const c_char = std::ptr::null();
                 if unsafe {advancedfx::cvar::afx_hook_source2_get_convar_string(p_cvar,get_mode_i8,&mut result)} {
-                    return Ok(js_value!(js_string!(unsafe { CStr::from_ptr(result) }.to_str().unwrap().to_string())));
+                    if !result.is_null() {
+                        let s = unsafe { CStr::from_ptr(result) }.to_string_lossy();
+                        return Ok(js_value!(js_string!(&*s)));
+                    }
                 }                        
             }
             advancedfx::cvar::CVarType::Color => {
                 let mut result = advancedfx::cvar::Color{r:0,g:0,b:0,a:0};
                 if unsafe {advancedfx::cvar::afx_hook_source2_get_convar_color(p_cvar,get_mode_i8,&mut result)} {
-                    let array = JsUint8Array::from_iter(vec![result.r, result.g, result.b, result.a], context)?;
+                    let array = JsUint8Array::from_iter([result.r, result.g, result.b, result.a], context)?;
                     return Ok(js_value!(array));
                 }                        
             }
             advancedfx::cvar::CVarType::Vector2 => {
                 let mut result = advancedfx::cvar::Vector2{x:0.0,y:0.0};
                 if unsafe {advancedfx::cvar::afx_hook_source2_get_convar_vec2(p_cvar,get_mode_i8,&mut result)} {
-                    let array = JsFloat32Array::from_iter(vec![result.x, result.y], context)?;
+                    let array = JsFloat32Array::from_iter([result.x, result.y], context)?;
                     return Ok(js_value!(array));
                 }                        
             }
             advancedfx::cvar::CVarType::Vector3 => {
                 let mut result = advancedfx::cvar::Vector3{x:0.0,y:0.0,z:0.0};
                 if unsafe {advancedfx::cvar::afx_hook_source2_get_convar_vec3(p_cvar,get_mode_i8,&mut result)} {
-                    let array = JsFloat32Array::from_iter(vec![result.x, result.y, result.z], context)?;
+                    let array = JsFloat32Array::from_iter([result.x, result.y, result.z], context)?;
                     return Ok(js_value!(array));
                 }                        
             }
             advancedfx::cvar::CVarType::Vector4 => {
                 let mut result = advancedfx::cvar::Vector4{x:0.0,y:0.0,z:0.0,w:0.0};
                 if unsafe {advancedfx::cvar::afx_hook_source2_get_convar_vec4(p_cvar,get_mode_i8,&mut result)} {
-                    let array = JsFloat32Array::from_iter(vec![result.x, result.y, result.z,result.w], context)?;
+                    let array = JsFloat32Array::from_iter([result.x, result.y, result.z, result.w], context)?;
                     return Ok(js_value!(array));
                 }                        
             }
             advancedfx::cvar::CVarType::Qangle => {
                 let mut result = advancedfx::cvar::QAngle{x:0.0,y:0.0,z:0.0};
                 if unsafe {advancedfx::cvar::afx_hook_source2_get_convar_qangle(p_cvar,get_mode_i8,&mut result)} {
-                    let array = JsFloat32Array::from_iter(vec![result.x, result.y, result.z], context)?;
+                    let array = JsFloat32Array::from_iter([result.x, result.y, result.z], context)?;
                     return Ok(js_value!(array));
                 }                        
             }
             advancedfx::cvar::CVarType::VectorWS => {
                 let mut result = advancedfx::cvar::VectorWS{x:0.0,y:0.0,z:0.0};
                 if unsafe {advancedfx::cvar::afx_hook_source2_get_convar_vecws(p_cvar,get_mode_i8,&mut result)} {
-                    let array = JsFloat32Array::from_iter(vec![result.x, result.y, result.z], context)?;
+                    let array = JsFloat32Array::from_iter([result.x, result.y, result.z], context)?;
                     return Ok(js_value!(array));
                 }                        
             }
@@ -189,13 +198,13 @@ impl CVar {
     }
 
     fn set_value_ex(this: &JsValue, args: &[JsValue], context: &mut Context, get_mode: advancedfx::cvar::CVarGetMode) -> JsResult<JsValue> {
-        let object = this.as_object().ok_or_else(|| Self::error_typ(context).unwrap_err())?;
-        let object_inner = object.downcast_ref::<CVar>().ok_or_else(|| Self::error_typ(context).unwrap_err())?;
+        let object = this.as_object().ok_or_else(|| Self::error_typ_err(context))?;
+        let object_inner = object.downcast_ref::<CVar>().ok_or_else(|| Self::error_typ_err(context))?;
         if 1 != args.len() { return Err(advancedfx::js::errors::error_arguments(context).into()) };
 
         let p_cvar = object_inner.native;
         let get_mode_i8 = get_mode as i8;
-        let cvar_type = advancedfx::cvar::afx_get_convar_type(p_cvar);
+        let cvar_type = object_inner.cvar_type;
 
         let arg0 = &args[0];
         match cvar_type {
@@ -275,7 +284,9 @@ impl CVar {
             }
             advancedfx::cvar::CVarType::String => {
                 if let Ok(value) = arg0.to_string(context) {
-                    let c_string = std::ffi::CString::new(value.to_std_string_escaped()).unwrap();
+                    let Ok(c_string) = std::ffi::CString::new(value.to_std_string_escaped()) else {
+                        return Err(advancedfx::js::errors::error_arguments(context).into());
+                    };
                     if !unsafe {advancedfx::cvar::afx_hook_source2_set_convar_string(p_cvar,get_mode_i8, c_string.as_ptr())} {
                         return Err(Self::set_value_error(context));
                     }
@@ -285,9 +296,12 @@ impl CVar {
             advancedfx::cvar::CVarType::Color => {
                 if let Some(value) = arg0.as_object() {
                     if let Ok(array) = JsUint8Array::from_object(value.clone()) {
-                        let vec: Vec<u8> = array.iter(context).collect();
-                        if vec.len() == 4 {
-                            let value = advancedfx::cvar::Color{r:vec[0],g:vec[1],b:vec[2],a:vec[3]};
+                        let vals = {
+                            let mut iter = array.iter(context);
+                            (iter.next(), iter.next(), iter.next(), iter.next(), iter.next())
+                        };
+                        if let (Some(r), Some(g), Some(b), Some(a), None) = vals {
+                            let value = advancedfx::cvar::Color{r,g,b,a};
                             if !unsafe{advancedfx::cvar::afx_hook_source2_set_convar_color(p_cvar, get_mode_i8, &value)} {
                                 return Err(Self::set_value_error(context));
                             }
@@ -299,9 +313,12 @@ impl CVar {
             advancedfx::cvar::CVarType::Vector2 => {
                 if let Some(value) = arg0.as_object() {
                     if let Ok(array) = JsFloat32Array::from_object(value.clone()) {
-                        let vec: Vec<f32> = array.iter(context).collect();
-                        if vec.len() == 2 {
-                            let value = advancedfx::cvar::Vector2{x:vec[0],y:vec[1]};
+                        let vals = {
+                            let mut iter = array.iter(context);
+                            (iter.next(), iter.next(), iter.next())
+                        };
+                        if let (Some(x), Some(y), None) = vals {
+                            let value = advancedfx::cvar::Vector2{x,y};
                             if !unsafe{advancedfx::cvar::afx_hook_source2_set_convar_vec2(p_cvar, get_mode_i8, &value)} {
                                 return Err(Self::set_value_error(context));
                             }
@@ -313,9 +330,12 @@ impl CVar {
             advancedfx::cvar::CVarType::Vector3 => {
                 if let Some(value) = arg0.as_object() {
                     if let Ok(array) = JsFloat32Array::from_object(value.clone()) {
-                        let vec: Vec<f32> = array.iter(context).collect();
-                        if vec.len() == 3 {
-                            let value = advancedfx::cvar::Vector3{x:vec[0],y:vec[1],z:vec[2]};
+                        let vals = {
+                            let mut iter = array.iter(context);
+                            (iter.next(), iter.next(), iter.next(), iter.next())
+                        };
+                        if let (Some(x), Some(y), Some(z), None) = vals {
+                            let value = advancedfx::cvar::Vector3{x,y,z};
                             if !unsafe{advancedfx::cvar::afx_hook_source2_set_convar_vec3(p_cvar, get_mode_i8, &value)} {
                                 return Err(Self::set_value_error(context));
                             }
@@ -327,9 +347,12 @@ impl CVar {
             advancedfx::cvar::CVarType::Vector4 => {
                 if let Some(value) = arg0.as_object() {
                     if let Ok(array) = JsFloat32Array::from_object(value.clone()) {
-                        let vec: Vec<f32> = array.iter(context).collect();
-                        if vec.len() == 4 {
-                            let value = advancedfx::cvar::Vector4{x:vec[0],y:vec[1],z:vec[2],w:vec[3]};
+                        let vals = {
+                            let mut iter = array.iter(context);
+                            (iter.next(), iter.next(), iter.next(), iter.next(), iter.next())
+                        };
+                        if let (Some(x), Some(y), Some(z), Some(w), None) = vals {
+                            let value = advancedfx::cvar::Vector4{x,y,z,w};
                             if !unsafe{advancedfx::cvar::afx_hook_source2_set_convar_vec4(p_cvar, get_mode_i8, &value)} {
                                 return Err(Self::set_value_error(context));
                             }
@@ -341,9 +364,12 @@ impl CVar {
             advancedfx::cvar::CVarType::Qangle => {
                 if let Some(value) = arg0.as_object() {
                     if let Ok(array) = JsFloat32Array::from_object(value.clone()) {
-                        let vec: Vec<f32> = array.iter(context).collect();
-                        if vec.len() == 3 {
-                            let value = advancedfx::cvar::QAngle{x:vec[0],y:vec[1],z:vec[2]};
+                        let vals = {
+                            let mut iter = array.iter(context);
+                            (iter.next(), iter.next(), iter.next(), iter.next())
+                        };
+                        if let (Some(x), Some(y), Some(z), None) = vals {
+                            let value = advancedfx::cvar::QAngle{x,y,z};
                             if !unsafe{advancedfx::cvar::afx_hook_source2_set_convar_qangle(p_cvar, get_mode_i8, &value)} {
                                 return Err(Self::set_value_error(context));
                             }
@@ -355,9 +381,12 @@ impl CVar {
             advancedfx::cvar::CVarType::VectorWS => {
                 if let Some(value) = arg0.as_object() {
                     if let Ok(array) = JsFloat32Array::from_object(value.clone()) {
-                        let vec: Vec<f32> = array.iter(context).collect();
-                        if vec.len() == 3 {
-                            let value = advancedfx::cvar::VectorWS{x:vec[0],y:vec[1],z:vec[2]};
+                        let vals = {
+                            let mut iter = array.iter(context);
+                            (iter.next(), iter.next(), iter.next(), iter.next())
+                        };
+                        if let (Some(x), Some(y), Some(z), None) = vals {
+                            let value = advancedfx::cvar::VectorWS{x,y,z};
                             if !unsafe{advancedfx::cvar::afx_hook_source2_set_convar_vecws(p_cvar, get_mode_i8, &value)} {
                                 return Err(Self::set_value_error(context));
                             }
@@ -389,38 +418,37 @@ impl CVar {
     }   
 
     fn get_type(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        let object = this.as_object().ok_or_else(|| Self::error_typ(context).unwrap_err())?;
-        let object_inner = object.downcast_ref::<CVar>().ok_or_else(|| Self::error_typ(context).unwrap_err())?;
+        let object = this.as_object().ok_or_else(|| Self::error_typ_err(context))?;
+        let object_inner = object.downcast_ref::<CVar>().ok_or_else(|| Self::error_typ_err(context))?;
 
-        let p_cvar = object_inner.native;
-        let cvar_type = advancedfx::cvar::afx_get_convar_type(p_cvar);
-
-        Ok(js_value!(cvar_type as i32))
+        Ok(js_value!(object_inner.cvar_type as i32))
     }
 
     fn get_name(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        let object = this.as_object().ok_or_else(|| Self::error_typ(context).unwrap_err())?;
-        let object_inner = object.downcast_ref::<CVar>().ok_or_else(|| Self::error_typ(context).unwrap_err())?;
+        let object = this.as_object().ok_or_else(|| Self::error_typ_err(context))?;
+        let object_inner = object.downcast_ref::<CVar>().ok_or_else(|| Self::error_typ_err(context))?;
 
         let p_cvar = object_inner.native;
         let mut result: *const c_char = std::ptr::null();
         if unsafe {advancedfx::cvar::afx_hook_source2_get_convar_name(p_cvar,&mut result)} {
             if !result.is_null() {
-                return Ok(js_value!(js_string!(unsafe { CStr::from_ptr(result) }.to_str().unwrap().to_string())));
+                let s = unsafe { CStr::from_ptr(result) }.to_string_lossy();
+                return Ok(js_value!(js_string!(&*s)));
             }
         }
 
         Ok(JsValue::undefined()) // This probably will never happen, just here in case.
     }
     fn get_help_string(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        let object = this.as_object().ok_or_else(|| Self::error_typ(context).unwrap_err())?;
-        let object_inner = object.downcast_ref::<CVar>().ok_or_else(|| Self::error_typ(context).unwrap_err())?;
+        let object = this.as_object().ok_or_else(|| Self::error_typ_err(context))?;
+        let object_inner = object.downcast_ref::<CVar>().ok_or_else(|| Self::error_typ_err(context))?;
 
         let p_cvar = object_inner.native;
         let mut result: *const c_char = std::ptr::null();
         if unsafe {advancedfx::cvar::afx_hook_source2_get_convar_help_string(p_cvar,&mut result)} {
             if !result.is_null() {
-                return Ok(js_value!(js_string!(unsafe { CStr::from_ptr(result) }.to_str().unwrap().to_string())));
+                let s = unsafe { CStr::from_ptr(result) }.to_string_lossy();
+                return Ok(js_value!(js_string!(&*s)));
             }
         }
 

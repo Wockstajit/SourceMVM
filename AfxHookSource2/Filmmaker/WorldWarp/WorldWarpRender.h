@@ -1,46 +1,73 @@
 #pragma once
 
-// D3D11 GPU renderer for World Effects:
-//   - Little Planet: 6-face 360 cubemap stereographic projection
-//   - Inception, Rolling Horizon, World Wave, World Fold: true 3D DXBC Vertex-Shader deformation
-//     injected into CS2's own world/prop/player vertex shaders (zero pixel stretching), with
-//     depth-mesh fallback if no VS draws were intercepted.
+// D3D11 side of World Effects. Every world draw of CS2 keeps its own vertex and pixel shader and gets
+// a hull and domain shader behind the vertex shader, which subdivide the triangles and move them
+// (WorldWarpShader.h, WorldWarpDxbcMath.h). Depth pre-pass and color pass are bent alike, so occlusion,
+// soft particles, light and cut-outs stay right. Nothing is ever stretched from the finished picture.
 
-#include "WorldWarp.h"
 #include "WorldWarpMath.h"
+
 #include <d3d11.h>
+#include <string>
 
 namespace Filmmaker::WorldWarp {
+
+// Fault finding: `mirv_filmmaker worldwarp debug <name> <0|1>`.
+enum RenderFlag : uint32_t {
+	kFlagTessellate = 1u << 0, // off: strips and lists alike move only at their own corners
+	kFlagPrepass = 1u << 1,    // off: depth-only draws are dropped, color draws write depth themselves
+	kFlagExactDepth = 1u << 2, // off: EQUAL color draws test LESS_EQUAL with a small pull
+	kFlagSkybox = 1u << 3,     // off: the 3D skybox never follows the bend
+	kFlagBackfaces = 1u << 4,  // on: the back of one-sided walls is drawn too
+	kFlagPicture = 1u << 5,    // on: surfaces are painted with the world position the bend works out
+	kFlagStraight = 1u << 6,   // on: everything runs as for a bend, but the bend is zero
+};
+inline constexpr uint32_t kDefaultFlags = kFlagTessellate | kFlagPrepass | kFlagExactDepth | kFlagSkybox;
+
+// One frame's worth of World Effects, built on the engine thread and handed over with the frame's
+// other render commands. It stays in force for every pass of that frame.
+struct FrameInput {
+	bool bend = false;       // world and sky describe a bend
+	bool skyFollows = false; // the 3D skybox is bent too (sky is valid)
+	uint32_t flags = kDefaultFlags;
+	WarpConstants world, sky;
+	float worldToClip[16] = {}; // row-major, the engine's own matrix of this frame (probe)
+};
 
 void BeginDevice(ID3D11Device* device);
 void EndDevice();
 
-// True on the current thread while WorldWarp is creating its own patched VS (skip recursion in
-// New_CreateVertexShader).
-bool CreatingShader();
+// Any thread: starts the background worker (shader compile and patching). Nothing on the game's
+// threads waits for it; the picture stays normal until everything the scene draws is ready.
+void EnsureWorker();
 
-// Called from New_CreateVertexShader (any thread) to inspect & track CS2 3D world vertex shaders
-// that bind PerViewConstantBuffer_t (g_matWorldToProjection at c0, g_matProjectionToWorld at c4).
+// True on this thread while World Effects creates its own vertex shader.
+bool CreatingShader();
+// New_CreateVertexShader, any thread: remembers the vertex shaders that transform with CS2's view.
 void NoteVertexShader(ID3D11VertexShader* shader, const void* bytecode, size_t bytes);
 
-// Called once per frame to publish the main scene viewport size & demoTime to cb13[0..6].
-void UpdateFrameConstants(ID3D11DeviceContext* immediate, double demoTime, UINT sceneW, UINT sceneH);
+// Render thread, before the frame's first draw.
+void SetFrame(const FrameInput& frame);
+bool HasFrame() noexcept;
 
-// Diagnostic counts for `mirv_filmmaker worldwarp status`.
-void GetVertexWarpStats(uint32_t& outTracked, uint32_t& outPatched, uint32_t& outLastFrameDraws);
+// One line per fact, for `mirv_filmmaker worldwarp status`.
+std::string DescribeRenderer();
 
-// Lightweight RAII draw scope placed beside SmokeAppearance::Scope on CS2's draw detours.
-// Fast 1-atomic no-op when vertex warping is OFF; swaps the active world VS to its DXBC-patched
-// variant and binds cb13[0..6] for the draw, then restores the original VS and cb13.
+// Any thread: reads the per-view constants of the next bent draws back from the graphics card and
+// logs, for each different one, where a known world point lands with them and where it should
+// (log category worldwarp.probe).
+void RequestProbe();
+
+// RAII scope around each of CS2's draw calls. A single flag test while no bend is active.
 class DrawScope {
 public:
 	DrawScope(ID3D11DeviceContext* ctx, bool enabled = true) noexcept {
-		if (enabled && WorldWarp_WantsVertexWarp())
-			Enter(ctx);
+		if (enabled && HasFrame()) Enter(ctx);
 	}
-	~DrawScope() noexcept {
-		if (m_active)
-			Exit();
+	~DrawScope() noexcept { End(); }
+	// Puts CS2's pipeline back before the scope closes, for a replay that must not be bent.
+	void End() noexcept {
+		if (m_ctx) Exit();
 	}
 	bool ShouldSkip() const noexcept { return m_skip; }
 	DrawScope(const DrawScope&) = delete;
@@ -50,25 +77,20 @@ private:
 	void Enter(ID3D11DeviceContext* ctx) noexcept;
 	void Exit() noexcept;
 
-	ID3D11DeviceContext* m_ctx = nullptr;
-	ID3D11VertexShader* m_origVs = nullptr;
-	ID3D11Buffer* m_origCb13 = nullptr;
-	ID3D11DepthStencilState* m_origDss = nullptr;
-	UINT m_origStencilRef = 0;
-	bool m_swappedDss = false;
-	bool m_active = false;
+	ID3D11DeviceContext* m_ctx = nullptr; // set while something is changed
+	ID3D11VertexShader* m_vs = nullptr;   // strip path: the game's shader and its b13
+	ID3D11Buffer* m_vsCb = nullptr;
+	ID3D11DepthStencilState* m_depth = nullptr;
+	ID3D11RasterizerState* m_raster = nullptr;
+	ID3D11PixelShader* m_ps = nullptr;    // debug picture: the game's shader and its b12, b13
+	ID3D11Buffer* m_psCb[2] = {};
+	bool m_painted = false;
+	UINT m_stencilRef = 0;
+	D3D11_PRIMITIVE_TOPOLOGY m_topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+	bool m_tessellated = false;
+	bool m_depthSwapped = false;
+	bool m_rasterSwapped = false;
 	bool m_skip = false;
 };
-
-// Called during Little Planet capture for each face (0..5: Down, Fwd, Left, Back, Right, Up).
-// Makes the six faces captured so far the planet's source; called once they share one demo time.
-void PublishCubemap(ID3D11DeviceContext* immediate);
-void CaptureCubemapFace(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
-	int faceIndex, const float* projectionMatrix);
-
-// Applies Little Planet composite (or fallback post-process mesh if 0 VS draws ran) in BeforeUi.
-bool Render(ID3D11DeviceContext* immediate, ID3D11RenderTargetView* target,
-	ID3D11DepthStencilView* depth, const float* worldToClip, const float* projection,
-	const float camera[3], float depthMin, float depthMax, double demoTime);
 
 } // namespace Filmmaker::WorldWarp

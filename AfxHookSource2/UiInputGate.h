@@ -22,8 +22,18 @@
 
 namespace Filmmaker {
 
-// WndProc thread: true while any foreign UI is believed to own input.
+// WndProc / any thread: true while any foreign UI is believed to own input.
+// Lock-free atomic checks (plus engine Con_IsVisible); never calls GetModuleHandleExW/GetProcAddress.
 bool UiInputGate_Active();
+
+// Same verdict as UiInputGate_Active(), reusing a caller-supplied console visibility result so
+// WndProc does not invoke IGameUIService::Con_IsVisible() multiple times per message.
+bool UiInputGate_ForeignUiOpen(bool consoleOpen);
+
+// Main thread, once per frame: initializes the ReShade toggle-key fallback off WndProc, tracks
+// mvm_reshade_state.addon64 load/unload via loader notifications, and refreshes the cached addon
+// overlay state only while the addon is loaded.
+void UiInputGate_MainThreadFrame();
 
 // WndProc thread: feed every WM_KEYDOWN (never consumes) so the ReShade toggle key is tracked.
 void UiInputGate_OnKeyDown(unsigned vk, long long lParam);

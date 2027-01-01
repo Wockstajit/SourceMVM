@@ -73,6 +73,7 @@ constexpr unsigned kSlots = 3;
 struct RenderState {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11ComputeShader> meter[4];
+    bool meterFailed[4]{};
     bool failed = false;
     ComPtr<ID3D11Buffer> constants, result, staging[kSlots];
     ComPtr<ID3D11UnorderedAccessView> resultUav;
@@ -126,19 +127,6 @@ bool Initialize(ID3D11Device* device) {
     g_render = RenderState{};
     g_render.device = device;
     RenderPrivateTextureScope privateTextures;
-    for (unsigned i = 0; i < 4; ++i) {
-        const std::string count = std::to_string(1u << i);
-        const D3D_SHADER_MACRO macros[]{{"MSAA_SAMPLES", count.c_str()}, {nullptr, nullptr}};
-        ComPtr<ID3DBlob> code, error;
-        if (FAILED(Environment::CompileEnvironmentShader(kMeterShader, sizeof(kMeterShader) - 1, "AutoExposureMeter", macros,
-                "Meter", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, &code, &error)) ||
-            FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_render.meter[i]))) {
-            MvmDebugLog_LinefAlways("world.autoexposure", "compile samples=%u error=%s", 1u << i,
-                error ? static_cast<const char*>(error->GetBufferPointer()) : "create failed");
-            g_render.failed = true;
-            return false;
-        }
-    }
     D3D11_BUFFER_DESC cb{};cb.ByteWidth = 16;cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     D3D11_BUFFER_DESC rb{};rb.ByteWidth = 16;rb.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
     D3D11_UNORDERED_ACCESS_VIEW_DESC uv{};uv.Format = DXGI_FORMAT_R32_FLOAT;uv.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;uv.Buffer.NumElements = 4;
@@ -149,6 +137,33 @@ bool Initialize(ID3D11Device* device) {
     for (unsigned i = 0; ok && i < kSlots; ++i) ok = SUCCEEDED(device->CreateBuffer(&sb, nullptr, &g_render.staging[i]));
     if (!ok) { g_render.failed = true; g_render.result.Reset(); }
     return ok;
+}
+
+bool EnsureMeterShader(ID3D11Device* device, unsigned shader) {
+    if (shader >= 4) return false;
+    if (g_render.meter[shader]) return true;
+    if (g_render.meterFailed[shader]) return false;
+    RenderPrivateTextureScope privateTextures;
+    const std::string count = std::to_string(1u << shader);
+    const D3D_SHADER_MACRO macros[]{{"MSAA_SAMPLES", count.c_str()}, {nullptr, nullptr}};
+    ComPtr<ID3DBlob> code, error;
+    if (FAILED(Environment::CompileEnvironmentShader(kMeterShader, sizeof(kMeterShader) - 1, "AutoExposureMeter", macros,
+            "Meter", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, &code, &error)) ||
+        FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_render.meter[shader]))) {
+        MvmDebugLog_LinefAlways("world.autoexposure", "compile samples=%u error=%s", 1u << shader,
+            error ? static_cast<const char*>(error->GetBufferPointer()) : "create failed");
+        g_render.meterFailed[shader] = true;
+        return false;
+    }
+    return true;
+}
+
+void ReleaseSceneTargets() {
+    g_render.source.Reset();
+    g_render.resolved.Reset();
+    g_render.sourceSrv.Reset();
+    g_render.sourceSamples = 1;
+    for (unsigned i = 0; i < kSlots; ++i) g_render.written[i] = false;
 }
 
 // SRV over the scene target, or over a resolved copy when the engine's target has no SRV bind.
@@ -174,7 +189,6 @@ ID3D11ShaderResourceView* SceneView(ID3D11DeviceContext* ctx, ID3D11Texture2D* s
         MvmDebugLog_LinefAlways("world.autoexposure", "scene %ux%u fmt=%d samples=%u path=%s",
             desc.Width, desc.Height, int(desc.Format), desc.SampleDesc.Count, direct ? "direct" : "resolve");
     }
-    GPU_PASS_SCOPE(ctx, "auto exposure");
     if (g_render.resolved) {
         if (desc.SampleDesc.Count > 1) ctx->ResolveSubresource(g_render.resolved.Get(), 0, scene, 0, ViewFormat(desc.Format));
         else ctx->CopyResource(g_render.resolved.Get(), scene);
@@ -184,8 +198,17 @@ ID3D11ShaderResourceView* SceneView(ID3D11DeviceContext* ctx, ID3D11Texture2D* s
 
 } // namespace
 
+void AutoExposure_EndDevice() {
+    g_render = RenderState{};
+}
+
 void AutoExposure_RenderThread(ID3D11DeviceContext* immediate) {
-    if (!immediate || !(g_enabled.load(std::memory_order_relaxed) || EnvironmentDriving())) return;
+    if (!immediate) return;
+    if (!(g_enabled.load(std::memory_order_relaxed) || EnvironmentDriving())) {
+        if (g_render.source || g_render.resolved || g_render.sourceSrv)
+            ReleaseSceneTargets();
+        return;
+    }
     ComPtr<ID3D11Device> device;immediate->GetDevice(&device);
     if (!device || !Initialize(device.Get())) return;
 
@@ -209,9 +232,11 @@ void AutoExposure_RenderThread(ID3D11DeviceContext* immediate) {
     if (!scene) return;
     // A resolved copy costs a full-screen resolve; metering every other frame is plenty.
     if ((desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 && (g_render.frame & 1)) { ++g_render.frame; return; }
+
+    GPU_PASS_SCOPE(immediate, "auto exposure");
     ID3D11ShaderResourceView* view = SceneView(immediate, scene.Get(), desc);
     unsigned shader = 0;while (shader < 4 && (1u << shader) != g_render.sourceSamples) ++shader;
-    if (!view || shader == 4) return;
+    if (!view || !EnsureMeterShader(device.Get(), shader)) return;
 
     const float size[4]{float(desc.Width), float(desc.Height), desc.Height ? float(desc.Width) / desc.Height : 1.f, 0};
     auto ctx = immediate;
@@ -243,8 +268,25 @@ void AutoExposure_RenderThread(ID3D11DeviceContext* immediate) {
 }
 
 bool AutoExposure_MainThread(float& outScale) {
-    LARGE_INTEGER now{}, frequency{};QueryPerformanceCounter(&now);QueryPerformanceFrequency(&frequency);
-    double dt = g_lastCounter.QuadPart ? double(now.QuadPart - g_lastCounter.QuadPart) / double(frequency.QuadPart) : 0;
+    const bool userEnabled = g_enabled.load(std::memory_order_relaxed);
+    const bool envActive = EnvironmentDriving();
+    if (!userEnabled && !envActive) {
+        g_lastCounter.QuadPart = 0;
+        g_lastDemoTime = -1;
+        if (std::isfinite(g_currentLog2) || g_appliedScale > 0) {
+            g_currentLog2 = NAN;
+            g_appliedScale = 0;
+            g_meterCount.store(0, std::memory_order_relaxed);
+        }
+        return false;
+    }
+    static const double invFreq = []() {
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        return frequency.QuadPart > 0 ? 1.0 / double(frequency.QuadPart) : 0.0;
+    }();
+    LARGE_INTEGER now{};QueryPerformanceCounter(&now);
+    double dt = g_lastCounter.QuadPart ? double(now.QuadPart - g_lastCounter.QuadPart) * invFreq : 0;
     g_lastCounter = now;
     // A render advances the demo by a fixed step per frame however long the frame takes to
     // capture; adapt on that clock so an export matches what playback would show.
@@ -254,7 +296,7 @@ bool AutoExposure_MainThread(float& outScale) {
     g_lastDemoTime = haveDemoTime ? demoTime : -1;
     if (dt > 0 && g_environmentFrames.load(std::memory_order_relaxed) > 0) g_environmentFrames.fetch_sub(1, std::memory_order_relaxed);
     const bool environment = EnvironmentDriving();
-    if (!environment && !g_enabled.load(std::memory_order_relaxed)) {
+    if (!environment && !userEnabled) {
         // Nobody is adapting: forget the state, and the meter with it, so the next start meters afresh.
         if (std::isfinite(g_currentLog2) || g_appliedScale > 0) { g_currentLog2 = NAN; g_appliedScale = 0; g_meterCount.store(0); }
         return false;

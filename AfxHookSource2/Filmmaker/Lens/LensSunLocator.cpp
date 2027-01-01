@@ -2,13 +2,17 @@
 
 #include "../Environment/EnvironmentShaderCompiler.h"
 #include "../Debug/MvmDebugLog.h"
+#include "../Render/RenderPrivateTextureScope.h"
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstring>
+#include <future>
+#include <mutex>
 #include <unordered_map>
 
 using Microsoft::WRL::ComPtr;
@@ -35,8 +39,52 @@ float4 LocatePS(float4 position : SV_Position) : SV_Target {
 
 std::atomic<bool> s_wanted{ false };
 std::atomic<unsigned> s_located{ 0 };
+std::atomic<bool> s_hasGpu{ false };
+std::atomic<DWORD> s_renderThreadId{ 0 };
 // Discs drawn into the target since it was last cleared (LensSunLocator_EndFrame).
 bool s_dirty = false;
+
+// LocatePS is compiled once off the render thread so toggling flare.sun never hitches D3D11.
+std::mutex s_compileMutex;
+std::future<ComPtr<ID3DBlob>> s_compileFuture;
+ComPtr<ID3DBlob> s_psBlob;
+bool s_compileStarted = false;
+bool s_compileFailed = false;
+
+ComPtr<ID3DBlob> CompileLocateShader() {
+	ComPtr<ID3DBlob> code, errors;
+	if (FAILED(Environment::CompileEnvironmentShader(kSource, sizeof(kSource) - 1, "LensSunLocator", nullptr, "LocatePS",
+		"ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, &code, &errors))) {
+		MvmDebugLog_LinefAlways("lens.sun", "locator shader failed: %s", errors ? (const char*)errors->GetBufferPointer() : "");
+		return nullptr;
+	}
+	return code;
+}
+
+void StartCompileAsync() {
+	std::lock_guard<std::mutex> lock(s_compileMutex);
+	if (s_compileStarted || s_psBlob || s_compileFailed) return;
+	s_compileStarted = true;
+	s_compileFuture = std::async(std::launch::async, CompileLocateShader);
+}
+
+bool PollCompiledBlob(ComPtr<ID3DBlob>& out, bool& failed) {
+	std::lock_guard<std::mutex> lock(s_compileMutex);
+	failed = s_compileFailed;
+	if (s_psBlob) { out = s_psBlob; return true; }
+	if (s_compileFailed) return false;
+	if (!s_compileStarted) {
+		s_compileStarted = true;
+		s_compileFuture = std::async(std::launch::async, CompileLocateShader);
+		return false;
+	}
+	if (!s_compileFuture.valid() || s_compileFuture.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+		return false;
+	s_psBlob = s_compileFuture.get();
+	if (!s_psBlob) { s_compileFailed = true; failed = true; return false; }
+	out = s_psBlob;
+	return true;
+}
 
 struct State {
 	ComPtr<ID3D11Device> device;
@@ -77,12 +125,20 @@ bool IsEffectShader(ID3D11PixelShader* ps) {
 }
 
 bool Ready(ID3D11DeviceContext* ctx) {
+	s_renderThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
 	if (s.rtv) return true;
 	if (s.failed) return false;
+	ComPtr<ID3DBlob> code;
+	bool compileFailed = false;
+	if (!PollCompiledBlob(code, compileFailed)) {
+		if (compileFailed) s.failed = true;
+		return false;
+	}
 	s.failed = true; // one attempt per device; cleared by EndDevice
 	ComPtr<ID3D11Device> device;
 	ctx->GetDevice(&device);
 	if (!device) return false;
+	RenderPrivateTextureScope priv;
 	// A float target that blends and builds its own mips; 32-bit keeps the tiny disc mean exact.
 	DXGI_FORMAT format = DXGI_FORMAT_R32G32B32A32_FLOAT;
 	const UINT needed = D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_BLENDABLE | D3D11_FORMAT_SUPPORT_MIP_AUTOGEN;
@@ -101,12 +157,6 @@ bool Ready(ID3D11DeviceContext* ctx) {
 	rd.Format = format; rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D; rd.Texture2D.MipSlice = 0;
 	if (FAILED(device->CreateRenderTargetView(texture.Get(), &rd, &rtv))) return false;
 	if (FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &srv))) return false;
-	ComPtr<ID3DBlob> code, errors;
-	if (FAILED(Environment::CompileEnvironmentShader(kSource, sizeof(kSource) - 1, "LensSunLocator", nullptr, "LocatePS",
-		"ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, &code, &errors))) {
-		MvmDebugLog_LinefAlways("lens.sun", "locator shader failed: %s", errors ? (const char*)errors->GetBufferPointer() : "");
-		return false;
-	}
 	ComPtr<ID3D11PixelShader> ps;
 	if (FAILED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &ps))) return false;
 	D3D11_RASTERIZER_DESC r{};
@@ -130,8 +180,18 @@ bool Ready(ID3D11DeviceContext* ctx) {
 	ctx->ClearRenderTargetView(rtv.Get(), zero);
 	s.device = device; s.texture = texture; s.rtv = rtv; s.srv = srv; s.ps = ps;
 	s.raster = raster; s.blend = blend; s.noDepth = noDepth; s.failed = false;
+	s_hasGpu.store(true, std::memory_order_release);
 	MvmDebugLog_LinefAlways("lens.sun", "locator ready %ux%u format=%d", kWidth, kHeight, (int)format);
 	return true;
+}
+
+void ReleaseGpuOnRenderThread() {
+	s.device.Reset(); s.texture.Reset(); s.rtv.Reset(); s.srv.Reset(); s.ps.Reset();
+	s.raster.Reset(); s.blend.Reset(); s.noDepth.Reset();
+	s.effectShaders.clear();
+	s.failed = false;
+	s_dirty = false;
+	s_hasGpu.store(false, std::memory_order_relaxed);
 }
 
 // What can be the sun disc: a csgo_effects draw of a handful of vertices (a quad or a triangle, one
@@ -143,6 +203,13 @@ bool Candidate(ID3D11DeviceContext* ctx, const LensSunDraw& draw) {
 	ComPtr<ID3D11PixelShader> ps;
 	ctx->PSGetShader(&ps, nullptr, nullptr);
 	if (!IsEffectShader(ps.Get())) return false;
+	// LocatePS discards whenever PS CB0 is smaller than 7 float4s (effectConstants[6].w at byte 108).
+	ComPtr<ID3D11Buffer> cb0;
+	ctx->PSGetConstantBuffers(0, 1, &cb0);
+	if (!cb0) return false;
+	D3D11_BUFFER_DESC cbDesc{};
+	cb0->GetDesc(&cbDesc);
+	if (cbDesc.ByteWidth < 7u * 16u) return false;
 	if (MvmDebugLog_Active()) {
 		ComPtr<ID3D11Buffer> ib, vb;
 		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -173,8 +240,18 @@ bool Candidate(ID3D11DeviceContext* ctx, const LensSunDraw& draw) {
 
 } // namespace
 
-void LensSunLocator_SetWanted(bool wanted) { s_wanted.store(wanted, std::memory_order_relaxed); }
-bool LensSunLocator_Wanted() { return s_wanted.load(std::memory_order_relaxed); }
+void LensSunLocator_SetWanted(bool wanted) {
+	s_wanted.store(wanted, std::memory_order_relaxed);
+	if (wanted) StartCompileAsync();
+}
+bool LensSunLocator_Wanted() {
+	if (s_wanted.load(std::memory_order_relaxed)) return true;
+	if (s_hasGpu.load(std::memory_order_acquire) &&
+		GetCurrentThreadId() == s_renderThreadId.load(std::memory_order_relaxed)) {
+		ReleaseGpuOnRenderThread();
+	}
+	return false;
+}
 
 void LensSunLocator_AfterDraw(ID3D11DeviceContext* ctx, const LensSunDraw& draw,
 	void (*redraw)(ID3D11DeviceContext*, const LensSunDraw&)) {
@@ -249,10 +326,15 @@ void LensSunLocator_EndFrame(ID3D11DeviceContext* immediate) {
 unsigned LensSunLocator_TakeDrawCount() { return s_located.exchange(0, std::memory_order_relaxed); }
 
 void LensSunLocator_EndDevice() {
-	s.device.Reset(); s.texture.Reset(); s.rtv.Reset(); s.srv.Reset(); s.ps.Reset();
-	s.raster.Reset(); s.blend.Reset(); s.noDepth.Reset();
-	s.effectShaders.clear();
-	s.failed = false;
+	{
+		// Drain any in-flight LocatePS compile before teardown so static destruction never waits under loader lock.
+		std::lock_guard<std::mutex> lock(s_compileMutex);
+		if (s_compileFuture.valid()) {
+			s_psBlob = s_compileFuture.get();
+			if (!s_psBlob) s_compileFailed = true;
+		}
+	}
+	ReleaseGpuOnRenderThread();
 }
 
 } // namespace Filmmaker

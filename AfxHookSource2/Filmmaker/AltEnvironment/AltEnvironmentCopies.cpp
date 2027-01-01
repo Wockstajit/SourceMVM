@@ -11,6 +11,7 @@
 #include <Windows.h>
 
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 
@@ -88,11 +89,18 @@ void DeleteCopy(const std::wstring& copy) {
 
 namespace Copies {
 
-bool SameFile(std::wstring a, std::wstring b) {
-	if (a.empty() || b.empty()) return false;
-	for (auto& c : a) if (c == L'/') c = L'\\';
-	for (auto& c : b) if (c == L'/') c = L'\\';
-	return _wcsicmp(a.c_str(), b.c_str()) == 0;
+bool SameFile(const std::wstring& a, const std::wstring& b) {
+	if (a.empty() || a.size() != b.size()) return false;
+	for (size_t i = 0; i < a.size(); ++i) {
+		wchar_t ca = a[i] == L'/' ? L'\\' : a[i];
+		wchar_t cb = b[i] == L'/' ? L'\\' : b[i];
+		if (ca == cb) continue;
+		if (ca >= L'A' && ca <= L'Z') ca = wchar_t(ca + (L'a' - L'A'));
+		if (cb >= L'A' && cb <= L'Z') cb = wchar_t(cb + (L'a' - L'A'));
+		if (ca == cb) continue;
+		if (std::towlower(ca) != std::towlower(cb)) return false;
+	}
+	return true;
 }
 
 std::wstring SlotPath(const std::wstring& original, int slot, bool forSave) {

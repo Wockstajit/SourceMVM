@@ -976,6 +976,7 @@
       var eg = st.eggs;
       if (b === 'cancel') {
         eg.vegasCancelledThrough = eg.vegas;
+        eg.hintCancelledThrough = eg.hint.id;
         eg.egirl = false; eg.disco = false; eg.wes.on = false;
         eg.clippy.show = false;
         return true;
@@ -1004,9 +1005,24 @@
       }
       if (b === 'vegas') { eg.vegas++; return true; }
       if (b === 'clippy') {
-        if (c === 'show' || c === undefined) { eg.clippy = { id: eg.clippy.id + 1, show: true }; return true; }
-        eg.clippy = { id: eg.clippy.id, show: false };
-        if (c === 'yes' || c === 'absolutely' || c === 'bass') eg.egirl = true;
+        // Three of kClippyLines (EasterEggs.cpp): the usual one, the longest one, the shortest one.
+        var lines = [
+          { title: "It looks like you're making a frag movie!", body: 'Would you like help with that?',
+            aside: "(you've been real quiet. you good?)", answers: ['Yes|yes', 'Absolutely|absolutely', 'Drop the bass|bass'] },
+          { title: 'Psst.', body: "Some words work in the console that shouldn't.",
+            aside: "(i didn't tell you that.)", answers: ['Which ones?|ok', 'Say a soft one|yes'] },
+          { title: "I've been here the whole time.", body: 'Just so you know.',
+            aside: "(that's not creepy. i'm office supplies.)", answers: ['...ok|ok'] }
+        ];
+        if (c === 'show' || c === undefined) {
+          var said = lines[(+d || 0) % lines.length];
+          eg.clippy = { id: eg.clippy.id + 1, show: true, title: said.title, body: said.body, aside: said.aside, answers: said.answers };
+          return true;
+        }
+        eg.clippy = Object.assign({}, eg.clippy, { show: false });
+        if (c === 'yes') eg.egirl = true;
+        if (c === 'bass') eg.disco = true;
+        if (c === 'absolutely') eg.bay++;
         return true;
       }
       return true;
@@ -1015,22 +1031,28 @@
     // buttons drive it; the words and the step count live in the panel script.
     if (a === 'onboarding') {
       var ob = st.onboarding, sub = b || 'open';
-      if (sub === 'open' || sub === 'on' || sub === 'show') { ob.on = true; ob.closed = false; ob.rev++; return true; }
-      if (sub === 'restart') { ob.on = true; ob.closed = false; ob.route = ''; ob.step = 0; ob.rev++; return true; }
-      if (sub === 'close' || sub === 'exit') { if (ob.on) { ob.closed = true; ob.rev++; } return true; }
-      if (sub === 'resume') { ob.on = true; ob.closed = false; ob.rev++; return true; }
-      if (sub === 'off' || sub === 'hide') { ob.on = false; ob.closed = false; ob.rev++; return true; }
+      if (sub === 'open' || sub === 'on' || sub === 'show') { ob.on = true; ob.bye = false; ob.rev++; return true; }
+      if (sub === 'restart') { ob.on = true; ob.bye = false; ob.route = ''; ob.step = 0; ob.rev++; return true; }
+      if (sub === 'off') {
+        // He says goodbye first (Onboarding.cpp, kGoodbyeMs).
+        if (!ob.on || ob.bye) return true;
+        ob.bye = true; ob.rev++;
+        var left = ob.rev;
+        setTimeout(function () { if (ob.bye && ob.rev === left) { ob.on = false; ob.bye = false; ob.rev++; } }, 2600);
+        return true;
+      }
+      if (sub === 'finished' || sub === 'reset') return true; // only what C++ remembers
       if (sub === 'pos') {
         if (c === 'reset') { ob.px = -1; ob.py = -1; return true; }
         var fx = parseFloat(c), fy = parseFloat(d);
         if (fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1) { ob.px = fx; ob.py = fy; } else warn('onboarding pos <x 0..1> <y 0..1> | pos reset');
         return true;
       }
-      if (sub === 'chatter' || sub === 'voice') { ob.voice = (c === undefined || c === 'toggle') ? !ob.voice : (c === 'on' || c === '1'); return true; }
+      if (sub === 'chatter') { ob.voice = (c === undefined || c === 'toggle') ? !ob.voice : (c === 'on' || c === '1'); return true; }
       if (sub === 'go') {
         var step = parseInt(d, 10);
-        if (['cs2', 'app', 'more', 'render', 'keys', 'graph', 'path', 'recoil', 'fov', 'config'].indexOf(c) < 0 || !(step >= 0 && step <= 99)) { warn('onboarding go <route> <step 0..99>'); return true; }
-        ob.on = true; ob.closed = false; ob.route = c; ob.step = step; ob.rev++; return true;
+        if (c !== 'tour' || !(step >= 0 && step <= 99)) { warn('onboarding go tour <step 0..99>'); return true; }
+        ob.on = true; ob.bye = false; ob.route = c; ob.step = step; ob.rev++; return true;
       }
       return true;
     }

@@ -95,10 +95,12 @@ bool COutImageStreamImpl::CreateCapturePath(const char* fileExtension, std::wstr
 	if (!m_SucceededCreatePath)
 		return false;
 
-	std::wostringstream os;
-	os << m_Path << L"\\" << std::setfill(L'0') << std::setw(5) << m_FrameNumber << std::setw(0) << fileExtension;
-
-	outPath = os.str();
+	wchar_t tail[64];
+	swprintf_s(tail, L"\\%05zu%hs", m_FrameNumber, fileExtension ? fileExtension : "");
+	outPath.clear();
+	outPath.reserve(m_Path.size() + wcslen(tail));
+	outPath.append(m_Path);
+	outPath.append(tail);
 
 	++m_FrameNumber;
 
@@ -376,12 +378,19 @@ COutFFMPEGVideoStreamImpl::COutFFMPEGVideoStreamImpl(const CImageFormat& imageFo
 		stdInPipeNameStream << "\\\\.\\pipe\\AfxHookSource_FFMPEG_In_" << GetCurrentProcessId() << "_" << (void*)this;
 		std::string stdInPipeName(stdInPipeNameStream.str());
 
+		// Size STDIN pipe to hold ~2 uncompressed frames (clamped 4..32 MiB) so multi-megabyte
+		// 1080p/4K frames don't fragment into dozens of 1 MiB kernel round-trips per frame.
+		const size_t frameBytes = imageFormat.Bytes;
+		const size_t desiredPipe = frameBytes > 0 ? frameBytes * 2 : (16u << 20);
+		const DWORD stdinPipeSize = static_cast<DWORD>(
+			desiredPipe < (4u << 20) ? (4u << 20) : (desiredPipe > (32u << 20) ? (32u << 20) : desiredPipe));
+
 		if (TRUE != AfxOutFFMPEGVideoStream_CreatePipe(
 			stdInPipeName.c_str(),
 			&m_hChildStd_IN_Rd,
 			&m_hChildStd_IN_Wr,
 			&saAttr,
-			1024 * 1024,
+			stdinPipeSize,
 			20 * 1000,
 			0, FILE_FLAG_OVERLAPPED))
 		{
@@ -548,16 +557,18 @@ bool COutFFMPEGVideoStreamImpl::WriteBuffer(const unsigned char* pBuffer)
 
 	//DWORD lastTickCount = GetTickCount();
 
-	DWORD length = (DWORD)m_ImageFormat.Bytes;
-	DWORD srcStride = m_ImageFormat.GetPixelStride();
-	DWORD batchLength = (DWORD)(srcStride * m_ImageFormat.Width);
-	if (batchLength == m_ImageFormat.GetLineStride()) batchLength *= (DWORD)m_ImageFormat.Height;
+	const DWORD rowBytes = (DWORD)(m_ImageFormat.GetPixelStride() * m_ImageFormat.Width);
+	const size_t lineStride = m_ImageFormat.GetLineStride();
+	const bool packed = (rowBytes == lineStride);
+	const DWORD batchLength = packed ? (DWORD)(rowBytes * (size_t)m_ImageFormat.Height) : rowBytes;
+	const size_t advance = packed ? (size_t)batchLength : lineStride;
+	size_t remainingBatches = packed ? 1 : (size_t)m_ImageFormat.Height;
 
-	while (0 < length) {
+	while (0 < remainingBatches) {
 
 		if (WriteFile(m_hChildStd_IN_Wr, (LPCVOID)pBuffer, batchLength, NULL, &m_OverlappedStdin)) {
-			length -= batchLength;
-			pBuffer += batchLength;
+			--remainingBatches;
+			pBuffer += advance;
 			continue;
 		}
 
@@ -589,14 +600,14 @@ bool COutFFMPEGVideoStreamImpl::WriteBuffer(const unsigned char* pBuffer)
 			}
 		}
 
-		DWORD bytesWritten;
-		if (!GetOverlappedResult(m_hChildStd_IN_Wr, &m_OverlappedStdin, &bytesWritten, FALSE) || bytesWritten != length) {
+		DWORD bytesWritten = 0;
+		if (!GetOverlappedResult(m_hChildStd_IN_Wr, &m_OverlappedStdin, &bytesWritten, FALSE) || bytesWritten != batchLength) {
 			Close();
 			return false;
 		}
 
-		length -= batchLength;
-		pBuffer += batchLength;
+		--remainingBatches;
+		pBuffer += advance;
 	}
 
 	return true;
@@ -611,7 +622,7 @@ bool COutFFMPEGVideoStreamImpl::HandleOutAndErr(DWORD processWaitTimeOut)
 {
 	if (!m_Okay) return false;
 
-	CHAR chBuf[251];
+	CHAR chBuf[1025];
 	DWORD bytesAvail;
 
 	if (PeekNamedPipe(m_hChildStd_ERR_Rd, NULL, 0, NULL, &bytesAvail, NULL))
@@ -619,7 +630,7 @@ bool COutFFMPEGVideoStreamImpl::HandleOutAndErr(DWORD processWaitTimeOut)
 		while (0 < bytesAvail)
 		{
 			DWORD dwBytesRead;
-			if (ReadFile(m_hChildStd_ERR_Rd, chBuf, min(bytesAvail, 250), &dwBytesRead, NULL))
+			if (ReadFile(m_hChildStd_ERR_Rd, chBuf, min(bytesAvail, (DWORD)(sizeof(chBuf) - 1)), &dwBytesRead, NULL))
 			{
 				chBuf[dwBytesRead] = 0;
 				FfmpegErrorTail_Append(chBuf);
@@ -644,7 +655,7 @@ bool COutFFMPEGVideoStreamImpl::HandleOutAndErr(DWORD processWaitTimeOut)
 		while (0 < bytesAvail)
 		{
 			DWORD dwBytesRead;
-			if (ReadFile(m_hChildStd_OUT_Rd, chBuf, min(bytesAvail, 250), &dwBytesRead, NULL))
+			if (ReadFile(m_hChildStd_OUT_Rd, chBuf, min(bytesAvail, (DWORD)(sizeof(chBuf) - 1)), &dwBytesRead, NULL))
 			{
 				chBuf[dwBytesRead] = 0;
 				advancedfx::Message("%s", chBuf);

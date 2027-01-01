@@ -31,6 +31,8 @@ ProbeBinding SkyboxAmbientProbe(ID3D11Device* device,Vec3 low,Vec3 high,const Am
 // Lite lighting: adds the map-wide sky-over-ground reflection cube (LiteReflectionRadiance) to an
 // ambient binding, in the fields the traced capture fills. Leaves the binding as it was on failure.
 void AddLiteReflection(ID3D11Device* device,const Scene& scene,Vec3 camera,ProbeBinding& binding);
+// Releases probe/ambient/lite-reflection GPU textures without clearing cached native cluster shaders.
+void ResetProbeBindings();
 void EndProbes();
 ProbeBinding PrepareProbeGi(ID3D11Device* device,ID3D11DeviceContext* immediate,
     const std::shared_ptr<const Environment::OcclusionMesh>& world,const Scene& scene,
@@ -50,7 +52,11 @@ extern std::atomic<bool> ProbeTwoSidedVoxels;
 // Material draws consume one immutable irradiance/distance/reflection snapshot.
 void MarkVisibleProbeGi(ID3D11DeviceContext*,
     ID3D11ShaderResourceView* positions,UINT width,UINT height,uint64_t frame);
+void RequestProbeGiTeardown();
+void ServiceProbeGiTeardown();
 void EndProbeGi();
+void RequestScreenGiTeardown();
+void ServiceScreenGiTeardown();
 void EndScreenGi();
 // Current-frame depth-derived positions only. Missing depth falls back to world probes.
 ID3D11ShaderResourceView* PrepareScreenGi(ID3D11Device*,ID3D11DeviceContext*,const ProbeBinding&,

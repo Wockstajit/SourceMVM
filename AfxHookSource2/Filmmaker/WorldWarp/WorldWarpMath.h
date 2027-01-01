@@ -1,12 +1,15 @@
 #pragma once
 
 // Pure engine-free math for World Effects (WorldWarp):
-//   * Little Planet   -- 360-degree conformal stereographic projection (street/site at center,
-//                        buildings fanning radially outward with recognizable rooftops, sky rim)
+//   * Little Planet   -- the ground closes into a small ball that the player stands on
 //   * Inception       -- upward-curving city street bending overhead
 //   * Rolling Horizon -- bend the far end of a street upward or downward, flat near the subject
 //   * World Wave      -- traveling wave along an adjustable direction or radial from a scene origin
 //   * World Fold      -- lift one side of the scene around a movable 3D hinge axis
+//
+// Only the world is bent: no mode touches the camera. A bend is described by WarpConstants, built once
+// per frame on the CPU. WarpDelta and EdgeFactor below are the C++ twins of the HLSL in
+// WorldWarpShader.h: change both together.
 
 #include <algorithm>
 #include <cmath>
@@ -67,38 +70,41 @@ inline bool ModeFromToken(const char* s, Mode& out) {
 struct Vec3 {
 	float x = 0.0f, y = 0.0f, z = 0.0f;
 };
+inline Vec3 operator+(Vec3 a, Vec3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+inline Vec3 operator-(Vec3 a, Vec3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+inline Vec3 operator*(Vec3 a, float s) { return { a.x * s, a.y * s, a.z * s }; }
+inline float Dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline Vec3 Cross(Vec3 a, Vec3 b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+inline float Length(Vec3 a) { return std::sqrt(Dot(a, a)); }
 
 struct Settings {
 	Mode mode = Mode::Off;
 
-	// Little Planet (conformal stereographic 360 projection)
-	float planetScale = 1.15f;       // 0.35..3.0 -- larger brings rooftops closer & sharper
-	float planetSpin = 0.0f;         // -180..180 deg rotation around vertical nadir axis
-	float planetTilt = 0.0f;         // -45..45 deg pitch shift of pole
-	float planetConformal = 0.85f;   // 0..1 blend (1 = pure conformal stereographic, keeps facades recognizable)
-	float planetRimSoftness = 0.25f; // 0..1 outer sky rim atmospheric softness
+	// Little Planet
+	float planetRadius = 900.0f;     // 300..4000 world units
+	float planetFlatRadius = 200.0f; // 0..1500 world units kept flat on top, where the player stands
 
-	// Rolling Horizon & Inception
-	float horizonBend = 0.85f;       // -2.0 (downward drop) .. +2.0 (upward Inception curl)
-	float horizonFlatRadius = 260.0f;// 0..2000 world units kept flat around subject/origin
-	float horizonCurve = 2.0f;       // 1.2..3.0 curve exponent (2.0 = smooth parabolic roll)
+	// Rolling Horizon & Inception: the ground follows a circular arc outside the flat radius.
+	float horizonBend = 0.85f;       // -2.5 (drops away) .. +2.5 (curls up). Arc radius = 1200 / |bend|
+	float horizonFlatRadius = 260.0f;// 0..2500 world units kept flat around subject/origin
+	float horizonCurve = 2.0f;       // 1.1..3.5 how gently the bend starts ((curve - 1) * 400 units of onset)
 
 	// World Wave
-	float waveHeight = 140.0f;       // 0..600 world units vertical amplitude
-	float waveLength = 650.0f;       // 80..3000 world units per wave cycle
-	float waveSpeed = 2.5f;          // -15..15 rad/s traveling speed (synced to demo clock)
+	float waveHeight = 90.0f;        // 0..600 world units vertical amplitude
+	float waveLength = 1400.0f;      // 64..4000 world units per wave cycle
+	float waveSpeed = 1.5f;          // -20..20 rad/s traveling speed (synced to demo clock)
 	float waveDirection = 0.0f;      // 0..360 compass angle
 	bool waveRadial = false;         // false = directional plane wave, true = radial ripple from origin
-	float waveFlatRadius = 120.0f;   // 0..1000 near-camera stability radius
+	float waveFlatRadius = 300.0f;   // 0..1500 units around the camera the wave leaves alone
 
 	// World Fold
-	float foldAngle = 72.0f;         // -180..180 deg lift angle (90 = vertical wall rises horizontal overhead)
+	float foldAngle = 72.0f;         // -180..180 deg lift angle (90 = far side stands vertical)
 	float foldAxisYaw = 0.0f;        // 0..360 deg compass orientation of the hinge line
-	float foldOffset = 280.0f;       // -2000..2000 signed offset from origin along hinge normal
-	float foldSoftness = 160.0f;     // 0..800 smooth hinge bend fillet radius
+	float foldOffset = 280.0f;       // -2500..2500 signed offset from origin along hinge normal
+	float foldSoftness = 700.0f;     // 0..2000 length of ground the bend is spread over
 	bool foldFlipSide = false;       // lifts the opposite side of the hinge line
 
-	// Shared world origin (for Rolling Horizon / World Wave / World Fold)
+	// A place pinned by the user, at eye height. Off: see BendAnchor.
 	bool useSceneOrigin = false;
 	float origin[3] = { 0.0f, 0.0f, 0.0f };
 };
@@ -116,13 +122,7 @@ inline float Smoothstep(float edge0, float edge1, float x) {
 inline Settings PresetFor(Mode m) {
 	Settings s;
 	s.mode = m;
-	if (m == Mode::LittlePlanet) {
-		s.planetScale = 1.15f;
-		s.planetSpin = 0.0f;
-		s.planetTilt = 0.0f;
-		s.planetConformal = 0.85f;
-		s.planetRimSoftness = 0.25f;
-	} else if (m == Mode::Inception) {
+	if (m == Mode::Inception) {
 		s.horizonBend = 1.35f;
 		s.horizonFlatRadius = 320.0f;
 		s.horizonCurve = 2.15f;
@@ -130,181 +130,353 @@ inline Settings PresetFor(Mode m) {
 		s.horizonBend = 0.75f;
 		s.horizonFlatRadius = 300.0f;
 		s.horizonCurve = 2.0f;
-	} else if (m == Mode::WorldWave) {
-		s.waveHeight = 140.0f;
-		s.waveLength = 650.0f;
-		s.waveSpeed = 2.5f;
-		s.waveDirection = 0.0f;
-		s.waveRadial = false;
-		s.waveFlatRadius = 120.0f;
 	} else if (m == Mode::WorldFold) {
 		s.foldAngle = 78.0f;
-		s.foldAxisYaw = 0.0f;
-		s.foldOffset = 280.0f;
-		s.foldSoftness = 160.0f;
-		s.foldFlipSide = false;
 	}
 	return s;
 }
 
-// Inverse stereographic projection for Little Planet.
-// Input `ndc` is aspect-corrected screen coordinate around center (0,0), where radius ~1 sits at
-// the shorter screen edge. Output is a unit direction vector in local planet space where:
-//   (0, 0, -1) = nadir (straight down at the street / bombsite in the center)
-//   (x, y,  0) = horizon (buildings fanning outward radially 360 deg around center)
-//   (0, 0, +1) = zenith (sky wrapping around the outer rim)
-inline Vec3 LittlePlanetDirection(float nx, float ny, const Settings& s) {
-	const float r = std::sqrt(nx * nx + ny * ny);
-	const float scale = (std::max)(s.planetScale, 0.15f);
-	const float spin = s.planetSpin * kDegToRad;
-	const float phi = std::atan2(ny, nx) + spin;
-
-	// Conformal stereographic polar angle from nadir: theta = 2 * atan(r / scale).
-	// Blending slightly toward equidistant (r / scale) widens the horizon band where building
-	// faces and rooftops sit so they remain clear and recognizable near the edges.
-	const float thetaStereo = 2.0f * std::atan(r / scale);
-	const float thetaEqui = Clamp((r / scale) * (kPi * 0.5f), 0.0f, kPi);
-	const float conformal = Clamp(s.planetConformal, 0.0f, 1.0f);
-	const float theta = thetaEqui + (thetaStereo - thetaEqui) * conformal;
-
-	const float sinT = std::sin(theta);
-	const float cosT = std::cos(theta);
-	// Local vector: x = forward, y = left, z = up; theta=0 -> (0,0,-1) nadir, theta=pi -> (0,0,+1) zenith.
-	Vec3 d{ sinT * std::cos(phi), sinT * std::sin(phi), -cosT };
-
-	// Optional pole tilt around Y axis (pitch shift).
-	if (std::fabs(s.planetTilt) > 1e-4f) {
-		const float t = s.planetTilt * kDegToRad;
-		const float ct = std::cos(t), st = std::sin(t);
-		const float rx = d.x * ct + d.z * st;
-		const float rz = -d.x * st + d.z * ct;
-		d.x = rx;
-		d.z = rz;
-	}
-	const float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
-	if (len > 1e-6f) { d.x /= len; d.y /= len; d.z /= len; }
-	return d;
+// The hinge direction that lifts what a camera with this yaw looks at.
+inline float FoldYawAhead(float cameraYaw) {
+	const float yaw = std::fmod(cameraYaw - 90.0f, 360.0f);
+	return yaw < 0.0f ? yaw + 360.0f : yaw;
 }
 
-// Rolling Horizon & Inception: bends distant geometry vertically up or down while keeping a flat
-// region of radius `horizonFlatRadius` around the anchor.
-inline Vec3 DeformRollingHorizon(Vec3 p, Vec3 anchor, const Settings& s) {
-	const float dx = p.x - anchor.x;
-	const float dy = p.y - anchor.y;
-	const float d = std::sqrt(dx * dx + dy * dy);
-	const float flat = (std::max)(0.0f, s.horizonFlatRadius);
-	if (d <= flat) return p;
-	const float excess = (d - flat) / 1000.0f;
-	const float exp = Clamp(s.horizonCurve, 1.1f, 3.5f);
-	const float lift = s.horizonBend * 480.0f * std::pow(excess, exp);
-	return { p.x, p.y, p.z + lift };
+// The way from the hinge to the side that is lifted.
+inline void FoldToward(const Settings& s, float out[2]) {
+	const float yaw = s.foldAxisYaw * kDegToRad, side = s.foldFlipSide ? -1.0f : 1.0f;
+	out[0] = -std::sin(yaw) * side;
+	out[1] = std::cos(yaw) * side;
 }
 
-// World Wave: sends a rolling vertical bend across the map along `waveDirection` (or radially)
-// from `origin` with controllable height, wavelength, speed, and near-camera stability zone.
-inline Vec3 DeformWorldWave(Vec3 p, Vec3 origin, Vec3 camera, double demoTime, const Settings& s) {
-	const float dx = p.x - origin.x;
-	const float dy = p.y - origin.y;
-	const float dirRad = s.waveDirection * kDegToRad;
-	const float coord = s.waveRadial
-		? std::sqrt(dx * dx + dy * dy)
-		: (dx * std::cos(dirRad) + dy * std::sin(dirRad));
-	const float wl = (std::max)(s.waveLength, 32.0f);
-	const float phase = (2.0f * kPi * coord / wl) - s.waveSpeed * (float)demoTime;
-	const float camDx = p.x - camera.x;
-	const float camDy = p.y - camera.y;
-	const float camD = std::sqrt(camDx * camDx + camDy * camDy);
-	const float ramp = s.waveFlatRadius > 1.0f ? Smoothstep(0.0f, s.waveFlatRadius, camD) : 1.0f;
-	return { p.x, p.y, p.z + s.waveHeight * std::sin(phase) * ramp };
-}
+// ---- the bend -------------------------------------------------------------------------------------
 
-// World Fold: lifts one side of the world around a movable 3D hinge line in XY so an entire row
-// of buildings can rotate smoothly upward and overhead.
-inline Vec3 DeformWorldFold(Vec3 p, Vec3 anchor, const Settings& s) {
-	const float yaw = s.foldAxisYaw * kDegToRad;
-	// Unit tangent along hinge line and unit perpendicular pointing into the lifted half-space.
-	const float tx = std::cos(yaw);
-	const float ty = std::sin(yaw);
-	const float sideSign = s.foldFlipSide ? -1.0f : 1.0f;
-	const float nx = -ty * sideSign;
-	const float ny = tx * sideSign;
+// A standing player's eye above the ground.
+inline constexpr float kEyeHeight = 64.0f;
 
-	const float hingeX = anchor.x + nx * s.foldOffset;
-	const float hingeY = anchor.y + ny * s.foldOffset;
-	const float hingeZ = anchor.z;
+// Where a bend stands in the world: its middle, with the ground's height as z.
+//
+// The view has to feel normal, so the bend never moves because the camera looks around, bobs, jumps
+// or crouches, and the ground around the player who is being watched is never bent:
+//   - the round bends walk along under that player (far from their middle they squeeze the world
+//     sideways, which would crush a player who walks away);
+//   - the fold gives way when that player walks toward it, or the raised street would fill the view as
+//     if the camera stared at the ground, and stays put otherwise.
+// Everything else stands still in the map from the moment the effect is switched on.
+struct BendAnchor {
+	static constexpr float kCut = 256.0f; // a step this long in one frame is a jump to another place
 
-	const float relX = p.x - hingeX;
-	const float relY = p.y - hingeY;
-	const float u = relX * nx + relY * ny; // signed perpendicular distance from hinge line
-	if (u <= 0.0f) return p;
+	bool placed = false;
+	Vec3 at;
+	float seen[2] = {}; // the player's last place
+	bool saw = false;
 
-	const float fullAngle = s.foldAngle * kDegToRad;
-	const float soft = (std::max)(0.0f, s.foldSoftness);
-	const float blend = soft > 1e-3f ? Smoothstep(0.0f, soft, u) : 1.0f;
-	const float angle = fullAngle * blend;
+	static bool WalksAlong(Mode m) { return m == Mode::LittlePlanet || m == Mode::Inception || m == Mode::RollingHorizon; }
 
-	const float dz = p.z - hingeZ;
-	const float ca = std::cos(angle);
-	const float sa = std::sin(angle);
-	// Rotate (u, dz) in the vertical plane perpendicular to the hinge line.
-	const float uNew = u * ca - dz * sa;
-	const float zNew = hingeZ + u * sa + dz * ca;
-
-	const float du = uNew - u;
-	return { p.x + nx * du, p.y + ny * du, zNew };
-}
-
-inline Vec3 DeformPoint(Vec3 p, Vec3 camera, double demoTime, const Settings& s) {
-	const Vec3 anchor = s.useSceneOrigin ? Vec3{ s.origin[0], s.origin[1], s.origin[2] } : camera;
-	switch (s.mode) {
-	case Mode::Inception:
-	case Mode::RollingHorizon:
-		return DeformRollingHorizon(p, anchor, s);
-	case Mode::WorldWave:
-		return DeformWorldWave(p, anchor, camera, demoTime, s);
-	case Mode::WorldFold:
-		return DeformWorldFold(p, anchor, s);
-	default:
-		return p;
-	}
-}
-
-// Little Planet's six cubemap faces are rendered one per frame. A planet built from faces taken at
-// different demo times smears anything that moves, so a set counts only when all six share one
-// time. The capture keeps a set going while the time holds (the demo held paused for it), starts
-// over at face 0 when the time moves mid-set, and publishes the set when face 5 lands. Without a
-// demo there is no clock to hold, so a complete set publishes as it is (requireSameTime false).
-struct CubemapSetTracker {
-	static constexpr double kSameTime = 1e-6;
-	int next = 0;           // the face the next frame renders
-	double setTime = 0.0;   // the demo time of this set's face 0
-	bool started = false;
-
-	enum class Step { Capture, CaptureAndPublish, Discard };
-
-	// Called after the frame that rendered `face` at `time`. Sets `next` for the following frame.
-	Step OnFace(int face, double time, bool requireSameTime) {
-		if (face < 0 || face > 5) { next = 0; started = false; return Step::Discard; }
-		if (face == 0) {
-			started = true;
-			setTime = time;
-		} else if (!started || face != next || (requireSameTime && std::fabs(time - setTime) > kSameTime)) {
-			// The time moved, or the face order broke: what is captured so far is from another moment.
-			next = 0;
-			started = false;
-			return Step::Discard;
+	// onPlayer: the view is a player's own or follows one. floorBelow(camera) gives the floor's height
+	// and is asked only when the bend is placed.
+	template <class FloorBelow> Vec3 Update(const Settings& s, Vec3 camera, bool onPlayer, FloorBelow&& floorBelow) {
+		if (s.useSceneOrigin) {
+			placed = false;
+			return { s.origin[0], s.origin[1], s.origin[2] - kEyeHeight };
 		}
-		if (face == 5) {
-			next = 0;
-			started = false;
-			return Step::CaptureAndPublish;
+		const float dx = camera.x - seen[0], dy = camera.y - seen[1];
+		if (!placed || (onPlayer && (!saw || dx * dx + dy * dy > kCut * kCut))) {
+			at = { camera.x, camera.y, floorBelow(camera) };
+			placed = true;
+		} else if (onPlayer && WalksAlong(s.mode)) {
+			at.x = camera.x;
+			at.y = camera.y;
+		} else if (onPlayer && s.mode == Mode::WorldFold) {
+			float toward[2];
+			FoldToward(s, toward);
+			const float step = (std::max)(0.0f, (camera.x - at.x) * toward[0] + (camera.y - at.y) * toward[1]);
+			at.x += toward[0] * step;
+			at.y += toward[1] * step;
 		}
-		next = face + 1;
-		return Step::Capture;
+		if (onPlayer) {
+			seen[0] = camera.x;
+			seen[1] = camera.y;
+			saw = true;
+		}
+		return at;
 	}
-
-	// True while faces 1..5 of a set are still to come, so the demo must stay on setTime.
-	bool MidSet() const { return started && next > 0; }
 };
+
+// One draw's worth of warp, in the exact layout of cbuffer WorldWarp (b13).
+struct WarpConstants {
+	float mode = 0, ride = 0, tolerance = 0, depthPull = 0;
+	float anchor[3] = {}, ground = 0;
+	float a[4] = {};  // round (modes 2 and 3; Little Planet is drawn as 3):
+	                  //          signed curvature, flat radius, onset length, angle cap
+	                  // wave:    height, wave number, direction xy
+	                  // fold:    hinge normal xy, hinge offset, fillet length
+	float b[4] = {};  // round:   arc start x, z, angle; arc length of the cap
+	                  // wave:    radial, calm radius, ramp end, phase at the anchor
+	                  // fold:    signed curvature, 0, 0, 0
+	float camera[3] = {}, skyScale = 0; // skyScale > 0: the draw is the 3D skybox at 1/skyScale
+	float rideRow[3][4] = {};           // rotation back to the camera's own frame; w = warp shift at the camera
+	float curvature = 0, maxSegment = 0, startDistance = 0, maxFactor = 0;
+	float knee = 0, limit = 0;          // heights on the inside of the bend are squeezed below limit
+	float viewWidth = 0, viewHeight = 0; // debug picture
+};
+static_assert(sizeof(WarpConstants) == 10 * 16, "cbuffer layout");
+
+// Curvature ramps up over the first `onset` units, so the ground leaves the flat part without a
+// crease: angle = c s^2, and its two integrals (Fresnel) as short series, exact to float for the
+// angles used here (< 1.6 rad).
+inline void OnsetArc(float s, float angle, float& x, float& z) {
+	const float q = angle * angle;
+	x = s * (1.0f - q * (1.0f / 10.0f - q * (1.0f / 216.0f - q * (1.0f / 9360.0f - q * (1.0f / 685440.0f)))));
+	z = s * angle * (1.0f / 3.0f - q * (1.0f / 42.0f - q * (1.0f / 1320.0f - q * (1.0f / 75600.0f))));
+}
+
+// Heights on the inside of an arc run toward its centre and would cross over it. Up to `knee` they
+// are kept; above it they ease toward `limit`.
+inline float SqueezeHeight(float h, float knee, float limit) {
+	if (h <= knee) return h;
+	const float room = limit - knee;
+	return knee + room * (1.0f - std::exp(-(h - knee) / room));
+}
+
+// Where the view of a row-major world to clip matrix stands: clip x, y and w are all 0 there. This is
+// the camera the picture is really drawn from, shake included. False for a matrix without one.
+inline bool CameraFromWorldToClip(const float m[16], double out[3]) {
+	const float* r[3] = { m, m + 4, m + 12 };
+	const auto det = [&](int swap) {
+		double a[3][3];
+		for (int i = 0; i < 3; ++i)
+			for (int j = 0; j < 3; ++j) a[i][j] = j == swap ? -(double)r[i][3] : (double)r[i][j];
+		return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+			+ a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+	};
+	const double d = det(-1);
+	if (!(std::fabs(d) > 1e-9)) return false;
+	for (int i = 0; i < 3; ++i) {
+		out[i] = det(i) / d;
+		if (!std::isfinite(out[i])) return false;
+	}
+	return true;
+}
+
+// How far the bend moves world point p (before the camera ride).
+inline Vec3 BendDelta(const WarpConstants& c, Vec3 p) {
+	const int mode = (int)(c.mode + 0.5f);
+	const float rx = p.x - c.anchor[0], ry = p.y - c.anchor[1];
+	if (mode == 2 || mode == 3) {
+		const float d = std::sqrt(rx * rx + ry * ry);
+		const float s = d - c.a[1];
+		if (s <= 0.0f || c.a[0] == 0.0f) return {};
+		const float sign = c.a[0] < 0.0f ? -1.0f : 1.0f, k = std::fabs(c.a[0]);
+		float x, z, angle;
+		if (s < c.a[2]) {
+			angle = 0.5f * k * s * s / c.a[2];
+			OnsetArc(s, angle, x, z);
+		} else {
+			const float arc = (std::min)(s, c.b[3]) - c.a[2];
+			angle = c.b[2] + k * arc;
+			const float over = (std::max)(s - c.b[3], 0.0f);
+			x = c.b[0] + (std::sin(angle) - std::sin(c.b[2])) / k + over * std::cos(angle);
+			z = c.b[1] + (std::cos(c.b[2]) - std::cos(angle)) / k + over * std::sin(angle);
+		}
+		float h = (p.z - c.ground) * sign;
+		h += (SqueezeHeight(h, c.knee, c.limit) - h) * Smoothstep(0.0f, 0.35f, angle);
+		const float reach = (std::max)(c.a[1] + x - h * std::sin(angle), 0.0f);
+		const float scale = reach / d - 1.0f;
+		return { rx * scale, ry * scale, sign * (z + h * std::cos(angle)) - (p.z - c.ground) };
+	}
+	if (mode == 4) {
+		const float coord = c.b[0] > 0.5f ? std::sqrt(rx * rx + ry * ry) : rx * c.a[2] + ry * c.a[3];
+		const float cx = p.x - c.camera[0], cy = p.y - c.camera[1];
+		const float ramp = Smoothstep(c.b[1], c.b[2], std::sqrt(cx * cx + cy * cy));
+		return { 0.0f, 0.0f, c.a[0] * std::sin(c.a[1] * coord + c.b[3]) * ramp };
+	}
+	if (mode == 5) {
+		const float u = rx * c.a[0] + ry * c.a[1] - c.a[2];
+		if (u <= 0.0f || c.b[0] == 0.0f) return {};
+		const float sign = c.b[0] < 0.0f ? -1.0f : 1.0f, k = std::fabs(c.b[0]);
+		const float arc = (std::min)(u, c.a[3]), over = u - arc;
+		const float angle = k * arc, sn = std::sin(angle), cs = std::cos(angle);
+		const float x = sn / k + over * cs, z = (1.0f - cs) / k + over * sn;
+		const float t = u / c.a[3];
+		float h = (p.z - c.ground) * sign;
+		h += (SqueezeHeight(h, c.knee, c.limit) - h) * Smoothstep(0.0f, 0.25f, t) * Smoothstep(0.0f, 0.25f, 1.0f - t);
+		const float du = x - h * sn - u;
+		return { c.a[0] * du, c.a[1] * du, sign * (z + h * cs) - (p.z - c.ground) };
+	}
+	return {};
+}
+
+// The whole displacement of world point p, camera ride included.
+inline Vec3 WarpDelta(const WarpConstants& c, Vec3 p) {
+	const Vec3 d = BendDelta(c, p);
+	if (c.ride < 0.5f) return d;
+	const Vec3 rel{ p.x - c.camera[0], p.y - c.camera[1], p.z - c.camera[2] };
+	const Vec3 q{ rel.x + d.x - c.rideRow[0][3], rel.y + d.y - c.rideRow[1][3], rel.z + d.z - c.rideRow[2][3] };
+	const auto row = [&](int i) { return c.rideRow[i][0] * q.x + c.rideRow[i][1] * q.y + c.rideRow[i][2] * q.z; };
+	return Vec3{ row(0), row(1), row(2) } - rel;
+}
+
+// Everything the shaders need for one view.
+//   anchor: from BendAnchor.
+//   ride: the view is a player's own or follows one. A pinned bend can put that player on its bent
+//   part, where arms (never bent) would hang beside a tilted body and floor. The bent world
+//   is then turned rigidly so the ground under the camera is level and in place: the player walks the
+//   bend and looks around as on flat ground.
+inline WarpConstants BuildWarp(const Settings& s, Vec3 camera, Vec3 anchor, double demoTime, bool ride) {
+	WarpConstants c;
+	if (s.mode <= Mode::Off || s.mode >= Mode::Count) return c;
+	const bool planet = s.mode == Mode::LittlePlanet;
+	c.mode = planet ? (float)(int)Mode::RollingHorizon : (float)(int)s.mode;
+	c.camera[0] = camera.x; c.camera[1] = camera.y; c.camera[2] = camera.z;
+	c.anchor[0] = anchor.x; c.anchor[1] = anchor.y; c.anchor[2] = anchor.z + kEyeHeight;
+	c.ground = anchor.z;
+	c.tolerance = 0.0005f; // half a pixel at 1080p, as a share of the distance
+	c.maxFactor = 64.0f;
+	c.knee = c.limit = 1e9f;
+	const float away[2] = { camera.x - anchor.x, camera.y - anchor.y };
+
+	const auto bendRadius = [&](float radius) { // squeeze only where there is room to do it well
+		if (radius >= 200.0f) { c.knee = 0.5f * radius; c.limit = 0.85f * radius; }
+	};
+	if (planet || s.mode == Mode::Inception || s.mode == Mode::RollingHorizon) {
+		const float bend = std::fabs(s.horizonBend);
+		if (!planet && bend < 1e-3f) { c.mode = 0.0f; return c; }
+		const float radius = planet ? (std::max)(s.planetRadius, 300.0f) : (std::max)(1200.0f / bend, 400.0f);
+		// The planet stops short of closing: what lies farther out goes down inside it, out of sight.
+		const float cap = (planet ? 165.0f : s.mode == Mode::Inception ? 115.0f : 90.0f) * kDegToRad;
+		const float onset = planet ? 0.3f * radius : Clamp((s.horizonCurve - 1.0f) * 400.0f, 1.0f, 1.6f * cap * radius);
+		c.a[0] = (planet || s.horizonBend < 0.0f ? -1.0f : 1.0f) / radius;
+		c.a[1] = (std::max)(0.0f, planet ? s.planetFlatRadius : s.horizonFlatRadius);
+		c.a[2] = onset;
+		c.a[3] = cap;
+		c.b[2] = 0.5f * onset / radius;
+		OnsetArc(onset, c.b[2], c.b[0], c.b[1]);
+		c.b[3] = onset + (cap - c.b[2]) * radius;
+		c.curvature = 2.0f / radius;
+		c.maxSegment = 0.25f * radius;
+		c.startDistance = (std::max)(0.0f, c.a[1] - std::sqrt(away[0] * away[0] + away[1] * away[1]));
+		bendRadius(radius);
+	} else if (s.mode == Mode::WorldWave) {
+		const float length = (std::max)(s.waveLength, 64.0f);
+		const double k = 2.0 * 3.14159265358979323846 / length;
+		const float dir = s.waveDirection * kDegToRad;
+		c.a[0] = s.waveHeight; c.a[1] = (float)k;
+		c.a[2] = std::cos(dir); c.a[3] = std::sin(dir);
+		c.b[0] = s.waveRadial ? 1.0f : 0.0f;
+		c.b[1] = (std::max)(0.0f, s.waveFlatRadius);
+		c.b[2] = c.b[1] + (std::max)(0.5f * length, 1.0f);
+		// A plane wave belongs to the map, wherever the anchor is.
+		double phase = -(double)s.waveSpeed * demoTime;
+		if (!s.waveRadial)
+			phase += k * ((double)anchor.x * c.a[2] + (double)anchor.y * c.a[3]);
+		c.b[3] = (float)std::remainder(phase, 2.0 * 3.14159265358979323846);
+		const float ramp = c.b[2] - c.b[1];
+		c.curvature = std::fabs(s.waveHeight) * ((float)(k * k) + 6.0f / (ramp * ramp) + 3.0f * (float)k / ramp);
+		c.maxSegment = length / 12.0f;
+		c.startDistance = c.b[1];
+	} else {
+		const float angle = Clamp(s.foldAngle, -180.0f, 180.0f) * kDegToRad;
+		if (std::fabs(angle) < 1e-3f) { c.mode = 0.0f; return c; }
+		FoldToward(s, c.a);
+		c.a[2] = s.foldOffset;
+		c.a[3] = (std::max)(s.foldSoftness, 1.0f);
+		c.b[0] = angle / c.a[3];
+		const float radius = 1.0f / std::fabs(c.b[0]);
+		c.curvature = 1.0f / radius;
+		c.maxSegment = 0.3f * radius;
+		c.startDistance = (std::max)(0.0f, s.foldOffset - away[0] * c.a[0] - away[1] * c.a[1]);
+		bendRadius(radius);
+	}
+
+	if (ride && s.mode != Mode::WorldWave) {
+		// The bent ground's own up direction under the camera, by central differences.
+		const Vec3 foot{ camera.x, camera.y, c.ground };
+		const auto bent = [&](Vec3 p) { return p + BendDelta(c, p); };
+		const float e = 0.5f;
+		const Vec3 ex = bent({ foot.x + e, foot.y, foot.z }) - bent({ foot.x - e, foot.y, foot.z });
+		const Vec3 ey = bent({ foot.x, foot.y + e, foot.z }) - bent({ foot.x, foot.y - e, foot.z });
+		Vec3 up = Cross(ex, ey);
+		const float len = Length(up);
+		if (len > 1e-6f) up = up * (1.0f / len);
+		// On the flat part there is nothing to turn.
+		if (len > 1e-6f && (up.z < 0.999999f || Length(BendDelta(c, camera)) > 1e-3f)) {
+			// The smallest turn that takes `up` back to world up.
+			const Vec3 axis = Cross(up, { 0.0f, 0.0f, 1.0f });
+			const float cs = up.z, f = cs > -0.9999f ? 1.0f / (1.0f + cs) : 0.0f;
+			const float m[3][3] = {
+				{ cs + axis.x * axis.x * f, axis.x * axis.y * f - axis.z, axis.x * axis.z * f + axis.y },
+				{ axis.y * axis.x * f + axis.z, cs + axis.y * axis.y * f, axis.y * axis.z * f - axis.x },
+				{ axis.z * axis.x * f - axis.y, axis.z * axis.y * f + axis.x, cs + axis.z * axis.z * f } };
+			const Vec3 shift = BendDelta(c, camera);
+			const float w[3] = { shift.x, shift.y, shift.z };
+			for (int i = 0; i < 3; ++i) {
+				for (int j = 0; j < 3; ++j) c.rideRow[i][j] = m[i][j];
+				c.rideRow[i][3] = w[i];
+			}
+			c.ride = 1.0f;
+			c.startDistance = 0.0f;
+		}
+	}
+	return c;
+}
+
+// The 3D skybox stands around the map. A bend upward raises the map in front of it; a drop or a wave
+// would leave it hanging, so it has to follow.
+inline bool SkyboxFollows(const Settings& s) {
+	switch (s.mode) {
+	case Mode::LittlePlanet: return true;
+	case Mode::Inception:
+	case Mode::RollingHorizon: return s.horizonBend < 0.0f;
+	case Mode::WorldWave: return true;
+	case Mode::WorldFold: return s.foldAngle < 0.0f;
+	default: return false;
+	}
+}
+
+// ---- subdivision ----------------------------------------------------------------------------------
+
+// True when both ends of an edge lie where the bend is flat or rigid (both regions are convex), so
+// the straight edge stays straight.
+inline bool EdgeStaysStraight(const WarpConstants& c, Vec3 p, Vec3 q) {
+	const int mode = (int)(c.mode + 0.5f);
+	if (mode == 0) return true;
+	if (mode == 4) {
+		const auto calm = [&](Vec3 v) {
+			const float x = v.x - c.camera[0], y = v.y - c.camera[1];
+			return x * x + y * y <= c.b[1] * c.b[1];
+		};
+		return calm(p) && calm(q);
+	}
+	if (mode == 5) {
+		const auto along = [&](Vec3 v) { return (v.x - c.anchor[0]) * c.a[0] + (v.y - c.anchor[1]) * c.a[1] - c.a[2]; };
+		const float u = along(p), v = along(q);
+		return (u <= 0.0f && v <= 0.0f) || (u >= c.a[3] && v >= c.a[3]);
+	}
+	const auto flat = [&](Vec3 v) {
+		const float x = v.x - c.anchor[0], y = v.y - c.anchor[1];
+		return x * x + y * y <= c.a[1] * c.a[1];
+	};
+	return flat(p) && flat(q);
+}
+
+// Segments an edge needs so its bent chords stay within the tolerance. The ends are ordered first:
+// two triangles sharing the edge, whichever way round, must get the same bits or a crack opens.
+inline float EdgeFactor(const WarpConstants& c, Vec3 p, Vec3 q) {
+	if (EdgeStaysStraight(c, p, q)) return 1.0f;
+	const bool swap = p.x != q.x ? p.x > q.x : (p.y != q.y ? p.y > q.y : p.z > q.z);
+	if (swap) std::swap(p, q);
+	const Vec3 cam{ c.camera[0], c.camera[1], c.camera[2] };
+	const Vec3 e = q - p;
+	const float len = Length(e);
+	if (len < 1e-3f) return 1.0f;
+	const float t = Clamp(Dot(cam - p, e) / (len * len), 0.0f, 1.0f);
+	const float near0 = Length(p + e * t - cam);
+	const float near1 = (std::min)(Length(p + WarpDelta(c, p) - cam), Length(q + WarpDelta(c, q) - cam));
+	const float distance = (std::max)((std::min)(near0, near1), c.startDistance);
+	const float tolerance = (std::max)(0.02f, distance * c.tolerance);
+	const float n = (std::max)(len * std::sqrt(c.curvature / (8.0f * tolerance)), len / c.maxSegment);
+	return Clamp(n, 1.0f, c.maxFactor);
+}
 
 } // namespace Filmmaker::WorldWarp

@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <d3d11.h>
+#include <mutex>
 #include <windows.h>
 
 namespace Filmmaker {
@@ -18,7 +19,9 @@ namespace Filmmaker {
 namespace {
 
 std::atomic<float> s_factor{ 1.0f };
-bool s_envChecked = false;
+std::atomic<bool> s_active{ false };
+std::atomic<bool> s_envChecked{ false };
+std::once_flag s_envOnce;
 
 // The pre-scale scene size, learned from the first scene target we enlarge. Viewports are only
 // scaled when they match this, so unrelated viewports (shadow maps, UI, small utility passes)
@@ -27,16 +30,20 @@ std::atomic<unsigned> s_baseWidth{ 0 };
 std::atomic<unsigned> s_baseHeight{ 0 };
 
 void EnsureEnvOnce() {
-	if (s_envChecked) return;
-	s_envChecked = true;
-	char buf[16] = {0};
-	DWORD n = ::GetEnvironmentVariableA("MVM_RENDER_SS", buf, (DWORD)sizeof(buf));
-	if (n == 0 || n >= sizeof(buf)) return;
-	const double v = atof(buf);
-	if (v > 1.0 && v <= 4.0) {
-		s_factor.store((float)v);
-		advancedfx::Message("SOURCE:MVM: MVM_RENDER_SS=%s -- scene supersampling x%.2f is ACTIVE.\n", buf, v);
-	}
+	if (s_envChecked.load(std::memory_order_acquire)) return;
+	std::call_once(s_envOnce, []() {
+		char buf[16] = {0};
+		DWORD n = ::GetEnvironmentVariableA("MVM_RENDER_SS", buf, (DWORD)sizeof(buf));
+		if (n > 0 && n < sizeof(buf)) {
+			const double v = atof(buf);
+			if (v > 1.0 && v <= 4.0) {
+				s_factor.store((float)v, std::memory_order_relaxed);
+				s_active.store(true, std::memory_order_relaxed);
+				advancedfx::Message("SOURCE:MVM: MVM_RENDER_SS=%s -- scene supersampling x%.2f is ACTIVE.\n", buf, v);
+			}
+		}
+		s_envChecked.store(true, std::memory_order_release);
+	});
 }
 
 // Scene-chain targets: multisampled, full-size, and bound as a render target OR a depth-stencil.
@@ -90,21 +97,24 @@ bool ViewportScaleParameters(
 
 float RenderSupersample_Factor() {
 	EnsureEnvOnce();
-	return s_factor.load();
+	return s_factor.load(std::memory_order_relaxed);
 }
 
 bool RenderSupersample_Active() {
-	return RenderSupersample_Factor() > 1.001f;
+	EnsureEnvOnce();
+	return s_active.load(std::memory_order_relaxed);
 }
 
 bool RenderSupersample_TextureAdjustmentActive() {
 	if (RenderEngineSize_Factor() > 1.001f) return true;
-	return RenderSupersample_Active();
+	EnsureEnvOnce();
+	return s_active.load(std::memory_order_relaxed);
 }
 
 bool RenderSupersample_ViewportAdjustmentActive() {
 	if (RenderEngineSize_Factor() > 1.001f) return true;
-	return RenderSupersample_Active();
+	EnsureEnvOnce();
+	return s_active.load(std::memory_order_relaxed);
 }
 
 bool RenderSupersample_AdjustTextureDesc(D3D11_TEXTURE2D_DESC& desc) {
@@ -200,7 +210,8 @@ void RenderSupersample_RunCommand(int argc, advancedfx::ICommandArgs* args, cons
 	}
 	const char* v = args->ArgV(3);
 	if (0 == _stricmp(v, "off")) {
-		s_factor.store(1.0f);
+		s_factor.store(1.0f, std::memory_order_relaxed);
+		s_active.store(false, std::memory_order_relaxed);
 		advancedfx::Message("%s: supersampling off (already-created targets keep their size until "
 			"they are recreated -- restart the game for a clean state).\n", cmd);
 		return;
@@ -210,7 +221,8 @@ void RenderSupersample_RunCommand(int argc, advancedfx::ICommandArgs* args, cons
 		advancedfx::Warning("%s: factor must be between 1 and 4.\n", cmd);
 		return;
 	}
-	s_factor.store((float)f);
+	s_factor.store((float)f, std::memory_order_relaxed);
+	s_active.store(f > 1.001, std::memory_order_relaxed);
 	advancedfx::Message("%s: supersampling x%.2f. NOTE: the scene targets already exist at the old "
 		"size; this only takes effect when they are recreated. Use MVM_RENDER_SS=%s before launch "
 		"for a from-startup run.\n", cmd, f, v);

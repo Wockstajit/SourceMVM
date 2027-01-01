@@ -20,10 +20,22 @@ std::string g_status = "waiting for map data";
 } // namespace
 
 void MapCollisionGrid_Pump() {
+	const auto mesh = CollisionGeometrySnapshot();
 	if (g_pending.valid()) {
-		if (g_pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+		if (g_pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+			if (mesh != g_building) {
+				if (g_geometry || g_grid) {
+					g_geometry.reset();
+					g_grid.reset();
+					std::lock_guard<std::mutex> lock(g_snapshotLock);
+					g_snapshot = {};
+				}
+				if (!mesh) g_status = "waiting for map data";
+			}
+			return;
+		}
 		auto grid = g_pending.get();
-		if (g_building == CollisionGeometrySnapshot()) {
+		if (g_building && g_building == mesh) {
 			g_geometry = g_building;
 			g_grid = grid;
 			{
@@ -37,7 +49,6 @@ void MapCollisionGrid_Pump() {
 		}
 		g_building.reset();
 	}
-	const auto mesh = CollisionGeometrySnapshot();
 	if (mesh == g_geometry) return;
 	g_geometry.reset();
 	g_grid.reset();

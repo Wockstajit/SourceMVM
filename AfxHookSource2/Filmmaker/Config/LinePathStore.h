@@ -3,7 +3,7 @@
 // Shared helpers for line-delimited UTF-8 Windows path list stores
 // (DemoFileStore, DemoFolderStore, HiddenDemoStore).
 
-#include "../Platform/AtomicFile.h"
+#include "../Platform/AsyncDurableWriter.h"
 #include "../Platform/TextEncoding.h"
 
 #include <algorithm>
@@ -54,13 +54,11 @@ inline void LoadLinePaths(const std::wstring& filePath, std::vector<std::wstring
 }
 
 inline bool SaveLinePaths(const std::wstring& filePath, const std::vector<std::wstring>& paths) {
-	const std::filesystem::path file(filePath);
-	std::error_code ec;
-	std::filesystem::create_directories(file.parent_path(), ec);
 	std::ostringstream out;
 	for (const auto& path : paths)
 		out << WideToUtf8(path) << "\n";
-	return WriteFileAtomic(file.wstring(), out.str()) == ERROR_SUCCESS;
+	AsyncDurableWriter_Enqueue(filePath, out.str(), /*createParentDirs=*/true);
+	return true;
 }
 
 } // namespace Filmmaker

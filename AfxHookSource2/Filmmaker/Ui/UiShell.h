@@ -48,6 +48,7 @@ struct ShellState {
 	// Transient (not saved)
 	char search[160] = {};
 	bool focusSearch = false;
+	int timelineKeys = 0;                    // the keys the timeline takes this frame (UiTimeline.h TimelineTakesKey)
 
 	unsigned revision = 0;                   // bumped by every change worth saving
 	void Touch() { ++revision; }
@@ -82,6 +83,7 @@ private:
 	// The parts both layouts share.
 	void Search(PanelCtx& c, const Rect& field, const char* hint);
 	void DisplayPopup(PanelCtx& c, const Rect& anchor);
+	void PresetsPopup(PanelCtx& c, const Rect& anchor);
 	void Keys(PanelCtx& c);
 	void DrawHuds(PanelCtx& c);
 
@@ -95,6 +97,13 @@ private:
 	float m_listH = 0.0f;
 	float m_deckH = 0.0f;         // the test layout's takes card body
 	int m_searchPick = 0;
+	bool m_searchTyping = false;  // the search field had the keyboard last frame
+	Workspace m_beforeRender = Workspace::Camera; // where Esc goes back to from Render
+	// The config presets popup: the name being typed, and the preset whose Load or Delete waits for a yes.
+	char m_presetName[49] = {};
+	std::string m_presetAsk;
+	bool m_presetAskDelete = false;
+	float m_presetsH = 0.0f;      // its content height, measured last frame
 };
 
 } // namespace Ui

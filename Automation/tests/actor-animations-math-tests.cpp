@@ -719,6 +719,10 @@ int main() {
 	cues.push_back(c2);
 	auto sCross = EvaluateCues(lib, cues, 1.1); // halfway through c2 blendIn
 	Check(sCross.active && sCross.weight > 0.9f, "crossfade keeps full blended weight");
+	const std::vector<Cue> unsorted = {c2, c1}; // the earlier cue was added last
+	const auto sBack = EvaluateCues(lib, unsorted, 1.1);
+	Check(sBack.active && std::fabs(sBack.weight - sCross.weight) < 1e-4f && std::fabs(sBack.pelvisDelta[2] - sCross.pelvisDelta[2]) < 1e-3f,
+	      "cues added out of order cross-fade the same");
 
 	// 4. Companion sequence round-trip
 	CompanionSequence seq;

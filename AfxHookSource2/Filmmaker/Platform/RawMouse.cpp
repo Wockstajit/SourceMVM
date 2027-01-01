@@ -12,9 +12,11 @@
 namespace Filmmaker {
 namespace {
 
-std::atomic<long long> g_totalX{ 0 }, g_totalY{ 0 };
-std::atomic<HWND> g_wnd{ nullptr };
+alignas(64) std::atomic<long long> g_totalX{ 0 };
+alignas(64) std::atomic<long long> g_totalY{ 0 };
+alignas(64) std::atomic<HWND> g_wnd{ nullptr };
 std::atomic<int> g_state{ 0 };
+std::atomic<unsigned> g_ownersAtomic{ 0 };
 std::mutex g_claimMx;
 unsigned g_owners = 0;
 RAWINPUTDEVICE g_saved{}; bool g_haveSaved = false; // touched only on the sink thread
@@ -27,8 +29,8 @@ LRESULT CALLBACK SinkProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 		if (GetRawInputData((HRAWINPUT)l, RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1) {
 			const RAWINPUT* ri = (const RAWINPUT*)buf;
 			if (ri->header.dwType == RIM_TYPEMOUSE && !(ri->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
-				g_totalX.fetch_add(ri->data.mouse.lLastX);
-				g_totalY.fetch_add(ri->data.mouse.lLastY);
+				g_totalX.fetch_add(ri->data.mouse.lLastX, std::memory_order_relaxed);
+				g_totalY.fetch_add(ri->data.mouse.lLastY, std::memory_order_relaxed);
 			}
 		}
 		return DefWindowProcW(h, m, w, l);
@@ -84,18 +86,31 @@ HWND SinkWindow() {
 } // namespace
 
 void RawMouse_Claim(RawMouseOwner owner, bool want) {
+	// Fast lock-free exit on the common steady-state per-frame call when ownership is unchanged.
+	const unsigned cur = g_ownersAtomic.load(std::memory_order_relaxed);
+	const bool hasBit = (cur & (unsigned)owner) != 0;
+	if (hasBit == want) return;
+
 	std::lock_guard<std::mutex> lock(g_claimMx);
 	const unsigned before = g_owners;
 	const unsigned after = want ? (before | owner) : (before & ~(unsigned)owner);
-	if (!before == !after) { g_owners = after; return; }
+	if (!before == !after) {
+		g_owners = after;
+		g_ownersAtomic.store(after, std::memory_order_relaxed);
+		return;
+	}
 	HWND h = SinkWindow();
 	if (!h) return; // the sink thread is still starting: try again next frame
 	g_owners = after;
+	g_ownersAtomic.store(after, std::memory_order_relaxed);
 	PostMessageW(h, after ? kRawOn : kRawOff, 0, 0);
 }
 
-int RawMouse_State() { return g_state.load(); }
+int RawMouse_State() { return g_state.load(std::memory_order_relaxed); }
 
-void RawMouse_Totals(long long& x, long long& y) { x = g_totalX.load(); y = g_totalY.load(); }
+void RawMouse_Totals(long long& x, long long& y) {
+	x = g_totalX.load(std::memory_order_relaxed);
+	y = g_totalY.load(std::memory_order_relaxed);
+}
 
 } // namespace Filmmaker

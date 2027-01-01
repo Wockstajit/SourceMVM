@@ -26,14 +26,18 @@ struct State {
     ComPtr<ID3D11ShaderResourceView> positionsSrv,rawSrv,filteredSrv,neutral;
     ComPtr<ID3D11UnorderedAccessView> positionsUav,rawUav,filteredUav;
     ComPtr<ID3D11Texture2D> preparedDepth;
+    ComPtr<ID3D11DepthStencilView> preparedDsv;
     D3D11_TEXTURE2D_DESC depthDesc{};
     UINT width=0,height=0;
+    unsigned idleFrames=0;
+    bool coreShaderFailed=false;
+    bool prepareFailed[4]{};
     bool prepared=false,ready=false;
     bool provisional=false; // the last call answered "neutral until the prepass is done"
 } state;
 struct Row {float x,y,z,w;};
 struct Parameters {Row camera,viewport,output,tuning;Matrix clipToWorld;};
-struct SkyParameters {Matrix matrices[SkyVisibilityDirections];Row parameters;};
+struct SkyParameters {Matrix matrices[SkyVisibilityDirections];Row dirBias[SkyVisibilityDirections];Row parameters;};
 bool Compile(ID3D11Device* device,const char* entry,unsigned samples,ComPtr<ID3D11ComputeShader>& shader) {
     const std::string count=std::to_string(samples);
     const D3D_SHADER_MACRO macros[]{{"MSAA_SAMPLES",count.c_str()},{nullptr,nullptr}};
@@ -44,6 +48,13 @@ bool Compile(ID3D11Device* device,const char* entry,unsigned samples,ComPtr<ID3D
             error?static_cast<const char*>(error->GetBufferPointer()):"compiler unavailable");return false;
     }
     return SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader));
+}
+bool EnsureShaders(unsigned shader) {
+    if(state.coreShaderFailed||state.prepareFailed[shader])return false;
+    if(!state.horizon&&!Compile(state.device.Get(),"Horizon",1,state.horizon)){state.coreShaderFailed=true;return false;}
+    if(!state.filter&&!Compile(state.device.Get(),"Filter",1,state.filter)){state.coreShaderFailed=true;return false;}
+    if(!state.preparePositions[shader]&&!Compile(state.device.Get(),"PreparePositions",1u<<shader,state.preparePositions[shader])){state.prepareFailed[shader]=true;return false;}
+    return true;
 }
 bool Targets(ID3D11Texture2D* input,const D3D11_TEXTURE2D_DESC& source,UINT width,UINT height) {
     if(!state.depthRead.Prepare(state.device.Get(),input))return false;
@@ -81,9 +92,6 @@ void BeginAmbientOcclusion(ID3D11Device* device){
     D3D11_BUFFER_DESC cb{};cb.ByteWidth=sizeof(Parameters);cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
     if(FAILED(device->CreateTexture2D(&d,&initial,&texture))||
        FAILED(device->CreateShaderResourceView(texture.Get(),nullptr,&state.neutral)))return;
-    for(unsigned i=0;i<4;++i)if(!Compile(device,"PreparePositions",1u<<i,state.preparePositions[i]))return;
-    if(!Compile(device,"Horizon",1,state.horizon))return;
-    if(!Compile(device,"Filter",1,state.filter))return;
     D3D11_BUFFER_DESC sky=cb;sky.ByteWidth=sizeof(SkyParameters);
     D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
     sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.ComparisonFunc=D3D11_COMPARISON_LESS_EQUAL;sd.MaxLOD=D3D11_FLOAT32_MAX;
@@ -97,11 +105,26 @@ void AmbientOcclusionSize(UINT& width,UINT& height){
 ID3D11ShaderResourceView* AmbientOcclusionPositions(ID3D11DeviceContext* ctx,UINT& width,UINT& height){
     width=height=0;if(!ctx||!state.prepared)return nullptr;
     ComPtr<ID3D11DepthStencilView> dsv;ctx->OMGetRenderTargets(0,nullptr,&dsv);
-    ComPtr<ID3D11Resource> depth;if(dsv)dsv->GetResource(&depth);
-    if(depth.Get()!=state.preparedDepth.Get())return nullptr;
+    if(!dsv)return nullptr;
+    if(dsv.Get()!=state.preparedDsv.Get()){
+        ComPtr<ID3D11Resource> depth;dsv->GetResource(&depth);
+        if(depth.Get()!=state.preparedDepth.Get())return nullptr;
+    }
     width=state.width;height=state.height;return state.positionsSrv.Get();
 }
-void NextAmbientOcclusionFrame(){state.prepared=false;state.preparedDepth.Reset();state.provisional=false;}
+void NextAmbientOcclusionFrame(){
+    if(state.prepared){state.idleFrames=0;}
+    else if(state.positions||state.raw||state.filtered||state.depthRead.View()){
+        if(++state.idleFrames>=120){
+            state.positions.Reset();state.positionsSrv.Reset();state.positionsUav.Reset();
+            state.raw.Reset();state.rawSrv.Reset();state.rawUav.Reset();
+            state.filtered.Reset();state.filteredSrv.Reset();state.filteredUav.Reset();
+            state.depthRead=DepthReadTarget{};state.depthDesc={};state.width=state.height=0;
+            state.idleFrames=0;
+        }
+    }
+    state.prepared=false;state.preparedDepth.Reset();state.preparedDsv.Reset();state.provisional=false;
+}
 bool AmbientOcclusionProvisional(){return state.provisional;}
 ID3D11ShaderResourceView* AmbientOcclusion(ID3D11DeviceContext* immediate,Vec3 camera,
     const D3D11_VIEWPORT& vp,ID3D11Buffer* view,const Matrix& clipToWorld,float strength,const SkyVisibilityInput* sky,bool prepareForGi){
@@ -110,7 +133,9 @@ ID3D11ShaderResourceView* AmbientOcclusion(ID3D11DeviceContext* immediate,Vec3 c
     if(!state.ready||!immediate||!view||(strength<=0&&!skyEnabled&&!prepareForGi)||
        !AmbientViewport(vp.Width,vp.Height,vp.MinDepth,vp.MaxDepth))return state.neutral.Get();
     ComPtr<ID3D11DepthStencilView> dsv;immediate->OMGetRenderTargets(0,nullptr,&dsv);
-    ComPtr<ID3D11Resource> resource;if(dsv)dsv->GetResource(&resource);
+    if(!dsv)return state.neutral.Get();
+    if(state.prepared&&dsv.Get()==state.preparedDsv.Get())return state.filteredSrv.Get();
+    ComPtr<ID3D11Resource> resource;dsv->GetResource(&resource);
     ComPtr<ID3D11Texture2D> depth;if(!resource||FAILED(resource.As(&depth)))return state.neutral.Get();
     if(state.prepared)return state.preparedDepth.Get()==depth.Get()?state.filteredSrv.Get():state.neutral.Get();
     D3D11_TEXTURE2D_DESC source{};depth->GetDesc(&source);
@@ -135,6 +160,7 @@ ID3D11ShaderResourceView* AmbientOcclusion(ID3D11DeviceContext* immediate,Vec3 c
         if(od.Width>=width/2&&od.Height>=height/2&&od.Width<=source.Width&&od.Height<=source.Height&&
            od.Width*source.Height==od.Height*source.Width){width=od.Width;height=od.Height;}
     }
+    if(!EnsureShaders(shader))return state.neutral.Get();
     RenderPrivateTextureScope privateTextures;if(!Targets(depth.Get(),source,width,height))return state.neutral.Get();
     const Parameters parameters{{camera.x,camera.y,camera.z,32},{vp.TopLeftX,vp.TopLeftY,vp.Width,vp.Height},
         {float(width),float(height),vp.MinDepth,vp.MaxDepth-vp.MinDepth},{strength,reversed?1.f:0.f,0,0},clipToWorld};
@@ -142,7 +168,7 @@ ID3D11ShaderResourceView* AmbientOcclusion(ID3D11DeviceContext* immediate,Vec3 c
     // ExecuteCommandList cost a lit frame 7-15 ms of CPU, and that replay is the call ReShade's
     // d3d11 wrapper crashes in. Only the compute slots used here are saved and restored.
     auto ctx=immediate;
-    ComPtr<ID3D11ComputeShader> previousShader;ID3D11ClassInstance* previousInstances[256]{};UINT previousInstanceCount=256;
+    ComPtr<ID3D11ComputeShader> previousShader;ID3D11ClassInstance* previousInstances[256];UINT previousInstanceCount=256;
     ctx->CSGetShader(previousShader.GetAddressOf(),previousInstances,&previousInstanceCount);
     ID3D11Buffer* previousConstants[2]{};ctx->CSGetConstantBuffers(0,2,previousConstants);
     ID3D11SamplerState* previousSampler=nullptr;ctx->CSGetSamplers(0,1,&previousSampler);
@@ -152,10 +178,18 @@ ID3D11ShaderResourceView* AmbientOcclusion(ID3D11DeviceContext* immediate,Vec3 c
     ctx->UpdateSubresource(state.constants.Get(),0,nullptr,&parameters,0,0);
     // Normal offset and bias are about one sky-map texel of this map, in world units.
     SkyParameters skyParameters{};
-    if(skyEnabled){for(unsigned i=0;i<SkyVisibilityDirections;++i)skyParameters.matrices[i]=sky->matrices[i];
+    if(skyEnabled){
         const Vec3 axis{sky->matrices[0][0],sky->matrices[0][1],sky->matrices[0][2]};
         const float texel=2/((std::max)(1e-6f,std::sqrt(Dot(axis,axis)))*float(SkyVisibilitySize));
-        skyParameters.parameters={1,(std::min)(1.f,sky->strength),texel*1.5f,texel*1.5f};}
+        skyParameters.parameters={1,(std::min)(1.f,sky->strength),texel*1.5f,texel*1.5f};
+        for(unsigned i=0;i<SkyVisibilityDirections;++i){
+            skyParameters.matrices[i]=sky->matrices[i];
+            const Vec3 depthAxis{sky->matrices[i][8],sky->matrices[i][9],sky->matrices[i][10]};
+            const float len=std::sqrt(Dot(depthAxis,depthAxis));
+            const float invLen=len>1e-8f?(-1.f/len):0.f;
+            skyParameters.dirBias[i]={depthAxis.x*invLen,depthAxis.y*invLen,depthAxis.z*invLen,len*skyParameters.parameters.w};
+        }
+    }
     ctx->UpdateSubresource(state.skyConstants.Get(),0,nullptr,&skyParameters,0,0);
     auto cb=state.constants.Get();ctx->CSSetConstantBuffers(0,1,&cb);
     auto skyCb=state.skyConstants.Get();ctx->CSSetConstantBuffers(1,1,&skyCb);
@@ -183,7 +217,7 @@ ID3D11ShaderResourceView* AmbientOcclusion(ID3D11DeviceContext* immediate,Vec3 c
     for(auto* buffer:previousConstants)if(buffer)buffer->Release();
     if(previousSampler)previousSampler->Release();
     if(previousUav)previousUav->Release();
-    state.prepared=true;state.preparedDepth=depth;
+    state.prepared=true;state.preparedDepth=depth;state.preparedDsv=dsv;
     if(MvmDebugLog_Active()){
         static ULONGLONG lastView=0;const auto viewNow=GetTickCount64();if(viewNow-lastView>=3000){lastView=viewNow;
             // Diagnostic readback (throttled, debug only): the material addresses t7 through

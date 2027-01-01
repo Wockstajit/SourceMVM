@@ -52,7 +52,10 @@ std::vector<Take> Scan(std::wstring folder) {
 		const auto size = fs::file_size(manifest, ec);
 		if (ec || size == 0 || size > kMaxManifestBytes) { ec.clear(); continue; }
 		std::ifstream in(manifest, std::ios::binary);
-		std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		if (!in) continue;
+		std::string text((size_t)size, '\0');
+		in.read(text.data(), (std::streamsize)size);
+		text.resize((size_t)in.gcount());
 		Take t;
 		if (!ParseRenderTakeManifest(text, t.settings)) continue;
 		t.folderUtf8 = WideToUtf8(it->path().wstring());
@@ -67,6 +70,10 @@ std::vector<Take> Scan(std::wstring folder) {
 }
 
 std::vector<Take> g_takes;
+uint64_t g_takesGen = 0;
+uint64_t g_listedGen = ~0ull;
+std::wstring g_listedRawPlaying;
+std::vector<const Take*> g_listedCache;
 std::future<std::vector<Take>> g_scan;
 bool g_rescan = false;      // a refresh arrived while a scan was running
 std::wstring g_scannedFolder;
@@ -78,17 +85,22 @@ void StartScan() {
 	g_scan = std::async(std::launch::async, Scan, g_scannedFolder);
 }
 
-// The playing demo's takes, newest first, as published.
-std::vector<const Take*> Listed() {
-	std::vector<const Take*> out;
-	const std::wstring playing = DemoKey(PlayingDemoPath());
-	if (playing.empty()) return out;
+// The playing demo's takes, newest first, as published (cached by demo path + scan generation).
+const std::vector<const Take*>& Listed() {
+	const std::wstring rawPlaying = PlayingDemoPath();
+	if (g_listedGen == g_takesGen && rawPlaying == g_listedRawPlaying)
+		return g_listedCache;
+	g_listedGen = g_takesGen;
+	g_listedRawPlaying = rawPlaying;
+	g_listedCache.clear();
+	if (rawPlaying.empty()) return g_listedCache;
+	const std::wstring playing = DemoKey(rawPlaying);
 	for (const Take& t : g_takes) {
 		if (t.demoKey != playing) continue;
-		out.push_back(&t);
-		if ((int)out.size() >= kMaxListed) break;
+		g_listedCache.push_back(&t);
+		if ((int)g_listedCache.size() >= kMaxListed) break;
 	}
-	return out;
+	return g_listedCache;
 }
 
 std::string Quote(const std::string& s) { return "\"" + JsonBuilder::Escape(s) + "\""; }
@@ -103,6 +115,9 @@ void RenderTakeHistory_Refresh() {
 void RenderTakeHistory_PumpMainThread() {
 	if (g_scan.valid() && g_scan.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
 		g_takes = g_scan.get();
+		++g_takesGen;
+		g_listedCache.clear();
+		g_listedGen = ~0ull;
 		if (MvmDebugLog_Active())
 			MvmDebugLog_LinefAlways("render.takes", "scanned '%s': %d take(s)",
 				WideToUtf8(g_scannedFolder).c_str(), (int)g_takes.size());
@@ -114,7 +129,7 @@ void RenderTakeHistory_PumpMainThread() {
 }
 
 void RenderTakeHistory_AppendJson(std::ostringstream& o) {
-	const std::vector<const Take*> list = Listed();
+	const std::vector<const Take*>& list = Listed();
 	o << ",\"takes\":[";
 	for (size_t i = 0; i < list.size(); ++i) {
 		const RenderTakeSettings& s = list[i]->settings;
@@ -136,7 +151,7 @@ void RenderTakeHistory_AppendJson(std::ostringstream& o) {
 }
 
 bool RenderTakeHistory_Import(int index, std::string& outSummary, std::string& outError) {
-	const std::vector<const Take*> list = Listed();
+	const std::vector<const Take*>& list = Listed();
 	if (index < 0 || index >= (int)list.size()) {
 		outError = "no such take in this demo's list (run `mirv_filmmaker render takes`)";
 		return false;
@@ -159,7 +174,7 @@ bool RenderTakeHistory_Import(int index, std::string& outSummary, std::string& o
 }
 
 void RenderTakeHistory_PrintList(const char* cmd) {
-	const std::vector<const Take*> list = Listed();
+	const std::vector<const Take*>& list = Listed();
 	advancedfx::Message("%s: %d earlier take(s) of this demo in '%s'%s\n", cmd, (int)list.size(),
 		WideToUtf8(g_scannedFolder).c_str(), g_scan.valid() ? " (scanning)" : "");
 	for (size_t i = 0; i < list.size(); ++i) {

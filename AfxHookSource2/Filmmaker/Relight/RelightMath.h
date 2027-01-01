@@ -549,42 +549,73 @@ inline std::vector<unsigned> ShadowBudget(const std::vector<Light> &lights, Vec3
     std::vector<unsigned> chosen;
     if (!budget) return chosen;
     std::vector<std::pair<float, unsigned>> ranked;
+    ranked.reserve(lights.size());
+    bool hasSpecial = false;
     for (unsigned i = 0; i < lights.size(); ++i) {
         const auto &light = lights[i];
         if (!light.enabled || !light.runtimeShadows || Power(light,1)<=0 || !HasRadiance(light.color)) continue;
         const Vec3 delta{light.position.x - camera.x, light.position.y - camera.y,
                          light.position.z - camera.z};
-        const float distance = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
-        ranked.push_back({light.transient || light.sceneObject ? distance - 100000.f : distance, i});
+        const float d2 = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
+        if (light.transient || light.sceneObject) hasSpecial = true;
+        ranked.push_back({d2, i});
     }
-    std::stable_sort(ranked.begin(), ranked.end(),
-                     [](const auto &a, const auto &b) { return a.first < b.first; });
+    if (ranked.empty()) return chosen;
+    auto byDistance = [](const auto &a, const auto &b) {
+        return a.first != b.first ? a.first < b.first : a.second < b.second;
+    };
+    chosen.reserve((std::min)(size_t(budget), ranked.size()));
+    if (!hasSpecial) {
+        const size_t keep = (std::min)(size_t(budget), ranked.size());
+        if (keep < ranked.size()) std::partial_sort(ranked.begin(), ranked.begin() + keep, ranked.end(), byDistance);
+        else std::sort(ranked.begin(), ranked.end(), byDistance);
+        for (size_t i = 0; i < keep; ++i) chosen.push_back(ranked[i].second);
+        return chosen;
+    }
+    std::sort(ranked.begin(), ranked.end(), byDistance);
     // A placed light is the user's deliberate key light: gunfire must never make
     // its shadow flicker. Then every active fire gets a representative before
     // its extra patches; ungrouped flashes precede sustained patches.
     std::vector<std::pair<unsigned,unsigned>> order;
-    std::vector<int> groups;
+    order.reserve(ranked.size());
+    std::vector<std::pair<int, unsigned>> groupCounts;
     for(unsigned n=0;n<ranked.size();++n){const auto& light=lights[ranked[n].second];
         unsigned tier=light.sceneObject ? 0u : unsigned(lights.size())+2;
         if(light.transient){tier=1;if(light.transientGroup>=0){
-            tier=2+unsigned(std::count(groups.begin(),groups.end(),light.transientGroup));
-            groups.push_back(light.transientGroup);}}
+            unsigned seen = 0;
+            for (auto &entry : groupCounts) {
+                if (entry.first == light.transientGroup) { seen = entry.second++; break; }
+            }
+            if (seen == 0) {
+                bool found = false;
+                for (const auto &entry : groupCounts) if (entry.first == light.transientGroup) { found = true; break; }
+                if (!found) groupCounts.push_back({light.transientGroup, 1u});
+            }
+            tier=2+seen;}}
         order.push_back({tier,n});
     }
-    std::stable_sort(order.begin(),order.end(),[](const auto& a,const auto& b){return a.first<b.first;});
-    for(const auto& entry:order){if(chosen.size()>=budget)break;chosen.push_back(ranked[entry.second].second);}
+    const size_t keep = (std::min)(size_t(budget), order.size());
+    if (keep < order.size()) std::partial_sort(order.begin(), order.begin() + keep, order.end());
+    else std::sort(order.begin(), order.end());
+    for(size_t i=0;i<keep;++i) chosen.push_back(ranked[order[i].second].second);
     return chosen;
 }
 // Keep resident atlas slots when distances cross. Promote at most one fixture
 // per frame, only when it is substantially closer than the current occupant.
 inline std::vector<unsigned> StableShadowBudget(const std::vector<Light>& lights,Vec3 camera,
                                                 unsigned budget,const std::vector<unsigned>& previous) {
-    const auto ranked=ShadowBudget(lights,camera,unsigned(lights.size()));
+    if (!budget) return {};
+    const auto eligible = [&](unsigned index) {
+        if (index >= lights.size()) return false;
+        const auto &light = lights[index];
+        return light.enabled && light.runtimeShadows && Power(light, 1) > 0 && HasRadiance(light.color);
+    };
+    const auto ranked=ShadowBudget(lights,camera,(std::min)(unsigned(lights.size()),budget+1));
     std::vector<unsigned> chosen;
+    chosen.reserve(budget);
     // Re-evaluate transient priority each frame; residency belongs to static fixtures.
     for(auto index:ranked)if((lights[index].transient||lights[index].sceneObject)&&chosen.size()<budget)chosen.push_back(index);
-    for(auto index:previous)if(chosen.size()<budget&&index<lights.size()&&!lights[index].transient&&!lights[index].sceneObject&&
-        std::find(ranked.begin(),ranked.end(),index)!=ranked.end()&&
+    for(auto index:previous)if(chosen.size()<budget&&eligible(index)&&!lights[index].transient&&!lights[index].sceneObject&&
         std::find(chosen.begin(),chosen.end(),index)==chosen.end())chosen.push_back(index);
     for(auto index:ranked)if(chosen.size()<budget&&std::find(chosen.begin(),chosen.end(),index)==chosen.end())chosen.push_back(index);
     if(chosen.empty())return chosen;
@@ -617,19 +648,25 @@ inline Vec3 AuthoredSunAngles(Vec3 angles) {
 inline std::vector<unsigned> StaticShadowSet(const std::vector<Light> &lights,
                                              const std::vector<unsigned> &budgeted,
                                              unsigned limit) {
+    (void)budgeted;
     std::vector<unsigned> chosen;
     if (!limit) return chosen;
     std::vector<std::pair<float, unsigned>> ranked;
+    ranked.reserve(lights.size());
     for (unsigned i = 0; i < lights.size(); ++i) {
         // Reserve stable residency even while a fixture is disabled or promoted to
         // the nearby tier. Camera motion and intensity edits cannot reshuffle tiles.
         if (lights[i].lumens <= 0 || lights[i].transient || lights[i].sceneObject || !lights[i].runtimeShadows) continue;
         ranked.push_back({-lights[i].lumens, i});
     }
-    std::stable_sort(ranked.begin(), ranked.end(),
-                     [](const auto &a, const auto &b) { return a.first < b.first; });
-    if (ranked.size() > limit) ranked.resize(limit);
-    for (const auto &entry : ranked) chosen.push_back(entry.second);
+    auto byLumens = [](const auto &a, const auto &b) {
+        return a.first != b.first ? a.first < b.first : a.second < b.second;
+    };
+    const size_t keep = (std::min)(size_t(limit), ranked.size());
+    if (keep < ranked.size()) std::partial_sort(ranked.begin(), ranked.begin() + keep, ranked.end(), byLumens);
+    else std::sort(ranked.begin(), ranked.end(), byLumens);
+    chosen.reserve(keep);
+    for (size_t i = 0; i < keep; ++i) chosen.push_back(ranked[i].second);
     // Back into authored order so the tile a light occupies depends only on which lights
     // are in the set, never on the order they were ranked in.
     std::sort(chosen.begin(), chosen.end());
@@ -768,9 +805,8 @@ inline Vec3 ShadowFaceWeights(Vec3 direction) {
 
 // Cube records overlap their cull wedges; normalized shader weights blend them.
 // The compensated atlas scale still addresses the original rendered projection.
-inline LightRecord ToShadowedRecord(const Light &light, float intensity, const float *faceMatrix,
+inline LightRecord ToShadowedRecord(LightRecord record, const Light &light, const float *faceMatrix,
                                     unsigned tile) {
-    LightRecord record = ToRecord(light, intensity);
     for (unsigned i = 0; i < 16; ++i) record[i] = faceMatrix[i];
     TileRect(tile, &record[52]);
     if(!HasFixtureProjection(light)){
@@ -802,6 +838,10 @@ inline LightRecord ToShadowedRecord(const Light &light, float intensity, const f
         record[87]=HasFixtureProjection(light)?-12345.f:-12346.f;
     }
     return record;
+}
+inline LightRecord ToShadowedRecord(const Light &light, float intensity, const float *faceMatrix,
+                                    unsigned tile) {
+    return ToShadowedRecord(ToRecord(light, intensity), light, faceMatrix, tile);
 }
 
 // One record for a shadowed omni light instead of six face records. Six face records made every
@@ -856,7 +896,7 @@ inline bool ToCubeShadowRecord(const Light &light, float intensity, const float 
                 std::abs(row(1) / w - d[uv.v] / expectW) > 1e-4f) return false;
         }
     }
-    const auto face0 = ToShadowedRecord(light, intensity, faces, firstTile);
+    const auto face0 = ToShadowedRecord(record, light, faces, firstTile);
     for (unsigned i = 52; i < 56; ++i) record[i] = face0[i];
     for (unsigned i = 64; i < 68; ++i) record[i] = face0[i];
     for (unsigned i = 84; i < 88; ++i) record[i] = face0[i];
@@ -867,8 +907,10 @@ inline bool ToCubeShadowRecord(const Light &light, float intensity, const float 
     record[90] = b;
     record[91] = 0;
     for (unsigned f = 0; f < ShadowFaces; ++f) {
-        const auto face = ToShadowedRecord(light, intensity, faces + 16 * f, firstTile + f);
-        for (unsigned i = 0; i < 4; ++i) record[4 * (CubeFaceRectRow + f) + i] = face[52 + i];
+        float *dst = &record[4 * (CubeFaceRectRow + f)];
+        TileRect(firstTile + f, dst);
+        dst[2] *= ShadowFaceBlendWidth;
+        dst[3] *= ShadowFaceBlendWidth;
     }
     return true;
 }

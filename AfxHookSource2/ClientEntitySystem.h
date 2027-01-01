@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 #include <Windows.h>
 #include "../Deps/release/prop/cs2/sdk_src/public/entityhandle.h"
@@ -106,3 +107,42 @@ extern GetEntityFromIndex_t g_GetEntityFromIndex;
 extern void ** g_pEntityList;
 
 int GetHighestEntityIndex();
+
+// Lightweight handle-validated entry in the event-driven entity registry maintained by
+// CGameEntitySystem::OnAddEntity / OnRemoveEntity (main-thread only). Always resolve via
+// AfxResolveTrackedEntity() before dereferencing so removals via unhooked paths can never
+// produce a stale pointer.
+struct AfxTrackedEntity {
+    int index;
+    uint32_t handle;
+};
+
+// Resets the event-driven entity registry, per-frame spectated-player memoization caches,
+// held spectated state, and stale CAfxEntityInstanceRef entries. Called from LevelInitPreEntity
+// (main thread) and on sustained world unload.
+void ClientEntitySystem_OnLevelInit();
+
+// Main-thread read-only accessors for event-tracked entity buckets (maintained incrementally in
+// OnAddEntity / OnRemoveEntity; lazily seeded once if attached mid-level). Consumers should check
+// AfxEntityRegistry_Ready() if they need a fallback when the entity-system vtable hook did not
+// install; otherwise every bucket is complete for the active level.
+bool AfxEntityRegistry_Ready();
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_PlayerPawns();
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_PlayerControllers();
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_Weapons();
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_Projectiles(); // grenades, infernos, planted_c4
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_Ragdolls();
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_HudModels();   // client-only HudModel / ViewModel entities
+const std::vector<AfxTrackedEntity>& AfxEntityRegistry_HighEntities(); // all live tracked entities with index >= 0x4000
+
+// Highest currently active low-range entity index (< 0x4000), or -1 if none tracked.
+int AfxEntityRegistry_HighestIndex();
+
+// Monotonic counter incremented on every OnAddEntity, OnRemoveEntity, and LevelInit.
+uint64_t AfxEntityRegistry_Epoch();
+
+// Null/bounds-checked O(1) entity lookup by slot index (0..0x7FFF). Main-thread only.
+CEntityInstance* AfxGetEntityFromIndexSafe(int index);
+
+// O(1) handle-validated lookup for a tracked entry (returns nullptr if the slot changed or emptied).
+CEntityInstance* AfxResolveTrackedEntity(const AfxTrackedEntity& entry);

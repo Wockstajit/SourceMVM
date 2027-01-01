@@ -117,6 +117,13 @@ bool BowieOgViewmodel_Enabled();
 void BowieOgViewmodel_SetEnabled(bool enabled);
 void BowieOgViewmodel_RunLateFrame();
 
+// Clears cached entity/model pointers and HUD-weapon caches on level/demo transitions.
+void CosmeticModelSwap_OnLevelInit();
+
+// Collects live client-only C_CS2HudModelWeapon entities via the event-driven entity registry
+// (with a bounded cached fallback when the registry hook is unavailable). Returns count written.
+int CosmeticCollectHudModelWeapons(CEntityInstance** out, int maxOut);
+
 // Select a weapon/world entity's mesh group (legacy-vs-CS2 correction for a weapon skin override that
 // did NOT change the weapon type). Reads m_pGameSceneNode internally. No-op if mask==0.
 //

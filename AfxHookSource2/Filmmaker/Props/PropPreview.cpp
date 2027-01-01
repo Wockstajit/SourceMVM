@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 
 namespace Filmmaker {
 
@@ -91,16 +92,33 @@ unsigned char* FindPanelPawn(int& outIndex) {
 	return nullptr;
 }
 
+struct CachedMeasure {
+	Environment::Vec3 mins, maxs;
+	float size = 0.f, scale = 1.f;
+};
+std::unordered_map<std::string, CachedMeasure> g_measureCache;
+
 // The pawn's own bounds are the player hull, not the model's: a throwaway prop_dynamic of the
-// model, spawned out of sight, reports the model's real bounds.
+// model, spawned out of sight, reports the model's real bounds. Cached per model path.
 void Measure() {
 	g_measured = true;
+	if (const auto it = g_measureCache.find(g_model); it != g_measureCache.end()) {
+		g_mins = it->second.mins;
+		g_maxs = it->second.maxs;
+		g_size = it->second.size;
+		g_scale = it->second.scale;
+		return;
+	}
 	unsigned char* probe = Props::SpawnClientEntity("prop_dynamic", "mvm_prop_measure", g_model.c_str(), kMeasureAt, {}, 1.0f);
 	if (!probe) return;
 	if (Props::ClientEntityBounds(probe, g_mins, g_maxs))
 		g_size = std::max({g_maxs.x - g_mins.x, g_maxs.y - g_mins.y, g_maxs.z - g_mins.z});
 	Props::RemoveClientEntity(probe);
 	g_scale = g_size > 0.5f ? std::clamp(kFitSize / g_size, 0.002f, 20.0f) : 1.0f;
+	if (g_size > 0.5f) {
+		if (g_measureCache.size() >= 256) g_measureCache.clear();
+		g_measureCache.emplace(g_model, CachedMeasure{g_mins, g_maxs, g_size, g_scale});
+	}
 	MvmDebugLog_LinefAlways("props.preview", "measure %s mins=(%.1f %.1f %.1f) maxs=(%.1f %.1f %.1f) size=%.1f scale=%.4f",
 		g_model.c_str(), g_mins.x, g_mins.y, g_mins.z, g_maxs.x, g_maxs.y, g_maxs.z, g_size, g_scale);
 }

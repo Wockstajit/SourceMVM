@@ -9,9 +9,9 @@
 //   EasterEggHintJs.h      the rare floating hints, drawn in the workspace wordmark's
 //                          "Gen X soft club" motion-blur style (WorkspaceShellJs.h)
 //   EasterEggVegasJs.h     the Sony Vegas intervention: full-screen clip + big streaked text
-//   EasterEggClippyJs.h    the paperclip, with an Office 97 balloon
+//   EasterEggClippyJs.h    the paperclip and the page he is clipped to
 //
-// Everything here is display-only and hittest=false except Clippy's buttons, which issue
+// Everything here is display-only and hittest=false except the paperclip's buttons, which issue
 // `mirv_filmmaker egg clippy ...` console commands.
 
 namespace Filmmaker {
@@ -78,32 +78,44 @@ R"EGJS(
       return l;
     }
 
-    // Text C++ sends in English (hints, banners, Clippy's lines, chapter cards) is translated where
+    // Text C++ sends in English (hints, banners, the paperclip's lines, chapter cards) is translated where
     // it is shown: each fragment lists its lines in EGG_TEXT, keyed by the exact English. A line
     // that is not listed is shown as it arrived.
     var EGG_TEXT = {};
     function eggText(s) { var hit = EGG_TEXT[s]; return typeof hit === 'string' ? hit : (s || ''); }
 
     var st = {}, lastFrame = now(), firstRender = true;
+    var osuFrameFn = null;
 )EGJS"
 #include "EasterEggSparklesJs.h"
 #include "EasterEggWorldJs.h"
 #include "EasterEggHintJs.h"
 #include "EasterEggVegasJs.h"
 #include "EasterEggClippyJs.h"
-#include "EasterEggOsuJs.h"
 #include "EasterEggSnakeJs.h"
 R"EGJS(
     $.MvmEggs = {
+      _host: { root: root, layer: layer, lbl: lbl, cmd: cmd },
+      setOsu: function (fn) { osuFrameFn = fn; },
       render: function () {
         try { st = JSON.parse(root.GetAttributeString('state', '{}')); } catch (e) { return; }
         var t = now(), dt = Math.min(0.1, Math.max(0, t - lastFrame));
         lastFrame = t;
-        // An event that fired before this context existed (main menu -> map) is history, not news.
+        // Initialize one-shot counters from C++'s already-delivered watermark so lazy-built
+        // overlays play freshly triggered events without replaying old ones across context switches.
         if (firstRender) {
           firstRender = false;
-          hintSeen = st.hint ? st.hint.id : 0; vegasSeen = st.vegas || 0;
-          baySeen = st.bay || 0; chapterSeen = st.wes ? (st.wes.chapter || 0) : 0;
+          var seenStr = root.GetAttributeString('seen', '');
+          if (seenStr) {
+            var sp = seenStr.split(' ');
+            hintSeen = parseInt(sp[0], 10) || 0;
+            vegasSeen = parseInt(sp[1], 10) || 0;
+            baySeen = parseInt(sp[2], 10) || 0;
+            chapterSeen = parseInt(sp[3], 10) || 0;
+          } else {
+            hintSeen = st.hint ? st.hint.id : 0; vegasSeen = st.vegas || 0;
+            baySeen = st.bay || 0; chapterSeen = st.wes ? (st.wes.chapter || 0) : 0;
+          }
         }
         // A render whose capture could include UI: nothing of ours may reach the take.
         root.visible = !st.hidden;
@@ -116,7 +128,7 @@ R"EGJS(
         try { hintFrame(t, sz); } catch (e2) { $.Msg('[eggs] hint: ' + e2 + '\n'); }
         try { vegasFrame(t, sz); } catch (e3) { $.Msg('[eggs] vegas: ' + e3 + '\n'); }
         try { clippyFrame(t, sz); } catch (e4) { $.Msg('[eggs] clippy: ' + e4 + '\n'); }
-        try { osuFrame(t, dt, sz); } catch (e5) { $.Msg('[eggs] osu: ' + e5 + '\n'); }
+        if (osuFrameFn) { try { osuFrameFn(t, dt, sz); } catch (e5) { $.Msg('[eggs] osu: ' + e5 + '\n'); } }
         try { snakeFrame(t, sz); } catch (e6) { $.Msg('[eggs] snake: ' + e6 + '\n'); }
       },
       unwash: function () { setWash(false); }

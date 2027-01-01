@@ -80,6 +80,7 @@ IXAudio2SourceVoice* g_music = nullptr;
 bool g_musicPlaying = false;
 int g_popCount = 0;
 std::atomic<bool> g_loaded{ false }, g_loading{ false };
+std::atomic<uint64_t> g_loadGen{ 0 };
 std::string g_loadNote = "not loaded";
 std::mt19937 g_rng{ (unsigned)GetTickCount64() };
 
@@ -245,24 +246,62 @@ bool MakeVoices(Clip& c) {
 	return true;
 }
 
-void LoadImpl();
-// The decode thread: nothing it throws may escape (an uncaught exception ends the game).
-void Load() {
-	try { LoadImpl(); }
-	catch (...) { MvmDebugLog_LinefAlways("egg.uwu", "sound loading failed (exception)"); g_loadNote = "FAILED (exception)"; g_loaded.store(true); }
+void DestroyClipVoices(Clip& c) {
+	for (auto& v : c.voices) if (v) { v->Stop(0); v->DestroyVoice(); v = nullptr; }
+	c.next = 0;
 }
-void LoadImpl() {
+
+void ReleaseAudioLocked() {
+	if (g_music) { g_music->Stop(0); g_music->DestroyVoice(); g_music = nullptr; }
+	g_musicPlaying = false;
+	DestroyClipVoices(g_bang);
+	g_bang.pcm.clear(); g_bang.pcm.shrink_to_fit();
+	for (auto& p : g_pops) {
+		DestroyClipVoices(p);
+		p.pcm.clear(); p.pcm.shrink_to_fit();
+	}
+	g_popCount = 0;
+	g_musicPcm.clear(); g_musicPcm.shrink_to_fit();
+	g_beat.clear(); g_beat.shrink_to_fit();
+	g_bpm = 0.0;
+	if (g_master) { g_master->DestroyVoice(); g_master = nullptr; }
+	if (g_xa) { g_xa->Release(); g_xa = nullptr; }
+	g_loaded.store(false, std::memory_order_release);
+	g_loading.store(false, std::memory_order_release);
+	g_loadNote = "not loaded";
+}
+
+void LoadImpl(uint64_t gen);
+// The decode thread: nothing it throws may escape (an uncaught exception ends the game).
+void Load(uint64_t gen) {
+	try { LoadImpl(gen); }
+	catch (...) {
+		MvmDebugLog_LinefAlways("egg.uwu", "sound loading failed (exception)");
+		std::lock_guard<std::mutex> lock(g_mx);
+		if (g_loadGen.load(std::memory_order_acquire) == gen) {
+			g_loadNote = "FAILED (exception)";
+			g_loaded.store(true, std::memory_order_release);
+			g_loading.store(false, std::memory_order_release);
+		}
+	}
+}
+void LoadImpl(uint64_t gen) {
 	CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 	const fs::path dir = Dir();
 	MvmDebugLog_LinefAlways("egg.uwu", "loading sounds from %s", WideToUtf8(dir.wstring()).c_str());
 	Clip bang, pops[4];
 	const bool bangOk = Decode(dir / L"bang.mp3", bang.pcm);
+	if (g_loadGen.load(std::memory_order_acquire) != gen) return;
 	int popCount = 0;
-	for (int i = 0; i < 4; ++i)
+	for (int i = 0; i < 4; ++i) {
+		if (g_loadGen.load(std::memory_order_acquire) != gen) return;
 		if (Decode(dir / (L"pop" + std::to_wstring(i + 1) + L".mp3"), pops[popCount].pcm)) popCount++;
+	}
+	if (g_loadGen.load(std::memory_order_acquire) != gen) return;
 	std::vector<int16_t> music;
 	const bool musicOk = Decode(dir / L"music.mp3", music, 2);
 	std::lock_guard<std::mutex> lock(g_mx);
+	if (g_loadGen.load(std::memory_order_acquire) != gen) return;
 	if (!g_xa) {
 		if (FAILED(XAudio2Create(&g_xa, 0, XAUDIO2_DEFAULT_PROCESSOR))) g_xa = nullptr;
 		else if (FAILED(g_xa->CreateMasteringVoice(&g_master))) { g_xa->Release(); g_xa = nullptr; }
@@ -296,7 +335,8 @@ void LoadImpl() {
 		bangOk ? "ok" : "MISSING", popCount, g_music ? "ok" : "MISSING", g_bpm, g_masterChannels);
 	g_loadNote = note;
 	MvmDebugLog_LinefAlways("egg.uwu", "sounds %s", note);
-	g_loaded.store(true);
+	g_loaded.store(true, std::memory_order_release);
+	g_loading.store(false, std::memory_order_release);
 }
 
 // One clip at world position `src` (null: centred at full volume).
@@ -342,6 +382,8 @@ std::string ReadBool(const char* name, const char* fallback) {
 
 void EasterEggUwu_RunFrame() {
 	const bool on = EasterEgg_Active(EasterEgg::EGirl);
+	if (!on && !g_wasOn && !g_musicPlaying && g_pulse.load(std::memory_order_relaxed) == 0.0)
+		return;
 	if (on != g_wasOn) {
 		g_wasOn = on;
 		if (on) {
@@ -368,11 +410,20 @@ void EasterEggUwu_RunFrame() {
 			EasterEggGunMute_SetEnabled(false);
 			if (g_themeOn) { CosmeticsRef().EndTheme(); g_themeOn = false; }
 			RestoreWorld(); // only the three categories UwU owns; preserve effects and strength
-			std::lock_guard<std::mutex> lock(g_mx);
-			g_queue.clear();
+			g_loadGen.fetch_add(1, std::memory_order_acq_rel);
+			{
+				std::lock_guard<std::mutex> lock(g_mx);
+				g_queue.clear();
+				ReleaseAudioLocked();
+			}
+			g_pulse.store(0.0, std::memory_order_relaxed);
 		}
 		MvmDebugLog_LinefAlways("egg.uwu", "%s: blood %s, game gunshots %s", on ? "ON" : "OFF",
 			on ? "off" : "restored", on ? "muted" : "back");
+	}
+	if (!on) {
+		g_pulse.store(0.0, std::memory_order_relaxed);
+		return;
 	}
 	// The background song: while UwU is on, except while osu! (its own music) or a render runs.
 	{
@@ -399,15 +450,15 @@ void EasterEggUwu_RunFrame() {
 		}
 		g_pulse.store(pulse);
 	}
-	if (!on) return;
 	// Dress everyone once a second: players join, bots spawn, a demo seek recreates controllers.
 	if (g_themeOn) {
 		const double now = OsuPlatform::QpcMs();
 		if (now - g_themeDressQpc > 1000.0) { g_themeDressQpc = now; DressPlayers(); ForceVioletWorld(); }
 	}
-	if (!g_loaded.load() && !g_loading.load()) {
-		g_loading.store(true);
-		std::thread(Load).detach();
+	if (!g_loaded.load(std::memory_order_acquire) && !g_loading.load(std::memory_order_acquire)) {
+		g_loading.store(true, std::memory_order_release);
+		const uint64_t gen = g_loadGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+		std::thread(Load, gen).detach();
 	}
 	std::vector<Pending> pending;
 	{

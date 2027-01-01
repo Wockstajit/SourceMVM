@@ -1625,6 +1625,14 @@ input:focus-visible {
   pointer-events: none;
 }
 
+.play-menu__playbtn__bg:not(:has(.play-linemap-video)) {
+  background-image:
+    linear-gradient(rgba(41, 33, 7, 0.72), rgba(41, 33, 7, 0.72)),
+    url("../panorama/backgrounds/linemap.png");
+  background-position: 20% 60%;
+  background-size: cover;
+}
+
 .play-menu__playbtn__bg::after {
   position: absolute;
   z-index: 1;

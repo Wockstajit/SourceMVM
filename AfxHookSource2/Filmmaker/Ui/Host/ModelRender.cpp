@@ -52,9 +52,17 @@ std::string Str(const JsonValue& o, const char* key, const char* def = "") {
 // What the document does not carry: the remembered range mode and the window's size.
 static void FillOutside(RenderModel& r) {
 	{
-		// The mode chosen last time (`settings ui render.range`), restored once by the section.
-		const std::string kept = FilmmakerSettings_UiString("render.range", "");
-		r.rememberedRange = kept.empty() ? -1 : std::atoi(kept.c_str());
+		// The mode chosen last time (`settings ui render.range`), synced via UiRevision().
+		static uint64_t s_uiRev = ~0ull;
+		static int s_remembered = -1;
+		const uint64_t rev = FilmmakerSettings_UiRevision();
+		if (rev != s_uiRev) {
+			s_uiRev = rev;
+			const auto& ui = FilmmakerSettings_UiMap();
+			const auto it = ui.find("render.range");
+			s_remembered = (it == ui.end() || it->second.empty()) ? -1 : std::atoi(it->second.c_str());
+		}
+		r.rememberedRange = s_remembered;
 	}
 	// The window the game is drawn in: what a render is the size of. The Panorama page measured its own
 	// root panel; the swap chain is the same size as the window the native UI is drawn over.
