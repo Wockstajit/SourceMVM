@@ -64,10 +64,16 @@ void FillPathModel(CameraPathModel& out) {
 	out.playing = cp.IsPlaying() || cp.PlaybackPending();
 	out.live = out.playing || cp.GetMode() == CameraPath::Mode::PreviewPlaying;
 	out.pauseAfterCapture = CameraPath_PauseAfterCapture();
+	out.interpDegraded = cp.InterpDegraded();
+	out.canPlay = cp.CanPlayPath();
+	out.repositioning = cp.GetMode() == CameraPath::Mode::Reposition;
+	out.hasUndoInfo = true;
+	out.canUndo = cp.CurveUndoStamp() != 0;
+	out.canRedo = cp.CurveRedoStamp() != 0;
 
 	// Cameras and cuts.
 	const std::string json = CameraTracks_StateJson();
-	if (json != g_tracksJson) {
+	if (json != g_tracksJson || out.tracks.empty()) {
 		g_tracksJson = json;
 		JsonValue root;
 		if (JsonParse(json, root)) {
@@ -81,6 +87,9 @@ void FillPathModel(CameraPathModel& out) {
 				for (const JsonValue& t : list->arr) {
 					CameraPathModel::Track track;
 					if (const JsonValue* name = t.Find("name")) track.name = name->AsString("");
+					if (const JsonValue* keys = t.Find("keys")) track.keys = keys->AsInt(0);
+					if (const JsonValue* first = t.Find("first")) track.firstTick = first->AsInt(0);
+					if (const JsonValue* last = t.Find("last")) track.lastTick = last->AsInt(0);
 					out.tracks.push_back(std::move(track));
 				}
 			out.cuts.clear();

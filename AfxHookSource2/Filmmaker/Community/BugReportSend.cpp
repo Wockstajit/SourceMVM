@@ -38,6 +38,7 @@ BugReportSendState g_state = BugReportSendState::Idle;
 std::string g_detail;
 std::chrono::steady_clock::time_point g_lastStart{};
 bool g_everStarted = false;
+std::atomic<uint64_t> g_version{1};
 
 const std::string& WebhookUrl() {
 	static const std::string url = SOURCEMVM_BUGREPORT_WEBHOOK;
@@ -48,6 +49,7 @@ void SetState(BugReportSendState s, const std::string& detail = {}) {
 	std::lock_guard<std::mutex> lock(g_mutex);
 	g_state = s;
 	g_detail = detail;
+	g_version.fetch_add(1, std::memory_order_release);
 }
 
 std::string Clip(const std::string& s, size_t max) {
@@ -159,6 +161,7 @@ bool BugReportSend_Start(const BugReportResult& report, std::string& why) {
 		g_lastStart = now;
 		g_state = BugReportSendState::Sending;
 		g_detail.clear();
+		g_version.fetch_add(1, std::memory_order_release);
 	}
 	std::thread([report] {
 		std::string detail;
@@ -185,5 +188,7 @@ BugReportSendState BugReportSend_State(std::string* detail) {
 	if (detail) *detail = g_detail;
 	return g_state;
 }
+
+uint64_t BugReportSend_Version() { return g_version.load(std::memory_order_acquire); }
 
 } // namespace Filmmaker

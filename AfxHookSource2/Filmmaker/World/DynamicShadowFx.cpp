@@ -101,10 +101,12 @@ bool ApplyResolved() {
 }
 
 bool EnsureApplied() {
-	const unsigned long long now = GetTickCount64();
-	if (!g_cvar && now >= g_nextResolveMs) {
-		g_nextResolveMs = now + 1000;
-		if (!ResolveCvar()) return false;
+	if (!g_cvar) {
+		const unsigned long long now = GetTickCount64();
+		if (now >= g_nextResolveMs) {
+			g_nextResolveMs = now + 1000;
+			if (!ResolveCvar()) return false;
+		}
 	}
 	if (!g_cvar) return false;
 	return ApplyResolved();
@@ -143,7 +145,10 @@ void DynamicShadowFx_OnLevelInit() {
     bool desired=g_enabled;g_enabled=true;EnsureApplied();g_enabled=desired;
 }
 
-void DynamicShadowFx_RunFrame() { EnsureApplied(); }
+void DynamicShadowFx_RunFrame() {
+	if (g_applied && g_enabled && !g_fillBorrow) return;
+	EnsureApplied();
+}
 
 void DynamicShadowFx_AppendStateJson(std::ostringstream& o) {
 	std::string reason;

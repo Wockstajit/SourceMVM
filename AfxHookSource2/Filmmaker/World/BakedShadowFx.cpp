@@ -282,12 +282,14 @@ bool ApplyTarget(CvarTarget& target) {
 }
 
 bool EnsureApplied() {
-	const unsigned long long now = GetTickCount64();
 	bool needResolve = false;
 	for (const CvarTarget& target : g_targets) needResolve = needResolve || !target.cvar;
-	if (needResolve && now >= g_nextResolveMs) {
-		g_nextResolveMs = now + 1000;
-		if (!ResolveTargets()) return false;
+	if (needResolve) {
+		const unsigned long long now = GetTickCount64();
+		if (now >= g_nextResolveMs) {
+			g_nextResolveMs = now + 1000;
+			if (!ResolveTargets()) return false;
+		}
 	}
 	for (const CvarTarget& target : g_targets) if (!target.cvar) return false;
 	bool allApplied = true;
@@ -323,7 +325,10 @@ void BakedShadowFx_OnLevelInit() {
     bool desired=g_enabled;g_enabled=true;EnsureApplied();g_enabled=desired;
 }
 
-void BakedShadowFx_RunFrame() { EnsureApplied(); }
+void BakedShadowFx_RunFrame() {
+	if (g_applied && g_enabled) return;
+	EnsureApplied();
+}
 
 void BakedShadowFx_AppendStateJson(std::ostringstream& o) {
 	std::string reason;

@@ -4,13 +4,12 @@
     python Python/cinematics/shotplan.py scout   <shots.json> --subject NAME --ticks A-B
                                                      [--dist 300,600,900] [--height 40,120,260]
     python Python/cinematics/shotplan.py probe   <shots.json> x y z
-    python Python/cinematics/shotplan.py install <shots.json> NAME
-    python Python/cinematics/shotplan.py restore <shots.json>
+    python Python/cinematics/shotplan.py markers <shots.json> NAME
+    python Python/cinematics/shotplan.py styles
 
-A shots file names the map, the demo track (FilmmakerDemoInfoGo/trackscan), the demo's
-project.mvm and a list of shots. Each shot is a set of camera-path keys, the same markers the
-Camera Editor places (tick, position, angles, FOV, ease), written either as absolute poses or
-relative to a player:
+A shots file names the map, the demo track (FilmmakerDemoInfoGo/trackscan) and a list of shots.
+Each shot is a set of camera-path keys, the same markers the Camera Editor places (tick, position,
+angles, FOV, ease), written either as absolute poses or relative to a player:
 
     {"name": "ORBIT", "subject": "ultimate", "fps": 64, "range": [49370, 49420],
      "keys": [{"tick": 49370, "orbit": {"dist": 520, "azim": 200, "z": 70}, "fov": 45},
@@ -25,18 +24,15 @@ Key position: "pos" [x y z] (world), "offset" [dx dy dz] (from the subject's fee
 interp), then for every rendered frame reports wall clearance, frames inside solid geometry,
 path segments that cut through a wall, how much of the subject the camera can see and where and
 how big the subject sits in the 2.37:1 frame. It writes a top-down plan, a contact sheet of
-flat-shaded previews from the camera and the markers JSON. `install` writes the shot's markers
-into the demo's project.mvm (backing the original up once) so `mirv_filmmaker marker load`
-picks them up; `restore` puts the backup back.
+flat-shaded previews from the camera and the markers JSON. `markers` prints one solved shot for
+film.py, which puts it in the running game and renders it. `styles` lists the director presets.
 """
 import argparse
 import json
 import math
 import os
-import shutil
 import struct
 import sys
-import zlib
 from pathlib import Path
 
 import numpy as np
@@ -46,6 +42,7 @@ from scipy.spatial.transform import Rotation, RotationSpline, Slerp
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lib'))
 import mvm_cache  # noqa: E402
+from mvm_agent import path_document  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gpu_mesh  # noqa: E402
 
@@ -502,6 +499,15 @@ STYLES = {
     'dutch-longlens': {'fov': 56, 'roll': 10, 'frame': 'thirds-right', 'lead': 'auto',
                        'notes': "the reference path's style: far away, long lens, 5-15 deg dutch roll, fast "
                                 'dolly/whip between the action beats'},
+    # Measured on 130 montage camera paths, 47 of them Nuke (Docs/features/film-craft.md): one locked
+    # lens and one held roll for the whole beat, keys every 0.2-0.3 s, speed from the path itself.
+    'montage-beat': {'fov': 65, 'roll': 12, 'frame': 'thirds-right', 'lead': 'auto', 'fps': 240,
+                     'notes': 'the median beat: 1-3 s, 200-300 u/s, turning 20-50 deg/s, roll held and never animated'},
+    'montage-glide': {'fov': 45, 'roll': 0, 'frame': 'golden-right', 'lead': 'auto', 'fps': 120,
+                      'notes': 'the slow quarter: 5-8 s on a long lens, 75-100 u/s, under 10 deg/s, level horizon'},
+    'montage-whip': {'fov': 74, 'roll': 18, 'frame': 'center', 'fps': 240,
+                     'notes': 'the fast tenth: under 1 s, 400-690 u/s, a 130-600 deg/s turn that ends ON the subject; '
+                              'cut at peak speed and enter the next shot moving the same way'},
 }
 
 
@@ -1706,41 +1712,6 @@ def curves_image(shot, rows, markers, out):
     fig.tight_layout(); fig.savefig(out); plt.close(fig)
 
 
-# ------------------------------------------------------------------ project.mvm
-
-MAGIC = b'SRCMVM\x1a\x00'
-
-
-def read_project(path):
-    data = Path(path).read_bytes()
-    assert data[:8] == MAGIC, 'not a project.mvm'
-    version, flags, count = struct.unpack_from('<III', data, 8)
-    sections = []
-    for i in range(count):
-        e = 32 + 32 * i
-        tag = data[e:e + 16].rstrip(b'\0').decode()
-        enc, crc, off, size = struct.unpack_from('<IIII', data, e + 16)
-        sections.append([tag, data[off:off + size]])
-    return flags, sections
-
-
-def write_project(path, flags, sections):
-    live = [s for s in sections if s[1]]
-    table, body, off = b'', b'', 32 + 32 * len(live)
-    for tag, payload in live:
-        table += tag.encode().ljust(16, b'\0') + struct.pack('<IIII', 1, zlib.crc32(payload) & 0xffffffff, off + len(body), len(payload))
-        body += payload
-    tmp = Path(str(path) + '.tmp')
-    tmp.write_bytes(MAGIC + struct.pack('<IIIIQ', 1, flags, len(live), 0, 0) + table + body)
-    os.replace(tmp, path)
-
-
-def campath_payload(markers):
-    doc = {'version': 2, 'speedMode': 0, 'timing': 0, 'interp': 1, 'constSpeed': 1, 'autoSnap': 0,
-           'selected': 0, 'markers': markers}
-    return json.dumps(doc, separators=(',', ':')).encode()
-
-
 # ------------------------------------------------------------------ commands
 
 def load_setup(path):
@@ -1841,10 +1812,19 @@ def cmd_probe(args):
     print('clearance %.1f  inside solid %s' % (mesh.clearance(p), mesh.inside_solid(p)))
 
 
+def find_shot(spec, name, track, mesh):
+    shot = next((s for s in spec['shots'] if s['name'] == name), None)
+    if shot is None:
+        sys.exit('no shot named %s; this file has %s' % (name, ', '.join(s['name'] for s in spec['shots'])))
+    if 'generate' in shot:
+        shot['keys'] = generate_keys(shot, track, mesh)
+    return shot
+
+
 def cmd_pose(args):
     """The shot's pose at a tick as mirv_input commands (for an in-game still at that tick)."""
     spec, track, mesh, out = load_setup(args.shots)
-    shot = next(s for s in spec['shots'] if s['name'] == args.name)
+    shot = find_shot(spec, args.name, track, mesh)
     pos, rot, fov = Path3(shot_markers(shot, track, mesh)).at(args.tick)
     pitch, yaw, roll = angles_from_rot(rot)
     print('mirv_input position %.2f %.2f %.2f;;mirv_input angles %.3f %.3f %.3f;;mirv_input fov %.2f'
@@ -1879,7 +1859,7 @@ def cmd_takecheck(args):
     if args.shots and args.shot:
         # The take must be the shot that was planned: compare the camera it used with the plan.
         spec, track, mesh, out = load_setup(args.shots)
-        shot = next(s for s in spec['shots'] if s['name'] == args.shot)
+        shot = find_shot(spec, args.shot, track, mesh)
         markers = shot_markers(shot, track, mesh)
         path = Path3(markers)
         a = manifest.get('startTick', rows[0]['tick'])
@@ -1900,42 +1880,16 @@ def cmd_takecheck(args):
             sys.exit(3)
 
 
-def cmd_install(args):
+def cmd_markers(args):
+    """The solved shot as JSON, for film.py: the game's own path form, its shakes, range and fps."""
     spec, track, mesh, out = load_setup(args.shots)
-    shot = next(s for s in spec['shots'] if s['name'] == args.name)
+    shot = find_shot(spec, args.name, track, mesh)
     full = shot_markers(shot, track, mesh)
     markers = [{k: v for k, v in m.items() if k not in ('auto', 'shake')} for m in full]
-    proj = Path(spec['project'])
-    backup = Path(str(proj) + '.user-backup')
-    if proj.exists():
-        if not backup.exists():
-            shutil.copy2(proj, backup)
-        flags, sections = read_project(proj)
-    else:
-        # A demo never opened in the editor has no project yet: start one the way the hook does
-        # (CS2 game flag + the "project" info section naming the demo).
-        proj.parent.mkdir(parents=True, exist_ok=True)
-        info = {'game': 'cs2', 'demoPath': spec.get('demoPath', '')}
-        flags, sections = 1, [['project', json.dumps(info, separators=(',', ':')).encode()]]
-    for s in sections:
-        if s[0] == 'campath':
-            s[1] = campath_payload(markers)
-            break
-    else:
-        sections.append(['campath', campath_payload(markers)])
-    write_project(proj, flags, sections)
-    print('installed %s: %d markers, ticks %d-%d -> %s' % (shot['name'], len(markers), markers[0]['tick'], markers[-1]['tick'], proj))
-    # The driver applies these live after `marker load` (pathshake set <marker index> ...).
-    shakes = [(i, m['shake']) for i, m in enumerate(full) if m.get('shake')]
-    print('SHAKE ' + ';'.join('%d %s %d %d' % (i, s[0], s[1], s[2]) for i, s in shakes))
-
-
-def cmd_restore(args):
-    spec = json.loads(Path(args.shots).read_text())
-    proj = Path(spec['project'])
-    backup = Path(str(proj) + '.user-backup')
-    shutil.copy2(backup, proj)
-    print('restored', proj, 'from', backup)
+    print(json.dumps({'campath': path_document(markers),
+                      'shakes': [[i, *m['shake']] for i, m in enumerate(full) if m.get('shake')],
+                      'range': shot.get('range', [markers[0]['tick'], markers[-1]['tick']]),
+                      'fps': opt(None, shot, 'fps', 64)}))
 
 
 def main():
@@ -1974,13 +1928,12 @@ def main():
     p.add_argument('--shots')
     p.add_argument('--shot')
     p.set_defaults(fn=cmd_takecheck)
-    p = sub.add_parser('install')
+    p = sub.add_parser('markers')
     p.add_argument('shots')
     p.add_argument('name')
-    p.set_defaults(fn=cmd_install)
-    p = sub.add_parser('restore')
-    p.add_argument('shots')
-    p.set_defaults(fn=cmd_restore)
+    p.set_defaults(fn=cmd_markers)
+    p = sub.add_parser('styles')
+    p.set_defaults(fn=lambda a: print(json.dumps(STYLES, indent=1)))
     args = ap.parse_args()
     args.fn(args)
 

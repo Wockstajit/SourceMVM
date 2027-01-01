@@ -11,14 +11,17 @@ namespace {
 
 std::atomic<bool> g_active{ false };
 std::atomic<bool> g_fillBorrow{ false };
+std::atomic<bool> g_releaseRequested{ false };
+std::atomic<bool> g_boundToAtlasAtomic{ false };
 std::atomic<unsigned long long> g_captures{ 0 };
 
 std::mutex g_mutex;
 ID3D11Device* g_device = nullptr;
 ID3D11Texture2D* g_atlasCopy = nullptr;
 ID3D11ShaderResourceView* g_atlasSrv = nullptr;
-ID3D11DepthStencilView* g_atlasClearDsv = nullptr;
-ID3D11Texture2D* g_trackedAtlas = nullptr; // non-owning
+ID3D11Texture2D* g_trackedAtlas = nullptr;
+ID3D11Texture2D* g_clearDsvOwner = nullptr;
+ID3D11DepthStencilView* g_clearDsv = nullptr;
 UINT g_width = 0;
 UINT g_height = 0;
 bool g_boundToAtlas = false;
@@ -58,10 +61,28 @@ void SetTrackedAtlas_NoLock(ID3D11Texture2D* tex) {
 }
 
 void ReleaseCopy_NoLock() {
-	if (g_atlasClearDsv) { g_atlasClearDsv->Release(); g_atlasClearDsv = nullptr; }
+	if (g_clearDsv) { g_clearDsv->Release(); g_clearDsv = nullptr; }
+	if (g_clearDsvOwner) { g_clearDsvOwner->Release(); g_clearDsvOwner = nullptr; }
 	if (g_atlasSrv) { g_atlasSrv->Release(); g_atlasSrv = nullptr; }
 	if (g_atlasCopy) { g_atlasCopy->Release(); g_atlasCopy = nullptr; }
 	g_width = g_height = 0;
+}
+
+ID3D11DepthStencilView* GetOrCreateClearDsv_NoLock(ID3D11Texture2D* tex) {
+	if (!g_device || !tex) return nullptr;
+	if (g_clearDsv && g_clearDsvOwner == tex) return g_clearDsv;
+	if (g_clearDsv) { g_clearDsv->Release(); g_clearDsv = nullptr; }
+	if (g_clearDsvOwner) { g_clearDsvOwner->Release(); g_clearDsvOwner = nullptr; }
+	D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
+	dd.Format = DXGI_FORMAT_D16_UNORM;
+	dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+	if (FAILED(g_device->CreateDepthStencilView(tex, &dd, &g_clearDsv)) || !g_clearDsv) {
+		g_clearDsv = nullptr;
+		return nullptr;
+	}
+	tex->AddRef();
+	g_clearDsvOwner = tex;
+	return g_clearDsv;
 }
 
 bool EnsureCopy_NoLock(ID3D11Texture2D* src, const D3D11_TEXTURE2D_DESC& srcDesc) {
@@ -76,7 +97,7 @@ bool EnsureCopy_NoLock(ID3D11Texture2D* src, const D3D11_TEXTURE2D_DESC& srcDesc
 	td.MiscFlags = 0;
 	td.CPUAccessFlags = 0;
 	td.Usage = D3D11_USAGE_DEFAULT;
-	td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_DEPTH_STENCIL;
+	td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 	td.Format = DXGI_FORMAT_R16_TYPELESS;
 	if (FAILED(g_device->CreateTexture2D(&td, nullptr, &g_atlasCopy)) || !g_atlasCopy)
 		return false;
@@ -90,14 +111,6 @@ bool EnsureCopy_NoLock(ID3D11Texture2D* src, const D3D11_TEXTURE2D_DESC& srcDesc
 		return false;
 	}
 
-	D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
-	dd.Format = DXGI_FORMAT_D16_UNORM;
-	dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
-	if (FAILED(g_device->CreateDepthStencilView(g_atlasCopy, &dd, &g_atlasClearDsv))) {
-		// Clear uses the engine atlas DSV when available; copy DSV is optional.
-		g_atlasClearDsv = nullptr;
-	}
-
 	g_width = srcDesc.Width;
 	g_height = srcDesc.Height;
 	return true;
@@ -106,7 +119,6 @@ bool EnsureCopy_NoLock(ID3D11Texture2D* src, const D3D11_TEXTURE2D_DESC& srcDesc
 void CaptureAndSuppress(
 	ID3D11DeviceContext* context,
 	ID3D11Texture2D* atlasTex,
-	ID3D11DepthStencilView* atlasDsv,
 	const D3D11_TEXTURE2D_DESC& desc) {
 	if (!context || !atlasTex || !g_active.load(std::memory_order_relaxed)) return;
 
@@ -116,7 +128,7 @@ void CaptureAndSuppress(
 	context->CopyResource(g_atlasCopy, atlasTex);
 
 	// Suppress engine shadow sampling for this frame: clear the live atlas after we copied it.
-	if (atlasDsv) {
+	if (ID3D11DepthStencilView* atlasDsv = GetOrCreateClearDsv_NoLock(atlasTex)) {
 		context->ClearDepthStencilView(atlasDsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
 	}
 
@@ -132,16 +144,21 @@ void CaptureAndSuppress(
 } // namespace
 
 void CustomShadowAtlas_SetActive(bool active) {
-	g_active.store(active, std::memory_order_release);
-	if (!active) {
-		std::lock_guard<std::mutex> lock(g_mutex);
-		g_boundToAtlas = false;
-		ReleaseTrackedAtlas_NoLock();
+	if (active) {
+		g_releaseRequested.store(false, std::memory_order_release);
+		g_active.store(true, std::memory_order_release);
+		return;
+	}
+	const bool prev = g_active.exchange(false, std::memory_order_acq_rel);
+	if (prev) {
+		// Defer all D3D11 releases to the render thread on the next NoteRenderTargets callback.
+		g_releaseRequested.store(true, std::memory_order_release);
 	}
 }
 
 bool CustomShadowAtlas_Active() {
-	return g_active.load(std::memory_order_acquire);
+	return g_active.load(std::memory_order_acquire)
+		|| g_releaseRequested.load(std::memory_order_acquire);
 }
 
 void CustomShadowAtlas_SetFillBorrow(bool borrow) {
@@ -159,6 +176,8 @@ void CustomShadowAtlas_BeginDevice(ID3D11Device* device) {
 	if (g_device) { g_device->Release(); g_device = nullptr; }
 	ReleaseTrackedAtlas_NoLock();
 	g_boundToAtlas = false;
+	g_boundToAtlasAtomic.store(false, std::memory_order_relaxed);
+	g_releaseRequested.store(false, std::memory_order_relaxed);
 	if (device) {
 		device->AddRef();
 		g_device = device;
@@ -171,6 +190,8 @@ void CustomShadowAtlas_EndDevice() {
 	if (g_device) { g_device->Release(); g_device = nullptr; }
 	ReleaseTrackedAtlas_NoLock();
 	g_boundToAtlas = false;
+	g_boundToAtlasAtomic.store(false, std::memory_order_relaxed);
+	g_releaseRequested.store(false, std::memory_order_relaxed);
 }
 
 void CustomShadowAtlas_NoteRenderTargets(
@@ -180,10 +201,20 @@ void CustomShadowAtlas_NoteRenderTargets(
 	ID3D11DepthStencilView* depthStencilView) {
 	(void)numViews;
 	(void)renderTargetViews;
-	if (!g_active.load(std::memory_order_relaxed) || !context || !g_device)
+	if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
 		return;
-	if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+	if (!g_active.load(std::memory_order_acquire)) {
+		if (g_releaseRequested.load(std::memory_order_acquire)
+			&& g_releaseRequested.exchange(false, std::memory_order_acq_rel)) {
+			std::lock_guard<std::mutex> lock(g_mutex);
+			g_boundToAtlas = false;
+			g_boundToAtlasAtomic.store(false, std::memory_order_relaxed);
+			ReleaseTrackedAtlas_NoLock();
+			ReleaseCopy_NoLock();
+		}
 		return;
+	}
+	if (!g_device) return;
 
 	ID3D11Texture2D* dsvTex = nullptr;
 	D3D11_TEXTURE2D_DESC desc = {};
@@ -198,6 +229,11 @@ void CustomShadowAtlas_NoteRenderTargets(
 		if (dsvTex) isAtlas = IsCsmAtlasTexture(dsvTex, &desc);
 	}
 
+	if (!isAtlas && !g_boundToAtlasAtomic.load(std::memory_order_relaxed)) {
+		if (dsvTex) dsvTex->Release();
+		return;
+	}
+
 	bool wasBound = false;
 	ID3D11Texture2D* prev = nullptr;
 	{
@@ -207,29 +243,20 @@ void CustomShadowAtlas_NoteRenderTargets(
 		if (prev) prev->AddRef();
 		if (isAtlas) {
 			g_boundToAtlas = true;
+			g_boundToAtlasAtomic.store(true, std::memory_order_relaxed);
 			SetTrackedAtlas_NoLock(dsvTex);
 		} else if (g_boundToAtlas) {
 			g_boundToAtlas = false;
+			g_boundToAtlasAtomic.store(false, std::memory_order_relaxed);
 			ReleaseTrackedAtlas_NoLock();
 		}
 	}
 
-	// Transition: were drawing into the atlas, now binding something else → capture+clear.
+	// Transition: were drawing into the atlas, now binding something else -> capture+clear.
 	if (wasBound && !isAtlas && prev) {
 		D3D11_TEXTURE2D_DESC prevDesc = {};
 		prev->GetDesc(&prevDesc);
-		// Re-acquire a DSV on the previous atlas for clear. The outgoing bind already
-		// released the previous OM DSV; create a transient DSV for Clear.
-		ID3D11DepthStencilView* clearDsv = nullptr;
-		D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
-		dd.Format = DXGI_FORMAT_D16_UNORM;
-		dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
-		if (SUCCEEDED(g_device->CreateDepthStencilView(prev, &dd, &clearDsv)) && clearDsv) {
-			CaptureAndSuppress(context, prev, clearDsv, prevDesc);
-			clearDsv->Release();
-		} else {
-			CaptureAndSuppress(context, prev, nullptr, prevDesc);
-		}
+		CaptureAndSuppress(context, prev, prevDesc);
 	}
 
 	if (prev) prev->Release();

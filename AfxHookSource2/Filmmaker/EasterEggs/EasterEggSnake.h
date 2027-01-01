@@ -9,8 +9,10 @@
 //
 // It only appears for renders that capture BEFORE the UI (HUD mode None) -- with a HUD capture the
 // UI would be in the take, so every Source MVM panel hides then and Snake stays away too.
-// While the prompt is up it takes Y, N, Enter and Esc; while the board is open it takes the arrow
-// keys, W/A/S/D and Esc, so they never reach the game or editor.
+// It is not asked while the user is typing, or over another egg; it waits for its moment instead.
+// While the prompt is up it takes Y, N and Enter; while the board is open it takes the arrow keys and
+// W/A/S/D, so they never reach the game or editor. Escape comes through EasterEggs_OnEscape. The
+// window procedure keeps all of them away while the console or a text field has the keyboard.
 
 #include <string>
 

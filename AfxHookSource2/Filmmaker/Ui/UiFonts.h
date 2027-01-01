@@ -56,6 +56,7 @@ void UseNotoFaces(FontSources& sources, FontFile&& bold);
 struct FontBuildResult {
 	std::unique_ptr<ImFontAtlas> atlas;
 	ImFont* fonts[(int)FontRole::Count] = {};
+	float opticalOffsetY[(int)FontRole::Count] = {};
 	LinemapData linemap;
 	float scale = 0.0f;
 	bool ok = false;
@@ -63,6 +64,11 @@ struct FontBuildResult {
 	unsigned char* pixels = nullptr; // owned by atlas->TexPixelsAlpha8
 	int texW = 0, texH = 0;
 };
+
+// Inspects the seed/extra/pending glyph sets to determine whether heavy optional script fallbacks
+// (CJK Han/Kana, Korean Hangul, Thai) need to be loaded into FontSources before building the atlas.
+void RequiredScriptFallbacks(const std::string& seed, const std::unordered_set<unsigned>& extra,
+	const std::unordered_set<unsigned>& pending, bool& needCjk, bool& needKr, bool& needThai);
 
 // Builds a fresh ImFontAtlas off the main thread without touching global state. `sources` must stay
 // alive and immutable for the duration of the call.
@@ -86,6 +92,8 @@ public:
 	void Adopt(const FontBuildResult& res);
 
 	ImFont* Get(FontRole role) const;
+	// Cap-height centering delta measured from the 'H' glyph at built atlas scale (multiplied by TextScale).
+	float OpticalOffsetY(FontRole role) const;
 	float BuiltScale() const { return m_scale; }
 	// Ratio of current UI scale to the atlas's built scale: 1.0 when settled, smoothly != 1.0 while
 	// the UI size eases and the worker thread builds the new atlas.
@@ -96,11 +104,17 @@ public:
 	void NoteText(const char* utf8, const char* end = nullptr);
 	// True when NoteText found characters worth a rebuild.
 	bool WantsRebuild() const { return !m_pending.empty(); }
+	// Checks which optional script fallbacks (CJK / Korean / Thai) are needed by seed + extra + pending.
+	void QueryScriptFallbacks(bool& needCjk, bool& needKr, bool& needThai) const;
+	// Clears cached unavailable glyphs after new fallback font files are lazily loaded so previously
+	// missing codepoints can now be rasterized.
+	void ClearUnavailable() { m_unavailable.clear(); }
 
 private:
 	void BuildRanges(ImVector<ImWchar>& out) const;
 
 	ImFont* m_fonts[(int)FontRole::Count] = {};
+	float m_opticalOffsetY[(int)FontRole::Count] = {};
 	float m_scale = 0.0f;
 	std::string m_seed;
 	std::unordered_set<unsigned> m_extra;      // characters added after a NoteText
@@ -113,6 +127,10 @@ Fonts& GlobalFonts();
 inline ImFont* Font(FontRole role) { return GlobalFonts().Get(role); }
 inline float FontDrawSize(const ImFont* f) { return f ? f->FontSize * GlobalFonts().TextScale() : 13.0f * Scale(); }
 inline float FontDrawSize(FontRole role) { return FontDrawSize(Font(role)); }
+
+// Scale-aware line height (= FontDrawSize(role)) and optical cap-height vertical centering delta.
+float FontLineHeight(FontRole role);
+float FontOpticalOffsetY(FontRole role);
 
 } // namespace Ui
 } // namespace Filmmaker

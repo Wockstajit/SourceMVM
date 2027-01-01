@@ -10,6 +10,7 @@
 #include "RelightLightEditor.h"
 #include "RelightProbes.h"
 #include "RelightLiteGrid.h"
+#include "RelightStainedGlass.h"
 
 #include "../Environment/EnvironmentScene.h"
 #include "../Environment/EnvironmentNativeMaterial.h"
@@ -38,6 +39,7 @@ namespace {
 std::mutex g_mutex;
 Scene g_scene;
 std::atomic<bool> g_previewCapture{false};
+std::atomic<bool> g_renderTeardownPending{false};
 std::string g_loadedMetadata;
 std::string g_metadataMap;
 void Load(const std::string &path,const std::string &map);
@@ -105,10 +107,16 @@ const TransientSwitch kTransientSwitches[]={
 };
 Scene CaptureScene(const std::string &map) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    Scene out = g_scene;
     if(g_scene.map!=map)return Scene{};
+    Scene out = g_scene;
     out.enabled = g_scene.enabled;
     return out;
+}
+
+SceneStatus CaptureSceneStatus(const std::string &map) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if(g_scene.map!=map)return {};
+    return {g_scene.enabled, true, g_scene.generation, g_scene.lights.size()};
 }
 
 std::string HeartbeatText() {
@@ -119,11 +127,39 @@ std::string HeartbeatText() {
     return text;
 }
 
+void RequestRenderTeardown() {
+    g_renderTeardownPending.store(true, std::memory_order_release);
+    RequestLiteGridGpuTeardown();
+    RequestProbeGiTeardown();
+    RequestScreenGiTeardown();
+    RequestStainedGlassTeardown();
+    RequestLightmapGpuTeardown();
+}
+
+void ServiceRenderTeardown() {
+    if (g_renderTeardownPending.exchange(false, std::memory_order_acq_rel)) {
+        ResetProbeBindings();
+    }
+    ServiceLiteGridGpuTeardown();
+    ServiceProbeGiTeardown();
+    ServiceScreenGiTeardown();
+    ServiceStainedGlassTeardown();
+    ServiceLightmapGpuTeardown();
+    ServiceLightEditorGpuTeardown();
+}
+
 void OnLevelChanged() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_scene.enabled = false;
-    g_loadedMetadata.clear();
-    g_metadataMap.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_scene.enabled = false;
+        g_loadedMetadata.clear();
+        g_metadataMap.clear();
+    }
+    // Pure CPU release + atomic GPU teardown flags (no D3D11 calls on main thread).
+    OnLightEditorLevelChanged();
+    ReleaseLiteGridCpuState();
+    ReleaseLightmapCpu();
+    RequestRenderTeardown();
 }
 
 bool UpdateMapLighting(const std::string &map,const std::string &metadataPath) {
@@ -255,6 +291,7 @@ void Load(const std::string &path, const std::string &map) {
         entry.softY=std::clamp(authored("soft_y",entry.kind=="light_rect"?0.f:.25f),0.f,1.f);
         entry.skirtNear=std::clamp(authored("skirt_near",entry.kind=="light_rect"?0.f:.05f),0.f,1.f);
         entry.skirtFar=FixtureFarSkirt(authored("skirt",-1),authored("falloff",entry.skirtFar));
+        entry.rangeSkirt=std::clamp(authored("skirt",1),0.f,1.f);
         entry.bounceOnly = number("directLight", 1) == 0;
         entry.bounceScale = authored("bouncelight", -1) == 0 ? 0.f :
             (std::max)(0.f, authored("bouncescale", 1));
@@ -348,36 +385,6 @@ CON_COMMAND(mirv_relight,
     const int argc = args->ArgC();
     const auto arg = [&](int index) { return std::string(index < argc ? args->ArgV(index) : ""); };
     const auto op = arg(1);
-    if (op == "lampsize" || op == "softness") {
-        if (argc != 3) { advancedfx::Warning("mirv_relight %s <value>\n", op.c_str()); return; }
-        const float n = std::clamp(Number(args->ArgV(2)), 0.f, op == "lampsize" ? 5.f : 4.f);
-        { std::lock_guard<std::mutex> lock(g_mutex);
-          (op == "lampsize" ? g_scene.lampAngle : g_scene.shadowSoftness) = n; ++g_scene.generation; }
-        struct Forward: advancedfx::ICommandArgs {
-            std::vector<std::string> v; int ArgC() override { return int(v.size()); }
-            const char* ArgV(int i) override { return v[size_t(i)].c_str(); }
-        } forward;
-        forward.v = {"mirv_filmmaker", "environment", "climate", op == "lampsize" ? "lampAngle" : "shadowSoftness", std::to_string(n)};
-        Filmmaker::Environment::RunCommand(&forward);
-        return;
-    }
-    if (op == "sunsize") {
-        // The Lighting page's "Sun size". Forwarded to the Environment climate (which owns it while a
-        // scene is active) before this feature's own lock is taken, as that path locks in the other order.
-        if (argc != 3) { advancedfx::Warning("mirv_relight sunsize <degrees 0-5>\n"); return; }
-        const float n = Number(args->ArgV(2));
-        if (!(n >= 0) || n > Filmmaker::Environment::SunDiameterMaxDegrees) { advancedfx::Warning("Value out of range (0-5)\n"); return; }
-        { std::lock_guard<std::mutex> lock(g_mutex); g_scene.sunAngle = n; ++g_scene.generation; }
-        struct Args : advancedfx::ICommandArgs {
-            std::vector<std::string> v;
-            int ArgC() override { return int(v.size()); }
-            const char* ArgV(int i) override { return v[size_t(i)].c_str(); }
-        } forward;
-        char value[32];std::snprintf(value, sizeof(value), "%g", n);
-        forward.v = {"mirv_filmmaker", "environment", "climate", "sunAngle", value};
-        Filmmaker::Environment::RunCommand(&forward);
-        return;
-    }
     std::lock_guard<std::mutex> lock(g_mutex);
     try {
         if(op=="engineexposure"){
@@ -412,12 +419,9 @@ CON_COMMAND(mirv_relight,
         if (op.empty() || op == "help") {
             advancedfx::Message(
                 "mirv_relight load <lights.json>      load this map's authored lights\n"
-                "mirv_relight on|off|status|list [filter]  enable, disable, report, enumerate\n"
+                "mirv_relight status|list [filter]    report, enumerate (mirv_rt lights the map)\n"
                 "mirv_relight intensity|indirect <n>  global light multiplier, skylight contribution\n"
                 "mirv_relight sunscale|ceiling <n>    sun multiplier, replacement colour bound\n"
-                "mirv_relight sunsize <degrees>       sun angular diameter 0-5 (real sun 0.53); shadows soften with caster distance\n"
-                "mirv_relight lampsize <degrees>     lamp source angle 0-5, affects shadow edges only\n"
-                "mirv_relight softness <0-4>         multiplier on sun and lamp shadow softness\n"
                 "mirv_relight dumpsun <file>         write four raw sun cascade matrices and depth tiles\n"
                 "mirv_relight ao <0-2>               owned ambient occlusion strength\n"
                 "mirv_relight shadowbias <0-0.01>    normalized shadow receiver bias\n"
@@ -486,24 +490,7 @@ CON_COMMAND(mirv_relight,
             return;
         }
         if (op == "on" || op == "off") {
-            if (op == "on" && (g_scene.lights.empty() ||
-                               g_scene.map != Filmmaker::Environment::CurrentMapName())) {
-                const auto map=Filmmaker::Environment::CurrentMapName();
-                const auto folder=std::filesystem::u8path(g_scene.source).parent_path();
-                bool loaded=false;
-                if(!g_scene.source.empty())for(const auto& name:{map,map.rfind("de_",0)==0?map.substr(3):map}) {
-                    const auto candidate=folder/(name+"-authored-lights.json");
-                    std::error_code error;
-                    if(std::filesystem::is_regular_file(candidate,error)) {
-                        Load(candidate.u8string(),map);loaded=true;break;
-                    }
-                }
-                if(!loaded)throw std::runtime_error("Load this map's authored lights first; on also searches beside the last loaded export");
-            }
-            g_scene.enabled = op == "on";
-            ++g_scene.generation;
-            Status();
-            return;
+            throw std::runtime_error("The old lighting is gone; use mirv_rt engine full|hybrid|off");
         }
         if (op == "status") {
             Status();
@@ -584,7 +571,9 @@ CON_COMMAND(mirv_relight,
             if(argc!=3)throw std::runtime_error("mirv_relight stainedglass <0-2>");
             const float value=Number(args->ArgV(2));
             if(!(value>=0)||value>2)throw std::runtime_error("Value out of range");
-            g_scene.stainedGlass=value;++g_scene.generation;Status();return;
+            g_scene.stainedGlass=value;++g_scene.generation;
+            if(!(value>0))RequestStainedGlassTeardown();
+            Status();return;
         }
         if(op=="lighteditor") {
             // Lighting > Edit lights: markers on every map light, F switches the aimed one, Esc leaves.
@@ -641,17 +630,23 @@ CON_COMMAND(mirv_relight,
         if(op=="giscale") {
             const auto value=arg(2);
             if(argc!=3||(value!="0.5"&&value!="1"))throw std::runtime_error("mirv_relight giscale 0.5|1");
-            g_scene.screenGi=value=="0.5";++g_scene.generation;Status();return;
+            g_scene.screenGi=value=="0.5";++g_scene.generation;
+            if(!g_scene.screenGi)RequestScreenGiTeardown();
+            Status();return;
         }
         if(op=="gi") {
             const auto value=arg(2);
             if(argc!=3||(value!="0"&&value!="1"))throw std::runtime_error("mirv_relight gi 0|1");
-            g_scene.gi=value=="1";++g_scene.generation;Status();return;
+            g_scene.gi=value=="1";++g_scene.generation;
+            if(!g_scene.gi){RequestProbeGiTeardown();RequestScreenGiTeardown();}
+            Status();return;
         }
         if(op=="lite") {
             const auto value=arg(2);
             if(argc!=3||(value!="0"&&value!="1"))throw std::runtime_error("mirv_relight lite 0|1");
-            g_scene.lite=value=="1";++g_scene.generation;Status();return;
+            g_scene.lite=value=="1";++g_scene.generation;
+            if(!g_scene.lite){ReleaseLiteGridCpuState();RequestLiteGridGpuTeardown();}
+            Status();return;
         }
         if(op=="litebounce") {
             if(argc!=3)throw std::runtime_error("mirv_relight litebounce <0-4>");
@@ -746,6 +741,7 @@ CON_COMMAND(mirv_relight,
             }
             g_scene.lightmapFile = path == "off" ? std::string() : path;
             if (!g_scene.lightmapFile.empty()) Filmmaker::Relight::LightmapRequest(g_scene.lightmapFile);
+            else { ReleaseLightmapCpu(); RequestLightmapGpuTeardown(); }
             ++g_scene.generation;
             Status();
             return;

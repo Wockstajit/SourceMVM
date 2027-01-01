@@ -2,7 +2,6 @@
 #include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentNativeSunCsmMath.h"
 #include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentClimateMath.h"
 #include "../../AfxHookSource2/Filmmaker/Relight/RelightMath.h"
-#include "../../AfxHookSource2/Filmmaker/Relight/RelightEnvironmentMath.h"
 #include <cstdlib>
 #include <string>
 #include <iostream>
@@ -74,8 +73,5 @@ int main() {
           "The climate key is sunAngle, 0..5 degrees, default the real sun");
     Filmmaker::Relight::Scene scene;
     Check(Near(scene.sunAngle, SunRealDiameterDegrees, 1e-6f), "The relight scene defaults to the real sun");
-    Climate climate;climate[CL_enabled] = 1;climate[CL_sunAngle] = 3;
-    WorldLook world;Filmmaker::Relight::ApplyEnvironmentLighting(scene, climate, world);
-    Check(Near(scene.sunAngle, 3), "The Lighting page's Sun size reaches the relight scene");
     std::cout << "Sun visibility math checks passed\n";
 }

@@ -138,11 +138,19 @@ struct Frame {
     bool hasFirstPersonHead = false;
     Vec3 firstPersonHead{};
     Vec3 firstPersonNeck{};
+    // The first-person weapon's bone this frame, in world space, for its motion on screen.
+    // heldWeapon is only an identity (which weapon and model), 0 when there is none.
+    uint64_t heldWeapon = 0;
+    Vec3 heldWeaponPos{};
+    float heldWeaponQuat[4] = {0, 0, 0, 1};
     double time = 0;
     bool active = false;
     bool hdr = false, exporting = false;
     bool nativeLightingPass = false, nativeLightingApplied = false;
     bool nativeSkyApplied = false;
+    // Ray tracing lights the lying snow this frame (RenderSnowSurfaces), so its footprints are kept
+    // while the overlay, which draws no snow of its own, runs after it.
+    bool snowSurfacesLit = false;
     bool nativeCompressedHdr = false;
     // Relight::DaylightEnergyRatio of the Environment lighting over the map's authored
     // lighting; negative when the Environment does not own the lighting this frame.
@@ -174,11 +182,6 @@ void FlushCommittedEdits();
 bool SceneEnabled();
 // Whether the Lightning storm cell has been placed (CL_stormX/Y/Z not all 0).
 bool StormCentreSet();
-// A practice session (Clippy's tutorial, Config/PracticeSessionFlag.h). Begin writes the user's
-// pending edits; during the session no map gets its saved scene and nothing is saved. End drops
-// the session's scene and restores the current map's saved one, as on a level load.
-void BeginPractice();
-void EndPractice();
 std::map<std::string, std::vector<double>> CaptureAnimationValues();
 // Returns the effective rain intensity (0..1) for the lens on this frame.
 float RunMainThreadFrame();
@@ -217,6 +220,8 @@ std::vector<PickBox> ScenePickBoxes();
 // 0 = the click picked something else or nothing: stop editing.
 void SelectInView(int id);
 Frame CaptureFrame(const Matrix &projection, const Matrix &worldToClip);
+// Reads the first-person weapon's pose into a captured frame. Main thread.
+void CaptureHeldWeapon(Frame &frame);
 // The detonated smokes as spheres (at most Frame::kMaxSmokes), whether or not the Environment is on:
 // depth of field reads them too (LensSmoke). Main thread.
 void CaptureSmokeVolumes(std::vector<SmokeVolume> &out);
@@ -240,4 +245,9 @@ bool ObjectWorldPose(int id, float outPos[3], float outAngles[3]);
 int SelectedObject();
 // Set a placed object's authored pose (one undo step, saved with the map's scene).
 bool SetObjectRestPose(int id, const Vec3 &position, const Vec3 &angles, float fov, std::string &error);
+// The agent bridge (AgentCommand.cpp): a light or saved camera at an explicit world pose, and taking
+// one away. One undo step each, saved with the map's scene. AddObjectAt returns the new id and throws
+// std::runtime_error when the scene refuses it.
+int AddObjectAt(const std::string &kind, const Vec3 &position, const Vec3 &angles, float fov);
+bool RemoveObject(int id, std::string &error);
 } // namespace Filmmaker::Environment

@@ -10,8 +10,18 @@ float SkyHash(float3 p) {
 }
 float SkyNoise(float3 p) {
     float3 a=floor(p),f=frac(p); f=f*f*(3-2*f);
-    return lerp(lerp(lerp(SkyHash(a),SkyHash(a+float3(1,0,0)),f.x),lerp(SkyHash(a+float3(0,1,0)),SkyHash(a+float3(1,1,0)),f.x),f.y),
-        lerp(lerp(SkyHash(a+float3(0,0,1)),SkyHash(a+float3(1,0,1)),f.x),lerp(SkyHash(a+float3(0,1,1)),SkyHash(a+1),f.x),f.y),f.z);
+    float4 px=frac((a.x+float4(0,1,0,1))*.1031);
+    float4 py=frac((a.y+float4(0,0,1,1))*.1031);
+    float4 pxy=px*(py+33.33),px33=px+33.33,pxpy=px+py;
+    float pz0=frac(a.z*.1031);
+    float4 d0=pxy+py*(pz0+33.33)+pz0*px33;
+    float4 h0=frac((pxpy+2*d0)*(pz0+d0));
+    float pz1=frac((a.z+1)*.1031);
+    float4 d1=pxy+py*(pz1+33.33)+pz1*px33;
+    float4 h1=frac((pxpy+2*d1)*(pz1+d1));
+    float4 hz=lerp(h0,h1,f.z);
+    float2 hy=lerp(hz.xy,hz.zw,f.y);
+    return lerp(hy.x,hy.y,f.x);
 }
 struct SkyLights {
     float3 sun;        // direction to the sun
@@ -82,30 +92,38 @@ void SkyScatter(float3 ray,float3 sun,float3 moon,bool withMoon,float mieScale,b
 }
 // The moon's surface: dark maria and brighter highlands over the lit sphere (n in the moon's frame).
 float MoonAlbedo(float3 n) {
-    float maria=SkyNoise(n*2.3+4.7)*.6+SkyNoise(n*4.7-2.1)*.4;
-    float detail=SkyNoise(n*11+1.3)*.6+SkyNoise(n*23-5.9)*.4;
+    static const float3 kM[4]={float3(2.3,4.7,.6),float3(4.7,-2.1,.4),float3(11,1.3,.6),float3(23,-5.9,.4)};
+    float maria=0,detail=0;
+    [loop]for(int i=0;i<4;++i){
+        float v=SkyNoise(n*kM[i].x+kM[i].y)*kM[i].z;
+        if(i<2)maria+=v;else detail+=v;
+    }
     return lerp(.95,.55,smoothstep(.46,.62,maria))*(.82+.36*detail);
 }
 // The moon's disc over the sky: rgb radiance, a = coverage (hides the stars behind it).
 float4 MoonDisc(float3 ray,SkyLights l) {
+    float4 res=0;
     float3 m=l.moon;
-    if(l.moonBrightness<=0||m.z<-.05||dot(ray,m)<cos(l.moonRadius*1.05))return 0;
-    float3 right=cross(m,float3(0,0,1));
-    right=dot(right,right)>1e-6?normalize(right):float3(1,0,0);
-    float3 up=cross(right,m);
-    float2 q=float2(dot(ray,right),dot(ray,up))/tan(max(l.moonRadius,1e-4));
-    float r2=dot(q,q);
-    if(r2>=1)return 0;
-    float3 n=float3(q,-sqrt(1-r2));                         // facing the viewer, in (right, up, m)
-    float phase=l.moonPhase*6.2831853;
-    float3 toSun=float3(sin(phase),0,cos(phase));           // 0 new (lit from behind), 0.5 full
-    float ci=dot(n,toSun),ce=-n.z;
-    float lommelSeeliger=ci>0?ci/(ci+ce):0;
-    float earthshine=.012;
-    float3 radiance=l.moonTint*l.moonBrightness*(lommelSeeliger*2+earthshine)*MoonAlbedo(n);
-    float edge=1-smoothstep(.93,1,r2);
-    float horizon=smoothstep(-.05,.03,m.z);
-    return float4(radiance*edge*horizon,edge*horizon);
+    [branch]if(l.moonBrightness>0&&m.z>=-.05&&dot(ray,m)>=cos(l.moonRadius*1.05)){
+        float3 right=cross(m,float3(0,0,1));
+        right=dot(right,right)>1e-6?normalize(right):float3(1,0,0);
+        float3 up=cross(right,m);
+        float2 q=float2(dot(ray,right),dot(ray,up))/tan(max(l.moonRadius,1e-4));
+        float r2=dot(q,q);
+        [branch]if(r2<1){
+            float3 n=float3(q,-sqrt(1-r2));                         // facing the viewer, in (right, up, m)
+            float phase=l.moonPhase*6.2831853;
+            float3 toSun=float3(sin(phase),0,cos(phase));           // 0 new (lit from behind), 0.5 full
+            float ci=dot(n,toSun),ce=-n.z;
+            float lommelSeeliger=ci>0?ci/(ci+ce):0;
+            float earthshine=.012;
+            float3 radiance=l.moonTint*l.moonBrightness*(lommelSeeliger*2+earthshine)*MoonAlbedo(n);
+            float edge=1-smoothstep(.93,1,r2);
+            float horizon=smoothstep(-.05,.03,m.z);
+            res=float4(radiance*edge*horizon,edge*horizon);
+        }
+    }
+    return res;
 }
 float3 SkyRadiance(float3 ray,SkyLights l,bool fast=false) {
     float day=smoothstep(-14,5,l.sunElevation);

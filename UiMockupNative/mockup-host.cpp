@@ -337,6 +337,7 @@ void RunFrame(float dt, bool draw) {
 	const Rect game = g.shell.GameRect();
 	if (game.Valid()) g.gameAspect = game.W() / game.H();
 
+	Filmmaker::EditOrder::TheClock().NewFrame();
 	for (const std::string& line : g.actions.Take()) RunLine(line);
 	++g.frame;
 

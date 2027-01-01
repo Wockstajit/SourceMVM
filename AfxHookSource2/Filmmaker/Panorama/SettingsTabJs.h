@@ -38,7 +38,10 @@ R"MVMTAB(
   var api = { version: 1 };
   var state = { language: 'auto', gameLanguage: 'english', layout: 'workspace', languages: [],
                 binds: { rows: [], capture: '', conflict: ['', ''] } };
+  var bindsSig = JSON.stringify(state.binds);
   var builtSig = '';
+  // Cached panel references to avoid 4x full-tree FindChildTraverse walks per tick.
+  var cachedNative = null, cachedContent = null, cachedRadio = null, cachedTab = null;
   // Whether OUR page is the one open. Kept here instead of read from the radio alone: a rebuild
   // of the menu scripts (a language or shortcut change does one) unchecks the radio without the
   // user picking another tab, which threw them back to the Video page (measured in game).
@@ -281,22 +284,24 @@ R"MVMTAB(
   // open dropdown is not torn down by the periodic state push.
   function signature() {
     return [$.MvmI18n.rev, state.language, state.gameLanguage, state.layout, state.languages.length,
-            JSON.stringify(state.binds || {})].join('|');
+            bindsSig].join('|');
   }
 
   function ensure() {
-    var lastNative = find('CrosshairRadio'), content = find('SettingsMenuContent');
+    var lastNative = valid(cachedNative) ? cachedNative : (cachedNative = find('CrosshairRadio'));
+    var content = valid(cachedContent) ? cachedContent : (cachedContent = find('SettingsMenuContent'));
     if (!valid(lastNative) || !valid(content)) return null;
     var nav = lastNative.GetParent(), host = content.GetParent();
     if (!valid(nav) || !valid(host)) return null;
 
-    var radio = find('MvmSettingsRadio');
+    var radio = valid(cachedRadio) ? cachedRadio : (cachedRadio = find('MvmSettingsRadio'));
     if (!valid(radio)) {
       // A radio created into a live group comes up checked (measured in game). The menu has just
       // opened on a native tab, so hand the selection back to the one that had it.
       var siblings = nav.Children(), wasChecked = null;
       for (var n = 0; n < siblings.length; n++) { try { if (siblings[n].checked) wasChecked = siblings[n]; } catch (e0) {} }
       radio = $.CreatePanel('RadioButton', nav, 'MvmSettingsRadio', { group: 'SettingsNavBar', class: 'content-navbar__tabs__btn' });
+      cachedRadio = radio;
       try { if (wasChecked && radio.checked) wasChecked.checked = true; } catch (e1) {}
       // The product name, the same in every language.
       var caption = mvmLabel(radio, '', {});
@@ -304,9 +309,10 @@ R"MVMTAB(
       radio.SetPanelEvent('onactivate', function () { selected = true; api.tick(); });
       builtSig = '';
     }
-    var tab = find('MvmSettingsTab');
+    var tab = valid(cachedTab) ? cachedTab : (cachedTab = find('MvmSettingsTab'));
     if (!valid(tab)) {
       tab = $.CreatePanel('Panel', host, 'MvmSettingsTab', { class: 'SettingsMenuTab Active' });
+      cachedTab = tab;
       tab.style.width = '100%'; tab.style.height = '100%'; tab.style.flowChildren = 'down';
       tab.style.opacity = '1.0'; tab.visible = false;
       builtSig = '';
@@ -338,17 +344,49 @@ R"MVMTAB(
     if (next.gameLanguage) state.gameLanguage = next.gameLanguage;
     if (next.layout) state.layout = next.layout;
     if (next.languages && next.languages.length) state.languages = next.languages;
-    if (next.binds) state.binds = next.binds;
+    if (next.binds) { state.binds = next.binds; bindsSig = JSON.stringify(state.binds); }
     api.tick();
   };
+  api.onState = function () {
+    try {
+      var raw = $.GetContextPanel().GetAttributeString('mvmsettabstate', '');
+      if (raw) api.setState(JSON.parse(raw));
+    } catch (e) {}
+  };
   api.open = function () {
-    var radio = find('MvmSettingsRadio');
+    var radio = valid(cachedRadio) ? cachedRadio : find('MvmSettingsRadio');
     if (valid(radio)) { selected = true; try { radio.checked = true; } catch (e) {} api.tick(); }
   };
-  api.tick = function () { try { ensure(); } catch (e) {} };
+  api.tick = function () { try { return !!ensure(); } catch (e) { return false; } };
   $.MvmSettingsTab = api;
-  api.tick();
-  (function repeat() { api.tick(); try { $.Schedule(0.1, repeat); } catch (e) {} })();
+
+  var menuShown = true;
+  try {
+    var initMap = GameStateAPI.GetMapBSPName() || '';
+    var initPaused = $.GetContextPanel().BHasClass('MainMenuRootPanel--PauseMenuMode');
+    if (initMap && initMap.charAt(0) !== '<' && !initPaused) menuShown = false;
+  } catch (e) {}
+  var scheduled = false;
+  function repeat() {
+    scheduled = false;
+    if (api.dead || !menuShown) return;
+    var active = api.tick();
+    scheduled = true;
+    try { $.Schedule(active ? 0.15 : 0.5, repeat); } catch (e) { scheduled = false; }
+  }
+  function wake() {
+    if (api.dead) return;
+    menuShown = true;
+    if (!scheduled) { scheduled = true; try { $.Schedule(0.05, repeat); } catch (e) { scheduled = false; } }
+  }
+  function sleep() { menuShown = false; }
+  try {
+    $.RegisterForUnhandledEvent('CSGOShowMainMenu', wake);
+    $.RegisterForUnhandledEvent('CSGOShowPauseMenu', wake);
+    $.RegisterForUnhandledEvent('CSGOHideMainMenu', sleep);
+    $.RegisterForUnhandledEvent('CSGOHidePauseMenu', sleep);
+  } catch (e) {}
+  if (menuShown) repeat();
 })();
 )MVMTAB";
 

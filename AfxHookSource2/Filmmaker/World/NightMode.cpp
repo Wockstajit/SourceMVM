@@ -11,6 +11,7 @@
 #include "../../../Shared/AfxConsole.h"
 
 #include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
+#include "../../../Deps/release/prop/cs2/sdk_src/public/icvar.h"
 
 #include <cmath>
 #include <cstdio>
@@ -68,8 +69,9 @@ const char* const kVolumeClasses[] = {
 };
 int g_volumeCount = 0;
 int g_activeVolumeIndex = -1;
-int g_scanCountdown = 0;
-constexpr int kRescanIntervalFrames = 30;
+unsigned long long g_lastDiagScanMs = 0;
+SOURCESDK::CS2::Cvar_s* g_scaleCvar = nullptr;
+size_t g_scaleCvarIndex = (size_t)-1;
 
 void ExecCmd(const char* command) {
 	if (!g_pEngineToClient || !command) return;
@@ -86,7 +88,46 @@ void EnsureCheatsUnlocked() {
 	MvmDebugLog_Linef("world.exposure", "cheats unlocked for %s", kScaleConvar);
 }
 
+bool ResolveScaleCvar() {
+	if (g_scaleCvar) return true;
+	if (!SOURCESDK::CS2::g_pCVar) return false;
+	SOURCESDK::CS2::ConVarHandle handle = SOURCESDK::CS2::g_pCVar->FindConVar(kScaleConvar, false);
+	if (!handle.IsValid()) {
+		for (SOURCESDK::uint32 i = 0; i < SOURCESDK_CS2_MAX_VALID_CVARS; ++i) {
+			SOURCESDK::CS2::Cvar_s* candidate = SOURCESDK::CS2::g_pCVar->GetCvar(i);
+			if (!candidate) break;
+			if (candidate->m_pszName && 0 == std::strcmp(candidate->m_pszName, kScaleConvar)) {
+				candidate->m_nFlags &= ~(SOURCESDK::int64)(
+					SOURCESDK_CS2_FCVAR_HIDDEN | SOURCESDK_CS2_FCVAR_DEVELOPMENTONLY);
+				handle.Set(i);
+				break;
+			}
+		}
+	}
+	if (!handle.IsValid()) return false;
+	SOURCESDK::CS2::Cvar_s* cvar = SOURCESDK::CS2::g_pCVar->GetCvar(handle.Get());
+	if (!cvar || cvar->m_eVarType != SOURCESDK::CS2::EConVarType_Float32) return false;
+	g_scaleCvar = cvar;
+	g_scaleCvarIndex = handle.Get();
+	return true;
+}
+
 void ApplyScale(float value) {
+	if (ResolveScaleCvar() && SOURCESDK::CS2::g_pCVar) {
+		const float oldVal = g_scaleCvar->m_Value.m_flValue;
+		if (oldVal != value) {
+			SOURCESDK::CS2::CVValue_t oldCv = {}, newCv = {};
+			oldCv.m_flValue = oldVal;
+			newCv.m_flValue = value;
+			g_scaleCvar->m_Value.m_flValue = value;
+			++g_scaleCvar->m_iTimesChanged;
+			SOURCESDK::CS2::ConVarHandle handle;
+			handle.Set(g_scaleCvarIndex);
+			SOURCESDK::CS2::g_pCVar->CallChangeCallback(handle, 0, &newCv, &oldCv);
+		}
+		g_lastAssertMs = GetTickCount64();
+		return;
+	}
 	char buf[96];
 	_snprintf_s(buf, sizeof(buf), _TRUNCATE, "%s %.4f", kScaleConvar, value);
 	ExecCmd(buf);
@@ -94,7 +135,11 @@ void ApplyScale(float value) {
 }
 
 // Diagnostic refresh: how many post-processing volumes exist and which one the camera is in.
+// Computed on demand when NightMode_VolumeCount / NightMode_ActiveVolumeIndex is queried.
 void UpdateVolumeDiagnostics() {
+	const unsigned long long now = GetTickCount64();
+	if (g_lastDiagScanMs != 0 && now - g_lastDiagScanMs < 500) return;
+	g_lastDiagScanMs = now;
 	g_volumeCount = WorldEntity_Count(kVolumeClasses,
 		sizeof(kVolumeClasses) / sizeof(kVolumeClasses[0]));
 
@@ -102,7 +147,7 @@ void UpdateVolumeDiagnostics() {
 	const std::ptrdiff_t offActive = WorldSchema_Offset(kWF_CamSvc_ActivePpv);
 	const std::ptrdiff_t offCamSvc = g_clientDllOffsets.C_BasePlayerPawn.m_pCameraServices;
 	if (0 == offActive || 0 == offCamSvc) return;
-	if (!g_pEntityList || !g_GetEntityFromIndex) return;
+	if (!g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex) return;
 
 	const int pawnIndex = AfxGetSpectatedPawnIndex();
 	if (pawnIndex < 0) return;
@@ -135,8 +180,8 @@ bool NightMode_Available(std::string* outReason) {
 
 float NightMode_Exposure() { return g_exposure; }
 bool  NightMode_Enabled()  { return g_exposure != kExposureAuto; }
-int   NightMode_VolumeCount() { return g_volumeCount; }
-int   NightMode_ActiveVolumeIndex() { return g_activeVolumeIndex; }
+int   NightMode_VolumeCount() { UpdateVolumeDiagnostics(); return g_volumeCount; }
+int   NightMode_ActiveVolumeIndex() { UpdateVolumeDiagnostics(); return g_activeVolumeIndex; }
 
 void NightMode_RestoreAll() {
 	g_exposure = kExposureAuto;
@@ -168,13 +213,6 @@ void NightMode_SetExposure(float exposure) {
 }
 
 void NightMode_RunFrame() {
-	// Diagnostics stay fresh even while idle -- `world health` is most useful when it can be run
-	// at any moment, not only while the feature is on.
-	if (--g_scanCountdown <= 0) {
-		g_scanCountdown = kRescanIntervalFrames;
-		UpdateVolumeDiagnostics();
-	}
-
 	const float effective = float(WorldTransient::Number("exposure", g_exposure));
 	static float previous = kExposureAuto;
 	// Eye adaptation drives the same convar while exposure is on auto; a pinned value wins.

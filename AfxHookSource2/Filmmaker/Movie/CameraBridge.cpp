@@ -3,6 +3,7 @@
 #include "../../stdafx.h"
 #include "../../CampathDrawer.h"
 #include "../../ClientEntitySystem.h"
+#include "../../MirvCommands.h"
 #include "../../MirvTime.h"
 #include "CameraRuntimeInternal.h"
 #include "FreeCamStepMath.h"
@@ -60,6 +61,7 @@ namespace Filmmaker {
 		g_MirvInputEx.m_MirvInput->SetSlowFactor(slow ? kSlowFactor : 1.0);
 	}
 	float CameraBridge_GetGameCameraFov() { return (float)g_MirvInputEx.LastCameraFov; }
+	bool CameraBridge_GameIsZoomed() { return MirvFov_IsZoomedFov((float)g_MirvInputEx.GameCameraFov); }
 
 	void CameraBridge_GetCurrentCamera(double outOrigin[3], double outAngles[3], double& outFov) {
 		outOrigin[0] = g_MirvInputEx.LastCameraOrigin[0];

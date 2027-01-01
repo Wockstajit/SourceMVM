@@ -14,6 +14,7 @@
 #include "../../EventFx/EventFx.h"
 #include "../../Platform/JsonParser.h"
 #include "../../Props/Props.h"
+#include "../../RtLighting/RtLightingPipeline.h"
 #include "../../World/AutoExposure.h"
 #include "../../World/CloudFx.h"
 #include "../../World/LightFx.h"
@@ -48,6 +49,45 @@ struct Reader {
 		return v && v->type == JsonValue::Type::Array && i < v->arr.size() ? (float)v->arr[i].AsNumber(def) : def;
 	}
 };
+
+void SeedClimateDefaults(LookModel& out) {
+	// Neutral / shipped climate defaults when environment JSON is absent (pre-map load), so cards
+	// never show fake 0.00 saturation/contrast/ambient before a demo or map initializes.
+	using K = LookModel::Key;
+	out.v[K::StormInterval] = 9.0f; out.v[K::StormStrength] = 2.0f; out.v[K::StormRadius] = 1600.0f;
+	out.v[K::Coverage] = 0.55f; out.v[K::Density] = 0.65f; out.v[K::CloudBase] = 1800.0f;
+	out.v[K::WindSpeed] = 25.0f; out.v[K::CloudRain] = 1.0f;
+	out.v[K::SunElevation] = 34.82f; out.v[K::MoonElevation] = -30.0f;
+	out.v[K::TimeOfDay] = 15.25f; out.v[K::SunPath] = 68.68f; out.v[K::SunHeight] = 60.0f;
+	out.v[K::SunPower] = 1.0f; out.v[K::Haze] = 0.4f; out.v[K::Stars] = 0.3f;
+	out.v[K::SunColorR] = 1.0f; out.v[K::SunColorG] = 1.0f; out.v[K::SunColorB] = 1.0f;
+	out.v[K::Moon] = 1.0f; out.v[K::MoonPhase] = 0.5f; out.v[K::MoonSize] = 1.5f;
+	out.v[K::MoonColorR] = 0.75f; out.v[K::MoonColorG] = 0.85f; out.v[K::MoonColorB] = 1.0f;
+	out.v[K::AutoExposure] = 1.0f; out.v[K::MapLightPower] = 1.0f; out.v[K::Ambient] = 1.0f;
+	out.v[K::PlayerFill] = 1.8f; out.v[K::FillLights] = 1.0f; out.v[K::Bounce] = 1.0f;
+	out.v[K::BounceSteps] = 1.0f; out.v[K::ContactShadows] = 1.0f; out.v[K::Ao] = 1.0f;
+	out.v[K::SkyOcclusion] = 1.0f; out.v[K::SunAngle] = 0.53f; out.v[K::LampAngle] = 1.0f;
+	out.v[K::ShadowSoftness] = 1.0f;
+	out.v[K::FogHeight] = 320.0f; out.v[K::FogNoise] = 0.4f; out.v[K::FogRange] = 4000.0f;
+	out.v[K::FogLightIntensity] = 1.0f; out.v[K::Scatter] = 0.45f; out.v[K::LightShafts] = 1.0f;
+	out.v[K::GroundFogCoverage] = 0.85f; out.v[K::GroundFogHeight] = 56.0f;
+	out.v[K::GroundFogSoftness] = 0.35f; out.v[K::GroundFogWispSize] = 36.0f;
+	out.v[K::GroundFogStreak] = 0.2f; out.v[K::GroundFogDetail] = 0.6f; out.v[K::GroundFogBillowSize] = 220.0f;
+	out.v[K::GroundFogColorR] = 0.93f; out.v[K::GroundFogColorG] = 0.91f; out.v[K::GroundFogColorB] = 0.87f;
+	out.v[K::GroundFogSun] = 1.0f; out.v[K::GroundFogShade] = 1.0f; out.v[K::GroundFogShadows] = 1.0f;
+	out.v[K::GroundFogShadeR] = 1.0f; out.v[K::GroundFogShadeG] = 1.0f; out.v[K::GroundFogShadeB] = 1.0f;
+	out.v[K::GroundFogFlow] = 1.0f; out.v[K::GroundFogPushSize] = 0.55f; out.v[K::GroundFogRecovery] = 8.0f;
+	out.v[K::GroundFogSwirl] = 0.8f; out.v[K::GroundFogWind] = 12.0f; out.v[K::GroundFogWindAngle] = 30.0f;
+	out.v[K::GroundFogChurn] = 1.0f;
+	out.v[K::Saturation] = 1.0f; out.v[K::Contrast] = 1.0f;
+	out.v[K::SnowDepth] = 0.5f; out.v[K::SnowProps] = 1.0f; out.v[K::SandDepth] = 0.5f;
+	out.v[K::SandProps] = 1.0f; out.v[K::SandHarmonize] = 1.0f;
+	out.v[K::Ripple] = 0.35f; out.v[K::ReflectionRoughness] = 0.35f; out.v[K::RainTexture] = 1.0f;
+	out.v[K::ParticleDetail] = 1.0f; out.v[K::Turbulence] = 1.0f;
+	out.v[K::GustDensity] = 1.0f; out.v[K::GustHeight] = 1.0f; out.v[K::GustWisps] = 1.0f; out.v[K::GustFloor] = 1.0f;
+	out.v[K::ParticleOpacity] = 0.65f; out.v[K::Softness] = 8.0f; out.v[K::Streak] = 12.0f;
+	out.v[K::ParticleLight] = 0.4f; out.v[K::MaskScale] = 0.02f;
+}
 
 void ReadEnvironment(const Reader& r, LookModel& out) {
 	const Reader env{ r.Get("environment") };
@@ -200,6 +240,120 @@ void ReadEventFx(const Reader& r, LookModel& out) {
 		}
 }
 
+void ReadRtLighting(const Reader& r, LookModel& out) {
+	LookModel::RtLighting& rt = out.rt;
+	using R = LookModel::RtLighting;
+	const std::string mode = r.Str("rtMode");
+	if (!mode.empty()) rt.mode = mode;
+	const std::string preset = r.Str("rtPreset");
+	if (!preset.empty()) rt.preset = preset;
+	const std::string engine = r.Str("rtEngine");
+	if (!engine.empty()) {
+		rt.engine = engine;
+	} else if (rt.mode == "off" || rt.mode.empty()) {
+		rt.engine = "off";
+	} else if (rt.preset == "offline") {
+		rt.engine = "offline";
+	} else {
+		rt.engine = "full";
+	}
+	if (r.Get("rtFeatureMask")) {
+		const int fm = r.Int("rtFeatureMask", 0);
+		rt.featureMask = fm > 0 ? static_cast<unsigned int>(fm) : 0u;
+	} else {
+		unsigned int fm = 0u;
+		const bool hasInd = r.Get("rtFeatGi") || r.Get("rtFeatShadows") || r.Get("rtFeatSun");
+		if (hasInd) {
+			if (r.Bool("rtFeatSun", r.Bool("rtFeatShadows", false))) fm |= R::kFeatDirectSun;
+			if (r.Bool("rtFeatLocalLights", r.Bool("rtFeatShadows", false))) fm |= R::kFeatLocalLights;
+			if (r.Bool("rtFeatGi", false)) fm |= R::kFeatRtgi;
+			if (r.Bool("rtFeatReflections", false)) fm |= R::kFeatReflections;
+			if (r.Bool("rtFeatGlass", false)) fm |= R::kFeatGlass;
+			if (r.Bool("rtFeatVolumetrics", false)) fm |= R::kFeatVolumetrics;
+			if (r.Bool("rtFeatSky", false)) fm |= R::kFeatSky;
+			if (r.Bool("rtFeatPost", false)) fm |= R::kFeatPost;
+		} else if (rt.engine == "raster_gi") {
+			fm = R::kFeatEeveeDefault;
+		} else if (rt.engine == "hybrid") {
+			fm = R::kFeatHybridDefault;
+		} else if (rt.Active()) {
+			fm = R::kFeatFullMask;
+		}
+		rt.featureMask = fm;
+	}
+	const std::string tonemap = r.Str("rtTonemap");
+	if (!tonemap.empty()) rt.tonemap = tonemap;
+	const std::string hdriPreset = r.Str("rtHdriPreset");
+	if (!hdriPreset.empty()) rt.hdriPreset = hdriPreset;
+	rt.hdriPath = r.Str("rtHdriPath");
+	rt.hdriProcedural = r.Bool("rtHdriProcedural", true);
+	rt.skyYaw = r.Num("rtSkyYaw", 0.0f);
+	rt.skyTilt = r.Num("rtSkyTilt", 0.0f);
+	rt.skyMirror = r.Bool("rtSkyMirror", false);
+	rt.skyClouds = r.Num("rtSkyClouds", 0.52f);
+	rt.skyHaze = r.Num("rtSkyHaze", 0.50f);
+	rt.skyStorm = r.Num("rtSkyStorm", 0.15f);
+	rt.skyDensity = r.Num("rtSkyDensity", 1.0f);
+	rt.skyHeight = r.Num("rtSkyHeight", 1500.0f);
+	rt.skyWind = r.Num("rtSkyWind", 8.0f);
+	rt.skyWindDir = r.Num("rtSkyWindDir", 30.0f);
+	rt.skyWisps = r.Num("rtSkyWisps", 0.40f);
+	rt.skyContrails = r.Num("rtSkyContrails", 0.30f);
+	rt.stars = r.Num("rtStars", 0.60f);
+	rt.moon = r.Num("rtMoon", 1.0f);
+	rt.moonPhase = r.Num("rtMoonPhase", 0.5f);
+	rt.moonSize = r.Num("rtMoonSize", 1.6f);
+	rt.timeOfDay = r.Num("rtTimeOfDay", 15.0f);
+	rt.sunPath = r.Num("rtSunPath", 68.0f);
+	rt.sunPower = r.Num("rtSunPower", 1.0f);
+	rt.sunAngle = r.Num("rtSunAngle", 1.15f);
+	for (int i = 0; i < 3; ++i) rt.sunColor[i] = r.At("rtSunColor", i, 1.0f);
+	rt.mapLightPower = r.Num("rtMapLightPower", 1.0f);
+	rt.fillLights = r.Bool("rtFillLights", true);
+	rt.giBounce = r.Num("rtGiBounce", 1.0f);
+	rt.giSky = r.Num("rtGiSky", 1.0f);
+	rt.playerFill = r.Num("rtPlayerFill", 1.0f);
+	rt.shadowSoftness = r.Num("rtShadowSoftness", 1.0f);
+	rt.lampAngle = r.Num("rtLampAngle", 1.0f);
+	rt.sharpness = r.Num("rtSharpness", 0.20f);
+	rt.detailPreserve = r.Num("rtDetailPreserve", 0.55f);
+	const std::string denMode = r.Str("rtDenoiserMode");
+	if (!denMode.empty()) rt.denoiserMode = denMode;
+	const std::string denActive = r.Str("rtDenoiserActive");
+	if (!denActive.empty()) rt.denoiserActive = denActive;
+	const std::string denQual = r.Str("rtDenoiserQuality");
+	if (!denQual.empty()) rt.denoiserQuality = denQual;
+	rt.denoiserStatus = r.Str("rtDenoiserStatus");
+	rt.denoiserGpuArch = r.Str("rtDenoiserGpuArch");
+	rt.dlssMissing = r.Bool("rtDlssMissing", false);
+	rt.dlssDownload = r.Str("rtDlssDownload");
+	rt.dlssDownloadError = r.Str("rtDlssDownloadError");
+	rt.denoiserDlssAvail = r.Bool("rtDenoiserDlssAvail", false);
+	rt.denoiserFsrAvail = r.Bool("rtDenoiserFsrAvail", false);
+	rt.giSpp = r.Int("rtGiSpp", 2);
+	rt.pathMask = (unsigned int)r.Int("rtPathMask", 0);
+	rt.wetness = r.Num("rtWetness", 0.0f);
+	rt.puddles = r.Num("rtPuddles", 0.0f);
+	rt.rain = r.Num("rtRain", 0.0f);
+	rt.fog = r.Num("rtFog", 0.0f);
+	rt.debris = r.Num("rtDebris", 0.0f);
+	rt.useEngineRain = r.Bool("rtUseEngineRain", true);
+	rt.autoExposure = r.Bool("rtAutoExp", true);
+	rt.exposureEv = r.Num("rtExposureEv", 0.0f);
+	rt.offlineSpp = r.Int("rtOfflineSpp", 32);
+	rt.progressive = r.Bool("rtProgressive", false);
+	rt.shutterSubframes = r.Int("rtShutterSubframes", 1);
+	rt.shutterAngle = r.Num("rtShutterAngle", 180.0f);
+	const std::string kernel = r.Str("rtShutterKernel");
+	if (!kernel.empty()) rt.shutterKernel = kernel;
+	rt.frameMs = r.Num("rtFrameMs", 0.0f);
+	rt.gpuMs = r.Num("rtGpuMs", 0.0f);
+	rt.vramMiB = r.Num("rtVramMiB", 0.0f);
+	const int mask = r.Int("rtReadyMask", 0);
+	rt.readyMask = mask > 0 ? static_cast<unsigned int>(mask) : 0u;
+	rt.initialized = r.Bool("rtInitialized", false);
+}
+
 } // namespace
 
 void FillLookModel(LookModel& out) {
@@ -214,22 +368,30 @@ void FillLookModel(LookModel& out) {
 	SkyboxLibrary_AppendStateJson(members);
 	SkyboxBuilder_AppendStateJson(members);
 	CloudFx_AppendStateJson(members);
+	Filmmaker::RtLighting::RtLightingPipeline::Instance().AppendStateJson(members);
 
 	static std::string s_text;
 	static LookModel s_parsed;
+	static const LookModel* s_lastOut = nullptr;
 	std::string text = members.str();
-	if (text != s_text) {
+	const bool changed = (text != s_text);
+	if (changed) {
 		s_text.swap(text);
 		s_parsed = LookModel();
+		SeedClimateDefaults(s_parsed);
 		JsonValue root;
 		if (s_text.size() >= 2 && s_text[0] == ',' && JsonParse("{" + s_text.substr(1) + "}", root)) {
 			const Reader r{ &root };
 			ReadEnvironment(r, s_parsed);
 			ReadWorld(r, s_parsed);
 			ReadEventFx(r, s_parsed);
+			ReadRtLighting(r, s_parsed);
 		}
 	}
-	out = s_parsed;
+	if (changed || s_lastOut != &out) {
+		out = s_parsed;
+		s_lastOut = &out;
+	}
 
 	// Plain getters.
 	out.foliageWind = Props_WindStrength();

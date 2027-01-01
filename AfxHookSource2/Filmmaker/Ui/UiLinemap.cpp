@@ -3,6 +3,7 @@
 #include "UiLinemap.h"
 
 #include "UiTheme.h"
+#include "UiWidgets.h"
 
 #include <algorithm>
 #include <cmath>
@@ -145,13 +146,16 @@ void Linemap_Draw(ImDrawList* dl, const Rect& r, ImU32 tint, double time) {
 	}
 	dl->PopTextureID();
 
+	// Respect reducedMotion: keep the static survey contour tile without pulsing cell flashes.
+	if (CurrentScope().reducedMotion) return;
+
 	// Cells that light up and fade: one shape per block at most, each block on its own clock.
 	const float unit = (float)g_map.fine * 2.0f;
 	const float block = unit * 4.0f;
 	const int bx0 = (int)std::floor(r.min.x / block), bx1 = (int)std::floor((r.max.x - 0.01f) / block);
 	const int by0 = (int)std::floor(r.min.y / block), by1 = (int)std::floor((r.max.y - 0.01f) / block);
 	if ((bx1 - bx0 + 1) * (by1 - by0 + 1) > 20000) return;
-	constexpr double kPeriod = 3.2; // seconds from lit to dark
+	constexpr double kPeriod = 5.0; // seconds from lit to dark (calm peripheral cadence)
 	for (int by = by0; by <= by1; ++by) {
 		for (int bx = bx0; bx <= bx1; ++bx) {
 			const uint32_t hb = Hash((uint32_t)bx, (uint32_t)by, 101u);
@@ -159,7 +163,7 @@ void Linemap_Draw(ImDrawList* dl, const Rect& r, ImU32 tint, double time) {
 			const double slot = std::floor(clock);
 			const float f = (float)(clock - slot);
 			const uint32_t k = Hash((uint32_t)bx * 7u + (uint32_t)(int64_t)slot * 131u, (uint32_t)by * 13u + (uint32_t)(int64_t)slot * 17u, 211u);
-			if (k % 100u >= 13u) continue;
+			if (k % 100u >= 7u) continue;
 			const float env = std::sin(f * 3.14159265f);
 			int cx = 0, cy = 0, cw = 4, ch = 4;
 			const uint32_t shape = (k >> 8) % 10u;
@@ -169,7 +173,7 @@ void Linemap_Draw(ImDrawList* dl, const Rect& r, ImU32 tint, double time) {
 			const ImVec2 a(std::max(x0, r.min.x), std::max(y0, r.min.y));
 			const ImVec2 b(std::min(x0 + cw * unit, r.max.x), std::min(y0 + ch * unit, r.max.y));
 			if (b.x <= a.x || b.y <= a.y) continue;
-			dl->AddRectFilled(a, b, Fade(tint, 0.42f * env * env));
+			dl->AddRectFilled(a, b, Fade(tint, 0.22f * env * env));
 		}
 	}
 }

@@ -22,7 +22,10 @@ constexpr int kManifestFormat = 4;
 // 5: readers follow ValveResourceFormat 21.1 (KV3 node types 22, 23, 26, 27; entity attributes
 //    dropped; world-node skins and material overrides on casters).
 // 6: casters MVMCAST7 keep the triangles of water surfaces.
-constexpr int kExtractorVersion = 6;
+// 7: casters MVMCAST8 add full RT PBR materials, FP32 UVs, blend metadata, and mip-capped BC7/BC4 textures.
+// 8: ClassifySurface honors surfaceProp over name, stops marking opaque parallax windows as GLASS, and sets RT_MAT_FLAG_ROUGH_IN_NORMAL_ALPHA.
+// 9: window panes let light rays through (RT_MAT_CUTOFF_LIGHT_PANE).
+constexpr int kExtractorVersion = 9;
 
 struct ExtractOptions {
     std::function<void(const std::string &)> progress;

@@ -44,30 +44,84 @@ std::string CleanName(const std::string& text) {
 // ------------------------------------------------------------------------------------- DESTINATION
 
 void DestinationGroup(PanelCtx& c, Column& col) {
-	const RenderModel::Output& o = c.m.render.out;
+	const RenderModel& r = c.m.render;
+	const RenderModel::Output& o = r.out;
 	if (!Group(c, col, "render.destination", T("DESTINATION"), true, o.formatName.c_str())) return;
 
-	// Where the take lands.
+	using FS = RenderModel::Output::FolderStatus;
+	const bool badPath = !o.folder.empty() && (o.folderStatus == FS::InvalidSyntax || o.folderStatus == FS::MissingRoot);
+	const bool missingDir = !o.folder.empty() && o.folderStatus == FS::MissingDir;
+	const bool errBorder = (o.folder.empty() && !o.folderPending) || badPath;
+
+	// Where the take lands: full-width middle-ellipsized path box + clean action bar below so long
+	// paths and localized labels ("Choose folder...", "Open folder", "Copy") never overlap or clip.
 	{
-		const Rect row = col.Row(34.0f);
-		const float bw = ButtonWidth(T("Choose folder\xE2\x80\xA6"));
-		const float gap = S(6.0f);
-		const Rect box(row.min.x, row.min.y, row.max.x - bw - gap, row.max.y);
 		const Surface& s = Surf();
-		DL()->AddRectFilled(box.min, box.max, s.field, S(s.controlRadius));
-		DL()->AddRect(box.min, box.max, o.folder.empty() && !o.folderPending ? Ink::DangerLine : s.fieldLine, S(s.controlRadius), 0, 1.0f);
+		const Rect box = col.Row(32.0f);
+		DL()->AddRectFilled(box.min, box.max, s.well, S(s.controlRadius));
+		DL()->AddRect(box.min, box.max,
+			errBorder ? Ink::DangerLine : (missingDir ? Fade(Ink::Warn, 0.7f) : s.fieldLine),
+			S(s.controlRadius), 0, 1.0f);
 		char buf[600];
 		const char* text = o.folderPending ? T("Choosing\xE2\x80\xA6 (a folder dialog is open)")
 			: (o.folder.empty() ? T("No folder chosen yet.")
-				: Ellipsize(FontRole::Small, o.folder.c_str(), box.W() - S(20.0f), buf, sizeof(buf)));
+				: EllipsizeMiddle(FontRole::Small, o.folder.c_str(), std::max(S(32.0f), box.W() - S(18.0f)), buf, sizeof(buf)));
 		TextIn(DL(), FontRole::Small, Rect(box.min.x + S(10.0f), box.min.y, box.max.x - S(8.0f), box.max.y),
-			o.folder.empty() && !o.folderPending ? Ink::Danger : Ink::Strong, text, 0.0f);
-		if (Button("folder", Rect(row.max.x - bw, row.min.y, row.max.x, row.max.y), T("Choose folder\xE2\x80\xA6"), ButtonKind::Plain,
-			!o.folderPending))
+			errBorder ? Ink::Danger : (missingDir ? Ink::Warn : Ink::Strong), text, 0.0f);
+		if (!o.folder.empty() && !o.folderPending && ImGui::IsMouseHoveringRect(box.min, box.max))
+			ImGui::SetTooltip("%s", o.folder.c_str());
+
+		const Rect actRow = col.Row(s.controlH);
+		const float gap = S(6.0f);
+		const float copyW = CopyButtonWidth(T("Copy"), T("Done"));
+		const float openFullW = r.openPath ? ButtonWidth(T("Open folder")) : 0.0f;
+		const float openIconW = r.openPath ? S(s.controlH) : 0.0f;
+		const float chooseNeed = ButtonWidth(T("Choose folder\xE2\x80\xA6"));
+		const bool openAsText = r.openPath && (chooseNeed + openFullW + copyW + gap * 2.0f <= actRow.W());
+		const float openW = openAsText ? openFullW : openIconW;
+		const float rightW = copyW + (openW > 0.0f ? openW + gap : 0.0f);
+		const float chooseW = std::max(S(64.0f), actRow.W() - rightW - gap);
+		if (Button("folder", Rect(actRow.min.x, actRow.min.y, actRow.min.x + chooseW, actRow.max.y),
+			T("Choose folder\xE2\x80\xA6"), ButtonKind::Plain, !o.folderPending))
 			c.act.Run("mirv_filmmaker render output folder");
+		float x = actRow.max.x - rightW;
+		if (openW > 0.0f) {
+			const bool canOpen = !o.folder.empty() && !badPath && !o.folderPending;
+			const Rect openR(x, actRow.min.y, x + openW, actRow.max.y);
+			if (openAsText) {
+				if (Button("openFolder", openR, T("Open folder"), ButtonKind::Quiet, canOpen))
+					r.openPath(o.folder.c_str());
+			} else {
+				if (IconButton("openFolder", openR, Icon::Folder, ButtonKind::Quiet, canOpen, T("Open folder")))
+					r.openPath(o.folder.c_str());
+			}
+			x += openW + gap;
+		}
+		CopyButton("copyFolder", Rect(x, actRow.min.y, actRow.max.x, actRow.max.y), T("Copy"), T("Done"),
+			o.folder.empty() ? nullptr : o.folder.c_str(), ButtonKind::Quiet, !o.folder.empty() && !o.folderPending);
 	}
-	// The take name is what lands on disk.
-	NoteRow(col, TF("Take: {0}_<timestamp>", o.project.empty() ? "render" : o.project.c_str()), Ink::Muted);
+	if (badPath) {
+		NoticeBanner("dest.bad", col, NoticeTone::Danger, T("Unavailable"), o.folderDetail.c_str());
+	} else if (missingDir) {
+		NoticeBanner("dest.miss", col, NoticeTone::Warn, T("No folder"), o.folderDetail.c_str());
+	}
+
+	// Editable Take name (wired to `mirv_filmmaker render output project`), with live unique-folder
+	// preview proving each take writes into its own timestamped subfolder without overwriting prior takes.
+	{
+		const Rect row = col.Row();
+		const float lw = LabelWidth(T("Take name"));
+		TextIn(DL(), FontRole::Body, Rect(row.min.x, row.min.y, row.min.x + lw, row.max.y),
+			r.jobActive ? Fade(Ink::Soft, 0.45f) : Ink::Soft, T("Take name"), 0.0f);
+		std::string typed;
+		const char* shown = o.project.empty() ? "render" : o.project.c_str();
+		if (RenderParts::TextField("project", Rect(row.min.x + lw, row.min.y, row.max.x, row.max.y),
+			shown, "mvm_render", false, !r.jobActive, typed)) {
+			const std::string clean = SanitizeTakePreview(CleanName(typed));
+			c.act.Run("mirv_filmmaker render output project %s", clean.c_str());
+		}
+		NoteRow(col, TF("Take: {0}_<timestamp>", SanitizeTakePreview(o.project).c_str()), Ink::Muted);
+	}
 
 	// What it is written as: a video, or one image per frame.
 	struct Format { const char* token; const char* name; bool sequence; };
@@ -142,6 +196,7 @@ void PictureGroup(PanelCtx& c, Column& col, Local& local) {
 		// Not during a job: the take is the size of the window it started at (the command refuses too).
 		if (SegmentedRow("size", col, T("Set size"), labels, n, cur, any && !r.jobActive) && cur >= 0)
 			c.act.Run("mirv_filmmaker window size %d %d", sizes[which[cur]][0], sizes[which[cur]][1]);
+		Tooltip(T("Set the live CS2 render size for filming."));
 	}
 	NoteRow(col, sceneSmall
 		? TF("CS2 is drawing at {0} \xC3\x97 {1} inside a {2} \xC3\x97 {3} window, so that is the video you get. Turn off FidelityFX Super Resolution in Settings > Video.",
@@ -156,7 +211,7 @@ void PictureGroup(PanelCtx& c, Column& col, Local& local) {
 			: T("No ReShade look in this video. To add one, switch on Use DLSS 5 in the launcher.")),
 		o.reshade == 1 ? Ink::Warn : Ink::Muted);
 
-	// Frame rate: the presets, or a typed number.
+	// Frame rate: the presets, or a typed number (shown only when Custom is active — no blank box).
 	{
 		static const int rates[5] = { 24, 30, 50, 60, 120 };
 		int cur = -1;
@@ -166,6 +221,7 @@ void PictureGroup(PanelCtx& c, Column& col, Local& local) {
 		const char* labels[6] = { Str(rates[0]), Str(rates[1]), Str(rates[2]), Str(rates[3]), Str(rates[4]), T("Custom") };
 		int v = custom ? 5 : cur;
 		if (SegmentedRow("fps", col, T("Frame rate"), labels, 6, v)) {
+			local.fpsError.clear();
 			if (v == 5) {
 				local.fpsCustom = true;
 			} else {
@@ -173,11 +229,20 @@ void PictureGroup(PanelCtx& c, Column& col, Local& local) {
 				c.act.Run("mirv_filmmaker render output fps %d", rates[v]);
 			}
 		}
-		const Rect row = col.Row();
-		std::string typed;
-		if (TextField("fpsField", FieldRect(col, row, T("Frame rate")), Fmt("%d fps", o.fps), T("type a number, Enter"), true, custom, typed)) {
-			const int n = atoi(typed.c_str());
-			if (n > 0) c.act.Run("mirv_filmmaker render output fps %d", n);
+		if (custom) {
+			const Rect row = col.Row();
+			std::string typed;
+			if (RenderParts::TextField("fpsField", FieldRect(col, row, T("Frame rate")), Fmt("%d fps", o.fps),
+				T("type a number, Enter"), true, true, typed)) {
+				const int n = atoi(typed.c_str());
+				if (n >= 1 && n <= 1000) {
+					local.fpsError.clear();
+					c.act.Run("mirv_filmmaker render output fps %d", n);
+				} else {
+					local.fpsError = "1 \xE2\x80\x93 1000 fps";
+				}
+			}
+			if (!local.fpsError.empty()) NoteRow(col, local.fpsError.c_str(), Ink::Danger);
 		}
 	}
 }
@@ -205,8 +270,9 @@ void EncodingGroup(PanelCtx& c, Column& col, Local& local) {
 			for (int i = 0; i < 4; ++i)
 				if (o.crf == crfs[i]) v = i;
 		if (SegmentedRow("quality", col, T("Quality"), labels, 5, v, mp4) && v >= 0) {
+			local.bitrateError.clear();
 			if (v == 4) {
-				// Entering bitrate mode is the field going live; the value itself commits on Enter.
+				// Entering bitrate mode opens the bitrate input; value commits on Enter or blur.
 				local.qualityBitrate = true;
 				if (!(o.bitrateKbps > 0)) c.act.Run("mirv_filmmaker render output bitrate 8000");
 			} else {
@@ -215,12 +281,25 @@ void EncodingGroup(PanelCtx& c, Column& col, Local& local) {
 				c.act.Run("mirv_filmmaker render output quality %d", crfs[v]);
 			}
 		}
-		const Rect row = col.Row();
-		std::string typed;
-		if (TextField("bitrateField", FieldRect(col, row, T("Quality")), o.bitrateKbps > 0 ? Fmt("%d kbps", o.bitrateKbps) : "", "kbps",
-			true, mp4 && bitrate, typed)) {
-			const int n = atoi(typed.c_str());
-			if (n >= 0) c.act.Run("mirv_filmmaker render output bitrate %d", n);
+		// Only show the bitrate input row while Bitrate mode is active (hides the blank Quality box).
+		if (mp4 && bitrate) {
+			const Rect row = col.Row();
+			std::string typed;
+			if (RenderParts::TextField("bitrateField", FieldRect(col, row, T("Quality")),
+				o.bitrateKbps > 0 ? Fmt("%d kbps", o.bitrateKbps) : "", "kbps", true, true, typed)) {
+				const int n = atoi(typed.c_str());
+				if (n == 0) {
+					local.bitrateError.clear();
+					local.qualityBitrate = false;
+					c.act.Run("mirv_filmmaker render output bitrate 0");
+				} else if (n > 0 && n <= 400000) {
+					local.bitrateError.clear();
+					c.act.Run("mirv_filmmaker render output bitrate %d", n);
+				} else {
+					local.bitrateError = "1 \xE2\x80\x93 400,000 kbps";
+				}
+			}
+			if (!local.bitrateError.empty()) NoteRow(col, local.bitrateError.c_str(), Ink::Danger);
 		}
 	}
 
@@ -248,7 +327,9 @@ void EncodingGroup(PanelCtx& c, Column& col, Local& local) {
 	const char* note = (o.encoder == 2 && o.nvenc == 2)
 		? T("Auto \xE2\x86\x92 GPU (NVENC). GPU encoding never slows a render down; CPU encoding can.")
 		: o.nvencNote.c_str();
-	NoteRow(col, note, (o.encoder == 1 && o.nvenc == 3) ? Ink::Danger : Ink::Muted);
+	const ImU32 noteInk = (o.encoder == 1 && o.nvenc == 3) ? Ink::Danger
+		: (o.nvenc == 3 ? Ink::Warn : Ink::Muted);
+	NoteRow(col, note, noteInk);
 }
 
 // -------------------------------------------------------------------------------------------- EXTRAS
@@ -267,6 +348,7 @@ void ExtrasGroup(PanelCtx& c, Column& col) {
 	float scale = p.aeScale;
 	SliderSpec scaleSpec;
 	scaleSpec.min = 0.01f; scaleSpec.max = 100.0f; scaleSpec.step = 0.01f; scaleSpec.power = 3.0f;
+	scaleSpec.hasDefault = true; scaleSpec.defaultValue = 1.0f;
 	if (SliderRow("aescale", col, T("Scale"), scale, scaleSpec, Fmt("%.2f px/u", scale), p.cameraData)) {
 		if (scale >= 0.01f && scale <= 100.0f) c.act.Run("mirv_filmmaker render pass aescale %.3f", scale);
 	}
@@ -307,8 +389,10 @@ void KillFeedGroup(PanelCtx& c, Column& col) {
 		(shownInRender || !any) ? Ink::Muted : Ink::Warn);
 
 	const int n = std::min((int)r.killFeedPlayers.size(), RenderModel::kKillFeedRows);
+	bool anyRenamed = false;
 	for (int i = 0; i < n; ++i) {
 		const RenderModel::KillFeedPlayer& p = r.killFeedPlayers[(size_t)i];
+		if (!p.shown.empty()) anyRenamed = true;
 		const Rect row = col.Row();
 		const float gap = S(6.0f);
 		const float closeW = S(28.0f);
@@ -318,7 +402,7 @@ void KillFeedGroup(PanelCtx& c, Column& col) {
 			Ellipsize(FontRole::Small, p.name.c_str(), nameW - gap, buf, sizeof(buf)), 0.0f);
 		ImGui::PushID(i);
 		std::string typed;
-		if (TextField("name", Rect(row.min.x + nameW, row.min.y, row.max.x - closeW - gap, row.max.y), p.shown.c_str(),
+		if (RenderParts::TextField("name", Rect(row.min.x + nameW, row.min.y, row.max.x - closeW - gap, row.max.y), p.shown.c_str(),
 			T("their own name"), false, true, typed)) {
 			const std::string clean = CleanName(typed);
 			if (clean.empty()) c.act.Run("mirv_filmmaker killfeed name %d", i + 1);
@@ -330,6 +414,13 @@ void KillFeedGroup(PanelCtx& c, Column& col) {
 			T("Back to the real name.")))
 			c.act.Run("mirv_filmmaker killfeed name %d", i + 1);
 		ImGui::PopID();
+	}
+	if (anyRenamed) {
+		const char* labels[1] = { T("Reset") };
+		const ButtonKind kinds[1] = { ButtonKind::Quiet };
+		if (ButtonsRow("kfResetAll", col, "", labels, kinds, 1) == 0)
+			c.act.Run("mirv_filmmaker killfeed name clear");
+		Tooltip(T("Back to the real name."));
 	}
 }
 
@@ -347,18 +438,18 @@ void WhenEndsGroup(PanelCtx& c, Column& col, Local& local) {
 	float volume = (float)r.soundVolume;
 	SliderSpec spec;
 	spec.min = 0.0f; spec.max = 100.0f; spec.step = 1.0f;
+	spec.hasDefault = true; spec.defaultValue = 60.0f;
 	const bool changed = SliderRow("volume", col, T("Volume"), volume, spec, Fmt("%d%%", (int)std::lround(volume)), r.soundOn);
 	const bool active = ImGui::IsItemActive();
 	if (changed) {
 		local.soundDragged = true;
 		c.act.Run("mirv_filmmaker render sound volume %d", (int)std::lround(volume));
 	}
-	// A drag ends with the chime at the new volume.
-	if (local.soundWasActive && !active && local.soundDragged) {
+	// A drag, a click or a typed number ends with the chime at the new volume.
+	if (!active && local.soundDragged) {
 		c.act.Run("mirv_filmmaker render sound test");
 		local.soundDragged = false;
 	}
-	local.soundWasActive = active;
 	Tooltip(T("How loud the chime is. It plays through Windows, so the game volume does not change it."));
 
 	const char* labels[1] = { T("Play the sound") };

@@ -113,9 +113,20 @@ void CalculateHlaeRoamingAppDataFolderOnce()
 
 	PWSTR path = nullptr;
 
-	if (S_OK == SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_DEFAULT,0,&path))
+	// %APPDATA% first, as the rest of the filmmaker module reads it: a second CS2 started beside the
+	// first gets its own (launch-cs2-netcon.ps1 -Beside), so the two never save over each other.
+	std::wstring roaming;
+	if (const DWORD needed = GetEnvironmentVariableW(L"APPDATA", nullptr, 0))
 	{
-		g_HlaeRoamingAppDataFolderW = path;
+		roaming.resize(needed);
+		roaming.resize(GetEnvironmentVariableW(L"APPDATA", &roaming[0], needed));
+	}
+	if (roaming.empty() && S_OK == SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_DEFAULT,0,&path))
+		roaming = path;
+
+	if (!roaming.empty())
+	{
+		g_HlaeRoamingAppDataFolderW = roaming;
 
 		size_t fp = g_HlaeRoamingAppDataFolderW.find_last_of(L'\\');
 		if (std::string::npos == fp || g_HlaeRoamingAppDataFolderW.length() != fp)

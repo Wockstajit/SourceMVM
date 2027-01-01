@@ -163,6 +163,91 @@ struct LookModel {
 		std::vector<Template> templates;
 	} eventFx;
 
+	// ---- Ray Tracing replacement lighting renderer (`mirv_rt`, RtLightingPipeline)
+	struct RtLighting {
+		// Mirror of RtLightingAbi.h RT_FEAT_* bitmask (engine-free for UiMockupNative WASM).
+		static constexpr unsigned int kFeatDirectSun     = 1u << 0;
+		static constexpr unsigned int kFeatLocalLights   = 1u << 1;
+		static constexpr unsigned int kFeatRtgi          = 1u << 2;
+		static constexpr unsigned int kFeatReflections   = 1u << 3;
+		static constexpr unsigned int kFeatGlass         = 1u << 4;
+		static constexpr unsigned int kFeatVolumetrics   = 1u << 5;
+		static constexpr unsigned int kFeatSky           = 1u << 6;
+		static constexpr unsigned int kFeatPost          = 1u << 7;
+		static constexpr unsigned int kFeatDirectShadows = kFeatDirectSun | kFeatLocalLights;
+		static constexpr unsigned int kFeatEeveeDefault  = kFeatRtgi;
+		static constexpr unsigned int kFeatHybridDefault = kFeatDirectShadows | kFeatRtgi | kFeatReflections | kFeatSky | kFeatPost;
+		static constexpr unsigned int kFeatFullMask      = kFeatDirectShadows | kFeatRtgi | kFeatReflections | kFeatGlass | kFeatVolumetrics | kFeatSky | kFeatPost;
+
+		std::string mode = "off";           // off|debug_albedo|debug_normal|debug_mat|gbuffer|direct|rtgi|reflections|full
+		std::string engine = "off";         // off|raster_gi|hybrid|full|offline
+		std::string preset = "balanced";    // perf|balanced|high|offline
+		unsigned int featureMask = 0u;      // bitmask of kFeat*
+		std::string tonemap = "agx_punchy"; // agx|agx_punchy|aces|neutral
+		std::string hdriPreset = "storm";   // golden|storm|overcast|custom
+		std::string hdriPath;               // custom .hdr/.exr path, "" when procedural
+		bool hdriProcedural = true;
+		float skyYaw = 0.0f;
+		float skyTilt = 0.0f;
+		bool skyMirror = false;
+		float skyClouds = 0.52f;
+		float skyHaze = 0.50f;
+		// Weather layer and night sky (`mirv_rt sky_storm` ... `moon_size`).
+		float skyStorm = 0.15f, skyDensity = 1.0f, skyHeight = 1500.0f, skyWind = 8.0f, skyWindDir = 30.0f;
+		float skyWisps = 0.40f, skyContrails = 0.30f;
+		float stars = 0.60f, moon = 1.0f, moonPhase = 0.5f, moonSize = 1.6f;
+		float timeOfDay = 15.0f, sunPath = 68.0f;
+		float sunPower = 1.0f;
+		float sunAngle = 1.15f;
+		float sunColor[3] = { 1.0f, 1.0f, 1.0f };
+		float mapLightPower = 1.0f;
+		bool fillLights = true;
+		float giBounce = 1.0f;
+		float giSky = 1.0f;
+		float playerFill = 1.0f;
+		float shadowSoftness = 1.0f;
+		float lampAngle = 1.0f;
+		float sharpness = 0.20f;            // FidelityFX CAS sharpness (0..1)
+		float detailPreserve = 0.55f;       // Crisp SVGF v2 detail preservation (0..1)
+		std::string denoiserMode = "auto";      // auto|dlss_rr|fsr_rr|svgf_v2
+		std::string denoiserActive = "svgf_v2"; // dlss_rr|fsr_rr|svgf_v2
+		std::string denoiserQuality = "dlaa";   // dlaa|quality|balanced|performance|ultra_performance
+		std::string denoiserStatus;             // truthful live denoiser status text
+		std::string denoiserGpuArch;            // detected GPU architecture name
+		bool dlssMissing = false;               // an RTX card, but NVIDIA's library is not on this PC
+		std::string dlssDownload = "idle";      // idle|running|done|failed
+		std::string dlssDownloadError;
+		bool denoiserDlssAvail = false;
+		bool denoiserFsrAvail = false;
+		int giSpp = 2;                          // interactive GI rays / pixel (1..4)
+		unsigned int pathMask = 0u;             // path traced live: 1 shadows, 2 gi, 4 reflections (mirv_rt path)
+		float wetness = 0.0f;
+		float puddles = 0.0f;
+		float rain = 0.0f;
+		float fog = 0.0f;
+		float debris = 0.0f;
+		bool useEngineRain = true;          // true = existing engine rain overlay, false = DXR rain
+		bool autoExposure = true;
+		float exposureEv = 0.0f;
+		int offlineSpp = 32;
+		bool progressive = false;
+		int shutterSubframes = 1;
+		float shutterAngle = 180.0f;
+		std::string shutterKernel = "tent"; // box|tent|trapezoid
+		float frameMs = 0.0f;
+		float gpuMs = 0.0f;
+		float vramMiB = 0.0f;
+		unsigned int readyMask = 0u;
+		bool initialized = false;
+
+		bool Active() const {
+			return (!engine.empty() && engine != "off") || (!mode.empty() && mode != "off");
+		}
+		bool HasFeat(unsigned int bits) const { return (featureMask & bits) == bits; }
+		bool AnyFeat(unsigned int bits) const { return (featureMask & bits) != 0u; }
+		float DisplayMs() const { return gpuMs > 0.01f ? gpuMs : frameMs; }
+	} rt;
+
 	// ---- the tab footer
 	bool keepEffects = true;             // "Keep between demos"
 

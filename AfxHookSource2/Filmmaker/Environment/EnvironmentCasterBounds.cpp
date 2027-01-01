@@ -9,6 +9,8 @@ namespace Filmmaker::Environment {
 using Microsoft::WRL::ComPtr;
 namespace {
 constexpr UINT MaxBounds=8192,BlockVertices=1536;
+constexpr GUID BoundsBufferSerialTag={0x9c42e81b,0x73d1,0x4a82,{0x9f,0x34,0x61,0xc5,0x08,0xbe,0x74,0x2a}};
+uint64_t NextBoundsBufferSerial(){static uint64_t next=1;return next++;}
 // Parses one completed readback. `padding` grows every block (late bounds); any malformed block
 // fails the whole read so the caller falls back to keeping every caster.
 bool ParseBounds(ID3D11DeviceContext* immediate,ID3D11Buffer* readback,UINT blocks,bool wait,float padding,
@@ -27,18 +29,26 @@ bool ParseBounds(ID3D11DeviceContext* immediate,ID3D11Buffer* readback,UINT bloc
 }
 
 bool CasterShadowCuller::Initialize(ID3D11Device* input){
-    if(!input)return false;
-    device=input;
+    device=input;measure.Reset();cull.Reset();constants.Reset();entries.clear();
+    initialized=false;initFailed=false;
+    return device!=nullptr;
+}
+bool CasterShadowCuller::EnsureInitialized(){
+    if(initialized)return true;
+    if(initFailed||!device)return false;
     auto compile=[&](const char* source,size_t bytes,const char* entry,ComPtr<ID3D11ComputeShader>& result){
         ComPtr<ID3DBlob> code,error;
         return SUCCEEDED(CompileEnvironmentShader(source,bytes,"EnvironmentCasterCull",nullptr,entry,
             "cs_5_0",D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,&code,&error))&&
             SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&result));
     };
-    if(!compile(CasterBoundsShader,sizeof(CasterBoundsShader)-1,"SpatialBounds",measure)||
-       !compile(CasterCullShader,sizeof(CasterCullShader)-1,"Cull",cull))return false;
     D3D11_BUFFER_DESC d{};d.ByteWidth=16+BatchFaces*96;d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
-    return SUCCEEDED(device->CreateBuffer(&d,nullptr,&constants));
+    if(!compile(CasterBoundsShader,sizeof(CasterBoundsShader)-1,"SpatialBounds",measure)||
+       !compile(CasterCullShader,sizeof(CasterCullShader)-1,"Cull",cull)||
+       FAILED(device->CreateBuffer(&d,nullptr,&constants))){
+        measure.Reset();cull.Reset();constants.Reset();initFailed=true;return false;
+    }
+    initialized=true;return true;
 }
 void CasterShadowCuller::NextFrame(uint64_t generation){
     for(auto it=entries.begin();it!=entries.end();){
@@ -47,7 +57,7 @@ void CasterShadowCuller::NextFrame(uint64_t generation){
 }
 bool CasterShadowCuller::Prepare(ID3D11DeviceContext* ctx,const CasterVertexStream& stream,
                                const Matrix* matrices,UINT faces,uint64_t generation){
-    if(!ctx||!constants||!measure||!cull||!matrices||!faces||faces>BatchFaces||!stream.buffer||!stream.count||stream.stride<12||
+    if(!ctx||!EnsureInitialized()||!constants||!measure||!cull||!matrices||!faces||faces>BatchFaces||!stream.buffer||!stream.count||stream.stride<12||
        stream.count>UINT_MAX/stream.stride||(!stream.gpuCount&&stream.count%3))return false;
     for(UINT f=0;f<faces;++f)for(float value:matrices[f])if(!std::isfinite(value))return false;
     D3D11_BUFFER_DESC source{};stream.buffer->GetDesc(&source);
@@ -96,7 +106,7 @@ bool CasterShadowCuller::Prepare(ID3D11DeviceContext* ctx,const CasterVertexStre
         std::copy(frustum.planes.begin(),frustum.planes.end(),p.planes.begin()+f*6);}
     static_assert(sizeof(p)==16+BatchFaces*96,"Caster cull constants");
     // Both immediate and deferred callers can have unrelated compute state live.
-    ComPtr<ID3D11ComputeShader> previous;ID3D11ClassInstance* instances[256]{};UINT instanceCount=256;
+    ComPtr<ID3D11ComputeShader> previous;ID3D11ClassInstance* instances[256];UINT instanceCount=256;
     ctx->CSGetShader(&previous,instances,&instanceCount);
     ComPtr<ID3D11Buffer> previousConstants;ctx->CSGetConstantBuffers(0,1,&previousConstants);
     ID3D11ShaderResourceView* oldViews[2]{};ctx->CSGetShaderResources(0,2,oldViews);
@@ -145,6 +155,7 @@ bool CasterShadowCuller::Draw(ID3D11DeviceContext* ctx,const CasterVertexStream&
     ctx->IASetIndexBuffer(previous.Get(),format,offset);return true;
 }
 bool CasterBoundsReader::Initialize(ID3D11Device* device) {
+    srvCache.clear();inputsScratch.clear();
     if(!device)return false;
     ComPtr<ID3DBlob> code,error;
     if(FAILED(CompileEnvironmentShader(CasterBoundsShader,sizeof(CasterBoundsShader)-1,"EnvironmentCasterBounds",
@@ -171,17 +182,50 @@ bool CasterBoundsReader::Read(ID3D11DeviceContext* immediate,const CasterVertexS
         if(next>MaxBounds)return false;blocks=UINT(next);}
     if(!blocks)return true;
     ComPtr<ID3D11Device> device;immediate->GetDevice(&device);
-    std::vector<ComPtr<ID3D11ShaderResourceView>> inputs(streamCount);
+    inputsScratch.assign(streamCount,nullptr);
     for(UINT i=0;i<streamCount;++i){const auto& s=streams[i];if(!s.count)continue;
         D3D11_BUFFER_DESC d{};s.buffer->GetDesc(&d);
         if(uint64_t(s.count)*s.stride>d.ByteWidth)return false;
-        D3D11_SHADER_RESOURCE_VIEW_DESC v{};v.Format=DXGI_FORMAT_R32_TYPELESS;
-        v.ViewDimension=D3D11_SRV_DIMENSION_BUFFEREX;v.BufferEx.NumElements=d.ByteWidth/4;v.BufferEx.Flags=D3D11_BUFFEREX_SRV_FLAG_RAW;
-        if(FAILED(device->CreateShaderResourceView(s.buffer,&v,&inputs[i])))return false;
+        // Tag each buffer with a unique serial so a reused pointer at the same ByteWidth never aliases.
+        uint64_t serial=0;UINT serialBytes=sizeof(serial);
+        if(FAILED(s.buffer->GetPrivateData(BoundsBufferSerialTag,&serialBytes,&serial))||serialBytes!=sizeof(serial)||!serial){
+            serial=NextBoundsBufferSerial();
+            s.buffer->SetPrivateData(BoundsBufferSerialTag,sizeof(serial),&serial);
+        }
+        ID3D11ShaderResourceView* cached=nullptr;
+        for(auto& entry:srvCache){
+            if(entry.buffer==s.buffer){
+                uint64_t entrySerial=0;UINT eb=sizeof(entrySerial);
+                if(entry.byteWidth==d.ByteWidth&&entry.srv&&
+                   SUCCEEDED(entry.srv->GetPrivateData(BoundsBufferSerialTag,&eb,&entrySerial))&&eb==sizeof(entrySerial)&&entrySerial==serial){
+                    cached=entry.srv.Get();
+                }else{
+                    // Stale pointer or resized buffer: refresh this slot in place.
+                    D3D11_SHADER_RESOURCE_VIEW_DESC v{};v.Format=DXGI_FORMAT_R32_TYPELESS;
+                    v.ViewDimension=D3D11_SRV_DIMENSION_BUFFEREX;v.BufferEx.NumElements=d.ByteWidth/4;v.BufferEx.Flags=D3D11_BUFFEREX_SRV_FLAG_RAW;
+                    ComPtr<ID3D11ShaderResourceView> fresh;
+                    if(FAILED(device->CreateShaderResourceView(s.buffer,&v,&fresh)))return false;
+                    fresh->SetPrivateData(BoundsBufferSerialTag,sizeof(serial),&serial);
+                    entry.byteWidth=d.ByteWidth;entry.srv=fresh;cached=entry.srv.Get();
+                }
+                break;
+            }
+        }
+        if(!cached){
+            D3D11_SHADER_RESOURCE_VIEW_DESC v{};v.Format=DXGI_FORMAT_R32_TYPELESS;
+            v.ViewDimension=D3D11_SRV_DIMENSION_BUFFEREX;v.BufferEx.NumElements=d.ByteWidth/4;v.BufferEx.Flags=D3D11_BUFFEREX_SRV_FLAG_RAW;
+            ComPtr<ID3D11ShaderResourceView> fresh;
+            if(FAILED(device->CreateShaderResourceView(s.buffer,&v,&fresh)))return false;
+            fresh->SetPrivateData(BoundsBufferSerialTag,sizeof(serial),&serial);
+            if(srvCache.size()>=64)srvCache.erase(srvCache.begin());
+            srvCache.push_back({s.buffer,d.ByteWidth,fresh});
+            cached=srvCache.back().srv.Get();
+        }
+        inputsScratch[i]=cached;
     }
     // Dispatched on the immediate context with only the compute slots used here saved and put back:
     // replaying a deferred command list is what ReShade's d3d11 wrapper crashes in (2026-10-13).
-    ComPtr<ID3D11ComputeShader> previousShader;ID3D11ClassInstance* previousInstances[256]{};UINT previousInstanceCount=256;
+    ComPtr<ID3D11ComputeShader> previousShader;ID3D11ClassInstance* previousInstances[256];UINT previousInstanceCount=256;
     immediate->CSGetShader(previousShader.GetAddressOf(),previousInstances,&previousInstanceCount);
     ID3D11Buffer* previousConstants=nullptr;immediate->CSGetConstantBuffers(0,1,&previousConstants);
     ID3D11ShaderResourceView* previousViews[2]{};immediate->CSGetShaderResources(0,2,previousViews);
@@ -190,7 +234,7 @@ bool CasterBoundsReader::Read(ID3D11DeviceContext* immediate,const CasterVertexS
     auto cb=constants.Get();immediate->CSSetConstantBuffers(0,1,&cb);
     auto uav=view.Get();immediate->CSSetUnorderedAccessViews(0,1,&uav,nullptr);UINT base=0;
     for(UINT i=0;i<streamCount;++i){const auto& s=streams[i];if(!s.count)continue;
-        ID3D11ShaderResourceView* srvs[]{inputs[i].Get(),s.gpuCount};immediate->CSSetShaderResources(0,2,srvs);
+        ID3D11ShaderResourceView* srvs[]{inputsScratch[i],s.gpuCount};immediate->CSSetShaderResources(0,2,srvs);
         const UINT values[]{s.count,s.stride,base,s.gpuCount?1u:0u};immediate->UpdateSubresource(constants.Get(),0,nullptr,values,0,0);
         const UINT groups=s.gpuCount?1:(s.count+BlockVertices-1)/BlockVertices;immediate->Dispatch(groups,1,1);base+=groups;
     }

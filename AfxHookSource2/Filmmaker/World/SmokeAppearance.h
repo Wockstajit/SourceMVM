@@ -8,6 +8,7 @@ struct State { bool enabled=false; Parameters parameters; unsigned pixelPrograms
 State Snapshot();
 void Configure(bool enabled,const Parameters& parameters);
 void Reset();
+void EndDevice();
 // Keep all opacity/colour passes on one settings and collision-atlas snapshot.
 void NextFrame();
 void RunCommand(int argc,advancedfx::ICommandArgs* args);

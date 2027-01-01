@@ -26,6 +26,9 @@ uint32_t GetDirectCompositeStageMask();
 // Lazily resolves Andromeda-style direct composite refresh functions from client.dll.
 bool DirectCompositeResolved();
 
+// Shared resolved C_EconItemView::SetAttributeValueByName pointer (avoids duplicate client.dll scan).
+void* DirectComposite_GetSetAttributeValueByName();
+
 // Composite-material owner subobject offset found by RTTI on the first composite (-1 until then).
 ptrdiff_t DirectCompositeOwnerOffset();
 

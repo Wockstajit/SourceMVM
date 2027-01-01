@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Filmmaker::Props {
@@ -21,8 +22,9 @@ namespace Filmmaker::Props {
 // terminator u16) followed by `preload` inline bytes. Only the tree is read; no file data.
 // Appends every "models/....vmdl" (the runtime name of a compiled .vmdl_c) to `out`.
 // Every file in a version-2 VPK directory tree, as (extension, path, name). False on a malformed tree.
+// Zero-allocation VPK directory tree walker passing string_views; returning false from `visit` stops early.
 template <class Visit>
-inline bool ForEachVpkEntry(const uint8_t* data, size_t size, Visit visit) {
+inline bool ForEachVpkEntryView(const uint8_t* data, size_t size, Visit visit) {
 	if (!data || size < 28) return false;
 	uint32_t signature = 0, version = 0, treeSize = 0;
 	std::memcpy(&signature, data, 4);
@@ -31,41 +33,85 @@ inline bool ForEachVpkEntry(const uint8_t* data, size_t size, Visit visit) {
 	if (signature != 0x55aa1234u || version != 2) return false;
 	size_t at = 28;
 	const size_t end = std::min(size, size_t(28) + treeSize);
-	auto readString = [&](std::string& s) -> bool {
+	auto readView = [&](std::string_view& s) -> bool {
 		const size_t start = at;
 		while (at < end && data[at]) ++at;
 		if (at >= end) return false;
-		s.assign(reinterpret_cast<const char*>(data + start), at - start);
+		s = std::string_view(reinterpret_cast<const char*>(data + start), at - start);
 		++at;
 		return true;
 	};
-	std::string ext, path, name;
-	while (readString(ext) && !ext.empty()) {
-		while (readString(path) && !path.empty()) {
-			while (readString(name) && !name.empty()) {
+	std::string_view ext, path, name;
+	while (readView(ext) && !ext.empty()) {
+		while (readView(path) && !path.empty()) {
+			while (readView(name) && !name.empty()) {
 				if (at + 18 > end) return false;
 				uint16_t preload = 0;
 				std::memcpy(&preload, data + at + 4, 2);
 				at += 18 + preload;
-				visit(ext, path, name);
+				if (!visit(ext, path, name)) return true;
 			}
 		}
 	}
 	return true;
 }
 
+template <class Visit>
+inline bool ForEachVpkEntry(const uint8_t* data, size_t size, Visit visit) {
+	std::string ext, path, name;
+	return ForEachVpkEntryView(data, size, [&](std::string_view e, std::string_view p, std::string_view n) {
+		ext.assign(e.data(), e.size());
+		path.assign(p.data(), p.size());
+		name.assign(n.data(), n.size());
+		visit(ext, path, name);
+		return true;
+	});
+}
+
 inline bool ParseVpkModelList(const uint8_t* data, size_t size, std::vector<std::string>& out) {
-	return ForEachVpkEntry(data, size, [&](const std::string& ext, const std::string& path, const std::string& name) {
-		if (ext == "vmdl_c" && path.compare(0, 7, "models/") == 0)
-			out.push_back(path + "/" + name + ".vmdl");
+	return ForEachVpkEntryView(data, size, [&](std::string_view ext, std::string_view path, std::string_view name) {
+		if (ext == "vmdl_c" && path.size() >= 7 && path.compare(0, 7, "models/") == 0) {
+			std::string full;
+			full.reserve(path.size() + 1 + name.size() + 5);
+			full.append(path).push_back('/');
+			full.append(name).append(".vmdl");
+			out.push_back(std::move(full));
+		}
+		return true;
 	});
 }
 
 // Appends every "particles/....vpcf" (a compiled particle system) to `out`.
 inline bool ParseVpkEffectList(const uint8_t* data, size_t size, std::vector<std::string>& out) {
-	return ForEachVpkEntry(data, size, [&](const std::string& ext, const std::string& path, const std::string& name) {
-		if (ext == "vpcf_c" && path.compare(0, 10, "particles/") == 0)
-			out.push_back(path + "/" + name + ".vpcf");
+	return ForEachVpkEntryView(data, size, [&](std::string_view ext, std::string_view path, std::string_view name) {
+		if (ext == "vpcf_c" && path.size() >= 10 && path.compare(0, 10, "particles/") == 0) {
+			std::string full;
+			full.reserve(path.size() + 1 + name.size() + 5);
+			full.append(path).push_back('/');
+			full.append(name).append(".vpcf");
+			out.push_back(std::move(full));
+		}
+		return true;
+	});
+}
+
+// Single-pass VPK parse collecting both placeable candidate models and particle effects.
+inline bool ParseVpkAssets(const uint8_t* data, size_t size, std::vector<std::string>& models, std::vector<std::string>& effects) {
+	return ForEachVpkEntryView(data, size, [&](std::string_view ext, std::string_view path, std::string_view name) {
+		if (ext == "vmdl_c" && path.size() >= 7 && path.compare(0, 7, "models/") == 0) {
+			std::string full;
+			full.reserve(path.size() + 1 + name.size() + 5);
+			full.append(path).push_back('/');
+			full.append(name).append(".vmdl");
+			models.push_back(std::move(full));
+		} else if (ext == "vpcf_c" && path.size() >= 10 && path.compare(0, 10, "particles/") == 0) {
+			std::string full;
+			full.reserve(path.size() + 1 + name.size() + 5);
+			full.append(path).push_back('/');
+			full.append(name).append(".vpcf");
+			effects.push_back(std::move(full));
+		}
+		return true;
 	});
 }
 
@@ -75,8 +121,12 @@ inline bool ParseVpkEffectList(const uint8_t* data, size_t size, std::vector<std
 // ones are the package's own); a loose compiled map is maps/<mapName>.vmap_c.
 inline bool VpkHasMap(const uint8_t* data, size_t size, const std::string& mapName) {
 	bool found = false;
-	ForEachVpkEntry(data, size, [&](const std::string& ext, const std::string& path, const std::string& name) {
-		if (!found && path == "maps" && name == mapName && (ext == "vpk" || ext == "vmap_c")) found = true;
+	ForEachVpkEntryView(data, size, [&](std::string_view ext, std::string_view path, std::string_view name) {
+		if (path == "maps" && name == mapName && (ext == "vpk" || ext == "vmap_c")) {
+			found = true;
+			return false;
+		}
+		return true;
 	});
 	return found;
 }
@@ -92,7 +142,13 @@ inline std::string Lower(std::string s) {
 }
 
 inline bool IsEffect(const std::string& path) {
-	return path.size() > 5 && Lower(path.substr(path.size() - 5)) == ".vpcf";
+	if (path.size() <= 5) return false;
+	const char* p = path.data() + path.size() - 5;
+	return p[0] == '.' &&
+	       (p[1] == 'v' || p[1] == 'V') &&
+	       (p[2] == 'p' || p[2] == 'P') &&
+	       (p[3] == 'c' || p[3] == 'C') &&
+	       (p[4] == 'f' || p[4] == 'F');
 }
 
 // Particle systems that are part of the gameplay pipeline, not world ambience: weapon, impact,
@@ -170,12 +226,36 @@ inline bool HasWordStarting(const std::vector<std::string>& words, const std::st
 	return false;
 }
 
+inline bool HasWordStartingInLower(std::string_view lowerModel, std::string_view prefix) {
+	if (prefix.empty()) return true;
+	const size_t n = lowerModel.size();
+	size_t i = 0;
+	while (i < n) {
+		while (i < n && !std::isalnum(static_cast<unsigned char>(lowerModel[i]))) ++i;
+		const size_t start = i;
+		while (i < n && std::isalnum(static_cast<unsigned char>(lowerModel[i]))) ++i;
+		if (i - start >= prefix.size() && lowerModel.compare(start, prefix.size(), prefix) == 0) return true;
+	}
+	return false;
+}
+
 inline bool IsFoliage(const std::string& lowerModel) {
 	static const char* const kWords[] = {"foliage", "tree", "plant", "grass", "bush", "palm", "fern",
 		"ivy", "flower", "leaf", "leaves", "shrub", "hedge", "cactus", "vine", "weed", "reed", "moss"};
-	const auto words = Words(lowerModel);
-	for (const char* w : kWords)
-		if (HasWordStarting(words, w)) return true;
+	const size_t n = lowerModel.size();
+	size_t i = 0;
+	while (i < n) {
+		while (i < n && !std::isalnum(static_cast<unsigned char>(lowerModel[i]))) ++i;
+		const size_t start = i;
+		while (i < n && std::isalnum(static_cast<unsigned char>(lowerModel[i]))) ++i;
+		const size_t wlen = i - start;
+		if (wlen == 0) continue;
+		const std::string_view word(lowerModel.data() + start, wlen);
+		for (const char* w : kWords) {
+			const size_t plen = std::strlen(w);
+			if (wlen >= plen && word.compare(0, plen, w) == 0) return true;
+		}
+	}
 	return false;
 }
 
@@ -247,19 +327,65 @@ inline bool WordMatches(const std::vector<std::string>& words, const std::string
 	return false;
 }
 
-inline bool QueryMatches(const std::string& lowerModel, const std::string& query) {
-	const auto words = Words(lowerModel);
+inline bool QueryWordMatchesLower(std::string_view lowerModel, const std::string& q, const std::string& base,
+                                  const std::vector<const char*>* related) {
+	const size_t n = lowerModel.size();
+	size_t i = 0;
+	while (i < n) {
+		while (i < n && !std::isalnum(static_cast<unsigned char>(lowerModel[i]))) ++i;
+		const size_t start = i;
+		while (i < n && std::isalnum(static_cast<unsigned char>(lowerModel[i]))) ++i;
+		const size_t wlen = i - start;
+		if (wlen == 0) continue;
+		const std::string_view w(lowerModel.data() + start, wlen);
+		if (wlen >= q.size() && w.compare(0, q.size(), q) == 0) return true;
+		if (!base.empty() && wlen >= base.size() && w.compare(0, base.size(), base) == 0) return true;
+		if (related) {
+			for (const char* r : *related) {
+				const size_t rlen = std::strlen(r);
+				if (wlen >= rlen && w.compare(0, rlen, r) == 0) return true;
+			}
+		}
+	}
+	return false;
+}
+
+struct CompiledQueryTerm {
+	std::string q;
+	std::string base;
+	const std::vector<const char*>* related = nullptr;
+};
+
+inline std::vector<CompiledQueryTerm> CompileQuery(const std::string& query) {
+	std::vector<CompiledQueryTerm> terms;
 	std::string q;
 	for (size_t i = 0; i <= query.size(); ++i) {
 		const char c = i < query.size() ? char(std::tolower(static_cast<unsigned char>(query[i]))) : ' ';
 		if (c == ' ' || c == '_' || c == '/') {
-			if (!q.empty() && !WordMatches(words, q)) return false;
-			q.clear();
+			if (!q.empty()) {
+				CompiledQueryTerm term;
+				term.q = q;
+				term.base = MapBaseWord(q);
+				term.related = RelatedWords(q);
+				terms.push_back(std::move(term));
+				q.clear();
+			}
 		} else {
 			q += c;
 		}
 	}
+	return terms;
+}
+
+inline bool QueryMatchesCompiled(std::string_view lowerModel, const std::vector<CompiledQueryTerm>& terms) {
+	for (const CompiledQueryTerm& t : terms)
+		if (!QueryWordMatchesLower(lowerModel, t.q, t.base, t.related)) return false;
 	return true;
+}
+
+inline bool QueryMatches(const std::string& lowerModel, const std::string& query) {
+	const auto terms = CompileQuery(query);
+	return QueryMatchesCompiled(lowerModel, terms);
 }
 
 struct SearchResult {
@@ -267,17 +393,61 @@ struct SearchResult {
 	int total = 0;            // matches before paging
 };
 
+struct IndexedCatalogEntry {
+	std::string path;
+	std::string lower;
+	bool isEffect = false;
+	bool isFoliage = false;
+	bool fromMap = false;
+};
+
+inline IndexedCatalogEntry MakeCatalogEntry(std::string path, bool fromMap) {
+	IndexedCatalogEntry e;
+	e.lower = Lower(path);
+	e.isEffect = IsEffect(e.lower);
+	e.isFoliage = !e.isEffect && IsFoliage(e.lower);
+	e.fromMap = fromMap;
+	e.path = std::move(path);
+	return e;
+}
+
+inline SearchResult SearchIndexed(const std::vector<IndexedCatalogEntry>& catalog, const std::string& query,
+                                  Category category, const std::string& mapToken, int offset, int limit) {
+	SearchResult result;
+	const auto terms = CompileQuery(query);
+	for (int i = 0; i < int(catalog.size()); ++i) {
+		const IndexedCatalogEntry& e = catalog[i];
+		bool catOk = true;
+		switch (category) {
+		case Category::Effects: catOk = e.isEffect; break;
+		case Category::Foliage: catOk = e.isFoliage; break;
+		case Category::Map:
+			catOk = e.fromMap || (!mapToken.empty() && e.lower.find(mapToken) != std::string::npos);
+			break;
+		case Category::Props: catOk = !e.isEffect && !e.isFoliage; break;
+		case Category::All:
+		default: catOk = true; break;
+		}
+		if (!catOk) continue;
+		if (!terms.empty() && !QueryMatchesCompiled(e.lower, terms)) continue;
+		if (result.total >= offset && int(result.indices.size()) < limit) result.indices.push_back(i);
+		++result.total;
+	}
+	return result;
+}
+
 // `fromMap` (optional, parallel to the catalog) marks models that ship inside the current map's own
 // package (a workshop map): they count as "this map" whatever their folder.
 inline SearchResult Search(const std::vector<std::string>& catalog, const std::string& query,
                            Category category, const std::string& mapToken, int offset, int limit,
                            const std::vector<char>* fromMap = nullptr) {
 	SearchResult result;
+	const auto terms = CompileQuery(query);
 	for (int i = 0; i < int(catalog.size()); ++i) {
 		const std::string m = Lower(catalog[i]);
 		const bool own = fromMap && i < int(fromMap->size()) && (*fromMap)[i];
 		if (!(own && category == Category::Map) && !Matches(m, category, mapToken)) continue;
-		if (!QueryMatches(m, query)) continue;
+		if (!terms.empty() && !QueryMatchesCompiled(m, terms)) continue;
 		if (result.total >= offset && int(result.indices.size()) < limit) result.indices.push_back(i);
 		++result.total;
 	}

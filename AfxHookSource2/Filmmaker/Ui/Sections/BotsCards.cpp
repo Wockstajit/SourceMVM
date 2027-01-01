@@ -60,8 +60,7 @@ void OpenPicker(PanelCtx& c, int take) {
 
 void UnavailableNote(PanelCtx& c, Column& col) {
 	if (c.m.bots.available) return;
-	NoteRow(col, T("Bots need a private match. They can't join a demo."), Ink::Warn);
-	col.Gap(4.0f);
+	NoticeBanner("unavailable", col, NoticeTone::Warn, T("Bots need a private match. They can't join a demo."));
 }
 
 // ---------------------------------------------------------------------------------------------- the loop
@@ -197,8 +196,10 @@ void StateBlock(Column& col, const M& m) {
 	if (m.recording) dl->AddRectFilled(bar.min, bar.max, Fade(Ink::Danger, 0.7f), rad);
 	else if (p > 0.0f) dl->AddRectFilled(bar.min, ImVec2(bar.min.x + bar.W() * p, bar.max.y), Ink::Ok, rad);
 
-	RenderParts::WrapText(col, FontRole::Small, ok ? StateDetail(m).c_str() : T("Bots need a private match."), Ink::Muted);
-	col.Gap(2.0f);
+	if (ok) {
+		RenderParts::WrapText(col, FontRole::Small, StateDetail(m).c_str(), Ink::Muted);
+		col.Gap(2.0f);
+	}
 }
 
 // Record, Stop and Play, wide, each with its key. The next move is the accent one.
@@ -299,7 +300,7 @@ void DirectingRows(PanelCtx& c, Column& col, int sel) {
 
 	const std::vector<const char*> walk = options({ own, T("After you") });
 	const int w = CfgCam::PickRow(col, "walk", T("Walks"), walk.data(), (int)walk.size(), current(t.walk, t.walkTake, 2),
-		T("a take that is gone"), ok, TX("Has the bot follow someone, through the same doors and jumps, until you press Stop. It does not shoot while it follows."));
+		T("a take that is gone"), ok, TX("Has the bot come along with someone until you press Stop. It keeps its own place near them and shoots at enemies it sees."));
 	if (w == 0) c.act.Run("mirv_filmmaker takes walk %d off", n);
 	else if (w == 1) c.act.Run("mirv_filmmaker takes walk %d you", n);
 	else if (w > 1) c.act.Run("mirv_filmmaker takes walk %d take %d", n, others[w - 2] + 1);
@@ -322,31 +323,54 @@ void DirectingRows(PanelCtx& c, Column& col, int sel) {
 		c.act.Run("mirv_filmmaker sceneeditor on");
 		c.act.Run("mirv_filmmaker sceneeditor select track %d", sel);
 		c.act.Run("mirv_filmmaker sceneeditor mode path");
-		c.ui.workspace = Workspace::Config;
-		c.ui.section[(int)Workspace::Config] = "config.scene";
-		// The walk's own rows are on the Actor tab. Set by its key: ShowGroup sees no tabs until the
-		// editor is on and the track is selected, a frame later.
+		NavigateTo(c, "config.scene", "config.scene.placement");
+		// The walk's own rows are on the Actor tab. Set by its key alongside NavigateTo so frame 0 opens
+		// the Actor tab immediately while Scene Editor enables asynchronously.
 		c.ui.values["tab.config.scene.placement.5"] = 0.0f;
-		c.ui.Touch();
 	} else if (b == 1) {
 		c.act.Run("mirv_filmmaker takes straighten %d", n);
 	}
 }
 
-// The rename field's text, kept while a name is typed: reloaded when another take is picked or the take's
-// name changes under it.
+// The rename field's text and transient destructive confirmations (never persisted in ShellState).
 struct TakeUi {
 	int take = -2;
 	std::string name;
 	char buf[48] = {};
 	int confirmDelete = -1;
+	bool confirmLoad = false;
+	bool confirmClear = false;
 };
 TakeUi& LocalTake() {
 	static TakeUi t;
 	return t;
 }
 
+std::string TrimAscii(const char* s) {
+	if (!s) return std::string();
+	const char* a = s;
+	while (*a == ' ' || *a == '\t') ++a;
+	const char* b = a + std::strlen(a);
+	while (b > a && (b[-1] == ' ' || b[-1] == '\t')) --b;
+	return std::string(a, b);
+}
+
 } // namespace
+
+bool CancelPendingConfirm() {
+	TakeUi& ui = LocalTake();
+	if (ui.confirmDelete >= 0) { ui.confirmDelete = -1; return true; }
+	if (ui.confirmLoad) { ui.confirmLoad = false; return true; }
+	if (ui.confirmClear) { ui.confirmClear = false; return true; }
+	return false;
+}
+
+void ClearTransientState() {
+	TakeUi& ui = LocalTake();
+	ui.confirmDelete = -1;
+	ui.confirmLoad = false;
+	ui.confirmClear = false;
+}
 
 const char* WeaponName(const std::string& cls) {
 	for (const Gun& g : kGuns)
@@ -504,8 +528,9 @@ void TakesCard(PanelCtx& c, Column& col) {
 		TakeRows(c, col);
 		// Which takes the next pass plays: one alone, or all of them again.
 		if (m.takes.size() > 1) {
+			const bool alreadySolo = PlayCount(m) == 1 && sel >= 0 && sel < (int)m.takes.size() && m.takes[sel].enabled;
 			const char* labels[2] = { T("Only this take"), T("Turn all on") };
-			const bool enabled[2] = { ok, ok && PlayCount(m) < (int)m.takes.size() };
+			const bool enabled[2] = { ok && !alreadySolo, ok && PlayCount(m) < (int)m.takes.size() };
 			const char* tips[2] = { T("Turns every other take off, so the next pass plays this one alone."),
 				T("Puts every take back in the next pass.") };
 			const int press = FitButtonRow(col, "which", nullptr, labels, 2, nullptr, enabled, tips);
@@ -535,13 +560,14 @@ void TakesCard(PanelCtx& c, Column& col) {
 		}
 		{
 			const Rect row = col.Row(Surf().controlH);
-			const float bw = ButtonWidth(T("Rename")), gap = S(6.0f), ib = row.H();
-			const bool enter = CfgCam::NameField("name", Rect(row.min.x, row.min.y, row.max.x - ib - gap - bw - gap, row.max.y), ui.buf,
+			const float bw = ButtonWidth(T("Rename")), gap = S(6.0f), delGap = S(10.0f), ib = std::max(row.H(), S(24.0f));
+			const bool enter = CfgCam::NameField("name", Rect(row.min.x, row.min.y, row.max.x - ib - delGap - bw - gap, row.max.y), ui.buf,
 				(int)sizeof(ui.buf), T("Take name"));
-			const bool changed = ui.buf[0] && ui.name != ui.buf;
-			const bool press = Button("rename", Rect(row.max.x - ib - gap - bw, row.min.y, row.max.x - ib - gap, row.max.y), T("Rename"),
+			const std::string trimmed = TrimAscii(ui.buf);
+			const bool changed = !trimmed.empty() && ui.name != trimmed;
+			const bool press = Button("rename", Rect(row.max.x - ib - delGap - bw, row.min.y, row.max.x - ib - delGap, row.max.y), T("Rename"),
 				ButtonKind::Plain, en && changed);
-			if ((press || (enter && en)) && changed) c.act.Run("mirv_filmmaker takes name %d \"%s\"", n, ui.buf);
+			if ((press || (enter && en)) && changed) c.act.Run("mirv_filmmaker takes name %d \"%s\"", n, trimmed.c_str());
 			if (IconButton("delete", Rect(row.max.x - ib, row.min.y, row.max.x, row.max.y), Icon::Trash, ButtonKind::Danger, en,
 				T("Delete this take")))
 				ui.confirmDelete = sel;
@@ -552,7 +578,7 @@ void TakesCard(PanelCtx& c, Column& col) {
 			if (r != 0) ui.confirmDelete = -1;
 			if (r == 1) {
 				c.act.Run("mirv_filmmaker takes delete %d", n);
-				SelectTake(c, -1);
+				SelectTake(c, m.takes.size() > 1 ? std::min(sel, (int)m.takes.size() - 2) : -1);
 				return;
 			}
 		}
@@ -650,14 +676,17 @@ void PlaybackCard(PanelCtx& c, Column& col) {
 			c.act.Run("mirv_filmmaker takes paths %s", m.showPaths ? "off" : "on");
 	}
 
-	if (Group(c, col, "config.bots.playback.file", T("Scene file"), true)) {
-		// Loading over takes that were never saved asks first.
-		bool& loadArmed = c.Flag("config.bots.confirmload", false);
-		if (!m.takesUnsaved || !ok) loadArmed = false;
-		if (loadArmed) {
+	const char* fileSummary = m.takesUnsaved ? T("Unsaved changes") : (m.sceneSaved ? T("Saved") : nullptr);
+	if (Group(c, col, "config.bots.playback.file", T("Scene file"), true, fileSummary)) {
+		TakeUi& ui = LocalTake();
+		if (ok && m.takesUnsaved)
+			NoticeBanner("unsaved", col, NoticeTone::Warn, T("Unsaved changes. Save to keep them for this map."));
+		// Loading over takes that were never saved asks first (transient confirm state, never persisted).
+		if (!m.takesUnsaved || !ok) ui.confirmLoad = false;
+		if (ui.confirmLoad) {
 			const int r = ConfirmRow(col, "load", T("Replace the current takes with the saved scene?"), T("Load"));
 			if (r == 1) c.act.Run("mirv_filmmaker takes load scene");
-			if (r != 0) loadArmed = false;
+			if (r != 0) ui.confirmLoad = false;
 		} else {
 			const char* labels[2] = { T("Save"), T("Load") };
 			const bool enabled[2] = { ok, ok && m.sceneSaved };
@@ -666,13 +695,13 @@ void PlaybackCard(PanelCtx& c, Column& col) {
 			const int press = FitButtonRow(col, "scenefile", nullptr, labels, 2, nullptr, enabled, tips);
 			if (press == 0) c.act.Run("mirv_filmmaker takes save scene");
 			else if (press == 1) {
-				if (m.takesUnsaved) loadArmed = true;
+				if (m.takesUnsaved) ui.confirmLoad = true;
 				else c.act.Run("mirv_filmmaker takes load scene");
 			}
 		}
 		NoteRow(col, ok && !m.sceneSaved ? T("No saved scene for this map yet.") : T("The scene is saved per map."));
-		bool& armed = c.Flag("config.bots.confirmclear", false);
-		if (ConfirmedButton(col, "clear", armed, T("Clear all takes"),
+		if (!ok || m.takes.empty()) ui.confirmClear = false;
+		if (ConfirmedButton(col, "clear", ui.confirmClear, T("Clear all takes"),
 			T("Clear every take from the scene? The bots leave and this cannot be undone."), T("Clear all takes"), ok && !m.takes.empty()))
 			c.act.Run("mirv_filmmaker takes clear");
 	}
@@ -696,8 +725,15 @@ void ActorsCard(PanelCtx& c, Column& col) {
 			T("Places a bot under your crosshair, facing you.")))
 			c.act.Run("mirv_filmmaker takes actor place");
 		if (WideButton(col, "follower", T("Add a bot that follows you"), ButtonKind::Plain, ok,
-			T("Adds a bot behind you that walks where you walk until you press Stop. Takes > Directing changes who it follows and how closely.")))
+			T("Adds a bot that comes along with you until you press Stop and shoots at enemies it sees. Takes > Directing changes who it follows and how closely.")))
 			c.act.Run("mirv_filmmaker takes actor follow");
+		float spread = m.botSpread;
+		if (CfgCam::ValueRow(col, { "botspread", TX("How far they spread"), 0, 3000, 0, "u", false,
+				TX("How far from you bots may go to take their own route. At 0 they stay near you.") }, m.botSpread, spread, ok))
+			c.act.Run("mirv_filmmaker takes botspread %.0f", (double)spread);
+		if (Look::SwitchPress(col, "botdamage", TX("Following bots do damage"), m.botDamage,
+			TX("When off, their shots hurt nobody and only you can kill them."), ok))
+			c.act.Run("mirv_filmmaker takes botdamage %s", m.botDamage ? "off" : "on");
 		if (Look::SwitchPress(col, "thirdperson", TX("Third-person preview"), m.thirdPerson,
 			TX("Shows your character from behind, so you can watch its animation while you move or record."), ok))
 			c.act.Run("mirv_filmmaker takes thirdperson %s", m.thirdPerson ? "off" : "on");
@@ -715,7 +751,7 @@ void ObjectsCard(PanelCtx& c, Column& col) {
 		if (Look::SwitchPress(col, "solidnew", TX("New props are solid"), m.solidNew, nullptr, ok))
 			c.act.Run("mirv_filmmaker props solidnew %s", m.solidNew ? "off" : "on");
 		const char* labels[3] = { T("Place props"), T("Make all solid"), T("Make none solid") };
-		const bool enabled[3] = { ok, ok, ok };
+		const bool enabled[3] = { ok, ok, ok && m.solidCount > 0 };
 		const int press = FitButtonRow(col, "solid", nullptr, labels, 3, nullptr, enabled);
 		if (press == 0) {
 			// Props are placed from Config › Look's Scene objects card (Panorama: the ENVIRONMENT tab).

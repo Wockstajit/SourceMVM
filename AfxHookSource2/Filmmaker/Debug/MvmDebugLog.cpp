@@ -46,7 +46,6 @@ struct EventMeta {
 
 struct PendingEvent {
 	std::string category;
-	std::string message;
 	EventMeta first;
 	EventMeta last;
 	uint64_t occurrences = 0;
@@ -105,12 +104,17 @@ LONG CALLBACK MvmVectoredHandler(EXCEPTION_POINTERS* ep) {
 
 	void* addr = ep->ExceptionRecord->ExceptionAddress;
 
-	// Resolve the faulting module FIRST, before the cap, so our own caught faults can't burn the budget.
+	// Resolve module handle FIRST and skip our own module's caught SEH reads before calling
+	// GetModuleFileNameA (avoids module-path lookup on routine self-module SEH guards).
 	char modName[64] = "?";
 	unsigned long long off = 0;
 	HMODULE hmod = nullptr;
 	if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 			(LPCSTR)addr, &hmod) && hmod) {
+		if (hmod == SelfModule()) {
+			s_inHandler = 0;
+			return EXCEPTION_CONTINUE_SEARCH;
+		}
 		char full[MAX_PATH];
 		if (GetModuleFileNameA(hmod, full, MAX_PATH)) {
 			const char* base = full;
@@ -123,9 +127,9 @@ LONG CALLBACK MvmVectoredHandler(EXCEPTION_POINTERS* ep) {
 		off = (unsigned long long)((unsigned char*)addr - (unsigned char*)hmod);
 	}
 
-	// Skip our own module (caught SEH reads) and consecutive repeats of the same fault site.
+	// Skip consecutive repeats of the same fault site.
 	static unsigned long long s_lastRip = 0;
-	if ((hmod && hmod == SelfModule()) || (unsigned long long)addr == s_lastRip) {
+	if ((unsigned long long)addr == s_lastRip) {
 		s_inHandler = 0;
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
@@ -207,32 +211,43 @@ std::string FormatMessage(const char* fmt, va_list args) {
 	return out;
 }
 
-std::string SingleLine(const char* text) {
-	std::string out;
-	if (!text)
-		return out;
+size_t SingleLineInto(const char* text, char* dst, size_t cap, std::string& overflow) {
+	if (!text || !*text) return 0;
+	size_t n = 0;
+	bool useHeap = false;
+	auto push = [&](char c) {
+		if (!useHeap) {
+			if (n + 1 < cap) { dst[n++] = c; return; }
+			overflow.reserve(cap * 2);
+			overflow.assign(dst, n);
+			useHeap = true;
+		}
+		overflow.push_back(c);
+	};
+	auto back = [&]() -> char { return useHeap ? overflow.back() : dst[n - 1]; };
+	auto empty = [&]() -> bool { return useHeap ? overflow.empty() : (n == 0); };
+	auto pop = [&]() { if (useHeap) overflow.pop_back(); else --n; };
 	for (const char* p = text; *p; ++p) {
-		if (*p == '\r')
-			continue;
+		if (*p == '\r') continue;
 		if (*p == '\n') {
-			if (!out.empty() && out.back() != ' ')
-				out += " | ";
+			if (!empty() && back() != ' ') { push(' '); push('|'); push(' '); }
 			continue;
 		}
-		out += *p;
+		push(*p);
 	}
-	while (!out.empty() && (out.back() == ' ' || out.back() == '\t'))
-		out.pop_back();
-	return out;
+	while (!empty() && (back() == ' ' || back() == '\t')) pop();
+	if (!useHeap) { dst[n] = '\0'; return n; }
+	return overflow.size();
 }
 
 void LineV(const char* category, bool dedup, const char* fmt, va_list args) {
+	// Check active flag BEFORE entering Cs2ConsoleLogScope (avoids TLS work when disabled).
+	if (!g_active.load(std::memory_order_acquire))
+		return;
 #ifndef GAME_DEADLOCK
     Cs2ConsoleLogScope callback;
     if(!callback)return;
 #endif
-	if (!g_active.load(std::memory_order_acquire))
-		return;
 	std::string message = FormatMessage(fmt, args);
 	std::lock_guard<std::mutex> lock(g_mutex);
 	if (!g_file)
@@ -274,7 +289,6 @@ void LineV(const char* category, bool dedup, const char* fmt, va_list args) {
         });
     if (retained) {
         retained->category = safeCategory;
-        retained->message = message;
         retained->first = meta;
         retained->last = meta;
         retained->occurrences = 1;
@@ -478,21 +492,32 @@ void MvmDebugLog_Command(advancedfx::ICommandArgs* args) {
 }
 
 void MvmDebugLog_ConsoleLine(const char* level, int devLevel, const char* text) {
-	const std::string line = SingleLine(text);
-	if (line.empty())
+	if (!text || !*text)
 		return;
-	char category[48];
-	if (devLevel >= 0)
-		snprintf(category, sizeof(category), "console.%s.dev%d", level ? level : "message", devLevel);
-	else
-		snprintf(category, sizeof(category), "console.%s", level ? level : "message");
+	char stackLine[1024];
+	std::string heapLine;
+	const size_t len = SingleLineInto(text, stackLine, sizeof(stackLine), heapLine);
+	if (len == 0)
+		return;
+	const char* linePtr = heapLine.empty() ? stackLine : heapLine.data();
+	const char* categoryPtr = nullptr;
+	char categoryBuf[48];
+	if (devLevel < 0 && level && 0 == std::strcmp(level, "engine")) {
+		categoryPtr = "console.engine";
+	} else if (devLevel >= 0) {
+		snprintf(categoryBuf, sizeof(categoryBuf), "console.%s.dev%d", level ? level : "message", devLevel);
+		categoryPtr = categoryBuf;
+	} else {
+		snprintf(categoryBuf, sizeof(categoryBuf), "console.%s", level ? level : "message");
+		categoryPtr = categoryBuf;
+	}
 #ifndef GAME_DEADLOCK
 	// Every console line also goes to the bug report's always-on recorder, log file or not.
-	BugReport_Record(category, line);
+	BugReport_RecordSpan(categoryPtr, linePtr, len);
 #endif
 	if (!MvmDebugLog_Active())
 		return;
-	MvmDebugLog_Linef(category, "%s", line.c_str());
+	MvmDebugLog_Linef(categoryPtr, "%.*s", (int)len, linePtr);
 }
 
 bool CosmeticsDebugLog_Start(std::string* outFile) {

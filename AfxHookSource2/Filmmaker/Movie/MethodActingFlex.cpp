@@ -194,6 +194,7 @@ const Status& GetStatus() { return g_status; }
 
 void SetIndexOverride(int index) { g_indexOverride = index < 0 ? -1 : index; }
 int  IndexOverride() { return g_indexOverride; }
+void ClearCache() { g_cacheUsed = 0; g_cacheNext = 0; }
 
 bool FindEyeIndices(void* entity, EyeIndices* out) {
 	if (!entity || !out || !Resolve())

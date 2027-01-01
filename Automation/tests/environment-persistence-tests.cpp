@@ -54,5 +54,13 @@ int main() {
     Check(failed.at("de_nuke").pending=="latest nuke","other map remains isolated");
     q.Observe("newer mirage",3000);BindSceneSaveQueue(q,failed,"");
     Check(failed.at("de_mirage").pending=="newer mirage","newer accepted edits supersede the previous failed snapshot");
+    // A save counted as done that then failed on the writer thread.
+    q.Bind("de_dust2");q.Observe("lights",100);q.Complete(true,900);
+    q.Requeue("lights",1000);
+    Check(!q.Due(5999)&&q.Due(6000)&&q.Due(1001,true)&&q.pending=="lights","a failed background save is tried again");
+    q.Complete(true,6000);q.Observe("newer lights",6100);q.Requeue("lights",6200);
+    Check(q.Due(6850)&&q.pending=="newer lights","newer edits are not replaced by the failed save");
+    q.Observe("lights",6900);
+    Check(q.dirty,"undoing back to the failed save still writes it");
     std::cout << "Environment persistence tests passed\n";
 }

@@ -43,6 +43,19 @@ ID3D11Texture2D* RenderHdrCapture_AcquireSceneTargetSized(unsigned width, unsign
 using HdrEnvironmentPass = void (*)(ID3D11DeviceContext*, ID3D11RenderTargetView*, ID3D11Texture2D*);
 void RenderHdrCapture_SetEnvironmentPass(HdrEnvironmentPass pass);
 
+// External pre-tonemap linear-HDR source override (e.g. RT replacement renderer's shared 1x
+// R16G16B16A16_FLOAT texture). When non-null, CaptureHdrGrabSync and EnqueueSequenceFrame copy
+// directly from this texture, bypassing CS2's suppressed MSAA target and legacy environment pass.
+// Pass nullptr to clear and restore native capture.
+void RenderHdrCapture_SetExternalLinearHdrSource(ID3D11Texture2D* tex);
+// Optional render-thread pull callback (borrowed pointer; RenderHdrCapture AddRef/Releases).
+// Takes precedence over RenderHdrCapture_SetExternalLinearHdrSource when non-null and returning non-null.
+using HdrExternalSourceFn = ID3D11Texture2D* (*)(ID3D11DeviceContext*);
+void RenderHdrCapture_SetExternalSource(HdrExternalSourceFn fn);
+// True while a one-shot hdrgrab is queued for the next render-thread tick (so RT can demand-allocate
+// its pre-tonemap EXR tee with 0 MiB overhead during normal playback).
+bool RenderHdrCapture_HasPendingGrab();
+
 // `mirv_filmmaker render hdrgrab [path]`.
 void RenderHdrCapture_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd);
 
@@ -56,6 +69,12 @@ void RenderHdrCapture_RunCommand(int argc, advancedfx::ICommandArgs* args, const
 void RenderHdrCapture_BeginSequence(const wchar_t* dir);
 // Fired once per recorded source frame, render thread. No-op unless a sequence is armed.
 void RenderHdrCapture_OnRecordedFrameBeforeUi(ID3D11DeviceContext* ctx);
+// Signals the render thread to drain the remaining async staging ring slots and release its
+// temporary resolve/staging textures, while the background EXR writer finishes pending frames.
+void RenderHdrCapture_RequestDrain();
+// True while any ring slot is still awaiting render-thread readback or any EXR file is still
+// being written on the background writer thread.
+bool RenderHdrCapture_HasPendingWork();
 // Disarms and reports how many frames were written / failed. Idempotent.
 void RenderHdrCapture_EndSequence(unsigned* outWritten, unsigned* outFailed);
 bool RenderHdrCapture_SequenceActive();

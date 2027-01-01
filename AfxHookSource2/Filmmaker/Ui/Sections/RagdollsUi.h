@@ -66,6 +66,9 @@ public:
 	void SetOpen(PanelCtx& c, bool open);
 	// Follows the panel flag "config.ragdolls.picker" (a capture's --flag, `mirv_filmmaker ui flag`).
 	void Sync(PanelCtx& c);
+	// Layered Esc: clears active search first, then closes the picker.
+	bool Escape(PanelCtx& c);
+	void ClearFilters();
 
 	// The list head: "1–10 OF 449 CLIPS", and the page arrows.
 	const char* ListTitle(PanelCtx& c);
@@ -102,6 +105,9 @@ private:
 	int m_fSource = 0, m_fStance = 0, m_fWeapon = 0, m_fArea = 0;
 	char m_search[64] = {};
 	int m_top = 0;                  // the first clip of the page
+	// Double-click quick-assign on clip rows.
+	std::string m_lastClick;
+	double m_lastClickAt = -10.0;
 	// The filtered list, rebuilt when the library, a filter or the search changes.
 	std::vector<int> m_filtered;
 	std::vector<int> m_areaCounts;  // clips per area under the other filters, by area index

@@ -19,10 +19,15 @@
 
 R"HLJS(
     var MVM_HEADER = { iconsEnd: 175, inventoryFromCentre: 250, newsFromCentre: 248, friendsColumn: 64 };
-    // The bar's width in layout px (1920 at 16:9).
+    // The bar's width in layout px (1920 at 16:9). Cached on root to avoid 10 Hz tree walks.
     function mvmHeaderBarWidth(root) {
-      var bar = root.FindChildTraverse('JsMainMenuTopNavBar') || root;
-      return (bar.actuallayoutwidth || 1920) / (bar.actualuiscale_x || 1);
+      var bar = root.__mvmTopNavBar;
+      if (!bar || (bar.IsValid && !bar.IsValid())) {
+        bar = root.FindChildTraverse('JsMainMenuTopNavBar') || null;
+        root.__mvmTopNavBar = bar;
+      }
+      var target = bar || root;
+      return (target.actuallayoutwidth || 1920) / (target.actualuiscale_x || 1);
     }
     // Where a button `w` layout px wide goes in the left (side < 0) or right stretch: its left edge
     // `x` and the room it leaves before and after itself.

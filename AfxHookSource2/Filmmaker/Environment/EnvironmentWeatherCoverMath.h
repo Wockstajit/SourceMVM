@@ -84,20 +84,74 @@ struct WeatherCoverMesh {
 inline constexpr uint8_t kCoverJoinX = 1, kCoverJoinY = 2, kCoverJoinZ = 4;
 struct WeatherCoverBake {
     WeatherCoverLayout layout;
-    std::vector<uint8_t> open;  // 1 = nothing above this voxel
-    std::vector<uint8_t> joins; // kCoverJoin bits toward +x, +y, +z
+    std::vector<uint8_t> open;     // 1 = majority open sky above this voxel
+    std::vector<float> openFrac;   // 0..1 continuous sky fraction (0 for 1-ray roof seams)
+    std::vector<float> colMaxHitZ; // per (x,y) column: highest surface over it (WeatherCoverTop)
+    std::vector<uint8_t> joins;    // kCoverJoin bits toward +x, +y, +z
     std::vector<float> exposure, traffic;
+    std::vector<float> wallProx, cornerConc;
+    std::vector<float> slantN, slantE, slantS, slantW;
     void Resize(const WeatherCoverLayout &l) {
         layout = l;
         open.assign(l.Cells(), 0);
+        openFrac.assign(l.Cells(), 0.f);
+        colMaxHitZ.assign(size_t(l.nx) * l.ny, -1e30f);
         joins.assign(l.Cells(), 0);
         exposure.assign(l.Cells(), 0.f);
         traffic.assign(l.Cells(), 0.f);
+        wallProx.assign(l.Cells(), 0.f);
+        cornerConc.assign(l.Cells(), 0.f);
+        slantN.assign(l.Cells(), 0.f);
+        slantE.assign(l.Cells(), 0.f);
+        slantS.assign(l.Cells(), 0.f);
+        slantW.assign(l.Cells(), 0.f);
     }
 };
-// Columns [first,last) of the nx*ny columns. Five rays come straight down each column, its centre
-// and four points a quarter cell out, and the highest thing any of them meets is the column's roof:
-// a single ray slipping through a seam between two roof meshes must not open a column indoors.
+// Columns [first,last) of the nx*ny columns. Five rays come straight down each column (centre and
+// four quarter-cell corners). A voxel is open when at least 3 of 5 rays (or 2 including the centre)
+// clear down to it: narrow open-top alleys/courtyard gaps stay open and overhead wires/eaves do not
+// seal a column, while a 1-ray seam between two roof meshes stays strictly 0 (no indoor leaks).
+// colMaxHitZ is the highest surface over the column's whole square, so WeatherCoverJoins still tests
+// freestanding thin outdoor yard walls and parapets beneath open sky.
+//
+// Highest surface over [x0,x1] x [y0,y1], from the triangles and not from rays: a fence a few units
+// thick stands between the five rays of its column. Never too low; a big slanted triangle can make
+// it a little too high, which only costs a few rays more.
+inline float WeatherCoverTop(const WeatherCoverMesh &mesh, float x0, float y0, float x1, float y1) {
+    const auto &g = *mesh.grid;
+    const auto &points = *mesh.positions;
+    const auto &indices = *mesh.indices;
+    float top = -1e30f;
+    if (!g.Valid() || x1 < g.low.x || x0 > g.high.x || y1 < g.low.y || y0 > g.high.y) return top;
+    auto at = [&](float v, float low, int axis) {
+        return std::clamp(int(std::floor((v - low) * g.inverseCell[axis])), 0, g.dim[axis] - 1);
+    };
+    const int cx0 = at(x0, g.low.x, 0), cx1 = at(x1, g.low.x, 0), cy0 = at(y0, g.low.y, 1), cy1 = at(y1, g.low.y, 1);
+    for (int cz = g.dim[2] - 1; cz >= 0; --cz) {
+        // Everything left lies at or under this layer's top.
+        if (top >= g.low.z + (cz + 1) * g.cell[2]) break;
+        for (int cy = cy0; cy <= cy1; ++cy)
+            for (int cx = cx0; cx <= cx1; ++cx) {
+                const int index = g.Index(cx, cy, cz);
+                for (uint32_t s = g.cellStart[index]; s < g.cellStart[index + 1]; ++s) {
+                    const size_t t = size_t(g.triangles[s]) * 3;
+                    if (t + 2 >= indices.size()) continue;
+                    const Vec3 &a = points[indices[t]], &b = points[indices[t + 1]], &c = points[indices[t + 2]];
+                    float high = (std::max)(a.z, (std::max)(b.z, c.z));
+                    if (high <= top || (std::max)(a.x, (std::max)(b.x, c.x)) < x0 || (std::min)(a.x, (std::min)(b.x, c.x)) > x1 ||
+                        (std::max)(a.y, (std::max)(b.y, c.y)) < y0 || (std::min)(a.y, (std::min)(b.y, c.y)) > y1)
+                        continue;
+                    const Vec3 n = Cross(b - a, c - a);
+                    if (std::fabs(n.z) > 1e-3f * (std::fabs(n.x) + std::fabs(n.y)) && n.z != 0) {
+                        const float sx = -n.x / n.z, sy = -n.y / n.z;
+                        high = (std::min)(high, a.z + (std::max)(sx * (x0 - a.x), sx * (x1 - a.x)) + (std::max)(sy * (y0 - a.y), sy * (y1 - a.y)));
+                    }
+                    top = (std::max)(top, high);
+                }
+            }
+    }
+    return top;
+}
 inline void WeatherCoverColumns(const WeatherCoverMesh &mesh, WeatherCoverBake &bake, size_t first, size_t last) {
     const auto &l = bake.layout;
     const Vec3 cell = l.Cell();
@@ -106,25 +160,34 @@ inline void WeatherCoverColumns(const WeatherCoverMesh &mesh, WeatherCoverBake &
     for (size_t column = first; column < last; ++column) {
         const unsigned x = unsigned(column % l.nx), y = unsigned(column / l.nx);
         const Vec3 centre = l.Centre(x, y, 0);
-        float roof = -1e30f;
-        for (const auto &o : offsets) {
+        float hits[5] = {-1e30f, -1e30f, -1e30f, -1e30f, -1e30f};
+        for (int k = 0; k < 5; ++k) {
             SurfaceGridRayHit hit;
-            if (mesh.Ray({centre.x + o[0] * cell.x, centre.y + o[1] * cell.y, top}, {0, 0, -1}, range, &hit))
-                roof = (std::max)(roof, top - hit.distance);
+            if (mesh.Ray({centre.x + offsets[k][0] * cell.x, centre.y + offsets[k][1] * cell.y, top}, {0, 0, -1}, range, &hit))
+                hits[k] = top - hit.distance;
         }
-        for (unsigned z = 0; z < l.nz; ++z)
-            bake.open[l.Index(x, y, z)] = l.low.z + (z + .5f) * cell.z > roof ? 1 : 0;
+        bake.colMaxHitZ[column] = WeatherCoverTop(mesh, centre.x - .5f * cell.x, centre.y - .5f * cell.y,
+                                                  centre.x + .5f * cell.x, centre.y + .5f * cell.y);
+        for (unsigned z = 0; z < l.nz; ++z) {
+            const float zc = l.low.z + (z + .5f) * cell.z;
+            int clear = 0;
+            for (int k = 0; k < 5; ++k)
+                if (hits[k] < zc) ++clear;
+            const bool centerClear = hits[0] < zc;
+            const size_t idx = l.Index(x, y, z);
+            bake.open[idx] = (clear >= 3 || (clear == 2 && centerClear)) ? 1 : 0;
+            bake.openFrac[idx] = (clear >= 2) ? (float(clear) * .2f) : 0.f;
+        }
     }
 }
 // Voxels [first,last): which of the three neighbours on the positive side each is joined to. Two
-// open voxels are joined without asking; they are both the source and nothing spreads between them.
+// open voxels well above any geometry in either column are joined without asking; at or below
+// colMaxHitZ + cell.z we still cast so freestanding thin outdoor yard walls, curbs and parapets
+// appear in bake.joins for wallProximity, cornerConcavity and slantSky.
 // A JOIN NEEDS A REAL OPENING. Five parallel rays cross the face between the two voxels (through its
-// centre and 0.15 of a voxel out each way across it, close enough to stay on the centre's side of a roof): the centre one and most of them must get
-// through. One ray
-// through the centre joined two voxels whenever it found a crack: a wall that stops a couple of units
-// short of the ceiling, or a seam between two meshes, opened a sealed room to the street, and snow
-// lay across the floor of a closed interior (the same cracks the sun shone through). A doorway or a
-// window is clear across most of the face and joins as before.
+// centre and 0.15 of a voxel out each way across it, close enough to stay on the centre's side of a roof):
+// the centre one and most of them must get through. A doorway or a window is clear across most of
+// the face and joins; a mesh seam or crack does not.
 inline void WeatherCoverJoins(const WeatherCoverMesh &mesh, WeatherCoverBake &bake, size_t first, size_t last) {
     const auto &l = bake.layout;
     const Vec3 cell = l.Cell();
@@ -133,15 +196,26 @@ inline void WeatherCoverJoins(const WeatherCoverMesh &mesh, WeatherCoverBake &ba
     const Vec3 axes[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     const float lengths[3] = {cell.x, cell.y, cell.z};
     static const float offsets[5][2] = {{0, 0}, {-.15f, -.15f}, {.15f, -.15f}, {-.15f, .15f}, {.15f, .15f}};
+    const bool hasMaxZ = bake.colMaxHitZ.size() == size_t(l.nx) * l.ny;
     for (size_t i = first; i < last; ++i) {
         const unsigned at[3] = {unsigned(i % l.nx), unsigned(i / l.nx % l.ny), unsigned(i / stride[2])};
         const Vec3 centre = l.Centre(at[0], at[1], at[2]);
+        const size_t colI = size_t(at[1]) * l.nx + at[0];
         uint8_t bits = 0;
         for (int a = 0; a < 3; ++a) {
             if (at[a] + 1 >= dims[a]) continue;
-            if (bake.open[i] && bake.open[i + stride[a]]) {
-                bits |= uint8_t(1 << a);
-                continue;
+            const size_t j = i + stride[a];
+            if (bake.open[i] && bake.open[j]) {
+                bool clearAbove = true;
+                if (hasMaxZ) {
+                    const size_t colJ = a == 0 ? colI + 1 : (a == 1 ? colI + l.nx : colI);
+                    const float maxHit = (std::max)(bake.colMaxHitZ[colI], bake.colMaxHitZ[colJ]);
+                    clearAbove = centre.z > maxHit + cell.z;
+                }
+                if (clearAbove) {
+                    bits |= uint8_t(1 << a);
+                    continue;
+                }
             }
             const int u = (a + 1) % 3, v = (a + 2) % 3;
             // The centre must be clear (as one ray always required), and so must most of the five: a
@@ -180,8 +254,10 @@ template <class Parallel> inline void WeatherCoverSolve(WeatherCoverBake &bake, 
     // The covered voxels within reach of open air, by breadth-first steps through the joins.
     std::vector<uint8_t> steps(cells, 255);
     std::vector<uint32_t> front, next, active[2];
+    const bool hasFrac = bake.openFrac.size() == cells;
     for (size_t i = 0; i < cells; ++i) {
-        bake.exposure[i] = bake.open[i] ? 1.f : 0.f;
+        const float seed = (hasFrac && bake.openFrac[i] > 0.f) ? bake.openFrac[i] : 1.f;
+        bake.exposure[i] = bake.open[i] ? seed : 0.f;
         if (!bake.open[i]) continue;
         steps[i] = 0;
         size_t around[6];
@@ -219,7 +295,8 @@ template <class Parallel> inline void WeatherCoverSolve(WeatherCoverBake &bake, 
                     const int n = WeatherCoverNeighbours(bake, i, around);
                     float sum = 0;
                     for (int q = 0; q < n; ++q) sum += bake.exposure[around[q]];
-                    bake.exposure[i] = n ? keep * sum / n : 0.f;
+                    const float localKeep = keep * (n <= 2 ? .84f : (n == 3 ? .92f : 1.f));
+                    bake.exposure[i] = n ? localKeep * sum / n : 0.f;
                 }
             });
     // FLOORS. A lookup half a voxel above a floor blends in the voxel under it, which is inside the
@@ -304,6 +381,219 @@ template <class Parallel> inline void WeatherCoverTraffic(WeatherCoverBake &bake
     for (size_t i = 0; i + layer < cells; ++i)
         if (!air[i]) bake.traffic[i] = bake.traffic[i + layer];
 }
+// Reachable air mask shared by WeatherCoverDriftFields and WeatherCoverSlantSky.
+inline std::vector<uint8_t> WeatherCoverAirMask(const WeatherCoverBake &bake) {
+    const size_t cells = bake.layout.Cells();
+    std::vector<uint8_t> air(cells, 0);
+    std::vector<uint32_t> front, next;
+    for (size_t i = 0; i < cells; ++i)
+        if (bake.open[i]) {
+            air[i] = 1;
+            front.push_back(uint32_t(i));
+        }
+    while (!front.empty()) {
+        next.clear();
+        for (const uint32_t i : front) {
+            size_t around[6];
+            const int n = WeatherCoverNeighbours(bake, i, around);
+            for (int k = 0; k < n; ++k)
+                if (!air[around[k]]) {
+                    air[around[k]] = 1;
+                    next.push_back(uint32_t(around[k]));
+                }
+        }
+        front.swap(next);
+    }
+    return air;
+}
+// 3D WALL PROXIMITY & CONCAVE INNER-CORNER POCKETS (Slab 0 B & A), computed purely from bake.joins
+// with zero extra triangle raycasts. Distinguishes open ground / outer convex corners (0.0), flat
+// walls (~0.22), 90-degree inner corners (~0.78), and 3-sided alcoves (1.0), diffusing horizontally
+// through open joins only so drift fields never bleed through solid walls.
+template <class Parallel> inline void WeatherCoverDriftFields(WeatherCoverBake &bake, Parallel parallel) {
+    const auto &l = bake.layout;
+    const size_t cells = l.Cells(), layer = size_t(l.nx) * l.ny;
+    bake.wallProx.assign(cells, 0.f);
+    bake.cornerConc.assign(cells, 0.f);
+    if (!cells) return;
+    const std::vector<uint8_t> air = WeatherCoverAirMask(bake);
+    std::vector<uint8_t> floorDist(cells, 255);
+    for (size_t col = 0; col < layer; ++col) {
+        uint8_t dist = 255;
+        for (unsigned z = 0; z < l.nz; ++z) {
+            const size_t idx = size_t(z) * layer + col;
+            if (!air[idx]) {
+                dist = 255;
+                continue;
+            }
+            const bool floorBelow = (z == 0) || !(bake.joins[idx - layer] & kCoverJoinZ);
+            dist = floorBelow ? 0 : (dist < 254 ? uint8_t(dist + 1) : uint8_t(254));
+            floorDist[idx] = dist;
+        }
+    }
+    auto blocked = [&](size_t idx, unsigned x, unsigned y, int dir) -> bool {
+        if (dir == 0) return (x + 1 < l.nx) && !(bake.joins[idx] & kCoverJoinX);
+        if (dir == 1) return (x > 0) && !(bake.joins[idx - 1] & kCoverJoinX);
+        if (dir == 2) return (y + 1 < l.ny) && !(bake.joins[idx] & kCoverJoinY);
+        return (y > 0) && !(bake.joins[idx - l.nx] & kCoverJoinY);
+    };
+    std::vector<float> wallSeed(cells, 0.f), cornerSeed(cells, 0.f);
+    std::vector<uint32_t> active[2];
+    for (unsigned z = 0; z < l.nz; ++z)
+        for (unsigned y = 0; y < l.ny; ++y)
+            for (unsigned x = 0; x < l.nx; ++x) {
+                const size_t i = l.Index(x, y, z);
+                if (!air[i] || floorDist[i] > 6) continue;
+                active[(x + y + z) & 1].push_back(uint32_t(i));
+                if (floorDist[i] > 5) continue;
+                const bool blkPX = blocked(i, x, y, 0), blkNX = blocked(i, x, y, 1);
+                const bool blkPY = blocked(i, x, y, 2), blkNY = blocked(i, x, y, 3);
+                const int hBlk = int(blkPX) + int(blkNX) + int(blkPY) + int(blkNY);
+                if (!hBlk) continue;
+                wallSeed[i] = 1.f;
+                const bool bx = blkPX || blkNX, by = blkPY || blkNY;
+                if (bx && by) {
+                    cornerSeed[i] = hBlk >= 3 ? 1.f : .78f;
+                } else if (hBlk == 2) {
+                    cornerSeed[i] = .30f; // narrow corridor between parallel walls
+                } else {
+                    bool adjPerp = false, continuesWall = false;
+                    if (bx) {
+                        const int wallDir = blkPX ? 0 : 1;
+                        if (y + 1 < l.ny && (bake.joins[i] & kCoverJoinY)) {
+                            const size_t nb = i + l.nx;
+                            if (blocked(nb, x, y + 1, wallDir)) continuesWall = true;
+                            if (blocked(nb, x, y + 1, 2)) adjPerp = true;
+                        }
+                        if (y > 0 && (bake.joins[i - l.nx] & kCoverJoinY)) {
+                            const size_t nb = i - l.nx;
+                            if (blocked(nb, x, y - 1, wallDir)) continuesWall = true;
+                            if (blocked(nb, x, y - 1, 3)) adjPerp = true;
+                        }
+                    } else {
+                        const int wallDir = blkPY ? 2 : 3;
+                        if (x + 1 < l.nx && (bake.joins[i] & kCoverJoinX)) {
+                            const size_t nb = i + 1;
+                            if (blocked(nb, x + 1, y, wallDir)) continuesWall = true;
+                            if (blocked(nb, x + 1, y, 0)) adjPerp = true;
+                        }
+                        if (x > 0 && (bake.joins[i - 1] & kCoverJoinX)) {
+                            const size_t nb = i - 1;
+                            if (blocked(nb, x - 1, y, wallDir)) continuesWall = true;
+                            if (blocked(nb, x - 1, y, 1)) adjPerp = true;
+                        }
+                    }
+                    cornerSeed[i] = adjPerp ? .48f : (continuesWall ? .22f : .08f);
+                }
+            }
+    bake.wallProx = wallSeed;
+    bake.cornerConc = cornerSeed;
+    auto horizStep = [&](const std::vector<float> &field, const std::vector<float> &seed,
+                         std::vector<float> &dst, float decay, float maxMix, bool carryUp) {
+        for (const auto &colour : active)
+            parallel(colour.size(), [&](size_t first, size_t last) {
+                for (size_t k = first; k < last; ++k) {
+                    const size_t i = colour[k];
+                    const unsigned x = unsigned(i % l.nx), y = unsigned(i / l.nx % l.ny), z = unsigned(i / layer);
+                    float sum = 0.f, hi = 0.f;
+                    int n = 0;
+                    auto tap = [&](size_t j) {
+                        const float v = field[j];
+                        sum += v;
+                        hi = (std::max)(hi, v);
+                        ++n;
+                    };
+                    if (x + 1 < l.nx && (bake.joins[i] & kCoverJoinX)) tap(i + 1);
+                    if (x > 0 && (bake.joins[i - 1] & kCoverJoinX)) tap(i - 1);
+                    if (y + 1 < l.ny && (bake.joins[i] & kCoverJoinY)) tap(i + l.nx);
+                    if (y > 0 && (bake.joins[i - l.nx] & kCoverJoinY)) tap(i - l.nx);
+                    float val = seed[i];
+                    if (n > 0) val = (std::max)(val, decay * (maxMix * hi + (1.f - maxMix) * (sum / n)));
+                    if (carryUp && z > 0 && floorDist[i] <= 5 && (bake.joins[i - layer] & kCoverJoinZ))
+                        val = (std::max)(val, field[i - layer] * .76f);
+                    dst[i] = std::clamp(val, 0.f, 1.f);
+                }
+            });
+    };
+    for (int sweep = 0; sweep < 5; ++sweep) horizStep(bake.wallProx, wallSeed, bake.wallProx, .74f, .65f, false);
+    for (int sweep = 0; sweep < 4; ++sweep) horizStep(bake.cornerConc, cornerSeed, bake.cornerConc, .68f, .60f, true);
+    for (size_t i = 0; i + layer < cells; ++i)
+        if (!air[i] && air[i + layer]) {
+            bake.wallProx[i] = bake.wallProx[i + layer];
+            bake.cornerConc[i] = bake.cornerConc[i + layer];
+        }
+}
+// 4-BEARING DIRECTIONAL SLANT-SKY VISIBILITY (Slab 1: N/+Y, E/+X, S/-Y, W/-X), traced top-down
+// through bake.joins in O(Cells) with zero extra triangle raycasts. Distinguishes exposed open
+// roofs (mean ~1.0) from open-top courtyard/alley gaps (mean ~0.15-0.65) and drives windward vs
+// leeward overhang spillover without a per-pixel SkyTap ray loop.
+template <class Parallel> inline void WeatherCoverSlantSky(WeatherCoverBake &bake, Parallel parallel) {
+    const auto &l = bake.layout;
+    const size_t cells = l.Cells(), layer = size_t(l.nx) * l.ny;
+    bake.slantN.assign(cells, 0.f);
+    bake.slantE.assign(cells, 0.f);
+    bake.slantS.assign(cells, 0.f);
+    bake.slantW.assign(cells, 0.f);
+    if (!cells) return;
+    const std::vector<uint8_t> air = WeatherCoverAirMask(bake);
+    struct Bearing { int dx, dy; std::vector<float> *dst; };
+    Bearing bearings[4] = {
+        {0, 1, &bake.slantN}, {1, 0, &bake.slantE}, {0, -1, &bake.slantS}, {-1, 0, &bake.slantW}};
+    std::vector<float> tmp(cells, 0.f);
+    for (auto &b : bearings) {
+        auto &out = *b.dst;
+        for (int zi = int(l.nz) - 1; zi >= 0; --zi) {
+            const unsigned z = unsigned(zi);
+            const size_t zBase = size_t(z) * layer;
+            parallel(layer, [&](size_t first, size_t last) {
+                for (size_t col = first; col < last; ++col) {
+                    const unsigned x = unsigned(col % l.nx), y = unsigned(col / l.nx);
+                    const size_t i = zBase + col;
+                    if (z + 1 >= l.nz) {
+                        out[i] = bake.open[i] ? 1.f : 0.f;
+                        continue;
+                    }
+                    const int nx = int(x) + b.dx, ny = int(y) + b.dy;
+                    if (nx < 0 || nx >= int(l.nx) || ny < 0 || ny >= int(l.ny)) {
+                        out[i] = bake.open[i] ? 1.f : ((bake.joins[i] & kCoverJoinZ) ? out[i + layer] : 0.f);
+                        continue;
+                    }
+                    const size_t iH = zBase + size_t(ny) * l.nx + size_t(nx);
+                    const size_t iV = i + layer;
+                    const size_t iDiag = iH + layer;
+                    auto joinedH = [&](size_t a) -> bool {
+                        if (b.dx > 0) return (bake.joins[a] & kCoverJoinX) != 0;
+                        if (b.dx < 0) return (bake.joins[a - 1] & kCoverJoinX) != 0;
+                        if (b.dy > 0) return (bake.joins[a] & kCoverJoinY) != 0;
+                        return (bake.joins[a - l.nx] & kCoverJoinY) != 0;
+                    };
+                    const bool pathHV = joinedH(i) && ((bake.joins[iH] & kCoverJoinZ) != 0);
+                    const bool pathVH = ((bake.joins[i] & kCoverJoinZ) != 0) && joinedH(iV);
+                    if (pathHV && pathVH) out[i] = out[iDiag];
+                    else if (pathHV || pathVH) out[i] = out[iDiag] * .55f;
+                    else out[i] = 0.f;
+                }
+            });
+        }
+        // One gentle horizontal smoothing pass through open joins softens 16-unit voxel steps.
+        parallel(cells, [&](size_t first, size_t last) {
+            for (size_t i = first; i < last; ++i) {
+                if (!air[i]) { tmp[i] = out[i]; continue; }
+                const unsigned x = unsigned(i % l.nx), y = unsigned(i / l.nx % l.ny);
+                float sum = out[i] * 2.f;
+                int w = 2;
+                if (x + 1 < l.nx && (bake.joins[i] & kCoverJoinX)) { sum += out[i + 1]; ++w; }
+                if (x > 0 && (bake.joins[i - 1] & kCoverJoinX)) { sum += out[i - 1]; ++w; }
+                if (y + 1 < l.ny && (bake.joins[i] & kCoverJoinY)) { sum += out[i + l.nx]; ++w; }
+                if (y > 0 && (bake.joins[i - l.nx] & kCoverJoinY)) { sum += out[i - l.nx]; ++w; }
+                tmp[i] = sum / float(w);
+            }
+        });
+        out.swap(tmp);
+        for (size_t i = 0; i + layer < cells; ++i)
+            if (!air[i] && air[i + layer]) out[i] = out[i + layer];
+    }
+}
 // STORED AS THE EIGHTH ROOT. Between a street (1) and the room behind a thin wall (0) a trilinear
 // lookup has nothing to go on and blends the two. Blending eighth roots and raising the result to
 // the eighth power keeps that blend under 20 % until the lookup is less than a fifth of a voxel
@@ -314,22 +604,59 @@ inline uint8_t WeatherCoverEncode(float exposure) {
     if (exposure >= 1.f) return 255;
     return uint8_t(std::lround(255 * std::pow(exposure, .125f)));
 }
+inline uint8_t WeatherCoverEncodeLinear(float v) {
+    return uint8_t(std::lround(std::clamp(v, 0.f, 1.f) * 255.f));
+}
 inline float WeatherCoverDecode(float stored) {
     const float a = stored * stored, b = a * a;
     return b * b;
 }
-// Two bytes a voxel: open air, then traffic.
+// 2-slab RGBA8 texture laid out as Width = 2*nx, Height = ny, Depth = nz:
+// every (y,z) row interleaves [Slab0 row (nx RGBA8) | Slab1 row (nx RGBA8)].
+// Slab 0: (exposure^1/8, traffic^1/8, wallProx, cornerConc).
+// Slab 1: (slantN, slantE, slantS, slantW).
 inline std::vector<uint8_t> WeatherCoverTexels(const WeatherCoverBake &bake) {
-    std::vector<uint8_t> texels(bake.exposure.size() * 2);
-    for (size_t i = 0; i < bake.exposure.size(); ++i) {
-        texels[i * 2] = WeatherCoverEncode(bake.exposure[i]);
-        texels[i * 2 + 1] = WeatherCoverEncode(bake.traffic[i]);
-    }
+    const auto &l = bake.layout;
+    const size_t cells = l.Cells();
+    std::vector<uint8_t> texels(cells * 8, 0);
+    const bool hasDrift = bake.wallProx.size() == cells && bake.cornerConc.size() == cells;
+    const bool hasSlant = bake.slantN.size() == cells && bake.slantE.size() == cells &&
+                          bake.slantS.size() == cells && bake.slantW.size() == cells;
+    for (unsigned z = 0; z < l.nz; ++z)
+        for (unsigned y = 0; y < l.ny; ++y) {
+            const size_t rowTexels = (size_t(z) * l.ny + y) * (size_t(l.nx) * 2);
+            for (unsigned x = 0; x < l.nx; ++x) {
+                const size_t idx = l.Index(x, y, z);
+                const size_t p0 = (rowTexels + x) * 4;
+                texels[p0 + 0] = WeatherCoverEncode(bake.exposure[idx]);
+                texels[p0 + 1] = WeatherCoverEncode(bake.traffic[idx]);
+                texels[p0 + 2] = hasDrift ? WeatherCoverEncodeLinear(bake.wallProx[idx]) : 0;
+                texels[p0 + 3] = hasDrift ? WeatherCoverEncodeLinear(bake.cornerConc[idx]) : 0;
+                const size_t p1 = (rowTexels + l.nx + x) * 4;
+                texels[p1 + 0] = hasSlant ? WeatherCoverEncodeLinear(bake.slantN[idx]) : 255;
+                texels[p1 + 1] = hasSlant ? WeatherCoverEncodeLinear(bake.slantE[idx]) : 255;
+                texels[p1 + 2] = hasSlant ? WeatherCoverEncodeLinear(bake.slantS[idx]) : 255;
+                texels[p1 + 3] = hasSlant ? WeatherCoverEncodeLinear(bake.slantW[idx]) : 255;
+            }
+        }
     return texels;
 }
-// What the shader reads at a world point: the trilinear blend of the stored roots, decoded.
-// Channel 0 is open air, 1 is traffic.
-inline float WeatherCoverSample(const WeatherCoverLayout &l, const std::vector<uint8_t> &texels, Vec3 p, unsigned channel = 0) {
+// Compact 1-byte/voxel open-air exposure array extracted from the 2-slab RGBA8 texture for CPU
+// queries (WeatherCoverAt, WeatherCoverTopOf, WriteWeatherCoverPlan), saving ~87.5% permanent RAM.
+inline std::vector<uint8_t> WeatherCoverExposureTexels(const WeatherCoverLayout &l, const std::vector<uint8_t> &rgba2Slab) {
+    const size_t cells = l.Cells();
+    if (rgba2Slab.size() != cells * 8) return {};
+    std::vector<uint8_t> out(cells);
+    for (unsigned z = 0; z < l.nz; ++z)
+        for (unsigned y = 0; y < l.ny; ++y) {
+            const size_t rowTexels = (size_t(z) * l.ny + y) * (size_t(l.nx) * 2);
+            for (unsigned x = 0; x < l.nx; ++x)
+                out[l.Index(x, y, z)] = rgba2Slab[(rowTexels + x) * 4];
+        }
+    return out;
+}
+inline float WeatherCoverSampleExposure(const WeatherCoverLayout &l, const std::vector<uint8_t> &exposure1B, Vec3 p) {
+    if (exposure1B.size() != l.Cells()) return 0.f;
     const Vec3 cell = l.Cell();
     const float g[3] = {(p.x - l.low.x) / cell.x - .5f, (p.y - l.low.y) / cell.y - .5f, (p.z - l.low.z) / cell.z - .5f};
     const unsigned dims[3] = {l.nx, l.ny, l.nz};
@@ -344,8 +671,33 @@ inline float WeatherCoverSample(const WeatherCoverLayout &l, const std::vector<u
     for (int k = 0; k < 8; ++k) {
         const unsigned x = (std::min)(unsigned(base[0] + (k & 1)), l.nx - 1), y = (std::min)(unsigned(base[1] + (k >> 1 & 1)), l.ny - 1),
                        z = (std::min)(unsigned(base[2] + (k >> 2)), l.nz - 1);
-        sum += texels[l.Index(x, y, z) * 2 + channel] / 255.f * (k & 1 ? f[0] : 1 - f[0]) * (k & 2 ? f[1] : 1 - f[1]) * (k & 4 ? f[2] : 1 - f[2]);
+        sum += exposure1B[l.Index(x, y, z)] / 255.f * (k & 1 ? f[0] : 1 - f[0]) * (k & 2 ? f[1] : 1 - f[1]) * (k & 4 ? f[2] : 1 - f[2]);
     }
     return WeatherCoverDecode(sum);
+}
+// What the shader reads at a world point from the 2-slab RGBA8 texture: slab 0 (exposure, traffic,
+// wallProx, cornerConc) or slab 1 (slantN, slantE, slantS, slantW), channel 0..3.
+inline float WeatherCoverSample(const WeatherCoverLayout &l, const std::vector<uint8_t> &texels, Vec3 p,
+                                unsigned channel = 0, unsigned slab = 0) {
+    if (texels.size() != l.Cells() * 8 || channel >= 4 || slab >= 2) return 0.f;
+    const Vec3 cell = l.Cell();
+    const float g[3] = {(p.x - l.low.x) / cell.x - .5f, (p.y - l.low.y) / cell.y - .5f, (p.z - l.low.z) / cell.z - .5f};
+    const unsigned dims[3] = {l.nx, l.ny, l.nz};
+    int base[3];
+    float f[3];
+    for (int a = 0; a < 3; ++a) {
+        const float c = std::clamp(g[a], 0.f, float(dims[a] - 1));
+        base[a] = (std::min)(int(c), int(dims[a]) - 1);
+        f[a] = c - base[a];
+    }
+    float sum = 0;
+    for (int k = 0; k < 8; ++k) {
+        const unsigned x = (std::min)(unsigned(base[0] + (k & 1)), l.nx - 1), y = (std::min)(unsigned(base[1] + (k >> 1 & 1)), l.ny - 1),
+                       z = (std::min)(unsigned(base[2] + (k >> 2)), l.nz - 1);
+        const size_t rowTexels = (size_t(z) * l.ny + y) * (size_t(l.nx) * 2);
+        const size_t at = (rowTexels + size_t(slab) * l.nx + x) * 4 + channel;
+        sum += texels[at] / 255.f * (k & 1 ? f[0] : 1 - f[0]) * (k & 2 ? f[1] : 1 - f[1]) * (k & 4 ? f[2] : 1 - f[2]);
+    }
+    return (slab == 0 && channel < 2) ? WeatherCoverDecode(sum) : sum;
 }
 } // namespace Filmmaker::Environment

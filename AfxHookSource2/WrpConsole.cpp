@@ -5,16 +5,21 @@
 #include <windows.h>
 
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <list>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 bool g_bComandsRegisterred = false;
-static DWORD g_deferEnsureUntilMs = 0;
+static ULONGLONG g_deferEnsureUntilMs = 0;
+static ULONGLONG g_lastEnsureProbeMs = 0;
+static constexpr ULONGLONG kEnsureProbeIntervalMs = 2000;
 
 void WrpDeferCommandEnsure(unsigned milliseconds) {
-    g_deferEnsureUntilMs = GetTickCount() + milliseconds;
+    g_deferEnsureUntilMs = GetTickCount64() + milliseconds;
+    g_lastEnsureProbeMs = 0;
 }
 
 // AN ENGINE WHOSE ICvar IS NOT CS2's CAN SUPPLY ITS OWN REGISTRATION.
@@ -39,11 +44,22 @@ static std::list<class SOURCESDK::CS2::CCmd *> & GetHeapCommands() {
     return heap;
 }
 
+static const char * GetEnsureLogPath() {
+    static char file[MAX_PATH]{};
+    static bool initialized = false;
+    if(!initialized) {
+        initialized = true;
+        char path[MAX_PATH]{};
+        if(GetEnvironmentVariableA("APPDATA", path, MAX_PATH)) {
+            std::snprintf(file, sizeof(file), "%s\\HLAE\\debuglogs\\wrp_console_ensure.log", path);
+        }
+    }
+    return file[0] ? file : nullptr;
+}
+
 static void EnsureLog(const char *fmt, ...) {
-    char path[MAX_PATH]{};
-    if(!GetEnvironmentVariableA("APPDATA", path, MAX_PATH)) return;
-    char file[MAX_PATH]{};
-    std::snprintf(file, sizeof(file), "%s\\HLAE\\debuglogs\\wrp_console_ensure.log", path);
+    const char *file = GetEnsureLogPath();
+    if(!file) return;
     FILE *f = nullptr;
     if(fopen_s(&f, file, "a") != 0 || !f) return;
     SYSTEMTIME st{};
@@ -73,24 +89,45 @@ std::list<class SOURCESDK::CS2::CCmd *> & GetCommands() {
     return m_Commands;
 }
 
+struct CaseInsensitiveHash {
+    size_t operator()(const char * s) const noexcept {
+        if(!s) return 0;
+        uint64_t h = 14695981039346656037ULL;
+        for(const unsigned char * p = reinterpret_cast<const unsigned char *>(s); *p; ++p) {
+            unsigned char c = *p;
+            if(c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
+struct CaseInsensitiveEq {
+    bool operator()(const char * a, const char * b) const noexcept {
+        if(a == b) return true;
+        if(!a || !b) return false;
+        return 0 == _stricmp(a, b);
+    }
+};
+
 // Name -> callback, so a host that is not the engine can still run the command. See
 // WrpFindCommandCallback in the header for why that is not merely a convenience.
-static std::list<std::pair<char const *, advancedfx::CommandCallback_t> > & GetCallbacks() {
-    static std::list<std::pair<char const *, advancedfx::CommandCallback_t> > m_Callbacks;
+static std::unordered_map<char const *, advancedfx::CommandCallback_t, CaseInsensitiveHash, CaseInsensitiveEq> & GetCallbacks() {
+    static std::unordered_map<char const *, advancedfx::CommandCallback_t, CaseInsensitiveHash, CaseInsensitiveEq> m_Callbacks;
     return m_Callbacks;
 }
 
 advancedfx::CommandCallback_t WrpFindCommandCallback(char const * name) {
     if(!name) return nullptr;
-    for(auto it = GetCallbacks().begin(); it != GetCallbacks().end(); it++) {
-        if(it->first && 0 == _stricmp(it->first, name)) return it->second;
-    }
-    return nullptr;
+    auto & callbacks = GetCallbacks();
+    auto it = callbacks.find(name);
+    return it != callbacks.end() ? it->second : nullptr;
 }
 
 CWrpAddCommand::CWrpAddCommand(class SOURCESDK::CS2::CCmd * command, char const * name,
                                advancedfx::CommandCallback_t callback) {
-    GetCallbacks().emplace_back(name, callback);
+    if(name) GetCallbacks().emplace(name, callback);
     GetCommands().emplace_back(command);
     if(SOURCESDK::CS2::g_pCVar) {
         RegisterOne(command);
@@ -174,6 +211,7 @@ void WrpForceReregisterCommands() {
         }
     }
     g_bComandsRegisterred = true;
+    g_lastEnsureProbeMs = GetTickCount64();
     EnsureLog("force re-register ok=%u fail=%u templates=%zu presentDev=%d presentAll=%d", ok, fail,
               GetCommands().size(),
               SOURCESDK::CS2::g_pCVar->FindCommand("mirv_filmmaker", true).IsValid() ? 1 : 0,
@@ -182,7 +220,11 @@ void WrpForceReregisterCommands() {
 }
 
 void WrpEnsureCommandsRegistered() {
-    if(g_deferEnsureUntilMs && GetTickCount() < g_deferEnsureUntilMs) return;
+    const ULONGLONG now = GetTickCount64();
+    if(g_deferEnsureUntilMs) {
+        if(now < g_deferEnsureUntilMs) return;
+        g_deferEnsureUntilMs = 0;
+    }
     if(!SOURCESDK::CS2::g_pCVar) {
         EnsureLog("ensure: no g_pCVar");
         return;
@@ -190,11 +232,13 @@ void WrpEnsureCommandsRegistered() {
     if(!g_bComandsRegisterred) {
         WrpRegisterCommands();
         EnsureLog("ensure: first register present=%d", MirvFilmmakerPresent() ? 1 : 0);
+        g_lastEnsureProbeMs = now;
         return;
     }
+    if(g_lastEnsureProbeMs && now - g_lastEnsureProbeMs < kEnsureProbeIntervalMs) return;
+    g_lastEnsureProbeMs = now;
     if(MirvFilmmakerPresent()) return;
-    static DWORD lastForceMs = 0;
-    const DWORD now = GetTickCount();
+    static ULONGLONG lastForceMs = 0;
     // Cap force attempts: a hard RegisterConCommand failure would otherwise spin every frame.
     if(lastForceMs && now - lastForceMs < 500) return;
     lastForceMs = now;

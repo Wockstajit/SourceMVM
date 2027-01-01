@@ -7,6 +7,7 @@
 #include "CosmeticEntityAccess.h"       // CosmeticEntFromIndex, CosmeticReadEntityModelPath
 #include "CosmeticModelSwapInternal.h"
 
+#include "../../ClientEntitySystem.h"    // AfxGetSpectatedPawnIndex, AfxEntityRegistry_HudModels
 #include "../Debug/MvmDebugLog.h"           // MvmDebugLog_* + MvmCrashWatch_Arm
 #include "../Movie/ModelPoseAccess.h"       // CModelState bone table + pose buffers for Bowie OG viewmodel
 #include "CosmeticAnimFix.h"            // EnsureAnimCrashFixInstalled (knife-swap anim crash fix detour)
@@ -18,6 +19,7 @@
 #include <deque>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -71,6 +73,7 @@ using namespace modelswap;
 namespace {
 std::deque<std::string> g_warmQueue;
 std::unordered_set<std::string> g_warmSeen;
+std::unordered_map<int, std::string> g_knifeModelPathCache;
 } // namespace
 
 void WarmSwapModels_Add(const char* modelPath) {
@@ -101,14 +104,24 @@ bool ResolveKnifeModelPath(int targetDef, unsigned char* itemView, char* out, si
 	out[0] = '\0';
 	if (targetDef <= 0)
 		return false;
+	// Cache resolved knife def -> .vmdl path (immutable econ definitions) so the per-frame
+	// mismatch check does not invoke GetStaticData or scan CEconItemSchema every frame.
+	if (auto it = g_knifeModelPathCache.find(targetDef); it != g_knifeModelPathCache.end()) {
+		std::snprintf(out, outSize, "%s", it->second.c_str());
+		return out[0] != '\0';
+	}
 	ResolveModelSwapFns();
 	// Same resolution order as ApplyKnifeModelSwap: live econ definition first, built-in table fallback.
-	if (TryGetModelFromStaticData(itemView, out, outSize) && out[0])
+	if (TryGetModelFromStaticData(itemView, out, outSize) && out[0]) {
+		g_knifeModelPathCache.emplace(targetDef, out);
 		return true;
+	}
 	const char* tbl = KnifeModelForDef(targetDef);
 	if (!tbl)
 		return false;
 	std::snprintf(out, outSize, "%s", tbl);
+	if (out[0])
+		g_knifeModelPathCache.emplace(targetDef, out);
 	return out[0] != '\0';
 }
 
@@ -215,12 +228,24 @@ struct LeftArmRig {
 std::map<const void*, LeftArmRig> g_leftArmRigs;
 
 struct SavedLeftPose {
+	uint32_t handle = 0;
+	CEntityInstance* entity = nullptr;
 	float* bufs[3] = {};
 	int count = 0;
 	int bones[96] = {};
 	float orig[3][96][4] = {}; // saved pos.xyz + scale per buffer for clean paused restore
 };
-std::map<CEntityInstance*, SavedLeftPose> g_savedLeft;
+std::map<uint32_t, SavedLeftPose> g_savedLeft;
+
+uint32_t SafeEntityHandle(CEntityInstance* ent) {
+	if (!ent) return 0;
+	__try {
+		const auto h = ent->GetHandle();
+		return h.IsValid() ? static_cast<uint32_t>(h.ToInt()) : 0;
+	} __except (1) {
+		return 0;
+	}
+}
 
 bool ContainsCaseInsensitive(const char* haystack, const char* needle) {
 	if (!haystack || !needle || !*needle) return false;
@@ -282,13 +307,17 @@ const LeftArmRig& LeftArmRigOf(const void* model) {
 // +0x48) and zeros scale in +0x80. On bone-merged children (gloves), we only touch local buffers +
 // scale (never overwriting world positions in +0x80, which can cause CS2 to cull the whole glove).
 bool HideLeftArm(CEntityInstance* ent, bool isAttachment) {
+	const uint32_t handle = SafeEntityHandle(ent);
+	if (!handle) return false;
 	unsigned char* ms = ModelPoseAccess::ModelStateOf(ent);
 	const void* model = ModelPoseAccess::ModelOf(ms);
 	if (!ms || !model) return false;
 	const LeftArmRig& rig = LeftArmRigOf(model);
 	if (rig.count == 0) return false;
 	constexpr ptrdiff_t kBufs[] = { 0x18, 0x48, 0x80 };
-	SavedLeftPose& saved = g_savedLeft[ent];
+	SavedLeftPose& saved = g_savedLeft[handle];
+	saved.handle = handle;
+	saved.entity = ent;
 	saved.count = rig.count;
 	__try {
 		for (int bi = 0; bi < 3; ++bi) {
@@ -330,10 +359,19 @@ bool HideLeftArm(CEntityInstance* ent, bool isAttachment) {
 	}
 }
 
-void RestoreLeftArm(CEntityInstance* ent) {
-	auto it = g_savedLeft.find(ent);
+void RestoreLeftArmByHandle(uint32_t handle, CEntityInstance* validatedEnt) {
+	auto it = g_savedLeft.find(handle);
 	if (it == g_savedLeft.end()) return;
-	unsigned char* ms = ModelPoseAccess::ModelStateOf(ent);
+	CEntityInstance* ent = validatedEnt;
+	if (!ent) {
+		const SOURCESDK::CS2::CBaseHandle h(handle);
+		if (h.IsValid()) {
+			CEntityInstance* live = AfxGetEntityFromIndexSafe(h.GetEntryIndex());
+			if (live && live == it->second.entity && SafeEntityHandle(live) == handle)
+				ent = live;
+		}
+	}
+	unsigned char* ms = ent ? ModelPoseAccess::ModelStateOf(ent) : nullptr;
 	if (ms) {
 		constexpr ptrdiff_t kBufs[] = { 0x18, 0x48, 0x80 };
 		const SavedLeftPose& saved = it->second;
@@ -350,6 +388,12 @@ void RestoreLeftArm(CEntityInstance* ent) {
 		} __except (1) {}
 	}
 	g_savedLeft.erase(it);
+}
+
+void RestoreLeftArm(CEntityInstance* ent) {
+	const uint32_t handle = SafeEntityHandle(ent);
+	if (!handle) return;
+	RestoreLeftArmByHandle(handle, ent);
 }
 
 bool HudArmsHoldingBowie(CEntityInstance* arms) {
@@ -405,19 +449,33 @@ void ApplyToArmsAndAttachments(CEntityInstance* arms, bool hide) {
 	} __except (1) {}
 }
 
-bool TryClassifyEntity(CEntityInstance* ent, bool& isPawn, const char*& cls) {
-	isPawn = false;
-	cls = nullptr;
+bool IsHudModelArmsClass(CEntityInstance* ent) {
+	if (!ent) return false;
 	__try {
-		isPawn = ent->IsPlayerPawn();
-		if (!isPawn) cls = ent->GetClassName();
-		return true;
+		const char* cls = ent->GetClassName();
+		const char* ccls = ent->GetClientClassName();
+		return (cls && (std::strstr(cls, "HudModelArms") != nullptr || std::strstr(cls, "hudmodel_arms") != nullptr))
+			|| (ccls && std::strstr(ccls, "HudModelArms") != nullptr);
 	} __except (1) {
 		return false;
 	}
 }
 
 } // namespace
+
+namespace modelswap {
+
+void CosmeticKnifeSwap_OnLevelInit() {
+	g_leftArmRigs.clear();
+	g_savedLeft.clear();
+	g_knifeModelPathCache.clear();
+	g_bowieOgApplied = false;
+	// Clear g_warmSeen once no pending warm entries remain; never drop an active warm queue (TO-05).
+	if (g_warmQueue.empty())
+		g_warmSeen.clear();
+}
+
+} // namespace modelswap
 
 bool BowieOgViewmodel_Enabled() { return g_bowieOgEnabled; }
 
@@ -429,35 +487,62 @@ void BowieOgViewmodel_SetEnabled(bool enabled) {
 
 void BowieOgViewmodel_RunLateFrame() {
 	if (!g_bowieOgEnabled && !g_bowieOgApplied) return;
-	const int highest = GetHighestEntityIndex();
+
+	// Only the currently viewed / local viewer pawn owns a rendered first-person C_CS2HudModelArms.
+	// Collect candidate arms into a tiny fixed stack buffer (zero heap allocations, zero O(P*N) scans).
+	CEntityInstance* armsList[8];
+	int armsCount = 0;
+	auto addArms = [&](CEntityInstance* ent) {
+		if (!ent || armsCount >= 8) return;
+		for (int k = 0; k < armsCount; ++k)
+			if (armsList[k] == ent) return;
+		armsList[armsCount++] = ent;
+	};
+
+	const int specIdx = AfxGetSpectatedPawnIndex();
+	if (specIdx >= 0) {
+		if (CEntityInstance* pawn = CosmeticEntFromIndex(specIdx)) {
+			if (unsigned char* arms = HudArmsDirectForPawn((unsigned char*)pawn))
+				addArms((CEntityInstance*)arms);
+		}
+	}
+	if (CEntityInstance* localViewer = AfxGetLocalViewerPawn()) {
+		if (unsigned char* arms = HudArmsDirectForPawn((unsigned char*)localViewer))
+			addArms((CEntityInstance*)arms);
+	}
+	if (AfxEntityRegistry_Ready()) {
+		for (const AfxTrackedEntity& entry : AfxEntityRegistry_HudModels()) {
+			CEntityInstance* ent = AfxResolveTrackedEntity(entry);
+			if (ent && IsHudModelArmsClass(ent))
+				addArms(ent);
+		}
+	} else if (armsCount == 0) {
+		// Fallback when entity hooks did not install: single pass for HudModelArms only (no per-pawn scan).
+		const int highest = GetHighestEntityIndex();
+		for (int i = 1; i <= highest; ++i) {
+			CEntityInstance* ent = CosmeticEntFromIndex(i);
+			if (ent && IsHudModelArmsClass(ent))
+				addArms(ent);
+		}
+	}
+
 	bool appliedAny = false;
-	auto processArms = [&](CEntityInstance* ent) {
-		if (!ent) return;
+	for (int k = 0; k < armsCount; ++k) {
+		CEntityInstance* ent = armsList[k];
 		if (g_bowieOgEnabled && HudArmsHoldingBowie(ent)) {
 			ApplyToArmsAndAttachments(ent, true);
 			appliedAny = true;
 		} else if (g_bowieOgApplied) {
 			ApplyToArmsAndAttachments(ent, false);
 		}
-	};
-	// C_CS2HudModelArms is client-only and commonly has a 0x4000+ entity index, so resolve it from
-	// player pawns via m_hHudModelArms (HudArmsForPawn) as well as any low-index arms entities.
-	std::unordered_set<void*> seen;
-	for (int i = 1; i <= highest; ++i) {
-		CEntityInstance* ent = CosmeticEntFromIndex(i);
-		if (!ent) continue;
-		bool isPawn = false;
-		const char* cls = nullptr;
-		if (!TryClassifyEntity(ent, isPawn, cls)) continue;
-		if (isPawn) {
-			if (unsigned char* arms = HudArmsForPawn((unsigned char*)ent)) {
-				if (seen.insert(arms).second) processArms((CEntityInstance*)arms);
-			}
-		} else if (cls && (std::strstr(cls, "HudModelArms") != nullptr || std::strstr(cls, "hudmodel_arms") != nullptr)) {
-			if (seen.insert(ent).second) processArms(ent);
+	}
+	if (!appliedAny && !g_savedLeft.empty()) {
+		// Restore any remaining handle-validated poses (e.g., if arms entity changed) and drop stale keys.
+		while (!g_savedLeft.empty()) {
+			const uint32_t handle = g_savedLeft.begin()->first;
+			RestoreLeftArmByHandle(handle, nullptr);
 		}
 	}
-	if (!appliedAny) g_savedLeft.clear();
 	g_bowieOgApplied = appliedAny;
 }
 

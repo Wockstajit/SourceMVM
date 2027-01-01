@@ -90,49 +90,104 @@ static bool ReadSceneAngles(CEntityInstance* entity, FollowAngles& out) {
 	return true;
 }
 
+namespace {
+
+inline unsigned char AsciiLower(unsigned char c) {
+	return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+bool ContainsAsciiNoCase(const char* haystack, const char* needle) {
+	if (!haystack || !needle) return false;
+	if (!*needle) return true;
+	const unsigned char n0 = AsciiLower((unsigned char)needle[0]);
+	for (const char* p = haystack; *p; ++p) {
+		if (AsciiLower((unsigned char)*p) != n0) continue;
+		const char* h = p + 1;
+		const char* q = needle + 1;
+		while (*q && *h && AsciiLower((unsigned char)*h) == AsciiLower((unsigned char)*q)) {
+			++h;
+			++q;
+		}
+		if (!*q) return true;
+	}
+	return false;
+}
+
+bool EqualsAsciiNoCase(const char* a, const char* b) {
+	if (!a || !b) return false;
+	while (*a && *b) {
+		if (AsciiLower((unsigned char)*a) != AsciiLower((unsigned char)*b)) return false;
+		++a;
+		++b;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+bool IsGrenadeFamilyCStr(const char* s) {
+	if (!s || !*s) return false;
+	return ContainsAsciiNoCase(s, "grenade") || ContainsAsciiNoCase(s, "flashbang")
+		|| ContainsAsciiNoCase(s, "molotov") || ContainsAsciiNoCase(s, "incendiary")
+		|| ContainsAsciiNoCase(s, "decoy");
+}
+
+bool IsGrenadeClassCStr(const char* s) {
+	return s && *s && ContainsAsciiNoCase(s, "projectile") && IsGrenadeFamilyCStr(s);
+}
+
+} // namespace
+
+bool IsBombClassCStr(const char* s) {
+	if (!s || !*s) return false;
+	return EqualsAsciiNoCase(s, "c_c4") || ContainsAsciiNoCase(s, "plantedc4")
+		|| ContainsAsciiNoCase(s, "weapon_c4");
+}
+
+bool IsWeaponClassCStr(const char* s) {
+	if (!s || !*s) return false;
+	if (IsBombClassCStr(s) || IsGrenadeClassCStr(s)) return false; // planted C4 and thrown nades are their own kinds
+	if (ContainsAsciiNoCase(s, "basegrenade")) return false; // a thrown smoke / HE's client class (ThrownGrenadeClass)
+	// Knives and still-held grenades are weapon entities like any other, but their class names
+	// carry neither "weapon" (the client classes are C_Knife / C_HEGrenade) nor "projectile".
+	// Without these two they fail every test here AND in IsGrenadeClass, so they could never be
+	// offered as a weapon target at all -- you could not attach a camera to a knife.
+	return ContainsAsciiNoCase(s, "weapon")
+		|| ContainsAsciiNoCase(s, "knife") || ContainsAsciiNoCase(s, "bayonet")
+		|| IsGrenadeFamilyCStr(s)
+		|| ContainsAsciiNoCase(s, "ak47") || ContainsAsciiNoCase(s, "deagle");
+}
+
+bool IsWeaponOrBombCStr(const char* s) {
+	return IsWeaponClassCStr(s) || IsBombClassCStr(s);
+}
+
 // Grenade of any kind, in hand OR in flight. Split out of IsGrenadeClass so the two states
 // can be told apart: a grenade the player is still HOLDING is a weapon entity (C_HEGrenade /
 // weapon_flashbang), while the thrown one carries a "projectile" suffix. Both the client and
 // the designer spelling agree on that suffix, so it is what separates them regardless of which
 // name the entity happens to report.
 bool IsGrenadeFamily(const std::string& className) {
-	const std::string s = Lower(className);
-	return s.find("grenade") != std::string::npos || s.find("flashbang") != std::string::npos
-		|| s.find("molotov") != std::string::npos || s.find("incendiary") != std::string::npos
-		|| s.find("decoy") != std::string::npos;
+	return IsGrenadeFamilyCStr(className.c_str());
 }
 
 // A grenade in flight -- the thrown projectile, which is its own follow target type.
 bool IsGrenadeClass(const std::string& className) {
-	return Lower(className).find("projectile") != std::string::npos && IsGrenadeFamily(className);
+	return IsGrenadeClassCStr(className.c_str());
 }
 
 bool IsBombClass(const std::string& className) {
-	const std::string s = Lower(className);
-	return s == "c_c4" || s.find("plantedc4") != std::string::npos
-		|| s.find("weapon_c4") != std::string::npos;
+	return IsBombClassCStr(className.c_str());
 }
 
 bool IsWeaponClass(const std::string& className) {
-	const std::string s = Lower(className);
-	if (IsBombClass(s) || IsGrenadeClass(s)) return false; // planted C4 and thrown nades are their own kinds
-	if (s.find("basegrenade") != std::string::npos) return false; // a thrown smoke / HE's client class (ThrownGrenadeClass)
-	// Knives and still-held grenades are weapon entities like any other, but their class names
-	// carry neither "weapon" (the client classes are C_Knife / C_HEGrenade) nor "projectile".
-	// Without these two they fail every test here AND in IsGrenadeClass, so they could never be
-	// offered as a weapon target at all -- you could not attach a camera to a knife.
-	return s.find("weapon") != std::string::npos
-		|| s.find("knife") != std::string::npos || s.find("bayonet") != std::string::npos
-		|| IsGrenadeFamily(s)
-		|| s.find("ak47") != std::string::npos || s.find("deagle") != std::string::npos;
+	return IsWeaponClassCStr(className.c_str());
 }
 
 bool IsDroppedWeapon(CEntityInstance* entity, const std::string& className) {
-	return entity && IsWeaponClass(className) && !entity->GetOwnerEntityHandle().IsValid();
+	return entity && IsWeaponClassCStr(className.c_str()) && !entity->GetOwnerEntityHandle().IsValid();
 }
 
 bool IsWeaponOrBomb(const std::string& className) {
-	return IsWeaponClass(className) || IsBombClass(className);
+	return IsWeaponOrBombCStr(className.c_str());
 }
 
 std::string GrenadeTypeName(const std::string& className) {
@@ -221,10 +276,11 @@ std::string EntityFriendlyName(CEntityInstance* entity) {
 
 std::string ThrownGrenadeClass(CEntityInstance* entity) {
 	if (!entity) return "";
-	const std::string designer = DesignerClass(entity);
-	if (IsGrenadeClass(designer)) return designer;
-	const std::string client = EntityClass(entity);
-	return IsGrenadeClass(client) ? client : "";
+	const char* designer = entity->GetClassName();
+	if (IsGrenadeClassCStr(designer)) return designer;
+	const char* client = entity->GetClientClassName();
+	if (client && *client && IsGrenadeClassCStr(client)) return client;
+	return "";
 }
 
 namespace {
@@ -403,10 +459,13 @@ std::vector<FollowAttachPoint> AvailableAttachPoints(CEntityInstance* entity, Fo
 	out.push_back(MakeAttachPoint("entity", "Entity", "entity", true, 0, "entity-origin"));
 
 	if (type == FollowTargetType::Player) {
+		const uint8_t clipLimit = entity->LookupAttachment("clip_limit");
+		const uint8_t c4 = entity->LookupAttachment("c4");
+		const uint8_t grenade0 = entity->LookupAttachment("grenade0");
 		out.push_back(MakeAttachPoint("eyes", "Eyes", "virtual", true, -1, "player-render-eye"));
-		out.push_back(MakeAttachPoint("head", "Head", "body-mount", entity->LookupAttachment("clip_limit") != 0, entity->LookupAttachment("clip_limit"), "bone-clip_limit"));
-		out.push_back(MakeAttachPoint("chest", "Chest", "body-mount", entity->LookupAttachment("c4") != 0, entity->LookupAttachment("c4"), "bone-c4"));
-		out.push_back(MakeAttachPoint("pelvis", "Pelvis", "body-mount", entity->LookupAttachment("grenade0") != 0, entity->LookupAttachment("grenade0"), "bone-grenade0"));
+		out.push_back(MakeAttachPoint("head", "Head", "body-mount", clipLimit != 0, clipLimit, "bone-clip_limit"));
+		out.push_back(MakeAttachPoint("chest", "Chest", "body-mount", c4 != 0, c4, "bone-c4"));
+		out.push_back(MakeAttachPoint("pelvis", "Pelvis", "body-mount", grenade0 != 0, grenade0, "bone-grenade0"));
 		out.push_back(MakeAttachPoint("feet", "Feet", "virtual", true, -1, "player-virtual"));
 		AddAttachmentIfValid(out, entity, "weapon_hand_R", "Right hand", "attachment");
 		AddAttachmentIfValid(out, entity, "weapon_hand_L", "Left hand", "attachment");
@@ -417,10 +476,14 @@ std::vector<FollowAttachPoint> AvailableAttachPoints(CEntityInstance* entity, Fo
 		return out;
 
 	if (weapon) {
-		AddAttachmentIfValid(out, entity, "muzzle", "Muzzle", "attachment");
-		if (!entity->LookupAttachment("muzzle") && entity->LookupAttachment("muzzle_flash"))
-			out.push_back(MakeAttachPoint("muzzle", "Muzzle", "attachment", true, entity->LookupAttachment("muzzle_flash"), "alias-muzzle_flash"));
-		AddAttachmentIfValid(out, entity, "muzzle_flash", "Muzzle flash", "attachment");
+		const uint8_t muzzleIdx = entity->LookupAttachment("muzzle");
+		const uint8_t muzzleFlashIdx = entity->LookupAttachment("muzzle_flash");
+		if (muzzleIdx != 0)
+			out.push_back(MakeAttachPoint("muzzle", "Muzzle", "attachment", true, muzzleIdx, "model-attachment"));
+		else if (muzzleFlashIdx != 0)
+			out.push_back(MakeAttachPoint("muzzle", "Muzzle", "attachment", true, muzzleFlashIdx, "alias-muzzle_flash"));
+		if (muzzleFlashIdx != 0)
+			out.push_back(MakeAttachPoint("muzzle_flash", "Muzzle flash", "attachment", true, muzzleFlashIdx, "model-attachment"));
 		AddAttachmentIfValid(out, entity, "shell_eject", "Shell eject", "attachment");
 		AddAttachmentIfValid(out, entity, "eject", "Eject", "attachment");
 		AddAttachmentIfValid(out, entity, "magazine", "Magazine", "attachment");
@@ -651,20 +714,32 @@ AttachTransformResult ResolveAttachTransform(CEntityInstance* entity, int entity
 }
 
 std::string JsonEscape(const std::string& value) {
-	std::ostringstream out;
+	std::string out;
+	out.reserve(value.size() + 8);
 	for (unsigned char c : value) {
 		switch (c) {
-		case '\\': out << "\\\\"; break;
-		case '"': out << "\\\""; break;
-		case '\n': out << "\\n"; break;
-		case '\r': out << "\\r"; break;
-		case '\t': out << "\\t"; break;
+		case '\\': out.append("\\\\"); break;
+		case '"': out.append("\\\""); break;
+		case '\n': out.append("\\n"); break;
+		case '\r': out.append("\\r"); break;
+		case '\t': out.append("\\t"); break;
 		default:
-			if (c < 0x20) out << '?';
-			else out << (char)c;
+			if (c < 0x20) out.push_back('?');
+			else out.push_back((char)c);
 		}
 	}
-	return out.str();
+	return out;
+}
+
+std::vector<FollowAttachPoint> AttachPointsOf(int entityIndex, FollowTargetType type) {
+	CEntityInstance* entity = EntityAt(entityIndex);
+	bool weapon = false, bomb = false;
+	if (entity) {
+		const std::string cls = EntityClass(entity);
+		weapon = IsWeaponClass(cls);
+		bomb = IsBombClass(cls);
+	}
+	return AvailableAttachPoints(entity, type, weapon, bomb);
 }
 
 void AppendAttachPointJson(std::ostringstream& o, const FollowAttachPoint& point) {

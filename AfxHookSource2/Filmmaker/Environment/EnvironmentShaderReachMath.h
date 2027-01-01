@@ -83,20 +83,42 @@ inline void AddUses(std::vector<std::string> &uses, const std::vector<Token> &to
         if (tokens[k].ident && !(k > 0 && tokens[k - 1].text == "."))
             uses.emplace_back(tokens[k].text);
 }
-// Declarator names of `type a [n] : register(x) = init, b ;` at the outermost depth.
-inline void AddDeclarators(std::vector<std::string> &names, const std::vector<Token> &tokens, size_t from) {
+// Declarator names of `type a [n] : register(x) = init, b ;` at `targetDepth`.
+// Tracks `<...>` template parameter lists so `Texture2DMS<float, MSAA_SAMPLES> name : register(t0);`
+// only records `name` and never records template type/macro arguments.
+inline void AddDeclarators(std::vector<std::string> &names, const std::vector<Token> &tokens, size_t from,
+                           int targetDepth = 0, size_t limit = std::string::npos) {
+    const size_t end = limit < tokens.size() ? limit : tokens.size();
     bool init = false, semantic = false;
-    for (size_t k = from; k < tokens.size(); ++k) {
+    int angle = 0;
+    size_t stmtStart = from;
+    for (size_t k = from; k < end; ++k) {
         const auto &t = tokens[k];
-        if (t.depth != 0) continue;
+        if (t.depth != targetDepth) continue;
+        if (t.text == ";") { init = semantic = false; angle = 0; stmtStart = k + 1; continue; }
+        if (!init && !semantic) {
+            if (t.text == "<") { ++angle; continue; }
+            if (t.text == ">" && angle > 0) { --angle; continue; }
+        }
+        if (angle > 0) continue;
         if (t.text == "=") { init = true; continue; }
         if (t.text == ",") { init = semantic = false; continue; }
         if (t.text == ":" && !init) { semantic = true; continue; }
-        if (!t.ident || init || semantic || k == from || k + 1 >= tokens.size()) continue;
+        if (!t.ident || init || semantic || k == stmtStart || k + 1 >= end) continue;
         const auto next = tokens[k + 1].text;
         if (next == "=" || next == ";" || next == "," || next == "[" || next == ":")
             names.emplace_back(t.text);
     }
+}
+inline bool HasExplicitRegister(const std::vector<Token> &tokens, size_t from, size_t limit = std::string::npos) {
+    const size_t end = limit < tokens.size() ? limit : tokens.size();
+    for (size_t k = from; k + 2 < end; ++k) {
+        if (tokens[k].depth == 0 && tokens[k].text == ":" &&
+            tokens[k + 1].depth == 0 && tokens[k + 1].text == "register" &&
+            tokens[k + 2].text == "(")
+            return true;
+    }
+    return false;
 }
 // Directive keyword and the rest of its line.
 inline void SplitDirective(std::string_view line, std::string_view &keyword, std::string_view &rest) {
@@ -180,7 +202,20 @@ inline ShaderReachSource ParseShaderReach(std::string_view source) {
                 if (tokens[k].depth == 0 && tokens[k].ident) last = tokens[k].text;
             if (!last.empty()) result.names.emplace_back(last);
         } else if (first == "cbuffer" || first == "tbuffer") {
-            result.always = true;
+            size_t brace = at;
+            while (brace < tokens.size() && !(tokens[brace].depth == 0 && tokens[brace].text == "{")) ++brace;
+            if (brace < tokens.size() && HasExplicitRegister(tokens, at, brace)) {
+                size_t close = brace + 1;
+                while (close < tokens.size() && !(tokens[close].depth == 0 && tokens[close].text == "}")) ++close;
+                const size_t beforeFields = result.names.size();
+                AddDeclarators(result.names, tokens, brace + 1, 1, close);
+                if (result.names.size() == beforeFields)
+                    result.always = true;
+                else if (at + 1 < brace && tokens[at + 1].ident)
+                    result.names.emplace_back(tokens[at + 1].text);
+            } else {
+                result.always = true;
+            }
         } else {
             // A function (definition or prototype): the outermost '(' not after ':' or '='.
             size_t open = tokens.size();
@@ -191,10 +226,10 @@ inline ShaderReachSource ParseShaderReach(std::string_view source) {
             }
             if (open < tokens.size() && open > at && tokens[open - 1].ident)
                 result.names.emplace_back(tokens[open - 1].text);
-            else if (isStatic)
+            else if (isStatic || HasExplicitRegister(tokens, at))
                 AddDeclarators(result.names, tokens, at);
             else
-                result.always = true; // a uniform: resource, sampler, global constant
+                result.always = true; // an implicit-register uniform: kept to preserve register assignment
         }
         if (result.names.empty()) result.always = true;
         out.items.push_back(std::move(result));
@@ -208,7 +243,10 @@ inline ShaderReachSource ParseShaderReach(std::string_view source) {
             // A directive runs to the end of its line, with backslash continuations.
             size_t end = i;
             while (end < s.size() && s[end] != '\n') {
-                if (s[end] == '\\' && end + 1 < s.size() && s[end + 1] == '\n') ++end;
+                if (s[end] == '\\') {
+                    if (end + 1 < s.size() && s[end + 1] == '\n') ++end;
+                    else if (end + 2 < s.size() && s[end + 1] == '\r' && s[end + 2] == '\n') end += 2;
+                }
                 ++end;
             }
             const auto line = s.substr(i, end - i);

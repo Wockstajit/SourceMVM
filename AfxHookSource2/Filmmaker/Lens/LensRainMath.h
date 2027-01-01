@@ -55,7 +55,7 @@ struct Drop {
 	Runoff runoff;
 };
 
-constexpr int kMaxDrops = 64;
+constexpr int kMaxDrops = 96;
 constexpr float kRunSpeed = 250.0f;
 
 inline float Smooth(float a, float b, float x) {
@@ -184,7 +184,8 @@ public:
 	static void Push(const Drop& d, float aspect, const Motion& m, const Params& p, float out[2]) {
 		const float weight = Smooth(0.0011f, 0.0042f, Radius(d, p));
 		const float release = Smooth(0.015f, 0.14f, d.age);
-		const float fall = weight * release * (1.4f + 4.6f * p.intensity);
+		// A bead clings where it landed until the camera shakes it loose. Only the runs fall by themselves.
+		const float fall = weight * release * (1.4f + 4.6f * p.intensity) * (d.kind == Kind::Bead ? 0.008f : 1.0f);
 		auto signedSquare = [](float velocity) {
 			const float v = std::clamp(velocity / kRunSpeed, -1.6f, 1.6f);
 			return v * std::fabs(v);
@@ -225,15 +226,16 @@ private:
 			if (m_drops.size() >= kMaxDrops) continue;
 			const float size = Rand(), shape = Rand();
 			Drop d;
-			d.r = 0.0019f + 0.0038f * size * size;
+			d.r = 0.0050f + 0.0090f * size * size;
 			if (shape < 0.06f) {
 				d.kind = Kind::Splash;
 				d.r = 0.0038f + 0.0028f * size;
 			} else if (shape < 0.22f) {
 				d.kind = Kind::Rivulet;
-				d.r = 0.0026f + 0.0025f * size;
+				d.r = 0.0045f + 0.0035f * size;
 			}
-			d.life = 0.85f + 0.95f * Rand();
+			const float stay = Rand();
+			d.life = d.kind == Kind::Bead ? 2.5f + 4.5f * stay : d.kind == Kind::Rivulet ? 1.6f + 1.8f * stay : 0.8f + 0.6f * stay;
 			d.x = Rand();
 			d.y = Rand();
 			d.seed = Rand();

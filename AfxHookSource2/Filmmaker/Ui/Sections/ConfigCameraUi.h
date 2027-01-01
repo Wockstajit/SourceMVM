@@ -5,9 +5,9 @@
 // live in ConfigCameraMotion.cpp (Smooth View, Handheld, Weapon Recoil, Weapon Bob, Viewmodel) and
 // ConfigCameraLens.cpp (Depth of Field, Lens Flare, Lens Rain).
 //
-// Everything here is built from the shared widgets (UiWidgets.h) and UiDraw primitives. The few
-// controls the shared set does not have yet (an option grid, a dropdown with a placeholder, colour
-// swatches, a name field) are written here from those primitives; they are candidates for the set.
+// Everything here is built from the shared widgets (UiWidgets.h) and UiDraw primitives. External
+// callers across Look, Effects, Bots, Nodes, Ragdolls and Scene include this header, so every
+// existing helper signature and SliderDef field order stays 100% source-compatible.
 //
 // Engine-free.
 
@@ -34,16 +34,20 @@ constexpr const char* kDegree = "\xC2\xB0";
 // ---------------------------------------------------------------------------------------------- values
 
 // A value row: the slider, its range and how the number reads. Label and tip are English, translated
-// where they are drawn.
+// where they are drawn. Trailing fields are default-initialized to preserve all external callers.
 struct SliderDef {
 	const char* id;
 	const char* label;
 	float min, max;
 	int decimals;
-	const char* unit;      // suffix of the readout ("", "%", "u" ...)
-	bool offAtZero;        // reads "Off" at its minimum (a range that starts at 0)
-	const char* tip;       // nullptr: none
-	bool zeroFill = false; // fills from 0 (ranges that cross it)
+	const char* unit;            // suffix of the readout ("", "%", "u" ...)
+	bool offAtZero;              // reads "Off" at its minimum (a range that starts at 0)
+	const char* tip;             // nullptr: none
+	bool zeroFill = false;       // fills from 0 (ranges that cross it)
+	float power = 1.0f;          // >1 gives finer control near min
+	const char* prefix = nullptr;// optional prefix ("f/" for Aperture)
+	bool hasDefault = false;     // renders default notch on track; right-click or dbl-click resets
+	float defaultVal = 0.0f;     // reset target when hasDefault is true
 };
 
 inline float StepOf(int decimals) {
@@ -59,9 +63,12 @@ inline bool ValueRow(Column& col, const SliderDef& d, float cur, float& out, boo
 	spec.min = d.min;
 	spec.max = d.max;
 	spec.step = StepOf(d.decimals);
+	spec.power = d.power;
 	spec.fillFromZero = d.zeroFill;
+	spec.hasDefault = d.hasDefault;
+	spec.defaultValue = d.defaultVal;
 	const char* text = (d.offAtZero && d.min == 0.0f && cur <= d.min) ? T("Off")
-		: Fmt("%.*f%s", d.decimals, (double)cur, d.unit ? d.unit : "");
+		: Fmt("%s%.*f%s", d.prefix ? d.prefix : "", d.decimals, (double)cur, d.unit ? d.unit : "");
 	const bool changed = SliderRow(d.id, col, T(d.label), v, spec, text, enabled);
 	if (d.tip && *d.tip) Tooltip(T(d.tip));
 	out = v;
@@ -107,6 +114,65 @@ inline bool LensToggleRow(PanelCtx& c, Column& col, const char* id, const char* 
 	return hit;
 }
 
+// ---------------------------------------------------------------------------------------------- disclosures
+
+// Tier-2 collapsible disclosure row usable INSIDE tabbed Group() blocks without colliding with
+// UiSection::Group() or ui-inspector-tabs-tests.mjs. Matches UiSection's drawer geometry (left title,
+// right-aligned tabular FontRole::NumSmall summary, right-side rotating chevron) and opens a fresh
+// label scope so inner labels never shift outer rows.
+inline bool Disclosure(PanelCtx& c, Column& col, const char* id, const char* title, const char* summary = nullptr,
+	bool defaultOpen = false, ImU32 summaryColor = Ink::Muted) {
+	bool& open = c.Flag(id, defaultOpen);
+	col.Gap(Metric::SpaceSm);
+	const Rect r = col.Take(Metric::SectionH);
+	const Surface& s = Surf();
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	const ImGuiID iid = ImGui::GetID(id);
+	bool hovered = false, held = false;
+	if (ImGui::ItemAdd(ImRect(r.min, r.max), iid) && ImGui::ButtonBehavior(ImRect(r.min, r.max), iid, &hovered, &held)) {
+		open = !open;
+		c.ui.Touch();
+	}
+	const float hot = Tween(iid + 2, hovered ? 1.0f : 0.0f, Motion::Hover);
+	const float rad = S(s.cardRadius);
+	dl->AddRectFilled(r.min, r.max, Mix(s.card, s.cardHover, hot), rad);
+	if (open) {
+		const float barW = S(2.5f);
+		dl->AddRectFilled(ImVec2(r.min.x, r.min.y + S(6.0f)), ImVec2(r.min.x + barW, r.max.y - S(6.0f)), Acc().base, barW * 0.5f);
+	} else if (hot > 0.0f) {
+		dl->AddRect(r.min, r.max, Fade(s.line, hot), rad, 0, 1.0f);
+	}
+	ImGuiContext* g = ImGui::GetCurrentContext();
+	if (g && g->NavCursorVisible && g->NavId == iid) FocusRing(dl, r, rad);
+
+	const float tx = r.min.x + S(12.0f);
+	const float chev = S(26.0f);
+	const float sumW = (summary && *summary && !open) ? TextSize(FontRole::NumSmall, summary).x + S(10.0f) : 0.0f;
+	const float titleMax = std::max(S(40.0f), r.max.x - chev - sumW - tx);
+	char cut[120];
+	TextIn(dl, FontRole::BodyStrong, Rect(tx, r.min.y, tx + titleMax, r.max.y),
+		(open || hovered) ? Ink::Strong : Ink::Body, Ellipsize(FontRole::BodyStrong, title, titleMax, cut, (int)sizeof(cut)), 0.0f);
+	if (summary && *summary && !open) {
+		const float sx = tx + std::min(titleMax, TextSize(FontRole::BodyStrong, title).x) + S(8.0f);
+		char scut[160];
+		const char* sText = Ellipsize(FontRole::NumSmall, summary, std::max(S(24.0f), r.max.x - chev - sx), scut, (int)sizeof(scut));
+		TabularTextIn(dl, FontRole::NumSmall, Rect(sx, r.min.y, r.max.x - chev, r.max.y), summaryColor, sText, 1.0f);
+	}
+
+	const float ang = Tween(iid + 1, open ? 1.0f : 0.0f, Motion::Open) * 1.5707963f;
+	const ImVec2 center(r.max.x - S(14.0f), r.Center().y);
+	const float k = S(3.5f), cs = std::cos(ang), sn = std::sin(ang);
+	const ImVec2 base[3] = { ImVec2(-0.6f, -1.0f), ImVec2(1.0f, 0.0f), ImVec2(-0.6f, 1.0f) };
+	ImVec2 tri[3];
+	for (int i = 0; i < 3; ++i)
+		tri[i] = ImVec2(center.x + (base[i].x * cs - base[i].y * sn) * k, center.y + (base[i].x * sn + base[i].y * cs) * k);
+	dl->AddConvexPolyFilled(tri, 3, open ? Acc().base : Mix(Ink::Muted, Ink::Body, hot));
+
+	col.Gap(open ? Metric::SpaceXs : 2.0f);
+	if (open) col.LabelScope(id);
+	return open;
+}
+
 // ---------------------------------------------------------------------------------------------- pickers
 
 // A row's label column, the one the shared rows use (the panel's Column lines them all up).
@@ -119,10 +185,8 @@ inline void RowCaption(const Rect& row, const char* label, bool enabled) {
 
 // A pick-one with every option on screen: the name on its own line, the options under it in equal
 // cells (the Panorama option grid). Never squeezes a caption: the column count drops until the longest
-// fits. `reserve` is an option count whose height the grid always occupies, so a grid that lists fewer
-// options (Slot against Type) leaves the rows below where they are. cellEnabled disables single cells.
-// Returns the clicked index, -1 otherwise.
-// widestHint sets the cell width the layout assumes when a wider list shares the grid's place.
+// fits. Selected cells use ButtonKind::Toggled (workspace accent tint + rim, never competing solid
+// Primary CTA fill). `reserve` is an option count whose height the grid always occupies.
 inline int OptionGrid(Column& col, const char* id, const char* label, const char* const* labels, int n, int perRow,
 	int selected, bool enabled = true, const bool* cellEnabled = nullptr, int reserve = 0, const char* tip = nullptr,
 	float widestHint = 0.0f) {
@@ -152,7 +216,8 @@ inline int OptionGrid(Column& col, const char* id, const char* label, const char
 			const float x = row.min.x + (cellW + gap) * (float)k;
 			ImGui::PushID(i);
 			const bool ok = enabled && (!cellEnabled || cellEnabled[i]);
-			if (Button("o", Rect(x, row.min.y, x + cellW, row.max.y), labels[i], i == selected ? ButtonKind::Primary : ButtonKind::Plain, ok))
+			if (Button("o", Rect(x, row.min.y, x + cellW, row.max.y), labels[i],
+				i == selected ? ButtonKind::Toggled : ButtonKind::Plain, ok))
 				clicked = i;
 			ImGui::PopID();
 		}
@@ -162,8 +227,7 @@ inline int OptionGrid(Column& col, const char* id, const char* label, const char
 	return clicked;
 }
 
-// A dropdown row. While nothing in the list is current the field shows `placeholder` (the shared
-// dropdown leaves it empty). Returns the picked index when a different option is chosen, -1 otherwise.
+// A dropdown row. Delegates placeholder styling, keyboard navigation and focus ring to UiWidgets::Dropdown.
 // rightReserve leaves room at the row's end for a button the caller draws (a delete cross).
 inline int PickRow(Column& col, const char* id, const char* label, const char* const* options, int n, int current,
 	const char* placeholder, bool enabled = true, const char* tip = nullptr, float rightReserve = 0.0f, Rect* rowOut = nullptr) {
@@ -172,26 +236,28 @@ inline int PickRow(Column& col, const char* id, const char* label, const char* c
 	const float lw = LabelWidth(label);
 	RowCaption(row, label, enabled);
 	const Rect field(row.min.x + lw, row.min.y, row.max.x - rightReserve, row.max.y);
-	const int picked = Dropdown(id, field, options, n, current, enabled);
+	const int picked = Dropdown(id, field, options, n, current, enabled, placeholder);
 	if (tip && *tip) Tooltip(T(tip));
-	if ((current < 0 || current >= n) && placeholder && *placeholder)
-		TextIn(ImGui::GetWindowDrawList(), FontRole::BodyStrong, Rect(field.min.x + S(9.0f), field.min.y, field.max.x - S(24.0f), field.max.y),
-			enabled ? Ink::Faint : Fade(Ink::Faint, 0.45f), placeholder, 0.0f);
 	return picked;
 }
 
-// Colour chips in a wrapping row after a label; the chosen one wears a ring. Returns the clicked index, -1 otherwise.
+// Colour chips in a wrapping row under a label + visible selected colour name (WCAG 1.4.1 non-color-only cue);
+// the chosen chip wears an accent ring. Returns the clicked index, -1 otherwise.
 inline int Swatches(Column& col, const char* id, const char* label, const ImU32* colors, const char* const* names, int n,
-	int selected) {
-	const float lw = LabelWidth(label);
-	const float chipW = S(34.0f), chipH = S(20.0f), gap = S(7.0f), lineH = S(26.0f);
-	const float x0 = col.Left() + lw;
+	int selected, bool enabled = true) {
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	const Rect hdr = col.Take(20.0f);
+	RowCaption(hdr, label, enabled);
+	if (names && selected >= 0 && selected < n && names[selected] && *names[selected]) {
+		TextIn(dl, FontRole::Small, hdr, enabled ? Ink::Muted : Fade(Ink::Muted, 0.45f), names[selected], 1.0f);
+	}
+	const float chipW = S(34.0f), chipH = S(22.0f), gap = S(7.0f), lineH = S(28.0f);
+	const float x0 = col.Left();
 	const float avail = col.Right() - x0;
 	const int perRow = std::max(1, (int)((avail + gap) / (chipW + gap)));
 	const int rows = (n + perRow - 1) / perRow;
-	const Rect block = col.Take(26.0f * (float)rows);
-	ImDrawList* dl = ImGui::GetWindowDrawList();
-	RowCaption(Rect(block.min.x, block.min.y, block.min.x + lw, block.min.y + lineH), label, true);
+	const Rect block = col.Take(28.0f * (float)rows);
+	const Surface& s = Surf();
 	int clicked = -1;
 	ImGui::PushID(id);
 	for (int i = 0; i < n; ++i) {
@@ -201,15 +267,23 @@ inline int Swatches(Column& col, const char* id, const char* label, const ImU32*
 		const Rect chip(x, y, x + chipW, y + chipH);
 		ImGui::PushID(i);
 		const ImGuiID iid = ImGui::GetID("c");
-		ImGui::ItemAdd(ImRect(chip.min, chip.max), iid);
+		const bool added = ImGui::ItemAdd(ImRect(chip.min, chip.max), iid);
 		bool hovered = false, held = false;
-		if (ImGui::ButtonBehavior(ImRect(chip.min, chip.max), iid, &hovered, &held)) clicked = i;
-		if (hovered && names) Tooltip(names[i]);
+		if (added && enabled && ImGui::ButtonBehavior(ImRect(chip.min, chip.max), iid, &hovered, &held)) clicked = i;
+		if (names && names[i]) Tooltip(names[i]);
+		ImGuiContext* g = ImGui::GetCurrentContext();
+		const bool focused = enabled && g && g->NavCursorVisible && g->NavId == iid;
 		ImGui::PopID();
-		dl->AddRectFilled(chip.min, chip.max, colors[i], S(3.0f));
-		dl->AddRect(chip.min, chip.max, Rgb(0xffffff, 0x26), S(3.0f), 0, 1.0f);
-		if (i == selected) dl->AddRect(chip.Inset(-S(3.0f)).min, chip.Inset(-S(3.0f)).max, Acc().base, S(5.0f), 0, S(2.0f));
-		else if (hovered) dl->AddRect(chip.Inset(-S(2.0f)).min, chip.Inset(-S(2.0f)).max, Rgb(0xffffff, 0x55), S(4.0f), 0, S(1.5f));
+		const ImU32 fill = enabled ? colors[i] : Fade(colors[i], 0.35f);
+		dl->AddRectFilled(chip.min, chip.max, fill, S(3.0f));
+		dl->AddRect(chip.min, chip.max, enabled ? s.controlLine : Fade(s.controlLine, 0.45f), S(3.0f), 0, 1.0f);
+		if (i == selected) {
+			const ImU32 ring = enabled ? Acc().base : Fade(Ink::Muted, 0.55f);
+			dl->AddRect(chip.Inset(-S(2.5f)).min, chip.Inset(-S(2.5f)).max, ring, S(5.0f), 0, S(2.0f));
+		} else if (enabled && hovered) {
+			dl->AddRect(chip.Inset(-S(2.0f)).min, chip.Inset(-S(2.0f)).max, Wash(0x58), S(4.0f), 0, S(1.5f));
+		}
+		if (focused) FocusRing(dl, chip.Inset(-S(2.5f)), S(5.0f));
 	}
 	ImGui::PopID();
 	col.Gap(Metric::RowGap);
@@ -226,45 +300,39 @@ inline int NameFilter(ImGuiInputTextCallbackData* d) {
 	return 1;
 }
 
-// A one-line text field. Returns true when Enter was pressed in it.
-inline bool NameField(const char* id, const Rect& rIn, char* buf, int size, const char* hint) {
-	const Surface& s = Surf();
-	const bool vf = CurrentScope().layout == Layout::Viewfinder;
-	const float h = std::min(rIn.H(), S(Metric::SegH));
-	const Rect r(rIn.min.x, rIn.min.y + (rIn.H() - h) * 0.5f, rIn.max.x, rIn.min.y + (rIn.H() + h) * 0.5f);
-	const float rad = S(vf ? s.segRadius : s.controlRadius);
-	ImDrawList* dl = ImGui::GetWindowDrawList();
-	dl->AddRectFilled(r.min, r.max, s.field, rad);
-	const float tx = r.min.x + S(9.0f);
-	ImGui::PushID(id);
-	ImGui::PushFont(Font(FontRole::Body));
-	ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
-	ImGui::PushStyleColor(ImGuiCol_Text, Ink::Body);
-	ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, Fade(Acc().base, 0.35f));
-	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
-	ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-	const float th = ImGui::GetFontSize();
-	ImGui::SetCursorScreenPos(ImVec2(tx, r.Center().y - th * 0.5f));
-	ImGui::SetNextItemWidth(std::max(S(20.0f), r.max.x - S(9.0f) - tx));
-	const bool enter = ImGui::InputText("##name", buf, (size_t)size,
-		ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCharFilter, NameFilter);
-	const bool active = ImGui::IsItemActive();
-	if (!buf[0] && !active) dl->AddText(Font(FontRole::Body), th, ImVec2(tx, r.Center().y - th * 0.5f), Ink::Faint, hint);
-	ImGui::PopStyleVar(2);
-	ImGui::PopStyleColor(3);
-	ImGui::PopFont();
-	ImGui::PopID();
-	dl->AddRect(r.min, r.max, active ? Acc().base : s.fieldLine, rad, 0, 1.0f);
+// A one-line text field. Delegates to UiWidgets::TextField with an inline '×' clear button when non-empty.
+// Returns true when Enter was pressed in it.
+inline bool NameField(const char* id, const Rect& rIn, char* buf, int size, const char* hint,
+	ImGuiInputTextCallback filter = NameFilter) {
+	const float clearReserve = (buf && buf[0]) ? S(26.0f) : 0.0f;
+	const Rect fieldR(rIn.min.x, rIn.min.y, std::max(rIn.min.x + S(32.0f), rIn.max.x - clearReserve), rIn.max.y);
+	const bool enter = TextField(id, fieldR, buf, size, hint, true, 0, filter);
+	if (buf && buf[0]) {
+		ImGui::PushID(id);
+		const float bh = std::min(rIn.H(), S(Metric::SegH));
+		const Rect cr(rIn.max.x - S(22.0f), rIn.Center().y - bh * 0.5f, rIn.max.x, rIn.Center().y + bh * 0.5f);
+		if (IconButton("##clr", cr, Icon::Close, ButtonKind::Ghost, true, T("Clear"))) {
+			buf[0] = '\0';
+			ImGui::ClearActiveID();
+		}
+		ImGui::PopID();
+	}
 	return enter;
 }
 
 // ---------------------------------------------------------------------------------------------- card bodies
 
-// UI-only state of the Weapon Recoil card: the preset last loaded or saved, and the name being typed.
+// Transient UI-only state of the Weapon Recoil card (never persisted in ShellState).
 struct RecoilUi {
 	std::string loaded;
 	char name[41] = {};        // WeaponRecoilPresetBook takes 40 bytes; the field never cuts a character
 	std::string deleteArmed;   // the preset whose bin was clicked, waiting for the confirm
+	bool scopeMismatchSeen = false; // edge-trigger auto-open for scope mismatch without trapping manual collapse
+};
+
+// Transient UI-only state of the Lens cards: last-applied look preset index (0=dof, 1=flare, 2=rain).
+struct LensUi {
+	int lastLook[3] = { -1, -1, -1 };
 };
 
 void SmoothViewCard(PanelCtx& c, Column& col);
@@ -272,9 +340,9 @@ void HandheldCard(PanelCtx& c, Column& col);
 void RecoilCard(PanelCtx& c, Column& col, RecoilUi& ui);
 void BobCard(PanelCtx& c, Column& col);
 void ViewmodelCard(PanelCtx& c, Column& col);
-void DofCard(PanelCtx& c, Column& col);
-void FlareCard(PanelCtx& c, Column& col);
-void RainCard(PanelCtx& c, Column& col);
+void DofCard(PanelCtx& c, Column& col, LensUi& ui);
+void FlareCard(PanelCtx& c, Column& col, LensUi& ui);
+void RainCard(PanelCtx& c, Column& col, LensUi& ui);
 
 } // namespace CfgCam
 } // namespace Ui

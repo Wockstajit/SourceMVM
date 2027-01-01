@@ -64,7 +64,7 @@ bool SceneRig_ObjectExists(int id);
 std::vector<int> SceneRig_TimelineObjects();
 // The channels the object's layer shows, in row order (Rig::ChannelsFor its kind).
 std::vector<int> SceneRig_DockChannels(int id);
-// The demo changed or a practice session began: forget held poses and the looked-through camera.
+// The demo changed: forget held poses and the looked-through camera.
 void SceneRig_Reset();
 
 // The camera object being looked through, 0 for none (its shake track shakes the view).

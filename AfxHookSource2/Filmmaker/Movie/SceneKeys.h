@@ -1,19 +1,20 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <set>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace advancedfx { class ICommandArgs; }
-namespace Filmmaker::SceneKeys { struct TrackData; class SceneKeyframeTrack; }
+namespace Filmmaker::SceneKeys { struct TrackData; struct ChannelSpec; struct Value; class SceneKeyframeTrack; }
 
 namespace Filmmaker {
 
 void SceneKeys_RunFrame();
 void SceneKeys_Flush();
-// A practice session begins or ends: drop the scene keys in memory without saving them and read
-// the playing demo's project again on the next frame (CameraPath::ReloadProject).
-void SceneKeys_ReloadProject();
 void SceneKeys_Reassert();
 void SceneKeys_ApplyCaptureTick(double tick);
 void SceneKeys_AppendTimelineState(std::ostringstream& out);
@@ -26,7 +27,20 @@ std::string SceneKeys_CatalogJson();
 std::string SceneKeys_MarkerStateJson();
 std::string SceneKeys_ChannelsJson();
 int SceneKeys_Revision();
-// How many properties are switched on, and how many scene keys exist (onboarding done checks).
+// What the native timeline reads (Ui/Host/ModelSceneKeys.cpp): the selected key ids, when the next undo
+// and redo step was made (EditOrderMath.h, 0 none), whether keys were copied, the scene objects that
+// have rows, the named values of a property that has them (value, English label), and what a value cell
+// shows at `tick`: the key's value there, else the resolved one.
+const std::set<int>& SceneKeys_Selected();
+uint64_t SceneKeys_UndoStamp();
+uint64_t SceneKeys_RedoStamp();
+bool SceneKeys_CanPaste();
+// 0 saved, 1 a save is due, 2 the last one failed; error is the last edit's or load's, "" none.
+int SceneKeys_SaveState(std::string& error);
+std::vector<int> SceneKeys_TimelineObjects();
+std::vector<std::pair<std::string, std::string>> SceneKeys_Options(const SceneKeys::ChannelSpec& spec);
+void SceneKeys_EditableValues(const std::vector<const SceneKeys::ChannelSpec*>& specs, double tick, std::vector<SceneKeys::Value>& out);
+// How many properties are switched on, and how many scene keys exist.
 int SceneKeys_ArmedCount();
 int SceneKeys_KeyCount();
 

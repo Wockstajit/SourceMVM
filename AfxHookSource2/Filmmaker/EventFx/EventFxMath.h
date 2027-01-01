@@ -268,30 +268,33 @@ inline EventPreset MakePreset(int id, const char* name, TriggerKind trigger, con
 	return p;
 }
 
-inline std::vector<EventPreset> Templates() {
-	std::vector<EventPreset> out;
-	EventPreset he = MakePreset(1, "HE: bigger blast", TriggerKind::HeGrenadePop, "he", "he_dirt", "debris");
-	he.lightBurst = true; he.shake = 0.25f;
-	out.push_back(he);
-	EventPreset bomb = MakePreset(2, "Bomb: huge blast", TriggerKind::BombExplode, "c4", "heavy_charge", "debris");
-	bomb.lightBurst = true; bomb.shake = 0.5f; bomb.copies = 3; bomb.spread = 140.0f;
-	out.push_back(bomb);
-	EventPreset molly = MakePreset(3, "Molotov: fireball", TriggerKind::MolotovPop, "molotov", "molotov_air", "falling_fire");
-	molly.lightBurst = true;
-	out.push_back(molly);
-	EventPreset kill = MakePreset(4, "Kill: blood burst", TriggerKind::Kill, "blood", "blood_mist", nullptr);
-	kill.lift = 40.0f;
-	out.push_back(kill);
-	EventPreset head = MakePreset(5, "Headshot: blood spray", TriggerKind::Headshot, "blood_head", "blood_goop", nullptr);
-	out.push_back(head);
-	EventPreset flash = MakePreset(6, "Flash: spark burst", TriggerKind::FlashbangPop, "flash", "spark_shower", nullptr);
-	flash.lightBurst = true; flash.lightFlashStyle = true;
-	out.push_back(flash);
-	EventPreset smoke = MakePreset(7, "Smoke: debris puff", TriggerKind::SmokePop, "smoke_puff", "debris", nullptr);
-	out.push_back(smoke);
-	EventPreset marker = MakePreset(8, "Marker: fireworks", TriggerKind::TimelineMarker, "fireworks", "fireworks_big", "spark_shower");
-	marker.copies = 2; marker.spread = 120.0f;
-	out.push_back(marker);
+inline const std::vector<EventPreset>& Templates() {
+	static const std::vector<EventPreset> out = [] {
+		std::vector<EventPreset> v;
+		EventPreset he = MakePreset(1, "HE: bigger blast", TriggerKind::HeGrenadePop, "he", "he_dirt", "debris");
+		he.lightBurst = true; he.shake = 0.25f;
+		v.push_back(he);
+		EventPreset bomb = MakePreset(2, "Bomb: huge blast", TriggerKind::BombExplode, "c4", "heavy_charge", "debris");
+		bomb.lightBurst = true; bomb.shake = 0.5f; bomb.copies = 3; bomb.spread = 140.0f;
+		v.push_back(bomb);
+		EventPreset molly = MakePreset(3, "Molotov: fireball", TriggerKind::MolotovPop, "molotov", "molotov_air", "falling_fire");
+		molly.lightBurst = true;
+		v.push_back(molly);
+		EventPreset kill = MakePreset(4, "Kill: blood burst", TriggerKind::Kill, "blood", "blood_mist", nullptr);
+		kill.lift = 40.0f;
+		v.push_back(kill);
+		EventPreset head = MakePreset(5, "Headshot: blood spray", TriggerKind::Headshot, "blood_head", "blood_goop", nullptr);
+		v.push_back(head);
+		EventPreset flash = MakePreset(6, "Flash: spark burst", TriggerKind::FlashbangPop, "flash", "spark_shower", nullptr);
+		flash.lightBurst = true; flash.lightFlashStyle = true;
+		v.push_back(flash);
+		EventPreset smoke = MakePreset(7, "Smoke: debris puff", TriggerKind::SmokePop, "smoke_puff", "debris", nullptr);
+		v.push_back(smoke);
+		EventPreset marker = MakePreset(8, "Marker: fireworks", TriggerKind::TimelineMarker, "fireworks", "fireworks_big", "spark_shower");
+		marker.copies = 2; marker.spread = 120.0f;
+		v.push_back(marker);
+		return v;
+	}();
 	return out;
 }
 

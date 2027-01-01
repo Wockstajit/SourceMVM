@@ -2,7 +2,6 @@
 #define NOMINMAX
 #endif
 #include "Props.h"
-#include "../Config/PracticeSessionFlag.h" // a practice session writes nothing
 #include "PropsMath.h"
 #include "../Platform/AtomicFile.h"
 #include "PropsEffectProfiles.h"
@@ -85,6 +84,8 @@ struct Placed {
 	bool playing = false;
 	double playUntil = 0;
 	bool precached = false; // a waiting effect is loaded once after the map settles (the precache rule)
+	mutable Vec3 cachedMins{}, cachedMaxs{};
+	mutable bool hasCachedBounds = false;
 };
 // Whether a placed effect waits for an event instead of playing all the time.
 bool Triggered(const Placed& p) { return !p.play.empty() && Props::IsEffect(p.model); }
@@ -92,9 +93,24 @@ bool Triggered(const Placed& p) { return !p.play.empty() && Props::IsEffect(p.mo
 // Live in the world: a prop's entity, or an effect's particle.
 bool Live(const Placed& p) { return p.entity || p.particle >= 0; }
 // Forgets the live handles of a copy (undo snapshots, duplicates, a level change).
-void ClearLive(Placed& p) { p.entity = nullptr; p.entityIndex = -1; p.particle = -1; p.failed = false; }
+void ClearLive(Placed& p) { p.entity = nullptr; p.entityIndex = -1; p.particle = -1; p.failed = false; p.hasCachedBounds = false; }
 
 std::vector<Placed> g_props;
+bool g_castersDirty = true;
+bool g_hadCasters = false;
+std::atomic<bool> g_hasTriggeredProps{false};
+std::atomic<bool> g_hasQueuedTriggers{false};
+bool g_saveDirty = false;
+ULONGLONG g_saveDueMs = 0;
+constexpr ULONGLONG kSaveDebounceMs = 350;
+
+void SyncTriggeredPropsFlag() {
+	bool any = false;
+	for (const Placed& p : g_props) {
+		if (Triggered(p)) { any = true; break; }
+	}
+	g_hasTriggeredProps.store(any, std::memory_order_relaxed);
+}
 bool g_solidNew = false;    // what a newly placed prop starts as (BOTS > Solid objects)
 std::string g_map;          // the map g_props belongs to
 int g_nextId = 1, g_selected = 0;
@@ -162,11 +178,11 @@ void PushAdded(int id) { UndoStep s; s.added.push_back(id); PushUndo(std::move(s
 // ---- catalog ------------------------------------------------------------------------------------
 // The searchable list: the current map's own models first (a workshop map ships its custom models
 // inside its package, and they can only be placed while that map is loaded), then the game's.
-std::vector<std::string> g_catalog;
-std::vector<char> g_fromMap;           // parallel to g_catalog: 1 = from the current map's package
+std::vector<Props::IndexedCatalogEntry> g_catalog;
 std::vector<std::string> g_gameModels; // pak01_dir.vpk, read once
 std::vector<std::string> g_mapModels;  // the current workshop map's package, per map
 bool g_catalogLoaded = false;
+bool g_mapModelsLoaded = false;
 std::string g_query;
 Props::Category g_category = Props::Category::All;
 // How many results the panel shows: it starts with 24 and asks for 20 more as its list is
@@ -216,16 +232,15 @@ bool ReadVpkTree(const std::filesystem::path& vpk, std::vector<uint8_t>& data) {
 
 // The placeable models listed in a VPK tree (appended).
 bool TreeModels(const std::vector<uint8_t>& data, std::vector<std::string>& out) {
-	std::vector<std::string> all;
-	if (!Props::ParseVpkModelList(data.data(), data.size(), all)) return false;
+	std::vector<std::string> all, effects;
+	if (!Props::ParseVpkAssets(data.data(), data.size(), all, effects)) return false;
+	out.reserve(out.size() + all.size() + effects.size());
 	for (auto& m : all)
 		if (Props::IsPlaceable(m)) out.push_back(std::move(m));
 	// World effects (fire, embers, water streams, drips, steam). Of CS2's own, only the ones that
 	// play on their own at one point (EffectProfileFor): child-only parts, one-shot bursts and
 	// effects that need a model or a parent are hidden. A workshop map's own effects are unaudited
 	// and listed.
-	std::vector<std::string> effects;
-	Props::ParseVpkEffectList(data.data(), data.size(), effects);
 	for (auto& e : effects) {
 		if (!Props::IsPlaceableEffect(e)) continue;
 		const Props::EffectProfile* profile = EffectProfileFor(e);
@@ -263,11 +278,22 @@ std::filesystem::path WorkshopMapVpk(const std::string& map, std::vector<uint8_t
 
 void RebuildCatalog() {
 	g_catalog.clear();
-	g_fromMap.clear();
 	g_catalog.reserve(g_mapModels.size() + g_gameModels.size());
-	for (const auto& m : g_mapModels) { g_catalog.push_back(m); g_fromMap.push_back(1); }
-	for (const auto& m : g_gameModels) { g_catalog.push_back(m); g_fromMap.push_back(0); }
+	for (const auto& m : g_mapModels) g_catalog.push_back(Props::MakeCatalogEntry(m, true));
+	for (const auto& m : g_gameModels) g_catalog.push_back(Props::MakeCatalogEntry(m, false));
 	g_foundKey.clear();
+}
+
+void LoadMapModelsNow(const std::string& map) {
+	g_mapModels.clear();
+	g_mapModelsLoaded = true;
+	std::vector<uint8_t> tree;
+	const auto vpk = map.empty() ? std::filesystem::path() : WorkshopMapVpk(map, tree);
+	if (!vpk.empty()) {
+		TreeModels(tree, g_mapModels);
+		MvmDebugLog_LinefAlways("props.catalog", "workshop map %s vpk=%s models=%zu",
+			map.c_str(), vpk.string().c_str(), g_mapModels.size());
+	}
 }
 
 void LoadCatalog() {
@@ -276,6 +302,7 @@ void LoadCatalog() {
 	const auto vpk = GameCsgoDir() / "pak01_dir.vpk";
 	std::vector<uint8_t> tree;
 	if (!ReadVpkTree(vpk, tree) || !TreeModels(tree, g_gameModels)) g_message = "The game's model index could not be read";
+	if (!g_mapModelsLoaded && !g_map.empty()) LoadMapModelsNow(g_map);
 	RebuildCatalog();
 	MvmDebugLog_LinefAlways("props.catalog", "vpk=%s placeable=%zu map=%zu",
 		vpk.string().c_str(), g_gameModels.size(), g_mapModels.size());
@@ -284,14 +311,10 @@ void LoadCatalog() {
 // A new map: its own models (if it is a workshop map) join the front of the catalog.
 void LoadMapModels(const std::string& map) {
 	g_mapModels.clear();
-	std::vector<uint8_t> tree;
-	const auto vpk = map.empty() ? std::filesystem::path() : WorkshopMapVpk(map, tree);
-	if (!vpk.empty()) {
-		TreeModels(tree, g_mapModels);
-		MvmDebugLog_LinefAlways("props.catalog", "workshop map %s vpk=%s models=%zu",
-			map.c_str(), vpk.string().c_str(), g_mapModels.size());
-	}
-	if (g_catalogLoaded) RebuildCatalog();
+	g_mapModelsLoaded = map.empty();
+	if (!g_catalogLoaded) return;
+	LoadMapModelsNow(map);
+	RebuildCatalog();
 }
 
 // ---- persistence (per map) ----------------------------------------------------------------------
@@ -299,8 +322,10 @@ std::filesystem::path StorePath(const std::string& map) {
 	return std::filesystem::path(GetHlaeRoamingAppDataFolderW()) / L"source_mvm" / L"props" / (map + ".json");
 }
 
-void Save() {
-	if (g_map.empty() || PracticeSession_Active()) return;
+bool Save() {
+	g_saveDirty = false;
+	g_saveDueMs = 0;
+	if (g_map.empty()) return false;
 	JsonBuilder j;
 	j.BeginObject();
 	j.IntField("v", 1);
@@ -330,7 +355,18 @@ void Save() {
 	std::error_code ec;
 	const auto path = StorePath(g_map);
 	std::filesystem::create_directories(path.parent_path(), ec);
-	WriteFileAtomic(path.wstring(), j.Str());
+	return WriteFileAtomic(path.wstring(), j.Str()) == ERROR_SUCCESS;
+}
+
+void MarkSaveDirty() {
+	g_saveDirty = true;
+	g_saveDueMs = GetTickCount64() + kSaveDebounceMs;
+}
+
+void FlushSaveIfDue(ULONGLONG now, bool force = false) {
+	if (!g_saveDirty) return;
+	if (!force && now < g_saveDueMs) return;
+	Save();
 }
 
 std::filesystem::path SpawnMarkerPath(const std::string& map) {
@@ -370,7 +406,8 @@ void Load(const std::string& map) {
 	g_undo.clear();
 	g_selected = 0;
 	g_nextId = 1;
-	if (PracticeSession_Active()) return; // a practice session starts every map without props
+	g_castersDirty = true;
+	g_hasTriggeredProps.store(false, std::memory_order_relaxed);
 	std::ifstream in(StorePath(map), std::ios::binary);
 	if (!in) return;
 	const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -397,6 +434,7 @@ void Load(const std::string& map) {
 		g_nextId = std::max(g_nextId, p.id + 1);
 		g_props.push_back(p);
 	}
+	SyncTriggeredPropsFlag();
 }
 
 // ---- live entities ------------------------------------------------------------------------------
@@ -469,6 +507,8 @@ void Despawn(Placed& p) {
 	p.entity = nullptr;
 	p.entityIndex = -1;
 	p.particle = -1;
+	p.hasCachedBounds = false;
+	g_castersDirty = true;
 }
 
 // A recording is running (RenderSystemDX11Hooks). Props kept out of renders are taken out of the
@@ -585,10 +625,13 @@ void Spawn(Placed& p) {
 	} else {
 		p.entity = Props::SpawnClientEntity("prop_dynamic", "mvm_prop", p.model.c_str(), p.position, p.angles, p.scale);
 		p.entityIndex = Props::ClientEntityIndex(p.entity);
+		p.hasCachedBounds = p.entity && Props::ClientEntityBounds(p.entity, p.cachedMins, p.cachedMaxs);
 	}
 	if (!Live(p)) {
 		p.failed = true;
 		g_message = "The engine refused " + Props::DisplayName(p.model);
+	} else {
+		g_castersDirty = true;
 	}
 }
 
@@ -624,6 +667,7 @@ std::string CurrentMap() { return Environment::CurrentMapName(); }
 // The surface under the crosshair, or a point ahead of the camera when the map's collision is not
 // ready. The prop faces the camera.
 void AimPose(Vec3& position, Vec3& angles) {
+	Environment::MapCollisionGrid_Pump();
 	double origin[3] = {}, view[3] = {}, fov = 90;
 	CameraBridge_GetCurrentCamera(origin, view, fov);
 	const double pitch = view[0] * 3.14159265358979 / 180.0, yaw = view[1] * 3.14159265358979 / 180.0;
@@ -682,6 +726,13 @@ struct Brush {
 	// again fills its gaps up to the density and never piles copies on top of each other.
 	std::vector<int> stroke;
 	std::vector<Placed> erased; // what this press erased, for its undo step
+	// Cached world-space preview dots for AppendBrush (recomputed only when brush inputs change).
+	std::vector<Vec3> previewDots;
+	Vec3 previewCenter{};
+	float previewRadius = -1, previewSpacing = -1, previewDensity = -1;
+	uint32_t previewSeed = 0;
+	unsigned previewRevision = ~0u;
+	size_t previewModelsCount = 0;
 } g_brush;
 const ULONGLONG kStrokeMs = 30;   // one scatter per this long while the mouse is held
 const size_t kMaxProps = 2000;    // client entities are not free; a level full of grass stops here
@@ -692,6 +743,7 @@ void SyncBusy() { g_editorBusy = g_placing || g_grab != Grab::None || g_brush.ac
 // `normal` (optional) is the surface's, turned toward the camera; straight up when the ray hits
 // nothing and the point floats in front of the camera.
 bool SurfaceUnder(float u, float v, Vec3& out, Vec3* normal = nullptr) {
+	Environment::MapCollisionGrid_Pump();
 	Environment::Matrix vp;
 	Vec3 eye, dir;
 	if (!Environment::RenderedCamera(vp, eye) || !Props::CursorRay(vp, eye, u, v, dir)) return false;
@@ -707,6 +759,7 @@ bool SurfaceUnder(float u, float v, Vec3& out, Vec3* normal = nullptr) {
 
 // The floor under `at`: the map's collision straight down from a little above it.
 bool FloorZ(Vec3 at, float& z) {
+	Environment::MapCollisionGrid_Pump();
 	Environment::SurfaceHit hit;
 	if (!Environment::MapCollisionRaycast({at.x, at.y, at.z + Props::kFloorProbeLift}, {0, 0, -1}, 8192, hit))
 		return false;
@@ -719,7 +772,12 @@ bool FloorZ(Vec3 at, float& z) {
 bool PropBounds(const Placed& p, Vec3& mins, Vec3& maxs) {
 	if (!Live(p)) return false;
 	if (Props::IsEffect(p.model)) { mins = {-16, -16, 0}; maxs = {16, 16, 48}; return true; }
-	return Props::ClientEntityBounds(p.entity, mins, maxs);
+	if (p.hasCachedBounds) { mins = p.cachedMins; maxs = p.cachedMaxs; return true; }
+	if (!Props::ClientEntityBounds(p.entity, mins, maxs)) return false;
+	p.cachedMins = mins;
+	p.cachedMaxs = maxs;
+	p.hasCachedBounds = true;
+	return true;
 }
 
 // Model-space bottom of a live prop (0 when unreadable: most props have their origin at the base).
@@ -748,7 +806,7 @@ bool LiveUpdate(Placed& p) {
 }
 
 void StopPlacing() {
-	if (g_placing) Despawn(g_ghost);
+	if (g_placing) { Despawn(g_ghost); g_castersDirty = true; }
 	g_placing = g_ghostDirty = false;
 	SyncBusy();
 }
@@ -825,14 +883,32 @@ void AppendBrush(JsonBuilder& j) {
 		}
 		j.EndArray();
 		// Where the next copies will land: the same scatter the stroke runs (a copy of the seed),
-		// each on the ground under it.
+		// each on the ground under it. Cached in world space until brush inputs or scene revision change.
 		if (!g_brush.erasing) {
-			uint32_t seed = g_brush.seed;
+			const bool dotsDirty = g_brush.previewRevision != g_revision || g_brush.previewSeed != g_brush.seed ||
+				g_brush.previewRadius != g_brush.radius || g_brush.previewSpacing != g_brush.spacing ||
+				g_brush.previewDensity != g_brush.density || g_brush.previewModelsCount != g_brush.models.size() ||
+				g_brush.previewCenter.x != g_brush.center.x || g_brush.previewCenter.y != g_brush.center.y ||
+				g_brush.previewCenter.z != g_brush.center.z;
+			if (dotsDirty) {
+				g_brush.previewDots.clear();
+				uint32_t seed = g_brush.seed;
+				for (const Vec3& at : Props::Scatter(g_brush.center, g_brush.radius, Props::PaintSpacing(g_brush.spacing, g_brush.density), BrushBudget(), seed, StrokeNearBrush(), Props::kPaintScatterAttempts)) {
+					float z = at.z;
+					FloorZ({at.x, at.y, g_brush.center.z + Props::PaintProbeLift(g_brush.radius)}, z);
+					g_brush.previewDots.push_back({at.x, at.y, z});
+				}
+				g_brush.previewCenter = g_brush.center;
+				g_brush.previewRadius = g_brush.radius;
+				g_brush.previewSpacing = g_brush.spacing;
+				g_brush.previewDensity = g_brush.density;
+				g_brush.previewSeed = g_brush.seed;
+				g_brush.previewRevision = g_revision;
+				g_brush.previewModelsCount = g_brush.models.size();
+			}
 			j.Key("dots"); j.BeginArray();
-			for (const Vec3& at : Props::Scatter(g_brush.center, g_brush.radius, Props::PaintSpacing(g_brush.spacing, g_brush.density), BrushBudget(), seed, StrokeNearBrush(), Props::kPaintScatterAttempts)) {
-				float z = at.z;
-				FloorZ({at.x, at.y, g_brush.center.z + Props::PaintProbeLift(g_brush.radius)}, z);
-				const auto q = Environment::GizmoProject(vp, {at.x, at.y, z});
+			for (const Vec3& dot : g_brush.previewDots) {
+				const auto q = Environment::GizmoProject(vp, dot);
 				j.BeginArray(); j.ValueDouble(q.x); j.ValueDouble(q.y); j.ValueBool(q.visible); j.EndArray();
 			}
 			j.EndArray();
@@ -1162,14 +1238,8 @@ const char* CategoryToken(Props::Category c) {
 bool Props_EditorBusy() { return g_editorBusy; }
 
 void Props_OnShutdown() {
+	FlushSaveIfDue(0, true);
 	if (g_spawnArmed) DisarmSpawnMarker(g_map);
-}
-
-void Props_ReloadAfterPractice() {
-	// The next check sees the current map as newly loaded: it reads the map's saved props and
-	// spawns them once the level has settled, as on a level load.
-	g_map.clear();
-	g_lastCheck = 0;
 }
 
 void Props_StopEditing() {
@@ -1179,9 +1249,11 @@ void Props_StopEditing() {
 }
 
 namespace {
-// Every frame: a dragged asset's shadow capture must follow its draw. The margin
+// Rebuilt only when placed props, recording state, or placing ghost changed. The margin
 // covers the one frame between this publish and the render thread's upload.
 void PublishCasterBoxes() {
+	if (!g_castersDirty) return;
+	g_castersDirty = false;
 	std::vector<Environment::PlacedCasterBox> boxes;
 	const auto add = [&](const Placed& p) {
 		Vec3 mins, maxs, corners[8];
@@ -1198,6 +1270,8 @@ void PublishCasterBoxes() {
 	};
 	for (const Placed& p : g_props) if (Shown(p)) add(p);
 	if (g_placing) add(g_ghost);
+	if (boxes.empty() && !g_hadCasters) return;
+	g_hadCasters = !boxes.empty();
 	Environment::SetPlacedCasterBoxes(boxes);
 }
 } // namespace
@@ -1237,12 +1311,14 @@ void StopPlaying(Placed& p) {
 // Every frame: an effect plays when its event was fired or the playhead crossed its tick, and stops
 // when its time is up, when the demo is rewound past it, or when it is hidden.
 void PumpTriggers() {
+	const bool hasTriggered = g_hasTriggeredProps.load(std::memory_order_relaxed);
+	if (!hasTriggered && !g_hasQueuedTriggers.load(std::memory_order_acquire)) return;
 	std::vector<std::string> fired;
-	{
+	if (g_hasQueuedTriggers.exchange(false, std::memory_order_acq_rel)) {
 		std::lock_guard<std::mutex> lock(g_triggerMutex);
 		fired.swap(g_triggerQueue);
 	}
-	if (g_map.empty() || GetTickCount64() - g_mapSince < 3000) return;
+	if (!hasTriggered || g_map.empty() || GetTickCount64() - g_mapSince < 3000) return;
 	const double now = DemoSeconds();
 	int tick = 0;
 	const bool haveTick = g_MirvTime.GetCurrentDemoTick(tick);
@@ -1253,8 +1329,13 @@ void PumpTriggers() {
 		if (p.playing && (rewound || now >= p.playUntil || !Shown(p))) StopPlaying(p);
 		if (!Shown(p) || p.held) continue;
 		bool go = crossed && p.play == "tick" && p.playTick > g_lastTriggerTick && p.playTick <= tick;
-		for (const std::string& t : fired)
-			if (t == p.play || t == "#" + std::to_string(p.id)) go = true;
+		if (!go && !fired.empty()) {
+			char idTok[24];
+			std::snprintf(idTok, sizeof(idTok), "#%d", p.id);
+			for (const std::string& t : fired) {
+				if (t == p.play || t == idTok) { go = true; break; }
+			}
+		}
 		if (go) StartPlaying(p, now);
 	}
 	g_lastTriggerTime = now;
@@ -1264,8 +1345,12 @@ void PumpTriggers() {
 
 void Props_FireTrigger(const char* token) {
 	if (!token || !*token) return;
-	std::lock_guard<std::mutex> lock(g_triggerMutex);
-	if (g_triggerQueue.size() < 64) g_triggerQueue.push_back(token);
+	if (!g_hasTriggeredProps.load(std::memory_order_relaxed)) return;
+	{
+		std::lock_guard<std::mutex> lock(g_triggerMutex);
+		if (g_triggerQueue.size() < 64) g_triggerQueue.push_back(token);
+	}
+	g_hasQueuedTriggers.store(true, std::memory_order_release);
 }
 
 bool Props_PrecacheEffect(const char* system) { return Props::PrecacheModel(system); }
@@ -1301,8 +1386,9 @@ bool Props_CrosshairPoint(float out[3]) {
 void Props_RunMainThreadFrame() {
 	PropPreview_RunFrame(); // every frame: the preview's fit must land before it is drawn
 	PumpTriggers();         // every frame, so an effect starts on the frame of its event
-	// Every frame, so the grid is ready before the first placement or paint stroke on a map.
-	Environment::MapCollisionGrid_Pump();
+	// Pump the collision grid once props are active, placed, or the catalog has been opened.
+	if (g_placing || g_brush.active || g_grab != Grab::None || !g_props.empty() || g_catalogLoaded)
+		Environment::MapCollisionGrid_Pump();
 	PublishCasterBoxes();
 	if (g_spawnArmed) ++g_framesSinceSpawn;
 	// Every frame, so the first recorded frame already lacks the props kept out of renders.
@@ -1312,6 +1398,7 @@ void Props_RunMainThreadFrame() {
 			if (p.render) continue;
 			if (recording) Despawn(p); else Spawn(p);
 		}
+		g_castersDirty = true;
 		++g_revision;
 	}
 	// A throttled live move that the cursor has since stopped on still lands.
@@ -1319,6 +1406,7 @@ void Props_RunMainThreadFrame() {
 	if (g_grab != Grab::None && g_grabDirty)
 		if (Placed* p = Find(g_before.id); p && LiveUpdate(*p)) g_grabDirty = false;
 	const ULONGLONG now = GetTickCount64();
+	FlushSaveIfDue(now);
 	// A keyed Foliage wind curve is written every frame; behind the 250 ms throttle below it played
 	// as 4 Hz steps, and a curve rising from 0 had no wind for up to 250 ms.
 	if (!g_map.empty() && now - g_mapSince >= 3000 && ((g_wind && EntityAt(g_windIndex) == g_wind) || WorldTransient::Has("props.wind")))
@@ -1327,18 +1415,34 @@ void Props_RunMainThreadFrame() {
 	g_lastCheck = now;
 	const std::string map = CurrentMap();
 	if (map != g_map) {
+		FlushSaveIfDue(now, true);
 		// A new level: the old entities went with it.
 		g_placing = g_ghostDirty = false;
 		g_grab = Grab::None;
+		g_brush.active = false;
+		g_brush.hasCenter = false;
+		g_brush.minsZ.clear();
+		g_brush.stroke.clear();
+		g_brush.erased.clear();
+		g_brush.previewDots.clear();
+		g_brush.previewRevision = ~0u;
+		g_hover = 0;
 		SyncBusy();
-		for (Placed& p : g_props) { p.entity = nullptr; p.entityIndex = -1; p.particle = -1; p.playing = false; }
+		for (Placed& p : g_props) { p.entity = nullptr; p.entityIndex = -1; p.particle = -1; p.playing = false; p.hasCachedBounds = false; }
 		g_wind = nullptr; g_windIndex = -1;
 		// Leaving a level the game survived on: its spawns are not why anything crashed.
 		if (g_spawnArmed) DisarmSpawnMarker(g_map);
 		g_map = map;
 		g_mapSince = now;
 		g_restoreHeld = false;
-		if (!map.empty()) Load(map); else g_props.clear();
+		g_castersDirty = true;
+		if (!map.empty()) Load(map);
+		else {
+			g_props.clear();
+			g_undo.clear();
+			g_selected = 0;
+			g_hasTriggeredProps.store(false, std::memory_order_relaxed);
+		}
 		std::error_code ec;
 		if (!map.empty() && std::filesystem::exists(SpawnMarkerPath(map), ec)) {
 			g_restoreHeld = !g_props.empty();
@@ -1352,10 +1456,9 @@ void Props_RunMainThreadFrame() {
 				map.c_str(), int(g_restoreHeld), g_props.size());
 		}
 		LoadMapModels(map);
-		// Look up the engine's spawn functions now, while the level loads: the lookup scans
-		// client.dll for about half a second, which otherwise froze the first paint spray or
-		// placement of a session (measured 2026-10-18: 504 ms in the first spawn).
-		if (!map.empty()) Props::ClientEntitySpawnAvailable();
+		// Only warm up the spawner on map load when this map actually has saved props;
+		// single-pass resolution is fast enough on first placement otherwise.
+		if (!map.empty() && !g_props.empty()) Props::ClientEntitySpawnAvailable();
 		++g_revision;
 		return;
 	}
@@ -1377,6 +1480,165 @@ void Props_RunMainThreadFrame() {
 }
 
 float Props_WindStrength() { return g_windStrength; }
+
+void Props_AgentSearch(JsonBuilder& out, const std::string& query, int limit, bool foliage) {
+	LoadCatalog();
+	const auto found = Props::SearchIndexed(g_catalog, query,
+		foliage ? Props::Category::Foliage : Props::Category::Props, Props::MapToken(g_map), 0, limit);
+	out.IntField("total", found.total);
+	out.Key("models"); out.BeginArray();
+	for (int index : found.indices) {
+		const std::string& model = g_catalog[index].path;
+		out.BeginObject();
+		out.StringField("model", model);
+		out.StringField("name", Props::DisplayName(model));
+		out.EndObject();
+	}
+	out.EndArray();
+}
+
+void Props_AgentList(JsonBuilder& out, int offset, int limit) {
+	out.IntField("total", int64_t(g_props.size()));
+	out.Key("props"); out.BeginArray();
+	for (size_t i = size_t(offset); i < g_props.size() && i < size_t(offset) + size_t(limit); ++i) {
+		const Placed& p = g_props[i];
+		out.BeginObject();
+		out.IntField("id", p.id);
+		out.StringField("model", p.model);
+		out.Key("position"); out.BeginArray();
+		out.ValueDouble(p.position.x); out.ValueDouble(p.position.y); out.ValueDouble(p.position.z);
+		out.EndArray();
+		out.Key("angles"); out.BeginArray();
+		out.ValueDouble(p.angles.x); out.ValueDouble(p.angles.y); out.ValueDouble(p.angles.z);
+		out.EndArray();
+		out.DoubleField("scale", p.scale);
+		out.BoolField("visible", p.visible);
+		out.BoolField("locked", p.locked);
+		out.BoolField("live", Alive(p));
+		out.EndObject();
+	}
+	out.EndArray();
+}
+
+int Props_AgentPlace(const std::string& map, const std::string& model, const float position[3],
+                     const float angles[3], float scale, float clearance, int existingId,
+                     bool groundSnap, float outPosition[3]) {
+	if (g_map != map || g_map.empty()) throw std::runtime_error("Wait for props to load for the current map");
+	if (Props_EditorBusy() || g_restoreHeld) throw std::runtime_error("Finish the current prop edit or restore first");
+	Placed* existing = existingId ? Find(existingId) : nullptr;
+	if (existingId && (!existing || existing->locked || existing->held || !Shown(*existing)))
+		throw std::runtime_error("The prop is missing, locked, hidden, or held back");
+	if (!existing && g_props.size() >= kMaxProps) throw std::runtime_error("The scene already holds the most props it can");
+	Placed candidate = existing ? *existing : Placed{};
+	ClearLive(candidate);
+	if (!existing) {
+		LoadCatalog();
+		if (std::none_of(g_catalog.begin(), g_catalog.end(), [&](const auto& e) { return e.path == model; }))
+			throw std::runtime_error("Model is absent from the current asset catalog");
+		candidate.id = g_nextId;
+		candidate.model = model;
+		candidate.solid = g_solidNew;
+	}
+	if (Props::IsEffect(candidate.model)) throw std::runtime_error("Placement requires a model with bounds");
+	candidate.position = {position[0], position[1], position[2]};
+	candidate.angles = {angles[0], angles[1], angles[2]};
+	candidate.scale = scale;
+	Spawn(candidate);
+	if (!Live(candidate)) throw std::runtime_error("The engine refused to spawn the model");
+	auto refuse = [&](const std::string& why) {
+		Despawn(candidate);
+		throw std::runtime_error(why);
+	};
+
+	Vec3 mins, maxs;
+	if (!PropBounds(candidate, mins, maxs)) refuse("The engine did not supply model bounds");
+	const float reachX = std::max(std::abs(mins.x), std::abs(maxs.x));
+	const float reachY = std::max(std::abs(mins.y), std::abs(maxs.y));
+	const float needed = scale * (groundSnap
+		? std::max(std::hypot(reachX, reachY), std::max(0.0f, maxs.z - mins.z) * 0.5f)
+		: std::hypot(reachX, reachY, std::max(std::abs(mins.z), std::abs(maxs.z))));
+	if (needed > clearance)
+		refuse("The model needs a clearance radius of at least " + std::to_string(int(std::ceil(needed))) + " units at this scale");
+	if (groundSnap) {
+		float floorZ = position[2];
+		FloorZ(candidate.position, floorZ);
+		const float restingZ = Props::RestingZ(floorZ, mins.z, scale);
+		if (std::fabs(restingZ - candidate.position.z) > 0.01f) {
+			candidate.position.z = restingZ;
+			Despawn(candidate);
+			candidate.failed = false;
+			Spawn(candidate);
+			if (!Live(candidate)) throw std::runtime_error("The engine refused to spawn the ground-snapped model");
+		}
+	}
+	if (outPosition) {
+		outPosition[0] = candidate.position.x;
+		outPosition[1] = candidate.position.y;
+		outPosition[2] = candidate.position.z;
+	}
+	const int id = candidate.id;
+	if (existing) {
+		Placed before = std::move(*existing);
+		*existing = std::move(candidate);
+		if (!Save()) {
+			Despawn(*existing);
+			*existing = std::move(before);
+			throw std::runtime_error("Could not save the prop pose; the previous pose was kept");
+		}
+		Despawn(before);
+		PushChanged(before);
+	} else {
+		g_props.push_back(std::move(candidate));
+		if (!Save()) {
+			Despawn(g_props.back());
+			g_props.pop_back();
+			throw std::runtime_error("Could not save the new prop");
+		}
+		++g_nextId;
+		PushAdded(id);
+	}
+	g_castersDirty = true;
+	g_selected = id;
+	g_message.clear();
+	++g_revision;
+	return id;
+}
+
+void Props_AgentRemove(const std::string& map, int id) {
+	if (g_map != map || g_map.empty()) throw std::runtime_error("Wait for props to load for the current map");
+	if (Props_EditorBusy() || g_restoreHeld) throw std::runtime_error("Finish the current prop edit or restore first");
+	Placed* p = Find(id);
+	if (!p || p->locked || p->held) throw std::runtime_error("The prop is missing, locked, or held back");
+	UndoStep step;
+	Despawn(*p);
+	step.removed.push_back(*p);
+	g_props.erase(std::remove_if(g_props.begin(), g_props.end(), [&](const Placed& q) { return q.id == id; }), g_props.end());
+	if (!Save()) {
+		Placed restored = step.removed.back();
+		ClearLive(restored);
+		Spawn(restored);
+		g_props.push_back(std::move(restored));
+		throw std::runtime_error("Could not save the prop removal; the prop was kept");
+	}
+	PushUndo(std::move(step));
+	SyncTriggeredPropsFlag();
+	g_castersDirty = true;
+	if (g_selected == id) g_selected = 0;
+	g_message.clear();
+	++g_revision;
+}
+
+// The panel's own undo, with its outcome reported instead of only shown.
+std::string Props_AgentUndo(const std::string& map) {
+	if (g_map != map || g_map.empty()) throw std::runtime_error("Wait for props to load for the current map");
+	if (Props_EditorBusy() || g_restoreHeld) throw std::runtime_error("Finish the current prop edit or restore first");
+	if (g_undo.empty() && !Environment::LastUndoStamp()) throw std::runtime_error("Nothing to undo");
+	advancedfx::CFakeCommandArgs undo("mirv_filmmaker");
+	undo.AddArg("props");
+	undo.AddArg("undo");
+	Props_RunCommand(undo.ArgC(), &undo, "mirv_filmmaker");
+	return g_message;
+}
 
 void Props_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 	const char* sub = argc >= 3 ? args->ArgV(2) : "";
@@ -1443,6 +1705,7 @@ void Props_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd)
 				if (!Shown(*cur)) Despawn(*cur); else Respawn(*cur);
 			}
 			if (!step.changed.empty()) {
+				SyncTriggeredPropsFlag();
 				g_message = "Undid change";
 				Save();
 				++g_revision;
@@ -1458,6 +1721,7 @@ void Props_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd)
 				Spawn(q);
 				g_props.push_back(q);
 			}
+			SyncTriggeredPropsFlag();
 			g_message = step.removed.empty() ? "Undid " + std::to_string(step.added.size()) + " placed"
 				: "Put back " + std::to_string(step.removed.size()) + " removed";
 			Save();
@@ -1766,6 +2030,7 @@ void Props_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd)
 			PushUndo(std::move(step));
 			for (Placed& p : g_props) Despawn(p);
 			g_props.clear(); g_selected = 0;
+			SyncTriggeredPropsFlag();
 			Save(); ++g_revision;
 			return;
 		}
@@ -1783,6 +2048,7 @@ void Props_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd)
 			g_props.erase(std::remove_if(g_props.begin(), g_props.end(), [&](const Placed& q) {
 				return std::find(ids.begin(), ids.end(), q.id) != ids.end(); }), g_props.end());
 			if (std::find(ids.begin(), ids.end(), g_selected) != ids.end()) g_selected = 0;
+			SyncTriggeredPropsFlag();
 			Save(); ++g_revision;
 			return;
 		}
@@ -1794,6 +2060,7 @@ void Props_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd)
 			copy.position.x += 48;
 			Spawn(copy);
 			g_props.push_back(copy);
+			SyncTriggeredPropsFlag();
 			PushAdded(copy.id);
 			g_selected = copy.id;
 			Save(); ++g_revision;
@@ -1869,7 +2136,7 @@ void Props_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd)
 					p->playTick = std::max(0, tick);
 				}
 				else p->playLife = std::max(0.0f, std::min(60.0f, float(atof(arg(5)))));
-				if (field == "play") { if (Live(*p)) Despawn(*p); p->playing = false; p->failed = false; if (!Triggered(*p)) Spawn(*p); }
+				if (field == "play") { if (Live(*p)) Despawn(*p); p->playing = false; p->failed = false; if (!Triggered(*p)) Spawn(*p); SyncTriggeredPropsFlag(); }
 				Save(); ++g_revision;
 				return;
 			}
@@ -1887,7 +2154,7 @@ void Props_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd)
 				p->angles = {float(atof(arg(8))), float(atof(arg(9))), float(atof(arg(10)))};
 			} else throw std::runtime_error("Unknown field " + field);
 			if (!Shown(*p)) { Despawn(*p); ++g_revision; } else Respawn(*p);
-			Save();
+			MarkSaveDirty();
 			return;
 		}
 		if (!_stricmp(sub, "status") || !*sub) {
@@ -1973,19 +2240,19 @@ void Props_AppendStateJson(std::ostringstream& out) {
 		const std::string key = g_query + '' + CategoryToken(g_category) + '' + std::to_string(g_limit) + '' + g_map;
 		if (key != g_foundKey) {
 			g_foundKey = key;
-			g_found = Props::Search(g_catalog, g_query, g_category, Props::MapToken(g_map), 0, g_limit, &g_fromMap);
+			g_found = Props::SearchIndexed(g_catalog, g_query, g_category, Props::MapToken(g_map), 0, g_limit);
 		}
 		const auto& found = g_found;
 		j.IntField("total", found.total);
 		j.Key("results"); j.BeginArray();
 		for (int i : found.indices) {
+			const auto& entry = g_catalog[i];
 			j.BeginObject();
-			j.StringField("model", g_catalog[i]);
-			j.StringField("name", Props::DisplayName(g_catalog[i]));
-			j.StringField("folder", Props::Folder(g_catalog[i]));
+			j.StringField("model", entry.path);
+			j.StringField("name", Props::DisplayName(entry.path));
+			j.StringField("folder", Props::Folder(entry.path));
 			// A workshop map's own models come from that map, whatever their folder.
-			const bool own = i < int(g_fromMap.size()) && g_fromMap[i];
-			j.StringField("source", own ? Props::MapLabel(g_map) : Props::SourceMap(g_catalog[i]));
+			j.StringField("source", entry.fromMap ? Props::MapLabel(g_map) : Props::SourceMap(entry.path));
 			j.EndObject();
 		}
 		j.EndArray();

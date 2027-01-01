@@ -98,11 +98,13 @@ Rect FloatWinRect(FloatWin& f, const Rect& around, ImVec2 defSize, ImVec2 minSiz
 bool FloatWinHandles(FloatWin& f, const Rect& win, const Rect& head, float headKeep);
 
 enum class ButtonKind : uint8_t {
-	Plain,    // bordered control fill
-	Primary,  // accent fill, accent ink
-	Danger,   // red text and border, no fill
-	Quiet,    // border only
-	Ghost,    // nothing until hovered (icon buttons in bars)
+	Plain,      // tonal control fill (secondary action)
+	Primary,    // solid PrimaryAccent() Gold fill, dark ink (strictly <= 1 per viewport/panel)
+	Danger,     // red text and danger border, DangerTint hover
+	Quiet,      // subtle border only
+	Ghost,      // nothing until hovered (icon buttons in bars)
+	Toggled,    // active/selected toggle or chip (workspace tint + accent rim, not solid Primary)
+	DangerFill, // opaque Ink::DangerSolid + Ink::Strong (armed destructive confirmation CTA)
 };
 bool Button(const char* id, const Rect& r, const char* label, ButtonKind kind = ButtonKind::Plain,
 	bool enabled = true, const char* note = nullptr /* small faint text after the label, e.g. "Esc" */);
@@ -110,6 +112,10 @@ bool IconButton(const char* id, const Rect& r, Icon icon, ButtonKind kind = Butt
 	const char* tooltip = nullptr);
 // The width a Button needs for label (and note), padding included.
 float ButtonWidth(const char* label, const char* note = nullptr);
+// The caption of a button that switches between two: `a` when first, else `b`. ButtonWidth keeps room
+// for the longer one, so pressing it never resizes the button or moves its neighbours. The text lives
+// until the end of the frame.
+const char* Either(bool first, const char* a, const char* b);
 
 // Segmented control: one of n labels chosen. Segments share the width but never squeeze a label:
 // each is at least its text plus padding (fit beats alignment). Returns true when value changed.
@@ -120,19 +126,26 @@ bool Segmented(const char* id, const Rect& r, const char* const* labels, int n, 
 // On/off switch drawn at the right end of r (vertically centred). Returns true when toggled.
 bool Switch(const char* id, const Rect& r, bool& on, bool enabled = true);
 
-// Horizontal slider on r. Drag, or click to jump; Ctrl+click types a value is left to the caller's
-// row (it owns the text). Returns true while the value changes.
+// Horizontal slider on r. A drag moves the value from where it is, wherever it is pressed (Shift: five
+// times finer); a click on the track sets the value there. When hasDefault is set, right-click or
+// double-click on the track resets to defaultValue and a subtle default notch marks the track.
+// Returns true when the value changed.
 struct SliderSpec {
 	float min = 0.0f, max = 1.0f;
-	float step = 0.0f;       // snap (0: continuous)
-	float power = 1.0f;      // >1 gives finer control near min
+	float step = 0.0f;        // snap (0: continuous)
+	float power = 1.0f;       // >1 gives finer control near min
 	bool fillFromZero = false;// fill from 0 for ranges that cross it (roll)
+	bool hasDefault = false;  // renders default notch on track; right-click or dbl-click track resets
+	float defaultValue = 0.0f;// clamped to [min, max] on reset
 };
 bool Slider(const char* id, const Rect& r, float& v, const SliderSpec& spec, bool enabled = true);
 // Where the knob's centre runs on a slider drawn on r (r inset by the knob radius): place tick marks with it.
 Rect SliderTravel(const Rect& r);
 
 // The rows panels are made of: label column, control, value column.
+//
+// A slider row's value can be typed: double-click or Ctrl+click it. The number typed is v itself, in the
+// unit valueText shows, so give v in that unit (percent as 0..100, not 0..1).
 bool SliderRow(const char* id, Column& col, const char* label, float& v, const SliderSpec& spec, const char* valueText,
 	bool enabled = true);
 bool SwitchRow(const char* id, Column& col, const char* label, bool& on, const char* stateText = nullptr, bool enabled = true);
@@ -142,8 +155,9 @@ bool SegmentedRow(const char* id, Column& col, const char* label, const char* co
 int StepperRow(const char* id, Column& col, const char* label, const char* valueText, bool enabled = true);
 // A dropdown: returns the chosen index when a different option is picked, -1 otherwise.
 int DropdownRow(const char* id, Column& col, const char* label, const char* const* options, int n, int current,
-	bool enabled = true);
-int Dropdown(const char* id, const Rect& r, const char* const* options, int n, int current, bool enabled = true);
+	bool enabled = true, const char* placeholder = nullptr);
+int Dropdown(const char* id, const Rect& r, const char* const* options, int n, int current,
+	bool enabled = true, const char* placeholder = nullptr);
 // Two or three buttons sharing a row after the label.
 int ButtonsRow(const char* id, Column& col, const char* label, const char* const* labels, const ButtonKind* kinds, int n,
 	const bool* enabled = nullptr);
@@ -170,6 +184,7 @@ struct ListRowSpec {
 	bool* switchOn = nullptr; // toggled in place
 	bool* switchChanged = nullptr;
 	float thumbW = 0.0f;      // room kept at the row's left for a picture the caller draws (pixels)
+	bool enabled = true;      // false suppresses click/hover highlight (prevents false affordances)
 };
 bool ListRow(const char* id, const Rect& r, const ListRowSpec& spec);
 // The height a list row needs at this width so its name and meta lines wrap without being cut: at
@@ -192,8 +207,54 @@ bool RailItem(const char* id, const Rect& r, Icon icon, const char* label, bool 
 bool SearchField(const char* id, const Rect& r, char* buf, int bufSize, const char* hint, const char* shortcut,
 	bool focusNow = false);
 
-// A hover tooltip for the last widget, after the hover delay.
-void Tooltip(const char* text);
+// A hover tooltip for the last widget: 400ms cold delay, 300ms warm 0ms sibling handoff, 0ms on keyboard focus.
+void Tooltip(const char* text, const char* shortcut = nullptr);
+
+// Semantic tone for inline notices, banners and non-interactive status badges.
+enum class NoticeTone : uint8_t { Info, Warn, Danger, Ok };
+
+// Fixed-width Copy -> Copied feedback (0px layout shift; 1.6s wall-clock hold; calls ImGui::SetClipboardText).
+float CopyButtonWidth(const char* label, const char* copiedLabel);
+bool CopyButton(const char* id, const Rect& r, const char* label, const char* copiedLabel,
+	const char* clipText, ButtonKind kind = ButtonKind::Quiet, bool enabled = true);
+bool CopyIconButton(const char* id, const Rect& r, Icon icon, const char* clipText,
+	const char* tooltip = nullptr, const char* copiedTooltip = nullptr,
+	ButtonKind kind = ButtonKind::Ghost, bool enabled = true);
+
+// Semantic inline notice / error / warning / ok banner. Returns true if the optional action button was clicked.
+bool NoticeBanner(const char* id, Column& col, NoticeTone tone, const char* title,
+	const char* detail = nullptr, const char* actionLabel = nullptr,
+	ButtonKind actionKind = ButtonKind::Plain, bool actionEnabled = true);
+
+// Canonical non-interactive Empty / Zero-Filter state with optional 1-click CTA. Returns true if clicked.
+bool EmptyState(const char* id, Column& col, Icon icon, const char* title,
+	const char* detail = nullptr, const char* actionLabel = nullptr,
+	ButtonKind actionKind = ButtonKind::Plain);
+
+// Non-interactive status badge / pill (distinct silhouette from buttons: prevents false affordances).
+float BadgeWidth(const char* label);
+void Badge(ImDrawList* dl, const Rect& r, const char* label, NoticeTone tone);
+
+// Determinate progress bar row with tabular-nums readout. Pass fillColor = 0 for workspace accent
+// (4th argument non-defaulted on ProgressRow to avoid ADL ambiguity with RenderParts::ProgressRow;
+// ProgressBarRow provides the 3-arg default convenience overload).
+void ProgressRow(Column& col, float fraction, const char* text, ImU32 fillColor);
+void ProgressBarRow(Column& col, float fraction, const char* text, ImU32 fillColor = 0);
+
+// Unified single-line text input with active accent focus border and Escape-to-revert.
+bool TextField(const char* id, const Rect& r, char* buf, int bufSize, const char* hint = nullptr,
+	bool enabled = true, ImGuiInputTextFlags extraFlags = 0, ImGuiInputTextCallback filter = nullptr);
+
+// Inline destructive confirmation using DangerFill + Quiet Cancel and Escape disarm.
+bool ConfirmedButton(Column& col, const char* id, bool& armed, const char* label,
+	const char* question, const char* confirmLabel, const char* cancelLabel, bool enabled = true);
+
+// Subtle borderless Tier-1 tonal container (depth <= 1; replaces noisy card-in-card borders).
+void SurfaceBox(ImDrawList* dl, const Rect& r, float radius = -1.0f, ImU32 tint = 0);
+
+// Wrapping option chips using ButtonKind::Toggled for the selected item (eliminates Primary CTA abuse).
+int OptionChips(const char* id, Column& col, const char* label, const char* const* labels, int n,
+	int selected, bool enabled = true, const bool* itemEnabled = nullptr, const char* const* tips = nullptr);
 
 // True when the mouse is over any UI panel this frame (the host routes input with it).
 bool AnyHovered();

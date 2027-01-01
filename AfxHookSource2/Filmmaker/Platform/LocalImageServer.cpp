@@ -27,8 +27,14 @@ std::once_flag g_startOnce;
 std::atomic<int> g_port{ 0 };
 std::string g_token; // written once, before g_port is published
 std::atomic<unsigned> g_served{ 0 };
+std::atomic<bool> g_stopping{ false };
+std::atomic<SOCKET> g_listenSocket{ INVALID_SOCKET };
 
 void Serve(SOCKET c) {
+	// Bound client I/O so a stalled or half-open loopback connection cannot hang the server thread.
+	const DWORD kTimeoutMs = 5000;
+	setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&kTimeoutMs), sizeof(kTimeoutMs));
+	setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&kTimeoutMs), sizeof(kTimeoutMs));
 	char req[2048];
 	int got = 0;
 	while (got < (int)sizeof(req) - 1) {
@@ -107,11 +113,16 @@ void Start() {
 	char tok[33];
 	snprintf(tok, sizeof(tok), "%08x%08x%08x%08x", rd(), rd(), rd(), rd());
 	g_token = tok;
-	g_port.store(ntohs(a.sin_port));
+	g_listenSocket.store(s, std::memory_order_release);
+	g_port.store(ntohs(a.sin_port), std::memory_order_release);
 	std::thread([s] {
-		for (;;) {
+		while (!g_stopping.load(std::memory_order_acquire)) {
 			SOCKET c = accept(s, nullptr, nullptr);
-			if (c == INVALID_SOCKET) { Sleep(50); continue; }
+			if (c == INVALID_SOCKET) {
+				if (g_stopping.load(std::memory_order_acquire)) break;
+				Sleep(50);
+				continue;
+			}
 			Serve(c);
 		}
 	}).detach();
@@ -129,12 +140,18 @@ void Register(const std::string& prefix, Source source) {
 }
 
 std::string Url(const std::string& prefix) {
-	const int port = g_port.load();
+	const int port = g_port.load(std::memory_order_acquire);
 	if (port == 0) return std::string();
 	return "http://127.0.0.1:" + std::to_string(port) + "/" + g_token + "/" + prefix + "/";
 }
 
-int Port() { return g_port.load(); }
-unsigned Served() { return g_served.load(); }
+int Port() { return g_port.load(std::memory_order_relaxed); }
+unsigned Served() { return g_served.load(std::memory_order_relaxed); }
+
+void Shutdown() {
+	g_stopping.store(true, std::memory_order_release);
+	const SOCKET s = g_listenSocket.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
+	if (s != INVALID_SOCKET) closesocket(s);
+}
 
 } // namespace Filmmaker::LocalImageServer

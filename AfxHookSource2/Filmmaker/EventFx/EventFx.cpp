@@ -11,6 +11,7 @@
 #include "../Platform/JsonParser.h"
 #include "../Props/Props.h"
 #include "../../ClientEntitySystem.h"
+#include "../../GameEvents.h"
 #include "../../MirvTime.h"
 #include "../../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
 #include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h" // ISource2EngineToClient (demo pause / seek)
@@ -54,6 +55,9 @@ std::vector<Firing> g_firings;
 
 std::vector<EventFx::ActiveShake> g_shakes;
 std::atomic<bool> g_hasShakes{ false };
+std::atomic<uint32_t> g_activeTriggerMask{ 0 };
+std::atomic<uint32_t> g_needAtEventMask{ 0 };
+std::atomic<bool> g_hasPendingWork{ false };
 
 // Deduplication for double server/client event delivery.
 struct DedupStamp { int trigger = -1; int tick = -1; ULONGLONG wallMs = 0; };
@@ -71,20 +75,38 @@ struct LastAt { int id = 0; float pos[3] = {0, 0, 0}; };
 std::vector<LastAt> g_lastAt;
 
 // Systems loaded for the enabled presets on this level (the precache rule).
+// Precache runs incrementally (1 system/frame) on the main thread OUTSIDE g_mutex.
 std::vector<std::string> g_warmed;
+bool g_warmDirty = false;
+bool g_warmImmediate = false;
 ULONGLONG g_levelSince = 0;
 
-// Loads, right now, every system an enabled entry can spawn that is not loaded yet. Called when Event
-// FX is switched on and when an entry is added or changed (main thread, the console command's own
-// frame), so an event in the next frames never reaches a system still waiting for the per-frame
-// warm-up below. g_mutex held.
-void WarmNowLocked() {
-	if (!g_masterEnabled) return;
-	for (const auto& s : EventFx::SystemsOf(g_presets)) {
-		if (std::find(g_warmed.begin(), g_warmed.end(), s) != g_warmed.end()) continue;
-		Props_PrecacheEffect(s.c_str());
-		g_warmed.push_back(s);
+void SyncStateAtomicsLocked() {
+	uint32_t activeMask = 0;
+	uint32_t atEventMask = 0;
+	if (g_masterEnabled) {
+		for (const auto& p : g_presets) {
+			if (!p.enabled) continue;
+			const uint32_t bit = 1u << static_cast<int>(p.trigger);
+			activeMask |= bit;
+			if (p.where == EventFx::Where::AtEvent) atEventMask |= bit;
+		}
 	}
+	g_activeTriggerMask.store(activeMask, std::memory_order_release);
+	g_needAtEventMask.store(atEventMask, std::memory_order_release);
+	g_hasPendingWork.store(g_masterEnabled || !g_firings.empty() || !g_shakes.empty() || !g_recentTriggers.empty(), std::memory_order_release);
+}
+
+void MarkWarmNeededLocked(bool immediate) {
+	if (!g_masterEnabled) return;
+	g_warmDirty = true;
+	if (immediate) g_warmImmediate = true;
+}
+
+bool IsDuplicateLocked(EventFx::TriggerKind kind, int tick, ULONGLONG wall) {
+	for (const auto& r : g_recentTriggers)
+		if (r.trigger == (int)kind && (r.tick == tick || (wall - r.wallMs) < 120)) return true;
+	return false;
 }
 
 double DemoClock() {
@@ -123,12 +145,31 @@ bool PlayerPosition(int userid, bool eye, float out[3]) {
 bool g_bombKnown = false;
 float g_bombPos[3] = {0, 0, 0};
 bool BombPosition(float out[3]) {
+	const bool registryReady = AfxEntityRegistry_Ready();
+	const AfxTrackedEntity* items = nullptr;
+	size_t itemCount = 0;
+	if (registryReady) {
+		const auto& list = AfxEntityRegistry_Projectiles();
+		items = list.data();
+		itemCount = list.size();
+	}
 	__try {
-		const int highest = (std::min)(GetHighestEntityIndex(), 32768);
-		for (int i = 0; i <= highest; ++i) {
-			auto e = CosmeticEntFromIndex(i);
-			const char* cls = e ? e->GetClassName() : nullptr;
-			if (cls && !std::strcmp(cls, "planted_c4")) { e->GetOrigin(out[0], out[1], out[2]); return Finite3(out); }
+		if (registryReady) {
+			for (size_t i = 0; i < itemCount; ++i) {
+				auto* e = AfxResolveTrackedEntity(items[i]);
+				const char* cls = e ? e->GetClassName() : nullptr;
+				if (cls && !std::strcmp(cls, "planted_c4")) {
+					e->GetOrigin(out[0], out[1], out[2]);
+					return Finite3(out);
+				}
+			}
+		} else {
+			const int highest = (std::min)(GetHighestEntityIndex(), 32768);
+			for (int i = 0; i <= highest; ++i) {
+				auto e = CosmeticEntFromIndex(i);
+				const char* cls = e ? e->GetClassName() : nullptr;
+				if (cls && !std::strcmp(cls, "planted_c4")) { e->GetOrigin(out[0], out[1], out[2]); return Finite3(out); }
+			}
 		}
 	} __except (EXCEPTION_EXECUTE_HANDLER) {}
 	if (!g_bombKnown) return false;
@@ -152,16 +193,17 @@ void QueueFiringLocked(const EventFx::EventPreset& p, bool hasPos, const float* 
 	Firing f; f.preset = p; f.hasPos = hasPos; f.wallClock = wallClock;
 	if (hasPos) std::memcpy(f.pos, pos, sizeof(f.pos));
 	g_firings.push_back(f);
+	g_hasPendingWork.store(true, std::memory_order_release);
 }
 
 void TriggerKindLocked(EventFx::TriggerKind kind, bool hasPos, const float* pos) {
 	int tick = 0;
 	g_MirvTime.GetCurrentDemoTick(tick);
 	const ULONGLONG wall = GetTickCount64();
-	for (const auto& r : g_recentTriggers)
-		if (r.trigger == (int)kind && (r.tick == tick || (wall - r.wallMs) < 120)) return;
+	if (IsDuplicateLocked(kind, tick, wall)) return;
 	if (g_recentTriggers.size() >= 32) g_recentTriggers.erase(g_recentTriggers.begin());
 	g_recentTriggers.push_back({ (int)kind, tick, wall });
+	g_hasPendingWork.store(true, std::memory_order_release);
 
 	// Effects placed in the map (Scene Objects) play on their event whether or not presets are on.
 	Props_FireTrigger(EventFx::TriggerToken(kind));
@@ -205,6 +247,7 @@ void StartFiring(const Firing& f) {
 		if (g_shakes.size() >= 16) g_shakes.erase(g_shakes.begin());
 		g_shakes.push_back(s);
 		g_hasShakes.store(true, std::memory_order_release);
+		g_hasPendingWork.store(true, std::memory_order_release);
 	}
 	MvmDebugLog_LinefAlways("eventfx.fire", "preset=%d '%s' at %.1f %.1f %.1f (event pos %d) spawns=%zu",
 		p.id, p.name.c_str(), at[0], at[1], at[2], f.hasPos ? 1 : 0, g_spawns.size());
@@ -241,6 +284,14 @@ bool EventDataToJson(SOURCESDK::CS2::CGameEvent* event, JsonValue& out) {
 	return JsonParse(text.Get(), out) && out.type == JsonValue::Type::Object;
 }
 
+// Reuses the dispatch-scoped parsed JSON cache (GameEvents.h) so multiple subscribers share one
+// KV3->JSON conversion; falls back to direct conversion only outside normal dispatch.
+const JsonValue* GetEventJson(SOURCESDK::CS2::CGameEvent* event, JsonValue& fallback) {
+	if (const JsonValue* cached = AfxGameEvent_GetParsedJson(event))
+		return cached;
+	return EventDataToJson(event, fallback) ? &fallback : nullptr;
+}
+
 const char* WhereToken(EventFx::Where w) {
 	return w == EventFx::Where::FrontOfCamera ? "camera" : w == EventFx::Where::Spot ? "spot" : "event";
 }
@@ -254,6 +305,8 @@ void EventFx_OnLevelInit() {
 	g_shakes.clear();
 	g_recentTriggers.clear();
 	g_warmed.clear();
+	g_warmDirty = g_masterEnabled && !g_presets.empty();
+	g_warmImmediate = false;
 	g_bombKnown = false;
 	g_lastAt.clear();
 	g_preview = Preview{};
@@ -261,6 +314,7 @@ void EventFx_OnLevelInit() {
 	g_lastDemoTick = -1;
 	g_lastDemoTime = -1.0;
 	g_hasShakes.store(false, std::memory_order_release);
+	SyncStateAtomicsLocked();
 }
 
 void EventFx_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
@@ -268,70 +322,114 @@ void EventFx_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
 	const char* name = event->GetName();
 	if (!name || !*name) return;
 	const bool isDeath = !std::strcmp(name, "player_death");
-	const bool isGrenade = !std::strcmp(name, "flashbang_detonate") || !std::strcmp(name, "hegrenade_detonate")
-		|| !std::strcmp(name, "smokegrenade_detonate") || !std::strcmp(name, "inferno_startburn");
-	const bool isBomb = !std::strcmp(name, "bomb_exploded");
-	if (!std::strcmp(name, "bomb_planted")) {
-		JsonValue planted;
-		const JsonValue* v = EventDataToJson(event, planted) ? planted.Find("userid") : nullptr;
-		float at[3];
-		if (v && PlayerPosition(v->AsInt(-1), false, at)) {
+	EventFx::TriggerKind grenadeKind = EventFx::TriggerKind::Count;
+	if (!isDeath) {
+		if (!std::strcmp(name, "flashbang_detonate")) grenadeKind = EventFx::TriggerKind::FlashbangPop;
+		else if (!std::strcmp(name, "hegrenade_detonate")) grenadeKind = EventFx::TriggerKind::HeGrenadePop;
+		else if (!std::strcmp(name, "smokegrenade_detonate")) grenadeKind = EventFx::TriggerKind::SmokePop;
+		else if (!std::strcmp(name, "inferno_startburn")) grenadeKind = EventFx::TriggerKind::MolotovPop;
+	}
+	const bool isGrenade = grenadeKind != EventFx::TriggerKind::Count;
+	const bool isBomb = !isDeath && !isGrenade && !std::strcmp(name, "bomb_exploded");
+	if (!isDeath && !isGrenade && !isBomb) {
+		if (!std::strcmp(name, "bomb_planted")) {
+			JsonValue fallback;
+			const JsonValue* planted = GetEventJson(event, fallback);
+			const JsonValue* v = planted ? planted->Find("userid") : nullptr;
+			float at[3];
+			if (v && PlayerPosition(v->AsInt(-1), false, at)) {
+				std::lock_guard<std::mutex> lock(g_mutex);
+				std::memcpy(g_bombPos, at, sizeof(at));
+				g_bombKnown = true;
+			}
+		} else if (!std::strcmp(name, "round_start")) {
 			std::lock_guard<std::mutex> lock(g_mutex);
-			std::memcpy(g_bombPos, at, sizeof(at));
-			g_bombKnown = true;
+			g_bombKnown = false;
 		}
 		return;
 	}
-	if (!std::strcmp(name, "round_start")) { std::lock_guard<std::mutex> lock(g_mutex); g_bombKnown = false; return; }
-	if (!isDeath && !isGrenade && !isBomb) return;
 
+	// Reject duplicate server/client dispatch before any JSON lookup or entity queries.
+	int tick = 0;
+	g_MirvTime.GetCurrentDemoTick(tick);
+	const ULONGLONG wall = GetTickCount64();
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		if (isDeath) {
+			if (IsDuplicateLocked(EventFx::TriggerKind::Kill, tick, wall) &&
+				IsDuplicateLocked(EventFx::TriggerKind::Headshot, tick, wall))
+				return;
+		} else if (isGrenade) {
+			if (IsDuplicateLocked(grenadeKind, tick, wall)) return;
+		} else if (isBomb) {
+			if (IsDuplicateLocked(EventFx::TriggerKind::BombExplode, tick, wall)) return;
+		}
+	}
+
+	const uint32_t needAtEvent = g_needAtEventMask.load(std::memory_order_acquire);
 	bool headshot = false, hasPos = false, hasHead = false;
 	float pos[3] = {0, 0, 0}, head[3] = {0, 0, 0};
-	JsonValue root;
-	const bool data = (isDeath || isGrenade) && EventDataToJson(event, root);
-	if (isDeath && data) {
-		if (const JsonValue* v = root.Find("headshot")) headshot = v->AsBool(false) || v->AsInt(0) != 0;
-		if (const JsonValue* v = root.Find("userid")) {
-			const int userid = v->AsInt(-1);
-			hasPos = userid >= 0 && PlayerPosition(userid, false, pos);
-			hasHead = userid >= 0 && PlayerPosition(userid, true, head);
+	JsonValue fallback;
+	if (isDeath) {
+		if (const JsonValue* root = GetEventJson(event, fallback)) {
+			if (const JsonValue* v = root->Find("headshot")) headshot = v->AsBool(false) || v->AsInt(0) != 0;
+			const bool wantKillPos = (needAtEvent & (1u << (int)EventFx::TriggerKind::Kill)) != 0;
+			const bool wantHeadPos = headshot && ((needAtEvent & (1u << (int)EventFx::TriggerKind::Headshot)) != 0);
+			if (wantKillPos || wantHeadPos) {
+				if (const JsonValue* v = root->Find("userid")) {
+					const int userid = v->AsInt(-1);
+					if (userid >= 0) {
+						if (wantHeadPos) hasHead = PlayerPosition(userid, true, head);
+						if (wantKillPos || (wantHeadPos && !hasHead)) hasPos = PlayerPosition(userid, false, pos);
+					}
+				}
+			}
 		}
-	} else if (isGrenade && data) {
-		const JsonValue* jx = root.Find("x");
-		const JsonValue* jy = root.Find("y");
-		const JsonValue* jz = root.Find("z");
-		if (jx && jy && jz) {
-			pos[0] = (float)jx->AsNumber(0.0); pos[1] = (float)jy->AsNumber(0.0); pos[2] = (float)jz->AsNumber(0.0);
-			hasPos = Finite3(pos) && (pos[0] != 0.0f || pos[1] != 0.0f);
+	} else if (isGrenade) {
+		if (needAtEvent & (1u << (int)grenadeKind)) {
+			if (const JsonValue* root = GetEventJson(event, fallback)) {
+				const JsonValue* jx = root->Find("x");
+				const JsonValue* jy = root->Find("y");
+				const JsonValue* jz = root->Find("z");
+				if (jx && jy && jz) {
+					pos[0] = (float)jx->AsNumber(0.0); pos[1] = (float)jy->AsNumber(0.0); pos[2] = (float)jz->AsNumber(0.0);
+					hasPos = Finite3(pos) && (pos[0] != 0.0f || pos[1] != 0.0f);
+				}
+			}
 		}
 	} else if (isBomb) {
-		hasPos = BombPosition(pos);
+		if (needAtEvent & (1u << (int)EventFx::TriggerKind::BombExplode))
+			hasPos = BombPosition(pos);
 	}
 
 	std::lock_guard<std::mutex> lock(g_mutex);
 	if (isDeath) {
 		TriggerKindLocked(EventFx::TriggerKind::Kill, hasPos, pos);
 		if (headshot) TriggerKindLocked(EventFx::TriggerKind::Headshot, hasHead || hasPos, hasHead ? head : pos);
-	} else if (!std::strcmp(name, "flashbang_detonate")) {
-		TriggerKindLocked(EventFx::TriggerKind::FlashbangPop, hasPos, pos);
-	} else if (!std::strcmp(name, "hegrenade_detonate")) {
-		TriggerKindLocked(EventFx::TriggerKind::HeGrenadePop, hasPos, pos);
-	} else if (!std::strcmp(name, "smokegrenade_detonate")) {
-		TriggerKindLocked(EventFx::TriggerKind::SmokePop, hasPos, pos);
-	} else if (!std::strcmp(name, "inferno_startburn")) {
-		TriggerKindLocked(EventFx::TriggerKind::MolotovPop, hasPos, pos);
+	} else if (isGrenade) {
+		TriggerKindLocked(grenadeKind, hasPos, pos);
 	} else if (isBomb) {
 		TriggerKindLocked(EventFx::TriggerKind::BombExplode, hasPos, pos);
 	}
 }
 
 void EventFx_RunMainThreadFrame() {
+	const auto& markers = CameraPathRef().Markers();
+	if (!g_hasPendingWork.load(std::memory_order_acquire) && g_spawns.empty() && !g_preview.active && markers.empty()) {
+		if (g_lastDemoTick != -1 || g_lastDemoTime >= 0.0) {
+			std::lock_guard<std::mutex> lock(g_mutex);
+			g_lastDemoTick = -1;
+			g_lastDemoTime = -1.0;
+		}
+		return;
+	}
+
 	int tick = 0;
 	const bool haveTick = g_MirvTime.GetCurrentDemoTick(tick);
 	const double now = DemoClock(), wall = WallClock();
 
 	std::vector<Firing> firings;
-	std::vector<std::string> warm;
+	std::string warmOne;
 	bool rewound = false;
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);
@@ -344,7 +442,7 @@ void EventFx_RunMainThreadFrame() {
 		g_lastDemoTime = now;
 		// A timeline marker crossed while the demo plays forward.
 		if (haveTick && g_lastDemoTick >= 0 && tick > g_lastDemoTick && (tick - g_lastDemoTick) <= 64) {
-			for (const auto& m : CameraPathRef().Markers()) {
+			for (const auto& m : markers) {
 				if (m.tick > g_lastDemoTick && m.tick <= tick) {
 					TriggerKindLocked(EventFx::TriggerKind::TimelineMarker, false, nullptr);
 					break;
@@ -358,16 +456,38 @@ void EventFx_RunMainThreadFrame() {
 			return age < -0.5 || age > (double)(EventFx::kShakeAttack + s.seconds) + 0.05;
 		}), g_shakes.end());
 		g_hasShakes.store(!g_shakes.empty(), std::memory_order_release);
-		// The precache rule: every system an enabled preset can spawn is loaded once the level has
-		// settled, one a frame, so a blast in the middle of playback never stalls on a load.
-		if (g_masterEnabled && GetTickCount64() - g_levelSince > 3000)
-			for (const auto& s : EventFx::SystemsOf(g_presets))
-				if (std::find(g_warmed.begin(), g_warmed.end(), s) == g_warmed.end()) { warm.push_back(s); break; }
-		for (const auto& s : warm) g_warmed.push_back(s);
+		// Precache one unwarmed system per frame OUTSIDE g_mutex (immediately after user edits/enables,
+		// or 3 s after level init for presets carried over from an earlier level).
+		if (g_masterEnabled && g_warmDirty && (g_warmImmediate || GetTickCount64() - g_levelSince > 3000)) {
+			bool found = false;
+			for (const auto& p : g_presets) {
+				if (!p.enabled) continue;
+				for (const std::string& key : p.effects) {
+					const EventFx::EffectDef* def = EventFx::FindEffect(key);
+					if (!def) continue;
+					for (const char* s : def->systems) {
+						if (!s) continue;
+						if (std::find(g_warmed.begin(), g_warmed.end(), s) == g_warmed.end()) {
+							warmOne = s;
+							g_warmed.push_back(warmOne);
+							found = true;
+							break;
+						}
+					}
+					if (found) break;
+				}
+				if (found) break;
+			}
+			if (!found) {
+				g_warmDirty = false;
+				g_warmImmediate = false;
+			}
+		}
+		SyncStateAtomicsLocked();
 	}
-	for (const auto& s : warm) {
-		const bool ok = Props_PrecacheEffect(s.c_str());
-		MvmDebugLog_LinefAlways("eventfx.precache", "%s -> %d", s.c_str(), ok ? 1 : 0);
+	if (!warmOne.empty()) {
+		const bool ok = Props_PrecacheEffect(warmOne.c_str());
+		MvmDebugLog_LinefAlways("eventfx.precache", "%s -> %d", warmOne.c_str(), ok ? 1 : 0);
 	}
 
 	if (g_preview.active && GetTickCount64() >= g_preview.until) {
@@ -512,23 +632,39 @@ void EventFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cm
 		return;
 	}
 	const char* sub = args->ArgV(2);
-	if (0 == _stricmp(sub, "on")) { std::lock_guard<std::mutex> l(g_mutex); g_masterEnabled = true; WarmNowLocked(); return; }
-	if (0 == _stricmp(sub, "off")) {
+	if (0 == _stricmp(sub, "on")) {
 		std::lock_guard<std::mutex> l(g_mutex);
-		g_masterEnabled = false; g_firings.clear(); g_shakes.clear(); g_hasShakes.store(false);
-		StopAllSpawns();
+		g_masterEnabled = true;
+		MarkWarmNeededLocked(true);
+		SyncStateAtomicsLocked();
 		return;
 	}
-	if (0 == _stricmp(sub, "toggle")) { std::lock_guard<std::mutex> l(g_mutex); g_masterEnabled = !g_masterEnabled; WarmNowLocked(); return; }
+	if (0 == _stricmp(sub, "off")) {
+		std::lock_guard<std::mutex> l(g_mutex);
+		g_masterEnabled = false; g_warmDirty = false; g_warmImmediate = false;
+		g_firings.clear(); g_shakes.clear(); g_hasShakes.store(false);
+		StopAllSpawns();
+		SyncStateAtomicsLocked();
+		return;
+	}
+	if (0 == _stricmp(sub, "toggle")) {
+		std::lock_guard<std::mutex> l(g_mutex);
+		g_masterEnabled = !g_masterEnabled;
+		if (g_masterEnabled) MarkWarmNeededLocked(true);
+		else { g_warmDirty = false; g_warmImmediate = false; }
+		SyncStateAtomicsLocked();
+		return;
+	}
 	if (0 == _stricmp(sub, "reset")) {
 		std::lock_guard<std::mutex> l(g_mutex);
-		g_masterEnabled = false;
+		g_masterEnabled = false; g_warmDirty = false; g_warmImmediate = false;
 		g_presets.clear();
 		g_lastAt.clear();
 		g_nextPresetId = 1;
 		g_selectedPresetId = -1;
 		g_firings.clear(); g_shakes.clear(); g_hasShakes.store(false);
 		StopAllSpawns();
+		SyncStateAtomicsLocked();
 		return;
 	}
 	if (0 == _stricmp(sub, "effects")) {
@@ -543,15 +679,33 @@ void EventFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cm
 	}
 	if (0 == _stricmp(sub, "test") && argc >= 4) {
 		// On the wall clock, so it plays while the demo is paused; in front of the camera unless the
-		// preset is placed there anyway.
-		std::lock_guard<std::mutex> l(g_mutex);
-		if (auto* p = FindPresetLocked(std::atoi(args->ArgV(3)))) {
-			for (const auto& s : EventFx::SystemsOf({ *p })) Props_PrecacheEffect(s.c_str());
-			QueueFiringLocked(*p, false, nullptr, true);
-			double longest = 0;
-			for (const auto& key : p->effects)
-				if (const auto* def = EventFx::FindEffect(key)) longest = (std::max)(longest, (double)(p->life > 0 ? p->life : def->life));
-			EventFx_PreviewWhilePaused(longest + p->delay);
+		// preset is placed there anyway. Precache only unwarmed systems OUTSIDE g_mutex.
+		std::vector<std::string> toPrecache;
+		double previewSec = 0.0;
+		bool found = false;
+		{
+			std::lock_guard<std::mutex> l(g_mutex);
+			if (auto* p = FindPresetLocked(std::atoi(args->ArgV(3)))) {
+				found = true;
+				for (const auto& key : p->effects) {
+					if (const auto* def = EventFx::FindEffect(key)) {
+						for (const char* s : def->systems) {
+							if (!s) continue;
+							if (std::find(g_warmed.begin(), g_warmed.end(), s) == g_warmed.end()) {
+								g_warmed.push_back(s);
+								toPrecache.push_back(s);
+							}
+						}
+						previewSec = (std::max)(previewSec, (double)(p->life > 0 ? p->life : def->life));
+					}
+				}
+				previewSec += p->delay;
+				QueueFiringLocked(*p, false, nullptr, true);
+			}
+		}
+		if (found) {
+			for (const auto& s : toPrecache) Props_PrecacheEffect(s.c_str());
+			EventFx_PreviewWhilePaused(previewSec);
 		}
 		return;
 	}
@@ -591,7 +745,8 @@ void EventFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cm
 			g_presets.push_back(p);
 			g_selectedPresetId = p.id;
 			g_masterEnabled = true;
-			WarmNowLocked();
+			MarkWarmNeededLocked(true);
+			SyncStateAtomicsLocked();
 			advancedfx::Message("%s eventfx: added '%s'%s; it plays on %s.\n", cmd, p.name.c_str(),
 				aimed ? " at the crosshair" : " (no surface under the crosshair: it plays at the event)", EventFx::TriggerToken(p.trigger));
 			return;
@@ -601,8 +756,11 @@ void EventFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cm
 	}
 	if (0 == _stricmp(sub, "enable") && argc >= 5) {
 		std::lock_guard<std::mutex> l(g_mutex);
-		if (auto* p = FindPresetLocked(std::atoi(args->ArgV(3)))) p->enabled = std::atoi(args->ArgV(4)) != 0;
-		WarmNowLocked();
+		if (auto* p = FindPresetLocked(std::atoi(args->ArgV(3)))) {
+			p->enabled = std::atoi(args->ArgV(4)) != 0;
+			if (p->enabled) MarkWarmNeededLocked(true);
+			SyncStateAtomicsLocked();
+		}
 		return;
 	}
 	if (0 == _stricmp(sub, "remove") && argc >= 4) {
@@ -611,6 +769,7 @@ void EventFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cm
 		g_presets.erase(std::remove_if(g_presets.begin(), g_presets.end(),
 			[id](const EventFx::EventPreset& p) { return p.id == id; }), g_presets.end());
 		if (g_selectedPresetId == id) g_selectedPresetId = g_presets.empty() ? -1 : g_presets.front().id;
+		SyncStateAtomicsLocked();
 		return;
 	}
 	if (0 == _stricmp(sub, "set") && argc >= 6) {
@@ -622,10 +781,17 @@ void EventFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cm
 		std::lock_guard<std::mutex> l(g_mutex);
 		auto* p = FindPresetLocked(id);
 		if (!p) return;
-		if (0 == _stricmp(f, "trigger")) EventFx::TriggerFromToken(val, p->trigger);
+		bool effectChanged = false;
+		bool maskChanged = false;
+		if (0 == _stricmp(f, "trigger")) { EventFx::TriggerFromToken(val, p->trigger); maskChanged = true; }
 		else if (0 == _strnicmp(f, "effect", 6) && f[6] >= '0' && f[6] < '0' + EventFx::kPresetEffects && !f[7]) {
 			const std::string key = std::strcmp(val, "-") ? val : "";
-			if (key.empty() || EventFx::FindEffect(key)) p->effects[f[6] - '0'] = key;
+			if (key.empty() || EventFx::FindEffect(key)) {
+				if (p->effects[f[6] - '0'] != key) {
+					p->effects[f[6] - '0'] = key;
+					effectChanged = !key.empty();
+				}
+			}
 			else advancedfx::Warning("%s eventfx: unknown effect '%s' (see `eventfx effects`).\n", cmd, val);
 		}
 		else if (0 == _stricmp(f, "where")) {
@@ -633,6 +799,7 @@ void EventFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cm
 				: !_stricmp(val, "spot") ? EventFx::Where::Spot : EventFx::Where::AtEvent;
 			// A spot it never had is the crosshair's.
 			if (p->where == EventFx::Where::Spot && p->spot[0] == 0 && p->spot[1] == 0 && p->spot[2] == 0) Props_CrosshairPoint(p->spot);
+			maskChanged = true;
 		}
 		else if (0 == _stricmp(f, "spot") && !_stricmp(val, "here")) {
 			// Move it to where the crosshair points (Move here), and play it there.
@@ -640,6 +807,7 @@ void EventFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cm
 			if (!Props_CrosshairPoint(at)) { advancedfx::Warning("%s eventfx: nothing under the crosshair.\n", cmd); return; }
 			std::memcpy(p->spot, at, sizeof(at));
 			p->where = EventFx::Where::Spot;
+			maskChanged = true;
 		}
 		else if (0 == _stricmp(f, "lift")) p->lift = Clamp(fv, -200.0f, 400.0f);
 		else if (0 == _stricmp(f, "copies")) p->copies = (std::max)(1, (std::min)(EventFx::kMaxCopies, std::atoi(val)));
@@ -653,7 +821,8 @@ void EventFx_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cm
 		else if (0 == _stricmp(f, "shakeLength")) p->shakeLength = fv <= 0.0f ? 0.0f : Clamp(fv, 0.1f, 5.0f);
 		else if (0 == _stricmp(f, "name")) { std::string n = val; for (int i = 6; i < argc; ++i) { n += ' '; n += args->ArgV(i); } p->name = n.substr(0, 40); }
 		else { advancedfx::Warning("%s eventfx: unknown field '%s'.\n", cmd, f); return; }
-		WarmNowLocked(); // a new effect is loaded before it can fire
+		if (effectChanged) MarkWarmNeededLocked(true);
+		if (maskChanged) SyncStateAtomicsLocked();
 		return;
 	}
 	advancedfx::Warning("%s eventfx: unknown subcommand '%s'.\n", cmd, sub);

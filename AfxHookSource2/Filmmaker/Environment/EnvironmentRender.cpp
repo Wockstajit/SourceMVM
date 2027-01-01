@@ -3,6 +3,7 @@
 #include "EnvironmentRender.h"
 #include "EnvironmentViewmodel.h"
 #include "EnvironmentNativeMaterial.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/RenderPrivateTextureScope.h"
 #include "EnvironmentNativeRain.h"
 #include "EnvironmentNativeFog.h"
@@ -16,6 +17,7 @@
 #include "EnvironmentGi.h"
 #include "EnvironmentGroundFog.h"
 #include "EnvironmentWindFluid.h"
+#include "EnvironmentWeatherMaps.h"
 #include "EnvironmentGameTextures.h"
 #include "EnvironmentTumbleweeds.h"
 #include "EnvironmentReflectionProbes.h"
@@ -24,6 +26,7 @@
 #include "EnvironmentStorm.h"
 #include "EnvironmentRayProbe.h"
 #include "EnvironmentPuddleLampMath.h"
+#include "EnvironmentSkyMath.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Debug/GpuPassProfiler.h"
 #include "../Render/WorldDepthExtentMath.h"
@@ -32,6 +35,7 @@
 #include <wrl/client.h>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <cstring>
 #include <future>
 #include <chrono>
@@ -94,6 +98,7 @@ struct Constants {
     // Sand and tumbleweeds; match sandInfo/tumbleweeds in the shader (TUMBLEWEED_MAX = kTumbleweedMax).
     Float4 sandInfo;
     Float4 tumbleweeds[kTumbleweedMax];
+    Float4 cloudSkyLight;
 };
 static_assert(kBodyBones == 16, "actorBones is COATING_ACTORS*16 in the shader");
 static_assert(kPuddleLamps * kPuddleLampRows == 32, "mapLamps is float4[32] in the shader");
@@ -105,10 +110,15 @@ static_assert(sizeof(Constants) % 16 == 0 && sizeof(ObjectConstants) % 16 == 0, 
 ID3D11ShaderResourceView *g_smokeView = nullptr; // render thread only; consumed by the next Render
 unsigned g_smokeWidth = 0, g_smokeHeight = 0;
 bool g_smokeDebug = false;
-bool g_shadowCascadeDebug = false, g_rainExposureDebug = false, g_footDebug = false;
+bool g_shadowCascadeDebug = false, g_footDebug = false;
+int g_rainExposureDebug = 0;
 struct GpuMesh {
     std::shared_ptr<const Mesh> source;
     ComPtr<ID3D11Buffer> buffer;
+};
+struct DynamicGpuMesh {
+    ComPtr<ID3D11Buffer> buffer;
+    size_t capacity = 0;
 };
 struct GpuMaterialImage {
     std::shared_ptr<const MaterialImage> source;
@@ -119,10 +129,25 @@ using MaterialImageKey=std::pair<const MaterialImage*,bool>;
 struct Resources {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    ComPtr<ID3D11VertexShader> screenVS, meshVS, weatherVS[2], stormVS, splashVS[2], footSplashVS, exactWalkVS;
-    ComPtr<ID3D11PixelShader> atmospherePS[4], atmospherePixelPS[4], meshPS[4], materialMeshPS[4], weatherPS[4], stormPS[4], splashPS[4], veilPS[4];
-    ComPtr<ID3D11PixelShader> blitPS[2], volumePS[4], alyxVolumePS[4], alyxSkyVolumePS[4], alyxExactWalkPS[4], volumeBlurPS[4], compositePS[4], skyVolumePS[4], compositePixelPS[4], volumeTemporalPS[4], alyxCompositePS[4], alyxCompositePixelPS[4];
-    ComPtr<ID3D11PixelShader> atmosphereEdgePS, exactListPS[4], exactWalkPS[4];
+    ComPtr<ID3D11VertexShader> screenVS, meshVS, weatherVS, stormVS, splashVS, footSplashVS, exactWalkVS;
+    ComPtr<ID3D11PixelShader> atmosphereDebugPS[4], atmosphereBasePS[4], atmosphereBasePixelPS,
+        atmosphereSnowPS[4], atmosphereSnowPixelPS, atmosphereWetPS[4], atmosphereWetPixelPS;
+    ComPtr<ID3D11PixelShader> tumbleweedMeshPS[4], meshDryPS[4], meshWetPS[4], meshSnowPS[4], meshWetOverlayPS[4];
+    ComPtr<ID3D11PixelShader> weatherPS[4], stormPS[4], splashPS[4], veilPS[4];
+    ComPtr<ID3D11PixelShader> blitPS[2], blitPixelPS, gradePS[2];
+    ComPtr<ID3D11PixelShader> volumeGeometryPS[4], skyVolumeCopyPS, volumeGroundFogPS, volumeGustPS[4],
+        volumeGustFroxelPS, volumeHeightFogPS, alyxVolumeHeightFogPS, volumeCloudsPS;
+    // Ray tracing's surface buffers as they were before the snow (RenderSnowSurfaces blends over these).
+    ComPtr<ID3D11PixelShader> snowSurfacePS;
+    ComPtr<ID3D11Texture2D> snowBase[SnowSurfaceTargets::kCount];
+    ComPtr<ID3D11ShaderResourceView> snowBaseSrv[SnowSurfaceTargets::kCount];
+    ComPtr<ID3D11PixelShader> volumeBlurPS, volumeTemporalPS, compositeFastPS[4], compositeFastPixelPS;
+    ComPtr<ID3D11PixelShader> atmosphereEdgePS, exactListV2PS[4];
+    ComPtr<ID3D11ComputeShader> weatherPrepassCS[4], splashCompactPrepassCS[2], footSplashPrepassCS, tumbleweedLightCS[4], gustFroxelCS[4], rainMapCS;
+    ComPtr<ID3D11Buffer> weatherPrepassBuf, splashPrepassBuf, footSplashPrepassBuf, tumbleweedLightBuf, weatherIndirectArgs, splashIndirectArgs;
+    ComPtr<ID3D11ShaderResourceView> weatherPrepassSrv, splashPrepassSrv, footSplashPrepassSrv, tumbleweedLightSrv;
+    ComPtr<ID3D11UnorderedAccessView> weatherPrepassUav, splashPrepassUav, footSplashPrepassUav, tumbleweedLightUav;
+    UINT weatherPrepassCap = 0;
     ComPtr<ID3D11Buffer> weatherQuadIndices;
     // The shared exact fog walks (ExactListPS in the shaders): which pixels need which walk, the
     // list, its length, and the walks themselves.
@@ -162,8 +187,8 @@ struct Resources {
     ComPtr<ID3D11InputLayout> layout;
     ComPtr<ID3D11Buffer> constants, objectConstants;
     ComPtr<ID3D11RasterizerState> raster;
-    ComPtr<ID3D11DepthStencilState> depth[2], noDepth;
-    ComPtr<ID3D11BlendState> opaque, alpha;
+    ComPtr<ID3D11DepthStencilState> depth[2], depthEqual, noDepth;
+    ComPtr<ID3D11BlendState> opaque, alpha, underBlend;
     ComPtr<ID3D11Texture2D> sceneDepth, propDepth, color, working, sourceColor;
     ComPtr<ID3D11RenderTargetView> workingRtv, colorRtv;
     ComPtr<ID3D11ShaderResourceView> workingSrv;
@@ -172,11 +197,13 @@ struct Resources {
     D3D11_RENDER_TARGET_VIEW_DESC displayDesc{};
     ComPtr<ID3D11ShaderResourceView> sceneSrv, propSrv, colorSrv, sourceColorSrv;
     ComPtr<ID3D11DepthStencilView> propDsv;
-    D3D11_TEXTURE2D_DESC sourceDesc{}, targetDesc{};
-    DXGI_FORMAT colorFormat = DXGI_FORMAT_UNKNOWN;
+    D3D11_TEXTURE2D_DESC sourceDesc{}, workingDesc{}, colorDesc{}, propDepthDesc{}, sourceColorDesc{};
+    DXGI_FORMAT workingFormat = DXGI_FORMAT_UNKNOWN, colorFormat = DXGI_FORMAT_UNKNOWN, sourceColorFormat = DXGI_FORMAT_UNKNOWN;
+    unsigned nonVolumeFrames = 0, nonPingPongFrames = 0;
     std::map<const Mesh *, GpuMesh> meshes;
+    std::map<int, DynamicGpuMesh> dynamicMeshes;
     std::map<MaterialImageKey,GpuMaterialImage> materialImages;
-    ComPtr<ID3D11SamplerState> materialSampler;
+    ComPtr<ID3D11SamplerState> materialSampler, shelterCmpSampler, coverLinearSampler;
     ComPtr<ID3D11Query> timingStart, timingEnd, timingDisjoint, timingWeather[3], timingStages[2];
     bool timingPending = false, timingWeatherUsed = false;
     unsigned timingFrame = 0;
@@ -206,26 +233,21 @@ bool UploadMaterialImage(ID3D11DeviceContext *ctx,const std::shared_ptr<const Ma
     g.materialImages.emplace(key,std::move(gpu));return true;
 }
 bool CompileBytecode(const char *entry, const char *profile, int ms, ComPtr<ID3DBlob> &code, int colorMs = 0) {
-    static HMODULE module = EnvironmentShaderCompiler();
-    auto compile = module ? reinterpret_cast<pD3DCompile>(GetProcAddress(module, "D3DCompile")) : nullptr;
-    if (!compile) {
-        SetRenderStatus("Windows shader compiler unavailable");
-        return false;
-    }
     D3D_SHADER_MACRO macros[] = {
         {"DEPTH_MS", ms ? "1" : "0"}, {"COLOR_MS", colorMs ? "1" : "0"}, {nullptr, nullptr}};
     ComPtr<ID3DBlob> errors;
     const auto& source=EnvironmentShaderProgramSource(entry);
     bool cacheHit=false,bundledHit=false;
     const ULONGLONG started = GetTickCount64();
-    MvmDebugLog_LinefAlways("environment.shader", "begin entry=%s depthMs=%d colorMs=%d compiler=%p", entry, ms, colorMs, module);
+    MvmDebugLog_LinefAlways("environment.shader", "begin entry=%s depthMs=%d colorMs=%d", entry, ms, colorMs);
     HRESULT hr = CompileEnvironmentShader(source.data(), source.size(), "EnvironmentShaders", macros, entry, profile,
                          EnvironmentShaderFlags, &code, &errors, &cacheHit,nullptr,&bundledHit);
     MvmDebugLog_LinefAlways("environment.shader", "end entry=%s depthMs=%d colorMs=%d ms=%llu hr=%08x cached=%d bundled=%d", entry, ms, colorMs, GetTickCount64()-started, unsigned(hr), int(cacheHit),int(bundledHit));
     if (FAILED(hr)) {
         MvmDebugLog_LinefAlways("environment.shader", "entry=%s hr=%08x error=%s", entry, unsigned(hr),
                                 errors ? static_cast<const char *>(errors->GetBufferPointer()) : "");
-        SetRenderStatus("Environment shader compilation failed; see mvm_debug");
+        SetRenderStatus(hr == E_NOINTERFACE ? "Windows shader compiler unavailable"
+                                            : "Environment shader compilation failed; see mvm_debug");
         return false;
     }
     return true;
@@ -257,8 +279,10 @@ std::vector<PreparedShader> PrepareShaders() {
         for(;;){
             size_t i=next.fetch_add(1);if(i>=requests.size())break;
             const auto request=requests[i];PreparedShader shader{request.entry,request.profile,request.ms,request.cm};
-            if(!CompileBytecode(request.entry,request.profile,request.ms,shader.code,request.cm))
-                throw std::runtime_error("Environment shader preparation failed");
+            if(!CompileBytecode(request.entry,request.profile,request.ms,shader.code,request.cm)) {
+                if (!request.optional) throw std::runtime_error("Environment shader preparation failed");
+                shader.code.Reset();
+            }
             result[i]=std::move(shader);
             size_t done=completed.fetch_add(1)+1;
             std::string status="Preparing environment shaders ("+std::to_string(done)+"/"+std::to_string(requests.size())+")";
@@ -274,7 +298,7 @@ bool Compile(const char *entry, const char *profile, int ms, ComPtr<ID3DBlob> &c
     for (const auto &shader : preparedShaders)
         if (shader.entry == entry && shader.profile == profile && shader.ms == ms && shader.colorMs == colorMs) {
             code = shader.code;
-            return true;
+            return bool(code);
         }
     // Standalone synchronous initialization has no prepared set. Runtime initialization does:
     // an incomplete set must fail visibly instead of running D3DCompile on the render thread.
@@ -287,6 +311,15 @@ bool Compile(const char *entry, const char *profile, int ms, ComPtr<ID3DBlob> &c
     }
     return CompileBytecode(entry, profile, ms, code, colorMs);
 }
+bool CompileOptional(const char *entry, const char *profile, int ms, ComPtr<ID3DBlob> &code, int colorMs = 0) {
+    for (const auto &shader : preparedShaders)
+        if (shader.entry == entry && shader.profile == profile && shader.ms == ms && shader.colorMs == colorMs) {
+            code = shader.code;
+            return bool(code);
+        }
+    if (!preparedShaders.empty()) return false;
+    return CompileBytecode(entry, profile, ms, code, colorMs);
+}
 bool Buffer(UINT size, UINT bind, ComPtr<ID3D11Buffer> &out, const void *data = nullptr) {
     D3D11_BUFFER_DESC d{};
     d.ByteWidth = size;
@@ -296,22 +329,18 @@ bool Buffer(UINT size, UINT bind, ComPtr<ID3D11Buffer> &out, const void *data = 
     initial.pSysMem = data;
     return SUCCEEDED(g.device->CreateBuffer(&d, data ? &initial : nullptr, &out));
 }
-bool ColorTarget(const D3D11_TEXTURE2D_DESC &target, DXGI_FORMAT format) {
-    if (g.color && g.workingRtv && g.propSrv && g.sourceColorSrv && g.targetDesc.Width == target.Width &&
-        g.targetDesc.Height == target.Height && g.targetDesc.SampleDesc.Count == target.SampleDesc.Count &&
-        g.colorFormat == format)
-        return true;
-    g.color.Reset();
-    g.colorSrv.Reset();
-    g.colorRtv.Reset();
-    g.working.Reset();
-    g.workingRtv.Reset();
-    g.workingSrv.Reset();
-    g.propDepth.Reset();
-    g.propDsv.Reset();
-    g.propSrv.Reset();
+void ReleaseSourceColorFallback() {
     g.sourceColor.Reset();
     g.sourceColorSrv.Reset();
+    g.sourceColorDesc = {};
+    g.sourceColorFormat = DXGI_FORMAT_UNKNOWN;
+}
+bool EnsureSourceColorFallback(const D3D11_TEXTURE2D_DESC &target, DXGI_FORMAT format) {
+    if (g.sourceColor && g.sourceColorSrv && g.sourceColorDesc.Width == target.Width &&
+        g.sourceColorDesc.Height == target.Height && g.sourceColorDesc.SampleDesc.Count == target.SampleDesc.Count &&
+        g.sourceColorFormat == format)
+        return true;
+    ReleaseSourceColorFallback();
     auto raw = target;
     raw.Usage = D3D11_USAGE_DEFAULT;
     raw.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -319,12 +348,76 @@ bool ColorTarget(const D3D11_TEXTURE2D_DESC &target, DXGI_FORMAT format) {
     raw.MiscFlags = 0;
     raw.Format = format;
     if (FAILED(g.device->CreateTexture2D(&raw, nullptr, &g.sourceColor)) ||
-        FAILED(g.device->CreateShaderResourceView(g.sourceColor.Get(), nullptr, &g.sourceColorSrv)))
+        FAILED(g.device->CreateShaderResourceView(g.sourceColor.Get(), nullptr, &g.sourceColorSrv))) {
+        ReleaseSourceColorFallback();
         return false;
+    }
+    g.sourceColorDesc = target;
+    g.sourceColorFormat = format;
+    return true;
+}
+DXGI_FORMAT InternalColorFormat(DXGI_FORMAT format, bool needLinearFloat) {
+    // 4-pass Atmosphere writes un-graded linear highlights (>1.0 when lift < 1 or SurfaceLight > 1)
+    // plus snowLaid in SV_Target.a between Base/Snow/Wet passes. Promoting g.working/g.color to
+    // R16G16B16A16_FLOAT preserves full linear HDR range and FP16 snowLaid precision on SDR frames.
+    if (needLinearFloat &&
+        format != DXGI_FORMAT_R16G16B16A16_FLOAT &&
+        format != DXGI_FORMAT_R32G32B32A32_FLOAT)
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    switch (format) {
+    case DXGI_FORMAT_B8G8R8X8_UNORM: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    case DXGI_FORMAT_R11G11B10_FLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default: return format;
+    }
+}
+void ReleaseWorkingTarget() {
+    g.working.Reset();
+    g.workingRtv.Reset();
+    g.workingSrv.Reset();
+    g.workingDesc = {};
+    g.workingFormat = DXGI_FORMAT_UNKNOWN;
+}
+bool EnsureWorkingTarget(const D3D11_TEXTURE2D_DESC &target, DXGI_FORMAT format) {
+    if (g.working && g.workingRtv && g.workingSrv && g.workingDesc.Width == target.Width &&
+        g.workingDesc.Height == target.Height && g.workingDesc.SampleDesc.Count == target.SampleDesc.Count &&
+        g.workingFormat == format)
+        return true;
+    ReleaseWorkingTarget();
     auto d = target;
     d.Usage = D3D11_USAGE_DEFAULT;
-    // Both are read and written: the fog composite reads one and writes the other, and the final
-    // blit reads whichever holds the frame, so neither needs a whole-frame copy.
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    d.CPUAccessFlags = 0;
+    d.MiscFlags = 0;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.Format = format;
+    d.SampleDesc = target.SampleDesc;
+    if (FAILED(g.device->CreateTexture2D(&d, nullptr, &g.working)) ||
+        FAILED(g.device->CreateRenderTargetView(g.working.Get(), nullptr, &g.workingRtv)) ||
+        FAILED(g.device->CreateShaderResourceView(g.working.Get(), nullptr, &g.workingSrv))) {
+        ReleaseWorkingTarget();
+        return false;
+    }
+    g.workingDesc = target;
+    g.workingFormat = format;
+    return true;
+}
+void ReleaseColorTarget() {
+    g.color.Reset();
+    g.colorSrv.Reset();
+    g.colorRtv.Reset();
+    g.colorDesc = {};
+    g.colorFormat = DXGI_FORMAT_UNKNOWN;
+}
+bool EnsureColorTarget(const D3D11_TEXTURE2D_DESC &target, DXGI_FORMAT format) {
+    if (g.color && g.colorSrv && g.colorRtv && g.colorDesc.Width == target.Width &&
+        g.colorDesc.Height == target.Height && g.colorDesc.SampleDesc.Count == target.SampleDesc.Count &&
+        g.colorFormat == format)
+        return true;
+    ReleaseColorTarget();
+    auto d = target;
+    d.Usage = D3D11_USAGE_DEFAULT;
     d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     d.CPUAccessFlags = 0;
     d.MiscFlags = 0;
@@ -334,14 +427,34 @@ bool ColorTarget(const D3D11_TEXTURE2D_DESC &target, DXGI_FORMAT format) {
     d.SampleDesc = target.SampleDesc;
     if (FAILED(g.device->CreateTexture2D(&d, nullptr, &g.color)) ||
         FAILED(g.device->CreateShaderResourceView(g.color.Get(), nullptr, &g.colorSrv)) ||
-        FAILED(g.device->CreateRenderTargetView(g.color.Get(), nullptr, &g.colorRtv)))
+        FAILED(g.device->CreateRenderTargetView(g.color.Get(), nullptr, &g.colorRtv))) {
+        ReleaseColorTarget();
         return false;
-    if (FAILED(g.device->CreateTexture2D(&d, nullptr, &g.working)) ||
-        FAILED(g.device->CreateRenderTargetView(g.working.Get(), nullptr, &g.workingRtv)) ||
-        FAILED(g.device->CreateShaderResourceView(g.working.Get(), nullptr, &g.workingSrv)))
-        return false;
-    d.Format = DXGI_FORMAT_R32_TYPELESS;
+    }
+    g.colorDesc = target;
+    g.colorFormat = format;
+    return true;
+}
+void ReleasePropDepthTarget() {
+    g.propDepth.Reset();
+    g.propDsv.Reset();
+    g.propSrv.Reset();
+    g.propDepthDesc = {};
+}
+bool EnsurePropDepthTarget(const D3D11_TEXTURE2D_DESC &target) {
+    if (g.propDepth && g.propDsv && g.propSrv && g.propDepthDesc.Width == target.Width &&
+        g.propDepthDesc.Height == target.Height && g.propDepthDesc.SampleDesc.Count == target.SampleDesc.Count)
+        return true;
+    ReleasePropDepthTarget();
+    auto d = target;
+    d.Usage = D3D11_USAGE_DEFAULT;
     d.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    d.CPUAccessFlags = 0;
+    d.MiscFlags = 0;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R32_TYPELESS;
+    d.SampleDesc = target.SampleDesc;
     D3D11_DEPTH_STENCIL_VIEW_DESC ds{};
     ds.Format = DXGI_FORMAT_D32_FLOAT;
     ds.ViewDimension =
@@ -353,11 +466,111 @@ bool ColorTarget(const D3D11_TEXTURE2D_DESC &target, DXGI_FORMAT format) {
     sr.Texture2D.MipLevels = 1;
     if (FAILED(g.device->CreateTexture2D(&d, nullptr, &g.propDepth)) ||
         FAILED(g.device->CreateDepthStencilView(g.propDepth.Get(), &ds, &g.propDsv)) ||
-        FAILED(g.device->CreateShaderResourceView(g.propDepth.Get(), &sr, &g.propSrv)))
+        FAILED(g.device->CreateShaderResourceView(g.propDepth.Get(), &sr, &g.propSrv))) {
+        ReleasePropDepthTarget();
         return false;
-    g.targetDesc = target;
-    g.colorFormat = format;
+    }
+    g.propDepthDesc = target;
     return true;
+}
+void ReleaseAtmosphereEdges() {
+    g.atmosphereEdges.Reset();
+    g.atmosphereEdgesSrv.Reset();
+    g.atmosphereEdgesRtv.Reset();
+}
+bool CreateStructuredRwBuffer(UINT count, UINT stride, ComPtr<ID3D11Buffer> &buf,
+                              ComPtr<ID3D11ShaderResourceView> &srv, ComPtr<ID3D11UnorderedAccessView> &uav,
+                              bool counter = false) {
+    buf.Reset(); srv.Reset(); uav.Reset();
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = count * stride;
+    bd.StructureByteStride = stride;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = DXGI_FORMAT_UNKNOWN;
+    sv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    sv.Buffer.NumElements = count;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.Format = DXGI_FORMAT_UNKNOWN;
+    uv.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    uv.Buffer.NumElements = count;
+    if (counter) uv.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_COUNTER;
+    if (FAILED(g.device->CreateBuffer(&bd, nullptr, &buf)) ||
+        FAILED(g.device->CreateShaderResourceView(buf.Get(), &sv, &srv)) ||
+        FAILED(g.device->CreateUnorderedAccessView(buf.Get(), &uv, &uav))) {
+        buf.Reset(); srv.Reset(); uav.Reset();
+        return false;
+    }
+    return true;
+}
+bool CreateIndirectArgsBuffer(const UINT *init, UINT count, ComPtr<ID3D11Buffer> &out) {
+    out.Reset();
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = count * sizeof(UINT);
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+    D3D11_SUBRESOURCE_DATA sd{};
+    sd.pSysMem = init;
+    return SUCCEEDED(g.device->CreateBuffer(&bd, &sd, &out));
+}
+void ReleaseWeatherPrepass() {
+    g.weatherPrepassBuf.Reset(); g.weatherPrepassSrv.Reset(); g.weatherPrepassUav.Reset();
+    g.weatherIndirectArgs.Reset();
+    g.weatherPrepassCap = 0;
+}
+bool EnsureWeatherPrepass(UINT instances) {
+    if (instances == 0) return false;
+    if (!g.weatherIndirectArgs) {
+        const UINT init[5] = {6u, 0u, 0u, 0u, 0u};
+        if (!CreateIndirectArgsBuffer(init, 5u, g.weatherIndirectArgs)) return false;
+    }
+    if (g.weatherPrepassBuf && g.weatherPrepassSrv && g.weatherPrepassUav && g.weatherPrepassCap >= instances)
+        return true;
+    const UINT cap = (std::max)(instances, 4096u);
+    if (!CreateStructuredRwBuffer(cap, 80u, g.weatherPrepassBuf, g.weatherPrepassSrv, g.weatherPrepassUav, true)) {
+        g.weatherPrepassCap = 0;
+        return false;
+    }
+    g.weatherPrepassCap = cap;
+    return true;
+}
+void ReleaseSplashPrepass() {
+    g.splashPrepassBuf.Reset(); g.splashPrepassSrv.Reset(); g.splashPrepassUav.Reset();
+    g.splashIndirectArgs.Reset();
+}
+bool EnsureSplashPrepass() {
+    if (g.splashPrepassBuf && g.splashPrepassSrv && g.splashPrepassUav) return true;
+    return CreateStructuredRwBuffer(kSplashBands * kSplashGrid * kSplashGrid, 32u,
+                                    g.splashPrepassBuf, g.splashPrepassSrv, g.splashPrepassUav, true);
+}
+bool EnsureSplashIndirectArgs() {
+    if (g.splashIndirectArgs) return true;
+    const UINT init[4] = {6u * kSplashParts, 0u, 0u, 0u};
+    return CreateIndirectArgsBuffer(init, 4u, g.splashIndirectArgs);
+}
+void ReleaseFootSplashPrepass() {
+    g.footSplashPrepassBuf.Reset(); g.footSplashPrepassSrv.Reset(); g.footSplashPrepassUav.Reset();
+}
+bool EnsureFootSplashPrepass() {
+    if (g.footSplashPrepassBuf && g.footSplashPrepassSrv && g.footSplashPrepassUav) return true;
+    return CreateStructuredRwBuffer(kFootSteps, 4u,
+                                    g.footSplashPrepassBuf, g.footSplashPrepassSrv, g.footSplashPrepassUav);
+}
+void ReleaseTumbleweedLightBuf() {
+    g.tumbleweedLightBuf.Reset(); g.tumbleweedLightSrv.Reset(); g.tumbleweedLightUav.Reset();
+}
+bool EnsureTumbleweedLightBuf() {
+    if (g.tumbleweedLightBuf && g.tumbleweedLightSrv && g.tumbleweedLightUav) return true;
+    return CreateStructuredRwBuffer(kTumbleweedMax, 16u,
+                                    g.tumbleweedLightBuf, g.tumbleweedLightSrv, g.tumbleweedLightUav);
+}
+void ReleasePrepassBuffers() {
+    ReleaseWeatherPrepass();
+    ReleaseSplashPrepass();
+    ReleaseFootSplashPrepass();
+    ReleaseTumbleweedLightBuf();
 }
 bool AtmosphereEdgeTarget(UINT width,UINT height) {
     if(g.atmosphereEdges){
@@ -420,10 +633,7 @@ bool ExactWalkTargets(UINT width,UINT height) {
     }
     return true;
 }
-bool VolumeTarget(UINT width, UINT height) {
-    if (g.volume && g.volumeBlur && g.skyVolume && g.skyVolumeBlur && g.volumeGeometry && g.volumeHistory[0] &&
-        g.volumeWidth == width && g.volumeHeight == height)
-        return true;
+void ReleaseVolumeTargets() {
     g.historyValid = false;
     g.slotWritten = false;
     for (int k = 0; k < 2; ++k) {
@@ -439,6 +649,14 @@ bool VolumeTarget(UINT width, UINT height) {
     g.skyVolume.Reset();g.skyVolumeSrv.Reset();g.skyVolumeRtv.Reset();
     g.skyVolumeBlur.Reset();g.skyVolumeBlurSrv.Reset();g.skyVolumeBlurRtv.Reset();
     g.volumeGeometry.Reset();g.volumeGeometrySrv.Reset();g.volumeGeometryRtv.Reset();
+    g.volumeWidth = g.volumeHeight = 0;
+    ReleaseExactWalks();
+}
+bool VolumeTarget(UINT width, UINT height) {
+    if (g.volume && g.volumeBlur && g.skyVolume && g.skyVolumeBlur && g.volumeGeometry && g.volumeHistory[0] &&
+        g.volumeWidth == width && g.volumeHeight == height)
+        return true;
+    ReleaseVolumeTargets();
     D3D11_TEXTURE2D_DESC d{};
     d.Width = width;
     d.Height = height;
@@ -479,65 +697,74 @@ bool VolumeTarget(UINT width, UINT height) {
     g.volumeHeight = height;
     return true;
 }
+bool DepthSrvFormat(DXGI_FORMAT format, DXGI_FORMAT &texFormat, DXGI_FORMAT &srvFormat) {
+    switch (format) {
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R32_TYPELESS:
+        texFormat = DXGI_FORMAT_R32_TYPELESS;
+        srvFormat = DXGI_FORMAT_R32_FLOAT;
+        return true;
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+        texFormat = DXGI_FORMAT_R24G8_TYPELESS;
+        srvFormat = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        return true;
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_R16_TYPELESS:
+        texFormat = DXGI_FORMAT_R16_TYPELESS;
+        srvFormat = DXGI_FORMAT_R16_UNORM;
+        return true;
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+        texFormat = DXGI_FORMAT_R32G8X24_TYPELESS;
+        srvFormat = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        return true;
+    default:
+        return false;
+    }
+}
 // A view of one of the game's own surfaces in the format our copy of it is read with, or null
 // when the surface cannot be sampled. Made for one frame and released with it: nothing here keeps
 // a game surface alive, and nothing is remembered by its address.
 ComPtr<ID3D11ShaderResourceView> DirectSourceView(ID3D11Texture2D *texture, const D3D11_TEXTURE2D_DESC &d,
-                                                  ID3D11ShaderResourceView *copyView) {
+                                                  DXGI_FORMAT viewFormat) {
     ComPtr<ID3D11ShaderResourceView> view;
-    if (!copyView || !(d.BindFlags & D3D11_BIND_SHADER_RESOURCE) || d.MipLevels != 1) return view;
-    D3D11_SHADER_RESOURCE_VIEW_DESC copy{}, sr{};
-    copyView->GetDesc(&copy);
-    sr.Format = copy.Format;
+    if (viewFormat == DXGI_FORMAT_UNKNOWN || !(d.BindFlags & D3D11_BIND_SHADER_RESOURCE) || d.MipLevels != 1) return view;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sr{};
+    sr.Format = viewFormat;
     sr.ViewDimension = d.SampleDesc.Count > 1 ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
     sr.Texture2D.MipLevels = 1;
     if (FAILED(g.device->CreateShaderResourceView(texture, &sr, &view))) view.Reset();
     return view;
 }
-bool DepthTarget(const D3D11_TEXTURE2D_DESC &source) {
-    if (g.sceneDepth && g.sourceDesc.Width == source.Width && g.sourceDesc.Height == source.Height &&
-        g.sourceDesc.Format == source.Format && g.sourceDesc.SampleDesc.Count == source.SampleDesc.Count)
-        return true;
+void ReleaseSceneDepthFallback() {
     g.sceneDepth.Reset();
     g.sceneSrv.Reset();
+    g.sourceDesc = {};
+}
+bool EnsureSceneDepthFallback(const D3D11_TEXTURE2D_DESC &source) {
+    if (g.sceneDepth && g.sceneSrv && g.sourceDesc.Width == source.Width && g.sourceDesc.Height == source.Height &&
+        g.sourceDesc.Format == source.Format && g.sourceDesc.SampleDesc.Count == source.SampleDesc.Count)
+        return true;
+    ReleaseSceneDepthFallback();
+    DXGI_FORMAT texFormat = DXGI_FORMAT_UNKNOWN, srvFormat = DXGI_FORMAT_UNKNOWN;
+    if (!DepthSrvFormat(source.Format, texFormat, srvFormat)) return false;
     auto d = source;
     d.Usage = D3D11_USAGE_DEFAULT;
     d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     d.CPUAccessFlags = 0;
     d.MiscFlags = 0;
-    DXGI_FORMAT format;
-    switch (d.Format) {
-    case DXGI_FORMAT_D32_FLOAT:
-    case DXGI_FORMAT_R32_TYPELESS:
-        d.Format = DXGI_FORMAT_R32_TYPELESS;
-        format = DXGI_FORMAT_R32_FLOAT;
-        break;
-    case DXGI_FORMAT_D24_UNORM_S8_UINT:
-    case DXGI_FORMAT_R24G8_TYPELESS:
-        d.Format = DXGI_FORMAT_R24G8_TYPELESS;
-        format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-        break;
-    case DXGI_FORMAT_D16_UNORM:
-    case DXGI_FORMAT_R16_TYPELESS:
-        d.Format = DXGI_FORMAT_R16_TYPELESS;
-        format = DXGI_FORMAT_R16_UNORM;
-        break;
-    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-        d.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
-        format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-        break;
-    default:
-        return false;
-    }
+    d.Format = texFormat;
     D3D11_SHADER_RESOURCE_VIEW_DESC sr{};
-    sr.Format = format;
+    sr.Format = srvFormat;
     sr.ViewDimension =
         d.SampleDesc.Count > 1 ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
     sr.Texture2D.MipLevels = 1;
     if (FAILED(g.device->CreateTexture2D(&d, nullptr, &g.sceneDepth)) ||
-        FAILED(g.device->CreateShaderResourceView(g.sceneDepth.Get(), &sr, &g.sceneSrv)))
+        FAILED(g.device->CreateShaderResourceView(g.sceneDepth.Get(), &sr, &g.sceneSrv))) {
+        ReleaseSceneDepthFallback();
         return false;
+    }
     g.sourceDesc = source;
     return true;
 }
@@ -554,6 +781,7 @@ void EndDevice() {
     EndGi();
     EndGroundFog();
     EndWindFluid();
+    EndWeatherMaps();
     ReleaseGameTextures();
     ReleaseTumbleweeds();
     ReflectionProbes_Release();
@@ -589,6 +817,7 @@ void BeginDevice(ID3D11Device *device, bool background) {
         return;
     }
     const ULONGLONG initializeStarted=GetTickCount64();
+    Filmmaker::Render::ScopedOwnShaderCreation ownShaders;
     BeginShadowMaps(device);
     BeginAmbientOcclusion(device);
     BeginSunVisibility(device);
@@ -615,22 +844,18 @@ void BeginDevice(ID3D11Device *device, bool background) {
                                              &g.blitPS[cm])))
             return;
     }
-    for (int cm = 0; cm < 2; ++cm) {
-        code.Reset();
-        if (!Compile("WeatherVS", "vs_5_0", 0, code, cm) ||
-            SetupFailed(__LINE__, device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
-                                              &g.weatherVS[cm])))
-            return;
-    }
+    code.Reset();
+    if (!Compile("WeatherVS", "vs_5_0", 0, code) ||
+        SetupFailed(__LINE__, device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+                                          &g.weatherVS)))
+        return;
     code.Reset();
     if (!Compile("StormVS", "vs_5_0", 0, code) ||
         SetupFailed(__LINE__, device->CreateVertexShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&g.stormVS)))return;
-    for (int sms = 0; sms < 2; ++sms) {
-        code.Reset();
-        if (!Compile("SplashVS", "vs_5_0", sms, code) ||
-            SetupFailed(__LINE__, device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g.splashVS[sms])))
-            return;
-    }
+    code.Reset();
+    if (!Compile("SplashVS", "vs_5_0", 0, code) ||
+        SetupFailed(__LINE__, device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g.splashVS)))
+        return;
     code.Reset();
     if (!Compile("FootSplashVS", "vs_5_0", 0, code) ||
         SetupFailed(__LINE__, device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g.footSplashVS)))
@@ -651,28 +876,83 @@ void BeginDevice(ID3D11Device *device, bool background) {
     if (SetupFailed(__LINE__, 
             device->CreateInputLayout(layout, 3, code->GetBufferPointer(), code->GetBufferSize(), &g.layout)))
         return;
-    for (int ms = 0; ms < 2; ++ms)
-        for (int cm = 0; cm < 2; ++cm) {
-            ComPtr<ID3D11PixelShader> *outputs[] = {&g.atmospherePS[ms + cm * 2], &g.atmospherePixelPS[ms + cm * 2], &g.meshPS[ms + cm * 2], &g.materialMeshPS[ms + cm * 2],
-                                                    &g.weatherPS[ms + cm * 2], &g.volumePS[ms + cm * 2],
-                                                    &g.alyxVolumePS[ms + cm * 2], &g.alyxSkyVolumePS[ms + cm * 2], &g.alyxExactWalkPS[ms + cm * 2],
-                                                    &g.compositePS[ms + cm * 2], &g.stormPS[ms + cm * 2], &g.splashPS[ms + cm * 2], &g.veilPS[ms + cm * 2],
-                                                    &g.volumeBlurPS[ms + cm * 2],&g.skyVolumePS[ms + cm * 2],&g.compositePixelPS[ms + cm * 2],
-                                                    &g.volumeTemporalPS[ms + cm * 2],&g.exactListPS[ms + cm * 2],&g.exactWalkPS[ms + cm * 2],
-                                                    &g.alyxCompositePS[ms + cm * 2],&g.alyxCompositePixelPS[ms + cm * 2]};
-            static_assert(sizeof(outputs) / sizeof(outputs[0]) == EnvironmentPixelShaderCount,
-                          "Every environment pixel shader needs an output");
-            for (size_t k = 0; k < EnvironmentPixelShaderCount; ++k) {
-                code.Reset();
-                if (!Compile(EnvironmentPixelShaderEntries[k], "ps_5_0", ms, code, cm) ||
-                    SetupFailed(__LINE__, device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
-                                                     outputs[k]->GetAddressOf())))
-                    return;
-            }
+    constexpr std::pair<int, int> kReachableMsaa[] = {{0, 0}, {1, 0}, {1, 1}};
+    for (const auto [ms, cm] : kReachableMsaa) {
+        const int slot = ms + cm * 2;
+        ComPtr<ID3D11PixelShader> *outputs[] = {
+            &g.atmosphereDebugPS[slot], &g.atmosphereBasePS[slot], &g.atmosphereSnowPS[slot], &g.atmosphereWetPS[slot],
+            &g.tumbleweedMeshPS[slot], &g.meshDryPS[slot], &g.meshWetPS[slot], &g.meshSnowPS[slot], &g.meshWetOverlayPS[slot],
+            &g.weatherPS[slot], &g.volumeGeometryPS[slot], &g.volumeGustPS[slot], &g.exactListV2PS[slot],
+            &g.compositeFastPS[slot], &g.stormPS[slot], &g.splashPS[slot], &g.veilPS[slot]};
+        static_assert(sizeof(outputs) / sizeof(outputs[0]) == EnvironmentMultiVariantPixelCount,
+                      "Every multi-variant environment pixel shader needs an output");
+        for (size_t k = 0; k < EnvironmentMultiVariantPixelCount; ++k) {
+            code.Reset();
+            if (!Compile(EnvironmentMultiVariantPixelEntries[k], "ps_5_0", ms, code, cm) ||
+                SetupFailed(__LINE__, device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+                                                 outputs[k]->GetAddressOf())))
+                return;
         }
+    }
+    auto createRequiredPs = [&](const char *entry, int ms, int cm, ComPtr<ID3D11PixelShader> &out) -> bool {
+        code.Reset();
+        return Compile(entry, "ps_5_0", ms, code, cm) &&
+               !SetupFailed(__LINE__, device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &out));
+    };
+    if (!createRequiredPs("AtmosphereBasePixelPS", 1, 1, g.atmosphereBasePixelPS) ||
+        !createRequiredPs("AtmosphereSnowPixelPS", 1, 1, g.atmosphereSnowPixelPS) ||
+        !createRequiredPs("AtmosphereWetPixelPS", 1, 1, g.atmosphereWetPixelPS) ||
+        !createRequiredPs("CompositeFastPixelPS", 1, 1, g.compositeFastPixelPS) ||
+        !createRequiredPs("SkyVolumeCopyPS", 0, 0, g.skyVolumeCopyPS) ||
+        !createRequiredPs("VolumeGroundFogPS", 0, 0, g.volumeGroundFogPS) ||
+        !createRequiredPs("VolumeGustFroxelPS", 0, 0, g.volumeGustFroxelPS) ||
+        !createRequiredPs("VolumeHeightFogPS", 0, 0, g.volumeHeightFogPS) ||
+        !createRequiredPs("AlyxVolumeHeightFogPS", 0, 0, g.alyxVolumeHeightFogPS) ||
+        !createRequiredPs("VolumeCloudsPS", 0, 0, g.volumeCloudsPS) ||
+        !createRequiredPs("VolumeBlurPS", 0, 0, g.volumeBlurPS) ||
+        !createRequiredPs("VolumeTemporalPS", 0, 0, g.volumeTemporalPS) ||
+        !createRequiredPs("SnowSurfacePS", 0, 0, g.snowSurfacePS))
+        return;
     code.Reset();
     if(!Compile("AtmosphereEdgePS","ps_5_0",1,code,1)||
        SetupFailed(__LINE__, device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&g.atmosphereEdgePS)))return;
+    for (const auto [ms, cm] : kReachableMsaa) {
+        const int slot = ms + cm * 2;
+        code.Reset();
+        if (!Compile("WeatherPrepassCS", "cs_5_0", ms, code, cm) ||
+            SetupFailed(__LINE__, device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g.weatherPrepassCS[slot])))
+            return;
+        code.Reset();
+        if (!Compile("TumbleweedLightCS", "cs_5_0", ms, code, cm) ||
+            SetupFailed(__LINE__, device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g.tumbleweedLightCS[slot])))
+            return;
+    }
+    for (int sms = 0; sms < 2; ++sms) {
+        code.Reset();
+        if (!Compile("SplashCompactPrepassCS", "cs_5_0", sms, code, 0) ||
+            SetupFailed(__LINE__, device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g.splashCompactPrepassCS[sms])))
+            return;
+    }
+    code.Reset();
+    if (CompileOptional("BlitPixelPS", "ps_5_0", 0, code, 1))
+        device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g.blitPixelPS);
+    for (int cm = 0; cm < 2; ++cm) {
+        code.Reset();
+        if (CompileOptional("GradePS", "ps_5_0", 0, code, cm))
+            device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g.gradePS[cm]);
+    }
+    for (const auto [ms, cm] : kReachableMsaa) {
+        const int slot = ms + cm * 2;
+        code.Reset();
+        if (CompileOptional("GustFroxelCS", "cs_5_0", ms, code, cm))
+            device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g.gustFroxelCS[slot]);
+    }
+    code.Reset();
+    if (CompileOptional("RainMapCS", "cs_5_0", 0, code, 0))
+        device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g.rainMapCS);
+    code.Reset();
+    if (CompileOptional("FootSplashPrepassCS", "cs_5_0", 0, code, 0))
+        device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g.footSplashPrepassCS);
     if (!Buffer(sizeof(Constants), D3D11_BIND_CONSTANT_BUFFER, g.constants) ||
         !Buffer(sizeof(ObjectConstants), D3D11_BIND_CONSTANT_BUFFER, g.objectConstants))
         return;
@@ -680,6 +960,16 @@ void BeginDevice(ID3D11Device *device, bool background) {
     materialSampler.AddressU=materialSampler.AddressV=materialSampler.AddressW=D3D11_TEXTURE_ADDRESS_WRAP;
     materialSampler.MaxAnisotropy=8;materialSampler.MaxLOD=D3D11_FLOAT32_MAX;
     if(SetupFailed(__LINE__, device->CreateSamplerState(&materialSampler,&g.materialSampler)))return;
+    D3D11_SAMPLER_DESC shelterCmp{};
+    shelterCmp.Filter=D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+    shelterCmp.AddressU=shelterCmp.AddressV=shelterCmp.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
+    shelterCmp.ComparisonFunc=D3D11_COMPARISON_LESS_EQUAL;shelterCmp.MaxLOD=D3D11_FLOAT32_MAX;
+    if(SetupFailed(__LINE__, device->CreateSamplerState(&shelterCmp,&g.shelterCmpSampler)))return;
+    D3D11_SAMPLER_DESC coverLin{};
+    coverLin.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    coverLin.AddressU=coverLin.AddressV=coverLin.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
+    coverLin.MaxLOD=D3D11_FLOAT32_MAX;
+    if(SetupFailed(__LINE__, device->CreateSamplerState(&coverLin,&g.coverLinearSampler)))return;
     D3D11_RASTERIZER_DESC r{};
     r.FillMode = D3D11_FILL_SOLID;
     r.CullMode = D3D11_CULL_NONE;
@@ -695,6 +985,10 @@ void BeginDevice(ID3D11Device *device, bool background) {
         return;
     d.DepthFunc = D3D11_COMPARISON_GREATER_EQUAL;
     if (SetupFailed(__LINE__, device->CreateDepthStencilState(&d, &g.depth[1])))
+        return;
+    d.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    d.DepthFunc = D3D11_COMPARISON_EQUAL;
+    if (SetupFailed(__LINE__, device->CreateDepthStencilState(&d, &g.depthEqual)))
         return;
     d.DepthEnable = FALSE;
     d.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
@@ -713,9 +1007,23 @@ void BeginDevice(ID3D11Device *device, bool background) {
     b.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
     if (SetupFailed(__LINE__, device->CreateBlendState(&b, &g.alpha)))
         return;
+    D3D11_BLEND_DESC ub{};
+    ub.RenderTarget[0].BlendEnable = TRUE;
+    ub.RenderTarget[0].SrcBlend = D3D11_BLEND_DEST_ALPHA;
+    ub.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+    ub.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    ub.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    ub.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_SRC_ALPHA;
+    ub.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    ub.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (SetupFailed(__LINE__, device->CreateBlendState(&ub, &g.underBlend)))
+        return;
     g.ready = true;
     rendererReady.store(true, std::memory_order_release);
     gHdr = g; // share immutable shaders/states; HDR and display allocate independent frame surfaces.
+    // Release compiled bytecode blobs once D3D11 shader objects exist; disk/bundle cache serves reloads.
+    preparedShaders.clear();
+    preparedShaders.shrink_to_fit();
     SetRenderStatus("Ready");
     MvmDebugLog_LinefAlways("environment.shader", "device ready ms=%llu",GetTickCount64()-initializeStarted);
 }
@@ -741,8 +1049,8 @@ void SetSmokeDebugView(bool on) { g_smokeDebug = on; }
 bool SmokeDebugView() { return g_smokeDebug; }
 void SetShadowCascadeView(bool on) { g_shadowCascadeDebug = on; }
 bool ShadowCascadeView() { return g_shadowCascadeDebug; }
-void SetRainExposureView(bool on) { g_rainExposureDebug = on; }
-bool RainExposureView() { return g_rainExposureDebug; }
+void SetRainExposureView(int view) { g_rainExposureDebug = view; }
+int RainExposureView() { return g_rainExposureDebug; }
 void SetFootView(bool on) { g_footDebug = on; }
 bool FootView() { return g_footDebug; }
 void SetSmokeAbsorbance(ID3D11ShaderResourceView *view, unsigned width, unsigned height) {
@@ -774,13 +1082,16 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
             MvmDebugLog_LinefAlways("environment.idle", "released renderer resources after %u inactive frames", kIdleReleaseFrames);
         }
         g.materialImages.clear();gHdr.materialImages.clear();
+        g.meshes.clear();gHdr.meshes.clear();
+        g.dynamicMeshes.clear();gHdr.dynamicMeshes.clear();
+        EndFootprints();
         return false;
     }
     RenderPrivateTextureScope privateTextures;
     Frame lightingFrame;
     if(input.nativeLightingPass){
         lightingFrame=input;Climate neutral;
-        for(int i=0;i<ClimateCount;++i)if(std::string(ClimateSpecs()[i].page)=="lighting")neutral.values[i]=input.scene.climate.values[i];
+        for(int i=0;i<ClimateCount;++i)if(std::strcmp(ClimateSpecs()[i].page,"lighting")==0)neutral.values[i]=input.scene.climate.values[i];
         for(auto field:{CL_enabled,CL_sunAzimuth,CL_sunElevation,CL_sunPower,CL_shadowRange})neutral[field]=input.scene.climate[field];
         lightingFrame.scene.climate=neutral;lightingFrame.scene.exposure=1;lightingFrame.scene.tint={1,1,1};lightingFrame.scene.weather.type=0;
     }
@@ -792,7 +1103,7 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
     Frame stormFrame;
     const auto storm = EvaluateStorm(baseFrame.scene.climate, baseFrame.time);
     bool stormLighting = false;
-    if (baseFrame.scene.climate[CL_storm] > .5f && baseFrame.scene.climate[CL_enabled] > .5f) {
+    if (storm.flash > 0.f && baseFrame.scene.climate[CL_storm] > .5f && baseFrame.scene.climate[CL_enabled] > .5f) {
         stormFrame = baseFrame;
         stormLighting = AddStormLight(stormFrame, storm);
     }
@@ -902,10 +1213,6 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
         return false;
     }
     bool reversed = Transform(f.projection, {0, 0, -10000000}).z < .5f;
-    if (!ColorTarget(td, displayFormat) || !DepthTarget(dd)) {
-        SetRenderStatus("Could not allocate scene/depth surfaces");
-        return false;
-    }
     const auto climate = EffectiveClimate(f.scene.climate);
     // What a gust blows along the ground is a layer of the fog volume (GustVolumeMarch).
     const auto &weatherNow = f.scene.weather;
@@ -919,13 +1226,145 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
     const int quality = f.exporting ? 2 : 1;
     // Live preview marches the clouds/fog at quarter resolution; renders keep half.
     const UINT divider = f.exporting ? 1 : 4;
-    if (volumes && !VolumeTarget((td.Width + divider - 1) / divider, (td.Height + divider - 1) / divider)) {
-        SetRenderStatus("Could not allocate volumetric surface");
-        return false;
+    // Step rolling tumbleweeds on demo time and include their bundled GLB mesh/textures in the GPU cache.
+    const TumbleweedFrame tumbleweedFrame = !f.nativeLightingPass ? PrepareTumbleweeds(f, climate, c.vp) : TumbleweedFrame{};
+    bool hasProps = false;
+    bool hasLights = false;
+    for (const auto &o : f.scene.objects) {
+        if (!o.enabled) continue;
+        if (o.IsLight()) hasLights = true;
+        else if (!f.nativeLightingPass && o.mesh && o.cameraVisible) hasProps = true;
     }
+    const bool hasTumbleweeds = !f.nativeLightingPass && tumbleweedFrame.mesh && !tumbleweedFrame.items.empty();
+    const bool needPropDepth = hasProps || hasTumbleweeds;
+    const bool needMarks = climate[CL_snow] > 0.f || climate[CL_sand] > 0.f;
+    const bool needSteps = needMarks || climate[CL_wet] > 0.f || climate[CL_puddles] > 0.f ||
+                           (weatherNow.type >= 1 && weatherNow.type <= 2 && weatherNow.count > 0) || g_footDebug;
     c.climate.fill(0.f);
     for (int i = 0; i < kShaderClimateCount; ++i)
         c.climate[i] = climate.values[i];
+    c.climateClock = {float(std::fmod(f.time, 100000.0)),
+                      float(std::fmod(f.time * climate[CL_windSpeed], 10000000.0)), 0, 0};
+    const int cm = td.SampleDesc.Count > 1 ? 1 : 0;
+    const bool lookOnly = !f.nativeLightingPass && !f.nativeLightingApplied && !f.proof.enabled && !f.relight.enabled &&
+                          !volumes && climate[CL_sky] <= 0.f && climate[CL_snow] <= 0.f && climate[CL_sand] <= 0.f &&
+                          climate[CL_wet] <= 0.f && climate[CL_puddles] <= 0.f && climate[CL_relight] <= 0.f &&
+                          climate[CL_sunRelight] <= 0.f && !(climate[CL_worldGi] >= .5f && climate[CL_bounce] > 0.f) &&
+                          !hasLights && !needPropDepth && weatherNow.type == 0 && storm.flash <= 0.f && !needSteps &&
+                          !g_smokeDebug && !g_shadowCascadeDebug && !g_rainExposureDebug && !g_footDebug &&
+                          !GroundFogOverlay() && !WindFluidOverlay() && g.gradePS[cm];
+    if (lookOnly) {
+        ReflectionProbes_Want(false);
+        EndFootprints();
+        ReleaseWorkingTarget();
+        ReleasePropDepthTarget();
+        ReleaseSceneDepthFallback();
+        ReleaseAtmosphereEdges();
+        ReleasePrepassBuffers();
+        if (++g.nonVolumeFrames >= 60) {
+            ReleaseVolumeTargets();
+            g.nonVolumeFrames = 60;
+        }
+        if (++g.nonPingPongFrames >= 60) {
+            ReleaseColorTarget();
+            g.nonPingPongFrames = 60;
+        }
+        g.meshes.clear();
+        g.dynamicMeshes.clear();
+        g.materialImages.clear();
+        if (!EnsureSourceColorFallback(td, displayFormat)) {
+            SetRenderStatus("Could not allocate scene/depth surfaces");
+            return false;
+        }
+        auto ctx = g.context.Get();
+        ctx->ClearState();
+        PrepareGroundFog(ctx, f, climate, false);
+        PrepareWindFluid(ctx, f, climate, false);
+        ctx->ClearState();
+        const DepthExtent worldDepth = UsedDepthExtent(dd.Width, dd.Height, g_worldViewport);
+        c.dimensions = {float(td.Width), float(td.Height), worldDepth.width, worldDepth.height};
+        c.tint = Pack(f.scene.tint, f.scene.exposure);
+        c.relightSky.w = f.nativeCompressedHdr ? 1.f : 0.f;
+        ctx->CopyResource(g.sourceColor.Get(), targetTexture.Get());
+        ctx->UpdateSubresource(g.constants.Get(), 0, nullptr, &c, 0, 0);
+        ID3D11Buffer *cb = g.constants.Get();
+        ctx->PSSetConstantBuffers(0, 1, &cb);
+        D3D11_VIEWPORT viewport{0, 0, float(td.Width), float(td.Height), 0, 1};
+        ctx->RSSetViewports(1, &viewport);
+        ctx->RSSetState(g.raster.Get());
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        float blend[] = {0, 0, 0, 0};
+        ctx->OMSetBlendState(g.opaque.Get(), blend, 0xffffffff);
+        ctx->OMSetDepthStencilState(g.noDepth.Get(), 0);
+        ctx->IASetInputLayout(nullptr);
+        ctx->VSSetShader(g.screenVS.Get(), nullptr, 0);
+        ctx->PSSetShader(g.gradePS[cm].Get(), nullptr, 0);
+        ID3D11ShaderResourceView *srcSrv = g.sourceColorSrv.Get();
+        ctx->PSSetShaderResources(3, 1, &srcSrv);
+        ctx->OMSetRenderTargets(1, &displayTarget, nullptr);
+        {GPU_PASS_SCOPE(ctx, "composite: grade fast-path"); ctx->Draw(3, 0);}
+        ctx->ClearState();
+        ComPtr<ID3D11CommandList> commands;
+        if (FAILED(ctx->FinishCommandList(FALSE, &commands))) {
+            SetRenderStatus("Could not submit environment frame");
+            return false;
+        }
+        {GPU_PASS_SCOPE(immediate, "environment composite (total)");
+         immediate->ExecuteCommandList(commands.Get(), TRUE);}
+        SetRenderStatus("Rendering", true);
+        if (Relight::LightEditorActive() && target) {
+            ComPtr<ID3D11Resource> resource; target->GetResource(&resource); ComPtr<ID3D11Texture2D> texture;
+            if (resource && SUCCEEDED(resource.As(&texture))) {
+                D3D11_TEXTURE2D_DESC desc{}; texture->GetDesc(&desc);
+                Relight::DrawLightMarkers(immediate, target, input.worldToClip.data(), input.camera, float(desc.Width), float(desc.Height));
+            }
+        }
+        return true;
+    }
+    const bool earlyAtmoDebug = g_shadowCascadeDebug || g_rainExposureDebug > 0 || (f.relight.enabled && f.relight.view > 0);
+    const int twCountEarly = (std::min)(int(tumbleweedFrame.items.size()), kTumbleweedMax);
+    const bool earlyAtmoSnow = !earlyAtmoDebug && ((std::max)(climate[CL_snow], climate[CL_sand]) > 0.f || twCountEarly > 0);
+    const bool earlyAtmoWet = !earlyAtmoDebug && (climate[CL_wet] > 0.f || climate[CL_puddles] > 0.f ||
+                                                  (weatherNow.type == 1 && weatherNow.count > 0) ||
+                                                  (climate[CL_snow] > 0.f && climate[CL_snow] >= climate[CL_sand]));
+    const bool needAtmoPingPong = earlyAtmoSnow || earlyAtmoWet;
+    const bool needMeshPingPong = hasProps && ((std::max)(climate[CL_snow], climate[CL_sand]) > 0.f) &&
+                                  (climate[CL_wet] > 0.f || climate[CL_puddles] > 0.f ||
+                                   (climate[CL_snow] > 0.f && climate[CL_snow] >= climate[CL_sand]));
+    const DXGI_FORMAT internalColorFormat = InternalColorFormat(displayFormat, needAtmoPingPong || needMeshPingPong);
+    if (!EnsureWorkingTarget(td, internalColorFormat)) {
+        SetRenderStatus("Could not allocate scene/depth surfaces");
+        return false;
+    }
+    const bool needPingPong = volumes || needAtmoPingPong || needMeshPingPong;
+    if (needPingPong) {
+        g.nonPingPongFrames = 0;
+        if (!EnsureColorTarget(td, internalColorFormat)) {
+            SetRenderStatus("Could not allocate volumetric surface");
+            return false;
+        }
+    } else if (++g.nonPingPongFrames >= 60) {
+        ReleaseColorTarget();
+        g.nonPingPongFrames = 60;
+    }
+    if (volumes) {
+        g.nonVolumeFrames = 0;
+        if (!VolumeTarget((td.Width + divider - 1) / divider, (td.Height + divider - 1) / divider)) {
+            SetRenderStatus("Could not allocate volumetric surface");
+            return false;
+        }
+    } else if (++g.nonVolumeFrames >= 60) {
+        ReleaseVolumeTargets();
+        g.nonVolumeFrames = 60;
+    }
+    if (needPropDepth) {
+        if (!EnsurePropDepthTarget(td)) {
+            SetRenderStatus("Could not allocate prop depth surface");
+            return false;
+        }
+    } else {
+        ReleasePropDepthTarget();
+    }
     if (weatherNow.type == 3 || weatherNow.type == 7) {
         // Give airborne ash and blown sand a little more opacity at typical settings. The slider
         // still covers the full range from no particles to the existing maximum.
@@ -937,8 +1376,6 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
         c.stormPoints[i] = Pack(storm.points[i], storm.width[i]);
         c.stormLinks[i] = {float(storm.parent[i]), storm.gain[i], 0, 0};
     }
-    c.climateClock = {float(std::fmod(f.time, 100000.0)),
-                      float(std::fmod(f.time * climate[CL_windSpeed], 10000000.0)), 0, 0};
     c.volumeDimensions = {float(g.volumeWidth), float(g.volumeHeight),
                           float(ClimateSteps(climate, f.exporting)), f.hdr ? 1.f : 0.f};
     // The live view blends the volume over frames (VolumeTemporalPS); a render marches every frame
@@ -964,8 +1401,6 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
         c.previousCamera = Pack(g.historyCamera);
         c.temporalInfo = {usable ? 1.f : 0.f, temporal ? float(std::fmod(g.temporalFrame * 0.6180339887, 1.0)) : 0.f, .12f, 0};
     }
-    // Step rolling tumbleweeds on demo time and include their bundled GLB mesh/textures in the GPU cache.
-    const TumbleweedFrame tumbleweedFrame = !f.nativeLightingPass ? PrepareTumbleweeds(f, climate, c.vp) : TumbleweedFrame{};
     // Resolve all GPU meshes before recording any commands. Failure leaves the original image.
     std::set<MaterialImageKey> usedImages;
     for(const auto &o:f.scene.objects)if(o.enabled&&!o.IsLight()&&o.cameraVisible&&o.material.enabled){
@@ -985,6 +1420,7 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
         }
     for(auto it=g.materialImages.begin();it!=g.materialImages.end();)if(!usedImages.count(it->first))it=g.materialImages.erase(it);else ++it;
     std::set<const Mesh *> used;
+    std::set<int> usedDynamic;
     auto ensureGpuMesh = [&](const std::shared_ptr<const Mesh> &source) -> bool {
         if (!source || source->vertices.empty()) return true;
         used.insert(source.get());
@@ -997,9 +1433,27 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
         g.meshes.emplace(source.get(), std::move(mesh));
         return true;
     };
+    auto ensureDynamicMesh = [&](int id, const std::shared_ptr<const Mesh> &source) -> bool {
+        if (!source || source->vertices.empty()) return true;
+        usedDynamic.insert(id);
+        const size_t bytes = source->vertices.size() * sizeof(Vertex);
+        auto &dm = g.dynamicMeshes[id];
+        if (dm.buffer && dm.capacity >= bytes) return true;
+        dm.buffer.Reset();
+        dm.capacity = 0;
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = UINT(bytes);
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(g.device->CreateBuffer(&bd, nullptr, &dm.buffer))) return false;
+        dm.capacity = bytes;
+        return true;
+    };
     for (auto &o : f.scene.objects)
         if (o.enabled && !o.IsLight() && o.mesh) {
-            if (!ensureGpuMesh(o.mesh)) {
+            const bool ok = (o.mesh->rig && !o.clip.empty()) ? ensureDynamicMesh(o.id, o.mesh) : ensureGpuMesh(o.mesh);
+            if (!ok) {
                 SetRenderStatus("Could not upload prop mesh");
                 return false;
             }
@@ -1011,6 +1465,12 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
     for (auto it = g.meshes.begin(); it != g.meshes.end();) {
         if (!used.count(it->first))
             it = g.meshes.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = g.dynamicMeshes.begin(); it != g.dynamicMeshes.end();) {
+        if (!usedDynamic.count(it->first))
+            it = g.dynamicMeshes.erase(it);
         else
             ++it;
     }
@@ -1073,7 +1533,9 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
     // Set by the caller before every Render (the HDR grab renders twice per frame). The command
     // list below holds its own reference to the view.
     ID3D11ShaderResourceView *smokeView = g_smokeView;
-    c.smokeInfo = {smokeView ? 1.f : 0.f, float(g_smokeWidth), float(g_smokeHeight), g_smokeDebug ? 1.f : 0.f};
+    // yz: the part of it CS2 drew into, the same share as of the depth (below 100% render scale, the top left).
+    c.smokeInfo = {smokeView ? 1.f : 0.f, std::floor(g_smokeWidth * worldDepth.width / dd.Width + .5f),
+                   std::floor(g_smokeHeight * worldDepth.height / dd.Height + .5f), g_smokeDebug ? 1.f : 0.f};
     {
         int n = 0;
         for (const auto &s : f.smokes) {
@@ -1226,20 +1688,24 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
     if (coating) {GPU_PASS_SCOPE(ctx, "composite: player mask");
      playerMask = PreparePlayerMask(ctx, c.vp, td.Width, td.Height, reversed);}
     c.coatingActorCount.y = playerMask ? 1.f : 0.f;
-    // Footprints: followed whenever snow, sand or wet ground is on, so marks are there the moment
-    // any of them is looked at.
+    // Footprints: followed whenever snow, sand, wet ground, rain or footview is on; the 2048x2048
+    // mark image is allocated only when snow or sand actually lies (needMarks).
     ID3D11ShaderResourceView* footprints=nullptr;
+    ID3D11ShaderResourceView* footOccupancy=nullptr;
     int footStepCount=0;
     c.footInfo={0,0,0,0};
     for(auto& step:c.footSteps)step={0,0,0,-1e9f};
     for(auto& foot:c.footLive)foot={0,0,0,-1e9f};
-    if(climate[CL_snow]>0||climate[CL_sand]>0||climate[CL_wet]>0||climate[CL_puddles]>0||(f.scene.weather.type>=1&&f.scene.weather.type<=2&&f.scene.weather.count>0)){
+    if(needSteps){
         ComPtr<ID3D11Device> footDevice;ctx->GetDevice(&footDevice);
-        const auto marks=PrepareFootprints(footDevice.Get(),ctx,f,c.climateClock.x);
-        footprints=marks.view;c.footInfo.x=marks.view?1.f:0.f;footStepCount=marks.stepCount;
+        const auto marks=PrepareFootprints(footDevice.Get(),ctx,f,c.climateClock.x,needMarks||f.snowSurfacesLit);
+        footprints=marks.view;footOccupancy=marks.occupancyView;footStepCount=marks.stepCount;
+        c.footInfo={marks.view?1.f:0.f,g_footDebug?1.f:0.f,(marks.stepCount>0||g_footDebug)?1.f:0.f,marks.occupancyView?1.f:0.f};
         for(int i=0;i<marks.stepCount&&i<32;++i)c.footSteps[i]={marks.steps[i][0],marks.steps[i][1],marks.steps[i][2],marks.steps[i][3]};
         for(int i=0;i<32;++i){float *row=&c.footImpact[i/4].x;row[i%4]=marks.impact[i];}
-        if(g_footDebug){c.footInfo.y=1;for(int i=0;i<marks.feetCount&&i<24;++i)c.footLive[i]={marks.feet[i][0],marks.feet[i][1],marks.feet[i][2],marks.feet[i][3]};}
+        if(g_footDebug){for(int i=0;i<marks.feetCount&&i<24;++i)c.footLive[i]={marks.feet[i][0],marks.feet[i][1],marks.feet[i][2],marks.feet[i][3]};}
+    } else if(!f.snowSurfacesLit) {
+        EndFootprints();
     }
     ctx->ClearState();
     {GPU_PASS_SCOPE(ctx, "composite: world GI");PrepareGi(ctx, f);}
@@ -1263,13 +1729,41 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
         c.windFluidWindow = {wind.originX, wind.originY, wind.perUnitX, wind.perUnitY};
         ctx->ClearState();
     }
-    // The map's own sky colour lights the fogs while the Environment sky is off.
-    c.fogAmbient = Pack(FogAmbientFromMapSky(f.relight.skyColor, !f.relight.map.empty()), 0);
+    // Precompute frame-constant sky ambient for fogs and clouds once on CPU (replaces per-pixel SkyScatter marches).
+    {
+        Vec3 fogAmb = FogAmbientFromMapSky(f.relight.skyColor, !f.relight.map.empty());
+        const float elevT = std::clamp(climate[CL_sunElevation] / 30.f, 0.f, 1.f);
+        Vec3 cloudSky = Vec3{.10f, .14f, .22f} * (1.f - elevT) + Vec3{.32f, .39f, .5f} * elevT;
+        if (volumes && climate[CL_sky] > 0.f) {
+            auto cpuSkyColor = [&](Vec3 ray) {
+                Vec3 col = ClimateSkyRadiance(climate, ray, 8, 4);
+                if (storm.flash > 0.f) {
+                    const Vec3 fd = Normalize(storm.source - f.camera + Vec3{0, 0, 1e-4f});
+                    const float gain = storm.flash * .16f * std::pow(std::clamp(Dot(ray, fd) * .5f + .5f, 0.f, 1.f), 6.f);
+                    col = col + Vec3{.55f * gain, .7f * gain, 1.f * gain};
+                }
+                return Vec3{(std::max)(col.x, 0.f), (std::max)(col.y, 0.f), (std::max)(col.z, 0.f)};
+            };
+            const Vec3 zenith = cpuSkyColor({0, 0, 1});
+            auto skyAvg = [&](Vec3 sunDir) {
+                const float lenXY = std::hypot(sunDir.x, sunDir.y);
+                const Vec3 away = lenXY > 1e-3f ? Normalize({-sunDir.x / lenXY, -sunDir.y / lenXY, .2f}) : Normalize({1.f, 0.f, .2f});
+                return (zenith + cpuSkyColor(away)) * .5f;
+            };
+            const Vec3 trueSun = ClimateTrueSunDirection(climate);
+            cloudSky = skyAvg(trueSun);
+            const Vec3 fogSky = ClimateMoonKey(climate) ? skyAvg(ClimateMoonDirection(climate)) : cloudSky;
+            const float wSky = std::clamp(climate[CL_sky], 0.f, 1.f);
+            fogAmb = fogAmb * (1.f - wSky) + (fogSky * .9f) * wSky;
+        }
+        c.fogAmbient = Pack(fogAmb, 0.f);
+        c.cloudSkyLight = Pack(cloudSky, 0.f);
+    }
     // Particles have no depth: what they did to the frame and where they are says how much fog is in
     // front of them. w: the mask is bound.
     // The ground coatings need it as well: they are painted over the frame and must leave effects be.
     if (climate[CL_fogDensity] > 0 || climate[CL_groundFog] > 0 || climate[CL_snow] > 0 || climate[CL_sand] > 0 || climate[CL_wet] > 0 || climate[CL_puddles] > 0 || gustVolume) {
-        c.fogAmbient.w = PrepareFogFrontMask(ctx, td.Width, td.Height) ? 1.f : 0.f;
+        c.fogAmbient.w = PrepareFogFrontMask(ctx, td.Width, td.Height, worldDepth.width / dd.Width, worldDepth.height / dd.Height, volumes) ? 1.f : 0.f;
         const int anchors = (std::min)(int(f.fogEffects.size()), kFogEffectAnchors);
         for (int i = 0; i < anchors; ++i) {
             const auto &a = f.fogEffects[i];
@@ -1279,6 +1773,11 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
     }
     if (measure) ctx->End(g.timingStages[0].Get());
     BindShadowMaps(ctx);
+    {
+        ID3D11SamplerState *coverSamplers[] = {g.shelterCmpSampler.Get(), g.coverLinearSampler.Get()};
+        ctx->PSSetSamplers(11, 2, coverSamplers);
+        ctx->VSSetSamplers(11, 2, coverSamplers);
+    }
     BindGi(ctx);
     BindPlayerMask(ctx);
     {
@@ -1304,15 +1803,31 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
             c.reflectionIndex[i] = {probes.index[i * 4], probes.index[i * 4 + 1], probes.index[i * 4 + 2], probes.index[i * 4 + 3]};
     }
     {ID3D11ShaderResourceView* marks=footprints;ctx->PSSetShaderResources(41,1,&marks);
+     ID3D11ShaderResourceView* occ=footOccupancy;ctx->PSSetShaderResources(61,1,&occ);
      // The marks wrap around the window, and are read smoothed (footSampler).
      auto wrap=g.materialSampler.Get();ctx->PSSetSamplers(7,1,&wrap);}
     // The frame and its depth as the game left them. Every pass below draws into our own targets
     // and the game's colour is written only by the final blit, after these views are unbound, so
     // surfaces that can be sampled are read in place; the others are copied as before.
+    DXGI_FORMAT depthTexFmt = DXGI_FORMAT_UNKNOWN, depthSrvFmt = DXGI_FORMAT_UNKNOWN;
+    if (!DepthSrvFormat(dd.Format, depthTexFmt, depthSrvFmt)) {
+        SetRenderStatus("Unsupported scene depth format");
+        return false;
+    }
     ComPtr<ID3D11ShaderResourceView> directDepth, directColor;
     if (SourceDirectRead.load(std::memory_order_relaxed)) {
-        directDepth = DirectSourceView(depthTexture.Get(), dd, g.sceneSrv.Get());
-        directColor = DirectSourceView(targetTexture.Get(), td, g.sourceColorSrv.Get());
+        directDepth = DirectSourceView(depthTexture.Get(), dd, depthSrvFmt);
+        directColor = DirectSourceView(targetTexture.Get(), td, displayFormat);
+    }
+    if (directDepth) ReleaseSceneDepthFallback();
+    else if (!EnsureSceneDepthFallback(dd)) {
+        SetRenderStatus("Could not allocate scene/depth surfaces");
+        return false;
+    }
+    if (directColor) ReleaseSourceColorFallback();
+    else if (!EnsureSourceColorFallback(td, displayFormat)) {
+        SetRenderStatus("Could not allocate scene/depth surfaces");
+        return false;
     }
     ID3D11ShaderResourceView *const sceneView = directDepth ? directDepth.Get() : g.sceneSrv.Get();
     ID3D11ShaderResourceView *const sourceView = directColor ? directColor.Get() : g.sourceColorSrv.Get();
@@ -1353,7 +1868,7 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
     }else{c.relightSun={};c.relightSunColor={};c.relightSky={};}
     c.relightSky.w=f.nativeCompressedHdr?1.f:0.f;
     c.relightSunColor.w=f.nativeSkyApplied?1.f:0.f;
-    c.shadowDebug={g_shadowCascadeDebug?1.f:0.f,g_rainExposureDebug?1.f:0.f,0,0};
+    c.shadowDebug={g_shadowCascadeDebug?1.f:0.f,float(g_rainExposureDebug),0,0};
     // The fog and cloud composite shades interior pixels once (CompositePixelPS) while every sample
     // of such a pixel still holds one colour: nothing drawn per sample since the atmosphere pass.
     // Placed props are; rain, snow, their veil and the splashes are not, since they are drawn after
@@ -1364,18 +1879,68 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
     ID3D11RenderTargetView *workingTarget = g.workingRtv.Get();
     // The texture that holds the frame so far. The fog composite moves it to the other texture.
     ID3D11ShaderResourceView *frameView = g.workingSrv.Get();
-    ctx->ClearDepthStencilView(g.propDsv.Get(), D3D11_CLEAR_DEPTH, reversed ? 0.f : 1.f, 0);
+    if (needPropDepth) ctx->ClearDepthStencilView(g.propDsv.Get(), D3D11_CLEAR_DEPTH, reversed ? 0.f : 1.f, 0);
+    c.lighting.w = needPropDepth ? 1.f : 0.f;
     c.lighting.z=td.SampleDesc.Count>1&&dd.SampleDesc.Count>1&&AtmosphereEdgeTarget(td.Width,td.Height)?1.f:0.f;
-    if(c.lighting.z==0){
-        g.atmosphereEdges.Reset();g.atmosphereEdgesSrv.Reset();g.atmosphereEdgesRtv.Reset();
-    }
+    if(c.lighting.z==0) ReleaseAtmosphereEdges();
     if(volumes&&c.lighting.z>.5f&&VolumeCompositeSplit.load(std::memory_order_relaxed)){
-        volumeSplit=true;
-        if(!tumbleweedFrame.items.empty())volumeSplit=false;
-        for(const auto& o:f.scene.objects)if(!f.nativeLightingPass&&o.enabled&&!o.IsLight()&&o.mesh&&o.cameraVisible){volumeSplit=false;break;}
+        volumeSplit=!needPropDepth;
     }
+    const int ms = dd.SampleDesc.Count > 1 ? 1 : 0;
+    const int variant = ms + cm * 2;
+    if (variant == 2 && !g.atmosphereBasePS[2]) {
+        Filmmaker::Render::ScopedOwnShaderCreation ownShaders;
+        ComPtr<ID3D11PixelShader> *rarePs[] = {
+            &g.atmosphereDebugPS[2], &g.atmosphereBasePS[2], &g.atmosphereSnowPS[2], &g.atmosphereWetPS[2],
+            &g.tumbleweedMeshPS[2], &g.meshDryPS[2], &g.meshWetPS[2], &g.meshSnowPS[2], &g.meshWetOverlayPS[2],
+            &g.weatherPS[2], &g.volumeGeometryPS[2], &g.volumeGustPS[2], &g.exactListV2PS[2],
+            &g.compositeFastPS[2], &g.stormPS[2], &g.splashPS[2], &g.veilPS[2]};
+        static_assert(sizeof(rarePs) / sizeof(rarePs[0]) == EnvironmentMultiVariantPixelCount,
+                      "Every multi-variant environment pixel shader needs a lazy (0,1) fallback");
+        for (size_t k = 0; k < EnvironmentMultiVariantPixelCount; ++k) {
+            ComPtr<ID3DBlob> code;
+            if (CompileBytecode(EnvironmentMultiVariantPixelEntries[k], "ps_5_0", 0, code, 1))
+                g.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, rarePs[k]->GetAddressOf());
+        }
+        ComPtr<ID3DBlob> csCode;
+        if (CompileBytecode("WeatherPrepassCS", "cs_5_0", 0, csCode, 1))
+            g.device->CreateComputeShader(csCode->GetBufferPointer(), csCode->GetBufferSize(), nullptr, &g.weatherPrepassCS[2]);
+        csCode.Reset();
+        if (CompileBytecode("GustFroxelCS", "cs_5_0", 0, csCode, 1))
+            g.device->CreateComputeShader(csCode->GetBufferPointer(), csCode->GetBufferSize(), nullptr, &g.gustFroxelCS[2]);
+        csCode.Reset();
+        if (CompileBytecode("TumbleweedLightCS", "cs_5_0", 0, csCode, 1))
+            g.device->CreateComputeShader(csCode->GetBufferPointer(), csCode->GetBufferSize(), nullptr, &g.tumbleweedLightCS[2]);
+        if (!g.atmosphereBasePS[2] || !g.atmosphereDebugPS[2] || !g.atmosphereSnowPS[2] || !g.atmosphereWetPS[2]) return false;
+    }
+    const bool footSplashDraw = !g_footDebug && footStepCount > 0 &&
+        (climate[CL_puddles] > 0 || climate[CL_wet] > 0 || climate[CL_snow] >= .25f || climate[CL_sand] >= .25f);
+    const bool needFootSplashDraw = g_footDebug || footSplashDraw;
+    const UINT weatherInstances = (w.type && w.count) ? (precipitating ? precipitation.Instances() : UINT(w.count)) : 0u;
+    const bool useWeatherPrepass = weatherInstances > 0 && g.weatherPrepassCS[variant] && EnsureWeatherPrepass(weatherInstances);
+    if (weatherInstances == 0) ReleaseWeatherPrepass();
+    const bool wantSplash = w.type == 1 && w.count > 0;
+    const bool useSplashCompact = wantSplash && g.splashCompactPrepassCS[ms] && EnsureSplashPrepass() && EnsureSplashIndirectArgs();
+    if (!wantSplash) ReleaseSplashPrepass();
+    const bool useFootSplashPrepass = needFootSplashDraw && g.footSplashPrepassCS && EnsureFootSplashPrepass();
+    if (!needSteps) ReleaseFootSplashPrepass();
+    const bool useTumbleweedLight = hasTumbleweeds && g.meshes.count(tumbleweedFrame.mesh.get()) &&
+                                    g.tumbleweedLightCS[variant] && EnsureTumbleweedLightBuf();
+    if (!hasTumbleweeds) ReleaseTumbleweedLightBuf();
+    const unsigned prepassFlags = (useWeatherPrepass ? 1u : 0u) |
+                                  (useFootSplashPrepass ? 4u : 0u) | (useTumbleweedLight ? 8u : 0u) |
+                                  (useSplashCompact ? 16u : 0u);
+    c.weatherRegionHigh.w = float(weatherInstances);
+    c.weatherReach.w = float(prepassFlags);
+    const bool blitSplit = c.lighting.z > .5f && g.blitPixelPS && !needPropDepth && !(w.type && w.count) &&
+                           !needFootSplashDraw && storm.flash <= 0.f && climate[CL_chromatic] <= 0.f &&
+                           (!volumes || volumeSplit);
     c.shadowDebug.z=volumeSplit?1.f:0.f;
+    c.shadowDebug.w=blitSplit?1.f:0.f;
     ctx->UpdateSubresource(g.constants.Get(), 0, nullptr, &c, 0, 0);
+    const bool rainMaps = shaderWeatherType == 1 && w.count > 0 &&
+                          DrawRainMaps(ctx, g.rainMapCS.Get(), g.constants.Get(), c.climateClock.x, c.weatherParams.w);
+    BindWeatherMaps(ctx, false, rainMaps);
     ID3D11Buffer *buffers[] = {g.constants.Get(), g.objectConstants.Get()};
     ctx->VSSetConstantBuffers(0, 2, buffers);
     ctx->PSSetConstantBuffers(0, 2, buffers);
@@ -1385,8 +1950,6 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     float blend[] = {0, 0, 0, 0};
     ctx->OMSetBlendState(g.opaque.Get(), blend, 0xffffffff);
-    int ms = dd.SampleDesc.Count > 1 ? 1 : 0;
-    int variant = ms + (td.SampleDesc.Count > 1 ? 2 : 0);
     ID3D11ShaderResourceView *srvs[] = {nullptr, sceneView, nullptr, sourceView};
     ctx->PSSetShaderResources(0, 4, srvs);
     // Bound once: later passes only rebind slots 0-4 and 10-12, and ClearState releases it.
@@ -1413,77 +1976,198 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
         c.weatherParams.z,c.weatherColor.w,c.shadowDebug.x,c.shadowDebug.y,c.relightDebug.x);
     BindGroundFog(ctx); // t39: what transparent effects did to the frame, for the coatings
     BindWindFluid(ctx); // t42/s8: the gusts rough up wet ground and scour snow (ApplyCoatings)
-    // MSAA: interior pixels are shaded once (pixel rate), then only edge pixels per sample.
-    if (td.SampleDesc.Count > 1) {
-        ctx->PSSetShader(g.atmospherePixelPS[ms + 2].Get(), nullptr, 0);
+    // 4-Pass Zero-Loss Atmosphere with strict ping-pong RTV/SRV (zero SRV/RTV aliasing).
+    ID3D11RenderTargetView *pingRtv[2] = {g.workingRtv.Get(), g.colorRtv.Get()};
+    ID3D11ShaderResourceView *pingSrv[2] = {g.workingSrv.Get(), g.colorSrv.Get()};
+    int curSlot = 0;
+    const bool atmoDebug = c.shadowDebug.y > 0.f || c.shadowDebug.x > 0.f || c.relightDebug.x > 0.f;
+    const bool needAtmoSnow = !atmoDebug && ((std::max)(climate[CL_snow], climate[CL_sand]) > 0.f || c.sandInfo.z > .5f);
+    const bool needAtmoWet = !atmoDebug && (climate[CL_wet] > 0.f || climate[CL_puddles] > 0.f ||
+                                            (shaderWeatherType == 1 && c.weatherColor.w > 0.f) ||
+                                            (climate[CL_snow] > 0.f && climate[CL_snow] >= climate[CL_sand]));
+    if (atmoDebug) {
+        ctx->PSSetShader(g.atmosphereDebugPS[variant].Get(), nullptr, 0);
         ctx->Draw(3, 0);
+    } else {
+        // MSAA: interior pixels are shaded once (pixel rate), then only edge pixels per sample.
+        if (c.lighting.z > .5f) {
+            ctx->PSSetShader(g.atmosphereBasePixelPS.Get(), nullptr, 0);
+            ctx->Draw(3, 0);
+        }
+        ctx->PSSetShader(g.atmosphereBasePS[variant].Get(), nullptr, 0);
+        ctx->Draw(3, 0);
+        if (needAtmoSnow) {
+            const int nextSlot = 1 - curSlot;
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            ctx->PSSetShaderResources(0, 1, &pingSrv[curSlot]);
+            ctx->OMSetRenderTargets(1, &pingRtv[nextSlot], nullptr);
+            if (c.lighting.z > .5f) {
+                ctx->PSSetShader(g.atmosphereSnowPixelPS.Get(), nullptr, 0);
+                ctx->Draw(3, 0);
+            }
+            ctx->PSSetShader(g.atmosphereSnowPS[variant].Get(), nullptr, 0);
+            ctx->Draw(3, 0);
+            curSlot = nextSlot;
+        }
+        if (needAtmoWet) {
+            const int nextSlot = 1 - curSlot;
+            ID3D11ShaderResourceView *noT0 = nullptr;
+            ctx->PSSetShaderResources(0, 1, &noT0);
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            ctx->PSSetShaderResources(0, 1, &pingSrv[curSlot]);
+            ctx->OMSetRenderTargets(1, &pingRtv[nextSlot], nullptr);
+            if (c.lighting.z > .5f) {
+                ctx->PSSetShader(g.atmosphereWetPixelPS.Get(), nullptr, 0);
+                ctx->Draw(3, 0);
+            }
+            ctx->PSSetShader(g.atmosphereWetPS[variant].Get(), nullptr, 0);
+            ctx->Draw(3, 0);
+            curSlot = nextSlot;
+        }
+        ID3D11ShaderResourceView *noT0 = nullptr;
+        ctx->PSSetShaderResources(0, 1, &noT0);
     }
-    ctx->PSSetShader(g.atmospherePS[ms + (td.SampleDesc.Count > 1 ? 2 : 0)].Get(), nullptr, 0);
-    ctx->Draw(3, 0);
+    workingTarget = pingRtv[curSlot];
+    frameView = pingSrv[curSlot];
     atmosphereScope.reset();
     if (measure) ctx->End(g.timingStages[1].Get());
+    UINT stride = sizeof(Vertex), offset = 0;
+    if (needPropDepth) {
     ctx->OMSetRenderTargets(1, &workingTarget, g.propDsv.Get());
     ctx->OMSetDepthStencilState(g.depth[reversed ? 1 : 0].Get(), 0);
     ctx->IASetInputLayout(g.layout.Get());
     ctx->VSSetShader(g.meshVS.Get(), nullptr, 0);
     auto materialSampler=g.materialSampler.Get();ctx->PSSetSamplers(4,1,&materialSampler);
-    UINT stride = sizeof(Vertex), offset = 0;
+    const bool meshHasSnow = (std::max)(climate[CL_snow], climate[CL_sand]) > 0.f;
+    const bool meshHasWet = climate[CL_wet] > 0.f || climate[CL_puddles] > 0.f ||
+                            (climate[CL_snow] > 0.f && climate[CL_snow] >= climate[CL_sand]);
+    ID3D11PixelShader *propMeshPS =
+        meshHasSnow ? g.meshSnowPS[variant].Get() :
+        meshHasWet  ? g.meshWetPS[variant].Get() :
+                      g.meshDryPS[variant].Get();
+    ctx->PSSetShader(propMeshPS, nullptr, 0);
     std::optional<GpuProfile::Scope> propScope;
     {static const unsigned pass=GpuProfile::PassId("composite: props");propScope.emplace(ctx,pass);}
-    for (auto &o : f.scene.objects)
-        if (!f.nativeLightingPass && o.enabled && !o.IsLight() && o.mesh && o.cameraVisible) {
-            ctx->PSSetShader((o.material.enabled?g.materialMeshPS[variant]:g.meshPS[variant]).Get(),nullptr,0);
-            ObjectConstants oc{};
-            oc.model = ModelMatrix(o.position, o.angles, o.scale);
-            Matrix inverse{};
-            if (!Inverse(oc.model, inverse))
-                continue;
-            for (int i = 0; i < 4; ++i)
-                for (int j = 0; j < 4; ++j)
-                    oc.normal[i * 4 + j] = inverse[j * 4 + i];
-            oc.color = Pack(o.color, 1);
-            const auto &m=o.material;oc.materialParams={m.roughness,m.metallic,m.emission,m.enabled?1.f:0.f};
-            oc.materialCoat={m.coat,m.coatRoughness,m.anisotropy,m.normalStrength};
-            oc.materialTextures={m.albedoImage?1.f:0.f,m.normalImage?1.f:0.f,m.roughnessImage?1.f:0.f,m.uvScale};
-            auto images=std::array<std::shared_ptr<const MaterialImage>,3>{m.albedoImage,m.normalImage,m.roughnessImage};
-            ID3D11ShaderResourceView* textures[3]{};
-            for(int i=0;i<3;++i)if(m.enabled&&images[i])textures[i]=g.materialImages.at({images[i].get(),i==0}).view.Get();
-            ctx->PSSetShaderResources(10,3,textures);
-            auto buffer = g.meshes[o.mesh.get()].buffer.Get();
-            ctx->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
-            if(!m.enabled&&!o.mesh->parts.empty()){
-                // A GLB: each part with the material its file gave it (textures, colour, roughness,
-                // metal), tinted by the object's colour. A material set on the object overrides all.
-                ctx->PSSetShader(g.materialMeshPS[variant].Get(),nullptr,0);
-                for(const auto &part:o.mesh->parts){
-                    if(!part.count||part.first+part.count>o.mesh->vertices.size())continue;
-                    oc.color=Pack({part.color.x*o.color.x/.65f,part.color.y*o.color.y/.65f,part.color.z*o.color.z/.65f},1);
-                    oc.materialParams={part.roughness,part.metallic,0,1};
-                    oc.materialCoat={0,.12f,0,1};
-                    oc.materialTextures={part.albedo?1.f:0.f,part.normal?1.f:0.f,part.roughnessMap?1.f:0.f,1};
-                    auto partImages=std::array<std::shared_ptr<const MaterialImage>,3>{part.albedo,part.normal,part.roughnessMap};
-                    ID3D11ShaderResourceView* partTextures[3]{};
-                    for(int i=0;i<3;++i)if(partImages[i])partTextures[i]=g.materialImages.at({partImages[i].get(),i==0}).view.Get();
-                    ctx->PSSetShaderResources(10,3,partTextures);
-                    ctx->UpdateSubresource(g.objectConstants.Get(), 0, nullptr, &oc, 0, 0);
-                    ctx->Draw(part.count, part.first);
+    auto drawAllProps = [&](bool uploadDynamic) -> bool {
+        bool drew = false;
+        for (auto &o : f.scene.objects)
+            if (!f.nativeLightingPass && o.enabled && !o.IsLight() && o.mesh && o.cameraVisible) {
+                ObjectConstants oc{};
+                oc.model = ModelMatrix(o.position, o.angles, o.scale);
+                Matrix inverse{};
+                if (!Inverse(oc.model, inverse))
+                    continue;
+                for (int i = 0; i < 4; ++i)
+                    for (int j = 0; j < 4; ++j)
+                        oc.normal[i * 4 + j] = inverse[j * 4 + i];
+                oc.color = Pack(o.color, 1);
+                const auto &m=o.material;oc.materialParams={m.roughness,m.metallic,m.emission,m.enabled?1.f:0.f};
+                oc.materialCoat={m.coat,m.coatRoughness,m.anisotropy,m.normalStrength};
+                oc.materialTextures={m.albedoImage?1.f:0.f,m.normalImage?1.f:0.f,m.roughnessImage?1.f:0.f,m.uvScale};
+                auto images=std::array<std::shared_ptr<const MaterialImage>,3>{m.albedoImage,m.normalImage,m.roughnessImage};
+                ID3D11ShaderResourceView* textures[3]{};
+                for(int i=0;i<3;++i)if(m.enabled&&images[i])textures[i]=g.materialImages.at({images[i].get(),i==0}).view.Get();
+                ctx->PSSetShaderResources(10,3,textures);
+                ID3D11Buffer *buffer = nullptr;
+                if (o.mesh->rig && !o.clip.empty()) {
+                    auto &dm = g.dynamicMeshes[o.id];
+                    buffer = dm.buffer.Get();
+                    if (!buffer || o.mesh->vertices.empty()) continue;
+                    if (uploadDynamic) {
+                        D3D11_MAPPED_SUBRESOURCE mapped{};
+                        if (FAILED(ctx->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) continue;
+                        std::memcpy(mapped.pData, o.mesh->vertices.data(), o.mesh->vertices.size() * sizeof(Vertex));
+                        ctx->Unmap(buffer, 0);
+                    }
+                } else {
+                    buffer = g.meshes[o.mesh.get()].buffer.Get();
                 }
-                continue;
+                ctx->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
+                if(!m.enabled&&!o.mesh->parts.empty()){
+                    // A GLB: each part with the material its file gave it (textures, colour, roughness,
+                    // metal), tinted by the object's colour. A material set on the object overrides all.
+                    for(const auto &part:o.mesh->parts){
+                        if(!part.count||part.first+part.count>o.mesh->vertices.size())continue;
+                        oc.color=Pack({part.color.x*o.color.x/.65f,part.color.y*o.color.y/.65f,part.color.z*o.color.z/.65f},1);
+                        oc.materialParams={part.roughness,part.metallic,0,1};
+                        oc.materialCoat={0,.12f,0,1};
+                        oc.materialTextures={part.albedo?1.f:0.f,part.normal?1.f:0.f,part.roughnessMap?1.f:0.f,1};
+                        auto partImages=std::array<std::shared_ptr<const MaterialImage>,3>{part.albedo,part.normal,part.roughnessMap};
+                        ID3D11ShaderResourceView* partTextures[3]{};
+                        for(int i=0;i<3;++i)if(partImages[i])partTextures[i]=g.materialImages.at({partImages[i].get(),i==0}).view.Get();
+                        ctx->PSSetShaderResources(10,3,partTextures);
+                        ctx->UpdateSubresource(g.objectConstants.Get(), 0, nullptr, &oc, 0, 0);
+                        ctx->Draw(part.count, part.first);
+                        drew = true;
+                    }
+                    continue;
+                }
+                ctx->UpdateSubresource(g.objectConstants.Get(), 0, nullptr, &oc, 0, 0);
+                ctx->Draw(UINT(o.mesh->vertices.size()), 0);
+                drew = true;
             }
-            ctx->UpdateSubresource(g.objectConstants.Get(), 0, nullptr, &oc, 0, 0);
-            ctx->Draw(UINT(o.mesh->vertices.size()), 0);
-        }
+        return drew;
+    };
+    const bool drewAnyProp = drawAllProps(true);
+    // 2-Pass Snow+Wet prop rendering: Pass 1 (MeshSnowPS) wrote un-graded linear RGB + snowLaid in .a
+    // and populated propDsv. Copy non-prop background to the other ping-pong target, bind Pass 1 on t0,
+    // and run MeshWetOverlayPS with DepthFunc=EQUAL, DepthWriteMask=ZERO to apply Wet + Grade + smoke.
+    if (meshHasSnow && meshHasWet && drewAnyProp) {
+        ID3D11Texture2D *pingTex[2] = {g.working.Get(), g.color.Get()};
+        const int nextSlot = 1 - curSlot;
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ctx->CopyResource(pingTex[nextSlot], pingTex[curSlot]);
+        ctx->PSSetShaderResources(0, 1, &pingSrv[curSlot]);
+        ctx->OMSetRenderTargets(1, &pingRtv[nextSlot], g.propDsv.Get());
+        ctx->OMSetDepthStencilState(g.depthEqual.Get(), 0);
+        ctx->PSSetShader(g.meshWetOverlayPS[variant].Get(), nullptr, 0);
+        drawAllProps(false);
+        ID3D11ShaderResourceView *noT0 = nullptr;
+        ctx->PSSetShaderResources(0, 1, &noT0);
+        curSlot = nextSlot;
+        workingTarget = pingRtv[curSlot];
+        frameView = pingSrv[curSlot];
+        ctx->OMSetDepthStencilState(g.depth[reversed ? 1 : 0].Get(), 0);
+    }
     // Rolling tumbleweeds: drawn into the same prop depth buffer before fog/drift volumes so distant
     // tumbleweeds sit naturally inside height fog and blown-sand drifts. objectColor.a = 0 keeps
     // static floor coatings off their twigs and enables shaded-alley ambient darkening.
     if (!f.nativeLightingPass && tumbleweedFrame.mesh && !tumbleweedFrame.items.empty() &&
         g.meshes.count(tumbleweedFrame.mesh.get())) {
+        if (useTumbleweedLight) {
+            GPU_PASS_SCOPE(ctx, "composite: tumbleweed light");
+            ID3D11Buffer *psCbs[9]{};
+            ctx->PSGetConstantBuffers(0, 9, psCbs);
+            ctx->CSSetConstantBuffers(0, 9, psCbs);
+            for (auto *cb : psCbs) if (cb) cb->Release();
+            ID3D11ShaderResourceView *psSrvs[58]{};
+            ctx->PSGetShaderResources(0, 58, psSrvs);
+            ctx->CSSetShaderResources(0, 58, psSrvs);
+            for (auto *sv : psSrvs) if (sv) sv->Release();
+            ID3D11SamplerState *psSamps[13]{};
+            ctx->PSGetSamplers(0, 13, psSamps);
+            ctx->CSSetSamplers(0, 13, psSamps);
+            for (auto *sm : psSamps) if (sm) sm->Release();
+            ID3D11UnorderedAccessView *uav = g.tumbleweedLightUav.Get();
+            ctx->CSSetUnorderedAccessViews(5, 1, &uav, nullptr);
+            ctx->CSSetShader(g.tumbleweedLightCS[variant].Get(), nullptr, 0);
+            ctx->Dispatch(1, 1, 1);
+            ID3D11UnorderedAccessView *noUav = nullptr;
+            ctx->CSSetUnorderedAccessViews(5, 1, &noUav, nullptr);
+            ID3D11ShaderResourceView *noCsSrvs[58]{};
+            ctx->CSSetShaderResources(0, 58, noCsSrvs);
+            ctx->CSSetShader(nullptr, nullptr, 0);
+            ID3D11ShaderResourceView *twLightSrv = g.tumbleweedLightSrv.Get();
+            ctx->PSSetShaderResources(65, 1, &twLightSrv);
+        }
         const auto &twMesh = *tumbleweedFrame.mesh;
         auto buffer = g.meshes[tumbleweedFrame.mesh.get()].buffer.Get();
         ctx->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
-        ctx->PSSetShader(g.materialMeshPS[variant].Get(), nullptr, 0);
+        ctx->PSSetShader(g.tumbleweedMeshPS[variant].Get(), nullptr, 0);
         const float twGain = 1.f; // lit by the map's own light in the shader (ShadeMaterial, brush)
-        for (const auto &tw : tumbleweedFrame.items) {
+        for (int twIndex = 0; twIndex < int(tumbleweedFrame.items.size()); ++twIndex) {
+            const auto &tw = tumbleweedFrame.items[size_t(twIndex)];
+            const float twAlpha = (useTumbleweedLight && twIndex < kTumbleweedMax) ? -float(twIndex + 1) : 0.f;
             ObjectConstants oc{};
             oc.model = tw.model;
             Matrix inverse{};
@@ -1494,7 +2178,7 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
             if (!twMesh.parts.empty()) {
                 for (const auto &part : twMesh.parts) {
                     if (!part.count || part.first + part.count > twMesh.vertices.size()) continue;
-                    oc.color = {part.color.x * twGain, part.color.y * twGain, part.color.z * twGain, 0.f};
+                    oc.color = {part.color.x * twGain, part.color.y * twGain, part.color.z * twGain, twAlpha};
                     oc.materialParams = {part.roughness, part.metallic, 0, 1};
                     oc.materialCoat = {0, .12f, 0, 1};
                     oc.materialTextures = {part.albedo ? 1.f : 0.f, part.normal ? 1.f : 0.f, part.roughnessMap ? 1.f : 0.f, 1};
@@ -1507,7 +2191,7 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
                     ctx->Draw(part.count, part.first);
                 }
             } else {
-                oc.color = {.72f * twGain, .60f * twGain, .42f * twGain, 0.f};
+                oc.color = {.72f * twGain, .60f * twGain, .42f * twGain, twAlpha};
                 oc.materialParams = {.92f, 0, 0, 1};
                 oc.materialCoat = {0, .12f, 0, 1};
                 oc.materialTextures = {0, 0, 0, 1};
@@ -1517,8 +2201,13 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
                 ctx->Draw(UINT(twMesh.vertices.size()), 0);
             }
         }
+        if (useTumbleweedLight) {
+            ID3D11ShaderResourceView *noTwSrv = nullptr;
+            ctx->PSSetShaderResources(65, 1, &noTwSrv);
+        }
     }
     propScope.reset();
+    }
     ctx->OMSetRenderTargets(1, &workingTarget, nullptr);
     ctx->OMSetDepthStencilState(g.noDepth.Get(), 0);
     ctx->IASetInputLayout(nullptr);
@@ -1531,6 +2220,35 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
     // the surface behind (they have no depth), and the composite's split of each edge pixel into sky
     // and surface read their streaks as sky and drew a rim round every roof and cable (reported
     // 2026-11-18, once picking a weather started its fog). The particles take their own fog.
+    auto bindComputeLikePixels = [&]() {
+        ID3D11Buffer *psCbs[9]{};
+        ctx->PSGetConstantBuffers(0, 9, psCbs);
+        ctx->CSSetConstantBuffers(0, 9, psCbs);
+        for (auto *cb : psCbs) if (cb) cb->Release();
+        ID3D11ShaderResourceView *psSrvs[58]{};
+        ctx->PSGetShaderResources(0, 58, psSrvs);
+        ctx->CSSetShaderResources(0, 58, psSrvs);
+        for (auto *sv : psSrvs) if (sv) sv->Release();
+        ID3D11SamplerState *psSamps[13]{};
+        ctx->PSGetSamplers(0, 13, psSamps);
+        ctx->CSSetSamplers(0, 13, psSamps);
+        for (auto *sm : psSamps) if (sm) sm->Release();
+    };
+    auto unbindCompute = [&]() {
+        ID3D11ShaderResourceView *none[58]{};
+        ctx->CSSetShaderResources(0, 58, none);
+    };
+    // THE GUSTS, WALKED ONCE for the fog volume's exact pixels, the rain sheets and every particle to read.
+    if (climate[CL_gusts] > 0.f && c.windFluidWindow.z > 0.f && (c.sandInfo.x > .5f || precipitating) && g.gustFroxelCS[variant]) {
+        BindGroundFog(ctx);
+        BindWindFluid(ctx);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        bindComputeLikePixels();
+        const bool grid = DrawGustGrid(ctx, g.gustFroxelCS[variant].Get());
+        unbindCompute();
+        BindWeatherMaps(ctx, grid, rainMaps);
+        ctx->OMSetRenderTargets(1, &workingTarget, nullptr);
+    }
     auto drawWeather = [&]() {
         auto drawQuads = [&](UINT instances) {
             if (g.weatherQuadIndices) {
@@ -1540,35 +2258,67 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
                 ctx->DrawInstanced(6, instances, 0, 0);
             }
         };
+        ctx->PSSetShaderResources(0, 4, srvs);
+        BindGroundFog(ctx);
+        BindWindFluid(ctx); // t42/s8, for prepass CS, particles and veil
+        if (useWeatherPrepass || useSplashCompact || useFootSplashPrepass) {
+            GPU_PASS_SCOPE(ctx, "composite: weather prepass");
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            bindComputeLikePixels();
+            if (useWeatherPrepass) {
+                ID3D11UnorderedAccessView *uav = g.weatherPrepassUav.Get();
+                const UINT zero = 0;
+                ctx->CSSetUnorderedAccessViews(2, 1, &uav, &zero);
+                ctx->CSSetShader(g.weatherPrepassCS[variant].Get(), nullptr, 0);
+                ctx->Dispatch((weatherInstances + 63u) / 64u, 1, 1);
+            }
+            if (useSplashCompact) {
+                ID3D11UnorderedAccessView *uav = g.splashPrepassUav.Get();
+                const UINT zero = 0;
+                ctx->CSSetUnorderedAccessViews(3, 1, &uav, &zero);
+                ctx->CSSetShader(g.splashCompactPrepassCS[ms].Get(), nullptr, 0);
+                ctx->Dispatch((kSplashBands * kSplashGrid * kSplashGrid + 63u) / 64u, 1, 1);
+            }
+            if (useFootSplashPrepass) {
+                ID3D11UnorderedAccessView *uav = g.footSplashPrepassUav.Get();
+                ctx->CSSetUnorderedAccessViews(4, 1, &uav, nullptr);
+                ctx->CSSetShader(g.footSplashPrepassCS.Get(), nullptr, 0);
+                ctx->Dispatch(1, 1, 1);
+            }
+            ID3D11UnorderedAccessView *noUavs[3]{};
+            ctx->CSSetUnorderedAccessViews(2, 3, noUavs, nullptr);
+            unbindCompute();
+            ctx->CSSetShader(nullptr, nullptr, 0);
+            if (useWeatherPrepass)
+                ctx->CopyStructureCount(g.weatherIndirectArgs.Get(), 4, g.weatherPrepassUav.Get());
+            if (useSplashCompact)
+                ctx->CopyStructureCount(g.splashIndirectArgs.Get(), 4, g.splashPrepassUav.Get());
+        }
         ctx->OMSetRenderTargets(1, &workingTarget, nullptr);
         ctx->RSSetViewports(1, &viewport);
         ctx->OMSetDepthStencilState(g.noDepth.Get(), 0);
         ctx->IASetInputLayout(nullptr);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctx->PSSetShaderResources(0, 4, srvs);
         const bool markWeather = measure && precipitating;
         if (measure) g.timingWeatherUsed = markWeather;
         if (w.type && w.count) {
             GPU_PASS_SCOPE(ctx, "composite: precipitation");
             ctx->OMSetBlendState(g.alpha.Get(), blend, 0xffffffff);
-            // Particles test the roof and take their light once per particle in the vertex shader, so
-            // it sees what the pixel stage sees: the shadow constants, shelter, sun maps and scene color.
-            ID3D11Buffer *shadowConstants = nullptr;
-            ctx->PSGetConstantBuffers(2, 1, &shadowConstants);
-            ctx->VSSetConstantBuffers(2, 1, &shadowConstants);
-            if (shadowConstants) shadowConstants->Release();
-            ID3D11ShaderResourceView *views[31]{}; // through t30, the weather cover volume
-            ctx->PSGetShaderResources(0, 31, views);
-            ctx->VSSetShaderResources(0, 31, views);
-            for (auto *view : views)
-                if (view) view->Release();
-            BindWindFluid(ctx); // t42/s8, for the particles and the veil after them
-            ctx->VSSetShader(g.weatherVS[td.SampleDesc.Count > 1 ? 1 : 0].Get(), nullptr, 0);
-            ctx->PSSetShader(g.weatherPS[variant].Get(), nullptr, 0);
             if (markWeather) ctx->End(g.timingWeather[0].Get());
-            drawQuads(precipitating ? precipitation.Instances() : UINT(w.count));
-            ID3D11ShaderResourceView *noViews[31]{};
-            ctx->VSSetShaderResources(0, 31, noViews);
+            if (useWeatherPrepass) {
+                ID3D11ShaderResourceView *preSrv = g.weatherPrepassSrv.Get();
+                ctx->VSSetShaderResources(62, 1, &preSrv);
+                ctx->VSSetShader(g.weatherVS.Get(), nullptr, 0);
+                ctx->PSSetShader(g.weatherPS[variant].Get(), nullptr, 0);
+                if (g.weatherQuadIndices) {
+                    ctx->IASetIndexBuffer(g.weatherQuadIndices.Get(), DXGI_FORMAT_R16_UINT, 0);
+                    ctx->DrawIndexedInstancedIndirect(g.weatherIndirectArgs.Get(), 0);
+                } else {
+                    ctx->DrawInstancedIndirect(g.weatherIndirectArgs.Get(), 0);
+                }
+                ID3D11ShaderResourceView *noPre = nullptr;
+                ctx->VSSetShaderResources(62, 1, &noPre);
+            }
             if (markWeather) ctx->End(g.timingWeather[1].Get());
             // The same density past the particle window, integrated per pixel along the view ray.
             if (precipitating) {
@@ -1577,57 +2327,105 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
                 ctx->Draw(3, 0);
             }
             if (markWeather) ctx->End(g.timingWeather[2].Get());
-            // Ground splashes: rain only. The vertex shader reads the scene depth to find the floor.
-            if (w.type == 1) {
-                ID3D11ShaderResourceView* sceneDepthView = sceneView;
-                ctx->VSSetShaderResources(1, 1, &sceneDepthView);
-                ctx->VSSetShader(g.splashVS[ms].Get(), nullptr, 0);
+            // Ground splashes: rain only. SplashVS consumes prepass-compacted cells on t63.
+            if (w.type == 1 && useSplashCompact) {
+                ID3D11ShaderResourceView *preSrv = g.splashPrepassSrv.Get();
+                ctx->VSSetShaderResources(63, 1, &preSrv);
+                ctx->VSSetShader(g.splashVS.Get(), nullptr, 0);
                 ctx->PSSetShader(g.splashPS[variant].Get(), nullptr, 0);
-                drawQuads(kSplashInstanceCount);
-                ID3D11ShaderResourceView* noView = nullptr;
-                ctx->VSSetShaderResources(1, 1, &noView);
+                ctx->DrawInstancedIndirect(g.splashIndirectArgs.Get(), 0);
+                ID3D11ShaderResourceView *noPre = nullptr;
+                ctx->VSSetShaderResources(63, 1, &noPre);
             }
         }
         // A foot that comes down in standing water throws up a splash (the pixel stage keeps only the
         // steps that landed in a pool).
-        if (footprints && g_footDebug) {
+        if (g_footDebug) {
             // The foot view: the instances after the splashes' are its markers (FootSplashVS), so one
             // draw covers both (an instance id does not count from a start offset).
             GPU_PASS_SCOPE(ctx, "composite: foot view");
             ctx->OMSetBlendState(g.alpha.Get(), blend, 0xffffffff);
+            if (useFootSplashPrepass) {
+                ID3D11ShaderResourceView *preSrv = g.footSplashPrepassSrv.Get();
+                ctx->VSSetShaderResources(64, 1, &preSrv);
+            }
             ctx->VSSetShader(g.footSplashVS.Get(), nullptr, 0);
             ctx->PSSetShader(g.splashPS[variant].Get(), nullptr, 0);
             drawQuads(UINT(kFootSteps) * kFootSplashParts + UINT(kFootLive + kFootSteps));
-        } else if (footprints && footStepCount > 0 && (climate[CL_puddles] > 0 || climate[CL_wet] > 0 || climate[CL_snow] >= .25f || climate[CL_sand] >= .25f)) {
+            if (useFootSplashPrepass) {
+                ID3D11ShaderResourceView *noPre = nullptr;
+                ctx->VSSetShaderResources(64, 1, &noPre);
+            }
+        } else if (footSplashDraw) {
             // In snow or sand the same sprites are a puff of powder or dry sand (SplashPS).
             GPU_PASS_SCOPE(ctx, "composite: foot splashes");
             ctx->OMSetBlendState(g.alpha.Get(), blend, 0xffffffff);
+            if (useFootSplashPrepass) {
+                ID3D11ShaderResourceView *preSrv = g.footSplashPrepassSrv.Get();
+                ctx->VSSetShaderResources(64, 1, &preSrv);
+            }
             ctx->VSSetShader(g.footSplashVS.Get(), nullptr, 0);
             ctx->PSSetShader(g.splashPS[variant].Get(), nullptr, 0);
             drawQuads(UINT(footStepCount) * kFootSplashParts);
+            if (useFootSplashPrepass) {
+                ID3D11ShaderResourceView *noPre = nullptr;
+                ctx->VSSetShaderResources(64, 1, &noPre);
+            }
         }
     };
     if (!volumes) drawWeather();
     if (volumes) {
+        std::optional<GpuProfile::Scope> fogVolumesScope;
+        {static const unsigned pass = GpuProfile::PassId("composite: fog volumes"); fogVolumesScope.emplace(ctx, pass);}
         const bool useAlyxFog = climate[CL_alyxFog] > 0.5f && climate[CL_fogDensity] > 0.f;
-        GPU_PASS_SCOPE(ctx, "composite: fog volumes");
-        // t35/t36/s6 stay bound through the march, blur and composite (the composite marches
-        // unmatched MSAA samples itself), and the wind with its noise for what gusts blow along the
-        // floor (t42/t49).
+        const bool activeGust = gustVolume && c.windFluidWindow.z > 0.f;
+        const bool gustUsesFroxel = !(c.sandInfo.x > .5f) && shaderWeatherType == 1 && c.weatherColor.w > 0.f;
+        const float clearVolume[4] = {0.f, 0.f, 0.f, 1.f};
+        auto drawVolumeLayers = [&](int mode, UINT vertexCount) {
+            ctx->OMSetBlendState(g.underBlend.Get(), blend, 0xffffffff);
+            if (climate[CL_groundFog] > 0.f) {
+                ctx->PSSetShader(g.volumeGroundFogPS.Get(), nullptr, 0);
+                ctx->Draw(vertexCount, 0);
+            }
+            if (activeGust) {
+                ID3D11PixelShader *gustPs = (mode >= 2 || gustUsesFroxel)
+                    ? g.volumeGustFroxelPS.Get()
+                    : g.volumeGustPS[variant].Get();
+                ctx->PSSetShader(gustPs, nullptr, 0);
+                ctx->Draw(vertexCount, 0);
+            }
+            if (climate[CL_fogDensity] > 0.f) {
+                ctx->PSSetShader((useAlyxFog ? g.alyxVolumeHeightFogPS : g.volumeHeightFogPS).Get(), nullptr, 0);
+                ctx->Draw(vertexCount, 0);
+            }
+            if (climate[CL_clouds] > 0.f) {
+                ctx->PSSetShader(g.volumeCloudsPS.Get(), nullptr, 0);
+                ctx->Draw(vertexCount, 0);
+            }
+            ctx->OMSetBlendState(g.opaque.Get(), blend, 0xffffffff);
+        };
+        // t35/t36/s6 stay bound through the march, blur and composite, and the wind with its noise
+        // for what gusts blow along the floor (t42/t49).
         BindGroundFog(ctx);
         BindWindFluid(ctx);
         ctx->OMSetBlendState(g.opaque.Get(), blend, 0xffffffff);
         ctx->VSSetShader(g.screenVS.Get(), nullptr, 0);
-        ID3D11ShaderResourceView *noSkyVolume=nullptr;
-        ctx->PSSetShaderResources(32,1,&noSkyVolume);
-        ID3D11ShaderResourceView *noGeometry=nullptr;ctx->PSSetShaderResources(33,1,&noGeometry);
-        ID3D11RenderTargetView *volumeTargets[]{g.volumeRtv.Get(),g.volumeGeometryRtv.Get()};
-        ctx->OMSetRenderTargets(2, volumeTargets, nullptr);
+        ID3D11ShaderResourceView *noVolume = nullptr;
+        ctx->PSSetShaderResources(4, 1, &noVolume);
+        ctx->PSSetShaderResources(32, 1, &noVolume);
+        ctx->PSSetShaderResources(33, 1, &noVolume);
         D3D11_VIEWPORT volumeViewport{0, 0, float(g.volumeWidth), float(g.volumeHeight), 0, 1};
         ctx->RSSetViewports(1, &volumeViewport);
-        ctx->PSSetShader((useAlyxFog ? g.alyxVolumePS[variant] : g.volumePS[variant]).Get(), nullptr, 0);
-        {GPU_PASS_SCOPE(ctx, "fog volumes: march");ctx->Draw(3, 0);}
-        auto geometry=g.volumeGeometrySrv.Get();
+        ID3D11RenderTargetView *geomTarget = g.volumeGeometryRtv.Get();
+        ctx->OMSetRenderTargets(1, &geomTarget, nullptr);
+        ctx->PSSetShader(g.volumeGeometryPS[variant].Get(), nullptr, 0);
+        {GPU_PASS_SCOPE(ctx, "fog volumes: geometry"); ctx->Draw(3, 0);}
+        ID3D11RenderTargetView *volTarget = g.volumeRtv.Get();
+        ctx->OMSetRenderTargets(1, &volTarget, nullptr);
+        auto geometry = g.volumeGeometrySrv.Get();
+        ctx->PSSetShaderResources(33, 1, &geometry);
+        ctx->ClearRenderTargetView(volTarget, clearVolume);
+        {GPU_PASS_SCOPE(ctx, "fog volumes: march"); drawVolumeLayers(0, 3);}
         ID3D11ShaderResourceView *marched = g.volumeSrv.Get();
         if (temporal) {
             // Blend this frame's march into the last frames' (VolumeTemporalPS); the sky pass, the blur
@@ -1640,7 +2438,7 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
             ctx->PSSetShaderResources(43, 2, history);
             ctx->PSSetShaderResources(33, 1, &geometry);
             ctx->PSSetShaderResources(4, 1, &marched);
-            ctx->PSSetShader(g.volumeTemporalPS[variant].Get(), nullptr, 0);
+            ctx->PSSetShader(g.volumeTemporalPS.Get(), nullptr, 0);
             ctx->Draw(3, 0);
             ID3D11ShaderResourceView *noHistory[2] = {};
             ctx->PSSetShaderResources(43, 2, noHistory);
@@ -1658,8 +2456,13 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
         ctx->OMSetRenderTargets(1,&skyVolumeTarget,nullptr);
         ctx->PSSetShaderResources(33,1,&geometry);
         ctx->PSSetShaderResources(4,1,&marched);
-        ctx->PSSetShader((useAlyxFog ? g.alyxSkyVolumePS[variant] : g.skyVolumePS[variant]).Get(),nullptr,0);
+        ctx->PSSetShader(g.skyVolumeCopyPS.Get(),nullptr,0);
         ctx->Draw(3,0);
+        if (cm != 0) {
+            c.temporalInfo.w = 1.f;
+            ctx->UpdateSubresource(g.constants.Get(), 0, nullptr, &c, 0, 0);
+            drawVolumeLayers(1, 3);
+        }
         // Depth-aware blur of the jittered march, still at volume resolution: the per-texel jitter
         // that hides step banding otherwise shows as grain in the light shafts.
         ID3D11RenderTargetView *blurTargets[] = {g.volumeBlurRtv.Get(),g.skyVolumeBlurRtv.Get()};
@@ -1667,17 +2470,17 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
         ctx->PSSetShaderResources(4, 1, &marched);
         ID3D11ShaderResourceView *skyMarched=g.skyVolumeSrv.Get();
         ctx->PSSetShaderResources(32,1,&skyMarched);
-        ctx->PSSetShader(g.volumeBlurPS[variant].Get(), nullptr, 0);
+        ctx->PSSetShader(g.volumeBlurPS.Get(), nullptr, 0);
         ctx->Draw(3, 0);
         filterScope.reset();
         ID3D11ShaderResourceView *composite[] = {frameView, sceneView, g.propSrv.Get(),
                                                  sourceView, g.volumeBlurSrv.Get()};
         ID3D11ShaderResourceView *skyComposite=g.skyVolumeBlurSrv.Get();
-        // The outline pixels' exact walks, listed and walked side by side before the composite
-        // reads them (ExactListPS in the shaders).
+        // Always run ExactListV2PS + split-layer ExactWalk under volumes so CompositeFast* needs no
+        // inline VolumeAt fallback (even when divider == 1 && cm == 0 with smoke or EdgeSkyShare).
         ID3D11ShaderResourceView *noExact[4]{};
         ctx->PSSetShaderResources(53,4,noExact);
-        if(ExactWalkTargets(td.Width,td.Height)){
+        if (ExactWalkTargets(td.Width, td.Height)) {
             static const unsigned pass=GpuProfile::PassId("fog volumes: exact walks");GpuProfile::Scope exactScope(ctx,pass);
             ctx->OMSetRenderTargets(0, nullptr, nullptr);
             ctx->PSSetShaderResources(0, 5, composite);
@@ -1687,20 +2490,22 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
             const UINT emptyList=0;
             ctx->OMSetRenderTargetsAndUnorderedAccessViews(1,&listTarget,nullptr,1,1,&list,&emptyList);
             ctx->RSSetViewports(1, &viewport);
-            ctx->PSSetShader(g.exactListPS[variant].Get(), nullptr, 0);
+            ctx->PSSetShader(g.exactListV2PS[variant].Get(), nullptr, 0);
             ctx->Draw(3, 0);
             ctx->OMSetRenderTargets(0, nullptr, nullptr);
             ctx->CopyStructureCount(g.exactCount.Get(),0,g.exactEntriesUav.Get());
             ID3D11RenderTargetView *walkTarget=g.exactWalksRtv.Get();
+            ctx->ClearRenderTargetView(walkTarget, clearVolume);
             ctx->OMSetRenderTargets(1,&walkTarget,nullptr);
             D3D11_VIEWPORT walkViewport{0,0,float(kExactWalkWidth),float(kExactWalkRows),0,1};
             ctx->RSSetViewports(1,&walkViewport);
             ID3D11ShaderResourceView *walkInputs[2]{g.exactCountSrv.Get(),g.exactEntriesSrv.Get()};
             ctx->VSSetShaderResources(55,1,walkInputs);
             ctx->PSSetShaderResources(55,2,walkInputs);
+            c.temporalInfo.w = 2.f;
+            ctx->UpdateSubresource(g.constants.Get(), 0, nullptr, &c, 0, 0);
             ctx->VSSetShader(g.exactWalkVS.Get(), nullptr, 0);
-            ctx->PSSetShader((useAlyxFog ? g.alyxExactWalkPS[variant] : g.exactWalkPS[variant]).Get(), nullptr, 0);
-            ctx->Draw(6, 0);
+            drawVolumeLayers(2, 6);
             ctx->VSSetShader(g.screenVS.Get(), nullptr, 0);
             ID3D11ShaderResourceView *noInputs[2]{};
             ctx->VSSetShaderResources(55,1,noInputs);
@@ -1709,23 +2514,27 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
             ID3D11ShaderResourceView *walked[2]{g.exactIndexSrv.Get(),g.exactWalksSrv.Get()};
             ctx->PSSetShaderResources(53,2,walked);
         }
-        GPU_PASS_SCOPE(ctx, "fog volumes: composite");
-        // The composite writes every sample (the pixel and the edge pass share one mask), so it
-        // reads the frame from one texture and writes the other: no copy of the frame.
-        ctx->OMSetRenderTargets(0, nullptr, nullptr);
-        workingTarget = g.colorRtv.Get();
-        ctx->OMSetRenderTargets(1, &workingTarget, nullptr);
-        ctx->RSSetViewports(1, &viewport);
-        ctx->PSSetShaderResources(0, 5, composite);
-        ctx->PSSetShaderResources(32,1,&skyComposite);
-        // One fog model per composite program (EnvironmentClimateShaders.h): the gradient fog's
-        // composite while CL_alyxFog is on, the test the shader made before the split.
-        const bool alyxComposite = climate[CL_alyxFog] > 0.5f;
-        if(volumeSplit){ctx->PSSetShader((alyxComposite ? g.alyxCompositePixelPS[variant] : g.compositePixelPS[variant]).Get(), nullptr, 0);ctx->Draw(3, 0);}
-        ctx->PSSetShader((alyxComposite ? g.alyxCompositePS[variant] : g.compositePS[variant]).Get(), nullptr, 0);
-        ctx->Draw(3, 0);
-        ctx->PSSetShaderResources(53,4,noExact);
-        frameView = g.colorSrv.Get();
+        {
+            GPU_PASS_SCOPE(ctx, "fog volumes: composite");
+            // Ping-pong into the other color target (1 - curSlot) so t0 and RTV never alias.
+            const int compOutSlot = 1 - curSlot;
+            composite[0] = pingSrv[curSlot];
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            workingTarget = pingRtv[compOutSlot];
+            ctx->OMSetRenderTargets(1, &workingTarget, nullptr);
+            ctx->RSSetViewports(1, &viewport);
+            ctx->PSSetShaderResources(0, 5, composite);
+            ctx->PSSetShaderResources(32,1,&skyComposite);
+            if(volumeSplit){ctx->PSSetShader(g.compositeFastPixelPS.Get(), nullptr, 0);ctx->Draw(3, 0);}
+            ctx->PSSetShader(g.compositeFastPS[variant].Get(), nullptr, 0);
+            ctx->Draw(3, 0);
+            ID3D11ShaderResourceView *noT0 = nullptr;
+            ctx->PSSetShaderResources(0, 1, &noT0);
+            ctx->PSSetShaderResources(53,4,noExact);
+            curSlot = compOutSlot;
+            frameView = pingSrv[curSlot];
+        }
+        fogVolumesScope.reset();
         drawWeather();
     }
     if(storm.flash>0){
@@ -1745,10 +2554,13 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
     ctx->OMSetRenderTargets(1, &displayTarget, nullptr);
     ctx->OMSetBlendState(g.opaque.Get(), blend, 0xffffffff);
     ctx->VSSetShader(g.screenVS.Get(), nullptr, 0);
-    ctx->PSSetShader(g.blitPS[td.SampleDesc.Count > 1 ? 1 : 0].Get(), nullptr, 0);
     ID3D11ShaderResourceView *finalColor = frameView;
-
     ctx->PSSetShaderResources(0, 1, &finalColor);
+    if (blitSplit) {
+        ctx->PSSetShader(g.blitPixelPS.Get(), nullptr, 0);
+        ctx->Draw(3, 0);
+    }
+    ctx->PSSetShader(g.blitPS[cm].Get(), nullptr, 0);
     ctx->Draw(3, 0);
     blitScope.reset();
     // A test view of the live fluid, on the display pass only: never in an EXR.
@@ -1788,7 +2600,7 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
             "worldGi=%.2f bounce=%.2f reflections=%.2f quality=%d",
             target, depth, td.Width, td.Height, dd.Width, dd.Height, dd.SampleDesc.Count,
             unsigned(rt.Format), unsigned(displayFormat), int(f.hdr), int(f.nativeLightingApplied), int(f.nativeSkyApplied), reversed, f.time,
-            used.size(), lightCount, w.type, w.count, int(w.shelter), int(bool(f.occlusion)), f.camera.x, f.camera.y, f.camera.z, f.projection[0],
+            used.size() + usedDynamic.size(), lightCount, w.type, w.count, int(w.shelter), int(bool(f.occlusion)), f.camera.x, f.camera.y, f.camera.z, f.projection[0],
             f.projection[5], f.projection[10], f.projection[11], depthMin, depthMax, climate[CL_sky],
             climate[CL_clouds], climate[CL_fogDensity], climate[CL_snow], climate[CL_sand], climate[CL_tumbleweeds], climate[CL_wet], climate[CL_puddles],
             climate[CL_worldGi], climate[CL_bounce], climate[CL_sceneReflections], quality);
@@ -1811,6 +2623,145 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
         if (resource && SUCCEEDED(resource.As(&texture))) {
             D3D11_TEXTURE2D_DESC desc{};texture->GetDesc(&desc);
             Relight::DrawLightMarkers(immediate, target, input.worldToClip.data(), input.camera, float(desc.Width), float(desc.Height));
+        }
+    }
+    return true;
+}
+bool RenderSnowSurfaces(ID3D11DeviceContext *immediate, const Frame &input, const SnowSurfaceTargets &surfaces) {
+    const auto wanted = EffectiveClimate(input.scene.climate);
+    const float snow = wanted[CL_snow], sand = wanted[CL_sand];
+    if (!input.active || (snow <= 0.f && sand <= 0.f)) {
+        for (int i = 0; i < SnowSurfaceTargets::kCount; ++i) {
+            g.snowBaseSrv[i].Reset();
+            g.snowBase[i].Reset();
+        }
+        return false;
+    }
+    if (!immediate || !surfaces.meta || !surfaces.depth) return false;
+    for (int i = 0; i < SnowSurfaceTargets::kCount; ++i)
+        if (!surfaces.rtv[i] || !surfaces.srv[i]) return false;
+    // Render() gives its resources back while the Environment is off; snow turned on brings them back.
+    if (!g.device && !devicePending) {
+        ComPtr<ID3D11Device> device;
+        immediate->GetDevice(&device);
+        BeginDevice(device.Get(), true);
+    }
+    if (!PumpDevicePreparation()) return false;
+    RenderPrivateTextureScope privateTextures;
+    // Only what lies on the ground. Rays do the lighting, and the overlay after them the falling weather.
+    Frame f = input;
+    f.scene.objects.clear();
+    f.relight = {};
+    f.proof = {};
+    f.scene.weather.count = 0;
+    for (ClimateField field : {CL_sky, CL_clouds, CL_fogDensity, CL_groundFog, CL_wet, CL_puddles, CL_relight, CL_relighting,
+                               CL_sunRelight, CL_contactShadows, CL_worldGi, CL_bounce, CL_sceneReflections, CL_storm,
+                               CL_gusts, CL_tumbleweeds})
+        f.scene.climate[field] = 0;
+    const auto climate = EffectiveClimate(f.scene.climate);
+    Constants c{};
+    c.vp = f.hasWorldToClip ? f.worldToClip : ViewProjection(f.camera, f.angles, f.projection);
+    if (!Inverse(c.vp, c.inverse)) return false;
+    D3D11_TEXTURE2D_DESC size{};
+    for (int i = 0; i < SnowSurfaceTargets::kCount; ++i) {
+        ComPtr<ID3D11Resource> resource;
+        ComPtr<ID3D11Texture2D> texture;
+        surfaces.srv[i]->GetResource(&resource);
+        if (FAILED(resource.As(&texture))) return false;
+        texture->GetDesc(&size);
+        D3D11_TEXTURE2D_DESC have{};
+        if (g.snowBase[i]) g.snowBase[i]->GetDesc(&have);
+        if (have.Width != size.Width || have.Height != size.Height || have.Format != size.Format) {
+            g.snowBaseSrv[i].Reset();
+            g.snowBase[i].Reset();
+            size.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            size.MiscFlags = 0;
+            D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+            surfaces.srv[i]->GetDesc(&view);
+            if (FAILED(g.device->CreateTexture2D(&size, nullptr, &g.snowBase[i])) ||
+                FAILED(g.device->CreateShaderResourceView(g.snowBase[i].Get(), &view, &g.snowBaseSrv[i]))) {
+                g.snowBase[i].Reset();
+                return false;
+            }
+        }
+    }
+    const bool reversed = Transform(f.projection, {0, 0, -10000000}).z < .5f;
+    const bool sandLies = sand > snow;
+    for (int i = 0; i < kShaderClimateCount; ++i) c.climate[i] = climate.values[i];
+    c.climateClock = {float(std::fmod(f.time, 100000.0)), float(std::fmod(f.time * climate[CL_windSpeed], 10000000.0)), 0, 0};
+    c.camera = Pack(f.camera, reversed ? 1.f : 0.f);
+    c.dimensions = {float(size.Width), float(size.Height), float(size.Width), float(size.Height)};
+    c.depthRange = {surfaces.depthMin, surfaces.depthMax, 0, 0};
+    c.tint = {1, 1, 1, 1};
+    {
+        int count = 0;
+        unsigned airborne = 0; // off the ground: their boots are not in the snow (ActorGround)
+        for (const auto &actor : f.actors) {
+            if (count >= Frame::kMaxActors) break;
+            if (actor.hasFeet && !actor.grounded) airborne |= 1u << count;
+            c.coatingActors[count++] = Pack(actor.origin, actor.radius);
+        }
+        c.coatingActorCount = {float(count), 0, float(airborne), 0};
+    }
+    auto ctx = g.context.Get();
+    ctx->ClearState();
+    PrepareShadowMaps(ctx, f, false); // the sky map and the cover volume: where snow can fall and drift
+    ctx->ClearState();
+    const auto marks = PrepareFootprints(g.device.Get(), ctx, f, c.climateClock.x, true);
+    c.footInfo = {marks.view ? 1.f : 0.f, 0, 0, marks.occupancyView ? 1.f : 0.f};
+    ctx->ClearState();
+    const auto ground = PrepareGroundFog(ctx, f, climate, true); // the walkable floors
+    c.groundFogFloor = {ground.floorX, ground.floorY, ground.floorCell, ground.floorMap ? 1.f : 0.f};
+    c.groundFogFloorSize = {ground.floorWidth, ground.floorHeight, 0, 0};
+    ctx->ClearState();
+    BindShadowMaps(ctx);
+    BindGroundFog(ctx);
+    const auto textures = BindGameTextures(g.device.Get(), ctx, !sandLies, sandLies, false, int(std::lround(climate[CL_sandStyle])));
+    c.gameTextureInfo = {(textures.sand || textures.snow) ? 1.f : 0.f, 0, textures.sand ? kSandTile : kGameSnowTile,
+                         textures.sand ? 1.f : 0.f};
+    for (int i = 0; i < SnowSurfaceTargets::kCount; ++i) {
+        ComPtr<ID3D11Resource> source;
+        surfaces.srv[i]->GetResource(&source);
+        ctx->CopyResource(g.snowBase[i].Get(), source.Get());
+    }
+    ctx->UpdateSubresource(g.constants.Get(), 0, nullptr, &c, 0, 0);
+    ID3D11Buffer *constants = g.constants.Get();
+    ctx->PSSetConstantBuffers(0, 1, &constants);
+    ID3D11SamplerState *coverSamplers[] = {g.shelterCmpSampler.Get(), g.coverLinearSampler.Get()};
+    ctx->PSSetSamplers(11, 2, coverSamplers);
+    ID3D11SamplerState *wrap = g.materialSampler.Get();
+    ctx->PSSetSamplers(7, 1, &wrap);
+    ID3D11ShaderResourceView *footprints = marks.view, *occupancy = marks.occupancyView;
+    ctx->PSSetShaderResources(1, 1, &surfaces.depth);
+    ctx->PSSetShaderResources(41, 1, &footprints);
+    ctx->PSSetShaderResources(61, 1, &occupancy);
+    ID3D11ShaderResourceView *base[] = {g.snowBaseSrv[0].Get(), g.snowBaseSrv[1].Get(), g.snowBaseSrv[2].Get(),
+                                        g.snowBaseSrv[3].Get(), surfaces.meta};
+    ctx->PSSetShaderResources(70, 5, base);
+    D3D11_VIEWPORT viewport{0, 0, float(size.Width), float(size.Height), 0, 1};
+    ctx->RSSetViewports(1, &viewport);
+    ctx->RSSetState(g.raster.Get());
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const float blend[4]{};
+    ctx->OMSetBlendState(g.opaque.Get(), blend, 0xffffffff);
+    ctx->OMSetDepthStencilState(g.noDepth.Get(), 0);
+    ctx->OMSetRenderTargets(SnowSurfaceTargets::kCount, surfaces.rtv, nullptr);
+    ctx->VSSetShader(g.screenVS.Get(), nullptr, 0);
+    ctx->PSSetShader(g.snowSurfacePS.Get(), nullptr, 0);
+    {GPU_PASS_SCOPE(ctx, "ray tracing: lying snow and sand"); ctx->Draw(3, 0);}
+    ctx->ClearState();
+    ComPtr<ID3D11CommandList> commands;
+    if (FAILED(ctx->FinishCommandList(FALSE, &commands))) return false;
+    immediate->ExecuteCommandList(commands.Get(), TRUE);
+    if (MvmDebugLog_Active()) {
+        static ULONGLONG last = 0;
+        const auto now = GetTickCount64();
+        if (now - last >= 3000) {
+            last = now;
+            MvmDebugLog_LinefAlways("environment.snowSurfaces",
+                                    "snow=%.2f sand=%.2f size=%ux%u depthRange=(%.4f %.4f) floorMap=%d footprints=%d texture=%d actors=%.0f geometry=%d",
+                                    snow, sand, size.Width, size.Height, surfaces.depthMin, surfaces.depthMax, int(ground.floorMap),
+                                    int(bool(marks.view)), int(c.gameTextureInfo.x), c.coatingActorCount.x, int(bool(f.occlusion)));
         }
     }
     return true;

@@ -4,6 +4,7 @@
 
 #include "UiModelFill.h"
 #include "NativeUiHost.h"
+#include "UiInput.h"
 
 #include "../../Filmmaker.h"
 #include "../../SceneEditor/SceneEditor.h"
@@ -114,32 +115,14 @@ void FillMovie(HudModel::Movie& m, HudModel::Toast& t) {
 	if (m.meshDebug) {
 		CosmeticMeshHudInfo mesh;
 		m.mesh.ok = Cosmetics_GetSpectatedWeaponMeshHud(&mesh);
-		m.mesh.weapon = m.mesh.ok ? mesh.weaponLabel : "";
-		m.mesh.reason = m.mesh.ok ? "" : mesh.reason;
+		const char* weapon = m.mesh.ok ? mesh.weaponLabel : "";
+		const char* reason = m.mesh.ok ? "" : mesh.reason;
+		if (m.mesh.weapon != weapon) m.mesh.weapon = weapon;
+		if (m.mesh.reason != reason) m.mesh.reason = reason;
 		m.mesh.world = mesh.worldMask;
 		m.mesh.vm = mesh.vmMask;
 		m.mesh.vmFound = mesh.vmFound;
 	}
-
-	// The keys the CONTROLS card names, re-read when a binding changes.
-	static uint64_t s_keyRevision = ~0ull;
-	static HudModel::Movie s_keys;
-	if (Keybinds_Revision() != s_keyRevision) {
-		s_keyRevision = Keybinds_Revision();
-		JsonValue names;
-		if (JsonParse(Keybinds_NamesJson(), names)) {
-			s_keys.keyHide = Str(names, "hud.hide", "F8");
-			s_keys.keyBack = Str(names, "demo.back", "\xE2\x86\x90");
-			s_keys.keyForward = Str(names, "demo.forward", "\xE2\x86\x92");
-			s_keys.keyXray = Str(names, "xray", "X");
-			s_keys.keyPlace = Str(names, "marker.place", "K");
-			s_keys.keyPlay = Str(names, "path.play", "J");
-			s_keys.keyDelete = Str(names, "marker.delete", "L");
-			s_keys.keyEdit = Str(names, "marker.edit", "F");
-		}
-	}
-	m.keyHide = s_keys.keyHide; m.keyBack = s_keys.keyBack; m.keyForward = s_keys.keyForward; m.keyXray = s_keys.keyXray;
-	m.keyPlace = s_keys.keyPlace; m.keyPlay = s_keys.keyPlay; m.keyDelete = s_keys.keyDelete; m.keyEdit = s_keys.keyEdit;
 
 	// The speed / FOV toast: the last wheel step.
 	CameraBridge_LastFreeCamAdjust(t.seq, t.kind, t.dir);
@@ -198,8 +181,8 @@ void FillTakes(HudModel::Takes& t, const std::string& recordKey, const std::stri
 	using TK = HudModel::Takes;
 	using K = Filmmaker::Takes::HudStatus::Kind;
 	const Filmmaker::Takes::HudStatus st = Filmmaker::Takes::GetHudStatus();
-	t.recordKey = recordKey;
-	t.playKey = playKey;
+	if (t.recordKey != recordKey) t.recordKey = recordKey;
+	if (t.playKey != playKey) t.playKey = playKey;
 	switch (st.kind) {
 	case K::Recording: t.kind = TK::Kind::Recording; break;
 	case K::Playing: t.kind = TK::Kind::Playing; break;
@@ -210,15 +193,31 @@ void FillTakes(HudModel::Takes& t, const std::string& recordKey, const std::stri
 	case K::DeadPlays: t.kind = TK::Kind::DeadPlays; break;
 	default: t.kind = TK::Kind::None; break;
 	}
-	t.a = Clock(st.elapsedSec);
-	t.b = st.lengthSec < 0 ? std::string() : Clock(st.lengthSec); // a follower's scene has no end
+	if (t.kind == TK::Kind::None) {
+		if (!t.a.empty()) t.a.clear();
+		if (!t.b.empty()) t.b.clear();
+		t.elapsedSec = -1;
+		t.lengthSec = -1;
+		return;
+	}
+	if (t.elapsedSec != st.elapsedSec || t.a.empty()) {
+		t.elapsedSec = st.elapsedSec;
+		t.a = Clock(st.elapsedSec);
+	}
+	if (st.lengthSec < 0) {
+		if (!t.b.empty()) t.b.clear();
+		t.lengthSec = -1;
+	} else if (t.lengthSec != st.lengthSec || t.b.empty()) {
+		t.lengthSec = st.lengthSec;
+		t.b = Clock(st.lengthSec); // a follower's scene has no end
+	}
 }
 
 // Any private match on this PC, whether or not the menu was ever opened in it (Insert sets it up).
 void FillMatchHint(HudModel::MatchHint& h, const HudModel::Takes& takes, const std::string& key) {
 	h.shown = Filmmaker::Takes::JoinedMatch() && !NativeUi_Up() && takes.kind == HudModel::Takes::Kind::None
 		&& MovieHud_Visible() && !SceneEditor::Enabled();
-	h.key = key;
+	if (h.key != key) h.key = key;
 }
 
 // ---------------------------------------------------------------------------------------- viewport
@@ -236,6 +235,15 @@ void FillViewport(HudModel::Viewport& v) {
 	v.vx = vx; v.vy = vy; v.vw = vw; v.vh = vh;
 }
 
+// Cached HUD keybind display names parsed once per Keybinds_Revision() bump.
+struct CachedHudKeys {
+	std::string keyHide = "F8", keyBack = "\xE2\x86\x90", keyForward = "\xE2\x86\x92", keyXray = "X";
+	std::string keyPlace = "K", keyPlay = "J", keyDelete = "L", keyEdit = "F", keyEase = "F9";
+	int easeKey = 0;
+	std::vector<int> directorKeys;
+	std::string takesRecord = "F6", takesPlay = "F7", testMenu = "Insert";
+};
+
 } // namespace
 
 void FillHudModel(HudModel& out) {
@@ -243,21 +251,50 @@ void FillHudModel(HudModel& out) {
 	FillMovie(out.movie, out.toast);
 	FillCrosshair(out.crosshair);
 	FillFx(out.fx);
-	// The Takes keys come from the same bindings (Input/Keybinds.h).
+
+	// Parse Keybinds_NamesJson() once per binding revision for MovieHud, TakesLineHud and MatchHint.
 	static uint64_t s_rev = ~0ull;
-	static std::string s_record = "F6", s_play = "F7", s_menu = "Insert";
-	if (Keybinds_Revision() != s_rev) {
+	static CachedHudKeys s_keys;
+	const bool keysChanged = (Keybinds_Revision() != s_rev);
+	if (keysChanged) {
 		s_rev = Keybinds_Revision();
 		JsonValue names;
 		if (JsonParse(Keybinds_NamesJson(), names)) {
-			s_record = Str(names, "takes.record", "F6");
-			s_play = Str(names, "takes.play", "F7");
-			s_menu = Str(names, "test.menu", "INS");
-			if (s_menu == "INS") s_menu = "Insert"; // spelled out, for someone who has never pressed it
+			s_keys.keyHide = Str(names, "hud.hide", "F8");
+			s_keys.keyBack = Str(names, "demo.back", "\xE2\x86\x90");
+			s_keys.keyForward = Str(names, "demo.forward", "\xE2\x86\x92");
+			s_keys.keyXray = Str(names, "xray", "X");
+			s_keys.keyPlace = Str(names, "marker.place", "K");
+			s_keys.keyPlay = Str(names, "path.play", "J");
+			s_keys.keyDelete = Str(names, "marker.delete", "L");
+			s_keys.keyEdit = Str(names, "marker.edit", "F");
+			s_keys.keyEase = Str(names, "key.ease", "F9");
+			s_keys.easeKey = InputKeyOf(Keybinds_Key("key.ease"));
+			s_keys.takesRecord = Str(names, "takes.record", "F6");
+			s_keys.takesPlay = Str(names, "takes.play", "F7");
+			s_keys.testMenu = Str(names, "test.menu", "INS");
+			if (s_keys.testMenu == "INS") s_keys.testMenu = "Insert"; // spelled out, for someone who has never pressed it
 		}
+		s_keys.directorKeys.clear();
+		for (int vk = 1; vk < 255; ++vk)
+			if (Keybinds_Uses(vk)) s_keys.directorKeys.push_back(InputKeyOf(vk));
 	}
-	FillTakes(out.takes, s_record, s_play);
-	FillMatchHint(out.matchHint, out.takes, s_menu);
+	if (keysChanged || out.movie.keyHide.empty()) {
+		out.movie.keyHide = s_keys.keyHide;
+		out.movie.keyBack = s_keys.keyBack;
+		out.movie.keyForward = s_keys.keyForward;
+		out.movie.keyXray = s_keys.keyXray;
+		out.movie.keyPlace = s_keys.keyPlace;
+		out.movie.keyPlay = s_keys.keyPlay;
+		out.movie.keyDelete = s_keys.keyDelete;
+		out.movie.keyEdit = s_keys.keyEdit;
+		out.movie.keyEase = s_keys.keyEase;
+		out.movie.easeKey = s_keys.easeKey;
+		out.movie.directorKeys = s_keys.directorKeys;
+	}
+
+	FillTakes(out.takes, s_keys.takesRecord, s_keys.takesPlay);
+	FillMatchHint(out.matchHint, out.takes, s_keys.testMenu);
 	FillViewport(out.viewport);
 }
 

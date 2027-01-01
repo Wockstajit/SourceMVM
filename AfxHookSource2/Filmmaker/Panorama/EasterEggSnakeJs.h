@@ -8,15 +8,14 @@
 // render's estimated time left.
 //
 // The prompt is a small card in the lower third, no dimming: the user may ignore it and keep
-// watching the render. Its buttons and the Y/N/Enter/Esc keys (C++ side) answer it.
+// watching the render. Its buttons and the Y/N/Enter keys (C++ side) answer it; Escape takes it down.
 //
 // The board is sized from the screen: cell = the largest whole size that fits the grid into about
 // 42% of the width and 46% of the height (a corner-of-the-eye game, not a takeover), so it is never
 // cut off at any aspect ratio.
 
 R"EGJS(
-    var snkLayer = layer('MvmEggSnake', '45');
-    snkLayer.visible = false;
+    var snkLayer = null;
     var snkCache = new Map();
     function snkS(p, k, v) { var c = snkCache.get(p); if (!c) { c = {}; snkCache.set(p, c); } if (c[k] !== v) { c[k] = v; p.style[k] = v; } }
     function snkV(p, on) { var c = snkCache.get(p); if (!c) { c = {}; snkCache.set(p, c); } if (c.$v !== on) { c.$v = on; p.visible = on; } }
@@ -41,55 +40,64 @@ R"EGJS(
       return { p: b, l: l };
     }
 
-    var snkDim = snkPanel(snkLayer, '#05030ad8');
-    var snkCard = snkPanel(snkLayer, '#120c1e');
-    snkCard.style.border = '2px solid #7dff8c66';
-    snkCard.style.borderRadius = '12px';
-    var snkTitle = snkLabel(snkCard, '#7dff8c', 22);
-    var snkScore = snkLabel(snkCard, '#ffffff', 15);
-    var snkEta = snkLabel(snkCard, '#ffffff99', 12);
-    var snkBoard = snkPanel(snkCard, '#07050c');
-    snkBoard.style.border = '1px solid #ffffff22';
-    var snkFoodGlow = snkPanel(snkBoard, '#ffd36b33');
-    var snkFood = null;
-    try {
-      snkFood = $.CreatePanel('Image', snkBoard, '', { scaling: 'stretch-to-fit-preserve-aspect' });
-      snkFood.hittest = false;
-      snkFood.style.horizontalAlign = 'left'; snkFood.style.verticalAlign = 'top';
-    } catch (ei) { snkFood = null; }
-    var snkSegs = [];
-    var snkEyes = [snkPanel(snkBoard, '#ffffff'), snkPanel(snkBoard, '#ffffff')];
-    var snkPupils = [snkPanel(snkBoard, '#101010'), snkPanel(snkBoard, '#101010')];
-    var snkTongue = snkPanel(snkBoard, '#ff4d6d');
-    // Segments are created as the snake grows, so later panels would paint over the face: lift it.
-    snkEyes[0].style.zIndex = '5'; snkEyes[1].style.zIndex = '5';
-    snkPupils[0].style.zIndex = '6'; snkPupils[1].style.zIndex = '6'; snkTongue.style.zIndex = '4';
-    var snkMsg = snkLabel(snkCard, '#ffffff', 16);
-    var snkHelp = snkLabel(snkCard, '#ffffff80', 11);
+    var snkDim = null, snkCard = null, snkTitle = null, snkScore = null, snkEta = null;
+    var snkBoard = null, snkFoodGlow = null, snkFood = null, snkSegs = [];
+    var snkEyes = null, snkPupils = null, snkTongue = null, snkMsg = null, snkHelp = null;
+    var askCard = null, askTitle = null, askBody = null, askYes = null, askNo = null;
     var snkIcon = '', snkStr = '', snkS0 = {};
 
-    // The "play Snake while you wait?" prompt.
-    var askCard = snkPanel(snkLayer, '#120c1ef0');
-    askCard.style.border = '2px solid #7dff8c66';
-    askCard.style.borderRadius = '12px';
-    askCard.style.boxShadow = '#000000aa 0px 6px 24px 0px';
-    var askTitle = snkLabel(askCard, '#7dff8c', 20);
-    var askBody = snkLabel(askCard, '#ffffffd0', 14);
-    function askButton(text, word, bg, fg) {
-      var b = snkPanel(askCard, bg);
-      b.hittest = true;
-      b.style.borderRadius = '8px';
-      var l = lbl(b, text, fg, 14);
-      l.style.fontWeight = 'bold';
-      l.style.horizontalAlign = 'center'; l.style.verticalAlign = 'center';
-      b.style.border = '2px solid #00000000';
-      b.SetPanelEvent('onmouseover', function () { b.style.border = '2px solid #ffffffcc'; });
-      b.SetPanelEvent('onmouseout', function () { b.style.border = '2px solid #00000000'; });
-      b.SetPanelEvent('onactivate', function () { cmd('mirv_filmmaker egg snake ' + word); });
-      return b;
+    function ensureSnake() {
+      if (snkLayer) return;
+      snkLayer = layer('MvmEggSnake', '45');
+      snkLayer.visible = false;
+      snkDim = snkPanel(snkLayer, '#05030ad8');
+      snkCard = snkPanel(snkLayer, '#120c1e');
+      snkCard.style.border = '2px solid #7dff8c66';
+      snkCard.style.borderRadius = '12px';
+      snkTitle = snkLabel(snkCard, '#7dff8c', 22);
+      snkScore = snkLabel(snkCard, '#ffffff', 15);
+      snkEta = snkLabel(snkCard, '#ffffff99', 12);
+      snkBoard = snkPanel(snkCard, '#07050c');
+      snkBoard.style.border = '1px solid #ffffff22';
+      snkFoodGlow = snkPanel(snkBoard, '#ffd36b33');
+      snkFood = null;
+      try {
+        snkFood = $.CreatePanel('Image', snkBoard, '', { scaling: 'stretch-to-fit-preserve-aspect' });
+        snkFood.hittest = false;
+        snkFood.style.horizontalAlign = 'left'; snkFood.style.verticalAlign = 'top';
+      } catch (ei) { snkFood = null; }
+      snkEyes = [snkPanel(snkBoard, '#ffffff'), snkPanel(snkBoard, '#ffffff')];
+      snkPupils = [snkPanel(snkBoard, '#101010'), snkPanel(snkBoard, '#101010')];
+      snkTongue = snkPanel(snkBoard, '#ff4d6d');
+      // Segments are created as the snake grows, so later panels would paint over the face: lift it.
+      snkEyes[0].style.zIndex = '5'; snkEyes[1].style.zIndex = '5';
+      snkPupils[0].style.zIndex = '6'; snkPupils[1].style.zIndex = '6'; snkTongue.style.zIndex = '4';
+      snkMsg = snkLabel(snkCard, '#ffffff', 16);
+      snkHelp = snkLabel(snkCard, '#ffffff80', 11);
+
+      // The "play Snake while you wait?" prompt.
+      askCard = snkPanel(snkLayer, '#120c1ef0');
+      askCard.style.border = '2px solid #7dff8c66';
+      askCard.style.borderRadius = '12px';
+      askCard.style.boxShadow = '#000000aa 0px 6px 24px 0px';
+      askTitle = snkLabel(askCard, '#7dff8c', 20);
+      askBody = snkLabel(askCard, '#ffffffd0', 14);
+      function askButton(text, word, bg, fg) {
+        var b = snkPanel(askCard, bg);
+        b.hittest = true;
+        b.style.borderRadius = '8px';
+        var l = lbl(b, text, fg, 14);
+        l.style.fontWeight = 'bold';
+        l.style.horizontalAlign = 'center'; l.style.verticalAlign = 'center';
+        b.style.border = '2px solid #00000000';
+        b.SetPanelEvent('onmouseover', function () { b.style.border = '2px solid #ffffffcc'; });
+        b.SetPanelEvent('onmouseout', function () { b.style.border = '2px solid #00000000'; });
+        b.SetPanelEvent('onactivate', function () { cmd('mirv_filmmaker egg snake ' + word); });
+        return b;
+      }
+      askYes = askButton(T('play   {0}', 'Y'), 'yes', '#3fcf5a', '#07130a');
+      askNo = askButton(T('no thanks   {0}', 'N'), 'no', '#ffffff1c', '#ffffffcc');
     }
-    var askYes = askButton(T('play   {0}', 'Y'), 'yes', '#3fcf5a', '#07130a');
-    var askNo = askButton(T('no thanks   {0}', 'N'), 'no', '#ffffff1c', '#ffffffcc');
 
     function askFrame(S, W, H) {
       var cw = 420, ch = 150, cx = (W - cw) / 2, cy = H * 0.66 - ch / 2;
@@ -115,10 +123,12 @@ R"EGJS(
 
     function snakeFrame(t, sz) {
       var str = root.GetAttributeString('snake', '');
-      if (!str) { snkV(snkLayer, false); return; }
+      if (!str) { if (snkLayer) snkV(snkLayer, false); return; }
       if (str !== snkStr) { snkStr = str; try { snkS0 = JSON.parse(str); } catch (e) { return; } }
       var S = snkS0;
-      snkV(snkLayer, !!(S.on || S.ask));
+      if (!S.on && !S.ask) { if (snkLayer) snkV(snkLayer, false); return; }
+      ensureSnake();
+      snkV(snkLayer, true);
       snkV(askCard, !!S.ask);
       snkV(snkDim, !!S.on); snkV(snkCard, !!S.on);
       if (S.ask) { askFrame(S, sz.w, sz.h); return; }

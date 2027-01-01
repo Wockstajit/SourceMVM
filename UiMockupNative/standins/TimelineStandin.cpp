@@ -87,6 +87,25 @@ void Sync(Model& m) {
 		return std::none_of(p.keys.begin(), p.keys.end(), [&](const CameraPathModel::Key& k) { return k.tick == s.tick; });
 	}), tl.shakes.end());
 
+	// The shake's two curves for the graph (Host/ModelTimeline.cpp ShakeCurve, without its easing).
+	for (TimelineModel::Curve& cv : tl.curves) {
+		if (cv.id.compare(0, 6, "shake.") != 0) continue;
+		const bool speed = cv.id == "shake.speed";
+		cv.keyTick.clear(); cv.keyValue.clear(); cv.sampleTick.clear(); cv.sampleValue.clear();
+		for (size_t i = 0; i < tl.shakes.size(); ++i) {
+			const TimelineModel::Shake& a = tl.shakes[i];
+			if (a.style == TimelineModel::kShakeStop) continue;
+			const double va = speed ? a.speed : a.intensity;
+			cv.keyTick.push_back(a.tick);
+			cv.keyValue.push_back(va);
+			const TimelineModel::Shake* b = i + 1 < tl.shakes.size() ? &tl.shakes[i + 1] : nullptr;
+			cv.sampleTick.push_back(a.tick);
+			cv.sampleValue.push_back(va);
+			cv.sampleTick.push_back(b ? b->tick : p.keys.empty() ? a.tick : std::max(a.tick, p.keys.back().tick));
+			cv.sampleValue.push_back(b && b->style == a.style ? (double)(speed ? b->speed : b->intensity) : va);
+		}
+	}
+
 	const ShellModel& s = m.shell;
 	tl.live[0] = s.camX; tl.live[1] = s.camY; tl.live[2] = s.camZ;
 	tl.live[3] = s.camPitch; tl.live[4] = s.camYaw; tl.live[5] = s.camRoll; tl.live[6] = s.camFov;
@@ -153,34 +172,17 @@ void InitTimeline(Model& m) {
 	SetShake(tl, 42250, 0, 4, 50);
 	SetShake(tl, 43100, TimelineModel::kShakeStop, 5, 50);
 
-	// The graph's other curves (Host/ModelTimeline.cpp FillCurves): the shake's two, flat from the
-	// hand shake to the Stop, then two keyed scene settings eased between their keys.
-	auto curve = [&](const char* id, const char* label, const char* group, double lo, double hi,
-			std::vector<std::pair<double, double>> keys, bool ease) {
+	// The graph's other curves (Host/ModelTimeline.cpp FillCurves): the shake's two here (Sync keeps
+	// them up to date), the keyed scene settings from SyncSceneKeys.
+	for (int param = 0; param < 2; ++param) {
 		TimelineModel::Curve cv;
-		cv.id = id;
-		cv.label = label;
-		cv.group = group;
-		cv.lo = lo;
-		cv.hi = hi;
-		for (size_t i = 0; i < keys.size(); ++i) {
-			cv.keyTick.push_back(keys[i].first);
-			cv.keyValue.push_back(keys[i].second);
-			if (i + 1 == keys.size()) break;
-			const double ta = keys[i].first, tb = keys[i + 1].first, va = keys[i].second, vb = keys[i + 1].second;
-			for (int q = 0; q < 24; ++q) {
-				const double u = q / 24.0;
-				cv.sampleTick.push_back(ta + (tb - ta) * u);
-				cv.sampleValue.push_back(ease ? va + (vb - va) * u * u * (3.0 - 2.0 * u) : va);
-			}
-		}
-		if (!keys.empty()) { cv.sampleTick.push_back(keys.back().first); cv.sampleValue.push_back(keys.back().second); }
+		cv.id = param == 0 ? "shake.intensity" : "shake.speed";
+		cv.label = param == 0 ? "Shake intensity" : "Shake speed";
+		cv.group = "Camera shake";
+		cv.lo = param == 0 ? 1.0 : 10.0;
+		cv.hi = param == 0 ? 10.0 : 100.0;
 		tl.curves.push_back(cv);
-	};
-	curve("shake.intensity", "Shake intensity", "Camera shake", 1.0, 10.0, { { 42250.0, 4.0 }, { 43100.0, 4.0 } }, false);
-	curve("shake.speed", "Shake speed", "Camera shake", 10.0, 100.0, { { 42250.0, 50.0 }, { 43100.0, 50.0 } }, false);
-	curve("env.fogDensity", "Fog density", "Fog", 0.0, 1.0, { { 42100.0, 0.2 }, { 42600.0, 0.55 }, { 43050.0, 0.3 } }, true);
-	curve("exposure", "Exposure", "Lighting", -4.0, 4.0, { { 42300.0, 0.0 }, { 42900.0, 1.2 } }, true);
+	}
 
 	tl.graphLive = false;
 	tl.graphSelCount = 0;
@@ -265,7 +267,7 @@ bool SimulateTimeline(Model& m, const std::string& line) {
 		}
 		if (Is(verb, "pause")) { p.playing = false; p.live = false; return true; }
 		if (Is(verb, "interp") && w.size() >= 4) { p.smooth = !Is(w[3], "linear"); return true; }
-		if (Is(verb, "setval") && w.size() >= 6) {
+		if ((Is(verb, "setval") || Is(verb, "setvalpreview")) && w.size() >= 6) {
 			const int i = inum(3, -1), ch = inum(4, -1);
 			const double v = num(5, 0.0);
 			if (i < 0 || i >= (int)p.keys.size() || ch < 0 || ch >= TimelineModel::kChannels) return true;
@@ -276,6 +278,28 @@ bool SimulateTimeline(Model& m, const std::string& line) {
 			return true;
 		}
 		return false;
+	}
+
+	// The playback loop (Movie/PlaybackLoop.h).
+	if (Is(sub, "loop")) {
+		const int t = inum(3, d.tick);
+		if (Is(verb, "in")) { tl.loopIn = t; if (tl.loopOut <= t) tl.loopOut = -1; }
+		else if (Is(verb, "out")) { tl.loopOut = t; if (tl.loopIn >= t) tl.loopIn = -1; }
+		else if (Is(verb, "fromrender")) { tl.loopIn = tl.renderIn; tl.loopOut = tl.renderOut; }
+		else if (Is(verb, "clear")) { tl.loopIn = tl.loopOut = -1; tl.loopOn = false; }
+		else if (Is(verb, "on") || Is(verb, "off")) tl.loopOn = Is(verb, "on");
+		else return false;
+		tl.loopReady = tl.loopIn >= 0 && tl.loopOut > tl.loopIn;
+		return true;
+	}
+
+	if (Is(sub, "cue") && Is(verb, "rename") && w.size() >= 4) {
+		for (TimelineModel::Cue& c : tl.cues) {
+			if (c.tick != inum(3, -1)) continue;
+			c.name.clear();
+			for (size_t i = 4; i < w.size(); ++i) c.name += (c.name.empty() ? "" : " ") + w[i];
+		}
+		return true;
 	}
 
 	// Cues (Movie/TimelineCues.h: `mirv_filmmaker cue add <tick> [name]|remove <tick>`).

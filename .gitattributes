@@ -17,3 +17,5 @@ Assets/readme/*.webp filter=lfs diff=lfs merge=lfs -text
 # Bundled environment sand maps (CC0) and procedural Russian thistle tumbleweed GLB.
 Assets/environment/sand/*.png filter=lfs diff=lfs merge=lfs -text
 Assets/environment/tumbleweed/*.glb filter=lfs diff=lfs merge=lfs -text
+# AMD-signed FSR Ray Regeneration runtime (redistributable in binary form, see its LICENSE.md).
+ThirdParty/FidelityFX/signedbin/*.dll filter=lfs diff=lfs merge=lfs -text

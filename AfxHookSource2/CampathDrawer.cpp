@@ -19,11 +19,14 @@
 #define _USE_MATH_DEFINES
 #include <math.h>
 
+#include <cstdint>
 #include <stdio.h>
 #include <string>
 
-/// <remarks>Must be at least 4.</remarks>
-const UINT c_VertexBufferVertexCount = 200;
+/// <remarks>Must be at least 4 and a multiple of 4 (<= 65532 for R16_UINT quad IB). Every flush maps the
+/// whole buffer with DISCARD and each marker flushes several times, so keep it small.</remarks>
+const UINT c_VertexBufferVertexCount = 1024;
+const UINT c_IdleReleaseFrames = 120;
 
 const FLOAT c_CampathCrossRadius = 36.0f;
 const FLOAT c_CampathCrossPixelWidth = 4.0f;
@@ -77,8 +80,8 @@ void CCampathDrawer::AutoPolyLineStart()
 void CCampathDrawer::AutoPolyLinePoint(Vector3 previous, Vector3 current, DWORD colorCurrent, Vector3 next)
 {
 	if(m_SolidBatch) AutoSolidFlush();
-	// make sure we have enough space:
-	if(c_VertexBufferVertexCount < m_VertexBufferVertexCount+2)
+	// make sure we have enough space (up to 4 vertices when starting a continuation segment):
+	if(c_VertexBufferVertexCount < m_VertexBufferVertexCount + 4)
 		AutoPolyLineFlush();
 
 	bool isFirst = 0 == m_VertexBufferVertexCount;
@@ -156,19 +159,29 @@ void CCampathDrawer::AutoSingleLineFlush()
 
 	UnlockVertexBuffer();
 
-    UINT stride = sizeof(Vertex);
-    UINT offset = 0;
-    m_DeviceContext->IASetVertexBuffers(0, 1, &m_VertexBuffer, &stride, &offset);
+	UINT stride = sizeof(Vertex);
+	UINT offset = 0;
+	m_DeviceContext->IASetVertexBuffers(0, 1, &m_VertexBuffer, &stride, &offset);
 
-	UINT startVertex = 0;
 	UINT lineCount = m_VertexBufferVertexCount / 4;
-	for(UINT i=0; i<lineCount; ++i)
+	if(lineCount > 0)
 	{
-		// Draw line:
-		m_DeviceContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-		m_DeviceContext->Draw(4, startVertex);		
-
-		startVertex += 4;
+		if(m_QuadIndexBuffer)
+		{
+			m_DeviceContext->IASetIndexBuffer(m_QuadIndexBuffer, DXGI_FORMAT_R16_UINT, 0);
+			m_DeviceContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			m_DeviceContext->DrawIndexed(lineCount * 6, 0, 0);
+		}
+		else
+		{
+			m_DeviceContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+			UINT startVertex = 0;
+			for(UINT i=0; i<lineCount; ++i)
+			{
+				m_DeviceContext->Draw(4, startVertex);
+				startVertex += 4;
+			}
+		}
 	}
 
 	m_VertexBufferVertexCount = 0;
@@ -176,6 +189,7 @@ void CCampathDrawer::AutoSingleLineFlush()
 
 void CCampathDrawer::AutoSingleQuad(Vector3 p0, float t0x, float t0y, Vector3 p1, float t1x, float t1y, Vector3 p2, float t2x, float t2y, Vector3 p3, float t3x, float t3y)
 {
+	if(m_SolidBatch) AutoSolidFlush();
 	// make sure we have space for another line:
 	if(c_VertexBufferVertexCount < m_VertexBufferVertexCount+4)
 		AutoSingleLineFlush();
@@ -198,6 +212,59 @@ void CCampathDrawer::AutoSingleQuadFlush()
 	AutoSingleLineFlush();
 }
 
+namespace {
+template<typename T> inline void SafeReleaseCom(T*& p) { if (p) { p->Release(); p = nullptr; } }
+}
+
+void CCampathDrawer::StateBackup::Save(ID3D11DeviceContext* c) {
+	viewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+	c->RSGetViewports(&viewportCount, viewports);
+	c->RSGetState(&rs);
+	c->OMGetBlendState(&blend, blendFactor, &sampleMask);
+	c->OMGetDepthStencilState(&depth, &stencilRef);
+	c->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtv, &dsv);
+	c->PSGetShaderResources(0, 1, &psSrv);
+	c->PSGetSamplers(0, 1, &psSampler);
+	psInstCount = vsInstCount = gsInstCount = hsInstCount = dsInstCount = 256;
+	c->PSGetShader(&ps, psInst, &psInstCount);
+	c->VSGetShader(&vs, vsInst, &vsInstCount);
+	c->GSGetShader(&gs, gsInst, &gsInstCount);
+	c->HSGetShader(&hs, hsInst, &hsInstCount);
+	c->DSGetShader(&ds, dsInst, &dsInstCount);
+	c->VSGetConstantBuffers(0, 2, vsCbs);
+	c->IAGetPrimitiveTopology(&topology);
+	c->IAGetIndexBuffer(&ib, &ibFormat, &ibOffset);
+	c->IAGetVertexBuffers(0, 1, &vb, &vbStride, &vbOffset);
+	c->IAGetInputLayout(&layout);
+}
+
+void CCampathDrawer::StateBackup::Restore(ID3D11DeviceContext* c) {
+	c->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtv, dsv);
+	for (ID3D11RenderTargetView*& v : rtv) SafeReleaseCom(v);
+	SafeReleaseCom(dsv);
+	c->RSSetViewports(viewportCount, viewports);
+	c->RSSetState(rs); SafeReleaseCom(rs);
+	c->OMSetBlendState(blend, blendFactor, sampleMask); SafeReleaseCom(blend);
+	c->OMSetDepthStencilState(depth, stencilRef); SafeReleaseCom(depth);
+	c->PSSetShaderResources(0, 1, &psSrv); SafeReleaseCom(psSrv);
+	c->PSSetSamplers(0, 1, &psSampler); SafeReleaseCom(psSampler);
+	c->PSSetShader(ps, psInst, psInstCount); SafeReleaseCom(ps);
+	for (UINT i = 0; i < psInstCount; ++i) SafeReleaseCom(psInst[i]);
+	c->VSSetShader(vs, vsInst, vsInstCount); SafeReleaseCom(vs);
+	for (UINT i = 0; i < vsInstCount; ++i) SafeReleaseCom(vsInst[i]);
+	c->GSSetShader(gs, gsInst, gsInstCount); SafeReleaseCom(gs);
+	for (UINT i = 0; i < gsInstCount; ++i) SafeReleaseCom(gsInst[i]);
+	c->HSSetShader(hs, hsInst, hsInstCount); SafeReleaseCom(hs);
+	for (UINT i = 0; i < hsInstCount; ++i) SafeReleaseCom(hsInst[i]);
+	c->DSSetShader(ds, dsInst, dsInstCount); SafeReleaseCom(ds);
+	for (UINT i = 0; i < dsInstCount; ++i) SafeReleaseCom(dsInst[i]);
+	c->VSSetConstantBuffers(0, 2, vsCbs); SafeReleaseCom(vsCbs[0]); SafeReleaseCom(vsCbs[1]);
+	c->IASetPrimitiveTopology(topology);
+	c->IASetIndexBuffer(ib, ibFormat, ibOffset); SafeReleaseCom(ib);
+	c->IASetVertexBuffers(0, 1, &vb, &vbStride, &vbOffset); SafeReleaseCom(vb);
+	c->IASetInputLayout(layout); SafeReleaseCom(layout);
+}
+
 void CCampathDrawer::BeginDevice(ID3D11Device * device)
 {
 	EndDevice();
@@ -206,9 +273,38 @@ void CCampathDrawer::BeginDevice(ID3D11Device * device)
 		return;
 
 	device->AddRef();
-
 	m_Device = device;
-	m_Device->CreateDeferredContext(0,&m_DeviceContext);
+	m_ResourcesInitialized = false;
+	m_IdleFrames = 0;
+}
+
+void CCampathDrawer::EnsureDeviceResources()
+{
+	if(m_ResourcesInitialized || !m_Device)
+		return;
+	m_ResourcesInitialized = true;
+	m_IdleFrames = 0;
+
+	// Static quad index buffer: turns 4-vertex TRIANGLESTRIP quads into a single TRIANGLELIST DrawIndexed.
+	{
+		const UINT maxQuads = c_VertexBufferVertexCount / 4;
+		std::vector<uint16_t> indices(maxQuads * 6);
+		for (UINT q = 0; q < maxQuads; ++q) {
+			const uint16_t base = (uint16_t)(q * 4);
+			indices[q * 6 + 0] = base + 0;
+			indices[q * 6 + 1] = base + 1;
+			indices[q * 6 + 2] = base + 2;
+			indices[q * 6 + 3] = base + 2;
+			indices[q * 6 + 4] = base + 1;
+			indices[q * 6 + 5] = base + 3;
+		}
+		D3D11_BUFFER_DESC ibDesc = {};
+		ibDesc.ByteWidth = (UINT)(indices.size() * sizeof(uint16_t));
+		ibDesc.Usage = D3D11_USAGE_IMMUTABLE;
+		ibDesc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+		D3D11_SUBRESOURCE_DATA ibInit = { indices.data(), 0, 0 };
+		m_Device->CreateBuffer(&ibDesc, &ibInit, &m_QuadIndexBuffer);
+	}
 
 	{
 		size_t size;
@@ -448,7 +544,7 @@ void CCampathDrawer::BeginDevice(ID3D11Device * device)
 
 	// Digits Texture:
 	{
-		void * pImageData = malloc(sizeof(unsigned char*)*4*256*128);
+		void * pImageData = malloc(sizeof(unsigned char)*4*256*128);
 		if(pImageData) {
 			std::wstring fileName = GetHlaeFolderW();
 			fileName += L"resources\\hexfont.tga";
@@ -512,13 +608,13 @@ void CCampathDrawer::BuildPolyLinePoint(Vector3 previous, Vector3 current, DWORD
 	pOutVertexData[1].y = pOutVertexData[0].y = (float)current.Y;
 	pOutVertexData[1].z = pOutVertexData[0].z = (float)current.Z;
 
-	pOutVertexData[3].t1u = pOutVertexData[2].t1u = pOutVertexData[1].t1u = pOutVertexData[0].t1u = (float)toPrevious.X;
-	pOutVertexData[3].t1v = pOutVertexData[2].t1v = pOutVertexData[1].t1v = pOutVertexData[0].t1v = (float)toPrevious.Y;
-	pOutVertexData[3].t1w = pOutVertexData[2].t1w = pOutVertexData[1].t1w = pOutVertexData[0].t1w = (float)toPrevious.Z;
+	pOutVertexData[1].t1u = pOutVertexData[0].t1u = (float)toPrevious.X;
+	pOutVertexData[1].t1v = pOutVertexData[0].t1v = (float)toPrevious.Y;
+	pOutVertexData[1].t1w = pOutVertexData[0].t1w = (float)toPrevious.Z;
 
-	pOutVertexData[3].t2u = pOutVertexData[2].t2u = pOutVertexData[1].t2u = pOutVertexData[0].t2u = (float)toNext.X;
-	pOutVertexData[3].t2v = pOutVertexData[2].t2v = pOutVertexData[1].t2v = pOutVertexData[0].t2v = (float)toNext.Y;
-	pOutVertexData[3].t2w = pOutVertexData[2].t2w = pOutVertexData[1].t2w = pOutVertexData[0].t2w = (float)toNext.Z;
+	pOutVertexData[1].t2u = pOutVertexData[0].t2u = (float)toNext.X;
+	pOutVertexData[1].t2v = pOutVertexData[0].t2v = (float)toNext.Y;
+	pOutVertexData[1].t2w = pOutVertexData[0].t2w = (float)toNext.Z;
 
 	pOutVertexData[0].t0u = 1.0f;
 	pOutVertexData[1].t0u = -1.0f;
@@ -551,12 +647,14 @@ bool CCampathDrawer::Draw_get(void)
 	return m_Draw;
 }
 
-void CCampathDrawer::EndDevice()
+void CCampathDrawer::ReleaseDeviceResources()
 {
-	if(0 == m_Device)
-		return;
-
 	UnloadVertexBuffer();
+
+	if(m_QuadIndexBuffer) {
+		m_QuadIndexBuffer->Release();
+		m_QuadIndexBuffer = nullptr;
+	}
 
 	if(m_DigitsTextureRV) {
 		m_DigitsTextureRV->Release();
@@ -645,11 +743,19 @@ void CCampathDrawer::EndDevice()
 		m_VertexShader = nullptr;
 	}
 
-	if(m_DeviceContext) {
-		m_DeviceContext->Release();
-		m_DeviceContext = nullptr;
-	}
+	m_ResourcesInitialized = false;
+	m_CurrentLineWidth = -1.0f;
+	m_IdleFrames = 0;
+}
 
+void CCampathDrawer::EndDevice()
+{
+	ReleaseRetainedFunctor();
+	if(0 == m_Device)
+		return;
+
+	ReleaseDeviceResources();
+	m_DeviceContext = nullptr;
 	m_Device->Release();
 	m_Device = 0;
 }
@@ -806,7 +912,7 @@ CCampathDrawer::CDynamicProperties::CDynamicProperties(CCampathDrawer * drawer) 
 		m_DrawKeyFrameIndex = 0;
 	}
 
-	if(g_CamPath.CanEval() && 2 <= g_CamPath.GetSize()) {
+	if(drawer->m_Draw && !drawer->m_MarkerStyle && g_CamPath.CanEval() && 2 <= g_CamPath.GetSize()) {
 		m_CurrentValue = g_CamPath.Eval(m_CurTime);
 	}
 }
@@ -815,16 +921,18 @@ CCampathDrawer::CDynamicProperties::CDynamicProperties(CCampathDrawer * drawer) 
 // (CamPathEval::EvalCurves). The line then has to show those positions, or the drawn path is not
 // the path the camera flies. Defined in Filmmaker/Movie/CameraPath.cpp; false => use g_CamPath.
 bool Filmmaker_CampathCurvePoint(double shapeT, double outPos[3]);
-static CamPathValue EvalTrajectoryAt(double t) {
-	CamPathValue v = g_CamPath.Eval(t);
-	double p[3];
-	if (Filmmaker_CampathCurvePoint(t, p)) { v.X = p[0]; v.Y = p[1]; v.Z = p[2]; }
+bool Filmmaker_CampathCurvePosAtSegment(int seg, double s0, double s1, double p, double outPos[3]);
+static CamPathValue MakeTrajectoryValue(const Vector3& y, bool selected) {
+	CamPathValue v;
+	v.X = y.X; v.Y = y.Y; v.Z = y.Z;
+	v.Selected = selected;
 	return v;
 }
 
 CCampathDrawer::CLessDynamicProperties::CLessDynamicProperties(CCampathDrawer * drawer) {
 
 	m_CampathCanEval = g_CamPath.CanEval();
+	m_Keyframes.reserve(g_CamPath.GetSize());
 
 	for (CamPathIterator it = g_CamPath.GetBegin(); it != g_CamPath.GetEnd(); ++it)
 	{
@@ -832,50 +940,58 @@ CCampathDrawer::CLessDynamicProperties::CLessDynamicProperties(CCampathDrawer * 
 	}
 
 	if(m_CampathCanEval && 2 <= m_Keyframes.size()) {
-		// Build trajectory points.
-		// This operation can be quite expensive (up to O(N^2)),
-		// so it should be done only when s.th.
-		// changed (which is what we do here).
+		// Build trajectory points (exact 1024 pts/interval + RDP simplification).
+		// Avoids double-evaluating g_CamPath + curves, and reuses cached points post-RDP.
+		m_TrajectoryPoints.reserve((m_Keyframes.size() - 1) * 32 + 1);
 
 		auto last = g_CamPath.GetBegin();
 		auto it = last;
 
-		TempPoint * pts = new TempPoint[c_CameraTrajectoryMaxPointsPerInterval];
+		std::vector<TempPoint> pts(c_CameraTrajectoryMaxPointsPerInterval);
+		const double invDenom = 1.0 / (double)(c_CameraTrajectoryMaxPointsPerInterval - 1);
+		int seg = 0;
 
-		for(++it; it != g_CamPath.GetEnd(); ++it)
+		for(++it; it != g_CamPath.GetEnd(); ++it, ++seg)
 		{
-			double delta = it.GetTime() - last.GetTime();
+			const double s0 = last.GetTime();
+			const double s1 = it.GetTime();
+			const double delta = s1 - s0;
+			double probePos[3];
+			const bool directCurves = Filmmaker_CampathCurvePosAtSegment(seg, s0, s1, 0.0, probePos);
 
-			for(size_t i = 0; i<c_CameraTrajectoryMaxPointsPerInterval; i++)
+			for(size_t i = 0; i < c_CameraTrajectoryMaxPointsPerInterval; i++)
 			{
-				double t = last.GetTime() + delta*((double)i/(c_CameraTrajectoryMaxPointsPerInterval-1));
-
-				CamPathValue cpv = EvalTrajectoryAt(t);
-
+				const double frac = (double)i * invDenom;
+				const double t = s0 + delta * frac;
 				pts[i].t = t;
-				pts[i].y = Vector3(cpv.X, cpv.Y, cpv.Z);
-				pts[i].nextPt = i+1 <c_CameraTrajectoryMaxPointsPerInterval ? &(pts[i+1]) : 0;
+				if (directCurves) {
+					if (i > 0) Filmmaker_CampathCurvePosAtSegment(seg, s0, s1, frac, probePos);
+					pts[i].y = Vector3(probePos[0], probePos[1], probePos[2]);
+					pts[i].selected = false;
+				} else {
+					CamPathValue cpv = g_CamPath.Eval(t);
+					double p[3];
+					if (Filmmaker_CampathCurvePoint(t, p)) { cpv.X = p[0]; cpv.Y = p[1]; cpv.Z = p[2]; }
+					pts[i].y = Vector3(cpv.X, cpv.Y, cpv.Z);
+					pts[i].selected = cpv.Selected;
+				}
+				pts[i].nextPt = i + 1 < c_CameraTrajectoryMaxPointsPerInterval ? &(pts[i + 1]) : 0;
 			}
 
 			RamerDouglasPeucker(&(pts[0]), &(pts[c_CameraTrajectoryMaxPointsPerInterval-1]), c_CameraTrajectoryEpsilon);
 
-			// add all points except the last one (to avoid duplicates):
+			// add all points except the last one (to avoid duplicates), reusing evaluated positions:
 			for(TempPoint * pt = &(pts[0]); pt && pt->nextPt; pt = pt->nextPt)
 			{
-				m_TrajectoryPoints.emplace_back(
-					pt->t,
-					EvalTrajectoryAt(pt->t));
+				m_TrajectoryPoints.emplace_back(pt->t, MakeTrajectoryValue(pt->y, pt->selected));
 			}
 
 			last = it;
 		}
 
 		// add last point:
-		m_TrajectoryPoints.emplace_back(
-			pts[c_CameraTrajectoryMaxPointsPerInterval-1].t,
-			EvalTrajectoryAt(pts[c_CameraTrajectoryMaxPointsPerInterval-1].t));
-
-		delete[] pts;
+		const TempPoint& endPt = pts[c_CameraTrajectoryMaxPointsPerInterval - 1];
+		m_TrajectoryPoints.emplace_back(endPt.t, MakeTrajectoryValue(endPt.y, endPt.selected));
 	}
 }
 
@@ -895,7 +1011,7 @@ void CCampathDrawer::OnEngineThread_SetupViewDone() {
 	// behind `mirv_campath draw` -- a developer toggle that is OFF by default -- meant the helper
 	// could never appear for a normal user. That is why a positive control for it was never
 	// captured. SuppressForCapture below still keeps it out of every recorded frame.
-	if(!m_Draw && !AnyPivotMarker() && !m_FollowTargetBox.enabled && !SceneOverlay_get())
+	if(!m_Draw && !AnyPivotMarker() && !m_FollowTargetBox.enabled && !m_HasSceneOverlay.load(std::memory_order_acquire))
 		return;
 
 	// Never let the in-world gizmos into a captured frame. Suppressing at the PRODUCER (rather
@@ -907,9 +1023,9 @@ void CCampathDrawer::OnEngineThread_SetupViewDone() {
 	if(m_SuppressForCapture.load(std::memory_order_relaxed) || AfxStreams_IsRcording() || Filmmaker::HudBlackout_Active())
 		return;
 
-	if(nullptr == m_LessDynamicProperties) {
+	if(m_Draw && nullptr == m_LessDynamicProperties) {
 		m_LessDynamicProperties = new CLessDynamicProperties(this); // CPU expensive.
-		m_LessDynamicProperties->AddRef();		
+		m_LessDynamicProperties->AddRef();
 	}
 
 	{
@@ -924,17 +1040,24 @@ void CCampathDrawer::OnEngineThread_SetupViewDone() {
 			}
 		}
 		m_Functors.emplace_back(new CCampathDrawerFunctor(this));
+		m_HasPendingFunctors.store(true, std::memory_order_release);
 	}
 }
 
 void CCampathDrawer::OnEngineThread_EndFrame() {
+	if (!m_HasPendingFunctors.load(std::memory_order_acquire))
+		return;
 	std::unique_lock<std::mutex> lock(m_FunctorMutex);
+	if (m_Functors.empty()) return;
 	m_Functors.emplace_back(nullptr);
 }
 
 void CCampathDrawer::OnRenderThread_Draw(ID3D11DeviceContext * pImmediateContext, const D3D11_VIEWPORT * pViewPort, ID3D11RenderTargetView * pRenderTargetView2, ID3D11DepthStencilView * pDepthStencilView2) {
-	CMaterialSystemFunctor* pFunctor = nullptr;		
-	{
+	const bool hasPending = m_HasPendingFunctors.load(std::memory_order_acquire);
+	if (!hasPending && !m_RetainedFunctor)
+		return;
+	CMaterialSystemFunctor* pFunctor = nullptr;
+	if (hasPending) {
 		std::unique_lock<std::mutex> lock(m_FunctorMutex);
 		if(!m_Functors.empty()) {
 			auto it = m_Functors.begin();
@@ -1000,8 +1123,8 @@ void CCampathDrawer::OnRenderThread_Present() {
 	// The retained redraw functor lives for exactly one frame.
 	ReleaseRetainedFunctor();
 
-	CMaterialSystemFunctor* pFunctor = nullptr;		
-	{
+	if (m_HasPendingFunctors.load(std::memory_order_acquire)) {
+		CMaterialSystemFunctor* pFunctor = nullptr;
 		std::unique_lock<std::mutex> lock(m_FunctorMutex);
 		while(!m_Functors.empty()) {
 			auto it = m_Functors.begin();
@@ -1014,10 +1137,24 @@ void CCampathDrawer::OnRenderThread_Present() {
 				if(m_Functors.size() <= 128) break;
 			}
 		}
-	}	
+		if (m_Functors.empty())
+			m_HasPendingFunctors.store(false, std::memory_order_release);
+	}
+
+	// Release GPU resources (VB, quad IB, shaders, states, digits texture) when hidden/empty.
+	if (m_DrewThisFrame) {
+		m_DrewThisFrame = false;
+		m_IdleFrames = 0;
+	} else if (m_ResourcesInitialized && !m_HasPendingFunctors.load(std::memory_order_relaxed)) {
+		if (++m_IdleFrames >= c_IdleReleaseFrames)
+			ReleaseDeviceResources();
+	}
 }
 
 void CCampathDrawer::SetLineWidth(float width) {
+	if (width == m_CurrentLineWidth)
+		return;
+	m_CurrentLineWidth = width;
 	VS_CONSTANT_BUFFER_WIDTH screenInfo = {
 		{ width, 0, 0, 0 }
 	};
@@ -1033,8 +1170,10 @@ void CCampathDrawer::SetLineWidth(float width) {
 
 void CCampathDrawer::OnPostRenderAllTools_DrawingThread(CDynamicProperties * dynamicPorperties, CLessDynamicProperties * lessDynamicProperties)
 {
+	if (m_Device && !m_ResourcesInitialized)
+		EnsureDeviceResources();
+
 	if(!(m_Device
-		&& m_DeviceContext 
 		&& m_VertexShader && m_PixelShader && m_DrawTextureShader && m_DrawTextureVertexShader
 		&& m_ConstantBuffer
 		&& m_ConstantBufferWidth
@@ -1065,8 +1204,19 @@ void CCampathDrawer::OnPostRenderAllTools_DrawingThread(CDynamicProperties * dyn
 		return;
 	}
 
-	//FLOAT clearColor[4]={0.0f, 0.0f, 0.5f, 1.0f};
-	//m_DeviceContext->ClearRenderTargetView(m_Rtv,clearColor);
+	m_DrewThisFrame = true;
+	m_IdleFrames = 0;
+	m_CurrentLineWidth = -1.0f;
+
+	// Draw directly onto the immediate context with targeted state save/restore,
+	// avoiding DeferredContext + FinishCommandList + ExecuteCommandList(..., TRUE) overhead.
+	GPU_PASS_SCOPE(m_ImmediateContext, "campath drawer");
+	m_StateBackup.Save(m_ImmediateContext);
+	m_DeviceContext = m_ImmediateContext;
+	m_DeviceContext->GSSetShader(nullptr, nullptr, 0);
+	m_DeviceContext->HSSetShader(nullptr, nullptr, 0);
+	m_DeviceContext->DSSetShader(nullptr, nullptr, 0);
+
 	m_DeviceContext->OMSetRenderTargets(1,&m_Rtv2,m_Dsv2);
 
 	m_DeviceContext->PSSetSamplers(0,1,&m_SamplerState);
@@ -1119,7 +1269,7 @@ void CCampathDrawer::OnPostRenderAllTools_DrawingThread(CDynamicProperties * dyn
 
 		double curTime = dynamicPorperties->GetCurTime();
 		bool inCampath = dynamicPorperties->GetInCampath();
-		bool campathCanEval = lessDynamicProperties->GetCampathCanEval();
+		bool campathCanEval = lessDynamicProperties && lessDynamicProperties->GetCampathCanEval();
 		bool campathEnabled = dynamicPorperties->GetCampathEnabled();
 		bool cameraMightBeSelected = false;
 
@@ -1145,7 +1295,7 @@ void CCampathDrawer::OnPostRenderAllTools_DrawingThread(CDynamicProperties * dyn
 
 		// Draw keyframes index:
 		float drawKeyFrameIndex = dynamicPorperties->GetDrawKeyframeIndex();
-		if (drawKeyFrameIndex) {
+		if (drawKeyFrameIndex && lessDynamicProperties) {
 			if (m_DigitsTextureRV)
 			{
 				m_DeviceContext->IASetInputLayout(m_InputLayoutDigits);
@@ -1241,10 +1391,11 @@ void CCampathDrawer::OnPostRenderAllTools_DrawingThread(CDynamicProperties * dyn
 		m_DeviceContext->PSSetShader(m_PixelShader, NULL, 0);
 
 		// Draw trajectory:
-		if(dynamicPorperties->GetDrawCampath() && 2 <= lessDynamicProperties->GetKeyframesSize() && lessDynamicProperties->GetCampathCanEval())
+		if(lessDynamicProperties && dynamicPorperties->GetDrawCampath() && 2 <= lessDynamicProperties->GetKeyframesSize() && lessDynamicProperties->GetCampathCanEval())
 		{
 			this->SetLineWidth(c_CameraTrajectoryPixelWidth);
-			std::vector<Vector3> markerTrajectory; // markerStyle: the Freeze / Live line, drawn whole after the loop
+			m_ScratchTrajectory.clear();
+			std::vector<Vector3>& markerTrajectory = m_ScratchTrajectory; // markerStyle: the Freeze / Live line, drawn whole after the loop
 
 			AutoPolyLineStart();
 
@@ -1365,10 +1516,14 @@ void CCampathDrawer::OnPostRenderAllTools_DrawingThread(CDynamicProperties * dyn
 
 			AutoPolyLineFlush();
 			if(markerStyle)
-				DrawPathMarker(markerView, markerTrajectory, std::vector<Vector3>(), markerRgb, 210, c_MarkerTrajectoryPixelWidth, false);
+			{
+				static const std::vector<Vector3> kEmptyKeys;
+				DrawPathMarker(markerView, markerTrajectory, kEmptyKeys, markerRgb, 210, c_MarkerTrajectoryPixelWidth, false);
+			}
 		}
 
 		// Draw keyframes:
+		if (lessDynamicProperties)
 		{
 			// The keys' cameras: solid markers in the global Freeze (blue) / Live (gold) colour, the
 			// aimed-at one lit white (SceneMarkerMath.h).
@@ -1387,13 +1542,13 @@ void CCampathDrawer::OnPostRenderAllTools_DrawingThread(CDynamicProperties * dyn
 					if (axis)
 					{
 						const double gcross = c_CampathCrossRadius * gscale;
-						const std::vector<MarkerEdge> cross = {
+						const MarkerEdge cross[3] = {
 							{ Vector3(cpv.X - gcross, cpv.Y, cpv.Z), Vector3(cpv.X + gcross, cpv.Y, cpv.Z) },
 							{ Vector3(cpv.X, cpv.Y - gcross, cpv.Z), Vector3(cpv.X, cpv.Y + gcross, cpv.Z) },
 							{ Vector3(cpv.X, cpv.Y, cpv.Z - gcross), Vector3(cpv.X, cpv.Y, cpv.Z + gcross) },
 						};
 						const Filmmaker::Marker::Rgb c = hi ? Filmmaker::Marker::kSelected : markerRgb;
-						DrawMarkerEdges(cross, D3DCOLOR_RGBA(c.r, c.g, c.b, 255), c_MarkerEdgePixelWidth * 0.8f);
+						DrawMarkerEdges(cross, 3, D3DCOLOR_RGBA(c.r, c.g, c.b, 255), c_MarkerEdgePixelWidth * 0.8f);
 					}
 					if (cam) DrawCameraMarker(markerView, cpv, markerRgb, hi, sw, sh, gscale);
 				}
@@ -1545,9 +1700,9 @@ void CCampathDrawer::OnPostRenderAllTools_DrawingThread(CDynamicProperties * dyn
 				DrawMarkerBox(markerView, boxCentre, boxAxes, boxHalf, cyan, nullptr, 30);
 				AutoSolidFlush();
 			}
-			std::vector<MarkerEdge> boxEdges;
-			for (int edge = 0; edge < 12; ++edge) boxEdges.push_back({ corners[kBoxEdges[edge][0]], corners[kBoxEdges[edge][1]] });
-			DrawMarkerEdges(boxEdges, D3DCOLOR_RGBA(cyan.r, cyan.g, cyan.b, 230), c_MarkerEdgePixelWidth * 0.8f);
+			MarkerEdge boxEdges[12];
+			for (int edge = 0; edge < 12; ++edge) boxEdges[edge] = { corners[kBoxEdges[edge][0]], corners[kBoxEdges[edge][1]] };
+			DrawMarkerEdges(boxEdges, 12, D3DCOLOR_RGBA(cyan.r, cyan.g, cyan.b, 230), c_MarkerEdgePixelWidth * 0.8f);
 			this->SetLineWidth(c_CameraPixelWidth);
 		}
 
@@ -1561,8 +1716,17 @@ void CCampathDrawer::OnPostRenderAllTools_DrawingThread(CDynamicProperties * dyn
 		const PivotMarker pivotMarker = dynamicPorperties->GetPivotMarker(slot);
 		if (pivotMarker.enabled && pivotMarker.radius > 0.0f)
 		{
-			const int kPivotSegments = 24;
-			const double kPivotTau = 6.283185307179586;
+			constexpr int kPivotSegments = 24;
+			static const struct PivotCircleLut {
+				float c[kPivotSegments + 1], s[kPivotSegments + 1];
+				PivotCircleLut() {
+					constexpr double kTau = 6.283185307179586;
+					for (int i = 0; i <= kPivotSegments; ++i) {
+						const double a = (kTau * i) / kPivotSegments;
+						c[i] = (float)cos(a); s[i] = (float)sin(a);
+					}
+				}
+			} kPivotLut;
 			struct PivotGlowPass { float widthMul; unsigned char alpha; };
 			static const PivotGlowPass kPivotGlow[] = { {3.0f, 40}, {1.0f, 210} };
 			// Ignore depth: the viewmodel is drawn over this pass, so a depth-tested marker is
@@ -1580,12 +1744,10 @@ void CCampathDrawer::OnPostRenderAllTools_DrawingThread(CDynamicProperties * dyn
 				{
 					for (int seg = 0; seg < kPivotSegments; ++seg)
 					{
-						const double a0 = (kPivotTau * seg) / kPivotSegments;
-						const double a1 = (kPivotTau * (seg + 1)) / kPivotSegments;
-						const float c0 = (float)(cos(a0) * pivotMarker.radius);
-						const float s0 = (float)(sin(a0) * pivotMarker.radius);
-						const float c1 = (float)(cos(a1) * pivotMarker.radius);
-						const float s1 = (float)(sin(a1) * pivotMarker.radius);
+						const float c0 = kPivotLut.c[seg] * pivotMarker.radius;
+						const float s0 = kPivotLut.s[seg] * pivotMarker.radius;
+						const float c1 = kPivotLut.c[seg + 1] * pivotMarker.radius;
+						const float s1 = kPivotLut.s[seg + 1] * pivotMarker.radius;
 						Vector3 p0, p1;
 						if (0 == axis) {
 							p0 = Vector3(pivotMarker.x + c0, pivotMarker.y + s0, pivotMarker.z);
@@ -1626,18 +1788,19 @@ void CCampathDrawer::OnPostRenderAllTools_DrawingThread(CDynamicProperties * dyn
 						(double)planeOrigin.X, (double)planeOrigin.Y, (double)planeOrigin.Z);
 				}
 			}
-			std::vector<Vector3> pathPoints, pathKeys;
+			m_ScratchPathPoints.clear(); m_ScratchPathKeys.clear();
 			for (const auto& path : overlay->paths)
 			{
-				pathPoints.clear();
-				pathKeys.clear();
-				for (const auto& p : path.points) pathPoints.push_back(Vector3(p[0], p[1], p[2]));
-				for (const auto& k : path.keys) pathKeys.push_back(Vector3(k[0], k[1], k[2]));
-				DrawPathMarker(markerView, pathPoints, pathKeys, Filmmaker::Marker::Rgb{ path.colour.r, path.colour.g, path.colour.b },
+				m_ScratchPathPoints.clear();
+				m_ScratchPathKeys.clear();
+				for (const auto& p : path.points) m_ScratchPathPoints.push_back(Vector3(p[0], p[1], p[2]));
+				for (const auto& k : path.keys) m_ScratchPathKeys.push_back(Vector3(k[0], k[1], k[2]));
+				DrawPathMarker(markerView, m_ScratchPathPoints, m_ScratchPathKeys, Filmmaker::Marker::Rgb{ path.colour.r, path.colour.g, path.colour.b },
 					path.colour.a, c_SceneOverlayPathPixelWidth, path.selected);
 			}
 			// Far to near: the markers write no depth, so a near one has to be drawn over a far one.
-			std::vector<std::pair<double, const Filmmaker::SceneOverlay::Glyph*>> farToNear;
+			m_ScratchFarToNear.clear();
+			auto& farToNear = m_ScratchFarToNear;
 			for (const auto& glyph : overlay->glyphs)
 			{
 				const Filmmaker::Marker::Vec d = Filmmaker::Marker::Vec{ glyph.pos[0], glyph.pos[1], glyph.pos[2] } - markerView.eye;
@@ -1668,7 +1831,7 @@ void CCampathDrawer::OnPostRenderAllTools_DrawingThread(CDynamicProperties * dyn
 		// distance along the path and the gizmo drifts with the demo clock. Skip it
 		// while the marker workflow owns the path (markerStyle); plain mirv_campath
 		// (markerStyle == false, time-keyed) still gets its live camera.
-		if(!markerStyle && dynamicPorperties->GetInCampath() && lessDynamicProperties->GetCampathCanEval())
+		if(!markerStyle && dynamicPorperties->GetInCampath() && campathCanEval)
 		{
 			DWORD colourCam = dynamicPorperties->GetCampathEnabled()
 				? D3DCOLOR_RGBA(
@@ -1692,16 +1855,10 @@ void CCampathDrawer::OnPostRenderAllTools_DrawingThread(CDynamicProperties * dyn
 		}
 	}
 
-	//
-	ID3D11CommandList * pCommandList = nullptr;
-	m_DeviceContext->FinishCommandList(FALSE, &pCommandList);
-	if(pCommandList) {
-		GPU_PASS_SCOPE(m_ImmediateContext, "campath drawer");
-		m_ImmediateContext->ExecuteCommandList(pCommandList,
-			TRUE // RestoreContextState has quite some performance impact on TRUE, let's try FALSE first
-		);
-		pCommandList->Release();
-	}
+	// Ensure any unflushed vertices are released before restoring immediate-context state.
+	AutoSolidFlush();
+	m_DeviceContext = nullptr;
+	m_StateBackup.Restore(m_ImmediateContext);
 }
 
 void CCampathDrawer::DrawCamera(const CamPathValue & cpv, DWORD colour, int screenWidth, int screenHeight, double sizeScale)
@@ -1812,16 +1969,16 @@ void CCampathDrawer::AutoSolidFlush()
 	m_VertexBufferVertexCount = 0;
 }
 
-void CCampathDrawer::DrawMarkerEdges(const std::vector<MarkerEdge> & edges, DWORD colour, float pixelWidth)
+void CCampathDrawer::DrawMarkerEdges(const MarkerEdge * edges, size_t count, DWORD colour, float pixelWidth)
 {
 	AutoSingleLineFlush();
-	if (edges.empty()) return;
+	if (!edges || count == 0) return;
 	// Every underline first, then every colour: an edge's underline must not cut the one before it.
 	SetLineWidth(pixelWidth * 2.2f);
-	for (const MarkerEdge & e : edges) AutoSingleLine(e.from, c_MarkerUnderline, e.to, c_MarkerUnderline);
+	for (size_t i = 0; i < count; ++i) AutoSingleLine(edges[i].from, c_MarkerUnderline, edges[i].to, c_MarkerUnderline);
 	AutoSingleLineFlush();
 	SetLineWidth(pixelWidth);
-	for (const MarkerEdge & e : edges) AutoSingleLine(e.from, colour, e.to, colour);
+	for (size_t i = 0; i < count; ++i) AutoSingleLine(edges[i].from, colour, edges[i].to, colour);
 	AutoSingleLineFlush();
 }
 
@@ -1852,18 +2009,31 @@ void CCampathDrawer::DrawMarkerSphere(const MarkerView & view, Vec centre, doubl
 {
 	using namespace Filmmaker::Marker;
 	// Shaded at its corners, so the colour runs smoothly over the facets.
-	const int kRings = 7, kSegments = 12;
-	auto normalAt = [&](int ring, int seg) {
-		const double theta = M_PI * ring / kRings, phi = 2.0 * M_PI * seg / kSegments;
-		return Vec{ sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta) };
-	};
+	constexpr int kRings = 7, kSegments = 12;
+	static const struct SphereLut {
+		Vec n[kRings + 1][kSegments + 1];
+		Vec mid[kRings][kSegments];
+		SphereLut() {
+			for (int ring = 0; ring <= kRings; ++ring) {
+				const double theta = M_PI * ring / kRings;
+				const double st = sin(theta), ct = cos(theta);
+				for (int seg = 0; seg <= kSegments; ++seg) {
+					const double phi = 2.0 * M_PI * seg / kSegments;
+					n[ring][seg] = Vec{ st * cos(phi), st * sin(phi), ct };
+				}
+			}
+			for (int ring = 0; ring < kRings; ++ring)
+				for (int seg = 0; seg < kSegments; ++seg)
+					mid[ring][seg] = Unit(n[ring][seg] + n[ring][seg + 1] + n[ring + 1][seg + 1] + n[ring + 1][seg]);
+		}
+	} kSphere;
 	for (int ring = 0; ring < kRings; ++ring)
 	{
 		for (int seg = 0; seg < kSegments; ++seg)
 		{
-			const Vec n[4] = { normalAt(ring, seg), normalAt(ring, seg + 1), normalAt(ring + 1, seg + 1), normalAt(ring + 1, seg) };
-			const Vec mid = Unit(n[0] + n[1] + n[2] + n[3]);
+			const Vec& mid = kSphere.mid[ring][seg];
 			if (!FacesViewer(mid, centre + radius * mid, view.eye)) continue;
+			const Vec n[4] = { kSphere.n[ring][seg], kSphere.n[ring][seg + 1], kSphere.n[ring + 1][seg + 1], kSphere.n[ring + 1][seg] };
 			Vector3 p[4];
 			DWORD c[4];
 			for (int v = 0; v < 4; ++v)
@@ -1880,25 +2050,41 @@ void CCampathDrawer::DrawMarkerSphere(const MarkerView & view, Vec centre, doubl
 void CCampathDrawer::DrawMarkerDisc(const MarkerView & view, Vec centre, double radius, DWORD centreColour, DWORD rimColour)
 {
 	// Turned to the viewer; the colour runs from the centre to the rim (a glow fades to nothing).
-	const int kSegments = 20;
+	constexpr int kSegments = 20;
+	static const struct DiscLut {
+		double c[kSegments + 1], s[kSegments + 1];
+		DiscLut() {
+			for (int i = 0; i <= kSegments; ++i) {
+				const double a = 2.0 * M_PI * i / kSegments;
+				c[i] = cos(a); s[i] = sin(a);
+			}
+		}
+	} kDisc;
 	const Vector3 mid = ToVector3(centre);
 	auto rim = [&](int i) {
-		const double a = 2.0 * M_PI * i / kSegments;
-		return ToVector3(centre + (radius * cos(a)) * view.right + (radius * sin(a)) * view.up);
+		return ToVector3(centre + (radius * kDisc.c[i]) * view.right + (radius * kDisc.s[i]) * view.up);
 	};
 	for (int i = 0; i < kSegments; ++i) AutoSolidTri(mid, centreColour, rim(i), rimColour, rim(i + 1), rimColour);
 }
 
 void CCampathDrawer::DrawMarkerRing(const MarkerView & view, Vec centre, double radius, DWORD colour, float pixelWidth)
 {
-	const int kSegments = 24;
+	constexpr int kSegments = 24;
+	static const struct RingLut {
+		double c[kSegments + 1], s[kSegments + 1];
+		RingLut() {
+			for (int i = 0; i <= kSegments; ++i) {
+				const double a = 2.0 * M_PI * i / kSegments;
+				c[i] = cos(a); s[i] = sin(a);
+			}
+		}
+	} kRing;
 	auto at = [&](int i) {
-		const double a = 2.0 * M_PI * i / kSegments;
-		return ToVector3(centre + (radius * cos(a)) * view.right + (radius * sin(a)) * view.up);
+		return ToVector3(centre + (radius * kRing.c[i]) * view.right + (radius * kRing.s[i]) * view.up);
 	};
-	std::vector<MarkerEdge> edges;
-	for (int i = 0; i < kSegments; ++i) edges.push_back({ at(i), at(i + 1) });
-	DrawMarkerEdges(edges, colour, pixelWidth);
+	MarkerEdge edges[kSegments];
+	for (int i = 0; i < kSegments; ++i) edges[i] = { at(i), at(i + 1) };
+	DrawMarkerEdges(edges, kSegments, colour, pixelWidth);
 }
 
 void CCampathDrawer::DrawCameraMarker(const MarkerView & view, const CamPathValue & cpv, Rgb rgb, bool selected,
@@ -1957,12 +2143,12 @@ void CCampathDrawer::DrawCameraMarker(const MarkerView & view, const CamPathValu
 	}
 
 	const Rgb edge = selected ? kSelected : rgb;
-	const std::vector<MarkerEdge> edges = {
+	const MarkerEdge edges[11] = {
 		{ ToVector3(lu), ToVector3(ru) }, { ToVector3(ru), ToVector3(rd) }, { ToVector3(rd), ToVector3(ld) }, { ToVector3(ld), ToVector3(lu) },
 		{ ToVector3(eye), ToVector3(lu) }, { ToVector3(eye), ToVector3(ru) }, { ToVector3(eye), ToVector3(rd) }, { ToVector3(eye), ToVector3(ld) },
 		{ ToVector3(t0), ToVector3(tip) }, { ToVector3(tip), ToVector3(t1) }, { ToVector3(t1), ToVector3(t0) },
 	};
-	DrawMarkerEdges(edges, Rgba(edge, 255), c_MarkerEdgePixelWidth);
+	DrawMarkerEdges(edges, 11, Rgba(edge, 255), c_MarkerEdgePixelWidth);
 }
 
 void CCampathDrawer::DrawLightMarker(const MarkerView & view, const Filmmaker::SceneOverlay::Glyph & glyph, double sizeScale)
@@ -1979,7 +2165,6 @@ void CCampathDrawer::DrawLightMarker(const MarkerView & view, const Filmmaker::S
 	const Rgb lit = Mix(emit, kSelected, 0.5); // a lit lens or panel: the light's own colour, toward white
 	const Rgb edge = glyph.selected ? kSelected : kind;
 	const bool viewerInFront = Dot(view.eye - c, f) > 0;
-	std::vector<MarkerEdge> edges;
 
 	switch (glyph.kind)
 	{
@@ -2031,12 +2216,13 @@ void CCampathDrawer::DrawLightMarker(const MarkerView & view, const Filmmaker::S
 			else { drawBeam(); drawLamp(); }
 			AutoSolidFlush();
 		}
-		const int kRim = 24;
+		constexpr int kRim = 24;
+		MarkerEdge rimEdges[kRim];
 		for (int i = 0; i < kRim; ++i)
-			edges.push_back({ ToVector3(around(rimCentre, beam.rim, i, kRim)), ToVector3(around(rimCentre, beam.rim, i + 1, kRim)) });
+			rimEdges[i] = { ToVector3(around(rimCentre, beam.rim, i, kRim)), ToVector3(around(rimCentre, beam.rim, i + 1, kRim)) };
 		// The beam's rim stays in its kind's colour: the selected one is ringed white below, and a
 		// white rim beside that ring read as two selection marks (2026-10-17).
-		DrawMarkerEdges(edges, Rgba(kind, 200), c_MarkerEdgePixelWidth * 0.7f);
+		DrawMarkerEdges(rimEdges, kRim, Rgba(kind, 200), c_MarkerEdgePixelWidth * 0.7f);
 		break;
 	}
 	case Kind::AreaLight:
@@ -2069,9 +2255,10 @@ void CCampathDrawer::DrawLightMarker(const MarkerView & view, const Filmmaker::S
 			else { drawShaft(); drawPanel(); }
 			AutoSolidFlush();
 		}
-		for (int i = 0; i < 4; ++i) edges.push_back({ ToVector3(corners[i]), ToVector3(corners[(i + 1) % 4]) });
-		edges.push_back({ ToVector3(face), ToVector3(face + (1.6 * radius) * f) }); // where it points
-		DrawMarkerEdges(edges, Rgba(edge, 255), c_MarkerEdgePixelWidth);
+		MarkerEdge panelEdges[5];
+		for (int i = 0; i < 4; ++i) panelEdges[i] = { ToVector3(corners[i]), ToVector3(corners[(i + 1) % 4]) };
+		panelEdges[4] = { ToVector3(face), ToVector3(face + (1.6 * radius) * f) }; // where it points
+		DrawMarkerEdges(panelEdges, 5, Rgba(edge, 255), c_MarkerEdgePixelWidth);
 		break;
 	}
 	default:
@@ -2297,16 +2484,7 @@ void CCampathDrawer::RamerDouglasPeucker(TempPoint * start, TempPoint * end, dou
 
 void CCampathDrawer::Reset()
 {
-	UnloadVertexBuffer();
-	if(m_DigitsTextureRV) {
-		m_DigitsTextureRV->Release();
-		m_DigitsTextureRV = nullptr;
-	}
-	if (m_DigitsTexture)
-	{
-		m_DigitsTexture->Release();
-		m_DigitsTexture = nullptr;
-	}
+	ReleaseDeviceResources();
 }
 
 double CCampathDrawer::ShortestDistanceToSegment(TempPoint * pt, TempPoint * start, TempPoint * end)

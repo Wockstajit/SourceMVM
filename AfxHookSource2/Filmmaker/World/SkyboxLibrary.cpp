@@ -23,6 +23,7 @@ namespace {
 
 std::vector<SkyboxEntry> g_entries;
 std::string g_current;
+std::string g_cachedListJson;
 bool g_loadedOnce = false;
 
 void ExecCmd(const char* command) {
@@ -240,6 +241,25 @@ void SkyboxLibrary_Refresh() {
 		g_entries.push_back(e);
 	}
 
+	std::ostringstream listBuf;
+	listBuf << ",\"skyList\":[";
+	for (size_t i = 0; i < g_entries.size(); ++i) {
+		const SkyboxEntry& e = g_entries[i];
+		if (i) listBuf << ",";
+		listBuf << "{\"name\":\"" << JsonEscape(e.name) << "\""
+		        << ",\"label\":\"" << JsonEscape(e.label) << "\""
+		        << ",\"image\":\"" << JsonEscape(e.image) << "\""
+		        << ",\"material\":\"" << JsonEscape(e.material) << "\""   // the native picker's thumbnail source
+		        << ",\"rotation\":" << e.rotation
+		        << ",\"flipped\":" << (e.flipped ? "true" : "false")
+		        // Whether the Settings tab can rebuild this one at all: a stock sky has no source image
+		        // to re-roll, so the UI greys out rotate/flip instead of failing on click.
+		        << ",\"editable\":" << (!e.sourcePath.empty() ? "true" : "false")
+		        << ",\"builtin\":" << (e.builtin ? "true" : "false") << "}";
+	}
+	listBuf << "]";
+	g_cachedListJson = listBuf.str();
+
 	MvmDebugLog_Linef("world.sky", "refresh: %d custom + %d builtin from \"%s\"",
 		customCount, (int)(sizeof(kBuiltins) / sizeof(kBuiltins[0])), indexPath.c_str());
 }
@@ -367,24 +387,8 @@ bool SkyboxLibrary_Delete(const char* name, std::string* outReason) {
 }
 
 void SkyboxLibrary_AppendStateJson(std::ostringstream& o) {
-	const std::vector<SkyboxEntry>& entries = SkyboxLibrary_Entries();
-	o << ",\"skyCurrent\":\"" << JsonEscape(g_current) << "\"";
-	o << ",\"skyList\":[";
-	for (size_t i = 0; i < entries.size(); ++i) {
-		const SkyboxEntry& e = entries[i];
-		if (i) o << ",";
-		o << "{\"name\":\"" << JsonEscape(e.name) << "\""
-		  << ",\"label\":\"" << JsonEscape(e.label) << "\""
-		  << ",\"image\":\"" << JsonEscape(e.image) << "\""
-		  << ",\"material\":\"" << JsonEscape(e.material) << "\""   // the native picker's thumbnail source
-		  << ",\"rotation\":" << e.rotation
-		  << ",\"flipped\":" << (e.flipped ? "true" : "false")
-		  // Whether the Settings tab can rebuild this one at all: a stock sky has no source image
-		  // to re-roll, so the UI greys out rotate/flip instead of failing on click.
-		  << ",\"editable\":" << (!e.sourcePath.empty() ? "true" : "false")
-		  << ",\"builtin\":" << (e.builtin ? "true" : "false") << "}";
-	}
-	o << "]";
+	if (!g_loadedOnce) SkyboxLibrary_Refresh();
+	o << ",\"skyCurrent\":\"" << JsonEscape(g_current) << "\"" << g_cachedListJson;
 }
 
 void SkyboxLibrary_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {

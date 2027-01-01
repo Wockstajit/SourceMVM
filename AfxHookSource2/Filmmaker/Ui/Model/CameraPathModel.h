@@ -2,7 +2,7 @@
 
 // The camera path the Path section edits: keys, the whole-path curve and speed, the cameras (tracks)
 // and the cuts between them. Filled by the host from CamMarkers, CameraPath and CameraTracks
-// (Host/ModelCamera.cpp), the same reads the Panorama editor's state JSON made.
+// (Host/ModelPath.cpp), the same reads the Panorama editor's state JSON made.
 //
 // Engine-free.
 
@@ -34,9 +34,15 @@ struct CameraPathModel {
 	bool playing = false;         // the path is playing (J)
 	bool live = false;            // ... and driving the view
 	bool pauseAfterCapture = false;
+	bool interpDegraded = false;  // Smooth picked with <3 keys (straight chord, timing eased only)
+	bool canPlay = false;         // CameraPath::CanPlayPath() (2+ keys or playable cut program)
+	bool repositioning = false;   // CameraPath::GetMode() == Mode::Reposition
+	bool hasUndoInfo = false;     // true when host fills canUndo/canRedo from CameraPath stamps
+	bool canUndo = false;         // CameraPath::CurveUndoStamp() != 0
+	bool canRedo = false;         // CameraPath::CurveRedoStamp() != 0
 
 	// Cameras (Cam A, Cam B, ...) and the cuts between them.
-	struct Track { std::string name; };
+	struct Track { std::string name; int keys = 0; int firstTick = 0; int lastTick = 0; };
 	struct Cut { int tick = 0; int track = 0; };
 	std::vector<Track> tracks;
 	int activeTrack = 0;          // the camera being edited

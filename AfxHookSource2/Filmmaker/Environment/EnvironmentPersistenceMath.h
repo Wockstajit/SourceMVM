@@ -51,6 +51,15 @@ struct SceneSaveQueue {
         if (success) { saved = pending; dirty = false; retryAt = 0; }
         else retryAt = now + 5000;
     }
+    // A snapshot already completed as saved never reached the disk: queue it again after a wait.
+    // Newer edits still waiting win over it, and undoing back to it no longer counts as saved.
+    void Requeue(const std::string& bytes, uint64_t now) {
+        saved.clear();
+        if (dirty) return;
+        pending = bytes;
+        dirty = true;
+        retryAt = now + 5000;
+    }
 };
 inline void BindSceneSaveQueue(SceneSaveQueue &active,std::map<std::string,SceneSaveQueue> &unsaved,const std::string& map) {
     if(active.dirty&&!active.map.empty())unsaved[active.map]=active;

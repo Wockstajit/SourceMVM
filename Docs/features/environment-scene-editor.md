@@ -433,21 +433,29 @@ open air reaches in under cover, which the sky map cannot. It is a grid of 16-un
 playable map (at most 320 × 320 × 96; a larger map gets wider voxels), baked once per map on worker
 threads:
 
-1. A voxel is open when nothing is above it. Five rays come down each column, and the highest thing
-   any of them meets is the roof, so a seam between two roof meshes does not open a column indoors.
+1. A voxel is open when the sky is clear above most of it. Five rays come down each column: three of
+   them, or the centre one and another, must get through. A narrow gap between two roofs opens, and a
+   seam between two roof meshes, which lets one ray through, does not.
 2. Two neighbouring voxels are joined when the ray between their centres and most of four rays
    beside it (0.15 of a voxel out) are clear. A crack between a wall and a ceiling, or a seam between
-   two meshes, does not join a sealed room to the street; a doorway or window does.
+   two meshes, does not join a sealed room to the street; a doorway or window does. Two open voxels
+   above every surface over their columns are joined without asking. That height comes from the
+   triangles (`WeatherCoverTop`) and not from the five rays, which a thin yard wall can stand between.
 3. Open air spreads from the open voxels through the joins and keeps 79 % per 16 units across a wide
    opening. Walls do not pass it. A wide opening lets more through than a narrow one, and a crack
    lets through next to nothing.
 
 A surface's exposure is the larger of the two. Snow is full where the volume holds 45 % or more and
 gone under 10 %; wet reaches further, down to 3 %. Through a wide tall doorway that is snow about
-24 to 90 units in, and through an ordinary door less. The volume is stored as eighth roots in one
-R8 texture (about 5 MB on Inferno), so a lookup between a street and the sealed room behind a thin
-wall leaks about 3 units and not 13. The voxel under a floor copies the air above it, so floors read
-the air and not the ground.
+24 to 90 units in, and through an ordinary door less. Exposure and traffic are stored as eighth roots,
+so a lookup between a street and the sealed room behind a thin wall leaks about 3 units and not 13. The
+voxel under a floor copies the air above it, so floors read the air and not the ground.
+
+The texture holds eight bytes a voxel (about 42 MB on Inferno) in two RGBA8 slabs side by side: open
+air, traffic, wall nearness and corner (`WeatherCoverDriftFields`), then how much slanting sky each
+place sees to the north, east, south and west (`WeatherCoverSlantSky`). All of it is worked out from the
+joins, without more rays. The processor keeps only the open air, one byte a voxel. A change to what is
+baked bumps `kCoverVersion`.
 
 The bake runs on eight threads at below-normal priority. Its ray grid covers only the triangles in
 and above the volume: over a map's whole box, distant scenery stretched the grid's cells and
@@ -491,6 +499,15 @@ clumps (`WeatherClumps`):
   form by the door.
 - Rain reaches in under cover as patches of the same pattern, and worn ground by a door holds
   more pools.
+
+**Drifts** (`ComputeWallDrift` in `EnvironmentClimateShaders.h`). Lying snow and sand dust the foot of
+every wall that has open air in front of it. The dusting is thickest at the floor and gone about 8 to 20
+units up, a little higher in an inner corner. It has no top edge: the floor map is a few units out in
+places, and a drift with an edge hung over the floor there as a bright stripe. Cars and crates get the
+same dusting as walls. (Guessing what was a crate gave one answer per map cell and drew square patches on
+low walls.) The upright face of a step is dusted evenly. The height follows the depth and coverage
+sliders. The floor swells toward the wall. A roof under open sky keeps its cover, and a floor
+indoors gets none.
 
 **Footprints** (`EnvironmentFootprintMath.h`, `EnvironmentFootprints.cpp`). Players leave marks
 where their feet go, and the feet are the player's own: each frame the hook reads the ankle and toe
@@ -573,8 +590,7 @@ in part (a roof's edge, the sheltered side of a wall in wind) the share is turne
 edges; as plain amounts both ended along the roof's outline in a ruled line. Blown mist is lit by
 the sky and sun, not by the scene behind it, and is grey: lit like the streaks (the scene read at
 the pixel and four points off it) it laid faint copies of the scene over the frame, a blur with
-every roof line doubled. Rain's ground spray is a fraction of blown snow's and capped, fades over a
-pace or two at a shelter's edge, and goes by how level the ground is.
+every roof line doubled.
 
 **Frost is handed back clean.** After the game's frost switch was held on, it is held off for 240
 updates before being given back to the map: the game works frost out only while the switch says on
@@ -630,7 +646,7 @@ sky, it was a grey bed on a sunlit street under map lighting). It is a little da
 (a short march toward the sun) and in a house's shadow, read four times across 48 units and keeping a
 quarter of the light, since light scattered inside blown snow blurs a house's shadow (read at one
 point, a bank went from white to grey along the exact line of the shadow on the floor and looked cut
-off there). Rain's spray is lit by the sky and a little of the sun. It is a layer of the fog volume
+off there). It is a layer of the fog volume
 pass, so it gets that pass's temporal blend. It lies on the ground (`GustFloor`), not on what stands on it: a drift
 floor made once per map from the ground fog's floor map (`GroundFogDriftFloor`, kept whenever gusts
 blow): each column lowered to the lowest floor within 64 units that lies no more than 150 under it,
@@ -649,7 +665,19 @@ over the last 600. Each weather has its own look (`GustLookFor`):
 | --- | --- | --- | --- |
 | Snow | lit as the snow, load squared, half the reference's density | about 75 units, a drift a hand high between | soft grey thin, white dense |
 | Ash | sun-lit, a sand storm's shape, two fifths of its density | about 40 units | dark warm grey thin, pale ash dense |
-| Rain | unlit spray in a low layer | about 130 units, mostly within 50 | grey thin, near white dense |
+
+**Gusts of rain** are not a layer on the ground (`RainSheetAt`). They are sheets of blown mist as tall as
+the houses that sweep down the street with the gust fronts, so the view greys out as one passes and
+clears again. Each sheet leans the way the rain falls and is thickest near the ground. Drift density,
+height and wisps scale it. It is lit by the sky and a little of the sun.
+
+**The weather is worked out once a frame, not once a drop** (`EnvironmentWeatherMaps.cpp`).
+`GustFroxelCS` walks the gusts for a 96 x 54 x 48 grid over the view and stores the light and the share
+hidden up to each depth. Raindrops, flakes, splashes, the veil and the fog's exact pixels read it
+(`GustFroxelAt`, `FloorVolumeThrough`). Each used to walk the gusts itself, up to 80 steps. `RainMapCS`
+draws two tiling 512 x 512 images: rain landing on the ground (rings, and the thin pale rim of each fresh
+hit, at most 30 % brighter than the floor under it) and water running down walls. Wet pixels read them (`RainRipple`, `RainWallRuns`), and their mips
+average the detail away with distance.
 
 No separate grains are drawn skimming the floor. A first version placed 7500 of them by formula in
 cells round the camera, each shown where the air carried a load; a whole patch faded in and out
@@ -879,8 +907,9 @@ An earlier version averaged the sky map in rings around a point to find the frin
 open sky on the far side of a wall, so rooms beside a street got patches of snow, and a per-grain
 jitter on the rings drew the fringe as speckle.
 
-`mirv_filmmaker environment rainview on|off` paints the cover: grey under open sky, green where open
-air reaches in under cover, dark blue where it does not. `mirv_filmmaker environment coverplan
+`mirv_filmmaker environment rainview on|2|off` paints the cover: grey under open sky, green where open
+air reaches in under cover, dark blue where it does not. View 2 shows what the drifts read: teal where
+the sky is narrow, orange near a wall, purple in a corner. `mirv_filmmaker environment coverplan
 <file.ppm>` writes the walkable floor seen from above in the same colours and prints the share of
 each, for checking a map's interiors at a glance. `mirv_filmmaker environment status` prints the
 bake's state and times.
@@ -1064,7 +1093,9 @@ appearance still require inspection of real CS2 screenshots. Unit tests cannot c
 
 Environment shaders are compiled with the Windows system compiler, referenced by full path. This
 avoids accidentally reusing an older compiler that the game already loaded. Compiled bytecode is
-cached under the local application data folder in `%APPDATA%\HLAE\source_mvm\shader-cache`. Shader
+cached under the local application data folder in `%APPDATA%\HLAE\source_mvm\shader-cache`. Every
+compile runs on its own thread with a 256 MB stack (`CompileOnDeepStack`), because a large program can
+overflow an ordinary 1 MB one and close the game. An overflow becomes a failed program. Shader
 source, macros, entry point, compiler identity and flags identify each entry. An exact input
 comparison and a bytecode checksum reject stale or damaged entries.
 
@@ -1075,8 +1106,18 @@ function rebuilds only the programs that use it, and a comment edit rebuilds not
 the reach parser does not understand makes every program compile the whole source, and
 `EnvironmentShaderCacheTests` fails so that it gets fixed.
 
-The CS2 build prepares all 57 main-renderer variants, including the four atmosphere-pixel variants,
-plus nine support programs (66 total). They go in `environment-shaders` beside the hook DLL, and the
+Keep large shader functions flat: one exit, no `if` inside `if`, repeated samples in a `[loop]`. Compile
+time grows much faster than a function's size, and an `if` nested inside a cover lookup once sent the
+compiler into endless recursion.
+
+**Depth below 100% render scale.** With FidelityFX Super Resolution the world depth has fewer texels than
+the picture has pixels. A depth is exact only at its own texel's centre, so normals are built there in
+whole-texel steps (`DepthTexelCenter`, `DepthTexelStep`) and the point is then carried to the pixel along
+that surface (`SurfacePointAt`). Pairing a texel's depth with another pixel's ray draws stripes over every
+slanted floor. `EnvironmentDepthReadTests` checks this from 50% to 100%, with and without MSAA. World
+decals, the round heat map and the effect nodes follow the same rule in their own shaders.
+
+The CS2 build prepares all 120 programs. They go in `environment-shaders` beside the hook DLL, and the
 `x64-source2` component installs them. At runtime, the renderer checks the writable cache first, then
 the packaged bundle, using identical validation. Missing, stale or corrupt entries fall back to
 compilation on up to four bytecode-only background workers. CS2 stays open and responsive during

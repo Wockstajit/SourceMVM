@@ -6,8 +6,11 @@
 namespace Filmmaker::Environment {
 // Source 2 assigns separate depth intervals to the world, viewmodel and 3D
 // skybox. The sky backdrop itself is 1..1 and has no material illumination.
-inline bool NativeLightingViewport(float width,float height,float minimum,float maximum) {
-    if(!std::isfinite(width)||!std::isfinite(height)||width<256||height<256)return false;
+// The smallest main view that counts. CS2 draws a smoke the camera is close to at half or quarter
+// size (240x135 at 960x540, 202 lines at 1080p with FSR), so smoke has a lower limit of its own.
+inline constexpr float NativeViewSmallest=256,NativeSmokeViewSmallest=64;
+inline bool NativeLightingViewport(float width,float height,float minimum,float maximum,float smallest=NativeViewSmallest) {
+    if(!std::isfinite(width)||!std::isfinite(height)||width<smallest||height<smallest)return false;
     auto equal=[](float a,float b){return std::abs(a-b)<1e-6f;};
     return (equal(minimum,0)&&(equal(maximum,.95f)||equal(maximum,.1f)))||
            (equal(minimum,.95f)&&equal(maximum,1));

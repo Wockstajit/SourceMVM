@@ -15,6 +15,8 @@
 
 #include "../Deps/release/Detours/src/detours.h"
 
+#include <unordered_map>
+
 bool g_bDebug_GetPlayerName = false;
 bool g_bDebug_GetDecoratedPlayerName = false;
 
@@ -31,14 +33,22 @@ struct ReplaceName_s {
     : Name(name)
     , Tag(tag)
     {
-
+        if (!Tag.empty()) {
+            Combined.reserve(Tag.size() + 1 + Name.size());
+            Combined = Tag;
+            Combined.push_back(' ');
+            Combined += Name;
+        } else {
+            Combined = Name;
+        }
     }
     std::string Name;
     std::string Tag;
+    std::string Combined;
 };
 
-std::map<int,ReplaceName_s> g_UserId_To_ReplaceName;
-std::map<uint64_t,ReplaceName_s> g_SteamId_To_ReplaceName;;
+std::unordered_map<int,ReplaceName_s> g_UserId_To_ReplaceName;
+std::unordered_map<uint64_t,ReplaceName_s> g_SteamId_To_ReplaceName;
 
 ReplaceName_s * ResolveReplace(int userId) {
     if(-1 == userId) return nullptr;
@@ -75,7 +85,7 @@ const char * __fastcall New_CCSPlayerController_GetPlayerName(CEntityInstance * 
 		advancedfx::Message("GetPlayerName: %i -> %s\n", handle.GetEntryIndex(),result);
     }
 
-    if(!g_UserId_To_ReplaceName.empty()){
+    if(!g_UserId_To_ReplaceName.empty() || !g_SteamId_To_ReplaceName.empty()){
 		auto handle = This->GetHandle();
 		if (handle.IsValid()) {
             if(auto result2 = ResolveReplace(handle.GetEntryIndex()-1)) {
@@ -94,6 +104,12 @@ void __fastcall New_GetDecoratedPlayerName(void* This, SOURCESDK::CS2::CBufferSt
 
     g_Org_GetDecoratedPlayerName(This, pBufferString, flags, bUnk3);
 
+    if (!g_bDebug_GetDecoratedPlayerName
+        && g_UserId_To_ReplaceName.empty()
+        && g_SteamId_To_ReplaceName.empty()) {
+        return;
+    }
+
     int userId = -1;
     void ** vtable = *(void ***)This;
     int * (__fastcall * pfnGetUserId)(void * This, int * pHandle) = (int * (__fastcall *)(void *, int *))(vtable[7]);
@@ -108,17 +124,17 @@ void __fastcall New_GetDecoratedPlayerName(void* This, SOURCESDK::CS2::CBufferSt
     // follow the original logic in the function a bit:
     if(myFlags & (int)ReplaceNameFlags::DeathNotification) myFlags |= (int)ReplaceNameFlags::ClanTag;
 
-    if(myFlags & ((int)ReplaceNameFlags::ClanTag | (int)ReplaceNameFlags::OriginalController)) {
+    const bool wantTag = (myFlags & (int)ReplaceNameFlags::ClanTag) != 0;
+    const bool wantName = (myFlags & (int)ReplaceNameFlags::OriginalController) != 0;
+    if(wantTag || wantName) {
         if(auto replace = ResolveReplace(userId)) {
-            std::string result;
-            if(myFlags & (int)ReplaceNameFlags::ClanTag) {
-                result += replace->Tag.c_str();
+            if (wantTag && wantName) {
+                *pBufferString = replace->Combined.c_str();
+            } else if (wantTag) {
+                *pBufferString = replace->Tag.c_str();
+            } else {
+                *pBufferString = replace->Name.c_str();
             }
-            if(myFlags & (int)ReplaceNameFlags::OriginalController) {
-                if(0<result.size()) result += " ";
-                result += replace->Name.c_str();
-            }
-            *pBufferString = result.c_str();
         }        
     }
 }

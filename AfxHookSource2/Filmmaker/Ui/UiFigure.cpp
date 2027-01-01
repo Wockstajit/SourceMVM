@@ -42,7 +42,7 @@ void DrawFigure(ImDrawList* dl, const Rect& clip, const FigurePose& pose, const 
 		Figure::Project(cam, under, x, y, z);
 		for (int i = 0; i < 3; ++i) {
 			const float rx = (13.0f + 5.0f * (float)i) * cam.scale;
-			dl->AddEllipseFilled(ImVec2(x, y), ImVec2(rx, rx * std::max(0.12f, cam.pitchSin * 1.4f)), Rgb(0x000000, 0x30));
+			dl->AddEllipseFilled(ImVec2(x, y), ImVec2(rx, rx * std::max(0.12f, cam.pitchSin * 1.4f)), Fade(Ink::OnFill, 0.22f));
 		}
 	}
 
@@ -62,19 +62,27 @@ void DrawFigure(ImDrawList* dl, const Rect& clip, const FigurePose& pose, const 
 		return layer(a.part) != layer(b.part) ? layer(a.part) < layer(b.part) : a.part < b.part;
 	});
 
-	const ImU32 edge = Rgb(0x0b0d11, 0xd0);
+	const ImU32 baseNeutral = Mix(Surf().control, Ink::Faint, 0.45f);
+	const ImU32 edgeQuiet = Fade(Ink::OnFill, 0.85f);
 	const float rim = std::max(0.75f, 0.55f * cam.scale);
 	const auto inkOf = [&](FigurePart part) {
 		const bool hot = part == look.hovered;
-		const ImU32 quiet = look.allSelected ? Mix(Rgb(0x59616d), Acc().base, 0.4f) : Rgb(0x59616d);
-		if (part == look.selected) return hot ? Mix(Acc().base, Rgb(0xffffff), 0.25f) : Acc().base;
-		return hot ? Mix(quiet, Acc().base, 0.6f) : quiet;
+		const ImU32 quiet = look.allSelected ? Mix(baseNeutral, Acc().base, 0.26f) : baseNeutral;
+		if (part == look.selected) return hot ? AccentHover(Acc()) : Acc().base;
+		return hot ? Mix(quiet, Acc().base, 0.72f) : quiet;
+	};
+	const auto edgeOf = [&](FigurePart part) {
+		if (part == look.hovered) return Fade(Ink::Strong, 0.65f);
+		if (part == look.selected) return AccentLine(Acc());
+		return edgeQuiet;
 	};
 	// A part's pieces are outlined together, so a joint shows no line across it.
 	for (int i = 0; i < n;) {
 		int e = i + 1;
 		while (e < n && items[e].part == items[i].part) ++e;
-		for (int k = i; k < e; ++k) Capsule(dl, items[k].a, items[k].ra + rim, items[k].b, items[k].rb + rim, edge);
+		const ImU32 edge = edgeOf(items[i].part);
+		const float rRim = (items[i].part == look.hovered || items[i].part == look.selected) ? rim * 1.45f : rim;
+		for (int k = i; k < e; ++k) Capsule(dl, items[k].a, items[k].ra + rRim, items[k].b, items[k].rb + rRim, edge);
 		for (int k = i; k < e; ++k) Capsule(dl, items[k].a, items[k].ra, items[k].b, items[k].rb, inkOf(items[k].part));
 		i = e;
 	}

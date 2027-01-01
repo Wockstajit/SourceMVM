@@ -60,6 +60,8 @@ struct DemoEntry {
 	bool hasScoreboard = false;
 	bool hasRounds = false; // a full parse produced the per-round timeline
 	bool isCsgo = false;    // Source 1 HL2DEMO (CS:GO) demo
+	// Cached DemoRepairCacheState (0=None, 1=Clean, 2=Repaired), populated off the main thread.
+	int repairCacheState = 0;
 	// Removed from the list via the UI's delete button. The file is still on disk and the entry
 	// still occupies its index (so Watch(index) stays stable); BuildJson just skips it.
 	bool hidden = false;

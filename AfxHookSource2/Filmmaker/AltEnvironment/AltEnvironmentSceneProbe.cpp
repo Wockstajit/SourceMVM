@@ -77,7 +77,10 @@ void AltEnvironment_SceneProbeNote(const void* batch, int count, size_t stride, 
 		if (!ReadPointer((const unsigned char*)batch + size_t(i) * stride + objectOffset, &object) || !object) continue;
 		if (!g_seen.insert(object).second) continue;
 		Dump(object, via, i);
-		if (--g_left == 0) MvmDebugLog_LinefAlways("altenv.sceneprobe", "done: %zu objects", g_seen.size());
+		if (--g_left == 0) {
+			MvmDebugLog_LinefAlways("altenv.sceneprobe", "done: %zu objects", g_seen.size());
+			g_seen.clear();
+		}
 	}
 }
 

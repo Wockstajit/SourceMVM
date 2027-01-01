@@ -31,6 +31,11 @@ struct TimelineModel {
 	bool autoPath = false;            // camtl autopath: the view follows the path inside its keys while the demo plays
 	bool scrubCache = false;          // scrub cache: backward drags over played ticks show from the frame cache
 
+	// Seek & scrub-cache feedback (Host/ModelTimeline.cpp from DemoScrub.h & ScrubFrameCache.h).
+	bool seekInFlight = false;
+	double seekTarget = 0.0;
+	bool scrubCacheHit = false;
+
 	enum class View : uint8_t { Keys = 0, Graph = 1 };
 	View view = View::Keys;           // settings ui editor.timeline.view keys|graph
 	std::string snap = "off";         // settings ui editor.graph.snap: "off", "auto" or a tick count

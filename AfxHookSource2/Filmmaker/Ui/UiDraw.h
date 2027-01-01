@@ -68,6 +68,15 @@ void BackdropFill(ImDrawList* dl, const Rect& r, float dim, float radius = 0.0f,
 // A soft drop shadow under a floating rect.
 void Shadow(ImDrawList* dl, const Rect& r, float radius, float spread, ImU32 color);
 
+// An elevated dark surface (dropdowns, popups, tooltips): optional shadow, s.popup fill,
+// structural border, and optional 1px top specular rim highlight.
+void ElevatedSurface(ImDrawList* dl, const Rect& r, const Surface& s, float radius, bool shadow = true,
+	bool topRim = true);
+
+// Keyboard focus indicator (WCAG 2.4.13: >=2px solid perimeter, >=3:1 contrast, outward offset).
+// color == 0 defaults to Ink::FocusRing (matches Surface::focusRing).
+void FocusRing(ImDrawList* dl, const Rect& r, float radius, ImU32 color = 0);
+
 // Text in a role of the type scale. Sizes are the font's own (fonts are built at the UI scale).
 ImVec2 TextSize(FontRole role, const char* text, const char* end = nullptr);
 void Text(ImDrawList* dl, FontRole role, ImVec2 pos, ImU32 color, const char* text, const char* end = nullptr);
@@ -78,6 +87,8 @@ void TextIn(ImDrawList* dl, FontRole role, const Rect& r, ImU32 color, const cha
 // their own width. Num, NumSmall and Clock already have tabular figures: use them where they fit.
 float TabularTextWidth(FontRole role, const char* text);
 void TabularText(ImDrawList* dl, FontRole role, ImVec2 pos, ImU32 color, const char* text);
+// Tabular text placed in r: align 0 left, 0.5 centre, 1 right; optically vertically centred.
+void TabularTextIn(ImDrawList* dl, FontRole role, const Rect& r, ImU32 color, const char* text, float align = 1.0f);
 
 // Captions are drawn upper case with tracking (1.3 px at 1080p; 1.6 in Viewfinder's status card).
 float CaptionWidth(const char* text, float tracking = 1.3f, FontRole role = FontRole::Caption);
@@ -92,6 +103,8 @@ void ToUpper(const char* text, char* out, int outSize);
 // longest prefix that fits in maxW with an ellipsis, written to out. UI copy is never shortened; its
 // layout makes room instead.
 const char* Ellipsize(FontRole role, const char* text, float maxW, char* out, int outSize);
+// Middle-ellipsis for file paths, demo names and IDs so both the start and filename/extension stay readable.
+const char* EllipsizeMiddle(FontRole role, const char* text, float maxW, char* out, int outSize);
 
 // Breaks text into lines no wider than maxW: at spaces and newlines, after '_', '-' or '/' inside a
 // long name (clip and model names are one snake_case word), and inside a word only when the word alone
@@ -111,6 +124,10 @@ enum class Icon : uint8_t {
 	Expand, Grip, Check, Trash, Undo, Redo, Lock, Unlock, Folder, Layout, Info, Warning, Pin,
 	Diamond, Circle, Dot, Count
 };
+// Semantic Lucide icon stroke weights paired to adjacent text weight (400 vs 500-700).
+constexpr float kIconStrokeRegular = 1.75f;
+constexpr float kIconStrokeStrong = 2.0f;
+
 void DrawIcon(ImDrawList* dl, Icon icon, ImVec2 center, float size, ImU32 color, float stroke = 2.0f);
 
 // A keyframe diamond (filled, or an outline).

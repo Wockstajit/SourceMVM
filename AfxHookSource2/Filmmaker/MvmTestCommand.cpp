@@ -74,7 +74,8 @@ bool MvmTest_LevelLoaded() {
 	if (!g_pEngineToClient)
 		return false;
 	const char* lvl = g_pEngineToClient->GetLevelNameShort();
-	return lvl && lvl[0] != '\0';
+	// The main menu is a level of its own, called <empty>: nothing meant for a map may run there.
+	return lvl && lvl[0] != '\0' && std::strcmp(lvl, "<empty>") != 0;
 }
 
 bool MvmTest_CanUseMenu() {

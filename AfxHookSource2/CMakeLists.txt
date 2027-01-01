@@ -4,81 +4,52 @@ project ("AfxHookSource2")
 
 ################################################################################
 
-set(AFXHOOKSOURCE2_SHADERS
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_line_vs_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_line_vs_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_line_ps_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_line_ps_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_drawtexture_vs_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_drawtexture_vs_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_drawtexture_ps_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_drawtexture_ps_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_blit_ps_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_blit_ps_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_blit_triangle_vs_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_blit_triangle_vs_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_fisheye_ps_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_fisheye_ps_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_contact_shadow_ps_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_contact_shadow_ps_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_depthms_ps_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_depthms_ps_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_render_pass_ps_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_render_pass_ps_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_depth_vs_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_depth_vs_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_depth_ps_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_depth_ps_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_deadlock_overlay_vs_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_deadlock_overlay_vs_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_deadlock_overlay_ps_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_deadlock_overlay_ps_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_deadlock_overlay_tex_vs_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_deadlock_overlay_tex_vs_5_0.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_deadlock_overlay_tex_ps_5_0.acs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_deadlock_overlay_tex_ps_5_0.h"
-)
+set(AFXHOOKSOURCE2_SHADERS)
 
-set(AFXHOOKSOURCE2_SHADERS_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_line_vs_5_0.fxc"
-	"${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_line_ps_5_0.fxc"
-	"${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_drawtexture_vs_5_0.fxc"
-	"${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_drawtexture_ps_5_0.fxc"
-	"${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_blit_ps_5_0.fxc"
-	"${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_blit_triangle_vs_5_0.fxc"
-	"${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_fisheye_ps_5_0.fxc"
-	"${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_contact_shadow_ps_5_0.fxc"
-	"${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_depthms_ps_5_0.fxc"
-	"${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_render_pass_ps_5_0.fxc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_depth_vs_5_0.fxc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_depth_ps_5_0.fxc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_deadlock_overlay_vs_5_0.fxc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_deadlock_overlay_ps_5_0.fxc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_deadlock_overlay_tex_vs_5_0.fxc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_deadlock_overlay_tex_ps_5_0.fxc"
-)
+function(afx_add_source2_shader name profile)
+    set(_shader_acs "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/${name}.acs")
+    set(_shader_h "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/${name}.h")
+    set(_shader_deps
+        shaderbuilder
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/${name}.fxc"
+    )
+    foreach(_extra_dep IN LISTS ARGN)
+        list(APPEND _shader_deps "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/${_extra_dep}")
+    endforeach()
 
-add_custom_command(
-    WORKING_DIRECTORY ${shaderbuilder_BINARY_DIR}
-    OUTPUT ${AFXHOOKSOURCE2_SHADERS}
-    DEPENDS shaderbuilder ${AFXHOOKSOURCE2_SHADERS_SOURCES}
-    COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile vs_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_line_vs_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_line_vs_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile ps_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_line_ps_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_line_ps_5_0"
-    COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile vs_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_drawtexture_vs_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_drawtexture_vs_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile ps_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_drawtexture_ps_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_drawtexture_ps_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile ps_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_blit_ps_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_blit_ps_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile vs_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_blit_triangle_vs_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_blit_triangle_vs_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile ps_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_fisheye_ps_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_fisheye_ps_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile ps_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_contact_shadow_ps_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_contact_shadow_ps_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile ps_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_depthms_ps_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_depthms_ps_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile ps_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_render_pass_ps_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_render_pass_ps_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile vs_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_depth_vs_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_depth_vs_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile ps_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_depth_ps_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_depth_ps_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile vs_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_deadlock_overlay_vs_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_deadlock_overlay_vs_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile ps_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_deadlock_overlay_ps_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_deadlock_overlay_ps_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile vs_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_deadlock_overlay_tex_vs_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_deadlock_overlay_tex_vs_5_0"
-	COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe" --profile ps_5_0 --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/afx_deadlock_overlay_tex_ps_5_0.fxc" --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/afx_deadlock_overlay_tex_ps_5_0"
-)
+    add_custom_command(
+        WORKING_DIRECTORY "${shaderbuilder_BINARY_DIR}"
+        OUTPUT "${_shader_acs}"
+        BYPRODUCTS "${_shader_h}"
+        DEPENDS ${_shader_deps}
+        COMMAND "${shaderbuilder_BINARY_DIR}/ShaderBuilder.exe"
+            --profile "${profile}"
+            --in "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/${name}.fxc"
+            --outPrefix "${CMAKE_CURRENT_SOURCE_DIR}/../Shaders/build/${name}"
+        COMMENT "Compiling shader ${name}.fxc (${profile})"
+    )
+    set(AFXHOOKSOURCE2_SHADERS ${AFXHOOKSOURCE2_SHADERS} "${_shader_acs}" PARENT_SCOPE)
+endfunction()
+
+afx_add_source2_shader("afx_line_vs_5_0" "vs_5_0")
+afx_add_source2_shader("afx_line_ps_5_0" "ps_5_0")
+afx_add_source2_shader("afx_drawtexture_vs_5_0" "vs_5_0")
+afx_add_source2_shader("afx_drawtexture_ps_5_0" "ps_5_0")
+afx_add_source2_shader("afx_blit_ps_5_0" "ps_5_0")
+afx_add_source2_shader("afx_blit_triangle_vs_5_0" "vs_5_0")
+afx_add_source2_shader("afx_fisheye_ps_5_0" "ps_5_0")
+afx_add_source2_shader("afx_contact_shadow_ps_5_0" "ps_5_0")
+afx_add_source2_shader("afx_depthms_ps_5_0" "ps_5_0")
+afx_add_source2_shader("afx_render_pass_ps_5_0" "ps_5_0")
+afx_add_source2_shader("afx_depth_vs_5_0" "vs_5_0")
+afx_add_source2_shader("afx_depth_ps_5_0" "ps_5_0")
+
+if(AFX_DEADLOCK)
+    afx_add_source2_shader("afx_deadlock_overlay_vs_5_0" "vs_5_0")
+    afx_add_source2_shader("afx_deadlock_overlay_ps_5_0" "ps_5_0")
+    afx_add_source2_shader("afx_deadlock_overlay_tex_vs_5_0" "vs_5_0")
+    afx_add_source2_shader("afx_deadlock_overlay_tex_ps_5_0" "ps_5_0")
+endif()
 
 add_custom_target(AfxHookSource2Shaders
     DEPENDS ${AFXHOOKSOURCE2_SHADERS}
@@ -158,7 +129,7 @@ if(GO_EXECUTABLE)
 	add_custom_command(
 		OUTPUT "${FILMMAKER_DEMOINFO_EXE}"
 		COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/FilmmakerDemoInfo"
-		COMMAND "${GO_EXECUTABLE}" build -o "${FILMMAKER_DEMOINFO_EXE}" .
+		COMMAND "${GO_EXECUTABLE}" build -ldflags "-s -w" -o "${FILMMAKER_DEMOINFO_EXE}" .
 		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../FilmmakerDemoInfoGo"
 		DEPENDS
 			${FILMMAKER_DEMOINFO_SOURCES}
@@ -172,7 +143,7 @@ if(GO_EXECUTABLE)
 	add_custom_command(
 		OUTPUT "${BLENDER_SMOKE_DEMO_EXE}"
 		COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/FilmmakerDemoInfo"
-		COMMAND "${GO_EXECUTABLE}" build -o "${BLENDER_SMOKE_DEMO_EXE}" ./blendersmoke
+		COMMAND "${GO_EXECUTABLE}" build -ldflags "-s -w" -o "${BLENDER_SMOKE_DEMO_EXE}" ./blendersmoke
 		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../FilmmakerDemoInfoGo"
 		DEPENDS
 			"${CMAKE_CURRENT_SOURCE_DIR}/../FilmmakerDemoInfoGo/blendersmoke/main.go"
@@ -190,7 +161,7 @@ if(GO_EXECUTABLE)
 	add_custom_command(
 		OUTPUT "${FILMMAKER_KEYFRAMES_EXE}"
 		COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/FilmmakerDemoKeyframes"
-		COMMAND "${GO_EXECUTABLE}" build -o "${FILMMAKER_KEYFRAMES_EXE}" .
+		COMMAND "${GO_EXECUTABLE}" build -ldflags "-s -w" -o "${FILMMAKER_KEYFRAMES_EXE}" .
 		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../FilmmakerDemoKeyframesGo"
 		DEPENDS ${FILMMAKER_KEYFRAMES_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/../FilmmakerDemoKeyframesGo/go.mod"
 		COMMENT "Building FilmmakerDemoKeyframes helper"
@@ -216,15 +187,61 @@ add_custom_command(OUTPUT "${ENVIRONMENT_SHADER_BUNDLE}/ready.stamp"
     USES_TERMINAL
     VERBATIM)
 add_custom_target(EnvironmentShaderBundle DEPENDS "${ENVIRONMENT_SHADER_BUNDLE}/ready.stamp")
-add_dependencies(${PROJECT_NAME} EnvironmentShaderBundle)
-# Bundle file names are content hashes and an install only adds files, so every shader change
-# used to leave its old .cso behind in the staged folder. Clear it first: the staged set is then
-# exactly this build's.
-install(CODE "file(REMOVE_RECURSE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/x64/environment-shaders\")"
-    COMPONENT x64-source2)
-install(DIRECTORY "${ENVIRONMENT_SHADER_BUNDLE}/"
-    DESTINATION "bin/x64/environment-shaders" COMPONENT x64-source2
-    FILES_MATCHING PATTERN "*.cso")
+# Intentionally NOT an add_dependencies() edge on AfxHookSource2: top-level advancedfx and build
+# scripts schedule EnvironmentShaderBundle alongside AfxHookSource2 so C++/Rust compile & link run
+# in parallel with shader bundling.
+# Bundle file names are content hashes, so incrementally sync the staged folder: remove only orphan
+# .cso files absent from manifest.txt and let file(INSTALL) skip unchanged .cso files in place.
+install(CODE "
+    set(_mvm_shader_src \"${ENVIRONMENT_SHADER_BUNDLE}\")
+    set(_mvm_shader_dst \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/x64/environment-shaders\")
+    file(MAKE_DIRECTORY \"\${_mvm_shader_dst}\")
+    if(EXISTS \"\${_mvm_shader_src}/manifest.txt\")
+        file(STRINGS \"\${_mvm_shader_src}/manifest.txt\" _mvm_manifest)
+        set(_mvm_files)
+        set(_mvm_keep_names)
+        foreach(_mvm_file IN LISTS _mvm_manifest)
+            string(STRIP \"\${_mvm_file}\" _mvm_file)
+            if(_mvm_file MATCHES \"^[0-9a-f]+\\\\.cso$\" AND EXISTS \"\${_mvm_shader_src}/\${_mvm_file}\")
+                list(APPEND _mvm_files \"\${_mvm_shader_src}/\${_mvm_file}\")
+                list(APPEND _mvm_keep_names \"\${_mvm_file}\")
+            endif()
+        endforeach()
+        if(_mvm_keep_names)
+            list(REMOVE_DUPLICATES _mvm_keep_names)
+        endif()
+        file(GLOB _mvm_existing_csos \"\${_mvm_shader_dst}/*.cso\")
+        foreach(_mvm_existing IN LISTS _mvm_existing_csos)
+            get_filename_component(_mvm_existing_name \"\${_mvm_existing}\" NAME)
+            list(FIND _mvm_keep_names \"\${_mvm_existing_name}\" _mvm_keep_idx)
+            if(_mvm_keep_idx EQUAL -1)
+                file(REMOVE \"\${_mvm_existing}\")
+            endif()
+        endforeach()
+        if(_mvm_files)
+            list(REMOVE_DUPLICATES _mvm_files)
+            file(INSTALL DESTINATION \"\${_mvm_shader_dst}\" TYPE FILE FILES \${_mvm_files})
+        endif()
+    elseif(EXISTS \"\${_mvm_shader_src}\")
+        file(GLOB _mvm_csos \"\${_mvm_shader_src}/*.cso\")
+        set(_mvm_keep_names)
+        foreach(_mvm_cso IN LISTS _mvm_csos)
+            get_filename_component(_mvm_cso_name \"\${_mvm_cso}\" NAME)
+            list(APPEND _mvm_keep_names \"\${_mvm_cso_name}\")
+        endforeach()
+        file(GLOB _mvm_existing_csos \"\${_mvm_shader_dst}/*.cso\")
+        foreach(_mvm_existing IN LISTS _mvm_existing_csos)
+            get_filename_component(_mvm_existing_name \"\${_mvm_existing}\" NAME)
+            list(FIND _mvm_keep_names \"\${_mvm_existing_name}\" _mvm_keep_idx)
+            if(_mvm_keep_idx EQUAL -1)
+                file(REMOVE \"\${_mvm_existing}\")
+            endif()
+        endforeach()
+        if(_mvm_csos)
+            file(INSTALL DESTINATION \"\${_mvm_shader_dst}\" TYPE FILE FILES \${_mvm_csos})
+        endif()
+    endif()
+" COMPONENT x64-source2)
 
 add_dependencies(${PROJECT_NAME}
     OpenEXR
@@ -255,11 +272,18 @@ target_compile_options(${PROJECT_NAME} PRIVATE
 target_link_options(${PROJECT_NAME} PRIVATE
 	$<$<AND:$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:/DEBUG /OPT:REF /OPT:ICF>
 	$<$<AND:$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:/INCREMENTAL>
+	$<$<CXX_COMPILER_ID:MSVC>:/DELAYLOAD:$<TARGET_FILE_NAME:OpenEXR>>
+	$<$<CXX_COMPILER_ID:MSVC>:/DELAYLOAD:d3d12.dll>
+	$<$<CXX_COMPILER_ID:MSVC>:/DELAYLOAD:gdiplus.dll>
+	$<$<CXX_COMPILER_ID:MSVC>:/DELAYLOAD:Cabinet.dll>
+	$<$<CXX_COMPILER_ID:MSVC>:/DELAYLOAD:WINHTTP.dll>
+	$<$<CXX_COMPILER_ID:MSVC>:/DELAYLOAD:COMDLG32.dll>
 	)
 
 target_include_directories(${PROJECT_NAME} PRIVATE
     ./
     ${AFX_OPENEXR_INCLUDE_DIRECTORIES}
+    $<TARGET_PROPERTY:OpenEXRCore,INTERFACE_INCLUDE_DIRECTORIES>
 )
 
 target_link_directories(${PROJECT_NAME} PRIVATE
@@ -276,6 +300,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 	shell32.lib # "show demo in Explorer" (SHOpenFolderAndSelectItems / ILCreateFromPathW)
 	oleaut32.lib # ...and the VARIANT/BSTR half of re-pointing an open Explorer window
     bcrypt.lib # corrosion fails to detect this
+    $<$<CXX_COMPILER_ID:MSVC>:delayimp.lib>
     $<$<CONFIG:Debug>:msvcrtd.lib> # corrision messes this up in latest rust version
 )
 
@@ -417,6 +442,7 @@ target_sources(${PROJECT_NAME} PRIVATE
 	ViewModel.cpp
 	ViewModel.h
 
+    DelayLoadHook.cpp
     main.cpp
 
 	MirvColors.cpp
@@ -530,6 +556,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Environment/EnvironmentGroundFogMath.h
     Filmmaker/Environment/EnvironmentGroundFogShaders.h
     Filmmaker/Environment/EnvironmentWindFluid.cpp
+    Filmmaker/Environment/EnvironmentWeatherMaps.cpp
     Filmmaker/Environment/EnvironmentWindFluid.h
     Filmmaker/Environment/EnvironmentWindFluidMath.h
     Filmmaker/Environment/EnvironmentWindFluidShaders.h
@@ -556,6 +583,9 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Filmmaker.cpp
     Filmmaker/Filmmaker.h
     Filmmaker/FilmmakerCommand.cpp
+    Filmmaker/AgentCommand.cpp
+    Filmmaker/AgentCommand.h
+    Filmmaker/Platform/AgentWire.h
     Filmmaker/FilmmakerCommandUtil.cpp
     Filmmaker/FilmmakerCommandUtil.h
     Filmmaker/MarkerCommand.cpp
@@ -692,16 +722,13 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Panorama/OnboardingHud.cpp
     Filmmaker/Panorama/OnboardingHud.h
     Filmmaker/Panorama/OnboardingJs.h
-    Filmmaker/Panorama/OnboardingClippyJs.h
+    Filmmaker/Panorama/OnboardingClappyJs.h
     Filmmaker/Panorama/OnboardingScriptJs.h
     Filmmaker/Panorama/OnboardingRoutesJs.h
     Filmmaker/Panorama/OnboardingGuideJs.h
     Filmmaker/Panorama/OnboardingLessonJs.h
     Filmmaker/Onboarding/Onboarding.cpp
     Filmmaker/Onboarding/Onboarding.h
-    Filmmaker/Onboarding/PracticeSession.cpp
-    Filmmaker/Onboarding/PracticeSession.h
-    Filmmaker/Config/PracticeSessionFlag.h
     Filmmaker/EasterEggs/EasterEggs.cpp
     Filmmaker/EasterEggs/EasterEggs.h
     Filmmaker/EasterEggs/EasterEggHintMath.h
@@ -898,6 +925,9 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/WorldWarp/WorldWarp.h
     Filmmaker/WorldWarp/WorldWarpMath.h
     Filmmaker/WorldWarp/WorldWarpDxbcMath.h
+    Filmmaker/WorldWarp/WorldWarpShader.h
+    Filmmaker/WorldWarp/WorldWarpConvars.cpp
+    Filmmaker/WorldWarp/WorldWarpConvars.h
     Filmmaker/WorldWarp/WorldWarpRender.cpp
     Filmmaker/WorldWarp/WorldWarpRender.h
     Filmmaker/WorldDecals/WorldDecals.cpp
@@ -922,6 +952,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/AltEnvironment/AltEnvironmentSceneProbe.cpp
     Filmmaker/AltEnvironment/AltEnvironmentSceneProbe.h
     Filmmaker/AltEnvironment/AltEnvironmentMath.h
+    Filmmaker/Demo/CsgoPortCheck.h
     Filmmaker/Demo/DemoWorldSwap.cpp
     Filmmaker/Demo/DemoWorldSwap.h
     Filmmaker/Platform/LocalImageServer.cpp
@@ -947,6 +978,9 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Movie/ParticleFxDiagnostics.cpp
     Filmmaker/Movie/ParticleFxPrefetch.cpp
     Filmmaker/Environment/SurfaceRayGridMath.h
+    Filmmaker/Movie/LowFpsSim.cpp
+    Filmmaker/Movie/LowFpsSim.h
+    Filmmaker/Movie/LowFpsSimMath.h
     Filmmaker/Movie/RagdollPhysics.cpp
     Filmmaker/Movie/RagdollPhysics.h
     Filmmaker/Movie/DeathAnimations.cpp
@@ -1081,6 +1115,8 @@ target_sources(${PROJECT_NAME} PRIVATE
     Filmmaker/Platform/TextEncoding.cpp
     Filmmaker/Platform/TextEncoding.h
 
+     Filmmaker/Render/PostPassShared.cpp
+     Filmmaker/Render/PostPassShared.h
      Filmmaker/Render/RenderTypes.h
      Filmmaker/Render/RenderHdrCapture.cpp
      Filmmaker/Render/RenderHdrCapture.h
@@ -1245,6 +1281,11 @@ target_link_libraries(EnvironmentRaySunTests PRIVATE EnvironmentRaySun d3d11 d3d
 add_test(NAME EnvironmentRaySunTests COMMAND EnvironmentRaySunTests)
 set_tests_properties(EnvironmentRaySunTests PROPERTIES SKIP_RETURN_CODE 77)
 
+add_executable(EnvironmentDepthReadTests ../Automation/tests/environment-depth-read-tests.cpp)
+target_compile_features(EnvironmentDepthReadTests PRIVATE cxx_std_17)
+target_link_libraries(EnvironmentDepthReadTests PRIVATE d3d11)
+add_test(NAME EnvironmentDepthReadTests COMMAND EnvironmentDepthReadTests)
+
 # Native material replay preserves authored weapon BRDF inputs for environment sun.
 target_sources(AfxHookSource2 PRIVATE Filmmaker/Environment/EnvironmentNativeMaterial.cpp Filmmaker/Environment/EnvironmentNativeMaterialDerive.cpp Filmmaker/Environment/EnvironmentNativeMaterialDraw.cpp)
 
@@ -1314,6 +1355,9 @@ add_library(MapData STATIC
     Filmmaker/MapData/MapPhysics.h
     Filmmaker/MapData/MapSceneEntities.cpp
     Filmmaker/MapData/MapSceneEntities.h
+    Filmmaker/MapData/MapSkinnedMath.h
+    Filmmaker/MapData/MapSkinnedModel.cpp
+    Filmmaker/MapData/MapSkinnedModel.h
     Filmmaker/MapData/MapSources.cpp
     Filmmaker/MapData/MapSources.h
     ../Deps/release/lz4/lz4.c
@@ -1344,9 +1388,19 @@ install(TARGETS MapDataTool RUNTIME DESTINATION "bin/x64" COMPONENT x64-source2)
 add_executable(ValidateNativeVariants ../Automation/tools/validate-native-variants.cpp)
 target_compile_features(ValidateNativeVariants PRIVATE cxx_std_17)
 target_link_libraries(ValidateNativeVariants PRIVATE d3d11 d3dcompiler dxguid)
+# Draws a test scene through the World Effects shaders without the game and compares it with the exact
+# bend (Docs/features/world-warp.md).
+add_executable(WorldWarpShaderHarness ../Automation/tools/world-warp-shader-harness.cpp)
+target_compile_features(WorldWarpShaderHarness PRIVATE cxx_std_17)
+target_link_libraries(WorldWarpShaderHarness PRIVATE d3d11 d3dcompiler dxguid dxgi user32)
 # Stack sampler for the game's busiest thread: which hook functions and lines the render thread spends its time in.
 add_executable(SampleThreadStacks ../Automation/tools/sample-thread-stacks.cpp)
 target_compile_features(SampleThreadStacks PRIVATE cxx_std_17)
 target_link_libraries(SampleThreadStacks PRIVATE dbghelp psapi)
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/../CMake/RtLightingSources.cmake")
+mvm_configure_rt_lighting_target(AfxHookSource2)
+mvm_install_rt_lighting_shaders()
+mvm_add_rt_lighting_tests()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/../CMake/Source2Tests.cmake")

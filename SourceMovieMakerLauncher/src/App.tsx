@@ -135,24 +135,60 @@ const games = [
 ];
 
 const LETS_ROLL_SOUND = './sounds/mm_success_lets_roll.wav';
+const LINEMAP_VIDEO_SRC = './panorama/videos/linemap.webm';
 const DRAWER_FOCUSABLE = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)';
 
 type IntroPhase = 'playing' | 'fading' | 'done';
 type AdvancedTab = 'game' | 'runtime' | 'locations' | 'dlss' | 'updates' | 'blender';
 
-function playLetsRoll(audio: HTMLAudioElement | null) {
-  if (!audio) return;
+function playLetsRoll() {
   try {
-    audio.currentTime = 0;
+    const audio = new Audio(LETS_ROLL_SOUND);
     // 0.36 = 40% of the old 0.9. The GO cue is a launch flourish, not an alert, and at
     // near-full volume it was startling on headphones.
     audio.volume = 0.36;
-    void audio.play().catch(() => {
-      // Audio failures should never block launch.
-    });
+    const release = () => {
+      audio.removeEventListener('ended', release);
+      audio.removeEventListener('error', release);
+      audio.removeAttribute('src');
+      audio.load();
+    };
+    audio.addEventListener('ended', release, { once: true });
+    audio.addEventListener('error', release, { once: true });
+    void audio.play().catch(release);
   } catch {
     // Ignore restricted media contexts.
   }
+}
+
+function LinemapVideo() {
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const video = ref.current;
+    if (!video) return undefined;
+    if (!video.getAttribute('src')) {
+      video.setAttribute('src', LINEMAP_VIDEO_SRC);
+      video.load();
+    }
+    void video.play().catch(() => {});
+    return () => {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    };
+  }, []);
+  return (
+    <video
+      ref={ref}
+      className="play-linemap-video"
+      src={LINEMAP_VIDEO_SRC}
+      autoPlay
+      loop
+      muted
+      playsInline
+      preload="auto"
+    />
+  );
 }
 
 export default function App() {
@@ -161,6 +197,7 @@ export default function App() {
   const [advanced, setAdvanced] = useState(false);
   const [advancedTab, setAdvancedTab] = useState<AdvancedTab>('game');
   const [blenderAvailable, setBlenderAvailable] = useState(false);
+  const [blenderMounted, setBlenderMounted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [started, setStarted] = useState(false);
   const [message, setMessage] = useState('READY');
@@ -206,17 +243,21 @@ export default function App() {
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const saveTimerRef = useRef<number | null>(null);
-  const letsRollAudioRef = useRef<HTMLAudioElement>(null);
   const drawerRef = useRef<HTMLElement>(null);
   const advancedButtonRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
+    if (!advanced) return undefined;
     let active = true;
     void window.sourceMvm.blenderExportAvailable()
       .then((available) => { if (active) setBlenderAvailable(available); })
       .catch(() => { if (active) setBlenderAvailable(false); });
     return () => { active = false; };
-  }, [payload, settings.runtimeRoot]);
+  }, [advanced, payload, settings.runtimeRoot]);
+
+  useEffect(() => {
+    if (advanced && advancedTab === 'blender' && !blenderMounted) setBlenderMounted(true);
+  }, [advanced, advancedTab, blenderMounted]);
 
   useEffect(() => {
     let active = true;
@@ -317,23 +358,25 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (introPhase !== 'playing') return undefined;
     const fallback = window.setTimeout(finishIntro, 5000);
     return () => window.clearTimeout(fallback);
-  }, []);
+  }, [introPhase]);
 
   // Space, Escape or a click skips the intro.
   useEffect(() => {
+    if (introPhase !== 'playing') return undefined;
     const skip = (event: KeyboardEvent) => {
       if (event.key === ' ' || event.key === 'Escape') finishIntro();
     };
     window.addEventListener('keydown', skip);
     return () => window.removeEventListener('keydown', skip);
-  }, []);
+  }, [introPhase]);
 
   // The launcher stays open while CS2 runs, often behind it. Its looping video and the title
   // sweep (blur + letter-spacing, a relayout every frame) then cost GPU and CPU the game needs,
-  // so they pause while CS2 is running, the Advanced drawer covers them, or the window is not in
-  // front.
+  // so they pause/unmount while CS2 is running, the Advanced drawer covers them, or the window is
+  // not in front.
   const [windowActive, setWindowActive] = useState(
     () => document.hasFocus() && document.visibilityState === 'visible');
   useEffect(() => {
@@ -347,15 +390,16 @@ export default function App() {
       document.removeEventListener('visibilitychange', update);
     };
   }, []);
-  const quiet = started || advanced || !windowActive;
-  const linemapRef = useRef<HTMLVideoElement>(null);
+  const [reducedMotion, setReducedMotion] = useState(
+    () => typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   useEffect(() => {
-    const video = linemapRef.current;
-    if (!video) return;
-    if (quiet) video.pause();
-    else void video.play().catch(() => {});
-    // `ready`: the video only mounts once initialization finishes, possibly while already quiet.
-  }, [quiet, ready]);
+    if (typeof window.matchMedia !== 'function') return undefined;
+    const query = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = (event: MediaQueryListEvent) => setReducedMotion(event.matches);
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, []);
+  const quiet = started || advanced || !windowActive;
 
   useEffect(() => {
     let active = true;
@@ -368,28 +412,24 @@ export default function App() {
   }, [settings.cs2Exe]);
 
   useEffect(() => {
-    if (!started) return;
+    if (!started) return undefined;
     let active = true;
-    let timer: number;
-    async function checkRunning() {
-      try {
-        const running = await window.sourceMvm.isCs2Running();
-        if (!active) return;
-        if (!running) {
-          setStarted(false);
-          setMessage('READY');
-          setMessageTone('normal');
-          return;
-        }
-      } catch {
-        // A failed probe leaves the last confirmed process state in place.
-      }
-      if (active) timer = window.setTimeout(checkRunning, 1000);
-    }
-    timer = window.setTimeout(checkRunning, 1000);
+    const markStopped = () => {
+      if (!active) return;
+      setStarted(false);
+      setMessage('READY');
+      setMessageTone('normal');
+    };
+    const unsubscribe = window.sourceMvm.onCs2StateChanged(({ running }) => {
+      if (!running) markStopped();
+    });
+    // One-shot reconciliation in case CS2 exited between launchCs2() resolving and subscribing.
+    void window.sourceMvm.isCs2Running()
+      .then((running) => { if (!running) markStopped(); })
+      .catch(() => {});
     return () => {
       active = false;
-      window.clearTimeout(timer);
+      unsubscribe();
     };
   }, [started]);
 
@@ -430,10 +470,26 @@ export default function App() {
     setSettings((current) => ({ ...current, ...next }));
   };
 
-  // DLSS 5 state: re-read when the game path changes or the drawer opens, so a Steam update or a
-  // ReShade file someone dropped beside Steam's cs2.exe shows up without restarting the launcher.
-  const refreshDlss = () => window.sourceMvm.getDlssStatus().then(setDlss).catch(() => setDlss(null));
-  useEffect(() => { void refreshDlss(); }, [settings.cs2Exe, advanced]);
+  // DLSS 5 state: wait for saved settings before the initial probe, skip ReShade tree walks on
+  // the launch strip and on drawer close, and walk ReShade only while ADVANCED > DLSS 5 is open.
+  useEffect(() => {
+    if (!ready || (advanced && advancedTab === 'dlss')) return undefined;
+    let active = true;
+    window.sourceMvm.getDlssStatus({ includeReshade: false })
+      .then((next) => {
+        if (active) setDlss((prev) => ({ ...next, reshade: next.installed ? (prev?.reshade ?? null) : null }));
+      })
+      .catch(() => { if (active) setDlss(null); });
+    return () => { active = false; };
+  }, [ready, settings.cs2Exe]);
+  useEffect(() => {
+    if (!ready || !advanced || advancedTab !== 'dlss') return undefined;
+    let active = true;
+    window.sourceMvm.getDlssStatus({ includeReshade: true })
+      .then((next) => { if (active) setDlss(next); })
+      .catch(() => { if (active) setDlss(null); });
+    return () => { active = false; };
+  }, [ready, advanced, advancedTab, settings.cs2Exe]);
   useEffect(() => window.sourceMvm.onDlssStatus((status) => setDlssNote(status.message)), []);
 
   // CS2 died shortly after a launch that already reported CS2 STARTED.
@@ -468,18 +524,21 @@ export default function App() {
     };
   }, []);
 
-  // The GPU decides the runtime: preselect it, and ask the first-launch question once.
+  // The GPU decides the runtime: probe only when the first-launch question needs an answer, or
+  // lazily when the user opens ADVANCED > DLSS 5.
+  const needsDlssDetect = ready && Boolean(dlss?.bundled) && !dlssGpu
+    && ((!settings.dlssPromptAnswered && !dlss?.installed) || (advanced && advancedTab === 'dlss'));
   useEffect(() => {
-    if (!ready || !dlss || !dlss.bundled) return;
+    if (!needsDlssDetect) return undefined;
     let active = true;
     window.sourceMvm.detectDlss().then((found) => {
       if (!active) return;
       setDlssGpu(found);
       if (found.variant) setDlssVariant(found.variant);
-      if (!settings.dlssPromptAnswered && !dlss.installed) setDlssPrompt(true);
+      if (!settings.dlssPromptAnswered && !dlss?.installed) setDlssPrompt(true);
     }).catch(() => {});
     return () => { active = false; };
-  }, [ready, dlss?.bundled, dlss?.installed, settings.dlssPromptAnswered]);
+  }, [needsDlssDetect, settings.dlssPromptAnswered, dlss?.installed]);
 
   // A self-contained build: everything is in the installer, so no folders to pick.
   const installBundledDlss = async (fromPrompt: boolean) => {
@@ -828,7 +887,7 @@ export default function App() {
 
   const launch = async () => {
     if (busy || started || !launchAllowed) return;
-    playLetsRoll(letsRollAudioRef.current);
+    playLetsRoll();
     setBusy(true);
     setMessage('STARTING CS2');
     setMessageTone('normal');
@@ -913,28 +972,28 @@ export default function App() {
 
   return (
     <main className={`launcher ${introDone ? 'is-ready' : ''} ${quiet ? 'is-quiet' : ''}`}>
-      <section
-        className={`intro ${introPhase === 'fading' ? 'is-fading' : ''} ${introDone ? 'is-hidden' : ''}`}
-        aria-hidden={introDone}
-        onClick={finishIntro}
-      >
-        <audio className="media-preload" ref={letsRollAudioRef} src={LETS_ROLL_SOUND} preload="auto" aria-hidden="true" />
-        {!introDone && <video
-          className="intro-video"
-          src={introVideoUrl || './source-mvm-intro.mp4'}
-          autoPlay
-          muted
-          playsInline
-          preload="auto"
-          onLoadedMetadata={(event) => {
-            const video = event.currentTarget;
-            video.playbackRate = 1.25;
-            void video.play().catch(finishIntro);
-          }}
-          onEnded={finishIntro}
-          onError={finishIntro}
-        />}
-      </section>
+      {!introDone && (
+        <section
+          className={`intro ${introPhase === 'fading' ? 'is-fading' : ''}`}
+          onClick={finishIntro}
+        >
+          <video
+            className="intro-video"
+            src={introVideoUrl || './source-mvm-intro.mp4'}
+            autoPlay
+            muted
+            playsInline
+            preload="auto"
+            onLoadedMetadata={(event) => {
+              const video = event.currentTarget;
+              video.playbackRate = 1.25;
+              void video.play().catch(finishIntro);
+            }}
+            onEnded={finishIntro}
+            onError={finishIntro}
+          />
+        </section>
+      )}
 
       <header className="window-chrome mainmenu-top-navbar">
         <div className="window-identity" aria-label="SOURCE:MVM Filmmaker">
@@ -1057,16 +1116,7 @@ export default function App() {
                 : 'GO — launch Counter-Strike 2 with SOURCE:MVM'}
           >
             <span className="play-menu__playbtn__bg" aria-hidden="true">
-              <video
-                ref={linemapRef}
-                className="play-linemap-video"
-                src="./panorama/videos/linemap.webm"
-                autoPlay
-                loop
-                muted
-                playsInline
-                preload="auto"
-              />
+              {introDone && !quiet && !reducedMotion && <LinemapVideo />}
             </span>
             <span className="group-text-with-steam-button">
               <span className="start-text">GO</span>
@@ -1331,7 +1381,9 @@ export default function App() {
         </nav>
 
         <div className="drawer-content">
-          {blenderAvailable && <div hidden={advancedTab !== 'blender'}><BlenderExport active={advancedTab === 'blender'} /></div>}
+          {blenderAvailable && blenderMounted && (
+            <div hidden={advancedTab !== 'blender'}><BlenderExport active={advanced && advancedTab === 'blender'} /></div>
+          )}
           {advancedTab === 'game' && <div id="advanced-panel-game" className="field-group field-wide" role="tabpanel" aria-labelledby="advanced-tab-game">
             <h3 className="group-title">Game</h3>
             <label className="field">

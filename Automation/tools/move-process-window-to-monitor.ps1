@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$ProcessName,
+    [int]$ProcessId = 0,   # one copy of several; 0 = the oldest window of that name
     [ValidateRange(0, 16)]
     [int]$Monitor = 0,
     [int]$TimeoutSeconds = 20,
@@ -98,7 +99,7 @@ $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSeconds))
 $target = $null
 while ((Get-Date) -lt $deadline) {
     $candidates = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue |
-        Where-Object { $_.MainWindowHandle -ne 0 -and
+        Where-Object { $_.MainWindowHandle -ne 0 -and ($ProcessId -eq 0 -or $_.Id -eq $ProcessId) -and
             ([string]::IsNullOrWhiteSpace($WindowTitle) -or $_.MainWindowTitle -like "*$WindowTitle*") } |
         Sort-Object Id)
     if ($candidates.Count -gt 0) { $target = $candidates[0]; break }

@@ -121,6 +121,27 @@ the filmmaker UI inside a demo.
 - UI-only state (open groups, pages, values that only feed a later command) lives in
   `PanelCtx::Flag` and `PanelCtx::Value`, which the shell saves.
 
+## Sliders
+
+Every slider is the shared `Slider`, so they all behave alike:
+
+- A drag moves the value from where it is, wherever on the track it is pressed. Shift makes it five times
+  finer, and can go down or up in the middle of a drag.
+- A click on the track, let go without moving, sets the value there. A click on the knob does nothing.
+- Double-click or Ctrl+click the number of a `SliderRow` to type it. Enter or a click elsewhere applies it,
+  Esc leaves it. The number is held to the slider's range, and a comma works as the decimal point.
+
+The typed number is the row's own value, so a row that shows percent takes a value of 0 to 100, not 0 to 1.
+After `SliderRow`, ImGui's last item is the slider: a caller that commits at the end of a drag must also
+commit a change that comes while the slider is not held (a click or a typed number).
+
+## Esc
+
+Esc goes back one layer a press: the blackout, then a field being typed in, an open popup, the section's tool
+(placing, dragging), the search text, a playing camera path, the Render workspace (back to the workspace
+before it), and last the editor. The blackout hides the UI, so `MovieMode::OnKey` takes that press; the rest is
+`Shell::Keys`. A running render keeps its workspace: Cancel is the way out.
+
 ## Threads
 
 | Work | Thread | Where |

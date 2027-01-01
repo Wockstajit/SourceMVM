@@ -88,20 +88,21 @@ bool ReadManifest(const std::filesystem::path &folder, const std::string &map, c
     return true;
 }
 
-// The map's nav mesh, read straight from its package: it is small, and opening an official package
-// reads only the directory. A map with none, or one this cannot read, goes without.
-void ReadMapNav(const std::string &map, OcclusionMesh &mesh) {
+// The map's nav mesh, read straight from its package: uses the official VPK or the manifest's
+// recorded Workshop VPK without mounting shared pak01_dir.vpk or hashing the map package.
+void ReadMapNav(const std::string &map, const JsonValue &metadata, OcclusionMesh &mesh) {
     std::vector<uint8_t> bytes;
     std::string source = "none";
     try {
-        const std::string entry = "maps/" + map + ".nav";
-        const auto official = Cs2Root() / "game" / "csgo" / "maps" / (map + ".vpk");
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(official, ec)) {
-            if (MapData::Vpk(official).Read(entry, bytes)) source = "official";
-        } else if (const auto sources = MapData::OpenMapSources(Cs2Root(), map); sources.package && sources.package->Read(entry, bytes)) {
-            source = "workshop";
+        std::vector<std::filesystem::path> manifestSources;
+        if (const auto *sources = metadata.Find("sources"); sources && sources->type == JsonValue::Type::Array) {
+            manifestSources.reserve(sources->arr.size());
+            for (const auto &entry : sources->arr) {
+                if (const auto *p = entry.Find("path"); p && p->type == JsonValue::Type::String && !p->str.empty())
+                    manifestSources.push_back(std::filesystem::u8path(p->str));
+            }
         }
+        MapData::ReadMapNavFromSource(Cs2Root(), map, manifestSources, bytes, source);
     } catch (const std::exception &e) {
         MvmDebugLog_LinefAlways("environment.occlusion", "nav map=%s unreadable: %s", map.c_str(), e.what());
     }
@@ -119,35 +120,46 @@ Result Load(const std::string &map, const std::filesystem::path &folder, uint64_
     JsonValue metadata;
     if (!ReadManifest(folder, map, {}, metadata, r.error)) return r;
     auto value = [&](const char *key) { auto v = metadata.Find(key); return v ? v->AsString() : std::string(); };
+    const std::string physicsDigest = value("physicsDigest");
+    const std::string visualDigest = value("visualDigest");
+    const std::string lightsDigest = value("lightsDigest");
     std::filesystem::path physicsPath, visualPath, lightPath;
-    if (!CachePayloadValid(folder, value("physicsDigest"), ".mvmocclusion", 512ull * 1024 * 1024, physicsPath) ||
-        !CachePayloadValid(folder, value("visualDigest"), ".mvmcasters", MapData::kVisualCasterFileLimit, visualPath) ||
-        !CachePayloadValid(folder, value("lightsDigest"), ".lights.json", 32ull * 1024 * 1024, lightPath)) {
+    if (!CachePayloadPath(folder, physicsDigest, ".mvmocclusion", 512ull * 1024 * 1024, physicsPath) ||
+        !CachePayloadPath(folder, visualDigest, ".mvmcasters", MapData::kVisualCasterFileLimit, visualPath) ||
+        !CachePayloadValid(folder, lightsDigest, ".lights.json", 32ull * 1024 * 1024, lightPath)) {
         r.error = "corrupt or interrupted map data payload";
         return r;
     }
-    const auto file = MapData::OpenCachePayload(physicsPath, r.error);
-    const auto visualFile = file ? MapData::OpenCachePayload(visualPath, r.error) : nullptr;
-    if (!visualFile) return r;
     auto mesh = std::make_shared<OcclusionMesh>();
+    {
+        const auto file = MapData::OpenVerifiedCachePayload(physicsPath, physicsDigest, 512ull * 1024 * 1024, r.error);
+        if (!file || !ReadOcclusionMesh(*file, *mesh, r.error)) return r;
+    }
     auto visual = std::make_shared<VisualCasters>();
-    if (!ReadOcclusionMesh(*file, *mesh, r.error) || !ReadVisualCasters(*visualFile, *visual, r.error)) return r;
+    {
+        const auto visualFile =
+            MapData::OpenVerifiedCachePayload(visualPath, visualDigest, MapData::kVisualCasterFileLimit, r.error);
+        if (!visualFile || !ReadVisualCasters(*visualFile, *visual, r.error)) return r;
+    }
     mesh->visual = visual;
-    mesh->contentKey = value("mapDigest") + value("physicsDigest") + value("visualDigest");
-    ReadMapNav(map, *mesh);
+    mesh->contentKey = value("mapDigest") + physicsDigest + visualDigest;
+    ReadMapNav(map, metadata, *mesh);
     mesh->lightMetadataPath = lightPath.u8string();
     if (const auto skyboxes = metadata.Find("skyboxes"); skyboxes && skyboxes->type == JsonValue::Type::Array && !skyboxes->arr.empty()) {
         const auto &sky = skyboxes->arr[0];
         auto skyValue = [&](const char *key) { const auto v = sky.Find(key); return v ? v->AsString() : std::string(); };
+        const std::string skyDigest = skyValue("visualDigest");
         std::filesystem::path skyPath;
-        if (!CachePayloadValid(folder, skyValue("visualDigest"), ".mvmcasters", MapData::kVisualCasterFileLimit, skyPath)) {
+        if (!CachePayloadPath(folder, skyDigest, ".mvmcasters", MapData::kVisualCasterFileLimit, skyPath)) {
             r.error = "corrupt skybox map data payload";
             return r;
         }
-        const auto skyFile = MapData::OpenCachePayload(skyPath, r.error);
-        if (!skyFile) return r;
         auto casters = std::make_shared<VisualCasters>();
-        if (!ReadVisualCasters(*skyFile, *casters, r.error)) return r;
+        {
+            const auto skyFile =
+                MapData::OpenVerifiedCachePayload(skyPath, skyDigest, MapData::kVisualCasterFileLimit, r.error);
+            if (!skyFile || !ReadVisualCasters(*skyFile, *casters, r.error)) return r;
+        }
         const auto scale = sky.Find("cameraScale");
         const auto origin = sky.Find("cameraOrigin");
         const float skyScale = scale ? float(scale->AsNumber()) : 0.f;
@@ -164,7 +176,7 @@ Result Load(const std::string &map, const std::filesystem::path &folder, uint64_
         world->visual = casters;
         world->low = casters->low;
         world->high = casters->high;
-        world->contentKey = skyValue("visualDigest");
+        world->contentKey = skyDigest;
         world->skyboxScale = skyScale;
         world->skyboxOrigin = p;
         mesh->skybox = world;
@@ -216,6 +228,10 @@ void UpdateMapOcclusion(const std::string &map, const std::filesystem::path &fol
     });
 }
 void HoldMapOcclusion(const std::string &reason) {
+    if (pending.valid() && pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        (void)pending.get();
+        cancel = false;
+    }
     if (requested.empty() && !current) {
         SetStatus(reason);
         return;
@@ -245,12 +261,13 @@ bool ReadMapCollision(const std::string &map, const std::filesystem::path &folde
         JsonValue metadata;
         if (!ReadManifest(folder, map, addon, metadata, error)) return false;
         const auto digest = metadata.Find("physicsDigest");
+        const std::string physicsDigest = digest ? digest->AsString() : std::string();
         std::filesystem::path physicsPath;
-        if (!CachePayloadValid(folder, digest ? digest->AsString() : std::string(), ".mvmocclusion", 512ull * 1024 * 1024, physicsPath)) {
+        if (!CachePayloadPath(folder, physicsDigest, ".mvmocclusion", 512ull * 1024 * 1024, physicsPath)) {
             error = "corrupt or interrupted map data payload";
             return false;
         }
-        const auto file = MapData::OpenCachePayload(physicsPath, error);
+        const auto file = MapData::OpenVerifiedCachePayload(physicsPath, physicsDigest, 512ull * 1024 * 1024, error);
         return file && ReadOcclusionMesh(*file, out, error);
     } catch (const std::exception &e) {
         error = e.what();

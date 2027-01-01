@@ -42,6 +42,7 @@ void CosmeticOverrideSystem::LoadDemoProfiles() {
 	if (!DemoProjectStore_ReadSection(ProjectGame::Cs2, m_projectDemoPath, ProjectSection::Cosmetics, text))
 		return;
 	const bool ok = m_store.Deserialize(text);
+	++m_profileRevision;
 	if (MvmDebugLog_Active())
 		MvmDebugLog_LinefAlways("cosmetics.load", "ok=%d profiles=%zu", ok ? 1 : 0, m_store.All().size());
 	if (m_store.Empty())

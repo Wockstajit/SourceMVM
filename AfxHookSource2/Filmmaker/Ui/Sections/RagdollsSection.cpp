@@ -110,6 +110,7 @@ public:
 			const float h = std::max(rowH, ListRowHeight(spec, area.W()));
 			ImGui::PushID(i);
 			const bool clicked = ListRow("card", Rect(area.min.x, y, area.max.x, y + h), spec);
+			if (kCards[i].tip) Tooltip(T(kCards[i].tip));
 			ImGui::PopID();
 			if (clicked && i != sel) {
 				c.Value("config.ragdolls.card", 0.0f) = (float)i;
@@ -168,6 +169,17 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	const char* CardWords(int card) override {
+		switch (card) {
+		case kDeathAnim: return "Death animations";
+		case kNervous: return "Reactions;Twitches;Writhing";
+		case kWeapon: return "Death weapon";
+		case kPhysics: return "Physics;Gravity";
+		case kActing: return "Natural eye reactions";
+		default: return nullptr;
+		}
+	}
+
 	int Tabs(PanelCtx&, const InspectorTab*& out) override {
 		static const InspectorTab picker[] = {
 			{ TX("Players"), "config.ragdolls.picker.assign" },
@@ -213,12 +225,17 @@ public:
 		s.detail = m_detail.c_str();
 	}
 
-	// Esc in the death animation picker closes the picker, not the editor.
+	// Esc steps back one layer: armed reset confirm -> picker search -> close picker.
 	bool Escape(PanelCtx& c) override {
+		if (m_confirmReset) {
+			m_confirmReset = false;
+			return true;
+		}
 		if (!m_picker.IsOpen()) return false;
-		m_picker.SetOpen(c, false);
-		return true;
+		return m_picker.Escape(c);
 	}
+
+	void Leave(PanelCtx&) override { m_confirmReset = false; }
 
 private:
 	static int Selected(PanelCtx& c) { return std::clamp((int)c.Value("config.ragdolls.card", 0.0f), 0, kCardCount - 1); }
@@ -234,12 +251,13 @@ private:
 			Tooltip(TF("Carries {0} into the next demo you load. Off, each new demo starts from the defaults.",
 				T("the death animation, nervous system, death-weapon, physics and Method Acting settings")));
 		}
-		if (ConfirmedButton(col, "resetragdolls", c.Flag("config.ragdolls.confirmreset", false), T("Reset all ragdoll settings"),
+		if (ConfirmedButton(col, "resetragdolls", m_confirmReset, T("Reset all ragdoll settings"),
 			T("Reset every ragdoll setting?"), T("Reset all ragdoll settings")))
 			c.act.Run("mirv_filmmaker effects reset ragdolls");
 	}
 
 	Picker m_picker;
+	bool m_confirmReset = false;
 	std::string m_summary, m_on, m_detail;
 };
 

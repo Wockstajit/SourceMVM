@@ -27,6 +27,7 @@ param(
     [string]$RuntimeBinOverride = '',
     [string]$OutDir,
     [switch]$RejectRunningGame,
+    [switch]$Beside,   # a second CS2 beside the running one, on its own -Port (launch-cs2-netcon.ps1)
     [switch]$NoLaunch,
     [switch]$FreeMouse,
     # live.bat: launch from whichever checkout of this repository has the newest hook build
@@ -195,6 +196,7 @@ try {
         if ($NativeHostOverride) { $launchArguments += @('-NativeHostOverride', $NativeHostOverride) }
         if ($RuntimeBinOverride) { $launchArguments += @('-RuntimeBinOverride', $RuntimeBinOverride) }
         if ($RejectRunningGame) { $launchArguments += '-RejectRunningGame' }
+        if ($Beside) { $launchArguments += '-Beside' }
 
         & powershell.exe @launchArguments
         if ($LASTEXITCODE -ne 0) {

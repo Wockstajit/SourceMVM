@@ -28,11 +28,16 @@ class CMvmTier0LoggingListener
 {
 public:
 	virtual void Log(const void*, const char* message) {
+		if (!message || !*message)
+			return;
 		// The engine announces a quit before it tears Panorama down; past this point a HUD's
 		// script or panel call reads freed memory. Seen as "QueueNewRequest( Quitting" and then
 		// "HostStateRequest::Start(HSR_QUIT)" in crash histories.
-		if (message && (strstr(message, "HSR_QUIT") || strstr(message, "QueueNewRequest( Quitting")))
+		if (!s_quitNoted.load(std::memory_order_relaxed)
+			&& (strstr(message, "HSR_QUIT") || strstr(message, "QueueNewRequest( Quitting"))) {
+			s_quitNoted.store(true, std::memory_order_relaxed);
 			Filmmaker::PanoramaBridge::NoteEngineQuitting();
+		}
 #ifndef GAME_DEADLOCK
 		Filmmaker::WorldReady_NoteConsoleLine(message);
 #endif
@@ -41,6 +46,7 @@ public:
 	}
 
 	static inline std::atomic<bool> s_capturing{ false }; // the log or the bug report's recorder wants the lines
+	static inline std::atomic<bool> s_quitNoted{ false };
 };
 
 typedef void (__fastcall* LoggingSystem_ListenerFn_t)(void* listener);

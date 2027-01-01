@@ -142,7 +142,8 @@ void LoadoutRows(PanelCtx& c, Column& col, State& st) {
 
 		// Layout, in client px from the row's left edge.
 		const float nameX = padX + capW + S(14.0f);
-		const float rightW = numW + S(18.0f);   // the float and the pending dot, kept even when empty
+		const float undoW = S(24.0f);
+		const float rightW = numW + undoW + S(12.0f);   // float + pending/undo slot kept even when empty
 		const float nameW = rowW - nameX - rightW - S(8.0f);
 		Lines cap, b, v, note;
 		cap.text = SlotCaption(s);
@@ -165,15 +166,17 @@ void LoadoutRows(PanelCtx& c, Column& col, State& st) {
 		const float h = std::max(S(32.0f), textH + padY * 2.0f);
 
 		const Rect r = col.Row(h / Scale());
+		const float top = r.min.y + padY;
+		const Rect undoR(r.max.x - padX - undoW + S(6.0f), top + bodyH * 0.5f - undoW * 0.5f,
+			r.max.x - padX + S(6.0f), top + bodyH * 0.5f + undoW * 0.5f);
+		const Rect hitR = (pending && enabled) ? Rect(r.min.x, r.min.y, undoR.min.x - S(2.0f), r.max.y) : r;
 		ImGui::PushID(s);
 		bool hovered = false;
-		if (Hit("slot", r, enabled, &hovered) && s != active) SelectSlot(c, st, s);
+		if (Hit("slot", hitR, enabled, &hovered) && s != active) SelectSlot(c, st, s);
+		if (hovered && pending && enabled && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) RevertSlot(m, st, s);
 		if (pending) Tooltip(T("Changed. Apply sends it to the demo."));
-		ImGui::PopID();
-
 		const float f = enabled ? 1.0f : (carried && !editable ? 0.7f : 0.45f);
 		RowFill(dl, r, on, hovered, S(4.0f));
-		const float top = r.min.y + padY;
 		const float x0 = r.min.x;
 		// The slot.
 		for (int i = 0; i < cap.n; ++i)
@@ -198,12 +201,18 @@ void LoadoutRows(PanelCtx& c, Column& col, State& st) {
 			for (int i = 0; i < v.n; ++i, y += bodyH)
 				Text(dl, FontRole::BodyStrong, ImVec2(x0 + nameX, y), Fade(variantInk, f), v.B(i), v.E(i));
 		}
-		// The float and the pending dot, on the first line.
-		const float dotX = r.max.x - padX + S(2.0f);
+		// The float and the pending/per-slot undo control, on the first line.
+		const float floatRight = undoR.min.x - S(6.0f);
 		if (!wear.empty())
-			TextIn(dl, FontRole::NumSmall, Rect(dotX - S(10.0f) - numW, top, dotX - S(10.0f), top + bodyH), Fade(on ? Ink::Soft : Ink::Muted, f),
+			TextIn(dl, FontRole::NumSmall, Rect(floatRight - numW, top, floatRight, top + bodyH), Fade(on ? Ink::Soft : Ink::Muted, f),
 				wear.c_str(), 1.0f);
-		if (pending) dl->AddCircleFilled(ImVec2(dotX, top + bodyH * 0.5f), S(3.5f), Acc().base, 12);
+		if (pending && enabled) {
+			if (IconButton("undo", undoR, Icon::Undo, ButtonKind::Ghost, true, T("Undo"))) RevertSlot(m, st, s);
+			dl->AddCircleFilled(ImVec2(undoR.max.x - S(3.0f), undoR.min.y + S(4.0f)), S(2.5f), Acc().base, 10);
+		} else if (pending) {
+			dl->AddCircleFilled(undoR.Center(), S(3.5f), Acc().base, 12);
+		}
+		ImGui::PopID();
 		// A pickup: whose loadout a new finish goes to, under the name.
 		if (note.n) {
 			y += S(4.0f);
@@ -279,6 +288,7 @@ void PickerControls(PanelCtx& c, Column& col, State& st) {
 		// A search reaches every family, so the family filter rests while there is one.
 		const bool famOn = !grouped || !s.query[0];
 		const int picked = Dropdown("filter", dd, options.data(), (int)options.size(), current, famOn);
+		if (!famOn) Tooltip(hint);
 		if (picked >= 0) {
 			if (grouped) ShowFamily(c, values[(size_t)picked]);
 			else s.rarity = values[(size_t)picked];
@@ -297,70 +307,121 @@ void FinishList(PanelCtx& c, Column& col, State& st, float height) {
 	const int fam = grouped ? ShownFamily(c, st) : kFamilyStock;
 	ImDrawList* dl = DL();
 
-	// Three rows of tiles show at once (a 3 x 3 grid that scrolls), or less when the room is smaller.
-	// The estimate takes two-line names; a longer name just scrolls a little sooner.
-	const float grid3 = [&] {
-		const float w = col.Right() - col.Left() - S(4.0f) * 2.0f - S(8.0f) - S(6.0f) * 2.0f;
-		const float tile = std::floor(w / 3.0f), pic = std::floor(tile * 0.7f);
-		const float row = pic + S(5.0f) + LineH(FontRole::SmallStrong) * 2.0f + S(7.0f);
-		return (row * 3.0f + S(6.0f) * 2.0f + S(4.0f) * 2.0f) / Scale();
-	}();
-	const Rect box = col.Row(std::min(height, grid3));
-	const bool vf = CurrentScope().layout == Layout::Viewfinder;
-	const float rad = S(vf ? 8.0f : Surf().controlRadius);
-	dl->AddRectFilled(box.min, box.max, vf ? Rgb(0x000000, 0x40) : Surf().field, rad);
-	if (!vf) dl->AddRect(box.min, box.max, Surf().fieldLine, rad, 0, 1.0f);
-
 	// The tiles that pass the search and the filter: three to a row, each the item's picture (the econ
 	// image the host loads; a rarity-tinted panel until it arrives), a strip in the rarity colour, and the
-	// name under it. Names wrap (never cut); a grid row is as tall as its tallest name.
+	// name under it. Cached across frames while slot/catalog/target/filter/width/scale are unchanged so we
+	// do not split and word-wrap 1,000+ skins every frame.
 	struct Entry {
 		int opt;
 		Lines name;
 		bool live, sel;
 		float x, y, w, h;
 	};
-	std::vector<Entry> entries;
+	struct FinishCache {
+		int slot = -1;
+		unsigned catRev = 0;
+		size_t optCount = 0;
+		int loadDef = -1;
+		int targetTeam = -1;
+		std::string targetKey;
+		std::string knifeExtraName;
+		std::string query;
+		int rarity = -1;
+		int fam = -999;
+		float gridL = 0.0f, tileW = 0.0f, imgH = 0.0f, nameH = 0.0f, scale = 0.0f;
+		float contentH = 0.0f;
+		std::vector<Entry> entries;
+	};
+	static FinishCache cache;
 	constexpr int kCols = 3;
 	const float inset = S(4.0f), gap = S(6.0f);
-	const float gridL = box.min.x + inset, gridR = box.max.x - inset - S(8.0f);   // room for the scroll thumb
+	const float gridL = col.Left() + inset, gridR = col.Right() - inset - S(8.0f);   // room for the scroll thumb
 	const float tileW = std::floor((gridR - gridL - gap * (float)(kCols - 1)) / (float)kCols);
 	const float imgH = std::floor(tileW * 0.7f);
 	const float padX = S(6.0f);
 	const float nameH = LineH(FontRole::SmallStrong);
 	const char* currentTag = T("Current");
-	for (size_t i = 0; i < s.opts.size(); ++i) {
-		const Option& o = s.opts[i];
-		const CM::Item& it = ItemOf(m, st, slot, o);
-		if (!Matches(it.name, s.query)) continue;
-		if (!grouped && s.rarity && it.tier != s.rarity) continue;
-		if (grouped && !searching && (fam == kFamilyStock ? o.group >= 0 : o.group != fam)) continue;
-		Entry e;
-		e.opt = (int)i;
-		std::string base, variant;
-		SplitName(it, slot, base, variant);
-		// In a family (or a weapon's list) the finish alone; across families (a search) the whole name.
-		e.name.text = (grouped && searching) ? it.name : variant;
-		e.live = (int)i == s.live;
-		e.sel = (int)i == s.sel;
-		e.name.Wrap(FontRole::SmallStrong, tileW - padX * 2.0f, 4);
-		entries.push_back(std::move(e));
-	}
-	float contentH = inset;
-	for (size_t r0 = 0; r0 < entries.size(); r0 += kCols) {
-		int lines = 1;
-		for (size_t k = r0; k < std::min(entries.size(), r0 + kCols); ++k) lines = std::max(lines, entries[k].name.n);
-		const float h = imgH + S(5.0f) + nameH * (float)lines + S(7.0f);
-		for (size_t k = r0; k < std::min(entries.size(), r0 + kCols); ++k) {
-			Entry& e = entries[k];
-			e.x = gridL + (tileW + gap) * (float)(k - r0);
-			e.y = contentH;
-			e.w = tileW;
-			e.h = h;
+	const int loadDef = st.loadout[slot].def;
+	const CM::Player* targetPlayer = m.Target();
+	const int targetTeam = targetPlayer ? targetPlayer->team : 0;
+	const bool rebuild = cache.slot != slot || cache.catRev != m.catalogRevision || cache.optCount != s.opts.size()
+		|| cache.loadDef != loadDef || cache.targetTeam != targetTeam || cache.targetKey != st.targetKey
+		|| cache.knifeExtraName != st.knifeExtra.name || cache.query != s.query || cache.rarity != s.rarity
+		|| cache.fam != fam || cache.gridL != gridL || cache.tileW != tileW || cache.imgH != imgH
+		|| cache.nameH != nameH || cache.scale != Scale();
+	if (rebuild) {
+		cache.slot = slot;
+		cache.catRev = m.catalogRevision;
+		cache.optCount = s.opts.size();
+		cache.loadDef = loadDef;
+		cache.targetTeam = targetTeam;
+		cache.targetKey = st.targetKey;
+		cache.knifeExtraName = st.knifeExtra.name;
+		cache.query = s.query;
+		cache.rarity = s.rarity;
+		cache.fam = fam;
+		cache.gridL = gridL;
+		cache.tileW = tileW;
+		cache.imgH = imgH;
+		cache.nameH = nameH;
+		cache.scale = Scale();
+		cache.entries.clear();
+		for (size_t i = 0; i < s.opts.size(); ++i) {
+			const Option& o = s.opts[i];
+			const CM::Item& it = ItemOf(m, st, slot, o);
+			if (!Matches(it.name, s.query)) continue;
+			if (!grouped && s.rarity && it.tier != s.rarity) continue;
+			if (grouped && !searching && (fam == kFamilyStock ? o.group >= 0 : o.group != fam)) continue;
+			Entry e;
+			e.opt = (int)i;
+			std::string base, variant;
+			SplitName(it, slot, base, variant);
+			// In a family (or a weapon's list) the finish alone; across families (a search) the whole name.
+			e.name.text = (grouped && searching) ? it.name : variant;
+			e.live = (int)i == s.live;
+			e.sel = (int)i == s.sel;
+			e.name.Wrap(FontRole::SmallStrong, tileW - padX * 2.0f, 4);
+			cache.entries.push_back(std::move(e));
 		}
-		contentH += h + gap;
+		float contentH = inset;
+		for (size_t r0 = 0; r0 < cache.entries.size(); r0 += kCols) {
+			int lines = 1;
+			for (size_t k = r0; k < std::min(cache.entries.size(), r0 + kCols); ++k) lines = std::max(lines, cache.entries[k].name.n);
+			const float h = imgH + S(5.0f) + nameH * (float)lines + S(7.0f);
+			for (size_t k = r0; k < std::min(cache.entries.size(), r0 + kCols); ++k) {
+				Entry& e = cache.entries[k];
+				e.x = gridL + (tileW + gap) * (float)(k - r0);
+				e.y = contentH;
+				e.w = tileW;
+				e.h = h;
+			}
+			contentH += h + gap;
+		}
+		cache.contentH = contentH + inset;
+	} else {
+		for (Entry& e : cache.entries) {
+			e.live = e.opt == s.live;
+			e.sel = e.opt == s.sel;
+		}
 	}
-	contentH += inset;
+	std::vector<Entry>& entries = cache.entries;
+	const float contentH = cache.contentH;
+	st.lastMatchCount = (int)entries.size();
+
+	// Size the box tightly to short lists (e.g. Default knives) so no hollow empty void sits above the wear
+	// block, while letting long lists fill the available Studio inspector height instead of capping at 3 rows.
+	const bool vf = CurrentScope().layout == Layout::Viewfinder;
+	const float grid3 = [&] {
+		const float row = imgH + S(5.0f) + nameH * 2.0f + S(7.0f);
+		return (row * 3.0f + gap * 2.0f + inset * 2.0f) / Scale();
+	}();
+	const float maxBoxH = vf ? std::min(height, grid3) : height;
+	const float wantH = entries.empty() ? std::min(maxBoxH, 148.0f)
+		: std::min(maxBoxH, std::max(96.0f, contentH / Scale()));
+	const Rect box = col.Row(wantH);
+	const float rad = S(vf ? Surf().cardRadius : Surf().controlRadius);
+	dl->AddRectFilled(box.min, box.max, Surf().well, rad);
+	if (!vf) dl->AddRect(box.min, box.max, Surf().fieldLine, rad, 0, 1.0f);
 
 	ImGui::PushID(slot);
 	ImGui::PushID("finishes");
@@ -393,6 +454,15 @@ void FinishList(PanelCtx& c, Column& col, State& st, float height) {
 				nudge = true;
 			}
 		}
+		// Enter while searching applies the highlighted tile immediately (eliminates mouse-homing to Apply).
+		if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) {
+			if (sel < 0) {
+				Pick(m, st, slot, entries[0].opt);
+				entries[0].sel = true;
+				sel = 0;
+			}
+			if (st.dirty) ApplyStaged(c, st);
+		}
 	}
 	// An arrow step scrolls only as far as the new row needs.
 	if (nudge) {
@@ -421,15 +491,31 @@ void FinishList(PanelCtx& c, Column& col, State& st, float height) {
 	const float scroll = BeginScroll("finishes", box);
 	const bool editable = CanEdit(m);
 	const float tileRad = S(4.0f);
-	for (const Entry& e : entries) {
+	// Entries are sorted by ascending y: binary-search the first visible tile and break past box.max.y.
+	auto startIt = std::lower_bound(entries.begin(), entries.end(), scroll,
+		[](const Entry& e, float topY) { return e.y + e.h < topY; });
+	for (auto itE = startIt; itE != entries.end(); ++itE) {
+		const Entry& e = *itE;
 		const Rect r(e.x, box.min.y - scroll + e.y, e.x + e.w, box.min.y - scroll + e.y + e.h);
-		if (r.max.y < box.min.y || r.min.y > box.max.y) continue;
+		if (r.min.y > box.max.y) break;
+		if (r.max.y < box.min.y) continue;
 		const CM::Item& it = ItemOf(m, st, slot, s.opts[(size_t)e.opt]);
 		const bool stock = IsStock(it, slot);
 		const ImU32 tier = stock ? Ink::Faint : ItemColor(it, slot);
 		ImGui::PushID(e.opt);
 		bool hovered = false;
-		if (Hit("tile", r, editable, &hovered) && !e.sel) Pick(m, st, slot, e.opt);
+		if (Hit("tile", r, editable, &hovered)) {
+			const double now = ImGui::GetTime();
+			const bool dbl = st.lastTileOpt == e.opt && (now - st.lastTileAt) <= 0.42;
+			if (!e.sel) Pick(m, st, slot, e.opt);
+			if (dbl) {
+				st.lastTileOpt = -1;
+				if (st.dirty) ApplyStaged(c, st);
+			} else {
+				st.lastTileOpt = e.opt;
+				st.lastTileAt = now;
+			}
+		}
 		if (hovered) {
 			const char* rarity = stock ? nullptr : RarityName(it.tier, slot);
 			Tooltip(rarity ? Fmt("%s \xC2\xB7 %s", it.name.c_str(), rarity) : it.name.c_str());
@@ -442,23 +528,31 @@ void FinishList(PanelCtx& c, Column& col, State& st, float height) {
 
 		// The picture on a panel that fades to the rarity colour at its foot, as the game's inventory does.
 		const Rect pic(r.min.x + S(3.0f), r.min.y + S(3.0f), r.max.x - S(3.0f), r.min.y + imgH);
-		dl->AddRectFilledMultiColor(pic.min, pic.max, Rgb(0x000000, 0x00), Rgb(0x000000, 0x00), Fade(tier, 0.22f), Fade(tier, 0.22f));
+		dl->AddRectFilledMultiColor(pic.min, pic.max, Fade(tier, 0.0f), Fade(tier, 0.0f), Fade(tier, 0.22f), Fade(tier, 0.22f));
+		const Rect art(pic.min.x + S(3.0f), pic.min.y + S(3.0f), pic.max.x - S(3.0f), pic.max.y - S(5.0f));
 		const ImageInfo img = RequestImage(slot == CM::Agent ? Fmt("agent:%s", it.img.c_str()) : it.img.c_str());
-		if (img.texture && img.w > 0 && img.h > 0) {
-			// Contained in the panel, centred: never cropped, never stretched.
-			const float k = std::min(pic.W() / (float)img.w, pic.H() / (float)img.h);
+		if (img.texture && img.w > 0 && img.h > 0 && art.Valid()) {
+			// Contained in the panel above the rarity strip: never cropped, never stretched, never overlapped by strip.
+			const float k = std::min(art.W() / (float)img.w, art.H() / (float)img.h);
 			const float w = (float)img.w * k, h = (float)img.h * k;
-			const ImVec2 o(std::floor(pic.Center().x - w * 0.5f), std::floor(pic.Center().y - h * 0.5f));
+			const ImVec2 o(std::floor(art.Center().x - w * 0.5f), std::floor(art.Center().y - h * 0.5f));
 			dl->AddImage((ImTextureID)img.texture, o, ImVec2(o.x + w, o.y + h));
+		} else if (art.Valid()) {
+			// Calm placeholder silhouette while the econ thumbnail decodes off-frame (or when unavailable).
+			DrawIcon(dl, slot == CM::Agent ? Icon::Player : Icon::Diamond, art.Center(),
+				std::min(art.W(), art.H()) * 0.34f, Fade(Ink::Faint, 0.45f), kIconStrokeRegular);
 		}
 		dl->AddRectFilled(ImVec2(pic.min.x, pic.max.y - S(2.0f)), pic.max, tier);
 
-		// What the player has in the demo now.
+		// What the player has in the demo now, and a subtle pending dot for a staged-but-unapplied pick.
 		if (e.live) {
 			const float tw = CaptionWidth(currentTag, 1.0f, FontRole::Tiny);
 			const Rect tag(pic.min.x + S(3.0f), pic.min.y + S(3.0f), pic.min.x + S(3.0f) + tw + S(10.0f), pic.min.y + S(19.0f));
-			dl->AddRectFilled(tag.min, tag.max, Rgb(0x000000, 0xa0), S(3.0f));
+			dl->AddRectFilled(tag.min, tag.max, Tone::HudScrim, S(3.0f));
 			Caption(dl, ImVec2(tag.min.x + S(5.0f), tag.Center().y - LineH(FontRole::Tiny) * 0.5f), Ink::Strong, currentTag, 1.0f, FontRole::Tiny);
+		}
+		if (e.sel && !e.live && s.touched) {
+			dl->AddCircleFilled(ImVec2(pic.max.x - S(6.0f), pic.min.y + S(6.0f)), S(3.5f), Acc().base, 12);
 		}
 
 		float y = pic.max.y + S(4.0f);
@@ -466,27 +560,52 @@ void FinishList(PanelCtx& c, Column& col, State& st, float height) {
 			Text(dl, FontRole::SmallStrong, ImVec2(r.min.x + padX, y), e.sel ? Ink::Strong : Ink::Body, e.name.B(i), e.name.E(i));
 	}
 
-	// Nothing passes: say so in the box and offer the way out.
+	// Nothing passes: distinguish empty catalog from single/compound filters and never show a dead no-op button.
 	if (entries.empty()) {
-		std::string msg = searching ? std::string(TF("No match for \xE2\x80\x9C{0}\xE2\x80\x9D.", s.query))
-			: std::string(T("Nothing of this rarity for this weapon."));
-		const char* clear = searching ? T("Clear search") : T("Show all rarities");
+		const bool hasRarity = !grouped && s.rarity != 0;
+		const bool hasBoth = searching && hasRarity;
+		const bool canClear = !s.opts.empty() && (searching || hasRarity || grouped);
+		std::string msg;
+		const char* clear = nullptr;
+		if (s.opts.empty()) {
+			msg = T("No results");
+		} else if (hasBoth) {
+			const char* rn = RarityName(s.rarity, slot);
+			msg = std::string(TF("No match for \xE2\x80\x9C{0}\xE2\x80\x9D.", s.query))
+				+ (rn ? std::string(" (") + rn + ")" : std::string());
+			clear = T("Clear all");
+		} else if (searching) {
+			msg = TF("No match for \xE2\x80\x9C{0}\xE2\x80\x9D.", s.query);
+			clear = T("Clear search");
+		} else if (hasRarity) {
+			msg = T("Nothing of this rarity for this weapon.");
+			clear = T("Show all rarities");
+		} else {
+			msg = T("No results");
+			clear = T("Clear");
+		}
 		Lines l;
 		l.text = msg;
 		l.Wrap(FontRole::Body, box.W() - S(32.0f), 4);
 		const float lh = LineH(FontRole::Body);
-		const float bw = ButtonWidth(clear), bh = S(Surf().controlH);
-		const float blockH = (float)l.n * lh + S(10.0f) + bh;
+		const float bw = (canClear && clear) ? ButtonWidth(clear) : 0.0f;
+		const float bh = (canClear && clear) ? S(Surf().controlH) : 0.0f;
+		const float blockH = (float)l.n * lh + (bh > 0.0f ? S(10.0f) + bh : 0.0f);
 		float y = box.Center().y - blockH * 0.5f;
 		for (int i = 0; i < l.n; ++i, y += lh) {
 			const float w = TextSize(FontRole::Body, l.B(i), l.E(i)).x;
 			Text(dl, FontRole::Body, ImVec2(box.Center().x - w * 0.5f, y), Ink::Muted, l.B(i), l.E(i));
 		}
-		y += S(10.0f);
-		if (Button("clear", Rect(box.Center().x - bw * 0.5f, y, box.Center().x + bw * 0.5f, y + bh), clear, ButtonKind::Plain)) {
-			if (searching) s.query[0] = 0;
-			else s.rarity = 0;
-			st.scrollToSel = true;
+		if (canClear && clear) {
+			y += S(10.0f);
+			if (Button("clear", Rect(box.Center().x - bw * 0.5f, y, box.Center().x + bw * 0.5f, y + bh), clear, ButtonKind::Plain)) {
+				if (hasBoth) { s.query[0] = 0; s.rarity = 0; }
+				else if (searching) s.query[0] = 0;
+				else if (hasRarity) s.rarity = 0;
+				else if (grouped) ShowFamily(c, kFamilyStock);
+				st.listToTop = true;
+				st.scrollToSel = true;
+			}
 		}
 	}
 	EndScroll("finishes", box, contentH);
@@ -529,16 +648,16 @@ bool ShowBowieOgRow(const CM& m, const State& st, int slot) {
 
 } // namespace
 
-float WearBlockHeight(PanelCtx& c, const State& st) {
+float WearBlockHeight(PanelCtx& c, const State& st, float availW) {
 	const CM& m = c.m.customize;
 	const int slot = ActiveSlot(c);
 	if (slot == CM::Agent) return 0.0f;
 	const float ogH = ShowBowieOgRow(m, st, slot) ? (Metric::RowH + Metric::RowGap) : 0.0f;
 	if (!HasFinish(m, st, slot)) return 6.0f + 24.0f + ogH;
-	// The same fit test WearBlock makes, so the grid above can leave exactly this much room.
+	// The same fit test WearBlock makes, using actual column width so frame 1 never jumps.
 	float lo = 0.0f, hi = 1.0f;
 	WearRange(m, st, slot, lo, hi);
-	const float rowW = S(300.0f);   // the narrowest inspector; a wider one only gets shorter
+	const float rowW = availW > 0.0f ? availW : S(300.0f);
 	const bool split = WearSliderRoom(rowW, lo, hi) < S(kMinWearSlider);
 	return 6.0f + (Metric::RowH + Metric::RowGap) * (split ? 2.0f : 1.0f) + ogH;
 }
@@ -605,7 +724,7 @@ void WearBlock(PanelCtx& c, Column& col, State& st) {
 		const std::string range = Fmt("%.2f\xE2\x80\x93%.2f", (double)(it ? it->wearMin : 0.0f), (double)(it ? it->wearMax : 1.0f));
 		const std::string tip = keep ? TF("The float stays within this finish\xE2\x80\x99s range, {0}. Click to allow 0\xE2\x80\x93" "1.", range.c_str())
 			: TF("The float can use the whole 0\xE2\x80\x93" "1 range. Click to keep it within {0}.", range.c_str());
-		if (IconButton("range", lr, keep ? Icon::Lock : Icon::Unlock, keep ? ButtonKind::Ghost : ButtonKind::Primary, enabled, tip.c_str()))
+		if (IconButton("range", lr, keep ? Icon::Lock : Icon::Unlock, keep ? ButtonKind::Ghost : ButtonKind::Toggled, enabled, tip.c_str()))
 			ToggleCap(m, st, slot);
 	}
 	// The slider across the finish's range, a tick at each tier boundary inside it: between the tier and
@@ -660,7 +779,8 @@ void ApplyBar(PanelCtx& c, Column& col, State& st) {
 		dot = Ink::Danger;
 		labels[0] = T("Cancel");
 		labels[1] = T("Reset");
-		kinds[1] = ButtonKind::Danger;
+		kinds[0] = ButtonKind::Quiet;
+		kinds[1] = ButtonKind::DangerFill;
 		nb = 2;
 	} else if (st.dirty && pending > 0) {
 		title = TN(pending, "{0} change not applied", "{0} changes not applied");
@@ -675,7 +795,8 @@ void ApplyBar(PanelCtx& c, Column& col, State& st) {
 		nb = 0;
 	}
 
-	const float padX = S(10.0f), padY = S(4.0f), gap = S(6.0f);
+	const float padX = S(10.0f), padY = S(4.0f);
+	const float gap = S(st.confirmReset ? Metric::SpaceMd : Metric::SpaceSm);
 	const float rowW = col.Right() - col.Left();
 	float buttonsW = nb ? gap * (float)(nb - 1) : 0.0f;
 	for (int i = 0; i < nb; ++i) buttonsW += ButtonWidth(labels[i]);
@@ -694,8 +815,8 @@ void ApplyBar(PanelCtx& c, Column& col, State& st) {
 	const float h = stacked ? padY * 2.0f + textH + S(6.0f) + bh : padY * 2.0f + std::max(textH, nb ? bh : 0.0f);
 	const Rect r = col.Row(h / Scale());
 	ImDrawList* dl = DL();
-	const float rad = S(CurrentScope().layout == Layout::Viewfinder ? 8.0f : 6.0f);
-	dl->AddRectFilled(r.min, r.max, st.dirty || st.confirmReset ? Wash(0x0d) : Wash(0x06), rad);
+	const float rad = S(Surf().cardRadius);
+	dl->AddRectFilled(r.min, r.max, st.confirmReset ? Ink::DangerTint : (st.dirty ? Surf().card : Wash(0x06)), rad);
 	if (st.dirty || st.confirmReset) dl->AddRect(r.min, r.max, Fade(st.confirmReset ? Ink::Danger : Acc().base, 0.45f), rad, 0, 1.0f);
 
 	const float textTop = stacked ? r.min.y + padY : r.Center().y - textH * 0.5f;

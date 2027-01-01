@@ -51,8 +51,12 @@ const char* TF(const char* english, int a0, int a1, int a2);
 // A formatted scratch string from the same ring (numbers for values, ticks, times).
 const char* Fmt(const char* fmt, ...);
 
-// m:ss.t from seconds (demo times), into the ring.
+// m:ss.cc (hundredths when tenths=true) or m:ss from seconds (demo times), into the ring.
 const char* ClockText(double seconds, bool tenths = true);
+
+// Fallback formatter turning raw backend enum/snake_case tokens ("STATUS_FAILED", "third_person")
+// into clean sentence-case display text ("Failed", "Third person") in the string ring.
+const char* HumanizeToken(const char* raw);
 
 } // namespace Ui
 } // namespace Filmmaker

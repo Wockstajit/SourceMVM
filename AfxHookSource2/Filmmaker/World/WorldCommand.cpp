@@ -54,6 +54,7 @@ void World_RunFrame() {
 	SkyboxBuilder_RunFrame();
 	SkyOrient_RunFrame();
 	SunFx_RunFrame();
+	CloudFx_RunFrame();
 	// Each feature adds one call here as it lands. Every one of them must be a cheap no-op when
 	// disabled -- this runs on the main pump every frame.
 }

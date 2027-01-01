@@ -5,6 +5,7 @@
 #include "Demo/DemoLibrary.h"              // DemoLibrary::Snapshot / IsScanning
 #include "Debug/MvmDebugLog.h"     // MvmDebugLog_*
 #include "Debug/GpuPassProfiler.h"  // the hook's own GPU passes, while profiling
+#include "Panorama/PanoramaPerfProbe.h" // main-thread perf window + param/seek latency rings
 #include "Cosmetics/CosmeticOverrideSystem.h"
 #include "Movie/ParticleFx.h"
 #include "Config/EffectsPersistence.h" // SceneActive: the particle hook waits for a demo
@@ -19,6 +20,7 @@
 #include "Render/RenderTargetProbe.h"          // RenderOwnedMemory_*: what the hook holds in VRAM
 #include "../ViewportScaler.h"                 // AfxViewportScaler::BreakCounts: scaled-preview breaks
 #include "Movie/ScrubFrameCache.h"             // ScrubFrameCache_PrintHealth
+#include "Movie/LowFpsSim.h"                   // LowFpsSim_PrintHealth: ragdoll speed below 64 fps
 #include "AltEnvironment/AltEnvironment.h"     // HealthLine: which map the demo plays on
 #include "Ui/Host/NativeUiHost.h"              // NativeUi_PumpCounts: the native UI's line
 #include <chrono>
@@ -73,7 +75,10 @@ const char* YesNo(bool v) { return v ? "yes" : "NO"; }
 } // namespace
 
 void Filmmaker_RunHealthCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
-    if(argc>=3&&0==_stricmp(args->ArgV(2),"resetTiming"))RenderFrameTiming_Reset();
+    if (argc >= 3 && 0 == _stricmp(args->ArgV(2), "resetTiming")) {
+        RenderFrameTiming_Reset();
+        PanoramaPerf_ResetLatencyStats();
+    }
 	const bool verbose = (argc >= 3) && (0 == _stricmp(args->ArgV(2), "verbose"));
 
 	uint64_t renderCalls = 0, mainCalls = 0, scans = 0;
@@ -126,6 +131,42 @@ void Filmmaker_RunHealthCommand(int argc, advancedfx::ICommandArgs* args, const 
 		advancedfx::Message("  vp scale breaks              : %u (missed blit %u, stale rect %u, stretched %u)%s\n",
 			vpTotal, vpMissed, vpStale, vpStretched, vpOpen ? " -- BROKEN NOW" : "");
 		ScrubFrameCache_PrintHealth();
+		LowFpsSim_PrintHealth();
+		const SystemUsage sys = SystemUsage_Latest();
+		RenderGpuMemory gpu;
+		const bool haveGpu = RenderGpuMemory_Sample(gpu);
+		if (sys.ramTotalMb > 0) {
+			advancedfx::Message(
+				"  memory / usage               : game ram %llu MB (private %llu MB), system free %llu/%llu MB, game cpu %.0f%% gpu %.0f%%\n",
+				sys.gameWorkingSetMb, sys.gamePrivateMb, sys.ramFreeMb, sys.ramTotalMb,
+				sys.gameCpuPercent, sys.gameGpuPercent);
+		}
+		if (haveGpu) {
+			advancedfx::Message(
+				"  gpu vram (dxgi)              : %llu/%llu MB (%s)\n",
+				gpu.usedBytes >> 20, gpu.budgetBytes >> 20, gpu.adapter);
+		}
+		if (PanoramaPerf_Enabled()) {
+			const char* report = PanoramaPerf_LastReport();
+			if (!report || !*report) report = PanoramaPerf_DumpNow(/*resetWindow=*/false);
+			if (report && *report) {
+				advancedfx::Message("  main-thread perf             : %s\n", report);
+			}
+		}
+		const PerfLatencyStats applyStats = PanoramaPerf_ParamApplyStats();
+		const PerfLatencyStats visualStats = PanoramaPerf_ParamVisualStats();
+		if (applyStats.count > 0 || visualStats.count > 0) {
+			advancedfx::Message(
+				"  param update latency         : apply n=%u last=%.2f mean=%.2f p95=%.2f max=%.2f ms | visual n=%u last=%.2f mean=%.2f p95=%.2f max=%.2f ms\n",
+				applyStats.count, applyStats.lastMs, applyStats.meanMs, applyStats.p95Ms, applyStats.maxMs,
+				visualStats.count, visualStats.lastMs, visualStats.meanMs, visualStats.p95Ms, visualStats.maxMs);
+		}
+		const PerfLatencyStats seekStats = PanoramaPerf_SeekStats();
+		if (seekStats.count > 0) {
+			advancedfx::Message(
+				"  demo seek latency            : n=%u last=%.2f mean=%.2f p95=%.2f max=%.2f ms\n",
+				seekStats.count, seekStats.lastMs, seekStats.meanMs, seekStats.p95Ms, seekStats.maxMs);
+		}
 	}
 	if (renderCalls == 0) {
 		++problems;
@@ -201,6 +242,9 @@ void Filmmaker_RunHealthCommand(int argc, advancedfx::ICommandArgs* args, const 
 	// The console cannot carry this to a netcon client, so mirror the whole verdict into the
 	// log as one line (see Docs/agent/mvm-debug-instrumentation.md).
 	if (MvmDebugLog_Active()) {
+		const SystemUsage sys = SystemUsage_Latest();
+		RenderGpuMemory gpu;
+		const bool haveGpu = RenderGpuMemory_Sample(gpu);
 		std::ostringstream o;
 		o << "problems=" << problems
 			<< " renderPump=" << renderCalls << " mainPump=" << mainCalls << " scans=" << scans
@@ -210,7 +254,10 @@ void Filmmaker_RunHealthCommand(int argc, advancedfx::ICommandArgs* args, const 
 			<< " cosmeticsEnabled=" << (cosmetics.Enabled() ? 1 : 0)
 			<< " armed=" << (cosmetics.Armed() ? 1 : 0)
 			<< " inDemo=" << (cosmetics.InDemoContext() ? 1 : 0)
-			<< " demos=" << Library().Snapshot().size();
+			<< " demos=" << Library().Snapshot().size()
+			<< " gameRamMb=" << sys.gameWorkingSetMb << " gamePrivateMb=" << sys.gamePrivateMb
+			<< " vramUsedMb=" << (haveGpu ? (gpu.usedBytes >> 20) : 0ull)
+			<< " vramBudgetMb=" << (haveGpu ? (gpu.budgetBytes >> 20) : 0ull);
 		for (const OffsetProbe& p : probes)
 			if (!p.value)
 				o << " UNRESOLVED=" << p.name;

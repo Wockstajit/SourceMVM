@@ -54,7 +54,16 @@ struct RenderModel {
 
 	// ---- output
 	struct Output {
+		enum class FolderStatus : unsigned char {
+			Empty = 0,
+			Ok,
+			MissingDir,
+			MissingRoot,
+			InvalidSyntax,
+		};
 		std::string folder;            // UTF-8; empty: none chosen
+		FolderStatus folderStatus = FolderStatus::Empty;
+		std::string folderDetail;      // host validation note when invalid/missing
 		bool folderPending = false;    // the folder dialog is open
 		std::string project = "mvm_render";
 		std::string format = "mp4";    // mp4 avi gif exr tga bmp png tiff
@@ -113,6 +122,8 @@ struct RenderModel {
 		int percent = 0;
 		int passes = 0;
 		int rendersPerFrame = 0;
+		int physicalDone = 0;
+		int physicalTotal = 0;
 		std::string phase;
 		std::string lastError;
 		std::string takeDir;           // the take folder of the current or last job
@@ -140,8 +151,10 @@ struct RenderModel {
 
 	// ---- earlier renders of this demo, newest first
 	struct Take {
+		std::string name;              // take subfolder name inside out.folder
 		std::string when;              // 2026-10-24T11:17:16
 		std::string status;
+		std::string camera;
 		int start = 0;
 		int end = 0;                   // exclusive
 		int fps = 60;
@@ -202,6 +215,9 @@ struct RenderModel {
 		bool toolsReady = false;
 		std::string toolsNote;
 	} blender;
+
+	// Host-provided 1-click Explorer reveal for files and folders (nullptr in engine-free mockup).
+	void (*openPath)(const char* utf8Path) = nullptr;
 };
 
 } // namespace Ui

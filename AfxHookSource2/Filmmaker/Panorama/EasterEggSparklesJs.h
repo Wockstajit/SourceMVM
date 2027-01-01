@@ -17,10 +17,8 @@ R"EGJS(
     // hides the player cards -- isolated in game by un-washing one panel at a time.
     // Roots the editor builds later are picked up by a re-sweep every second.
     var WASH = '#ffc6eeff', UNWASH = '#ffffffff';
-    var WASH_ONLY = { 'CamTimelineRoot': 1, 'CamTimelineRangeRoot': 1, 'MarkerHudRoot': 1,
-      'MovieHudRoot': 1, 'CamEditorRoot': 1, 'GraphExpRoot': 1, 'CamEditorConfirmRoot': 1, 'CamEditorSettingsRoot': 1,
-      'CamEditorRenderRoot': 1, 'ConfigHudRoot': 1, 'CamEditorCustomizeRoot': 1, 'CamEditorCustomizeConfirmRoot': 1,
-      'AimXhairRoot': 1, 'FilmmakerRoot': 1, 'MvmPlayRoot': 1 };
+    var WASH_ONLY = { 'AimXhairRoot': 1, 'FilmmakerMenuTab': 1, 'MvmPlayMenuHost': 1,
+      'MvmWorkshopFilters': 1, 'MvmSettingsTab': 1 };
     var washOn = false, washed = [], washSweepAt = 0;
     function washSweep() {
       var n = ctx.GetChildCount ? ctx.GetChildCount() : 0;
@@ -42,41 +40,19 @@ R"EGJS(
       washed = [];
     }
 
-    // A soft pink glow creeping in from the four edges. Four LINEAR strips, not one radial
-    // gradient: in game the radial form rendered as a hard-edged band across the top that hid the
-    // scoreboard (the browser drew it correctly, CS2 did not).
-    var haze = layer('MvmEggHaze', '1');
-    haze.visible = false;
-    function hazeEdge(w, h, ha, va, x0, y0, x1, y1) {
-      var p = $.CreatePanel('Panel', haze, '');
-      p.hittest = false;
-      p.style.width = w; p.style.height = h;
-      p.style.horizontalAlign = ha; p.style.verticalAlign = va;
-      try {
-        // Eased fall-off (strong at the edge, a long soft tail) so no line marks where it ends.
-        p.style.backgroundColor = 'gradient( linear, ' + x0 + ' ' + y0 + ', ' + x1 + ' ' + y1
-          + ', from( #ff7fd048 ), color-stop( 0.35, #ff7fd01c ), color-stop( 0.7, #ff7fd008 ), to( #ff7fd000 ) )';
-      } catch (eh) { p.style.backgroundColor = '#ff7fd010'; }
-    }
-    // Shallow: a thin, soft band at each edge (9% top/bottom, 7% sides); where two meet the corner
-    // just deepens a little, like a lens vignette.
-    hazeEdge('100%', '9%', 'left', 'top', '0%', '0%', '0%', '100%');
-    hazeEdge('100%', '9%', 'left', 'bottom', '0%', '100%', '0%', '0%');
-    hazeEdge('7%', '100%', 'left', 'top', '0%', '0%', '100%', '0%');
-    hazeEdge('7%', '100%', 'right', 'top', '100%', '0%', '0%', '0%');
-    // The beat (UwU's song, st.pulse 0..1) brightens these same edges -- no second set of strips,
-    // whose inner edge showed as a hard rectangle on every kick.
-    var hazeOp = -1;
-
-    var sparkLayer = layer('MvmEggSparkles', '2');
+    // A soft pink glow creeping in from the four edges, sparkle pool, and cursor flower.
+    // Built lazily on first E-girl / Disco activation so hints/Clippy/Vegas never create 295 panels.
+    var sparklesBuilt = false;
+    var haze = null, hazeOp = -1;
+    var sparkLayer = null, flower = null;
     var SPARK_COLORS = [EGG.pink, EGG.lav, EGG.sky, EGG.cream, EGG.hot, EGG.mint];
     var PETAL_COLORS = [EGG.pink, EGG.hot, EGG.lav];
     var SPARK_MAX = 72;
     var sparks = [];
-    // Every moving piece is anchored top-left and placed with style.position. A translate inside
-    // `transform` is SCALED by the scale3d that follows it in Panorama, so a sparkle at half size
-    // landed halfway to the top-left corner -- that was the "it all sits in the top left" bug.
-    // `transform` now carries only rotation and scale, about the panel's own centre.
+    var sparkNext = 0;
+    var FLOWER_HALF = 22, FLOWER_OFF = 18;
+    var fx = -1, fy = -1, fRot = 0, fPop = 0;
+
     function pin(p, w, h) {
       p.hittest = false;
       p.style.width = w + 'px'; p.style.height = h + 'px';
@@ -87,27 +63,72 @@ R"EGJS(
     function place(p, x, y, half) {
       p.style.position = (x - half).toFixed(1) + 'px ' + (y - half).toFixed(1) + 'px 0px';
     }
-    function mkSpark() {
-      var c = $.CreatePanel('Panel', sparkLayer, '');
-      pin(c, 28, 28);
-      c.visible = false;
-      function bar(w, h) {
-        var b = $.CreatePanel('Panel', c, '');
-        b.hittest = false;
-        b.style.width = w + 'px'; b.style.height = h + 'px';
-        b.style.horizontalAlign = 'center'; b.style.verticalAlign = 'center';
-        b.style.borderRadius = (Math.min(w, h) / 2) + 'px';
-        return b;
+    function ensureSparkles() {
+      if (sparklesBuilt) return;
+      sparklesBuilt = true;
+      haze = layer('MvmEggHaze', '1');
+      haze.visible = false;
+      function hazeEdge(w, h, ha, va, x0, y0, x1, y1) {
+        var p = $.CreatePanel('Panel', haze, '');
+        p.hittest = false;
+        p.style.width = w; p.style.height = h;
+        p.style.horizontalAlign = ha; p.style.verticalAlign = va;
+        try {
+          // Eased fall-off (strong at the edge, a long soft tail) so no line marks where it ends.
+          p.style.backgroundColor = 'gradient( linear, ' + x0 + ' ' + y0 + ', ' + x1 + ' ' + y1
+            + ', from( #ff7fd048 ), color-stop( 0.35, #ff7fd01c ), color-stop( 0.7, #ff7fd008 ), to( #ff7fd000 ) )';
+        } catch (eh) { p.style.backgroundColor = '#ff7fd010'; }
       }
-      // A four-point star, or (petal) a single soft round petal.
-      var s = { p: c, h: bar(26, 3), v: bar(3, 26), d: bar(7, 7), alive: false, petal: null,
-        x: 0, y: 0, vx: 0, vy: 0, grav: 0, age: 0, life: 1, rot: 0, vr: 0, size: 1, color: '', kind: '' };
-      return s;
+      // Shallow: a thin, soft band at each edge (9% top/bottom, 7% sides); where two meet the corner
+      // just deepens a little, like a lens vignette.
+      hazeEdge('100%', '9%', 'left', 'top', '0%', '0%', '0%', '100%');
+      hazeEdge('100%', '9%', 'left', 'bottom', '0%', '100%', '0%', '0%');
+      hazeEdge('7%', '100%', 'left', 'top', '0%', '0%', '100%', '0%');
+      hazeEdge('7%', '100%', 'right', 'top', '100%', '0%', '0%', '0%');
+
+      sparkLayer = layer('MvmEggSparkles', '2');
+      function mkSpark() {
+        var c = $.CreatePanel('Panel', sparkLayer, '');
+        pin(c, 28, 28);
+        c.visible = false;
+        function bar(w, h) {
+          var b = $.CreatePanel('Panel', c, '');
+          b.hittest = false;
+          b.style.width = w + 'px'; b.style.height = h + 'px';
+          b.style.horizontalAlign = 'center'; b.style.verticalAlign = 'center';
+          b.style.borderRadius = (Math.min(w, h) / 2) + 'px';
+          return b;
+        }
+        // A four-point star, or (petal) a single soft round petal.
+        return { p: c, h: bar(26, 3), v: bar(3, 26), d: bar(7, 7), alive: false, petal: null,
+          x: 0, y: 0, vx: 0, vy: 0, grav: 0, age: 0, life: 1, rot: 0, vr: 0, size: 1, color: '', kind: '' };
+      }
+      for (var si = 0; si < SPARK_MAX; si++) sparks.push(mkSpark());
+
+      // ---- the flower that follows the pointer ----
+      flower = $.CreatePanel('Panel', sparkLayer, 'MvmEggFlower');
+      pin(flower, 44, 44);
+      flower.visible = false;
+      for (var fp = 0; fp < 5; fp++) {
+        var a = (fp / 5) * Math.PI * 2 - Math.PI / 2;
+        var petal = $.CreatePanel('Panel', flower, '');
+        petal.hittest = false;
+        petal.style.width = '16px'; petal.style.height = '16px'; petal.style.borderRadius = '8px';
+        petal.style.horizontalAlign = 'left'; petal.style.verticalAlign = 'top';
+        petal.style.position = (22 - 8 + Math.cos(a) * 10).toFixed(1) + 'px ' + (22 - 8 + Math.sin(a) * 10).toFixed(1) + 'px 0px';
+        petal.style.backgroundColor = fp % 2 ? EGG.pink : EGG.hot;
+        petal.style.boxShadow = EGG.pink + 'aa 0px 0px 6px 1px';
+      }
+      var heart = $.CreatePanel('Panel', flower, '');
+      heart.hittest = false;
+      heart.style.width = '12px'; heart.style.height = '12px'; heart.style.borderRadius = '6px';
+      heart.style.horizontalAlign = 'center'; heart.style.verticalAlign = 'center';
+      heart.style.backgroundColor = '#ffe680';
+      heart.style.boxShadow = '#fff4b0ff 0px 0px 6px 2px';
     }
-    for (var si = 0; si < SPARK_MAX; si++) sparks.push(mkSpark());
-    var sparkNext = 0;
     // kind: 'star' (sparkle) or 'petal'. grav pulls petals down as they drift.
     function spawn(x, y, vx, vy, life, size, kind) {
+      ensureSparkles();
       var s = sparks[sparkNext];
       sparkNext = (sparkNext + 1) % SPARK_MAX;
       kind = kind || 'star';
@@ -130,35 +151,13 @@ R"EGJS(
       s.p.visible = true;
     }
 
-    // ---- the flower that follows the pointer ----
-    var flower = $.CreatePanel('Panel', sparkLayer, 'MvmEggFlower');
-    pin(flower, 44, 44);
-    flower.visible = false;
-    var FLOWER_HALF = 22;
-    for (var fp = 0; fp < 5; fp++) {
-      var a = (fp / 5) * Math.PI * 2 - Math.PI / 2;
-      var petal = $.CreatePanel('Panel', flower, '');
-      petal.hittest = false;
-      petal.style.width = '16px'; petal.style.height = '16px'; petal.style.borderRadius = '8px';
-      petal.style.horizontalAlign = 'left'; petal.style.verticalAlign = 'top';
-      petal.style.position = (22 - 8 + Math.cos(a) * 10).toFixed(1) + 'px ' + (22 - 8 + Math.sin(a) * 10).toFixed(1) + 'px 0px';
-      petal.style.backgroundColor = fp % 2 ? EGG.pink : EGG.hot;
-      petal.style.boxShadow = EGG.pink + 'aa 0px 0px 6px 1px';
-    }
-    var heart = $.CreatePanel('Panel', flower, '');
-    heart.hittest = false;
-    heart.style.width = '12px'; heart.style.height = '12px'; heart.style.borderRadius = '6px';
-    heart.style.horizontalAlign = 'center'; heart.style.verticalAlign = 'center';
-    heart.style.backgroundColor = '#ffe680';
-    heart.style.boxShadow = '#fff4b0ff 0px 0px 6px 2px';
-    // The flower rides just below-right of the pointer tip (never on top of what you click),
-    // springing after it a little rather than glued to it.
-    var FLOWER_OFF = 18;
-    var fx = -1, fy = -1, fRot = 0, fPop = 0;
-
     var lastCx = -1, lastCy = -1, lastClick = -1, anySpark = false;
     function egirlFrame(t, dt, sz) {
       var on = !!st.egirl;
+      if (!sparklesBuilt) {
+        if (!on) { setWash(false); return; }
+        ensureSparkles();
+      }
       setWash(on);
       haze.visible = on;
       // Pulse with the song: the edges brighten on each kick and settle back between.

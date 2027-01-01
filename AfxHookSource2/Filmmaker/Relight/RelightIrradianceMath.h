@@ -135,12 +135,23 @@ inline void WorldQuery(Words& out,unsigned first,const Words& position,const Wor
         Emit(out,0,{Dest(cage),Temp(cage),Literal(.5f,.5f,.5f)});
         Emit(out,56,{Dest(cage),Temp(cage),Literal(1.f/64,1.f/64,1.f/64)});
         Emit(out,52,{Dest(cage),Temp(cage),Cb(13,2)});Emit(out,51,{Dest(cage),Temp(cage),Cb(13,3)});
+        // Match the separable quadratic kernel used by ScreenGiShader; keep its scalar product in
+        // cage.w while coords still holds the {-1,0,1} offset so offsets() is only evaluated once.
+        Emit(out,50,{Dest(value),Temp(fraction),Temp(coords),Literal(.5f,.5f,.5f)});
+        Emit(out,56,{Dest(value),Temp(value),Temp(value)});
+        Emit(out,56,{Dest(value),Temp(value),Literal(.5f,.5f,.5f)});
+        Emit(out,50,{Dest(moments),Temp(fraction),Temp(fraction),Literal(0,0,0)});
+        Words negSquared=Temp(moments);negSquared[0]|=0x80000000u;negSquared.insert(negSquared.begin()+1,0x41u);
+        Emit(out,0,{Dest(moments),negSquared,Literal(.75f,.75f,.75f)});
+        Emit(out,24,{Dest(coords),Temp(coords),Literal(0,0,0)});
+        Emit(out,55,{Dest(value),Temp(coords),Temp(moments),Temp(value)});
+        Emit(out,56,{Dest(cage,8),Temp(value,0),Temp(value,85)});
+        Emit(out,56,{Dest(cage,8),Temp(cage,255),Temp(value,170)});
         Words negativeCage=Temp(cage);negativeCage[0]|=0x80000000u;negativeCage.insert(negativeCage.begin()+1,0x41u);
         Emit(out,0,{Dest(delta),Temp(uv),negativeCage});Emit(out,56,{Dest(delta),Temp(delta),Literal(64,64,64)});
-        // All bands share an origin. Decode it before choosing the receiver's
-        // direction band; relocation can change that direction and its sign.
+        // All bands share an origin. Fetch band 0 (.xyzw) once and reuse it below when delta.x >= 0.
         Emit(out,56,{Dest(coords),Temp(cage),Literal(1,1,1.f/6)});
-        SampleVolume(out,moments,coords,IrradianceDistanceSlot,8);
+        SampleVolume(out,moments,coords,IrradianceDistanceSlot,15);
         Words negCode=Temp(moments,255);negCode[0]|=0x80000000u;negCode.insert(negCode.begin()+1,0x41u);
         Emit(out,52,{Dest(value,8),Temp(moments,255),negCode});
         Emit(out,26,{Dest(distance,2),Temp(value,255)});
@@ -167,10 +178,19 @@ inline void WorldQuery(Words& out,unsigned first,const Words& position,const Wor
         Emit(out,54,{Dest(weight,8),Literal(0,0,0)});
         Emit(out,54,{Dest(color,8),Literal(0,0,0)}); // color.w: this probe has any valid band
         for(unsigned axis=0;axis<3;++axis){const unsigned scalar=axis*0x55;
-            Emit(out,56,{Dest(coords),Temp(cage),Literal(1,1,1.f/6)});
-            Emit(out,55,{Dest(coords,8),Temp(weight,scalar),Literal(float(axis)/6,float(axis)/6,float(axis)/6,float(axis)/6),Literal(float(axis)/6+.5f,float(axis)/6+.5f,float(axis)/6+.5f,float(axis)/6+.5f)});
-            Emit(out,0,{Dest(coords,4),Temp(coords,170),Temp(coords,255)});
-            SampleVolume(out,moments,coords,IrradianceDistanceSlot,15);
+            if(axis==0){
+                // Band 0 (+X) is already in moments; fetch band 3 (-X) only when delta.x < 0.
+                Emit(out,0x1f,{Temp(weight,0)});
+                Emit(out,56,{Dest(coords),Temp(cage),Literal(1,1,1.f/6)});
+                Emit(out,0,{Dest(coords,4),Temp(coords,170),Literal(.5f,.5f,.5f)});
+                SampleVolume(out,moments,coords,IrradianceDistanceSlot,15);
+                Emit(out,21,{});
+            }else{
+                Emit(out,56,{Dest(coords),Temp(cage),Literal(1,1,1.f/6)});
+                Emit(out,55,{Dest(coords,8),Temp(weight,scalar),Literal(float(axis)/6,float(axis)/6,float(axis)/6,float(axis)/6),Literal(float(axis)/6+.5f,float(axis)/6+.5f,float(axis)/6+.5f,float(axis)/6+.5f)});
+                Emit(out,0,{Dest(coords,4),Temp(coords,170),Temp(coords,255)});
+                SampleVolume(out,moments,coords,IrradianceDistanceSlot,15);
+            }
             Emit(out,52,{Dest(color,8),Temp(color,255),Temp(moments,170)});
             Emit(out,56,{Dest(color,1),Temp(moments,0),Temp(moments,0)});
             Words negSquare=Temp(color,0);negSquare[0]|=0x80000000u;negSquare.insert(negSquare.begin()+1,0x41u);
@@ -194,23 +214,14 @@ inline void WorldQuery(Words& out,unsigned first,const Words& position,const Wor
         Emit(out,52,{Dest(color,1),Temp(color,0),Literal(.0001f,.0001f,.0001f)});
         Emit(out,50,{Dest(color,1),Temp(color,0),Temp(color,0),Literal(.2f,.2f,.2f)});
         Emit(out,56,{Dest(weight,1),Temp(weight,255),Temp(color,0)});
-        // Match the separable quadratic kernel used by ScreenGiShader.
-        offsets();
-        Emit(out,50,{Dest(value),Temp(fraction),Temp(coords),Literal(.5f,.5f,.5f)});
-        Emit(out,56,{Dest(value),Temp(value),Temp(value)});
-        Emit(out,56,{Dest(value),Temp(value),Literal(.5f,.5f,.5f)});
-        Emit(out,50,{Dest(moments),Temp(fraction),Temp(fraction),Literal(0,0,0)});
-        Words negSquared=Temp(moments);negSquared[0]|=0x80000000u;negSquared.insert(negSquared.begin()+1,0x41u);
-        Emit(out,0,{Dest(moments),negSquared,Literal(.75f,.75f,.75f)});
-        Emit(out,24,{Dest(coords),Temp(coords),Literal(0,0,0)});
-        Emit(out,55,{Dest(value),Temp(coords),Temp(moments),Temp(value)});
-        Emit(out,56,{Dest(weight,1),Temp(weight,0),Temp(value,0)});Emit(out,56,{Dest(weight,1),Temp(weight,0),Temp(value,85)});Emit(out,56,{Dest(weight,1),Temp(weight,0),Temp(value,170)});
+        Emit(out,56,{Dest(weight,1),Temp(weight,0),Temp(cage,255)});
         // An invalid probe (no open origin, or a band that sees back faces) must hand its
         // kernel share to the other corners rather than darken the receiver: a receiver
         // standing at such a probe's position drew a black line fading into a wedge.
-        Emit(out,56,{Dest(distance,8),Temp(value,0),Temp(value,85)});Emit(out,56,{Dest(distance,8),Temp(distance,255),Temp(value,170)});
-        Emit(out,56,{Dest(distance,8),Temp(distance,255),Temp(color,255)});
-        Emit(out,0,{Dest(total,2),Temp(total,85),Temp(distance,255)});
+        Emit(out,50,{Dest(total,2),Temp(cage,255),Temp(color,255),Temp(total,85)});
+        // Skip the 3 irradiance volume samples for occluded/invalid probes (weight == 0).
+        Emit(out,24,{Dest(color,1),Temp(weight,0),Literal(0,0,0,0)});
+        Emit(out,0x1f,{Temp(color,0)});
         Emit(out,54,{Dest(color),Literal(0,0,0)});
         for(unsigned axis=0;axis<3;++axis){const unsigned scalar=axis*0x55;
             Emit(out,56,{Dest(coords),Temp(cage),Literal(1,1,1.f/6)});
@@ -219,6 +230,7 @@ inline void WorldQuery(Words& out,unsigned first,const Words& position,const Wor
             Emit(out,50,{Dest(color),Temp(value),Temp(weights,scalar),Temp(color)});
         }
         Emit(out,50,{Dest(sum),Temp(color),Temp(weight,0),Temp(sum)});Emit(out,0,{Dest(total,1),Temp(total,0),Temp(weight,0)});
+        Emit(out,21,{});
         Emit(out,0,{Dest(total,4),Temp(total,170),Literal(1,1,1)});
     }
     Emit(out,22,{}); // endloop

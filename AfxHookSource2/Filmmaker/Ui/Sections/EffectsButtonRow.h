@@ -34,29 +34,40 @@ inline int FitButtonRow(Column& col, const char* id, const char* label, const ch
 }
 
 // A destructive action asks in place: the button becomes a sentence of what it removes, a button that
-// does it (named for the action) and Cancel. `armed` is the caller's flag; true when the action ran.
+// does it (named for the action, styled DangerFill) and Cancel (Quiet). `armed` is the caller's flag;
+// true when the action ran. Esc disarms cleanly without triggering the destructive action.
 // The asking half: the question and its two buttons. 1: do it, 2: cancel, 0: still asking.
 inline int ConfirmRow(Column& col, const char* id, const char* question, const char* doLabel) {
 	ImGui::PushID(id);
+	if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+		ImGui::PopID();
+		return 2;
+	}
 	NoteRow(col, question, Ink::Danger);
-	const char* labels[2] = { doLabel, T("Cancel") };
-	const bool en[2] = { true, true };
-	const int press = FitButtonRow(col, "confirm", nullptr, labels, 2, nullptr, en);
+	const char* cancelLabel = T("Cancel");
+	const Surface& s = Surf();
+	const float avail = col.Right() - col.Left();
+	const float gap = S(Metric::SpaceSm);
+	const float cw = ButtonWidth(doLabel);
+	const float xw = ButtonWidth(cancelLabel);
+	int result = 0;
+	if (cw + xw + gap <= avail) {
+		const Rect row = col.Row(s.controlH);
+		const float half = (avail - gap) * 0.5f;
+		const float w0 = cw > half ? std::min(cw, avail - xw - gap) : (xw > half ? avail - xw - gap : half);
+		if (Button("do", Rect(row.min.x, row.min.y, row.min.x + w0, row.max.y), doLabel, ButtonKind::DangerFill, true)) result = 1;
+		if (Button("cancel", Rect(row.min.x + w0 + gap, row.min.y, row.max.x, row.max.y), cancelLabel, ButtonKind::Quiet, true)) result = 2;
+	} else {
+		if (Button("do", col.Row(s.controlH), doLabel, ButtonKind::DangerFill, true)) result = 1;
+		if (Button("cancel", col.Row(s.controlH), cancelLabel, ButtonKind::Quiet, true)) result = 2;
+	}
 	ImGui::PopID();
-	return press + 1;
+	return result;
 }
 
 inline bool ConfirmedButton(Column& col, const char* id, bool& armed, const char* label, const char* question,
 	const char* doLabel, bool enabled = true) {
-	if (!armed) {
-		ImGui::PushID(id);
-		if (Button("ask", col.Row(Surf().controlH), label, ButtonKind::Danger, enabled)) armed = true;
-		ImGui::PopID();
-		return false;
-	}
-	const int r = ConfirmRow(col, id, question, doLabel);
-	if (r != 0) armed = false;
-	return r == 1;
+	return Filmmaker::Ui::ConfirmedButton(col, id, armed, label, question, doLabel, T("Cancel"), enabled);
 }
 
 } // namespace Ui

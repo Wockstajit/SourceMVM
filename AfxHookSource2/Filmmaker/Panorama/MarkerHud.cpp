@@ -39,7 +39,7 @@ void MarkerHud::RunFrame() {
 	}
 	m_bridge.SetContextPanel(hud);
 	if (!m_bridge.CanRunScript() || !m_bridge.ContextPanel()) return;
-	if (m_bridge.RunScript(hide ? kHideJs : kShowJs)) m_hidden = hide;
+	if (m_bridge.RunScriptCached(hide ? kHideJs : kShowJs, hide ? "mvm/markerhud.hide" : "mvm/markerhud.show")) m_hidden = hide;
 }
 
 } // namespace Filmmaker

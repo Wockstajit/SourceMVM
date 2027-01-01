@@ -3,6 +3,7 @@
 #include "../Debug/GpuPassProfiler.h"
 #include "RelightScreenGiShaders.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/RenderPrivateTextureScope.h"
 #include "../Debug/MvmDebugLog.h"
 #include <wrl/client.h>
@@ -25,17 +26,26 @@ struct State {
     Environment::Matrix matrix{};
 } state;
 struct Constants {ProbeRow scale,bias,lower,upper,camera,size;Environment::Matrix matrix;};
+std::atomic<bool> g_screenGiTeardown{false};
 }
-void EndScreenGi(){state=State{};}
+void RequestScreenGiTeardown(){g_screenGiTeardown.store(true,std::memory_order_release);}
+void ServiceScreenGiTeardown(){if(g_screenGiTeardown.exchange(false,std::memory_order_acq_rel))EndScreenGi();}
+void EndScreenGi(){
+    g_screenGiTeardown.store(false,std::memory_order_relaxed);
+    if(!state.device&&!state.texture&&!state.shader&&!state.work)return;
+    state=State{};
+}
 ID3D11ShaderResourceView* PrepareScreenGi(ID3D11Device* device,ID3D11DeviceContext* immediate,
     const ProbeBinding& probe,ID3D11ShaderResourceView* positions,UINT width,UINT height,
     Vec3 camera,const Environment::Matrix& matrix,uint64_t frame){
+    if(g_screenGiTeardown.exchange(false,std::memory_order_acq_rel))EndScreenGi();
     if(!device||!immediate||!positions||!width||!height||!probe.distance||!probe.irradiance)return nullptr;
     if(state.device.Get()!=device){EndScreenGi();state.device=device;}
     if(state.frame==frame&&state.positions==positions&&state.irradiance==probe.irradiance&&state.matrix==matrix&&
        state.width==width&&state.height==height)return state.view.Get();
     RenderPrivateTextureScope privateTextures;
     if(!state.shader){
+        Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
         ComPtr<ID3DBlob> code,error;
         if(FAILED(Environment::CompileEnvironmentShader(ScreenGiShader,sizeof(ScreenGiShader)-1,
             "RelightScreenGi",nullptr,"Build","cs_5_0",D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,&code,&error))||

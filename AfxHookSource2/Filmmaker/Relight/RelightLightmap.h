@@ -22,6 +22,12 @@ void LightmapRequest(const std::string &path);
 ID3D11ShaderResourceView *LightmapAtlas(ID3D11Device *device, ID3D11DeviceContext *immediate,
                                         const LightmapParams &params);
 std::string LightmapStatus();
+// Main-thread safe: cancels any active load and drops CPU layout vectors without touching D3D11.
+void ReleaseLightmapCpu();
+// Requests render-thread GPU teardown for the next ServiceLightmapGpuTeardown() / LightmapAtlas().
+void RequestLightmapGpuTeardown();
+// Render thread: executes any deferred GPU teardown.
+void ServiceLightmapGpuTeardown();
 void EndLightmap();
 
 } // namespace Filmmaker::Relight

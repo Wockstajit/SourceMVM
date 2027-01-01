@@ -15,7 +15,10 @@ struct GlassBeams {
 // sunlight reaches the outside of the glass; missing visibility data produces no beams.
 GlassBeams PrepareStainedGlass(ID3D11Device* device,ID3D11DeviceContext* immediate,
     const std::shared_ptr<const Environment::VisualCasters>& visual,const LightRecord* sun,
-    ID3D11ShaderResourceView* atlas,ID3D11SamplerState* comparison,Vec3 towardSun,Vec3 radiance,uint64_t frame);
+    ID3D11ShaderResourceView* atlas,ID3D11SamplerState* comparison,Vec3 towardSun,Vec3 radiance,uint64_t frame,
+    uint64_t sunShadowRevision=0);
+void RequestStainedGlassTeardown();
+void ServiceStainedGlassTeardown();
 void EndStainedGlass();
 // Main thread: remove the map's baked self illumination only while lighting is owned.
 void UpdateStainedGlassMaterials(bool owned);

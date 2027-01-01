@@ -142,18 +142,37 @@ DemoHeaderInfo ReadDemoHeader(const std::wstring& path) {
 	int32_t fileInfoOffset = 0;
 	std::memcpy(&fileInfoOffset, head + 8, sizeof(fileInfoOffset));
 
-	// The DEM_FileHeader is the first packet and is small + uncompressed; read a
-	// generous chunk to cover its framing + payload.
-	std::vector<uint8_t> buf(64 * 1024);
-	f.read((char*)buf.data(), (std::streamsize)buf.size());
+	// The DEM_FileHeader is the first packet and is small + uncompressed (~100-500 bytes); read
+	// into a 4 KiB stack buffer first and only fall back to a larger heap read if framing shows a
+	// larger payload (up to 64 KiB).
+	uint8_t stackBuf[4096];
+	f.read((char*)stackBuf, (std::streamsize)sizeof(stackBuf));
 	const size_t got = (size_t)f.gcount();
 	if (got > 0) {
-		ProtobufReader r(buf.data(), got);
-		uint32_t cmd; const uint8_t* payload; size_t payloadLen;
+		ProtobufReader r(stackBuf, got);
+		uint32_t cmd = 0; const uint8_t* payload = nullptr; size_t payloadLen = 0;
 		if (ReadPacketFraming(r, cmd, payload, payloadLen)
 			&& (cmd & ~k_DemCompressedFlag) == k_DemFileHeader
 			&& 0 == (cmd & k_DemCompressedFlag)) {
 			ParseFileHeader(payload, payloadLen, info);
+		} else if (got == sizeof(stackBuf)) {
+			// Check if payload exceeded the 4 KiB stack chunk (bounded at 64 KiB).
+			ProtobufReader probe(stackBuf, got);
+			const uint32_t pCmd = (uint32_t)probe.ReadVarint();
+			probe.ReadVarint();
+			const uint64_t pSize = probe.ReadVarint();
+			const size_t hdrBytes = got - probe.Remaining();
+			if (!probe.HasError() && (pCmd & ~k_DemCompressedFlag) == k_DemFileHeader
+				&& 0 == (pCmd & k_DemCompressedFlag) && pSize > probe.Remaining()
+				&& hdrBytes + pSize <= 64 * 1024) {
+				std::vector<uint8_t> buf(hdrBytes + (size_t)pSize);
+				std::memcpy(buf.data(), stackBuf, got);
+				f.read((char*)(buf.data() + got), (std::streamsize)(buf.size() - got));
+				const size_t total = got + (size_t)f.gcount();
+				ProtobufReader r2(buf.data(), total);
+				if (ReadPacketFraming(r2, cmd, payload, payloadLen))
+					ParseFileHeader(payload, payloadLen, info);
+			}
 		}
 	}
 

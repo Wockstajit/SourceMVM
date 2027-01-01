@@ -22,6 +22,7 @@
 // Threading: all access is from the main/UI thread (the console dispatch + the HUD
 // RunFrame), same as CameraPath, so no locking is needed.
 
+#include <cstdint>
 #include <vector>
 #include <set>
 
@@ -161,6 +162,9 @@ public:
 	void Redo();         // re-apply the last undone snapshot
 	bool CanUndo() const { return !m_undo.empty(); }
 	bool CanRedo() const { return !m_redo.empty(); }
+	// When the step Undo / Redo would take was made (EditOrderMath.h), 0 when there is none.
+	uint64_t UndoStamp() const { return m_undo.empty() ? 0 : m_undo.back().stamp; }
+	uint64_t RedoStamp() const { return m_redo.empty() ? 0 : m_redo.back().stamp; }
 
 private:
 	static int Clamp(int ch) { return (ch < 0) ? 0 : (ch >= kChannelCount ? kChannelCount - 1 : ch); }
@@ -175,7 +179,7 @@ private:
 	std::set<long long> m_selected;
 	int m_nextId = 1;
 
-	struct Snapshot { Channel ch[kChannelCount]; std::set<long long> sel; int nextId; };
+	struct Snapshot { Channel ch[kChannelCount]; std::set<long long> sel; int nextId = 1; uint64_t stamp = 0; };
 	Snapshot CaptureSnapshot() const;
 	void RestoreSnapshot(const Snapshot& s);
 	std::vector<Snapshot> m_undo;

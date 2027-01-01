@@ -21,8 +21,9 @@ bool SmokeDebugView();
 // matters -- it marks surfaces no cascade projects, which therefore cannot be shadowed at all.
 void SetShadowCascadeView(bool on);
 bool ShadowCascadeView();
-void SetRainExposureView(bool on);
-bool RainExposureView();
+// 0 off, 1 the weather cover and traffic, 2 what the drifts read (narrow sky, walls, corners).
+void SetRainExposureView(int view);
+int RainExposureView();
 // Debug: a cross on every foot as it is read (green down, red lifted) and a ring where and when
 // each footfall is taken to happen, drawn over the frame.
 void SetFootView(bool on);
@@ -36,6 +37,18 @@ inline std::atomic<bool> SourceDirectRead{true};
 bool Render(ID3D11DeviceContext *context, ID3D11RenderTargetView *target, ID3D11DepthStencilView *depth,
             const Frame &frame, float depthMin = 0, float depthMax = 1,
             ID3D11Texture2D *nativeHdrSource = nullptr);
+// The ray tracer's surface buffers as RtGBuffer resolved them, one sample per pixel: normal and
+// roughness, colour and ambient occlusion, reflectance and metalness, glow.
+struct SnowSurfaceTargets {
+    static constexpr int kCount = 4;
+    ID3D11RenderTargetView *rtv[kCount]{};
+    ID3D11ShaderResourceView *srv[kCount]{};
+    ID3D11ShaderResourceView *meta = nullptr, *depth = nullptr;
+    float depthMin = 0, depthMax = 1;
+};
+// Ray tracing only: lays the lying snow or sand into those buffers, so rays light it. Render thread,
+// after the buffers are resolved and before the first ray. False when nothing lies or it is not ready.
+bool RenderSnowSurfaces(ID3D11DeviceContext *context, const Frame &frame, const SnowSurfaceTargets &surfaces);
 // Render thread, once per present after it: the live fog's temporal blend steps one frame. Every
 // Render between two calls is the same frame (the HDR and display passes) and blends the same way.
 void EndEnvironmentPresent();

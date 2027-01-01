@@ -7,6 +7,7 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -36,11 +37,28 @@ struct Hidden {
 std::vector<Hidden> g_hidden;
 // Read by the render threads: one bit per entity index, and whether any is set at all.
 std::atomic<uint32_t> g_bits[kMaxEntities / 32];
+// Non-hidden entities already checked for the current (g_demoMap, g_wasShow) with a non-empty model.
+CEntityInstance* g_inspectedEnt[kMaxEntities]{};
 std::atomic<bool> g_hiding{false};
 std::atomic<uint32_t> g_mixedBatches{0}; // batches that held hidden and shown draws (only the shown ones drawn)
 int g_frame = 0;
 bool g_wasActive = false, g_wasShow = false;
 std::string g_demoMap;
+
+// Every entity the demo's server sent, not only the first 2048 (GetHighestEntityIndex): a converted
+// CS:GO demo carries its map's brush entities from index 3000 up, and those were left as ERROR signs.
+constexpr int kNetworkedEntities = 1 << 14; // higher indices are the client's own
+int HighestDemoEntity() {
+	return AfxEntityRegistry_Ready() ? (std::min)(AfxEntityRegistry_HighestIndex(), kNetworkedEntities - 1) : kNetworkedEntities - 1;
+}
+CEntityInstance* EntityAt(int index) {
+	if (index < 0 || index >= kNetworkedEntities || !g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex) return nullptr;
+	__try {
+		return (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, index);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return nullptr;
+	}
+}
 
 bool ReadOrigin(CEntityInstance* ent, float out[3]) {
 	const std::ptrdiff_t ob = WorldSchema_Offset(kWF_Ent_BodyComponent);
@@ -71,35 +89,47 @@ bool StartsWithNoCase(const char* s, const std::string& prefix) {
 	return s && _strnicmp(s, prefix.c_str(), prefix.size()) == 0;
 }
 
-bool Tracked(int index, CEntityInstance* ent) {
-	for (const Hidden& h : g_hidden)
-		if (h.index == index && h.ent == ent) return true;
-	return false;
+bool IsBitSet(int index) {
+	if (index <= 0 || index >= kMaxEntities) return false;
+	return (g_bits[index >> 5].load(std::memory_order_relaxed) & (1u << (index & 31))) != 0;
 }
 
 void Drop(size_t i) {
 	SetBit(g_hidden[i].index, false);
+	if (g_hidden[i].index > 0 && g_hidden[i].index < kMaxEntities) g_inspectedEnt[g_hidden[i].index] = nullptr;
 	g_hidden.erase(g_hidden.begin() + long(i));
 }
 
 void Scan(bool showProps) {
 	// Gone or replaced entities drop out first.
 	for (size_t i = 0; i < g_hidden.size();)
-		if (CosmeticEntFromIndex(g_hidden[i].index) != g_hidden[i].ent) Drop(i);
+		if (EntityAt(g_hidden[i].index) != g_hidden[i].ent) Drop(i);
 		else ++i;
 	const std::string ownPackage = "maps/" + g_demoMap + "/";
-	const int highest = GetHighestEntityIndex();
+	const int highest = HighestDemoEntity();
 	int added = 0, addedBroken = 0;
-	for (int i = 1; i <= highest && i < kMaxEntities; ++i) {
-		CEntityInstance* ent = CosmeticEntFromIndex(i);
-		if (!ent || Tracked(i, ent) || ent->IsPlayerPawn() || ent->IsPlayerController()) continue;
+	for (int i = 1; i <= highest; ++i) {
+		CEntityInstance* ent = EntityAt(i);
+		if (!ent) {
+			g_inspectedEnt[i] = nullptr;
+			continue;
+		}
+		if (IsBitSet(i) || g_inspectedEnt[i] == ent) continue;
+		if (ent->IsPlayerPawn() || ent->IsPlayerController()) {
+			g_inspectedEnt[i] = ent;
+			continue;
+		}
 		char model[260] = {};
 		CosmeticReadEntityModelPath(ent, model, sizeof(model));
 		const bool broken = !g_demoMap.empty() && StartsWithNoCase(model, ownPackage);
 		const bool prop = StartsWithNoCase(model, kPropModels);
-		if (!broken && !(prop && !showProps)) continue;
+		if (!broken && !(prop && !showProps)) {
+			if (model[0]) g_inspectedEnt[i] = ent;
+			continue;
+		}
 		g_hidden.push_back({ i, ent, broken });
 		SetBit(i, true);
+		g_inspectedEnt[i] = nullptr;
 		++added;
 		if (broken) ++addedBroken;
 		if (MvmDebugLog_Active() && (added <= 4 || (broken && addedBroken <= 64))) {
@@ -120,9 +150,9 @@ void Scan(bool showProps) {
 
 void Census() {
 	std::map<std::string, std::pair<int, std::string>> byClass;
-	const int highest = GetHighestEntityIndex();
+	const int highest = HighestDemoEntity();
 	for (int i = 1; i <= highest; ++i) {
-		CEntityInstance* ent = CosmeticEntFromIndex(i);
+		CEntityInstance* ent = EntityAt(i);
 		if (!ent || ent->IsPlayerPawn() || ent->IsPlayerController()) continue;
 		char model[260] = {};
 		CosmeticReadEntityModelPath(ent, model, sizeof(model));
@@ -177,7 +207,10 @@ void Update(bool active, bool showProps, const std::string& demoMap) {
 		Publish();
 		MvmDebugLog_LinefAlways("altenv.props", "props shown, %zu broken stay hidden", g_hidden.size());
 	}
-	if (g_wasActive && !showProps && g_wasShow) g_frame = kScanEvery;
+	if (g_wasActive && !showProps && g_wasShow) {
+		std::memset(g_inspectedEnt, 0, sizeof(g_inspectedEnt));
+		g_frame = kScanEvery;
+	}
 	g_wasActive = true;
 	g_wasShow = showProps;
 	if (++g_frame >= kScanEvery) {
@@ -190,6 +223,7 @@ void RestoreAll() {
 	for (const Hidden& h : g_hidden) SetBit(h.index, false);
 	if (!g_hidden.empty()) MvmDebugLog_LinefAlways("altenv.props", "shown again: %zu", g_hidden.size());
 	g_hidden.clear();
+	std::memset(g_inspectedEnt, 0, sizeof(g_inspectedEnt));
 	Publish();
 }
 

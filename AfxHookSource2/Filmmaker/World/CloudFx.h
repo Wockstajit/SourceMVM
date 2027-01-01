@@ -42,6 +42,8 @@ float CloudFx_Drift();
 // Re-writes every cloud material from the current multipliers. Call after a map change, since
 // materials are reloaded and come back with their authored values.
 void CloudFx_Apply();
+// Main thread, once per frame from World_RunFrame: flushes coalesced setter updates.
+void CloudFx_RunFrame();
 
 // Is any cloud multiplier away from 1.00? Same purpose as SunFx_HasOverride: Apply() snapshots
 // every matching material on first sight, so a caller with nothing to re-assert should not call it.

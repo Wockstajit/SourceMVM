@@ -59,30 +59,6 @@ int main() {
         pendingLighting.map="de_boulder";
         Check(!MapLightingReady(pendingLighting,"de_boulder",false),"Authored lights without geometry cannot render shadowless replacement lighting");
         Check(MapLightingReady(pendingLighting,"de_boulder",true),"Verified current-map geometry and metadata permit lighting takeover");
-        {
-            // Vertigo authored daylight, then the Environment night look applied over it.
-            Scene day;day.sunAngles={62,234,0};day.sunBrightness=3.25f;day.sun=1;day.sunColor={1,.95f,.85f};
-            day.skyColor={.57f,.68f,.8f};day.skyIntensity=1.65f;day.indirect=.3f;
-            Check(Near(DaylightEnergyRatio(day,day),1),"Unchanged lighting keeps the skybox at its painted brightness");
-            Climate night;night[CL_enabled]=1;night[CL_relighting]=1;night[CL_sky]=1;night[CL_sunElevation]=-12;night[CL_sunPower]=1;night[CL_ambient]=.08f;
-            night[CL_moonElevation]=35; // the default time of day has the moon down; this night has it up
-            night[CL_moon]=0;
-            Scene lit=day;ApplyEnvironmentLighting(lit,night,{});
-            const float ratio=DaylightEnergyRatio(day,lit);
-            Check(ratio<BakedDaylightScale(-12.f,.08f)*.25f,"A night look dims the skybox as far as the relit world, past the sun-height floor");
-            // A full moon lights the night from its own direction, and stays a night light.
-            Climate moonlit=night;moonlit[CL_moon]=1;
-            Scene moon=day;ApplyEnvironmentLighting(moon,moonlit,{});
-            Check(Near(moon.sunAngles.x,moonlit[CL_moonElevation])&&Near(moon.sunAngles.y,moonlit[CL_moonAzimuth]),"At night the relit key light comes from the moon");
-            const float moonRatio=DaylightEnergyRatio(day,moon);
-            Check(moonRatio>ratio&&moonRatio<.2f,"Moonlight brightens the night a little, far below daylight");
-            Climate brighter=night;brighter[CL_ambient]=1;Scene lifted=day;ApplyEnvironmentLighting(lifted,brighter,{});
-            Check(DaylightEnergyRatio(day,lifted)>ratio,"Raising ambient lifts the skybox with the world");
-            Climate dusk=night;dusk[CL_sunElevation]=20;Scene evening=day;ApplyEnvironmentLighting(evening,dusk,{});
-            Check(DaylightEnergyRatio(day,evening)>ratio,"A risen sun relights the skybox");
-            Scene dark;dark.sunBrightness=0;dark.skyIntensity=0;
-            Check(Near(DaylightEnergyRatio(dark,lit),1),"A map without authored daylight leaves its skybox alone");
-        }
         Check(!MapLightingReady(pendingLighting,"",true),"No map cannot own native lighting");
         for(Vec3 angles:{Vec3{0,0,0},Vec3{90,180,0},Vec3{25,138,65}}){
             Vec3 f,r,u;LightBasis(angles,f,r,u);float q[4];LightOrientationQuat(f,r,u,q);
@@ -208,40 +184,14 @@ int main() {
         source=Scene{};source.sunBrightness=1;source.lights.resize(1);
         world.fields["lightColor"]={128,64,32};world.fields["lightAmount"]={.5};
         Scene standalone=source;ApplyGlobalLighting(standalone,world);
-        Scene environment=source;ApplyEnvironmentLighting(environment,Climate{},world);
-        Check(Near(standalone.lights[0].color.x,environment.lights[0].color.x)&&
-              Near(standalone.intensity,environment.intensity)&&Near(environment.lights[0].color.x,128.f/255),
-              "Environment applies global tint and intensity exactly once");
-        Scene overcast=Scene{};overcast.sunBrightness=0;overcast.source="maps/cs_office";overcast.lights.resize(1);
-        Climate sunny;sunny[CL_enabled]=1;sunny[CL_sunPower]=2;ApplyEnvironmentLighting(overcast,sunny,WorldLook{});
-        Check(overcast.sunBrightness>0&&SunRadiance(overcast).x>0,
-              "A map that authors a zero-brightness sun still gets the Environment's sun");
+        Check(Near(standalone.intensity,source.intensity*.5f)&&Near(standalone.lights[0].color.x,128.f/255),
+              "Global tint and intensity apply exactly once");
     }
     {
         using namespace Filmmaker::Relight;
         Scene source;source.intensity=2;source.sun=3;source.shadows=true;
         source.sunBrightness=2;source.lights.resize(1);source.lights[0].lumens=250;
-        Climate climate;climate[CL_enabled]=1;climate[CL_ambient]=.3f;
-        WorldLook world;
-        Scene lit=source;ApplyEnvironmentLighting(lit,climate,world);
-        Check(Near(lit.indirect,.3f)&&Near(lit.intensity,2)&&Near(lit.sun,3)&&lit.shadows,
-              "Environment lamp, sky and sun controls remain independent");
-        climate[CL_contactShadows]=0;climate[CL_mapLightPower]=2;climate[CL_ambient]=0;
-        Scene edited=source;ApplyEnvironmentLighting(edited,climate,world);
-        Check(!edited.shadows&&Near(edited.intensity,4)&&edited.indirect==0&&Near(edited.sun,3),
-              "Shadow switch reaches the owned path; turning off ambient keeps map lamps and sun");
-        Check(edited.generation!=lit.generation,"Lighting edits invalidate the current lighting field");
-        climate[CL_bounce]=0;Scene noBounce=source;ApplyEnvironmentLighting(noBounce,climate,world);
-        Check(noBounce.gi&&noBounce.bounce==0,"Zero bounce retains the probe field that occludes skylight");
-        climate[CL_bounceSteps]=3;Scene fastBounce=source;ApplyEnvironmentLighting(fastBounce,climate,world);
-        Check(fastBounce.bounceSteps==3&&fastBounce.bounce==0,"Three bounce updates reach probe transport independently of display intensity");
-        Scene disabledGi=source;disabledGi.gi=false;ApplyEnvironmentLighting(disabledGi,climate,world);
-        Check(!disabledGi.gi,"A deliberate GI diagnostic override remains off");
-        climate[CL_bounce]=1;
-        climate[CL_sunPower]=0;climate[CL_bakedFill]=4;climate[CL_relight]=1;
-        Scene night=source;ApplyEnvironmentLighting(night,climate,world);
-        Check(night.sun==0&&night.indirect==0&&Near(night.intensity,4),
-              "Sun off retains lamps and never introduces baked or flattened fill");
+        Scene night=source;night.sun=0;
         Check(HasLocalRadiance(night)&&!HasRadiance(SunRadiance(night)),
               "At night only emitting map fixtures require direct shadow work");
         night.intensity=0;

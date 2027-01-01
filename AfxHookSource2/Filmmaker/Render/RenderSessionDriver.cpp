@@ -15,6 +15,7 @@
 #include "RenderEncoderDetect.h"
 #include "RenderWriterFailureMath.h"
 #include "RenderHdrCapture.h"
+#include "../RtLighting/RtLightingPipeline.h"
 #include "RenderWorldOnly.h"
 #include "RenderWorldPlayersNoGun.h"
 #include "RenderPlayersOnlyGreen.h"
@@ -46,7 +47,6 @@
 #include <cstdarg>
 #include <cstdio>
 #include "../EasterEggs/EasterEggs.h"
-#include "../WorldWarp/WorldWarp.h"
 
 #include <string>
 #include <vector>
@@ -111,6 +111,7 @@ bool s_seekIssued = false;
 int s_seekRetries = 0;         // pre-roll re-seeks after an overrun (see SeekingPreRoll)
 bool s_preRollPaused = false;  // this landing was paused for its settle window (demo_pause toggles)
 int s_stateFrames = 0;          // frames spent in the current session state
+ULONGLONG s_flushStartMs = 0;   // wall-clock start of FlushingGpu (independent of locked host_framerate)
 int s_settleCount = 0;
 // Tick-exact start (see WarmingUp): frames spent approaching the start tick; bounds the
 // per-frame render.align trace only.
@@ -120,15 +121,17 @@ int s_povSettle = 0;
 // Third person: the player the chase camera was on. The pre-roll seek rebuilds every pawn and leaves
 // the camera without a target, so the approach picks the player again. 0 = nothing to do (or done).
 uint64_t s_chaseSteam = 0;
-// Start-tick hold: the approach pauses ON startTick and the recorder is armed while paused, so
-// the arm->first-frame latency cannot advance demo time. See WarmingUp.
-bool s_holdIssued = false;
+// The approach to the start tick (see WarmingUp).
+bool s_holdIssued = false;      // the landing settled and the demo was released
 int s_holdStable = 0;
 int s_holdLastTick = -1;
-int s_heldStartTick = -1;       // tick frame 0 was actually captured on
-int s_approachFramesLeft = 0;   // deterministic 1-tick-per-frame countdown to the start tick
+int s_captureRateFrames = -1;   // frames since the approach changed to the capture rate; -1 = not yet
 bool s_awaitFirstFrame = false;
 int s_frameIndex = 0;           // captured output frames (frames.csv rows)
+uint32_t s_rtSubFrameIndex = 0u; // Phase 6 RT shutter sub-frame cursor [0 .. K_sub - 1]
+bool s_rtOfflineJobArmed = false;
+double s_rtCenterTick = 0.0;
+bool s_rtHasCenterTick = false;
 bool s_restored = false;        // RestoreEverything ran for this job
 std::vector<std::string> s_addedStreamNames;
 std::string s_demoPathUtf8;
@@ -231,7 +234,7 @@ void WriteTakeCameraFiles() {
 	if (s_job.takeDir.empty() || s_cameraFrames.empty())
 		return;
 	CameraExport::Take take;
-	take.frames = s_cameraFrames;
+	take.frames = std::move(s_cameraFrames);
 	unsigned w = 0, h = 0;
 	RenderResolution_SwapChainSize(w, h);
 	if (w && h) { take.width = (int)w; take.height = (int)h; }
@@ -375,6 +378,14 @@ void RestoreEverything() {
 	// in PostProcessing; this second call is an idempotent no-op there.
 	RenderHdrCapture_EndSequence(nullptr, nullptr);
 
+	// Disarm Phase 6 RT offline path-tracing / shutter accumulators (idempotent; releases RGBA32F VRAM).
+	if (s_rtOfflineJobArmed) {
+		RtLighting::RtLightingPipeline::Instance().EndOfflineJob();
+		s_rtOfflineJobArmed = false;
+	}
+	s_rtSubFrameIndex = 0u;
+	s_rtHasCenterTick = false;
+
 	// Give the in-world camera-path gizmos back. This only lifts the capture suppression; the
 	// user's own path-draw toggle was never touched, so whatever they had before is what returns.
 	CameraBridge_SetPathDrawSuppressed(false);
@@ -494,14 +505,6 @@ bool RenderSessionDriver_Start(std::string& outError) {
 		return false;
 	}
 
-	// Little Planet builds each picture from six views of one demo moment, rendered on six frames
-	// while the demo is held. A render job owns playback and records every frame, so it cannot hold
-	// the demo for the five extra views: the planet would stop updating for the whole take.
-	if (WorldWarp_WantsCubemap()) {
-		outError = "Little Planet cannot be rendered yet: it needs six views of each moment; turn World Effects off to render";
-		return false;
-	}
-
 	const RenderValidationResult v = Render_ValidateCurrentJobFull();
 	if (!v.Ok()) {
 		outError = v.FirstFatal();
@@ -580,9 +583,22 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	// Recording FPS is both mux rate and sampling rate. The timeline dial is preview-only —
 	// capture does not divide by it. demo_timescale is forced to 1.0 in SavingState so a leftover
 	// dial cannot stretch the clock underneath host_framerate.
+	// When Phase 6 RT offline mode is active, sample at out.fps * K_sub for physical shutter
+	// motion blur while keeping logical output frame count & mux FPS locked to out.fps (#250).
 	job.timescale = 1.0;
-	job.captureFps = RenderCaptureFps(job.out.fps);
-	job.framesTotal = job.range.FrameCount(job.captureFps, job.tickRate);
+	const int baseOutputFps = RenderCaptureFps(job.out.fps);
+	auto& rtPipe = RtLighting::RtLightingPipeline::Instance();
+	if (rtPipe.IsActive() && rtPipe.QualityPreset() == RtLighting::RT_QUALITY_OFFLINE) {
+		job.rtOffline = rtPipe.CurrentOfflinePlan();
+		job.rtOffline.outputFps = baseOutputFps;
+		job.rtOffline.tickRate = job.tickRate;
+		job.rtOfflineEnabled = true;
+		job.captureFps = job.rtOffline.CaptureFps();
+	} else {
+		job.rtOfflineEnabled = false;
+		job.captureFps = baseOutputFps;
+	}
+	job.framesTotal = job.range.FrameCount(baseOutputFps, job.tickRate);
 	if (job.framesTotal <= 0) {
 		outError = "the range and fps produce zero output frames";
 		return false;
@@ -614,8 +630,7 @@ bool RenderSessionDriver_Start(std::string& outError) {
 	s_holdIssued = false;
 	s_holdStable = 0;
 	s_holdLastTick = -1;
-	s_heldStartTick = -1;
-	s_approachFramesLeft = 0;
+	s_captureRateFrames = -1;
 	s_awaitFirstFrame = false;
 	s_stateFrames = 0;
 	s_restored = false;
@@ -1053,14 +1068,16 @@ void RenderSessionDriver_RunFrame() {
 		// capture starts. Playing in freely leaves that residue uncontrolled, so the phase differed
 		// between takes. Slow motion hid it (at 0.01x a frame is 0.02 ticks, so no step can shift).
 		//
-		// The fix is to arrive on a whole tick with ZERO residue, every time:
-		//   1. the pre-roll seek lands and is held paused -- one deterministic landing tick L;
-		//   2. warm-up runs at host_framerate = tickRate, so each frame advances EXACTLY one tick;
-		//   3. we advance exactly (startTick - L) frames, counted -- never trusting the tick reading,
-		//      which was measured to jitter by one while the demo is stopped;
-		//   4. we pause there (residue still zero), switch host_framerate to captureFps and arm.
-		// From a zero residue the capture's tick sequence is a pure function of (startTick,
-		// captureFps), so every take of the range sees the same ticks at the same frame indices.
+		// The fix is to arrive ON the start tick with zero residue, every time:
+		//   1. the pre-roll seek lands and is held paused until it settles;
+		//   2. warm-up runs at host_framerate = tickRate, one tick per frame, until just before the
+		//      start. The resume itself added a random fraction of a tick (RenderCaptureMath.h);
+		//   3. the rate changes to captureFps, and one frame of a corrected length takes that
+		//      fraction out;
+		//   4. the recorder is armed on the start tick while the demo PLAYS. A pause here would need
+		//      another resume, and that brings a new random fraction.
+		// From there the capture's tick sequence is a pure function of (startTick, captureFps), so
+		// every take of the range sees the same ticks at the same frame indices.
 		if (!s_holdIssued) {
 			// Step 1: settle on the landing. The seek auto-pauses; wait for a stable reading before
 			// using it as the anchor.
@@ -1084,9 +1101,7 @@ void RenderSessionDriver_RunFrame() {
 				FailJob("the pre-roll landed past the start tick");
 				return;
 			}
-			// Step 2: one tick per frame, and count the frames to the start tick.
-			s_heldStartTick = tick;
-			s_approachFramesLeft = s_job.range.startTick - tick;
+			// Step 2: one tick per frame.
 			{
 				char cmd[64];
 				snprintf(cmd, sizeof(cmd), "host_framerate %d", (int)(s_job.tickRate + 0.5));
@@ -1094,72 +1109,78 @@ void RenderSessionDriver_RunFrame() {
 			}
 			DemoCmd("demo_resume");
 			s_holdIssued = true;
-			Probe("approach: landing=%d start=%d frames=%d at %d fps (1 tick/frame)", tick,
-				s_job.range.startTick, s_approachFramesLeft, (int)(s_job.tickRate + 0.5));
+			Probe("approach: landing=%d start=%d at %d fps (1 tick/frame)", tick,
+				s_job.range.startTick, (int)(s_job.tickRate + 0.5));
 			break;
 		}
 
+		const double clockTick = s_thisFrameTick;
+		const double ticksPerFrame = s_job.tickRate / (double)s_job.captureFps;
 		if (MvmDebugLog_Active() && s_alignSettle < 400)
 			MvmDebugLog_LinefAlways("render.align",
-				"n=%d tick=%d want=%d paused=%d framesLeft=%d", s_alignSettle, tick,
-				s_job.range.startTick, DemoPaused() ? 1 : 0, s_approachFramesLeft);
+				"n=%d tick=%d clock=%.4f want=%d paused=%d rateFrames=%d", s_alignSettle, tick, clockTick,
+				s_job.range.startTick, DemoPaused() ? 1 : 0, s_captureRateFrames);
 		++s_alignSettle;
-
-		// Step 3: count down the approach. The COUNT is authoritative, not the tick reading.
-		if (s_approachFramesLeft > 0) {
-			if (DemoPaused()) {
-				DemoCmd("demo_resume");
-			} else if (s_chaseSteam) {
-				// Spectator commands do nothing while the demo is paused, so this waits for playback.
-				const bool found = Cosmetics_SpectateSteamId("mirv_filmmaker", s_chaseSteam);
-				DemoCmd("spec_mode 3");
-				Probe("chase retarget steam=%llu found=%d framesLeft=%d",
-					(unsigned long long)s_chaseSteam, found ? 1 : 0, s_approachFramesLeft);
-				s_chaseSteam = 0;
-			}
-			--s_approachFramesLeft;
-			if (s_stateFrames > 7200) {
-				FailJob("warm-up never reached the range start (timeout)");
-				return;
-			}
+		if (s_stateFrames > 7200) {
+			FailJob("warm-up never reached the range start (timeout)");
+			return;
+		}
+		if (DemoPaused()) {
+			DemoCmd("demo_resume");
 			break;
 		}
+		if (s_chaseSteam) {
+			// Spectator commands do nothing while the demo is paused, so this waits for playback.
+			const bool found = Cosmetics_SpectateSteamId("mirv_filmmaker", s_chaseSteam);
+			DemoCmd("spec_mode 3");
+			Probe("chase retarget steam=%llu found=%d tick=%d",
+				(unsigned long long)s_chaseSteam, found ? 1 : 0, tick);
+			s_chaseSteam = 0;
+		}
+		// The POV needs a few played frames to change over, and the player can respawn on the way.
+		if (s_capturePov && tick >= s_job.range.startTick - 32
+			&& CosmeticsRef().CurrentSpectatedSteamId() != s_capturePov && (s_povSettle++ % 4) == 0)
+			Cosmetics_SpectateSteamId("mirv_filmmaker", s_capturePov);
 
-		// Step 4: on the start tick with zero residue. Hold, switch to the capture rate, arm.
-		if (!DemoPaused()) {
-			DemoCmd("demo_pause");
-			break;
-		}
-		if (s_capturePov) {
-			if (!s_povSettle && !Cosmetics_SpectateSteamId("mirv_filmmaker", s_capturePov)) {
-				FailJob("the requested POV is dead or unavailable at tick " + std::to_string(tick));
-				return;
-			}
-			if (++s_povSettle < 4) break;
-			if (CosmeticsRef().CurrentSpectatedSteamId() != s_capturePov) {
-				if (s_povSettle < 90) break;
-				FailJob("the requested POV did not settle at tick " + std::to_string(tick));
-				return;
-			}
-		}
-		{
+		// Step 3: the capture rate, then the corrected frame.
+		const auto setRate = [](double fps) {
 			char cmd[64];
-			snprintf(cmd, sizeof(cmd), "host_framerate %d", s_job.captureFps);
+			snprintf(cmd, sizeof(cmd), "host_framerate %.6g", fps);
 			DemoCmd(cmd);
+		};
+		if (s_captureRateFrames < 0) {
+			if (clockTick >= s_job.range.startTick - RenderApproachMarginTicks(ticksPerFrame)) {
+				setRate(s_job.captureFps);
+				s_captureRateFrames = 0;
+			}
+		} else {
+			++s_captureRateFrames;
+			if (s_captureRateFrames == 4) {
+				const double phaseFrame = RenderApproachPhaseFrame(clockTick, s_job.range.startTick, ticksPerFrame);
+				if (phaseFrame > 0.0) setRate(s_job.tickRate / phaseFrame);
+				Probe("approach phase clock=%.4f corrected frame=%.4f ticks", clockTick, phaseFrame);
+			} else if (s_captureRateFrames == 5) {
+				setRate(s_job.captureFps);
+			}
 		}
-		s_heldStartTick = tick;
-		if (tick != s_job.range.startTick) {
-			// The reading disagrees with the deterministic count. The count is what makes takes
-			// match, so it wins -- but the manifest must state the tick the frames actually carry.
-			char note[168];
-			snprintf(note, sizeof(note),
-				"frames report tick %d for requested start %d (the paused demo-tick reading drifts); ",
-				tick, s_job.range.startTick);
-			s_manifestNotes += note;
+		if (!RenderApproachArrived(clockTick, s_job.range.startTick, ticksPerFrame)) break;
+
+		// Step 4: this frame is on the start tick. Arm.
+		if (s_capturePov && CosmeticsRef().CurrentSpectatedSteamId() != s_capturePov) {
+			FailJob("the requested POV is dead or unavailable at tick " + std::to_string(tick));
+			return;
 		}
 		s_awaitFirstFrame = true;
-		Probe("capture arming HELD tick=%d requested=%d recorderFrames=%d", tick,
+		Probe("capture arming tick=%d clock=%.4f requested=%d recorderFrames=%d", tick, clockTick,
 			s_job.range.startTick, AfxStreams_GetRecordedSourceFrameCount());
+		// Arm Phase 6 RT offline job / shutter accumulator before first captured sub-frame.
+		s_rtSubFrameIndex = 0u;
+		s_rtHasCenterTick = false;
+		if (s_job.rtOfflineEnabled) {
+			RtLighting::RtLightingPipeline::Instance().BeginOfflineJob(s_job.rtOffline);
+			RtLighting::RtLightingPipeline::Instance().SetOfflineSubFrame(0u);
+			s_rtOfflineJobArmed = true;
+		}
 		// Playback advances on host frames. Wait for the swap chain so a slow Present
 		// cannot skip a capture frame while the demo clock continues to advance.
 		if (!AfxStreams_RecordStart(true)) {
@@ -1173,17 +1194,6 @@ void RenderSessionDriver_RunFrame() {
 		}
 		s_cameraFrames.clear();
 		s_cameraFrames.reserve((size_t)(s_job.framesTotal > 0 ? s_job.framesTotal : 0));
-		// Release playback HERE, not after frame 0 is counted.
-		//
-		// MEASURED 2026-08-10: resuming once frame 0 had been counted put the resume a frame too
-		// late -- the recorder's first TWO source frames were both taken while still held, so
-		// every take opened with a duplicated frame (frames.csv rows 0 and 1 on the same tick, a
-		// one-frame stutter at the head of every clip). RecordStart itself only takes effect on
-		// the next EngineThread_Prepare, so issuing the resume in the same frame cancels exactly
-		// that latency: frame 0 is still the held start tick, and frame 1 is the first advanced
-		// one. s_awaitFirstFrame stays as a GUARD only -- it keeps the mid-capture pause handler
-		// below from toggling demo_pause while the resume is still landing.
-		DemoCmd("demo_resume");
 		// RecordStart runs at BeforePresent, after the current frame was scheduled. HLAE begins
 		// recording on the next EngineThread_Prepare; do not invent a row for this uncaptured tick.
 		s_frameIndex = 0;
@@ -1222,14 +1232,22 @@ void RenderSessionDriver_RunFrame() {
 		// The count grew for the PREVIOUS frame (RenderSessionDriver.h): its camera and its clock.
 		const double countedFrameTick = s_prevFrameTick;
 		s_prevFrameTick = s_thisFrameTick;
+		if (s_job.rtOfflineEnabled && s_job.rtOffline.subFramesPerOutput > 1u) {
+			if (s_job.rtOffline.ShouldCaptureCenterMetadata(s_rtSubFrameIndex)) {
+				s_rtCenterTick = s_thisFrameTick;
+				s_rtHasCenterTick = true;
+			}
+		}
 		if (s_frameIndex < s_job.framesTotal && recorderFrames > s_frameIndex) {
 			if (s_capturePov && RenderSceneCapture_Viewer(s_frameIndex) != s_capturePov) {
 				FailJob("recorded POV changed or disappeared at tick " + std::to_string(tick));
 				return;
 			}
-			AppendFrameMetadata(s_frameIndex, countedFrameTick);
+			const double metaTick = (s_job.rtOfflineEnabled && s_rtHasCenterTick) ? s_rtCenterTick : countedFrameTick;
+			s_rtHasCenterTick = false;
+			AppendFrameMetadata(s_frameIndex, metaTick);
 			// The sidecar row carries the same tick as the frame map row for this frame.
-			if (s_job.captureSceneData && !RenderSceneCapture_Append(s_frameIndex, RenderCaptureRowTick(countedFrameTick))) {
+			if (s_job.captureSceneData && !RenderSceneCapture_Append(s_frameIndex, RenderCaptureRowTick(metaTick))) {
 				FailJob("could not write the Blender scene sidecar");
 				return;
 			}
@@ -1246,6 +1264,11 @@ void RenderSessionDriver_RunFrame() {
 				s_awaitFirstFrame = false;
 				Probe("frame 0 captured at tick=%d", tick);
 			}
+		}
+		if (s_job.rtOfflineEnabled && s_job.rtOffline.subFramesPerOutput > 1u) {
+			const uint32_t kSub = (std::max)(s_job.rtOffline.subFramesPerOutput, 1u);
+			s_rtSubFrameIndex = (s_rtSubFrameIndex + 1u) % kSub;
+			RtLighting::RtLightingPipeline::Instance().SetOfflineSubFrame(s_rtSubFrameIndex);
 		}
 
 		// TWO end conditions, and the TICK one is authoritative (IWXMVM does the same: its
@@ -1283,6 +1306,7 @@ void RenderSessionDriver_RunFrame() {
 				s_manifestNotes += note;
 			}
 			s_stateFrames = 0;
+			s_flushStartMs = GetTickCount64();
 			Transition(S::FlushingGpu);
 		} else if (DemoPaused() && !s_awaitFirstFrame) {
 			// A mid-capture pause would schedule duplicate frames forever. The end-hold is only
@@ -1304,7 +1328,20 @@ void RenderSessionDriver_RunFrame() {
 		// on past the take's end point.
 		if (s_stateFrames == 1 && !DemoPaused())
 			DemoCmd("demo_pause");
-		if (s_stateFrames >= 10) {
+		// Wait a few frames before disarming HDR sequence so any final recorded frame's BeforeUi
+		// callback already queued on the render thread lands before we drain the staging ring.
+		if (s_stateFrames == 5 && s_job.out.format == RenderOutputFormat::Exr)
+			RenderHdrCapture_RequestDrain();
+		// Wait past the 10-frame retirement floor until both async CAfxCapture stream finalizers
+		// (B1 non-blocking shutdown) and any EXR ring/writer finish, bounded by wall-clock time
+		// rather than frame count (host_framerate is still locked during flush).
+		const bool streamsDone = !AfxStreams_HasPendingCaptureFinalization();
+		const bool hdrDone = (s_job.out.format != RenderOutputFormat::Exr) || !RenderHdrCapture_HasPendingWork();
+		const bool timedOut = s_flushStartMs != 0 && (GetTickCount64() - s_flushStartMs) >= 45000;
+		if (s_stateFrames >= 10 && ((streamsDone && hdrDone) || timedOut)) {
+			if (timedOut && (!streamsDone || !hdrDone))
+				Probe("flushing timed out after 45s (streamsDone=%d hdrDone=%d)",
+					streamsDone ? 1 : 0, hdrDone ? 1 : 0);
 			s_stateFrames = 0;
 			Transition(S::FinalizingStreams);
 		}

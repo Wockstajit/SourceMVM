@@ -20,6 +20,7 @@ namespace OsuHitsounds {
 using Resolver = std::function<std::wstring(const std::string&)>; // beatmap-relative name -> file
 
 void Prepare(const Osu::Beatmap& b, const Resolver& beatmapFiles);
+void Unload();
 bool Ready();
 void Play(const Osu::SampleRef& s);
 void PlayNamed(const char* skinName, double volume01); // e.g. "combobreak" (skin only)

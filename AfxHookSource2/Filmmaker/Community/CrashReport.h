@@ -19,6 +19,7 @@
 // <base>.txt (report), <base>.declined / <base>.unsent (kept, never offered), <base>.session.log,
 // session.lock, session.log. Rules: CrashReportMath.h. Contract: Docs/features/filmmaker_community.md.
 
+#include <cstdint>
 #include <string>
 
 namespace advancedfx { class ICommandArgs; }
@@ -44,12 +45,16 @@ struct CrashReportPending {
 	std::string sendDetail;       // why a send failed
 };
 CrashReportPending CrashReport_Pending();
+// Monotonic version bumped whenever the pending-crash UI state changes (lock-free dirty check).
+uint64_t CrashReport_PendingVersion();
 // The player pressed Send / Don't send on the prompt. Send runs on a worker thread.
 void CrashReport_SendPending();
 void CrashReport_DeclinePending();
 
 // One recorder line, mirrored to the session log. Called by BugReport_Record under its lock.
 void CrashReport_SessionLogLine(const std::string& line);
+// Span variant with trailing '\n' already appended (single WriteFile syscall).
+void CrashReport_SessionLogSpan(const char* lineWithNewline, size_t len);
 
 // Third-party graphics code found in cs2.exe (ReShade and its add-ons, overlays), as last scanned
 // by the main-thread frame: "" when none. For typed bug reports.

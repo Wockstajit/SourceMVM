@@ -9,6 +9,7 @@ struct MollyLightSource {
     Vec3 position{};float lumens=0,range=0,radius=0;
 };
 void ResetVfxLightingSources();
+void SetVfxConsumersActive(bool active);
 std::vector<MollyLightSource> CaptureMollyLightSources();
 // Every flame of every burning inferno, on the ground where it burns (not the light anchors, which
 // are four representative points lifted to flame height).

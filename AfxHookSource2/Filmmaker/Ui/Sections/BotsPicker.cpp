@@ -113,11 +113,18 @@ void PlayOnMe(PanelCtx& c, const Picker& p) {
 	if (!p.clip.empty()) c.act.Run("mirv_filmmaker takes anim play %s", Args(c.m.bots, p));
 }
 
+int ResolvedTarget(PanelCtx& c, const M& m, const Picker& p) {
+	if (m.takes.empty()) return -1;
+	if (p.target >= 0 && p.target < (int)m.takes.size()) return p.target;
+	return SelectedTake(c);
+}
+
 void AssignToBot(PanelCtx& c, const Picker& p) {
-	if (p.clip.empty()) return;
-	int idx = p.target >= 0 ? p.target : SelectedTake(c);
-	if (idx < 0) idx = 0;
-	c.act.Run("mirv_filmmaker takes anim assign %d %s", idx + 1, Args(c.m.bots, p));
+	const M& m = c.m.bots;
+	if (p.clip.empty() || m.takes.empty()) return;
+	const int idx = ResolvedTarget(c, m, p);
+	if (idx < 0 || idx >= (int)m.takes.size()) return;
+	c.act.Run("mirv_filmmaker takes anim assign %d %s", idx + 1, Args(m, p));
 }
 
 // The catalog only loads where bots can be used: say that instead of loading for ever.
@@ -144,7 +151,7 @@ void ClipCard(Column& col, const M& m, const Picker& p) {
 		s.meta = meta.c_str();
 	}
 	s.empty = m.catalogLoaded ? T("Pick an animation below to preview") : LoadingText(m);
-	ModelStageCard("preview", col, s);
+	ModelStageCard("preview", col, s, 200.0f);
 }
 
 } // namespace
@@ -159,8 +166,8 @@ void PickerCard(PanelCtx& c, Column& col) {
 	const bool ok = m.available;
 	Picker& p = LocalPicker();
 
-	// The catalog loads the first time the picker is on screen.
-	if (!m.catalogLoaded && !p.catalogAsked) {
+	// The catalog loads the first time the picker is on screen in an available private match.
+	if (ok && !m.catalogLoaded && !p.catalogAsked) {
 		p.catalogAsked = true;
 		c.act.Run("mirv_filmmaker takes anim catalog");
 	}
@@ -169,42 +176,51 @@ void PickerCard(PanelCtx& c, Column& col) {
 	if (p.clip.empty() && m.catalogLoaded && !p.filtered.empty()) Select(m, p, m.clips[p.filtered[0]].id);
 
 	if (Group(c, col, "config.bots.anims.clip", T("Animations"), true, PickerSummary(m).c_str())) {
-		// What is playing on you now, and its Stop (the row stays when nothing plays).
-		{
-			const Rect row = col.Row();
-			const float bw = ButtonWidth(T("Stop"));
-			const bool playing = !m.localAnim.empty();
-			if (playing) {
-				char clip[160];
-				const float avail = row.W() - bw - S(10.0f);
-				TextIn(ImGui::GetWindowDrawList(), FontRole::Body, Rect(row.min.x, row.min.y, row.min.x + avail, row.max.y), Ink::Strong,
-					TF("Playing: {0}", Ellipsize(FontRole::Body, m.localAnim.c_str(), avail - S(80.0f), clip, sizeof(clip))), 0.0f);
-			}
-			const float h = S(Surf().controlH), y = row.Center().y - h * 0.5f;
-			if (Button("livestop", Rect(row.max.x - bw, y, row.max.x, y + h), T("Stop"), ButtonKind::Danger, playing))
-				c.act.Run("mirv_filmmaker takes anim stop");
+		const bool playing = !m.localAnim.empty();
+		// Show what is currently playing on you (single Stop lives cleanly in the transport row below).
+		if (playing) {
+			const Rect row = col.Row(22.0f);
+			char clip[160];
+			TextIn(ImGui::GetWindowDrawList(), FontRole::BodyStrong, row, Ink::Ok,
+				TF("Playing: {0}", Ellipsize(FontRole::BodyStrong, m.localAnim.c_str(), row.W() - S(64.0f), clip, sizeof(clip))), 0.0f);
 		}
 
 		ClipCard(col, m, p);
 
 		const bool has = ok && !p.clip.empty();
 		{
-			const char* labels[2] = { T("Play on me"), T("Stop") };
-			const bool on[2] = { true, false };
-			const bool enabled[2] = { has, ok };
-			const int press = FitButtonRow(col, "play", nullptr, labels, 2, on, enabled);
-			if (press == 0) PlayOnMe(c, p);
-			else if (press == 1) c.act.Run("mirv_filmmaker takes anim stop");
+			const float gap = S(Metric::SpaceSm);
+			const char* playLbl = T("Play on me");
+			const char* stopLbl = T("Stop");
+			const float playW = ButtonWidth(playLbl), stopW = ButtonWidth(stopLbl);
+			const float avail = col.Right() - col.Left();
+			const ButtonKind playKind = playing ? ButtonKind::Toggled : ButtonKind::Primary;
+			const ButtonKind stopKind = playing ? ButtonKind::Danger : ButtonKind::Plain;
+			if (playW + gap + stopW <= avail) {
+				const Rect row = col.Row(Surf().controlH);
+				const float half = (avail - gap) * 0.5f;
+				const float w0 = playW > half ? std::min(playW, avail - stopW - gap) : (stopW > half ? avail - stopW - gap : half);
+				if (Button("playme", Rect(row.min.x, row.min.y, row.min.x + w0, row.max.y), playLbl, playKind, has))
+					PlayOnMe(c, p);
+				if (Button("stopme", Rect(row.min.x + w0 + gap, row.min.y, row.max.x, row.max.y), stopLbl, stopKind, ok && playing))
+					c.act.Run("mirv_filmmaker takes anim stop");
+			} else {
+				if (Button("playme", col.Row(Surf().controlH), playLbl, playKind, has)) PlayOnMe(c, p);
+				if (Button("stopme", col.Row(Surf().controlH), stopLbl, stopKind, ok && playing))
+					c.act.Run("mirv_filmmaker takes anim stop");
+			}
 		}
 		{
-			const int target = p.target >= 0 ? p.target : SelectedTake(c);
+			const int target = ResolvedTarget(c, m, p);
+			const char* targetName = (target >= 0 && target < (int)m.takes.size()) ? m.takes[target].name.c_str() : nullptr;
 			const char* labels[2] = { T("Place where looking"), T("Assign to bot") };
-			const bool enabled[2] = { has, has && !m.takes.empty() };
-			const char* tips[2] = { nullptr,
-				(target >= 0 && target < (int)m.takes.size()) ? m.takes[target].name.c_str() : nullptr };
+			const bool enabled[2] = { has, has && targetName != nullptr };
+			const char* tips[2] = { nullptr, targetName };
 			const int press = FitButtonRow(col, "place", nullptr, labels, 2, nullptr, enabled, tips);
 			if (press == 0) c.act.Run("mirv_filmmaker takes actor place %s", Args(m, p));
 			else if (press == 1) AssignToBot(c, p);
+			if (targetName)
+				NoteRow(col, Fmt("%s: %s", T("Target"), targetName), Ink::Muted);
 		}
 
 		if (Look::SwitchPress(col, "alyxwalk", TX("Alyx walking"), m.alyxWalk,
@@ -212,15 +228,25 @@ void PickerCard(PanelCtx& c, Column& col) {
 			c.act.Run("mirv_filmmaker takes anim legs %s", m.alyxWalk ? "off" : "on");
 		// Loop is the picker's own: it goes out with the next Play, Place or Assign.
 		if (Look::SwitchPress(col, "loop", TX("Loop"), p.loop,
-			TX("Repeats the clip. One-shot clips, such as reactions, start with this off.")))
+			TX("Repeats the clip. One-shot clips, such as reactions, start with this off."), ok))
 			p.loop = !p.loop;
 	}
 
 	if (Group(c, col, "config.bots.anims.browse", T("Browse"), true,
 		m.catalogLoaded ? TN((int)p.filtered.size(), "{0} clip", "{0} clips") : LoadingText(m))) {
+		const bool filtering = p.query[0] != 0 || p.category >= 0 || p.source > 0;
 		{
 			const Rect row = col.Row(32.0f);
-			if (SearchField("search", row, p.query, (int)sizeof(p.query), T("Search animations: shoot, signal, walk, explosion\xE2\x80\xA6"), nullptr)) {
+			const float cw = ButtonWidth(T("Clear")), gap = S(6.0f);
+			if (SearchField("search", Rect(row.min.x, row.min.y, row.max.x - cw - gap, row.max.y), p.query, (int)sizeof(p.query),
+					T("Search animations: shoot, signal, walk, explosion\xE2\x80\xA6"), nullptr)) {
+				p.top = 0;
+				Filter(m, p);
+			}
+			if (Button("clearfilters", Rect(row.max.x - cw, row.min.y, row.max.x, row.max.y), T("Clear"), ButtonKind::Plain, filtering)) {
+				p.query[0] = 0;
+				p.category = -1;
+				p.source = 0;
 				p.top = 0;
 				Filter(m, p);
 			}
@@ -255,7 +281,7 @@ void PickerCard(PanelCtx& c, Column& col) {
 			const char* caption = m.catalogLoaded ? TN(count, "{0} CLIP", "{0} CLIPS")
 				: (m.catalogStatus.empty() ? LoadingText(m) : m.catalogStatus.c_str());
 			Caption(dl, ImVec2(row.min.x, row.Center().y - TextSize(FontRole::Caption, "A").y * 0.5f), Ink::Muted, caption);
-			const float bw = S(24.0f), bh = S(20.0f), y = row.Center().y - bh * 0.5f;
+			const float bw = S(24.0f), bh = S(24.0f), y = row.Center().y - bh * 0.5f;
 			const Rect next(row.max.x - bw, y, row.max.x, y + bh);
 			const Rect prev(next.min.x - S(3.0f) - bw, y, next.min.x - S(3.0f), y + bh);
 			if (IconButton("prev", prev, Icon::ChevronLeft, ButtonKind::Plain, p.top > 0)) p.top = std::max(0, p.top - kRows);
@@ -266,50 +292,60 @@ void PickerCard(PanelCtx& c, Column& col) {
 			TextIn(dl, FontRole::NumSmall, Rect(prev.min.x - S(8.0f) - tw, row.min.y, prev.min.x - S(8.0f), row.max.y), Ink::Muted, pageText, 1.0f);
 		}
 
-		// The page: always kRows rows tall, so the rows under it stay where they are.
 		const double now = ImGui::GetTime();
 		p.hover.clear();
-		for (int k = 0; k < kRows; ++k) {
-			const Rect r = col.Row(Metric::ListRowH, true);
-			const int fi = p.top + k;
-			if (fi >= count) {
-				if (k == 0 && m.catalogLoaded)
-					TextIn(ImGui::GetWindowDrawList(), FontRole::Small, Rect(col.Left(), r.min.y, col.Right(), r.max.y), Ink::Muted,
-						T("No animations match your search."), 0.0f);
-				continue;
+		if (count == 0) {
+			if (!m.catalogLoaded) {
+				EmptyState("loading", col, Icon::Bots, LoadingText(m));
+			} else if (m.clips.empty()) {
+				NoticeBanner("packerr", col, NoticeTone::Warn, m.catalogStatus.empty() ? T("No results") : m.catalogStatus.c_str());
+			} else if (EmptyState("empty", col, Icon::Search, T("No animations match your search."), nullptr,
+					filtering ? T("Clear") : nullptr)) {
+				p.query[0] = 0;
+				p.category = -1;
+				p.source = 0;
+				p.top = 0;
+				Filter(m, p);
 			}
-			const M::Clip& clip = m.clips[p.filtered[fi]];
-			const std::string meta = std::string(CategoryName(clip.category)) + kDot + (clip.loopable ? T("Loop") : T("One-shot")) + kDot
-				+ WeaponClassName(clip.weaponClass);
-			const char* dur = DurationLabel(clip);
-			ListRowSpec spec;
-			spec.name = clip.name.c_str(); // long clip names wrap in the row
-			spec.meta = meta.c_str();
-			spec.trailing = dur;
-			spec.selected = clip.id == p.clip;
-			spec.marker = ListRowSpec::Marker::None;
-			spec.thumbW = ModelThumbW();
-			ImGui::PushID(k);
-			const bool pressed = ListRow("clip", r, spec);
-			const bool hot = ImGui::IsItemHovered();
-			if (hot) p.hover = clip.id;
-			ModelThumb(r, OnStage(clip), hot || spec.selected);
-			if (pressed) {
-				// A second click on the same clip plays it (or gives it to the take the picker was opened for).
-				const bool twice = p.lastClick == clip.id && now - p.lastClickAt <= 0.45;
-				Select(m, p, clip.id);
-				if (twice) {
-					p.lastClick.clear();
-					if (ok) {
-						if (p.target >= 0) AssignToBot(c, p);
-						else PlayOnMe(c, p);
+		} else {
+			const int shown = std::min(kRows, count - p.top);
+			for (int k = 0; k < shown; ++k) {
+				const int fi = p.top + k;
+				const M::Clip& clip = m.clips[p.filtered[fi]];
+				const std::string meta = std::string(CategoryName(clip.category)) + kDot + (clip.loopable ? T("Loop") : T("One-shot")) + kDot
+					+ WeaponClassName(clip.weaponClass);
+				const char* dur = DurationLabel(clip);
+				ListRowSpec spec;
+				spec.name = clip.name.c_str(); // long clip names wrap cleanly in the row
+				spec.meta = meta.c_str();
+				spec.trailing = dur;
+				spec.selected = clip.id == p.clip;
+				spec.marker = ListRowSpec::Marker::None;
+				spec.thumbW = ModelThumbW();
+				const float h = std::max(S(Metric::ListRowH), ListRowHeight(spec, col.Area().W()));
+				const Rect r = col.Row(h / Scale(), true);
+				ImGui::PushID(k);
+				const bool pressed = ListRow("clip", r, spec);
+				const bool hot = ImGui::IsItemHovered();
+				if (hot) p.hover = clip.id;
+				ModelThumb(r, OnStage(clip), hot || spec.selected);
+				if (pressed) {
+					// A second click on the same clip plays it (or gives it to the take the picker was opened for).
+					const bool twice = p.lastClick == clip.id && now - p.lastClickAt <= 0.45;
+					Select(m, p, clip.id);
+					if (twice) {
+						p.lastClick.clear();
+						if (ok) {
+							if (p.target >= 0 && p.target < (int)m.takes.size()) AssignToBot(c, p);
+							else PlayOnMe(c, p);
+						}
+					} else {
+						p.lastClick = clip.id;
+						p.lastClickAt = now;
 					}
-				} else {
-					p.lastClick = clip.id;
-					p.lastClickAt = now;
 				}
+				ImGui::PopID();
 			}
-			ImGui::PopID();
 		}
 	}
 
@@ -326,10 +362,23 @@ void PickerCard(PanelCtx& c, Column& col) {
 		float v = m.localAnimSpeed;
 		if (CfgCam::ValueRow(col, { "speed", TX("Speed"), 0.1f, 3.0f, 2, "x", false, nullptr }, m.localAnimSpeed, v, ok))
 			c.act.Run("mirv_filmmaker takes anim speed %.2f", (double)v);
-		CfgCam::ValueRow(col, { "start", TX("Start time"), 0, 15, 2, "s", false, nullptr }, p.start, p.start);
-		CfgCam::ValueRow(col, { "duration", TX("Duration"), 0, 30, 2, "s", false, TX("0 plays the full animation length.") }, p.duration, p.duration);
-		CfgCam::ValueRow(col, { "blendin", TX("Blend in"), 0, 1.5f, 2, "s", false, nullptr }, p.blendIn, p.blendIn);
-		CfgCam::ValueRow(col, { "blendout", TX("Blend out"), 0, 1.5f, 2, "s", false, nullptr }, p.blendOut, p.blendOut);
+		CfgCam::ValueRow(col, { "start", TX("Start time"), 0, 15, 2, "s", false, nullptr }, p.start, p.start, ok);
+		CfgCam::ValueRow(col, { "duration", TX("Duration"), 0, 30, 2, "s", false, TX("0 plays the full animation length.") }, p.duration, p.duration, ok);
+		CfgCam::ValueRow(col, { "blendin", TX("Blend in"), 0, 1.5f, 2, "s", false, nullptr }, p.blendIn, p.blendIn, ok);
+		CfgCam::ValueRow(col, { "blendout", TX("Blend out"), 0, 1.5f, 2, "s", false, nullptr }, p.blendOut, p.blendOut, ok);
+		const bool canReset = ok && (p.start != 0.0f || p.duration != 0.0f
+			|| std::fabs(p.blendIn - 0.14f) > 0.001f || std::fabs(p.blendOut - 0.22f) > 0.001f
+			|| std::fabs(m.localAnimSpeed - 1.0f) > 0.001f || m.animWeapon != "auto");
+		const Rect rr = col.Row(Surf().controlH);
+		const float rw = ButtonWidth(T("Reset"));
+		if (Button("timingreset", Rect(rr.max.x - rw, rr.min.y, rr.max.x, rr.max.y), T("Reset"), ButtonKind::Quiet, canReset)) {
+			p.start = 0.0f;
+			p.duration = 0.0f;
+			p.blendIn = 0.14f;
+			p.blendOut = 0.22f;
+			c.act.Run("mirv_filmmaker takes anim weapon auto");
+			c.act.Run("mirv_filmmaker takes anim speed 1.00");
+		}
 	}
 }
 

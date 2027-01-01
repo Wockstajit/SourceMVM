@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace Filmmaker {
 namespace Ui {
@@ -52,15 +53,22 @@ namespace {
 using namespace SceneEd;
 using SO = SceneObjectsModel;
 
-constexpr int kResultSlots = 7;   // the picker's result pool
 constexpr float kAnimRowH = 40.0f; // an animation's row, with the player at its left
 
 const char* TrackKind(const SE::Track& t) { return t.placedActor ? T("Placed actor") : T("Recorded take"); }
 
 bool Contains(const std::string& hay, const std::string& needle) {
 	if (needle.empty()) return true;
-	auto low = [](std::string s) { for (char& ch : s) ch = (char)std::tolower((unsigned char)ch); return s; };
-	return low(hay).find(low(needle)) != std::string::npos;
+	if (needle.size() > hay.size()) return false;
+	const size_t limit = hay.size() - needle.size();
+	for (size_t i = 0; i <= limit; ++i) {
+		size_t j = 0;
+		while (j < needle.size()
+			&& std::tolower((unsigned char)hay[i + j]) == std::tolower((unsigned char)needle[j]))
+			++j;
+		if (j == needle.size()) return true;
+	}
+	return false;
 }
 
 double Rate(const SE& se) { return (double)std::max(1.0f, se.tickRate); }
@@ -111,7 +119,8 @@ public:
 		if (Button("record", Rect(r.min.x, r.min.y, r.min.x + wr, r.max.y), T("Record take"), ButtonKind::Plain, on && !demo))
 			c.act.Run("mirv_filmmaker sceneeditor record");
 		Tooltip(demo ? noTakes : T("Records a new take: you play it, the bots act it out."));
-		if (Button("actor", Rect(r.max.x - wa, r.min.y, r.max.x, r.max.y), T("Add actor"), ButtonKind::Primary, on && !demo))
+		// When Scene Editor is off or in Demo mode, keep Add actor Plain so Turn on scene editor is the sole Primary CTA.
+		if (Button("actor", Rect(r.max.x - wa, r.min.y, r.max.x, r.max.y), T("Add actor"), (on && !demo) ? ButtonKind::Primary : ButtonKind::Plain, on && !demo))
 			c.act.Run("mirv_filmmaker sceneeditor placeactor hla_combat_idle");
 		Tooltip(demo ? noTakes : T("Places an actor with an idle animation where you look."));
 	}
@@ -120,20 +129,34 @@ public:
 		const SE& se = c.m.sceneEditor;
 		const SO& so = c.m.sceneObjects;
 		const bool on = se.enabled;
+		const bool demo = c.m.shell.context == ShellModel::Context::Demo;
+		const double now = ImGui::GetTime();
+		if (m_delTake >= 0 && now - m_delTakeAt > 4.0) m_delTake = -1;
+		if (m_delProp > 0 && now - m_delPropAt > 4.0) m_delProp = 0;
 		const float rowH = S(Metric::ListRowH);
 		const float delW = S(34.0f);
+		const float trackActW = S(62.0f); // quick mute eye + delete trash
 		float y = area.min.y - scroll;
 		if (se.tracks.empty() && so.props.empty()) {
 			ListRowSpec spec;
 			spec.name = T("Nothing in the scene yet");
-			spec.meta = T("Record a take or add an actor");
+			spec.meta = demo ? T("Takes and actors need a private match. They do not work in demo playback.") : T("Record a take or add an actor");
 			spec.marker = ListRowSpec::Marker::None;
-			ListRow("none", Rect(area.min.x, y, area.max.x, y + rowH), spec);
-			y += rowH;
+			spec.enabled = false;
+			const float eh = std::max(rowH, ListRowHeight(spec, area.W()));
+			ListRow("none", Rect(area.min.x, y, area.max.x, y + eh), spec);
+			y += eh;
 		}
 		ImGui::BeginDisabled(!on);
 		for (size_t i = 0; i < se.tracks.size(); ++i) {
 			const SE::Track& t = se.tracks[i];
+			const Rect r(area.min.x, y, area.max.x, y + rowH);
+			y += rowH;
+			const bool armed = m_delTake == (int)i && m_delName == t.name;
+			if (r.max.y < area.min.y || r.min.y > area.max.y) {
+				if (armed && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) m_delTake = -1;
+				continue;
+			}
 			const bool sel = se.selKind == SE::Sel::Track && se.selTrack == (int)i;
 			ListRowSpec spec;
 			spec.name = t.name.c_str();
@@ -143,52 +166,73 @@ public:
 			spec.selected = sel;
 			spec.marker = ListRowSpec::Marker::Dot;
 			spec.markerColor = t.enabled ? TrackInk(t) : Ink::Faint;
-			const Rect r(area.min.x, y, area.max.x, y + rowH);
-			const bool armed = m_delTake == (int)i && m_delName == t.name;
 			if (armed) spec.meta = T("Click again to delete this take");
 			ImGui::PushID((int)i);
-			if (ListRow("track", Rect(r.min.x, r.min.y, r.max.x - delW, r.max.y), spec) && on)
+			if (ListRow("track", Rect(r.min.x, r.min.y, r.max.x - trackActW, r.max.y), spec) && on)
 				c.act.Run("mirv_filmmaker sceneeditor select track %d", (int)i);
-			if (sel) ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(r.max.x - delW, r.min.y), r.max, Acc().tint);
+			if (sel) ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(r.max.x - trackActW, r.min.y), r.max, Acc().tint);
 			const float bs = S(26.0f);
+			const Rect eye(r.max.x - trackActW + S(2.0f), r.Center().y - bs * 0.5f, r.max.x - trackActW + S(2.0f) + bs, r.Center().y + bs * 0.5f);
+			if (IconButton("mute", eye, t.enabled ? Icon::Eye : Icon::EyeOff, ButtonKind::Ghost, on, t.enabled ? T("Hide") : T("Show")))
+				c.act.Run("mirv_filmmaker sceneeditor enable %d %s", (int)i, t.enabled ? "off" : "on");
 			const Rect del(r.max.x - delW + (delW - bs) * 0.5f, r.Center().y - bs * 0.5f, r.max.x - (delW - bs) * 0.5f, r.Center().y + bs * 0.5f);
 			// A click anywhere else takes the question back.
 			if (armed && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsMouseHoveringRect(del.min, del.max)) m_delTake = -1;
-			if (IconButton("del", del, Icon::Trash, armed ? ButtonKind::Danger : ButtonKind::Ghost, on,
+			if (IconButton("del", del, Icon::Trash, armed ? ButtonKind::DangerFill : ButtonKind::Ghost, on,
 					armed ? T("Click again to delete this take") : T("Delete"))) {
 				if (!armed) {
 					m_delTake = (int)i;
 					m_delName = t.name;
+					m_delTakeAt = now;
 				} else if (ImGui::GetIO().MouseClickedLastCount[ImGuiMouseButton_Left] < 2) {   // not a double click's second half
 					c.act.Run("mirv_filmmaker sceneeditor delete %d", (int)i);
 					m_delTake = -1;
 				}
 			}
 			ImGui::PopID();
-			y += rowH;
 		}
-		for (size_t i = 0; i < so.props.size(); ++i) {
-			const SO::Prop& p = so.props[i];
-			const bool sel = se.selKind == SE::Sel::Prop && se.selProp == p.id;
-			ListRowSpec spec;
-			spec.name = p.name.empty() ? p.model.c_str() : p.name.c_str();
-			spec.meta = p.solid ? Fmt("%s \xC2\xB7 %s", T("CS2 asset"), T("Solid")) : T("CS2 asset");
-			spec.selected = sel;
-			spec.marker = ListRowSpec::Marker::Square;
-			spec.markerColor = p.solid ? Ink::Ok : Edge::View;
-			const Rect r(area.min.x, y, area.max.x, y + rowH);
-			ImGui::PushID(1000 + (int)i);
-			if (ListRow("prop", Rect(r.min.x, r.min.y, r.max.x - delW, r.max.y), spec) && on) {
-				c.act.Run("mirv_filmmaker props select %d", p.id);
-				c.act.Run("mirv_filmmaker sceneeditor select prop %d", p.id);
+		if (!so.props.empty()) {
+			if (!se.tracks.empty()) {
+				const float sepH = S(24.0f);
+				if (y + sepH >= area.min.y && y <= area.max.y)
+					Caption(ImGui::GetWindowDrawList(), ImVec2(area.min.x + S(Metric::PadX), y + S(7.0f)), Ink::Muted, T("Props"));
+				y += sepH;
 			}
-			if (sel) ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(r.max.x - delW, r.min.y), r.max, Acc().tint);
-			const float bs = S(26.0f);
-			if (IconButton("del", Rect(r.max.x - delW + (delW - bs) * 0.5f, r.Center().y - bs * 0.5f, r.max.x - (delW - bs) * 0.5f, r.Center().y + bs * 0.5f),
-					Icon::Trash, ButtonKind::Ghost, on, T("Delete")))
-				c.act.Run("mirv_filmmaker props remove %d", p.id);
-			ImGui::PopID();
-			y += rowH;
+			const int pn = (int)so.props.size();
+			const int first = std::max(0, (int)std::floor((area.min.y - y) / rowH));
+			const int last = std::min(pn, std::max(0, (int)std::ceil((area.max.y - y) / rowH)));
+			for (int i = first; i < last; ++i) {
+				const float ry = y + (float)i * rowH;
+				const SO::Prop& p = so.props[(size_t)i];
+				const bool sel = se.selKind == SE::Sel::Prop && se.selProp == p.id;
+				const bool armed = m_delProp == p.id;
+				ListRowSpec spec;
+				spec.name = p.name.empty() ? p.model.c_str() : p.name.c_str();
+				spec.meta = armed ? T("Click again to confirm") : (p.solid ? Fmt("%s \xC2\xB7 %s", T("CS2 asset"), T("Solid")) : T("CS2 asset"));
+				spec.selected = sel;
+				spec.marker = ListRowSpec::Marker::Square;
+				spec.markerColor = p.solid ? Ink::Ok : Edge::View;
+				const Rect r(area.min.x, ry, area.max.x, ry + rowH);
+				ImGui::PushID(1000 + i);
+				if (ListRow("prop", Rect(r.min.x, r.min.y, r.max.x - delW, r.max.y), spec) && on) {
+					c.act.Run("mirv_filmmaker props select %d", p.id);
+					c.act.Run("mirv_filmmaker sceneeditor select prop %d", p.id);
+				}
+				if (sel) ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(r.max.x - delW, r.min.y), r.max, Acc().tint);
+				const float bs = S(26.0f);
+				const Rect del(r.max.x - delW + (delW - bs) * 0.5f, r.Center().y - bs * 0.5f, r.max.x - (delW - bs) * 0.5f, r.Center().y + bs * 0.5f);
+				if (armed && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsMouseHoveringRect(del.min, del.max)) m_delProp = 0;
+				if (IconButton("del", del, Icon::Trash, armed ? ButtonKind::DangerFill : ButtonKind::Ghost, on,
+						armed ? T("Click again to confirm") : T("Delete"))) {
+					if (!armed) { m_delProp = p.id; m_delPropAt = now; }
+					else if (ImGui::GetIO().MouseClickedLastCount[ImGuiMouseButton_Left] < 2) {
+						c.act.Run("mirv_filmmaker props remove %d", p.id);
+						m_delProp = 0;
+					}
+				}
+				ImGui::PopID();
+			}
+			y += (float)pn * rowH;
 		}
 		ImGui::EndDisabled();
 		return y - (area.min.y - scroll) + S(8.0f);
@@ -200,10 +244,10 @@ public:
 		h.caption = T("Scene editor");
 		static char title[160];
 		if (const SE::Track* t = se.SelectedTrack()) {
-			h.title = Ellipsize(FontRole::Title, t->name.c_str(), S(200.0f), title, sizeof(title));
+			h.title = Ellipsize(FontRole::Title, t->name.c_str(), S(280.0f), title, sizeof(title));
 			h.titleNote = Fmt("\xC2\xB7 %s", TrackKind(*t));
 		} else if (const SO::Prop* p = SelectedProp(c)) {
-			h.title = Ellipsize(FontRole::Title, p->name.empty() ? p->model.c_str() : p->name.c_str(), S(200.0f), title, sizeof(title));
+			h.title = Ellipsize(FontRole::Title, p->name.empty() ? p->model.c_str() : p->name.c_str(), S(280.0f), title, sizeof(title));
 			h.titleNote = Fmt("\xC2\xB7 %s", T("CS2 asset"));
 		} else {
 			h.title = T("Nothing selected");
@@ -294,16 +338,17 @@ public:
 	void Status(PanelCtx& c, StatusLine& s) override {
 		const SE& se = c.m.sceneEditor;
 		s.mode = T("Scene editor");
-		s.badge = !se.enabled ? T("Off") : se.recording ? T("Recording") : se.playing ? T("Playing") : se.takesUnsaved ? T("Unsaved") : nullptr;
+		// Never draw "Off" in the active accent badge slot (GAZE-07): reserve badge strictly for active states.
+		s.badge = !se.enabled ? nullptr : se.recording ? T("Recording") : se.playing ? T("Playing") : se.takesUnsaved ? T("Unsaved") : nullptr;
 		if (const SE::Track* t = se.SelectedTrack()) {
 			s.headline = t->name.c_str();
-			s.headlineNote = TrackKind(*t);
+			s.headlineNote = se.enabled ? TrackKind(*t) : T("Off");
 		} else if (const SO::Prop* p = SelectedProp(c)) {
 			s.headline = p->name.empty() ? p->model.c_str() : p->name.c_str();
-			s.headlineNote = T("CS2 asset");
+			s.headlineNote = se.enabled ? T("CS2 asset") : T("Off");
 		} else {
 			s.headline = T("Nothing selected");
-			s.headlineNote = nullptr;
+			s.headlineNote = se.enabled ? nullptr : T("Off");
 		}
 		const char* time = Fmt("%.2fs", (double)se.playheadTick / Rate(se));
 		char tracks[96];
@@ -327,18 +372,49 @@ public:
 	bool OwnsTimeline(PanelCtx& c) override { return c.m.sceneEditor.enabled && (c.m.shell.context != ShellModel::Context::Demo || !c.m.sceneEditor.tracks.empty()); }
 	void Timeline(PanelCtx& c, const Rect& area, TimelineMode mode) override { SceneEd::Timeline(c, area, mode); }
 	void Overlay(PanelCtx& c, const Rect& game) override { SceneEd::Overlay(c, game); }
-	bool Escape(PanelCtx& c) override { return GizmoEscape(c); }
-	void Leave(PanelCtx& c) override { GizmoLeave(c); }
+	bool Escape(PanelCtx& c) override {
+		const double now = ImGui::GetTime();
+		if (m_delTake >= 0 && now - m_delTakeAt > 4.0) m_delTake = -1;
+		if (m_delProp > 0 && now - m_delPropAt > 4.0) m_delProp = 0;
+		if (m_delCue >= 0 && now - m_delCueAt > 4.0) m_delCue = -1;
+		if (m_straightenArmed && now - m_straightenAt > 4.0) m_straightenArmed = false;
+		if (m_delTake >= 0 || m_delProp > 0 || m_delCue >= 0 || m_straightenArmed || m_confirmLoad) {
+			DisarmAll();
+			return true;
+		}
+		return GizmoEscape(c);
+	}
+	void Leave(PanelCtx& c) override {
+		DisarmAll();
+		GizmoLeave(c);
+	}
 
 private:
-	std::string m_animQuery, m_propQuery;
+	char m_animQueryBuf[64] = {};
+	char m_propQueryBuf[64] = {};
 	std::string m_animView;   // the animation the preview plays
 	bool m_catalogAsked = false;
 	bool m_propsAsked = false;
 
-	// The take whose trash icon was clicked once (by place and name): the next click deletes it.
+	// Transient destructive-safety arming (never persisted in shell state).
 	int m_delTake = -1;
 	std::string m_delName;
+	double m_delTakeAt = -100.0;
+	int m_delProp = 0;
+	double m_delPropAt = -100.0;
+	int m_delCue = -1;
+	double m_delCueAt = -100.0;
+	bool m_straightenArmed = false;
+	double m_straightenAt = -100.0;
+	bool m_confirmLoad = false;
+
+	void DisarmAll() {
+		m_delTake = -1;
+		m_delProp = 0;
+		m_delCue = -1;
+		m_straightenArmed = false;
+		m_confirmLoad = false;
+	}
 
 	static const SO::Prop* SelectedProp(PanelCtx& c) {
 		const SE& se = c.m.sceneEditor;
@@ -350,7 +426,8 @@ private:
 	static void OffState(PanelCtx& c, Column& col) {
 		const SE& se = c.m.sceneEditor;
 		if (!se.available) {
-			NoteRow(col, T("Load a demo or start a private match to use the scene editor."), Ink::Warn);
+			NoticeBanner("offnoavail", col, NoticeTone::Warn, T("Scene editor"),
+				T("Load a demo or start a private match to use the scene editor."));
 			return;
 		}
 		NoteRow(col, T("Turn the scene editor on to place props and actors, move them and set when they start."));
@@ -361,7 +438,7 @@ private:
 
 	// ----------------------------------------------------------------------------- the selection
 	// The Walk gizmo: what to do with the line, how far it was changed, and the ways back.
-	static void WalkRows(PanelCtx& c, Column& col, const SE::Track& t) {
+	void WalkRows(PanelCtx& c, Column& col, const SE::Track& t) {
 		const SE& se = c.m.sceneEditor;
 		if (!se.pathEditable) {
 			NoteRow(col, t.placedActor ? T("A placed actor stands still. Record a take to have a walk to change.")
@@ -372,23 +449,33 @@ private:
 		if (se.PathTooFast())
 			NoteRow(col, TF("Part of this walk needs {0} units a second. Bots run {1} at most, so it will cut the corner. Pull the line less far.",
 				Fmt("%.0f", (double)se.pathFastest), Fmt("%.0f", (double)SE::kFastestRun)), Ink::Warn);
-		const char* labels[] = { T("Remove point"), T("Straighten") };
+		const double now = ImGui::GetTime();
+		if (m_straightenArmed && (se.pathBends <= 1 || now - m_straightenAt > 4.0)) m_straightenArmed = false;
+		const char* labels[] = { T("Remove point"), Either(m_straightenArmed, T("Click again to confirm"), T("Straighten")) };
+		const ButtonKind kinds[] = { ButtonKind::Plain, m_straightenArmed ? ButtonKind::DangerFill : ButtonKind::Plain };
 		const bool enabled[] = { se.pathSelected, se.pathBends > 0 };
 		const char* tips[] = { T("Removes the selected point. Click a dot on the line to select it."), T("Removes every change, so the bot walks where you walked.") };
-		const int b = FitButtonRow(col, "walk", nullptr, labels, 2, nullptr, enabled, tips);
-		if (b == 0) c.act.Run("mirv_filmmaker sceneeditor path remove");
-		if (b == 1) c.act.Run("mirv_filmmaker sceneeditor path clear");
+		const int b = LookSc::ButtonRow(col, "walk", labels, 2, kinds, enabled, tips);
+		if (b == 0) { m_straightenArmed = false; c.act.Run("mirv_filmmaker sceneeditor path remove"); }
+		if (b == 1) {
+			if (se.pathBends <= 1 || m_straightenArmed) {
+				m_straightenArmed = false;
+				c.act.Run("mirv_filmmaker sceneeditor path clear");
+			} else {
+				m_straightenArmed = true;
+				m_straightenAt = now;
+			}
+		}
 		// The way out, where the eye is while the line is dragged: back to the bot this was opened from.
 		if (Button("walkdone", col.Row(Surf().controlH), T("Done, back to my view"), ButtonKind::Primary)) {
 			c.act.Run("mirv_filmmaker sceneeditor mode move");
 			c.act.Run("mirv_filmmaker sceneeditor myview");
-			c.ui.section[(int)Workspace::Config] = "config.bots";
-			c.ui.Touch();
+			NavigateTo(c, "config.bots");
 		}
 		Tooltip(T("Keeps the walk, turns the free camera off and opens Bots again."));
 	}
 
-	static void PlacementGroup(PanelCtx& c, Column& col, const SE::Track& t) {
+	void PlacementGroup(PanelCtx& c, Column& col, const SE::Track& t) {
 		const SE& se = c.m.sceneEditor;
 		const int ti = se.selTrack;
 		if (!Group(c, col, "config.scene.placement", T("Placement"), true)) return;
@@ -418,9 +505,12 @@ private:
 			if (yawed) next[3] = y;
 			c.act.Run("mirv_filmmaker sceneeditor offset %d %.1f %.1f %.1f %.1f", ti, next[0], next[1], next[2], next[3]);
 		}
+		const bool offsetDirty = std::fabs(t.offsetPos[0]) > 0.05f || std::fabs(t.offsetPos[1]) > 0.05f
+			|| std::fabs(t.offsetPos[2]) > 0.05f || std::fabs(t.offsetYaw) > 0.05f;
 		const char* labels[] = { T("Snap to floor"), T("Reset offset") };
+		const bool en[] = { true, offsetDirty };
 		const char* tips[] = { T("Rest the actor on the floor under it."), T("Puts the actor back where it was recorded or placed.") };
-		const int b = FitButtonRow(col, "trackacts", nullptr, labels, 2, nullptr, nullptr, tips);
+		const int b = FitButtonRow(col, "trackacts", nullptr, labels, 2, nullptr, en, tips);
 		if (b == 0) c.act.Run("mirv_filmmaker sceneeditor snapfloor %d", ti);
 		if (b == 1) c.act.Run("mirv_filmmaker sceneeditor resetoffset %d", ti);
 	}
@@ -475,8 +565,9 @@ private:
 			c.act.Run("mirv_filmmaker props set %d solid %d", p.id, p.solid ? 0 : 1);
 		Tooltip(T("Players and bots stand on it and cannot walk through it."));
 		const char* labels[] = { T("Snap to floor"), T("Remove") };
+		const ButtonKind kinds[] = { ButtonKind::Plain, ButtonKind::Danger };
 		const char* tips[] = { T("Rest the prop on the floor under it."), nullptr };
-		const int b = FitButtonRow(col, "propacts", nullptr, labels, 2, nullptr, nullptr, tips);
+		const int b = LookSc::ButtonRow(col, "propacts", labels, 2, kinds, nullptr, tips);
 		if (b == 0) c.act.Run("mirv_filmmaker props floor %d", p.id);
 		if (b == 1) c.act.Run("mirv_filmmaker props remove %d", p.id);
 		NoteRow(col, T("Drag the arrows in the game view to move it."));
@@ -484,6 +575,8 @@ private:
 
 	void CuesGroup(PanelCtx& c, Column& col, const SE::Track& t) {
 		const SE& se = c.m.sceneEditor;
+		const double now = ImGui::GetTime();
+		if (m_delCue >= 0 && (now - m_delCueAt > 4.0 || m_delCue >= (int)t.cues.size())) m_delCue = -1;
 		if (t.cues.empty()) {
 			NoteRow(col, T("No animation cues on this track yet."));
 		}
@@ -494,8 +587,9 @@ private:
 		for (size_t i = 0; i < t.cues.size(); ++i) {
 			const SE::Cue& q = t.cues[i];
 			const bool isOpen = (int)i == open;
+			const bool armed = m_delCue == (int)i;
 			ImGui::PushID((int)i);
-			// The cue's line: its clip and start; a click opens it, × removes it.
+			// The cue's line: its clip and start; a click opens it, × arms then removes it.
 			const Rect r = col.Row(28.0f);
 			const float xw = S(28.0f);
 			const Rect hit(r.min.x, r.min.y, r.max.x - xw - S(4.0f), r.max.y);
@@ -503,7 +597,7 @@ private:
 			ImGui::ItemAdd(ImRect(hit.min, hit.max), iid);
 			bool hovered = false, held = false;
 			if (ImGui::ButtonBehavior(ImRect(hit.min, hit.max), iid, &hovered, &held)) SelectCue(c, (int)i);
-			dl->AddRectFilled(r.min, r.max, isOpen ? Acc().tint : (hovered ? Wash(0x0c) : Wash(0x06)), S(3.0f));
+			dl->AddRectFilled(r.min, r.max, armed ? Ink::DangerTint : isOpen ? Acc().tint : (hovered ? Wash(0x0c) : Wash(0x06)), S(3.0f));
 			if (isOpen) dl->AddRectFilled(r.min, ImVec2(r.min.x + S(2.0f), r.max.y), Acc().base);
 			const char* when = Fmt("%.2f s", (double)q.startTick / rate);
 			// The time's slot is the width of the widest time it can show, so the clip name never shifts.
@@ -513,8 +607,16 @@ private:
 			TextIn(dl, FontRole::BodyStrong, Rect(r.min.x + S(10.0f), r.min.y, hit.max.x - ww - S(10.0f), r.max.y), isOpen ? Ink::Strong : Ink::Body,
 				Ellipsize(FontRole::BodyStrong, name, hit.max.x - ww - S(20.0f) - r.min.x, nb, sizeof(nb)), 0.0f);
 			TextIn(dl, FontRole::NumSmall, Rect(hit.max.x - ww - S(6.0f), r.min.y, hit.max.x - S(6.0f), r.max.y), Ink::Muted, when, 1.0f);
-			if (IconButton("rm", Rect(r.max.x - xw, r.min.y + S(1.0f), r.max.x, r.max.y - S(1.0f)), Icon::Close, ButtonKind::Ghost, true, T("Remove")))
-				c.act.Run("mirv_filmmaker sceneeditor cue remove %d %d", ti, (int)i);
+			const Rect rmR(r.max.x - xw, r.min.y + S(1.0f), r.max.x, r.max.y - S(1.0f));
+			if (armed && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsMouseHoveringRect(rmR.min, rmR.max)) m_delCue = -1;
+			if (IconButton("rm", rmR, Icon::Close, armed ? ButtonKind::DangerFill : ButtonKind::Ghost, true,
+					armed ? T("Click again to confirm") : T("Remove"))) {
+				if (!armed) { m_delCue = (int)i; m_delCueAt = now; }
+				else if (ImGui::GetIO().MouseClickedLastCount[ImGuiMouseButton_Left] < 2) {
+					c.act.Run("mirv_filmmaker sceneeditor cue remove %d %d", ti, (int)i);
+					m_delCue = -1;
+				}
+			}
 			if (isOpen) {
 				col.Gap(2.0f);
 				// When it starts inside the track.
@@ -565,21 +667,18 @@ private:
 			m_catalogAsked = true;
 			c.act.Run("mirv_filmmaker sceneeditor catalog");
 		}
-		{
-			std::string typed;
-			if (RenderParts::TextField("animsearch", col.Row(), m_animQuery.c_str(), T("Search animations: shoot, signal, walk, explosion\xE2\x80\xA6"),
-					false, true, typed))
-				m_animQuery = typed;
-		}
+		const bool queryChanged = SearchField("animsearch", col.Row(Metric::SegH + 2.0f), m_animQueryBuf, (int)sizeof(m_animQueryBuf),
+			T("Search animations: shoot, signal, walk, explosion\xE2\x80\xA6"), nullptr);
+		const std::string query(m_animQueryBuf);
 		const SE::Track* t = se.SelectedTrack();
-		int hits[kResultSlots];
-		int found = 0;
+		std::vector<int> hits;
+		hits.reserve(se.catalog.size());
 		const SE::Clip* view = nullptr;   // the animation the mouse was last on, while it is still listed
-		for (size_t i = 0; i < se.catalog.size() && found < kResultSlots; ++i) {
+		for (size_t i = 0; i < se.catalog.size(); ++i) {
 			const SE::Clip& k = se.catalog[i];
-			if (!Contains(k.id, m_animQuery) && !Contains(k.name, m_animQuery)) continue;
+			if (!Contains(k.id, query) && !Contains(k.name, query)) continue;
 			if (!view || k.id == m_animView) view = &k;
-			hits[found++] = (int)i;
+			hits.push_back((int)i);
 		}
 		{
 			StageClip s;
@@ -592,40 +691,62 @@ private:
 			s.empty = se.catalog.empty() ? T("Loading animations\xE2\x80\xA6") : T("No animations match your search.");
 			ModelStageCard("preview", col, s, 200.0f);
 		}
-		int shown = 0;
+		if (hits.empty()) {
+			if (!se.catalog.empty() && m_animQueryBuf[0]) {
+				if (EmptyState("animzero", col, Icon::Search, T("No animations match your search."), nullptr, T("Clear search")))
+					m_animQueryBuf[0] = '\0';
+			} else {
+				NoteRow(col, se.catalog.empty() ? T("Loading animations\xE2\x80\xA6") : T("No animations match your search."));
+			}
+			return;
+		}
 		ImDrawList* dl = ImGui::GetWindowDrawList();
 		const char* placeL = T("New actor");
 		const char* cueL = T("Add cue");
-		for (; shown < found; ++shown) {
-			const SE::Clip& k = se.catalog[hits[shown]];
-			ImGui::PushID(hits[shown]);
-			const Rect full = col.Row(kAnimRowH);
-			const float bh = S(Surf().controlH), by = full.Center().y - bh * 0.5f;
-			const Rect r(full.min.x, by, full.max.x, by + bh);
-			const float wp = ButtonWidth(placeL), wc = ButtonWidth(cueL), gap = S(6.0f);
+		const float rowPx = S(kAnimRowH);
+		const float visibleRows = std::min<float>((float)hits.size(), 6.5f);
+		const Rect box = col.Take(kAnimRowH * visibleRows + 6.0f);
+		SurfaceBox(dl, box, S(Surf().cardRadius), Surf().well);
+		dl->AddRect(box.min, box.max, Surf().lineFaint, S(Surf().cardRadius));
+		const Rect area = box.Inset(S(3.0f));
+		if (queryChanged) {
+			ImGui::PushID("animlist");
+			ImGui::GetStateStorage()->SetFloat(ImGui::GetID("scroll"), 0.0f);
+			ImGui::PopID();
+		}
+		const float scroll = BeginScroll("animlist", area);
+		const int first = std::max(0, (int)std::floor(scroll / rowPx));
+		const int last = std::min((int)hits.size(), std::max(0, (int)std::ceil((scroll + area.H()) / rowPx)));
+		const float bh = S(Surf().controlH);
+		const float wp = ButtonWidth(placeL), wc = ButtonWidth(cueL), gap = S(6.0f);
+		const bool demo = c.m.shell.context == ShellModel::Context::Demo;
+		for (int idx = first; idx < last; ++idx) {
+			const int ci = hits[(size_t)idx];
+			const SE::Clip& k = se.catalog[(size_t)ci];
+			ImGui::PushID(ci);
+			const float y = area.min.y - scroll + rowPx * (float)idx;
+			const Rect full(area.min.x, y, area.max.x, y + rowPx);
+			const float by = full.Center().y - bh * 0.5f;
+			const Rect r(full.min.x + S(4.0f), by, full.max.x - S(4.0f), by + bh);
 			char nb[160];
 			const float nameL = full.min.x + ModelThumbW(), nameR = r.max.x - wp - wc - gap * 2.0f;
 			if (ImGui::IsMouseHoveringRect(full.min, full.max) && ImGui::IsWindowHovered()) m_animView = k.id;
 			const bool live = view && view->id == k.id;
-			ModelThumb(Rect(full.min.x - S(8.0f), full.min.y, full.max.x, full.max.y), OnStage(k), live);
+			ModelThumb(Rect(full.min.x - S(6.0f), full.min.y, full.max.x, full.max.y), OnStage(k), live);
 			TextIn(dl, FontRole::Body, Rect(nameL, r.min.y, nameR, r.max.y), live ? Ink::Strong : Ink::Body,
-				Ellipsize(FontRole::Body, k.name.empty() ? k.id.c_str() : k.name.c_str(), nameR - nameL - S(4.0f), nb, sizeof(nb)), 0.0f);
-			const bool demo = c.m.shell.context == ShellModel::Context::Demo;
+				Ellipsize(FontRole::Body, k.name.empty() ? k.id.c_str() : k.name.c_str(), std::max(S(24.0f), nameR - nameL - S(4.0f)), nb, sizeof(nb)), 0.0f);
 			if (Button("place", Rect(nameR + gap, r.min.y, nameR + gap + wp, r.max.y), placeL, ButtonKind::Plain, !demo))
 				c.act.Run("mirv_filmmaker sceneeditor placeactor %s", k.id.c_str());
 			Tooltip(demo ? T("Takes and actors need a private match. They do not work in demo playback.")
 				: T("Places an actor with this animation where you look."));
-			if (Button("cue", Rect(r.max.x - wc, r.min.y, r.max.x, r.max.y), cueL, ButtonKind::Primary, t != nullptr))
+			// Avoid 7 competing Primary buttons: highlight only the hovered/live row with Toggled.
+			if (Button("cue", Rect(r.max.x - wc, r.min.y, r.max.x, r.max.y), cueL, (live && t) ? ButtonKind::Toggled : ButtonKind::Plain, t != nullptr))
 				c.act.Run("mirv_filmmaker sceneeditor cue add %d %s", se.selTrack, k.id.c_str());
 			Tooltip(t ? T("Adds this animation to the selected track at the playhead.") : T("Select a track to add this animation to it."));
 			ImGui::PopID();
 		}
-		if (shown == 0) {
-			NoteRow(col, se.catalog.empty() ? T("Loading animations\xE2\x80\xA6") : T("No animations match your search."));
-			++shown;
-		}
-		// The rest of the pool's height, so the rows below stay put as the results change.
-		for (; shown < kResultSlots; ++shown) col.Row(kAnimRowH);
+		EndScroll("animlist", area, rowPx * (float)hits.size());
+		col.Gap(Metric::RowGap);
 	}
 
 	static StageClip OnStage(const SE::Clip& k) {
@@ -640,40 +761,69 @@ private:
 		const SO& so = c.m.sceneObjects;
 		if (so.total == -1 && !m_propsAsked) {
 			m_propsAsked = true;
-			c.act.Run("mirv_filmmaker props search \"%s\" all 12", m_propQuery.c_str());
+			c.act.Run("mirv_filmmaker props search \"%s\" all 40", m_propQueryBuf);
 		}
-		{
-			std::string typed;
-			if (RenderParts::TextField("propsearch", col.Row(), m_propQuery.c_str(), T("Search CS2 models: wood, tree, grass, rock, car\xE2\x80\xA6"),
-					false, true, typed)) {
-				m_propQuery = typed;
-				// Quotes would end the console argument early.
-				m_propQuery.erase(std::remove(m_propQuery.begin(), m_propQuery.end(), '"'), m_propQuery.end());
-				c.act.Run("mirv_filmmaker props search \"%s\" all 12", m_propQuery.c_str());
+		const bool queryChanged = SearchField("propsearch", col.Row(Metric::SegH + 2.0f), m_propQueryBuf, (int)sizeof(m_propQueryBuf),
+			T("Search CS2 models: wood, tree, grass, rock, car\xE2\x80\xA6"), nullptr);
+		if (queryChanged) {
+			char* w = m_propQueryBuf;
+			for (const char* p = m_propQueryBuf; *p; ++p)
+				if (*p != '"') *w++ = *p;
+			*w = '\0';
+			c.act.Run("mirv_filmmaker props search \"%s\" all 40", m_propQueryBuf);
+		}
+		if (so.results.empty()) {
+			if (so.total != -1 && m_propQueryBuf[0]) {
+				if (EmptyState("propzero", col, Icon::Search, T("No models match your search."), nullptr, T("Clear search"))) {
+					m_propQueryBuf[0] = '\0';
+					c.act.Run("mirv_filmmaker props search \"\" all 40");
+				}
+			} else {
+				NoteRow(col, so.total == -1 ? T("Loading models\xE2\x80\xA6") : T("No models match your search."));
 			}
-		}
-		ImDrawList* dl = ImGui::GetWindowDrawList();
-		const char* placeL = T("Place");
-		int shown = 0;
-		for (size_t i = 0; i < so.results.size() && shown < kResultSlots; ++i, ++shown) {
-			const SO::Result& r0 = so.results[i];
-			ImGui::PushID((int)i);
-			const Rect r = col.Row(Surf().controlH);
-			const float wp = ButtonWidth(placeL);
-			const float nameR = r.max.x - wp - S(6.0f);
-			char nb[160];
-			TextIn(dl, FontRole::Body, Rect(r.min.x, r.min.y, nameR, r.max.y), Ink::Body,
-				Ellipsize(FontRole::Body, r0.name.empty() ? r0.model.c_str() : r0.name.c_str(), nameR - r.min.x - S(4.0f), nb, sizeof(nb)), 0.0f);
-			if (Button("place", Rect(r.max.x - wp, r.min.y, r.max.x, r.max.y), placeL, ButtonKind::Plain)) {
-				c.act.Run("mirv_filmmaker props solidnew on");
-				c.act.Run("mirv_filmmaker props place %s", r0.model.c_str());
+		} else {
+			ImDrawList* dl = ImGui::GetWindowDrawList();
+			const char* placeL = T("Place");
+			const float rowH = Surf().controlH + 4.0f;
+			const float rowPx = S(rowH);
+			const float visibleRows = std::min<float>((float)so.results.size(), 6.5f);
+			const Rect box = col.Take(rowH * visibleRows + 6.0f);
+			SurfaceBox(dl, box, S(Surf().cardRadius), Surf().well);
+			dl->AddRect(box.min, box.max, Surf().lineFaint, S(Surf().cardRadius));
+			const Rect area = box.Inset(S(3.0f));
+			if (queryChanged) {
+				ImGui::PushID("proplist");
+				ImGui::GetStateStorage()->SetFloat(ImGui::GetID("scroll"), 0.0f);
+				ImGui::PopID();
 			}
-			Tooltip(T("Places the model where you click in the game view. Esc cancels."));
-			ImGui::PopID();
+			const float scroll = BeginScroll("proplist", area);
+			const int first = std::max(0, (int)std::floor(scroll / rowPx));
+			const int last = std::min((int)so.results.size(), std::max(0, (int)std::ceil((scroll + area.H()) / rowPx)));
+			const float wp = ButtonWidth(placeL), bh = S(Surf().controlH);
+			for (int idx = first; idx < last; ++idx) {
+				const SO::Result& r0 = so.results[(size_t)idx];
+				ImGui::PushID(idx);
+				const float y = area.min.y - scroll + rowPx * (float)idx;
+				const float by = y + (rowPx - bh) * 0.5f;
+				const Rect r(area.min.x + S(4.0f), by, area.max.x - S(4.0f), by + bh);
+				const float nameR = r.max.x - wp - S(6.0f);
+				char nb[160];
+				TextIn(dl, FontRole::Body, Rect(r.min.x, r.min.y, nameR, r.max.y), Ink::Body,
+					Ellipsize(FontRole::Body, r0.name.empty() ? r0.model.c_str() : r0.name.c_str(), std::max(S(24.0f), nameR - r.min.x - S(4.0f)), nb, sizeof(nb)), 0.0f);
+				if (Button("place", Rect(r.max.x - wp, r.min.y, r.max.x, r.max.y), placeL, ButtonKind::Plain)) {
+					c.act.Run("mirv_filmmaker props solidnew on");
+					c.act.Run("mirv_filmmaker props place %s", r0.model.c_str());
+				}
+				Tooltip(T("Places the model where you click in the game view. Esc cancels."));
+				ImGui::PopID();
+			}
+			EndScroll("proplist", area, rowPx * (float)so.results.size());
+			col.Gap(Metric::RowGap);
 		}
-		if (shown == 0) NoteRow(col, so.total == -1 ? T("Loading models\xE2\x80\xA6") : T("No models match your search."));
-		if (shown == 0) ++shown;
-		for (; shown < kResultSlots; ++shown) col.Row(Surf().controlH);
+		if (Button("openlib", col.Row(Surf().controlH), T("Library"), ButtonKind::Quiet)) {
+			LookSc::St().page = 1;
+			OpenLookCard(c, LookCard::Objects);
+		}
 	}
 
 	// ----------------------------------------------------------------------------- the scene as a whole
@@ -681,13 +831,12 @@ private:
 		const SE& se = c.m.sceneEditor;
 		const bool demo = c.m.shell.context == ShellModel::Context::Demo;
 		const char* noTakes = T("Takes and actors need a private match. They do not work in demo playback.");
-		// Loading over takes that were never saved asks first.
-		bool& armed = c.Flag("config.scene.confirmload", false);
-		if (!se.takesUnsaved || demo) armed = false;
-		if (armed) {
+		// Loading over takes that were never saved asks first (transient state, never persisted).
+		if (!se.takesUnsaved || demo) m_confirmLoad = false;
+		if (m_confirmLoad) {
 			const int r = ConfirmRow(col, "load", T("Replace the current takes with the saved scene?"), T("Load scene"));
 			if (r == 1) c.act.Run("mirv_filmmaker takes load scene");
-			if (r != 0) armed = false;
+			if (r != 0) m_confirmLoad = false;
 		} else {
 			const char* labels[] = { T("Save scene"), T("Load scene") };
 			const bool lit[] = { se.takesUnsaved, false };
@@ -697,7 +846,7 @@ private:
 			const int b = FitButtonRow(col, "file", nullptr, labels, 2, lit, enabled, tips);
 			if (b == 0) c.act.Run("mirv_filmmaker takes save scene");
 			if (b == 1) {
-				if (se.takesUnsaved) armed = true;
+				if (se.takesUnsaved) m_confirmLoad = true;
 				else c.act.Run("mirv_filmmaker takes load scene");
 			}
 		}

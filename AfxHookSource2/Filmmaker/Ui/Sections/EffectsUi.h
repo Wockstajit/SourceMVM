@@ -24,12 +24,14 @@ namespace Fx {
 constexpr const char* kDot = " \xC2\xB7 ";
 
 // What only lives for this game session, like the Panorama closures' variables: which colour pickers
-// are open and the colours they hold. Not saved with the shell.
+// are open, the colours they hold, and the last World Effects mode for non-destructive A/B toggles.
+// Not saved with the shell.
 struct Session {
 	bool smokeOpen[2] = { false, false };          // T, CT
 	int smokeCustom[2][3] = { { 255, 128, 0 }, { 0, 200, 255 } };
 	bool tintOpen = false;
 	int tintCustom[3] = { 255, 60, 224 };
+	int lastWarpMode = EffectsModel::WarpOff;      // remembers active warp mode across Off->On toggle
 };
 Session& Local();
 
@@ -43,7 +45,9 @@ void ResetWorldWarp(PanelCtx& c);
 
 // Whether a card's Reset has anything to do.
 bool ParticlesAtDefault(const EffectsModel& m);
+bool SmokeLookAtDefault(const EffectsModel& m);
 bool AtmosphereAtDefault(const EffectsModel& m);
+bool WorldWarpAtDefault(const EffectsModel& m);
 
 // The card switches.
 void ToggleParticles(PanelCtx& c);

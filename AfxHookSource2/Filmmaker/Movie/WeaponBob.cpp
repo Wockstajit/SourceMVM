@@ -240,7 +240,7 @@ ShakePose WeaponBob::Advance(const ShakeInput& in) {
 	// owns that now, in CameraShake_RunFrame, which runs unconditionally.
 	{
 		std::string live;
-		if (CameraShake_SpectatedWeapon(live) && !live.empty()) {
+		if (CameraShake_SpectatedWeapon(live) && !live.empty() && live != m_activeWeapon) {
 			m_activeWeapon = live;
 			m_activeClass = WeaponPivotClassOf(live);
 		}
@@ -390,20 +390,22 @@ bool ParsePercent(const char* v, double& out) {
 
 void WeaponBob_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 	WeaponBob& wb = WeaponBobRef();
-	const char* action = (argc >= 3) ? args->ArgV(2) : "";
-	const char* value = (argc >= 4) ? args->ArgV(3) : "";
+	const bool quiet = (argc >= 4) && (0 == _stricmp(args->ArgV(argc - 1), "quiet"));
+	const int effArgc = quiet ? argc - 1 : argc;
+	const char* action = (effArgc >= 3) ? args->ArgV(2) : "";
+	const char* value = (effArgc >= 4) ? args->ArgV(3) : "";
 
 	if (0 == _stricmp(action, "on") || 0 == _stricmp(action, "off")
 		|| 0 == _stricmp(action, "toggle")) {
 		const bool on = (0 == _stricmp(action, "toggle")) ? !wb.Enabled()
 			: (0 == _stricmp(action, "on"));
 		wb.SetEnabled(on);
-		advancedfx::Message("mirv_filmmaker: weapon bob = %s.\n", on ? "on" : "off");
+		if (!quiet) advancedfx::Message("mirv_filmmaker: weapon bob = %s.\n", on ? "on" : "off");
 		return;
 	}
 	if (0 == _stricmp(action, "reset")) {
 		wb.ResetSettings();
-		advancedfx::Message("mirv_filmmaker: weapon bob reset to defaults.\n");
+		if (!quiet) advancedfx::Message("mirv_filmmaker: weapon bob reset to defaults.\n");
 		return;
 	}
 	if (0 == _stricmp(action, "state")) {
@@ -425,7 +427,7 @@ void WeaponBob_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* 
 	};
 	// Per-class knobs: `class <name> <walk> [sprint]` and `hinge <name> <fwd> <right> <up>`.
 	if (0 == _stricmp(action, "class") || 0 == _stricmp(action, "hinge")) {
-		const char* cname = (argc >= 4) ? args->ArgV(3) : "";
+		const char* cname = (effArgc >= 4) ? args->ArgV(3) : "";
 		WeaponBobClass c = WeaponBobClass::Rifle; bool found = false;
 		for (int i = 0; i < 7 && !found; ++i)
 			if (0 == _stricmp(cname, WeaponBobClassName((WeaponBobClass)i))) { c = (WeaponBobClass)i; found = true; }
@@ -436,22 +438,22 @@ void WeaponBob_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* 
 		}
 		if (0 == _stricmp(action, "class")) {
 			double w = 0.0, sp = 0.0;
-			if (argc >= 5 && ParsePercent(args->ArgV(4), w)) {
+			if (effArgc >= 5 && ParsePercent(args->ArgV(4), w)) {
 				wb.SetClassWalk(c, w);
-				if (argc >= 6 && ParsePercent(args->ArgV(5), sp)) wb.SetClassSprint(c, sp);
+				if (effArgc >= 6 && ParsePercent(args->ArgV(5), sp)) wb.SetClassSprint(c, sp);
 			}
 			// The hinge is shared state now: report it from the pivot store, which owns it.
-			advancedfx::Message("mirv_filmmaker: weapon bob class %s -- walk x%.2f sprint x%.2f "
+			if (!quiet) advancedfx::Message("mirv_filmmaker: weapon bob class %s -- walk x%.2f sprint x%.2f "
 				"(active class right now: %s, hinge %.1f fwd)\n",
 				WeaponBobClassName(c), w, sp,
 				WeaponBobClassName(wb.ActiveClass()), WeaponPivotBobRef().ResolveActive().fwd);
 			return;
 		}
 		double f = 0.0, r = 0.0, u = 0.0;
-		if (argc >= 7 && ParsePercent(args->ArgV(4), f) && ParsePercent(args->ArgV(5), r)
+		if (effArgc >= 7 && ParsePercent(args->ArgV(4), f) && ParsePercent(args->ArgV(5), r)
 			&& ParsePercent(args->ArgV(6), u)) {
 			wb.SetClassHinge(c, f, r, u);
-			advancedfx::Message("mirv_filmmaker: weapon bob hinge %s = (%.1f fwd, %.1f right, %.1f up).\n",
+			if (!quiet) advancedfx::Message("mirv_filmmaker: weapon bob hinge %s = (%.1f fwd, %.1f right, %.1f up).\n",
 				WeaponBobClassName(c), f, r, u);
 		} else {
 			advancedfx::Message("%s weaponbob hinge <class> <fwd> <right> <up> - rotation point, "
@@ -461,9 +463,9 @@ void WeaponBob_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* 
 	}
 	if (0 == _stricmp(action, "classmult")) {
 		double w = 1.0, sp = 1.0;
-		if (argc >= 5 && ParsePercent(args->ArgV(3), w) && ParsePercent(args->ArgV(4), sp)) {
+		if (effArgc >= 5 && ParsePercent(args->ArgV(3), w) && ParsePercent(args->ArgV(4), sp)) {
 			wb.SetClassMult(w, sp);
-			advancedfx::Message("mirv_filmmaker: weapon bob class multipliers scaled by "
+			if (!quiet) advancedfx::Message("mirv_filmmaker: weapon bob class multipliers scaled by "
 				"walk x%.2f / sprint x%.2f.\n", w, sp);
 		} else {
 			advancedfx::Message("%s weaponbob classmult <walk> <sprint> - scale every class at once "
@@ -476,7 +478,7 @@ void WeaponBob_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* 
 	for (const Knob& k : kKnobs) {
 		if (0 == _stricmp(action, k.name) && ParsePercent(value, v)) {
 			(wb.*k.set)(v);
-			advancedfx::Message("mirv_filmmaker: weapon bob %s = %.0f%%.\n", k.label, (wb.*k.get)());
+			if (!quiet) advancedfx::Message("mirv_filmmaker: weapon bob %s = %.0f%%.\n", k.label, (wb.*k.get)());
 			return;
 		}
 	}

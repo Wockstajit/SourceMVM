@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "EnvironmentParticleShadows.h"
+#include "EnvironmentFoliage.h"
 #include "OwnedInterface.h"
 #include "EnvironmentParticleShadowShaders.h"
 #include "EnvironmentShaderCompiler.h"
@@ -45,10 +46,8 @@ void NoteParticleShadowShader(ID3D11VertexShader* shader,const void* code,size_t
     if(!shader||!code)return;
     const char* first=static_cast<const char*>(code),*marker="SpritecardVertexControls_t";
     if(std::search(first,first+bytes,marker,marker+strlen(marker))==first+bytes)return;
-    using Reflect=HRESULT(WINAPI*)(LPCVOID,SIZE_T,REFIID,void**);
-    auto library=EnvironmentShaderCompiler();auto reflect=library?reinterpret_cast<Reflect>(GetProcAddress(library,"D3DReflect")):nullptr;
     ComPtr<ID3D11ShaderReflection> r;D3D11_SHADER_DESC desc{};D3D11_SHADER_INPUT_BIND_DESC binding{};
-    if(!reflect||FAILED(reflect(code,bytes,__uuidof(ID3D11ShaderReflection),&r))||FAILED(r->GetDesc(&desc))||
+    if(FAILED(ReflectVertexShaderCached(code,bytes,&r))||FAILED(r->GetDesc(&desc))||
        FAILED(r->GetResourceBindingDescByName("PerViewConstantBuffer_t",&binding))||binding.Type!=D3D_SIT_CBUFFER||binding.BindPoint>=14)return;
     D3D11_SHADER_VARIABLE_DESC inverse{};
     if(FAILED(r->GetConstantBufferByName("PerViewConstantBuffer_t")->GetVariableByName("g_matProjectionToWorld")->GetDesc(&inverse))||inverse.StartOffset!=64||inverse.Size!=64)return;
@@ -95,8 +94,11 @@ void NoteParticleShadowShader(ID3D11VertexShader* shader,const void* code,size_t
             cache.emplace(source,compiled);
         }
     }
+    using Reflect=HRESULT(WINAPI*)(LPCVOID,SIZE_T,REFIID,void**);
+    static auto library=EnvironmentShaderCompiler();
+    static auto reflect=library?reinterpret_cast<Reflect>(GetProcAddress(library,"D3DReflect")):nullptr;
     ComPtr<ID3D11ShaderReflection> check;
-    if(FAILED(reflect(compiled.data(),compiled.size(),__uuidof(ID3D11ShaderReflection),&check)))return;
+    if(!reflect||FAILED(reflect(compiled.data(),compiled.size(),__uuidof(ID3D11ShaderReflection),&check)))return;
     for(UINT i=0;i<signature.size();++i){D3D11_SIGNATURE_PARAMETER_DESC d{};
         if(FAILED(check->GetInputParameterDesc(i,&d))||d.Register!=signature[i].Register||d.Mask!=signature[i].Mask||
            d.SemanticIndex!=signature[i].SemanticIndex||strcmp(d.SemanticName,signature[i].SemanticName)){
@@ -112,22 +114,15 @@ void SetParticleShadowsEnabled(bool value){enabled.store(value);}
 bool ParticleShadowsEnabled(){return enabled.load();}
 void BeginParticleShadows(ID3D11Device* device){
     EndParticleShadows();if(!device)return;state.device=device;
-    D3D11_BUFFER_DESC b{};b.ByteWidth=Capacity*Stride;b.BindFlags=D3D11_BIND_STREAM_OUTPUT|D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_SHADER_RESOURCE;b.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
-    if(FAILED(device->CreateBuffer(&b,nullptr,&state.current.vertices))||FAILED(device->CreateBuffer(&b,nullptr,&state.published.vertices))){MvmDebugLog_LinefAlways("environment.particle.shadow","vertex buffers failed");EndParticleShadows();return;}
-    b.ByteWidth=64;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;b.MiscFlags=0;
+    // Defer the 9.2 MiB SO vertex buffers, diagnostic staging buffer, and up to 1,024 per-batch
+    // material constant buffers until particle shadow draws actually occur.
+    D3D11_BUFFER_DESC b{};b.ByteWidth=64;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;b.MiscFlags=0;
     ComPtr<ID3DBlob> vs,ps;
     if(FAILED(device->CreateBuffer(&b,nullptr,&state.transform))||!Compile(ParticleShadowShader,"VS","vs_5_0",vs)||!Compile(ParticleShadowShader,"PS","ps_5_0",ps)||
        FAILED(device->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,&state.vertex))||FAILED(device->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&state.pixel))){MvmDebugLog_LinefAlways("environment.particle.shadow","draw initialization failed");EndParticleShadows();return;}
     const D3D11_INPUT_ELEMENT_DESC elements[]={{"POSITION",0,DXGI_FORMAT_R32G32B32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},{"TEXCOORD",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,12,D3D11_INPUT_PER_VERTEX_DATA,0},{"TEXCOORD",1,DXGI_FORMAT_R32G32_FLOAT,0,28,D3D11_INPUT_PER_VERTEX_DATA,0}};
     const auto layoutHr=device->CreateInputLayout(elements,3,vs->GetBufferPointer(),vs->GetBufferSize(),&state.layout);
     if(FAILED(layoutHr)){MvmDebugLog_LinefAlways("environment.particle.shadow","layout failed %08x",unsigned(layoutHr));EndParticleShadows();}
-    if(!state.device)return;
-    b.ByteWidth=512;b.BindFlags=0;b.Usage=D3D11_USAGE_STAGING;b.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-    device->CreateBuffer(&b,nullptr,&state.diagnostic);
-    b.Usage=D3D11_USAGE_DEFAULT;b.CPUAccessFlags=0;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
-    for(UINT i=0;i<2;++i){b.ByteWidth=i?512:320;
-        for(auto* frame:{&state.current,&state.published})for(auto& batch:frame->batches)
-            if(FAILED(device->CreateBuffer(&b,nullptr,&batch.materials[i]))){MvmDebugLog_LinefAlways("environment.particle.shadow","material buffer failed");EndParticleShadows();return;}}
 }
 void NextParticleShadowFrame(){
     if(!state.device)return;
@@ -139,7 +134,7 @@ void NextParticleShadowFrame(){
     state.current.count=state.current.batchCount=0;
 }
 bool BeginParticleShadowDraw(ID3D11DeviceContext* ctx,UINT vertices,UINT instances){
-    if(!enabled.load()||!ctx||!state.current.vertices||state.active||!vertices||!instances||vertices%3||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
+    if(!enabled.load()||!ctx||!state.device||!state.vertex||state.active||!vertices||!instances||vertices%3||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
     D3D11_PRIMITIVE_TOPOLOGY topology;ctx->IAGetPrimitiveTopology(&topology);if(topology!=D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)return false;
     ComPtr<ID3D11VertexShader> vs;ctx->VSGetShader(&vs,nullptr,nullptr);if(!vs)return false;
     UINT slot=~0u,bytes=sizeof(slot);if(FAILED(vs->GetPrivateData(SlotTag,&bytes,&slot))||slot>=14)return false;
@@ -166,18 +161,35 @@ bool BeginParticleShadowDraw(ID3D11DeviceContext* ctx,UINT vertices,UINT instanc
     D3D11_BUFFER_DESC vd{},md{};if(view)view->GetDesc(&vd);if(material)material->GetDesc(&md);
     if(MvmDebugLog_Active()){static ULONGLONG last=0;auto now=GetTickCount64();if(now-last>1000){last=now;MvmDebugLog_LinefAlways("environment.particle.shadow.buffers","view=%u material=%u",vd.ByteWidth,md.ByteWidth);}}
     if(!view||vd.ByteWidth<128||!material||(md.ByteWidth!=320&&md.ByteWidth!=512))return false;
-    if(MvmDebugLog_Active()&&state.diagnostic){
+    if(MvmDebugLog_Active()){
+        if(!state.diagnostic){
+            D3D11_BUFFER_DESC db{};db.ByteWidth=512;db.Usage=D3D11_USAGE_STAGING;db.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            state.device->CreateBuffer(&db,nullptr,&state.diagnostic);
+        }
+        if(state.diagnostic){
         if(state.diagnosticPending){D3D11_MAPPED_SUBRESOURCE mapped{};if(SUCCEEDED(ctx->Map(state.diagnostic.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&mapped))){
             const auto* values=static_cast<const float*>(mapped.pData);const auto* words=static_cast<const UINT*>(mapped.pData);
             MvmDebugLog_LinefAlways("environment.particle.shadow.material","flags=%08x,%08x,%08x blend=%.4f alphaScale=%.4f alphaBias=%.4f textureScale=%.4f ramps=%.4f,%.4f motion=%.0f lighting=%.4f,%.4f",words[76],words[77],words[78],values[7],values[19],values[32],values[33],values[2],values[3],values[14],values[0],values[1]);
             ctx->Unmap(state.diagnostic.Get(),0);state.diagnosticPending=false;}}
         const auto now=GetTickCount64();if(!state.diagnosticPending&&now-state.diagnosticTime>1000){D3D11_BOX box{0,0,0,md.ByteWidth,1,1};ctx->CopySubresourceRegion(state.diagnostic.Get(),0,0,0,0,material.Get(),0,&box);state.diagnosticTime=now;state.diagnosticPending=true;}
+        }
+    }
+    if(!state.current.vertices||!state.published.vertices){
+        D3D11_BUFFER_DESC vb{};vb.ByteWidth=Capacity*Stride;vb.BindFlags=D3D11_BIND_STREAM_OUTPUT|D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_SHADER_RESOURCE;vb.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+        if((!state.current.vertices&&FAILED(state.device->CreateBuffer(&vb,nullptr,&state.current.vertices)))||
+           (!state.published.vertices&&FAILED(state.device->CreateBuffer(&vb,nullptr,&state.published.vertices)))){
+            MvmDebugLog_LinefAlways("environment.particle.shadow","vertex buffers failed");return false;
+        }
     }
     auto& batch=state.current.batches[state.current.batchCount];
     ctx->PSGetShaderResources(8,1,&batch.sheet);for(UINT i=0;i<2;++i)ctx->PSGetSamplers(i,1,&batch.samplers[i]);
     D3D11_SHADER_RESOURCE_VIEW_DESC texture{};if(batch.sheet)batch.sheet->GetDesc(&texture);
     if(!batch.sheet||!batch.samplers[0]||texture.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D)return false;
-    batch.materialIndex=md.ByteWidth==512?1:0;if(!batch.materials[batch.materialIndex])return false;
+    batch.materialIndex=md.ByteWidth==512?1:0;
+    if(!batch.materials[batch.materialIndex]){
+        D3D11_BUFFER_DESC mb{};mb.ByteWidth=batch.materialIndex?512:320;mb.Usage=D3D11_USAGE_DEFAULT;mb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        if(FAILED(state.device->CreateBuffer(&mb,nullptr,&batch.materials[batch.materialIndex])))return false;
+    }
     bytes=sizeof(ID3D11GeometryShader*);if(FAILED(::Filmmaker::GetOwnedInterface(::Filmmaker::RawOwner(vs),CaptureTag,&bytes,(void**)gs.GetAddressOf()))||!gs)return false;
     ctx->CopyResource(batch.materials[batch.materialIndex].Get(),material.Get());batch.first=state.current.count;batch.count=vertices*instances;
     ctx->GSGetConstantBuffers(0,1,&state.previousConstants);auto buffer=view.Get();ctx->GSSetConstantBuffers(0,1,&buffer);ctx->GSSetShader(gs.Get(),nullptr,0);

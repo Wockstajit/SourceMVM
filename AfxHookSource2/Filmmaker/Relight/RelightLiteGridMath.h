@@ -76,7 +76,19 @@ inline LiteGridLayout MakeLiteGridLayout(Vec3 low,Vec3 high) {
 
 // The directions every probe looks along: an even spiral over the sphere. Every probe uses the
 // same set, so neighbouring probes differ only by what they see and the grid has no noise.
+inline const std::array<Vec3,LiteGridDirections>& LiteGridDirectionsTable() {
+    static const auto table=[]{
+        std::array<Vec3,LiteGridDirections> out{};
+        for(unsigned i=0;i<LiteGridDirections;++i){
+            const float z=1-(2*i+1.f)/LiteGridDirections,r=std::sqrt((std::max)(0.f,1-z*z)),turn=i*2.39996323f;
+            out[i]={r*std::cos(turn),r*std::sin(turn),z};
+        }
+        return out;
+    }();
+    return table;
+}
 inline Vec3 LiteGridDirection(unsigned i) {
+    if(i<LiteGridDirections)return LiteGridDirectionsTable()[i];
     const float z=1-(2*i+1.f)/LiteGridDirections,r=std::sqrt((std::max)(0.f,1-z*z)),turn=i*2.39996323f;
     return {r*std::cos(turn),r*std::sin(turn),z};
 }
@@ -86,9 +98,22 @@ inline float LiteBandWeight(unsigned band,Vec3 d) {
     const float c=band%3==0?d.x:band%3==1?d.y:d.z;
     return (std::max)(0.f,band<3?c:-c);
 }
+inline const std::array<std::array<float,6>,LiteGridDirections>& LiteBandWeightsTable() {
+    static const auto table=[]{
+        std::array<std::array<float,6>,LiteGridDirections> out{};
+        const auto& dirs=LiteGridDirectionsTable();
+        for(unsigned i=0;i<LiteGridDirections;++i)for(unsigned b=0;b<6;++b)out[i][b]=LiteBandWeight(b,dirs[i]);
+        return out;
+    }();
+    return table;
+}
 inline std::array<float,6> LiteBandNorms() {
-    std::array<float,6> norms{};
-    for(unsigned i=0;i<LiteGridDirections;++i)for(unsigned b=0;b<6;++b)norms[b]+=LiteBandWeight(b,LiteGridDirection(i));
+    static const auto norms=[]{
+        std::array<float,6> out{};
+        const auto& weights=LiteBandWeightsTable();
+        for(unsigned i=0;i<LiteGridDirections;++i)for(unsigned b=0;b<6;++b)out[b]+=weights[i][b];
+        return out;
+    }();
     return norms;
 }
 // The sky a direction sees: the traced volume's own horizon falloff (SkyRadiance, RelightProbeGiShaders.h).
@@ -267,10 +292,11 @@ struct LiteGridBake {
     std::vector<float> sky;        // cells * 6: per-band share of the sky
     std::vector<Vec3> sun;         // cells * 6: per-band albedo of what is seen, by how squarely the sun is on it
     std::vector<Vec3> lamps;       // cells * 6: per-band lamp light the seen surfaces send back
+    std::vector<Vec3> sceneLamps;  // cells * 6 (optional): scene-object lamps independent of map intensity
     std::vector<uint8_t> inside;   // 1: the probe mostly sees the backs of surfaces (it is in a wall)
     void Resize(const LiteGridLayout& l) {
         layout=l;const size_t n=l.Cells();
-        hits.assign(n*LiteGridDirections,{});sky.assign(n*6,0);sun.assign(n*6,{});lamps.assign(n*6,{});inside.assign(n,0);
+        hits.assign(n*LiteGridDirections,{});sky.assign(n*6,0);sun.assign(n*6,{});lamps.assign(n*6,{});sceneLamps.clear();inside.assign(n,0);
     }
 };
 inline Vec3 LiteGridProbe(const LiteGridLayout& layout,size_t cell) {
@@ -280,15 +306,19 @@ inline Vec3 LiteGridProbe(const LiteGridLayout& layout,size_t cell) {
 // First rays: what each probe direction sees, and the sky's share of each band.
 inline void LiteGridTrace(const LiteRayMesh& mesh,LiteGridBake& bake,size_t first,size_t last) {
     const auto norms=LiteBandNorms();
+    const auto& dirs=LiteGridDirectionsTable();
+    const auto& weights=LiteBandWeightsTable();
     for(size_t cell=first;cell<last;++cell){
         const Vec3 p=LiteGridProbe(bake.layout,cell);unsigned backs=0;
         float sky[6]{};
         for(unsigned i=0;i<LiteGridDirections;++i){
-            const Vec3 d=LiteGridDirection(i);LiteRayHit hit;auto& out=bake.hits[cell*LiteGridDirections+i];
+            const Vec3 d=dirs[i];LiteRayHit hit;auto& out=bake.hits[cell*LiteGridDirections+i];
             out={};
             if(!LiteRay(mesh,p,d,LiteGridRayRange,&hit)){
                 const float falloff=LiteSkyFalloff(d);
-                for(unsigned b=0;b<6;++b)sky[b]+=LiteBandWeight(b,d)*falloff;
+                const auto& w=weights[i];
+                const unsigned bx=d.x>=0?0u:3u,by=d.y>=0?1u:4u,bz=d.z>=0?2u:5u;
+                sky[bx]+=w[bx]*falloff;sky[by]+=w[by]*falloff;sky[bz]+=w[bz]*falloff;
                 continue;
             }
             const uint32_t word=mesh.albedo&&hit.triangle<mesh.albedo->size()?(*mesh.albedo)[hit.triangle]:0u;
@@ -311,12 +341,14 @@ inline Vec3 Tint(Vec3 light,Vec3 albedo) {return {light.x*albedo.x,light.y*albed
 // `fallback` is the albedo of a surface whose colour is not known.
 inline void LiteGridSun(const LiteRayMesh& mesh,LiteGridBake& bake,Vec3 towardSun,Vec3 fallback,size_t first,size_t last) {
     const auto norms=LiteBandNorms();
+    const auto& dirs=LiteGridDirectionsTable();
+    const auto& weights=LiteBandWeightsTable();
     for(size_t cell=first;cell<last;++cell){
         const Vec3 p=LiteGridProbe(bake.layout,cell);Vec3 sun[6]{};
         for(unsigned i=0;i<LiteGridDirections;++i){
             const auto& hit=bake.hits[cell*LiteGridDirections+i];
             if(!LiteHitLit(hit.kind))continue;
-            const Vec3 d=LiteGridDirection(i);Vec3 n=hit.Normal();
+            const Vec3 d=dirs[i];Vec3 n=hit.Normal();
             float facing=Dot(n,towardSun),share=1;
             // The sun on the far face of cloth: the shadow ray leaves from that face.
             if(hit.kind==LiteHitCloth&&facing<0){facing=-facing;n=n*-1.f;share=GiClothPass;}
@@ -324,21 +356,25 @@ inline void LiteGridSun(const LiteRayMesh& mesh,LiteGridBake& bake,Vec3 towardSu
             const Vec3 q=p+d*hit.Distance()+n*LiteGridSurfaceOffset;
             if(LiteRay(mesh,q,towardSun,LiteGridSunRange,nullptr))continue;
             const Vec3 sent=hit.Albedo(fallback)*(facing*share);
-            for(unsigned b=0;b<6;++b)sun[b]=sun[b]+sent*LiteBandWeight(b,d);
+            const auto& w=weights[i];
+            const unsigned bx=d.x>=0?0u:3u,by=d.y>=0?1u:4u,bz=d.z>=0?2u:5u;
+            sun[bx]=sun[bx]+sent*w[bx];sun[by]=sun[by]+sent*w[by];sun[bz]=sun[bz]+sent*w[bz];
         }
         for(unsigned b=0;b<6;++b)bake.sun[cell*6+b]=sun[b]*(1/norms[b]);
     }
 }
 // Lamps: per band, the lamp light the seen surfaces send back, one shadow ray per lamp in reach.
-inline void LiteGridLamps(const LiteRayMesh& mesh,LiteGridBake& bake,const std::vector<LiteLamp>& lamps,
-                          const LiteLampBins& bins,Vec3 fallback,size_t first,size_t last) {
+inline void LiteGridLampsInto(const LiteRayMesh& mesh,const LiteGridBake& bake,const std::vector<LiteLamp>& lamps,
+                              const LiteLampBins& bins,Vec3 fallback,size_t first,size_t last,std::vector<Vec3>& out) {
     const auto norms=LiteBandNorms();
+    const auto& dirs=LiteGridDirectionsTable();
+    const auto& weights=LiteBandWeightsTable();
     for(size_t cell=first;cell<last;++cell){
         const Vec3 p=LiteGridProbe(bake.layout,cell);Vec3 sum[6]{};
         for(unsigned i=0;i<LiteGridDirections&&!lamps.empty();++i){
             const auto& hit=bake.hits[cell*LiteGridDirections+i];
             if(!LiteHitLit(hit.kind))continue;
-            const Vec3 d=LiteGridDirection(i);Vec3 light{};
+            const Vec3 d=dirs[i];Vec3 light{};
             // Cloth takes the lamps on its far face as well.
             for(unsigned face=0;face<(hit.kind==LiteHitCloth?2u:1u);++face){
                 const Vec3 n=hit.Normal()*(face?-1.f:1.f);const float share=face?GiClothPass:1.f;
@@ -355,10 +391,16 @@ inline void LiteGridLamps(const LiteRayMesh& mesh,LiteGridBake& bake,const std::
                 }
             }
             light=Tint(light,hit.Albedo(fallback));
-            for(unsigned b=0;b<6;++b)sum[b]=sum[b]+light*LiteBandWeight(b,d);
+            const auto& w=weights[i];
+            const unsigned bx=d.x>=0?0u:3u,by=d.y>=0?1u:4u,bz=d.z>=0?2u:5u;
+            sum[bx]=sum[bx]+light*w[bx];sum[by]=sum[by]+light*w[by];sum[bz]=sum[bz]+light*w[bz];
         }
-        for(unsigned b=0;b<6;++b)bake.lamps[cell*6+b]=sum[b]*(1/norms[b]);
+        for(unsigned b=0;b<6;++b)out[cell*6+b]=sum[b]*(1/norms[b]);
     }
+}
+inline void LiteGridLamps(const LiteRayMesh& mesh,LiteGridBake& bake,const std::vector<LiteLamp>& lamps,
+                          const LiteLampBins& bins,Vec3 fallback,size_t first,size_t last) {
+    LiteGridLampsInto(mesh,bake,lamps,bins,fallback,first,last,bake.lamps);
 }
 
 // A probe inside a wall holds nothing true, and the lit programs blend it into the surfaces
@@ -396,6 +438,8 @@ struct LiteGridColours {
     Vec3 albedo{.55f,.55f,.55f}; // of a surface whose colour is not known
     // Strength of what surfaces send back: from the lamps, from the sun, and from the grid itself.
     float lampBounce=1,sunBounce=1,feedback=1;
+    // Multiplier applied to map-lamp bounce (scene.intensity); sceneObject non-fixture lamps stay unscaled.
+    float mapLampScale=1;
 };
 // The strengths that put the grid's picture nearest the traced one: at six Inferno views by day
 // (sun at 35 degrees) and four at night its mean level was within about 15% of it (2026-11-13).
@@ -404,38 +448,59 @@ struct LiteGridColours {
 // same light in other ways (coarse voxels, rays that stop at 320 units), so these are a match to
 // its picture, not a statement about the light. `bounce` is the user's dial (litebounce).
 inline constexpr float LiteGridLampBounce=1.3f,LiteGridSunBounce=.45f,LiteGridFeedback=.5f;
-inline LiteGridColours MakeLiteGridColours(Vec3 sky,Vec3 sun,Vec3 albedo,float bounce) {
+inline LiteGridColours MakeLiteGridColours(Vec3 sky,Vec3 sun,Vec3 albedo,float bounce,float mapLampScale=1.f) {
     bounce=(std::max)(0.f,bounce);
-    return {sky,sun,albedo,LiteGridLampBounce*bounce,LiteGridSunBounce*bounce,LiteGridFeedback*bounce};
+    return {sky,sun,albedo,LiteGridLampBounce*bounce,LiteGridSunBounce*bounce,LiteGridFeedback*bounce,(std::max)(0.f,mapLampScale)};
 }
 // Light the grid already holds comes back off the surfaces each probe sees: the second bounce and,
 // outdoors, the sky-lit ground. Read from the nearest probe on the surface's own side.
 inline constexpr unsigned LiteGridFeedbackPasses=2;
+inline void LiteGridComposeFirstRange(const LiteGridBake& bake,const LiteGridColours& c,std::vector<Vec3>& first,
+                                      size_t firstCell,size_t lastCell) {
+    const float lampScale=c.lampBounce*c.mapLampScale;
+    const bool hasScene=!bake.sceneLamps.empty();
+    const size_t begin=firstCell*6,end=lastCell*6;
+    for(size_t i=begin;i<end;++i){
+        Vec3 v=c.sky*bake.sky[i]+bake.lamps[i]*lampScale+Tint(bake.sun[i],c.sun)*c.sunBounce;
+        if(hasScene)v=v+bake.sceneLamps[i]*c.lampBounce;
+        first[i]=v;
+    }
+}
+inline void LiteGridComposeFeedbackRange(const LiteGridBake& bake,const LiteGridColours& c,const std::vector<Vec3>& first,
+                                         const std::vector<Vec3>& bands,std::vector<Vec3>& next,float reach,
+                                         size_t firstCell,size_t lastCell) {
+    const auto norms=LiteBandNorms();
+    const auto& dirs=LiteGridDirectionsTable();
+    const auto& weights=LiteBandWeightsTable();
+    for(size_t cell=firstCell;cell<lastCell;++cell){
+        if(bake.inside[cell]){for(unsigned b=0;b<6;++b)next[cell*6+b]={};continue;}
+        const Vec3 p=LiteGridProbe(bake.layout,cell);Vec3 sum[6]{};
+        for(unsigned i=0;i<LiteGridDirections;++i){
+            const auto& hit=bake.hits[cell*LiteGridDirections+i];
+            if(!LiteHitLit(hit.kind))continue;
+            const Vec3 d=dirs[i],n=hit.Normal();
+            const size_t at=bake.layout.Nearest(p+d*hit.Distance()+n*reach);
+            AmbientCube cube;for(unsigned b=0;b<6;++b)cube[b]=bands[at*6+b];
+            const Vec3 sent=Tint(DecodeAmbientCube(cube,n),hit.Albedo(c.albedo))*c.feedback;
+            const auto& w=weights[i];
+            const unsigned bx=d.x>=0?0u:3u,by=d.y>=0?1u:4u,bz=d.z>=0?2u:5u;
+            sum[bx]=sum[bx]+sent*w[bx];sum[by]=sum[by]+sent*w[by];sum[bz]=sum[bz]+sent*w[bz];
+        }
+        for(unsigned b=0;b<6;++b)next[cell*6+b]=first[cell*6+b]+sum[b]*(1/norms[b]);
+    }
+}
 // Puts the layers together into the six bands of every probe: sky, then what surfaces send back
 // from the lamps and the sun, then that light bounced again.
 inline std::vector<Vec3> LiteGridCompose(const LiteGridBake& bake,const LiteGridColours& c) {
-    const size_t cells=bake.layout.Cells();const auto norms=LiteBandNorms();
+    const size_t cells=bake.layout.Cells();
     std::vector<Vec3> first(cells*6);
-    for(size_t i=0;i<cells*6;++i)first[i]=c.sky*bake.sky[i]+bake.lamps[i]*c.lampBounce+Tint(bake.sun[i],c.sun)*c.sunBounce;
+    LiteGridComposeFirstRange(bake,c,first,0,cells);
     LiteGridFillInside(bake.layout,first,bake.inside);
     auto bands=first;
+    std::vector<Vec3> next(cells*6);
     const float reach=(std::min)({bake.layout.Cell().x,bake.layout.Cell().y,bake.layout.Cell().z})*.5f;
     for(unsigned pass=0;pass<LiteGridFeedbackPasses;++pass){
-        std::vector<Vec3> next(cells*6);
-        for(size_t cell=0;cell<cells;++cell){
-            if(bake.inside[cell])continue;
-            const Vec3 p=LiteGridProbe(bake.layout,cell);Vec3 sum[6]{};
-            for(unsigned i=0;i<LiteGridDirections;++i){
-                const auto& hit=bake.hits[cell*LiteGridDirections+i];
-                if(!LiteHitLit(hit.kind))continue;
-                const Vec3 d=LiteGridDirection(i),n=hit.Normal();
-                const size_t at=bake.layout.Nearest(p+d*hit.Distance()+n*reach);
-                AmbientCube cube;for(unsigned b=0;b<6;++b)cube[b]=bands[at*6+b];
-                const Vec3 sent=Tint(DecodeAmbientCube(cube,n),hit.Albedo(c.albedo))*c.feedback;
-                for(unsigned b=0;b<6;++b)sum[b]=sum[b]+sent*LiteBandWeight(b,d);
-            }
-            for(unsigned b=0;b<6;++b)next[cell*6+b]=first[cell*6+b]+sum[b]*(1/norms[b]);
-        }
+        LiteGridComposeFeedbackRange(bake,c,first,bands,next,reach,0,cells);
         LiteGridFillInside(bake.layout,next,bake.inside);
         bands.swap(next);
     }
@@ -448,13 +513,19 @@ inline uint16_t LiteHalf(float value) {
     if(exponent<=0)return 0; // below the smallest normal half: black
     return uint16_t((exponent<<10)|((bits>>13)&1023));
 }
+inline void LiteGridTexelsRange(const LiteGridLayout& layout,const std::vector<Vec3>& bands,std::vector<uint16_t>& texels,
+                                size_t firstCell,size_t lastCell) {
+    const size_t cells=layout.Cells();
+    constexpr uint16_t kHalfOne=0x3c00u;
+    for(unsigned b=0;b<6;++b)for(size_t cell=firstCell;cell<lastCell;++cell){
+        const auto& v=bands[cell*6+b];auto* out=&texels[(b*cells+cell)*4];
+        out[0]=LiteHalf(v.x);out[1]=LiteHalf(v.y);out[2]=LiteHalf(v.z);out[3]=kHalfOne;
+    }
+}
 // The volume the lit programs read: nx by ny by nz*6, band b in slices [b*nz, (b+1)*nz), RGBA16F.
 inline std::vector<uint16_t> LiteGridTexels(const LiteGridLayout& layout,const std::vector<Vec3>& bands) {
     const size_t cells=layout.Cells();std::vector<uint16_t> texels(cells*6*4);
-    for(unsigned b=0;b<6;++b)for(size_t cell=0;cell<cells;++cell){
-        const auto& v=bands[cell*6+b];auto* out=&texels[(b*cells+cell)*4];
-        out[0]=LiteHalf(v.x);out[1]=LiteHalf(v.y);out[2]=LiteHalf(v.z);out[3]=LiteHalf(1);
-    }
+    LiteGridTexelsRange(layout,bands,texels,0,cells);
     return texels;
 }
 }

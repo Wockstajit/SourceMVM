@@ -456,6 +456,7 @@ DemoWorldSwapResult SwapDemoWorld(std::istream& in, std::ostream& out, const Dem
 		const bool inspectPacket = base == kPacket && (result.worlds == 0 || (result.skyboxes == 0 && packetsSinceWorld < 64));
 		if (base == kPacket && result.worlds > 0) ++packetsSinceWorld;
 		bool replaced = false;
+		// Every full packet: a seek restores from whichever one is nearest, so none may still name the old world.
 		if (base == kFileHeader || inspectPacket || base == kSignonPacket || base == kFullPacket || base == kSpawnGroups || base == kRecovery) {
 			const uint8_t* p = payload.data();
 			size_t n = payload.size();

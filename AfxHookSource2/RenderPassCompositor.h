@@ -38,6 +38,10 @@ struct ComposeParams {
 
 void BeginDevice(ID3D11Device* device);
 void EndDevice();
+// Render thread only: immediately frees all full-resolution transient surfaces (color/depth/normal
+// copies, clean colour copy, output surface, cached MSAA depth SRV) while keeping lightweight
+// shaders and states ready for the next use. Also triggered automatically after an idle grace period.
+void ReleaseTransientSurfaces();
 
 // The scene colour of the current render from before the lens post pass (depth of field, flare):
 // Key, Depth and Normal passes and the Gun Only reference are built from it, so the lens reaches

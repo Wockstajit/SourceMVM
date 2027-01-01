@@ -48,10 +48,17 @@ struct ShellState {
 	// Transient (not saved)
 	char search[160] = {};
 	bool focusSearch = false;
+	int timelineKeys = 0;                    // the keys the timeline takes this frame (UiTimeline.h TimelineTakesKey)
+	std::string pendingGroup;                // target group id queued by NavigateTo(); resolved & cleared by Shell::Frame
+	int pendingGroupFrames = 0;              // TTL (max 3 frames) so stale/missing ids auto-expire cleanly
 
 	unsigned revision = 0;                   // bumped by every change worth saving
 	void Touch() { ++revision; }
 };
+
+// Resets Viewfinder/Live floating card placements, Studio/Viewfinder splitter sizes (-1 sentinel),
+// and Studio/Viewfinder panel collapse flags back to defaults.
+void ResetLayout(ShellState& st);
 
 class Shell {
 public:
@@ -76,12 +83,15 @@ private:
 	void Live(PanelCtx& c);
 	// The floating cards Viewfinder and Live share. TimelineCard returns its rect; ownOnly draws only a
 	// section's own timeline (an empty rect at the screen's bottom when the section has none).
-	// InspectorCards draws the inspector card and its list flyout, ending above `bottom`.
+	// InspectorCards draws the inspector card and its list flyout between `topY` and `bottom`,
+	// nudging any stale saved card placement clear of `avoidBar` (when not actively dragged).
 	Rect TimelineCard(PanelCtx& c, Section* sec, bool ownOnly);
-	void InspectorCards(PanelCtx& c, Section* sec, float bottom, const Shortcut* keys, int nKeys);
+	void InspectorCards(PanelCtx& c, Section* sec, float topY, float bottom, const Rect& avoidBar, const Shortcut* keys, int nKeys);
 	// The parts both layouts share.
 	void Search(PanelCtx& c, const Rect& field, const char* hint);
 	void DisplayPopup(PanelCtx& c, const Rect& anchor);
+	void PresetsPopup(PanelCtx& c, const Rect& anchor);
+	void ResetAllPopup(PanelCtx& c, const Rect& anchor);
 	void Keys(PanelCtx& c);
 	void DrawHuds(PanelCtx& c);
 
@@ -95,6 +105,17 @@ private:
 	float m_listH = 0.0f;
 	float m_deckH = 0.0f;         // the test layout's takes card body
 	int m_searchPick = 0;
+	bool m_searchTyping = false;  // the search field had the keyboard last frame
+	bool m_openPresets = false;   // deferred open of Config presets popup (e.g. from Ctrl+K search)
+	bool m_openResetAll = false;  // deferred open of Reset All confirmation popup (e.g. from Ctrl+K search)
+	Workspace m_beforeRender = Workspace::Camera; // where Esc goes back to from Render
+	// Viewfinder status card width memory per section, so changing text does not oscillate width.
+	std::string m_statusFor;
+	float m_statusMax = 0.0f;     // 1080p px
+	// The config presets popup: the name being typed, and the preset whose Load or Delete waits for a yes.
+	char m_presetName[49] = {};
+	std::string m_presetAsk;
+	bool m_presetAskDelete = false;
 };
 
 } // namespace Ui

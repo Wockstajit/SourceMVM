@@ -32,17 +32,18 @@ bool RangeBlocked(const RenderModel& r, int mode) {
 	return false;
 }
 
-const char* RangeBlockReason(int mode) {
-	if (mode == 2) return TF("Camera Path needs 2+ camera keys. Place them with {0}.", "K");
+const char* RangeBlockReason(const PanelCtx& c, int mode) {
+	if (mode == 2) return TF("Camera Path needs 2+ camera keys. Place them with {0}.", c.m.hud.movie.keyPlace.c_str());
 	if (mode == 3) return T("Segment needs a camera key selected that has a NEXT key.");
 	return nullptr;
 }
 
 // Why a camera source cannot be used right now; nullptr when it can.
-const char* CameraBlockReason(const RenderModel& r, const Local& local, int source) {
+const char* CameraBlockReason(const PanelCtx& c, const Local& local, int source) {
+	const RenderModel& r = c.m.render;
 	const bool spectated = r.avail.spectating || local.everSpectated;
 	if ((source == 1 || source == 2) && !spectated) return T("Needs a spectated player \xE2\x80\x94 click one in the preview.");
-	if (source == 4 && r.avail.pathKeys < 2) return TF("Needs 2+ camera keys. Place them with {0}.", "K");
+	if (source == 4 && r.avail.pathKeys < 2) return TF("Needs 2+ camera keys. Place them with {0}.", c.m.hud.movie.keyPlace.c_str());
 	if (source == 5 && !r.avail.followReady)
 		return T("No follow camera placed yet \xE2\x80\x94 set one up in Camera > Follow.");
 	return nullptr;
@@ -83,15 +84,13 @@ void SetSpan(PanelCtx& c, const JobView& job, int a, int b) {
 }
 
 // The span the current mode resolves to, compact: IN and LAST FRAME side by side, each with its
-// one-tick nudges; the length and tick count on one line; the span on the whole demo with the
-// playhead as a thin bar.
-void SpanCard(PanelCtx& c, Column& col, const JobView& job) {
+// one-tick nudges (>=24px hit height); the length and tick count on one tabular line; the span on
+// the whole demo with the playhead as a thin bar.
+void SpanCard(PanelCtx& c, Column& col, const JobView& job, int mode) {
 	const RenderModel& r = c.m.render;
 	const double tickRate = c.m.demo.tickRate > 0.0 ? c.m.demo.tickRate : 64.0;
-	const Rect card = col.Row(92.0f);
-	const float rad = S(Surf().controlRadius);
-	DL()->AddRectFilled(card.min, card.max, Wash(0x08), rad);
-	DL()->AddRect(card.min, card.max, Wash(0x14), rad, 0, 1.0f);
+	const Rect card = col.Row(98.0f);
+	SurfaceBox(DL(), card, S(Surf().cardRadius));
 
 	const float pad = S(10.0f);
 	const float x0 = card.min.x + pad;
@@ -100,10 +99,8 @@ void SpanCard(PanelCtx& c, Column& col, const JobView& job) {
 	const ImU32 ink = job.ticksOk ? Ink::Strong : Ink::Faint;
 	const char* dash = "\xE2\x80\x94";
 
-	// One-tick steps: a flag on the timeline covers about 45 ticks per pixel on a 20 minute demo, so
-	// the last few ticks are set here. Each step sends the whole span, so it works from whatever mode
-	// resolved it, and switches to Custom.
-	const float bw = S(26.0f), bh = S(20.0f), gap = S(3.0f);
+	// One-tick steps (>=24px height per WCAG 2.5.8).
+	const float bw = S(26.0f), bh = S(24.0f), gap = S(3.0f);
 	float y = card.min.y + pad;
 	struct Side { const char* caption; const char* value; float x; bool in; const char* tipLess; const char* tipMore; };
 	const Side sides[2] = {
@@ -114,10 +111,16 @@ void SpanCard(PanelCtx& c, Column& col, const JobView& job) {
 	for (const Side& sd : sides) {
 		const float right = sd.x + half - (sd.in ? S(8.0f) : 0.0f);
 		const Rect line(sd.x, y, right, y + bh);
-		Caption(DL(), ImVec2(sd.x, line.Center().y - LineH(FontRole::Tiny) * 0.5f), Ink::Faint, sd.caption, 1.3f, FontRole::Tiny);
-		const float vx = sd.x + CaptionWidth(sd.caption, 1.3f, FontRole::Tiny) + S(6.0f);
 		const float bx = right - bw * 2.0f - gap;
-		TextIn(DL(), FontRole::BodyStrong, Rect(vx, line.min.y, bx - S(4.0f), line.max.y), ink, sd.value, 0.0f);
+		// The tick is what matters: a long caption is cut so the number never runs under the buttons.
+		char capBuf[64];
+		const char* cap = sd.caption;
+		const float capW = CaptionWidth(cap, 1.3f, FontRole::Tiny);
+		const float room = bx - S(4.0f) - TextSize(FontRole::Num, sd.value).x - S(6.0f) - sd.x;
+		if (capW > room) cap = Ellipsize(FontRole::Tiny, cap, room * TextSize(FontRole::Tiny, cap).x / capW, capBuf, sizeof(capBuf));
+		Caption(DL(), ImVec2(sd.x, line.Center().y - LineH(FontRole::Tiny) * 0.5f), Ink::Faint, cap, 1.3f, FontRole::Tiny);
+		const float vx = sd.x + CaptionWidth(cap, 1.3f, FontRole::Tiny) + S(6.0f);
+		TabularTextIn(DL(), FontRole::Num, Rect(vx, line.min.y, bx - S(4.0f), line.max.y), ink, sd.value, 0.0f);
 		ImGui::PushID(sd.in ? "in" : "out");
 		for (int k = 0; k < 2; ++k) {
 			const int d = k == 0 ? -1 : 1;
@@ -133,18 +136,17 @@ void SpanCard(PanelCtx& c, Column& col, const JobView& job) {
 	y += bh + S(8.0f);
 	const char* length = job.ticksOk ? ClockTicks(job.ticks, tickRate) : dash;
 	const char* ticks = job.ticksOk ? Digits(job.ticks) : dash;
-	TextIn(DL(), FontRole::Small, Rect(x0, y, x0 + inner, y + LineH(FontRole::Small)), Ink::Muted,
+	TextIn(DL(), FontRole::NumSmall, Rect(x0, y, x0 + inner, y + LineH(FontRole::NumSmall)), Ink::Muted,
 		TF("{0} long \xC2\xB7 {1} ticks at {2}", length, ticks, std::to_string((int)std::lround(tickRate)).c_str()), 0.0f);
 
-	// The span on the whole demo, with the playhead. Read only: the span moves with the buttons above,
-	// or the In and Out flags on the timeline.
-	y += LineH(FontRole::Small) + S(8.0f);
+	// The span on the whole demo, with the playhead. Hover explains the active range mode + Out exclusion.
+	y += LineH(FontRole::NumSmall) + S(8.0f);
 	const int lo = r.demoStart >= 0 ? r.demoStart : 0;
 	const int now = c.m.demo.tick;
 	const int hi = r.demoEnd > lo ? r.demoEnd : std::max(std::max(job.endExcl, now), lo + 1);
 	const float th = S(6.0f);
 	const Rect track(x0, y, x0 + inner, y + th);
-	DL()->AddRectFilled(track.min, track.max, Wash(0x0f), S(2.0f));
+	DL()->AddRectFilled(track.min, track.max, Surf().track, S(2.0f));
 	const float span = (float)(hi - lo > 0 ? hi - lo : 1);
 	auto at = [&](int t) { return track.min.x + std::clamp(((float)(t - lo)) / span, 0.0f, 1.0f) * track.W(); };
 	if (job.ticksOk) {
@@ -154,6 +156,8 @@ void SpanCard(PanelCtx& c, Column& col, const JobView& job) {
 	}
 	const float hx = at(now);
 	DL()->AddRectFilled(ImVec2(hx - S(1.0f), track.min.y - S(3.0f)), ImVec2(hx + S(1.0f), track.max.y + S(3.0f)), Ink::Warn);
+	if (ImGui::IsMouseHoveringRect(ImVec2(track.min.x, y - S(14.0f)), ImVec2(track.max.x, track.max.y + S(6.0f))))
+		ImGui::SetTooltip("%s %s", RangeTip(mode), T("The Out frame is excluded. Change the span from the playhead bar below."));
 }
 
 } // namespace
@@ -163,37 +167,38 @@ void SpanCard(PanelCtx& c, Column& col, const JobView& job) {
 void JobGroup(PanelCtx& c, Column& col, const JobView& job) {
 	const RenderModel& r = c.m.render;
 	if (!Group(c, col, "render.job", T("JOB"), true, job.status.c_str())) return;
-	// Two to a row, so the summary reads at a glance instead of scrolling: a caption over a one-line
-	// value. A value too long for its half shows in full on hover. The folder gets the whole width.
-	struct Cell { const char* caption; const char* value; ImU32 ink; };
+	// Two to a row, so the summary reads at a glance: numeric cells use FontRole::Num (tabular figures).
+	struct Cell { const char* caption; const char* value; ImU32 ink; bool num; };
 	const Cell cells[6] = {
-		{ T("Range"), job.range.c_str(), job.rangeBad ? Ink::Danger : Ink::Strong },
-		{ T("Length"), job.length.c_str(), Ink::Strong },
-		{ T("Frames"), job.framesText.c_str(), Ink::Strong },
-		{ T("Camera"), job.camera.c_str(), Ink::Strong },
-		{ T("Passes"), job.passes.c_str(), job.passesBad ? Ink::Danger : Ink::Strong },
-		{ T("Output"), job.format.c_str(), job.formatBad ? Ink::Danger : Ink::Strong },
+		{ T("Range"), job.range.c_str(), job.rangeBad ? Ink::Danger : Ink::Strong, true },
+		{ T("Length"), job.length.c_str(), Ink::Strong, true },
+		{ T("Frames"), job.framesText.c_str(), Ink::Strong, true },
+		{ T("Camera"), job.camera.c_str(), Ink::Strong, false },
+		{ T("Passes"), job.passes.c_str(), job.passesBad ? Ink::Danger : Ink::Strong, false },
+		{ T("Output"), job.format.c_str(), job.formatBad ? Ink::Danger : Ink::Strong, false },
 	};
 	const float lh = FontDrawSize(FontRole::BodyStrong) * 1.25f;
 	for (int i = 0; i < 6; i += 2) {
-		const Rect r = col.Take(14.0f + lh / Scale() + 2.0f);
-		const float gap = S(12.0f), hw = (r.W() - gap) * 0.5f;
+		const Rect row = col.Take(14.0f + lh / Scale() + 2.0f);
+		const float gap = S(12.0f), hw = (row.W() - gap) * 0.5f;
 		for (int k = 0; k < 2; ++k) {
 			const Cell& cell = cells[i + k];
-			const Rect half(r.min.x + (float)k * (hw + gap), r.min.y, r.min.x + (float)k * (hw + gap) + hw, r.max.y);
+			const FontRole role = cell.num ? FontRole::Num : FontRole::BodyStrong;
+			const Rect half(row.min.x + (float)k * (hw + gap), row.min.y, row.min.x + (float)k * (hw + gap) + hw, row.max.y);
 			Caption(DL(), half.min, Ink::Faint, cell.caption, 1.3f, FontRole::Tiny);
 			char buf[256];
-			const char* shown = Ellipsize(FontRole::BodyStrong, cell.value, hw, buf, sizeof(buf));
-			Text(DL(), FontRole::BodyStrong, ImVec2(half.min.x, half.min.y + S(14.0f)), cell.ink, shown);
+			const char* shown = Ellipsize(role, cell.value, hw, buf, sizeof(buf));
+			Text(DL(), role, ImVec2(half.min.x, half.min.y + S(14.0f)), cell.ink, shown);
 			if (shown != cell.value && std::strcmp(shown, cell.value) != 0 && ImGui::IsMouseHoveringRect(half.min, half.max))
 				ImGui::SetTooltip("%s", cell.value);
 		}
 		col.Gap(Metric::RowGap);
 	}
-	Readout(col, T("Folder"), job.folder.c_str(), job.folderBad ? Ink::Danger : Ink::Strong, true);
+	PathReadoutRow(col, "job.folder", T("Folder"), r.out.folder,
+		job.folderBad ? Ink::Danger : (job.folderMissingDir ? Ink::Warn : Ink::Strong), r.openPath, !job.folderInvalid);
 	if (r.jobActive) {
 		const float done = r.prog.framesTotal > 0 ? (float)r.prog.framesDone / (float)r.prog.framesTotal : (float)r.prog.percent / 100.0f;
-		ProgressRow(col, done, Fmt("%d%%", r.prog.percent));
+		Filmmaker::Ui::ProgressBarRow(col, done, Fmt("%d%%", r.prog.percent), PrimaryAccent().base);
 	}
 }
 
@@ -231,20 +236,24 @@ void RangeGroup(PanelCtx& c, Column& col, Local& local, const JobView& job) {
 			c.act.Run("mirv_filmmaker settings ui render.range %d", pick);
 		}
 	}
-	if (local.blockedRange >= 0) NoteRow(col, RangeBlockReason(local.blockedRange), Ink::Warn);
+	if (local.blockedRange >= 0) {
+		const bool needsPath = local.blockedRange == 2 || local.blockedRange == 3;
+		if (NoticeBanner("rng.blk", col, NoticeTone::Warn, RangeBlockReason(c, local.blockedRange), nullptr,
+			needsPath ? T("Path") : nullptr, ButtonKind::Plain) && needsPath)
+			NavigateTo(c, "camera.path");
+	}
 
-	SpanCard(c, col, job);
+	SpanCard(c, col, job, mode);
 	if (!job.ticksOk) {
 		const char* why = mode == 4 ? T("No In / Out set. Move the playhead and use Set In and Set Out below.")
 			: mode == 0 ? T("Demo bounds unavailable.")
 			: mode == 1 ? T("No round markers on the timeline yet.")
-			: (RangeBlockReason(mode) ? RangeBlockReason(mode) : T("Nothing to render in this range."));
+			: (RangeBlockReason(c, mode) ? RangeBlockReason(c, mode) : T("Nothing to render in this range."));
 		NoteRow(col, why, Ink::Danger);
 	}
-	NoteRow(col, Fmt("%s %s", RangeTip(mode), T("The Out frame is excluded. Change the span from the playhead bar below.")), Ink::Muted);
 
-	// The playhead and the three actions that act on it.
-	Readout(col, T("PLAYHEAD"), Digits(c.m.demo.tick), Ink::Warn);
+	// The playhead (tabular digits) and the three actions that act on it.
+	Readout(col, T("PLAYHEAD"), Digits(c.m.demo.tick), Ink::Warn, false, true);
 	const Rect row = col.Row(Surf().controlH);
 	const float gap = S(6.0f);
 	const float w = (row.W() - gap * 2.0f) / 3.0f;
@@ -279,7 +288,7 @@ void CameraGroup(PanelCtx& c, Column& col, Local& local) {
 	if (!Group(c, col, "render.camera", T("CAMERA"), true, CameraLabel(source))) return;
 
 	for (int i = 0; i < kCameraSources; ++i) {
-		const char* why = CameraBlockReason(r, local, i);
+		const char* why = CameraBlockReason(c, local, i);
 		ImGui::PushID(i);
 		if (RadioRow("source", col, CameraLabel(i), CameraSub(r, i, why != nullptr), i == source, why != nullptr)) {
 			if (why) {
@@ -293,8 +302,15 @@ void CameraGroup(PanelCtx& c, Column& col, Local& local) {
 		ImGui::PopID();
 	}
 	if (local.blockedCamera >= 0) {
-		const char* why = CameraBlockReason(r, local, local.blockedCamera);
-		if (why) NoteRow(col, why, Ink::Warn);
+		const char* why = CameraBlockReason(c, local, local.blockedCamera);
+		if (why) {
+			const char* jumpLabel = local.blockedCamera == 4 ? T("Path")
+				: (local.blockedCamera == 5 ? T("Follow") : nullptr);
+			const char* jumpKey = local.blockedCamera == 4 ? "camera.path"
+				: (local.blockedCamera == 5 ? "camera.follow" : nullptr);
+			if (NoticeBanner("cam.blk", col, NoticeTone::Warn, why, nullptr, jumpLabel, ButtonKind::Plain) && jumpKey)
+				NavigateTo(c, jumpKey);
+		}
 	}
 
 	// Camera Path's own setting, drawn always and live only while it is the source.

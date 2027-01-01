@@ -13,7 +13,7 @@
 namespace Filmmaker::AltEnvironment::Copies {
 
 // The engine's spelling of a path matches ours (separators and case aside).
-bool SameFile(std::wstring a, std::wstring b);
+bool SameFile(const std::wstring& a, const std::wstring& b);
 
 std::wstring SlotPath(const std::wstring& original, int slot, bool forSave);
 // The slot a new copy is written to: the one the engine is not playing.

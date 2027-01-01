@@ -24,6 +24,7 @@
 
 #include <set>
 #include <algorithm>
+#include <cstdio>
 #include <vector>
 
 // TODO: move panorama stuff out after addresses.cpp is done
@@ -156,49 +157,58 @@ PlayerInfo getSpectatedPlayer()
 	auto cameraOrigin = g_CurrentGameCamera.origin;
 	auto cameraAngles = g_CurrentGameCamera.angles;
 
-    int highestIndex = GetHighestEntityIndex();
-	for(int i = 0; i < highestIndex + 1; i++)
-	{
-        if(auto ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,i))
+	auto checkPawn = [&](CEntityInstance* ent) -> bool {
+		if(!ent || !ent->IsPlayerPawn()) return false;
+
+		float entityOrigin[3];
+		ent->GetRenderEyeOrigin(entityOrigin);
+		float entityAngles[3];
+		ent->GetRenderEyeAngles(entityAngles);
+
+		const double d0 = std::abs(std::abs(entityOrigin[0]) - std::abs(cameraOrigin[0]));
+		const double d1 = std::abs(std::abs(entityOrigin[1]) - std::abs(cameraOrigin[1]));
+		const double d2 = std::abs(std::abs(entityOrigin[2]) - std::abs(cameraOrigin[2]));
+		const double d3 = std::abs(std::abs(entityAngles[0]) - std::abs(cameraAngles[0]));
+		const double d4 = std::abs(std::abs(entityAngles[1]) - std::abs(cameraAngles[1]));
+		const double d5 = std::abs(std::abs(entityAngles[2]) - std::abs(cameraAngles[2]));
+
+		if (d0 > 0.2f || d1 > 0.2f || d2 > 0.2f || d3 > 0.2f || d4 > 0.2f || d5 > 0.2f)
+			return false;
+
+		auto controllerIndex = ent->GetPlayerControllerHandle().GetEntryIndex();
+		if (-1 == controllerIndex) return false;
+
+		auto playerController = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,controllerIndex);
+		if (!playerController) return false;
+
+		auto xuid = *(uint64_t*)((u_char*)(playerController) + g_clientDllOffsets.CBasePlayerController.m_steamID);
+		auto name = (char*)((u_char*)(playerController) + g_clientDllOffsets.CBasePlayerController.m_iszPlayerName);
+
+		if (0 == xuid) advancedfx::Warning("Error: could not find xuid for entity %i\n", controllerIndex);
+		if (nullptr == name || 0 == strlen(name)) advancedfx::Warning("Error: could not find name for entity %i\n", controllerIndex);
+
+		result.name = name;
+		result.xuid = xuid;
+		result.userId = controllerIndex - 1;
+		result.playerController = (u_char*)(playerController);
+		// speckey is not really needed here
+		return true;
+	};
+
+	if (AfxEntityRegistry_Ready()) {
+		for (const AfxTrackedEntity& te : AfxEntityRegistry_PlayerPawns()) {
+			if (checkPawn(AfxResolveTrackedEntity(te)))
+				break;
+		}
+	} else {
+		int highestIndex = GetHighestEntityIndex();
+		for(int i = 0; i < highestIndex + 1; i++)
 		{
-			if(!ent->IsPlayerPawn()) continue;
-
-			float entityOrigin[3];
-			ent->GetRenderEyeOrigin(entityOrigin);
-			float entityAngles[3];
-			ent->GetRenderEyeAngles(entityAngles);
-
-			std::vector<double> deltaList = {
-				std::abs(std::abs(entityOrigin[0]) - std::abs(cameraOrigin[0])),
-				std::abs(std::abs(entityOrigin[1]) - std::abs(cameraOrigin[1])),
-				std::abs(std::abs(entityOrigin[2]) - std::abs(cameraOrigin[2])),
-				std::abs(std::abs(entityAngles[0]) - std::abs(cameraAngles[0])),
-				std::abs(std::abs(entityAngles[1]) - std::abs(cameraAngles[1])),
-				std::abs(std::abs(entityAngles[2]) - std::abs(cameraAngles[2]))
-			};
-
-			if (
-				deltaList[0] > 0.2f || deltaList[1] > 0.2f || deltaList[2] > 0.2f ||
-				deltaList[3] > 0.2f || deltaList[4] > 0.2f || deltaList[5] > 0.2f
-			) continue;
-
-			auto controllerIndex = ent->GetPlayerControllerHandle().GetEntryIndex();
-			if (-1 == controllerIndex) continue;
-
-			auto playerController = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,controllerIndex);
-
-			auto xuid = *(uint64_t*)((u_char*)(playerController) + g_clientDllOffsets.CBasePlayerController.m_steamID);
-			auto name = (char*)((u_char*)(playerController) + g_clientDllOffsets.CBasePlayerController.m_iszPlayerName);
-
-            if (0 == xuid) advancedfx::Warning("Error: could not find xuid for entity %i\n", controllerIndex);
-            if (nullptr == name || 0 == strlen(name)) advancedfx::Warning("Error: could not find name for entity %i\n", controllerIndex);
-
-			result.name = name;
-			result.xuid = xuid;
-			result.userId = controllerIndex - 1;
-			result.playerController = (u_char*)(playerController);
-			// speckey is not really needed here
-			break;
+			if(auto ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,i))
+			{
+				if (checkPawn(ent))
+					break;
+			}
 		}
 	}
 
@@ -211,6 +221,97 @@ PlayerInfo getSpectatedPlayer()
 	return result;
 };
 
+namespace {
+
+int CollectSortedControllers(CEntityInstance** outEnts, int* outIndices, int maxOut) {
+	int count = 0;
+	if (AfxEntityRegistry_Ready()) {
+		for (const AfxTrackedEntity& te : AfxEntityRegistry_PlayerControllers()) {
+			if (count >= maxOut) break;
+			if (CEntityInstance* ent = AfxResolveTrackedEntity(te); ent && ent->IsPlayerController()) {
+				int pos = count++;
+				while (pos > 0 && outIndices[pos - 1] > te.index) {
+					outIndices[pos] = outIndices[pos - 1];
+					outEnts[pos] = outEnts[pos - 1];
+					--pos;
+				}
+				outIndices[pos] = te.index;
+				outEnts[pos] = ent;
+			}
+		}
+	} else {
+		int highestIndex = GetHighestEntityIndex();
+		for (int i = 0; i <= highestIndex && count < maxOut; ++i) {
+			if (auto ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, i)) {
+				if (!ent->IsPlayerController()) continue;
+				outIndices[count] = i;
+				outEnts[count] = ent;
+				++count;
+			}
+		}
+	}
+	return count;
+}
+
+uint64_t ReadControllerXuidDirect(int entindex) {
+	if (entindex < 0 || entindex > GetHighestEntityIndex())
+		return 0;
+	auto ent = AfxGetEntityFromIndexSafe(entindex);
+	if (!ent || !ent->IsPlayerController())
+		return 0;
+	auto teamNumber = *(int*)((u_char*)(ent) + g_clientDllOffsets.C_BaseEntity.m_iTeamNum);
+	if (0 == teamNumber || 1 == teamNumber)
+		return 0;
+	return *(uint64_t*)((u_char*)(ent) + g_clientDllOffsets.CBasePlayerController.m_steamID);
+}
+
+bool FindControllerBySpecKey(int targetSpecKey, int* outControllerIndex, uint64_t* outXuid) {
+	CEntityInstance* ents[64];
+	int indices[64];
+	const int count = CollectSortedControllers(ents, indices, 64);
+	int slotCT = 0;
+	int slotT = 0;
+	for (int k = 0; k < count; ++k) {
+		CEntityInstance* ent = ents[k];
+		auto teamNumber = *(int*)((u_char*)(ent) + g_clientDllOffsets.C_BaseEntity.m_iTeamNum);
+		if (0 == teamNumber || 1 == teamNumber) continue;
+		int slot = 0;
+		if (3 == teamNumber) {
+			slot = 1 + slotCT;
+			++slotCT;
+		} else if (2 == teamNumber) {
+			slot = 6 + slotT;
+			++slotT;
+		}
+		slot = slot % 10;
+		if (slot == targetSpecKey) {
+			if (outControllerIndex) *outControllerIndex = indices[k];
+			if (outXuid) *outXuid = *(uint64_t*)((u_char*)(ent) + g_clientDllOffsets.CBasePlayerController.m_steamID);
+			return true;
+		}
+	}
+	return false;
+}
+
+bool FindControllerByXuid(uint64_t targetXuid, int* outControllerIndex) {
+	CEntityInstance* ents[64];
+	int indices[64];
+	const int count = CollectSortedControllers(ents, indices, 64);
+	for (int k = 0; k < count; ++k) {
+		CEntityInstance* ent = ents[k];
+		auto teamNumber = *(int*)((u_char*)(ent) + g_clientDllOffsets.C_BaseEntity.m_iTeamNum);
+		if (0 == teamNumber || 1 == teamNumber) continue;
+		auto xuid = *(uint64_t*)((u_char*)(ent) + g_clientDllOffsets.CBasePlayerController.m_steamID);
+		if (xuid == targetXuid) {
+			if (outControllerIndex) *outControllerIndex = indices[k];
+			return true;
+		}
+	}
+	return false;
+}
+
+} // namespace
+
 PlayerInfo getPlayerInfoFromControllerIndex(int entindex)
 {
 	PlayerInfo result = {0,0,0,0,0};
@@ -221,79 +322,49 @@ PlayerInfo getPlayerInfoFromControllerIndex(int entindex)
 	int slotT = 0;
 
 	bool swapPlayerSide = false;
-	// apparently in CS2 CT is always on the left side, so we don't have to check for swap
-	// but in case they change it in future we can probably check for gamephase like below
+	CEntityInstance* ents[64];
+	int indices[64];
+	const int count = CollectSortedControllers(ents, indices, 64);
 
-    int highestIndex = GetHighestEntityIndex();
-
-	// find gamerules, maybe we can save it since it's pointer
-    // for(int i = 0; i < highestIndex + 1; i++)
-	// {
-    //     if(auto ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,i))
-	// 	{
-	// 		if (0 != strcmp("cs_gamerules", ent->GetClassName())) continue;
-
-	// 		auto gameRules = *(u_char**)((u_char*)(ent) + CS2::C_CSGameRulesProxy::m_pGameRules);
-
-	// 		auto gamePhase = *(int*)((gameRules) + CS2::C_CSGameRules::m_gamePhase);
-	// 		auto overtimes = *(int*)((gameRules) + CS2::C_CSGameRules::m_nOvertimePlaying);
-
-	// 		advancedfx::Message("gamePhase: %i\n", gamePhase);
-	// 		advancedfx::Message("overtimes: %i\n", overtimes); // have to check if overtimes are affecting this or not
-
-	// 		if(3 == gamePhase) swapPlayerSide = true;
-
-	// 		// gamePhase:
-	// 		// 	2 = "first"
-	// 		// 	3 = "second"
-	// 		// 	4 = "halftime"
-	// 		// 	5 = "postgame
-
-	// 		break;
-	// 	}
-	// }
-
-    for(int i = 0; i < highestIndex + 1; i++)
+	for (int k = 0; k < count; ++k)
 	{
-        if(auto ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,i))
+		CEntityInstance* ent = ents[k];
+		const int i = indices[k];
+
+		auto teamNumber = *(int*)((u_char*)(ent) + g_clientDllOffsets.C_BaseEntity.m_iTeamNum);
+		if (0 == teamNumber || 1 == teamNumber) continue;
+
+		int slot = 0;
+		if (3 == teamNumber) // CT
 		{
-			if(!ent->IsPlayerController()) continue;
+			slot = 1 + slotCT;
+			if (swapPlayerSide) slot += 5;
+			++slotCT;
+		} 
+		else if (2 == teamNumber) // T
+		{
+			slot = 1 + slotT;
+			if (!swapPlayerSide) slot += 5;
+			++slotT;
+		}
+		slot = slot % 10;
 
-			auto teamNumber = *(int*)((u_char*)(ent) + g_clientDllOffsets.C_BaseEntity.m_iTeamNum);
-			if (0 == teamNumber || 1 == teamNumber) continue;
+		if(i != entindex) continue;
 
-			int slot = 0;
-			if (3 == teamNumber) // CT
-			{
-				slot = 1 + slotCT;
-				if (swapPlayerSide) slot += 5;
-				++slotCT;
-			} 
-			else if (2 == teamNumber) // T
-			{
-				slot = 1 + slotT;
-				if (!swapPlayerSide) slot += 5;
-				++slotT;
-			}
-			slot = slot % 10;
+		auto xuid = *(uint64_t*)((u_char*)(ent) + g_clientDllOffsets.CBasePlayerController.m_steamID);
+		auto name = (char*)((u_char*)(ent) + g_clientDllOffsets.CBasePlayerController.m_iszPlayerName);
 
-			if(i != entindex) continue;
+		if (0 == xuid) advancedfx::Warning("Error: could not find xuid for entity %i\n", i);
+		if (nullptr == name || 0 == strlen(name)) advancedfx::Warning("Error: could not find name for entity %i\n", i);
 
-			auto xuid = *(uint64_t*)((u_char*)(ent) + g_clientDllOffsets.CBasePlayerController.m_steamID);
-			auto name = (char*)((u_char*)(ent) + g_clientDllOffsets.CBasePlayerController.m_iszPlayerName);
+		result.name = name;
+		result.xuid = xuid;
+		result.playerController = (u_char*)(ent);
+		result.userId = i - 1;
+		result.specKey = slot;
 
-            if (0 == xuid) advancedfx::Warning("Error: could not find xuid for entity %i\n", i);
-            if (nullptr == name || 0 == strlen(name)) advancedfx::Warning("Error: could not find name for entity %i\n", i);
-
-			result.name = name;
-			result.xuid = xuid;
-			result.playerController = (u_char*)(ent);
-			result.userId = i - 1;
-			result.specKey = slot;
-
-			if (i == entindex) break;
-        }
-    }
+		break;
+	}
 
 	return result;
 }
@@ -358,7 +429,7 @@ bool DeathMsgId::EqualsUserId(int userId)
 			break;
 
 		case Id_Xuid:
-			return getPlayerInfoFromControllerIndex(userId + 1).xuid == Id.xuid;
+			return ReadControllerXuidDirect(userId + 1) == Id.xuid;
 			break;
 	}
 
@@ -371,31 +442,17 @@ int DeathMsgId::ResolveToUserId()
 	{
 	case Id_Key:
 		{
-			int highestIndex = GetHighestEntityIndex();
-			for(int i = 0; i < highestIndex + 1; i++)
-			{
-				if(auto ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,i))
-				{
-					if(!ent->IsPlayerController()) continue;
-					auto player = getPlayerInfoFromControllerIndex(i);
-					if (player.specKey == Id.specKey) return i - 1;
-				}
-			}
+			int ctrlIdx = -1;
+			if (FindControllerBySpecKey(Id.specKey, &ctrlIdx, nullptr))
+				return ctrlIdx - 1;
 		}
 		return 0;
 	case Id_Xuid:
 		{
-			int highestIndex = GetHighestEntityIndex();
-			for(int i = 0; i < highestIndex + 1; i++)
-			{
-				if(auto ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,i))
-				{
-					if(!ent->IsPlayerController()) continue;
-					auto player = getPlayerInfoFromControllerIndex(i);
-					if (player.xuid == Id.xuid) return i - 1;
-				}
-			}
-		}			
+			int ctrlIdx = -1;
+			if (FindControllerByXuid(Id.xuid, &ctrlIdx))
+				return ctrlIdx - 1;
+		}
 		return 0;
 	}
 
@@ -550,7 +607,9 @@ struct myPanoramaWrapper {
 			if (!spawnTimeString || strlen(spawnTimeString) == 0) continue;
 
 			setAttributeString(panel, lifeTimeSymbol, "0.001");
-			setAttributeString(panel, spawnTimeSymbol, std::to_string(g_CurrentGameCamera.time - 1).c_str());
+			char timeBuf[32];
+			std::snprintf(timeBuf, sizeof(timeBuf), "%f", g_CurrentGameCamera.time - 1);
+			setAttributeString(panel, spawnTimeSymbol, timeBuf);
 			result = true;
 		}
 
@@ -606,38 +665,41 @@ struct myPanoramaWrapper {
 
 	}
 
-	std::vector<u_char*> findChildrenInLayoutFileByClassName(u_char* parentPanel, const char* classNameToFind) {
-		std::vector<u_char*> res;
-		if (!parentPanel) return res;
+	void findChildrenInLayoutFileByClassNameInto(u_char* parentPanel, const char* classNameToFind, std::vector<u_char*>& res) {
+		if (!parentPanel) return;
 
 		const auto children = parentPanel + CS2::PanoramaUIPanel::children;
-		if (!children) return res;
+		if (!children) return;
+		const int count = *(int*)children;
+		auto** list = ((u_char***)children)[1];
+		if (count <= 0 || !list) return;
 
-		for (int i = 0; i < *(int*)children; ++i) {
-			const auto panel = ((u_char***)children)[1][i];
+		for (int i = 0; i < count; ++i) {
+			const auto panel = list[i];
+			if (!panel) continue;
 			auto panel2D = *(CPanel2D**)(panel + 0x8);
 			if (!panel2D) continue;
 
 			auto panelClassName = panel2D->getClassName();
 
-			if (strcmp(panelClassName, classNameToFind) == 0) {
+			if (panelClassName && strcmp(panelClassName, classNameToFind) == 0) {
 				res.emplace_back(panel);
 			};
 		}
 
-		for (int i = 0; i < *(int*)children; ++i) {
-			const auto panel = ((u_char***)children)[1][i];
-			const auto panelFlags = (u_char)(panel + CS2::PanoramaUIPanel::panelFlags);
+		for (int i = 0; i < count; ++i) {
+			const auto panel = list[i];
+			if (!panel) continue;
+			const auto panelFlags = *(const u_char*)(panel + CS2::PanoramaUIPanel::panelFlags);
 			if ((panelFlags & CS2::PanoramaUIPanel::k_EPanelFlag_HasOwnLayoutFile) == 0) {
-				auto found = findChildrenInLayoutFileByClassName(panel, classNameToFind);
-				if (!found.empty()) {
-					for (auto i : found) {
-						res.emplace_back(i);
-					}
-				}
+				findChildrenInLayoutFileByClassNameInto(panel, classNameToFind, res);
 			}
 		}
+	}
 
+	std::vector<u_char*> findChildrenInLayoutFileByClassName(u_char* parentPanel, const char* classNameToFind) {
+		std::vector<u_char*> res;
+		findChildrenInLayoutFileByClassNameInto(parentPanel, classNameToFind, res);
 		return res;
 	}
 
@@ -646,9 +708,13 @@ struct myPanoramaWrapper {
 
 		const auto children = parentPanel + CS2::PanoramaUIPanel::children;
 		if (!children) return nullptr;
+		const int count = *(int*)children;
+		auto** list = ((u_char***)children)[1];
+		if (count <= 0 || !list) return nullptr;
 
-		for (int i = 0; i < *(int*)children; ++i) {
-			const auto panel = ((u_char***)children)[1][i];
+		for (int i = 0; i < count; ++i) {
+			const auto panel = list[i];
+			if (!panel) continue;
 			const auto panelId = *(char**)(panel + CS2::PanoramaUIPanel::panelId);
 			if (!panelId) continue;
 			if (strcmp(panelId, idToFind) == 0) {
@@ -656,9 +722,10 @@ struct myPanoramaWrapper {
 			};
 		}
 
-		for (int i = 0; i < *(int*)children; ++i) {
-			const auto panel = ((u_char***)children)[1][i];
-			const auto panelFlags = (u_char)(panel + CS2::PanoramaUIPanel::panelFlags);
+		for (int i = 0; i < count; ++i) {
+			const auto panel = list[i];
+			if (!panel) continue;
+			const auto panelFlags = *(const u_char*)(panel + CS2::PanoramaUIPanel::panelFlags);
 			if ((panelFlags & CS2::PanoramaUIPanel::k_EPanelFlag_HasOwnLayoutFile) == 0) {
 				if (const auto found = findChildInLayoutFile(panel, idToFind)) {
 					return found;
@@ -725,6 +792,54 @@ CON_COMMAND(__mirv_panorama_print_children, "") {
 typedef unsigned int (__fastcall *g_Original_hashString_t)(const char* string, unsigned int length, unsigned int lengthXorSeed);
 g_Original_hashString_t g_Original_hashString = nullptr;
 
+namespace {
+
+SOURCESDK::CS2::CKV3MemberName MakeDeathMsgKeySymbol(const char* string) {
+	size_t len = strlen(string);
+	unsigned int hash = g_Original_hashString(string, (unsigned int)len, (unsigned int)len ^ 0x31415926);
+	return SOURCESDK::CS2::CKV3MemberName((int)hash, -1, string);
+}
+
+struct DeathMsgKeySymbols {
+	SOURCESDK::CS2::CKV3MemberName attacker;
+	SOURCESDK::CS2::CKV3MemberName userid;
+	SOURCESDK::CS2::CKV3MemberName assister;
+	SOURCESDK::CS2::CKV3MemberName weapon;
+	SOURCESDK::CS2::CKV3MemberName assistedflash;
+	SOURCESDK::CS2::CKV3MemberName headshot;
+	SOURCESDK::CS2::CKV3MemberName penetrated;
+	SOURCESDK::CS2::CKV3MemberName dominated;
+	SOURCESDK::CS2::CKV3MemberName revenge;
+	SOURCESDK::CS2::CKV3MemberName wipe;
+	SOURCESDK::CS2::CKV3MemberName noscope;
+	SOURCESDK::CS2::CKV3MemberName thrusmoke;
+	SOURCESDK::CS2::CKV3MemberName attackerblind;
+	SOURCESDK::CS2::CKV3MemberName attackerinair;
+
+	DeathMsgKeySymbols()
+		: attacker(MakeDeathMsgKeySymbol("attacker"))
+		, userid(MakeDeathMsgKeySymbol("userid"))
+		, assister(MakeDeathMsgKeySymbol("assister"))
+		, weapon(MakeDeathMsgKeySymbol("weapon"))
+		, assistedflash(MakeDeathMsgKeySymbol("assistedflash"))
+		, headshot(MakeDeathMsgKeySymbol("headshot"))
+		, penetrated(MakeDeathMsgKeySymbol("penetrated"))
+		, dominated(MakeDeathMsgKeySymbol("dominated"))
+		, revenge(MakeDeathMsgKeySymbol("revenge"))
+		, wipe(MakeDeathMsgKeySymbol("wipe"))
+		, noscope(MakeDeathMsgKeySymbol("noscope"))
+		, thrusmoke(MakeDeathMsgKeySymbol("thrusmoke"))
+		, attackerblind(MakeDeathMsgKeySymbol("attackerblind"))
+		, attackerinair(MakeDeathMsgKeySymbol("attackerinair"))
+	{}
+};
+
+const DeathMsgKeySymbols& GetDeathMsgKeySymbols() {
+	static const DeathMsgKeySymbols s_keys;
+	return s_keys;
+}
+
+} // namespace
 
 class MyDeathMsgGameEventWrapper : public SOURCESDK::CS2::IGameEvent, public MyDeathMsgGameEventWrapperBase
 {
@@ -733,17 +848,11 @@ public:
 	: m_Event(event) { }
 
 	SOURCESDK::CS2::CKV3MemberName hashString(const char * string) {
-		size_t len = strlen(string);
-		unsigned int hash = g_Original_hashString(string, (unsigned int)len, (unsigned int)len ^ 0x31415926);
-		return SOURCESDK::CS2::CKV3MemberName((int)hash, -1, string);
-	}
-
-	bool IsHashStringEqual(const char * a, const SOURCESDK::CS2::CKV3MemberName & b) {
-		return IsHashEqual(hashString(a),b);
+		return MakeDeathMsgKeySymbol(string);
 	}
 
 private:
-	bool IsHashEqual(const SOURCESDK::CS2::CKV3MemberName & a, const SOURCESDK::CS2::CKV3MemberName & b) {
+	static bool IsHashEqual(const SOURCESDK::CS2::CKV3MemberName & a, const SOURCESDK::CS2::CKV3MemberName & b) {
 		return a.GetHashCode() == b.GetHashCode();
 	}
 
@@ -768,17 +877,17 @@ public:
 		return m_Event->GetBool(keySymbol);
 	}
 	virtual int GetInt( const SOURCESDK::CS2::GameEventKeySymbol_t &keySymbol) {
-
-		if (assistedflash.use && IsHashStringEqual("assistedflash", keySymbol)) return assistedflash.value;
-		if (headshot.use && IsHashStringEqual("headshot", keySymbol)) return headshot.value;
-		if (penetrated.use && IsHashStringEqual("penetrated", keySymbol)) return penetrated.value;
-		if (dominated.use && IsHashStringEqual("dominated", keySymbol)) return dominated.value;
-		if (revenge.use && IsHashStringEqual("revenge", keySymbol)) return revenge.value;
-		if (wipe.use && IsHashStringEqual("wipe", keySymbol)) return wipe.value;
-		if (noscope.use && IsHashStringEqual("noscope", keySymbol)) return noscope.value;
-		if (thrusmoke.use && IsHashStringEqual("thrusmoke", keySymbol)) return thrusmoke.value;
-		if (attackerblind.use && IsHashStringEqual("attackerblind", keySymbol)) return attackerblind.value;
-		if (attackerinair.use && IsHashStringEqual("attackerinair", keySymbol)) return attackerinair.value;
+		const DeathMsgKeySymbols& k = GetDeathMsgKeySymbols();
+		if (assistedflash.use && IsHashEqual(k.assistedflash, keySymbol)) return assistedflash.value;
+		if (headshot.use && IsHashEqual(k.headshot, keySymbol)) return headshot.value;
+		if (penetrated.use && IsHashEqual(k.penetrated, keySymbol)) return penetrated.value;
+		if (dominated.use && IsHashEqual(k.dominated, keySymbol)) return dominated.value;
+		if (revenge.use && IsHashEqual(k.revenge, keySymbol)) return revenge.value;
+		if (wipe.use && IsHashEqual(k.wipe, keySymbol)) return wipe.value;
+		if (noscope.use && IsHashEqual(k.noscope, keySymbol)) return noscope.value;
+		if (thrusmoke.use && IsHashEqual(k.thrusmoke, keySymbol)) return thrusmoke.value;
+		if (attackerblind.use && IsHashEqual(k.attackerblind, keySymbol)) return attackerblind.value;
+		if (attackerinair.use && IsHashEqual(k.attackerinair, keySymbol)) return attackerinair.value;
 		
 		return m_Event->GetInt(keySymbol);
 	}
@@ -789,7 +898,7 @@ public:
 		return m_Event->GetFloat(keySymbol);
 	}
 	virtual const char *GetString( const SOURCESDK::CS2::GameEventKeySymbol_t &keySymbol) {
-		if (weapon.use && IsHashStringEqual("weapon", keySymbol)) return weapon.value;
+		if (weapon.use && IsHashEqual(GetDeathMsgKeySymbols().weapon, keySymbol)) return weapon.value;
 		return m_Event->GetString(keySymbol);
 	}
 	virtual void *GetPtr( const SOURCESDK::CS2::GameEventKeySymbol_t &keySymbol ) {
@@ -805,10 +914,10 @@ public:
 		return m_Event->GetEntityIndex(keySymbol);
 	}
 	virtual SOURCESDK::CS2::CPlayerSlot GetPlayerSlot( const SOURCESDK::CS2::GameEventKeySymbol_t &keySymbol ) {
-
-		if (attacker.newId.use && IsHashStringEqual("attacker", keySymbol)) return SOURCESDK::CS2::CPlayerSlot(attacker.newId.value.ResolveToUserId());
-		if (victim.newId.use && IsHashStringEqual("userid", keySymbol)) return SOURCESDK::CS2::CPlayerSlot(victim.newId.value.ResolveToUserId());
-		if (assister.newId.use && IsHashStringEqual("assister", keySymbol)) return SOURCESDK::CS2::CPlayerSlot(assister.newId.value.ResolveToUserId());
+		const DeathMsgKeySymbols& k = GetDeathMsgKeySymbols();
+		if (attacker.newId.use && IsHashEqual(k.attacker, keySymbol)) return SOURCESDK::CS2::CPlayerSlot(attacker.newId.value.ResolveToUserId());
+		if (victim.newId.use && IsHashEqual(k.userid, keySymbol)) return SOURCESDK::CS2::CPlayerSlot(victim.newId.value.ResolveToUserId());
+		if (assister.newId.use && IsHashEqual(k.assister, keySymbol)) return SOURCESDK::CS2::CPlayerSlot(assister.newId.value.ResolveToUserId());
 
 		return m_Event->GetPlayerSlot(keySymbol);
 	}
@@ -880,6 +989,9 @@ typedef uint64_t (__fastcall *g_Original_getLocalSteamId_t)(void* param_1);
 g_Original_getLocalSteamId_t g_Original_getLocalSteamId = nullptr;
 
 uint64_t __fastcall getLocalSteamId(void* param_1) {
+	if (nullptr == g_MirvDeathMsgGlobals.activeWrapper && !g_MirvDeathMsgGlobals.useHighlightId)
+		return g_Original_getLocalSteamId(param_1);
+
 	uint64_t result = 0;
 	MyDeathMsgPlayerEntry entry;
 	bool use = false;
@@ -913,31 +1025,18 @@ uint64_t __fastcall getLocalSteamId(void* param_1) {
 	switch (entry.newId.value.Mode) {
 		case DeathMsgId::Id_Key:
 		{
-			int highestIndex = GetHighestEntityIndex();	
-			for(int i = 0; i < highestIndex + 1; i++)
-			{
-				if(auto ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,i))
-				{
-					if(!ent->IsPlayerController()) continue;
-					auto player = getPlayerInfoFromControllerIndex(i);	
-					if (player.specKey == entry.newId.value.Id.specKey)
-					{
-						result = player.xuid != 0 ? player.xuid : result;
-						break;
-					}
-					
-				}
-			}
+			uint64_t xuid = 0;
+			if (FindControllerBySpecKey(entry.newId.value.Id.specKey, nullptr, &xuid) && xuid != 0)
+				result = xuid;
 		}
-
 		break;
 		case DeathMsgId::Id_Xuid:
 			result = entry.newId.value.Id.xuid != 0 ? entry.newId.value.Id.xuid : result;
 		break;
 		case DeathMsgId::Id_UserId:
 		{
-			auto player = getPlayerInfoFromControllerIndex(entry.newId.value.Id.userId + 1);
-			result = player.xuid != 0 ? player.xuid : result;
+			const uint64_t xuid = ReadControllerXuidDirect(entry.newId.value.Id.userId + 1);
+			result = xuid != 0 ? xuid : result;
 		}
 		break;
 	};
@@ -951,6 +1050,13 @@ typedef void (__fastcall *g_Original_handlePlayerDeath_t)(u_char* param_1, SOURC
 g_Original_handlePlayerDeath_t g_Original_handlePlayerDeath = nullptr;
 
 void __fastcall handleDeathnotice(u_char* hudDeathNotice, SOURCESDK::CS2::IGameEvent* gameEvent) {
+	if (g_MirvDeathMsgGlobals.Filter.empty()
+		&& !g_MirvDeathMsgGlobals.useHighlightId
+		&& !g_MirvDeathMsgGlobals.Lifetime.use
+		&& !g_MirvDeathMsgGlobals.LifetimeMod.use
+		&& !g_MirvDeathMsgGlobals.Settings.Debug) {
+		return g_Original_handlePlayerDeath(hudDeathNotice, gameEvent);
+	}
 
 	if (!AFXADDR_GET(cs2_deathmsg_lifetime_offset) || !AFXADDR_GET(cs2_deathmsg_lifetimemod_offset)) {
 		advancedfx::Warning("AFXERROR: deathmsg offsets not installed.\n");
@@ -962,22 +1068,23 @@ void __fastcall handleDeathnotice(u_char* hudDeathNotice, SOURCESDK::CS2::IGameE
 
 	float orgDeathNoticeLifetime, orgDeathNoticeLocalPlayerLifetimeMod;
 
+	const DeathMsgKeySymbols& keys = GetDeathMsgKeySymbols();
 	MyDeathMsgGameEventWrapper myWrapper(gameEvent);
 
 	auto pDeathNoticeLifetime = (float*)(hudDeathNotice + lifetimeOffset);
 	auto pDeathNoticeLocalPlayerLifetimeMod = (float*)(hudDeathNotice + lifetimeModOffset);
 
-	auto uidAttacker = (int)(int16_t)gameEvent->GetInt(myWrapper.hashString("attacker"));
-	auto uidVictim = (int)(int16_t)gameEvent->GetInt(myWrapper.hashString("userid"));
-	auto uidAssister = (int)(int16_t)gameEvent->GetInt(myWrapper.hashString("assister"));
+	auto uidAttacker = (int)(int16_t)gameEvent->GetInt(keys.attacker);
+	auto uidVictim = (int)(int16_t)gameEvent->GetInt(keys.userid);
+	auto uidAssister = (int)(int16_t)gameEvent->GetInt(keys.assister);
 
 	myWrapper.attacker.newId.value.Id.userId = uidAttacker;
 	myWrapper.victim.newId.value.Id.userId = uidVictim;
 	myWrapper.assister.newId.value.Id.userId = uidAssister;
 
-	auto attackerController = gameEvent->GetPlayerController(myWrapper.hashString("attacker"));
-	auto victimController = gameEvent->GetPlayerController(myWrapper.hashString("userid"));
-	auto assisterController = gameEvent->GetPlayerController(myWrapper.hashString("assister"));
+	auto attackerController = gameEvent->GetPlayerController(keys.attacker);
+	auto victimController = gameEvent->GetPlayerController(keys.userid);
+	auto assisterController = gameEvent->GetPlayerController(keys.assister);
 
 	if (g_MirvDeathMsgGlobals.Settings.Debug)
 	{
@@ -993,7 +1100,7 @@ void __fastcall handleDeathnotice(u_char* hudDeathNotice, SOURCESDK::CS2::IGameE
 				"assisterUserId",
 			},
 			{
-				gameEvent->GetString(myWrapper.hashString("weapon")),
+				gameEvent->GetString(keys.weapon),
 
 				nullptr != attackerController ? (char*)((u_char*)attackerController + g_clientDllOffsets.CBasePlayerController.m_iszPlayerName) : "null",
 				std::to_string(uidAttacker),
@@ -1068,9 +1175,9 @@ void __fastcall handleDeathnotice(u_char* hudDeathNotice, SOURCESDK::CS2::IGameE
 		{
 			myWrapper.ApplyDeathMsgFilterEntry(e);
 
-			uidAttacker = myWrapper.GetInt(myWrapper.hashString("attacker"));
-			uidVictim = myWrapper.GetInt(myWrapper.hashString("userid"));
-			uidAssister = myWrapper.GetInt(myWrapper.hashString("assister"));
+			uidAttacker = myWrapper.GetInt(keys.attacker);
+			uidVictim = myWrapper.GetInt(keys.userid);
+			uidAssister = myWrapper.GetInt(keys.assister);
 
 			if (e.lastRule) break;
 		}
@@ -1615,30 +1722,45 @@ void deathMsgId_PrintHelp_Console(const char * cmd)
 
 void deathMsgPlayers_PrintHelp_Console()
 {
-    int highestIndex = GetHighestEntityIndex();
-
 	std::vector<std::vector<std::string>> rows = {
 		{"name", "userid", "xuid", "speckey"}, {}
 	};
 
-    for(int i = 0; i < highestIndex + 1; i++) {
-        if(auto ent = (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList,i)) {
-			if(!ent->IsPlayerController()) continue;
+	CEntityInstance* ents[64];
+	int indices[64];
+	const int count = CollectSortedControllers(ents, indices, 64);
+	int slotCT = 0;
+	int slotT = 0;
 
-			auto teamNumber = *(int*)((u_char*)(ent) + g_clientDllOffsets.C_BaseEntity.m_iTeamNum);
-			if (0 == teamNumber || 1 == teamNumber) continue;
+	for (int k = 0; k < count; ++k) {
+		CEntityInstance* ent = ents[k];
+		const int i = indices[k];
 
-			// I know it's nested loop, but on this scale it doesn't matter
-			auto playerInfo = getPlayerInfoFromControllerIndex(i);
+		auto teamNumber = *(int*)((u_char*)(ent) + g_clientDllOffsets.C_BaseEntity.m_iTeamNum);
+		if (0 == teamNumber || 1 == teamNumber) continue;
 
-			rows.push_back({
-				playerInfo.name,
-				std::to_string(playerInfo.userId), // apparently in CS2 userid is playercontroller entityindex - 1
-				std::string("x").append(std::to_string(playerInfo.xuid)),
-				std::string("k").append(std::to_string(playerInfo.specKey))
-			});
-        }
-    }
+		int slot = 0;
+		if (3 == teamNumber) {
+			slot = 1 + slotCT;
+			++slotCT;
+		} else if (2 == teamNumber) {
+			slot = 6 + slotT;
+			++slotT;
+		}
+		slot = slot % 10;
+
+		auto xuid = *(uint64_t*)((u_char*)(ent) + g_clientDllOffsets.CBasePlayerController.m_steamID);
+		auto name = (char*)((u_char*)(ent) + g_clientDllOffsets.CBasePlayerController.m_iszPlayerName);
+		if (0 == xuid) advancedfx::Warning("Error: could not find xuid for entity %i\n", i);
+		if (nullptr == name || 0 == strlen(name)) advancedfx::Warning("Error: could not find name for entity %i\n", i);
+
+		rows.push_back({
+			name ? name : "",
+			std::to_string(i - 1), // apparently in CS2 userid is playercontroller entityindex - 1
+			std::string("x").append(std::to_string(xuid)),
+			std::string("k").append(std::to_string(slot))
+		});
+	}
 
 	if (rows.size() == 2) return;
 

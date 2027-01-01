@@ -8,6 +8,8 @@ namespace Filmmaker::Relight {
 // Called by CreateComputeShader; shader creation may run on an engine worker.
 void NoteNativeClusterShader(ID3D11ComputeShader* shader,const void* code,size_t bytes);
 unsigned DumpNativeClusterPrograms(const std::string& directory);
+// Releases cached engine cluster shader references on device reset / teardown.
+void EndNativeCluster();
 class NativeClusterWork {
     template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
     Ptr<ID3D11ComputeShader> depthKernel,tileKernel,prepare,finalize;

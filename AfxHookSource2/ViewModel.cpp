@@ -3,8 +3,8 @@
 #include "Filmmaker/Movie/ViewFx.h"
 #include "Filmmaker/Movie/ViewFxVm.h"
 #include "Filmmaker/Render/RenderSceneCapture.h"
-#include "Filmmaker/WorldWarp/WorldWarp.h"
 
+#include <atomic>
 #include <cstddef>
 #include <windows.h>
 #include "../Deps/release/Detours/src/detours.h"
@@ -30,12 +30,12 @@ float WallClockSeconds() {
 
 struct MirvViewmodel 
 {
-	bool enabled = false;
+	std::atomic<bool> enabled{ false };
 	bool hooked = false;
-	bool leftHandedValue = false;
-	float offsetX = 0.0f, offsetY = 0.0f, offsetZ = 0.0f;
-	float fovValue = 68.0f;
-	bool enabledX = false, enabledY = false, enabledZ = false, enabledFOV = false, enabledLeftHanded = false;
+	std::atomic<bool> leftHandedValue{ false };
+	std::atomic<float> offsetX{ 0.0f }, offsetY{ 0.0f }, offsetZ{ 0.0f };
+	std::atomic<float> fovValue{ 68.0f };
+	std::atomic<bool> enabledX{ false }, enabledY{ false }, enabledZ{ false }, enabledFOV{ false }, enabledLeftHanded{ false };
 
 	// What one `set` call says about a single field.
 	//
@@ -50,10 +50,10 @@ struct MirvViewmodel
 	// and `-` hands it back to the engine -- so nothing that used to be expressible was lost.
 	enum class Field { Leave, Assign, Release };
 
-	static void applyFloat(Field f, float in, float& value, bool& enabled)
+	static void applyFloat(Field f, float in, std::atomic<float>& value, std::atomic<bool>& enabled)
 	{
-		if (Field::Assign == f) { value = in; enabled = true; }
-		else if (Field::Release == f) enabled = false;
+		if (Field::Assign == f) { value.store(in, std::memory_order_relaxed); enabled.store(true, std::memory_order_release); }
+		else if (Field::Release == f) enabled.store(false, std::memory_order_release);
 	}
 
 	// Readback tag for the console: whether THIS field is currently overridden by us. A per-axis
@@ -61,10 +61,10 @@ struct MirvViewmodel
 	// live or merely the last thing that was typed.
 	static const char* Own(bool enabled) { return enabled ? "[ours]" : "[engine]"; }
 
-	static void applyBool(Field f, bool in, bool& value, bool& enabled)
+	static void applyBool(Field f, bool in, std::atomic<bool>& value, std::atomic<bool>& enabled)
 	{
-		if (Field::Assign == f) { value = in; enabled = true; }
-		else if (Field::Release == f) enabled = false;
+		if (Field::Assign == f) { value.store(in, std::memory_order_relaxed); enabled.store(true, std::memory_order_release); }
+		else if (Field::Release == f) enabled.store(false, std::memory_order_release);
 	}
 
 	void setViewmodel
@@ -88,35 +88,46 @@ void __fastcall setViewmodel(void* param_1, float* pViewmodelOffsets, float* pFo
 {
     g_OriginalViewmodelFunc(param_1, pViewmodelOffsets, pFov);
 
-    if (pViewmodelOffsets != nullptr && Filmmaker::WorldWarp_WantsCubemap()) {
-        // Move first-person weapon/arms behind the camera so they never appear on Little Planet's 6 faces.
-        pViewmodelOffsets[1] = -200.0f;
-        pViewmodelOffsets[2] = -200.0f;
-        return;
-    }
-
-    if (pViewmodelOffsets != nullptr && g_MirvViewmodel.enabled) {
-        if (g_MirvViewmodel.enabledX) pViewmodelOffsets[0] = g_MirvViewmodel.offsetX; // x
-        if (g_MirvViewmodel.enabledY) pViewmodelOffsets[1] = g_MirvViewmodel.offsetY; // y
-        if (g_MirvViewmodel.enabledZ) pViewmodelOffsets[2] = g_MirvViewmodel.offsetZ; // z
-		if (g_MirvViewmodel.enabledFOV) pFov[0] = g_MirvViewmodel.fovValue;
+    if (g_MirvViewmodel.enabled.load(std::memory_order_acquire)) {
+        if (pViewmodelOffsets != nullptr) {
+            if (g_MirvViewmodel.enabledX.load(std::memory_order_acquire)) pViewmodelOffsets[0] = g_MirvViewmodel.offsetX.load(std::memory_order_relaxed); // x
+            if (g_MirvViewmodel.enabledY.load(std::memory_order_acquire)) pViewmodelOffsets[1] = g_MirvViewmodel.offsetY.load(std::memory_order_relaxed); // y
+            if (g_MirvViewmodel.enabledZ.load(std::memory_order_acquire)) pViewmodelOffsets[2] = g_MirvViewmodel.offsetZ.load(std::memory_order_relaxed); // z
+        }
+        if (pFov != nullptr && g_MirvViewmodel.enabledFOV.load(std::memory_order_acquire)) {
+            pFov[0] = g_MirvViewmodel.fovValue.load(std::memory_order_relaxed);
+        }
     }
 
     // ViewFx viewmodel modifiers: ADD on top of whichever offset is already in the buffer --
     // the engine's own default, or the static override just above -- so they compose with
-    // mirv_viewmodel instead of fighting it. All are no-ops (all-zero) while Off.
-    //   * sway: movement-scaled walk bob/drift.
-    //   * deadzone: shifts the weapon toward the TRUE aim while the camera lags it (the
-    //     "weapon moves first inside an aim deadzone" decoupled-viewmodel effect; the camera
-    //     half lives in main.cpp's view-setup trampoline).
+    // mirv_viewmodel instead of fighting it. Skip WallClockSeconds() (QPC) and redundant
+    // buffer writes when every ViewFx modifier is disabled.
     if (pViewmodelOffsets != nullptr) {
-        float swayX = 0.0f, swayY = 0.0f, swayZ = 0.0f;
-        Filmmaker::ViewFxRef().SwayOffset(WallClockSeconds(), swayX, swayY, swayZ);
-        float dzX = 0.0f, dzY = 0.0f, dzZ = 0.0f;
-        Filmmaker::ViewFxRef().DeadzoneViewmodelShift(dzX, dzY, dzZ);
-        pViewmodelOffsets[0] += swayX + dzX;
-        pViewmodelOffsets[1] += swayY + dzY;
-        pViewmodelOffsets[2] += swayZ + dzZ;
+        auto& viewFx = Filmmaker::ViewFxRef();
+        const bool swayOn = viewFx.WeaponSway().Enabled();
+        const bool floatOn = viewFx.WeaponFloat().Enabled();
+        const bool deadzoneOn = viewFx.DeadzoneAim().Enabled();
+        static bool s_wasSwayOn = false;
+        if (swayOn || floatOn || deadzoneOn || s_wasSwayOn) {
+            float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+            if (swayOn || floatOn || s_wasSwayOn) {
+                viewFx.SwayOffset(swayOn ? WallClockSeconds() : 0.0f, dx, dy, dz);
+            }
+            if (deadzoneOn) {
+                float dzX = 0.0f, dzY = 0.0f, dzZ = 0.0f;
+                viewFx.DeadzoneViewmodelShift(dzX, dzY, dzZ);
+                dx += dzX;
+                dy += dzY;
+                dz += dzZ;
+            }
+            if (dx != 0.0f || dy != 0.0f || dz != 0.0f) {
+                pViewmodelOffsets[0] += dx;
+                pViewmodelOffsets[1] += dy;
+                pViewmodelOffsets[2] += dz;
+            }
+            s_wasSwayOn = swayOn;
+        }
     }
 
     // ViewFxVm write-site 1 (helper-post): we are INSIDE CS2's viewmodel calc right now.
@@ -131,8 +142,9 @@ bool __fastcall setHand(int64_t param_1)
 {
 	bool res = g_OriginalHandFunc(param_1);
 
-	if (g_MirvViewmodel.enabled && g_MirvViewmodel.enabledLeftHanded) {
-		res = g_MirvViewmodel.leftHandedValue;
+	if (g_MirvViewmodel.enabled.load(std::memory_order_acquire)
+		&& g_MirvViewmodel.enabledLeftHanded.load(std::memory_order_acquire)) {
+		res = g_MirvViewmodel.leftHandedValue.load(std::memory_order_relaxed);
 	}
 	Filmmaker::RenderSceneCapture_ViewmodelHand(res);
 
@@ -239,11 +251,11 @@ void ViewModel_Console(advancedfx::ICommandArgs* args)
 				"Example:\n"
 				"%s set 2 2.5 -2 68 0\n"
 				, cmd
-				, g_MirvViewmodel.offsetX, MirvViewmodel::Own(g_MirvViewmodel.enabledX)
-				, g_MirvViewmodel.offsetY, MirvViewmodel::Own(g_MirvViewmodel.enabledY)
-				, g_MirvViewmodel.offsetZ, MirvViewmodel::Own(g_MirvViewmodel.enabledZ)
-				, g_MirvViewmodel.fovValue, MirvViewmodel::Own(g_MirvViewmodel.enabledFOV)
-				, g_MirvViewmodel.leftHandedValue, MirvViewmodel::Own(g_MirvViewmodel.enabledLeftHanded)
+				, g_MirvViewmodel.offsetX.load(std::memory_order_relaxed), MirvViewmodel::Own(g_MirvViewmodel.enabledX.load(std::memory_order_relaxed))
+				, g_MirvViewmodel.offsetY.load(std::memory_order_relaxed), MirvViewmodel::Own(g_MirvViewmodel.enabledY.load(std::memory_order_relaxed))
+				, g_MirvViewmodel.offsetZ.load(std::memory_order_relaxed), MirvViewmodel::Own(g_MirvViewmodel.enabledZ.load(std::memory_order_relaxed))
+				, g_MirvViewmodel.fovValue.load(std::memory_order_relaxed), MirvViewmodel::Own(g_MirvViewmodel.enabledFOV.load(std::memory_order_relaxed))
+				, (int)g_MirvViewmodel.leftHandedValue.load(std::memory_order_relaxed), MirvViewmodel::Own(g_MirvViewmodel.enabledLeftHanded.load(std::memory_order_relaxed))
 				, cmd
 			);
 		};
@@ -332,12 +344,17 @@ bool Viewmodel_IsDefault()
 
 void Viewmodel_Reset()
 {
-	g_MirvViewmodel.enabled = false;
-	g_MirvViewmodel.enabledX = g_MirvViewmodel.enabledY = g_MirvViewmodel.enabledZ = false;
-	g_MirvViewmodel.enabledFOV = g_MirvViewmodel.enabledLeftHanded = false;
-	g_MirvViewmodel.offsetX = g_MirvViewmodel.offsetY = g_MirvViewmodel.offsetZ = 0.0f;
-	g_MirvViewmodel.fovValue = 68.0f;
-	g_MirvViewmodel.leftHandedValue = false;
+	g_MirvViewmodel.enabled.store(false, std::memory_order_release);
+	g_MirvViewmodel.enabledX.store(false, std::memory_order_release);
+	g_MirvViewmodel.enabledY.store(false, std::memory_order_release);
+	g_MirvViewmodel.enabledZ.store(false, std::memory_order_release);
+	g_MirvViewmodel.enabledFOV.store(false, std::memory_order_release);
+	g_MirvViewmodel.enabledLeftHanded.store(false, std::memory_order_release);
+	g_MirvViewmodel.offsetX.store(0.0f, std::memory_order_relaxed);
+	g_MirvViewmodel.offsetY.store(0.0f, std::memory_order_relaxed);
+	g_MirvViewmodel.offsetZ.store(0.0f, std::memory_order_relaxed);
+	g_MirvViewmodel.fovValue.store(68.0f, std::memory_order_relaxed);
+	g_MirvViewmodel.leftHandedValue.store(false, std::memory_order_relaxed);
 }
 
 } // namespace Filmmaker

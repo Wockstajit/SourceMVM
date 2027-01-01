@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 
 using Filmmaker::MvmDebugLog_Active;
 using Filmmaker::MvmDebugLog_LinefAlways;
@@ -148,6 +149,82 @@ struct DepthSurface {
 	void Release() { extracted.Release(); copied.Release(); srv = nullptr; }
 };
 
+// 1-entry cached MSAA depth SRV (Guardrail #7): avoids CreateShaderResourceView/Release per pass
+// while guaranteeing immediate eviction on texture ptr/desc change, resize, EndDevice, or any
+// render that does not touch MSAA depth (zero idle-frame pinning of CS2 depth targets).
+struct MsaaDepthSrvCache {
+	ID3D11Texture2D* texPtr = nullptr; // non-owning identity check
+	UINT w = 0, h = 0, samples = 0;
+	DXGI_FORMAT srvFmt = DXGI_FORMAT_UNKNOWN;
+	ID3D11ShaderResourceView* srv = nullptr;
+
+	void Evict() {
+		SafeRelease(srv);
+		texPtr = nullptr;
+		w = h = samples = 0;
+		srvFmt = DXGI_FORMAT_UNKNOWN;
+	}
+
+	ID3D11ShaderResourceView* GetOrCreate(ID3D11Device* dev, ID3D11Texture2D* tex,
+		const D3D11_TEXTURE2D_DESC& d, DXGI_FORMAT fmt) {
+		if (srv && texPtr == tex && w == d.Width && h == d.Height
+			&& samples == d.SampleDesc.Count && srvFmt == fmt)
+			return srv;
+		Evict();
+		D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+		sd.Format = fmt;
+		sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+		if (FAILED(dev->CreateShaderResourceView(tex, &sd, &srv)) || !srv) {
+			Evict();
+			return nullptr;
+		}
+		texPtr = tex;
+		w = d.Width;
+		h = d.Height;
+		samples = d.SampleDesc.Count;
+		srvFmt = fmt;
+		return srv;
+	}
+};
+
+// Per-render-epoch cache of resolved colour, extracted depth, and face normals so multipass
+// renders (e.g. NoGun feeding Key + Matte + Depth + Normal) resolve/extract once instead of 4x.
+// Always invalidated at DropCleanColor(), NoteRenderEnded(), ReleaseTransientSurfaces(),
+// EndDevice(), and whenever ComposeInto() draws in-place over a live target.
+struct RenderEpochCache {
+	ID3D11Texture2D* colorSrc = nullptr;
+	UINT colorW = 0, colorH = 0;
+	DXGI_FORMAT colorFmt = DXGI_FORMAT_UNKNOWN;
+
+	ID3D11Texture2D* colorWideSrc = nullptr;
+	UINT colorWideW = 0, colorWideH = 0;
+	DXGI_FORMAT colorWideFmt = DXGI_FORMAT_UNKNOWN;
+
+	ID3D11Texture2D* refColorSrc = nullptr;
+	UINT refColorW = 0, refColorH = 0;
+	DXGI_FORMAT refColorFmt = DXGI_FORMAT_UNKNOWN;
+
+	ID3D11DepthStencilView* depthDsv = nullptr;
+	bool depthReversed = false;
+
+	ID3D11DepthStencilView* refDepthDsv = nullptr;
+	bool refDepthReversed = false;
+
+	ID3D11ShaderResourceView* faceNormalDepthSrv = nullptr;
+	UINT faceNormalW = 0, faceNormalH = 0;
+	bool faceNormalReversed = false;
+	float faceNormalKey[30] = {};
+
+	void Reset() {
+		colorSrc = nullptr; colorW = colorH = 0; colorFmt = DXGI_FORMAT_UNKNOWN;
+		colorWideSrc = nullptr; colorWideW = colorWideH = 0; colorWideFmt = DXGI_FORMAT_UNKNOWN;
+		refColorSrc = nullptr; refColorW = refColorH = 0; refColorFmt = DXGI_FORMAT_UNKNOWN;
+		depthDsv = nullptr; depthReversed = false;
+		refDepthDsv = nullptr; refDepthReversed = false;
+		faceNormalDepthSrv = nullptr; faceNormalW = faceNormalH = 0; faceNormalReversed = false;
+	}
+};
+
 class Compositor {
 public:
 	void BeginDevice(ID3D11Device* device) {
@@ -155,6 +232,326 @@ public:
 		if (!device) return;
 		device->AddRef();
 		m_Device = device;
+		m_PipelineAttempted = false;
+		MvmDebugLog_LinefAlways("render.pass.compositor", "BeginDevice device=%p (lazy init)", (void*)device);
+	}
+
+	void ReleaseTransientSurfaces() {
+		m_Color.Release(); m_ColorWide.Release(); m_Depth.Release();
+		m_RefColor.Release(); m_RefDepth.Release(); m_Out.Release();
+		m_FaceNormals.Release(); m_WorldDepth.Release();
+		SafeRelease(m_Clean);
+		m_MsaaDepthCache.Evict();
+		m_Epoch.Reset();
+		m_RefValid = false; m_WorldRefValid = false; m_CleanValid = false;
+		m_UsedMsaaDepthThisRender = false;
+		m_IdleRenders = 0;
+		m_HasTransientSurfaces = false;
+	}
+
+	void EndDevice() {
+		ReleaseTransientSurfaces();
+		SafeRelease(m_Bs); SafeRelease(m_Ds); SafeRelease(m_Rs);
+		SafeRelease(m_PlayerMatteCb); SafeRelease(m_PsCb); SafeRelease(m_VsCb); SafeRelease(m_Vb); SafeRelease(m_Layout);
+		SafeRelease(m_PsPass); SafeRelease(m_PsDepthMs); SafeRelease(m_Vs);
+		SafeRelease(m_Ctx); SafeRelease(m_Device);
+		m_PipelineAttempted = false;
+	}
+
+	bool Ready() const {
+		return m_Device && m_Ctx && m_Vs && m_Layout && m_PsDepthMs && m_PsPass && m_Vb && m_VsCb && m_PsCb && m_PlayerMatteCb && m_Rs && m_Ds && m_Bs;
+	}
+
+	// A plain copy of the scene target, MSAA and format as they are: the compositor's own capture
+	// resolves it later exactly like the live target.
+	bool KeepCleanColor(ID3D11DeviceContext* immediate, ID3D11Texture2D* color) {
+		m_CleanValid = false;
+		if (!m_Device || !immediate || !color) return Fail("clean colour: not ready");
+		m_IdleRenders = 0;
+		m_HasTransientSurfaces = true;
+		D3D11_TEXTURE2D_DESC d;
+		color->GetDesc(&d);
+		if (m_Clean) {
+			D3D11_TEXTURE2D_DESC c;
+			m_Clean->GetDesc(&c);
+			if (c.Width != d.Width || c.Height != d.Height || c.Format != d.Format || c.MipLevels != d.MipLevels
+				|| c.SampleDesc.Count != d.SampleDesc.Count || c.SampleDesc.Quality != d.SampleDesc.Quality)
+				SafeRelease(m_Clean);
+		}
+		if (!m_Clean) {
+			D3D11_TEXTURE2D_DESC c = d;
+			c.Usage = D3D11_USAGE_DEFAULT;
+			c.BindFlags = d.BindFlags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+			c.CPUAccessFlags = 0;
+			c.MiscFlags = 0;
+			if (FAILED(m_Device->CreateTexture2D(&c, nullptr, &m_Clean)) || !m_Clean) {
+				SafeRelease(m_Clean);
+				return Fail("clean colour: surface");
+			}
+		}
+		immediate->CopyResource(m_Clean, color);
+		if (m_Epoch.colorSrc == m_Clean) m_Epoch.colorSrc = nullptr;
+		if (m_Epoch.colorWideSrc == m_Clean) m_Epoch.colorWideSrc = nullptr;
+		if (m_Epoch.refColorSrc == m_Clean) m_Epoch.refColorSrc = nullptr;
+		m_CleanValid = true;
+		return true;
+	}
+
+	ID3D11Texture2D* CleanColor(ID3D11Texture2D* color) const { return m_CleanValid && m_Clean ? m_Clean : color; }
+	void DropCleanColor() {
+		m_CleanValid = false;
+		m_Epoch.Reset();
+		// Guardrail #7: evict the cached MSAA depth SRV immediately on any render that did not
+		// use MSAA depth so CS2 depth buffers are never pinned while idle or across mode switches.
+		if (!m_UsedMsaaDepthThisRender && m_MsaaDepthCache.srv)
+			m_MsaaDepthCache.Evict();
+		m_UsedMsaaDepthThisRender = false;
+	}
+
+	bool StoreReference(ID3D11DeviceContext* immediate, ID3D11Texture2D* color, ID3D11DepthStencilView* depth) {
+		m_RefValid = false;
+		m_Epoch.refColorSrc = nullptr;
+		m_Epoch.refDepthDsv = nullptr;
+		if (m_Epoch.faceNormalDepthSrv == m_RefDepth.srv) m_Epoch.faceNormalDepthSrv = nullptr;
+		if (!EnsurePipeline() || !immediate || !color || !depth) return Fail("reference: not ready");
+		m_IdleRenders = 0;
+		m_HasTransientSurfaces = true;
+		// The depth reduction needs the depth direction: the last frame's (it never changes mid-take).
+		PS_CONSTANT_BUFFER cb = {};
+		cb.camera[3] = m_Reversed ? 1.0f : 0.0f;
+		m_Ctx->UpdateSubresource(m_PsCb, 0, nullptr, &cb, 0, 0);
+		D3D11_TEXTURE2D_DESC cd;
+		color->GetDesc(&cd);
+		if (!CaptureColor(color, m_RefColor) || !CaptureDepth(depth, m_RefDepth)) { Discard(); return false; }
+		if (!Submit(immediate)) return Fail("reference: submit");
+		m_RefValid = true;
+		m_Epoch.refColorSrc = color;
+		m_Epoch.refColorW = cd.Width;
+		m_Epoch.refColorH = cd.Height;
+		m_Epoch.refColorFmt = cd.Format;
+		m_Epoch.refDepthDsv = depth;
+		m_Epoch.refDepthReversed = m_Reversed;
+		return true;
+	}
+
+	// `target` null: into the owned RGBA8 output (returned). Otherwise drawn straight over it.
+	ID3D11Texture2D* Compose(ID3D11DeviceContext* immediate, ID3D11Texture2D* color, ID3D11DepthStencilView* depth, const ComposeParams& p,
+		ID3D11RenderTargetView* target = nullptr) {
+		if (!EnsurePipeline() || !immediate || !color) { Fail("compose: not ready"); return nullptr; }
+		m_IdleRenders = 0;
+		m_HasTransientSurfaces = true;
+		// The players mask keys the sky by depth; the live gun mask (4) is the viewmodel depth band;
+		// the green-screen sky (5) finds the sky by depth too.
+		const bool needDepth = p.mode != 0 || p.mask == 1 || p.mask == 4 || p.mask == 5 || p.mask == 6;
+		const bool needRef = p.mask == 2;
+		if (needRef && !m_RefValid) { Fail("compose: gun pass without a Main reference this frame"); return nullptr; }
+		const bool singlePlayer = p.mask == 6;
+		const bool worldRef = (p.mask == 1 || singlePlayer) && p.worldRef && m_WorldRefValid;
+		if (p.mask == 1 && p.worldRef && !m_WorldRefValid) Fail("compose: players pass without a World Only reference, colour key only");
+		const int effectiveMask = singlePlayer ? 6 : (worldRef ? 3 : p.mask);
+		// Depth, Normal, Alpha Matte and Raw Depth do not sample colorTex unless chroma-keying.
+		const bool needColor = (p.mode == 0 || p.mode == 3 || p.mode == 5 || effectiveMask == 1);
+		// GunDiff (mask == 2) reads refDepthTex exclusively, never this render's own depthTex.
+		const bool needOwnDepth = needDepth && !needRef;
+		// Constants first: the MSAA depth reduction reads the depth direction from them.
+		D3D11_TEXTURE2D_DESC cd;
+		color->GetDesc(&cd);
+		const bool isWideColor = TypedFromTypeless(cd.Format) == DXGI_FORMAT_R16G16B16A16_FLOAT;
+		Surface& colorCopy = isWideColor ? m_ColorWide : m_Color;
+		PS_CONSTANT_BUFFER cb = {};
+		cb.modeMask[0] = p.mode;
+		cb.modeMask[1] = effectiveMask;
+		cb.modeMask[2] = p.keySky ? 1 : 0;
+		cb.modeMask[3] = worldRef ? 1 : 0;
+		for (int k = 0; k < 4; ++k) cb.keyIn[k] = p.keyIn[k];
+		cb.keyOut[0] = p.keyOut[0]; cb.keyOut[1] = p.keyOut[1]; cb.keyOut[2] = p.keyOut[2]; cb.keyOut[3] = 1.0f;
+		cb.nearFar[0] = p.nearUnits; cb.nearFar[1] = p.farUnits; cb.nearFar[2] = p.skyCutoff;
+		for (int k = 0; k < 3; ++k) {
+			cb.camera[k] = p.camera[k]; cb.forward[k] = p.forward[k]; cb.right[k] = p.right[k]; cb.up[k] = p.up[k];
+		}
+		cb.camera[3] = p.reversedDepth ? 1.0f : 0.0f;
+		cb.depthRange[0] = p.depthMin; cb.depthRange[1] = p.depthMax;
+		for (int k = 0; k < 16; ++k) cb.invViewProj[k] = p.invViewProj[k];
+		cb.texel[0] = 1.0f / (float)cd.Width; cb.texel[1] = 1.0f / (float)cd.Height;
+		cb.texel[2] = (float)cd.Width; cb.texel[3] = (float)cd.Height;
+		cb.diff[0] = p.diffLo; cb.diff[1] = p.diffHi;
+		// Drawn straight into an sRGB view (the live game view): the colour read from it is already
+		// encoded, so write it linear and let the view encode it once, not twice (pale live plates).
+		if (target) {
+			D3D11_RENDER_TARGET_VIEW_DESC rd;
+			target->GetDesc(&rd);
+			cb.diff[2] = (rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || rd.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+				|| rd.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) ? 1.0f : 0.0f;
+		}
+		m_Ctx->UpdateSubresource(m_PsCb, 0, nullptr, &cb, 0, 0);
+		if (singlePlayer || p.mode == 5) {
+			const auto pm = Filmmaker::RenderPlayerMatte_Snapshot();
+			PS_PLAYER_MATTE_BUFFER pmCb = {};
+			pmCb.pmCounts[0] = pm.hasTarget ? 1 : 0;
+			pmCb.pmCounts[1] = pm.targetBoneCount;
+			pmCb.pmCounts[2] = pm.otherCount;
+			pmCb.pmCounts[3] = pm.highlight.enabled ? 1 : 0;
+			for (int k = 0; k < 4; ++k) {
+				pmCb.pmTargetBounds[k] = pm.targetBoundsCenter[k];
+				pmCb.pmTargetCapsule[k] = pm.targetCapsule[k];
+			}
+			pmCb.pmHighlight[0] = pm.highlight.dimWorld;
+			pmCb.pmHighlight[1] = pm.highlight.desaturateWorld;
+			pmCb.pmHighlight[2] = pm.highlight.outlineStrength;
+			pmCb.pmHighlightTint[0] = pm.highlight.tint[0];
+			pmCb.pmHighlightTint[1] = pm.highlight.tint[1];
+			pmCb.pmHighlightTint[2] = pm.highlight.tint[2];
+			pmCb.pmHighlightTint[3] = 1.0f;
+			for (int i = 0; i < 16; ++i) {
+				for (int k = 0; k < 4; ++k) {
+					pmCb.pmTargetBones[i][k] = pm.targetBones[i][k];
+					pmCb.pmOtherCapsules[i][k] = pm.otherCapsules[i][k];
+				}
+			}
+			m_Ctx->UpdateSubresource(m_PlayerMatteCb, 0, nullptr, &pmCb, 0, 0);
+		}
+		m_Reversed = p.reversedDepth;
+
+		ID3D11ShaderResourceView* colorSrv = nullptr;
+		if (needColor) {
+			if (m_RefValid && m_Epoch.refColorSrc == color && m_RefColor.srv
+				&& m_Epoch.refColorW == cd.Width && m_Epoch.refColorH == cd.Height && m_Epoch.refColorFmt == cd.Format) {
+				colorSrv = m_RefColor.srv;
+			} else if (!isWideColor && m_Epoch.colorSrc == color && m_Color.srv
+				&& m_Epoch.colorW == cd.Width && m_Epoch.colorH == cd.Height && m_Epoch.colorFmt == cd.Format) {
+				colorSrv = m_Color.srv;
+			} else if (isWideColor && m_Epoch.colorWideSrc == color && m_ColorWide.srv
+				&& m_Epoch.colorWideW == cd.Width && m_Epoch.colorWideH == cd.Height && m_Epoch.colorWideFmt == cd.Format) {
+				colorSrv = m_ColorWide.srv;
+			} else {
+				if (!CaptureColor(color, colorCopy)) { Discard(); return nullptr; }
+				colorSrv = colorCopy.srv;
+				if (isWideColor) {
+					m_Epoch.colorWideSrc = color; m_Epoch.colorWideW = cd.Width;
+					m_Epoch.colorWideH = cd.Height; m_Epoch.colorWideFmt = cd.Format;
+				} else {
+					m_Epoch.colorSrc = color; m_Epoch.colorW = cd.Width;
+					m_Epoch.colorH = cd.Height; m_Epoch.colorFmt = cd.Format;
+				}
+			}
+		}
+
+		ID3D11ShaderResourceView* depthSrv = nullptr;
+		if (needOwnDepth) {
+			if (!depth) { Discard(); Fail("compose: no depth"); return nullptr; }
+			if (m_Epoch.depthDsv == depth && m_Epoch.depthReversed == p.reversedDepth && m_Depth.srv) {
+				depthSrv = m_Depth.srv;
+			} else if (m_RefValid && m_Epoch.refDepthDsv == depth && m_Epoch.refDepthReversed == p.reversedDepth && m_RefDepth.srv) {
+				depthSrv = m_RefDepth.srv;
+			} else {
+				if (!CaptureDepth(depth, m_Depth)) { Discard(); Fail("compose: no depth"); return nullptr; }
+				depthSrv = m_Depth.srv;
+				m_Epoch.depthDsv = depth;
+				m_Epoch.depthReversed = p.reversedDepth;
+			}
+		}
+
+		if (!target && !m_Out.Ensure(m_Device, cd.Width, cd.Height, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, true)) {
+			Discard(); Fail("compose: output"); return nullptr;
+		}
+
+		// Two-pass normal smoothing: precompute face normals once per pixel into an FP16 surface
+		// (mode 7) so mode 2 runs 5 + <=25 taps instead of 150 taps + 150 unprojections per pixel.
+		ID3D11ShaderResourceView* faceNormalSrv = nullptr;
+		if (p.mode == 2) {
+			ID3D11ShaderResourceView* normalDepthSrv = needRef ? m_RefDepth.srv : depthSrv;
+			if (normalDepthSrv && m_FaceNormals.Ensure(m_Device, cd.Width, cd.Height,
+					DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, true)) {
+				float key[30];
+				key[0] = p.depthMin; key[1] = p.depthMax;
+				for (int k = 0; k < 3; ++k) {
+					key[2 + k] = p.camera[k];
+					key[5 + k] = p.forward[k];
+					key[8 + k] = p.right[k];
+					key[11 + k] = p.up[k];
+				}
+				std::memcpy(&key[14], p.invViewProj, sizeof(float) * 16);
+				const bool cached = (m_Epoch.faceNormalDepthSrv == normalDepthSrv
+					&& m_Epoch.faceNormalW == cd.Width && m_Epoch.faceNormalH == cd.Height
+					&& m_Epoch.faceNormalReversed == p.reversedDepth
+					&& std::memcmp(m_Epoch.faceNormalKey, key, sizeof(key)) == 0);
+				if (!cached) {
+					PS_CONSTANT_BUFFER cbPass1 = cb;
+					cbPass1.modeMask[0] = 7;
+					cbPass1.diff[2] = 0.0f;
+					cbPass1.diff[3] = 0.0f;
+					m_Ctx->UpdateSubresource(m_PsCb, 0, nullptr, &cbPass1, 0, 0);
+					ID3D11ShaderResourceView* p1Srvs[6] = {
+						nullptr,
+						needOwnDepth ? depthSrv : nullptr,
+						nullptr,
+						needRef ? m_RefDepth.srv : nullptr,
+						nullptr,
+						nullptr };
+					Draw(m_PsPass, m_FaceNormals.rtv, cd.Width, cd.Height, p1Srvs, 6);
+					m_Epoch.faceNormalDepthSrv = normalDepthSrv;
+					m_Epoch.faceNormalW = cd.Width;
+					m_Epoch.faceNormalH = cd.Height;
+					m_Epoch.faceNormalReversed = p.reversedDepth;
+					std::memcpy(m_Epoch.faceNormalKey, key, sizeof(key));
+				}
+				cb.diff[3] = 1.0f;
+				m_Ctx->UpdateSubresource(m_PsCb, 0, nullptr, &cb, 0, 0);
+				faceNormalSrv = m_FaceNormals.srv;
+			}
+		}
+
+		ID3D11ShaderResourceView* srvs[6] = {
+			colorSrv,
+			needOwnDepth ? depthSrv : nullptr,
+			needRef ? m_RefColor.srv : nullptr,
+			needRef ? m_RefDepth.srv : nullptr,
+			worldRef ? m_WorldDepth.srv : nullptr,
+			faceNormalSrv };
+		Draw(m_PsPass, target ? target : m_Out.rtv, cd.Width, cd.Height, srvs, 6);
+		if (!Submit(immediate)) { Fail("compose: submit"); return nullptr; }
+		if (target) m_Epoch.Reset();
+		return target ? color : m_Out.tex;
+	}
+
+	bool StoreWorldReference(ID3D11DeviceContext* immediate, ID3D11DepthStencilView* depth, const WorldReferenceView& view) {
+		m_WorldRefValid = false;
+		if (!EnsurePipeline() || !immediate || !depth) return Fail("world reference: not ready");
+		m_IdleRenders = 0;
+		m_HasTransientSurfaces = true;
+		PS_CONSTANT_BUFFER cb = {};
+		cb.camera[3] = m_Reversed ? 1.0f : 0.0f;
+		m_Ctx->UpdateSubresource(m_PsCb, 0, nullptr, &cb, 0, 0);
+		if (!CaptureDepth(depth, m_WorldDepth)) { Discard(); return false; }
+		if (!Submit(immediate)) return Fail("world reference: submit");
+		m_WorldRefValid = true;
+		m_WorldRefView = view;
+		m_WorldRefAge = 0;
+		return true;
+	}
+
+	ID3D11ShaderResourceView* WorldDepthSrv(WorldReferenceView& view) {
+		if (!m_WorldRefValid || m_WorldRefAge > kWorldRefMaxAge || !m_WorldRefView.valid) return nullptr;
+		m_IdleRenders = 0;
+		view = m_WorldRefView;
+		return m_WorldDepth.srv;
+	}
+
+	void NoteRenderEnded() {
+		if (m_WorldRefAge <= kWorldRefMaxAge) ++m_WorldRefAge;
+		m_Epoch.Reset();
+		if (!m_UsedMsaaDepthThisRender && m_MsaaDepthCache.srv)
+			m_MsaaDepthCache.Evict();
+		m_UsedMsaaDepthThisRender = false;
+		if (m_HasTransientSurfaces && ++m_IdleRenders >= kIdleReleaseRenders)
+			ReleaseTransientSurfaces();
+	}
+
+private:
+	bool EnsurePipeline() {
+		if (Ready()) return true;
+		if (!m_Device || m_PipelineAttempted) return false;
+		m_PipelineAttempted = true;
 		m_Device->CreateDeferredContext(0, &m_Ctx);
 		{
 			size_t size = 0;
@@ -217,180 +614,10 @@ public:
 			bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
 			m_Device->CreateBlendState(&bd, &m_Bs);
 		}
-		MvmDebugLog_LinefAlways("render.pass.compositor", "BeginDevice ready=%d", Ready() ? 1 : 0);
+		MvmDebugLog_LinefAlways("render.pass.compositor", "EnsurePipeline ready=%d", Ready() ? 1 : 0);
+		return Ready();
 	}
 
-	void EndDevice() {
-		m_Color.Release(); m_ColorWide.Release(); m_Depth.Release(); m_RefColor.Release(); m_RefDepth.Release(); m_Out.Release();
-		m_WorldDepth.Release();
-		SafeRelease(m_Clean);
-		m_RefValid = false; m_WorldRefValid = false; m_CleanValid = false;
-		SafeRelease(m_Bs); SafeRelease(m_Ds); SafeRelease(m_Rs);
-		SafeRelease(m_PlayerMatteCb); SafeRelease(m_PsCb); SafeRelease(m_VsCb); SafeRelease(m_Vb); SafeRelease(m_Layout);
-		SafeRelease(m_PsPass); SafeRelease(m_PsDepthMs); SafeRelease(m_Vs);
-		SafeRelease(m_Ctx); SafeRelease(m_Device);
-	}
-
-	bool Ready() const {
-		return m_Device && m_Ctx && m_Vs && m_Layout && m_PsDepthMs && m_PsPass && m_Vb && m_VsCb && m_PsCb && m_PlayerMatteCb && m_Rs && m_Ds && m_Bs;
-	}
-
-	// A plain copy of the scene target, MSAA and format as they are: the compositor's own capture
-	// resolves it later exactly like the live target.
-	bool KeepCleanColor(ID3D11DeviceContext* immediate, ID3D11Texture2D* color) {
-		m_CleanValid = false;
-		if (!m_Device || !immediate || !color) return Fail("clean colour: not ready");
-		D3D11_TEXTURE2D_DESC d;
-		color->GetDesc(&d);
-		if (m_Clean) {
-			D3D11_TEXTURE2D_DESC c;
-			m_Clean->GetDesc(&c);
-			if (c.Width != d.Width || c.Height != d.Height || c.Format != d.Format || c.MipLevels != d.MipLevels
-				|| c.SampleDesc.Count != d.SampleDesc.Count || c.SampleDesc.Quality != d.SampleDesc.Quality)
-				SafeRelease(m_Clean);
-		}
-		if (!m_Clean) {
-			D3D11_TEXTURE2D_DESC c = d;
-			c.Usage = D3D11_USAGE_DEFAULT;
-			c.BindFlags = d.BindFlags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
-			c.CPUAccessFlags = 0;
-			c.MiscFlags = 0;
-			if (FAILED(m_Device->CreateTexture2D(&c, nullptr, &m_Clean)) || !m_Clean) {
-				SafeRelease(m_Clean);
-				return Fail("clean colour: surface");
-			}
-		}
-		immediate->CopyResource(m_Clean, color);
-		m_CleanValid = true;
-		return true;
-	}
-
-	ID3D11Texture2D* CleanColor(ID3D11Texture2D* color) const { return m_CleanValid && m_Clean ? m_Clean : color; }
-	void DropCleanColor() { m_CleanValid = false; }
-
-	bool StoreReference(ID3D11DeviceContext* immediate, ID3D11Texture2D* color, ID3D11DepthStencilView* depth) {
-		m_RefValid = false;
-		if (!Ready() || !immediate || !color || !depth) return Fail("reference: not ready");
-		// The depth reduction needs the depth direction: the last frame's (it never changes mid-take).
-		PS_CONSTANT_BUFFER cb = {};
-		cb.camera[3] = m_Reversed ? 1.0f : 0.0f;
-		m_Ctx->UpdateSubresource(m_PsCb, 0, nullptr, &cb, 0, 0);
-		if (!CaptureColor(color, m_RefColor) || !CaptureDepth(depth, m_RefDepth)) { Discard(); return false; }
-		if (!Submit(immediate)) return Fail("reference: submit");
-		m_RefValid = true;
-		return true;
-	}
-
-	// `target` null: into the owned RGBA8 output (returned). Otherwise drawn straight over it.
-	ID3D11Texture2D* Compose(ID3D11DeviceContext* immediate, ID3D11Texture2D* color, ID3D11DepthStencilView* depth, const ComposeParams& p,
-		ID3D11RenderTargetView* target = nullptr) {
-		if (!Ready() || !immediate || !color) { Fail("compose: not ready"); return nullptr; }
-		// The players mask keys the sky by depth; the live gun mask (4) is the viewmodel depth band;
-		// the green-screen sky (5) finds the sky by depth too.
-		const bool needDepth = p.mode != 0 || p.mask == 1 || p.mask == 4 || p.mask == 5 || p.mask == 6;
-		const bool needRef = p.mask == 2;
-		if (needRef && !m_RefValid) { Fail("compose: gun pass without a Main reference this frame"); return nullptr; }
-		const bool singlePlayer = p.mask == 6;
-		const bool worldRef = (p.mask == 1 || singlePlayer) && p.worldRef && m_WorldRefValid;
-		if (p.mask == 1 && p.worldRef && !m_WorldRefValid) Fail("compose: players pass without a World Only reference, colour key only");
-		// Constants first: the MSAA depth reduction reads the depth direction from them.
-		D3D11_TEXTURE2D_DESC cd;
-		color->GetDesc(&cd);
-		Surface& colorCopy = TypedFromTypeless(cd.Format) == DXGI_FORMAT_R16G16B16A16_FLOAT ? m_ColorWide : m_Color;
-		PS_CONSTANT_BUFFER cb = {};
-		cb.modeMask[0] = p.mode;
-		cb.modeMask[1] = singlePlayer ? 6 : (worldRef ? 3 : p.mask);
-		cb.modeMask[2] = p.keySky ? 1 : 0;
-		cb.modeMask[3] = worldRef ? 1 : 0;
-		for (int k = 0; k < 4; ++k) cb.keyIn[k] = p.keyIn[k];
-		cb.keyOut[0] = p.keyOut[0]; cb.keyOut[1] = p.keyOut[1]; cb.keyOut[2] = p.keyOut[2]; cb.keyOut[3] = 1.0f;
-		cb.nearFar[0] = p.nearUnits; cb.nearFar[1] = p.farUnits; cb.nearFar[2] = p.skyCutoff;
-		for (int k = 0; k < 3; ++k) {
-			cb.camera[k] = p.camera[k]; cb.forward[k] = p.forward[k]; cb.right[k] = p.right[k]; cb.up[k] = p.up[k];
-		}
-		cb.camera[3] = p.reversedDepth ? 1.0f : 0.0f;
-		cb.depthRange[0] = p.depthMin; cb.depthRange[1] = p.depthMax;
-		for (int k = 0; k < 16; ++k) cb.invViewProj[k] = p.invViewProj[k];
-		cb.texel[0] = 1.0f / (float)cd.Width; cb.texel[1] = 1.0f / (float)cd.Height;
-		cb.texel[2] = (float)cd.Width; cb.texel[3] = (float)cd.Height;
-		cb.diff[0] = p.diffLo; cb.diff[1] = p.diffHi;
-		// Drawn straight into an sRGB view (the live game view): the colour read from it is already
-		// encoded, so write it linear and let the view encode it once, not twice (pale live plates).
-		if (target) {
-			D3D11_RENDER_TARGET_VIEW_DESC rd;
-			target->GetDesc(&rd);
-			cb.diff[2] = (rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || rd.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-				|| rd.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) ? 1.0f : 0.0f;
-		}
-		m_Ctx->UpdateSubresource(m_PsCb, 0, nullptr, &cb, 0, 0);
-		if (singlePlayer || p.mode == 5) {
-			const auto pm = Filmmaker::RenderPlayerMatte_Snapshot();
-			PS_PLAYER_MATTE_BUFFER pmCb = {};
-			pmCb.pmCounts[0] = pm.hasTarget ? 1 : 0;
-			pmCb.pmCounts[1] = pm.targetBoneCount;
-			pmCb.pmCounts[2] = pm.otherCount;
-			pmCb.pmCounts[3] = pm.highlight.enabled ? 1 : 0;
-			for (int k = 0; k < 4; ++k) {
-				pmCb.pmTargetBounds[k] = pm.targetBoundsCenter[k];
-				pmCb.pmTargetCapsule[k] = pm.targetCapsule[k];
-			}
-			pmCb.pmHighlight[0] = pm.highlight.dimWorld;
-			pmCb.pmHighlight[1] = pm.highlight.desaturateWorld;
-			pmCb.pmHighlight[2] = pm.highlight.outlineStrength;
-			pmCb.pmHighlightTint[0] = pm.highlight.tint[0];
-			pmCb.pmHighlightTint[1] = pm.highlight.tint[1];
-			pmCb.pmHighlightTint[2] = pm.highlight.tint[2];
-			pmCb.pmHighlightTint[3] = 1.0f;
-			for (int i = 0; i < 16; ++i) {
-				for (int k = 0; k < 4; ++k) {
-					pmCb.pmTargetBones[i][k] = pm.targetBones[i][k];
-					pmCb.pmOtherCapsules[i][k] = pm.otherCapsules[i][k];
-				}
-			}
-			m_Ctx->UpdateSubresource(m_PlayerMatteCb, 0, nullptr, &pmCb, 0, 0);
-		}
-		m_Reversed = p.reversedDepth;
-		if (!CaptureColor(color, colorCopy)) { Discard(); return nullptr; }
-		if (needDepth && (!depth || !CaptureDepth(depth, m_Depth))) { Discard(); Fail("compose: no depth"); return nullptr; }
-		if (!target && !m_Out.Ensure(m_Device, colorCopy.w, colorCopy.h, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, true)) {
-			Discard(); Fail("compose: output"); return nullptr;
-		}
-
-
-		ID3D11ShaderResourceView* srvs[5] = {
-			colorCopy.srv,
-			needDepth ? m_Depth.srv : nullptr,
-			needRef ? m_RefColor.srv : nullptr,
-			needRef ? m_RefDepth.srv : nullptr,
-			worldRef ? m_WorldDepth.srv : nullptr };
-		Draw(m_PsPass, target ? target : m_Out.rtv, colorCopy.w, colorCopy.h, srvs, 5);
-		if (!Submit(immediate)) { Fail("compose: submit"); return nullptr; }
-		return target ? color : m_Out.tex;
-	}
-
-	bool StoreWorldReference(ID3D11DeviceContext* immediate, ID3D11DepthStencilView* depth, const WorldReferenceView& view) {
-		m_WorldRefValid = false;
-		if (!Ready() || !immediate || !depth) return Fail("world reference: not ready");
-		PS_CONSTANT_BUFFER cb = {};
-		cb.camera[3] = m_Reversed ? 1.0f : 0.0f;
-		m_Ctx->UpdateSubresource(m_PsCb, 0, nullptr, &cb, 0, 0);
-		if (!CaptureDepth(depth, m_WorldDepth)) { Discard(); return false; }
-		if (!Submit(immediate)) return Fail("world reference: submit");
-		m_WorldRefValid = true;
-		m_WorldRefView = view;
-		m_WorldRefAge = 0;
-		return true;
-	}
-
-	ID3D11ShaderResourceView* WorldDepthSrv(WorldReferenceView& view) const {
-		if (!m_WorldRefValid || m_WorldRefAge > kWorldRefMaxAge || !m_WorldRefView.valid) return nullptr;
-		view = m_WorldRefView;
-		return m_WorldDepth.srv;
-	}
-
-	void NoteRenderEnded() { if (m_WorldRefAge <= kWorldRefMaxAge) ++m_WorldRefAge; }
-
-private:
 	bool Fail(const char* why) {
 		static std::atomic<unsigned> s_n{0};
 		if (MvmDebugLog_Active() && s_n.fetch_add(1, std::memory_order_relaxed) < 32)
@@ -438,19 +665,17 @@ private:
 		if (srvFmt == DXGI_FORMAT_UNKNOWN) {
 			Fail("depth: unsupported format");
 		} else if (d.SampleDesc.Count > 1) {
-			// Sample 0 of the MSAA buffer into an R32F target.
-			ID3D11ShaderResourceView* src = nullptr;
-			D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
-			sd.Format = srvFmt; sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
-			if (SUCCEEDED(m_Device->CreateShaderResourceView(tex, &sd, &src)) && src
-				&& dst.extracted.Ensure(m_Device, d.Width, d.Height, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, true)) {
+			// Sample 0 of the MSAA buffer into an R32F target using the 1-entry cached SRV.
+			m_UsedMsaaDepthThisRender = true;
+			ID3D11ShaderResourceView* src = m_MsaaDepthCache.GetOrCreate(m_Device, tex, d, srvFmt);
+			if (src && dst.extracted.Ensure(m_Device, d.Width, d.Height, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, true)) {
 				ID3D11ShaderResourceView* srvs[1] = { src };
 				Draw(m_PsDepthMs, dst.extracted.rtv, d.Width, d.Height, srvs, 1);
 				dst.srv = dst.extracted.srv;
 				ok = true;
 			} else Fail("depth: msaa view");
-			SafeRelease(src);
 		} else {
+			if (m_MsaaDepthCache.srv) m_MsaaDepthCache.Evict();
 			if (dst.copied.Ensure(m_Device, d.Width, d.Height, DepthTypeless(d.Format), srvFmt, false)) {
 				m_Ctx->CopyResource(dst.copied.tex, tex);
 				dst.srv = dst.copied.srv;
@@ -482,7 +707,7 @@ private:
 		const float bf[4] = {0, 0, 0, 0};
 		m_Ctx->OMSetBlendState(m_Bs, bf, 0xffffffff);
 		m_Ctx->Draw(4, 0);
-		ID3D11ShaderResourceView* nulls[5] = {};
+		ID3D11ShaderResourceView* nulls[6] = {};
 		m_Ctx->PSSetShaderResources(0, srvCount, nulls);
 		ID3D11RenderTargetView* nullRt[1] = {};
 		m_Ctx->OMSetRenderTargets(1, nullRt, nullptr);
@@ -501,18 +726,25 @@ private:
 	ID3D11RasterizerState* m_Rs = nullptr;
 	ID3D11DepthStencilState* m_Ds = nullptr;
 	ID3D11BlendState* m_Bs = nullptr;
+	bool m_PipelineAttempted = false;
 
 	// m_ColorWide: a float frame's copy (the EXR capture's green-screen sky), kept apart so the 8-bit
 	// and the float frame of one recorded frame do not reallocate one surface in turn.
-	Surface m_Color, m_ColorWide, m_RefColor, m_Out;
+	Surface m_Color, m_ColorWide, m_RefColor, m_Out, m_FaceNormals;
 	DepthSurface m_Depth, m_RefDepth, m_WorldDepth;
 	ID3D11Texture2D* m_Clean = nullptr; // this render's colour before the lens (KeepCleanColor)
+	MsaaDepthSrvCache m_MsaaDepthCache;
+	RenderEpochCache m_Epoch;
 	bool m_RefValid = false;
 	bool m_WorldRefValid = false;
 	// Renders since the reference: the most one frame draws (Main and the extra passes) with room to spare.
 	static constexpr int kWorldRefMaxAge = 24;
+	static constexpr int kIdleReleaseRenders = 120;
 	WorldReferenceView m_WorldRefView;
 	int m_WorldRefAge = 0;
+	int m_IdleRenders = 0;
+	bool m_HasTransientSurfaces = false;
+	bool m_UsedMsaaDepthThisRender = false;
 	bool m_CleanValid = false;
 	bool m_Reversed = false;
 };
@@ -523,6 +755,7 @@ Compositor g_Compositor;
 
 void BeginDevice(ID3D11Device* device) { g_Compositor.BeginDevice(device); }
 void EndDevice() { g_Compositor.EndDevice(); }
+void ReleaseTransientSurfaces() { g_Compositor.ReleaseTransientSurfaces(); }
 
 bool KeepCleanColor(ID3D11DeviceContext* immediate, ID3D11Texture2D* color) {
 	return g_Compositor.KeepCleanColor(immediate, color);

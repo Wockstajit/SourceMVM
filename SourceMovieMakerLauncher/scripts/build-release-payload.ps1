@@ -176,11 +176,36 @@ function New-PayloadZip {
 $runtimeStage = Join-Path $stagingDir 'runtime'
 New-Item -ItemType Directory -Path (Join-Path $runtimeStage 'x64') -Force | Out-Null
 # Exclude internal dev/MCP agent scripts (bin\x64\agent\) so they never ship to end users.
+# If environment-shaders has a manifest.txt (in the staged dir or default build tree), stage only
+# manifest-listed .cso files so stale orphan .cso files are never shipped.
+$defaultStageRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'build\source2-release')).TrimEnd('\')
+$resolvedStageRoot = [IO.Path]::GetFullPath($StageRoot).TrimEnd('\')
+$shaderManifestSource = $null
+$stagedShaderDir = Join-Path $binRoot 'x64\environment-shaders'
+$buildShaderDir = Join-Path $repoRoot 'build\x64-source2-release\AfxHookSource2\Release\environment-shaders'
+if (Test-Path -LiteralPath (Join-Path $stagedShaderDir 'manifest.txt')) {
+    $shaderManifestSource = $stagedShaderDir
+} elseif ($resolvedStageRoot -ieq $defaultStageRoot -and (Test-Path -LiteralPath (Join-Path $buildShaderDir 'manifest.txt'))) {
+    $shaderManifestSource = $buildShaderDir
+}
 Get-ChildItem -LiteralPath (Join-Path $binRoot 'x64') |
-    Where-Object { $_.Name -ine 'agent' } |
+    Where-Object { $_.Name -ine 'agent' -and (-not $shaderManifestSource -or $_.Name -ine 'environment-shaders') } |
     ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $runtimeStage 'x64') -Recurse -Force
     }
+if ($shaderManifestSource) {
+    $shaderDest = Join-Path $runtimeStage 'x64\environment-shaders'
+    New-Item -ItemType Directory -Path $shaderDest -Force | Out-Null
+    $manifestPath = Join-Path $shaderManifestSource 'manifest.txt'
+    $entries = @(Get-Content -LiteralPath $manifestPath | ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -match '^[0-9a-f]{1,16}\.cso$' } | Select-Object -Unique)
+    if ($entries.Count -eq 0) { throw "Environment shader manifest is empty: $manifestPath" }
+    foreach ($name in $entries) {
+        $srcFile = Join-Path $shaderManifestSource $name
+        if (-not (Test-Path -LiteralPath $srcFile)) { throw "Manifest shader missing: $srcFile" }
+        Copy-Item -LiteralPath $srcFile -Destination (Join-Path $shaderDest $name) -Force
+    }
+}
 # osu\ (bundled songs + skin) and easter-eggs\ (UwU sounds) are read from beside the hook.
 foreach ($extra in @('resources', 'osu', 'easter-eggs')) {
     $source = Join-Path $binRoot $extra

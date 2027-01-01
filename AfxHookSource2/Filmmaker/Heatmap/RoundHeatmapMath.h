@@ -182,26 +182,46 @@ struct Grid {
 	int players = 0;            // players with at least one stamp in the window
 };
 
+struct GridStats {
+	float baseZ = 0;
+	float maxVisits = 0;
+	size_t segments = 0;
+	int players = 0;
+};
+
 namespace detail {
 struct Work {
 	int size = 0;
-	std::vector<float> visits[2], zSum[2], zCount[2];
+	std::vector<uint16_t> visits[2], zCount[2];
+	std::vector<float> zSum[2];
 	std::vector<uint32_t> last; // (player + 1) << 24 | sample index of the last stamp
-	explicit Work(int n) : size(n) {
+	Work() = default;
+	explicit Work(int n) { Reset(n); }
+	void Reset(int n) {
+		size = n;
 		const size_t count = size_t(n) * size_t(n);
 		for (int l = 0; l < 2; ++l) {
-			visits[l].assign(count, 0.f);
+			visits[l].assign(count, 0u);
 			zSum[l].assign(count, 0.f);
-			zCount[l].assign(count, 0.f);
+			zCount[l].assign(count, 0u);
 		}
 		last.assign(count, 0u);
 	}
+	void Clear() {
+		size = 0;
+		for (int l = 0; l < 2; ++l) {
+			std::vector<uint16_t>().swap(visits[l]);
+			std::vector<float>().swap(zSum[l]);
+			std::vector<uint16_t>().swap(zCount[l]);
+		}
+		std::vector<uint32_t>().swap(last);
+	}
 	int Layer(size_t i, float z) const {
 		if (zCount[0][i] == 0) return 0;
-		const float d0 = std::fabs(z - zSum[0][i] / zCount[0][i]);
+		const float d0 = std::fabs(z - zSum[0][i] / float(zCount[0][i]));
 		if (d0 <= kLayerGap) return 0;
 		if (zCount[1][i] == 0) return 1;
-		const float d1 = std::fabs(z - zSum[1][i] / zCount[1][i]);
+		const float d1 = std::fabs(z - zSum[1][i] / float(zCount[1][i]));
 		if (d1 <= kLayerGap) return 1;
 		return d0 <= d1 ? 0 : 1;
 	}
@@ -209,9 +229,11 @@ struct Work {
 		const uint32_t prev = last[i];
 		const bool fresh = (prev >> 24) != (marker >> 24) || (marker & 0xFFFFFFu) - (prev & 0xFFFFFFu) > revisit;
 		const int l = Layer(i, z);
-		zSum[l][i] += z;
-		zCount[l][i] += 1;
-		if (fresh || visits[l][i] == 0) visits[l][i] += 1;
+		if (zCount[l][i] < 65535u) {
+			zSum[l][i] += z;
+			++zCount[l][i];
+		}
+		if ((fresh || visits[l][i] == 0) && visits[l][i] < 65535u) ++visits[l][i];
 		last[i] = marker;
 	}
 };
@@ -254,11 +276,10 @@ inline float FloorHeight(const PathSample& s, float& lastGround, bool& haveGroun
 	return haveGround ? (std::min)(s.z, lastGround) : s.z;
 }
 
-// Rasterises one round into the window. teams: 0 = everyone, 2 = T only, 3 = CT only.
-inline void BuildGrid(const RoundPaths& round, int sampleStep, const Window& w, Grid& out, int teams = 0) {
-	out = Grid{};
-	out.window = w;
-	if (!w.Valid()) return;
+namespace detail {
+inline bool RasterizeRound(const RoundPaths& round, int sampleStep, const Window& w, Work& work, GridStats& stats, int teams) {
+	stats = GridStats{};
+	if (!w.Valid()) return false;
 	const float reach = kBodyRadius + w.cell;
 	const float minX = w.x0 - reach, minY = w.y0 - reach, maxX = w.x0 + w.Extent() + reach, maxY = w.y0 + w.Extent() + reach;
 	auto inside = [&](float x, float y) { return x >= minX && x <= maxX && y >= minY && y <= maxY; };
@@ -270,10 +291,10 @@ inline void BuildGrid(const RoundPaths& round, int sampleStep, const Window& w, 
 		for (const auto& s : pl.samples)
 			if (inside(s.x, s.y)) { zLow = (std::min)(zLow, s.z); zHigh = (std::max)(zHigh, s.z); }
 	}
-	if (zLow > zHigh) return;
-	out.baseZ = std::round((zLow + zHigh) * .5f);
+	if (zLow > zHigh) return false;
+	stats.baseZ = std::round((zLow + zHigh) * .5f);
 
-	detail::Work work(w.size);
+	work.Reset(w.size);
 	const uint32_t revisit = uint32_t((std::max)(1.f, kRevisitSeconds * 64.f / float((std::max)(1, sampleStep))));
 	for (size_t pi = 0; pi < round.players.size() && pi < 255; ++pi) {
 		const auto& pl = round.players[pi];
@@ -299,25 +320,62 @@ inline void BuildGrid(const RoundPaths& round, int sampleStep, const Window& w, 
 			const float ax = havePrev ? px : s.x, ay = havePrev ? py : s.y, az = havePrev ? pz : z;
 			if ((std::max)(ax, s.x) >= minX && (std::min)(ax, s.x) <= maxX
 				&& (std::max)(ay, s.y) >= minY && (std::min)(ay, s.y) <= maxY) {
-				detail::StampSegment(work, w, ax, ay, az, s.x, s.y, z, kBodyRadius, who | (clock & 0xFFFFFFu), revisit);
-				++out.segments;
+				StampSegment(work, w, ax, ay, az, s.x, s.y, z, kBodyRadius, who | (clock & 0xFFFFFFu), revisit);
+				++stats.segments;
 				stamped = true;
 			}
 			px = s.x; py = s.y; pz = z;
 			havePrev = true;
 		}
-		if (stamped) ++out.players;
+		if (stamped) ++stats.players;
 	}
+	return true;
+}
+} // namespace detail
+
+// Rasterises one round into the window. teams: 0 = everyone, 2 = T only, 3 = CT only.
+inline void BuildGrid(const RoundPaths& round, int sampleStep, const Window& w, Grid& out, int teams = 0) {
+	out = Grid{};
+	out.window = w;
+	detail::Work work;
+	GridStats stats;
+	if (!detail::RasterizeRound(round, sampleStep, w, work, stats, teams)) return;
+	out.baseZ = stats.baseZ;
+	out.segments = stats.segments;
+	out.players = stats.players;
 
 	const size_t count = size_t(w.size) * size_t(w.size);
 	out.texels.assign(count * 4, 0.f);
 	for (size_t i = 0; i < count; ++i) {
 		for (int l = 0; l < 2; ++l) {
-			const float v = work.visits[l][i];
-			if (v <= 0) continue;
+			const uint16_t vc = work.visits[l][i];
+			if (vc == 0) continue;
+			const float v = float(vc);
 			out.texels[i * 4 + l * 2] = v;
-			out.texels[i * 4 + l * 2 + 1] = work.zSum[l][i] / work.zCount[l][i] - out.baseZ;
+			out.texels[i * 4 + l * 2 + 1] = work.zSum[l][i] / float(work.zCount[l][i]) - out.baseZ;
 			out.maxVisits = (std::max)(out.maxVisits, v);
+		}
+	}
+}
+
+// Direct half-float rasterisation using a reusable Work scratch buffer: skips the 16 MB float
+// intermediate vector and converts only non-empty texels (IEEE binary16 0.0f is 0u).
+template <class FloatToHalf>
+inline void BuildGridHalf(const RoundPaths& round, int sampleStep, const Window& w, detail::Work& work,
+	GridStats& stats, std::vector<uint16_t>& halfTexels, FloatToHalf&& toHalf, int teams = 0) {
+	halfTexels.clear();
+	if (!detail::RasterizeRound(round, sampleStep, w, work, stats, teams)) return;
+	const size_t count = size_t(w.size) * size_t(w.size);
+	halfTexels.assign(count * 4, 0u);
+	for (size_t i = 0; i < count; ++i) {
+		for (int l = 0; l < 2; ++l) {
+			const uint16_t vc = work.visits[l][i];
+			if (vc == 0) continue;
+			const float v = float(vc);
+			const float relZ = work.zSum[l][i] / float(work.zCount[l][i]) - stats.baseZ;
+			halfTexels[i * 4 + l * 2] = toHalf(v);
+			halfTexels[i * 4 + l * 2 + 1] = toHalf(relZ);
+			stats.maxVisits = (std::max)(stats.maxVisits, v);
 		}
 	}
 }

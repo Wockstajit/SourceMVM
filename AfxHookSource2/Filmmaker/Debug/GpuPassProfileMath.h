@@ -14,7 +14,7 @@ struct Interval {
 };
 
 // GPU time covered by at least one interval: nested or overlapping passes count once.
-inline uint64_t CoveredTicks(std::vector<Interval> intervals) {
+inline uint64_t CoveredTicksInPlace(std::vector<Interval>& intervals) {
     std::sort(intervals.begin(), intervals.end(), [](const Interval& a, const Interval& b) { return a.begin < b.begin; });
     uint64_t covered = 0, open = 0, close = 0;
     bool any = false;
@@ -27,6 +27,9 @@ inline uint64_t CoveredTicks(std::vector<Interval> intervals) {
     }
     if (any) covered += close - open;
     return covered;
+}
+inline uint64_t CoveredTicks(std::vector<Interval> intervals) {
+    return CoveredTicksInPlace(intervals);
 }
 
 // Rolling statistics over the last `Window` resolved frames. A pass that was not timed in a
@@ -56,17 +59,25 @@ public:
         const unsigned slot = m_next % Window;
         unsigned passes = 0;
         for (const auto& i : intervals) passes = (std::max)(passes, i.pass + 1);
-        if (m_passes.size() < passes) m_passes.resize(passes);
-        for (auto& p : m_passes) { p.ms.resize(Window, 0); p.calls.resize(Window, 0); p.ms[slot] = 0; p.calls[slot] = 0; }
+        if (m_passes.size() < passes) {
+            const size_t oldSize = m_passes.size();
+            m_passes.resize(passes);
+            for (size_t k = oldSize; k < m_passes.size(); ++k) {
+                m_passes[k].ms.assign(Window, 0);
+                m_passes[k].calls.assign(Window, 0);
+            }
+        }
+        for (auto& p : m_passes) { p.ms[slot] = 0; p.calls[slot] = 0; }
         for (const auto& i : intervals) {
             if (i.end < i.begin) continue;
             auto& p = m_passes[i.pass];
             p.ms[slot] += float(double(i.end - i.begin) * ms);
             ++p.calls[slot];
         }
-        m_frame.resize(Window, 0); m_covered.resize(Window, 0);
+        if (m_frame.size() < Window) { m_frame.assign(Window, 0); m_covered.assign(Window, 0); }
         m_frame[slot] = float(double(frameEnd - frameBegin) * ms);
-        m_covered[slot] = float(double(CoveredTicks(intervals)) * ms);
+        m_sortScratch = intervals;
+        m_covered[slot] = float(double(CoveredTicksInPlace(m_sortScratch)) * ms);
         ++m_next; m_frames = (std::min)(m_frames + 1, Window);
         m_dropped += droppedScopes;
     }
@@ -112,6 +123,7 @@ private:
     }
     std::vector<Pass> m_passes;
     std::vector<float> m_frame, m_covered;
+    std::vector<Interval> m_sortScratch;
     unsigned m_frames = 0, m_next = 0;
     uint64_t m_dropped = 0;
 };

@@ -32,8 +32,13 @@ public:
 	bool InRenders(PanelCtx& c) override { return !c.m.hud.crosshair.gameHudHidden; }
 
 	void Draw(PanelCtx& c, const Rect& game) override {
+		if (!game.Valid()) return;
 		const XH& x = c.m.hud.crosshair;
 		ImDrawList* dl = HudBackground();
+		// Clip strictly to the game picture so Smooth View lag near viewer edges never bleeds into
+		// Studio's surrounding panels or frame.
+		dl->PushClipRect(game.min, game.max, true);
+
 		if (x.debugBg) dl->AddRectFilled(game.min, game.max, Fade(Ink::Danger, 0.25f));
 
 		// The geometry scales with the game picture, as the game HUD does in Studio's viewer.
@@ -42,33 +47,74 @@ public:
 		if (screen.x > 0.0f && screen.y > 0.0f) k = std::min(game.W() / screen.x, game.H() / screen.y);
 		k = std::max(0.05f, std::min(1.0f, k));
 
+		// Optional screen-centre reference mark: four symmetric non-overlapping ticks with a quiet
+		// dark backing so centre drift stays legible on both dark interiors and bright skies without
+		// creating a double-blended centre blob.
 		if (x.centre) {
-			const ImVec2 m = game.Center();
-			const ImU32 cc = Wash(0x59);
-			dl->AddRectFilled(ImVec2(m.x - S(5.0f) * k, m.y), ImVec2(m.x + S(6.0f) * k, m.y + std::max(1.0f, S(1.0f) * k)), cc);
-			dl->AddRectFilled(ImVec2(m.x, m.y - S(5.0f) * k), ImVec2(m.x + std::max(1.0f, S(1.0f) * k), m.y + S(6.0f) * k), cc);
+			const float ct = std::max(1.0f, std::round(S(1.0f) * k));
+			const float cl = std::max(3.0f, std::round(S(4.0f) * k));
+			const float cg = std::max(2.0f, std::round(S(2.0f) * k));
+			const float mx0 = std::floor(game.Center().x - ct * 0.5f + 0.5f);
+			const float my0 = std::floor(game.Center().y - ct * 0.5f + 0.5f);
+			const ImU32 back = Fade(Tone::HudOutline, 0.52f);
+			const ImU32 fg = Wash(0x7a);
+			const auto tick = [&](float x0, float y0, float w, float h, ImU32 col) {
+				dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + w, y0 + h), col);
+			};
+			const auto drawCenterTicks = [&](float grow, ImU32 col) {
+				tick(mx0 - cg - cl - grow, my0 - grow, cl + grow * 2.0f, ct + grow * 2.0f, col);
+				tick(mx0 + ct + cg - grow, my0 - grow, cl + grow * 2.0f, ct + grow * 2.0f, col);
+				tick(mx0 - grow, my0 - cg - cl - grow, ct + grow * 2.0f, cl + grow * 2.0f, col);
+				tick(mx0 - grow, my0 + ct + cg - grow, ct + grow * 2.0f, cl + grow * 2.0f, col);
+			};
+			drawCenterTicks(1.0f, back);
+			drawCenterTicks(0.0f, fg);
 		}
 
 		// sy 1 is the top; screen y grows downward.
 		const float px = game.min.x + x.sx * game.W();
 		const float py = game.min.y + (1.0f - x.sy) * game.H();
-		if (!std::isfinite(px) || !std::isfinite(py)) return;
-		// Behind the camera, or so far off-axis the projection means nothing: no reticle rather than one
-		// smeared along the edge.
-		if (!x.front || px < game.min.x - game.W() || px > game.max.x + game.W() || py < game.min.y - game.H()
-			|| py > game.max.y + game.H())
+		if (!x.front || !std::isfinite(px) || !std::isfinite(py)) {
+			dl->PopClipRect();
 			return;
-
-		const ImU32 col = IM_COL32(x.r, x.g, x.b, x.a);
-		const float size = S(x.size) * k, gap = S(x.gap) * k, t = std::max(1.0f, S(x.thick) * k), half = t * 0.5f;
-		const auto bar = [&](float x0, float y0, float w, float h) { dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + w, y0 + h), col); };
-		if (size > 0.0f) {
-			bar(px - gap - size, py - half, size, t);
-			bar(px + gap, py - half, size, t);
-			bar(px - half, py - gap - size, t, size);
-			bar(px - half, py + gap, t, size);
 		}
-		if (x.dot) bar(px - half, py - half, t, t);
+
+		// Integer-snapped symmetric geometry eliminates sub-pixel shimmer during motion and keeps all
+		// four arms identical in thickness.
+		const float t = std::max(1.0f, std::round(S(x.thick) * k));
+		const float size = x.size > 0.0f ? std::max(1.0f, std::round(S(x.size) * k)) : 0.0f;
+		const float rawGap = std::max(0.0f, std::round(S(x.gap) * k));
+		const float armGap = std::max(0.0f, std::round(rawGap - t * 0.5f));
+		const float extent = armGap + size + t + 2.0f;
+		if (px + extent < game.min.x || px - extent > game.max.x || py + extent < game.min.y || py - extent > game.max.y) {
+			dl->PopClipRect();
+			return;
+		}
+
+		const float x0 = std::floor(px - t * 0.5f + 0.5f);
+		const float y0 = std::floor(py - t * 0.5f + 0.5f);
+		const auto drawCrosshair = [&](float grow, ImU32 col) {
+			const auto bar = [&](float bx, float by, float bw, float bh) {
+				dl->AddRectFilled(ImVec2(bx - grow, by - grow), ImVec2(bx + bw + grow, by + bh + grow), col);
+			};
+			if (size > 0.0f) {
+				bar(x0 - armGap - size, y0, size, t);
+				bar(x0 + t + armGap, y0, size, t);
+				bar(x0, y0 - armGap - size, t, size);
+				bar(x0, y0 + t + armGap, t, size);
+			}
+			if (x.dot) bar(x0, y0, t, t);
+		};
+
+		// Two-pass draw: restrained 1 px dark contrast outline behind all shapes before colored fill
+		// guarantees >= 4.5:1 legibility over bright skies/sand without cutting across zero-gap joins.
+		if (x.a > 0) {
+			const float alphaFrac = (float)x.a / 255.0f;
+			drawCrosshair(1.0f, Fade(Tone::HudOutline, 0.72f * alphaFrac));
+			drawCrosshair(0.0f, IM_COL32(x.r, x.g, x.b, x.a));
+		}
+
+		dl->PopClipRect();
 	}
 };
 

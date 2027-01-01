@@ -33,6 +33,8 @@ std::atomic<bool> g_suppress{ false };
 std::atomic<unsigned long long> g_calls{ 0 };
 std::atomic<unsigned long long> g_suppressed{ 0 };
 std::string g_unavailableReason;
+void* g_sceneSystemDll = nullptr;
+bool g_installAttempted = false;
 bool g_installed = false;
 
 void* __fastcall New_CopySstBuilder(void* self, void* a2, void* a3, void* a4) {
@@ -75,18 +77,17 @@ void* __fastcall New_CopySstBuilder(void* self, void* a2, void* a3, void* a4) {
 	return g_original(self, a2, a3, a4);
 }
 
-} // namespace
-
-void ShadowStageProbe_Install(void* sceneSystemDll) {
-	if (g_installed) return;
-	if (!sceneSystemDll) {
+void EnsureInstalled() {
+	if (g_installed || g_installAttempted) return;
+	g_installAttempted = true;
+	if (!g_sceneSystemDll) {
 		g_unavailableReason = "scenesystem.dll handle was null.";
 		return;
 	}
 
 	MemRange textRange = MemRange(0, 0);
 	{
-		ImageSectionsReader reader((HMODULE)sceneSystemDll);
+		ImageSectionsReader reader((HMODULE)g_sceneSystemDll);
 		if (!reader.Eof()) textRange = reader.GetMemRange();
 	}
 	if (textRange.IsEmpty()) {
@@ -124,17 +125,28 @@ void ShadowStageProbe_Install(void* sceneSystemDll) {
 		g_suppress.load() ? 1 : 0);
 }
 
+} // namespace
+
+void ShadowStageProbe_Install(void* sceneSystemDll) {
+	// Defer pattern scan and DetourAttach until the research probe is explicitly used.
+	g_sceneSystemDll = sceneSystemDll;
+	if (!sceneSystemDll) {
+		g_unavailableReason = "scenesystem.dll handle was null.";
+	}
+}
+
 bool ShadowStageProbe_Available(std::string* outReason) {
 	if (g_installed) return true;
 	if (outReason) {
 		*outReason = g_unavailableReason.empty()
-			? std::string("CopySSTDepthToCSM probe not installed yet.")
+			? (g_sceneSystemDll ? std::string("deferred until armed") : std::string("CopySSTDepthToCSM probe not installed yet."))
 			: g_unavailableReason;
 	}
 	return false;
 }
 
 void ShadowStageProbe_SetLogging(bool enabled) {
+	if (enabled) EnsureInstalled();
 	g_logging.store(enabled, std::memory_order_relaxed);
 	MvmDebugLog_LinefAlways("world.shadowstage", "logging=%d", enabled ? 1 : 0);
 }
@@ -144,6 +156,7 @@ bool ShadowStageProbe_Logging() {
 }
 
 void ShadowStageProbe_SetSuppressCopy(bool enabled) {
+	if (enabled) EnsureInstalled();
 	g_suppress.store(enabled, std::memory_order_relaxed);
 	MvmDebugLog_LinefAlways("world.shadowstage",
 		"suppressCopy=%d installed=%d calls=%llu suppressed=%llu",
@@ -211,6 +224,7 @@ void ShadowStageProbe_RunCommand(int argc, advancedfx::ICommandArgs* args, const
 		return;
 	}
 	if (0 == _stricmp(op, "status") || 0 == _stricmp(op, "probe")) {
+		EnsureInstalled();
 		std::string reason;
 		advancedfx::Message(
 			"shadowstage: ok=%s logging=%s suppress=%s calls=%llu suppressed=%llu\n"

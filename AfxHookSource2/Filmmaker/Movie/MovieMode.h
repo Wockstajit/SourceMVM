@@ -38,6 +38,9 @@ public:
 	// holds the mouse no legacy release arrives. Ends a right-click look (the editor gets the mouse
 	// back) and a hold-to-look on our free cam outside the workspaces. Safe to call twice.
 	void OnButtonUp(int button);
+	// The window lost the keyboard: no release arrives for a key held right now, so none counts as
+	// held. A Ctrl kept that way turned every later wheel notch into a field of view step.
+	void OnFocusLost();
 	bool OnMouseWheel(int delta, bool shiftDown, bool ctrlDown, int x = -1, int y = -1);
 	// Left button down at client (x, y) inside a workspace. A click on a panel in GAME mode switches
 	// to UI mode and returns true: the caller hands this press (and its release) straight to the
@@ -89,18 +92,27 @@ private:
 	bool m_controlDown = false; // input-thread modifier state for Ctrl+Z curve undo
 	bool m_shiftDown = false;   // input-thread modifier state for Ctrl+Shift+Z curve redo
 	bool m_spaceDown = false;   // input-thread Space state; swallows OS auto-repeat so transport toggles once per press
+	bool m_leftDown = false;    // input-thread Left arrow state for auto-repeat throttling
+	bool m_rightDown = false;   // input-thread Right arrow state for auto-repeat throttling
+	std::chrono::steady_clock::time_point m_lastArrowSkip{};
 	bool m_modeDirty = false;
 	Mode m_pendingMode = Mode::Default;
 	int m_pendingCycle = 0;     // wheel notches not applied yet: + next camera, - previous
 	int m_pendingSpeed = 0;     // Shift+wheel notches for CS2's free-cam speed, not applied yet
 	int m_pendingFov = 0;       // Ctrl+wheel notches for the FOV, not applied yet
-	bool m_rollLeft = false;    // Z held in CS2's free cam
-	bool m_rollRight = false;   // X held in CS2's free cam
+	int m_pendingSkipSteps = 0; // coalesced Left/Right / bar skip steps (applied on main thread)
+	std::atomic<bool> m_rollLeft{ false };    // Z held in CS2's free cam
+	std::atomic<bool> m_rollRight{ false };   // X held in CS2's free cam
+	std::atomic<bool> m_hasPendingWork{ false }; // lock-free fast-path for FlushActions()
+	Mode m_mainMode = Mode::Default; // main thread only: mirror of m_mode
+	int m_skipBaseTick = -1;    // main thread only: coalesced target tick for rapid skips
+	std::chrono::steady_clock::time_point m_lastSkipSent{};
 	float m_roll = 0.f;         // main thread only: roll added to CS2's free cam (degrees)
 	// main thread only: the Ctrl+wheel zoom in one of CS2's cameras, and the camera it belongs to
 	bool m_wheelFovOn = false;
 	float m_wheelFov = 90.f;
 	Mode m_wheelFovMode = Mode::Default;
+	int m_wheelFovPawn = -1;    // the watched player it was set on, -1 in the free cam
 	std::vector<std::string> m_cmdQueue;
 	// The workspace preview (guarded by m_mutex; written by SetUiClickRegions).
 	bool m_uiPreviewValid = false;

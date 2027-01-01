@@ -15,7 +15,9 @@ namespace Ui {
 struct DemoModel {
 	bool loaded = false;          // a demo is playing (or paused)
 	bool paused = true;
+	bool seeking = false;         // true during brief mid-seek debounce blip (demo_gototick)
 	std::string map;              // "de_mirage"
+	std::string demoName;         // loaded .dem basename without extension ("" if none/unknown)
 	int tick = 0;                 // current tick
 	int firstTick = 0;            // first and last tick of the demo
 	int lastTick = 0;
@@ -62,12 +64,21 @@ struct DemoModel {
 	};
 	std::vector<Player> playerList; // same roster with team + alive state for color-coded pickers
 
+	bool HasBounds() const { return loaded && lastTick > firstTick && tickRate > 0.0; }
 	double Seconds(int t) const { return tickRate > 0.0 ? (double)(t - firstTick) / tickRate : 0.0; }
 	double Now() const { return Seconds(tick); }
-	double Length() const { return Seconds(lastTick); }
+	double Length() const { return lastTick > firstTick ? Seconds(lastTick) : 0.0; }
 	const Round* RoundAt(int t) const {
 		for (const Round& r : rounds)
-			if (t >= r.startTick && t <= r.endTick) return &r;
+			if (r.endTick > r.startTick && t >= r.startTick && t <= r.endTick) return &r;
+		// Fallback for an open/in-progress round before its endTick is known (partial scan).
+		for (std::size_t i = 0; i < rounds.size(); ++i) {
+			const Round& r = rounds[i];
+			if (r.endTick <= r.startTick && t >= r.startTick) {
+				if (i + 1 < rounds.size() && t >= rounds[i + 1].startTick) continue;
+				return &r;
+			}
+		}
 		return nullptr;
 	}
 };

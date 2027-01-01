@@ -12,6 +12,9 @@
 
 #include "../../AfxHookSource2/Filmmaker/Ui/UiModel.h"
 
+#include "../../AfxHookSource2/Filmmaker/Movie/EditOrderMath.h"
+
+#include <cstdint>
 #include <string>
 
 namespace Filmmaker {
@@ -42,11 +45,16 @@ void InitRender(Model& m);      bool SimulateRender(Model& m, const std::string&
 void InitHud(Model& m);         bool SimulateHud(Model& m, const std::string& line);         // HudStandin.cpp
 void InitSceneEditor(Model& m); bool SimulateSceneEditor(Model& m, const std::string& line); // SceneEditorStandin.cpp
 
+// When the camera path's next undo and redo steps were made, 0 none (Movie/EditOrderMath.h).
+void PathStamps(uint64_t& undo, uint64_t& redo); // PathStandin.cpp
+
 // Advances time-based stand-in state (demo playback, a playing path) by dt seconds.
 void Tick(Model& m, float dt);  // DemoStandin.cpp
 // Rebuilds the timeline's tracks from the path and demo models, so a line another stand-in took
 // (movekey, delkey, undo) shows on the timeline the same frame. Tick calls it last.
 void SyncTimeline(Model& m);    // TimelineStandin.cpp
+// The scene keys' values at the playhead, and their curves for the graph. Tick calls it after that.
+void SyncSceneKeys(Model& m);   // SceneKeysStandin.cpp
 
 } // namespace Mock
 } // namespace Ui

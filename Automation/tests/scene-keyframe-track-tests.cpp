@@ -29,20 +29,26 @@ int main(int argc,char** argv) {try {
     }
     auto name=[&](const char* id){const auto* s=FindSpec(catalog,id);return s?s->label:std::string();};
     auto group=[&](const char* id){const auto* s=FindSpec(catalog,id);return s?s->group:std::string();};
-    Check(name("env.sunAzimuth")=="Sun azimuth"&&name("env.sunElevation")=="Sun elevation","procedural sun named as CONFIG's SKY page");
+    Check(name("rt.time")=="Time of day"&&name("rt.sun_path")=="Sun direction","ray tracing keys named as the Ray Tracing card");
     Check(name("sunPosition.yaw")=="Custom sun azimuth"&&name("sunPosition.pitch")=="Custom sun elevation","absolute sun position says azimuth/elevation");
     Check(name("lightDirection.yaw")=="Sun rotate"&&name("lightDirection.pitch")=="Sun tilt","map sun named as CONFIG's Sun page");
-    Check(group("env.sunAzimuth")=="Sky"&&group("env.fogDensity")=="Fog"&&group("env.snow")=="Ground"&&group("env.bloom")=="Looks","environment groups follow CONFIG's ENVIRONMENT cards");
+    Check(group("rt.time")=="Ray Tracing"&&group("rt.map_lights")=="Ray Tracing"&&group("env.fogDensity")=="Fog"&&group("env.snow")=="Ground"&&group("env.bloom")=="Looks","environment groups follow CONFIG's ENVIRONMENT cards");
     // The 2026-11 audit: looks that change over a shot are keyable, a climate RGB is ONE colour (as
     // CONFIG's colour bar edits it), and quality, mode, rebuild and seed settings stay in CONFIG.
     auto type=[&](const char* id){const auto* s=FindSpec(catalog,id);return s?s->type:ChannelType::SkyId;};
-    for(const char* id:{"env.sunColor","env.moonColor","env.groundFogColor","env.groundFogShadeColor"})
+    for(const char* id:{"rt.sun_color","env.sandColor","env.groundFogColor","env.groundFogShadeColor"})
         Check(type(id)==ChannelType::Colour&&FindSpec(catalog,id)->components==3&&FindSpec(catalog,id)->max==255,(std::string("climate colour is one colour channel: ")+id).c_str());
-    for(const char* id:{"env.sunColorR","env.moonColorG","env.groundFogColorB","env.groundFogShadeR"})
+    for(const char* id:{"env.sandColorR","env.groundFogColorB","env.groundFogShadeR"})
         Check(!FindSpec(catalog,id),(std::string("no per-component climate channel: ")+id).c_str());
-    for(const char* id:{"env.moon","env.moonPhase","env.moonSize","env.cloudRain","env.mapLightPower","env.playerFill","env.bounce","env.lampAngle","env.shadowSoftness","env.exposureBias","env.snowDepth","env.stormStrength"})
+    for(const char* id:{"rt.moon","rt.moon_phase","rt.moon_size","rt.sky_clouds","rt.sky_haze","rt.map_lights","rt.player_fill","rt.gi_bounce","rt.lamp_angle","rt.shadow_softness","rt.exposure_bias","env.snowDepth","env.stormStrength"})
         Check(type(id)==ChannelType::Float,(std::string("keyable look: ")+id).c_str());
-    Check(type("env.hideMapClouds")==ChannelType::Bool,"hide map clouds is a switch key");
+    Check(type("rt.sun_path")==ChannelType::Angle,"the sun's path turns the short way round");
+    // The old sky and lighting are gone: no property left, and a track that keyed them still loads.
+    for(int i=0;i<Environment::ClimateCount;++i)if(Environment::IsRetiredLightingKey(i))
+        Check(!FindSpec(catalog,std::string("env.")+Environment::ClimateSpecs()[i].key),(std::string("no key for the old lighting: ")+Environment::ClimateSpecs()[i].key).c_str());
+    for(const char* id:{"env.sky","env.timeOfDay","env.sunElevation","env.sunColor","env.moonColor","env.clouds","env.ambient","env.mapLightPower","env.exposureBias"})
+        Check(RetiredProperty(id),(std::string("a track that keyed it loads without it: ")+id).c_str());
+    for(const auto& s:catalog)Check(!RetiredProperty(s.id),("a live property is not retired: "+s.id).c_str());
     for(const char* id:{"env.stormSeed","env.stormX","env.autoExposure","env.contactShadows","env.ao","env.relighting","env.bounceSteps","env.rainTexture","env.moonAzimuth","env.particleDetail",
                         "lens.dof.on","lens.flare.on","lens.dof.auto","lens.dof.blades","lens.flare.ghosts","lens.flare.tint","lens.dof.quality"})
         Check(!FindSpec(catalog,id),(std::string("CONFIG-only setting excluded: ")+id).c_str());
@@ -57,10 +63,9 @@ int main(int argc,char** argv) {try {
     for(const char* id:{"lens.dof.focus","lens.dof.fstop","lens.dof.focalLength","lens.flare.intensity","lens.flare.dirt"})
         Check(FindSpec(catalog,id)&&FindSpec(catalog,id)->family=="camera"&&FindSpec(catalog,id)->source==id,(std::string("lens key on CONFIG's CAMERA tab: ")+id).c_str());
     Check(group("lens.dof.focus")=="Depth of field"&&group("lens.flare.halo")=="Lens flare"&&name("lens.dof.focus")=="Focus distance","lens keys sit on their CONFIG cards");
-    Check(name("env.sunColor")=="Sun colour"&&group("env.sunColor")=="Sky"&&group("env.mapLightPower")=="Lighting"&&group("env.groundFogShadeColor")=="Fog"&&group("env.stormStrength")=="Lightning","new keys sit on their CONFIG cards");
+    Check(name("rt.sun_color")=="Sun color"&&group("env.groundFogShadeColor")=="Fog"&&group("env.stormStrength")=="Lightning","new keys sit on their CONFIG cards");
     auto at=[&](const char* id){for(size_t i=0;i<catalog.size();++i)if(catalog[i].id==id)return int(i);return -1;};
-    Check(at("env.stars")<at("env.sunColor")&&at("env.sunColor")<at("env.moon")&&at("env.moonColor")<at("env.clouds"),"Sky keys in CONFIG's Sun & sky, Moon, Clouds order");
-    Check(at("env.mapLightPower")<at("env.ambient")&&at("env.ambient")<at("env.playerFill")&&at("env.shadowSoftness")<at("env.exposureBias"),"Lighting keys in CONFIG's Light, Shadows, Exposure order");
+    Check(at("rt.time")<at("rt.sky_clouds")&&at("rt.sky_clouds")<at("rt.moon")&&at("rt.moon")<at("rt.map_lights")&&at("rt.map_lights")<at("rt.exposure_bias")&&at("rt.exposure_bias")<at("env.fogDensity"),"Ray Tracing keys in table order, before Fog");
     Check(at("env.groundFogBillowSize")<at("env.groundFogColor")&&at("env.groundFogShadows")<at("env.groundFogShadeColor")&&at("env.groundFogShadeColor")<at("env.groundFogFlow"),"ground fog colours where CONFIG's Light group shows them");
     Check(at("env.snowDepth")<at("env.stormStrength")&&at("env.snow")<at("env.snowDepth"),"Lightning follows Ground, as on CONFIG's Weather card");
     Check(FindSpec(catalog,"env.sand")&&FindSpec(catalog,"env.sandDepth")&&FindSpec(catalog,"env.sandHarmonize")&&FindSpec(catalog,"env.sandColor")&&FindSpec(catalog,"env.tumbleweeds")&&
@@ -70,9 +75,9 @@ int main(int argc,char** argv) {try {
     Check(at("env.weather.type")<at("env.weather.count")&&at("env.weather.count")<at("env.weather.windSpeed")&&at("env.weather.windDirection")<at("env.gusts")&&at("env.gusts")<at("env.foliageWind")&&at("env.foliageWind")<at("env.gustDensity"),"Weather keys in CONFIG's Weather card order");
     Check(at("env.storm")<at("env.stormStrength")&&at("lens.flare.dirt")<at("exposure"),"Lightning switch first; CONFIG's CAMERA tab before EFFECTS");
     {
-        const auto& sun=Environment::ClimateColours()[0];
-        Check(std::fabs(Environment::ClimateColourToKey(sun,1.f)-127.5)<1e-9&&std::fabs(Environment::ClimateColourFromKey(sun,0,127.5)-1.f)<1e-6,"sun colour key is CONFIG's bar: 255 is 2");
-        Check(Environment::ClimateColourToKey(sun,9.f)==255&&Environment::ClimateColourFromKey(Environment::ClimateColours()[2],0,255)==1.f,"colour keys stay in range");
+        const auto& fog=Environment::ClimateColours()[0];
+        Check(std::fabs(Environment::ClimateColourToKey(fog,.5f)-127.5)<1e-9&&std::fabs(Environment::ClimateColourFromKey(fog,0,127.5)-.5f)<1e-6,"a colour key is CONFIG's bar: 255 is 1");
+        Check(Environment::ClimateColourToKey(fog,9.f)==255&&Environment::ClimateColourFromKey(Environment::ClimateColours()[2],0,255)==1.f,"colour keys stay in range");
     }
     SceneKeyframeTrack track;
     track.BeginEdit();track.data.armed.insert(exposure.id);int first=track.Put(exposure,100,{{1},{}});track.EndEdit();
@@ -209,6 +214,37 @@ int main(int argc,char** argv) {try {
         path.data.muted.insert(px->id);
         pts=SamplePositionPath(path.data,9,rest,2,4096);
         Check(pts.size()==1&&pts[0][0]==1&&pts[0][1]==50,"a muted channel sits at rest and adds no ticks");
+    }
+    // Camera and scene keys edited by one action (the same frame) are one step for Ctrl+Z and Ctrl+Y;
+    // steps of the same side, or of another frame, stay apart.
+    {
+        using EditOrder::History;
+        EditOrder::Clock clock;
+        const uint64_t camera1=clock.Next(History::Camera),camera2=clock.Next(History::Camera);
+        Check(camera1!=camera2,"two steps of one side never share a stamp");
+        Check(clock.FromThisFrame(camera1)&&clock.FromThisFrame(camera2),"a frame knows its own steps");
+        clock.NewFrame();
+        Check(!clock.FromThisFrame(camera2),"and not the last frame's");
+        const uint64_t scene1=clock.Next(History::Scene);
+        Check(scene1>camera2&&EditOrder::NextUndo(camera2,scene1)==History::Scene,"the newest edit goes first");
+        clock.NewFrame();
+        const uint64_t scene2=clock.Next(History::Scene),camera3=clock.Next(History::Camera),camera4=clock.Next(History::Camera);
+        Check(scene2==camera3&&camera4>camera3,"one action on both sides is one step");
+        Check(EditOrder::NextUndo(camera3,scene2)==History::Both,"and is undone on both sides");
+        Check(EditOrder::NextRedo(camera3,scene2,camera2,scene1)==History::Both,"and redone on both sides");
+        Check(EditOrder::NextUndo(0,0)==History::None,"nothing to undo");
+    }
+    // Another demo's track starts empty, and never at a revision the last demo already had.
+    {
+        SceneKeyframeTrack track;
+        const int fresh=track.revision;
+        track.Reset();
+        const int first=track.revision;
+        track.BeginEdit();track.data.armed.insert("sky");track.EndEdit();
+        const int edited=track.revision;
+        track.Reset();
+        Check(first!=fresh&&edited!=first&&track.revision>edited,"a loaded track has a new revision");
+        Check(track.data.armed.empty()&&!track.CanUndo(),"and nothing of the old one");
     }
     std::cout<<"Scene key catalog, sampling, transactions and serialization passed.\n";return 0;
 } catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

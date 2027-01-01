@@ -96,10 +96,69 @@ Header ParseHeader(const std::vector<uint8_t> &b, size_t at) {
     return h;
 }
 
+// Decodes one 4x4 block into 64 RGBA bytes.
+void DecodeBcBlock(uint8_t format, const uint8_t *src, uint8_t block[4 * 4 * 4]) {
+    std::memset(block, 0, 4 * 4 * 4);
+    switch (format) {
+    case DXT1:
+        bcdec_bc1(src, block, 16);
+        for (int p = 0; p < 16; ++p) block[p * 4 + 3] = 255;
+        break;
+    case DXT5: bcdec_bc3(src, block, 16); break;
+    case BC7: bcdec_bc7(src, block, 16); break;
+    case ATI1N: {
+        uint8_t r[16];
+        bcdec_bc4(src, r, 4);
+        for (int p = 0; p < 16; ++p) { block[p * 4] = r[p]; block[p * 4 + 3] = 255; }
+        break;
+    }
+    default: {
+        uint8_t rg[32];
+        bcdec_bc5(src, rg, 8);
+        for (int p = 0; p < 16; ++p) { block[p * 4] = rg[p * 2]; block[p * 4 + 1] = rg[p * 2 + 1]; block[p * 4 + 3] = 255; }
+        break;
+    }
+    }
+}
+
+// Locates or LZ4-decompresses mip 0; returns pointer + size (zero-copy when uncompressed).
+const uint8_t *LoadMip0(const std::vector<uint8_t> &bytes, const ResourceBlock &data, const Header &h,
+                        std::vector<uint8_t> &scratch, size_t &mipSize) {
+    size_t at = size_t(data.offset) + data.size;
+    for (int level = h.mips - 1; level > 0; --level) {
+        int size = h.BufferSize(level);
+        if (!h.compressedMipSizes.empty() && size_t(level) < h.compressedMipSizes.size()) size = std::min(size, h.compressedMipSizes[size_t(level)]);
+        at += size_t(size);
+    }
+    const int size = h.BufferSize(0);
+    const int stored = h.compressedMips && !h.compressedMipSizes.empty() ? h.compressedMipSizes[0] : size;
+    if (size < 0 || at > bytes.size() || size_t(std::min(stored, size)) > bytes.size() - at)
+        throw MapDataError("truncated texture data");
+    mipSize = size_t(size);
+    if (stored >= size) return bytes.data() + at;
+    scratch.resize(size_t(size));
+    const int written = LZ4_decompress_safe(reinterpret_cast<const char *>(bytes.data() + at),
+                                            reinterpret_cast<char *>(scratch.data()), stored, size);
+    if (written != size) throw MapDataError("texture LZ4 decompression failed");
+    return scratch.data();
+}
+
+const std::array<double, 256> &SrgbToLinearLut() {
+    static const std::array<double, 256> table = [] {
+        std::array<double, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            const double c = i / 255.0;
+            t[size_t(i)] = c <= .04045 ? c / 12.92 : std::pow((c + .055) / 1.055, 2.4);
+        }
+        return t;
+    }();
+    return table;
+}
+
 } // namespace
 
 TextureSize ReadTextureSize(const std::vector<uint8_t> &bytes) {
-    const Resource resource(bytes);
+    const ResourceView resource(bytes.data(), bytes.size());
     const ResourceBlock *data = resource.Block("DATA");
     if (!data) throw MapDataError("texture has no DATA block");
     const Header h = ParseHeader(bytes, data->offset);
@@ -107,7 +166,7 @@ TextureSize ReadTextureSize(const std::vector<uint8_t> &bytes) {
 }
 
 Image DecodeTexture(const std::vector<uint8_t> &bytes) {
-    const Resource resource(bytes);
+    const ResourceView resource(bytes.data(), bytes.size());
     const ResourceBlock *data = resource.Block("DATA");
     if (!data) throw MapDataError("texture has no DATA block");
     const Header h = ParseHeader(bytes, data->offset);
@@ -118,22 +177,9 @@ Image DecodeTexture(const std::vector<uint8_t> &bytes) {
     image.height = h.ActualHeight();
     image.rgba.assign(size_t(image.width) * image.height * 4, 0);
 
-    size_t at = size_t(data->offset) + data->size;
-    for (int level = h.mips - 1; level > 0; --level) {
-        int size = h.BufferSize(level);
-        if (!h.compressedMipSizes.empty() && size_t(level) < h.compressedMipSizes.size()) size = std::min(size, h.compressedMipSizes[size_t(level)]);
-        at += size_t(size);
-    }
-    const int size = h.BufferSize(0);
-    std::vector<uint8_t> mip(static_cast<size_t>(size));
-    const int stored = h.compressedMips && !h.compressedMipSizes.empty() ? h.compressedMipSizes[0] : size;
-    if (at > bytes.size() || size_t(std::min(stored, size)) > bytes.size() - at) throw MapDataError("truncated texture data");
-    if (stored >= size) {
-        std::memcpy(mip.data(), bytes.data() + at, size_t(size));
-    } else {
-        const int written = LZ4_decompress_safe(reinterpret_cast<const char *>(bytes.data() + at), reinterpret_cast<char *>(mip.data()), stored, size);
-        if (written != size) throw MapDataError("texture LZ4 decompression failed");
-    }
+    std::vector<uint8_t> scratch;
+    size_t mipSize = 0;
+    const uint8_t *mip = LoadMip0(bytes, *data, h, scratch, mipSize);
 
     const int w = image.width, hgt = image.height, bw = h.width, bh = h.height;
     uint8_t *out = image.rgba.data();
@@ -142,32 +188,12 @@ Image DecodeTexture(const std::vector<uint8_t> &bytes) {
     case DXT1: case DXT5: case BC7: case ATI1N: case ATI2N: {
         const int blockBytes = h.format == DXT1 || h.format == ATI1N ? 8 : 16;
         const int bx = (bw + 3) / 4, by = (bh + 3) / 4;
-        if (size_t(bx) * by * blockBytes > mip.size()) throw MapDataError("truncated texture blocks");
+        if (size_t(bx) * by * blockBytes > mipSize) throw MapDataError("truncated texture blocks");
         uint8_t block[4 * 4 * 4];
         for (int y = 0; y < by; ++y)
             for (int x = 0; x < bx; ++x) {
-                const uint8_t *src = mip.data() + (size_t(y) * bx + x) * blockBytes;
-                std::memset(block, 0, sizeof block);
-                switch (h.format) {
-                case DXT1:
-                    bcdec_bc1(src, block, 16);
-                    for (int p = 0; p < 16; ++p) block[p * 4 + 3] = 255;
-                    break;
-                case DXT5: bcdec_bc3(src, block, 16); break;
-                case BC7: bcdec_bc7(src, block, 16); break;
-                case ATI1N: {
-                    uint8_t r[16];
-                    bcdec_bc4(src, r, 4);
-                    for (int p = 0; p < 16; ++p) { block[p * 4] = r[p]; block[p * 4 + 3] = 255; }
-                    break;
-                }
-                default: {
-                    uint8_t rg[32];
-                    bcdec_bc5(src, rg, 8);
-                    for (int p = 0; p < 16; ++p) { block[p * 4] = rg[p * 2]; block[p * 4 + 1] = rg[p * 2 + 1]; block[p * 4 + 3] = 255; }
-                    break;
-                }
-                }
+                const uint8_t *src = mip + (size_t(y) * bx + x) * blockBytes;
+                DecodeBcBlock(h.format, src, block);
                 for (int py = 0; py < 4; ++py)
                     for (int px = 0; px < 4; ++px) {
                         const int ox = x * 4 + px, oy = y * 4 + py;
@@ -178,17 +204,20 @@ Image DecodeTexture(const std::vector<uint8_t> &bytes) {
         break;
     }
     case RGBA8888: case BGRA8888:
-        if (mip.size() < pixels * 4) throw MapDataError("truncated texture pixels");
-        for (size_t p = 0; p < pixels; ++p) {
-            const uint8_t *s = mip.data() + p * 4;
-            uint8_t *d = out + p * 4;
-            if (h.format == RGBA8888) std::memcpy(d, s, 4);
-            else { d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3]; }
+        if (mipSize < pixels * 4) throw MapDataError("truncated texture pixels");
+        if (h.format == RGBA8888) {
+            std::memcpy(out, mip, pixels * 4);
+        } else {
+            for (size_t p = 0; p < pixels; ++p) {
+                const uint8_t *s = mip + p * 4;
+                uint8_t *d = out + p * 4;
+                d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
+            }
         }
         break;
     case I8: case IA88: {
         const size_t stride = h.format == I8 ? 1 : 2;
-        if (mip.size() < pixels * stride) throw MapDataError("truncated texture pixels");
+        if (mipSize < pixels * stride) throw MapDataError("truncated texture pixels");
         for (size_t p = 0; p < pixels; ++p) {
             const uint8_t i = mip[p * stride];
             out[p * 4] = out[p * 4 + 1] = out[p * 4 + 2] = i;
@@ -202,17 +231,95 @@ Image DecodeTexture(const std::vector<uint8_t> &bytes) {
     return image;
 }
 
+std::array<double, 3> ComputeTextureAverageColor(const std::vector<uint8_t> &bytes) {
+    const ResourceView resource(bytes.data(), bytes.size());
+    const ResourceBlock *data = resource.Block("DATA");
+    if (!data) throw MapDataError("texture has no DATA block");
+    const Header h = ParseHeader(bytes, data->offset);
+    if (h.width <= 0 || h.height <= 0 || h.width > 16384 || h.height > 16384 || h.mips == 0) throw MapDataError("invalid texture size");
+
+    std::vector<uint8_t> scratch;
+    size_t mipSize = 0;
+    const uint8_t *mip = LoadMip0(bytes, *data, h, scratch, mipSize);
+
+    const int w = h.ActualWidth(), hgt = h.ActualHeight(), bw = h.width, bh = h.height;
+    const int stepX = std::max(1, w / 256), stepY = std::max(1, hgt / 256);
+    const auto &table = SrgbToLinearLut();
+    double r = 0, g = 0, b = 0, alphaSum = 0;
+    const auto accum = [&](uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
+        const double a = ca / 255.0;
+        r += table[cr] * a;
+        g += table[cg] * a;
+        b += table[cb] * a;
+        alphaSum += a;
+    };
+
+    switch (h.format) {
+    case DXT1: case DXT5: case BC7: case ATI1N: case ATI2N: {
+        const int blockBytes = h.format == DXT1 || h.format == ATI1N ? 8 : 16;
+        const int bx = (bw + 3) / 4, by = (bh + 3) / 4;
+        if (size_t(bx) * by * blockBytes > mipSize) throw MapDataError("truncated texture blocks");
+        uint8_t block[4 * 4 * 4];
+        int lastBx = -1, lastBy = -1;
+        // Walk sampled (y, x) in the exact same order as AverageColor(DecodeTexture(...)),
+        // decoding each touched 4x4 block lazily (4x-16x fewer BC7 decodes on 2K-4K textures,
+        // 0 bytes of full-res RGBA allocation, bit-exact accumulation order).
+        for (int y = 0; y < hgt; y += stepY) {
+            const int curBy = y >> 2, py = y & 3;
+            for (int x = 0; x < w; x += stepX) {
+                if (x >= bw || y >= bh) continue; // zero-initialized pixel -> alpha 0 contributes nothing
+                const int curBx = x >> 2, px = x & 3;
+                if (curBx != lastBx || curBy != lastBy) {
+                    DecodeBcBlock(h.format, mip + (size_t(curBy) * bx + curBx) * blockBytes, block);
+                    lastBx = curBx;
+                    lastBy = curBy;
+                }
+                const uint8_t *p = block + (py * 4 + px) * 4;
+                accum(p[0], p[1], p[2], p[3]);
+            }
+        }
+        break;
+    }
+    case RGBA8888: case BGRA8888: {
+        const size_t pixels = size_t(w) * hgt;
+        if (mipSize < pixels * 4) throw MapDataError("truncated texture pixels");
+        for (int y = 0; y < hgt; y += stepY)
+            for (int x = 0; x < w; x += stepX) {
+                const uint8_t *p = mip + (size_t(y) * w + x) * 4;
+                if (h.format == RGBA8888) accum(p[0], p[1], p[2], p[3]);
+                else accum(p[2], p[1], p[0], p[3]);
+            }
+        break;
+    }
+    case I8: case IA88: {
+        const size_t stride = h.format == I8 ? 1 : 2;
+        const size_t pixels = size_t(w) * hgt;
+        if (mipSize < pixels * stride) throw MapDataError("truncated texture pixels");
+        for (int y = 0; y < hgt; y += stepY)
+            for (int x = 0; x < w; x += stepX) {
+                const size_t idx = (size_t(y) * w + x) * stride;
+                const uint8_t i = mip[idx];
+                accum(i, i, i, h.format == I8 ? 255 : mip[idx + 1]);
+            }
+        break;
+    }
+    default:
+        throw MapDataError("unsupported texture format " + std::to_string(h.format));
+    }
+    return alphaSum > 0 ? std::array<double, 3>{r / alphaSum, g / alphaSum, b / alphaSum} : std::array<double, 3>{.5, .5, .5};
+}
+
 int TextureMips::RowPitch(int level) const {
     const int w = MipSize(width, level);
     switch (format) {
     case Format::BC1: case Format::BC4: return std::max(1, (w + 3) / 4) * 8;
-    case Format::BC3: case Format::BC7: return std::max(1, (w + 3) / 4) * 16;
+    case Format::BC3: case Format::BC5: case Format::BC7: return std::max(1, (w + 3) / 4) * 16;
     default: return w * 4;
     }
 }
 
 TextureMips ReadTextureMips(const std::vector<uint8_t> &bytes) {
-    const Resource resource(bytes);
+    const ResourceView resource(bytes.data(), bytes.size());
     const ResourceBlock *data = resource.Block("DATA");
     if (!data) throw MapDataError("texture has no DATA block");
     const Header h = ParseHeader(bytes, data->offset);
@@ -251,6 +358,185 @@ TextureMips ReadTextureMips(const std::vector<uint8_t> &bytes) {
     return out;
 }
 
+TextureMips ReadTextureMipsCapped(const std::vector<uint8_t> &bytes, int maxDimension) {
+    const ResourceView resource(bytes.data(), bytes.size());
+    const ResourceBlock *data = resource.Block("DATA");
+    if (!data) throw MapDataError("texture has no DATA block");
+    const Header h = ParseHeader(bytes, data->offset);
+    if (h.width <= 0 || h.height <= 0 || h.width > 16384 || h.height > 16384 || h.mips == 0)
+        throw MapDataError("invalid texture size");
+    if ((h.flags & (kCube | kVolume)) || h.depth > 1)
+        throw MapDataError("not a plain 2D texture");
+
+    TextureMips out;
+    bool expandGray = false;
+    switch (h.format) {
+    case DXT1: out.format = TextureMips::Format::BC1; break;
+    case DXT5: out.format = TextureMips::Format::BC3; break;
+    case ATI1N: out.format = TextureMips::Format::BC4; break;
+    case ATI2N: out.format = TextureMips::Format::BC5; break;
+    case BC7: out.format = TextureMips::Format::BC7; break;
+    case RGBA8888: out.format = TextureMips::Format::RGBA8; break;
+    case BGRA8888: out.format = TextureMips::Format::BGRA8; break;
+    case I8: case IA88: out.format = TextureMips::Format::RGBA8; expandGray = true; break;
+    default: throw MapDataError("unsupported texture format " + std::to_string(h.format));
+    }
+
+    int firstLevel = 0;
+    if (maxDimension > 0) {
+        while (firstLevel + 1 < h.mips &&
+               std::max(MipSize(h.width, firstLevel), MipSize(h.height, firstLevel)) > maxDimension) {
+            ++firstLevel;
+        }
+    }
+
+    // For ATI2N (BC5), mips smaller than 4x4 can be stored unpadded in legacy VRF size calculations
+    // while DX12 requires 16-byte 4x4 blocks; truncate BC5 tail at the last mip >= 4x4 when possible.
+    int lastLevel = h.mips - 1;
+    if (h.format == ATI2N) {
+        int lastValid = firstLevel;
+        for (int l = firstLevel; l < h.mips; ++l) {
+            if (MipSize(h.width, l) >= 4 && MipSize(h.height, l) >= 4) lastValid = l;
+        }
+        lastLevel = lastValid;
+    }
+
+    out.width = MipSize(h.width, firstLevel);
+    out.height = MipSize(h.height, firstLevel);
+    const int keepCount = lastLevel - firstLevel + 1;
+    out.mips.resize(size_t(keepCount));
+
+    // Stored smallest first after the resource blocks; stop reading as soon as we reach firstLevel.
+    size_t at = size_t(data->offset) + data->size;
+    std::vector<uint8_t> rawScratch;
+    for (int level = h.mips - 1; level >= firstLevel; --level) {
+        int size = h.BufferSize(level);
+        if (h.format == ATI2N) {
+            const int mw = MipSize(h.width, level), mh = MipSize(h.height, level);
+            const int blockBytes = ((std::max(mw, 4) + 3) / 4) * ((std::max(mh, 4) + 3) / 4) * 16;
+            if (mw >= 4 && mh >= 4) size = blockBytes;
+        }
+        int stored = size;
+        if (!h.compressedMipSizes.empty() && size_t(level) < h.compressedMipSizes.size())
+            stored = std::min(size, h.compressedMipSizes[size_t(level)]);
+        if (at > bytes.size() || size_t(stored) > bytes.size() - at)
+            throw MapDataError("truncated texture data");
+
+        if (level <= lastLevel) {
+            const size_t dstIdx = size_t(level - firstLevel);
+            if (!expandGray) {
+                auto &mip = out.mips[dstIdx];
+                mip.resize(size_t(size));
+                if (stored >= size) {
+                    std::memcpy(mip.data(), bytes.data() + at, size_t(size));
+                } else if (LZ4_decompress_safe(reinterpret_cast<const char *>(bytes.data() + at),
+                                               reinterpret_cast<char *>(mip.data()), stored, size) != size) {
+                    throw MapDataError("texture LZ4 decompression failed");
+                }
+            } else {
+                const uint8_t *srcPtr = bytes.data() + at;
+                if (stored < size) {
+                    rawScratch.resize(size_t(size));
+                    if (LZ4_decompress_safe(reinterpret_cast<const char *>(srcPtr),
+                                            reinterpret_cast<char *>(rawScratch.data()), stored, size) != size) {
+                        throw MapDataError("texture LZ4 decompression failed");
+                    }
+                    srcPtr = rawScratch.data();
+                }
+                const int mw = MipSize(h.width, level), mh = MipSize(h.height, level);
+                const size_t pixels = size_t(mw) * mh;
+                const size_t stride = h.format == I8 ? 1 : 2;
+                if (size_t(size) < pixels * stride) throw MapDataError("truncated gray mip");
+                auto &mip = out.mips[dstIdx];
+                mip.resize(pixels * 4);
+                for (size_t p = 0; p < pixels; ++p) {
+                    const uint8_t g = srcPtr[p * stride];
+                    mip[p * 4 + 0] = g;
+                    mip[p * 4 + 1] = g;
+                    mip[p * 4 + 2] = g;
+                    mip[p * 4 + 3] = h.format == I8 ? 255 : srcPtr[p * stride + 1];
+                }
+            }
+        }
+        at += size_t(stored);
+    }
+    return out;
+}
+
+bool ReadVolumeTexture3D(const std::vector<uint8_t> &bytes, VolumeTexture3D &out) {
+    out = VolumeTexture3D{};
+    try {
+        const ResourceView resource(bytes.data(), bytes.size());
+        const ResourceBlock *data = resource.Block("DATA");
+        if (!data) return false;
+        const Header h = ParseHeader(bytes, data->offset);
+        if ((h.flags & kCube) || !(h.flags & kVolume) || h.width <= 0 || h.height <= 0 || h.depth <= 0 ||
+            h.width > 256 || h.height > 256 || h.depth > 256 || h.mips == 0)
+            return false;
+        std::vector<uint8_t> scratch;
+        size_t mipSize = 0;
+        const uint8_t *mip = LoadMip0(bytes, *data, h, scratch, mipSize);
+        const int w = h.width, hgt = h.height, d = h.depth;
+        out.width = w;
+        out.height = hgt;
+        out.depth = d;
+        out.rgba.assign(size_t(w) * hgt * d * 4, 0);
+        const size_t slicePixels = size_t(w) * hgt;
+        switch (h.format) {
+        case RGBA8888: case BGRA8888:
+            if (mipSize < slicePixels * d * 4) return false;
+            if (h.format == RGBA8888) {
+                std::memcpy(out.rgba.data(), mip, slicePixels * d * 4);
+            } else {
+                for (size_t p = 0; p < slicePixels * d; ++p) {
+                    const uint8_t *s = mip + p * 4;
+                    uint8_t *dst = out.rgba.data() + p * 4;
+                    dst[0] = s[2]; dst[1] = s[1]; dst[2] = s[0]; dst[3] = s[3];
+                }
+            }
+            return true;
+        case I8: case IA88: {
+            const size_t stride = h.format == I8 ? 1 : 2;
+            if (mipSize < slicePixels * d * stride) return false;
+            for (size_t p = 0; p < slicePixels * d; ++p) {
+                const uint8_t v = mip[p * stride];
+                uint8_t *dst = out.rgba.data() + p * 4;
+                dst[0] = dst[1] = dst[2] = v;
+                dst[3] = h.format == I8 ? 255 : mip[p * stride + 1];
+            }
+            return true;
+        }
+        case DXT1: case DXT5: case BC7: case ATI1N: case ATI2N: {
+            const int blockBytes = (h.format == DXT1 || h.format == ATI1N) ? 8 : 16;
+            const int bx = (w + 3) / 4, by = (hgt + 3) / 4;
+            const size_t sliceBytes = size_t(bx) * by * blockBytes;
+            if (sliceBytes * d > mipSize) return false;
+            uint8_t block[4 * 4 * 4];
+            for (int z = 0; z < d; ++z) {
+                const uint8_t *sliceSrc = mip + sliceBytes * z;
+                uint8_t *sliceDst = out.rgba.data() + slicePixels * z * 4;
+                for (int y = 0; y < by; ++y)
+                    for (int x = 0; x < bx; ++x) {
+                        DecodeBcBlock(h.format, sliceSrc + (size_t(y) * bx + x) * blockBytes, block);
+                        for (int py = 0; py < 4; ++py)
+                            for (int px = 0; px < 4; ++px) {
+                                const int ox = x * 4 + px, oy = y * 4 + py;
+                                if (ox >= w || oy >= hgt) continue;
+                                std::memcpy(sliceDst + (size_t(oy) * w + ox) * 4, block + (py * 4 + px) * 4, 4);
+                            }
+                    }
+            }
+            return true;
+        }
+        default:
+            return false;
+        }
+    } catch (...) {
+        out = VolumeTexture3D{};
+        return false;
+    }
+}
+
 GameSurfaceTextures ReadGameSurfaceTextures(const std::filesystem::path &root) {
     static const char *const kSnowMaterial = "materials/cbble/snow/snow_mix_2.vmat_c";
     static const char *const kDroplets = "materials/dev/water_droplets.vtex_c";
@@ -271,7 +557,7 @@ GameSurfaceTextures ReadGameSurfaceTextures(const std::filesystem::path &root) {
         std::vector<uint8_t> bytes;
         std::string snowStatus = "snow: material missing";
         if (packages.Read(kSnowMaterial, bytes)) {
-            const Kv3 data = Resource(std::move(bytes)).Kv3Block("DATA");
+            const Kv3 data = ResourceView(bytes.data(), bytes.size()).Kv3Block("DATA");
             std::string color, normal, height;
             for (const Kv3 &p : data["m_textureParams"].arr) {
                 const std::string &value = p["m_pValue"].Str();
@@ -404,7 +690,7 @@ bool ReadSkyThumbnail(const std::function<bool(const std::string &, std::vector<
     const std::string tex = SkyTexturePath(bytes);
     if (tex.empty() || !read(tex + "_c", bytes)) return false;
     try {
-        const Resource resource(bytes);
+        const ResourceView resource(bytes.data(), bytes.size());
         const ResourceBlock *data = resource.Block("DATA");
         if (!data) return false;
         const Header h = ParseHeader(bytes, data->offset);
@@ -424,29 +710,35 @@ bool ReadSkyThumbnail(const std::function<bool(const std::string &, std::vector<
         for (int l = h.mips - 1; l > level; --l) at += size_t(stored(l));
         const int size = h.BufferSize(level), packed = stored(level);
         if (at > bytes.size() || size_t(packed) > bytes.size() - at) return false;
-        std::vector<uint8_t> mip(static_cast<size_t>(size));
-        if (packed >= size) std::memcpy(mip.data(), bytes.data() + at, size_t(size));
-        else if (LZ4_decompress_safe(reinterpret_cast<const char *>(bytes.data() + at), reinterpret_cast<char *>(mip.data()), packed, size) != size)
-            return false;
+        std::vector<uint8_t> mipScratch;
+        const uint8_t *mipPtr = nullptr;
+        if (packed >= size) {
+            mipPtr = bytes.data() + at;
+        } else {
+            mipScratch.resize(static_cast<size_t>(size));
+            if (LZ4_decompress_safe(reinterpret_cast<const char *>(bytes.data() + at),
+                                    reinterpret_cast<char *>(mipScratch.data()), packed, size) != size)
+                return false;
+            mipPtr = mipScratch.data();
+        }
 
         // Every face (one for a plain 2D sky) to linear RGB floats.
         const int fw = MipSize(h.width, level), fh = MipSize(h.height, level), faces = cube ? 6 : 1;
         const bool blocks = BlockCompressed(h.format);
         const int bx = (fw + 3) / 4, by = (fh + 3) / 4, blockBytes = BlockSize(h.format);
         const size_t faceBytes = blocks ? size_t(bx) * by * blockBytes : size_t(fw) * fh * 4;
-        if (faceBytes * faces > mip.size()) return false;
+        if (faceBytes * faces > size_t(size)) return false;
+        const auto &lut = SrgbToLinearLut();
         std::vector<float> px(size_t(fw) * fh * 3 * faces, 0.0f);
         for (int f = 0; f < faces; ++f) {
-            const uint8_t *face = mip.data() + faceBytes * f;
+            const uint8_t *face = mipPtr + faceBytes * f;
             float *dst = px.data() + size_t(fw) * fh * 3 * f;
             if (!blocks) {
                 for (int p = 0; p < fw * fh; ++p) {
                     const uint8_t *s = face + p * 4;
                     const bool bgra = h.format == BGRA8888;
-                    for (int ch = 0; ch < 3; ++ch) {
-                        const float v = s[bgra ? 2 - ch : ch] / 255.0f;
-                        dst[p * 3 + ch] = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
-                    }
+                    for (int ch = 0; ch < 3; ++ch)
+                        dst[p * 3 + ch] = float(lut[s[bgra ? 2 - ch : ch]]);
                 }
                 continue;
             }
@@ -461,10 +753,8 @@ bool ReadSkyThumbnail(const std::function<bool(const std::string &, std::vector<
                         else if (h.format == DXT5) bcdec_bc3(src, block, 16);
                         else bcdec_bc7(src, block, 16);
                         for (int p = 0; p < 16; ++p)
-                            for (int ch = 0; ch < 3; ++ch) {
-                                const float v = block[p * 4 + ch] / 255.0f;
-                                blockF[p * 3 + ch] = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
-                            }
+                            for (int ch = 0; ch < 3; ++ch)
+                                blockF[p * 3 + ch] = float(lut[block[p * 4 + ch]]);
                     }
                     for (int py = 0; py < 4; ++py)
                         for (int pxx = 0; pxx < 4; ++pxx) {

@@ -4,8 +4,31 @@
 #include "RefCountedThreadSafe.h"
 #include "AfxConsole.h"
 
+#include <algorithm>
+#include <condition_variable>
+#include <mutex>
+
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <intrin.h>
+#include <tmmintrin.h>
+#define AFX_IMG_HAS_X86_SIMD 1
+#else
+#define AFX_IMG_HAS_X86_SIMD 0
+#endif
+
 namespace advancedfx {
 namespace ImageTransformer {
+
+#if AFX_IMG_HAS_X86_SIMD
+	static bool CpuHasSsse3() {
+		static const bool s_has = []() {
+			int info[4] = { 0, 0, 0, 0 };
+			__cpuid(info, 1);
+			return (info[2] & (1 << 9)) != 0;
+		}();
+		return s_has;
+	}
+#endif
 
 	static CImageBufferThreadSafe* AquireFormatedImageBuffer(CGrowingBufferPoolThreadSafe * imageBufferPool, const class advancedfx::CImageFormat& format) {
 		auto result = new CImageBufferThreadSafe(imageBufferPool);
@@ -18,32 +41,14 @@ namespace ImageTransformer {
 		return result;
 	}
 
-	class CTranformTask
-		: public advancedfx::CThreadPool::CTask
-	{
-	public:
-		CTranformTask(std::atomic_int& task_counter)
-			: task_counter(task_counter)			
-		{
-			task_counter++;
-		}
-
-		virtual ~CTranformTask() {
-			task_counter--;
-		}
-
-	protected:
-
-	private:
-		std::atomic_int& task_counter;
-	};
-
 	class ITransform {
 	public:
+		virtual ~ITransform() {}
 		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) = 0;
 		virtual size_t GetTaskSize() = 0;
-		virtual CTranformTask* CreateTask(std::atomic_int& task_counter, int taskIndex, int taskSize) = 0;
+		virtual void ExecuteSlice(size_t taskIndex, size_t taskSize) = 0;
 	};
+
 	class CTransformAColorBRedAsAlpha
 		: public ITransform {
 	public:
@@ -53,7 +58,7 @@ namespace ImageTransformer {
 		{
 		}
 
-		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) {
+		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) override {
 			if (nullptr != m_BufferA && nullptr != m_BufferB) {
 				if (const unsigned char* pDataA = static_cast<const unsigned char*>(m_BufferA->GetImageBufferData())) {
 					m_pInDataA = pDataA;
@@ -88,65 +93,40 @@ namespace ImageTransformer {
 			return nullptr;
 		}
 
-		virtual size_t GetTaskSize() {
+		virtual size_t GetTaskSize() override {
 			return (size_t)std::abs(m_OutFormat.Height);
 		}
 
-		virtual CTranformTask* CreateTask(std::atomic_int& task_counter, int taskIndex, int taskSize) {
-			return new CMyTransformTask(task_counter,
-				m_pInDataA + taskIndex * m_InFormatA.Pitch, m_InFormatA.Pitch, m_InFormatA.GetPixelStride(),
-				m_pInDataB + taskIndex * m_InFormatB.Pitch, m_InFormatB.Pitch, m_InFormatB.GetPixelStride(),
-				m_pOutData + taskIndex * m_OutFormat.Pitch, m_OutFormat.Width, taskSize);
+		virtual void ExecuteSlice(size_t taskIndex, size_t taskSize) override {
+			const unsigned char* pDataA = m_pInDataA + taskIndex * m_InFormatA.Pitch;
+			const size_t pitchA = m_InFormatA.Pitch;
+			const size_t pixelPitchA = m_InFormatA.GetPixelStride();
+			const unsigned char* pDataB = m_pInDataB + taskIndex * m_InFormatB.Pitch;
+			const size_t pitchB = m_InFormatB.Pitch;
+			const size_t pixelPitchB = m_InFormatB.GetPixelStride();
+			unsigned char* pOutData = m_pOutData + taskIndex * m_OutFormat.Pitch;
+			const size_t width = (size_t)m_OutFormat.Width;
+			const size_t targetPitch = m_OutFormat.Pitch;
+			for (size_t y = 0; y < taskSize; ++y)
+			{
+				const unsigned char* rowA = pDataA + y * pitchA;
+				const unsigned char* rowB = pDataB + y * pitchB;
+				unsigned char* rowOut = pOutData + y * targetPitch;
+				for (size_t x = 0; x < width; ++x)
+				{
+					const unsigned char* pInA = rowA + x * pixelPitchA;
+					const unsigned char* pInB = rowB + x * pixelPitchB;
+					unsigned char* pOut = rowOut + x * 4;
+
+					pOut[0] = pInA[0];
+					pOut[1] = pInA[1];
+					pOut[2] = pInA[2];
+					pOut[3] = pInB[0];
+				}
+			}
 		}
 
 	private:
-		class CMyTransformTask : public CTranformTask {
-		public:
-			CMyTransformTask(std::atomic_int& task_counter, const unsigned char* pDataA, size_t pitchA, size_t pixelPichtA, const unsigned char* pDataB, size_t pitchB, size_t pixelPichtB, unsigned char* pOutData, size_t width, size_t height)
-				: CTranformTask(task_counter)
-				, pDataA(pDataA)
-				, pitchA(pitchA)
-				, pixelPichtA(pixelPichtA)
-				, pDataB(pDataB)
-				, pitchB(pitchB)
-				, pixelPichtB(pixelPichtB)
-				, pOutData(pOutData)
-				, width(width)
-				, height(height)
-			{
-			}
-
-			virtual void Execute() {
-				size_t targetPitch = width * 4 * sizeof(unsigned char);
-				for (size_t y = 0; y < height; ++y)
-				{
-					for (size_t x = 0; x < width; ++x)
-					{
-						const unsigned char* pInA = (const unsigned char*)(pDataA + y * pitchA + x * pixelPichtA);
-						const unsigned char* pInB = (const unsigned char*)(pDataB + y * pitchB + x * pixelPichtB);
-						unsigned char* pOut = (unsigned char*)(pOutData + y * targetPitch + x * 4 * sizeof(unsigned char));
-
-						pOut[0] = pInA[0];
-						pOut[1] = pInA[1];
-						pOut[2] = pInA[2];
-						pOut[3] = pInB[0];
-
-					}
-				}
-			}
-
-		private:
-			const unsigned char* pDataA;
-			size_t pitchA;
-			size_t pixelPichtA;
-			const unsigned char* pDataB;
-			size_t pitchB;
-			size_t pixelPichtB;
-			unsigned char* pOutData;
-			size_t width;
-			size_t height;
-		};
-
 		IImageBufferThreadSafe* m_BufferA;
 		IImageBufferThreadSafe* m_BufferB;
 		advancedfx::CImageFormat m_InFormatA;
@@ -166,7 +146,7 @@ namespace ImageTransformer {
 		{
 		}
 
-		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) {
+		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) override {
 			if (nullptr != m_BufferEntBlack && nullptr != m_BufferEntWhite) {
 				if (const unsigned char* pDataEntBlack = static_cast<const unsigned char*>(m_BufferEntBlack->GetImageBufferData())) {
 					m_pInDataEntBlack = pDataEntBlack;
@@ -201,77 +181,48 @@ namespace ImageTransformer {
 			return nullptr;
 		}
 
-		virtual size_t GetTaskSize() {
+		virtual size_t GetTaskSize() override {
 			return (size_t)std::abs(m_OutFormat.Height);
 		}
 
-		virtual CTranformTask* CreateTask(std::atomic_int& task_counter, int taskIndex, int taskSize) {
-			return new CMyTransformTask(task_counter,
-				m_pInDataEntBlack + taskIndex * m_InFormatEntBlack.Pitch, m_InFormatEntBlack.Pitch, m_InFormatEntBlack.GetPixelStride(),
-				m_pInDataEntWhite + taskIndex * m_InFormatEntWhite.Pitch, m_InFormatEntWhite.Pitch, m_InFormatEntWhite.GetPixelStride(),
-				m_pOutData + taskIndex * m_OutFormat.Pitch, m_OutFormat.Width, taskSize);
+		virtual void ExecuteSlice(size_t taskIndex, size_t taskSize) override {
+			const unsigned char* pDataEntBlack = m_pInDataEntBlack + taskIndex * m_InFormatEntBlack.Pitch;
+			const size_t pitchEntBlack = m_InFormatEntBlack.Pitch;
+			const size_t pixelPitchEntBlack = m_InFormatEntBlack.GetPixelStride();
+			const unsigned char* pDataEntWhite = m_pInDataEntWhite + taskIndex * m_InFormatEntWhite.Pitch;
+			const size_t pitchEntWhite = m_InFormatEntWhite.Pitch;
+			const size_t pixelPitchEntWhite = m_InFormatEntWhite.GetPixelStride();
+			unsigned char* pOutData = m_pOutData + taskIndex * m_OutFormat.Pitch;
+			const size_t width = (size_t)m_OutFormat.Width;
+			const size_t targetPitch = m_OutFormat.Pitch;
+			for (size_t y = 0; y < taskSize; ++y)
+			{
+				const unsigned char* rowBlack = pDataEntBlack + y * pitchEntBlack;
+				const unsigned char* rowWhite = pDataEntWhite + y * pitchEntWhite;
+				unsigned char* rowOut = pOutData + y * targetPitch;
+				for (size_t x = 0; x < width; ++x)
+				{
+					const unsigned char* pInEntBlack = rowBlack + x * pixelPitchEntBlack;
+					const unsigned char* pInEntWhite = rowWhite + x * pixelPitchEntWhite;
+					unsigned char* pOut = rowOut + x * 4;
+
+					unsigned char entBlack_b = pInEntBlack[0];
+					unsigned char entBlack_g = pInEntBlack[1];
+					unsigned char entBlack_r = pInEntBlack[2];
+
+					unsigned char entWhite_b = pInEntWhite[0];
+					unsigned char entWhite_g = pInEntWhite[1];
+					unsigned char entWhite_r = pInEntWhite[2];
+
+					pOut[0] = (unsigned char)(((int)entBlack_b + (int)entWhite_b) / 2);
+					pOut[1] = (unsigned char)(((int)entBlack_g + (int)entWhite_g) / 2);
+					pOut[2] = (unsigned char)(((int)entBlack_r + (int)entWhite_r) / 2);
+					pOut[3] = (unsigned char)std::min(std::max((255l - (int)entWhite_b + (int)entBlack_b + 255l - (int)entWhite_g + (int)entBlack_g + 255l - (int)entWhite_r + (int)entBlack_r) / 3l, 0l), 255l);
+				}
+			}
 		}
 
 	private:
-		class CMyTransformTask : public CTranformTask {
-		public:
-			CMyTransformTask(std::atomic_int& task_counter, const unsigned char* pDataEntBlack, size_t pitchEntBlack, size_t pixelPichtEntBlack, const unsigned char* pDataEntWhite, size_t pitchEntWhite, size_t pixelPichtEntWhite, unsigned char* pOutData, size_t width, size_t height)
-				: CTranformTask(task_counter)
-				, pDataEntBlack(pDataEntBlack)
-				, pitchEntBlack(pitchEntBlack)
-				, pixelPichtEntBlack(pixelPichtEntBlack)
-				, pDataEntWhite(pDataEntWhite)
-				, pitchEntWhite(pitchEntWhite)
-				, pixelPichtEntWhite(pixelPichtEntWhite)
-				, pOutData(pOutData)
-				, width(width)
-				, height(height)
-			{
-			}
-
-			virtual void Execute() {
-				size_t targetPitch = width * 4 * sizeof(unsigned char);
-				for (size_t y = 0; y < height; ++y)
-				{
-					for (size_t x = 0; x < width; ++x)
-					{
-						const unsigned char* pInEntBlack = (const unsigned char*)(pDataEntBlack + y * pitchEntBlack + x * pixelPichtEntBlack);
-						const unsigned char* pInEntWhite = (const unsigned char*)(pDataEntWhite + y * pitchEntWhite + x * pixelPichtEntWhite);
-						unsigned char* pOut = (unsigned char*)(pOutData + y * targetPitch + x * 4 * sizeof(unsigned char));
-
-						unsigned char entBlack_b = pInEntBlack[0];
-						unsigned char entBlack_g = pInEntBlack[1];
-						unsigned char entBlack_r = pInEntBlack[2];
-
-						unsigned char entWhite_b = pInEntWhite[0];
-						unsigned char entWhite_g = pInEntWhite[1];
-						unsigned char entWhite_r = pInEntWhite[2];
-
-						//((unsigned char *)pBufferEntBlack)[y*newImagePitchA + x * 4 + 0] = y < 1 * height / 3 ? entBlack_b : (y < 2 * height / 3 ? entWhite_b : (unsigned char)(((int)entBlack_b + (int)entWhite_b)/2));
-						//((unsigned char *)pBufferEntBlack)[y*newImagePitchA + x * 4 + 1] = y < 1 * height / 3 ? entBlack_g : (y < 2 * height / 3 ? entWhite_g : (unsigned char)(((int)entBlack_g + (int)entWhite_g)/2));
-						//((unsigned char *)pBufferEntBlack)[y*newImagePitchA + x * 4 + 2] = y < 1 * height / 3 ? entBlack_r : (y < 2 * height / 3 ? entWhite_r : (unsigned char)(((int)entBlack_r + (int)entWhite_r)/2));
-						//((unsigned char *)pBufferEntBlack)[y*newImagePitchA + x * 4 + 3] = y < 1 * height / 3 ? 255 : (y < 2 * height / 3 ? 255 : (unsigned char)min(max((255l - (int)entWhite_b + (int)entBlack_b + 255l - (int)entWhite_g + (int)entBlack_g + 255l - (int)entWhite_r + (int)entBlack_r) / 3l, 0), 255));
-						pOut[0] = (unsigned char)(((int)entBlack_b + (int)entWhite_b) / 2);
-						pOut[1] = (unsigned char)(((int)entBlack_g + (int)entWhite_g) / 2);
-						pOut[2] = (unsigned char)(((int)entBlack_r + (int)entWhite_r) / 2);
-						pOut[3] = (unsigned char)std::min(std::max((255l - (int)entWhite_b + (int)entBlack_b + 255l - (int)entWhite_g + (int)entBlack_g + 255l - (int)entWhite_r + (int)entBlack_r) / 3l, 0l), 255l);
-
-					}
-				}
-			}
-
-		private:
-			const unsigned char* pDataEntBlack;
-			size_t pitchEntBlack;
-			size_t pixelPichtEntBlack;
-			const unsigned char* pDataEntWhite;
-			size_t pitchEntWhite;
-			size_t pixelPichtEntWhite;
-			unsigned char* pOutData;
-			size_t width;
-			size_t height;
-		};
-
 		IImageBufferThreadSafe* m_BufferEntBlack;
 		IImageBufferThreadSafe* m_BufferEntWhite;
 		advancedfx::CImageFormat m_InFormatEntBlack;
@@ -290,7 +241,7 @@ namespace ImageTransformer {
 		{
 		}
 
-		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) {
+		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) override {
 			if (nullptr != m_Buffer) {
 				if (const unsigned char* pData = static_cast<const unsigned char*>(m_Buffer->GetImageBufferData())) {
 					if (const class advancedfx::CImageFormat* pFormat = m_Buffer->GetImageBufferFormat()) {
@@ -312,51 +263,62 @@ namespace ImageTransformer {
 			return nullptr;
 		}
 
-		virtual size_t GetTaskSize() {
+		virtual size_t GetTaskSize() override {
 			return (size_t)std::abs(m_InFormat.Height);
 		}
 
-		virtual CTranformTask* CreateTask(std::atomic_int& task_counter, int taskIndex, int taskSize) {
-			return new CMyTransformTask(task_counter, m_pInData + taskIndex * m_InFormat.Pitch, m_InFormat.Pitch, m_pOutData + taskIndex * m_OutFormat.Pitch, m_OutFormat.Width, taskSize);
-		}
-
-	private:
-		class CMyTransformTask : public CTranformTask {
-		public:
-			CMyTransformTask(std::atomic_int& task_counter, const unsigned char* pData, size_t pitch, unsigned char* pOutData, size_t width, size_t height)
-				: CTranformTask(task_counter)
-				, pData(pData)
-				, pitch(pitch)
-				, pOutData(pOutData)
-				, width(width)
-				, height(height)
-			{
-			}
-
-			virtual void Execute() {
-				size_t targetPitch = width * 3 * sizeof(unsigned char);
-				for (size_t y = 0; y < height; ++y)
-				{
-					for (size_t x = 0; x < width; ++x)
-					{
-						const unsigned char * pIn = (const unsigned char *)(pData + y * pitch + x * 4 * sizeof(unsigned char));
-						unsigned char * pOut = (unsigned char*)(pOutData + y * targetPitch + x * 3 * sizeof(unsigned char));
-	
+		virtual void ExecuteSlice(size_t taskIndex, size_t taskSize) override {
+			const unsigned char* pData = m_pInData + taskIndex * m_InFormat.Pitch;
+			const size_t pitch = m_InFormat.Pitch;
+			unsigned char* pOutData = m_pOutData + taskIndex * m_OutFormat.Pitch;
+			const size_t width = (size_t)m_OutFormat.Width;
+			const size_t targetPitch = m_OutFormat.Pitch;
+#if AFX_IMG_HAS_X86_SIMD
+			if (CpuHasSsse3()) {
+				const __m128i mask = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+				for (size_t y = 0; y < taskSize; ++y) {
+					const unsigned char* srcRow = pData + y * pitch;
+					unsigned char* dstRow = pOutData + y * targetPitch;
+					size_t x = 0;
+					for (; x + 16 <= width; x += 16) {
+						const __m128i s0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + x * 4)), mask);
+						const __m128i s1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + x * 4 + 16)), mask);
+						const __m128i s2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + x * 4 + 32)), mask);
+						const __m128i s3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + x * 4 + 48)), mask);
+						const __m128i o0 = _mm_or_si128(s0, _mm_slli_si128(s1, 12));
+						const __m128i o1 = _mm_or_si128(_mm_srli_si128(s1, 4), _mm_slli_si128(s2, 8));
+						const __m128i o2 = _mm_or_si128(_mm_srli_si128(s2, 8), _mm_slli_si128(s3, 4));
+						_mm_storeu_si128(reinterpret_cast<__m128i*>(dstRow + x * 3), o0);
+						_mm_storeu_si128(reinterpret_cast<__m128i*>(dstRow + x * 3 + 16), o1);
+						_mm_storeu_si128(reinterpret_cast<__m128i*>(dstRow + x * 3 + 32), o2);
+					}
+					for (; x < width; ++x) {
+						const unsigned char* pIn = srcRow + x * 4;
+						unsigned char* pOut = dstRow + x * 3;
 						pOut[0] = pIn[0];
 						pOut[1] = pIn[1];
 						pOut[2] = pIn[2];
 					}
 				}
+				return;
 			}
+#endif
+			for (size_t y = 0; y < taskSize; ++y)
+			{
+				const unsigned char* srcRow = pData + y * pitch;
+				unsigned char* dstRow = pOutData + y * targetPitch;
+				for (size_t x = 0; x < width; ++x)
+				{
+					const unsigned char* pIn = srcRow + x * 4;
+					unsigned char* pOut = dstRow + x * 3;
+					pOut[0] = pIn[0];
+					pOut[1] = pIn[1];
+					pOut[2] = pIn[2];
+				}
+			}
+		}
 
-		private:
-			const unsigned char* pData;
-			size_t pitch;
-			unsigned char* pOutData;
-			size_t width;
-			size_t height;
-		};
-
+	private:
 		IImageBufferThreadSafe* m_Buffer;
 		advancedfx::CImageFormat m_InFormat;
 		const unsigned char* m_pInData;
@@ -372,7 +334,7 @@ namespace ImageTransformer {
 		{
 		}
 
-		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) {
+		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) override {
 			if (nullptr != m_Buffer) {
 				if (const unsigned char* pData = static_cast<const unsigned char*>(m_Buffer->GetImageBufferData())) {
 					if (const class advancedfx::CImageFormat* pFormat = m_Buffer->GetImageBufferFormat()) {
@@ -394,51 +356,62 @@ namespace ImageTransformer {
 			return nullptr;
 		}
 
-		virtual size_t GetTaskSize() {
+		virtual size_t GetTaskSize() override {
 			return (size_t)std::abs(m_InFormat.Height);
 		}
 
-		virtual CTranformTask* CreateTask(std::atomic_int& task_counter, int taskIndex, int taskSize) {
-			return new CMyTransformTask(task_counter, m_pInData + taskIndex * m_InFormat.Pitch, m_InFormat.Pitch, m_pOutData + taskIndex * m_OutFormat.Pitch, m_OutFormat.Width, taskSize);
-		}
-
-	private:
-		class CMyTransformTask : public CTranformTask {
-		public:
-			CMyTransformTask(std::atomic_int& task_counter, const unsigned char* pData, size_t pitch, unsigned char* pOutData, size_t width, size_t height)
-				: CTranformTask(task_counter)
-				, pData(pData)
-				, pitch(pitch)
-				, pOutData(pOutData)
-				, width(width)
-				, height(height)
-			{
-			}
-
-			virtual void Execute() {
-				size_t targetPitch = width * 3 * sizeof(unsigned char);
-				for (size_t y = 0; y < height; ++y)
-				{
-					for (size_t x = 0; x < width; ++x)
-					{
-						const unsigned char * pIn = (const unsigned char *)(pData + y * pitch + x * 4 * sizeof(unsigned char));
-						unsigned char * pOut = (unsigned char*)(pOutData + y * targetPitch + x * 3 * sizeof(unsigned char));
-	
+		virtual void ExecuteSlice(size_t taskIndex, size_t taskSize) override {
+			const unsigned char* pData = m_pInData + taskIndex * m_InFormat.Pitch;
+			const size_t pitch = m_InFormat.Pitch;
+			unsigned char* pOutData = m_pOutData + taskIndex * m_OutFormat.Pitch;
+			const size_t width = (size_t)m_OutFormat.Width;
+			const size_t targetPitch = m_OutFormat.Pitch;
+#if AFX_IMG_HAS_X86_SIMD
+			if (CpuHasSsse3()) {
+				const __m128i mask = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+				for (size_t y = 0; y < taskSize; ++y) {
+					const unsigned char* srcRow = pData + y * pitch;
+					unsigned char* dstRow = pOutData + y * targetPitch;
+					size_t x = 0;
+					for (; x + 16 <= width; x += 16) {
+						const __m128i s0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + x * 4)), mask);
+						const __m128i s1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + x * 4 + 16)), mask);
+						const __m128i s2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + x * 4 + 32)), mask);
+						const __m128i s3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + x * 4 + 48)), mask);
+						const __m128i o0 = _mm_or_si128(s0, _mm_slli_si128(s1, 12));
+						const __m128i o1 = _mm_or_si128(_mm_srli_si128(s1, 4), _mm_slli_si128(s2, 8));
+						const __m128i o2 = _mm_or_si128(_mm_srli_si128(s2, 8), _mm_slli_si128(s3, 4));
+						_mm_storeu_si128(reinterpret_cast<__m128i*>(dstRow + x * 3), o0);
+						_mm_storeu_si128(reinterpret_cast<__m128i*>(dstRow + x * 3 + 16), o1);
+						_mm_storeu_si128(reinterpret_cast<__m128i*>(dstRow + x * 3 + 32), o2);
+					}
+					for (; x < width; ++x) {
+						const unsigned char* pIn = srcRow + x * 4;
+						unsigned char* pOut = dstRow + x * 3;
 						pOut[0] = pIn[2];
 						pOut[1] = pIn[1];
 						pOut[2] = pIn[0];
 					}
 				}
+				return;
 			}
+#endif
+			for (size_t y = 0; y < taskSize; ++y)
+			{
+				const unsigned char* srcRow = pData + y * pitch;
+				unsigned char* dstRow = pOutData + y * targetPitch;
+				for (size_t x = 0; x < width; ++x)
+				{
+					const unsigned char* pIn = srcRow + x * 4;
+					unsigned char* pOut = dstRow + x * 3;
+					pOut[0] = pIn[2];
+					pOut[1] = pIn[1];
+					pOut[2] = pIn[0];
+				}
+			}
+		}
 
-		private:
-			const unsigned char* pData;
-			size_t pitch;
-			unsigned char* pOutData;
-			size_t width;
-			size_t height;
-		};
-
+	private:
 		IImageBufferThreadSafe* m_Buffer;
 		advancedfx::CImageFormat m_InFormat;
 		const unsigned char* m_pInData;
@@ -454,7 +427,7 @@ namespace ImageTransformer {
 		{
 		}
 
-		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) {
+		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) override {
 			if (nullptr != m_Buffer) {
 				if (const unsigned char* pData = static_cast<const unsigned char*>(m_Buffer->GetImageBufferData())) {
 					if (const class advancedfx::CImageFormat* pFormat = m_Buffer->GetImageBufferFormat()) {
@@ -476,52 +449,56 @@ namespace ImageTransformer {
 			return nullptr;
 		}
 
-		virtual size_t GetTaskSize() {
+		virtual size_t GetTaskSize() override {
 			return (size_t)std::abs(m_InFormat.Height);
 		}
 
-		virtual CTranformTask* CreateTask(std::atomic_int& task_counter, int taskIndex, int taskSize) {
-			return new CMyTransformTask(task_counter, m_pInData + taskIndex * m_InFormat.Pitch, m_InFormat.Pitch, m_pOutData + taskIndex * m_OutFormat.Pitch, m_OutFormat.Width, taskSize);
-		}
-
-	private:
-		class CMyTransformTask : public CTranformTask {
-		public:
-			CMyTransformTask(std::atomic_int& task_counter, const unsigned char* pData, size_t pitch, unsigned char* pOutData, size_t width, size_t height)
-				: CTranformTask(task_counter)
-				, pData(pData)
-				, pitch(pitch)
-				, pOutData(pOutData)
-				, width(width)
-				, height(height)
-			{
-			}
-
-			virtual void Execute() {
-				size_t targetPitch = width * 4 * sizeof(unsigned char);
-				for (size_t y = 0; y < height; ++y)
-				{
-					for (size_t x = 0; x < width; ++x)
-					{
-						const unsigned char * pIn = (const unsigned char *)(pData + y * pitch + x * 4 * sizeof(unsigned char));
-						unsigned char * pOut = (unsigned char*)(pOutData + y * targetPitch + x * 4 * sizeof(unsigned char));
-	
+		virtual void ExecuteSlice(size_t taskIndex, size_t taskSize) override {
+			const unsigned char* pData = m_pInData + taskIndex * m_InFormat.Pitch;
+			const size_t pitch = m_InFormat.Pitch;
+			unsigned char* pOutData = m_pOutData + taskIndex * m_OutFormat.Pitch;
+			const size_t width = (size_t)m_OutFormat.Width;
+			const size_t targetPitch = m_OutFormat.Pitch;
+#if AFX_IMG_HAS_X86_SIMD
+			if (CpuHasSsse3()) {
+				const __m128i mask = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+				for (size_t y = 0; y < taskSize; ++y) {
+					const unsigned char* srcRow = pData + y * pitch;
+					unsigned char* dstRow = pOutData + y * targetPitch;
+					size_t x = 0;
+					for (; x + 4 <= width; x += 4) {
+						const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + x * 4));
+						_mm_storeu_si128(reinterpret_cast<__m128i*>(dstRow + x * 4), _mm_shuffle_epi8(v, mask));
+					}
+					for (; x < width; ++x) {
+						const unsigned char* pIn = srcRow + x * 4;
+						unsigned char* pOut = dstRow + x * 4;
 						pOut[0] = pIn[2];
 						pOut[1] = pIn[1];
 						pOut[2] = pIn[0];
 						pOut[3] = pIn[3];
 					}
 				}
+				return;
 			}
+#endif
+			for (size_t y = 0; y < taskSize; ++y)
+			{
+				const unsigned char* srcRow = pData + y * pitch;
+				unsigned char* dstRow = pOutData + y * targetPitch;
+				for (size_t x = 0; x < width; ++x)
+				{
+					const unsigned char* pIn = srcRow + x * 4;
+					unsigned char* pOut = dstRow + x * 4;
+					pOut[0] = pIn[2];
+					pOut[1] = pIn[1];
+					pOut[2] = pIn[0];
+					pOut[3] = pIn[3];
+				}
+			}
+		}
 
-		private:
-			const unsigned char* pData;
-			size_t pitch;
-			unsigned char* pOutData;
-			size_t width;
-			size_t height;
-		};
-
+	private:
 		IImageBufferThreadSafe* m_Buffer;
 		advancedfx::CImageFormat m_InFormat;
 		const unsigned char* m_pInData;
@@ -539,7 +516,7 @@ namespace ImageTransformer {
 		{
 		}
 
-		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) {
+		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) override {
 			if (nullptr != m_Buffer) {
 				if (const unsigned char* pData = static_cast<const unsigned char*>(m_Buffer->GetImageBufferData())) {
 					if (const class advancedfx::CImageFormat* pFormat = m_Buffer->GetImageBufferFormat()) {
@@ -561,56 +538,30 @@ namespace ImageTransformer {
 			return nullptr;
 		}
 
-		virtual size_t GetTaskSize() {
+		virtual size_t GetTaskSize() override {
 			return (size_t)std::abs(m_InFormat.Height);
 		}
 
-		virtual CTranformTask* CreateTask(std::atomic_int& task_counter, int taskIndex, int taskSize) {
-			return new CMyTransformTask(task_counter, m_pInData + taskIndex * m_InFormat.Pitch, m_InFormat.Pitch, m_pOutData + taskIndex * m_OutFormat.Pitch, m_OutFormat.Width, taskSize, m_DepthScale, m_DepthOfs);
+		virtual void ExecuteSlice(size_t taskIndex, size_t taskSize) override {
+			const unsigned char* pData = m_pInData + taskIndex * m_InFormat.Pitch;
+			const size_t pitch = m_InFormat.Pitch;
+			unsigned char* pOutData = m_pOutData + taskIndex * m_OutFormat.Pitch;
+			const size_t width = (size_t)m_OutFormat.Width;
+			const size_t targetPitch = m_OutFormat.Pitch;
+			const float depthScale = m_DepthScale;
+			const float depthOfs = m_DepthOfs;
+			for (size_t y = 0; y < taskSize; ++y)
+			{
+				const float* srcRow = reinterpret_cast<const float*>(pData + y * pitch);
+				float* dstRow = reinterpret_cast<float*>(pOutData + y * targetPitch);
+				for (size_t x = 0; x < width; ++x)
+				{
+					dstRow[x] = srcRow[x] * depthScale + depthOfs;
+				}
+			}
 		}
 
 	private:
-		class CMyTransformTask : public CTranformTask {
-		public:
-			CMyTransformTask(std::atomic_int& task_counter, const unsigned char* pData, size_t pitch, unsigned char* pOutData, size_t width, size_t height, float depthScale, float depthOfs)
-				: CTranformTask(task_counter)
-				, pData(pData)
-				, pitch(pitch)
-				, pOutData(pOutData)
-				, width(width)
-				, height(height)
-				, depthScale(depthScale)
-				, depthOfs(depthOfs)
-			{
-			}
-
-			virtual void Execute() {
-				size_t targetPitch = width * sizeof(float);
-				for (size_t y = 0; y < height; ++y)
-				{
-					for (size_t x = 0; x < width; ++x)
-					{
-						float depth = *(const float*)(pData + y * pitch + x * sizeof(float));
-
-						depth *= depthScale;
-						depth += depthOfs;
-
-						*(float*)(pOutData + y * targetPitch + x * sizeof(float))
-							= depth;
-					}
-				}
-			}
-
-		private:
-			const unsigned char* pData;
-			size_t pitch;
-			unsigned char* pOutData;
-			size_t width;
-			size_t height;
-			float depthScale;
-			float depthOfs;
-		};
-
 		IImageBufferThreadSafe* m_Buffer;
 		advancedfx::CImageFormat m_InFormat;
 		const unsigned char* m_pInData;
@@ -630,7 +581,7 @@ namespace ImageTransformer {
 		{
 		}
 
-		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) {
+		virtual IImageBufferThreadSafe* CreateOutput(CGrowingBufferPoolThreadSafe * imageBufferPool) override {
 			if (nullptr != m_Buffer) {
 				if (const unsigned char* pData = static_cast<const unsigned char*>(m_Buffer->GetImageBufferData())) {
 					if (const class advancedfx::CImageFormat* pFormat = m_Buffer->GetImageBufferFormat()) {
@@ -652,63 +603,37 @@ namespace ImageTransformer {
 			return nullptr;
 		}
 
-		virtual size_t GetTaskSize() {
+		virtual size_t GetTaskSize() override {
 			return (size_t)std::abs(m_InFormat.Height);
 		}
 
-		virtual CTranformTask* CreateTask(std::atomic_int& task_counter, int taskIndex, int taskSize) {
-			return new CMyTransformTask(task_counter, m_pInData + taskIndex * m_InFormat.Pitch, m_InFormat.Pitch, m_InFormat.GetPixelStride(), m_pOutData + taskIndex * m_OutFormat.Pitch, m_OutFormat.Width, taskSize, m_DepthScale, m_DepthOfs);
+		virtual void ExecuteSlice(size_t taskIndex, size_t taskSize) override {
+			const unsigned char* pData = m_pInData + taskIndex * m_InFormat.Pitch;
+			const size_t pitch = m_InFormat.Pitch;
+			const size_t pixelPitch = m_InFormat.GetPixelStride();
+			unsigned char* pOutData = m_pOutData + taskIndex * m_OutFormat.Pitch;
+			const size_t width = (size_t)m_OutFormat.Width;
+			const size_t targetPitch = m_OutFormat.Pitch;
+			const float depthScale = m_DepthScale;
+			const float depthOfs = m_DepthOfs;
+			for (size_t y = 0; y < taskSize; ++y)
+			{
+				const unsigned char* srcRow = pData + y * pitch;
+				float* dstRow = reinterpret_cast<float*>(pOutData + y * targetPitch);
+				for (size_t x = 0; x < width; ++x)
+				{
+					const unsigned char* px = srcRow + x * pixelPitch;
+					const unsigned char b = px[0];
+					const unsigned char g = px[1];
+					const unsigned char r = px[2];
+
+					float depth = (1.0f / 16777215.0f) * r + (256.0f / 16777215.0f) * g + (65536.0f / 16777215.0f) * b;
+					dstRow[x] = depth * depthScale + depthOfs;
+				}
+			}
 		}
 
 	private:
-		class CMyTransformTask : public CTranformTask {
-		public:
-			CMyTransformTask(std::atomic_int& task_counter, const unsigned char* pData, size_t pitch, size_t pixelPitch, unsigned char* pOutData, size_t width, size_t height, float depthScale, float depthOfs)
-				: CTranformTask(task_counter)
-				, pData(pData)
-				, pitch(pitch)
-				, pixelPitch(pixelPitch)
-				, pOutData(pOutData)
-				, width(width)
-				, height(height)
-				, depthScale(depthScale)
-				, depthOfs(depthOfs)
-			{
-			}
-
-			virtual void Execute() {
-				size_t targetPitch = width * sizeof(float);
-				for (size_t y = 0; y < height; ++y)
-				{
-					for (size_t x = 0; x < width; ++x)
-					{
-						const unsigned char b = pData[y * pitch + x * pixelPitch + 0];
-						const unsigned char g = pData[y * pitch + x * pixelPitch + 1];
-						const unsigned char r = pData[y * pitch + x * pixelPitch + 2];
-
-						float depth;
-
-						depth = (1.0f / 16777215.0f) * r + (256.0f / 16777215.0f) * g + (65536.0f / 16777215.0f) * b;
-
-						depth *= depthScale;
-						depth += depthOfs;
-
-						*(float*)(pOutData + y * targetPitch + x * sizeof(float)) = depth;
-					}
-				}
-			}
-
-		private:
-			const unsigned char* pData;
-			size_t pitch;
-			size_t pixelPitch;
-			unsigned char* pOutData;
-			size_t width;
-			size_t height;
-			float depthScale;
-			float depthOfs;
-		};
-
 		IImageBufferThreadSafe* m_Buffer;
 		advancedfx::CImageFormat m_InFormat;
 		const unsigned char* m_pInData;
@@ -718,33 +643,83 @@ namespace ImageTransformer {
 		float m_DepthOfs;
 	};
 
+	struct TransformLatch {
+		std::mutex mutex;
+		std::condition_variable cv;
+		int remaining;
+
+		explicit TransformLatch(int count) : remaining(count) {}
+
+		void Done() {
+			std::unique_lock<std::mutex> lock(mutex);
+			if (--remaining == 0) {
+				cv.notify_one();
+			}
+		}
+
+		void Wait() {
+			std::unique_lock<std::mutex> lock(mutex);
+			cv.wait(lock, [this]() { return remaining == 0; });
+		}
+	};
+
+	class CSliceTask final : public advancedfx::CThreadPool::CTask {
+	public:
+		ITransform* transform = nullptr;
+		size_t startLine = 0;
+		size_t lineCount = 0;
+		TransformLatch* latch = nullptr;
+
+		virtual void Execute() override {
+			transform->ExecuteSlice(startLine, lineCount);
+		}
+
+		virtual void Release() override {
+			latch->Done();
+		}
+	};
+
 IImageBufferThreadSafe* Transform(class CThreadPool * threadPool, CGrowingBufferPoolThreadSafe * imageBufferPool, class ITransform* transform) {
     if (IImageBufferThreadSafe* pOutBuffer = transform->CreateOutput(imageBufferPool)) {
         size_t outTaskSize = transform->GetTaskSize();
-        size_t thread_count = std::min(threadPool->GetThreadCount() + 1, outTaskSize);
+        if (outTaskSize == 0) return pOutBuffer;
+
+        // Avoid waking 31 threads for small/medium frames; ~256 lines per slice saturates SIMD bandwidth.
+        constexpr size_t kMinLinesPerTask = 256;
+        constexpr size_t kMaxWorkerTasks = 32;
+        size_t maxUseful = (outTaskSize + kMinLinesPerTask - 1) / kMinLinesPerTask;
+        if (maxUseful < 1) maxUseful = 1;
+        size_t poolThreads = threadPool ? threadPool->GetThreadCount() : 0;
+        size_t thread_count = (std::min)((std::min)(poolThreads + 1, outTaskSize), (std::min)(maxUseful, kMaxWorkerTasks + 1));
+
+        if (thread_count <= 1) {
+            transform->ExecuteSlice(0, outTaskSize);
+            return pOutBuffer;
+        }
+
         size_t lines_per_task = outTaskSize / thread_count;
         size_t lines_per_task_remainder = outTaskSize % thread_count;
-        std::atomic_int task_counter(0);
+        size_t workerCount = thread_count - 1;
+        TransformLatch latch(static_cast<int>(workerCount));
+        CSliceTask tasks[kMaxWorkerTasks];
+        advancedfx::CThreadPool::CTask* taskPtrs[kMaxWorkerTasks];
         size_t line = 0;
-        if (1 < thread_count) {
-            std::vector<advancedfx::CThreadPool::CTask*> tasks(thread_count - 1);
-            for (size_t i = 0; i < tasks.size(); i++) {
-                size_t cur_task_lines = lines_per_task;
-                if (0 < lines_per_task_remainder) {
-                    cur_task_lines += 1;
-                    lines_per_task_remainder--;
-                }
-                tasks[i] = transform->CreateTask(task_counter, line, cur_task_lines);
-                line += cur_task_lines;
+        for (size_t i = 0; i < workerCount; i++) {
+            size_t cur_task_lines = lines_per_task;
+            if (0 < lines_per_task_remainder) {
+                cur_task_lines += 1;
+                lines_per_task_remainder--;
             }
-            threadPool->QueueTasks(tasks);
+            tasks[i].transform = transform;
+            tasks[i].startLine = line;
+            tasks[i].lineCount = cur_task_lines;
+            tasks[i].latch = &latch;
+            taskPtrs[i] = &tasks[i];
+            line += cur_task_lines;
         }
-        {
-            advancedfx::CThreadPool::CTask* lastTask = transform->CreateTask(task_counter, line, lines_per_task);
-            lastTask->Execute();
-            delete lastTask;
-        }
-        while (0 < task_counter) {}
+        threadPool->QueueTasks(taskPtrs, workerCount);
+        transform->ExecuteSlice(line, outTaskSize - line);
+        latch.Wait();
 
         return pOutBuffer;
     }

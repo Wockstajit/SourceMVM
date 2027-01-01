@@ -125,6 +125,7 @@ void RenderDoneSound_Shutdown() {
 	if (g_voice) { g_voice->DestroyVoice(); g_voice = nullptr; }
 	if (g_master) { g_master->DestroyVoice(); g_master = nullptr; }
 	if (g_xa) { g_xa->Release(); g_xa = nullptr; }
+	std::vector<int16_t>().swap(g_pcm);
 }
 
 } // namespace Filmmaker

@@ -2,9 +2,11 @@
 #include "../Environment/EnvironmentWorld.h"
 #include "../Environment/EnvironmentClimateMath.h"
 #include "../Lens/LensFxMath.h"
+#include "../RtLighting/RtTimelineKeys.h"
 #include <algorithm>
 #include <iterator>
 #include <map>
+#include <unordered_map>
 // TX marks English text the native UI translates later (Ui/UiText.h); the localization catalog reads
 // these literals from this file, so every label and group title below is a key of the language tables.
 #ifndef TX
@@ -50,22 +52,16 @@ const std::map<std::string, std::string>& Names() {
         {"env.exposure", TX("Exposure")}, {"env.saturation", TX("Saturation")}, {"env.contrast", TX("Contrast")},
         {"env.tint", TX("Scene tint")}, {"env.bloom", TX("Bloom")}, {"env.bloomThreshold", TX("Bloom threshold")},
         {"env.vignette", TX("Vignette")}, {"env.grain", TX("Film grain")}, {"env.chromatic", TX("Chromatic shift")},
-        // CONFIG > ENVIRONMENT > SKY
-        {"env.sky", TX("Procedural sky")}, {"env.timeOfDay", TX("Time of day")}, {"env.sunPath", TX("Sun direction")}, {"env.sunHeight", TX("Sun height")},
-        {"env.sunAzimuth", TX("Sun azimuth")}, {"env.sunElevation", TX("Sun elevation")},
-        {"env.sunPower", TX("Sun brightness")}, {"env.haze", TX("Horizon haze")}, {"env.stars", TX("Stars at night")},
-        {"env.clouds", TX("Clouds")}, {"env.coverage", TX("Cloud coverage")}, {"env.density", TX("Cloud density")},
-        {"env.cloudBase", TX("Cloud base height")}, {"env.cloudDepth", TX("Cloud layer depth")},
-        {"env.cloudScale", TX("Cloud detail scale")}, {"env.windSpeed", TX("Cloud wind speed")},
-        {"env.sunColor", TX("Sun colour")}, {"env.moon", TX("Moon brightness")}, {"env.moonPhase", TX("Moon phase")},
-        {"env.moonSize", TX("Moon size")}, {"env.moonColor", TX("Moon colour")}, {"env.hideMapClouds", TX("Hide map clouds")},
-        {"env.cloudRain", TX("Cloud rain darkening")},
-        // CONFIG > ENVIRONMENT > LIGHTING
-        {"env.enabled", TX("Environment on")}, {"env.ambient", TX("Ambient light")}, {"env.sunRelight", TX("Surface sunlight")},
-        {"env.sunAngle", TX("Sun size (shadows)")}, {"env.bakedFill", TX("Unbaked fill")},
-        {"env.mapLightPower", TX("Map light power")}, {"env.playerFill", TX("Player fill")}, {"env.bounce", TX("Bounce intensity")},
-        {"env.lampAngle", TX("Light source angle")}, {"env.shadowSoftness", TX("Shadow softness")},
-        {"env.exposureBias", TX("Exposure bias")},
+        {"env.enabled", TX("Environment on")},
+        // LOOK > RAY TRACING (RtLighting/RtTimelineKeys.h)
+        {"rt.time", TX("Time of day")}, {"rt.sun_path", TX("Sun direction")}, {"rt.sun_power", TX("Sun brightness")},
+        {"rt.sun_angle", TX("Sun size")}, {"rt.sun_color", TX("Sun color")}, {"rt.sky_haze", TX("Horizon haze")},
+        {"rt.sky_clouds", TX("Cloud coverage")}, {"rt.sky_storm", TX("Storm darkness")}, {"rt.sky_density", TX("Cloud thickness")},
+        {"rt.sky_height", TX("Cloud height")}, {"rt.sky_wisps", TX("Wisps")}, {"rt.sky_contrails", TX("Jet trails")},
+        {"rt.stars", TX("Stars")}, {"rt.moon", TX("Moon brightness")}, {"rt.moon_phase", TX("Moon phase")}, {"rt.moon_size", TX("Moon size")},
+        {"rt.gi_bounce", TX("GI bounce intensity")}, {"rt.gi_sky", TX("Sky ambient")}, {"rt.player_fill", TX("Shadowed actor fill")},
+        {"rt.map_lights", TX("Map light power")}, {"rt.lamp_angle", TX("Lamp source angle")},
+        {"rt.shadow_softness", TX("Shadow softness")}, {"rt.exposure_bias", TX("Exposure bias")},
         // CONFIG > ENVIRONMENT > FOG
         {"env.fogDensity", TX("Fog density")}, {"env.fogColor", TX("Fog colour")}, {"env.fogStart", TX("Fog start distance")},
         {"env.fogHeight", TX("Fog height")}, {"env.fogNoise", TX("Fog variation")}, {"env.fogBase", TX("Fog base height")},
@@ -127,10 +123,7 @@ bool Has(const std::string& list, const std::string& id) { return (" " + list + 
 // keys are listed in the order CONFIG's pages show them (values with no CONFIG control last).
 struct EnvGroup { const char* id; const char* title; const char* keys; };
 const EnvGroup kEnvGroups[] = {
-    {"looks", TX("Looks"), "exposure saturation contrast tint bloom bloomThreshold vignette grain chromatic"},
-    {"sky", TX("Sky"), "sky timeOfDay sunPath sunHeight sunAzimuth sunElevation sunPower haze stars sunColor moon moonPhase moonSize moonColor clouds hideMapClouds coverage density cloudBase cloudDepth cloudScale windSpeed cloudRain"},
-    // CONFIG's Light, Shadows and Exposure groups, then the values with no control.
-    {"lighting", TX("Lighting"), "enabled mapLightPower ambient playerFill bounce sunAngle lampAngle shadowSoftness exposureBias sunRelight bakedFill"},
+    {"looks", TX("Looks"), "exposure saturation contrast tint bloom bloomThreshold vignette grain chromatic enabled"},
     {"fog", TX("Fog"), "alyxFog fogDensity fogStart fogRange fogHeight fogNoise fogColor lightShafts fogLightIntensity scatter groundFog groundFogCoverage groundFogHeight groundFogSoftness groundFogWisps groundFogWispSize groundFogStreak groundFogDetail groundFogBillowSize groundFogColor groundFogSun groundFogShade groundFogShadows groundFogShadeColor groundFogFlow groundFogPushSize groundFogRecovery groundFogSwirl groundFogWind groundFogWindAngle groundFogChurn fogBase localFogRadius fogX fogY fogZ"},
     {"weather", TX("Weather"), "weather.type weather.count weather.speed weather.windSpeed weather.windDirection gusts foliageWind gustDensity gustHeight gustWisps gustFloor weather.size weather.color turbulence particleOpacity softness streak particleLight"},
     {"ground", TX("Ground"), "wet puddles snow snowDepth sand sandDepth sandHarmonize sandColor tumbleweeds puddleHeight puddleDepth surfaceRadius surfaceX surfaceY maskScale ripple reflectionRoughness"},
@@ -148,7 +141,7 @@ int IndexIn(const std::string& list, const std::string& word) {
 }
 const EnvGroup& EnvGroupOf(const std::string& key) {
     for (const auto& g : kEnvGroups) if (IndexIn(g.keys, key) >= 0) return g;
-    return kEnvGroups[2];
+    return kEnvGroups[0];
 }
 // The lens values a key can move: the continuous ones. The on/off switches, the mode, autofocus,
 // blade and ghost counts, the iris shape, the tint palettes, quality and debug stay CONFIG settings.
@@ -170,6 +163,9 @@ int Rank(const ChannelSpec& s) {
         for (int i = 0; i < 3; ++i) if (s.groupId == effects[i]) return i * 1000 + (s.id == "sky" ? 0 : 1);
         return 3000;
     }
+    // Ray Tracing first, its keys in the order of the table (as the card shows them).
+    for (int i = 0; i < int(std::size(RtLighting::kRtTimelineKeys)); ++i)
+        if (s.id == RtLighting::kRtTimelineKeys[i].id) return 9000 + i;
     const std::string key = s.id.substr(4); // drop "env."
     for (int i = 0; i < int(std::size(kEnvGroups)); ++i)
         if (s.groupId == kEnvGroups[i].id) { const int at = IndexIn(kEnvGroups[i].keys, key); return 10000 + i * 1000 + (at < 0 ? 999 : at); }
@@ -221,15 +217,12 @@ const std::vector<ChannelSpec>& Catalog() {
             }
         }
         add("sky", "effects", TX("Skybox & clouds"), "sky", "sky", ChannelType::SkyId, 0, 0, 0, 0, {});
-        const std::string safe = "sky clouds coverage density cloudBase cloudDepth cloudScale windSpeed timeOfDay sunPath sunHeight sunAzimuth sunElevation sunPower haze stars fogDensity fogHeight fogBase fogNoise fogRange scatter lightShafts snow wet puddles puddleHeight puddleDepth surfaceRadius surfaceX surfaceY maskScale ripple ambient sunRelight turbulence particleOpacity softness streak particleLight bloom bloomThreshold saturation contrast vignette grain chromatic fogStart localFogRadius fogX fogY fogZ reflectionRoughness sunAngle bakedFill groundFog groundFogCoverage groundFogHeight groundFogDetail groundFogFlow groundFogRecovery groundFogSwirl groundFogWind groundFogWindAngle groundFogSoftness groundFogWisps groundFogWispSize groundFogStreak groundFogBillowSize groundFogChurn groundFogSun groundFogShade groundFogShadows groundFogPushSize"
+        const std::string safe = "fogDensity fogHeight fogBase fogNoise fogRange scatter lightShafts snow wet puddles puddleHeight puddleDepth surfaceRadius surfaceX surfaceY maskScale ripple turbulence particleOpacity softness streak particleLight bloom bloomThreshold saturation contrast vignette grain chromatic fogStart localFogRadius fogX fogY fogZ reflectionRoughness groundFoggroundFogCoverage groundFogHeight groundFogDetail groundFogFlow groundFogRecovery groundFogSwirl groundFogWind groundFogWindAngle groundFogSoftness groundFogWisps groundFogWispSize groundFogStreak groundFogBillowSize groundFogChurn groundFogSun groundFogShade groundFogShadows groundFogPushSize"
             // Looks that change over a shot. The climate keys left out stay CONFIG settings: quality and
-            // mode switches (contactShadows ao skyOcclusion autoExposure rainTexture particleDetail
-            // bounceSteps), switches that rebuild or reserve something (relighting worldGi storm
-            // sceneReflections), placements and seeds (bounce/storm centres, stormSeed, and
-            // stormInterval, which re-times every strike), values derived from others (moonAzimuth and
-            // moonElevation follow the time of day), retired slots (ssr gi relight puddleNative ...),
-            // the RGB fields keyed as one colour below, and gusts, whose weather is still in progress.
-            " cloudRain hideMapClouds moon moonPhase moonSize mapLightPower playerFill bounce lampAngle shadowSoftness exposureBias snowDepth stormStrength"
+            // mode switches (contactShadows rainTexture particleDetail), placements and seeds (storm
+            // centre, stormSeed), the retired sky and lighting (ClimateMath IsRetiredLightingKey; their
+            // keys are the rt.* ones below), and the RGB fields keyed as one colour below.
+            " snowDepth stormStrength"
             // Wind you can see and the lightning: the renderer samples them every frame. The strike
             // interval re-times the strikes, so a keyed interval moves which strike is lit; it is
             // still the same strike at the same demo time, as a capture needs.
@@ -237,7 +230,7 @@ const std::vector<ChannelSpec>& Catalog() {
         for (const auto& f : Environment::ClimateSpecs()) {
             const std::string id = f.key;
             if (!Has(safe, id)) continue;
-            const auto type = Has("sunAzimuth sunPath groundFogWindAngle", id) ? ChannelType::Angle : Has("sky clouds lightShafts hideMapClouds storm", id) ? ChannelType::Bool : ChannelType::Float;
+            const auto type = id == "groundFogWindAngle" ? ChannelType::Angle : Has("lightShafts storm", id) ? ChannelType::Bool : ChannelType::Float;
             addEnv(id, type, f.lo, f.hi, 1, {{f.initial}, {}});
         }
         addEnv("enabled", ChannelType::Bool, 0, 1, 1, {{0}, {}});
@@ -245,7 +238,16 @@ const std::vector<ChannelSpec>& Catalog() {
         addEnv("fogColor", ChannelType::Colour, 0, 255, 3, {{115,128,153}, {}});
         addEnv("tint", ChannelType::Colour, 0, 255, 3, {{255,255,255}, {}});
         addEnv("weather.color", ChannelType::Colour, 0, 255, 3, {{166,191,230}, {}});
-        // Sun, moon and ground-fog colours: one colour each, as CONFIG's colour bar (EnvironmentClimateMath.h).
+        // Ray Tracing's sky and light, at rest where a fresh RtHdriSettings leaves them.
+        for (const auto& k : RtLighting::kRtTimelineKeys) {
+            using Kind = RtLighting::RtTimelineKind;
+            Value initial;
+            initial.numbers = RtLighting::RtTimelineValue(k, RtLighting::RtHdriSettings{}, RtLighting::RtLightTuning{});
+            add(k.id, "environment", TX("Ray Tracing"), "raytracing", k.id,
+                k.kind == Kind::Angle ? ChannelType::Angle : k.kind == Kind::Colour ? ChannelType::Colour : ChannelType::Float,
+                k.lo, k.hi, k.kind == Kind::Colour ? 3 : 1, 0, initial);
+        }
+        // Ground-fog and sand colours: one colour each, as CONFIG's colour bar (EnvironmentClimateMath.h).
         for (const auto& k : Environment::ClimateColours()) {
             Value initial;
             for (int c = 0; c < 3; ++c) initial.numbers.push_back(Environment::ClimateColourToKey(k, Environment::ClimateSpecs()[k.red + c].initial));
@@ -274,11 +276,25 @@ const std::vector<ChannelSpec>& Catalog() {
                     dof ? "dof" : rain ? "rain" : "flare",
                     std::string("lens.") + key, std::string(key) == "dof.rotation" ? ChannelType::Angle : ChannelType::Float,
                     spec.min, spec.max, 1, 0, {{double(spec.def)}, {}});
+                out.back().lensParamIndex = p;
+                break;
             }
         // Keep the inspector in CONFIG's tab/card order, regardless of schema order.
         std::stable_sort(out.begin(), out.end(), [](const ChannelSpec& a, const ChannelSpec& b) { return Rank(a) < Rank(b); });
         return out;
     }();
     return catalog;
+}
+const ChannelSpec* FindCatalogSpec(const std::string& id) {
+    if (id.rfind("obj.", 0) == 0) return ObjectSpecById(id);
+    static const auto index = [] {
+        std::unordered_map<std::string, const ChannelSpec*> m;
+        const auto& cat = Catalog();
+        m.reserve(cat.size() * 2);
+        for (const auto& s : cat) m.emplace(s.id, &s);
+        return m;
+    }();
+    auto it = index.find(id);
+    return it != index.end() ? it->second : ObjectSpecById(id);
 }
 }

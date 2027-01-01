@@ -20,6 +20,8 @@ void RunMainThreadFrame();
 void RunMainThreadLateFrame(bool panelOpen);
 // Last main-thread hook of the pass: poses again, because the engine's own pose sometimes lands after the late frame.
 void RunMainThreadPostFrame(bool panelOpen);
+// Flushes any debounced settings write immediately (called on shutdown).
+void FlushSettings();
 // `,"takes":{...}` for the panel.
 void AppendStateJson(std::ostringstream &out);
 // True while something is being recorded, for the on-screen indicator.
@@ -54,6 +56,8 @@ struct SceneFileState {
 	bool unsaved = false;
 };
 SceneFileState GetSceneFileState();
+// Monotonic revision bumped whenever scene tracks/objects/cues/offsets/bends change. Lock-free.
+uint64_t SceneRevision();
 bool SnapshotScene(Scene &outScene, int &outSceneTick, bool &outPlaying, bool &outRecording, bool &outLoop, std::string &outPhase);
 // Where the picture shows this take's bot now, which is not where the take has it while the bot catches up,
 // follows someone or was left where a pass ended. False without a living bot. Main thread.

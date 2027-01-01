@@ -2,24 +2,42 @@
 #include "EnvironmentStormShaders.h"
 R"HLSL(
 float Hash31(float3 p) { p=frac(p*.1031); p+=dot(p,p.yzx+33.33); return frac((p.x+p.y)*p.z); }
+void Noise3Slabs(float3 a,out float4 h0,out float4 h1) {
+    float4 px=frac((a.x+float4(0,1,0,1))*.1031);
+    float4 py=frac((a.y+float4(0,0,1,1))*.1031);
+    float4 pxy=px*(py+33.33),px33=px+33.33,pxpy=px+py;
+    float pz0=frac(a.z*.1031);
+    float4 d0=pxy+py*(pz0+33.33)+pz0*px33;
+    h0=frac((pxpy+2*d0)*(pz0+d0));
+    float pz1=frac((a.z+1)*.1031);
+    float4 d1=pxy+py*(pz1+33.33)+pz1*px33;
+    h1=frac((pxpy+2*d1)*(pz1+d1));
+}
 float Noise3(float3 p) {
     float3 a=floor(p),f=frac(p); f=f*f*(3-2*f);
-    return lerp(lerp(lerp(Hash31(a),Hash31(a+float3(1,0,0)),f.x),lerp(Hash31(a+float3(0,1,0)),Hash31(a+float3(1,1,0)),f.x),f.y),
-        lerp(lerp(Hash31(a+float3(0,0,1)),Hash31(a+float3(1,0,1)),f.x),lerp(Hash31(a+float3(0,1,1)),Hash31(a+1),f.x),f.y),f.z);
+    float4 h0,h1; Noise3Slabs(a,h0,h1);
+    float4 hz=lerp(h0,h1,f.z);
+    float2 hy=lerp(hz.xy,hz.zw,f.y);
+    return lerp(hy.x,hy.y,f.x);
 }
 // The same noise with how it slopes across x and y, from the one set of eight corners. (Grain and
 // bumps used to take three evaluations to difference it.)
 float Noise3Slope(float3 p,out float2 slope) {
     float3 a=floor(p),f=frac(p),u=f*f*(3-2*f),du=6*f*(1-f);
-    float h000=Hash31(a),h100=Hash31(a+float3(1,0,0)),h010=Hash31(a+float3(0,1,0)),h110=Hash31(a+float3(1,1,0));
-    float h001=Hash31(a+float3(0,0,1)),h101=Hash31(a+float3(1,0,1)),h011=Hash31(a+float3(0,1,1)),h111=Hash31(a+1);
-    float x00=lerp(h000,h100,u.x),x10=lerp(h010,h110,u.x),x01=lerp(h001,h101,u.x),x11=lerp(h011,h111,u.x);
-    slope=float2(lerp(lerp(h100-h000,h110-h010,u.y),lerp(h101-h001,h111-h011,u.y),u.z)*du.x,lerp(x10-x00,x11-x01,u.z)*du.y);
-    return lerp(lerp(x00,x10,u.y),lerp(x01,x11,u.y),u.z);
+    float4 h0,h1; Noise3Slabs(a,h0,h1);
+    float4 hz=lerp(h0,h1,u.z);
+    float2 hx=lerp(hz.xz,hz.yw,u.x);
+    float2 dxy=hz.yw-hz.xz;
+    slope=float2(lerp(dxy.x,dxy.y,u.y)*du.x,(hx.y-hx.x)*du.y);
+    return lerp(hx.x,hx.y,u.y);
 }
-float Fbm(float3 p) { return Noise3(p)*.57+Noise3(p*2.03+17)*.29+Noise3(p*4.11-9)*.14; }
-)HLSL"
-R"HLSL(
+float Fbm(float3 p) {
+    static const float3 kFbm[3]={float3(1,0,.57),float3(2.03,17,.29),float3(4.11,-9,.14)};
+    float sum=0;
+    [loop]for(int i=0;i<3;++i)sum+=Noise3(p*kFbm[i].x+kFbm[i].y)*kFbm[i].z;
+    return sum;
+}
+
 // WIND GUSTS: THE AIR, AS EVERY PASS READS IT. The air is a fluid over the whole map
 // (EnvironmentWindFluid.h, bound at t42 for the composite, the particles and the veil): gust fronts
 // sweep downwind through it, it squeezes down streets and curls round buildings.
@@ -32,21 +50,23 @@ float2 GustAlong(){float2 w=weatherVelocity.xy;float s=length(w);return s>1?w/s:
 // The air at a place: its velocity (xy, units a second), how much it carries (z), and 1 inside a
 // building (w). The steady wind, carrying nothing, where the fluid does not reach.
 float4 WindAt(float3 p){
-    if(windFluidWindow.z<=0)return float4(weatherVelocity.xy,0,1);
+    float4 air=float4(weatherVelocity.xy,0,1);
     float2 uv=(p.xy-windFluidWindow.xy)*windFluidWindow.zw;
-    if(any(uv<0)||any(uv>1))return float4(weatherVelocity.xy,0,1);
-    float4 air=windFluid.SampleLevel(windSampler,uv,0);
-    // AGAINST A WALL. The fluid's wall cells are a band a few cells deep (the cover volume blurs a
-    // wall's foot over its own voxel), and read there the air was still and held nothing: the drift
-    // and the streamers stopped in a ruled line a pace short of every wall, as if the wall were
-    // thicker than it is (reported 2026-11-18). There the air is taken from the open side, the most
-    // open of four reads 24 units round, so what the gust carries runs on to the wall and the wall
-    // hides it, as the ground fog does.
-    [branch]if(air.w>.01){
-        float2 reach=24*windFluidWindow.zw;
-        [unroll]for(int k=0;k<4;++k){
-            float4 near=windFluid.SampleLevel(windSampler,uv+float2(k==0?1:k==1?-1:0,k==2?1:k==3?-1:0)*reach,0);
-            if(near.w<air.w)air=near;
+    [branch]if(windFluidWindow.z>0&&all(uv>=0)&&all(uv<=1)){
+        air=windFluid.SampleLevel(windSampler,uv,0);
+        // AGAINST A WALL. The fluid's wall cells are a band a few cells deep (the cover volume blurs a
+        // wall's foot over its own voxel), and read there the air was still and held nothing: the drift
+        // and the streamers stopped in a ruled line a pace short of every wall, as if the wall were
+        // thicker than it is (reported 2026-11-18). There the air is taken from the open side, the most
+        // open of four reads 24 units round, so what the gust carries runs on to the wall and the wall
+        // hides it, as the ground fog does.
+        [branch]if(air.w>.01){
+            float2 reach=24*windFluidWindow.zw;
+            [loop]for(int k=0;k<4;++k){
+                float2 dir=float2(k==0?1:(k==1?-1:0),k==2?1:(k==3?-1:0));
+                float4 near=windFluid.SampleLevel(windSampler,uv+dir*reach,0);
+                air=near.w<air.w?near:air;
+            }
         }
     }
     return air;
@@ -121,7 +141,7 @@ float2 GustRipples(float3 p){
     float2 base=GustAlong();
     static const float3 kTrains[3]={float3(0,16,.55),float3(-.49,22,.4),float3(.54,13,.35)}; // turn (rad), size, share
     float2 total=0;
-    [unroll]for(int k=0;k<3;++k){
+    [loop]for(int k=0;k<3;++k){
         float c=cos(kTrains[k].x),s=sin(kTrains[k].x);
         float2 d=float2(base.x*c-base.y*s,base.x*s+base.y*c),n=float2(-d.y,d.x);
         float2 q=p.xy-d*(climateClock.x*(26+10*k));
@@ -201,21 +221,40 @@ R"HLSL(
 // gear, weapons and corpses whatever pose they are in; the capsule below stays as the fallback for
 // the frame before the first capture. coatingActorCount.y is 1 when the mask holds this frame's players.
 bool PlayerMaskClaims(float3 p) {
-    if(coatingActorCount.y<.5) return false;
-    float4 h=mul(viewProjection,float4(p,1));
-    if(h.w<=1e-4) return false;
-    float3 ndc=h.xyz/h.w;
-    if(abs(ndc.x)>1||abs(ndc.y)>1) return false;
-    float2 px=(ndc.xy*float2(.5,-.5)+.5)*dimensions.xy;
-    float tolerance=2.5+.004*length(p-camera.xyz);
-    static const int2 taps[5]={int2(0,0),int2(1,0),int2(-1,0),int2(0,1),int2(0,-1)};
-    [unroll] for(int k=0;k<5;++k) {
-        int2 q=clamp(int2(px)+taps[k],int2(0,0),int2(dimensions.xy)-1);
-        float d=playerMask.Load(int3(q,0));
-        bool empty=camera.w>.5?d<=1e-7:d>=.9999999;
-        if(!empty&&length(World(float2(q)+.5,d)-p)<tolerance) return true;
+    bool hit=false;
+    [branch]if(coatingActorCount.y>=.5){
+        float4 h=mul(viewProjection,float4(p,1));
+        if(h.w>1e-4){
+            float3 ndc=h.xyz/h.w;
+            if(abs(ndc.x)<=1&&abs(ndc.y)<=1){
+                float2 px=(ndc.xy*float2(.5,-.5)+.5)*dimensions.xy;
+                float tolerance=2.5+.004*length(p-camera.xyz);
+                static const int2 taps[5]={int2(0,0),int2(1,0),int2(-1,0),int2(0,1),int2(0,-1)};
+                [loop] for(int k=0;k<5;++k) {
+                    int2 q=clamp(int2(px)+taps[k],int2(0,0),int2(dimensions.xy)-1);
+                    float d=playerMask.Load(int3(q,0));
+                    bool empty=camera.w>.5?d<=1e-7:d>=.9999999;
+                    if(!empty&&length(World(float2(q)+.5,d)-p)<tolerance){hit=true;break;}
+                }
+            }
+        }
     }
-    return false;
+    return hit;
+}
+// Zero-reprojection variant for taps whose screen pixel `px` is already in registers (SnowLight).
+bool PlayerMaskAtPixel(float2 px,float3 p) {
+    bool hit=false;
+    [branch]if(coatingActorCount.y>=.5){
+        float tolerance=2.5+.004*length(p-camera.xyz);
+        static const int2 taps[5]={int2(0,0),int2(1,0),int2(-1,0),int2(0,1),int2(0,-1)};
+        [loop] for(int k=0;k<5;++k) {
+            int2 q=clamp(int2(px)+taps[k],int2(0,0),int2(dimensions.xy)-1);
+            float d=playerMask.Load(int3(q,0));
+            bool empty=camera.w>.5?d<=1e-7:d>=.9999999;
+            if(!empty&&length(World(float2(q)+.5,d)-p)<tolerance){hit=true;break;}
+        }
+    }
+    return hit;
 }
 // The body's parts between its bones (actorBones), as kBodyParts in EnvironmentFootprintMath.h: from
 // bone, to bone, how thick. Part 3 is the head, a ball a little above its bone (BodyPartEnds).
@@ -230,74 +269,58 @@ static const float3 kBodyPartsHlsl[16]={
 // came out snowed and wet over their shoulders and arms (reported 2026-11-17). The ground round the
 // boots is ground: level surface at the height of the ankles is left to the coatings.
 bool BonesClaim(float3 p,float3 geometric){
-    if(coatingActorCount.w<.5)return false;
-    float margin=4+.004*length(p-camera.xyz);
-    // Every body with bones: the living (as coatingActors) and then the dead.
-    int count=(int)coatingActorCount.w;
-    [loop]for(int i=0;i<count;++i){
-        int base=i*16;
-        if(actorBones[base].w<.5)continue;
-        float3 fromPelvis=p-actorBones[base].xyz;
-        if(dot(fromPelvis,fromPelvis)>4900)continue;
-        float feet=min(actorBones[base+12].w>.5?actorBones[base+12].z:1e9,actorBones[base+15].w>.5?actorBones[base+15].z:1e9);
-        if(geometric.z>.6&&p.z<feet+3)continue;
-        [loop]for(int k=0;k<16;++k){
-            float3 part=kBodyPartsHlsl[k];
-            float4 a=actorBones[base+(int)part.x],b=actorBones[base+(int)part.y];
-            if(a.w<.5||b.w<.5)continue;
-            float3 from=a.xyz,to=b.xyz;
-            if(k==3){float3 up=from-actorBones[base+2].xyz;from+=(dot(up,up)>1?normalize(up):float3(0,0,1))*3.5;to=from;}
-            float3 ab=to-from;float t=saturate(dot(p-from,ab)/max(dot(ab,ab),1e-4));
-            if(length(p-from-ab*t)<part.z+margin)return true;
+    bool hit=false;
+    [branch]if(coatingActorCount.w>=.5){
+        float margin=4+.004*length(p-camera.xyz);
+        // Every body with bones: the living (as coatingActors) and then the dead.
+        int count=(int)coatingActorCount.w;
+        [loop]for(int i=0;i<count&&!hit;++i){
+            int base=i*16;
+            if(actorBones[base].w<.5)continue;
+            float3 fromPelvis=p-actorBones[base].xyz;
+            if(dot(fromPelvis,fromPelvis)>4900)continue;
+            float feet=min(actorBones[base+12].w>.5?actorBones[base+12].z:1e9,actorBones[base+15].w>.5?actorBones[base+15].z:1e9);
+            if(geometric.z>.6&&p.z<feet+3)continue;
+            [loop]for(int k=0;k<16;++k){
+                float3 part=kBodyPartsHlsl[k];
+                float4 a=actorBones[base+(int)part.x],b=actorBones[base+(int)part.y];
+                if(a.w<.5||b.w<.5)continue;
+                float3 from=a.xyz,to=b.xyz;
+                if(k==3){float3 up=from-actorBones[base+2].xyz;from+=(dot(up,up)>1?normalize(up):float3(0,0,1))*3.5;to=from;}
+                float3 ab=to-from;float t=saturate(dot(p-from,ab)/max(dot(ab,ab),1e-4));
+                if(length(p-from-ab*t)<part.z+margin){hit=true;break;}
+            }
         }
     }
-    return false;
+    return hit;
 }
 bool CoatingActor(float3 p,float3 geometric) {
-    if(PlayerMaskClaims(p)||BonesClaim(p,geometric)) return true;
-    // THE BODY THE CAMERA IS IN. Looked down at in first person, the legs the game draws are not
-    // posed as the body in the mask is (they are set back so they can be seen), so parts of them
-    // fell outside it and were painted as snowed ground: white patches on the thighs and boots.
-    // Nothing but the player can be inside the player's own hull above the feet, so for the pawn the
-    // camera sits in, everything there is the player.
-    {
-        int own=(int)coatingActorCount.x;
-        [loop]for(int j=0;j<own;++j){
-            float3 o=coatingActors[j].xyz;
-            float2 eye=abs(camera.xy-o.xy),at=abs(p.xy-o.xy);
-            // But not the floor the player stands on: the drawn floor is often a unit or two above the
-            // collision floor the feet are on (Mirage's Palace balcony: two), and it was taken for the
-            // body, a bare 40-unit square of floor round the feet with snow all round it. Level ground
-            // within a step of the feet is ground, as for any other player (kCoatingFloorBand). Except
-            // what stands 3 to 8 units over the feet: that is the boots' toe caps, which are level too
-            // and came out with snow on them (2026-11-18). The drawn floor is at most a couple of
-            // units over the collision floor and a step up is higher than a boot.
-            float over=p.z-o.z;
+    bool hit=PlayerMaskClaims(p)||BonesClaim(p,geometric);
+    // Combine the first-person own-body check and the no-mask fallback column check into a single
+    // loop over coatingActors[0..count-1] to reduce CFG and loop nesting across coating passes.
+    [branch]if(!hit){
+        int count=(int)coatingActorCount.x;
+        bool checkCols=coatingActorCount.y<=.5;
+        bool upward=geometric.z>.6;
+        [loop]for(int i=0;i<count;++i){
+            float3 o=coatingActors[i].xyz;float radius=coatingActors[i].w;
+            if(radius<=0)continue;
+            float2 offset=p.xy-o.xy;float over=p.z-o.z;
+            float d2=dot(offset,offset);
+            float2 eye=abs(camera.xy-o.xy);
             bool floor=geometric.z>.75&&(over<4.5||(over>8&&over<18));
-            if(coatingActors[j].w>0&&!floor&&max(eye.x,eye.y)<14&&camera.z>o.z+24&&camera.z<o.z+80&&dot(at,at)<14*14&&p.z>o.z+1.5&&p.z<camera.z+8)return true;
+            bool ownHit=!floor&&max(eye.x,eye.y)<14&&camera.z>o.z+24&&camera.z<o.z+80&&d2<196&&over>1.5&&p.z<camera.z+8;
+            bool colHit=false;
+            if(checkCols&&d2<=radius*radius&&over>=-8&&over<=80){
+                float2 radial=d2>1e-4?offset*rsqrt(d2):float2(0,0);
+                colHit=!(upward&&over<20)&&!(!upward&&abs(geometric.z)<.35&&d2>1e-4&&dot(geometric.xy,radial)<-.15);
+            }
+            if(ownHit||colHit){hit=true;break;}
         }
     }
-    // With the mask of where players really are on screen, that is the whole answer. The columns
-    // below are only for a frame without one: a column takes in whatever stands inside it, so the
-    // wall, ledge or truck a player stood against lost its snow and its wet in a circle round them.
-    if(coatingActorCount.y>.5) return false;
-    int count=(int)coatingActorCount.x;
-    for(int i=0;i<count;++i) {
-        float3 origin=coatingActors[i].xyz; float radius=coatingActors[i].w;
-        if(radius<=0) continue;
-        float2 offset=p.xy-origin.xy; float height=p.z-origin.z;
-        float d2=dot(offset,offset);
-        if(d2>radius*radius||height<-8||height>80) continue;
-        float2 radial=d2>1e-4?offset*rsqrt(d2):float2(0,0);
-        bool upward=geometric.z>.6;
-        if(upward&&height<20) continue;
-        if(!upward&&abs(geometric.z)<.35&&d2>1e-4&&dot(geometric.xy,radial)<-.15) continue;
-        return true;
-    }
-    return false;
+    return hit;
 }
-)HLSL"
-R"HLSL(
+
 // CLUMPS. One pattern, fixed to the map, that scattered snow and tracked-in water are both cut
 // from: blobs a foot or two across with smaller ones between. 0..1, even enough that "more than
 // 1 - c" covers about the share c of a floor.
@@ -316,25 +339,33 @@ bool SandLies(){return CL_sand>CL_snow;}
 //    where open-air reach cover.y stays high and indoor doorway traffic cover.z stays low), with a
 //    natural fringe of blown fallout inside building doorways tapering to zero inside closed rooms.
 // Both share one WeatherClumps + edge-noise evaluation so fxc compiles one copy inside ApplyCoatings.
-float SnowLies(float3 cover,float3 world,out float trodden){
+float SnowLiesEx(WeatherCoverData wcd,float3 world,float isRoof,out float trodden){
     const bool sand=SandLies();
+    float3 cover=wcd.cover;
     float walked=smoothstep(sand?.08:.06,sand?.55:.5,cover.z);
-    float inside=smoothstep(sand?.004:.08,sand?.06:.42,cover.y);
-    float open=saturate(cover.x*1.7);
-    // Sand only: everywhere open air reaches outdoors (including under awnings, balconies, eaves
-    // and open-air bridges/arches) stays covered, while closed building interiors get natural
-    // doorway fallout tapering smoothly to zero inside rooms. Snow keeps its overhead roof shelter.
+    float clearanceT=saturate((wcd.roofClearance-80.)/240.);
+    float windBoost=lerp(.85,1.28,wcd.windSlant)*lerp(.88,1.18,clearanceT);
+    float inside=smoothstep(sand?.004:.09,sand?.06:lerp(.50,.36,clearanceT),cover.y*windBoost);
+    float open=smoothstep(.02,lerp(.68,.92,clearanceT),cover.x);
     if(sand)open=max(open,smoothstep(.025,.085,cover.y));
-    float share=lerp(inside*(sand?.92:.88),1-(sand?0.:.18*walked),open);
-    trodden=saturate(lerp(1-inside*(sand?.5:.6),walked*(sand?.35:1),open));
-    if(share>=.995)return 1;
-    if(share<=.004)return 0;
-    // Smooth, cohesive doorway taper (no spotty polka-dot islands walking in/out of buildings):
-    // broad drift wobble gently undulates the threshold while feathering smoothly into rooms.
-    float wobble=(Fbm(world*float3(.032,.032,.02)+13.7)-.5)*(sand?.24:.22)
-                +(Noise3(world*float3(.28,.28,.12)+3.1)-.5)*(sand?.08:.07);
-    float smooth=saturate(share+wobble*smoothstep(0,.25,share)*(1-smoothstep(.75,1,share)));
-    return smoothstep(.04,.82,smooth);
+    float share=lerp(inside*(sand?.92:.86),1.-(sand?0.:.18*walked*(1.-isRoof)),open);
+    trodden=isRoof>.5?0.:saturate(lerp(1.-inside*(sand?.5:.6),walked*(sand?.35:1.),open));
+    float res=share>=.995?1.:0.;
+    [branch]if(share>.004&&share<.995){
+        float2 wd=normalize(coverWind.xy+float2(1e-5,0)),wp=float2(-wd.y,wd.x);
+        float3 windP=float3(dot(world.xy,wd)*.65,dot(world.xy,wp)*1.25,world.z);
+        float wobble=(Fbm(windP*float3(.030,.030,.02)+13.7)-.5)*(sand?.26:lerp(.22,.34,clearanceT))
+                    +(Noise3(world*float3(.26,.26,.12)+3.1)-.5)*.08;
+        float smooth=saturate(share+wobble*smoothstep(0.,.28,share)*(1.-smoothstep(.72,1.,share)));
+        res=smoothstep(.04,.84,smooth);
+    }
+    return res;
+}
+float SnowLies(float3 cover,float3 world,out float trodden){
+    WeatherCoverData wcd;
+    wcd.cover=cover;wcd.wallProx=0;wcd.cornerConc=0;
+    wcd.skyHemisphere=1;wcd.windSlant=1;wcd.roofClearance=140.;
+    return SnowLiesEx(wcd,world,0.,trodden);
 }
 // Sand at rest: a slope steeper than about 34 degrees (its angle of repose) sheds it, feathered
 // softly along bevelled curbs and steps; snow clings to steeper tiled roofs.
@@ -354,8 +385,7 @@ float WaterLightGlint(float nDotH,float nDotL,float vDotH,float exponent){
 float WaterGlintExponent(float puddle,float porous,float detail){
     return lerp((28+72*detail)*(1-porous*.4),100+800*detail,saturate(puddle));
 }
-)HLSL"
-R"HLSL(
+
 // FOOTPRINTS: x = how deep a print is here (thin snow), y = displaced berm height, z = how far down
 // players' feet have pressed deep snow/sand (1 is to its bed), all 0..1, from the R16G16B16A16_UNORM
 // image of marks around the camera (EnvironmentFootprintMath.h). Blue packs (layer << 8) | berm8.
@@ -382,24 +412,35 @@ float3 FootMarks(float3 p){
     float fade=1-smoothstep(.8,.95,max(d.x,d.y)/(FOOT_SIZE*.5*FOOT_TEXEL));
     return fade>0?FootMarksAt(p.xy,p.z)*fade:0;
 }
-// THE LIGHT ON THE SNOW. Snow hides the ground, so it cannot take its shade from the ground's own
+)HLSL"
+R"HLSL(// THE LIGHT ON THE SNOW. Snow hides the ground, so it cannot take its shade from the ground's own
 // pixel: cobble joints, tile seams and painted lines showed through the cover as if it were a thin
 // frost. It takes the scene's light from a ring of taps around the pixel instead, which keeps the
 // broad picture (sun and shade, a lamp's pool, the colour of the light) and loses the texture.
 // Taps on another surface (a wall behind, the sky, a different height) are left out.
 // The ring is tens of pixels wide, and averaged as it stands across a sun shadow's edge it smeared
 // every shadow on the snow into a broad, grainy blur; see below for how the shadow is kept sharp.
+// Single-pass rational-basis unshadowing of sum_j light_j * w_j / lerp(shadow, 1, seen_j)
+// with zero local indexable-temp array spills: u = 1/lerp(.45, 1, s) - 1, exact at s in
+// {0, .2, .55, 1} and at shadow = .45 (< 0.05% max relative error on shadow in [.33, 1], s in [0, 1]).
+float3 SnowLightUnshadow(float shadow,float3 b0,float3 b1,float3 b2,float3 b3){
+    float3 d=1./float3(shadow,lerp(shadow,1.,.2),lerp(shadow,1.,.55))-1.;
+    float c1=dot(float3( 0.54223140,-2.56581818,  7.15489991),d);
+    float c2=dot(float3(-2.33871525, 9.90042975,-14.96024526),d);
+    float c3=dot(float3( 2.09822143,-6.38273779,  7.45055693),d);
+    return b0+c1*b1+c2*b2+c3*b3;
+}
 float SnowSunSide(float3 w){return WorldSunShadowQuick(w+SunDirection()*shadowInfo.y,float3(0,0,1));}
-float3 SnowLight(float3 p,float3 color,float sunSeen){
-    float4 h=mul(viewProjection,float4(p,1));
-    if(h.w<=1e-4)return color;
-    float2 pixel=(h.xy/h.w*float2(.5,-.5)+.5)*dimensions.xy;
-    // The centre is the lit colour this pass worked out (with any front dust/smoke lift already
-    // divided out); divide the source by frontEffectLift as well so an impact puff over shaded
-    // ground does not pull gain down and punch a dark hole in sand or snow.
+float3 SnowLight(float3 p,float3 color,float sunSeen,float2 centerPixel=float2(-1,-1),float zReachMul=1.){
+    float2 pixel=centerPixel;
+    if(pixel.x<0){
+        float4 h=mul(viewProjection,float4(p,1));
+        if(h.w<=1e-4)return color;
+        pixel=(h.xy/h.w*float2(.5,-.5)+.5)*dimensions.xy;
+    }
     float3 here=ReadSource(pixel,0)/max(frontEffectLift,.02);
     float gain=clamp((dot(color,float3(.2126,.7152,.0722))+.002)/(dot(here,float3(.2126,.7152,.0722))+.002),.25,4);
-    float spread=dimensions.y*.026,reach=clamp(6+.025*length(p-camera.xyz),6,26);
+    float spread=dimensions.y*.026,reach=clamp(6+.025*length(p-camera.xyz),6,26)*zReachMul;
     // The ring of taps is turned and sized differently at every spot on the ground (a pattern fixed
     // to the map, half a unit fine). With one fixed ring every tap carried a shifted copy of the
     // ground's seams, and eight shifted copies of a tiled floor drew a plaid of stripes on the snow.
@@ -414,27 +455,31 @@ float3 SnowLight(float3 p,float3 color,float sunSeen){
     // be in the sun, all twelve are averaged, and the result is darkened by this point's own
     // filtered sun visibility (`sunSeen`; -1 with no sun or moon maps, which leaves the plain
     // average). A shadow's edge on the snow is then as sharp as the lit world's, and every tap still
-    // counts. (Leaving out the taps across the edge did sharpen it, but under a palm most taps are
-    // across some edge: each half-unit patch averaged a different two or three and the shade came
-    // out speckled.) `shadow` is how dark the frame's shadow is here, shadowed over lit, measured
-    // from the taps when both kinds are among them.
+    // counts. `shadow` is how dark the frame's shadow is here, shadowed over lit, measured from the
+    // taps when both kinds are among them.
     const float3 kLuma=float3(.2126,.7152,.0722);
-    float3 tap[12];float seen[12],kept[12];
+    float3 b0=0,b1=0,b2=0,b3=0;
+    float weight=.25;
     float lit=0,litWeight=0,shade=0,shadeWeight=0;
-    [unroll]for(int i=0;i<12;++i){
-        tap[i]=0;seen[i]=1;kept[i]=0;
+    // (Loops, not unrolled: written out twelve times this was a quarter of the coatings' program, and
+    // the compiler's time grows far faster than the program does.)
+    [loop]for(int i=0;i<12;++i){
         float2 q=pixel+(turnX*kSoftTaps[i].x+turnY*kSoftTaps[i].y)*spread;
         if(any(q<0)||any(q>=dimensions.xy))continue;
         float d=ReadSampleDepth(q,0);
         if(IsSky(d)||IsViewmodelSample(q,0))continue;
         float3 w=World(q,d);
-        if(PlayerMaskClaims(w))continue;
+        if(PlayerMaskAtPixel(q,w))continue;
         float keep=saturate(2-abs(w.z-p.z)/reach)*saturate(3-length(w-p)/(reach*4));
         [branch]if(keep<=0)continue;
         float tapLift=fogAmbient.w>.5?clamp(fogFrontMask.Load(int3(int2(q),0)).b,.02,64):1;
-        tap[i]=ReadSource(q,0)/tapLift*gain;kept[i]=keep;
-        [branch]if(sunSeen>=0)seen[i]=SnowSunSide(w);
-        float l=dot(tap[i],kLuma),inSun=keep*saturate(seen[i]*5-4),inShade=keep*saturate(1-seen[i]*5);
+        float3 light=ReadSource(q,0)/tapLift*gain;float sunlit=1;
+        [branch]if(sunSeen>=0)sunlit=SnowSunSide(w);
+        float u=1./(.45+.55*sunlit)-1.;
+        float3 wk=light*keep;
+        b0+=wk;float3 wu=wk*u;b1+=wu;wu*=u;b2+=wu;wu*=u;b3+=wu;
+        weight+=keep;
+        float l=dot(light,kLuma),inSun=keep*saturate(sunlit*5-4),inShade=keep*saturate(1-sunlit*5);
         lit+=l*inSun;litWeight+=inSun;shade+=l*inShade;shadeWeight+=inShade;
     }
     // Snow in shade is never near black: the sky and the sunlit snow round it light it. Measured from
@@ -442,12 +487,10 @@ float3 SnowLight(float3 p,float3 color,float sunSeen){
     // black, down to an eighth of the sunlit snow; a third is the least it takes.
     float shadow=litWeight>.5&&shadeWeight>.5?clamp((shade/shadeWeight)/max(lit/litWeight,1e-4),.33,1):.45;
     float own=sunSeen>=0?lerp(shadow,1,sunSeen):1;
-    float3 sum=color/own*.25;float weight=.25;
-    [unroll]for(int j=0;j<12;++j){sum+=tap[j]/lerp(shadow,1,seen[j])*kept[j];weight+=kept[j];}
+    float3 sum=color/own*.25+SnowLightUnshadow(shadow,b0,b1,b2,b3);
     return sum/weight*own;
 }
-)HLSL"
-R"HLSL(
+
 // DEEP SNOW TAKES EVERY FOOT. The ground the game drew is the BED of the snow; its surface lies
 // `deep` units above it, and this is the height of that surface over the bed. Where nobody has
 // walked it is level. Where a foot has been it is no higher than the foot's sole went (the image
@@ -538,7 +581,8 @@ float SnowRelief(float2 xy){
 // taken from the nearest texel, which must not be blended. No early exit: a lookup that returns
 // early inside a branch sends the shader compiler into a stack overflow.
 // A mark belongs to the level it was made on. One made in the street is not drawn on the kerb beside
-// it, nor the other way: with marks shared across 28 units of height, a trampled patch ran up over a
+)HLSL"
+R"HLSL(// it, nor the other way: with marks shared across 28 units of height, a trampled patch ran up over a
 // kerb as a slab hanging in the air, and its hollow was traced from the pavement as if the street's
 // holes lay under it. Seven units takes in a slope under one boot and leaves out a kerb.
 float3 FootMarksNear(float3 p){
@@ -556,7 +600,7 @@ float3 FootMarksRound(float3 p,out float melt){
     float2 g=p.xy/FOOT_TEXEL-.5,i=floor(g),t=g-i,s=1-t;
     float2 w0=s*s*s/6,w3=t*t*t/6,w1=(3*t*t*t-6*t*t+4)/6,w2=1-w0-w1-w3;
     float3 m=0;melt=0;
-    [unroll]for(int k=0;k<4;++k){
+    [loop]for(int k=0;k<4;++k){
         int qx=k&1,qy=k>>1;
         float2 uv=(i+float2(qx,qy)*2)/FOOT_SIZE;
         float u0=qx?w2.x:w0.x,u1=qx?w3.x:w1.x,v0=qy?w2.y:w0.y,v1=qy?w3.y:w1.y;
@@ -573,12 +617,26 @@ float3 FootMarksRound(float3 p,out float melt){
     melt*=fade;
     return m*fade;
 }
-// MELTED: how far a fire or a blast has cleared the snow at a ground point, 0..1 (the image's second
-// channel; EnvironmentFootprints.cpp), read round like the marks.
-float SnowMelted(float3 p){float melt;FootMarksRound(p,melt);return melt;}
+// MELTED: dedicated 8-Gather read (Blue layer + Green melt only), dropping the 8 wasted Red/Alpha
+// gathers that FootMarksRound performs for footprint depth & berms (bit-exact, 2x faster).
+float SnowMelted(float3 p){
+    float2 g=p.xy/FOOT_TEXEL-.5,i=floor(g),t=g-i,s=1-t;
+    float2 w0=s*s*s/6,w3=t*t*t/6,w1=(3*t*t*t-6*t*t+4)/6,w2=1-w0-w1-w3;
+    float melt=0;
+    [loop]for(int k=0;k<4;++k){
+        int qx=k&1,qy=k>>1;
+        float2 uv=(i+float2(qx,qy)*2)/FOOT_SIZE;
+        float u0=qx?w2.x:w0.x,u1=qx?w3.x:w1.x,v0=qy?w2.y:w0.y,v1=qy?w3.y:w1.y;
+        float4 weight=float4(u0*v1,u1*v1,u1*v0,u0*v0);
+        float4 layers=floor(round(footTexture.GatherBlue(footSampler,uv)*65535.)/256.);
+        float4 apart=abs(frac((p.z/FOOT_LAYER-layers)/256+.5)-.5)*256*FOOT_LAYER;
+        melt+=dot(weight*step(apart,FOOT_SAME_LEVEL*3),footTexture.GatherGreen(footSampler,uv));
+    }
+    float2 d=abs(p.xy-camera.xy);
+    return melt*(1-smoothstep(.66,.97,max(d.x,d.y)/(FOOT_SIZE*.5*FOOT_TEXEL)));
+}
 float3 FootMarksSmooth(float3 p){float melt;return FootMarksRound(p,melt);}
-)HLSL"
-R"HLSL(
+
 // What the eye meets looking at ground point p: the view ray is walked down through the snow from
 // its level top until it goes under the surface, so the near wall of a hole hides its floor and the
 // far wall stands up behind it. Everything is placed where it is in the world: a hole's floor is
@@ -587,115 +645,124 @@ R"HLSL(
 // with it); `marks` and `height` are the snow there, `slope` how its surface leans, and `shadow`
 // how far the hole's own wall cuts the sun off. The snow pushed out of a hole is heaped round its
 // mouth (the rim): pressed snow nearby, none here.
-void SnowTrench(float3 p,float3 view,float3 sun,float deep,float2 tilt,out float3 marks,out float height,out float met,out float level,out float2 slope,out float shadow,out float2 where){
-    // THE BED IS THE GROUND AS IT LIES, NOT A LEVEL FLOOR. `tilt` is how the ground rises a unit
-    // east and north. Taken as level, the bed under a point of the ray a few paces up a slope was
-    // put at the wrong height: the marks there were counted as another floor's and no hole was
-    // drawn, and what was drawn stood off the ground.
+// The lie of the untrodden snow at a spot: how its mound leans (xy) and its height (z).
+float3 SnowLie(float2 xy,float deep){
+    static const float2 kAt[5]={float2(0,0),float2(-1,0),float2(1,0),float2(0,-1),float2(0,1)};
+    float3 lie=0;
+    [loop]for(int i=0;i<5;++i){float h=SnowRelief(xy+kAt[i]*5);lie+=float3(-kAt[i]*h*.1,i==0?h:0);}
+    return lie*deep;
+}
+void SnowTrench(float3 p,float3 view,float3 sun,float deep,float2 tilt,out float3 marks,out float height,out float met,out float level,out float2 slope,out float shadow,out float2 where,float legHeight=-1){
     float down=max(view.z-dot(tilt,view.xy),.12),top=deep*(SNOW_RELIEF_MOST+.40);
-    shadow=0;met=0;
-    {
-        // WHERE THE RAY MEETS THE SNOW AS IT LAY, EXACTLY. The untrodden surface is a formula (its
-        // mounds), so the height at which this ray enters it is found to a twentieth of a unit:
-        // six even heights, then five halvings. Above that there is only air (marks can only lower
-        // the surface), and if the snow at that very point has not been pressed, that is what the
-        // eye meets. This is what draws the near lip of a furrow, and it must be exact: a ray that
-        // clips the top corner of the lip is inside the snow for less than any sample spacing, so
-        // a walk in steps skipped it by an amount that crept and snapped back along the furrow,
-        // and the lip was drawn as a staircase (first with sixteen even heights, three units apart
-        // along the ground at a low camera; then with samples 1.1 apart, which only made the
-        // stairs smaller).
-        // (These short searches are kept as loops, [loop], not copied out step by step: copied out,
-        // the mound formula was compiled some thirty times over in every program that draws snow,
-        // and that was a good part of the minutes the shader bundle takes to build.)
-        float air=top,snowed=0,entered=0;
-        [loop]for(int e=1;e<=6;++e){
-            float h=top*(1-e/6.);
-            float inside=step(h,deep*SnowRelief(p.xy+view.xy*(h/down)))*(1-entered);
-            snowed=lerp(snowed,h,inside);
-            entered=max(entered,inside);
-            air=lerp(h,air,entered);
-        }
-        [loop]for(int b=0;b<5;++b){
-            float mid=.5*(air+snowed);
-            float inside=step(mid,deep*SnowRelief(p.xy+view.xy*(mid/down)));
-            snowed=lerp(snowed,mid,inside);air=lerp(mid,air,inside);
-        }
-        float entry=.5*(air+snowed);
-        // NOTHING MARKED NEAR HERE: one read of a coarse copy of the image (a texel of it is twelve
-        // units, the average of 256) says whether any foot has been within reach of this point. If
-        // none has, the untrodden surface at the entry is what the eye meets and there is nothing
-        // else to work out: no walk, no rim, no wall's shadow. That is nearly all the snow on
-        // screen, and it used to pay for twenty-odd reads of the image for nothing.
-        float2 landing=p.xy+view.xy*(entry/down);
-        float4 nearby=footTexture.SampleLevel(footSampler,landing/(FOOT_TEXEL*FOOT_SIZE),4);
-        [branch]if(nearby.x+nearby.z+nearby.w<=0){
-            // UNTRODDEN SNOW IS DRAWN ON THE GROUND WHERE IT IS SEEN. Its grain and lumps used to be
-            // looked up where the ray met the raised surface, some way nearer the eye, while its edges,
-            // the shade on it and everything standing in it stayed at the ground: two layers that slid
-            // over each other as the eye moved, like a pattern under a sheet of glass. Only a hole
-            // needs its depth.
-            met=entry;level=deep*SnowRelief(p.xy);marks=0;height=level;where=p.xy;
-            slope=deep*float2(SnowRelief(p.xy-float2(5,0))-SnowRelief(p.xy+float2(5,0)),SnowRelief(p.xy-float2(0,5))-SnowRelief(p.xy+float2(0,5)))*.1;
-        }else{
-        // Only a ray that enters over pressed snow goes on, down into the hole: samples at most
-        // 1.1 units apart along the ground, whatever the camera's angle, until it is under the
-        // surface. The first sample is the entry itself, taken as met if the snow there is within
-        // a seventh of a unit of where it lay.
-        float along=length(view.xy)/down;
-        float drop=1.1/max(along,.05);
-        int count=(int)min(ceil(entry/drop)+1,48);
-        drop=max(drop,entry/47.);
-        float above=entry,below=0,h=entry,last=entry,slack=.15;
-        [loop]for(int i=0;i<count;++i){
-            float2 at=p.xy+view.xy*(h/down);
-            if(SnowHeight(FootMarksNear(float3(at,p.z+dot(tilt,at-p.xy))),deep*SnowRelief(at))>=h-slack){above=last;below=h;break;}
-            above=h;last=h;h=max(h-drop,0);slack=0;
-        }
-        // Three halvings between the last sample in the air and the first in the snow.
-        [loop]for(int k=0;k<3;++k){
-            float mid=.5*(above+below);
-            float2 at=p.xy+view.xy*(mid/down);
-            float under=step(0,SnowHeight(FootMarksNear(float3(at,p.z+dot(tilt,at-p.xy))),deep*SnowRelief(at))-mid);
-            below=lerp(below,mid,under);above=lerp(mid,above,under);
-        }
-        met=.5*(above+below);
-    float3 q=float3(p.xy+view.xy*(met/down),p.z);q.z+=dot(tilt,q.xy-p.xy);
-    where=q.xy;
-    level=deep*SnowRelief(q.xy);
-    marks=FootMarksSmooth(q);height=SnowHeight(marks,level);
-    float3 east=FootMarksSmooth(q+float3(1.6,0,0)),west=FootMarksSmooth(q-float3(1.6,0,0)),north=FootMarksSmooth(q+float3(0,1.6,0)),south=FootMarksSmooth(q-float3(0,1.6,0));
-    slope=clamp(float2(SnowHeight(west,level)-SnowHeight(east,level),SnowHeight(south,level)-SnowHeight(north,level))/3.2,-3,3);
-    // The lean of the mound itself, where nobody has trodden it down.
-    // (At the ground point, as the untrodden case above takes it: taken where the ray met the snow,
-    // the two cases shaded the same mound differently, and the square patches of ground round every
-    // print that take this path showed as squares.)
-    slope+=deep*float2(SnowRelief(p.xy-float2(5,0))-SnowRelief(p.xy+float2(5,0)),SnowRelief(p.xy-float2(0,5))-SnowRelief(p.xy+float2(0,5)))*.1*(1-marks.z);
-    float around=.25*(FootMarksSmooth(q+float3(3.4,3.4,0)).z+FootMarksSmooth(q+float3(-3.4,3.4,0)).z+FootMarksSmooth(q+float3(3.4,-3.4,0)).z+FootMarksSmooth(q-float3(3.4,3.4,0)).z);
-    float rim=smoothstep(.02,.45,max(around,.25*(east.z+west.z+north.z+south.z))-marks.z)*(1-marks.z);
-    height+=.03*deep*rim;
-    slope+=float2(east.z-west.z,north.z-south.z)*rim*deep*.03;
-    {
-        float flat=max(length(sun.xy),.05);
-        float2 toSun=sun.xy/flat;float rise=max(sun.z,.05)/flat;
-        [unroll]for(int n=1;n<=4;++n){
-            float reach=(min(deep*.4,2.2)+.3)*n;
-            float wall=SnowHeight(FootMarksSmooth(q+float3(toSun*reach,0)),level);
-            shadow=max(shadow,saturate((wall-height-reach*rise)/(deep*.3+.2)));
+    shadow=0;met=0;level=0;marks=0;height=0;slope=0;where=p.xy;
+    bool fastUntrodden=false;
+    [branch]if(legHeight<0&&footInfo.w>.5){
+        float2 spanVec=view.xy*(top/down);
+        float spanLen=length(spanVec);
+        if(spanLen<=48.){
+            float occ=footOccupancy.SampleLevel(footSampler,p.xy/(FOOT_TEXEL*FOOT_SIZE),0);
+            int taps=(int)ceil(spanLen/12.);
+            [loop]for(int s=1;s<=taps;++s)
+                occ=max(occ,footOccupancy.SampleLevel(footSampler,(p.xy+spanVec*(s/(float)max(taps,1)))/(FOOT_TEXEL*FOOT_SIZE),0));
+            fastUntrodden=occ<=0;
         }
     }
-    // UNTOUCHED SNOW IN A MARKED TILE IS UNTOUCHED SNOW. This branch runs over the whole coarse tile
-    // (twelve units) round any print, and away from the marks it still found the snow as it lay by
-    // another route than the branch above: looked up where the ray met it, its mounds cut off at
-    // SNOW_TOP, and the bed check on. Each of those shaded level snow a little differently, so every
-    // print sat in a lighter, flatter square. Where nothing has touched the snow (no print, no
-    // pressing, no heaped berm/rim, no hole's shade) the result is now exactly the untrodden one.
-    float touched=saturate(max(max(marks.x,marks.z),max(marks.y,rim))*12+shadow*6);
-    float flatLevel=deep*SnowRelief(p.xy);
-    float2 flatSlope=deep*float2(SnowRelief(p.xy-float2(5,0))-SnowRelief(p.xy+float2(5,0)),SnowRelief(p.xy-float2(0,5))-SnowRelief(p.xy+float2(0,5)))*.1;
-    where=lerp(p.xy,where,touched);level=lerp(flatLevel,level,touched);height=lerp(flatLevel,height,touched);
-    slope=lerp(flatSlope,slope,touched);met=lerp(entry,met,touched);
+    // Unified single-SnowRelief loop covering SnowLie (stage 0, 5 taps), entry search (stage 1,
+    // 11 taps, skipped if fastUntrodden), and hole walk + bisection (stage 2, skipped if nearby<=0).
+    static const float2 kAt[5]={float2(0,0),float2(-1,0),float2(1,0),float2(0,-1),float2(0,1)};
+    float3 lie=0;
+    float air=top,snowed=0,entered=0,entry=0,nearby=0;
+    float along=length(view.xy)/down,drop=1.1/max(along,.05);
+    int count=0,stage=0,idx=0,phase=0;
+    float above=0,below=0,hWalk=0,last=0,slack=.15;
+    [loop]for(int guard=0;guard<72;++guard){
+        float2 evalAt=p.xy;
+        float curH=0;
+        if(stage==0){
+            evalAt=p.xy+kAt[min(idx,4)]*5;
+        }else if(stage==1){
+            curH=idx<6?top*(1-(idx+1)/6.):.5*(air+snowed);
+            evalAt=p.xy+view.xy*(curH/down);
+        }else{
+            curH=phase==0?hWalk:.5*(above+below);
+            evalAt=p.xy+view.xy*(curH/down);
         }
+        float relRaw=SnowRelief(evalAt);
+        if(stage==0){
+            lie+=float3(-kAt[min(idx,4)]*relRaw*.1,idx==0?relRaw:0);
+            if(++idx>=5){
+                lie*=deep;
+                if(fastUntrodden)break;
+                stage=1;idx=0;
+            }
+        }else if(stage==1){
+            float hit=step(curH,deep*relRaw);
+            if(idx<6){float inside=hit*(1-entered);snowed=lerp(snowed,curH,inside);entered=max(entered,inside);air=lerp(curH,air,entered);}
+            else{snowed=lerp(snowed,curH,hit);air=lerp(curH,air,hit);}
+            if(++idx>=11){
+                entry=.5*(air+snowed);
+                float2 landing=p.xy+view.xy*(entry/down);
+                nearby=footInfo.w>.5?footOccupancy.SampleLevel(footSampler,landing/(FOOT_TEXEL*FOOT_SIZE),0):1;
+                if(nearby<=0)break;
+                count=(int)min(ceil(entry/drop)+1,48);
+                drop=max(drop,entry/47.);
+                above=entry;below=0;hWalk=entry;last=entry;slack=.15;phase=0;
+                stage=2;idx=0;
+            }
+        }else{
+            float rel=deep*relRaw;
+            if(phase==4){level=rel;break;}
+            float sh=SnowHeight(FootMarksNear(float3(evalAt,p.z+dot(tilt,evalAt-p.xy))),rel);
+            if(phase==0){
+                if(sh>=hWalk-slack){above=last;below=hWalk;phase=1;}
+                else{above=hWalk;last=hWalk;hWalk=max(hWalk-drop,0);slack=0;if(idx+1>=count)phase=1;}
+            }else{
+                float under=step(0,sh-curH);
+                below=lerp(below,curH,under);above=lerp(curH,above,under);
+                phase+=1;
+            }
+            if(++idx>=count+4)break;
+        }
+    }
+    [branch]if(nearby<=0){
+        met=entry;level=lie.z;marks=0;height=level;where=p.xy;
+        slope=lie.xy;
+    }else{
+        met=.5*(above+below);
+        float3 q=float3(p.xy+view.xy*(met/down),p.z);q.z+=dot(tilt,q.xy-p.xy);
+        where=q.xy;
+        // Evaluate centre mark (t=0), eight surrounding marks (t=1..8), and four sun-march walls
+        // (t=9..12) through one FootMarksSmooth site instead of three inlined copies of FootMarksRound.
+        static const float2 kRound[8]={float2(1,0),float2(-1,0),float2(0,1),float2(0,-1),float2(1,1),float2(-1,1),float2(1,-1),float2(-1,-1)};
+        float2 lean=0,press=0;float beside=0,around=0,rim=0;
+        float flat=max(length(sun.xy),.05);
+        float2 toSun=sun.xy/flat;float rise=max(sun.z,.05)/flat;
+        float sunStep=min(deep*.4,2.2)+.3;
+        [loop]for(int t=0;t<13;++t){
+            int r=min(max(t-1,0),7);
+            float2 o=kRound[r];
+            float2 off=t==0?float2(0,0):(t<=8?o*(r<4?1.6:3.4):toSun*(sunStep*(t-8)));
+            float3 m=FootMarksSmooth(q+float3(off,0));
+            if(t==0){
+                marks=m;height=SnowHeight(marks,level);
+            }else if(t<=8){
+                if(r<4){lean-=o*SnowHeight(m,level);press+=o*m.z;beside+=.25*m.z;}else around+=.25*m.z;
+                if(t==8){
+                    slope=clamp(lean/3.2,-3,3)+lie.xy*(1-marks.z);
+                    rim=smoothstep(.02,.45,max(around,beside)-marks.z)*(1-marks.z);
+                    height+=.03*deep*rim;
+                    slope+=press*rim*deep*.03;
+                }
+            }else{
+                float reach=sunStep*(t-8);
+                float wall=SnowHeight(m,level);
+                shadow=max(shadow,saturate((wall-height-reach*rise)/(deep*.3+.2)));
+            }
+        }
+        // UNTOUCHED SNOW IN A MARKED TILE IS UNTOUCHED SNOW.
+        float touched=saturate(max(max(marks.x,marks.z),max(marks.y,rim))*12+shadow*6);
+        where=lerp(p.xy,where,touched);level=lerp(lie.z,level,touched);height=lerp(lie.z,height,touched);
+        slope=lerp(lie.xy,slope,touched);met=lerp(entry,met,touched);
     }
 }
 // The ground a player stands on, for a point on that player: the height of the nearest pawn's feet.
@@ -711,8 +778,7 @@ bool ActorGround(float3 p,out float ground){
     }
     return best<1600;
 }
-)HLSL"
-R"HLSL(
+
 // IS THE GROUND REALLY THERE? A hole is drawn at the bed under the point where the ray met the snow,
 // which is not this pixel's ground point; it is taken to be the same floor carried on. At a step, a
 // kerb or a drop it is not: the hole was drawn hanging in the air past the edge, or seen through
@@ -728,12 +794,13 @@ float SnowBedTrust(float3 bed){
     float3 w=World(px,d);
     float off=smoothstep(2.5,6,abs(w.z-bed.z))*(1-smoothstep(16,32,abs(length(w-camera.xyz)-length(bed-camera.xyz))));
     off=IsSky(d)?1:off;
-    [branch]if(on&&off>0){if(IsViewmodelSample(px,0)||PlayerMaskClaims(w))off=0;}
+    [branch]if(on&&off>0){if(IsViewmodelSample(px,0)||PlayerMaskAtPixel(px,w))off=0;}
     return on?1-off:1;
 }
 // HOW WET OPEN GROUND IS where the sky reaches it only in part (the edge of a roof's shelter, the
 // sheltered side of a wall in a wind): the share is turned into patches, many where most of the rain
-// arrives and few where little does, the same clumps as everywhere else. Used as it was, a plain
+)HLSL"
+R"HLSL(// arrives and few where little does, the same clumps as everywhere else. Used as it was, a plain
 // amount, the wet ended along the roof's outline in a ruled line, and the sheltered side of a wall
 // was a dry rectangle.
 float WetOpen(float open,float clumps){
@@ -794,15 +861,14 @@ float GameSnowHeightAt(float3 p,float lod,float3 surfNormal=float3(0,0,1)){
     float2 uv=GameSnowPlaneUv(p,surfNormal),a,b;float w;GameSnowVariant(uv,a,b,w);
     return GameSnowTexel(gameSnowHeight,uv,lod,a,b,w).r;
 }
-GameSnowSample GameSnowAt(float3 p,float3 view,float lod,float3 surfNormal=float3(0,0,1)){
+GameSnowSample GameSnowAtBank(float3 p,float3 view,float lod,float3 surfNormal,float3 bankUvPos,float bankWeight){
     GameSnowSample s;
     bool side=surfNormal.z<.65;
-    float2 uv=GameSnowPlaneUv(p,surfNormal),va,vb;float vw;
+    float2 uv=bankWeight>.05?GameSnowUv(bankUvPos):GameSnowPlaneUv(p,surfNormal);
+    float2 va,vb;float vw;
     GameSnowVariant(uv,va,vb,vw);
     if(!side){
         float h=GameSnowTexel(gameSnowHeight,uv,lod,va,vb,vw).r;
-        // About three units of depth over a repeat for snow, half that for granular sand relief.
-        // Clamp lateral shift so grazing views never stretch or tear across wall/curb edges.
         float maxShift=gameTextureInfo.w>.5?1.0:2.0;
         float2 shift=view.xy/max(view.z,.35)*(h-.5)*(gameTextureInfo.w>.5?1.2:2.4);
         float shiftLen=length(shift);
@@ -815,8 +881,12 @@ GameSnowSample GameSnowAt(float3 p,float3 view,float lod,float3 surfNormal=float
     s.color=c.rgb;s.cavity=c.a;s.rough=n.b;
     float2 t=float2(n.r+n.g-1,n.r-n.g);
     float3 m=normalize(float3(t,max(1-abs(t.x)-abs(t.y),.05)));
-    s.lean=side?float2(0,0):float2(m.x,-m.y)/max(m.z,.2);
+    float2 rawLean=float2(m.x,-m.y)/max(m.z,.2);
+    s.lean=(side&&bankWeight<=.01)?float2(0,0):rawLean;
     return s;
+}
+GameSnowSample GameSnowAt(float3 p,float3 view,float lod,float3 surfNormal=float3(0,0,1)){
+    return GameSnowAtBank(p,view,lod,surfNormal,p,0.);
 }
 // The height of the water surface over xy (waterHeightMap, t57: row 0 holds the grid's origin and cell,
 // the heights follow), or -1e6 where there is no water or the map has none (no texture bound:
@@ -832,22 +902,30 @@ float WaterLevelAt(float2 xy){
 }
 // Walkable floor height beneath or right in front of p (from groundFogFloorMap, t36), or -1e6
 // when no walkable floor exists (building roofs and unplayable upper structures).
+float CoatingFloorLayer(int2 q,float zMax){
+    float h=-1e6;
+    if(all(q>=0)&&all(q<int2(groundFogFloorSize.xy))){
+        float4 l=groundFogFloorMap.Load(int3(q,0));
+        bool4 ok=(l>-5e5)&&(l<=zMax);
+        h=ok.w?l.w:h;
+        h=ok.z?l.z:h;
+        h=ok.y?l.y:h;
+        h=ok.x?l.x:h;
+    }
+    return h;
+}
 float CoatingFloorTap(float2 xy,float zMax){
     float2 f=(xy-groundFogFloor.xy)/groundFogFloor.z-.5;
     int2 base=int2(floor(f));float2 t=f-float2(base);
-    float hs[4],ws[4],best=-1,ref=-1e6;
-    [unroll]for(int k=0;k<4;++k){
-        int2 q=base+int2(k&1,k>>1);
-        hs[k]=-1e6;ws[k]=((k&1)?t.x:1-t.x)*((k>>1)?t.y:1-t.y)+1e-4;
-        if(any(q<0)||any(q>=int2(groundFogFloorSize.xy)))continue;
-        float4 layers=groundFogFloorMap.Load(int3(q,0));
-        [unroll]for(int j=3;j>=0;--j)if(layers[j]>-5e5&&layers[j]<=zMax)hs[k]=layers[j];
-        if(hs[k]>-5e5&&ws[k]>best){best=ws[k];ref=hs[k];}
-    }
-    if(best<0)return -1e6;
-    float sum=0,weight=0;
-    [unroll]for(int k=0;k<4;++k)if(hs[k]>-5e5&&abs(hs[k]-ref)<40){sum+=hs[k]*ws[k];weight+=ws[k];}
-    return sum/weight;
+    float4 hs=float4(CoatingFloorLayer(base,zMax),CoatingFloorLayer(base+int2(1,0),zMax),CoatingFloorLayer(base+int2(0,1),zMax),CoatingFloorLayer(base+int2(1,1),zMax));
+    float4 ws=float4((1-t.x)*(1-t.y),t.x*(1-t.y),(1-t.x)*t.y,t.x*t.y)+1e-4;
+    float best=-1,ref=-1e6;
+    if(hs.x>-5e5&&ws.x>best){best=ws.x;ref=hs.x;}
+    if(hs.y>-5e5&&ws.y>best){best=ws.y;ref=hs.y;}
+    if(hs.z>-5e5&&ws.z>best){best=ws.z;ref=hs.z;}
+    if(hs.w>-5e5&&ws.w>best){best=ws.w;ref=hs.w;}
+    float4 ok=(hs>-5e5&&abs(hs-ref)<40)?ws:0;
+    return best<0?-1e6:dot(hs,ok)/max(dot(ok,1),1e-6);
 }
 float CoatingFloorHeight(float3 p,float3 normal){
     if(groundFogFloor.w<.5)return -1e6;
@@ -857,11 +935,11 @@ float CoatingFloorHeight(float3 p,float3 normal){
         if(hl>.01)z=CoatingFloorTap(p.xy+h*(18/hl),p.z+14);
     }
     // Jumpable props (cars, crates, boxes) often carry their own small nav polygon on top.
-    // Do a lean 4-texel ring lookup 64u out (1 Load per direction, no nested bilinear loops):
-    // if >=2 surrounding walkable floors lie 16..112u lower, treat this as a prop on the street.
+    // Probe 44u out in 4 cardinal directions: require >= 3 lower surrounding walkable floors
+    // (16..112u below) so continuous raised catwalks, staircases, bridges and balconies stay floors!
     [branch]if(z>-5e5){
         int2 c=int2(floor((p.xy-groundFogFloor.xy)/groundFogFloor.z));
-        int stepCells=max(1,(int)round(64.0/max(groundFogFloor.z,1.0)));
+        int stepCells=max(1,(int)round(44.0/max(groundFogFloor.z,1.0)));
         static const int2 kRing[4]={int2(1,0),int2(-1,0),int2(0,1),int2(0,-1)};
         float low1=1e6,low2=1e6;int lowerCount=0;
         [loop]for(int k=0;k<4;++k){
@@ -875,12 +953,11 @@ float CoatingFloorHeight(float3 p,float3 normal){
                 if(nz<low1){low2=low1;low1=nz;}else if(nz<low2){low2=nz;}
             }
         }
-        if(lowerCount>=2)z=low2;
+        if(lowerCount>=3)z=low2;
     }
     return z;
 }
-)HLSL"
-R"HLSL(
+
 // IS A MAP LAMP IN SIGHT OF THIS WATER? Map lamps have no shadow map in this pass, so a lamp in the
 // next room would shine in a puddle through the wall. The line from the water to the lamp is walked
 // on screen, densest near the water: where two samples running lie well behind what the frame drew
@@ -906,10 +983,8 @@ float MapLampSeen(float3 origin,float3 lamp,float stopShort){
     }
     return seen;
 }
-)HLSL"
-R"HLSL(
-)HLSL"
-R"HLSL(
+
+
 // WATER UNDER OUR LIGHTING. With the map's lighting taken over, the engine draws its water unlit: a
 // flat dark sheet over the pool (the owner, 2026-11-23). Water writes no depth, so this pixel is the
 // pool's bed (`bed`, already lit by us as `base`). It is shaded as the water the eye looks through:
@@ -938,7 +1013,8 @@ float3 WaterLampGlints(float3 s,float3 n,float3 v,float2 pixel){
         const uint base=i*30;
         const float4 p=float4(s,1);
         float4 clip=float4(dot(relightRecords[base+0],p),dot(relightRecords[base+1],p),dot(relightRecords[base+2],p),dot(relightRecords[base+3],p));
-        if(clip.w==0)continue;
+)HLSL"
+R"HLSL(        if(clip.w==0)continue;
         clip.xyz/=clip.w;
         if(abs(clip.x)>1||abs(clip.y)>1||clip.z<0||clip.z>1)continue;
         const float4 position=relightRecords[base+8];
@@ -974,7 +1050,7 @@ float3 WaterSurfaceShade(float3 base,float3 bed,float level){
     // carried by what it mirrors (a pale relit bed through it read as a flat blue-grey sheet).
     float3 seen=base*float3(.24,.28,.29)*(1-saturate((level-bed.z)/80)*.4);
     float3 mirrored=seen;
-    [branch]if(reflectionInfo.x>0){float found;float3 probe=OffScreenReflection(s,r,.05,found);if(found>0)mirrored=probe;}
+    [branch]if(reflectionInfo.x>0){float found;float3 probe=OffScreenReflection(s,r,.05,found);mirrored=lerp(mirrored,probe,found);}
     mirrored=WetScreenReflection(s,n,r,mirrored);
     mirrored=WorldReflectionRoughness(s,n,r,mirrored,.05);
     // Looking down, water mirrors little (Fresnel): what it shows there is the lamps' glints, not a
@@ -994,259 +1070,326 @@ void GranularMicro(float3 p,bool sand,float disturbed,float footprint,out float2
     float2 r1=float2(p.x*.866-p.y*.5,p.x*.5+p.y*.866)*s1;
     float2 r2=float2(p.x*.643+p.y*.766,-p.x*.766+p.y*.643)*s2;
     float g1=Noise2(r1)-.5,g2=Noise2(r2)-.5;
-    float dx=(Noise2(r1+float2(.28,0))-Noise2(r1-float2(.28,0)))*fade1*s1
-            +(Noise2(r2+float2(.28,0))-Noise2(r2-float2(.28,0)))*fade2*s2*.55;
-    float dy=(Noise2(r1+float2(0,.28))-Noise2(r1-float2(0,.28)))*fade1*s1
-            +(Noise2(r2+float2(0,.28))-Noise2(r2-float2(0,.28)))*fade2*s2*.55;
+    float dx=0,dy=0;
+    [branch]if(fade1>0){
+        dx+=(Noise2(r1+float2(.28,0))-Noise2(r1-float2(.28,0)))*fade1*s1;
+        dy+=(Noise2(r1+float2(0,.28))-Noise2(r1-float2(0,.28)))*fade1*s1;
+    }
+    [branch]if(fade2>0){
+        dx+=(Noise2(r2+float2(.28,0))-Noise2(r2-float2(.28,0)))*fade2*s2*.55;
+        dy+=(Noise2(r2+float2(0,.28))-Noise2(r2-float2(0,.28)))*fade2*s2*.55;
+    }
     float strength=(sand?.12:.09)*(1+1.55*disturbed);
     grainLean=float2(-dx,-dy)*strength;
     grainVal=(g1*.65+g2*.35)*(fade1*.7+.3)*(1+1.3*disturbed);
 }
-float3 ApplyCoatings(float3 color,float3 p,float3 normal,float3 coatingNormal,float mapLuminance,bool viewmodel=false) {
-    // The Wetness control decides how wet surfaces get. While it rains, only ground the rain
-    // actually reaches is wet; picking Rain sets a starting wetness in the UI.
-    bool raining=weatherParams.z==1&&weatherColor.w>0;
-    [branch] if(GroundDeposit()<=0 && CL_wet<=0 && CL_puddles<=0) return color;
-    // THE FIRST-PERSON GUN AND HANDS TAKE NO COATING. CS2's own wet shading already runs on them
-    // (the world weather the Environment switches on), and the coatings are keyed to the ground:
-    // the wet film drew the floor's rain ripples and its pooled darkening across the weapon.
-    if(viewmodel)return color;
-    float3 sun=SunDirection(),view=normalize(camera.xyz-p);
-    // Players get no world coating at all. Native CS2 shading already owns player, glove and weapon
-    // base wetness, and a second film there both flattened skins and emphasized capsule boundaries;
-    // world snow keyed to map positions would only smear across a moving body.
-    //
-    // BUT DEEP SNOW STANDS IN FRONT OF THEIR LEGS. The snow's surface is above the ground the feet
-    // are on, so a boot and shin lower than the snow between them and the eye must not be seen: a
-    // player stands IN the snow, in the holes their feet pressed. For a pixel of a player lower
-    // than the deepest snow, the ground point behind it on the same view ray takes its place: the
-    // snow is worked out there as for any ground pixel, and if the ray meets the snow above the
-    // height of the leg (`legHeight`), the pixel is snow. Otherwise the player's pixel is kept.
-    float3 untouched=color;float legHeight=-1,buried=0;
-    if(CoatingActor(p,normal)){
-        float ground;
-        // (Nor the player's own body, looked down at in first person: it was drawn as a slab of snow.)
-        if(viewmodel||GroundDeposit()<=0||footInfo.x<.5||view.z<.06||length(p-camera.xyz)<100||!ActorGround(p,ground))return color;
-        legHeight=max(p.z-ground,0);
-        if(legHeight>SNOW_TOP)return color;
-        p-=view*(legHeight/view.z);
-        normal=coatingNormal=float3(0,0,1);
+
+// 3D WALL/CORNER DRIFT & OPEN-GAP CLASSIFICATION HELPERS (Track A).
+// Which way the floor's drift leans away from the walls near it (xy) and how surely (z). Read between
+// the cover volume's cells: from the nearest cell alone the lean was one value over a whole cell and
+// turned at its border, and the floor by a wall was shaded in squares as wide as the cells.
+float3 FloorWallGradient(float3 world){
+    static const float2 kSide[4]={float2(1,0),float2(-1,0),float2(0,1),float2(0,-1)};
+    float2 cell=1/max(coverScale.xy,1e-4),grad=0;
+    [loop]for(int i=0;i<4;++i){
+        float4 near0,slant;CoverReach8(world+float3(kSide[i]*cell,0),near0,slant);
+        grad+=kSide[i]*(near0.z+near0.w);
     }
-    // GLOBAL UNTIL YOU PLACE SOMETHING. Radius 0 (the default) means the coating covers the whole
-    // map, so turning Snow or Wetness up does something immediately -- that is what was broken
-    // before, when an unplaced sphere meant an invisible effect and nothing said so.
-    //
-    // Placing a surface confines it, which is the point: wetness over an entire map looks wrong in
-    // the places that should be dry, and one puddle-strewn courtyard is a real shot. The sphere
-    // stays put in the world -- it does NOT follow the camera, so walking away leaves it behind.
-    float radius=CL_surfaceRadius;
-    float local=radius>0?1-smoothstep(radius*.8,radius,length(p.xy-float2(CL_surfaceX,CL_surfaceY))):1;
-    float footprint=2*length(p-camera.xyz)/max(1,dimensions.y*length(viewProjection[1].xyz));
-    footprint/=max(.2,abs(dot(coatingNormal,view)));
-    float noise=lerp(.5,Fbm(p*CL_maskScale),CoatingDetailFade(footprint,CL_maskScale));
-    float up=smoothstep(.35,.85,coatingNormal.z);
-    // WHAT REACHES THIS SURFACE, looked up once and shared by snow and rain: the sky map and the
-    // cover volume. Snow never lies indoors, falling or not. Without a sky map (an unread map) the
-    // coating stays global.
-    float3 cover=WeatherCover(p,coatingNormal,raining?1:.12);
-    // GUSTS, read once for the snow and the wet ground below (GustFlow): how gusty the air over this
-    // ground is, which way it moves, and the pattern it carries along the surface. (Read separately
-    // in each, the coatings took the shader compiler over three times as long.)
-    float gustAmount=0,gustRun=0,gustLoad=0;float2 gustAir=0;
-    [branch]if(CL_gusts>0&&windFluidWindow.z>0&&!viewmodel){
-        float4 air=WindAt(p);
-        gustAmount=GustAmount(air)*GustShown();
-        gustAir=air.xy;
-        gustLoad=GustCarried(air);
-        [branch]if(gustAmount>.01)gustRun=GustFlow(p,air.xy,float3(180,20,40),1.8);
-    }
-    float trodden=0,melted=0;
-    float snow=0,drift=.5;
-    const bool sand=SandLies();
-    // First-person hands and weapon get no snow either: the coating is keyed to map positions.
-    if(!viewmodel){
-        // DRIFTS. Broad patches collect more and others are swept thin, so the cover is not one
-        // even sheet; where it collects it reads as thicker (relief below).
-        drift=Fbm(p*CL_maskScale*.3+31);
-        // Sand sweeps thinner across the open and gathers in drifts at moderate coverage, reaching
-        // full outdoor burial near 1.0. (Where it lies never follows the frame's brightness: taken
-        // from the lit colour, as "crevices", the cover grew along every shadow's edge and moved
-        // with the sun.)
-        float amount=sand?saturate(CL_sand*lerp(.82,1.45,drift)+smoothstep(.85,1,CL_sand)*.35)
-                         :saturate(GroundDeposit()*lerp(1,1.7,drift));
-        // Snow stops under roofs; sand covers everywhere outdoors (including awnings, balconies and
-        // open arches) and blows a natural fringe of fallout inside building doorways.
-        // THE FOOT OF A SHORT PROP IS OPEN GROUND. The cover volume and the sky map are a cell or so
-        // coarse, so the floor round a crate's or a barrel's foot was read as sheltered and left a
-        // bare ring round it (2026-11-23). Level ground counts as open where the sky is open a step
-        // out from it on any side; under an awning or a roof every side is closed and nothing changes.
-        [branch]if(shelterInfo.x>0&&coatingNormal.z>.6&&cover.x<.9){
-            static const float2 kFootRing[4]={float2(1,0),float2(-1,0),float2(0,1),float2(0,-1)};
-            float ring=0;
-            [unroll]for(int k=0;k<4;++k)ring=max(ring,SkyTap(p+float3(kFootRing[k]*16,6)));
-            cover.x=max(cover.x,ring*.9);
-            cover.y=max(cover.y,ring*.6);
+    float mag=length(grad);
+    return float3(-grad/max(mag,1e-3),saturate(mag*1.6));
+}
+float2 DriftWindRipples(float3 p,float2 windDir,bool sand,float footprint){
+    float freq=sand?.14:.06;
+    float fade=CoatingDetailFade(footprint,freq);
+    float2 res=0;
+    [branch]if(fade>0){
+        float2 wPerp=float2(-windDir.y,windDir.x);
+        float along=dot(p.xy,windDir),across=dot(p.xy,wPerp);
+        [branch]if(sand){
+            float warp=(Fbm(float3(along*.028,across*.014,p.z*.02)+11.3)-.5)*3.4;
+            float ph=along*.54+warp;
+            float slope=(cos(ph)+.45*cos(ph)*cos(ph))*fade;
+            float patch=.45+.55*Noise2(float2(along*.018,across*.012)+4.7);
+            res=windDir*(slope*.16*patch);
+        }else{
+            float2 sp=float2(along*.032,across*.075);
+            static const float2 kOff[4]={float2(.25,0),float2(-.25,0),float2(0,.25),float2(0,-.25)};
+            float dx=0,dy=0;
+            [loop]for(int k=0;k<4;++k){
+                float n=Noise2(sp+kOff[k]);
+                if(k==0)dx+=n;else if(k==1)dx-=n;else if(k==2)dy+=n;else dy-=n;
+            }
+            res=(windDir*(-dx*.06)+wPerp*(-dy*.11))*fade;
         }
-        float shelterFade=SnowLies(cover,p,trodden);
-        // A fire melts the snow round it and a blast throws it clear; it comes back in time.
-        [branch]if(footInfo.x>.5){melted=SnowMelted(p);shelterFade*=1-melted;}
-        // Walkable ground vs props vs building roofs (from groundFogFloorMap, t36).
-        // - Sand never coats building rooftops / high ledges above playable ground.
-        // - Props (cars, crates, barrels 14..108u above walkable floor) are gated by CL_sandProps / CL_snowProps.
-        // - A thin uneven skirt gathers along wall bases (about 5u) and taller, spottier on prop sides.
-        bool hasFloorMap=groundFogFloor.w>.5;
-        float floorZ=hasFloorMap?CoatingFloorHeight(p,coatingNormal):-1e6;
-        bool onWalkableCol=floorZ>-5e5;
-        float aboveFloor=onWalkableCol?(p.z-floorZ):1e4;
-        float propsOn=sand?CL_sandProps:CL_snowProps;
-        float topSurfaceMask=1;
-        if(hasFloorMap){
-            if(onWalkableCol){
-                float isGround=1-smoothstep(10,18,aboveFloor);
-                float isProp=smoothstep(10,18,aboveFloor)*(1-smoothstep(94,114,aboveFloor));
-                float isHighRoof=smoothstep(94,114,aboveFloor);
-                topSurfaceMask=saturate(isGround+isProp*propsOn+(sand?0:isHighRoof));
+    }
+    return res;
+}
+struct SurfaceClass {
+    float topMask;
+    float isRoof;
+    float roofMod;
+};
+SurfaceClass ClassifyCoatingSurface(float3 p,float3 coatingNormal,WeatherCoverData wcd,float floorZ,bool hasFloorMap,bool sand,float propsOn){
+    SurfaceClass sc;sc.topMask=1;sc.isRoof=0;sc.roofMod=1;
+    if(hasFloorMap){
+        if(floorZ>-5e5){
+            float aboveFloor=p.z-floorZ;
+            float isGround=1-smoothstep(10,18,aboveFloor);
+            float isProp=smoothstep(10,18,aboveFloor)*(1-smoothstep(86,104,aboveFloor));
+            float isHighRoof=smoothstep(86,104,aboveFloor);
+            sc.isRoof=isHighRoof;
+            float roofSand=saturate(smoothstep(185.,72.,aboveFloor)*.55+.10);
+            sc.topMask=saturate(isGround+isProp*propsOn+(sand?isHighRoof*roofSand:isHighRoof));
+        }else if(coatingNormal.z>.35){
+            int2 c=int2(floor((p.xy-groundFogFloor.xy)/groundFogFloor.z));
+            int stepC=max(1,(int)round(96./max(groundFogFloor.z,1.)));
+            static const int2 kOut[4]={int2(1,0),int2(-1,0),int2(0,1),int2(0,-1)};
+            float nearFloor=-1e6;
+            [loop]for(int k=0;k<4;++k){
+                int2 q=c+kOut[k]*stepC;
+                if(any(q<0)||any(q>=int2(groundFogFloorSize.xy)))continue;
+                float4 ls=groundFogFloorMap.Load(int3(q,0));
+                [unroll]for(int j=3;j>=0;--j)if(ls[j]>-5e5&&ls[j]<=p.z+24)nearFloor=max(nearFloor,ls[j]);
+            }
+            if(nearFloor>-5e5){
+                float rel=p.z-nearFloor;
+                float isGround=1-smoothstep(24,42,rel);
+                float isMid=smoothstep(24,42,rel)*(1-smoothstep(68,88,rel));
+                float isRoof=smoothstep(68,88,rel);
+                sc.isRoof=isRoof;
+                float roofSand=saturate(smoothstep(185.,72.,rel)*.55+.10);
+                sc.topMask=saturate(isGround+isMid*lerp(.65,1.,propsOn)+(sand?isRoof*roofSand:isRoof));
             }else{
-                topSurfaceMask=sand?0:1;
+                sc.isRoof=smoothstep(.55,.85,wcd.skyHemisphere);
+                sc.topMask=sand?lerp(.85,.18,sc.isRoof):1.;
             }
-        }else if(shelterInfo.x>0&&coatingNormal.z>.6){
-            // NO FLOOR MAP (a map whose data is not extracted yet, often a workshop map): judge the height
-            // from the weather cover instead. Open air just under the surface on every side means it is
-            // raised; open air still 110 units down means a roof, not a prop.
-            static const float2 kRaisedRing[4]={float2(.7071,.7071),float2(-.7071,.7071),float2(.7071,-.7071),float2(-.7071,-.7071)};
-            float lowOpen=0,deepOpen=0;
-            [unroll]for(int k=0;k<4;++k){float2 at=p.xy+kRaisedRing[k]*56;lowOpen+=SkyTap(float3(at,p.z-14));deepOpen+=SkyTap(float3(at,p.z-110));}
-            float raised=smoothstep(2.4,3.8,lowOpen),roof=raised*smoothstep(2.4,3.8,deepOpen);
-            topSurfaceMask=saturate(1-raised+(raised-roof)*propsOn+(sand?0:roof));
         }
+    }else if(shelterInfo.x>0&&coatingNormal.z>.6){
+        static const float2 kRaisedRing[4]={float2(.7071,.7071),float2(-.7071,.7071),float2(.7071,-.7071),float2(-.7071,-.7071)};
+        float lowOpen=0,deepOpen=0;
+        [loop]for(int k=0;k<4;++k){float2 at=p.xy+kRaisedRing[k]*56;lowOpen+=SkyTap(float3(at,p.z-14));deepOpen+=SkyTap(float3(at,p.z-110));}
+        float raised=smoothstep(2.4,3.8,lowOpen),roof=raised*smoothstep(2.4,3.8,deepOpen);
+        sc.isRoof=roof;
+        sc.topMask=saturate(1-raised+(raised-roof)*propsOn+(sand?roof*.18:roof));
+    }
+    if(!sand&&sc.isRoof>.5){
+        float pitched=smoothstep(.96,.62,coatingNormal.z);
+        float slide=Fbm(p*float3(.022,.022,.035)+9.2);
+        sc.roofMod=lerp(1.,.76+.28*smoothstep(.25,.75,slide),pitched*.75);
+    }
+    return sc;
+}
+struct WallDriftResult {
+    float bankMask;
+    float corner;
+    float2 outDir;
+    float above;
+};
+// Mirrors of WallStepFace and WallDustReach in EnvironmentCoatingMath.h.
+float WallStepFace(float rise,float above){
+    return smoothstep(2.,5.,rise)*(1.-smoothstep(12.,18.,rise))*(1.-smoothstep(rise,rise+4.,above));
+}
+float WallDustReach(float reach,float rise){return min(reach,max(rise*.6,4.));}
+WallDriftResult ComputeWallDrift(float3 p,float3 coatingNormal,WeatherCoverData wcd,float amount,bool hasFloorMap,bool sand){
+    WallDriftResult r;
+    r.bankMask=0;r.corner=0;r.outDir=float2(1,0);r.above=1e4;
+    [branch]if(hasFloorMap&&abs(coatingNormal.z)<.72){
+        float2 h=coatingNormal.xy;float hl=max(length(h),1e-3);float2 outDir=h/hl;
+        r.outDir=outDir;
+        // THE WALL IS MEASURED ON THE MAP'S GEOMETRY: the ground just in front of the face and the top just
+        // behind it, from the sky map. The walking map stands in only where a roof hides the ground.
+        float probe=clamp(shelterDirection.w*1.5,4.,8.);
+        float ground=SkyGroundHeight(float3(p.xy+outDir*probe,p.z));
+        float top=SkyGroundHeight(float3(p.xy-outDir*probe,p.z));
+        // Ground just above this point is a sheet over it (an awning), not what this wall stands on. The
+        // walking map may hold that sheet too, so there it is asked only for a floor well below.
+        const bool seen=ground>p.z-200.&&ground<=p.z+2.;
+        float highest=ground>p.z+2.&&ground<=p.z+24.?p.z-24.:p.z+14.;
+        float front=seen?ground:CoatingFloorTap(p.xy+outDir*18.,highest);
+        [branch]if(front<=-5e5)front=CoatingFloorTap(p.xy+outDir*44.,highest);
+        float above=max(p.z-front,0.); // under the map's floor is still the wall's foot
+        r.above=front>-5e5?above:1e4;
+        [branch]if(front>-5e5&&above<=32.){
+            float4 f0=0,f1=float4(1,1,1,1);
+            CoverReach8(float3(p.xy+outDir*14.,front+18.),f0,f1);
+            // The cover volume is smooth. The sky map ends in squares, so it only stands in where there is no volume.
+            float frontOpen=coverLow.w>.5?smoothstep(sand?.03:.10,sand?.16:.44,f0.x)
+                                         :shelterInfo.x>0?SkyTap(float3(p.xy+outDir*18.,front+22.)):1.;
+            [branch]if(frontOpen>.01){
+                // WHAT LIES AT A WALL'S FOOT IS A DUSTING, thick at the floor and gone 8 to 20 units up. It has no
+                // top edge, because the floor map is a few units out in places: a drift with an edge hung over the
+                // floor there as a bright stripe, and stood in blocks where the map changes cell. Nothing here may
+                // ask the walking map what the wall belongs to (a crate, a yard): each such guess is a yes or a no
+                // per map cell, and drew its cells on the wall as squares.
+                float rise=seen?top-front:CoatingFloorTap(p.xy-outDir*14.,p.z+14.)-front;
+                r.corner=coverLow.w>.5?max(f0.w,wcd.cornerConc):0.;
+                float reach=lerp(9.,17.,Fbm(float3(p.xy*.014,0)+41.7))*lerp(1.,1.35,r.corner)
+                    *lerp(.55,1.35,saturate(sand?CL_sandDepth:CL_snowDepth))*saturate(amount*1.35);
+                [flatten]if(seen)reach=WallDustReach(reach,rise);
+                float left=saturate(1.-above/max(reach,1.));
+                float dust=left*left*(.75+.5*Noise3(p*float3(.09,.09,.16)+11.9));
+                // The upright face of a step is no taller than the dusting: bare at its lip, it drew a dark line along
+                // every stair. It is dusted evenly instead.
+                r.bankMask=max(saturate(dust),WallStepFace(rise,above)*.7)*.9*frontOpen;
+            }
+        }
+    }
+    return r;
+}
+
+struct CoatingContext {
+    float3 sun,view;
+    float local,distCam,footprint,rawNoise,noise,up;
+    WeatherCoverData wcd;
+    float gustAmount,gustLoad;
+    float2 gustAir;
+};
+CoatingContext CoatingContextAt(float3 p,float3 coatingNormal,bool raining,out float3 sharedCover,out bool hasSharedCover) {
+    CoatingContext ctx;
+    ctx.sun=SunDirection();
+    ctx.view=normalize(camera.xyz-p);
+    float radius=CL_surfaceRadius;
+    ctx.local=radius>0?1-smoothstep(radius*.8,radius,length(p.xy-float2(CL_surfaceX,CL_surfaceY))):1;
+    ctx.distCam=length(p-camera.xyz);
+    ctx.footprint=2*ctx.distCam/max(1,dimensions.y*length(viewProjection[1].xyz));
 )HLSL"
-R"HLSL(
-        // A SKIRT AT THE FOOT OF EVERY WALL AND PROP, and a few spots up a prop's sides. The ground in
-        // front of a side face is read from the floor map (a step out along its normal), so it is the
-        // street the face stands on, and the skirt rises a ragged 6 to 13 units (snow a little more)
-        // from it: not a sheet up the wall, just what the wind piles against it. Only where the ground
-        // in front is open to the sky, so nothing gathers indoors. A short object (open sky above it)
-        // is a prop: Sand/Snow on props switches its skirt and adds a few patches higher up its sides
-        // (a car's doors and the edges of its roof); a wall keeps its skirt always.
-        float sideDeposit=0;
-        [branch]if(hasFloorMap&&abs(coatingNormal.z)<.6){
-            float2 h=coatingNormal.xy;float hl=max(length(h),1e-3);float2 outDir=h/hl;
-            float front=CoatingFloorTap(p.xy+outDir*20,p.z+14);
-            [branch]if(front>-5e5){
-                float above=p.z-front;
-                float clump=Fbm(p*float3(.09,.09,.14)+19.3)*.7+Noise3(p*float3(.3,.3,.4)+5.1)*.3;
-                float openFront=shelterInfo.x>0?SkyTap(float3(p.xy+outDir*20,front+24)):1;
-                float isProp=shelterInfo.x>0?SkyTap(float3(p.xy-outDir*14,front+112))*(1-SkyTap(float3(p.xy-outDir*30,front+30))):0;
-                float broad=smoothstep(.35,.75,Fbm(p*float3(.012,.012,.02)+41.7));
-                float skirtTop=lerp(1.5+clump*2+broad*2,((sand?5:7)+clump*(sand?6:8)+broad*(sand?12:16))*.88,isProp);
-                float edgeNoise=(Noise3(p*float3(.35,.35,.5)+11.9)-.5)*lerp(2,7,isProp);
-                float splotch=smoothstep(.58,.78,Fbm(p*float3(.11,.11,.16)+2.9))*(1-smoothstep(skirtTop,skirtTop+lerp(3,16,isProp),above))*.75;
-                float skirt=max(1-smoothstep(skirtTop-lerp(1.5,4,isProp),skirtTop+1,above+edgeNoise),splotch)*smoothstep(-3,.5,above);
-                float propSpots=0;
-                [branch]if(isProp>.05&&propsOn>.01&&above>skirtTop&&above<90){
-                    float spot=Fbm(p*float3(.07,.07,.07)+7.7)*.62+Noise3(p*float3(.24,.24,.24)+23.1)*.38;
-                    float low=1-saturate((above-skirtTop)/40);float shoulder=saturate(coatingNormal.z*3);float grain=.72+.28*Noise3(p*float3(.9,.9,.9)+3.3);propSpots=smoothstep(sand?.5:.56,sand?.7:.74,spot+.1*low+.14*shoulder)*(sand?.7:.4)*grain*propsOn*smoothstep(.2,.9,isProp);
-                }
-                sideDeposit=max(skirt*lerp(1,propsOn,isProp),propSpots)*openFront;
-            }
+R"HLSL(    ctx.footprint/=max(.2,abs(dot(coatingNormal,ctx.view)));
+    ctx.rawNoise=Fbm(p*CL_maskScale);
+    ctx.noise=lerp(.5,ctx.rawNoise,CoatingDetailFade(ctx.footprint,CL_maskScale));
+    ctx.up=smoothstep(.35,.85,coatingNormal.z);
+    ctx.wcd=WeatherCoverFull(p,coatingNormal,raining?1:.12);
+    ctx.gustAmount=0;ctx.gustLoad=0;ctx.gustAir=0;
+    [branch]if(CL_gusts>0&&windFluidWindow.z>0){
+        float4 air=WindAt(p);
+        ctx.gustAmount=GustAmount(air)*GustShown();
+        ctx.gustAir=air.xy;
+        ctx.gustLoad=GustCarried(air);
+    }
+    float3 cover=ctx.wcd.cover;
+    [branch]if(shelterInfo.x>0&&coatingNormal.z>.6&&cover.x<.9&&(coverLow.w<.5||cover.y>.35)){
+        static const float2 kFootRing[4]={float2(1,0),float2(-1,0),float2(0,1),float2(0,-1)};
+        float ring=0;
+        [loop]for(int k=0;k<4;++k)ring=max(ring,SkyTap(p+float3(kFootRing[k]*16,6)));
+        cover.x=max(cover.x,ring*.9);
+        cover.y=max(cover.y,ring*.6);
+        ctx.wcd.cover=cover;
+    }
+    sharedCover=cover;hasSharedCover=true;
+    return ctx;
+}
+// The snow or sand as a surface, before any light falls on it: what SnowSurfacePS hands to ray tracing.
+static float3 snowSurfaceAlbedo=0,snowSurfaceNormal=float3(0,0,1);
+static float snowSurfaceRough=1,snowSurfaceOpen=1;
+// `surfaceOnly` stops once that surface is known and leaves the light to the caller.
+float3 ApplyCoatingsSnowBody(float3 color,float3 p,float3 coatingNormal,float3 untouched,float legHeight,CoatingContext ctx,bool viewmodel,float2 screenPixel,out float snowOut,const bool surfaceOnly=false) {
+    float3 sun=ctx.sun,view=ctx.view;
+    float local=ctx.local,footprint=ctx.footprint,noise=ctx.noise,up=ctx.up;
+    WeatherCoverData wcd=ctx.wcd;
+    float gustAmount=ctx.gustAmount,gustLoad=ctx.gustLoad;
+    float2 gustAir=ctx.gustAir;
+    float2 windDir=gustAmount>.05?normalize(gustAir+float2(1e-5,0)):normalize(coverWind.xy+float2(1e-5,0));
+    const bool sand=SandLies();
+    float trodden=0,melted=0,buried=0;
+    float drift=Fbm(p*CL_maskScale*.3+31);
+    float amount=sand?saturate(CL_sand*lerp(.82,1.45,drift)+smoothstep(.85,1,CL_sand)*.35)
+                     :saturate(GroundDeposit()*lerp(1,1.7,drift));
+    bool hasFloorMap=groundFogFloor.w>.5;
+    float floorZ=hasFloorMap?CoatingFloorHeight(p,coatingNormal):-1e6;
+    float propsOn=sand?CL_sandProps:CL_snowProps;
+    SurfaceClass sc=ClassifyCoatingSurface(p,coatingNormal,wcd,floorZ,hasFloorMap,sand,propsOn);
+    float shelterFade=SnowLiesEx(wcd,p,sc.isRoof,trodden);
+    [branch]if(footInfo.x>.5&&sc.isRoof<.5){melted=SnowMelted(p);shelterFade*=1-melted;}
+    WallDriftResult wd=ComputeWallDrift(p,coatingNormal,wcd,amount,hasFloorMap,sand);
+    float sideDeposit=wd.bankMask*saturate(amount*1.45)*(1.-melted);
+    float bankCorner=wd.corner;
+    float2 bankOutDir=wd.outDir;
+    float topDeposit=DepositSlope(coatingNormal.z,noise)*sc.topMask*sc.roofMod;
+    float topSnow=topDeposit*CoatingCoverage(amount,noise,sand?.24:.18)*shelterFade;
+    float snow=local*max(topSnow,sideDeposit);
+    float bankWeight=local*sideDeposit*smoothstep(.72,.30,coatingNormal.z);
+    float3 bankUvPos=p;
+    if(bankWeight>.01){
+        float2 tangXY=float2(-wd.outDir.y,wd.outDir.x);
+        bankUvPos=p+float3(wd.outDir*(wd.above*.68)+tangXY*(wd.above*.42),0);
+    }
+    float floorBank=0;
+    if(coatingNormal.z>=.60&&coverLow.w>.5&&wcd.wallProx>.04){
+        floorBank=saturate(wcd.wallProx*.65+wcd.cornerConc*.75)*smoothstep(.60,.82,coatingNormal.z);
+        bankCorner=max(bankCorner,wcd.cornerConc);
+    }
+    {
+        float level=WaterLevelAt(p.xy);
+        [branch]if(level>-5e5&&p.z<level+3){
+            float fleck=smoothstep(.7,.88,Fbm(p*float3(.08,.08,.08)+13.1)*.6+Noise3(p*float3(.45,.45,.45)+2.2)*.4);
+            snow*=fleck*.28*(1-smoothstep(1.5,4,abs(p.z-level)));
         }
-        float topDeposit=DepositSlope(coatingNormal.z,noise)*topSurfaceMask;
-        snow=local*max(topDeposit*CoatingCoverage(amount,noise,sand?.24:.18)*shelterFade,sideDeposit*saturate(amount*1.5)*(1-melted));
-        // ON WATER snow and sand do not lie: a few faint flecks float on the surface, and nothing at all
-        // under it (the bed of a pool is seen through the water; the owner, 2026-11-23).
-        {
-            float level=WaterLevelAt(p.xy);
-            [branch]if(level>-5e5&&p.z<level+3){
-                float fleck=smoothstep(.7,.88,Fbm(p*float3(.08,.08,.08)+13.1)*.6+Noise3(p*float3(.45,.45,.45)+2.2)*.4);
-                snow*=fleck*.28*(1-smoothstep(1.5,4,abs(p.z-level)));
-            }
-        }
-        // With CS2's snow or sand, a thin patch's edge follows the texture's own relief instead of
-        // fading evenly. Whole cover stays whole.
-        [branch]if(gameTextureInfo.x>.5&&snow>0&&snow<1){
-            float hgt=GameSnowHeightAt(p,GameTextureLod(footprint,(gameTextureInfo.w>.5?1024:2048)/gameTextureInfo.z),coatingNormal);
-            snow=saturate(snow+(hgt-.5)*(sand?1.5:2.4)*snow*(1-snow));
-        }
+    }
+    [branch]if(gameTextureInfo.x>.5&&snow>0&&snow<1){
+        float lodH=GameTextureLod(footprint,(gameTextureInfo.w>.5?1024:2048)/gameTextureInfo.z);
+        float hgt=bankWeight>.05?GameSnowHeightAt(bankUvPos,lodH,float3(0,0,1)):GameSnowHeightAt(p,lodH,coatingNormal);
+        // Not on a wall: the texture is stretched up it there, and cut the dusting into teeth.
+        snow=saturate(snow+(hgt-.5)*(sand?1.5:2.4)*smoothstep(.3,.72,coatingNormal.z)*snow*(1-snow));
     }
     snowLaid=saturate(snow);
-    if(snow>0) {
-        // A coating rounds small upward-facing facets; preserve vertical side normals on wall bases
-        // and prop sides so they shade naturally with their true orientation.
-        float3 snowNormal=normalize(lerp(coatingNormal,float3(0,0,1),snow*(coatingNormal.z>.5?.55:.12)));
-        // FOOTPRINTS dent the snow: a print wherever a foot came down and, where the snow lies deep
-        // (the drifts), the hole each foot sinks in it. A dent is lit as a dent: its walls
-        // tilt the light and its floor is packed and in its own shade. Thin trodden snow is worn
-        // through to the ground under a print.
-        // Where it has drifted deep every foot goes in: a hole with walls, a packed floor and a
-        // heaped rim, seen with its real depth (SnowTrench).
+    [branch]if(snow>0) {
+        float3 snowNormal=bankWeight>.02
+            ?normalize(lerp(coatingNormal,float3(bankOutDir*.6,.8),bankWeight))
+            :normalize(lerp(coatingNormal,float3(0,0,1),snow*(coatingNormal.z>.5?.55:.12)));
+        [branch]if(floorBank>.04&&coatingNormal.z>=.60){
+            float3 wg=FloorWallGradient(p+float3(0,0,8.));
+            if(wg.z>.02){
+                float tiltMag=smoothstep(.15,.95,floorBank)*wg.z*(sand?.46:.54);
+                snowNormal=normalize(snowNormal+float3(wg.xy*tiltMag,0.));
+            }
+        }
         float dent=0,sunk=0,berm=0,trenchLight=1;
-        // WHERE ON THE SNOW THIS PIXEL IS. The snow's surface stands above the ground, so the
-        // point of it the eye meets is not over the ground point of this pixel: it is nearer the
-        // camera, by more the lower the camera looks. Everything drawn ON the snow (its lumps, its
-        // grain, its glints, the shade of its drifts) has to be looked up there. Looked up at the
-        // ground point, as it was, the patterns slid over the mounds and holes as the camera
-        // moved, by up to forty units.
-        float3 onSnow=p;float driftSeen=drift;
+        float3 onSnow=bankWeight>.05?bankUvPos:p;
+        float driftSeen=drift;
         {
-            float deep=max((SandLies()?SAND_DEPTH*CL_sandDepth:SNOW_DEPTH*CL_snowDepth)*snow*lerp(.3,1,smoothstep(.35,.7,drift))*(1-.5*trodden),.6);
-            // (Kept to twice the distance it used to fade at: from a high camera the holes went
-            // while they were still several pixels wide.)
-            // Where a fire or a blast is thinning the snow it lies flat: its depth is drawn as if
-            // the snow round a point were as deep as at the point, and across a melting edge it is
-            // not, which cut the edge into teeth.
+            float bankBoost=1.+floorBank*(sand?.75:1.15);
+            float deep=max((SandLies()?SAND_DEPTH*CL_sandDepth:SNOW_DEPTH*CL_snowDepth)*snow*lerp(.3,1,smoothstep(.35,.7,drift))*(1-.5*trodden)*bankBoost,.6);
             float seen=CoatingDetailFade(footprint,.2)*(1-saturate(melted*4));
             [branch]if(footInfo.x>.5&&seen>0&&coatingNormal.z>.65){
                 float3 m;float height,met,full,shadow;float2 slope,where;
                 float2 tilt=coatingNormal.z>.5?clamp(-coatingNormal.xy/coatingNormal.z,-.5,.5):float2(0,0);
-                SnowTrench(p,view,sun,deep,tilt,m,height,met,full,slope,shadow,where);
+                SnowTrench(p,view,sun,deep,tilt,m,height,met,full,slope,shadow,where,legHeight);
                 [branch]if(any(where!=p.xy))seen*=SnowBedTrust(float3(where,p.z+dot(tilt,where-p.xy)));
-                // The grain, lumps and glints stay on the ground point everywhere, in a hole and out
-                // of it. (Looked up where the ray met the snow, they slid as the eye moved wherever the
-                // snow had been walked on and lay still where it had not, which showed exactly which
-                // was which.)
                 buried=saturate((met-legHeight+.9)/1.4);
                 float3 level=snowNormal;
                 snowNormal=normalize(snowNormal+float3(slope,0)*seen);
                 dent=m.x*seen;
                 berm=m.y*seen;
                 sunk=saturate(1-height/max(full,.1))*seen;
-                // Lit as a trough whatever lights the map: the wall turned to the sun is brighter than
-                // level snow and the wall turned away is darker, the floor sits in the wall's shade.
                 trenchLight=(1+.9*(1-.6*CL_relight)*(dot(snowNormal,sun)-dot(level,sun)))*(1-.5*shadow*seen)*(1-.3*sunk*(.8+.4*Noise3(onSnow*.9)));
-                // (Sand is not worn through by a print: it only lies thinner there.)
                 snow*=1-m.x*(SandLies()?.12+.2*trodden:.3+.45*trodden)*seen*saturate(1.5-deep*.4);
             }
         }
-        // CS2'S SNOW MATERIAL (GameSnowAt): the Cobblestone winter snow, all of it. Its relief tilts
-        // the normal the snow is lit by, its colour and cavities colour it, its roughness gives it a
-        // sheen and decides where it sparkles. (The procedural lumps and grain it replaced are gone.)
-        // Until the textures have loaded the snow is plain.
         const bool gameSnow=gameTextureInfo.x>.5;
         float3 levelSnow=snowNormal;
         float2 gLean=0;float gVal=0;
         float disturbed=saturate(sunk*1.35+berm*1.7+dent*1.1);
         GranularMicro(onSnow,sand,disturbed,footprint,gLean,gVal);
+        float2 rippleLean=DriftWindRipples(onSnow,windDir,sand,footprint)*saturate(max(up,bankWeight)*(.55+.65*max(floorBank,bankWeight)));
         GameSnowSample game=(GameSnowSample)0;
         game.color=1;game.cavity=1;game.rough=.75;game.height=.5;
+        float reliefWeight=max(up,bankWeight);
+        float2 totalLean=gLean+rippleLean;
         [branch]if(gameSnow){
-            game=GameSnowAt(onSnow,view,GameTextureLod(footprint,(gameTextureInfo.w>.5?1024:2048)/gameTextureInfo.z),coatingNormal);
-            snowNormal=normalize(snowNormal+float3(game.lean*(sand?1.15:1)+gLean,0)*snow*up);
+            game=GameSnowAtBank(onSnow,view,GameTextureLod(footprint,(gameTextureInfo.w>.5?1024:2048)/gameTextureInfo.z),coatingNormal,bankUvPos,bankWeight);
+            totalLean+=game.lean*(sand?1.15:1.);
+        }
+        if(bankWeight>.05){
+            float3 tAxis=normalize(cross(float3(0,0,1),float3(bankOutDir,0)));
+            float3 bAxis=normalize(cross(snowNormal,tAxis));
+            snowNormal=normalize(snowNormal+(tAxis*totalLean.x+bAxis*totalLean.y)*snow*reliefWeight*.85);
         }else{
-            snowNormal=normalize(snowNormal+float3(gLean,0)*snow*up);
+            snowNormal=normalize(snowNormal+float3(totalLean,0)*snow*up);
         }
         float snowLit=saturate(dot(snowNormal,sun));
-        // The sun on snow is the brightest thing on screen, so its shadow's edge is drawn sharp and
-        // large: with the one-texel lookup (WorldSunShadowQuick) that edge was the shadow map's own
-        // grid, a staircase of squares across the snow. Snow takes the filtered lookup the lit world
-        // takes, with its soft edge.
         float sunSoft=shadowInfo.x>=.5?WorldSunShadowSoft(p+sun*shadowInfo.y,snowNormal,viewmodel):1;
         float visibility=CL_contactShadows>0?sunSoft:1;
         float3 sandTarget=float3(CL_sandColorR,CL_sandColorG,CL_sandColorB);
         float3 snowAlbedo=sand?sandTarget:float3(.94,.97,1);
-        // CS2's snow colour and cavities, as their variation around their own average (the last mip):
-        // the crust, the packed patches and the blue in its hollows, at the brightness the snow is
-        // calibrated to. Sand either harmonizes its scan's mineral grain to the authored sand colour
-        // (CL_sandHarmonize) or preserves the selected Poly Haven scan's original colour as captured.
         [branch]if(gameSnow){
             float4 mean=gameSnowColor.SampleLevel(gameTextureSampler,float2(.5,.5),16);
             if(sand){
@@ -1258,56 +1401,51 @@ R"HLSL(
             }
         }
         snowAlbedo*=1+gVal*(sand?float3(.15,.13,.11):float3(.08,.07,.06));
-        float3 light=SnowLight(p,color,shadowInfo.x>=.5?sunSoft:-1);
+        float crease=smoothstep(.65,1.,floorBank);
+        if(crease>.01){
+            float3 creaseTint=sand?float3(.96,.91,.83):float3(.88,.93,1.02);
+            snowAlbedo*=lerp(float3(1,1,1),creaseTint,crease*.40);
+            snowAlbedo*=1.-(sand?.14:.09)*bankCorner*crease;
+        }
+        if(surfaceOnly){
+            // The same tints the lit path lays on below, without the sun and shade that rays work out.
+            snowAlbedo*=lerp(float3(1,1,1),sand?float3(.84,.82,.8):float3(.8,.77,.74),trodden*(sand?.6:.75))
+                *lerp(float3(1,1,1),sand?float3(.8,.75,.68):float3(.55,.61,.74),dent*.8)
+                *lerp(float3(1,1,1),sand?float3(.88,.85,.8):float3(.74,.83,1),sunk)
+                *lerp(.86,1.03,smoothstep(.15,.9,snow)*(.5+.5*driftSeen));
+            snowSurfaceAlbedo=saturate(snowAlbedo);
+            snowSurfaceNormal=snowNormal;
+            // Mostly rough. The crust's smooth specks keep a little sheen, not a mirror's.
+            snowSurfaceRough=clamp(game.rough,.5,1);
+            snowSurfaceOpen=1-.35*sunk;
+            snowOut=legHeight>=0?buried*step(.001,snow):snow;
+            return color;
+        }
+        float3 light=SnowLight(p,color,shadowInfo.x>=.5?sunSoft:-1,screenPixel,bankWeight>.1?1.4:1.);
         float lightLuminance=dot(max(light,0),float3(.2126,.7152,.0722));
         float inheritedShade=SnowCoverShade(lightLuminance);
-        // A share of the light's own colour: blue in shade, warm under a lamp, never the ground's
-        // paint. Sand takes slightly more bounce tint and exposure headroom so dry desert sand reads
-        // naturally sunlit beside stone walls instead of dark wet mud.
         float3 mappedSnow=snowAlbedo*lerp(float3(1,1,1),light/max(lightLuminance,1e-4),sand?.34:.22)*inheritedShade*(sand?1.24:1.02);
         mappedSnow*=1+SunColor()*snowLit*visibility*CL_sunRelight;
         float3 relitSnow=snowAlbedo*(CL_ambient+SunColor()*snowLit*visibility*CL_sunRelight);
         float3 snowColor=lerp(mappedSnow,relitSnow,CL_relight);
         snowColor+=snowAlbedo*(FillLights(p,snowNormal,viewmodel)+WorldBounce(p,snowNormal));
-)HLSL"
-R"HLSL(
         float relief=1;
         float3 hv=normalize(sun+view+float3(1e-6,0,0));
         [branch]if(gameSnow){
-            // CS2's crust lit the way the map lights the snow: the sun's share follows the crust's own
-            // normal against level snow, the sky's share its tilt, so it reads in sun and in shade.
-            // (Through the sun relight term alone, as at first, it was too faint to see.)
             float flatSun=max(dot(levelSnow,sun),.12);
             float direct=clamp(saturate(dot(snowNormal,sun))/flatSun,0,1.7);
             float skyward=.68+.32*saturate(snowNormal.z);
             relief*=lerp(skyward,direct,visibility*saturate(sun.z*3)*.75);
         }
-        // The thin edge of a patch is packed and a little grey; the deep middle is clean white.
         relief*=lerp(.86,1.03,smoothstep(.15,.9,snow)*(.5+.5*driftSeen));
-        // GUSTS SCOUR THE SNOW: loose powder blown over the crust, only where the gust carries snow
-        // (the fluid's load), in soft billows that follow the air there (GustPowder). Where it passes
-        // the crust is a shade smoother and lighter, between it a shade greyer: a few percent, matte.
-        // (As a broad light-and-dark sheet the floor read as one white pattern sliding over it; as
-        // thin bright threads drawn out along the steady wind it read as shiny metal lines, all one
-        // way, running on through the walls, reported 2026-11-18.)
         [branch]if(gustAmount*gustLoad>.002){
             float powder=GustPowder(onSnow,gustAir);
             relief*=1+gustAmount*smoothstep(.08,.55,gustLoad)*CoatingDetailFade(footprint,.04)*(smoothstep(.35,.75,powder)*.07-.05)*CL_gustFloor;
         }
-        // Trodden snow is packed and dirty: greyer, a little warm from the ground under it, and flat.
-        // Trodden sand is scuffed and packed: a shade darker, with the ground under it showing through.
         snowColor=sand?lerp(snowColor,snowColor*float3(.84,.82,.8)+color*.12,trodden*.6):
                        lerp(snowColor,snowColor*float3(.8,.77,.74)+color*.1,trodden*.75);
-        // GLISTEN (SnowGlints): points of light that come and go as the eye or the sun moves. As
-        // bright as the light on the snow there: strong in sun, faint in shade, dim down a hole.
-        // (The snow itself is kept a tenth under full white, or a glint would have nowhere to go:
-        // drawn at full white, nothing on it could be brighter.)
-        // Sand glints far less: a quartz grain here and there catching the sun, not a field of ice.
         float3 sparkle=SnowGlisten(onSnow,hv,view,footprint)*(sand?float3(.22,.20,.16):float3(1,.98,.94))*(.3+1.7*lightLuminance)*max(snowLit*visibility,.3*(1-CL_relight))*saturate(trenchLight)*(1-.6*sunk)*(1+.5*berm);
         [branch]if(gameSnow){
-            // CS2's snow sparkles where its roughness map has smooth specks and dulls on the rough
-            // ridges, and it has a sheen: the sun's highlight off the crust, as broad as the crust is
-            // rough (GGX, the snow's Fresnel), strongest looking toward the sun.
             sparkle*=lerp(.25,2.2,saturate((.8-game.rough)*6));
             float a=max(game.rough*game.rough,.02),a2=a*a;
             float nh=saturate(dot(snowNormal,hv)),nl=saturate(dot(snowNormal,sun));
@@ -1315,223 +1453,279 @@ R"HLSL(
             float sheen=a2/(3.14159*dd*dd)*nl*(.02+.98*pow(1-saturate(dot(hv,view)),5))*(sand?1.4:4);
             sparkle+=SunColor()*sheen*visibility*(1-.6*sunk)*saturate(trenchLight);
         }
-        // A print's floor: packed snow is bluish; pressed sand is a shade darker and warmer, like damp sand.
         snowColor*=lerp(float3(1,1,1),sand?float3(.8,.75,.68):float3(.55,.61,.74),dent*.8)*clamp(trenchLight,.35,1.22)*lerp(float3(1,1,1),sand?float3(.88,.85,.8):float3(.74,.83,1),sunk);
         color=lerp(color,snowColor*relief+sparkle,legHeight>=0?1:snow);
-        // And half a step of noise per pixel, so what gradient is left does not band.
         {
-            float4 clip=mul(viewProjection,float4(p,1));
-            float2 pixel=(clip.xy/max(clip.w,1e-4)*float2(.5,-.5)+.5)*dimensions.xy;
-            color*=1+(frac(52.9829189*frac(dot(floor(pixel),float2(.06711056,.00583715))))-.5)*.012*snow;
+            float2 dpx=screenPixel;
+            if(dpx.x<0){float4 dclip=mul(viewProjection,float4(p,1));dpx=(dclip.xy/max(dclip.w,1e-4)*float2(.5,-.5)+.5)*dimensions.xy;}
+            color*=1+(frac(52.9829189*frac(dot(floor(dpx),float2(.06711056,.00583715))))-.5)*.012*snow;
         }
     }
-    // A pixel of a player: snow where the snow hides the leg, the player as drawn everywhere else.
-    if(legHeight>=0)return lerp(untouched,color,buried*step(.001,snow));
+    snowOut=snow;
+    if(legHeight>=0)color=lerp(untouched,color,buried*step(.001,snow));
+    return color;
+}
+
+float3 ApplyCoatingsWetBody(float3 color,float3 p,float3 coatingNormal,float mapLuminance,float snow,CoatingContext ctx,bool raining,bool viewmodel) {
+    float distCam=ctx.distCam;
+    float nearFade=smoothstep(18,44,distCam);
+    [branch]if(nearFade>0 && snow<.999){
+        float3 sun=ctx.sun,view=ctx.view,cover=ctx.wcd.cover;
+        float local=ctx.local,footprint=ctx.footprint,noise=ctx.noise,up=ctx.up;
+        float gustAmount=ctx.gustAmount,gustRun=0;
+        [branch]if(gustAmount>.01)gustRun=GustFlow(p,ctx.gustAir,float3(180,20,40),1.8);
 )HLSL"
-R"HLSL(
-    // Only the first-person model sits this close; the film fades in just beyond it. This used to
-    // be a hard 72-unit cut, so a wall or floor right in front of the camera dried out.
-    float nearFade=smoothstep(18,44,length(p-camera.xyz));
-    if(nearFade<=0)return color;
-    // Under whole snow there is no wet ground and no pool: every term below is times (1 - snow).
-    // Most snow on screen is whole, and it used to go through all of this for nothing.
-    if(snow>=.999)return color;
-    // RainExposure, from the shared lookup: an unprepared map cannot assert a surface is exposed.
-    // RAIN REACHES IN AS PATCHES. Open ground is wet all over. Under cover the wet is what blew and
-    // was walked in: the same clumps as the snow, many at the opening and fewer further in.
-    float clumps=WeatherClumps(p+float3(31,17,0));
-    float carried=sqrt(smoothstep(.002,.3,cover.y))*(1-.3*smoothstep(.06,.5,cover.z)*(1-cover.x));
-    float reached=max(WetOpen(cover.x,clumps),smoothstep(1-carried-.1,1-carried+.1,clumps)*step(.004,carried));
-    float exposure=raining&&shelterInfo.x>=0?reached*saturate(weatherColor.w*2):0;
-    // MELTWATER. Where snow is trodden or scattered it also melts: the ground between the patches is
-    // damp, and by a door there are small pools of it.
-    float melt=0;
-    if(CL_snow>0&&!SandLies()&&shelterInfo.x>0&&!viewmodel){
-        float zone=lerp(smoothstep(.1,.45,cover.y)*(1-smoothstep(.75,1,cover.y)),smoothstep(.06,.5,cover.z),cover.x); // where SnowLies scatters snow
-        melt=zone*saturate(CL_snow*1.5)*smoothstep(.2,.55,clumps)*up;
-    }
-    // STANDING WATER. Puddle coverage is the shader film — native CS2 water meshes were removed
-    // because rebuilding wet-ground geometry stalled every coverage edit.
-    float puddle=0,damp=0;
-    if(CL_puddles>0){
-        float basin=Fbm(p*CL_maskScale)-(.8-.62*saturate(CL_puddles));
-        // A wide shoreline: damp ground first, then the mirror film, never a cut edge.
-        float heightBand=CL_surfaceRadius>0?saturate(1-abs(p.z-CL_puddleHeight)/max(CL_puddleDepth,1)):1;
-        float flat=smoothstep(.95,.995,coatingNormal.z)*local*(1-snow)*heightBand;
-        puddle=smoothstep(-.02,.13,basin)*flat;
-        damp=smoothstep(-.16,.02,basin)*flat*.7;
-        // In rain, standing water collects only where rain lands: open ground, and the wetted
-        // fringe of doorways and arches -- never across a whole interior floor.
-        if(raining){float collect=smoothstep(.1,.45,exposure);puddle*=collect;damp*=collect;}
-    }
-    // By a way indoors the ground is worn into dips, and they hold water: more pools near a door.
-    float pool=smoothstep(.78,.92,clumps+.25*smoothstep(.06,.5,cover.z))*smoothstep(.95,.995,coatingNormal.z)*local*(1-snow);
-    puddle=max(puddle,pool*max(exposure*step(.001,CL_wet+CL_puddles),melt*.5));
-    float wet=max(max(CL_wet*local*(raining?exposure:1),melt*.5)*(1-snow),max(puddle,damp))*nearFade;
-    puddle*=nearFade;
-    // A WALL IN RAIN IS WET IN PATCHES: runs and blotches drawn out downward, not one even
-    // sheet (the owner, 2026-11-23). Ground keeps its whole film.
-    [branch]if(raining&&abs(coatingNormal.z)<.6){float blot=Fbm(p*float3(.03,.03,.011)+71.3)*.65+Noise3(p*float3(.11,.11,.035)+8.1)*.35;wet*=lerp(.18,1,smoothstep(.42,.64,blot));}
-    if(wet<=0)return color;
-    // A stable world-space response estimate for maps without authored F_WETNESS.
-    // Screen derivatives of geometric normals are NOT material roughness: they outline
-    // every triangle seam and stair edge as a different wet material, changing with resolution.
-    // This pass cannot identify material names or rewrite CS2's underlying roughness.
-    float porous=saturate(.3+noise*.35);
-    float fresnel=.0204+.9796*pow(1-saturate(dot(coatingNormal,view)),5);
-    porous*=1-puddle;
-    // WET GROUND IS DARKER AND RICHER, NOT PALER. Water in the pores swallows light: a soaked
-    // surface loses a quarter to over half of its brightness and gains a little saturation. (A
-    // 16 % darkening under a constant sky-coloured film read as frost.)
-    float soak=wet*(.24+.38*porous)*(1-fresnel);
-    color=max(lerp(dot(color,float3(.2126,.7152,.0722)).xxx,color,1+.2*wet),0)*(1-soak);
-    float mapLit=viewmodelInfo.z>.5?0:1-saturate(CL_relight);
-    color*=1-puddle*(.3+.2*mapLit);
-    float3 wetNormal=normalize(lerp(coatingNormal,float3(0,0,1),puddle));
-    // CS2'S BEADS OF WATER (gameDroplets, the texture its own wet surfaces use) stand on wet ground
-    // that is not under a pool, one repeat every 32 units: they bend what the film mirrors and catch
-    // the sun as points of light. They gather in a ring round each pool's edge and in scattered spots
-    // of the map-fixed clumps, not over every wet surface (every wet street beaded, reported
-    // 2026-11-18).
-    float beadMask=0;float2 beadLean=0;
-    [branch]if(gameTextureInfo.y>0&&up>0){
-        float4 bead=gameDroplets.SampleLevel(gameTextureSampler,float2(p.x,-p.y)/32,GameTextureLod(footprint,256./32));
-        beadLean=(bead.rg*2-1)*float2(1,-1);
-        float beadZone=max(smoothstep(.01,.2,puddle)*(1-smoothstep(.45,.85,puddle)),smoothstep(.66,.82,WeatherClumps(p)+.3*(gameTextureInfo.y-1))*.8);
-        beadMask=saturate(bead.a*4)*saturate(wet*1.5)*(1-puddle)*beadZone*up*CoatingDetailFade(footprint,.4)*saturate(gameTextureInfo.y);
-        wetNormal=normalize(wetNormal+float3(beadLean*beadMask*1.5,0));
-    }
-    if(exposure>0&&up>0){
-        float2 q=p.xy*.065;
-        float2 slope=RainImpulse(q,max(length(ddx(q)),length(ddy(q))),climateClock.x);
-        wetNormal=normalize(wetNormal+float3(slope*exposure*up*CL_ripple,0));
-    }
-    // GUSTS OVER WATER: where a gust runs over the wet street and the
-    // puddles it raises wavelets, crests across the wind, carried downwind. They break up what the
-    // film mirrors, so the gust is seen as a rougher, darker patch sweeping over the water, its
-    // wavelets glinting where they catch the sun.
-    float gustRough=gustAmount*lerp(.35,1,smoothstep(.38,.72,gustRun))*CL_gustFloor;
-    [branch]if(gustRough>.01&&up>0){
-        float2 ripples=GustRipples(p)*CoatingDetailFade(footprint,.12);
-        wetNormal=normalize(wetNormal+float3(ripples*gustRough*(.15+.55*puddle)*up,0));
-    }
-    // A STEP IN WATER sends a train of ripples out from where the foot came down. They bend what
-    // the water mirrors; nothing is painted on it. Strong in a pool, slight on merely wet ground.
-    [branch]if(footInfo.x>.5&&up>0){
-        float2 push=0;
-        [loop]for(int s=0;s<FOOT_STEPS;++s){
-            float age=climateClock.x-footSteps[s].w;
-            if(age<0||age>1.6||abs(p.z-footSteps[s].z)>24)continue;
-            float2 d=p.xy-footSteps[s].xy;float r=length(d);
-            if(r>64)continue;
-            float ring=r-(3+age*30)+1.0*sin(d.x*.31+s*1.7)*sin(d.y*.27+s);
-            // A landing rings the water harder than a walk (FootImpact).
-            float impact=footImpact[s/4][s%4];
-            push+=d/max(r,.05)*sin(ring*.5)*exp(-ring*ring*.012)*pow(1-age/1.6,3)*.3*(impact>0?.45+.55*impact:1);
+R"HLSL(        float clumps=WeatherClumps(p+float3(31,17,0));
+        float carried=sqrt(smoothstep(.002,.3,cover.y))*(1-.3*smoothstep(.06,.5,cover.z)*(1-cover.x));
+        float reached=max(WetOpen(cover.x,clumps),smoothstep(1-carried-.1,1-carried+.1,clumps)*step(.004,carried));
+        [branch]if(raining&&up>.35&&reached>.02&&reached<.90&&distCam<700.)
+            reached=RainDropCoalesce(p,reached,clumps,distCam);
+        float exposure=raining&&shelterInfo.x>=0?reached*saturate(weatherColor.w*2):0;
+        float melt=0;
+        if(CL_snow>0&&!SandLies()&&shelterInfo.x>0&&!viewmodel){
+            float zone=lerp(smoothstep(.1,.45,cover.y)*(1-smoothstep(.75,1,cover.y)),smoothstep(.06,.5,cover.z),cover.x);
+            melt=zone*saturate(CL_snow*1.5)*smoothstep(.2,.55,clumps)*up;
         }
-        wetNormal=normalize(wetNormal+float3(push*up*(.25+2.2*puddle),0));
-    }
-    float3 reflected=reflect(-view,wetNormal);
-    // One filtered sun lookup serves both the mirrored sky and the highlight: the ripple-bent normal
-    // moves the receiver offset by a fraction of a unit, not across a shadow edge.
-    float sunVisibility=CL_contactShadows>0?WorldSunShadowQuick(p+sun*shadowInfo.y,coatingNormal,viewmodel):1;
-    // THE MIRROR is water's own Fresnel and nothing more: next to none looking down at it, strong
-    // toward the horizon. A rough porous surface breaks the film up and mirrors less. It shows the
-    // scene (a short screen-space trace); where the trace finds nothing it shows the sky if the sky
-    // is open above, and otherwise the surface's own colour.
-    float film=saturate(max(wet*fresnel*(.45+.55*(1-porous))*(1-.5*mapLit),puddle*max(fresnel,.035+.06*mapLit)));
-    film*=1-.45*gustRough;
-    // How much of the mirror is sky goes by how open the sky is above, and where that is only partly
-    // (a roof's edge, the sheltered side of a wall) it is turned into patches like the wet itself,
-    // softer at their edges. As a plain amount the blue sheen stopped along the roof's outline in a
-    // ruled line, and under a building you could see exactly where it ended.
-    float mirrorsSky=cover.x>=.995?1:smoothstep(1-cover.x-.3,1-cover.x+.3,clumps)*step(.004,cover.x);
-    // And a mirror shows what lies ALONG the reflected ray, not what is straight overhead. In an alley
-    // with a strip of sky above, the ground mirrors the houses across the way; shown the sky there
-    // instead, every wet patch under that strip was a bright blue plate. The ray is followed out
-    // over the roofs' height map: where it runs in under a roof line it has met a building, and
-    // the mirror keeps the ground's own tone there (the screen trace below fills in what it finds).
-    [branch]if(CL_sky>0&&mirrorsSky>0&&shelterInfo.x>0){
-        static const float kOut[5]={40,100,220,420,760};
-        float3 along=normalize(float3(reflected.xy,max(reflected.z,.03)));
-        float clear=1;
-        [loop]for(int k=0;k<5;++k)clear*=SkyTap(p+along*kOut[k]);
-        mirrorsSky*=clear;
-    }
-    float3 environment=CL_sky>0?lerp(color,SkyColor(reflected,sunVisibility),CL_sky*mirrorsSky):color;
-    // OFF SCREEN: where the trace below finds nothing, CS2's own probes (or the live capture under
-    // Environment lighting) instead of the surface's own colour (OffScreenReflection). With the
-    // Environment's sky on, the probe gives the buildings and our sky the open sky, as above.
-    [branch]if(reflectionInfo.x>0&&film>.015){
-        float found;float3 probe=OffScreenReflection(p,reflected,.12+porous*.13+gustRough*.2,found);
-        if(found>0)environment=CL_sky>0?lerp(probe,SkyColor(reflected,sunVisibility),CL_sky*mirrorsSky):probe;
-    }
-    [branch]if(film>.015)environment=WetScreenReflection(p,wetNormal,reflected,environment);
-    environment=WorldReflectionRoughness(p,wetNormal,reflected,environment,.12+porous*.13+gustRough*.2);
-    color=lerp(color,environment,film);
-    // Rough water is darker too: it sends less of the bright sky back. A gust is seen as a darker
-    // patch sweeping over the wet street, wherever the street mirrors much or little.
-    color*=1-.14*gustRough*saturate(wet*1.5);
-    float3 halfDir=normalize(sun+view+float3(1e-7,0,0));
-    // EACH BEAD IS A LITTLE DOME OF WATER, seen whatever the light does: its rim darker (the light is
-    // bent away), its crown mirroring the sky over it, and a point of sun on it from almost any angle,
-    // since some part of a dome always faces halfway between the eye and the sun. Bending only the
-    // film's normal did nothing to see: under the map's own sky the film mirrors the ground's own colour.
-    [branch]if(beadMask>.01){
-        float tilt=saturate(length(beadLean));
-        float3 dome=normalize(float3(beadLean*1.3,1));
-        float3 bounce=reflect(-view,dome);
-        float lum=max(dot(color,float3(.2126,.7152,.0722)),.02);
-        float3 skyOver=CL_sky>0?SkyColor(bounce,sunVisibility):fogAmbient.rgb*lum*2.2;
-        color*=1-.4*beadMask*tilt*tilt;
-        color+=skyOver*beadMask*saturate(bounce.z*1.5)*(.25+.5*(1-tilt))*mirrorsSky;
-        color+=SunColor()*sunVisibility*pow(saturate(dot(dome,halfDir)),240)*beadMask*2.5;
-    }
-    float exponent=lerp(28,100,CoatingDetailFade(footprint,.12))*(1-porous*.4);
-    color+=SunColor()*CL_sunRelight*sunVisibility*saturate(dot(wetNormal,sun))*pow(saturate(dot(wetNormal,halfDir)),exponent)*wet*.3;
-    // A LAMP SEEN IN WATER (WaterLightGlint in EnvironmentCoatingMath.h): water's Fresnel times a
-    // normalized lobe, near a mirror on a puddle. Placed lights draw it with the Lighting card on or
-    // off. (The old pow(N.H,n)*.25 put a lamp on a puddle no brighter than its own pool.)
-    float glintExponent=WaterGlintExponent(puddle,porous,CoatingDetailFade(footprint,.12));
-    [loop]for(int l=0;l<(int)lighting.x;++l){
-        float3 dir;float atten=StudioAttenuation(l,0,p,dir);
-        if(atten<=0)continue;
-        atten*=WorldLightShadowSample(l,p+wetNormal*shadowInfo.y,0,viewmodel);
-        float3 h=normalize(view+dir);
-        color+=lightColorIntensity[l].rgb*lightColorIntensity[l].w*atten*
-            WaterLightGlint(dot(wetNormal,h),dot(wetNormal,dir),dot(view,h),glintExponent)*wet;
-    }
-    // THE MAP'S OWN LAMPS IN THE WATER (EnvironmentPuddleLampMath.h): the hanging bulb over a puddle
-    // shows in it, with the Lighting card on or off. Their light and falloff are the lit programs'
-    // own (LiteLampRadiance); the highlight is the placed lights' water term. A map lamp has no
-    // shadow here, so whether the lamp is in sight of the water is read off the screen (MapLampSeen).
-    [loop]for(int m=0;m<(int)mapLampInfo.x;++m){
-        float4 at=mapLamps[m*4],shine=mapLamps[m*4+1],second=mapLamps[m*4+2],third=mapLamps[m*4+3];
-        float3 delta=at.xyz-p;
-        float d2=max(dot(delta,delta),1e-5),dist=sqrt(d2);
-        float3 dir=delta/dist,h=normalize(view+dir);
-        float glint=WaterLightGlint(dot(wetNormal,h),dot(wetNormal,dir),dot(view,h),glintExponent)*wet;
-        if(glint<1e-3)continue;
-        float fade;
-        [branch]if(shine.w<.5){
-            // A bulb: the range window, the inverse square past its soft core, its cone.
-            fade=saturate(third.x+second.w*dist);
-            fade=fade*fade*(3-2*fade)*at.w/max(at.w,d2);
-            if(third.z!=0)fade*=saturate(third.y+third.z*dot(second.xyz,dir));
-        }else{
-            // A shaded lamp: its bulb, seen from anywhere below the shade, as bright as its beam is
-            // this far from the beam's eye.
-            float3 e=second.xyz-p;
-            fade=at.w/max(at.w,max(dot(e,e),1e-5))*smoothstep(0,.25,dot(third.xyz,-dir));
+        float crevice=1.-smoothstep(.08,.44,mapLuminance);
+        float puddle=0,damp=0,meniscus=0;
+        float3 filmNormal=WetFilmNormal(coatingNormal);
+        float level=LevelGround(coatingNormal.z);
+        [branch]if(CL_puddles>0){
+            float basin=ctx.rawNoise+crevice*.12-(.8-.62*saturate(CL_puddles));
+            float heightBand=CL_surfaceRadius>0?saturate(1-abs(p.z-CL_puddleHeight)/max(CL_puddleDepth,1)):1;
+            float flat=level*local*(1-snow)*heightBand;
+            puddle=smoothstep(-.02,.13,basin)*flat;
+            damp=smoothstep(-.16,.02,basin)*flat*.7;
+            meniscus=saturate(smoothstep(-.14,.01,basin)-puddle)*flat;
+            if(raining){float collect=smoothstep(.1,.45,exposure);puddle*=collect;damp*=collect;meniscus*=collect;}
         }
-        float3 lit=shine.rgb*fade*glint;
-        if(max(lit.r,max(lit.g,lit.b))<1e-4)continue;
-        color+=lit*MapLampSeen(p+wetNormal*2,at.xyz,sqrt(at.w)+12);
+        float pool=smoothstep(.78,.92,clumps+.25*smoothstep(.06,.5,cover.z))*level*local*(1-snow);
+        puddle=max(puddle,pool*max(exposure*step(.001,CL_wet+CL_puddles),melt*.5));
+        float wetBase=CL_wet*local*(raining?exposure:1);
+        wetBase=saturate(wetBase+crevice*.10*smoothstep(.04,.35,wetBase)*(1.-wetBase));
+        float wet=max(max(wetBase,melt*.5)*(1-snow),max(puddle,damp))*nearFade;
+        puddle*=nearFade;
+        meniscus*=nearFade;
+        float4 wallBeads=0;
+        [branch]if(raining&&abs(coatingNormal.z)<.6){
+            float blot=Fbm(p*float3(.03,.03,.011)+71.3)*.65+Noise3(p*float3(.11,.11,.035)+8.1)*.35;
+            wet*=lerp(.18,1,smoothstep(.42,.64,blot));
+            [branch]if(wet>.05&&distCam<1900.)wallBeads=RainWallRuns(p,coatingNormal,wet,distCam);
+        }
+        [branch]if(wet>0){
+            float porous=saturate(.3+noise*.35-crevice*.10);
+            float fresnel=.0204+.9796*pow(1-saturate(dot(filmNormal,view)),5);
+            porous*=1-puddle;
+            float soak=wet*(.24+.38*porous)*(1-fresnel);
+            color=max(lerp(dot(color,float3(.2126,.7152,.0722)).xxx,color,1+.2*wet),0)*(1-soak);
+            color*=1.-meniscus*.18;
+            color*=1.-wallBeads.w*.22;
+            float mapLit=viewmodelInfo.z>.5?0:1-saturate(CL_relight);
+            color*=1-puddle*(.3+.2*mapLit);
+            float3 wetNormal=normalize(lerp(filmNormal,float3(0,0,1),puddle));
+            if(wallBeads.z+wallBeads.w>.01){
+                float3 wallSide=abs(coatingNormal.x)>abs(coatingNormal.y)?float3(0,1,0):float3(1,0,0); // the way RainWallRuns measures across
+                wetNormal=normalize(wetNormal+(wallSide*wallBeads.x+float3(0,0,wallBeads.y))*.45);
+            }
+            float beadMask=0;float2 beadLean=0;
+            [branch]if(gameTextureInfo.y>0&&up>0){
+                float4 bead=gameDroplets.SampleLevel(gameTextureSampler,float2(p.x,-p.y)/32,GameTextureLod(footprint,256./32));
+                beadLean=(bead.rg*2-1)*float2(1,-1);
+                float beadZone=max(smoothstep(.01,.2,puddle)*(1-smoothstep(.45,.85,puddle)),smoothstep(.66,.82,WeatherClumps(p)+.3*(gameTextureInfo.y-1))*.8);
+                beadMask=saturate(bead.a*4)*saturate(wet*1.5)*(1-puddle)*beadZone*up*CoatingDetailFade(footprint,.4)*saturate(gameTextureInfo.y);
+                // Each bead's own mirror is drawn below. Leaned far here as well, it sent the film's reflection
+                // to a random lit spot and covered wet ground in bright grain.
+                wetNormal=normalize(wetNormal+float3(beadLean*beadMask*.3,0));
+            }
+            [branch]if(exposure>0&&up>0){
+                float2 q=p.xy*.065;
+                float2 slope=RainRipple(q,max(length(ddx(q)),length(ddy(q)))).xy;
+                wetNormal=normalize(wetNormal+float3(slope*exposure*up*CL_ripple,0));
+            }
+            float gustRough=gustAmount*lerp(.35,1,smoothstep(.38,.72,gustRun))*CL_gustFloor;
+            [branch]if(gustRough>.01&&up>0){
+                float2 ripples=GustRipples(p)*CoatingDetailFade(footprint,.12);
+                wetNormal=normalize(wetNormal+float3(ripples*gustRough*(.15+.55*puddle)*up,0));
+            }
+            [branch]if(footInfo.z>.5&&up>0){
+                float2 push=0;
+                [loop]for(int s=0;s<FOOT_STEPS;++s){
+                    float age=climateClock.x-footSteps[s].w;
+                    if(age<0||age>1.6||abs(p.z-footSteps[s].z)>24)continue;
+                    float2 d=p.xy-footSteps[s].xy;float r=length(d);
+                    if(r>64)continue;
+                    float ring=r-(3+age*30)+1.0*sin(d.x*.31+s*1.7)*sin(d.y*.27+s);
+                    float impact=footImpact[s>>2][s&3];
+                    push+=d/max(r,.05)*sin(ring*.5)*exp(-ring*ring*.012)*pow(1-age/1.6,3)*.3*(impact>0?.45+.55*impact:1);
+                }
+                wetNormal=normalize(wetNormal+float3(push*up*(.25+2.2*puddle),0));
+            }
+            float3 reflected=reflect(-view,wetNormal);
+            float sunVisibility=CL_contactShadows>0?WorldSunShadowQuick(p+sun*shadowInfo.y,coatingNormal,viewmodel):1;
+            float film=saturate(max(max(wet*fresnel*(.45+.55*(1-porous))*(1-.5*mapLit),puddle*max(fresnel,.035+.06*mapLit)),max(wallBeads.z*.55,wallBeads.w*.28)));
+            film*=1-.45*gustRough;
+            float mirrorsSky=cover.x>=.995?1:smoothstep(1-cover.x-.3,1-cover.x+.3,clumps)*step(.004,cover.x);
+            [branch]if(CL_sky>0&&mirrorsSky>0&&shelterInfo.x>0){
+                static const float kOut[5]={40,100,220,420,760};
+                float3 along=normalize(float3(reflected.xy,max(reflected.z,.03)));
+                float clear=1;
+                [loop]for(int k=0;k<5;++k)clear*=SkyTap(p+along*kOut[k]);
+                mirrorsSky*=clear;
+            }
+            // (The sky is worked out once for both uses: every SkyColor is a whole copy of the sky here.)
+            const float skyShare=CL_sky>0?CL_sky*mirrorsSky:0;
+            float3 mirroredSky=0,environment=color;
+            [branch]if(skyShare>0)mirroredSky=SkyColor(reflected,sunVisibility);
+            [branch]if(reflectionInfo.x>0&&film>.015){
+                float found;float3 probe=OffScreenReflection(p,reflected,.12+porous*.13+gustRough*.2,found);
+                environment=lerp(environment,probe,found);
+            }
+            environment=lerp(environment,mirroredSky,skyShare);
+            // Standing water mirrors sharply. A wet film takes the roughness of what it lies on.
+            // Rain runs off a wall in a thin broken sheet, so a wall shows a glow and never a picture.
+            float filmRough=lerp(.16+porous*.3,.02,puddle)+gustRough*.2+(1-up)*.5;
+            // Ripples and beads bend the picture gently. At full tilt, one pixel in ten looked past the lamp at
+            // the dark sky, and a lit puddle was peppered with black dots.
+            float3 traceNormal=normalize(lerp(wetNormal,filmNormal,.75*up));
+            [branch]if(film>.015)environment=WetScreenReflection(p,traceNormal,reflect(-view,traceNormal),environment,filmRough);
+            environment=WorldReflectionRoughness(p,wetNormal,reflected,environment,.12+porous*.13+gustRough*.2);
+            color=lerp(color,environment,film);
+            color*=1-.14*gustRough*saturate(wet*1.5);
+            float3 halfDir=normalize(sun+view+float3(1e-7,0,0));
+            [branch]if(beadMask>.01){
+                float tilt=saturate(length(beadLean));
+                float3 dome=normalize(float3(beadLean*1.3,1));
+                float3 bounce=reflect(-view,dome);
+                float lum=max(dot(color,float3(.2126,.7152,.0722)),.02);
+                float3 skyOver=CL_sky>0?SkyColor(bounce,sunVisibility):fogAmbient.rgb*lum*2.2;
+                color*=1-.4*beadMask*tilt*tilt;
+                color+=skyOver*beadMask*saturate(bounce.z*1.5)*(.25+.5*(1-tilt))*mirrorsSky;
+                // The sun in a bead is at most as bright again as the ground it lies on. Unbounded, patches of
+                // beads were white glitter on sunlit stone.
+                float3 beadSun=SunColor()*sunVisibility*pow(saturate(dot(dome,halfDir)),240)*2.5;
+                color+=beadSun*min(1,lum/max(dot(beadSun,float3(.2126,.7152,.0722)),1e-4))*beadMask;
+            }
+            float exponent=lerp(28,100,CoatingDetailFade(footprint,.12))*(1-porous*.4);
+            color+=SunColor()*CL_sunRelight*sunVisibility*saturate(dot(wetNormal,sun))*pow(saturate(dot(wetNormal,halfDir)),exponent)*wet*.3;
+            float glintExponent=WaterGlintExponent(max(puddle,max(wallBeads.z*.7,wallBeads.w*.5)),porous,CoatingDetailFade(footprint,.12));
+            [loop]for(int l=0;l<(int)lighting.x;++l){
+                float3 dir;float atten=StudioAttenuation(l,0,p,dir);
+                if(atten<=0)continue;
+                atten*=WorldLightShadowSample(l,p+wetNormal*shadowInfo.y,0,viewmodel);
+                float3 h=normalize(view+dir);
+                color+=lightColorIntensity[l].rgb*lightColorIntensity[l].w*atten*
+                    WaterLightGlint(dot(wetNormal,h),dot(wetNormal,dir),dot(view,h),glintExponent)*wet;
+            }
+            [loop]for(int m=0;m<(int)mapLampInfo.x;++m){
+                float4 at=mapLamps[m*4],shine=mapLamps[m*4+1],second=mapLamps[m*4+2],third=mapLamps[m*4+3];
+                float3 delta=at.xyz-p;
+                float d2=max(dot(delta,delta),1e-5),dist=sqrt(d2);
+                float3 dir=delta/dist,h=normalize(view+dir);
+                float glint=WaterLightGlint(dot(wetNormal,h),dot(wetNormal,dir),dot(view,h),glintExponent)*wet;
+                if(glint<1e-3)continue;
+                float fade;
+                [branch]if(shine.w<.5){
+                    fade=saturate(third.x+second.w*dist);
+                    fade=fade*fade*(3-2*fade)*at.w/max(at.w,d2);
+                    if(third.z!=0)fade*=saturate(third.y+third.z*dot(second.xyz,dir));
+                }else{
+                    float3 e=second.xyz-p;
+                    fade=at.w/max(at.w,max(dot(e,e),1e-5))*smoothstep(0,.25,dot(third.xyz,-dir));
+                }
+                float3 lit=shine.rgb*fade*glint;
+                if(max(lit.r,max(lit.g,lit.b))<1e-4)continue;
+                color+=lit*MapLampSeen(p+wetNormal*2,at.xyz,sqrt(at.w)+12);
+            }
+        }
     }
     return color;
 }
+
+float3 ApplyCoatingsSnowOnlyEx(float3 color,float3 p,float3 normal,float3 coatingNormal,float mapLuminance,bool viewmodel,float2 screenPixel,out float snowLaidOut,out int actorState) {
+    snowLaidOut=0;actorState=-1;
+    [branch]if(!viewmodel && GroundDeposit()>0){
+        bool raining=weatherParams.z==1&&weatherColor.w>0;
+        float3 view=normalize(camera.xyz-p);
+        float3 untouched=color;float legHeight=-1;
+        bool isActor=CoatingActor(p,normal);
+        actorState=isActor?1:0;
+        bool runCoat=true;
+        [branch]if(isActor){
+            float ground;
+            if(footInfo.x<.5||view.z<.06||length(p-camera.xyz)<100||!ActorGround(p,ground))runCoat=false;
+            else{
+                legHeight=max(p.z-ground,0);
+                if(legHeight>SNOW_TOP)runCoat=false;
+                else{p-=view*(legHeight/view.z);normal=coatingNormal=float3(0,0,1);}
+            }
+        }
+        [branch]if(runCoat){
+            float3 sc;bool hsc;
+            CoatingContext ctx=CoatingContextAt(p,coatingNormal,raining,sc,hsc);
+            float snow=0;
+            color=ApplyCoatingsSnowBody(color,p,coatingNormal,untouched,legHeight,ctx,viewmodel,screenPixel,snow);
+            snowLaidOut=saturate(snow);
+        }
+    }
+    snowLaid=snowLaidOut;
+    return color;
+}
 )HLSL"
-R"HLSL(
+R"HLSL(float3 ApplyCoatingsSnowOnly(float3 color,float3 p,float3 normal,float3 coatingNormal,float mapLuminance,bool viewmodel,float2 screenPixel,out float snowLaidOut) {
+    int actorState;
+    return ApplyCoatingsSnowOnlyEx(color,p,normal,coatingNormal,mapLuminance,viewmodel,screenPixel,snowLaidOut,actorState);
+}
+float3 ApplyCoatingsWetOnly(float3 color,float3 p,float3 normal,float3 coatingNormal,float mapLuminance,bool viewmodel,float2 screenPixel,float snowLaidIn,out float3 sharedCover,out bool hasSharedCover,out int actorState) {
+    sharedCover=float3(1,0,0);hasSharedCover=false;actorState=-1;
+    bool needWet=CL_wet>0||CL_puddles>0||(CL_snow>0&&!SandLies()&&shelterInfo.x>0);
+    [branch]if(!viewmodel && needWet){
+        bool raining=weatherParams.z==1&&weatherColor.w>0;
+        bool isActor=CoatingActor(p,normal);
+        actorState=isActor?1:0;
+        [branch]if(!isActor){
+            CoatingContext ctx=CoatingContextAt(p,coatingNormal,raining,sharedCover,hasSharedCover);
+            color=ApplyCoatingsWetBody(color,p,coatingNormal,mapLuminance,snowLaidIn,ctx,raining,viewmodel);
+        }
+    }
+    return color;
+}
+float3 ApplyCoatingsEx(float3 color,float3 p,float3 normal,float3 coatingNormal,float mapLuminance,bool viewmodel,float2 screenPixel,out float3 sharedCover,out bool hasSharedCover,out int actorState) {
+    sharedCover=float3(1,0,0);hasSharedCover=false;actorState=-1;
+    bool raining=weatherParams.z==1&&weatherColor.w>0;
+    [branch] if(!viewmodel && (GroundDeposit()>0 || CL_wet>0 || CL_puddles>0)) {
+        float3 view=normalize(camera.xyz-p);
+        float3 untouched=color;float legHeight=-1;
+        bool isActor=CoatingActor(p,normal);
+        actorState=isActor?1:0;
+        bool runCoat=true;
+        [branch]if(isActor){
+            float ground;
+            if(GroundDeposit()<=0||footInfo.x<.5||view.z<.06||length(p-camera.xyz)<100||!ActorGround(p,ground))runCoat=false;
+            else{
+                legHeight=max(p.z-ground,0);
+                if(legHeight>SNOW_TOP)runCoat=false;
+                else{p-=view*(legHeight/view.z);normal=coatingNormal=float3(0,0,1);}
+            }
+        }
+        [branch]if(runCoat){
+            CoatingContext ctx=CoatingContextAt(p,coatingNormal,raining,sharedCover,hasSharedCover);
+            float snow=0;
+            [branch]if(GroundDeposit()>0){
+                color=ApplyCoatingsSnowBody(color,p,coatingNormal,untouched,legHeight,ctx,viewmodel,screenPixel,snow);
+            }
+            snowLaid=saturate(snow);
+            [branch]if(legHeight<0){
+                color=ApplyCoatingsWetBody(color,p,coatingNormal,mapLuminance,snow,ctx,raining,viewmodel);
+            }
+        }
+    }
+    return color;
+}
+float3 ApplyCoatings(float3 color,float3 p,float3 normal,float3 coatingNormal,float mapLuminance,bool viewmodel=false) {
+    float3 sc;bool hc;int ac;
+    return ApplyCoatingsEx(color,p,normal,coatingNormal,mapLuminance,viewmodel,float2(-1,-1),sc,hc,ac);
+}
+
 // The lighting of a surface, without its coatings. Kept apart from Surface so the composite can
 // run the coatings ONCE for both of its paths: the compiler expands every call in place, and two
 // copies of ApplyCoatings in one program took it six minutes instead of three.
@@ -1544,7 +1738,7 @@ float3 SurfaceLight(float3 color,float3 p,float3 normal,bool viewmodel=false,flo
     // The old two-unit normal offset bent shadow UVs across hands and rounded props.
     // SurfaceSunShadow supplies its own small, per-cascade texel-scale normal allowance.
     float visibility=1;
-    if(CL_contactShadows>0&&CL_sunRelight>0)visibility=lerp(1,WorldSunShadowSoft(p+sun*(viewmodel?min(shadowInfo.y,.02):shadowInfo.y),normal,viewmodel),CL_contactShadows);
+    [branch]if(CL_contactShadows>0&&CL_sunRelight>0)visibility=lerp(1,WorldSunShadowSoft(p+sun*(viewmodel?min(shadowInfo.y,.02):shadowInfo.y),normal,viewmodel),CL_contactShadows);
     lit*=visibility;
     float3 fill=FillLights(p,normal,viewmodel);
     float3 bounce=WorldBounce(p,normal);
@@ -1602,20 +1796,24 @@ float CloudPrecipitation() {
 float CloudRemap(float v,float lo,float hi) { return saturate((v-lo)/max(hi-lo,1e-4)); }
 float CloudDensity(float3 p,float precipitation=0,bool detail=true) {
     float h=(p.z-CL_cloudBase)/CL_cloudDepth;
-    if(h<=0||h>=1)return 0;
-    float3 q=p*CL_cloudScale+float3(climateClock.y*CL_cloudScale,climateClock.y*CL_cloudScale*.28,0);
-    // Value-noise fBm sits close to 0.5; stretched as FogVariation does, so the remap can cut shapes.
-    float base=saturate((Fbm(q)-.5)*2.6+.5);
-    float gradient=smoothstep(0,.1625,h)-smoothstep(.88,.98,h);
-    float coverage=saturate(CL_coverage+.35*precipitation);
-    float cloud=CloudRemap(base*gradient,1-coverage,1)*coverage;
-    [branch]if(detail&&cloud>0){
-        // Wispy at the base, billowy toward the top (HZD's high-frequency modifier).
-        float fine=Noise3(q*5.3+float3(0,0,climateClock.x*.02))*.65+Noise3(q*11.1-7)*.35;
-        fine=lerp(fine,1-fine,saturate(h*10));
-        cloud=CloudRemap(cloud,fine*.2,1);
+    float res=0;
+    [branch]if(h>0&&h<1){
+        float3 q=p*CL_cloudScale+float3(climateClock.y*CL_cloudScale,climateClock.y*CL_cloudScale*.28,0);
+        // Value-noise fBm sits close to 0.5; stretched as FogVariation does, so the remap can cut shapes.
+        float base=saturate((Fbm(q)-.5)*2.6+.5);
+        float gradient=smoothstep(0,.1625,h)-smoothstep(.88,.98,h);
+        float coverage=saturate(CL_coverage+.35*precipitation);
+        float cloud=CloudRemap(base*gradient,1-coverage,1)*coverage;
+        [branch]if(detail&&cloud>0){
+            // Wispy at the base, billowy toward the top (HZD's high-frequency modifier).
+            float fine=0;
+            [loop]for(int fi=0;fi<2;++fi)fine+=Noise3(fi==0?(q*5.3+float3(0,0,climateClock.x*.02)):(q*11.1-7))*(fi==0?.65:.35);
+            fine=lerp(fine,1-fine,saturate(h*10));
+            cloud=CloudRemap(cloud,fine*.2,1);
+        }
+        res=cloud*CL_density*(1+1.5*precipitation)*3;
     }
-    return cloud*CL_density*(1+1.5*precipitation)*3;
+    return res;
 }
 // Dual-lobe Henyey-Greenstein (SebLague/Clouds defaults: forward .83, back .3, base .8, factor .15).
 float CloudHg(float cosine,float g) { float g2=g*g;return (1-g2)/(12.566371*pow(max(1+g2-2*g*cosine,1e-4),1.5)); }
@@ -1643,7 +1841,12 @@ float AlyxFogNoise(float3 p){
     float t=climateClock.x;
     float3 qa=(p+float3(64,12,-8)*t*.35)*.0017;
     float3 qb=(p+float3(-14,48,-48)*t*.28)*.0028;
-    float n=.65*Fbm(qa)+.35*Noise3(qb);
+    float n=0;
+    [loop]for(int ni=0;ni<4;++ni){
+        float3 q=ni==0?qa:(ni==1?qa*2.03+17:(ni==2?qa*4.11-9:qb));
+        float w=ni==0?(.65*.57):(ni==1?(.65*.29):(ni==2?(.65*.14):.35));
+        n+=Noise3(q)*w;
+    }
     return saturate((n-.5)*2.8+.5);
 }
 float FogPhase(float cosine,float alyxF){
@@ -1665,26 +1868,15 @@ float3 AlyxAmbient(float3 ray,float3 ambient){
 }
 // Interleaved gradient noise: a per-texel offset whose error a small blur removes, unlike white noise.
 float InterleavedGradient(float2 p){return frac(52.9829189*frac(dot(p,float2(.06711056,.00583715))));}
-// THE SKY LIGHT IN THE FOG. With the Environment sky on, the fogs take their light from that sky
-// (zenith, and the horizon away from the sun), so a sunset or a night sky changes the fog with it.
-// Otherwise it is the map's own sky colour (fogAmbient, from the map's light_environment).
-float3 FogAmbient(){
-    float3 ambient=fogAmbient.rgb;
-    [branch] if(CL_sky>0){
-        float3 sun=SunDirection();
-        float2 away=length(sun.xy)>1e-3?-normalize(sun.xy):float2(1,0);
-        float3 sky=(SkyColor(float3(0,0,1))+SkyColor(normalize(float3(away,.2))))*.5;
-        ambient=lerp(ambient,sky*.9,saturate(CL_sky));
-    }
-    return ambient;
-}
-// How much sunlight still reaches a point inside a fog: the fog between it and the sun dims it (so a
+// THE SKY LIGHT IN THE FOG: precomputed once per frame on CPU (matching zenith + away SkyColor).
+float3 FogAmbient(){ return fogAmbient.rgb; }
+)HLSL"
+R"HLSL(// How much sunlight still reaches a point inside a fog: the fog between it and the sun dims it (so a
 // thick bank is bright on top and grey underneath). A little light always gets through by bouncing
 // around inside the fog, which a single exponential would black out.
 float FogSunTransmittance(float opticalDepth){return exp(-opticalDepth)*.75+exp(-opticalDepth*.25)*.25;}
 
-)HLSL"
-R"HLSL(
+
 // GROUND FOG. A layer lying on the floor: its thickness is measured from the floor under each point
 // (the floor map, EnvironmentGroundFogMath.h), the fluid (EnvironmentGroundFog.cpp) thins it where
 // players walked, and drifting billows raise and lower its top.
@@ -1696,59 +1888,99 @@ static const float kGroundFogNoFloor=-5e5;
 // `held`: how much of the layer's depth that floor holds, thinning toward any drop.
 float GroundFogFloor(float3 p,out float held){
     held=1;
-    if(groundFogFloor.w<.5)return CL_fogBase;
-    float2 f=(p.xy-groundFogFloor.xy)/groundFogFloor.z-.5;
-    int2 base=int2(floor(f));float2 t=f-float2(base);
-    float hs[4],ws[4],ts[4],best=-1,reference=-1e6;
-    [unroll]for(int k=0;k<4;++k){
-        int2 q=base+int2(k&1,k>>1);
-        hs[k]=-1e6;ts[k]=1;ws[k]=((k&1)?t.x:1-t.x)*((k>>1)?t.y:1-t.y)+1e-4;
-        if(any(q<0)||any(q>=int2(groundFogFloorSize.xy)))continue;
-        float4 layers=groundFogFloorMap.Load(int3(q,0)),thick=groundFogThickness.Load(int3(q,0));
-        [unroll]for(int j=3;j>=0;--j)if(layers[j]>kGroundFogNoFloor&&layers[j]<=p.z+8){hs[k]=layers[j];ts[k]=thick[j];}
-        if(hs[k]>kGroundFogNoFloor&&ws[k]>best){best=ws[k];reference=hs[k];}
+    float result=CL_fogBase;
+    [branch]if(groundFogFloor.w>=.5){
+        float2 f=(p.xy-groundFogFloor.xy)/groundFogFloor.z-.5;
+        int2 base=int2(floor(f));float2 t=f-float2(base);
+        int2 sz=int2(groundFogFloorSize.xy);
+        float4 ws=float4((1-t.x)*(1-t.y),t.x*(1-t.y),(1-t.x)*t.y,t.x*t.y)+1e-4;
+        float4 hs=0,ts=0;float best=-1,reference=-1e6;
+        float maxZ=p.z+8;
+        [loop]for(int k=0;k<4;++k){
+            int2 q=base+int2(k&1,k>>1);
+            bool inB=all(q>=0)&&all(q<sz);
+            float4 layers=groundFogFloorMap.Load(int3(q,0));
+            float4 thick=groundFogThickness.Load(int3(q,0));
+            bool4 ok=inB&&(layers>kGroundFogNoFloor)&&(layers<=maxZ);
+            float hk=-1e6,tk=1;
+            hk=ok.w?layers.w:hk; tk=ok.w?thick.w:tk;
+            hk=ok.z?layers.z:hk; tk=ok.z?thick.z:tk;
+            hk=ok.y?layers.y:hk; tk=ok.y?thick.y:tk;
+            hk=ok.x?layers.x:hk; tk=ok.x?thick.x:tk;
+            float wk=((k&1)?t.x:1-t.x)*((k>>1)?t.y:1-t.y)+1e-4;
+            bool take=(hk>kGroundFogNoFloor)&&(wk>best);
+            best=take?wk:best;
+            reference=take?hk:reference;
+            float4 lane=(k==int4(0,1,2,3))?1:0;
+            hs+=lane*hk; ts+=lane*tk;
+        }
+        float4 uw=((hs>kGroundFogNoFloor)&&(abs(hs-reference)<40))?ws:0;
+        float weight=max(dot(uw,1),1e-8);
+        held=best<0?1:dot(ts,uw)/weight;
+        result=best<0?-1e6:dot(hs,uw)/weight;
     }
-    if(best<0)return -1e6;
-    float sum=0,weight=0,heldSum=0;
-    [unroll]for(int k=0;k<4;++k)if(hs[k]>kGroundFogNoFloor&&abs(hs[k]-reference)<40){sum+=hs[k]*ws[k];heldSum+=ts[k]*ws[k];weight+=ws[k];}
-    held=heldSum/weight;
-    return sum/weight;
+    return result;
+}
+float GroundFogFloorHeightOnly(float3 p){
+    float result=CL_fogBase;
+    [branch]if(groundFogFloor.w>=.5){
+        float2 f=(p.xy-groundFogFloor.xy)/groundFogFloor.z-.5;
+        int2 base=int2(floor(f));float2 t=f-float2(base);
+        int2 sz=int2(groundFogFloorSize.xy);
+        float4 ws=float4((1-t.x)*(1-t.y),t.x*(1-t.y),(1-t.x)*t.y,t.x*t.y)+1e-4;
+        float4 hs=0;float best=-1,reference=-1e6;
+        float maxZ=p.z+8;
+        [loop]for(int k=0;k<4;++k){
+            int2 q=base+int2(k&1,k>>1);
+            bool inB=all(q>=0)&&all(q<sz);
+            float4 layers=groundFogFloorMap.Load(int3(q,0));
+            bool4 ok=inB&&(layers>kGroundFogNoFloor)&&(layers<=maxZ);
+            float hk=-1e6;
+            hk=ok.w?layers.w:hk;
+            hk=ok.z?layers.z:hk;
+            hk=ok.y?layers.y:hk;
+            hk=ok.x?layers.x:hk;
+            float wk=((k&1)?t.x:1-t.x)*((k>>1)?t.y:1-t.y)+1e-4;
+            bool take=(hk>kGroundFogNoFloor)&&(wk>best);
+            best=take?wk:best;
+            reference=take?hk:reference;
+            hs+=((k==int4(0,1,2,3))?1:0)*hk;
+        }
+        float4 uw=((hs>kGroundFogNoFloor)&&(abs(hs-reference)<40))?ws:0;
+        result=best<0?-1e6:dot(hs,uw)/max(dot(uw,1),1e-8);
+    }
+    return result;
 }
 // How much fog the fluid holds at a map point: 1 at rest, less where bodies thinned it, up to 1.3 in
 // the rim they shove it into. Outside the grid (past the map) it is at rest.
 float2 GroundFogUv(float2 xy){return (xy-groundFogWindow.xy)*groundFogWindow.zw;}
 float GroundFogFluid(float2 xy){
-    if(groundFogWindow.z<=0)return 1;
     float2 uv=GroundFogUv(xy);
-    if(any(uv<=0)||any(uv>=1))return 1;
-    return clamp(groundFogState.SampleLevel(groundFogSampler,uv,0).z,0,1.3);
+    bool inside=groundFogWindow.z>0&&all(uv>0)&&all(uv<1);
+    return inside?clamp(groundFogState.SampleLevel(groundFogSampler,uv,0).z,0,1.3):1;
 }
 // The same field softened: the top of the layer follows this, so it stays a gentle dune.
 float GroundFogSmoothed(float2 xy){
-    if(groundFogWindow.z<=0)return 1;
     float2 uv=GroundFogUv(xy);
-    if(any(uv<=0)||any(uv>=1))return 1;
-    return clamp(groundFogSmooth.SampleLevel(groundFogSampler,uv,0),0,1.3);
+    bool inside=groundFogWindow.z>0&&all(uv>0)&&all(uv<1);
+    return inside?clamp(groundFogSmooth.SampleLevel(groundFogSampler,uv,0),0,1.3):1;
 }
 // The same field with the air's velocity in xy, which the wisps bend with.
 float3 GroundFogFlow(float2 xy){
-    if(groundFogWindow.z<=0)return float3(0,0,1);
     float2 uv=GroundFogUv(xy);
-    if(any(uv<=0)||any(uv>=1))return float3(0,0,1);
-    float3 s=groundFogState.SampleLevel(groundFogSampler,uv,0).xyz;
+    bool inside=groundFogWindow.z>0&&all(uv>0)&&all(uv<1);
+    float3 s=inside?groundFogState.SampleLevel(groundFogSampler,uv,0).xyz:float3(0,0,1);
     return float3(s.xy,clamp(s.z,0,1.3));
 }
 // How dense the layer is at height h, for a local top. Softness 0 is full through most of the layer with
 // a defined top; 1 thins all the way up from the floor and reaches higher, so there is no surface at all.
 // Mirrors GroundFogProfile in EnvironmentGroundFogMath.h.
 float GroundFogProfile(float h,float top){
-    if(top<=0)return 0;
-    if(h<=0)return 1;
-    float soft=CL_groundFogSoftness,reach=top*(1+1.2*soft);
-    if(h>=reach)return 0;
+    float soft=CL_groundFogSoftness,reach=max(top*(1+1.2*soft),1e-6);
     float start=.55*(1-soft);
     float t=saturate((h-start*reach)/((1-start)*reach));
-    return pow(1-t*t*(3-2*t),1+1.5*soft);
+    float val=pow(max(1-t*t*(3-2*t),0),1+1.5*soft);
+    return (top<=0||h>=reach)?0:(h<=0?1:val);
 }
 // As high over its floor as this layer's fog can stand: the tallest top GroundFogAt makes (billows
 // 1.28, heaped fluid 1.25^.8 = 1.195, wisps 1.21, so 1.85) with a little to spare. At 1.55 the heaped,
@@ -1766,7 +1998,9 @@ float GroundFogWispField(float3 p,float2 air,float wave){
     float2 w=float2((bent.x*ca+bent.y*sa)/(1+streak*8),bent.y*ca-bent.x*sa)/size;
     float layer=(p.z+(wave-.5)*size*3)/(size*lerp(1,.4,streak));
     float churn=climateClock.x*CL_groundFogChurn;
-    return Noise3(float3(w,layer+churn*.1))*.62+Noise3(float3(w*2.3+3.7,layer*2.3+churn*.17))*.38;
+    float ws=0;
+    [loop]for(int wi=0;wi<2;++wi)ws+=Noise3(wi==0?float3(w,layer+churn*.1):float3(w*2.3+3.7,layer*2.3+churn*.17))*(wi==0?.62:.38);
+    return ws;
 }
 // The fluid decides how dense the fog is and how tall it stands, so the top of the layer is a surface
 // the flow shapes. The top follows the softened field and stops at 1.25, because following the fine
@@ -1778,43 +2012,44 @@ float GroundFogTopShare(float smoothed){return pow(clamp(smoothed,0,1.25),.8);}
 static const float kGroundFogExtinction=.045;
 // Extinction per unit at p, with the layer's local top, p's height over its floor, and that floor.
 float GroundFogAt(float3 p,out float top,out float h,out float floorZ,out float held){
-    top=0;h=0;
+    top=0;h=0;float sigma=0;
     floorZ=GroundFogFloor(p,held);
-    if(floorZ<=kGroundFogNoFloor||held<.02)return 0;
     h=p.z-floorZ;
-    if(h>GroundFogReach()||h<-24)return 0;
-    float3 flow=GroundFogFlow(p.xy);
-    float fluid=flow.z;
-    if(fluid<=.005)return 0;
-    float2 drifted=p.xy-groundFogFloorSize.zw;
-    float churn=climateClock.x*CL_groundFogChurn;
-    // Two octaves of slowly drifting billows, on top of the relief the flow carries.
-    float2 q=drifted/CL_groundFogBillowSize;
-    float billow=Noise3(float3(q,churn*.03))*.62+Noise3(float3(q*2.3+7.1,churn*.05))*.38;
-    float wave=billow;
-    billow=lerp(.5,billow,CL_groundFogDetail);
-    top=CL_groundFogHeight*(.72+.56*billow)*GroundFogTopShare(GroundFogSmoothed(p.xy))*held;
-    // Wisps tear the layer. They fade with distance, where they are finer than a march step can see.
-    float away=saturate(length(p-camera.xyz)/5000);
-    float tear=CL_groundFogWisps*(1-away*away);
-    float wisp=1;
-    [branch] if(tear>.001){
-        float torn=smoothstep(.2,.8,GroundFogWispField(p,flow.xy,wave));
-        wisp=lerp(1,torn*1.7,tear);
-        top*=lerp(1,.65+.7*torn,tear*.6);
+    [branch]if(floorZ>kGroundFogNoFloor&&held>=.02&&h<=GroundFogReach()&&h>=-24){
+        float3 flow=GroundFogFlow(p.xy);
+        float fluid=flow.z;
+        [branch]if(fluid>.005){
+            float2 drifted=p.xy-groundFogFloorSize.zw;
+            float churn=climateClock.x*CL_groundFogChurn;
+            // Two octaves of slowly drifting billows, on top of the relief the flow carries.
+            float2 q=drifted/CL_groundFogBillowSize;
+            float billow=0;
+            [loop]for(int bi=0;bi<2;++bi)billow+=Noise3(bi==0?float3(q,churn*.03):float3(q*2.3+7.1,churn*.05))*(bi==0?.62:.38);
+            float wave=billow;
+            billow=lerp(.5,billow,CL_groundFogDetail);
+            top=CL_groundFogHeight*(.72+.56*billow)*GroundFogTopShare(GroundFogSmoothed(p.xy))*held;
+            // Wisps tear the layer. They fade with distance, where they are finer than a march step can see.
+            float away=saturate(length(p-camera.xyz)/5000);
+            float tear=CL_groundFogWisps*(1-away*away);
+            float wisp=1;
+            [branch]if(tear>.001){
+                float torn=smoothstep(.2,.8,GroundFogWispField(p,flow.xy,wave));
+                wisp=lerp(1,torn*1.7,tear);
+                top*=lerp(1,.65+.7*torn,tear*.6);
+            }
+            float profile=GroundFogProfile(h,top);
+            sigma=CL_groundFog*kGroundFogExtinction*GroundFogDensityShare(fluid)*profile*wisp;
+        }
     }
-    float profile=GroundFogProfile(h,top);
-    if(profile<=0)return 0;
-    return CL_groundFog*kGroundFogExtinction*GroundFogDensityShare(fluid)*profile*wisp;
+    return sigma;
 }
-)HLSL"
-R"HLSL(
+
 // How much fog lies between a point and the sun: a short march through the fluid. This is what shades
 // the layer, bright on sun-facing slopes and darker behind a heap, with the fog above dimming the fog
 // below. The floor stays the sample's own: the fog above a point is measured from the same ground.
 float GroundFogLightDepth(float3 q,float floorZ,float held,float3 sun){
     float ds=CL_groundFogHeight*.5/max(sun.z,.25),tau=0;
-    [unroll]for(int k=0;k<4;++k){
+    [loop]for(int k=0;k<4;++k){
         float3 s=q+sun*ds*(k+.5);
         float fluid=GroundFogSmoothed(s.xy);
         tau+=GroundFogDensityShare(fluid)*GroundFogProfile(s.z-floorZ,CL_groundFogHeight*GroundFogTopShare(fluid)*held);
@@ -1851,7 +2086,8 @@ float GroundFogBodyShadow(float3 q,float3 sun){
     int count=(int)coatingActorCount.x;
     [loop]for(int i=0;i<count;++i){
         if(coatingActors[i].w<=0)continue;
-        float3 o=coatingActors[i].xyz;
+)HLSL"
+R"HLSL(        float3 o=coatingActors[i].xyz;
         // Only where the line to the sun passes within a body's reach of its middle.
         float3 d=o+float3(0,0,36)-q;float along=dot(d,sun);
         if(along<-48||dot(d,d)-along*along>3600)continue;
@@ -1870,8 +2106,7 @@ float GroundFogBodyShadow(float3 q,float3 sun){
     }
     return visible;
 }
-)HLSL"
-R"HLSL(
+
 // The ground layer, marched before the height fog (it lies nearest the floor, in front of most of
 // it). Steps are fine inside the layer and long above it: the gap to the layer's highest possible top,
 // over how steeply the ray descends, is how far the ray travels before it can meet fog. Inside the
@@ -1902,10 +2137,10 @@ void GroundFogMarch(float3 ray,float distance,float jitter,float3 ambient,inout 
     [branch] if(CL_groundFog<=0)return;
     float range=min(distance,9000),maxTop=GroundFogReach();
     float3 sun=SunDirection();
-    // Dense low fog scatters light many times, so the sun lights it from every side, not only along
-    // the view: near white in the sun, a soft grey in shade. Shade stays near neutral, because a sky-
-    // blue tint across a whole floor reads as a coloured film rather than as fog in shadow.
-    float3 sunLight=SunColor()*(Phase(dot(ray,sun))*.2+.5)*CL_groundFogSun;
+    float3 sunCol=SunColor();
+    float raySunDot=dot(ray,sun);
+    float raySunPhase=Phase(raySunDot);
+    float3 sunLight=sunCol*(raySunPhase*.2+.5)*CL_groundFogSun;
     float3 sky=lerp(dot(ambient,float3(.2126,.7152,.0722)).xxx,ambient,.5)*.85*CL_groundFogShade*
                float3(CL_groundFogShadeR,CL_groundFogShadeG,CL_groundFogShadeB);
     float3 tint=float3(CL_groundFogColorR,CL_groundFogColorG,CL_groundFogColorB);
@@ -1913,10 +2148,16 @@ void GroundFogMarch(float3 ray,float distance,float jitter,float3 ambient,inout 
     int steps=exporting?160:96;
     float growth=exporting?.045:.07;
     float climb=max(abs(ray.z),.01),slab=maxTop*.125;
+    float turn=jitter*6.2831853;
+    float2 spin=float2(cos(turn),sin(turn));
+    float spread=clamp(CL_groundFogHeight*.25,4,16);
+    float camHeightExp=exp(-max(0,camera.z-CL_fogBase)/CL_fogHeight);
+    float3 alyxFogLight=(AlyxAmbient(ray,ambient)+sunCol*FogPhase(raySunDot,1.)*.24*CL_fogLightIntensity)*fogColorDensity.rgb;
+    float3 stdFogLight=(ambient+sunCol*raySunPhase*.25)*fogColorDensity.rgb;
     float t=0,limit=1e9;
     [loop]for(int i=0;i<steps&&t<range;++i){
         float3 p=camera.xyz+ray*t;
-        float heldHere;float floorHere=GroundFogFloor(p,heldHere);
+        float floorHere=GroundFogFloorHeightOnly(p);
         float over=floorHere<=kGroundFogNoFloor?1e4:p.z-floorHere,above=over-maxTop;
         float dt=clamp(3+t*growth,3,240);
         if(over<maxTop*2)dt=min(dt,max((max(above,0)+slab)/climb,1.5));
@@ -1924,37 +2165,21 @@ void GroundFogMarch(float3 ray,float distance,float jitter,float3 ambient,inout 
         dt=min(min(dt,limit),range-t);
         float3 q=camera.xyz+ray*(t+dt*jitter);
         float top,h,floorZ,held;float sigma=GroundFogAt(q,top,h,floorZ,held);
-        // Clear air: carry on, letting a step cut short by dense fog grow back.
         if(sigma<=0){t+=dt;limit*=1.6;continue;}
-        // Too long a step for fog this thick: take this stretch again in short steps.
         float fine=clamp(.7/sigma,3,240);
         if(dt>fine*1.5){limit=fine;continue;}
         limit=fine*1.25;
         t+=dt;
-        // THE SHADOWS ON IT, by the ground fog's own Shadows slider (Light shafts are the height fog's).
-        // The sun's shadow is averaged along the step, so a shadow's edge does not move with each
-        // pixel's jitter: looking along it, that moved the edge a whole step and drew it as a sawtooth.
-        // It is also averaged sideways over a few units (a quarter of the layer's depth, 4 to 16):
-        // light is scattered that far inside low fog, so a roof's tiles or a tree's twigs do not rule
-        // their outline across it. Spread over the layer's whole depth, as it was, the shadows washed
-        // out until buildings seemed to cast none on the fog (reported 2026-11-17).
         float shadow=1;
         [branch]if(CL_groundFogShadows>0){
-            // The four readings are turned a different way at every pixel and every frame: at four
-            // fixed places they drew a shadow's edge four times over, as steps. Turned, they are grain
-            // that the volume's temporal blend and blur smooth into one soft edge.
             static const float2 kAcross[4]={float2(1,0),float2(0,1),float2(-1,0),float2(0,-1)};
-            float turn=jitter*6.2831853;float2 spin=float2(cos(turn),sin(turn));
-            float spread=clamp(CL_groundFogHeight*.25,4,16),lit=0;
-            [unroll]for(int k=0;k<4;++k){
+            float lit=0;
+            [loop]for(int k=0;k<4;++k){
                 float2 o=float2(kAcross[k].x*spin.x-kAcross[k].y*spin.y,kAcross[k].x*spin.y+kAcross[k].y*spin.x)*spread*(.25+.25*k);
                 lit+=WorldSunShadow(camera.xyz+ray*(t-dt*(k+.5)/4)+float3(o,0)+sun*shadowInfo.y);
             }
             lit/=4;
-            // The shadow map holds the players CS2 drew this frame; the bodies hold every player.
             if(sun.z>.02)lit=min(lit,GroundFogBodyShadow(q,sun));
-            // Fog in a building's shade is still lit by the sunlit fog beside it: it is dimmer, not a
-            // different colour laid on the floor in the shape of the roof.
             shadow=lerp(1,lerp(kGroundFogShadeFloor,1,lit),CL_groundFogShadows);
         }
         float3 light=sky*GroundFogSkyOpen(q)*lerp(.5+.35*CL_groundFogSoftness,1,saturate(h/max(top,1)))+
@@ -1966,39 +2191,36 @@ void GroundFogMarch(float3 ray,float distance,float jitter,float3 ambient,inout 
             light+=lightColorIntensity[l].rgb*lightColorIntensity[l].w*atten*Phase(dot(ray,dir));
         }
         float a=1-exp(-sigma*dt);
-        // THE OTHER FOG LIES IN FRONT OF IT TOO. The ground layer is marched first, so on its own it
-        // was drawn at full strength however much height fog stood between it and the eye: white
-        // billows cut out of a blue haze. Each piece of it is seen through the height fog up to it,
-        // and takes that fog's colour for the share it hides.
         float3 lit=light*tint;
         [branch]if(CL_fogDensity>0&&CL_localFogRadius<=0){
             float along=max(0,t-CL_fogStart);
             [branch]if(CL_alyxFog>.5){
+                // The medium AlyxHeightFogMarch draws behind the layer, at its mean noise, so the ground fog
+                // hazes over by the same amount as the wall next to it.
                 float hNorm=max(0,q.z-CL_fogBase)/max(CL_fogHeight,20.);
-                float nearFade=smoothstep(50.,250.,t);
-                float thick=CL_fogDensity*.00115*(depthRange.w>.5?.35:1.)*nearFade*exp(-pow(hNorm,1.35));
+                float fadeStart=max(50.,CL_fogStart);
+                float thick=CL_fogDensity*.00125*(depthRange.w>.5?.55:1.)*smoothstep(fadeStart,fadeStart+200.,t)*
+                            exp(-pow(hNorm,1.65))*lerp(.55,.95,max(CL_fogNoise,.55));
                 float seen=max(.18,exp(-thick*along));
-                float3 alyxLight=AlyxAmbient(ray,ambient)+SunColor()*FogPhase(dot(ray,sun),1.)*.24*CL_fogLightIntensity;
-                lit=lerp(alyxLight*fogColorDensity.rgb,lit,seen);
+                lit=lerp(alyxFogLight,lit,seen);
             }else{
-                float thick=CL_fogDensity*.001*.5*(exp(-max(0,camera.z-CL_fogBase)/CL_fogHeight)+exp(-max(0,q.z-CL_fogBase)/CL_fogHeight));
+                float thick=CL_fogDensity*.001*.5*(camHeightExp+exp(-max(0,q.z-CL_fogBase)/CL_fogHeight));
                 float seen=exp(-thick*along);
-                lit=lerp((ambient+SunColor()*Phase(dot(ray,sun))*.25)*fogColorDensity.rgb,lit,seen);
+                lit=lerp(stdFogLight,lit,seen);
             }
         }
         color+=trans*a*lit;trans*=1-a;
         if(trans<.01)break;
     }
 }
-)HLSL"
-R"HLSL(
+
 // WHAT A GUST BLOWS ALONG THE GROUND: a thin volume lying on the floor, as thick at each place as the
 // wind fluid's load there (GustCarried), eaten into lumps and wisps by a billow noise the air drags
 // along, lit by the sun through itself. A surface-aligned smoke volume, sized against a box as wide
 // as the simulated area (the values below are in CS2 inches):
 //   snow  sun-lit, noisy, over a 50 m area  (a box 1968.5 units across),
 //   ash   sun-lit, noisy, a sand storm's shape in ash's greys, over a 50 m area,
-//   rain  unlit spray, noisy, over an 80 m area (3150 units).
+//   rain  is not a layer on the floor: see RainSheetAt.
 // THE SHAPE. The layer is a slab round a plane `lift` over the floor. Where the load is d (raised to
 // `power`), the slab's core reaches `extrude` x d out from the plane, `offset` further (negative:
 // nearer), with a soft edge `soften` deep; a background layer as high as extrude + soften thins
@@ -2013,7 +2235,7 @@ struct GustLook{
     float sigma,power,gain,most;      // extinction per unit of a full sample; load exponent; load scale; the most it takes
     float base,baseNoise,falloff;     // the background layer
     float erode,period,cycle;         // noise: how hard it eats the core, its repeat (units), the flow map's cycle (s)
-    float shadow,lit;                 // how strongly it shades itself toward the sun; 0 = unlit (lit by the sky alone)
+    float shadow;                     // how strongly it shades itself toward the sun
     float rampPow,rampMul,rampAdd;    // the colour ramp from thin to dense
     float3 thin,dense;                // colours at the two ends of the ramp
     float top;                        // the highest it can reach over its floor (units)
@@ -2034,7 +2256,7 @@ GustLook GustLookFor(float type){
         g.sigma=800/1968.5*.55;g.power=1;g.gain=1.6;g.most=2.6;
         g.base=.3;g.baseNoise=.8;g.falloff=1.6;
         g.erode=2.6;g.period=1968.5/3.5;g.cycle=1/(1.2*.5);
-        g.shadow=.35;g.lit=1;g.rampPow=1.5;g.rampMul=.9;g.rampAdd=.1;
+        g.shadow=.35;g.rampPow=1.5;g.rampMul=.9;g.rampAdd=.1;
         // Blown sand colour: sunlit golden-yellow dust blended continuously with CL_sandHarmonize.
         float3 base=lerp(float3(.64,.53,.35),float3(CL_sandColorR,CL_sandColorG,CL_sandColorB),saturate(CL_sandHarmonize));
         g.thin=saturate(base*float3(.96,.94,.86));g.dense=saturate(base*float3(1.28,1.22,1.));
@@ -2046,33 +2268,25 @@ GustLook GustLookFor(float type){
         g.sigma=300/1968.5;g.power=2;g.gain=1.5;g.most=3.2;
         g.base=.25;g.baseNoise=.7;g.falloff=2;
         g.erode=2;g.period=1968.5/4;g.cycle=1/(.8*.5);
-        g.shadow=.3;g.lit=1;g.rampPow=1;g.rampMul=.9;g.rampAdd=.5;
+        g.shadow=.3;g.rampPow=1;g.rampMul=.9;g.rampAdd=.5;
         // A soft grey where thin to snow's white where dense: neutral, as the snow on the ground is.
         // (A cool blue-grey laid a blue film over the whole floor.)
         g.thin=float3(.82,.83,.86);g.dense=float3(.97,.97,.98);
         g.top=110;
-    }else if(type==3){ // ash: a sand storm's shape in ash's greys
+    }else{ // ash: a sand storm's shape in ash's greys
         g.extrude=23.6;g.soften=29.5;g.offset=-39.4;g.lift=0;
         // A sand storm lifts about three times snow's load, but ash is lighter than sand: at sand's
         // density the densest banks stood as solid grey blocks (reported 2026-11-18).
         g.sigma=800/1968.5*.4;g.power=1;g.gain=1.4;g.most=2.5;
         g.base=.2;g.baseNoise=.8;g.falloff=2;
         g.erode=3;g.period=1968.5/3;g.cycle=1/(1*.5);
-        g.shadow=.4;g.lit=1;g.rampPow=2;g.rampMul=.9;g.rampAdd=0;
+        g.shadow=.4;g.rampPow=2;g.rampMul=.9;g.rampAdd=0;
         // Warm greys: dark where thin, pale ash where dense.
         g.thin=float3(.26,.25,.24);g.dense=float3(.56,.54,.51);
         g.top=80;
-    }else{ // rain: low spray
-        g.extrude=15.7;g.soften=94.5;g.offset=-63;g.lift=15.7;
-        g.sigma=20/3150.;g.power=.1;g.gain=1;g.most=4;
-        g.base=-1;g.baseNoise=-4;g.falloff=5;
-        g.erode=4;g.period=3150/4.;g.cycle=1/(.4*.5);
-        g.shadow=0;g.lit=0;g.rampPow=6;g.rampMul=4;g.rampAdd=0;
-        // Spray: grey where thin, near white where dense.
-        g.thin=float3(.42,.43,.45);g.dense=float3(.86,.88,.90);
-        g.top=130;
     }
-    // The Weather card's Ground drift rows scale each weather's own look: how dense it is, how high
+)HLSL"
+R"HLSL(    // The Weather card's Ground drift rows scale each weather's own look: how dense it is, how high
     // it stands, how much the noise tears it (0 leaves an even sheet).
     g.sigma*=CL_gustDensity;
     float tall=CL_gustHeight;
@@ -2103,7 +2317,7 @@ float GustNoise(float3 q,float2 air,GustLook g){
 // taken. Without a floor map, the eye's own ground.
 static const float kGustDriftFloorBias=100000;
 float GustFloor(float3 p){
-    float held;float f=GroundFogFloor(p,held);
+    float f=GroundFogFloorHeightOnly(p);
     if(groundFogFloor.w<.5||f<=kGroundFogNoFloor)return camera.z-64;
     float2 uv=(p.xy-groundFogFloor.xy)/(groundFogFloor.z*groundFogFloorSize.xy);
     float drift=gustFloorMap.SampleLevel(groundFogSampler,uv,0)-kGustDriftFloorBias;
@@ -2135,25 +2349,20 @@ float3 GustFloorLight(float3 q,float floorZ){
 float3 TumbleweedLight(float3 center,float size,float3 sun,out float sunVis){
     float floorZ=center.z-size*.92;
     float3 probe=center+float3(0,0,size*.35)+sun*shadowInfo.y;
-    if(shadowInfo.x>=.5&&CL_contactShadows>0){
-        float s0=WorldSunShadowSoft(probe,float3(0,0,1));
-        float s1=WorldSunShadowSoft(probe+float3(size*.55,0,0),float3(0,0,1));
-        float s2=WorldSunShadowSoft(probe-float3(size*.55,0,0),float3(0,0,1));
-        float s3=WorldSunShadowSoft(probe+float3(0,size*.55,0),float3(0,0,1));
-        float s4=WorldSunShadowSoft(probe-float3(0,size*.55,0),float3(0,0,1));
-        sunVis=s0*.36+(s1+s2+s3+s4)*.16;
-    }else{
-        sunVis=1;
-    }
     static const float2 kRing[9]={
         float2(0,0),float2(1,0),float2(-1,0),float2(0,1),float2(0,-1),
         float2(.707,.707),float2(-.707,.707),float2(.707,-.707),float2(-.707,-.707)};
+    sunVis=1;
+    [branch]if(shadowInfo.x>=.5&&CL_contactShadows>0){
+        sunVis=0;
+        [loop]for(int s=0;s<5;++s)sunVis+=WorldSunShadowSoft(probe+float3(kRing[s]*size*.55,0),float3(0,0,1))*(s==0?.36:.16);
+    }
     const float3 kLuma=float3(.2126,.7152,.0722);
-    float3 tap[9];float seen[9],kept[9];
+    float3 b0=0,b1=0,b2=0,b3=0;
+    float weight=.35;
     float lit=0,litWeight=0,shade=0,shadeWeight=0;
     float ringR=max(size*1.35,18);
-    [unroll]for(int i=0;i<9;++i){
-        tap[i]=0;seen[i]=1;kept[i]=0;
+    [loop]for(int i=0;i<9;++i){
         float3 at=float3(center.xy+kRing[i]*ringR,floorZ);
         float4 h=mul(viewProjection,float4(at,1));
         if(h.w<=1e-4)continue;
@@ -2162,21 +2371,24 @@ float3 TumbleweedLight(float3 center,float size,float3 sun,out float sunVis){
         float d=ReadSampleDepth(q,0);
         if(IsSky(d)||IsViewmodelSample(q,0))continue;
         float3 w=World(q,d);
-        if(PlayerMaskClaims(w))continue;
+        if(PlayerMaskAtPixel(q,w))continue;
         float keep=saturate(1.5-abs(w.z-floorZ)/24.)*saturate(2.-length(w.xy-at.xy)/max(ringR*1.6,28.));
         if(keep<=0)continue;
         float tapLift=fogAmbient.w>.5?clamp(fogFrontMask.Load(int3(int2(q),0)).b,.02,64):1;
-        tap[i]=max(ReadSource(q,0)/tapLift,0);
-        kept[i]=keep*(i==0?1.35:1.);
-        if(shadowInfo.x>=.5&&CL_contactShadows>0)seen[i]=SnowSunSide(w);
-        float l=dot(tap[i],kLuma),inSun=kept[i]*saturate(seen[i]*5-4),inShade=kept[i]*saturate(1-seen[i]*5);
+        float3 ground=max(ReadSource(q,0)/tapLift,0);float sunlit=1;
+        keep*=i==0?1.35:1.;
+        [branch]if(shadowInfo.x>=.5&&CL_contactShadows>0)sunlit=SnowSunSide(w);
+        float u=1./(.45+.55*sunlit)-1.;
+        float3 wk=ground*keep;
+        b0+=wk;float3 wu=wk*u;b1+=wu;wu*=u;b2+=wu;wu*=u;b3+=wu;
+        weight+=keep;
+        float l=dot(ground,kLuma),inSun=keep*saturate(sunlit*5-4),inShade=keep*saturate(1-sunlit*5);
         lit+=l*inSun;litWeight+=inSun;shade+=l*inShade;shadeWeight+=inShade;
     }
     float shadow=litWeight>.4&&shadeWeight>.4?clamp((shade/shadeWeight)/max(lit/litWeight,1e-4),.33,1):.45;
     float own=(shadowInfo.x>=.5&&CL_contactShadows>0)?lerp(shadow,1,sunVis):1;
     float3 fallback=max(fogAmbient.rgb,float3(.08,.08,.09))*.45;
-    float3 sum=fallback*.35;float weight=.35;
-    [unroll]for(int j=0;j<9;++j){sum+=tap[j]/lerp(shadow,1,seen[j])*kept[j];weight+=kept[j];}
+    float3 sum=fallback*.35+SnowLightUnshadow(shadow,b0,b1,b2,b3);
     float3 light=max(sum/weight*own,0);
     float l=dot(light,kLuma);
     return lerp(float3(1,1,1),light/max(l,1e-4),.25)*SnowCoverShade(l)*1.02;
@@ -2209,94 +2421,180 @@ float GustVolumeAt(float3 q,float floorZ,GustLook g,bool noisy,out float d){
     }
     return sigma;
 }
-)HLSL"
-R"HLSL(
-void GustVolumeMarch(float3 ray,float distance,float jitter,float3 ambient,inout float3 color,inout float trans){
-    const float lookType=GustLookType();
-    [branch]if(CL_gusts<=0||lookType<=0||windFluidWindow.z<=0)return;
-    GustLook g=GustLookFor(lookType);
+
+// What lights the gusts along one view ray, worked out once for all its samples.
+struct GustLight{float3 sun,sunLight,sky,tint,alyxFog,stdFog;float sunPhase,camHeight,show;};
+GustLight GustLightFor(float3 ray,float3 ambient,float lookType){
+    GustLight s;
     // The weather's colour tints rain, snow and ash; sand is its own colour.
-    float3 weatherTint=lookType==7?float3(1,1,1):weatherColor.rgb/max(max(weatherColor.r,max(weatherColor.g,weatherColor.b)),.05);
-    float show=GustShown();
-    // Drawn out to 3000 units from the eye, faded over the last 600: the fluid covers the map, the
-    // march does not need to.
-    float range=min(distance,3000),reach=g.top+g.lift;
-    float3 sun=SunDirection();
-    float3 sunLight=SunColor()*(Phase(dot(ray,sun))*.2+.5);
-    // The sky lights it mostly as grey: a fifth of its blue, as the snow on the ground takes it.
-    float3 sky=lerp(dot(ambient,float3(.2126,.7152,.0722)).xxx,ambient,.2)*.9;
-    float climb=max(abs(ray.z),.01);
-    float t=0;
-    [loop]for(int i=0;i<80&&t<range;++i){
-        float3 p=camera.xyz+ray*t;
-        float floorHere=GustFloor(p);
-        float over=p.z-floorHere,above=over-reach;
-        // Long steps over the layer and in the distance, short ones in it: no step crosses more than
-        // a sixth of its depth on the way up or down.
-        float dt=clamp(4+t*.045,4,180);
-        if(over<reach*2)dt=min(dt,max((max(above,0)+reach/6)/climb,2));
-        if(above>0)dt=max(dt,min(above/max(-ray.z,.04)*.6,300));
-        if(over<-40&&ray.z<0)break; // under the floor
-        dt=min(dt,range-t);
-        float3 q=camera.xyz+ray*(t+dt*jitter);
-        t+=dt;
-        float region=PrecipitationRegion(q);
-        if(region<=0)continue;
-        // The sample's own floor: a step runs up to 180 units on from p, and over a stair or a kerb
-        // the floor at p left the drift floating over the higher ground or sunk into the lower.
-        float floorZ=GustFloor(q);
-        float d;float sigma=GustVolumeAt(q,floorZ,g,true,d);
-        if(sigma<=0)continue;
-        // Out in the open air, and as far under cover as open air reaches (a doorway, an arch).
-        float open=max(PrecipitationOpenSky(q),CoverReach(q).x);
-        sigma*=region*open*show*(1-smoothstep(2400,3000,t));
-        if(sigma<=0)continue;
-        float a=1-exp(-sigma*dt);
+    s.tint=lookType==7?float3(1,1,1):weatherColor.rgb/max(max(weatherColor.r,max(weatherColor.g,weatherColor.b)),.05);
+    s.show=GustShown();
+    s.sun=SunDirection();
+    s.sunPhase=Phase(dot(ray,s.sun));
+    s.sunLight=SunColor()*(s.sunPhase*.2+.5);
+    s.camHeight=exp(-max(0.,camera.z-CL_fogBase)/max(CL_fogHeight,20.));
+    s.alyxFog=(AlyxAmbient(ray,ambient)+SunColor()*FogPhase(dot(ray,s.sun),1.)*.22*CL_fogLightIntensity)*fogColorDensity.rgb;
+    s.stdFog=(ambient+SunColor()*s.sunPhase*.25)*fogColorDensity.rgb;
+    s.sky=lerp(dot(ambient,float3(.2126,.7152,.0722)).xxx,ambient,.2)*.9;
+    return s;
+}
+// The height fog between the eye and a sample at q, t units away, laid over its light.
+float3 GustThroughFog(float3 lit,float3 q,float t,GustLight s){
+    [branch]if(CL_fogDensity>0&&CL_localFogRadius<=0){
+        float along=max(0,t-CL_fogStart);
+        [branch]if(CL_alyxFog>.5){
+            float hNorm=max(0,q.z-CL_fogBase)/max(CL_fogHeight,20.);
+            float nearFade=smoothstep(50.,250.,t);
+            float thick=CL_fogDensity*.00115*(depthRange.w>.5?.35:1.)*nearFade*exp(-pow(hNorm,1.35));
+            lit=lerp(s.alyxFog,lit,max(.18,exp(-thick*along)));
+        }else{
+            float thick=CL_fogDensity*.001*.5*(s.camHeight+exp(-max(0,q.z-CL_fogBase)/CL_fogHeight));
+            lit=lerp(s.stdFog,lit,exp(-thick*along));
+        }
+    }
+    return lit;
+}
+// How far the walk through the drift steps from t: long steps over the layer and in the distance,
+// short ones in it, none crossing more than a sixth of its depth on the way up or down. Negative once
+// the ray is under the floor.
+float GustStep(float3 ray,float t,float reach){
+    float3 p=camera.xyz+ray*t;
+    float over=p.z-GustFloor(p),above=over-reach;
+    float dt=clamp(4+t*.045,4,180);
+    if(over<reach*2)dt=min(dt,max((max(above,0)+reach/6)/max(abs(ray.z),.01),2));
+    if(above>0)dt=max(dt,min(above/max(-ray.z,.04)*.6,300));
+    return over<-40&&ray.z<0?-1:dt;
+}
+// The drift at q, t units from the eye: its extinction per unit, and the light it sends back.
+float GustSampleAt(float3 q,float t,GustLook g,GustLight s,out float3 lit){
+    lit=0;
+    float d=0,sigma=0,region=PrecipitationRegion(q);
+    // The sample's own floor: a step runs up to 180 units, and over a stair or a kerb the floor at its
+    // start left the drift floating over the higher ground or sunk into the lower.
+    float floorZ=0;
+    [branch]if(region>0){
+        floorZ=GustFloor(q);
+        sigma=GustVolumeAt(q,floorZ,g,true,d);
+        // Out in the open air, and as far under cover as open air reaches (a doorway, an arch). Drawn
+        // out to 3000 units from the eye, faded over the last 600.
+        [branch]if(sigma>0)sigma*=region*max(PrecipitationOpenSky(q),CoverReach(q).x)*s.show*(1-smoothstep(2400,3000,t));
+    }
+    [branch]if(sigma>0){
         // The colour ramp: thin wisps toward the first colour, the dense body toward the second.
-        float ramp=saturate(pow(d,g.rampPow)*g.rampMul+g.rampAdd);
-        float3 albedo=lerp(g.thin,g.dense,ramp)*weatherTint;
-        float3 light;
+        float3 albedo=lerp(g.thin,g.dense,saturate(pow(d,g.rampPow)*g.rampMul+g.rampAdd))*s.tint;
         // A HOUSE'S SHADOW ON A BANK IS SOFT. Light is scattered about inside blown snow or spray, so
         // the shade a house casts into it blurs over a few paces and never goes dark: read at one
         // point, the bank went from sun-white to grey along the exact line of the shadow on the floor
         // and looked cut off there, worst where a gust ran down a street half in shade (reported
         // 2026-11-18). Four reads across 48 units, and a quarter of the light kept.
-        float shade=0;
-        [loop]for(int k=0;k<4;++k)shade+=WorldSunShadow(q+sun*shadowInfo.y+float3(kSoftTaps[k*3]*48,0));
-        shade=lerp(.25,1,shade*.25);
-        [branch]if(g.lit>.5){
-            // Lit as the snow under it (GustFloorLight), a little darker in its own shade (a short
-            // march toward the sun, its density times `shadow`, softened by the shade above) and a
-            // little brighter looking toward the sun.
-            float tau=0,ds=12/max(sun.z,.3);
-            [loop]for(int k=0;k<4;++k){float dk;tau+=GustVolumeAt(q+sun*ds*(k+.5),floorZ,g,false,dk);}
-            light=GustFloorLight(q,floorZ)*(lerp(.8,1,exp(-tau*ds*g.shadow)*lerp(.6,1,shade))+Phase(dot(ray,sun))*.25*shade);
-        }else{
-            // Unlit: spray in a storm, lit by the sky with a little of the sun.
-            light=sky*GroundFogSkyOpen(q)*1.1+sunLight*.35*shade;
+        float shade=1.;
+        [branch]if(shadowInfo.x>=.5){
+            float sSum=0;
+            [loop]for(int k=0;k<4;++k)sSum+=WorldSunShadow(q+s.sun*shadowInfo.y+float3(kSoftTaps[k*3]*48,0));
+            shade=lerp(.25,1,sSum*.25);
         }
-        float3 lit=albedo*light;
-        // The height fog in front of it, as for the ground fog.
-        [branch]if(CL_fogDensity>0&&CL_localFogRadius<=0){
-            float along=max(0,t-CL_fogStart);
-            [branch]if(CL_alyxFog>.5){
-                float hNorm=max(0,q.z-CL_fogBase)/max(CL_fogHeight,20.);
-                float nearFade=smoothstep(50.,250.,t);
-                float thick=CL_fogDensity*.00115*(depthRange.w>.5?.35:1.)*nearFade*exp(-pow(hNorm,1.35));
-                float seen=max(.18,exp(-thick*along));
-                float3 alyxLight=AlyxAmbient(ray,ambient)+SunColor()*FogPhase(dot(ray,sun),1.)*.22*CL_fogLightIntensity;
-                lit=lerp(alyxLight*fogColorDensity.rgb,lit,seen);
-            }else{
-                float thick=CL_fogDensity*.001*.5*(exp(-max(0,camera.z-CL_fogBase)/CL_fogHeight)+exp(-max(0,q.z-CL_fogBase)/CL_fogHeight));
-                lit=lerp((ambient+SunColor()*Phase(dot(ray,sun))*.25)*fogColorDensity.rgb,lit,exp(-thick*along));
-            }
-        }
+        float tau=0,ds=12/max(s.sun.z,.3);
+        [loop]for(int j=0;j<4;++j){float dk;tau+=GustVolumeAt(q+s.sun*ds*(j+.5),floorZ,g,false,dk);}
+)HLSL"
+R"HLSL(        float3 light=GustFloorLight(q,floorZ)*(lerp(.8,1,exp(-tau*ds*g.shadow)*lerp(.6,1,shade))+s.sunPhase*.25*shade);
+        lit=GustThroughFog(albedo*light,q,t,s);
+    }
+    return sigma;
+}
+void GustVolumeMarch(float3 ray,float distance,float jitter,float3 ambient,inout float3 color,inout float trans){
+    const float lookType=GustLookType();
+    [branch]if(CL_gusts<=0||lookType<=0||windFluidWindow.z<=0)return;
+    GustLook g=GustLookFor(lookType);
+    GustLight s=GustLightFor(ray,ambient,lookType);
+    float range=min(distance,3000),t=0;
+    [loop]for(int i=0;i<80&&t<range;++i){
+        float dt=GustStep(ray,t,g.top+g.lift);
+        if(dt<0)break;
+        dt=min(dt,range-t);
+        float3 q=camera.xyz+ray*(t+dt*jitter);
+        t+=dt;
+        float3 lit;float sigma=GustSampleAt(q,t,g,s,lit);
+        if(sigma<=0)continue;
+        float a=1-exp(-sigma*dt);
         color+=trans*a*lit;trans*=1-a;
         if(trans<.01)break;
     }
 }
-)HLSL"
-R"HLSL(
+
+// GUSTS OF RAIN are sheets of blown mist as tall as the houses, sweeping down the street with the gust
+// fronts: the view greys out as one passes and clears again. Each sheet leans the way the rain falls,
+// is torn into falling curtains by the billow noise, and is thickest near the ground. Extinction per
+// unit at q, and the light it sends back.
+float RainSheetAt(float3 q,float t,GustLight s,out float3 lit){
+    lit=0;
+    float sigma=0,region=PrecipitationRegion(q);
+    [branch]if(region>0){
+        float tall=max(CL_gustHeight,.1),over=max(q.z-GustFloor(q),0);
+        float height=lerp(exp(-over/(90*tall)),exp(-over/(420*tall)),.6)*(1-smoothstep(500,850,over/tall));
+        float4 air=WindAt(q);
+        float load=lerp(.12,1,GustAmount(air))*(1-saturate(air.w*2));
+        [branch]if(height*load>.002){
+            float2 d=GustAlong(),n=float2(-d.y,d.x);
+            float wind=length(weatherVelocity.xy),fall=max(-weatherVelocity.z,100);
+            // One drop's path keeps the same place in the pattern: that is what makes the sheet lean.
+            float along=dot(q.xy,d)+over*min(wind/fall,1.2)-climateClock.x*(220+1.5*wind),across=dot(q.xy,n);
+            float broad=gustNoise.SampleLevel(gustNoiseSampler,float3(along/1500,across/2300,(q.z+climateClock.x*fall*.3)/3600),0);
+            float torn=gustNoise.SampleLevel(gustNoiseSampler,float3(along/560,across/700,(q.z+climateClock.x*fall)/2400)+.37,0);
+            // Clear air between the sheets: with a softer cut the gusts were one even haze.
+            float sheet=smoothstep(.36,.68,broad*.7+torn*.3);
+            float open=max(PrecipitationOpenSky(q),CoverReach(q).x);
+            sigma=.0055*CL_gustDensity*s.show*load*height*max(lerp(1,sheet*1.7,CL_gustWisps),0)*region*open*(1-smoothstep(2400,3000,t));
+            [branch]if(sigma>0){
+                float shade=shadowInfo.x>=.5?lerp(.25,1,WorldSunShadow(q+s.sun*shadowInfo.y)):1;
+                float3 albedo=lerp(float3(.62,.64,.67),float3(.86,.88,.90),sheet)*s.tint;
+                lit=GustThroughFog(albedo*(s.sky*GroundFogSkyOpen(q)*1.1+s.sunLight*.35*shade),q,t,s);
+            }
+        }
+    }
+    return sigma;
+}
+// THE GUSTS IN FRONT OF EVERYTHING ELSE, WALKED ONCE A FRAME. A small grid over the view holds the light
+// and the share hidden from the eye out to each of its depths. The rain, the flakes, the splashes, the
+// veil and the pixels the fog volume has no match for read it (GustFroxelAt). Each used to walk through
+// the gusts itself, up to 80 steps, tens of thousands of times a frame. Depth k lies at 3000*((k+.5)/n)^2.
+Texture3D<float4> gustFroxels : register(t66);
+RWTexture3D<float4> gustFroxelsOut : register(u0);
+float GustFroxelDepth(uint k){float w=(k+.5)/GUST_FROXELS_Z;return 3000*w*w;}
+// Light (rgb) and the share hidden (a) between the eye and `distance`. Nothing when the grid is not bound.
+float4 GustFroxelAt(float2 pixel,float distance){
+    return gustFroxels.SampleLevel(windSampler,float3(pixel/dimensions.xy,sqrt(saturate(distance/3000))),0);
+}
+[numthreads(8,6,1)]
+void GustFroxelCS(uint3 id:SV_DispatchThreadID){
+    float2 pixel=(id.xy+.5)/float2(GUST_FROXELS_X,GUST_FROXELS_Y)*dimensions.xy;
+    float3 ray=normalize(World(pixel,camera.w>0?.00001:.99999)-camera.xyz);
+    const float lookType=GustLookType();
+    GustLight s=GustLightFor(ray,FogAmbient(),lookType);
+    float3 color=0,lit;float trans=1,t=0;uint k=0;
+    [branch]if(lookType==1){
+        [loop]for(;k<GUST_FROXELS_Z;++k){
+            float next=GustFroxelDepth(k),middle=(t+next)*.5;
+            float a=1-exp(-RainSheetAt(camera.xyz+ray*middle,middle,s,lit)*(next-t));
+            color+=trans*a*lit;trans*=1-a;t=next;
+            gustFroxelsOut[uint3(id.xy,k)]=float4(color,1-trans);
+        }
+    }else{
+        GustLook g=GustLookFor(lookType);
+        [loop]for(int i=0;i<96&&k<GUST_FROXELS_Z;++i){
+            float dt=GustStep(ray,t,g.top+g.lift);
+            if(dt<0)break;
+            float a=1-exp(-GustSampleAt(camera.xyz+ray*(t+dt*.5),t+dt,g,s,lit)*dt);
+            float3 colorNext=color+trans*a*lit;float transNext=trans*(1-a);
+            [loop]for(;k<GUST_FROXELS_Z&&GustFroxelDepth(k)<=t+dt;++k){
+                float part=saturate((GustFroxelDepth(k)-t)/dt);
+                gustFroxelsOut[uint3(id.xy,k)]=float4(lerp(color,colorNext,part),1-lerp(trans,transNext,part));
+            }
+            color=colorNext;trans=transNext;t+=dt;
+        }
+        [loop]for(;k<GUST_FROXELS_Z;++k)gustFroxelsOut[uint3(id.xy,k)]=float4(color,1-trans);
+    }
+}
+
 // How a march places its samples in each step. STILL: one offset per volume texel, fixed, for the
 // coarse sky march the blur smooths. BLENDED: the live march, jittered anew every frame and averaged
 // by VolumeTemporalPS. EXACT: a full-resolution pixel the coarse volume has no match for (a crack,
@@ -2304,6 +2602,14 @@ R"HLSL(
 // block and different for the next, so a thin layer seen through a crack came out as a row of
 // fogged and clear squares (the checkerboard reported 2026-11-17).
 static const int kMarchStill=0,kMarchBlended=1,kMarchExact=2;
+// The gusts along one ray of the fog volume. The low drift is walked here, for its fine detail; the rain
+// sheets are broad and soft, and an exact pixel is a sliver, so both take the shared grid.
+void GustVolume(float2 pixel,float3 ray,float distance,float jitter,float3 ambient,int sampling,inout float3 color,inout float trans){
+    [branch]if(sampling==kMarchExact||GustLookType()==1){
+        float4 seen=GustFroxelAt(pixel,distance);
+        color+=trans*seen.rgb;trans*=1-seen.a;
+    }else GustVolumeMarch(ray,distance,jitter,ambient,color,trans);
+}
 void MarchClouds(float d,float3 ray,float distance,int steps,float jitter,inout float3 color,inout float trans) {
     if(CL_clouds>0&&!IsSkyboxGeometry(d)&&abs(ray.z)>.0001) {
         float t0=(CL_cloudBase-camera.z)/ray.z,t1=(CL_cloudBase+CL_cloudDepth-camera.z)/ray.z;
@@ -2318,16 +2624,8 @@ void MarchClouds(float d,float3 ray,float distance,int steps,float jitter,inout 
             float lightLength=min(CL_cloudDepth/max(key.z,.15),CL_cloudDepth*3)/6;
             float absorption=.0035*(1+2*precipitation)*CL_clouds;
             float darkness=.2*(1-.75*precipitation);
-            // Sky light: the Environment sky's zenith and its horizon away from the sun (as the fogs
-            // take it), or the previous fixed colours over the map's own sky. Brighter toward the
-            // top of the layer (after HZD). Rain takes most of it away.
-            float3 skyLight=lerp(float3(.10,.14,.22),float3(.32,.39,.5),saturate(CL_sunElevation/30));
-            [branch]if(CL_sky>0){
-                float3 sun=TrueSunDirection();
-                float2 away=length(sun.xy)>1e-3?-normalize(sun.xy):float2(1,0);
-                skyLight=(SkyColor(float3(0,0,1))+SkyColor(normalize(float3(away,.2))))*.5;
-            }
-            skyLight*=1-.65*precipitation;
+            // Precomputed on CPU once per frame (replaces per-pixel SkyColor ray marches).
+            float3 skyLight=cloudSkyLight.rgb*(1-.65*precipitation);
             [loop] for(int k=0;k<steps;++k) {
                 float3 p=camera.xyz+ray*(enter+(k+jitter)*dt);
                 float density=CloudDensity(p,precipitation);
@@ -2349,8 +2647,143 @@ void MarchClouds(float d,float3 ray,float distance,int steps,float jitter,inout 
         }
     }
 }
+// The mean of exp(-max(0,z)/CL_fogHeight) along a straight line from height z0 to z1 over the fog base,
+// exactly: the integral is z below the base and H(1-exp(-z/H)) above it.
+float HeightFogMean(float z0,float z1) {
+    float dz=z1-z0;
+    if(abs(dz)<CL_fogHeight*.01)return exp(-max(0,(z0+z1)*.5)/CL_fogHeight);
+    float2 z=float2(z0,z1),above=CL_fogHeight*(1-exp(-max(0,z)/CL_fogHeight)),whole=min(z,0)+above;
+    return (whole.y-whole.x)/dz;
+}
+void StandardHeightFogMarch(float3 ray,float distance,int steps,float jitter,float3 ambient,inout float3 color,inout float trans) {
+    [branch]if(CL_fogDensity>0) {
+        float enter=min(distance,CL_fogStart),extent=min(distance,CL_fogStart+CL_fogRange);
+        float stepLength=max(0,extent-enter)/steps;
+        [branch]if(stepLength>1e-5){
+            float3 sunDir=SunDirection();
+            float3 sunCol=SunColor();
+            float volGain=CL_fogLightIntensity;
+            float sunPhase=Phase(dot(ray,sunDir))*.25;
+            float3 sunBase=sunCol*(sunPhase*volGain);
+            float invSunZ=1/max(sunDir.z,.08);
+            [loop] for(int j=0;j<steps;++j) {
+                float distHere=enter+(j+jitter)*stepLength;
+                float3 p=camera.xyz+ray*distHere;
+                float local=CL_localFogRadius>0?1-smoothstep(CL_localFogRadius*.65,CL_localFogRadius,length(p-float3(CL_fogX,CL_fogY,CL_fogZ))):1;
+                if(local<=0)continue;
+                float vary=CL_fogNoise>0?FogVariation(p):.5;
+                float height=exp(-max(0,p.z-CL_fogBase)/(CL_fogHeight*lerp(1,.4+1.2*vary,CL_fogNoise)));
+                float density=CL_fogDensity*.001*height*local*lerp(1,vary*2,CL_fogNoise);
+                if(density*stepLength<=1e-6)continue;
+                float visibility=CL_lightShafts>0?WorldSunShadow(p+sunDir*shadowInfo.y):1;
+                float selfShadow=FogSunTransmittance(density*CL_fogHeight*invSunZ);
+                float3 illumination=ambient+sunBase*(visibility*selfShadow);
+                [loop] for(int l=0;l<min((int)lighting.x,4);++l) {
+                    [loop]for(int sample=0;sample<StudioSamples(l);++sample){
+                        float3 dir;float atten=StudioAttenuation(l,sample,p,dir);
+                        if(CL_lightShafts>0&&atten>.001)atten*=WorldLightShadowSample(l,p,sample);
+                        illumination+=lightColorIntensity[l].rgb*lightColorIntensity[l].w*atten*Phase(dot(ray,dir))*volGain;
+                    }
+                }
+                [loop] for(int m=0;m<min((int)mapLampInfo.x,4);++m) {
+                    float4 at=mapLamps[m*4],shine=mapLamps[m*4+1],second=mapLamps[m*4+2],third=mapLamps[m*4+3];
+                    float3 delta=at.xyz-p;float d2=max(dot(delta,delta),1e-5),dist=sqrt(d2);float3 dir=delta/dist;
+                    float softR2=max(at.w,2500.);
+                    float bf=saturate(third.x+second.w*dist);bf=bf*bf*(3-2*bf)*at.w/(softR2+d2)*(third.z!=0?saturate(third.y+third.z*dot(second.xyz,dir)):1);
+                    float3 e=second.xyz-p;float sf=at.w/(softR2+dot(e,e))*smoothstep(0,.25,dot(third.xyz,-dir));
+                    float lp=Phase(dot(ray,dir))*.12;
+                    float3 lampScatter=shine.rgb*lerp(bf,sf,step(.5,shine.w))*lp*volGain;
+                    illumination+=lampScatter/(1.+lampScatter*0.35);
+                }
+                float a=1-exp(-density*stepLength);color+=trans*a*illumination*fogColorDensity.rgb;trans*=1-a;
+                if(trans<.01)break;
+            }
+        }
+)HLSL"
+R"HLSL(        // Continue the same medium beyond the detailed, lit interval. Disjoint intervals mean
+        // near fog is never applied twice. Height and color still come from the same controls.
+        [branch]if(CL_localFogRadius<=0 && distance>CL_fogStart+CL_fogRange) {
+            float enterFar=CL_fogStart+CL_fogRange;
+            float2 z=camera.z+ray.z*float2(enterFar,distance)-CL_fogBase;
+            float optical=CL_fogDensity*.001*(distance-enterFar)*HeightFogMean(z.x,z.y);
+            float a=1-exp(-optical);
+            // Lit like the near interval (unshadowed sun), so the two meet without a brightness step.
+            float3 farLight=ambient+SunColor()*Phase(dot(ray,SunDirection()))*.25*CL_fogLightIntensity;
+            color+=trans*a*farLight*fogColorDensity.rgb;trans*=1-a;
+        }
+    }
+}
+void AlyxHeightFogMarch(float3 ray,float distance,bool sky,int steps,float jitter,float3 ambient,inout float3 color,inout float trans) {
+    [branch]if(CL_fogDensity>0) {
+        float3 alyxAmb=AlyxAmbient(ray,ambient);
+        float enter=min(distance,CL_fogStart);
+        float extent=min(distance,CL_fogStart+max(800.,CL_fogRange));
+        float span=max(0.,extent-enter);
+        [branch]if(span>1e-4){
+            float fadeStart=max(50.,CL_fogStart);
+            float extScale=depthRange.w>.5?.55:1.;
+            float noiseAmt=max(CL_fogNoise,.55);
+            float3 sunDir=SunDirection();
+            float3 sunCol=SunColor();
+            float volGain=CL_fogLightIntensity;
+            float sunPhase=AlyxPhase(dot(ray,sunDir))*.32;
+            float3 sunBase=sunCol*(sunPhase*volGain);
+            float invSunZ=1/max(sunDir.z,.08);
+            float u0=0.;
+            [loop] for(int j=0;j<steps;++j) {
+                float u1=pow(float(j+1)/steps,1.35);
+                float distHere=enter+span*lerp(u0,u1,jitter);
+                float stepLength=span*(u1-u0);
+                u0=u1;
+                float nearFade=smoothstep(fadeStart,fadeStart+200.,distHere);
+                if(nearFade<=0)continue;
+                float3 p=camera.xyz+ray*distHere;
+                float local=CL_localFogRadius>0?1-smoothstep(CL_localFogRadius*.65,CL_localFogRadius,length(p-float3(CL_fogX,CL_fogY,CL_fogZ))):1;
+                if(local<=0)continue;
+                float vary=AlyxFogNoise(p);
+                float hNorm=max(0.,p.z-CL_fogBase)/max(CL_fogHeight*lerp(1.,.55+.95*vary,noiseAmt),20.);
+                float height=exp(-pow(hNorm,1.65));
+                float density=CL_fogDensity*.00125*extScale*nearFade*height*local*lerp(.55,vary*1.9,noiseAmt);
+                if(density*stepLength<=1e-6)continue;
+                float visibility=CL_lightShafts>0?WorldSunShadow(p+sunDir*shadowInfo.y):1;
+                float selfShadow=FogSunTransmittance(density*CL_fogHeight*invSunZ);
+                float3 illumination=alyxAmb+sunBase*(visibility*selfShadow);
+                [loop] for(int l=0;l<min((int)lighting.x,4);++l) {
+                    [loop]for(int sample=0;sample<StudioSamples(l);++sample){
+                        float3 dir;float atten=StudioAttenuation(l,sample,p,dir);
+                        if(CL_lightShafts>0&&atten>.001)atten*=WorldLightShadowSample(l,p,sample);
+                        illumination+=lightColorIntensity[l].rgb*lightColorIntensity[l].w*atten*AlyxPhase(dot(ray,dir))*volGain;
+                    }
+                }
+                [loop] for(int m=0;m<min((int)mapLampInfo.x,4);++m) {
+                    float4 at=mapLamps[m*4],shine=mapLamps[m*4+1],second=mapLamps[m*4+2],third=mapLamps[m*4+3];
+                    float3 delta=at.xyz-p;float d2=max(dot(delta,delta),1e-5),dist=sqrt(d2);float3 dir=delta/dist;
+                    float softR2=max(at.w,2500.);
+                    float bf=saturate(third.x+second.w*dist);bf=bf*bf*(3-2*bf)*at.w/(softR2+d2)*(third.z!=0?saturate(third.y+third.z*dot(second.xyz,dir)):1);
+                    float3 e=second.xyz-p;float sf=at.w/(softR2+dot(e,e))*smoothstep(0,.25,dot(third.xyz,-dir));
+                    float lp=AlyxPhase(dot(ray,dir))*.20;
+                    float3 lampScatter=shine.rgb*lerp(bf,sf,step(.5,shine.w))*lp*volGain;
+                    illumination+=lampScatter/(1.+lampScatter*0.35);
+                }
+                float a=1-exp(-density*stepLength);color+=trans*a*illumination*fogColorDensity.rgb;trans*=1-a;
+                if(trans<.01)break;
+            }
+        }
+        [branch]if(CL_localFogRadius<=0 && distance>CL_fogStart+max(800.,CL_fogRange)) {
+            float enterFar=CL_fogStart+max(800.,CL_fogRange),dt=(distance-enterFar)/8,optical=0;
+            float extScale=depthRange.w>.5?.55:1.;
+            [loop]for(int f=0;f<8;++f) {
+                float3 p=camera.xyz+ray*(enterFar+(f+.5)*dt);
+                float hNorm=max(0.,p.z-CL_fogBase)/max(CL_fogHeight,20.);
+                optical+=CL_fogDensity*.00125*extScale*exp(-pow(hNorm,1.65))*dt;
+            }
+            float a=min(1-exp(-optical),sky?.88:.78);
+            float3 farLight=alyxAmb+SunColor()*AlyxPhase(dot(ray,SunDirection()))*.24*CL_fogLightIntensity;
+            color+=trans*a*farLight*fogColorDensity.rgb;trans*=1-a;
+        }
+    }
+}
 float4 VolumeAt(float2 pixel,float d,int sampling=0) {
-    bool sky=IsSky(d);
     float3 farPoint=World(pixel,camera.w>0?.00001:.99999);
     float3 ray=normalize(farPoint-camera.xyz);
     float distance=FogDistance(pixel,d);
@@ -2359,66 +2792,12 @@ float4 VolumeAt(float2 pixel,float d,int sampling=0) {
     float jitter=sampling==kMarchExact?.5:frac(InterleavedGradient(floor(pixel*volumeDimensions.xy/dimensions.xy))+(sampling==kMarchBlended?temporalInfo.y:0));
     float3 ambient=(CL_fogDensity>0||CL_groundFog>0||CL_gusts>0)?FogAmbient():0;
     GroundFogMarch(ray,distance,jitter,ambient,color,trans);
-    GustVolumeMarch(ray,distance,jitter,ambient,color,trans);
-    if(CL_fogDensity>0) {
-        float enter=min(distance,CL_fogStart),extent=min(distance,CL_fogStart+CL_fogRange);
-        float stepLength=max(0,extent-enter)/steps;
-        [loop] for(int j=0;j<steps;++j) {
-            float distHere=enter+(j+jitter)*stepLength;
-            float3 p=camera.xyz+ray*distHere;
-            // Global until placed, same contract as the coatings: radius 0 fogs the map, a placed
-            // radius confines it to that volume and leaves it there when the camera moves on.
-            float local=CL_localFogRadius>0?1-smoothstep(CL_localFogRadius*.65,CL_localFogRadius,length(p-float3(CL_fogX,CL_fogY,CL_fogZ))):1;
-            // Variation thins and thickens the fog and raises and lowers its top, so banks roll.
-            float vary=CL_fogNoise>0?FogVariation(p):.5;
-            float height=exp(-max(0,p.z-CL_fogBase)/(CL_fogHeight*lerp(1,.4+1.2*vary,CL_fogNoise)));
-            float density=CL_fogDensity*.001*height*local*lerp(1,vary*2,CL_fogNoise);
-            float visibility=CL_lightShafts>0?WorldSunShadow(p+SunDirection()*shadowInfo.y):1;
-            // Exponential fog integrates toward the sun in closed form: density here times the scale
-            // height over the sun's height, so deep, thick fog is lit by the sky more than the sun.
-            float selfShadow=FogSunTransmittance(density*CL_fogHeight/max(SunDirection().z,.08));
-            float volGain=CL_fogLightIntensity;
-            float sunPhase=Phase(dot(ray,SunDirection()))*.25;
-            float3 illumination=ambient+SunColor()*sunPhase*visibility*selfShadow*volGain;
-            [loop] for(int l=0;l<min((int)lighting.x,4);++l) {
-                [loop]for(int sample=0;sample<StudioSamples(l);++sample){
-                    float3 dir;float atten=StudioAttenuation(l,sample,p,dir);
-                    if(CL_lightShafts>0&&atten>.001)atten*=WorldLightShadowSample(l,p,sample);
-                    illumination+=lightColorIntensity[l].rgb*lightColorIntensity[l].w*atten*Phase(dot(ray,dir))*volGain;
-                }
-            }
-            [loop] for(int m=0;m<min((int)mapLampInfo.x,4);++m) {
-                float4 at=mapLamps[m*4],shine=mapLamps[m*4+1],second=mapLamps[m*4+2],third=mapLamps[m*4+3];
-                float3 delta=at.xyz-p;float d2=max(dot(delta,delta),1e-5),dist=sqrt(d2);float3 dir=delta/dist;
-                float softR2=max(at.w,2500.);
-                float bf=saturate(third.x+second.w*dist);bf=bf*bf*(3-2*bf)*at.w/(softR2+d2)*(third.z!=0?saturate(third.y+third.z*dot(second.xyz,dir)):1);
-                float3 e=second.xyz-p;float sf=at.w/(softR2+dot(e,e))*smoothstep(0,.25,dot(third.xyz,-dir));
-                float lp=Phase(dot(ray,dir))*.12;
-                float3 lampScatter=shine.rgb*lerp(bf,sf,step(.5,shine.w))*lp*volGain;
-                illumination+=lampScatter/(1.+lampScatter*0.35);
-            }
-            float a=1-exp(-density*stepLength);color+=trans*a*illumination*fogColorDensity.rgb;trans*=1-a;
-            if(trans<.01)break;
-        }
-    }
-    // Continue the same medium beyond the detailed, lit interval. Disjoint intervals mean
-    // near fog is never applied twice. Height and color still come from the same controls.
-    if(CL_fogDensity>0 && CL_localFogRadius<=0 && distance>CL_fogStart+CL_fogRange) {
-        float enter=CL_fogStart+CL_fogRange,dt=(distance-enter)/8,optical=0;
-        [unroll]for(int f=0;f<8;++f) {
-            float3 p=camera.xyz+ray*(enter+(f+.5)*dt);
-            optical+=CL_fogDensity*.001*exp(-max(0,p.z-CL_fogBase)/CL_fogHeight)*dt;
-        }
-        float a=1-exp(-optical);
-        // Lit like the near interval (unshadowed sun), so the two meet without a brightness step.
-        float3 farLight=ambient+SunColor()*Phase(dot(ray,SunDirection()))*.25*CL_fogLightIntensity;
-        color+=trans*a*farLight*fogColorDensity.rgb;trans*=1-a;
-    }
+    GustVolume(pixel,ray,distance,jitter,ambient,sampling,color,trans);
+    StandardHeightFogMarch(ray,distance,steps,jitter,ambient,color,trans);
     MarchClouds(d,ray,distance,steps,jitter,color,trans);
     return float4(color,trans);
 }
-)HLSL"
-R"HLSL(
+
 // Dedicated 1:1 Half-Life: Alyx volumetric froxel shader (calibrated against live `a3_c17_processing_plant`:
 // exponential Z slice spacing, crisp 50..250 foreground fade-in, counter-drifting 3D air noise, and
 // dual-lobe Henyey-Greenstein forward scattering + sky irradiance).
@@ -2431,65 +2810,8 @@ float4 AlyxVolumeAt(float2 pixel,float d,int sampling=0) {
     float jitter=sampling==kMarchExact?.5:frac(InterleavedGradient(floor(pixel*volumeDimensions.xy/dimensions.xy))+(sampling==kMarchBlended?temporalInfo.y:0));
     float3 ambient=(CL_fogDensity>0||CL_groundFog>0||CL_gusts>0)?FogAmbient():0;
     GroundFogMarch(ray,distance,jitter,ambient,color,trans);
-    GustVolumeMarch(ray,distance,jitter,ambient,color,trans);
-    float3 alyxAmb=AlyxAmbient(ray,ambient);
-    if(CL_fogDensity>0) {
-        float enter=min(distance,CL_fogStart);
-        float extent=min(distance,CL_fogStart+max(800.,CL_fogRange));
-        float span=max(0.,extent-enter);
-        float fadeStart=max(50.,CL_fogStart);
-        float extScale=depthRange.w>.5?.55:1.;
-        [loop] for(int j=0;j<steps;++j) {
-            float u0=pow(float(j)/steps,1.35);
-            float u1=pow(float(j+1)/steps,1.35);
-            float distHere=enter+span*lerp(u0,u1,jitter);
-            float stepLength=span*(u1-u0);
-            float3 p=camera.xyz+ray*distHere;
-            float local=CL_localFogRadius>0?1-smoothstep(CL_localFogRadius*.65,CL_localFogRadius,length(p-float3(CL_fogX,CL_fogY,CL_fogZ))):1;
-            float noiseAmt=max(CL_fogNoise,.55);
-            float vary=AlyxFogNoise(p);
-            float nearFade=smoothstep(fadeStart,fadeStart+200.,distHere);
-            float hNorm=max(0.,p.z-CL_fogBase)/max(CL_fogHeight*lerp(1.,.55+.95*vary,noiseAmt),20.);
-            float height=exp(-pow(hNorm,1.65));
-            float density=CL_fogDensity*.00125*extScale*nearFade*height*local*lerp(.55,vary*1.9,noiseAmt);
-            float visibility=CL_lightShafts>0?WorldSunShadow(p+SunDirection()*shadowInfo.y):1;
-            float selfShadow=FogSunTransmittance(density*CL_fogHeight/max(SunDirection().z,.08));
-            float volGain=CL_fogLightIntensity;
-            float sunPhase=AlyxPhase(dot(ray,SunDirection()))*.32;
-            float3 illumination=alyxAmb+SunColor()*sunPhase*visibility*selfShadow*volGain;
-            [loop] for(int l=0;l<min((int)lighting.x,4);++l) {
-                [loop]for(int sample=0;sample<StudioSamples(l);++sample){
-                    float3 dir;float atten=StudioAttenuation(l,sample,p,dir);
-                    if(CL_lightShafts>0&&atten>.001)atten*=WorldLightShadowSample(l,p,sample);
-                    illumination+=lightColorIntensity[l].rgb*lightColorIntensity[l].w*atten*AlyxPhase(dot(ray,dir))*volGain;
-                }
-            }
-            [loop] for(int m=0;m<min((int)mapLampInfo.x,4);++m) {
-                float4 at=mapLamps[m*4],shine=mapLamps[m*4+1],second=mapLamps[m*4+2],third=mapLamps[m*4+3];
-                float3 delta=at.xyz-p;float d2=max(dot(delta,delta),1e-5),dist=sqrt(d2);float3 dir=delta/dist;
-                float softR2=max(at.w,2500.);
-                float bf=saturate(third.x+second.w*dist);bf=bf*bf*(3-2*bf)*at.w/(softR2+d2)*(third.z!=0?saturate(third.y+third.z*dot(second.xyz,dir)):1);
-                float3 e=second.xyz-p;float sf=at.w/(softR2+dot(e,e))*smoothstep(0,.25,dot(third.xyz,-dir));
-                float lp=AlyxPhase(dot(ray,dir))*.20;
-                float3 lampScatter=shine.rgb*lerp(bf,sf,step(.5,shine.w))*lp*volGain;
-                illumination+=lampScatter/(1.+lampScatter*0.35);
-            }
-            float a=1-exp(-density*stepLength);color+=trans*a*illumination*fogColorDensity.rgb;trans*=1-a;
-            if(trans<.01)break;
-        }
-    }
-    if(CL_fogDensity>0 && CL_localFogRadius<=0 && distance>CL_fogStart+max(800.,CL_fogRange)) {
-        float enter=CL_fogStart+max(800.,CL_fogRange),dt=(distance-enter)/8,optical=0;
-        float extScale=depthRange.w>.5?.55:1.;
-        [unroll]for(int f=0;f<8;++f) {
-            float3 p=camera.xyz+ray*(enter+(f+.5)*dt);
-            float hNorm=max(0.,p.z-CL_fogBase)/max(CL_fogHeight,20.);
-            optical+=CL_fogDensity*.00125*extScale*exp(-pow(hNorm,1.65))*dt;
-        }
-        float a=min(1-exp(-optical),sky?.88:.78);
-        float3 farLight=alyxAmb+SunColor()*AlyxPhase(dot(ray,SunDirection()))*.24*CL_fogLightIntensity;
-        color+=trans*a*farLight*fogColorDensity.rgb;trans*=1-a;
-    }
+    GustVolume(pixel,ray,distance,jitter,ambient,sampling,color,trans);
+    AlyxHeightFogMarch(ray,distance,sky,steps,jitter,ambient,color,trans);
     MarchClouds(d,ray,distance,steps,jitter,color,trans);
     return float4(color,trans);
 }
@@ -2546,25 +2868,25 @@ float4 VolumeTemporalPS(Screen i):SV_Target{
 float4 SkyVolumePS(Screen i):SV_Target {
     float2 p=i.position.xy*dimensions.xy/volumeDimensions.xy;float d=ReadDepth(p);
     [branch]if(IsSky(d))return volumeTexture.Load(int3(int2(i.position.xy),0));
-    bool sky=IsSky(d);
 #if COLOR_MS
+    bool sky=false;
     uint w,h,n;sourceColor.GetDimensions(w,h,n);
     [loop]for(uint sample=0;sample<n&&!sky;++sample)sky=IsSky(ReadCombinedSample(p,sample));
-#endif
     // Keep minority sky coverage in the same filtered cache as open sky. A closest-depth
     // cache alone forces those samples through an unfiltered, differently jittered march.
     [branch]if(sky)return VolumeAt(p,camera.w>0?0:1);
+#endif
     return float4(0,0,0,-1);
 }
 float4 AlyxSkyVolumePS(Screen i):SV_Target {
     float2 p=i.position.xy*dimensions.xy/volumeDimensions.xy;float d=ReadDepth(p);
     [branch]if(IsSky(d))return volumeTexture.Load(int3(int2(i.position.xy),0));
-    bool sky=IsSky(d);
 #if COLOR_MS
+    bool sky=false;
     uint w,h,n;sourceColor.GetDimensions(w,h,n);
     [loop]for(uint sample=0;sample<n&&!sky;++sample)sky=IsSky(ReadCombinedSample(p,sample));
-#endif
     [branch]if(sky)return AlyxVolumeAt(p,camera.w>0?0:1);
+#endif
     return float4(0,0,0,-1);
 }
 // 5x5 depth-aware Gaussian over the marched volume, at volume resolution. Taps across a depth edge
@@ -2576,7 +2898,8 @@ VolumeOutput VolumeBlurPS(Screen i) {
     [unroll]for(int y=-2;y<=2;++y)[unroll]for(int x=-2;x<=2;++x){
         int2 t=clamp(q+int2(x,y),int2(0,0),size-1);
         float2 neighbour=VolumeGeometry(t);
-        float weight=exp(-(x*x+y*y)/4.5);
+)HLSL"
+R"HLSL(        float weight=exp(-(x*x+y*y)/4.5);
         float4 skyValue=skyVolumeTexture.Load(int3(t,0));
         if(skyValue.a>=0){skySum+=skyValue*weight;skyWeights+=weight;}
         weight*=(neighbour.y>0)==sky?exp(-abs(neighbour.x-centre)/max(8,centre*.03)):0;
@@ -2612,8 +2935,7 @@ float GroundFogDepthAlong(float3 dir,float reach){
     }
     return tau*dt;
 }
-)HLSL"
-R"HLSL(
+
 // MSAA cost split, as for the atmosphere pass (AtmospherePS): the fog and cloud composite shaded
 // every sample of every pixel. With shadowDebug.z set, CompositePixelPS shades the pixels whose
 // samples lie on one surface once, and CompositePS keeps per-sample shading for the edge pixels.
@@ -2715,61 +3037,17 @@ float4 CoarseVolume(float2 p,float d,float distance,out float weights) {
         float4 value;
         if(sky){value=skyVolumeTexture.Load(int3(q,0));weight*=value.a>=0?1:0;}
         else {value=volumeTexture.Load(int3(q,0));
-            weight*=!ss?exp(-abs(dist-distance)/max(8,distance*.02)):0;}
+            // Fog that went solid in front of the texel's surface hides everything behind that surface
+            // too, so a pixel farther off sees the same fog, whatever its own depth. Walked by itself,
+            // grass under solid fog came out as blocky specks at the edge of a lit patch.
+            float solid=dist<distance?1-smoothstep(.01,.03,value.a):0;
+            weight*=!ss?lerp(exp(-abs(dist-distance)/max(8,distance*.02)),1,solid):0;}
         sum+=value*weight;weights+=weight;
     }
     return sum;
 }
-float4 CompositeAt(float2 p,uint sample,float d,float3 color,bool alyx) {
+float4 CompositeFinish(float2 p,uint sample,float d,bool sky,float distance,float3 color,float smoke,float4 volume) {
     float2 uv=p/dimensions.xy;
-    bool sky=IsSky(d);
-    float distance=FogDistance(p,d);
-    float weights;float4 sum=CoarseVolume(p,d,distance,weights);
-    // A minority MSAA sample can have no representative in the coarse depth image.
-    // Integrate that sample directly; never leave unclouded sky holes around a dark silhouette.
-    // HLSL's conditional operator evaluates both operands. Keep the full raymarch
-    // behind a real branch: it is needed only for unmatched depth/MSAA edges,
-    // not for every sample of every full-resolution pixel.
-    float4 volume;
-    // (When the coarse texels that match this pixel's depth weigh next to nothing, their value is one
-    // far corner's, and along the outline of anything close, a barrel a pace away, the fog was drawn
-    // in the coarse image's squares. Those pixels are walked exactly as well.)
-    bool exact=weights<=.2;
-    volume=exact?float4(0,0,0,1):sum/weights;
-    // FOG BEHIND A SMOKE. Where a CS2 smoke covers the pixel, only the fog BETWEEN the camera and
-    // the smoke may show; the fog integrated past it (a deep doorway behind the cloud) used to be
-    // painted over the smoke. That share is re-integrated up to where the smoke starts; with no
-    // placed smokes to measure against, the covered share gets no added fog at all.
-    // Only the share of the coverage that is a placed smoke the ray passes through: glass, flames
-    // and leaf cards in the same OIT buffer keep the full fog of the surface behind them.
-    float smoke=SmokeCover(p);
-    float frontDepth=0;int frontKind=0;   // in front of the smoke: 0 clear air, 1 the surface's fog, 2 walked
-    [branch] if(smoke>0) {
-        float3 farPoint=World(p,sky?(camera.w>0?.00001:.99999):d);
-        float3 dir=normalize(farPoint-camera.xyz);
-        float entry;
-        smoke*=SmokeRayShare(dir,distance,entry);
-        if(entry>=distance) frontKind=1;   // the smoke starts beyond the surface
-        else if(entry>1) {
-            float4 clip=mul(viewProjection,float4(camera.xyz+dir*entry,1));
-            frontDepth=clip.z/clip.w;frontKind=2;
-        }
-    }
-    // The exact walks, this pixel's own (walk 0, when no coarse texel matched its depth) and the one
-    // up to the smoke (walk 1), share one call in a loop, so the shader carries the long march once.
-    float4 front=float4(0,0,0,1);
-    [loop]for(uint walk=exact?0u:1u;walk<(smoke>0&&frontKind==2?2u:1u);++walk){
-        // This pixel's own walk is usually waiting in the shared list (ExactListPS); only a sample
-        // the list has no walk for (a third depth in one pixel, a full list) walks here.
-        bool listed=false;float4 walked=0;
-        [branch]if(!walk)listed=ExactShared(p,distance,walked);
-        [branch]if(!listed)walked=alyx?AlyxVolumeAt(p,walk?frontDepth:d,kMarchExact):VolumeAt(p,walk?frontDepth:d,kMarchExact);
-        if(walk)front=walked;else volume=walked;
-    }
-    [branch] if(smoke>0) {
-        if(frontKind==1) front=volume;
-        volume=lerp(volume,front,smoke);
-    }
     // EFFECTS IN THE FOG. A particle has no depth, so the fog above was measured to the surface behind
     // it. Only the fog between the camera and the effect belongs over it: all of it for a fire far down
     // a fog bank, which sinks in smoothly, hardly any for a close explosion cloud. So a cloud across a
@@ -2812,6 +3090,59 @@ float4 CompositeAt(float2 p,uint sample,float d,float3 color,bool alyx) {
     // Distant 3D-skybox buildings live in the leftover depth range; VolumeAt gives them the medium
     // out to kSkyboxFogDistance, so they sink into the fog with the sky behind them.
     return float4(color*volume.a+volume.rgb,1);
+}
+float4 CompositeAt(float2 p,uint sample,float d,float3 color,bool alyx) {
+    float2 uv=p/dimensions.xy;
+    bool sky=IsSky(d);
+    float distance=FogDistance(p,d);
+    float weights;float4 sum=CoarseVolume(p,d,distance,weights);
+    // A minority MSAA sample can have no representative in the coarse depth image.
+    // Integrate that sample directly; never leave unclouded sky holes around a dark silhouette.
+    // HLSL's conditional operator evaluates both operands. Keep the full raymarch
+    // behind a real branch: it is needed only for unmatched depth/MSAA edges,
+    // not for every sample of every full-resolution pixel.
+    float4 volume;
+    // (When the coarse texels that match this pixel's depth weigh next to nothing, their value is one
+    // far corner's, and along the outline of anything close, a barrel a pace away, the fog was drawn
+    // in the coarse image's squares. Those pixels are walked exactly as well.)
+    bool exact=weights<=.2;
+)HLSL"
+R"HLSL(    volume=exact?float4(0,0,0,1):sum/weights;
+    // FOG BEHIND A SMOKE. Where a CS2 smoke covers the pixel, only the fog BETWEEN the camera and
+    // the smoke may show; the fog integrated past it (a deep doorway behind the cloud) used to be
+    // painted over the smoke. That share is re-integrated up to where the smoke starts; with no
+    // placed smokes to measure against, the covered share gets no added fog at all.
+    // Only the share of the coverage that is a placed smoke the ray passes through: glass, flames
+    // and leaf cards in the same OIT buffer keep the full fog of the surface behind them.
+    float smoke=SmokeCover(p);
+    float frontDepth=0;int frontKind=0;   // in front of the smoke: 0 clear air, 1 the surface's fog, 2 walked
+    [branch] if(smoke>0) {
+        float3 farPoint=World(p,sky?(camera.w>0?.00001:.99999):d);
+        float3 dir=normalize(farPoint-camera.xyz);
+        float entry;
+        smoke*=SmokeRayShare(dir,distance,entry);
+        if(entry>=distance) frontKind=1;   // the smoke starts beyond the surface
+        else if(entry>1) {
+            float4 clip=mul(viewProjection,float4(camera.xyz+dir*entry,1));
+            frontDepth=clip.z/clip.w;frontKind=2;
+        }
+    }
+    // The exact walks, this pixel's own (walk 0, when no coarse texel matched its depth) and the one
+    // up to the smoke (walk 1), share one call in a loop, so the shader carries the long march once.
+    float4 front=float4(0,0,0,1);
+    [loop]for(uint walk=exact?0u:1u;walk<(smoke>0&&frontKind==2?2u:1u);++walk){
+        // This pixel's own walk is usually waiting in the shared list (ExactListPS); only a sample
+        // the list has no walk for (a third depth in one pixel, a full list) walks here.
+        bool listed=false;float4 walked=0;
+        [branch]if(!walk)listed=ExactShared(p,distance,walked);
+        [branch]if(!listed)walked=alyx?AlyxVolumeAt(p,walk?frontDepth:d,kMarchExact):VolumeAt(p,walk?frontDepth:d,kMarchExact);
+        if(walk)front=walked;else volume=walked;
+    }
+    [branch] if(smoke>0) {
+        if(frontKind==1) front=volume;
+        volume=lerp(volume,front,smoke);
+    }
+    return CompositeFinish(p,sample,d,sky,distance,color,smoke,volume);
 }
 // The list (see ExactShared): every sample the composite will shade, through the same coarse test.
 // Samples at one depth share a walk; a third depth in the pixel walks inside the composite.
@@ -2865,11 +3196,308 @@ float4 AlyxExactWalkPS(Screen i):SV_Target {
     }
     return v;
 }
-float4 BlitPS(Screen i,uint sampleIndex:SV_SampleIndex):SV_Target {
-    float2 p=i.position.xy,uv=p/dimensions.xy;float3 color=ReadColor(p,sampleIndex);
+
+// SPLIT-LAYER VOLUMETRIC PASSES (Tier-B hardware underBlend):
+//   SrcBlend=DEST_ALPHA, DestBlend=ONE, SrcBlendAlpha=ZERO, DestBlendAlpha=SRC_ALPHA.
+// temporalInfo.w selects volumeMode:
+//   0 = coarse volume (volumeDimensions, reads volumeGeometryTexture)
+//   1 = minority MSAA sky volume (volumeDimensions, marches only g.y < -1.5 after SkyVolumeCopyPS)
+//   2 = packed exact walks (ExactWalkVS viewport, reads packed exactEntries[at] = (asuint(p.x), asuint(p.y), asuint(d), 0))
+// volumeGeometryTexture.y encoding (all existing readers test g.y > 0 for open sky):
+//   +1 = open sky, 0 = normal surface, -1 = 3D skybox, -2 = normal surface + minority sky, -3 = 3D skybox + minority sky.
+float2 VolumeGeometryPS(Screen i):SV_Target {
+    float2 p=i.position.xy*dimensions.xy/volumeDimensions.xy;
+    float d=ReadDepth(p);
+    float flag=IsSky(d)?1:(IsSkyboxGeometry(d)?-1:0);
+#if COLOR_MS
+    if(!IsSky(d)){
+        bool minoritySky=false;
+        uint w,h,n;sourceColor.GetDimensions(w,h,n);
+        [loop]for(uint sample=0;sample<n&&!minoritySky;++sample)minoritySky=IsSky(ReadCombinedSample(p,sample));
+        if(minoritySky)flag=IsSkyboxGeometry(d)?-3:-2;
+    }
+#endif
+    return float2(FogDistance(p,d),flag);
+}
+float4 SkyVolumeCopyPS(Screen i):SV_Target {
+    int2 q=int2(i.position.xy);
+    float2 g=volumeGeometryTexture.Load(int3(q,0));
+    [branch]if(g.y>.5)return volumeTexture.Load(int3(q,0));
+    return g.y<-1.5?float4(0,0,0,1):float4(0,0,0,-1);
+}
+struct VolumeRay {
+    float2 pixel;
+    float3 ray;
+    float distance;
+    float jitter;
+    int sampling;
+    bool sky;
+    bool skybox;
+    bool active;
+};
+VolumeRay ReadVolumeRay(float2 fragPos) {
+    VolumeRay r;
+    r.pixel=0;r.ray=float3(0,0,1);r.distance=0;r.jitter=.5;r.sampling=kMarchBlended;
+    r.sky=false;r.skybox=false;r.active=true;
+    int mode=(int)round(temporalInfo.w);
+    [branch]if(mode>=2){
+        uint at=uint(fragPos.y)*kExactWalkWidth+uint(fragPos.x);
+        if(at>=min(exactCount[0],kExactWalkCapacity)){
+            r.active=false;
+        }else{
+            uint4 e=exactEntries[at];
+            r.pixel=float2(asfloat(e.x),asfloat(e.y));
+            float d=asfloat(e.z);
+            r.sky=IsSky(d);
+            r.skybox=IsSkyboxGeometry(d);
+            r.distance=FogDistance(r.pixel,d);
+            r.ray=normalize(World(r.pixel,camera.w>0?.00001:.99999)-camera.xyz);
+            r.sampling=kMarchExact;
+            r.jitter=.5;
+        }
+    }else{
+        float2 g=volumeGeometryTexture.Load(int3(int2(fragPos),0));
+        r.pixel=fragPos*dimensions.xy/volumeDimensions.xy;
+        r.ray=normalize(World(r.pixel,camera.w>0?.00001:.99999)-camera.xyz);
+        if(mode==1){
+            if(g.y>-1.5){
+                r.active=false;
+            }else{
+                r.sky=true;r.skybox=false;r.distance=24000;
+                r.sampling=kMarchStill;
+                r.jitter=frac(InterleavedGradient(floor(fragPos)));
+            }
+        }else{
+            r.distance=g.x;
+            r.sky=g.y>.5;
+            r.skybox=(g.y<-.5&&g.y>-1.5)||(g.y<-2.5);
+            r.sampling=kMarchBlended;
+            r.jitter=frac(InterleavedGradient(floor(fragPos))+temporalInfo.y);
+        }
+    }
+    return r;
+}
+float4 VolumeGroundFogPS(Screen i):SV_Target {
+    VolumeRay r=ReadVolumeRay(i.position.xy);
+    if(!r.active)discard;
+    float3 color=0;float trans=1;
+    GroundFogMarch(r.ray,r.distance,r.jitter,FogAmbient(),color,trans);
+    return float4(color,trans);
+}
+float4 VolumeGustPS(Screen i):SV_Target {
+    VolumeRay r=ReadVolumeRay(i.position.xy);
+    if(!r.active||r.sampling==kMarchExact)discard;
+    float3 color=0;float trans=1;
+    GustVolume(r.pixel,r.ray,r.distance,r.jitter,FogAmbient(),r.sampling,color,trans);
+    return float4(color,trans);
+}
+float4 VolumeGustFroxelPS(Screen i):SV_Target {
+    VolumeRay r=ReadVolumeRay(i.position.xy);
+    if(!r.active)discard;
+    float4 seen=GustFroxelAt(r.pixel,r.distance);
+    return float4(seen.rgb,1-seen.a);
+}
+float4 VolumeHeightFogPS(Screen i):SV_Target {
+    VolumeRay r=ReadVolumeRay(i.position.xy);
+    if(!r.active)discard;
+    float3 color=0;float trans=1;
+    StandardHeightFogMarch(r.ray,r.distance,(int)volumeDimensions.z,r.jitter,FogAmbient(),color,trans);
+    return float4(color,trans);
+}
+float4 AlyxVolumeHeightFogPS(Screen i):SV_Target {
+    VolumeRay r=ReadVolumeRay(i.position.xy);
+    if(!r.active)discard;
+    float3 color=0;float trans=1;
+    AlyxHeightFogMarch(r.ray,r.distance,r.sky,(int)volumeDimensions.z,r.jitter,FogAmbient(),color,trans);
+    return float4(color,trans);
+}
+float4 VolumeCloudsPS(Screen i):SV_Target {
+    VolumeRay r=ReadVolumeRay(i.position.xy);
+    if(!r.active)discard;
+    float3 color=0;float trans=1;
+    float d=r.skybox?(camera.w>0?1e-6:.999995):SkyDepth();
+    MarchClouds(d,r.ray,r.distance,(int)volumeDimensions.z,r.jitter,color,trans);
+    return float4(color,trans);
+}
+
+// EXTENDED EXACT WALK LIST + ZERO-MARCH COMPOSITE (Tier-B):
+// Packs exactEntriesOut[at] = uint4(asuint(p.x), asuint(p.y), asuint(d), 0) directly so the
+// split-layer Volume*PS passes in mode 2 need neither DEPTH_MS nor COLOR_MS.
+// exactIndex layout per pixel (R32G32B32A32_UINT):
+//   x = walk0 index+1 (0 = none), y = walk1 index+1 (0 = none),
+//   z = f32tof16(dist0) | (f32tof16(dist1) << 16),
+//   w = smoke frontDepth walk index+1 (0 = none).
+uint4 ExactListV2PS(Screen i):SV_Target {
+    uint n=1;
+#if COLOR_MS
+    uint w,h;sourceColor.GetDimensions(w,h,n);
+    if(shadowDebug.z>.5&&!CachedAtmosphereEdge(SamplePixel(i.position.xy,0)))n=1;
+#endif
+    uint4 o=0;
+    float d0=0,d1=0,maxDist=0;
+    float2 p0=SamplePixel(i.position.xy,0);
+    float depth0=0;
+    [loop]for(uint s=0;s<n;++s){
+        float2 p=SamplePixel(i.position.xy,s);
+        float d=ReadCombinedSample(p,s);
+        if(s==0)depth0=d;
+        float distance=FogDistance(p,d),weights;
+        maxDist=max(maxDist,distance);
+        CoarseVolume(p,d,distance,weights);
+        bool known=(o.x&&ExactSameDepth(distance,d0))||(o.y&&ExactSameDepth(distance,d1));
+        [branch]if(weights<=.2&&!known&&!o.y){
+            uint at=exactEntriesOut.IncrementCounter();
+            [branch]if(at<kExactWalkCapacity){
+                exactEntriesOut[at]=uint4(asuint(p.x),asuint(p.y),asuint(d),0);
+                if(o.x){o.y=at+1;d1=distance;}else{o.x=at+1;d0=distance;}
+            }
+        }
+    }
+#if DEPTH_MS && !COLOR_MS
+    [branch]if(!IsSky(depth0)&&EdgeSkyShare(p0)>0){
+        float skyDist=24000,weightsSky;
+        maxDist=max(maxDist,skyDist);
+        CoarseVolume(p0,SkyDepth(),skyDist,weightsSky);
+        bool known=(o.x&&ExactSameDepth(skyDist,d0))||(o.y&&ExactSameDepth(skyDist,d1));
+        [branch]if(weightsSky<=.2&&!known&&!o.y){
+            uint at=exactEntriesOut.IncrementCounter();
+            [branch]if(at<kExactWalkCapacity){
+                exactEntriesOut[at]=uint4(asuint(p0.x),asuint(p0.y),asuint(SkyDepth()),0);
+                if(o.x){o.y=at+1;d1=skyDist;}else{o.x=at+1;d0=skyDist;}
+            }
+        }
+    }
+#endif
+    float smoke=SmokeCover(p0);
+    [branch]if(smoke>0){
+        float3 farPoint=World(p0,camera.w>0?.00001:.99999);
+        float3 dir=normalize(farPoint-camera.xyz);
+        float entry;
+        smoke*=SmokeRayShare(dir,maxDist,entry);
+        [branch]if(smoke>0&&entry>1&&entry<maxDist){
+            float4 clip=mul(viewProjection,float4(camera.xyz+dir*entry,1));
+            float frontDepth=clip.z/clip.w;
+            uint at=exactEntriesOut.IncrementCounter();
+)HLSL"
+R"HLSL(            [branch]if(at<kExactWalkCapacity){
+                exactEntriesOut[at]=uint4(asuint(p0.x),asuint(p0.y),asuint(frontDepth),0);
+                o.w=at+1;
+            }
+        }
+    }
+    o.z=(f32tof16(d0)&0xffffu)|(f32tof16(d1)<<16);
+    if(!o.x&&!o.w)discard;
+    return o;
+}
+float4 CompositeFastAt(float2 p,uint sample,float d,float3 color) {
+    bool sky=IsSky(d);
+    float distance=FogDistance(p,d);
+    float weights;float4 sum=CoarseVolume(p,d,distance,weights);
+    bool exact=weights<=.2;
+    float4 volume=exact?(weights>1e-5?sum/weights:float4(0,0,0,1)):sum/weights;
+    uint4 idx=exactIndex.Load(int3(int2(p),0));
+    [branch]if(exact){
+        float d0=f16tof32(idx.z&0xffffu),d1=f16tof32(idx.z>>16);
+        uint at=idx.x&&ExactSameDepth(distance,d0)?idx.x:idx.y&&ExactSameDepth(distance,d1)?idx.y:0;
+        if(at==0&&weights<=1e-5&&idx.x)at=idx.x;
+        [branch]if(at>0){--at;volume=exactWalks.Load(int3(at%kExactWalkWidth,at/kExactWalkWidth,0));}
+    }
+    float smoke=SmokeCover(p);
+    [branch]if(smoke>0){
+        float3 farPoint=World(p,sky?(camera.w>0?.00001:.99999):d);
+        float3 dir=normalize(farPoint-camera.xyz);
+        float entry;
+        smoke*=SmokeRayShare(dir,distance,entry);
+        float4 front=float4(0,0,0,1);
+        if(entry>=distance){
+            front=volume;
+        }else if(entry>1){
+            [branch]if(idx.w>0){
+                uint sat=idx.w-1;
+                front=exactWalks.Load(int3(sat%kExactWalkWidth,sat/kExactWalkWidth,0));
+            }else{
+                float4 clip=mul(viewProjection,float4(camera.xyz+dir*entry,1));
+                float fw;float4 fsum=CoarseVolume(p,clip.z/clip.w,entry,fw);
+                if(fw>1e-5)front=fsum/fw;
+            }
+        }
+        volume=lerp(volume,front,smoke);
+    }
+    return CompositeFinish(p,sample,d,sky,distance,color,smoke,volume);
+}
+float4 CompositeFast(float2 p,uint sample) {
+    float d=ReadCombinedSample(p,sample);
+    float3 color=ReadColor(p,sample);
+    float share=IsSky(d)?0:EdgeSkyShare(p);
+    float3 sky=0;
+    [branch]if(share>0){float found;sky=EdgeSkyColor(p,found,false);if(found<=0)share=0;}
+    float3 surface=share>0?max((color-share*sky)/max(1-share,.125),0):color;
+    float4 sum=0;
+    [loop]for(uint layer=0;layer<(share>0?2u:1u);++layer)
+        sum+=(layer?share:1-share)*CompositeFastAt(p,sample,layer?SkyDepth():d,layer?sky:surface);
+    return sum;
+}
+float4 CompositeFastPS(Screen i,uint sample:SV_SampleIndex):SV_Target {
+#if COLOR_MS
+    [branch]if(shadowDebug.z>.5&&!CachedAtmosphereEdge(SamplePixel(i.position.xy,0)))discard;
+#endif
+    return CompositeFast(SamplePixel(i.position.xy,sample),sample);
+}
+float4 CompositeFastPixelPS(Screen i):SV_Target {
+#if COLOR_MS
+    float2 pixel=SamplePixel(i.position.xy,0);
+    [branch]if(CachedAtmosphereEdge(pixel))discard;
+    return CompositeFast(pixel,0);
+#else
+    discard;
+    return 0;
+#endif
+}
+
+float4 BlitAt(float2 p,uint sampleIndex) {
+    float2 uv=p/dimensions.xy;float3 color=ReadColor(p,sampleIndex);
     if(CL_chromatic>0){float2 shift=(uv-.5)*CL_chromatic;color.r=ReadColor(p+shift,sampleIndex).r;color.b=ReadColor(p-shift,sampleIndex).b;}
     if(CL_bloom>0){float3 glow=0;
         [unroll]for(int j=0;j<8;++j){float a=j*.785398;float3 sample=ReadColor(p+float2(cos(a),sin(a))*8,sampleIndex);glow+=max(0,sample-CL_bloomThreshold);}
+        color+=glow*(CL_bloom/8);
+    }
+    float luminance=dot(color,float3(.2126,.7152,.0722));color=lerp(luminance.xxx,color,CL_saturation);
+    color=(color-.5)*CL_contrast+.5;
+    color*=1-CL_vignette*smoothstep(.15,.7,length(uv-.5));
+    color+=(Hash31(float3(p,floor(climateClock.x*24)))-.5)*CL_grain;
+    return float4(color,1);
+}
+float4 BlitPS(Screen i,uint sampleIndex:SV_SampleIndex):SV_Target {
+#if COLOR_MS
+    [branch]if(shadowDebug.w>.5&&!CachedAtmosphereEdge(SamplePixel(i.position.xy,0)))discard;
+#endif
+    return BlitAt(i.position.xy,sampleIndex);
+}
+float4 BlitPixelPS(Screen i):SV_Target {
+#if COLOR_MS
+    float2 p=i.position.xy;
+    [branch]if(CachedAtmosphereEdge(SamplePixel(p,0)))discard;
+    return BlitAt(p,0);
+#else
+    discard;
+    return 0;
+#endif
+}
+float3 GradeSourceSample(float2 p,uint sampleIndex) {
+    float3 src=ReadSource(p,sampleIndex);
+    float3 linearColor=relightSky.w>.5?src/max(1-max(src.r,max(src.g,src.b)),.00048828125):src;
+    float3 graded=linearColor*(tintExposure.rgb*tintExposure.w);
+    if(relightSky.w<.5)return graded;
+    graded=max(graded,0);
+    float peak=max(graded.r,max(graded.g,graded.b));
+    return graded*min(rcp(1+peak),.99951171875/max(peak,1e-6));
+}
+float4 GradePS(Screen i,uint sampleIndex:SV_SampleIndex):SV_Target {
+    float2 p=i.position.xy,uv=p/dimensions.xy;
+    float3 color=GradeSourceSample(p,sampleIndex);
+    if(CL_chromatic>0){float2 shift=(uv-.5)*CL_chromatic;color.r=GradeSourceSample(p+shift,sampleIndex).r;color.b=GradeSourceSample(p-shift,sampleIndex).b;}
+    if(CL_bloom>0){float3 glow=0;
+        [unroll]for(int j=0;j<8;++j){float a=j*.785398;float3 sample=GradeSourceSample(p+float2(cos(a),sin(a))*8,sampleIndex);glow+=max(0,sample-CL_bloomThreshold);}
         color+=glow*(CL_bloom/8);
     }
     float luminance=dot(color,float3(.2126,.7152,.0722));color=lerp(luminance.xxx,color,CL_saturation);

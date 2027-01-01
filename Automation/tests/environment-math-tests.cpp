@@ -9,6 +9,8 @@
 #include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentShadowSpatialMath.h"
 #include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentFoliageMath.h"
 #include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentSkyVisibilityMath.h"
+#include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentWeatherCoverMath.h"
+#include "../../AfxHookSource2/Filmmaker/Environment/EnvironmentNativeMaterialMath.h"
 #include <iostream>
 #include <cstdlib>
 #include <limits>
@@ -214,37 +216,39 @@ int main() {
     }
 
     {
-        for (ClimateField field : {CL_sunAzimuth, CL_sunElevation, CL_sunPower}) {
-            Climate c;c[CL_enabled]=0;c[CL_sky]=0;c[CL_relighting]=0;c[CL_relight]=0;
-            CoupleSunToLighting(c,field);
-            Check(c[CL_enabled]==1&&c[CL_sky]==1&&c[CL_relighting]==1&&Near(c[CL_relight],0),
-                "Sun controls activate connected lighting without changing zero contrast flattening");
-            c[CL_relight]=.27f;CoupleSunToLighting(c,field);
-            Check(Near(c[CL_relight],.27f),"Sun changes preserve an authored nonzero lighting blend");
+        // The old sky and lighting are gone: nothing turns them on, in a frame or from a saved scene.
+        Scene old;old.climate[CL_enabled]=1;old.climate[CL_fogDensity]=.3f;
+        for (ClimateField field : RetiredLightingFields()) {
+            old.climate[field]=1;
+            Check(IsRetiredLightingKey(field)&&EffectiveClimate(old.climate)[field]==0,"A retired sky or lighting switch never reaches a frame");
         }
-        Climate c;c[CL_enabled]=0;c[CL_sky]=0;c[CL_relighting]=0;
-        CoupleSunToLighting(c,CL_ambient);
-        Check(c[CL_enabled]==0&&c[CL_sky]==0&&c[CL_relighting]==0,"Unrelated controls do not activate sun coupling");
+        old.held["sky"]=1;old.held["relighting"]=1;old.held["fogDensity"]=.3f;
+        Scene loaded;std::string error;
+        Check(ParseScene(SerializeScene(old),loaded,error),"A scene saved with the old lighting still loads");
+        for (ClimateField field : RetiredLightingFields())
+            Check(loaded.climate[field]==ClimateSpecs()[field].initial,"The old lighting loads switched off");
+        Check(Near(loaded.climate[CL_fogDensity],.3f)&&loaded.held.size()==1&&loaded.held.count("fogDensity"),
+              "The rest of that scene is kept, without held values for what is gone");
+        for (ClimateField field : {CL_fogDensity,CL_groundFog,CL_snow,CL_sand,CL_wet,CL_puddles,CL_storm,CL_gusts,CL_bloom,CL_contactShadows})
+            Check(!IsRetiredLightingKey(field),"Weather, fog and grade stay settable");
     }
     {
         Climate saved;
-        saved[CL_enabled]=1;saved[CL_relighting]=1;saved[CL_sky]=1;
-        saved[CL_mapLightPower]=3.5f;saved[CL_ambient]=.4f;saved[CL_bounceSteps]=3;
-        saved[CL_contactShadows]=1;saved[CL_worldGi]=1;saved[CL_sunRelight]=.8f;
-        saved[CL_fogDensity]=.25f;saved[CL_clouds]=0;saved[CL_bloom]=.4f;saved[CL_saturation]=1.3f;
+        saved[CL_enabled]=1;saved[CL_storm]=1;
+        saved[CL_contactShadows]=1;saved[CL_puddles]=0;
+        saved[CL_fogDensity]=.25f;saved[CL_bloom]=.4f;saved[CL_saturation]=1.3f;
         saved[CL_groundFog]=.8f;saved[CL_groundFogHeight]=90;
         int weather=1;std::map<std::string,float> held;held["snow"]=.6f;
         HoldRestoredPasses(saved,weather,held);
         Check(saved[CL_groundFog]==0&&Near(held["groundFog"],.8f)&&saved[CL_groundFogHeight]==90,
               "Ground fog comes back off and held like the height fog; its tuning is kept");
-        Check(saved[CL_relighting]==0&&saved[CL_sky]==0&&saved[CL_worldGi]==0&&saved[CL_fogDensity]==0&&
+        Check(saved[CL_storm]==0&&saved[CL_fogDensity]==0&&
               weather==0&&saved[CL_enabled]==0,"Reopening a demo starts every pass off, weather included");
-        Check(held["relighting"]==1&&held["sky"]==1&&held["worldGi"]==1&&Near(held["fogDensity"],.25f)&&
+        Check(held["storm"]==1&&Near(held["fogDensity"],.25f)&&
               held["weatherType"]==1,"Each pass that was on is held with its value");
-        Check(!held.count("clouds"),"A pass that was already off is not held");
+        Check(!held.count("puddles"),"A pass that was already off is not held");
         Check(Near(held["snow"],.6f)&&saved[CL_snow]==0,"A value held by an earlier restore stays held");
-        Check(saved[CL_mapLightPower]==3.5f&&saved[CL_ambient]==.4f&&saved[CL_bounceSteps]==3&&
-              saved[CL_contactShadows]==1&&saved[CL_sunRelight]==.8f,
+        Check(saved[CL_contactShadows]==1,
               "Settings that only tune a pass are kept as they were");
         Check(Near(saved[CL_bloom],.4f)&&Near(saved[CL_saturation],1.3f)&&!held.count("bloom"),
               "The grade survives a restart untouched");
@@ -261,7 +265,7 @@ int main() {
             Check(json.find("groundFog")==std::string::npos&&ParseScene(json,older,error),
                   "A scene saved before a control existed still loads");
             Check(older.climate[CL_groundFog]==0&&older.climate[CL_groundFogHeight]==ClimateSpecs()[CL_groundFogHeight].initial&&
-                  Near(older.climate[CL_ambient],.4f),"The missing controls take their defaults; the rest load as saved");
+                  Near(older.climate[CL_bloom],.4f),"The missing controls take their defaults; the rest load as saved");
         }
         // Keep between demos onto a map with no saved scene: the look travels, the map's anchors do not.
         Scene carried=stored;carried.map="de_inferno";carried.objects.resize(2);carried.nextObjectId=9;
@@ -272,11 +276,11 @@ int main() {
               "Another map drops the old map's objects and fixed weather centre");
         Check(carried.climate[CL_localFogRadius]==0&&carried.climate[CL_surfaceRadius]==0&&carried.climate[CL_puddles]==0,
               "Placed volumes become global or go");
-        Check(!carried.held.count("worldGi")&&!carried.held.count("storm")&&held.count("worldGi"),
+        Check(!carried.held.count("storm")&&held.count("storm"),
               "Map-anchored passes are not held onto another map");
-        Check(carried.held["relighting"]==1&&carried.held["sky"]==1&&Near(carried.held["fogDensity"],.25f)&&
+        Check(Near(carried.held["fogDensity"],.25f)&&
               carried.held["weatherType"]==1&&Near(carried.held["snow"],.6f),"Every global pass stays held");
-        Check(carried.climate[CL_mapLightPower]==3.5f&&Near(carried.climate[CL_bloom],.4f),"Tuning and grade travel");
+        Check(Near(carried.climate[CL_bloom],.4f),"The grade travels");
     }
     {
         Check(Near(BakedDaylightScale(-12.f,.08f),.028f),"Night skybox keeps only the ambient floor");
@@ -536,18 +540,9 @@ int main() {
     Check(!ClimateValueValid(CL_stormSeed, 1.5) && !ClimateValueValid(CL_snow, 1.01) &&
               ClimateValueValid(CL_sunElevation, -12),
           "Climate schema rejects invalid GPU inputs");
-    Check(EffectiveClimate(climate)[CL_sky] == 0 && EffectiveClimate(climate)[CL_sunRelight] == 0 &&
-              EffectiveClimate(climate)[CL_sunPower] == 0,
-          "Master off blocks procedural rendering");
+    Check(EffectiveClimate(climate)[CL_sunPower] == 0, "Master off blocks procedural rendering");
     climate[CL_enabled] = 1;
-    Check(EffectiveClimate(climate)[CL_sky] == 0 && EffectiveClimate(climate)[CL_sunRelight] == 0,
-          "Enabling another pass never activates default sky or relighting");
-    climate[CL_sky] = 1;
-    Check(EffectiveClimate(climate)[CL_sky] == 1, "Sky requires its own explicit enable");
-    climate[CL_relighting] = 1;
-    Check(EffectiveClimate(climate)[CL_sunRelight] > .5f, "Relighting explicit enable activates sunlight");
     Scene original;
-    original.climate[CL_clouds] = 1;
     original.climate[CL_snow] = .8f;
     original.climate[CL_sunElevation] = 8;
     original.enabled = true;
@@ -660,8 +655,6 @@ int main() {
     Scene resetDefaults;
     ResetClimatePage(resetDefaults.climate, "all");
     Check(SerializeScene(look) == SerializeScene(resetDefaults), "Full reset releases all overrides and additions");
-    for (ClimateField field : {CL_clouds})
-        Check(look.climate[field] == 0, "Full reset disarms subordinate feature switches too");
     for (ClimateField field : {CL_contactShadows, CL_ao, CL_skyOcclusion, CL_lightShafts})
         Check(look.climate[field] == 1, "Cast shadows, AO, sky occlusion and light shafts stay on after a reset");
     Check(SerializeScene(look) == SerializeScene(Scene{}), "A reset scene is exactly a new scene");
@@ -682,12 +675,7 @@ int main() {
               "Height fog with light shafts off renders no sun shadow maps");
         Check(ClimateSamplesSunShadow(EffectiveClimate(fog), true, false),
               "Fog under the frame's owned lighting keeps shadowed shafts");
-        Climate lit = fog; lit[CL_relighting] = 1;
-        Check(ClimateSamplesSunShadow(EffectiveClimate(lit), false, false), "Dynamic lighting renders sun shadows");
-        Climate sky = fog; sky[CL_sky] = 1;
-        Check(ClimateSamplesSunShadow(EffectiveClimate(sky), false, false), "Fog shafts under the procedural sun are shadowed");
-        sky[CL_lightShafts] = 0;
-        Check(!ClimateSamplesSunShadow(EffectiveClimate(sky), false, false), "A bare sky with unshafted fog samples no sun shadow");
+        Climate lit = fog;
         Climate snow; snow[CL_enabled] = 1; snow[CL_snow] = .5f;
         Check(ClimateSamplesSunShadow(EffectiveClimate(snow), false, false), "Coatings keep their sun shadows");
         Check(ClimateSamplesSunShadow(EffectiveClimate(fog), false, true), "Placed props keep their sun shadows");
@@ -775,6 +763,15 @@ int main() {
     Check(CoatingNormalWeight({0,0,1},{0,0,1},{0,0,20},10)==0,"Coating rejects another depth layer");
     Check(CoatingDetailFade(.01f,2)==1&&CoatingDetailFade(2,2)==0,"Subpixel coating detail fades rather than aliasing");
     {
+        // Low walls with higher ground behind them were covered in snow from foot to top.
+        Check(WallStepFace(8,4)>.95f&&WallStepFace(12,11)>.95f,"A stair's riser is dusted evenly up to its lip");
+        Check(WallStepFace(8,14)==0,"Nothing above a step's own lip is dusted as a step");
+        Check(WallStepFace(20,4)==0&&WallStepFace(40,30)==0,"A low wall is not a step");
+        Check(WallStepFace(0,0)==0&&WallStepFace(-30,2)==0,"Level ground and a drop behind are not steps");
+        Check(WallDustReach(42,40)<=24&&WallDustReach(42,20)<=12,"A low wall keeps a bare top at any snow depth");
+        Check(WallDustReach(15,200)==15,"A tall wall keeps its dusting");
+    }
+    {
         // Issue 135: settled snow under a night sky turned the dark ground grey.
         const float night=.02f,dusk=.06f,day=.35f;
         Check(SnowCoverShade(night)<=kSnowMaxLift*night+1e-6f,"Snow on night ground stays within the lift bound");
@@ -826,13 +823,6 @@ int main() {
     Climate gi; gi[CL_bounceSize]=1024;gi[CL_bounceX]=512;gi[CL_bounceY]=256;gi[CL_bounceZ]=128;
     auto bounds=ClimateGiBounds(gi);auto centerUv=GiCoordinate(bounds,{512,256,128});
     Check(Near(centerUv.x,.5f)&&Near(centerUv.y,.5f)&&Near(centerUv.z,.5f),"GI volume uses stored world coordinates");
-    Check(EffectiveClimate(gi)[CL_worldGi]==0,"GI starts disabled");
-    gi[CL_worldGi]=1;Check(EffectiveClimate(gi)[CL_worldGi]==1,"GI can light a scene independently of procedural sky");
-    Scene boundGi;boundGi.map="de_inferno";boundGi.climate[CL_worldGi]=1;ResetScenePage(boundGi,"props");
-    Check(boundGi.map=="de_inferno","Prop reset keeps active GI bound to its map");
-    ResetClimatePage(gi,"lighting");Check(gi[CL_worldGi]==0,"Lighting reset disables world GI");
-    original.climate[CL_worldGi]=1;original.climate[CL_bounceX]=1200;original.climate[CL_sceneReflections]=.7f;original.climate[CL_bounceSteps]=3;
-    Check(ParseScene(SerializeScene(original),decoded,error)&&decoded.climate[CL_worldGi]==1&&Near(decoded.climate[CL_sceneReflections],.7f)&&decoded.climate[CL_bounceSteps]==3,"GI, propagation steps and reflections roundtrip in presets");
     auto rainDirection=PrecipitationSourceDirection(120,-80,600);auto shelterMatrix=PrecipitationShadowMatrix({-100,-200,-50},{100,200,80},rainDirection);
     auto receiver=Transform(shelterMatrix,{0,0,0}),upstream=Transform(shelterMatrix,rainDirection*20);
     Check(Near(receiver.x,upstream.x)&&Near(receiver.y,upstream.y)&&upstream.z<receiver.z,"Precipitation shadow coordinates follow the incoming wind direction");
@@ -840,7 +830,6 @@ int main() {
     Check(ParseScene(SerializeScene(collisionScene),decoded,error)&&decoded.weather.shelter,"Weather collision roundtrips in presets");
     {Scene waterScene;waterScene.climate[CL_puddleNative]=1;Scene loaded;Check(ParseScene(SerializeScene(waterScene),loaded,error)&&loaded.climate[CL_puddleNative]==1,"Legacy native-water flag still roundtrips");}
     Check(Climate{ }[CL_puddleNative]==0,"Coverage puddles default to the shader film");
-    Check(Climate{ }[CL_bakedFill]==.6f&&Climate{ }[CL_bakedSuppressed]==0,"Baked lighting stays on by default with a usable fill ready");
     {
         // Mirage: 5920 x 5912 x 1219 units, so a radius of about 4200.
         const float mirageRadius=4200;
@@ -866,16 +855,8 @@ int main() {
         const auto tiny=SunCascadeHalfExtents(1,mirageRadius);
         Check(tiny.outer>=tiny.close*2,"A tiny range still leaves the outer cascade wider than the close one");
     }
-    {Scene unbaked;unbaked.climate[CL_bakedFill]=1.25f;Scene loaded;
-     Check(ParseScene(SerializeScene(unbaked),loaded,error)&&loaded.climate[CL_bakedFill]==1.25f,"Unbaked fill roundtrips in presets");
-     Check(ClimateValueValid(CL_bakedFill,2.5)&&!ClimateValueValid(CL_bakedFill,-1),"Unbaked fill accepts fractions inside its range");}
-    {Climate native;native[CL_enabled]=1;native[CL_relighting]=1;native[CL_puddleNative]=1;native[CL_bakedSuppressed]=1;
-     Check(EffectiveClimate(native)[CL_puddleNative]==0,"Native wet-ground meshes stay disabled at runtime");
-     Check(EffectiveClimate(native)[CL_bakedSuppressed]==1,"Explicit lightmap suppression reaches the runtime");
-     native[CL_relighting]=0;
-     Check(EffectiveClimate(native)[CL_bakedSuppressed]==1,"Baked lighting is independent of added relighting");
-     native[CL_enabled]=0;
-     Check(EffectiveClimate(native)[CL_bakedSuppressed]==0,"Disabled environment releases lightmap suppression");}
+    {Climate native;native[CL_enabled]=1;native[CL_puddleNative]=1;
+     Check(EffectiveClimate(native)[CL_puddleNative]==0,"Native wet-ground meshes stay disabled at runtime");}
     OcclusionMesh ground;ground.positions={{-256,-256,0},{256,-256,0},{256,256,0},{-256,256,0},{-256,-256,24},{256,-256,24},{256,256,24},{-256,256,24}};ground.indices={0,1,2,0,2,3,4,5,6,4,6,7};
     SurfaceHit hit;Check(SurfaceRaycast(ground,{0,0,100},{0,0,-1},200,hit)&&Near(hit.position.z,24),"Placement ray hits the nearest floor");
     // Placed puddles and snow drifts were removed (they are weather): a saved scene drops them.
@@ -996,5 +977,134 @@ int main() {
             Check(!ReadVisualCasters(invalid,casters,why)&&casters.batches[0].alpha[2]==128,"Invalid caster cache preserves previous output");
         }
     }
+    {
+        // WeatherCover v3: 3-of-5 open gaps vs 1-ray roof crack, freestanding thin walls in joins,
+        // wallProximity/cornerConcavity (L-corner, 3-sided alcove, outer convex corner), 4-bearing
+        // slantSky (open roof vs courtyard gap vs overhang), and 2-slab RGBA8 + 1-byte exposure round-trip.
+        auto addBox = [](std::vector<Vec3> &pos, std::vector<uint32_t> &idx, Vec3 a, Vec3 b) {
+            const uint32_t base = uint32_t(pos.size());
+            const Vec3 v[8] = {
+                {a.x,a.y,a.z},{b.x,a.y,a.z},{b.x,b.y,a.z},{a.x,b.y,a.z},
+                {a.x,a.y,b.z},{b.x,a.y,b.z},{b.x,b.y,b.z},{a.x,b.y,b.z}};
+            for (const auto &p : v) pos.push_back(p);
+            const uint32_t f[36] = {
+                0,2,1,0,3,2, 4,5,6,4,6,7, 0,1,5,0,5,4,
+                2,3,7,2,7,6, 1,2,6,1,6,5, 3,0,4,3,4,7};
+            for (uint32_t k : f) idx.push_back(base + k);
+        };
+        auto seqRun = [](size_t count, auto body) { if (count) body(0, count); };
+        // 1. 3-of-5 narrow open-top gap vs 1-ray roof crack + freestanding thin outdoor wall.
+        {
+            std::vector<Vec3> pos;
+            std::vector<uint32_t> idx;
+            // Ground slab at z=[-4, 0]
+            addBox(pos, idx, {0, 0, -4}, {256, 256, 0});
+            // Roof at z=[64, 72] covering x=[0,128], y=[0,256] with a tiny 1-ray pinhole at (44, 44)
+            // (around voxel (2,2) corner ray at (44,44): split into 4 plates leaving only [42..46]x[42..46])
+            addBox(pos, idx, {0, 0, 64}, {42, 256, 72});
+            addBox(pos, idx, {46, 0, 64}, {128, 256, 72});
+            addBox(pos, idx, {42, 0, 64}, {46, 42, 72});
+            addBox(pos, idx, {42, 46, 64}, {46, 256, 72});
+            // Narrow 24u open-top gap at x=[128, 152], with another roof at x=[152, 256]
+            // (voxel x=8 spans [128,144] -> 5/5 clear; voxel x=9 spans [144,160] -> 3/5 rays clear at x=148,152)
+            addBox(pos, idx, {152, 0, 64}, {256, 256, 72});
+            // Thin 4u freestanding outdoor yard wall at x=[196, 200], y=[16, 128], z=[0, 48] above the open roof
+            // AND a freestanding outdoor yard wall in an open courtyard box below (tested in sub-test 2).
+            SurfaceRayGrid grid;
+            Check(BuildSurfaceRayGrid(pos, idx, grid, 8.f), "WeatherCover gap test grid built");
+            WeatherCoverLayout l = MakeWeatherCoverLayout({0, 0, 0}, {256, 256, 128});
+            WeatherCoverBake bake;
+            bake.Resize(l);
+            const WeatherCoverMesh wmesh{&pos, &idx, &grid};
+            WeatherCoverColumns(wmesh, bake, 0, size_t(l.nx) * l.ny);
+            WeatherCoverJoins(wmesh, bake, 0, l.Cells());
+            WeatherCoverSolve(bake, seqRun);
+            // Under the 1-ray pinhole at voxel (2,2,1): only 1 corner ray slipped through -> MUST stay closed!
+            Check(bake.open[l.Index(2, 2, 1)] == 0 && bake.openFrac[l.Index(2, 2, 1)] == 0.f,
+                  "1-ray roof mesh seam stays strictly closed (no indoor snow leak)");
+            // Under the narrow open-top gap at voxel (8,8,1): stays open!
+            Check(bake.open[l.Index(8, 8, 1)] == 1 && bake.exposure[l.Index(8, 8, 1)] > .8f,
+                  "Narrow open-top gap between roofs remains open");
+        }
+        // 2. Freestanding thin outdoor wall (open on both sides) + L-corner + 3-sided alcove + convex corner + slantSky.
+        {
+            std::vector<Vec3> pos;
+            std::vector<uint32_t> idx;
+            addBox(pos, idx, {0, 0, -4}, {256, 256, 0});
+            // Thin 4u freestanding outdoor wall at x=[78,82], y=[64,192], z=[0,64] (splits voxel x=4 & x=5 cleanly!)
+            addBox(pos, idx, {78, 64, 0}, {82, 192, 64});
+            // Perpendicular wall forming a 90-degree L-corner at (80, 64) facing +X, +Y (voxel (5,4,0))
+            addBox(pos, idx, {78, 62, 0}, {160, 66, 64});
+            // Third wall closing a 3-sided U-alcove on the north end around voxel (5,11,0): y=[190,194], x=[78,160]
+            // plus an east stub at x=[110,114], y=[160,194] creating a tight 3-sided alcove at voxel (5,11,0) & (6,11,0)
+            addBox(pos, idx, {78, 190, 0}, {160, 194, 64});
+            addBox(pos, idx, {94, 174, 0}, {98, 194, 64});
+            // Elevated building with roof at z=[64,72] and east overhang at x=[176,224], y=[64,160] (open east side)
+            addBox(pos, idx, {176, 64, 64}, {224, 160, 72});
+            addBox(pos, idx, {174, 64, 0}, {178, 160, 68}); // west back wall under overhang
+            SurfaceRayGrid grid;
+            Check(BuildSurfaceRayGrid(pos, idx, grid, 8.f), "WeatherCover drift test grid built");
+            WeatherCoverLayout l = MakeWeatherCoverLayout({0, 0, 0}, {256, 256, 128});
+            WeatherCoverBake bake;
+            bake.Resize(l);
+            const WeatherCoverMesh wmesh{&pos, &idx, &grid};
+            WeatherCoverColumns(wmesh, bake, 0, size_t(l.nx) * l.ny);
+            WeatherCoverJoins(wmesh, bake, 0, l.Cells());
+            WeatherCoverSolve(bake, seqRun);
+            WeatherCoverTraffic(bake, seqRun);
+            WeatherCoverDriftFields(bake, seqRun);
+            WeatherCoverSlantSky(bake, seqRun);
+            // Freestanding thin wall MUST block horizontal join between voxel (4,8,1) and (5,8,1) even though both are open!
+            Check((bake.joins[l.Index(4, 8, 1)] & kCoverJoinX) == 0,
+                  "Freestanding thin outdoor wall is captured in bake.joins despite open sky on both sides");
+            // Flat wall voxel (5,8,0): high wallProx, modest cornerConc
+            const float flatWall = bake.wallProx[l.Index(5, 8, 0)];
+            const float flatCorner = bake.cornerConc[l.Index(5, 8, 0)];
+            Check(flatWall > .9f && flatCorner > .15f && flatCorner < .45f,
+                  "Flat outdoor wall has high wallProximity and modest cornerConcavity");
+            // 90-degree L-inner corner voxel (5,4,0): high wallProx and strong cornerConc (>= 0.75)
+            const float lCorner = bake.cornerConc[l.Index(5, 4, 0)];
+            Check(lCorner >= .75f && lCorner > flatCorner + .3f,
+                  "90-degree inner corner gets strong concave corner boost over flat walls");
+            // 3-sided U-alcove voxel (5,11,0): blocked on -X (x=80), +X (x=96), +Y (y=192) -> 1.0
+            Check(bake.cornerConc[l.Index(5, 11, 0)] >= .95f,
+                  "3-sided alcove reaches full cornerConcavity");
+            // Outer convex corner diagonal voxel (4,3,0) outside (80,64): open yard / low concavity
+            Check(bake.cornerConc[l.Index(4, 3, 0)] < .35f && bake.cornerConc[l.Index(4, 3, 0)] < lCorner * .5f,
+                  "Outer convex corner stays low compared to concave inner corner");
+            // Exposed elevated roof at voxel (12,6,5) (above roof z=72): all 4 slant bearings near 1.0
+            const size_t roofIdx = l.Index(12, 6, 5);
+            const float roofHemi = .25f * (bake.slantN[roofIdx] + bake.slantE[roofIdx] + bake.slantS[roofIdx] + bake.slantW[roofIdx]);
+            Check(roofHemi > .92f, "Exposed elevated roof has near-full hemispherical slant-sky openness");
+            // Courtyard corner pocket at voxel (5,4,0): open straight up, walls block -X & -Y slant -> low hemisphere
+            const size_t pocketIdx = l.Index(5, 4, 0);
+            const float pocketHemi = .25f * (bake.slantN[pocketIdx] + bake.slantE[pocketIdx] + bake.slantS[pocketIdx] + bake.slantW[pocketIdx]);
+            Check(bake.open[pocketIdx] == 1 && pocketHemi < roofHemi - .25f,
+                  "Open-top courtyard pocket has distinctly lower slant hemisphere than an exposed roof");
+            // Under east-facing overhang at voxel (12,6,1): open east (+X) sees sky, west (-X) blocked by wall
+            const size_t overIdx = l.Index(12, 6, 1);
+            Check(bake.slantE[overIdx] > bake.slantW[overIdx] + .2f,
+                  "Overhang slant-sky sees open sky on its open side and stays blocked on its walled side");
+            // 2-slab RGBA8 + compact 1-byte exposure round-trip
+            const auto texels = WeatherCoverTexels(bake);
+            Check(texels.size() == l.Cells() * 8, "2-slab RGBA8 WeatherCoverTexels size is 8 bytes per voxel");
+            const auto exp1B = WeatherCoverExposureTexels(l, texels);
+            Check(exp1B.size() == l.Cells(), "Compact CPU exposure array is 1 byte per voxel");
+            const Vec3 probe = l.Centre(5, 4, 0);
+            Check(Near(WeatherCoverSample(l, texels, probe, 0, 0), WeatherCoverSampleExposure(l, exp1B, probe), .01f),
+                  "Compact 1-byte CPU exposure sample matches 2-slab RGBA8 slab-0 R");
+            Check(WeatherCoverSample(l, texels, probe, 2, 0) > .85f && WeatherCoverSample(l, texels, probe, 3, 0) > .70f,
+                  "2-slab RGBA8 round-trips wallProximity and cornerConcavity");
+            Check(WeatherCoverSample(l, texels, l.Centre(12, 6, 5), 0, 1) > .9f,
+                  "2-slab RGBA8 round-trips Slab 1 directional slant-sky");
+        }
+    }
+    // Close-up smoke is drawn at quarter size; every other lit draw keeps the 256-pixel limit.
+    Check(NativeLightingViewport(960, 540, 0, .95f) && !NativeLightingViewport(240, 135, 0, .95f),
+          "A small view is not a lit world view");
+    Check(NativeLightingViewport(240, 135, 0, .95f, NativeSmokeViewSmallest) &&
+          !NativeLightingViewport(32, 32, 0, .95f, NativeSmokeViewSmallest) &&
+          !NativeLightingViewport(240, 135, 0, 1, NativeSmokeViewSmallest),
+          "Smoke is lit at quarter size, in the world's depth range only");
     std::cout << "Environment math, document, validation and OBJ checks passed\n";
 }

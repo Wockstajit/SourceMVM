@@ -1,6 +1,7 @@
 #include "RagdollPhysics.h"
 
 #include "../Debug/MvmDebugLog.h" // MvmDebugLog_Linef
+#include "../../WrpConsole.h"
 #include "../../../Shared/AfxConsole.h"
 
 // SourceSdkShared.h must precede cdll_int.h -- it defines SOURCESDK_abstract_class, without
@@ -9,6 +10,7 @@
 #include "../../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
 
 #include <Windows.h> // GetTickCount64 (re-assert cadence)
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,8 +46,29 @@ float g_value[kRpParamCount] = { 1.0f, 0.6f, 20.0f, 0.0f, 10.0f };
 bool  g_overridden[kRpParamCount] = { false, false, false, false, false };
 bool  g_cheatsUnlocked = false;
 unsigned long long g_lastAssertMs = 0;
+SOURCESDK::CS2::ConVarHandle g_cvarHandles[kRpParamCount] = {};
 
 constexpr unsigned long long kReassertMs = 3000;
+
+bool MatchesLiveConvar(RagdollPhysParam p) {
+	using namespace SOURCESDK::CS2;
+	if (!g_pCVar || p < 0 || p >= kRpParamCount) return false;
+	ConVarHandle& h = g_cvarHandles[p];
+	if (!h.IsValid()) h = g_pCVar->FindConVar(kSpecs[p].convar, false);
+	if (!h.IsValid()) return false;
+	Cvar_s* cvar = g_pCVar->GetCvar(h.Get());
+	if (!cvar) return false;
+	switch (cvar->m_eVarType) {
+	case EConVarType_Bool:
+		return cvar->m_Value.m_bValue == (g_value[p] >= 0.5f);
+	case EConVarType_Int32:
+		return cvar->m_Value.m_i32Value == (int)g_value[p];
+	case EConVarType_Float32:
+		return std::fabs(cvar->m_Value.m_flValue - g_value[p]) < 1e-3f;
+	default:
+		return false;
+	}
+}
 
 void ExecCmd(const char* command) {
 	if (!g_pEngineToClient || !command) return;
@@ -100,6 +123,8 @@ void RagdollPhysics_Set(RagdollPhysParam p, float value) {
 	if (v < s.minValue) v = s.minValue;
 	else if (v > s.maxValue) v = s.maxValue;
 
+	if (g_cheatsUnlocked && g_value[p] == v && MatchesLiveConvar(p)) return;
+
 	EnsureCheatsUnlocked();
 	g_value[p] = v;
 	// "Overridden" tracks whether we differ from CS2's default, so ResetAll knows what to undo
@@ -134,9 +159,12 @@ void RagdollPhysics_RunFrame() {
 	const unsigned long long now = GetTickCount64();
 	if (now - g_lastAssertMs < kReassertMs) return;
 	g_lastAssertMs = now;
-	// Re-assert only what we actually changed. A map change or config exec can reset these, and
-	// a look that silently reverts mid-edit is worse than a few redundant commands.
-	for (int i = 0; i < kRpParamCount; ++i) if (g_overridden[i]) ApplyOne((RagdollPhysParam)i);
+	// Re-assert only overridden convars whose live ICvar value actually drifted (e.g. map change
+	// or config exec). Checking ICvar first avoids spamming ExecuteClientCmd every 3 seconds.
+	for (int i = 0; i < kRpParamCount; ++i) {
+		if (g_overridden[i] && !MatchesLiveConvar((RagdollPhysParam)i))
+			ApplyOne((RagdollPhysParam)i);
+	}
 }
 
 void RagdollPhysics_AppendStateJson(std::ostringstream& o) {

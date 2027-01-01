@@ -5,7 +5,18 @@
 #include "hlaeFolder.h"
 //#include "SourceInterfaces.h"
 
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+std::mutex g_ShaderFileCacheMutex;
+std::unordered_map<std::wstring, std::shared_ptr<const std::vector<uint8_t>>> g_ShaderFileCache;
 
 bool GetShaderDirectory(std::wstring & outShaderDirectory)
 {
@@ -16,172 +27,147 @@ bool GetShaderDirectory(std::wstring & outShaderDirectory)
 	return true;
 }
 
+std::shared_ptr<const std::vector<uint8_t>> LoadShaderFileBytesCached(const wchar_t * fileName)
+{
+	if (!fileName || !*fileName)
+		return nullptr;
+
+	std::wstring shaderPath;
+	if (!GetShaderDirectory(shaderPath))
+		return nullptr;
+	shaderPath.append(fileName);
+
+	{
+		std::lock_guard<std::mutex> lock(g_ShaderFileCacheMutex);
+		auto it = g_ShaderFileCache.find(shaderPath);
+		if (it != g_ShaderFileCache.end())
+			return it->second;
+	}
+
+	FILE * file = nullptr;
+	if (0 != _wfopen_s(&file, shaderPath.c_str(), L"rb") || !file)
+		return nullptr;
+
+	bool bOk = (0 == fseek(file, 0, SEEK_END));
+	long rawSize = bOk ? ftell(file) : -1;
+	bOk = bOk && rawSize >= 0 && 0 == fseek(file, 0, SEEK_SET);
+
+	auto bytes = std::make_shared<std::vector<uint8_t>>();
+	if (bOk)
+	{
+		const size_t size = static_cast<size_t>(rawSize);
+		bytes->resize(size);
+		if (size > 0)
+			bOk = (size == fread(bytes->data(), 1, size, file));
+	}
+
+	fclose(file);
+
+	if (!bOk)
+		return nullptr;
+
+	std::lock_guard<std::mutex> lock(g_ShaderFileCacheMutex);
+	auto [it, inserted] = g_ShaderFileCache.emplace(std::move(shaderPath), bytes);
+	return it->second;
+}
+
+int FindAcsIndexInMemory(const uint8_t * data, size_t indexOfs, int indexSize, int combo)
+{
+	int lowIndex = 0;
+	int hiIndex = indexSize - 1;
+	while (lowIndex <= hiIndex)
+	{
+		const int testIndex = lowIndex + ((hiIndex - lowIndex) >> 1);
+		int value = 0;
+		std::memcpy(&value, data + indexOfs + static_cast<size_t>(testIndex) * (sizeof(int) * 2), sizeof(value));
+		if (value == combo)
+			return testIndex;
+		if (combo < value)
+			hiIndex = testIndex - 1;
+		else
+			lowIndex = testIndex + 1;
+	}
+	return -1;
+}
+
+} // namespace
+
 void * LoadShaderFileInMemory(const wchar_t * fileName, size_t & outSize)
 {
 	outSize = 0;
 
-	if(!fileName)
-		return 0;
+	const auto bytes = LoadShaderFileBytesCached(fileName);
+	if (!bytes)
+		return nullptr;
 
-	std::wstring shaderDir;
+	const size_t size = bytes->size();
+	void * so = malloc(size > 0 ? size : 1);
+	if (!so)
+		return nullptr;
 
-	if(!GetShaderDirectory(shaderDir))
-		return 0;
+	if (size > 0)
+		std::memcpy(so, bytes->data(), size);
 
-	shaderDir.append(fileName);
-
-	FILE * file = 0;
-	bool bOk = 0 == _wfopen_s(&file, shaderDir.c_str(), L"rb");
-	void * so = 0;
-	size_t size = 0;
-
-	bOk = bOk 
-		&& 0 != file
-		&& 0 == fseek(file, 0, SEEK_END)
-	;
-
-	if(bOk)
-	{
-		size = ftell(file);
-
-		so = (void *)malloc( size );
-		bOk = 0 != so
-			&& 0 == fseek(file, 0, SEEK_SET);
-	}
-
-	if(bOk)
-	{
-		bOk = size == fread(so, 1, size, file);
-	}
-
-	if(file) fclose(file);
-
-	if(bOk) {
-		outSize = size; 
-		return so;
-	}
-	
-	if(so) free(so);
-	
-	return 0;
-}
-
-int FindAcsIndex(FILE * file, size_t indexOfs, int lowIndex, int hiIndex, int combo)
-{
-	if(hiIndex < lowIndex)
-		return -1;
-
-	int testIndex = (lowIndex +hiIndex) >> 1;
-
-	if(0 != fseek(file, indexOfs + testIndex * (sizeof(int) + sizeof(int)), SEEK_SET))
-		return -1;
-
-	int value;
-
-	if(1 != fread(&value,sizeof(value),1,file))
-		return -1;
-
-	if(value == combo)
-	{
-		return testIndex;
-	}
-
-	return combo < value
-		? FindAcsIndex(file, indexOfs, lowIndex, testIndex-1, combo)
-		:  FindAcsIndex(file, indexOfs, testIndex+1, hiIndex, combo)
-	;
-}
-
-/// <remarks>Assumes that the file is right after the position of the combo (i.e. use after FindAcsIndex).</remarks>
-bool GetAcsComboOffsetAndSize(FILE * file, int index, int indexSize, size_t & outComboOffset, size_t & outComboSize)
-{
-	int comboOfs;
-
-	if(1 != fread(&comboOfs,sizeof(comboOfs),1,file))
-		return false;
-
-	if(index+1 < indexSize)
-	{
-		if(0 != fseek(file, sizeof(int), SEEK_CUR))
-			return false;
-
-		int nextComboOfs;
-
-		if(1 != fread(&nextComboOfs,sizeof(nextComboOfs),1,file))
-			return false;
-
-		outComboOffset = comboOfs;
-		outComboSize = nextComboOfs - comboOfs;
-
-		return true;
-	}
-
-	// Is last combo, so filesize determines the size:
-	if(0 != fseek(file, 0, SEEK_END))
-		return false;
-
-	size_t nextComboOfs = ftell(file);
-
-	outComboOffset = comboOfs;
-	outComboSize = nextComboOfs - comboOfs;
-
-	return true;
+	outSize = size;
+	return so;
 }
 
 void * LoadFromAcsShaderFileInMemory(const wchar_t * fileName, int combo, size_t & outSize)
 {
 	outSize = 0;
 
-	if(!fileName)
-		return 0;
+	const auto bytes = LoadShaderFileBytesCached(fileName);
+	if (!bytes)
+		return nullptr;
 
-	std::wstring shaderDir;
+	const uint8_t * data = bytes->data();
+	const size_t fileSize = bytes->size();
+	constexpr size_t kHeaderSize = sizeof(int) * 2;
+	if (fileSize < kHeaderSize)
+		return nullptr;
 
-	if(!GetShaderDirectory(shaderDir))
-		return 0;
+	int version = 0;
+	int indexSize = 0;
+	std::memcpy(&version, data, sizeof(version));
+	std::memcpy(&indexSize, data + sizeof(int), sizeof(indexSize));
+	if (version != 0 || indexSize <= 0)
+		return nullptr;
 
-	shaderDir.append(fileName);
+	const size_t entryStride = sizeof(int) * 2;
+	if (static_cast<size_t>(indexSize) > (fileSize - kHeaderSize) / entryStride)
+		return nullptr;
 
-	FILE * file = 0;
-	bool bOk = 0 == _wfopen_s(&file, shaderDir.c_str(), L"rb");
-	void * so = 0;
-	size_t size = 0;
-	int version;
-	int indexSize;
-	size_t indexOfs;
-	int index;
-	size_t comboSize;
-	size_t comboOfs;
+	const int index = FindAcsIndexInMemory(data, kHeaderSize, indexSize, combo);
+	if (index < 0)
+		return nullptr;
 
-	bOk = bOk 
-		&& 0 != file
-		&& 1 == fread(&version,sizeof(version),1,file)
-		&& 0 == version
-		&& 1 == fread(&indexSize,sizeof(indexSize),1,file)
-		&& (indexOfs = ftell(file), true)
-		&& -1 != (index = FindAcsIndex(file,indexOfs,0,indexSize-1,combo))
-		&& GetAcsComboOffsetAndSize(file, index, indexSize, comboOfs, comboSize)
-	;
+	int comboOfsRaw = 0;
+	std::memcpy(&comboOfsRaw, data + kHeaderSize + static_cast<size_t>(index) * entryStride + sizeof(int), sizeof(comboOfsRaw));
+	if (comboOfsRaw < 0)
+		return nullptr;
 
-	if(bOk)
+	size_t nextComboOfs = fileSize;
+	if (index + 1 < indexSize)
 	{
-		//Tier0_Msg("Combo %i is at 0x%08x and has size 0x%08x!\n",combo,comboOfs,comboSize);
-
-		so = (void *)malloc( comboSize );
-		bOk = 0 != so
-			&& 0 == fseek(file, comboOfs, SEEK_SET)
-			&& comboSize == fread(so, 1, comboSize, file)
-		;
+		int nextOfsRaw = 0;
+		std::memcpy(&nextOfsRaw, data + kHeaderSize + static_cast<size_t>(index + 1) * entryStride + sizeof(int), sizeof(nextOfsRaw));
+		if (nextOfsRaw < 0)
+			return nullptr;
+		nextComboOfs = static_cast<size_t>(nextOfsRaw);
 	}
 
-	if(file) fclose(file);
+	const size_t comboOfs = static_cast<size_t>(comboOfsRaw);
+	if (comboOfs > nextComboOfs || nextComboOfs > fileSize)
+		return nullptr;
 
-	if(bOk) {
-		outSize = comboSize;
-		return so;
-	}
-	
-	if(so) free(so);
-	
-	return 0;
+	const size_t comboSize = nextComboOfs - comboOfs;
+	void * so = malloc(comboSize > 0 ? comboSize : 1);
+	if (!so)
+		return nullptr;
+
+	if (comboSize > 0)
+		std::memcpy(so, data + comboOfs, comboSize);
+
+	outSize = comboSize;
+	return so;
 }

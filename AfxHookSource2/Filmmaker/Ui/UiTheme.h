@@ -52,18 +52,23 @@ inline ImU32 Mix(ImU32 a, ImU32 b, float t) {
 	return ch(IM_COL32_R_SHIFT) | ch(IM_COL32_G_SHIFT) | ch(IM_COL32_B_SHIFT) | ch(IM_COL32_A_SHIFT);
 }
 
-// Text, shared by both layouts.
+// Text, shared by both layouts. Halation-free cool-slate ramp passing Dual APCA + WCAG 2.2 AA.
 namespace Ink {
-constexpr ImU32 Strong = Rgb(0xf3f4f6);  // titles, selected items, values
-constexpr ImU32 Body = Rgb(0xe7e9ec);    // labels on controls, list names
-constexpr ImU32 Soft = Rgb(0xc9cdd3);    // row labels
-constexpr ImU32 Muted = Rgb(0xa7adb7);   // captions, secondary lines, idle tabs
-constexpr ImU32 Faint = Rgb(0x8a919c);   // hints, placeholders, key caps' notes
-constexpr ImU32 Danger = Rgb(0xff8f8f);
-constexpr ImU32 DangerLine = Rgb(0xff6b6b, 0x55);
+constexpr ImU32 Strong = Rgb(0xedeff2);       // titles, selected items, values (L=0.951)
+constexpr ImU32 Body = Rgb(0xe2e5ea);         // labels on controls, list names (L=0.921)
+constexpr ImU32 Soft = Rgb(0xcdd2da);         // row labels (L=0.861, |Lc|>=75)
+constexpr ImU32 Muted = Rgb(0xb1b8c4);        // captions, secondary lines, idle tabs (|Lc|>=60)
+constexpr ImU32 Faint = Rgb(0x959da9);        // hints, placeholders, key caps' notes (|Lc|>=47)
+constexpr ImU32 Danger = Rgb(0xff9b9b);       // destructive labels (|Lc|>=60 dark & bright)
+constexpr ImU32 DangerLine = Rgb(0xff7b7b, 0x99); // destructive outlines (>=3:1)
+constexpr ImU32 DangerTint = Rgb(0xff6b6b, 0x24); // subtle translucent danger wash (badges/hover)
+constexpr ImU32 DangerSolid = Rgb(0xc23535);      // opaque solid destructive CTA fill (4.73:1 WCAG AA / Lc -70.7 w/ Ink::Strong)
 constexpr ImU32 Warn = Rgb(0xf0b64a);
+constexpr ImU32 WarnTint = Rgb(0xf0b64a, 0x24);
 constexpr ImU32 Ok = Rgb(0x5fd08a);
-constexpr ImU32 OnFill = Rgb(0x0c0e12);  // text and outlines on a light or coloured fill (a hot name tag)
+constexpr ImU32 OkTint = Rgb(0x5fd08a, 0x24);
+constexpr ImU32 OnFill = Rgb(0x101216);       // text and outlines on a light or coloured fill
+constexpr ImU32 FocusRing = Rgb(0xf5b041, 0xf2);  // WCAG 2.4.13 >=3:1 keyboard focus outline
 } // namespace Ink
 
 // White at an alpha: hover washes, faint fills and rules drawn over any surface.
@@ -77,6 +82,9 @@ constexpr ImU32 TeamNone = Rgb(0xaeb4bc);    // spectators, unassigned
 constexpr ImU32 Gun = Rgb(0x62d3e8);         // weapon attach points
 constexpr ImU32 Environment = Rgb(0x5fd0c0); // the added renderer's passes (Look's environment cards)
 constexpr ImU32 Chip = Rgb(0x0c0e12, 0xe0);  // dark chips drawn over the game picture (name tags, hints)
+constexpr ImU32 HudScrim = Rgb(0x0d1015, 0xde);   // high-contrast dark scrim over bright 3D maps
+constexpr ImU32 HudOutline = Rgb(0x080a0e, 0xe6); // 1px contrast rim for world-space markers/text
+constexpr ImU32 Stage = Rgb(0x11151b);            // ModelStageJs.h '#11151bff' backdrop
 inline ImU32 Team(int team) { return team == 2 ? TeamT : (team == 3 ? TeamCt : TeamNone); }
 } // namespace Tone
 
@@ -98,6 +106,18 @@ struct Accent {
 	ImU32 ink;   // text on a base fill (primary buttons, the selected key chip)
 };
 const Accent& AccentFor(Workspace workspace);
+
+// Single unmistakable Primary CTA accent (SourceMVM Gold) used for ButtonKind::Primary across all
+// workspaces (including Render), keeping workspace chrome separate from the main commit action.
+const Accent& PrimaryAccent();
+inline ImU32 AccentHover(const Accent& a) { return Mix(a.base, Rgb(0xffffff), 0.14f); }
+inline ImU32 AccentPressed(const Accent& a) { return Mix(a.base, Rgb(0x000000), 0.14f); }
+inline ImU32 AccentLine(const Accent& a) { return Fade(a.base, 0.72f); }
+
+// Concentric border radius helper: R_inner = max(minR, R_outer - pad).
+constexpr float InnerRadius(float outer, float pad, float minR = 0.0f) {
+	return (outer - pad) > minR ? (outer - pad) : minR;
+}
 
 // How one layout shapes and fills its panels and controls.
 struct Surface {
@@ -124,6 +144,16 @@ struct Surface {
 	float controlH;      // button height
 	float backdropDim;   // multiplier on the blurred game behind a panel (0 black .. 1 untouched)
 	bool panelShadow;    // floating panels cast a soft shadow (Viewfinder)
+	// Appended elevation, focus, and concentric radius tokens (strictly after existing fields):
+	ImU32 well;          // sunken container fill (TabStrip, SearchField, scroll wells)
+	ImU32 card;          // Tier-1 card/drawer surface inside a panel
+	ImU32 cardHover;     // card hover fill
+	ImU32 popup;         // elevated dropdown/tooltip/popover fill (+0.04 L over panel)
+	ImU32 topRim;        // 1px dark-mode top specular rim highlight
+	ImU32 focusRing;     // >=3:1 WCAG 2.4.13 keyboard focus indicator
+	float cardRadius;    // Tier-1 card/drawer corner radius
+	float popupRadius;   // popup/dropdown/tooltip corner radius
+	float keycapRadius;  // shortcut key cap corner radius
 };
 const Surface& SurfaceFor(Layout layout);
 
@@ -144,6 +174,16 @@ constexpr float ListRowH = 46.0f;      // two-line list rows (keys, cards)
 constexpr float ShortcutH = 22.0f;
 constexpr float LaneH = 28.0f;         // timeline lanes
 constexpr float Hairline = 1.0f;
+// 4/8px spacing grid & focus metrics (gap_inter >= 2x gap_intra):
+constexpr float SpaceXs = 4.0f;
+constexpr float SpaceSm = 8.0f;
+constexpr float SpaceMd = 12.0f;
+constexpr float SpaceLg = 16.0f;
+constexpr float SpaceXl = 24.0f;
+constexpr float GroupGap = 16.0f;      // inter-group whitespace (>= 2x RowGap)
+constexpr float SectionGap = 24.0f;
+constexpr float FocusWidth = 2.0f;     // WCAG 2.4.13 focus ring thickness
+constexpr float FocusOffset = 2.0f;    // outward offset from control rect
 } // namespace Metric
 
 // The type scale. Every font the UI uses is one of these roles.
@@ -161,6 +201,7 @@ enum class FontRole : uint8_t {
 	NumSmall,     // 12 medium, tabular figures: times in lists and on the ruler
 	Clock,        // 22 bold, tabular figures: the transport clocks, so a running clock never changes width
 	Dial,         // 15 bold, tabular figures: the speed dial's readout
+	Heading,      // 15.5 bold: card & section group headings between BodyBold (13) and Title (18)
 	Count
 };
 // Pixel size of a role at 1080p.

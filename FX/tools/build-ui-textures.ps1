@@ -39,22 +39,71 @@ function RelativeTo([string]$root, [string]$path) {
     return $path.Substring($root.TrimEnd('\').Length + 1)
 }
 
-$canCompile = Test-Path -LiteralPath $ResourceCompiler
-if ($canCompile) {
-    $contentDir = Join-Path $GeneratedRoot 'content\source_mvm_fx'
-    $gameDir = Join-Path $GeneratedRoot 'game\source_mvm_fx'
-    New-Item -ItemType Directory -Force -Path $contentDir, $gameDir | Out-Null
-    # Same junction and gameinfo layout as the render-material build, so this also works on a
-    # machine where the particle converter has never run.
-    foreach ($game in 'csgo','csgo_imported','csgo_core','core') {
-        $link = Join-Path (Split-Path $gameDir -Parent) $game
-        if (-not (Test-Path -LiteralPath $link)) {
-            New-Item -ItemType Junction -Path $link -Target (Join-Path $Cs2Dir "game\$game") | Out-Null
+function Copy-FileIfChanged([string]$SourcePath, [string]$DestinationPath) {
+    $src = Get-Item -LiteralPath $SourcePath
+    if (Test-Path -LiteralPath $DestinationPath) {
+        $dst = Get-Item -LiteralPath $DestinationPath
+        if ($dst.Length -eq $src.Length -and $dst.LastWriteTimeUtc -ge $src.LastWriteTimeUtc) {
+            return $false
         }
     }
-    $gameInfo = Join-Path $gameDir 'gameinfo.gi'
-    if (-not (Test-Path -LiteralPath $gameInfo)) {
-        @'
+    $dstParent = Split-Path -Parent $DestinationPath
+    if (-not (Test-Path -LiteralPath $dstParent)) {
+        New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+    }
+    Copy-Item -LiteralPath $SourcePath -Destination $DestinationPath -Force
+    return $true
+}
+
+$sourceDirs = @($sources | ForEach-Object { RelativeTo $sourceRoot $_.DirectoryName } | Sort-Object -Unique)
+$dirtyDirs = @()
+foreach ($dir in $sourceDirs) {
+    $srcDirPath = Join-Path $sourceRoot $dir
+    $dirVtex = @($sources | Where-Object { (RelativeTo $sourceRoot $_.DirectoryName) -eq $dir })
+    $dirInputs = @(Get-ChildItem -LiteralPath $srcDirPath -File | Where-Object { $_.Extension -in '.vtex', '.png' })
+    $newestInputUtc = [datetime]::MinValue
+    foreach ($inp in $dirInputs) {
+        if ($inp.LastWriteTimeUtc -gt $newestInputUtc) {
+            $newestInputUtc = $inp.LastWriteTimeUtc
+        }
+    }
+    $dirNeedsCompile = $false
+    foreach ($vtex in $dirVtex) {
+        $outPath = Join-Path (Join-Path $publishedRoot $dir) ($vtex.Name + '_c')
+        if (-not (Test-Path -LiteralPath $outPath)) {
+            $dirNeedsCompile = $true
+            break
+        }
+        $outItem = Get-Item -LiteralPath $outPath
+        if ($outItem.LastWriteTimeUtc -lt $newestInputUtc) {
+            $dirNeedsCompile = $true
+            break
+        }
+    }
+    if ($dirNeedsCompile) {
+        $dirtyDirs += $dir
+    }
+}
+
+$canCompile = Test-Path -LiteralPath $ResourceCompiler
+if ($canCompile) {
+    if ($dirtyDirs.Count -eq 0) {
+        Write-Host "UI textures up-to-date in $publishedRoot; skipping resourcecompiler." -ForegroundColor Green
+    } else {
+        $contentDir = Join-Path $GeneratedRoot 'content\source_mvm_fx'
+        $gameDir = Join-Path $GeneratedRoot 'game\source_mvm_fx'
+        New-Item -ItemType Directory -Force -Path $contentDir, $gameDir | Out-Null
+        # Same junction and gameinfo layout as the render-material build, so this also works on a
+        # machine where the particle converter has never run.
+        foreach ($game in 'csgo','csgo_imported','csgo_core','core') {
+            $link = Join-Path (Split-Path $gameDir -Parent) $game
+            if (-not (Test-Path -LiteralPath $link)) {
+                New-Item -ItemType Junction -Path $link -Target (Join-Path $Cs2Dir "game\$game") | Out-Null
+            }
+        }
+        $gameInfo = Join-Path $gameDir 'gameinfo.gi'
+        if (-not (Test-Path -LiteralPath $gameInfo)) {
+            @'
 "GameInfo"
 {
     game "SOURCE:MVM UI Textures"
@@ -71,26 +120,26 @@ if ($canCompile) {
     }
 }
 '@ | Set-Content -LiteralPath $gameInfo -Encoding ASCII
-    }
+        }
 
-    # The .vtex names its PNG relative to the content root, so both go in under panorama\images.
-    $contentImages = Join-Path $contentDir 'panorama\images'
-    foreach ($vtex in $sources) {
-        $rel = RelativeTo $sourceRoot $vtex.DirectoryName
-        $dest = Join-Path $contentImages $rel
-        New-Item -ItemType Directory -Force -Path $dest | Out-Null
-        Copy-Item -LiteralPath $vtex.FullName -Destination $dest -Force
-        Get-ChildItem -LiteralPath $vtex.DirectoryName -File -Filter '*.png' | Copy-Item -Destination $dest -Force
+        # The .vtex names its PNG relative to the content root, so both go in under panorama\images.
+        $contentImages = Join-Path $contentDir 'panorama\images'
+        foreach ($dir in $dirtyDirs) {
+            $srcDirPath = Join-Path $sourceRoot $dir
+            $dest = Join-Path $contentImages $dir
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            Get-ChildItem -LiteralPath $srcDirPath -File -Filter '*.vtex' | Copy-Item -Destination $dest -Force
+            Get-ChildItem -LiteralPath $srcDirPath -File -Filter '*.png' | Copy-Item -Destination $dest -Force
+
+            & $ResourceCompiler -i (Join-Path $dest '*.vtex') -r -game $gameDir -nop4 -fshallow2
+            if ($LASTEXITCODE -ne 0) { throw "resourcecompiler.exe failed for UI textures in $dir (exit $LASTEXITCODE)." }
+            $out = Join-Path $publishedRoot $dir
+            New-Item -ItemType Directory -Force -Path $out | Out-Null
+            Get-ChildItem -LiteralPath (Join-Path (Join-Path $gameDir 'panorama\images') $dir) -File -Filter '*.vtex_c' |
+                Copy-Item -Destination $out -Force
+        }
+        Write-Host "Compiled UI textures into $publishedRoot" -ForegroundColor Green
     }
-    foreach ($dir in ($sources | ForEach-Object { RelativeTo $sourceRoot $_.DirectoryName } | Sort-Object -Unique)) {
-        & $ResourceCompiler -i (Join-Path (Join-Path $contentImages $dir) '*.vtex') -r -game $gameDir -nop4 -fshallow2
-        if ($LASTEXITCODE -ne 0) { throw "resourcecompiler.exe failed for UI textures in $dir (exit $LASTEXITCODE)." }
-        $out = Join-Path $publishedRoot $dir
-        New-Item -ItemType Directory -Force -Path $out | Out-Null
-        Get-ChildItem -LiteralPath (Join-Path (Join-Path $gameDir 'panorama\images') $dir) -File -Filter '*.vtex_c' |
-            Copy-Item -Destination $out -Force
-    }
-    Write-Host "Compiled UI textures into $publishedRoot" -ForegroundColor Green
 } else {
     Write-Host 'resourcecompiler.exe unavailable (CS2 Workshop Tools not installed); staging the compiled UI textures on disk.' -ForegroundColor Yellow
 }
@@ -98,16 +147,23 @@ if ($canCompile) {
 # Stage whatever the pack holds, and name anything a source expects that is not there: those
 # controls draw blank in game until the pack is rebuilt or restored.
 $missing = @()
+$copied = 0
 foreach ($vtex in $sources) {
     $rel = RelativeTo $sourceRoot $vtex.DirectoryName
     $compiledName = $vtex.Name + '_c'
     $compiledPath = Join-Path (Join-Path $publishedRoot $rel) $compiledName
     if (-not (Test-Path -LiteralPath $compiledPath)) { $missing += (Join-Path $rel $compiledName); continue }
     $stageDir = Join-Path (Join-Path $StageRoot 'panorama\images') $rel
-    New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-    Copy-Item -LiteralPath $compiledPath -Destination $stageDir -Force
+    if (Copy-FileIfChanged $compiledPath (Join-Path $stageDir $compiledName)) {
+        $copied++
+    }
 }
 if ($missing.Count -gt 0) {
     Write-Warning ("compiled UI textures missing from FX\compiled (install CS2 Workshop Tools and rebuild, or restore the pack): " + ($missing -join ', '))
 }
-Write-Host ("Staged " + ($sources.Count - $missing.Count) + " UI textures to " + (Join-Path $StageRoot 'panorama\images')) -ForegroundColor Green
+$presentCount = $sources.Count - $missing.Count
+if ($copied -gt 0) {
+    Write-Host ("Staged $copied of $presentCount UI textures to " + (Join-Path $StageRoot 'panorama\images')) -ForegroundColor Green
+} else {
+    Write-Host ("UI textures up-to-date in " + (Join-Path $StageRoot 'panorama\images') + " ($presentCount files)") -ForegroundColor Green
+}

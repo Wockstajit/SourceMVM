@@ -6,47 +6,140 @@
 #include "../../Shared/AfxConsole.h"
 #include "../ClientEntitySystem.h"
 #include "../RenderSystemDX11Hooks.h"
+#include "../WrpConsole.h"
 #include "AltEnvironment/AltEnvironment.h"
 #include "Environment/EnvironmentScene.h"
 #include "Filmmaker.h"
 #include "Movie/CameraBridge.h"
+#include "Movie/CameraPath.h"
 #include "Movie/DemoScrub.h"
 #include "Movie/SceneRig.h"
+#include "Demo/PlayingDemoPath.h"
+#include "Platform/AgentWire.h"
 #include "Platform/JsonBuilder.h"
+#include "Platform/JsonParser.h"
+#include "Platform/TextEncoding.h"
 #include "Props/Props.h"
 #include "Render/RenderCommand.h"
+#include "Render/RenderSessionDriver.h"
 #include "WorldWarp/WorldWarp.h"
 #include "../../Deps/release/prop/AfxHookSource/SourceSdkShared.h"
 #include "../../Deps/release/prop/cs2/sdk_src/public/cdll_int.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <vector>
 
 extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
 
 namespace Filmmaker {
 namespace {
 
+class StringCommandArgs final : public advancedfx::ICommandArgs {
+public:
+	explicit StringCommandArgs(const std::vector<std::string>& argv) : m_argv(argv) {}
+	int ArgC() override { return int(m_argv.size()); }
+	char const* ArgV(int i) override { return i >= 0 && i < ArgC() ? m_argv[i].c_str() : ""; }
+private:
+	const std::vector<std::string>& m_argv;
+};
+
+// Requests that are still arriving, by nonce, oldest first. Main thread only.
+struct Pending { std::string nonce, body; };
+std::vector<Pending> g_pending;
+constexpr size_t kMaxPending = 16, kMaxRequest = 4 * 1024 * 1024, kMaxOutput = 1024 * 1024;
+
 void Reply(std::string_view nonce, const JsonBuilder& json) {
-	constexpr char hex[] = "0123456789abcdef";
-	const auto& bytes = json.Str();
-	// CS2 wraps console/netcon output lines around 255 bytes; 80 raw bytes = 160 hex chars
-	// plus the "MVM_AGENT <nonce> " prefix stays safely under 200 bytes per line.
-	for (size_t offset = 0; offset < bytes.size(); offset += 80) {
-		std::string chunk;
-		for (size_t i = offset; i < bytes.size() && i < offset + 80; ++i) {
-			const auto c = static_cast<unsigned char>(bytes[i]);
-			chunk.push_back(hex[c >> 4]);
-			chunk.push_back(hex[c & 15]);
-		}
-		advancedfx::Message("MVM_AGENT %.*s %s\n", int(nonce.size()), nonce.data(), chunk.c_str());
-	}
+	// CS2 wraps console and netcon output around 255 bytes: 150 raw bytes are 200 characters, and
+	// the "MVM_AGENT <nonce> " prefix keeps the line under 230.
+	const std::string text = AgentWire::Encode(json.Str());
+	for (size_t offset = 0; offset < text.size(); offset += 200)
+		advancedfx::Message("MVM_AGENT %.*s %.200s\n", int(nonce.size()), nonce.data(), text.c_str() + offset);
 	advancedfx::Message("MVM_AGENT %.*s END\n", int(nonce.size()), nonce.data());
+}
+
+void Refuse(std::string_view nonce, const char* why) {
+	JsonBuilder out;
+	out.BeginObject();
+	out.BoolField("ok", false);
+	out.StringField("error", why);
+	out.EndObject();
+	Reply(nonce, out);
+}
+
+// What a command prints while the agent runs it goes into the reply, whole, instead of the console.
+// Only the running thread is captured; every other thread keeps printing as before.
+thread_local std::string* t_output = nullptr;
+advancedfx::Con_Printf_t g_message = nullptr, g_warning = nullptr;
+
+void Print(advancedfx::Con_Printf_t original, const char* fmt, va_list args) {
+	char stack[1024];
+	va_list copy;
+	va_copy(copy, args);
+	const int length = std::vsnprintf(stack, sizeof(stack), fmt, copy);
+	va_end(copy);
+	if (length < 0) return;
+	std::string heap;
+	const char* text = stack;
+	if (size_t(length) >= sizeof(stack)) {
+		heap.resize(size_t(length) + 1);
+		std::vsnprintf(heap.data(), heap.size(), fmt, args);
+		text = heap.c_str();
+	}
+	if (!t_output) original("%s", text);
+	else if (t_output->size() < kMaxOutput) t_output->append(text, size_t(length));
+}
+void CaptureMessage(const char* fmt, ...) {
+	va_list args; va_start(args, fmt); Print(g_message, fmt, args); va_end(args);
+}
+void CaptureWarning(const char* fmt, ...) {
+	va_list args; va_start(args, fmt); Print(g_warning, fmt, args); va_end(args);
+}
+struct CaptureOutput {
+	explicit CaptureOutput(std::string& out) {
+		if (advancedfx::Message != CaptureMessage) { g_message = advancedfx::Message; advancedfx::Message = CaptureMessage; }
+		if (advancedfx::Warning != CaptureWarning) { g_warning = advancedfx::Warning; advancedfx::Warning = CaptureWarning; }
+		t_output = &out;
+	}
+	~CaptureOutput() { t_output = nullptr; }
+};
+
+// One console line. The hook's own commands run right here, at any length, and their output is
+// returned. Anything else goes to the engine, which queues it: its effect is visible later.
+void RunLine(JsonBuilder& out, const std::string& line) {
+	std::vector<std::string> argv;
+	std::string output, error;
+	bool queued = false;
+	if (!AgentWire::Tokenize(line, argv)) error = "Unbalanced quotes";
+	else if (argv.empty()) error = "Empty command";
+	else if (argv.size() > 1 && !_stricmp(argv[0].c_str(), "mirv_filmmaker") && !_stricmp(argv[1].c_str(), "agent"))
+		error = "Agent requests cannot be nested";
+	else if (const auto callback = WrpFindCommandCallback(argv[0].c_str())) {
+		StringCommandArgs args(argv);
+		CaptureOutput capture(output);
+		try { callback(&args); }
+		catch (const std::exception& e) { error = e.what(); }
+	}
+	else if (line.size() > 500) error = "The engine's own commands are limited to 500 bytes";
+	else if (line.find_first_of("\r\n") != std::string::npos) error = "One command per line";
+	else if (!g_pEngineToClient) error = "The engine is not ready";
+	else {
+		g_pEngineToClient->ExecuteClientCmd(0, line.c_str(), true);
+		queued = true;
+	}
+	out.BeginObject();
+	out.StringField("command", line);
+	out.StringField("output", output);
+	if (queued) out.BoolField("queued", true);
+	if (!error.empty()) out.StringField("error", error);
+	out.EndObject();
 }
 
 void Require(bool valid, const char* message) {
@@ -123,17 +216,51 @@ void Objects(JsonBuilder& out, int offset, int limit) {
 	out.EndArray();
 }
 
-} // namespace
-
-void Agent_RunCommand(advancedfx::ICommandArgs* args) {
+// argv: mirv_filmmaker agent <nonce> <action> [argument ...]
+void RunRequest(std::string_view nonce, const std::vector<std::string>& argv) {
+	StringCommandArgs request(argv);
+	StringCommandArgs* const args = &request;
 	const int argc = args->ArgC();
-	if (argc < 4) return;
-	const std::string_view nonce = args->ArgV(2);
-	if ((nonce.size() != 16 && nonce.size() != 24)
-		|| nonce.find_first_not_of("0123456789abcdef") != std::string_view::npos) return;
 	const std::string_view action = args->ArgV(3);
 	try {
+		if (action == "run") { // run <console line> ...: works on the main menu too
+			JsonBuilder out;
+			out.BeginObject();
+			out.BoolField("ok", true);
+			out.Key("results"); out.BeginArray();
+			for (int i = 4; i < argc; ++i) RunLine(out, args->ArgV(i));
+			out.EndArray();
+			out.EndObject();
+			Reply(nonce, out);
+			return;
+		}
 		auto* demo = g_pEngineToClient ? g_pEngineToClient->GetDemoFile() : nullptr;
+		if (action == "status") { // what this game is doing, with or without a replay
+			const bool playing = demo && (demo->IsDemoPaused() || demo->IsPlayingDemo());
+			JsonBuilder out;
+			out.BeginObject();
+			out.BoolField("ok", true);
+			out.IntField("pid", GetCurrentProcessId());
+			out.StringField("map", Environment::CurrentMapName());
+			out.StringField("demo", playing ? WideToUtf8(PlayingDemoPath()) : "");
+			out.IntField("tick", playing ? demo->GetDemoTick() : -1);
+			out.BoolField("paused", playing && demo->IsDemoPaused());
+			out.BoolField("rendering", Render_IsJobActive() || AfxStreams_IsRcording());
+			// A finished job still plays back to where the replay was before it, and a change of map
+			// reopens the replay and seeks back.
+			out.BoolField("busy", Render_IsJobActive() || AfxStreams_IsRcording() || DemoScrub_Active() || SwitchingPlayingCopy());
+			const RenderProgress& job = RenderSessionDriver_Progress();
+			out.Key("render"); out.BeginObject();
+			out.StringField("phase", job.phase);
+			out.IntField("frames", job.framesDone);
+			out.IntField("framesTotal", job.framesTotal);
+			out.StringField("take", job.takeDirUtf8);
+			out.StringField("error", job.lastError);
+			out.EndObject();
+			out.EndObject();
+			Reply(nonce, out);
+			return;
+		}
 		const bool paused = demo && demo->IsDemoPaused();
 		Require(demo && (paused || demo->IsPlayingDemo()) && demo->GetDemoTick() >= 0,
 			"Open an offline CS2 replay first");
@@ -161,8 +288,11 @@ void Agent_RunCommand(advancedfx::ICommandArgs* args) {
 			out.DoubleField("fov", fov);
 			out.BoolField("freeCamera", CameraBridge_GetFreeCamEnabled());
 			out.BoolField("cameraOwned", CameraPathOwnsView() || SceneRig_LookThrough() > 0);
+			out.BoolField("rendering", Render_IsJobActive() || AfxStreams_IsRcording());
 		} else if (action == "players" && argc == 4) {
 			Players(out);
+		} else if (action == "path" && argc == 4) { // the camera path, in project.mvm's own form
+			out.StringField("path", CameraPathRef().SerializedPath());
 		} else if ((action == "props" || action == "objects") && argc == 6) {
 			const int offset = Integer(args->ArgV(4), 0, 1000000);
 			const int limit = Integer(args->ArgV(5), 1, 40);
@@ -176,7 +306,13 @@ void Agent_RunCommand(advancedfx::ICommandArgs* args) {
 			Require(argc >= 5 && session == args->ArgV(4), "The replay changed; refresh scene state");
 			Require(!Render_IsJobActive() && !AfxStreams_IsRcording() && !DemoScrub_Active(),
 				"Finish rendering or scrubbing before changing the scene");
-			if (action == "camera" && argc == 12) {
+			if (action == "set_path" && argc == 6) {
+				CameraPath& path = CameraPathRef();
+				path.StopPreview();
+				Require(path.AdoptSerialized(args->ArgV(5)), "That is not a camera path");
+				path.Save();
+				out.IntField("markers", path.Count());
+			} else if (action == "camera" && argc == 12) {
 				Require(!worldMoved, "Static map clearance is unavailable for a moved environment");
 				Require(!CameraPathOwnsView() && SceneRig_LookThrough() <= 0,
 					"Stop the camera path, follow camera, or scene camera before taking the free camera");
@@ -187,7 +323,13 @@ void Agent_RunCommand(advancedfx::ICommandArgs* args) {
 				const double yaw = Number(args->ArgV(9), -180, 180);
 				const double roll = Number(args->ArgV(10), -180, 180);
 				const double fov = Number(args->ArgV(11), 1, 179);
-				g_pEngineToClient->ExecuteClientCmd(0, "mirv_input cfg offsetMode ownLast", true);
+				if (auto mirvInput = WrpFindCommandCallback("mirv_input")) {
+					static const std::vector<std::string> kOffsetArgs{ "mirv_input", "cfg", "offsetMode", "ownLast" };
+					StringCommandArgs offsetArgs(kOffsetArgs);
+					mirvInput(&offsetArgs);
+				} else {
+					g_pEngineToClient->ExecuteClientCmd(0, "mirv_input cfg offsetMode ownLast", true);
+				}
 				CameraBridge_SetFreeCamEnabled(true);
 				CameraBridge_SetCameraPose(x, y, z, pitch, yaw, roll, fov);
 				out.BoolField("queued", true);
@@ -264,13 +406,49 @@ void Agent_RunCommand(advancedfx::ICommandArgs* args) {
 		out.EndObject();
 		Reply(nonce, out);
 	} catch (const std::exception& error) {
-		JsonBuilder out;
-		out.BeginObject();
-		out.BoolField("ok", false);
-		out.StringField("error", error.what());
-		out.EndObject();
-		Reply(nonce, out);
+		Refuse(nonce, error.what());
 	}
+}
+
+} // namespace
+
+// mirv_filmmaker agent <nonce> + <piece>   one piece of the request, in order
+// mirv_filmmaker agent <nonce> go          run it; the request is a JSON array of strings
+void Agent_RunCommand(advancedfx::ICommandArgs* args) {
+	const int argc = args->ArgC();
+	if (argc < 4) return;
+	const std::string nonce = args->ArgV(2);
+	if (nonce.size() != 16 || nonce.find_first_not_of("0123456789abcdef") != std::string::npos) return;
+	const auto pending = std::find_if(g_pending.begin(), g_pending.end(),
+		[&](const Pending& p) { return p.nonce == nonce; });
+	const std::string_view step = args->ArgV(3);
+	if (step == "+" && argc == 5) {
+		if (pending == g_pending.end()) {
+			if (g_pending.size() >= kMaxPending) g_pending.erase(g_pending.begin());
+			g_pending.push_back({ nonce, args->ArgV(4) });
+		} else if (pending->body.size() < kMaxRequest) {
+			pending->body += args->ArgV(4);
+		}
+		return;
+	}
+	if (step != "go" || argc != 4) return;
+	std::string body, json;
+	if (pending != g_pending.end()) {
+		body = std::move(pending->body);
+		g_pending.erase(pending);
+	}
+	JsonValue request;
+	if (!AgentWire::Decode(body, json) || !JsonParse(json, request)
+		|| request.type != JsonValue::Type::Array || request.arr.empty()) {
+		Refuse(nonce, "The request did not arrive whole");
+		return;
+	}
+	std::vector<std::string> argv{ "mirv_filmmaker", "agent", nonce };
+	for (const JsonValue& value : request.arr) {
+		if (value.type != JsonValue::Type::String) { Refuse(nonce, "Request arguments must be strings"); return; }
+		argv.push_back(value.str);
+	}
+	RunRequest(nonce, argv);
 }
 
 } // namespace Filmmaker

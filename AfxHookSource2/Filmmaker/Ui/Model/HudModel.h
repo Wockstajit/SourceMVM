@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace Filmmaker {
 namespace Ui {
@@ -59,7 +60,9 @@ struct HudModel {
 
 		// The keys the CONTROLS card names, as the user bound them (Input/Keybinds.h).
 		std::string keyHide = "F8", keyBack = "\xE2\x86\x90", keyForward = "\xE2\x86\x92", keyXray = "X";
-		std::string keyPlace = "K", keyPlay = "J", keyDelete = "L", keyEdit = "F";
+		std::string keyPlace = "K", keyPlay = "J", keyDelete = "L", keyEdit = "F", keyEase = "F9";
+		int easeKey = 0;              // keyEase as an ImGuiKey, 0 = F9
+		std::vector<int> directorKeys; // every key a director action is on, as ImGuiKeys
 	} movie;
 
 	// The quiet pill that answers a wheel step on the free cam's speed or the field of view.
@@ -96,6 +99,8 @@ struct HudModel {
 		Kind kind = Kind::None;
 		std::string a, b;             // clocks: elapsed and length ("0:12", "1:30"); b empty: runs until stopped
 		std::string recordKey = "F6", playKey = "F7";
+		int elapsedSec = -1;          // seconds elapsed (-1 when none), for progress bar & change-gated formatting
+		int lengthSec = -1;           // total length in seconds (-1 runs until stopped)
 	} takes;
 
 	// The line that says which key opens the menu, in a private match while it is closed.

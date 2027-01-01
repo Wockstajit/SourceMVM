@@ -3,7 +3,7 @@
     python Python/verify/compare-map-data.py <reference-dir> <candidate-dir> <map> [<map> ...]
 
 Each dir holds <map>.json (format 4 manifest) plus digest-named payloads: .lights.json (compact
-format 1), .mvmocclusion (MVMOCC01) and .mvmcasters (MVMCAST7), both in the compressed container (Python/lib/mvm_cache.py), and any skybox caster payloads.
+format 1), .mvmocclusion (MVMOCC01) and .mvmcasters (MVMCAST7 or MVMCAST8), both in the compressed container (Python/lib/mvm_cache.py), and any skybox caster payloads.
 Use it to check a change to the native map extractor against a previous extraction of the same
 game files. Every criterion and tolerance is printed; exits 1 if any check fails.
 """
@@ -80,7 +80,8 @@ def read_occlusion(path):
 
 def read_casters(path, reference=False):
     data = mvm_cache.read_payload(path)
-    has_water = data[:8] == b'MVMCAST7'
+    has_rt_scene = data[:8] == b'MVMCAST8'
+    has_water = has_rt_scene or data[:8] == b'MVMCAST7'
     assert has_water or (reference and data[:8] == b'MVMCAST6'), path
     cutouts, _, rvc, ric = struct.unpack_from('<iiii', data, 8)
     o = 24
@@ -111,7 +112,8 @@ def read_casters(path, reference=False):
         wc, = struct.unpack_from('<i', data, o); o += 4
         assert wc >= 0, path
         water = np.frombuffer(data, np.float32, wc * 9, o).reshape(-1, 3); o += wc * 36
-    assert o == len(data), 'trailing bytes in ' + path
+    # The RT scene after the shared payload is not compared here (RtMvmCast8Tests covers it).
+    assert o == len(data) or (has_rt_scene and data[o:o + 8] == b'MVM8RT01'), 'trailing bytes in ' + path
     return dict(rpos=rpos, ridx=ridx, ralb=ralb, cuts=cuts, stained=stained, water=water)
 
 

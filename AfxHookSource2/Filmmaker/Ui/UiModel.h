@@ -32,6 +32,16 @@ namespace Filmmaker {
 namespace Ui {
 
 struct Model {
+	// Always-filled core (filled on every active/open frame by Host/UiModelFill.cpp):
+	//   shell, hud, demo, path, timeline, sceneKeys
+	//
+	// Lazy-filled section surfaces (filled ONLY while their section is active, or while `live` is
+	// active for bots/sceneEditor):
+	//   follow, customize, configCamera, look, sceneObjects, effects, nodes, ragdolls, bots, render,
+	//   sceneEditor
+	// Cross-section UI code must NOT read lazy-filled surfaces belonging to another section; use
+	// the always-fresh query helpers below instead.
+
 	ShellModel shell;
 	DemoModel demo;
 	CameraPathModel path;
@@ -49,6 +59,14 @@ struct Model {
 	RenderModel render;
 	HudModel hud;
 	SceneEditorModel sceneEditor;
+
+	// Always-fresh workflow query helpers (derived strictly from the 6 always-filled core models).
+	bool InDemo() const { return shell.context == ShellModel::Context::Demo && demo.loaded; }
+	bool InLive() const { return shell.Live(); }
+	bool HasPlayablePath() const { return path.keys.size() >= 2; }
+	bool HasCustomRenderRange() const { return timeline.renderRange && timeline.renderOut > timeline.renderIn; }
+	bool FollowViewActive() const { return demo.view == DemoModel::View::Follow; }
+	const std::string& ActiveMap() const { return !demo.map.empty() ? demo.map : shell.map; }
 };
 
 } // namespace Ui

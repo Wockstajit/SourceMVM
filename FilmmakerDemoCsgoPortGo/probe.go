@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"math"
 	"math/rand"
 	"os"
@@ -195,9 +196,12 @@ func marshalProbeOutput(out probeOutput) ([]byte, error) {
 	return buf, nil
 }
 
+// The header server name of every demo this tool writes.
+const portServerName = "SOURCE:MVM CS:GO Port"
+
 // Auto-discovers recent CS2 PBDEMS2 demos (protocol >= 14172) to use as schema/baseline/AG2 donors.
 func donorCandidatePaths(cs2Dir string) []string {
-	var dirs []string
+	var dirs, userDirs []string
 	if cs2Dir != "" {
 		dirs = append(dirs,
 			filepath.Join(cs2Dir, "game", "csgo", "replays"),
@@ -213,7 +217,7 @@ func donorCandidatePaths(cs2Dir string) []string {
 			for _, line := range strings.Split(string(raw), "\n") {
 				dir := strings.TrimSpace(strings.TrimPrefix(line, "\xef\xbb\xbf"))
 				if dir != "" {
-					dirs = append(dirs, dir)
+					userDirs = append(userDirs, dir)
 				}
 			}
 		}
@@ -226,65 +230,121 @@ func donorCandidatePaths(cs2Dir string) []string {
 	}
 	var cands []cand
 	seen := map[string]bool{}
+	add := func(full string, e fs.DirEntry) {
+		name := strings.ToLower(e.Name())
+		if !strings.HasSuffix(name, ".dem") {
+			return
+		}
+		// Converted demos and smoke captures are not schema donors.
+		if strings.HasPrefix(name, "csgo_port_") || strings.HasSuffix(name, ".native-smoke.dem") ||
+			name == "repaired.dem" || name == "keyframed.dem" {
+			return
+		}
+		low := strings.ToLower(full)
+		if seen[low] {
+			return
+		}
+		seen[low] = true
+		st, err := e.Info()
+		if err != nil || st.Size() < 1024*1024 {
+			return
+		}
+		cands = append(cands, cand{path: full, size: st.Size(), mtime: st.ModTime().Unix()})
+	}
 	for _, d := range dirs {
 		entries, err := os.ReadDir(d)
 		if err != nil {
 			continue
 		}
 		for _, e := range entries {
-			name := strings.ToLower(e.Name())
-			if e.IsDir() || !strings.HasSuffix(name, ".dem") {
-				continue
-			}
-			// Converted demos and smoke captures are not schema donors.
-			if strings.HasPrefix(name, "csgo_port_") || strings.HasSuffix(name, ".native-smoke.dem") {
-				continue
-			}
-			full := filepath.Join(d, e.Name())
-			low := strings.ToLower(full)
-			if seen[low] {
-				continue
-			}
-			seen[low] = true
-			st, err := e.Info()
-			if err != nil || st.Size() < 1024*1024 {
-				continue
-			}
-			// Quick 8-byte magic check: must be PBDEMS2\0
-			f, err := os.Open(full)
-			if err != nil {
-				continue
-			}
-			var magic [8]byte
-			n, _ := f.Read(magic[:])
-			f.Close()
-			if n == 8 && string(magic[:]) == "PBDEMS2\x00" {
-				cands = append(cands, cand{path: full, size: st.Size(), mtime: st.ModTime().Unix()})
+			if !e.IsDir() {
+				add(filepath.Join(d, e.Name()), e)
 			}
 		}
+	}
+	// The demo list shows demos in subfolders of the user's own folders, so look there as well.
+	for _, root := range outermostDirs(userDirs) {
+		_ = filepath.WalkDir(root, func(path string, e fs.DirEntry, err error) error {
+			if err != nil {
+				if e != nil && e.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if e.IsDir() {
+				name := strings.ToLower(e.Name())
+				if path != root && (name == "repaired" || name == ".git" || name == "node_modules") {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			add(path, e)
+			return nil
+		})
 	}
 	// Prefer newest CS2 demo (highest chance of matching current CS2 client protocol & full weapon baselines)
 	sort.Slice(cands, func(i, j int) bool {
 		return cands[i].mtime > cands[j].mtime
 	})
-	paths := make([]string, len(cands))
-	for i, c := range cands {
-		paths[i] = c.path
+	var paths []string
+	for _, c := range cands {
+		// A demo this tool made is built from another donor and lacks most of the match data.
+		header, err := readDemoFileHeader(c.path)
+		if err != nil || header.GetServerName() == portServerName {
+			continue
+		}
+		paths = append(paths, c.path)
 	}
 	return paths
 }
 
-func findDonorDemo(cs2Dir string) (string, *donorSchema) {
-	cands := donorCandidatePaths(cs2Dir)
-	if len(cands) == 0 {
-		return "", nil
+// Roots without the ones that another root already covers, so nothing is walked twice.
+func outermostDirs(dirs []string) []string {
+	key := func(dir string) string {
+		return strings.TrimRight(strings.ToLower(filepath.Clean(dir)), `\/`) + string(filepath.Separator)
 	}
-	for _, c := range cands {
-		if ds, err := loadDonorSchema(c); err == nil && len(ds.finalBaselines) >= 40 {
-			return c, ds
+	var out []string
+	for i, dir := range dirs {
+		covered := false
+		for j, other := range dirs {
+			if i == j {
+				continue
+			}
+			if key(dir) == key(other) {
+				covered = covered || j < i
+			} else if strings.HasPrefix(key(dir), key(other)) {
+				covered = true
+			}
+		}
+		if !covered {
+			out = append(out, dir)
 		}
 	}
-	return cands[0], nil
+	return out
+}
+
+// The newest demo with full baselines. One that also recorded a 3D skybox wins, because maps with
+// a 3D sky cannot be converted without it.
+func findDonorDemo(cs2Dir string) (string, *donorSchema) {
+	const maxLoads = 12
+	var plainPath string
+	var plain *donorSchema
+	for i, c := range donorCandidatePaths(cs2Dir) {
+		if i == maxLoads {
+			break
+		}
+		ds, err := loadDonorSchema(c)
+		if err != nil || len(ds.finalBaselines) < 40 {
+			continue
+		}
+		if ds.skyboxSpawnGroup != nil {
+			return c, ds
+		}
+		if plain == nil {
+			plainPath, plain = c, ds
+		}
+	}
+	return plainPath, plain
 }
 
 func emitJsonResult(ok bool, outPath, errMsg string, ticks int, dur float64) {

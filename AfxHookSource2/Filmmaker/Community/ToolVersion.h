@@ -21,12 +21,17 @@ const std::string& ToolVersion_Runtime();
 // "0.3.1 hotfix 1", or "dev build".
 std::string ToolVersion_Label();
 
+// An installed release at least this new. False for a dev build and for older releases.
+bool ToolVersion_IsReleaseFrom(int major, int minor);
+
 // The What's new payload for the main menu script (FilmmakerMenu::PushWhatsNew):
 //   {"label":..,"dev":bool,"open":bool,"sections":[{"title","date","top","groups":[{"name","items":[..]}]}]}
 // `open` asks the page to show the window by itself; `top` marks the sections it opens with (the
 // ones newer than the version last seen), the rest sit under EARLIER VERSIONS.
 std::string ToolVersion_WhatsNewJson();
 
+// The window has not been closed for this version yet (never true for a dev build).
+bool ToolVersion_WhatsNewPending();
 // The window was closed: it stays shut until the next update.
 void ToolVersion_MarkWhatsNewSeen();
 // Forget the version last seen, so the window opens again by itself (testing, or to re-read).

@@ -118,34 +118,35 @@ void DeathAnimCard(PanelCtx& c, Column& col, bool& openPicker) {
 
 		col.Gap(6.0f);
 		const Rect row = col.Row(Surf().controlH);
-		if (Button("perplayer", row, T("Choose per-player animations"), ButtonKind::Primary)) openPicker = true;
+		if (Button("perplayer", row, T("Choose per-player animations"), ButtonKind::Plain)) openPicker = true;
 		Tooltip(T("Pick a player and the clip their deaths always play, with a looping preview of each clip."));
 		Note(col, DeathAnimInfo(m));
 	}
 
 	if (Group(c, col, "config.ragdolls.da.playback", T("Playback"), true)) {
+		const bool on = m.daOn;
 		CmdValueRow(c, col, { "blendin", TX("Blend in"), 0.0f, 1.0f, 2, " s", false,
 			TX("How long the body takes to go from the pose the player died in into the animation. "
 			"Short is a sharp reaction; long is a softer, slower start.") },
-			m.daBlendIn, "mirv_filmmaker deathanim blendin");
+			m.daBlendIn, "mirv_filmmaker deathanim blendin", on);
 		CmdValueRow(c, col, { "strength", TX("Animation strength"), 10.0f, 100.0f, 0, "%", false,
 			TX("How firmly the body follows the animation. At 100% it follows closely, at 30% it sags, "
 			"at 10% the animation only nudges it.") },
-			m.daStrength, "mirv_filmmaker deathanim strength");
+			m.daStrength, "mirv_filmmaker deathanim strength", on);
 		CmdValueRow(c, col, { "impact", TX("Grenade blast"), 0.0f, 300.0f, 0, "%", false,
 			TX("How hard a grenade throws the body; the animation plays while it flies. "
 			"0 plays grenade deaths in place. Needs Solid body.") },
-			m.daImpact, "mirv_filmmaker deathanim impact");
+			m.daImpact, "mirv_filmmaker deathanim impact", on);
 		CmdValueRow(c, col, { "blendout", TX("Blend out"), 0.0f, 1.0f, 2, " s", false,
 			TX("How long the animation fades out when the body goes limp, so it does not snap loose. "
 			"0 lets go at once.") },
-			m.daBlendOut, "mirv_filmmaker deathanim blendout");
+			m.daBlendOut, "mirv_filmmaker deathanim blendout", on);
 		ToggleRow(c, col, "walls", TX("React to walls"), m.daWalls, Flip("mirv_filmmaker deathanim walls", m.daWalls),
 			TX("Limbs bend or go limp against walls and objects. If the chest, hips or head hit "
-			"something, the whole body goes limp."));
+			"something, the whole body goes limp."), on);
 		ToggleRow(c, col, "solid", TX("Solid body"), m.daSolid, Flip("mirv_filmmaker deathanim solid", m.daSolid),
 			TX("Keeps knees, feet and arms out of floors and walls. Off, the body follows the animation "
-			"exactly, even into the ground or through a wall."));
+			"exactly, even into the ground or through a wall."), on);
 	}
 }
 
@@ -153,35 +154,43 @@ void DeathAnimCard(PanelCtx& c, Column& col, bool& openPicker) {
 
 void NervousCard(PanelCtx& c, Column& col) {
 	const M& m = c.m.ragdolls;
+	if (!m.daOn) {
+		if (NoticeBanner("needda", col, NoticeTone::Warn,
+				m.nsOn ? T("Armed \xC2\xB7 needs Death animations") : T("Off \xC2\xB7 needs Death animations"),
+				T("Armed: reactions start as soon as Death animations are switched on."),
+				T("Death animations"), ButtonKind::Plain))
+			c.act.Run("mirv_filmmaker deathanim on");
+	}
+	const bool on = m.nsOn;
 	if (Group(c, col, "config.ragdolls.ns.reactions", T("Reactions"), true)) {
 		ToggleRow(c, col, "reach", TX("Reach for the wound"), m.nsReach, Flip("mirv_filmmaker nervous reach", m.nsReach),
 			TX("Hands go to where the shot landed: a leg is drawn up, a stomach hit curls up, an arm hit "
-			"is clutched with the other hand."));
+			"is clutched with the other hand."), on);
 		ToggleRow(c, col, "breath", TX("Breathing"), m.nsBreath, Flip("mirv_filmmaker nervous breath", m.nsBreath),
-			TX("The chest heaves, fast at first and slowing down, with one last breath at the end."));
+			TX("The chest heaves, fast at first and slowing down, with one last breath at the end."), on);
 		ToggleRow(c, col, "writhe", TX("Writhing"), m.nsWrithe, Flip("mirv_filmmaker nervous writhe", m.nsWrithe),
-			TX("Arms, legs and head move in pain. Grenade and fire deaths thrash and kick their legs."));
+			TX("Arms, legs and head move in pain. Grenade and fire deaths thrash and kick their legs."), on);
 		ToggleRow(c, col, "twitch", TX("Twitches"), m.nsTwitch, Flip("mirv_filmmaker nervous twitch", m.nsTwitch),
-			TX("Short spasms of a hand, foot or the head, more of them as the body fades."));
+			TX("Short spasms of a hand, foot or the head, more of them as the body fades."), on);
 		ToggleRow(c, col, "rollover", TX("Roll over"), m.nsRollOver, Flip("mirv_filmmaker nervous rollover", m.nsRollOver),
-			TX("A body that lands face down tries to turn onto its back before reaching for the wound."));
+			TX("A body that lands face down tries to turn onto its back before reaching for the wound."), on);
 	}
 	if (Group(c, col, "config.ragdolls.ns.timing", T("Timing"), true)) {
 		CmdValueRow(c, col, { "strength", TX("Reaction strength"), 10.0f, 200.0f, 0, "%", false,
 			TX("How hard the body can move while it reacts. Low is a weak, fading struggle; high is a "
 			"violent one.") },
-			m.nsStrength, "mirv_filmmaker nervous strength");
+			m.nsStrength, "mirv_filmmaker nervous strength", on);
 		CmdValueRow(c, col, { "duration", TX("Reaction length"), 2.0f, 20.0f, 1, " s", false,
 			TX("Roughly how long a body reacts before it goes still. Neck and blast deaths fade faster; "
 			"leg and arm wounds last longer.") },
-			m.nsDuration, "mirv_filmmaker nervous duration");
+			m.nsDuration, "mirv_filmmaker nervous duration", on);
 		CmdValueRow(c, col, { "blendin", TX("Reaction blend in"), 0.0f, 2.0f, 2, " s", false,
 			TX("How gradually the reaction starts once the body is down. Longer is softer.") },
-			m.nsBlendIn, "mirv_filmmaker nervous blendin");
+			m.nsBlendIn, "mirv_filmmaker nervous blendin", on);
 		CmdValueRow(c, col, { "blendout", TX("Reaction blend out"), 0.0f, 4.0f, 2, " s", false,
 			TX("How gradually the movement dies away before the body goes still. Hands slide off the "
 			"wound and the breathing settles instead of stopping at once.") },
-			m.nsBlendOut, "mirv_filmmaker nervous blendout");
+			m.nsBlendOut, "mirv_filmmaker nervous blendout", on);
 		Note(col, NervousInfo(m));
 	}
 }
@@ -196,7 +205,7 @@ void DeathWeaponCard(PanelCtx& c, Column& col) {
 			"real bullets. Also turns on the weapon hold."));
 		CmdValueRow(c, col, { "holdms", TX("Hold duration"), 1.0f, 10000.0f, 0, " ms", false,
 			TX("How long the gun stays in the hand before it drops. Applies to new deaths.") },
-			m.weaponHoldMs, "mirv_filmmaker ragdollweapon holdms");
+			m.weaponHoldMs, "mirv_filmmaker ragdollweapon holdms", m.weaponKeep);
 		// The two firing rows only mean something while Involuntary firing is on.
 		CmdValueRow(c, col, { "chance", TX("Firing chance"), 0.0f, 100.0f, 0, "%", false,
 			TX("100% fires on every death. Going back in the demo repeats the same picks.") },
@@ -246,15 +255,16 @@ void PhysicsCard(PanelCtx& c, Column& col) {
 void ActingCard(PanelCtx& c, Column& col) {
 	const M& m = c.m.ragdolls;
 	if (Group(c, col, "config.ragdolls.ma.eyes", T("General"), true, ActingSummary(m).c_str())) {
+		const bool on = m.actingOn;
 		ToggleRow(c, col, "blink", TX("Blink naturally"), m.actingBlink, Flip("mirv_filmmaker methodacting blink", m.actingBlink),
-			TX("Irregular blinks with occasional double blinks. Timing is automatic."));
+			TX("Irregular blinks with occasional double blinks. Timing is automatic."), on);
 		const bool squint = m.actingSquint > 0.0f;
 		ToggleRow(c, col, "squint", TX("Combat squint"), squint, squint ? "mirv_filmmaker methodacting squint 0" : "mirv_filmmaker methodacting squint 0.5",
-			TX("Squint while firing, when hit, near incoming shots, and while blinded by a flashbang."));
+			TX("Squint while firing, when hit, near incoming shots, and while blinded by a flashbang."), on);
 		ToggleRow(c, col, "gaze", TX("Look around"), m.actingGaze, Flip("mirv_filmmaker methodacting gaze", m.actingGaze),
-			TX("Held left and right glances, occasional head turns, and brief looks toward nearby players."));
+			TX("Held left and right glances, occasional head turns, and brief looks toward nearby players."), on);
 		ToggleRow(c, col, "deatheyes", TX("Relax eyes on death"), m.actingDeathEyes, Flip("mirv_filmmaker methodacting deatheyes", m.actingDeathEyes),
-			TX("Eyes roll upward and slightly aside, then rest under partly open lids."));
+			TX("Eyes roll upward and slightly aside, then rest under partly open lids."), on);
 	}
 }
 

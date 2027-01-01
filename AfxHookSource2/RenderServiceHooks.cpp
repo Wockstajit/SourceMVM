@@ -70,7 +70,11 @@ void __fastcall My_Engine2_RenderService_OnClientOutput(void * pUnk0, void * pUn
         bool bFirstExtraPass = true;
         g_bLastPassWasExtra = true;
 
-        bool bHooksAvailable = g_pSceneSystem && g_Old_SceneSystem_WaitForRenderingToComplete && AFXADDR_GET(cs2_SceneSystem_FrameUpdate_vtable_idx);
+        const size_t frameUpdateIdx = AFXADDR_GET(cs2_SceneSystem_FrameUpdate_vtable_idx);
+        const bool bHooksAvailable = g_pSceneSystem && g_Old_SceneSystem_WaitForRenderingToComplete && frameUpdateIdx;
+        void (__fastcall * pFrameUpdate)(void *, unsigned char) = bHooksAvailable
+            ? (void (__fastcall *)(void *, unsigned char))((*(void***)g_pSceneSystem)[frameUpdateIdx])
+            : nullptr;
 
         while(RenderSystemDX11_EngineThread_HasNextRenderPass()) {
             // The previous render must be FINISHED before its pass ends and the next one is primed.
@@ -95,11 +99,8 @@ void __fastcall My_Engine2_RenderService_OnClientOutput(void * pUnk0, void * pUn
 
             RenderSystemDX11_EngineThread_BeginNextRenderPass();
 
-            if(bHooksAvailable) {
-                void ** vtable = *(void***)g_pSceneSystem;
-
-                void (__fastcall * FrameUpdate)(void *, unsigned char) = (void (__fastcall *)(void *, unsigned char))(vtable[AFXADDR_GET(cs2_SceneSystem_FrameUpdate_vtable_idx)]);
-                FrameUpdate(g_pSceneSystem, 1);
+            if(pFrameUpdate) {
+                pFrameUpdate(g_pSceneSystem, 1);
 
                 // Note:
                 // We are wasteful here, since we always wait for the render to finish and begin a new render,

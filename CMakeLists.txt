@@ -15,6 +15,17 @@ if(MSVC AND CMAKE_GENERATOR MATCHES "^Visual Studio")
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/MP>)
 endif()
 
+# Package functions and global data into individual COMDATs and drop unreferenced inline
+# definitions in MSVC Release builds so linker /OPT:REF and /OPT:ICF can strip dead code/data
+# and shrink .obj/.pdb files with zero runtime trade-off.
+if(MSVC)
+    add_compile_options(
+        $<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release>>:/Gy>
+        $<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release>>:/Gw>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Zc:inline>
+    )
+endif()
+
 # The Visual Studio presets name the platform (-A x64 or -A Win32). Ninja presets have no
 # platform, so take it from the compiler that the developer prompt selected.
 if(CMAKE_GENERATOR_PLATFORM)
@@ -190,6 +201,19 @@ elseif(AFX_TARGET_PLATFORM STREQUAL "x64")
         add_subdirectory("AfxHookSource2/Deadlock")
     endif()
 
+    set(_afx_source2_runtime_deps
+        AfxHookSource2
+        EnvironmentShaderBundle
+        MapDataTool
+    )
+    if(TARGET FilmmakerDemoInfoHelper)
+        list(APPEND _afx_source2_runtime_deps
+            FilmmakerDemoInfoHelper
+            BlenderSmokeDemoHelper
+            FilmmakerDemoKeyframesHelper
+        )
+    endif()
+
     if(AFX_SOURCE2_ONLY)
         # Injector package (x64 binaries) without the Win32 HLAE GUI stack.
         # The Electron launcher is intentionally built by its own app script.
@@ -197,11 +221,11 @@ elseif(AFX_TARGET_PLATFORM STREQUAL "x64")
 
         if(AFX_DEADLOCK)
             add_custom_target(advancedfx ALL
-                DEPENDS AfxHookSource2 AfxHookDeadlock injector
+                DEPENDS ${_afx_source2_runtime_deps} AfxHookDeadlock injector
             )
         else()
             add_custom_target(advancedfx ALL
-                DEPENDS AfxHookSource2 injector
+                DEPENDS ${_afx_source2_runtime_deps} injector
             )
         endif()
     else()
@@ -216,7 +240,7 @@ elseif(AFX_TARGET_PLATFORM STREQUAL "x64")
         add_subdirectory("AfxHookSource")
 
         add_custom_target(advancedfx ALL
-            DEPENDS AfxHookSource AfxHookSource2
+            DEPENDS AfxHookSource ${_afx_source2_runtime_deps}
         )
     endif()
 endif()

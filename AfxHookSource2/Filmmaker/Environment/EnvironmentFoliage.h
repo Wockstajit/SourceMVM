@@ -2,7 +2,13 @@
 #include <d3d11.h>
 #include <cstddef>
 #include "EnvironmentMath.h"
+struct ID3D11ShaderReflection;
 namespace Filmmaker::Environment {
+// Thread-local cache sharing one D3DReflect pass across vertex-shader observers called
+// back-to-back in CreateVertexShader (NoteFoliageShader -> NoteViewmodelShader ->
+// NoteAnimatedCasterShader / NoteParticleShadowShader).
+HRESULT ReflectVertexShaderCached(const void *code,size_t bytes,ID3D11ShaderReflection **out);
+void ClearVertexShaderReflectionCache();
 // Native D3D draw observation only; never changes the engine's bindings or constants.
 void NoteFoliageShader(ID3D11VertexShader*,const void*,size_t);
 void ObserveFoliageInputs(ID3D11DeviceContext*);

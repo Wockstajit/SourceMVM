@@ -4,8 +4,6 @@
 
 #include "ParticleFxInternal.h"
 
-#include "../Config/PracticeSessionFlag.h" // a practice session saves nothing
-
 #include "../Platform/AtomicFile.h"
 #include "../Platform/JsonBuilder.h"
 #include "../Platform/JsonParser.h"
@@ -69,7 +67,7 @@ std::string SettingsJson() {
 }
 
 // The construction defaults as that JSON, taken the first time the settings are loaded, before the
-// file is read. A practice session (Clippy's tutorial) puts them back.
+// file is read. A config preset starts from them.
 std::string g_defaultSettingsJson;
 
 bool ReadSettingsFile(JsonValue& root) {
@@ -137,18 +135,10 @@ void ParticleFx::LoadSettings() {
 }
 
 bool ParticleFx::SaveSettings() const {
-	// A practice session keeps its effects in memory; the file stays the user's.
-	if (PracticeSession_Active())
-		return true;
 	const std::filesystem::path file(SettingsPath());
 	std::error_code ec;
 	std::filesystem::create_directories(file.parent_path(), ec);
 	return WriteFileAtomic(file.wstring(), SettingsJson()) == ERROR_SUCCESS;
-}
-
-void ParticleFx::ResetSettingsToDefaults() {
-	ApplyDefaults();
-	AfterSettingsReplaced();
 }
 
 std::string ParticleFx::PresetJson() const { return SettingsJson(); }
@@ -160,15 +150,6 @@ void ParticleFx::ApplyPresetJson(const std::string &text) {
 		ApplySettings(root);
 	AfterSettingsReplaced();
 	SaveSettings();
-}
-
-void ParticleFx::ReloadSettings() {
-	// Defaults first, then the file over them: a missing file means the user had the defaults.
-	ApplyDefaults();
-	JsonValue root;
-	if (ReadSettingsFile(root))
-		ApplySettings(root);
-	AfterSettingsReplaced();
 }
 
 } // namespace Filmmaker

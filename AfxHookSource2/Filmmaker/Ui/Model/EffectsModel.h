@@ -58,11 +58,11 @@ struct EffectsModel {
 	struct WorldWarp {
 		int mode = WarpOff;          // WarpMode
 		bool on = false;
-		float planetScale = 1.15f, planetSpin = 0.0f, planetTilt = 0.0f, planetConformal = 0.85f, planetRimSoftness = 0.25f;
+		float planetRadius = 900.0f, planetFlatRadius = 200.0f;
 		float horizonBend = 0.85f, horizonFlatRadius = 260.0f, horizonCurve = 2.0f;
-		float waveHeight = 140.0f, waveLength = 650.0f, waveSpeed = 2.5f, waveDirection = 0.0f, waveFlatRadius = 120.0f;
+		float waveHeight = 90.0f, waveLength = 1400.0f, waveSpeed = 1.5f, waveDirection = 0.0f, waveFlatRadius = 300.0f;
 		bool waveRadial = false;
-		float foldAngle = 72.0f, foldAxisYaw = 0.0f, foldOffset = 280.0f, foldSoftness = 160.0f;
+		float foldAngle = 72.0f, foldAxisYaw = 0.0f, foldOffset = 280.0f, foldSoftness = 700.0f;
 		bool foldFlipSide = false;
 		bool useSceneOrigin = false;
 		float origin[3] = {};

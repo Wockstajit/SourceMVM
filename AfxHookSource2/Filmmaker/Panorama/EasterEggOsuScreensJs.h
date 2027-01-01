@@ -48,7 +48,7 @@ R"EGJS(
     osuPauseShade.style.backgroundColor = '#05030acc';
     var osuPsSong = osuDLabel(osuPauseS, 'center'), osuPsTitle = osuDLabel(osuPauseS, 'center'), osuPsHint = osuDLabel(osuPauseS, 'center');
     var osuPsBtns = [osuHC(osuPauseS), osuHC(osuPauseS), osuHC(osuPauseS)];
-    var OSU_PAUSE = [[T('continue'), '#7ac943', 'continue', 'esc'], [T('retry'), '#f7a933', 'retry', 'R'], [T('quit'), '#e6455f', 'quit', 'Q']];
+    var OSU_PAUSE = [[T('continue'), '#7ac943', 'continue', 'P'], [T('retry'), '#f7a933', 'retry', 'R'], [T('quit'), '#e6455f', 'quit', 'Q']];
 
     var osuFailShade = osuFull(osuFailS);
     osuFailShade.style.backgroundColor = '#2a0610d6';

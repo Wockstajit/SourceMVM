@@ -2,6 +2,7 @@
 
 #include "CamIO.h"
 
+#include <cstdlib>
 #include <string>
 #include <sstream>
 #include <share.h>
@@ -51,7 +52,7 @@ CamExport::~CamExport()
 
 void CamExport::WriteFrame(double width, double height, const CamData & camData)
 {
-	m_Ofs << camData.Time << " " << camData.XPosition << " " << camData.YPosition << " " << camData.ZPosition << " " << camData.XRotation << " " << camData.YRotation << " " << camData.ZRotation << " " << DoFovScaling(width, height, camData.Fov) << std::endl;
+	m_Ofs << camData.Time << " " << camData.XPosition << " " << camData.YPosition << " " << camData.ZPosition << " " << camData.XRotation << " " << camData.YRotation << " " << camData.ZRotation << " " << DoFovScaling(width, height, camData.Fov) << '\n';
 }
 
 void afx_std_string_remove_CR(std::string & inOutValue) {
@@ -156,7 +157,9 @@ bool CamImport::GetCamData(double time, double width, double height, CamData & o
 		if (m_Ifs.seekg(m_DataStart, std::ios_base::beg).bad()) return false;
 		if(!ReadDataLine(m_LastFrame))
 			return false;
-		
+		std::streampos lastLineEnd = m_Ifs.tellg();
+		m_CurPos = m_DataStart;
+
 		CamData curFrame;
 		while (loPos < hiPos) {
 			size_t curPos = (loPos + hiPos) / 2;
@@ -174,29 +177,35 @@ bool CamImport::GetCamData(double time, double width, double height, CamData & o
 				continue;
 			}
 
+			std::streampos lineStart = m_Ifs.tellg();
 			if (ReadDataLine(curFrame)) {
-				float sub = (curFrame.Time - m_FirstFrameTime) - (time - m_StartTime);
+				double sub = (curFrame.Time - m_FirstFrameTime) - (time - m_StartTime);
 
-				if (sub == 0) {
-					m_CurPos = curPos;
+				if (sub == 0.0) {
+					m_CurPos = (size_t)lineStart;
 					m_LastFrame = curFrame;
+					lastLineEnd = m_Ifs.tellg();
 					break;
 				}
-				else if (sub > 0) {
+				else if (sub > 0.0) {
 					hiPos = curPos;
 				}
 				else {
-					loPos = curPos;
-					m_CurPos = curPos;
+					loPos = curPos + 1;
+					m_CurPos = (size_t)lineStart;
 					m_LastFrame = curFrame;
+					lastLineEnd = m_Ifs.tellg();
 				}
 			}
-			
-			if (m_Ifs.bad())
-				return false;
-			
-			hiPos = curPos;
+			else {
+				if (m_Ifs.bad())
+					return false;
+				hiPos = curPos;
+			}
 		}
+
+		m_Ifs.clear(std::ios::eofbit);
+		if (m_Ifs.seekg(lastLineEnd).bad()) return false;
 
 		m_LastQuat = Afx::Math::Quaternion::FromQREulerAngles(Afx::Math::QREulerAngles::FromQEulerAngles(Afx::Math::QEulerAngles(m_LastFrame.YRotation, m_LastFrame.ZRotation, m_LastFrame.XRotation)));
 		m_NextFrame = m_LastFrame;
@@ -247,16 +256,42 @@ bool CamImport::GetCamData(double time, double width, double height, CamData & o
 
 bool CamImport::ReadDataLine(CamData & outCamData)
 {
-	std::string line;
+	char stackBuf[512];
+	std::string heapBuf;
+	const char * p = nullptr;
 
-	if (!std::getline(m_Ifs, line, '\n'))
+	if (m_Ifs.getline(stackBuf, sizeof(stackBuf), '\n')) {
+		p = stackBuf;
+	}
+	else if (m_Ifs.fail() && !m_Ifs.eof() && !m_Ifs.bad()) {
+		m_Ifs.clear(m_Ifs.rdstate() & ~std::ios::failbit);
+		heapBuf.assign(stackBuf);
+		std::string rest;
+		if (!std::getline(m_Ifs, rest, '\n') && heapBuf.empty())
+			return false;
+		heapBuf += rest;
+		p = heapBuf.c_str();
+	}
+	else {
 		return false;
+	}
 
-	afx_std_string_remove_CR(line);
+	double vals[8];
+	for (int i = 0; i < 8; ++i) {
+		char * end = nullptr;
+		vals[i] = std::strtod(p, &end);
+		if (end == p)
+			return false;
+		p = end;
+	}
 
-	std::istringstream iss(line);
-
-	iss >> outCamData.Time >> outCamData.XPosition >> outCamData.YPosition >> outCamData.ZPosition >> outCamData.XRotation >> outCamData.YRotation >> outCamData.ZRotation >> outCamData.Fov;
-
-	return !iss.fail();
+	outCamData.Time = vals[0];
+	outCamData.XPosition = vals[1];
+	outCamData.YPosition = vals[2];
+	outCamData.ZPosition = vals[3];
+	outCamData.XRotation = vals[4];
+	outCamData.YRotation = vals[5];
+	outCamData.ZRotation = vals[6];
+	outCamData.Fov = vals[7];
+	return true;
 }

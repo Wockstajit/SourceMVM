@@ -64,8 +64,13 @@ bool GraphExpHost::DemoLoaded() const { return NativeDemoBar_DemoLoaded(); }
 
 bool GraphExpHost::AdoptPathChanges(const char* why) {
 	const CameraPath& cp = CameraPathRef();
-	if (m_pathSeenValid && GraphExpModel::SameMarkers(cp.Markers(), m_pathSeen))
+	const uint64_t seq = cp.RebuildSeq();
+	if (m_pathSeenValid && seq == m_seenRebuildSeq)
 		return false;
+	if (m_pathSeenValid && GraphExpModel::SameMarkers(cp.Markers(), m_pathSeen)) {
+		m_seenRebuildSeq = seq;
+		return false;
+	}
 	const int keysBefore = m_model.TotalKeys();
 	const bool smooth = cp.GetInterp() == CameraPath::Interp::Bezier;
 	bool changed;
@@ -84,6 +89,7 @@ bool GraphExpHost::AdoptPathChanges(const char* why) {
 	}
 	m_pathSeen = cp.Markers();
 	m_pathSeenValid = true;
+	m_seenRebuildSeq = cp.RebuildSeq();
 	if (changed) BumpRev();
 	if (MvmDebugLog_Active())
 		MvmDebugLog_Linef("graph.adopt", "why=%s pathCount=%d keysBefore=%d keys=%s changed=%d seeded=%d",
@@ -307,6 +313,7 @@ void GraphExpHost::SyncToCameraPath() {
 	cp.ReplaceMarkersFromGraph(baked, pushUndo);
 	m_pathSeen = cp.Markers();
 	m_pathSeenValid = true;
+	m_seenRebuildSeq = cp.RebuildSeq();
 	// Show the edit: a dragged key or handle reshapes the path at the playhead, so the camera
 	// follows the gesture for as long as it keeps baking (see DrivingNow).
 	m_editDriveFrames = 2;

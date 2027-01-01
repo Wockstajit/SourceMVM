@@ -1,9 +1,10 @@
 // The speed / FOV toast: the port of the pill in Panorama/MovieHudJs.h (showToast). Display only.
 //
-// While the UI is up the director card is hidden, so a wheel step on the free cam's speed or the field
-// of view would change something unseen. This quiet pill says which value moved and where it is now:
-// centred across the game picture, 17% down it. It fades in fast, holds while the steps keep coming,
-// then fades out slowly. A fresh start shows nothing old.
+// While the UI is up (demo editor or private-match Scene Editor) the director card is hidden, so a
+// wheel step on the free cam's speed or the field of view would change something unseen. This quiet
+// single-slot pill says which value moved and where it is now: centred across the game picture,
+// ducking cleanly beneath panels, TakesLine and any stationary MarkerHud prompt banner. It enters
+// snappily, holds continuously while notches arrive (zero blink on re-trigger), and fades out cleanly.
 
 #include "HudCommon.h"
 
@@ -20,7 +21,10 @@ namespace Ui {
 
 namespace {
 
-constexpr double kIn = 0.2, kHold = 1.1, kOut = 0.55;
+constexpr double kIn = 0.08, kHold = 1.25, kOut = 0.35;
+
+Rect s_toastRect;
+int s_toastFrame = -100;
 
 // "1.25x" with trailing zeros dropped, as the old pill wrote it.
 const char* TrimmedSpeed(float v) {
@@ -43,69 +47,109 @@ public:
 		const HudModel::Toast& t = c.m.hud.toast;
 		const double now = ImGui::GetTime();
 		if (m_seen < 0) m_seen = t.seq; // a fresh start shows nothing old
+		if (!c.ui.open) {
+			// Clear active toast on UI close so paused ImGui::GetTime() never replays a stale ghost on reopen.
+			m_seen = t.seq;
+			m_kind = 0;
+			return false;
+		}
 		if (t.seq != m_seen) {
 			m_seen = t.seq;
-			if (c.ui.open && c.m.shell.demoPlaying && (t.kind == 1 || t.kind == 2)) {
+			if ((c.m.shell.demoPlaying || c.m.shell.Live()) && (t.kind == 1 || t.kind == 2)) {
+				const double curA = AlphaAt(now, c.ui.reducedMotion);
 				m_kind = t.kind;
 				m_dir = t.dir;
-				m_speed = t.speed;
-				if (now - m_shownAt > kHold) m_inAt = now; // fading in again only from a resting pill
+				// Preserve opacity continuity if re-triggered mid-fade-out (no blink to 0.0).
+				m_inAt = now - curA * kIn;
 				m_shownAt = now;
 			}
 		}
-		return c.ui.open && m_kind != 0 && now - m_shownAt < kHold + kOut;
+		const double span = c.ui.reducedMotion ? kHold : (kHold + kOut);
+		return m_kind != 0 && (now - m_shownAt) < span;
 	}
 
 	void Draw(PanelCtx& c, const Rect& game) override {
 		HudScope scope;
 		const double now = ImGui::GetTime();
-		const double since = now - m_shownAt;
-		float alpha = 1.0f;
 		const bool reduced = c.ui.reducedMotion;
-		if (!reduced && now - m_inAt < kIn) alpha = (float)((now - m_inAt) / kIn);
-		if (since > kHold) alpha = reduced ? 0.0f : (float)std::max(0.0, 1.0 - (since - kHold) / kOut);
+		const float alpha = (float)AlphaAt(now, reduced);
 		if (alpha <= 0.0f) return;
-		const float lift = reduced ? 0.0f : S(6.0f) * (1.0f - alpha);
+		const double since = now - m_shownAt;
+		const float lift = reduced ? 0.0f : S(5.0f) * (1.0f - alpha);
 
 		const bool speed = m_kind == 1;
 		const char* caption = speed ? T("CAMERA SPEED") : T("FIELD OF VIEW");
-		const char* value = speed ? TrimmedSpeed(m_speed) : Fmt("%d\xC2\xB0", (int)std::lround(c.m.shell.camFov));
+		// Read live model speed & FOV every frame so async engine applies never lag one notch behind.
+		const char* value = speed ? TrimmedSpeed(c.m.hud.toast.speed) : Fmt("%d\xC2\xB0", (int)std::lround(c.m.shell.camFov));
 		// Speed up is faster; the FOV wheel-up zooms in (a lower FOV), so its arrow follows the number.
 		const bool up = speed ? m_dir > 0 : m_dir < 0;
 
-		const float padX = S(16.0f), padY = S(8.0f), gap = S(12.0f), arrow = S(12.0f);
-		const float capW = CaptionWidth(caption, 2.0f);
-		const ImVec2 vs = TextSize(FontRole::Title, value);
-		const float w = padX * 2.0f + capW + gap + vs.x + S(8.0f) + arrow;
-		const float h = padY * 2.0f + vs.y;
+		const float padX = S(16.0f), padY = S(9.0f), gap = S(12.0f), arrow = S(12.0f);
+		const float capW = CaptionWidth(caption, 1.8f);
+		const float valH = LineH(FontRole::Title);
+		// Fixed tabular slot width sized to worst-case value so the centered pill never twitches per notch.
+		const float valSlotW = std::max(
+			TabularTextWidth(FontRole::Title, speed ? "20.00x" : "179\xC2\xB0"),
+			TabularTextWidth(FontRole::Title, value));
+		const float valW = TabularTextWidth(FontRole::Title, value);
+		const float w = std::ceil(padX * 2.0f + capW + gap + valSlotW + S(8.0f) + arrow);
+		const float h = std::ceil(padY * 2.0f + valH + S(3.0f));
+		const Rect safe = HudSafeRect(game, false);
 		const float x = std::floor(game.Center().x - w * 0.5f);
-		const float y = std::floor(game.min.y + game.H() * 0.17f - lift);
+		// Resolve panel/banner clearance on the resting rect BEFORE applying vertical lift so entrance
+		// animation never triggers discrete jumps near panel edges.
+		const float restY = std::floor(std::max(safe.min.y, game.min.y + game.H() * 0.17f));
 		std::vector<Rect> panels = PanelRects(game);
-		Rect takes;
-		if (TakesLineRect(takes)) panels.push_back(takes); // drawn first, near the same height
-		const Rect pill = ClearDown(Rect::XYWH(x, y, w, h), game, panels);
+		Rect takes, banner;
+		if (TakesLineRect(takes)) panels.push_back(takes);
+		if (MarkerBannerRect(banner)) panels.push_back(banner);
+		Rect pill = ClearDown(Rect::XYWH(x, restY, w, h), game, panels);
+		if (lift > 0.0f) {
+			const float dy = std::min(lift, std::max(0.0f, pill.min.y - safe.min.y));
+			pill.min.y -= dy;
+			pill.max.y -= dy;
+		}
+		s_toastRect = pill;
+		s_toastFrame = ImGui::GetFrameCount();
 
 		ImDrawList* dl = HudBackground();
-		const Surface& s = HudSurface();
-		dl->AddRectFilled(pill.min, pill.max, Fade(s.panel, alpha), S(6.0f));
-		dl->AddRect(pill.min, pill.max, Fade(s.panelLine, alpha), S(6.0f), 0, 1.0f);
+		GlassPill(dl, pill, alpha);
+		const float contentCY = pill.min.y + (pill.H() - S(3.0f)) * 0.5f;
 		float cx = pill.min.x + padX;
-		Caption(dl, ImVec2(cx, pill.Center().y - LineH(FontRole::Caption) * 0.5f), Fade(Ink::Muted, alpha), caption, 2.0f);
+		Caption(dl, ImVec2(cx, contentCY - LineH(FontRole::Caption) * 0.5f), Fade(Ink::Muted, alpha), caption, 1.8f);
 		cx += capW + gap;
-		Text(dl, FontRole::Title, ImVec2(cx, pill.min.y + padY), Fade(Ink::Strong, alpha), value);
-		cx += vs.x + S(8.0f);
-		DrawIcon(dl, up ? Icon::ChevronUp : Icon::ChevronDown, ImVec2(cx + arrow * 0.5f, pill.Center().y), arrow,
+		TabularText(dl, FontRole::Title, ImVec2(cx + (valSlotW - valW), contentCY - valH * 0.5f), Fade(Ink::Strong, alpha), value);
+		cx += valSlotW + S(8.0f);
+		DrawIcon(dl, up ? Icon::ChevronUp : Icon::ChevronDown, ImVec2(cx + arrow * 0.5f, contentCY), arrow,
 			Fade(Acc().base, alpha));
+		const float holdRemain = std::clamp(1.0f - (float)(since / kHold), 0.0f, 1.0f);
+		HudProgressBar(dl, pill, holdRemain, Acc().base, alpha * 0.85f);
 	}
 
 private:
+	double AlphaAt(double now, bool reduced) const {
+		if (m_kind == 0) return 0.0;
+		const double since = now - m_shownAt;
+		if (reduced) return (since >= 0.0 && since < kHold) ? 1.0 : 0.0;
+		if (since < 0.0 || since >= kHold + kOut) return 0.0;
+		double a = 1.0;
+		if (now - m_inAt < kIn) a = std::max(0.0, (now - m_inAt) / kIn);
+		if (since > kHold) a = std::min(a, std::max(0.0, 1.0 - (since - kHold) / kOut));
+		return a;
+	}
+
 	int m_seen = -1;
 	int m_kind = 0, m_dir = 0;
-	float m_speed = 1.0f;
 	double m_shownAt = -100.0, m_inAt = -100.0;
 };
 
 } // namespace
+
+bool CamToastRect(Rect& out) {
+	if (s_toastFrame != ImGui::GetFrameCount()) return false;
+	out = s_toastRect;
+	return true;
+}
 
 Hud* CamToastHud() {
 	static CamToastHudImpl s;

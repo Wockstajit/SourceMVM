@@ -29,10 +29,12 @@ GroundFogFrameInfo PrepareGroundFog(ID3D11DeviceContext *ctx, const Frame &frame
 // AddRef'd, or null. Capture runs just before CS2 draws its transparent effects; Prepare, in a later
 // render of that frame, compares it with the finished frame and says whether the mask is bound. Without
 // a source there is no mask and the fog is measured to the surface behind every effect.
+// worldX, worldY: the share of the target the world is drawn into (below 100% render scale, its top left
+// part). The mask always covers the finished picture.
 using FogSceneTargetSource = ID3D11Texture2D *(*)(unsigned width, unsigned height);
 void SetFogSceneTargetSource(FogSceneTargetSource source);
 void CaptureFogBeforeTransparents(ID3D11DeviceContext *immediate);
-bool PrepareFogFrontMask(ID3D11DeviceContext *ctx, unsigned width, unsigned height);
+bool PrepareFogFrontMask(ID3D11DeviceContext *ctx, unsigned width, unsigned height, float worldX, float worldY, bool needNearby = true);
 // Pixel stage: t35 fluid state, t36 floor map, t37 smoothed fog amount, t38 how much fog each floor
 // holds, t39 effects mask, t40 the most effects hid nearby, s6 linear clamp. Unavailable parts bind null.
 void BindGroundFog(ID3D11DeviceContext *ctx);

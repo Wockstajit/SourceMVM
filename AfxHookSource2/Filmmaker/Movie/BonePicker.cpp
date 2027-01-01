@@ -59,9 +59,11 @@ struct Picker {
 };
 
 // Written on the main thread only, always under g_mutex; the main thread reads it without the
-// lock, view setup copies it under the lock.
+// lock, view setup copies it under the lock. g_openAtomic mirrors g_p.open so BonePicker_ViewSetup
+// skips g_mutex on every idle frame.
 std::mutex g_mutex;
 Picker g_p;
+std::atomic<bool> g_openAtomic{ false };
 // mvm_debug: frames left to log the selected bone as the panel state and the view setup read it.
 std::atomic<int> g_poseProbeFrames{0};
 
@@ -252,6 +254,7 @@ void Open() {
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);
 		g_p = p;
+		g_openAtomic.store(true, std::memory_order_release);
 	}
 	MvmDebugLog_Linef("bonepicker.open", "entity=%d handle=%llu bones=%d selected=%s gun=%d paused=%d",
 		p.entity, (unsigned long long)p.handle, (int)bones.size(), p.selected.c_str(), p.gun ? 1 : 0, p.pausedByUs ? 1 : 0);
@@ -275,6 +278,7 @@ void Close(bool use, const char* reason) {
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);
 		g_p = Picker();
+		g_openAtomic.store(false, std::memory_order_release);
 		g_viewBody = ViewRead();
 		g_viewGun = ViewRead();
 	}
@@ -424,7 +428,7 @@ void BonePicker_RunFrame(bool cameraEditorActive) {
 	else if (FollowCameraRef().State().targetEntityIndex != g_p.entity) Close(false, "target changed");
 }
 
-bool BonePicker_IsOpen() { return g_p.open; }
+bool BonePicker_IsOpen() { return g_openAtomic.load(std::memory_order_relaxed); }
 
 std::string BonePicker_StateJson() {
 	if (!g_p.open) return "{\"open\":false}";
@@ -494,6 +498,7 @@ std::string BonePicker_StateJson() {
 }
 
 bool BonePicker_ViewSetup(double& x, double& y, double& z, double& pitch, double& yaw, double& roll, double& fov) {
+	if (!g_openAtomic.load(std::memory_order_acquire)) return false;
 	Picker p;
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);

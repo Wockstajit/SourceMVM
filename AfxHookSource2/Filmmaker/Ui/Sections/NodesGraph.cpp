@@ -37,9 +37,10 @@ constexpr float kNodeW = 200.0f;
 constexpr float kHdr = 24.0f;
 constexpr float kBody = 56.0f;
 constexpr float kRow = 18.0f;
-constexpr float kPin = 12.0f;
+constexpr float kPin = 14.0f;          // screen-space pin hit radius at 1080p (nearest-Euclidean picks cleanly at all zooms)
+constexpr float kPinSnap = 22.0f;      // magnetic snap radius while dragging/clicking a wire
 constexpr float kNodeHGuess = 80.0f;   // NODE_H: where a node added at the canvas centre is centred
-constexpr float kTitleH = 30.0f;
+constexpr float kTitleH = 32.0f;
 constexpr int kAddRows = 10;           // rows the add menu shows before it scrolls
 
 // ------------------------------------------------------------------------------------------- state
@@ -48,11 +49,14 @@ struct Gesture {
 	enum Kind : uint8_t { None, Move, Wire, Pan, Param } kind = None;
 	int id = -1;          // the node moved or whose row is dragged; the wire's source
 	int row = -1;
+	int origTo = -1;      // when picking up an existing wire from an input: restored on cancel
+	int origToPort = 0;
 	float ox = 0.0f, oy = 0.0f;  // where the press was inside the node (graph)
 	int nx = 0, ny = 0;   // the node's place while it is dragged
 	ImVec2 start;         // press, screen px
 	float px = 0.0f, py = 0.0f;  // pan at the press
 	bool moved = false;
+	bool midPan = false;
 };
 
 struct Held {
@@ -85,12 +89,16 @@ struct State {
 	bool canvasInit = false;
 	bool canvasLast = false;           // the feature's canvas flag last frame
 	FloatWin vfWin;                    // Viewfinder: the graph's own window, moved by its title bar, sized by its corner
+	bool wantFrameAll = false;         // Home / Ctrl+0 request from Keys()
+	bool wantQuickAdd = false;         // Ctrl+Shift+A request from Keys()
 	// menus
 	int menuNode = -1;
 	int menuEdge = -1;
 	float addX = 0.0f, addY = 0.0f;    // where an added node goes (graph)
 	int addLink = -1;                  // the node whose wire was dropped there
-	char addQuery[32] = {};
+	char addQuery[64] = {};
+	int addPick = 0;                   // active keyboard-selected index in AddMenu
+	bool addScrollToPick = false;
 	bool addFocus = false;
 	bool addOpenNow = false;
 	bool nodeMenuNow = false;
@@ -159,33 +167,100 @@ struct WirePoly {
 };
 
 struct Hit {
-	enum Kind : uint8_t { None, Out, In, Param, Body, Wire } kind = None;
+	enum Kind : uint8_t { None, Out, In, Toggle, Param, Body, Wire } kind = None;
 	const Node* n = nullptr;
 	int port = 0;
 	int row = -1;
 	const Edge* e = nullptr;
 };
 
-Hit HitAt(const State& s, const NodesModel& m, ImVec2 g, float zoom, const std::vector<WirePoly>& wires) {
+// Engine-free compatibility & cycle check mirroring EffectNodesMath.h CheckConnect.
+bool CanConnectLocal(const NodesModel& m, int fromId, int toId, int toPort) {
+	if (fromId <= 0 || toId <= 0 || fromId == toId) return false;
+	const Node* from = m.Find(fromId);
+	const Node* to = m.Find(toId);
+	if (!from || !to || from->Output()) return false;
+	int ins[2];
+	const int k = Inputs(*to, ins);
+	bool hasPort = false;
+	for (int j = 0; j < k; ++j) if (ins[j] == toPort) hasPort = true;
+	if (!hasPort) return false;
+	if (PortIsMask(*to, toPort) != from->mask) return false;
+	// Cycle check: walk upstream from `fromId`; if we reach `toId`, connecting would loop.
+	std::vector<int> stack{ fromId };
+	std::vector<int> seen;
+	while (!stack.empty()) {
+		const int id = stack.back();
+		stack.pop_back();
+		if (id == toId) return false;
+		if (std::find(seen.begin(), seen.end(), id) != seen.end()) continue;
+		seen.push_back(id);
+		for (const Edge& e : m.edges)
+			if (e.to == id) stack.push_back(e.from);
+	}
+	return true;
+}
+
+// Nearest-Euclidean-distance hit test: prevents Port 0 & Port 1 (22u apart) from ever colliding at low zoom.
+// When `wireFrom > 0`, snaps magnetically to the nearest compatible input pin (or compatible node body).
+Hit HitAt(const State& s, const NodesModel& m, ImVec2 g, float zoom, const std::vector<WirePoly>& wires, int wireFrom = -1) {
 	Hit h;
-	const float r = kPin / zoom;
+	const float r = (wireFrom > 0 ? kPinSnap : kPin) / zoom;
+	const float r2 = r * r;
+	float bestD2 = FLT_MAX;
 	for (size_t i = m.nodes.size(); i-- > 0;) {
 		const Node& n = m.nodes[i];
-		if (!n.Output()) {
+		if (!n.Output() && (wireFrom <= 0 || n.id == wireFrom)) {
 			const ImVec2 o = PinAt(s, n, -1);
-			if (std::fabs(g.x - o.x) <= r && std::fabs(g.y - o.y) <= r) { h.kind = Hit::Out; h.n = &n; return h; }
+			const float dx = g.x - o.x, dy = g.y - o.y, d2 = dx * dx + dy * dy;
+			if (d2 <= r2 && d2 < bestD2) {
+				bestD2 = d2;
+				h = Hit();
+				h.kind = Hit::Out;
+				h.n = &n;
+			}
 		}
 		int ins[2];
 		const int k = Inputs(n, ins);
 		for (int j = 0; j < k; ++j) {
+			if (wireFrom > 0 && !CanConnectLocal(m, wireFrom, n.id, ins[j])) continue;
 			const ImVec2 ip = PinAt(s, n, ins[j]);
-			if (std::fabs(g.x - ip.x) <= r && std::fabs(g.y - ip.y) <= r) { h.kind = Hit::In; h.n = &n; h.port = ins[j]; return h; }
+			const float dx = g.x - ip.x, dy = g.y - ip.y, d2 = dx * dx + dy * dy;
+			if (d2 <= r2 && d2 < bestD2) {
+				bestD2 = d2;
+				h = Hit();
+				h.kind = Hit::In;
+				h.n = &n;
+				h.port = ins[j];
+			}
 		}
 	}
+	if (h.kind != Hit::None) return h;
+
 	for (size_t i = m.nodes.size(); i-- > 0;) {
 		const Node& n = m.nodes[i];
 		const ImVec2 p = PosOf(s, n);
 		if (g.x >= p.x && g.x <= p.x + kNodeW && g.y >= p.y && g.y <= p.y + NodeH(n)) {
+			// Dropping a wire onto a compatible node's body snaps cleanly to its compatible input port.
+			if (wireFrom > 0) {
+				int ins[2];
+				const int k = Inputs(n, ins);
+				int bestPort = -1;
+				float bd2 = FLT_MAX;
+				for (int j = 0; j < k; ++j) {
+					if (!CanConnectLocal(m, wireFrom, n.id, ins[j])) continue;
+					const ImVec2 ip = PinAt(s, n, ins[j]);
+					const float dx = g.x - ip.x, dy = g.y - ip.y, d2 = dx * dx + dy * dy;
+					if (d2 < bd2) { bd2 = d2; bestPort = ins[j]; }
+				}
+				if (bestPort >= 0) { h.kind = Hit::In; h.n = &n; h.port = bestPort; return h; }
+			}
+			const float toggleW = std::min(kNodeW * 0.3f, std::max(22.0f, 20.0f / zoom));
+			if (!n.Output() && g.y <= p.y + kHdr && g.x <= p.x + toggleW) {
+				h.kind = Hit::Toggle;
+				h.n = &n;
+				return h;
+			}
 			const int row = (int)std::floor((g.y - (p.y + kHdr + kBody)) / kRow);
 			h.n = &n;
 			if (row >= 0 && row < Rows(n) && g.x >= p.x + 6.0f && g.x <= p.x + kNodeW - 6.0f) { h.kind = Hit::Param; h.row = row; }
@@ -193,9 +268,13 @@ Hit HitAt(const State& s, const NodesModel& m, ImVec2 g, float zoom, const std::
 			return h;
 		}
 	}
+	const float wireHit = 8.5f / zoom;
+	float bestWire = wireHit;
 	for (const WirePoly& w : wires)
-		for (int i = 0; i + 1 < kCurvePts; ++i)
-			if (SegDist(g, w.pts[i], w.pts[i + 1]) < 6.0f / zoom) { h.kind = Hit::Wire; h.e = w.e; return h; }
+		for (int i = 0; i + 1 < kCurvePts; ++i) {
+			const float d = SegDist(g, w.pts[i], w.pts[i + 1]);
+			if (d < bestWire) { bestWire = d; h.kind = Hit::Wire; h.e = w.e; }
+		}
 	return h;
 }
 
@@ -347,38 +426,64 @@ void Pin(ImDrawList* dl, ImVec2 c, float r, ImU32 fill, ImU32 ring, float a) {
 	dl->AddCircle(c, r, Fade(ring, a), 16, std::max(1.0f, r * 0.36f));
 }
 
-void DrawCard(ImDrawList* dl, const State& s, const View& v, const Node& n, bool sel, bool pending, const std::string& hotPin,
-	const NodesModel& m) {
+struct PinKey {
+	bool valid = false;
+	int nodeId = -1;
+	int port = 0;
+	bool isOut = false;
+	bool MatchIn(int id, int p) const { return valid && !isOut && nodeId == id && port == p; }
+	bool MatchOut(int id) const { return valid && isOut && nodeId == id; }
+};
+
+void DrawCard(ImDrawList* dl, const State& s, const View& v, const Node& n, bool sel, bool pending, const PinKey& hotPin,
+	const Hit& hit, int wireFrom, const NodesModel& m) {
 	const ImVec2 p = PosOf(s, n);
 	const float k = v.k;
 	const float h = NodeH(n);
 	const ImVec2 a = v.ToScreen(p);
 	const Rect r(a.x, a.y, a.x + kNodeW * k, a.y + h * k);
 	const ImU32 acc = AccentOf(n);
-	const float al = n.enabled ? 1.0f : 0.5f;
-	const float rad = 5.0f * k;
-	dl->AddRectFilled(r.min, r.max, Fade(sel ? kCardFillSel : kCardFill, al), rad);
-	dl->AddRectFilled(r.min, ImVec2(r.max.x, r.min.y + kHdr * k), Fade(acc, (sel ? 0.25f : 0.15f) * al), rad, ImDrawFlags_RoundCornersTop);
-	dl->AddRect(r.min, r.max, Fade(acc, (sel ? 1.0f : 0.4f) * al), rad, 0, std::max(1.0f, (sel ? 2.0f : 1.0f) * k));
+	const bool active = m.on && n.enabled;
+	const float al = active ? 1.0f : 0.52f;
+	const float rad = std::max(S(3.0f), 5.0f * k);
+	const Surface& sf = Surf();
 
-	// Head: the node's name (user data: shortened) and its kind.
-	const char* tag = TagOf(n);
-	const float tagSize = ZSize(FontRole::Tiny, 9.0f * v.zoom);
-	const ImVec2 tagSz = ZMeasure(FontRole::Tiny, tagSize, tag);
+	// Keep card fill opaque even when bypassed so bright CS2 maps never bleed through text (A-13).
+	Shadow(dl, r, rad, S(sel ? 10.0f : 6.0f), Fade(Ink::OnFill, sel ? 0.55f : 0.35f));
+	dl->AddRectFilled(r.min, r.max, sel ? CardFillSelColor() : CardFillColor(), rad);
+	dl->AddRectFilled(r.min, ImVec2(r.max.x, r.min.y + kHdr * k), Fade(acc, (sel ? 0.24f : 0.14f) * al), rad, ImDrawFlags_RoundCornersTop);
+	dl->AddLine(ImVec2(r.min.x + rad, r.min.y + 0.5f), ImVec2(r.max.x - rad, r.min.y + 0.5f), sf.topRim, 1.0f);
+	const bool bodyHot = (hit.kind == Hit::Body || hit.kind == Hit::Toggle) && hit.n && hit.n->id == n.id;
+	dl->AddRect(r.min, r.max, Fade(acc, (sel ? 1.0f : (bodyHot ? 0.68f : 0.42f)) * al), rad, 0, std::max(1.0f, (sel ? 2.0f : 1.0f) * k));
+
+	// Head: 1-click bypass dot (non-Output), node name (legibility floor at low zoom), and kind tag.
 	const float hy = r.min.y + kHdr * k * 0.5f;
-	ZText(dl, FontRole::Tiny, tagSize, ImVec2(r.max.x - 8.0f * k - tagSz.x, hy - tagSz.y * 0.5f), Fade(acc, al), tag);
-	const float titleSize = ZSize(FontRole::BodyBold, 12.0f * v.zoom);
-	const float titleMax = kNodeW * k - 24.0f * k - tagSz.x;
+	float titleX = r.min.x + 8.0f * k;
+	if (!n.Output()) {
+		const bool hotToggle = hit.kind == Hit::Toggle && hit.n && hit.n->id == n.id;
+		const float dotR = std::max(S(3.6f), 4.0f * k);
+		const ImVec2 tc(r.min.x + std::max(S(11.0f), 11.0f * k), hy);
+		if (hotToggle) dl->AddCircleFilled(tc, dotR + S(3.0f), Fade(acc, 0.25f), 16);
+		if (n.enabled) dl->AddCircleFilled(tc, dotR, Fade(acc, m.on ? 1.0f : 0.45f), 16);
+		else dl->AddCircle(tc, dotR, hotToggle ? Ink::Body : Ink::Muted, 16, std::max(1.2f, S(1.4f)));
+		titleX = tc.x + dotR + std::max(S(6.0f), 6.0f * k);
+	}
+	const char* tag = (!n.enabled && !n.Output()) ? T("Off") : TagOf(n);
+	const float tagSize = std::max(ZSize(FontRole::Tiny, 8.5f), ZSize(FontRole::Tiny, 9.5f * v.zoom));
+	const ImVec2 tagSz = ZMeasure(FontRole::Tiny, tagSize, tag);
+	ZText(dl, FontRole::Tiny, tagSize, ImVec2(r.max.x - 8.0f * k - tagSz.x, hy - tagSz.y * 0.5f),
+		(!n.enabled && !n.Output()) ? Ink::Muted : Fade(acc, al), tag);
+	const float titleSize = std::max(ZSize(FontRole::BodyBold, 9.5f), ZSize(FontRole::BodyBold, 12.0f * v.zoom));
+	const float titleMax = std::max(S(24.0f), r.max.x - 14.0f * k - tagSz.x - titleX);
 	char buf[160];
-	// Ellipsize works at the role's own size: hand it the room at that size.
 	const float scaleBack = FontDrawSize(FontRole::BodyBold) / std::max(titleSize, 0.01f);
 	const char* title = Ellipsize(FontRole::BodyBold, T(n.label.c_str()), titleMax * scaleBack, buf, sizeof(buf));
-	ZText(dl, FontRole::BodyBold, titleSize, ImVec2(r.min.x + 8.0f * k, hy - ZMeasure(FontRole::BodyBold, titleSize, title).y * 0.5f),
-		Fade(Ink::Strong, al), title);
+	ZText(dl, FontRole::BodyBold, titleSize, ImVec2(titleX, hy - ZMeasure(FontRole::BodyBold, titleSize, title).y * 0.5f),
+		Fade(Ink::Strong, active ? 1.0f : 0.62f), title);
 
-	// Pins and their names.
-	const float pinR = 5.5f * k;
-	const float portSize = ZSize(FontRole::Small, 11.0f * v.zoom);
+	// Pins and their names (minimum screen radius >= S(4.5f), live compatible-target halo while wiring).
+	const float basePinR = std::max(S(4.5f), 5.8f * k);
+	const float portSize = std::max(ZSize(FontRole::Small, 8.5f), ZSize(FontRole::Small, 11.0f * v.zoom));
 	const float half = (kNodeW * 0.5f - 14.0f) * k;
 	int ins[2];
 	const int nIn = Inputs(n, ins);
@@ -386,27 +491,34 @@ void DrawCard(ImDrawList* dl, const State& s, const View& v, const Node& n, bool
 		const int port = ins[j];
 		const ImVec2 pc = v.ToScreen(PinAt(s, n, port));
 		const ImU32 pcol = PortIsMask(n, port) ? kMaskColor : kFxColor;
-		const bool hot = hotPin == std::to_string(n.id) + ":in:" + std::to_string(port);
+		const bool hot = hotPin.MatchIn(n.id, port);
 		const bool wired = m.EdgeInto(n.id, port) != nullptr;
-		Pin(dl, pc, pinR, hot ? Ink::Strong : (wired ? pcol : kPinEmpty), pcol, al);
+		const bool compat = wireFrom > 0 && CanConnectLocal(m, wireFrom, n.id, port);
+		const float pinAl = wireFrom > 0 ? (compat ? 1.0f : 0.22f) : al;
+		const float pr = (hot || compat) ? basePinR * (hot ? 1.32f : 1.15f) : basePinR;
+		if (compat) dl->AddCircleFilled(pc, pr + S(3.0f), Fade(pcol, hot ? 0.45f : 0.22f), 16);
+		Pin(dl, pc, pr, hot ? Ink::Strong : (wired ? pcol : PinEmptyColor()), pcol, pinAl);
 		const char* lbl = T(PortLabel(n, port));
 		const float sz = FitSize(FontRole::Small, portSize, lbl, half);
-		ZText(dl, FontRole::Small, sz, ImVec2(r.min.x + 11.0f * k, pc.y - ZMeasure(FontRole::Small, sz, lbl).y * 0.5f), Fade(Ink::Soft, al), lbl);
+		ZText(dl, FontRole::Small, sz, ImVec2(r.min.x + 11.0f * k, pc.y - ZMeasure(FontRole::Small, sz, lbl).y * 0.5f),
+			Fade(Ink::Soft, pinAl), lbl);
 	}
 	if (!n.Output()) {
 		const ImVec2 pc = v.ToScreen(PinAt(s, n, -1));
-		const bool hot = hotPin == std::to_string(n.id) + ":out";
-		Pin(dl, pc, pinR, (hot || pending) ? Ink::Strong : acc, acc, al);
+		const bool hot = hotPin.MatchOut(n.id);
+		const float pr = (hot || pending) ? basePinR * 1.28f : basePinR;
+		if (hot || pending) dl->AddCircleFilled(pc, pr + S(3.0f), Fade(acc, 0.30f), 16);
+		Pin(dl, pc, pr, (hot || pending) ? Ink::Strong : acc, acc, al);
 		const char* lbl = T("Out");
 		const float sz = FitSize(FontRole::Small, portSize, lbl, half);
 		const ImVec2 ls = ZMeasure(FontRole::Small, sz, lbl);
 		ZText(dl, FontRole::Small, sz, ImVec2(r.max.x - 11.0f * k - ls.x, pc.y - ls.y * 0.5f), Fade(Ink::Soft, al), lbl);
 	}
 
-	// Settings rows: a trough, the value's fill, the name and the value.
+	// Settings rows: trough, fill (or subtle choice pill), hover highlight, name and tabular value.
 	const int rows = Rows(n);
-	const float rowSize = ZSize(FontRole::Small, 10.0f * v.zoom);
-	const float valSize = ZSize(FontRole::NumSmall, 10.0f * v.zoom);
+	const float rowSize = std::max(ZSize(FontRole::Small, 8.0f), ZSize(FontRole::Small, 10.0f * v.zoom));
+	const float valSize = std::max(ZSize(FontRole::NumSmall, 8.0f), ZSize(FontRole::NumSmall, 10.0f * v.zoom));
 	for (int i = 0; i < rows; ++i) {
 		const ParamDef* def = SchemaAt(n.type, i);
 		if (!def) continue;
@@ -414,18 +526,27 @@ void DrawCard(ImDrawList* dl, const State& s, const View& v, const Node& n, bool
 		const float val = ParamValue(s, n, inf.idx);
 		const ImVec2 t0 = v.ToScreen(ImVec2(p.x + 8.0f, p.y + kHdr + kBody + (float)i * kRow));
 		const Rect tr(t0.x, t0.y, t0.x + (kNodeW - 16.0f) * k, t0.y + (kRow - 3.0f) * k);
-		dl->AddRectFilled(tr.min, tr.max, Fade(kPinEmpty, al), 3.0f * k);
-		const float frac = inf.isBool ? (val > 0.5f ? 1.0f : 0.0f)
-			: (!inf.opts.empty() ? 0.0f : std::clamp((val - inf.min) / std::max(inf.max - inf.min, 1e-6f), 0.0f, 1.0f));
-		if (frac > 0.0f)
-			dl->AddRectFilled(tr.min, ImVec2(tr.min.x + tr.W() * frac, tr.max.y), Fade(acc, (inf.isBool ? 0.4f : (sel ? 0.33f : 0.23f)) * al), 3.0f * k);
+		const bool rowHot = (hit.kind == Hit::Param && hit.n && hit.n->id == n.id && hit.row == i)
+			|| (s.g.kind == Gesture::Param && s.g.id == n.id && s.g.row == i);
+		dl->AddRectFilled(tr.min, tr.max, rowHot ? sf.controlHover : PinEmptyColor(), 3.0f * k);
+		if (!inf.opts.empty()) {
+			dl->AddRectFilled(tr.min, tr.max, Fade(acc, (rowHot ? 0.24f : 0.14f) * al), 3.0f * k);
+		} else {
+			const float frac = inf.isBool ? (val > 0.5f ? 1.0f : 0.0f)
+				: std::clamp((val - inf.min) / std::max(inf.max - inf.min, 1e-6f), 0.0f, 1.0f);
+			if (frac > 0.0f)
+				dl->AddRectFilled(tr.min, ImVec2(tr.min.x + tr.W() * frac, tr.max.y),
+					Fade(acc, (inf.isBool ? 0.42f : (sel ? 0.36f : 0.26f)) * al), 3.0f * k);
+		}
+		if (rowHot) dl->AddRect(tr.min, tr.max, Fade(acc, 0.55f), 3.0f * k, 0, 1.0f);
 		const std::string vt = ParamText(inf, val);
 		const ImVec2 vs = ZMeasure(FontRole::NumSmall, valSize, vt.c_str());
-		ZText(dl, FontRole::NumSmall, valSize, ImVec2(tr.max.x - 6.0f * k - vs.x, tr.Center().y - vs.y * 0.5f), Fade(Ink::Strong, al), vt.c_str());
-		const float nameMax = tr.W() - 18.0f * k - vs.x;
+		ZText(dl, FontRole::NumSmall, valSize, ImVec2(tr.max.x - 6.0f * k - vs.x, tr.Center().y - vs.y * 0.5f),
+			Fade(Ink::Strong, active ? 1.0f : 0.65f), vt.c_str());
+		const float nameMax = std::max(S(16.0f), tr.W() - 18.0f * k - vs.x);
 		const float ns = FitSize(FontRole::Small, rowSize, inf.name.c_str(), nameMax);
 		ZText(dl, FontRole::Small, ns, ImVec2(tr.min.x + 6.0f * k, tr.Center().y - ZMeasure(FontRole::Small, ns, inf.name.c_str()).y * 0.5f),
-			Fade(Ink::Soft, al), inf.name.c_str());
+			Fade(Ink::Soft, active ? 1.0f : 0.60f), inf.name.c_str());
 	}
 }
 
@@ -444,11 +565,9 @@ bool MenuBegin(const char* id, ImVec2 size, Rect& out) {
 	const ImVec2 wp = ImGui::GetWindowPos();
 	out = Rect(wp.x, wp.y, wp.x + size.x, wp.y + size.y);
 	ImDrawList* dl = ImGui::GetWindowDrawList();
-	const bool vf = CurrentScope().layout == Layout::Viewfinder;
-	const float rad = S(vf ? 8.0f : Surf().controlRadius);
-	Shadow(dl, out, rad, S(14.0f), Fade(Ink::OnFill, 0.5f));
-	dl->AddRectFilled(out.min, out.max, Surf().panel, rad);
-	dl->AddRect(out.min, out.max, Fade(Acc().base, 0.4f), rad, 0, 1.0f);
+	const Surface& sf = Surf();
+	const float rad = S(sf.popupRadius);
+	ElevatedSurface(dl, out, sf, rad, true, true);
 	return true;
 }
 
@@ -475,6 +594,7 @@ float MenuWidth(const char* const* labels, const char* const* keys, int n) {
 }
 
 void NodeMenu(PanelCtx& c, State& s, const NodesModel& m) {
+	if (!ImGui::IsPopupOpen("##nodes.nodemenu", ImGuiPopupFlags_None)) return;
 	const Node* n = m.Find(s.menuNode);
 	const float rowH = S(28.0f), pad = S(4.0f);
 	if (!n) {
@@ -527,6 +647,7 @@ void NodeMenu(PanelCtx& c, State& s, const NodesModel& m) {
 }
 
 void WireMenu(PanelCtx& c, State& s) {
+	if (!ImGui::IsPopupOpen("##nodes.wiremenu", ImGuiPopupFlags_None)) return;
 	const char* labels[] = { T("Disconnect") };
 	const float rowH = S(28.0f), pad = S(4.0f);
 	Rect r;
@@ -546,13 +667,17 @@ void OpenAddMenu(State& s, float gx, float gy, int linkFrom) {
 	s.addY = gy;
 	s.addLink = linkFrom;
 	s.addQuery[0] = 0;
+	s.addPick = 0;
+	s.addScrollToPick = true;
 	s.addFocus = true;
 	s.addOpenNow = true;
 }
 
 // The add menu: a search line over every node type that fits, at the pointer (Nuke's Tab menu,
-// Blender's Shift+A search). With a wire dropped on empty space it lists only the types that take it.
+// Blender's Shift+A search). Supports Up/Down keyboard navigation + Enter, and filters to compatible
+// types when opened by dropping a wire on empty space.
 void AddMenu(PanelCtx& c, State& s, const NodesModel& m) {
+	if (!ImGui::IsPopupOpen("##nodes.addmenu", ImGuiPopupFlags_None)) return;
 	const Node* from = s.addLink > 0 ? m.Find(s.addLink) : nullptr;
 	std::vector<const TypeInfo*> shown;
 	for (const TypeInfo& ty : Types())
@@ -560,10 +685,13 @@ void AddMenu(PanelCtx& c, State& s, const NodesModel& m) {
 	const bool cats = !s.addQuery[0];
 	const float capH = S(20.0f), rowH = S(26.0f), pad = S(4.0f), boxH = S(28.0f);
 	float contentH = 0.0f;
+	std::vector<float> itemTop(shown.size(), 0.0f);
 	{
 		int last = -1;
-		for (const TypeInfo* ty : shown) {
+		for (size_t i = 0; i < shown.size(); ++i) {
+			const TypeInfo* ty = shown[i];
 			if (cats && (int)ty->cat != last) { last = (int)ty->cat; contentH += capH; }
+			itemTop[i] = contentH;
 			contentH += rowH;
 		}
 		if (shown.empty()) contentH = rowH;
@@ -575,16 +703,36 @@ void AddMenu(PanelCtx& c, State& s, const NodesModel& m) {
 	if (!MenuBegin("##nodes.addmenu", ImVec2(w, pad + boxH + pad + viewH + pad), r)) return;
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 	const Rect box(r.min.x + pad, r.min.y + pad, r.max.x - pad, r.min.y + pad + boxH);
-	SearchField("q", box, s.addQuery, (int)sizeof(s.addQuery), T("Search"), nullptr, s.addFocus);
+	if (SearchField("q", box, s.addQuery, (int)sizeof(s.addQuery), T("Search"), nullptr, s.addFocus)) {
+		s.addPick = 0;
+		s.addScrollToPick = true;
+	}
 	s.addFocus = false;
+	const int sn = (int)shown.size();
+	if (sn > 0) {
+		s.addPick = std::clamp(s.addPick, 0, sn - 1);
+		if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, true)) { s.addPick = (s.addPick + 1) % sn; s.addScrollToPick = true; }
+		else if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true)) { s.addPick = (s.addPick - 1 + sn) % sn; s.addScrollToPick = true; }
+	} else {
+		s.addPick = 0;
+	}
 	const TypeInfo* pick = nullptr;
 	if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) {
-		pick = shown.empty() ? nullptr : shown.front();
+		pick = sn > 0 ? shown[(size_t)s.addPick] : nullptr;
 		// Enter ends ImGui's text edit; with nothing to add, keep typing in the same field.
 		if (!pick) s.addFocus = true;
 	}
 	const bool escape = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
 	const Rect area(r.min.x + pad, box.max.y + pad, r.max.x - pad, box.max.y + pad + viewH);
+	if (s.addScrollToPick && sn > 0) {
+		s.addScrollToPick = false;
+		ImGui::PushID("list");
+		float& sc = *ImGui::GetStateStorage()->GetFloatRef(ImGui::GetID("scroll"), 0.0f);
+		const float top = itemTop[(size_t)s.addPick], bot = top + rowH;
+		if (top < sc) sc = top;
+		else if (bot > sc + area.H()) sc = bot - area.H();
+		ImGui::PopID();
+	}
 	const float scroll = BeginScroll("list", area);
 	float y = area.min.y - scroll;
 	int last = -1;
@@ -592,22 +740,26 @@ void AddMenu(PanelCtx& c, State& s, const NodesModel& m) {
 		const TypeInfo* ty = shown[i];
 		if (cats && (int)ty->cat != last) {
 			last = (int)ty->cat;
-			Caption(dl, ImVec2(area.min.x + S(8.0f), y + capH - TextSize(FontRole::Tiny, "A").y - S(3.0f)), Ink::Faint, T(CatName(ty->cat)), 1.0f,
-				FontRole::Tiny);
+			if (y + capH >= area.min.y && y <= area.max.y)
+				Caption(dl, ImVec2(area.min.x + S(8.0f), y + capH - TextSize(FontRole::Tiny, "A").y - S(3.0f)), Ink::Faint, T(CatName(ty->cat)), 1.0f,
+					FontRole::Tiny);
 			y += capH;
 		}
 		const Rect row(area.min.x, y, area.max.x, y + rowH);
+		y += rowH;
+		if (row.max.y < area.min.y || row.min.y > area.max.y) continue;
 		ImGui::PushID((int)i);
 		const ImGuiID iid = ImGui::GetID("t");
 		ImGui::ItemAdd(ImRect(row.min, row.max), iid);
 		bool hovered = false, held = false;
 		if (ImGui::ButtonBehavior(ImRect(row.min, row.max), iid, &hovered, &held)) pick = ty;
 		ImGui::PopID();
+		if (hovered) s.addPick = (int)i;
 		if (hovered) dl->AddRectFilled(row.min, row.max, Surf().controlHover, S(3.0f));
-		else if (i == 0) dl->AddRectFilled(row.min, row.max, Wash(0x10), S(3.0f));
+		else if ((int)i == s.addPick) dl->AddRectFilled(row.min, row.max, Acc().tint, S(3.0f));
 		dl->AddCircleFilled(ImVec2(row.min.x + S(12.0f), row.Center().y), S(4.0f), ty->mask ? kMaskColor : kFxColor);
-		TextIn(dl, FontRole::Body, Rect(row.min.x + S(25.0f), row.min.y, row.max.x, row.max.y), Ink::Body, T(ty->name), 0.0f);
-		y += rowH;
+		TextIn(dl, FontRole::Body, Rect(row.min.x + S(25.0f), row.min.y, row.max.x, row.max.y),
+			(hovered || (int)i == s.addPick) ? Ink::Strong : Ink::Body, T(ty->name), 0.0f);
 	}
 	if (shown.empty()) TextIn(dl, FontRole::Small, Rect(area.min.x + S(8.0f), y, area.max.x, y + rowH), Ink::Muted, T("No results"), 0.0f);
 	EndScroll("list", area, contentH);
@@ -723,17 +875,58 @@ void Sync(PanelCtx& c) {
 void Keys(PanelCtx& c) {
 	const ImGuiIO& io = ImGui::GetIO();
 	if (io.WantTextInput || ImGui::IsAnyItemActive() || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return;
+	State& s = St();
+	// Canvas navigation & quick-add shortcuts (CS2-safe & Timeline-safe):
+	if (IsOpen(c)) {
+		if (ImGui::IsKeyPressed(ImGuiKey_Home, false) || (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_0, false))) {
+			s.wantFrameAll = true;
+			return;
+		}
+		if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_A, false)) {
+			s.wantQuickAdd = true;
+			return;
+		}
+	}
 	const Node* n = c.m.nodes.Find(SelectedId(c.m.nodes));
 	if (!n || n->Output()) return;
 	if (ImGui::IsKeyPressed(ImGuiKey_Delete, false)) {
-		St().viewMoved = true; // an edit: keep the view
+		s.viewMoved = true; // an edit: keep the view
 		c.act.Run("mirv_filmmaker nodes remove %d", n->id);
 		// The press is spent: a reader later in the frame (the timeline's Del) must not act on it too.
 		ImGui::SetKeyOwner(ImGuiKey_Delete, ImGui::GetID("##nodes.keys"), ImGuiInputFlags_LockThisFrame | ImGuiInputFlags_LockUntilRelease);
 	} else if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D, false)) {
-		St().viewMoved = true; // an edit: keep the view
+		s.viewMoved = true; // an edit: keep the view
 		c.act.Run("mirv_filmmaker nodes duplicate %d", n->id);
+	} else if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_B, false)) {
+		c.act.Run("mirv_filmmaker nodes enable %d %d", n->id, n->enabled ? 0 : 1);
 	}
+}
+
+bool Escape(PanelCtx& c) {
+	State& s = St();
+	if (s.g.kind != Gesture::None) {
+		// Restore a wire that was picked up from an input pin before canceling the drag.
+		if (s.g.kind == Gesture::Wire && s.g.origTo > 0)
+			c.act.Run("mirv_filmmaker nodes connect %d %d %d", s.g.id, s.g.origTo, s.g.origToPort);
+		s.g = Gesture();
+		return true;
+	}
+	if (s.pendingFrom > 0) {
+		s.pendingFrom = -1;
+		return true;
+	}
+	return false;
+}
+
+void Leave() {
+	State& s = St();
+	s.g = Gesture();
+	s.pendingFrom = -1;
+	s.wantFrameAll = false;
+	s.wantQuickAdd = false;
+	s.nodeMenuNow = false;
+	s.wireMenuNow = false;
+	s.addOpenNow = false;
 }
 
 void Overlay(PanelCtx& c, const Rect& game) {
@@ -768,16 +961,31 @@ void Overlay(PanelCtx& c, const Rect& game) {
 	const ImGuiIO& io = ImGui::GetIO();
 	const double now = Now();
 
-	// ---- frame: see-through, so the shot under the graph stays visible; the cards stay solid.
-	const float rad = S(6.0f);
-	dl->AddRectFilled(win.min, win.max, Fade(Ink::OnFill, 0.5f), rad);
+	// ---- frame: dark contrast scrim over the game frame so wires and cards stay legible over bright maps.
+	const Surface& sf = Surf();
+	const float rad = S(sf.cardRadius);
+	dl->AddRectFilled(win.min, win.max, Fade(Tone::HudScrim, m.on ? 0.62f : 0.78f), rad);
 	const Rect bar(win.min.x, win.min.y, win.max.x, win.min.y + S(kTitleH));
-	dl->AddRectFilled(bar.min, bar.max, Surf().panel, rad, ImDrawFlags_RoundCornersTop);
-	dl->AddLine(ImVec2(bar.min.x, bar.max.y), ImVec2(bar.max.x, bar.max.y), Surf().line, 1.0f);
+	dl->AddRectFilled(bar.min, bar.max, sf.panel, rad, ImDrawFlags_RoundCornersTop);
+	dl->AddLine(ImVec2(bar.min.x, bar.max.y), ImVec2(bar.max.x, bar.max.y), sf.line, 1.0f);
 
-	// ---- title bar: caption, the last refused edit, + Add node, Arrange, Frame all, Close.
+	// ---- title bar: caption, master On/Off switch + step badge, refusal note, + Add node, Arrange, Frame all, Zoom %, Close.
 	const char* caption = T("EFFECT NODE GRAPH");
-	Caption(dl, ImVec2(bar.min.x + S(12.0f), bar.Center().y - TextSize(FontRole::Caption, "A").y * 0.5f), Acc().base, caption, 1.6f);
+	float lx = bar.min.x + S(12.0f);
+	Caption(dl, ImVec2(lx, bar.Center().y - TextSize(FontRole::Caption, "A").y * 0.5f), m.on ? Acc().base : Ink::Muted, caption, 1.6f);
+	lx += CaptionWidth(caption, 1.6f) + S(10.0f);
+	{
+		bool masterOn = m.on;
+		const float swW = S(Metric::SwitchW) + S(4.0f);
+		if (Switch("graph.on", Rect(lx, bar.min.y, lx + swW, bar.max.y), masterOn))
+			c.act.Run("mirv_filmmaker nodes toggle");
+		Tooltip(m.on ? T("Off") : T("On"));
+		lx += swW + S(8.0f);
+	}
+	const std::string stepLabel = m.on ? TF("{0} active steps", m.steps) : std::string(T("Off"));
+	const NoticeTone stepTone = !m.on ? NoticeTone::Info : (m.steps > 0 ? NoticeTone::Ok : NoticeTone::Warn);
+	const float badgeW = BadgeWidth(stepLabel.c_str());
+	const float badgeH = S(18.0f);
 	const float bh = S(22.0f), gap = S(4.0f);
 	const float by = bar.Center().y - bh * 0.5f;
 	float x = bar.max.x - S(6.0f);
@@ -787,22 +995,46 @@ void Overlay(PanelCtx& c, const Rect& game) {
 	const char* frameLabel = T("Frame all");
 	const char* arrangeLabel = T("Arrange");
 	const std::string addLabel = std::string("+ ") + T("Add node");
-	const float fw = ButtonWidth(frameLabel), aw = ButtonWidth(arrangeLabel), nw = ButtonWidth(addLabel.c_str());
 	const Rect canvas(win.min.x, bar.max.y, win.max.x, win.max.y);
 	float& zoom = c.Value("config.nodes.zoom", 1.0f);
 	float& panX = c.Value("config.nodes.panx", 0.0f);
 	float& panY = c.Value("config.nodes.pany", 0.0f);
 	zoom = std::clamp(zoom, 0.25f, 2.0f);
 	const float cwG = canvas.W() / Scale(), chG = canvas.H() / Scale();   // the canvas in graph units at 100%
-	bool frameNow = false;
+	const char* zoomLabel = Fmt("%d%%", (int)std::lround(zoom * 100.0f));
+	const float zw = std::max(S(46.0f), ButtonWidth(zoomLabel));
+	const float fw = ButtonWidth(frameLabel), aw = ButtonWidth(arrangeLabel), nw = ButtonWidth(addLabel.c_str());
+	bool frameNow = s.wantFrameAll;
+	s.wantFrameAll = false;
+	if (Button("zoom", Rect(x - zw, by, x, by + bh), zoomLabel, ButtonKind::Quiet)) {
+		if (std::fabs(zoom - 1.0f) > 0.02f) {
+			const float gx = cwG * 0.5f / zoom - panX, gy = chG * 0.5f / zoom - panY;
+			zoom = 1.0f;
+			panX = std::round(cwG * 0.5f - gx);
+			panY = std::round(chG * 0.5f - gy);
+			s.viewMoved = true;
+			c.ui.Touch();
+		} else {
+			frameNow = true;
+		}
+	}
+	Tooltip(T("Zoom"));
+	x -= zw + gap;
 	if (Button("frame", Rect(x - fw, by, x, by + bh), frameLabel, ButtonKind::Plain)) frameNow = true;
+	Tooltip(T("Frame all"), "Home");
 	x -= fw + gap;
-	if (Button("arrange", Rect(x - aw, by, x, by + bh), arrangeLabel, ButtonKind::Plain)) Tidy(c, s, m);
+	if (Button("arrange", Rect(x - aw, by, x, by + bh), arrangeLabel, ButtonKind::Plain, m.nodes.size() > 1)) Tidy(c, s, m);
 	x -= aw + gap;
+	const bool emptyGraph = m.nodes.size() <= 1;
 	if (Button("add", Rect(x - nw, by, x, by + bh), addLabel.c_str(), ButtonKind::Plain)) {
 		OpenAddMenu(s, std::round(cwG * 0.5f / zoom - panX - kNodeW * 0.5f), std::round(chG * 0.5f / zoom - panY - kNodeHGuess * 0.5f), -1);
 	}
+	Tooltip(T("Add node"), "Ctrl+Shift+A");
 	x -= nw + gap;
+	if (lx + badgeW + S(8.0f) <= x) {
+		Badge(dl, Rect(lx, bar.Center().y - badgeH * 0.5f, lx + badgeW, bar.Center().y + badgeH * 0.5f), stepLabel.c_str(), stepTone);
+		lx += badgeW + S(10.0f);
+	}
 	// Viewfinder: the title bar left of its buttons moves the window, the corner sizes it (before the
 	// canvas, so the corner's press is not a pan).
 	if (vf) {
@@ -817,11 +1049,10 @@ void Overlay(PanelCtx& c, const Rect& game) {
 		s.noteSeq = m.noteSeq;
 		if (!m.note.empty()) s.noteUntil = now + 3.5;
 	}
-	if (now < s.noteUntil && !m.note.empty()) {
-		const float nx = bar.min.x + S(12.0f) + CaptionWidth(caption, 1.6f) + S(14.0f);
+	if (now < s.noteUntil && !m.note.empty() && x - S(10.0f) - lx > S(40.0f)) {
 		char nb[256];
-		const char* note = Ellipsize(FontRole::Small, T(m.note.c_str()), std::max(0.0f, x - S(10.0f) - nx), nb, sizeof(nb));
-		TextIn(dl, FontRole::Small, Rect(nx, bar.min.y, x - S(10.0f), bar.max.y), Ink::Danger, note, 0.0f);
+		const char* note = Ellipsize(FontRole::Small, T(m.note.c_str()), std::max(0.0f, x - S(10.0f) - lx), nb, sizeof(nb));
+		TextIn(dl, FontRole::Small, Rect(lx, bar.min.y, x - S(10.0f), bar.max.y), Ink::Danger, note, 0.0f);
 	}
 
 	// ---- view: pan in graph units, zoom about the canvas' top left. A framing the user has not moved
@@ -846,6 +1077,13 @@ void Overlay(PanelCtx& c, const Rect& game) {
 	v.px = panX;
 	v.py = panY;
 
+	if (s.wantQuickAdd) {
+		s.wantQuickAdd = false;
+		const ImVec2 target = canvas.Contains(io.MousePos) ? v.ToGraph(io.MousePos)
+			: ImVec2(std::round(cwG * 0.5f / zoom - panX), std::round(chG * 0.5f / zoom - panY));
+		OpenAddMenu(s, std::round(target.x - kNodeW * 0.5f), std::round(target.y - kNodeHGuess * 0.5f), -1);
+	}
+
 	// The wires, sampled in graph units for drawing and for the hit test.
 	std::vector<WirePoly> wires;
 	wires.reserve(m.edges.size());
@@ -859,24 +1097,73 @@ void Overlay(PanelCtx& c, const Rect& game) {
 		wires.push_back(w);
 	}
 
+	// Pre-compute bottom onboarding / OFF-state overlay pill rect so canvas press never steals its CTA click.
+	const bool showOffPill = !m.on && !emptyGraph;
+	const bool showEmptyCard = emptyGraph;
+	Rect pillR;
+	if (showEmptyCard || showOffPill) {
+		const char* pillTitle = showEmptyCard ? T("EFFECT NODES") : T("Off");
+		const char* pillBtn = showEmptyCard ? addLabel.c_str() : T("On");
+		const float tw = TextSize(FontRole::BodyStrong, pillTitle).x;
+		const float bw = std::max(S(64.0f), ButtonWidth(pillBtn));
+		const float pw = std::min(canvas.W() - S(24.0f), S(16.0f) + tw + S(12.0f) + bw + S(12.0f));
+		const float ph = S(38.0f);
+		const float cx = canvas.Center().x;
+		const float py = canvas.max.y - S(16.0f) - ph;
+		if (canvas.H() > ph + S(32.0f)) pillR = Rect(cx - pw * 0.5f, py, cx + pw * 0.5f, py + ph);
+	}
+
 	// ---- pointer
 	ImGui::SetCursorScreenPos(canvas.min);
+	ImGui::SetNextItemAllowOverlap();
 	ImGui::InvisibleButton("##canvas", ImVec2(canvas.W(), canvas.H()));
-	const bool hovered = ImGui::IsItemHovered();
-	const bool pressed = ImGui::IsItemActivated();
+	const bool overPill = pillR.Valid() && pillR.Contains(io.MousePos);
+	const bool hovered = ImGui::IsItemHovered() && !overPill;
+	const bool pressed = ImGui::IsItemActivated() && !overPill;
 	const bool active = ImGui::IsItemActive();
 	const bool released = ImGui::IsItemDeactivated();
 	const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
 	const ImVec2 mouse = io.MousePos;
 	const ImVec2 g = v.ToGraph(mouse);
-	const Hit hit = (hovered && !popup) ? HitAt(s, m, g, zoom, wires) : Hit();
+	const int activeWireFrom = (s.g.kind == Gesture::Wire) ? s.g.id : (s.pendingFrom > 0 ? s.pendingFrom : -1);
+	const Hit hit = (hovered && !popup) ? HitAt(s, m, g, zoom, wires, activeWireFrom) : Hit();
 	const float sc = Scale();
 	bool viewChanged = false;
 
-	if (pressed && !popup) {
+	// Middle-mouse drag pans from anywhere on canvas (standard Blender/Nuke gesture).
+	if (hovered && !popup && ImGui::IsMouseClicked(ImGuiMouseButton_Middle) && s.g.kind == Gesture::None) {
+		s.g = Gesture();
+		s.g.kind = Gesture::Pan;
+		s.g.midPan = true;
+		s.g.start = mouse;
+		s.g.px = panX;
+		s.g.py = panY;
+	}
+	if (s.g.kind == Gesture::Pan && s.g.midPan) {
+		if (ImGui::IsMouseDown(ImGuiMouseButton_Middle)) {
+			const float dx = (mouse.x - s.g.start.x) / sc, dy = (mouse.y - s.g.start.y) / sc;
+			if (std::fabs(dx) + std::fabs(dy) > 3.0f) s.g.moved = true;
+			panX = std::round(s.g.px + dx / zoom);
+			panY = std::round(s.g.py + dy / zoom);
+			v.px = panX;
+			v.py = panY;
+			viewChanged = true;
+		} else {
+			s.g = Gesture();
+		}
+	}
+
+	// Double-click empty canvas opens Quick-Add at the pointer.
+	if (hovered && !popup && hit.kind == Hit::None && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && s.g.kind == Gesture::None) {
+		OpenAddMenu(s, g.x - kNodeW * 0.5f, g.y - 12.0f, -1);
+	}
+
+	if (pressed && !popup && !s.g.midPan) {
 		s.g = Gesture();
 		s.g.start = mouse;
-		if (hit.kind == Hit::Out) {
+		if (hit.kind == Hit::Toggle) {
+			c.act.Run("mirv_filmmaker nodes enable %d %d", hit.n->id, hit.n->enabled ? 0 : 1);
+		} else if (hit.kind == Hit::Out) {
 			s.g.kind = Gesture::Wire;
 			s.g.id = hit.n->id;
 		} else if (hit.kind == Hit::In) {
@@ -885,12 +1172,16 @@ void Overlay(PanelCtx& c, const Rect& game) {
 				c.act.Run("mirv_filmmaker nodes connect %d %d %d", s.pendingFrom, hit.n->id, hit.port);
 				s.pendingFrom = -1;
 			} else if (into) {
-				// Pick the wire up from its input, as in Blender and Nuke.
+				// Pick the wire up from its input, remembering original destination for Esc/zero-drag rollback.
 				c.act.Run("mirv_filmmaker nodes disconnect %d", into->id);
 				s.g.kind = Gesture::Wire;
 				s.g.id = into->from;
-				s.g.moved = true;
+				s.g.origTo = hit.n->id;
+				s.g.origToPort = hit.port;
 			}
+		} else if (hit.kind == Hit::Wire && io.KeyAlt) {
+			// Alt+Click on a wire disconnects it in 1 click.
+			c.act.Run("mirv_filmmaker nodes disconnect %d", hit.e->id);
 		} else if (hit.kind == Hit::Param) {
 			if (hit.n->id != SelectedId(m)) Select(c, s, hit.n->id);
 			const ParamDef* def = SchemaAt(hit.n->type, hit.row);
@@ -919,7 +1210,7 @@ void Overlay(PanelCtx& c, const Rect& game) {
 			s.g.px = panX;
 			s.g.py = panY;
 		}
-	} else if (active && s.g.kind != Gesture::None) {
+	} else if (active && s.g.kind != Gesture::None && !s.g.midPan) {
 		const float dx = (mouse.x - s.g.start.x) / sc, dy = (mouse.y - s.g.start.y) / sc;
 		if (std::fabs(dx) + std::fabs(dy) > 3.0f) s.g.moved = true;
 		if (s.g.kind == Gesture::Move && s.g.moved) {
@@ -936,7 +1227,7 @@ void Overlay(PanelCtx& c, const Rect& game) {
 			v.py = panY;
 		}
 	}
-	if (released && s.g.kind != Gesture::None) {
+	if (released && s.g.kind != Gesture::None && !s.g.midPan) {
 		const Gesture ge = s.g;
 		s.g = Gesture();
 		const bool inCanvas = canvas.Contains(mouse);
@@ -954,24 +1245,30 @@ void Overlay(PanelCtx& c, const Rect& game) {
 				if (lk != s.live.end()) lk->second.until = now + 1.5;
 			}
 		} else if (ge.kind == Gesture::Pan) {
-			if (!ge.moved && SelectedId(m) > 0) {
+			if (!ge.moved && (SelectedId(m) > 0 || s.pendingFrom > 0)) {
 				s.pendingFrom = -1;
-				Select(c, s, -1);
+				if (SelectedId(m) > 0) Select(c, s, -1);
 			}
 			if (ge.moved) viewChanged = true;
 		} else if (ge.kind == Gesture::Wire) {
-			const Hit tgt = inCanvas ? HitAt(s, m, g, zoom, wires) : Hit();
+			const Hit tgt = inCanvas ? HitAt(s, m, g, zoom, wires, ge.id) : Hit();
 			if (tgt.kind == Hit::In) {
 				c.act.Run("mirv_filmmaker nodes connect %d %d %d", ge.id, tgt.n->id, tgt.port);
+			} else if (ge.origTo > 0 && !ge.moved) {
+				// Released right back on the picked-up pin without dragging: restore original wire safely.
+				c.act.Run("mirv_filmmaker nodes connect %d %d %d", ge.id, ge.origTo, ge.origToPort);
 			} else if (tgt.kind == Hit::Out && tgt.n->id == ge.id && !ge.moved) {
 				s.pendingFrom = s.pendingFrom == ge.id ? -1 : ge.id;
-			} else if (ge.moved && inCanvas && tgt.kind != Hit::Body && tgt.kind != Hit::Param) {
+			} else if (ge.moved && inCanvas && tgt.kind != Hit::Body && tgt.kind != Hit::Param && tgt.kind != Hit::Toggle) {
 				OpenAddMenu(s, g.x, g.y - kHdr - 18.0f, ge.id);
+			} else if (ge.origTo > 0 && !inCanvas) {
+				// Released outside canvas: restore picked-up wire instead of silently deleting it.
+				c.act.Run("mirv_filmmaker nodes connect %d %d %d", ge.id, ge.origTo, ge.origToPort);
 			}
 		}
 	}
 	if (hovered && !popup && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-		if (hit.kind == Hit::Body || hit.kind == Hit::Param || hit.kind == Hit::In || hit.kind == Hit::Out) {
+		if (hit.kind == Hit::Body || hit.kind == Hit::Param || hit.kind == Hit::In || hit.kind == Hit::Out || hit.kind == Hit::Toggle) {
 			if (hit.n->id != SelectedId(m)) Select(c, s, hit.n->id);
 			s.menuNode = hit.n->id;
 			s.nodeMenuNow = true;
@@ -1006,19 +1303,66 @@ void Overlay(PanelCtx& c, const Rect& game) {
 		c.ui.Touch();
 	}
 
-	std::string hotPin;
-	if (hit.kind == Hit::Out) hotPin = std::to_string(hit.n->id) + ":out";
-	else if (hit.kind == Hit::In) hotPin = std::to_string(hit.n->id) + ":in:" + std::to_string(hit.port);
+	// Cursor feedback for canvas affordances (routes through Win32 WM_SETCURSOR via Wave-2A UiInput).
+	if (s.g.kind == Gesture::Move || s.g.kind == Gesture::Pan) {
+		ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+	} else if (s.g.kind == Gesture::Param) {
+		ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+	} else if (hovered && !popup) {
+		if (hit.kind == Hit::Out || hit.kind == Hit::In || hit.kind == Hit::Toggle || hit.kind == Hit::Wire) {
+			ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+		} else if (hit.kind == Hit::Param && hit.n) {
+			const ParamDef* def = SchemaAt(hit.n->type, hit.row);
+			const bool isSlider = def && !Info(*def).isBool && Info(*def).opts.empty();
+			ImGui::SetMouseCursor(isSlider ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_Hand);
+		}
+	}
 
-	// ---- draw: wires under the cards, the live wire over them.
+	PinKey hotPin;
+	if (hit.kind == Hit::Out) hotPin = { true, hit.n->id, 0, true };
+	else if (hit.kind == Hit::In) hotPin = { true, hit.n->id, hit.port, false };
+
+	// ---- draw: subtle spatial dot grid, dark-scrimmed wires under cards, cards, live wire over them.
 	dl->PushClipRect(canvas.min, canvas.max, true);
-	const float wireW = std::max(1.0f, S(2.0f) * zoom);
+	if (v.zoom >= 0.45f) {
+		const float step = 28.0f * v.k;
+		if (step >= S(10.0f)) {
+			const float ox = std::fmod(v.px * v.k, step);
+			const float oy = std::fmod(v.py * v.k, step);
+			const float x0 = canvas.min.x + (ox < 0.0f ? ox + step : ox);
+			const float y0 = canvas.min.y + (oy < 0.0f ? oy + step : oy);
+			const float d = std::max(1.0f, S(1.2f));
+			const ImU32 dotCol = Wash(0x16);
+			for (float gx = x0; gx < canvas.max.x; gx += step)
+				for (float gy = y0; gy < canvas.max.y; gy += step)
+					dl->AddRectFilled(ImVec2(gx, gy), ImVec2(gx + d, gy + d), dotCol);
+		}
+	}
+
+	const float wireW = std::max(S(1.5f), S(2.2f) * zoom);
 	for (const WirePoly& w : wires) {
-		const Node* a = m.Find(w.e->from);
-		const ImU32 col = Fade(a && a->mask ? kMaskColor : kFxColor, a && a->enabled ? 0.87f : 0.4f);
 		ImVec2 pts[kCurvePts];
-		for (int i = 0; i < kCurvePts; ++i) pts[i] = v.ToScreen(w.pts[i]);
-		dl->AddPolyline(pts, kCurvePts, col, 0, wireW);
+		float minX = FLT_MAX, minY = FLT_MAX, maxX = -FLT_MAX, maxY = -FLT_MAX;
+		for (int i = 0; i < kCurvePts; ++i) {
+			pts[i] = v.ToScreen(w.pts[i]);
+			minX = std::min(minX, pts[i].x);
+			minY = std::min(minY, pts[i].y);
+			maxX = std::max(maxX, pts[i].x);
+			maxY = std::max(maxY, pts[i].y);
+		}
+		if (maxX + wireW < canvas.min.x || minX - wireW > canvas.max.x || maxY + wireW < canvas.min.y || minY - wireW > canvas.max.y) continue;
+		const Node* a = m.Find(w.e->from);
+		const bool wireHot = hit.kind == Hit::Wire && hit.e && hit.e->id == w.e->id;
+		const bool wireLive = m.on && a && a->enabled;
+		const ImU32 baseCol = (a && a->mask) ? kMaskColor : kFxColor;
+		// Dark contrast scrim under every wire ensures >=4.5:1 visibility over bright CS2 sky/sand.
+		dl->AddPolyline(pts, kCurvePts, Fade(Tone::HudOutline, wireLive || wireHot ? 0.85f : 0.45f), 0, wireW + S(wireHot ? 3.5f : 2.5f));
+		if (wireLive || wireHot) {
+			dl->AddPolyline(pts, kCurvePts, wireHot ? Ink::Strong : Fade(baseCol, 0.92f), 0, wireHot ? wireW * 1.55f : wireW);
+		} else {
+			for (int i = 0; i + 1 < kCurvePts; i += 2)
+				dl->AddLine(pts[i], pts[i + 1], Fade(baseCol, 0.45f), wireW);
+		}
 	}
 	const int sel = SelectedId(m);
 	for (const Node& n : m.nodes) {
@@ -1026,18 +1370,40 @@ void Overlay(PanelCtx& c, const Rect& game) {
 		const ImVec2 a = v.ToScreen(p);
 		if (a.x > canvas.max.x || a.y > canvas.max.y || a.x + kNodeW * v.k < canvas.min.x || a.y + NodeH(n) * v.k < canvas.min.y) continue;
 		const bool pending = s.pendingFrom == n.id || (s.g.kind == Gesture::Wire && s.g.id == n.id);
-		DrawCard(dl, s, v, n, n.id == sel, pending, hotPin, m);
+		DrawCard(dl, s, v, n, n.id == sel, pending, hotPin, hit, activeWireFrom, m);
 	}
-	if (s.g.kind == Gesture::Wire) {
-		if (const Node* from = m.Find(s.g.id)) {
+	// Live preview wire for both active wire drag AND click-to-connect (pendingFrom), snapped to compatible target pin.
+	if (activeWireFrom > 0 && (s.g.kind == Gesture::Wire || (hovered && !popup))) {
+		if (const Node* from = m.Find(activeWireFrom)) {
+			ImVec2 endG = g;
+			if (hit.kind == Hit::In && hit.n) endG = PinAt(s, *hit.n, hit.port);
 			ImVec2 pts[kCurvePts];
-			Curve(PinAt(s, *from, -1), g, pts);
+			Curve(PinAt(s, *from, -1), endG, pts);
 			for (ImVec2& q : pts) q = v.ToScreen(q);
-			dl->AddPolyline(pts, kCurvePts, from->mask ? kMaskColor : kFxColor, 0, wireW);
+			dl->AddPolyline(pts, kCurvePts, Fade(Tone::HudOutline, 0.85f), 0, wireW + S(2.5f));
+			dl->AddPolyline(pts, kCurvePts, from->mask ? kMaskColor : kFxColor, 0, wireW * 1.15f);
+		}
+	}
+
+	// Empty-graph / OFF-state non-blocking canvas onboarding pill (bottom center).
+	if (pillR.Valid()) {
+		ElevatedSurface(dl, pillR, sf, S(sf.popupRadius), true, true);
+		const char* pillTitle = showEmptyCard ? T("EFFECT NODES") : T("Off");
+		const char* pillBtn = showEmptyCard ? addLabel.c_str() : T("On");
+		const float bw = std::max(S(64.0f), ButtonWidth(pillBtn));
+		const float btnH = S(sf.controlH);
+		const Rect br(pillR.max.x - S(8.0f) - bw, pillR.Center().y - btnH * 0.5f, pillR.max.x - S(8.0f), pillR.Center().y + btnH * 0.5f);
+		TextIn(dl, FontRole::BodyStrong, Rect(pillR.min.x + S(12.0f), pillR.min.y, br.min.x - S(8.0f), pillR.max.y),
+			showEmptyCard ? Ink::Body : Ink::Muted, pillTitle, 0.0f);
+		if (Button("pillcta", br, pillBtn, ButtonKind::Primary)) {
+			if (showEmptyCard)
+				OpenAddMenu(s, std::round(cwG * 0.5f / zoom - panX - kNodeW * 0.5f), std::round(chG * 0.5f / zoom - panY - kNodeHGuess * 0.5f), -1);
+			else
+				c.act.Run("mirv_filmmaker nodes toggle");
 		}
 	}
 	dl->PopClipRect();
-	dl->AddRect(win.min, win.max, Fade(Acc().base, 0.4f), rad, 0, 1.0f);
+	dl->AddRect(win.min, win.max, m.on ? Fade(Acc().base, 0.42f) : sf.panelLine, rad, 0, 1.0f);
 
 	// ---- menus
 	if (s.nodeMenuNow) { s.nodeMenuNow = false; ImGui::OpenPopup("##nodes.nodemenu"); }

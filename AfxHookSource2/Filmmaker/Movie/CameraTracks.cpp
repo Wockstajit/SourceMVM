@@ -240,14 +240,6 @@ void CameraTracks_OnDemoLoaded(const std::wstring& demoPath) {
 			(int)g_slots.size(), g_active, (int)g_cuts.size(), g_follow ? 1 : 0);
 }
 
-void CameraTracks_Reset() {
-	g_demo.clear();
-	g_slots.clear();
-	g_cuts.clear();
-	g_follow = true;
-	g_active = 0;
-}
-
 std::vector<int> CameraTracks_SavedOtherTicks(const std::wstring& demoPath) {
 	std::vector<int> ticks;
 	std::string text;

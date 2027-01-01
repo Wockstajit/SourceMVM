@@ -40,6 +40,8 @@ struct BotsModel {
 	std::string message;             // the backend's own status line
 
 	// ---- gun randomness, solid objects ---------------------------------------------------------------
+	bool botDamage = false;          // bots that follow someone hurt others, and can be hurt by more than you
+	float botSpread = 1000.0f;       // units off your way they may go on their own routes
 	bool noSpread = false;
 	float recoilRandom = 100.0f;     // percent
 	bool solidNew = false;           // new props start solid

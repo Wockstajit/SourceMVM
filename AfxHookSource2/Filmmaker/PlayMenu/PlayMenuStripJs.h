@@ -26,25 +26,16 @@ R"FMJS(
     var ctx = $.GetContextPanel();
     var root = topRootOf(ctx);
 
-    // Sweep EVERYTHING a previous injection left behind, by id prefix.
-    //
-    // Anything we parent into a NATIVE container outlives the next injection -- deleting our own
-    // host does not reach it -- and the fresh fragment, whose reference to it is null, builds a
-    // second one. That is how `mirv_filmmaker play rebuild` produced two workshop sidebars.
-    //
-    // Three things this got wrong first, all measured with $.MvmPlay.dupes():
-    //   * `FindChildTraverse(id)` returns only the FIRST match, so a single named sweep cannot
-    //     clear a page that already has three.
-    //   * A registry of live panel references on `$` does not survive: each injection round gets
-    //     a fresh context, so the list read back empty and swept nothing.
-    //   * A hard-coded id list here would have to know every panel every other fragment creates,
-    //     which is exactly the coupling the fragments exist to avoid.
-    // A prefix walk has none of those problems: at this point in the round nothing of ours has
-    // been created yet, so every 'Mvm' panel in the tree is by definition a leftover.
+    // Sweep ONLY PlayMenu/Workshop-owned panels left behind by a previous injection.
+    // Narrowed from the broad 'Mvm' prefix so rebuilding PlayMenu never deletes unrelated
+    // main-menu roots (Community, SettingsTab, VideoSettingsResolution, EasterEggs, Onboarding).
+    function isPlayMenuId(id) {
+      return !!id && (id.indexOf('MvmPlay') === 0 || id.indexOf('MvmWorkshop') === 0 || id.indexOf('MvmWs') === 0);
+    }
     var doomed = [];
     (function collect(p) {
       try {
-        if (p.id && p.id.substring(0, 3) === 'Mvm') { doomed.push(p); return; }  // children go with it
+        if (isPlayMenuId(p.id)) { doomed.push(p); return; }  // children go with it
         for (var i = 0; i < p.GetChildCount(); ++i) collect(p.GetChild(i));
       } catch (e) {}
     })(root);
@@ -162,19 +153,41 @@ R"FMJS(
     // The sweep also deletes the old HOST, and the old loop closes over it, so "is my host still
     // alive" is the one question that distinguishes this round from a dead one -- no counter or
     // generation id needed, and none would survive anyway (each injection gets a fresh context).
+    // Pauses while hidden in-demo (0 Hz) and backs off to 1.5 s when not on the Play page.
+    var menuShown = true;
+    try {
+      var initMap = GameStateAPI.GetMapBSPName() || '';
+      if (initMap && initMap.charAt(0) !== '<') menuShown = false;
+    } catch (e) {}
+    var tickScheduled = false;
     function tick() {
+      tickScheduled = false;
       var mine = false;
       try { mine = !!(host && host.IsValid()); } catch (e) { mine = false; }
-      if (!mine) return;   // superseded by a newer injection: stop, do not reschedule
+      if (!mine || !menuShown) return;   // superseded or hidden in-demo: stop until woken
 
       M.ticks++;
-      try { applyStrip(); } catch (e) {}
-      for (var i = 0; i < M.hooks.length; ++i) {
-        try { M.hooks[i](); } catch (e) {}
+      var onPlay = false;
+      try { onPlay = applyStrip(); } catch (e) {}
+      if (onPlay) {
+        for (var i = 0; i < M.hooks.length; ++i) {
+          try { M.hooks[i](); } catch (e) {}
+        }
       }
-      $.Schedule(0.5, tick);
+      tickScheduled = true;
+      $.Schedule(onPlay ? 0.5 : 1.5, tick);
     }
-    $.Schedule(0.1, tick);
+    function wakeTick() {
+      try { if (!host || !host.IsValid()) return; } catch (e) { return; }
+      menuShown = true;
+      if (!tickScheduled) { tickScheduled = true; $.Schedule(0.1, tick); }
+    }
+    function sleepTick() { menuShown = false; }
+    try {
+      $.RegisterForUnhandledEvent('CSGOShowMainMenu', wakeTick);
+      $.RegisterForUnhandledEvent('CSGOHideMainMenu', sleepTick);
+    } catch (e) {}
+    if (menuShown) { tickScheduled = true; $.Schedule(0.1, tick); }
 
     // ---- shared modal plumbing -------------------------------------------------------------
     // Two things every overlay on this page needs, learned the hard way from shipping one
@@ -210,7 +223,7 @@ R"FMJS(
       var seen = {};
       function walk(p) {
         try {
-          if (p.id && p.id.substring(0, 3) === 'Mvm') seen[p.id] = (seen[p.id] || 0) + 1;
+          if (isPlayMenuId(p.id)) seen[p.id] = (seen[p.id] || 0) + 1;
           for (var i = 0; i < p.GetChildCount(); ++i) walk(p.GetChild(i));
         } catch (e) {}
       }

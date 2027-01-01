@@ -24,15 +24,16 @@ R"HLSL(
 R"HLSL(
 float VoxelVisibility(float3 start,float3 end) {
     float3 delta=end-start;float extent=length(delta);float3 ray=delta/max(extent,1e-5);
+    float vis=0;
     // Half-cell steps cover diagonal blockers. Outside the prepared volume the result is unknown.
     [loop]for(int i=2;i<448;++i){
         float distance=i*gridInfo.y*.5;
-        if(distance>=extent)return 1;
+        if(distance>=extent){vis=1;break;}
         int3 cell=(int3)floor((start+ray*distance-gridLowSize.xyz)/gridInfo.y);
-        if(any(cell<0)||any(cell>=(int)gridInfo.x))return 1;
-        if(voxelInput.Load(int4(cell,0))!=0)return 0;
+        if(any((uint3)cell>=(uint)gridInfo.x)){vis=1;break;}
+        if(voxelInput.Load(int4(cell,0))!=0){vis=0;break;}
     }
-    return 0;
+    return vis;
 }
 [numthreads(4,4,4)]
 void InjectCS(uint3 cell:SV_DispatchThreadID) {
@@ -43,21 +44,44 @@ void InjectCS(uint3 cell:SV_DispatchThreadID) {
     float3 p=gridLowSize.xyz+(cell+.5)*gridInfo.y;
     float3 energy=0,bestNormal=0;float strongest=0;
     // Collision meshes can have inconsistent winding. Evaluate the side facing each emitter.
-    if(gridInfo.w>.5){float3 offset=n*(dot(n,sunDirection.xyz)>=0?1:-1)*gridInfo.y;
-        float3 contribution=sunRadiance.rgb*abs(dot(n,sunDirection.xyz))*WorldSunShadow(p+offset+sunDirection.xyz*gridInfo.y);
-        energy+=contribution;strongest=dot(contribution,float3(.2126,.7152,.0722));bestNormal=n*(dot(n,sunDirection.xyz)>=0?1:-1);}
-    [loop]for(int l=0;l<(int)gridInfo.z;++l){
-        if(lightColorIntensity[l].w<=0)continue;
-        [loop]for(int sample=0;sample<StudioSamples(l);++sample){
-            float3 dir;float attenuation=StudioAttenuation(l,sample,p,dir);
-            if(attenuation>.001){float3 offset=n*(dot(n,dir)>=0?1:-1)*gridInfo.y;
-                float visibility=lightShadowInfo[l].x>=0?WorldLightShadowSample(l,p+offset,sample):
-                    VoxelVisibility(p+offset,StudioPosition(l,sample));
-                float3 contribution=lightColorIntensity[l].rgb*lightColorIntensity[l].w*attenuation*abs(dot(n,dir))*visibility;
-                energy+=contribution;float strength=dot(contribution,float3(.2126,.7152,.0722));
-                if(strength>strongest){strongest=strength;bestNormal=n*(dot(n,dir)>=0?1:-1);}
-            }
+    if(gridInfo.w>.5){
+        float sunDot=dot(n,sunDirection.xyz);
+        float3 faceN=n*(sunDot>=0?1:-1);
+        float3 offset=faceN*gridInfo.y;
+        float3 contribution=sunRadiance.rgb*abs(sunDot)*WorldSunShadow(p+offset+sunDirection.xyz*gridInfo.y);
+        energy+=contribution;strongest=dot(contribution,float3(.2126,.7152,.0722));bestNormal=faceN;
+    }
+    int lightCount=(int)gridInfo.z;
+    int l=0,sample=0;
+    float cachedPattern=0;
+    [loop]while(l<lightCount){
+        float intensity=lightColorIntensity[l].w;
+        if(intensity<=0){++l;sample=0;continue;}
+        if(sample==0){
+            cachedPattern=StudioPattern(l,p);
+            if(cachedPattern<=0){++l;sample=0;continue;}
         }
+        int samples=StudioSamples(l);
+        float3 lightPos=StudioPosition(l,sample);
+        float3 delta=lightPos-p;
+        float distance=length(delta);
+        float3 dir=delta/max(distance,.001);
+        float attenuation=saturate(1-distance/lightPositionRange[l].w);attenuation*=attenuation;
+        float cone=lightDirectionCone[l].w;
+        if(cone>-1)attenuation*=smoothstep(cone,min(.9999,cone+.12),dot(-dir,lightDirectionCone[l].xyz));
+        if(lightStudio[l].x>.5)attenuation*=saturate(dot(-dir,lightDirectionCone[l].xyz));
+        attenuation=attenuation*cachedPattern/samples;
+        if(attenuation>.001){
+            float nd=dot(n,dir);
+            float3 faceN=n*(nd>=0?1:-1);
+            float3 offset=faceN*gridInfo.y;
+            float visibility=lightShadowInfo[l].x>=0?WorldLightShadowSample(l,p+offset,sample):
+                VoxelVisibility(p+offset,lightPos);
+            float3 contribution=lightColorIntensity[l].rgb*(intensity*attenuation*abs(nd)*visibility);
+            energy+=contribution;float strength=dot(contribution,float3(.2126,.7152,.0722));
+            if(strength>strongest){strongest=strength;bestNormal=faceN;}
+        }
+        ++sample;if(sample>=samples){++l;sample=0;}
     }
     uint encodedEmission=emissionInput.Load(int4(cell,0));
     float3 emitted=float3(encodedEmission&255,(encodedEmission>>8)&255,(encodedEmission>>16)&255)/255*((encodedEmission>>24)/255.*16);

@@ -131,7 +131,7 @@ inline bool Field(const char* id, const Rect& f, const char* prefix, ImU32 prefi
 			changed = true;
 		}
 		if (zone("v", mid, &hm, &heldM, ImGuiButtonFlags_PressedOnClick)) {
-			if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+			if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) || io.KeyCtrl) {
 				st.editing = cid;
 				st.editFrames = 0;
 				st.active = 0;
@@ -155,7 +155,8 @@ inline bool Field(const char* id, const Rect& f, const char* prefix, ImU32 prefi
 				const float dx = io.MousePos.x - st.x0;
 				if (std::fabs(dx) > S(2.0f)) st.moved = true;
 				if (st.moved) {
-					const float nv = std::clamp(Round(st.v0 + dx * sp.perPixel * (shift ? 0.1f : 1.0f), sp.decimals), sp.min, sp.max);
+					const float normDx = dx / std::max(0.25f, Scale());
+					const float nv = std::clamp(Round(st.v0 + normDx * sp.perPixel * (shift ? 0.1f : 1.0f), sp.decimals), sp.min, sp.max);
 					if (nv != st.last) {
 						st.last = nv;
 						out = nv;
@@ -170,12 +171,15 @@ inline bool Field(const char* id, const Rect& f, const char* prefix, ImU32 prefi
 
 	const bool any = hl || hr || hm || heldL || heldR || heldM;
 	const bool dragging = st.active == cid && heldM;
-	const ImU32 fill = enabled && any ? Mix(s.field, s.controlHover, 0.6f) : s.field;
+	const ImU32 fill = enabled && any ? Mix(s.well, s.controlHover, 0.55f) : s.well;
 	dl->AddRectFilled(f.min, f.max, fill, rad);
-	dl->AddRect(f.min, f.max, dragging ? Acc().base : s.fieldLine, rad, 0, 1.0f);
+	dl->AddRect(f.min, f.max, dragging ? Acc().base : (enabled && any ? s.controlLine : s.fieldLine), rad, 0, dragging ? 1.5f : 1.0f);
 	if (enabled && any) {
-		DrawIcon(dl, Icon::ChevronLeft, left.Center(), S(11.0f), hl ? Ink::Strong : Ink::Faint, 2.2f);
-		DrawIcon(dl, Icon::ChevronRight, right.Center(), S(11.0f), hr ? Ink::Strong : Ink::Faint, 2.2f);
+		// Keep a subtle axis-colored accent bar on hover so X/Y/Z identity stays legible under step arrows.
+		if (prefix && *prefix && prefixInk)
+			dl->AddRectFilled(ImVec2(f.min.x + S(1.0f), f.min.y + S(4.0f)), ImVec2(f.min.x + S(3.5f), f.max.y - S(4.0f)), prefixInk, S(1.0f));
+		DrawIcon(dl, Icon::ChevronLeft, left.Center(), S(11.0f), hl ? Ink::Strong : Ink::Muted, 2.0f);
+		DrawIcon(dl, Icon::ChevronRight, right.Center(), S(11.0f), hr ? Ink::Strong : Ink::Muted, 2.0f);
 		if (hm || heldM) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
 	} else if (prefix && *prefix) {
 		TextIn(dl, FontRole::SmallStrong, Rect(f.min.x + S(7.0f), f.min.y, left.max.x + S(2.0f), f.max.y), enabled ? prefixInk : Fade(prefixInk, 0.45f),

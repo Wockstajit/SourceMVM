@@ -16,7 +16,20 @@
 // EasterEggOsuMenusJs.h (song-select footer, mod select + options takeovers) +
 // EasterEggOsuScreensJs.h (loading, pause, fail, results).
 
+namespace Filmmaker {
+
+inline const char* kEasterEggOsuJs = R"EGJS(
+(function () {
+)EGJS"
+#include "LocalizationJs.h"
 R"EGJS(
+  try {
+    var H = $.MvmEggs && $.MvmEggs._host;
+    if (!H || !H.root || (H.root.IsValid && !H.root.IsValid())) return;
+    var root = H.root, layer = H.layer, lbl = H.lbl, cmd = H.cmd;
+    var oldOsu = root.FindChildTraverse ? root.FindChildTraverse('MvmEggOsu') : $('#MvmEggOsu');
+    if (oldOsu) oldOsu.DeleteAsync(0);
+
     // ================= osu! core =================
     var osuLayer = layer('MvmEggOsu', '35');
     osuLayer.visible = false;
@@ -403,4 +416,10 @@ R"EGJS(
       osuDrawVolume(sz);
       osuWasMode = mode;
     }
-)EGJS"
+
+    $.MvmEggs.setOsu(osuFrame);
+  } catch (e) { $.Msg('[eggs] osu build failed: ' + e + '\n'); }
+})();
+)EGJS";
+
+} // namespace Filmmaker

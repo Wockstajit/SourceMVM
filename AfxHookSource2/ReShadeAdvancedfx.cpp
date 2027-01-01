@@ -4,12 +4,14 @@
 
 #include "AfxShaders.h"
 #include "Filmmaker/Debug/GpuPassProfiler.h"
+#include "Filmmaker/Render/PostPassShared.h"
 
 #include "../Shaders/build/afx_drawtexture_vs_5_0.h"
 #include "../Shaders/build/afx_blit_ps_5_0.h"
 
 #include <Windows.h>
 #include <d3d11.h>
+#include <atomic>
 
 #define _XM_NO_INTRINSICS_
 #include <DirectXMath.h>
@@ -39,25 +41,56 @@ HMODULE LookUpAddon() {
 	return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, L"mvm_reshade_state.addon64", &m) ? m : nullptr;
 }
 
+// ReShade loads as a proxy d3d11/dxgi or ReShade64 DLL; once seen it stays loaded, and when absent
+// re-probing every 2 s avoids 3-4x/frame PEB loader-lock walks while still detecting late loads.
+std::atomic<int> g_reshadeLoadedCache{ -1 }; // -1 unknown, 0 absent, 1 loaded
+std::atomic<ULONGLONG> g_reshadeLoadedProbeMs{ 0 };
+
+std::atomic<int> g_addonConnectedCache{ -1 }; // -1 unknown, 0 absent, 1 connected
+std::atomic<ULONGLONG> g_addonConnectedProbeMs{ 0 };
+
 } // namespace
 
 bool CReShadeAdvancedfx::IsConnected() {
+	const ULONGLONG now = GetTickCount64();
+	const int cached = g_addonConnectedCache.load(std::memory_order_acquire);
+	const ULONGLONG last = g_addonConnectedProbeMs.load(std::memory_order_relaxed);
+	if (cached == 0 && now - last < 2000) return false;
+	if (cached == 1 && now - last < 250) return true;
 	const HMODULE addon = LookUpAddon();
-	return addon && CallRenderEffects(addon, nullptr, nullptr, false) > 0;
+	const bool connected = addon && CallRenderEffects(addon, nullptr, nullptr, false) > 0;
+	g_addonConnectedProbeMs.store(now, std::memory_order_relaxed);
+	g_addonConnectedCache.store(connected ? 1 : 0, std::memory_order_release);
+	return connected;
 }
 
 bool CReShadeAdvancedfx::IsReShadeLoaded() {
+	const int cached = g_reshadeLoadedCache.load(std::memory_order_acquire);
+	if (cached == 1) return true;
+	const ULONGLONG now = GetTickCount64();
+	if (cached == 0 && now - g_reshadeLoadedProbeMs.load(std::memory_order_relaxed) < 2000)
+		return false;
 	// It loads as a proxy d3d11.dll or dxgi.dll, so only its export tells it apart from the real one.
 	const wchar_t* const candidates[] = { L"d3d11.dll", L"dxgi.dll", L"ReShade64.dll" };
-	for (const wchar_t* name : candidates)
-		if (HMODULE m = GetModuleHandleW(name))
-			if (GetProcAddress(m, "ReShadeRegisterAddon")) return true;
-	return false;
+	bool found = false;
+	for (const wchar_t* name : candidates) {
+		if (HMODULE m = GetModuleHandleW(name)) {
+			if (GetProcAddress(m, "ReShadeRegisterAddon")) { found = true; break; }
+		}
+	}
+	g_reshadeLoadedProbeMs.store(now, std::memory_order_relaxed);
+	g_reshadeLoadedCache.store(found ? 1 : 0, std::memory_order_release);
+	return found;
 }
 
 bool CReShadeAdvancedfx::AdvancedfxRenderEffects(void* pRenderTargetView, void* pDepthTextureResource) {
 	const HMODULE addon = LookUpAddon();
-	return addon && CallRenderEffects(addon, pRenderTargetView, pDepthTextureResource, true) > 0;
+	const int rc = addon ? CallRenderEffects(addon, pRenderTargetView, pDepthTextureResource, true) : -1;
+	if (rc < 0) {
+		g_addonConnectedProbeMs.store(GetTickCount64(), std::memory_order_relaxed);
+		g_addonConnectedCache.store(0, std::memory_order_release);
+	}
+	return rc > 0;
 }
 
 // ---- the scene pass ------------------------------------------------------------------------------
@@ -183,10 +216,7 @@ void CReShadeScenePass::BeginDevice(ID3D11Device* device) {
 }
 
 void CReShadeScenePass::ReleaseCopy() {
-	SafeRelease(m_CopySrv);
-	SafeRelease(m_Copy);
-	m_CopyWidth = m_CopyHeight = 0;
-	m_CopyFormat = m_CopyViewFormat = 0;
+	// Shared single-sample scratch texture is owned and idle-evicted by PostPassShared.
 }
 
 void CReShadeScenePass::EndDevice() {
@@ -204,102 +234,69 @@ void CReShadeScenePass::EndDevice() {
 	SafeRelease(m_Device);
 }
 
-bool CReShadeScenePass::EnsureCopy(unsigned width, unsigned height, int format, int viewFormat) {
-	if (m_Copy && m_CopySrv && m_CopyWidth == width && m_CopyHeight == height && m_CopyFormat == format && m_CopyViewFormat == viewFormat)
-		return true;
-	ReleaseCopy();
-	D3D11_TEXTURE2D_DESC td = {};
-	td.Width = width;
-	td.Height = height;
-	td.MipLevels = 1;
-	td.ArraySize = 1;
-	td.Format = (DXGI_FORMAT)format; // typeless when the scene is: ReShade makes its linear and sRGB views of it
-	td.SampleDesc.Count = 1;
-	td.Usage = D3D11_USAGE_DEFAULT;
-	td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-	if (FAILED(m_Device->CreateTexture2D(&td, nullptr, &m_Copy)) || !m_Copy) { ReleaseCopy(); return false; }
-	D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
-	sd.Format = (DXGI_FORMAT)viewFormat;
-	sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-	sd.Texture2D.MipLevels = 1;
-	if (FAILED(m_Device->CreateShaderResourceView(m_Copy, &sd, &m_CopySrv)) || !m_CopySrv) { ReleaseCopy(); return false; }
-	m_CopyWidth = width;
-	m_CopyHeight = height;
-	m_CopyFormat = format;
-	m_CopyViewFormat = viewFormat;
-	return true;
-}
-
 bool CReShadeScenePass::Apply(ID3D11DeviceContext* pImmediateContext, ID3D11RenderTargetView* pTarget, ID3D11Resource* pDepth) {
 	if (!Ready() || !pImmediateContext || !pTarget) return false;
-
-	ID3D11Resource* pResource = nullptr;
-	pTarget->GetResource(&pResource);
-	if (!pResource) return false;
 	ID3D11Texture2D* pScene = nullptr;
-	if (FAILED(pResource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&pScene)) || !pScene) {
-		pResource->Release();
+	D3D11_TEXTURE2D_DESC sceneDesc = {};
+	DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
+	if (!Filmmaker::PostPassShared::ResolveTargetInfo(pTarget, &pScene, sceneDesc, viewFormat) || !pScene)
 		return false;
-	}
-	bool ran = false;
-	D3D11_TEXTURE2D_DESC sceneDesc;
-	pScene->GetDesc(&sceneDesc);
-	D3D11_RENDER_TARGET_VIEW_DESC rtvDesc;
-	pTarget->GetDesc(&rtvDesc);
-	const DXGI_FORMAT viewFormat = rtvDesc.Format != DXGI_FORMAT_UNKNOWN ? rtvDesc.Format : TypedFromTypeless(sceneDesc.Format);
-
-	if (EnsureCopy(sceneDesc.Width, sceneDesc.Height, sceneDesc.Format, viewFormat)) {
-		// 1. The finished scene into the single-sample copy.
-		if (sceneDesc.SampleDesc.Count > 1) m_DeferredContext->ResolveSubresource(m_Copy, 0, pScene, 0, viewFormat);
-		else m_DeferredContext->CopyResource(m_Copy, pScene);
-		ID3D11CommandList* pList = nullptr;
-		m_DeferredContext->FinishCommandList(FALSE, &pList);
-		if (pList) {
-			pImmediateContext->ExecuteCommandList(pList, TRUE);
-			pList->Release();
-
-			// 2. ReShade on the copy. It saves and restores the immediate context's state around this.
-			// No runtime yet, or it was just destroyed: the scene is left as it is, and this frame reports
-			// that the recorder is getting it without the effects.
-			if (!g_ReShadeAdvancedfx.AdvancedfxRenderEffects(m_Copy, pDepth)) {
-				pScene->Release();
-				pResource->Release();
-				return false;
-			}
-
-			// 3. The graded copy back over the scene.
-			ID3D11RenderTargetView* rtvs[1] = { pTarget };
-			m_DeferredContext->OMSetRenderTargets(1, rtvs, nullptr);
-			D3D11_VIEWPORT vp = {};
-			vp.Width = (float)sceneDesc.Width;
-			vp.Height = (float)sceneDesc.Height;
-			vp.MaxDepth = 1.0f;
-			m_DeferredContext->RSSetViewports(1, &vp);
-			m_DeferredContext->IASetInputLayout(m_InputLayout);
-			UINT stride = sizeof(Vertex), offset = 0;
-			m_DeferredContext->IASetVertexBuffers(0, 1, &m_VertexBuffer, &stride, &offset);
-			m_DeferredContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-			m_DeferredContext->VSSetShader(m_VertexShader, nullptr, 0);
-			m_DeferredContext->VSSetConstantBuffers(0, 1, &m_VsConstantBuffer);
-			m_DeferredContext->PSSetShader(m_PixelShader, nullptr, 0);
-			m_DeferredContext->PSSetShaderResources(0, 1, &m_CopySrv);
-			m_DeferredContext->PSSetSamplers(0, 1, &m_SamplerState);
-			m_DeferredContext->RSSetState(m_RasterizerState);
-			m_DeferredContext->OMSetDepthStencilState(m_DepthStencilState, 0);
-			const float blendFactor[4] = { 0, 0, 0, 0 };
-			m_DeferredContext->OMSetBlendState(m_BlendState, blendFactor, 0xffffffff);
-			m_DeferredContext->Draw(4, 0);
-			pList = nullptr;
-			m_DeferredContext->FinishCommandList(FALSE, &pList);
-			if (pList) {
-				GPU_PASS_SCOPE(pImmediateContext, "reshade");
-				pImmediateContext->ExecuteCommandList(pList, TRUE);
-				pList->Release();
-			}
-			ran = true;
-		}
-	}
+	const bool ran = Apply(pImmediateContext, pTarget, pScene, sceneDesc, viewFormat, pDepth);
 	pScene->Release();
-	pResource->Release();
 	return ran;
+}
+
+bool CReShadeScenePass::Apply(ID3D11DeviceContext* pImmediateContext, ID3D11RenderTargetView* pTarget,
+	ID3D11Texture2D* pScene, const D3D11_TEXTURE2D_DESC& sceneDesc, DXGI_FORMAT viewFormat,
+	ID3D11Resource* pDepth) {
+	if (!Ready() || !pImmediateContext || !pTarget || !pScene) return false;
+	if (viewFormat == DXGI_FORMAT_UNKNOWN) viewFormat = TypedFromTypeless(sceneDesc.Format);
+
+	// 1. Copy/resolve the finished scene into the shared single-sample typeless scratch texture
+	// directly on the immediate context (CopyResource/ResolveSubresource do not alter pipeline state,
+	// avoiding a redundant deferred CommandList + ExecuteCommandList(..., TRUE) round-trip).
+	Filmmaker::PostPassShared::ColorCopyView copy{};
+	if (!Filmmaker::PostPassShared::AcquireColorCopyFromTexture(
+			m_Device, pImmediateContext, pScene, sceneDesc, viewFormat, copy))
+		return false;
+
+	// 2. ReShade on the copy. It saves and restores the immediate context's state around this and
+	// mutates copy.tex in place, so invalidate the shared scene-colour snapshot immediately.
+	// No runtime yet, or it was just destroyed: the scene is left as it is, and this frame reports
+	// that the recorder is getting it without the effects.
+	Filmmaker::PostPassShared::InvalidateSceneColor();
+	if (!g_ReShadeAdvancedfx.AdvancedfxRenderEffects(copy.tex, pDepth))
+		return false;
+
+	// 3. The graded copy back over the scene.
+	ID3D11RenderTargetView* rtvs[1] = { pTarget };
+	m_DeferredContext->OMSetRenderTargets(1, rtvs, nullptr);
+	D3D11_VIEWPORT vp = {};
+	vp.Width = (float)sceneDesc.Width;
+	vp.Height = (float)sceneDesc.Height;
+	vp.MaxDepth = 1.0f;
+	m_DeferredContext->RSSetViewports(1, &vp);
+	m_DeferredContext->IASetInputLayout(m_InputLayout);
+	UINT stride = sizeof(Vertex), offset = 0;
+	m_DeferredContext->IASetVertexBuffers(0, 1, &m_VertexBuffer, &stride, &offset);
+	m_DeferredContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+	m_DeferredContext->VSSetShader(m_VertexShader, nullptr, 0);
+	m_DeferredContext->VSSetConstantBuffers(0, 1, &m_VsConstantBuffer);
+	m_DeferredContext->PSSetShader(m_PixelShader, nullptr, 0);
+	m_DeferredContext->PSSetShaderResources(0, 1, &copy.srv);
+	m_DeferredContext->PSSetSamplers(0, 1, &m_SamplerState);
+	m_DeferredContext->RSSetState(m_RasterizerState);
+	m_DeferredContext->OMSetDepthStencilState(m_DepthStencilState, 0);
+	const float blendFactor[4] = { 0, 0, 0, 0 };
+	m_DeferredContext->OMSetBlendState(m_BlendState, blendFactor, 0xffffffff);
+	m_DeferredContext->Draw(4, 0);
+	ID3D11CommandList* pList = nullptr;
+	m_DeferredContext->FinishCommandList(FALSE, &pList);
+	if (pList) {
+		GPU_PASS_SCOPE(pImmediateContext, "reshade");
+		pImmediateContext->ExecuteCommandList(pList, TRUE);
+		pList->Release();
+		return true;
+	}
+	return false;
 }

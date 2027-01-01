@@ -46,6 +46,7 @@ struct State {
 	std::deque<std::string> queue;
 	uint64_t nextId = kFirstId;
 	uint64_t clock = 0;
+	uint32_t deviceEpoch = 0;
 	bool started = false;
 };
 State& S() {
@@ -64,8 +65,9 @@ void Worker() {
 		{
 			std::unique_lock<std::mutex> lk(s.mutex);
 			s.wake.wait(lk, [&] { return !s.queue.empty(); });
-			key = std::move(s.queue.front());
-			s.queue.pop_front();
+			// LIFO: decode thumbnails most recently requested (currently scrolled into view) first.
+			key = std::move(s.queue.back());
+			s.queue.pop_back();
 			const auto it = s.entries.find(key);
 			if (it == s.entries.end()) continue; // dropped before its turn
 			id = it->second.id;
@@ -132,7 +134,14 @@ void Trim(State& s) {
 ImageInfo Request(const char* key) {
 	if (!key || !*key || std::strcmp(key, "agent:") == 0) return {}; // an item without a picture
 	State& s = S();
+	const uint32_t epoch = RendererRef().DeviceEpoch();
 	std::lock_guard<std::mutex> lk(s.mutex);
+	if (epoch != s.deviceEpoch) {
+		// D3D11 device reset cleared GPU SRVs; re-decode visible thumbnails on demand.
+		s.deviceEpoch = epoch;
+		s.entries.clear();
+		s.queue.clear();
+	}
 	auto it = s.entries.find(key);
 	if (it == s.entries.end()) {
 		Entry e;

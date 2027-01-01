@@ -44,6 +44,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 extern SOURCESDK::CS2::ISource2EngineToClient* g_pEngineToClient;
@@ -278,7 +279,7 @@ struct Picture {
 };
 
 std::shared_ptr<Picture> BuildPicture(const std::string& map, const std::string& wish, bool resolve, const std::atomic<bool>* stop,
-		std::function<void(const std::string&)> progress) {
+		std::function<void(const std::string&)> progress, std::shared_ptr<const Environment::OcclusionMesh> liveMesh = {}) {
 	BackgroundPriority background;
 	auto p = std::make_shared<Picture>();
 	p->map = map;
@@ -290,20 +291,26 @@ std::shared_ptr<Picture> BuildPicture(const std::string& map, const std::string&
 		p->error = p->resolveError;
 		return p;
 	}
-	Environment::OcclusionMesh mesh;
-	// The replacement's floor comes from the item the copy mounts (ResolveMap), so the map view and
-	// AUTO ALIGN never measure a same-named map from another item.
-	if (!Environment::ReadMapCollision(map, Environment::MapDataFolder(), mesh, p->error, stop, progress,
-			resolve ? p->info.addon : std::string()))
-		return p;
+	Environment::OcclusionMesh ownedMesh;
+	const Environment::OcclusionMesh* mesh = nullptr;
+	if (!resolve && liveMesh && !liveMesh->positions.empty() && !liveMesh->indices.empty()) {
+		mesh = liveMesh.get();
+	} else {
+		// The replacement's floor comes from the item the copy mounts (ResolveMap), so the map view and
+		// AUTO ALIGN never measure a same-named map from another item.
+		if (!Environment::ReadMapCollision(map, Environment::MapDataFolder(), ownedMesh, p->error, stop, progress,
+				resolve ? p->info.addon : std::string()))
+			return p;
+		mesh = &ownedMesh;
+	}
 	static_assert(sizeof(Environment::Vec3) == 12, "positions are read as float triples");
-	const float* xyz = reinterpret_cast<const float*>(mesh.positions.data());
-	p->align = BuildFloorRaster(xyz, mesh.positions.size(), mesh.indices.data(), mesh.indices.size(), kAlignCell);
-	const double extent = std::max(double(mesh.high.x - mesh.low.x), double(mesh.high.y - mesh.low.y));
-	p->view = BuildFloorRaster(xyz, mesh.positions.size(), mesh.indices.data(), mesh.indices.size(), CellFor(extent, kPictureMax, kPictureCell));
+	const float* xyz = reinterpret_cast<const float*>(mesh->positions.data());
+	p->align = BuildFloorRaster(xyz, mesh->positions.size(), mesh->indices.data(), mesh->indices.size(), kAlignCell);
+	const double extent = std::max(double(mesh->high.x - mesh->low.x), double(mesh->high.y - mesh->low.y));
+	p->view = BuildFloorRaster(xyz, mesh->positions.size(), mesh->indices.data(), mesh->indices.size(), CellFor(extent, kPictureMax, kPictureCell), 0.6, false);
 	if (!p->align.Valid() || !p->view.Valid()) p->error = "the map has no floor to draw";
 	MvmDebugLog_LinefAlways("altenv", "picture map=%s triangles=%zu align=%dx%d view=%dx%d cell=%.0f floor=%zu addon=%s skybox=%s ms=%.0f%s%s",
-		map.c_str(), mesh.indices.size() / 3, p->align.width, p->align.height, p->view.width, p->view.height, p->view.cell,
+		map.c_str(), mesh->indices.size() / 3, p->align.width, p->align.height, p->view.width, p->view.height, p->view.cell,
 		p->align.FloorCount(), p->info.addon.c_str(), p->info.skybox.c_str(), NowMs() - t0, p->error.empty() ? "" : " error=", p->error.c_str());
 	return p;
 }
@@ -357,19 +364,37 @@ std::map<std::string, Served> g_images; // "demo.png" / "map.png"
 std::atomic<unsigned> g_imageVersion{ 0 };
 
 void PublishImage(const std::string& name, Pixels px) {
-	std::string png = EncodePngRgba(px.w, px.h, px.rgba.data());
+	// Native UI reads raw RGBA via PictureRgba(); defer PNG encoding until HTTP actually requests it.
 	const unsigned version = ++g_imageVersion;
 	{
 		std::lock_guard<std::mutex> lock(g_imageMx);
-		g_images[name] = { std::move(png), std::move(px), version };
+		g_images[name] = { std::string(), std::move(px), version };
 	}
 	static std::once_flag registered;
 	std::call_once(registered, [] {
 		LocalImageServer::Register("altenv", [](const std::string& name, std::string& body, std::string& type) {
-			std::lock_guard<std::mutex> lock(g_imageMx);
-			auto it = g_images.find(name);
-			if (it == g_images.end()) return false;
-			body = it->second.png;
+			Pixels pxCopy;
+			unsigned ver = 0;
+			{
+				std::lock_guard<std::mutex> lock(g_imageMx);
+				auto it = g_images.find(name);
+				if (it == g_images.end()) return false;
+				if (!it->second.png.empty()) {
+					body = it->second.png;
+					type = "image/png";
+					return true;
+				}
+				if (it->second.px.rgba.empty() || it->second.px.w <= 0 || it->second.px.h <= 0) return false;
+				pxCopy = it->second.px;
+				ver = it->second.version;
+			}
+			std::string png = EncodePngRgba(pxCopy.w, pxCopy.h, pxCopy.rgba.data());
+			{
+				std::lock_guard<std::mutex> lock(g_imageMx);
+				auto it = g_images.find(name);
+				if (it != g_images.end() && it->second.version == ver) it->second.png = png;
+			}
+			body = std::move(png);
 			type = "image/png";
 			return true;
 		});
@@ -462,12 +487,25 @@ struct Build {
 	std::future<BuildResult> job;
 	std::wstring original, source;
 	Settings settings;
+	int slot = -1;
 	std::atomic<double> progress{ 0 };
 	std::atomic<bool> cancel{ false };
 	bool playWhenDone = false; // started by ResolvePlayable: nothing plays this demo yet
 	// PLAY ON (or a restore) waits for it and switches when it is done. A copy written ahead
 	// (Prebuild) does not: it is there for the next PLAY ON, which then switches at once.
 	bool switchWhenDone = true;
+};
+
+struct PendingBuild {
+	std::wstring original, source;
+	Settings settings;
+	bool playWhenDone = false;
+	bool prebuild = false;
+};
+
+struct FeetJob {
+	std::future<std::vector<Vec3>> job;
+	std::atomic<bool> cancel{ false };
 };
 
 // Measures the layout of every map whose map data is already on disk against the demo's map
@@ -490,8 +528,11 @@ struct PictureJob {
 };
 
 struct State {
-	// superseded picture jobs, kept until they finish (a std::async future blocks when destroyed)
+	// superseded background jobs, kept until they finish (a std::async future blocks when destroyed)
 	std::vector<std::unique_ptr<PictureJob>> retired;
+	std::vector<std::unique_ptr<Build>> retiredBuilds;
+	std::vector<std::unique_ptr<LayoutJob>> retiredLayouts;
+	std::vector<std::unique_ptr<FeetJob>> retiredFeet;
 	bool copyPlaying = false; // the engine plays an environment copy (refreshed a few times a second)
 	int copyCheck = 0;
 	// the open demo
@@ -510,20 +551,25 @@ struct State {
 	std::string listQuery;
 	MapSort listSort = MapSort::Alike;
 	std::map<std::string, double> layouts; // "map|item" -> SameCoordinatesScore or AUTO ALIGN's score
+	uint64_t layoutsVersion = 0;
 	std::string layoutsFor;                // the demo map they were measured against
 	bool layoutsTried = false;
 	std::unique_ptr<LayoutJob> layoutJob;
 	std::vector<size_t> listOrder; // into maps, as sorted and searched
 	std::string listKey;           // what listOrder was sorted from
+	std::string cachedMapsJson, cachedMapsJsonKey;
+	uint64_t cachedMapsJsonLayouts = 0;
 	// the copy written ahead (Prebuild): the alignment, when it last changed, the spec last written
 	std::string draftKey, prebuiltKey;
+	std::string prebuildPickMap, prebuildPickAddon, prebuildPickSkybox;
+	Alignment prebuildDraft;
+	bool prebuildHasDraft = false;
 	double draftChangedAt = 0, prebuildCheckAt = 0, prebuiltAt = 0;
 	// pictures and the players' paths
 	std::shared_ptr<const Picture> demoPic, pickPic;
 	std::unique_ptr<PictureJob> demoJob, pickJob;
 	std::vector<Vec3> feet;
-	std::future<std::vector<Vec3>> feetJob;
-	std::atomic<bool> feetCancel{ false };
+	std::unique_ptr<FeetJob> feetJob;
 	std::string feetStatus;
 	bool feetTried = false;
 	unsigned demoImage = 0, pickImage = 0; // image versions published
@@ -558,6 +604,7 @@ struct State {
 	const Picture* fitPick = nullptr;
 	// copy
 	std::unique_ptr<Build> build;
+	std::optional<PendingBuild> pendingBuild;
 	bool applyPending = false;   // APPLY waits for the replacement map's addon and skybox
 	bool restorePending = false; // a demo opened on its own map moves to its saved one
 	std::string status, error;
@@ -600,37 +647,53 @@ void SwitchTo(const std::wstring& original, const std::wstring& file, const std:
 
 // ---- jobs ---------------------------------------------------------------------------------------
 
+void RetireBuild(State& s) {
+	if (!s.build) return;
+	s.build->cancel = true;
+	s.retiredBuilds.push_back(std::move(s.build));
+}
+
+void RetireFeet(State& s) {
+	if (!s.feetJob) return;
+	s.feetJob->cancel = true;
+	s.retiredFeet.push_back(std::move(s.feetJob));
+}
+
 void StartPicture(std::unique_ptr<PictureJob>& slot, const std::string& map, bool resolve, const std::string& wish = std::string()) {
 	if (slot && slot->map == map && slot->wish == wish) return;
 	if (slot) {
 		slot->cancel = true; // it finishes on its own; its result is dropped
 		S().retired.push_back(std::move(slot));
 	}
+	std::shared_ptr<const Environment::OcclusionMesh> liveMesh;
+	if (!resolve && !S().copyPlaying && Lower(map) == Lower(LevelName()))
+		liveMesh = Environment::MapOcclusion();
 	auto job = std::make_unique<PictureJob>();
 	job->map = map;
 	job->wish = wish;
 	PictureJob* raw = job.get();
-	job->job = std::async(std::launch::async, [map, wish, resolve, raw] {
+	job->job = std::async(std::launch::async, [map, wish, resolve, raw, liveMesh = std::move(liveMesh)] {
 		return BuildPicture(map, wish, resolve, &raw->cancel, [raw](const std::string& text) {
 			std::lock_guard<std::mutex> lock(raw->statusMx);
 			raw->status = text;
-		});
+		}, liveMesh);
 	});
 	slot = std::move(job);
 }
 
 void StartFeet() {
 	State& s = S();
-	if (s.feetTried || s.original.empty() || s.feetJob.valid()) return;
+	if (s.feetTried || s.original.empty() || s.feetJob) return;
 	s.feetTried = true;
 	s.feetStatus = "Reading where the players walked...";
 	const std::wstring demo = s.original;
-	s.feetCancel = false;
-	s.feetJob = std::async(std::launch::async, [demo] {
+	auto fj = std::make_unique<FeetJob>();
+	FeetJob* raw = fj.get();
+	fj->job = std::async(std::launch::async, [demo, raw] {
 		BackgroundPriority background;
 		std::vector<Vec3> feet;
 		std::string error;
-		const std::string bytes = ReadRoundPathsViaHelper(demo, error, &S().feetCancel);
+		const std::string bytes = ReadRoundPathsViaHelper(demo, error, &raw->cancel);
 		Heatmap::DemoPaths paths;
 		if (bytes.empty() || !Heatmap::LooksLikePaths(bytes.data(), bytes.size()) || !Heatmap::ParsePaths(bytes.data(), bytes.size(), paths, error)) {
 			MvmDebugLog_LinefAlways("altenv", "paths unavailable demo=%s error=%s", WideToUtf8(demo).c_str(), error.c_str());
@@ -649,6 +712,7 @@ void StartFeet() {
 		MvmDebugLog_LinefAlways("altenv", "paths demo=%s rounds=%zu ground=%zu kept=%zu", WideToUtf8(demo).c_str(), paths.rounds.size(), total, feet.size());
 		return feet;
 	});
+	s.feetJob = std::move(fj);
 }
 
 // `prebuild`: written ahead for the next PLAY ON (Prebuild), nothing switches when it is done.
@@ -663,15 +727,30 @@ void StartBuild(const std::wstring& original, const std::wstring& source, const 
 				MvmDebugLog_LinefAlways("altenv", "build already being written ahead, switches when done (%.0f%%)", s.build->progress.load() * 100);
 				SetStatus("Writing the demo for " + settings.map.title + "...");
 			}
+			s.pendingBuild.reset();
 			return;
 		}
 		// A copy written ahead never cancels one somebody is waiting for.
 		if (prebuild && (s.build->switchWhenDone || s.build->playWhenDone)) return;
-		s.build->cancel = true;
-		s.build->job.wait();
+		RetireBuild(s);
 	}
-	// Write the slot the engine is not playing.
-	const std::wstring copy = Copies::SlotPath(original, Copies::FreeSlot(original), true);
+	// Write a slot neither playing nor still closing from a cancelled build.
+	auto slotBusy = [&](int slot) {
+		if (Copies::IsPlaying(Copies::SlotPath(original, slot, false))) return true;
+		for (const auto& rb : s.retiredBuilds)
+			if (rb->slot == slot) return true;
+		return false;
+	};
+	const int slot = !slotBusy(0) ? 0 : !slotBusy(1) ? 1 : -1;
+	if (slot < 0) {
+		if (!prebuild) {
+			s.pendingBuild = PendingBuild{ original, source, settings, playWhenDone, false };
+			SetStatus("Writing the demo for " + settings.map.title + "...");
+		}
+		return;
+	}
+	s.pendingBuild.reset();
+	const std::wstring copy = Copies::SlotPath(original, slot, true);
 	if (copy.empty()) {
 		SetStatus("", "The demo's project folder cannot be written.");
 		return;
@@ -680,6 +759,7 @@ void StartBuild(const std::wstring& original, const std::wstring& source, const 
 	b->original = original;
 	b->source = source;
 	b->settings = settings;
+	b->slot = slot;
 	b->playWhenDone = playWhenDone;
 	b->switchWhenDone = !prebuild;
 	Build* raw = b.get();
@@ -786,8 +866,7 @@ void StopLayouts() {
 	State& s = S();
 	if (!s.layoutJob) return;
 	s.layoutJob->cancel = true;
-	if (s.layoutJob->job.valid()) s.layoutJob->job.wait(); // it checks the flag between maps
-	s.layoutJob.reset();
+	s.retiredLayouts.push_back(std::move(s.layoutJob));
 }
 
 // Starts measuring the layouts of the maps whose data is on disk (LayoutJob). Never extracts a
@@ -795,7 +874,7 @@ void StopLayouts() {
 // picked (the pick's picture) or matched (AUTO ALIGN).
 void StartLayouts() {
 	State& s = S();
-	if (s.layoutJob || s.layoutsTried || !s.demoPic || !s.demoPic->error.empty() || s.maps.empty() || s.feetJob.valid()) return;
+	if (s.layoutJob || s.layoutsTried || !s.demoPic || !s.demoPic->error.empty() || s.maps.empty() || s.feetJob) return;
 	s.layoutsTried = true;
 	std::vector<std::pair<std::string, std::string>> todo;
 	{
@@ -848,7 +927,7 @@ void PumpLayouts() {
 	State& s = S();
 	if (s.layoutsFor != s.demoMap) {
 		StopLayouts();
-		s.layouts.clear();
+		if (!s.layouts.empty()) { s.layouts.clear(); ++s.layoutsVersion; }
 		s.layoutsFor = s.demoMap;
 		s.layoutsTried = false;
 	}
@@ -856,10 +935,17 @@ void PumpLayouts() {
 	if (!s.layoutJob) return;
 	{
 		std::lock_guard<std::mutex> lock(s.layoutJob->mx);
+		bool changed = false;
 		for (const auto& kv : s.layoutJob->out) {
-			double& v = s.layouts.insert({ kv.first, -1 }).first->second;
-			v = (std::max)(v, kv.second);
+			auto [it, inserted] = s.layouts.insert({ kv.first, kv.second });
+			if (inserted) {
+				changed = true;
+			} else if (kv.second > it->second) {
+				it->second = kv.second;
+				changed = true;
+			}
 		}
+		if (changed) ++s.layoutsVersion;
 		s.layoutJob->out.clear();
 	}
 	if (Ready(s.layoutJob->job)) {
@@ -872,8 +958,13 @@ void PumpLayouts() {
 void NoteLayout(const std::string& map, const std::string& addon, double score) {
 	State& s = S();
 	if (s.layoutsFor != s.demoMap) return;
-	double& v = s.layouts.insert({ LayoutKey(map, addon), -1 }).first->second;
-	v = (std::max)(v, score);
+	auto [it, inserted] = s.layouts.insert({ LayoutKey(map, addon), score });
+	if (inserted) {
+		++s.layoutsVersion;
+	} else if (score > it->second) {
+		it->second = score;
+		++s.layoutsVersion;
+	}
 }
 
 MapSort ParseSort(const char* v, bool& ok) {
@@ -916,16 +1007,18 @@ const std::vector<size_t>& ListOrder() {
 
 void OpenDemo(const std::wstring& original) {
 	State& s = S();
-	if (s.feetJob.valid()) { s.feetCancel = true; s.feetJob.wait(); s.feetJob = {}; }
+	RetireFeet(s);
 	s.original = original;
 	s.lastOpen = original;
+	s.copyPlaying = !original.empty() && Copies::PlayingCopy();
+	s.copyCheck = 0;
 	++s.selection;   // a running AUTO ALIGN is for the demo before
 	s.autoPending = false;
 	s.demoMap = original.empty() ? std::string() : ReadDemoHeader(original).map;
 	s.settings = LoadSettings(original);
 	s.pick = s.settings.map;
 	s.draft = s.settings.align;
-	s.feet.clear();
+	std::vector<Vec3>().swap(s.feet);
 	s.feetTried = false;
 	s.feetStatus.clear();
 	s.demoPic.reset();
@@ -939,10 +1032,62 @@ void OpenDemo(const std::wstring& original) {
 	s.awaitLevel.clear();
 	s.draftKey.clear();
 	s.prebuiltKey.clear();
+	s.prebuildHasDraft = false;
+	s.cachedMapsJson.clear();
+	s.cachedMapsJsonKey.clear();
 	SetStatus("");
 	MvmDebugLog_LinefAlways("altenv", "demo=%s map=%s saved=%s enabled=%d align=(%.2f %.2f %.2f yaw %.2f)", WideToUtf8(original).c_str(),
 		s.demoMap.c_str(), s.settings.map.map.c_str(), s.settings.enabled ? 1 : 0, s.settings.align.x, s.settings.align.y, s.settings.align.z,
 		s.settings.align.yaw);
+}
+
+void ClearSessionData(State& s) {
+	RetireBuild(s);
+	s.pendingBuild.reset();
+	RetireFeet(s);
+	StopLayouts();
+	for (auto* job : { &s.demoJob, &s.pickJob })
+		if (*job) {
+			(*job)->cancel = true;
+			s.retired.push_back(std::move(*job));
+		}
+	++s.selection;
+	s.demoMap.clear();
+	s.pick = MapInfo{};
+	s.draft = Alignment{};
+	s.settings = Settings{};
+	s.demoPic.reset();
+	s.pickPic.reset();
+	s.layerDemo.reset();
+	s.demoImage = s.pickImage = 0;
+	s.haveLandings = false;
+	s.haveFit = false;
+	s.fitDirty = true;
+	s.applyPending = false;
+	s.restorePending = false;
+	s.autoPending = false;
+	s.awaitLevel.clear();
+	s.draftKey.clear();
+	s.prebuiltKey.clear();
+	s.prebuildHasDraft = false;
+	std::vector<Vec3>().swap(s.feet);
+	s.feetTried = false;
+	s.feetStatus.clear();
+	if (!s.layouts.empty()) { s.layouts.clear(); ++s.layoutsVersion; }
+	s.layoutsFor.clear();
+	s.layoutsTried = false;
+	s.listOrder.clear();
+	s.listKey.clear();
+	s.cachedMapsJson.clear();
+	s.cachedMapsJsonKey.clear();
+	s.cachedMapsJsonLayouts = 0;
+	s.players.clear();
+	s.players.shrink_to_fit();
+	{
+		std::lock_guard<std::mutex> lock(g_imageMx);
+		g_images.clear();
+	}
+	SetStatus("");
 }
 
 // A map by name and, when given, the Workshop item it is in (two items can hold the same name).
@@ -1069,16 +1214,28 @@ void Apply() {
 void Prebuild() {
 	State& s = S();
 	if (s.pick.map.empty() || s.original.empty() || !DemoOpen() || !PictureFor(s.pickPic, s.pick) || !s.pickPic->resolveError.empty()) return;
-	const Settings next = PlaySettings();
-	const std::string spec = SpecKey(next);
+	const bool sameInputs = s.prebuildHasDraft && s.prebuildPickMap == s.pick.map &&
+		s.prebuildPickAddon == s.pickPic->info.addon && s.prebuildPickSkybox == s.pickPic->info.skybox &&
+		s.prebuildDraft.x == s.draft.x && s.prebuildDraft.y == s.draft.y &&
+		s.prebuildDraft.z == s.draft.z && s.prebuildDraft.yaw == s.draft.yaw;
 	const double now = NowMs();
-	if (spec != s.draftKey) { s.draftKey = spec; s.draftChangedAt = now; return; }
+	if (!sameInputs) {
+		s.prebuildHasDraft = true;
+		s.prebuildPickMap = s.pick.map;
+		s.prebuildPickAddon = s.pickPic->info.addon;
+		s.prebuildPickSkybox = s.pickPic->info.skybox;
+		s.prebuildDraft = s.draft;
+		const std::string spec = SpecKey(PlaySettings());
+		if (spec != s.draftKey) { s.draftKey = spec; s.draftChangedAt = now; return; }
+	}
 	if (now - s.draftChangedAt < 1500 || now - s.prebuildCheckAt < 500) return;
-	if ((s.build && s.build->job.valid()) || s.applyPending || s.restorePending || SwitchingPlayingCopy() || !s.awaitLevel.empty()) return;
+	if ((s.build && s.build->job.valid()) || s.pendingBuild || s.applyPending || s.restorePending || SwitchingPlayingCopy() || !s.awaitLevel.empty()) return;
 	s.prebuildCheckAt = now;
 	// The source counts too: once the scrub keyframe copy is ready, copies are written from it.
 	const std::wstring base = Copies::BaseFor(s.original);
 	if (base.empty()) return; // the repair verdict is not in yet
+	const Settings next = PlaySettings();
+	const std::string spec = s.draftKey.empty() ? SpecKey(next) : s.draftKey;
 	if (Copies::CurrentSlot(s.original, base, spec) >= 0) return; // already on disk
 	// Not on disk: written once per spec and source. A copy that failed, or was removed since,
 	// is tried again after a while, never every frame.
@@ -1091,7 +1248,8 @@ void Prebuild() {
 
 void Off() {
 	State& s = S();
-	if (s.build) { s.build->cancel = true; s.build->job.wait(); s.build.reset(); }
+	RetireBuild(s);
+	s.pendingBuild.reset();
 	s.settings.enabled = false;
 	SaveSettings(s.original, s.settings);
 	MvmDebugLog_LinefAlways("altenv", "off demo=%s playingCopy=%d", WideToUtf8(s.original).c_str(), Copies::PlayingCopy() ? 1 : 0);
@@ -1242,13 +1400,19 @@ void RunMainThreadFrame() {
 			MvmDebugLog_LinefAlways("altenv", "demo closed demo=%s level=%s", WideToUtf8(s.original).c_str(), LevelName().c_str());
 			s.original.clear();
 			s.closedFrames = 0;
+			ClearSessionData(s);
 		}
 	} else {
 		s.closedFrames = 0;
 	}
-	if (++s.copyCheck >= 15) {
+	if (original.empty()) {
+		s.copyPlaying = false;
 		s.copyCheck = 0;
-		s.copyPlaying = !original.empty() && Copies::PlayingCopy();
+	} else if (s.settings.enabled || s.copyPlaying || s.build || !s.retiredBuilds.empty() || !s.awaitLevel.empty()) {
+		if (++s.copyCheck >= 15) {
+			s.copyCheck = 0;
+			s.copyPlaying = Copies::PlayingCopy();
+		}
 	}
 	// The demo map's own props on the new map: hidden unless shown (AltEnvironmentProps.h). A new
 	// level drops the list first; its entities went with the old one.
@@ -1263,12 +1427,30 @@ void RunMainThreadFrame() {
 		if (Ready(s.retired[i]->job)) s.retired.erase(s.retired.begin() + long(i));
 		else ++i;
 	}
+	for (size_t i = 0; i < s.retiredBuilds.size();) {
+		if (Ready(s.retiredBuilds[i]->job)) s.retiredBuilds.erase(s.retiredBuilds.begin() + long(i));
+		else ++i;
+	}
+	for (size_t i = 0; i < s.retiredLayouts.size();) {
+		if (Ready(s.retiredLayouts[i]->job)) s.retiredLayouts.erase(s.retiredLayouts.begin() + long(i));
+		else ++i;
+	}
+	for (size_t i = 0; i < s.retiredFeet.size();) {
+		if (Ready(s.retiredFeet[i]->job)) s.retiredFeet.erase(s.retiredFeet.begin() + long(i));
+		else ++i;
+	}
+	if (s.pendingBuild && !s.build) {
+		PendingBuild pb = std::move(*s.pendingBuild);
+		s.pendingBuild.reset();
+		StartBuild(pb.original, pb.source, pb.settings, pb.playWhenDone, pb.prebuild);
+	}
 
 	// The map view is part of CONFIG: closing the panel closes it.
 	if (s.view && !NativeUi_ConfigUp()) s.view = false;
 	if (Ready(s.mapsJob)) {
 		s.maps = s.mapsJob.get();
 		s.listKey.clear(); // a rescan can change titles, dates or maps without changing the count
+		s.cachedMapsJsonKey.clear();
 		MvmDebugLog_LinefAlways("altenv", "maps scanned count=%zu", s.maps.size());
 	}
 	// Config open on its Look section (the native UI's home of the MAP card, which replaced the
@@ -1315,8 +1497,9 @@ void RunMainThreadFrame() {
 			if (!p->error.empty()) SetStatus("", s.pick.title + ": " + p->error);
 		}
 	}
-	if (Ready(s.feetJob)) {
-		s.feet = s.feetJob.get();
+	if (s.feetJob && Ready(s.feetJob->job)) {
+		s.feet = s.feetJob->job.get();
+		s.feetJob.reset();
 		s.feetStatus = s.feet.empty() ? "The players' paths could not be read from this demo." : "";
 		s.demoImage = 0;
 		s.fitDirty = true;
@@ -1441,8 +1624,9 @@ void AppendStateJson(std::ostringstream& o) {
 	const bool dirty = s.pick.map != (s.settings.enabled ? s.settings.map.map : std::string()) || SpecKey({ true, s.pick, s.draft }) != SpecKey({ true, s.pick, s.settings.align });
 	o << ",\"dirty\":" << (dirty ? "true" : "false");
 	o << ",\"view\":" << (s.view ? "true" : "false");
-	const bool building = s.build && s.build->job.valid() && (s.build->switchWhenDone || s.build->playWhenDone);
-	o << ",\"building\":" << (building ? "true" : "false") << ",\"progress\":" << Fixed(building ? s.build->progress.load() : 0);
+	const bool building = (s.build && s.build->job.valid() && (s.build->switchWhenDone || s.build->playWhenDone)) ||
+		(s.pendingBuild && (!s.pendingBuild->prebuild || s.pendingBuild->playWhenDone));
+	o << ",\"building\":" << (building ? "true" : "false") << ",\"progress\":" << Fixed(s.build && s.build->job.valid() && (s.build->switchWhenDone || s.build->playWhenDone) ? s.build->progress.load() : 0);
 	o << ",\"auto\":" << (s.autoJob.valid() || s.autoPending ? "true" : "false") << ",\"autoProgress\":" << Fixed(s.autoProgress.load());
 	Json(o, "status", s.status);
 	Json(o, "error", s.error);
@@ -1475,21 +1659,28 @@ void AppendStateJson(std::ostringstream& o) {
 	o << ",\"listSort\":\"" << SortName(s.listSort) << "\"";
 	Json(o, "listQuery", s.listQuery);
 	o << ",\"listTotal\":" << s.maps.size() << ",\"measuring\":" << (s.layoutJob ? s.layoutJob->left.load() : 0);
-	o << ",\"maps\":[";
 	const std::vector<size_t>& order = ListOrder();
-	for (size_t k = 0; k < order.size(); ++k) {
-		const MapInfo& m = s.maps[order[k]];
-		o << (k ? "," : "") << "{\"m\":\"" << JsonBuilder::Escape(m.map) << "\",\"t\":\"" << JsonBuilder::Escape(m.title) << "\"";
-		if (!m.addon.empty()) o << ",\"a\":\"" << JsonBuilder::Escape(m.addon) << "\"";
-		if (m.tiny) o << ",\"tiny\":true";
-		auto it = s.layouts.find(LayoutKey(m.map, m.addon));
-		const MapListEntry e{ m.map, m.title, m.addon, m.tiny, m.added, it != s.layouts.end() ? it->second : -1 };
-		o << ",\"s\":" << int(std::lround(Likeness(s.demoMap, e) * 100));
-		if (e.layout >= 0) o << ",\"l\":" << int(std::lround(e.layout * 100));
-		if (m.added > 0) o << ",\"d\":" << m.added;
-		o << "}";
+	if (s.cachedMapsJsonKey != s.listKey || s.cachedMapsJsonLayouts != s.layoutsVersion) {
+		std::ostringstream mj;
+		mj << ",\"maps\":[";
+		for (size_t k = 0; k < order.size(); ++k) {
+			const MapInfo& m = s.maps[order[k]];
+			mj << (k ? "," : "") << "{\"m\":\"" << JsonBuilder::Escape(m.map) << "\",\"t\":\"" << JsonBuilder::Escape(m.title) << "\"";
+			if (!m.addon.empty()) mj << ",\"a\":\"" << JsonBuilder::Escape(m.addon) << "\"";
+			if (m.tiny) mj << ",\"tiny\":true";
+			auto it = s.layouts.find(LayoutKey(m.map, m.addon));
+			const MapListEntry e{ m.map, m.title, m.addon, m.tiny, m.added, it != s.layouts.end() ? it->second : -1 };
+			mj << ",\"s\":" << int(std::lround(Likeness(s.demoMap, e) * 100));
+			if (e.layout >= 0) mj << ",\"l\":" << int(std::lround(e.layout * 100));
+			if (m.added > 0) mj << ",\"d\":" << m.added;
+			mj << "}";
+		}
+		mj << "]";
+		s.cachedMapsJson = mj.str();
+		s.cachedMapsJsonKey = s.listKey;
+		s.cachedMapsJsonLayouts = s.layoutsVersion;
 	}
-	o << "],\"mapsBusy\":" << (s.mapsJob.valid() ? "true" : "false") << "}";
+	o << s.cachedMapsJson << ",\"mapsBusy\":" << (s.mapsJob.valid() ? "true" : "false") << "}";
 }
 
 std::string HealthLine() {
@@ -1540,7 +1731,7 @@ bool PictureRgba(const std::string& name, std::vector<uint8_t>& rgba, int& width
 
 void KeepOnly(const std::wstring& original, const std::wstring& playingFile) {
 	State& s = S();
-	if (s.build && s.build->job.valid()) return; // a build may be writing a slot
+	if ((s.build && s.build->job.valid()) || !s.retiredBuilds.empty() || s.pendingBuild) return; // a build may be writing a slot
 	// This demo keeps the copy for its current settings (and the one playing).
 	const Settings settings = Copies::SameFile(original, s.original) ? s.settings : LoadSettings(original);
 	const std::wstring base = settings.enabled ? Copies::BaseFor(original) : std::wstring();
@@ -1690,18 +1881,27 @@ void RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 
 void Shutdown() {
 	State& s = S();
-	if (s.build) { s.build->cancel = true; if (s.build->job.valid()) s.build->job.wait(); }
+	s.pendingBuild.reset();
+	if (s.build) { s.build->cancel = true; if (s.build->job.valid()) s.build->job.wait(); s.build.reset(); }
+	for (auto& b : s.retiredBuilds) { b->cancel = true; if (b->job.valid()) b->job.wait(); }
+	s.retiredBuilds.clear();
 	for (auto* job : { &s.demoJob, &s.pickJob })
-		if (*job) { (*job)->cancel = true; if ((*job)->job.valid()) (*job)->job.wait(); }
-	for (auto& job : s.retired)
-		if (job->job.valid()) job->job.wait();
-	s.feetCancel = true;
-	if (s.feetJob.valid()) s.feetJob.wait();
+		if (*job) { (*job)->cancel = true; if ((*job)->job.valid()) (*job)->job.wait(); job->reset(); }
+	for (auto& job : s.retired) { job->cancel = true; if (job->job.valid()) job->job.wait(); }
+	s.retired.clear();
+	if (s.feetJob) { s.feetJob->cancel = true; if (s.feetJob->job.valid()) s.feetJob->job.wait(); s.feetJob.reset(); }
+	for (auto& fj : s.retiredFeet) { fj->cancel = true; if (fj->job.valid()) fj->job.wait(); }
+	s.retiredFeet.clear();
+	if (s.layoutJob) { s.layoutJob->cancel = true; if (s.layoutJob->job.valid()) s.layoutJob->job.wait(); s.layoutJob.reset(); }
+	for (auto& lj : s.retiredLayouts) { lj->cancel = true; if (lj->job.valid()) lj->job.wait(); }
+	s.retiredLayouts.clear();
 	if (s.autoJob.valid()) s.autoJob.wait();
 	if (s.mapsJob.valid()) s.mapsJob.wait();
 	if (s.demoPngJob.valid()) s.demoPngJob.wait();
 	if (s.fitJob.valid()) s.fitJob.wait();
-	StopLayouts();
+	ClearSessionData(s);
+	s.maps.clear();
+	s.maps.shrink_to_fit();
 }
 
 } // namespace Filmmaker::AltEnvironment

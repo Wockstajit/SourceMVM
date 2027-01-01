@@ -120,6 +120,11 @@ public:
 	}
 
 	// ------------------------------------------------------------------------------------- inspector
+	const char* CardWords(int card) override {
+		if (card < 0 || card >= kCardCount) return nullptr;
+		return card == kObjects ? "Place props" : card == kGun ? "Gun randomness" : "";
+	}
+
 	int Tabs(PanelCtx& c, const InspectorTab*& out) override {
 		static const InspectorTab takes[] = {
 			{ TX("Takes"), "config.bots.takes.play config.bots.takes.list", "Record and play" },
@@ -167,6 +172,10 @@ public:
 	}
 
 	int Shortcuts(PanelCtx& c, const Shortcut*& out) override {
+		if (!c.m.bots.available) {
+			out = nullptr;
+			return 0;
+		}
 		// The keys as the player has bound them.
 		m_recordKey = c.m.bots.recordKey;
 		m_playKey = c.m.bots.playKey;
@@ -175,6 +184,28 @@ public:
 		out = m_keys;
 		return 2;
 	}
+
+	// Esc steps back one layer: armed confirm -> animation search -> animation filters.
+	bool Escape(PanelCtx& c) override {
+		if (CancelPendingConfirm()) return true;
+		if (SelectedCard(c) == kActors) {
+			Picker& p = LocalPicker();
+			if (p.query[0]) {
+				p.query[0] = 0;
+				p.top = 0;
+				return true;
+			}
+			if (p.category >= 0 || p.source > 0) {
+				p.category = -1;
+				p.source = 0;
+				p.top = 0;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void Leave(PanelCtx&) override { ClearTransientState(); }
 
 private:
 	std::string m_summary, m_headline, m_detail, m_recordKey, m_playKey;
