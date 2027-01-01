@@ -996,7 +996,7 @@ static void TestShaderSource() {
 	CHECK(src.find("exp(-dot(d, d) / (2 * kSunSourceRadius * kSunSourceRadius)) * vis * sunInfo.z") != std::string::npos);
 	CHECK(src.find("if (sunInfo.z > 0) budget = max(budget, sunVisTex.Load(int3(0, 0, 0)));") != std::string::npos);
 	// The zebra marks what blurs less than half a pixel.
-	CHECK(src.find("dbg == 3") != std::string::npos && src.find("if (abs(coc) < .5) col = band == 0") != std::string::npos);
+	CHECK(src.find("dbg == 3") != std::string::npos && src.find("if (abs(coc) < .5 && (band == 0 || band == 2))") != std::string::npos);
 	CHECK(src.find("/ 36.0") != std::string::npos);
 	CHECK(src.find("kFarSky = 60000.0") != std::string::npos);
 	CHECK(kFarSky == 60000.0f && kMillimetresPerUnit == 25.4f && kSensorWidthMm == 36.0f);
@@ -1157,7 +1157,9 @@ static void TestShaderSource() {
 	CHECK(src.find("1 - exp(-kGhostBlobGain * acc / wsum)") != std::string::npos);
 	// Bounded composite: a soft limiter on the flare sum, screen-blended onto the picture.
 	CHECK(src.find("float3 f = 1 - exp(-max(((gh + gl) * flareTint.rgb * dirt + st) * flareA.x * budget, 0));") != std::string::npos);
-	CHECK(src.find("col = flareC.w > .5 ? f : 1 - (1 - col) * (1 - f);") != std::string::npos);
+	CHECK(src.find("outc.factor *= 1 - f; outc.add = 1 - (1 - outc.add) * (1 - f);") != std::string::npos);
+	// The dual-source pass calls this; without it no lens shader compiles at all.
+	CHECK(src.find("LensComposite CompositeAffine(VOut i) {") != std::string::npos);
 	// What was removed from the shaders is gone.
 	for (const char* gone : { "Spectrum(", "WarpUv", "SampleGhost", "float4 flareD", "float4 flareE", "float4 flareF", "float4 flareG",
 		"float4 flareH", "float4 flareI", "float Rnd(", "flareG.", "flareH.", "flareI." })
