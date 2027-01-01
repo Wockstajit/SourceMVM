@@ -429,6 +429,8 @@ class RtMaterialOverrideState {
     void SetUnderRoofDryness(float dryness);
     void SetWindSlantWetness(float slant);
     void SetWindDirection(float x, float y, float z);
+    // Lying snow or sand that ray hits are covered with (RtGroundCover.hlsli). amount 0 = none.
+    void SetGroundCover(float r, float g, float b, float amount);
     void SetFoliageParams(float warmth, float scatterPower);
     void SetGlassParams(float f0, float wave, float rainDrops);
     void SetVmRainExposureFallback(float exposure);

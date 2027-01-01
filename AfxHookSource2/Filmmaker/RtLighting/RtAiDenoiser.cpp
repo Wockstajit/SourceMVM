@@ -6,6 +6,7 @@
 // ============================================================================
 
 #include "RtAiDenoiser.h"
+#include "RtDlssDownload.h"
 #include "RtGBufferMath.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -2357,12 +2358,16 @@ void RtAiDenoiser::AppendStateJson(std::ostringstream& o) const {
     const RtAiDenoiserBackendStatus dlssSt = m_impl->dlssBackend ? m_impl->dlssBackend->GetStatus() : m_impl->dlssStatus;
     const RtAiDenoiserBackendStatus fsrSt  = m_impl->fsrBackend  ? m_impl->fsrBackend->GetStatus()  : m_impl->fsrStatus;
 
+    const RtDlssDownloadStatus download = RtGetDlssDownloadStatus();
     o << ",\"rtDenoiserMode\":\""      << RtAiDenoiserModeName(m_impl->requestedMode) << "\""
       << ",\"rtDenoiserActive\":\""    << RtAiDenoiserBackendName(m_impl->resolvedBackend) << "\""
       << ",\"rtDenoiserQuality\":\""   << RtAiDenoiserQualityName(m_impl->quality) << "\""
       << ",\"rtDenoiserStatus\":\""    << JsonEscape(statusText) << "\""
       << ",\"rtDenoiserDlssAvail\":"   << ((dlssSt.dllPresent && dlssSt.hardwareSupported) ? "true" : "false")
       << ",\"rtDenoiserFsrAvail\":"    << ((fsrSt.dllPresent && fsrSt.hardwareSupported) ? "true" : "false")
+      << ",\"rtDlssMissing\":"         << ((m_impl->gpuCaps.manualEligibleDlssRr && !dlssSt.dllPresent) ? "true" : "false")
+      << ",\"rtDlssDownload\":\""      << RtDlssDownloadStateName(download.state) << "\""
+      << ",\"rtDlssDownloadError\":\"" << JsonEscape(download.error) << "\""
       << ",\"rtDenoiserGpuArch\":\""   << JsonEscape(m_impl->gpuCaps.archName) << "\"";
 }
 

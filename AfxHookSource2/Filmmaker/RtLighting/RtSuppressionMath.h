@@ -1228,6 +1228,7 @@ struct FrameBoundaryState {
     bool syncADispatchedThisPresent = false;
     bool syncBDispatchedThisPresent = false;
     bool glassCapturedThisPresent = false;
+    bool translucentsBegan = false; // CS2 finished the opaque world; the rays run a little later
 
     // Per-frame telemetry
     uint32_t opaqueSuppressedDraws = 0u;
@@ -1247,6 +1248,7 @@ struct FrameBoundaryState {
         syncADispatchedThisPresent = false;
         syncBDispatchedThisPresent = false;
         glassCapturedThisPresent = false;
+        translucentsBegan = false;
         opaqueSuppressedDraws = 0u;
         decalSuppressedDraws = 0u;
         glassCapturedDraws = 0u;
@@ -1293,6 +1295,7 @@ struct FrameBoundaryState {
             return false;
         }
         stage = RenderStage::StageC_SyncA_OpaqueLit;
+        translucentsBegan = true;
         syncADispatchedThisPresent = true;
         return true;
     }
@@ -1587,6 +1590,12 @@ inline DrawClassificationResult ClassifyDraw(const DrawClassificationInput& in,
     // Order-independent translucency from any other shader (glass panes on csgo_complex, etc.)
     // stays native: in the G-buffer it became an opaque copy of the pane over the wall behind it.
     if (in.isMboitTarget) {
+        return out;
+    }
+    // So does the second half of that draw, which lights the same surfaces (wire fences, for one) into a
+    // single target: with its light taken away the fence came out black and vanished.
+    if (in.isBlendEnabled && !out.isViewmodel && state.translucentsBegan) {
+        out.suppressFogInputs = cfg.suppressFog;
         return out;
     }
 

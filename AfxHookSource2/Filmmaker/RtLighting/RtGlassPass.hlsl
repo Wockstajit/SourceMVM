@@ -21,6 +21,7 @@
 // ============================================================================
 
 #include "RtLightingAbi.h"
+#include "RtGroundCover.hlsli"
 
 static const float RT_PI     = 3.14159265359;
 static const float RT_INV_PI = 0.31830988618;
@@ -949,6 +950,13 @@ float3 ShadeGlassRayHit(uint instId, uint primIdx, float2 bary, float3x4 objToWo
                     }
                 }
             }
+            if (!hitDynamic) {
+                float cover = RtGroundCoverAt(g_scene, g_weather.groundCover, inst.flags, matFlags, pos, geoN);
+                albedo = lerp(albedo, g_weather.groundCover.rgb, cover);
+                metallic *= 1.0 - cover;
+                emissive *= 1.0 - cover;
+                roughness = lerp(roughness, 0.9, cover);
+            }
         }
     }
 
@@ -1039,8 +1047,7 @@ float3 ShadeGlassRayHit(uint instId, uint primIdx, float2 bary, float3x4 objToWo
         float ndl = saturate(dot(smoothN, lDir));
         if (ndl <= 0.0) continue;
 
-        float tRange = saturate(1.0 - dist / maxR);
-        float window = tRange * tRange * (3.0 - 2.0 * tRange);
+        float window = RtLightWindow(typeAndFlags, dist, maxR);
         float atten = 0.0;
         float clearance = 16.0;
         if (lType == RT_LIGHT_TYPE_RECT_AREA || lType == RT_LIGHT_TYPE_EMISSIVE_CARD) {

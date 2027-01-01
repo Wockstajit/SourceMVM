@@ -3478,13 +3478,22 @@ public:
     void Note(ID3D11DeviceContext* ctx, const char* shader) {
         // Other R32 targets in this window include depth and intermediate moments. They
         // cannot be substituted for the completed zeroth moment, even at the same size.
-        if (!shader || strcmp(shader, "mboit_mixed_combine.vfx_ps")) return;
-        ID3D11RenderTargetView* rtv = nullptr;
-        ctx->OMGetRenderTargets(1, &rtv, nullptr);
-        if (!rtv) return;
+        if (!shader) return;
+        ID3D11RenderTargetView* rtv[3] = {};
+        ctx->OMGetRenderTargets(3, rtv, nullptr);
+        // Without a smoke nothing is combined in, and the full-size moments the wire fences and glass
+        // were drawn into are already complete. Those are bound as R32, RG32, RGBA32 and nothing else is.
+        const auto formatOf = [](ID3D11RenderTargetView* view) {
+            D3D11_RENDER_TARGET_VIEW_DESC vd{};
+            if (view) view->GetDesc(&vd);
+            return vd.Format;
+        };
+        const bool moments = formatOf(rtv[0]) == DXGI_FORMAT_R32_FLOAT && formatOf(rtv[1]) == DXGI_FORMAT_R32G32_FLOAT
+            && formatOf(rtv[2]) == DXGI_FORMAT_R32G32B32A32_FLOAT;
         ID3D11Resource* res = nullptr;
-        rtv->GetResource(&res);
-        rtv->Release();
+        if (rtv[0] && (moments || !strcmp(shader, "mboit_mixed_combine.vfx_ps"))) rtv[0]->GetResource(&res);
+        for (ID3D11RenderTargetView* view : rtv)
+            if (view) view->Release();
         if (!res) return;
         ID3D11Texture2D* tex = nullptr;
         res->QueryInterface(&tex);
@@ -4096,7 +4105,32 @@ static void AfxRtRunSyncA(ID3D11DeviceContext* ctx) {
                 g_RtFrameIndex, int(g_RtVmPoseContinuous), currVm.vertexCount);
         }
     }
-    pipe.OnBeforeMaybeDrawSmoke(ctx, sceneColor, sceneDepth, nativeCompressedHdr, usedW, usedH, &motion, nullptr);
+    // Lying snow and sand go into the surfaces themselves, so rays light them like any other ground.
+    g_EnvironmentFrame.snowSurfacesLit = false;
+    {
+        // What rays hit gets the same cover, so bounced light and reflections see it too.
+        namespace Env = Filmmaker::Environment;
+        const auto climate = Env::EffectiveClimate(g_EnvironmentFrame.scene.climate);
+        const float snow = g_EnvironmentFrame.active ? climate[Env::CL_snow] : 0.0f;
+        const float sand = g_EnvironmentFrame.active ? climate[Env::CL_sand] : 0.0f;
+        if (sand > snow)
+            pipe.SetGroundCover(climate[Env::CL_sandColorR], climate[Env::CL_sandColorG], climate[Env::CL_sandColorB], sand * 1.4f);
+        else
+            pipe.SetGroundCover(0.90f, 0.93f, 0.96f, snow * 1.4f);
+    }
+    pipe.OnBeforeMaybeDrawSmoke(ctx, sceneColor, sceneDepth, nativeCompressedHdr, usedW, usedH, &motion, nullptr,
+        [ctx](const Filmmaker::RtLighting::RtGBufferSurfaces& resolved, const Filmmaker::RtLighting::RtLightingFrameParams& frame) {
+            Filmmaker::Environment::SnowSurfaceTargets surfaces;
+            for (int i = 0; i < Filmmaker::Environment::SnowSurfaceTargets::kCount; ++i) {
+                surfaces.rtv[i] = resolved.rtv[i];
+                surfaces.srv[i] = resolved.srv[i];
+            }
+            surfaces.meta = resolved.matMetaNg;
+            surfaces.depth = resolved.rawDepth;
+            surfaces.depthMin = frame.depthParams.x;
+            surfaces.depthMax = frame.depthParams.x + frame.depthParams.y;
+            g_EnvironmentFrame.snowSurfacesLit = Filmmaker::Environment::RenderSnowSurfaces(ctx, g_EnvironmentFrame, surfaces);
+        });
     g_bInOwnDraw = wasOwn;
     g_RtSyncARanThisPresent = true;
     if (sceneColor) sceneColor->Release();
@@ -4343,8 +4377,10 @@ public:
         // run Sync A in CAfxRenderCallbackAfterMaybeSmokeDrawn once viewmodel color finishes (#226).
         if (auto ctx = g_RenderCommands.RenderThread_GetContext()) {
             Filmmaker::Environment::CaptureFogBeforeTransparents(ctx);
-            if (g_RtActive.load(std::memory_order_relaxed))
+            if (g_RtActive.load(std::memory_order_relaxed)) {
                 AfxRtSnapshotSyncATargets();
+                Filmmaker::RtLighting::MarkTranslucentsBegan();
+            }
         }
         g_bDetectSmoke =
             (g_bEnableReShade && g_bReShadeCompositeSmoke && g_ReShadeAdvancedfx.IsConnected())

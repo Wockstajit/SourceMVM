@@ -835,12 +835,12 @@ void TestSelectiveSuppressionConfigsAndPatches() {
         fogCubeAbi.cubeSlots.Set(14u); // non-fog reflection cube on t14
 
         const RtSuppressionConfig hybridNoFog =
-            RtSuppressionConfigFromFeatures(RT_FEAT_HYBRID_DEFAULT, /*volActive=*/false, true);
+            RtSuppressionConfigFromFeatures(RT_FEAT_HYBRID_DEFAULT & ~RT_FEAT_DIRECT_SHADOWS, /*volActive=*/false, true);
         Check(IsCubemapFogSlot(12u, fogCubeAbi) && !IsCubemapFogSlot(14u, fogCubeAbi),
               "IsCubemapFogSlot identifies t12 when kAbiFogRead is set");
         Check(!ShouldNeutralizeCubeSlot(12u, fogCubeAbi, hybridNoFog) &&
               ShouldNeutralizeCubeSlot(14u, fogCubeAbi, hybridNoFog),
-              "Hybrid (suppressSpec=1, suppressFog=0) preserves t12 cubemap fog while neutralizing reflection cubes");
+              "Hybrid with CS2's own sun (suppressSpec=1, suppressFog=0) preserves t12 cubemap fog while neutralizing reflection cubes");
 
         // Full RT owns the sun, so CS2's fog (coloured by its own sky) goes even with RT fog off.
         const RtSuppressionConfig fullNoRtFog =
@@ -992,9 +992,11 @@ void TestSelectiveEeveeAndHybridRouting() {
               "Eevee Path A (replaceTonemap=false) lets CS2 execute real native post_process.vfx_ps");
     }
 
-    // --- 2. Hybrid RT (GI + Reflections + Sky + Post, NO Direct / NO Glass / NO Vol) ---
+    // --- 2. Hybrid RT (Sun + Lamps + GI + Reflections + Sky + Post, NO Glass / NO Vol) ---
     const RtSuppressionConfig hybrid =
         RtSuppressionConfigFromFeatures(RT_FEAT_HYBRID_DEFAULT, /*volActive=*/false, /*replaceTonemap=*/true);
+    Check(hybrid.suppressSun && hybrid.suppressLocalLights,
+          "Hybrid traces the sun and lamps itself, because its sky and bounced light replace the map's");
     st.BeginPresent(hybrid, true);
     st.OnOpaqueColorDraw();
     st.OnBeforeMaybeDrawSmoke();
@@ -1041,6 +1043,15 @@ void TestSelectiveEeveeAndHybridRouting() {
         glass.isBlendEnabled = true;
         Check(ClassifyDraw(glass, st).route == DrawRoute::Passthrough,
               "Hybrid without RT_FEAT_GLASS preserves native CS2 glass");
+
+        DrawClassificationInput fence{};
+        fence.abi = litAbi;
+        fence.viewport = ViewportKind::MainWorld;
+        fence.hasColorTarget = true;
+        fence.isBlendEnabled = true;
+        const auto lateFence = ClassifyDraw(fence, st);
+        Check(lateFence.route == DrawRoute::Passthrough && !lateFence.suppressLightingInputs,
+              "a blended lit surface drawn after the rays have run keeps CS2's own light");
     }
     Check(st.OnBoundaryPixelShaderBound(BoundaryShaderKind::Tonemap),
           "Hybrid with RT_FEAT_RT_POSTPROCESS triggers Sync B");

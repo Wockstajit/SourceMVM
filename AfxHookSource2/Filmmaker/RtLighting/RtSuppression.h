@@ -95,6 +95,8 @@ const RtSuppressionConfig& GetActiveSuppressionConfig();
 
 // Triggered at `CAfxRenderCallbackBeforeMaybeDrawSmoke`: flushes PixelStateLayer and
 // transitions Stage B -> Stage C (Sync A boundary). Returns true if Sync A should dispatch.
+// CS2 finished its opaque world: blended draws from here on belong to its see-through layer.
+void MarkTranslucentsBegan();
 bool OnBeforeMaybeDrawSmoke(ID3D11DeviceContext* ctx);
 
 // Transitions Stage C -> Stage D (Translucents: glass, water, smoke, particles) and clears

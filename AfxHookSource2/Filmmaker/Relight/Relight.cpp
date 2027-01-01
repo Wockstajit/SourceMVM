@@ -291,6 +291,7 @@ void Load(const std::string &path, const std::string &map) {
         entry.softY=std::clamp(authored("soft_y",entry.kind=="light_rect"?0.f:.25f),0.f,1.f);
         entry.skirtNear=std::clamp(authored("skirt_near",entry.kind=="light_rect"?0.f:.05f),0.f,1.f);
         entry.skirtFar=FixtureFarSkirt(authored("skirt",-1),authored("falloff",entry.skirtFar));
+        entry.rangeSkirt=std::clamp(authored("skirt",1),0.f,1.f);
         entry.bounceOnly = number("directLight", 1) == 0;
         entry.bounceScale = authored("bouncelight", -1) == 0 ? 0.f :
             (std::max)(0.f, authored("bouncescale", 1));

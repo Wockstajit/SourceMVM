@@ -1,4 +1,23 @@
-# In-world weather (plan, not built)
+# In-world weather
+
+## What is built
+
+With ray tracing on, before any ray is traced:
+
+- **Lying snow and sand** are written into the G-buffer as the ground's own colour, normal and roughness
+  (`EnvironmentRender.cpp` `RenderSnowSurfaces`, through `RtLightingPipeline`'s `SurfaceCoater`). Sun, lamps, shadows
+  and bounce light then treat them like any other surface.
+- **Rays that hit the ground elsewhere** see the same cover. `RtGroundCover.hlsli` covers a hit that faces up and has
+  open sky above it, so bounce light and reflections carry the snow's or sand's colour. That test is simpler than the
+  one on screen: it knows nothing of drifts or footprints.
+- **Wet ground and puddles** are material changes, reflected by rays.
+
+Falling snow, blown sand and the `Engine overlay` rain are still drawn over the finished picture. They hide behind
+walls, but rays do not see them. The 3D skybox gets no snow.
+
+The rest of this page is the plan for those.
+
+## Plan
 
 Goal: every flake, grain and drift sits at a real place in the map, is stopped by the real walls,
 floors, props and players, and is lit like everything else. Keep the same weather types, looks and
@@ -12,7 +31,7 @@ The current weather is described in
 | Part | How it works now | What goes wrong |
 | --- | --- | --- |
 | Falling snow, rain, ash, sand | Each particle's position is a formula of its grid cell and the demo clock. Nothing is ever hit. Shelter is a top-down sky map and a grid of 16-unit cells, checked only where the particle is now | The wind carries a particle through a wall and it shows up on the other side. Sand grains are stretched up to about 10 times their width, so they stick into walls |
-| Lying snow and sand | Painted onto the finished picture. The ground is not moved | Snow cannot stand in front of a wall foot or a prop, and drifts follow the grid, not the wall |
+| Lying snow and sand | A coat on the drawn ground (painted onto the finished picture without ray tracing). The ground is not moved | Snow cannot stand in front of a wall foot or a prop, and drifts follow the grid, not the wall |
 | Blown ground drifts | A 2D wind over a top-down floor map. The drift floor is the lowest floor within 64 units | The layer bleeds into corners and through thin walls |
 
 ## Ways to do it

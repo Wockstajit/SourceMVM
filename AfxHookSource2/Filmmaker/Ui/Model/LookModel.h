@@ -176,7 +176,7 @@ struct LookModel {
 		static constexpr unsigned int kFeatPost          = 1u << 7;
 		static constexpr unsigned int kFeatDirectShadows = kFeatDirectSun | kFeatLocalLights;
 		static constexpr unsigned int kFeatEeveeDefault  = kFeatRtgi;
-		static constexpr unsigned int kFeatHybridDefault = kFeatRtgi | kFeatReflections | kFeatSky | kFeatPost;
+		static constexpr unsigned int kFeatHybridDefault = kFeatDirectShadows | kFeatRtgi | kFeatReflections | kFeatSky | kFeatPost;
 		static constexpr unsigned int kFeatFullMask      = kFeatDirectShadows | kFeatRtgi | kFeatReflections | kFeatGlass | kFeatVolumetrics | kFeatSky | kFeatPost;
 
 		std::string mode = "off";           // off|debug_albedo|debug_normal|debug_mat|gbuffer|direct|rtgi|reflections|full
@@ -214,6 +214,9 @@ struct LookModel {
 		std::string denoiserQuality = "dlaa";   // dlaa|quality|balanced|performance|ultra_performance
 		std::string denoiserStatus;             // truthful live denoiser status text
 		std::string denoiserGpuArch;            // detected GPU architecture name
+		bool dlssMissing = false;               // an RTX card, but NVIDIA's library is not on this PC
+		std::string dlssDownload = "idle";      // idle|running|done|failed
+		std::string dlssDownloadError;
 		bool denoiserDlssAvail = false;
 		bool denoiserFsrAvail = false;
 		int giSpp = 2;                          // interactive GI rays / pixel (1..4)

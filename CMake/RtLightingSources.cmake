@@ -72,6 +72,7 @@ set(RT_LIGHTING_SOURCES
     Filmmaker/RtLighting/RtGuiSync.cpp
     # Phase 7 (v19): Unified AI Denoiser Router + Zero-Hard-Link DLSS-RR & FSR-RR Backends
     Filmmaker/RtLighting/RtAiDenoiser.cpp
+    Filmmaker/RtLighting/RtDlssDownload.cpp
     Filmmaker/RtLighting/RtDlssRrBackend.cpp
     Filmmaker/RtLighting/RtFsrRrBackend.cpp
 )
@@ -99,6 +100,7 @@ set(RT_LIGHTING_HEADERS
     Filmmaker/RtLighting/RtVolumetrics.h
     Filmmaker/RtLighting/RtGuiSync.h
     Filmmaker/RtLighting/RtAiDenoiser.h
+    Filmmaker/RtLighting/RtDlssDownload.h
     Filmmaker/RtLighting/RtDlssRrBackend.h
     Filmmaker/RtLighting/RtFsrRrBackend.h
 )
@@ -139,6 +141,7 @@ macro(_mvm_add_rt_shader HLSL_FILE ENTRY_POINT PROFILE HEADER_NAME SYMBOL_NAME C
             "${_rt_src}"
         DEPENDS "${_rt_src}" "${RT_LIGHTING_SRC_DIR}/RtLightingAbi.h" "${RT_LIGHTING_SRC_DIR}/RtSkyClouds.hlsli"
                 "${RT_LIGHTING_SRC_DIR}/RtSmoothFacet.hlsli" "${RT_LIGHTING_SRC_DIR}/RtSharcBlend.hlsli"
+                "${RT_LIGHTING_SRC_DIR}/RtGroundCover.hlsli"
         COMMENT "DXC (${PROFILE}) ${HLSL_FILE}::${ENTRY_POINT} -> ${HEADER_NAME} + rt_shaders/${CSO_NAME}"
         VERBATIM
     )

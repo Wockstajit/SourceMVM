@@ -1539,6 +1539,19 @@ RtGBufferSharedHandles RtGBuffer::GetSharedHandles() const {
     return h;
 }
 
+RtGBufferSurfaces RtGBuffer::GetSurfaces() const {
+    RtGBufferSurfaces s{};
+    const SharedTextureSlot* slots[4] = {
+        &m_impl->outNormalRough, &m_impl->outDiffuseAo, &m_impl->outSpecF0Metal, &m_impl->outEmissive};
+    for (int i = 0; i < 4; ++i) {
+        s.rtv[i] = slots[i]->rtv.Get();
+        s.srv[i] = slots[i]->srv.Get();
+    }
+    s.matMetaNg = m_impl->outMatMetaNg.srv.Get();
+    s.rawDepth  = m_impl->outRawDepth.srv.Get();
+    return s;
+}
+
 RtGBufferStats RtGBuffer::GetStats() const {
     RtGBufferStats s{};
     s.totalDraws         = m_impl->totalDraws.load(std::memory_order_relaxed);

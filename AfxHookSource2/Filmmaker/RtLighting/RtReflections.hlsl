@@ -14,6 +14,7 @@
 // ============================================================================
 
 #include "RtLightingAbi.h"
+#include "RtGroundCover.hlsli"
 
 // ----------------------------------------------------------------------------
 // Pass-Specific Constants & Structs (Strict 32-bit SM 6.5 Layout)
@@ -919,6 +920,12 @@ RtHitSurface EvaluateCommittedHit(uint instId, uint primIdx, float2 bary, float3
         s.albedo *= saturate(darken);
         s.roughness = lerp(s.roughness, max(g_weather.porosityRain.y, 0.05), wet * 0.6);
     }
+    float cover = s.isDynamic ? 0.0
+        : RtGroundCoverAt(g_scene, g_weather.groundCover, inst.flags, s.matFlags, s.pos, s.geoNormal);
+    s.albedo = lerp(s.albedo, g_weather.groundCover.rgb, cover);
+    s.metallic *= 1.0 - cover;
+    s.emissive *= 1.0 - cover;
+    s.roughness = lerp(s.roughness, 0.9, cover);
     return s;
 }
 
@@ -1062,8 +1069,7 @@ float3 EvaluateHitLighting(RtHitSurface h, float3 viewDir, float viewRough, bool
             if (nl <= 0.0) continue;
 
             // Match RtRestirDi.hlsl / RtSharcCache.hlsl bounded near-field attenuation & smooth range window
-            float tRange = saturate(1.0 - dist / maxR);
-            float window = tRange * tRange * (3.0 - 2.0 * tRange);
+            float window = RtLightWindow(typeAndFlags, dist, maxR);
             float atten = 0.0;
             float clearance = 16.0;
             if (lType == RT_LIGHT_TYPE_RECT_AREA || lType == RT_LIGHT_TYPE_EMISSIVE_CARD) {

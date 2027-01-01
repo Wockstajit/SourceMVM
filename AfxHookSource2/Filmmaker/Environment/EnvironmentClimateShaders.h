@@ -1277,7 +1277,11 @@ R"HLSL(    ctx.footprint/=max(.2,abs(dot(coatingNormal,ctx.view)));
     sharedCover=cover;hasSharedCover=true;
     return ctx;
 }
-float3 ApplyCoatingsSnowBody(float3 color,float3 p,float3 coatingNormal,float3 untouched,float legHeight,CoatingContext ctx,bool viewmodel,float2 screenPixel,out float snowOut) {
+// The snow or sand as a surface, before any light falls on it: what SnowSurfacePS hands to ray tracing.
+static float3 snowSurfaceAlbedo=0,snowSurfaceNormal=float3(0,0,1);
+static float snowSurfaceRough=1,snowSurfaceOpen=1;
+// `surfaceOnly` stops once that surface is known and leaves the light to the caller.
+float3 ApplyCoatingsSnowBody(float3 color,float3 p,float3 coatingNormal,float3 untouched,float legHeight,CoatingContext ctx,bool viewmodel,float2 screenPixel,out float snowOut,const bool surfaceOnly=false) {
     float3 sun=ctx.sun,view=ctx.view;
     float local=ctx.local,footprint=ctx.footprint,noise=ctx.noise,up=ctx.up;
     WeatherCoverData wcd=ctx.wcd;
@@ -1402,6 +1406,20 @@ float3 ApplyCoatingsSnowBody(float3 color,float3 p,float3 coatingNormal,float3 u
             float3 creaseTint=sand?float3(.96,.91,.83):float3(.88,.93,1.02);
             snowAlbedo*=lerp(float3(1,1,1),creaseTint,crease*.40);
             snowAlbedo*=1.-(sand?.14:.09)*bankCorner*crease;
+        }
+        if(surfaceOnly){
+            // The same tints the lit path lays on below, without the sun and shade that rays work out.
+            snowAlbedo*=lerp(float3(1,1,1),sand?float3(.84,.82,.8):float3(.8,.77,.74),trodden*(sand?.6:.75))
+                *lerp(float3(1,1,1),sand?float3(.8,.75,.68):float3(.55,.61,.74),dent*.8)
+                *lerp(float3(1,1,1),sand?float3(.88,.85,.8):float3(.74,.83,1),sunk)
+                *lerp(.86,1.03,smoothstep(.15,.9,snow)*(.5+.5*driftSeen));
+            snowSurfaceAlbedo=saturate(snowAlbedo);
+            snowSurfaceNormal=snowNormal;
+            // Mostly rough. The crust's smooth specks keep a little sheen, not a mirror's.
+            snowSurfaceRough=clamp(game.rough,.5,1);
+            snowSurfaceOpen=1-.35*sunk;
+            snowOut=legHeight>=0?buried*step(.001,snow):snow;
+            return color;
         }
         float3 light=SnowLight(p,color,shadowInfo.x>=.5?sunSoft:-1,screenPixel,bankWeight>.1?1.4:1.);
         float lightLuminance=dot(max(light,0),float3(.2126,.7152,.0722));

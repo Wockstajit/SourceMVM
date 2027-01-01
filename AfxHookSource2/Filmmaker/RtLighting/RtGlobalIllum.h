@@ -112,7 +112,7 @@ struct RtGiReservoir {
 };
 static_assert(sizeof(RtGiReservoir) == 32, "RtGiReservoir ABI must be 32 bytes");
 
-// 304 B RTGI Pass Constant Buffer (b2, space0 across all 3 RTGI HLSL shaders).
+// 320 B RTGI Pass Constant Buffer (b2, space0 across all 3 RTGI HLSL shaders).
 struct RtGiPassParams {
     MaterialWeatherParams weather{};               //   0..79
     RtFloat4 smokeVolumes[RT_MAX_SMOKES]{};        //  80..207: xyz=center, w=radius (<=0 inactive)
@@ -123,7 +123,7 @@ struct RtGiPassParams {
     RtUint4  giDims{};                             // 272..287: x=giW, y=giH, z=sharcSlotMask, w=cacheUpdateStride
     RtUint4  giFlags{};                            // 288..303: x=flags, y=spatialPassIdx, z=offlineBatchStart, w=offlineBatchCount
 };
-static_assert(sizeof(RtGiPassParams) == 304, "RtGiPassParams ABI must be 304 bytes");
+static_assert(sizeof(RtGiPassParams) == 320, "RtGiPassParams ABI must be 320 bytes");
 
 // ----------------------------------------------------------------------------
 // Shader Bytecode, Config, Dispatch Inputs & VRAM Diagnostics

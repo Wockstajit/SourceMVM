@@ -116,9 +116,18 @@ void TestAbiAndOctNormalPacking() {
     static_assert(sizeof(RayInstanceInfo) == 80, "RayInstanceInfo size");
     static_assert(sizeof(BlendMaterialMeta) == 96, "BlendMaterialMeta size");
     static_assert(sizeof(MaterialOverrideEntry) == 64, "MaterialOverrideEntry size");
-    static_assert(sizeof(MaterialWeatherParams) == 80, "MaterialWeatherParams size");
+    static_assert(sizeof(MaterialWeatherParams) == 96,"MaterialWeatherParams size");
     static_assert(sizeof(MaterialOverrideAuxCB) == 800, "MaterialOverrideAuxCB size");
     static_assert(sizeof(RtLightingFrameParams) == 560, "RtLightingFrameParams size");
+
+    // A lamp's fade and bounce strength ride in the type word, and the word must never read as a NaN.
+    const uint32_t lamp = RT_LIGHT_TYPE_SPOT | RT_LIGHT_FLAG_CASTS_SHADOW | RtPackLightShape(0.1f, 1.5f);
+    Check((lamp & 0xFFu) == RT_LIGHT_TYPE_SPOT && (lamp & RT_LIGHT_FLAG_CASTS_SHADOW) != 0u,
+          "lamp shape leaves the type and flags alone");
+    Check(((lamp >> RT_LIGHT_SKIRT_SHIFT) & 127u) == 13u && ((lamp >> RT_LIGHT_BOUNCE_SHIFT) & 127u) == 24u,
+          "lamp skirt and bounce scale round-trip");
+    Check(RtPackLightShape(1.0f, 1.0f) == RT_LIGHT_SHAPE_DEFAULT, "lamp shape default");
+    Check((RtPackLightShape(9.0f, 99.0f) & 0x7F800000u) != 0x7F800000u, "largest lamp shape is a finite float");
 
     const RtFloat3 testNormals[] = {
         {0.0f, 0.0f, 1.0f},

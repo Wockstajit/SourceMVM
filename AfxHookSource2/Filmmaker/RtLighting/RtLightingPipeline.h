@@ -33,6 +33,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -169,6 +170,10 @@ public:
     //   DirectLight -> RTGI -> Reflections(Pre) -> Denoiser -> Reflections(Resolve) ->
     //   SkyBackdrop -> SmokeDirectAtlas -> SyncA_End -> ClearGlassGBuffer.
     // Returns true if Sync A executed for the active RT pipeline.
+    // `coatSurfaces` may change the resolved surfaces before the first ray (lying snow and sand).
+    using SurfaceCoater = std::function<void(const RtGBufferSurfaces&, const RtLightingFrameParams&)>;
+    // The colour and amount of that snow or sand for what rays hit. Call before OnBeforeMaybeDrawSmoke, same thread.
+    void SetGroundCover(float r, float g, float b, float amount);
     bool OnBeforeMaybeDrawSmoke(
         ID3D11DeviceContext* ctx,
         ID3D11Texture2D* sceneEmissiveTex = nullptr,
@@ -177,7 +182,8 @@ public:
         uint32_t usedDepthW = 0u,
         uint32_t usedDepthH = 0u,
         const std::vector<RtGBufferDynamicStream>* dynamicStreams = nullptr,
-        const RtViewmodelStreamDesc* viewmodel = nullptr);
+        const RtViewmodelStreamDesc* viewmodel = nullptr,
+        const SurfaceCoater& coatSurfaces = {});
 
     // Triggered from New_PSSetShader: detects Stage E post_process.vfx_ps intercept.
     bool OnPixelShaderBound(ID3D11DeviceContext* ctx, ID3D11PixelShader* ps);

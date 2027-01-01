@@ -277,6 +277,18 @@ void RtMaterialOverrideState::SetWindDirection(float x, float y, float z) {
     MarkDirty(RT_DIRTY_MAT_OVERRIDE, false);
 }
 
+void RtMaterialOverrideState::SetGroundCover(float r, float g, float b, float amount) {
+    const RtFloat4 next{RtClamp01(r), RtClamp01(g), RtClamp01(b), RtClamp01(amount)};
+    RtFloat4 &now = m_weather.groundCover;
+    const float change = (std::max)({std::fabs(next.x - now.x), std::fabs(next.y - now.y),
+                                     std::fabs(next.z - now.z), std::fabs(next.w - now.w)});
+    if (change <= 0.0f) return;
+    now = next;
+    // Snow that builds up slowly must not throw the light history away every frame; the cache follows it.
+    MarkDirty(change > 0.1f ? RT_DIRTY_MAT_OVERRIDE | RT_DIRTY_REFLECTION_RESET | RT_DIRTY_GI_ALBEDO : RT_DIRTY_MAT_OVERRIDE,
+              false);
+}
+
 void RtMaterialOverrideState::SetFoliageParams(float warmth, float scatterPower) {
     const float w = RtClamp01(warmth);
     const float p = std::clamp(SanitizeFinite(scatterPower, 5.0f), 1.0f, 16.0f);

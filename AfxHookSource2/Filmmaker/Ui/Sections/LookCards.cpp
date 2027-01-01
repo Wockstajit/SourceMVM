@@ -695,6 +695,16 @@ void RayTracingCard(PanelCtx& c, Column& col) {
 				Status(col, rt.denoiserStatus.c_str(), aiActive ? Acc().base : Ink::Muted);
 			}
 		}
+		if (rt.dlssMissing) {
+			const bool running = rt.dlssDownload == "running";
+			const char* labels[1] = { running ? T("Downloading...") : T("Download (48 MB)") };
+			const bool enabled[1] = { !running };
+			const char* tips[1] = { TX("Gets DLSS Ray Reconstruction from NVIDIA's GitHub page. NVIDIA's license applies.") };
+			if (ButtonRow(col, "rtdlssget", T("NVIDIA denoiser"), labels, 1, nullptr, enabled, tips) == 0)
+				c.act.Run("mirv_rt denoiser download");
+			if (rt.dlssDownload == "failed")
+				Status(col, TF("Download failed: {0}", rt.dlssDownloadError.c_str()), Ink::Muted);
+		}
 		{
 			const bool aiSelected = rt.Active() && rt.engine != "raster_gi" && rt.engine != "offline"
 				&& (rt.denoiserActive == "dlss_rr" || rt.denoiserActive == "fsr_rr");

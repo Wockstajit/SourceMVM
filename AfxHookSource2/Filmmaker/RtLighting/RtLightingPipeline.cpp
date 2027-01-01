@@ -23,6 +23,7 @@
 #include "RtDenoiser.h"
 #include "RtAiDenoiser.h"
 #include "RtDlssRrBackend.h"
+#include "RtDlssDownload.h"
 #include "RtFsrRrBackend.h"
 #include "RtGlobalIllum.h"
 #include "RtReflections.h"
@@ -46,6 +47,7 @@
 #include <fstream>
 #include <iomanip>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 
@@ -388,6 +390,7 @@ Texture2D<float4> g_directDiff : register(t1);
 Texture2D<float4> g_directSpec : register(t2);
 Texture2D<float4> g_emissive   : register(t3);
 RWTexture2D<float4> g_outHdr   : register(u0);
+RWStructuredBuffer<float4> g_exposure : register(u1); // [0].x = last frame's automatic exposure (mode 7, flag 64 only)
 
 float3 UncompressNativeHdr(float3 c, bool comp) {
     c = max(c, 0.0);
@@ -433,8 +436,18 @@ void Main(uint3 tid : SV_DispatchThreadID) {
         } else {
             // General Hybrid / Full RT with Froxels skipped: preserve native translucents/particles/glass/smoke delta.
             float3 opaqueBase = max(g_directDiff.Load(p).rgb, 0.0);
-            float3 deltaTrans = max(stageDLin - opaqueBase, 0.0);
-            g_outHdr[tid.xy] = float4(min(max(prev.rgb, 0.0) * tSmoke + deltaTrans, 65000.0), 1.0);
+            // CS2 already dimmed its own opaque picture by the same coverage, so take the dimmed one out.
+            float3 deltaTrans = max(stageDLin - opaqueBase * tSmoke, 0.0);
+            float3 merged = max(prev.rgb, 0.0) * tSmoke + deltaTrans;
+            // Keep the flag test on its own: && reads both sides, and without the flag there is no buffer.
+            [branch] if ((g_flags & 64u) != 0u) {
+                // CS2 lit this see-through layer for its own fixed exposure. Ours opens up in dark rooms,
+                // which turned dark stains and wires white, so take the difference back out of that layer.
+                float exposure = g_exposure[0].x;
+                float keep = exposure > 1e-4 ? clamp(g_params.x / exposure, 0.1, 4.0) : 1.0;
+                merged += stageDLin * (keep - 1.0) * smoothstep(0.0, 0.15, 1.0 - tSmoke);
+            }
+            g_outHdr[tid.xy] = float4(clamp(merged, 0.0, 65000.0), 1.0);
         }
         return;
     }
@@ -1794,7 +1807,9 @@ struct RtLightingPipeline::Impl {
         uavRange.BaseShaderRegister = 0u;
         uavRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
 
-        D3D12_ROOT_PARAMETER1 params[3]{};
+        D3D12_ROOT_PARAMETER1 params[4]{};
+        params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[3].Descriptor = {1u, 0u, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants = {0u, 0u, 8u};
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -1804,7 +1819,7 @@ struct RtLightingPipeline::Impl {
 
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsDesc{};
         rsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-        rsDesc.Desc_1_1.NumParameters = 3u;
+        rsDesc.Desc_1_1.NumParameters = 4u;
         rsDesc.Desc_1_1.pParameters = params;
 
         ComPtr<ID3DBlob> rsBlob;
@@ -1830,7 +1845,8 @@ struct RtLightingPipeline::Impl {
         ID3D12Resource* emissiveRes,
         ID3D12Resource* outHdrUav,
         float param0 = 1.0f,
-        float param1 = 0.0f)
+        float param1 = 0.0f,
+        ID3D12Resource* exposureUav = nullptr)
     {
         if (!combinePso || !combineRootSig || combineDescBase == RT_INVALID_INDEX || !outHdrUav) return;
         ID3D12Device5* dev = dxr.Device5();
@@ -1866,6 +1882,10 @@ struct RtLightingPipeline::Impl {
         cmd->SetComputeRoot32BitConstants(0u, 8u, &rc, 0u);
         cmd->SetComputeRootDescriptorTable(1u, dxr.GpuHandle(base));
         cmd->SetComputeRootDescriptorTable(2u, dxr.GpuHandle(base + 4u));
+        // Never leave this one empty: reading a missing buffer hangs the card, it does not return zero.
+        if (!exposureUav) exposureUav = hdriSky.ExposureStateBuffer();
+        if (!exposureUav) return;
+        cmd->SetComputeRootUnorderedAccessView(3u, exposureUav->GetGPUVirtualAddress());
         cmd->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
         D3D12_RESOURCE_BARRIER ub = RtDxrContext::UavBarrier(outHdrUav);
         cmd->ResourceBarrier(1u, &ub);
@@ -2356,6 +2376,10 @@ uint32_t RtNativeGBufferKeepMask(uint32_t featureMask, bool volActive) noexcept 
 RtLightingPipeline& RtLightingPipeline::Instance() {
     static RtLightingPipeline s_instance;
     return s_instance;
+}
+
+void RtLightingPipeline::SetGroundCover(float r, float g, float b, float amount) {
+    m_impl->matOverrideState.SetGroundCover(r, g, b, amount);
 }
 
 RtLightingPipeline::RtLightingPipeline() : m_impl(std::make_unique<Impl>()) {}
@@ -2869,6 +2893,46 @@ bool RtLightingPipeline::NeedsDrawHooks() const {
            Impl::NeedsSuppressionAndGBuffer(m_impl->frameMode);
 }
 
+// One line per kind of draw and debug log: which shader went which way, and whether rays got to see it.
+// A surface that is missing with ray tracing on shows here as captured=0.
+static void LogDrawRouteOnce(ID3D11DeviceContext* ctx, DrawRoute route, bool captured) {
+    static std::mutex mutex;
+    static std::set<std::string> seen;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ctx->VSGetShader(&vs, nullptr, nullptr);
+    ctx->PSGetShader(&ps, nullptr, nullptr);
+    char vsName[256]{}, psName[256]{};
+    ReadD3D11DebugName(vs.Get(), vsName, sizeof(vsName));
+    ReadD3D11DebugName(ps.Get(), psName, sizeof(psName));
+    ComPtr<ID3D11BlendState> blend;
+    FLOAT factor[4]{};
+    UINT sampleMask = 0u;
+    ctx->OMGetBlendState(&blend, factor, &sampleMask);
+    D3D11_BLEND_DESC bd{};
+    if (blend) blend->GetDesc(&bd);
+    ID3D11RenderTargetView* rtv[3]{};
+    ctx->OMGetRenderTargets(3u, rtv, nullptr);
+    int targets = 0;
+    D3D11_RENDER_TARGET_VIEW_DESC vd{};
+    for (ID3D11RenderTargetView* view : rtv) {
+        if (!view) continue;
+        if (++targets == 1) view->GetDesc(&vd);
+        view->Release();
+    }
+    const FrameBoundaryState& at = GetBoundaryState();
+    const D3D11_RENDER_TARGET_BLEND_DESC& b0 = bd.RenderTarget[0];
+    char line[768]{};
+    std::snprintf(line, sizeof(line),
+                  "route=%d captured=%d seeThroughStage=%d raysDone=%d blend=%d/%d/%d coverage=%d writeMask=%u targets=%d "
+                  "format=%d vs=%s ps=%s",
+                  int(route), int(captured), int(at.translucentsBegan), int(at.syncADispatchedThisPresent),
+                  int(b0.BlendEnable), int(b0.SrcBlend), int(b0.DestBlend), int(bd.AlphaToCoverageEnable),
+                  unsigned(b0.RenderTargetWriteMask), targets, int(vd.Format), vsName, psName);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (seen.size() < 4096u && seen.insert(line).second) MvmDebugLog_LinefAlways("rt.draw.route", "%s", line);
+}
+
 RtLightingPipeline::DrawScope::DrawScope(
     RtLightingPipeline* owner,
     ID3D11DeviceContext* ctx,
@@ -2923,6 +2987,7 @@ RtLightingPipeline::DrawScope::DrawScope(
         desc.keepNativeReflections = m_suppression.Classification().keepNativeReflections;
         owner->m_impl->gbuffer.BeginDraw(ctx, desc, m_gbufState);
     }
+    if (MvmDebugLog_Active()) LogDrawRouteOnce(ctx, route, m_gbufState.active);
 }
 
 RtLightingPipeline::DrawScope::~DrawScope() {
@@ -3439,7 +3504,8 @@ bool RtLightingPipeline::OnBeforeMaybeDrawSmoke(
     uint32_t usedDepthW,
     uint32_t usedDepthH,
     const std::vector<RtGBufferDynamicStream>* dynamicStreams,
-    const RtViewmodelStreamDesc* viewmodel)
+    const RtViewmodelStreamDesc* viewmodel,
+    const SurfaceCoater& coatSurfaces)
 {
     const RtPipelineMode curMode = m_impl->frameMode;
     if (!m_impl->initialized.load(std::memory_order_acquire) || !ctx || curMode == RtPipelineMode::Off) return false;
@@ -3501,10 +3567,11 @@ bool RtLightingPipeline::OnBeforeMaybeDrawSmoke(
     const bool effectiveCompressedHdr = nativeCompressedHdr || RtLighting::IsNativePostCompressedHdr();
     if ((mods & kRtModGBuffer) && sceneEmissiveTex && sceneDepthTex) {
         static const std::vector<RtGBufferDynamicStream> kEmptyStreams;
-        m_impl->gbuffer.ResolveAndExport(
+        const bool resolved = m_impl->gbuffer.ResolveAndExport(
             ctx, sceneEmissiveTex, sceneDepthTex, m_impl->currFrame, effectiveCompressedHdr,
             usedDepthW, usedDepthH, dynamicStreams ? *dynamicStreams : kEmptyStreams,
             m_impl->hasPrevFrame ? &m_impl->prevFrame.vmInvViewProj : nullptr);
+        if (resolved && coatSurfaces) coatSurfaces(m_impl->gbuffer.GetSurfaces(), m_impl->currFrame);
     }
     m_impl->RefreshSharedGBufferHandles();
 
@@ -5574,13 +5641,20 @@ bool RtLightingPipeline::OnTonemapIntercept(
             if (wantSky)                                 mFlags |= 4u;  // keepRtSky
             if (m_impl->stageDSmokeCopied)               mFlags |= 8u;  // hasSmokeAbs
             if (eeveeStageDBase)                         mFlags |= 16u; // eeveeStageDBase
+            // CS2's own picture is displayed at a fixed exposure of about 1.09.
+            constexpr float kNativeExposure = 1.09f;
+            const RtHdriSettings& camera = m_impl->hdriSky.Settings();
+            ID3D12Resource* exposure = (mods & kRtModHdriSky) && ReplacesNativeTonemap() && camera.autoExposure
+                ? m_impl->hdriSky.ExposureStateBuffer() : nullptr;
+            if (exposure) mFlags |= 64u; // undo our automatic exposure on CS2's see-through layer
             m_impl->DispatchCombinePass(
                 cmd, slot, /*passIndex=*/3u, /*combineMode=*/7u, mFlags,
                 m_impl->stageDSceneHdr.d3d12Res.Get(),
                 m_impl->gbufEmissive12.res.Get(),
                 m_impl->gbufRawDepth12.res.Get(),
                 m_impl->stageDSmokeCopied ? m_impl->stageDSmokeAbsorb.d3d12Res.Get() : nullptr,
-                m_impl->compositeHdr.res.Get());
+                m_impl->compositeHdr.res.Get(),
+                kNativeExposure * std::exp2(camera.exposureCompensationEv), 0.0f, exposure);
         }
     }
 
@@ -6092,9 +6166,15 @@ bool RtLightingPipeline::HandleCommand(const char* args, std::string* outReply) 
                   " (" + m_impl->aiDenoiser.LiveStatusText() + ")");
             return true;
         }
+        if (tok[1] == "download") {
+            const bool started = RtStartDlssDownload();
+            reply(std::string(started ? "Downloading" : "Already downloading") + " NVIDIA's denoiser (48 MB) from " +
+                  kDlssdDownloadUrl + ". NVIDIA's license: " + kDlssdLicenseUrl);
+            return true;
+        }
         RtAiDenoiserMode nextMode = RtAiDenoiserMode::Auto;
         if (!ParseRtAiDenoiserMode(tok[1], nextMode)) {
-            reply("Unknown mirv_rt denoiser '" + tok[1] + "'. Expected: auto|dlss_rr|fsr_rr|svgf_v2");
+            reply("Unknown mirv_rt denoiser '" + tok[1] + "'. Expected: auto|dlss_rr|fsr_rr|svgf_v2|download");
             return false;
         }
         {

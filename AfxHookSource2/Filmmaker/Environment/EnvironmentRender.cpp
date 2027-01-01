@@ -137,6 +137,10 @@ struct Resources {
     ComPtr<ID3D11PixelShader> blitPS[2], blitPixelPS, gradePS[2];
     ComPtr<ID3D11PixelShader> volumeGeometryPS[4], skyVolumeCopyPS, volumeGroundFogPS, volumeGustPS[4],
         volumeGustFroxelPS, volumeHeightFogPS, alyxVolumeHeightFogPS, volumeCloudsPS;
+    // Ray tracing's surface buffers as they were before the snow (RenderSnowSurfaces blends over these).
+    ComPtr<ID3D11PixelShader> snowSurfacePS;
+    ComPtr<ID3D11Texture2D> snowBase[SnowSurfaceTargets::kCount];
+    ComPtr<ID3D11ShaderResourceView> snowBaseSrv[SnowSurfaceTargets::kCount];
     ComPtr<ID3D11PixelShader> volumeBlurPS, volumeTemporalPS, compositeFastPS[4], compositeFastPixelPS;
     ComPtr<ID3D11PixelShader> atmosphereEdgePS, exactListV2PS[4];
     ComPtr<ID3D11ComputeShader> weatherPrepassCS[4], splashCompactPrepassCS[2], footSplashPrepassCS, tumbleweedLightCS[4], gustFroxelCS[4], rainMapCS;
@@ -906,7 +910,8 @@ void BeginDevice(ID3D11Device *device, bool background) {
         !createRequiredPs("AlyxVolumeHeightFogPS", 0, 0, g.alyxVolumeHeightFogPS) ||
         !createRequiredPs("VolumeCloudsPS", 0, 0, g.volumeCloudsPS) ||
         !createRequiredPs("VolumeBlurPS", 0, 0, g.volumeBlurPS) ||
-        !createRequiredPs("VolumeTemporalPS", 0, 0, g.volumeTemporalPS))
+        !createRequiredPs("VolumeTemporalPS", 0, 0, g.volumeTemporalPS) ||
+        !createRequiredPs("SnowSurfacePS", 0, 0, g.snowSurfacePS))
         return;
     code.Reset();
     if(!Compile("AtmosphereEdgePS","ps_5_0",1,code,1)||
@@ -1693,13 +1698,13 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
     for(auto& foot:c.footLive)foot={0,0,0,-1e9f};
     if(needSteps){
         ComPtr<ID3D11Device> footDevice;ctx->GetDevice(&footDevice);
-        const auto marks=PrepareFootprints(footDevice.Get(),ctx,f,c.climateClock.x,needMarks);
+        const auto marks=PrepareFootprints(footDevice.Get(),ctx,f,c.climateClock.x,needMarks||f.snowSurfacesLit);
         footprints=marks.view;footOccupancy=marks.occupancyView;footStepCount=marks.stepCount;
         c.footInfo={marks.view?1.f:0.f,g_footDebug?1.f:0.f,(marks.stepCount>0||g_footDebug)?1.f:0.f,marks.occupancyView?1.f:0.f};
         for(int i=0;i<marks.stepCount&&i<32;++i)c.footSteps[i]={marks.steps[i][0],marks.steps[i][1],marks.steps[i][2],marks.steps[i][3]};
         for(int i=0;i<32;++i){float *row=&c.footImpact[i/4].x;row[i%4]=marks.impact[i];}
         if(g_footDebug){for(int i=0;i<marks.feetCount&&i<24;++i)c.footLive[i]={marks.feet[i][0],marks.feet[i][1],marks.feet[i][2],marks.feet[i][3]};}
-    } else {
+    } else if(!f.snowSurfacesLit) {
         EndFootprints();
     }
     ctx->ClearState();
@@ -2618,6 +2623,145 @@ bool Render(ID3D11DeviceContext *immediate, ID3D11RenderTargetView *target, ID3D
         if (resource && SUCCEEDED(resource.As(&texture))) {
             D3D11_TEXTURE2D_DESC desc{};texture->GetDesc(&desc);
             Relight::DrawLightMarkers(immediate, target, input.worldToClip.data(), input.camera, float(desc.Width), float(desc.Height));
+        }
+    }
+    return true;
+}
+bool RenderSnowSurfaces(ID3D11DeviceContext *immediate, const Frame &input, const SnowSurfaceTargets &surfaces) {
+    const auto wanted = EffectiveClimate(input.scene.climate);
+    const float snow = wanted[CL_snow], sand = wanted[CL_sand];
+    if (!input.active || (snow <= 0.f && sand <= 0.f)) {
+        for (int i = 0; i < SnowSurfaceTargets::kCount; ++i) {
+            g.snowBaseSrv[i].Reset();
+            g.snowBase[i].Reset();
+        }
+        return false;
+    }
+    if (!immediate || !surfaces.meta || !surfaces.depth) return false;
+    for (int i = 0; i < SnowSurfaceTargets::kCount; ++i)
+        if (!surfaces.rtv[i] || !surfaces.srv[i]) return false;
+    // Render() gives its resources back while the Environment is off; snow turned on brings them back.
+    if (!g.device && !devicePending) {
+        ComPtr<ID3D11Device> device;
+        immediate->GetDevice(&device);
+        BeginDevice(device.Get(), true);
+    }
+    if (!PumpDevicePreparation()) return false;
+    RenderPrivateTextureScope privateTextures;
+    // Only what lies on the ground. Rays do the lighting, and the overlay after them the falling weather.
+    Frame f = input;
+    f.scene.objects.clear();
+    f.relight = {};
+    f.proof = {};
+    f.scene.weather.count = 0;
+    for (ClimateField field : {CL_sky, CL_clouds, CL_fogDensity, CL_groundFog, CL_wet, CL_puddles, CL_relight, CL_relighting,
+                               CL_sunRelight, CL_contactShadows, CL_worldGi, CL_bounce, CL_sceneReflections, CL_storm,
+                               CL_gusts, CL_tumbleweeds})
+        f.scene.climate[field] = 0;
+    const auto climate = EffectiveClimate(f.scene.climate);
+    Constants c{};
+    c.vp = f.hasWorldToClip ? f.worldToClip : ViewProjection(f.camera, f.angles, f.projection);
+    if (!Inverse(c.vp, c.inverse)) return false;
+    D3D11_TEXTURE2D_DESC size{};
+    for (int i = 0; i < SnowSurfaceTargets::kCount; ++i) {
+        ComPtr<ID3D11Resource> resource;
+        ComPtr<ID3D11Texture2D> texture;
+        surfaces.srv[i]->GetResource(&resource);
+        if (FAILED(resource.As(&texture))) return false;
+        texture->GetDesc(&size);
+        D3D11_TEXTURE2D_DESC have{};
+        if (g.snowBase[i]) g.snowBase[i]->GetDesc(&have);
+        if (have.Width != size.Width || have.Height != size.Height || have.Format != size.Format) {
+            g.snowBaseSrv[i].Reset();
+            g.snowBase[i].Reset();
+            size.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            size.MiscFlags = 0;
+            D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+            surfaces.srv[i]->GetDesc(&view);
+            if (FAILED(g.device->CreateTexture2D(&size, nullptr, &g.snowBase[i])) ||
+                FAILED(g.device->CreateShaderResourceView(g.snowBase[i].Get(), &view, &g.snowBaseSrv[i]))) {
+                g.snowBase[i].Reset();
+                return false;
+            }
+        }
+    }
+    const bool reversed = Transform(f.projection, {0, 0, -10000000}).z < .5f;
+    const bool sandLies = sand > snow;
+    for (int i = 0; i < kShaderClimateCount; ++i) c.climate[i] = climate.values[i];
+    c.climateClock = {float(std::fmod(f.time, 100000.0)), float(std::fmod(f.time * climate[CL_windSpeed], 10000000.0)), 0, 0};
+    c.camera = Pack(f.camera, reversed ? 1.f : 0.f);
+    c.dimensions = {float(size.Width), float(size.Height), float(size.Width), float(size.Height)};
+    c.depthRange = {surfaces.depthMin, surfaces.depthMax, 0, 0};
+    c.tint = {1, 1, 1, 1};
+    {
+        int count = 0;
+        unsigned airborne = 0; // off the ground: their boots are not in the snow (ActorGround)
+        for (const auto &actor : f.actors) {
+            if (count >= Frame::kMaxActors) break;
+            if (actor.hasFeet && !actor.grounded) airborne |= 1u << count;
+            c.coatingActors[count++] = Pack(actor.origin, actor.radius);
+        }
+        c.coatingActorCount = {float(count), 0, float(airborne), 0};
+    }
+    auto ctx = g.context.Get();
+    ctx->ClearState();
+    PrepareShadowMaps(ctx, f, false); // the sky map and the cover volume: where snow can fall and drift
+    ctx->ClearState();
+    const auto marks = PrepareFootprints(g.device.Get(), ctx, f, c.climateClock.x, true);
+    c.footInfo = {marks.view ? 1.f : 0.f, 0, 0, marks.occupancyView ? 1.f : 0.f};
+    ctx->ClearState();
+    const auto ground = PrepareGroundFog(ctx, f, climate, true); // the walkable floors
+    c.groundFogFloor = {ground.floorX, ground.floorY, ground.floorCell, ground.floorMap ? 1.f : 0.f};
+    c.groundFogFloorSize = {ground.floorWidth, ground.floorHeight, 0, 0};
+    ctx->ClearState();
+    BindShadowMaps(ctx);
+    BindGroundFog(ctx);
+    const auto textures = BindGameTextures(g.device.Get(), ctx, !sandLies, sandLies, false, int(std::lround(climate[CL_sandStyle])));
+    c.gameTextureInfo = {(textures.sand || textures.snow) ? 1.f : 0.f, 0, textures.sand ? kSandTile : kGameSnowTile,
+                         textures.sand ? 1.f : 0.f};
+    for (int i = 0; i < SnowSurfaceTargets::kCount; ++i) {
+        ComPtr<ID3D11Resource> source;
+        surfaces.srv[i]->GetResource(&source);
+        ctx->CopyResource(g.snowBase[i].Get(), source.Get());
+    }
+    ctx->UpdateSubresource(g.constants.Get(), 0, nullptr, &c, 0, 0);
+    ID3D11Buffer *constants = g.constants.Get();
+    ctx->PSSetConstantBuffers(0, 1, &constants);
+    ID3D11SamplerState *coverSamplers[] = {g.shelterCmpSampler.Get(), g.coverLinearSampler.Get()};
+    ctx->PSSetSamplers(11, 2, coverSamplers);
+    ID3D11SamplerState *wrap = g.materialSampler.Get();
+    ctx->PSSetSamplers(7, 1, &wrap);
+    ID3D11ShaderResourceView *footprints = marks.view, *occupancy = marks.occupancyView;
+    ctx->PSSetShaderResources(1, 1, &surfaces.depth);
+    ctx->PSSetShaderResources(41, 1, &footprints);
+    ctx->PSSetShaderResources(61, 1, &occupancy);
+    ID3D11ShaderResourceView *base[] = {g.snowBaseSrv[0].Get(), g.snowBaseSrv[1].Get(), g.snowBaseSrv[2].Get(),
+                                        g.snowBaseSrv[3].Get(), surfaces.meta};
+    ctx->PSSetShaderResources(70, 5, base);
+    D3D11_VIEWPORT viewport{0, 0, float(size.Width), float(size.Height), 0, 1};
+    ctx->RSSetViewports(1, &viewport);
+    ctx->RSSetState(g.raster.Get());
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const float blend[4]{};
+    ctx->OMSetBlendState(g.opaque.Get(), blend, 0xffffffff);
+    ctx->OMSetDepthStencilState(g.noDepth.Get(), 0);
+    ctx->OMSetRenderTargets(SnowSurfaceTargets::kCount, surfaces.rtv, nullptr);
+    ctx->VSSetShader(g.screenVS.Get(), nullptr, 0);
+    ctx->PSSetShader(g.snowSurfacePS.Get(), nullptr, 0);
+    {GPU_PASS_SCOPE(ctx, "ray tracing: lying snow and sand"); ctx->Draw(3, 0);}
+    ctx->ClearState();
+    ComPtr<ID3D11CommandList> commands;
+    if (FAILED(ctx->FinishCommandList(FALSE, &commands))) return false;
+    immediate->ExecuteCommandList(commands.Get(), TRUE);
+    if (MvmDebugLog_Active()) {
+        static ULONGLONG last = 0;
+        const auto now = GetTickCount64();
+        if (now - last >= 3000) {
+            last = now;
+            MvmDebugLog_LinefAlways("environment.snowSurfaces",
+                                    "snow=%.2f sand=%.2f size=%ux%u depthRange=(%.4f %.4f) floorMap=%d footprints=%d texture=%d actors=%.0f geometry=%d",
+                                    snow, sand, size.Width, size.Height, surfaces.depthMin, surfaces.depthMax, int(ground.floorMap),
+                                    int(bool(marks.view)), int(c.gameTextureInfo.x), c.coatingActorCount.x, int(bool(f.occlusion)));
         }
     }
     return true;

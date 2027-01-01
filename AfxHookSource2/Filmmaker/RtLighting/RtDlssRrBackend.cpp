@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include "RtDlssRrBackend.h"
+#include "RtDlssDownload.h"
 
 #ifdef GAME_CS2
 #include "../Debug/MvmDebugLog.h"
@@ -519,6 +520,9 @@ std::vector<std::wstring> BuildDlssdSearchDirs(const wchar_t* searchDir, const s
             AppendUniqueExistingDir(dirs, JoinPath(up, L"ThirdParty\\NvNgxDlss\\bin\\rel"));
         }
     }
+
+    // The copy the user downloaded from NVIDIA (RtDlssDownload).
+    AppendUniqueExistingDir(dirs, RtDlssDownloadDir());
 
     // 3. Host executable directory.
     const std::wstring exeDir = GetProcessExeDir();

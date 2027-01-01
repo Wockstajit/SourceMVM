@@ -8,6 +8,7 @@
 #include "EnvironmentTumbleweedMath.h"
 #include "EnvironmentWeatherMath.h"
 #include "EnvironmentShaders.h"
+#include "../RtLighting/RtLightingAbi.h"
 
 namespace Filmmaker::Environment {
 struct EnvironmentShaderRequest {const char *entry,*profile;int ms,cm;bool optional=false;}; // optional: the renderer has a way round it
@@ -19,6 +20,8 @@ inline const std::string& EnvironmentShaderSource(){
         "\n#define RAIN_MAX_OPACITY "+std::to_string(kRainMaxOpacity)+"\n#define RAIN_SHAPE_GAIN "+std::to_string(kRainShapeGain)+
         "\n#define FOOT_SIZE "+std::to_string(kFootSize)+"\n#define FOOT_TEXEL "+std::to_string(kFootTexel)+"\n#define FOOT_LAYER "+std::to_string(kFootLayer)+"\n#define FOOT_STEPS "+std::to_string(kFootSteps)+"\n#define FOOT_LIVE "+std::to_string(kFootLive)+"\n#define FOOT_DOWN "+std::to_string(kFootDown)+"\n#define SNOW_DEPTH "+std::to_string(kSnowDepth)+"\n#define SAND_DEPTH "+std::to_string(kSandDepth)+"\n#define SNOW_TOP "+std::to_string(kSnowDepth*kSnowReliefMost)+"\n#define SNOW_RELIEF_MOST "+std::to_string(kSnowReliefMost)+"\n#define TUMBLEWEED_MAX "+std::to_string(kTumbleweedMax)+
         "\n#define GUST_FROXELS_X "+std::to_string(kGustFroxelsX)+"\n#define GUST_FROXELS_Y "+std::to_string(kGustFroxelsY)+"\n#define GUST_FROXELS_Z "+std::to_string(kGustFroxelsZ)+
+        "\n#define SURFACE_CLASS_WATER "+std::to_string(RtLighting::RT_MAT_CLASS_WATER)+"u\n#define SURFACE_FLAG_VIEWMODEL "+std::to_string(RtLighting::RT_GBUF_FLAG_VIEWMODEL)+
+        "u\n#define SURFACE_FLAG_ACTOR "+std::to_string(RtLighting::RT_GBUF_FLAG_DYNAMIC_ACTOR)+"u\n#define SURFACE_FLAG_SKINNED "+std::to_string(RtLighting::RT_GBUF_FLAG_SKINNED)+"u"
         "\n#define RAIN_MAP_SIZE "+std::to_string(kRainMapSize)+"\n#define RAIN_CELLS "+std::to_string(kRainCells)+
         "\n#define FOOT_SPLASH_PARTS "+std::to_string(kFootSplashParts)+
         "\n#define SPLASH_GRID "+std::to_string(kSplashGrid)+
@@ -43,7 +46,7 @@ inline constexpr const char* EnvironmentPixelRateMsaaEntries[] = {
 inline constexpr const char* EnvironmentSingleVariantPixelEntries[] = {
     "SkyVolumeCopyPS", "VolumeGroundFogPS", "VolumeGustFroxelPS",
     "VolumeHeightFogPS", "AlyxVolumeHeightFogPS", "VolumeCloudsPS",
-    "VolumeBlurPS", "VolumeTemporalPS"};
+    "VolumeBlurPS", "VolumeTemporalPS", "SnowSurfacePS"};
 // Bitmask (bit ms*2 + cm) of bundled MSAA variants required for an entry; shared with tests.
 inline unsigned EnvironmentExpectedPixelVariantMask(const char* entry) {
     const std::string_view name(entry);

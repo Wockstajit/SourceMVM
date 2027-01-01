@@ -325,6 +325,9 @@ void ReadRtLighting(const Reader& r, LookModel& out) {
 	if (!denQual.empty()) rt.denoiserQuality = denQual;
 	rt.denoiserStatus = r.Str("rtDenoiserStatus");
 	rt.denoiserGpuArch = r.Str("rtDenoiserGpuArch");
+	rt.dlssMissing = r.Bool("rtDlssMissing", false);
+	rt.dlssDownload = r.Str("rtDlssDownload");
+	rt.dlssDownloadError = r.Str("rtDlssDownloadError");
 	rt.denoiserDlssAvail = r.Bool("rtDenoiserDlssAvail", false);
 	rt.denoiserFsrAvail = r.Bool("rtDenoiserFsrAvail", false);
 	rt.giSpp = r.Int("rtGiSpp", 2);

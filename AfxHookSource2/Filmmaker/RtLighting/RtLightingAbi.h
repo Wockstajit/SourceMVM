@@ -328,7 +328,9 @@ RT_CONST RT_UINT RT_FEAT_RT_POSTPROCESS       = 1u << 7; // Filmic AgX/ACES/Bloo
 
 RT_CONST RT_UINT RT_FEAT_DIRECT_SHADOWS       = RT_FEAT_DIRECT_SUN | RT_FEAT_LOCAL_LIGHTS;
 RT_CONST RT_UINT RT_FEAT_EEVEE_DEFAULT        = RT_FEAT_RTGI;
-RT_CONST RT_UINT RT_FEAT_HYBRID_DEFAULT       = RT_FEAT_RTGI | RT_FEAT_REFLECTIONS | RT_FEAT_SKY_REPLACEMENT | RT_FEAT_RT_POSTPROCESS;
+// The sun and lamps have to be traced wherever bounced light is: the game keeps its lamps in the same lightmap as
+// its bounced light, and its sun does not follow our sky.
+RT_CONST RT_UINT RT_FEAT_HYBRID_DEFAULT       = RT_FEAT_DIRECT_SHADOWS | RT_FEAT_RTGI | RT_FEAT_REFLECTIONS | RT_FEAT_SKY_REPLACEMENT | RT_FEAT_RT_POSTPROCESS;
 RT_CONST RT_UINT RT_FEAT_PERF_DEFAULT         = RT_FEAT_DIRECT_SHADOWS | RT_FEAT_RTGI | RT_FEAT_SKY_REPLACEMENT | RT_FEAT_RT_POSTPROCESS;
 RT_CONST RT_UINT RT_FEAT_FULL_MASK            = RT_FEAT_DIRECT_SHADOWS | RT_FEAT_RTGI | RT_FEAT_REFLECTIONS | RT_FEAT_GLASS | RT_FEAT_VOLUMETRICS | RT_FEAT_SKY_REPLACEMENT | RT_FEAT_RT_POSTPROCESS;
 
@@ -385,6 +387,21 @@ RT_CONST RT_UINT RT_LIGHT_FLAG_TRANSIENT_VFX  = 1u << 9;
 RT_CONST RT_UINT RT_LIGHT_FLAG_DOORWAY_PORTAL = 1u << 10;
 RT_CONST RT_UINT RT_LIGHT_FLAG_TWO_SIDED      = 1u << 11;
 RT_CONST RT_UINT RT_LIGHT_FLAG_INDIRECT_ONLY  = 1u << 12; // CS2 directlight=0 GI fill portals (skip direct DI, feed SHaRC/RTGI)
+// The same word also holds two of the lamp's authored settings. Bit 23 stays 0, so the word is never a NaN.
+//   bits [22:16] = skirt / 127: the last part of the range it fades out over (127 = all of it)
+//   bits [30:24] = bounce scale * 16: how much stronger its bounced light is
+RT_CONST RT_UINT RT_LIGHT_SKIRT_SHIFT         = 16u;
+RT_CONST RT_UINT RT_LIGHT_BOUNCE_SHIFT        = 24u;
+RT_CONST RT_UINT RT_LIGHT_SHAPE_DEFAULT       = (127u << 16) | (16u << 24);
+#ifdef __cplusplus
+// A lamp's authored skirt (0..1) and bounce scale, packed for RtLightWindow and RtLightBounceScale.
+inline uint32_t RtPackLightShape(float skirt, float bounceScale) noexcept {
+    const float s = skirt > 0.0f ? (skirt < 1.0f ? skirt : 1.0f) : 0.0f;
+    const float b = bounceScale > 0.0f ? (bounceScale < 127.0f / 16.0f ? bounceScale : 127.0f / 16.0f) : 0.0f;
+    return (static_cast<uint32_t>(s * 127.0f + 0.5f) << RT_LIGHT_SKIRT_SHIFT) |
+           (static_cast<uint32_t>(b * 16.0f + 0.5f) << RT_LIGHT_BOUNCE_SHIFT);
+}
+#endif
 
 RT_CONST RT_UINT RT_TONEMAP_AGX_BASE          = 0u;
 RT_CONST RT_UINT RT_TONEMAP_AGX_PUNCHY        = 1u;
@@ -462,6 +479,7 @@ struct MaterialWeatherParams {
     RtFloat4 shelterFoliage;    // 32..47: x=underRoofDryness, y=windSlantWetness, z=foliageWarmth, w=foliageScatterPower
     RtFloat4 glassViewmodel;    // 48..63: x=glassF0, y=glassWave, z=glassRainDrops, w=vmRainExposure
     RtFloat4 windAndDirty;      // 64..79: xyz=windDir, w=asfloat(dirtyFlags)
+    RtFloat4 groundCover;       // 80..95: rgb=colour of lying snow or sand, w=amount (0 = none)
 };
 
 // 64 B unified direct light record (map lights + RelightLightEditor + Studio area lights + transient VFX, #26/#51).
@@ -543,7 +561,7 @@ static_assert(offsetof(RayInstanceInfo, currToPrev) == 32, "RayInstanceInfo::cur
 
 static_assert(sizeof(BlendMaterialMeta) == 96, "BlendMaterialMeta ABI must be 96 bytes");
 static_assert(sizeof(MaterialOverrideEntry) == 64, "MaterialOverrideEntry ABI must be 64 bytes");
-static_assert(sizeof(MaterialWeatherParams) == 80, "MaterialWeatherParams ABI must be 80 bytes");
+static_assert(sizeof(MaterialWeatherParams) == 96, "MaterialWeatherParams ABI must be 96 bytes");
 static_assert(sizeof(UnifiedLight) == 64, "UnifiedLight ABI must be 64 bytes");
 static_assert(sizeof(HdriLightingParams) == 160, "HdriLightingParams ABI must be 160 bytes");
 static_assert(sizeof(FoliageAnimBatchParams) == 48, "FoliageAnimBatchParams ABI must be 48 bytes");
@@ -658,6 +676,17 @@ float3 RtUnpackOctNormal(uint packed) {
 uint RtLoadTriMaterialId(ByteAddressBuffer triMatBuf, uint primIdx) {
     uint word = triMatBuf.Load((primIdx >> 1u) << 2u);
     return (word >> ((primIdx & 1u) * 16u)) & 0xFFFFu;
+}
+
+// A lamp keeps its full inverse-square light until its authored skirt, then fades to nothing at its range.
+float RtLightWindow(uint typeAndFlags, float dist, float range) {
+    float skirt = float((typeAndFlags >> RT_LIGHT_SKIRT_SHIFT) & 127u) * (1.0 / 127.0);
+    float left = 1.0 - dist / max(range, 1.0);
+    float t = saturate(left / max(skirt, 0.5 / 127.0));
+    return t * t * (3.0 - 2.0 * t);
+}
+float RtLightBounceScale(uint typeAndFlags) {
+    return float((typeAndFlags >> RT_LIGHT_BOUNCE_SHIFT) & 127u) * (1.0 / 16.0);
 }
 
 #endif

@@ -15,6 +15,7 @@
 // ============================================================================
 
 #include "RtLightingAbi.h"
+#include "RtGroundCover.hlsli"
 
 static const float kPi = 3.14159265359;
 static const float kInvPi = 0.31830988618;
@@ -581,6 +582,12 @@ HitSurface EvaluateCommittedHit(uint instId, uint primIdx, float2 bary, float3x4
         albedo = pow(max(albedo, float3(1e-4, 1e-4, 1e-4)), darkenExp);
     }
 
+    float cover = RtGroundCoverAt(g_tlas, g_gi.weather.groundCover, s.instFlags, s.matFlags, s.pos, fn);
+    albedo = lerp(albedo, g_gi.weather.groundCover.rgb, cover);
+    metallic *= 1.0 - cover;
+    emissiveScale *= 1.0 - cover;
+    hitRough = lerp(hitRough, 0.9, cover);
+
     s.albedo = min(saturate(albedo), float3(0.92, 0.92, 0.92)) * (1.0 - 0.85 * metallic);
     s.emissive = max(emissive * emissiveScale, 0.0);
     s.roughness = hitRough;
@@ -744,8 +751,7 @@ float3 EvalUnifiedLightUnshadowed(UnifiedLight light, float3 p, float3 n, inout 
     if (ndl <= 0.0) {
         return float3(0.0, 0.0, 0.0);
     }
-    float window = saturate(1.0 - (dist / maxR));
-    window = window * window * (3.0 - 2.0 * window);
+    float window = RtLightWindow(typeFlags, dist, maxR) * RtLightBounceScale(typeFlags);
     float atten = 0.0;
     if (lType == RT_LIGHT_TYPE_RECT_AREA || lType == RT_LIGHT_TYPE_EMISSIVE_CARD) {
         clearance = isIndirectPortal ? 14.0 : 10.0;

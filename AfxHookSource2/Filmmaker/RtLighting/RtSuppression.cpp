@@ -1677,6 +1677,10 @@ const GlassGBufferViews& GetGlassGBufferViews() {
     return g_rt.glassViews;
 }
 
+void MarkTranslucentsBegan() {
+    g_rt.boundary.translucentsBegan = true;
+}
+
 bool OnBeforeMaybeDrawSmoke(ID3D11DeviceContext* ctx) {
     if (!g_suppressionEnabledAtomic.load(std::memory_order_relaxed)) return false;
     if (ctx) {

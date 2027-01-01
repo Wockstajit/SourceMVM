@@ -148,6 +148,9 @@ struct Frame {
     bool hdr = false, exporting = false;
     bool nativeLightingPass = false, nativeLightingApplied = false;
     bool nativeSkyApplied = false;
+    // Ray tracing lights the lying snow this frame (RenderSnowSurfaces), so its footprints are kept
+    // while the overlay, which draws no snow of its own, runs after it.
+    bool snowSurfacesLit = false;
     bool nativeCompressedHdr = false;
     // Relight::DaylightEnergyRatio of the Environment lighting over the map's authored
     // lighting; negative when the Environment does not own the lighting this frame.

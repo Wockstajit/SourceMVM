@@ -480,9 +480,7 @@ LightSampleEval EvaluateUnifiedLightSample(uint lightIdx, float3 surfPos, float2
         float emitCos = twoSided ? abs(dot(-L, lDir)) : max(dot(-L, lDir), 0.0);
         if (emitCos <= 1e-4) return ev;
 
-        // Smooth range window matching RelightMath.h
-        float tRange = saturate(1.0 - dist / range);
-        float window = tRange * tRange * (3.0 - 2.0 * tRange);
+        float window = RtLightWindow(typeAndFlags, dist, range);
 
         // Soft edge feathering for rect/barn fixtures
         float3 localOff = sp - lightPos;
@@ -491,6 +489,9 @@ LightSampleEval EvaluateUnifiedLightSample(uint lightIdx, float3 surfPos, float2
         float vNorm = abs(dot(localOff, lUp)) / halfH;
         float featherX = (aux.softX > 1e-3) ? (1.0 - smoothstep(1.0 - aux.softX, 1.0, uNorm)) : 1.0;
         float featherY = (aux.softY > 1e-3) ? (1.0 - smoothstep(1.0 - aux.softY, 1.0, vNorm)) : 1.0;
+        // The soft edge shapes the lamp; it must not take light away. Its mean over the panel is 1 - soft / 2.
+        featherX /= 1.0 - 0.5 * saturate(aux.softX);
+        featherY /= 1.0 - 0.5 * saturate(aux.softY);
 
         float geomWeight = (solidAngle >= 1e-5)
             ? solidAngle
@@ -549,8 +550,7 @@ LightSampleEval EvaluateUnifiedLightSample(uint lightIdx, float3 surfPos, float2
 
     float r2 = attenRadius * attenRadius;
     float invDist2 = r2 / max(r2, dist * dist); // Matches RelightMath.h near-field bounded 1/d^2
-    float tRange = saturate(1.0 - dist / range);
-    float window = tRange * tRange * (3.0 - 2.0 * tRange);
+    float window = RtLightWindow(typeAndFlags, dist, range);
 
     ev.valid = true;
     ev.samplePos = samplePos;
@@ -1558,8 +1558,7 @@ void RestirDiFinalShade(uint3 id : SV_DispatchThreadID) {
                     float emitCos = twoSided ? abs(frontCos) : frontCos;
                     if (emitCos <= 1e-4) continue;
                     float effDist = max(dist - halfDiag * 0.5, 1.0);
-                    float tR = saturate(1.0 - effDist / range);
-                    float win = tR * tR * (3.0 - 2.0 * tR);
+                    float win = RtLightWindow(typeAndFlags, effDist, range);
                     float area = 4.0 * halfW * halfH;
                     float solidApprox = min(area * emitCos / max(dist2 + area * 0.25, 1.0), RT_TWO_PI);
                     incLum = ltLum * solidApprox * win;
@@ -1574,8 +1573,7 @@ void RestirDiFinalShade(uint3 id : SV_DispatchThreadID) {
                         if (spotAtten <= 1e-5) continue;
                         attenR = clamp(g_lightAux[lightIdx].softX, 1.0, 64.0);
                     }
-                    float tR = saturate(1.0 - dist / range);
-                    float win = tR * tR * (3.0 - 2.0 * tR);
+                    float win = RtLightWindow(typeAndFlags, dist, range);
                     float r2 = attenR * attenR;
                     incLum = ltLum * (r2 / max(r2, dist2)) * win * spotAtten;
                 }

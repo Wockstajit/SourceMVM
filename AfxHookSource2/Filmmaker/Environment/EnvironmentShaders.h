@@ -1544,6 +1544,67 @@ float4 AtmosphereSnowPixelPS(Screen i):SV_Target {
     return 0;
 #endif
 }
+// SNOW AND SAND FOR RAY TRACING. Ray tracing lights the frame itself, so the cover cannot be painted
+// over the finished picture. This lays it into the ray tracer's surface buffers (RtGBuffer: normal and
+// roughness, colour and ambient occlusion, reflectance and metalness, glow) before the first ray, and
+// the sun, lamps, bounce and reflections then fall on snow. Where it lies comes from the map's geometry,
+// through the same ApplyCoatingsSnowBody as without ray tracing.
+Texture2D<float4> surfaceNormalRough : register(t70);
+Texture2D<float4> surfaceDiffuseAo : register(t71);
+Texture2D<float4> surfaceSpecMetal : register(t72);
+Texture2D<float4> surfaceGlow : register(t73);
+Texture2D<uint> surfaceMeta : register(t74); // class 0..3, flags 4..15, geometric normal 16..31 (octahedral)
+struct SnowSurfaceOutput {
+    float4 normalRough:SV_Target0;float4 diffuseAo:SV_Target1;float4 specMetal:SV_Target2;float4 glow:SV_Target3;
+};
+float3 SurfaceGeometricNormal(uint meta) {
+    int2 q=int2(int(meta<<8)>>24,int(meta)>>24);
+    float2 o=q/127.;
+    float3 n=float3(o,1-abs(o.x)-abs(o.y));
+    if(n.z<0)n.xy=(1-abs(n.yx))*float2(n.x>=0?1:-1,n.y>=0?1:-1);
+    return normalize(n);
+}
+SnowSurfaceOutput SnowSurfacePS(Screen i) {
+    const float2 pixel=i.position.xy;
+    const int3 at=int3(pixel,0);
+    const float depth=ReadScene(pixel);
+    const uint meta=surfaceMeta.Load(at);
+    const bool water=(meta&15u)==SURFACE_CLASS_WATER,viewmodel=(meta&SURFACE_FLAG_VIEWMODEL)!=0u;
+    float laid=0;
+    [branch]if(GroundDeposit()>0&&!IsSky(depth)&&!IsSkyboxGeometry(depth)&&!water&&!viewmodel){
+        float3 p=World(pixel,depth),normal=SurfaceGeometricNormal(meta),view=normalize(camera.xyz-p);
+        if(dot(normal,view)<0)normal=-normal; // the game's pixel derivatives give a floor's pointing down
+        float legHeight=-1;
+        bool lies=true;
+        // A body keeps itself clear of snow. Only its boots and shins stand in it.
+        [branch]if((meta&(SURFACE_FLAG_ACTOR|SURFACE_FLAG_SKINNED))!=0u){
+            float ground;
+            if(footInfo.x<.5||view.z<.06||length(p-camera.xyz)<100||!ActorGround(p,ground))lies=false;
+            else{
+                legHeight=max(p.z-ground,0);
+                if(legHeight>SNOW_TOP)lies=false;
+                else{p-=view*(legHeight/view.z);normal=float3(0,0,1);}
+            }
+        }
+        [branch]if(lies){
+            float3 cover;bool hasCover;
+            CoatingContext ctx=CoatingContextAt(p,normal,false,cover,hasCover);
+            ApplyCoatingsSnowBody(float3(0,0,0),p,normal,float3(0,0,0),legHeight,ctx,false,pixel,laid,true);
+            laid=saturate(laid);
+        }
+    }
+    if(laid<.004)discard;
+    SnowSurfaceOutput o;
+    float4 base=surfaceNormalRough.Load(at);
+    float3 n=lerp(base.xyz,snowSurfaceNormal,laid);
+    o.normalRough=float4(dot(n,n)>1e-4?normalize(n):snowSurfaceNormal,lerp(base.w,snowSurfaceRough,laid));
+    base=surfaceDiffuseAo.Load(at);
+    o.diffuseAo=float4(lerp(base.rgb,snowSurfaceAlbedo,laid),lerp(base.a,snowSurfaceOpen,laid));
+    o.specMetal=lerp(surfaceSpecMetal.Load(at),float4(SandLies()?.035.xxx:.02.xxx,0),laid);
+    base=surfaceGlow.Load(at);
+    o.glow=float4(base.rgb*(1-laid),base.a);
+    return o;
+}
 float4 AtmosphereWet(float2 pixel,uint sample) {
 #if COLOR_MS
     float depth=ReadSampleDepth(pixel,sample);

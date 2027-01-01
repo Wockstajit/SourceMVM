@@ -59,6 +59,15 @@ struct RtGBufferSharedHandles {
     ID3D11ShaderResourceView* motionVectorsSrv      = nullptr;
 };
 
+// The resolved surfaces a D3D11 pass may write between ResolveAndExport and the first ray: normal and
+// roughness, colour and ambient occlusion, reflectance and metalness, glow.
+struct RtGBufferSurfaces {
+    ID3D11RenderTargetView*   rtv[4]{};
+    ID3D11ShaderResourceView* srv[4]{};
+    ID3D11ShaderResourceView* matMetaNg = nullptr;
+    ID3D11ShaderResourceView* rawDepth  = nullptr;
+};
+
 struct RtGBufferDrawDesc {
     const char* vsDebugName     = nullptr;
     uint32_t    matClassHint    = RT_MAT_CLASS_DEFAULT;
@@ -176,6 +185,8 @@ public:
 
     // Accessors for DX12 interop & diagnostics.
     RtGBufferSharedHandles GetSharedHandles() const;
+    // The resolved surfaces, open for a pass that changes them before the first ray.
+    RtGBufferSurfaces GetSurfaces() const;
     RtGBufferStats GetStats() const;
 
     // Raster MRT RTVs exposed for unit tests / integration harness.

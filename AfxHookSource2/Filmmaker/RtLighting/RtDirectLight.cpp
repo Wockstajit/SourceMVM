@@ -277,7 +277,7 @@ void BuildUnifiedLightBatch(
             const float flux = (std::max)(0.0f, src.lumens * src.brightnessScale * relightScene.intensity * intensityMul);
             float range = authoredRange;
             if (!src.transient && authoredRange > 512.0f && std::fabs(rangeMul - 1.0f) < 1e-4f) {
-                const float peakFlux = maxLin * flux * 10.0f;
+                const float peakFlux = maxLin * flux * 10.0f * (isRectOrBarn ? 4.0f : 1.0f);
                 if (peakFlux > 1e-4f) {
                     const float minClusterIrr = src.bounceOnly ? 0.004f : 0.010f;
                     const float halfDiag = isRectOrBarn
@@ -305,9 +305,10 @@ void BuildUnifiedLightBatch(
                 const float halfW = ClampFinite(sizeX, 0.5f, 1024.0f, 16.0f);
                 const float halfH = ClampFinite(sizeY, 0.5f, 1024.0f, 16.0f);
                 const float area = 4.0f * halfW * halfH;
-                // Surface radiance matched to RelightMath.h:429 omni/spot parity (#335):
-                // incident = radiance * solidAngle ~= (flux * 10 / area) * (area * emitCos / d^2) = flux * 10 * emitCos / d^2.
-                const float radiance = flux * 10.0f / (std::max)(area, 1.0f);
+                // The same output as a bulb of this flux (RelightMath.h Power: flux * 10 / d^2 in every direction).
+                // A flat panel sends it all out of its front with a cosine falloff, and that cosine adds up to
+                // pi over the half sphere where the bulb covers 4 pi, so straight ahead the panel is 4 times stronger.
+                const float radiance = 4.0f * flux * 10.0f / (std::max)(area, 1.0f);
                 if (radiance <= 1e-6f) continue;
 
                 u.colorAndRange = {linR * radiance, linG * radiance, linB * radiance, range};
@@ -361,7 +362,7 @@ void BuildUnifiedLightBatch(
             }
 
             const RtFloat3 rtPos = ToRt(src.position);
-            u.posAndType = {rtPos.x, rtPos.y, rtPos.z, BitsToFloat((lightType & 0xFFu) | flags)};
+            u.posAndType = {rtPos.x, rtPos.y, rtPos.z, BitsToFloat((lightType & 0xFFu) | flags | RtPackLightShape(src.rangeSkirt, src.bounceScale))};
             const uint32_t stableId = RtComputeStableLightId(src.identity, rtPos, lightType);
             const uint32_t packedRad16 = static_cast<uint32_t>(std::lround(std::clamp(packedShadowRad, 0.0f, 64.0f) * 256.0f)) & 0xFFFFu;
             aux.stableHash16Pad = (stableId & 0xFFFFu) | (packedRad16 << 16u);
@@ -436,7 +437,7 @@ void BuildUnifiedLightBatch(
             aux.housingClearance = std::clamp((std::max)(studioShadowRad + 2.0f, 4.0f), 1.0f, (std::max)(1.0f, range * 0.35f));
         }
 
-        u.posAndType = {rtPos.x, rtPos.y, rtPos.z, BitsToFloat((lightType & 0xFFu) | flags)};
+        u.posAndType = {rtPos.x, rtPos.y, rtPos.z, BitsToFloat((lightType & 0xFFu) | flags | RT_LIGHT_SHAPE_DEFAULT)};
         const std::string key = "studio:" + std::to_string(obj.id);
         const uint32_t stableId = RtComputeStableLightId(key, rtPos, lightType);
         const uint32_t packedRad16 = static_cast<uint32_t>(std::lround(std::clamp(studioShadowRad, 0.0f, 64.0f) * 256.0f)) & 0xFFFFu;
@@ -467,7 +468,7 @@ void BuildUnifiedLightBatch(
 
         UnifiedLight u{};
         u.posAndType = {card.position.x, card.position.y, card.position.z,
-                        BitsToFloat((RT_LIGHT_TYPE_EMISSIVE_CARD & 0xFFu) | flags)};
+                        BitsToFloat((RT_LIGHT_TYPE_EMISSIVE_CARD & 0xFFu) | flags | RT_LIGHT_SHAPE_DEFAULT)};
         u.colorAndRange = {linR * intensity, linG * intensity, linB * intensity, range};
         u.dirAndConeOrW = {rtFwd.x, rtFwd.y, rtFwd.z, ClampFinite(card.halfWidth, 0.5f, 1024.0f, 32.0f)};
         u.rightAndInnerOrH = {rtRight.x, rtRight.y, rtRight.z, ClampFinite(card.halfHeight, 0.5f, 1024.0f, 48.0f)};

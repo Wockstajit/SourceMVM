@@ -36,6 +36,7 @@ struct Light {
     float sizeX = 0, sizeY = 0;
     float sizeZ = 0, innerAngle = 0, outerAngle = 180;
     float softX = .25f, softY = .25f, skirtNear = .05f, skirtFar = 1, roundness = 0;
+    float rangeSkirt = 1; // Authored skirt: the last part of the range the light fades over (ray tracing).
     int shape = -1; // Authored omni shape; 0 is its spherical source.
     // Authored castshadows is a tri-state: 0 none, 1 sunlight only, 2 full.
     int castShadows = 2;
