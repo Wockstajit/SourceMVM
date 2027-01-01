@@ -76,9 +76,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      # The Blender take math tests run outside Blender and need only NumPy.
+      # NumPy is for the Blender take math tests; the film script tests also need Pillow and SciPy.
       - name: Install Python test dependencies
-        run: python -m pip install --disable-pip-version-check numpy
+        run: python -m pip install --disable-pip-version-check numpy pillow scipy
       - name: Static source tests
         run: |
           $failed = @()
