@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "PostPassShared.h"
 
+#include "OwnShaderCreationScope.h"
 #include "RenderPrivateTextureScope.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
@@ -314,6 +315,7 @@ bool GetCommonStates(ID3D11Device* device, CommonStates& out) {
 			return false;
 		}
 		RenderPrivateTextureScope priv;
+		Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
 		D3D11_RASTERIZER_DESC rd{};
 		rd.FillMode = D3D11_FILL_SOLID;
 		rd.CullMode = D3D11_CULL_NONE;

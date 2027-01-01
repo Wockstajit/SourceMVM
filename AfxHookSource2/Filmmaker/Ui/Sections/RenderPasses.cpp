@@ -54,6 +54,76 @@ bool AnyOfType(const RenderModel::Passes& p, const char* type) {
 	return false;
 }
 
+// Applies a target pass set via diff-toggle commands so both CS2 and UiMockupNative RenderStandin
+// stay 100% in sync without relying on extra console subcommands.
+struct PassPresetTarget { int type; int element; };
+bool MatchesPreset(const RenderModel::Passes& p, const PassPresetTarget* targets, int n) {
+	if ((int)p.list.size() != n) return false;
+	for (int i = 0; i < n; ++i)
+		if (!p.Has(PassTypeToken(targets[i].type), PassElementToken(targets[i].element))) return false;
+	return true;
+}
+
+void ApplyPassPreset(PanelCtx& c, const RenderModel::Passes& p, const PassPresetTarget* targets, int n) {
+	auto wanted = [&](int t, int e) {
+		for (int i = 0; i < n; ++i)
+			if (targets[i].type == t && targets[i].element == e) return true;
+		return false;
+	};
+	for (int e = 0; e < kPassElements; ++e)
+		for (int t = 0; t < kPassTypes; ++t) {
+			if (!PassAllowed(t, e)) continue;
+			const bool has = p.Has(PassTypeToken(t), PassElementToken(e));
+			const bool want = wanted(t, e);
+			if (has != want)
+				c.act.Run("mirv_filmmaker render pass toggle %s %s", PassTypeToken(t), PassElementToken(e));
+		}
+}
+
+void DrawPassMatrix(PanelCtx& c, Column& col, const RenderModel::Passes& p, const std::string& live,
+	const int* types, int nTypes, int elemStart, int elemEnd) {
+	const float width = col.Right() - col.Left();
+	float nameW = 0.0f;
+	for (int e = 0; e < kPassElements; ++e) nameW = std::max(nameW, TextSize(FontRole::BodyStrong, PassElementLabel(e)).x);
+	nameW += S(10.0f);
+	const float cw = std::min(S(64.0f), (width - nameW) / (float)nTypes);
+	{
+		const Rect head = col.Take(16.0f);
+		const float capH = TextSize(FontRole::Tiny, "A").y;
+		for (int k = 0; k < nTypes; ++k) {
+			const int t = types[k];
+			char up[96];
+			ToUpper(PassTypeLabel(t), up, sizeof(up));
+			const float tw = CaptionWidth(up, 0.6f, FontRole::Tiny);
+			const float cx = head.max.x - cw * (float)(nTypes - k) + cw * 0.5f;
+			Caption(DL(), ImVec2(cx - tw * 0.5f, head.Center().y - capH * 0.5f), Ink::Muted, PassTypeLabel(t), 0.6f, FontRole::Tiny);
+		}
+		col.Gap(2.0f);
+	}
+	for (int e = elemStart; e < elemEnd; ++e) {
+		const Rect row = col.Row(30.0f);
+		bool anyOn = false;
+		for (int k = 0; k < nTypes; ++k) anyOn = anyOn || p.Has(PassTypeToken(types[k]), PassElementToken(e));
+		if (anyOn) DL()->AddRectFilled(row.min, row.max, Surf().card, S(Surf().controlRadius));
+		const Rect labelR(row.min.x + S(6.0f), row.min.y, row.min.x + nameW, row.max.y);
+		TextIn(DL(), FontRole::BodyStrong, labelR, anyOn ? Ink::Strong : Ink::Soft, PassElementLabel(e), 0.0f);
+		if (ImGui::IsMouseHoveringRect(labelR.min, labelR.max))
+			ImGui::SetTooltip("%s", PassElementDesc(e));
+		for (int k = 0; k < nTypes; ++k) {
+			const int t = types[k];
+			if (!PassAllowed(t, e)) continue;
+			const float x1 = row.max.x - cw * (float)(nTypes - 1 - k);
+			const Rect cell(x1 - cw + S(2.0f), row.min.y + S(2.0f), x1 - S(2.0f), row.max.y - S(2.0f));
+			const bool on = p.Has(PassTypeToken(t), PassElementToken(e));
+			ImGui::PushID(e * 8 + t);
+			if (CheckCell("cell", cell, on, on && PassKey(t, e) == live))
+				c.act.Run("mirv_filmmaker render pass toggle %s %s", PassTypeToken(t), PassElementToken(e));
+			Tooltip(TF("{0} of {1}: {2}", PassTypeLabel(t), LowerAscii(PassElementLabel(e)), PassElementDesc(e)));
+			ImGui::PopID();
+		}
+	}
+}
+
 } // namespace
 
 // ------------------------------------------------------------------------------------------- PASSES
@@ -114,45 +184,49 @@ void PassesGroup(PanelCtx& c, Column& col, Local& local) {
 		col.Gap(Metric::RowGap + 2.0f);
 	}
 
-	// The matrix: a row per visibility group, a checkbox cell per output type.
-	const float width = col.Right() - col.Left();
-	float nameW = 0.0f;
-	for (int e = 0; e < kPassElements; ++e) nameW = std::max(nameW, TextSize(FontRole::BodyStrong, PassElementLabel(e)).x);
-	nameW += S(10.0f);
-	const float cw = std::min(S(52.0f), (width - nameW) / (float)kPassTypes);
+	// Quick 1-click pass presets (diff-toggled cleanly across CS2 & mockup).
 	{
-		const Rect head = col.Take(16.0f);
-		const float capH = TextSize(FontRole::Tiny, "A").y;
-		for (int t = 0; t < kPassTypes; ++t) {
-			char up[96];
-			ToUpper(PassTypeLabel(t), up, sizeof(up));
-			const float tw = CaptionWidth(up, 0.6f, FontRole::Tiny);
-			const float cx = head.max.x - cw * (float)(kPassTypes - t) + cw * 0.5f;
-			Caption(DL(), ImVec2(cx - tw * 0.5f, head.Center().y - capH * 0.5f), Ink::Muted, PassTypeLabel(t), 0.6f, FontRole::Tiny);
-		}
-		col.Gap(2.0f);
+		static const PassPresetTarget kBeautyOnly[] = { { 0, 0 } };
+		static const PassPresetTarget kBeautyDepth[] = { { 0, 0 }, { 1, 2 } };
+		static const PassPresetTarget kBeautyKey[] = { { 0, 1 }, { 3, 5 }, { 1, 0 } };
+		const char* labels[3] = {
+			T("Beauty"),
+			Fmt("%s + %s", T("Beauty"), T("Depth")),
+			Fmt("%s + %s", T("Beauty"), Td(TX("Key##chroma key pass"))),
+		};
+		const int cur = MatchesPreset(p, kBeautyOnly, 1) ? 0
+			: (MatchesPreset(p, kBeautyDepth, 2) ? 1
+				: (MatchesPreset(p, kBeautyKey, 3) ? 2 : -1));
+		const int hit = OptionChips("presets", col, T("Presets"), labels, 3, cur);
+		if (hit == 0) ApplyPassPreset(c, p, kBeautyOnly, 1);
+		else if (hit == 1) ApplyPassPreset(c, p, kBeautyDepth, 2);
+		else if (hit == 2) ApplyPassPreset(c, p, kBeautyKey, 3);
 	}
-	for (int e = 0; e < kPassElements; ++e) {
-		const Rect row = col.Take(30.0f);
-		bool anyOn = false;
-		for (int t = 0; t < kPassTypes; ++t) anyOn = anyOn || p.Has(PassTypeToken(t), PassElementToken(e));
-		if (anyOn) DL()->AddRectFilled(row.min, row.max, Wash(0x06), S(3.0f));
-		TextIn(DL(), FontRole::BodyStrong, Rect(row.min.x + S(6.0f), row.min.y, row.min.x + nameW, row.max.y),
-			anyOn ? Ink::Strong : Ink::Soft, PassElementLabel(e), 0.0f);
-		for (int t = 0; t < kPassTypes; ++t) {
-			// No such pass (Key and Matte of a group with no background): an empty slot keeps the columns.
-			if (!PassAllowed(t, e)) continue;
-			const float x1 = row.max.x - cw * (float)(kPassTypes - 1 - t);
-			const Rect cell(x1 - cw + S(2.0f), row.min.y + S(2.0f), x1 - S(2.0f), row.max.y - S(2.0f));
-			const bool on = p.Has(PassTypeToken(t), PassElementToken(e));
-			ImGui::PushID(e * 8 + t);
-			if (CheckCell("cell", cell, on, on && PassKey(t, e) == live))
-				c.act.Run("mirv_filmmaker render pass toggle %s %s", PassTypeToken(t), PassElementToken(e));
-			Tooltip(TF("{0} of {1}: {2}", PassTypeLabel(t), LowerAscii(PassElementLabel(e)), PassElementDesc(e)));
-			ImGui::PopID();
+
+	// Tier 1 (always open): Standard scene plates (Beauty, Depth, Normal — 3 wide breathable columns).
+	static const int kStandardTypes[3] = { 0, 1, 2 };
+	DrawPassMatrix(c, col, p, live, kStandardTypes, 3, 0, 3);
+
+	// Tier 2 (progressive disclosure): Advanced isolation plates (Players only, Selected player, Gun only)
+	// with live active-count summary; auto-opens if any isolation pass is already enabled.
+	int isoCount = 0;
+	bool selectedPlayerOn = false;
+	for (const RenderModel::Pass& q : p.list) {
+		if (q.elements == "players" || q.elements == "player" || q.elements == "gun") ++isoCount;
+		if (q.elements == "player") selectedPlayerOn = true;
+	}
+	if (!local.passesIsoTouched && isoCount > 0) local.passesIsoOpen = true;
+	const char* isoSummary = isoCount > 0 ? Plural(isoCount, "{0} output", "{0} outputs") : T("Off");
+	if (SectionHeader("passes.iso", col, T("Isolate"), local.passesIsoOpen, isoSummary))
+		local.passesIsoTouched = true;
+	if (local.passesIsoOpen) {
+		static const int kIsoTypes[4] = { 1, 2, 3, 4 };
+		DrawPassMatrix(c, col, p, live, kIsoTypes, 4, 3, kPassElements);
+		if (selectedPlayerOn && !c.m.render.MattePicked()) {
+			if (NoticeBanner("passes.pick", col, NoticeTone::Warn, T("None picked"), PassElementDesc(4),
+				T("Matte"), ButtonKind::Plain))
+				ShowGroup(c, "render.matte");
 		}
-		col.Gap(1.0f);
-		WrapText(col, FontRole::Small, PassElementDesc(e), Ink::Muted);
 	}
 
 	if (count == 0) {
@@ -257,11 +331,28 @@ void MatteGroup(PanelCtx& c, Column& col) {
 		const Rect row = col.Row(Surf().controlH);
 		const float gap = S(6.0f);
 		const float w = (row.W() - gap) * 0.5f;
-		if (Button("viewMatte", Rect(row.min.x, row.min.y, row.min.x + w, row.max.y), T("View Matte Live"), ButtonKind::Plain, picked))
-			c.act.Run("mirv_filmmaker render pass preview matte player");
+		const bool viewingMatte = r.pass.previewType == "matte" && r.pass.previewElements == "player";
+		const bool viewingKey = r.pass.previewType == "key" && r.pass.previewElements == "player";
+		// Auto-enable the pass when off so live preview never fails silently in RenderCommand.cpp.
+		if (Button("viewMatte", Rect(row.min.x, row.min.y, row.min.x + w, row.max.y), T("View Matte Live"),
+			viewingMatte ? ButtonKind::Toggled : ButtonKind::Plain, picked)) {
+			if (viewingMatte) {
+				c.act.Run("mirv_filmmaker render pass preview off");
+			} else {
+				if (!r.pass.Has("matte", "player")) c.act.Run("mirv_filmmaker render pass toggle matte player");
+				c.act.Run("mirv_filmmaker render pass preview matte player");
+			}
+		}
 		Tooltip(T("Preview the picked player white-on-black alpha matte live in the camera view."));
-		if (Button("viewKey", Rect(row.max.x - w, row.min.y, row.max.x, row.max.y), T("View Key Live"), ButtonKind::Plain, picked))
-			c.act.Run("mirv_filmmaker render pass preview key player");
+		if (Button("viewKey", Rect(row.max.x - w, row.min.y, row.max.x, row.max.y), T("View Key Live"),
+			viewingKey ? ButtonKind::Toggled : ButtonKind::Plain, picked)) {
+			if (viewingKey) {
+				c.act.Run("mirv_filmmaker render pass preview off");
+			} else {
+				if (!r.pass.Has("key", "player")) c.act.Run("mirv_filmmaker render pass toggle key player");
+				c.act.Run("mirv_filmmaker render pass preview key player");
+			}
+		}
 		Tooltip(T("Preview the picked player isolated over the background key colour."));
 	}
 }
@@ -310,16 +401,20 @@ void KeyingGroup(PanelCtx& c, Column& col) {
 	float nearV = p.depthNear, farV = p.depthFar;
 	SliderSpec nearSpec;
 	nearSpec.min = 0.0f; nearSpec.max = 1024.0f; nearSpec.step = 1.0f;
+	nearSpec.hasDefault = true; nearSpec.defaultValue = 8.0f;
 	if (SliderRow("near", col, T("Near"), nearV, nearSpec, Fmt("%du", (int)std::lround(nearV)), depthUsed)) {
-		const int n = (int)std::lround(nearV);
-		if (n >= 0 && (float)n < p.depthFar) c.act.Run("mirv_filmmaker render pass depth %d %d", n, (int)std::lround(p.depthFar));
+		const int maxNear = std::max(0, (int)std::lround(p.depthFar) - 1);
+		const int n = std::clamp((int)std::lround(nearV), 0, maxNear);
+		c.act.Run("mirv_filmmaker render pass depth %d %d", n, (int)std::lround(p.depthFar));
 	}
 	Tooltip(T("Units from the camera that render white."));
 	SliderSpec farSpec;
 	farSpec.min = 64.0f; farSpec.max = 16384.0f; farSpec.step = 1.0f; farSpec.power = 2.0f;
+	farSpec.hasDefault = true; farSpec.defaultValue = 4096.0f;
 	if (SliderRow("far", col, T("Far"), farV, farSpec, Fmt("%du", (int)std::lround(farV)), depthUsed)) {
-		const int f = (int)std::lround(farV);
-		if ((float)f > p.depthNear) c.act.Run("mirv_filmmaker render pass depth %d %d", (int)std::lround(p.depthNear), f);
+		const int minFar = std::max(64, (int)std::lround(p.depthNear) + 1);
+		const int f = std::max(minFar, (int)std::lround(farV));
+		c.act.Run("mirv_filmmaker render pass depth %d %d", (int)std::lround(p.depthNear), f);
 	}
 	Tooltip(T("Units from the camera that render black."));
 	NoteRow(col, depthUsed ? T("White at near, black at far. Normals are view space.") : T("Turn on a Depth pass to use this."),

@@ -45,9 +45,22 @@ private:
 ImDrawList* HudBackground();
 void HudBackgroundMark(const ImDrawList*, const ImDrawCmd*);
 
-// The Viewfinder glass every HUD card floats on.
+// The Viewfinder glass every HUD card floats on. High-contrast scrim + dual rim so HUD cards and
+// pills stay legible over both bright skies/snow and dark interiors without GPU backdrop blur.
 const Surface& HudSurface();
-void GlassCard(ImDrawList* dl, const Rect& r);
+void GlassCard(ImDrawList* dl, const Rect& r, float alpha = 1.0f);
+void GlassPill(ImDrawList* dl, const Rect& r, float alpha = 1.0f, ImU32 accentBorder = 0);
+
+// Unified HUD keycap (MovieHud, TakesLineHud, hint pills): filled chip with hairline border.
+float HudKeycapWidth(const char* key);
+void HudKeycap(ImDrawList* dl, const Rect& r, const char* key, float alpha = 1.0f);
+
+// Slim 2 px inset progress / decay bar along the bottom edge of a HUD card or pill.
+void HudProgressBar(ImDrawList* dl, const Rect& card, float fraction, ImU32 fillColor, float alpha = 1.0f);
+
+// Safe bounding rect inside `game`: enforces edge breathing room and clamps super-ultrawide (>21:9)
+// viewports horizontally to a centered 21:9 anchor band while preserving 16:9/16:10 CS2 alignment.
+Rect HudSafeRect(const Rect& game, bool clampUltrawide = true);
 
 // Line height of a role's font, in client px.
 float LineH(FontRole role);
@@ -85,9 +98,15 @@ bool DirectorCardRect(PanelCtx& c, const Rect& game, Rect& out);
 // The camera marker card's rect (MarkerHud.cpp) if it drew this frame or the last, so the display-only
 // HUDs drawn before it can keep clear of it. False while it is closed.
 bool MarkerCardRect(Rect& out);
-// The Takes line's pill (TakesLineHud.cpp) if it drew this frame, so the marker banner (drawn after it,
-// at the same height) sits below it. False while no take shows.
+// The Takes line's pill (TakesLineHud.cpp) if it drew this frame, so banners/toasts sit below it.
+// False while no take shows.
 bool TakesLineRect(Rect& out);
+// The speed / FOV toast's pill (CamToastHud.cpp) if it drew this frame. False while hidden.
+bool CamToastRect(Rect& out);
+// The camera marker prompt banner's rect (MarkerHud.cpp) if it drew this frame or the last, so the
+// transient speed / FOV toast ducks under the stationary banner instead of pushing it into the reticle.
+void SetMarkerBannerRect(const Rect& r);
+bool MarkerBannerRect(Rect& out);
 
 } // namespace Ui
 } // namespace Filmmaker

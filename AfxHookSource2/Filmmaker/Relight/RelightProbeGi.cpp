@@ -5,6 +5,7 @@
 #include "RelightStainedGlass.h"
 #include "../Environment/EnvironmentShadowMaps.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Debug/GpuPassProfiler.h"
 #include <d3dcompiler.h>
@@ -165,6 +166,7 @@ bool Initialize() {
        !Compile("ReflectionCS","cs_5_0",reflect)||!Compile("ReflectionNormCS","cs_5_0",reflectNorm)||!Compile("MarkVisibleCS","cs_5_0",markVisible)||
        !Compile("CarryCS","cs_5_0",carry))return false;
     auto d=state.device.Get();
+    Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
     D3D11_INPUT_ELEMENT_DESC element{"POSITION",0,DXGI_FORMAT_R32G32B32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0};
     if(FAILED(d->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,&state.vs))||
        FAILED(d->CreateGeometryShader(gs->GetBufferPointer(),gs->GetBufferSize(),nullptr,&state.gs))||

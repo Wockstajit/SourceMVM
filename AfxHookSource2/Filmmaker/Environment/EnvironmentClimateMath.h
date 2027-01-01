@@ -411,21 +411,47 @@ struct Climate {
     float &operator[](ClimateField field) { return values[field]; }
     float operator[](ClimateField field) const { return values[field]; }
 };
+// THE OLD SCREEN-SPACE SKY AND LIGHTING IS GONE: Ray Tracing (`mirv_rt`) is the only sky and
+// lighting. These fields keep their place in the shader constants and stay at zero for every frame
+// (EffectiveClimate); a scene saved with them on loads with them off.
+inline const std::array<ClimateField, 9> &RetiredLightingFields() {
+    static const std::array<ClimateField, 9> list{{CL_sky, CL_clouds, CL_relighting, CL_relight, CL_sunRelight,
+        CL_worldGi, CL_bakedSuppressed, CL_sceneReflections, CL_hideMapClouds}};
+    return list;
+}
+// Every key the `climate` command no longer takes: the switches above, what only tuned them, and
+// the sun and moon, which follow the map (LightFromMapSun in EnvironmentScene.cpp).
+inline bool IsRetiredLightingKey(int field) {
+    for (ClimateField f : RetiredLightingFields())
+        if (field == f) return true;
+    switch (field) {
+    case CL_coverage: case CL_density: case CL_cloudBase: case CL_cloudDepth: case CL_cloudScale:
+    case CL_windSpeed: case CL_cloudRain: case CL_stars: case CL_haze:
+    case CL_sunAzimuth: case CL_sunElevation: case CL_sunPower: case CL_sunColorR: case CL_sunColorG:
+    case CL_sunColorB: case CL_sunAngle: case CL_timeOfDay: case CL_sunPath: case CL_sunHeight:
+    case CL_moon: case CL_moonAzimuth: case CL_moonElevation: case CL_moonPhase: case CL_moonSize:
+    case CL_moonColorR: case CL_moonColorG: case CL_moonColorB:
+    case CL_ambient: case CL_bakedFill: case CL_mapLightPower: case CL_fillLights: case CL_playerFill:
+    case CL_ao: case CL_skyOcclusion: case CL_lampAngle: case CL_shadowSoftness:
+    case CL_bounce: case CL_bounceSize: case CL_bounceX: case CL_bounceY: case CL_bounceZ:
+    case CL_bounceAlbedo: case CL_bounceSteps: case CL_autoExposure: case CL_exposureBias:
+        return true;
+    default:
+        return false;
+    }
+}
 inline void ResetClimatePage(Climate &c, const std::string &page) {
     for (int i = 0; i < ClimateCount; ++i)
         if (page == "all" || page == ClimateSpecs()[i].page)
             c.values[i] = ClimateSpecs()[i].initial;
-    // Reset releases feature switches as well as tuning. Cast shadows, AO and sky occlusion are
-    // quality parts of dynamic lighting, not features of their own: they stay on (their initial
-    // value) so turning relighting on always gives shadowed, occluded interiors. Light shafts are
-    // the same kind of thing for the fogs (they draw nothing without one), and stay on as well: a
-    // reset used to leave them off where a new scene has them on, so the two were not the same
-    // starting point.
-    for (ClimateField field : {CL_enabled, CL_sky, CL_clouds, CL_relighting,
-         CL_worldGi, CL_bakedSuppressed,
-         CL_storm, CL_stormHold, CL_puddleNative,
-         CL_sceneReflections})
+    // Reset releases feature switches as well as tuning. Light shafts stay on (their initial value):
+    // they draw nothing without a fog, and a new scene has them on.
+    for (ClimateField field : {CL_enabled, CL_storm, CL_stormHold, CL_puddleNative})
         if (page == "all" || page == ClimateSpecs()[field].page) c[field] = 0;
+}
+inline void DropRetiredLighting(Climate &c) {
+    for (ClimateField field : RetiredLightingFields())
+        c[field] = ClimateSpecs()[field].initial;
 }
 inline bool ClimateValueValid(int i, double n) {
     if (i < 0 || i >= ClimateCount || !std::isfinite(n) || n < ClimateSpecs()[i].lo ||
@@ -439,21 +465,15 @@ inline bool ClimateValueValid(int i, double n) {
 inline Climate EffectiveClimate(Climate c) {
     c[CL_ssr] = 0;
     c[CL_gi] = 0; // Retained schema slots for old presets; camera-dependent transport is removed.
+    for (ClimateField field : RetiredLightingFields())
+        c[field] = 0;
     if (c[CL_enabled] == 0) {
-        c[CL_bakedSuppressed] = 0;
         c[CL_storm] = 0;
-        c[CL_sky] = 0;
-        c[CL_clouds] = 0;
         c[CL_fogDensity] = 0;
         c[CL_groundFog] = 0;
         c[CL_sunAzimuth] = ClimateSpecs()[CL_sunAzimuth].initial;
         c[CL_sunElevation] = ClimateSpecs()[CL_sunElevation].initial;
         c[CL_sunPower] = 0;
-    }
-    if (c[CL_enabled] == 0 || c[CL_relighting] == 0) {
-        c[CL_relight] = 0;
-        c[CL_sunRelight] = 0;
-        c[CL_gi] = 0;
     }
     c[CL_puddleNative] = 0;
     return c;
@@ -515,36 +535,37 @@ inline void ApplyTimeOfDay(Climate &c) {
 // height unless the sun stands higher (or deeper at night) than it allows. Of the two times of day
 // with the sun at that height (morning and afternoon, or before dawn and after dusk), the one
 // nearer the time it was is kept. ApplyTimeOfDay afterwards gives back the same angles.
-inline void TimeOfDayFromSun(Climate &c) {
-    const float elevation = c[CL_sunElevation];
-    const float height = std::clamp((std::max)(c[CL_sunHeight], std::abs(elevation)), 5.f, 90.f);
-    c[CL_sunHeight] = height;
+// `hours` goes in as the time it was and `height` as the noon height wanted; `path` only comes out.
+inline void DayArcFromAngles(float azimuth, float elevation, float &hours, float &path, float &height) {
+    height = std::clamp((std::max)(height, std::abs(elevation)), 5.f, 90.f);
     const float s = std::clamp(std::sin(Radians(elevation)) / std::sin(Radians(height)), -1.f, 1.f);
     const float first = std::asin(s), second = 3.14159265f - first;
-    auto hours = [](float t) { float h = std::fmod(6.f + t / 3.14159265f * 12.f, 24.f); return h < 0 ? h + 24.f : h; };
+    auto clock = [](float t) { float h = std::fmod(6.f + t / 3.14159265f * 12.f, 24.f); return h < 0 ? h + 24.f : h; };
     auto apart = [](float a, float b) { float d = std::abs(a - b); return (std::min)(d, 24.f - d); };
-    const float now = c[CL_timeOfDay];
-    const float t = apart(hours(first), now) <= apart(hours(second), now) ? first : second;
+    const float t = apart(clock(first), hours) <= apart(clock(second), hours) ? first : second;
     // Where the sun stands round from the path's noon direction at that point of the arc.
     const float offset = std::atan2(-std::cos(t), std::sin(t) * std::cos(Radians(height))) * 57.2957795f;
-    float path = std::fmod(c[CL_sunAzimuth] - offset, 360.f);
+    path = std::fmod(azimuth - offset, 360.f);
     if (path < 0) path += 360.f;
-    c[CL_timeOfDay] = std::clamp(hours(t), 0.f, 24.f);
-    c[CL_sunPath] = path;
+    hours = std::clamp(clock(t), 0.f, 24.f);
 }
-inline bool IsTimeOfDayField(ClimateField f) { return f == CL_timeOfDay || f == CL_sunPath || f == CL_sunHeight; }
+inline void TimeOfDayFromSun(Climate &c) {
+    float hours = c[CL_timeOfDay], path = 0, height = c[CL_sunHeight];
+    DayArcFromAngles(c[CL_sunAzimuth], c[CL_sunElevation], hours, path, height);
+    c[CL_timeOfDay] = hours;
+    c[CL_sunPath] = path;
+    c[CL_sunHeight] = height;
+}
 // THE CLIMATE COLOURS a scene key animates as ONE colour (`env.<id>`), the way CONFIG edits each
 // with one colour bar: three consecutive climate fields from `red` on. A key holds 0-255 per
-// component, CONFIG's bar, where 255 is `scale` (the sun and moon bars run to 2, a brighter-than-
-// white tint). Three separate floats would key red without green and blend through odd hues.
+// component, CONFIG's bar, where 255 is `scale`. Three separate floats would key red without green
+// and blend through odd hues.
 struct ClimateColour { const char *id; ClimateField red; float scale; };
-static_assert(CL_sunColorB == CL_sunColorR + 2 && CL_moonColorB == CL_moonColorR + 2 &&
-              CL_groundFogColorB == CL_groundFogColorR + 2 && CL_groundFogShadeB == CL_groundFogShadeR + 2 &&
+static_assert(CL_groundFogColorB == CL_groundFogColorR + 2 && CL_groundFogShadeB == CL_groundFogShadeR + 2 &&
               CL_sandColorB == CL_sandColorR + 2,
               "a keyed climate colour is three consecutive fields");
-inline const std::array<ClimateColour, 5> &ClimateColours() {
-    static const std::array<ClimateColour, 5> list{{{"sunColor", CL_sunColorR, 2.f}, {"moonColor", CL_moonColorR, 2.f},
-        {"groundFogColor", CL_groundFogColorR, 1.f}, {"groundFogShadeColor", CL_groundFogShadeR, 1.f},
+inline const std::array<ClimateColour, 3> &ClimateColours() {
+    static const std::array<ClimateColour, 3> list{{{"groundFogColor", CL_groundFogColorR, 1.f}, {"groundFogShadeColor", CL_groundFogShadeR, 1.f},
         {"sandColor", CL_sandColorR, 1.f}}};
     return list;
 }
@@ -581,30 +602,25 @@ inline float ClimateKeyPower(const Climate &c) {
     return ClimateMoonKey(c) ? ClimateMoonPower(c) : (std::max)(c[CL_sunPower], 0.f) * ClimateTrueSunVisibility(c);
 }
 // Whether anything this frame samples the world sun shadow map, from the effective climate.
-// `lighting` is the frame's owned lighting: a captured frame hands Lighting to the native relight
-// path and zeroes CL_relighting first. `receivers` covers placed props and the cascade debug view.
-// The height fog asks only while its Light shafts switch is on: the shafts ARE the sun's shadow
-// through it. The ground fog asks while its own Shadows slider is above 0. The climate sun starts as
-// the map's own light_environment, so both fall where the map's sunlight does without the Sky or
-// Lighting card.
+// `lighting` is the frame's owned lighting (the native-material proof). `receivers` covers placed
+// props and the cascade debug view. The height fog asks only while its Light shafts switch is on:
+// the shafts ARE the sun's shadow through it. The ground fog asks while its own Shadows slider is
+// above 0. The climate sun is the map's own light_environment, so both fall where the map's
+// sunlight does.
 inline bool ClimateSamplesSunShadow(const Climate &c, bool lighting, bool receivers) {
     if (c[CL_enabled] <= 0 || c[CL_contactShadows] <= 0)
         return false;
     if (ClimateMoonKey(c) ? ClimateMoonPower(c) <= 0 : (c[CL_sunElevation] < 0 || c[CL_sunPower] <= 0))
         return false;
-    const bool lit = lighting || c[CL_relighting] > 0;
-    return receivers || lit || c[CL_worldGi] > 0 || c[CL_clouds] > 0 ||
-           c[CL_snow] > 0 || c[CL_sand] > 0 || c[CL_tumbleweeds] > 0 || c[CL_wet] > 0 || c[CL_puddles] > 0 ||
+    return receivers || lighting || c[CL_snow] > 0 || c[CL_sand] > 0 || c[CL_tumbleweeds] > 0 || c[CL_wet] > 0 || c[CL_puddles] > 0 ||
            (c[CL_fogDensity] > 0 && c[CL_lightShafts] > 0) || (c[CL_groundFog] > 0 && c[CL_groundFogShadows] > 0);
 }
-// The passes a restart switches off, with the value that means off: sky, lighting, fog and
-// weather. Each is restored by a card switch that reads `held` (Sky and Fog through envPassPill,
-// Weather through its own switch) or is a plain 0/1 switch. The grade (bloom, saturation, ...) is
-// left alone: it costs nothing to keep and no switch could restore a held grade value.
-inline const std::array<std::pair<ClimateField, float>, 13> &RestoredPassNeutrals() {
-    static const std::array<std::pair<ClimateField, float>, 13> list{{
-        {CL_sky, 0.f}, {CL_clouds, 0.f}, {CL_storm, 0.f}, {CL_relighting, 0.f}, {CL_worldGi, 0.f},
-        {CL_bakedSuppressed, 0.f}, {CL_fogDensity, 0.f}, {CL_groundFog, 0.f}, {CL_snow, 0.f}, {CL_wet, 0.f},
+// The passes a restart switches off, with the value that means off: fog and weather. Each is
+// restored by a card switch that reads `held`. The grade (bloom, saturation, ...) is left alone: it
+// costs nothing to keep and no switch could restore a held grade value.
+inline const std::array<std::pair<ClimateField, float>, 8> &RestoredPassNeutrals() {
+    static const std::array<std::pair<ClimateField, float>, 8> list{{
+        {CL_storm, 0.f}, {CL_fogDensity, 0.f}, {CL_groundFog, 0.f}, {CL_snow, 0.f}, {CL_wet, 0.f},
         {CL_puddles, 0.f}, {CL_sand, 0.f}, {CL_tumbleweeds, 0.f}}};
     return list;
 }
@@ -645,16 +661,6 @@ inline float UnlitOverlayScale(float sunElevation, float ambient) {
     float t = std::clamp((sunElevation - (-10.f)) / span, 0.f, 1.f);
     t = t * t * (3.f - 2.f * t);
     return BakedDaylightScale(sunElevation, ambient) * (.55f + .45f * t);
-}
-inline void CoupleSunToLighting(Climate &c, ClimateField changed) {
-    if (changed != CL_sunAzimuth && changed != CL_sunElevation && changed != CL_sunPower &&
-        changed != CL_sunColorR && changed != CL_sunColorG && changed != CL_sunColorB &&
-        changed != CL_timeOfDay && changed != CL_sunPath && changed != CL_sunHeight)
-        return;
-    c[CL_enabled] = 1;
-    c[CL_sky] = 1;
-    c[CL_relighting] = 1;
-    // Zero flattening is an authored value; sun edits must preserve material contrast.
 }
 inline float SnowSlope(float up) {
     float t = std::clamp((up - .35f) / .5f, 0.f, 1.f);

@@ -44,14 +44,16 @@ float ShadowDepth(int2 q,int slice,bool sun,bool nearSun,bool closeSun,bool deta
     float environment=1;
     [branch]if((sun?viewmodelShadowInfo.x:viewmodelShadowInfo.y)>.5)
         environment=sun?viewmodelSunShadowTexture.Load(int4(q,detailSun?3:closeSun?2:nearSun?1:0,0)):viewmodelLocalShadowTexture.Load(int4(q,slice,0));
+    float res=environment;
     [branch]if(viewmodel){
-        if(sun&&closeSun&&viewmodelShadowInfo.z>.5)environment=min(environment,viewmodelSelfShadowTexture.Load(int3(q,0)));
-        return environment;
+        if(sun&&closeSun&&viewmodelShadowInfo.z>.5)res=min(environment,viewmodelSelfShadowTexture.Load(int3(q,0)));
+    }else{
+        float actors=detailSun?detailSunShadowTexture.Load(int3(q,0)):closeSun?closeSunShadowTexture.Load(int3(q,0)):nearSun?nearSunShadowTexture.Load(int3(q,0)):sun?sunShadowTexture.Load(int3(q,0)):localShadowTexture.Load(int4(q,slice,0));
+        // Unsplit frames keep the complete scene in the normal maps. In split
+        // frames the nearest blocker from either layer is the same world shadow.
+        res=min(environment,actors);
     }
-    float actors=detailSun?detailSunShadowTexture.Load(int3(q,0)):closeSun?closeSunShadowTexture.Load(int3(q,0)):nearSun?nearSunShadowTexture.Load(int3(q,0)):sun?sunShadowTexture.Load(int3(q,0)):localShadowTexture.Load(int4(q,slice,0));
-    // Unsplit frames keep the complete scene in the normal maps. In split
-    // frames the nearest blocker from either layer is the same world shadow.
-    return min(environment,actors);
+    return res;
 }
 // THE SKY MAP. One depth map looks straight down on the playable map (a few units per texel) and
 // answers "is the sky open straight above this point". Twelve bilinear comparisons over a small
@@ -72,41 +74,47 @@ float ShelterCompare(float2 texel,float z,int resolution){
 // clearance-scaled penumbra disc. FAILS OPEN when shelterInfo.x <= 0.
 float SkyOpenEx(float3 world,float slope,out float roofClearance){
     roofClearance=0;
-    if(shelterInfo.x<=0)return 1;
-    float radius=max(shelterInfo.w,1);
-    world.z+=shelterInfo.z+min(slope,2)*radius*shelterDirection.w;
-    float4 clip=mul(shelterMatrix,float4(world,1));
-    float3 ndc=clip.xyz/clip.w;float2 uv=ndc.xy*float2(.5,-.5)+.5;
-    if(any(uv<0)||any(uv>1)||ndc.z<0)return 1;
-    float resolution=max(shelterInfo.y,1.);
-    float rFast=max(radius*2.4,2.5)/resolution;
-    float c0=ShelterCompareUv(uv,ndc.z);
-    float fast=c0
-        +ShelterCompareUv(uv+float2( rFast, rFast),ndc.z)
-        +ShelterCompareUv(uv+float2(-rFast, rFast),ndc.z)
-        +ShelterCompareUv(uv+float2( rFast,-rFast),ndc.z)
-        +ShelterCompareUv(uv+float2(-rFast,-rFast),ndc.z);
-    if(fast>=4.99)return 1;
-    int resI=(int)resolution;
-    float zPerDepth=1./max(abs(shelterMatrix[2].z),1e-6);
-    float rawD=shelterTexture.Load(int3(clamp(int2(uv*resolution),0,resI-1),0));
-    if(rawD<ndc.z)roofClearance=max(0.,(ndc.z-rawD)*zPerDepth)+shelterInfo.z;
-    if(fast<=.01)return 0;
-    // Fringe pixel on a roof eave or open-top gap edge: if centre was open, sample the nearest
-    // diagonal occluder depth so clearance-scaled penumbra softens smoothly on both sides of the edge.
-    if(roofClearance<=0){
-        float dMin=rawD;
-        dMin=min(dMin,shelterTexture.Load(int3(clamp(int2((uv+float2( rFast, rFast))*resolution),0,resI-1),0)));
-        dMin=min(dMin,shelterTexture.Load(int3(clamp(int2((uv+float2(-rFast, rFast))*resolution),0,resI-1),0)));
-        dMin=min(dMin,shelterTexture.Load(int3(clamp(int2((uv+float2( rFast,-rFast))*resolution),0,resI-1),0)));
-        dMin=min(dMin,shelterTexture.Load(int3(clamp(int2((uv+float2(-rFast,-rFast))*resolution),0,resI-1),0)));
-        if(dMin<ndc.z)roofClearance=max(0.,(ndc.z-dMin)*zPerDepth)+shelterInfo.z;
+    float res=1;
+    [branch]if(shelterInfo.x>0){
+        float radius=max(shelterInfo.w,1);
+        world.z+=shelterInfo.z+min(slope,2)*radius*shelterDirection.w;
+        float4 clip=mul(shelterMatrix,float4(world,1));
+        float3 ndc=clip.xyz/clip.w;float2 uv=ndc.xy*float2(.5,-.5)+.5;
+        [branch]if(all(uv>=0)&&all(uv<=1)&&ndc.z>=0){
+            float resolution=max(shelterInfo.y,1.);
+            float rFast=max(radius*2.4,2.5)/resolution;
+            float fast=ShelterCompareUv(uv,ndc.z)
+                +ShelterCompareUv(uv+float2( rFast, rFast),ndc.z)
+                +ShelterCompareUv(uv+float2(-rFast, rFast),ndc.z)
+                +ShelterCompareUv(uv+float2( rFast,-rFast),ndc.z)
+                +ShelterCompareUv(uv+float2(-rFast,-rFast),ndc.z);
+            [branch]if(fast<4.99){
+                int resI=(int)resolution;
+                float zPerDepth=1./max(abs(shelterMatrix[2].z),1e-6);
+                float rawD=shelterTexture.Load(int3(clamp(int2(uv*resolution),0,resI-1),0));
+                if(rawD<ndc.z)roofClearance=max(0.,(ndc.z-rawD)*zPerDepth)+shelterInfo.z;
+                res=0;
+                // Fringe pixel on a roof eave or open-top gap edge: if centre was open, sample the nearest
+                // diagonal occluder depth so clearance-scaled penumbra softens smoothly on both sides of the edge.
+                [branch]if(fast>.01){
+                    if(roofClearance<=0){
+                        float dMin=rawD;
+                        dMin=min(dMin,shelterTexture.Load(int3(clamp(int2((uv+float2( rFast, rFast))*resolution),0,resI-1),0)));
+                        dMin=min(dMin,shelterTexture.Load(int3(clamp(int2((uv+float2(-rFast, rFast))*resolution),0,resI-1),0)));
+                        dMin=min(dMin,shelterTexture.Load(int3(clamp(int2((uv+float2( rFast,-rFast))*resolution),0,resI-1),0)));
+                        dMin=min(dMin,shelterTexture.Load(int3(clamp(int2((uv+float2(-rFast,-rFast))*resolution),0,resI-1),0)));
+                        if(dMin<ndc.z)roofClearance=max(0.,(ndc.z-dMin)*zPerDepth)+shelterInfo.z;
+                    }
+                    float rWorld=lerp(6.,22.,saturate((roofClearance-80.)/240.));
+                    float rUv=clamp(rWorld/max(shelterDirection.w,.25),radius,14.)/resolution;
+                    float lit=0;
+                    [loop]for(int i=0;i<12;++i)lit+=ShelterCompareUv(uv+kSoftTaps[i]*rUv,ndc.z);
+                    res=smoothstep(.24,.88,lit/12.);
+                }
+            }
+        }
     }
-    float rWorld=lerp(6.,22.,saturate((roofClearance-80.)/240.));
-    float rUv=clamp(rWorld/max(shelterDirection.w,.25),radius,14.)/resolution;
-    float lit=0;
-    [unroll]for(int i=0;i<12;++i)lit+=ShelterCompareUv(uv+kSoftTaps[i]*rUv,ndc.z);
-    return smoothstep(.24,.88,lit/12.);
+    return res;
 }
 float SkyOpen(float3 world,float slope){
     float clearance;
@@ -114,11 +122,27 @@ float SkyOpen(float3 world,float slope){
 }
 // One comparison against the sky map: is this point in the air under open sky.
 float SkyTap(float3 world){
-    if(shelterInfo.x<=0)return 1;
-    float4 clip=mul(shelterMatrix,float4(world,1));
-    float3 ndc=clip.xyz/clip.w;float2 uv=ndc.xy*float2(.5,-.5)+.5;
-    if(any(uv<0)||any(uv>1)||ndc.z<0)return 1;
-    return ShelterCompareUv(uv,ndc.z);
+    float res=1;
+    [branch]if(shelterInfo.x>0){
+        float4 clip=mul(shelterMatrix,float4(world,1));
+        float3 ndc=clip.xyz/clip.w;float2 uv=ndc.xy*float2(.5,-.5)+.5;
+        if(all(uv>=0)&&all(uv<=1)&&ndc.z>=0)res=ShelterCompareUv(uv,ndc.z);
+    }
+    return res;
+}
+// The world height of the highest map geometry at world.xy, from the sky map (world.z only has to lie
+// inside the map). -1e6 without a map or outside it.
+float SkyGroundHeight(float3 world){
+    float height=-1e6;
+    [branch]if(shelterInfo.x>0){
+        float4 clip=mul(shelterMatrix,float4(world,1));
+        float3 ndc=clip.xyz/clip.w;float2 uv=ndc.xy*float2(.5,-.5)+.5;
+        if(all(uv>=0)&&all(uv<1)){
+            float raw=shelterTexture.Load(int3(int2(uv*shelterInfo.y),0));
+            if(raw<.99999)height=world.z+(ndc.z-raw)/max(abs(shelterMatrix[2].z),1e-6);
+        }
+    }
+    return height;
 }
 // 2-slab RGBA8 cover volume (Width = 2*nx, Height = ny, Depth = nz) via hardware 3D trilinear
 // SampleLevel with slab-safe X clamping so Slab 0 and Slab 1 never bleed across their shared seam.
@@ -198,39 +222,54 @@ float3 WeatherCover(float3 world,float3 normal,float lee=1){
 float WetReach(float3 cover){return max(cover.x,smoothstep(.03,.3,cover.y));}
 )HLSL"
 R"HLSL(
-float CompareMapBias(float4 clip,int slice,bool sun,float bias,bool nearSun=false,bool closeSun=false,bool detailSun=false,bool viewmodel=false) {
-    if(viewmodel&&(sun?viewmodelShadowInfo.x:viewmodelShadowInfo.y)<.5)return 1;
-    if(clip.w<=0)return 1;
-    float3 ndc=clip.xyz/clip.w;
-    float2 uv=ndc.xy*float2(.5,-.5)+.5;
-    if(any(uv<0)||any(uv>1)||ndc.z<0||ndc.z>1)return 1;
+float CompareMapSoftware(float3 ndc,float2 uv,int slice,bool sun,float bias,bool nearSun,bool closeSun,bool detailSun,bool viewmodel) {
     int resolution=(int)(sun?shadowInfo.w:shadowInfo.z);
-    float2 texel=uv*resolution-.5;int2 base=(int2)floor(texel);float2 blend=frac(texel);float result=0;
-    [unroll]for(int y=0;y<2;++y)[unroll]for(int x=0;x<2;++x){
+    float2 texel=uv*resolution-.5;int2 base=(int2)floor(texel);float2 blend=frac(texel);
+    float result=0;
+    [loop]for(int tap=0;tap<4;++tap){
+        int x=tap&1,y=tap>>1;
         int2 q=clamp(base+int2(x,y),0,resolution-1);
         float d=ShadowDepth(q,slice,sun,nearSun,closeSun,detailSun,viewmodel);
         result+=(ndc.z<=d+bias?1:0)*(x?blend.x:1-blend.x)*(y?blend.y:1-blend.y);
     }
     return result;
 }
+float CompareMapBias(float4 clip,int slice,bool sun,float bias,bool nearSun=false,bool closeSun=false,bool detailSun=false,bool viewmodel=false) {
+    float result=1;
+    bool vmSkip=viewmodel&&(sun?viewmodelShadowInfo.x:viewmodelShadowInfo.y)<.5;
+    float3 ndc=clip.xyz/(clip.w>0?clip.w:1);
+    float2 uv=ndc.xy*float2(.5,-.5)+.5;
+    bool inside=!vmSkip&&clip.w>0&&all(uv>=0)&&all(uv<=1)&&ndc.z>=0&&ndc.z<=1;
+    [branch]if(inside){
+#ifdef DEPTH_MS
+        // EnvironmentShaders passes bind s11 (shelterCmpSampler, LESS_EQUAL CLAMP); use hardware
+        // bilinear PCF on unsplit frames and fall back to the 4-tap software loop only for split viewmodels.
+        [branch]if(!viewmodel&&(sun?viewmodelShadowInfo.x:viewmodelShadowInfo.y)<=.5){
+            float cmp=ndc.z-bias;
+            if(!sun)result=localShadowTexture.SampleCmpLevelZero(shelterCmpSampler,float3(uv,slice),cmp);
+            else if(detailSun)result=detailSunShadowTexture.SampleCmpLevelZero(shelterCmpSampler,uv,cmp);
+            else if(closeSun)result=closeSunShadowTexture.SampleCmpLevelZero(shelterCmpSampler,uv,cmp);
+            else if(nearSun)result=nearSunShadowTexture.SampleCmpLevelZero(shelterCmpSampler,uv,cmp);
+            else result=sunShadowTexture.SampleCmpLevelZero(shelterCmpSampler,uv,cmp);
+        }else{
+            result=CompareMapSoftware(ndc,uv,slice,sun,bias,nearSun,closeSun,detailSun,viewmodel);
+        }
+#else
+        result=CompareMapSoftware(ndc,uv,slice,sun,bias,nearSun,closeSun,detailSun,viewmodel);
+#endif
+    }
+    return result;
+}
 float CompareMap(float4 clip,int slice,bool sun,bool viewmodel=false) { return CompareMapBias(clip,slice,sun,.000005,false,false,false,viewmodel); }
 float WorldSunShadow(float3 p) {
-    if(shadowInfo.x<.5)return 1;
-    return CompareMap(mul(sunShadowMatrix,float4(p,1)),0,true);
+    float res=1;
+    [branch]if(shadowInfo.x>=.5)res=CompareMap(mul(sunShadowMatrix,float4(p,1)),0,true);
+    return res;
 }
 // Hardware 2x2 PCF comparison for unsplit sun cascades in surface/coating shaders (where s11 is
-// bound). Split viewmodel frames fall back to CompareMapBias to preserve exact min(env, actors).
+// bound). Split viewmodel frames fall back to the 4-tap software loop to preserve exact min(env, actors).
 float CompareSunFast(float4 clip,float bias,bool nearSun,bool closeSun,bool detailSun,bool viewmodel){
-    if(viewmodel||viewmodelShadowInfo.x>.5)
-        return CompareMapBias(clip,0,true,bias,nearSun,closeSun,detailSun,viewmodel);
-    if(clip.w<=0)return 1;
-    float3 ndc=clip.xyz/clip.w;float2 uv=ndc.xy*float2(.5,-.5)+.5;
-    if(any(uv<0)||any(uv>1)||ndc.z<0||ndc.z>1)return 1;
-    float cmp=ndc.z-bias;
-    if(detailSun)return detailSunShadowTexture.SampleCmpLevelZero(shelterCmpSampler,uv,cmp);
-    if(closeSun)return closeSunShadowTexture.SampleCmpLevelZero(shelterCmpSampler,uv,cmp);
-    if(nearSun)return nearSunShadowTexture.SampleCmpLevelZero(shelterCmpSampler,uv,cmp);
-    return sunShadowTexture.SampleCmpLevelZero(shelterCmpSampler,uv,cmp);
+    return CompareMapBias(clip,0,true,bias,nearSun,closeSun,detailSun,viewmodel);
 }
 // Surface receivers use a compact filtered comparison with a slope-scaled depth allowance.
 // Fog and GI deliberately keep the full-map lookup so their cached radiance is camera-independent.
@@ -265,10 +304,9 @@ float SurfaceSunShadow(float3 p,float3 n,float4x4 lightProjection,bool nearSun,b
     return lit/taps;
 }
 float SunRegionWeight(float3 p,float4x4 projection,float available,float start) {
-    if(available<.5)return 0;
     float3 clip=mul(projection,float4(p,1)).xyz;
-    if(clip.z<0||clip.z>1)return 0;
-    return 1-smoothstep(start,.98,max(abs(clip.x),abs(clip.y)));
+    bool ok=available>=.5&&clip.z>=0&&clip.z<=1;
+    return ok?1-smoothstep(start,.98,max(abs(clip.x),abs(clip.y))):0;
 }
 // Which cascade a point's shadow lookup lands in, and whether one covers it at all. Returns the
 // finest tier that claims the point: 1 close, 2 detail, 3 middle, 4 outer, 0 none. A 0 is the
@@ -286,24 +324,24 @@ int SunCascadeAt(float3 p) {
     return max(abs(clip.x),abs(clip.y))<=1?4:0;
 }
 float WorldSunShadowSoft(float3 p,float3 n,bool viewmodel=false) {
-    if(shadowInfo.x<.5)return 1;
-    // Select finest first. Only blend two adjacent levels at a boundary; don't sample
-    // every wider map for the common interior case. The bridge avoids a 16:1 detail cliff.
-    float closeWeight=SunRegionWeight(p,closeSunShadowMatrix,closeSunShadowInfo.x,.8);
-    float closeVisibility=1;
-    if(closeWeight>0)closeVisibility=SurfaceSunShadow(p,n,closeSunShadowMatrix,true,true,false,viewmodel);
-    if(closeWeight>=1)return closeVisibility;
-    float detailWeight=SunRegionWeight(p,detailSunShadowMatrix,detailSunShadowInfo.x,.75);
-    float detailVisibility=1;
-    if(detailWeight>0)detailVisibility=SurfaceSunShadow(p,n,detailSunShadowMatrix,true,false,true,viewmodel);
-    if(detailWeight>=1)return lerp(detailVisibility,closeVisibility,closeWeight);
-    float weight=SunRegionWeight(p,nearSunShadowMatrix,nearSunShadowInfo.x,.85);
-    float visibility=1;
-    if(weight>0)visibility=SurfaceSunShadow(p,n,nearSunShadowMatrix,true,false,false,viewmodel);
-    if(weight<1)visibility=lerp(SurfaceSunShadow(p,n,sunShadowMatrix,false,false,false,viewmodel),visibility,weight);
-    visibility=lerp(visibility,detailVisibility,detailWeight);
-    visibility=lerp(visibility,closeVisibility,closeWeight);
-    return visibility;
+    float accum=1;
+    [branch]if(shadowInfo.x>=.5){
+        // Select finest first. Only blend two adjacent levels at a boundary; don't sample
+        // every wider map for the common interior case. The bridge avoids a 16:1 detail cliff.
+        accum=0;
+        float rem=1;
+        [loop]for(int c=0;c<4;++c){
+            float4x4 m=c==0?closeSunShadowMatrix:c==1?detailSunShadowMatrix:c==2?nearSunShadowMatrix:sunShadowMatrix;
+            float w=c==3?1:SunRegionWeight(p,m,c==0?closeSunShadowInfo.x:c==1?detailSunShadowInfo.x:nearSunShadowInfo.x,c==0?.8:c==1?.75:.85);
+            [branch]if(w>0){
+                float vis=SurfaceSunShadow(p,n,m,c<3,c==0,c==1,viewmodel);
+                accum+=rem*w*vis;
+                rem*=1-w;
+                if(rem<=0)break;
+            }
+        }
+    }
+    return accum;
 }
 // THE CHEAP SUN LOOKUP for coatings: the finest cascade that covers the point, one bilinear
 // comparison, no disc filter and no cross-cascade blend. The soft version is up to ~96 loads and the
@@ -326,45 +364,58 @@ float WorldSunShadowQuick(float3 p,float3 n,bool viewmodel=false) {
 }
 // Fixed light-space disk taps: no screen-space noise or camera-dependent history.
 float SoftLocalShadow(float4 clip,int slice,float sourceRadius,float range,bool viewmodel=false) {
-    if(viewmodel&&viewmodelShadowInfo.y<.5)return 1;
-    if(sourceRadius<=0)return CompareMap(clip,slice,false,viewmodel);
-    if(clip.w<=0)return 1;
-    float3 ndc=clip.xyz/clip.w;float2 uv=ndc.xy*float2(.5,-.5)+.5;
-    if(any(uv<0)||any(uv>1)||ndc.z<0||ndc.z>1)return 1;
-    float resolution=shadowInfo.z;
-    float4x4 m=localShadowMatrix[slice];
-    float projectionScale=length(m[0].xyz);
-    float searchRadius=clamp(sourceRadius*projectionScale*.5/max(clip.w,1),1/resolution,32/resolution);
-    float blockers=0,blockerDistance=0;
-    [loop]for(int j=0;j<16;++j){
-        float angle=j*2.39996323;float2 tap=float2(cos(angle),sin(angle))*sqrt((j+.5)/16.);
-        int2 q=clamp((int2)((uv+tap*searchRadius)*resolution),0,(int)resolution-1);
-        float d=ShadowDepth(q,slice,false,false,false,false,viewmodel);
-        if(d<ndc.z-.000005){blockerDistance+=range/max(.0001,range-d*(range-1));blockers+=1;}
+    float outVis=1;
+    float3 ndc=clip.xyz/(clip.w>0?clip.w:1);float2 uv=ndc.xy*float2(.5,-.5)+.5;
+    bool valid=!(viewmodel&&viewmodelShadowInfo.y<.5)&&clip.w>0&&all(uv>=0)&&all(uv<=1)&&ndc.z>=0&&ndc.z<=1;
+    [branch]if(valid){
+        int taps=1;float radius=0;bool doFilter=true;
+        [branch]if(sourceRadius>0){
+            float resolution=shadowInfo.z;
+            float4x4 m=localShadowMatrix[slice];
+            float projectionScale=length(m[0].xyz);
+            float searchRadius=clamp(sourceRadius*projectionScale*.5/max(clip.w,1),1/resolution,32/resolution);
+            float blockers=0,blockerDistance=0;
+            [loop]for(int j=0;j<16;++j){
+                float angle=j*2.39996323;float2 tap=float2(cos(angle),sin(angle))*sqrt((j+.5)/16.);
+                int2 q=clamp((int2)((uv+tap*searchRadius)*resolution),0,(int)resolution-1);
+                float d=ShadowDepth(q,slice,false,false,false,false,viewmodel);
+                bool hit=d<ndc.z-.000005;
+                blockerDistance+=hit?range/max(.0001,range-d*(range-1)):0;
+                blockers+=hit?1:0;
+            }
+            if(blockers>0){
+                blockerDistance/=blockers;
+                float penumbra=sourceRadius*max(0,clip.w-blockerDistance)/max(blockerDistance,1);
+                radius=clamp(penumbra*projectionScale*.5/max(clip.w,1),.5/resolution,32/resolution);
+                taps=16;
+            }else doFilter=false;
+        }
+        [branch]if(doFilter){
+            float visibility=0;
+            [loop]for(int k=0;k<taps;++k){
+                float angle=k*2.39996323;float2 tap=float2(cos(angle),sin(angle))*sqrt((k+.5)/16.);
+                float4 shifted=clip;shifted.xy+=tap*radius*float2(2,-2)*clip.w;
+                visibility+=CompareMap(shifted,slice,false,viewmodel);
+            }
+            outVis=visibility/taps;
+        }
     }
-    if(blockers==0)return 1;
-    blockerDistance/=blockers;
-    float penumbra=sourceRadius*max(0,clip.w-blockerDistance)/max(blockerDistance,1);
-    float radius=clamp(penumbra*projectionScale*.5/max(clip.w,1),.5/resolution,32/resolution);
-    float visibility=0;
-    [loop]for(int k=0;k<16;++k){
-        float angle=k*2.39996323;float2 tap=float2(cos(angle),sin(angle))*sqrt((k+.5)/16.);
-        float4 shifted=clip;shifted.xy+=tap*radius*float2(2,-2)*clip.w;
-        visibility+=CompareMap(shifted,slice,false,viewmodel);
-    }
-    return visibility/16;
+    return outVis;
 }
 float WorldLightShadowSample(int light,float3 p,int sample,bool viewmodel=false) {
-    if(shadowInfo.z<1)return 1;
-    int slice=(int)lightShadowInfo[light].x;if(slice<0)return 1;
-    float3 delta=p-StudioPosition(light,sample);
-    p-=normalize(delta+float3(1e-8,0,0))*shadowInfo.y;
-    if(lightShadowInfo[light].y>1.5)slice+=sample;
-    else if(lightShadowInfo[light].y>.5){
-        float3 a=abs(delta);
-        slice+=a.x>=a.y&&a.x>=a.z?(delta.x>=0?0:1):a.y>=a.z?(delta.y>=0?2:3):(delta.z>=0?4:5);
+    float res=1;
+    int slice=(int)lightShadowInfo[light].x;
+    [branch]if(shadowInfo.z>=1&&slice>=0){
+        float3 delta=p-StudioPosition(light,sample);
+        p-=normalize(delta+float3(1e-8,0,0))*shadowInfo.y;
+        if(lightShadowInfo[light].y>1.5)slice+=sample;
+        else if(lightShadowInfo[light].y>.5){
+            float3 a=abs(delta);
+            slice+=a.x>=a.y&&a.x>=a.z?(delta.x>=0?0:1):a.y>=a.z?(delta.y>=0?2:3):(delta.z>=0?4:5);
+        }
+        res=SoftLocalShadow(mul(localShadowMatrix[slice],float4(p,1)),slice,lightShadowInfo[light].z,lightShadowInfo[light].w,viewmodel);
     }
-    return SoftLocalShadow(mul(localShadowMatrix[slice],float4(p,1)),slice,lightShadowInfo[light].z,lightShadowInfo[light].w,viewmodel);
+    return res;
 }
 float WorldLightShadow(int light,float3 p,bool viewmodel=false) {
     float visibility=0;int count=StudioSamples(light);

@@ -48,17 +48,16 @@ const std::vector<GroupDef>& Catalog() {
 		{ "environment.looks", "Looks", 1, {
 			{ "env.exposure", "Exposure", true, 0, 8, 1 }, { "env.saturation", "Saturation", true, 0, 2, 1 }, { "env.contrast", "Contrast", true, 0, 2, 1 },
 			{ "env.tint", "Scene tint", true, 0, 255, 255, Kind::Colour }, { "env.bloom", "Bloom", true }, { "env.bloomThreshold", "Bloom threshold", false },
-			{ "env.vignette", "Vignette", true }, { "env.grain", "Film grain", true }, { "env.chromatic", "Chromatic shift", true } } },
-		{ "environment.sky", "Sky", 1, {
-			{ "env.sky", "Procedural sky", true, 0, 1, 1, Kind::Toggle }, { "env.timeOfDay", "Time of day", true, 0, 24, 12 }, { "env.sunAzimuth", "Sun azimuth", true, -180, 180, 40, Kind::Angle },
-			{ "env.sunElevation", "Sun elevation", true, -90, 90, 35, Kind::Angle }, { "env.sunPower", "Sun brightness", true, 0, 20, 4 }, { "env.haze", "Horizon haze", true },
-			{ "env.stars", "Stars at night", true }, { "env.sunColor", "Sun colour", true, 0, 255, 240, Kind::Colour }, { "env.moon", "Moon brightness", true },
-			{ "env.moonPhase", "Moon phase", true }, { "env.clouds", "Clouds", true, 0, 1, 1, Kind::Toggle }, { "env.coverage", "Cloud coverage", true },
-			{ "env.cloudDepth", "Cloud layer depth", false }, { "env.cloudScale", "Cloud detail scale", false } } },
-		{ "environment.lighting", "Lighting", 1, {
-			{ "env.enabled", "Environment on", false, 0, 1, 1, Kind::Toggle }, { "env.mapLightPower", "Map light power", true }, { "env.ambient", "Ambient light", true },
-			{ "env.playerFill", "Player fill", true }, { "env.bounce", "Bounce intensity", true }, { "env.shadowSoftness", "Shadow softness", true },
-			{ "env.sunRelight", "Surface sunlight", false }, { "env.bakedFill", "Unbaked fill", false } } },
+			{ "env.vignette", "Vignette", true }, { "env.grain", "Film grain", true }, { "env.chromatic", "Chromatic shift", true },
+			{ "env.enabled", "Environment on", false, 0, 1, 1, Kind::Toggle } } },
+		{ "environment.raytracing", "Ray Tracing", 1, {
+			{ "rt.time", "Time of day", true, 0, 24, 15 }, { "rt.sun_path", "Sun direction", true, 0, 360, 68, Kind::Angle },
+			{ "rt.sun_power", "Sun brightness", true, 0, 8, 1 }, { "rt.sun_angle", "Sun size", true, 0, 5, 1.15 },
+			{ "rt.sun_color", "Sun color", true, 0, 255, 255, Kind::Colour }, { "rt.sky_haze", "Horizon haze", true, 0, 2, 0.5 },
+			{ "rt.sky_clouds", "Cloud coverage", true, 0, 1, 0.52 }, { "rt.sky_storm", "Storm darkness", true, 0, 1, 0.15 },
+			{ "rt.stars", "Stars", true, 0, 1, 0.6 }, { "rt.moon", "Moon brightness", true, 0, 4, 1 }, { "rt.moon_phase", "Moon phase", true },
+			{ "rt.gi_bounce", "GI bounce intensity", true, 0, 4, 1 }, { "rt.map_lights", "Map light power", true, 0, 8, 1 },
+			{ "rt.shadow_softness", "Shadow softness", true, 0, 4, 1 }, { "rt.exposure_bias", "Exposure bias", true, -6, 6, 0 } } },
 		{ "environment.fog", "Fog", 1, {
 			{ "env.fogDensity", "Fog density", true }, { "env.fogColor", "Fog colour", true, 0, 255, 170, Kind::Colour }, { "env.fogStart", "Fog start distance", true, 0, 5000, 300 },
 			{ "env.fogHeight", "Fog height", true }, { "env.lightShafts", "Light shafts", true }, { "env.groundFog", "Ground fog density", true },
@@ -266,7 +265,7 @@ void InitSceneKeys(Model& m) {
 		}
 	};
 	keyed("env.exposure", { { 41500, 1.0 }, { 42200, 2.4 }, { 43600, 0.7 } });
-	keyed("env.sunElevation", { { 40800, 12.0 }, { kTick, 35.0 }, { 44400, 4.0 } });
+	keyed("rt.time", { { 40800, 7.0 }, { kTick, 12.0 }, { 44400, 17.5 } });
 	keyed("env.fogDensity", { { 43000, 0.35 } });
 	keyed("env.fogColor", { { 41800, 200.0 }, { 43300, 90.0 } });
 	keyed("env.weather.type", { { 42000, 0.0 }, { 42600, 1.0 } });
@@ -402,7 +401,7 @@ bool SimulateSceneKeys(Model& m, const std::string& line) {
 		}
 	} else if (op == "macro") {
 		Remember(s);
-		static const char* const ids[] = { "env.exposure", "env.sunElevation", "env.sunAzimuth", "env.fogDensity", "env.sunColor" };
+		static const char* const ids[] = { "env.exposure", "rt.time", "env.fogDensity", "rt.sun_color" };
 		for (const char* id : ids)
 			if (SM::Property* p = Find(s, id)) { p->on = true; PlayheadKeys(s, *p, now); }
 	} else if (op == "graph") {

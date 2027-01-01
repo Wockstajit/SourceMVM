@@ -69,9 +69,14 @@
 #include "Filmmaker/Environment/EnvironmentAnimatedCasters.h"
 #include "Filmmaker/Relight/RelightProbes.h"
 #include "Filmmaker/Relight/Relight.h"
+#include "Filmmaker/Relight/RelightLightEditor.h"
 #include "Filmmaker/Relight/RelightLightmap.h"
 #include "Filmmaker/Relight/RelightNativeCluster.h"
 #include "Filmmaker/Environment/EnvironmentNativeMaterial.h"
+#include "Filmmaker/Render/OwnShaderCreationScope.h"
+#include "Filmmaker/RtLighting/RtGBufferMath.h"
+#include "Filmmaker/RtLighting/RtLightingPipeline.h"
+#include <optional>
 #include "Filmmaker/Render/PostPassShared.h"
 #include "Filmmaker/Render/RenderPixelStateLayer.h" // lit draws keep their inputs bound across a run
 #include "Filmmaker/Render/RenderSceneCapture.h"
@@ -223,7 +228,6 @@ void NoteShaderCreated(long long engineTicks, long long hookTicks) {
 } // namespace
 namespace Filmmaker::Environment {
 bool BeginNativeMaterialDraw(ID3D11DeviceContext* ctx);
-bool BeginAnimatedCasterDraw(ID3D11DeviceContext* ctx, UINT count, UINT instances);
 }
 namespace {
 // The Lighting pipeline's per-draw decision, and the animated-caster capture decision, timed apart
@@ -251,9 +255,10 @@ bool TimedBeginNativeMaterialDraw(ID3D11DeviceContext* ctx) {
     QpcScope cost(g_hookCostAccum.drawBegin);
     return Filmmaker::Environment::BeginNativeMaterialDraw(ctx);
 }
-bool TimedBeginAnimatedCasterDraw(ID3D11DeviceContext* ctx, UINT count, UINT instances) {
+bool TimedBeginAnimatedCasterDraw(ID3D11DeviceContext* ctx, UINT count, UINT instances,
+                                 const Filmmaker::Environment::ViewmodelDrawRange* range) {
     QpcScope cost(g_hookCostAccum.drawCaster);
-    return Filmmaker::Environment::BeginAnimatedCasterDraw(ctx, count, instances);
+    return Filmmaker::Environment::BeginAnimatedCasterDraw(ctx, count, instances, range);
 }
 void HookCost_EndFrame() {
     const auto tick = GetTickCount64();
@@ -1546,6 +1551,7 @@ public:
                 size_t size;
                 void* so = LoadFromAcsShaderFileInMemory(L"afx_depth_vs_5_0.acs", ShaderCombo_afx_depth_vs_5_0::GetCombo(), size);
                 if (so) {
+                    Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
                     m_pDevice->CreateVertexShader(so, size, NULL, &m_VertexShader);
 
                     D3D11_INPUT_ELEMENT_DESC inputDesc[1] = {
@@ -1968,6 +1974,7 @@ public:
                             void* so = LoadFromAcsShaderFileInMemory(L"afx_depth_ps_5_0.acs", shaderCombo, size);
 
                             if (so) {
+                                Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
                                 m_pDevice->CreatePixelShader(so, size, NULL, &pPixelShader);
                             }
                             if (so) free(so);
@@ -2338,6 +2345,8 @@ struct ShaderCreateTiming {
 HRESULT STDMETHODCALLTYPE New_CreateVertexShader(ID3D11Device* This, const void* pBytecode,
     SIZE_T BytecodeLength, ID3D11ClassLinkage* pClassLinkage,
     ID3D11VertexShader** ppVertexShader) {
+    if (Filmmaker::Render::IsOwnShaderCreationActive())
+        return g_Old_CreateVertexShader(This, pBytecode, BytecodeLength, pClassLinkage, ppVertexShader);
     ShaderCreateTiming timing;
     const HRESULT result = g_Old_CreateVertexShader(This, pBytecode, BytecodeLength,
         pClassLinkage, ppVertexShader);
@@ -2351,6 +2360,7 @@ HRESULT STDMETHODCALLTYPE New_CreateVertexShader(ID3D11Device* This, const void*
             Filmmaker::Environment::NoteFoliageShader(*ppVertexShader, pBytecode, BytecodeLength);
             Filmmaker::Environment::NoteViewmodelShader(*ppVertexShader, pBytecode, BytecodeLength);
             Filmmaker::Environment::NoteAnimatedCasterShader(*ppVertexShader, pBytecode, BytecodeLength);
+            Filmmaker::RtLighting::RtLightingPipeline::Instance().NoteVertexShaderCreated(*ppVertexShader, nullptr);
         } catch (...) {}
     }
     return result;
@@ -2359,6 +2369,8 @@ HRESULT STDMETHODCALLTYPE New_CreateVertexShader(ID3D11Device* This, const void*
 HRESULT STDMETHODCALLTYPE New_CreatePixelShader(ID3D11Device* This, const void* pBytecode,
     SIZE_T BytecodeLength, ID3D11ClassLinkage* pClassLinkage,
     ID3D11PixelShader** ppPixelShader) {
+    if (Filmmaker::Render::IsOwnShaderCreationActive())
+        return g_Old_CreatePixelShader(This, pBytecode, BytecodeLength, pClassLinkage, ppPixelShader);
     ShaderCreateTiming timing;
     const HRESULT result = g_Old_CreatePixelShader(This, pBytecode, BytecodeLength,
         pClassLinkage, ppPixelShader);
@@ -2368,6 +2380,7 @@ HRESULT STDMETHODCALLTYPE New_CreatePixelShader(ID3D11Device* This, const void* 
             Filmmaker::Environment::NoteAnimatedCasterPixelShader(*ppPixelShader, pBytecode, BytecodeLength);
             Filmmaker::Environment::NoteNativeMaterialPixelShader(*ppPixelShader, pBytecode, BytecodeLength);
             Filmmaker::SmokeAppearance::NotePixelShader(*ppPixelShader, pBytecode, BytecodeLength);
+            Filmmaker::RtLighting::RtLightingPipeline::Instance().NotePixelShaderCreated(*ppPixelShader, pBytecode, BytecodeLength);
         } catch (...) {}
     }
     return result;
@@ -2377,6 +2390,8 @@ typedef HRESULT (STDMETHODCALLTYPE* CreateComputeShader_t)(ID3D11Device*, const 
 CreateComputeShader_t g_Old_CreateComputeShader = nullptr;
 HRESULT STDMETHODCALLTYPE New_CreateComputeShader(ID3D11Device* This, const void* code, SIZE_T bytes,
     ID3D11ClassLinkage* linkage, ID3D11ComputeShader** shader) {
+    if (Filmmaker::Render::IsOwnShaderCreationActive())
+        return g_Old_CreateComputeShader(This, code, bytes, linkage, shader);
     const HRESULT result = g_Old_CreateComputeShader(This, code, bytes, linkage, shader);
     if (SUCCEEDED(result) && shader && *shader) {
         try {
@@ -2387,6 +2402,8 @@ HRESULT STDMETHODCALLTYPE New_CreateComputeShader(ID3D11Device* This, const void
     }
     return result;
 }
+
+static void AfxRtResetBridgeState(bool deviceChanged, UINT newW, UINT newH);
 
 HRESULT STDMETHODCALLTYPE New_CreateRenderTargetView(  ID3D11Device * This,
             /* [annotation] */ 
@@ -2458,6 +2475,8 @@ HRESULT STDMETHODCALLTYPE New_CreateRenderTargetView(  ID3D11Device * This,
                         Filmmaker::Relight::EndLightmap();
                         Filmmaker::Relight::EndNativeCluster();
                         Filmmaker::Environment::EndDevice();
+                        Filmmaker::RtLighting::RtLightingPipeline::Instance().Shutdown();
+                        AfxRtResetBridgeState(true, 0u, 0u);
                         Filmmaker::CustomShadowAtlas_EndDevice();
                         Filmmaker::NativeUi_EndDevice();
                         ResetScopeCompositeTarget();
@@ -2512,6 +2531,7 @@ HRESULT STDMETHODCALLTYPE New_CreateRenderTargetView(  ID3D11Device * This,
                     AfxContactShadow::BeginDevice(This);
                     ResetScopeCompositeTarget();
                     ResetSmokeAbsorbance();
+                    AfxRtResetBridgeState(false, targetDesc.Width, targetDesc.Height);
                 }
             }
             pTexture->Release();
@@ -3564,6 +3584,718 @@ static void EnvironmentSmokeHandoff() {
     Filmmaker::Environment::SetSmokeAbsorbance(view, width, height);
 }
 
+// ============================================================================
+// SourceMVM DXR 1.1 Replacement Lighting Renderer Bridge (Phases 0..4)
+// Zero-cost when mirv_rt mode is off (single relaxed atomic check on hot hooks).
+// ============================================================================
+static std::atomic<bool> g_RtActive{false};
+static bool g_RtSyncARanThisPresent = false;
+static bool g_RtTonemapRanThisPresent = false;
+static bool g_RtTonemapInterceptedThisPresent = false;
+static ID3D11Texture2D* g_RtSyncASceneColor = nullptr;
+static ID3D11Texture2D* g_RtSyncASceneDepth = nullptr;
+static std::weak_ptr<const Filmmaker::Environment::OcclusionMesh> g_RtLoadedOcclusion;
+static Filmmaker::RtLighting::RtFloat4x4 g_RtPrevViewProj{};
+static Filmmaker::RtLighting::RtFloat4x4 g_RtPrevInvViewProj{};
+static Filmmaker::Environment::Vec3 g_RtPrevCameraPos{};
+static bool g_RtHasPrevViewProj = false;
+static Filmmaker::RtLighting::RtFloat4x4 g_RtCurrViewProj{};
+static Filmmaker::RtLighting::RtFloat4x4 g_RtCurrInvViewProj{};
+static Filmmaker::Environment::Vec3 g_RtCurrCameraPos{};
+static bool g_RtHasCurrViewProj = false;
+static uint32_t g_RtFrameIndex = 0;
+static double g_RtPrevRenderTime = 0.0;
+static bool g_RtHasPrevRenderTime = false;
+static std::chrono::steady_clock::time_point g_RtPrevWallClock{};
+static bool g_RtHasPrevWallClock = false;
+static UINT g_RtLastW = 0;
+static UINT g_RtLastH = 0;
+static UINT g_RtLastMsaa = 1u;
+static std::atomic<bool> g_RtResizePending{false};
+static std::atomic<UINT> g_RtPendingResizeW{0};
+static std::atomic<UINT> g_RtPendingResizeH{0};
+static float g_RtWorldBandMax = 0.95f;
+
+// Double-buffered zero-stall capture of CS2's separate-FOV viewmodel inverse projection
+// (`PerViewConstantBuffer_t::g_matProjectionToWorld` at byte offset 64, tagged on the VS by
+// `Environment::NoteViewmodelShader`). CS2 stores it column_major (`EnvironmentShaders.h:90`),
+// so we transpose it into a `row_major RtFloat4x4`. The readback arrives frames late, so it is kept
+// in the drawing camera's axes and turned by the current camera for `RtLightingFrameParams::vmInvViewProj`.
+static constexpr GUID kRtEnvViewmodelSlotTag = {0xd488e68a, 0xca19, 0x493b, {0x90, 0x0c, 0x8c, 0x8b, 0xdc, 0x39, 0x53, 0x13}};
+static ID3D11Buffer* g_RtVmReadback[2] = {nullptr, nullptr};
+static bool g_RtVmReadbackWritten[2] = {false, false};
+static Filmmaker::RtLighting::RtCameraBasis g_RtVmReadbackBasis[2]{};
+static int g_RtVmWriteSlot = 0;
+static bool g_RtVmCapturedThisPresent = false;
+static Filmmaker::RtLighting::RtFloat4x4 g_RtVmViewFromClip{};
+static Filmmaker::RtLighting::RtFloat4x4 g_RtPrevVmViewFromClip{};
+static bool g_RtHasVmInvViewProj = false;
+static bool g_RtHasPrevVmViewFromClip = false;
+static Filmmaker::RtLighting::RtWeaponPose g_RtPrevWeaponPose{};
+static bool g_RtVmPoseContinuous = false;
+static uint64_t g_RtPrevHeldWeapon = 0; // Frame::heldWeapon of that pose, 0 when there is none
+
+static void AfxRtReleaseVmReadbacks() {
+    for (int i = 0; i < 2; ++i) {
+        if (g_RtVmReadback[i]) { g_RtVmReadback[i]->Release(); g_RtVmReadback[i] = nullptr; }
+        g_RtVmReadbackWritten[i] = false;
+    }
+    g_RtVmCapturedThisPresent = false;
+    g_RtHasVmInvViewProj = false;
+    g_RtHasPrevVmViewFromClip = false;
+}
+
+// The camera axes of a frame: from its matrices, or from its angles when they cannot be inverted.
+static Filmmaker::RtLighting::RtCameraBasis AfxRtCameraBasis(const Filmmaker::Environment::Frame& f) {
+    using namespace Filmmaker::Environment;
+    const Matrix vp = f.hasWorldToClip ? f.worldToClip : ViewProjection(f.camera, f.angles, f.projection);
+    Matrix invVp{};
+    Vec3 fwd{}, right{}, up{};
+    bool basisOk = false;
+    if (Inverse(vp, invVp)) {
+        const Matrix invView = Multiply(invVp, f.projection);
+        const Vec3 eye = Transform(invView, {0.f, 0.f, 0.f});
+        right = Normalize(Transform(invView, {1.f, 0.f, 0.f}) - eye);
+        up = Normalize(Transform(invView, {0.f, 1.f, 0.f}) - eye);
+        fwd = Normalize(Transform(invView, {0.f, 0.f, -1.f}) - eye);
+        basisOk = Finite(right) && Finite(up) && Finite(fwd);
+    }
+    if (!basisOk) CameraBasis(f.angles, fwd, right, up);
+    return {{right.x, right.y, right.z}, {up.x, up.y, up.z}, {fwd.x, fwd.y, fwd.z}};
+}
+
+static void AfxRtObserveViewmodelMatrix(ID3D11DeviceContext* ctx) {
+    if (!ctx || g_RtVmCapturedThisPresent || ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+    D3D11_VIEWPORT vp{};
+    UINT vpCount = 1u;
+    ctx->RSGetViewports(&vpCount, &vp);
+    if (vpCount != 1u || vp.Width < 256.f || vp.Height < 256.f ||
+        vp.MinDepth != 0.f || std::fabs(vp.MaxDepth - 0.1f) > 1e-5f)
+        return;
+
+    ID3D11VertexShader* vs = nullptr;
+    ctx->VSGetShader(&vs, nullptr, nullptr);
+    if (!vs) return;
+    UINT slot = ~0u;
+    UINT slotSize = sizeof(slot);
+    const HRESULT hrTag = vs->GetPrivateData(kRtEnvViewmodelSlotTag, &slotSize, &slot);
+    vs->Release();
+    if (FAILED(hrTag) || slotSize != sizeof(slot) || slot >= 14u) return;
+
+    ID3D11Buffer* cb = nullptr;
+    ctx->VSGetConstantBuffers(slot, 1u, &cb);
+    if (!cb) return;
+    D3D11_BUFFER_DESC bd{};
+    cb->GetDesc(&bd);
+    if (bd.ByteWidth < 128u || bd.ByteWidth > 65536u) { cb->Release(); return; }
+
+    const int wi = g_RtVmWriteSlot & 1;
+    if (!g_RtVmReadback[wi]) {
+        ID3D11Device* dev = nullptr;
+        ctx->GetDevice(&dev);
+        if (dev) {
+            D3D11_BUFFER_DESC cpu{};
+            cpu.ByteWidth = 64u;
+            cpu.Usage = D3D11_USAGE_STAGING;
+            cpu.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            dev->CreateBuffer(&cpu, nullptr, &g_RtVmReadback[wi]);
+            dev->Release();
+        }
+    }
+    if (g_RtVmReadback[wi]) {
+        D3D11_BOX box{64u, 0u, 0u, 128u, 1u, 1u};
+        ctx->CopySubresourceRegion(g_RtVmReadback[wi], 0u, 0u, 0u, 0u, cb, 0u, &box);
+        g_RtVmReadbackBasis[wi] = AfxRtCameraBasis(g_EnvironmentFrame);
+        g_RtVmReadbackWritten[wi] = true;
+        g_RtVmCapturedThisPresent = true;
+        if (Filmmaker::MvmDebugLog_Active()) {
+            static ULONGLONG s_lastVmLog = 0;
+            const ULONGLONG now = GetTickCount64();
+            if (now - s_lastVmLog > 3000) {
+                s_lastVmLog = now;
+                Filmmaker::MvmDebugLog_LinefAlways("rt.viewmodel.capture",
+                    "captured=1 slot=%u syncADone=%d beforeUi=%d vp=%.0fx%.0f",
+                    slot, int(g_RtSyncARanThisPresent), int(g_BeforeUiFiredThisPresent), vp.Width, vp.Height);
+            }
+        }
+    }
+    cb->Release();
+}
+
+static void AfxRtPollViewmodelReadback(ID3D11DeviceContext* ctx) {
+    if (!ctx) return;
+    const int ri = (g_RtVmWriteSlot ^ 1) & 1;
+    if (!g_RtVmReadback[ri] || !g_RtVmReadbackWritten[ri]) return;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(ctx->Map(g_RtVmReadback[ri], 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped))) {
+        const float* raw = static_cast<const float*>(mapped.pData);
+        Filmmaker::RtLighting::RtFloat4x4 vmInv{};
+        bool ok = true;
+        // Transpose CS2 column_major g_matProjectionToWorld -> row_major RtFloat4x4.
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                const float v = raw[c * 4 + r];
+                if (!std::isfinite(v)) ok = false;
+                vmInv.m[r][c] = v;
+            }
+        }
+        ctx->Unmap(g_RtVmReadback[ri], 0u);
+        g_RtVmReadbackWritten[ri] = false;
+        if (ok && Filmmaker::RtLighting::RtViewmodelViewFromClip(vmInv, g_RtVmReadbackBasis[ri], g_RtVmViewFromClip))
+            g_RtHasVmInvViewProj = true;
+    }
+}
+
+static void AfxRtReleaseSyncATargets() {
+    if (g_RtSyncASceneColor) { g_RtSyncASceneColor->Release(); g_RtSyncASceneColor = nullptr; }
+    if (g_RtSyncASceneDepth) { g_RtSyncASceneDepth->Release(); g_RtSyncASceneDepth = nullptr; }
+}
+
+static void AfxRtResetBridgeState(bool deviceChanged, UINT newW, UINT newH) {
+    g_RtPendingResizeW.store(newW, std::memory_order_release);
+    g_RtPendingResizeH.store(newH, std::memory_order_release);
+    g_RtResizePending.store(true, std::memory_order_release);
+    AfxRtReleaseSyncATargets();
+    if (deviceChanged) {
+        g_RtLastW = 0;
+        g_RtLastH = 0;
+        g_RtLastMsaa = 1u;
+        g_RtHasPrevViewProj = false;
+        g_RtHasCurrViewProj = false;
+        g_RtHasPrevRenderTime = false;
+        g_RtHasPrevWallClock = false;
+        AfxRtReleaseVmReadbacks();
+        g_RtLoadedOcclusion.reset();
+        g_RtSyncARanThisPresent = false;
+        g_RtTonemapRanThisPresent = false;
+        g_RtTonemapInterceptedThisPresent = false;
+        return;
+    }
+    // Same-device window/settings resize: if we are on the D3D11 render thread, drain DX12
+    // and resize RT targets immediately so no stale shared handles survive across ResizeBuffers.
+    auto& pipe = Filmmaker::RtLighting::RtLightingPipeline::Instance();
+    if (pipe.IsInitialized() && newW > 0u && newH > 0u && g_RenderCommands.CurrentThreadIsRenderThread()) {
+        const bool wasOwn = g_bInOwnDraw;
+        g_bInOwnDraw = true;
+        pipe.OnResize(newW, newH);
+        g_bInOwnDraw = wasOwn;
+        g_RtLastW = newW;
+        g_RtLastH = newH;
+        g_RtHasPrevViewProj = false;
+        g_RtHasCurrViewProj = false;
+    } else {
+        g_RtLastW = 0;
+        g_RtLastH = 0;
+        g_RtLastMsaa = 1u;
+        g_RtHasPrevViewProj = false;
+        g_RtHasCurrViewProj = false;
+    }
+}
+
+static std::wstring AfxRtResolveShaderDir() {
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&AfxRtResolveShaderDir), &self) || !self)
+        return {};
+    wchar_t modulePath[32768];
+    const DWORD len = GetModuleFileNameW(self, modulePath, static_cast<DWORD>(std::size(modulePath)));
+    if (len == 0 || len >= std::size(modulePath)) return {};
+    std::wstring dir(modulePath, len);
+    const size_t slash = dir.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return {};
+    dir.resize(slash + 1);
+    dir += L"rt_shaders";
+    return dir;
+}
+
+static ID3D11Texture2D* AfxRtUnwrapTexture2D(ID3D11View* view) {
+    if (!view) return nullptr;
+    ID3D11Resource* res = nullptr;
+    view->GetResource(&res);
+    if (!res) return nullptr;
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))))
+        tex = nullptr;
+    res->Release();
+    return tex;
+}
+
+static void AfxRtEnsureInitializedAndBeginFrame(ID3D11Device* dev, ID3D11DeviceContext* ctx, const Filmmaker::Environment::Frame& f) {
+    if (!dev || !ctx) return;
+    auto& pipe = Filmmaker::RtLighting::RtLightingPipeline::Instance();
+    if (!pipe.IsActive()) {
+        // #283: Even when mode == Off, drain queued map unload / shader reload immediately on the
+        // render thread so old map BLAS/texture VRAM is released BEFORE CS2 loads the next map.
+        if (pipe.IsInitialized()) {
+            if (!f.occlusion) g_RtLoadedOcclusion.reset();
+            const bool wasOwnOff = g_bInOwnDraw;
+            g_bInOwnDraw = true;
+            Filmmaker::RtLighting::RtLightingFrameParams offParams{};
+            offParams.renderDims = {g_RtLastW > 0u ? g_RtLastW : 1920u, g_RtLastH > 0u ? g_RtLastH : 1080u, 0u, 0u};
+            pipe.OnBeginFrame(dev, ctx, offParams, 1u, 0u);
+            g_bInOwnDraw = wasOwnOff;
+        }
+        return;
+    }
+
+    const bool wasOwn = g_bInOwnDraw;
+    g_bInOwnDraw = true;
+    if (!pipe.IsInitialized()) {
+        const std::wstring shaderDir = AfxRtResolveShaderDir();
+        pipe.Initialize(dev, shaderDir.empty() ? nullptr : shaderDir.c_str());
+    }
+
+    const bool resizePending = g_RtResizePending.exchange(false, std::memory_order_acq_rel);
+    UINT w = 0, h = 0;
+    UINT msaaCount = 1u, msaaQuality = 0u;
+    // After a swapchain resize, g_pCurrentDepthStencilView may still hold the pre-resize DSV
+    // pointer until the first OMSetRenderTargets of the new frame; read swapchain dims instead.
+    if (!resizePending) {
+        if (ID3D11Texture2D* depthTex = AfxRtUnwrapTexture2D(g_pCurrentDepthStencilView)) {
+            D3D11_TEXTURE2D_DESC dd{};
+            depthTex->GetDesc(&dd);
+            if (dd.Width > 0 && dd.Height > 0) {
+                w = dd.Width;
+                h = dd.Height;
+            }
+            msaaCount = dd.SampleDesc.Count > 0 ? dd.SampleDesc.Count : 1u;
+            msaaQuality = dd.SampleDesc.Quality;
+            depthTex->Release();
+        }
+    } else {
+        g_RtHasPrevViewProj = false;
+    }
+    if ((w == 0 || h == 0) && g_pSwapChain) {
+        ID3D11Texture2D* back = nullptr;
+        if (SUCCEEDED(g_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back))) && back) {
+            D3D11_TEXTURE2D_DESC bd{};
+            back->GetDesc(&bd);
+            w = bd.Width;
+            h = bd.Height;
+            back->Release();
+        }
+    }
+    if (w == 0 || h == 0) {
+        const UINT pw = g_RtPendingResizeW.load(std::memory_order_acquire);
+        const UINT ph = g_RtPendingResizeH.load(std::memory_order_acquire);
+        w = pw > 0 ? pw : (g_ViewPort.Width > 0 ? UINT(g_ViewPort.Width) : 1920u);
+        h = ph > 0 ? ph : (g_ViewPort.Height > 0 ? UINT(g_ViewPort.Height) : 1080u);
+    }
+    if (resizePending || w != g_RtLastW || h != g_RtLastH || msaaCount != g_RtLastMsaa) {
+        pipe.OnResize(w, h);
+        g_RtLastW = w;
+        g_RtLastH = h;
+        g_RtLastMsaa = msaaCount;
+        g_RtHasPrevViewProj = false;
+    }
+
+    // #283: Do NOT call pipe.OnMapLoaded() directly here! RunMainThreadFrame already queues
+    // pendingOcclusionLoad so pipe.OnBeginFrame() drains pendingMapUnload FIRST and then calls
+    // OnMapLoaded() strictly ONCE (preventing a back-to-back double BLAS build on map switch!).
+    if (!f.occlusion) {
+        g_RtLoadedOcclusion.reset();
+        g_RtHasPrevViewProj = false;
+    } else if (g_RtLoadedOcclusion.lock().get() != f.occlusion.get()) {
+        g_RtLoadedOcclusion = f.occlusion;
+        g_RtHasPrevViewProj = false;
+    }
+
+    using namespace Filmmaker::Environment;
+    AfxRtPollViewmodelReadback(ctx);
+    Matrix vp = f.hasWorldToClip ? f.worldToClip : ViewProjection(f.camera, f.angles, f.projection);
+    Matrix invVp{};
+    const bool hasInv = Inverse(vp, invVp);
+    const bool reversed = Transform(f.projection, {0.f, 0.f, -10000000.f}).z < 0.5f;
+    const bool vpIsWorldBand = Filmmaker::IsWorldDepthBand(g_ViewPort.MinDepth, g_ViewPort.MaxDepth);
+    float minD = 0.f;
+    float maxD = vpIsWorldBand ? g_ViewPort.MaxDepth : ((g_worldBandMax > 0.f) ? g_worldBandMax : g_RtWorldBandMax);
+    if (maxD <= minD || maxD >= 0.9999f) { minD = 0.f; maxD = 0.95f; }
+
+    const Filmmaker::RtLighting::RtCameraBasis basis = AfxRtCameraBasis(f);
+    const Vec3 right{basis.right.x, basis.right.y, basis.right.z};
+    const Vec3 up{basis.up.x, basis.up.y, basis.up.z};
+    const Vec3 fwd{basis.forward.x, basis.forward.y, basis.forward.z};
+    float tanHalfFovY = 1.0f;
+    if (std::fabs(f.projection[5]) > 1e-4f)
+        tanHalfFovY = 1.0f / std::fabs(f.projection[5]);
+    const float aspect = (h > 0) ? (float(w) / float(h)) : (16.0f / 9.0f);
+
+    float dt = 1.0f / 60.0f;
+    if (g_RtHasPrevRenderTime) {
+        const double deltaT = f.time - g_RtPrevRenderTime;
+        if (std::fabs(deltaT) <= 1e-6) {
+            dt = 0.0f; // Demo paused: freezes sim dt and unlocks pausedStatic fast paths
+        } else if (deltaT > 0.0 && deltaT < 0.25) {
+            dt = float(deltaT);
+        }
+    }
+    g_RtPrevRenderTime = f.time;
+    g_RtHasPrevRenderTime = true;
+    const auto wallNow = std::chrono::steady_clock::now();
+    float realDt = 1.0f / 60.0f;
+    if (g_RtHasPrevWallClock) {
+        realDt = std::clamp(std::chrono::duration<float>(wallNow - g_RtPrevWallClock).count(), 1.0f / 240.0f, 0.25f);
+    }
+    g_RtPrevWallClock = wallNow;
+    g_RtHasPrevWallClock = true;
+
+    Filmmaker::RtLighting::RtLightingFrameParams p{};
+    std::memcpy(p.viewProj.m, vp.data(), sizeof(p.viewProj.m));
+    if (hasInv) std::memcpy(p.invViewProj.m, invVp.data(), sizeof(p.invViewProj.m));
+    if (g_RtHasPrevViewProj) {
+        p.prevViewProj = g_RtPrevViewProj;
+        p.prevInvViewProj = g_RtPrevInvViewProj;
+        p.prevCameraPosAndDt = {g_RtPrevCameraPos.x, g_RtPrevCameraPos.y, g_RtPrevCameraPos.z, dt};
+    } else {
+        p.prevViewProj = p.viewProj;
+        p.prevInvViewProj = p.invViewProj;
+        p.prevCameraPosAndDt = {f.camera.x, f.camera.y, f.camera.z, dt};
+    }
+    // The weapon's own movement in the camera since last frame: recoil, bob and sway.
+    Filmmaker::RtLighting::RtFloat4x4 prevVmViewFromClip = g_RtPrevVmViewFromClip;
+    if (f.heldWeapon != 0) {
+        const Vec3 fromEye = f.heldWeaponPos - f.camera;
+        const Filmmaker::RtLighting::RtWeaponPose pose = Filmmaker::RtLighting::RtWeaponPoseInView(
+            {fromEye.x, fromEye.y, fromEye.z}, f.heldWeaponQuat, basis);
+        const bool carried = g_RtPrevHeldWeapon == f.heldWeapon &&
+            Filmmaker::RtLighting::RtCarryWithWeapon(prevVmViewFromClip, g_RtPrevWeaponPose, pose);
+        if (Filmmaker::MvmDebugLog_Active()) {
+            static ULONGLONG s_lastPoseLog = 0;
+            const ULONGLONG now = GetTickCount64();
+            if (now - s_lastPoseLog >= 40) {
+                s_lastPoseLog = now;
+                Filmmaker::MvmDebugLog_LinefAlways("rt.viewmodel.pose",
+                    "frame=%u carried=%d yaw=%.2f view=(%.3f %.3f %.3f) moved=(%.4f %.4f %.4f) fwd=(%.4f %.4f %.4f)",
+                    g_RtFrameIndex, int(carried), f.angles.y, pose.pos[0], pose.pos[1], pose.pos[2],
+                    pose.pos[0] - g_RtPrevWeaponPose.pos[0], pose.pos[1] - g_RtPrevWeaponPose.pos[1],
+                    pose.pos[2] - g_RtPrevWeaponPose.pos[2], pose.axes[0][0], pose.axes[1][0], pose.axes[2][0]);
+            }
+        }
+        g_RtPrevWeaponPose = pose;
+    }
+    g_RtVmPoseContinuous = Filmmaker::RtLighting::RtSameViewmodelPoseStream(
+        g_RtPrevHeldWeapon, f.heldWeapon, g_RtHasPrevViewProj, g_RtHasPrevVmViewFromClip, g_RtHasVmInvViewProj);
+    g_RtPrevHeldWeapon = f.heldWeapon;
+    if (g_RtHasVmInvViewProj) {
+        p.vmInvViewProj =Filmmaker::RtLighting::RtViewmodelClipToWorld(g_RtVmViewFromClip, basis);
+        Matrix vmInvMat{};
+        std::memcpy(vmInvMat.data(), p.vmInvViewProj.m, sizeof(p.vmInvViewProj.m));
+        Matrix vmVpMat{};
+        if (Inverse(vmInvMat, vmVpMat)) {
+            Filmmaker::RtLighting::RtFloat4x4 currVmVp{};
+            std::memcpy(currVmVp.m, vmVpMat.data(), sizeof(currVmVp.m));
+            // The weapon is attached to the camera, so last frame's projection is turned by THIS frame's
+            // axes. With last frame's axes every camera turn would read as the weapon sliding across the
+            // screen, and the denoisers would blend the wrong pixels of it.
+            p.prevVmViewProj = currVmVp;
+            if (g_RtHasPrevVmViewFromClip) {
+                const Filmmaker::RtLighting::RtFloat4x4 prevInv =
+                    Filmmaker::RtLighting::RtViewmodelClipToWorld(prevVmViewFromClip, basis);
+                Matrix prevInvMat{};
+                std::memcpy(prevInvMat.data(), prevInv.m, sizeof(prevInv.m));
+                Matrix prevVpMat{};
+                if (Inverse(prevInvMat, prevVpMat))
+                    std::memcpy(p.prevVmViewProj.m, prevVpMat.data(), sizeof(p.prevVmViewProj.m));
+            }
+            g_RtPrevVmViewFromClip = g_RtVmViewFromClip;
+            g_RtHasPrevVmViewFromClip = true;
+        } else {
+            p.prevVmViewProj = p.prevViewProj;
+        }
+    } else {
+        p.vmInvViewProj = p.invViewProj;
+        p.prevVmViewProj = p.prevViewProj;
+    }
+    p.cameraPosAndTime = {f.camera.x, f.camera.y, f.camera.z, float(f.time)};
+    p.cameraForwardAndFov = {fwd.x, fwd.y, fwd.z, tanHalfFovY};
+    p.cameraRightAndAspect = {right.x, right.y, right.z, aspect};
+    p.cameraUpAndNear = {up.x, up.y, up.z, 7.0f};
+    p.depthParams = {minD, (std::max)(maxD - minD, 1e-4f), reversed ? 1.0f : 0.0f, 0.1f};
+    p.renderDims = {w, h, g_RtFrameIndex++, 0u};
+
+    const int passOrd = g_RenderCommands.RenderThread_PassOrdinal();
+    pipe.SetPassOrdinal(passOrd > 0 ? static_cast<uint32_t>(passOrd) : 0u);
+    pipe.SetWallClockDt(realDt);
+    pipe.OnBeginFrame(dev, ctx, p, msaaCount, msaaQuality);
+    if (passOrd <= 0) {
+        g_RtCurrViewProj = p.viewProj;
+        g_RtCurrInvViewProj = p.invViewProj;
+        g_RtCurrCameraPos = f.camera;
+        g_RtHasCurrViewProj = true;
+    }
+    g_bInOwnDraw = wasOwn;
+}
+
+static void AfxRtSnapshotSyncATargets() {
+    AfxRtReleaseSyncATargets();
+    g_RtSyncASceneColor = AfxRtUnwrapTexture2D(g_pCurrentRenderTargetView);
+    g_RtSyncASceneDepth = AfxRtUnwrapTexture2D(g_pCurrentDepthStencilView);
+}
+
+static void AfxRtRunSyncA(ID3D11DeviceContext* ctx) {
+    if (!ctx || g_RtSyncARanThisPresent || !g_RtActive.load(std::memory_order_relaxed)) return;
+    auto& pipe = Filmmaker::RtLighting::RtLightingPipeline::Instance();
+    if (!pipe.IsActive()) return;
+    // Prefer the full-res scene targets cached at BeforeMaybeDrawSmoke before MBOIT switches
+    // OM bindings to quarter-res scratch targets (#226), falling back to live bindings if unset.
+    ID3D11Texture2D* sceneColor = g_RtSyncASceneColor;
+    g_RtSyncASceneColor = nullptr;
+    if (!sceneColor) sceneColor = AfxRtUnwrapTexture2D(g_pCurrentRenderTargetView);
+    ID3D11Texture2D* sceneDepth = g_RtSyncASceneDepth;
+    g_RtSyncASceneDepth = nullptr;
+    if (!sceneDepth) sceneDepth = AfxRtUnwrapTexture2D(g_pCurrentDepthStencilView);
+    uint32_t usedW = 0, usedH = 0;
+    uint32_t depthW = 0, depthH = 0;
+    uint32_t depthMsaa = g_RtLastMsaa;
+    if (sceneDepth) {
+        D3D11_TEXTURE2D_DESC dd{};
+        sceneDepth->GetDesc(&dd);
+        depthW = dd.Width;
+        depthH = dd.Height;
+        depthMsaa = dd.SampleDesc.Count > 0 ? dd.SampleDesc.Count : 1u;
+        const uint32_t vpW = (Filmmaker::g_worldViewport.width > 0.f) ? uint32_t(Filmmaker::g_worldViewport.width + 0.5f) : dd.Width;
+        const uint32_t vpH = (Filmmaker::g_worldViewport.height > 0.f) ? uint32_t(Filmmaker::g_worldViewport.height + 0.5f) : dd.Height;
+        usedW = (vpW > 0u && vpW <= dd.Width) ? vpW : dd.Width;
+        usedH = (vpH > 0u && vpH <= dd.Height) ? vpH : dd.Height;
+    }
+    const bool wasOwn = g_bInOwnDraw;
+    g_bInOwnDraw = true;
+    // If CS2 changed internal scene depth resolution or MSAA sample count mid-frame (e.g.
+    // settings resolution switch, FSR render-scale toggle, or 1x <-> 4x MSAA change), drain
+    // & resize cleanly and skip Sync A on this 1 transition frame so G-Buffer/DX12 never see
+    // mismatched target dimensions or sample counts!
+    if (depthW > 0u && depthH > 0u && (depthW != g_RtLastW || depthH != g_RtLastH || depthMsaa != g_RtLastMsaa)) {
+        pipe.OnResize(depthW, depthH);
+        g_RtLastW = depthW;
+        g_RtLastH = depthH;
+        g_RtLastMsaa = depthMsaa;
+        g_RtHasPrevViewProj = false;
+        g_RtHasCurrViewProj = false;
+        g_bInOwnDraw = wasOwn;
+        g_RtSyncARanThisPresent = true;
+        if (sceneColor) sceneColor->Release();
+        if (sceneDepth) sceneDepth->Release();
+        return;
+    }
+    const bool nativeCompressedHdr = Filmmaker::RtLighting::IsNativePostCompressedHdr();
+    // Feed the visible hand, sleeve and weapon vertices straight into the D3D11 velocity
+    // pass. This runs before transfer to 12 and does not depend on any other player being visible.
+    Filmmaker::Environment::DynamicCasterStream currVm{}, prevVm{};
+    std::vector<Filmmaker::RtLighting::RtGBufferDynamicStream> motion;
+    if (g_RtVmPoseContinuous && g_RenderCommands.RenderThread_PassOrdinal() <= 0 &&
+        Filmmaker::Environment::ViewmodelMotionStreams(currVm, prevVm)) {
+        motion.push_back({currVm.buffer, prevVm.buffer, currVm.vertexCount, true});
+    }
+    if (Filmmaker::MvmDebugLog_Active()) {
+        static ULONGLONG lastVmMotionLog = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (now - lastVmMotionLog >= 1000) {
+            lastVmMotionLog = now;
+            Filmmaker::MvmDebugLog_Linef("rt.viewmodel.motion", "frame=%u continuous=%d pairedVertices=%u",
+                g_RtFrameIndex, int(g_RtVmPoseContinuous), currVm.vertexCount);
+        }
+    }
+    pipe.OnBeforeMaybeDrawSmoke(ctx, sceneColor, sceneDepth, nativeCompressedHdr, usedW, usedH, &motion, nullptr);
+    g_bInOwnDraw = wasOwn;
+    g_RtSyncARanThisPresent = true;
+    if (sceneColor) sceneColor->Release();
+    if (sceneDepth) sceneDepth->Release();
+}
+
+static bool AfxRtTryTonemapIntercept(ID3D11DeviceContext* ctx) {
+    if (!ctx || g_RtTonemapInterceptedThisPresent || !g_RtActive.load(std::memory_order_relaxed)) return false;
+    auto& pipe = Filmmaker::RtLighting::RtLightingPipeline::Instance();
+    if (!pipe.IsActive()) return false;
+    if (!g_RtSyncARanThisPresent) AfxRtRunSyncA(ctx);
+
+    // #414: CS2's shipped post_process.vfx_ps binds the resolved 1x Stage-D HDR scene at PS t12
+    // (EnvironmentNativeMaterial.cpp:916-924). Probe t12 first, falling back to t0 only if unset.
+    ID3D11ShaderResourceView* stageDSrv = nullptr;
+    ctx->PSGetShaderResources(12, 1, &stageDSrv);
+    ID3D11Texture2D* stageDHdr = AfxRtUnwrapTexture2D(stageDSrv);
+    if (stageDSrv) { stageDSrv->Release(); stageDSrv = nullptr; }
+    if (!stageDHdr) {
+        ctx->PSGetShaderResources(0, 1, &stageDSrv);
+        stageDHdr = AfxRtUnwrapTexture2D(stageDSrv);
+        if (stageDSrv) { stageDSrv->Release(); stageDSrv = nullptr; }
+    }
+
+    UINT sw = 0, sh = 0;
+    ID3D11ShaderResourceView* smokeAbsSrv = g_SmokeAbsorbance.Get(sw, sh);
+    ID3D11Texture2D* smokeAbs = AfxRtUnwrapTexture2D(smokeAbsSrv);
+
+    const bool wasOwn = g_bInOwnDraw;
+    g_bInOwnDraw = true;
+    const bool replaced = pipe.OnTonemapIntercept(ctx, stageDHdr, smokeAbs, smokeAbsSrv);
+    g_bInOwnDraw = wasOwn;
+    if (replaced) {
+        g_RtTonemapRanThisPresent = true;
+        g_RtTonemapInterceptedThisPresent = true;
+    } else if (pipe.EeveeInjectRanThisFrame()) {
+        g_RtTonemapInterceptedThisPresent = true;
+    }
+
+    if (stageDHdr) stageDHdr->Release();
+    if (smokeAbs) smokeAbs->Release();
+    return replaced;
+}
+
+// #208 / #364 / #366: Drive SourceMVM's existing Environment rain, untouched 2D sim GroundFog,
+// and non-RT HeightFog (when Eevee/Hybrid leaves RT Volumetrics off) cleanly on top of the
+// RT-rendered backbuffer before Panorama UI. Strips all legacy sky/relight/wetness/coatings
+// so the RT lighting, sky, froxels, and PBR wetness stay 100% untouched.
+static std::atomic<float> g_RtRequestedRainStrength{0.0f};
+void AfxRtSetRequestedRainStrength(float strength) {
+    if (!std::isfinite(strength)) strength = 0.0f;
+    g_RtRequestedRainStrength.store(std::clamp(strength, 0.0f, 1.0f), std::memory_order_relaxed);
+}
+
+static void AfxRenderRtExistingWeatherOverlay(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* target) {
+    if (!ctx || !target || !g_pCurrentDepthStencilView || !g_EnvironmentFrame.hasWorldToClip) return;
+    auto& rtPipe = Filmmaker::RtLighting::RtLightingPipeline::Instance();
+    if (!rtPipe.IsActive()) return;
+
+    using namespace Filmmaker::Environment;
+    const auto& srcCl = g_EnvironmentFrame.scene.climate;
+    const bool envEnabled = g_EnvironmentFrame.active && srcCl[CL_enabled] > 0.5f;
+    const bool useEngineRain = rtPipe.UseExistingEngineRain();
+    // DXR particles replaces only the rain: snow, ash, sand and the other weather types still come
+    // from the engine overlay.
+    const bool envHasWeather = g_EnvironmentFrame.active &&
+        g_EnvironmentFrame.scene.weather.type > 0 && g_EnvironmentFrame.scene.weather.count > 0 &&
+        (useEngineRain || g_EnvironmentFrame.scene.weather.type != kPrecipitationRain);
+    const float rtRain = g_RtRequestedRainStrength.load(std::memory_order_relaxed);
+    const bool rtWantsRain = useEngineRain && rtRain > 0.001f && rtPipe.IsActive();
+    const bool envHasGroundFog = envEnabled && srcCl[CL_groundFog] > 1e-4f;
+    const bool envHasNonRtHeightFog = envEnabled && !rtPipe.OwnsHeightFog() && srcCl[CL_fogDensity] > 1e-4f;
+    if (!envHasWeather && !rtWantsRain && !envHasGroundFog && !envHasNonRtHeightFog) {
+        // The composite below draws the light editor's markers; without it they are drawn here.
+        ID3D11Resource* resource = nullptr;
+        if (Filmmaker::Relight::LightEditorActive()) target->GetResource(&resource);
+        ID3D11Texture2D* texture = nullptr;
+        if (resource && SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&texture)))) {
+            D3D11_TEXTURE2D_DESC desc{};
+            texture->GetDesc(&desc);
+            Filmmaker::Relight::DrawLightMarkers(ctx, target, g_EnvironmentFrame.worldToClip.data(), g_EnvironmentFrame.camera,
+                                                 float(desc.Width), float(desc.Height));
+            texture->Release();
+        }
+        if (resource) resource->Release();
+        return;
+    }
+
+    Frame wf = g_EnvironmentFrame;
+    wf.relight = {};
+    wf.relight.enabled = false;
+    wf.proof = {};
+    wf.proof.enabled = false;
+    wf.scene.objects.clear();
+    wf.scene.exposure = 1.0f;
+    wf.scene.tint = {1.0f, 1.0f, 1.0f};
+    wf.scene.world = DefaultWorldLook();
+    wf.nativeLightingPass = false;
+    wf.nativeLightingApplied = false;
+    wf.nativeSkyApplied = false;
+
+    Climate cl{};
+    cl[CL_enabled] = (envHasGroundFog || envHasNonRtHeightFog) ? 1.0f : 0.0f;
+    cl[CL_sky] = 0.0f;
+    cl[CL_clouds] = 0.0f;
+    cl[CL_moon] = 0.0f;
+    cl[CL_fogDensity] = 0.0f;
+    cl[CL_groundFog] = 0.0f;
+    cl[CL_snow] = 0.0f;
+    cl[CL_sand] = 0.0f;
+    cl[CL_wet] = 0.0f;
+    cl[CL_puddles] = 0.0f;
+    cl[CL_rainTexture] = 0.0f;
+    cl[CL_relight] = 0.0f;
+    cl[CL_relighting] = 0.0f;
+    cl[CL_sunRelight] = 0.0f;
+    cl[CL_worldGi] = 0.0f;
+    cl[CL_sceneReflections] = 0.0f;
+    cl[CL_gusts] = 0.0f;
+    cl[CL_storm] = 0.0f;
+    cl[CL_tumbleweeds] = 0.0f;
+    cl[CL_bloom] = 0.0f;
+    cl[CL_vignette] = 0.0f;
+    cl[CL_grain] = 0.0f;
+    cl[CL_chromatic] = 0.0f;
+    cl[CL_saturation] = 1.0f;
+    cl[CL_contrast] = 1.0f;
+
+    if (envHasGroundFog || envHasNonRtHeightFog) {
+        cl[CL_sunAzimuth]     = srcCl[CL_sunAzimuth];
+        cl[CL_sunElevation]   = srcCl[CL_sunElevation];
+        cl[CL_sunPower]       = srcCl[CL_sunPower];
+        cl[CL_sunColorR]      = srcCl[CL_sunColorR];
+        cl[CL_sunColorG]      = srcCl[CL_sunColorG];
+        cl[CL_sunColorB]      = srcCl[CL_sunColorB];
+        cl[CL_fogBase]        = srcCl[CL_fogBase];
+        cl[CL_shadowRange]    = srcCl[CL_shadowRange];
+        cl[CL_shadowBias]     = srcCl[CL_shadowBias];
+        cl[CL_shadowSoftness] = srcCl[CL_shadowSoftness];
+        cl[CL_scatter]        = srcCl[CL_scatter];
+        cl[CL_ambient]        = srcCl[CL_ambient];
+    }
+    if (envHasGroundFog) {
+        for (int i = CL_groundFog; i <= CL_groundFogPushSize; ++i)
+            cl.values[i] = srcCl.values[i];
+        cl[CL_groundFogShadows] = srcCl[CL_groundFogShadows];
+    }
+    if (envHasNonRtHeightFog) {
+        for (ClimateField f : {CL_fogDensity, CL_fogHeight, CL_fogBase, CL_fogNoise, CL_fogRange,
+                               CL_fogStart, CL_localFogRadius, CL_fogX, CL_fogY, CL_fogZ, CL_scatter,
+                               CL_lightShafts, CL_fogLightIntensity, CL_alyxFog})
+            cl[f] = srcCl[f];
+        wf.scene.fogColor = g_EnvironmentFrame.scene.fogColor;
+    } else {
+        cl[CL_fogDensity] = 0.0f; // zero double-fog when RT Froxels own height fog
+    }
+
+    if (envHasWeather) {
+        wf.scene.weather = g_EnvironmentFrame.scene.weather;
+        cl[CL_particleDetail]  = srcCl[CL_particleDetail];
+        cl[CL_turbulence]      = srcCl[CL_turbulence];
+        cl[CL_particleOpacity] = srcCl[CL_particleOpacity];
+        cl[CL_softness]        = srcCl[CL_softness];
+        cl[CL_streak]          = srcCl[CL_streak];
+        cl[CL_particleLight]   = srcCl[CL_particleLight];
+    } else if (rtWantsRain) {
+        auto& w = wf.scene.weather;
+        w = {};
+        w.type    = kPrecipitationRain;
+        w.count   = (std::max)(150, static_cast<int>(std::lround(rtRain * 3600.0f)));
+        w.radius  = 900.0f;
+        w.height  = 900.0f;
+        w.speed   = 650.0f + 350.0f * rtRain;
+        w.size    = 1.15f + 0.15f * rtRain;
+        w.windX   = 90.0f + 130.0f * rtRain;
+        w.windY   = 25.0f + 45.0f * rtRain;
+        w.follow  = true;
+        w.shelter = true;
+        w.color   = {0.65f, 0.74f, 0.86f};
+    } else {
+        wf.scene.weather = {};
+    }
+    wf.scene.climate = cl;
+    wf.scene.enabled = true;
+    wf.active = true;
+
+    const bool wasOwnDraw = g_bInOwnDraw;
+    g_bInOwnDraw = true;
+    EnvironmentSmokeHandoff();
+    {
+        RenderProgressScope progress(RenderPhase::Environment);
+        if (Filmmaker::Environment::Render(ctx, target, g_pCurrentDepthStencilView, wf,
+                g_ViewPort.MinDepth, g_ViewPort.MaxDepth)) {
+            Filmmaker::PostPassShared::InvalidateSceneColor();
+        }
+    }
+    g_bInOwnDraw = wasOwnDraw;
+}
+
 // The Environment composite (fog, clouds, sky, weather) over the finished world image, once per
 // present. It normally runs at BeforeUi on the back buffer. While a sniper scope is up, CS2
 // tonemaps into a scratch target and its scope pass draws that scratch into the back buffer
@@ -3605,10 +4337,15 @@ public:
         g_SmokeAbsorbance.BeginWindow(); // resets seeks/multiple views BEFORE any capture
         Filmmaker::Environment::SetSmokeAbsorbance(nullptr, 0, 0);
         g_bSmokeWindow = true;
-        g_bSmokeAbsorbanceWanted = g_EnvironmentFrame.active || Filmmaker::LensFx_DofOn();
-        // The opaque world is done and CS2's transparent effects come next: keep this for the fog's front mask.
-        if (auto ctx = g_RenderCommands.RenderThread_GetContext())
+        g_bSmokeAbsorbanceWanted = g_EnvironmentFrame.active || g_RtActive.load(std::memory_order_relaxed) || Filmmaker::LensFx_DofOn();
+        // The opaque world is done and CS2's transparent effects + viewmodel color come next.
+        // Cache the full-res main RTV/DSV now (before MBOIT rebinds quarter-res targets), and
+        // run Sync A in CAfxRenderCallbackAfterMaybeSmokeDrawn once viewmodel color finishes (#226).
+        if (auto ctx = g_RenderCommands.RenderThread_GetContext()) {
             Filmmaker::Environment::CaptureFogBeforeTransparents(ctx);
+            if (g_RtActive.load(std::memory_order_relaxed))
+                AfxRtSnapshotSyncATargets();
+        }
         g_bDetectSmoke =
             (g_bEnableReShade && g_bReShadeCompositeSmoke && g_ReShadeAdvancedfx.IsConnected())
             || g_bCompositeSmoke
@@ -3627,9 +4364,12 @@ public:
 
     virtual void OnCallback(void) {
         MaybeCaptureSmokeDepth();
-        if (g_bSmokeAbsorbanceWanted)
-            if (auto ctx = g_RenderCommands.RenderThread_GetContext())
+        if (auto ctx = g_RenderCommands.RenderThread_GetContext()) {
+            if (g_bSmokeAbsorbanceWanted)
                 g_SmokeAbsorbance.Capture(ctx);
+            if (g_RtActive.load(std::memory_order_relaxed) && !g_RtSyncARanThisPresent)
+                AfxRtRunSyncA(ctx);
+        }
         g_bDetectSmoke = false;
         g_bSmokeWindow = false;
         delete this;
@@ -3977,9 +4717,6 @@ public:
                     g_bInOwnDraw = wasOwnDraw;
                 });
             }
-            Filmmaker::RenderHdrCapture_RenderThread_Tick(pDeviceContext);
-            Filmmaker::AutoExposure_RenderThread(pDeviceContext);
-
             ID3D11RenderTargetView* pRenderTargetViews[1] = {nullptr};
             pDeviceContext->OMGetRenderTargets(1, &pRenderTargetViews[0], nullptr);
             if (pRenderTargetViews[0]) {
@@ -3991,6 +4728,24 @@ public:
                     pRenderTargetViews[0], &pSceneTexture, sceneDesc, sceneViewFmt);
 
                 // Scene additions must be drawn BEFORE clean movie capture and preview scaling.
+                if (g_RtActive.load(std::memory_order_relaxed)) {
+                    auto& rtPipe = Filmmaker::RtLighting::RtLightingPipeline::Instance();
+                    if (!g_RtSyncARanThisPresent) AfxRtRunSyncA(pDeviceContext);
+                    if (!g_RtTonemapInterceptedThisPresent && rtPipe.ReplacesNativeTonemap())
+                        AfxRtTryTonemapIntercept(pDeviceContext);
+                    const bool rtWasOwn = g_bInOwnDraw;
+                    g_bInOwnDraw = true;
+                    rtPipe.OnBeforeUi(pDeviceContext);
+                    g_bInOwnDraw = rtWasOwn;
+                    if (g_RtTonemapRanThisPresent || g_RtTonemapInterceptedThisPresent) {
+                        AfxRenderRtExistingWeatherOverlay(pDeviceContext, pRenderTargetViews[0]);
+                        g_EnvironmentCompositedThisPresent = true;
+                    }
+                }
+                // Run HDR grab tick AFTER RT Sync B has populated & bound linearHdrExportShared
+                // so `mirv_filmmaker render hdrgrab` sees `source=rt_external` on the exact frame!
+                Filmmaker::RenderHdrCapture_RenderThread_Tick(pDeviceContext);
+                Filmmaker::AutoExposure_RenderThread(pDeviceContext);
                 QpcScope environmentCost(g_hookCostAccum.environmentTotal);
                 if (!g_EnvironmentCompositedThisPresent)
                     AfxRenderEnvironmentComposite(pDeviceContext, pRenderTargetViews[0]);
@@ -4248,7 +5003,9 @@ public:
                 {
                     if(!pRenderPassCommands->BeforeUi.Empty() || !pRenderPassCommands->BeforeUi2.Empty())
                     {
-                        if(!pRenderPassCommands->BeforeUi.Empty() && pSceneTexture) {
+                        const bool rtSuppressSubFrame = g_RtActive.load(std::memory_order_relaxed) &&
+                            Filmmaker::RtLighting::RtLightingPipeline::Instance().ShouldSuppressCurrentSubFrameEmission();
+                        if(!pRenderPassCommands->BeforeUi.Empty() && pSceneTexture && !rtSuppressSubFrame) {
                             AfxRenderCaptureSizeProbe(pSceneTexture);
                             pRenderPassCommands->OnBeforeUi(pSceneTexture);
                             // EXR jobs: this is exactly one recorded source frame
@@ -4407,7 +5164,10 @@ static AfxBoundaryShader AfxBoundaryShaderKind(ID3D11PixelShader* shader) {
     UINT nameSize = 0;
     AfxBoundaryShader kind = AfxBoundaryShader::None;
     if (AfxReadPixelShaderName(shader, name, sizeof(name), nameSize)) {
-        if (0 == strcmp(name, "csgo_crosshair.vfx_ps") || 0 == strcmp(name, "ui.vfx_ps")) kind = AfxBoundaryShader::Overlay;
+        // The flashbang's white comes right after the tonemap (traced 2026-12-26). Composited over it, the
+        // night relit the white as if it were the world: grey fog, with the gun left as a pale cutout.
+        if (0 == strcmp(name, "csgo_crosshair.vfx_ps") || 0 == strcmp(name, "ui.vfx_ps")
+            || 0 == strcmp(name, "csgo_flashbang_overlay.vfx_ps")) kind = AfxBoundaryShader::Overlay;
         else if (0 == strncmp(name, "panorama", 8)) kind = AfxBoundaryShader::Panorama;
         else if (0 == strcmp(name, "post_process.vfx_ps")) kind = AfxBoundaryShader::Tonemap;
         else if (0 == strcmp(name, "legacy_sniper_scope.vfx_ps")) kind = AfxBoundaryShader::SniperScope;
@@ -4550,11 +5310,12 @@ void STDMETHODCALLTYPE New_PSSetShader(ID3D11DeviceContext* This,
         && g_RenderCommands.CurrentThreadIsRenderThread()
     ) {
         const bool envActive = g_EnvironmentActive.load(std::memory_order_relaxed);
-        const bool needBoundary = envActive || g_LensRainActive.load(std::memory_order_relaxed);
+        const bool rtActive = g_RtActive.load(std::memory_order_relaxed);
+        const bool needBoundary = envActive || rtActive || g_LensRainActive.load(std::memory_order_relaxed);
         if (needBoundary) {
             const AfxBoundaryShader kind = AfxBoundaryShaderKind(pPixelShader);
             if (kind == AfxBoundaryShader::Tonemap) g_WorldTonemappedThisPresent = true;
-            g_TonemapShaderBound = envActive && kind == AfxBoundaryShader::Tonemap;
+            g_TonemapShaderBound = (envActive || rtActive) && kind == AfxBoundaryShader::Tonemap;
             g_WorldOverlayIsPanorama = kind == AfxBoundaryShader::Panorama;
             g_SniperScopeShaderBound = kind == AfxBoundaryShader::SniperScope;
             g_WorldOverlayShaderBound = envActive && !g_BeforeUiFiredThisPresent && !g_EnvironmentCompositedThisPresent
@@ -4565,6 +5326,7 @@ void STDMETHODCALLTYPE New_PSSetShader(ID3D11DeviceContext* This,
             g_SniperScopeShaderBound = false;
             g_WorldOverlayShaderBound = false;
         }
+        if (rtActive) Filmmaker::RtLighting::RtLightingPipeline::Instance().OnPixelShaderBound(This, pPixelShader);
 
         const bool shadowProbeArmed = Filmmaker::ShadowMapProbe_Armed();
         const bool smokeWindowActive = g_bSmokeWindow && (g_bSmokeAbsorbanceWanted || Filmmaker::MvmDebugLog_Active());
@@ -4816,8 +5578,10 @@ void STDMETHODCALLTYPE New_DrawIndexed( ID3D11DeviceContext * This,
     QpcScope drawCost(g_hookCostAccum.drawTotal); if (g_collectHookCost.load(std::memory_order_relaxed)) g_hookCostAccum.draws.fetch_add(1, std::memory_order_relaxed);
     const bool envActive = g_EnvironmentActive.load(std::memory_order_relaxed);
     if (envActive) Filmmaker::Environment::ObserveFoliageInputs(This);
-    if (!g_BeforeUiFiredThisPresent && (envActive || Filmmaker::RenderSceneCapture_WantsProjection()))
+    if (!g_BeforeUiFiredThisPresent && (envActive || g_RtActive.load(std::memory_order_relaxed) || Filmmaker::RenderSceneCapture_WantsProjection())) {
         Filmmaker::Environment::ObserveViewmodel(This);
+        if (g_RtActive.load(std::memory_order_relaxed)) AfxRtObserveViewmodelMatrix(This);
+    }
     if (Filmmaker::ShadowMapProbe_Armed())
         Filmmaker::ShadowMapProbe_NoteDraw(This, "DrawIndexed", IndexCount,
             StartIndexLocation, (UINT)BaseVertexLocation, 0, _ReturnAddress());
@@ -4832,7 +5596,17 @@ void STDMETHODCALLTYPE New_DrawIndexed( ID3D11DeviceContext * This,
         return;
     if (AfxPlayersOnlyGreen_SkipFoliageGpuDraw(This, "DrawIndexed"))
         return;
-    OptionalNativeMaterialScopes environmentMaterial(This, !g_BeforeUiFiredThisPresent);
+    const bool rtActive = g_RtActive.load(std::memory_order_relaxed);
+    if (rtActive && g_TonemapShaderBound && !g_RtTonemapInterceptedThisPresent && !g_BeforeUiFiredThisPresent
+        && This->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && g_RenderCommands.CurrentThreadIsRenderThread()
+        && AfxRtTryTonemapIntercept(This))
+        return;
+    std::optional<Filmmaker::RtLighting::RtLightingPipeline::DrawScope> rtDrawScope;
+    if (rtActive && !g_BeforeUiFiredThisPresent && !g_TonemapShaderBound) {
+        rtDrawScope.emplace(&Filmmaker::RtLighting::RtLightingPipeline::Instance(), This, nullptr);
+        if (rtDrawScope->ShouldSkipDraw()) return;
+    }
+    OptionalNativeMaterialScopes environmentMaterial(This, !g_BeforeUiFiredThisPresent && !rtActive);
     Filmmaker::SmokeAppearance::Scope smokeAppearance(This, true);
     Filmmaker::WorldWarp::DrawScope worldWarpDraw(This, !g_BeforeUiFiredThisPresent);
     if (worldWarpDraw.ShouldSkip()) return;
@@ -4851,7 +5625,10 @@ void STDMETHODCALLTYPE New_DrawIndexed( ID3D11DeviceContext * This,
         Filmmaker::Environment::EndNativeMaterialDraw(This);
     }
     worldWarpDraw.End(); // the capture below must see the unbent skeleton
-    if (envActive && !g_BeforeUiFiredThisPresent && TimedBeginAnimatedCasterDraw(This, IndexCount, 1)) { GPU_PASS_SCOPE(This, "casters: stream-out capture");
+    const bool rtVm = rtDrawScope && rtDrawScope->CapturingViewmodel() && !g_RtSyncARanThisPresent;
+    const Filmmaker::Environment::ViewmodelDrawRange vmRange{StartIndexLocation, BaseVertexLocation, 0, true};
+    if ((envActive || rtVm) && !g_BeforeUiFiredThisPresent &&
+        TimedBeginAnimatedCasterDraw(This, IndexCount, 1, rtVm ? &vmRange : nullptr)) { GPU_PASS_SCOPE(This, "casters: stream-out capture");
         g_Old_DrawIndexed(This, IndexCount, StartIndexLocation, BaseVertexLocation);
         Filmmaker::Environment::EndAnimatedCasterDraw(This);
     }
@@ -4865,8 +5642,10 @@ void STDMETHODCALLTYPE New_Draw( ID3D11DeviceContext * This,
     QpcScope drawCost(g_hookCostAccum.drawTotal); if (g_collectHookCost.load(std::memory_order_relaxed)) g_hookCostAccum.draws.fetch_add(1, std::memory_order_relaxed);
     const bool envActive = g_EnvironmentActive.load(std::memory_order_relaxed);
     if (envActive) Filmmaker::Environment::ObserveFoliageInputs(This);
-    if (!g_BeforeUiFiredThisPresent && (envActive || Filmmaker::RenderSceneCapture_WantsProjection()))
+    if (!g_BeforeUiFiredThisPresent && (envActive || g_RtActive.load(std::memory_order_relaxed) || Filmmaker::RenderSceneCapture_WantsProjection())) {
         Filmmaker::Environment::ObserveViewmodel(This);
+        if (g_RtActive.load(std::memory_order_relaxed)) AfxRtObserveViewmodelMatrix(This);
+    }
     if (Filmmaker::ShadowMapProbe_Armed())
         Filmmaker::ShadowMapProbe_NoteDraw(This, "Draw", VertexCount,
             StartVertexLocation, 0, 0, _ReturnAddress());
@@ -4877,7 +5656,17 @@ void STDMETHODCALLTYPE New_Draw( ID3D11DeviceContext * This,
     if (AfxPlayersOnlyGreen_SkipFoliageGpuDraw(This, "Draw"))
         return;
     AfxCompositeEnvironmentBeforeScope(This, VertexCount);
-    OptionalNativeMaterialScopes environmentMaterial(This, !g_BeforeUiFiredThisPresent);
+    const bool rtActive = g_RtActive.load(std::memory_order_relaxed);
+    if (rtActive && g_TonemapShaderBound && !g_RtTonemapInterceptedThisPresent && !g_BeforeUiFiredThisPresent
+        && This->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && g_RenderCommands.CurrentThreadIsRenderThread()
+        && AfxRtTryTonemapIntercept(This))
+        return;
+    std::optional<Filmmaker::RtLighting::RtLightingPipeline::DrawScope> rtDrawScope;
+    if (rtActive && !g_BeforeUiFiredThisPresent && !g_TonemapShaderBound) {
+        rtDrawScope.emplace(&Filmmaker::RtLighting::RtLightingPipeline::Instance(), This, nullptr);
+        if (rtDrawScope->ShouldSkipDraw()) return;
+    }
+    OptionalNativeMaterialScopes environmentMaterial(This, !g_BeforeUiFiredThisPresent && !rtActive);
     Filmmaker::SmokeAppearance::Scope smokeAppearance(This, true);
     Filmmaker::WorldWarp::DrawScope worldWarpDraw(This, !g_BeforeUiFiredThisPresent);
     if (worldWarpDraw.ShouldSkip()) return;
@@ -4896,7 +5685,10 @@ void STDMETHODCALLTYPE New_Draw( ID3D11DeviceContext * This,
         Filmmaker::Environment::EndNativeMaterialDraw(This);
     }
     worldWarpDraw.End();
-    if (envActive && !g_BeforeUiFiredThisPresent && TimedBeginAnimatedCasterDraw(This, VertexCount, 1)) { GPU_PASS_SCOPE(This, "casters: stream-out capture");
+    const bool rtVm = rtDrawScope && rtDrawScope->CapturingViewmodel() && !g_RtSyncARanThisPresent;
+    const Filmmaker::Environment::ViewmodelDrawRange vmRange{StartVertexLocation, 0, 0, false};
+    if ((envActive || rtVm) && !g_BeforeUiFiredThisPresent &&
+        TimedBeginAnimatedCasterDraw(This, VertexCount, 1, rtVm ? &vmRange : nullptr)) { GPU_PASS_SCOPE(This, "casters: stream-out capture");
         g_Old_Draw(This, VertexCount, StartVertexLocation);
         Filmmaker::Environment::EndAnimatedCasterDraw(This);
     }
@@ -4920,8 +5712,10 @@ void STDMETHODCALLTYPE New_DrawIndexedInstanced(ID3D11DeviceContext * This,
     QpcScope drawCost(g_hookCostAccum.drawTotal); if (g_collectHookCost.load(std::memory_order_relaxed)) g_hookCostAccum.draws.fetch_add(1, std::memory_order_relaxed);
     const bool envActive = g_EnvironmentActive.load(std::memory_order_relaxed);
     if (envActive) Filmmaker::Environment::ObserveFoliageInputs(This);
-    if (!g_BeforeUiFiredThisPresent && (envActive || Filmmaker::RenderSceneCapture_WantsProjection()))
+    if (!g_BeforeUiFiredThisPresent && (envActive || g_RtActive.load(std::memory_order_relaxed) || Filmmaker::RenderSceneCapture_WantsProjection())) {
         Filmmaker::Environment::ObserveViewmodel(This);
+        if (g_RtActive.load(std::memory_order_relaxed)) AfxRtObserveViewmodelMatrix(This);
+    }
     if (Filmmaker::ShadowMapProbe_Armed())
         Filmmaker::ShadowMapProbe_NoteDraw(This, "DrawIndexedInstanced", IndexCountPerInstance,
             InstanceCount, StartIndexLocation, (UINT)BaseVertexLocation, _ReturnAddress());
@@ -4932,7 +5726,17 @@ void STDMETHODCALLTYPE New_DrawIndexedInstanced(ID3D11DeviceContext * This,
         return;
     if (AfxPlayersOnlyGreen_SkipFoliageGpuDraw(This, "DrawIndexedInstanced"))
         return;
-    OptionalNativeMaterialScopes environmentMaterial(This, !g_BeforeUiFiredThisPresent);
+    const bool rtActive = g_RtActive.load(std::memory_order_relaxed);
+    if (rtActive && g_TonemapShaderBound && !g_RtTonemapInterceptedThisPresent && !g_BeforeUiFiredThisPresent
+        && This->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && g_RenderCommands.CurrentThreadIsRenderThread()
+        && AfxRtTryTonemapIntercept(This))
+        return;
+    std::optional<Filmmaker::RtLighting::RtLightingPipeline::DrawScope> rtDrawScope;
+    if (rtActive && !g_BeforeUiFiredThisPresent && !g_TonemapShaderBound) {
+        rtDrawScope.emplace(&Filmmaker::RtLighting::RtLightingPipeline::Instance(), This, nullptr);
+        if (rtDrawScope->ShouldSkipDraw()) return;
+    }
+    OptionalNativeMaterialScopes environmentMaterial(This, !g_BeforeUiFiredThisPresent && !rtActive);
     Filmmaker::SmokeAppearance::Scope smokeAppearance(This, true);
     Filmmaker::WorldWarp::DrawScope worldWarpDraw(This, !g_BeforeUiFiredThisPresent);
     if (worldWarpDraw.ShouldSkip()) return;
@@ -4950,7 +5754,10 @@ void STDMETHODCALLTYPE New_DrawIndexedInstanced(ID3D11DeviceContext * This,
         Filmmaker::Environment::EndNativeMaterialDraw(This);
     }
     worldWarpDraw.End();
-    if (envActive && !g_BeforeUiFiredThisPresent && TimedBeginAnimatedCasterDraw(This, IndexCountPerInstance, InstanceCount)) { GPU_PASS_SCOPE(This, "casters: stream-out capture");
+    const bool rtVm = rtDrawScope && rtDrawScope->CapturingViewmodel() && !g_RtSyncARanThisPresent;
+    const Filmmaker::Environment::ViewmodelDrawRange vmRange{StartIndexLocation, BaseVertexLocation, StartInstanceLocation, true};
+    if ((envActive || rtVm) && !g_BeforeUiFiredThisPresent &&
+        TimedBeginAnimatedCasterDraw(This, IndexCountPerInstance, InstanceCount, rtVm ? &vmRange : nullptr)) { GPU_PASS_SCOPE(This, "casters: stream-out capture");
         g_Old_DrawIndexedInstanced(This, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
         Filmmaker::Environment::EndAnimatedCasterDraw(This);
     }
@@ -4965,8 +5772,10 @@ void STDMETHODCALLTYPE New_DrawInstanced( ID3D11DeviceContext * This,
     QpcScope drawCost(g_hookCostAccum.drawTotal); if (g_collectHookCost.load(std::memory_order_relaxed)) g_hookCostAccum.draws.fetch_add(1, std::memory_order_relaxed);
     const bool envActive = g_EnvironmentActive.load(std::memory_order_relaxed);
     if (envActive) Filmmaker::Environment::ObserveFoliageInputs(This);
-    if (!g_BeforeUiFiredThisPresent && (envActive || Filmmaker::RenderSceneCapture_WantsProjection()))
+    if (!g_BeforeUiFiredThisPresent && (envActive || g_RtActive.load(std::memory_order_relaxed) || Filmmaker::RenderSceneCapture_WantsProjection())) {
         Filmmaker::Environment::ObserveViewmodel(This);
+        if (g_RtActive.load(std::memory_order_relaxed)) AfxRtObserveViewmodelMatrix(This);
+    }
     if (Filmmaker::ShadowMapProbe_Armed())
         Filmmaker::ShadowMapProbe_NoteDraw(This, "DrawInstanced", VertexCountPerInstance,
             InstanceCount, StartVertexLocation, StartInstanceLocation, _ReturnAddress());
@@ -4976,7 +5785,17 @@ void STDMETHODCALLTYPE New_DrawInstanced( ID3D11DeviceContext * This,
         StartVertexLocation, StartInstanceLocation, _ReturnAddress());
     if (AfxPlayersOnlyGreen_SkipFoliageGpuDraw(This, "DrawInstanced"))
         return;
-    OptionalNativeMaterialScopes environmentMaterial(This, !g_BeforeUiFiredThisPresent);
+    const bool rtActive = g_RtActive.load(std::memory_order_relaxed);
+    if (rtActive && g_TonemapShaderBound && !g_RtTonemapInterceptedThisPresent && !g_BeforeUiFiredThisPresent
+        && This->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && g_RenderCommands.CurrentThreadIsRenderThread()
+        && AfxRtTryTonemapIntercept(This))
+        return;
+    std::optional<Filmmaker::RtLighting::RtLightingPipeline::DrawScope> rtDrawScope;
+    if (rtActive && !g_BeforeUiFiredThisPresent && !g_TonemapShaderBound) {
+        rtDrawScope.emplace(&Filmmaker::RtLighting::RtLightingPipeline::Instance(), This, nullptr);
+        if (rtDrawScope->ShouldSkipDraw()) return;
+    }
+    OptionalNativeMaterialScopes environmentMaterial(This, !g_BeforeUiFiredThisPresent && !rtActive);
     Filmmaker::SmokeAppearance::Scope smokeAppearance(This, true);
     Filmmaker::WorldWarp::DrawScope worldWarpDraw(This, !g_BeforeUiFiredThisPresent);
     if (worldWarpDraw.ShouldSkip()) return;
@@ -4998,7 +5817,10 @@ void STDMETHODCALLTYPE New_DrawInstanced( ID3D11DeviceContext * This,
         Filmmaker::Environment::EndNativeMaterialDraw(This);
     }
     worldWarpDraw.End();
-    if (envActive && !g_BeforeUiFiredThisPresent && TimedBeginAnimatedCasterDraw(This, VertexCountPerInstance, InstanceCount)) { GPU_PASS_SCOPE(This, "casters: stream-out capture");
+    const bool rtVm = rtDrawScope && rtDrawScope->CapturingViewmodel() && !g_RtSyncARanThisPresent;
+    const Filmmaker::Environment::ViewmodelDrawRange vmRange{StartVertexLocation, 0, StartInstanceLocation, false};
+    if ((envActive || rtVm) && !g_BeforeUiFiredThisPresent &&
+        TimedBeginAnimatedCasterDraw(This, VertexCountPerInstance, InstanceCount, rtVm ? &vmRange : nullptr)) { GPU_PASS_SCOPE(This, "casters: stream-out capture");
         g_Old_DrawInstanced(This, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
         Filmmaker::Environment::EndAnimatedCasterDraw(This);
     }
@@ -5042,10 +5864,18 @@ int NvidiaMultiDraw(NvidiaMultiDraw_t original, ID3D11DeviceContext* context,
     if (g_collectHookCost.load(std::memory_order_relaxed)) g_hookCostAccum.draws.fetch_add(count, std::memory_order_relaxed);
     const bool envActive = g_EnvironmentActive.load(std::memory_order_relaxed);
     if (envActive) Filmmaker::Environment::ObserveFoliageInputs(context);
-    if (!g_BeforeUiFiredThisPresent && (envActive || Filmmaker::RenderSceneCapture_WantsProjection()))
+    if (!g_BeforeUiFiredThisPresent && (envActive || g_RtActive.load(std::memory_order_relaxed) || Filmmaker::RenderSceneCapture_WantsProjection())) {
         Filmmaker::Environment::ObserveViewmodel(context);
+        if (g_RtActive.load(std::memory_order_relaxed)) AfxRtObserveViewmodelMatrix(context);
+    }
     if (AfxPlayersOnlyGreen_SkipIndirectDraw(context, operation)) return 0;
-    OptionalNativeMaterialScopes environmentMaterial(context, !g_BeforeUiFiredThisPresent);
+    const bool rtActive = g_RtActive.load(std::memory_order_relaxed);
+    std::optional<Filmmaker::RtLighting::RtLightingPipeline::DrawScope> rtDrawScope;
+    if (rtActive && !g_BeforeUiFiredThisPresent && !g_TonemapShaderBound) {
+        rtDrawScope.emplace(&Filmmaker::RtLighting::RtLightingPipeline::Instance(), context, nullptr);
+        if (rtDrawScope->ShouldSkipDraw()) return 0;
+    }
+    OptionalNativeMaterialScopes environmentMaterial(context, !g_BeforeUiFiredThisPresent && !rtActive);
     Filmmaker::SmokeAppearance::Scope smokeAppearance(context);
     Filmmaker::WorldWarp::DrawScope worldWarpDraw(context, !g_BeforeUiFiredThisPresent);
     if (worldWarpDraw.ShouldSkip()) return 0;
@@ -5123,11 +5953,19 @@ void STDMETHODCALLTYPE New_DrawIndexedInstancedIndirect( ID3D11DeviceContext * T
     QpcScope drawCost(g_hookCostAccum.drawTotal); if (g_collectHookCost.load(std::memory_order_relaxed)) g_hookCostAccum.draws.fetch_add(1, std::memory_order_relaxed);
     const bool envActive = g_EnvironmentActive.load(std::memory_order_relaxed);
     if (envActive) Filmmaker::Environment::ObserveFoliageInputs(This);
-    if (!g_BeforeUiFiredThisPresent && (envActive || Filmmaker::RenderSceneCapture_WantsProjection()))
+    if (!g_BeforeUiFiredThisPresent && (envActive || g_RtActive.load(std::memory_order_relaxed) || Filmmaker::RenderSceneCapture_WantsProjection())) {
         Filmmaker::Environment::ObserveViewmodel(This);
+        if (g_RtActive.load(std::memory_order_relaxed)) AfxRtObserveViewmodelMatrix(This);
+    }
     if (AfxPlayersOnlyGreen_SkipIndirectDraw(This, "DrawIndexedInstancedIndirect"))
         return;
-    OptionalNativeMaterialScopes environmentMaterial(This, !g_BeforeUiFiredThisPresent);
+    const bool rtActive = g_RtActive.load(std::memory_order_relaxed);
+    std::optional<Filmmaker::RtLighting::RtLightingPipeline::DrawScope> rtDrawScope;
+    if (rtActive && !g_BeforeUiFiredThisPresent && !g_TonemapShaderBound) {
+        rtDrawScope.emplace(&Filmmaker::RtLighting::RtLightingPipeline::Instance(), This, nullptr);
+        if (rtDrawScope->ShouldSkipDraw()) return;
+    }
+    OptionalNativeMaterialScopes environmentMaterial(This, !g_BeforeUiFiredThisPresent && !rtActive);
     Filmmaker::SmokeAppearance::Scope smokeAppearance(This, true);
     Filmmaker::WorldWarp::DrawScope worldWarpDraw(This, !g_BeforeUiFiredThisPresent);
     if (worldWarpDraw.ShouldSkip()) return;
@@ -5152,11 +5990,19 @@ void STDMETHODCALLTYPE New_DrawInstancedIndirect( ID3D11DeviceContext * This,
     QpcScope drawCost(g_hookCostAccum.drawTotal); if (g_collectHookCost.load(std::memory_order_relaxed)) g_hookCostAccum.draws.fetch_add(1, std::memory_order_relaxed);
     const bool envActive = g_EnvironmentActive.load(std::memory_order_relaxed);
     if (envActive) Filmmaker::Environment::ObserveFoliageInputs(This);
-    if (!g_BeforeUiFiredThisPresent && (envActive || Filmmaker::RenderSceneCapture_WantsProjection()))
+    if (!g_BeforeUiFiredThisPresent && (envActive || g_RtActive.load(std::memory_order_relaxed) || Filmmaker::RenderSceneCapture_WantsProjection())) {
         Filmmaker::Environment::ObserveViewmodel(This);
+        if (g_RtActive.load(std::memory_order_relaxed)) AfxRtObserveViewmodelMatrix(This);
+    }
     if (AfxPlayersOnlyGreen_SkipIndirectDraw(This, "DrawInstancedIndirect"))
         return;
-    OptionalNativeMaterialScopes environmentMaterial(This, !g_BeforeUiFiredThisPresent);
+    const bool rtActive = g_RtActive.load(std::memory_order_relaxed);
+    std::optional<Filmmaker::RtLighting::RtLightingPipeline::DrawScope> rtDrawScope;
+    if (rtActive && !g_BeforeUiFiredThisPresent && !g_TonemapShaderBound) {
+        rtDrawScope.emplace(&Filmmaker::RtLighting::RtLightingPipeline::Instance(), This, nullptr);
+        if (rtDrawScope->ShouldSkipDraw()) return;
+    }
+    OptionalNativeMaterialScopes environmentMaterial(This, !g_BeforeUiFiredThisPresent && !rtActive);
     Filmmaker::SmokeAppearance::Scope smokeAppearance(This, true);
     Filmmaker::WorldWarp::DrawScope worldWarpDraw(This, !g_BeforeUiFiredThisPresent);
     if (worldWarpDraw.ShouldSkip()) return;
@@ -5248,6 +6094,8 @@ HRESULT STDMETHODCALLTYPE New_Map(ID3D11DeviceContext* This, ID3D11Resource* pRe
 		t_foliageMapped.Track(pResource);
 		Filmmaker::Environment::NoteFoliageConstantMap(pResource, MapType, pMappedResource->pData);
 	}
+	if (g_RtActive.load(std::memory_order_relaxed) && MapType != D3D11_MAP_READ)
+		Filmmaker::RtLighting::RtLightingPipeline::Instance().NoteBufferMutation(pResource);
 	return result;
 }
 
@@ -5301,6 +6149,8 @@ void STDMETHODCALLTYPE New_CopySubresourceRegion( ID3D11DeviceContext * This,
             Filmmaker::SmokeAppearance::NoteCopy(pDstResource, pSrcResource, DstX, pSrcBox);
         if (FoliageTransferTrackingNeeded())
             Filmmaker::Environment::InvalidateFoliageConstantCopy(pDstResource);
+        if (g_RtActive.load(std::memory_order_relaxed))
+            Filmmaker::RtLighting::RtLightingPipeline::Instance().NoteBufferMutation(pDstResource);
     }
     g_Old_CopySubresourceRegion(This, pDstResource, DstSubresource,
         DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox);
@@ -5315,6 +6165,8 @@ void STDMETHODCALLTYPE New_CopyResource( ID3D11DeviceContext * This,
             Filmmaker::SmokeAppearance::NoteCopy(pDstResource, pSrcResource);
         if (FoliageTransferTrackingNeeded())
             Filmmaker::Environment::InvalidateFoliageConstantCopy(pDstResource);
+        if (g_RtActive.load(std::memory_order_relaxed))
+            Filmmaker::RtLighting::RtLightingPipeline::Instance().NoteBufferMutation(pDstResource);
     }
     g_Old_CopyResource(This, pDstResource, pSrcResource);
 }
@@ -5328,6 +6180,8 @@ void STDMETHODCALLTYPE New_UpdateSubresource(ID3D11DeviceContext* This,
             Filmmaker::SmokeAppearance::NoteUpdate(pDstResource, pDstBox, pSrcData);
         if (FoliageTransferTrackingNeeded())
             Filmmaker::Environment::NoteFoliageConstantUpdate(pDstResource, pDstBox, pSrcData);
+        if (g_RtActive.load(std::memory_order_relaxed))
+            Filmmaker::RtLighting::RtLightingPipeline::Instance().NoteBufferMutation(pDstResource);
         if (Filmmaker::ShadowMapProbe_Armed())
             Filmmaker::ShadowMapProbe_NoteUpdateSubresource(
                 pDstResource, pSrcData, SrcRowPitch, SrcDepthPitch);
@@ -5362,6 +6216,7 @@ void STDMETHODCALLTYPE New_RSSetViewports( ID3D11DeviceContext * This,
        This->GetType()==D3D11_DEVICE_CONTEXT_IMMEDIATE &&
        Filmmaker::IsWorldDepthBand(pViewports[0].MinDepth, pViewports[0].MaxDepth)) {
         g_worldBandMax = pViewports[0].MaxDepth;
+        g_RtWorldBandMax = pViewports[0].MaxDepth;
     }
 
     // Read-only evidence for the viewmodel's depth/projection boundary. Never infer
@@ -5672,6 +6527,10 @@ void After_Present() {
     Filmmaker::SmokeAppearance::NextFrame();
     Filmmaker::Environment::NextFoliageFrame();
     Filmmaker::Environment::NextViewmodelFrame();
+    if (g_RtVmCapturedThisPresent) {
+        g_RtVmWriteSlot ^= 1;
+        g_RtVmCapturedThisPresent = false;
+    }
     Filmmaker::Environment::NextAnimatedCasterFrame();
     Filmmaker::Environment::NextNativeMaterialFrame();
     const bool needSunEnd = g_SunLocatorTouchedThisFrame || Filmmaker::LensSunLocator_Wanted();
@@ -5722,6 +6581,28 @@ void After_Present() {
     g_EnvironmentCompositedThisPresent = false;
     g_NativeScopeDrawnThisPresent = false;
     Filmmaker::Environment::EndEnvironmentPresent();
+    if (g_RtActive.load(std::memory_order_relaxed) || Filmmaker::RtLighting::RtLightingPipeline::Instance().IsInitialized()) {
+        ID3D11DeviceContext* rtCtx = nullptr;
+        if (g_pDevice) g_pDevice->GetImmediateContext(&rtCtx);
+        if (rtCtx) {
+            const bool rtWasOwn = g_bInOwnDraw;
+            g_bInOwnDraw = true;
+            Filmmaker::RtLighting::RtLightingPipeline::Instance().EndPresent(rtCtx);
+            g_bInOwnDraw = rtWasOwn;
+            rtCtx->Release();
+        }
+    }
+    if (g_RtSyncARanThisPresent && g_RtHasCurrViewProj && g_RenderCommands.RenderThread_PassOrdinal() <= 0) {
+        g_RtPrevViewProj = g_RtCurrViewProj;
+        g_RtPrevInvViewProj = g_RtCurrInvViewProj;
+        g_RtPrevCameraPos = g_RtCurrCameraPos;
+        g_RtHasPrevViewProj = true;
+    }
+    g_RtHasCurrViewProj = false;
+    AfxRtReleaseSyncATargets();
+    g_RtSyncARanThisPresent = false;
+    g_RtTonemapRanThisPresent = false;
+    g_RtTonemapInterceptedThisPresent = false;
     g_WorldOverlayShaderBound = false;
     g_WorldOverlayIsPanorama = false;
     g_WorldTonemappedThisPresent = false;
@@ -10047,6 +10928,25 @@ void RenderSystemDX11_EngineThread_Prepare() {
         memcpy(environmentWorldToClip.data(), g_WorldToScreenMatrix.m, sizeof(g_WorldToScreenMatrix.m));
         auto environmentFrame = Filmmaker::Environment::CaptureFrame(environmentProjection, environmentWorldToClip);
         environmentFrame.exporting = AfxStreams_IsRcording() && !Filmmaker::Relight::PreviewCapture();
+        std::shared_ptr<Filmmaker::RtLighting::RtActorFrameSnapshot> rtActorPoses;
+        {
+            static bool s_rtWasActiveMain = false;
+            static double s_rtPrevMainTime = 0.0;
+            static bool s_rtHasPrevMainTime = false;
+            const bool rtActiveNow = Filmmaker::RtLighting::RtLightingPipeline::Instance().IsActive();
+            if (rtActiveNow) Filmmaker::Environment::CaptureHeldWeapon(environmentFrame);
+            if (rtActiveNow || s_rtWasActiveMain) {
+                float dt = 1.0f / 60.0f;
+                if (s_rtHasPrevMainTime) {
+                    const double deltaT = environmentFrame.time - s_rtPrevMainTime;
+                    if (std::fabs(deltaT) <= 1e-6) dt = 0.0f;
+                    else if (deltaT > 0.0 && deltaT < 0.25) dt = float(deltaT);
+                }
+                s_rtPrevMainTime = environmentFrame.time;
+                s_rtHasPrevMainTime = true;
+                rtActorPoses = Filmmaker::RtLighting::RtLightingPipeline::Instance().RunMainThreadFrame(dt, &environmentFrame);            }
+            s_rtWasActiveMain = rtActiveNow;
+        }
         Filmmaker::WorldWarp::FrameInput worldWarpFrame;
         if (Filmmaker::WorldWarp_PrepareFrame(environmentWorldToClip.data(), environmentFrame.time,
                 environmentFrame.occlusion ? environmentFrame.occlusion->skyboxScale : 0.f, worldWarpFrame))
@@ -10056,14 +10956,30 @@ void RenderSystemDX11_EngineThread_Prepare() {
         std::vector<Filmmaker::Environment::SmokeVolume> lensSmokes;
         if (!environmentFrame.active && (Filmmaker::LensFx_DofOn() || Filmmaker::EffectNodes::Active()))
             Filmmaker::Environment::CaptureSmokeVolumes(lensSmokes);
-        queue.Push([frame = std::move(environmentFrame), smokes = std::move(lensSmokes)]() mutable {
+        queue.Push([frame = std::move(environmentFrame), smokes = std::move(lensSmokes), poses = std::move(rtActorPoses)]() mutable {
+            Filmmaker::RtLighting::RtLightingPipeline::Instance().PublishActorPoses(std::move(poses));
             RefreshHotPathFeatureFlags();
             g_EnvironmentFrame = std::move(frame);
             g_LensSmokes = std::move(smokes);
             g_EnvironmentActive.store(g_EnvironmentFrame.active, std::memory_order_relaxed);
+            const bool rtActiveRender = Filmmaker::RtLighting::RtLightingPipeline::Instance().IsActive();
+            g_RtActive.store(rtActiveRender, std::memory_order_relaxed);
+            g_RtSyncARanThisPresent = false;
+            g_RtTonemapRanThisPresent = false;
+            g_RtTonemapInterceptedThisPresent = false;
+            g_RtHasCurrViewProj = false;
+            if ((rtActiveRender || Filmmaker::RtLighting::RtLightingPipeline::Instance().IsInitialized()) && g_pDevice) {
+                ID3D11DeviceContext* rtCtx = nullptr;
+                g_pDevice->GetImmediateContext(&rtCtx);
+                if (rtCtx) {
+                    AfxRtEnsureInitializedAndBeginFrame(g_pDevice, rtCtx, g_EnvironmentFrame);
+                    rtCtx->Release();
+                }
+            }
             if (g_EnvironmentFrame.active)
                 g_EnvironmentGraceFrames.store(2, std::memory_order_relaxed);
-            Filmmaker::Environment::PrepareNativeMaterialFrame(g_EnvironmentFrame);
+            if (!rtActiveRender)
+                Filmmaker::Environment::PrepareNativeMaterialFrame(g_EnvironmentFrame);
             static bool s_envCallbacksRegistered = false;
             if (!s_envCallbacksRegistered) {
                 s_envCallbacksRegistered = true;

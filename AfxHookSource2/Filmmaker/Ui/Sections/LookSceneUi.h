@@ -94,7 +94,8 @@ struct State {
 	std::string anchor;                   // the last clicked row (Shift-click ranges from it)
 	std::vector<std::string> order;       // item rows in drawn order, for Shift ranges
 	std::map<std::string, bool> open;     // groups folded open
-	int filter = 0;                       // 0 all, 1 CS2 assets, 2 lights, 3 your meshes
+	int filter = 0;                       // 0 all, 1 CS2 assets, 2 lights, 3 your meshes, 4 cameras
+	char outlinerQuery[48] = {};          // live outliner name/group filter (transient)
 	std::string isolate;                  // the isolated group
 	bool memoValid = false;
 	std::map<std::string, bool> memo;     // what was shown before Isolate
@@ -116,6 +117,10 @@ struct State {
 	char query[48] = {};
 	std::string querySeen;
 	float resultsScroll = 0.0f;
+	bool resetLibraryScroll = false;
+	// Transient safety arming (never persisted)
+	bool mapLightsResetArmed = false;
+	double mapLightsResetAt = -100.0;
 	// Menus
 	std::vector<Tl::MenuItem> menu;
 	std::vector<std::string> menuText;    // labels the menu points into
@@ -128,6 +133,7 @@ struct State {
 
 	// In the view (LookSceneOverlay.cpp): what the pointer started and has not finished.
 	bool grabbing = false;                // a prop grab (pickgrab / grab) awaiting its release
+	int grabAxis = -1;                    // 0..2 when dragging a single axis handle, -1 otherwise
 	bool paintDown = false;               // a paint stroke awaiting `paint release`
 	bool hoverSent = false;               // `hoverat` asked; `hoverat -1 -1` clears it
 	bool envDragLocal = false, envDragAck = false;

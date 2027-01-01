@@ -9,6 +9,7 @@
 #define NOMINMAX
 #endif
 #include "../../Environment/EnvironmentShaderCompiler.h"
+#include "../../Render/OwnShaderCreationScope.h"
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -115,22 +116,19 @@ struct CompiledShaders {
 		if (!state.compare_exchange_strong(expected, 1)) return;
 		std::thread([this]() {
 			const unsigned long long t0 = GetTickCount64();
-			HMODULE library = Environment::EnvironmentShaderCompiler();
-			pD3DCompile compile = library ? reinterpret_cast<pD3DCompile>(GetProcAddress(library, "D3DCompile")) : nullptr;
-			if (!compile) {
-				error = "d3dcompiler_47 is not available";
-				state.store(3);
-				return;
-			}
 			for (int i = 0; i < kShaderCount; ++i) {
 				ID3DBlob* code = nullptr;
 				ID3DBlob* errors = nullptr;
-				const HRESULT hr = compile(kShaderSource, sizeof(kShaderSource) - 1, "NativeUi.hlsl", nullptr, nullptr,
-					kEntry[i], kTarget[i], D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+				const HRESULT hr = Environment::CompileEnvironmentShader(
+					kShaderSource, sizeof(kShaderSource) - 1, "NativeUi.hlsl", nullptr,
+					kEntry[i], kTarget[i], D3DCOMPILE_OPTIMIZATION_LEVEL3, &code, &errors);
 				if (FAILED(hr) || !code) {
-					error = std::string(kEntry[i]) + ": " + (errors ? (const char*)errors->GetBufferPointer() : "compile failed");
+					error = std::string(kEntry[i]) + ": "
+						+ (errors ? (const char*)errors->GetBufferPointer()
+							: (hr == E_NOINTERFACE ? "d3dcompiler_47 is not available" : "compile failed"));
 					SafeRelease(errors);
 					SafeRelease(code);
+					for (int j = 0; j < i; ++j) SafeRelease(blobs[j]);
 					state.store(3);
 					return;
 				}
@@ -490,14 +488,17 @@ struct Renderer::Impl {
 
 		bool ok = true;
 		auto blob = [&](int i) { return sh.blobs[i]; };
-		ok = ok && SUCCEEDED(device->CreateVertexShader(blob(kVsUi)->GetBufferPointer(), blob(kVsUi)->GetBufferSize(), nullptr, &vsUi));
-		ok = ok && SUCCEEDED(device->CreateVertexShader(blob(kVsFull)->GetBufferPointer(), blob(kVsFull)->GetBufferSize(), nullptr, &vsFull));
-		ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsRgba)->GetBufferPointer(), blob(kPsRgba)->GetBufferSize(), nullptr, &psRgba));
-		ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsAlpha)->GetBufferPointer(), blob(kPsAlpha)->GetBufferSize(), nullptr, &psAlpha));
-		ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsBackdrop)->GetBufferPointer(), blob(kPsBackdrop)->GetBufferSize(), nullptr, &psBackdrop));
-		ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsDown)->GetBufferPointer(), blob(kPsDown)->GetBufferSize(), nullptr, &psDown));
-		ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsCopy)->GetBufferPointer(), blob(kPsCopy)->GetBufferSize(), nullptr, &psCopy));
-		ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsBlur)->GetBufferPointer(), blob(kPsBlur)->GetBufferSize(), nullptr, &psBlur));
+		{
+			Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
+			ok = ok && SUCCEEDED(device->CreateVertexShader(blob(kVsUi)->GetBufferPointer(), blob(kVsUi)->GetBufferSize(), nullptr, &vsUi));
+			ok = ok && SUCCEEDED(device->CreateVertexShader(blob(kVsFull)->GetBufferPointer(), blob(kVsFull)->GetBufferSize(), nullptr, &vsFull));
+			ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsRgba)->GetBufferPointer(), blob(kPsRgba)->GetBufferSize(), nullptr, &psRgba));
+			ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsAlpha)->GetBufferPointer(), blob(kPsAlpha)->GetBufferSize(), nullptr, &psAlpha));
+			ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsBackdrop)->GetBufferPointer(), blob(kPsBackdrop)->GetBufferSize(), nullptr, &psBackdrop));
+			ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsDown)->GetBufferPointer(), blob(kPsDown)->GetBufferSize(), nullptr, &psDown));
+			ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsCopy)->GetBufferPointer(), blob(kPsCopy)->GetBufferSize(), nullptr, &psCopy));
+			ok = ok && SUCCEEDED(device->CreatePixelShader(blob(kPsBlur)->GetBufferPointer(), blob(kPsBlur)->GetBufferSize(), nullptr, &psBlur));
+		}
 		if (ok) {
 			const D3D11_INPUT_ELEMENT_DESC elements[] = {
 				{ "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, (UINT)offsetof(ImDrawVert, pos), D3D11_INPUT_PER_VERTEX_DATA, 0 },

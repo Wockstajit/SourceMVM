@@ -22,11 +22,18 @@
 namespace Filmmaker {
 namespace Ui {
 
-// Config › Look's cards, in list order. The panel value "config.look.card" holds the selected one.
-// Presets is first: the saved scenes and the starting looks, over every other card.
-enum class LookCard : int { Presets, Color, Sky, Lighting, Fog, Weather, Objects, Sun, Skybox, EventFx, HeatMap, Map, Count };
+// Config › Look's 9 clean cards, in list order. The panel value "config.look.card" holds the
+// selected one. Presets is first; Ray Tracing consolidates lighting, sky, sun, HDRI/skybox,
+// exposure and tone mapping; Fog and Weather own all fog and weather controls respectively.
+enum class LookCard : int { Presets, RayTracing, Color, Fog, Weather, Objects, EventFx, HeatMap, Map, Count };
 // Shows Config › Look with that card selected, from any section.
 void OpenLookCard(PanelCtx& c, LookCard card);
+
+struct LookModel;
+namespace Look {
+void RayTracingCard(PanelCtx& c, Column& col);
+std::string RayTracingSummary(const LookModel& m);
+} // namespace Look
 
 enum class LookSceneCard : uint8_t { Objects, HeatMap, Map };
 

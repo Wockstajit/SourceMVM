@@ -15,6 +15,7 @@
 #include "../../Movie/CamPathShakeRampMath.h"
 #include "../../Movie/CameraBridge.h"
 #include "../../Movie/CameraPath.h"
+#include "../../Movie/DemoScrub.h"
 #include "../../Movie/GraphExpHost.h"
 #include "../../Movie/GraphExpModel.h"
 #include "../../Movie/PlaybackLoop.h"
@@ -210,6 +211,12 @@ void FillTimelineModel(TimelineModel& out) {
 	out.playhead = TimelinePlayhead_Tick();
 	out.autoPath = CameraPath_AutoPath();
 	out.scrubCache = ScrubFrameCache_Enabled();
+	out.seekInFlight = DemoScrub_SeekInFlight();
+	{
+		double target = out.playhead;
+		out.seekTarget = DemoScrub_Target(target) ? target : out.playhead;
+	}
+	out.scrubCacheHit = out.scrubCache && DemoScrub_Active() && !out.seekInFlight;
 
 	// The dock's settings (settings ui editor.timeline.view / editor.graph.snap), synced only when
 	// FilmmakerSettings_UiRevision() advances (zero per-frame map lookups or string copies).
@@ -246,13 +253,18 @@ void FillTimelineModel(TimelineModel& out) {
 		out.loopOut = out.loopReady ? outTick : -1;
 	}
 
-	// Cues: the playing demo's named marks (Movie/TimelineCues.h).
+	// Cues: the playing demo's named marks (Movie/TimelineCues.h); only rebuild on change (0-alloc steady state).
 	{
 		const std::vector<TimelineCue>& cues = TimelineCues_Get();
-		out.cues.resize(cues.size());
-		for (size_t i = 0; i < cues.size(); ++i) {
-			out.cues[i].tick = cues[i].tick;
-			out.cues[i].name = cues[i].name;
+		bool cuesChanged = out.cues.size() != cues.size();
+		for (size_t i = 0; !cuesChanged && i < cues.size(); ++i)
+			if (out.cues[i].tick != cues[i].tick || out.cues[i].name != cues[i].name) cuesChanged = true;
+		if (cuesChanged) {
+			out.cues.resize(cues.size());
+			for (size_t i = 0; i < cues.size(); ++i) {
+				out.cues[i].tick = cues[i].tick;
+				out.cues[i].name = cues[i].name;
+			}
 		}
 	}
 

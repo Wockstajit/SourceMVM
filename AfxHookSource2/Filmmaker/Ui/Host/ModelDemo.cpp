@@ -118,6 +118,19 @@ std::string NameOfSlot(int slot) {
 	return it != R().bySlot.end() ? it->second : std::string();
 }
 
+std::string DemoBaseName(const char* path) {
+	if (!path || !path[0]) return std::string();
+	const char* lastSlash = std::strrchr(path, '/');
+	const char* lastBack = std::strrchr(path, '\\');
+	const char* base = path;
+	if (lastSlash && lastSlash + 1 > base) base = lastSlash + 1;
+	if (lastBack && lastBack + 1 > base) base = lastBack + 1;
+	std::string name(base);
+	if (name.size() > 4 && 0 == _stricmp(name.c_str() + name.size() - 4, ".dem"))
+		name.resize(name.size() - 4);
+	return name;
+}
+
 void AddBomb(int tick, DemoModel::EventKind kind) {
 	Bombs& b = B();
 	for (const DemoModel::Event& e : b.events)
@@ -202,6 +215,7 @@ void NativeUi_OnGameEvent(SOURCESDK::CS2::CGameEvent* event) {
 	k.tick = tick;
 	JsonValue r;
 	if (RagdollBodies::EventJson(event, r)) {
+		if (R().bySlot.empty()) RefreshRoster();
 		const int attacker = RagdollBodies::JInt(r, "attacker");
 		const int victim = RagdollBodies::JInt(r, "userid");
 		k.victim = NameOfSlot(victim);
@@ -219,6 +233,10 @@ void FillDemoModel(DemoModel& out) {
 	const bool loaded = demo && (demo->IsPlayingDemo() || demo->IsDemoPaused());
 	static ULONGLONG s_unloadedAt = 0;
 	static unsigned s_lastRosterRev = ~0u;
+	static unsigned s_scan = ~0u;
+	static unsigned s_bombs = ~0u;
+	static size_t s_scanned = ~(size_t)0;
+	static int s_scannedPoll = 0;
 	static const DemoModel* s_lastOut = nullptr;
 	if (!loaded) {
 		// Seek-blip debounce: demo_gototick briefly reports !IsPlayingDemo() && !IsDemoPaused()
@@ -227,21 +245,33 @@ void FillDemoModel(DemoModel& out) {
 		if (WorldReady() && out.loaded) {
 			const ULONGLONG nowMs = GetTickCount64();
 			if (!s_unloadedAt) s_unloadedAt = nowMs;
-			if (nowMs - s_unloadedAt < 1500ull) return;
+			if (nowMs - s_unloadedAt < 1500ull) {
+				out.seeking = true;
+				return;
+			}
 		}
 		s_unloadedAt = 0;
 		out.loaded = false;
-		if (!out.rounds.empty() || !out.events.empty() || !out.players.empty()) out = DemoModel();
+		out.seeking = false;
+		if (!out.rounds.empty() || !out.events.empty() || !out.players.empty() || !out.demoName.empty() || !out.map.empty())
+			out = DemoModel();
 		if (!B().events.empty()) { B().events.clear(); ++B().revision; }
 		B().demo.clear();
 		s_lastRosterRev = ~0u;
+		s_scan = ~0u;
+		s_bombs = ~0u;
+		s_scanned = ~(size_t)0;
+		s_scannedPoll = 0;
+		s_lastOut = nullptr;
 		return;
 	}
 	s_unloadedAt = 0;
 	out.loaded = true;
+	out.seeking = false;
 
-	// A different demo: the bombs seen belong to the old one.
+	// A different demo: the bombs and tick bounds seen belong to the old one.
 	bool demoChanged = false;
+	const bool outChanged = (s_lastOut != &out);
 	{
 		const char* path = g_pEngineToClient->GetDemoFilePath();
 		const std::string now = path ? path : "";
@@ -250,14 +280,31 @@ void FillDemoModel(DemoModel& out) {
 			B().demo = now;
 			B().events.clear();
 			++B().revision;
+			out.firstTick = 0;
+			out.lastTick = 0;
+			out.round = 0;
+			out.killsComplete = false;
+			out.rounds.clear();
+			out.events.clear();
+			out.demoName = DemoBaseName(path);
+			s_scan = ~0u;
+			s_bombs = ~0u;
+			s_scanned = ~(size_t)0;
+			s_scannedPoll = 0;
 			if (MvmDebugLog_Active()) MvmDebugLog_Linef("nativeui.model", "demo model reset for %s", now.c_str());
+		} else if (outChanged) {
+			out.demoName = DemoBaseName(path);
 		}
 	}
 
 	out.paused = demo->IsDemoPaused();
 	{
 		const char* lvl = g_pEngineToClient->GetLevelNameShort();
-		if (lvl && out.map != lvl) out.map = lvl;
+		if (lvl && lvl[0] && std::strcmp(lvl, "<empty>") != 0) {
+			if (out.map != lvl) out.map = lvl;
+		} else if (demoChanged) {
+			out.map.clear();
+		}
 	}
 	out.tick = CurrentTick();
 	int first = 0, last = 0;
@@ -270,19 +317,15 @@ void FillDemoModel(DemoModel& out) {
 	out.timescale = DemoTimescale_Get();
 
 	{
-		static unsigned s_scan = ~0u, s_bombs = ~0u;
 		// The pre-scan's bomb plants (BuildEvents) load in the background: start the load, and poll
 		// less frequently once events have arrived to avoid repeated full-vector copies.
-		static size_t s_scanned = ~(size_t)0;
-		static int s_scannedPoll = 0;
-		if (demoChanged) { s_scanned = ~(size_t)0; s_scannedPoll = 0; }
 		size_t scanned = s_scanned;
 		if (s_scannedPoll-- <= 0) {
 			FollowCameraRef().EnsureEventsLoaded();
 			scanned = FollowCameraRef().EventsSnapshot().size();
 			s_scannedPoll = (scanned > 0 && scanned != ~(size_t)0) ? 300 : 60;
 		}
-		if (DemoScan_Revision() != s_scan || B().revision != s_bombs || scanned != s_scanned) {
+		if (outChanged || DemoScan_Revision() != s_scan || B().revision != s_bombs || scanned != s_scanned) {
 			s_scan = DemoScan_Revision();
 			s_bombs = B().revision;
 			s_scanned = scanned;
@@ -303,13 +346,13 @@ void FillDemoModel(DemoModel& out) {
 		if (out.tick >= r.startTick) out.round = r.number;
 
 	RefreshRoster();
-	if (R().revision != s_lastRosterRev || s_lastOut != &out) {
+	if (R().revision != s_lastRosterRev || outChanged) {
 		s_lastRosterRev = R().revision;
-		s_lastOut = &out;
 		out.spectated = R().spectated;
 		out.players = R().names;
 		out.playerList = R().playerList;
 	}
+	s_lastOut = &out;
 
 	if (CameraPathRef().OwnsView()) out.view = DemoModel::View::Path;
 	else if (FollowCameraRef().OwnsView()) out.view = DemoModel::View::Follow;

@@ -1,6 +1,7 @@
 #include "SkyGpuProbe.h"
 
 #include "../Debug/MvmDebugLog.h"
+#include "../Environment/EnvironmentShaderCompiler.h"
 #include "../../../Shared/AfxConsole.h"
 
 #include <d3d11.h>
@@ -25,7 +26,7 @@ using D3DReflectFn = HRESULT (WINAPI*)(LPCVOID, SIZE_T, REFIID, void**);
 
 D3DReflectFn ResolveD3DReflect() {
 	static D3DReflectFn result = []() -> D3DReflectFn {
-		HMODULE module = LoadLibraryW(L"d3dcompiler_47.dll");
+		HMODULE module = Environment::EnvironmentShaderCompiler();
 		if (!module) return nullptr;
 		return reinterpret_cast<D3DReflectFn>(GetProcAddress(module, "D3DReflect"));
 	}();

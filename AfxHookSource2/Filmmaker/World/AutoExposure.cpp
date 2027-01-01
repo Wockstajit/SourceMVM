@@ -7,6 +7,7 @@
 #include "../Environment/EnvironmentShaderCompiler.h"
 #include "../Render/RenderCommand.h"
 #include "../Render/RenderHdrCapture.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/RenderPrivateTextureScope.h"
 #include "../../MirvTime.h"
 
@@ -144,6 +145,7 @@ bool EnsureMeterShader(ID3D11Device* device, unsigned shader) {
     if (g_render.meter[shader]) return true;
     if (g_render.meterFailed[shader]) return false;
     RenderPrivateTextureScope privateTextures;
+    Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
     const std::string count = std::to_string(1u << shader);
     const D3D_SHADER_MACRO macros[]{{"MSAA_SAMPLES", count.c_str()}, {nullptr, nullptr}};
     ComPtr<ID3DBlob> code, error;

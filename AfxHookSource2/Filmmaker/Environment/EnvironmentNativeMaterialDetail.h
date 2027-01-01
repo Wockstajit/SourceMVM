@@ -234,7 +234,7 @@ struct State {
     // The frame's light records, built once for the world passes and once for the first-person pass
     // (which scales effect lights). Every view of a frame reads the same lights, tiles and matrices.
     // litBounds: one row per record, or empty when no record has bounds.
-    struct RecordCache {bool valid=false;std::vector<Relight::LightRecord> records;ID3D11ShaderResourceView* glassCookies=nullptr;
+    struct RecordCache {bool valid=false;std::vector<Relight::LightRecord> records;ComPtr<ID3D11ShaderResourceView> glassCookies;
         std::vector<Relight::LightRecord> bounceRecords;
         std::vector<Relight::LitBoundsRow> litBounds;};
     // mirv_relight dumpview: staging copies of the engine's b1 and b4 for one world lit draw.
@@ -289,6 +289,10 @@ struct State {
     ID3D11ShaderResourceView* glassCookies=nullptr;
     Relight::ProbeBinding probeBinding{};
     Relight::ProbeBinding skyboxBinding{};
+    // The two bindings and the cookies are plain pointers, and the relight's teardown (effects switched
+    // off, a map change) frees what they point at between two draws. These keep it alive until the next
+    // set is taken: without them, switching the environment back on crashed in d3d11 (2026-12-26).
+    std::vector<ComPtr<IUnknown>> boundLighting;
     ComPtr<ID3D11Buffer> smokeLights,smokeConstants,smokeProbes;
     ComPtr<ID3D11ShaderResourceView> smokeLightSrv;
     std::vector<Relight::LightRecord> smokeRecords;

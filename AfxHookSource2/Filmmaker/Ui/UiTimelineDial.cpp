@@ -58,7 +58,7 @@ float SliderFor(double sp) {
 }
 
 ImU32 TintFor(float v) {
-	const ImU32 slow = Rgb(0x4e96ff), mid = Rgb(0xecf1f7), fast = Rgb(0xf0b323);
+	const ImU32 slow = Tone::TeamCt, mid = Ink::Strong, fast = Ink::Warn;
 	return v < 0.5f ? Mix(slow, mid, v / 0.5f) : Mix(mid, fast, (v - 0.5f) / 0.5f);
 }
 
@@ -79,7 +79,10 @@ struct DialState {
 	float smear = 0.0f;     // 0..1: how far past one frame's worth of motion the drum is asked to turn
 	int frame = -1;         // the frame the drum last turned (two transports in one frame turn it once)
 	float pressX = 0.0f;
+	float lastMx = 0.0f;    // previous mouse X for Shift relative fine-drag
 	bool moved = false;     // the press left the click radius: a drag
+	bool leftDown = false;  // left button owns the active drag/click
+	bool resetOnUp = false; // double-click already reset speed to 1x
 	float dragV = 0.5f;     // the track position under the drag
 	double sent = -1.0;     // the last speed sent, and when
 	double sentAt = -1.0e9;
@@ -179,34 +182,70 @@ void SpeedDial(PanelCtx& c, const Rect& r) {
 	const float inset = S(3.0f);
 	const float trackW = std::max(1.0f, r.W() - inset * 2.0f);
 
-	// Input.
+	// Input: left drag (Shift: 0.2x fine drag), left click zone, double/middle-click resets 1x, right-click opens all 9 presets.
 	const ImGuiID id = ImGui::GetID("speeddial");
+	const ImGuiID menuId = ImHashStr("tl.speedmenu");
 	bool hov = false, held = false;
 	if (ImGui::ItemAdd(ImRect(r.min, r.max), id) && enabled)
-		ImGui::ButtonBehavior(ImRect(r.min, r.max), id, &hov, &held, ImGuiButtonFlags_PressedOnClick);
+		ImGui::ButtonBehavior(ImRect(r.min, r.max), id, &hov, &held,
+			ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle
+				| ImGuiButtonFlags_PressedOnClick);
 	const float mx = ImGui::GetIO().MousePos.x;
-	if (enabled && ImGui::IsItemActivated()) {
-		g.pressX = mx;
-		g.moved = false;
-		g.dragV = SliderFor(ShownSpeed(d, false));
+	if (enabled && hov && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+		OpenMenuAt(menuId, ImVec2(r.min.x, r.max.y + S(4.0f)));
+	} else if (enabled && hov && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
+		Send(c, 1.0, true);
 	}
-	if (held) {
-		if (!g.moved && std::fabs(mx - g.pressX) > S(kClickSlop)) g.moved = true;
+	if (enabled && ImGui::IsItemActivated() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+		g.pressX = g.lastMx = mx;
+		g.moved = false;
+		g.leftDown = true;
+		g.resetOnUp = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+		g.dragV = SliderFor(ShownSpeed(d, false));
+		if (g.resetOnUp) Send(c, 1.0, true);
+	}
+	if (held && g.leftDown && !g.resetOnUp) {
+		if (!g.moved && std::fabs(mx - g.pressX) > S(kClickSlop)) {
+			g.moved = true;
+			g.lastMx = mx;
+		}
 		if (g.moved) {
-			float v = C01((mx - (r.min.x + inset)) / trackW);
-			if (std::fabs(v - 0.5f) < kSnap) v = 0.5f;
+			float v = g.dragV;
+			if (ImGui::GetIO().KeyShift) {
+				v = C01(g.dragV + ((mx - g.lastMx) / trackW) * 0.20f);
+			} else {
+				v = C01((mx - (r.min.x + inset)) / trackW);
+				if (std::fabs(v - 0.5f) < kSnap) v = 0.5f;
+			}
 			if (v != g.dragV) {
 				g.dragV = v;
 				Send(c, SpeedFor(v), false);
 			}
 		}
+		g.lastMx = mx;
 	}
 	if (enabled && ImGui::IsItemDeactivated()) {
 		// A click resolves from where the press landed, so a shaky hand cannot change the answer. A drag
 		// sends its last position unguarded, so the speed lands exactly where the handle stopped.
-		if (!g.moved) Send(c, kZones[ZoneAt((g.pressX - r.min.x) / r.W())], true);
-		else Send(c, SpeedFor(g.dragV), true);
+		if (g.leftDown && !g.resetOnUp) {
+			if (!g.moved) Send(c, kZones[ZoneAt((g.pressX - r.min.x) / r.W())], true);
+			else Send(c, SpeedFor(g.dragV), true);
+		}
 		g.moved = false;
+		g.leftDown = false;
+		g.resetOnUp = false;
+	}
+	if (ImGui::IsPopupOpen(menuId, ImGuiPopupFlags_None)) {
+		static const char* const kStepLabels[kStepCount] = {
+			"0.05\xC3\x97", "0.1\xC3\x97", "0.25\xC3\x97", "0.5\xC3\x97", "1\xC3\x97",
+			"2\xC3\x97", "4\xC3\x97", "10\xC3\x97", "20\xC3\x97"
+		};
+		const double cur = ShownSpeed(d, false);
+		int curIdx = -1;
+		for (int i = 0; i < kStepCount; ++i)
+			if (std::fabs(cur - kSteps[i]) < kSteps[i] * 0.01) curIdx = i;
+		const int pick = ListMenu(menuId, kStepLabels, kStepCount, curIdx, S(132.0f), T("PLAYBACK"));
+		if (pick >= 0 && pick < kStepCount) Send(c, kSteps[pick], true);
 	}
 	if (!held) Tooltip(T("Playback speed: drag to change, click a marked speed, or scroll"));
 	if (hov && !held && ImGui::GetIO().MouseWheel != 0.0f) {
@@ -222,26 +261,29 @@ void SpeedDial(PanelCtx& c, const Rect& r) {
 		if (to >= 0) Send(c, kSteps[to], true);
 	}
 
-	const bool dragging = held && g.moved;
-	const double speed = ShownSpeed(d, held);
+	const bool dragging = held && g.leftDown && g.moved;
+	if (enabled && (hov || dragging))
+		ImGui::SetMouseCursor(dragging ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_Hand);
+	const double speed = ShownSpeed(d, held && g.leftDown);
 	const float v = dragging ? g.dragV : SliderFor(speed);
 	const ImU32 tint = TintFor(v);
 	Turn(v, speed, enabled && (!d.paused || c.m.path.playing));
 
+	const Surface& s = Surf();
 	const float alpha = enabled ? 1.0f : 0.45f;
-	const float zones = Tween(ImGui::GetID("speeddial.zones"), (hov || held) && !dragging && enabled ? 1.0f : 0.0f, Motion::Hover);
-	const float hot = Tween(ImGui::GetID("speeddial.hot"), dragging ? 2.0f : (hov || held ? 1.0f : 0.0f), Motion::Hover);
-	const float rad = S(Surf().controlRadius);
+	const float zones = Tween(ImGui::GetID("speeddial.zones"), (hov || (held && g.leftDown)) && !dragging && enabled ? 1.0f : 0.0f, Motion::Hover);
+	const float hot = Tween(ImGui::GetID("speeddial.hot"), dragging ? 2.0f : (hov || (held && g.leftDown) ? 1.0f : 0.0f), Motion::Hover);
+	const float rad = S(s.controlRadius);
 	const float cx = r.Center().x;
 
-	// The body: dark at the rims, a little lighter where the drum faces the viewer.
-	dl->AddRectFilled(r.min, r.max, Rgb(0x05070a, 0xe8), rad);
+	// The body: cool dark well at the rims, a little lighter where the drum faces the viewer.
+	dl->AddRectFilled(r.min, r.max, Fade(s.well, 0.94f), rad);
 	dl->AddRectFilledMultiColor(ImVec2(r.min.x + rad, r.min.y + 1.0f), ImVec2(cx, r.max.y - 1.0f), Wash(0x00), Wash(0x0c), Wash(0x0c), Wash(0x00));
 	dl->AddRectFilledMultiColor(ImVec2(cx, r.min.y + 1.0f), ImVec2(r.max.x - rad, r.max.y - 1.0f), Wash(0x0c), Wash(0x00), Wash(0x00), Wash(0x0c));
 
 	// The readout pill's size, fixed for every speed (the widest number it can show).
 	const char* times = "\xC3\x97";
-	const float pillW = std::ceil(TextSize(FontRole::Dial, "0.000").x + TextSize(FontRole::Dial, times).x + S(18.0f));
+	const float pillW = std::ceil(TabularTextWidth(FontRole::Dial, "0.000") + TextSize(FontRole::Dial, times).x + S(18.0f));
 	const float pillH = r.H() - S(8.0f);
 	const Rect pill(cx - pillW * 0.5f, r.Center().y - pillH * 0.5f, cx + pillW * 0.5f, r.Center().y + pillH * 0.5f);
 
@@ -254,10 +296,10 @@ void SpeedDial(PanelCtx& c, const Rect& r) {
 	if (zones > 0.0f)
 		for (int i = 1; i < kZoneCount; ++i) {
 			const float x = std::floor(r.min.x + zw * (float)i) + 0.5f;
-			dl->AddLine(ImVec2(x, r.min.y), ImVec2(x, r.max.y), Fade(Wash(0x3d), 0.55f * zones), 1.0f);
+			dl->AddLine(ImVec2(x, r.min.y), ImVec2(x, r.max.y), Fade(s.controlLine, 0.70f * zones), 1.0f);
 		}
 	dl->PopClipRect();
-	dl->AddRect(r.min, r.max, Fade(Mix(Wash(0x1a), Fade(tint, 0.45f), C01(hot)), alpha), rad, 0, 1.0f);
+	dl->AddRect(r.min, r.max, Fade(Mix(s.controlLine, Fade(tint, 0.58f), C01(hot)), alpha), rad, 0, 1.0f);
 
 	// The handle, with a glow while it is hot. It passes behind the readout; its ends stay visible
 	// above and below the pill.
@@ -274,22 +316,22 @@ void SpeedDial(PanelCtx& c, const Rect& r) {
 			}
 		}
 		dl->AddRectFilled(ImVec2(handle.min.x - 1.0f, handle.min.y - 1.0f), ImVec2(handle.max.x + 1.0f, handle.max.y + 1.0f),
-			Rgb(0x05070a, (uint32_t)(0xcc * alpha)), hw * 0.5f + 1.0f);
+			Fade(Ink::OnFill, 0.82f * alpha), hw * 0.5f + 1.0f);
 		dl->AddRectFilled(handle.min, handle.max, Fade(tint, Lerp(0.88f, 1.0f, C01(hot)) * alpha), hw * 0.5f);
 	};
 	drawHandle();
 
-	// The readout: one pill size for every speed, the number in tabular figures, near white so it
-	// reads over any rib colour; the sign in the tint. It steps back while the zones show.
+	// The readout: one pill size for every speed, tabular figures so digits stay rock-steady while
+	// dragging; the sign in the tint. It steps back while the zones show.
 	const char* num = SpeedNumber(speed, dragging);
-	const float pillA = alpha * (1.0f - 0.75f * zones);
-	dl->AddRectFilled(pill.min, pill.max, Rgb(0x05070a, (uint32_t)(0xf4 * pillA)), pillH * 0.5f);
-	dl->AddRect(pill.min, pill.max, Fade(tint, 0.30f * pillA), pillH * 0.5f, 0, 1.0f);
+	const float pillA = alpha * (1.0f - 0.72f * zones);
+	dl->AddRectFilled(pill.min, pill.max, Fade(Ink::OnFill, 0.94f * pillA), pillH * 0.5f);
+	dl->AddRect(pill.min, pill.max, Fade(tint, 0.34f * pillA), pillH * 0.5f, 0, 1.0f);
 	{
-		const float nw = TextSize(FontRole::Dial, num).x, tw = TextSize(FontRole::Dial, times).x;
+		const float nw = TabularTextWidth(FontRole::Dial, num), tw = TextSize(FontRole::Dial, times).x;
 		const float gap = S(1.0f);
 		const float x0 = std::floor(cx - (nw + gap + tw) * 0.5f);
-		TextIn(dl, FontRole::Dial, Rect(x0, pill.min.y, x0 + nw, pill.max.y), Fade(Mix(tint, Ink::Strong, 0.6f), pillA), num, 0.0f);
+		TabularTextIn(dl, FontRole::Dial, Rect(x0, pill.min.y, x0 + nw, pill.max.y), Fade(Mix(tint, Ink::Strong, 0.65f), pillA), num, 0.0f);
 		TextIn(dl, FontRole::Dial, Rect(x0 + nw + gap, pill.min.y, x0 + nw + gap + tw, pill.max.y), Fade(tint, 0.85f * pillA), times, 0.0f);
 	}
 	// Where the handle is under the pill, its ends show above and below it.
@@ -302,20 +344,25 @@ void SpeedDial(PanelCtx& c, const Rect& r) {
 		dl->PopClipRect();
 	}
 
-	// The zones' labels while the pointer is on the dial, each on a dark chip so it reads over the ribs
-	// and the handle: the one under the pointer in its speed's tint.
+	// The zones' labels while the pointer is on the dial, each on an opaque dark chip so it reads
+	// over the ribs and the handle; active preset stays underlined so hovering never hides current speed.
 	if (zones > 0.0f) {
 		const int under = ZoneAt((mx - r.min.x) / r.W());
 		const float chipH = S(16.0f);
 		for (int i = 0; i < kZoneCount; ++i) {
 			const Rect zr(r.min.x + zw * (float)i, r.min.y, r.min.x + zw * (float)(i + 1), r.max.y);
 			const bool on = i == under && hov;
-			const ImU32 ink = on ? TintFor(SliderFor(kZones[i])) : Rgb(0xc6ceda);
+			const bool curZone = std::fabs(speed - kZones[i]) < kZones[i] * 0.03;
+			const ImU32 zTint = TintFor(SliderFor(kZones[i]));
+			const ImU32 ink = on ? zTint : (curZone ? Ink::Strong : Ink::Soft);
 			const float lw = TextSize(FontRole::Caption, kZoneLabels[i]).x + S(8.0f);
 			const ImVec2 zc = zr.Center();
 			dl->AddRectFilled(ImVec2(zc.x - lw * 0.5f, zc.y - chipH * 0.5f), ImVec2(zc.x + lw * 0.5f, zc.y + chipH * 0.5f),
-				Rgb(0x05070a, (uint32_t)(0xd8 * zones)), chipH * 0.5f);
-			TextIn(dl, FontRole::Caption, zr, Fade(ink, (on ? 1.0f : 0.6f) * zones), kZoneLabels[i], 0.5f);
+				Fade(Ink::OnFill, 0.90f * zones), chipH * 0.5f);
+			if (curZone)
+				dl->AddRect(ImVec2(zc.x - lw * 0.5f, zc.y - chipH * 0.5f), ImVec2(zc.x + lw * 0.5f, zc.y + chipH * 0.5f),
+					Fade(zTint, 0.65f * zones), chipH * 0.5f, 0, 1.0f);
+			TextIn(dl, FontRole::Caption, zr, Fade(ink, (on || curZone ? 1.0f : 0.82f) * zones), kZoneLabels[i], 0.5f);
 		}
 	}
 }

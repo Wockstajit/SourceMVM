@@ -2,6 +2,7 @@
 
 #include "../Environment/EnvironmentShaderCompiler.h"
 #include "../Debug/MvmDebugLog.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/RenderPrivateTextureScope.h"
 
 #include <d3dcompiler.h>
@@ -158,7 +159,10 @@ bool Ready(ID3D11DeviceContext* ctx) {
 	if (FAILED(device->CreateRenderTargetView(texture.Get(), &rd, &rtv))) return false;
 	if (FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &srv))) return false;
 	ComPtr<ID3D11PixelShader> ps;
-	if (FAILED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &ps))) return false;
+	{
+		Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
+		if (FAILED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &ps))) return false;
+	}
 	D3D11_RASTERIZER_DESC r{};
 	r.FillMode = D3D11_FILL_SOLID; r.CullMode = D3D11_CULL_NONE; r.DepthClipEnable = FALSE;
 	ComPtr<ID3D11RasterizerState> raster;

@@ -323,6 +323,8 @@ void initSchemaSystemOffsets()
 		"client.dll", "C_BaseEntity", "m_bHasSuccessfullyInterpolated");
 	getOffset(&g_clientDllOffsets.C_BaseEntity.m_bRenderEvenWhenNotSuccessfullyInterpolated,
 		"client.dll", "C_BaseEntity", "m_bRenderEvenWhenNotSuccessfullyInterpolated");
+	getOffset(&g_clientDllOffsets.C_BaseEntity.m_fEffects, "client.dll", "C_BaseEntity", "m_fEffects");
+	getOffset(&g_clientDllOffsets.C_BaseEntity.m_lifeState, "client.dll", "C_BaseEntity", "m_lifeState");
 
 	// Non-fatal: the environment uses these to know whether its additions are in front of or
 	// behind a smoke; unresolved just falls back to hiding them wherever a smoke covers.

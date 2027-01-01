@@ -6,6 +6,7 @@
 
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/RenderPrivateTextureScope.h"
 #include "../Render/WorldDepthExtentMath.h"
 
@@ -176,6 +177,7 @@ void Analyze(ID3D11Device* device, const Templates& t, Program& p) {
 		if (!entry) {
 			entry = std::make_unique<Layout>();
 			std::vector<uint8_t> hull, domain;
+			Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
 			if (Dx::BuildTessellationDxbc(t.hull->GetBufferPointer(), t.hull->GetBufferSize(), t.domain->GetBufferPointer(),
 					t.domain->GetBufferSize(), signature, elements, position, hull, domain)
 				&& SUCCEEDED(device->CreateHullShader(hull.data(), hull.size(), nullptr, &entry->hull))
@@ -203,7 +205,11 @@ void BuildStrip(ID3D11Device* device, const Templates& t, Program& p) {
 	ComPtr<ID3D11VertexShader> vs;
 	if (t.snippet.valid && Dx::PatchVertexShaderDxbc(p.code.data(), p.code.size(), p.viewSlot, t.snippet, code)) {
 		g_creatingShader = true;
-		const HRESULT hr = device->CreateVertexShader(code.data(), code.size(), nullptr, &vs);
+		HRESULT hr = E_FAIL;
+		{
+			Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
+			hr = device->CreateVertexShader(code.data(), code.size(), nullptr, &vs);
+		}
 		g_creatingShader = false;
 		if (SUCCEEDED(hr) && vs) {
 			g_strips.push_back(vs);

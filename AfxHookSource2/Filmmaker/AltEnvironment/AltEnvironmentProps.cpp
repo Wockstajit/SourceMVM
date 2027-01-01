@@ -7,6 +7,7 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -43,6 +44,21 @@ std::atomic<uint32_t> g_mixedBatches{0}; // batches that held hidden and shown d
 int g_frame = 0;
 bool g_wasActive = false, g_wasShow = false;
 std::string g_demoMap;
+
+// Every entity the demo's server sent, not only the first 2048 (GetHighestEntityIndex): a converted
+// CS:GO demo carries its map's brush entities from index 3000 up, and those were left as ERROR signs.
+constexpr int kNetworkedEntities = 1 << 14; // higher indices are the client's own
+int HighestDemoEntity() {
+	return AfxEntityRegistry_Ready() ? (std::min)(AfxEntityRegistry_HighestIndex(), kNetworkedEntities - 1) : kNetworkedEntities - 1;
+}
+CEntityInstance* EntityAt(int index) {
+	if (index < 0 || index >= kNetworkedEntities || !g_pEntityList || !*g_pEntityList || !g_GetEntityFromIndex) return nullptr;
+	__try {
+		return (CEntityInstance*)g_GetEntityFromIndex(*g_pEntityList, index);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return nullptr;
+	}
+}
 
 bool ReadOrigin(CEntityInstance* ent, float out[3]) {
 	const std::ptrdiff_t ob = WorldSchema_Offset(kWF_Ent_BodyComponent);
@@ -87,13 +103,13 @@ void Drop(size_t i) {
 void Scan(bool showProps) {
 	// Gone or replaced entities drop out first.
 	for (size_t i = 0; i < g_hidden.size();)
-		if (CosmeticEntFromIndex(g_hidden[i].index) != g_hidden[i].ent) Drop(i);
+		if (EntityAt(g_hidden[i].index) != g_hidden[i].ent) Drop(i);
 		else ++i;
 	const std::string ownPackage = "maps/" + g_demoMap + "/";
-	const int highest = GetHighestEntityIndex();
+	const int highest = HighestDemoEntity();
 	int added = 0, addedBroken = 0;
-	for (int i = 1; i <= highest && i < kMaxEntities; ++i) {
-		CEntityInstance* ent = CosmeticEntFromIndex(i);
+	for (int i = 1; i <= highest; ++i) {
+		CEntityInstance* ent = EntityAt(i);
 		if (!ent) {
 			g_inspectedEnt[i] = nullptr;
 			continue;
@@ -134,9 +150,9 @@ void Scan(bool showProps) {
 
 void Census() {
 	std::map<std::string, std::pair<int, std::string>> byClass;
-	const int highest = GetHighestEntityIndex();
+	const int highest = HighestDemoEntity();
 	for (int i = 1; i <= highest; ++i) {
-		CEntityInstance* ent = CosmeticEntFromIndex(i);
+		CEntityInstance* ent = EntityAt(i);
 		if (!ent || ent->IsPlayerPawn() || ent->IsPlayerController()) continue;
 		char model[260] = {};
 		CosmeticReadEntityModelPath(ent, model, sizeof(model));

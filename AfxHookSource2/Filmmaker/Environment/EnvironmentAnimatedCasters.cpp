@@ -127,6 +127,10 @@ struct State {
     ComPtr<ID3D11Buffer> publishedVertices,publishedWeaponVertices,publishedViewmodelVertices,publishedSceneVertices;
     ComPtr<ID3D11Device> device;
     UINT publishedCount=0,publishedWeaponCount=0,publishedViewmodelCount=0,publishedSceneCount=0;
+    // Exact draw order and topology, so e.g. swapped gloves cannot inherit a different
+    // mesh's previous vertices just because the total number of triangles stayed equal.
+    using ViewDraw = std::array<uint64_t,13>;
+    std::vector<ViewDraw> viewDraws, publishedViewDraws;
     // Static-material draws filtered to placed CS2 assets. A separate store: the
     // map's own triangles that pass through as degenerate points must never
     // crowd out, or overflow, the ordinary prop capture.
@@ -652,6 +656,8 @@ void NextAnimatedCasterFrame(){
             state.placedBoxCount=boxes.count[0];
         }
     }
+    state.viewDraws.swap(state.publishedViewDraws);
+    state.viewDraws.clear();
     state.count=state.weaponCount=state.viewmodelCount=state.sceneCount=state.coverageCount=state.batches=state.overflow=state.directOverflow=state.indirectOverflow=0;
     if(hadAny||hasAny||ParticleShadowStream().count)++state.generation;
     state.shadowCuller.NextFrame(state.generation);
@@ -667,11 +673,20 @@ void NextAnimatedCasterFrame(){
     state.receiverProjectionValid=false;
     state.wanted=state.requested;state.requested=false;
 }
-bool BeginAnimatedCasterDraw(ID3D11DeviceContext* ctx,UINT indices,UINT instances){
-    if(!state.wanted||state.active||!state.vertices||!ctx||!indices||!instances||indices%3||
+bool ViewmodelMotionStreams(DynamicCasterStream& current, DynamicCasterStream& previous){
+    if(state.active||!state.viewmodelCount||state.viewmodelCount!=state.publishedViewmodelCount||
+       state.viewDraws.empty()||state.viewDraws!=state.publishedViewDraws||
+       !state.viewmodelVertices||!state.publishedViewmodelVertices)return false;
+    current={state.viewmodelVertices.Get(),state.viewmodelCount};
+    previous={state.publishedViewmodelVertices.Get(),state.publishedViewmodelCount};
+    return true;
+}
+bool BeginAnimatedCasterDraw(ID3D11DeviceContext* ctx,UINT indices,UINT instances,const ViewmodelDrawRange* rtViewmodel){
+    if((!state.wanted&&!rtViewmodel)||state.active||!state.vertices||!ctx||!indices||!instances||indices%3||
        ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
     ComPtr<ID3D11VertexShader> vs;ctx->VSGetShader(&vs,nullptr,nullptr);
     const CasterVsKind vsKind=ClassifyCasterVs(vs.Get());
+    if(rtViewmodel&&vsKind!=CasterVsKind::Weapon&&vsKind!=CasterVsKind::Character)return false;
     if(vsKind==CasterVsKind::Spritecard)return BeginParticleShadowDraw(ctx,indices,instances);
     const bool debug=MvmDebugLog_Active();
     if(vsKind==CasterVsKind::Other&&!debug)return false;
@@ -681,6 +696,7 @@ bool BeginAnimatedCasterDraw(ID3D11DeviceContext* ctx,UINT indices,UINT instance
     // Native primary world depth-range pass only. The .95 range alone does not
     // establish third-person versus first-person pose ownership.
     const bool viewmodel=std::abs(vp.MaxDepth-.1f)<1e-6f;
+    if(rtViewmodel&&!viewmodel)return false;
     if(count!=1||vp.Width<256||vp.Height<256||vp.MinDepth!=0||(!viewmodel&&std::abs(vp.MaxDepth-.95f)>1e-6f)){
         // Which other passes draw skinned characters (engine shadow cascades would carry the
         // players the main view culls). Once per shader and viewport shape.
@@ -908,6 +924,17 @@ bool BeginAnimatedCasterDraw(ID3D11DeviceContext* ctx,UINT indices,UINT instance
     if(placed){ctx->GSGetConstantBuffers(1,1,&state.previousBoxConstants);auto boxes=state.placedBoxes.Get();ctx->GSSetConstantBuffers(1,1,&boxes);state.activeBoxes=true;}
     ctx->GSSetShader(capture.Get(),nullptr,0);
     buffer=cutout?state.cutoutVertices.Get():vertexCoverage?state.coverageVertices.Get():viewmodel?state.viewmodelVertices.Get():placed?state.placedVertices.Get():scene?state.sceneVertices.Get():weapon?state.weaponVertices.Get():state.vertices.Get();UINT offset=classCount*(cutout?20:vertexCoverage?16:12);ctx->SOSetTargets(1,&buffer,&offset);
+    if(viewmodel){
+        const ViewmodelDrawRange range=rtViewmodel?*rtViewmodel:ViewmodelDrawRange{};
+        ComPtr<ID3D11Buffer> vb,ib;
+        UINT stride=0,vbOffset=0,ibOffset=0;
+        DXGI_FORMAT format=DXGI_FORMAT_UNKNOWN;
+        ctx->IAGetVertexBuffers(0,1,&vb,&stride,&vbOffset);
+        if(range.indexed)ctx->IAGetIndexBuffer(&ib,&format,&ibOffset);
+        state.viewDraws.push_back({uintptr_t(vs.Get()),uintptr_t(vb.Get()),uintptr_t(ib.Get()),
+            indices,instances,range.first,UINT(range.baseVertex),range.firstInstance,stride,vbOffset,
+            ibOffset,UINT(format),rtViewmodel?1u:0u});
+    }
     state.activeOffset=offset;
     state.activeWeapon=weapon;
     state.activeScene=scene&&!cutout&&!vertexCoverage&&!placed;

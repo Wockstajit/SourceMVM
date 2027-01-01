@@ -33,10 +33,6 @@ bool IsCommon(const std::string& id) {
 		" sky skyDirection.yaw skyDirection.pitch skyMirror skyColor cloudColor cloudDensity cloudSize cloudDrift cloudBrightness"
 		" worldColors.world worldStrength smokeColors.T smokeColors.CT"
 		" env.exposure env.saturation env.contrast env.tint env.bloom env.vignette env.grain env.chromatic"
-		" env.sky env.timeOfDay env.sunPath env.sunHeight env.sunAzimuth env.sunElevation env.sunPower env.haze env.stars env.sunColor"
-		" env.moon env.moonPhase env.moonSize env.moonColor"
-		" env.clouds env.hideMapClouds env.coverage env.density env.cloudBase env.windSpeed env.cloudRain"
-		" env.mapLightPower env.ambient env.playerFill env.bounce env.sunAngle env.lampAngle env.shadowSoftness env.exposureBias"
 		" env.fogDensity env.fogStart env.fogHeight env.fogNoise env.fogColor env.lightShafts"
 		" env.groundFog env.groundFogCoverage env.groundFogHeight env.groundFogSoftness env.groundFogWisps env.groundFogWispSize"
 		" env.groundFogStreak env.groundFogDetail env.groundFogBillowSize env.groundFogColor env.groundFogSun env.groundFogShade"
@@ -46,12 +42,13 @@ bool IsCommon(const std::string& id) {
 		" env.wet env.puddles env.snow env.snowDepth env.sand env.sandDepth env.sandHarmonize env.sandColor env.tumbleweeds env.storm"
 		" env.stormStrength env.stormInterval env.stormRadius"
 		" lens.dof.focus lens.dof.fstop lens.dof.focalLength lens.flare.intensity lens.flare.halo lens.flare.streak lens.flare.dirt ";
-	return common.find(" " + id + " ") != std::string::npos;
+	// Every ray tracing key has its row on the Ray Tracing card.
+	return id.rfind("rt.", 0) == 0 || common.find(" " + id + " ") != std::string::npos;
 }
 
 // The order Look's cards come in (CONFIG's rail order); anything else follows.
 int LookRank(const std::string& gid) {
-	static const char* const order[] = { "environment.looks", "environment.sky", "effects.sky", "effects.lighting", "environment.lighting",
+	static const char* const order[] = { "environment.looks", "environment.raytracing", "effects.sky", "effects.lighting",
 		"environment.fog", "environment.weather", "environment.ground", "environment.lightning" };
 	for (int i = 0; i < (int)(sizeof(order) / sizeof(order[0])); ++i)
 		if (gid == order[i]) return i;

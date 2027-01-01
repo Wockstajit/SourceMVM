@@ -2,6 +2,7 @@
 #include "RelightLightEditor.h"
 #include "RelightLightEditorMath.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Platform/AtomicFile.h"
 #include <cstdlib>
@@ -150,6 +151,7 @@ bool GpuReady(ID3D11Device* device) {
     D3D11_RASTERIZER_DESC rd{};
     rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE;
     D3D11_DEPTH_STENCIL_DESC dd{};
+    Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
     if (FAILED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &g_gpu.vs)) ||
         FAILED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &g_gpu.ps)) ||
         FAILED(device->CreateBuffer(&b, nullptr, &g_gpu.buffer)) ||
@@ -181,7 +183,7 @@ void ApplyLightChoices(Scene& scene) {
     const uint64_t mapHash = MapHash(scene.map);
     if (!editing && !g_mapNeedsLoad.load(std::memory_order_acquire) &&
         mapHash == g_loadedMapHash.load(std::memory_order_acquire) &&
-        (!scene.enabled || !g_hasOff.load(std::memory_order_acquire))) {
+        !g_hasOff.load(std::memory_order_acquire)) {
         return;
     }
     std::lock_guard<std::mutex> lock(g_lock);

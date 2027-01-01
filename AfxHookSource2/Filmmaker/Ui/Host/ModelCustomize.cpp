@@ -142,7 +142,14 @@ void FillCustomizeModel(CustomizeModel& out) {
 	lastOut = &out;
 	const std::string& json = CustomizeTarget_StateJson();
 	JsonValue root;
-	if (JsonParse(json, root)) ReadState(root, out);
+	if (!json.empty() && JsonParse(json, root)) {
+		ReadState(root, out);
+	} else {
+		out.target = -1;
+		out.spectated = -1;
+		out.source.clear();
+		out.players.clear();
+	}
 }
 
 } // namespace Ui

@@ -14,13 +14,18 @@
 
 #include <algorithm>
 #include <cmath>
-#include <string>
 #include <vector>
 
 namespace Filmmaker {
 namespace Ui {
 
 namespace {
+
+struct DebugRow {
+	const char* label;
+	const char* value; // nullptr marks a group section header
+	ImU32 color;
+};
 
 class ViewportDebugHudImpl : public Hud {
 public:
@@ -29,54 +34,119 @@ public:
 	bool Visible(PanelCtx& c) override { return c.m.hud.viewport.on; }
 
 	void Draw(PanelCtx& c, const Rect& game) override {
+		HudScope scope;
 		const HudModel::Viewport& v = c.m.hud.viewport;
 		const ImVec2 scr = ImGui::GetIO().DisplaySize;
-		std::vector<std::string> lines;
-		const auto add = [&](const char* s) { lines.emplace_back(s); };
-		add(Fmt("window        %.0f x %.0f", scr.x, scr.y));
-		add(Fmt("ui scale      %.4f", Scale()));
-		add(Fmt("aspect        %.4f", scr.y > 0.0f ? scr.x / scr.y : 0.0f));
-		add("-- game picture (shell) --");
-		add(Fmt("px            x=%.0f y=%.0f w=%.0f h=%.0f", game.min.x, game.min.y, game.W(), game.H()));
-		if (scr.x > 0.0f && scr.y > 0.0f)
-			add(Fmt("frac          x0=%.4f y0=%.4f x1=%.4f y1=%.4f", game.min.x / scr.x, game.min.y / scr.y, game.max.x / scr.x,
-				game.max.y / scr.y));
-		add("-- request (host, last frame) --");
-		if (v.requested) {
-			add(Fmt("frac          x0=%.4f y0=%.4f x1=%.4f y1=%.4f", v.rx0, v.ry0, v.rx1, v.ry1));
-			add(Fmt("expected px   x=%.0f y=%.0f w=%.0f h=%.0f", v.rx0 * v.bbW, v.ry0 * v.bbH, (v.rx1 - v.rx0) * v.bbW,
-				(v.ry1 - v.ry0) * v.bbH));
-		} else {
-			add("none: the game draws full screen");
-		}
-		add("-- world blit (render layer) --");
-		add(Fmt("blitRan=%s  rectValid=%s", v.blitRan ? "YES" : "no", v.requested ? "yes" : "no"));
-		add(Fmt("render target %d x %d", v.bbW, v.bbH));
-		add(Fmt("actual px     x=%.0f y=%.0f w=%.0f h=%.0f", v.vx, v.vy, v.vw, v.vh));
-		if (v.blitRan) {
-			// The shell's rect is in client px; the render target is the client area, so they compare 1:1.
-			const float tol = 2.0f;
-			const bool match = std::fabs(game.min.x - v.vx) <= tol && std::fabs(game.min.y - v.vy) <= tol
-				&& std::fabs(game.W() - v.vw) <= tol && std::fabs(game.H() - v.vh) <= tol;
-			add(match ? "blit rect match YES" : "blit rect match NO  <-- game picture vs blit differ");
+		const float tol = 2.0f;
+		const bool match = v.blitRan && std::fabs(game.min.x - v.vx) <= tol && std::fabs(game.min.y - v.vy) <= tol
+			&& std::fabs(game.W() - v.vw) <= tol && std::fabs(game.H() - v.vh) <= tol;
+		const bool mismatch = v.blitRan && !match;
+
+		// Fixed stack row table backed by Fmt()'s ring buffer (zero per-frame heap allocations).
+		DebugRow rows[16];
+		int n = 0;
+		const auto kv = [&](const char* label, const char* value, ImU32 color) {
+			if (n < 16) rows[n++] = { label, value, color };
+		};
+		const auto sec = [&](const char* title) {
+			if (n < 16) rows[n++] = { title, nullptr, Ink::Muted };
+		};
+
+		const float aspect = scr.y > 0.0f ? scr.x / scr.y : 0.0f;
+		kv("Window", Fmt("%.0f x %.0f  (%.3f)", scr.x, scr.y, aspect), Ink::Body);
+		kv("UI scale", Fmt("%.4f", Scale()), Ink::Body);
+
+		sec("SHELL GAME RECT");
+		kv("Rect px", Fmt("%.0f, %.0f  %.0fx%.0f", game.min.x, game.min.y, game.W(), game.H()), Ink::Strong);
+		if (scr.x > 0.0f && scr.y > 0.0f) {
+			kv("Frac", Fmt("%.3f, %.3f .. %.3f, %.3f",
+				game.min.x / scr.x, game.min.y / scr.y, game.max.x / scr.x, game.max.y / scr.y), Ink::Soft);
 		}
 
-		const float pad = S(10.0f);
+		sec("HOST REQUEST");
+		if (v.requested) {
+			kv("Expected", Fmt("%.0f, %.0f  %.0fx%.0f",
+				v.rx0 * v.bbW, v.ry0 * v.bbH, (v.rx1 - v.rx0) * v.bbW, (v.ry1 - v.ry0) * v.bbH), Ink::Strong);
+			kv("Frac", Fmt("%.3f, %.3f .. %.3f, %.3f", v.rx0, v.ry0, v.rx1, v.ry1), Ink::Soft);
+		} else {
+			kv("Request", "Full screen (none)", Ink::Muted);
+		}
+
+		sec("RENDER BLIT");
+		kv("Target", Fmt("%d x %d  (%s)", v.bbW, v.bbH, v.blitRan ? "blit" : "off"), v.blitRan ? Ink::Ok : Ink::Muted);
+		kv("Actual px", Fmt("%.0f, %.0f  %.0fx%.0f", v.vx, v.vy, v.vw, v.vh),
+			v.blitRan ? (match ? Ink::Ok : Ink::Danger) : Ink::Muted);
+		if (mismatch) {
+			kv("Delta", Fmt("dx%+.0f dy%+.0f dw%+.0f dh%+.0f",
+				v.vx - game.min.x, v.vy - game.min.y, v.vw - game.W(), v.vh - game.H()), Ink::Danger);
+		}
+
 		const char* caption = T("VIEWPORT DEBUG");
-		float w = CaptionWidth(caption);
-		for (const std::string& l : lines) w = std::max(w, TextSize(FontRole::NumSmall, l.c_str()).x);
-		const float lh = LineH(FontRole::NumSmall) * 1.3f;
-		const float h = pad + LineH(FontRole::Caption) + S(8.0f) + lh * (float)lines.size() + pad;
-		// Top left of the game picture, below any panel there (Viewfinder's status card).
-		const Rect card = ClearDown(Rect::XYWH(game.min.x + S(8.0f), game.min.y + S(40.0f), w + pad * 2.0f, h), game, PanelRects(game));
+		const char* statusText = mismatch ? "MISMATCH" : (v.blitRan ? "MATCH" : "NO BLIT");
+		const NoticeTone statusTone = mismatch ? NoticeTone::Danger : (v.blitRan ? NoticeTone::Ok : NoticeTone::Info);
+
+		const float pad = S(12.0f);
+		const float kvGap = S(16.0f);
+		const float rowH = S(19.0f);
+		const float secH = S(20.0f);
+		const float headH = S(10.0f) + std::max(LineH(FontRole::Caption), S(18.0f)) + S(10.0f);
+
+		// Size width from worst-case representative tabular strings so dragging splitters never
+		// wobbles the card horizontally.
+		float w = CaptionWidth(caption) + S(14.0f) + std::max(BadgeWidth("MISMATCH"), BadgeWidth(statusText)) + pad * 2.0f;
+		w = std::max(w, TextSize(FontRole::Small, "Actual px").x + kvGap
+			+ TextSize(FontRole::NumSmall, "0.000, 0.000 .. 1.000, 1.000").x + pad * 2.0f);
+		for (int i = 0; i < n; ++i) {
+			if (!rows[i].value) w = std::max(w, CaptionWidth(rows[i].label, 1.3f, FontRole::Tiny) + pad * 2.0f);
+			else w = std::max(w, TextSize(FontRole::Small, rows[i].label).x + kvGap
+				+ TextSize(FontRole::NumSmall, rows[i].value).x + pad * 2.0f);
+		}
+
+		float bodyH = S(8.0f);
+		for (int i = 0; i < n; ++i) bodyH += rows[i].value ? rowH : (S(6.0f) + secH);
+		bodyH += S(8.0f);
+
+		const Rect safe = HudSafeRect(game);
+		w = std::ceil(std::min(w, std::max(S(240.0f), safe.W() - S(16.0f))));
+		const float h = std::ceil(headH + bodyH);
+
+		// Top left inside safe bounds, clear of Viewfinder's status card and any open Marker card.
+		std::vector<Rect> panels = PanelRects(game);
+		Rect marker;
+		if (MarkerCardRect(marker)) panels.push_back(marker);
+		const Rect card = ClearDown(Rect::XYWH(safe.min.x, safe.min.y, w, h), game, panels);
+
 		ImDrawList* dl = HudBackground();
 		GlassCard(dl, card);
-		Caption(dl, ImVec2(card.min.x + pad, card.min.y + pad), Ink::Ok, caption);
-		float y = card.min.y + pad + LineH(FontRole::Caption) + S(8.0f);
-		for (const std::string& l : lines) {
-			Text(dl, FontRole::NumSmall, ImVec2(card.min.x + pad, y), Ink::Ok, l.c_str());
-			y += lh;
+		if (mismatch)
+			dl->AddRect(card.min, card.max, Ink::DangerLine, S(HudSurface().panelRadius), 0, 1.0f);
+
+		const float x0 = card.min.x + pad, x1 = card.max.x - pad;
+		const float headCY = card.min.y + headH * 0.5f;
+		Caption(dl, ImVec2(x0, headCY - LineH(FontRole::Caption) * 0.5f), mismatch ? Ink::Danger : Ink::Strong, caption);
+		const float bw = BadgeWidth(statusText);
+		const float bh = S(18.0f);
+		Badge(dl, Rect::XYWH(x1 - bw, headCY - bh * 0.5f, bw, bh), statusText, statusTone);
+		CardRule(dl, card, card.min.y + headH);
+
+		dl->PushClipRect(ImVec2(x0, card.min.y + headH), ImVec2(x1, card.max.y), true);
+		float y = card.min.y + headH + S(8.0f);
+		for (int i = 0; i < n; ++i) {
+			if (!rows[i].value) {
+				y += S(3.0f);
+				CardRule(dl, card, y);
+				y += S(3.0f);
+				const Rect sr(x0, y, x1, y + secH);
+				Caption(dl, ImVec2(x0, sr.Center().y - LineH(FontRole::Tiny) * 0.5f), Ink::Muted, rows[i].label, 1.3f, FontRole::Tiny);
+				y += secH;
+				continue;
+			}
+			const Rect r(x0, y, x1, y + rowH);
+			TextIn(dl, FontRole::Small, r, Ink::Soft, rows[i].label, 0.0f);
+			TextIn(dl, FontRole::NumSmall, r, rows[i].color, rows[i].value, 1.0f);
+			y += rowH;
 		}
+		dl->PopClipRect();
 	}
 };
 

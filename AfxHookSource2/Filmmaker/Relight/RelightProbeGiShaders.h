@@ -101,10 +101,10 @@ void VoxelStaticPS(VoxelPixel i) {
 // ---- region voxel lookup: stable map occupancy ----
 Texture3D<uint> staticVoxels:register(t0);
 uint RegionVoxel(int3 cell) {
-    if(any(cell<0)||any(cell>=(int)gridInfo.x))return 0;
     int3 s=cell+(int3)staticOffset.xyz;
-    if(any(s<0)||any(s>=(int3)staticDims.xyz))return 0;
-    return staticVoxels[s];
+    uint res=0;
+    if(all((uint3)cell<(uint)gridInfo.x)&&all((uint3)s<(uint3)staticDims.xyz))res=staticVoxels[s];
+    return res;
 }
 
 )HLSL"
@@ -133,10 +133,13 @@ RWByteAddressBuffer reflectionNormOutput:register(u7);
 // Hardware trilinear filtering alone blends the far side of walls into every bounce.
 float3 ProbeIrradiance(float3 p,float3 n) {
     const float resolution=PROBE_RESOLUTION;
+    const uint resU=(uint)PROBE_RESOLUTION;
     float3 q=clamp((p-gridLowSize.xyz)/gridLowSize.w*resolution,.5,resolution-.5);
     int3 base=(int3)floor(q-.5);float3 fraction=frac(q-.5);
+    float3 n2=n*n;
+    uint3 hemiFace=uint3(n.x>=0?0u:3u,n.y>=0?1u:4u,n.z>=0?2u:5u);
     float3 result=0;float total=0;
-    [unroll]for(uint corner=0;corner<8;++corner){
+    [loop]for(uint corner=0;corner<8;++corner){
         int3 offset=int3(corner&1,(corner>>1)&1,(corner>>2)&1);
         int3 cell=clamp(base+offset,0,(int)resolution-1);
         float3 delta=q-(float3(cell)+.5);
@@ -146,26 +149,32 @@ float3 ProbeIrradiance(float3 p,float3 n) {
         uint relocatedAxis=(uint)floor(code);
         delta-=float3(relocatedAxis==1,relocatedAxis==2,relocatedAxis==3)*magnitude;
         float rawSquared=dot(delta,delta),distanceSquared=max(rawSquared,.0001);
+        float dist=sqrt(distanceSquared);
         float3 angular=rawSquared>1e-8?delta*delta/rawSquared:float3(1,1,1)/3;
         float visibility=0;
-        [unroll]for(uint axis=0;axis<3;++axis){
-            uint band=axis+(delta[axis]>=0?0:3);
-            float4 moments=band==0?band0:distanceHistory.Load(int4(cell.xy,cell.z+band*(uint)resolution,0));
-            float beyond=max(sqrt(distanceSquared)-moments.x,0);
+        [loop]for(uint axis=0;axis<3;++axis){
+            float da=axis==0?delta.x:axis==1?delta.y:delta.z;
+            float aa=axis==0?angular.x:axis==1?angular.y:angular.z;
+            uint band=axis+(da>=0?0u:3u);
+            float4 moments=band0;
+            if(band!=0)moments=distanceHistory.Load(int4(cell.xy,cell.z+band*resU,0));
+            float beyond=max(dist-moments.x,0);
             float variance=max(moments.y-moments.x*moments.x,.0001);
             float v=variance/(variance+beyond*beyond);
-            visibility+=angular[axis]*v*v*v*moments.z;
+            visibility+=aa*v*v*v*moments.z;
         }
         float3 trilinear=lerp(1-fraction,fraction,float3(offset));
         float facing=max(.0001,(1-dot(delta,n)*rsqrt(distanceSquared))*.5);
         float weight=trilinear.x*trilinear.y*trilinear.z*visibility*(facing*facing+.02);
         if(weight<=1e-8)continue;
         float3 color=0;float valid=0;
-        [unroll]for(uint hemisphere=0;hemisphere<3;++hemisphere){
-            float angular=n[hemisphere]*n[hemisphere];if(angular<1e-4)continue;
-            uint face=hemisphere+(n[hemisphere]>=0?0:3);
-            float4 h=previousProbes.Load(int4(cell.xy,cell.z+face*(uint)resolution,0));
-            if(h.a>=0){color+=angular*(h.rgb+h.a*sky.rgb);valid+=angular;}
+        [loop]for(uint hemisphere=0;hemisphere<3;++hemisphere){
+            float a=hemisphere==0?n2.x:hemisphere==1?n2.y:n2.z;
+            if(a>=1e-4){
+                uint face=hemisphere==0?hemiFace.x:hemisphere==1?hemiFace.y:hemiFace.z;
+                float4 h=previousProbes.Load(int4(cell.xy,cell.z+face*resU,0));
+                if(h.a>=0){color+=a*(h.rgb+h.a*sky.rgb);valid+=a;}
+            }
         }
         result+=weight*color;total+=weight*valid;
     }
@@ -183,19 +192,22 @@ float CubeFaceEnergy(float3 ndc) {
 // A cube shadow record (Relight::ToCubeShadowRecord, row 21.w -12347): one record for the six
 // faces, their rects in rows 23-28 and depth a + b / axis distance in row 22. Blends the faces as
 // six face records (CubeFaceEnergy each) would.
-float CubeShadowVisibility(Light light,float3 p) {
-    float3 d=p-light.row[8].xyz,a=abs(d);float m=max(a.x,max(a.y,a.z));
+float CubeShadowVisibility(uint lightIdx,float3 lightPos,float2 depthAB,float3 p) {
+    float3 d=p-lightPos,a=abs(d);float m=max(a.x,max(a.y,a.z));
     float3 w=smoothstep(.9,1,a/max(m,1e-6));w/=max(dot(w,float3(1,1,1)),1e-6);
     float visibility=0;
-    [unroll]for(uint k=0;k<3;++k){
-        if(w[k]<=0)continue;
-        float s=d[k]<0?-1:1;uint face=2*k+(d[k]<0?1:0);
+    [loop]for(uint k=0;k<3;++k){
+        float wk=k==0?w.x:k==1?w.y:w.z;
+        if(wk<=0)continue;
+        float dk=k==0?d.x:k==1?d.y:d.z;
+        float ak=k==0?a.x:k==1?a.y:a.z;
+        float s=dk<0?-1:1;uint face=2*k+(dk<0?1u:0u);
         float2 uv=k==0?float2(s*d.y,d.z):k==1?float2(-s*d.x,d.z):float2(s*d.x,d.y);
-        float4 rect=light.row[23+face];
-        float2 atlas=uv/a[k]*(1/1.111111111)*rect.zw+rect.xy; // the face record's narrowed NDC
-        float depth=light.row[22].y+light.row[22].z/a[k];
+        float4 rect=lights[lightIdx].row[23+face];
+        float2 atlas=uv/ak*(1/1.111111111)*rect.zw+rect.xy; // the face record's narrowed NDC
+        float depth=depthAB.x+depthAB.y/ak;
         if(depth<=0)continue; // inside the face's near plane its face record was culled
-        visibility+=w[k]*shadowAtlas.SampleCmpLevelZero(shadowSampler,atlas,depth-.001);
+        visibility+=wk*shadowAtlas.SampleCmpLevelZero(shadowSampler,atlas,depth-.001);
     }
     return visibility;
 }
@@ -208,7 +220,7 @@ void InjectVoxel(uint3 id,uint packed,uint brick) {
     float3 front=0,back=0;
     uint first=brickOffsets[brick],last=brickOffsets[brick+1];
     [loop]for(uint k=first;k<last;++k) {
-        Light light=lights[brickRecords[k]];bool local=light.row[8].w>0;
+        uint lightIdx=brickRecords[k];Light light=lights[lightIdx];bool local=light.row[8].w>0;
         float3 delta=local?light.row[8].xyz-p:light.row[8].xyz;
         float d2=max(dot(delta,delta),1e-5);float3 l=delta*rsqrt(d2);
         float ndotl=dot(n,l);
@@ -248,7 +260,7 @@ void InjectVoxel(uint3 id,uint packed,uint brick) {
         // Match native cube-face energy normalization in the overlapping cull wedges.
         if(light.row[21].w==-12346)attenuation*=CubeFaceEnergy(ndc);
         float visibility=1;
-        if(light.row[21].w==-12347)visibility=CubeShadowVisibility(light,position4.xyz);
+        if(light.row[21].w==-12347)visibility=CubeShadowVisibility(lightIdx,light.row[8].xyz,light.row[22].yz,position4.xyz);
         else if(light.row[13].z>0&&clip.w>0) {
             float3 q=clip.xyz/clip.w;
             float2 uv=q.xy*light.row[13].zw+light.row[13].xy;
@@ -263,8 +275,11 @@ void InjectVoxel(uint3 id,uint packed,uint brick) {
     // Light arriving from the previous bounce solution: surfaces lit only by bounce relight
     // their surroundings in turn (converges to multiple bounces over successive frames).
     if(probeInfo.z>0){
-        front+=ProbeIrradiance(p+n*gridInfo.y,n)*probeInfo.z;
-        back+=ProbeIrradiance(p-n*gridInfo.y,-n)*probeInfo.z;
+        [loop]for(uint side=0;side<2;++side){
+            float s=side==0?1:-1;
+            float3 bounce=ProbeIrradiance(p+n*(s*gridInfo.y),n*s)*probeInfo.z;
+            if(side==0)front+=bounce;else back+=bounce;
+        }
     }
     // Cloth is the one surface whose faces share their light (VOXEL_CLOTH).
     float share=VoxelIsCloth(packed)?CLOTH_PASS:0;
@@ -287,7 +302,7 @@ void CompactBricksCS(uint3 gid:SV_GroupID,uint3 gtid:SV_GroupThreadID) {
     if(gtid.x==0&&gtid.y==0)s_brickOccupied=0;
     GroupMemoryBarrierWithGroupSync();
     uint anySolid=0;
-    [unroll]for(uint lz=0;lz<8;++lz){
+    [loop]for(uint lz=0;lz<8;++lz){
         uint3 id=uint3(gid.xy*8+gtid.xy,gid.z*8+lz);
         uint packed=RegionVoxel(int3(id));
         if(packed&0x80000000u)anySolid=1;
@@ -447,31 +462,41 @@ void ProbeCS(uint3 id:SV_DispatchThreadID) {
     // One lane traces one hemisphere, not six serial hemispheres. Keep every
     // sample and world seed; independent bands can now occupy separate GPU waves.
     uint mode=(uint)ground.y,band;
+    bool active=true;
     if(mode==4){
         band=id.y/8;
         uint index=(id.x/8)*64+(id.y%8)*8+id.x%8;
-        if(index>=visibleList.Load(12))return;
-        uint cell=visibleList.Load(16+index*4);
-        id=uint3(cell%PROBE_RESOLUTION,(cell/PROBE_RESOLUTION)%PROBE_RESOLUTION,cell/(PROBE_RESOLUTION*PROBE_RESOLUTION));
+        if(index>=visibleList.Load(12))active=false;
+        else{
+            uint cell=visibleList.Load(16+index*4);
+            id=uint3(cell%PROBE_RESOLUTION,(cell/PROBE_RESOLUTION)%PROBE_RESOLUTION,cell/(PROBE_RESOLUTION*PROBE_RESOLUTION));
+        }
     }else{
         uint layers=mode==0?(uint)probeInfo.x:mode==1?16:PROBE_RESOLUTION;
         band=id.z/layers;id.z%=layers;
     }
     const uint resolution=PROBE_RESOLUTION;const uint stride=max(resolution/(uint)probeInfo.x,1);
     const float spacing=gridLowSize.w/resolution;
-    int3 nearBase=clamp((int3)floor((reflection.xyz-gridLowSize.xyz)/spacing)-8,0,(int)resolution-16);
-    if(mode==0){
-        int3 base=(int3)round(gridLowSize.xyz/spacing);
-        uint phase=uint((int)gridInfo.w+(base.x+(int)id.x)*3+(base.y+(int)id.y)*5-base.z)%stride;
-        id.z=id.z*stride+phase;
-        if(reflection.w>0&&all((int3)id>=nearBase)&&all((int3)id<nearBase+16))return;
-    }else if(mode==1)id+=uint3(nearBase);
-    if(mode<2&&ground.z>0&&visibleProbes.Load(int4(id,0))!=0)return;
-    float age=historyInput.Load(int4(id,0)).a;
-    bool exposed=age<-.5&&age>-1.5;
+    if(active){
+        int3 nearBase=clamp((int3)floor((reflection.xyz-gridLowSize.xyz)/spacing)-8,0,(int)resolution-16);
+        if(mode==0){
+            int3 base=(int3)round(gridLowSize.xyz/spacing);
+            uint phase=uint((int)gridInfo.w+(base.x+(int)id.x)*3+(base.y+(int)id.y)*5-base.z)%stride;
+            id.z=id.z*stride+phase;
+            if(reflection.w>0&&all((int3)id>=nearBase)&&all((int3)id<nearBase+16))active=false;
+        }else if(mode==1)id+=uint3(nearBase);
+    }
+    if(active&&mode<2&&ground.z>0&&visibleProbes.Load(int4(id,0))!=0)active=false;
     // Uninitialized borders/camera cuts are handled exactly once, by mode 2.
-    if(mode==3){if(visibleProbes.Load(int4(id,0))==0)return;}
-    else if(mode!=4&&(mode==2)!=exposed)return;
+    if(active){
+        if(mode==3){if(visibleProbes.Load(int4(id,0))==0)active=false;}
+        else if(mode!=4){
+            float age=historyInput.Load(int4(id,0)).a;
+            bool exposed=age<-.5&&age>-1.5;
+            if((mode==2)!=exposed)active=false;
+        }
+    }
+    if(!active)return;
     float3 p=gridLowSize.xyz+(float3(id)+.5)*spacing;
     int3 worldCell=(int3)round(p/spacing-.5);
     // A probe whose own voxel holds geometry sits in or against a surface: its cones start
@@ -488,17 +513,19 @@ void ProbeCS(uint3 id:SV_DispatchThreadID) {
         // Never relocate a probe out of a two-sided cell (thin roof eave, thin wall): its stored
         // normal belongs to whichever side won voxelization, so relocating can push an indoor/eave
         // probe onto the sunlit roof top and leak light onto the dark underside.
-        if(!(voxel&VOXEL_TWO_SIDED)){
+        if(!(voxel&VOXEL_TWO_SIDED)&&gridInfo.y<=spacing*.5){
             float best=-2;float3 surfaceNormal=VoxelNormal(voxel);
-            [unroll]for(uint candidate=0;candidate<6;++candidate){
+            float relocStep=gridInfo.y/spacing;
+            [loop]for(uint candidate=0;candidate<6;++candidate){
                 uint axis=candidate%3;float sign=candidate<3?1:-1;
-                float3 direction=float3(axis==0,axis==1,axis==2)*sign;
-                int3 target=cell+(int3)direction;
-                if(any(target<0)||any(target>=(int)gridInfo.x)||gridInfo.y>gridLowSize.w/resolution*.5)continue;
+                int3 stepDir=int3(axis==0?1:0,axis==1?1:0,axis==2?1:0)*(candidate<3?1:-1);
+                int3 target=cell+stepDir;
+                if(any((uint3)target>=(uint)gridInfo.x))continue;
                 if(RegionVoxel(target)&0x80000000u)continue;
+                float3 direction=float3(stepDir);
                 float score=dot(surfaceNormal,direction);
                 if(score>best){best=score;valid=true;origin=p+direction*gridInfo.y;
-                    relocation=sign*(axis+1+gridInfo.y/(gridLowSize.w/resolution));}
+                    relocation=sign*(axis+1+relocStep);}
             }
         }
     }
@@ -527,6 +554,8 @@ void ProbeCS(uint3 id:SV_DispatchThreadID) {
         distanceOutput[texel]=float4(reset?moments:lerp(previous.xy,moments,blend),1,relocation);
     }
 }
+)HLSL"
+R"HLSL(
 // Carries the whole history and distance volumes into the ping-pong target before a trace writes
 // its probes there. Same values as CopyResource; the copy engine moved these 3D volumes slowly.
 [numthreads(4,4,4)]
@@ -563,54 +592,62 @@ bool ProbeWallBetween(float3 start,int3 q,int3 offset) {
     }
     return false;
 }
+static const int3 kComposeOffsets[6]={int3(1,0,0),int3(-1,0,0),int3(0,1,0),int3(0,-1,0),int3(0,0,1),int3(0,0,-1)};
 [numthreads(8,8,1)]
 void ComposeCS(uint3 id:SV_DispatchThreadID) {
     // All six irradiance bands use the same relocated probe origins. Trace each
     // neighbour connection once, then reuse its visibility for every band.
     const uint resolution=PROBE_RESOLUTION;const int3 q=int3(id);
-    const int3 offsets[6]={int3(1,0,0),int3(-1,0,0),int3(0,1,0),int3(0,-1,0),int3(0,0,1),int3(0,0,-1)};
     const float3 origin=ProbeOrigin(q);
     uint visible=0;
-    [unroll]for(uint i=0;i<6;++i){int3 n=q+offsets[i];
-        if(all(n>=0)&&all(n<(int)resolution)&&!ProbeWallBetween(origin,q,offsets[i]))visible|=1u<<i;
+    [loop]for(uint i=0;i<6;++i){
+        int3 off=kComposeOffsets[i];int3 n=q+off;
+        if(all(n>=0)&&all(n<(int)resolution)&&!ProbeWallBetween(origin,q,off))visible|=1u<<i;
     }
-    float4 bandVal[6];
-    bool bandOk[6];
-    [unroll]for(uint band=0;band<6;++band){
+    // Subtle multi-bounce indirect toe proportional to sky radiance so deeply shadowed archways
+    // never crush to pitch black (0,0,0), without causing glow under eaves or at night.
+    float3 softToe=sky.rgb*(.025+.015*saturate(giInfo.w));
+    float3 axisSum0=0,axisSum1=0,axisSum2=0;
+    float axisCnt0=0,axisCnt1=0,axisCnt2=0;
+    uint missingMask=0;
+    [loop]for(uint band=0;band<6;++band){
         uint3 address=uint3(id.xy,id.z+band*resolution);
         float4 transport=transportInput[address];
         // Valid centres keep double weight. An invalid centre is filled only
         // from open, initialized neighbours, exactly as in the per-band pass.
         float weight=transport.a>=0?2:0;
         float4 sum=transport.a>=0?transport*2:0;
-        [unroll]for(uint i=0;i<6;++i){if(!(visible&(1u<<i)))continue;
-            int3 n=q+offsets[i];float4 v=transportInput[uint3(n.xy,n.z+band*resolution)];
+        [loop]for(uint i=0;i<6;++i){if(!(visible&(1u<<i)))continue;
+            int3 n=q+kComposeOffsets[i];float4 v=transportInput[uint3(n.xy,n.z+band*resolution)];
             if(v.a>=0){sum+=v;weight+=1;}
         }
-        bandOk[band]=weight>0;
-        bandVal[band]=weight>0?sum/weight:0;
+        if(weight>0){
+            float4 val=sum/weight;
+            uint axis=band%3;
+            if(axis==0){axisSum0+=val.rgb;axisCnt0+=1;}
+            else if(axis==1){axisSum1+=val.rgb;axisCnt1+=1;}
+            else {axisSum2+=val.rgb;axisCnt2+=1;}
+            float3 lit=val.rgb*giInfo.w+val.a*sky.rgb;
+            float lum=dot(lit,float3(.2126,.7152,.0722));
+            lit+=softToe/(1.+lum*10.);
+            // Sky radiance and bounce gain are live: an edit shows next frame.
+            composedOutput[address]=float4(lit,1);
+        }else missingMask|=1u<<band;
     }
-    // Subtle multi-bounce indirect toe proportional to sky radiance so deeply shadowed archways
-    // never crush to pitch black (0,0,0), without causing glow under eaves or at night.
-    float3 softToe=sky.rgb*(.025+.015*saturate(giInfo.w));
-    [unroll]for(uint band=0;band<6;++band){
-        uint3 address=uint3(id.xy,id.z+band*resolution);
-        float4 transport=bandVal[band];
-        // When a band was invalidated with no open same-band neighbour, borrow ONLY from orthogonal
-        // valid bands (never the opposite hemisphere, and never sky visibility) so sunlit rooftops
-        // cannot leak through thin eaves onto dark ceilings.
-        if(!bandOk[band]){
-            float3 ortho=0;float orthoCount=0;
-            [unroll]for(uint b=0;b<6;++b){
-                if((b%3)!=(band%3)&&bandOk[b]){ortho+=bandVal[b].rgb;orthoCount+=1;}
-            }
-            if(orthoCount>0)transport=float4(ortho/orthoCount*.45,0);
+    // When a band was invalidated with no open same-band neighbour, borrow ONLY from orthogonal
+    // valid bands (never the opposite hemisphere, and never sky visibility) so sunlit rooftops
+    // cannot leak through thin eaves onto dark ceilings.
+    [branch]if(missingMask!=0){
+        [loop]for(uint band2=0;band2<6;++band2){
+            if(!(missingMask&(1u<<band2)))continue;
+            uint axis=band2%3;
+            float3 ortho=axis==0?(axisSum1+axisSum2):axis==1?(axisSum0+axisSum2):(axisSum0+axisSum1);
+            float orthoCount=axis==0?(axisCnt1+axisCnt2):axis==1?(axisCnt0+axisCnt2):(axisCnt0+axisCnt1);
+            float3 lit=orthoCount>0?(ortho/orthoCount*.45)*giInfo.w:0;
+            float lum=dot(lit,float3(.2126,.7152,.0722));
+            lit+=softToe/(1.+lum*10.);
+            composedOutput[uint3(id.xy,id.z+band2*resolution)]=float4(lit,1);
         }
-        float3 lit=transport.rgb*giInfo.w+transport.a*sky.rgb;
-        float lum=dot(lit,float3(.2126,.7152,.0722));
-        lit+=softToe/(1.+lum*10.);
-        // Sky radiance and bounce gain are live: an edit shows next frame.
-        composedOutput[address]=float4(lit,1);
     }
 }
 

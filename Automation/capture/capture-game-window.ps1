@@ -21,6 +21,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Out,
     [string]$Process = 'cs2',
+    [int]$Port = 0,   # the copy serving this command port, when several are open
     [ValidateSet('client', 'window')]
     [string]$Mode = 'client'
 )
@@ -59,8 +60,12 @@ public static class Win32WindowCapture {
 [Win32WindowCapture]::EnablePerMonitorV2()
 
 # Locate the target window (first process of -Process with a real top-level window).
+$owner = if ($Port) {
+    (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess
+}
+if ($Port -and -not $owner) { throw "Nothing is listening on port $Port." }
 $proc = Get-Process -Name $Process -ErrorAction SilentlyContinue |
-    Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    Where-Object { $_.MainWindowHandle -ne 0 -and (-not $Port -or $_.Id -eq $owner) } | Select-Object -First 1
 if (-not $proc) { throw "No '$Process' process with a visible window. Is the game running?" }
 $h = $proc.MainWindowHandle
 

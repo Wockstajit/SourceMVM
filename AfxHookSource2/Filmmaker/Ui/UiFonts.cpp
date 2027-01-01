@@ -5,6 +5,7 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -35,10 +36,15 @@ const ImWchar kBaseRanges[] = {
 	0,
 };
 
-// Strict numeric/time roles (Clock, Dial) only draw ASCII digits/punctuation and multiply/minus signs.
+// Strict numeric/time roles (Clock, Dial) draw ASCII digits/punctuation plus common separators.
 const ImWchar kNumericRanges[] = {
 	0x0020, 0x007E,  // Basic ASCII (digits, :, ., s, x, space)
+	0x00B0, 0x00B0,  // degree sign
+	0x00B7, 0x00B7,  // middle dot
 	0x00D7, 0x00D7,  // multiplication sign
+	0x2013, 0x2014,  // en-dash, em-dash
+	0x2026, 0x2026,  // horizontal ellipsis
+	0x2192, 0x2192,  // rightwards arrow
 	0x2212, 0x2212,  // minus sign
 	0xFFFD, 0xFFFD,  // replacement character
 	0,
@@ -109,18 +115,58 @@ void BuildRangesFrom(const std::string& seed, const std::unordered_set<unsigned>
 	b.BuildRanges(&out);
 }
 
+float MinRasterPx(FontRole role) {
+	switch (role) {
+	case FontRole::Tiny:
+	case FontRole::Caption: return 10.0f;
+	case FontRole::Small:
+	case FontRole::SmallStrong:
+	case FontRole::NumSmall:
+	case FontRole::Body:
+	case FontRole::BodyStrong:
+	case FontRole::BodyBold:
+	case FontRole::Num: return 11.0f;
+	default: return 13.0f;
+	}
+}
+
+bool IsHeavyScriptFallback(const std::string& name) {
+	return name.find("jp") != std::string::npos || name.find("kr") != std::string::npos
+		|| name.find("sc") != std::string::npos || name.find("tc") != std::string::npos
+		|| name.find("thai") != std::string::npos;
+}
+
+void ComputeOpticalOffsets(ImFont* const fonts[(int)FontRole::Count], float scale, float out[(int)FontRole::Count]) {
+	const float limit = 2.0f * (scale > 0.25f ? scale : 1.0f);
+	for (int i = 0; i < (int)FontRole::Count; ++i) {
+		out[i] = 0.0f;
+		ImFont* f = fonts[i];
+		if (!f) continue;
+		const ImFontGlyph* g = f->FindGlyphNoFallback((ImWchar)'H');
+		if (!g) g = f->FindGlyphNoFallback((ImWchar)'A');
+		if (!g || !(g->Y1 > g->Y0)) continue;
+		const float bias = f->FontSize * 0.5f - (g->Y0 + g->Y1) * 0.5f;
+		out[i] = std::clamp(bias, -limit, limit);
+	}
+}
+
 bool PopulateAtlas(ImFontAtlas* atlas, const FontSources& src, float scale, const std::string& seed,
-	const std::unordered_set<unsigned>& extra, ImFont* outFonts[(int)FontRole::Count], LinemapData& outLinemap) {
+	const std::unordered_set<unsigned>& extra, ImFont* outFonts[(int)FontRole::Count],
+	float outOptical[(int)FontRole::Count], LinemapData& outLinemap) {
 	atlas->Clear();
-	for (int i = 0; i < (int)FontRole::Count; ++i) outFonts[i] = nullptr;
+	for (int i = 0; i < (int)FontRole::Count; ++i) {
+		outFonts[i] = nullptr;
+		outOptical[i] = 0.0f;
+	}
 	Linemap_Reserve(atlas, scale, outLinemap);
 
 	if (!src.Valid()) {
 		ImFontConfig cfg;
-		cfg.SizePixels = 13.0f * scale;
+		cfg.SizePixels = std::max(11.0f, std::round(13.0f * scale));
 		ImFont* f = atlas->AddFontDefault(&cfg);
 		for (int i = 0; i < (int)FontRole::Count; ++i) outFonts[i] = f;
 		atlas->Build();
+		ComputeOpticalOffsets(outFonts, scale, outOptical);
 		Linemap_Bake(atlas, outLinemap);
 		return false;
 	}
@@ -128,25 +174,34 @@ bool PopulateAtlas(ImFontAtlas* atlas, const FontSources& src, float scale, cons
 	ImVector<ImWchar> ranges;
 	BuildRangesFrom(seed, extra, ranges);
 
-	struct RoleFile { FontRole role; const FontFile* file; };
+	struct RoleFile { FontRole role; const FontFile* file; float rasterMul; };
 	const FontFile& regular = src.regular;
 	const FontFile& medium = Pick(src.medium, regular);
 	const FontFile& bold = Pick(src.bold, medium);
+	// On modern CS2 installs without loose Stratum2, UseNotoFaces() leaves medium empty and provides
+	// Noto Regular (400) + Noto Bold (700). Map BodyStrong/SmallStrong to Bold (softened slightly) so
+	// buttons, tabs and list titles retain clear weight hierarchy over regular Body/Small labels.
+	const bool notoNoMedium = !src.medium.Valid() && src.bold.Valid();
+	const FontFile& strong = notoNoMedium ? bold : medium;
+	const float strongMul = notoNoMedium ? 0.96f : 1.0f;
+	const float numSmallMul = notoNoMedium ? 1.06f : 1.0f;
 	const RoleFile roles[] = {
-		{ FontRole::Body, &regular },
-		{ FontRole::BodyStrong, &medium },
-		{ FontRole::BodyBold, &bold },
-		{ FontRole::Small, &regular },
-		{ FontRole::SmallStrong, &medium },
-		{ FontRole::Caption, &bold },
-		{ FontRole::Tiny, &bold },
-		{ FontRole::Title, &bold },
-		{ FontRole::Display, &bold },
-		{ FontRole::Num, &Pick(src.numBold, bold) },
-		{ FontRole::NumSmall, &Pick(src.numMedium, medium) },
-		{ FontRole::Clock, &Pick(src.numBold, bold) },
-		{ FontRole::Dial, &Pick(src.numBold, bold) },
+		{ FontRole::Body, &regular, 1.0f },
+		{ FontRole::BodyStrong, &strong, strongMul },
+		{ FontRole::BodyBold, &bold, 1.0f },
+		{ FontRole::Small, &regular, 1.0f },
+		{ FontRole::SmallStrong, &strong, strongMul },
+		{ FontRole::Caption, &bold, 1.0f },
+		{ FontRole::Tiny, &bold, 1.0f },
+		{ FontRole::Title, &bold, 1.0f },
+		{ FontRole::Display, &bold, 1.0f },
+		{ FontRole::Num, &Pick(src.numBold, bold), 1.0f },
+		{ FontRole::NumSmall, &Pick(src.numMedium, medium), numSmallMul },
+		{ FontRole::Clock, &Pick(src.numBold, bold), 1.0f },
+		{ FontRole::Dial, &Pick(src.numBold, bold), 1.0f },
+		{ FontRole::Heading, &bold, 1.0f },
 	};
+	static_assert(sizeof(roles) / sizeof(roles[0]) == (size_t)FontRole::Count, "FontRole table mismatch");
 
 	atlas->TexGlyphPadding = 1;
 	atlas->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
@@ -155,12 +210,14 @@ bool PopulateAtlas(ImFontAtlas* atlas, const FontSources& src, float scale, cons
 		const bool numericOnly = (rf.role == FontRole::Clock || rf.role == FontRole::Dial);
 		const ImWchar* roleRanges = numericOnly ? kNumericRanges : ranges.Data;
 		const float css = FontSize(rf.role) * scale;
+		const float minPx = MinRasterPx(rf.role);
 		ImFontConfig cfg;
 		cfg.FontDataOwnedByAtlas = false;
-		cfg.OversampleH = 2;
-		cfg.OversampleV = 1;
+		cfg.OversampleH = (scale < 1.0f) ? 3 : 2;
+		cfg.OversampleV = (scale < 1.0f) ? 2 : 1;
 		cfg.PixelSnapH = true;
-		cfg.SizePixels = css * EmToHeight(*rf.file);
+		cfg.RasterizerMultiply = rf.rasterMul;
+		cfg.SizePixels = std::max(minPx, std::round(css * EmToHeight(*rf.file)));
 		ImFormatString(cfg.Name, IM_ARRAYSIZE(cfg.Name), "%s %.0fpx", rf.file->name.c_str(), css);
 		ImFont* font = atlas->AddFontFromMemoryTTF((void*)rf.file->bytes.data(), (int)rf.file->bytes.size(),
 			cfg.SizePixels, &cfg, roleRanges);
@@ -173,12 +230,13 @@ bool PopulateAtlas(ImFontAtlas* atlas, const FontSources& src, float scale, cons
 				ImFontConfig m;
 				m.MergeMode = true;
 				m.FontDataOwnedByAtlas = false;
-				m.OversampleH = 1;
+				m.OversampleH = IsHeavyScriptFallback(fb.name) ? 1 : 2;
 				m.OversampleV = 1;
 				m.PixelSnapH = true;
-				m.SizePixels = css * EmToHeight(fb);
-				// Noto's line box is taller than Stratum2's; centre its glyphs on Stratum2's line.
-				m.GlyphOffset.y = (cfg.SizePixels - m.SizePixels) * 0.5f;
+				m.RasterizerMultiply = rf.rasterMul;
+				m.SizePixels = std::max(minPx, std::round(css * EmToHeight(fb)));
+				// Noto's line box is taller than Stratum2's; centre its glyphs on Stratum2's line, snapped to integer px.
+				m.GlyphOffset.y = std::round((cfg.SizePixels - m.SizePixels) * 0.5f);
 				atlas->AddFontFromMemoryTTF((void*)fb.bytes.data(), (int)fb.bytes.size(), m.SizePixels, &m, roleRanges);
 			}
 		}
@@ -189,6 +247,7 @@ bool PopulateAtlas(ImFontAtlas* atlas, const FontSources& src, float scale, cons
 	Linemap_Bake(atlas, outLinemap);
 	for (int i = 0; i < (int)FontRole::Count; ++i)
 		if (!outFonts[i]) outFonts[i] = atlas->Fonts.empty() ? nullptr : atlas->Fonts[0];
+	ComputeOpticalOffsets(outFonts, scale, outOptical);
 	return true;
 }
 
@@ -237,7 +296,7 @@ FontBuildResult BuildAtlasStandalone(const FontSources& src, float scale, const 
 	FontBuildResult res;
 	res.atlas = std::make_unique<ImFontAtlas>();
 	res.scale = scale;
-	res.ok = PopulateAtlas(res.atlas.get(), src, scale, seed, extra, res.fonts, res.linemap);
+	res.ok = PopulateAtlas(res.atlas.get(), src, scale, seed, extra, res.fonts, res.opticalOffsetY, res.linemap);
 	res.atlas->GetTexDataAsAlpha8(&res.pixels, &res.texW, &res.texH);
 	if (ImFont* body = res.fonts[(int)FontRole::Body]) {
 		for (unsigned cp : asked)
@@ -259,7 +318,10 @@ void Fonts::SnapshotInputs(std::string& seed, std::unordered_set<unsigned>& extr
 }
 
 void Fonts::Adopt(const FontBuildResult& res) {
-	for (int i = 0; i < (int)FontRole::Count; ++i) m_fonts[i] = res.fonts[i];
+	for (int i = 0; i < (int)FontRole::Count; ++i) {
+		m_fonts[i] = res.fonts[i];
+		m_opticalOffsetY[i] = res.opticalOffsetY[i];
+	}
 	m_scale = res.scale;
 	for (unsigned cp : res.unavailable) m_unavailable.insert(cp);
 	Linemap_Adopt(res.linemap);
@@ -272,7 +334,7 @@ bool Fonts::Build(ImFontAtlas* atlas, const FontSources& src, float scale) {
 	m_pending.clear();
 
 	LinemapData lm;
-	const bool ok = PopulateAtlas(atlas, src, scale, m_seed, m_extra, m_fonts, lm);
+	const bool ok = PopulateAtlas(atlas, src, scale, m_seed, m_extra, m_fonts, m_opticalOffsetY, lm);
 	Linemap_Adopt(lm);
 	if (!ok) return false;
 
@@ -287,6 +349,13 @@ ImFont* Fonts::Get(FontRole role) const {
 	const int i = (int)role;
 	ImFont* f = (i >= 0 && i < (int)FontRole::Count) ? m_fonts[i] : nullptr;
 	return f ? f : ImGui::GetFont();
+}
+
+float Fonts::OpticalOffsetY(FontRole role) const {
+	const int i = (int)role;
+	if (i < 0 || i >= (int)FontRole::Count) return 0.0f;
+	const float limit = 2.0f * Scale();
+	return std::clamp(m_opticalOffsetY[i] * TextScale(), -limit, limit);
 }
 
 void Fonts::NoteText(const char* utf8, const char* end) {
@@ -308,6 +377,10 @@ Fonts& GlobalFonts() {
 	static Fonts fonts;
 	return fonts;
 }
+
+float FontLineHeight(FontRole role) { return FontDrawSize(role); }
+
+float FontOpticalOffsetY(FontRole role) { return GlobalFonts().OpticalOffsetY(role); }
 
 } // namespace Ui
 } // namespace Filmmaker

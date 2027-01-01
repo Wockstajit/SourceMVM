@@ -4,6 +4,7 @@
 #include "RelightLightmapShaders.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
 #include "../Debug/MvmDebugLog.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/RenderPrivateTextureScope.h"
 #include <d3d11_3.h>
 #include <wrl/client.h>
@@ -169,6 +170,7 @@ bool CreateStatic(ID3D11Device *device) {
     D3D11_DEPTH_STENCIL_DESC depth{};
     D3D11_BLEND_DESC blend{};
     blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
     if (FAILED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &g.vs)) ||
         FAILED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &g.ps)) ||
         FAILED(device->CreateInputLayout(elements, 3, vs->GetBufferPointer(), vs->GetBufferSize(), &g.input)) ||

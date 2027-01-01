@@ -19,6 +19,7 @@
 #include "../../Props/Props.h"
 #include "../../WorldDecals/WorldDecals.h"
 
+#include <cctype>
 #include <cstdlib>
 #include <functional>
 #include <sstream>
@@ -219,7 +220,11 @@ void ReadProps(const JsonValue& root, SO& out) {
 			e.playTick = (int)Num(&q, "playTick");
 			e.playLife = (float)Num(&q, "playLife");
 			e.playing = Bool(&q, "playing");
-			e.effect = e.model.size() > 5 && e.model.compare(e.model.size() - 5, 5, ".vpcf") == 0;
+			if (e.model.size() >= 5) {
+				std::string tail = e.model.substr(e.model.size() - 5);
+				for (char& ch : tail) ch = (char)std::tolower((unsigned char)ch);
+				e.effect = tail == ".vpcf";
+			}
 			out.props.push_back(e);
 		}
 	out.query = Str(p, "query");

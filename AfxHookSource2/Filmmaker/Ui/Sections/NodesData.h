@@ -18,13 +18,13 @@ namespace Filmmaker {
 namespace Ui {
 namespace NodesData {
 
-// The wire and node colours. Candidates for UiTheme: a mask is teal, an effect amber, the output blue.
-constexpr ImU32 kMaskColor = Rgb(0x5fd0c0);
-constexpr ImU32 kFxColor = Rgb(0xf0b323);
-constexpr ImU32 kOutColor = Rgb(0x80bdff);
-constexpr ImU32 kPinEmpty = Rgb(0x0b0e13);   // an unwired pin and the cards' value troughs
-constexpr ImU32 kCardFill = Rgb(0x141922);
-constexpr ImU32 kCardFillSel = Rgb(0x1c2230);
+// The wire and node colours mapped to UiTheme tokens: a mask is teal, an effect amber, the output blue.
+constexpr ImU32 kMaskColor = Tone::Environment;
+constexpr ImU32 kFxColor = Edge::Recoil;
+constexpr ImU32 kOutColor = Edge::View;
+inline ImU32 PinEmptyColor() { return Surf().well; }
+inline ImU32 CardFillColor() { return Surf().card; }
+inline ImU32 CardFillSelColor() { return Surf().cardHover; }
 
 inline ImU32 AccentOf(const NodesModel::Node& n) { return n.Output() ? kOutColor : (n.mask ? kMaskColor : kFxColor); }
 // "MASK", "OUT", "FX": the tag a node wears in the list and on its card.
@@ -93,6 +93,10 @@ const ParamInfo& Info(const ParamDef& def);
 std::string ParamText(const ParamInfo& info, float v);
 // The option after the one v is on (wraps).
 int NextOption(const ParamInfo& info, float v);
+
+// Engine-free parameter defaults matching EffectNodesMath.h MakeDefaultNode (keeps UiMockupNative WASM clean).
+float DefaultParam(const std::string& type, int idx);
+bool NodeAtDefault(const NodesModel::Node& n);
 
 } // namespace NodesData
 } // namespace Ui

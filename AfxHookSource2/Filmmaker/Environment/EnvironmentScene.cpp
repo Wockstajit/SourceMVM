@@ -1,6 +1,7 @@
 #include "../World/WorldTransient.h"
 #define NOMINMAX
 #include "EnvironmentScene.h"
+#include "../RtLighting/RtLightingPipeline.h"
 #include "EnvironmentGroundFog.h"
 #include "EnvironmentGameTextures.h"
 #include "EnvironmentTumbleweeds.h"
@@ -26,6 +27,7 @@
 #include "EnvironmentRaySun.h"
 #include "EnvironmentGizmoMath.h"
 #include "../Ui/Host/NativeUiHost.h" // NativeUi_ConfigUp
+#include "../Platform/AppDataPath.h" // SharedCacheAppDataW
 #include "EnvironmentBakedLighting.h"
 #include "EnvironmentOcclusion.h"
 #include "../AltEnvironment/AltEnvironment.h" // WorldMoved: the map data no longer matches the world
@@ -38,6 +40,7 @@
 #include "../Movie/SceneRigMath.h"      // Rig::PoseChannel
 #include "../Movie/SceneRigTransient.h" // where the rig put each object this frame
 #include "../Cosmetics/CosmeticEntityAccess.h" // CosmeticEntFromIndex: pawn origins for the coating actors
+#include "../Cosmetics/CosmeticModelSwap.h"    // ResolveViewmodelWeaponEntityIndex: the first-person weapon
 #include "../Movie/ModelPoseAccess.h"          // a pawn's world bones: where its feet are
 #include "../Movie/RagdollBodies.h"            // ClientRagdollOf: the entity that carries a corpse's pose
 #include "../../ClientEntitySystem.h"      // GetHighestEntityIndex, CEntityInstance
@@ -177,9 +180,6 @@ bool g_cacheCheckValid = false;
 std::string g_autosaveFileMap;
 bool g_autosaveFileExists = false;
 thread_local bool g_suppressMapDataDemand = false;
-std::string g_stainedGlassMap;
-uint64_t g_stainedGlassGen = 0;
-bool g_stainedGlassActive = false;
 uint64_t g_sceneGeneration = 1;
 unsigned long long g_draws = 0;
 bool g_scanned = false;
@@ -787,7 +787,11 @@ std::string ObjectName(const Object &o) {
     return name;
 }
 } // namespace
-std::filesystem::path MapDataFolder() { return Root() / "occlusion"; }
+std::filesystem::path MapDataFolder() {
+    const std::wstring shared = SharedCacheAppDataW();
+    if (shared.empty()) return Root() / "occlusion";
+    return std::filesystem::path(shared) / L"HLAE" / L"source_mvm" / L"environment" / L"occlusion";
+}
 // The weather's wind as CONFIG shows it: speed and compass direction in degrees, 0..360 (the
 // inverse of `weather wind`, which stores x = speed * cos, y = speed * sin).
 static std::pair<double, double> WindPolar(double x, double y) {
@@ -795,6 +799,61 @@ static std::pair<double, double> WindPolar(double x, double y) {
     double direction = speed > 0 ? std::atan2(y, x) * 180.0 / 3.14159265358979323846 : 0.0;
     if (direction < 0) direction += 360.0;
     return {speed, direction};
+}
+// A sandstorm's dust: the height fog and the low ground fog it fills. A storm you can still see
+// through: the floor fog stays under the eye (40 units) and thin, the height fog carries the rest.
+// (At 0.75 and 76 units it stood as one opaque yellow wall at eye height, 2026-11-23.)
+using ClimateValues = std::vector<std::pair<ClimateField, float>>;
+static const ClimateValues &SandstormHeightFog() {
+    static const ClimateValues list{{CL_fogDensity, .4f}, {CL_fogStart, 40.f}, {CL_fogHeight, 900.f}, {CL_fogNoise, .72f}};
+    return list;
+}
+static const ClimateValues &SandstormGroundFog() {
+    static const ClimateValues list{{CL_groundFog, .3f}, {CL_groundFogCoverage, .7f}, {CL_groundFogHeight, 40.f},
+        {CL_groundFogDetail, .75f}, {CL_groundFogSoftness, .68f}, {CL_groundFogWisps, .68f}, {CL_groundFogStreak, .80f},
+        {CL_groundFogChurn, 1.6f}, {CL_groundFogWind, 95.f}, {CL_groundFogWindAngle, 14.f},
+        {CL_groundFogColorR, .88f}, {CL_groundFogColorG, .72f}, {CL_groundFogColorB, .38f},
+        {CL_groundFogShadeR, .86f}, {CL_groundFogShadeG, .72f}, {CL_groundFogShadeB, .44f}};
+    return list;
+}
+constexpr Vec3 kSandstormFogColor{.84f, .67f, .34f};
+static void AddSandstormDust(Scene &scene) {
+    auto &c = scene.climate;
+    auto fill = [&](const ClimateValues &values) {
+        for (const auto &[field, value] : values) {
+            c[field] = value;
+            scene.held.erase(ClimateSpecs()[field].key);
+        }
+    };
+    if (c[CL_fogDensity] <= 0) {
+        fill(SandstormHeightFog());
+        scene.fogColor = kSandstormFogColor;
+    }
+    if (c[CL_groundFog] <= 0) fill(SandstormGroundFog());
+}
+static void ClearSandstormDust(Scene &scene) {
+    auto &c = scene.climate;
+    auto take = [&](const ClimateValues &values) {
+        for (const auto &[field, value] : values)
+            if (std::fabs(c[field] - value) > 1e-4f) return false;
+        for (const auto &[field, value] : values) c[field] = ClimateSpecs()[field].initial;
+        return true;
+    };
+    if (take(SandstormHeightFog())) scene.fogColor = Scene{}.fogColor;
+    take(SandstormGroundFog());
+}
+// Snow, sand and fog are lit from where the light really comes from: Ray Tracing's sun while it
+// draws the map's light, else the map's own. Written on the frame's copy, never into the scene.
+static bool g_haveMapSun = false;
+static float g_mapSunElevation = 0, g_mapSunAzimuth = 0;
+static void LightFromMapSun(Scene &scene) {
+    float elevation = g_mapSunElevation, azimuth = g_mapSunAzimuth;
+    if (!RtLighting::RtLightingPipeline::Instance().ActiveSunAngles(elevation, azimuth) && !g_haveMapSun) return;
+    scene.climate[CL_sunElevation] = elevation;
+    scene.climate[CL_sunAzimuth] = azimuth;
+    // The moon goes round opposite the sun.
+    TimeOfDayFromSun(scene.climate);
+    ApplyTimeOfDay(scene.climate);
 }
 // Overlay a copy: CONFIG, undo snapshots and autosaves retain authored values.
 static Scene AnimatedScene(Scene scene) {
@@ -827,11 +886,6 @@ static Scene AnimatedScene(Scene scene) {
         if (f == state->fields.end() || f->second.size() < 3) continue;
         for (int c = 0; c < 3; ++c) scene.climate.values[colourSpecs[idx].red + c] = ClimateColourFromKey(colourSpecs[idx], c, f->second[c]);
     }
-    // Keyed time of day moves both sun and moon. Keyed sun angles do the same through
-    // TimeOfDayFromSun, as they do when set through the console.
-    auto keyed = [&](ClimateField f) { return state->fields.count(kClimateEnvKeys[f]) != 0; };
-    if (keyed(CL_timeOfDay) || keyed(CL_sunPath) || keyed(CL_sunHeight)) ApplyTimeOfDay(scene.climate);
-    else if (keyed(CL_sunAzimuth) || keyed(CL_sunElevation)) { TimeOfDayFromSun(scene.climate); ApplyTimeOfDay(scene.climate); }
     static const std::string kEnvEnabled = "env.enabled", kEnvExposure = "env.exposure",
         kEnvFogColor = "env.fogColor", kEnvTint = "env.tint", kEnvWeatherColor = "env.weather.color",
         kEnvWeatherType = "env.weather.type", kEnvWeatherSpeed = "env.weather.speed",
@@ -878,7 +932,8 @@ float RunMainThreadFrame() {
     const float rainWet = [&]() -> float {
     std::lock_guard<std::mutex> lock(g_mutex);
     auto map = CurrentMap();
-    const auto relightStatus = Relight::CaptureSceneStatus(map);
+    // The main menu draws its own 3D scenes; ray tracing only replaces lighting on a real map.
+    Filmmaker::RtLighting::RtLightingPipeline::Instance().SetMapLoaded(IsSceneMap(map));
     // A replacement world placed at an offset (AltEnvironment.h) is not where its map data says it
     // is, and shadows or relighting from that data would land beside the walls they belong to.
     if (!IsSceneMap(map)) {
@@ -904,8 +959,9 @@ float RunMainThreadFrame() {
                 keyedEnabled = it->second[0] != 0.0;
         }
         const bool needMapData = !cacheWarm || g_scene.enabled || keyedEnabled || !g_scene.objects.empty() ||
-                                 relightStatus.enabled || (g_proof.enabled && g_proof.map == map) ||
+                                 (g_proof.enabled && g_proof.map == map) ||
                                  g_mapDataDemandMap == map || Heatmap::Enabled() || MapOcclusionPreparing() ||
+                                 Filmmaker::RtLighting::RtLightingPipeline::Instance().IsActive() ||
                                  (g_restoreAutosave && EffectsPersistence_Keep("effects") &&
                                   HasSavedAutosaveLocked(map));
         if (needMapData) {
@@ -920,81 +976,47 @@ float RunMainThreadFrame() {
     UpdateAutosave(map);
     if (g_restoreAutosave) return 0.f;
     const auto geometry=MapOcclusion();
-    if(geometry&&Relight::UpdateMapLighting(map,geometry->lightMetadataPath)&&g_savedName.empty()){
+    if(geometry&&Relight::UpdateMapLighting(map,geometry->lightMetadataPath)){
         const auto lights=Relight::CaptureScene(map);
-        if(lights.hasSun){
-            g_scene.climate[CL_sunElevation]=lights.sunAngles.x;g_scene.climate[CL_sunAzimuth]=lights.sunAngles.y;
-            // The time of day and the moon follow the map's own sun.
-            TimeOfDayFromSun(g_scene.climate);ApplyTimeOfDay(g_scene.climate);
-        }
+        g_haveMapSun=lights.hasSun;
+        g_mapSunElevation=lights.sunAngles.x;g_mapSunAzimuth=lights.sunAngles.y;
     }
     // AnimatedScene copies the whole scene; with no rig and no keyed value it changes nothing.
     const bool animating = !RigTransient::Read()->objects.empty() || !WorldTransient::Read()->fields.empty();
     Scene overlaid;
     if (animating) overlaid = AnimatedScene(g_scene);
     const Scene &animated = animating ? overlaid : g_scene;
-    bool active = animated.enabled && !map.empty() && map.rfind("ui/", 0) != 0 && map.rfind("ui_", 0) != 0 &&
+    bool active = animated.enabled && IsSceneMap(map) &&
                   (animated.map.empty() || animated.map == map);
-    const auto relightStatusAfter = Relight::CaptureSceneStatus(map);
-    if (active || relightStatusAfter.enabled || (g_proof.enabled && g_proof.map == map) || NativeUi_ConfigUp())
+    if (active || (g_proof.enabled && g_proof.map == map) || NativeUi_ConfigUp())
         g_liveWorld = CaptureWorldLook();
-    // What the keyed values hand the renderer this frame (keyed sun/moon/fog colours and the 2026-11
-    // keyable looks). Read from the animated copy, so a key that never reaches it shows as CONFIG's.
+    // What the keyed values hand the renderer this frame. Read from the animated copy, so a key that never reaches it shows as CONFIG's.
     if (MvmDebugLog_Active() && !WorldTransient::Read()->fields.empty()) {
         static ULONGLONG last = 0;
         if (GetTickCount64() - last > 250) {
             last = GetTickCount64();
             const auto& a = animated.climate;
             MvmDebugLog_Linef("environment.keyed",
-                "sun=%.3f,%.3f,%.3f moon=%.2f phase=%.2f size=%.2f moonColor=%.2f,%.2f,%.2f mapLight=%.2f fill=%.2f "
-                "bounce=%.2f lamp=%.2f soft=%.2f bias=%.2f gfColor=%.2f,%.2f,%.2f gfShade=%.2f,%.2f,%.2f "
-                "snowDepth=%.2f lightning=%.2f cloudRain=%.2f hideClouds=%.0f",
-                a[CL_sunColorR], a[CL_sunColorG], a[CL_sunColorB], a[CL_moon], a[CL_moonPhase], a[CL_moonSize],
-                a[CL_moonColorR], a[CL_moonColorG], a[CL_moonColorB], a[CL_mapLightPower], a[CL_playerFill],
-                a[CL_bounce], a[CL_lampAngle], a[CL_shadowSoftness], a[CL_exposureBias],
+                "fog=%.2f groundFog=%.2f gfColor=%.2f,%.2f,%.2f gfShade=%.2f,%.2f,%.2f snowDepth=%.2f lightning=%.2f",
+                a[CL_fogDensity], a[CL_groundFog],
                 a[CL_groundFogColorR], a[CL_groundFogColorG], a[CL_groundFogColorB],
                 a[CL_groundFogShadeR], a[CL_groundFogShadeG], a[CL_groundFogShadeB],
-                a[CL_snowDepth], a[CL_stormStrength], a[CL_cloudRain], a[CL_hideMapClouds]);
+                a[CL_snowDepth], a[CL_stormStrength]);
         }
     }
-    auto climate = EffectiveClimate(animated.climate);
-    // Keep the native image intact until its replacement can actually render. This also
-    // restores native lighting on device loss, rather than showing an unlit preparation frame.
-    const bool rendering=active && g_cameraValid && RendererReady();
-    // Our sky owns the sun while it is up, disc and halo included. Scoped to the sky rather than
-    // to the lighting pass, because the leftover halo is a SKY artefact: it shows up whenever the
-    // backdrop is replaced, whether or not the surfaces are being relit.
-    // The map's own clouds go with its sky too; under the map's own sky they go when the Clouds page
-    // says so (Hide map clouds), with or without our cloud layer over it.
-    SetEngineSunDiscSuppressed(rendering && climate[CL_sky] > 0,
-        rendering && (climate[CL_sky] > 0 || climate[CL_hideMapClouds] > .5f));
-    // The owned render pipeline supplies its own lighting inputs. Environment's
-    // engine-side overrides must not alter its baseline or unsupported skybox draws.
-    // Baked lighting is not an engine switch: CL_bakedSuppressed substitutes the lightmap inputs
-    // inside the native-material replay (EnvironmentNativeMaterial.cpp), so nothing is asked of
-    // the engine here for it.
-    const bool lightingReady = bool(geometry) && !map.empty() && relightStatusAfter.mapLoaded;
-    // The map's lighting is only taken over when Lighting is switched on (CL_relighting) or the
-    // light editor has map lights to own. Weather, fog, sky or grading alone leave CS2's own
-    // lighting in place: switching on rain must not relight the map.
-    const bool relightingOn=active && climate[CL_relighting]>.5f;
-    const bool ownedLighting=(lightingReady && (relightingOn || relightStatusAfter.enabled)) ||
-                             (geometry && g_proof.enabled && g_proof.map==map);
-    SetEngineLightingTakeover(g_cameraValid && RendererReady() && ownedLighting);
-    // The panes lose their baked emission only while their beams light the room in its place.
-    bool stainedGlassOwned = false;
-    if ((active || relightStatusAfter.enabled) && RendererReady() && relightStatusAfter.mapLoaded) {
-        if (g_stainedGlassMap != map || g_stainedGlassGen != relightStatusAfter.generation) {
-            g_stainedGlassMap = map;
-            g_stainedGlassGen = relightStatusAfter.generation;
-            g_stainedGlassActive = Relight::CaptureScene(map).stainedGlass > 0;
-        }
-        stainedGlassOwned = g_stainedGlassActive;
+    // Ray Tracing is the only thing that replaces the game's lighting: while it is active,
+    // RtSuppression owns the engine's light, sun, fog and stained-glass switches. Without it weather
+    // and fog leave CS2's own lighting, sky and clouds in place; only the material proof borrows them.
+    const bool rtOwned = Filmmaker::RtLighting::RtLightingPipeline::Instance().IsActive();
+    if (!rtOwned) {
+        SetEngineLightingTakeover(g_cameraValid && RendererReady() && geometry && g_proof.enabled && g_proof.map==map);
+        Relight::UpdateStainedGlassMaterials(false);
     }
-    Relight::UpdateStainedGlassMaterials(stainedGlassOwned);
     UpdateNativeWater(animated,map);
     UpdateNativeRain(animated, map, active, g_camera, g_cameraValid);
-    UpdateNativeFog(animated, map, active, g_camera, g_cameraValid);
+    if (!rtOwned) {
+        UpdateNativeFog(animated, map, active, g_camera, g_cameraValid);
+    }
     const Weather &weather = animated.weather;
     // Rain needs the walls too: they tell whether a roof keeps the drops off the lens (below).
     pumpCollisionGrid = active && (animated.climate[CL_tumbleweeds] > 0 ||
@@ -1080,6 +1102,7 @@ void OnLevelInit() {
         }
         g_proof.enabled=false;
         Relight::OnLevelChanged();
+        Filmmaker::RtLighting::RtLightingPipeline::Instance().OnMapUnloaded();
         g_restoreAutosave = true;
         g_autosaveQuiet = false;
         g_autosaveEditPending = false;
@@ -1087,9 +1110,7 @@ void OnLevelInit() {
         g_loadedOcclusionMap.clear();
         g_cacheCheckValid = false;
         g_autosaveFileMap.clear();
-        g_stainedGlassMap.clear();
-        g_stainedGlassGen = 0;
-        g_stainedGlassActive = false;
+        g_haveMapSun = false;
         g_restoreGate.Reset();
         ++g_sceneGeneration; SceneRig_CancelCameraRides();
         ResetNativeWater();
@@ -1489,6 +1510,32 @@ static void LogFrameClock(double used) {
     lastFractional = fractional;
     if (++burstFrames >= 240) burstFrames = 0;
 }
+void CaptureHeldWeapon(Frame &frame) {
+    frame.heldWeapon = 0;
+    void *entity = nullptr;
+    __try {
+        CEntityInstance *viewer = CosmeticEntFromIndex(AfxGetSpectatedPawnIndex());
+        if (!viewer) viewer = AfxGetLocalViewerPawn();
+        if (!viewer || !viewer->IsPlayerPawn() || viewer->GetHealth() == 0) return;
+        if (ResolveViewmodelWeaponEntityIndex(reinterpret_cast<unsigned char *>(viewer), nullptr, nullptr, 0,
+                                              &entity) < 0)
+            return;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    unsigned char *modelState = ModelPoseAccess::ModelStateOf(static_cast<CEntityInstance *>(entity));
+    const void *model = ModelPoseAccess::ModelOf(modelState);
+    float pos[3] = {}, quat[4] = {};
+    if (!model || !ModelPoseAccess::ReadWorldBone(modelState, 0, pos, quat)) return;
+    const Vec3 bone{pos[0], pos[1], pos[2]};
+    const Vec3 fromEye = bone - frame.camera;
+    const float unit = quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3];
+    // Not built yet, or left where the weapon was last drawn.
+    if (!Finite(bone) || !(std::fabs(unit - 1.f) < .01f) || !(Dot(fromEye, fromEye) < 96.f * 96.f)) return;
+    frame.heldWeapon = reinterpret_cast<uint64_t>(entity) ^ (reinterpret_cast<uint64_t>(model) << 1);
+    frame.heldWeaponPos = bone;
+    for (int k = 0; k < 4; ++k) frame.heldWeaponQuat[k] = quat[k];
+}
 Frame CaptureFrame(const Matrix &projection, const Matrix &worldToClip) {
     Frame f;
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -1513,29 +1560,37 @@ Frame CaptureFrame(const Matrix &projection, const Matrix &worldToClip) {
         upValid = g_cameraValid && Finite(up);
     }
     auto map = CurrentMap();
-    const bool validMap = !map.empty() && map.rfind("ui/", 0) != 0 && map.rfind("ui_", 0) != 0;
+    const bool validMap = IsSceneMap(map);
     const auto relightStatus = Relight::CaptureSceneStatus(map);
     const bool proofWanted = !g_restoreAutosave && g_proof.enabled && g_proof.map == map && validMap;
     f.occlusion = MapOcclusion();
     const bool lightingReadyFast = bool(f.occlusion) && validMap && relightStatus.mapLoaded;
-    const bool relightWanted = !g_restoreAutosave && lightingReadyFast && relightStatus.enabled;
     const bool hasTransient = !RigTransient::Read()->objects.empty() || !WorldTransient::Read()->fields.empty();
     const bool mightBeSceneActive = !g_restoreAutosave && validMap && (g_scene.enabled || hasTransient) &&
                                     (g_scene.map.empty() || g_scene.map == map);
-    if (!mightBeSceneActive && !proofWanted && !relightWanted) {
-        AutoExposure_SetEnvironment(false, 0.f);
+    if (!mightBeSceneActive && !proofWanted) {
         SetVfxConsumersActive(false);
         f.generation = g_sceneGeneration;
         f.active = false;
         if (!g_MirvTime.GetFractionalDemoTime(f.time))
             f.time = g_MirvTime.curtime_get();
-        if (Heatmap::Enabled()) CaptureCoatingActors(f);
+        const bool rtActive = Filmmaker::RtLighting::RtLightingPipeline::Instance().IsActive();
+        if (rtActive) {
+            f.scene = hasTransient ? AnimatedScene(g_scene) : g_scene;
+            LightFromMapSun(f.scene);
+            f.scene.world = g_liveWorld;
+            // Ray Tracing leaves out the map lights switched off in the light editor.
+            if (lightingReadyFast) { f.relight = Relight::CaptureScene(map); Relight::ApplyLightChoices(f.relight); }
+            CaptureSmokeVolumes(f.smokes);
+        }
+        if (Heatmap::Enabled() || rtActive) CaptureCoatingActors(f);
         return f;
     }
     f.scene = hasTransient ? AnimatedScene(g_scene) : g_scene;
     // Same-map reloads retain authored state, but must render the native world
     // during the buffer instead of immediately reusing the previous scene.
     if (g_restoreAutosave) f.scene = Scene{};
+    LightFromMapSun(f.scene);
     f.scene.world=g_liveWorld;
     // Outliner "in renders" off: shown while you work, left out of what is recorded.
     if (AfxStreams_IsRcording())
@@ -1544,18 +1599,21 @@ Frame CaptureFrame(const Matrix &projection, const Matrix &worldToClip) {
     f.generation = g_sceneGeneration;
     f.proof=g_proof;f.proof.enabled=proofWanted;
     const bool sceneActive=!g_restoreAutosave && validMap && f.scene.enabled&&(f.scene.map.empty()||f.scene.map==map);
-    const bool relightingOn=sceneActive && EffectiveClimate(f.scene.climate)[CL_relighting]>.5f;
-    if (!sceneActive && !proofWanted && !relightWanted) {
-        AutoExposure_SetEnvironment(false, 0.f);
+    if (!sceneActive && !proofWanted) {
         SetVfxConsumersActive(false);
         f.active = false;
         if (!g_MirvTime.GetFractionalDemoTime(f.time))
             f.time = g_MirvTime.curtime_get();
-        if (Heatmap::Enabled()) CaptureCoatingActors(f);
+        const bool rtActive = Filmmaker::RtLighting::RtLightingPipeline::Instance().IsActive();
+        if (rtActive) {
+            if (lightingReadyFast) { f.relight = Relight::CaptureScene(map); Relight::ApplyLightChoices(f.relight); }
+            CaptureSmokeVolumes(f.smokes);
+        }
+        if (Heatmap::Enabled() || rtActive) CaptureCoatingActors(f);
         return f;
     }
-    // Capture full Relight::Scene only when relighting/proof/scene lighting actually needs it.
-    if (relightWanted || (sceneActive && lightingReadyFast) || proofWanted) {
+    // Capture full Relight::Scene only when the scene or the proof actually needs it.
+    if ((sceneActive && lightingReadyFast) || proofWanted) {
         f.relight=Relight::CaptureScene(map);
         {
             // The exposure CS2's tonemapper applies this frame: a pinned one (Night mode, the Exposure
@@ -1573,24 +1631,7 @@ Frame CaptureFrame(const Matrix &projection, const Matrix &worldToClip) {
     if (g_restoreAutosave) { f.relight.enabled = false; f.proof.enabled = false; }
     const bool lightingReady=Relight::MapLightingReady(f.relight,map,bool(f.occlusion));
     if(!lightingReady)f.relight.enabled=false;
-    // The Environment's own auto exposure: only while its lighting has the map (see AutoExposure.h).
-    AutoExposure_SetEnvironment(sceneActive&&lightingReady&&relightingOn&&f.scene.climate[CL_autoExposure]>.5f,f.scene.climate[CL_exposureBias]);
-    if(sceneActive){
-        if(lightingReady&&relightingOn){
-            const auto authoredTerms=Relight::CaptureDaylightTerms(f.relight);
-            Relight::ApplyEnvironmentLighting(f.relight,f.scene.climate,f.scene.world);
-            f.bakedDaylight=Relight::DaylightEnergyRatio(authoredTerms,f.relight);
-        }
-        else if(f.relight.enabled)Relight::ApplyGlobalLighting(f.relight,f.scene.world);
-        // The native material path now owns all illumination. The differential
-        // baked-colour replay must not add its former fill on top of that result.
-        f.scene.climate[CL_relighting]=0;f.scene.climate[CL_relight]=0;
-        f.scene.climate[CL_bakedSuppressed]=0;f.scene.climate[CL_bakedFill]=0;
-        // Bounce is the native material's probe volume (Relight probe GI). The composite's own
-        // world bounce would add a second, screen-space copy of it on top.
-        f.scene.climate[CL_worldGi]=0;
-    }
-    else if(f.relight.enabled)Relight::ApplyGlobalLighting(f.relight,f.scene.world);
+    if (f.relight.enabled) Relight::ApplyGlobalLighting(f.relight,f.scene.world);
     if (f.relight.enabled || !f.relight.lights.empty()) Relight::ApplyLightChoices(f.relight);
     f.active = (sceneActive||f.proof.enabled||f.relight.enabled) && validMap;
     // Relight is independent of saved Environment enablement. An inactive or other-map
@@ -1814,12 +1855,6 @@ void AppendStateJson(std::ostringstream &out) {
         for(int i=0;i<8;++i){if(i)out<<',';point(Transform(model,{i&1?1.f:-1.f,i&2?1.f:-1.f,i&4?1.f:-1.f}));}
         out << "]}";
     }
-    // The Effects > Lighting switch mirrors the climate rather than an engine cvar: baked
-    // lighting is off exactly when an enabled scene asks for the lightmap substitution.
-    {
-        const bool suppressed = live.enabled && EffectiveClimate(live.climate)[CL_bakedSuppressed] > .5f;
-        out << ",\"bakedLighting\":" << (suppressed ? "false" : "true") << ",\"bakedLightingOk\":true";
-    }
     std::string occlusionStatus = MapOcclusionStatus();
     bool occlusionBusy = MapOcclusionPreparing();
     std::string buildStatus;
@@ -1938,6 +1973,57 @@ bool SetObjectRestPose(int id, const Vec3 &position, const Vec3 &angles, float f
         id, position.x, position.y, position.z, angles.x, angles.y, angles.z);
     return true;
 }
+int AddObjectAt(const std::string &kind, const Vec3 &position, const Vec3 &angles, float fov) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto map = CurrentMap();
+    if (map.empty() || g_restoreAutosave || g_drag.active || (!g_scene.map.empty() && g_scene.map != map))
+        throw std::runtime_error("Wait for the current Environment scene and finish any drag");
+    Object o;
+    o.kind = kind;
+    if (!o.IsLight() && !o.IsCamera())
+        throw std::runtime_error("Expected a point, spot, area, or camera object");
+    Scene next = g_scene;
+    o.id = NextId(next);
+    o.scale = {1, 1, 1};
+    o.color = o.IsCamera() ? Vec3{1, .85f, .3f} : Vec3{1, .8f, .6f};
+    if (kind == "area") o.cone = 150;
+    o.position = position;
+    o.angles = angles;
+    if (o.IsCamera()) o.fov = std::clamp(fov, 1.f, 179.f);
+    const int id = o.id;
+    next.objects.push_back(std::move(o));
+    next.map = map;
+    next.enabled = true; // placed lights draw in the Environment pass, as `environment add` does
+    std::string error;
+    if (!ValidateScene(next, error) || !Resolve(next, error)) throw std::runtime_error(error);
+    PushUndoScene(LiveScene());
+    g_lastRemember = 0;
+    AdoptValidatedScene(std::move(next));
+    g_selected = id;
+    g_message = "Scene updated.";
+    MvmDebugLog_LinefAlways("environment.edit", "op=addat id=%d kind=%s", id, kind.c_str());
+    return id;
+}
+bool RemoveObject(int id, std::string &error) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_drag.active) { error = "Finish the drag first"; return false; }
+    if (g_restoreAutosave || (!g_scene.map.empty() && g_scene.map != CurrentMap())) {
+        error = "Object belongs to another map";
+        return false;
+    }
+    Scene next = g_scene;
+    auto it = std::find_if(next.objects.begin(), next.objects.end(), [&](const Object &o) { return o.id == id; });
+    if (it == next.objects.end()) { error = "Object no longer exists"; return false; }
+    next.objects.erase(it);
+    if (!ValidateScene(next, error) || !Resolve(next, error)) return false;
+    PushUndoScene(LiveScene());
+    g_lastRemember = 0;
+    AdoptValidatedScene(std::move(next));
+    if (g_selected == id) g_selected = 0;
+    g_message = "Scene updated.";
+    MvmDebugLog_LinefAlways("environment.edit", "op=remove id=%d", id);
+    return true;
+}
 std::string ConfigPresetSceneJson() {
     std::lock_guard<std::mutex> lock(g_mutex);
     return SerializeScene(LiveScene());
@@ -1953,7 +2039,6 @@ bool LoadConfigPresetScene(const std::string &bytes, std::string &error) {
         next.map.clear();
         next.climate[CL_surfaceRadius] = 0;
         next.climate[CL_localFogRadius] = 0;
-        next.climate[CL_worldGi] = 0;
         if (g_cameraValid) {
             next.climate[CL_stormX] = g_camera.x; next.climate[CL_stormY] = g_camera.y; next.climate[CL_stormZ] = g_camera.z - 64;
         }
@@ -2054,14 +2139,14 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                 "Rendering: Balanced preview / High export (fixed). Presets: version 14 only.\n"
                 "mirv_filmmaker environment on|off|status|undo|rescan|folder\n"
                 " environment weather wind <speed> <direction-degrees>\n"
-                " environment reset [all|lighting|sky|atmosphere|weather|props]\n"
+                " environment reset [all|atmosphere|weather|props]\n"
                 " environment weather clear|rain|snow|ash|sand|sandstorm|storm|embers|motes|smoke\n"
                 " environment rainview on|2|off|toggle - weather cover view (grey open sky, green reached, blue sheltered); 2 = what the drifts read\n"
                 " environment footview on|off|toggle - feet as read (green down, red lifted) and a ring at each footfall\n"
                 " environment coverplan <file.ppm> - the walkable floor from above, coloured by weather cover\n"
-                " environment look clear|storm|winter|sunset|night|sandstorm; climate <field> <value>\n"
+                " environment look clear|storm|winter|sandstorm; climate <field> <value>\n"
                 " environment pass-off <field|weatherType> <neutral> [...] - switch a pass off, keeping its value held\n"
-                " environment surface-center|fog-center|gi-center|reload-geometry\n"
+                " environment surface-center|fog-center|storm-center|reload-geometry\n"
                 " environment weather set "
                 "type|count|seed|radius|height|speed|size|windX|windY|follow|shelter|x|y|z|r|g|b <number>\n"
                 " environment set exposure|ambient|fogR|fogG|fogB|tintR|tintG|tintB <number>\n"
@@ -2395,7 +2480,7 @@ void RunCommand(advancedfx::ICommandArgs *args) {
             next.enabled = op == "on";
         } else if (op == "reset") {
             if (argc != 3 && argc != 4)
-                throw std::runtime_error("Use reset all|environment|lighting|sky|atmosphere|weather|props");
+                throw std::runtime_error("Use reset all|environment|atmosphere|weather|props");
             if (argc == 4)
                 resetPage = arg(3);
             if (resetPage != "all" && resetPage != "environment" && resetPage != "lighting" && resetPage != "sky" &&
@@ -2493,33 +2578,18 @@ void RunCommand(advancedfx::ICommandArgs *args) {
             } else {
                 required(4);
                 next.held.erase(HeldWeatherTypeKey());
-                // Each weather brings its own air with it: the gusts, the haze and the fog it is seen
-                // through. Clear takes them away again. Anything changed afterwards stays changed until
-                // a weather is picked again. (Ground fog is its own pass and is never touched here.)
-                auto look = [&](float gusts, float fog, float fogHeight, float fogNoise, Vec3 fogColor, float haze) {
+                // Each weather brings its own gusts and the drift they blow along the ground. Fog and
+                // sky are their own cards: picking a weather leaves them as they are.
+                auto gust = [&](float gusts) {
                     auto &c = next.climate;
-                    const bool useAlyxFog = c[CL_alyxFog] > 0.5f;
-                    const float effFog = (useAlyxFog && fog > 0.f) ? (std::min)(6.0f, fog * 1.35f) : fog;
                     // The ground drift starts as each weather's own look (1), whatever the last one was set to.
-                    const std::pair<ClimateField, float> keys[] = {{CL_gusts, gusts},     {CL_fogDensity, effFog}, {CL_fogHeight, fogHeight},
-                                                                    {CL_fogNoise, fogNoise}, {CL_haze, haze},       {CL_gustDensity, 1.f},
-                                                                    {CL_gustHeight, 1.f},  {CL_gustWisps, 1.f}, {CL_gustFloor, 1.f}};
+                    const std::pair<ClimateField, float> keys[] = {{CL_gusts, gusts}, {CL_gustDensity, 1.f},
+                                                                    {CL_gustHeight, 1.f}, {CL_gustWisps, 1.f}, {CL_gustFloor, 1.f}};
                     for (const auto &[field, value] : keys) {
                         c.values[field] = value;
                         next.held.erase(ClimateSpecs()[field].key);
                     }
-                    if (useAlyxFog && fog > 0.f) {
-                        c[CL_lightShafts] = 1.0f;
-                        c[CL_scatter] = 0.72f;
-                        c[CL_fogLightIntensity] = gusts > 0.7f ? 1.55f : 1.35f;
-                        next.held.erase("lightShafts");
-                        next.held.erase("scatter");
-                        next.held.erase("fogLightIntensity");
-                    }
-                    if (effFog > 0) next.fogColor = fogColor;
-                    // The renderer's master switch follows what is on, as the panel's does: a
-                    // weather that brings gusts and fog switches it on.
-                    if (gusts > 0 || effFog > 0) c[CL_enabled] = 1;
+                    if (gusts > 0) c[CL_enabled] = 1;
                 };
                 // And its ground, replacing the last weather's: rain lifts the snow/sand, snow and sand
                 // dry the street and replace each other, ash and clear leave it dry. Picking a weather
@@ -2536,42 +2606,29 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                     }
                     if (snow > 0 || sand > 0 || wet > 0) c[CL_enabled] = 1;
                 };
-                const bool wasSandstorm = (w.type == 7 && next.climate[CL_groundFog] > 0.f);
-                auto clearSandstormFloorFog = [&]() {
-                    if (!wasSandstorm) return;
-                    const ClimateField fields[] = {
-                        CL_fogStart, CL_groundFog, CL_groundFogCoverage, CL_groundFogHeight, CL_groundFogDetail,
-                        CL_groundFogSoftness, CL_groundFogWisps, CL_groundFogStreak, CL_groundFogChurn,
-                        CL_groundFogWind, CL_groundFogWindAngle, CL_groundFogColorR, CL_groundFogColorG,
-                        CL_groundFogColorB, CL_groundFogShadeR, CL_groundFogShadeG, CL_groundFogShadeB};
-                    for (const ClimateField field : fields) {
-                        next.climate.values[field] = ClimateSpecs()[field].initial;
-                        next.held.erase(ClimateSpecs()[field].key);
-                    }
-                };
+                // The one weather that is made of fog: a sandstorm's dust. It fills the height fog and
+                // the ground fog only where they are off, and the next weather takes away only dust
+                // that is still exactly as the storm left it, so a fog of the user's own stays.
+                if (mode != "sandstorm") ClearSandstormDust(next);
                 if (mode == "clear") {
-                    clearSandstormFloorFog();
                     w.type = 0;
-                    next.fogColor = {.45f, .5f, .6f};
                     next.climate[CL_tumbleweeds] = 0;
                     next.held.erase("tumbleweeds");
-                    look(0, 0, ClimateSpecs()[CL_fogHeight].initial, ClimateSpecs()[CL_fogNoise].initial, next.fogColor, ClimateSpecs()[CL_haze].initial);
+                    gust(0);
                     ground(0, 0, 0, 0);
                 } else if (mode == "rain" || mode == "storm") {
-                    clearSandstormFloorFog();
                     w.type = 1;
                     w.speed = mode == "storm" ? 1050.f : 700.f;
                     w.count = mode == "storm" ? 5200 : 3600;
                     w.size = 1.3f;
                     w.color = {.6f, .7f, .85f};
-                    // A storm at sea: rain blown nearly level through a blue-grey haze, gusts of
-                    // spray running low over the ground.
+                    // A storm at sea: rain blown nearly level, gusts of spray running low over the
+                    // ground.
                     w.windX = mode == "storm" ? 220.f : 110.f;
                     w.windY = mode == "storm" ? 70.f : 35.f;
-                    look(mode == "storm" ? .85f : .55f, mode == "storm" ? .3f : .16f, 420, .6f, {.50f, .56f, .64f}, mode == "storm" ? 1.1f : .8f);
+                    gust(mode == "storm" ? .85f : .55f);
                     ground(0, 0, .6f, .25f);
                 } else if (mode == "snow") {
-                    clearSandstormFloorFog();
                     w.type = 2;
                     w.speed = 65;
                     // About as many flakes as a blizzard in the reference pack holds near the camera
@@ -2579,39 +2636,36 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                     w.count = 1200;
                     w.size = 1.9f;
                     w.color = {.9f, .95f, 1};
-                    // A blizzard: a white-out haze and banks of blown snow
-                    // sweeping over the ground.
+                    // A blizzard: banks of blown snow sweeping over the ground.
                     w.windX = 55;
                     w.windY = 20;
-                    look(.75f, .26f, 520, .7f, {.86f, .88f, .91f}, 1.f);
+                    gust(.75f);
                     ground(.6f, 0, 0, 0);
                 } else if (mode == "ash") {
-                    clearSandstormFloorFog();
                     w.type = 3;
                     w.speed = 24;
                     w.count = 1500;
                     w.size = 1.35f;
                     w.color = {.62f, .61f, .6f};
-                    // A sand storm in ash's greys: a warm grey haze, ash blown along the ground
-                    // in banks, embers among the flakes.
+                    // A sand storm in ash's greys: ash blown along the ground in banks, embers
+                    // among the flakes.
                     w.windX = 48;
                     w.windY = 14;
-                    look(.6f, .3f, 620, .7f, {.54f, .51f, .47f}, 1.2f);
+                    gust(.6f);
                     // Hold a little more of each low ash bank between the gusts.
                     next.climate[CL_gustWisps] = .68f;
                     ground(0, 0, 0, 0);
                 } else if (mode == "sand") {
-                    clearSandstormFloorFog();
                     w.type = 7;
                     w.speed = 32;
                     w.count = 1400;
                     w.size = .52f;
                     w.color = {.88f, .79f, .60f};
-                    // Desert breeze: warm golden haze, fine wind-driven sand grains in the air,
-                    // low blown-sand drifts sweeping over sandy ground.
+                    // Desert breeze: fine wind-driven sand grains in the air, low blown-sand drifts
+                    // sweeping over sandy ground.
                     w.windX = 165;
                     w.windY = 42;
-                    look(.78f, .24f, 520, .65f, {.78f, .68f, .50f}, 1.15f);
+                    gust(.78f);
                     ground(0, .65f, 0, 0);
                 } else if (mode == "sandstorm") {
                     w.type = 7;
@@ -2623,23 +2677,8 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                     // heavy gusts, driven sand grains, sandy ground and rolling tumbleweeds.
                     w.windX = 235;
                     w.windY = 58;
-                    // A storm you can still see through: the low floor fog stays under the eye (40 units) and
-                    // thin, the haze carries the rest. (At 0.75 and 76 units it stood as one opaque
-                    // yellow wall at eye height that hid the sand and the tumbleweeds, 2026-11-23.)
-                    look(.95f, .4f, 900, .72f, {.84f, .67f, .34f}, 1.6f);
-                    const std::pair<ClimateField, float> floorFog[] = {
-                        {CL_fogStart, 40.f},
-                        {CL_groundFog, .3f}, {CL_groundFogCoverage, .7f}, {CL_groundFogHeight, 40.f},
-                        {CL_groundFogDetail, .75f}, {CL_groundFogSoftness, .68f}, {CL_groundFogWisps, .68f},
-                        {CL_groundFogStreak, .80f}, {CL_groundFogChurn, 1.6f},
-                        {CL_groundFogWind, 95.f}, {CL_groundFogWindAngle, 14.f},
-                        {CL_groundFogColorR, .88f}, {CL_groundFogColorG, .72f}, {CL_groundFogColorB, .38f},
-                        {CL_groundFogShadeR, .86f}, {CL_groundFogShadeG, .72f}, {CL_groundFogShadeB, .44f},
-                    };
-                    for (const auto &[field, value] : floorFog) {
-                        next.climate.values[field] = value;
-                        next.held.erase(ClimateSpecs()[field].key);
-                    }
+                    gust(.95f);
+                    AddSandstormDust(next);
                     ground(0, .85f, 0, 0);
                     next.climate[CL_tumbleweeds] = (std::max)(next.climate[CL_tumbleweeds], 5.f);
                     next.held.erase("tumbleweeds");
@@ -2661,32 +2700,24 @@ void RunCommand(advancedfx::ICommandArgs *args) {
             for (int i = 0; i < ClimateCount; ++i)
                 if (key == ClimateSpecs()[i].key)
                     field = i;
+            if (IsRetiredLightingKey(field))
+                throw std::runtime_error("The old sky and lighting are gone. Use mirv_rt (Config > Look > Ray Tracing) for '" + key + "'");
             if (!ClimateValueValid(field, n))
                 throw std::runtime_error("Unknown or out-of-range climate value");
             next.held.erase(key);
             if ((field == CL_surfaceRadius || field == CL_localFogRadius || field == CL_puddles ||
-                 field == CL_worldGi || field == CL_storm) &&
+                 field == CL_storm) &&
                 n > 0) {
                 if (!next.map.empty() && next.map != CurrentMap())
                     throw std::runtime_error("Scene belongs to another map. Reset or bind it first.");
                 next.map = CurrentMap();
             }
             if ((field == CL_gi || field == CL_ssr) && n != 0)
-                throw std::runtime_error("Screen-space GI and reflections are not available. Use world-space "
-                                         "shadows in Lighting");
-            if (field == CL_worldGi && n == 1 && g_cameraValid && next.climate[CL_bounceX] == 0 &&
-                next.climate[CL_bounceY] == 0 && next.climate[CL_bounceZ] == 0) {
-                next.climate[CL_bounceX] = g_camera.x;
-                next.climate[CL_bounceY] = g_camera.y;
-                next.climate[CL_bounceZ] = g_camera.z;
-            }
+                throw std::runtime_error("Screen-space GI and reflections are not available. Use Ray Tracing");
             if(field==CL_storm && n>0 && next.climate[CL_storm]==0 && g_cameraValid) {
                 next.climate[CL_stormX]=g_camera.x;next.climate[CL_stormY]=g_camera.y;next.climate[CL_stormZ]=g_camera.z-64;
             }
             next.climate.values[field] = float(n);
-            // Without the climate the relit map has no sun (EffectiveClimate): the editor's switches turn it
-            // on first, so the typed command does too.
-            if (field == CL_relighting && n > 0.5) next.climate[CL_enabled] = 1.0f;
             if (field == CL_alyxFog && n > 0.5) {
                 if (next.climate[CL_fogDensity] <= 1e-4f) {
                     next.climate[CL_fogDensity] = 0.45f;
@@ -2695,13 +2726,6 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                 next.climate[CL_enabled] = 1.0f;
                 next.climate[CL_lightShafts] = 1.0f;
             }
-            // The sun and the moon move together (ApplyTimeOfDay): a time-of-day value places both,
-            // and a sun placed by its angles sets the time of day that puts it there.
-            if (field == CL_sunAzimuth || field == CL_sunElevation) TimeOfDayFromSun(next.climate);
-            if (field == CL_sunAzimuth || field == CL_sunElevation || IsTimeOfDayField(ClimateField(field))) ApplyTimeOfDay(next.climate);
-            // Sun placement is one creative operation. It always drives the sky, foreground map,
-            // props and preserved 3D skybox together instead of requiring three hidden toggles.
-            CoupleSunToLighting(next.climate, ClimateField(field));
             next.enabled = true;
         } else if (op == "pass-off") {
             // A card's switch going OFF: each key goes to its neutral value and the value it had is
@@ -2728,7 +2752,7 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                     next.held[key] = next.climate.values[field];
                 next.climate.values[field] = float(neutral);
             }
-        } else if (op == "surface-center" || op == "fog-center" || op == "gi-center" || op == "storm-center") {
+        } else if (op == "surface-center" || op == "fog-center" || op == "storm-center") {
             // DROP THIS VOLUME WHERE THE CAMERA IS, once. It then stays there: a placed volume that
             // followed the camera would defeat the reason for placing it.
             //
@@ -2742,10 +2766,6 @@ void RunCommand(advancedfx::ICommandArgs *args) {
             auto &c = next.climate;
             if (op == "storm-center") {
                 c[CL_stormX] = g_camera.x; c[CL_stormY] = g_camera.y; c[CL_stormZ] = g_camera.z - 64;
-            } else if (op == "gi-center") {
-                c[CL_bounceX] = g_camera.x;
-                c[CL_bounceY] = g_camera.y;
-                c[CL_bounceZ] = g_camera.z;
             } else if (op == "surface-center") {
                 c[CL_surfaceX] = g_camera.x;
                 c[CL_surfaceY] = g_camera.y;
@@ -2767,19 +2787,12 @@ void RunCommand(advancedfx::ICommandArgs *args) {
             next.held.clear(); // a look is a whole new set of passes
             if (name == "clear")
                 c = Climate{};
-            else if (name == "storm" || name == "winter" || name == "sunset" || name == "night" || name == "sandstorm") {
+            else if (name == "storm" || name == "winter" || name == "sandstorm") {
                 const float keepAlyxFog = c[CL_alyxFog];
                 c = Climate{};
                 c[CL_alyxFog] = keepAlyxFog;
                 next.weather = Weather{};
                 c[CL_enabled] = 1;
-                c[CL_relighting] = 1;
-                c[CL_relight] = name == "night" ? .9f : name == "storm" ? .4f : .55f;
-                c[CL_sky] = 1;
-                c[CL_clouds] = 1;
-                c[CL_sunRelight] = .45f;
-                c[CL_sunElevation] = name == "night" ? -12 : name == "sunset" ? 8 : name == "sandstorm" ? 20 : 25;
-                c[CL_coverage] = name == "storm" ? .8f : (name == "winter" || name == "sandstorm") ? .7f : .45f;
                 c[CL_fogDensity] = name == "sandstorm" ? .4f : name == "storm" ? .25f : .12f;
                 if (keepAlyxFog > 0.5f) {
                     c[CL_fogDensity] = (std::min)(6.0f, c[CL_fogDensity] * 1.35f);
@@ -2796,16 +2809,8 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                     next.weather.color = {.9f, .95f, 1};
                 }
                 if (name == "sandstorm") {
-                    c[CL_haze] = 1.6f;
-                    c[CL_sunColorR] = 1.15f; c[CL_sunColorG] = .95f; c[CL_sunColorB] = .68f;
-                    c[CL_fogStart] = 40.f; c[CL_fogHeight] = 900.f; c[CL_fogNoise] = .72f;
-                    next.fogColor = {.84f, .67f, .34f};
-                    c[CL_groundFog] = .3f; c[CL_groundFogCoverage] = .7f; c[CL_groundFogHeight] = 40.f;
-                    c[CL_groundFogDetail] = .75f; c[CL_groundFogSoftness] = .68f; c[CL_groundFogWisps] = .68f;
-                    c[CL_groundFogStreak] = .80f; c[CL_groundFogChurn] = 1.6f;
-                    c[CL_groundFogWind] = 95.f; c[CL_groundFogWindAngle] = 14.f;
-                    c[CL_groundFogColorR] = .88f; c[CL_groundFogColorG] = .72f; c[CL_groundFogColorB] = .38f;
-                    c[CL_groundFogShadeR] = .86f; c[CL_groundFogShadeG] = .72f; c[CL_groundFogShadeB] = .44f;
+                    c[CL_fogDensity] = 0; // the storm's own dust below
+                    AddSandstormDust(next);
                     c[CL_gusts] = .95f; c[CL_sand] = .85f; c[CL_tumbleweeds] = 5.f;
                     next.weather.type = 7;
                     next.weather.speed = 38;
@@ -2817,9 +2822,8 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                 }
                 if (name == "storm") {
                     c[CL_storm] = 1;
-                    c[CL_density] = 1.3f; c[CL_cloudDepth] = 2200; c[CL_windSpeed] = 90;
-                    c[CL_sunElevation] = -5; c[CL_sunPower] = .2f; c[CL_ambient] = .12f;
-                    c[CL_moon] = 0; // a storm hides the moon; no moonlight under the overcast
+                    // The height the lightning comes down from.
+                    c[CL_cloudDepth] = 2200;
                     c[CL_cloudBase] = g_cameraValid ? g_camera.z + 1100 : 1500;
                     if (g_cameraValid) {
                         c[CL_stormX] = g_camera.x; c[CL_stormY] = g_camera.y; c[CL_stormZ] = g_camera.z - 64;
@@ -2832,15 +2836,8 @@ void RunCommand(advancedfx::ICommandArgs *args) {
                     next.weather.speed = 900;
                     next.weather.size = .8f;
                 }
-                if (name == "night") {
-                    c[CL_ambient] = .08f;
-                    c[CL_sunRelight] = .08f;
-                }
-                // Each look's sun is a time of day: a night look has a moon up.
-                TimeOfDayFromSun(c);
-                ApplyTimeOfDay(c);
             } else
-                throw std::runtime_error("Use look clear|storm|winter|sunset|night|sandstorm");
+                throw std::runtime_error("Use look clear|storm|winter|sandstorm");
             next.enabled = true;
         } else if (op == "set") {
             required(5);

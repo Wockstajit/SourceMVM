@@ -48,6 +48,9 @@ struct ClientDllOffsets_t {
 		ptrdiff_t m_fFlags = 0;      // uint32 (bit 0 = FL_ONGROUND)
 		ptrdiff_t m_MoveType = 0; // MoveType_t; optional death-weapon physics override
 		ptrdiff_t m_nActualMoveType = 0; // MoveType_t; optional death-weapon physics override
+		// OPTIONAL: the ray tracing scene leaves out bodies the game hides. Unresolved = nothing is left out.
+		ptrdiff_t m_fEffects = 0;    // uint32 (0x20 = EF_NODRAW)
+		ptrdiff_t m_lifeState = 0;   // uint8 (0 = alive)
 	} C_BaseEntity;
 
 	// Read-only probes for physical arm recoil; no unverified physics writes.

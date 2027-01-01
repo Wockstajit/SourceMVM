@@ -25,6 +25,7 @@
 #include "SceneUi.h"
 
 #include "LookSceneUi.h"
+#include "../Huds/HudCommon.h"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -46,6 +47,7 @@ const ImU32 kAxisColors[3] = { LookSc::kAxisX, LookSc::kAxisY, LookSc::kAxisZ };
 
 struct State {
 	bool grabTrack = false, grabProp = false, grabPath = false;
+	int grabAxis = -1;
 	float lastU = -1.0f, lastV = -1.0f;
 	bool lastSnap = false;
 };
@@ -65,13 +67,41 @@ void Line(ImDrawList* dl, const View& v, const Pt& a, const Pt& b, ImU32 color, 
 }
 
 template <typename Pt>
+void ArrowTip(ImDrawList* dl, const View& v, const Pt& origin, const Pt& tip, ImU32 color, float scale = 1.0f) {
+	if (!origin.visible || !tip.visible) return;
+	const ImVec2 o = v.P(origin), t = v.P(tip);
+	const float dx = t.x - o.x, dy = t.y - o.y, len = std::sqrt(dx * dx + dy * dy);
+	if (len < S(10.0f)) return;
+	const float ux = dx / len, uy = dy / len, px = -uy, py = ux;
+	const float ah = S(9.0f * scale), aw = S(4.5f * scale);
+	const ImVec2 base(t.x - ux * ah, t.y - uy * ah);
+	const ImVec2 a(t.x + ux * S(2.0f), t.y + uy * S(2.0f));
+	const ImVec2 b(base.x + px * aw, base.y + py * aw);
+	const ImVec2 c(base.x - px * aw, base.y - py * aw);
+	dl->AddTriangleFilled(a, b, c, color);
+	dl->AddTriangle(a, b, c, Tone::HudOutline, S(1.0f));
+}
+
+template <typename Pt>
 void AxisTag(ImDrawList* dl, const View& v, const Pt& origin, const Pt& tip, const char* text, ImU32 color) {
 	if (!tip.visible || !origin.visible) return;
 	const ImVec2 o = v.P(origin), t = v.P(tip);
 	const float dx = t.x - o.x, dy = t.y - o.y, len = std::max(1.0f, std::sqrt(dx * dx + dy * dy));
-	const ImVec2 at(t.x + dx / len * S(13.0f), t.y + dy / len * S(13.0f));
+	const ImVec2 at(t.x + dx / len * S(16.0f), t.y + dy / len * S(16.0f));
 	const ImVec2 sz = TextSize(FontRole::BodyBold, text);
-	Text(dl, FontRole::BodyBold, ImVec2(at.x - sz.x * 0.5f, at.y - sz.y * 0.5f), color, text);
+	const float padX = S(5.0f), padY = S(2.0f);
+	const Rect pill(at.x - sz.x * 0.5f - padX, at.y - sz.y * 0.5f - padY, at.x + sz.x * 0.5f + padX, at.y + sz.y * 0.5f + padY);
+	dl->AddRectFilled(pill.min, pill.max, Tone::HudScrim, S(3.0f));
+	dl->AddRect(pill.min, pill.max, Fade(color, 0.72f), S(3.0f), 0, 1.0f);
+	TextIn(dl, FontRole::BodyBold, pill, color, text, 0.5f);
+}
+
+template <typename Pt>
+void DrawOriginDot(ImDrawList* dl, const View& v, const Pt& origin) {
+	if (!origin.visible) return;
+	const ImVec2 o = v.P(origin);
+	dl->AddCircleFilled(o, S(4.0f), Ink::Strong);
+	dl->AddCircle(o, S(4.0f), Tone::HudOutline, 0, S(1.5f));
 }
 
 float SegDist(float px, float py, float dx, float dy) {
@@ -131,16 +161,27 @@ bool PathHit(const SE& se, float u, float v, float aspect, ImVec2& at) {
 	return hit;
 }
 
-// The hint chip at the top of the picture, centred: whole sentences, so each translates. Studio only:
-// in Viewfinder the top bar covers the top of the picture. Drawn only for what is happening (placing,
-// dragging, flying); the keys themselves are the section's shortcuts.
+// The hint chip at the top of the picture, centred: whole sentences, so each translates. Shown in both
+// Studio and Viewfinder (in Viewfinder it clears the floating top bar via ClearDown), and ONLY for active
+// tools (placing, dragging, flying); while idle the picture stays clear.
 void Hint(ImDrawList* dl, const View& v, const char* text) {
-	if (!text || !*text || CurrentScope().layout == Layout::Viewfinder) return;
-	const ImVec2 ts = TextSize(FontRole::Body, text);
-	const float w = ts.x + S(28.0f);
-	const float x = v.game.Center().x - w * 0.5f, y = v.game.min.y + S(24.0f);
-	dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + ts.y + S(16.0f)), Tone::Chip, S(5.0f));
-	TextIn(dl, FontRole::Body, Rect(x, y, x + w, y + ts.y + S(16.0f)), Ink::Body, text, 0.5f);
+	if (!text || !*text) return;
+	const bool floating = CurrentScope().layout != Layout::Studio;
+	const float room = v.game.W() - S(68.0f), maxW = floating ? std::min(room, S(420.0f)) : room;
+	const char* starts[6];
+	const char* ends[6];
+	const int lines = WrapLines(FontRole::Body, text, maxW, starts, ends, 6);
+	float textW = 0.0f;
+	for (int i = 0; i < lines; ++i) textW = std::max(textW, TextSize(FontRole::Body, starts[i], ends[i]).x);
+	const float lh = LineH(FontRole::Body), w = textW + S(28.0f), h = lh * (float)lines + S(16.0f);
+	Rect r = Rect::XYWH(v.game.Center().x - w * 0.5f, v.game.min.y + S(floating ? 150.0f : 24.0f), w, h);
+	if (floating) r = ClearDown(r, v.game, PanelRects(v.game));
+	dl->AddRectFilled(r.min, r.max, Tone::HudScrim, S(5.0f));
+	dl->AddRect(r.min, r.max, Wash(0x28), S(5.0f), 0, 1.0f);
+	for (int i = 0; i < lines; ++i) {
+		const float lw = TextSize(FontRole::Body, starts[i], ends[i]).x;
+		Text(dl, FontRole::Body, ImVec2(r.Center().x - lw * 0.5f, r.min.y + S(8.0f) + lh * (float)i), Ink::Strong, starts[i], ends[i]);
+	}
 }
 
 // The name badges over each enabled track's actor and the dot where it stands at the playhead.
@@ -192,10 +233,16 @@ void Draw(ImDrawList* dl, const View& v, const PanelCtx& c, int hotAxis, bool ho
 		}
 	} else if (se.selKind == SE::Sel::Track && tg.valid && tg.origin.visible) {
 		if (!se.rotate) {
+			const int activeAxis = g_st.grabTrack ? g_st.grabAxis : -1;
 			for (int i = 0; i < 3; ++i) {
-				Line(dl, v, tg.origin, tg.axes[i], kAxisColors[i], hotAxis == i ? 5.0f : 3.0f);
-				AxisTag(dl, v, tg.origin, tg.axes[i], i == 0 ? "X" : i == 1 ? "Y" : "Z", kAxisColors[i]);
+				const bool dimmed = activeAxis >= 0 && activeAxis != i;
+				const bool hot = activeAxis == i || (activeAxis < 0 && hotAxis == i);
+				const ImU32 col = dimmed ? Fade(kAxisColors[i], 0.35f) : kAxisColors[i];
+				Line(dl, v, tg.origin, tg.axes[i], col, hot ? 5.0f : (dimmed ? 2.0f : 3.0f));
+				ArrowTip(dl, v, tg.origin, tg.axes[i], col, hot ? 1.15f : 0.95f);
+				if (!dimmed) AxisTag(dl, v, tg.origin, tg.axes[i], i == 0 ? "X" : i == 1 ? "Y" : "Z", col);
 			}
+			DrawOriginDot(dl, v, tg.origin);
 		} else {
 			const float th = (hotRing || (se.dragging && se.dragTurn)) ? 4.0f : 2.0f;
 			for (size_t i = 0; i < tg.yawRing.size(); ++i)
@@ -208,8 +255,18 @@ void Draw(ImDrawList* dl, const View& v, const PanelCtx& c, int hotAxis, bool ho
 				for (int bit = 1; bit <= 4; bit *= 2)
 					if (!(corner & bit)) Line(dl, v, pg->bounds[corner], pg->bounds[corner | bit], so.placing ? LookSc::kPlaceBox : LookSc::kBoundsBox,
 						so.placing ? 2.0f : 1.0f);
-		if (!so.placing)
-			for (int i = 0; i < 3; ++i) Line(dl, v, pg->origin, pg->axes[i], kAxisColors[i], propHot == i ? 5.0f : 3.0f);
+		if (!so.placing) {
+			const int activeAxis = g_st.grabProp ? g_st.grabAxis : -1;
+			for (int i = 0; i < 3; ++i) {
+				const bool dimmed = activeAxis >= 0 && activeAxis != i;
+				const bool hot = activeAxis == i || (activeAxis < 0 && propHot == i);
+				const ImU32 col = dimmed ? Fade(kAxisColors[i], 0.35f) : kAxisColors[i];
+				Line(dl, v, pg->origin, pg->axes[i], col, hot ? 5.0f : (dimmed ? 2.0f : 3.0f));
+				ArrowTip(dl, v, pg->origin, pg->axes[i], col, hot ? 1.15f : 0.95f);
+				if (!dimmed) AxisTag(dl, v, pg->origin, pg->axes[i], i == 0 ? "X" : i == 1 ? "Y" : "Z", col);
+			}
+			DrawOriginDot(dl, v, pg->origin);
+		}
 	}
 }
 
@@ -228,6 +285,7 @@ void Overlay(PanelCtx& c, const Rect& game) {
 	if (!se.cursor) {
 		if (g_st.grabPath) c.act.Run("mirv_filmmaker sceneeditor path release");
 		g_st.grabTrack = g_st.grabProp = g_st.grabPath = false;
+		g_st.grabAxis = -1;
 		ImDrawList* bg = ImGui::GetBackgroundDrawList();
 		bg->PushClipRect(game.min, game.max, true);
 		Draw(bg, v, c, -1, false, -1);
@@ -293,15 +351,19 @@ void Overlay(PanelCtx& c, const Rect& game) {
 				// The point on the line, not the pointer beside it: the backend picks the same one.
 				c.act.Run("mirv_filmmaker sceneeditor path grab %.4f %.4f", pathAt.x, pathAt.y);
 				g_st.grabPath = true;
+				g_st.grabAxis = -1;
 			} else if (hotAxis >= 0) {
 				c.act.Run("mirv_filmmaker sceneeditor grab %s %.4f %.4f", kAxisNames[hotAxis], u, vv);
 				g_st.grabTrack = true;
+				g_st.grabAxis = hotAxis;
 			} else if (hotRing) {
 				c.act.Run("mirv_filmmaker sceneeditor grab turn %.4f %.4f", u, vv);
 				g_st.grabTrack = true;
+				g_st.grabAxis = -1;
 			} else if (propHot >= 0 && so.selectedProp) {
 				c.act.Run("mirv_filmmaker props grab %d %s %.4f %.4f", so.selectedProp, kAxisNames[propHot], u, vv);
 				g_st.grabProp = true;
+				g_st.grabAxis = propHot;
 			} else {
 				c.act.Run("mirv_filmmaker sceneeditor pick %.4f %.4f", u, vv);
 			}
@@ -310,17 +372,20 @@ void Overlay(PanelCtx& c, const Rect& game) {
 		} else if (g_st.grabPath && !down) {
 			c.act.Run("mirv_filmmaker sceneeditor path release");
 			g_st.grabPath = false;
+			g_st.grabAxis = -1;
 		} else if (g_st.grabTrack && down && (moved || snap != g_st.lastSnap)) {
 			c.act.Run("mirv_filmmaker sceneeditor drag %.4f %.4f %d", u, vv, snap ? 1 : 0);
 		} else if (g_st.grabTrack && !down) {
 			c.act.Run("mirv_filmmaker sceneeditor drag %.4f %.4f %d", u, vv, snap ? 1 : 0);
 			c.act.Run("mirv_filmmaker sceneeditor release");
 			g_st.grabTrack = false;
+			g_st.grabAxis = -1;
 		} else if (g_st.grabProp && down && (moved || snap != g_st.lastSnap)) {
 			c.act.Run("mirv_filmmaker props drag %.4f %.4f%s", u, vv, snap ? " 1" : "");
 		} else if (g_st.grabProp && !down) {
 			c.act.Run("mirv_filmmaker props release");
 			g_st.grabProp = false;
+			g_st.grabAxis = -1;
 		}
 	}
 	if (moved) { g_st.lastU = u; g_st.lastV = vv; }
@@ -331,8 +396,9 @@ void Overlay(PanelCtx& c, const Rect& game) {
 	if (pathHot) { // where a drag would take hold
 		dl->AddCircleFilled(v.P(pathAt.x, pathAt.y), S(6.5f), Ink::Strong);
 		dl->AddCircle(v.P(pathAt.x, pathAt.y), S(6.5f), Ink::OnFill, 0, S(1.5f));
-		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 	}
+	if (grabbing) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+	else if (pathHot || hotAxis >= 0 || hotRing || propHot >= 0) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 	Hint(dl, v, hint);
 	dl->PopClipRect();
 	ImGui::End();
@@ -344,6 +410,7 @@ bool GizmoEscape(PanelCtx& c) {
 	if (!se.enabled) return false;
 	if (g_st.grabTrack || g_st.grabProp || g_st.grabPath || se.dragging || so.placing || !so.grab.empty()) {
 		g_st.grabTrack = g_st.grabProp = g_st.grabPath = false;
+		g_st.grabAxis = -1;
 		// The old Esc: puts a dragged track or prop back and ends a placement (Props_StopEditing).
 		c.act.Run("mirv_filmmaker sceneeditor cancel");
 		return true;

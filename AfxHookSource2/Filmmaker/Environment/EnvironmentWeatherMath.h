@@ -2,6 +2,10 @@
 #include "EnvironmentShadowMath.h"
 #include <array>
 namespace Filmmaker::Environment {
+// What the weather works out once a frame for every pixel and particle to read (EnvironmentWeatherMaps.h):
+// the gusts between the eye and each depth, on a grid over the view, and the rain's hits and wall runs.
+inline constexpr unsigned kGustFroxelsX = 96, kGustFroxelsY = 54, kGustFroxelsZ = 48; // GustFroxelCS: 8 x 6 groups
+inline constexpr unsigned kRainMapSize = 512, kRainCells = 16;
 inline constexpr unsigned kPrecipitationInstanceBudget = 196608; // at full intensity
 // PRECIPITATION: ONE DENSITY EVERYWHERE. Rain, snow and ash are a single world-anchored lattice of
 // one cell size: a particle's position is a function of its cell and absolute time only, and the cell

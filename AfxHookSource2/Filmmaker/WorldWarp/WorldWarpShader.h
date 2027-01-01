@@ -65,15 +65,17 @@ float3 BendDelta(float3 p) {
             float sgn = g_a.x < 0.0 ? -1.0 : 1.0;
             float k = abs(g_a.x);
             precise float x, z, angle;
-            if (s < g_a.z) {
+            [branch] if (s < g_a.z) {
                 angle = 0.5 * k * s * s / g_a.z;
                 OnsetArc(s, angle, x, z);
             } else {
                 precise float arc = min(s, g_b.w) - g_a.z;
                 angle = g_b.z + k * arc;
                 precise float over = max(s - g_b.w, 0.0);
-                x = g_b.x + (sin(angle) - sin(g_b.z)) / k + over * cos(angle);
-                z = g_b.y + (cos(g_b.z) - cos(angle)) / k + over * sin(angle);
+                precise float sb, cb;
+                sincos(g_b.z, sb, cb);
+                x = g_b.x + (sin(angle) - sb) / k + over * cos(angle);
+                z = g_b.y + (cb - cos(angle)) / k + over * sin(angle);
             }
             precise float h = below * sgn;
             h += (SqueezeHeight(h) - h) * Step01(0.0, 0.35, angle);
@@ -81,14 +83,14 @@ float3 BendDelta(float3 p) {
             o.xy = r * (reach / d - 1.0);
             o.z = sgn * (z + h * cos(angle)) - below;
         }
-    } else if (mode == 4) {
+    } else [branch] if (mode == 4) {
         precise float coord = g_b.x > 0.5 ? sqrt(dot(r, r)) : dot(r, g_a.zw);
         precise float2 c = p.xy - g_camera.xy;
         precise float ramp = Step01(g_b.y, g_b.z, sqrt(dot(c, c)));
         o.z = g_a.x * sin(g_a.y * coord + g_b.w) * ramp;
-    } else if (mode == 5) {
+    } else [branch] if (mode == 5) {
         precise float u = dot(r, g_a.xy) - g_a.z;
-        if (u > 0.0) {
+        [branch] if (u > 0.0) {
             float sgn = g_b.x < 0.0 ? -1.0 : 1.0;
             float k = abs(g_b.x);
             precise float arc = min(u, g_a.w);
@@ -109,7 +111,7 @@ float3 BendDelta(float3 p) {
 
 float3 WarpDelta(float3 p) {
     precise float3 d = BendDelta(p);
-    if (g_head.y > 0.5) {
+    [branch] if (g_head.y > 0.5) {
         precise float3 rel = p - g_camera.xyz;
         precise float3 q = rel + d - float3(g_ride[0].w, g_ride[1].w, g_ride[2].w);
         d = float3(dot(g_ride[0].xyz, q), dot(g_ride[1].xyz, q), dot(g_ride[2].xyz, q)) - rel;
@@ -216,10 +218,25 @@ Factors PatchHS(InputPatch<Corner, 3> patch) {
     f.edge[0] = f.edge[1] = f.edge[2] = f.inside = 1.0;
     if (ok) {
         precise float3 p0 = ToWorld(r0), p1 = ToWorld(r1), p2 = ToWorld(r2);
-        precise float3 d0 = WarpDelta(p0), d1 = WarpDelta(p1), d2 = WarpDelta(p2);
-        f.edge[0] = EdgeFactor(p1, p2, d1, d2);
-        f.edge[1] = EdgeFactor(p2, p0, d2, d0);
-        f.edge[2] = EdgeFactor(p0, p1, d0, d1);
+        precise float3 d0 = 0.0, d1 = 0.0, d2 = 0.0;
+        int nTri = g_tess.w > 0.0 ? 3 : 0;
+        [loop] for (int k = 0; k < nTri; ++k) {
+            precise float3 pk = k == 0 ? p0 : (k == 1 ? p1 : p2);
+            precise float3 dk = WarpDelta(pk);
+            if (k == 0) d0 = dk; else if (k == 1) d1 = dk; else d2 = dk;
+        }
+        precise float fe0 = 1.0, fe1 = 1.0, fe2 = 1.0;
+        [loop] for (int e = 0; e < nTri; ++e) {
+            precise float3 pa = e == 0 ? p1 : (e == 1 ? p2 : p0);
+            precise float3 pb = e == 0 ? p2 : (e == 1 ? p0 : p1);
+            precise float3 da = e == 0 ? d1 : (e == 1 ? d2 : d0);
+            precise float3 db = e == 0 ? d2 : (e == 1 ? d0 : d1);
+            precise float fe = EdgeFactor(pa, pb, da, db);
+            if (e == 0) fe0 = fe; else if (e == 1) fe1 = fe; else fe2 = fe;
+        }
+        f.edge[0] = fe0;
+        f.edge[1] = fe1;
+        f.edge[2] = fe2;
         f.inside = max(f.edge[0], max(f.edge[1], f.edge[2]));
 
         // Culling is off while the world is bent, so throw away what the bent view cannot see. The

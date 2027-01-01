@@ -11,6 +11,8 @@
 #include "../Environment/EnvironmentScene.h"
 #include "../Lens/LensFx.h"
 #include "../Props/Props.h"
+#include "../RtLighting/RtLightingPipeline.h"
+#include "../RtLighting/RtTimelineKeys.h"
 #include "../World/WorldTransient.h"
 #include "../World/SkyboxLibrary.h"
 #include "../World/CloudFx.h"
@@ -57,7 +59,9 @@ struct BaselineReader {
     std::map<std::string, std::vector<double>> env;
     Lens::Values lens;
     double wind = 0.0;
-    bool haveWorld = false, haveEnv = false, haveLens = false, haveWind = false;
+    RtLighting::RtHdriSettings rtSky;
+    RtLighting::RtLightTuning rtLight;
+    bool haveWorld = false, haveEnv = false, haveLens = false, haveWind = false, haveRt = false;
 
     const Environment::WorldLook& World() {
         if (!haveWorld) { world = Environment::CaptureWorldLook(); haveWorld = true; }
@@ -78,6 +82,10 @@ struct BaselineReader {
         } else if (s.source == "props.wind") {
             if (!haveWind) { wind = Props_WindStrength(); haveWind = true; }
             v.numbers.assign(1, wind);
+        } else if (s.source.rfind("rt.", 0) == 0) {
+            if (!haveRt) { RtLighting::RtLightingPipeline::Instance().AuthoredLook(rtSky, rtLight); haveRt = true; }
+            for (const auto& k : RtLighting::kRtTimelineKeys)
+                if (s.source == k.id) { v.numbers = RtLighting::RtTimelineValue(k, rtSky, rtLight); break; }
         } else if (s.family == "effects") {
             const auto& fields = World().fields;
             const auto f = fields.find(s.source);
@@ -651,10 +659,11 @@ void SceneKeys_RunCommand(int argc, advancedfx::ICommandArgs* args, const char*)
         const std::string name=arg(3);const std::vector<std::string> names={"dawn","day","golden","dusk","night","moonlit"};
         auto n=std::find(names.begin(),names.end(),name);if(n!=names.end()){size_t i=n-names.begin();
             const double exposure[]={.65,1,.8,.45,.12,.25}, elevation[]={8,40,12,2,-20,-8}, yaw[]={70,135,240,270,300,320};
+            const double hours[]={6.5,12,17,17.9,22,0};
             const double fog[]={.3,.05,.2,.35,.45,.3};const std::vector<double> colors[]={{255,180,140},{255,245,230},{255,185,95},{185,150,220},{90,115,190},{155,190,255}};
             const std::map<std::string,Value> values={{"exposure",{{exposure[i]}, {}}},{"lightColor",{colors[i],{}}},{"lightAmount",{{.8},{}}},
                 {"sunPositionOverride",{{1},{}}},{"sunPosition.yaw",{{yaw[i]}, {}}},{"sunPosition.pitch",{{elevation[i]}, {}}},
-                {"env.sunAzimuth",{{yaw[i]}, {}}},{"env.sunElevation",{{elevation[i]}, {}}},{"env.fogDensity",{{fog[i]}, {}}},
+                {"rt.time",{{hours[i]}, {}}},{"env.fogDensity",{{fog[i]}, {}}},
                 {"skyTint",{{1},{}}},{"skyColor",{{colors[i][0],colors[i][1],colors[i][2],255},{}}},{"env.saturation",{{i<3?1.05:.8},{}}}};
             g_track.selected.clear();for(const auto& v:values){auto s=FindCatalogSpec(v.first);if(s){g_track.data.armed.insert(s->id);int k=g_track.Put(*s,tick,v.second);if(k)g_track.selected.insert(k);}}
         }

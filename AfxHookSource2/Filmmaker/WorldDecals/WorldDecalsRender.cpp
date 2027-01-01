@@ -7,6 +7,7 @@
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentMath.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/RenderPrivateTextureScope.h"
 
 #include <d3dcompiler.h>
@@ -424,6 +425,7 @@ bool EnsureShaders() {
 	if (!b->ok) { g_gpu.failed = true; return false; }
 
 	RenderPrivateTextureScope priv;
+	Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
 	auto* d = g_gpu.device.Get();
 	if (!g_gpu.ctx && FAILED(d->CreateDeferredContext(0, &g_gpu.ctx))) {
 		g_gpu.failed = true;

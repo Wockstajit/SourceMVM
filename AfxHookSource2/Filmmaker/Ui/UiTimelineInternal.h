@@ -231,6 +231,12 @@ void Scrub(PanelCtx& c, double tick);               // grapheditor playhead (the
 void SeekTo(PanelCtx& c, double tick);              // the dock's release, or camtl playfrom while the path plays
 void TogglePlay(PanelCtx& c);
 void JumpKey(PanelCtx& c, int dir, bool marks = false); // |◀ ▶|: the previous / next key; marks: cues and cuts too
+void JumpKill(PanelCtx& c, int dir);                    // previous / next watched-player kill (fallback: any kill)
+// Cross-column row hover sync (latched once per frame in Docked(), -1 none).
+int& HoveredRow();
+// Pending async PlaceCameraKey target tick (-1 none; stamped by UiTimelineRows.cpp, read by Lanes/Graph).
+void SetPendingPlaceTick(int tick);
+int PendingPlaceTick();
 void EaseSelection(PanelCtx& c, const char* mode);  // in | out | inout
 void InterpSelection(PanelCtx& c, bool smooth);
 void DeleteSelection(PanelCtx& c);
@@ -318,6 +324,11 @@ float KillMarkRadius(PanelCtx& c, const DemoModel& d, const DemoModel::Event& e)
 void Playhead(const PanelCtx& c, const View& v, float top, float bottom, bool head);
 // Wheel over a time area: zoom around the pointer (Shift: pan). True when it changed the window.
 bool WheelZoom(PanelCtx& c, View& v, const Rect& r);
+// Wall-clock DeltaTime-normalized edge scroll while a drag extends past [v.x0, v.x1]
+// (implemented in UiTimeline.cpp; named EdgeScrollView to stay unambiguous with Wave-2A UiTimelineLanes.cpp).
+bool EdgeScrollView(const PanelCtx& c, View& v, float mx);
+// Major ruler step in seconds for the current window (implemented in UiTimelineLanes.cpp in Wave 2B).
+double RulerStep(const DemoModel& d, const View& v);
 // The selection box of a Box gesture, drawn over r.
 void DrawBox(const Rect& r);
 

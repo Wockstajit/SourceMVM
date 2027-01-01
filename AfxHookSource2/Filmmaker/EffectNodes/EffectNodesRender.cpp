@@ -8,6 +8,7 @@
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentMath.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/RenderPlayerMatte.h"
 #include "../Render/RenderPrivateTextureScope.h"
 
@@ -18,10 +19,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace Filmmaker::EffectNodes {
 using Microsoft::WRL::ComPtr;
@@ -197,7 +200,7 @@ float Noise3(float3 p) {
 float Fbm(float3 p) {
     float v = 0.0, amp = 0.5;
     // Each octave turned ~37 degrees, so the lattice of the value noise does not show as blocks.
-    [unroll] for (int o = 0; o < 4; ++o) {
+    [loop] for (int o = 0; o < 4; ++o) {
         v += Noise3(p) * amp;
         p = float3(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8, p.z) * 2.03 + 11.7;
         amp *= 0.5;
@@ -215,21 +218,42 @@ float3 HsvToRgb(float3 c) {
     float3 p = abs(frac(c.xxx + float3(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
     return c.z * lerp(float3(1.0, 1.0, 1.0), saturate(p - 1.0), c.y);
 }
+// Precomputed unit-disc offsets (cos(ang)*r/3, sin(ang)*r/3) and weights for the 24 outer taps of BlurAt.
+static const float3 kBlurTaps[24] = {
+    float3( 0.307959844,  0.127561144, 1.0),
+    float3( 0.127561146,  0.307959844, 1.0),
+    float3(-0.127561142,  0.307959845, 1.0),
+    float3(-0.307959843,  0.127561148, 1.0),
+    float3(-0.307959846, -0.127561139, 1.0),
+    float3(-0.127561150, -0.307959842, 1.0),
+    float3( 0.127561137, -0.307959847, 1.0),
+    float3( 0.307959841, -0.127561152, 1.0),
+    float3( 0.471404522,  0.471404519, 0.75),
+    float3( 0.000000005,  0.666666667, 0.75),
+    float3(-0.471404516,  0.471404526, 0.75),
+    float3(-0.666666667,  0.000000009, 0.75),
+    float3(-0.471404529, -0.471404513, 0.75),
+    float3(-0.000000014, -0.666666667, 0.75),
+    float3( 0.471404510, -0.471404532, 0.75),
+    float3( 0.666666667, -0.000000018, 0.75),
+    float3( 0.382683437,  0.923879531, 0.5),
+    float3(-0.382683425,  0.923879536, 0.5),
+    float3(-0.923879528,  0.382683443, 0.5),
+    float3(-0.923879538, -0.382683418, 0.5),
+    float3(-0.382683450, -0.923879525, 0.5),
+    float3( 0.382683412, -0.923879541, 0.5),
+    float3( 0.923879523, -0.382683456, 0.5),
+    float3( 0.923879544,  0.382683406, 0.5)
+};
 // A soft disc of 25 taps, `rad` pixels across.
 float3 BlurAt(float2 uv, float rad) {
     float2 tx = max(rad, 0.0) / max(dims.xy, float2(1.0, 1.0));
     float3 acc = colorIn.SampleLevel(linearClamp, uv, 0).rgb;
-    float wsum = 1.0;
-    [unroll] for (int r = 1; r <= 3; ++r) {
-        [unroll] for (int a = 0; a < 8; ++a) {
-            float ang = (float(a) + 0.5 * float(r)) * 0.78539816;
-            float2 o = float2(cos(ang), sin(ang)) * (float(r) / 3.0) * tx;
-            float wt = 1.0 - float(r - 1) * 0.25;
-            acc += colorIn.SampleLevel(linearClamp, saturate(uv + o), 0).rgb * wt;
-            wsum += wt;
-        }
+    [loop] for (int k = 0; k < 24; ++k) {
+        float3 t = kBlurTaps[k];
+        acc += colorIn.SampleLevel(linearClamp, saturate(uv + t.xy * tx), 0).rgb * t.z;
     }
-    return acc / wsum;
+    return acc / 19.0;
 }
 // Where the camera looks: the scene point at the centre of the frame, or 300 units ahead.
 float3 FocusPoint() {
@@ -335,7 +359,8 @@ R"HLSL(
 float MaskPS(VsOut i) : SV_Target {
     int type = int(stepInfo.x + 0.5);
     float m = 0.0;
-    if (type == 0) {
+    [forcecase] switch (type) {
+    case 0: {
         // DepthRange: near=p0.x, far=p0.y, softness=p0.z, invert=p0.w
         float d = CameraDistAtUv(i.uv);
         float soft = max(p0.z, 1.0);
@@ -343,12 +368,14 @@ float MaskPS(VsOut i) : SV_Target {
         float inFar = 1.0 - smoothstep(p0.y - soft, p0.y + soft, d);
         m = (d < 1e29) ? (inNear * inFar) : 0.0;
         if (p0.w > 0.5) m = 1.0 - m;
-    } else if (type == 1) {
+    } break;
+    case 1: {
         // SkyMask: cutoff=p0.x, softness=p0.y, invert=p0.z
         float d = CameraDistAtUv(i.uv);
         m = (d > 1e29) ? 1.0 : smoothstep(p0.x - max(p0.y, 1.0), p0.x + max(p0.y, 1.0), d);
         if (p0.z > 0.5) m = 1.0 - m;
-    } else if (type == 2) {
+    } break;
+    case 2: {
         // PlayerMatte: selectedOnly=p0.x, feather=p0.y, invert=p0.z, see through smoke=p0.w,
         // first-person arms=p1.x
         float3 w;
@@ -367,19 +394,22 @@ float MaskPS(VsOut i) : SV_Target {
             m = isPlayer;
         }
         if (p0.z > 0.5) m = 1.0 - m;
-    } else if (type == 3) {
+    } break;
+    case 3: {
         // FogMask: start=p0.x, end=p0.y, density=p0.z, invert=p0.w
         float d = CameraDistAtUv(i.uv);
         float fog = (d > 1e29) ? 0.65 : saturate((d - p0.x) / max(p0.y - p0.x, 1.0));
         m = saturate(1.0 - exp(-fog * max(p0.z, 0.01) * 1.8));
         if (p0.w > 0.5) m = 1.0 - m;
-    } else if (type == 4) {
+    } break;
+    case 4: {
         // LumaKey: threshold=p0.x, softness=p0.y, invert=p0.z
         float3 c = colorIn.SampleLevel(linearClamp, i.uv, 0).rgb;
         float l = dot(c, float3(0.2126, 0.7152, 0.0722));
         m = smoothstep(p0.x - max(p0.y, 0.01), p0.x + max(p0.y, 0.01), l);
         if (p0.z > 0.5) m = 1.0 - m;
-    } else if (type == 5) {
+    } break;
+    case 5: {
         // MaskCombine: op=p0.x (0=union, 1=intersect, 2=subtract, 3=invert)
         float a = camFwd.w > 0.5 ? maskA.SampleLevel(linearClamp, i.uv, 0) : 1.0;
         float b = stepInfo.y > 0.5 ? maskB.SampleLevel(linearClamp, i.uv, 0) : 0.0;
@@ -388,7 +418,8 @@ float MaskPS(VsOut i) : SV_Target {
         else if (op == 1) m = min(a, b);
         else if (op == 2) m = saturate(a - b);
         else m = 1.0 - a;
-    } else if (type == 11) {
+    } break;
+    case 11: {
         // HeightMask: a band of world height (z). min=p0.x, max=p0.y, softness=p0.z, invert=p0.w
         float3 w;
         if (WorldAtUv(i.uv, w)) {
@@ -396,27 +427,31 @@ float MaskPS(VsOut i) : SV_Target {
             m = smoothstep(p0.x - s, p0.x + s, w.z) * (1.0 - smoothstep(p0.y - s, p0.y + s, w.z));
         }
         if (p0.w > 0.5) m = 1.0 - m;
-    } else if (type == 12) {
+    } break;
+    case 12: {
         // HueKey: hue=p0.x deg, range=p0.y, softness=p0.z, min saturation=p0.w, invert=p1.x
         float3 hsv = RgbToHsv(saturate(colorIn.SampleLevel(linearClamp, i.uv, 0).rgb));
         float dh = abs(frac((hsv.x * 360.0 - p0.x) / 360.0 + 0.5) - 0.5) * 360.0;
         m = 1.0 - smoothstep(p0.y, p0.y + max(p0.z, 0.5), dh);
         m *= smoothstep(p0.w * 0.5, max(p0.w, 0.001), hsv.y);
         if (p1.x > 0.5) m = 1.0 - m;
-    } else if (type == 13) {
+    } break;
+    case 13: {
         // RadialMask: center=p0.xy, radius=p0.z, softness=p0.w, aspect=p1.x, invert=p1.y
         float2 d = i.uv - p0.xy;
         d.x *= (dims.x / max(dims.y, 1.0)) / max(p1.x, 0.05);
         m = 1.0 - smoothstep(p0.z, p0.z + max(p0.w, 0.001), length(d));
         if (p1.y > 0.5) m = 1.0 - m;
-    } else if (type == 14) {
+    } break;
+    case 14: {
         // GradientMask: angle=p0.x deg, position=p0.y, softness=p0.z, invert=p0.w
         float a = radians(p0.x);
         float t = dot(i.uv - 0.5, float2(cos(a), sin(a))) + 0.5;
         float s = max(p0.z, 0.001) * 0.5;
         m = smoothstep(p0.y - s, p0.y + s, t);
         if (p0.w > 0.5) m = 1.0 - m;
-    } else if (type == 15) {
+    } break;
+    case 15: {
         // EdgeMask: where depth jumps (silhouettes, corners). threshold=p0.x, thickness=p0.y px, invert=p0.z
         float2 tx = DepthStep(max(p0.y, 0.5) / max(dims.xy, float2(1.0, 1.0)));
         float dc = DistOrFar(i.uv);
@@ -425,14 +460,16 @@ float MaskPS(VsOut i) : SV_Target {
         float rel = (gx + gy) / max(dc, 20.0);
         m = smoothstep(p0.x * 0.5, max(p0.x, 0.005), rel);
         if (p0.z > 0.5) m = 1.0 - m;
-    } else if (type == 16) {
+    } break;
+    case 16: {
         // NoiseMask: drifting cloudy noise. scale=p0.x, speed=p0.y, threshold=p0.z, softness=p0.w, invert=p1.x
         float2 q = i.uv * float2(dims.x / max(dims.y, 1.0), 1.0) * max(p0.x, 0.1);
         float n = Fbm(float3(q, cameraTime.w * p0.y));
         float s = max(p0.w, 0.001) * 0.5;
         m = smoothstep(p0.z - s, p0.z + s, n);
         if (p1.x > 0.5) m = 1.0 - m;
-    } else if (type == 17) {
+    } break;
+    case 17: {
         // PlayerRadius: a sphere around the picked player (or what the camera looks at).
         // radius=p0.x, softness=p0.y, invert=p0.z
         float3 w;
@@ -442,25 +479,21 @@ float MaskPS(VsOut i) : SV_Target {
             m = 1.0 - smoothstep(p0.x, p0.x + max(p0.y, 1.0), length(w - c));
         }
         if (p0.z > 0.5) m = 1.0 - m;
-    } else if (type == 18) {
+    } break;
+    case 18: {
         // MaskFeather: blur the mask on port 0, then grow or shrink it. radius=p0.x px, grow=p0.y, invert=p0.z
         if (camFwd.w > 0.5) {
             float2 tx = max(p0.x, 0.0) / max(dims.xy, float2(1.0, 1.0));
-            float acc = maskA.SampleLevel(linearClamp, i.uv, 0), wsum = 1.0;
-            [unroll] for (int r = 1; r <= 3; ++r) {
-                [unroll] for (int a = 0; a < 8; ++a) {
-                    float ang = (float(a) + 0.5 * float(r)) * 0.78539816;
-                    float2 o = float2(cos(ang), sin(ang)) * (float(r) / 3.0) * tx;
-                    acc += maskA.SampleLevel(linearClamp, saturate(i.uv + o), 0);
-                    wsum += 1.0;
-                }
-            }
-            float a0 = acc / wsum, g = clamp(p0.y, -0.95, 0.95);
+            float acc = maskA.SampleLevel(linearClamp, i.uv, 0);
+            [loop] for (int k = 0; k < 24; ++k)
+                acc += maskA.SampleLevel(linearClamp, saturate(i.uv + kBlurTaps[k].xy * tx), 0);
+            float a0 = acc / 25.0, g = clamp(p0.y, -0.95, 0.95);
             float thr = 0.5 - g * 0.45;
             m = abs(g) < 0.01 ? a0 : smoothstep(thr - 0.2, thr + 0.2, a0);
         }
         if (p0.z > 0.5) m = 1.0 - m;
-    } else if (type == 39) {
+    } break;
+    case 39: {
         // BoxMask: center=p0.xy, size=p0.zw (frame fractions), angle=p1.x deg, softness=p1.y, invert=p1.z
         float a = radians(p1.x);
         float aspect = dims.x / max(dims.y, 1.0);
@@ -471,7 +504,8 @@ float MaskPS(VsOut i) : SV_Target {
         float s = max(p1.y, 0.0005);
         m = 1.0 - smoothstep(-s, s, sd);
         if (p1.z > 0.5) m = 1.0 - m;
-    } else if (type == 55) {
+    } break;
+    case 55: {
         // ColorKey: key colour=p0.xyz, tolerance=p0.w, softness=p1.x, invert=p1.y. Measured mostly on
         // colour (luma counts half), so the key follows the colour through light and shade.
         float3 c = colorIn.SampleLevel(linearClamp, i.uv, 0).rgb, k = p0.xyz;
@@ -479,7 +513,8 @@ float MaskPS(VsOut i) : SV_Target {
         float dist = length(float3((lc - lk) * 0.5, (c.b - lc) - (k.b - lk), (c.r - lc) - (k.r - lk)));
         m = 1.0 - smoothstep(p0.w, p0.w + max(p1.x, 0.001), dist);
         if (p1.y > 0.5) m = 1.0 - m;
-    } else if (type == 56) {
+    } break;
+    case 56: {
         // NormalMask (Surface Mask): facing=p0.x (0 floors, 1 ceilings, 2 walls, 3 toward camera,
         // 4 edge-on), tolerance=p0.y, softness=p0.z, invert=p0.w. Normals rebuilt from depth.
         float3 w;
@@ -496,7 +531,8 @@ float MaskPS(VsOut i) : SV_Target {
             }
         }
         if (p0.w > 0.5) m = 1.0 - m;
-    } else if (type == 57) {
+    } break;
+    case 57: {
         // MaskEdge: width=p0.x px, softness=p0.y, side=p0.z (0 both, 1 inside, 2 outside), invert=p0.w.
         // Only the border of the mask on port 0: rims, outlines, edge glows.
         if (camFwd.w > 0.5) {
@@ -512,6 +548,7 @@ float MaskPS(VsOut i) : SV_Target {
             m = smoothstep(0.02, 0.02 + max(p0.y, 0.01), e);
         }
         if (p0.w > 0.5) m = 1.0 - m;
+    } break;
     }
     return saturate(m);
 }
@@ -529,7 +566,8 @@ float4 EffectPS(VsOut i) : SV_Target {
     float mixv = -1.0;
     float aspect = dims.x / max(dims.y, 1.0);
 
-    if (type == 6) {
+    [forcecase] switch (type) {
+    case 6: {
         // ColorGrade: sat=p0.x, contrast=p0.y, exp=p0.z, temp=p0.w, tint=p1.xyz, mix=p1.w
         float3 c = src.rgb * exp2(p0.z);
         c = (c - 0.5) * p0.y + 0.5;
@@ -539,7 +577,8 @@ float4 EffectPS(VsOut i) : SV_Target {
         c.b *= (1.0 - p0.w * 0.25);
         c *= p1.xyz;
         outRgb = lerp(src.rgb, saturate(c), saturate(m * p1.w));
-    } else if (type == 7) {
+    } break;
+    case 7: {
         // Glow: thresh=p0.x, intensity=p0.y, radius=p0.z, tint=p0.w/p1.xy, mix=p1.z
         float thresh = p0.x;
         float intensity = p0.y;
@@ -547,24 +586,20 @@ float4 EffectPS(VsOut i) : SV_Target {
         float3 tint = float3(p0.w, p1.x, p1.y);
         float3 accum = float3(0, 0, 0);
         float wsum = 0.0;
-        [unroll] for (int r = 1; r <= 2; ++r) {
-            float rr = rad * (float(r) * 0.55);
-            [unroll] for (int a = 0; a < 8; ++a) {
-                float ang = (float(a) + 0.5 * float(r)) * 0.78539816;
-                float2 off = float2(cos(ang), sin(ang)) * rr * texel;
-                float2 suv = saturate(i.uv + off);
-                float3 sc = colorIn.SampleLevel(linearClamp, suv, 0).rgb;
-                float sm = camFwd.w > 0.5 ? maskA.SampleLevel(linearClamp, suv, 0) : 1.0;
-                float sl = dot(sc, float3(0.2126, 0.7152, 0.0722));
-                float bright = smoothstep(thresh, thresh + 0.35, sl);
-                float wt = (r == 1) ? 1.0 : 0.6;
-                accum += sc * bright * sm * wt;
-                wsum += wt;
-            }
+        [loop] for (int k = 0; k < 16; ++k) {
+            float2 suv = saturate(i.uv + kBlurTaps[k].xy * (rad * 1.65) * texel);
+            float3 sc = colorIn.SampleLevel(linearClamp, suv, 0).rgb;
+            float sm = camFwd.w > 0.5 ? maskA.SampleLevel(linearClamp, suv, 0) : 1.0;
+            float sl = dot(sc, float3(0.2126, 0.7152, 0.0722));
+            float bright = smoothstep(thresh, thresh + 0.35, sl);
+            float wt = (k < 8) ? 1.0 : 0.6;
+            accum += sc * bright * sm * wt;
+            wsum += wt;
         }
         float3 bloom = (accum / max(wsum, 1e-4)) * tint * intensity;
         outRgb = saturate(src.rgb + bloom * saturate(p1.z));
-    } else if (type == 8) {
+    } break;
+    case 8: {
         // Outline: thickness=p0.x, threshold=p0.y, color=p0.z/p0.w/p1.x, opacity=p1.y
         float th = max(p0.x, 1.0);
         float edge = 0.0;
@@ -586,7 +621,8 @@ float4 EffectPS(VsOut i) : SV_Target {
         }
         float3 col = float3(p0.z, p0.w, p1.x);
         outRgb = lerp(src.rgb, col, saturate(edge * p1.y));
-    } else if (type == 9) {
+    } break;
+    case 9: {
         // Distortion: mode=p0.x (0=ripple,1=heathaze,2=radial,3=chromatic), strength=p0.y, scale=p0.z, speed=p0.w, chroma=p1.x, mix=p1.y
         int dmode = int(p0.x + 0.5);
         float str = p0.y * 0.025 * m;
@@ -612,22 +648,25 @@ float4 EffectPS(VsOut i) : SV_Target {
         dcol.g = colorIn.SampleLevel(linearClamp, duv, 0).g;
         dcol.b = colorIn.SampleLevel(linearClamp, saturate(duv - dir), 0).b;
         outRgb = lerp(src.rgb, dcol, saturate(m * p1.y));
-    }
+    } break;
     // The later effects: each sets `fx` and its mix; the mask and mix blend it over the input.
 )HLSL"
 R"HLSL(
-    else if (type == 19) {
+    case 19: {
         // Blur: radius=p0.x px, mix=p0.y
         fx = BlurAt(i.uv, p0.x); mixv = p0.y;
-    } else if (type == 20) {
+    } break;
+    case 20: {
         // Sharpen: amount=p0.x, radius=p0.y px, mix=p0.z
         fx = src.rgb + (src.rgb - BlurAt(i.uv, max(p0.y, 0.5))) * p0.x * 2.0; mixv = p0.z;
-    } else if (type == 21) {
+    } break;
+    case 21: {
         // Vignette: strength=p0.x, radius=p0.y, softness=p0.z, color=p0.w/p1.x/p1.y, mix=p1.z
         float2 d = (i.uv - 0.5) * float2(aspect, 1.0) / sqrt(aspect * aspect * 0.25 + 0.25);
         float v = smoothstep(p0.y - p0.z * 0.5, p0.y + p0.z * 0.5, length(d));
         fx = lerp(src.rgb, float3(p0.w, p1.x, p1.y), saturate(v * p0.x)); mixv = p1.z;
-    } else if (type == 22) {
+    } break;
+    case 22: {
         // FilmGrain: amount=p0.x, size=p0.y px, color=p0.z, mix=p0.w
         float2 cell = floor(i.uv * dims.xy / max(p0.y, 0.5));
         float t = floor(cameraTime.w * 24.0);
@@ -636,45 +675,52 @@ R"HLSL(
         float3 g = lerp(float3(mono, mono, mono), col, saturate(p0.z));
         float l = Luma(src.rgb);
         fx = src.rgb + g * p0.x * 2.0 * (0.4 + 0.6 * (1.0 - abs(l - 0.5) * 2.0)); mixv = p0.w;
-    } else if (type == 23) {
+    } break;
+    case 23: {
         // Posterize: levels=p0.x, mix=p0.y
         float lv = max(p0.x, 2.0);
         fx = floor(saturate(src.rgb) * lv + 0.5) / lv; mixv = p0.y;
-    } else if (type == 24) {
+    } break;
+    case 24: {
         // Pixelate: cell=p0.x px, mix=p0.y
         float c = max(p0.x, 1.0);
         float2 uvp = (floor(i.uv * dims.xy / c) + 0.5) * c / max(dims.xy, float2(1.0, 1.0));
         fx = colorIn.SampleLevel(linearClamp, saturate(uvp), 0).rgb; mixv = p0.y;
-    } else if (type == 25) {
+    } break;
+    case 25: {
         // Duotone: shadows=p0.xyz, highlights=p0.w/p1.x/p1.y, mix=p1.z
         fx = lerp(p0.xyz, float3(p0.w, p1.x, p1.y), saturate(Luma(src.rgb))); mixv = p1.z;
-    } else if (type == 26) {
+    } break;
+    case 26: {
         // LiftGammaGain: lift=p0.x, gamma=p0.y, gain=p0.z, saturation=p0.w, mix=p1.x
         float3 c = saturate(src.rgb);
         c = saturate(c * p0.z + p0.x * (1.0 - c));
         c = pow(c, 1.0 / max(p0.y, 0.05));
         float l = Luma(c);
         fx = lerp(float3(l, l, l), c, p0.w); mixv = p1.x;
-    } else if (type == 27) {
+    } break;
+    case 27: {
         // HueShift: degrees=p0.x, saturation=p0.y, vibrance=p0.z, mix=p0.w
         float3 hsv = RgbToHsv(saturate(src.rgb));
         hsv.x = frac(hsv.x + p0.x / 360.0);
         hsv.y = saturate(hsv.y * p0.y);
         hsv.y = saturate(hsv.y + p0.z * hsv.y * (1.0 - hsv.y));
         fx = HsvToRgb(hsv); mixv = p0.w;
-    } else if (type == 28) {
+    } break;
+    case 28: {
         // DepthFog: start=p0.x, end=p0.y, density=p0.z, color=p0.w/p1.x/p1.y, mix=p1.z
         float d = CameraDistAtUv(i.uv);
         float f = d > 1e29 ? 1.0 : saturate((d - p0.x) / max(p0.y - p0.x, 1.0));
         f = 1.0 - exp(-f * max(p0.z, 0.01) * 2.5);
         fx = lerp(src.rgb, float3(p0.w, p1.x, p1.y), f); mixv = p1.z;
-    } else if (type == 29) {
+    } break;
+    case 29: {
         // LightRays: threshold=p0.x, strength=p0.y, length=p0.z, center=p0.w/p1.x, mix=p1.y
         float2 stepUv = (float2(p0.w, p1.x) - i.uv) * saturate(p0.z) / 16.0;
         float2 uv = i.uv;
         float3 acc = float3(0, 0, 0);
         float decay = 1.0;
-        [unroll] for (int s = 0; s < 16; ++s) {
+        [loop] for (int s = 0; s < 16; ++s) {
             uv += stepUv;
             float3 c = colorIn.SampleLevel(linearClamp, saturate(uv), 0).rgb;
             float hl = smoothstep(p0.x, 1.0, Luma(c));
@@ -683,7 +729,8 @@ R"HLSL(
         }
         // 9.9 is the decay's total weight: the rays are an average of the highlights they cross.
         fx = src.rgb + acc / 9.9 * p0.y * 0.7; mixv = p1.y;
-    } else if (type == 30) {
+    } break;
+    case 30: {
         // Scanlines: lines=p0.x, strength=p0.y, curvature=p0.z, roll=p0.w, mix=p1.x
         float2 c = i.uv - 0.5;
         c *= 1.0 + dot(c, c) * p0.z;
@@ -692,7 +739,8 @@ R"HLSL(
         float3 col = colorIn.SampleLevel(linearClamp, saturate(uv), 0).rgb;
         float scan = sin((uv.y + cameraTime.w * p0.w * 0.05) * max(p0.x, 10.0) * 3.14159);
         fx = col * (1.0 - p0.y * (0.5 + 0.5 * scan)) * inside; mixv = p1.x;
-    } else if (type == 31) {
+    } break;
+    case 31: {
         // Glitch: strength=p0.x, block=p0.y px, speed=p0.z, rgb split=p0.w, mix=p1.x
         float t = floor(cameraTime.w * max(p0.z, 0.1));
         float row = floor(i.uv.y * dims.y / max(p0.y, 4.0));
@@ -704,7 +752,8 @@ R"HLSL(
                     colorIn.SampleLevel(linearClamp, uv, 0).g,
                     colorIn.SampleLevel(linearClamp, saturate(uv - float2(split, 0)), 0).b);
         mixv = p1.x;
-    } else if (type == 32) {
+    } break;
+    case 32: {
         // Thermal: palette=p0.x, contrast=p0.y, people heat=p0.z, noise=p0.w, blur=p1.x, scope=p1.y,
         // sway=p1.z, mix=p1.w
         float rt = RealTime();
@@ -758,7 +807,8 @@ R"HLSL(
             fx *= inScope;
         }
         mixv = p1.w;
-    } else if (type == 33) {
+    } break;
+    case 33: {
         // NightVision: gain=p0.x, scintillation=p0.y, halo=p0.z, tube=p0.w, phosphor=p1.x, sway=p1.y, mix=p1.z
         float rt = RealTime();
         int tube = int(p0.w + 0.5);
@@ -795,7 +845,8 @@ R"HLSL(
         fx = (sv < 0.6 ? lerp(k0, k1, sv / 0.6) : lerp(k1, k2, (sv - 0.6) / 0.4)) + k2 * max(v - 1.0, 0.0) * 0.3;
         fx *= inTube;
         mixv = p1.z;
-    } else if (type == 34) {
+    } break;
+    case 34: {
         // InkLines: threshold=p0.x, strength=p0.y, paper=p0.z, mix=p0.w
         float2 tx = 1.0 / max(dims.xy, float2(1.0, 1.0));
         float l00 = Luma(colorIn.SampleLevel(linearClamp, saturate(i.uv + tx * float2(-1, -1)), 0).rgb);
@@ -812,10 +863,12 @@ R"HLSL(
         float pl = Luma(src.rgb);
         float3 base = lerp(src.rgb, float3(0.96, 0.94, 0.88) * (0.75 + 0.25 * pl), saturate(p0.z));
         fx = base * (1.0 - saturate(e)); mixv = p0.w;
-    } else if (type == 35) {
+    } break;
+    case 35: {
         // Invert: mix=p0.x
         fx = 1.0 - saturate(src.rgb); mixv = p0.x;
-    } else if (type == 36) {
+    } break;
+    case 36: {
         // Halftone: dot=p0.x px, angle=p0.y deg, mix=p0.z
         float a = radians(p0.y), cs = cos(a), sn = sin(a);
         float2 px = i.uv * dims.xy;
@@ -827,12 +880,14 @@ R"HLSL(
         float r = sqrt(saturate(1.0 - Luma(cc))) * 0.72;
         float dotv = 1.0 - smoothstep(r - 0.06, r + 0.06, length(frac(rp / c) - 0.5));
         fx = lerp(float3(0.97, 0.96, 0.92), cc * 0.45, dotv); mixv = p0.z;
-    } else if (type == 37) {
+    } break;
+    case 37: {
         // DepthBlur: focus=p0.x, range=p0.y, max radius=p0.z px, mix=p0.w
         float d = CameraDistAtUv(i.uv);
         float coc = d > 1e29 ? 1.0 : saturate((abs(d - p0.x) - p0.y * 0.5) / max(p0.y, 1.0));
         fx = BlurAt(i.uv, p0.z * coc); mixv = p0.w;
-    } else if (type == 38) {
+    } break;
+    case 38: {
         // ColorFill: color=p0.xyz, blend=p0.w (0 normal,1 multiply,2 screen,3 overlay,4 add), mix=p1.x
         float3 c = p0.xyz, s = saturate(src.rgb);
         int bm = int(p0.w + 0.5);
@@ -842,10 +897,10 @@ R"HLSL(
            : bm == 4 ? s + c
            : c;
         mixv = p1.x;
-    }
+    } break;
 )HLSL"
 R"HLSL(
-    else if (type == 40) {
+    case 40: {
         // LensDistortion: distortion=p0.x, dispersion=p0.y, fit=p0.z, mix=p0.w
         float2 o = i.uv - 0.5;
         float r2 = dot(o * float2(aspect, 1.0), o * float2(aspect, 1.0)) / (aspect * aspect * 0.25 + 0.25);
@@ -854,18 +909,20 @@ R"HLSL(
                     colorIn.SampleLevel(linearClamp, saturate(0.5 + o * (1.0 + p0.x * r2) * fit), 0).g,
                     colorIn.SampleLevel(linearClamp, saturate(0.5 + o * (1.0 + (p0.x - p0.y) * r2) * fit), 0).b);
         mixv = p0.w;
-    } else if (type == 41) {
+    } break;
+    case 41: {
         // DirectionalBlur: angle=p0.x deg, length=p0.y px, mix=p0.z
         float a = radians(p0.x);
         float2 dir = float2(cos(a), sin(a)) * max(p0.y, 0.0) / max(dims.xy, float2(1.0, 1.0));
         float3 acc = float3(0, 0, 0);
-        [unroll] for (int s = 0; s < 16; ++s) acc += colorIn.SampleLevel(linearClamp, saturate(i.uv + dir * (float(s) / 15.0 - 0.5)), 0).rgb;
+        [loop] for (int s = 0; s < 16; ++s) acc += colorIn.SampleLevel(linearClamp, saturate(i.uv + dir * (float(s) / 15.0 - 0.5)), 0).rgb;
         fx = acc / 16.0; mixv = p0.z;
-    } else if (type == 42) {
+    } break;
+    case 42: {
         // RadialBlur: center=p0.xy, amount=p0.z, mode=p0.w (0 zoom, 1 spin), mix=p1.x
         float3 acc = float3(0, 0, 0);
         int md = int(p0.w + 0.5);
-        [unroll] for (int s = 0; s < 16; ++s) {
+        [loop] for (int s = 0; s < 16; ++s) {
             float t = float(s) / 15.0;
             float2 uv;
             if (md == 1) {
@@ -876,7 +933,8 @@ R"HLSL(
             acc += colorIn.SampleLevel(linearClamp, saturate(uv), 0).rgb;
         }
         fx = acc / 16.0; mixv = p1.x;
-    } else if (type == 43) {
+    } break;
+    case 43: {
         // Glare: type=p0.x, threshold=p0.y, length=p0.z, intensity=p0.w, warmth=p1.x, mix=p1.y
         int gt = int(p0.x + 0.5);
         float3 tint = lerp(float3(0.75, 0.85, 1.15), float3(1.15, 0.9, 0.7), saturate(p1.x * 0.5 + 0.5));
@@ -888,7 +946,7 @@ R"HLSL(
             [loop] for (int r = 0; r < rays; ++r) {
                 float ang = base + 6.2831853 * float(r) / float(rays);
                 float2 dir = float2(cos(ang), sin(ang) * aspect) * p0.z;
-                [unroll] for (int s = 1; s <= 12; ++s) {
+                [loop] for (int s = 1; s <= 12; ++s) {
                     float t = float(s) / 12.0;
                     float3 cc = colorIn.SampleLevel(linearClamp, saturate(i.uv - dir * t), 0).rgb;
                     // Only true highlights throw a streak (squared, so a bright sky edge stays quiet).
@@ -914,7 +972,8 @@ R"HLSL(
             add = bb * smoothstep(p0.y - 0.2, p0.y + 0.2, Luma(bb));
         }
         fx = src.rgb + add * tint * p0.w; mixv = p1.y;
-    } else if (type == 44) {
+    } break;
+    case 44: {
         // Halation: threshold=p0.x, radius=p0.y px, intensity=p0.z, color=p0.w/p1.x/p1.y, mix=p1.z.
         // Film's red-orange glow that bleeds AROUND highlights, less on them.
         float hb = smoothstep(p0.x, p0.x + 0.25, Luma(BlurAt(i.uv, p0.y * 0.5))) * 0.5
@@ -922,7 +981,8 @@ R"HLSL(
         float self = smoothstep(p0.x, 1.0, Luma(src.rgb));
         float3 col = float3(p0.w, p1.x, p1.y) * hb * p0.z * (1.0 - 0.5 * self);
         fx = 1.0 - (1.0 - src.rgb) * (1.0 - saturate(col)); mixv = p1.z;
-    } else if (type == 45) {
+    } break;
+    case 45: {
         // ChromaticAberration: amount=p0.x px, mode=p0.y (0 radial, 1 lateral), clear centre=p0.z, mix=p0.w
         float2 o = i.uv - 0.5;
         float2 dir = int(p0.y + 0.5) == 1 ? float2(1.0, 0.0) : normalize(o + 1e-5);
@@ -930,36 +990,31 @@ R"HLSL(
         fx = float3(colorIn.SampleLevel(linearClamp, saturate(i.uv + dir * amt), 0).r, src.g,
                     colorIn.SampleLevel(linearClamp, saturate(i.uv - dir * amt), 0).b);
         mixv = p0.w;
-    } else if (type == 46) {
+    } break;
+    case 46: {
         // Kuwahara: radius=p0.x px, mix=p0.y. Each pixel takes the mean of whichever of its four
         // quadrants varies least, so flat regions merge and edges stay: a painted look.
-        // Sample the 7x7 grid once (49 taps) and reuse shared center/axis taps across all 4 quadrants.
+        // Evaluate each 4x4 quadrant directly via [loop] (mathematically identical, zero temp array).
         float2 tx = max(p0.x, 1.0) / 3.0 / max(dims.xy, float2(1.0, 1.0));
-        float3 grid[7][7];
-        [unroll] for (int gy = 0; gy < 7; ++gy) {
-            [unroll] for (int gx = 0; gx < 7; ++gx)
-                grid[gy][gx] = colorIn.SampleLevel(linearClamp, saturate(i.uv + float2(gx - 3, gy - 3) * tx), 0).rgb;
-        }
         float best = 1e9;
-        [unroll] for (int q = 0; q < 4; ++q) {
-            int ox = (q & 1) ? 3 : 0;
-            int oy = (q & 2) ? 3 : 0;
+        [loop] for (int q = 0; q < 4; ++q) {
+            float ox = (q & 1) ? 0.0 : -3.0;
+            float oy = (q & 2) ? 0.0 : -3.0;
             float3 s1 = float3(0, 0, 0), s2 = float3(0, 0, 0);
-            [unroll] for (int y = 0; y < 4; ++y) {
-                [unroll] for (int x = 0; x < 4; ++x) {
-                    float3 cc = grid[oy + y][ox + x];
-                    s1 += cc; s2 += cc * cc;
-                }
+            [loop] for (int k = 0; k < 16; ++k) {
+                float2 off = float2(ox + float(k & 3), oy + float(k >> 2));
+                float3 cc = colorIn.SampleLevel(linearClamp, saturate(i.uv + off * tx), 0).rgb;
+                s1 += cc; s2 += cc * cc;
             }
             float3 mean = s1 / 16.0, vr = s2 / 16.0 - mean * mean;
             float v = vr.r + vr.g + vr.b;
             if (v < best) { best = v; fx = mean; }
         }
         mixv = p0.y;
-    }
+    } break;
 )HLSL"
 R"HLSL(
-    else if (type == 47) {
+    case 47: {
         // CelShade (a comic look like Borderlands): bands=p0.x, outline=p0.y px, outline strength=p0.z,
         // depth edges=p0.w, normal edges=p1.x, hatching=p1.y, saturation=p1.z, mix=p1.w
         float2 tx = DepthStep(max(p0.y, 0.5) / max(dims.xy, float2(1.0, 1.0)));
@@ -1001,7 +1056,8 @@ R"HLSL(
         float darkness = 1.0 - lb;
         col *= 1.0 - saturate((darkness > 0.55 ? h1 : 0.0) + (darkness > 0.75 ? h2 : 0.0)) * p1.y * 0.6;
         fx = lerp(col, float3(0.04, 0.03, 0.03), ink); mixv = p1.w;
-    } else if (type == 48) {
+    } break;
+    case 48: {
         // Refraction: strength=p0.x, scale=p0.y, speed=p0.z, chromatic=p0.w, source=p1.x
         // (0 moving noise: heat, water, glass; 1 the edges of the mask: a lens-like bend), mix=p1.y
         float2 off;
@@ -1019,7 +1075,8 @@ R"HLSL(
         fx = float3(colorIn.SampleLevel(linearClamp, saturate(duv + ch), 0).r, colorIn.SampleLevel(linearClamp, duv, 0).g,
                     colorIn.SampleLevel(linearClamp, saturate(duv - ch), 0).b);
         mixv = p1.y;
-    } else if (type == 49) {
+    } break;
+    case 49: {
         // FilmDamage: scratches=p0.x, dust=p0.y, flicker=p0.z, gate weave=p0.w, age=p1.x, mix=p1.y
         // Gate weave, flicker and scratch positions are frame-uniform (CPU-precomputed in aux0..aux3).
         float fr = floor(cameraTime.w * 24.0);
@@ -1043,13 +1100,15 @@ R"HLSL(
         float lc = Luma(c);
         float3 aged = lerp(c, float3(1.0, 0.9, 0.72) * (lc * 0.9 + 0.06), p1.x);
         fx = aged * (1.0 - dust * 0.85) + scr * 0.5; mixv = p1.y;
-    } else if (type == 50) {
+    } break;
+    case 50: {
         // TiltShift: focus y=p0.x, band=p0.y, blur=p0.z px, saturation=p0.w, mix=p1.x
         float amt = smoothstep(p0.y * 0.5, p0.y * 0.5 + 0.25, abs(i.uv.y - p0.x));
         float3 bb = BlurAt(i.uv, p0.z * amt);
         float l = Luma(bb);
         fx = lerp(float3(l, l, l), bb, p0.w); mixv = p1.x;
-    } else if (type == 51) {
+    } break;
+    case 51: {
         // Tonemap: exposure=p0.x EV, contrast=p0.y, curve=p0.z (0 filmic, 1 soft, 2 punchy), mix=p0.w
         // The input is display-ready, so the curves run on linear light and go back to display.
         int cv = int(p0.z + 0.5);
@@ -1061,7 +1120,8 @@ R"HLSL(
         c = pow(saturate(c), 1.0 / 2.2);
         if (cv == 2) c = c * c * (3.0 - 2.0 * c);
         fx = saturate((c - 0.5) * p0.y + 0.5); mixv = p0.w;
-    } else if (type == 52) {
+    } break;
+    case 52: {
         // SplitTone: shadow hue=p0.x, shadow amount=p0.y, highlight hue=p0.z, highlight amount=p0.w,
         // balance=p1.x, mix=p1.y
         float l = Luma(src.rgb);
@@ -1072,7 +1132,8 @@ R"HLSL(
         c = lerp(c, c * (sh * 0.7 + 0.3) * 1.2 + sh * 0.04, ws * p0.y);
         c = lerp(c, c * (hi * 0.5 + 0.5) + hi * 0.06, wh * p0.w);
         fx = c * (l / max(Luma(c), 1e-3)); mixv = p1.y;
-    } else if (type == 53) {
+    } break;
+    case 53: {
         // Mirror: mode=p0.x (0 left to right, 1 top to bottom, 2 kaleidoscope), segments=p0.y, angle=p0.z, mix=p0.w
         int md = int(p0.x + 0.5);
         float2 uv = i.uv;
@@ -1086,7 +1147,8 @@ R"HLSL(
             uv = 0.5 + float2(cos(a), sin(a)) * r / float2(aspect, 1.0);
         }
         fx = colorIn.SampleLevel(linearClamp, saturate(uv), 0).rgb; mixv = p0.w;
-    } else if (type == 54) {
+    } break;
+    case 54: {
         // AnalogDamage (VHS): tracking=p0.x, noise=p0.y, color bleed=p0.z, wobble=p0.w, mix=p1.x.
         // On the wall clock: a paused tape still jitters.
         float rt = RealTime(), y = i.uv.y;
@@ -1107,10 +1169,10 @@ R"HLSL(
         c += (sn - 0.5) * 0.12 * p0.y + inBand * step(0.7, sn) * 0.5 * p0.x;
         float lc = Luma(c);
         fx = lerp(c, float3(lc, lc, lc), 0.15) * 0.92 + 0.04; mixv = p1.x;
-    }
+    } break;
 )HLSL"
 R"HLSL(
-    else if (type == 58) {
+    case 58: {
         // Silhouette: colour=p0.xyz, detail=p0.w, rim=p1.x px, rim strength=p1.y, mix=p1.z.
         // A flat fill -- wire a Player Matte to the mask for solid-colour players -- with some of the
         // picture's own shading if asked, and a bright rim along the inside of the mask's edge.
@@ -1127,7 +1189,8 @@ R"HLSL(
             rim = saturate(m - mn);
         }
         fx = lerp(col, lerp(col, float3(1.0, 1.0, 1.0), 0.7), saturate(rim * p1.y * 1.5)); mixv = p1.z;
-    } else if (type == 59) {
+    } break;
+    case 59: {
         // Letterbox: aspect=p0.x, softness=p0.y px, offset=p0.z, colour=p0.w/p1.x/p1.y, mix=p1.z.
         // Bars top and bottom for a wider aspect, at the sides for a narrower one. Not masked.
         float a = max(p0.x, 0.1), bar;
@@ -1143,7 +1206,8 @@ R"HLSL(
             bar = s > 0.0 ? smoothstep(-s, s, e) : step(0.0, e);
         }
         fx = lerp(src.rgb, float3(p0.w, p1.x, p1.y), bar); m = 1.0; mixv = p1.z;
-    } else if (type == 60) {
+    } break;
+    case 60: {
         // CameraShake: amount=p0.x px, rotation=p0.y deg, speed=p0.z, zoom to hide edges=p0.w,
         // motion blur=p1.x, mix=p1.y. Frame-uniform Fbm offset/velocity/rotation precomputed on CPU.
         float2 off = aux0.xy, vel = aux0.zw;
@@ -1155,7 +1219,8 @@ R"HLSL(
         [unroll] for (int s = 0; s < 6; ++s)
             acc += colorIn.SampleLevel(linearClamp, saturate(baseUv + vel * (float(s) / 5.0 - 0.5)), 0).rgb;
         fx = acc / 6.0; mixv = p1.y;
-    } else if (type == 61) {
+    } break;
+    case 61: {
         // Warp: mode=p0.x (0 ripple, 1 swirl, 2 wave, 3 bulge, 4 pinch), strength=p0.y, radius=p0.z,
         // center=p0.w/p1.x, frequency=p1.y, speed=p1.z, mix=p1.w
         int md = int(p0.x + 0.5);
@@ -1172,7 +1237,8 @@ R"HLSL(
         else if (md == 3) nd = d * (1.0 - p0.y * 0.6 * fall * fall);
         else nd = d * (1.0 + p0.y * 0.6 * fall * fall);
         fx = colorIn.SampleLevel(linearClamp, saturate(c + nd / float2(aspect, 1.0)), 0).rgb; mixv = p1.w;
-    } else if (type == 62) {
+    } break;
+    case 62: {
         // Transform: zoom=p0.x, rotate=p0.y deg, offset=p0.zw, edges=p1.x (0 stretch, 1 mirror, 2 black), mix=p1.y
         float2 d = (i.uv - 0.5 - p0.zw) * float2(aspect, 1.0);
         float a = -radians(p0.y), cs = cos(a), sn = sin(a);
@@ -1182,7 +1248,8 @@ R"HLSL(
         float inside = all(uv >= 0.0) && all(uv <= 1.0) ? 1.0 : 0.0;
         float2 suv = ed == 1 ? 1.0 - abs(frac(uv * 0.5) * 2.0 - 1.0) : saturate(uv);
         fx = colorIn.SampleLevel(linearClamp, suv, 0).rgb * (ed == 2 ? inside : 1.0); mixv = p1.y;
-    } else if (type == 63) {
+    } break;
+    case 63: {
         // EchoTrails: persistence=p0.x, blend=p0.y (0 lighten, 1 add, 2 smear), mix=p0.z. Two passes
         // (EffectNodesRender.cpp): refInfo.z = 2 keeps what the mask lets in and fades the rest into
         // the trail buffer; refInfo.z = 1 lays that trail over the picture, also outside the mask.
@@ -1201,21 +1268,23 @@ R"HLSL(
             m = 1.0;
         }
         mixv = p0.z;
-    } else if (type == 64) {
+    } break;
+    case 64: {
         // StopMotion: frames per second=p0.x, mix=p0.y. refInfo.z = 1 shows the held frame; the
         // renderer refreshes it at that rate on the demo clock.
         if (refInfo.z > 0.5 && refInfo.w > 0.5) fx = history.SampleLevel(linearClamp, i.uv, 0).rgb;
         mixv = p0.y;
-    }
+    } break;
 )HLSL"
 R"HLSL(
-    else if (type == 65) {
+    case 65: {
         // ColorRamp: palette=p0.x, offset=p0.y, contrast=p0.z, reverse=p0.w, mix=p1.x (Blender's
         // Color Ramp on the picture's brightness).
         float t = (Luma(src.rgb) - 0.5) * p0.z + 0.5 + p0.y;
         if (p0.w > 0.5) t = 1.0 - t;
         fx = Palette(int(p0.x + 0.5), t); mixv = p1.x;
-    } else if (type == 66) {
+    } break;
+    case 66: {
         // BokehBlur: radius=p0.x px, threshold=p0.y, highlight boost=p0.z, blades=p0.w (0 round),
         // rotation=p1.x deg, mix=p1.y. Highlights weigh more, so they open into bright discs or polygons.
         float2 tx = max(p0.x, 0.0) / max(dims.xy, float2(1.0, 1.0));
@@ -1234,7 +1303,8 @@ R"HLSL(
             acc += cc * w; wsum += w;
         }
         fx = acc / wsum; mixv = p1.y;
-    } else if (type == 67) {
+    } break;
+    case 67: {
         // Filter (Blender): type=p0.x (0 soften, 1 sharpen, 2 laplace, 3 sobel, 4 prewitt, 5 kirsch,
         // 6 emboss), strength=p0.y, mix=p0.z
         float2 tx = 1.0 / max(dims.xy, float2(1.0, 1.0));
@@ -1268,14 +1338,16 @@ R"HLSL(
             fx = float3(v, v, v);
         }
         mixv = p0.z;
-    } else if (type == 68) {
+    } break;
+    case 68: {
         // ContrastPop: amount=p0.x, radius=p0.y px, mix=p0.z. Local contrast (Resolve's Contrast Pop):
         // the picture against a blurred copy of itself, kept off the deepest shadows and highlights.
         float l = Luma(src.rgb);
         float detail = l - Luma(BlurAt(i.uv, max(p0.y, 1.0)));
         float l2 = saturate(l + detail * p0.x * 2.0 * saturate(1.0 - abs(l - 0.5) * 1.6));
         fx = src.rgb * (l2 / max(l, 1e-3)); mixv = p0.z;
-    } else if (type == 69) {
+    } break;
+    case 69: {
         // JpegDamage: block=p0.x px, quality=p0.y, color bleed=p0.z, corruption=p0.w, mix=p1.x.
         // Each block rebuilt from its mean and slope only, its tones quantized; chroma at twice the
         // block size; some blocks show a neighbour's content, re-rolled a few times a second.
@@ -1298,10 +1370,10 @@ R"HLSL(
               * float3(1.0 + (Hash21(cell + 2.0) - 0.5), 1.0, 1.0 + (Hash21(cell + 5.0) - 0.5));
         }
         fx = c; mixv = p1.x;
-    }
+    } break;
 )HLSL"
 R"HLSL(
-    else if (type == 70) {
+    case 70: {
         // Watercolor: radius=p0.x px, edge darkening=p0.y, paper=p0.z, bleed=p0.w, saturation=p1.x, mix=p1.y.
         // Soft, wobbling washes with flattened tones, pigment pooling where the tone changes, and a
         // cold-pressed paper grain that shows white in the lightest washes.
@@ -1318,7 +1390,8 @@ R"HLSL(
         float paper = Fbm(float3(i.uv * float2(aspect, 1.0) * 140.0, 0.5));
         base *= 1.0 - (paper - 0.5) * p0.z * 0.35;
         fx = lerp(base, float3(0.98, 0.97, 0.94), smoothstep(0.82, 1.0, lb) * p0.z * 0.6); mixv = p1.y;
-    } else if (type == 71) {
+    } break;
+    case 71: {
         // PencilSketch: lines=p0.x, width=p0.y px, shading=p0.z, colour=p0.w, paper=p1.x, mix=p1.y.
         // Graphite lines on the picture's edges, broken like a real stroke, hatching that thickens
         // and crosses with darkness, on paper.
@@ -1339,7 +1412,8 @@ R"HLSL(
         float3 lead = lerp(float3(0.18, 0.18, 0.2), src.rgb * 0.6, saturate(p0.w));
         fx = lerp(paperC, lead, graphite);
         fx = lerp(fx, fx * lerp(float3(1.0, 1.0, 1.0), src.rgb * 1.4, 0.5), saturate(p0.w) * 0.6); mixv = p1.y;
-    } else if (type == 72) {
+    } break;
+    case 72: {
         // LensFlare: source=p0.xy, intensity=p0.z, ghosts=p0.w, streak=p1.x, warmth=p1.y,
         // hide when blocked=p1.z, mix=p1.w. A core and glow at the source, an anamorphic streak,
         // ghosts along the line through the centre and a halo ring.
@@ -1361,7 +1435,8 @@ R"HLSL(
         float rd = abs(length((i.uv - (pos + axis * 1.0)) * float2(aspect, 1.0)) - 0.3);
         add += tint * (1.0 - smoothstep(0.0, 0.03, rd)) * 0.15 * p0.w;
         fx = src.rgb + add * p0.z * vis; mixv = p1.w;
-    } else if (type == 73) {
+    } break;
+    case 73: {
         // DropShadow: angle=p0.x deg, distance=p0.y px, softness=p0.z px, opacity=p0.w,
         // colour=p1.xyz, mix=p1.w. The mask's shape cast as a shadow beside it; needs a mask.
         if (camFwd.w > 0.5) {
@@ -1369,25 +1444,29 @@ R"HLSL(
             float2 off = float2(cos(a), sin(a)) * p0.y / max(dims.xy, float2(1.0, 1.0));
             float2 tx = max(p0.z, 0.0) / max(dims.xy, float2(1.0, 1.0));
             float sh = 0.0;
-            [unroll] for (int k = 0; k < 9; ++k)
-                sh += maskA.SampleLevel(linearClamp, saturate(i.uv - off + float2(k % 3 - 1, k / 3 - 1) * tx), 0);
+            [loop] for (int y = -1; y <= 1; ++y) {
+                [loop] for (int x = -1; x <= 1; ++x)
+                    sh += maskA.SampleLevel(linearClamp, saturate(i.uv - off + float2(x, y) * tx), 0);
+            }
             fx = lerp(src.rgb, p1.xyz, saturate(sh / 9.0 * (1.0 - m) * p0.w));
         }
         m = 1.0; mixv = p1.w;
-    } else if (type == 74) {
+    } break;
+    case 74: {
         // Prism: amount=p0.x px, sideways=p0.y, mix=p0.z. Light split into a spectrum outward from
         // the centre (or sideways), as through a prism filter.
         float2 o = i.uv - 0.5;
         float2 dir = p0.y > 0.5 ? float2(1.0, 0.0) : normalize(o + 1e-5) * saturate(length(o * float2(aspect, 1.0)) * 2.0);
         float2 stp = dir * p0.x / max(dims.x, 1.0);
         float3 acc = float3(0, 0, 0), wsum = float3(0, 0, 0);
-        [unroll] for (int k = 0; k < 8; ++k) {
+        [loop] for (int k = 0; k < 8; ++k) {
             float t = float(k) / 7.0;
             float3 w = HsvToRgb(float3(t * 0.8, 1.0, 1.0));
             acc += colorIn.SampleLevel(linearClamp, saturate(i.uv + stp * (t - 0.5) * 2.0), 0).rgb * w;
             wsum += w;
         }
         fx = acc / max(wsum, float3(1e-3, 1e-3, 1e-3)); mixv = p0.z;
+    } break;
     }
     if (mixv >= 0.0) outRgb = lerp(src.rgb, saturate(fx), saturate(m * mixv));
     return float4(outRgb, 1.0);
@@ -1608,21 +1687,65 @@ void OnIdleCheck() {
 
 void CompileAll() {
 	auto b = std::make_shared<Blobs>();
-	ComPtr<ID3DBlob> err;
 	const D3D_SHADER_MACRO s0[] = { { "DEPTH_MS", "0" }, { nullptr, nullptr } };
 	const D3D_SHADER_MACRO s1[] = { { "DEPTH_MS", "1" }, { nullptr, nullptr } };
 	const size_t n = sizeof(kShader) - 1;
 	const UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
-	b->ok = SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "VS", "vs_5_0", flags, &b->vs, &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "MaskPS", "ps_5_0", flags, &b->maskPS[0], &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s1, "MaskPS", "ps_5_0", flags, &b->maskPS[1], &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "EffectPS", "ps_5_0", flags, &b->effectPS[0], &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s1, "EffectPS", "ps_5_0", flags, &b->effectPS[1], &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "OutputPS", "ps_5_0", flags, &b->outputPS, &err))
-		&& SUCCEEDED(Environment::CompileEnvironmentShader(kShader, n, "EffectNodes", s0, "LensFlareVisPS", "ps_5_0", flags, &b->flareVisPS, &err));
+
+	struct Job {
+		const D3D_SHADER_MACRO* macros;
+		const char* entry;
+		const char* profile;
+		ComPtr<ID3DBlob>* out;
+	};
+	// Schedule the two largest shaders (EffectPS) first so workers overlap them from t=0.
+	const Job jobs[] = {
+		{ s0, "EffectPS",       "ps_5_0", &b->effectPS[0] },
+		{ s1, "EffectPS",       "ps_5_0", &b->effectPS[1] },
+		{ s0, "MaskPS",         "ps_5_0", &b->maskPS[0]   },
+		{ s1, "MaskPS",         "ps_5_0", &b->maskPS[1]   },
+		{ s0, "VS",             "vs_5_0", &b->vs          },
+		{ s0, "OutputPS",       "ps_5_0", &b->outputPS    },
+		{ s0, "LensFlareVisPS", "ps_5_0", &b->flareVisPS  },
+	};
+	constexpr size_t jobCount = sizeof(jobs) / sizeof(jobs[0]);
+
+	std::atomic<size_t> next{ 0 };
+	std::atomic<bool> allOk{ true };
+	std::mutex errLock;
+	std::string firstErr;
+	auto runWorker = [&] {
+		for (;;) {
+			const size_t i = next.fetch_add(1);
+			if (i >= jobCount) break;
+			if (!allOk.load(std::memory_order_acquire)) break;
+			ComPtr<ID3DBlob> err;
+			const HRESULT hr = Environment::CompileEnvironmentShader(
+				kShader, n, "EffectNodes", jobs[i].macros, jobs[i].entry, jobs[i].profile, flags,
+				jobs[i].out->ReleaseAndGetAddressOf(), &err);
+			if (FAILED(hr) || !*jobs[i].out) {
+				allOk.store(false, std::memory_order_release);
+				std::lock_guard<std::mutex> lock(errLock);
+				if (firstErr.empty()) {
+					firstErr = std::string(jobs[i].entry) + ": "
+						+ (err ? static_cast<const char*>(err->GetBufferPointer()) : "compiler unavailable");
+				}
+			}
+		}
+	};
+
+	const unsigned workers = (std::min)(4u, (std::max)(1u, std::thread::hardware_concurrency()));
+	std::vector<std::future<void>> extras;
+	extras.reserve(workers > 1 ? workers - 1 : 0);
+	for (unsigned w = 1; w < workers; ++w)
+		extras.push_back(std::async(std::launch::async, runWorker));
+	runWorker();
+	for (auto& f : extras) f.get();
+
+	b->ok = allOk.load(std::memory_order_acquire);
 	if (!b->ok)
 		MvmDebugLog_LinefAlways("effectnodes", "shader compile failed: %s",
-			err ? static_cast<const char*>(err->GetBufferPointer()) : "compiler unavailable");
+			firstErr.empty() ? "compiler unavailable" : firstErr.c_str());
 	{
 		std::lock_guard<std::mutex> lock(g_blobLock);
 		g_blobs = b;
@@ -1640,6 +1763,7 @@ bool EnsureShaders() {
 	if (!b->ok) { g_gpu.failed = true; return false; }
 
 	RenderPrivateTextureScope priv;
+	Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
 	auto* d = g_gpu.device.Get();
 	const bool ok = SUCCEEDED(d->CreateVertexShader(b->vs->GetBufferPointer(), b->vs->GetBufferSize(), nullptr, &g_gpu.vs))
 		&& SUCCEEDED(d->CreatePixelShader(b->maskPS[0]->GetBufferPointer(), b->maskPS[0]->GetBufferSize(), nullptr, &g_gpu.maskPS[0]))

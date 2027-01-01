@@ -115,11 +115,15 @@ void FillModel(Model& m, const char* shown, bool live) {
 		return;
 	}
 
-	// Editor is open: fill shared timeline/demo/path/scenekeys models and ONLY the active section.
+	// Editor is open: fill shared demo/timeline models (skip demo-only path/timeline/sceneKeys in
+	// Live private matches, which have no demo timeline) and ONLY the active section.
 	FillDemoModel(m.demo); probe.Lap(1);
-	FillPathModel(m.path); probe.Lap(2);
-	FillTimelineModel(m.timeline); probe.Lap(3);
-	FillSceneKeysModel(m.sceneKeys); probe.Lap(5);
+	if (!live) FillPathModel(m.path);
+	probe.Lap(2);
+	if (!live) FillTimelineModel(m.timeline);
+	probe.Lap(3);
+	if (!live) FillSceneKeysModel(m.sceneKeys);
+	probe.Lap(5);
 
 	const std::string key = shown;
 	const bool all = !FindSection(key.c_str());

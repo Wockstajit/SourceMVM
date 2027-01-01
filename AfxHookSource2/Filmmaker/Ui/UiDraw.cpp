@@ -125,7 +125,34 @@ void FrostedPanel(ImDrawList* dl, const Rect& r, const Surface& s, float radius,
 	if (s.panelShadow) Shadow(dl, r, radius, S(22.0f), IM_COL32(0, 0, 0, 0x66));
 	BackdropFill(dl, r, s.backdropDim, radius, corners);
 	dl->AddRectFilled(r.min, r.max, fill ? fill : s.panel, radius, corners);
-	if (border) dl->AddRect(r.min, r.max, s.panelLine, radius, corners, 1.0f);
+	if (border) {
+		dl->AddRect(r.min, r.max, s.panelLine, radius, corners, 1.0f);
+		if (s.panelShadow && (s.topRim & IM_COL32_A_MASK) && r.W() > radius * 2.0f + 4.0f) {
+			const float inset = std::max(1.0f, radius * 0.7f);
+			dl->AddLine(ImVec2(r.min.x + inset, r.min.y + 0.5f), ImVec2(r.max.x - inset, r.min.y + 0.5f), s.topRim, 1.0f);
+		}
+	}
+}
+
+void ElevatedSurface(ImDrawList* dl, const Rect& r, const Surface& s, float radius, bool shadow, bool topRim) {
+	if (!dl || !r.Valid()) return;
+	if (shadow) Shadow(dl, r, radius, S(14.0f), IM_COL32(0, 0, 0, 0x80));
+	dl->AddRectFilled(r.min, r.max, s.popup, radius);
+	dl->AddRect(r.min, r.max, s.panelLine, radius, 0, 1.0f);
+	if (topRim && (s.topRim & IM_COL32_A_MASK) && r.W() > radius * 2.0f + 4.0f) {
+		const float inset = std::max(1.0f, radius * 0.7f);
+		dl->AddLine(ImVec2(r.min.x + inset, r.min.y + 0.5f), ImVec2(r.max.x - inset, r.min.y + 0.5f), s.topRim, 1.0f);
+	}
+}
+
+void FocusRing(ImDrawList* dl, const Rect& r, float radius, ImU32 color) {
+	if (!dl || !r.Valid()) return;
+	const ImU32 col = color ? color : Ink::FocusRing;
+	const float off = S(Metric::FocusOffset);
+	const float thick = std::max(2.0f, S(Metric::FocusWidth));
+	const Rect ring(r.min.x - off, r.min.y - off, r.max.x + off, r.max.y + off);
+	const float rad = radius > 0.0f ? (radius + off) : S(2.0f);
+	dl->AddRect(ring.min, ring.max, col, rad, 0, thick);
 }
 
 ImVec2 TextSize(FontRole role, const char* text, const char* end) {
@@ -144,7 +171,8 @@ void TextIn(ImDrawList* dl, FontRole role, const Rect& r, ImU32 color, const cha
 	if (!text || !*text) return;
 	const ImVec2 sz = TextSize(role, text);
 	const float x = r.min.x + (r.W() - sz.x) * align;
-	const float y = r.min.y + (r.H() - sz.y) * 0.5f;
+	const float optY = std::strchr(text, '\n') ? 0.0f : FontOpticalOffsetY(role);
+	const float y = r.min.y + (r.H() - sz.y) * 0.5f + optY;
 	Text(dl, role, ImVec2(x, y), color, text);
 }
 
@@ -152,25 +180,26 @@ namespace {
 
 bool IsDigit(char ch) { return ch >= '0' && ch <= '9'; }
 
-float DigitCell(ImFont* f) {
+float DigitCell(FontRole role, ImFont* f) {
 	const float sz = FontDrawSize(f);
-	static ImFont* s_font = nullptr;
-	static float s_sz = -1.0f;
-	static float s_w = 0.0f;
-	if (f == s_font && sz == s_sz) return s_w;
+	struct Cache { ImFont* font = nullptr; float sz = -1.0f; float w = 0.0f; };
+	static Cache s_cache[(int)FontRole::Count];
+	const int idx = ((int)role >= 0 && (int)role < (int)FontRole::Count) ? (int)role : 0;
+	Cache& c = s_cache[idx];
+	if (f == c.font && sz == c.sz) return c.w;
 	float w = 0.0f;
 	for (char ch = '0'; ch <= '9'; ++ch) w = std::max(w, f->CalcTextSizeA(sz, FLT_MAX, 0.0f, &ch, &ch + 1).x);
-	s_font = f;
-	s_sz = sz;
-	s_w = w;
+	c.font = f;
+	c.sz = sz;
+	c.w = w;
 	return w;
 }
 
 // Walks text as runs of non-digits and single digits, each digit in a cell of the widest digit's
 // width; each(begin, end, x, inset) is called for every piece. Returns the width.
-template <class Fn> float TabularWalk(ImFont* f, const char* text, Fn&& each) {
+template <class Fn> float TabularWalk(FontRole role, ImFont* f, const char* text, Fn&& each) {
 	const float sz = FontDrawSize(f);
-	const float cell = DigitCell(f);
+	const float cell = DigitCell(role, f);
 	float x = 0.0f;
 	const char* run = text;
 	for (const char* p = text;; ++p) {
@@ -192,14 +221,23 @@ template <class Fn> float TabularWalk(ImFont* f, const char* text, Fn&& each) {
 
 float TabularTextWidth(FontRole role, const char* text) {
 	if (!text || !*text) return 0.0f;
-	return TabularWalk(Font(role), text, [](const char*, const char*, float, float) {});
+	return TabularWalk(role, Font(role), text, [](const char*, const char*, float, float) {});
 }
 
 void TabularText(ImDrawList* dl, FontRole role, ImVec2 pos, ImU32 color, const char* text) {
 	if (!text || !*text) return;
-	TabularWalk(Font(role), text, [&](const char* a, const char* b, float x, float inset) {
+	TabularWalk(role, Font(role), text, [&](const char* a, const char* b, float x, float inset) {
 		Text(dl, role, ImVec2(pos.x + x + inset, pos.y), color, a, b);
 	});
+}
+
+void TabularTextIn(ImDrawList* dl, FontRole role, const Rect& r, ImU32 color, const char* text, float align) {
+	if (!text || !*text) return;
+	const float w = TabularTextWidth(role, text);
+	const float h = FontLineHeight(role);
+	const float x = r.min.x + (r.W() - w) * align;
+	const float y = r.min.y + (r.H() - h) * 0.5f + FontOpticalOffsetY(role);
+	TabularText(dl, role, ImVec2(x, y), color, text);
 }
 
 void ToUpper(const char* text, char* out, int outSize) {
@@ -251,7 +289,7 @@ void Caption(ImDrawList* dl, ImVec2 pos, ImU32 color, const char* text, float tr
 		unsigned cp = 0;
 		const int n = ImTextCharFromUtf8(&cp, p, end);
 		const int len = n > 0 ? n : 1;
-		dl->AddText(f, sz, ImVec2(x, y), color, p, p + len);
+		dl->AddText(f, sz, ImVec2(std::floor(x + 0.5f), y), color, p, p + len);
 		x += f->GetCharAdvance((ImWchar)cp) * ts + S(tracking);
 		p += len;
 	}
@@ -283,6 +321,82 @@ const char* Ellipsize(FontRole role, const char* text, float maxW, char* out, in
 	if (len < 0) len = 0;
 	memcpy(out, text, (size_t)len);
 	memcpy(out + len, kDots, 4);
+	return out;
+}
+
+const char* EllipsizeMiddle(FontRole role, const char* text, float maxW, char* out, int outSize) {
+	if (!text) return "";
+	if (!out || outSize <= 0) return text;
+	ImFont* f = Font(role);
+	const float sz = FontDrawSize(f);
+	if (f->CalcTextSizeA(sz, FLT_MAX, 0.0f, text).x <= maxW) return text;
+	static const char kDots[] = "\xE2\x80\xA6"; // …
+	if (outSize < 4) { out[0] = '\0'; return out; }
+	const float dotsW = f->CalcTextSizeA(sz, FLT_MAX, 0.0f, kDots).x;
+	const float budget = maxW - dotsW;
+	if (budget <= 0.0f) {
+		memcpy(out, kDots, 4);
+		return out;
+	}
+	const float ts = GlobalFonts().TextScale();
+	const char* end = text + strlen(text);
+	auto prevCp = [&](const char* q, unsigned& cp) -> const char* {
+		const char* p = q - 1;
+		while (p > text && ((unsigned char)*p & 0xC0u) == 0x80u) --p;
+		cp = 0;
+		ImTextCharFromUtf8(&cp, p, q);
+		return p;
+	};
+	// Favour the tail (~55% budget) so filenames, extensions and trailing IDs remain legible.
+	const float tailBudget = budget * 0.55f;
+	const char* tailPtr = end;
+	float tailW = 0.0f;
+	while (tailPtr > text) {
+		unsigned cp = 0;
+		const char* prev = prevCp(tailPtr, cp);
+		const float cw = f->GetCharAdvance((ImWchar)cp) * ts;
+		if (tailW + cw > tailBudget) break;
+		tailW += cw;
+		tailPtr = prev;
+	}
+	const float headBudget = budget - tailW;
+	const char* headPtr = text;
+	float headW = 0.0f;
+	while (headPtr < tailPtr) {
+		unsigned cp = 0;
+		const int n = ImTextCharFromUtf8(&cp, headPtr, tailPtr);
+		const char* next = headPtr + (n > 0 ? n : 1);
+		const float cw = f->GetCharAdvance((ImWchar)cp) * ts;
+		if (headW + cw > headBudget) break;
+		headW += cw;
+		headPtr = next;
+	}
+	// Give any unused head budget back to the tail.
+	while (tailPtr > headPtr) {
+		unsigned cp = 0;
+		const char* prev = prevCp(tailPtr, cp);
+		const float cw = f->GetCharAdvance((ImWchar)cp) * ts;
+		if (headW + tailW + cw > budget) break;
+		tailW += cw;
+		tailPtr = prev;
+	}
+	// Clamp byte length on UTF-8 codepoint boundaries to fit outSize (including 3-byte ellipsis + NUL).
+	const int maxTextBytes = outSize - 4;
+	while ((int)(headPtr - text) + (int)(end - tailPtr) > maxTextBytes && headPtr > text) {
+		unsigned cp = 0;
+		headPtr = prevCp(headPtr, cp);
+	}
+	while ((int)(headPtr - text) + (int)(end - tailPtr) > maxTextBytes && tailPtr < end) {
+		unsigned cp = 0;
+		const int n = ImTextCharFromUtf8(&cp, tailPtr, end);
+		tailPtr += (n > 0 ? n : 1);
+	}
+	const int headBytes = (int)(headPtr - text);
+	const int tailBytes = (int)(end - tailPtr);
+	if (headBytes > 0) memcpy(out, text, (size_t)headBytes);
+	memcpy(out + headBytes, kDots, 3);
+	if (tailBytes > 0) memcpy(out + headBytes + 3, tailPtr, (size_t)tailBytes);
+	out[headBytes + 3 + tailBytes] = '\0';
 	return out;
 }
 
@@ -349,13 +463,17 @@ void DrawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float size, ImU32 col, float 
 	const float k = size / 24.0f;
 	const float t = stroke * k;
 	const float half = t * 0.5f;
-	auto P = [&](const float* f) { return ImVec2(c.x + (f[0] - 12.0f) * k, c.y + (f[1] - 12.0f) * k); };
+	// Pixel-snap the icon centre and apply a single global optical centroid shift for Play triangles
+	// (+0.06 * size right) so callers never double-shift transport buttons.
+	ImVec2 center(std::floor(c.x + 0.5f), std::floor(c.y + 0.5f));
+	if (icon == Icon::Play) center.x += size * 0.06f;
+	auto P = [&](const float* f) { return ImVec2(center.x + (f[0] - 12.0f) * k, center.y + (f[1] - 12.0f) * k); };
 
 	// The timeline's marker shapes stay plain geometry.
 	switch (icon) {
-	case Icon::Diamond: Diamond(dl, c, 7.0f * k, col, true); return;
-	case Icon::Circle: dl->AddCircle(c, 7.0f * k, col, 0, t); return;
-	case Icon::Dot: dl->AddCircleFilled(c, 3.0f * k, col); return;
+	case Icon::Diamond: Diamond(dl, center, 7.0f * k, col, true); return;
+	case Icon::Circle: dl->AddCircle(center, 7.0f * k, col, 0, t); return;
+	case Icon::Dot: dl->AddCircleFilled(center, 3.0f * k, col); return;
 	default: break;
 	}
 	if ((unsigned)icon >= (unsigned)Icon::Count) return;

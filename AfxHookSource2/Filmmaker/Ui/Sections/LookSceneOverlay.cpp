@@ -59,14 +59,41 @@ void Box(ImDrawList* dl, const View& v, const SO::Pt* bounds, ImU32 color, float
 			if (!(corner & bit)) Line(dl, v, bounds[corner], bounds[corner | bit], color, th);
 }
 
-// The axis letter just past a handle's tip.
+// A small arrowhead cone at tip along origin->tip, plus a dark outline for bright-sky readability.
+void ArrowTip(ImDrawList* dl, const View& v, const SO::Pt& origin, const SO::Pt& tip, ImU32 color, float scale = 1.0f) {
+	if (!origin.visible || !tip.visible) return;
+	const ImVec2 o = v.P(origin), t = v.P(tip);
+	const float dx = t.x - o.x, dy = t.y - o.y, len = std::sqrt(dx * dx + dy * dy);
+	if (len < S(10.0f)) return;
+	const float ux = dx / len, uy = dy / len, px = -uy, py = ux;
+	const float ah = S(9.0f * scale), aw = S(4.5f * scale);
+	const ImVec2 base(t.x - ux * ah, t.y - uy * ah);
+	const ImVec2 a(t.x + ux * S(2.0f), t.y + uy * S(2.0f));
+	const ImVec2 b(base.x + px * aw, base.y + py * aw);
+	const ImVec2 c(base.x - px * aw, base.y - py * aw);
+	dl->AddTriangleFilled(a, b, c, color);
+	dl->AddTriangle(a, b, c, Tone::HudOutline, S(1.0f));
+}
+
+// The axis letter in a crisp dark scrim pill just past a handle's tip (readable on bright skies/snow).
 void AxisTag(ImDrawList* dl, const View& v, const SO::Pt& origin, const SO::Pt& tip, const char* text, ImU32 color) {
 	if (!tip.visible) return;
 	const ImVec2 o = v.P(origin), t = v.P(tip);
 	const float dx = t.x - o.x, dy = t.y - o.y, len = std::max(1.0f, std::sqrt(dx * dx + dy * dy));
-	const ImVec2 at(t.x + dx / len * S(14.0f), t.y + dy / len * S(14.0f));
+	const ImVec2 at(t.x + dx / len * S(16.0f), t.y + dy / len * S(16.0f));
 	const ImVec2 sz = TextSize(FontRole::BodyBold, text);
-	Text(dl, FontRole::BodyBold, ImVec2(at.x - sz.x * 0.5f, at.y - sz.y * 0.5f), color, text);
+	const float padX = S(5.0f), padY = S(2.0f);
+	const Rect pill(at.x - sz.x * 0.5f - padX, at.y - sz.y * 0.5f - padY, at.x + sz.x * 0.5f + padX, at.y + sz.y * 0.5f + padY);
+	dl->AddRectFilled(pill.min, pill.max, Tone::HudScrim, S(3.0f));
+	dl->AddRect(pill.min, pill.max, Fade(color, 0.72f), S(3.0f), 0, 1.0f);
+	TextIn(dl, FontRole::BodyBold, pill, color, text, 0.5f);
+}
+
+void DrawOriginDot(ImDrawList* dl, const View& v, const SO::Pt& origin) {
+	if (!origin.visible) return;
+	const ImVec2 o = v.P(origin);
+	dl->AddCircleFilled(o, S(4.0f), Ink::Strong);
+	dl->AddCircle(o, S(4.0f), Tone::HudOutline, 0, S(1.5f));
 }
 
 float SegDist(float px, float py, float dx, float dy) {
@@ -202,11 +229,15 @@ void HoverTag(ImDrawList* dl, const View& v, const SO& m, ImVec2 mouse) {
 	char buf[200];
 	const char* shown = Ellipsize(FontRole::Body, text.c_str(), S(360.0f), buf, sizeof(buf));
 	const ImVec2 ts = TextSize(FontRole::Body, shown);
-	const ImVec2 p(mouse.x + S(16.0f), mouse.y + S(18.0f));
-	const Rect r(p.x, p.y, p.x + ts.x + S(16.0f), p.y + ts.y + S(6.0f));
-	dl->AddRectFilled(r.min, r.max, Tone::Chip, S(4.0f));
-	dl->AddRect(r.min, r.max, Wash(0x44), S(4.0f));
-	Text(dl, FontRole::Body, ImVec2(p.x + S(8.0f), p.y + S(3.0f)), Ink::Strong, shown);
+	const float w = ts.x + S(16.0f), hh = ts.y + S(6.0f);
+	const Rect lim = v.game.Inset(S(8.0f));
+	float px = mouse.x + S(16.0f), py = mouse.y + S(18.0f);
+	if (px + w > lim.max.x) px = std::max(lim.min.x, mouse.x - S(10.0f) - w);
+	if (py + hh > lim.max.y) py = std::max(lim.min.y, mouse.y - S(10.0f) - hh);
+	const Rect r(px, py, px + w, py + hh);
+	dl->AddRectFilled(r.min, r.max, Tone::HudScrim, S(4.0f));
+	dl->AddRect(r.min, r.max, Wash(0x36), S(4.0f));
+	Text(dl, FontRole::Body, ImVec2(px + S(8.0f), py + S(3.0f)), Ink::Strong, shown);
 }
 
 // The hint at the top of the view, centred: whole sentences, so each translates. A long one wraps, because
@@ -224,10 +255,11 @@ void Hint(ImDrawList* dl, const View& v, const char* text) {
 	const float lh = LineH(FontRole::Body), w = textW + S(28.0f), h = lh * (float)lines + S(16.0f);
 	Rect r = Rect::XYWH(v.game.Center().x - w * 0.5f, v.game.min.y + S(floating ? 150.0f : 24.0f), w, h);
 	if (floating) r = ClearDown(r, v.game, PanelRects(v.game));
-	dl->AddRectFilled(r.min, r.max, Tone::Chip, S(5.0f));
+	dl->AddRectFilled(r.min, r.max, Tone::HudScrim, S(5.0f));
+	dl->AddRect(r.min, r.max, Wash(0x28), S(5.0f), 0, 1.0f);
 	for (int i = 0; i < lines; ++i) {
 		const float lw = TextSize(FontRole::Body, starts[i], ends[i]).x;
-		Text(dl, FontRole::Body, ImVec2(r.Center().x - lw * 0.5f, r.min.y + S(8.0f) + lh * (float)i), Ink::Body, starts[i], ends[i]);
+		Text(dl, FontRole::Body, ImVec2(r.Center().x - lw * 0.5f, r.min.y + S(8.0f) + lh * (float)i), Ink::Strong, starts[i], ends[i]);
 	}
 }
 
@@ -250,6 +282,8 @@ void LetGo(PanelCtx& c) {
 	if (s.paintDown) { Props(c, "paint release"); s.paintDown = false; }
 	if (s.grabbing) { Props(c, "release"); s.grabbing = false; }
 	if (s.decalGrabbing) { Decal(c, "release"); s.decalGrabbing = false; }
+	s.grabAxis = -1;
+	s.menuPending = false;
 }
 
 // A right-click's pick lands a few states later: a changed selection is the answer at once, an
@@ -302,7 +336,9 @@ void ObjectsOverlay(PanelCtx& c, const Rect& game, bool interactive) {
 		| ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus
 		| ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoMove;
 	// Holding the right button looks around through it (kGameViewWindow).
-	const bool shown = ImGui::Begin("##gameview_lookscene", nullptr, flags);
+	char viewWin[64];
+	std::snprintf(viewWin, sizeof(viewWin), "%s_lookscene", kGameViewWindow);
+	const bool shown = ImGui::Begin(viewWin, nullptr, flags);
 	ImGui::PopStyleVar(2);
 	if (!shown) {
 		ImGui::End();
@@ -368,12 +404,13 @@ void ObjectsOverlay(PanelCtx& c, const Rect& game, bool interactive) {
 		const int hit = free ? AxisHit(eg, u, vv, aspect) : -1;
 		if (s.envDragLocal) {
 			if (m.editDragging) s.envDragAck = true;
-			if (m.editRevision > s.envDragRevision && !m.editDragging) s.envDragLocal = false;
+			if (m.editRevision > s.envDragRevision && !m.editDragging) { s.envDragLocal = false; s.grabAxis = -1; }
 		}
 		if (pressed && hit >= 0) {
 			s.envDragLocal = true;
 			s.envDragAck = false;
 			s.envDragRevision = m.editRevision;
+			s.grabAxis = hit;
 			Env(c, "edit begin %s %.4f %.4f %.4f", kAxisNames[hit], (double)u, (double)vv, (double)aspect);
 		} else if (pressed && !s.envDragLocal) {
 			Props(c, "pick %s", uv);
@@ -383,13 +420,22 @@ void ObjectsOverlay(PanelCtx& c, const Rect& game, bool interactive) {
 			Env(c, "edit drag %s", uv);
 			Env(c, "edit commit");
 			s.envDragLocal = false;
+			s.grabAxis = -1;
 		}
+		if (s.envDragLocal) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+		else if (hit >= 0) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 		if (eg.valid) {
 			if (eg.hasBounds) Box(dl, v, eg.bounds, kBoundsEnv, 1.0f);
+			const int activeAxis = s.envDragLocal ? s.grabAxis : -1;
 			for (int i = 0; i < 3; ++i) {
-				Line(dl, v, eg.origin, eg.axes[i], kAxisColors[i], hit == i ? 5.0f : 3.0f);
-				AxisTag(dl, v, eg.origin, eg.axes[i], i == 0 ? "X" : i == 1 ? "Y" : "Z", kAxisColors[i]);
+				const bool dimmed = activeAxis >= 0 && activeAxis != i;
+				const bool hot = activeAxis == i || (activeAxis < 0 && hit == i);
+				const ImU32 col = dimmed ? Fade(kAxisColors[i], 0.35f) : kAxisColors[i];
+				Line(dl, v, eg.origin, eg.axes[i], col, hot ? 5.0f : (dimmed ? 2.0f : 3.0f));
+				ArrowTip(dl, v, eg.origin, eg.axes[i], col, hot ? 1.15f : 0.95f);
+				if (!dimmed) AxisTag(dl, v, eg.origin, eg.axes[i], i == 0 ? "X" : i == 1 ? "Y" : "Z", col);
 			}
+			DrawOriginDot(dl, v, eg.origin);
 		}
 		Markers(dl, v, m, false);
 		Hint(dl, v, T("Drag an arrow to move   \xC2\xB7   release to keep   \xC2\xB7   Esc: cancel   \xC2\xB7   click elsewhere to deselect"));
@@ -425,11 +471,11 @@ void ObjectsOverlay(PanelCtx& c, const Rect& game, bool interactive) {
 		if (pressed) Props(c, "drop");
 	} else {
 		const int grabbed = RingIndex(m.grab);
+		// Keep the 3D viewport unobstructed while idle; only display Hint during active drag/place/paint tools.
 		hint = moving ? (grabbed >= 0 ? RingHint(grabbed, snap)
 				: m.grab == "move" ? T("Moving over the ground   \xC2\xB7   Esc: put it back")
 				: snap ? T("Moving on the floor   \xC2\xB7   Esc: put it back") : T("Moving   \xC2\xB7   Shift: snap to the floor   \xC2\xB7   Esc: put it back"))
-			: selected ? T("Drag it to move it over the ground   \xC2\xB7   an arrow for one axis   \xC2\xB7   a ring to turn   \xC2\xB7   right-click: its menu   \xC2\xB7   hold right-click: look around")
-			: T("Click an asset, or a light's or mesh's icon, to select it   \xC2\xB7   right-click: its menu   \xC2\xB7   hold right-click: look around");
+			: nullptr;
 		if (!s.grabbing && free && pg.valid && selected) {
 			axis = AxisHit(pg, u, vv, aspect);
 			ring = axis < 0 ? RingHit(pg, u, vv, aspect) : -1;
@@ -448,10 +494,13 @@ void ObjectsOverlay(PanelCtx& c, const Rect& game, bool interactive) {
 			c.act.Run("mirv_filmmaker eventfx select %d", evHit->eventFx);
 			OpenLookCard(c, LookCard::EventFx);
 		} else if (pressed) {
-			if (axis >= 0 || ring >= 0) Props(c, "grab %d %s %s", m.selectedProp, ring >= 0 ? kRingNames[ring] : kAxisNames[axis], uv);
+			if (axis >= 0 || ring >= 0) {
+				Props(c, "grab %d %s %s", m.selectedProp, ring >= 0 ? kRingNames[ring] : kAxisNames[axis], uv);
+				s.grabAxis = ring >= 0 ? -1 : axis;
+			}
 			// A click on an asset picks it AND grabs it: dragging slides it over whatever is under the
 			// cursor. A light, a mesh or empty ground just picks.
-			else Props(c, "pickgrab %s", uv);
+			else { Props(c, "pickgrab %s", uv); s.grabAxis = -1; }
 			s.grabbing = true;
 		} else if (s.grabbing && down && (moved || snap != s.lastSnap)) {
 			Props(c, "drag %s%s", uv, snap ? " 1" : "");
@@ -459,12 +508,15 @@ void ObjectsOverlay(PanelCtx& c, const Rect& game, bool interactive) {
 			Props(c, "drag %s%s", uv, snap ? " 1" : "");
 			Props(c, "release");
 			s.grabbing = false;
+			s.grabAxis = -1;
 		}
+		if (moving) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+		else if (axis >= 0 || ring >= 0) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 	}
 	if (moved) { s.lastU = u; s.lastV = vv; }
 	s.lastSnap = snap;
 	// Esc (handled by the backend) ends a grab; the state then reports none.
-	if (s.grabbing && m.grab.empty() && !down) s.grabbing = false;
+	if (s.grabbing && m.grab.empty() && !down) { s.grabbing = false; s.grabAxis = -1; }
 
 	// ---- drawing
 	Markers(dl, v, m, s.hoverSent);
@@ -484,18 +536,26 @@ void ObjectsOverlay(PanelCtx& c, const Rect& game, bool interactive) {
 	}
 	if (!placing && pg.valid) {
 		const int grabbedRing = RingIndex(m.grab);
+		const int activeAxis = (moving && grabbedRing < 0) ? s.grabAxis : -1;
 		for (int rn = 0; rn < 3; ++rn) {
-			// While one ring is dragged the others step back, so the one in use is unmistakable.
+			// While one ring or axis is dragged the others step back, so the one in use is unmistakable.
 			if (grabbedRing >= 0 && grabbedRing != rn) continue;
+			if (activeAxis >= 0) continue;
 			const bool hot = ring == rn || grabbedRing == rn;
 			const std::vector<SO::Pt>& rp = pg.rings[rn];
 			for (size_t i = 0; i < rp.size(); ++i) Line(dl, v, rp[i], rp[(i + 1) % rp.size()], kRingColors[rn], hot ? 4.0f : 2.0f);
 		}
-		if (grabbedRing < 0)
+		if (grabbedRing < 0) {
 			for (int i = 0; i < 3; ++i) {
-				Line(dl, v, pg.origin, pg.axes[i], kAxisColors[i], axis == i ? 5.0f : 3.0f);
-				AxisTag(dl, v, pg.origin, pg.axes[i], i == 0 ? "X" : i == 1 ? "Y" : "Z", kAxisColors[i]);
+				const bool dimmed = activeAxis >= 0 && activeAxis != i;
+				const bool hot = activeAxis == i || (activeAxis < 0 && axis == i);
+				const ImU32 col = dimmed ? Fade(kAxisColors[i], 0.35f) : kAxisColors[i];
+				Line(dl, v, pg.origin, pg.axes[i], col, hot ? 5.0f : (dimmed ? 2.0f : 3.0f));
+				ArrowTip(dl, v, pg.origin, pg.axes[i], col, hot ? 1.15f : 0.95f);
+				if (!dimmed) AxisTag(dl, v, pg.origin, pg.axes[i], i == 0 ? "X" : i == 1 ? "Y" : "Z", col);
 			}
+			DrawOriginDot(dl, v, pg.origin);
+		}
 	}
 	Hint(dl, v, hint);
 	ImGui::End();
@@ -595,15 +655,14 @@ void MapList(PanelCtx& c, const SO::AltEnv& a, const Rect& area) {
 	{
 		// The search C++ holds (it outlives a rebuild of the view) shows in the field.
 		const Rect r = col.Row(32.0f);
-		const bool active = ImGui::IsAnyItemActive() && ImGui::GetIO().WantTextInput;
+		ImGui::PushID("mvq");
+		const bool active = ImGui::GetActiveID() == ImGui::GetID("##q");
+		ImGui::PopID();
 		if (!active && a.listQuery != s.mvQuerySeen) {
 			s.mvQuerySeen = a.listQuery;
 			std::snprintf(s.mvQuery, sizeof(s.mvQuery), "%s", a.listQuery.c_str());
 		}
-		char before[sizeof(s.mvQuery)];
-		std::memcpy(before, s.mvQuery, sizeof(before));
-		CfgCam::NameField("mvq", r, s.mvQuery, 41, T("Search maps by name"));
-		if (std::strcmp(before, s.mvQuery) != 0) {
+		if (SearchField("mvq", r, s.mvQuery, 41, T("Search maps by name"), nullptr)) {
 			s.mvQuerySeen = s.mvQuery;
 			s.mvPage = 0;
 			Alt(c, "list find %s quiet", s.mvQuery);
@@ -642,6 +701,16 @@ void MapList(PanelCtx& c, const SO::AltEnv& a, const Rect& area) {
 			none = noneBuf.c_str();
 		}
 		NoteRow(col, none);
+		if (!a.mapsBusy && (!a.listQuery.empty() || s.mvKind != 0)) {
+			const char* resetLbl = !a.listQuery.empty() ? T("Clear search") : T("Show all");
+			if (Button("mvreset", col.Row(Surf().controlH), resetLbl, ButtonKind::Plain)) {
+				s.mvQuery[0] = '\0';
+				s.mvQuerySeen.clear();
+				s.mvKind = 0;
+				s.mvPage = 0;
+				Alt(c, "list find  quiet");
+			}
+		}
 	}
 	for (int i = s.mvPage * perPage; i < std::min((int)maps.size(), (s.mvPage + 1) * perPage); ++i) {
 		const SO::MapEntry& e = *maps[(size_t)i];
@@ -826,9 +895,13 @@ void Canvas(PanelCtx& c, const SO::AltEnv& a, const Rect& canvas) {
 		const float lw = canvas.W() * 0.8f;
 		const char* starts[8]; const char* ends[8];
 		const int lines = WrapLines(FontRole::Small, legend.c_str(), lw - S(16.0f), starts, ends, 8);
+		float maxLineW = 0.0f;
+		for (int l = 0; l < lines; ++l) maxLineW = std::max(maxLineW, TextSize(FontRole::Small, starts[l], ends[l]).x);
+		const float boxW = std::min(lw, maxLineW + S(16.0f));
 		const float lh = S(16.0f) * (float)lines + S(12.0f);
 		const ImVec2 lp(x, canvas.max.y - S(8.0f) - lh);
-		dl->AddRectFilled(lp, ImVec2(lp.x + lw, lp.y + lh), Tone::Chip, S(3.0f));
+		dl->AddRectFilled(lp, ImVec2(lp.x + boxW, lp.y + lh), Tone::HudScrim, S(3.0f));
+		dl->AddRect(lp, ImVec2(lp.x + boxW, lp.y + lh), Wash(0x24), S(3.0f), 0, 1.0f);
 		for (int l = 0; l < lines; ++l) Text(dl, FontRole::Small, ImVec2(lp.x + S(8.0f), lp.y + S(6.0f) + S(16.0f) * (float)l), Ink::Body, starts[l], ends[l]);
 	}
 	dl->PopClipRect();
@@ -849,6 +922,12 @@ bool MapViewShown(PanelCtx& c) {
 bool ViewEscape(PanelCtx& c) {
 	State& s = St();
 	const SO& m = c.m.sceneObjects;
+	s.menuPending = false;
+	if (s.mapLightsResetArmed) {
+		const bool active = ImGui::GetTime() - s.mapLightsResetAt <= 4.0;
+		s.mapLightsResetArmed = false;
+		if (active) return true;
+	}
 	if (c.m.look.lightEditor) {
 		c.act.Run("mirv_relight lighteditor off");
 		return true;
@@ -860,11 +939,13 @@ bool ViewEscape(PanelCtx& c) {
 	}
 	if (m.editing) {
 		s.envDragLocal = false;
+		s.grabAxis = -1;
 		Env(c, "edit cancel");
 		return true;
 	}
 	if (m.placing || m.brush.active || !m.grab.empty() || s.grabbing || s.paintDown) {
 		s.grabbing = false;
+		s.grabAxis = -1;
 		s.paintDown = false;
 		Props(c, "cancel");
 		return true;
@@ -876,6 +957,7 @@ bool ViewEscape(PanelCtx& c) {
 // page did the same), and lets go of whatever the pointer held.
 void ViewLeave(PanelCtx& c) {
 	const SO& m = c.m.sceneObjects;
+	St().mapLightsResetArmed = false;
 	LetGo(c);
 	if (m.placing || m.brush.active) Props(c, "cancel");
 }

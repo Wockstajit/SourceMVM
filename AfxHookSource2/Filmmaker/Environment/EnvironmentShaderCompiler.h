@@ -1,7 +1,10 @@
 #pragma once
+#include "../Platform/AppDataPath.h"
 #include <windows.h>
 #include <process.h>
+#include <malloc.h>
 #include <string>
+#include <stdexcept>
 #include <d3dcompiler.h>
 #include <filesystem>
 #include <fstream>
@@ -9,6 +12,7 @@
 #include <vector>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
 namespace Filmmaker::Environment {
 // CS2's tools mode (`-tools`, the launcher's Dev mode) verifies every DLL loaded into the process,
 // and a System32 d3dcompiler_47.dll stops it on a modal "File verification failure. File in wrong
@@ -54,6 +58,9 @@ inline HMODULE EnvironmentShaderCompiler() {
 }
 // Cache only compiler inputs and bytecode. Read during device/feature initialization,
 // never during ordinary frame submission. Exact input comparison protects hash collisions.
+// SM5 DXBC is portable bytecode across d3dcompiler_47.dll builds, Windows versions, and CS2's
+// -tools DLL, so the key hashes an explicit format version instead of compiler PE headers.
+inline constexpr uint32_t kEnvironmentShaderCacheFormatVersion = 2u;
 inline uint64_t EnvironmentShaderHash(const void *data, size_t size) {
     uint64_t hash = 14695981039346656037ull;
     const auto *bytes = static_cast<const unsigned char *>(data);
@@ -65,7 +72,7 @@ inline uint64_t EnvironmentShaderHash(const void *data, size_t size) {
 }
 inline std::string EnvironmentShaderKey(const void *source,size_t size,const char *name,
                                        const D3D_SHADER_MACRO *macros,const char *entry,
-                                       const char *profile,UINT flags,HMODULE module) {
+                                       const char *profile,UINT flags,HMODULE = nullptr) {
     std::string key;
     auto append = [&](const void *data, size_t length) {
         key.append(reinterpret_cast<const char *>(&length), sizeof(length));
@@ -76,11 +83,8 @@ inline std::string EnvironmentShaderKey(const void *source,size_t size,const cha
     append(entry, strlen(entry));
     append(profile, strlen(profile));
     append(&flags, sizeof(flags));
-    auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(module);
-    auto *pe = reinterpret_cast<const IMAGE_NT_HEADERS *>(reinterpret_cast<const unsigned char *>(module) +
-                                                          dos->e_lfanew);
-    append(&pe->FileHeader.TimeDateStamp, sizeof(DWORD));
-    append(&pe->OptionalHeader.SizeOfImage, sizeof(DWORD));
+    const uint32_t formatVersion = kEnvironmentShaderCacheFormatVersion;
+    append(&formatVersion, sizeof(formatVersion));
     if (macros)
         for (auto m = macros; m->Name; ++m) {
             append(m->Name, strlen(m->Name));
@@ -95,14 +99,41 @@ inline std::string EnvironmentShaderFilename(const std::string& key) {
     return filename.str();
 }
 struct EnvironmentShaderCachePaths {
-    std::filesystem::path writable,bundled;
+    std::filesystem::path writable,bundled,sharedCache;
+};
+// Lightweight in-process ID3DBlob so cache and bundle hits never have to load d3dcompiler_47.dll
+// (which also keeps CS2 -tools mode clear of DLL verification on cached launches).
+class EnvironmentShaderMemoryBlob final : public ID3DBlob {
+    std::atomic<ULONG> refs_{1};
+    std::vector<char> bytes_;
+public:
+    explicit EnvironmentShaderMemoryBlob(std::vector<char> &&bytes) : bytes_(std::move(bytes)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D10Blob)) {
+            *ppv = static_cast<ID3DBlob *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (left == 0) delete this;
+        return left;
+    }
+    LPVOID STDMETHODCALLTYPE GetBufferPointer() override { return bytes_.empty() ? nullptr : bytes_.data(); }
+    SIZE_T STDMETHODCALLTYPE GetBufferSize() override { return bytes_.size(); }
 };
 inline EnvironmentShaderCachePaths DefaultEnvironmentShaderCachePaths() {
     EnvironmentShaderCachePaths paths;
     wchar_t location[32768];
-    DWORD length=GetEnvironmentVariableW(L"APPDATA",location,32768);
-    if(length&&length<32768)
-        paths.writable=std::filesystem::path(location)/L"HLAE"/L"source_mvm"/L"shader-cache";
+    DWORD length=0;
+    const std::wstring shared=SharedCacheAppDataW();
+    if(!shared.empty())
+        paths.writable=std::filesystem::path(shared)/L"HLAE"/L"source_mvm"/L"shader-cache";
     HMODULE owner=nullptr;
     if(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                          reinterpret_cast<LPCWSTR>(&DefaultEnvironmentShaderCachePaths),&owner)){
@@ -116,9 +147,30 @@ inline EnvironmentShaderCachePaths DefaultEnvironmentShaderCachePaths() {
 // with them (2026-12-26). Every compile runs on a thread of its own with this much stack reserved
 // (reserved, not committed: a small program costs a few pages), at the caller's priority.
 constexpr unsigned EnvironmentShaderStackBytes = 256u << 20;
+inline thread_local bool g_EnvironmentShaderOnDeepStack = false;
+inline HRESULT CompileOnCurrentDeepStack(pD3DCompile compile, const void *source, size_t size, const char *name,
+                                         const D3D_SHADER_MACRO *macros, const char *entry, const char *profile,
+                                         UINT flags, ID3DBlob **code, ID3DBlob **errors) {
+    // Some programs send the compiler round for ever (see WeatherCoverFull), and no stack is
+    // enough for those. The compile ends there, and the program counts as not compiled.
+    __try {
+        return compile(source, size, name, macros, nullptr, entry, profile, flags, 0, code, errors);
+    } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW || GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        if (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW) {
+            // Re-arm the stack guard page so reused deep-stack worker threads survive subsequent compiles.
+            if (!_resetstkoflw())
+                g_EnvironmentShaderOnDeepStack = false;
+        }
+        return E_FAIL;
+    }
+}
 inline HRESULT CompileOnDeepStack(pD3DCompile compile, const void *source, size_t size, const char *name,
                                   const D3D_SHADER_MACRO *macros, const char *entry, const char *profile,
                                   UINT flags, ID3DBlob **code, ID3DBlob **errors) {
+    if (g_EnvironmentShaderOnDeepStack)
+        return CompileOnCurrentDeepStack(compile, source, size, name, macros, entry, profile, flags, code, errors);
     struct Job {
         pD3DCompile compile;
         const void *source;
@@ -134,16 +186,10 @@ inline HRESULT CompileOnDeepStack(pD3DCompile compile, const void *source, size_
         nullptr, EnvironmentShaderStackBytes,
         [](void *data) -> unsigned {
             auto &j = *static_cast<Job *>(data);
-            // Some programs send the compiler round for ever (see WeatherCoverFull), and no stack is
-            // enough for those. The thread ends there, and the program counts as not compiled.
-            __try {
-                j.result = j.compile(j.source, j.size, j.name, j.macros, nullptr, j.entry, j.profile, j.flags, 0,
-                                     j.code, j.errors);
-            } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW || GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
-                            ? EXCEPTION_EXECUTE_HANDLER
-                            : EXCEPTION_CONTINUE_SEARCH) {
-                j.result = E_FAIL;
-            }
+            g_EnvironmentShaderOnDeepStack = true;
+            j.result = CompileOnCurrentDeepStack(j.compile, j.source, j.size, j.name, j.macros, j.entry, j.profile,
+                                                 j.flags, j.code, j.errors);
+            g_EnvironmentShaderOnDeepStack = false;
             return 0;
         },
         &job, STACK_SIZE_PARAM_IS_A_RESERVATION | CREATE_SUSPENDED, nullptr));
@@ -156,6 +202,21 @@ inline HRESULT CompileOnDeepStack(pD3DCompile compile, const void *source, size_
     CloseHandle(thread);
     return job.result;
 }
+inline bool MaterializeCachedShaderFile(const std::filesystem::path &src, const std::filesystem::path &dst) {
+    if (src.empty() || dst.empty() || src == dst) return false;
+    try {
+        std::filesystem::create_directories(dst.parent_path());
+        auto temporary = dst;
+        temporary += L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+        DeleteFileW(temporary.c_str());
+        if (CreateHardLinkW(temporary.c_str(), src.c_str(), nullptr) ||
+            CopyFileW(src.c_str(), temporary.c_str(), FALSE)) {
+            if (MoveFileExW(temporary.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+            DeleteFileW(temporary.c_str());
+        }
+    } catch (...) {}
+    return false;
+}
 inline HRESULT CompileEnvironmentShader(const void *source, size_t size, const char *name,
                                         const D3D_SHADER_MACRO *macros, const char *entry,
                                         const char *profile, UINT flags, ID3DBlob **code, ID3DBlob **errors,
@@ -167,12 +228,7 @@ inline HRESULT CompileEnvironmentShader(const void *source, size_t size, const c
     if(code)*code=nullptr;
     if(errors)*errors=nullptr;
     if(!code||!source||!name||!entry||!profile||size>1024*1024)return E_INVALIDARG;
-    HMODULE module=EnvironmentShaderCompiler();
-    auto compile=module?reinterpret_cast<pD3DCompile>(GetProcAddress(module,"D3DCompile")):nullptr;
-    using CreateBlob=HRESULT(WINAPI*)(SIZE_T,ID3DBlob**);
-    auto create=module?reinterpret_cast<CreateBlob>(GetProcAddress(module,"D3DCreateBlob")):nullptr;
-    if(!compile||!create)return E_NOINTERFACE;
-    const auto key=EnvironmentShaderKey(source,size,name,macros,entry,profile,flags,module);
+    const auto key=EnvironmentShaderKey(source,size,name,macros,entry,profile,flags);
     const auto filename=EnvironmentShaderFilename(key);
     EnvironmentShaderCachePaths paths;
     try {paths=cachePaths?*cachePaths:DefaultEnvironmentShaderCachePaths();}catch(...){}
@@ -180,10 +236,11 @@ inline HRESULT CompileEnvironmentShader(const void *source, size_t size, const c
         uint64_t magic, inputSize, codeSize, checksum;
     };
     constexpr uint64_t magic = 0x324f53434d564dull;
-    auto read=[&](const std::filesystem::path& folder,bool bundled){
+    auto read=[&](const std::filesystem::path& folder,bool bundled,bool materializeToWritable){
         if(folder.empty())return false;
         try {
-            std::ifstream in(folder/filename, std::ios::binary);
+            const auto filePath = folder / filename;
+            std::ifstream in(filePath, std::ios::binary);
             Header h{};
             in.read(reinterpret_cast<char *>(&h), sizeof(h));
             if (in && h.magic == magic && h.inputSize == key.size() && h.codeSize > 0 &&
@@ -194,9 +251,11 @@ inline HRESULT CompileEnvironmentShader(const void *source, size_t size, const c
                     std::vector<char> bytes(static_cast<size_t>(h.codeSize));
                     in.read(bytes.data(), bytes.size());
                     if (in && in.peek() == std::char_traits<char>::eof() &&
-                        EnvironmentShaderHash(bytes.data(), bytes.size()) == h.checksum &&
-                        SUCCEEDED(create(bytes.size(), code))) {
-                        memcpy((*code)->GetBufferPointer(), bytes.data(), bytes.size());
+                        EnvironmentShaderHash(bytes.data(), bytes.size()) == h.checksum) {
+                        in.close();
+                        if (materializeToWritable && !paths.writable.empty() && paths.writable != folder)
+                            MaterializeCachedShaderFile(filePath, paths.writable / filename);
+                        *code = new EnvironmentShaderMemoryBlob(std::move(bytes));
                         if (cacheHit)
                             *cacheHit = true;
                         if(bundledHit)*bundledHit=bundled;
@@ -209,15 +268,20 @@ inline HRESULT CompileEnvironmentShader(const void *source, size_t size, const c
     };
     // Packaged bytecode uses the same exact-input and checksum validation as the
     // writable cache. Missing, stale or corrupt bundles still compile normally.
-    if(read(paths.writable,false)||read(paths.bundled,true))return S_OK;
+    if(read(paths.writable,false,false)||read(paths.bundled,true,false)||read(paths.sharedCache,false,true))return S_OK;
+    HMODULE module=EnvironmentShaderCompiler();
+    auto compile=module?reinterpret_cast<pD3DCompile>(GetProcAddress(module,"D3DCompile")):nullptr;
+    if(!compile)return E_NOINTERFACE;
     HRESULT hr = CompileOnDeepStack(compile, source, size, name, macros, entry, profile, flags, code, errors);
-    if (SUCCEEDED(hr) && *code && !paths.writable.empty())
+    if (SUCCEEDED(hr) && *code && (!paths.writable.empty() || !paths.sharedCache.empty())) {
+        std::filesystem::path temporary;
         try {
-            std::filesystem::create_directories(paths.writable);
-            const auto path=paths.writable/filename;
+            const auto primaryFolder = !paths.writable.empty() ? paths.writable : paths.sharedCache;
+            std::filesystem::create_directories(primaryFolder);
+            const auto path=primaryFolder/filename;
             Header h{magic, key.size(), (*code)->GetBufferSize(),
                      EnvironmentShaderHash((*code)->GetBufferPointer(), (*code)->GetBufferSize())};
-            auto temporary = path;
+            temporary = path;
             temporary += L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
             {
                 std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
@@ -228,9 +292,19 @@ inline HRESULT CompileEnvironmentShader(const void *source, size_t size, const c
                 if (!out)
                     throw std::runtime_error("Shader cache write failed");
             }
-            MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+            if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                temporary.clear();
+                if (!paths.sharedCache.empty() && paths.sharedCache != primaryFolder)
+                    MaterializeCachedShaderFile(path, paths.sharedCache / filename);
+            } else {
+                DeleteFileW(temporary.c_str());
+                temporary.clear();
+            }
         } catch (...) {
+            if (!temporary.empty())
+                DeleteFileW(temporary.c_str());
         }
+    }
     return hr;
 }
 } // namespace Filmmaker::Environment

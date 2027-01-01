@@ -29,6 +29,10 @@ struct MapSources {
 // libraryfolders.vdf. Empty when not found. Cached process-wide once found.
 std::filesystem::path ResolveCs2Root();
 
+// Adds the game's shared packages (gameinfo.gi Game search paths), where player and weapon
+// models live. Returns the package files mounted.
+std::vector<std::filesystem::path> MountGamePackages(PackageSet &resources, const std::filesystem::path &cs2Root);
+
 // Official game/csgo/maps/<map>.vpk first, then the newest installed Workshop addon that
 // carries maps/<map>.vpk. With `addon` (a Workshop item id) only that item is read: two items, or
 // an item and a loose package, can hold a map of the same name. Throws MapDataError when none does.

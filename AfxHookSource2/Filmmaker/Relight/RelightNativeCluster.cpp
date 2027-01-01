@@ -3,6 +3,7 @@
 #include "RelightClusterShaders.h"
 #include "RelightNativeClusterShaders.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include <d3dcompiler.h>
 #include <d3d11shader.h>
 #include <mutex>
@@ -69,6 +70,7 @@ bool NativeClusterWork::Ensure(ID3D11Device* device,uint32_t count){
         if(cache.device.Get()!=device||!cache.depth||!cache.tile)return false;
         depthKernel=cache.depth;tileKernel=cache.tile;}
     if(!prepare||!finalize){const std::string source=std::string(ClusterShader)+NativeClusterAdapter;
+        Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
         for(unsigned pass=0;pass<2;++pass){auto& shader=pass?finalize:prepare;if(shader)continue;
             ComPtr<ID3DBlob> code,error;
             if(FAILED(Environment::CompileEnvironmentShader(source.data(),source.size(),"RelightNativeClusterAdapter",nullptr,

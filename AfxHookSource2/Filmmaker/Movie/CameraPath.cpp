@@ -1715,26 +1715,30 @@ void CameraPath::Save() {
 }
 
 void CameraPath::Load() {
-	if (m_demoPath.empty()) return;
-	m_curveUndo.clear(); m_curveRedo.clear();
+	std::string payload;
+	if (m_demoPath.empty() || !DemoProjectStore_ReadSection(ProjectGame::Cs2, m_demoPath,
+			ProjectSection::Campath, payload))
+		return;
+	if (AdoptSerialized(payload))
+		advancedfx::Message("[campath] loaded %d markers from project.mvm.\n", Count());
+}
+
+bool CameraPath::AdoptSerialized(const std::string& payload) {
 	PathSettings st = MakeSettings(); // seed with current defaults
 	int sel = m_data.Selected();
-	std::string payload;
-	const bool ok = DemoProjectStore_ReadSection(ProjectGame::Cs2, m_demoPath,
-		ProjectSection::Campath, payload) && m_data.Parse(payload, st, sel);
-	if (ok) {
-		m_speedMode = (SpeedMode)st.speedMode;
-		m_timing = (Timing)st.timing;
-		m_interp = (Interp)st.interp;
-		m_constSpeed = st.constSpeed;
-		m_autoSnap = st.autoSnap;
-		// The evaluated curve must follow the new markers: without this, `marker load` from the
-		// console left g_CamPath on the previous path, and a Camera Path render evaluated the old
-		// curve against the new marker ticks (a frozen pose from the wrong shot).
-		RebuildCamPath();
-		EnsureDrawState();
-		advancedfx::Message("[campath] loaded %d markers from project.mvm.\n", Count());
-	}
+	if (!m_data.Parse(payload, st, sel)) return false;
+	m_curveUndo.clear(); m_curveRedo.clear();
+	m_speedMode = (SpeedMode)st.speedMode;
+	m_timing = (Timing)st.timing;
+	m_interp = (Interp)st.interp;
+	m_constSpeed = st.constSpeed;
+	m_autoSnap = st.autoSnap;
+	// The evaluated curve must follow the new markers: without this, `marker load` from the
+	// console left g_CamPath on the previous path, and a Camera Path render evaluated the old
+	// curve against the new marker ticks (a frozen pose from the wrong shot).
+	RebuildCamPath();
+	EnsureDrawState();
+	return true;
 }
 
 } // namespace Filmmaker

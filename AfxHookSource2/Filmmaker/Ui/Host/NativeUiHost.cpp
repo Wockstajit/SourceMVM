@@ -473,53 +473,6 @@ void CollectPanels(std::vector<Ui::PanelRect>& out) {
 	}
 }
 
-// Returns a coalescing key for continuous-drag / hover idempotent setter commands so at most one
-// command per control is dispatched per frame (non-setter / action commands return empty).
-std::string ActionCoalesceKey(const std::string& line) {
-	if (line.find(';') != std::string::npos) return {};
-	const char* p = line.c_str();
-	auto nextTok = [&](std::string& out) -> bool {
-		while (*p == ' ' || *p == '\t') ++p;
-		if (!*p) return false;
-		const char* s = p;
-		while (*p && *p != ' ' && *p != '\t') ++p;
-		out.assign(s, (size_t)(p - s));
-		return true;
-	};
-	std::string t0, t1, t2, t3, t4, t5;
-	if (!nextTok(t0)) return {};
-	if (t0 == "demo_timescale" && nextTok(t1)) return "demo_timescale";
-	if (t0 != "mirv_filmmaker" || !nextTok(t1)) return {};
-	if (t1 == "environment" && nextTok(t2)) {
-		if ((t2 == "climate" || t2 == "set") && nextTok(t3) && t3 != "reset" && nextTok(t4))
-			return "env." + t2 + "." + t3;
-		if (t2 == "object" && nextTok(t3) && nextTok(t4) && nextTok(t5))
-			return "env.obj." + t3 + "." + t4;
-		return {};
-	}
-	if (t1 == "props" && nextTok(t2) && t2 == "hoverat") return "props.hoverat";
-	if (t1 == "nodes" && nextTok(t2) && t2 == "param" && nextTok(t3) && nextTok(t4))
-		return "nodes.param." + t3 + "." + t4;
-	if (t1 == "world" && nextTok(t2)) {
-		if (t2 == "modulate" && nextTok(t3) && t3 != "reset") return "world.mod." + t3;
-		if (t2 == "smoke" && nextTok(t3) && t3 == "appearance" && nextTok(t4) && t4 != "toggle" && t4 != "reset" && nextTok(t5))
-			return "world.smoke." + t4;
-		// `exposure <EV>`, or one of its own settings (auto, adapt, speed, compensation): "auto" and "adapt off"
-		// go out together, and one must not swallow the other.
-		if (t2 == "exposure" && nextTok(t3)) return "world.exposure." + (std::isalpha((unsigned char)t3[0]) ? t3 : std::string());
-		return {};
-	}
-	if (t1 == "worldwarp" && nextTok(t2) && t2 == "set" && nextTok(t3) && nextTok(t4)) return "worldwarp." + t3;
-	if (t1 == "camtl" && nextTok(t2) && t2 == "setvalpreview" && nextTok(t3) && nextTok(t4)) return "camtl.prev." + t3 + "." + t4;
-	if (t1 == "grapheditor" && nextTok(t2) && t2 == "playhead" && nextTok(t3) && t3 != "release") return "graph.playhead";
-	if (t1 == "altenv" && nextTok(t2) && t2 == "align") return "altenv.align";
-	if (t1 == "heatmap" && nextTok(t2) && t2 == "radius") return "heatmap.radius";
-	if (t1 == "lens" && nextTok(t2) && t2 == "set" && nextTok(t3) && nextTok(t4)) return "lens." + t3;
-	if (t1 == "eventfx" && nextTok(t2) && t2 == "set" && nextTok(t3) && nextTok(t4) && nextTok(t5)) return "eventfx." + t3 + "." + t4;
-	if (t1 == "sceneeditor" && nextTok(t2) && t2 == "scrub") return "se.scrub";
-	return {};
-}
-
 // Fast closed-UI / recording pre-check matching Shell::DrawHuds & all 8 Hud::Visible/InRenders
 // predicates so closed/idle/recording frames skip fonts, model fills, ImGui, and draw snapshots.
 bool AnyHudVisible(bool demo, bool live, bool openInContext, bool capturing, bool blackout, bool worldCovered) {
@@ -565,7 +518,7 @@ void RunActions() {
 		std::unordered_map<std::string, size_t> lastByKey;
 		lastByKey.reserve(lines.size());
 		for (size_t i = 0; i < lines.size(); ++i) {
-			const std::string key = ActionCoalesceKey(lines[i]);
+			const std::string key = Ui::CoalesceKey(lines[i]);
 			if (!key.empty()) {
 				auto it = lastByKey.find(key);
 				if (it != lastByKey.end()) keep[it->second] = false;
@@ -720,9 +673,30 @@ void NativeUi_MainThreadFrame() {
 	const bool capturing = RenderSessionDriver_WantsChromeHidden() || AfxStreams_RecordingCapturesAfterUi();
 	const bool blackout = HudBlackout_Active();
 	const bool worldCovered = paused || !WorldReady();
+	const bool cameraGrab = NativeUiInput_CameraGrab();
 	const bool openInContext = (demo || live) && h.state.open;
 	const bool editorDraws = openInContext && !capturing && !blackout;
 	const bool hudsDraw = AnyHudVisible(demo, live, openInContext, capturing, blackout, worldCovered);
+
+	// Clear orphaned button/key holds and active text focus on context transitions (foreign UI /
+	// loading screen, Live mouse returning to player, or CameraGrab Reposition taking over).
+	{
+		static bool s_wasCovered = false;
+		static bool s_wasLiveCursor = false;
+		static bool s_wasGrab = false;
+		const bool coveredEdge = worldCovered && !s_wasCovered;
+		const bool liveDropEdge = !liveCursor && s_wasLiveCursor;
+		const bool grabEdge = cameraGrab && !s_wasGrab;
+		if (coveredEdge) Ui::InputClearHolds("world covered");
+		else if (liveDropEdge) Ui::InputClearHolds("live mouse -> game");
+		if ((coveredEdge || liveDropEdge || grabEdge) && h.context) {
+			ImGui::SetCurrentContext(h.context);
+			ImGui::ClearActiveID();
+		}
+		s_wasCovered = worldCovered;
+		s_wasLiveCursor = liveCursor;
+		s_wasGrab = cameraGrab;
+	}
 
 	// Fast closed / idle / recording exit: skip font loading, all 6 model fillers, ImGui NewFrame/
 	// Render, panel collection, and draw snapshot publishing whenever nothing draws this frame
@@ -761,7 +735,7 @@ void NativeUi_MainThreadFrame() {
 
 	PumpLanguage();
 	const float targetScale = Ui::ScaleFor((float)clientH, h.state.uiSize);
-	if (!h.scaleInit || clientH != h.lastClientH) {
+	if (!h.scaleInit || clientH != h.lastClientH || h.state.reducedMotion) {
 		h.shownScale = targetScale;
 		h.scaleInit = true;
 		h.lastClientH = clientH;
@@ -781,9 +755,9 @@ void NativeUi_MainThreadFrame() {
 	io.FontGlobalScale = Ui::GlobalFonts().TextScale();
 	Ui::SetFrameTime(dt);
 
-	// The camera holds the mouse (free cam steered with it), or in a private match the mouse aims the
-	// player (G): no pointer for the UI.
-	Ui::InputApply(io, !WindowInputHooks_MouseSteersCamera() && (!live || liveCursor));
+	// The camera holds the mouse (free cam steered with it or Reposition grab), or in a private
+	// match the mouse aims the player (G): no pointer for the UI.
+	Ui::InputApply(io, !WindowInputHooks_MouseSteersCamera() && !cameraGrab && (!live || liveCursor));
 
 	// Live always shows Config (its sections are the ones that work in a match); the workspace picked
 	// in a demo is kept for the next demo.
@@ -809,8 +783,8 @@ void NativeUi_MainThreadFrame() {
 	h.shell.Frame(h.model, h.actions, h.state);
 	if (const unsigned long long ms = GetTickCount64() - drawFrom; ms > 30)
 		MvmDebugLog_LinefAlways("nativeui.slow", "drawing the UI took %llu ms", ms);
-	if (demo && h.shell.Visible() && h.state.workspace == Ui::Workspace::Render && !h.model.render.jobActive) {
-		// Keep export guides off movie frames and out of unrelated workspaces.
+	if (demo && h.state.open && h.shell.Visible() && h.state.workspace == Ui::Workspace::Render && !h.model.render.jobActive) {
+		// Keep export guides off movie frames and out of unrelated workspaces (and closed-editor MovieHud).
 		const bool framedNow = h.shell.Visible() && h.shell.GameFramed();
 		const Ui::Rect gr = framedNow ? h.shell.GameRect() : Ui::Rect(0.0f, 0.0f, (float)clientW, (float)clientH);
 		RenderBlender_DrawAreaOverlay(ImGui::GetBackgroundDrawList(), gr.min.x, gr.min.y, gr.W(), gr.H());
@@ -824,8 +798,36 @@ void NativeUi_MainThreadFrame() {
 	CollectPanels(h.panels);
 	const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
 	// In a private match with the mouse on the player, the cards stay drawn but take nothing: every
-	// press, the wheel and Esc are the game's.
-	Ui::InputPublish(visible && (!live || liveCursor), io.WantTextInput, popup, h.panels, h.state.timelineKeys);
+	// press, the wheel and Esc are the game's. During CameraGrab (Reposition), keep visible=true so
+	// UiInput's grab branch finishes any pre-grab UI release, while suppressing wantText & keyScope.
+	// When only a closed-editor HUD pill (MovieHud) makes visible==true, stand down while the mouse
+	// actively steers the free cam so the hidden warped cursor never hits or flashes over the pill.
+	const bool uiOwnsCursor = h.state.open || popup || (demo && CameraPathRef().MenuOpen());
+	const bool uiInputVisible = visible && (!live || liveCursor)
+		&& (uiOwnsCursor || !WindowInputHooks_MouseSteersCamera());
+	const bool inputActive = uiInputVisible && !cameraGrab;
+	unsigned keyScope = Ui::KeyScope_None;
+	if (uiInputVisible && uiOwnsCursor)
+		keyScope |= Ui::KeyScope_UiCursor;
+	if (inputActive) {
+		if (uiOwnsCursor)
+			keyScope |= Ui::KeyScope_Escape;
+		if (h.state.open) {
+			if (!live) keyScope |= Ui::KeyScope_ShellSearch;
+			if (demo) keyScope |= Ui::KeyScope_GlobalUndo;
+			const int curWs = live ? (int)Ui::Workspace::Config : (int)h.state.workspace;
+			if (curWs >= 0 && curWs < Ui::kWorkspaceCount) {
+				const std::string& secKey = h.state.section[curWs];
+				if (secKey == "config.nodes" || secKey == "config.look" || secKey == "config.scene")
+					keyScope |= Ui::KeyScope_SectionEdit;
+			}
+		}
+		if (popup || (h.state.open && !live && h.state.search[0] != '\0'))
+			keyScope |= Ui::KeyScope_ArrowNav;
+	}
+	const int mouseCursor = inputActive ? (int)ImGui::GetMouseCursor() : (int)ImGuiMouseCursor_Arrow;
+	Ui::InputPublish(uiInputVisible, io.WantTextInput && !cameraGrab, popup, h.panels, h.state.timelineKeys,
+		keyScope, mouseCursor);
 	g_visible.store(visible);
 
 	Snapshot(ImGui::GetDrawData(), (float)clientW, (float)clientH);
@@ -1093,7 +1095,7 @@ void NativeUi_SetLiveCursor(bool ui) {
 	MvmDebugLog_LinefAlways("nativeui", "private match: mouse %s", ui ? "ui" : "game");
 }
 
-bool NativeUi_WantsKeyboard() { return Ui::InputStatus().wantText; }
+bool NativeUi_WantsKeyboard() { return Ui::InputWantsText(); }
 
 // ----------------------------------------------------------------------------------- render thread
 

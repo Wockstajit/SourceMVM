@@ -108,17 +108,19 @@ struct Fixture {
                                      &device, nullptr, &context)))
             return false;
         HMODULE module = EnvironmentShaderCompiler();
-        auto compile = module ? reinterpret_cast<pD3DCompile>(GetProcAddress(module, "D3DCompile")) : nullptr;
         using Reflect = HRESULT(WINAPI*)(LPCVOID, SIZE_T, REFIID, void**);
         auto reflect = module ? reinterpret_cast<Reflect>(GetProcAddress(module, "D3DReflect")) : nullptr;
-        if (!compile || !reflect) return false;
-        const std::string source = EnvironmentShaderSource() + kEntry;
+        if (!reflect) return false;
+        const std::string fullSource = EnvironmentShaderSource() + kEntry;
+        const std::string reachSource = ShaderReachText(ParseShaderReach(fullSource), "DepthReadTestCS");
+        const std::string& source = reachSource.empty() ? fullSource : reachSource;
         ComPtr<ID3DBlob> code, errors;
         auto build = [&](const std::string& text, const D3D_SHADER_MACRO* macros, const char* entry, const char* profile) {
             code.Reset();
             errors.Reset();
-            const bool ok = SUCCEEDED(CompileOnDeepStack(compile, text.data(), text.size(), "DepthReadTest", macros, entry,
-                                                         profile, D3DCOMPILE_OPTIMIZATION_LEVEL1, &code, &errors));
+            const bool ok = SUCCEEDED(CompileEnvironmentShader(text.data(), text.size(), "DepthReadTest", macros, entry,
+                                                               profile, D3DCOMPILE_OPTIMIZATION_LEVEL1, &code, &errors)) &&
+                            code;
             if (!ok && errors) std::printf("%s\n", static_cast<const char*>(errors->GetBufferPointer()));
             return ok;
         };

@@ -8,6 +8,8 @@ namespace advancedfx { class ICommandArgs; }
 
 namespace Filmmaker {
 
+class JsonBuilder;
+
 // PROPS: real CS2 models (trees, plants, props) placed into the scene as client-side entities,
 // drawn, lit and shadowed by the engine itself -- they need no Environment pass. Placed props
 // belong to the map and are saved per map; they respawn when that map loads and whenever a demo
@@ -19,6 +21,17 @@ float Props_WindStrength();
 void Props_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd);
 // `,"props":{...}` for the Config panel state: the catalog search page and the placed props.
 void Props_AppendStateJson(std::ostringstream& out);
+// The agent bridge (AgentCommand.cpp) reads the catalog without changing the editor's own search.
+void Props_AgentSearch(JsonBuilder& out, const std::string& query, int limit, bool foliage);
+void Props_AgentList(JsonBuilder& out, int offset, int limit);
+// The agent's map preflight checked a sphere of `clearance` about `position`; the placement is kept
+// only when the model's bounds fit inside it. With groundSnap the prop's bottom rests on the floor
+// under `position`, and its horizontal radius and half-height must fit. Throws std::runtime_error.
+int Props_AgentPlace(const std::string& map, const std::string& model, const float position[3],
+                     const float angles[3], float scale, float clearance, int existingId,
+                     bool groundSnap = false, float outPosition[3] = nullptr);
+void Props_AgentRemove(const std::string& map, int id);
+std::string Props_AgentUndo(const std::string& map);
 // Placing or dragging in the view: Esc cancels it (any thread).
 bool Props_EditorBusy();
 // Drops an unfinished placement and puts a dragged prop back. Main thread.

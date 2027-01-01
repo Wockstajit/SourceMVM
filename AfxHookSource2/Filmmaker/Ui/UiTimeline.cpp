@@ -42,8 +42,99 @@ int g_lastPrimaryTick = INT_MIN;
 std::vector<int> g_scratch;    // SelectedKeys' reusable buffer
 std::vector<int> g_awaited;    // keys about to exist (a paste): selected as they turn up
 double g_awaitUntil = 0.0;
+int g_hoveredRow = -1;         // cross-column row hover (this frame)
+int g_prevHoveredRow = -1;     // cross-column row hover (previous frame, read by TrackColumn)
+int g_pendingPlaceTick = -1;   // async PlaceCameraKey target (-1 none)
+int g_roundAim = -1;           // pending round-step target tick (-1 none)
+double g_roundAimAt = 0.0;
+int g_jumpFrames = 0;          // Frame counter for clock click-to-jump FieldPopup
 
 double TickRate(const DemoModel& d) { return d.tickRate > 1.0 ? d.tickRate : 64.0; }
+
+bool ParseTickOrTime(const DemoModel& d, const std::string& raw, double& outTick) {
+	const char* p = raw.c_str();
+	while (*p == ' ' || *p == '\t') ++p;
+	if (!*p) return false;
+	const char* colon = std::strchr(p, ':');
+	double tick = 0.0;
+	if (colon) {
+		char* endM = nullptr;
+		const long mins = std::strtol(p, &endM, 10);
+		if (endM != colon || mins < 0) return false;
+		char* endS = nullptr;
+		const double secs = std::strtod(colon + 1, &endS);
+		if (endS == colon + 1 || secs < 0.0) return false;
+		tick = (double)d.firstTick + ((double)mins * 60.0 + secs) * TickRate(d);
+	} else {
+		char* end = nullptr;
+		const double v = std::strtod(p, &end);
+		if (end == p || v < 0.0) return false;
+		while (*end == ' ' || *end == '\t') ++end;
+		if (*end == 's' || *end == 'S') tick = (double)d.firstTick + v * TickRate(d);
+		else tick = v;
+	}
+	if (d.lastTick > d.firstTick) tick = std::clamp(tick, (double)d.firstTick, (double)d.lastTick);
+	else tick = std::max(0.0, tick);
+	outTick = tick;
+	return true;
+}
+
+void DrawSeekingBar(ImDrawList* dl, const Rect& r, ImU32 col) {
+	const float y1 = r.max.y - S(1.0f), y0 = y1 - S(2.0f);
+	if (CurrentScope().reducedMotion) {
+		dl->AddRectFilled(ImVec2(r.min.x, y0), ImVec2(r.max.x, y1), Fade(col, 0.72f), S(1.0f));
+		return;
+	}
+	const float phase = (float)std::fmod(ImGui::GetTime() * 1.15, 1.0);
+	const float barW = std::max(S(18.0f), r.W() * 0.36f);
+	const float x0 = r.min.x - barW + (r.W() + barW) * phase;
+	dl->PushClipRect(ImVec2(r.min.x, y0 - 1.0f), ImVec2(r.max.x, y1 + 1.0f), true);
+	dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + barW, y1), Fade(col, 0.85f), S(1.0f));
+	dl->PopClipRect();
+}
+
+bool StepRepeatButton(const char* id, const Rect& r, const char* label, bool enabled, const char* tooltip) {
+	const ImGuiID iid = ImGui::GetID(id);
+	bool hov = false, held = false;
+	bool fire = false;
+	if (ImGui::ItemAdd(ImRect(r.min, r.max), iid) && enabled) {
+		ImGui::ButtonBehavior(ImRect(r.min, r.max), iid, &hov, &held, ImGuiButtonFlags_PressedOnClick);
+		static ImGuiID s_repId = 0;
+		static double s_nextAt = 0.0;
+		if (ImGui::IsItemActivated()) {
+			fire = true;
+			s_repId = iid;
+			s_nextAt = ImGui::GetTime() + 0.35;
+		} else if (held && s_repId == iid && ImGui::GetTime() >= s_nextAt) {
+			fire = true;
+			s_nextAt = ImGui::GetTime() + 0.10;
+		} else if (!held && s_repId == iid) {
+			s_repId = 0;
+		}
+	}
+	const Surface& s = Surf();
+	const float rad = S(s.controlRadius);
+	if (hov && enabled) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+	if (held && enabled) DL()->AddRectFilled(r.min, r.max, Mix(s.control, Ink::OnFill, 0.14f), rad);
+	else if (hov && enabled) DL()->AddRectFilled(r.min, r.max, s.controlHover, rad);
+	DL()->AddRect(r.min, r.max, enabled ? s.controlLine : Fade(s.controlLine, 0.45f), rad, 0, 1.0f);
+	TextIn(DL(), FontRole::SmallStrong, r, enabled ? Ink::Body : Fade(Ink::Body, 0.40f), label, 0.5f);
+	if (tooltip && hov) Tooltip(tooltip);
+	return fire;
+}
+
+bool HasAnyKey(const PanelCtx& c) {
+	if (!c.m.path.keys.empty()) return true;
+	for (const SceneKeysModel::Property& p : c.m.sceneKeys.props)
+		if (p.on && !p.keys.empty()) return true;
+	return false;
+}
+
+bool HasAnyKill(const DemoModel& d) {
+	for (const DemoModel::Event& e : d.events)
+		if (e.kind == DemoModel::EventKind::Kill || e.kind == DemoModel::EventKind::Headshot) return true;
+	return false;
+}
 
 bool HasTick(int tick) { return std::binary_search(g_selTicks.begin(), g_selTicks.end(), tick); }
 void AddTick(int tick) {
@@ -95,10 +186,14 @@ View LoadView(PanelCtx& c, float x0, float x1) {
 	v.x1 = x1;
 	float& a = c.Value("tl.t0", -1.0f);
 	float& b = c.Value("tl.t1", -1.0f);
-	// A new demo starts on its current round.
+	// A new demo starts on its current round (and unloading resets so reloading the same demo re-frames).
 	static int s_first = INT_MIN, s_last = INT_MIN;
 	const DemoModel& d = c.m.demo;
-	if (d.loaded && (s_first != d.firstTick || s_last != d.lastTick)) {
+	if (!d.loaded) {
+		s_first = s_last = INT_MIN;
+		g_roundAim = -1;
+		g_pendingPlaceTick = -1;
+	} else if (s_first != d.firstTick || s_last != d.lastTick) {
 		if (s_last != INT_MIN) a = b = -1.0f;
 		s_first = d.firstTick;
 		s_last = d.lastTick;
@@ -363,6 +458,7 @@ int GraphSelCount(const PanelCtx& c) { return GraphDomain(c) ? c.m.timeline.grap
 
 void Scrub(PanelCtx& c, double tick) {
 	tick = std::max(0.0, tick);
+	g_roundAim = -1;
 	Gesture& g = g_gesture;
 	if (g.type == Gesture::Scrub) {
 		g.tick = tick;
@@ -374,6 +470,7 @@ void Scrub(PanelCtx& c, double tick) {
 }
 
 void SeekTo(PanelCtx& c, double tick) {
+	g_roundAim = -1;
 	const int t = (int)std::max(0.0, std::round(tick));
 	if (c.m.path.playing) {
 		// A click while the camera path plays carries on from there (the camera timeline's playfrom).
@@ -387,6 +484,7 @@ void SeekTo(PanelCtx& c, double tick) {
 }
 
 void TogglePlay(PanelCtx& c) {
+	g_roundAim = -1;
 	// Space and the play button play the DEMO; a camera path that is playing pauses.
 	if (c.m.path.playing) c.act.Run("mirv_filmmaker camtl pause");
 	else c.act.Run(c.m.demo.paused ? "demo_resume" : "demo_pause");
@@ -410,6 +508,40 @@ void JumpKey(PanelCtx& c, int dir, bool marks) {
 	if (found) SeekTo(c, best);
 }
 
+void JumpKill(PanelCtx& c, int dir) {
+	const DemoModel& d = c.m.demo;
+	if (!d.loaded || dir == 0) return;
+	const double ph = PlayheadTick(c);
+	auto findKill = [&](bool watchedOnly, double& out) {
+		double best = dir < 0 ? -1e300 : 1e300;
+		bool found = false;
+		for (const DemoModel::Event& e : d.events) {
+			if (e.kind != DemoModel::EventKind::Kill && e.kind != DemoModel::EventKind::Headshot) continue;
+			if (watchedOnly && d.WatchedRole(e) == 0) continue;
+			const double t = (double)e.tick;
+			if (dir < 0 ? (t < ph - 0.5 && t > best) : (t > ph + 0.5 && t < best)) { best = t; found = true; }
+		}
+		if (found) out = best;
+		return found;
+	};
+	double target = 0.0;
+	if (findKill(true, target) || findKill(false, target)) SeekTo(c, target);
+}
+
+int& HoveredRow() { return g_hoveredRow; }
+void SetPendingPlaceTick(int tick) { g_pendingPlaceTick = tick; }
+int PendingPlaceTick() { return g_pendingPlaceTick; }
+
+bool EdgeScrollView(const PanelCtx& c, View& v, float mx) {
+	const float over = mx > v.x1 ? mx - v.x1 : (mx < v.x0 ? mx - v.x0 : 0.0f);
+	if (over == 0.0f) return false;
+	const double dtScale = std::clamp((double)ImGui::GetIO().DeltaTime, 0.0, 0.05) * 60.0;
+	const double step = (over > 0.0f ? 1.0 : -1.0) * v.Span()
+		* std::min(0.012, std::fabs((double)over) * 0.00012) * 0.6 * dtScale;
+	PanBy(c, v, step);
+	return true;
+}
+
 bool PlainKeyFree(const PanelCtx& c, ImGuiKey key) {
 	const std::vector<int>& taken = c.m.hud.movie.directorKeys;
 	return std::find(taken.begin(), taken.end(), (int)key) == taken.end();
@@ -419,8 +551,19 @@ void SetRange(PanelCtx& c, bool in, int tick) {
 	const TimelineModel& tl = c.m.timeline;
 	double d0, d1;
 	Domain(c, d0, d1);
-	if (in) c.act.Run("mirv_filmmaker render range custom %d %d", tick, tl.renderRange && tl.renderOut > tick ? tl.renderOut : std::max(tick + 1, (int)d1));
-	else c.act.Run("mirv_filmmaker render range custom %d %d", tl.renderRange && tl.renderIn <= tick ? tl.renderIn : std::min((int)d0, tick), tick + 1); // Out is the tick after the last
+	const int lo = (int)std::floor(d0), hi = std::max(lo + 1, (int)std::ceil(d1));
+	const int defSpan = std::max(64, (int)std::lround(5.0 * TickRate(c.m.demo)));
+	if (in) {
+		const int outTick = (tl.renderRange && tl.renderOut > tick)
+			? tl.renderOut
+			: std::min(hi, std::max(tick + 1, tick + defSpan));
+		c.act.Run("mirv_filmmaker render range custom %d %d", tick, std::max(tick + 1, outTick));
+	} else {
+		const int inTick = (tl.renderRange && tl.renderIn <= tick)
+			? tl.renderIn
+			: std::max(lo, std::min(tick, tick + 1 - defSpan));
+		c.act.Run("mirv_filmmaker render range custom %d %d", std::min(inTick, tick), tick + 1); // Out is the tick after the last
+	}
 }
 
 void SelectRow(PanelCtx& c, int row) {
@@ -683,21 +826,22 @@ bool ToggleButton(const char* id, const Rect& r, const char* label, bool on, con
 	const Surface& s = Surf();
 	const Accent& a = Acc();
 	const float rad = S(s.controlRadius);
+	if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 	ImU32 fill = on ? a.tint : (hovered ? s.controlHover : 0);
-	if (held) fill = Mix(fill ? fill : s.control, IM_COL32(0, 0, 0, 255), 0.12f);
+	if (held) fill = Mix(fill ? fill : s.control, Ink::OnFill, 0.14f);
 	if (fill) DL()->AddRectFilled(r.min, r.max, fill, rad);
-	DL()->AddRect(r.min, r.max, on ? Fade(a.base, 0.55f) : s.controlLine, rad, 0, 1.0f);
-	TextIn(DL(), FontRole::SmallStrong, r, on ? a.base : Ink::Body, label, 0.5f);
+	DL()->AddRect(r.min, r.max, on ? AccentLine(a) : s.controlLine, rad, 0, 1.0f);
+	TextIn(DL(), FontRole::SmallStrong, r, on ? Ink::Strong : Ink::Body, label, 0.5f);
 	if (tooltip && hovered) Tooltip(tooltip);
 	return pressed;
 }
 
-float StepPickerWidth(const char* label) { return std::ceil(TextSize(FontRole::SmallStrong, label).x + S(52.0f)); }
+float StepPickerWidth(const char* label) { return std::ceil(TextSize(FontRole::SmallStrong, label).x + S(56.0f)); }
 
 int StepPicker(const char* id, const Rect& r, const char* label, bool enabled) {
 	const Surface& s = Surf();
 	const float rad = S(s.controlRadius);
-	const float aw = S(22.0f);
+	const float aw = S(24.0f);
 	ImGui::PushID(id);
 	const Rect left(r.min.x, r.min.y, r.min.x + aw, r.max.y);
 	const Rect mid(r.min.x + aw, r.min.y, r.max.x - aw, r.max.y);
@@ -707,14 +851,15 @@ int StepPicker(const char* id, const Rect& r, const char* label, bool enabled) {
 	const bool pm = Press("m", mid, &hm, &hdm, enabled);
 	const bool pr = Press("r", right, &hr, &hdr, enabled);
 	ImGui::PopID();
+	if (enabled && (hl || hm || hr)) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 	const ImU32 wash = s.controlHover;
 	if (hl) DL()->AddRectFilled(left.min, left.max, wash, rad, ImDrawFlags_RoundCornersLeft);
 	if (hm) DL()->AddRectFilled(mid.min, mid.max, wash, 0.0f);
 	if (hr) DL()->AddRectFilled(right.min, right.max, wash, rad, ImDrawFlags_RoundCornersRight);
 	DL()->AddRect(r.min, r.max, s.controlLine, rad, 0, 1.0f);
 	const ImU32 ink = enabled ? Ink::Body : Fade(Ink::Body, 0.45f);
-	DrawIcon(DL(), Icon::ChevronLeft, left.Center(), S(13.0f), enabled ? Ink::Soft : Fade(Ink::Soft, 0.45f), 2.4f);
-	DrawIcon(DL(), Icon::ChevronRight, right.Center(), S(13.0f), enabled ? Ink::Soft : Fade(Ink::Soft, 0.45f), 2.4f);
+	DrawIcon(DL(), Icon::ChevronLeft, left.Center(), S(13.0f), enabled ? Ink::Soft : Fade(Ink::Soft, 0.45f), 2.2f);
+	DrawIcon(DL(), Icon::ChevronRight, right.Center(), S(13.0f), enabled ? Ink::Soft : Fade(Ink::Soft, 0.45f), 2.2f);
 	TextIn(DL(), FontRole::SmallStrong, mid, ink, label, 0.5f);
 	if (pl) return -1;
 	if (pr) return 1;
@@ -729,11 +874,12 @@ bool MenuButton(const char* id, const Rect& r, const char* label, bool enabled) 
 	const bool pressed = Press(id, r, &hovered, &held, enabled);
 	const Surface& s = Surf();
 	const float rad = S(s.controlRadius);
+	if (enabled && hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 	if (hovered) DL()->AddRectFilled(r.min, r.max, s.controlHover, rad);
 	DL()->AddRect(r.min, r.max, s.controlLine, rad, 0, 1.0f);
 	const ImU32 ink = enabled ? Ink::Body : Fade(Ink::Body, 0.45f);
 	TextIn(DL(), FontRole::SmallStrong, Rect(r.min.x + S(10.0f), r.min.y, r.max.x - S(20.0f), r.max.y), ink, label, 0.0f);
-	DrawIcon(DL(), Icon::ChevronDown, ImVec2(r.max.x - S(13.0f), r.Center().y), S(11.0f), Ink::Faint, 2.4f);
+	DrawIcon(DL(), Icon::ChevronDown, ImVec2(r.max.x - S(13.0f), r.Center().y), S(11.0f), Ink::Muted, 2.2f);
 	return pressed;
 }
 
@@ -793,11 +939,12 @@ bool BeginMenu(ImGuiID id, const MenuItem* items, int n, float w, int* clicked, 
 		return false;
 	}
 	const Surface& s = Surf();
-	const bool vf = CurrentScope().layout == Layout::Viewfinder;
+	const float prRad = S(s.popupRadius);
 	const Rect pr(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + w, ImGui::GetWindowPos().y + h));
-	Shadow(DL(), pr, S(8.0f), S(14.0f), IM_COL32(0, 0, 0, 0x80));
-	DL()->AddRectFilled(pr.min, pr.max, vf ? Rgb(0x14171c, 0xf5) : Rgb(0x1a1d22), S(vf ? 8.0f : s.controlRadius));
-	DL()->AddRect(pr.min, pr.max, s.panelLine, S(vf ? 8.0f : s.controlRadius), 0, 1.0f);
+	Shadow(DL(), pr, prRad, S(14.0f), Fade(Ink::OnFill, 0.55f));
+	DL()->AddRectFilled(pr.min, pr.max, s.popup, prRad);
+	DL()->AddRect(pr.min, pr.max, s.panelLine, prRad, 0, 1.0f);
+	DL()->AddLine(ImVec2(pr.min.x + prRad, pr.min.y + 0.5f), ImVec2(pr.max.x - prRad, pr.min.y + 0.5f), s.topRim, 1.0f);
 	const Rect inner = pr.Inset(0.0f, S(4.0f));
 	const bool scrolls = contentH > inner.H() + 0.5f;
 	const float scroll = scrolls ? BeginScroll("menu", inner) : 0.0f;
@@ -828,7 +975,7 @@ bool BeginMenu(ImGuiID id, const MenuItem* items, int n, float w, int* clicked, 
 			const bool pressed = Press("it", row, &hov, &held, it.enabled);
 			ImGui::PopID();
 			const bool hot = hov && it.enabled;
-			if (hot) DL()->AddRectFilled(row.min, row.max, it.danger ? Rgb(0xff6b6b, 0x24) : s.controlHover, S(4.0f));
+			if (hot) DL()->AddRectFilled(row.min, row.max, it.danger ? Ink::DangerTint : s.controlHover, S(4.0f));
 			if (it.check) DrawIcon(DL(), Icon::Check, ImVec2(row.min.x + S(13.0f), row.Center().y), S(14.0f), Acc().base, 2.4f);
 			ImU32 ink = it.color ? it.color : (it.danger ? Ink::Danger : (it.check ? Ink::Strong : Ink::Body));
 			if (!it.enabled) ink = Fade(ink, 0.4f);
@@ -893,12 +1040,12 @@ using namespace Tl;
 
 namespace {
 
-constexpr float kTransportH = 42.0f;
+constexpr float kTransportH = 44.0f;
 constexpr float kSlimTransportH = 50.0f;
-constexpr float kHeaderH = 24.0f;
+constexpr float kHeaderH = 28.0f;
 constexpr float kStripH = 30.0f;
 constexpr float kFooterH = 24.0f;
-constexpr float kTracksW = 320.0f;
+constexpr float kTracksW = 336.0f;
 
 // What CS2's demo view shows, as the picker names it (DemoModel::View order).
 const char* ViewLabel(DemoModel::View v) {
@@ -947,7 +1094,7 @@ float PlayerPickerWidth(const DemoModel& d, bool slim, const char* current) {
 	for (const std::string& n : d.players) names = std::max(names, TextSize(FontRole::SmallStrong, n.c_str()).x);
 	names = std::min(names, PlayerNameCap(slim));
 	const float prefix = slim ? 0.0f : TextSize(FontRole::SmallStrong, TF("Player: {0}", "")).x;
-	return std::max({ StepPickerWidth(current), StepPickerWidth(T("No player")), std::ceil(prefix + names + S(52.0f)) });
+	return std::max({ StepPickerWidth(current), StepPickerWidth(T("No player")), std::ceil(prefix + names + S(56.0f)) });
 }
 
 float ViewPickerWidth() {
@@ -978,35 +1125,70 @@ float Pickers(PanelCtx& c, float x, float cy, bool slim, float h, float dialW, b
 	if (measureOnly) return total;
 	const float y0 = cy - h * 0.5f, y1 = cy + h * 0.5f;
 
-	const int rs = StepPicker("round", Rect(x, y0, x + w0, y1), roundLabel, d.loaded && !d.rounds.empty());
+	const Rect roundRect(x, y0, x + w0, y1);
+	const int rs = StepPicker("round", roundRect, roundLabel, d.loaded && !d.rounds.empty());
 	// A seek takes a moment to land. A second press before it has counted from the old tick and asked
 	// for the same round again, so ◀ ▶ "did nothing". Until the demo reaches the round last asked for
 	// (or 3 s pass), the next step counts from that round.
-	static int s_roundAim = -1;
-	static double s_roundAimAt = 0.0;
-	if (s_roundAim >= 0 && (std::abs(d.tick - s_roundAim) <= 2 || ImGui::GetTime() - s_roundAimAt > 3.0)) s_roundAim = -1;
+	if (g_roundAim >= 0 && (std::abs(d.tick - g_roundAim) <= 2 || ImGui::GetTime() - g_roundAimAt > 3.0)) g_roundAim = -1;
+	if (g_roundAim >= 0) DrawSeekingBar(DL(), roundRect, Acc().base);
 	if (rs == -1 || rs == 1) {
-		const int from = s_roundAim >= 0 ? s_roundAim : (int)ph;
+		const int from = g_roundAim >= 0 ? g_roundAim : (int)ph;
 		if (const DemoModel::Round* to = RoundStep(d, from, rs)) {
-			SeekTo(c, to->startTick);
-			s_roundAim = to->startTick;
-			s_roundAimAt = ImGui::GetTime();
+			const int target = to->startTick;
+			SeekTo(c, target);
+			g_roundAim = target;
+			g_roundAimAt = ImGui::GetTime();
 		}
 	} else if (rs == 2) OpenMenuAt(MenuId("tl.rounds"), ImVec2(x, y1 + S(4.0f)));
 	{
 		static std::vector<std::string> labels;
-		static std::vector<const char*> ptrs;
+		static std::vector<std::string> hints;
+		static std::vector<MenuItem> items;
 		if (ImGui::IsPopupOpen(MenuId("tl.rounds"), ImGuiPopupFlags_None)) {
 			labels.clear();
-			ptrs.clear();
-			int cur = -1;
+			hints.clear();
+			items.clear();
+			labels.reserve(d.rounds.size());
+			hints.reserve(d.rounds.size());
+			items.reserve(d.rounds.size());
 			for (size_t i = 0; i < d.rounds.size(); ++i) {
-				labels.push_back(std::string(TF("Round {0}", d.rounds[i].number)) + "  \xC2\xB7  " + TimeText(d, d.rounds[i].startTick, false));
-				if (r && d.rounds[i].number == r->number) cur = (int)i;
+				const DemoModel::Round& rd = d.rounds[i];
+				int watchedKills = 0, totalKills = 0;
+				for (const DemoModel::Event& e : d.events) {
+					if ((e.kind != DemoModel::EventKind::Kill && e.kind != DemoModel::EventKind::Headshot)
+						|| e.tick < rd.startTick || e.tick > rd.endTick) continue;
+					++totalKills;
+					if (d.WatchedRole(e) > 0) ++watchedKills;
+				}
+				labels.push_back(TF("Round {0}", rd.number));
+				if (watchedKills > 0)
+					hints.push_back(std::string(TimeText(d, rd.startTick, false)) + "  \xC2\xB7  "
+						+ std::to_string(watchedKills) + " " + (watchedKills == 1 ? T("Kill") : T("Kills")));
+				else if (totalKills > 0)
+					hints.push_back(std::string(TimeText(d, rd.startTick, false)) + "  \xC2\xB7  " + std::to_string(totalKills));
+				else
+					hints.push_back(TimeText(d, rd.startTick, false));
 			}
-			for (const std::string& s : labels) ptrs.push_back(s.c_str());
-			const int pick = ListMenu(MenuId("tl.rounds"), ptrs.data(), (int)ptrs.size(), cur, w0);
-			if (pick >= 0) SeekTo(c, d.rounds[(size_t)pick].startTick);
+			for (size_t i = 0; i < d.rounds.size(); ++i) {
+				const DemoModel::Round& rd = d.rounds[i];
+				MenuItem it;
+				it.label = labels[i].c_str();
+				it.hint = hints[i].c_str();
+				it.check = (r && rd.number == r->number);
+				it.id = (int)i;
+				if (g_roundAim == rd.startTick) it.color = Acc().base;
+				items.push_back(it);
+			}
+			const float mw = MenuWidth(items, std::max(w0, S(188.0f)));
+			int pick = -1;
+			if (BeginMenu(MenuId("tl.rounds"), items.data(), (int)items.size(), mw, &pick)) EndMenu();
+			if (pick >= 0 && pick < (int)d.rounds.size()) {
+				const int target = d.rounds[(size_t)pick].startTick;
+				SeekTo(c, target);
+				g_roundAim = target;
+				g_roundAimAt = ImGui::GetTime();
+			}
 		}
 	}
 	x += w0 + gap;
@@ -1016,7 +1198,7 @@ float Pickers(PanelCtx& c, float x, float cy, bool slim, float h, float dialW, b
 	else if (ps == 1) c.act.Run("spec_next");
 	else if (ps == 2) OpenMenuAt(MenuId("tl.players"), ImVec2(x, y1 + S(4.0f)));
 	if (ImGui::IsPopupOpen(MenuId("tl.players"), ImGuiPopupFlags_None)) {
-		// Color-code by team (CT blue, T amber), group CT then T, and gray out dead players.
+		// Color-code by team (CT blue, T amber), group CT then T, and dim dead players with text hint.
 		static std::vector<MenuItem> items;
 		items.clear();
 		float menuW = w1;
@@ -1039,8 +1221,8 @@ float Pickers(PanelCtx& c, float x, float cy, bool slim, float h, float dialW, b
 				it.label = name;
 				it.check = d.spectated == name;
 				it.id = (int)i;
-				const ImU32 teamCol = team == 3 ? Rgb(0x7cc4fa) : (team == 2 ? Rgb(0xf2be5c) : Ink::Body);
-				it.color = alive ? teamCol : Rgb(0x747b86);
+				const ImU32 teamCol = team == 3 ? Tone::TeamCt : (team == 2 ? Tone::TeamT : Ink::Body);
+				it.color = alive ? teamCol : Fade(teamCol, 0.58f);
 				if (!alive) it.hint = T("dead");
 				items.push_back(it);
 				menuW = std::max(menuW, TextSize(FontRole::Body, name).x + S(alive ? 48.0f : 86.0f));
@@ -1097,6 +1279,15 @@ void SnapCustom(PanelCtx& c, ImVec2 at) {
 	if (n > 0) c.act.Run("mirv_filmmaker settings ui editor.graph.snap %d", std::min(n, 100000));
 }
 
+// Clock click-to-jump: accepts raw tick (e.g. "43200") or m:ss[.hh] time (e.g. "2:15.5").
+void ClockJumpPopup(PanelCtx& c, ImVec2 at) {
+	std::string typed;
+	if (!FieldPopup(MenuId("tl.jumptick"), at, T("Tick / Time"),
+			Fmt("%d", (int)std::lround(PlayheadTick(c))), false, g_jumpFrames, typed)) return;
+	double tick = 0.0;
+	if (ParseTickOrTime(c.m.demo, typed, tick)) SeekTo(c, tick);
+}
+
 void DockTransport(PanelCtx& c, const Rect& r, View& v, TimelineMode mode) {
 	const DemoModel& d = c.m.demo;
 	const TimelineModel& tl = c.m.timeline;
@@ -1104,17 +1295,45 @@ void DockTransport(PanelCtx& c, const Rect& r, View& v, TimelineMode mode) {
 	const float bh = S(28.0f);
 	const float y0 = cy - bh * 0.5f, y1 = cy + bh * 0.5f;
 	const float gap = S(8.0f);
+	const double ph = PlayheadTick(c);
+	const double longest = std::max({ (double)d.lastTick, ph, d.lastTick > 0 ? 0.0 : 99999.0 });
+	const bool seeking = tl.seekInFlight || g_roundAim >= 0;
+	const bool snapOn = !(tl.snap == "off" || tl.snap.empty() || tl.snap == "0");
 
-	// The right cluster first: Keyframes | Graph, Snap, Cache, + Cue, Fit (and the card's button).
+	// Measure right cluster variants: full tools vs Priority+ "More" overflow so Pickers + SpeedDial
+	// never silently disappear on narrow Studio (720p / 150% scale) or Viewfinder Expanded (900px) cards.
 	const char* views[] = { T("Keyframes"), T("Graph") };
-	const char* snapLabel = tl.snap == "off" || tl.snap.empty() || tl.snap == "0" ? T("Snap")
+	const char* snapLabel = !snapOn ? T("Snap")
 		: (tl.snap == "auto" ? T("Snap \xC2\xB7 Auto") : TF("Snap \xC2\xB7 {0}", tl.snap.c_str()));
-	const float segW = std::max(S(170.0f), TextSize(FontRole::SmallStrong, views[0]).x + TextSize(FontRole::SmallStrong, views[1]).x + S(48.0f));
+	const float segW = std::max(S(168.0f), TextSize(FontRole::SmallStrong, views[0]).x + TextSize(FontRole::SmallStrong, views[1]).x + S(44.0f));
 	const float snapW = ButtonWidth(snapLabel), cacheW = ButtonWidth(T("Cache")), cueW = ButtonWidth(T("+ Cue")), fitW = ButtonWidth(T("Fit"));
 	const float loopW = ButtonWidth(T("Loop"));
+	const float moreW = MenuButtonWidth(T("More"));
 	const float expW = mode == TimelineMode::Expanded ? ExpandWidth() + S(6.0f) : 0.0f;
-	const float rightW = segW + snapW + cacheW + loopW + cueW + fitW + S(6.0f) * 5.0f + S(10.0f) + expW;
+	const float rightFullW = segW + snapW + cacheW + loopW + cueW + fitW + S(6.0f) * 4.0f + S(12.0f) + expW;
+	const float rightCompactW = segW + moreW + fitW + S(6.0f) + S(12.0f) + expW;
 
+	const float ib = S(28.0f);
+	const float playW = S(34.0f);
+	const float stepGap = S(3.0f);
+	const float playMoat = S(8.0f);
+	const float fullTransportW = (ib + stepGap) * 6.0f - stepGap * 2.0f + playW + playMoat * 2.0f;
+	const float clockW = TextSize(FontRole::Clock, TimeText(d, longest, true)).x;
+	const float restW = TextSize(FontRole::NumSmall,
+		Fmt("/ %s \xC2\xB7 %s", TimeText(d, d.lastTick, false), TF("tick {0}", (int)std::lround(longest)))).x;
+	const float dialMin = SpeedDialMinWidth(), dialMax = std::max(dialMin, S(220.0f));
+	const float pickersFullOtherW = Pickers(c, 0.0f, cy, false, bh, 0.0f, true);
+	const float pickersSlimOtherW = Pickers(c, 0.0f, cy, true, bh, 0.0f, true);
+	const float rowInnerW = r.W() - S(24.0f);
+
+	// Progressive Priority+ tiers: fold secondary tools first, then slim pickers & readout, then steps.
+	const float needFull = fullTransportW + S(14.0f) + clockW + S(6.0f) + restW + S(20.0f)
+		+ pickersFullOtherW + S(6.0f) + dialMin + gap + rightFullW;
+	const bool compactTools = needFull > rowInnerW;
+	const float rightUsedW = compactTools ? rightCompactW : rightFullW;
+	const float rightX = r.max.x - S(12.0f) - rightUsedW;
+
+	// ---- Right cluster: Mode switch (Keyframes | Graph), Tools (inline or More ▾), Fit, Expand
 	float x = r.max.x - S(12.0f);
 	if (mode == TimelineMode::Expanded) {
 		x -= ExpandWidth();
@@ -1124,25 +1343,86 @@ void DockTransport(PanelCtx& c, const Rect& r, View& v, TimelineMode mode) {
 	x -= fitW;
 	if (Button("fit", Rect(x, y0, x + fitW, y1), T("Fit"), ButtonKind::Quiet)) Fit(c, v);
 	Tooltip(T("Fit the selected keys, else the selected layer or row; press again for every key"));
-	x -= S(6.0f) + cueW;
-	if (Button("cue", Rect(x, y0, x + cueW, y1), T("+ Cue"), ButtonKind::Plain, d.loaded))
-		AddCue(c, (int)std::lround(PlayheadTick(c)));
-	Tooltip(T("Puts a marker on the ruler at the playhead so you can find this moment again. Click a marker to jump to it; right-click it to remove it"));
-	// The playback loop (the old dock's green loop button and flags): a review region, not the render
-	// range. The menu turns it on and off and sets its ends; the green line under the ruler shows it.
-	x -= S(6.0f) + loopW;
-	const float loopX = x;
-	if (ToggleButton("loop", Rect(x, y0, x + loopW, y1), T("Loop"), tl.loopOn,
-			tl.loopReady ? TF("Plays ticks {0} to {1} over and over", tl.loopIn, tl.loopOut)
-				: T("Plays one stretch of the demo over and over. Set where it starts and ends here")))
-		OpenMenuAt(MenuId("tl.loop"), ImVec2(loopX, y1 + S(4.0f)));
+
+	float snapX = x, loopX = x;
+	const ImVec2 moreAt(x - S(6.0f) - moreW, y1 + S(4.0f));
+	if (compactTools) {
+		x -= S(6.0f) + moreW;
+		const Rect moreR(x, y0, x + moreW, y1);
+		if (MenuButton("moretools", moreR, T("More"), true)) OpenMenuAt(MenuId("tl.moretools"), ImVec2(x, y1 + S(4.0f)));
+		if (tl.loopOn || tl.scrubCache || snapOn) {
+			const ImU32 dotCol = tl.loopOn ? kLoopGreen : (tl.scrubCacheHit ? Ink::Ok : Acc().base);
+			DL()->AddCircleFilled(ImVec2(moreR.max.x - S(6.0f), moreR.min.y + S(6.0f)), S(2.5f), dotCol);
+		}
+		snapX = loopX = x;
+		if (ImGui::IsPopupOpen(MenuId("tl.moretools"), ImGuiPopupFlags_None)) {
+			MenuItem items[4];
+			items[0] = Row(snapLabel, 0, nullptr, true);
+			items[0].check = snapOn;
+			items[1] = Row(T("Cache"), 1, nullptr, true);
+			items[1].check = tl.scrubCache;
+			items[2] = Row(T("Loop"), 2, nullptr, true);
+			items[2].check = tl.loopOn;
+			items[3] = Row(T("+ Cue"), 3, "M", d.loaded);
+			int pick = -1;
+			const std::vector<MenuItem> moreItems(items, items + 4);
+			if (BeginMenu(MenuId("tl.moretools"), moreItems.data(), (int)moreItems.size(), MenuWidth(moreItems, S(176.0f)), &pick)) EndMenu();
+			if (pick == 0) OpenMenuAt(MenuId("tl.snap"), moreAt);
+			else if (pick == 1) c.act.Run("mirv_filmmaker scrub cache %s", tl.scrubCache ? "off" : "on");
+			else if (pick == 2) OpenMenuAt(MenuId("tl.loop"), moreAt);
+			else if (pick == 3) AddCue(c, (int)std::lround(ph));
+		}
+	} else {
+		x -= S(6.0f) + cueW;
+		if (Button("cue", Rect(x, y0, x + cueW, y1), T("+ Cue"), ButtonKind::Quiet, d.loaded))
+			AddCue(c, (int)std::lround(ph));
+		Tooltip(T("Puts a marker on the ruler at the playhead so you can find this moment again. Click a marker to jump to it; right-click it to remove it"));
+		// The playback loop: 1-click toggle when a region is ready; right-click (or left-click when no
+		// region is set yet) opens the loop menu.
+		x -= S(6.0f) + loopW;
+		loopX = x;
+		const Rect loopR(x, y0, x + loopW, y1);
+		bool lh = false, lhd = false;
+		ImGuiID lid = 0;
+		const bool lpress = Hit("loop", loopR, &lh, &lhd, &lid);
+		const Surface& s = Surf();
+		const float lrad = S(s.controlRadius);
+		if (lh) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+		ImU32 lfill = tl.loopOn ? Fade(kLoopGreen, 0.18f) : (lh ? s.controlHover : 0);
+		if (lhd) lfill = Mix(lfill ? lfill : s.control, Ink::OnFill, 0.14f);
+		if (lfill) DL()->AddRectFilled(loopR.min, loopR.max, lfill, lrad);
+		DL()->AddRect(loopR.min, loopR.max, tl.loopOn ? Fade(kLoopGreen, 0.72f) : s.controlLine, lrad, 0, 1.0f);
+		TextIn(DL(), FontRole::SmallStrong, loopR, tl.loopOn ? Ink::Strong : Ink::Body, T("Loop"), 0.5f);
+		if (tl.loopReady)
+			DL()->AddCircleFilled(ImVec2(loopR.min.x + S(6.0f), loopR.Center().y), S(2.5f),
+				tl.loopOn ? kLoopGreen : Fade(kLoopGreen, 0.45f));
+		if (lh) Tooltip(tl.loopReady ? TF("Plays ticks {0} to {1} over and over", tl.loopIn, tl.loopOut)
+			: T("Plays one stretch of the demo over and over. Set where it starts and ends here"));
+		if (lpress) {
+			const int b = PressedButton();
+			if (b == 1 || !tl.loopReady) OpenMenuAt(MenuId("tl.loop"), ImVec2(loopX, y1 + S(4.0f)));
+			else if (b == 0) c.act.Run("mirv_filmmaker loop %s quiet", tl.loopOn ? "off" : "on");
+		}
+		x -= S(6.0f) + cacheW;
+		const Rect cacheR(x, y0, x + cacheW, y1);
+		if (ToggleButton("cache", cacheR, T("Cache"), tl.scrubCache,
+				T("Keep every frame you play, so scrubbing back over it is instant")))
+			c.act.Run("mirv_filmmaker scrub cache %s", tl.scrubCache ? "off" : "on");
+		if (tl.scrubCacheHit)
+			DL()->AddCircleFilled(ImVec2(cacheR.max.x - S(6.0f), cacheR.min.y + S(6.0f)), S(2.5f), Ink::Ok);
+		x -= S(6.0f) + snapW;
+		snapX = x;
+		if (ToggleButton("snap", Rect(x, y0, x + snapW, y1), snapLabel, snapOn,
+				T("Snaps the playhead and keys to a step of ticks")))
+			OpenMenuAt(MenuId("tl.snap"), ImVec2(snapX, y1 + S(4.0f)));
+	}
+	// Popups remain live in both inline and More-overflow modes.
 	{
 		const char* labels[] = { tl.loopOn ? T("Stop looping") : T("Loop playback"), T("Loop the render range"),
 			T("Start the loop here"), T("End the loop here"), T("Clear the loop") };
 		const int pick = ListMenu(MenuId("tl.loop"), labels, 5, tl.loopOn ? 0 : -1, S(220.0f), T("PLAYBACK LOOP"));
-		const int at = (int)std::lround(PlayheadTick(c));
+		const int at = (int)std::lround(ph);
 		if (pick == 0) {
-			// Turning it on with no region yet loops the render range, so the button always does something.
 			if (!tl.loopOn && !tl.loopReady) c.act.Run("mirv_filmmaker loop fromrender");
 			c.act.Run("mirv_filmmaker loop %s quiet", tl.loopOn ? "off" : "on");
 		}
@@ -1154,15 +1434,6 @@ void DockTransport(PanelCtx& c, const Rect& r, View& v, TimelineMode mode) {
 		if (pick == 3) c.act.Run("mirv_filmmaker loop out %d quiet", at);
 		if (pick == 4) c.act.Run("mirv_filmmaker loop clear quiet");
 	}
-	x -= S(6.0f) + cacheW;
-	if (ToggleButton("cache", Rect(x, y0, x + cacheW, y1), T("Cache"), tl.scrubCache,
-			T("Keep every frame you play, so scrubbing back over it is instant")))
-		c.act.Run("mirv_filmmaker scrub cache %s", tl.scrubCache ? "off" : "on");
-	x -= S(6.0f) + snapW;
-	const float snapX = x;
-	if (ToggleButton("snap", Rect(x, y0, x + snapW, y1), snapLabel, !(tl.snap == "off" || tl.snap.empty() || tl.snap == "0"),
-			T("Snaps the playhead and keys to a step of ticks")))
-		OpenMenuAt(MenuId("tl.snap"), ImVec2(snapX, y1 + S(4.0f)));
 	{
 		static const char* const values[] = { "auto", "1", "10", "100", "1000", "off" };
 		const char* labels[] = { T("Auto"), "1", "10", "100", "1000", T("Off"), T("Custom") };
@@ -1174,141 +1445,197 @@ void DockTransport(PanelCtx& c, const Rect& r, View& v, TimelineMode mode) {
 		if (pick == 6) { g_snapFrames = 0; OpenMenuAt(MenuId("tl.snapcustom"), ImVec2(snapX, y1 + S(4.0f))); }
 		SnapCustom(c, ImVec2(snapX, y1 + S(4.0f)));
 	}
-	x -= S(10.0f) + segW;
+	x -= S(12.0f) + segW;
 	int view = tl.view == TimelineModel::View::Graph ? 1 : 0;
 	const char* viewTips[] = { T("Shows each layer's keys as marks along time"),
 		T("Shows how each value changes between keys as curves you can shape") };
 	if (Segmented("view", Rect(x, y0, x + segW, y1), views, 2, view, true, viewTips))
 		c.act.Run("mirv_filmmaker settings ui editor.timeline.view %s", view ? "graph" : "keys");
-	const float rightX = x;
+	const float actualRightX = x;
 
-	// The left cluster: |◀ −5 ▶ +5 ▶|, the clock, the pickers.
+	// ---- Left cluster: Playback core with Play CTA moat, then Clock (click to jump) + Pickers + SpeedDial
 	x = r.min.x + S(12.0f);
-	const float ib = S(30.0f);
-	// A row too narrow for all of it (Viewfinder's card in a small window) drops the 1-tick steps, then
-	// the 5-second ones, so the clock never runs under the right cluster.
-	const float clockEnd = x + (ib + S(2.0f)) * 7.0f + S(10.0f) + gap
-		+ TextSize(FontRole::Clock, TimeText(d, std::max((double)d.lastTick, PlayheadTick(c)), true)).x;
-	const bool tickSteps = clockEnd <= rightX;
-	const bool secondSteps = tickSteps || clockEnd - (ib + S(2.0f)) * 2.0f <= rightX;
-	if (IconButton("prevkey",Rect(x, y0, x + ib, y1), Icon::SkipBack, ButtonKind::Quiet, true,
+	// Decide transport step density & slim pickers so Pickers + SpeedDial stay visible even on 900px cards.
+	const float minPickersAndDial = pickersSlimOtherW + S(6.0f) + dialMin;
+	const float baseAfterTransport = S(14.0f) + clockW + S(20.0f) + minPickersAndDial + gap;
+	const bool tickSteps = x + fullTransportW + baseAfterTransport <= actualRightX;
+	const float twoStepW = (ib + stepGap) * 2.0f;
+	const bool secondSteps = tickSteps || (x + fullTransportW - twoStepW + baseAfterTransport <= actualRightX)
+		|| (x + fullTransportW - twoStepW + S(14.0f) + clockW + gap <= actualRightX);
+	const bool hasKeys = HasAnyKey(c);
+
+	if (IconButton("prevkey", Rect(x, y0, x + ib, y1), Icon::SkipBack, ButtonKind::Quiet, d.loaded && hasKeys,
 			T("Previous keyframe on the selected layer")))
 		JumpKey(c, -1);
-	x += ib + S(2.0f);
+	x += ib + stepGap;
 	if (secondSteps) {
-		if (Button("back", Rect(x, y0, x + ib, y1), "\xE2\x88\x92" "5", ButtonKind::Quiet, d.loaded)) c.act.Run("mirv_filmmaker skip back");
+		if (Button("back", Rect(x, y0, x + ib, y1), "\xE2\x88\x92" "5", ButtonKind::Quiet, d.loaded)) {
+			if (ImGui::GetIO().KeyShift) SeekTo(c, std::max((double)d.firstTick, ph - TickRate(d)));
+			else c.act.Run("mirv_filmmaker skip back");
+		}
 		Tooltip(T("Back 5 seconds"));
-		x += ib + S(2.0f);
+		x += ib + stepGap;
 	}
-	// One tick at a time (the old dock's ◀ 1 and 1 ▶): seeks the world too, like a released scrub.
-	const int stepFrom = (int)std::lround(PlayheadTick(c));
+	// One tick at a time (hold to repeat, Shift+click steps 10 ticks).
+	const int stepFrom = (int)std::lround(ph);
+	const int tickDelta = ImGui::GetIO().KeyShift ? 10 : 1;
 	if (tickSteps) {
-		if (Button("back1", Rect(x, y0, x + ib, y1), "\xE2\x88\x92" "1", ButtonKind::Quiet, d.loaded))
-			c.act.Run("mirv_filmmaker camtl scrub %d", std::max(0, stepFrom - 1));
-		Tooltip(T("Back 1 tick"));
-		x += ib + S(2.0f);
+		if (StepRepeatButton("back1", Rect(x, y0, x + ib, y1), "\xE2\x88\x92" "1", d.loaded, T("Back 1 tick")))
+			c.act.Run("mirv_filmmaker camtl scrub %d", std::max(0, stepFrom - tickDelta));
+		x += ib + stepGap;
 	}
+	x += playMoat - stepGap;
 	const bool playing = c.m.path.playing || !d.paused;
-	if (IconButton("play", Rect(x, y0, x + ib, y1), playing ? Icon::Pause : Icon::Play, ButtonKind::Primary, d.loaded,
+	if (IconButton("play", Rect(x, y0, x + playW, y1), playing ? Icon::Pause : Icon::Play, ButtonKind::Primary, d.loaded,
 			TF("Play / pause ({0})", "SPACE")))
 		TogglePlay(c);
-	x += ib + S(2.0f);
+	x += playW + playMoat;
 	if (tickSteps) {
-		if (Button("fwd1", Rect(x, y0, x + ib, y1), "+1", ButtonKind::Quiet, d.loaded))
-			c.act.Run("mirv_filmmaker camtl scrub %d", std::min(d.lastTick, stepFrom + 1));
-		Tooltip(T("Forward 1 tick"));
-		x += ib + S(2.0f);
+		if (StepRepeatButton("fwd1", Rect(x, y0, x + ib, y1), "+1", d.loaded, T("Forward 1 tick"))) {
+			const int nextTick = d.lastTick > 0 ? std::min(d.lastTick, stepFrom + tickDelta) : stepFrom + tickDelta;
+			c.act.Run("mirv_filmmaker camtl scrub %d", nextTick);
+		}
+		x += ib + stepGap;
 	}
 	if (secondSteps) {
-		if (Button("fwd", Rect(x, y0, x + ib, y1), "+5", ButtonKind::Quiet, d.loaded)) c.act.Run("mirv_filmmaker skip forward");
+		if (Button("fwd", Rect(x, y0, x + ib, y1), "+5", ButtonKind::Quiet, d.loaded)) {
+			if (ImGui::GetIO().KeyShift) {
+				const double tgt = ph + TickRate(d);
+				SeekTo(c, d.lastTick > 0 ? std::min((double)d.lastTick, tgt) : tgt);
+			} else c.act.Run("mirv_filmmaker skip forward");
+		}
 		Tooltip(T("Forward 5 seconds"));
-		x += ib + S(2.0f);
+		x += ib + stepGap;
 	}
-	if (IconButton("nextkey", Rect(x, y0, x + ib, y1), Icon::SkipForward, ButtonKind::Quiet, true,
+	if (IconButton("nextkey", Rect(x, y0, x + ib, y1), Icon::SkipForward, ButtonKind::Quiet, d.loaded && hasKeys,
 			T("Next keyframe on the selected layer")))
 		JumpKey(c, 1);
-	x += ib + S(12.0f);
+	x += ib + S(14.0f);
 
-	// The clock and the readout keep the width of the longest they can read in this demo (tabular
-	// figures: the last tick has the most digits), so playing never nudges the pickers after them. The
-	// clock is right-aligned in its slot so its colon stays put when the minutes gain a digit.
-	const double ph = PlayheadTick(c);
-	const double longest = std::max((double)d.lastTick, ph);
-	const float clockW = TextSize(FontRole::Clock, TimeText(d, longest, true)).x;
-	const float restW = TextSize(FontRole::NumSmall,
-		Fmt("/ %s \xC2\xB7 %s", TimeText(d, d.lastTick, false), TF("tick {0}", (int)std::lround(longest)))).x;
-	// The pickers, then the speed dial in what the row leaves: up to 220 px, never narrower than its
-	// zone labels. The room does not depend on the time (the clock's slot is fixed), so the dial holds
-	// its size while the demo plays.
-	const float otherW = Pickers(c, 0.0f, cy, false, bh, 0.0f, true);
-	const float dialMin = SpeedDialMinWidth(), dialMax = std::max(dialMin, S(220.0f));
-	const float lead = x + clockW + S(6.0f) + S(18.0f); // the clock and the divider
-	// The readout after the clock gives way first when the row is narrow (the card in Viewfinder).
-	const bool showRest = lead + restW + otherW + S(6.0f) + dialMin + gap < rightX;
-	const float dialW = std::floor(std::clamp(rightX - gap - lead - (showRest ? restW : 0.0f) - otherW - S(6.0f), dialMin, dialMax));
+	// The clock (clickable to jump to an exact tick or timestamp) + total/tick readout.
+	const bool slimPickers = x + clockW + S(20.0f) + pickersFullOtherW + S(6.0f) + dialMin + gap > actualRightX;
+	const float otherW = slimPickers ? pickersSlimOtherW : pickersFullOtherW;
+	const float lead = x + clockW + S(6.0f) + S(18.0f);
+	const bool showRest = lead + restW + otherW + S(6.0f) + dialMin + gap <= actualRightX;
+	const float dialW = std::floor(std::clamp(actualRightX - gap - lead - (showRest ? restW : 0.0f) - otherW - S(6.0f), dialMin, dialMax));
 	const float pickersW = otherW + S(6.0f) + dialW;
-	TextIn(DL(), FontRole::Clock, Rect(x, r.min.y, x + clockW, r.max.y), Acc().base, TimeText(d, ph, true), 1.0f);
+
+	const Rect clockHit(x - S(4.0f), y0, x + clockW + (showRest ? S(6.0f) + restW : 0.0f) + S(4.0f), y1);
+	bool chov = false, cheld = false;
+	const bool cpress = Press("clockjump", clockHit, &chov, &cheld, d.loaded);
+	if (d.loaded && chov) {
+		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+		DL()->AddRectFilled(clockHit.min, clockHit.max, Surf().controlHover, S(Surf().controlRadius));
+		Tooltip(T("Tick / Time"));
+	}
+	if (cpress) { g_jumpFrames = 0; OpenMenuAt(MenuId("tl.jumptick"), ImVec2(clockHit.min.x, y1 + S(4.0f))); }
+	ClockJumpPopup(c, ImVec2(clockHit.min.x, y1 + S(4.0f)));
+
+	ImU32 clockCol = d.loaded ? Acc().base : Ink::Faint;
+	if (seeking && d.loaded) {
+		const float pulse = CurrentScope().reducedMotion ? 0.65f : 0.5f + 0.5f * std::sin((float)ImGui::GetTime() * 6.0f);
+		clockCol = Mix(Acc().base, Ink::Warn, pulse);
+	}
+	TextIn(DL(), FontRole::Clock, Rect(x, r.min.y, x + clockW, r.max.y), clockCol, TimeText(d, ph, true), 1.0f);
 	x += clockW + S(6.0f);
 	if (showRest) {
 		const char* rest = Fmt("/ %s \xC2\xB7 %s", TimeText(d, d.lastTick, false), TF("tick {0}", (int)std::lround(ph)));
-		TextIn(DL(), FontRole::NumSmall, Rect(x, r.min.y + S(2.0f), x + restW, r.max.y), Ink::Faint, rest, 0.0f);
+		TextIn(DL(), FontRole::NumSmall, Rect(x, r.min.y + S(2.0f), x + restW, r.max.y), Ink::Muted, rest, 0.0f);
 		x += restW;
 	}
+	if (seeking && d.loaded) DrawSeekingBar(DL(), clockHit, Ink::Warn);
+	else if (tl.scrubCacheHit && compactTools)
+		DL()->AddCircleFilled(ImVec2(clockHit.max.x - S(3.0f), clockHit.min.y + S(5.0f)), S(2.5f), Ink::Ok);
 	x += S(9.0f);
 	Divider(x, cy);
 	x += S(9.0f);
-	if (x + pickersW < rightX) Pickers(c, x, cy, false, bh, dialW);
-	(void)rightW;
+	if (x + pickersW <= actualRightX + S(2.0f)) Pickers(c, x, cy, slimPickers, bh, dialW);
+	(void)rightX;
 }
 
 void SlimTransport(PanelCtx& c, const Rect& r) {
 	const DemoModel& d = c.m.demo;
+	const TimelineModel& tl = c.m.timeline;
 	const float cy = r.Center().y;
 	const float bh = S(28.0f);
 	const float y0 = cy - bh * 0.5f, y1 = cy + bh * 0.5f;
 	float x = r.min.x;
 
-	// The round play button.
+	// The round Gold primary play button (respects disabled & pressed states; DrawIcon centers Play).
 	{
 		const float pd = S(36.0f);
 		const Rect pr(x, cy - pd * 0.5f, x + pd, cy + pd * 0.5f);
 		bool hov, held;
 		const bool pressed = Press("play", pr, &hov, &held, d.loaded);
 		const bool playing = c.m.path.playing || !d.paused;
-		DL()->AddCircleFilled(pr.Center(), pd * 0.5f, Mix(Acc().base, Rgb(0xffffff), hov ? 0.12f : 0.0f));
-		DrawIcon(DL(), playing ? Icon::Pause : Icon::Play, pr.Center(), S(16.0f), Acc().ink);
+		const Accent& pa = PrimaryAccent();
+		if (d.loaded && hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+		ImU32 fill = d.loaded ? pa.base : Fade(pa.base, 0.32f);
+		if (d.loaded && held) fill = AccentPressed(pa);
+		else if (d.loaded && hov) fill = AccentHover(pa);
+		DL()->AddCircleFilled(pr.Center(), pd * 0.5f, fill);
+		DrawIcon(DL(), playing ? Icon::Pause : Icon::Play, pr.Center(), S(16.0f), d.loaded ? pa.ink : Fade(pa.ink, 0.45f));
 		Tooltip(TF("Play / pause ({0})", "SPACE"));
 		if (pressed) TogglePlay(c);
-		x += pd + S(12.0f);
+		x += pd + S(10.0f);
 	}
-	const char* back = "\xE2\x88\x92" "5 s";
-	const char* fwd = "+5 s";
-	const float bw = ButtonWidth(back);
-	if (Button("back", Rect(x, y0, x + bw, y1), back, ButtonKind::Plain, d.loaded)) c.act.Run("mirv_filmmaker skip back");
-	x += bw + S(6.0f);
-	const float fw = ButtonWidth(fwd);
-	if (Button("fwd", Rect(x, y0, x + fw, y1), fwd, ButtonKind::Plain, d.loaded)) c.act.Run("mirv_filmmaker skip forward");
-	x += fw + S(12.0f);
-
-	// As in the dock: the clock holds the width of the demo's longest time, right-aligned.
 	const double ph = PlayheadTick(c);
-	const float clockW = TextSize(FontRole::Clock, TimeText(d, std::max((double)d.lastTick, ph), true)).x;
-	TextIn(DL(), FontRole::Clock, Rect(x, r.min.y, x + clockW, r.max.y), Ink::Strong, TimeText(d, ph, true), 1.0f);
-	x += clockW + S(6.0f);
-	const char* total = Fmt("/ %s", TimeText(d, d.lastTick, false));
-	const float tw = TextSize(FontRole::NumSmall, total).x;
-	TextIn(DL(), FontRole::NumSmall, Rect(x, r.min.y + S(2.0f), x + tw, r.max.y), Ink::Muted, total, 0.0f);
-	x += tw + S(12.0f);
-	Divider(x, cy);
-	x += S(12.0f);
-
-	// As in the dock: the pickers, then the speed dial in the room left before the Timeline button.
+	const double longest = std::max({ (double)d.lastTick, ph, d.lastTick > 0 ? 0.0 : 99999.0 });
 	const float ew = ExpandWidth();
 	const float limit = r.max.x - ew - S(12.0f);
 	const float otherW = Pickers(c, 0.0f, cy, true, bh, 0.0f, true);
 	const float dialMin = SpeedDialMinWidth(), dialMax = std::max(dialMin, S(200.0f));
+	const char* back = "\xE2\x88\x92" "5 s";
+	const char* fwd = "+5 s";
+	const float bw = ButtonWidth(back), fw = ButtonWidth(fwd);
+	const float tickW = S(26.0f);
+	const float clockW = TextSize(FontRole::Clock, TimeText(d, longest, true)).x;
+	const char* total = Fmt("/ %s", TimeText(d, d.lastTick, false));
+	const float tw = TextSize(FontRole::NumSmall, total).x;
+
+	const float baseSpan = bw + fw + S(6.0f) + S(12.0f) + clockW + S(6.0f) + tw + S(24.0f) + otherW + S(6.0f) + dialMin;
+	const bool showTickSteps = x + baseSpan + (tickW + S(4.0f)) * 2.0f <= limit;
+
+	if (Button("back", Rect(x, y0, x + bw, y1), back, ButtonKind::Plain, d.loaded)) c.act.Run("mirv_filmmaker skip back");
+	x += bw + S(4.0f);
+	const int stepFrom = (int)std::lround(ph);
+	const int tickDelta = ImGui::GetIO().KeyShift ? 10 : 1;
+	if (showTickSteps) {
+		if (StepRepeatButton("back1", Rect(x, y0, x + tickW, y1), "\xE2\x88\x92" "1", d.loaded, T("Back 1 tick")))
+			c.act.Run("mirv_filmmaker camtl scrub %d", std::max(0, stepFrom - tickDelta));
+		x += tickW + S(4.0f);
+		if (StepRepeatButton("fwd1", Rect(x, y0, x + tickW, y1), "+1", d.loaded, T("Forward 1 tick"))) {
+			const int nextTick = d.lastTick > 0 ? std::min(d.lastTick, stepFrom + tickDelta) : stepFrom + tickDelta;
+			c.act.Run("mirv_filmmaker camtl scrub %d", nextTick);
+		}
+		x += tickW + S(4.0f);
+	}
+	if (Button("fwd", Rect(x, y0, x + fw, y1), fwd, ButtonKind::Plain, d.loaded)) c.act.Run("mirv_filmmaker skip forward");
+	x += fw + S(10.0f);
+
+	// Clickable tabular clock (jump to exact tick/time) + seeking pulse bar.
+	const bool seeking = tl.seekInFlight || g_roundAim >= 0;
+	const Rect clockHit(x - S(4.0f), y0, x + clockW + S(6.0f) + tw + S(4.0f), y1);
+	bool chov = false, cheld = false;
+	const bool cpress = Press("slimclock", clockHit, &chov, &cheld, d.loaded);
+	if (d.loaded && chov) {
+		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+		DL()->AddRectFilled(clockHit.min, clockHit.max, Surf().controlHover, S(Surf().controlRadius));
+		Tooltip(T("Tick / Time"));
+	}
+	if (cpress) { g_jumpFrames = 0; OpenMenuAt(MenuId("tl.jumptick"), ImVec2(clockHit.min.x, y1 + S(4.0f))); }
+	ClockJumpPopup(c, ImVec2(clockHit.min.x, y1 + S(4.0f)));
+
+	TextIn(DL(), FontRole::Clock, Rect(x, r.min.y, x + clockW, r.max.y), seeking ? Ink::Warn : Ink::Strong, TimeText(d, ph, true), 1.0f);
+	x += clockW + S(6.0f);
+	TextIn(DL(), FontRole::NumSmall, Rect(x, r.min.y + S(2.0f), x + tw, r.max.y), Ink::Muted, total, 0.0f);
+	if (seeking && d.loaded) DrawSeekingBar(DL(), clockHit, Ink::Warn);
+	x += tw + S(10.0f);
+	Divider(x, cy);
+	x += S(10.0f);
+
 	const float dialW = std::floor(std::clamp(limit - x - otherW - S(6.0f), dialMin, dialMax));
-	if (x + otherW + S(6.0f) + dialW < limit) Pickers(c, x, cy, true, bh, dialW);
+	if (x + otherW + S(6.0f) + dialW <= limit + S(2.0f)) Pickers(c, x, cy, true, bh, dialW);
 	ExpandButton(c, Rect(r.max.x - ew, y0, r.max.x, y1));
 }
 
@@ -1325,6 +1652,14 @@ int KillsInRound(const DemoModel& d, const DemoModel::Round* r) {
 	return n;
 }
 
+int WatchedKillsInRound(const DemoModel& d, const DemoModel::Round* r) {
+	if (!r || d.spectated.empty()) return 0;
+	int n = 0;
+	for (const DemoModel::Event& e : d.events)
+		if (d.WatchedRole(e) > 0 && e.tick >= r->startTick && e.tick <= r->endTick) ++n;
+	return n;
+}
+
 void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 	const DemoModel& d = c.m.demo;
 	const CameraPathModel& p = c.m.path;
@@ -1332,6 +1667,7 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 	const Surface& s = Surf();
 	const float pad = S(12.0f);
 	const int graphRow = GraphRow(c);
+	const bool anyKill = d.loaded && HasAnyKill(d);
 	ImDrawList* dl = DL();
 	// The clip holds for the pointer too: a row scrolled half out never takes a press meant for the ruler.
 	ImGui::PushClipRect(ImVec2(col.min.x, rows.clipY0), ImVec2(col.max.x, rows.clipY1), true);
@@ -1340,6 +1676,10 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 		const Rect row(col.min.x, rows.Y(i), col.max.x, rows.Y(i) + rows.h);
 		if (row.max.y <= rows.clipY0 || row.min.y >= rows.clipY1) continue;
 		if (i == kRowStrength || i == kRowSpeed || i >= kRowFixed) {
+			const bool rowHov = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)
+				&& row.Contains(ImGui::GetIO().MousePos);
+			if (rowHov) g_hoveredRow = i;
+			if (rowHov || i == g_prevHoveredRow) dl->AddRectFilled(row.min, row.max, Wash(0x08));
 			dl->AddLine(ImVec2(row.min.x, row.max.y - 0.5f), ImVec2(row.max.x, row.max.y - 0.5f), s.lineFaint, 1.0f);
 			if (const SceneRow* sr = rows.Scene(i)) {
 				// By name, so a drag in a row survives another row coming or going.
@@ -1358,12 +1698,31 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 		dl->AddLine(ImVec2(row.min.x, row.max.y - 0.5f), ImVec2(row.max.x, row.max.y - 0.5f), s.lineFaint, 1.0f);
 		const float lx = row.min.x + (i == kRowKills ? pad : i >= kRowPos && i <= kRowFov ? S(44.0f) : S(30.0f));
 		const Rect vr(row.min.x, row.min.y, row.max.x - pad, row.max.y);
-		// The row's own button (Auto, + Track) goes in before the row, so it takes the hover.
+		// The row's own button (Auto, + Track, or Kill ◀ ▶) goes in before the row, so it takes the hover.
 		const char* btnLabel = i == kRowPath ? T("Auto") : (i == kRowScene ? T("+ Track") : nullptr);
 		Rect btn;
 		bool btnHov = false, btnPressed = false;
 		ImGui::PushID(i);
 		float right = vr.max.x; // the name ends here
+		if (i == kRowKills) {
+			// Compact Prev / Next kill jump buttons on the Kills row (1-click highlight stepping).
+			const float kw = S(20.0f);
+			const Rect nextR(right - kw, row.min.y + S(3.0f), right, row.max.y - S(3.0f));
+			const Rect prevR(nextR.min.x - S(2.0f) - kw, row.min.y + S(3.0f), nextR.min.x - S(2.0f), row.max.y - S(3.0f));
+			bool phv = false, phd = false, nhv = false, nhd = false;
+			const bool pClick = Press("prevkill", prevR, &phv, &phd, anyKill);
+			if (phv) Tooltip(T("Previous"));
+			const bool nClick = Press("nextkill", nextR, &nhv, &nhd, anyKill);
+			if (nhv) Tooltip(T("Next"));
+			if (anyKill && (phv || nhv)) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+			if (phv && anyKill) dl->AddRectFilled(prevR.min, prevR.max, s.controlHover, S(3.0f));
+			if (nhv && anyKill) dl->AddRectFilled(nextR.min, nextR.max, s.controlHover, S(3.0f));
+			DrawIcon(dl, Icon::ChevronLeft, prevR.Center(), S(12.0f), anyKill ? (phv ? Ink::Strong : Ink::Soft) : Fade(Ink::Faint, 0.4f), 2.0f);
+			DrawIcon(dl, Icon::ChevronRight, nextR.Center(), S(12.0f), anyKill ? (nhv ? Ink::Strong : Ink::Soft) : Fade(Ink::Faint, 0.4f), 2.0f);
+			if (pClick) JumpKill(c, -1);
+			if (nClick) JumpKill(c, 1);
+			right = prevR.min.x - S(6.0f);
+		}
 		if (i == kRowPath) right = CameraNav(c, row) - S(4.0f);
 		if (i == kRowShake) right = ShakeNav(c, row) - S(8.0f);
 		if (i >= kRowPos && i <= kRowFov) right = CameraRowColumn(c, row, i) - S(6.0f);
@@ -1377,20 +1736,22 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 		}
 		bool hov = false, held = false;
 		ImGuiID iid;
-		// Camera path, Camera shake and Scene keys fold to one row with the arrow at their left.
+		// Camera path, Camera shake and Scene keys fold to one row with a >=24px hit target at their left.
 		bool* open = FoldOf(c, i);
-		const Rect fold(row.min.x + S(6.0f), row.min.y, row.min.x + S(26.0f), row.max.y);
+		const Rect fold(row.min.x + S(4.0f), row.min.y, row.min.x + S(28.0f), row.max.y);
 		if (open) {
 			bool foldHov, foldHeld;
 			ImGuiID fid;
 			if (Hit("fold", fold, &foldHov, &foldHeld, &fid) && PressedButton() == 0) { *open = !*open; c.ui.Touch(); }
+			if (foldHov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 			DrawIcon(dl, *open ? Icon::ChevronDown : Icon::ChevronRight, fold.Center(), S(12.0f), foldHov ? Ink::Strong : Ink::Soft, 2.2f);
 		}
 		const bool anyPress = Hit("row", row, &hov, &held, &iid);
 		const bool pressed = anyPress && PressedButton() == 0;
 		if (anyPress && PressedButton() == 1) OpenRowMenu(i, (int)std::lround(PlayheadTick(c)), ImGui::GetIO().MousePos);
 		ImGui::PopID();
-		if (hov) dl->AddRectFilled(row.min, row.max, Wash(0x08));
+		if (hov) g_hoveredRow = i;
+		if (hov || i == g_prevHoveredRow) dl->AddRectFilled(row.min, row.max, Wash(0x08));
 		const char* name = "";
 		const char* value = nullptr;
 		ImU32 nameInk = Ink::Soft, valueInk = Ink::Strong;
@@ -1398,9 +1759,11 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 		case kRowKills: {
 			const DemoModel::Round* r = d.RoundAt((int)PlayheadTick(c));
 			name = r ? TF("Kills \xC2\xB7 round {0}", r->number) : T("Kills");
-			value = Fmt("%d", KillsInRound(d, r));
-			valueInk = Ink::Muted;
-			dl->AddCircle(ImVec2(row.min.x + pad + S(4.5f), row.Center().y), S(4.5f), Ink::Faint, 16, S(1.5f));
+			const int totalK = KillsInRound(d, r);
+			const int watchedK = WatchedKillsInRound(d, r);
+			value = watchedK > 0 ? Fmt("%d/%d", watchedK, totalK) : Fmt("%d", totalK);
+			valueInk = watchedK > 0 ? Ink::Ok : Ink::Muted;
+			dl->AddCircle(ImVec2(row.min.x + pad + S(4.5f), row.Center().y), S(4.5f), watchedK > 0 ? Ink::Ok : Ink::Muted, 16, S(1.5f));
 			break;
 		}
 		case kRowPath: {
@@ -1411,15 +1774,20 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 			dl->AddRectFilled(ImVec2(cc.x - sq * 0.5f, cc.y - sq * 0.5f), ImVec2(cc.x + sq * 0.5f, cc.y + sq * 0.5f), Acc().base, S(2.0f));
 			const float nx = lx + sq + S(8.0f);
 			const float nw = TextSize(FontRole::BodyBold, name).x;
-			TextIn(dl, FontRole::BodyBold, Rect(nx, row.min.y, nx + nw, row.max.y), nameInk, name, 0.0f);
+			char nameBuf[128];
+			const char* shownName = Ellipsize(FontRole::BodyBold, name, std::max(0.0f, right - nx), nameBuf, sizeof(nameBuf));
+			TextIn(dl, FontRole::BodyBold, Rect(nx, row.min.y, right, row.max.y), nameInk, shownName, 0.0f);
 			// The count gives way when a long name leaves it no room.
 			const char* count = TN((int)p.keys.size(), "{0} key", "{0} keys");
 			if (nx + nw + S(6.0f) + TextSize(FontRole::Body, count).x <= right)
 				TextIn(dl, FontRole::Body, Rect(nx + nw + S(6.0f), row.min.y, right, row.max.y), Ink::Muted, count, 0.0f);
 			// AUTO: while the timeline plays, the view follows the camera path inside its keys.
-			if (btnHov) dl->AddRectFilled(btn.min, btn.max, s.controlHover, S(4.0f));
+			if (btnHov) {
+				ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+				dl->AddRectFilled(btn.min, btn.max, s.controlHover, S(4.0f));
+			}
 			TextIn(dl, FontRole::BodyStrong, Rect(btn.min.x, btn.min.y, btn.max.x - S(6.0f), btn.max.y),
-				tl.autoPath ? Acc().base : (btnHov ? Ink::Body : Ink::Faint), btnLabel, 1.0f);
+				tl.autoPath ? Acc().base : (btnHov ? Ink::Body : Ink::Muted), btnLabel, 1.0f);
 			if (btnPressed) c.act.Run("mirv_filmmaker camtl autopath toggle");
 			name = nullptr;
 			break;
@@ -1440,7 +1808,10 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 		case kRowScene: {
 			name = T("Scene keys");
 			nameInk = Ink::Strong;
-			if (btnHov) dl->AddRectFilled(btn.min, btn.max, s.controlHover, S(4.0f));
+			if (btnHov) {
+				ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+				dl->AddRectFilled(btn.min, btn.max, s.controlHover, S(4.0f));
+			}
 			TextIn(dl, FontRole::BodyStrong, Rect(btn.min.x, btn.min.y, btn.max.x - S(6.0f), btn.max.y),
 				btnHov ? Ink::Strong : Ink::Muted, btnLabel, 1.0f);
 			if (btnPressed) OpenTrackMenu(ImVec2(btn.min.x, btn.max.y + S(2.0f)));
@@ -1451,9 +1822,17 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 		if (name) {
 			const float nx = i == kRowKills ? lx + S(15.0f) : lx;
 			const float vw = value ? TextSize(FontRole::Num, value).x + S(12.0f) : 0.0f;
-			TextIn(dl, FontRole::Body, Rect(nx, row.min.y, right - vw, row.max.y), nameInk, name, 0.0f);
+			const float chevronW = i == kRowKills ? S(14.0f) : 0.0f;
+			const float avail = std::max(0.0f, right - vw - nx - chevronW);
+			char nameBuf[160];
+			const char* shown = Ellipsize(FontRole::Body, name, avail, nameBuf, sizeof(nameBuf));
+			TextIn(dl, FontRole::Body, Rect(nx, row.min.y, nx + avail, row.max.y), nameInk, shown, 0.0f);
+			if (i == kRowKills) {
+				const float sw = std::min(avail, TextSize(FontRole::Body, shown).x);
+				DrawIcon(dl, Icon::ChevronDown, ImVec2(nx + sw + S(8.0f), row.Center().y), S(10.0f), hov ? Ink::Soft : Ink::Faint, 2.0f);
+			}
 		}
-		if (value) TextIn(dl, FontRole::Num, vr, valueInk, value, 1.0f);
+		if (value) TextIn(dl, FontRole::Num, Rect(row.min.x, row.min.y, right, row.max.y), valueInk, value, 1.0f);
 		if (pressed && open && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
 			*open = !*open;
 			c.ui.Touch();
@@ -1480,12 +1859,18 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 		const int pick = ListMenu(MenuId("tl.killmarks"), labels, 4, cur, S(180.0f));
 		if (pick >= 0) { scale = sizes[pick]; c.ui.Touch(); }
 	}
-	// Rows past the area scroll with the wheel over the column.
+	// Rows past the area scroll with the wheel over the column, with a visible scroll thumb (defeats false bottom).
 	const float contentH = rows.h * (float)rows.Slots();
 	const float areaH = rows.clipY1 - rows.clipY0;
-	if (contentH > areaH && col.Contains(ImGui::GetIO().MousePos) && ImGui::GetIO().MouseWheel != 0.0f && ImGui::IsWindowHovered()) {
+	if (contentH > areaH + 1.0f) {
 		float& sc = c.Value("tl.rowScroll", 0.0f);
-		sc = std::clamp(sc - ImGui::GetIO().MouseWheel * rows.h, 0.0f, contentH - areaH);
+		if (col.Contains(ImGui::GetIO().MousePos) && ImGui::GetIO().MouseWheel != 0.0f && ImGui::IsWindowHovered())
+			sc = std::clamp(sc - ImGui::GetIO().MouseWheel * rows.h, 0.0f, contentH - areaH);
+		const float trackH = areaH - S(8.0f);
+		const float thumbH = std::max(S(20.0f), trackH * (areaH / contentH));
+		const float frac = sc / std::max(1.0f, contentH - areaH);
+		const float ty = rows.clipY0 + S(4.0f) + (trackH - thumbH) * frac;
+		dl->AddRectFilled(ImVec2(col.max.x - S(5.0f), ty), ImVec2(col.max.x - S(2.0f), ty + thumbH), Wash(0x36), S(1.5f));
 	}
 }
 
@@ -1493,6 +1878,7 @@ void TrackColumn(PanelCtx& c, const Rect& col, const Rows& rows, bool graph) {
 
 void DemoStrip(PanelCtx& c, const Rect& r, View& v) {
 	const DemoModel& d = c.m.demo;
+	const TimelineModel& tl = c.m.timeline;
 	double d0, d1;
 	Domain(c, d0, d1);
 	const double dom = std::max(1.0, d1 - d0);
@@ -1500,11 +1886,11 @@ void DemoStrip(PanelCtx& c, const Rect& r, View& v) {
 	auto X = [&](double t) { return bar.min.x + (float)((t - d0) / dom) * bar.W(); };
 	ImDrawList* dl = DL();
 	const DemoModel::Round* cur = d.RoundAt((int)PlayheadTick(c));
-	if (d.rounds.empty()) dl->AddRectFilled(bar.min, bar.max, Wash(0x1f), S(2.0f));
+	if (d.rounds.empty()) dl->AddRectFilled(bar.min, bar.max, Wash(0x26), S(2.0f));
 	for (const DemoModel::Round& rd : d.rounds) {
 		const float x0 = X(rd.startTick) + S(2.0f), x1 = X(rd.endTick) - S(2.0f);
 		if (x1 <= x0) continue;
-		dl->AddRectFilled(ImVec2(x0, bar.min.y), ImVec2(x1, bar.max.y), Wash(cur && cur->number == rd.number ? 0x59 : 0x1f), S(2.0f));
+		dl->AddRectFilled(ImVec2(x0, bar.min.y), ImVec2(x1, bar.max.y), Wash(cur && cur->number == rd.number ? 0x64 : 0x24), S(2.0f));
 	}
 	// The watched player's kills (green) and deaths (red) as ticks over the bar.
 	for (const DemoModel::Event& e : d.events) {
@@ -1518,6 +1904,13 @@ void DemoStrip(PanelCtx& c, const Rect& r, View& v) {
 		const float x = X(k.tick);
 		dl->AddLine(ImVec2(x, bar.max.y + S(2.0f)), ImVec2(x, bar.max.y + S(6.0f)), Fade(Acc().base, 0.8f), 1.0f);
 	}
+	// Pending seek target marker when a long seek is in flight.
+	if (tl.seekInFlight || g_roundAim >= 0) {
+		const double tgt = g_roundAim >= 0 ? (double)g_roundAim : tl.seekTarget;
+		const float tx = X(tgt);
+		dl->AddLine(ImVec2(tx, r.min.y + S(4.0f)), ImVec2(tx, r.max.y - S(4.0f)), Ink::Warn, S(1.5f));
+	}
+	if (d.loaded && !d.killsComplete) DrawSeekingBar(dl, Rect(bar.min.x, r.min.y + S(2.0f), bar.max.x, r.min.y + S(5.0f)), Acc().base);
 	const float ph = X(PlayheadTick(c));
 	dl->AddLine(ImVec2(ph, r.min.y + S(5.0f)), ImVec2(ph, r.max.y - S(5.0f)), kPlayheadRed, S(1.5f));
 	const Rect win(X(v.t0), r.min.y + S(6.0f), std::max(X(v.t0) + S(6.0f), X(v.t1)), r.max.y - S(6.0f));
@@ -1527,18 +1920,28 @@ void DemoStrip(PanelCtx& c, const Rect& r, View& v) {
 	ImGuiID iid;
 	const bool pressed = Hit("demostrip", r, &hov, &held, &iid);
 	const ImVec2 m = ImGui::GetIO().MousePos;
+	const double hoverTick = std::clamp(d0 + (double)((m.x - bar.min.x) / std::max(1.0f, bar.W())) * dom, d0, d1);
+	if (hov && !held && d.loaded) {
+		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+		const DemoModel::Round* hr = d.RoundAt((int)std::lround(hoverTick));
+		if (hr) Tooltip(Fmt("%s \xC2\xB7 %s", TF("Round {0}", hr->number), TimeText(d, hoverTick, false)));
+		else Tooltip(TimeText(d, hoverTick, false));
+	}
 	if (pressed && PressedButton() != 1) {
-		Gesture& g = Begin(Gesture::StripPan, iid);
-		if (!(m.x >= win.min.x && m.x <= win.max.x)) {
-			const double centre = d0 + (double)((m.x - bar.min.x) / std::max(1.0f, bar.W())) * dom;
-			const double span = v.Span();
-			v.t0 = centre - span * 0.5;
-			v.t1 = centre + span * 0.5;
-			Clamp(c, v);
-			StoreView(c, v);
+		if (d.loaded && PressedButton() == 0 && (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) || ImGui::GetIO().KeyCtrl)) {
+			SeekTo(c, hoverTick);
+		} else {
+			Gesture& g = Begin(Gesture::StripPan, iid);
+			if (!(m.x >= win.min.x && m.x <= win.max.x)) {
+				const double span = v.Span();
+				v.t0 = hoverTick - span * 0.5;
+				v.t1 = hoverTick + span * 0.5;
+				Clamp(c, v);
+				StoreView(c, v);
+			}
+			g.t0 = v.t0;
+			g.t1 = v.t1;
 		}
-		g.t0 = v.t0;
-		g.t1 = v.t1;
 	}
 	if (Owns(iid) && held) {
 		Gesture& g = G();
@@ -1553,7 +1956,8 @@ void DemoStrip(PanelCtx& c, const Rect& r, View& v) {
 
 // ---------------------------------------------------------------------------------------- footer
 
-void Footer(PanelCtx& c, const Rect& r, bool graph) {
+void Footer(PanelCtx& c, const Rect& r, View& v, bool graph) {
+	const DemoModel& d = c.m.demo;
 	const TimelineModel& tl = c.m.timeline;
 	const float pad = S(12.0f);
 	const char* hint;
@@ -1565,12 +1969,42 @@ void Footer(PanelCtx& c, const Rect& r, bool graph) {
 		hint = T("Click a key to select it \xC2\xB7 drag a key or a handle to change the curve \xC2\xB7 wheel zooms");
 	else
 		hint = T("Drag over keys to select them \xC2\xB7 right-click for more \xC2\xB7 wheel zooms, Shift+wheel scrolls");
+	// Interactive tabular Render Range pill (click to set In/Out, frame range, loop, or clear).
 	const char* range = tl.renderRange
-		? TF("Render range {0} \xE2\x80\x93 {1}", TimeText(c.m.demo, tl.renderIn, true), TimeText(c.m.demo, tl.renderOut, true))
-		: nullptr;
-	const float rw = range ? TextSize(FontRole::Small, range).x : 0.0f;
-	TextIn(DL(), FontRole::Small, Rect(r.min.x + pad, r.min.y, r.max.x - pad - rw - S(16.0f), r.max.y), Ink::Faint, hint, 0.0f);
-	if (range) TextIn(DL(), FontRole::Small, Rect(r.max.x - pad - rw, r.min.y, r.max.x - pad, r.max.y), Ink::Faint, range, 0.0f);
+		? TF("Render range {0} \xE2\x80\x93 {1}", TimeText(d, tl.renderIn, true), TimeText(d, tl.renderOut, true))
+		: T("Range");
+	const float rw = TextSize(FontRole::NumSmall, range).x + S(16.0f);
+	const Rect rangeR(r.max.x - pad - rw, r.min.y + S(2.0f), r.max.x - pad, r.max.y - S(2.0f));
+	bool rhov = false, rheld = false;
+	const bool rpress = Press("footerrange", rangeR, &rhov, &rheld, d.loaded);
+	if (d.loaded && rhov) {
+		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+		DL()->AddRectFilled(rangeR.min, rangeR.max, Surf().controlHover, S(Surf().controlRadius));
+	}
+	TextIn(DL(), FontRole::Small, Rect(r.min.x + pad, r.min.y, rangeR.min.x - S(12.0f), r.max.y), Ink::Muted, hint, 0.0f);
+	TextIn(DL(), FontRole::NumSmall, rangeR, tl.renderRange ? Ink::Soft : Ink::Muted, range, 0.5f);
+	if (rpress) OpenMenuAt(MenuId("tl.rangemenu"), ImVec2(rangeR.min.x, rangeR.min.y - (tl.renderRange ? S(150.0f) : S(66.0f))));
+	if (ImGui::IsPopupOpen(MenuId("tl.rangemenu"), ImGuiPopupFlags_None)) {
+		std::vector<MenuItem> items;
+		items.push_back(Row(T("Set In"), 0, PlainKeyFree(c, ImGuiKey_I) ? "I" : nullptr, d.loaded));
+		items.push_back(Row(T("Set Out"), 1, PlainKeyFree(c, ImGuiKey_O) ? "O" : nullptr, d.loaded));
+		if (tl.renderRange) {
+			items.push_back(Line());
+			items.push_back(Row(T("Fit"), 2, nullptr, true));
+			items.push_back(Row(T("Loop the render range"), 3, nullptr, true));
+			MenuItem clr = Row(T("Clear"), 4, nullptr, true);
+			clr.danger = true;
+			items.push_back(clr);
+		}
+		int pick = -1;
+		if (BeginMenu(MenuId("tl.rangemenu"), items.data(), (int)items.size(), MenuWidth(items, S(184.0f)), &pick)) EndMenu();
+		const int at = (int)std::lround(PlayheadTick(c));
+		if (pick == 0) SetRange(c, true, at);
+		else if (pick == 1) SetRange(c, false, at);
+		else if (pick == 2) { Frame(c, v, tl.renderIn, tl.renderOut); StoreView(c, v); }
+		else if (pick == 3) { c.act.Run("mirv_filmmaker loop fromrender"); c.act.Run("mirv_filmmaker loop on quiet"); }
+		else if (pick == 4) c.act.Run("mirv_filmmaker render clearrange");
+	}
 }
 
 // ---------------------------------------------------------------------------------------- docked
@@ -1603,7 +2037,7 @@ void FollowPlayback(PanelCtx& c, View& v) {
 void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 	const Surface& s = Surf();
 	ImDrawList* dl = DL();
-	const float tracksW = S(kTracksW);
+	const float tracksW = std::clamp(std::floor(area.W() * 0.30f), S(288.0f), S(kTracksW));
 	const Rect transport(area.min.x, area.min.y, area.max.x, area.min.y + S(kTransportH));
 	const float bodyTop = transport.max.y;
 	const Rect footer(area.min.x, area.max.y - S(kFooterH), area.max.x, area.max.y);
@@ -1617,7 +2051,7 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 	FollowPlayback(c, v);
 
 	DockTransport(c, transport, v, mode);
-	dl->AddLine(ImVec2(area.min.x, transport.max.y - 0.5f), ImVec2(area.max.x, transport.max.y - 0.5f), Wash(0x0d), 1.0f);
+	dl->AddLine(ImVec2(area.min.x, transport.max.y - 0.5f), ImVec2(area.max.x, transport.max.y - 0.5f), s.line, 1.0f);
 
 	// The tracks column's header and the ruler beside it.
 	const Rect colHead(area.min.x, header.min.y, lanesX0, header.max.y);
@@ -1626,10 +2060,10 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 	{
 		const char* vl = T("VALUE");
 		const float vw = CaptionWidth(vl);
-		Caption(dl, ImVec2(colHead.max.x - S(12.0f) - vw, colHead.min.y + S(7.0f)), Ink::Faint, vl);
+		Caption(dl, ImVec2(colHead.max.x - S(12.0f) - vw, colHead.Center().y - S(5.5f)), Ink::Muted, vl);
 	}
-	dl->AddLine(ImVec2(area.min.x, header.max.y - 0.5f), ImVec2(area.max.x, header.max.y - 0.5f), Wash(0x0d), 1.0f);
-	dl->AddLine(ImVec2(lanesX0 - 0.5f, header.min.y), ImVec2(lanesX0 - 0.5f, body.max.y), Wash(0x12), 1.0f);
+	dl->AddLine(ImVec2(area.min.x, header.max.y - 0.5f), ImVec2(area.max.x, header.max.y - 0.5f), s.line, 1.0f);
+	dl->AddLine(ImVec2(lanesX0 - 0.5f, header.min.y), ImVec2(lanesX0 - 0.5f, body.max.y), s.panelLine, 1.0f);
 
 	// The rows: the fixed camera rows, then the animated scene properties and the placed objects.
 	if (*FoldOf(c, kRowScene) && !FixedHidden(c, kRowScene)) BuildSceneRows(c, g_sceneRows);
@@ -1650,6 +2084,10 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 	}
 	const bool graph = c.m.timeline.view == TimelineModel::View::Graph;
 
+	// Latch cross-column row hover once per frame before TrackColumn & Lanes draw.
+	g_prevHoveredRow = g_hoveredRow;
+	g_hoveredRow = -1;
+
 	const Rect ruler(lanesX0, header.min.y, lanesX1, header.max.y);
 	const Rect lanes(lanesX0, body.min.y, lanesX1, body.max.y);
 	TrackColumn(c, Rect(area.min.x, body.min.y, lanesX0, body.max.y), rows, graph);
@@ -1666,18 +2104,22 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 	if (graph) GraphLegend(c, lanes, GraphRow(c));
 
 	// The whole demo, with the window you are looking at.
-	dl->AddLine(ImVec2(area.min.x, strip.min.y + 0.5f), ImVec2(area.max.x, strip.min.y + 0.5f), Wash(0x0d), 1.0f);
+	dl->AddLine(ImVec2(area.min.x, strip.min.y + 0.5f), ImVec2(area.max.x, strip.min.y + 0.5f), s.line, 1.0f);
 	{
 		const DemoModel& d = c.m.demo;
-		const char* label = Fmt("%s \xC2\xB7 %s \xC2\xB7 %s", T("Whole demo"), TimeText(d, d.lastTick, false), T("drag to scroll"));
-		TextIn(dl, FontRole::Small, Rect(area.min.x + S(12.0f), strip.min.y, lanesX0 - S(12.0f), strip.max.y), Ink::Faint, label, 0.0f);
+		const char* fullLabel = Fmt("%s \xC2\xB7 %s \xC2\xB7 %s", T("Whole demo"), TimeText(d, d.lastTick, false), T("drag to scroll"));
+		const char* label = !d.loaded ? T("No demo loaded")
+			: (!d.killsComplete ? T("Reading the rounds from the demo...") : fullLabel);
+		char labelBuf[160];
+		const char* shown = Ellipsize(FontRole::Small, label, std::max(0.0f, lanesX0 - area.min.x - S(24.0f)), labelBuf, sizeof(labelBuf));
+		TextIn(dl, FontRole::Small, Rect(area.min.x + S(12.0f), strip.min.y, lanesX0 - S(12.0f), strip.max.y),
+			d.loaded ? Ink::Muted : Ink::Faint, shown, 0.0f);
 		DemoStrip(c, Rect(lanesX0, strip.min.y, lanesX1, strip.max.y), v);
 	}
-	dl->AddLine(ImVec2(area.min.x, footer.min.y + 0.5f), ImVec2(area.max.x, footer.min.y + 0.5f), Wash(0x0d), 1.0f);
-	Footer(c, footer, graph);
+	dl->AddLine(ImVec2(area.min.x, footer.min.y + 0.5f), ImVec2(area.max.x, footer.min.y + 0.5f), s.line, 1.0f);
+	Footer(c, footer, v, graph);
 	SceneMenus(c, &v);
 	g_view = v;
-	(void)s;
 }
 
 // ---------------------------------------------------------------------------------------- slim
@@ -1703,16 +2145,62 @@ void Slim(PanelCtx& c, const Rect& area) {
 	if (r && r->endTick > r->startTick) { v.t0 = r->startTick; v.t1 = r->endTick; }
 	else { v.t0 = ph - 30.0 * TickRate(d); v.t1 = ph + 30.0 * TickRate(d); Clamp(c, v); }
 
-	if (r) {
+	if (!d.loaded) {
+		TextIn(dl, FontRole::Small, Rect(strip.min.x, strip.min.y, strip.max.x, strip.min.y + S(16.0f)), Ink::Muted, T("No demo loaded"), 0.5f);
+	} else if (r) {
 		Caption(dl, ImVec2(strip.min.x, strip.min.y), Ink::Muted, TF("Round {0}", r->number), 1.4f, FontRole::Tiny);
 		const char* span = Fmt("%s \xE2\x80\x93 %s", TimeText(d, r->startTick, false), TimeText(d, r->endTick, false));
 		const float sw = TextSize(FontRole::NumSmall, span).x;
 		Text(dl, FontRole::NumSmall, ImVec2(strip.max.x - sw, strip.min.y - S(1.0f)), Ink::Muted, span);
 	}
 	const float trackY = strip.min.y + S(35.0f);
-	dl->AddRectFilled(ImVec2(strip.min.x, trackY - S(2.0f)), ImVec2(strip.max.x, trackY + S(2.0f)), Wash(0x26), S(2.0f));
+	dl->AddRectFilled(ImVec2(strip.min.x, trackY - S(2.0f)), ImVec2(strip.max.x, trackY + S(2.0f)), Wash(0x2e), S(2.0f));
+
+	// Pre-compute hover/hit on keys and >=24x24px kill marks before drawing so marks can show hover rings.
+	bool hov, held;
+	ImGuiID iid;
+	const bool pressed = Hit("slimstrip", strip, &hov, &held, &iid);
+	const ImVec2 m = ImGui::GetIO().MousePos;
+	int keyHit = -1;
+	if (pressed || hov) {
+		float best = S(9.0f);
+		for (size_t i = 0; i < p.keys.size(); ++i) {
+			const float dx = std::fabs(v.X(p.keys[i].tick) - m.x);
+			if (dx <= best && std::fabs(m.y - trackY) <= S(12.0f)) { best = dx; keyHit = (int)i; }
+		}
+	}
+	// >=24x24px kill/event mark hit box; watched-player kills take priority inside the hit radius.
+	const DemoModel::Event* markHit = nullptr;
+	if ((hov || pressed) && keyHit < 0 && std::fabs(m.y - dotY) <= S(12.0f)) {
+		const float reach = std::max(S(12.0f), S(7.0f) * KillMarkScale(c));
+		float bestW = reach + 1.0f, bestAny = reach + 1.0f;
+		const DemoModel::Event* anyEv = nullptr;
+		for (const DemoModel::Event& e : d.events) {
+			if (!EventText(e) || !v.Visible(e.tick, reach)) continue;
+			const float dx = std::fabs(v.X(e.tick) - m.x);
+			if (dx > reach) continue;
+			if (d.WatchedRole(e) != 0 && dx < bestW) { bestW = dx; markHit = &e; }
+			if (dx < bestAny) { bestAny = dx; anyEv = &e; }
+		}
+		if (!markHit) markHit = anyEv;
+		if (hov && markHit) {
+			ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+			Tooltip(EventText(*markHit));
+		}
+	}
 
 	dl->PushClipRect(strip.min, strip.max, true);
+	// Render range (top rail) & playback loop (bottom green rail) visibility in Slim mode.
+	if (tl.renderRange && tl.renderOut > tl.renderIn) {
+		const float xa = std::clamp(v.X(tl.renderIn), strip.min.x, strip.max.x);
+		const float xb = std::clamp(v.X(tl.renderOut), strip.min.x, strip.max.x);
+		if (xb > xa) dl->AddRectFilled(ImVec2(xa, trackY - S(7.0f)), ImVec2(xb, trackY - S(4.0f)), Fade(kRangeGrey, 0.70f), S(1.5f));
+	}
+	if (tl.loopOn && tl.loopOut > tl.loopIn) {
+		const float xa = std::clamp(v.X(tl.loopIn), strip.min.x, strip.max.x);
+		const float xb = std::clamp(v.X(tl.loopOut), strip.min.x, strip.max.x);
+		if (xb > xa) dl->AddRectFilled(ImVec2(xa, trackY + S(4.0f)), ImVec2(xb, trackY + S(7.0f)), Fade(kLoopGreen, tl.loopReady ? 0.90f : 0.45f), S(1.5f));
+	}
 	// The camera path's range and keys.
 	const Gesture& g = G();
 	const int shift = g.type == Gesture::Keys && g.slim ? g.dt : 0;
@@ -1729,42 +2217,35 @@ void Slim(PanelCtx& c, const Rect& area) {
 	for (int pass = 0; pass < 2; ++pass)
 		for (const DemoModel::Event& e : d.events) {
 			if (!v.Visible(e.tick, S(5.0f)) || (d.WatchedRole(e) != 0) != (pass == 1)) continue;
-			EventMark(dl, d, e, ImVec2(v.X(e.tick), dotY), KillMarkRadius(c, d, e) * 0.9f);
+			const ImVec2 pt(v.X(e.tick), dotY);
+			const float mr = KillMarkRadius(c, d, e) * 0.9f;
+			if (markHit == &e) dl->AddCircle(pt, mr + S(3.0f), Fade(Ink::Strong, 0.75f), 20, S(1.5f));
+			EventMark(dl, d, e, pt, mr);
 		}
 	for (size_t i = 0; i < p.keys.size(); ++i) {
 		const bool sel = KeySelected(p, (int)i);
 		const double t = p.keys[i].tick + (sel ? shift : 0);
 		if (!v.Visible(t, S(6.0f))) continue;
-		Diamond(dl, ImVec2(v.X(t), trackY), S(7.0f), sel ? Acc().base : Rgb(0xffffff));
+		const float rad = keyHit == (int)i ? S(8.0f) : S(7.0f);
+		Diamond(dl, ImVec2(v.X(t), trackY), rad, sel ? Acc().base : Ink::Strong);
 	}
-	dl->PopClipRect();
-	// The playhead: a white line with a knob.
-	if (v.Visible(ph)) {
-		const float x = v.X(ph);
-		dl->AddLine(ImVec2(x, dotY + S(1.0f)), ImVec2(x, strip.max.y - S(2.0f)), Rgb(0xffffff), S(2.0f));
-		dl->AddCircleFilled(ImVec2(x, knobY), S(7.0f) + S(3.0f), Ink::OnFill);
-		dl->AddCircleFilled(ImVec2(x, knobY), S(7.0f), Rgb(0xffffff));
-	}
-
-	// Press: a key selects it (and drags it); anywhere else scrubs the round.
-	bool hov, held;
-	ImGuiID iid;
-	const bool pressed = Hit("slimstrip", strip, &hov, &held, &iid);
-	const ImVec2 m = ImGui::GetIO().MousePos;
-	int keyHit = -1;
-	if (pressed || hov) {
-		float best = S(7.0f);
-		for (size_t i = 0; i < p.keys.size(); ++i) {
-			const float dx = std::fabs(v.X(p.keys[i].tick) - m.x);
-			if (dx <= best && std::fabs(m.y - trackY) <= S(10.0f)) { best = dx; keyHit = (int)i; }
+	// Pending seek target tick if seeking inside this round.
+	if ((tl.seekInFlight || g_roundAim >= 0) && d.loaded) {
+		const double tgt = g_roundAim >= 0 ? (double)g_roundAim : tl.seekTarget;
+		if (v.Visible(tgt)) {
+			const float tx = v.X(tgt);
+			dl->AddLine(ImVec2(tx, dotY + S(1.0f)), ImVec2(tx, strip.max.y - S(2.0f)), Fade(Ink::Warn, 0.85f), S(1.5f));
 		}
 	}
-	// The watched player's kills and deaths (the big marks) are buttons: a click goes to the moment.
-	const DemoModel::Event* markHit = nullptr;
-	if ((hov || pressed) && keyHit < 0 && std::fabs(m.y - dotY) <= S(8.0f) * KillMarkScale(c)) {
-		markHit = EventNear(d, v, m.x, S(5.0f) * KillMarkScale(c));
-		if (hov && markHit) Tooltip(EventText(*markHit));
-		if (markHit && d.WatchedRole(*markHit) == 0) markHit = nullptr;
+	dl->PopClipRect();
+	// The playhead: unified kPlayheadRed stem & knob with dark contrast casing across Studio & Viewfinder.
+	if (v.Visible(ph)) {
+		const float x = v.X(ph);
+		dl->AddLine(ImVec2(x, dotY + S(1.0f)), ImVec2(x, strip.max.y - S(2.0f)), Ink::OnFill, S(4.0f));
+		dl->AddLine(ImVec2(x, dotY + S(1.0f)), ImVec2(x, strip.max.y - S(2.0f)), kPlayheadRed, S(2.0f));
+		dl->AddCircleFilled(ImVec2(x, knobY), S(7.0f) + S(2.5f), Ink::OnFill);
+		dl->AddCircleFilled(ImVec2(x, knobY), S(7.0f), kPlayheadRed);
+		dl->AddCircleFilled(ImVec2(x, knobY), S(2.2f), Ink::Strong);
 	}
 	if (pressed) {
 		const int b = PressedButton();
@@ -1784,7 +2265,7 @@ void Slim(PanelCtx& c, const Rect& area) {
 			if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) SeekTo(c, ng.tick);
 		} else if (b == 0 && markHit) {
 			SeekTo(c, markHit->tick);
-		} else if (b == 0) {
+		} else if (b == 0 && d.loaded) {
 			Gesture& ng = Begin(Gesture::Scrub, iid);
 			ng.slim = true;
 			Scrub(c, SnapTick(tl, v, std::clamp(v.T(m.x), v.t0, v.t1)));
@@ -1853,6 +2334,8 @@ void Keys(PanelCtx& c, const Rect& area) {
 		const int by = io.KeyShift ? 10 : 1;
 		if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true)) Nudge(c, -by);
 		if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, true)) Nudge(c, by);
+		if (c.m.demo.loaded && ImGui::IsKeyPressed(ImGuiKey_UpArrow, false)) JumpKill(c, -1);
+		if (c.m.demo.loaded && ImGui::IsKeyPressed(ImGuiKey_DownArrow, false)) JumpKill(c, 1);
 	}
 	if (!io.KeyCtrl && !io.KeyAlt && !io.KeyShift && !SlimMode()) {
 		auto plain = [&](ImGuiKey key) { return PlainKeyFree(c, key) && ImGui::IsKeyPressed(key, false); };
@@ -1878,7 +2361,8 @@ bool TimelineTakesKey(int level, int key, bool ctrl, bool alt) {
 		return level == kTimelineKeysAll && (key == ImGuiKey_A || key == ImGuiKey_C || key == ImGuiKey_V || key == ImGuiKey_X);
 	}
 	if (level != kTimelineKeysAll || ctrl) return false;
-	if (alt) return key == ImGuiKey_LeftArrow || key == ImGuiKey_RightArrow;
+	if (alt) return key == ImGuiKey_LeftArrow || key == ImGuiKey_RightArrow
+		|| key == ImGuiKey_UpArrow || key == ImGuiKey_DownArrow;
 	switch (key) {
 	case ImGuiKey_Delete: case ImGuiKey_Backspace: case ImGuiKey_UpArrow: case ImGuiKey_DownArrow:
 	case ImGuiKey_U: case ImGuiKey_M: case ImGuiKey_I: case ImGuiKey_O: case ImGuiKey_Backslash: return true;

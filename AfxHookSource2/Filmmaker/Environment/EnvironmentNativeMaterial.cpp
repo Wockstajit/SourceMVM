@@ -356,7 +356,7 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
             }
         }
         const bool reuseRecords=recordCache.valid&&NativeRecordReuse.load(std::memory_order_relaxed);
-        if(reuseRecords){state.glassCookies=recordCache.glassCookies;++state.proofRecordReuses;}
+        if(reuseRecords){state.glassCookies=recordCache.glassCookies.Get();++state.proofRecordReuses;}
         else{
         ++state.proofRecordBuilds;records.clear();
         records.reserve(set.lights.size()+
@@ -858,6 +858,11 @@ bool ProofResources(ID3D11Device* device,ID3D11DeviceContext* ctx,const D3D11_VI
         const Vec3 low=skybox?skybox->low:Vec3{-32768,-32768,-32768},high=skybox?skybox->high:Vec3{32768,32768,32768};
         state.skyboxBinding=Relight::SkyboxAmbientProbe(device,low,high,Relight::AmbientFill(state.frame.relight));
     }
+    state.boundLighting.clear();
+    if(state.glassCookies)state.boundLighting.emplace_back(state.glassCookies);
+    for(const auto* b:{&state.probeBinding,&state.skyboxBinding})
+        for(IUnknown* held:std::initializer_list<IUnknown*>{b->constants,b->irradiance,b->sunOcclusion,b->sampler,b->reflection,b->reflectionNorm,b->distance})
+            if(held)state.boundLighting.emplace_back(held);
     state.proofPreparedView=view;state.proofPreparedViewport=nativeViewport;state.proofViewport=viewport;
     state.proofPreparedGeneration=generation;state.proofResourcesReady=true;++state.proofUploads;
     return true;

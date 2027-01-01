@@ -108,44 +108,60 @@ public:
 		// The name over the field, so a preset's name gets the list's whole width.
 		CfgCam::RowCaption(col.Take(20.0f), T("Starter presets"), true);
 		const int pick = CfgCam::PickRow(col, "preset", "", names.data(), (int)names.size(), current, T("Choose\xE2\x80\xA6"));
-		// Loading a preset, or Reset, over an edited graph asks first. asking: -1 no, -2 Reset, else the preset.
-		float& asking = c.Value("config.nodes.replace", -1.0f);
-		if (!m.edited || (int)asking >= (int)presets.size()) asking = -1.0f;
+		// Loading a preset, or Reset, over an edited graph asks first (non-persisted transient state).
+		if (!m.edited || m_replaceAsk >= (int)presets.size()) m_replaceAsk = -1;
 		if (pick >= 0) {
-			if (m.edited) asking = (float)pick;
+			if (m.edited) m_replaceAsk = pick;
 			else c.act.Run("mirv_filmmaker nodes preset %s", presets[(size_t)pick].key);
 		}
 
-		// The graph editor and the graph's Reset.
+		// The graph editor (ButtonKind::Toggled when open — never Primary) and the graph's Reset.
 		const bool open = NodesGraph::IsOpen(c);
-		const char* buttons[2] = { open ? T("Close Graph Editor") : T("Open Graph Editor"), T("Reset") };
-		const bool lit[2] = { open, false };
-		const bool enabled[2] = { true, m.on };
-		const int b = FitButtonRow(col, "graph", nullptr, buttons, 2, lit, enabled);
-		if (b == 0) NodesGraph::SetOpen(c, !open);
-		else if (b == 1) {
-			if (m.edited) asking = -2.0f;
-			else c.act.Run("mirv_filmmaker nodes reset");
-		}
-		if (asking != -1.0f) {
-			const int r = ConfirmRow(col, "replace", T("Replace the current graph?"), asking == -2.0f ? T("Reset") : T("Replace"));
-			if (r == 1) {
-				if (asking == -2.0f) c.act.Run("mirv_filmmaker nodes reset");
-				else c.act.Run("mirv_filmmaker nodes preset %s", presets[(size_t)asking].key);
+		const char* openLbl = open ? T("Close Graph Editor") : T("Open Graph Editor");
+		const char* resetLbl = T("Reset");
+		const bool resetEn = m.on || m.edited;
+		const float avail = col.Right() - col.Left();
+		const float gap = S(6.0f);
+		const float ow = ButtonWidth(openLbl), rw = ButtonWidth(resetLbl);
+		if (ow + rw + gap <= avail) {
+			const Rect row = col.Row(Surf().controlH);
+			const float w0 = std::max(ow, avail - rw - gap);
+			if (Button("open", Rect(row.min.x, row.min.y, row.min.x + w0, row.max.y), openLbl,
+				open ? ButtonKind::Toggled : ButtonKind::Plain))
+				NodesGraph::SetOpen(c, !open);
+			if (Button("reset", Rect(row.min.x + w0 + gap, row.min.y, row.max.x, row.max.y), resetLbl,
+				ButtonKind::Quiet, resetEn)) {
+				if (m.edited) m_replaceAsk = -2;
+				else c.act.Run("mirv_filmmaker nodes reset");
 			}
-			if (r != 0) asking = -1.0f;
+		} else {
+			if (Button("open", col.Row(Surf().controlH), openLbl, open ? ButtonKind::Toggled : ButtonKind::Plain))
+				NodesGraph::SetOpen(c, !open);
+			if (Button("reset", col.Row(Surf().controlH), resetLbl, ButtonKind::Quiet, resetEn)) {
+				if (m.edited) m_replaceAsk = -2;
+				else c.act.Run("mirv_filmmaker nodes reset");
+			}
+		}
+		if (m_replaceAsk != -1) {
+			const int r = ConfirmRow(col, "replace", T("Replace the current graph?"), m_replaceAsk == -2 ? T("Reset") : T("Replace"));
+			if (r == 1) {
+				if (m_replaceAsk == -2) c.act.Run("mirv_filmmaker nodes reset");
+				else c.act.Run("mirv_filmmaker nodes preset %s", presets[(size_t)m_replaceAsk].key);
+			}
+			if (r != 0) m_replaceAsk = -1;
 		}
 
-		// The graph's nodes.
+		// The graph's nodes. Dynamic ListRowHeight prevents clipping long translated names; when the
+		// master Effect Nodes switch is OFF, child switches render disabled/desaturated (GAZE-07)
+		// while rows remain selectable so users can still inspect nodes.
 		col.Gap(4.0f);
 		ListCaption(col, T("Graph nodes"));
 		const int sel = NodesGraph::SelectedId(m);
 		const float clipMinY = dl->GetClipRectMin().y;
 		const float clipMaxY = dl->GetClipRectMax().y;
 		for (const Node& n : m.nodes) {
-			const Rect rowR = col.Take(Metric::ListRowH, true);
-			if (rowR.max.y < clipMinY || rowR.min.y > clipMaxY) continue;
 			const std::string meta = std::string(TagOf(n)) + " \xC2\xB7 " + TypeName(n);
+			const bool hasSw = !n.Output();
 			bool on = n.enabled;
 			bool toggled = false;
 			ListRowSpec spec;
@@ -153,12 +169,25 @@ public:
 			spec.meta = meta.c_str();
 			spec.selected = n.id == sel;
 			spec.marker = ListRowSpec::Marker::Square;
-			spec.markerColor = n.enabled ? AccentOf(n) : Fade(AccentOf(n), 0.45f);
-			spec.hasSwitch = !n.Output();
+			spec.markerColor = (m.on && n.enabled) ? AccentOf(n) : Fade(AccentOf(n), m.on ? 0.40f : 0.30f);
+			spec.hasSwitch = hasSw;
 			spec.switchOn = &on;
 			spec.switchChanged = &toggled;
+			const float h = std::max(S(Metric::ListRowH), ListRowHeight(spec, area.W()));
+			const Rect rowR = col.Take(h / Scale(), true);
+			if (rowR.max.y < clipMinY || rowR.min.y > clipMaxY) continue;
 			ImGui::PushID(n.id);
-			const bool clicked = ListRow("node", rowR, spec);
+			bool clicked = false;
+			if (m.on || !hasSw) {
+				clicked = ListRow("node", rowR, spec);
+			} else {
+				const float swW = S(Metric::SwitchW) + S(14.0f);
+				const Rect bodyR(rowR.min.x, rowR.min.y, rowR.max.x - swW, rowR.max.y);
+				if (spec.selected) dl->AddRectFilled(ImVec2(bodyR.max.x, rowR.min.y), rowR.max, Acc().tint);
+				spec.hasSwitch = false;
+				clicked = ListRow("node", bodyR, spec);
+				Switch("sw", Rect(rowR.max.x - S(14.0f) - S(Metric::SwitchW), rowR.min.y, rowR.max.x - S(14.0f), rowR.max.y), on, false);
+			}
 			ImGui::PopID();
 			if (clicked && n.id != sel) c.act.Run("mirv_filmmaker nodes select %d", n.id);
 			if (toggled) c.act.Run("mirv_filmmaker nodes enable %d %d", n.id, n.enabled ? 0 : 1);
@@ -169,6 +198,15 @@ public:
 		col.Gap(8.0f);
 		ListCaption(col, T("Add node"));
 		SearchField("search", col.Row(30.0f), m_query, (int)sizeof(m_query), T("Search"), nullptr);
+		if (m_query[0] && ImGui::IsItemDeactivated()
+			&& (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false))) {
+			for (const TypeInfo& ty : Types()) {
+				if (TypeMatches(ty, m_query)) {
+					c.act.Run("mirv_filmmaker nodes add %s", ty.token);
+					break;
+				}
+			}
+		}
 		AddBox(c, col, dl);
 		col.Gap(8.0f);
 		return col.Used();
@@ -196,7 +234,13 @@ public:
 		h.summary = m_summary.c_str();
 	}
 
-	float HeadActionsWidth(PanelCtx&) override { return ButtonWidth(T("Duplicate")) + S(8.0f) + ButtonWidth(T("Delete")); }
+	float HeadActionsWidth(PanelCtx& c) override {
+		const NodesModel& m = c.m.nodes;
+		const Node* sel = m.Find(NodesGraph::SelectedId(m));
+		float w = ButtonWidth(T("Duplicate")) + S(8.0f) + ButtonWidth(T("Delete"));
+		if (sel && !sel->Output()) w += S(8.0f) + S(Metric::SwitchW) + S(6.0f);
+		return w;
+	}
 
 	void HeadActions(PanelCtx& c, const Rect& r) override {
 		const NodesModel& m = c.m.nodes;
@@ -204,6 +248,14 @@ public:
 		const bool can = sel && !sel->Output();
 		const float h = S(Surf().controlH), y = r.Center().y - h * 0.5f;
 		float x = r.max.x;
+		if (can) {
+			bool on = sel->enabled;
+			const float sw = S(Metric::SwitchW) + S(6.0f);
+			if (Switch("node.on", Rect(x - sw, r.min.y, x, r.max.y), on, m.on))
+				c.act.Run("mirv_filmmaker nodes enable %d %d", sel->id, sel->enabled ? 0 : 1);
+			Tooltip(sel->enabled ? T("Off") : T("On"), "Ctrl+B");
+			x -= sw + S(8.0f);
+		}
 		const float dw = ButtonWidth(T("Delete"));
 		if (Button("delete", Rect(x - dw, y, x, y + h), T("Delete"), ButtonKind::Danger, can) && can)
 			c.act.Run("mirv_filmmaker nodes remove %d", sel->id);
@@ -220,13 +272,19 @@ public:
 		const NodesModel& m = c.m.nodes;
 		const Node* sel = m.Find(NodesGraph::SelectedId(m));
 
-		if (Group(c, col, "config.nodes.params", T("NODE INSPECTOR"), true)) {
-			if (!sel) NoteRow(col, T("Select a node"));
-			else Params(c, col, *sel);
+		if (!m.on) {
+			const ButtonKind ctaKind = NodesGraph::IsOpen(c) ? ButtonKind::Plain : ButtonKind::Primary;
+			if (NoticeBanner("nodes.off", col, NoticeTone::Info, T("EFFECT NODES"), T(kTip), T("On"), ctaKind))
+				c.act.Run("mirv_filmmaker nodes toggle");
 		}
 
-		// Mask input: Full frame plus one choice per mask node. Only an effect takes one; on a mask or
-		// Final Output the row stays, disabled.
+		if (Group(c, col, "config.nodes.params", T("NODE INSPECTOR"), true)) {
+			if (!sel) NoteRow(col, T("Select a node"));
+			else Params(c, col, *sel, m.on);
+		}
+
+		// Mask input: Full frame plus one choice per mask node. Only an effect takes one; on a mask,
+		// Final Output, or no selection the group collapses into a quiet secondary drawer (A-20).
 		const bool wants = sel && !sel->mask && !sel->Output();
 		std::vector<const char*> labels;
 		std::vector<int> ids;
@@ -245,9 +303,9 @@ public:
 				if (wire && ids[i] == wire->from) cur = (int)i;
 		}
 		const char* summary = cur >= 0 ? labels[(size_t)cur] : nullptr;
-		if (Group(c, col, "config.nodes.mask", T("Mask input connection"), true, summary)) {
-			const int pick = CfgCam::OptionGrid(col, "maskin", nullptr, labels.data(), (int)labels.size(), 2, cur, wants);
-			if (pick >= 0 && wants && pick != cur) {
+		if (Group(c, col, "config.nodes.mask", T("Mask input connection"), wants, summary)) {
+			const int pick = OptionChips("maskin", col, nullptr, labels.data(), (int)labels.size(), cur, wants && m.on);
+			if (pick >= 0 && wants && m.on && pick != cur) {
 				if (pick == 0) {
 					if (wire) c.act.Run("mirv_filmmaker nodes disconnect %d", wire->id);
 				} else {
@@ -273,9 +331,24 @@ public:
 		static const Shortcut keys[] = {
 			{ { "Del" }, 1, TX("Delete") },
 			{ { "Ctrl", "D" }, 2, TX("Duplicate") },
+			{ { "Ctrl", "B" }, 2, TX("Muted") },
+			{ { "Home" }, 1, TX("Frame all") },
 		};
 		out = keys;
 		return (int)(sizeof(keys) / sizeof(keys[0]));
+	}
+
+	bool Escape(PanelCtx& c) override {
+		if (NodesGraph::Escape(c)) return true;
+		if (m_replaceAsk != -1) { m_replaceAsk = -1; return true; }
+		if (m_query[0]) { m_query[0] = '\0'; return true; }
+		return false;
+	}
+
+	void Leave(PanelCtx&) override {
+		m_replaceAsk = -1;
+		m_lastParam.clear();
+		NodesGraph::Leave();
 	}
 
 	void Overlay(PanelCtx& c, const Rect& game) override {
@@ -300,17 +373,20 @@ private:
 				if (ty.cat == cat && TypeMatches(ty, m_query)) rows.push_back({ cat, &ty, 0 });
 		}
 		if (rows.empty()) {
-			NoteRow(col, T("No results"));
+			if (EmptyState("addempty", col, Icon::Search, T("No results"), nullptr,
+				searching ? T("Clear search") : nullptr, ButtonKind::Plain)) {
+				m_query[0] = '\0';
+			}
 			return;
 		}
 
 		const float rowH = S(kAddRowH);
 		const float contentH = rowH * (float)rows.size();
 		const int shownRows = std::min((int)rows.size(), kAddRowsShown);
-		const Rect box = col.Take(kAddRowH * (float)shownRows + 2.0f);
+		const Rect box = col.Take((rowH * (float)shownRows + 2.0f) / Scale());
 		const Surface& sf = Surf();
-		dl->AddRectFilled(box.min, box.max, Wash(0x06), S(sf.controlRadius));
-		dl->AddRect(box.min, box.max, sf.controlLine, S(sf.controlRadius), 0, 1.0f);
+		dl->AddRectFilled(box.min, box.max, sf.well, S(sf.controlRadius));
+		dl->AddRect(box.min, box.max, sf.line, S(sf.controlRadius), 0, 1.0f);
 		const Rect inner(box.min.x + 1.0f, box.min.y + 1.0f, box.max.x - 1.0f, box.max.y - 1.0f);
 
 		const float scroll = BeginScroll("addbox", inner);
@@ -359,8 +435,9 @@ private:
 	// A category's fold in the Add node box, folded at first (config.nodes.cat.0 … .8).
 	static bool& CatOpen(PanelCtx& c, Cat cat) { return c.Flag(Fmt("config.nodes.cat.%d", (int)cat), false); }
 	// The selected node's settings, one row each: a switch, a choice, or a slider (NODE_SCHEMAS).
-	void Params(PanelCtx& c, Column& col, const Node& n) {
+	void Params(PanelCtx& c, Column& col, const Node& n, bool enabled) {
 		const int rows = SchemaCount(n.type);
+		if (!ImGui::IsAnyItemActive()) m_lastParam.clear();
 		ImGui::PushID(n.id);
 		for (int i = 0; i < rows; ++i) {
 			const ParamDef* def = SchemaAt(n.type, i);
@@ -370,7 +447,7 @@ private:
 			ImGui::PushID(inf.idx);
 			if (inf.isBool) {
 				bool on = cur > 0.5f;
-				if (SwitchRow("b", col, inf.name.c_str(), on, on ? T("On") : T("Off")))
+				if (SwitchRow("b", col, inf.name.c_str(), on, on ? T("On") : T("Off"), enabled))
 					c.act.Run("mirv_filmmaker nodes param %d %d %d", n.id, inf.idx, on ? 1 : 0);
 			} else if (!inf.opts.empty()) {
 				std::vector<const char*> labels;
@@ -380,7 +457,7 @@ private:
 					labels.push_back(inf.opts[k].second.c_str());
 					if (inf.opts[k].first == r) selIdx = (int)k;
 				}
-				const int pick = CfgCam::OptionGrid(col, "o", inf.name.c_str(), labels.data(), (int)labels.size(), 3, selIdx);
+				const int pick = OptionChips("o", col, inf.name.c_str(), labels.data(), (int)labels.size(), selIdx, enabled);
 				if (pick >= 0 && pick != selIdx) c.act.Run("mirv_filmmaker nodes param %d %d %d", n.id, inf.idx, inf.opts[(size_t)pick].first);
 			} else {
 				float v = std::clamp(cur, inf.min, inf.max);
@@ -389,8 +466,10 @@ private:
 				spec.max = inf.max;
 				spec.step = CfgCam::StepOf(inf.dec);
 				spec.fillFromZero = inf.min < 0.0f && inf.max > 0.0f;
+				spec.hasDefault = true;
+				spec.defaultValue = DefaultParam(n.type, inf.idx);
 				const std::string text = ParamText(inf, cur);
-				if (SliderRow("s", col, inf.name.c_str(), v, spec, text.c_str())) {
+				if (SliderRow("s", col, inf.name.c_str(), v, spec, text.c_str(), enabled)) {
 					const std::string line = Fmt("mirv_filmmaker nodes param %d %d %.*f", n.id, inf.idx, inf.dec, (double)v);
 					if (line != m_lastParam) {
 						m_lastParam = line;
@@ -400,10 +479,27 @@ private:
 			}
 			ImGui::PopID();
 		}
+		if (rows > 0) {
+			col.Gap(Metric::SpaceXs);
+			const bool canReset = enabled && !NodeAtDefault(n);
+			if (Button("resetnode", col.Row(Surf().controlH), T("Reset"), ButtonKind::Quiet, canReset)) {
+				m_lastParam.clear();
+				for (int i = 0; i < rows; ++i) {
+					const ParamDef* def = SchemaAt(n.type, i);
+					if (!def || def->idx < 0 || def->idx >= 8) continue;
+					const float dv = DefaultParam(n.type, def->idx);
+					if (std::fabs(n.p[def->idx] - dv) > 1e-4f) {
+						if (def->isBool) c.act.Run("mirv_filmmaker nodes param %d %d %d", n.id, def->idx, dv > 0.5f ? 1 : 0);
+						else c.act.Run("mirv_filmmaker nodes param %d %d %.*f", n.id, def->idx, def->dec, (double)dv);
+					}
+				}
+			}
+		}
 		ImGui::PopID();
 	}
 
-	char m_query[32] = {};
+	int m_replaceAsk = -1;
+	char m_query[64] = {};
 	std::string m_caption, m_title, m_summary, m_status, m_lastParam;
 };
 

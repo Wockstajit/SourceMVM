@@ -43,14 +43,7 @@ std::vector<fs::path> PackageFiles(const fs::path &vpk) {
 }
 
 void AddShared(MapSources &s) {
-    const fs::path game = s.cs2Root / "game";
-    for (const std::string &folder : GameInfoSearchPaths(game / "csgo" / "gameinfo.gi")) {
-        const fs::path dir = game / fs::u8path(folder) / "pak01_dir.vpk";
-        std::error_code ec;
-        if (!fs::is_regular_file(dir, ec)) continue;
-        s.resources.Add(std::make_shared<Vpk>(dir));
-        s.files.push_back(dir);
-    }
+    for (const fs::path &dir : MountGamePackages(s.resources, s.cs2Root)) s.files.push_back(dir);
 }
 
 // Lightweight parser for `"path" "<value>"` lines in libraryfolders.vdf (avoids std::regex overhead).
@@ -82,6 +75,19 @@ void ParseLibraryFoldersVdf(const std::string &text, std::vector<fs::path> &libr
 bool ValidMapName(const std::string &map) {
     return !map.empty() && map.size() < 100 &&
            map.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos;
+}
+
+std::vector<fs::path> MountGamePackages(PackageSet &resources, const fs::path &cs2Root) {
+    std::vector<fs::path> mounted;
+    const fs::path game = cs2Root / "game";
+    for (const std::string &folder : GameInfoSearchPaths(game / "csgo" / "gameinfo.gi")) {
+        const fs::path dir = game / fs::u8path(folder) / "pak01_dir.vpk";
+        std::error_code ec;
+        if (!fs::is_regular_file(dir, ec)) continue;
+        resources.Add(std::make_shared<Vpk>(dir));
+        mounted.push_back(dir);
+    }
+    return mounted;
 }
 
 fs::path ResolveCs2Root() {

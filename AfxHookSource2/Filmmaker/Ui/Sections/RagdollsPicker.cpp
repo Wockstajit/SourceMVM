@@ -172,6 +172,22 @@ void Picker::Sync(PanelCtx& c) {
 	if (m_open) Refresh(m);
 }
 
+void Picker::ClearFilters() {
+	m_fSource = m_fStance = m_fWeapon = m_fArea = 0;
+	m_search[0] = 0;
+	m_top = 0;
+}
+
+bool Picker::Escape(PanelCtx& c) {
+	if (m_search[0]) {
+		m_search[0] = 0;
+		m_top = 0;
+		return true;
+	}
+	SetOpen(c, false);
+	return true;
+}
+
 bool Picker::Filtering() const { return m_fSource || m_fStance || m_fWeapon || m_fArea || m_search[0]; }
 
 void Picker::SetFilter(int& filter, int value) {
@@ -259,7 +275,7 @@ float Picker::ListActionsWidth() { return S(24.0f) * 2.0f + S(4.0f); }
 
 void Picker::ListActions(PanelCtx&, const Rect& r) {
 	const int n = (int)m_filtered.size();
-	const float bw = S(24.0f), bh = std::min(r.H(), S(22.0f)), y = r.Center().y - bh * 0.5f;
+	const float bw = S(24.0f), bh = std::min(r.H(), S(24.0f)), y = r.Center().y - bh * 0.5f;
 	const Rect next(r.max.x - bw, y, r.max.x, y + bh);
 	const Rect prev(next.min.x - S(4.0f) - bw, y, next.min.x - S(4.0f), y + bh);
 	if (IconButton("prev", prev, Icon::ChevronLeft, ButtonKind::Plain, m_top > 0)) Scroll(-kRows);
@@ -270,26 +286,49 @@ float Picker::List(PanelCtx& c, const Rect& area, float scroll) {
 	const M& m = c.m.ragdolls;
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 	const float top = area.min.y - scroll;
-	float y = top + S(2.0f);
+	float y = top + S(6.0f);
 	const float padX = S(14.0f);
 	const int n = (int)m_filtered.size();
 
-	// The page line, or why the list is empty. One line either way, so the rows never move.
+	// Always-visible search bar (+ Clear when filtering) right above the clip list so search-and-assign
+	// needs zero tab switches back and forth to the Filter tab.
+	{
+		const float sh = S(30.0f);
+		const bool filt = Filtering();
+		const float cw = filt ? ButtonWidth(T("Clear")) : 0.0f;
+		const float cGap = filt ? S(6.0f) : 0.0f;
+		const Rect sr(area.min.x + padX, y, area.max.x - padX - cw - cGap, y + sh);
+		if (SearchField("listsearch", sr, m_search, (int)sizeof(m_search), T("Search"), nullptr)) m_top = 0;
+		if (filt && Button("listclear", Rect(sr.max.x + cGap, y, area.max.x - padX, y + sh), T("Clear"), ButtonKind::Plain))
+			ClearFilters();
+		y += sh + S(4.0f);
+	}
+
+	// The page line, or actionable empty/loading/error state.
 	{
 		const Rect line(area.min.x + padX, y, area.max.x - padX, y + S(22.0f));
 		if (n) {
 			TextIn(dl, FontRole::Small, line, Ink::Faint, TF("Page {0} / {1}", m_top / kRows + 1, (n + kRows - 1) / kRows), 0.0f);
 			y = line.max.y;
 		} else {
+			const bool missingPack = m.catalogLoaded && (!m.catalog || m.catalog->empty());
 			const char* why = !m.catalogLoaded ? T("Loading clips\xE2\x80\xA6")
-				: TF("No clips match these filters. Clear filters to see all {0}.", m.catalog ? (int)m.catalog->size() : 0);
-			const Rect wrap(line.min.x, line.min.y + S(4.0f), line.max.x, line.min.y + S(60.0f));
-			FixedText(wrap, FontRole::Small, why, Ink::Muted, 3);
+				: missingPack ? TF("No clips for this source: {0}", m.daStatus.empty() ? "?" : m.daStatus.c_str())
+				: TF("No clips match these filters. Clear filters to see all {0}.", (int)m.catalog->size());
+			const Rect wrap(line.min.x, line.min.y + S(4.0f), line.max.x, line.min.y + S(58.0f));
+			FixedText(wrap, FontRole::Small, why, missingPack ? Ink::Warn : Ink::Muted, 3);
 			y = wrap.max.y;
+			if (!missingPack && m.catalogLoaded && Filtering()) {
+				const float bw = ButtonWidth(T("Clear")), bh = S(Surf().controlH);
+				if (Button("emptyclear", Rect(line.min.x, y + S(2.0f), line.min.x + bw, y + S(2.0f) + bh), T("Clear"), ButtonKind::Plain))
+					ClearFilters();
+				y += bh + S(10.0f);
+			}
 		}
 	}
 
 	const float rowH = S(Metric::ListRowH);
+	const double now = ImGui::GetTime();
 	m_hover.clear();
 	for (int k = 0; k < kRows; ++k) {
 		const int fi = m_top + k;
@@ -308,7 +347,18 @@ float Picker::List(PanelCtx& c, const Rect& area, float scroll) {
 		const Rect r(area.min.x, y, area.max.x, y + h);
 		y += h;
 		ImGui::PushID(k);
-		if (ListRow("clip", r, spec)) m_clip = clip.name;
+		if (ListRow("clip", r, spec)) {
+			const bool dbl = m_lastClick == clip.name && (now - m_lastClickAt) <= 0.45;
+			m_clip = clip.name;
+			if (dbl) {
+				m_lastClick.clear();
+				if (const M::Player* sel = SelectedPlayer(m))
+					c.act.Run("mirv_filmmaker deathanim player %s %s", sel->key.c_str(), m_clip.c_str());
+			} else {
+				m_lastClick = clip.name;
+				m_lastClickAt = now;
+			}
+		}
 		const bool hot = ImGui::IsItemHovered();
 		if (hot) m_hover = clip.name;
 		ModelThumb(r, OnStage(clip, SelectedPlayer(m)), hot || spec.selected);
@@ -357,7 +407,7 @@ void Picker::PreviewCard(PanelCtx& c, Column& col) {
 		s.meta = meta.c_str();
 	}
 	s.empty = m.catalogLoaded ? T("Select a clip to preview it") : T("Loading clips\xE2\x80\xA6");
-	ModelStageCard("preview", col, s);
+	ModelStageCard("preview", col, s, 195.0f);
 }
 
 // ASSIGN TO: T on the left, CT on the right, never interleaved; the note, ASSIGN and USE AUTOMATIC PICK.
@@ -366,14 +416,21 @@ void Picker::PlayersGroup(PanelCtx& c, Column& col) {
 	const M::Player* sel = SelectedPlayer(m);
 	if (!Group(c, col, "config.ragdolls.picker.assign", T("ASSIGN TO"), true, sel ? sel->name.c_str() : nullptr)) return;
 
+	if (!m.daOn) {
+		if (NoticeBanner("pickerda", col, NoticeTone::Warn, T("Off \xC2\xB7 needs Death animations"),
+				T("Dying players play a death animation before they go limp. Nervous system needs this on."),
+				T("Death animations"), ButtonKind::Plain))
+			c.act.Run("mirv_filmmaker deathanim on");
+	}
+
 	std::vector<const M::Player*> teams[2];
 	for (const M::Player& p : m.players) teams[p.team == 2 ? 0 : 1].push_back(&p);
 
 	ImDrawList* dl = ImGui::GetWindowDrawList();
-	const float gap = S(6.0f), cellH = S(22.0f), cellGap = S(2.0f), capH = S(14.0f);
+	const float gap = S(6.0f), cellH = S(26.0f), cellGap = S(2.0f), capH = S(14.0f);
 	// Five rows a side at least, so the block does not jump while players join; more when a team has more.
 	const int rows = std::max(kTeamRows, (int)std::max(teams[0].size(), teams[1].size()));
-	const Rect block = col.Take(14.0f + (22.0f + 2.0f) * (float)rows);
+	const Rect block = col.Take(14.0f + (26.0f + 2.0f) * (float)rows);
 	col.Gap(4.0f);
 	const float colW = (block.W() - gap) * 0.5f;
 	if (m.players.empty()) {
@@ -397,7 +454,7 @@ void Picker::PlayersGroup(PanelCtx& c, Column& col) {
 					if (!p.clip.empty()) m_clip = p.clip;
 				}
 				ImGui::PopID();
-				Tooltip(p.name.c_str());
+				Tooltip(p.clip.empty() ? p.name.c_str() : Fmt("%s \xC2\xB7 %s", p.name.c_str(), p.clip.c_str()));
 				const float rad = S(3.0f);
 				dl->AddRectFilled(cell.min, cell.max, on ? Acc().tint : (hot ? Wash(0x10) : Wash(0x06)), rad);
 				if (on) dl->AddRect(cell.min, cell.max, Fade(Acc().base, 0.5f), rad, 0, 1.0f);
@@ -447,6 +504,13 @@ void Picker::PlayersGroup(PanelCtx& c, Column& col) {
 		if (Button("auto", row, T("Use the automatic pick"), ButtonKind::Plain, sel && !sel->clip.empty()))
 			c.act.Run("mirv_filmmaker deathanim player %s auto", sel->key.c_str());
 	}
+	if (m.daAssigned > 1) {
+		const Rect row = col.Row(Surf().controlH);
+		if (Button("autoall", row, Fmt("%s (%d)", T("Clear all"), m.daAssigned), ButtonKind::Quiet)) {
+			for (const M::Player& pl : m.players)
+				if (!pl.clip.empty()) c.act.Run("mirv_filmmaker deathanim player %s auto", pl.key.c_str());
+		}
+	}
 }
 
 // HIT AREA: the body map and its list, and the causes, each with the clips it would show under the other
@@ -457,9 +521,11 @@ void Picker::AreaGroup(PanelCtx& c, Column& col) {
 	const bool loaded = m.catalog != nullptr;
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 
+	const bool hasCounts = loaded && (int)m_areaCounts.size() >= kAreaCount;
 	int total = 0;
-	for (int i = 1; i < kAreaCount; ++i) total += m_areaCounts[i];
-	const auto count = [&](int i) { return !loaded ? -1 : i ? m_areaCounts[i] : total; };
+	if (hasCounts)
+		for (int i = 1; i < kAreaCount; ++i) total += m_areaCounts[i];
+	const auto count = [&](int i) { return !hasCounts ? -1 : i ? m_areaCounts[i] : total; };
 
 	// The person on the left and the same places by name on the right. Pointing at either lights both, so
 	// the neck is as easy to pick as the chest and nobody has to work out whose left is left.
@@ -533,6 +599,14 @@ void Picker::FilterGroup(PanelCtx& c, Column& col) {
 	};
 	add(m_fSource, kSourceFilter);
 	add(m_fStance, kStanceFilter);
+	if (m_fArea) {
+		if (!summary.empty()) summary += kDot;
+		summary += T(kAreas[m_fArea].label);
+	}
+	if (m_search[0]) {
+		if (!summary.empty()) summary += kDot;
+		summary += m_search;
+	}
 	if (summary.empty()) summary = T("All");
 	if (!Group(c, col, "config.ragdolls.picker.filter", T("Filter"), true, summary.c_str())) return;
 
@@ -553,11 +627,8 @@ void Picker::FilterGroup(PanelCtx& c, Column& col) {
 	const float cw = ButtonWidth(T("Clear"));
 	if (SearchField("search", Rect(row.min.x, row.min.y, row.max.x - cw - S(6.0f), row.max.y), m_search, (int)sizeof(m_search), T("Search"), nullptr))
 		m_top = 0;
-	if (Button("clear", Rect(row.max.x - cw, row.min.y, row.max.x, row.max.y), T("Clear"), ButtonKind::Plain, Filtering())) {
-		m_fSource = m_fStance = m_fWeapon = m_fArea = 0;
-		m_search[0] = 0;
-		m_top = 0;
-	}
+	if (Button("clear", Rect(row.max.x - cw, row.min.y, row.max.x, row.max.y), T("Clear"), ButtonKind::Plain, Filtering()))
+		ClearFilters();
 }
 
 void Picker::Inspector(PanelCtx& c, Column& col) {

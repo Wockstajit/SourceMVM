@@ -4,6 +4,7 @@
 #include "LensFxShaders.h"
 #include "LensSunLocator.h"
 #include "LensRain.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/PostPassShared.h"
 #include "../Render/RenderPrivateTextureScope.h"
 #include "../Render/WorldDepthExtentMath.h"
@@ -381,6 +382,7 @@ bool MakePs(const char* entry, int dms, int cms, ComPtr<T>& out) {
 }
 
 bool CreateObjects() {
+	Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
 	const PreparedShader* vs = Find("VS", 0, 0);
 	if (!vs || FAILED(g.device->CreateVertexShader(vs->code->GetBufferPointer(), vs->code->GetBufferSize(), nullptr, &g.vs)))
 		return false;

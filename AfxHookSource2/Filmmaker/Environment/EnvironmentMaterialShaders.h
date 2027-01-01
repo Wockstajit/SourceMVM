@@ -54,58 +54,61 @@ void MaterialFrame(float3 world,float3 geometric,float2 uv,out float3 n,out floa
     if(materialTextures.y>.5){float3 detail=materialNormal.Sample(materialSampler,uv).xyz*2-1;detail.xy*=materialCoat.w;detail.y=-detail.y;
         float handed=dot(cross(geometric,t),b)<0?-1:1;n=normalize(t*detail.x+b*detail.y+geometric*max(.01,detail.z));t=normalize(t-n*dot(t,n));b=normalize(cross(n,t))*handed;}
 }
-float3 ShadeMaterial(float3 world,float3 geometric,float2 uv){
+// BRUSH TAKES THE MAP'S OWN LIGHT (tumbleweeds, objectColor.a < .5). Evaluated before roughness,
+// tangent frame and WorldSunShadowSoft so tumbleweeds skip unused per-pixel shadow fetches.
+// Lit by our sun and a flat ambient it looked the same in an alley's shade as in the sun, and
+// ignored the map's lamps and colour (the owner, 2026-11-23). TumbleweedLightCS precomputes each
+// brush's floor-sampled light and sun visibility into tumbleweedLights[twIdx]; without it, fall
+// back to simple ambient/sun rather than pulling the 9-tap TumbleweedLight into pixel shaders.
+// Inside the ball the tangle shades itself, and where the sun reaches, the side facing it is brighter.
+float3 ShadeTumbleweed(float3 world,float2 uv){
     uv*=materialTextures.w;float3 base=objectColor.rgb;
     if(materialTextures.x>.5)base*=materialAlbedo.Sample(materialSampler,uv).rgb;
     float3 sun=SunDirection();
-    // BRUSH TAKES THE MAP'S OWN LIGHT (tumbleweeds, objectColor.a < .5). Evaluated before roughness,
-    // tangent frame and WorldSunShadowSoft so tumbleweeds skip unused per-pixel shadow fetches.
-    // Lit by our sun and a flat ambient it looked the same in an alley's shade as in the sun, and
-    // ignored the map's lamps and colour (the owner, 2026-11-23). It takes the light the frame has
-    // on the ground under it, as the sand and snow do (GustFloorLight): the map's sun and shade,
-    // its lamps and its tint. Inside the ball the tangle shades itself, and where the sun reaches,
-    // the side facing it is brighter.
-    [branch]if(objectColor.a<.5){
-        float3 center=float3(model[0][3],model[1][3],model[2][3]);
-        float size=max(length(float3(model[0][0],model[1][0],model[2][0])),1e-3);
-        float3 rel=(world-center)/size;
-        float twSun=1;
-        float3 light=0;
-        // The light worked out once for each brush (TumbleweedLightCS), found by its number. Without
-        // it, once for every pixel here. (One call for every other case: each call is a whole copy of
-        // the function to the compiler.)
-        const int twIdx=(int)round(-objectColor.a)-1;
-        const bool ready=((uint)weatherReach.w&8u)!=0u&&twIdx>=0&&twIdx<TUMBLEWEED_MAX;
-        [branch]if(ready){
-            float4 cached=tumbleweedLights[twIdx];
-            light=cached.rgb;twSun=cached.w;
-        }else{
-            light=TumbleweedLight(center,size,sun,twSun);
-        }
-        float inner=lerp(.52,1,smoothstep(.25,.95,length(rel)));
-        float sunSide=lerp(.82,1.14,saturate(dot(normalize(rel+1e-4),sun)*.5+.5));
-        return base*light*inner*lerp(1,sunSide,twSun);
+    float3 center=float3(model[0][3],model[1][3],model[2][3]);
+    float size=max(length(float3(model[0][0],model[1][0],model[2][0])),1e-3);
+    float3 rel=(world-center)/size;
+    float twSun=1;
+    float3 light=max(fogAmbient.rgb,float3(.08,.08,.09))*.45+SunColor()*CL_sunRelight*.15;
+    const int twIdx=(int)round(-objectColor.a)-1;
+    const bool ready=((uint)weatherReach.w&8u)!=0u&&twIdx>=0&&twIdx<TUMBLEWEED_MAX;
+    [branch]if(ready){
+        float4 cached=tumbleweedLights[twIdx];
+        light=cached.rgb;twSun=cached.w;
     }
+    float inner=lerp(.52,1,smoothstep(.25,.95,length(rel)));
+    float sunSide=lerp(.82,1.14,saturate(dot(normalize(rel+1e-4),sun)*.5+.5));
+    return base*light*inner*lerp(1,sunSide,twSun);
+}
+float3 ShadeMaterialBase(float3 world,float3 geometric,float2 uv,out float3 outNormal){
+    uv*=materialTextures.w;float3 base=objectColor.rgb;
+    if(materialTextures.x>.5)base*=materialAlbedo.Sample(materialSampler,uv).rgb;
+    float3 sun=SunDirection();
     float roughness=materialParams.x;
     if(materialTextures.z>.5)roughness*=materialRoughness.Sample(materialSampler,uv).r;
     roughness=clamp(roughness,.05,1);
     float3 n,t,b;MaterialFrame(world,normalize(geometric),uv,n,t,b);float3 v=normalize(camera.xyz-world);
+    outNormal=n;
     float visible=CL_contactShadows>0?WorldSunShadowSoft(world+n*shadowInfo.y,n):1;
-    // Dynamic brush props (tumbleweeds, objectColor.a < .5) darken naturally when rolling into
-    // building shade and skip static floor coatings so sand/snow does not paint over their twigs.
-    float shadeScale=objectColor.a<.5?lerp(.42,1.,visible)*(.55+.45*saturate(n.z*.5+.5)):1;
-    float3 color=base*(1-materialParams.y)*(lighting.y*.2+CL_ambient*shadeScale+WorldBounce(world,n))+base*materialParams.z;
+    float3 color=base*(1-materialParams.y)*(lighting.y*.2+CL_ambient+WorldBounce(world,n))+base*materialParams.z;
     color+=MaterialBrdf(base,n,t,b,v,sun,roughness)*SunColor()*CL_sunRelight*visible;
     [loop]for(int l=0;l<(int)lighting.x;++l)[loop]for(int sample=0;sample<StudioSamples(l);++sample){
         float3 dir;float attenuation=StudioAttenuation(l,sample,world,dir);
         if(attenuation>0)color+=MaterialBrdf(base,n,t,b,v,dir,roughness)*lightColorIntensity[l].rgb*lightColorIntensity[l].w*attenuation*WorldLightShadowSample(l,world+n*shadowInfo.y,sample);
     }
     float3 ray=reflect(-v,n);float3 reflected=WorldReflectionRoughness(world,n,ray,SkyColor(ray),roughness);
-    // Dry brush (tumbleweeds) is matte all the way to its edges. A twig is nearly all grazing edge,
-    // where the Fresnel term reaches the full sky, and the sky laid over every stem turned the straw a
-    // cold grey in game (2026-11-23): brush keeps a tenth of the mirror.
-    color+=reflected*MaterialFresnel(lerp(.04,base,materialParams.y),dot(n,v))*(1-roughness*.75)*(objectColor.a<.5?.1:1);
-    if(objectColor.a>.5)return ApplyCoatings(color,world,n,geometric,dot(max(color,0),float3(.2126,.7152,.0722)));
+    color+=reflected*MaterialFresnel(lerp(.04,base,materialParams.y),dot(n,v))*(1-roughness*.75);
+    return color;
+}
+float3 ShadeMaterial(float3 world,float3 geometric,float2 uv){
+    float3 color;
+    [branch]if(objectColor.a<.5){
+        color=ShadeTumbleweed(world,uv);
+    }else{
+        float3 n;
+        color=ShadeMaterialBase(world,geometric,uv,n);
+        [branch]if(objectColor.a>.5)color=ApplyCoatings(color,world,n,geometric,dot(max(color,0),float3(.2126,.7152,.0722)));
+    }
     return color;
 }
 )HLSL"

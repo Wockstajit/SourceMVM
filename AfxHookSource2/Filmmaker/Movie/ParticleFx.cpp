@@ -145,10 +145,8 @@ std::string FxLevelCacheKey() {
 	std::string ctx;
 	if (DemoIsPlaying()) {
 		ctx = WideToUtf8(PlayingDemoPath());
-	} else if (MvmTest_Active() && g_pEngineToClient) {
-		const char* lvl = g_pEngineToClient->GetLevelNameShort();
-		if (lvl && lvl[0])
-			ctx = std::string("live:") + lvl;
+	} else if (MvmTest_Active() && MvmTest_LevelLoaded()) {
+		ctx = std::string("live:") + g_pEngineToClient->GetLevelNameShort();
 	}
 	if (ctx.empty())
 		return ctx; // main menu: no context, and the pump never resolves there anyway

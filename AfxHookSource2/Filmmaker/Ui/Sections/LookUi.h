@@ -2,8 +2,9 @@
 
 // Config › Look: the rows and the Environment plumbing the section's cards share, and the card bodies
 // themselves. The section (LookSection.cpp) owns the list, the head, the status and the footer; the
-// bodies live in LookCards.cpp (Presets, Color & lens, Sky, Lighting, Fog, Weather), LookWorld.cpp
-// (Sun & exposure, Skybox & clouds) and LookEventFx.cpp (Event FX). The plumbing is LookUi.cpp.
+// bodies live in LookCards.cpp (Presets, Ray Tracing, Color & lens, Fog, Weather), LookWorld.cpp
+// (native CS2 skybox/orientation/clouds/sun/exposure helpers embedded inside Ray Tracing) and
+// LookEventFx.cpp (Event FX). The plumbing is LookUi.cpp.
 //
 // Ported from Panorama/ConfigHudEnvironmentNavJs.h (the climate table, the card switches, the reset
 // runner), ConfigHudClimateJs.h, ConfigHudEnvironmentTabJs.h, ConfigHudEnvironmentStateJs.h,
@@ -83,14 +84,14 @@ void ReleaseIfIdle(PanelCtx& c, const Just* just);
 
 // A climate value row (`cs`): the range, unit and tip come from DefOf. Sends the same lines the
 // Panorama slider did: enable the renderer, relighting for lighting keys, sky for the sun keys, then
-// `climate <key> <value>`.
+// `climate <key> <value>`. Right-click / double-click track resets to the shipped default.
 bool Clim(PanelCtx& c, Column& col, int key, bool enabled = true);
 // A value row of its own (any range) showing cur; returns true with the dragged value in out.
-bool ValueRow(Column& col, const char* id, const Def& d, float cur, float& out, bool enabled = true);
+bool ValueRow(Column& col, const char* id, const Def& d, float cur, float& out, bool enabled = true,
+	bool hasDefault = false, float defaultValue = 0.0f);
 // A climate switch (`cw`): on enables the renderer, off releases it when nothing else is on.
 bool ClimSwitch(PanelCtx& c, Column& col, const char* id, const char* label, int key, const char* tip);
 // A Lighting switch (`lw`): keeps dynamic lighting on, never releases the renderer.
-bool LightSwitch(PanelCtx& c, Column& col, const char* id, const char* label, int key, const char* tip);
 // A switch row that only reports the press (the caller queues the lines).
 bool SwitchPress(Column& col, const char* id, const char* label, bool on, const char* tip, bool enabled = true);
 // A colour: a bar showing it with its hex code; pressing it opens three channel sliders under it. cur
@@ -117,30 +118,37 @@ int TintRow(Column& col, const char* id, const char* label, const Tint* tints, i
 // ---------------------------------------------------------------------------------------------- session
 
 // What only lives for this game session, like the Panorama closures' variables: the pass switches'
-// memos, the weather memo, the sky warning, the picker latches. Not saved with the shell.
+// memos, the weather memo, the picker latches. Not saved with the shell.
 struct Session {
-	// pass memos (Sky, Fog), as the card switches remember them
-	bool skyMemo = false; float skyVals[3] = {};
+	// pass memo (Fog), as the card switch remembers it
 	bool fogMemo = false; float fogVals[2] = {};
 	float groundFogMemo = 0.0f;
+	// Color & lens A/B memo
+	bool colorMemo = false;
+	float colorGradeVals[6] = {}; // bloom, vignette, grain, chromatic, saturation, contrast
+	float colorExposure = 1.0f;
+	float colorTint[3] = { 1.0f, 1.0f, 1.0f };
+	// Lossless Global Environment A/B bypass
+	bool envBypassed = false;
+	bool envBypassPrevClimate = false;
+	// Ray Tracing's last active engine mode (so toggling the master switch Off -> On restores it)
+	std::string lastRtEngine = "full";
 	// Weather's switch
 	bool weatherMemo = false;
 	std::string weatherMemoType;
 	float weatherMemoVals[6] = {}; // snow sand tumbleweeds wet puddles storm
 	bool weatherArmed = false;
 	float windDirection = 0.0f;
-	// The Sky pass asks once per game session.
-	bool skyWarned = false;
-	bool skyWarnOpen = false;
 	// The scene preset's typed name.
 	char presetName[49] = {};
 	bool presetNameSeeded = false;
+	char presetFilter[49] = {};
 	// The saved preset whose Delete was pressed once; the second press deletes it.
 	std::string deleteArmed;
-	// Sun & exposure: the custom tint
+	// Native CS2 Sun & exposure custom tint (used when Ray Tracing is Off)
 	bool sunCustomOpen = false;
 	int sunCustom[3] = { 255, 180, 120 };
-	// Skybox & clouds
+	// Skybox & clouds (embedded in Ray Tracing > Sky & HDRI)
 	int skyTintActive = 0;         // 0 default, 1.. named, kSkyTintCustom custom
 	float skyTintBrightness = 255.0f;
 	int skyTintCustom[3] = { 255, 200, 150 };
@@ -150,8 +158,10 @@ struct Session {
 	bool cloudsHidden = false;
 	float cloudDensityBeforeHide = 1.0f;
 	std::string skyPendingDelete;
-	// The footer's Reset asks first when it would remove placed objects.
+	// Transient destructive confirmations (never persisted in ShellState)
 	bool resetArmed = false;
+	bool fxResetArmed = false;
+	int eventFxDeleteArmed = 0;    // preset id armed for deletion, 0 = none
 };
 Session& Local();
 
@@ -160,8 +170,7 @@ Session& Local();
 // Each card's Reset: the same lines the Panorama header chip ran, in the same order (the climate
 // cards run the shared runner's phases: off, defaults, off again, then the after-hook that settles
 // the renderer).
-void ResetSky(PanelCtx& c);
-void ResetLighting(PanelCtx& c);
+void ResetRayTracing(PanelCtx& c);
 void ResetFog(PanelCtx& c);
 void ResetLooks(PanelCtx& c);
 void ResetWeather(PanelCtx& c);
@@ -173,14 +182,23 @@ void ResetAll(PanelCtx& c);
 
 // ---------------------------------------------------------------------------------------------- the pass switches
 
-// A card whose switch bypasses its pass: Sky and Fog.
-enum class Pass : uint8_t { Sky, Fog };
+// A card whose switch bypasses its pass: Fog.
+enum class Pass : uint8_t { Fog };
 bool PassOn(const M& m, Pass p);
-// Pressed from the list or the head. The Sky pass asks first the first time per game session (a
-// notice at the top of the Sky inspector, SkyWarn).
+// Pressed from the list or the head.
 void PassToggle(PanelCtx& c, Pass p);
-// The Sky pass's first-time notice, drawn at the top of the Sky card while it is up.
-void SkyWarn(PanelCtx& c, Column& col);
+
+// Color & lens A/B switch: bypasses grade + exposure + tint non-destructively and restores on toggle.
+bool ColorOn(const M& m);
+bool ColorCanToggle(const M& m);
+void ColorToggle(PanelCtx& c);
+
+// Lossless Global Environment A/B bypass (memoizes climate.enabled so restoring never wakes dormant climate passes).
+bool EnvBypassCanToggle(const M& m);
+void EnvBypassToggle(PanelCtx& c);
+
+// Whether any Look card (Environment, CS2 World, Event FX, objects) has non-default state worth guarding before ResetAll.
+bool AnyLookModified(const M& m);
 
 // Weather: the card switch covers the particles and the ground.
 bool WeatherOn(const M& m);
@@ -192,23 +210,23 @@ void ChooseWeather(PanelCtx& c, const char* word);
 
 void PresetsCard(PanelCtx& c, Column& col);
 void ColorCard(PanelCtx& c, Column& col);
-void SkyCard(PanelCtx& c, Column& col);
-void LightingCard(PanelCtx& c, Column& col);
 void FogCard(PanelCtx& c, Column& col);
 void WeatherCard(PanelCtx& c, Column& col);
-void SunExposureCard(PanelCtx& c, Column& col);
-void SkyboxCloudsCard(PanelCtx& c, Column& col);
 void EventFxCard(PanelCtx& c, Column& col);
+
+// Consolidated native CS2 world helpers rendered inside RayTracingCard tabs (LookWorld.cpp).
+void RtWorldSkyboxLibraryRows(PanelCtx& c, Column& col);
+void RtWorldSkyOrientTintRows(PanelCtx& c, Column& col, bool rtActive);
+void RtWorldNativeCloudsRows(PanelCtx& c, Column& col);
+void RtWorldNativeSunRows(PanelCtx& c, Column& col);
+void RtWorldNativeExposureRows(PanelCtx& c, Column& col);
+const char* ActiveSkyLabel(const M& m);
 
 // The summaries the list and the head read, translated.
 std::string PresetsSummary(const M& m);
 std::string LooksSummary(const M& m);   // the Color & lens card
-std::string SkySummary(const M& m);
-std::string LightingSummary(const M& m);
 std::string FogSummary(const M& m);
 std::string WeatherSummary(const M& m);
-std::string SunSummary(const M& m);
-std::string SkyboxSummary(const M& m);
 std::string EventFxSummary(const M& m);
 
 // The ids of the groups a weather pick opens (General, Rain, Snow, Sand, Storm).

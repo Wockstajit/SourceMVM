@@ -57,6 +57,21 @@ inline float CoatingCoverage(float amount, float noise, float softness) {
     float t = std::clamp((noise - threshold) / softness, 0.f, 1.f);
     return t * t * (3 - 2 * t) * std::clamp(amount * 8, 0.f, 1.f);
 }
+// SNOW AND SAND ON UPRIGHT FACES, from the face's measured height (`rise`: the top of the geometry just
+// behind it less the ground just in front). Only a step is covered evenly, and never above its own lip:
+// a wall that merely had higher floor behind it was painted white to the top. Mirrors of WallStepFace and
+// WallDustReach in EnvironmentClimateShaders.h.
+inline float WallStepFace(float rise, float above) {
+    const auto smooth = [](float a, float b, float x) {
+        const float t = std::clamp((x - a) / (b - a), 0.f, 1.f);
+        return t * t * (3 - 2 * t);
+    };
+    return smooth(2, 5, rise) * (1 - smooth(12, 18, rise)) * (1 - smooth(rise, rise + 4, above));
+}
+// How far up a face the dusting at its foot fades out: never past 60% of the face, so a low wall keeps a bare top.
+inline float WallDustReach(float reach, float rise) {
+    return (std::min)(reach, (std::max)(rise * .6f, 4.f));
+}
 // DOES THIS PIXEL BELONG TO A PLAYER? Reference for CoatingActor in EnvironmentClimateShaders.h --
 // the two must change together. Players get no world coating and no rain impacts.
 //

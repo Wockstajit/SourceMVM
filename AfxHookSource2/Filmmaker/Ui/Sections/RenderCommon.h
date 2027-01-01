@@ -37,6 +37,10 @@ const char* Digits(long long v);
 const char* ClockTicks(int ticks, double tickRate);
 // "1m 4.0s" or "4.0s".
 const char* Duration(double seconds);
+// Mirrors RenderOutput::SanitizeProjectName for live UI preview (engine-free).
+std::string SanitizeTakePreview(const std::string& raw);
+// Joins a root directory and child subfolder with '\'.
+std::string JoinPath(const std::string& dir, const std::string& child);
 // The last keep bytes of a path with a leading ellipsis (a path in a sentence).
 std::string TailPath(const std::string& path, size_t keep);
 // ASCII lower case in the frame's ring (names inside a sentence).
@@ -81,6 +85,11 @@ struct JobView {
 	int frames = 0;
 	bool canStart = false;
 	bool queueFull = false;
+	bool blenderActive = false;
+	bool hidesEditor = false;
+	bool missingMattePick = false;
+	bool folderInvalid = false;   // syntax error or missing drive root (blocks start)
+	bool folderMissingDir = false;// directory does not exist on disk yet (warning)
 
 	std::string range, length, framesText, camera, passes, format, folder;
 	bool rangeBad = false, passesBad = false, formatBad = false, folderBad = false;
@@ -100,11 +109,16 @@ void WrapText(Column& col, FontRole role, const char* text, ImU32 color);
 // A small caption row ("BACKGROUND COLOUR") inside a group.
 void SubCaption(Column& col, const char* text);
 
-// A readout: a faint caption over a value. A value wider than the row wraps, or is shortened with an
-// ellipsis when it is a path (ellipsize).
-void Readout(Column& col, const char* caption, const char* value, ImU32 color, bool ellipsize = false);
+// A readout: a faint caption over a value. A value wider than the row wraps, or is shortened with a
+// middle ellipsis when it is a path (ellipsize) with a full-value hover tooltip. tabular uses FontRole::Num.
+void Readout(Column& col, const char* caption, const char* value, ImU32 color, bool ellipsize = false,
+	bool tabular = false);
 
-// A bar from 0 to 1 with a text at its right.
+// A path readout with 1-click Open folder (when openPath callback is available) and 0px-shift Copy button.
+void PathReadoutRow(Column& col, const char* id, const char* caption, const std::string& path,
+	ImU32 color, void (*openPath)(const char*), bool allowOpen = true);
+
+// A bar from 0 to 1 with a text at its right (3-arg wrapper delegating to Ui::ProgressBarRow).
 void ProgressRow(Column& col, float fraction, const char* text);
 
 // One choice of a list: a radio mark, a title and a line under it. warnSub draws the line as a
@@ -156,6 +170,19 @@ struct Local {
 	bool soundDragged = false;      // the volume changed and its chime has not played yet
 	int useIndex = -1;              // the take whose Use was pressed ("Loaded" for a moment)
 	float useAt = -100.0f;
+
+	// Transient session state (never persisted in ShellState):
+	bool cancelRequested = false;
+	double jobStartTime = -1.0;
+	bool blenderCancelRequested = false;
+	double blenderStartTime = -1.0;
+	bool queueClearArmed = false;
+	double queueClearArmedAt = -100.0;
+	bool passesIsoOpen = false;
+	bool passesIsoTouched = false;
+	bool blenderQualityOpen = false;
+	std::string fpsError;
+	std::string bitrateError;
 };
 
 void JobGroup(PanelCtx& c, Column& col, const JobView& job);
@@ -170,7 +197,7 @@ void PictureGroup(PanelCtx& c, Column& col, Local& local);
 void EncodingGroup(PanelCtx& c, Column& col, Local& local);
 void ExtrasGroup(PanelCtx& c, Column& col);
 void KillFeedGroup(PanelCtx& c, Column& col);
-void BlenderGroup(PanelCtx& c, Column& col);
+void BlenderGroup(PanelCtx& c, Column& col, Local& local);
 void WhenEndsGroup(PanelCtx& c, Column& col, Local& local);
 
 } // namespace RenderParts

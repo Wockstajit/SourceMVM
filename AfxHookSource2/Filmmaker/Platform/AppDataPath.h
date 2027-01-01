@@ -52,4 +52,18 @@ inline std::wstring HlaeAppDataPathW(const wchar_t* relPath) {
 	return root;
 }
 
+// The %APPDATA% that holds the big caches keyed by content (map data, shaders, weather cover). A CS2
+// started beside another (launch-cs2-netcon.ps1 -Beside) has its own %APPDATA% but shares these.
+// Empty when the environment names neither.
+inline std::wstring SharedCacheAppDataW() {
+	for (const wchar_t* name : {L"SOURCEMVM_SHARED_APPDATA", L"APPDATA"}) {
+		const DWORD length = GetEnvironmentVariableW(name, nullptr, 0);
+		if (length <= 1) continue;
+		std::wstring value(length, L'\0');
+		value.resize(GetEnvironmentVariableW(name, &value[0], length));
+		if (!value.empty()) return value;
+	}
+	return {};
+}
+
 } // namespace Filmmaker

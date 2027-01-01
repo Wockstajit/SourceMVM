@@ -77,8 +77,8 @@ namespace Filmmaker::Lens {
 	X(RainTrails,     "rain.trails",     0,     1,     0.3f,  false) /* runoff length */ \
 	X(RainImpact,     "rain.impact",     0,     2,     0.35f, false) /* extra drops while the camera moves forward */ \
 	X(RainRefraction, "rain.refraction", 0,     2,     0.75f, false) /* how strongly a drop bends the picture behind it */ \
-	X(RainBlur,       "rain.blur",       0,     1,     0.48f, false) /* how far out of focus the drops are */ \
-	X(RainVisibility, "rain.visibility", 0,     2,     1,     false) /* tinted edge strength */
+	X(RainBlur,       "rain.blur",       0,     1,     0.25f, false) /* how far out of focus the drops are */ \
+	X(RainVisibility, "rain.visibility", 0,     2,     1,     false) /* how strong the drops' dark and bright edges are */
 
 enum Param : int {
 #define X(name, key, lo, hi, def, integer) name,
@@ -907,7 +907,7 @@ inline bool ApplyRainPreset(Values& L, const char* name) {
 	} else if (0 == std::strcmp(name, "storm")) {
 		// Heavy runoff, with softer patches of water over the scene.
 		set(RainAmount, 45); set(RainSize, 0.82); set(RainSlide, 1.18); set(RainTrails, 0.44); set(RainImpact, 0.52);
-		set(RainBlur, 0.66);
+		set(RainBlur, 0.4);
 	} else if (0 == std::strcmp(name, "windscreen")) {
 		// Drops that run off at the first move, as on a car's glass.
 		set(RainAmount, 30); set(RainSize, 0.72); set(RainSlide, 1.65); set(RainTrails, 0.62); set(RainImpact, 1.15); set(RainBlur, 0.35);

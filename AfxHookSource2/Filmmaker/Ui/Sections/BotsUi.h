@@ -59,6 +59,11 @@ Picker& LocalPicker();
 // Opens the Actors and animations card, aimed at take (or at no take with -1).
 void OpenPicker(PanelCtx& c, int take);
 
+// Cancels any armed in-place confirmation (delete take, load scene, clear all takes). True if one was armed.
+bool CancelPendingConfirm();
+// Clears transient confirmation state when leaving the Bots section.
+void ClearTransientState();
+
 // "Bots need a private match ..." when they cannot be used here; nothing otherwise.
 void UnavailableNote(PanelCtx& c, Column& col);
 

@@ -155,6 +155,10 @@ void ShowGroup(PanelCtx& c, const char* id);
 // Picks the card and the sub-tab a search word leads to, when the section has one for it.
 void ShowTabFor(PanelCtx& c, Section& sec, const char* word);
 
+// Switches workspace + section cleanly, sets optional card index ("<sectionKey>.card"), and queues
+// groupId on ShellState::pendingGroup so target sub-tabs resolve safely even if activated on next frame.
+bool NavigateTo(PanelCtx& c, const char* sectionKey, const char* groupId = nullptr, int cardIndex = -1);
+
 // The shell's side of the sub-tabs. InspectorTabs measures and draws the strip at the top of `area` (draw
 // false: only measures) and returns its height, 0 without tabs. Between BeginTabs and EndTabs, Group()
 // keeps to the picked tab; BeginTabs returns the id the tab's scroll position is kept under.

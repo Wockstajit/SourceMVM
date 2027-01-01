@@ -23,11 +23,25 @@ int wmain(int argc,wchar_t** argv){
                     EnvironmentShaderFlags,&code,&error,&hit,&bundlePaths,&bundled))&&hit&&bundled,"Production bundle miss");
                 ++count;
             }
-            // Every pixel entry, the per-sample sky ones included, is requested and bundled in all four
-            // MSAA variants. Checked per entry rather than as a total, which went stale whenever a
-            // program was added.
-            for(const char* entry:EnvironmentPixelShaderEntries)
-                require(pixelVariants[entry]==15u,"A pixel entry is missing one of its four MSAA variants");
+            // Every pixel entry is requested and bundled in its exact required MSAA variants
+            // (shared mask in EnvironmentShaderPrograms.h), and no legacy monolithic entries remain.
+            const auto allPixelEntries = EnvironmentAllPixelEntries();
+            require(allPixelEntries.size() == EnvironmentMultiVariantPixelCount +
+                    sizeof(EnvironmentPixelRateMsaaEntries) / sizeof(EnvironmentPixelRateMsaaEntries[0]) +
+                    sizeof(EnvironmentSingleVariantPixelEntries) / sizeof(EnvironmentSingleVariantPixelEntries[0]),
+                    "Pixel entry tables out of sync");
+            for (const char* entry : allPixelEntries) {
+                const unsigned expected = EnvironmentExpectedPixelVariantMask(entry);
+                require(expected != 0u && pixelVariants[entry] == expected,
+                        "A pixel entry does not match its expected MSAA variant mask");
+            }
+            for (const char* retired : {"AtmospherePS", "AtmospherePixelPS", "MeshPS", "MaterialMeshPS", "MeshSnowWetPS",
+                                        "VolumePS", "AlyxVolumePS", "SkyVolumePS", "AlyxSkyVolumePS",
+                                        "ExactWalkPS", "AlyxExactWalkPS", "ExactListPS",
+                                        "CompositePS", "CompositePixelPS", "AlyxCompositePS", "AlyxCompositePixelPS"}) {
+                require(pixelVariants.find(retired) == pixelVariants.end(),
+                        "A retired monolithic pixel entry is still requested");
+            }
             std::cout<<"Production bundle: "<<count<<" exact-input hits, no writable cache, "<<GetTickCount64()-started<<" ms\n";
             return 0;
         }
@@ -54,7 +68,10 @@ int wmain(int argc,wchar_t** argv){
         };
         const auto original=compile(source);require(!hit&&!bundled,"Cold compile unexpectedly cached");
         require(compile(source)==original&&hit&&!bundled,"Writable cache failed");
-        const auto filename=EnvironmentShaderFilename(EnvironmentShaderKey(source.data(),source.size(),"test",macros,"Main","ps_5_0",flags,EnvironmentShaderCompiler()));
+        const auto keyA = EnvironmentShaderKey(source.data(),source.size(),"test",macros,"Main","ps_5_0",flags,nullptr);
+        const auto keyB = EnvironmentShaderKey(source.data(),source.size(),"test",macros,"Main","ps_5_0",flags,EnvironmentShaderCompiler());
+        require(keyA == keyB, "Shader cache key must be portable across compiler DLL handles");
+        const auto filename=EnvironmentShaderFilename(keyA);
         const auto packaged=paths.bundled/filename;
         std::filesystem::rename(paths.writable/filename,packaged);
         // A read-only install must still work when no user cache can be created.

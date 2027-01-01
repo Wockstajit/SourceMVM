@@ -2425,6 +2425,20 @@ new_GetFileAttributesExW(
 	return g_Import_tier0_KERNEL32_GetFileAttributesExW.TrueFunc(lpFileName,fInfoLevelId,lpFileInformation);
 }
 
+// SOURCE:MVM: "-mvmMultiInstance" lets a second offline CS2 run beside the first (two shots, or a
+// shot's Before and After, rendering at once). tier0's CSingleAppInstance refuses to start while
+// another process holds "<app>_singleton_mutex", so this process asks for a name of its own.
+HANDLE WINAPI new_CreateMutexA(LPSECURITY_ATTRIBUTES lpMutexAttributes, BOOL bInitialOwner, LPCSTR lpName);
+CAfxImportFuncHook<HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, LPCSTR)> g_Import_tier0_KERNEL32_CreateMutexA("CreateMutexA", &new_CreateMutexA);
+
+HANDLE WINAPI new_CreateMutexA(LPSECURITY_ATTRIBUTES lpMutexAttributes, BOOL bInitialOwner, LPCSTR lpName) {
+	static const bool s_multiInstance = g_CommandLine && 0 != g_CommandLine->FindParam(L"-mvmMultiInstance");
+	if (s_multiInstance && lpName && strstr(lpName, "singleton_mutex")) {
+		const std::string own = std::string(lpName) + "_" + std::to_string(GetCurrentProcessId());
+		return g_Import_tier0_KERNEL32_CreateMutexA.TrueFunc(lpMutexAttributes, bInitialOwner, own.c_str());
+	}
+	return g_Import_tier0_KERNEL32_CreateMutexA.TrueFunc(lpMutexAttributes, bInitialOwner, lpName);
+}
 
 CAfxImportDllHook g_Import_tier0_KERNEL32("KERNEL32.dll", CAfxImportDllHooks({
 	&g_Import_tier0_KERNEL32_LoadLibraryExA
@@ -2432,7 +2446,8 @@ CAfxImportDllHook g_Import_tier0_KERNEL32("KERNEL32.dll", CAfxImportDllHooks({
 	, &g_Import_tier0_KERNEL32_GetProcAddress
 	, &g_Import_tier0_KERNEL32_CreateFileW
 	, &g_Import_tier0_KERNEL32_CreateDirectoryW
-	, &g_Import_tier0_KERNEL32_GetFileAttributesExW}));
+	, &g_Import_tier0_KERNEL32_GetFileAttributesExW
+	, &g_Import_tier0_KERNEL32_CreateMutexA}));
 
 CAfxImportsHook g_Import_tier0(CAfxImportsHooks({
 	&g_Import_tier0_KERNEL32 }));

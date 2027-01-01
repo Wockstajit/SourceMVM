@@ -142,27 +142,36 @@ void FillBotsModel(BotsModel& out) {
 		}
 	}
 
-	// ---- the catalog: read once bots can be used here, then kept
+	// ---- the catalog: read once bots can be used here, retrying on throttle if still unloaded
 	static std::vector<BotsModel::Clip> clips;
 	static std::string catalogStatus;
 	static bool catalogRead = false;
-	if (!catalogRead && scene.available) {
-		catalogRead = true;
+	static Clock::time_point lastCatalogCheck;
+	static bool checkedOnce = false;
+	if (!catalogRead && scene.available && (!checkedOnce || now - lastCatalogCheck >= std::chrono::milliseconds(250))) {
+		checkedOnce = true;
+		lastCatalogCheck = now;
 		const ActorAnim::Library& lib = ActorAnim::GetLibrary();
-		clips.reserve(lib.clips.size());
-		for (const ActorAnim::Clip& c : lib.clips) {
-			BotsModel::Clip clip;
-			clip.id = c.id;
-			clip.name = c.displayName;
-			clip.category = (int)c.category;
-			clip.duration = c.Duration();
-			clip.loopable = c.loopable;
-			clip.rootMotion = c.hasRootMotion;
-			clip.weaponClass = (int)c.weaponClass;
-			clip.rootSpeed = c.rootSpeed;
-			clips.push_back(std::move(clip));
+		if (!lib.clips.empty()) {
+			catalogRead = true;
+			catalogStatus.clear();
+			clips.reserve(lib.clips.size());
+			for (const ActorAnim::Clip& c : lib.clips) {
+				BotsModel::Clip clip;
+				clip.id = c.id;
+				clip.name = c.displayName;
+				clip.category = (int)c.category;
+				clip.duration = c.Duration();
+				clip.loopable = c.loopable;
+				clip.rootMotion = c.hasRootMotion;
+				clip.weaponClass = (int)c.weaponClass;
+				clip.rootSpeed = c.rootSpeed;
+				clips.push_back(std::move(clip));
+			}
+		} else {
+			catalogStatus = lib.status;
+			if (!catalogStatus.empty() && catalogStatus != "not loaded") catalogRead = true;
 		}
-		if (clips.empty()) catalogStatus = lib.status;
 	}
 
 	// ---- the keys the panel names, re-read when a binding changes

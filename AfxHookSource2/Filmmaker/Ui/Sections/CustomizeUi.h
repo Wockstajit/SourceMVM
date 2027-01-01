@@ -71,6 +71,7 @@ struct SlotState {
 	int sel = -1;                      // into opts; -1: the slot is empty
 	int live = -1;                     // into opts: what the player has in the demo now
 	Wear wear;
+	Wear liveWear;                     // wear of what the player has in the demo now (for normalized dirty)
 	bool touched = false;              // Apply sends this slot
 	char query[96] = {};               // the picker's search
 	int rarity = 0;                    // the picker's rarity filter: a tier, 0 for every tier
@@ -98,11 +99,15 @@ struct State {
 	bool seeded = false;
 	bool dirty = false;
 	bool confirmReset = false;
+	int confirmAgents = -1;                 // transient All-players confirm (-1 none, 0 randomize, 1 apply-all)
 	bool scrollToSel = false;               // the finish list brings the selection into view
 	bool listToTop = false;                 // the finish list starts at its top (the search or filter changed)
 	bool typing = false;                    // the picker's search has the keyboard (arrows step the list)
 	int listLayout = -1;                    // the layout the finish list was last drawn in (a new window scrolls anew)
 	int holding = CM::Primary;              // the slot the player has in hand
+	int lastTileOpt = -1;                   // double-click quick-apply tracking
+	double lastTileAt = -10.0;
+	int lastMatchCount = 0;                 // visible finish count in the current picker (for header summary)
 	// Kept across reseeds: the players this section applied changes to in this session (their keys),
 	// and the last Apply, for the apply bar's "Applied" note.
 	std::set<std::string> edited;
@@ -110,6 +115,9 @@ struct State {
 	double appliedAt = -1.0;
 	int appliedCount = 0;
 };
+
+// Shared across both Camera › Customize and Config › Customize so staged picks and "Changed" badges stay unified.
+State& SharedState();
 
 // UI-only values (PanelCtx::Value): the slot being edited and the family the picker shows for it
 // (-1: the family of the selection, -2: the stock picks, 0..: a family).
@@ -156,6 +164,7 @@ float WearValue(const CM& m, const State& st, int slot);
 void Pick(const CM& m, State& st, int slot, int opt);
 void SetWear(const CM& m, State& st, int slot, float value);
 void ToggleCap(const CM& m, State& st, int slot);
+void RevertSlot(const CM& m, State& st, int slot);
 
 // Pickups: a firearm that belongs to another player is written to that player's profile.
 bool SlotPickup(const State& st, int slot);
@@ -173,7 +182,7 @@ void LoadoutRows(PanelCtx& c, Column& col, State& st);
 const char* PickerTitle(PanelCtx& c, const State& st);   // "AK-47 finish", "Knife", "Gloves", "Agent"
 void PickerControls(PanelCtx& c, Column& col, State& st);
 void FinishList(PanelCtx& c, Column& col, State& st, float height);   // height in 1080p px
-float WearBlockHeight(PanelCtx& c, const State& st);                  // 1080p px, gaps included
+float WearBlockHeight(PanelCtx& c, const State& st, float availW);    // 1080p px, gaps included
 void WearBlock(PanelCtx& c, Column& col, State& st);
 constexpr float kApplyBarH = 42.0f;                                 // 1080p px, gaps included
 void ApplyBar(PanelCtx& c, Column& col, State& st);

@@ -10,6 +10,7 @@
 #include "EnvironmentDepthRead.h"
 #include "../Debug/MvmDebugLog.h"
 #include "../Render/RenderPrivateTextureScope.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include <wrl/client.h>
 #include <d3dcompiler.h>
 #include <array>
@@ -52,6 +53,7 @@ bool Compile(ID3D11Device* device,unsigned samples,ComPtr<ID3D11ComputeShader>& 
         MvmDebugLog_LinefAlways("environment.sunvis","compile samples=%u error=%s",samples,
             error?static_cast<const char*>(error->GetBufferPointer()):"compiler unavailable");return false;
     }
+    Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
     return SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader));
 }
 bool PrepareDepthRead(ID3D11Texture2D* input) {

@@ -271,7 +271,11 @@ bool World(L& m, const std::vector<std::string>& t) {
 			m.sunYaw = 0.0f; m.sunPitch = 0.0f; m.engineLights = true;
 		} else return false;
 	} else if (what == "exposure") {
-		m.exposurePinned = a == "auto" ? -1.0f : Num(a);
+		if (a == "auto") m.exposurePinned = -1.0f;
+		else if (a == "adapt") m.exposureAdapt = OnWord(b);
+		else if (a == "speed") m.exposureSpeed = Num(b);
+		else if (a == "compensation") m.exposureComp = Num(b);
+		else m.exposurePinned = Num(a);
 	} else if (what == "shadows") {
 		if (a == "reset") m.bakedShadows = m.dynamicShadows = true;
 		else m.bakedShadows = m.dynamicShadows = OnWord(a);
@@ -284,9 +288,22 @@ bool World(L& m, const std::vector<std::string>& t) {
 		else if (a == "reset") { m.sunGlowSize = 1.0f; m.sunVisible = true; }
 		else return false;
 	} else if (what == "sky") {
-		if (a == "apply") m.skyCurrent = b;
-		else if (a == "default") m.skyCurrent.clear();
-		else if (a == "delete") {
+		if (a == "apply") {
+			m.skyCurrent = b;
+			for (const L::Skybox& s : m.skies) {
+				if (s.name == b && !s.builtin) {
+					m.rt.hdriProcedural = false;
+					m.rt.hdriPreset = "custom";
+					m.rt.hdriPath = s.name + ".hdr";
+					break;
+				}
+			}
+		} else if (a == "default") {
+			m.skyCurrent.clear();
+			m.rt.hdriProcedural = true;
+			m.rt.hdriPreset = "golden";
+			m.rt.hdriPath.clear();
+		} else if (a == "delete") {
 			m.skies.erase(std::remove_if(m.skies.begin(), m.skies.end(), [&](const L::Skybox& s) { return s.name == b && !s.builtin; }),
 				m.skies.end());
 			if (m.skyCurrent == b) m.skyCurrent.clear();
@@ -294,12 +311,14 @@ bool World(L& m, const std::vector<std::string>& t) {
 	} else if (what == "skybuild") {
 		m.skyBuildMsg = "Pick six faces or one panorama in the file dialog";
 	} else if (what == "skyorient") {
-		if (a == "yaw") m.skyYaw = Num(b);
-		else if (a == "pitch") m.skyPitch = Num(b);
-		else if (a == "mirror") m.skyMirror = OnWord(b);
+		if (a == "yaw") { m.skyYaw = Num(b); m.rt.skyYaw = m.skyYaw; }
+		else if (a == "pitch") { m.skyPitch = Num(b); m.rt.skyTilt = m.skyPitch; }
+		else if (a == "mirror") { m.skyMirror = OnWord(b); m.rt.skyMirror = m.skyMirror; }
 		else if (a == "target" && t.size() > 5) (b == "sky" ? m.skyMoveSky : m.skyMoveFog) = OnWord(t[5]);
-		else if (a == "reset") { m.skyYaw = m.skyPitch = 0.0f; m.skyMirror = false; m.skyMoveSky = m.skyMoveFog = true; }
-		else return false;
+		else if (a == "reset") {
+			m.skyYaw = m.skyPitch = 0.0f; m.skyMirror = false; m.skyMoveSky = m.skyMoveFog = true;
+			m.rt.skyYaw = m.rt.skyTilt = 0.0f; m.rt.skyMirror = false;
+		} else return false;
 	} else if (what == "clouds") {
 		if (a == "density") m.cloudDensity = Num(b);
 		else if (a == "size") m.cloudSize = Num(b);
@@ -328,6 +347,216 @@ bool Sky(L& m, const std::vector<std::string>& t) {
 		else return false;
 		return true;
 	}
+	return false;
+}
+
+// ---------------------------------------------------------------------------------------------- ray tracing
+
+bool Rt(L& m, const std::vector<std::string>& t) {
+	if (t.size() < 2) return true;
+	L::RtLighting& rt = m.rt;
+	using R = L::RtLighting;
+	const std::string& cmd = t[1];
+	const std::string a = t.size() > 2 ? t[2] : "";
+	const std::string b = t.size() > 3 ? t[3] : "";
+	auto updateDenoiserStatus = [&]() {
+		if (rt.engine == "raster_gi") {
+			rt.denoiserActive = "svgf_v2";
+			rt.denoiserStatus = "Crisp SVGF v2 (Eevee Diffuse-Only)";
+			return;
+		}
+		if (rt.engine == "offline") {
+			rt.denoiserActive = "svgf_v2";
+			rt.denoiserStatus = "Offline Multi-SPP Accumulation (NLM)";
+			return;
+		}
+		if (rt.denoiserMode == "svgf_v2") {
+			rt.denoiserActive = "svgf_v2";
+			rt.denoiserStatus = "Crisp SVGF v2 (Manual)";
+		} else if (rt.denoiserMode == "fsr_rr") {
+			rt.denoiserActive = "svgf_v2";
+			rt.denoiserStatus = "Fallback: Crisp SVGF v2 (FSR-RR requires AMD RDNA 4)";
+		} else {
+			rt.denoiserActive = "dlss_rr";
+			rt.denoiserStatus = "Active: DLSS Ray Reconstruction (RTX 5070)";
+		}
+	};
+	auto updateMs = [&]() {
+		updateDenoiserStatus();
+		if (!rt.Active()) { rt.gpuMs = 0.0f; rt.frameMs = 0.0f; return; }
+		if (rt.engine == "raster_gi") rt.gpuMs = (rt.preset == "perf") ? 5.8f : (rt.preset == "high" ? 9.1f : 7.4f);
+		else if (rt.engine == "offline") rt.gpuMs = 42.0f;
+		else if (rt.engine == "hybrid") {
+			float ms = 3.2f;
+			if (rt.AnyFeat(R::kFeatDirectShadows)) ms += 2.6f;
+			if (rt.HasFeat(R::kFeatRtgi)) ms += 2.8f;
+			if (rt.HasFeat(R::kFeatReflections)) ms += 2.4f;
+			if (rt.HasFeat(R::kFeatGlass)) ms += 0.9f;
+			if (rt.HasFeat(R::kFeatVolumetrics) && rt.fog > 1e-4f) ms += 1.4f;
+			if (rt.HasFeat(R::kFeatPost)) ms += 0.6f;
+			rt.gpuMs = ms;
+		} else {
+			rt.gpuMs = (rt.preset == "perf") ? 11.4f : (rt.preset == "high" ? 18.6f : 14.2f);
+		}
+		rt.frameMs = rt.gpuMs + 0.4f;
+	};
+
+	if (cmd == "engine") {
+		if (a == "off" || a == "0") {
+			rt.engine = "off"; rt.mode = "off"; rt.featureMask = 0u;
+		} else if (a == "raster_gi" || a == "eevee" || a == "ev" || a == "raster+gi") {
+			rt.engine = "raster_gi"; rt.mode = "full"; rt.featureMask = R::kFeatEeveeDefault;
+			if (rt.preset == "offline") rt.preset = "balanced";
+		} else if (a == "hybrid") {
+			rt.engine = "hybrid"; rt.mode = "full";
+			if (rt.featureMask == 0u || rt.featureMask == R::kFeatFullMask) rt.featureMask = R::kFeatHybridDefault;
+			if (rt.preset == "offline") rt.preset = "balanced";
+		} else if (a == "full" || a == "full_rt" || a == "on") {
+			rt.engine = "full"; rt.mode = "full"; rt.featureMask = R::kFeatFullMask;
+			if (rt.preset == "offline") rt.preset = "balanced";
+		} else if (a == "offline" || a == "cycles" || a == "pathtraced") {
+			rt.engine = "offline"; rt.mode = "full"; rt.preset = "offline"; rt.featureMask = R::kFeatFullMask;
+		} else return false;
+		updateMs();
+		return true;
+	}
+	if (cmd == "mode") {
+		if (a == "off" || a == "0") {
+			rt.mode = "off"; rt.engine = "off"; rt.featureMask = 0u;
+		} else if (a == "full" || a == "on") {
+			rt.mode = "full";
+			if (rt.engine == "off") { rt.engine = "full"; rt.featureMask = R::kFeatFullMask; }
+		} else if (!a.empty()) {
+			rt.mode = a;
+			if (rt.engine == "off") { rt.engine = "full"; rt.featureMask = R::kFeatFullMask; }
+		}
+		updateMs();
+		return true;
+	}
+	if (cmd == "preset") {
+		if (a == "perf" || a == "balanced" || a == "high" || a == "offline") {
+			rt.preset = a;
+			if (a == "offline" && rt.Active()) { rt.engine = "offline"; rt.featureMask = R::kFeatFullMask; }
+			else if (a != "offline" && rt.engine == "offline") rt.engine = "full";
+			updateMs();
+			return true;
+		}
+		return false;
+	}
+	if (cmd == "feat") {
+		unsigned int bits = 0u;
+		if (a == "shadows") bits = R::kFeatDirectShadows;
+		else if (a == "sun") bits = R::kFeatDirectSun;
+		else if (a == "local_lights") bits = R::kFeatLocalLights;
+		else if (a == "rtgi" || a == "gi") bits = R::kFeatRtgi;
+		else if (a == "reflections" || a == "refl") bits = R::kFeatReflections;
+		else if (a == "glass") bits = R::kFeatGlass;
+		else if (a == "volumetrics" || a == "fog") bits = R::kFeatVolumetrics;
+		else if (a == "sky") bits = R::kFeatSky;
+		else if (a == "post" || a == "tonemap") bits = R::kFeatPost;
+		else return false;
+		const bool enable = (b == "toggle") ? ((rt.featureMask & bits) != bits) : OnWord(b);
+		if (enable) rt.featureMask |= bits;
+		else rt.featureMask &= ~bits;
+		if (rt.engine == "raster_gi" || rt.engine == "full" || rt.engine == "offline") rt.engine = "hybrid";
+		else if (rt.engine == "off" && enable) { rt.engine = "hybrid"; rt.mode = "full"; }
+		updateMs();
+		return true;
+	}
+	if (cmd == "sharpness") { rt.sharpness = std::clamp(Num(a), 0.0f, 1.0f); return true; }
+	if (cmd == "denoiser_detail" || cmd == "detail_preserve") { rt.detailPreserve = std::clamp(Num(a), 0.0f, 1.0f); return true; }
+	if (cmd == "denoiser") {
+		if (a == "auto") rt.denoiserMode = "auto";
+		else if (a == "dlss" || a == "dlss_rr" || a == "dlss-rr") rt.denoiserMode = "dlss_rr";
+		else if (a == "fsr" || a == "fsr_rr" || a == "fsr-rr") rt.denoiserMode = "fsr_rr";
+		else if (a == "svgf" || a == "svgf_v2" || a == "svgf2") rt.denoiserMode = "svgf_v2";
+		else return false;
+		updateMs();
+		return true;
+	}
+	if (cmd == "denoiser_quality") {
+		if (a == "dlaa" || a == "native" || a == "quality" || a == "balanced" || a == "performance" || a == "ultra_performance") {
+			rt.denoiserQuality = (a == "native") ? "dlaa" : a;
+			return true;
+		}
+		return false;
+	}
+	if (cmd == "gi_spp") {
+		if (a == "auto" || a == "0" || a == "default") {
+			rt.giSpp = (rt.preset == "perf") ? 1 : (rt.preset == "high" ? 3 : 2);
+		} else {
+			rt.giSpp = std::clamp(Int(a), 1, 4);
+		}
+		return true;
+	}
+	if (cmd == "hdri") {
+		if (a == "golden") {
+			rt.hdriProcedural = true; rt.hdriPreset = "golden"; rt.hdriPath.clear();
+			rt.timeOfDay = 16.5f; rt.skyClouds = 0.45f; rt.skyHaze = 0.35f;
+		} else if (a == "storm") {
+			rt.hdriProcedural = true; rt.hdriPreset = "storm"; rt.hdriPath.clear();
+			rt.timeOfDay = 17.0f; rt.skyClouds = 0.78f; rt.skyHaze = 0.85f;
+		} else if (a == "overcast") {
+			rt.hdriProcedural = true; rt.hdriPreset = "overcast"; rt.hdriPath.clear();
+			rt.timeOfDay = 14.5f; rt.skyClouds = 0.96f; rt.skyHaze = 1.60f;
+		} else if (!a.empty()) {
+			rt.hdriProcedural = false; rt.hdriPreset = "custom"; rt.hdriPath = a;
+		}
+		return true;
+	}
+	if (cmd == "sky_rot") { rt.skyYaw = Num(a); return true; }
+	if (cmd == "sky_tilt") { rt.skyTilt = std::clamp(Num(a), -89.0f, 89.0f); return true; }
+	if (cmd == "sky_mirror") { rt.skyMirror = OnWord(a); return true; }
+	if (cmd == "sky_clouds") { rt.skyClouds = std::clamp(Num(a), 0.0f, 1.0f); return true; }
+	if (cmd == "sky_haze") { rt.skyHaze = std::clamp(Num(a), 0.0f, 2.0f); return true; }
+	if (cmd == "sky_storm") { rt.skyStorm = std::clamp(Num(a), 0.0f, 1.0f); return true; }
+	if (cmd == "sky_density") { rt.skyDensity = std::clamp(Num(a), 0.2f, 2.0f); return true; }
+	if (cmd == "sky_height") { rt.skyHeight = std::clamp(Num(a), 500.0f, 4000.0f); return true; }
+	if (cmd == "sky_wind") { rt.skyWind = std::clamp(Num(a), 0.0f, 60.0f); return true; }
+	if (cmd == "sky_wind_dir") { rt.skyWindDir = std::clamp(Num(a), 0.0f, 360.0f); return true; }
+	if (cmd == "sky_wisps") { rt.skyWisps = std::clamp(Num(a), 0.0f, 1.0f); return true; }
+	if (cmd == "sky_contrails") { rt.skyContrails = std::clamp(Num(a), 0.0f, 1.0f); return true; }
+	if (cmd == "stars") { rt.stars = std::clamp(Num(a), 0.0f, 1.0f); return true; }
+	if (cmd == "moon") { rt.moon = std::clamp(Num(a), 0.0f, 4.0f); return true; }
+	if (cmd == "time") { rt.timeOfDay = std::clamp(Num(a), 0.0f, 24.0f); return true; }
+	if (cmd == "sun_path") { rt.sunPath = std::clamp(Num(a), 0.0f, 360.0f); return true; }
+	if (cmd == "moon_phase") { rt.moonPhase = std::clamp(Num(a), 0.0f, 1.0f); return true; }
+	if (cmd == "moon_size") { rt.moonSize = std::clamp(Num(a), 0.25f, 10.0f); return true; }
+	if (cmd == "sun_power") { rt.sunPower = std::clamp(Num(a), 0.0f, 8.0f); return true; }
+	if (cmd == "sun_angle") { rt.sunAngle = std::clamp(Num(a), 0.0f, 5.0f); return true; }
+	if (cmd == "sun_color" && t.size() > 4) {
+		rt.sunColor[0] = std::clamp(Num(t[2]), 0.0f, 2.0f);
+		rt.sunColor[1] = std::clamp(Num(t[3]), 0.0f, 2.0f);
+		rt.sunColor[2] = std::clamp(Num(t[4]), 0.0f, 2.0f);
+		return true;
+	}
+	if (cmd == "map_lights") { rt.mapLightPower = std::clamp(Num(a), 0.0f, 8.0f); return true; }
+	if (cmd == "fill_lights") { rt.fillLights = OnWord(a); return true; }
+	if (cmd == "gi_bounce" || cmd == "gi_strength") { rt.giBounce = std::clamp(Num(a), 0.0f, 4.0f); return true; }
+	if (cmd == "gi_sky") { rt.giSky = std::clamp(Num(a), 0.0f, 2.0f); return true; }
+	if (cmd == "player_fill") { rt.playerFill = std::clamp(Num(a), 0.0f, 2.0f); return true; }
+	if (cmd == "shadow_softness") { rt.shadowSoftness = std::clamp(Num(a), 0.0f, 4.0f); return true; }
+	if (cmd == "lamp_angle") { rt.lampAngle = std::clamp(Num(a), 0.0f, 5.0f); return true; }
+	if (cmd == "wetness") { rt.wetness = std::clamp(Num(a), 0.0f, 1.0f); return true; }
+	if (cmd == "puddles") { rt.puddles = std::clamp(Num(a), 0.0f, 1.0f); return true; }
+	if (cmd == "rain") { rt.rain = std::clamp(Num(a), 0.0f, 1.0f); return true; }
+	if (cmd == "rain_engine") { rt.useEngineRain = (a == "engine" || a == "existing" || a == "1"); return true; }
+	if (cmd == "fog") { rt.fog = std::clamp(Num(a), 0.0f, 1.0f); updateMs(); return true; }
+	if (cmd == "debris") { rt.debris = std::clamp(Num(a), 0.0f, 1.0f); return true; }
+	if (cmd == "tonemap") { rt.tonemap = a; return true; }
+	if (cmd == "exposure") {
+		if (a == "auto") rt.autoExposure = true;
+		else { rt.autoExposure = false; rt.exposureEv = std::clamp(Num(a), -12.0f, 12.0f); }
+		return true;
+	}
+	if (cmd == "exposure_bias") { rt.exposureEv = std::clamp(Num(a), -12.0f, 12.0f); return true; }
+	if (cmd == "offline_spp") { rt.offlineSpp = std::clamp(Int(a), 1, 64); return true; }
+	if (cmd == "progressive") { rt.progressive = OnWord(a); return true; }
+	if (cmd == "shutter_subframes") { rt.shutterSubframes = std::clamp(Int(a), 1, 16); return true; }
+	if (cmd == "shutter_angle") { rt.shutterAngle = std::clamp(Num(a), 0.0f, 360.0f); return true; }
+	if (cmd == "shutter_kernel") { rt.shutterKernel = a; return true; }
+	if (cmd == "reload_shaders") { m.message = "Reloaded SM 6.5 RT shaders"; return true; }
+	if (cmd == "status") return true;
 	return false;
 }
 
@@ -490,6 +719,47 @@ void InitLook(Model& model) {
 	fx.selected = 1;
 	m.keepEffects = true;
 
+	// Ray Tracing replacement renderer: active Full RT · Balanced on de_mirage dusk.
+	m.rt.engine = "full";
+	m.rt.mode = "full";
+	m.rt.preset = "balanced";
+	m.rt.featureMask = L::RtLighting::kFeatFullMask;
+	m.rt.tonemap = "agx_punchy";
+	m.rt.hdriPreset = "golden";
+	m.rt.hdriProcedural = true;
+	m.rt.skyYaw = 0.0f;
+	m.rt.skyTilt = 0.0f;
+	m.rt.skyMirror = false;
+	m.rt.skyClouds = 0.45f;
+	m.rt.skyHaze = 0.40f;
+	m.rt.timeOfDay = 16.5f;
+	m.rt.sunPath = 68.0f;
+	m.rt.sunPower = 1.0f;
+	m.rt.sunAngle = 1.15f;
+	m.rt.sharpness = 0.20f;
+	m.rt.detailPreserve = 0.55f;
+	m.rt.denoiserMode = "auto";
+	m.rt.denoiserActive = "dlss_rr";
+	m.rt.denoiserQuality = "dlaa";
+	m.rt.denoiserStatus = "Active: DLSS Ray Reconstruction (RTX 5070)";
+	m.rt.denoiserGpuArch = "NVIDIA Blackwell (RTX 50)";
+	m.rt.denoiserDlssAvail = true;
+	m.rt.denoiserFsrAvail = false;
+	m.rt.giSpp = 2;
+	m.rt.fog = 0.0f;
+	m.rt.wetness = 0.0f;
+	m.rt.puddles = 0.0f;
+	m.rt.rain = 0.0f;
+	m.rt.debris = 0.0f;
+	m.rt.useEngineRain = true;
+	m.rt.autoExposure = true;
+	m.rt.exposureEv = 0.0f;
+	m.rt.frameMs = 14.6f;
+	m.rt.gpuMs = 14.2f;
+	m.rt.vramMiB = 640.0f;
+	m.rt.readyMask = 0xFFFu;
+	m.rt.initialized = true;
+
 	model.look = m;
 }
 
@@ -499,6 +769,7 @@ bool SimulateLook(Model& model, const std::string& line) {
 	const std::vector<std::string> t = Tokens(line);
 	if (t.empty()) return false;
 	L& m = model.look;
+	if (t[0] == "mirv_rt") return Rt(m, t);
 	if (t[0] == "mirv_sky") return Sky(m, t);
 	if (t[0] == "mirv_relight") {
 		// Shared with the Scene objects card: applied here, then passed on.

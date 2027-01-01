@@ -254,6 +254,14 @@ void ClearStateLocked() {
 	g_resolved.clear();
 }
 
+// Caller holds g_mx. The verdict on a converted CS:GO demo that CS2 could not survive.
+void SetPortDamagedLocked(const std::wstring& demoPath) {
+	g_activeDemo = demoPath;
+	g_resolved = demoPath;
+	g_state = RepairState::Unsupported;
+	g_status = "This converted demo is damaged and would freeze CS2. Play the original CS:GO demo to convert it again.";
+}
+
 void SetState(RepairState s, const std::string& text) {
 	std::lock_guard<std::mutex> lock(g_mx);
 	g_state = s;
@@ -408,12 +416,7 @@ std::wstring DemoRepair_ResolvePlayable(const std::wstring& demoPath) {
 			const auto it = g_portVerdicts.find(demoPath);
 			known = it != g_portVerdicts.end() && it->second.stamp == stamp;
 			damaged = known && it->second.damaged;
-			if (damaged) {
-				g_activeDemo = demoPath;
-				g_resolved = demoPath;
-				g_state = RepairState::Unsupported;
-				g_status = "This converted demo is damaged and would freeze CS2. Play the original CS:GO demo to convert it again.";
-			}
+			if (damaged) SetPortDamagedLocked(demoPath);
 		}
 		if (damaged) return demoPath;
 		if (!known) {
@@ -433,6 +436,11 @@ std::wstring DemoRepair_ResolvePlayable(const std::wstring& demoPath) {
 				{
 					std::lock_guard<std::mutex> lock(g_mx);
 					g_portVerdicts[demoPath] = { stamp, !damage.empty() };
+					// The Demos page asks for this check once and never polls, so the verdict has to
+					// end the Checking state here: left in it, Watch stayed disabled for good. A clean
+					// one goes back to Idle, and playing the demo runs what is left of the checks.
+					if (damage.empty()) ClearStateLocked();
+					else SetPortDamagedLocked(demoPath);
 				}
 				g_busy.store(false);
 			});

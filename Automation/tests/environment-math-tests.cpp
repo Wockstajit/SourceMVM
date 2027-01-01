@@ -216,37 +216,39 @@ int main() {
     }
 
     {
-        for (ClimateField field : {CL_sunAzimuth, CL_sunElevation, CL_sunPower}) {
-            Climate c;c[CL_enabled]=0;c[CL_sky]=0;c[CL_relighting]=0;c[CL_relight]=0;
-            CoupleSunToLighting(c,field);
-            Check(c[CL_enabled]==1&&c[CL_sky]==1&&c[CL_relighting]==1&&Near(c[CL_relight],0),
-                "Sun controls activate connected lighting without changing zero contrast flattening");
-            c[CL_relight]=.27f;CoupleSunToLighting(c,field);
-            Check(Near(c[CL_relight],.27f),"Sun changes preserve an authored nonzero lighting blend");
+        // The old sky and lighting are gone: nothing turns them on, in a frame or from a saved scene.
+        Scene old;old.climate[CL_enabled]=1;old.climate[CL_fogDensity]=.3f;
+        for (ClimateField field : RetiredLightingFields()) {
+            old.climate[field]=1;
+            Check(IsRetiredLightingKey(field)&&EffectiveClimate(old.climate)[field]==0,"A retired sky or lighting switch never reaches a frame");
         }
-        Climate c;c[CL_enabled]=0;c[CL_sky]=0;c[CL_relighting]=0;
-        CoupleSunToLighting(c,CL_ambient);
-        Check(c[CL_enabled]==0&&c[CL_sky]==0&&c[CL_relighting]==0,"Unrelated controls do not activate sun coupling");
+        old.held["sky"]=1;old.held["relighting"]=1;old.held["fogDensity"]=.3f;
+        Scene loaded;std::string error;
+        Check(ParseScene(SerializeScene(old),loaded,error),"A scene saved with the old lighting still loads");
+        for (ClimateField field : RetiredLightingFields())
+            Check(loaded.climate[field]==ClimateSpecs()[field].initial,"The old lighting loads switched off");
+        Check(Near(loaded.climate[CL_fogDensity],.3f)&&loaded.held.size()==1&&loaded.held.count("fogDensity"),
+              "The rest of that scene is kept, without held values for what is gone");
+        for (ClimateField field : {CL_fogDensity,CL_groundFog,CL_snow,CL_sand,CL_wet,CL_puddles,CL_storm,CL_gusts,CL_bloom,CL_contactShadows})
+            Check(!IsRetiredLightingKey(field),"Weather, fog and grade stay settable");
     }
     {
         Climate saved;
-        saved[CL_enabled]=1;saved[CL_relighting]=1;saved[CL_sky]=1;
-        saved[CL_mapLightPower]=3.5f;saved[CL_ambient]=.4f;saved[CL_bounceSteps]=3;
-        saved[CL_contactShadows]=1;saved[CL_worldGi]=1;saved[CL_sunRelight]=.8f;
-        saved[CL_fogDensity]=.25f;saved[CL_clouds]=0;saved[CL_bloom]=.4f;saved[CL_saturation]=1.3f;
+        saved[CL_enabled]=1;saved[CL_storm]=1;
+        saved[CL_contactShadows]=1;saved[CL_puddles]=0;
+        saved[CL_fogDensity]=.25f;saved[CL_bloom]=.4f;saved[CL_saturation]=1.3f;
         saved[CL_groundFog]=.8f;saved[CL_groundFogHeight]=90;
         int weather=1;std::map<std::string,float> held;held["snow"]=.6f;
         HoldRestoredPasses(saved,weather,held);
         Check(saved[CL_groundFog]==0&&Near(held["groundFog"],.8f)&&saved[CL_groundFogHeight]==90,
               "Ground fog comes back off and held like the height fog; its tuning is kept");
-        Check(saved[CL_relighting]==0&&saved[CL_sky]==0&&saved[CL_worldGi]==0&&saved[CL_fogDensity]==0&&
+        Check(saved[CL_storm]==0&&saved[CL_fogDensity]==0&&
               weather==0&&saved[CL_enabled]==0,"Reopening a demo starts every pass off, weather included");
-        Check(held["relighting"]==1&&held["sky"]==1&&held["worldGi"]==1&&Near(held["fogDensity"],.25f)&&
+        Check(held["storm"]==1&&Near(held["fogDensity"],.25f)&&
               held["weatherType"]==1,"Each pass that was on is held with its value");
-        Check(!held.count("clouds"),"A pass that was already off is not held");
+        Check(!held.count("puddles"),"A pass that was already off is not held");
         Check(Near(held["snow"],.6f)&&saved[CL_snow]==0,"A value held by an earlier restore stays held");
-        Check(saved[CL_mapLightPower]==3.5f&&saved[CL_ambient]==.4f&&saved[CL_bounceSteps]==3&&
-              saved[CL_contactShadows]==1&&saved[CL_sunRelight]==.8f,
+        Check(saved[CL_contactShadows]==1,
               "Settings that only tune a pass are kept as they were");
         Check(Near(saved[CL_bloom],.4f)&&Near(saved[CL_saturation],1.3f)&&!held.count("bloom"),
               "The grade survives a restart untouched");
@@ -263,7 +265,7 @@ int main() {
             Check(json.find("groundFog")==std::string::npos&&ParseScene(json,older,error),
                   "A scene saved before a control existed still loads");
             Check(older.climate[CL_groundFog]==0&&older.climate[CL_groundFogHeight]==ClimateSpecs()[CL_groundFogHeight].initial&&
-                  Near(older.climate[CL_ambient],.4f),"The missing controls take their defaults; the rest load as saved");
+                  Near(older.climate[CL_bloom],.4f),"The missing controls take their defaults; the rest load as saved");
         }
         // Keep between demos onto a map with no saved scene: the look travels, the map's anchors do not.
         Scene carried=stored;carried.map="de_inferno";carried.objects.resize(2);carried.nextObjectId=9;
@@ -274,11 +276,11 @@ int main() {
               "Another map drops the old map's objects and fixed weather centre");
         Check(carried.climate[CL_localFogRadius]==0&&carried.climate[CL_surfaceRadius]==0&&carried.climate[CL_puddles]==0,
               "Placed volumes become global or go");
-        Check(!carried.held.count("worldGi")&&!carried.held.count("storm")&&held.count("worldGi"),
+        Check(!carried.held.count("storm")&&held.count("storm"),
               "Map-anchored passes are not held onto another map");
-        Check(carried.held["relighting"]==1&&carried.held["sky"]==1&&Near(carried.held["fogDensity"],.25f)&&
+        Check(Near(carried.held["fogDensity"],.25f)&&
               carried.held["weatherType"]==1&&Near(carried.held["snow"],.6f),"Every global pass stays held");
-        Check(carried.climate[CL_mapLightPower]==3.5f&&Near(carried.climate[CL_bloom],.4f),"Tuning and grade travel");
+        Check(Near(carried.climate[CL_bloom],.4f),"The grade travels");
     }
     {
         Check(Near(BakedDaylightScale(-12.f,.08f),.028f),"Night skybox keeps only the ambient floor");
@@ -538,18 +540,9 @@ int main() {
     Check(!ClimateValueValid(CL_stormSeed, 1.5) && !ClimateValueValid(CL_snow, 1.01) &&
               ClimateValueValid(CL_sunElevation, -12),
           "Climate schema rejects invalid GPU inputs");
-    Check(EffectiveClimate(climate)[CL_sky] == 0 && EffectiveClimate(climate)[CL_sunRelight] == 0 &&
-              EffectiveClimate(climate)[CL_sunPower] == 0,
-          "Master off blocks procedural rendering");
+    Check(EffectiveClimate(climate)[CL_sunPower] == 0, "Master off blocks procedural rendering");
     climate[CL_enabled] = 1;
-    Check(EffectiveClimate(climate)[CL_sky] == 0 && EffectiveClimate(climate)[CL_sunRelight] == 0,
-          "Enabling another pass never activates default sky or relighting");
-    climate[CL_sky] = 1;
-    Check(EffectiveClimate(climate)[CL_sky] == 1, "Sky requires its own explicit enable");
-    climate[CL_relighting] = 1;
-    Check(EffectiveClimate(climate)[CL_sunRelight] > .5f, "Relighting explicit enable activates sunlight");
     Scene original;
-    original.climate[CL_clouds] = 1;
     original.climate[CL_snow] = .8f;
     original.climate[CL_sunElevation] = 8;
     original.enabled = true;
@@ -662,8 +655,6 @@ int main() {
     Scene resetDefaults;
     ResetClimatePage(resetDefaults.climate, "all");
     Check(SerializeScene(look) == SerializeScene(resetDefaults), "Full reset releases all overrides and additions");
-    for (ClimateField field : {CL_clouds})
-        Check(look.climate[field] == 0, "Full reset disarms subordinate feature switches too");
     for (ClimateField field : {CL_contactShadows, CL_ao, CL_skyOcclusion, CL_lightShafts})
         Check(look.climate[field] == 1, "Cast shadows, AO, sky occlusion and light shafts stay on after a reset");
     Check(SerializeScene(look) == SerializeScene(Scene{}), "A reset scene is exactly a new scene");
@@ -684,12 +675,7 @@ int main() {
               "Height fog with light shafts off renders no sun shadow maps");
         Check(ClimateSamplesSunShadow(EffectiveClimate(fog), true, false),
               "Fog under the frame's owned lighting keeps shadowed shafts");
-        Climate lit = fog; lit[CL_relighting] = 1;
-        Check(ClimateSamplesSunShadow(EffectiveClimate(lit), false, false), "Dynamic lighting renders sun shadows");
-        Climate sky = fog; sky[CL_sky] = 1;
-        Check(ClimateSamplesSunShadow(EffectiveClimate(sky), false, false), "Fog shafts under the procedural sun are shadowed");
-        sky[CL_lightShafts] = 0;
-        Check(!ClimateSamplesSunShadow(EffectiveClimate(sky), false, false), "A bare sky with unshafted fog samples no sun shadow");
+        Climate lit = fog;
         Climate snow; snow[CL_enabled] = 1; snow[CL_snow] = .5f;
         Check(ClimateSamplesSunShadow(EffectiveClimate(snow), false, false), "Coatings keep their sun shadows");
         Check(ClimateSamplesSunShadow(EffectiveClimate(fog), false, true), "Placed props keep their sun shadows");
@@ -777,6 +763,15 @@ int main() {
     Check(CoatingNormalWeight({0,0,1},{0,0,1},{0,0,20},10)==0,"Coating rejects another depth layer");
     Check(CoatingDetailFade(.01f,2)==1&&CoatingDetailFade(2,2)==0,"Subpixel coating detail fades rather than aliasing");
     {
+        // Low walls with higher ground behind them were covered in snow from foot to top.
+        Check(WallStepFace(8,4)>.95f&&WallStepFace(12,11)>.95f,"A stair's riser is dusted evenly up to its lip");
+        Check(WallStepFace(8,14)==0,"Nothing above a step's own lip is dusted as a step");
+        Check(WallStepFace(20,4)==0&&WallStepFace(40,30)==0,"A low wall is not a step");
+        Check(WallStepFace(0,0)==0&&WallStepFace(-30,2)==0,"Level ground and a drop behind are not steps");
+        Check(WallDustReach(42,40)<=24&&WallDustReach(42,20)<=12,"A low wall keeps a bare top at any snow depth");
+        Check(WallDustReach(15,200)==15,"A tall wall keeps its dusting");
+    }
+    {
         // Issue 135: settled snow under a night sky turned the dark ground grey.
         const float night=.02f,dusk=.06f,day=.35f;
         Check(SnowCoverShade(night)<=kSnowMaxLift*night+1e-6f,"Snow on night ground stays within the lift bound");
@@ -828,13 +823,6 @@ int main() {
     Climate gi; gi[CL_bounceSize]=1024;gi[CL_bounceX]=512;gi[CL_bounceY]=256;gi[CL_bounceZ]=128;
     auto bounds=ClimateGiBounds(gi);auto centerUv=GiCoordinate(bounds,{512,256,128});
     Check(Near(centerUv.x,.5f)&&Near(centerUv.y,.5f)&&Near(centerUv.z,.5f),"GI volume uses stored world coordinates");
-    Check(EffectiveClimate(gi)[CL_worldGi]==0,"GI starts disabled");
-    gi[CL_worldGi]=1;Check(EffectiveClimate(gi)[CL_worldGi]==1,"GI can light a scene independently of procedural sky");
-    Scene boundGi;boundGi.map="de_inferno";boundGi.climate[CL_worldGi]=1;ResetScenePage(boundGi,"props");
-    Check(boundGi.map=="de_inferno","Prop reset keeps active GI bound to its map");
-    ResetClimatePage(gi,"lighting");Check(gi[CL_worldGi]==0,"Lighting reset disables world GI");
-    original.climate[CL_worldGi]=1;original.climate[CL_bounceX]=1200;original.climate[CL_sceneReflections]=.7f;original.climate[CL_bounceSteps]=3;
-    Check(ParseScene(SerializeScene(original),decoded,error)&&decoded.climate[CL_worldGi]==1&&Near(decoded.climate[CL_sceneReflections],.7f)&&decoded.climate[CL_bounceSteps]==3,"GI, propagation steps and reflections roundtrip in presets");
     auto rainDirection=PrecipitationSourceDirection(120,-80,600);auto shelterMatrix=PrecipitationShadowMatrix({-100,-200,-50},{100,200,80},rainDirection);
     auto receiver=Transform(shelterMatrix,{0,0,0}),upstream=Transform(shelterMatrix,rainDirection*20);
     Check(Near(receiver.x,upstream.x)&&Near(receiver.y,upstream.y)&&upstream.z<receiver.z,"Precipitation shadow coordinates follow the incoming wind direction");
@@ -842,7 +830,6 @@ int main() {
     Check(ParseScene(SerializeScene(collisionScene),decoded,error)&&decoded.weather.shelter,"Weather collision roundtrips in presets");
     {Scene waterScene;waterScene.climate[CL_puddleNative]=1;Scene loaded;Check(ParseScene(SerializeScene(waterScene),loaded,error)&&loaded.climate[CL_puddleNative]==1,"Legacy native-water flag still roundtrips");}
     Check(Climate{ }[CL_puddleNative]==0,"Coverage puddles default to the shader film");
-    Check(Climate{ }[CL_bakedFill]==.6f&&Climate{ }[CL_bakedSuppressed]==0,"Baked lighting stays on by default with a usable fill ready");
     {
         // Mirage: 5920 x 5912 x 1219 units, so a radius of about 4200.
         const float mirageRadius=4200;
@@ -868,16 +855,8 @@ int main() {
         const auto tiny=SunCascadeHalfExtents(1,mirageRadius);
         Check(tiny.outer>=tiny.close*2,"A tiny range still leaves the outer cascade wider than the close one");
     }
-    {Scene unbaked;unbaked.climate[CL_bakedFill]=1.25f;Scene loaded;
-     Check(ParseScene(SerializeScene(unbaked),loaded,error)&&loaded.climate[CL_bakedFill]==1.25f,"Unbaked fill roundtrips in presets");
-     Check(ClimateValueValid(CL_bakedFill,2.5)&&!ClimateValueValid(CL_bakedFill,-1),"Unbaked fill accepts fractions inside its range");}
-    {Climate native;native[CL_enabled]=1;native[CL_relighting]=1;native[CL_puddleNative]=1;native[CL_bakedSuppressed]=1;
-     Check(EffectiveClimate(native)[CL_puddleNative]==0,"Native wet-ground meshes stay disabled at runtime");
-     Check(EffectiveClimate(native)[CL_bakedSuppressed]==1,"Explicit lightmap suppression reaches the runtime");
-     native[CL_relighting]=0;
-     Check(EffectiveClimate(native)[CL_bakedSuppressed]==1,"Baked lighting is independent of added relighting");
-     native[CL_enabled]=0;
-     Check(EffectiveClimate(native)[CL_bakedSuppressed]==0,"Disabled environment releases lightmap suppression");}
+    {Climate native;native[CL_enabled]=1;native[CL_puddleNative]=1;
+     Check(EffectiveClimate(native)[CL_puddleNative]==0,"Native wet-ground meshes stay disabled at runtime");}
     OcclusionMesh ground;ground.positions={{-256,-256,0},{256,-256,0},{256,256,0},{-256,256,0},{-256,-256,24},{256,-256,24},{256,256,24},{-256,256,24}};ground.indices={0,1,2,0,2,3,4,5,6,4,6,7};
     SurfaceHit hit;Check(SurfaceRaycast(ground,{0,0,100},{0,0,-1},200,hit)&&Near(hit.position.z,24),"Placement ray hits the nearest floor");
     // Placed puddles and snow drifts were removed (they are weather): a saved scene drops them.

@@ -3,6 +3,7 @@
 #include "../Debug/GpuPassProfiler.h"
 #include "RelightScreenGiShaders.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/RenderPrivateTextureScope.h"
 #include "../Debug/MvmDebugLog.h"
 #include <wrl/client.h>
@@ -44,6 +45,7 @@ ID3D11ShaderResourceView* PrepareScreenGi(ID3D11Device* device,ID3D11DeviceConte
        state.width==width&&state.height==height)return state.view.Get();
     RenderPrivateTextureScope privateTextures;
     if(!state.shader){
+        Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
         ComPtr<ID3DBlob> code,error;
         if(FAILED(Environment::CompileEnvironmentShader(ScreenGiShader,sizeof(ScreenGiShader)-1,
             "RelightScreenGi",nullptr,"Build","cs_5_0",D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,&code,&error))||

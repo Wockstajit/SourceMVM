@@ -4,9 +4,11 @@
 #include "EnvironmentAmbientOcclusionMath.h"
 #include "EnvironmentAmbientOcclusionShaders.h"
 #include "EnvironmentShaderCompiler.h"
+#include "EnvironmentShaderReachMath.h"
 #include "EnvironmentDepthRead.h"
 #include "EnvironmentSkyVisibilityMath.h"
 #include "../Debug/MvmDebugLog.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/RenderPrivateTextureScope.h"
 #include <wrl/client.h>
 #include <d3dcompiler.h>
@@ -38,15 +40,30 @@ struct State {
 struct Row {float x,y,z,w;};
 struct Parameters {Row camera,viewport,output,tuning;Matrix clipToWorld;};
 struct SkyParameters {Matrix matrices[SkyVisibilityDirections];Row dirBias[SkyVisibilityDirections];Row parameters;};
+const std::string &AmbientOcclusionProgramSource(const char *entry) {
+    static const auto programs = [] {
+        const std::string_view whole(AmbientOcclusionShader, sizeof(AmbientOcclusionShader) - 1);
+        const auto parsed = ParseShaderReach(whole);
+        std::unordered_map<std::string, std::string> texts;
+        for (const char *name : {"PreparePositions", "Horizon", "Filter"})
+            if (auto text = ShaderReachText(parsed, name); !text.empty()) texts.emplace(name, std::move(text));
+        return texts;
+    }();
+    static const std::string fallback(AmbientOcclusionShader, sizeof(AmbientOcclusionShader) - 1);
+    const auto found = programs.find(entry);
+    return found != programs.end() ? found->second : fallback;
+}
 bool Compile(ID3D11Device* device,const char* entry,unsigned samples,ComPtr<ID3D11ComputeShader>& shader) {
     const std::string count=std::to_string(samples);
     const D3D_SHADER_MACRO macros[]{{"MSAA_SAMPLES",count.c_str()},{nullptr,nullptr}};
     ComPtr<ID3DBlob> code,error;
-    if(FAILED(CompileEnvironmentShader(AmbientOcclusionShader,sizeof(AmbientOcclusionShader)-1,
+    const auto &src = AmbientOcclusionProgramSource(entry);
+    if(FAILED(CompileEnvironmentShader(src.data(),src.size(),
         "EnvironmentAmbientOcclusion",macros,entry,"cs_5_0",D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,&code,&error))){
         MvmDebugLog_LinefAlways("environment.ao","compile=%s samples=%u error=%s",entry,samples,
             error?static_cast<const char*>(error->GetBufferPointer()):"compiler unavailable");return false;
     }
+    Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
     return SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader));
 }
 bool EnsureShaders(unsigned shader) {

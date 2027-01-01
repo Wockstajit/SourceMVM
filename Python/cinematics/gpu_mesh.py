@@ -4,12 +4,17 @@ One BVH per mesh; every query is batched, so a whole shot's clearance / inside-s
 work is a handful of kernel launches instead of thousands of Python-level ray tests. shotplan falls
 back to its CPU path when Warp or a CUDA device is unavailable.
 """
+import contextlib
+import sys
+
 import numpy as np
 
 try:
-    import warp as wp
-    wp.config.quiet = True
-    wp.init()
+    # Warp's start-up banner ignores config.quiet and would land in shotplan's JSON output.
+    with contextlib.redirect_stdout(sys.stderr):
+        import warp as wp
+        wp.config.quiet = True
+        wp.init()
     DEVICE = 'cuda:0' if wp.get_cuda_device_count() > 0 else None
 except Exception:  # noqa: BLE001 - any import/driver failure means "no GPU path"
     wp = None

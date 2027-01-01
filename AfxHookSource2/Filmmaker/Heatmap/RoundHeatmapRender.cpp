@@ -3,6 +3,7 @@
 #include "RoundHeatmapMath.h"
 
 #include "../Debug/GpuPassProfiler.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/PostPassShared.h"
 #include "../Render/RenderPrivateTextureScope.h"
 #include "../Render/WorldDepthExtentMath.h"
@@ -257,6 +258,7 @@ bool GpuReady(ID3D11Device* device) {
 	D3D11_DEPTH_STENCIL_DESC dd{};
 	dd.DepthEnable = FALSE;
 	dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+	Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
 	if (FAILED(device->CreateVertexShader(blobs->vs->GetBufferPointer(), blobs->vs->GetBufferSize(), nullptr, &g_gpu.vs))
 		|| FAILED(device->CreatePixelShader(blobs->ps[0]->GetBufferPointer(), blobs->ps[0]->GetBufferSize(), nullptr, &g_gpu.ps[0]))
 		|| FAILED(device->CreatePixelShader(blobs->ps[1]->GetBufferPointer(), blobs->ps[1]->GetBufferSize(), nullptr, &g_gpu.ps[1]))

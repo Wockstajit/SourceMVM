@@ -30,8 +30,8 @@ message(STATUS "SOURCE:MVM Source2 preset: ${AFX_SOURCE2_PRESET}")
 
 afx_configure_preset("${AFX_SOURCE2_PRESET}" "${AFX_SOURCE2_CONFIGURE}")
 
-# Build only the CS2 stack targets (ALL target is source2-only in this preset).
-afx_script_run("${CMAKE_COMMAND}" --build --preset "${AFX_SOURCE2_PRESET}" --parallel)
+# Build only the CS2 runtime stack (advancedfx) in parallel, skipping standalone test executables.
+afx_script_run("${CMAKE_COMMAND}" --build --preset "${AFX_SOURCE2_PRESET}" --parallel --target advancedfx)
 
 # Install only the Source 2 runtime + hook + injector staged by the x64 source2 tree.
 # SourceMovieMakerLauncher is an independent Electron app and has its own build script.

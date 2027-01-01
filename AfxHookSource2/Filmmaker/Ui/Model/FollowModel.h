@@ -32,11 +32,15 @@ struct FollowModel {
 	int targetIndex = -1;
 	uint64_t targetHandle = 0;
 	bool targetValid = false;
+	bool targetDead = false;       // active target is dead (holding ragdoll / waiting to retarget)
+	float deathElapsed = 0.0f;     // seconds elapsed since target died
 	std::string targetName;
 	float targetDistance = 0.0f;
 	int distanceLevel = 0;         // 0 near, 1 medium, 2 far, 3 very far
 	std::string message;           // the follow camera's last message ("" none)
 	bool grenadePending = false;   // waiting for the selected grenade to be thrown
+	int grenadeThrowTick = -1;     // recorded throw tick of the pending/selected grenade
+	int grenadeSeekTick = -1;      // demo tick being sought before the throw
 	bool debug = false;
 
 	// Framing and tracking (the values the sliders show).
@@ -90,7 +94,8 @@ struct FollowModel {
 		int index = -1;
 		uint64_t handle = 0;
 		std::string name, className, team, ownerName, status, grenadeType;
-		bool alive = true, isWeapon = false, isBomb = false, dropped = false, held = false;
+		bool alive = true, isWeapon = false, isBomb = false, dropped = false, held = false, current = false;
+		int ownerIndex = -1;
 		int throwTick = -1, tickDelta = 0;
 		float distance = 0.0f;
 		int distanceLevel = 0;
@@ -101,6 +106,7 @@ struct FollowModel {
 	int eventStatus = 0;               // 0 idle, 1 scanning, 2 ready, 3 failed
 	float eventScanSeconds = 0.0f;
 	std::string eventError;
+	int eventCount = 0;                // total recorded events in demo (events[] is capped at nearest 60)
 	int selectedEvent = -1;
 	struct Event {
 		int index = 0;                 // index in the full list (eventselect takes it)

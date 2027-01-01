@@ -76,13 +76,15 @@ void Read(const JsonValue& g, NodesModel& out) {
 
 void FillNodesModel(NodesModel& out) {
 	// AppendStateJson writes one member with a leading comma: `,"effectNodes":{...}`.
-	std::ostringstream members;
-	EffectNodes::AppendStateJson(members);
+	static std::ostringstream s_members;
+	s_members.str("");
+	s_members.clear();
+	EffectNodes::AppendStateJson(s_members);
 
 	static std::string s_text;
 	static NodesModel s_parsed;
 	static const NodesModel* s_lastOut = nullptr;
-	std::string text = members.str();
+	std::string text = s_members.str();
 	const bool changed = (text != s_text);
 	if (changed) {
 		s_text.swap(text);

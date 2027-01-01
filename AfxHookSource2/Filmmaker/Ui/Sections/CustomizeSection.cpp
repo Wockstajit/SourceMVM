@@ -57,7 +57,8 @@ public:
 	const char* ListNote(PanelCtx& c) override { return Fmt("%d", (int)c.m.customize.players.size()); }
 
 	float List(PanelCtx& c, const Rect& area, float scroll) override {
-		Sync(c, m_state);
+		State& st = SharedState();
+		Sync(c, st);
 		const CM& m = c.m.customize;
 		const float rowH = S(Metric::ListRowH);
 		float y = area.min.y - scroll;
@@ -91,7 +92,7 @@ public:
 			if (p.controller == m.spectated && p.alive) add(T("Watching"));
 			if (!p.alive) add(T("Dead"));
 			if (IsBot(&p)) add(T("Bot"));
-			if (m_state.edited.count(p.key)) add(T("Changed"));
+			if (st.edited.count(p.key)) add(T("Changed"));
 			ListRowSpec spec;
 			spec.name = p.name.c_str();
 			spec.meta = meta.empty() ? nullptr : meta.c_str();
@@ -112,7 +113,8 @@ public:
 
 	// ------------------------------------------------------------------------------------- head
 	void Head(PanelCtx& c, InspectorHead& h) override {
-		Sync(c, m_state);
+		State& st = SharedState();
+		Sync(c, st);
 		const CM& m = c.m.customize;
 		const CM::Player* p = m.Target();
 		h.caption = T("Customize player");
@@ -129,6 +131,7 @@ public:
 
 	float HeadActionsWidth(PanelCtx&) override { return S(28.0f * 2.0f + 4.0f); }
 	void HeadActions(PanelCtx& c, const Rect& r) override {
+		State& st = SharedState();
 		const CM& m = c.m.customize;
 		const float w = S(28.0f), h = S(Surf().controlH);
 		const float y = r.Center().y - h * 0.5f;
@@ -138,7 +141,7 @@ public:
 		const float rx = r.max.x - w * 2.0f - S(4.0f);
 		if (IconButton("reset", Rect(rx, y, rx + w, y + h), Icon::Undo, ButtonKind::Plain, canReset,
 				T("Reset to demo: remove every finish, knife, glove and agent change for this player")))
-			m_state.confirmReset = true;
+			st.confirmReset = true;
 		// The pick again: back to first person on the target after the camera moved away.
 		if (IconButton("view", Rect(r.max.x - w, y, r.max.x, y + h), Icon::Eye, ButtonKind::Plain, m.Target() != nullptr, T("View player")))
 			c.act.Run("mirv_filmmaker cosmetics pick %d", m.target);
@@ -155,37 +158,54 @@ public:
 	}
 
 	void Inspector(PanelCtx& c, Column& col) override {
-		Sync(c, m_state);
+		State& st = SharedState();
+		Sync(c, st);
 		const CM& m = c.m.customize;
 		const CM::Player* p = m.Target();
 		const bool vf = CurrentScope().layout == Layout::Viewfinder;
 		bool fitList = false;
 		if (!p) {
 			col.Gap(4.0f);
-			NoteRow(col, T("Pick a player from the list. Their loadout shows here, and you can change any slot of it."), Ink::Body);
+			if (m.players.empty()) {
+				EmptyState("noplayers", col, Icon::Player,
+					c.m.demo.loaded ? T("No player picked") : T("No demo loaded"),
+					T("Players appear here once the demo is playing."));
+			} else {
+				NoteRow(col, T("Pick a player from the list. Their loadout shows here, and you can change any slot of it."), Ink::Body);
+			}
 		} else {
-			const int pending = PendingCount(m_state);
+			const int pending = PendingCount(st);
 			const char* summary = pending ? TN(pending, "{0} change not applied", "{0} changes not applied") : nullptr;
-			if (Group(c, col, "camera.customize.loadout", T("Loadout"), true, summary)) LoadoutRows(c, col, m_state);
+			if (Group(c, col, "camera.customize.loadout", T("Loadout"), true, summary)) LoadoutRows(c, col, st);
 			if (IsBot(p)) {
 				col.Gap(6.0f);
-				NoteRow(col, T("A bot\xE2\x80\x99s loadout can\xE2\x80\x99t be changed. The All players tab still changes its agent."), Ink::Soft);
+				NoticeBanner("botnote", col, NoticeTone::Info,
+					T("A bot\xE2\x80\x99s loadout can\xE2\x80\x99t be changed. The All players tab still changes its agent."));
 			} else {
-				const CM::Item* it = Selected(m, m_state, ActiveSlot(c));
-				if (Group(c, col, "camera.customize.picker", PickerTitle(c, m_state), true, it ? it->name.c_str() : nullptr)) {
-					PickerControls(c, col, m_state);
+				const int slot = ActiveSlot(c);
+				const CM::Item* it = Selected(m, st, slot);
+				const SlotState& ss = st.slot[slot];
+				std::string pickerSummary = it ? it->name : std::string();
+				if (ss.query[0] || (!Grouped(slot) && ss.rarity != 0)) {
+					pickerSummary = pickerSummary.empty()
+						? std::string(Fmt("%d / %d", st.lastMatchCount, (int)ss.opts.size()))
+						: pickerSummary + " \xC2\xB7 " + Fmt("%d / %d", st.lastMatchCount, (int)ss.opts.size());
+				}
+				if (Group(c, col, "camera.customize.picker", PickerTitle(c, st), true,
+						pickerSummary.empty() ? nullptr : pickerSummary.c_str())) {
+					PickerControls(c, col, st);
 					// The list takes the room the rest leaves, so the wear and the apply bar stay in view.
 					// Studio's inspector has a set height; Viewfinder's card grows to its content, so there the
 					// room is what a card under the command bar and over the timeline gets.
-					const float below = WearBlockHeight(c, m_state) + kApplyBarH + 12.0f;
+					const float below = WearBlockHeight(c, st, col.Right() - col.Left()) + kApplyBarH + 12.0f;
 					const float body = vf ? ImGui::GetIO().DisplaySize.y / Scale() - 470.0f : col.Area().H() / Scale();
 					const float room = body - col.Used() / Scale() - below + (vf ? 0.0f : m_fit);
-					const float listH = std::clamp(room, 4.0f * 32.0f + 8.0f, 16.0f * 32.0f + 8.0f);
-					FinishList(c, col, m_state, listH);
-					WearBlock(c, col, m_state);
+					const float listH = std::clamp(room, 4.0f * 32.0f + 8.0f, 22.0f * 32.0f);
+					FinishList(c, col, st, listH);
+					WearBlock(c, col, st);
 					fitList = !vf;
 				}
-				ApplyBar(c, col, m_state);
+				ApplyBar(c, col, st);
 			}
 		}
 
@@ -196,43 +216,46 @@ public:
 			const char* tips[2] = { T("Give every player a different agent from their own team."),
 				T("Put the selected agent on every player of the matching team.") };
 			const bool enabled[2] = { !m.catalog[CM::Agent].empty(), p != nullptr };
-			// Ten players change at once, so both ask first. asking: -1 no, else the button's index.
-			float& asking = c.Value("camera.customize.confirmagents", -1.0f);
-			if (asking >= 0.0f && !enabled[asking >= 1.0f]) asking = -1.0f;
-			if (asking >= 0.0f) {
-				const int which = asking >= 1.0f;
+			// Ten players change at once, so both ask first. confirmAgents is transient (never persisted).
+			if (st.confirmAgents >= 0 && !enabled[st.confirmAgents >= 1 ? 1 : 0]) st.confirmAgents = -1;
+			if (st.confirmAgents >= 0) {
+				const int which = st.confirmAgents >= 1 ? 1 : 0;
 				const int r = ConfirmRow(col, "agentsconfirm", T("Change the agent on every player?"), labels[which]);
 				if (r == 1) {
 					if (which == 0) RandomizeAgents(c);
-					else AgentToAll(c, m_state);
+					else AgentToAll(c, st);
 				}
-				if (r != 0) asking = -1.0f;
+				if (r != 0) st.confirmAgents = -1;
 			} else {
 				const int b = FitButtonRow(col, "agents", nullptr, labels, 2, nullptr, enabled, tips);
-				if (b >= 0) asking = (float)b;
+				if (b >= 0) st.confirmAgents = b;
 			}
 		}
 
 		// The estimate of what follows the list is close, not exact (wrapped text, a translation): what
-		// the inspector over- or undershot by trims or grows the list next frame. An inspector that
-		// overflows by a few px would take the wheel from the list.
+		// the inspector over- or undershot by trims or grows the list next frame. Do not wind m_fit up on
+		// short lists (e.g. 2 Default knives) that intentionally shrink to their content.
 		if (fitList) {
 			const float slack = (col.Area().H() - col.Used()) / Scale() - 12.0f;
-			m_fit = std::clamp(m_fit + slack, -160.0f, 160.0f);
+			if (slack < 0.0f || st.lastMatchCount > 3)
+				m_fit = std::clamp(m_fit + slack, -160.0f, 160.0f);
+			else
+				m_fit = 0.0f;
 		}
 	}
 
 	// ------------------------------------------------------------------------------------- status
 	void Status(PanelCtx& c, StatusLine& s) override {
-		Sync(c, m_state);
+		State& st = SharedState();
+		Sync(c, st);
 		const CM& m = c.m.customize;
 		const CM::Player* p = m.Target();
 		s.mode = T("Customize player");
-		s.badge = (p && m_state.dirty) ? T("Not applied") : ((p && !p->alive) ? T("Dead") : nullptr);
+		s.badge = (p && st.dirty) ? T("Not applied") : ((p && !p->alive) ? T("Dead") : nullptr);
 		s.headline = p ? Own(m_title, p->name) : T("No player picked");
 		s.headlineNote = p ? (p->team == 3 ? "CT" : (p->team == 2 ? "T" : nullptr)) : nullptr;
 		const int slot = ActiveSlot(c);
-		const CM::Item* it = p && Carried(m_state, slot) ? Selected(m, m_state, slot) : nullptr;
+		const CM::Item* it = p && Carried(st, slot) ? Selected(m, st, slot) : nullptr;
 		s.detail = it ? Own(m_detail, std::string(SlotCaption(slot)) + " \xC2\xB7 " + it->name) : nullptr;
 	}
 
@@ -247,16 +270,29 @@ public:
 		return (int)(sizeof(keys) / sizeof(keys[0]));
 	}
 
-	// Esc steps back: out of the reset confirm, then out of the search.
+	// Esc steps back one layer at a time: reset confirm -> all-players confirm -> search -> rarity filter.
 	bool Escape(PanelCtx& c) override {
-		if (m_state.confirmReset) {
-			m_state.confirmReset = false;
+		State& st = SharedState();
+		if (st.confirmReset) {
+			st.confirmReset = false;
 			return true;
 		}
-		SlotState& s = m_state.slot[ActiveSlot(c)];
+		if (st.confirmAgents >= 0) {
+			st.confirmAgents = -1;
+			return true;
+		}
+		const int slot = ActiveSlot(c);
+		SlotState& s = st.slot[slot];
 		if (s.query[0]) {
 			s.query[0] = 0;
-			m_state.scrollToSel = true;
+			st.listToTop = true;
+			st.scrollToSel = true;
+			return true;
+		}
+		if (!Grouped(slot) && s.rarity != 0) {
+			s.rarity = 0;
+			st.listToTop = true;
+			st.scrollToSel = true;
 			return true;
 		}
 		return false;
@@ -264,8 +300,9 @@ public:
 
 	// What was not applied waits for the player until the section shows again.
 	void Leave(PanelCtx& c) override {
-		Stash(c.m.customize, m_state);
-		Discard(m_state);
+		State& st = SharedState();
+		Stash(c.m.customize, st);
+		Discard(st);
 	}
 
 private:
@@ -276,7 +313,6 @@ private:
 
 	Workspace m_space;
 	const char* m_key;
-	State m_state;
 	std::string m_title, m_summary, m_detail;
 	float m_fit = 0.0f;   // Studio: the list height's correction from last frame's fit (1080p px)
 };

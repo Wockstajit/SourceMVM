@@ -3,6 +3,7 @@
 #include "EnvironmentShadowSpatialMath.h"
 #include "EnvironmentWeatherCoverMath.h"
 #include "../Debug/MvmDebugLog.h"
+#include "../Platform/AppDataPath.h"
 #include <windows.h>
 #include <wrl/client.h>
 #include <atomic>
@@ -59,9 +60,8 @@ uint64_t Fingerprint(const void *data, size_t bytes, uint64_t h) {
 std::filesystem::path CoverFile(uint64_t fingerprint) {
     // Found from the environment, as the shader cache is: this file is also built into test
     // programs that have none of the hook's own folder helpers. No folder, no file kept.
-    wchar_t roaming[32768];
-    const DWORD length = GetEnvironmentVariableW(L"APPDATA", roaming, 32768);
-    if (!length || length >= 32768) return {};
+    const std::wstring roaming = SharedCacheAppDataW();
+    if (roaming.empty()) return {};
     wchar_t name[40];
     swprintf_s(name, L"%016llx.cover", static_cast<unsigned long long>(fingerprint));
     return std::filesystem::path(roaming) / L"HLAE" / L"source_mvm" / L"environment" / L"cover" / name;

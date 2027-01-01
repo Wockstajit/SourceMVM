@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "RelightReflectionFilter.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
+#include "../Render/OwnShaderCreationScope.h"
 namespace Filmmaker::Relight {
 using Microsoft::WRL::ComPtr;
 namespace {
@@ -39,6 +40,7 @@ bool ReflectionFilter::Initialize(ID3D11Device* device,unsigned inputSize){
     if(!device||!inputSize||(inputSize&(inputSize-1)))return false;
     size=inputSize;mips=1;for(auto n=size;n>1;n>>=1)++mips;
     ComPtr<ID3DBlob> code,error;
+    Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
     if(FAILED(Environment::CompileEnvironmentShader(FilterShader,sizeof(FilterShader)-1,"RelightReflectionFilter",nullptr,
         "Main","cs_5_0",D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,&code,&error))||
        FAILED(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader)))return false;

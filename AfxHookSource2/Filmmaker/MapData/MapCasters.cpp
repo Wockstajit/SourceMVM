@@ -1,10 +1,11 @@
 // Ported from ValveResourceFormat 21.1+ (MIT, commit 8d9f7d9): GltfModelExporter (world nodes, models, draw
-// calls, materials), plus the caster rules of the former VisualShadowConverter.
+// calls, materials), plus the caster rules of the former VisualShadowConverter and MVMCAST8 RT PBR export.
 #include "MapCasters.h"
 #include "MapCasterLimits.h"
 #include "MapGeometry.h"
 #include "MapMeshes.h"
 #include "MapTextures.h"
+#include "../RtLighting/RtLightingAbi.h"
 
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -66,6 +67,25 @@ struct Placement {
     float Determinant() const {
         return m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]);
     }
+    Float3 ApplyNormal(const Float3 &n) const {
+        // Inverse-transpose = cofactor(M) / det(M); sign of det handles mirrored placements cleanly.
+        const double c00 = double(m[5]) * m[10] - double(m[6]) * m[9];
+        const double c01 = double(m[6]) * m[8] - double(m[4]) * m[10];
+        const double c02 = double(m[4]) * m[9] - double(m[5]) * m[8];
+        const double c10 = double(m[2]) * m[9] - double(m[1]) * m[10];
+        const double c11 = double(m[0]) * m[10] - double(m[2]) * m[8];
+        const double c12 = double(m[1]) * m[8] - double(m[0]) * m[9];
+        const double c20 = double(m[1]) * m[6] - double(m[2]) * m[5];
+        const double c21 = double(m[2]) * m[4] - double(m[0]) * m[6];
+        const double c22 = double(m[0]) * m[5] - double(m[1]) * m[4];
+        const double sign = Determinant() < 0.f ? -1.0 : 1.0;
+        const double nx = (c00 * n[0] + c01 * n[1] + c02 * n[2]) * sign;
+        const double ny = (c10 * n[0] + c11 * n[1] + c12 * n[2]) * sign;
+        const double nz = (c20 * n[0] + c21 * n[1] + c22 * n[2]) * sign;
+        const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (!std::isfinite(len) || len < 1e-12) return {0.f, 0.f, 1.f};
+        return {float(nx / len), float(ny / len), float(nz / len)};
+    }
 };
 
 // Scene-object transforms are three float4 rows; fragment transforms are twelve flat floats.
@@ -96,17 +116,111 @@ struct Material {
     std::string name, shader;
     std::map<std::string, int64_t> ints;
     std::map<std::string, float> floats;
+    std::map<std::string, std::string> stringAttrs;
     std::vector<std::pair<std::string, std::string>> textures; // param -> resource path, material order
     bool blend = false, overlay = false;
+    bool selfIllum = false, doubleSided = false, noShadow = false;
+    bool isWater = false, isClearGlass = false, isTwoWayBlend = false, isThreeWayBlend = false;
+    bool hasAuthoredRoughness = false;
     float cutoff = 0.5f;
+    float roughness = 0.7f, metalness = 0.0f;
     std::array<float, 3> factor{1, 1, 1};
-    std::string baseTexture, emissiveTexture;
+    std::array<float, 3> emissiveHdr{0, 0, 0};
+    std::string baseTexture, baseTexture2, baseTexture3;
+    std::string normalTexture, roughMetalTexture, emissiveTexture, noiseTexture;
+    std::string surfaceProp, surfaceProp2, surfaceProp3;
 
     int64_t Int(const char *k) const {
         const auto it = ints.find(k);
         return it == ints.end() ? 0 : it->second;
     }
+    float Float(const char *k, float fallback) const {
+        const auto it = floats.find(k);
+        return (it == floats.end() || !std::isfinite(it->second)) ? fallback : it->second;
+    }
+    std::string StrAttr(const char *k) const {
+        const auto it = stringAttrs.find(k);
+        return it == stringAttrs.end() ? std::string() : it->second;
+    }
 };
+
+struct SurfaceClassification {
+    uint32_t materialClass = RtLighting::RT_MAT_CLASS_DEFAULT;
+    float porosity = 0.5f;
+    float anisotropy = 0.0f;
+};
+
+SurfaceClassification ClassifySurface(std::string_view shader, std::string_view name, std::string_view surfaceProp,
+                                      bool selfIllum = false, float emissivePeak = 0.0f, bool allowGlassClass = true) {
+    using namespace RtLighting;
+    auto matchAny = [](std::string_view s, std::initializer_list<const char *> needles) {
+        if (s.empty()) return false;
+        for (const char *n : needles)
+            if (ContainsNoCase(s, n)) return true;
+        return false;
+    };
+    if (ContainsNoCase(shader, "water") || matchAny(surfaceProp, {"water", "slime"}))
+        return {RT_MAT_CLASS_WATER, 0.0f, 0.0f};
+    if (allowGlassClass &&
+        (ContainsNoCase(shader, "glass") || matchAny(surfaceProp, {"glass"}) || matchAny(name, {"glass", "window"})))
+        return {RT_MAT_CLASS_GLASS, 0.0f, 0.0f};
+    if (shader == "csgo_foliage.vfx" || matchAny(surfaceProp, {"foliage", "leaves"}) ||
+        matchAny(name, {"foliage", "leaves", "leaf", "ivy", "bush", "hedge", "tree_branch", "palm"}))
+        return {RT_MAT_CLASS_FOLIAGE_LEAF, 0.25f, 0.0f};
+    if (selfIllum && emissivePeak > 0.25f)
+        return {RT_MAT_CLASS_EMISSIVE, 0.0f, 0.0f};
+
+    auto classifyToken = [&](std::string_view s) -> SurfaceClassification {
+        if (matchAny(s, {"wood", "plank", "timber", "crate", "plywood", "lumber", "deck", "parquet"}))
+            return {RT_MAT_CLASS_WOOD, 0.75f, 0.45f};
+        if (matchAny(s, {"cobble", "brick", "stone", "rock", "marble", "granite", "paver", "masonry"}))
+            return {RT_MAT_CLASS_STONE_COBBLE, 0.65f, 0.0f};
+        if (matchAny(s, {"asphalt", "tarmac", "road", "bitumen"}))
+            return {RT_MAT_CLASS_ASPHALT, 0.70f, 0.0f};
+        if (matchAny(s, {"concrete", "plaster", "stucco", "cement", "drywall", "mortar"}))
+            return {RT_MAT_CLASS_CONCRETE, 0.60f, 0.0f};
+        if (matchAny(s, {"dirt", "sand", "gravel", "soil", "dust"}))
+            return {RT_MAT_CLASS_DIRT_SAND, 0.85f, 0.0f};
+        if (matchAny(s, {"grass", "mud", "moss", "turf", "snow"}))
+            return {RT_MAT_CLASS_GRASS_MUD, 0.80f, 0.0f};
+        if (matchAny(s, {"metal", "steel", "iron", "alu", "copper", "brass", "grate", "vent", "chainlink", "barrel", "shutter"}))
+            return {RT_MAT_CLASS_METAL, 0.0f, 0.25f};
+        if (matchAny(s, {"cloth", "carpet", "fabric", "tarp", "canvas", "upholstery", "rug", "awning"}))
+            return {RT_MAT_CLASS_CLOTH_FABRIC, 0.90f, 0.0f};
+        if (matchAny(s, {"tile", "ceramic", "plastic", "rubber", "linoleum", "porcelain", "vinyl"}))
+            return {RT_MAT_CLASS_PLASTIC_TILE, 0.15f, 0.0f};
+        if (matchAny(s, {"flesh", "skin"}))
+            return {RT_MAT_CLASS_SKIN, 0.0f, 0.0f};
+        return {RT_MAT_CLASS_DEFAULT, 0.50f, 0.0f};
+    };
+
+    if (!surfaceProp.empty()) {
+        const auto c = classifyToken(surfaceProp);
+        if (c.materialClass != RT_MAT_CLASS_DEFAULT) return c;
+    }
+    const auto c = classifyToken(name);
+    if (c.materialClass != RT_MAT_CLASS_DEFAULT) return c;
+    // Opaque fake-interior parallax windows & opaque glass-named surfaces (e.g.
+    // csgo_simple_3layer_parallax.vfx ch2_sheet_glass_02, bus_01_glass_off_glow_off) must NEVER
+    // be tagged RT_MAT_CLASS_GLASS (which darkens diffuse 0.16x & forces 0.022 mirror coat);
+    // treat them as glazed non-porous dielectric PLASTIC_TILE instead.
+    if (shader == "csgo_simple_3layer_parallax.vfx" ||
+        matchAny(surfaceProp, {"glass"}) || matchAny(name, {"glass"}))
+        return {RT_MAT_CLASS_PLASTIC_TILE, 0.15f, 0.0f};
+    if (ContainsNoCase(shader, "environment")) return {RT_MAT_CLASS_CONCRETE, 0.60f, 0.0f};
+    return {RT_MAT_CLASS_DEFAULT, 0.50f, 0.0f};
+}
+
+// Match multi-layer color texture parameters (Layer 2 / B, Layer 3 / C).
+int BlendLayerColorChannel(std::string_view param) {
+    std::string_view tail = param;
+    if (tail.size() >= 3 && tail.compare(0, 3, "g_t") == 0) tail.remove_prefix(3);
+    else if (tail.size() >= 7 && tail.compare(0, 7, "Texture") == 0) tail.remove_prefix(7);
+    else return -1;
+    if (tail == "ColorB" || tail == "Color2" || tail == "Layer2Color") return 2;
+    if (tail == "ColorC" || tail == "Color3" || tail == "Layer3Color") return 3;
+    return -1;
+}
 
 // The glTF channel the exporter ties a texture parameter to: g_tX -> TextureX, matched exactly
 // or as a layered name (TextureXA, TextureX1, TextureX0, TextureLayer1X). -1 when none.
@@ -147,12 +261,17 @@ std::shared_ptr<Material> LoadMaterial(const PackageSet &resources, const std::s
     for (const Kv3 &p : data["m_intParams"].arr) m->ints[p["m_name"].Str()] = p["m_nValue"].Integer();
     for (const Kv3 &p : data["m_floatParams"].arr) m->floats[p["m_name"].Str()] = float(p["m_flValue"].Number());
     for (const Kv3 &p : data["m_vectorParams"].arr) vectors[p["m_name"].Str()] = ToVec4(p["m_value"], {0, 0, 0, 0});
+    for (const Kv3 &p : data["m_stringAttributes"].arr) m->stringAttrs[p["m_name"].Str()] = p["m_value"].Str();
     for (const Kv3 &p : data["m_textureParams"].arr) {
         const std::string &key = p["m_name"].Str(), &value = p["m_pValue"].Str();
         auto it = std::find_if(m->textures.begin(), m->textures.end(), [&](const auto &t) { return t.first == key; });
         if (it != m->textures.end()) it->second = value;
         else m->textures.emplace_back(key, value);
     }
+    m->surfaceProp = m->StrAttr("PhysicsSurfaceProperties");
+    if (m->surfaceProp.empty()) m->surfaceProp = m->StrAttr("PhysicsSurfaceProperties1");
+    m->surfaceProp2 = m->StrAttr("PhysicsSurfaceProperties2");
+    m->surfaceProp3 = m->StrAttr("PhysicsSurfaceProperties3");
     const bool translucent = m->Int("F_TRANSLUCENT") > 0 || (m->shader.size() >= 10 && m->shader.compare(m->shader.size() - 10, 10, "_glass.vfx") == 0);
     m->blend = translucent;
     const auto endsWith = [&](const char *suffix) {
@@ -161,6 +280,13 @@ std::shared_ptr<Material> LoadMaterial(const PackageSet &resources, const std::s
     };
     m->overlay = m->Int("F_OVERLAY") == 1 || m->Int("F_DEPTHBIAS") == 1 || m->Int("F_DEPTH_BIAS") == 1 || endsWith("static_overlay.vfx") ||
                  m->shader == "citadel_overlay.vfx";
+    m->isWater = ContainsNoCase(m->shader, "water");
+    const bool stainedName = ContainsNoCase(m->name, "stained") && ContainsNoCase(m->name, "glass");
+    m->isClearGlass = !m->isWater && !stainedName && !m->overlay &&
+                      (endsWith("_glass.vfx") || ContainsNoCase(m->shader, "glass") ||
+                       (m->Int("F_TRANSLUCENT") > 0 && (ContainsNoCase(m->name, "glass") || ContainsNoCase(m->surfaceProp, "glass"))));
+    m->noShadow = m->Int("F_DO_NOT_CAST_SHADOWS") != 0;
+    m->doubleSided = m->Int("F_RENDER_BACKFACES") != 0 || m->Int("F_TWO_SIDED") != 0 || m->shader == "csgo_foliage.vfx";
     if (!translucent && m->Int("F_ALPHA_TEST") > 0) {
         const auto it = m->floats.find("g_flAlphaTestReference");
         if (it != m->floats.end()) m->cutoff = it->second;
@@ -171,12 +297,59 @@ std::shared_ptr<Material> LoadMaterial(const PackageSet &resources, const std::s
     if (const auto it = vectors.find("g_vColorTint"); it != vectors.end()) {
         for (int k = 0; k < 4; ++k) base[k] *= it->second[k];
         base[3] = 1;
+    } else if (m->isClearGlass) {
+        if (const auto git = vectors.find("GlassTintColor"); git != vectors.end()) {
+            for (int k = 0; k < 3; ++k) base[k] *= git->second[k];
+            base[3] = 1;
+        }
     }
     for (int k = 0; k < 3; ++k) m->factor[k] = std::clamp(SrgbToLinear(base[k]), 0.f, 1.f);
     for (const auto &[key, value] : m->textures) {
         const int channel = FirstGltfChannel(key);
         if (channel == 0) m->baseTexture = value;
+        else if (channel == 1 && m->normalTexture.empty()) m->normalTexture = value;
+        else if (channel == 2 && m->roughMetalTexture.empty()) m->roughMetalTexture = value;
         else if (channel == 5) m->emissiveTexture = value;
+        if (m->normalTexture.empty() && (key == "g_tNormalRoughness" || key == "g_tLayer1NormalRoughness"))
+            m->normalTexture = value;
+        if (m->baseTexture.empty() && m->isClearGlass && key == "g_tGlassTintColor")
+            m->baseTexture = value;
+        if (key == "g_tNoiseMap" && m->noiseTexture.empty()) m->noiseTexture = value;
+        const int blendLayer = BlendLayerColorChannel(key);
+        if (blendLayer == 2 && m->baseTexture2.empty()) m->baseTexture2 = value;
+        else if (blendLayer == 3 && m->baseTexture3.empty()) m->baseTexture3 = value;
+    }
+    // csgo_simple_3layer_parallax.vfx is a fake-interior parallax shader (glass/blinds/room), NOT a
+    // vertex-color terrain blend — keep it out of two-way / three-way blend metadata & flags.
+    const bool isParallax3 = (m->shader == "csgo_simple_3layer_parallax.vfx");
+    m->isThreeWayBlend = !isParallax3 && !m->baseTexture3.empty();
+    m->isTwoWayBlend = !isParallax3 && !m->isThreeWayBlend &&
+                       (m->shader == "csgo_environment_blend.vfx" || m->shader == "csgo_simple_2way_blend.vfx" || !m->baseTexture2.empty());
+    // Scalar PBR defaults & authored factors (float params + CS2 vector param fallbacks).
+    float defaultRough = m->isWater ? 0.04f : m->isClearGlass ? 0.05f : 0.70f;
+    bool hasVecRough = false;
+    if (const auto rit = vectors.find("TextureRoughness"); rit != vectors.end() && rit->second[0] > 0.f) {
+        defaultRough = rit->second[0];
+        hasVecRough = true;
+    }
+    m->hasAuthoredRoughness = hasVecRough ||
+                              m->floats.find("g_flRoughnessScaleFactor") != m->floats.end() ||
+                              m->floats.find("g_flRoughness") != m->floats.end();
+    float defaultMetal = 0.0f;
+    if (const auto mit = vectors.find("TextureMetalness1"); mit != vectors.end() && mit->second[0] > 0.f)
+        defaultMetal = mit->second[0];
+    else if (const auto mit0 = vectors.find("TextureMetalness"); mit0 != vectors.end() && mit0->second[0] > 0.f)
+        defaultMetal = mit0->second[0];
+    m->roughness = std::clamp(m->Float("g_flRoughnessScaleFactor", m->Float("g_flRoughness", defaultRough)), 0.04f, 1.0f);
+    m->metalness = std::clamp(m->Float("g_flMetalness", m->Float("g_flMetalnessScaleFactor", m->Float("g_flMetalnessA", defaultMetal))), 0.0f, 1.0f);
+    m->selfIllum = m->Int("F_SELF_ILLUM") > 0;
+    if (m->selfIllum) {
+        Vec4 illumTint{1.f, 1.f, 1.f, 1.f};
+        if (const auto it = vectors.find("g_vSelfIllumTint"); it != vectors.end()) illumTint = it->second;
+        const float ev = std::clamp(m->Float("g_flSelfIllumBrightness", 0.0f), -6.0f, 8.0f);
+        const float scale = std::clamp(m->Float("g_flSelfIllumScale", 1.0f), 0.0f, 64.0f);
+        const float gain = std::clamp(scale * std::pow(2.0f, ev), 0.0f, 256.0f);
+        for (int k = 0; k < 3; ++k) m->emissiveHdr[size_t(k)] = std::clamp(SrgbToLinear(std::clamp(illumTint[k], 0.f, 1.f)) * gain, 0.f, 256.f);
     }
     return m;
 }
@@ -415,10 +588,567 @@ struct Primitive {
     int material = -1;
 };
 
+// ---------------------------------------------------------------------------------------
+// MVMCAST8 RT PBR Scene Builder (welded RayVertex, material table, mip-capped textures).
+
+enum RtCat : uint32_t {
+    kRtStaticOpaque = 0,
+    kRtStaticCutout = 1,
+    kRtAnimFoliage = 2,
+    kRtStainedGlass = 3,
+    kRtClearGlassWater = 4,
+    kRtEmissiveOnly = 5,
+    kRtCatCount = 6,
+};
+
+struct RtVertexHash {
+    size_t operator()(const RtLighting::RayVertex &v) const {
+        uint32_t w[7];
+        std::memcpy(w, &v, sizeof(w));
+        // Normalize -0.0f to +0.0f for positions and UVs.
+        for (int k = 0; k < 5; ++k)
+            if (w[k] == 0x80000000u) w[k] = 0u;
+        uint64_t h = 14695981039346656037ull;
+        for (uint32_t x : w) {
+            h ^= x;
+            h *= 1099511628211ull;
+        }
+        return size_t(h ^ (h >> 33));
+    }
+};
+
+inline bool RtVertexEqual(const RtLighting::RayVertex &a, const RtLighting::RayVertex &b) {
+    return a.pos.x == b.pos.x && a.pos.y == b.pos.y && a.pos.z == b.pos.z &&
+           a.uv.x == b.uv.x && a.uv.y == b.uv.y &&
+           a.octNormal == b.octNormal && a.colorBlend == b.colorBlend;
+}
+
+struct RtPartitionBuilder {
+    std::vector<RtLighting::RayVertex> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<uint16_t> triMaterialIds;
+    std::vector<uint32_t> table; // open-addressing: vertexIndex + 1
+
+    uint32_t FindOrInsert(const RtLighting::RayVertex &v) {
+        if ((vertices.size() + 1) * 2 > table.size()) Grow();
+        const size_t mask = table.size() - 1;
+        size_t slot = RtVertexHash{}(v) & mask;
+        while (true) {
+            const uint32_t entry = table[slot];
+            if (entry == 0) {
+                const uint32_t idx = uint32_t(vertices.size());
+                vertices.push_back(v);
+                table[slot] = idx + 1;
+                return idx;
+            }
+            if (RtVertexEqual(vertices[entry - 1], v)) return entry - 1;
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    void AddTriangle(const RtLighting::RayVertex &a, const RtLighting::RayVertex &b, const RtLighting::RayVertex &c,
+                     uint16_t matId) {
+        const double ux = double(b.pos.x) - a.pos.x, uy = double(b.pos.y) - a.pos.y, uz = double(b.pos.z) - a.pos.z;
+        const double vx = double(c.pos.x) - a.pos.x, vy = double(c.pos.y) - a.pos.y, vz = double(c.pos.z) - a.pos.z;
+        const double nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+        if (nx * nx + ny * ny + nz * nz <= 1e-10) return;
+        if (vertices.size() + 3 > kVisualCasterMaxVertices || indices.size() + 3 > kVisualCasterMaxIndices) return;
+        const uint32_t ia = FindOrInsert(a);
+        const uint32_t ib = FindOrInsert(b);
+        const uint32_t ic = FindOrInsert(c);
+        indices.push_back(ia);
+        indices.push_back(ib);
+        indices.push_back(ic);
+        triMaterialIds.push_back(matId);
+    }
+
+    void ClearLookup() {
+        table.clear();
+        table.shrink_to_fit();
+    }
+
+private:
+    void Grow() {
+        const size_t newCap = table.empty() ? 1024 : table.size() * 2;
+        table.assign(newCap, 0);
+        const size_t mask = newCap - 1;
+        for (uint32_t idx = 0; idx < uint32_t(vertices.size()); ++idx) {
+            size_t slot = RtVertexHash{}(vertices[idx]) & mask;
+            while (table[slot] != 0) slot = (slot + 1) & mask;
+            table[slot] = idx + 1;
+        }
+    }
+};
+
+struct RtPackedTex {
+    uint32_t format = 5; // RtTextureFormat (0=BC1,1=BC3,2=BC4,3=BC5,4=BC7,5=RGBA8,6=BGRA8)
+    uint32_t width = 0, height = 0, srgb = 1;
+    std::vector<std::vector<uint8_t>> mips;
+};
+
+struct RtMatMeta {
+    std::string name, shader, surfaceProp;
+    uint32_t materialClass = RtLighting::RT_MAT_CLASS_DEFAULT;
+    float porosity = 0.5f, anisotropy = 0.0f;
+};
+
+struct RtAnimGroup {
+    RtPartitionBuilder mesh;
+    float animation[8]{0, 0, 1, 1, 0, 0, 1, 1};
+    uint32_t matId = RtLighting::RT_INVALID_INDEX;
+};
+
+bool CutoutTriangleHasOpaqueTexel(const std::vector<uint8_t> &alpha, int width, int height, float cutoff,
+                                  int addrU, int addrV, float u0, float v0, float u1, float v1, float u2, float v2) {
+    if (width <= 0 || height <= 0 || cutoff <= 0.f || alpha.size() < size_t(width) * size_t(height)) return true;
+    const float minU = std::min({u0, u1, u2}), maxU = std::max({u0, u1, u2});
+    const float minV = std::min({v0, v1, v2}), maxV = std::max({v0, v1, v2});
+    if (!std::isfinite(minU) || !std::isfinite(maxU) || !std::isfinite(minV) || !std::isfinite(maxV)) return true;
+    if (addrU == 3 && (maxU < 0.f || minU > 1.f)) return false;
+    if (addrV == 3 && (maxV < 0.f || minV > 1.f)) return false;
+    if (maxU - minU >= 0.95f || maxV - minV >= 0.95f) return true;
+    auto mapRange = [](float lo, float hi, int mode, float &outLo, float &outHi) -> bool {
+        if (mode == 2 || mode == 3) {
+            outLo = std::clamp(lo, 0.f, 1.f);
+            outHi = std::clamp(hi, 0.f, 1.f);
+            return true;
+        }
+        if (mode == 0) {
+            if (std::floor(lo) != std::floor(hi)) return false; // crosses wrap seam
+            outLo = lo - std::floor(lo);
+            outHi = hi - std::floor(hi);
+            return true;
+        }
+        return false; // mirror/mirrorOnce: keep conservatively
+    };
+    float lu0 = 0.f, lu1 = 1.f, lv0 = 0.f, lv1 = 1.f;
+    if (!mapRange(minU, maxU, addrU, lu0, lu1) || !mapRange(minV, maxV, addrV, lv0, lv1)) return true;
+    const int x0 = std::clamp(int(std::floor(lu0 * width)) - 1, 0, width - 1);
+    const int x1 = std::clamp(int(std::ceil(lu1 * width)) + 1, 0, width - 1);
+    const int y0 = std::clamp(int(std::floor(lv0 * height)) - 1, 0, height - 1);
+    const int y1 = std::clamp(int(std::ceil(lv1 * height)) + 1, 0, height - 1);
+    if (int64_t(x1 - x0 + 1) * int64_t(y1 - y0 + 1) > 4096) return true;
+    const uint8_t thresh = uint8_t(std::clamp(int(std::floor(cutoff * 255.0f)), 0, 255));
+    for (int y = y0; y <= y1; ++y) {
+        const uint8_t *row = alpha.data() + size_t(y) * size_t(width);
+        for (int x = x0; x <= x1; ++x)
+            if (row[x] >= thresh) return true;
+    }
+    return false;
+}
+
+struct RtSceneBuilder {
+    static constexpr size_t kMaxMaterials = 8192;
+    static constexpr size_t kMaxTextures = 4096;
+    static constexpr uint64_t kMaxTextureBytes = 256ull * 1024 * 1024;
+
+    const PackageSet &resources;
+    TextureCache &texCache;
+    std::vector<std::string> &warnings;
+
+    std::array<RtPartitionBuilder, kRtCatCount> partitions;
+    std::vector<RtLighting::RayMaterial> materials;
+    std::vector<RtMatMeta> materialMeta;
+    std::vector<RtLighting::BlendMaterialMeta> blendMeta;
+    std::vector<RtLighting::FoliageAnimBatchParams> foliageBatches;
+    std::vector<RtPackedTex> textures;
+    VolumeTexture3D foliageNoise;
+
+    std::unordered_map<uint64_t, uint16_t> matKeyToId;
+    std::unordered_map<std::string, uint16_t> texKeyToId;
+    std::unordered_map<uint16_t, RtAnimGroup> animGroups;
+    uint64_t textureBytes = 0;
+    bool noiseAttempted = false;
+
+    RtSceneBuilder(const PackageSet &r, TextureCache &tc, std::vector<std::string> &w)
+        : resources(r), texCache(tc), warnings(w) {}
+
+    uint16_t InternTexture(const std::string &path, int maxDim, bool srgb) {
+        using namespace RtLighting;
+        if (path.empty()) return uint16_t(RT_INVALID_TEX16);
+        const std::string key = path + "|" + std::to_string(maxDim) + "|" + (srgb ? "1" : "0");
+        if (const auto it = texKeyToId.find(key); it != texKeyToId.end()) return it->second;
+        if (textures.size() >= kMaxTextures || textureBytes >= kMaxTextureBytes) {
+            texKeyToId[key] = uint16_t(RT_INVALID_TEX16);
+            return uint16_t(RT_INVALID_TEX16);
+        }
+        std::vector<uint8_t> bytes;
+        if (!resources.Read(path, bytes)) {
+            texKeyToId[key] = uint16_t(RT_INVALID_TEX16);
+            return uint16_t(RT_INVALID_TEX16);
+        }
+        try {
+            TextureMips mips = ReadTextureMipsCapped(bytes, maxDim);
+            uint64_t mipBytes = 0;
+            for (const auto &m : mips.mips) mipBytes += m.size();
+            if (mipBytes == 0 || textureBytes + mipBytes > kMaxTextureBytes || mips.width <= 0 || mips.height <= 0 || mips.mips.empty()) {
+                texKeyToId[key] = uint16_t(RT_INVALID_TEX16);
+                return uint16_t(RT_INVALID_TEX16);
+            }
+            RtPackedTex pt;
+            pt.format = uint32_t(mips.format);
+            pt.width = uint32_t(mips.width);
+            pt.height = uint32_t(mips.height);
+            pt.srgb = srgb ? 1u : 0u;
+            pt.mips = std::move(mips.mips);
+            const uint16_t id = uint16_t(textures.size());
+            textures.push_back(std::move(pt));
+            textureBytes += mipBytes;
+            texKeyToId[key] = id;
+            return id;
+        } catch (const std::exception &) {
+            texKeyToId[key] = uint16_t(RT_INVALID_TEX16);
+            return uint16_t(RT_INVALID_TEX16);
+        }
+    }
+
+    void TryLoadFoliageNoise(const std::string &noisePath) {
+        if (noiseAttempted || noisePath.empty()) return;
+        noiseAttempted = true;
+        std::vector<uint8_t> bytes;
+        if (resources.Read(noisePath, bytes)) ReadVolumeTexture3D(bytes, foliageNoise);
+    }
+
+    uint16_t InternMaterial(int sourceMatIndex, const Material &m, RtCat cat, float cutoff, int addrU, int addrV,
+                            bool blocker, bool transmissive, const float *animParams) {
+        using namespace RtLighting;
+        const uint64_t key = (uint64_t(uint32_t(sourceMatIndex)) << 4u) | uint64_t(cat);
+        if (const auto it = matKeyToId.find(key); it != matKeyToId.end()) return it->second;
+        if (materials.size() >= kMaxMaterials) return 0u;
+
+        const bool lightPane = cutoff >= RT_MAT_CUTOFF_LIGHT_PANE;
+        const bool isCutoutOrGlass = !lightPane && (cat == kRtStaticCutout || cat == kRtAnimFoliage || cat == kRtStainedGlass);
+        const int colorCap = isCutoutOrGlass ? int(RT_VPK_CUTOUT_TEX_MAX_DIM) : int(RT_VPK_OPAQUE_TEX_MAX_DIM);
+        const uint16_t albedoTex = blocker ? uint16_t(RT_INVALID_TEX16) : InternTexture(m.baseTexture, colorCap, true);
+        const uint16_t normalTex = blocker ? uint16_t(RT_INVALID_TEX16) : InternTexture(m.normalTexture, int(RT_VPK_NORMAL_TEX_MAX_DIM), false);
+        const uint16_t roughTex = blocker ? uint16_t(RT_INVALID_TEX16) : InternTexture(m.roughMetalTexture, int(RT_VPK_OPAQUE_TEX_MAX_DIM), false);
+        const std::string &emPath = (cat == kRtStainedGlass && m.emissiveTexture.empty()) ? m.baseTexture : m.emissiveTexture;
+        const uint16_t emissiveTex = (!emPath.empty() && (m.selfIllum || cat == kRtStainedGlass))
+                                         ? InternTexture(emPath, cat == kRtStainedGlass ? int(RT_VPK_CUTOUT_TEX_MAX_DIM) : int(RT_VPK_OPAQUE_TEX_MAX_DIM), true)
+                                         : uint16_t(RT_INVALID_TEX16);
+        const uint16_t albedo2Tex = (m.isTwoWayBlend || m.isThreeWayBlend) ? InternTexture(m.baseTexture2, int(RT_VPK_OPAQUE_TEX_MAX_DIM), true)
+                                                                           : uint16_t(RT_INVALID_TEX16);
+
+        const float emissivePeak = std::max({m.emissiveHdr[0], m.emissiveHdr[1], m.emissiveHdr[2]});
+        const bool allowGlassClass = (cat == kRtStainedGlass || cat == kRtClearGlassWater || m.isClearGlass || m.blend);
+        const SurfaceClassification cls = ClassifySurface(m.shader, m.name, m.surfaceProp, m.selfIllum, emissivePeak, allowGlassClass);
+
+        uint32_t flags = 0u;
+        if (cat == kRtStaticOpaque || lightPane) flags |= RT_MAT_FLAG_OPAQUE;
+        if (!lightPane && (cat == kRtStaticCutout || cat == kRtAnimFoliage || cutoff > 0.f)) flags |= RT_MAT_FLAG_ALPHA_TEST;
+        if (cat == kRtAnimFoliage) flags |= RT_MAT_FLAG_FOLIAGE_ANIM;
+        if (cat == kRtStainedGlass) flags |= RT_MAT_FLAG_GLASS_STAINED;
+        if (cat == kRtClearGlassWater) flags |= m.isWater ? RT_MAT_FLAG_WATER : RT_MAT_FLAG_GLASS_CLEAR;
+        if (transmissive || cls.materialClass == RT_MAT_CLASS_FOLIAGE_LEAF) flags |= RT_MAT_FLAG_TRANSMISSIVE;
+        if (m.isTwoWayBlend) flags |= RT_MAT_FLAG_TWO_WAY_BLEND;
+        if (m.isThreeWayBlend) flags |= RT_MAT_FLAG_THREE_WAY_BLEND;
+        if (m.selfIllum && emissivePeak > 0.001f) flags |= RT_MAT_FLAG_EMISSIVE;
+        if (m.doubleSided) flags |= RT_MAT_FLAG_DOUBLE_SIDED;
+        if (m.noShadow || cat == kRtEmissiveOnly) flags |= RT_MAT_FLAG_NO_SHADOW;
+        if (blocker) flags |= RT_MAT_FLAG_BLOCKLIGHT;
+        // Source 2 PBR shaders (csgo_environment*, csgo_complex, csgo_simple*, csgo_foliage) pack
+        // roughness in the normal map's alpha channel when no standalone roughness texture exists.
+        // Guard strictly on alpha-bearing formats (BC7/BC3/RGBA8/BGRA8) and non-placeholder dims
+        // (>4x4) so BC5/BC1 normals and 4x4 default_normal_tga never read flat alpha=1.0.
+        bool roughInNormalAlpha = false;
+        if (roughTex == uint16_t(RT_INVALID_TEX16) && normalTex != uint16_t(RT_INVALID_TEX16) &&
+            normalTex < textures.size() && !m.isClearGlass && !m.isWater) {
+            const bool shaderPacksRough =
+                m.shader == "csgo_environment.vfx" ||
+                m.shader == "csgo_environment_blend.vfx" ||
+                m.shader == "csgo_complex.vfx" ||
+                m.shader == "csgo_simple.vfx" ||
+                m.shader == "csgo_simple_2way_blend.vfx" ||
+                m.shader == "csgo_simple_3layer_parallax.vfx" ||
+                m.shader == "csgo_foliage.vfx";
+            if (shaderPacksRough) {
+                const RtPackedTex &nt = textures[normalTex];
+                const bool hasAlphaFmt =
+                    nt.format == uint32_t(TextureMips::Format::BC7) ||
+                    nt.format == uint32_t(TextureMips::Format::BC3) ||
+                    nt.format == uint32_t(TextureMips::Format::RGBA8) ||
+                    nt.format == uint32_t(TextureMips::Format::BGRA8);
+                if (hasAlphaFmt && (nt.width > 4u || nt.height > 4u)) {
+                    flags |= RT_MAT_FLAG_ROUGH_IN_NORMAL_ALPHA;
+                    roughInNormalAlpha = true;
+                }
+            }
+        }
+
+        uint32_t blendIdx = RT_INVALID_INDEX;
+        if ((m.isTwoWayBlend || m.isThreeWayBlend) && blendMeta.size() < 4096) {
+            BlendMaterialMeta bm{};
+            const auto c0 = cls;
+            const auto c1 = ClassifySurface(m.shader, m.baseTexture2, m.surfaceProp2, false, 0.0f, false);
+            const auto c2 = ClassifySurface(m.shader, m.baseTexture3, m.surfaceProp3, false, 0.0f, false);
+            bm.layerClasses = {c0.materialClass, c1.materialClass, c2.materialClass, m.isThreeWayBlend ? 3u : 2u};
+            bm.layerPorosity = {c0.porosity, c1.porosity, c2.porosity, 1.0f};
+            bm.layerAnisotropy = {c0.anisotropy, c1.anisotropy, c2.anisotropy, 0.0f};
+            auto avgOrDefault = [&](const std::string &texPath) -> std::array<double, 3> {
+                return texPath.empty() ? std::array<double, 3>{0.5, 0.5, 0.5} : texCache.GetAverageColor(texPath);
+            };
+            const auto a0 = avgOrDefault(m.baseTexture);
+            const auto a1 = avgOrDefault(m.baseTexture2);
+            const auto a2 = avgOrDefault(m.baseTexture3);
+            bm.layerAvgAlbedo0 = {float(a0[0] * m.factor[0]), float(a0[1] * m.factor[1]), float(a0[2] * m.factor[2]), m.roughness};
+            bm.layerAvgAlbedo1 = {float(a1[0] * m.factor[0]), float(a1[1] * m.factor[1]), float(a1[2] * m.factor[2]), m.roughness};
+            bm.layerAvgAlbedo2 = {float(a2[0] * m.factor[0]), float(a2[1] * m.factor[1]), float(a2[2] * m.factor[2]), m.roughness};
+            blendIdx = uint32_t(blendMeta.size());
+            blendMeta.push_back(bm);
+        }
+
+        RayMaterial rm{};
+        rm.albedo_normalTex = RtPackU16Pair(albedoTex, normalTex);
+        rm.roughMetal_emissiveTex = RtPackU16Pair(roughTex, emissiveTex);
+        rm.albedo2_overrideIdx = RtPackU16Pair(albedo2Tex, RT_INVALID_TEX16);
+        rm.flagsAndClass = RtPackMatFlagsAndClass(flags, cls.materialClass);
+        if (blocker) {
+            rm.albedoTint = {0.25f, 0.25f, 0.25f, 0.0f};
+        } else if (albedoTex == uint16_t(RT_INVALID_TEX16)) {
+            const auto avg = m.baseTexture.empty() ? std::array<double, 3>{0.5, 0.5, 0.5} : texCache.GetAverageColor(m.baseTexture);
+            rm.albedoTint = {float(avg[0] * m.factor[0]), float(avg[1] * m.factor[1]), float(avg[2] * m.factor[2]), cutoff};
+        } else {
+            rm.albedoTint = {m.factor[0], m.factor[1], m.factor[2], cutoff};
+        }
+        rm.emissiveHdr = {m.emissiveHdr[0], m.emissiveHdr[1], m.emissiveHdr[2]};
+        rm.roughnessScale = (roughInNormalAlpha && !m.hasAuthoredRoughness) ? 1.0f : m.roughness;
+        rm.metallicScale = m.metalness;
+        rm.translucency = (cat == kRtStainedGlass) ? 0.85f : (cat == kRtClearGlassWater ? 0.90f : (transmissive || cls.materialClass == RT_MAT_CLASS_FOLIAGE_LEAF ? 0.55f : 0.0f));
+        rm.addressModes = (uint32_t(std::clamp(addrU, 0, 4)) & 0xFu) | ((uint32_t(std::clamp(addrV, 0, 4)) & 0xFu) << 4u);
+        rm.blendMetaIdx = blendIdx;
+
+        const uint16_t id = uint16_t(materials.size());
+        materials.push_back(rm);
+        materialMeta.push_back({m.name, m.shader, m.surfaceProp, cls.materialClass, cls.porosity, cls.anisotropy});
+        matKeyToId[key] = id;
+
+        if (cat == kRtAnimFoliage && animParams) {
+            auto &grp = animGroups[id];
+            grp.matId = id;
+            std::memcpy(grp.animation, animParams, sizeof(grp.animation));
+            TryLoadFoliageNoise(m.noiseTexture);
+        }
+        return id;
+    }
+
+    void EmitDraw(const Primitive &p, const Placement &placement, const DrawCallStreams &s,
+                  RtCat cat, uint16_t rtMatId, bool useOverlay, const std::vector<uint8_t> *cutoutAlpha = nullptr,
+                  int alphaW = 0, int alphaH = 0, float cutoff = 0.f, int addrU = 0, int addrV = 0) {
+        if (!s.canPos || !s.position || s.ibIndex < 0 || size_t(s.ibIndex) >= p.mesh->indexBuffers.size()) return;
+        const uint32_t posCount = s.position->count;
+        const GpuBuffer &ib = p.mesh->indexBuffers[size_t(s.ibIndex)];
+        const int64_t baseVertex = s.baseVertex, start = s.startIndex, count = s.indexCount;
+        if (start < 0 || count < 3 || (count % 3) != 0 || (ib.stride != 2 && ib.stride != 4) ||
+            size_t(start + count) * ib.stride > ib.data.size())
+            return;
+        const bool hasNormals = s.canNormal && s.normal && s.normal->count == posCount;
+        const bool hasUvs = s.canUv && s.uv && s.uv->count == posCount;
+        const bool hasColors = s.canColor && s.color && s.color->count == posCount;
+        const bool flipWinding = placement.Determinant() < 0.f;
+        const uint8_t *ibData = ib.data.data();
+        const bool stride4 = ib.stride == 4;
+        constexpr double overlayOffset = double(0.01f / 0.0254f) / 0.0254;
+        RtPartitionBuilder &dst = (cat == kRtAnimFoliage) ? animGroups[rtMatId].mesh : partitions[size_t(cat)];
+
+        auto readIndex = [&](int64_t idx) -> int64_t {
+            if (stride4) {
+                int32_t v;
+                std::memcpy(&v, ibData + size_t(start + idx) * 4, 4);
+                return int64_t(int32_t(uint32_t(v) + uint32_t(baseVertex)));
+            }
+            uint16_t v;
+            std::memcpy(&v, ibData + size_t(start + idx) * 2, 2);
+            return baseVertex + v;
+        };
+
+        auto loadVert = [&](uint32_t vi, Float3 &outPos, std::array<float, 2> &outUv, Float3 &outNorm,
+                            uint32_t &outColorBlend, bool &validNorm) -> bool {
+            Float3 pos = ReadFloat3At(*s.position, *s.positionAttr, vi);
+            validNorm = false;
+            outNorm = {0.f, 0.f, 1.f};
+            if (hasNormals) {
+                const Float3 ln = ReadNormalAt(*s.normal, *s.normalAttr, vi, true);
+                if (useOverlay)
+                    for (int c = 0; c < 3; ++c) pos[size_t(c)] = float(pos[size_t(c)] + ln[size_t(c)] * overlayOffset);
+                outNorm = placement.ApplyNormal(ln);
+                validNorm = true;
+            }
+            outPos = placement.Apply(pos);
+            for (float f : outPos)
+                if (!std::isfinite(f) || std::fabs(f) > 100000.f) return false;
+            outUv = hasUvs ? ReadFloat2At(*s.uv, *s.uvAttr, vi) : std::array<float, 2>{0.f, 0.f};
+            if (!std::isfinite(outUv[0]) || std::fabs(outUv[0]) > 100000.f ||
+                !std::isfinite(outUv[1]) || std::fabs(outUv[1]) > 100000.f)
+                outUv = {0.f, 0.f};
+            if (hasColors) {
+                const auto col = ReadFloat4At(*s.color, *s.colorAttr, vi);
+                outColorBlend = RtLighting::RtPackRgba8(col[0], col[1], col[2], col[3]);
+            } else {
+                outColorBlend = 0x00000000u;
+            }
+            return true;
+        };
+
+        for (int64_t i = 0; i + 2 < count; i += 3) {
+            const int64_t i0 = readIndex(i);
+            const int64_t i1 = readIndex(flipWinding ? (i + 2) : (i + 1));
+            const int64_t i2 = readIndex(flipWinding ? (i + 1) : (i + 2));
+            if (i0 < 0 || i1 < 0 || i2 < 0 || size_t(i0) >= posCount || size_t(i1) >= posCount || size_t(i2) >= posCount)
+                continue;
+            Float3 p0, p1, p2, n0, n1, n2;
+            std::array<float, 2> uv0, uv1, uv2;
+            uint32_t cb0 = 0, cb1 = 0, cb2 = 0;
+            bool vn0 = false, vn1 = false, vn2 = false;
+            if (!loadVert(uint32_t(i0), p0, uv0, n0, cb0, vn0) ||
+                !loadVert(uint32_t(i1), p1, uv1, n1, cb1, vn1) ||
+                !loadVert(uint32_t(i2), p2, uv2, n2, cb2, vn2))
+                continue;
+            if (cutoutAlpha && cutoff > 0.f &&
+                !CutoutTriangleHasOpaqueTexel(*cutoutAlpha, alphaW, alphaH, cutoff, addrU, addrV,
+                                              uv0[0], uv0[1], uv1[0], uv1[1], uv2[0], uv2[1])) {
+                continue;
+            }
+            if (!vn0 || !vn1 || !vn2) {
+                const double ux = double(p1[0]) - p0[0], uy = double(p1[1]) - p0[1], uz = double(p1[2]) - p0[2];
+                const double vx = double(p2[0]) - p0[0], vy = double(p2[1]) - p0[1], vz = double(p2[2]) - p0[2];
+                const double fx = uy * vz - uz * vy, fy = uz * vx - ux * vz, fz = ux * vy - uy * vx;
+                const double fl = std::sqrt(fx * fx + fy * fy + fz * fz);
+                const Float3 fn = fl > 1e-10 ? Float3{float(fx / fl), float(fy / fl), float(fz / fl)} : Float3{0.f, 0.f, 1.f};
+                if (!vn0) n0 = fn;
+                if (!vn1) n1 = fn;
+                if (!vn2) n2 = fn;
+            }
+            RtLighting::RayVertex v0{{p0[0], p0[1], p0[2]}, {uv0[0], uv0[1]}, RtLighting::RtPackOctNormal(n0[0], n0[1], n0[2]), cb0};
+            RtLighting::RayVertex v1{{p1[0], p1[1], p1[2]}, {uv1[0], uv1[1]}, RtLighting::RtPackOctNormal(n1[0], n1[1], n1[2]), cb1};
+            RtLighting::RayVertex v2{{p2[0], p2[1], p2[2]}, {uv2[0], uv2[1]}, RtLighting::RtPackOctNormal(n2[0], n2[1], n2[2]), cb2};
+            dst.AddTriangle(v0, v1, v2, rtMatId);
+        }
+    }
+
+    void Finalize() {
+        auto &animPart = partitions[kRtAnimFoliage];
+        animPart.ClearLookup();
+        animPart.vertices.clear();
+        animPart.indices.clear();
+        animPart.triMaterialIds.clear();
+        foliageBatches.clear();
+        // Flatten animated foliage groups in deterministic materialId order so each material gets
+        // one contiguous vertex range in FoliageAnimBatchParams.
+        std::vector<uint16_t> keys;
+        keys.reserve(animGroups.size());
+        for (const auto &[k, g] : animGroups)
+            if (!g.mesh.indices.empty()) keys.push_back(k);
+        std::sort(keys.begin(), keys.end());
+        for (uint16_t k : keys) {
+            auto &g = animGroups[k];
+            const uint32_t baseVert = uint32_t(animPart.vertices.size());
+            const uint32_t vertCount = uint32_t(g.mesh.vertices.size());
+            if (baseVert + vertCount > kVisualCasterMaxVertices ||
+                animPart.indices.size() + g.mesh.indices.size() > kVisualCasterMaxIndices)
+                continue;
+            animPart.vertices.insert(animPart.vertices.end(), g.mesh.vertices.begin(), g.mesh.vertices.end());
+            for (uint32_t idx : g.mesh.indices) animPart.indices.push_back(baseVert + idx);
+            animPart.triMaterialIds.insert(animPart.triMaterialIds.end(), g.mesh.triMaterialIds.begin(), g.mesh.triMaterialIds.end());
+            RtLighting::FoliageAnimBatchParams fb{};
+            fb.sway = {g.animation[0], g.animation[1], g.animation[2], g.animation[3]};
+            fb.flutter = {g.animation[4], g.animation[5], g.animation[6], g.animation[7]};
+            fb.vertRange = {baseVert, vertCount, g.matId, 0u};
+            foliageBatches.push_back(fb);
+            g.mesh = RtPartitionBuilder{};
+        }
+        animGroups.clear();
+        for (auto &part : partitions) part.ClearLookup();
+    }
+
+    uint64_t PayloadBytes() const {
+        uint64_t total = 8 + 16; // MVM8RT01 + 4 counts
+        for (const auto &part : partitions) {
+            total += 8 + uint64_t(part.vertices.size()) * sizeof(RtLighting::RayVertex) +
+                     uint64_t(part.indices.size()) * 4 + uint64_t(part.triMaterialIds.size()) * 2;
+        }
+        total += uint64_t(materials.size()) * sizeof(RtLighting::RayMaterial);
+        for (const auto &mm : materialMeta)
+            total += 12 + mm.name.size() + mm.shader.size() + mm.surfaceProp.size() + 12;
+        total += uint64_t(blendMeta.size()) * sizeof(RtLighting::BlendMaterialMeta);
+        total += uint64_t(foliageBatches.size()) * sizeof(RtLighting::FoliageAnimBatchParams);
+        for (const auto &t : textures) {
+            total += 20;
+            for (const auto &mip : t.mips) total += 4 + mip.size();
+        }
+        total += 12 + foliageNoise.rgba.size();
+        return total;
+    }
+
+    void DropTexturesToFit(uint64_t budgetBytes) {
+        if (PayloadBytes() <= budgetBytes) return;
+        // First clear normal maps, then drop all textures cleanly if a huge map nears the 1 GiB cap.
+        textures.clear();
+        textures.shrink_to_fit();
+        textureBytes = 0;
+        for (auto &rm : materials) {
+            rm.albedo_normalTex = RtLighting::RtPackU16Pair(RtLighting::RT_INVALID_TEX16, RtLighting::RT_INVALID_TEX16);
+            rm.roughMetal_emissiveTex = RtLighting::RtPackU16Pair(RtLighting::RT_INVALID_TEX16, RtLighting::RT_INVALID_TEX16);
+            rm.albedo2_overrideIdx = RtLighting::RtPackU16Pair(RtLighting::RT_INVALID_TEX16, RtLighting::RT_INVALID_TEX16);
+            rm.flagsAndClass &= ~RtLighting::RT_MAT_FLAG_ROUGH_IN_NORMAL_ALPHA;
+        }
+        if (PayloadBytes() > budgetBytes) {
+            foliageNoise = VolumeTexture3D{};
+        }
+    }
+
+    void WriteTo(ByteWriter &w) const {
+        w.Bytes("MVM8RT01", 8);
+        w.Put(uint32_t(materials.size()));
+        w.Put(uint32_t(blendMeta.size()));
+        w.Put(uint32_t(foliageBatches.size()));
+        w.Put(uint32_t(textures.size()));
+        for (const auto &part : partitions) {
+            w.Put(uint32_t(part.vertices.size()));
+            w.Put(uint32_t(part.indices.size()));
+            if (!part.vertices.empty()) {
+                w.Bytes(part.vertices.data(), part.vertices.size() * sizeof(RtLighting::RayVertex));
+                w.Bytes(part.indices.data(), part.indices.size() * 4);
+                w.Bytes(part.triMaterialIds.data(), part.triMaterialIds.size() * 2);
+            }
+        }
+        if (!materials.empty()) w.Bytes(materials.data(), materials.size() * sizeof(RtLighting::RayMaterial));
+        auto putStr = [&](const std::string &s) {
+            w.Put(uint32_t(s.size()));
+            if (!s.empty()) w.Bytes(s.data(), s.size());
+        };
+        for (const auto &mm : materialMeta) {
+            putStr(mm.name);
+            putStr(mm.shader);
+            putStr(mm.surfaceProp);
+            w.Put(mm.materialClass);
+            w.Put(mm.porosity);
+            w.Put(mm.anisotropy);
+        }
+        if (!blendMeta.empty()) w.Bytes(blendMeta.data(), blendMeta.size() * sizeof(RtLighting::BlendMaterialMeta));
+        if (!foliageBatches.empty()) w.Bytes(foliageBatches.data(), foliageBatches.size() * sizeof(RtLighting::FoliageAnimBatchParams));
+        for (const auto &t : textures) {
+            w.Put(t.format);
+            w.Put(t.width);
+            w.Put(t.height);
+            w.Put(t.srgb);
+            w.Put(uint32_t(t.mips.size()));
+            for (const auto &mip : t.mips) {
+                w.Put(uint32_t(mip.size()));
+                w.Bytes(mip.data(), mip.size());
+            }
+        }
+        w.Put(uint32_t(foliageNoise.width));
+        w.Put(uint32_t(foliageNoise.height));
+        w.Put(uint32_t(foliageNoise.depth));
+        if (!foliageNoise.rgba.empty()) w.Bytes(foliageNoise.rgba.data(), foliageNoise.rgba.size());
+    }
+};
+
 class NodeExporter {
 public:
-    NodeExporter(const PackageSet &r, TextureCache &t, std::vector<Batch> &b, std::vector<Float3> &wa, std::vector<std::string> &w)
-        : resources(r), textures(t), batches(b), water(wa), warnings(w) {}
+    NodeExporter(const PackageSet &r, TextureCache &t, std::vector<Batch> &b, std::vector<Float3> &wa,
+                 RtSceneBuilder &rtb, std::vector<std::string> &w)
+        : resources(r), textures(t), batches(b), water(wa), rtBuilder(rtb), warnings(w) {}
 
     void Export(const Kv3 &node) {
         // Keep exact per-node batching & mesh-tint grouping for 100% parity with compare-map-data.py,
@@ -480,6 +1210,7 @@ private:
     TextureCache &textures;
     std::vector<Batch> &batches;
     std::vector<Float3> &water;
+    RtSceneBuilder &rtBuilder;
     std::vector<std::string> &warnings;
     std::map<std::string, std::vector<Primitive>> exportedMeshes;
     std::map<std::pair<std::string, Vec4>, int> materialKeys;
@@ -731,10 +1462,28 @@ private:
         }
         if (ContainsNoCase(m.shader, "water")) {
             EmitWater(p, placement, s);
+            const uint16_t rtMat = rtBuilder.InternMaterial(p.material, m, kRtClearGlassWater, 0.f, 0, 0, false, false, nullptr);
+            rtBuilder.EmitDraw(p, placement, s, kRtClearGlassWater, rtMat, false);
+            return;
+        }
+        if (m.isClearGlass) {
+            const uint16_t rtMat = rtBuilder.InternMaterial(p.material, m, kRtClearGlassWater, 0.f,
+                                                            int(m.Int("g_nTextureAddressModeU")), int(m.Int("g_nTextureAddressModeV")),
+                                                            false, false, nullptr);
+            rtBuilder.EmitDraw(p, placement, s, kRtClearGlassWater, rtMat, false);
             return;
         }
         bool foliage = false, blockerShader = false;
-        if (!AllowedShader(m.shader, foliage, blockerShader)) return;
+        const bool shaderAllowed = AllowedShader(m.shader, foliage, blockerShader);
+        const float emissivePeak = std::max({m.emissiveHdr[0], m.emissiveHdr[1], m.emissiveHdr[2]});
+        if (m.noShadow && m.selfIllum && emissivePeak > 0.01f && !m.overlay) {
+            const uint16_t rtMat = rtBuilder.InternMaterial(p.material, m, kRtEmissiveOnly, 0.f,
+                                                            int(m.Int("g_nTextureAddressModeU")), int(m.Int("g_nTextureAddressModeV")),
+                                                            false, false, nullptr);
+            rtBuilder.EmitDraw(p, placement, s, kRtEmissiveOnly, rtMat, false);
+            return;
+        }
+        if (!shaderAllowed) return;
         const bool blocker = blockerShader && ContainsNoCase(m.name, "blocklight");
         if (blockerShader && !blocker) return;
         const bool cutout = m.Int("F_ALPHA_TEST") == 1;
@@ -768,6 +1517,24 @@ private:
             warnings.push_back("animated foliage without weights kept static: " + m.name);
             b.animation[0] = b.animation[4] = 0;
         }
+
+        // Emit into the MVMCAST8 RT PBR partition alongside the legacy MVMCAST7 batch.
+        const bool isAnimFoliage = (b.animation[0] > 0.f || b.animation[4] > 0.f);
+        // Window panes (parallax glass and backlit glass sheets) are drawn opaque, but the rooms
+        // behind them are lit through them.
+        const bool glassSurface = ContainsNoCase(m.surfaceProp, "glass") || ContainsNoCase(m.name, "glass") ||
+                                  ContainsNoCase(m.name, "window");
+        const bool lightPane = !b.stained && !blocker && !isAnimFoliage && b.cutoff <= 0.f && glassSurface &&
+                               (m.shader == "csgo_simple_3layer_parallax.vfx" || b.transmissive);
+        const RtCat rtCat = b.stained ? kRtStainedGlass
+                          : isAnimFoliage ? kRtAnimFoliage
+                          : (b.cutoff > 0.f || lightPane ? kRtStaticCutout : kRtStaticOpaque);
+        const uint16_t rtMat = rtBuilder.InternMaterial(p.material, m, rtCat,
+                                                        lightPane ? RtLighting::RT_MAT_CUTOFF_LIGHT_PANE : b.cutoff,
+                                                        b.addressU, b.addressV, blocker, b.transmissive,
+                                                        isAnimFoliage ? b.animation : nullptr);
+        const std::vector<uint8_t> *trimAlpha = (b.cutoff > 0.f && b.width > 0 && b.height > 0) ? &b.alpha : nullptr;
+        rtBuilder.EmitDraw(p, placement, s, rtCat, rtMat, useOverlay, trimAlpha, b.width, b.height, b.cutoff, b.addressU, b.addressV);
 
         if (s.ibIndex < 0 || size_t(s.ibIndex) >= p.mesh->indexBuffers.size()) throw MapDataError("invalid index buffer");
         const GpuBuffer &ib = p.mesh->indexBuffers[size_t(s.ibIndex)];
@@ -973,10 +1740,11 @@ std::vector<uint8_t> BuildVisualCasters(const Vpk &package, const PackageSet &re
     std::vector<Batch> batches;
     std::vector<Float3> water;
     TextureCache textures{resources, warnings, {}, {}};
+    RtSceneBuilder rtBuilder(resources, textures, warnings);
     const auto nodes = package.List("vwnod_c");
     if (nodes.empty()) throw MapDataError("no world nodes in map package");
     {
-        NodeExporter exporter(resources, textures, batches, water, warnings);
+        NodeExporter exporter(resources, textures, batches, water, rtBuilder, warnings);
         for (size_t n = 0; n < nodes.size(); ++n) {
             if (progress.cancel && progress.cancel->load()) throw MapDataError("cancelled");
             if (progress.report) progress.report("Reading world nodes " + std::to_string(n + 1) + "/" + std::to_string(nodes.size()));
@@ -989,6 +1757,7 @@ std::vector<uint8_t> BuildVisualCasters(const Vpk &package, const PackageSet &re
     }
     // Release up to 256 MiB RGBA texture cache immediately before rigid deduplication & serialization.
     textures.Clear();
+    rtBuilder.Finalize();
 
     // Validation (former converter bounds); offending batches are left out, not the map.
     for (Batch &b : batches) {
@@ -1066,7 +1835,13 @@ std::vector<uint8_t> BuildVisualCasters(const Vpk &package, const PackageSet &re
         throw MapDataError("render geometry exceeds runtime bounds: " + std::to_string(bytes) + " bytes, " +
                            std::to_string(rigid.vertices.size()) + " vertices, " + std::to_string(rigid.indices.size()) + " indices");
 
-    // Pre-compute exact serialized MVMCAST7 byte count to eliminate ByteWriter reallocation doubling.
+    // Trim RT textures if combined V7 + RT payload would exceed kVisualCasterMemoryLimit.
+    if (bytes < kVisualCasterMemoryLimit) rtBuilder.DropTexturesToFit(kVisualCasterMemoryLimit - bytes);
+    const uint64_t rtBytes = rtBuilder.PayloadBytes();
+    const bool writeV8 = (bytes + rtBytes <= kVisualCasterMemoryLimit);
+    if (!writeV8) warnings.push_back("MVMCAST8 RT extension exceeded 1 GiB budget; falling back to MVMCAST7");
+
+    // Pre-compute exact serialized byte count to eliminate ByteWriter reallocation doubling.
     size_t outBytes = 8 + 4 * 4 + rigid.vertices.size() * 12 + rigid.indices.size() * 4 + rigidAlbedo.size() * 4;
     for (const Batch *b : cutouts)
         outBytes += 16 + 4 + sizeof(b->animation) + 12 + b->vertices.size() * 4 + b->indices.size() * 4 + b->alpha.size();
@@ -1074,10 +1849,11 @@ std::vector<uint8_t> BuildVisualCasters(const Vpk &package, const PackageSet &re
     for (const Batch *b : stained)
         outBytes += 16 + (b->vertices.size() / 8) * 20 + b->indices.size() * 4 + b->color.size();
     outBytes += 4 + water.size() * 12;
+    if (writeV8) outBytes += size_t(rtBytes);
 
     ByteWriter w;
     w.Reserve(outBytes);
-    w.Bytes("MVMCAST7", 8);
+    w.Bytes(writeV8 ? "MVMCAST8" : "MVMCAST7", 8);
     w.Put(int32_t(cutouts.size()));
     w.Put(int32_t(1));
     w.Put(int32_t(rigid.vertices.size()));
@@ -1117,6 +1893,7 @@ std::vector<uint8_t> BuildVisualCasters(const Vpk &package, const PackageSet &re
     }
     w.Put(int32_t(water.size() / 3));
     w.Bytes(water.data(), water.size() * 12);
+    if (writeV8) rtBuilder.WriteTo(w);
 
     stats.batches = batches.size();
     stats.cutoutBatches = cutouts.size();
@@ -1124,7 +1901,13 @@ std::vector<uint8_t> BuildVisualCasters(const Vpk &package, const PackageSet &re
     stats.waterTriangles = water.size() / 3;
     stats.rigidVertices = rigid.vertices.size();
     stats.rigidTriangles = rigid.indices.size() / 3;
-    stats.bytes = bytes;
+    stats.rtMaterials = writeV8 ? rtBuilder.materials.size() : 0;
+    stats.rtBlendMaterials = writeV8 ? rtBuilder.blendMeta.size() : 0;
+    stats.rtTextures = writeV8 ? rtBuilder.textures.size() : 0;
+    stats.rtGlassTriangles = writeV8 ? (rtBuilder.partitions[kRtStainedGlass].triMaterialIds.size() +
+                                        rtBuilder.partitions[kRtClearGlassWater].triMaterialIds.size()) : 0;
+    stats.rtEmissiveTriangles = writeV8 ? rtBuilder.partitions[kRtEmissiveOnly].triMaterialIds.size() : 0;
+    stats.bytes = bytes + (writeV8 ? rtBytes : 0);
     BoundsOf(rigid.vertices, stats.low, stats.high);
     return std::move(w.out);
 }

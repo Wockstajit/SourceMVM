@@ -230,6 +230,11 @@ void FillConfigCameraModel(ConfigCameraModel& out) {
 		m.x = vm.offsetX;
 		m.y = vm.offsetY;
 		m.z = vm.offsetZ;
+		m.ownX = vm.ownX;
+		m.ownY = vm.ownY;
+		m.ownZ = vm.ownZ;
+		m.ownFov = vm.ownFov;
+		m.ownLeftHanded = vm.ownLeftHanded;
 		m.camFovOn = MirvFov_Enabled();
 		const float fov = MirvFov_Value();
 		m.camFov = (float)(int)(fov + (fov >= 0.f ? 0.5f : -0.5f));   // whole degrees, as the slider shows

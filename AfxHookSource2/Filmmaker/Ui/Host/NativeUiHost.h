@@ -93,6 +93,7 @@ void NativeUi_SetLiveCursor(bool ui);
 // team choice (a demo cancels it). afterLoad: a map load was just asked for, so wait for that one.
 void NativeUi_OpenWhenLive(bool afterLoad);
 // A text field of the UI has the keyboard: keys are typing, not director hotkeys.
+// Lock-free atomic check; always false while CameraGrab owns the keyboard.
 bool NativeUi_WantsKeyboard();
 
 // ---- render thread

@@ -500,13 +500,13 @@ clumps (`WeatherClumps`):
 - Rain reaches in under cover as patches of the same pattern, and worn ground by a door holds
   more pools.
 
-**Drifts** (`ComputeWallDrift` in `EnvironmentClimateShaders.h`). Lying snow and sand climb the foot of
-every wall that has open air in front of it. The drift is painted on the wall and has no shape of its own,
-so it stays low: about 2 to 6 units, up to 14 in an inner corner and about half as high at an outer one.
-Around a car, a crate or a bench it reaches up to 30. Sand is a little lower. The upright face of a step
-stays mostly bare. The height follows the depth and coverage sliders and the wind. The floor swells toward the wall, and a thin dusting of
-frost or dust fades out above the drift. A car, a crate or a bench also holds patches higher up its
-sides; a low wall that holds up a yard does not. A roof under open sky keeps its cover, and a floor
+**Drifts** (`ComputeWallDrift` in `EnvironmentClimateShaders.h`). Lying snow and sand dust the foot of
+every wall that has open air in front of it. The dusting is thickest at the floor and gone about 8 to 20
+units up, a little higher in an inner corner. It has no top edge: the floor map is a few units out in
+places, and a drift with an edge hung over the floor there as a bright stripe. Cars and crates get the
+same dusting as walls. (Guessing what was a crate gave one answer per map cell and drew square patches on
+low walls.) The upright face of a step is dusted evenly. The height follows the depth and coverage
+sliders. The floor swells toward the wall. A roof under open sky keeps its cover, and a floor
 indoors gets none.
 
 **Footprints** (`EnvironmentFootprintMath.h`, `EnvironmentFootprints.cpp`). Players leave marks
@@ -590,8 +590,7 @@ in part (a roof's edge, the sheltered side of a wall in wind) the share is turne
 edges; as plain amounts both ended along the roof's outline in a ruled line. Blown mist is lit by
 the sky and sun, not by the scene behind it, and is grey: lit like the streaks (the scene read at
 the pixel and four points off it) it laid faint copies of the scene over the frame, a blur with
-every roof line doubled. Rain's ground spray is a fraction of blown snow's and capped, fades over a
-pace or two at a shelter's edge, and goes by how level the ground is.
+every roof line doubled.
 
 **Frost is handed back clean.** After the game's frost switch was held on, it is held off for 240
 updates before being given back to the map: the game works frost out only while the switch says on
@@ -647,7 +646,7 @@ sky, it was a grey bed on a sunlit street under map lighting). It is a little da
 (a short march toward the sun) and in a house's shadow, read four times across 48 units and keeping a
 quarter of the light, since light scattered inside blown snow blurs a house's shadow (read at one
 point, a bank went from white to grey along the exact line of the shadow on the floor and looked cut
-off there). Rain's spray is lit by the sky and a little of the sun. It is a layer of the fog volume
+off there). It is a layer of the fog volume
 pass, so it gets that pass's temporal blend. It lies on the ground (`GustFloor`), not on what stands on it: a drift
 floor made once per map from the ground fog's floor map (`GroundFogDriftFloor`, kept whenever gusts
 blow): each column lowered to the lowest floor within 64 units that lies no more than 150 under it,
@@ -666,7 +665,19 @@ over the last 600. Each weather has its own look (`GustLookFor`):
 | --- | --- | --- | --- |
 | Snow | lit as the snow, load squared, half the reference's density | about 75 units, a drift a hand high between | soft grey thin, white dense |
 | Ash | sun-lit, a sand storm's shape, two fifths of its density | about 40 units | dark warm grey thin, pale ash dense |
-| Rain | unlit spray in a low layer | about 130 units, mostly within 50 | grey thin, near white dense |
+
+**Gusts of rain** are not a layer on the ground (`RainSheetAt`). They are sheets of blown mist as tall as
+the houses that sweep down the street with the gust fronts, so the view greys out as one passes and
+clears again. Each sheet leans the way the rain falls and is thickest near the ground. Drift density,
+height and wisps scale it. It is lit by the sky and a little of the sun.
+
+**The weather is worked out once a frame, not once a drop** (`EnvironmentWeatherMaps.cpp`).
+`GustFroxelCS` walks the gusts for a 96 x 54 x 48 grid over the view and stores the light and the share
+hidden up to each depth. Raindrops, flakes, splashes, the veil and the fog's exact pixels read it
+(`GustFroxelAt`, `FloorVolumeThrough`). Each used to walk the gusts itself, up to 80 steps. `RainMapCS`
+draws two tiling 512 x 512 images: rain landing on the ground (rings, and the thin pale rim of each fresh
+hit, at most 30 % brighter than the floor under it) and water running down walls. Wet pixels read them (`RainRipple`, `RainWallRuns`), and their mips
+average the detail away with distance.
 
 No separate grains are drawn skimming the floor. A first version placed 7500 of them by formula in
 cells round the camera, each shown where the air carried a load; a whole patch faded in and out

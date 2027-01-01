@@ -69,11 +69,15 @@ void FillFollowModel(FollowModel& out) {
 	out.targetIndex = (int)Num(root, "targetIndex", -1);
 	out.targetHandle = (uint64_t)Num(root, "targetHandle");
 	out.targetValid = Bool(root, "targetValid");
+	out.targetDead = Bool(root, "targetDead");
+	out.deathElapsed = (float)Num(root, "deathElapsed");
 	out.targetName = Str(root, "targetName");
 	out.targetDistance = (float)Num(root, "targetDistance");
 	out.distanceLevel = (int)Num(root, "distanceLevel");
 	out.message = Str(root, "message");
 	out.grenadePending = Bool(root, "grenadePending");
+	out.grenadeThrowTick = (int)Num(root, "grenadeThrowTick", -1);
+	out.grenadeSeekTick = (int)Num(root, "grenadeSeekTick", -1);
 	out.debug = Bool(root, "debug");
 
 	Triple(root, "offset", out.offset);
@@ -140,6 +144,8 @@ void FillFollowModel(FollowModel& out) {
 			c.isBomb = Bool(j, "isBomb");
 			c.dropped = Bool(j, "dropped");
 			c.held = Bool(j, "held");
+			c.current = Bool(j, "current");
+			c.ownerIndex = (int)Num(j, "ownerIndex", -1);
 			c.throwTick = (int)Num(j, "throwTick", -1);
 			c.tickDelta = (int)Num(j, "tickDelta");
 			c.distance = (float)Num(j, "distance");
@@ -169,6 +175,7 @@ void FillFollowModel(FollowModel& out) {
 	out.eventStatus = (int)Num(root, "eventStatus");
 	out.eventScanSeconds = (float)(Num(root, "eventScanElapsedMs") / 1000.0);
 	out.eventError = Str(root, "eventError");
+	out.eventCount = (int)Num(root, "eventCount");
 	out.selectedEvent = (int)Num(root, "selectedEvent", -1);
 	if (const JsonValue* v = Get(root, "events")) {
 		for (const JsonValue& j : v->arr) {

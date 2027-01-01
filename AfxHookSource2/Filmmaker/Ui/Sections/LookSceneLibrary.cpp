@@ -14,6 +14,7 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -57,6 +58,19 @@ std::vector<std::string> BrushModels() {
 std::string LastFolder(const std::string& folder) {
 	const size_t at = folder.find_last_of('/');
 	return at == std::string::npos ? folder : folder.substr(at + 1);
+}
+
+bool ContainsQuery(const std::string& hay, const char* needle) {
+	if (!needle || !*needle) return true;
+	const size_t nlen = std::strlen(needle);
+	if (nlen > hay.size()) return false;
+	const size_t limit = hay.size() - nlen;
+	for (size_t i = 0; i <= limit; ++i) {
+		size_t j = 0;
+		while (j < nlen && std::tolower((unsigned char)hay[i + j]) == std::tolower((unsigned char)needle[j])) ++j;
+		if (j == nlen) return true;
+	}
+	return false;
 }
 
 std::string ShortModel(const std::string& m) {
@@ -120,29 +134,23 @@ void LibraryPage(PanelCtx& c, Column& col) {
 	// ---- find: the search field (it searches as you type) and the category.
 	{
 		const Rect r = col.Row(34.0f);
-		const float clearW = s.query[0] ? S(30.0f) : 0.0f;
-		const ImGuiID fieldId = ImGui::GetID("query##name");
-		(void)fieldId;
 		ImGui::PushID("q");
-		const bool active = ImGui::GetActiveID() == ImGui::GetID("##name");
+		const bool active = ImGui::GetActiveID() == ImGui::GetID("##q");
 		ImGui::PopID();
 		// The query can also be set by a command: mirror it while the box is not being typed in.
-		if (!active && m.query != s.querySeen) {
+		if (!active && !s.mine && m.query != s.querySeen) {
 			s.querySeen = m.query;
 			std::snprintf(s.query, sizeof(s.query), "%s", m.query.c_str());
 		}
-		char before[sizeof(s.query)];
-		std::memcpy(before, s.query, sizeof(before));
-		CfgCam::NameField("q", Rect(r.min.x, r.min.y, r.max.x - clearW, r.max.y), s.query, (int)sizeof(s.query),
-			T("Search CS2 models: wood, tree, grass, rock, car\xE2\x80\xA6"));
-		bool changed = std::strcmp(before, s.query) != 0;
-		if (s.query[0] && IconButton("clear", Rect(r.max.x - clearW + S(2.0f), r.min.y, r.max.x, r.max.y), Icon::Close, ButtonKind::Ghost)) {
-			s.query[0] = '\0';
-			changed = true;
-		}
-		if (changed) {
+		if (SearchField("q", r, s.query, (int)sizeof(s.query), T("Search CS2 models: wood, tree, grass, rock, car\xE2\x80\xA6"), nullptr)) {
+			// Strip quotes so console argument quoting stays valid.
+			char* w = s.query;
+			for (const char* p = s.query; *p; ++p)
+				if (*p != '"') *w++ = *p;
+			*w = '\0';
 			s.querySeen = s.query;
 			s.resultsScroll = 0.0f;
+			s.resetLibraryScroll = true;
 			if (!s.mine) Search(c, s.query, m.category, kFirst);
 		}
 	}
@@ -157,28 +165,31 @@ void LibraryPage(PanelCtx& c, Column& col) {
 		if (Segmented("cats", r, cats, 6, cur)) {
 			s.mine = cur == 5;
 			s.resultsScroll = 0.0f;
+			s.resetLibraryScroll = true;
 			if (!s.mine) Search(c, s.query, kCatTokens[cur], kFirst);
 		}
 	}
 
-	// ---- look: the picked model's name and where it comes from.
+	// ---- look: compact selected-model summary (native UI has no turntable viewport).
 	{
-		const Rect box = col.Take(96.0f);
-		dl->AddRectFilled(box.min, box.max, Surf().field, S(4.0f));
-		dl->AddRect(box.min, box.max, Surf().fieldLine, S(4.0f));
 		const bool fx = IsEffect(s.previewModel);
-		std::string title = s.mine ? s.meshPick : s.previewName;
-		std::string sub = s.mine ? (s.meshPick.empty() ? std::string() : std::string(T("Your mesh  \xC2\xB7  meshes folder"))) : s.previewFolder;
+		const std::string title = s.mine ? s.meshPick : s.previewName;
+		const std::string sub = s.mine ? (s.meshPick.empty() ? std::string() : std::string(T("Your mesh  \xC2\xB7  meshes folder"))) : s.previewFolder;
+		const float boxH = title.empty() ? 38.0f : (fx ? 66.0f : 50.0f);
+		const Rect box = col.Take(boxH);
+		SurfaceBox(dl, box, S(Surf().cardRadius), Surf().well);
+		dl->AddRect(box.min, box.max, Surf().lineFaint, S(Surf().cardRadius));
 		char buf[256];
 		if (!title.empty()) {
-			Text(dl, FontRole::BodyBold, ImVec2(box.min.x + S(12.0f), box.min.y + S(10.0f)), Ink::Strong,
+			Text(dl, FontRole::BodyBold, ImVec2(box.min.x + S(12.0f), box.min.y + S(8.0f)), Ink::Strong,
 				Ellipsize(FontRole::BodyBold, title.c_str(), box.W() - S(24.0f), buf, sizeof(buf)));
-			Text(dl, FontRole::Small, ImVec2(box.min.x + S(12.0f), box.min.y + S(30.0f)), Ink::Muted,
+			Text(dl, FontRole::Small, ImVec2(box.min.x + S(12.0f), box.min.y + S(27.0f)), Ink::Muted,
 				Ellipsize(FontRole::Small, sub.c_str(), box.W() - S(24.0f), buf, sizeof(buf)));
+			if (fx) Text(dl, FontRole::Small, ImVec2(box.min.x + S(12.0f), box.min.y + S(46.0f)), Ink::Faint,
+				T("This effect has no preview: place it to see it play"));
+		} else {
+			TextIn(dl, FontRole::Small, box, Ink::Muted, T("Pick a model below to see it here"), 0.5f);
 		}
-		const char* hint = title.empty() ? T("Pick a model below to see it here")
-			: fx ? T("This effect has no preview: place it to see it play") : nullptr;
-		if (hint) TextIn(dl, FontRole::Body, Rect(box.min.x, box.min.y + S(28.0f), box.max.x, box.max.y), Ink::Muted, hint, 0.5f);
 		col.Gap(Metric::RowGap);
 	}
 
@@ -195,12 +206,15 @@ void LibraryPage(PanelCtx& c, Column& col) {
 		const float pw = ButtonWidth(paint.c_str());
 		char pbuf[256];
 		const char* placeText = Ellipsize(FontRole::SmallStrong, place.c_str(), r.W() - pw - S(40.0f), pbuf, sizeof(pbuf));
-		if (Button("place", Rect(r.min.x, r.min.y, r.max.x - pw - S(6.0f), r.max.y), placeText, ButtonKind::Primary, placing || picked)) {
+		// Enforce <=1 solid Primary CTA: while painting, Done painting owns Primary; top Paint toggles.
+		const ButtonKind placeKind = painting ? ButtonKind::Plain : ButtonKind::Primary;
+		const ButtonKind paintKind = painting ? ButtonKind::Toggled : ButtonKind::Plain;
+		if (Button("place", Rect(r.min.x, r.min.y, r.max.x - pw - S(6.0f), r.max.y), placeText, placeKind, placing || picked)) {
 			if (placing) Props(c, "cancel");
 			else if (s.mine && !s.meshPick.empty()) Env(c, "add obj \"%s\"", s.meshPick.c_str());
 			else if (!s.previewModel.empty()) Props(c, "place %s", s.previewModel.c_str());
 		}
-		if (Button("paint", Rect(r.max.x - pw, r.min.y, r.max.x, r.max.y), paint.c_str(), painting ? ButtonKind::Primary : ButtonKind::Plain,
+		if (Button("paint", Rect(r.max.x - pw, r.min.y, r.max.x, r.max.y), paint.c_str(), paintKind,
 				!s.mine && !fx && (painting || !brush.empty()))) {
 			if (painting) Props(c, "paint stop");
 			else if (!brush.empty()) SendBrush(c, "start", brush);
@@ -218,7 +232,7 @@ void LibraryPage(PanelCtx& c, Column& col) {
 		char buf[256];
 		TextIn(dl, FontRole::BodyBold, head, Tone::Environment,
 			Ellipsize(FontRole::BodyBold, TF("Painting {0}", b.name.c_str()), head.W() - dw - S(10.0f), buf, sizeof(buf)), 0.0f);
-		if (Button("donepaint", Rect(head.max.x - dw, head.min.y, head.max.x, head.max.y), done)) Props(c, "paint stop");
+		if (Button("donepaint", Rect(head.max.x - dw, head.min.y, head.max.x, head.max.y), done, ButtonKind::Primary)) Props(c, "paint stop");
 		if (b.models.size() > 1) {
 			std::string names;
 			for (const std::string& md : b.models) names += (names.empty() ? "" : " \xC2\xB7 ") + ShortModel(md);
@@ -246,31 +260,49 @@ void LibraryPage(PanelCtx& c, Column& col) {
 	}
 
 	// ---- results: one list that grows as it scrolls.
+	std::vector<const std::string*> filteredMeshes;
+	if (s.mine) {
+		filteredMeshes.reserve(m.meshFiles.size());
+		for (const std::string& mf : m.meshFiles)
+			if (ContainsQuery(mf, s.query)) filteredMeshes.push_back(&mf);
+	}
 	{
 		const Rect r = col.Row(Surf().controlH);
 		Caption(dl, ImVec2(r.min.x, r.Center().y - S(6.0f)), Ink::Muted, T("RESULTS"));
 		ImGui::ItemAdd(ImRect(r.min, ImVec2(r.min.x + CaptionWidth(T("RESULTS")), r.max.y)), ImGui::GetID("resultscap"));
 		Tooltip(T("Click to preview \xC2\xB7 double-click to place. It follows your mouse over the view until you click."));
 		std::string count;
-		if (s.mine) count = TN((int)m.meshFiles.size(), "{0} mesh in the meshes folder", "{0} meshes in the meshes folder");
+		if (s.mine) count = TN((int)filteredMeshes.size(), "{0} mesh in the meshes folder", "{0} meshes in the meshes folder");
 		else if (m.total < 0) count = T("Loading the game\xE2\x80\x99s models\xE2\x80\xA6");
 		else if ((int)m.results.size() < m.total) count = TF("Showing {0} of {1} \xC2\xB7 scroll for more", (int)m.results.size(), m.total);
 		else count = TN(m.total, "{0} model", "{0} models");
 		const char* open = T("Open folder");
 		const char* refresh = T("Refresh");
 		const float ow = ButtonWidth(open), rw = ButtonWidth(refresh), bh = S(Surf().controlH);
-		const float bx = r.max.x - ow - rw - S(6.0f);
-		TextIn(dl, FontRole::Small, Rect(r.min.x + CaptionWidth(T("RESULTS")) + S(10.0f), r.min.y, bx - S(8.0f), r.max.y), Ink::Muted, count.c_str(), 1.0f);
-		if (Button("openfolder", Rect(bx, r.Center().y - bh * 0.5f, bx + ow, r.Center().y + bh * 0.5f), open, ButtonKind::Plain, s.mine)) Env(c, "folder");
-		if (Button("rescan", Rect(r.max.x - rw, r.Center().y - bh * 0.5f, r.max.x, r.Center().y + bh * 0.5f), refresh, ButtonKind::Plain, s.mine)) Env(c, "rescan");
+		const float countRight = s.mine ? (r.max.x - ow - rw - S(14.0f)) : r.max.x;
+		char cbuf[160];
+		const float countLeft = r.min.x + CaptionWidth(T("RESULTS")) + S(10.0f);
+		TextIn(dl, FontRole::Small, Rect(countLeft, r.min.y, countRight, r.max.y), Ink::Muted,
+			Ellipsize(FontRole::Small, count.c_str(), std::max(S(24.0f), countRight - countLeft), cbuf, sizeof(cbuf)), 1.0f);
+		if (s.mine) {
+			const float bx = r.max.x - ow - rw - S(6.0f);
+			if (Button("openfolder", Rect(bx, r.Center().y - bh * 0.5f, bx + ow, r.Center().y + bh * 0.5f), open, ButtonKind::Plain, true)) Env(c, "folder");
+			if (Button("rescan", Rect(r.max.x - rw, r.Center().y - bh * 0.5f, r.max.x, r.Center().y + bh * 0.5f), refresh, ButtonKind::Plain, true)) Env(c, "rescan");
+		}
 	}
 	{
-		const size_t n = s.mine ? m.meshFiles.size() : m.results.size();
-		const float listH = kResultH * 8.0f;
+		const size_t n = s.mine ? filteredMeshes.size() : m.results.size();
+		const float listH = kResultH * 8.5f;
 		const Rect box = col.Take(listH + 6.0f);
-		dl->AddRectFilled(box.min, box.max, Surf().field, S(4.0f));
-		dl->AddRect(box.min, box.max, Surf().fieldLine, S(4.0f));
+		SurfaceBox(dl, box, S(Surf().cardRadius), Surf().well);
+		dl->AddRect(box.min, box.max, Surf().lineFaint, S(Surf().cardRadius));
 		const Rect area = box.Inset(S(3.0f));
+		if (s.resetLibraryScroll) {
+			s.resetLibraryScroll = false;
+			ImGui::PushID("results");
+			ImGui::GetStateStorage()->SetFloat(ImGui::GetID("scroll"), 0.0f);
+			ImGui::PopID();
+		}
 		const float scroll = BeginScroll("results", area);
 		const float rowH = S(kResultH);
 		const int first = n > 0 ? std::max(0, (int)std::floor(scroll / rowH)) : 0;
@@ -281,7 +313,7 @@ void LibraryPage(PanelCtx& c, Column& col) {
 			const Rect rr(area.min.x, y, area.max.x, y + rowH - S(1.0f));
 			ImGui::PushID(idx);
 			if (s.mine) {
-				const std::string& name = m.meshFiles[i];
+				const std::string& name = *filteredMeshes[i];
 				const int hit = ResultRow("r", rr, Icon::Diamond, kKindMesh, name, "meshes", name == s.meshPick, false);
 				if (hit == 1) s.meshPick = name;
 				else if (hit == 2) { s.meshPick = name; Env(c, "add obj \"%s\"", name.c_str()); }
@@ -315,8 +347,8 @@ void LibraryPage(PanelCtx& c, Column& col) {
 			ImGui::PopID();
 		}
 		if (n == 0) {
-			const char* empty = s.mine ? T("No meshes yet. Put an OBJ, GLB or glTF in the meshes folder, then Refresh.")
-				: m.total == 0 ? T("No matches") : nullptr;
+			const char* empty = (s.mine && m.meshFiles.empty()) ? T("No meshes yet. Put an OBJ, GLB or glTF in the meshes folder, then Refresh.")
+				: (s.mine || m.total == 0) ? T("No matches") : nullptr;
 			if (empty) {
 				const char* starts[8]; const char* ends[8];
 				const int lines = WrapLines(FontRole::Small, empty, area.W() - S(16.0f), starts, ends, 8);
@@ -330,14 +362,28 @@ void LibraryPage(PanelCtx& c, Column& col) {
 		if (!s.mine && n > 0 && scroll + area.H() >= contentH - rowH * 2.0f && (int)n >= m.limit && m.limit < m.total && m.limit < 4000)
 			Search(c, s.query, m.category, std::min(4000, m.limit + kMore));
 		col.Gap(Metric::RowGap);
+		// Zero-Filter Empty Recovery: 1-click clear when search/category filters out all items.
+		const bool zeroFiltered = n == 0 && ((s.mine && !m.meshFiles.empty() && s.query[0] != '\0')
+			|| (!s.mine && m.total == 0 && (s.query[0] != '\0' || m.category != "all")));
+		if (zeroFiltered) {
+			const char* resetLbl[1] = { s.query[0] ? T("Clear search") : T("Show all") };
+			if (ButtonRow(col, "libzero", resetLbl, 1) == 0) {
+				s.query[0] = '\0';
+				s.querySeen.clear();
+				s.resetLibraryScroll = true;
+				if (!s.mine) Search(c, "", "all", kFirst);
+			}
+		}
 	}
 	if (!m.propsMessage.empty()) Note(col, m.propsMessage.c_str(), Ink::Warn);
-	// Saved objects held back by the crash-loop guard: load them again or drop them.
+	// Saved objects held back by the crash-loop guard: load them again or drop them (confirmed).
 	if (m.held) {
 		const char* labels[2] = { T("Load saved objects"), T("Clear saved objects") };
-		const int hit = ButtonRow(col, "held", labels, 2);
+		const ButtonKind kinds[2] = { ButtonKind::Plain, ButtonKind::Danger };
+		const int hit = ButtonRow(col, "held", labels, 2, kinds);
 		if (hit == 0) Props(c, "restore");
-		else if (hit == 1) Props(c, "clear");
+		else if (hit == 1)
+			Confirm(T("Clear saved objects"), T("Clear saved objects"), T("Clear"), [](PanelCtx& cc) { Props(cc, "clear"); });
 	}
 }
 
@@ -499,22 +545,25 @@ void DecalsPage(PanelCtx& c, Column& col) {
 	const SO::Decal* sel = m.SelectedDecal();
 	if (!sel) return;
 	const SO::Decal& d = *sel;
+	// Two-row selected decal header so title is never crushed by actions on narrow/translated panels.
 	{
-		const Rect r = col.Row(Surf().controlH);
-		const char* place = T("Place where looking");
-		const char* dup = T("Dup");
-		const char* rem = T("Remove");
-		const float pw = ButtonWidth(place), dw = ButtonWidth(dup), rw = ButtonWidth(rem), g = S(4.0f);
+		const Rect tr = col.Take(24.0f);
 		char buf[256];
 		const std::string title = d.name + "  (" + d.kind + ")";
-		TextIn(dl, FontRole::BodyBold, r, Ink::Strong, Ellipsize(FontRole::BodyBold, title.c_str(), r.W() - pw - dw - rw - g * 3.0f - S(6.0f), buf, sizeof(buf)), 0.0f);
-		float x = r.max.x - rw;
-		if (Button("rem", Rect(x, r.min.y, x + rw, r.max.y), rem, ButtonKind::Danger)) Decal(c, "remove %d", d.id);
-		x -= g + dw;
-		if (Button("dup", Rect(x, r.min.y, x + dw, r.max.y), dup)) Decal(c, "duplicate %d", d.id);
-		x -= g + pw;
-		if (Button("place", Rect(x, r.min.y, x + pw, r.max.y), place, ButtonKind::Primary)) Decal(c, "place %d here", d.id);
-		Tooltip(T("Moves it onto the wall or floor in front of the camera."));
+		TextIn(dl, FontRole::BodyBold, tr, Ink::Strong, Ellipsize(FontRole::BodyBold, title.c_str(), tr.W(), buf, sizeof(buf)), 0.0f);
+		col.Gap(4.0f);
+		const char* labels[3] = { T("Place where looking"), T("Dup"), T("Remove") };
+		const ButtonKind kinds[3] = { ButtonKind::Primary, ButtonKind::Plain, ButtonKind::Danger };
+		const char* tips[3] = { T("Moves it onto the wall or floor in front of the camera."), nullptr, nullptr };
+		const int hit = ButtonRow(col, "decalacts", labels, 3, kinds, nullptr, tips);
+		if (hit == 0) Decal(c, "place %d here", d.id);
+		else if (hit == 1) Decal(c, "duplicate %d", d.id);
+		else if (hit == 2) {
+			const int did = d.id;
+			if (d.kind == "route" && d.routeCount > 0)
+				Confirm(T("Remove"), TF("{0} waypoints placed.", d.routeCount), T("Remove"), [did](PanelCtx& cc) { Decal(cc, "remove %d", did); });
+			else Decal(c, "remove %d", did);
+		}
 	}
 
 	if (d.kind == "text") {
@@ -612,17 +661,16 @@ void DecalsPage(PanelCtx& c, Column& col) {
 		std::vector<int> ids;
 		caps.push_back(T("World (none)"));
 		ids.push_back(-1);
+		int cur = 0;
 		for (const SO::EnvObject& o : m.objects) {
 			caps.push_back(!o.asset.empty() ? o.asset : o.kind + " " + std::to_string(o.id));
 			ids.push_back(o.id);
+			if (o.id == d.attachObjectId) cur = (int)ids.size() - 1;
 		}
 		std::vector<const char*> labels;
-		std::vector<ButtonKind> kinds;
-		for (size_t i = 0; i < caps.size(); ++i) {
-			labels.push_back(caps[i].c_str());
-			kinds.push_back(ids[i] == d.attachObjectId || (ids[i] < 0 && d.attachObjectId <= 0) ? ButtonKind::Primary : ButtonKind::Plain);
-		}
-		const int hit = ButtonRow(col, "attach", labels.data(), (int)labels.size(), kinds.data());
+		labels.reserve(caps.size());
+		for (const std::string& cap : caps) labels.push_back(cap.c_str());
+		const int hit = DropdownRow("attach", col, T("Attach to"), labels.data(), (int)labels.size(), cur);
 		if (hit >= 0) {
 			if (ids[(size_t)hit] > 0) Decal(c, "attach %d %d", d.id, ids[(size_t)hit]);
 			else Decal(c, "attach %d off", d.id);
@@ -633,15 +681,24 @@ void DecalsPage(PanelCtx& c, Column& col) {
 // ============================================================================================ map lights
 
 void MapLightsPage(PanelCtx& c, Column& col) {
-	const char* labels[2] = { T("Edit lights"), T("Turn all back on") };
+	State& s = St();
+	const LookModel& lk = c.m.look;
+	const double now = ImGui::GetTime();
+	if (s.mapLightsResetArmed && (lk.lightsOff == 0 || now - s.mapLightsResetAt > 4.0)) s.mapLightsResetArmed = false;
+	const char* labels[2] = { T("Edit lights"), Either(s.mapLightsResetArmed, T("Click again to confirm"), T("Turn all back on")) };
+	const ButtonKind kinds[2] = { lk.lightEditor ? ButtonKind::Toggled : ButtonKind::Primary,
+		s.mapLightsResetArmed ? ButtonKind::DangerFill : ButtonKind::Danger };
+	const bool en[2] = { true, lk.lightsOff > 0 };
 	const char* tips[2] = {
 		T("Shows a marker on every map light. Aim at one and press F to switch it off or on; Esc finishes. Saved for this map."),
-		T("Map lights light rooms whatever the ambient light is. Their overall strength is Map light power on the Lighting card.") };
-	const int hit = ButtonRow(col, "maplights", labels, 2, nullptr, nullptr, tips);
+		nullptr };
+	const int hit = ButtonRow(col, "maplights", labels, 2, kinds, en, tips);
 	// The UI stays up: the view is the game picture, and Esc there ends the editor (ViewEscape).
-	if (hit == 0) c.act.Run("mirv_relight lighteditor on");
-	else if (hit == 1) c.act.Run("mirv_relight lights reset");
-	const LookModel& lk = c.m.look;
+	if (hit == 0) { s.mapLightsResetArmed = false; c.act.Run("mirv_relight lighteditor on"); }
+	else if (hit == 1) {
+		if (s.mapLightsResetArmed) { s.mapLightsResetArmed = false; c.act.Run("mirv_relight lights reset"); }
+		else { s.mapLightsResetArmed = true; s.mapLightsResetAt = now; }
+	}
 	Note(col, lk.lightEditor ? T("Editing lights: aim at a light and press F, Esc to finish.")
 		: lk.lightsOff ? TN(lk.lightsOff, "{0} light switched off on this map.", "{0} lights switched off on this map.") : T("Every map light is on."));
 }

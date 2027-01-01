@@ -219,6 +219,7 @@ void Reseed(PanelCtx& c, State& st, bool targetChanged) {
 			ss.wear.preset = kWearCustom;
 			ss.wear.custom = Clamp01(w.wear);
 		}
+		ss.liveWear = ss.wear;
 		SaveWear(m, st, s);
 		// A rarity filter for a tier the new list does not have would empty it with nothing to turn off.
 		bool tierLive = false;
@@ -461,6 +462,12 @@ void Sync(PanelCtx& c, State& st) {
 void Discard(State& st) {
 	st.seeded = false;
 	st.confirmReset = false;
+	st.confirmAgents = -1;
+}
+
+State& SharedState() {
+	static State s;
+	return s;
 }
 
 void Stash(const CM& m, State& st) {
@@ -581,14 +588,43 @@ float WearValue(const CM& m, const State& st, int slot) {
 
 // ------------------------------------------------------------------------------------------ edits
 
+namespace {
+
+float RawWearOf(const CM& m, const State& st, int slot, const Wear& w) {
+	const float raw = w.preset == kWearCustom ? w.custom : kTierPreset[std::clamp(w.preset, 0, kWearTiers - 1)];
+	float lo = 0.0f, hi = 1.0f;
+	if (!w.noCap) {
+		if (const CM::Item* it = Selected(m, st, slot)) {
+			lo = Clamp01(it->wearMin);
+			hi = Clamp01(it->wearMax);
+			if (hi < lo) std::swap(lo, hi);
+		}
+	}
+	return std::clamp(Clamp01(raw), lo, hi);
+}
+
+// Normalized dirty state: reverting a slot back to its live item and live wear auto-clears touched & dirty.
+void RecomputeTouched(const CM& m, State& st, int slot) {
+	SlotState& s = st.slot[slot];
+	bool changed = s.sel != s.live;
+	if (!changed && HasFinish(m, st, slot)) {
+		const float curV = WearValue(m, st, slot);
+		const float liveV = RawWearOf(m, st, slot, s.liveWear);
+		changed = s.wear.noCap != s.liveWear.noCap || std::fabs(curV - liveV) > 0.0005f;
+	}
+	s.touched = changed;
+	st.dirty = PendingCount(st) > 0;
+}
+
+} // namespace
+
 void Pick(const CM& m, State& st, int slot, int opt) {
 	SlotState& s = st.slot[slot];
 	if (opt < 0 || opt >= (int)s.opts.size()) return;
 	SaveWear(m, st, slot);
 	s.sel = opt;
 	LoadWear(m, st, slot);
-	s.touched = true;
-	st.dirty = true;
+	RecomputeTouched(m, st, slot);
 	if (slot == CM::Primary || slot == CM::Secondary || slot == CM::Knife) st.holding = slot;
 }
 
@@ -597,8 +633,7 @@ void SetWear(const CM& m, State& st, int slot, float value) {
 	w.preset = kWearCustom;
 	w.custom = Clamp01(value);
 	SaveWear(m, st, slot);
-	st.slot[slot].touched = true;
-	st.dirty = true;
+	RecomputeTouched(m, st, slot);
 	if (slot == CM::Primary || slot == CM::Secondary || slot == CM::Knife) st.holding = slot;
 }
 
@@ -611,8 +646,16 @@ void ToggleCap(const CM& m, State& st, int slot) {
 	WearRange(m, st, slot, lo, hi);
 	w.custom = std::clamp(current, lo, hi);
 	SaveWear(m, st, slot);
-	st.slot[slot].touched = true;
-	st.dirty = true;
+	RecomputeTouched(m, st, slot);
+}
+
+void RevertSlot(const CM& m, State& st, int slot) {
+	SlotState& s = st.slot[slot];
+	s.sel = s.live;
+	s.wear = s.liveWear;
+	SaveWear(m, st, slot);
+	s.touched = false;
+	st.dirty = PendingCount(st) > 0;
 }
 
 // ------------------------------------------------------------------------------------------ pickups
@@ -643,7 +686,13 @@ void ApplyStaged(PanelCtx& c, State& st) {
 		ApplyCommand(c, st, s);
 		++n;
 	}
-	for (SlotState& s : st.slot) s.touched = false;
+	for (SlotState& s : st.slot) {
+		if (s.touched) {
+			s.live = s.sel;
+			s.liveWear = s.wear;
+			s.touched = false;
+		}
+	}
 	st.dirty = false;
 	if (p && n > 0) {
 		if (own) st.edited.insert(p->key);

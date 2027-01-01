@@ -36,14 +36,16 @@ struct StageRequest {
 	float turn = 0.0f;         // degrees the user turned it by (the stage)
 	bool live = false;         // a row under the mouse, or the chosen one
 	ImDrawList* dl = nullptr;  // for a host that draws the model itself (the mockup)
+	bool retry = false;        // user requested a rebuild after a stalled preview load
 };
 
 struct StageReply {
 	bool drawn = false;        // the host drew it
 	uint64_t texture = 0;      // else the picture of it, 0 while there is none
 	ImVec2 uv0, uv1;
-	ImVec2 size;               // the picture's own size on screen; the stage shows it unscaled, centred
+	ImVec2 size;               // the picture's own size on screen; the stage fits it without upscaling
 	double seconds = 0.0;      // how far into the clip it is
+	bool stalled = false;      // retries exhausted with no preview pawn: show unavailable + Refresh
 };
 
 struct StageHost {

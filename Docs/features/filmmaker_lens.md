@@ -343,8 +343,8 @@ drive the same behavior. The Rain and Storm weather looks also set scene fog. Us
 **Environment → Weather & Sky** to remove that look, or lower **Density** under **Height fog**
 in the **Fog** card to keep the rain.
 
-Rain intensity controls how many drops land and how quickly they slide. Small beads can cling
-to the lens. Gravity follows the camera’s roll. Each drop has some sideways drift, and the variation
+Rain intensity controls how many drops land and how quickly they slide. Beads cling where they land for a few
+seconds, until they dry or the camera moves. Gravity follows the camera’s roll. Each drop has some sideways drift, and the variation
 increases as the camera moves or turns. Some drops leave irregular streaks along the paths they took.
 The water stays on the glass and thins over time, including after the drop runs off. Larger, diffuse spots soften the image under
 the water. Drops fade in and drain away with the demo clock, so pausing a demo also pauses the
@@ -360,10 +360,11 @@ water. A seek starts a fresh lens for the new shot.
 | Trails | `rain.trails` | 0–1 | 0.3 |
 | Impact | `rain.impact` | 0–2× | 0.35 |
 | Refraction | `rain.refraction` | 0–2× | 0.75 |
-| Softness | `rain.blur` | 0–1 | 0.48 |
+| Softness | `rain.blur` | 0–1 | 0.25 |
 
 **Amount** scales how many drops land. At zero, existing drops finish draining.
-**Visibility** controls the strength of the violet edge tint on droplets and trails. At zero, water
+**Visibility** controls how strong the dark upper edge and the bright lower edge of each drop are. Both
+are the scene's own light, because a drop shows the scene upside down. At zero, water
 still bends and softens the scene underneath. **Refraction** controls how far the water displaces
 the image, and **Softness** controls how much detail blurs through it.
 **Drop size** changes the size of water already on the lens. **Slide** controls how quickly water

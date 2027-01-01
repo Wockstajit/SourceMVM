@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -51,12 +52,31 @@ struct CellResult {
 
 struct CellSpec { double min = 0.0, max = 1.0, perPx = 1.0; int decimals = 1; const char* unit = ""; };
 
+// Live 0ms drag readout pill on the foreground draw list while scrubbing a number cell.
+void CellDragPill(ImVec2 anchor, const char* text) {
+	if (!text || !*text) return;
+	const ImVec2 sz = TextSize(FontRole::NumSmall, text);
+	const float padX = S(8.0f), padY = S(4.0f);
+	const float w = std::ceil(sz.x + padX * 2.0f), h = std::ceil(sz.y + padY * 2.0f);
+	const ImVec2 ds = ImGui::GetIO().DisplaySize;
+	float x = anchor.x + S(12.0f), y = anchor.y - h - S(10.0f);
+	if (x + w > ds.x - S(6.0f)) x = anchor.x - w - S(12.0f);
+	if (y < S(6.0f)) y = anchor.y + S(18.0f);
+	x = std::clamp(x, S(4.0f), std::max(S(4.0f), ds.x - w - S(4.0f)));
+	y = std::clamp(y, S(4.0f), std::max(S(4.0f), ds.y - h - S(4.0f)));
+	const Rect box(x, y, x + w, y + h);
+	ImDrawList* fg = ImGui::GetForegroundDrawList();
+	ElevatedSurface(fg, box, Surf(), S(Surf().controlRadius));
+	TextIn(fg, FontRole::NumSmall, box, Ink::Strong, text, 0.5f);
+}
+
 double RoundTo(double v, int decimals) {
 	const double q = std::pow(10.0, decimals);
 	return std::round(v * q) / q;
 }
 
-CellResult NumberCell(const char* id, const Rect& r, double value, const CellSpec& sp, ImU32 ink, bool enabled = true) {
+CellResult NumberCell(const char* id, const Rect& r, double value, const CellSpec& sp, ImU32 ink, bool enabled = true,
+	ImU32 accent = 0, const char* channelLabel = nullptr) {
 	CellResult out;
 	ImGui::PushID(id);
 	const ImGuiID cid = ImGui::GetID("v");
@@ -116,8 +136,10 @@ CellResult NumberCell(const char* id, const Rect& r, double value, const CellSpe
 				out.begin = true;
 			}
 			if (g_cell.moved) {
+				// Divide by Scale() so scrub sensitivity is invariant across 720p..4K and UI scale settings.
+				const double dx = (double)(io.MousePos.x - g_cell.x0) / (double)std::max(0.25f, Scale());
 				const double per = sp.perPx * (g_cell.fine ? 0.2 : 1.0);
-				const double nv = std::clamp(RoundTo(g_cell.v0 + (double)(io.MousePos.x - g_cell.x0) * per, sp.decimals + 1), sp.min, sp.max);
+				const double nv = std::clamp(RoundTo(g_cell.v0 + dx * per, sp.decimals + 1), sp.min, sp.max);
 				if (nv != g_cell.last) { out.change = true; g_cell.last = nv; }
 			}
 		} else {
@@ -127,21 +149,37 @@ CellResult NumberCell(const char* id, const Rect& r, double value, const CellSpe
 	}
 	const bool dragging = g_cell.active == cid && g_cell.moved;
 	out.v = g_cell.last;
+	const Surface& s = Surf();
 	if (hov || dragging) {
-		const Surface& s = Surf();
 		dl->AddRectFilled(r.min, r.max, s.field, S(3.0f));
 		dl->AddRect(r.min, r.max, dragging ? Acc().base : s.fieldLine, S(3.0f), 0, 1.0f);
 		ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+	} else if (enabled) {
+		dl->AddRectFilled(r.min, r.max, Fade(s.field, 0.55f), S(3.0f));
+		dl->AddRect(r.min, r.max, s.lineFaint, S(3.0f), 0, 1.0f);
+	}
+	if (accent != 0) {
+		const float barInset = S(4.0f);
+		const float barH = S(1.8f);
+		if (r.W() > barInset * 2.0f + S(4.0f))
+			dl->AddRectFilled(ImVec2(r.min.x + barInset, r.max.y - barH), ImVec2(r.max.x - barInset, r.max.y),
+				Fade(accent, dragging ? 1.0f : (hov ? 0.85f : 0.55f)), barH * 0.5f);
 	}
 	TextIn(dl, FontRole::Num, Rect(r.min.x, r.min.y, r.max.x - S(4.0f), r.max.y), ink,
 		Num(dragging ? g_cell.last : value, sp.decimals, sp.unit), 1.0f);
-	if (hov && !held) Tooltip(T("Drag to change \xC2\xB7 Shift is finer \xC2\xB7 double-click to type a value"));
+	if (dragging) {
+		const char* valStr = Num(g_cell.last, sp.decimals, sp.unit);
+		CellDragPill(io.MousePos, channelLabel ? Fmt("%s %s", channelLabel, valStr) : valStr);
+	} else if (hov && !held) {
+		const char* tip = T("Drag to change \xC2\xB7 Shift is finer \xC2\xB7 double-click to type a value");
+		Tooltip(channelLabel ? Fmt("%s \xC2\xB7 %s", channelLabel, tip) : tip);
+	}
 	ImGui::PopID();
 	return out;
 }
 
 bool EndsWith(const std::string& s, const char* tail) {
-	const size_t n = std::string(tail).size();
+	const size_t n = std::strlen(tail);
 	return s.size() >= n && s.compare(s.size() - n, n, tail) == 0;
 }
 
@@ -255,9 +293,7 @@ void ColourPopup(PanelCtx& c) {
 		| ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 	if (open) {
 		const Rect pr(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + w, ImGui::GetWindowPos().y + h));
-		Shadow(DL(), pr, S(8.0f), S(14.0f), IM_COL32(0, 0, 0, 0x80));
-		DL()->AddRectFilled(pr.min, pr.max, Rgb(0x1a1d22), S(6.0f));
-		DL()->AddRect(pr.min, pr.max, Surf().panelLine, S(6.0f), 0, 1.0f);
+		ElevatedSurface(DL(), pr, Surf(), S(Surf().popupRadius));
 		if (first < 0) ImGui::CloseCurrentPopup();
 		else {
 			if (!g_colourEdit && !ImGui::IsAnyItemActive()) ReadColour(m, first, g_colour.count, g_rgba);
@@ -288,11 +324,24 @@ void ColourPopup(PanelCtx& c) {
 				c.act.Run("mirv_filmmaker scenekeys editend");
 				g_colourEdit = false;
 			} else if (esc && !ImGui::GetIO().WantTextInput) ImGui::CloseCurrentPopup();
-			// The same colour as text.
-			const int r8 = (int)std::lround(g_rgba[0] * 255.0f), g8 = (int)std::lround(g_rgba[1] * 255.0f), b8 = (int)std::lround(g_rgba[2] * 255.0f);
+			// The same colour as text (with subtle alpha checkerboard behind RGBA swatches).
+			const int r8 = (int)std::lround(g_rgba[0] * 255.0f), g8 = (int)std::lround(g_rgba[1] * 255.0f),
+				b8 = (int)std::lround(g_rgba[2] * 255.0f), a8 = n == 4 ? (int)std::lround(g_rgba[3] * 255.0f) : 255;
 			const Rect hex(pr.min.x + pad, pr.max.y - pad - S(26.0f), pr.max.x - pad, pr.max.y - pad);
 			const Rect sw(hex.min.x, hex.min.y, hex.min.x + S(40.0f), hex.max.y);
-			DL()->AddRectFilled(sw.min, sw.max, IM_COL32(r8, g8, b8, 255), S(3.0f));
+			if (n == 4) {
+				const float cs = S(6.5f);
+				DL()->PushClipRect(sw.min, sw.max, true);
+				DL()->AddRectFilled(sw.min, sw.max, Surf().well, S(3.0f));
+				for (int cy = 0; cy < 4; ++cy)
+					for (int cx = 0; cx < 7; ++cx)
+						if ((cx + cy) & 1)
+							DL()->AddRectFilled(ImVec2(sw.min.x + cx * cs, sw.min.y + cy * cs),
+								ImVec2(sw.min.x + (cx + 1) * cs, sw.min.y + (cy + 1) * cs), Surf().control);
+				DL()->PopClipRect();
+			}
+			DL()->AddRectFilled(sw.min, sw.max, IM_COL32(r8, g8, b8, a8), S(3.0f));
+			DL()->AddRect(sw.min, sw.max, Surf().controlLine, S(3.0f), 0, 1.0f);
 			std::string typed;
 			if (RenderParts::TextField("hex", Rect(sw.max.x + S(8.0f), hex.min.y, hex.max.x, hex.max.y), Fmt("#%02X%02X%02X", r8, g8, b8), nullptr, false, true, typed)) {
 				unsigned rgb = 0;
@@ -407,6 +456,11 @@ bool RowIcon(const char* id, const Rect& r, Icon icon, ImU32 ink, const char* ti
 	bool hov = false, held = false;
 	ImGuiID iid;
 	const bool pressed = Hit(id, r, &hov, &held, &iid) && PressedButton() == 0 && enabled;
+	if (enabled && hov) {
+		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+		DL()->AddRectFilled(ImVec2(r.min.x + S(1.0f), r.min.y + S(3.0f)), ImVec2(r.max.x - S(1.0f), r.max.y - S(3.0f)),
+			Surf().controlHover, S(3.0f));
+	}
 	const ImU32 col = !enabled ? Fade(Ink::Faint, 0.4f) : (hov ? Ink::Strong : ink);
 	if (icon == Icon::Diamond) Diamond(DL(), r.Center(), S(4.5f), col, filledDiamond, S(1.3f));
 	else DrawIcon(DL(), icon, r.Center(), S(12.0f), col, 2.2f);
@@ -482,7 +536,8 @@ struct Nav {
 
 // Draws the three at the row's right end and seeks for the arrows. True when the middle one was pressed.
 bool DrawNav(PanelCtx& c, const Rect& row, const Nav& nav, bool key, float* left) {
-	const float nw = S(14.0f), right = row.max.x - S(6.0f);
+	const float nw = row.W() >= S(312.0f) ? S(18.0f) : S(16.0f);
+	const float right = row.max.x - S(6.0f);
 	const Rect rn(right - nw, row.min.y, right, row.max.y), rk(rn.min.x - nw, row.min.y, rn.min.x, row.max.y), rp(rk.min.x - nw, row.min.y, rk.min.x, row.max.y);
 	if (RowIcon("prev", rp, Icon::ChevronLeft, Ink::Muted, T("Previous key"), nav.prev != INT_MIN)) SeekTo(c, nav.prev);
 	if (RowIcon("next", rn, Icon::ChevronRight, Ink::Muted, T("Next key"), nav.next != INT_MAX)) SeekTo(c, nav.next);
@@ -641,15 +696,21 @@ void SceneRowColumn(PanelCtx& c, const Rect& row, const SceneRow& sr) {
 			g_colourAt = ImVec2(cell.min.x, cell.max.y + S(4.0f));
 			ImGui::OpenPopupEx(ColourId());
 		}
+		if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 		dl->AddRectFilled(cell.min, cell.max, ImGui::ColorConvertFloat4ToU32(ImVec4(rgba[0], rgba[1], rgba[2], 1.0f)), S(3.0f));
 		dl->AddRect(cell.min, cell.max, hov ? Ink::Strong : Surf().controlLine, S(3.0f), 0, 1.0f);
 		x = cell.min.x;
 	} else if (!object && sr.count > 1) {
-		const float cw = S(p.part == 1 ? 50.0f : 47.0f);
+		const bool narrow = row.W() < S(312.0f);
+		const float cw = narrow ? S(42.0f) : S(p.part == 1 ? 48.0f : 46.0f);
+		const float gap = S(2.0f);
 		for (int i = sr.count; i-- > 0;) {
 			const SK::Property& q = m.props[(size_t)(sr.first + i)];
-			SendNumber(c, q, NumberCell(q.id.c_str(), Rect(x - cw, y0, x, y1), q.value[0], SpecOf(q), ink));
-			x -= cw;
+			const int chIdx = (p.part == 0 && i < 3) ? i : (p.part == 1 && i < 3) ? (3 + i) : -1;
+			const ImU32 accent = chIdx >= 0 ? kChannelColor[chIdx] : 0;
+			const char* chName = chIdx >= 0 ? T(kChannelName[chIdx]) : nullptr;
+			SendNumber(c, q, NumberCell(q.id.c_str(), Rect(x - cw, y0, x, y1), q.value[0], SpecOf(q), ink, true, accent, chName));
+			x -= cw + (i > 0 ? gap : 0.0f);
 		}
 	} else if (!object) {
 		switch (p.kind) {
@@ -664,6 +725,7 @@ void SceneRowColumn(PanelCtx& c, const Rect& row, const SceneRow& sr) {
 				g_colourAt = ImVec2(cell.min.x, cell.max.y + S(4.0f));
 				ImGui::OpenPopupEx(ColourId());
 			}
+			if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 			dl->AddRectFilled(cell.min, cell.max, ImGui::ColorConvertFloat4ToU32(ImVec4(rgba[0], rgba[1], rgba[2], 1.0f)), S(3.0f));
 			dl->AddRect(cell.min, cell.max, hov ? Ink::Strong : Surf().controlLine, S(3.0f), 0, 1.0f);
 			x = cell.min.x;
@@ -689,10 +751,12 @@ void SceneRowColumn(PanelCtx& c, const Rect& row, const SceneRow& sr) {
 					c.act.Run("mirv_filmmaker scenekeys set %s %d", p.id.c_str(), p.value[0] >= 0.5 ? 0 : 1);
 				}
 			}
+			if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 			dl->AddRectFilled(cell.min, cell.max, hov ? Surf().controlHover : Surf().field, S(3.0f));
+			dl->AddRect(cell.min, cell.max, hov ? Surf().fieldLine : Surf().lineFaint, S(3.0f), 0, 1.0f);
 			TextIn(dl, FontRole::SmallStrong, Rect(cell.min.x + S(7.0f), cell.min.y, cell.max.x - S(7.0f) - arrow, cell.max.y), ink,
 				Ellipsize(FontRole::SmallStrong, label, w - S(14.0f) - arrow, buf, sizeof(buf)), list ? 0.0f : 0.5f);
-			if (list) DrawIcon(dl, Icon::ChevronDown, ImVec2(cell.max.x - S(11.0f), cell.Center().y), S(10.0f), Ink::Faint, 2.4f);
+			if (list) DrawIcon(dl, Icon::ChevronDown, ImVec2(cell.max.x - S(11.0f), cell.Center().y), S(10.0f), Ink::Muted, 2.2f);
 			x = cell.min.x;
 			break;
 		}
@@ -726,7 +790,6 @@ void SceneRowColumn(PanelCtx& c, const Rect& row, const SceneRow& sr) {
 	bool hov = false, held = false;
 	ImGuiID iid;
 	const bool pressed = name.W() > 0.0f && Hit("name", name, &hov, &held, &iid);
-	if (hov) dl->AddRectFilled(row.min, row.max, Wash(0x08));
 	const char* text = RowName(m, sr);
 	char buf[256];
 	const char* shown = Ellipsize(FontRole::Body, text, name.W(), buf, sizeof(buf));
@@ -748,7 +811,7 @@ void SceneRowColumn(PanelCtx& c, const Rect& row, const SceneRow& sr) {
 
 void ShakeRowColumn(PanelCtx& c, const Rect& row, bool speed) {
 	const TimelineModel& tl = c.m.timeline;
-	TextIn(DL(), FontRole::Body, Rect(row.min.x + S(44.0f), row.min.y, row.max.x - S(90.0f), row.max.y), Ink::Soft, speed ? T("Speed") : T("Strength"), 0.0f);
+	const int rowIdx = speed ? kRowSpeed : kRowStrength;
 	// The shake running at the playhead: its key carries the value.
 	const double ph = PlayheadTick(c);
 	const TimelineModel::Shake* s = nullptr;
@@ -756,24 +819,45 @@ void ShakeRowColumn(PanelCtx& c, const Rect& row, bool speed) {
 		if (k.tick <= ph + 0.5 && (!s || k.tick > s->tick)) s = &k;
 	const Rect cell(row.max.x - S(12.0f) - S(56.0f), row.min.y + S(3.0f), row.max.x - S(8.0f), row.max.y - S(3.0f));
 	if (!s || s->style < 0) {
+		bool chov = false, cheld = false;
+		ImGuiID ciid;
+		if (Hit("shakeempty", cell, &chov, &cheld, &ciid) && PressedButton() == 1)
+			OpenRowMenu(rowIdx, (int)std::lround(ph), ImGui::GetIO().MousePos);
+		if (chov) Tooltip(T("No shake key"));
 		TextIn(DL(), FontRole::Num, Rect(cell.min.x, cell.min.y, cell.max.x - S(4.0f), cell.max.y), Ink::Muted, "\xE2\x80\x93", 1.0f);
-		return;
+	} else {
+		CellSpec sp;
+		sp.min = speed ? 10.0 : 1.0;
+		sp.max = speed ? 100.0 : 10.0;
+		sp.perPx = speed ? 0.5 : 0.08;
+		sp.decimals = 0;
+		const CellResult r = NumberCell(speed ? "speed" : "strength", cell, speed ? s->speed : s->intensity, sp, Ink::Strong,
+			true, 0, speed ? T("Speed") : T("Strength"));
+		if (r.begin) c.act.Run("mirv_filmmaker camtl editbegin"); // the whole drag is one undo step
+		if (r.change || r.typed) SetShake(c, *s, speed, (int)std::lround(r.v));
+		if (r.end) c.act.Run("mirv_filmmaker camtl editend");
+		if (r.cancel) c.act.Run("mirv_filmmaker camtl editcancel");
 	}
-	CellSpec sp;
-	sp.min = speed ? 10.0 : 1.0;
-	sp.max = speed ? 100.0 : 10.0;
-	sp.perPx = speed ? 0.5 : 0.08;
-	sp.decimals = 0;
-	const CellResult r = NumberCell(speed ? "speed" : "strength", cell, speed ? s->speed : s->intensity, sp, Ink::Strong);
-	if (r.begin) c.act.Run("mirv_filmmaker camtl editbegin"); // the whole drag is one undo step
-	if (r.change || r.typed) SetShake(c, *s, speed, (int)std::lround(r.v));
-	if (r.end) c.act.Run("mirv_filmmaker camtl editend");
-	if (r.cancel) c.act.Run("mirv_filmmaker camtl editcancel");
+	// Row name hit target: left-click selects shake keys / focuses graph, right-click opens RowMenuId.
+	const Rect nameR(row.min.x + S(44.0f), row.min.y, cell.min.x - S(6.0f), row.max.y);
+	bool nhov = false, nheld = false;
+	ImGuiID niid;
+	const bool npress = nameR.W() > 0.0f && Hit("shakerow", nameR, &nhov, &nheld, &niid);
+	TextIn(DL(), FontRole::Body, nameR, Ink::Soft, speed ? T("Speed") : T("Strength"), 0.0f);
+	if (npress) {
+		if (PressedButton() == 1) OpenRowMenu(rowIdx, (int)std::lround(ph), ImGui::GetIO().MousePos);
+		else if (PressedButton() == 0) {
+			SelectRow(c, rowIdx);
+			if (c.m.timeline.view == TimelineModel::View::Graph) ShowOnGraph(c, rowIdx, nullptr);
+		}
+	}
 }
 
 float CameraRowColumn(PanelCtx& c, const Rect& row, int which) {
 	int chs[7];
 	const int n = RowChannels(which, chs);
+	const bool narrow = row.W() < S(312.0f);
+	const float gap = S(2.0f);
 	float x = row.max.x - S(8.0f);
 	for (int i = n; i-- > 0;) {
 		const int ch = chs[i];
@@ -781,18 +865,20 @@ float CameraRowColumn(PanelCtx& c, const Rect& row, int which) {
 		if (ch < 3) { sp.min = -32768.0; sp.max = 32768.0; sp.perPx = 1.0; sp.decimals = 0; }
 		else if (ch < 6) { sp.min = ch == 3 ? -89.0 : -180.0; sp.max = -sp.min; sp.perPx = 0.25; sp.decimals = 1; sp.unit = "\xC2\xB0"; }
 		else { sp.min = 1.0; sp.max = 170.0; sp.perPx = 0.1; sp.decimals = 1; }
-		const float w = S(n == 1 ? 68.0f : ch < 3 ? 50.0f : 54.0f);
+		const float w = narrow
+			? S(n == 1 ? 64.0f : ch < 3 ? 44.0f : 48.0f)
+			: S(n == 1 ? 68.0f : ch < 3 ? 48.0f : 52.0f);
 		// An edit still on its way shows the value it is going to.
 		const bool pending = g_camEdit.open && g_camEdit.ch == ch && (g_camEdit.dirty || g_camEdit.ending);
 		const CellResult r = NumberCell(kChannelName[ch], Rect(x - w, row.min.y + S(3.0f), x, row.max.y - S(3.0f)),
-			pending ? g_camEdit.v : CameraValue(c, ch), sp, Ink::Strong);
+			pending ? g_camEdit.v : CameraValue(c, ch), sp, Ink::Strong, true, kChannelColor[ch], T(kChannelName[ch]));
 		if (r.begin || r.typed) BeginCameraEdit(c, ch);
 		if (g_camEdit.open && g_camEdit.ch == ch) {
 			if (r.change || r.typed) { g_camEdit.v = r.v; g_camEdit.dirty = true; }
 			if (r.end || r.typed) { g_camEdit.ending = true; g_camEdit.until = ImGui::GetTime() + 2.0; }
 			if (r.cancel) { c.act.Run("mirv_filmmaker camtl editcancel"); g_camEdit.open = false; }
 		}
-		x -= w;
+		x -= w + (i > 0 ? gap : 0.0f);
 	}
 	return x;
 }
@@ -839,10 +925,12 @@ float ShakeNav(PanelCtx& c, const Rect& row) {
 		else if (on) OpenShakeMenu(run->tick, at);
 		else PlaceCameraKey(c, ph, Then::ShakeMenu, at);
 	}
+	if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 	DL()->AddRectFilled(cell.min, cell.max, hov ? Surf().controlHover : Surf().field, S(3.0f));
+	DL()->AddRect(cell.min, cell.max, hov ? Surf().fieldLine : Surf().lineFaint, S(3.0f), 0, 1.0f);
 	TextIn(DL(), FontRole::SmallStrong, Rect(cell.min.x + S(7.0f), cell.min.y, cell.max.x - S(18.0f), cell.max.y), on ? Ink::Strong : Ink::Muted,
 		Ellipsize(FontRole::SmallStrong, label, w - S(26.0f), buf, sizeof(buf)), 0.0f);
-	DrawIcon(DL(), Icon::ChevronDown, ImVec2(cell.max.x - S(11.0f), cell.Center().y), S(10.0f), Ink::Faint, 2.4f);
+	DrawIcon(DL(), Icon::ChevronDown, ImVec2(cell.max.x - S(11.0f), cell.Center().y), S(10.0f), Ink::Muted, 2.2f);
 	return cell.min.x;
 }
 
@@ -964,13 +1052,17 @@ void SceneMenus(PanelCtx& c, View* v) {
 			const SceneRow* row = g_menuHasRow ? &g_menuRow : nullptr;
 			const SK::Object* ob = row && row->kind == SceneRow::Object ? &m.objects[(size_t)row->object] : nullptr;
 			const bool sel = m.selCount > 0;
-			// The key pressed on: the others move onto its tick.
+			// The key pressed on: the others move onto its tick, and its hold state checks Hold below.
 			const SK::Property* lead = nullptr;
 			const SK::Key* leadKey = nullptr;
-			if (row && g_menuOnKey && m.selCount > 1) {
+			bool leadHold = false;
+			if (row && g_menuOnKey) {
 				RowProps(m, row, g_props);
 				for (int i : g_props)
-					if (const SK::Key* k = m.props[(size_t)i].KeyAt(g_menuTick); k && g_props.size() == 1) { lead = &m.props[(size_t)i]; leadKey = k; }
+					if (const SK::Key* k = m.props[(size_t)i].KeyAt(g_menuTick)) {
+						leadHold = leadHold || k->hold;
+						if (m.selCount > 1 && g_props.size() == 1) { lead = &m.props[(size_t)i]; leadKey = k; }
+					}
 			}
 			const std::string in = "Shift+" + ease, outKey = "Ctrl+Shift+" + ease;
 			items.clear();
@@ -984,7 +1076,9 @@ void SceneMenus(PanelCtx& c, View* v) {
 			else if (row) items.push_back(Row(T("Add a key here"), kAdd, ob ? nullptr : T("Double-click")));
 			items.push_back(Row(T("Copy"), kCopy, "Ctrl+C", sel));
 			items.push_back(Row(T("Paste"), kPaste, "Ctrl+V", CanPaste(c)));
-			items.push_back(Row(T("Delete Keyframe"), kDel, "Del", sel));
+			MenuItem delIt = Row(T("Delete Keyframe"), kDel, "Del", sel);
+			delIt.danger = true;
+			items.push_back(delIt);
 			if (sel) {
 				items.push_back(Line());
 				items.push_back(Title(T("Keyframe Assistant")));
@@ -993,7 +1087,9 @@ void SceneMenus(PanelCtx& c, View* v) {
 				items.push_back(Row(T("Easy Ease Out"), kOut, outKey.c_str()));
 				items.push_back(Row(T("Smooth"), kSmooth));
 				items.push_back(Row(T("Linear"), kLinear));
-				items.push_back(Row(T("Hold"), kHold));
+				MenuItem holdIt = Row(T("Hold"), kHold);
+				holdIt.check = leadHold;
+				items.push_back(holdIt);
 				if (lead) items.push_back(Row(T("Align the selected keys here"), kAlign));
 			}
 			if (row) {

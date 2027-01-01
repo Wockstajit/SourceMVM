@@ -384,36 +384,6 @@ CON_COMMAND(mirv_relight,
     const int argc = args->ArgC();
     const auto arg = [&](int index) { return std::string(index < argc ? args->ArgV(index) : ""); };
     const auto op = arg(1);
-    if (op == "lampsize" || op == "softness") {
-        if (argc != 3) { advancedfx::Warning("mirv_relight %s <value>\n", op.c_str()); return; }
-        const float n = std::clamp(Number(args->ArgV(2)), 0.f, op == "lampsize" ? 5.f : 4.f);
-        { std::lock_guard<std::mutex> lock(g_mutex);
-          (op == "lampsize" ? g_scene.lampAngle : g_scene.shadowSoftness) = n; ++g_scene.generation; }
-        struct Forward: advancedfx::ICommandArgs {
-            std::vector<std::string> v; int ArgC() override { return int(v.size()); }
-            const char* ArgV(int i) override { return v[size_t(i)].c_str(); }
-        } forward;
-        forward.v = {"mirv_filmmaker", "environment", "climate", op == "lampsize" ? "lampAngle" : "shadowSoftness", std::to_string(n)};
-        Filmmaker::Environment::RunCommand(&forward);
-        return;
-    }
-    if (op == "sunsize") {
-        // The Lighting page's "Sun size". Forwarded to the Environment climate (which owns it while a
-        // scene is active) before this feature's own lock is taken, as that path locks in the other order.
-        if (argc != 3) { advancedfx::Warning("mirv_relight sunsize <degrees 0-5>\n"); return; }
-        const float n = Number(args->ArgV(2));
-        if (!(n >= 0) || n > Filmmaker::Environment::SunDiameterMaxDegrees) { advancedfx::Warning("Value out of range (0-5)\n"); return; }
-        { std::lock_guard<std::mutex> lock(g_mutex); g_scene.sunAngle = n; ++g_scene.generation; }
-        struct Args : advancedfx::ICommandArgs {
-            std::vector<std::string> v;
-            int ArgC() override { return int(v.size()); }
-            const char* ArgV(int i) override { return v[size_t(i)].c_str(); }
-        } forward;
-        char value[32];std::snprintf(value, sizeof(value), "%g", n);
-        forward.v = {"mirv_filmmaker", "environment", "climate", "sunAngle", value};
-        Filmmaker::Environment::RunCommand(&forward);
-        return;
-    }
     std::lock_guard<std::mutex> lock(g_mutex);
     try {
         if(op=="engineexposure"){
@@ -448,12 +418,9 @@ CON_COMMAND(mirv_relight,
         if (op.empty() || op == "help") {
             advancedfx::Message(
                 "mirv_relight load <lights.json>      load this map's authored lights\n"
-                "mirv_relight on|off|status|list [filter]  enable, disable, report, enumerate\n"
+                "mirv_relight status|list [filter]    report, enumerate (mirv_rt lights the map)\n"
                 "mirv_relight intensity|indirect <n>  global light multiplier, skylight contribution\n"
                 "mirv_relight sunscale|ceiling <n>    sun multiplier, replacement colour bound\n"
-                "mirv_relight sunsize <degrees>       sun angular diameter 0-5 (real sun 0.53); shadows soften with caster distance\n"
-                "mirv_relight lampsize <degrees>     lamp source angle 0-5, affects shadow edges only\n"
-                "mirv_relight softness <0-4>         multiplier on sun and lamp shadow softness\n"
                 "mirv_relight dumpsun <file>         write four raw sun cascade matrices and depth tiles\n"
                 "mirv_relight ao <0-2>               owned ambient occlusion strength\n"
                 "mirv_relight shadowbias <0-0.01>    normalized shadow receiver bias\n"
@@ -522,31 +489,7 @@ CON_COMMAND(mirv_relight,
             return;
         }
         if (op == "on" || op == "off") {
-            if (op == "on" && (g_scene.lights.empty() ||
-                               g_scene.map != Filmmaker::Environment::CurrentMapName())) {
-                const auto map=Filmmaker::Environment::CurrentMapName();
-                const auto folder=std::filesystem::u8path(g_scene.source).parent_path();
-                bool loaded=false;
-                if(!g_scene.source.empty())for(const auto& name:{map,map.rfind("de_",0)==0?map.substr(3):map}) {
-                    const auto candidate=folder/(name+"-authored-lights.json");
-                    std::error_code error;
-                    if(std::filesystem::is_regular_file(candidate,error)) {
-                        Load(candidate.u8string(),map);loaded=true;break;
-                    }
-                }
-                if(!loaded)throw std::runtime_error("Load this map's authored lights first; on also searches beside the last loaded export");
-            }
-            g_scene.enabled = op == "on";
-            ++g_scene.generation;
-            if (!g_scene.enabled) {
-                ReleaseLiteGridCpuState();
-                ReleaseLightmapCpu();
-                RequestRenderTeardown();
-            } else if (!g_scene.lightmapFile.empty()) {
-                Filmmaker::Relight::LightmapRequest(g_scene.lightmapFile);
-            }
-            Status();
-            return;
+            throw std::runtime_error("The old lighting is gone; use mirv_rt engine full|hybrid|off");
         }
         if (op == "status") {
             Status();

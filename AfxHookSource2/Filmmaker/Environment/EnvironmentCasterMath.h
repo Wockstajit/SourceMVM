@@ -1,7 +1,9 @@
 #pragma once
 #include "EnvironmentMath.h"
 #include "../MapData/MapCasterLimits.h"
+#include "../RtLighting/RtLightingAbi.h"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <istream>
 #include <initializer_list>
@@ -84,6 +86,59 @@ struct StainedGlass {
     std::vector<unsigned char> rgba;
     uint32_t width=0, height=0;
 };
+// MVMCAST8 RT PBR Scene Extension: preserves FP32 UVs, smooth octahedral normals, multi-layer
+// blend weights/metadata, semantic material classes, non-shadow-casting emissives, architectural
+// glass/water, and mip-capped GPU-compressed (BC1-BC7/RGBA8) textures for DX12/DXR bindless tracing.
+enum class RtMeshCategory : uint32_t {
+    StaticOpaque = 0,    // RT_MASK_STATIC_OPAQUE (0x01)
+    StaticCutout = 1,    // RT_MASK_CUTOUT_FOLIAGE (0x02), static fences/grates
+    AnimFoliage = 2,     // RT_MASK_CUTOUT_FOLIAGE (0x02), wind-deformed via RtDeformFoliage.hlsl
+    StainedGlass = 3,    // RT_MASK_STAINED_GLASS (0x20)
+    ClearGlassWater = 4, // RT_MASK_CLEAR_GLASS_WATER (0x40)
+    EmissiveOnly = 5,    // RT_MASK_EMISSIVE_AND_FX (0x80), INST_EMISSIVE_ONLY
+    Count = 6
+};
+struct RtMeshPartition {
+    std::vector<RtLighting::RayVertex> vertices; // 28 B/vert (pos, fp32 uv, octNormal, colorBlend)
+    std::vector<uint32_t> indices;
+    std::vector<uint16_t> triMaterialIds;        // 1 per triangle (indices.size() / 3)
+};
+enum class RtTextureFormat : uint32_t {
+    BC1 = 0,
+    BC3 = 1,
+    BC4 = 2,
+    BC5 = 3,
+    BC7 = 4,
+    RGBA8 = 5,
+    BGRA8 = 6,
+};
+struct RtPackedTexture {
+    RtTextureFormat format = RtTextureFormat::RGBA8;
+    uint32_t width = 0, height = 0;
+    uint32_t srgb = 1; // 1 = albedo/emissive/stained glass, 0 = normal/roughness/alpha mask
+    std::vector<std::vector<uint8_t>> mips; // [0] is largest (<= mip cap)
+};
+struct RtMaterialMeta {
+    std::string name;
+    std::string shader;
+    std::string surfaceProp;
+    uint32_t materialClass = RtLighting::RT_MAT_CLASS_DEFAULT;
+    float porosity = 0.5f;
+    float anisotropy = 0.0f;
+};
+struct RtVolumeNoise {
+    uint32_t width = 0, height = 0, depth = 0;
+    std::vector<uint8_t> rgba; // width * height * depth * 4
+};
+struct RtVisualScene {
+    std::array<RtMeshPartition, size_t(RtMeshCategory::Count)> partitions;
+    std::vector<RtLighting::RayMaterial> materials;
+    std::vector<RtMaterialMeta> materialMeta;
+    std::vector<RtLighting::BlendMaterialMeta> blendMeta;
+    std::vector<RtLighting::FoliageAnimBatchParams> foliageBatches;
+    std::vector<RtPackedTexture> textures;
+    RtVolumeNoise foliageNoise;
+};
 struct VisualCasters {
     std::vector<CutoutCaster> batches;
     std::vector<std::shared_ptr<const std::vector<unsigned char>>> alphaMasks; // deduplicated backing masks
@@ -94,6 +149,8 @@ struct VisualCasters {
     std::vector<uint32_t> rigidAlbedo; // one linear R8G8B8 material albedo per rigid triangle
     std::vector<Vec3> water;           // water surface triangles, three corners each (no casters)
     Vec3 low{1e20f,1e20f,1e20f}, high{-1e20f,-1e20f,-1e20f};
+    bool hasRtScene=false;
+    std::shared_ptr<RtVisualScene> rt;
 };
 inline bool ReadVisualCasters(std::istream &in, VisualCasters &out, std::string &error) {
     VisualCasters result;
@@ -119,9 +176,11 @@ inline bool ReadVisualCasters(std::istream &in, VisualCasters &out, std::string 
         return h;
     };
     char magic[8];uint32_t count=0;
-    // Only version 7 (render geometry, material albedo, stained glass, water surfaces). Older packs
-    // are rebuilt by map preparation, never read with a guessed reflectance or missing water.
-    if(!read(magic,8)||memcmp(magic,"MVMCAST7",8)||!read(&count,4)||count>4096)
+    // Version 7 (legacy shadow/relight casters) and version 8 (MVMCAST7 payload + MVM8RT01 PBR/RT scene).
+    if(!read(magic,8))return fail("Invalid visual caster header");
+    const bool isV7=memcmp(magic,"MVMCAST7",8)==0;
+    const bool isV8=memcmp(magic,"MVMCAST8",8)==0;
+    if((!isV7&&!isV8)||!read(&count,4)||count>4096)
         return fail("Invalid visual caster header");
     uint64_t bytes=0;
     {
@@ -220,6 +279,123 @@ inline bool ReadVisualCasters(std::istream &in, VisualCasters &out, std::string 
     if(waterCount&&!read(result.water.data(),result.water.size()*sizeof(Vec3)))return fail("Truncated water surfaces");
     for(const auto &p:result.water)
         if(!Finite(p)||std::abs(p.x)>100000||std::abs(p.y)>100000||std::abs(p.z)>100000)return fail("Invalid water surface vertex");
+    if(isV8){
+        char rtMagic[8];
+        if(!read(rtMagic,8)||memcmp(rtMagic,"MVM8RT01",8))return fail("Invalid MVMCAST8 RT extension header");
+        uint32_t matCount=0,blendCount=0,foliageBatchCount=0,texCount=0;
+        if(!read(&matCount,4)||!read(&blendCount,4)||!read(&foliageBatchCount,4)||!read(&texCount,4)||
+           matCount>8192||blendCount>4096||foliageBatchCount>4096||texCount>4096)
+            return fail("Invalid MVMCAST8 RT counts");
+        auto rt=std::make_shared<RtVisualScene>();
+        for(size_t cat=0;cat<size_t(RtMeshCategory::Count);++cat){
+            uint32_t nv=0,ni=0;
+            if(!read(&nv,4)||!read(&ni,4)||nv>MapData::kVisualCasterMaxVertices||ni>MapData::kVisualCasterMaxIndices||(ni%3)!=0)
+                return fail("Invalid MVMCAST8 partition header");
+            if((nv==0)!=(ni==0))return fail("Inconsistent MVMCAST8 partition counts");
+            const uint32_t nt=ni/3;
+            bytes+=uint64_t(nv)*sizeof(RtLighting::RayVertex)+uint64_t(ni)*4+uint64_t(nt)*2;
+            if(bytes>MapData::kVisualCasterMemoryLimit)return fail("MVMCAST8 RT geometry exceeds memory limit");
+            auto &part=rt->partitions[cat];
+            part.vertices.resize(nv);
+            part.indices.resize(ni);
+            part.triMaterialIds.resize(nt);
+            if(nv&&(!read(part.vertices.data(),size_t(nv)*sizeof(RtLighting::RayVertex))||
+                    !read(part.indices.data(),size_t(ni)*4)||
+                    !read(part.triMaterialIds.data(),size_t(nt)*2)))
+                return fail("Truncated MVMCAST8 partition data");
+            for(const auto &v:part.vertices){
+                if(!std::isfinite(v.pos.x)||!std::isfinite(v.pos.y)||!std::isfinite(v.pos.z)||
+                   std::abs(v.pos.x)>100000.f||std::abs(v.pos.y)>100000.f||std::abs(v.pos.z)>100000.f||
+                   !std::isfinite(v.uv.x)||!std::isfinite(v.uv.y)||
+                   std::abs(v.uv.x)>100000.f||std::abs(v.uv.y)>100000.f)
+                    return fail("Invalid MVMCAST8 vertex");
+            }
+            for(uint32_t idx:part.indices)if(idx>=nv)return fail("Invalid MVMCAST8 triangle index");
+            for(uint16_t mid:part.triMaterialIds)if(mid>=matCount)return fail("Invalid MVMCAST8 triangle material ID");
+        }
+        bytes+=uint64_t(matCount)*sizeof(RtLighting::RayMaterial)+
+               uint64_t(blendCount)*sizeof(RtLighting::BlendMaterialMeta)+
+               uint64_t(foliageBatchCount)*sizeof(RtLighting::FoliageAnimBatchParams);
+        if(bytes>MapData::kVisualCasterMemoryLimit)return fail("MVMCAST8 RT tables exceed memory limit");
+        rt->materials.resize(matCount);
+        if(matCount&&!read(rt->materials.data(),size_t(matCount)*sizeof(RtLighting::RayMaterial)))
+            return fail("Truncated MVMCAST8 materials");
+        auto readStr=[&](std::string &s,uint32_t maxLen)->bool{
+            uint32_t len=0;
+            if(!read(&len,4)||len>maxLen)return false;
+            bytes+=len;
+            if(bytes>MapData::kVisualCasterMemoryLimit)return false;
+            s.resize(len);
+            return len==0||read(s.data(),len);
+        };
+        rt->materialMeta.resize(matCount);
+        for(uint32_t m=0;m<matCount;++m){
+            auto &meta=rt->materialMeta[m];
+            if(!readStr(meta.name,512)||!readStr(meta.shader,256)||!readStr(meta.surfaceProp,256)||
+               !read(&meta.materialClass,4)||!read(&meta.porosity,4)||!read(&meta.anisotropy,4)||
+               meta.materialClass>15u||!std::isfinite(meta.porosity)||!std::isfinite(meta.anisotropy))
+                return fail("Invalid MVMCAST8 material metadata");
+        }
+        rt->blendMeta.resize(blendCount);
+        if(blendCount&&!read(rt->blendMeta.data(),size_t(blendCount)*sizeof(RtLighting::BlendMaterialMeta)))
+            return fail("Truncated MVMCAST8 blend metadata");
+        for(const auto &mat:rt->materials){
+            if(mat.blendMetaIdx!=RtLighting::RT_INVALID_INDEX&&mat.blendMetaIdx>=blendCount)
+                return fail("Invalid MVMCAST8 blendMetaIdx");
+            const uint32_t t0=RtLighting::RtUnpackLo16(mat.albedo_normalTex);
+            const uint32_t t1=RtLighting::RtUnpackHi16(mat.albedo_normalTex);
+            const uint32_t t2=RtLighting::RtUnpackLo16(mat.roughMetal_emissiveTex);
+            const uint32_t t3=RtLighting::RtUnpackHi16(mat.roughMetal_emissiveTex);
+            const uint32_t t4=RtLighting::RtUnpackLo16(mat.albedo2_overrideIdx);
+            for(uint32_t tid:{t0,t1,t2,t3,t4})
+                if(tid!=RtLighting::RT_INVALID_TEX16&&tid>=texCount)
+                    return fail("Invalid MVMCAST8 texture index");
+        }
+        rt->foliageBatches.resize(foliageBatchCount);
+        if(foliageBatchCount&&!read(rt->foliageBatches.data(),size_t(foliageBatchCount)*sizeof(RtLighting::FoliageAnimBatchParams)))
+            return fail("Truncated MVMCAST8 foliage batches");
+        const uint32_t animVertCount=uint32_t(rt->partitions[size_t(RtMeshCategory::AnimFoliage)].vertices.size());
+        for(const auto &fb:rt->foliageBatches){
+            if(uint64_t(fb.vertRange.x)+uint64_t(fb.vertRange.y)>animVertCount||
+               (fb.vertRange.z!=RtLighting::RT_INVALID_INDEX&&fb.vertRange.z>=matCount))
+                return fail("Invalid MVMCAST8 foliage batch range");
+        }
+        rt->textures.resize(texCount);
+        for(uint32_t t=0;t<texCount;++t){
+            auto &tex=rt->textures[t];
+            uint32_t fmt=0,mipCount=0;
+            if(!read(&fmt,4)||!read(&tex.width,4)||!read(&tex.height,4)||!read(&tex.srgb,4)||!read(&mipCount,4)||
+               fmt>uint32_t(RtTextureFormat::BGRA8)||tex.width==0||tex.width>4096||tex.height==0||tex.height>4096||
+               mipCount==0||mipCount>13)
+                return fail("Invalid MVMCAST8 texture header");
+            tex.format=static_cast<RtTextureFormat>(fmt);
+            tex.mips.resize(mipCount);
+            for(uint32_t l=0;l<mipCount;++l){
+                uint32_t mipBytes=0;
+                if(!read(&mipBytes,4)||mipBytes==0||mipBytes>64u*1024u*1024u)
+                    return fail("Invalid MVMCAST8 texture mip header");
+                bytes+=mipBytes;
+                if(bytes>MapData::kVisualCasterMemoryLimit)return fail("MVMCAST8 textures exceed memory limit");
+                tex.mips[l].resize(mipBytes);
+                if(!read(tex.mips[l].data(),mipBytes))return fail("Truncated MVMCAST8 texture mip");
+            }
+        }
+        uint32_t nw=0,nh=0,nd=0;
+        if(!read(&nw,4)||!read(&nh,4)||!read(&nd,4)||nw>256||nh>256||nd>256)
+            return fail("Invalid MVMCAST8 foliage noise header");
+        if(nw&&nh&&nd){
+            const uint64_t noiseBytes=uint64_t(nw)*nh*nd*4;
+            bytes+=noiseBytes;
+            if(bytes>MapData::kVisualCasterMemoryLimit)return fail("MVMCAST8 foliage noise exceeds memory limit");
+            rt->foliageNoise.width=nw;
+            rt->foliageNoise.height=nh;
+            rt->foliageNoise.depth=nd;
+            rt->foliageNoise.rgba.resize(size_t(noiseBytes));
+            if(!read(rt->foliageNoise.rgba.data(),size_t(noiseBytes)))return fail("Truncated MVMCAST8 foliage noise");
+        }
+        result.hasRtScene=true;
+        result.rt=std::move(rt);
+    }
     if(in.peek()!=std::char_traits<char>::eof())return fail("Unexpected visual caster data");
     out=std::move(result);error.clear();return true;
 }

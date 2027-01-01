@@ -5,6 +5,7 @@
 #include "NodesData.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -385,6 +386,109 @@ int NextOption(const ParamInfo& info, float v) {
 	for (size_t i = 0; i < info.opts.size(); ++i)
 		if (info.opts[i].first == r) return info.opts[(i + 1) % info.opts.size()].first;
 	return info.opts.empty() ? 0 : info.opts[0].first;
+}
+
+float DefaultParam(const std::string& type, int idx) {
+	if (idx < 0 || idx >= 8) return 0.0f;
+	struct DefEntry { const char* type; float p[8]; };
+	static const std::unordered_map<std::string, std::array<float, 8>> table = [] {
+		static const DefEntry rows[] = {
+			{ "depth_range",          { 100.0f, 1400.0f, 150.0f, 0.0f } },
+			{ "sky_mask",             { 18000.0f, 500.0f, 0.0f } },
+			{ "player_matte",         { 0.0f, 1.0f, 0.0f, 0.0f, 0.0f } },
+			{ "fog_mask",             { 320.0f, 2600.0f, 1.0f, 0.0f } },
+			{ "luma_key",             { 0.65f, 0.15f, 0.0f } },
+			{ "mask_combine",         { 0.0f } },
+			{ "grade",                { 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f } },
+			{ "glow",                 { 0.55f, 1.0f, 12.0f, 1.0f, 0.90f, 0.72f, 1.0f } },
+			{ "outline",              { 2.5f, 0.25f, 1.0f, 0.78f, 0.22f, 0.95f } },
+			{ "distortion",           { 1.0f, 0.35f, 14.0f, 2.0f, 0.35f, 1.0f } },
+			{ "output",               { 1.0f } },
+			{ "height_mask",          { -64.0f, 160.0f, 40.0f } },
+			{ "hue_key",              { 120.0f, 30.0f, 15.0f, 0.15f } },
+			{ "radial_mask",          { 0.5f, 0.5f, 0.3f, 0.2f, 1.0f } },
+			{ "gradient_mask",        { 90.0f, 0.5f, 0.3f } },
+			{ "edge_mask",            { 0.08f, 1.5f } },
+			{ "noise_mask",           { 6.0f, 0.5f, 0.5f, 0.2f } },
+			{ "player_radius",        { 260.0f, 140.0f } },
+			{ "mask_feather",         { 6.0f } },
+			{ "blur",                 { 10.0f, 1.0f } },
+			{ "sharpen",              { 0.6f, 1.0f, 1.0f } },
+			{ "vignette",             { 0.75f, 0.55f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f } },
+			{ "film_grain",           { 0.08f, 1.5f, 0.0f, 1.0f } },
+			{ "posterize",            { 6.0f, 1.0f } },
+			{ "pixelate",             { 8.0f, 1.0f } },
+			{ "duotone",              { 0.05f, 0.08f, 0.22f, 1.0f, 0.85f, 0.55f, 1.0f } },
+			{ "lift_gamma_gain",      { 0.0f, 1.0f, 1.0f, 1.0f, 1.0f } },
+			{ "hue_shift",            { 0.0f, 1.0f, 0.0f, 1.0f } },
+			{ "depth_fog",            { 150.0f, 2000.0f, 1.6f, 0.6f, 0.65f, 0.7f, 1.0f } },
+			{ "light_rays",           { 0.75f, 1.0f, 0.45f, 0.5f, 0.3f, 1.0f } },
+			{ "scanlines",            { 360.0f, 0.3f, 0.1f, 0.0f, 1.0f } },
+			{ "glitch",               { 0.5f, 24.0f, 4.0f, 0.5f, 1.0f } },
+			{ "thermal",              { 2.0f, 1.2f, 1.0f, 0.2f, 1.5f, 0.0f, 0.5f, 1.0f } },
+			{ "night_vision",         { 1.6f, 0.35f, 0.8f, 1.0f, 0.0f, 0.5f, 1.0f } },
+			{ "ink_lines",            { 0.3f, 0.8f, 0.0f, 1.0f } },
+			{ "invert",               { 1.0f } },
+			{ "halftone",             { 8.0f, 45.0f, 1.0f } },
+			{ "depth_blur",           { 400.0f, 220.0f, 8.0f, 1.0f } },
+			{ "color_fill",           { 1.0f, 0.45f, 0.2f, 0.0f, 0.6f } },
+			{ "box_mask",             { 0.5f, 0.5f, 0.4f, 0.3f, 0.0f, 0.05f } },
+			{ "lens_distortion",      { 0.2f, 0.03f, 1.0f, 1.0f } },
+			{ "directional_blur",     { 0.0f, 24.0f, 1.0f } },
+			{ "radial_blur",          { 0.5f, 0.5f, 0.15f, 0.0f, 1.0f } },
+			{ "glare",                { 0.0f, 0.85f, 0.2f, 1.0f, 0.0f, 1.0f } },
+			{ "halation",             { 0.6f, 18.0f, 0.9f, 1.0f, 0.25f, 0.08f, 1.0f } },
+			{ "chromatic_aberration", { 4.0f, 0.0f, 1.0f, 1.0f } },
+			{ "kuwahara",             { 4.0f, 1.0f } },
+			{ "cel_shade",            { 4.0f, 2.0f, 1.0f, 0.04f, 0.35f, 0.35f, 1.25f, 1.0f } },
+			{ "refraction",           { 0.6f, 8.0f, 0.6f, 0.3f, 0.0f, 1.0f } },
+			{ "film_damage",          { 0.5f, 0.5f, 0.3f, 0.3f, 0.2f, 1.0f } },
+			{ "tilt_shift",           { 0.55f, 0.15f, 10.0f, 1.2f, 1.0f } },
+			{ "tonemap",              { 0.0f, 1.0f, 0.0f, 1.0f } },
+			{ "split_tone",           { 210.0f, 0.35f, 35.0f, 0.3f, 0.0f, 1.0f } },
+			{ "mirror",               { 0.0f, 6.0f, 0.0f, 1.0f } },
+			{ "analog_damage",        { 0.4f, 0.3f, 0.5f, 0.4f, 1.0f } },
+			{ "color_key",            { 0.2f, 0.6f, 0.2f, 0.18f, 0.1f } },
+			{ "normal_mask",          { 0.0f, 0.35f, 0.2f } },
+			{ "mask_edge",            { 4.0f, 0.3f } },
+			{ "silhouette",           { 1.0f, 0.16f, 0.3f, 0.0f, 0.0f, 0.8f, 1.0f } },
+			{ "letterbox",            { 2.39f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f } },
+			{ "camera_shake",         { 10.0f, 0.5f, 1.2f, 1.0f, 0.5f, 1.0f } },
+			{ "warp",                 { 0.0f, 0.5f, 0.35f, 0.5f, 0.5f, 10.0f, 1.0f, 1.0f } },
+			{ "transform",            { 1.2f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f } },
+			{ "echo_trails",          { 0.88f, 0.0f, 1.0f } },
+			{ "stop_motion",          { 8.0f, 1.0f } },
+			{ "color_ramp",           { 0.0f, 0.0f, 1.0f, 0.0f, 1.0f } },
+			{ "bokeh_blur",           { 12.0f, 0.7f, 3.0f, 6.0f, 15.0f, 1.0f } },
+			{ "filter",               { 3.0f, 1.0f, 1.0f } },
+			{ "contrast_pop",         { 0.6f, 24.0f, 1.0f } },
+			{ "jpeg_damage",          { 8.0f, 0.35f, 0.6f, 0.15f, 1.0f } },
+			{ "watercolor",           { 5.0f, 0.6f, 0.5f, 0.5f, 1.15f, 1.0f } },
+			{ "pencil_sketch",        { 1.0f, 1.5f, 0.7f, 0.0f, 0.5f, 1.0f } },
+			{ "lens_flare",           { 0.72f, 0.28f, 1.0f, 0.6f, 0.5f, 0.0f, 1.0f, 1.0f } },
+			{ "drop_shadow",          { 135.0f, 14.0f, 6.0f, 0.6f, 0.0f, 0.0f, 0.0f, 1.0f } },
+			{ "prism",                { 12.0f, 0.0f, 1.0f } },
+		};
+		std::unordered_map<std::string, std::array<float, 8>> m;
+		for (const DefEntry& r : rows) {
+			std::array<float, 8> a{};
+			for (int i = 0; i < 8; ++i) a[(size_t)i] = r.p[i];
+			m.emplace(r.type, a);
+		}
+		return m;
+	}();
+	const auto it = table.find(type);
+	return it == table.end() ? 0.0f : it->second[(size_t)idx];
+}
+
+bool NodeAtDefault(const NodesModel::Node& n) {
+	const int rows = SchemaCount(n.type);
+	for (int i = 0; i < rows; ++i) {
+		const ParamDef* def = SchemaAt(n.type, i);
+		if (!def || def->idx < 0 || def->idx >= 8) continue;
+		if (std::fabs(n.p[def->idx] - DefaultParam(n.type, def->idx)) > 1e-3f) return false;
+	}
+	return true;
 }
 
 } // namespace NodesData

@@ -79,6 +79,8 @@ size_t s_ringHead = 0;
 size_t s_ringTail = 0;
 size_t s_ringCount = 0;
 HdrEnvironmentPass s_environmentPass = nullptr;
+std::atomic<HdrExternalSourceFn> s_externalSourceFn{ nullptr };
+ID3D11Texture2D* s_externalLinearHdr = nullptr; // strong ref guarded by s_stateMutex; cleared before teardown
 
 std::atomic<size_t> s_ringPendingAtomic{ 0 };
 std::atomic<bool> s_drainRequested{ false };
@@ -380,6 +382,25 @@ float HalfToFloat(uint16_t h) {
 
 void RenderHdrCapture_SetEnvironmentPass(HdrEnvironmentPass pass) { s_environmentPass = pass; }
 
+void RenderHdrCapture_SetExternalLinearHdrSource(ID3D11Texture2D* tex) {
+	ID3D11Texture2D* prev = nullptr;
+	if (tex) tex->AddRef();
+	{
+		std::lock_guard<std::mutex> lock(s_stateMutex);
+		prev = s_externalLinearHdr;
+		s_externalLinearHdr = tex;
+	}
+	if (prev) prev->Release();
+}
+
+void RenderHdrCapture_SetExternalSource(HdrExternalSourceFn fn) {
+	s_externalSourceFn.store(fn, std::memory_order_release);
+}
+
+bool RenderHdrCapture_HasPendingGrab() {
+	return s_grabPending.load(std::memory_order_acquire);
+}
+
 void RenderHdrCapture_OnCreateTexture2D(const D3D11_TEXTURE2D_DESC& desc, ID3D11Texture2D* tex) {
 	if (!tex) return;
 	if (!IsHdrColorFormat(desc.Format)) return;
@@ -505,13 +526,61 @@ ID3D11Texture2D* AcquireSceneTargetSized(unsigned width, unsigned height) {
 	return nullptr;
 }
 
+// Returns an AddRef'd external linear-HDR Texture2D (RT pre-tonemap shared output) if set and
+// valid on `ctx`'s current D3D11 device; otherwise nullptr so callers fall back to native MSAA.
+ID3D11Texture2D* AcquireExternalLinearHdr(ID3D11DeviceContext* ctx, D3D11_TEXTURE2D_DESC* outDesc) {
+	if (!ctx) return nullptr;
+	ID3D11Texture2D* tex = nullptr;
+	if (const HdrExternalSourceFn fn = s_externalSourceFn.load(std::memory_order_acquire)) {
+		if (ID3D11Texture2D* pulled = fn(ctx)) {
+			pulled->AddRef();
+			tex = pulled;
+		}
+	}
+	if (!tex) {
+		std::lock_guard<std::mutex> lock(s_stateMutex);
+		if (s_externalLinearHdr) {
+			s_externalLinearHdr->AddRef();
+			tex = s_externalLinearHdr;
+		}
+	}
+	if (!tex) return nullptr;
+
+	ID3D11Device* ctxDev = nullptr;
+	ID3D11Device* texDev = nullptr;
+	ctx->GetDevice(&ctxDev);
+	tex->GetDevice(&texDev);
+	const bool sameDevice = (ctxDev != nullptr && ctxDev == texDev);
+	if (ctxDev) ctxDev->Release();
+	if (texDev) texDev->Release();
+	if (!sameDevice) {
+		tex->Release();
+		return nullptr;
+	}
+
+	D3D11_TEXTURE2D_DESC d = {};
+	tex->GetDesc(&d);
+	if (!IsHdrColorFormat(d.Format) || d.Width == 0 || d.Height == 0) {
+		tex->Release();
+		return nullptr;
+	}
+	if (outDesc) *outDesc = d;
+	return tex;
+}
+
 // One-shot diagnostic grab (`mirv_filmmaker render hdrgrab`): synchronous with stats readout,
 // immediately releasing temporary textures afterwards when no EXR sequence is running.
 bool CaptureHdrGrabSync(ID3D11DeviceContext* ctx, const wchar_t* path) {
 	D3D11_TEXTURE2D_DESC desc = {};
 	size_t nCandidates = 0;
 	UINT wantW = 0, wantH = 0;
-	ID3D11Texture2D* src = SelectSceneTarget(ctx, &desc, &nCandidates, &wantW, &wantH);
+	bool fromExternal = false;
+	ID3D11Texture2D* src = AcquireExternalLinearHdr(ctx, &desc);
+	if (src) {
+		fromExternal = true;
+	} else {
+		src = SelectSceneTarget(ctx, &desc, &nCandidates, &wantW, &wantH);
+	}
 	if (!src) {
 		advancedfx::Warning("render hdrgrab: no scene-sized HDR target among %zu tracked "
 			"candidate(s) (bound target is %ux%u).\n", nCandidates, wantW, wantH);
@@ -532,20 +601,31 @@ bool CaptureHdrGrabSync(ID3D11DeviceContext* ctx, const wchar_t* path) {
 		rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
 		rd.BindFlags = D3D11_BIND_RENDER_TARGET;
 		rd.MipLevels = 1;
+		rd.ArraySize = 1;
 		rd.MiscFlags = 0;
 		rd.Usage = D3D11_USAGE_DEFAULT;
 		rd.CPUAccessFlags = 0;
-		if (FAILED(dev->CreateTexture2D(&rd, nullptr, &resolved)) || !resolved) break;
-		if (FAILED(dev->CreateRenderTargetView(resolved, nullptr, &rtv)) || !rtv) break;
+
 		D3D11_TEXTURE2D_DESC sd = rd;
 		sd.BindFlags = 0;
 		sd.Usage = D3D11_USAGE_STAGING;
 		sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 		if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging)) || !staging) break;
 
-		ctx->ResolveSubresource(resolved, 0, src, 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
-		if (s_environmentPass) s_environmentPass(ctx, rtv, src);
-		ctx->CopyResource(staging, resolved);
+		if (fromExternal && desc.SampleDesc.Count == 1) {
+			// Direct GPU copy from RT's 1x pre-tonemap SHARED_NTHANDLE linear-HDR surface.
+			ctx->CopyResource(staging, src);
+		} else {
+			if (FAILED(dev->CreateTexture2D(&rd, nullptr, &resolved)) || !resolved) break;
+			if (FAILED(dev->CreateRenderTargetView(resolved, nullptr, &rtv)) || !rtv) break;
+			if (desc.SampleDesc.Count > 1) {
+				ctx->ResolveSubresource(resolved, 0, src, 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+			} else {
+				ctx->CopyResource(resolved, src);
+			}
+			if (!fromExternal && s_environmentPass) s_environmentPass(ctx, rtv, src);
+			ctx->CopyResource(staging, resolved);
+		}
 
 		D3D11_MAPPED_SUBRESOURCE map = {};
 		if (FAILED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map))) break;
@@ -568,15 +648,17 @@ bool CaptureHdrGrabSync(ID3D11DeviceContext* ctx, const wchar_t* path) {
 		}
 		ok = ExrWriteHalfRgba(path, (const uint16_t*)map.pData,
 			(int)desc.Width, (int)desc.Height, (int)map.RowPitch);
-		advancedfx::Message("render hdrgrab: %s %ux%u srcFmt=%d | min=%.4f max=%.4f mean=%.4f "
+		advancedfx::Message("render hdrgrab: %s %ux%u srcFmt=%d source=%s | min=%.4f max=%.4f mean=%.4f "
 			">1.0: %.2f%% of samples%s\n",
 			ok ? "wrote" : "FAILED writing", desc.Width, desc.Height, (int)desc.Format,
+			fromExternal ? "rt_external" : "cs2_msaa",
 			mn, mx, count ? sum / (double)count : 0.0,
 			count ? 100.0 * (double)over1 / (double)count : 0.0,
 			ok ? "" : " (file I/O error)");
 		if (MvmDebugLog_Active())
 			MvmDebugLog_LinefAlways("render.hdr",
-				"grab ok=%d min=%.4f max=%.4f over1=%.2f%%", ok ? 1 : 0, mn, mx,
+				"grab ok=%d source=%s min=%.4f max=%.4f over1=%.2f%%", ok ? 1 : 0,
+				fromExternal ? "rt_external" : "cs2_msaa", mn, mx,
 				count ? 100.0 * (double)over1 / (double)count : 0.0);
 		ctx->Unmap(staging, 0);
 	} while (false);
@@ -625,7 +707,13 @@ void PruneStaleCandidates(ID3D11DeviceContext* ctx) {
 // on the newly copied frame; older completed ring slots are mapped and handed to the writer thread.
 bool EnqueueSequenceFrame(ID3D11DeviceContext* ctx, std::wstring path, uint64_t epoch) {
 	D3D11_TEXTURE2D_DESC desc = {};
-	ID3D11Texture2D* src = SelectSceneTarget(ctx, &desc, nullptr, nullptr, nullptr);
+	bool fromExternal = false;
+	ID3D11Texture2D* src = AcquireExternalLinearHdr(ctx, &desc);
+	if (src) {
+		fromExternal = true;
+	} else {
+		src = SelectSceneTarget(ctx, &desc, nullptr, nullptr, nullptr);
+	}
 	if (!src) return false;
 
 	ID3D11Device* dev = nullptr;
@@ -646,11 +734,20 @@ bool EnqueueSequenceFrame(ID3D11DeviceContext* ctx, std::wstring path, uint64_t 
 		if (s_ringCount >= kRingSlots)
 			DrainRing(ctx, true, false, 1);
 
-		ctx->ResolveSubresource(s_cacheResolved, 0, src, 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
-		if (s_environmentPass) s_environmentPass(ctx, s_cacheRtv, src);
-
 		RingSlot& slot = s_ring[s_ringTail];
-		ctx->CopyResource(slot.staging, s_cacheResolved);
+		if (fromExternal && desc.SampleDesc.Count == 1) {
+			// Direct GPU copy from RT's 1x pre-tonemap SHARED_NTHANDLE linear-HDR surface
+			// (skips MSAA resolve and legacy s_environmentPass).
+			ctx->CopyResource(slot.staging, src);
+		} else {
+			if (desc.SampleDesc.Count > 1) {
+				ctx->ResolveSubresource(s_cacheResolved, 0, src, 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+			} else {
+				ctx->CopyResource(s_cacheResolved, src);
+			}
+			if (!fromExternal && s_environmentPass) s_environmentPass(ctx, s_cacheRtv, src);
+			ctx->CopyResource(slot.staging, s_cacheResolved);
+		}
 		slot.path = std::move(path);
 		slot.w = desc.Width;
 		slot.h = desc.Height;

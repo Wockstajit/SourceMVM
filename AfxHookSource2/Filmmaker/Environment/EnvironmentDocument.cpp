@@ -61,10 +61,6 @@ void ResetScenePage(Scene &next, const std::string &resetPage) {
     else {
         ResetWorldPage(next.world, resetPage);
         ResetClimatePage(next.climate, resetPage);
-        if (resetPage == "sky") {
-            next.climate[CL_sky] = 0;
-            next.climate[CL_clouds] = 0;
-        }
         if (resetPage == "atmosphere") {
             next.exposure = 1;
             next.tint = {1, 1, 1};
@@ -82,22 +78,22 @@ void ResetScenePage(Scene &next, const std::string &resetPage) {
         }
         if (next.objects.empty() && next.weather.follow && next.climate[CL_surfaceRadius] == 0 &&
             next.climate[CL_localFogRadius] == 0 && next.climate[CL_puddles] == 0 &&
-            next.climate[CL_worldGi] == 0 && next.climate[CL_storm] == 0)
+            next.climate[CL_storm] == 0)
             next.map.clear();
     }
 }
 
 // Keep between demos onto ANOTHER map: whatever can travel does. Placed objects, a fixed weather
-// centre and the placed volumes (local fog, local surfaces, puddles, the storm cell, the bounce
-// volume) are positions on the old map, so they go, held values included; every global value --
-// sky, lighting, fog, the weather and its coatings, the grade -- stays, held passes too.
+// centre and the placed volumes (local fog, local surfaces, puddles, the storm cell) are positions
+// on the old map, so they go, held values included; every global value -- fog, the weather and its
+// coatings, the grade -- stays, held passes too.
 void UnbindSceneFromMap(Scene &scene) {
     scene.objects.clear();
     scene.nextObjectId = 1;
     scene.weather.follow = true;
     scene.climate[CL_localFogRadius] = 0;
     scene.climate[CL_surfaceRadius] = 0;
-    for (ClimateField field : {CL_puddles, CL_storm, CL_worldGi}) {
+    for (ClimateField field : {CL_puddles, CL_storm}) {
         scene.climate[field] = 0;
         scene.held.erase(ClimateSpecs()[field].key);
     }
@@ -247,6 +243,7 @@ bool ParseScene(const std::string &json, Scene &out, std::string &error) {
         }
         s.climate[CL_ssr] = 0;
         s.climate[CL_gi] = 0;
+        DropRetiredLighting(s.climate);
         // A scene saved before the time of day kept only the sun's angles: the time that puts the
         // sun there is worked out, and the moon placed from it. A newer one holds both, as saved.
         if (!values.Find(ClimateSpecs()[CL_timeOfDay].key)) { TimeOfDayFromSun(s.climate); ApplyTimeOfDay(s.climate); }
@@ -274,6 +271,7 @@ bool ParseScene(const std::string &json, Scene &out, std::string &error) {
                         if (h.first == ClimateSpecs()[i].key) field = i;
                     if (!ClimateValueValid(field, h.second.number))
                         throw std::runtime_error("Invalid held value: " + h.first);
+                    if (IsRetiredLightingKey(field)) continue;
                 }
                 s.held[h.first] = float(h.second.number);
             }

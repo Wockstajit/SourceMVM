@@ -7,6 +7,7 @@
 #include "../Debug/MvmDebugLog.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
 #include "../Movie/CameraBridge.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/PostPassShared.h"
 #include "../World/WorldTransient.h"
 #include "../../MirvTime.h"
@@ -34,7 +35,7 @@ namespace {
 std::mutex g_mutex;
 std::vector<LensRain::Drop> g_shared; // the latest drops, for the render thread
 float g_sharedAspect = 16.0f / 9.0f;
-float g_sharedSize = 0.7f, g_sharedTrails = 0.3f, g_sharedRefraction = 0.75f, g_sharedBlur = 0.48f;
+float g_sharedSize = 0.7f, g_sharedTrails = 0.3f, g_sharedRefraction = 0.75f, g_sharedBlur = 0.25f;
 float g_sharedVisibility = 1.0f;
 std::atomic<bool> g_hasActiveWater{ false };
 
@@ -87,7 +88,7 @@ struct Constants {
 	Water water[kMaxDrops * 2];
 	F4 points[kMaxDrops * LensRain::kRunoffPoints]; // x, y, coverage, distance
 };
-static_assert(kMaxDrops * 2 == 128 && kMaxDrops * LensRain::kRunoffPoints == 1600, "match RainConstants in HLSL");
+static_assert(kMaxDrops * 2 == 192 && kMaxDrops * LensRain::kRunoffPoints == 2400, "match RainConstants in HLSL");
 static_assert(sizeof(Constants) % 16 == 0 && sizeof(Constants) <= 65536, "D3D constant buffer size");
 
 const char kShader[] = R"HLSL(
@@ -100,8 +101,8 @@ struct Water {
 cbuffer RainConstants : register(b0) {
     float4 info; // aspect, frame height, mip count, native scope
     float4 look; // refraction, softness, water-only preview, visibility
-    Water water[128];
-    float4 points[1600];
+    Water water[192];
+    float4 points[2400];
 };
 SamplerState linearClamp : register(s0);
 Texture2D<float4> scene : register(t0);
@@ -211,9 +212,9 @@ float4 PS(VsOut i) : SV_Target {
     if (look.w > 0.0) {
         const float rim = smoothstep(0.30, 0.80, d) * (1.0 - smoothstep(0.98, 1.27, d));
         const float facing = dot(q, float2(-0.6, -0.8));
-        const float3 coolShadow = float3(0.24, 0.17, 0.39);
-        const float3 paleViolet = float3(0.76, 0.69, 0.97);
-        const float3 tint = lerp(coolShadow, paleViolet, smoothstep(-0.53, 0.64, facing));
+        // A drop holds the scene upside down: its upper rim is dark with the ground, its lower rim
+        // bright with the sky. Both are the scene's own light, so a drop never brings a colour of its own.
+        const float3 tint = lerp(color * 1.35 + 0.05, color * 0.3, smoothstep(-0.53, 0.64, facing));
         const float edge = rim * look.w * lerp(0.27, 0.58, saturate(abs(facing)));
         color = lerp(color, tint, saturate(edge * (splash ? 0.32 : 1.0)));
     }
@@ -264,6 +265,7 @@ ComPtr<ID3DBlob> CompileStage(const char* entry, const char* profile) {
 
 bool CreateObjects(const Compiled& c) {
 	if (!c.vs || !c.ps) return false;
+	Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
 	if (FAILED(g.device->CreateVertexShader(c.vs->GetBufferPointer(), c.vs->GetBufferSize(), nullptr, &g.vs))) return false;
 	if (FAILED(g.device->CreatePixelShader(c.ps->GetBufferPointer(), c.ps->GetBufferSize(), nullptr, &g.ps))) return false;
 	D3D11_BUFFER_DESC bd{};
@@ -390,7 +392,8 @@ void LensRain_RunMainThreadFrame(float rainIntensity) {
 	// first frame. The same wet look is available while the demo is paused.
 	if (seek) g_sim.Reset();
 	if ((transition || seek) && !clear) {
-		for (int i = 0; i < 120; ++i) g_sim.Step(1.0f / 60.0f, aspect, still, p);
+		// As long as a drop stays, so the glass starts as wet as it will be.
+		for (int i = 0; i < 210; ++i) g_sim.Step(1.0f / 30.0f, aspect, still, p);
 	}
 	if (g_havePose && !seek) g_sim.Step((float)dt, aspect, motion, p);
 

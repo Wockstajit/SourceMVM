@@ -322,10 +322,10 @@ std::filesystem::path StorePath(const std::string& map) {
 	return std::filesystem::path(GetHlaeRoamingAppDataFolderW()) / L"source_mvm" / L"props" / (map + ".json");
 }
 
-void Save() {
+bool Save() {
 	g_saveDirty = false;
 	g_saveDueMs = 0;
-	if (g_map.empty()) return;
+	if (g_map.empty()) return false;
 	JsonBuilder j;
 	j.BeginObject();
 	j.IntField("v", 1);
@@ -355,7 +355,7 @@ void Save() {
 	std::error_code ec;
 	const auto path = StorePath(g_map);
 	std::filesystem::create_directories(path.parent_path(), ec);
-	WriteFileAtomic(path.wstring(), j.Str());
+	return WriteFileAtomic(path.wstring(), j.Str()) == ERROR_SUCCESS;
 }
 
 void MarkSaveDirty() {
@@ -1480,6 +1480,165 @@ void Props_RunMainThreadFrame() {
 }
 
 float Props_WindStrength() { return g_windStrength; }
+
+void Props_AgentSearch(JsonBuilder& out, const std::string& query, int limit, bool foliage) {
+	LoadCatalog();
+	const auto found = Props::SearchIndexed(g_catalog, query,
+		foliage ? Props::Category::Foliage : Props::Category::Props, Props::MapToken(g_map), 0, limit);
+	out.IntField("total", found.total);
+	out.Key("models"); out.BeginArray();
+	for (int index : found.indices) {
+		const std::string& model = g_catalog[index].path;
+		out.BeginObject();
+		out.StringField("model", model);
+		out.StringField("name", Props::DisplayName(model));
+		out.EndObject();
+	}
+	out.EndArray();
+}
+
+void Props_AgentList(JsonBuilder& out, int offset, int limit) {
+	out.IntField("total", int64_t(g_props.size()));
+	out.Key("props"); out.BeginArray();
+	for (size_t i = size_t(offset); i < g_props.size() && i < size_t(offset) + size_t(limit); ++i) {
+		const Placed& p = g_props[i];
+		out.BeginObject();
+		out.IntField("id", p.id);
+		out.StringField("model", p.model);
+		out.Key("position"); out.BeginArray();
+		out.ValueDouble(p.position.x); out.ValueDouble(p.position.y); out.ValueDouble(p.position.z);
+		out.EndArray();
+		out.Key("angles"); out.BeginArray();
+		out.ValueDouble(p.angles.x); out.ValueDouble(p.angles.y); out.ValueDouble(p.angles.z);
+		out.EndArray();
+		out.DoubleField("scale", p.scale);
+		out.BoolField("visible", p.visible);
+		out.BoolField("locked", p.locked);
+		out.BoolField("live", Alive(p));
+		out.EndObject();
+	}
+	out.EndArray();
+}
+
+int Props_AgentPlace(const std::string& map, const std::string& model, const float position[3],
+                     const float angles[3], float scale, float clearance, int existingId,
+                     bool groundSnap, float outPosition[3]) {
+	if (g_map != map || g_map.empty()) throw std::runtime_error("Wait for props to load for the current map");
+	if (Props_EditorBusy() || g_restoreHeld) throw std::runtime_error("Finish the current prop edit or restore first");
+	Placed* existing = existingId ? Find(existingId) : nullptr;
+	if (existingId && (!existing || existing->locked || existing->held || !Shown(*existing)))
+		throw std::runtime_error("The prop is missing, locked, hidden, or held back");
+	if (!existing && g_props.size() >= kMaxProps) throw std::runtime_error("The scene already holds the most props it can");
+	Placed candidate = existing ? *existing : Placed{};
+	ClearLive(candidate);
+	if (!existing) {
+		LoadCatalog();
+		if (std::none_of(g_catalog.begin(), g_catalog.end(), [&](const auto& e) { return e.path == model; }))
+			throw std::runtime_error("Model is absent from the current asset catalog");
+		candidate.id = g_nextId;
+		candidate.model = model;
+		candidate.solid = g_solidNew;
+	}
+	if (Props::IsEffect(candidate.model)) throw std::runtime_error("Placement requires a model with bounds");
+	candidate.position = {position[0], position[1], position[2]};
+	candidate.angles = {angles[0], angles[1], angles[2]};
+	candidate.scale = scale;
+	Spawn(candidate);
+	if (!Live(candidate)) throw std::runtime_error("The engine refused to spawn the model");
+	auto refuse = [&](const std::string& why) {
+		Despawn(candidate);
+		throw std::runtime_error(why);
+	};
+
+	Vec3 mins, maxs;
+	if (!PropBounds(candidate, mins, maxs)) refuse("The engine did not supply model bounds");
+	const float reachX = std::max(std::abs(mins.x), std::abs(maxs.x));
+	const float reachY = std::max(std::abs(mins.y), std::abs(maxs.y));
+	const float needed = scale * (groundSnap
+		? std::max(std::hypot(reachX, reachY), std::max(0.0f, maxs.z - mins.z) * 0.5f)
+		: std::hypot(reachX, reachY, std::max(std::abs(mins.z), std::abs(maxs.z))));
+	if (needed > clearance)
+		refuse("The model needs a clearance radius of at least " + std::to_string(int(std::ceil(needed))) + " units at this scale");
+	if (groundSnap) {
+		float floorZ = position[2];
+		FloorZ(candidate.position, floorZ);
+		const float restingZ = Props::RestingZ(floorZ, mins.z, scale);
+		if (std::fabs(restingZ - candidate.position.z) > 0.01f) {
+			candidate.position.z = restingZ;
+			Despawn(candidate);
+			candidate.failed = false;
+			Spawn(candidate);
+			if (!Live(candidate)) throw std::runtime_error("The engine refused to spawn the ground-snapped model");
+		}
+	}
+	if (outPosition) {
+		outPosition[0] = candidate.position.x;
+		outPosition[1] = candidate.position.y;
+		outPosition[2] = candidate.position.z;
+	}
+	const int id = candidate.id;
+	if (existing) {
+		Placed before = std::move(*existing);
+		*existing = std::move(candidate);
+		if (!Save()) {
+			Despawn(*existing);
+			*existing = std::move(before);
+			throw std::runtime_error("Could not save the prop pose; the previous pose was kept");
+		}
+		Despawn(before);
+		PushChanged(before);
+	} else {
+		g_props.push_back(std::move(candidate));
+		if (!Save()) {
+			Despawn(g_props.back());
+			g_props.pop_back();
+			throw std::runtime_error("Could not save the new prop");
+		}
+		++g_nextId;
+		PushAdded(id);
+	}
+	g_castersDirty = true;
+	g_selected = id;
+	g_message.clear();
+	++g_revision;
+	return id;
+}
+
+void Props_AgentRemove(const std::string& map, int id) {
+	if (g_map != map || g_map.empty()) throw std::runtime_error("Wait for props to load for the current map");
+	if (Props_EditorBusy() || g_restoreHeld) throw std::runtime_error("Finish the current prop edit or restore first");
+	Placed* p = Find(id);
+	if (!p || p->locked || p->held) throw std::runtime_error("The prop is missing, locked, or held back");
+	UndoStep step;
+	Despawn(*p);
+	step.removed.push_back(*p);
+	g_props.erase(std::remove_if(g_props.begin(), g_props.end(), [&](const Placed& q) { return q.id == id; }), g_props.end());
+	if (!Save()) {
+		Placed restored = step.removed.back();
+		ClearLive(restored);
+		Spawn(restored);
+		g_props.push_back(std::move(restored));
+		throw std::runtime_error("Could not save the prop removal; the prop was kept");
+	}
+	PushUndo(std::move(step));
+	SyncTriggeredPropsFlag();
+	g_castersDirty = true;
+	if (g_selected == id) g_selected = 0;
+	g_message.clear();
+	++g_revision;
+}
+
+// The panel's own undo, with its outcome reported instead of only shown.
+std::string Props_AgentUndo(const std::string& map) {
+	if (g_map != map || g_map.empty()) throw std::runtime_error("Wait for props to load for the current map");
+	if (Props_EditorBusy() || g_restoreHeld) throw std::runtime_error("Finish the current prop edit or restore first");
+	if (g_undo.empty() && !Environment::LastUndoStamp()) throw std::runtime_error("Nothing to undo");
+	advancedfx::CFakeCommandArgs undo("mirv_filmmaker");
+	undo.AddArg("props");
+	undo.AddArg("undo");
+	Props_RunCommand(undo.ArgC(), &undo, "mirv_filmmaker");
+	return g_message;
+}
 
 void Props_RunCommand(int argc, advancedfx::ICommandArgs* args, const char* cmd) {
 	const char* sub = argc >= 3 ? args->ArgV(2) : "";

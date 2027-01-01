@@ -42,6 +42,14 @@ bool CardOn(const EffectsModel& m, int card) {
 	}
 }
 
+bool CardActive(const EffectsModel& m, int card) {
+	switch (card) {
+	case kParticles: return m.fxOn || !m.flashBlind;
+	case kAtmosphere: return !AtmosphereAtDefault(m);
+	default: return m.warp.on;
+	}
+}
+
 void ToggleCard(PanelCtx& c, int card) {
 	if (card == kParticles) ToggleParticles(c);
 	else if (card == kWorldWarp) ToggleWorldWarp(c);
@@ -51,7 +59,7 @@ bool ResetEnabled(const EffectsModel& m, int card) {
 	switch (card) {
 	case kParticles: return !ParticlesAtDefault(m);
 	case kAtmosphere: return !AtmosphereAtDefault(m);
-	default: return m.warp.on;  // Panorama disabled it while no effect was on
+	default: return !WorldWarpAtDefault(m);
 	}
 }
 
@@ -95,7 +103,7 @@ public:
 			spec.meta = meta.c_str();
 			spec.selected = i == sel;
 			spec.marker = ListRowSpec::Marker::Square;
-			spec.markerColor = kCards[i].edge;
+			spec.markerColor = CardActive(m, i) ? kCards[i].edge : Fade(kCards[i].edge, 0.35f);
 			spec.hasSwitch = HasSwitch(i);
 			spec.switchOn = &on;
 			spec.switchChanged = &toggled;
@@ -163,7 +171,8 @@ public:
 			{ TX("Dynamic lights"), "config.effects.fx.lights" },
 		};
 		static const InspectorTab atmosphere[] = {
-			{ TX("Smoke"), "config.effects.atmos.smoke config.effects.atmos.look" },
+			{ TX("Smoke"), "config.effects.atmos.smoke" },
+			{ TX("Look"), "config.effects.atmos.look" },
 			{ TX("World tint"), "config.effects.atmos.tint" },
 		};
 		// World effects shows the settings of the effect that is picked, not all four.
@@ -176,7 +185,7 @@ public:
 		};
 		switch (Selected(c)) {
 		case kParticles: out = particles; return 3;
-		case kAtmosphere: out = atmosphere; return 2;
+		case kAtmosphere: out = atmosphere; return 3;
 		default: out = warp[WarpSettings(c.m.effects)]; return 2;
 		}
 	}
@@ -208,27 +217,47 @@ public:
 		s.detail = m_detail.c_str();
 	}
 
+	bool Escape(PanelCtx&) override {
+		if (m_confirmReset) { m_confirmReset = false; return true; }
+		Session& s = Local();
+		if (s.smokeOpen[0] || s.smokeOpen[1] || s.tintOpen) { CloseAllPickers(); return true; }
+		return false;
+	}
+
+	void Leave(PanelCtx&) override {
+		m_confirmReset = false;
+		CloseAllPickers();
+	}
+
 private:
 	static int Selected(PanelCtx& c) { return std::clamp((int)c.Value("config.effects.card", 0.0f), 0, kCardCount - 1); }
 
 	// The tab footer: carry Look and Effects into the next demo, and put the whole tab back.
 	void Footer(PanelCtx& c, Column& col) {
-		col.Gap(12.0f);
-		bool keep = c.m.effects.keepEffects;
+		const EffectsModel& m = c.m.effects;
+		col.Gap(Metric::GroupGap);
+		const Rect rule = col.Take(1.0f);
+		ImGui::GetWindowDrawList()->AddLine(ImVec2(rule.min.x, rule.min.y), ImVec2(rule.max.x, rule.min.y), Surf().lineFaint, 1.0f);
+		col.Gap(Metric::SpaceMd);
+		bool keep = m.keepEffects;
 		// "The next demo you load" only means something while a demo is loaded; a private match has none.
 		if (!c.m.shell.Live()) {
 			if (SwitchRow("keep", col, T("Keep between demos"), keep, nullptr, c.m.demo.loaded))
 				c.act.Run("mirv_filmmaker effects keep effects %s", keep ? "on" : "off");
 			Tooltip(TF("Carries {0} into the next demo you load. Off, each new demo starts from the defaults.", T("Look and Effects settings")));
 		}
-		if (ConfirmedButton(col, "reseteffects", c.Flag("config.effects.confirmreset", false), T("Reset all effects"),
-			T("Reset every effect setting?"), T("Reset all effects"))) {
+		const bool anyDirty = !ParticlesAtDefault(m) || !AtmosphereAtDefault(m) || !WorldWarpAtDefault(m);
+		if (!anyDirty) m_confirmReset = false;
+		if (ConfirmedButton(col, "reseteffects", m_confirmReset, T("Reset all effects"),
+			T("Reset every effect setting?"), T("Reset all effects"), anyDirty)) {
 			c.act.Run("mirv_filmmaker effects reset effects");
 			c.act.Run("mirv_filmmaker worldwarp reset");
+			Local().lastWarpMode = EffectsModel::WarpOff;
 			CloseAllPickers();
 		}
 	}
 
+	bool m_confirmReset = false;
 	std::string m_summary, m_on, m_detail;
 };
 

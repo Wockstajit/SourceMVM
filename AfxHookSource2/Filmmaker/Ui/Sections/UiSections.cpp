@@ -1,5 +1,10 @@
 // The registry of sections, in rail order. Each section lives in its own file in this folder and
 // exposes one factory; adding a section is one line here.
+//
+// Workflow order:
+//   Camera  Path -> Follow -> Scene keys -> [bottom] Customize player
+//   Config  Camera -> Look -> Scene -> Effects -> Nodes -> Bots -> Ragdolls -> [bottom] Customize player
+//   Render  Render
 
 #include "../UiSection.h"
 
@@ -11,14 +16,14 @@ Section* MakePathSection();
 Section* MakeFollowSection();
 Section* MakeSceneKeysSection();
 Section* MakeCustomizeSection();
-// Config
+// Config (workflow order: Camera -> Look/Scene -> Effects/Nodes -> Cast)
 Section* MakeConfigCameraSection();
 Section* MakeConfigLookSection();
+Section* MakeConfigSceneSection();
 Section* MakeConfigEffectsSection();
 Section* MakeConfigNodesSection();
-Section* MakeConfigRagdollsSection();
 Section* MakeConfigBotsSection();
-Section* MakeConfigSceneSection();
+Section* MakeConfigRagdollsSection();
 Section* MakeConfigCustomizeSection();
 // Render
 Section* MakeRenderSection();
@@ -31,11 +36,11 @@ const std::vector<Section*>& Sections() {
 		MakeCustomizeSection(),
 		MakeConfigCameraSection(),
 		MakeConfigLookSection(),
+		MakeConfigSceneSection(),
 		MakeConfigEffectsSection(),
 		MakeConfigNodesSection(),
-		MakeConfigRagdollsSection(),
 		MakeConfigBotsSection(),
-		MakeConfigSceneSection(),
+		MakeConfigRagdollsSection(),
 		MakeConfigCustomizeSection(),
 		MakeRenderSection(),
 	};

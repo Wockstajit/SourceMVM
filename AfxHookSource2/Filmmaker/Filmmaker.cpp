@@ -828,7 +828,10 @@ void PumpCopySwitch() {
 	auto sameFile = [](std::wstring a, std::wstring b) {
 		for (auto& c : a) if (c == L'/') c = L'\\';
 		for (auto& c : b) if (c == L'/') c = L'\\';
-		return !a.empty() && _wcsicmp(a.c_str(), b.c_str()) == 0;
+		if (a.empty() || b.empty()) return false;
+		// The engine can also report the real place of a file reached through a linked folder.
+		return _wcsicmp(a.c_str(), b.c_str()) == 0
+			|| _wcsicmp(CanonicalDemoPath(a).c_str(), CanonicalDemoPath(b).c_str()) == 0;
 	};
 
 	switch (s.state) {

@@ -56,6 +56,7 @@ void UseNotoFaces(FontSources& sources, FontFile&& bold);
 struct FontBuildResult {
 	std::unique_ptr<ImFontAtlas> atlas;
 	ImFont* fonts[(int)FontRole::Count] = {};
+	float opticalOffsetY[(int)FontRole::Count] = {};
 	LinemapData linemap;
 	float scale = 0.0f;
 	bool ok = false;
@@ -91,6 +92,8 @@ public:
 	void Adopt(const FontBuildResult& res);
 
 	ImFont* Get(FontRole role) const;
+	// Cap-height centering delta measured from the 'H' glyph at built atlas scale (multiplied by TextScale).
+	float OpticalOffsetY(FontRole role) const;
 	float BuiltScale() const { return m_scale; }
 	// Ratio of current UI scale to the atlas's built scale: 1.0 when settled, smoothly != 1.0 while
 	// the UI size eases and the worker thread builds the new atlas.
@@ -111,6 +114,7 @@ private:
 	void BuildRanges(ImVector<ImWchar>& out) const;
 
 	ImFont* m_fonts[(int)FontRole::Count] = {};
+	float m_opticalOffsetY[(int)FontRole::Count] = {};
 	float m_scale = 0.0f;
 	std::string m_seed;
 	std::unordered_set<unsigned> m_extra;      // characters added after a NoteText
@@ -123,6 +127,10 @@ Fonts& GlobalFonts();
 inline ImFont* Font(FontRole role) { return GlobalFonts().Get(role); }
 inline float FontDrawSize(const ImFont* f) { return f ? f->FontSize * GlobalFonts().TextScale() : 13.0f * Scale(); }
 inline float FontDrawSize(FontRole role) { return FontDrawSize(Font(role)); }
+
+// Scale-aware line height (= FontDrawSize(role)) and optical cap-height vertical centering delta.
+float FontLineHeight(FontRole role);
+float FontOpticalOffsetY(FontRole role);
 
 } // namespace Ui
 } // namespace Filmmaker

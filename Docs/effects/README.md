@@ -23,6 +23,7 @@ schema fields break.
 | [`shadow-separation.md`](shadow-separation.md) | Baked vs live shadow separation, engine shadow switches, and sun cascade ladder |
 | [`skybox.md`](skybox.md) | Custom skybox import, live GPU sky rotation, and cloud overrides (`LOOK → SKYBOX & CLOUDS`) |
 | [`ground-fog.md`](ground-fog.md) | Interactive 2D-fluid ground fog, fog shadows, and transparent-effect compositing |
+| [`in-world-weather.md`](in-world-weather.md) | Plan: weather that collides with the real map, built in the ray tracing scene (not built yet) |
 | [`smoke.md`](smoke.md) | T/CT smoke colour overrides and automatic `SmokeFx_Reapply()` retriggering (`EFFECTS → SMOKE & TINT`) |
 | [`smoke-parameters.md`](smoke-parameters.md) | Smoke density, radius, opacity, and volume appearance parameters |
 | [`world-modulation.md`](world-modulation.md) | World, prop, model, sky, and particle colour modulation (`WorldModulation`) |

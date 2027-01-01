@@ -38,8 +38,14 @@ void SetOpen(PanelCtx& c, bool open);
 // lays a fresh overlapping graph out again (a preset, a reset), drops stale local overrides.
 void Sync(PanelCtx& c);
 
-// Delete removes and Ctrl+D duplicates the selected node (not Final Output), unless text is being typed.
+// Delete removes, Ctrl+D duplicates, Ctrl+B toggles bypass on the selected node (not Final Output),
+// Home / Ctrl+0 frames all, and Ctrl+Shift+A opens Quick-Add unless text is being typed.
 void Keys(PanelCtx& c);
+
+// Esc pops 1 transient graph layer (active drag w/ wire rollback -> pending click-to-connect pin).
+bool Escape(PanelCtx& c);
+// Clears transient gesture/pending state when leaving Config › Nodes.
+void Leave();
 
 // The canvas over game (Shell::GameRect()).
 void Overlay(PanelCtx& c, const Rect& game);

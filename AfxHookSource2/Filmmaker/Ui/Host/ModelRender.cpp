@@ -8,15 +8,29 @@
 // slider jump. It is parsed only when its text changed, which on most frames it has not: the parse and
 // the model's strings cost more than building the text.
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include "UiModelFill.h"
 
 #include "../../Config/FilmmakerSettingsStore.h"
 #include "../../Platform/JsonParser.h"
+#include "../../Platform/ShellOpen.h"
+#include "../../Platform/TextEncoding.h"
 #include "../../Render/RenderCommand.h"
 #include "../../Render/RenderResolution.h"
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <objbase.h>
+#include <shellapi.h>
+
+#include <atomic>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace Filmmaker {
@@ -47,9 +61,121 @@ std::string Str(const JsonValue& o, const char* key, const char* def = "") {
 	return v ? v->AsString(def) : std::string(def);
 }
 
+// Opens a file (highlighting it via ShowInExplorerAsync) or opens a directory cleanly in Explorer
+// on a detached COM-initialized worker thread so the main UI frame never blocks.
+void OpenPathInExplorer(const char* utf8Path) {
+	if (!utf8Path || !*utf8Path) return;
+	const std::wstring wpath = Utf8ToWide(utf8Path);
+	if (wpath.empty()) return;
+	static std::atomic_bool s_openingDir{ false };
+	// Grant foreground before spawning the worker so Explorer raises cleanly over CS2.
+	AllowSetForegroundWindow(ASFW_ANY);
+	std::thread([wpath] {
+		const DWORD attr = GetFileAttributesW(wpath.c_str());
+		if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+			// File (e.g. exported .blend): open parent folder with file selected.
+			ShowInExplorerAsync(wpath);
+			return;
+		}
+		std::wstring dir = wpath;
+		bool exists = (attr != INVALID_FILE_ATTRIBUTES);
+		if (!exists) {
+			// Walk up to the nearest existing ancestor if the leaf has not been created yet.
+			std::filesystem::path p(wpath);
+			while (!p.empty() && p != p.parent_path()) {
+				p = p.parent_path();
+				const DWORD pa = GetFileAttributesW(p.wstring().c_str());
+				if (pa != INVALID_FILE_ATTRIBUTES && (pa & FILE_ATTRIBUTE_DIRECTORY)) {
+					dir = p.wstring();
+					exists = true;
+					break;
+				}
+			}
+		}
+		if (!exists) return;
+		bool expected = false;
+		if (!s_openingDir.compare_exchange_strong(expected, true)) return;
+		const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+		ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+		if (SUCCEEDED(hr)) CoUninitialize();
+		s_openingDir.store(false);
+	}).detach();
+}
+
+// Cached-on-change folder validation: never hits disk on unchanged frames and avoids blocking UNC probes.
+void ValidateFolderCached(const std::string& utf8Folder, int sessionState,
+	RenderModel::Output::FolderStatus& outStatus, std::string& outDetail) {
+	using FS = RenderModel::Output::FolderStatus;
+	static bool s_have = false;
+	static std::string s_checkedFolder;
+	static int s_checkedSession = -1;
+	static FS s_status = FS::Empty;
+	static std::string s_detail;
+
+	const bool completedChanged = (sessionState == 11 && s_checkedSession != 11);
+	if (s_have && utf8Folder == s_checkedFolder && !completedChanged) {
+		outStatus = s_status;
+		outDetail = s_detail;
+		return;
+	}
+	s_have = true;
+	s_checkedFolder = utf8Folder;
+	s_checkedSession = sessionState;
+	s_detail.clear();
+
+	if (utf8Folder.empty()) {
+		s_status = FS::Empty;
+	} else {
+		bool badChars = false;
+		for (size_t i = 0; i < utf8Folder.size(); ++i) {
+			const unsigned char ch = (unsigned char)utf8Folder[i];
+			if (ch < 0x20 || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|') {
+				badChars = true;
+				break;
+			}
+			if (ch == ':' && i != 1) {
+				badChars = true;
+				break;
+			}
+		}
+		const bool isDrive = utf8Folder.size() >= 3
+			&& ((utf8Folder[0] >= 'A' && utf8Folder[0] <= 'Z') || (utf8Folder[0] >= 'a' && utf8Folder[0] <= 'z'))
+			&& utf8Folder[1] == ':' && (utf8Folder[2] == '\\' || utf8Folder[2] == '/');
+		const bool isUnc = utf8Folder.size() >= 5 && utf8Folder[0] == '\\' && utf8Folder[1] == '\\';
+		if (badChars || (!isDrive && !isUnc)) {
+			s_status = FS::InvalidSyntax;
+			s_detail = utf8Folder;
+		} else if (isUnc) {
+			// Avoid synchronous main-thread stalls on sleeping network shares.
+			s_status = FS::Ok;
+		} else {
+			wchar_t root[4] = { (wchar_t)utf8Folder[0], L':', L'\\', L'\0' };
+			const DWORD rootAttr = GetFileAttributesW(root);
+			if (rootAttr == INVALID_FILE_ATTRIBUTES) {
+				s_status = FS::MissingRoot;
+				s_detail = std::string(1, utf8Folder[0]) + ":\\";
+			} else {
+				const std::wstring wfolder = Utf8ToWide(utf8Folder);
+				const DWORD attr = GetFileAttributesW(wfolder.c_str());
+				if (attr == INVALID_FILE_ATTRIBUTES) {
+					s_status = FS::MissingDir;
+					s_detail = utf8Folder;
+				} else if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+					s_status = FS::InvalidSyntax;
+					s_detail = utf8Folder;
+				} else {
+					s_status = FS::Ok;
+				}
+			}
+		}
+	}
+	outStatus = s_status;
+	outDetail = s_detail;
+}
+
 } // namespace
 
-// What the document does not carry: the remembered range mode and the window's size.
+// What the document does not carry: the remembered range mode, the window's size, cached path check, and host open callback.
 static void FillOutside(RenderModel& r) {
 	{
 		// The mode chosen last time (`settings ui render.range`), synced via UiRevision().
@@ -71,6 +197,8 @@ static void FillOutside(RenderModel& r) {
 		r.out.windowW = (int)w;
 		r.out.windowH = (int)h;
 	}
+	ValidateFolderCached(r.out.folder, r.sessionState, r.out.folderStatus, r.out.folderDetail);
+	r.openPath = &OpenPathInExplorer;
 }
 
 void FillRenderModel(RenderModel& out) {
@@ -174,6 +302,8 @@ void FillRenderModel(RenderModel& out) {
 		r.prog.percent = Int(*g, "percent");
 		r.prog.passes = Int(*g, "passes");
 		r.prog.rendersPerFrame = Int(*g, "rendersPerFrame");
+		r.prog.physicalDone = Int(*g, "physicalDone");
+		r.prog.physicalTotal = Int(*g, "physicalTotal");
 		r.prog.phase = Str(*g, "phase");
 		r.prog.lastError = Str(*g, "lastError");
 		r.prog.takeDir = Str(*g, "takeDir");
@@ -205,8 +335,10 @@ void FillRenderModel(RenderModel& out) {
 	if (const JsonValue* takes = root.Find("takes"))
 		for (const JsonValue& e : takes->arr) {
 			RenderModel::Take t;
+			t.name = Str(e, "name");
 			t.when = Str(e, "when");
 			t.status = Str(e, "status");
+			t.camera = Str(e, "camera");
 			t.start = Int(e, "start");
 			t.end = Int(e, "end");
 			t.fps = Int(e, "fps", 60);

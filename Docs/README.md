@@ -19,6 +19,7 @@ they disagree, follow the intent, then update the implementation and the documen
 | Version button and the What's new popup (`CHANGELOG.md`) | [`filmmaker_whats_new.md`](features/filmmaker_whats_new.md) |
 | Movie director and cameras | [`filmmaker_movie_controls.md`](features/filmmaker_movie_controls.md), [`camera-editor-feature.md`](features/camera-editor-feature.md), [`filmmaker_camera_path_shake.md`](features/filmmaker_camera_path_shake.md) |
 | Player POV: the In-game HUD as the player saw it (round radar, their crosshair), and the plan for the rest | [`player-pov.md`](features/player-pov.md) |
+| Film craft: lenses, roll, speed, framing, cuts and Before/After pairs (the MCP `film_guide`) | [`film-craft.md`](features/film-craft.md) |
 | Recording FPS (mux + host_framerate; dial preview-only) | [`filmmaker_render_fps.md`](features/filmmaker_render_fps.md) |
 | Render passes (Beauty / Depth / Normal / Matte × visibility, synchronized multipass) | [`filmmaker_render_passes.md`](features/filmmaker_render_passes.md) |
 | Render workspace: range nudges, the done sound, previous renders | [`filmmaker_render_workspace.md`](features/filmmaker_render_workspace.md) |

@@ -164,19 +164,9 @@ AppliedGradientFog ComputeAlyxGradientFog(const Scene &scene, Vec3 camera, bool 
     out.strength = std::clamp(0.55f + density * 0.45f, 0.f, 1.f);
     out.maxOpacity = std::clamp(0.28f + density * 0.45f, 0.f, 0.85f);
 
-    // Modulate fog color so it harmonizes with both regular CS2 lighting (`relighting=0`) and
-    // Filmmaker's sun/night/weather lighting (`relighting=1`).
-    float lightScale = 0.88f;
-    if (c[CL_relighting] > 0.5f) {
-        const float elev = c[CL_sunElevation];
-        const float day = std::clamp((elev + 4.f) / 28.f, 0.18f, 1.05f);
-        lightScale = day * std::clamp(0.65f + 0.35f * c[CL_fogLightIntensity], 0.4f, 1.35f);
-    }
-    const Vec3 tint{
-        scene.fogColor.x * lightScale * (c[CL_relighting] > 0.5f ? std::clamp(c[CL_sunColorR], 0.35f, 1.4f) : 1.f),
-        scene.fogColor.y * lightScale * (c[CL_relighting] > 0.5f ? std::clamp(c[CL_sunColorG], 0.35f, 1.4f) : 1.f),
-        scene.fogColor.z * lightScale * (c[CL_relighting] > 0.5f ? std::clamp(c[CL_sunColorB], 0.35f, 1.4f) : 1.f),
-    };
+    // A little under the authored colour, so the fog sits with CS2's own lighting.
+    const float lightScale = 0.88f;
+    const Vec3 tint{scene.fogColor.x * lightScale, scene.fogColor.y * lightScale, scene.fogColor.z * lightScale};
     const uint8_t r = ToSrgbByte(tint.x);
     const uint8_t g = ToSrgbByte(tint.y);
     const uint8_t b = ToSrgbByte(tint.z);

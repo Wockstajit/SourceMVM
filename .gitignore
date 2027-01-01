@@ -254,4 +254,7 @@ Automation/config/discord-reports.local.json
 /SourceMovieMakerLauncher/public/sounds/
 /SourceMovieMakerLauncher/public/panorama/
 
+# NVIDIA's DLSS runtime. Its license allows shipping it in the app, not sharing it on its own.
+/ThirdParty/NvNgxDlss/bin/
+
 /Docs/setup/publication-readiness.md

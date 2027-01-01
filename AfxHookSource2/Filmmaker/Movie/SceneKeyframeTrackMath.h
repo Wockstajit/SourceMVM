@@ -307,7 +307,15 @@ inline const ChannelSpec* FindSpec(const std::vector<ChannelSpec>& catalog, cons
 // Properties taken out of the catalog. A saved track that still names one loads without it (its keys
 // are dropped, not converted) instead of failing whole: Decode rejects every other unknown name.
 inline bool RetiredProperty(const std::string& id) {
-    return id == "env.weather.windX" || id == "env.weather.windY"; // now Wind speed / Wind direction (2026-11-21)
+    static const std::set<std::string> retired{
+        "env.weather.windX", "env.weather.windY", // now Wind speed / Wind direction (2026-11-21)
+        // The old sky and lighting; Ray Tracing's rt.* keys replace them (2026-12-30).
+        "env.sky", "env.timeOfDay", "env.sunPath", "env.sunHeight", "env.sunAzimuth", "env.sunElevation", "env.sunPower",
+        "env.sunColor", "env.haze", "env.stars", "env.moon", "env.moonPhase", "env.moonSize", "env.moonColor", "env.clouds",
+        "env.hideMapClouds", "env.coverage", "env.density", "env.cloudBase", "env.cloudDepth", "env.cloudScale",
+        "env.windSpeed", "env.cloudRain", "env.ambient", "env.sunRelight", "env.sunAngle", "env.bakedFill",
+        "env.mapLightPower", "env.playerFill", "env.bounce", "env.lampAngle", "env.shadowSoftness", "env.exposureBias"};
+    return retired.count(id) != 0;
 }
 
 inline bool Decode(const std::string& text, const std::vector<ChannelSpec>& catalog, TrackData& out, std::string& error) {

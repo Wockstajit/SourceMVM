@@ -99,6 +99,8 @@ struct HudModel {
 		Kind kind = Kind::None;
 		std::string a, b;             // clocks: elapsed and length ("0:12", "1:30"); b empty: runs until stopped
 		std::string recordKey = "F6", playKey = "F7";
+		int elapsedSec = -1;          // seconds elapsed (-1 when none), for progress bar & change-gated formatting
+		int lengthSec = -1;           // total length in seconds (-1 runs until stopped)
 	} takes;
 
 	// The line that says which key opens the menu, in a private match while it is closed.

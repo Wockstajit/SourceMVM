@@ -28,43 +28,57 @@ float3 Project(float3 p) {
 // Mirrors RelightClusterMath.h LightVisibleReach: where the light, at its brightest, falls to
 // the cutoff. Never beyond the authored radius.
 float VisibleReach(Light light,float radius) {
-    if(!(reach.x>0)||!(radius>0)||!isfinite(radius)||!(light.rows[8].w>0))return radius;
-    float peak=max(light.rows[10].x,max(light.rows[10].y,light.rows[10].z));
-    float soft=light.rows[8].w;
-    if(!(peak>0)||!isfinite(peak*soft))return radius;
-    float low=0,high=radius;
-    [loop]for(uint i=0;i<24;++i){
-        float d=(low+high)*.5;
-        float t=saturate(light.rows[9].x+light.rows[9].y*d);
-        float c=peak*soft/max(soft,d*d)*(t*t*(3-2*t));
-        if(c>reach.x)low=d;else high=d;
-    }
-    return high;
-}
-// Clip the convex hull against positive W before projecting. All vertex pairs
-// include every true edge, so additional diagonal intersections only enlarge it.
-void TileBounds(float3 hull[8],uint count,inout Extent e) {
-    float3 clips[8];float2 lo=depth.zw,hi=0;bool visible=false;
-    const float nearW=1e-4;
-    [loop]for(uint i=0;i<count;++i){
-        clips[i]=Project(hull[i]);if(!all(isfinite(clips[i])))return;
-        if(clips[i].z>=nearW){
-            float2 p=clamp((float2(clips[i].x,-clips[i].y)/clips[i].z+1)*depth.zw*.5,0,depth.zw-1);
-            lo=min(lo,p);hi=max(hi,p);visible=true;
+    float result=radius;
+    if(reach.x>0&&radius>0&&isfinite(radius)&&light.rows[8].w>0){
+        float peak=max(light.rows[10].x,max(light.rows[10].y,light.rows[10].z));
+        float soft=light.rows[8].w;
+        if(peak>0&&isfinite(peak*soft)){
+            float low=0,high=radius;
+            [loop]for(uint i=0;i<24;++i){
+                float d=(low+high)*.5;
+                float t=saturate(light.rows[9].x+light.rows[9].y*d);
+                float c=peak*soft/max(soft,d*d)*(t*t*(3-2*t));
+                if(c>reach.x)low=d;else high=d;
+            }
+            result=high;
         }
     }
-    [unroll]for(uint pair=0;pair<8;++pair){
-      [unroll]for(uint j=0;j<8;++j){
-        if(pair>=count||j>=count||j<=pair)continue;
-        float3 a=clips[pair],b=clips[j];if((a.z>=nearW)==(b.z>=nearW))continue;
-        float t=(nearW-a.z)/(b.z-a.z);float2 q=a.xy+(b.xy-a.xy)*t;
-        float2 p=clamp((float2(q.x,-q.y)/nearW+1)*depth.zw*.5,0,depth.zw-1);
-        lo=min(lo,p);hi=max(hi,p);visible=true;
+    return result;
+}
+groupshared float3 s_clips[512];
+// Clip the convex hull against positive W before projecting. All vertex pairs
+// include every true edge, so additional diagonal intersections only enlarge it.
+void TileBoundsFromClips(uint clipBase,uint count,inout Extent e) {
+    float2 lo=depth.zw,hi=0;bool visible=false,allFinite=true,anyFront=false,anyBack=false;
+    const float nearW=1e-4;
+    [loop]for(uint i=0;i<count;++i){
+        float3 c=s_clips[clipBase+i];
+        if(!all(isfinite(c))){allFinite=false;break;}
+        if(c.z>=nearW){
+            float2 p=clamp((float2(c.x,-c.y)/c.z+1)*depth.zw*.5,0,depth.zw-1);
+            lo=min(lo,p);hi=max(hi,p);visible=true;anyFront=true;
+        }else anyBack=true;
     }
+    if(allFinite){
+        [branch]if(anyFront&&anyBack){
+            [loop]for(uint pair=0;pair<count;++pair){
+                float3 a=s_clips[clipBase+pair];
+                bool aFront=a.z>=nearW;
+                [loop]for(uint j=pair+1;j<count;++j){
+                    float3 b=s_clips[clipBase+j];
+                    if(aFront==(b.z>=nearW))continue;
+                    float t=(nearW-a.z)/(b.z-a.z);float2 q=a.xy+(b.xy-a.xy)*t;
+                    float2 p=clamp((float2(q.x,-q.y)/nearW+1)*depth.zw*.5,0,depth.zw-1);
+                    lo=min(lo,p);hi=max(hi,p);visible=true;
+                }
+            }
+        }
+        if(!visible){e.xy=uint4(grid.y,0,0,0);e.z.z=0;}
+        else{
+            uint2 a=(uint2)lo>>grid.x,b=(uint2)hi>>grid.x;
+            a=max(a,1)-1;b=min(b+1,grid.yz-1);e.xy=uint4(a.x,b.x,a.y,b.y);e.z.z=0;
+        }
     }
-    if(!visible){e.xy=uint4(grid.y,0,0,0);e.z.z=0;return;}
-    uint2 a=(uint2)lo>>grid.x,b=(uint2)hi>>grid.x;
-    a=max(a,1)-1;b=min(b+1,grid.yz-1);e.xy=uint4(a.x,b.x,a.y,b.y);e.z.z=0;
 }
 void TightenSphere(float3 c,float radius,inout Extent e){
     if(reach.y==0)return;
@@ -72,25 +86,32 @@ void TightenSphere(float3 c,float radius,inout Extent e){
     float w=dot(b,c)+view[15].w,bb=dot(b,b),rr=radius*radius;
     if(!(w>radius*sqrt(bb)+max(1e-4,abs(w)*1e-4)))return;
     float denominator=w*w-rr*bb;if(!(denominator>0)||!isfinite(denominator))return;
-    float2 lo=0,hi=0;
+    float2 lo=0,hi=0;bool ok=true;
     [unroll]for(uint axis=0;axis<2;++axis){
         float3 a=float3(view[12][axis],view[13][axis],view[14][axis]);
         float x=dot(a,c)+view[15][axis],aa=dot(a,a),ab=dot(a,b);
         float3 tangent=a*w-b*x;
         float discriminant=rr*(dot(tangent,tangent)-rr*(aa*bb-ab*ab));
-        if(!isfinite(discriminant)||discriminant<0)return;
-        float centre=(x*w-rr*ab)/denominator,half=sqrt(discriminant)/denominator;
-        lo[axis]=centre-half;hi[axis]=centre+half;
-        if(!isfinite(lo[axis])||!isfinite(hi[axis]))return;
-        float pad=1e-4*(1+max(abs(lo[axis]),abs(hi[axis])));lo[axis]-=pad;hi[axis]+=pad;
+        if(!isfinite(discriminant)||discriminant<0)ok=false;
+        else{
+            float centre=(x*w-rr*ab)/denominator,half=sqrt(discriminant)/denominator;
+            float l=centre-half,h=centre+half;
+            if(!isfinite(l)||!isfinite(h))ok=false;
+            else{
+                float pad=1e-4*(1+max(abs(l),abs(h)));
+                lo[axis]=l-pad;hi[axis]=h+pad;
+            }
+        }
     }
-    uint2 a=(uint2)clamp((float2(lo.x,-hi.y)+1)*depth.zw*.5,0,depth.zw-1)>>grid.x;
-    uint2 bTile=(uint2)clamp((float2(hi.x,-lo.y)+1)*depth.zw*.5,0,depth.zw-1)>>grid.x;
-    a=max(a,1)-1;bTile=min(bTile+1,grid.yz-1);
-    e.xy=uint4(max(e.xy.x,a.x),min(e.xy.y,bTile.x),max(e.xy.z,a.y),min(e.xy.w,bTile.y));
+    if(ok){
+        uint2 a=(uint2)clamp((float2(lo.x,-hi.y)+1)*depth.zw*.5,0,depth.zw-1)>>grid.x;
+        uint2 bTile=(uint2)clamp((float2(hi.x,-lo.y)+1)*depth.zw*.5,0,depth.zw-1)>>grid.x;
+        a=max(a,1)-1;bTile=min(bTile+1,grid.yz-1);
+        e.xy=uint4(max(e.xy.x,a.x),min(e.xy.y,bTile.x),max(e.xy.z,a.y),min(e.xy.w,bTile.y));
+    }
 }
-bool GlassHull(Light light,out float3 hull[8]) {
-    [unroll]for(uint i=0;i<8;++i)hull[i]=0;
+bool GlassBasis(Light light,out float3 ix,out float3 iy,out float3 iz,out float3 rad) {
+    ix=0;iy=0;iz=0;rad=0;
     if(light.rows[8].w!=0||!(light.rows[10].w>0)||any(light.rows[3]!=float4(0,0,0,1)))return false;
     float3 x=light.rows[0].xyz,y=light.rows[1].xyz,z=light.rows[2].xyz;
     float xx=dot(x,x),yy=dot(y,y),zz=dot(z,z);
@@ -98,16 +119,27 @@ bool GlassHull(Light light,out float3 hull[8]) {
     if(!isfinite(xx+yy+zz)||min(xx,min(yy,zz))<1e-14||
         !isfinite(light.rows[0].w+light.rows[1].w+light.rows[2].w)||
         abs(determinant)<1e-4*sqrt(xx*yy*zz))return false;
-    float3 ix=yz/determinant,iy=zx/determinant,iz=xy/determinant;
-    [unroll]for(uint i=0;i<8;++i){
-        float u=((i&1)?1:-1)*(1+sqrt(xx)),v=((i&2)?1:-1)*(1+sqrt(yy));
-        float w=(i&4)?1+sqrt(zz):-sqrt(zz);
-        hull[i]=ix*(u-light.rows[0].w)+iy*(v-light.rows[1].w)+iz*(w-light.rows[2].w);
-        if(!all(isfinite(hull[i])))return false;
-    }
+    ix=yz/determinant;iy=zx/determinant;iz=xy/determinant;
+    rad=float3(sqrt(xx),sqrt(yy),sqrt(zz));
     return true;
 }
-[numthreads(64,1,1)] void Bounds(uint3 id:SV_DispatchThreadID) {
+float3 GlassCorner(Light light,float3 ix,float3 iy,float3 iz,float3 rad,uint i) {
+    float u=((i&1)?1:-1)*(1+rad.x),v=((i&2)?1:-1)*(1+rad.y);
+    float w=(i&4)?1+rad.z:-rad.z;
+    return ix*(u-light.rows[0].w)+iy*(v-light.rows[1].w)+iz*(w-light.rows[2].w);
+}
+bool HasGlassHull(Light light) {
+    float3 ix,iy,iz,rad;
+    if(!GlassBasis(light,ix,iy,iz,rad))return false;
+    bool ok=true;
+    [loop]for(uint i=0;i<8;++i){
+        if(!all(isfinite(GlassCorner(light,ix,iy,iz,rad,i)))){ok=false;break;}
+    }
+    return ok;
+}
+)HLSL"
+R"HLSL(
+[numthreads(64,1,1)] void Bounds(uint3 id:SV_DispatchThreadID,uint3 gtid:SV_GroupThreadID) {
     if(id.x>=list.x)return;
     Extent e;e.xy=uint4(0,grid.y-1,0,grid.z-1);e.z=uint4(0,grid.w-1,1,0);
     Light light=lights[id.x];
@@ -128,28 +160,43 @@ bool GlassHull(Light light,out float3 hull[8]) {
         constants[4]=mode?asuint(float4(depth.xy,0,0)):uint4(0,0,0,0);
         constants[5]=asuint(float4(view[12].w,view[13].w,view[14].w,view[15].w));
     }
-    float3 beamHull[8];
+    uint clipBase=gtid.x*8;
+    bool hasHull=false,doTighten=false;
+    uint count=8;
+    float3 sphereC=0;float sphereR=0;
     if(viewportSafe&&light.rows[20].x>0&&light.rows[8].w>0){
         float3 x=light.rows[0].xyz,y=light.rows[1].xyz,f=light.rows[3].xyz,c=light.rows[8].xyz;
         float near=sqrt(light.rows[8].w),far=near+light.rows[20].y;
-        float xx=dot(x,x),yy=dot(y,y);float2 interval=float2(3.402823e38,-3.402823e38);
-        [unroll]for(uint i=0;i<8;++i){float d=(i&4)?far:near;
-            beamHull[i]=c+f*d+x/xx*((i&1)?d:-d)+y/yy*((i&2)?d:-d);
-            float w=Project(beamHull[i]).z;interval.x=min(interval.x,w);interval.y=max(interval.y,w);}
-        e.z.xy=(uint2)clamp(floor(interval*depth.x)+float2(-1,1),0,depth.y);
-        TileBounds(beamHull,8,e);outputExtent[id.x]=e;return;
-    }
-    if(viewportSafe&&GlassHull(light,beamHull)){
-        float2 interval=float2(3.402823e38,-3.402823e38);bool finite=true;
-        [unroll]for(uint i=0;i<8;++i){
-            float3 clip=Project(beamHull[i]);finite=finite&&all(isfinite(clip));
+        float3 side=x/dot(x,x),up=y/dot(y,y);
+        float2 interval=float2(3.402823e38,-3.402823e38);
+        [loop]for(uint i=0;i<8;++i){
+            float d=(i&4)?far:near;
+            float3 clip=Project(c+f*d+side*((i&1)?d:-d)+up*((i&2)?d:-d));
+            s_clips[clipBase+i]=clip;
             interval.x=min(interval.x,clip.z);interval.y=max(interval.y,clip.z);
         }
-        if(finite)e.z.xy=(uint2)clamp(floor(interval*depth.x)+float2(-1,1),0,depth.y);
-        TileBounds(beamHull,8,e);
-        outputExtent[id.x]=e;return;
+        e.z.xy=(uint2)clamp(floor(interval*depth.x)+float2(-1,1),0,depth.y);
+        hasHull=true;
     }
-    if(viewportSafe&&light.rows[9].y<0&&all(isfinite(light.rows[9].xy))) {
+    if(!hasHull&&viewportSafe){
+        float3 ix,iy,iz,rad;
+        if(GlassBasis(light,ix,iy,iz,rad)){
+            float2 interval=float2(3.402823e38,-3.402823e38);bool finite=true,ok=true;
+            [loop]for(uint i=0;i<8;++i){
+                float3 pt=GlassCorner(light,ix,iy,iz,rad,i);
+                if(!all(isfinite(pt))){ok=false;break;}
+                float3 clip=Project(pt);
+                s_clips[clipBase+i]=clip;
+                finite=finite&&all(isfinite(clip));
+                interval.x=min(interval.x,clip.z);interval.y=max(interval.y,clip.z);
+            }
+            if(ok){
+                if(finite)e.z.xy=(uint2)clamp(floor(interval*depth.x)+float2(-1,1),0,depth.y);
+                hasHull=true;
+            }
+        }
+    }
+    if(!hasHull&&viewportSafe&&light.rows[9].y<0&&all(isfinite(light.rows[9].xy))) {
         float r=-light.rows[9].x/light.rows[9].y;
         float3 c=light.rows[8].xyz;
         if(r>=0&&isfinite(r)&&all(isfinite(c))) {
@@ -159,41 +206,50 @@ bool GlassHull(Light light,out float3 hull[8]) {
             bool cone=light.rows[8].w>0&&isfinite(xx+yy+ff)&&xx>=1e-4&&yy>=1e-4&&abs(ff-1)<=1e-4&&
                 abs(dot(x,y))<=1e-4*sqrt(xx*yy)&&abs(dot(x,f))<=1e-4*sqrt(xx)&&abs(dot(y,f))<=1e-4*sqrt(yy)&&
                 abs(dot(x,c)+light.rows[0].w)<=.25&&abs(dot(y,c)+light.rows[1].w)<=.25&&abs(dot(f,c)+light.rows[3].w)<=.25;
-            float pad=1+r*.001;uint count=cone?5:8;
+            float pad=1+r*.001;count=cone?5:8;
             // Lit bounds: the range box cut down to what the lamp's static shadow depth lets it reach.
             float3 boxLow=c-r,boxHigh=c+r;bool lit=false;
             if(litBoundsEnabled&&!cone){LitBound bound=litBounds[id.x];
                 if(bound.high.w>0&&all(isfinite(bound.low.xyz))&&all(isfinite(bound.high.xyz))){
                     boxLow=max(boxLow,bound.low.xyz);boxHigh=min(boxHigh,bound.high.xyz);lit=true;}}
             if(lit&&any(boxLow>boxHigh)){ // nothing inside its reach is lit
-                e.xy=uint4(grid.y,0,0,0);e.z=uint4(1,0,0,0);outputExtent[id.x]=e;return;}
-            float3 hull[8];
-            [unroll]for(uint vertex=0;vertex<8;++vertex){
-                if(cone){uint corner=vertex-1;
-                    hull[vertex]=vertex==0?c-f*pad:c+f*(r+pad)+x/xx*((corner&1)?r+3*pad:-r-3*pad)+y/yy*((corner&2)?r+3*pad:-r-3*pad);
-                }else hull[vertex]=float3((vertex&1)?boxHigh.x:boxLow.x,(vertex&2)?boxHigh.y:boxLow.y,(vertex&4)?boxHigh.z:boxLow.z);
+                e.xy=uint4(grid.y,0,0,0);e.z=uint4(1,0,0,0);
+            }else{
+                float w=Project(c).z;
+                float reachZ=r*length(float3(view[12].w,view[13].w,view[14].w));
+                float2 interval=float2(w-reachZ,w+reachZ);
+                float2 hullInterval=float2(3.402823e38,-3.402823e38);
+                float3 side=x/max(xx,1e-30),up=y/max(yy,1e-30);
+                float3 farCenter=c+f*(r+pad);
+                float spread=r+3*pad;
+                [loop]for(uint vertex=0;vertex<count;++vertex){
+                    float3 pt;
+                    if(cone){uint corner=vertex-1;
+                        pt=vertex==0?c-f*pad:farCenter+side*((corner&1)?spread:-spread)+up*((corner&2)?spread:-spread);
+                    }else pt=float3((vertex&1)?boxHigh.x:boxLow.x,(vertex&2)?boxHigh.y:boxLow.y,(vertex&4)?boxHigh.z:boxLow.z);
+                    float3 clip=Project(pt);
+                    s_clips[clipBase+vertex]=clip;
+                    hullInterval.x=min(hullInterval.x,clip.z);hullInterval.y=max(hullInterval.y,clip.z);
+                }
+                if(cone)interval=hullInterval;
+                if(lit&&all(isfinite(hullInterval)))interval=float2(max(interval.x,hullInterval.x),min(interval.y,hullInterval.y));
+                if(all(isfinite(interval))) {
+                    e.z.xy=(uint2)clamp(floor(interval*depth.x)+float2(-1,1),0,depth.y);
+                }
+                hasHull=true;doTighten=true;sphereC=c;sphereR=r;
             }
-            float w=Project(c).z;
-            float reach=r*length(float3(view[12].w,view[13].w,view[14].w));
-            float2 interval=float2(w-reach,w+reach);
-            if(cone){interval=float2(3.402823e38,-3.402823e38);
-                [unroll]for(uint vertex=0;vertex<5;++vertex){float d=Project(hull[vertex]).z;interval.x=min(interval.x,d);interval.y=max(interval.y,d);}}
-            if(lit){float2 boxInterval=float2(3.402823e38,-3.402823e38);
-                [unroll]for(uint vertex=0;vertex<8;++vertex){float d=Project(hull[vertex]).z;boxInterval.x=min(boxInterval.x,d);boxInterval.y=max(boxInterval.y,d);}
-                if(all(isfinite(boxInterval)))interval=float2(max(interval.x,boxInterval.x),min(interval.y,boxInterval.y));}
-            if(all(isfinite(interval))) {
-                e.z.xy=(uint2)clamp(floor(interval*depth.x)+float2(-1,1),0,depth.y);
-            }
-            TileBounds(hull,count,e);
-            TightenSphere(c,r,e);
         }
+    }
+    if(hasHull){
+        TileBoundsFromClips(clipBase,count,e);
+        if(doTighten)TightenSphere(sphereC,sphereR,e);
     }
     outputExtent[id.x]=e;
 }
 // Mirrors RelightClusterMath.h FirstPersonLight.
 bool FirstPersonLight(Light light) {
     if(light.rows[20].x>0)return true;
-    if(light.rows[8].w==0&&light.rows[10].w>0){float3 cookie[8];if(GlassHull(light,cookie))return true;}
+    if(light.rows[8].w==0&&light.rows[10].w>0&&HasGlassHull(light))return true;
     if(!(light.rows[9].y<0)||!all(isfinite(light.rows[9].xy)))return true;
     float radius=-light.rows[9].x/light.rows[9].y;
     if(!(radius>=0)||!isfinite(radius))return true;
@@ -219,13 +275,13 @@ groupshared uint s_fpBits[32];
             GroupMemoryBarrierWithGroupSync();
             if(gtid.x==0) {
                 uint bits=0;
-                [unroll]for(uint b=0;b<32;++b)bits|=s_fpBits[b];
+                [loop]for(uint b=0;b<32;++b)bits|=s_fpBits[b];
                 masks[nearbyList.x+word]=bits;
                 if(bits&&word<32)listed|=1u<<word;
             }
             GroupMemoryBarrierWithGroupSync();
         }
-        if(control.w&&gtid.x==0)for(uint word=0;word<list.y;++word)masks[control.w+nearbyList.x+word]=listed;
+        if(control.w&&gtid.x==0)for(uint w2=0;w2<list.y;++w2)masks[control.w+nearbyList.x+w2]=listed;
     }
     bool active=id.x<total;
     bool tile=id.x<tiles;
@@ -248,7 +304,7 @@ groupshared uint s_fpBits[32];
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    if(active&&control.w)for(uint word=0;word<list.y;++word)masks[control.w+base+word]=occupied;
+    if(active&&control.w)for(uint w3=0;w3<list.y;++w3)masks[control.w+base+w3]=occupied;
 }
 )HLSL";
 }

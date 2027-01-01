@@ -73,9 +73,30 @@ void TestRowTickIsTheTickTheFrameIsIn() {
 	CHECK(RenderCaptureRowTick(40550.99) == 40550);
 }
 
+// The warm-up reaches the start tick exactly, whatever fraction the resume left, and at any rate.
+void TestApproachArrivesOnTheStartTick() {
+	for (double fps : {24.0, 30.0, 60.0, 64.0, 120.0, 240.0, 500.0}) {
+		const double step = 64.0 / fps;
+		for (double residue : {0.0, 0.281, 0.5, 0.97, 8.6}) {
+			double clock = kStart - RenderApproachMarginTicks(step) + residue;
+			for (int frame = 1; !RenderApproachArrived(clock, kStart, step); ++frame) {
+				const double corrected = frame == 4 ? RenderApproachPhaseFrame(clock, kStart, step) : 0.0;
+				CHECK(corrected == 0.0 || (corrected > step && corrected < step * 2.0));
+				clock += corrected > 0.0 ? corrected : step;
+			}
+			// A residue of most of the approach at a high rate leaves no room for the correction.
+			if (residue < RenderApproachMarginTicks(step) - 7.0 * step)
+				CHECK(std::fabs(clock - kStart) <= 0.021);
+		}
+	}
+	CHECK(RenderApproachPhaseFrame(kStart - 3.0, kStart, 1.0) == 0.0);
+	CHECK(RenderApproachPhaseFrame(kStart - 3.4, kStart, 0.01) == 0.0);
+}
+
 } // namespace
 
 int main() {
+	TestApproachArrivesOnTheStartTick();
 	TestCameraFollowsTheDrawnClockThroughUncountedFrames();
 	TestFallsBackToTheFrameCountWithoutADemoClock();
 	TestRowTickIsTheTickTheFrameIsIn();

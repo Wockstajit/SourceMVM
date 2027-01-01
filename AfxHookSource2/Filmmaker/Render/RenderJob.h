@@ -12,6 +12,7 @@
 #include "RenderTypes.h"
 #include "RenderRange.h"
 #include "RenderOutput.h"
+#include "../RtLighting/RtDenoiser.h"
 
 #include <string>
 
@@ -54,6 +55,9 @@ struct RenderJob {
 	int framesTotal = 0;
 	bool captureSceneData = false;
 
+	// Phase 6 RT offline path-tracing & physical shutter motion-blur plan (snapshotted at start).
+	RtLighting::RtOfflineShutterPlan rtOffline{};
+	bool rtOfflineEnabled = false;
 };
 
 } // namespace Filmmaker

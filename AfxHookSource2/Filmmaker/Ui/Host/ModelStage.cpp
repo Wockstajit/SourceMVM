@@ -70,11 +70,13 @@ struct State {
 
 	// Asked for by the UI this frame.
 	bool stageAsked = false;
+	bool retryAsked = false;
 	Want stage, live;
 	bool liveAsked = false;
 	float turn = 0.0f;
 	std::vector<Want> rows;
 	Rect within;
+	ImVec2 stageWant;
 	ImVec2 rowSize;
 	ImVec2 screen;
 
@@ -131,18 +133,28 @@ void RowCrop(ImVec2& a, ImVec2& b) {
 	b = ImVec2(0.5f + w * 0.5f, kRowBottom);
 }
 
+bool StageStalled() {
+	return g.posing && g.liveKey.empty() && Pawns() == 0 && g.retries >= kMaxRetries
+		&& g.madeAt != 0 && (GetTickCount64() - g.madeAt > kNoPawnMs);
+}
+
 StageReply Stage(const StageRequest& q) {
 	Ask(q);
 	g.stageAsked = true;
 	g.stage = WantOf(*q.clip);
+	g.stageWant = ImVec2(q.rect.W(), q.rect.H());
 	g.turn = q.turn * 0.017453292f;
+	if (q.retry) g.retryAsked = true;
 	StageReply r;
-	if (g.liveKey.empty()) return r;
+	if (g.liveKey.empty()) {
+		r.stalled = !q.retry && StageStalled();
+		return r;
+	}
 	r.texture = kTexFirstShot;
 	r.uv0 = ImVec2(0.0f, 0.0f);
 	r.uv1 = ImVec2(1.0f, 1.0f);
 	r.size = ImVec2(g.size.x - kEdge * 2.0f, g.size.y - kEdge * 2.0f);
-	r.seconds = g.liveSeconds;
+	r.seconds = (g.liveKey == g.stage.Key()) ? g.liveSeconds : 0.0;
 	return r;
 }
 
@@ -181,6 +193,7 @@ void Forget() {
 	g.liveKey.clear();
 	g.visible = g.rootUp = false;
 	g.madeAt = 0;
+	g.retries = 0;
 }
 
 // The script's root on the HUD, built on first use and again whenever the HUD is a new one.
@@ -210,7 +223,9 @@ bool Near(float a, float b, float d) { return std::fabs(a - b) <= d; }
 bool PlacePanel(const std::string& model) {
 	const ULONGLONG now = GetTickCount64();
 	const Rect in = g.within.Inset(1.0f);
-	const ImVec2 size(std::floor(std::min(in.W(), S(330.0f))), std::floor(std::min(in.H(), S(230.0f))));
+	const float maxW = (g.stageAsked && g.stageWant.x >= 32.0f) ? std::min(S(330.0f), g.stageWant.x) : S(330.0f);
+	const float maxH = (g.stageAsked && g.stageWant.y >= 32.0f) ? std::min(S(230.0f), g.stageWant.y) : S(230.0f);
+	const ImVec2 size(std::floor(std::min(in.W(), maxW)), std::floor(std::min(in.H(), maxH)));
 	if (size.x < 32.0f || size.y < 32.0f) return false;
 	const bool same = Near(size.x, g.sizeSeen.x, 0.5f) && Near(size.y, g.sizeSeen.y, 0.5f);
 	g.sizeFrames = same ? g.sizeFrames + 1 : 0;
@@ -218,25 +233,27 @@ bool PlacePanel(const std::string& model) {
 	if (++g.rootFrames < kRootFrames || g.sizeFrames < kSizeFrames) return false;
 
 	const bool newSize = !Near(size.x, g.size.x, 0.5f) || !Near(size.y, g.size.y, 0.5f);
-	if (Pawns() > 0 || g.model != model) g.retries = 0;
-	const bool noPawn = g.posing && g.model == model && Pawns() == 0 && now - g.madeAt > kNoPawnMs && g.retries < kMaxRetries;
+	const bool retryMake = g.retryAsked;
+	if (Pawns() > 0 || g.model != model || retryMake) g.retries = 0;
+	const bool noPawn = !retryMake && g.posing && g.model == model && Pawns() == 0 && now - g.madeAt > kNoPawnMs && g.retries < kMaxRetries;
 	if (noPawn) ++g.retries;
 	const Rect at = Rect::XYWH(std::floor(in.min.x), std::floor(in.min.y), size.x, size.y);
-	const bool make = g.model != model || newSize || noPawn;
+	const bool make = g.model != model || newSize || noPawn || retryMake;
 	const bool moved = !g.visible || g.readyLeft > 0 || !Near(at.min.x, g.panel.min.x, 0.25f) || !Near(at.min.y, g.panel.min.y, 0.25f);
 	if (make || moved) {
-		char js[256];
+		char js[512];
 		const float x = at.min.x / g.screen.x, y = at.min.y / g.screen.y, w = size.x / g.screen.x, h = size.y / g.screen.y;
-		if (make) std::snprintf(js, sizeof(js), "$.MvmStage.make('%s',%.6f,%.6f,%.6f,%.6f);", model.c_str(), x, y, w, h);
-		else std::snprintf(js, sizeof(js), "$.MvmStage.place(%.6f,%.6f,%.6f,%.6f);", x, y, w, h);
-		if (!g.bridge.RunScript(js)) return false;
+		const int n = make
+			? std::snprintf(js, sizeof(js), "$.MvmStage.make('%s',%.6f,%.6f,%.6f,%.6f);", model.c_str(), x, y, w, h)
+			: std::snprintf(js, sizeof(js), "$.MvmStage.place(%.6f,%.6f,%.6f,%.6f);", x, y, w, h);
+		if (n <= 0 || n >= (int)sizeof(js) || !g.bridge.RunScript(js)) return false;
 		if (!Near(at.min.x, g.panel.min.x, 0.25f) || !Near(at.min.y, g.panel.min.y, 0.25f)) { g.poseFrames = 0; g.shotOut = false; }
 		g.panel = at;
 		g.visible = true;
 	}
 	if (make) {
 		MvmDebugLog_LinefAlways("ui.modelstage", "panel made for %s, %.0fx%.0f%s", model.c_str(), size.x, size.y,
-			noPawn ? " (the last one got no character)" : "");
+			noPawn ? " (the last one got no character)" : retryMake ? " (user refresh)" : "");
 		StopPose();
 		DeathAnimPreview_ForgetPawns();
 		if (newSize) {
@@ -310,6 +327,7 @@ void Pictures() {
 	if (renderer.ShotEpoch() != g.epoch) { // the pictures went with their device
 		g.epoch = renderer.ShotEpoch();
 		g.stills.clear();
+		g.nextTexture = kTexFirstShot + 1;
 		g.liveKey.clear();
 		g.shotOut = false;
 	}
@@ -352,6 +370,10 @@ void ModelStage_Install() {
 bool ModelStage_Active() { return g.posing; }
 
 void ModelStage_FillShot(DrawSnapshot& s) {
+	// Snapshot() runs right after Shell::Frame and before ModelStage_MainThreadFrame: if no card or
+	// clip row asked for the stage this frame, skip the backdrop hole and shot to avoid a 1-frame stale
+	// hole and an extra full-backbuffer copy on section leave.
+	if (!g.stageAsked && !g.liveAsked && g.rows.empty()) return;
 	if (g.visible) {
 		s.hole[0] = g.panel.min.x; s.hole[1] = g.panel.min.y;
 		s.hole[2] = g.panel.max.x; s.hole[3] = g.panel.max.y;
@@ -369,7 +391,7 @@ void ModelStage_FillShot(DrawSnapshot& s) {
 void ModelStage_MainThreadFrame() {
 	++g.frame;
 	struct Asked { // the next frame asks again
-		~Asked() { g.stageAsked = g.liveAsked = false; g.rows.clear(); g.within = Rect(); }
+		~Asked() { g.stageAsked = g.liveAsked = g.retryAsked = false; g.rows.clear(); g.within = Rect(); g.stageWant = ImVec2(); }
 	} asked;
 
 	// The preview's character lives in the loaded map: it does not outlast it.
@@ -388,6 +410,7 @@ void ModelStage_MainThreadFrame() {
 	const Want* main = g.stageAsked ? &g.stage : (g.liveAsked ? &g.live : (g.rows.empty() ? nullptr : &g.rows[0]));
 	if (!main || !PlainPath(main->model) || g.screen.x < 1.0f || g.screen.y < 1.0f) {
 		StopPose();
+		g.retries = 0;
 		if (g.visible && EnsureRoot()) g.bridge.RunScript("$.MvmStage && $.MvmStage.hide();");
 		g.visible = false;
 		return;

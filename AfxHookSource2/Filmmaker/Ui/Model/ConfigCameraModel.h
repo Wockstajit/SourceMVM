@@ -147,6 +147,7 @@ struct ConfigCameraModel {
 		float fov = 68.0f;             // the weapon's
 		float x = 0.0f, y = 0.0f, z = 0.0f;
 		bool isDefault = true;         // and the shot's FOV is the game's
+		bool ownX = false, ownY = false, ownZ = false, ownFov = false, ownLeftHanded = false;
 	} viewmodel;
 
 	LensModel lens;

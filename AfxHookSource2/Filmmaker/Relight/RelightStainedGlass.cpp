@@ -3,6 +3,7 @@
 #include "../Debug/GpuPassProfiler.h"
 #include "../Environment/EnvironmentCasterMath.h"
 #include "../Environment/EnvironmentShaderCompiler.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Debug/MvmDebugLog.h"
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -134,6 +135,7 @@ bool Initialize(){
     blend.RenderTarget[0].BlendOp=D3D11_BLEND_OP_MAX;blend.RenderTarget[0].SrcBlendAlpha=blend.RenderTarget[0].DestBlendAlpha=D3D11_BLEND_ONE;
     blend.RenderTarget[0].BlendOpAlpha=D3D11_BLEND_OP_MAX;blend.RenderTarget[0].RenderTargetWriteMask=D3D11_COLOR_WRITE_ENABLE_ALL;
     D3D11_DEPTH_STENCIL_DESC depth{};
+    Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
     if(FAILED(d->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,&state.vs))||
        FAILED(d->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&state.ps))||
        FAILED(d->CreateInputLayout(elements,2,vs->GetBufferPointer(),vs->GetBufferSize(),&state.layout))||

@@ -46,29 +46,51 @@ float Pressure(int2 q) { return pressureIn.Load(int3(clamp(q, int2(0, 0), Cells(
 // outward instead of being cancelled at once.
 bool Wall(int2 q) { return bodyInfo.w > .5 && wallIn.Load(int3(clamp(q, int2(0, 0), Cells() - 1), 0)) > .5; }
 float PressureBy(int2 q, float here) { return Wall(q) ? here : Pressure(q); }
-float Hash(float2 p) { p = frac(p * float2(.1031, .1030)); p += dot(p, p.yx + 33.33); return frac((p.x + p.y) * p.x); }
+// 4-lane SIMD ValueNoise matching scalar Hash(p) in exact FMA order (`px*(py+33.33)` then `mad py*(px+33.33)`).
 float ValueNoise(float2 p) {
     float2 a = floor(p), f = frac(p); f = f * f * (3 - 2 * f);
-    return lerp(lerp(Hash(a), Hash(a + float2(1, 0)), f.x), lerp(Hash(a + float2(0, 1)), Hash(a + 1), f.x), f.y);
+    float4 p01 = frac((a.xyxy + float4(0, 0, 1, 1)) * float4(.1031, .1030, .1031, .1030));
+    float4 q01 = p01 + 33.33;
+    float4 px = p01.xzxz, py = p01.yyww;
+    float4 d = py * q01.xzxz + px * q01.yyww;
+    px += d; py += d;
+    float4 h = frac((px + py) * px);
+    float2 b = lerp(h.xz, h.yw, f.x);
+    return lerp(b.x, b.y, f.y);
 }
 
 // THE FOG AT REST. Fog is a quantity the flow carries, so this pattern is what you see move. Relief is
 // fine unevenness everywhere (it curls and streaks into marbling as air moves through it); Coverage
 // below 1 also breaks the fog into patches a few bodies wide (about 150 units), so several are in view
 // at once. Everything fills back toward this over the Refill time. It drifts with the wind.
-float RestFog(float2 world, float coverage) {
-    float2 p = (world - restInfo.xy) * .0068;
+static const float4 kRestOctA[5] = {
+    float4(.0068, 0.0, .011, -.007),
+    float4(.0068 * 2.3, 5.1, -.013, -.009),
+    float4(.0068 * 5.3, 9.7, .017, -.021),
+    float4(.0068 * 3.1, 21.3, -.02, .015),
+    float4(.0068 * 7.7, 3.3, -.03, -.025),
+};
+static const float kRestOctW[5] = { .55, .3, .15, .6, .4 };
+float2 RestFogTerms(float2 world, bool needPatch) {
+    float2 p = world - restInfo.xy;
     float t = windInfo.w;
-    float mask = 1;
-    if (coverage < .999) {
-        float n = ValueNoise(p + t * float2(.011, -.007)) * .55 + ValueNoise(p * 2.3 + 5.1 - t * float2(.013, .009)) * .3 +
-                  ValueNoise(p * 5.3 + 9.7 + t * float2(.017, -.021)) * .15;
-        n = saturate((n - .5) * 2.6 + .5);
-        float threshold = 1 - coverage;
-        mask = smoothstep(threshold - .2, threshold + .2, n);
+    float n = 0, relief = 0;
+    int startOct = needPatch ? 0 : 3;
+    [loop] for (int oi = startOct; oi < 5; ++oi) {
+        float4 a = kRestOctA[oi];
+        float v = ValueNoise(p * a.x + a.y + t * a.zw) * kRestOctW[oi];
+        if (oi < 3) n += v; else relief += v;
     }
-    float relief = ValueNoise(p * 3.1 + 21.3 + t * float2(-.02, .015)) * .6 + ValueNoise(p * 7.7 + 3.3 - t * float2(.03, .025)) * .4;
-    return mask * (.7 + .6 * relief);
+    return float2(saturate((n - .5) * 2.6 + .5), .7 + .6 * relief);
+}
+float RestFogMask(float n, float coverage) {
+    float threshold = 1 - coverage;
+    return smoothstep(threshold - .2, threshold + .2, n);
+}
+float RestFog(float2 world, float coverage) {
+    bool needPatch = coverage < .999;
+    float2 terms = RestFogTerms(world, needPatch);
+    return (needPatch ? RestFogMask(terms.x, coverage) : 1) * terms.y;
 }
 [numthreads(8, 8, 1)] void Init(uint3 id : SV_DispatchThreadID) {
     int2 q = int2(id.xy);
@@ -82,12 +104,21 @@ float RestFog(float2 world, float coverage) {
     if (Outside(q)) return;
     float2 world = gridInfo.xy + (float2(q) + .5) * stepInfo.y;
     float4 s = stateIn.Load(int3(q, 0));
-    stateOut[q] = float4(s.xy, clamp(s.z + RestFog(world, restInfo.z) - RestFog(world, restInfo.w), 0, 1.3), 0);
+    bool needNew = restInfo.z < .999, needOld = restInfo.w < .999;
+    float2 terms = RestFogTerms(world, needNew || needOld);
+    float mNew = needNew ? RestFogMask(terms.x, restInfo.z) : 1;
+    float mOld = needOld ? RestFogMask(terms.x, restInfo.w) : 1;
+    stateOut[q] = float4(s.xy, clamp(s.z + (mNew - mOld) * terms.y, 0, 1.3), 0);
 }
+static const float2 kCurlOffset[3] = { float2(0, 0), float2(0, .5), float2(.5, 0) };
 // Divergence-free noise: the curl of a smooth field.
 float2 CurlNoise(float2 p) {
-    float e = .5, n0 = ValueNoise(p);
-    return float2(ValueNoise(p + float2(0, e)) - n0, -(ValueNoise(p + float2(e, 0)) - n0)) / e;
+    float n0 = 0, ny = 0, nx = 0;
+    [loop] for (int ci = 0; ci < 3; ++ci) {
+        float v = ValueNoise(p + kCurlOffset[ci]);
+        if (ci == 0) n0 = v; else if (ci == 1) ny = v; else nx = v;
+    }
+    return float2(ny - n0, -(nx - n0)) * 2;
 }
 // Catmull-Rom over 4 x 4 texels, kept within the middle four so it cannot overshoot. A bilinear lookup
 // blurs the field a little every step, and at this grid size that erased the streaks within a second.
@@ -95,14 +126,27 @@ float CatmullFog(float2 pos) {
     float2 f = pos - .5;
     int2 b = int2(floor(f));
     float2 t = f - float2(b);
-    float2 w[4] = {t * (-.5 + t * (1 - .5 * t)), 1 + t * t * (-2.5 + 1.5 * t), t * (.5 + t * (2 - 1.5 * t)), t * t * (-.5 + .5 * t)};
-    float sum = 0, lo = 1e9, hi = -1e9;
-    [unroll] for (int y = 0; y < 4; ++y) [unroll] for (int x = 0; x < 4; ++x) {
-        float v = State(b + int2(x - 1, y - 1)).z;
-        sum += v * w[x].x * w[y].y;
-        if (x == 1 || x == 2) if (y == 1 || y == 2) { lo = min(lo, v); hi = max(hi, v); }
-    }
-    return clamp(sum, lo, hi);
+    float2 t2 = t * t;
+    float2 w0 = t * (-.5 + t * (1 - .5 * t));
+    float2 w1 = 1 + t2 * (-2.5 + 1.5 * t);
+    float2 w2 = t * (.5 + t * (2 - 1.5 * t));
+    float2 w3 = t2 * (-.5 + .5 * t);
+    float4 wx = float4(w0.x, w1.x, w2.x, w3.x);
+    float4 wy = float4(w0.y, w1.y, w2.y, w3.y);
+    float2 inv = 1 / float2(Cells());
+    float4 q00 = stateIn.GatherBlue(linearClamp, float2(b) * inv);
+    float4 q10 = stateIn.GatherBlue(linearClamp, float2(b + int2(2, 0)) * inv);
+    float4 q01 = stateIn.GatherBlue(linearClamp, float2(b + int2(0, 2)) * inv);
+    float4 q11 = stateIn.GatherBlue(linearClamp, float2(b + int2(2, 2)) * inv);
+    float4 mid = float4(q00.y, q10.x, q01.z, q11.w);
+    float lo = min(min(mid.x, mid.y), min(mid.z, mid.w));
+    float hi = max(max(mid.x, mid.y), max(mid.z, mid.w));
+    float4 rows = float4(
+        dot(float4(q00.w, q00.z, q10.w, q10.z), wx),
+        dot(float4(q00.x, q00.y, q10.x, q10.y), wx),
+        dot(float4(q01.w, q01.z, q11.w, q11.z), wx),
+        dot(float4(q01.x, q01.y, q11.x, q11.y), wx));
+    return clamp(dot(rows, wy), lo, hi);
 }
 
 )HLSL" R"HLSL(
@@ -135,14 +179,27 @@ float CatmullFog(float2 pos) {
         v += stepInfo.w * h * float2(n.y * w, -n.x * w) * dt;
     }
     float2 world = gridInfo.xy + (float2(q) + .5) * h;
-    // Stir: slow eddies at two sizes, so the fog keeps moving and marbling with nobody near it.
-    if (windInfo.z > 0)
-        v += (CurlNoise(world * .004 + windInfo.w * float2(.021, -.017)) +
-              CurlNoise(world * .011 + 7.3 - windInfo.w * float2(.03, .02)) * .6) * windInfo.z * dt;
-    // Turbulence where the air moves, in step with how fast: a wake breaks into wisps, still fog lies calm.
+    // Stir (slow eddies at two sizes) + turbulence where the air moves, sharing one CurlNoise loop.
+    static const float4 kFogCurlA[4] = {
+        float4(.004, 0, .021, -.017),
+        float4(.011, 7.3, -.03, -.02),
+        float4(.03, 0, .9, -.7),
+        float4(.085, 3.1, -1.3, -1.1),
+    };
+    static const float kFogCurlW[4] = { 1.0, .6, 2.5, 1.5 };
+    float2 stir = 0;
+    int octStart = windInfo.z > 0 ? 0 : 2;
+    [loop] for (int oct = octStart; oct < 4; ++oct) {
+        if (oct == 2) {
+            if (windInfo.z > 0) v += stir * windInfo.z * dt;
+            stir = 0;
+            if (length(v) <= .5) break;
+        }
+        float4 a = kFogCurlA[oct];
+        stir += CurlNoise(world * a.x + a.y + windInfo.w * a.zw) * kFogCurlW[oct];
+    }
     float speed = length(v);
-    if (speed > .5)
-        v += (CurlNoise(world * .03 + windInfo.w * float2(.9, -.7)) * 2.5 + CurlNoise(world * .085 + 3.1 - windInfo.w * float2(1.3, 1.1)) * 1.5) * speed * dt;
+    if (speed > .5) v += stir * speed * dt;
     int count = (int)bodyInfo.x;
     [loop] for (int i = 0; i < count; ++i) {
         float2 rel = world - bodies[i].xy;
@@ -168,12 +225,12 @@ float CatmullFog(float2 pos) {
     // Explosions blow the fog away, fires burn it off and smokes displace it: so flames and clouds stand
     // in clear air instead of behind fog drawn over them.
     int blastCount = (int)bodyInfo.z;
-    [loop] for (int i = 0; i < blastCount; ++i) {
-        float2 rel = world - blasts[i].xy;
-        float r = blasts[i].z, d = length(rel);
+    [loop] for (int bi = 0; bi < blastCount; ++bi) {
+        float2 rel = world - blasts[bi].xy;
+        float r = blasts[bi].z, d = length(rel);
         if (d >= r) continue;
         float k = 1 - smoothstep(r * .35, r, d);
-        v += (rel / max(d, 1)) * blasts[i].w * k * saturate(14 * dt);
+        v += (rel / max(d, 1)) * blasts[bi].w * k * saturate(14 * dt);
         fog -= fog * saturate(k * dt * 9);
     }
     stateOut[q] = float4(v, max(fog, 0), 0);
@@ -214,8 +271,9 @@ float CatmullFog(float2 pos) {
 // clamped even row plus the final boundary row; SmoothY finishes vertically into the smooth target.
 [numthreads(8, 8, 1)] void SmoothX(uint3 id : SV_DispatchThreadID) {
     int2 cells = Cells();
+    uint2 ucells = uint2(cells);
     int2 q = int2(id.xy);
-    if (q.x >= (cells.x + 3) / 4 || q.y > cells.y / 2) return;
+    if (id.x >= ((ucells.x + 3u) >> 2) || id.y > (ucells.y >> 1)) return;
     int cx = q.x * 4 + 2;
     int cy = min(q.y * 2, cells.y - 1);
     float sum = State(int2(cx - 4, cy)).z + 2 * State(int2(cx - 2, cy)).z + 3 * State(int2(cx, cy)).z +
@@ -224,9 +282,10 @@ float CatmullFog(float2 pos) {
 }
 [numthreads(8, 8, 1)] void SmoothY(uint3 id : SV_DispatchThreadID) {
     int2 cells = Cells();
+    uint2 ucells = uint2(cells);
     int2 q = int2(id.xy);
-    if (any(q >= (cells + 3) / 4)) return;
-    int maxRow = cells.y / 2;
+    if (any(id.xy >= ((ucells + 3u) >> 2))) return;
+    int maxRow = int(ucells.y >> 1);
     int cy = q.y * 2 + 1;
     float sum = scalarIn.Load(int3(q.x, clamp(cy - 2, 0, maxRow), 0)) +
                 2 * scalarIn.Load(int3(q.x, clamp(cy - 1, 0, maxRow), 0)) +
@@ -275,8 +334,8 @@ float CatmullFog(float2 pos) {
     scalarOut.GetDimensions(cw, ch);
     float2 centre = (id.xy + .5) * float2(w, h) / float2(cw, ch);
     float reach = h / 7., sum = 0, weight = 0;
-    for (int y = -5; y <= 5; ++y)
-        for (int x = -5; x <= 5; ++x) {
+    [loop] for (int y = -5; y <= 5; ++y)
+        [loop] for (int x = -5; x <= 5; ++x) {
             float2 o = float2(x, y) / 5;
             int2 q = clamp(int2(centre + o * reach), int2(0, 0), int2(w, h) - 1);
             float k = saturate((1 - length(o)) * 2);
@@ -295,51 +354,50 @@ float CatmullFog(float2 pos) {
                     PressureBy(q - int2(0, 1), here) - Scalar(q)) * .25;
 }
 
-// Two exact Jacobi relaxations per dispatch using 12x12 pressure/wall + 10x10 divergence/mid LDS tiles.
-groupshared float sFogP0[12][12];
-groupshared uint sFogWall[12][12];
-groupshared float sFogDiv[10][10];
-groupshared float sFogP1[10][10];
+// Two exact Jacobi relaxations per dispatch using packed 12x12 (pressure, wall) + 10x10 (mid, div) LDS tiles.
+groupshared float2 sFog0[144];
+groupshared float2 sFog1[100];
 [numthreads(8, 8, 1)] void Jacobi2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     int2 base = int2(gid.xy) * 8;
     int2 cells = Cells();
+    int2 maxCell = cells - 1;
     uint flat = gtid.y * 8 + gtid.x;
-    for (uint k = flat; k < 144; k += 64) {
+    [loop] for (uint k = flat; k < 144; k += 64) {
         int tx = int(k % 12), ty = int(k / 12);
-        int2 c = clamp(base + int2(tx - 2, ty - 2), int2(0, 0), cells - 1);
-        sFogP0[ty][tx] = pressureIn.Load(int3(c, 0));
-        sFogWall[ty][tx] = (bodyInfo.w > .5 && wallIn.Load(int3(c, 0)) > .5) ? 1u : 0u;
+        int2 c = clamp(base + int2(tx - 2, ty - 2), int2(0, 0), maxCell);
+        sFog0[k] = float2(pressureIn.Load(int3(c, 0)), (bodyInfo.w > .5 && wallIn.Load(int3(c, 0)) > .5) ? 1.0 : 0.0);
     }
     GroupMemoryBarrierWithGroupSync();
-    for (uint k = flat; k < 100; k += 64) {
-        int ux = int(k % 10), uy = int(k / 10);
+    [loop] for (uint k2 = flat; k2 < 100; k2 += 64) {
+        int ux = int(k2 % 10), uy = int(k2 / 10);
         int2 u = base + int2(ux - 1, uy - 1);
-        if (u.x >= 0 && u.y >= 0 && u.x < cells.x && u.y < cells.y) {
-            int tx = ux + 1, ty = uy + 1;
-            float here = sFogP0[ty][tx];
-            float pR = sFogWall[ty][tx + 1] ? here : sFogP0[ty][tx + 1];
-            float pL = sFogWall[ty][tx - 1] ? here : sFogP0[ty][tx - 1];
-            float pU = sFogWall[ty + 1][tx] ? here : sFogP0[ty + 1][tx];
-            float pD = sFogWall[ty - 1][tx] ? here : sFogP0[ty - 1][tx];
+        if (all(u >= 0) && all(u < cells)) {
+            uint idx = uint((uy + 1) * 12 + (ux + 1));
+            float here = sFog0[idx].x;
+            float2 sR = sFog0[idx + 1], sL = sFog0[idx - 1], sU = sFog0[idx + 12], sD = sFog0[idx - 12];
+            float pR = sR.y > .5 ? here : sR.x;
+            float pL = sL.y > .5 ? here : sL.x;
+            float pU = sU.y > .5 ? here : sU.x;
+            float pD = sD.y > .5 ? here : sD.x;
             float div = scalarIn.Load(int3(u, 0));
-            sFogDiv[uy][ux] = div;
-            sFogP1[uy][ux] = (pR + pL + pU + pD - div) * .25;
+            sFog1[k2] = float2((pR + pL + pU + pD - div) * .25, div);
         }
     }
     GroupMemoryBarrierWithGroupSync();
     int2 q = base + int2(gtid.xy);
     if (any(q >= cells)) return;
     int ux = int(gtid.x) + 1, uy = int(gtid.y) + 1;
-    float here = sFogP1[uy][ux];
-    int2 cR = clamp(q + int2(1, 0), int2(0, 0), cells - 1) - base + 1;
-    int2 cL = clamp(q - int2(1, 0), int2(0, 0), cells - 1) - base + 1;
-    int2 cU = clamp(q + int2(0, 1), int2(0, 0), cells - 1) - base + 1;
-    int2 cD = clamp(q - int2(0, 1), int2(0, 0), cells - 1) - base + 1;
-    float pR = sFogWall[cR.y + 1][cR.x + 1] ? here : sFogP1[cR.y][cR.x];
-    float pL = sFogWall[cL.y + 1][cL.x + 1] ? here : sFogP1[cL.y][cL.x];
-    float pU = sFogWall[cU.y + 1][cU.x + 1] ? here : sFogP1[cU.y][cU.x];
-    float pD = sFogWall[cD.y + 1][cD.x + 1] ? here : sFogP1[cD.y][cD.x];
-    scalarOut[q] = (pR + pL + pU + pD - sFogDiv[uy][ux]) * .25;
+    float2 cur = sFog1[uy * 10 + ux];
+    float here = cur.x;
+    int xR = q.x + 1 < cells.x ? ux + 1 : ux;
+    int xL = q.x > 0 ? ux - 1 : ux;
+    int yU = q.y + 1 < cells.y ? uy + 1 : uy;
+    int yD = q.y > 0 ? uy - 1 : uy;
+    float pR = sFog0[(uy + 1) * 12 + (xR + 1)].y > .5 ? here : sFog1[uy * 10 + xR].x;
+    float pL = sFog0[(uy + 1) * 12 + (xL + 1)].y > .5 ? here : sFog1[uy * 10 + xL].x;
+    float pU = sFog0[(yU + 1) * 12 + (ux + 1)].y > .5 ? here : sFog1[yU * 10 + ux].x;
+    float pD = sFog0[(yD + 1) * 12 + (ux + 1)].y > .5 ? here : sFog1[yD * 10 + ux].x;
+    scalarOut[q] = (pR + pL + pU + pD - cur.y) * .25;
 }
 
 // Subtract the pressure gradient: the flow goes around and past instead of piling up.
@@ -386,13 +444,13 @@ float4 OverlayPS(OverlayVertex i) : SV_Target {
     // Sizes are in screen pixels, so markers stay readable at any zoom.
     float unit = abs(ddx(world.x));
     int count = (int)bodyInfo.x;
-    for (int b = 0; b < count; ++b) {
+    [loop] for (int b = 0; b < count; ++b) {
         float d = length(world - bodies[b].xy);
         color = lerp(color, float3(1, .55, .1), 1 - smoothstep(unit * 2.5, unit * 3.5, d));
     }
     int blastCount = (int)bodyInfo.z;
-    for (int b = 0; b < blastCount; ++b) {
-        float d = length(world - blasts[b].xy);
+    [loop] for (int j = 0; j < blastCount; ++j) {
+        float d = length(world - blasts[j].xy);
         color = lerp(color, float3(1, .15, .1), 1 - smoothstep(unit * 2.5, unit * 3.5, d));
     }
     float2 toCamera = world - cameraInfo.xy;

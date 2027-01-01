@@ -50,6 +50,38 @@ bool IsEffect(const std::string& model) {
 	return tail == ".vpcf";
 }
 
+namespace {
+
+bool ContainsI(const std::string& hay, const char* needle) {
+	if (!needle || !*needle) return true;
+	const size_t nlen = std::strlen(needle);
+	if (nlen > hay.size()) return false;
+	const size_t limit = hay.size() - nlen;
+	for (size_t i = 0; i <= limit; ++i) {
+		size_t j = 0;
+		while (j < nlen && std::tolower((unsigned char)hay[i + j]) == std::tolower((unsigned char)needle[j])) ++j;
+		if (j == nlen) return true;
+	}
+	return false;
+}
+
+bool IsRiggedObj(const SO& m, int id) {
+	const SO::Rig* r = m.FindRig(id);
+	return r && (r->attached || r->animated);
+}
+
+void SafeRemoveOne(PanelCtx& c, const SO& m, const Item& it) {
+	if (it.locked) return;
+	if (!it.prop && IsRiggedObj(m, it.id)) {
+		Confirm(TF("Remove {0}", 1), TN(1, "This removes {0} object from the scene.", "This removes {0} objects from the scene."), T("Remove"),
+			[it](PanelCtx& cc) { RemoveAll(cc, { it }); });
+		return;
+	}
+	RemoveAll(c, { it });
+}
+
+} // namespace
+
 State& St() {
 	static State s;
 	return s;
@@ -317,8 +349,22 @@ void EndIsolate(PanelCtx& c, const std::vector<Item>& items) {
 void SyncSelection(const SO& m, const std::vector<Item>& items) {
 	State& s = St();
 	const int ps = m.selectedProp, es = m.selectedEnv;
-	if (ps != s.lastProp) { s.lastProp = ps; if (ps) { s.sel = "p" + std::to_string(ps); s.multi.clear(); } }
-	if (es != s.lastEnv) { s.lastEnv = es; if (es) { s.sel = "e" + std::to_string(es); s.multi.clear(); } }
+	// Only clear multi-selection when the backend selection changed from outside the outliner (e.g. viewport pick),
+	// not when the backend echoes back an item the user just Ctrl/Shift-clicked in the outliner.
+	if (ps != s.lastProp) {
+		s.lastProp = ps;
+		if (ps) {
+			const std::string key = "p" + std::to_string(ps);
+			if (s.sel != key) { s.sel = key; s.multi.clear(); }
+		}
+	}
+	if (es != s.lastEnv) {
+		s.lastEnv = es;
+		if (es) {
+			const std::string key = "e" + std::to_string(es);
+			if (s.sel != key) { s.sel = key; s.multi.clear(); }
+		}
+	}
 	if (!s.sel.empty() && !IsGroupKey(s.sel) && !FindItem(items, s.sel)) s.sel.clear();
 	if (IsGroupKey(s.sel) && Members(items, GroupOf(s.sel)).empty()) s.sel.clear();
 	if (!s.isolate.empty() && Members(items, s.isolate).empty()) { s.isolate.clear(); s.memo.clear(); s.memoValid = false; }
@@ -407,12 +453,10 @@ void OpenItemMenu(PanelCtx& c, const std::vector<Item>& items, const Item& it0, 
 	mb.Sep();
 	mb.Add(it.visible ? T("Hide") : T("Show"), [it](PanelCtx& cc) { SetFlag(cc, it, "visible", !it.visible); });
 	mb.Add(it.locked ? T("Unlock") : T("Lock"), [it](PanelCtx& cc) { SetFlag(cc, it, "locked", !it.locked); });
-	mb.Sep();
-	mb.Add(T("Remove"), [it](PanelCtx& cc) {
-		if (it.prop) Props(cc, "remove %d", it.id); else Env(cc, "remove %d", it.id);
-		St().multi.erase(it.key);
-		if (St().sel == it.key) St().sel.clear();
-	}, "Del", true);
+	if (!it.locked) {
+		mb.Sep();
+		mb.Add(T("Remove"), [it](PanelCtx& cc) { SafeRemoveOne(cc, cc.m.sceneObjects, it); }, "Del", true);
+	}
 	mb.Open(at);
 }
 
@@ -528,9 +572,7 @@ void Keys(PanelCtx& c) {
 	const Item* it = FindItem(items, s.sel);
 	if (!it) return;
 	if (del) {
-		if (it->prop) Props(c, "remove %d", it->id); else Env(c, "remove %d", it->id);
-		s.multi.erase(it->key);
-		s.sel.clear();
+		SafeRemoveOne(c, m, *it);
 	} else if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D, false)) {
 		if (it->prop) Props(c, "duplicate %d", it->id); else Env(c, "duplicate %d", it->id);
 	} else if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_C, false)) {
@@ -608,12 +650,12 @@ RowHit TreeRow(const char* id, const Rect& r, const RowSpec& o) {
 	else DrawIcon(dl, KindIcon(o.kind), ImVec2(tx + S(7.0f), r.Center().y), S(14.0f), Fade(KindColor(o.kind), alpha), 1.8f);
 	tx += S(22.0f);
 	const FontRole role = o.group ? FontRole::BodyBold : FontRole::Body;
-	const float countW = o.count.empty() ? 0.0f : TextSize(FontRole::Small, o.count.c_str()).x + S(8.0f);
+	const float countW = o.count.empty() ? 0.0f : TextSize(FontRole::NumSmall, o.count.c_str()).x + S(8.0f);
 	char buf[256];
 	const char* shown = Ellipsize(role, o.name.c_str(), std::max(S(20.0f), name.max.x - tx - countW - S(4.0f)), buf, sizeof(buf));
 	TextIn(dl, role, Rect(tx, r.min.y, name.max.x, r.max.y), Fade(o.selected ? Acc().base : Ink::Strong, alpha), shown, 0.0f);
 	if (!o.count.empty())
-		TextIn(dl, FontRole::Small, Rect(tx + TextSize(role, shown).x + S(8.0f), r.min.y, name.max.x, r.max.y), Ink::Muted, o.count.c_str(), 0.0f);
+		TextIn(dl, FontRole::NumSmall, Rect(tx + TextSize(role, shown).x + S(8.0f), r.min.y, name.max.x, r.max.y), Ink::Muted, o.count.c_str(), 0.0f);
 	float cx = r.max.x - cells;
 	if (IconCell("eye", Rect(cx, r.min.y, cx + S(kCellW), r.max.y), o.visible ? Icon::Eye : Icon::EyeOff, o.visible ? Ink::Muted : Ink::Strong,
 			o.visible ? T("Hide in the view") : T("Show in the view")))
@@ -660,16 +702,22 @@ void OutlinerPage(PanelCtx& c, Column& col) {
 	const std::vector<Item> items = Items(m);
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 
-	static const char* const kFilters[] = { TX("All"), TX("CS2 assets"), TX("Lights"), TX("Your meshes") };
-	const char* filters[4];
-	for (int i = 0; i < 4; ++i) filters[i] = T(kFilters[i]);
-	{
+	if (!items.empty()) {
+		SearchField("olsearch", col.Row(Metric::SegH + 2.0f), s.outlinerQuery, (int)sizeof(s.outlinerQuery), T("Search"), nullptr);
+		static const char* const kFilters[] = { TX("All"), TX("CS2 assets"), TX("Lights"), TX("Your meshes"), TX("Cameras") };
+		const char* filters[5];
+		for (int i = 0; i < 5; ++i) filters[i] = T(kFilters[i]);
 		const Rect r = col.Row(Metric::SegH);
-		int f = s.filter;
-		if (Segmented("filter", r, filters, 4, f)) s.filter = f;
+		int f = std::clamp(s.filter, 0, 4);
+		if (Segmented("filter", r, filters, 5, f)) s.filter = f;
 	}
-	static const char* const kFilterKind[] = { "", "asset", "light", "mesh" };
-	auto match = [&](const Item& i) { return s.filter == 0 || i.kind == kFilterKind[s.filter]; };
+	static const char* const kFilterKind[] = { "", "asset", "light", "mesh", "camera" };
+	const bool filtered = s.filter != 0 || s.outlinerQuery[0] != '\0';
+	auto match = [&](const Item& i) {
+		if (s.filter != 0 && i.kind != kFilterKind[std::clamp(s.filter, 0, 4)]) return false;
+		if (s.outlinerQuery[0] != '\0' && !ContainsI(i.name, s.outlinerQuery) && !ContainsI(i.group, s.outlinerQuery)) return false;
+		return true;
+	};
 
 	if (!s.isolate.empty()) {
 		const Rect r = col.Row(Surf().controlH + 8.0f);
@@ -686,6 +734,10 @@ void OutlinerPage(PanelCtx& c, Column& col) {
 
 	if (items.empty()) {
 		Note(col, T("Nothing placed yet. Add CS2 assets on Assets & Lights, or a light above."));
+		const char* acts[2] = { T("Library"), T("+ Add") };
+		const int hit = ButtonRow(col, "emptyacts", acts, 2);
+		if (hit == 0) s.page = 1;
+		else if (hit == 1) OpenAddMenu(c, ImGui::GetIO().MousePos);
 	} else {
 		// The rows, groups first (sorted, case-insensitive), then the loose items.
 		std::vector<std::string> groups;
@@ -710,18 +762,19 @@ void OutlinerPage(PanelCtx& c, Column& col) {
 			std::vector<const Item*> shown;
 			for (const Item& i : items)
 				if (i.group == g && match(i)) shown.push_back(&i);
-			if (s.filter != 0 && shown.empty()) continue;
+			if (filtered && shown.empty()) continue;
 			bool anyVisible = false, allRender = true, allLocked = true;
 			for (const Item& i : members) { anyVisible |= i.visible; allRender &= i.render; allLocked &= i.locked; }
-			// A big group (a painted patch) starts closed.
+			// A big group (a painted patch) starts closed; active search auto-expands matching groups.
 			if (!s.open.count(g)) s.open[g] = members.size() <= 8;
+			const bool groupOpen = s.outlinerQuery[0] != '\0' ? true : s.open[g];
 			Line gl;
-			gl.spec.group = true; gl.spec.open = s.open[g]; gl.spec.name = g; gl.spec.count = std::to_string(members.size());
+			gl.spec.group = true; gl.spec.open = groupOpen; gl.spec.name = g; gl.spec.count = std::to_string(members.size());
 			gl.spec.selected = s.sel == "g:" + g; gl.spec.dim = !anyVisible;
 			gl.spec.visible = anyVisible; gl.spec.render = allRender; gl.spec.locked = allLocked;
 			gl.item = nullptr; gl.group = g;
 			lines.push_back(gl);
-			if (s.open[g])
+			if (groupOpen)
 				for (const Item* i : shown) {
 					Line il;
 					il.spec.key = i->key; il.spec.child = true; il.spec.name = i->name; il.spec.kind = i->kind;
@@ -744,12 +797,19 @@ void OutlinerPage(PanelCtx& c, Column& col) {
 		for (const Line& l : lines)
 			if (l.item) s.order.push_back(l.item->key);
 
+		if (lines.empty()) {
+			if (EmptyState("olzero", col, Icon::Search, T("No matches"), nullptr,
+					s.outlinerQuery[0] ? T("Clear search") : T("Show all"), ButtonKind::Plain)) {
+				s.outlinerQuery[0] = '\0';
+				s.filter = 0;
+			}
+		} else {
 		// The box: a NAME header, ten rows at most, the rest scrolls inside it.
 		const bool hasLight = std::any_of(items.begin(), items.end(), [](const Item& i) { return i.kind == "light"; });
 		const float listH = kRowH * (float)std::min<size_t>(std::max<size_t>(lines.size(), 1), 10);
 		const Rect box = col.Take(kRowH + listH + (hasLight ? 30.0f : 0.0f) + 2.0f);
-		dl->AddRectFilled(box.min, box.max, Surf().field, S(4.0f));
-		dl->AddRect(box.min, box.max, Surf().fieldLine, S(4.0f));
+		SurfaceBox(dl, box, S(Surf().cardRadius), Surf().well);
+		dl->AddRect(box.min, box.max, Surf().lineFaint, S(Surf().cardRadius));
 		const Rect head(box.min.x, box.min.y, box.max.x, box.min.y + S(kRowH));
 		Caption(dl, ImVec2(head.min.x + S(12.0f), head.Center().y - S(6.0f)), Ink::Muted, T("NAME"));
 		{
@@ -803,23 +863,25 @@ void OutlinerPage(PanelCtx& c, Column& col) {
 		}
 		EndScroll("olrows", area, S(kRowH) * (float)lines.size());
 
-		// Lights draw with the Environment lighting: one line, and the way to it.
+		// Lights draw with Ray Tracing (or legacy Environment lighting): one line, and the way to it.
 		if (hasLight) {
 			const Rect lit(box.min.x, area.max.y, box.max.x, box.max.y);
 			dl->AddLine(ImVec2(lit.min.x, lit.min.y), ImVec2(lit.max.x, lit.min.y), Surf().lineFaint, 1.0f);
-			dl->AddCircleFilled(ImVec2(lit.min.x + S(15.0f), lit.Center().y), S(3.5f), m.lit ? Tone::Environment : kKindGroup);
-			const char* link = T("Lighting \xE2\x80\xBA");
+			const bool litActive = m.lit || c.m.look.rt.Active();
+			dl->AddCircleFilled(ImVec2(lit.min.x + S(15.0f), lit.Center().y), S(3.5f), litActive ? Tone::Environment : kKindGroup);
+			const char* link = T("Ray Tracing \xE2\x80\xBA");
 			const float lw = TextSize(FontRole::BodyBold, link).x;
 			TextIn(dl, FontRole::Small, Rect(lit.min.x + S(26.0f), lit.min.y, lit.max.x - lw - S(16.0f), lit.max.y), Ink::Faint,
-				m.lit ? T("Lights draw with Environment lighting") : T("Lights need Environment lighting (off now)"), 0.0f);
+				litActive ? T("Lights draw with Ray Tracing") : T("Lights need Ray Tracing (off now)"), 0.0f);
 			const Rect lr(lit.max.x - lw - S(12.0f), lit.min.y, lit.max.x - S(8.0f), lit.max.y);
 			const ImGuiID lid = ImGui::GetID("litlink");
 			ImGui::ItemAdd(ImRect(lr.min, lr.max), lid);
 			bool hov = false, held = false;
-			if (ImGui::ButtonBehavior(ImRect(lr.min, lr.max), lid, &hov, &held)) OpenLookCard(c, LookCard::Lighting);
+			if (ImGui::ButtonBehavior(ImRect(lr.min, lr.max), lid, &hov, &held)) OpenLookCard(c, LookCard::RayTracing);
 			TextIn(dl, FontRole::BodyBold, lr, hov ? Ink::Strong : Edge::View, link, 1.0f);
 		}
 		col.Gap(Metric::RowGap);
+		}
 	}
 
 	// Under the tree: group the selection, and Undo (the same history as Ctrl+Z).
@@ -828,7 +890,7 @@ void OutlinerPage(PanelCtx& c, Column& col) {
 		const bool canGroup = !picked.empty() && !(picked.size() == 1 && !picked[0].group.empty());
 		const char* labels[2] = { T("New group from selection"), T("Undo") };
 		const bool en[2] = { canGroup, true };
-		const char* tips[2] = { T("Shift / Ctrl-click to pick several"), nullptr };
+		const char* tips[2] = { T("Shift / Ctrl-click to pick several"), T("Undo") };
 		const int hit = ButtonRow(col, "under", labels, 2, nullptr, en, tips);
 		if (hit == 0) {
 			const std::string name = NewGroupName(items);
@@ -875,16 +937,21 @@ void AssetCard(PanelCtx& c, Column& col, const SO::Prop& p) {
 	}
 	if (Slider(c, col, "turn", T("Turn"), p.ang[1], -180.0f, 180.0f, 0, CfgCam::kDegree, nullptr, true, v)) Props(c, "set %d yaw %.0f", p.id, v);
 	if (!fx) {
+		if (Slider(c, col, "pitch", T("Pitch"), p.ang[0], -180.0f, 180.0f, 0, CfgCam::kDegree, nullptr, true, v)) Props(c, "set %d pitch %.0f", p.id, v);
+		if (Slider(c, col, "roll", T("Roll"), p.ang[2], -180.0f, 180.0f, 0, CfgCam::kDegree, nullptr, true, v)) Props(c, "set %d roll %.0f", p.id, v);
 		bool solid = p.solid;
 		if (SwitchRow("solid", col, T("Solid"), solid, p.solid ? T("On") : T("Off"))) Props(c, "set %d solid %s", p.id, p.solid ? "0" : "1");
 		Tooltip(T("In a private match, you and the bots collide with it and can stand on it."));
 		const std::string tilt = std::to_string((int)std::lround(p.ang[0])) + CfgCam::kDegree;
 		const std::string roll = std::to_string((int)std::lround(p.ang[2])) + CfgCam::kDegree;
-		Note(col, TF("Tilt {0}   Roll {1}   \xC2\xB7   drag the rings in the view", tilt.c_str(), roll.c_str()));
+		const std::string uprightTip = TF("Tilt {0}   Roll {1}   \xC2\xB7   drag the rings in the view", tilt.c_str(), roll.c_str());
 		const bool upright = std::fabs(p.ang[0]) < 0.5f && std::fabs(p.ang[2]) < 0.5f;
 		const char* labels[3] = { T("Drop to floor"), T("To crosshair"), T("Stand upright") };
 		const bool en[3] = { true, true, !upright };
-		const int hit = ButtonRow(col, "acts", labels, 3, nullptr, en);
+		const char* tips[3] = {
+			T("Drag it to move it over the ground   \xC2\xB7   an arrow for one axis   \xC2\xB7   a ring to turn   \xC2\xB7   right-click: its menu   \xC2\xB7   hold right-click: look around"),
+			nullptr, uprightTip.c_str() };
+		const int hit = ButtonRow(col, "acts", labels, 3, nullptr, en, tips);
 		if (hit == 0) Props(c, "floor %d", p.id);
 		else if (hit == 1) Props(c, "here %d", p.id);
 		else if (hit == 2) { Props(c, "set %d pitch 0", p.id); Props(c, "set %d roll 0", p.id); }
@@ -951,12 +1018,20 @@ void TurnRows(PanelCtx& c, Column& col, const SO::EnvObject& o) {
 
 void ObjectActions(PanelCtx& c, Column& col, const SO::EnvObject& o) {
 	const SO& m = c.m.sceneObjects;
-	const char* labels[3] = { m.editing ? T("Done moving") : T("Edit position"), T("Duplicate"), T("Remove") };
-	const ButtonKind kinds[3] = { ButtonKind::Plain, ButtonKind::Plain, ButtonKind::Danger };
-	const int hit = ButtonRow(col, "objacts", labels, 3, kinds);
+	const char* labels[3] = { Either(m.editing, T("Done moving"), T("Edit position")),T("Duplicate"), T("Remove") };
+	const ButtonKind kinds[3] = { m.editing ? ButtonKind::Toggled : ButtonKind::Plain, ButtonKind::Plain, ButtonKind::Danger };
+	const bool en[3] = { !o.locked || m.editing, true, !o.locked };
+	const char* tips[3] = { nullptr, nullptr, o.locked ? T("Locked: cannot be picked or dragged in the view") : nullptr };
+	const int hit = ButtonRow(col, "objacts", labels, 3, kinds, en, tips);
 	if (hit == 0) { if (m.editing) Env(c, "edit stop"); else Env(c, "edit start %d", o.id); }
 	else if (hit == 1) Env(c, "duplicate %d", o.id);
-	else if (hit == 2) Env(c, "remove %d", o.id);
+	else if (hit == 2) {
+		const int id = o.id;
+		if (IsRiggedObj(m, id))
+			Confirm(TF("Remove {0}", 1), TN(1, "This removes {0} object from the scene.", "This removes {0} objects from the scene."), T("Remove"),
+				[id](PanelCtx& cc) { Env(cc, "remove %d", id); St().sel.clear(); });
+		else Env(c, "remove %d", id);
+	}
 }
 
 void ColourField(PanelCtx& c, Column& col, const SO::EnvObject& o, const char* label) {
@@ -971,9 +1046,11 @@ void LightCard(PanelCtx& c, Column& col, const SO::EnvObject& o) {
 	TurnRows(c, col, o);
 	ObjSlider(c, col, o, "intensity", T("Brightness"), o.intensity, 0.0f, 8.0f, 2, "");
 	ObjSlider(c, col, o, "range", T("Range"), o.range, 16.0f, 4096.0f, 0, "u");
-	ObjSlider(c, col, o, "cone", T("Beam angle"), o.cone, 5.0f, 170.0f, 0, CfgCam::kDegree, o.kind != "point");
-	ObjSlider(c, col, o, "width", T("Emitter width"), o.width, 1.0f, 1024.0f, 0, "u", o.kind == "area");
-	ObjSlider(c, col, o, "height", T("Emitter height"), o.height, 1.0f, 1024.0f, 0, "u", o.kind == "area");
+	if (o.kind != "point") ObjSlider(c, col, o, "cone", T("Beam angle"), o.cone, 5.0f, 170.0f, 0, CfgCam::kDegree);
+	if (o.kind == "area") {
+		ObjSlider(c, col, o, "width", T("Emitter width"), o.width, 1.0f, 1024.0f, 0, "u");
+		ObjSlider(c, col, o, "height", T("Emitter height"), o.height, 1.0f, 1024.0f, 0, "u");
+	}
 	ObjSlider(c, col, o, "sourceRadius", T("Source radius"), o.sourceRadius, 0.0f, 64.0f, 1, "u", true,
 		T("Softens shadow edges. Large values can wash out thin shadows."));
 	const char* onOff[2] = { T("Off"), T("On") };
@@ -1004,9 +1081,9 @@ void MeshCard(PanelCtx& c, Column& col, const SO::EnvObject& o) {
 		names.push_back(T("Rest pose"));
 		for (const std::string& n : o.clips) names.push_back(n.c_str());
 		std::vector<ButtonKind> kinds(names.size(), ButtonKind::Plain);
-		kinds[0] = o.clip.empty() ? ButtonKind::Primary : ButtonKind::Plain;
+		kinds[0] = o.clip.empty() ? ButtonKind::Toggled : ButtonKind::Plain;
 		for (size_t i = 0; i < o.clips.size(); ++i)
-			if (o.clips[i] == o.clip) kinds[i + 1] = ButtonKind::Primary;
+			if (o.clips[i] == o.clip) kinds[i + 1] = ButtonKind::Toggled;
 		const int hit = ButtonRow(col, "clips", names.data(), (int)names.size(), kinds.data());
 		Tooltip(T("Rest pose holds it still."));
 		if (hit == 0) Env(c, "object %d clip -", o.id);
@@ -1023,26 +1100,37 @@ void MeshCard(PanelCtx& c, Column& col, const SO::EnvObject& o) {
 	int me = o.materialEnabled ? 1 : 0;
 	if (SegmentedRow("shading", col, T("Shading"), shading, 2, me)) Env(c, "object %d materialEnabled %d", o.id, me);
 	Tooltip(T("Material shading unlocks roughness, metallic, emission and textures."));
-	ObjSlider(c, col, o, "roughness", T("Roughness"), o.roughness, 0.05f, 1.0f, 2, "", o.materialEnabled);
-	ObjSlider(c, col, o, "metallic", T("Metallic"), o.metallic, 0.0f, 1.0f, 2, "", o.materialEnabled);
-	ObjSlider(c, col, o, "emission", T("Emission"), o.emission, 0.0f, 16.0f, 2, "", o.materialEnabled);
-	const char* none = T("none");
-	Note(col, TF("Color {0} \xC2\xB7 Normal {1} \xC2\xB7 Roughness {2}", o.albedoTexture.empty() ? none : o.albedoTexture.c_str(),
-		o.normalTexture.empty() ? none : o.normalTexture.c_str(), o.roughnessTexture.empty() ? none : o.roughnessTexture.c_str()));
-	static const char* const kSlots[3] = { "albedo", "normal", "roughness" };
-	const char* slots[3] = { T("Color"), T("Normal"), T("Roughness") };
-	int slot = s.texChannel == "normal" ? 1 : s.texChannel == "roughness" ? 2 : 0;
-	if (SegmentedRow("slot", col, T("Texture slot"), slots, 3, slot)) s.texChannel = kSlots[slot];
-	Tooltip(T("Color is sRGB; normal and roughness are linear. Normal maps use the +Y tangent convention."));
-	{
-		const char* lbl[1] = { T("Clear texture") };
-		if (ButtonRow(col, "cleartex", lbl, 1) == 0) Env(c, "texture %d %s -", o.id, s.texChannel.c_str());
-	}
-	for (size_t i = 0; i < m.textures.size(); ++i) {
-		ImGui::PushID((int)i);
-		const Rect r = col.Row(Surf().controlH);
-		if (Button("use", r, TF("Use {0}", m.textures[i].c_str()))) Env(c, "texture %d %s \"%s\"", o.id, s.texChannel.c_str(), m.textures[i].c_str());
-		ImGui::PopID();
+	if (o.materialEnabled) {
+		ObjSlider(c, col, o, "roughness", T("Roughness"), o.roughness, 0.05f, 1.0f, 2, "", true);
+		ObjSlider(c, col, o, "metallic", T("Metallic"), o.metallic, 0.0f, 1.0f, 2, "", true);
+		ObjSlider(c, col, o, "emission", T("Emission"), o.emission, 0.0f, 16.0f, 2, "", true);
+		const char* none = T("none");
+		Note(col, TF("Color {0} \xC2\xB7 Normal {1} \xC2\xB7 Roughness {2}", o.albedoTexture.empty() ? none : o.albedoTexture.c_str(),
+			o.normalTexture.empty() ? none : o.normalTexture.c_str(), o.roughnessTexture.empty() ? none : o.roughnessTexture.c_str()));
+		static const char* const kSlots[3] = { "albedo", "normal", "roughness" };
+		const char* slots[3] = { T("Color"), T("Normal"), T("Roughness") };
+		int slot = s.texChannel == "normal" ? 1 : s.texChannel == "roughness" ? 2 : 0;
+		if (SegmentedRow("slot", col, T("Texture slot"), slots, 3, slot)) s.texChannel = kSlots[slot];
+		Tooltip(T("Color is sRGB; normal and roughness are linear. Normal maps use the +Y tangent convention."));
+		const std::string& curTex = slot == 1 ? o.normalTexture : slot == 2 ? o.roughnessTexture : o.albedoTexture;
+		std::vector<std::string> texLabels;
+		texLabels.reserve(m.textures.size() + 1);
+		texLabels.push_back(none);
+		int curTexIdx = 0;
+		for (size_t i = 0; i < m.textures.size(); ++i) {
+			texLabels.push_back(TF("Use {0}", m.textures[i].c_str()));
+			if (m.textures[i] == curTex) curTexIdx = (int)i + 1;
+		}
+		std::vector<const char*> texOpts;
+		texOpts.reserve(texLabels.size());
+		for (const std::string& lbl : texLabels) texOpts.push_back(lbl.c_str());
+		const int pickedTex = DropdownRow("texpick", col, T("TEXTURE"), texOpts.data(), (int)texOpts.size(), curTexIdx, !m.textures.empty() || !curTex.empty());
+		if (pickedTex == 0 && !curTex.empty()) Env(c, "texture %d %s -", o.id, s.texChannel.c_str());
+		else if (pickedTex > 0) Env(c, "texture %d %s \"%s\"", o.id, s.texChannel.c_str(), m.textures[(size_t)pickedTex - 1].c_str());
+		if (!curTex.empty()) {
+			const char* lbl[1] = { T("Clear texture") };
+			if (ButtonRow(col, "cleartex", lbl, 1) == 0) Env(c, "texture %d %s -", o.id, s.texChannel.c_str());
+		}
 	}
 	ColourField(c, col, o, T("Object color"));
 	ObjectActions(c, col, o);
@@ -1220,7 +1308,7 @@ void RigCard(PanelCtx& c, Column& col, const SO::EnvObject& o) {
 
 	// Keys: place it at the camera, animate it.
 	{
-		const char* labels[2] = { T("Place at camera"), r.animated ? T("Animate: on") : T("Animate: off") };
+		const char* labels[2] = { T("Place at camera"), Either(r.animated, T("Animate: on"), T("Animate: off")) };
 		const bool en[2] = { !(r.attached && kind == "camera"), true };
 		const char* tips[2] = { T("Moves it to where the camera is, facing where it looks. With Animate on, that is a key at the playhead."),
 			T("When on, Place at camera and pose edits add a key at the playhead. Set hold or ease on the TIMELINE.") };
@@ -1244,19 +1332,27 @@ void RigCard(PanelCtx& c, Column& col, const SO::EnvObject& o) {
 	}
 	if (camera) {
 		const bool through = m.lookThrough == o.id;
-		const char* labels[2] = { T("Go to camera"), through ? T("Stop looking through") : T("Look through") };
+		const char* labels[2] = { T("Go to camera"), Either(through, T("Stop looking through"), T("Look through")) };
 		const char* tips[2] = { T("Goes to its tick and puts the free cam where it looks from."),
 			T("Goes to its tick and views from this camera, over the camera path and free cam, until you stop.") };
 		const int hit = ButtonRow(col, "camview", labels, 2, nullptr, nullptr, tips);
 		if (hit == 0) Rig(c, "goto %d", o.id);
 		else if (hit == 1) Rig(c, "lookthrough %d %s", o.id, through ? "off" : "on");
 		// A camera has no light or mesh card, so its card carries the object actions too.
-		const char* acts[3] = { m.editing ? T("Done") : T("Edit position"), T("Duplicate"), T("Remove") };
-		const ButtonKind kinds[3] = { ButtonKind::Plain, ButtonKind::Plain, ButtonKind::Danger };
-		const int a = ButtonRow(col, "camacts", acts, 3, kinds);
+		const char* acts[3] = { Either(m.editing, T("Done"), T("Edit position")),T("Duplicate"), T("Remove") };
+		const ButtonKind kinds[3] = { m.editing ? ButtonKind::Toggled : ButtonKind::Plain, ButtonKind::Plain, ButtonKind::Danger };
+		const bool en[3] = { !o.locked || m.editing, true, !o.locked };
+		const char* actTips[3] = { nullptr, nullptr, o.locked ? T("Locked: cannot be picked or dragged in the view") : nullptr };
+		const int a = ButtonRow(col, "camacts", acts, 3, kinds, en, actTips);
 		if (a == 0) { if (m.editing) Env(c, "edit stop"); else Env(c, "edit start %d", o.id); }
 		else if (a == 1) Env(c, "duplicate %d", o.id);
-		else if (a == 2) Env(c, "remove %d", o.id);
+		else if (a == 2) {
+			const int id = o.id;
+			if (IsRiggedObj(m, id))
+				Confirm(TF("Remove {0}", 1), TN(1, "This removes {0} object from the scene.", "This removes {0} objects from the scene."), T("Remove"),
+					[id](PanelCtx& cc) { Env(cc, "remove %d", id); St().sel.clear(); });
+			else Env(c, "remove %d", id);
+		}
 	}
 	if (!m.rigMessage.empty()) Note(col, m.rigMessage.c_str());
 }
@@ -1339,7 +1435,7 @@ void ObjectsCard(PanelCtx& c, Column& col) {
 			if (s.isolate == g) s.isolate = typed;
 		}
 		const bool iso = s.isolate == g;
-		const char* labels[3] = { iso ? T("Show all") : T("Isolate"), T("Ungroup"), T("Delete group") };
+		const char* labels[3] = { Either(iso, T("Show all"), T("Isolate")),T("Ungroup"), T("Delete group") };
 		const ButtonKind kinds[3] = { ButtonKind::Plain, ButtonKind::Plain, ButtonKind::Danger };
 		const int hit = ButtonRow(col, "groupacts", labels, 3, kinds);
 		if (hit == 0) {

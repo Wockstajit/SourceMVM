@@ -2609,7 +2609,8 @@ func main() {
 	setPawnTeam := func(updates *[]fieldUpdate, team int) {
 		model, mask := tPlayerModelID, uint64(1)
 		if team == 3 {
-			model, mask = ctPlayerModelID, 9
+			// 5 draws the agent's own hands. 9 hides them for a custom glove, which CS:GO demos do not get.
+			model, mask = ctPlayerModelID, 5
 		}
 		if legacyPlayerAnimation {
 			mask = 5

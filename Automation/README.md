@@ -113,10 +113,10 @@ Per-frame runtime diagnosis still belongs in `mvm_debug`. Netcon is the command 
 
 ### Connect an agent over MCP
 
-Build and stage the CS2 hook, then use GO in the launcher or `launch/launch-demo.ps1` to open an
-offline replay. The MCP client starts the bridge as a local subprocess. The bridge connects to the
-game's existing netcon endpoint at `127.0.0.1:29010`. Use `--port` when the game was launched with
-a custom netcon port.
+Build and stage the CS2 hook. The MCP client starts the bridge as a local subprocess, and
+`game_launch` opens a replay in its own CS2. A game opened with GO or `launch/launch-demo.ps1` works
+too: the bridge connects to its netcon endpoint at `127.0.0.1:29010`, or at `--port`. Every tool also
+takes a `port`, so one bridge can drive several CS2 copies.
 
 Install the bridge dependencies into the Python 3.10+ interpreter that the MCP client will use.
 
@@ -124,9 +124,9 @@ Install the bridge dependencies into the Python 3.10+ interpreter that the MCP c
 python -m pip install -r Python/netcon/requirements-mcp.txt
 ```
 
-Add a stdio server named `source-mvm` in the MCP client's configuration. This example uses the
-checkout. Point an installed client at the same script under the runtime's
-`x64/agent/netcon/` folder and install the requirements from there.
+Add a stdio server named `source-mvm` in the MCP client's configuration. The bridge runs from a
+checkout, because it uses the launchers, the demo scanners (Go) and the planner beside it. Renders
+also need `ffmpeg` on the path.
 
 ```json
 {
@@ -141,18 +141,30 @@ checkout. Point an installed client at the same script under the runtime's
 
 | Tool | Use |
 | --- | --- |
+| `game_launch`, `game_status`, `game_quit` | Open replays in CS2 copies, one per port, read what each is doing, and close them. |
+| `mvm_run`, `mvm_help` | Run any `mirv_filmmaker` or `mirv_*` command, of any length, and read its output: camera cuts, graph editor, weather, lights, nodes, scene keys, lens, takes, render, Blender export. Commands that would join a server or quit are refused. |
+| `path_get`, `path_set` | Read or replace the whole camera path in one step. |
+| `frame_capture`, `take_frames` | Look at the current frame, or at a rendered take and its camera numbers. |
+| `film_guide`, `shot_styles` | [Film craft](../Docs/features/film-craft.md) and the planner's style presets. |
+| `demo_kills`, `demo_track` | Find a moment in a demo file, and extract the player movement a shot is planned against. |
+| `shot_scout`, `shot_plan`, `shot_still` | Find clear camera positions, solve and check a shot offline, and see it in the game. |
+| `shot_render`, `before_after` | Render a planned shot and check the take, or render it twice, as stock CS2 and with a look, and prove that both cameras match. |
 | `scene_state`, `scene_players`, `scene_objects` | Read the map, tick, current camera, living replay subjects, and placed objects. Positions are Source units with Z up. Camera positions are at the eye and rotations are pitch, yaw, roll in degrees. |
 | `world_info`, `world_check`, `world_trace` | Read map bounds, check clearance, sightlines, and optional dynamic overlaps (`check_dynamic`), find a nearby clear point, or trace a segment down to the floor. |
 | `camera_place`, `camera_release` | Set the free-camera pose, aim at a visible point, or give the replay camera control. Stop any active camera path, follow camera, or camera look-through before taking the free camera. |
 | `models_search`, `prop_place`, `prop_remove` | Find a real CS2 model and create, move, or remove it at a checked world pose. Supply a clearance radius around the model origin that includes its full scaled bounds, or set `ground_snap=True` to rest its bottom on the floor with clearance checked above the floor. Set `avoid_dynamic=True` to reject overlaps with living players or other placed scene objects. |
 | `scene_add_object`, `scene_move_object`, `scene_remove_object`, `scene_undo` | Create, move, or remove a saved camera or point, spot, or area light with a clear anchor, or undo the most recent prop or Environment scene edit. |
-| `replay_control` | Pause, resume, or seek to a tick while paused. Read `scene_state` after a queued camera move or seek. |
+| `replay_control` | Pause, resume, or go to a tick and wait there. Read `scene_state` after a queued camera move. |
 
 Geometry queries and placements use the same cached collision and render triangles as
 [camera-clear.py](../Python/verify/camera-clear.py). Wait for the map cache to finish extracting in game.
-The first clearance check may take a while to build its grid. The checkout stores grids in
-`Automation/runs/camera-clear/`. An installed bridge writes to the Environment cache folder under
-`agent-clearance/`. Use `--map-cache` or `--grid-cache` to choose another location.
+The first clearance check may take a while to build its grid. Grids are kept in
+`Automation/runs/camera-clear/`. Use `--map-cache` or `--grid-cache` to choose another location.
+
+`game_launch` starts CS2 with `-Beside`. Copies run next to each other, and each keeps its own settings,
+projects and cfg folder under `Automation/runs/instances/<port>/`, seeded once from yours. Map, shader
+and weather caches stay shared. All copies run the staged hook, so close them before staging a new
+build. Two copies are the sensible limit on a 12 GB graphics card.
 
 Clearance covers static map surfaces. Account for moving doors, players and other placed props
 when composing a shot. Prop checks use a sphere around the origin, so a clear placement can be

@@ -47,38 +47,68 @@ float Open(int2 q) {
 float4 State(int2 q) { return stateIn.Load(int3(Inside(q), 0)); }
 float2 Velocity(int2 q) { return Solid(q) ? float2(0, 0) : State(q).xy; }
 float Scalar(int2 q) { return scalarIn.Load(int3(Inside(q), 0)); }
-float Hash(float2 p) { p = frac(p * float2(.1031, .1030)); p += dot(p, p.yx + 33.33); return frac((p.x + p.y) * p.x); }
+// 4-lane SIMD ValueNoise matching scalar Hash(p) in exact FMA order (`px*(py+33.33)` then `mad py*(px+33.33)`).
 float ValueNoise(float2 p) {
     float2 a = floor(p), f = frac(p); f = f * f * (3 - 2 * f);
-    return lerp(lerp(Hash(a), Hash(a + float2(1, 0)), f.x), lerp(Hash(a + float2(0, 1)), Hash(a + 1), f.x), f.y);
+    float4 p01 = frac((a.xyxy + float4(0, 0, 1, 1)) * float4(.1031, .1030, .1031, .1030));
+    float4 q01 = p01 + 33.33;
+    float4 px = p01.xzxz, py = p01.yyww;
+    float4 d = py * q01.xzxz + px * q01.yyww;
+    px += d; py += d;
+    float4 h = frac((px + py) * px);
+    float2 b = lerp(h.xz, h.yw, f.x);
+    return lerp(b.x, b.y, f.y);
 }
+float ValueNoise2(float2 p0, float w0, float2 p1, float w1) {
+    float s = 0;
+    [loop] for (int oi = 0; oi < 2; ++oi) s += ValueNoise(oi == 0 ? p0 : p1) * (oi == 0 ? w0 : w1);
+    return s;
+}
+static const float2 kCurlOffset[3] = { float2(0, 0), float2(0, .5), float2(.5, 0) };
 // Divergence-free noise: the curl of a smooth field.
 float2 CurlNoise(float2 p) {
-    float e = .5, n0 = ValueNoise(p);
-    return float2(ValueNoise(p + float2(0, e)) - n0, -(ValueNoise(p + float2(e, 0)) - n0)) / e;
+    float n0 = 0, ny = 0, nx = 0;
+    [loop] for (int ci = 0; ci < 3; ++ci) {
+        float v = ValueNoise(p + kCurlOffset[ci]);
+        if (ci == 0) n0 = v; else if (ci == 1) ny = v; else nx = v;
+    }
+    return float2(ny - n0, -(nx - n0)) * 2;
 }
-float2 Hash2(float2 p) { return float2(Hash(p), Hash(p + 19.19)); }
+float2 Hash2(float2 p) {
+    float4 q = frac((p.xyxy + float4(0, 0, 19.19, 19.19)) * float4(.1031, .1030, .1031, .1030));
+    float4 r = q + 33.33;
+    float2 d = q.yw * r.xz + q.xz * r.yw;
+    q += d.xxyy;
+    return frac((q.xz + q.yw) * q.xz);
+}
 // A FOAM LACE: the white veins of sea foam, as the edges between cells (F2 - F1 of a cell noise),
 // over two sizes. `p` in cells. 1 on a vein, 0 in the dark between.
 float Lace(float2 p) {
     float2 a = floor(p), f = p - a;
     float f1 = 9, f2 = 9;
-    [unroll] for (int y = -1; y <= 1; ++y) [unroll] for (int x = -1; x <= 1; ++x) {
+    [loop] for (int y = -1; y <= 1; ++y) [loop] for (int x = -1; x <= 1; ++x) {
         float2 o = float2(x, y), c = o + Hash2(a + o) * .85 + .075 - f;
         float d = dot(c, c);
         if (d < f1) { f2 = f1; f1 = d; } else if (d < f2) f2 = d;
     }
     return 1 - smoothstep(.02, .2, sqrt(f2) - sqrt(f1));
 }
-float FoamLace(float2 p) { return max(Lace(p), Lace(p * 2.3 + 5.1) * .7); }
 // THE TEXTURE OF WHAT THE WIND LIFTS: a foam lace fixed to the ground (cells about 100 units across),
 // cut by a second lace twice as fine that drifts slowly over it (2.5 and 5 units a second). The first
 // shows only through the dark between the second's veins (it is taken away 200 times as strongly as
 // it is put in), squared, so a bank is torn into threads and clumps rather than lifted evenly.
 float Lifted(float2 world) {
-    float t = stepInfo.z;
-    float a = FoamLace(world / 100);
-    float b = FoamLace(world / 50 + t * float2(.05, .1));
+    float2 p0 = world / 100;
+    float2 p2 = world / 50 + stepInfo.z * float2(.05, .1);
+    float a = 0, b = 0;
+    [loop] for (int layer = 0; layer < 4; ++layer) {
+        if (layer == 2 && a <= 0) break;
+        if (layer == 3 && a <= 200 * b) break;
+        float2 base = layer < 2 ? p0 : p2;
+        bool fine = (layer & 1) != 0;
+        float v = Lace(fine ? base * 2.3 + 5.1 : base) * (fine ? .7 : 1);
+        if (layer < 2) a = max(a, v); else b = max(b, v);
+    }
     float d = max(a - 200 * b, 0);
     return d * d;
 }
@@ -87,7 +117,8 @@ float2 Along() { float s = length(windInfo.xy); return s > 1 ? windInfo.xy / s :
 float Front(float2 world) {
     float2 d = Along();
     float2 q = float2(dot(world, d) - stepInfo.z * windInfo.z, dot(world, float2(-d.y, d.x)));
-    float n = ValueNoise(q / float2(1100, 2800) + stepInfo.z * float2(0, .05)) * .65 + ValueNoise(q / float2(380, 900) + 7.3 - stepInfo.z * float2(0, .09)) * .35;
+    float n = ValueNoise2(q / float2(1100, 2800) + stepInfo.z * float2(0, .05), .65,
+                          q / float2(380, 900) + 7.3 - stepInfo.z * float2(0, .09), .35);
     return smoothstep(.46, .76, n);
 }
 // WHERE THE WIND LIFTS MOST: in banks a few hundred units across (about 620 along the wind and 380
@@ -97,14 +128,14 @@ float Front(float2 world) {
 float Banks(float2 world) {
     float2 d = Along(), n = float2(-d.y, d.x);
     float2 q = float2(dot(world, d) - stepInfo.z * windInfo.z * .7, dot(world, n));
-    float b = ValueNoise(q / float2(620, 380) + float2(0, stepInfo.z * .03)) * .62 +
-              ValueNoise(q / float2(240, 150) + 5.3 - float2(0, stepInfo.z * .05)) * .38;
+    float b = ValueNoise2(q / float2(620, 380) + float2(0, stepInfo.z * .03), .62,
+                          q / float2(240, 150) + 5.3 - float2(0, stepInfo.z * .05), .38);
     return smoothstep(.40, .70, b);
 }
-// The wind the map would have with nothing in its way. (Among houses, Sheltered.)
+// The wind speed the map would have with nothing in its way. (Among houses, Sheltered.)
 // Always gusty, with the fronts as surges on top: with nothing between fronts the gusts went out
 // altogether for seconds at a time.
-float2 Target(float2 world) { return Along() * (length(windInfo.xy) + (140 + length(windInfo.xy)) * 1.7 * (.3 + .7 * Front(world))); }
+float TargetSpeed(float2 world) { float s = length(windInfo.xy); return s + (140 + s) * 1.7 * (.3 + .7 * Front(world)); }
 // STREETS ARE SHELTERED. Down among houses the wind is a good part slower than over the roofs and
 // lifts less: the share kept, from about half in a narrow street to all of it in the open. At the
 // open wind, with what a gust lifts put in evenly, Dust2's catwalk ran fast and stood full of blown
@@ -133,15 +164,37 @@ float Sheltered(int2 q) { return lerp(.5, 1, Open(q)); }
     float steep = length(slope);
     if (steep > 1e-5) v += float2(slope.y, -slope.x) / steep * Scalar(q) * stepInfo.y * stepInfo.w * stepInfo.x;
     // Turbulence in step with how fast the air moves: a gust tumbles and wanders instead of running
-    // in ruled lines, and still air stays still.
-    v += (CurlNoise(world * .0045 + stepInfo.z * float2(.11, -.08)) * 1.6 + CurlNoise(world * .013 + 4.7 - stepInfo.z * float2(.19, .15)) +
-          CurlNoise(world * .04 + 9.1 + stepInfo.z * float2(.4, .3)) * .7) * length(v) * .9 * stepInfo.x;
-    // Round turbulence, swirls about 490 units across rolling slowly downwind: the big eddies a gust
-    // bank is turned by.
-    v += CurlNoise((world - along * stepInfo.z * windInfo.z * .25) / 490) * length(v) * 1.4 * stepInfo.x;
+    // in ruled lines, and still air stays still. Plus round turbulence (~490 units across rolling
+    // slowly downwind): the big eddies a gust bank is turned by.
+    static const float4 kWindTurbA[3] = {
+        float4(.0045, 0, .11, -.08),
+        float4(.013, 4.7, -.19, -.15),
+        float4(.04, 9.1, .4, .3),
+    };
+    static const float kWindTurbW[3] = { 1.6, 1.0, .7 };
+    float2 turb = 0;
+    [loop] for (int oct = 0; oct < 4; ++oct) {
+        float2 p;
+        float w;
+        if (oct < 3) {
+            float4 a = kWindTurbA[oct];
+            p = world * a.x + a.y + stepInfo.z * a.zw;
+            w = kWindTurbW[oct];
+        } else {
+            p = (world - along * stepInfo.z * windInfo.z * .25) / 490;
+            w = 1.4;
+        }
+        float2 cn = CurlNoise(p) * w;
+        if (oct < 3) {
+            turb += cn;
+            if (oct == 2) v += turb * length(v) * .9 * stepInfo.x;
+        } else {
+            v += cn * length(v) * stepInfo.x;
+        }
+    }
     // Players drag the air with them.
     int count = int(bodyInfo.x);
-    for (int i = 0; i < count; ++i) {
+    [loop] for (int i = 0; i < count; ++i) {
         float2 away = world - bodies[i].xy;
         float share = saturate(1 - length(away) / max(bodies[i].z, 1));
         v = lerp(v, bodyVelocity[i].xy, share * share * .8);
@@ -168,14 +221,27 @@ float Sheltered(int2 q) { return lerp(.5, 1, Open(q)); }
     float2 f = from - .5;
     int2 b = int2(floor(f));
     float2 t = f - float2(b);
-    float2 w[4] = {t * (-.5 + t * (1 - .5 * t)), 1 + t * t * (-2.5 + 1.5 * t), t * (.5 + t * (2 - 1.5 * t)), t * t * (-.5 + .5 * t)};
-    float sum = 0, lo = 1e9, hi = -1e9;
-    [unroll] for (int y = 0; y < 4; ++y) [unroll] for (int x = 0; x < 4; ++x) {
-        float c = State(b + int2(x - 1, y - 1)).z;
-        sum += c * w[x].x * w[y].y;
-        if (x == 1 || x == 2) if (y == 1 || y == 2) { lo = min(lo, c); hi = max(hi, c); }
-    }
-    stateOut[q] = float4(s.xy, clamp(sum, lo, hi), 0);
+    float2 t2 = t * t;
+    float2 w0 = t * (-.5 + t * (1 - .5 * t));
+    float2 w1 = 1 + t2 * (-2.5 + 1.5 * t);
+    float2 w2 = t * (.5 + t * (2 - 1.5 * t));
+    float2 w3 = t2 * (-.5 + .5 * t);
+    float4 wx = float4(w0.x, w1.x, w2.x, w3.x);
+    float4 wy = float4(w0.y, w1.y, w2.y, w3.y);
+    float2 inv = 1 / gridInfo.zw;
+    float4 q00 = stateIn.GatherBlue(linearClamp, float2(b) * inv);
+    float4 q10 = stateIn.GatherBlue(linearClamp, float2(b + int2(2, 0)) * inv);
+    float4 q01 = stateIn.GatherBlue(linearClamp, float2(b + int2(0, 2)) * inv);
+    float4 q11 = stateIn.GatherBlue(linearClamp, float2(b + int2(2, 2)) * inv);
+    float4 mid = float4(q00.y, q10.x, q01.z, q11.w);
+    float lo = min(min(mid.x, mid.y), min(mid.z, mid.w));
+    float hi = max(max(mid.x, mid.y), max(mid.z, mid.w));
+    float4 rows = float4(
+        dot(float4(q00.w, q00.z, q10.w, q10.z), wx),
+        dot(float4(q00.x, q00.y, q10.x, q10.y), wx),
+        dot(float4(q01.w, q01.z, q11.w, q11.z), wx),
+        dot(float4(q01.x, q01.y, q11.x, q11.y), wx));
+    stateOut[q] = float4(s.xy, clamp(dot(rows, wy), lo, hi), 0);
 }
 [numthreads(8, 8, 1)] void Divergence(uint3 id : SV_DispatchThreadID) {
     int2 q = int2(id.xy);
@@ -195,52 +261,51 @@ float Pressure(int2 q, float here) { return Solid(q) ? here : pressureIn.Load(in
     scalarOut[q] = (Pressure(q + int2(1, 0), here) + Pressure(q - int2(1, 0), here) + Pressure(q + int2(0, 1), here) + Pressure(q - int2(0, 1), here) -
                     Scalar(q) * stepInfo.y * stepInfo.y) * .25;
 }
-// Two exact Jacobi relaxations per dispatch using 12x12 pressure/solid + 10x10 divergence/mid LDS tiles.
-groupshared float sWindP0[12][12];
-groupshared uint sWindSolid[12][12];
-groupshared float sWindDiv[10][10];
-groupshared float sWindP1[10][10];
+// Two exact Jacobi relaxations per dispatch using packed 12x12 (pressure, solid) + 10x10 (mid, div) LDS tiles.
+groupshared float2 sWind0[144];
+groupshared float2 sWind1[100];
 [numthreads(8, 8, 1)] void Jacobi2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     int2 base = int2(gid.xy) * 8;
     int2 cells = Cells();
+    int2 maxCell = cells - 1;
     uint flat = gtid.y * 8 + gtid.x;
-    for (uint k = flat; k < 144; k += 64) {
+    [loop] for (uint k = flat; k < 144; k += 64) {
         int tx = int(k % 12), ty = int(k / 12);
-        int2 c = clamp(base + int2(tx - 2, ty - 2), int2(0, 0), cells - 1);
-        sWindP0[ty][tx] = pressureIn.Load(int3(c, 0));
-        sWindSolid[ty][tx] = (bodyInfo.y > .5 && obstacleIn.Load(int3(c, 0)) > .5) ? 1u : 0u;
+        int2 c = clamp(base + int2(tx - 2, ty - 2), int2(0, 0), maxCell);
+        sWind0[k] = float2(pressureIn.Load(int3(c, 0)), (bodyInfo.y > .5 && obstacleIn.Load(int3(c, 0)) > .5) ? 1.0 : 0.0);
     }
     GroupMemoryBarrierWithGroupSync();
     float h2 = stepInfo.y * stepInfo.y;
-    for (uint k = flat; k < 100; k += 64) {
-        int ux = int(k % 10), uy = int(k / 10);
+    [loop] for (uint k2 = flat; k2 < 100; k2 += 64) {
+        int ux = int(k2 % 10), uy = int(k2 / 10);
         int2 u = base + int2(ux - 1, uy - 1);
-        if (u.x >= 0 && u.y >= 0 && u.x < cells.x && u.y < cells.y) {
-            int tx = ux + 1, ty = uy + 1;
-            float here = sWindP0[ty][tx];
-            float pR = sWindSolid[ty][tx + 1] ? here : sWindP0[ty][tx + 1];
-            float pL = sWindSolid[ty][tx - 1] ? here : sWindP0[ty][tx - 1];
-            float pU = sWindSolid[ty + 1][tx] ? here : sWindP0[ty + 1][tx];
-            float pD = sWindSolid[ty - 1][tx] ? here : sWindP0[ty - 1][tx];
+        if (all(u >= 0) && all(u < cells)) {
+            uint idx = uint((uy + 1) * 12 + (ux + 1));
+            float here = sWind0[idx].x;
+            float2 sR = sWind0[idx + 1], sL = sWind0[idx - 1], sU = sWind0[idx + 12], sD = sWind0[idx - 12];
+            float pR = sR.y > .5 ? here : sR.x;
+            float pL = sL.y > .5 ? here : sL.x;
+            float pU = sU.y > .5 ? here : sU.x;
+            float pD = sD.y > .5 ? here : sD.x;
             float div = scalarIn.Load(int3(u, 0)) * h2;
-            sWindDiv[uy][ux] = div;
-            sWindP1[uy][ux] = (pR + pL + pU + pD - div) * .25;
+            sWind1[k2] = float2((pR + pL + pU + pD - div) * .25, div);
         }
     }
     GroupMemoryBarrierWithGroupSync();
     int2 q = base + int2(gtid.xy);
     if (any(q >= cells)) return;
     int ux = int(gtid.x) + 1, uy = int(gtid.y) + 1;
-    float here = sWindP1[uy][ux];
-    int2 cR = clamp(q + int2(1, 0), int2(0, 0), cells - 1) - base + 1;
-    int2 cL = clamp(q - int2(1, 0), int2(0, 0), cells - 1) - base + 1;
-    int2 cU = clamp(q + int2(0, 1), int2(0, 0), cells - 1) - base + 1;
-    int2 cD = clamp(q - int2(0, 1), int2(0, 0), cells - 1) - base + 1;
-    float pR = sWindSolid[cR.y + 1][cR.x + 1] ? here : sWindP1[cR.y][cR.x];
-    float pL = sWindSolid[cL.y + 1][cL.x + 1] ? here : sWindP1[cL.y][cL.x];
-    float pU = sWindSolid[cU.y + 1][cU.x + 1] ? here : sWindP1[cU.y][cU.x];
-    float pD = sWindSolid[cD.y + 1][cD.x + 1] ? here : sWindP1[cD.y][cD.x];
-    scalarOut[q] = (pR + pL + pU + pD - sWindDiv[uy][ux]) * .25;
+    float2 cur = sWind1[uy * 10 + ux];
+    float here = cur.x;
+    int xR = q.x + 1 < cells.x ? ux + 1 : ux;
+    int xL = q.x > 0 ? ux - 1 : ux;
+    int yU = q.y + 1 < cells.y ? uy + 1 : uy;
+    int yD = q.y > 0 ? uy - 1 : uy;
+    float pR = sWind0[(uy + 1) * 12 + (xR + 1)].y > .5 ? here : sWind1[uy * 10 + xR].x;
+    float pL = sWind0[(uy + 1) * 12 + (xL + 1)].y > .5 ? here : sWind1[uy * 10 + xL].x;
+    float pU = sWind0[(yU + 1) * 12 + (ux + 1)].y > .5 ? here : sWind1[yU * 10 + ux].x;
+    float pD = sWind0[(yD + 1) * 12 + (ux + 1)].y > .5 ? here : sWind1[yD * 10 + ux].x;
+    scalarOut[q] = (pR + pL + pU + pD - cur.y) * .25;
 }
 [numthreads(8, 8, 1)] void Project(uint3 id : SV_DispatchThreadID) {
     int2 q = int2(id.xy);
@@ -254,7 +319,7 @@ groupshared float sWindP1[10][10];
     // jet at this speed: what keeps a street from carrying a whole gust is the air going over the
     // roofs, in Divergence.)
     float2 world = gridInfo.xy + (float2(q) + .5) * stepInfo.y;
-    float most = length(Target(world)) * Sheltered(q) * 1.35 + 60, now = length(v);
+    float most = TargetSpeed(world) * Sheltered(q) * 1.35 + 60, now = length(v);
     if (now > most) v *= most / now;
     // No air goes into a wall.
     if (Solid(q + int2(1, 0))) v.x = min(v.x, 0);

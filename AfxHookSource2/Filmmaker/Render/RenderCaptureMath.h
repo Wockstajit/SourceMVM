@@ -47,6 +47,34 @@ inline double RenderCaptureCameraTick(const RenderCaptureClock& clock, bool have
 	return (double)clock.startTick + (double)framesRecorded * clock.ticksPerFrame;
 }
 
+// ARRIVING ON THE START TICK. Resuming a paused demo advances it by one step of REAL time, so the
+// clock then carries a random fraction of a tick, and a pause right before the capture added however
+// long the encoder took to open (measured 2026-12-26: takes of one range began 1.3 and 8.6 ticks
+// late). So the warm-up plays into the start at the capture rate, one frame of a corrected length
+// puts the clock in phase with the start tick, and the recorder is armed while the demo plays.
+
+// Ticks before the start at which the warm-up changes to the capture rate: room for the rate to
+// take hold, the corrected frame, and its result.
+inline double RenderApproachMarginTicks(double ticksPerFrame) {
+	return 14.0 * ticksPerFrame;
+}
+
+// Length in ticks of the one frame that puts the clock in phase, or 0 when it already is. Frames of
+// under a tenth of a tick are finer than the demo clock's own resolution (1/64 tick) can correct.
+inline double RenderApproachPhaseFrame(double clockTick, int startTick, double ticksPerFrame) {
+	if (!std::isfinite(clockTick) || !(ticksPerFrame >= 0.1)) return 0.0;
+	const double left = (double)startTick - clockTick;
+	const double extra = left - std::floor(left / ticksPerFrame) * ticksPerFrame;
+	const double tolerance = 0.02;
+	if (extra <= tolerance || extra >= ticksPerFrame - tolerance) return 0.0;
+	return ticksPerFrame + extra;
+}
+
+// Whether the frame drawn at `clockTick` is the take's first one.
+inline bool RenderApproachArrived(double clockTick, int startTick, double ticksPerFrame) {
+	return clockTick >= (double)startTick - ticksPerFrame * 0.5;
+}
+
 // The whole tick a frames.csv row reports for a frame drawn at `cameraTick`: the tick that frame
 // is in, not the engine's whole tick, which may already be a frame ahead. The tolerance keeps a
 // clock that reads a hair under a whole tick (40550.9999997) on that tick.

@@ -221,6 +221,8 @@ public:
 	void Save();
 	void Flush();
 	void Load();
+	// Replaces the live path with one in SerializedPath's form. False (path kept) when it is not one.
+	bool AdoptSerialized(const std::string& payload);
 
 private:
 	void RebuildCamPath();   // m_eval.Rebuild(m_data, settings)

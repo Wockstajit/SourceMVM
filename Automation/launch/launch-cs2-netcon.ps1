@@ -19,6 +19,10 @@ param(
     [string]$NativeHostOverride = '',
     [string]$RuntimeBinOverride = '',
     [switch]$RejectRunningGame,
+    # Start a second CS2 beside the ones already running, on its own -Port, instead of closing them.
+    # It gets its own settings, projects and cfg folder (Automation\runs\instances\<port>), so the
+    # copies never save over each other; map, shader and weather caches stay shared.
+    [switch]$Beside,
     [string]$OutDir,
     # live.bat: launch from whichever checkout of this repository has the newest hook build
     # (Invoke-NewestHookCheckout). Automation leaves it off and launches its own checkout.
@@ -237,9 +241,44 @@ foreach ($f in $requiredLaunchTools) {
     if ([string]::IsNullOrWhiteSpace($f) -or -not (Test-Path -LiteralPath $f)) { Write-Error "Missing: $f"; exit 1 }
 }
 
+# A copy beside another one: its own data folder and FX mount. The seed copies only what the folder
+# does not have yet, so edits made in this copy survive the next launch. Nothing here is a junction,
+# so the folder can be deleted safely.
+$instanceAppData = ''
+if ($Beside) {
+    $listener = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($listener) { throw "Port $Port is already used by process $($listener.OwningProcess). Give this copy another -Port." }
+    $instanceRoot = Join-Path $root "Automation\runs\instances\$Port"
+    $instanceAppData = Join-Path $instanceRoot 'AppData'
+    $instanceHlae = Join-Path $instanceAppData 'HLAE'
+    New-Item -ItemType Directory -Force -Path $instanceHlae | Out-Null
+    $mainHlae = Join-Path $env:APPDATA 'HLAE'
+    if (Test-Path -LiteralPath $mainHlae) {
+        robocopy $mainHlae $instanceHlae /E /XC /XN /XO /XJ /XD debuglogs bugreports repair-backups osu skyboxes shader-cache occlusion cover /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "Could not seed the second copy's settings (robocopy $LASTEXITCODE): $instanceHlae" }
+        $global:LASTEXITCODE = 0
+    }
+    if ($fxAssetsAvailable) {
+        $instanceFx = Join-Path $instanceRoot 'source_mvm_fx'
+        robocopy $FxAssetsGameDir $instanceFx /E /XO /XD cfg /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "Could not copy the FX pack for the second copy (robocopy $LASTEXITCODE): $instanceFx" }
+        robocopy (Join-Path $FxAssetsGameDir 'cfg') (Join-Path $instanceFx 'cfg') /E /XC /XN /XO /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
+        $global:LASTEXITCODE = 0
+        $FxAssetsGameDir = $instanceFx
+    }
+}
+
 # End the old session through the engine so Steam can release its SDK connection.
 $runningCs2 = @(Get-Process -Name cs2 -ErrorAction SilentlyContinue)
-if ($runningCs2.Count -gt 0) {
+if ($Beside -and $runningCs2.Count -gt 0) {
+    Write-Host "Leaving $($runningCs2.Count) running CS2 open; this copy starts beside it on port $Port."
+    # The running copy holds the staged DLL, so a newer build cannot be staged now. Both copies must
+    # run the same hook anyway, or a Before and After pair would not match.
+    if ($builtDll -and (Get-Item -LiteralPath $builtDll).LastWriteTimeUtc -gt (Get-Item -LiteralPath $dll).LastWriteTimeUtc) {
+        Write-Warning 'A newer hook build exists, but the running CS2 holds the staged one. Close every copy to use it.'
+    }
+    $builtDll = $null
+} elseif ($runningCs2.Count -gt 0) {
     if ($RejectRunningGame) { throw 'Close the running CS2 session before exporting a Blender take.' }
     Write-Host 'Closing the running CS2 (console quit)...'
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $automationRoot 'netcon/cs2-netcon.ps1') -Port $Port -CommandBatch 'mvm_debug stop;;quit' -ReadSeconds 0.3
@@ -279,6 +318,8 @@ $expectedProcessIdPath = Join-Path $OutDir 'process-id.txt'
 # whichever way it was launched. Still appended when the switch is used so older builds keep
 # behaving the same; -afxGrabMouse is the opt-out if CS2's normal grab-on-focus is wanted.
 if ($FreeMouse) { $cmdLine += " -afxFreeMouse" }
+# main.cpp new_CreateMutexA: lets this process past CS2's one-copy check.
+if ($Beside) { $cmdLine += " -mvmMultiInstance" }
 # Extra options for this launch, e.g. SOURCEMVM_CS2_ARGS='-mvmMaxFps 24' to keep a test light.
 if ($env:SOURCEMVM_CS2_ARGS) { $cmdLine += " $env:SOURCEMVM_CS2_ARGS" }
 Save-AutomationRunMetadata -RunDirectory $OutDir -AutomationName 'launch-cs2' -Additional @{
@@ -300,6 +341,10 @@ $launchEnv = @{
     SteamAppId = '730'
     SteamOverlayGameId = '730'
     MVM_AGENT_DEBUG_LOG = $agentDebugLog
+}
+if ($instanceAppData) {
+    $launchEnv['SOURCEMVM_SHARED_APPDATA'] = $env:APPDATA
+    $launchEnv['APPDATA'] = $instanceAppData
 }
 if ($fxAssetsAvailable) {
     $launchEnv['USRLOCALCSGO'] = (Resolve-Path -LiteralPath $FxAssetsGameDir).Path
@@ -470,7 +515,7 @@ $windowMover = Join-Path $automationRoot 'tools\move-process-window-to-monitor.p
 if (Test-Path -LiteralPath $windowMover) {
     try {
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $windowMover `
-            -ProcessName 'cs2' -Monitor $Monitor -TimeoutSeconds 12
+            -ProcessName 'cs2' -ProcessId $expectedProcessId -Monitor $Monitor -TimeoutSeconds 12
         if ($LASTEXITCODE -ne 0) { Write-Warning "Could not move CS2 to monitor $Monitor (exit $LASTEXITCODE)." }
     } catch {
         Write-Warning "Could not move CS2 to monitor ${Monitor}: $($_.Exception.Message)"

@@ -1,6 +1,7 @@
 // Console command surface for the filmmaker demo browser: mirv_filmmaker.
 // Kept in its own translation unit; registers via the CON_COMMAND macro.
 
+#include "AgentCommand.h"          // "agent": the MCP bridge's requests
 #include "FilmmakerDebugCommand.h" // MvmCommandTrace (the mvm_debug post-command state dumper)
 #include "FilmmakerHealth.h"       // "health": did the version-coupled machinery resolve?
 #include "Debug/GpuPassProfiler.h" // "gpuprofile": GPU time of the hook's own passes
@@ -69,6 +70,7 @@
 #include "Cosmetics/CosmeticOverrideSystem.h"
 #include "World/WorldCommand.h" // "world": lighting / atmosphere / weather + update-day health
 #include "Environment/EnvironmentScene.h"
+#include "RtLighting/RtLightingPipeline.h"
 #include "Heatmap/RoundHeatmap.h" // "heatmap": where the round's players walked, on the floor
 #include "AltEnvironment/AltEnvironment.h" // "altenv": the demo plays on another map
 #include "Demo/DemoCsgoPort.h"             // "csgoport": CS:GO demo pre-launch map picker & port
@@ -297,6 +299,11 @@ void DoRemoveFolder(const char* arg) {
 CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 	const char* cmd = args->ArgV(0);
 	const int argc = args->ArgC();
+	// Before the trace: a request arrives in many pieces, and the commands it runs are traced themselves.
+	if (argc >= 2 && 0 == _stricmp(args->ArgV(1), "agent")) {
+		Filmmaker::Agent_RunCommand(args);
+		return;
+	}
 	Filmmaker::MvmCommandTrace trace(args);
 
 	if (argc < 2) {
@@ -602,5 +609,39 @@ CON_COMMAND(mirv_filmmaker, "Browse and play CS2 demos (filmmaker tool).") {
 		it->second(argc, args, cmd);
 	} else {
 		PrintHelp(cmd);
+	}
+}
+
+void AfxRtSetRequestedRainStrength(float strength);
+
+CON_COMMAND(mirv_rt, "SourceMVM DXR 1.1 Replacement Lighting Renderer (mirv_rt status | engine | feat | mode | preset | denoiser | denoiser_quality | gi_spp | hdri | sun | sun_power | sun_angle | sun_color | time | sun_path | sky_rot | sky_tilt | sky_mirror | sky_clouds | sky_haze | map_lights | fill_lights | gi_bounce | gi_sky | player_fill | shadow_softness | lamp_angle | sharpness | denoiser_detail | wetness | puddles | rain | rain_engine | fog | debris | tonemap | exposure | exposure_bias | offline_spp | shutter_subframes | shutter_angle | shutter_kernel | progressive | reload_shaders).") {
+	const int argc = args->ArgC();
+	std::string joined;
+	for (int i = 1; i < argc; ++i) {
+		const char* tok = args->ArgV(i);
+		if (!tok) continue;
+		if (!joined.empty()) joined.push_back(' ');
+		const bool hasSpace = std::strchr(tok, ' ') != nullptr || std::strchr(tok, '\t') != nullptr;
+		if (hasSpace) joined.push_back('"');
+		joined.append(tok);
+		if (hasSpace) joined.push_back('"');
+	}
+	std::string reply;
+	const bool ok = Filmmaker::RtLighting::RtLightingPipeline::Instance().HandleCommand(joined.c_str(), &reply);
+	if (ok && argc >= 3 && args->ArgV(1) && args->ArgV(2)) {
+		if (_stricmp(args->ArgV(1), "rain") == 0) {
+			char* endPtr = nullptr;
+			const float val = std::strtof(args->ArgV(2), &endPtr);
+			if (endPtr != args->ArgV(2) && std::isfinite(val)) {
+				AfxRtSetRequestedRainStrength(val);
+			}
+		} else if ((_stricmp(args->ArgV(1), "mode") == 0 || _stricmp(args->ArgV(1), "engine") == 0)
+			&& _stricmp(args->ArgV(2), "off") == 0) {
+			AfxRtSetRequestedRainStrength(0.0f);
+		}
+	}
+	if (!reply.empty()) {
+		if (ok) advancedfx::Message("%s\n", reply.c_str());
+		else advancedfx::Warning("%s\n", reply.c_str());
 	}
 }

@@ -275,17 +275,9 @@ float NormalizeDepth(float d) {
     float n=(d-depthRange.x)/span;
     // CS2 keeps the leftover depth range for the 3D skybox. Saturating that into 0/1 made
     // IsSky treat distant buildings as empty sky and the procedural sky wiped them.
-    if(camera.w>0){
-        if(d<1e-7)return 0;
-        // Keep the relative 3D-skybox depth instead of collapsing every model onto one plane.
-        // The tiny reserved band remains distinguishable from both world depth and clear sky,
-        // while retaining enough perspective for screen-space normals on distant buildings.
-        if(n<=0)return lerp(5e-7,5e-6,saturate(d/max(depthRange.x,1e-7)));
-        return saturate(n);
-    }
-    if(d>0.9999999)return 1;
-    if(n>=1)return lerp(.99999,.999999,saturate((d-depthRange.y)/max(1-depthRange.y,1e-7)));
-    return saturate(n);
+    float rev=d<1e-7?0:(n<=0?lerp(5e-7,5e-6,saturate(d/max(depthRange.x,1e-7))):saturate(n));
+    float fwd=d>0.9999999?1:(n>=1?lerp(.99999,.999999,saturate((d-depthRange.y)/max(1-depthRange.y,1e-7))):saturate(n));
+    return camera.w>0?rev:fwd;
 }
 int2 DepthTexelAt(float2 pixel) {
     return clamp(int2(pixel*dimensions.zw/dimensions.xy),int2(0,0),int2(dimensions.zw)-1);
@@ -302,21 +294,31 @@ float2 DepthTexelStep() { return max(dimensions.xy/max(dimensions.zw,1),1); }
 float2 DepthTexelCenter(float2 pixel) {
     return any(dimensions.zw<dimensions.xy-.5)?(float2(DepthTexelAt(pixel))+.5)*dimensions.xy/dimensions.zw:pixel;
 }
-float ReadRawSampleDepth(float2 pixel,uint sample) {
+float ReadRawSampleDepthSel(float2 pixel,uint sample,out uint chosenSample) {
     int2 p=DepthTexelAt(pixel);
+    chosenSample=0;
 #if DEPTH_MS
     uint w,h,count;sceneDepth.GetDimensions(w,h,count);
 #if COLOR_MS
-    return sceneDepth.Load(p,min(sample,count-1));
+    chosenSample=min(sample,count-1);
+    return sceneDepth.Load(p,chosenSample);
 #else
     // Resolved HDR color has no sample index. All passes must choose the same visible depth.
     float d=sceneDepth.Load(p,0);
-    for(uint i=1;i<count;++i)d=camera.w>0?max(d,sceneDepth.Load(p,i)):min(d,sceneDepth.Load(p,i));
+    [loop]for(uint i=1;i<count;++i){
+        float c=sceneDepth.Load(p,i);
+        bool better=camera.w>0?(c>d):(c<d);
+        if(better){d=c;chosenSample=i;}
+    }
     return d;
 #endif
 #else
     return sceneDepth.Load(int3(p,0));
 #endif
+}
+float ReadRawSampleDepth(float2 pixel,uint sample) {
+    uint chosenSample;
+    return ReadRawSampleDepthSel(pixel,sample,chosenSample);
 }
 float ReadSampleDepth(float2 pixel,uint sample) { return NormalizeDepth(ReadRawSampleDepth(pixel,sample)); }
 float ReadScene(float2 pixel) {
@@ -324,7 +326,7 @@ float ReadScene(float2 pixel) {
 #if DEPTH_MS
     uint w,h,samples; sceneDepth.GetDimensions(w,h,samples);
     float d=sceneDepth.Load(p,0);
-    for(uint i=1;i<samples;++i) d=camera.w>0?max(d,sceneDepth.Load(p,i)):min(d,sceneDepth.Load(p,i));
+    [loop]for(uint i=1;i<samples;++i) d=camera.w>0?max(d,sceneDepth.Load(p,i)):min(d,sceneDepth.Load(p,i));
     return NormalizeDepth(d);
 #else
     return NormalizeDepth(sceneDepth.Load(int3(p,0)));
@@ -410,7 +412,7 @@ float ReadDepth(float2 p) {
     float b=ReadProp(p,0);
 #if COLOR_MS
     uint w,h,n;propDepth.GetDimensions(w,h,n);
-    for(uint i=1;i<n;++i)b=camera.w>0?max(b,ReadProp(p,i)):min(b,ReadProp(p,i));
+    [loop]for(uint i=1;i<n;++i)b=camera.w>0?max(b,ReadProp(p,i)):min(b,ReadProp(p,i));
 #endif
     return camera.w>0?max(a,b):min(a,b);
 }
@@ -429,13 +431,16 @@ float3 ReadSource(float2 p,uint sample) {
     return sourceColor.Load(int3(q,0)).rgb;
 #endif
 }
-float3 ReadColor(float2 p,uint sample) {
+float4 ReadColor4(float2 p,uint sample) {
     int2 q=clamp(int2(p),int2(0,0),int2(dimensions.xy)-1);
 #if COLOR_MS
-    return colorTexture.Load(q,sample).rgb;
+    return colorTexture.Load(q,sample);
 #else
-    return colorTexture.Load(int3(q,0)).rgb;
+    return colorTexture.Load(int3(q,0));
 #endif
+}
+float3 ReadColor(float2 p,uint sample) {
+    return ReadColor4(p,sample).rgb;
 }
 bool IsSky(float depth) { return camera.w>0?depth<.0000001:depth>.9999999; }
 float SkyDepth() { return camera.w>0?0:1; }
@@ -482,42 +487,57 @@ float3 World(float2 pixel,float depth) {
     float4 h=mul(inverseViewProjection,float4(pixel/dimensions.xy*float2(2,-2)+float2(-1,1),depth,1));
     return h.xyz/h.w;
 }
-bool IsViewmodelSample(float2 pixel,uint sample){
-    if(viewmodelInfo.x<.5)return false;
-    int2 p=DepthTexelAt(pixel);
-    float raw=ReadRawSampleDepth(pixel,sample);
-    [branch] if(raw>.100001)return false;
+bool IsViewmodelFromRaw(float2 pixel,float raw,uint chosenSample){
+    bool res=false;
+    [branch]if(viewmodelInfo.x>=.5 && raw<=.100001){
+        int2 p=DepthTexelAt(pixel);
 #if DEPTH_MS
-    uint w,h,count;beforeViewmodelDepth.GetDimensions(w,h,count);
-    uint selected=min(sample,count-1);
-#if !COLOR_MS
-    // Pair the saved depth with the same sample chosen by ReadRawSampleDepth.
-    // A resolved edge may have a hand in one sample and a near wall in another.
-    selected=0;float nearest=sceneDepth.Load(p,0);
-    for(uint i=1;i<count;++i){float candidate=sceneDepth.Load(p,i);
-        if(camera.w>0?candidate>nearest:candidate<nearest){nearest=candidate;selected=i;}}
-#endif
-    float before=beforeViewmodelDepth.Load(p,selected);
+        uint w,h,count;beforeViewmodelDepth.GetDimensions(w,h,count);
+        float before=beforeViewmodelDepth.Load(p,min(chosenSample,count-1));
 #else
-    float before=beforeViewmodelDepth.Load(int3(p,0));
+        float before=beforeViewmodelDepth.Load(int3(p,0));
 #endif
-    return raw<=.100001 && raw<before-.000001;
+        res=raw<before-.000001;
+    }
+    return res;
+}
+bool IsViewmodelSample(float2 pixel,uint sample){
+    bool res=false;
+    [branch]if(viewmodelInfo.x>=.5){
+        uint chosenSample;float raw=ReadRawSampleDepthSel(pixel,sample,chosenSample);
+        res=IsViewmodelFromRaw(pixel,raw,chosenSample);
+    }
+    return res;
 }
 // Normal fitting already classifies each tap. Reuse that result instead of walking
 // the MSAA samples again. Keep the depth match for placed geometry in combined depth.
-float3 ReceiverPositionClassified(float2 pixel,float depth,uint sample,bool viewmodel){
-    if(viewmodel && abs(depth-ReadSampleDepth(pixel,sample))<.000001){
-        float4 h=mul(nativeProjectionToWorld,float4(pixel/dimensions.xy*float2(2,-2)+float2(-1,1),ReadRawSampleDepth(pixel,sample)*10,1));
+float3 ReceiverPositionRaw(float2 pixel,float depth,float raw,bool viewmodel){
+    float3 res=World(pixel,depth);
+    [branch]if(viewmodel && abs(depth-NormalizeDepth(raw))<.000001){
+        float4 h=mul(nativeProjectionToWorld,float4(pixel/dimensions.xy*float2(2,-2)+float2(-1,1),raw*10,1));
         // CS2's viewmodel pass can be camera-relative even when the world pass is not.
         // Unproject the perspective eye (clip w=0, z=1), subtract it in the SAME native
         // coordinate space, then anchor the offset at the actual filmmaker camera.
         float4 eye=mul(nativeProjectionToWorld,float4(0,0,1,0));
-        if(abs(eye.w)>1e-8)return camera.xyz+h.xyz/h.w-eye.xyz/eye.w;
+        if(abs(eye.w)>1e-8)res=camera.xyz+h.xyz/h.w-eye.xyz/eye.w;
     }
-    return World(pixel,depth);
+    return res;
+}
+float3 ReceiverPositionClassified(float2 pixel,float depth,uint sample,bool viewmodel){
+    float3 res=World(pixel,depth);
+    [branch]if(viewmodel){
+        float raw=ReadRawSampleDepth(pixel,sample);
+        if(abs(depth-NormalizeDepth(raw))<.000001){
+            float4 h=mul(nativeProjectionToWorld,float4(pixel/dimensions.xy*float2(2,-2)+float2(-1,1),raw*10,1));
+            float4 eye=mul(nativeProjectionToWorld,float4(0,0,1,0));
+            if(abs(eye.w)>1e-8)res=camera.xyz+h.xyz/h.w-eye.xyz/eye.w;
+        }
+    }
+    return res;
 }
 float3 ReceiverPosition(float2 pixel,float depth,uint sample){
-    return ReceiverPositionClassified(pixel,depth,sample,IsViewmodelSample(pixel,sample));
+    uint chosenSample;float raw=ReadRawSampleDepthSel(pixel,sample,chosenSample);
+    return ReceiverPositionRaw(pixel,depth,raw,IsViewmodelFromRaw(pixel,raw,chosenSample));
 }
 // The surface point a frame pixel sees, carried along the surface's plane from its depth texel's own
 // point (`center`, `normal`: see DepthTexelCenter). Nothing is taken from another texel, so it cannot
@@ -531,25 +551,36 @@ float3 SurfacePointAt(float2 pixel,float3 center,float3 normal) {
 // One-sided derivatives choose neighbors on the same surface instead of crossing foliage/sky edges.
 // `pixel` and `center` are the depth texel's (DepthTexelCenter), here and in the functions below.
 float3 SurfaceNormalAt(float2 pixel,float depth,uint sample,bool combined,float3 center,bool viewmodel) {
-    float3 v[4];float dist[4];
     float2 step=DepthTexelStep();
-    float2 delta[4]={float2(-1,0),float2(1,0),float2(0,-1),float2(0,1)};
-    [unroll]for(int j=0;j<4;++j){
+    static const float2 delta[4]={float2(-1,0),float2(1,0),float2(0,-1),float2(0,1)};
+    float3 v0=0,v1=0,v2=0,v3=0;
+    float d0=1e20,d1=1e20,d2=1e20,d3=1e20;
+    [loop]for(int j=0;j<4;++j){
         float2 q=clamp(pixel+delta[j]*step,.5*step,dimensions.xy-.5*step);
-        float d=combined?ReadCombinedSample(q,sample):ReadSampleDepth(q,sample);
-        bool neighborViewmodel=IsViewmodelSample(q,sample);
-        v[j]=ReceiverPositionClassified(q,d,sample,neighborViewmodel)-center;dist[j]=(IsSky(d)||all(q==pixel)||viewmodel!=neighborViewmodel)?1e20:dot(v[j],v[j]);
+        uint chosenSample;float raw=ReadRawSampleDepthSel(q,sample,chosenSample);
+        float ds=NormalizeDepth(raw);
+        float d=ds;
+        if(combined && lighting.w>=.5){float bp=ReadProp(q,sample);d=camera.w>0?max(ds,bp):min(ds,bp);}
+        bool neighborViewmodel=IsViewmodelFromRaw(q,raw,chosenSample);
+        float3 vj=ReceiverPositionRaw(q,d,raw,neighborViewmodel)-center;
+        float dj=(IsSky(d)||all(q==pixel)||viewmodel!=neighborViewmodel)?1e20:dot(vj,vj);
+        if(j==0){v0=vj;d0=dj;}else if(j==1){v1=vj;d1=dj;}else if(j==2){v2=vj;d2=dj;}else{v3=vj;d3=dj;}
     }
-    float3 dx=dist[0]<dist[1]?-v[0]:v[1],dy=dist[2]<dist[3]?-v[2]:v[3];
+    float3 dx=d0<d1?-v0:v1,dy=d2<d3?-v2:v3;
     float3 normal=cross(dx,dy);float length2=dot(normal,normal);
     float apart=max(4,dot(center-camera.xyz,center-camera.xyz)*.001)*step.x*step.y;
-    if(length2<1e-10||min(dist[0],dist[1])>apart||min(dist[2],dist[3])>apart)return normalize(camera.xyz-center);
-    normal*=rsqrt(length2);return dot(normal,camera.xyz-center)<0?-normal:normal;
+    float3 res=normalize(camera.xyz-center);
+    if(!(length2<1e-10||min(d0,d1)>apart||min(d2,d3)>apart)){
+        normal*=rsqrt(length2);
+        res=dot(normal,camera.xyz-center)<0?-normal:normal;
+    }
+    return res;
 }
 float3 SurfaceNormal(float2 pixel,float depth,uint sample,bool combined) {
     pixel=DepthTexelCenter(pixel);
-    bool viewmodel=IsViewmodelSample(pixel,sample);
-    float3 center=ReceiverPositionClassified(pixel,depth,sample,viewmodel);
+    uint chosenSample;float raw=ReadRawSampleDepthSel(pixel,sample,chosenSample);
+    bool viewmodel=IsViewmodelFromRaw(pixel,raw,chosenSample);
+    float3 center=ReceiverPositionRaw(pixel,depth,raw,viewmodel);
     return SurfaceNormalAt(pixel,depth,sample,combined,center,viewmodel);
 }
 // Depth reconstruction naturally returns one normal per low-poly triangle. That is accurate for
@@ -568,20 +599,27 @@ float3 FilterSurfaceNormalAt(float2 pixel,float depth,uint sample,bool combined,
         float2 q=SamplePixel(floor(pixel+tap[k]*radius)+.5,sample);
         if(any(q<.5)||any(q>dimensions.xy-.5))continue;
         q=DepthTexelCenter(q);
-        float d=combined?ReadCombinedSample(q,sample):ReadSampleDepth(q,sample);
-        if(IsSky(d)||IsSkyboxGeometry(d)||viewmodel!=IsViewmodelSample(q,sample))continue;
-        float3 qp=ReceiverPositionClassified(q,d,sample,viewmodel),delta=qp-center;
+        uint chosenSample;float raw=ReadRawSampleDepthSel(q,sample,chosenSample);
+        float ds=NormalizeDepth(raw);
+        float d=ds;
+        if(combined && lighting.w>=.5){float bp=ReadProp(q,sample);d=camera.w>0?max(ds,bp):min(ds,bp);}
+        if(IsSky(d)||IsSkyboxGeometry(d)||viewmodel!=IsViewmodelFromRaw(q,raw,chosenSample))continue;
+        float3 qp=ReceiverPositionRaw(q,d,raw,viewmodel),delta=qp-center;
         float distance2=dot(delta,delta),error=abs(dot(delta,base)),planeLimit=.5+sqrt(distance2)*.3;
         if(distance2>limit*limit||error>=planeLimit)continue;
         float w=saturate(1-error/planeLimit)*exp(-distance2/max(limit*limit,.001));
         float2 t=(q-pixel)/radius;
         x+=delta*(t.x*w);y+=delta*(t.y*w);xx+=t.x*t.x*w;xy+=t.x*t.y*w;yy+=t.y*t.y*w;
     }
-    if(xx*yy-xy*xy<1e-5)return base;
-    float3 n=cross(x*yy-y*xy,y*xx-x*xy);
-    if(dot(n,n)<1e-12)return base;
-    n=normalize(n);if(dot(n,camera.xyz-center)<0)n=-n;
-    return dot(n,base)>.45?n:base;
+    float3 res=base;
+    if(xx*yy-xy*xy>=1e-5){
+        float3 n=cross(x*yy-y*xy,y*xx-x*xy);
+        if(dot(n,n)>=1e-12){
+            n=normalize(n);if(dot(n,camera.xyz-center)<0)n=-n;
+            if(dot(n,base)>.45)res=n;
+        }
+    }
+    return res;
 }
 float3 FilterSurfaceNormal(float2 pixel,float depth,uint sample,bool combined,float3 base,float radius,float limit) {
     bool viewmodel=IsViewmodelSample(pixel,sample);
@@ -659,7 +697,7 @@ struct MeshInput { float3 position:POSITION; float3 normal:NORMAL; float2 uv:TEX
 R"HLSL(
 float3 FillLights(float3 position,float3 normal,bool viewmodel=false) {
     float3 energy=0;
-    for(int l=0;l<(int)lighting.x;++l) {
+    [loop]for(int l=0;l<(int)lighting.x;++l) {
         [loop]for(int sample=0;sample<StudioSamples(l);++sample){
             float3 dir;float atten=StudioAttenuation(l,sample,position,dir);
             if(atten>0)atten*=WorldLightShadowSample(l,position+normal*shadowInfo.y,sample,viewmodel);
@@ -713,6 +751,115 @@ float4 ShadeMesh(MeshOutput i,uint sample,int kind) {
 // optimization instead of compiling PBR and legacy shading as one program.
 float4 MeshPS(MeshOutput i,uint sample:SV_SampleIndex):SV_Target {return ShadeMesh(i,sample,0);}
 float4 MaterialMeshPS(MeshOutput i,uint sample:SV_SampleIndex):SV_Target {return ShadeMesh(i,sample,1);}
+// UNIFIED + CLIMATE-SPECIALIZED MESH SHADERS (Phase 3):
+// Splits legacy/PBR surface lighting from coating complexity so dry, wet, snow, simultaneous
+// snow+wet and tumbleweed brushes each compile only the branches they reach.
+float3 MeshSurfaceBase(MeshOutput i,out float3 outNormal,out float3 outCoatingNormal,out float outMapLuminance) {
+    float3 geom=normalize(i.normal);
+    float3 color;
+    [branch]if(materialParams.w>.5){
+        color=ShadeMaterialBase(i.world,geom,i.uv,outNormal);
+        outCoatingNormal=geom;
+        outMapLuminance=dot(max(color,0),float3(.2126,.7152,.0722));
+    }else{
+        outNormal=geom;
+        outCoatingNormal=geom;
+        float lambert=.25+.75*saturate(dot(geom,normalize(float3(.3,-.5,1))));
+        float3 base=objectColor.rgb*lambert*lighting.y;
+        outMapLuminance=dot(max(base,0),float3(.2126,.7152,.0722));
+        color=SurfaceLight(base,i.world,geom);
+    }
+    return color;
+}
+float4 TumbleweedMeshPS(MeshOutput i,uint sample:SV_SampleIndex):SV_Target {
+    if(Hidden(i.position.z,ReadSampleDepth(i.position.xy,sample))) discard;
+    float smoke=SmokeHides(i.position.xy,i.world);
+    if(smoke>=.999) discard;
+    float3 scene=ReadSource(i.position.xy,sample);
+    float3 color=ShadeTumbleweed(i.world,i.uv);
+    return float4(lerp(Grade(color,length(i.world-camera.xyz)),scene,smoke),1);
+}
+float4 MeshDryPS(MeshOutput i,uint sample:SV_SampleIndex):SV_Target {
+    if(Hidden(i.position.z,ReadSampleDepth(i.position.xy,sample))) discard;
+    float smoke=SmokeHides(i.position.xy,i.world);
+    if(smoke>=.999) discard;
+    float3 scene=ReadSource(i.position.xy,sample);
+    float3 n,cn;float mapLum;
+    float3 color=MeshSurfaceBase(i,n,cn,mapLum);
+    return float4(lerp(Grade(color,length(i.world-camera.xyz)),scene,smoke),1);
+}
+float4 MeshWetPS(MeshOutput i,uint sample:SV_SampleIndex):SV_Target {
+    if(Hidden(i.position.z,ReadSampleDepth(i.position.xy,sample))) discard;
+    float smoke=SmokeHides(i.position.xy,i.world);
+    if(smoke>=.999) discard;
+    float3 scene=ReadSource(i.position.xy,sample);
+    float3 n,cn;float mapLum;
+    float3 color=MeshSurfaceBase(i,n,cn,mapLum);
+    [branch]if(objectColor.a>.5){
+        float3 sc;bool hsc;int ac;
+        color=ApplyCoatingsWetOnly(color,i.world,n,cn,mapLum,false,float2(-1,-1),0,sc,hsc,ac);
+    }
+    return float4(lerp(Grade(color,length(i.world-camera.xyz)),scene,smoke),1);
+}
+bool MeshNeedsWetPass() { return CL_wet>0 || CL_puddles>0 || (CL_snow>0 && !SandLies()); }
+float4 MeshSnowPS(MeshOutput i,uint sample:SV_SampleIndex):SV_Target {
+    if(Hidden(i.position.z,ReadSampleDepth(i.position.xy,sample))) discard;
+    float smoke=SmokeHides(i.position.xy,i.world);
+    if(smoke>=.999) discard;
+    float3 n,cn;float mapLum;
+    float3 color=MeshSurfaceBase(i,n,cn,mapLum);
+    float laid=0;
+    [branch]if(objectColor.a>.5){
+        color=ApplyCoatingsSnowOnly(color,i.world,n,cn,mapLum,false,float2(-1,-1),laid);
+    }
+    [branch]if(MeshNeedsWetPass()) return float4(color,laid);
+    float3 scene=ReadSource(i.position.xy,sample);
+    return float4(lerp(Grade(color,length(i.world-camera.xyz)),scene,smoke),1);
+}
+// Pass 2 of 2-pass Snow+Wet prop rendering (DepthFunc=EQUAL, DepthWriteMask=ZERO against propDsv):
+// Reads un-graded post-snow linear color + snowLaid from colorTexture (t0), runs ApplyCoatingsWetOnly,
+// then applies Grade + smoke blend identically to 1-pass MeshSnowWetPS. Pass 1 already discarded hidden
+// and opaque-smoke fragments before writing propDsv; WetScreenReflection still reads sceneDepth (t1),
+// so MeshWetOverlayPS uses the standard 3 variants (0,0), (1,0), (1,1).
+float4 MeshWetOverlayPS(MeshOutput i,uint sample:SV_SampleIndex):SV_Target {
+    float4 prev=ReadColor4(i.position.xy,sample);
+    float3 color=prev.rgb;
+    float laid=prev.a;
+    [branch]if(objectColor.a>.5){
+        float3 geom=normalize(i.normal);
+        float3 n=geom;
+        float mapLum;
+        [branch]if(materialParams.w>.5){
+            float3 t,b;
+            MaterialFrame(i.world,geom,i.uv*materialTextures.w,n,t,b);
+            mapLum=dot(max(color,0),float3(.2126,.7152,.0722));
+        }else{
+            float lambert=.25+.75*saturate(dot(geom,normalize(float3(.3,-.5,1))));
+            float3 base=objectColor.rgb*lambert*lighting.y;
+            mapLum=dot(max(base,0),float3(.2126,.7152,.0722));
+        }
+        float3 sc;bool hsc;int ac;
+        color=ApplyCoatingsWetOnly(color,i.world,n,geom,mapLum,false,float2(-1,-1),laid,sc,hsc,ac);
+    }
+    float smoke=SmokeHides(i.position.xy,i.world);
+    float3 scene=ReadSource(i.position.xy,sample);
+    return float4(lerp(Grade(color,length(i.world-camera.xyz)),scene,smoke),1);
+}
+float4 MeshSnowWetPS(MeshOutput i,uint sample:SV_SampleIndex):SV_Target {
+    if(Hidden(i.position.z,ReadSampleDepth(i.position.xy,sample))) discard;
+    float smoke=SmokeHides(i.position.xy,i.world);
+    if(smoke>=.999) discard;
+    float3 scene=ReadSource(i.position.xy,sample);
+    float3 n,cn;float mapLum;
+    float3 color=MeshSurfaceBase(i,n,cn,mapLum);
+    [branch]if(objectColor.a>.5){
+        float laid;
+        color=ApplyCoatingsSnowOnly(color,i.world,n,cn,mapLum,false,float2(-1,-1),laid);
+        float3 sc;bool hsc;int ac;
+        color=ApplyCoatingsWetOnly(color,i.world,n,cn,mapLum,false,float2(-1,-1),laid,sc,hsc,ac);
+    }
+    return float4(lerp(Grade(color,length(i.world-camera.xyz)),scene,smoke),1);
+}
 
 // SOFT POROUS SHADOW OF ROLLING TUMBLEWEEDS (sandInfo.z count, sandInfo.w sun-shadow strength).
 // Placed meshes do not cast into CS2's baked lighting, so each tumbleweed casts:
@@ -750,7 +897,9 @@ float3 ShadeSample(float2 pixel,float depth,float3 color,uint sample) {
     bool sky=IsSky(depth);
     // Where this pixel's depth was measured (DepthTexelCenter); the pixel itself at 100% render scale.
     float2 at=DepthTexelCenter(pixel);
-    float3 position=sky?camera.xyz:ReceiverPosition(at,depth,sample);
+    uint chosenSample;float raw=sky?0:ReadRawSampleDepthSel(at,sample,chosenSample);
+    bool viewmodel=sky?false:IsViewmodelFromRaw(at,raw,chosenSample);
+    float3 position=sky?camera.xyz:ReceiverPositionRaw(at,depth,raw,viewmodel);
     float distance=sky?8000:length(position-camera.xyz);
     // A true clear-depth sample is the map's sky MATERIAL and must be replaced completely.
     // Trying to preserve colour detail here kept the stock sky's painted clouds, producing two
@@ -759,7 +908,7 @@ float3 ShadeSample(float2 pixel,float depth,float3 color,uint sample) {
     // Native sky geometry already supplied these samples before HDR resolved.
     // The display target broadcasts resolved color, despite remaining MSAA.
     // Replacing only its clear-depth samples would weight the foreground twice.
-    if(sky && CL_sky>0 && relightSunColor.w<.5)
+    [branch]if(sky && CL_sky>0 && relightSunColor.w<.5)
         color=lerp(color,SkyColor(normalize(World(pixel,camera.w>0?.00001:.99999)-camera.xyz),1,false),CL_sky);
     // Skip surface reconstruction when none of its consumers contributes. Each term is the
     // exact complement of that consumer's own zero case: coatings (ApplyCoatings early-out),
@@ -768,12 +917,11 @@ float3 ShadeSample(float2 pixel,float depth,float3 color,uint sample) {
     // 3D skybox leftover depth is not a reconstructable world surface.
     [branch] if(!sky && !IsSkyboxGeometry(depth) && (viewmodelInfo.w>.5 || (viewmodelInfo.z>.5 && mapLampInfo.x>0) || CL_snow>0 || CL_sand>0 || sandInfo.z>.5 || CL_wet>0 || CL_puddles>0 || CL_relight>0 || CL_sunRelight>0 ||
                        lighting.x>0 || weatherParams.z==1 || (CL_worldGi>=.5 && CL_bounce>0))) {
-        bool viewmodel=IsViewmodelSample(pixel,sample);
         bool needLitNormal=CL_relight>0||CL_sunRelight>0||lighting.x>0||(CL_worldGi>=.5&&CL_bounce>0)||viewmodelInfo.y>.5||viewmodelInfo.w>.5||shadowDebug.x>0||relightDebug.x>0;
         float3 baseNormal=SurfaceNormalAt(at,depth,sample,false,position,viewmodel);
         float3 normal=needLitNormal?FilterSurfaceNormalAt(at,depth,sample,false,baseNormal,viewmodel?12:6,max(1.5,distance*.01),position,viewmodel):baseNormal;
         float3 coating=normal;
-        [branch] if(CL_snow>0||CL_sand>0||CL_wet>0||CL_puddles>0)coating=CoatingNormal(at,depth,sample,normal);
+        [branch] if(CL_snow>0||CL_sand>0||CL_wet>0||CL_puddles>0)coating=CoatingNormalAt(at,depth,sample,normal,position,viewmodel);
         [branch] if(!viewmodel&&any(at!=pixel)){position=SurfacePointAt(pixel,position,baseNormal);distance=length(position-camera.xyz);}
         float contactOcclusion=1; // Preserve native hand/weapon contact shading; no synthetic self occlusion.
         float4 material=0;
@@ -810,10 +958,9 @@ float3 ShadeSample(float2 pixel,float depth,float3 color,uint sample) {
             float3 view=lerp(float3(.01,.015,.07),openCol,cover.x)+float3(0,.14,0)*(1-cover.x)*smoothstep(.03,.45,cover.y);
             return view+(drifts?float3(.22,.11,0)*wd.wallProx+float3(.22,.02,.20)*wd.cornerConc
                                :float3(.2,.02,0)*smoothstep(.06,.5,cover.z)+FootMarks(position).xyx*.5);
-        }
-        [branch]if(shadowDebug.x>0){
+        }else [branch]if(shadowDebug.x>0){
             int cascade=SunCascadeAt(position);
-            float visibility=CL_contactShadows>0?WorldSunShadowSoft(position+SunDirection()*shadowInfo.y,normal,IsViewmodelSample(pixel,sample)):1;
+            float visibility=CL_contactShadows>0?WorldSunShadowSoft(position+SunDirection()*shadowInfo.y,normal,viewmodel):1;
             // Shadowed pixels of a tier read at half its colour, so the map each shadow was
             // resolved from is legible rather than a flat region wash.
             float3 tint=cascade==1?float3(1,.15,.15)   // close
@@ -822,15 +969,13 @@ float3 ShadeSample(float2 pixel,float depth,float3 color,uint sample) {
                        :cascade==4?float3(1,.85,.2)    // outer
                        :float3(1,0,1);                 // none: this surface can never be shadowed
             return tint*(cascade==0?.18:lerp(.05,.18,visibility));
-        }
-        [branch]if(relightDebug.x>3.5)return saturate(RelightIrradiance(position,normal));
-        [branch]if(relightDebug.x>0){
+        }else [branch]if(relightDebug.x>3.5){
+            return saturate(RelightIrradiance(position,normal));
+        }else [branch]if(relightDebug.x>0){
             float reaching,energy;RelightProbe(position,normal,pixel,reaching,energy);
             // 1: how many records reach this surface. 2: what they deliver there.
             // 3: whether the material was replaced at all (magenta = it was not).
-            if(relightDebug.x<1.5)return RelightHeat(reaching,1./128);
-            if(relightDebug.x<2.5)return RelightHeat(log2(1+energy),1./8);
-            return (nativeCoverage>0?float3(0,nativeCoverage,0):float3(1,0,1))*.06;
+            return relightDebug.x<1.5?RelightHeat(reaching,1./128):relightDebug.x<2.5?RelightHeat(log2(1+energy),1./8):(nativeCoverage>0?float3(0,nativeCoverage,0):float3(1,0,1))*.06;
         }
         // WATER. Water writes no depth, so a pixel of a pool is the pool's bed. Under the map's own
         // lighting the game's water is left as drawn (relit, the bed replaced its reflections with a
@@ -839,20 +984,22 @@ float3 ShadeSample(float2 pixel,float depth,float3 color,uint sample) {
         float waterLevel=viewmodel?-1e6:WaterLevelAt(position.xy);
         bool underWater=waterLevel>-5e5&&position.z<waterLevel+3;
         bool ourLighting=CL_relight>0||viewmodelInfo.z>.5;
-        [branch]if(viewmodelInfo.w>.5&&nativeCoverage>0&&(!underWater||ourLighting)){
+        bool ownedPath=viewmodelInfo.w>.5&&nativeCoverage>0&&(!underWater||ourLighting);
+        float mapLuminance=0;
+        [branch]if(ownedPath){
             // Optional diagnostic clamp precedes native HDR input encoding.
-            float3 owned=relightDebug.z>0?min(material.rgb,relightDebug.z):material.rgb;
-            [branch]if(underWater)owned=WaterSurfaceShade(owned,position,waterLevel);
-            [branch]if(!viewmodel&&!underWater&&viewmodelInfo.y>.5)owned=LampHousingGlow(owned,nativeBase,position,pixel);
-            return Grade(owned,distance);
+            color=relightDebug.z>0?min(material.rgb,relightDebug.z):material.rgb;
+            [branch]if(!viewmodel&&!underWater&&viewmodelInfo.y>.5)color=LampHousingGlow(color,nativeBase,position,pixel);
+        }else{
+            float3 nativeDirect=nativeCoverage>0&&volumeDimensions.w>.5?max(material.rgb-nativeBase,0):float3(-1,-1,-1);
+            // One call to the coatings for both paths (see SurfaceLight): same result as coating each.
+            mapLuminance=dot(max(color,0),float3(.2126,.7152,.0722));
+            [branch]if(viewmodelInfo.z<=.5&&!(underWater&&!ourLighting))color=SurfaceLight(color,position,normal,viewmodel,contactOcclusion,nativeDirect,max(nativeBase-nativeWithoutFixtures,0));
+            // Native materials own the frame: a lamp's bulb glows with its own light (LampHousingWeight).
+            [branch]if(viewmodelInfo.z>.5&&!viewmodel&&!underWater){float3 glow;if(LampHousingWeight(position,pixel,glow)>0)color=max(color,glow);}
         }
-        float3 nativeDirect=nativeCoverage>0&&volumeDimensions.w>.5?max(material.rgb-nativeBase,0):float3(-1,-1,-1);
-        // One call to the coatings for both paths (see SurfaceLight): same result as coating each.
-        float mapLuminance=dot(max(color,0),float3(.2126,.7152,.0722));
-        if(viewmodelInfo.z<=.5&&!(underWater&&!ourLighting))color=SurfaceLight(color,position,normal,viewmodel,contactOcclusion,nativeDirect,max(nativeBase-nativeWithoutFixtures,0));
-        // Native materials own the frame: a lamp's bulb glows with its own light (LampHousingWeight).
-        [branch]if(viewmodelInfo.z>.5&&!viewmodel&&!underWater){float3 glow;if(LampHousingWeight(position,pixel,glow)>0)color=max(color,glow);}
-        [branch]if(underWater&&ourLighting)color=WaterSurfaceShade(color,position,waterLevel);
+        [branch]if(underWater&&(ownedPath||ourLighting))color=WaterSurfaceShade(color,position,waterLevel);
+        [branch]if(ownedPath)return Grade(color,distance);
         float3 sharedCover;bool hasSharedCover;int actorState;
         color=ApplyCoatingsEx(color,position,normal,coating,mapLuminance,viewmodel,pixel,sharedCover,hasSharedCover,actorState);
         // Impacts and tumbleweed shadows belong to map surfaces, never the first-person gun or
@@ -897,7 +1044,7 @@ float3 ShadeSample(float2 pixel,float depth,float3 color,uint sample) {
         // other bright pixel here is a surface the native path already lit -- a placed lamp's
         // pool at night. Darkening those again by a luminance threshold cut the pool into a
         // crust wherever the albedo crossed it (issue 41), so only the composite-lit path keeps it.
-        else if(viewmodelInfo.z<.5 && !sky && !IsViewmodelSample(pixel,sample)){
+        else if(viewmodelInfo.z<.5 && !sky && !viewmodel){
             float lum=dot(max(color,0),float3(.2126,.7152,.0722));
             if(lum>.22) color*=scale*lerp(.55,1,day);
         }
@@ -1079,6 +1226,389 @@ float4 Atmosphere(float2 pixel,uint sample) {
 }
 )HLSL"
 R"HLSL(
+// 4-PASS ZERO-LOSS ATMOSPHERE (Phase 3):
+//   Pass 0 (debug only): AtmosphereDebugPS (shadowDebug.y / shadowDebug.x / relightDebug.x)
+//   Pass 1 (always):     AtmosphereBasePS / AtmosphereBasePixelPS (Sky + EdgeSkyShare + SurfaceLight + Water + Relight -> .a = 0)
+//   Pass 2 (snow/sand):  AtmosphereSnowPS / AtmosphereSnowPixelPS (reads t0 colorTexture, runs ApplyCoatingsSnowOnlyEx + TumbleweedShadow -> .a = snowLaid)
+//   Pass 3 (wet/rain):   AtmosphereWetPS  / AtmosphereWetPixelPS  (reads t0 colorTexture + .a=snowLaid, runs ApplyCoatingsWetOnly + ActiveRainImpactsWithCover -> .a = 1)
+// Dispatch predicates (pure b0 FrameConstants so CPU & shader agree on which pass is final):
+//   needSnow = GroundDeposit() > 0 || sandInfo.z > .5
+//   needWet  = CL_wet > 0 || CL_puddles > 0 || (weatherParams.z == 1 && weatherColor.w > 0) || (CL_snow > 0 && !SandLies())
+bool AtmosphereNeedsSnowPass() { return GroundDeposit()>0 || sandInfo.z>.5; }
+bool AtmosphereNeedsWetPass() { return CL_wet>0 || CL_puddles>0 || (weatherParams.z==1 && weatherColor.w>0) || (CL_snow>0 && !SandLies()); }
+bool AtmosphereFrontEffect(float2 pixel,float3 source,out float lift,out float glow) {
+    lift=1;glow=0;
+    bool frontKnown=fogAmbient.w>.5&&(CL_snow>0||CL_sand>0||CL_wet>0||CL_puddles>0);
+    [branch]if(frontKnown){
+        float4 effect=fogFrontMask.Load(int3(int2(pixel),0));
+        float srcLuma=dot(max(source,0),float3(.2126,.7152,.0722));
+        lift=clamp(effect.b,.02,64);
+        glow=smoothstep(.45,.8,effect.a)*smoothstep(1.4,2.6,lift)*smoothstep(.25,.75,srcLuma);
+    }
+    return frontKnown;
+}
+bool IsOwnedMaterialPixel(float2 pixel,uint sample,float3 position,bool viewmodel) {
+    bool res=false;
+    [branch]if(viewmodelInfo.w>.5 && viewmodelInfo.y>.5){
+#if COLOR_MS
+        float nativeCoverage=nativeMaterialCoverage.Load((int2)pixel,sample);
+#else
+        float nativeCoverage=nativeMaterialCoverage.Load(int3(pixel,0));
+#endif
+        if(nativeCoverage>0){
+            float waterLevel=viewmodel?-1e6:WaterLevelAt(position.xy);
+            bool underWater=waterLevel>-5e5&&position.z<waterLevel+3;
+            res=!underWater||CL_relight>0||viewmodelInfo.z>.5;
+        }
+    }
+    return res;
+}
+float3 AtmosphereFinalizeShade(float3 color,float2 pixel,float depth,float3 position,float distance,bool viewmodel,bool ownedPath) {
+    bool sky=IsSky(depth);
+    bool skybox=IsSkyboxGeometry(depth);
+    [branch]if(!ownedPath){
+        if(!sky&&!skybox&&CL_playerFill>1&&(CL_relight>0||viewmodelInfo.z>.5)&&!viewmodel&&PlayerMaskAtPixel(pixel,position))
+            color*=lerp(CL_playerFill,1,saturate(dot(max(color,0),float3(.2126,.7152,.0722))/.3));
+        if(CL_relight>0 || viewmodelInfo.z>.5){
+            float day=smoothstep(-10,8,CL_sunElevation);
+            float nightFloor=max(saturate(CL_ambient)*.35,.02);
+            float scale=lerp(nightFloor,1,day);
+            if(skybox){
+                if(viewmodelInfo.z<.5)color*=scale;
+                else if(day<.99){
+                    float lum=dot(max(color,0),float3(.2126,.7152,.0722));
+                    float expected=lerp(.045,1.,day);
+                    float excess=smoothstep(expected,expected*3.5,lum);
+                    color*=lerp(1.,max(scale,.06),excess*(1.-day));
+                }
+            }else if(viewmodelInfo.z<.5 && !sky && !viewmodel){
+                float lum=dot(max(color,0),float3(.2126,.7152,.0722));
+                if(lum>.22) color*=scale*lerp(.55,1,day);
+            }
+        }
+    }
+    return Grade(color,distance);
+}
+float3 AtmospherePostComposite(float2 pixel,float depth,float3 source,float3 shaded,float lift,float glow,bool frontKnown,float laid) {
+    float smoke=SmokeCover(pixel);
+    [branch] if(smoke>0){
+        float3 surface=IsSky(depth)?World(pixel,camera.w>0?.00001:.99999):World(pixel,depth);
+        float3 toward=surface-camera.xyz;float reach=length(toward),entry;
+        smoke*=SmokeRayShare(toward/max(reach,.0001),IsSky(depth)?24000:reach,entry);
+    }
+    float3 veiled=source;
+    if(smoke>0&&(CL_relight>0||CL_sunRelight>0)){
+        float lum=max(dot(source,float3(.2126,.7152,.0722)),.02);
+        float ao=saturate(pow(lum,.55));
+        float3 albedo=source/pow(lum,.82);
+        float3 hemi=CL_ambient*(.55+.45*saturate(SunDirection().z*.5+.5));
+        float3 direct=SunColor()*(.35+.65*saturate(SunDirection().z))*CL_sunRelight;
+        if(CL_relight>0) veiled=lerp(source,albedo*(hemi*ao+direct),saturate(CL_relight));
+        else veiled=source+source*direct;
+    }
+    float dist=IsSky(depth)?8000:length(World(pixel,depth)-camera.xyz);
+    veiled=Grade(veiled,dist);
+    float3 ground=shaded;
+    [branch]if(abs(lift-1)>.004){
+        const float3 kLuma=float3(.2126,.7152,.0722);
+        float3 drawn=Grade(source,dist);
+        float coated=(dot(shaded,kLuma)+1e-4)/(dot(drawn,kLuma)/lift+1e-4);
+        [flatten]if(lift>=1){
+            float most=max(max(lift,2.5),.6*coated);
+            float thick=saturate((lift-1)/(most-1));
+            float changed=max(laid,saturate(abs(log2(coated))*2));
+            float3 grey=shaded*(1+thick*(lerp(most/coated,lerp(1.3,.7,laid),changed)-1));
+            float core=saturate((lift-4)/(lift+2));
+            float3 lit=shaded*(1-core)+max(drawn-drawn/lift*(1-core),0);
+            shaded=lerp(grey,lit,glow);
+        }else{
+            shaded=lerp(shaded*lift,shaded,laid);
+        }
+    }
+    float3 color=lerp(shaded,veiled,smoke);
+    float transmit=frontKnown?1-smoke:1;
+    [branch]if(transmit<.995){
+        float3 drawn=Grade(source,dist);
+        float3 own=max(drawn-drawn/lift*transmit,0);
+        own=lerp(own,own*(veiled+1e-4)/(drawn+1e-4),smoke);
+        color=ground*transmit+own;
+    }
+    return lerp(color,smoke.xxx,step(.5,smokeInfo.w));
+}
+float4 AtmosphereDebugPS(Screen i,uint sample:SV_SampleIndex):SV_Target {
+    float2 pixel=SamplePixel(i.position.xy,sample);
+#if COLOR_MS
+    float depth=ReadSampleDepth(pixel,sample);
+    float3 color=NativePostLinear(sourceColor.Load(int2(pixel),sample).rgb);
+#else
+    float depth=ReadScene(pixel);
+    float3 color=NativePostLinear(sourceColor.Load(int3(pixel,0)).rgb);
+#endif
+    bool sky=IsSky(depth);
+    [branch]if(!sky && !IsSkyboxGeometry(depth)){
+        float2 at=DepthTexelCenter(pixel);
+        uint chosenSample;float raw=ReadRawSampleDepthSel(at,sample,chosenSample);
+        bool viewmodel=IsViewmodelFromRaw(at,raw,chosenSample);
+        float3 position=ReceiverPositionRaw(at,depth,raw,viewmodel);
+        float distance=length(position-camera.xyz);
+        float3 baseNormal=SurfaceNormalAt(at,depth,sample,false,position,viewmodel);
+        float3 normal=FilterSurfaceNormalAt(at,depth,sample,false,baseNormal,viewmodel?12:6,max(1.5,distance*.01),position,viewmodel);
+        [branch]if(!viewmodel&&any(at!=pixel))position=SurfacePointAt(pixel,position,baseNormal);
+        float nativeCoverage=0;
+        [branch]if(viewmodelInfo.y>.5){
+#if COLOR_MS
+            nativeCoverage=nativeMaterialCoverage.Load((int2)pixel,sample);
+#else
+            nativeCoverage=nativeMaterialCoverage.Load(int3(pixel,0));
+#endif
+        }
+        [branch]if(shadowDebug.y>0){
+            WeatherCoverData wd=WeatherCoverFull(position,normal);float3 cover=wd.cover;
+            const bool drifts=shadowDebug.y>1.5;
+            float3 openCol=drifts?lerp(float3(.04,.14,.18),float3(.18,.18,.18),smoothstep(.45,.82,wd.skyHemisphere)):float3(.18,.18,.18);
+            float3 view=lerp(float3(.01,.015,.07),openCol,cover.x)+float3(0,.14,0)*(1-cover.x)*smoothstep(.03,.45,cover.y);
+            color=view+(drifts?float3(.22,.11,0)*wd.wallProx+float3(.22,.02,.20)*wd.cornerConc
+                              :float3(.2,.02,0)*smoothstep(.06,.5,cover.z)+FootMarks(position).xyx*.5);
+        }else [branch]if(shadowDebug.x>0){
+            int cascade=SunCascadeAt(position);
+            float visibility=CL_contactShadows>0?WorldSunShadowSoft(position+SunDirection()*shadowInfo.y,normal,viewmodel):1;
+            float3 tint=cascade==1?float3(1,.15,.15):cascade==2?float3(.15,1,.15):cascade==3?float3(.25,.45,1):cascade==4?float3(1,.85,.2):float3(1,0,1);
+            color=tint*(cascade==0?.18:lerp(.05,.18,visibility));
+        }else [branch]if(relightDebug.x>3.5){
+            color=saturate(RelightIrradiance(position,normal));
+        }else [branch]if(relightDebug.x>0){
+            float reaching,energy;RelightProbe(position,normal,pixel,reaching,energy);
+            color=relightDebug.x<1.5?RelightHeat(reaching,1./128):relightDebug.x<2.5?RelightHeat(log2(1+energy),1./8):(nativeCoverage>0?float3(0,nativeCoverage,0):float3(1,0,1))*.06;
+        }
+    }else{
+        color=Grade(color,8000);
+    }
+    return float4(NativePostColor(color),1);
+}
+)HLSL"
+R"HLSL(
+float3 AtmosphereReadSource(float2 pixel,float depth,uint sample) {
+    float3 source=NativePostLinear(ReadSource(pixel,sample));
+#if DEPTH_MS && !COLOR_MS
+    [branch]if(CL_sky>0&&relightSunColor.w<.5&&!IsSky(depth)){
+        float share=EdgeSkyShare(pixel);
+        [branch]if(share>0){
+            float found;float3 drawn=NativePostLinear(EdgeSkyColor(pixel,found,true));
+            if(found>0)source=max(source+share*CL_sky*(SkyColor(normalize(World(pixel,camera.w>0?.00001:.99999)-camera.xyz),1,false)-drawn),0);
+        }
+    }
+#endif
+    return source;
+}
+float4 AtmosphereBase(float2 pixel,uint sample) {
+#if COLOR_MS
+    float depth=ReadSampleDepth(pixel,sample);
+    uint sIdx=sample;
+#else
+    float depth=ReadScene(pixel);
+    uint sIdx=0;
+#endif
+    float3 source=AtmosphereReadSource(pixel,depth,sIdx);
+    float lift,glow;
+    bool frontKnown=AtmosphereFrontEffect(pixel,source,lift,glow);
+    frontEffectLift=lift;snowLaid=0;
+    float3 color=source/lift;
+    bool sky=IsSky(depth);
+    float2 at=DepthTexelCenter(pixel);
+    uint chosenSample;float raw=sky?0:ReadRawSampleDepthSel(at,sIdx,chosenSample);
+    bool viewmodel=sky?false:IsViewmodelFromRaw(at,raw,chosenSample);
+    float3 position=sky?camera.xyz:ReceiverPositionRaw(at,depth,raw,viewmodel);
+    float distance=sky?8000:length(position-camera.xyz);
+    [branch]if(sky && CL_sky>0 && relightSunColor.w<.5)
+        color=lerp(color,SkyColor(normalize(World(pixel,camera.w>0?.00001:.99999)-camera.xyz),1,false),CL_sky);
+    bool ownedPath=false;
+    [branch]if(!sky && !IsSkyboxGeometry(depth) && (viewmodelInfo.w>.5 || viewmodelInfo.z>.5 || CL_relight>0 || CL_sunRelight>0 || lighting.x>0 || (CL_worldGi>=.5 && CL_bounce>0) || AtmosphereNeedsSnowPass() || AtmosphereNeedsWetPass())){
+        bool needLitNormal=CL_relight>0||CL_sunRelight>0||lighting.x>0||(CL_worldGi>=.5&&CL_bounce>0)||viewmodelInfo.y>.5||viewmodelInfo.w>.5;
+        float3 baseNormal=SurfaceNormalAt(at,depth,sIdx,false,position,viewmodel);
+        float3 normal=needLitNormal?FilterSurfaceNormalAt(at,depth,sIdx,false,baseNormal,viewmodel?12:6,max(1.5,distance*.01),position,viewmodel):baseNormal;
+        [branch]if(!viewmodel&&any(at!=pixel)){position=SurfacePointAt(pixel,position,baseNormal);distance=length(position-camera.xyz);}
+        float4 material=0;
+        float nativeCoverage=0;float3 nativeBase=0,nativeWithoutFixtures=0;
+        [branch]if(viewmodelInfo.y>.5){
+#if COLOR_MS
+            material=nativeMaterialColor.Load((int2)pixel,sIdx);
+            nativeCoverage=nativeMaterialCoverage.Load((int2)pixel,sIdx);
+            nativeBase=nativeMaterialBaseline.Load((int2)pixel,sIdx).rgb;
+            nativeWithoutFixtures=nativeMaterialWithoutFixtures.Load((int2)pixel,sIdx).rgb;
+#else
+            material=nativeMaterialColor.Load(int3(pixel,0));
+            nativeCoverage=nativeMaterialCoverage.Load(int3(pixel,0));
+            nativeBase=nativeMaterialBaseline.Load(int3(pixel,0)).rgb;
+            nativeWithoutFixtures=nativeMaterialWithoutFixtures.Load(int3(pixel,0)).rgb;
+#endif
+        }
+        float waterLevel=viewmodel?-1e6:WaterLevelAt(position.xy);
+        bool underWater=waterLevel>-5e5&&position.z<waterLevel+3;
+        bool ourLighting=CL_relight>0||viewmodelInfo.z>.5;
+        ownedPath=viewmodelInfo.w>.5&&nativeCoverage>0&&(!underWater||ourLighting);
+        [branch]if(ownedPath){
+            color=relightDebug.z>0?min(material.rgb,relightDebug.z):material.rgb;
+            [branch]if(!viewmodel&&!underWater&&viewmodelInfo.y>.5)color=LampHousingGlow(color,nativeBase,position,pixel);
+        }else{
+            float3 nativeDirect=nativeCoverage>0&&volumeDimensions.w>.5?max(material.rgb-nativeBase,0):float3(-1,-1,-1);
+            [branch]if(viewmodelInfo.z<=.5&&!(underWater&&!ourLighting))color=SurfaceLight(color,position,normal,viewmodel,1,nativeDirect,max(nativeBase-nativeWithoutFixtures,0));
+            [branch]if(viewmodelInfo.z>.5&&!viewmodel&&!underWater){float3 g;if(LampHousingWeight(position,pixel,g)>0)color=max(color,g);}
+        }
+        [branch]if(underWater&&(ownedPath||ourLighting))color=WaterSurfaceShade(color,position,waterLevel);
+    }
+    [branch]if(!AtmosphereNeedsSnowPass() && !AtmosphereNeedsWetPass()){
+        color=AtmosphereFinalizeShade(color,pixel,depth,position,distance,viewmodel,ownedPath);
+        color=AtmospherePostComposite(pixel,depth,source,color,lift,glow,frontKnown,0);
+    }
+    return float4(NativePostColor(color),0);
+}
+float4 AtmosphereBasePS(Screen i,uint sample:SV_SampleIndex):SV_Target {
+#if COLOR_MS
+    [branch]if(!CachedAtmosphereEdge(SamplePixel(i.position.xy,0)))discard;
+#endif
+    return AtmosphereBase(SamplePixel(i.position.xy,sample),sample);
+}
+float4 AtmosphereBasePixelPS(Screen i):SV_Target {
+#if COLOR_MS
+    float2 pixel=SamplePixel(i.position.xy,0);
+    [branch]if(CachedAtmosphereEdge(pixel))discard;
+    return AtmosphereBase(pixel,0);
+#else
+    discard;
+    return 0;
+#endif
+}
+)HLSL"
+R"HLSL(
+float4 AtmosphereSnow(float2 pixel,uint sample) {
+#if COLOR_MS
+    float depth=ReadSampleDepth(pixel,sample);
+    uint sIdx=sample;
+#else
+    float depth=ReadScene(pixel);
+    uint sIdx=0;
+#endif
+    float3 color=NativePostLinear(ReadColor4(pixel,sIdx).rgb);
+    float3 source=AtmosphereReadSource(pixel,depth,sIdx);
+    float lift,glow;
+    bool frontKnown=AtmosphereFrontEffect(pixel,source,lift,glow);
+    snowLaid=0;frontEffectLift=lift;
+    bool sky=IsSky(depth);
+    bool skybox=IsSkyboxGeometry(depth);
+    float2 at=DepthTexelCenter(pixel);
+    uint chosenSample;float raw=sky?0:ReadRawSampleDepthSel(at,sIdx,chosenSample);
+    bool viewmodel=sky?false:IsViewmodelFromRaw(at,raw,chosenSample);
+    float3 position=sky?camera.xyz:ReceiverPositionRaw(at,depth,raw,viewmodel);
+    float distance=sky?8000:length(position-camera.xyz);
+    bool ownedPath=false;
+    float laid=0;
+    [branch]if(!sky && !skybox){
+        float3 baseNormal=SurfaceNormalAt(at,depth,sIdx,false,position,viewmodel);
+        float3 rawPosition=position;
+        float rawDistance=distance;
+        [branch]if(!viewmodel&&any(at!=pixel)){position=SurfacePointAt(pixel,position,baseNormal);distance=length(position-camera.xyz);}
+        ownedPath=IsOwnedMaterialPixel(pixel,sIdx,position,viewmodel);
+        [branch]if(!ownedPath && (GroundDeposit()>0 || sandInfo.z>.5)){
+            bool needLitNormal=CL_relight>0||CL_sunRelight>0||lighting.x>0||(CL_worldGi>=.5&&CL_bounce>0)||viewmodelInfo.y>.5||viewmodelInfo.w>.5;
+            float3 normal=needLitNormal?FilterSurfaceNormalAt(at,depth,sIdx,false,baseNormal,viewmodel?12:6,max(1.5,rawDistance*.01),rawPosition,viewmodel):baseNormal;
+            float3 coating=normal;
+            [branch]if(GroundDeposit()>0)coating=CoatingNormalAt(at,depth,sIdx,normal,rawPosition,viewmodel);
+            float mapLuminance=dot(max(source/lift,0),float3(.2126,.7152,.0722));
+            int actorState=-1;
+            color=ApplyCoatingsSnowOnlyEx(color,position,normal,coating,mapLuminance,viewmodel,pixel,laid,actorState);
+            [branch]if(!viewmodel && sandInfo.z>.5){
+                bool isActor=actorState>=0?(actorState>0):CoatingActor(position,normal);
+                if(!isActor)color*=TumbleweedShadow(position,normal);
+            }
+        }
+    }
+    [branch]if(!AtmosphereNeedsWetPass()){
+        color=AtmosphereFinalizeShade(color,pixel,depth,position,distance,viewmodel,ownedPath);
+        color=AtmospherePostComposite(pixel,depth,source,color,lift,glow,frontKnown,laid);
+    }
+    return float4(NativePostColor(color),laid);
+}
+float4 AtmosphereSnowPS(Screen i,uint sample:SV_SampleIndex):SV_Target {
+#if COLOR_MS
+    [branch]if(!CachedAtmosphereEdge(SamplePixel(i.position.xy,0)))discard;
+#endif
+    return AtmosphereSnow(SamplePixel(i.position.xy,sample),sample);
+}
+float4 AtmosphereSnowPixelPS(Screen i):SV_Target {
+#if COLOR_MS
+    float2 pixel=SamplePixel(i.position.xy,0);
+    [branch]if(CachedAtmosphereEdge(pixel))discard;
+    return AtmosphereSnow(pixel,0);
+#else
+    discard;
+    return 0;
+#endif
+}
+float4 AtmosphereWet(float2 pixel,uint sample) {
+#if COLOR_MS
+    float depth=ReadSampleDepth(pixel,sample);
+    uint sIdx=sample;
+#else
+    float depth=ReadScene(pixel);
+    uint sIdx=0;
+#endif
+    float4 prev=ReadColor4(pixel,sIdx);
+    float3 color=NativePostLinear(prev.rgb);
+    float laid=prev.a;
+    float3 source=AtmosphereReadSource(pixel,depth,sIdx);
+    float lift,glow;
+    bool frontKnown=AtmosphereFrontEffect(pixel,source,lift,glow);
+    snowLaid=laid;frontEffectLift=lift;
+    bool sky=IsSky(depth);
+    bool skybox=IsSkyboxGeometry(depth);
+    float2 at=DepthTexelCenter(pixel);
+    uint chosenSample;float raw=sky?0:ReadRawSampleDepthSel(at,sIdx,chosenSample);
+    bool viewmodel=sky?false:IsViewmodelFromRaw(at,raw,chosenSample);
+    float3 position=sky?camera.xyz:ReceiverPositionRaw(at,depth,raw,viewmodel);
+    float distance=sky?8000:length(position-camera.xyz);
+    bool ownedPath=false;
+    [branch]if(!sky && !skybox){
+        float3 baseNormal=SurfaceNormalAt(at,depth,sIdx,false,position,viewmodel);
+        float3 rawPosition=position;
+        float rawDistance=distance;
+        [branch]if(!viewmodel&&any(at!=pixel)){position=SurfacePointAt(pixel,position,baseNormal);distance=length(position-camera.xyz);}
+        ownedPath=IsOwnedMaterialPixel(pixel,sIdx,position,viewmodel);
+        [branch]if(!ownedPath && AtmosphereNeedsWetPass()){
+            bool needLitNormal=CL_relight>0||CL_sunRelight>0||lighting.x>0||(CL_worldGi>=.5&&CL_bounce>0)||viewmodelInfo.y>.5||viewmodelInfo.w>.5;
+            float3 normal=needLitNormal?FilterSurfaceNormalAt(at,depth,sIdx,false,baseNormal,viewmodel?12:6,max(1.5,rawDistance*.01),rawPosition,viewmodel):baseNormal;
+            float3 coating=normal;
+            [branch]if(CL_wet>0||CL_puddles>0||(CL_snow>0&&!SandLies()))coating=CoatingNormalAt(at,depth,sIdx,normal,rawPosition,viewmodel);
+            float mapLuminance=dot(max(source/lift,0),float3(.2126,.7152,.0722));
+            float3 sharedCover;bool hasSharedCover;int actorState;
+            color=ApplyCoatingsWetOnly(color,position,normal,coating,mapLuminance,viewmodel,pixel,laid,sharedCover,hasSharedCover,actorState);
+            [branch]if(!viewmodel && weatherParams.z==1 && weatherColor.w>0){
+                bool isActor=actorState>=0?(actorState>0):CoatingActor(position,normal);
+                if(!isActor)color=ActiveRainImpactsWithCover(color,position,normal,pixel,sIdx,sharedCover,hasSharedCover);
+            }
+        }
+    }
+    color=AtmosphereFinalizeShade(color,pixel,depth,position,distance,viewmodel,ownedPath);
+    color=AtmospherePostComposite(pixel,depth,source,color,lift,glow,frontKnown,laid);
+    return float4(NativePostColor(color),1);
+}
+float4 AtmosphereWetPS(Screen i,uint sample:SV_SampleIndex):SV_Target {
+#if COLOR_MS
+    [branch]if(!CachedAtmosphereEdge(SamplePixel(i.position.xy,0)))discard;
+#endif
+    return AtmosphereWet(SamplePixel(i.position.xy,sample),sample);
+}
+float4 AtmosphereWetPixelPS(Screen i):SV_Target {
+#if COLOR_MS
+    float2 pixel=SamplePixel(i.position.xy,0);
+    [branch]if(CachedAtmosphereEdge(pixel))discard;
+    return AtmosphereWet(pixel,0);
+#else
+    discard;
+    return 0;
+#endif
+}
+)HLSL"
+R"HLSL(
 float Random01(uint n) { n^=n>>16;n*=0x7feb352dU;n^=n>>15;n*=0x846ca68bU;n^=n>>16;return (n&0xffffff)/16777216.0; }
 float Wrap(float x,float size) { return x-floor(x/size)*size; }
 // Mirror of RainDropVariation in EnvironmentWeatherMath.h: the size setting is the LARGEST drop;
@@ -1089,12 +1619,10 @@ struct ParticleOutput { float4 position:SV_Position; float2 uv:TEXCOORD0; float 
 // asks it per ray step; the 12-tap SkyOpen is for surfaces, where a roof edge is
 // seen up close.
 float PrecipitationOpenSky(float3 world){
-    if(shelterInfo.x<=0)return 1;
     float4 clip=mul(shelterMatrix,float4(world+float3(0,0,2),1));
     float3 ndc=clip.xyz/clip.w;float2 uv=ndc.xy*float2(.5,-.5)+.5;
-    if(any(uv<0)||any(uv>1)||ndc.z<0)return 1;
-    int resolution=(int)shelterInfo.y;
-    return ShelterCompare(uv*resolution-.5,ndc.z,resolution);
+    bool ok=shelterInfo.x>0&&all(uv>=0)&&all(uv<=1)&&ndc.z>=0;
+    return ok?ShelterCompareUv(uv,ndc.z):1;
 }
 // RainLighting at a fraction of the cost: the full-map sun shadow at one bilinear tap instead of the
 // filtered cascades. Evaluated once per particle (vertex shader) and once per veil pixel; a drop is
@@ -1141,14 +1669,16 @@ float3 WeatherSwirl(float3 rest,float strength,out float3 velocity){
     if(strength<=0)return 0;
     float t=climateClock.x;
     float3 d=0;
-    [unroll]for(int k=0;k<2;++k){
+    [loop]for(int k=0;k<2;++k){
         float size=k==0?380:130,radius=(k==0?62:20)*strength,spin=k==0?2.5:4.9;
         float3 q=rest/size+k*7.31;
         float phase=Noise3(q)*12.566,tilt=Noise3(q*.7+3.1)-.5;
-        float a=t*spin*(Noise3(q+11.7)>.5?1:-1)+phase;
+        float signDir=Noise3(q+11.7)>.5?1:-1;
+        float a=t*spin*signDir+phase;
         float3 u=normalize(float3(1,0,tilt*1.6)),v=normalize(float3(0,1,-tilt*1.2));
-        d+=(u*cos(a)+v*sin(a))*radius;
-        velocity+=(-u*sin(a)+v*cos(a))*radius*spin*(Noise3(q+11.7)>.5?1:-1);
+        float sa,ca;sincos(a,sa,ca);
+        d+=(u*ca+v*sa)*radius;
+        velocity+=(-u*sa+v*ca)*radius*spin*signDir;
     }
     return d;
 }
@@ -1161,8 +1691,13 @@ float WeatherSwirlStrength(){return CL_turbulence*(weatherParams.z==3?.4:weather
 // strands finer than the samples would be drawn as grain).
 float GustStrands(float3 p,float coarse=1){
     float2 q=GustPlace(p,1.6);
-    return Noise3(float3(q.x/(520*coarse),q.y/(46*coarse),p.z/(38*coarse)+climateClock.x*.35))*.6
-          +Noise3(float3(q.x/(210*coarse),q.y/(19*coarse),p.z/(16*coarse)-climateClock.x*.5))*.4;
+    float sum=0;
+    [loop]for(int si=0;si<2;++si){
+        float3 sc=si==0?float3(520,46,38):float3(210,19,16);
+        float zOff=si==0?climateClock.x*.35:-climateClock.x*.5;
+        sum+=Noise3(float3(q.x/(sc.x*coarse),q.y/(sc.y*coarse),p.z/(sc.z*coarse)+zOff))*(si==0?.6:.4);
+    }
+    return sum;
 }
 )HLSL"
 R"HLSL(
@@ -1190,37 +1725,16 @@ R"HLSL(
 // splashes are drawn after the fog composite (they have no depth for it to measure to), so the
 // ground fog and the gusts' drift in front of them are taken here, from the eye to `world`. Drawn over
 // the composite without it, a flake or splash behind a dense bank was painted on top of the bank.
-// The drift is stepped as GustVolumeMarch steps it, without its light; `maxSteps` bounds the walk.
-// One return: see GustVolumeAt.
-float FloorVolumeThrough(float3 world,int maxSteps){
+// The gusts are read from the grid walked once a frame (GustFroxelAt). One return: see GustVolumeAt.
+float FloorVolumeThrough(float3 world){
     float3 ray=world-camera.xyz;float reach=length(ray);
-    float tau=0;
+    float through=1;
     [branch]if(reach>1&&(CL_groundFog>0||CL_gusts>0)){
-        ray/=reach;
-        tau=GroundFogDepthAlong(ray,reach);
-        [branch]if(CL_gusts>0&&GustLookType()>0&&windFluidWindow.z>0){
-            GustLook g=GustLookFor(GustLookType());
-            float show=GustShown(),range=min(reach,3000),layer=g.top+g.lift,climb=max(abs(ray.z),.01),t=0;
-            [loop]for(int i=0;i<maxSteps&&t<range;++i){
-                float3 p=camera.xyz+ray*t;
-                float floorHere=GustFloor(p);
-                float over=p.z-floorHere,above=over-layer;
-                float dt=clamp(4+t*.045,4,180);
-                if(over<layer*2)dt=min(dt,max((max(above,0)+layer/6)/climb,2));
-                if(above>0)dt=max(dt,min(above/max(-ray.z,.04)*.6,300));
-                if(over<-40&&ray.z<0)break;
-                dt=min(dt,range-t);
-                float3 q=camera.xyz+ray*(t+dt*.5);
-                t+=dt;
-                float region=PrecipitationRegion(q);
-                if(region<=0)continue;
-                float d;float sigma=GustVolumeAt(q,GustFloor(q),g,true,d);
-                if(sigma<=0)continue;
-                tau+=sigma*region*max(PrecipitationOpenSky(q),CoverReach(q).x)*show*(1-smoothstep(2400,3000,t))*dt;
-            }
-        }
+        through=exp(-GroundFogDepthAlong(ray/reach,reach));
+        float4 clip=mul(viewProjection,float4(world,1));
+        [branch]if(CL_gusts>0&&clip.w>0)through*=1-GustFroxelAt((clip.xy/clip.w*float2(.5,-.5)+.5)*dimensions.xy,reach).a;
     }
-    return exp(-tau);
+    return through;
 }
 )HLSL"
 R"HLSL(
@@ -1384,7 +1898,7 @@ WeatherParticle EvalWeatherParticle(uint instance) {
              (c0.y<-c0.w&&c1.y<-c1.w&&c2.y<-c2.w&&c3.y<-c3.w)||
              (c0.y>c0.w&&c1.y>c1.w&&c2.y>c2.w&&c3.y>c3.w);
     if(off)return wp;
-    alpha*=CL_particleOpacity*FloorVolumeThrough(p,80);
+    alpha*=CL_particleOpacity*FloorVolumeThrough(p);
     if(alpha<=0)return wp;
     rnd.x+=ashKind*2;
     float3 light=1;
@@ -1412,11 +1926,9 @@ R"HLSL(
     if(slot<(uint)weatherRegionHigh.w)weatherParticlesOut[slot]=wp;
 }
 ParticleOutput WeatherVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
-    float2 corners[6]={float2(-1,-1),float2(-1,1),float2(1,1),float2(-1,-1),float2(1,1),float2(1,-1)};
+    static const float2 corners[6]={float2(-1,-1),float2(-1,1),float2(1,1),float2(-1,-1),float2(1,1),float2(1,-1)};
     float2 uv=corners[vertex];
-    WeatherParticle wp=(WeatherParticle)0;
-    [branch]if(((uint)weatherReach.w&1u)!=0u)wp=weatherParticles[instance];
-    else wp=EvalWeatherParticle(instance);
+    WeatherParticle wp=weatherParticles[instance];
     ParticleOutput o=(ParticleOutput)0;
     if(wp.posAlpha.w<=0){o.position=float4(2,2,2,1);return o;}
     o.world=wp.posAlpha.xyz+wp.rightAxis.xyz*uv.x+wp.upAxis.xyz*uv.y;
@@ -1581,7 +2093,7 @@ float4 WeatherVeilPS(Screen i):SV_Target {
     [branch] if(smokeCover>0&&coverage>0){float entry;coverage*=1-smokeCover*SmokeRayShare(dir,t1,entry);}
     if(coverage<=0)return 0;
     float3 p=camera.xyz+dir*(weighted/max(tau,1e-9));
-    coverage*=FloorVolumeThrough(p,24); // the ground fog and drift in front of it (see FloorVolumeThrough)
+    coverage*=FloorVolumeThrough(p); // the ground fog and drift in front of it (see FloorVolumeThrough)
     if(coverage<=0)return 0;
     // Falling rain and snow take the light of the scene behind them, read at the pixel and at four
     // points a little way off it. That suits thin streaks. (What a gust blows along the ground is a

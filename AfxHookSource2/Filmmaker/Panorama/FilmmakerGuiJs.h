@@ -125,12 +125,16 @@ R"FMJS(
 
     // ---- state ----
     var demos = [];
+    var isScanning = false, hiddenCount = 0;
     var sel = -1, selPlayer = -1;
     var selKey = null;              // stable key of the selected demo (survives refreshes)
     var tilePanels = [], playerRowPanels = [];
     var renderedKeys = [], tileSigs = [];  // for diffing the left list across refreshes
     var detailSig = null, detailRendered = false;
-    var body = null, listPanel = null, info = null, emptyMsg = null, demoTitle = null;
+    var body = null, listPanel = null, infoOuter = null, info = null, emptyMsg = null, demoTitle = null;
+    var emptyTitle = null, emptyDetail = null, emptyActions = null;
+    var emptyAddFolderBtn = null, emptyAddFileBtn = null, emptyShowAllBtn = null;
+    var searchNavBtn = null, refreshNavBtn = null, clearAllNavBtn = null;
     // Inline rename of the selected demo, on its own title (see buildTitleEditor).
     var demoTitleEdit = null, titleRenaming = false, titleRenamePending = null;
     var titleRenameKey = null;   // which demo the open editor belongs to (see renderDetail)
@@ -155,7 +159,7 @@ R"FMJS(
     }
     // Signature of the right-detail data; the detail only re-renders when it changes.
     function detailSignature(demo) {
-      var s = [demo.map || '', demo.duration || 0, demo.dateText || '', demo.compatibility || '', demo.repairCache || '', demo.networkProtocol || 0, demo.buildNum || 0, demo.hasScoreboard ? 1 : 0, demo.teamScore0, demo.teamScore1, demo.hasRounds ? 1 : 0];
+      var s = [demo.map || '', demo.duration || 0, demo.dateText || '', demo.compatibility || '', demo.repairCache || '', demo.networkProtocol || 0, demo.buildNum || 0, demo.hasScoreboard ? 1 : 0, demo.teamScore0, demo.teamScore1, demo.hasRounds ? 1 : 0, isScanning ? 1 : 0];
       var pl = demo.players || [];
       for (var i = 0; i < pl.length; ++i) { var p = pl[i]; s.push((p.name || '') + ':' + p.k + ',' + p.a + ',' + p.d + ',' + p.score + ',' + (p.mvps || 0) + ',' + p.team + ',' + ((p.perRound && p.perRound.length) || 0)); }
       return s.join('');
@@ -259,53 +263,87 @@ R"FMJS(
       bar.style.horizontalAlign = 'right'; bar.style.verticalAlign = 'center';
       bar.style.height = '52px'; bar.hittest = true;
 
-      function mkNavBtn(id, icon, text, onClick) {
-        if (page.FindChildTraverse(id)) return;
+      function paintNavBtn(b, hovered) {
+        if (!b || (b.IsValid && !b.IsValid())) return;
+        var label = b.__lbl, im = b.__im;
+        var on = b.enabled !== false;
+        try {
+          if (b.__danger) {
+            if (hovered && on) {
+              b.style.backgroundColor = 'rgba(228,91,91,0.22)';
+              b.style.border = '1px solid rgba(228,91,91,0.72)';
+              if (label) label.style.color = '#ff9898ff';
+              if (im) im.style.washColor = '#ff9898';
+            } else {
+              b.style.backgroundColor = 'rgba(0,0,0,0)';
+              b.style.border = '1px solid rgba(0,0,0,0)';
+              if (label) label.style.color = '#9aa3adff';
+              if (im) im.style.washColor = '#9aa3ad';
+            }
+          } else if (hovered && on) {
+            b.style.backgroundColor = '#f0b323ff';
+            b.style.border = '1px solid #ffd87aff';
+            if (label) label.style.color = '#0d0f12ff';
+            if (im) im.style.washColor = '#0d0f12';
+          } else if (b.__active) {
+            b.style.backgroundColor = 'rgba(240,179,35,0.18)';
+            b.style.border = '1px solid rgba(240,179,35,0.68)';
+            if (label) label.style.color = '#ffd766ff';
+            if (im) im.style.washColor = '#ffd766';
+          } else {
+            b.style.backgroundColor = 'rgba(0,0,0,0)';
+            b.style.border = '1px solid rgba(0,0,0,0)';
+            if (label) label.style.color = '#c7ced6ff';
+            if (im) im.style.washColor = '#c7ced6';
+          }
+        } catch (e) {}
+      }
+
+      function mkNavBtn(id, icon, text, onClick, opts) {
+        var existing = page.FindChildTraverse(id);
+        if (existing) return existing;
+        var danger = !!(opts && opts.danger);
         var b = $.CreatePanel('Button', bar, id, {});
         b.style.flowChildren = 'right';
         b.style.width = 'fit-children';   // size to icon+label; never stretch full-width (that overlap let only the last button hover)
         b.style.height = '32px';          // pill height; sits centered in the 52px hover row
         b.style.paddingLeft = '12px'; b.style.paddingRight = '12px';
-        b.style.marginLeft = '6px';
+        b.style.marginLeft = danger ? '14px' : '6px';
         b.style.borderRadius = '4px';
+        b.style.border = '1px solid rgba(0,0,0,0)';
         b.style.verticalAlign = 'center';
+        b.style.transitionProperty = 'background-color, border, opacity';
+        b.style.transitionDuration = '0.12s';
         b.hittest = true;
         // Icon + label are vertically centered as a unit; align the label baseline to
-        // the icon centre so text never rides high above the glyph.
+        // the icon centre so text never rides high above the glyph. Child 0 stays Image
+        // with hittest=false (verify-watch-ui.ps1 contract).
         var im = $.CreatePanel('Image', b, '', { src: icon });
         im.style.width = '15px'; im.style.height = '15px'; im.style.marginRight = '8px';
-        im.style.verticalAlign = 'center'; im.style.washColor = '#c7ced6';
+        im.style.verticalAlign = 'center'; im.style.washColor = danger ? '#9aa3ad' : '#c7ced6';
         im.hittest = false;
         var label = mvmLabel(b, '', { text: text });
         label.style.verticalAlign = 'center'; label.style.fontSize = '14px';
         label.style.fontWeight = 'medium'; label.style.letterSpacing = '0.3px';
-        label.style.color = '#c7ced6ff';
+        label.style.color = danger ? '#9aa3adff' : '#c7ced6ff';
         label.hittest = false;
-        b.SetPanelEvent('onactivate', onClick);
-        // OBVIOUS hover feedback: solid gold fill + dark text/icon. A faint white
-        // overlay was invisible against the blue navbar, so flip the foreground
-        // colors too -- there's no mistaking when the hover is live.
-        b.SetPanelEvent('onmouseover', function () {
-          try {
-            b.style.backgroundColor = '#f0b323ff';
-            label.style.color = '#0d0f12ff';
-            im.style.washColor = '#0d0f12';
-          } catch (e) {}
-        });
-        b.SetPanelEvent('onmouseout', function () {
-          try {
-            b.style.backgroundColor = 'rgba(0,0,0,0)';
-            label.style.color = '#c7ced6ff';
-            im.style.washColor = '#c7ced6';
-          } catch (e) {}
-        });
+        b.__im = im; b.__lbl = label; b.__danger = danger; b.__active = false; b.__hovered = false;
+        b.__paint = paintNavBtn;
+        b.SetPanelEvent('onactivate', function () { if (b.enabled !== false) onClick(); });
+        b.SetPanelEvent('onmouseover', function () { b.__hovered = true; paintNavBtn(b, true); });
+        b.SetPanelEvent('onmouseout', function () { b.__hovered = false; paintNavBtn(b, false); });
+        return b;
       }
       // Order (left->right): Search, Refresh, Clear all. Adding demos moved to the list rail's
       // "+" (FmOrgAddBtn), next to the sort control -- it belongs with the things that change
       // what the LIST contains, not with the page-wide actions.
-      mkNavBtn('FmSearchBtn', 's2r://panorama/images/icons/ui/search.vsvg', T('Search'), function () { toggleSearch(page); });
-      mkNavBtn('FmRefreshBtn', 's2r://panorama/images/icons/ui/refresh.vsvg', T('Refresh'), function () { api.addCommand('refresh'); });
-      mkNavBtn('FmClearAllBtn', 's2r://panorama/images/icons/ui/trash.vsvg', T('Clear all'), function () {
+      searchNavBtn = mkNavBtn('FmSearchBtn', 's2r://panorama/images/icons/ui/search.vsvg', T('Search'), function () { toggleSearch(page); });
+      refreshNavBtn = mkNavBtn('FmRefreshBtn', 's2r://panorama/images/icons/ui/refresh.vsvg', T('Refresh'), function () {
+        if (refreshNavBtn) { refreshNavBtn.__active = true; if (refreshNavBtn.__paint) refreshNavBtn.__paint(refreshNavBtn, refreshNavBtn.__hovered); }
+        api.addCommand('refresh');
+      });
+      clearAllNavBtn = mkNavBtn('FmClearAllBtn', 's2r://panorama/images/icons/ui/trash.vsvg', T('Clear all'), function () {
+        if (!demos.length) return;
         try {
           UiToolkitAPI.ShowGenericPopupOkCancel(
             T('Clear all demos?'),
@@ -320,7 +358,27 @@ R"FMJS(
         } catch (e) {
           $.Msg('[filmmaker] confirmation popup unavailable; nothing was removed.');
         }
-      });
+      }, { danger: true });
+      syncNavButtons();
+    }
+)FMJS"
+// Split for MSVC's ~16380-byte cap on a single raw string literal (C2026).
+R"FMJS(
+    function syncNavButtons() {
+      if (searchNavBtn && (!searchNavBtn.IsValid || searchNavBtn.IsValid())) {
+        searchNavBtn.__active = !!(searchWrap && (!searchWrap.IsValid || searchWrap.IsValid()) && searchWrap.visible);
+        if (searchNavBtn.__paint) searchNavBtn.__paint(searchNavBtn, searchNavBtn.__hovered);
+      }
+      if (refreshNavBtn && (!refreshNavBtn.IsValid || refreshNavBtn.IsValid())) {
+        refreshNavBtn.__active = !!isScanning;
+        if (refreshNavBtn.__paint) refreshNavBtn.__paint(refreshNavBtn, refreshNavBtn.__hovered);
+      }
+      if (clearAllNavBtn && (!clearAllNavBtn.IsValid || clearAllNavBtn.IsValid())) {
+        var hasDemos = demos.length > 0;
+        clearAllNavBtn.enabled = hasDemos;
+        try { clearAllNavBtn.style.opacity = hasDemos ? '1' : '0.35'; } catch (e) {}
+        if (clearAllNavBtn.__paint) clearAllNavBtn.__paint(clearAllNavBtn, hasDemos && clearAllNavBtn.__hovered);
+      }
     }
 
     // The Downloaded navbar RadioButton. Order in the center container is
@@ -431,17 +489,86 @@ R"FMJS(
 
       // Right detail host. matchinfo.xml is loaded into FmMatchInfo (a child) so
       // FmInfo keeps its own background classes and can also hold the empty msg.
-      info = mk(row, 'Panel', 'FmInfo', 'subsection-content__background-color full-width full-height no-flow');
-      var infoOuter = info; // FmInfo stays put; `info` is reassigned to the matchinfo host below.
+      infoOuter = mk(row, 'Panel', 'FmInfo', 'subsection-content__background-color full-width full-height no-flow');
+      info = infoOuter; // `info` is reassigned to FmMatchInfo by buildDetailLayout below; infoOuter stays put.
 
-      var detailHost = mk(info, 'Panel', 'FmMatchInfo', '');
+      var detailHost = mk(infoOuter, 'Panel', 'FmMatchInfo', '');
       detailHost.style.width = '100%'; detailHost.style.height = '100%';
       buildDetailLayout(detailHost);
 
-      emptyMsg = mk(info, 'Panel', 'FmEmptyMsg', 'left-right-flow horizontal-center vertical-center');
+      // Actionable empty-state card: supports First-Run, Scanning/Loading, and Cleared-All
+      // Recovery (1-click Show all -> unhideall) without sending the user hunting for "+".
+      emptyMsg = mk(infoOuter, 'Panel', 'FmEmptyMsg', 'horizontal-center vertical-center');
+      emptyMsg.style.flowChildren = 'down';
+      emptyMsg.style.width = '500px';
+      emptyMsg.style.padding = '28px 32px';
+      emptyMsg.style.backgroundColor = 'rgba(18,22,29,0.90)';
+      emptyMsg.style.border = '1px solid rgba(255,255,255,0.11)';
+      emptyMsg.style.borderRadius = '6px';
+      emptyMsg.style.boxShadow = 'rgba(0,0,0,0.45) 0px 10px 26px 0px';
+
       var ei = mk(emptyMsg, 'Image', '', 'info-icon', { texturewidth: '32', textureheight: '32' });
       try { ei.SetImage('s2r://panorama/images/icons/ui/info.vsvg'); } catch (e) {}
-      mk(emptyMsg, 'Label', '', 'Info-Message', { text: T('No demos found. Use the + button above the list to add a demo folder.') });
+      ei.style.horizontalAlign = 'center'; ei.style.marginBottom = '10px';
+      ei.style.washColor = '#f0b323'; ei.hittest = false;
+
+      emptyTitle = mk(emptyMsg, 'Label', 'FmEmptyTitle', '', { text: T('Your demos') });
+      emptyTitle.style.horizontalAlign = 'center'; emptyTitle.style.width = '100%';
+      emptyTitle.style.textAlign = 'center';
+      emptyTitle.style.fontFamily = 'Stratum2, "Arial Unicode MS"';
+      emptyTitle.style.fontSize = '20px'; emptyTitle.style.fontWeight = 'bold';
+      emptyTitle.style.color = '#eef2f6ff';
+
+      emptyDetail = mk(emptyMsg, 'Label', 'FmEmptyDetail', 'Info-Message', {
+        text: T('No demos found. Use the + button above the list to add a demo folder.')
+      });
+      emptyDetail.style.horizontalAlign = 'center'; emptyDetail.style.width = '100%';
+      emptyDetail.style.marginTop = '8px'; emptyDetail.style.textAlign = 'center';
+      emptyDetail.style.whiteSpace = 'normal';
+      emptyDetail.style.fontSize = '14px'; emptyDetail.style.color = '#aeb8c2ff';
+
+      emptyActions = mk(emptyMsg, 'Panel', 'FmEmptyActions', '');
+      emptyActions.style.flowChildren = 'right';
+      emptyActions.style.horizontalAlign = 'center';
+      emptyActions.style.marginTop = '18px';
+
+      function styleEmptyBtn(b, primary) {
+        b.__primary = !!primary;
+        b.style.backgroundColor = primary ? '#f0b323ff' : '#232933ff';
+        b.style.border = '1px solid ' + (primary ? '#ffd87aff' : 'rgba(255,255,255,0.16)');
+        if (b.__lbl) {
+          b.__lbl.style.color = primary ? '#14110aff' : '#eef2f6ff';
+          b.__lbl.style.fontWeight = primary ? 'bold' : 'medium';
+        }
+      }
+      function mkEmptyBtn(id, text, primary, onClick) {
+        var b = $.CreatePanel('Button', emptyActions, id, {});
+        b.style.height = '38px';
+        b.style.paddingLeft = '16px'; b.style.paddingRight = '16px';
+        b.style.marginLeft = '4px'; b.style.marginRight = '4px';
+        b.style.borderRadius = '4px';
+        b.style.transitionProperty = 'background-color, border, transform';
+        b.style.transitionDuration = '0.12s';
+        var l = mvmLabel(b, '', { text: text });
+        l.style.fontSize = '14px'; l.style.fontFamily = 'Stratum2, "Arial Unicode MS"';
+        l.style.horizontalAlign = 'center'; l.style.verticalAlign = 'center';
+        l.hittest = false;
+        b.__lbl = l;
+        b.__setPrimary = function (isPri) { styleEmptyBtn(b, isPri); };
+        styleEmptyBtn(b, primary);
+        b.SetPanelEvent('onactivate', onClick);
+        b.SetPanelEvent('onmouseover', function () {
+          try { b.style.backgroundColor = b.__primary ? '#ffc845ff' : '#2f3846ff'; } catch (e) {}
+        });
+        b.SetPanelEvent('onmouseout', function () {
+          try { b.style.backgroundColor = b.__primary ? '#f0b323ff' : '#232933ff'; } catch (e) {}
+        });
+        return b;
+      }
+      emptyShowAllBtn = mkEmptyBtn('FmEmptyShowAll', T('Show all'), true, function () { api.addCommand('unhideall'); });
+      emptyShowAllBtn.visible = false;
+      emptyAddFolderBtn = mkEmptyBtn('FmEmptyAddFolder', T('Add demo folder\u2026'), true, function () { api.addCommand('addfolder'); });
+      emptyAddFileBtn = mkEmptyBtn('FmEmptyAddFile', T('Add demo file\u2026'), false, function () { api.addCommand('adddemo'); });
       emptyMsg.visible = false;
 
       // Demo NAME title, shown in the empty banner area above the map/duration/date
@@ -450,11 +577,19 @@ R"FMJS(
       // matchinfo.xml (re)loads into FmMatchInfo.
       demoTitle = mk(infoOuter, 'Label', 'FmDemoTitle', '');
       demoTitle.style.horizontalAlign = 'center'; demoTitle.style.verticalAlign = 'top';
-      demoTitle.style.marginTop = '18px'; demoTitle.style.width = '80%';
+      demoTitle.style.marginTop = '16px'; demoTitle.style.maxWidth = '78%';
+      demoTitle.style.paddingLeft = '12px'; demoTitle.style.paddingRight = '12px';
+      demoTitle.style.paddingTop = '3px'; demoTitle.style.paddingBottom = '4px';
+      demoTitle.style.borderRadius = '4px';
+      demoTitle.style.border = '1px solid rgba(0,0,0,0)';
+      demoTitle.style.backgroundColor = 'rgba(0,0,0,0)';
       demoTitle.style.fontSize = '22px'; demoTitle.style.fontWeight = 'bold';
       demoTitle.style.color = '#ffffffff'; demoTitle.style.textAlign = 'center';
+      demoTitle.style.whiteSpace = 'nowrap';
       demoTitle.style.textOverflow = 'ellipsis'; demoTitle.style.fontFamily = 'Stratum2, "Arial Unicode MS"';
       demoTitle.style.textShadow = '0px 2px 4px 1.0 #000000cc';
+      demoTitle.style.transitionProperty = 'color, background-color, border';
+      demoTitle.style.transitionDuration = '0.12s';
       demoTitle.visible = false;
 
       // THE TITLE IS THE RENAME FIELD.
@@ -473,11 +608,21 @@ R"FMJS(
         try {
           if (titleRenaming) return;
           demoTitle.style.color = '#ffd766ff';
-          UiToolkitAPI.ShowTextTooltipOnPanel(demoTitle, T('Click to rename this demo file'));
+          demoTitle.style.backgroundColor = 'rgba(240,179,35,0.10)';
+          demoTitle.style.border = '1px solid rgba(240,179,35,0.45)';
+          var cur = (sel >= 0 && sel < demos.length) ? demoName(demos[sel]) : '';
+          var tip = T('Click to rename this demo file');
+          if (cur && cur.length > 36) tip = cur + '\n' + tip;
+          UiToolkitAPI.ShowTextTooltipOnPanel(demoTitle, tip);
         } catch (e) {}
       });
       demoTitle.SetPanelEvent('onmouseout', function () {
-        try { demoTitle.style.color = '#ffffffff'; UiToolkitAPI.HideTextTooltip(); } catch (e) {}
+        try {
+          demoTitle.style.color = '#ffffffff';
+          demoTitle.style.backgroundColor = 'rgba(0,0,0,0)';
+          demoTitle.style.border = '1px solid rgba(0,0,0,0)';
+          UiToolkitAPI.HideTextTooltip();
+        } catch (e) {}
       });
 
       demoTitleEdit = mk(infoOuter, 'TextEntry', 'FmDemoTitleEdit', '', { maxchars: '96' });
@@ -503,7 +648,9 @@ R"FMJS(
 
       if (!listPanel) $.Msg('[filmmaker] body build incomplete (FmMatchList missing).');
     }
-
+)FMJS"
+// Split for MSVC's ~16380-byte cap on a single raw string literal (C2026).
+R"FMJS(
     // Load CS2's real matchinfo.xml so its <styles> cascade in and the native
     // scoreboard DOM (with its ids + the round-summary-bar snippet) exists. Then
     // wire up references to the native ids and trim the buttons we do not use.
@@ -530,21 +677,10 @@ R"FMJS(
         ['id-mi-error-delete', 'id-mi-downloading', 'id-mi-download', 'id-mi-souvenir'].forEach(function (id) {
           var b = detailHost.FindChildTraverse(id); if (b) { b.visible = false; b.AddClass('hide'); }
         });
-        // Reuse the native copy-button footprint for the selected demo's project folder. This
-        // keeps Watch aligned with the native page and adds no extra width to the action row.
-        // Re-asserted per selection, NOT set up once here -- see ensureFolderBtn.
+        // Re-assert action-row buttons (Watch primary CTA, Explorer popout, list-only remove).
+        ensureWatchBtn();
         ensureFolderBtn();
-        // The native delete button (bottom-right, next to Watch) becomes our "remove from
-        // list". It does NOT delete the .dem -- re-adding the folder brings it back --
-        // so it is wired per-demo in wireWatch() below rather than here.
-        deleteBtn = detailHost.FindChildTraverse('id-mi-delete');
-        if (deleteBtn) {
-          // matchinfo.xml owns a native delete action. Remove it before installing
-          // our list-only action so a click can never delete the file on disk.
-          try { deleteBtn.ClearPanelEvent('onactivate'); } catch (e) {}
-          deleteBtn.style.opacity = '1'; deleteBtn.hittest = true; deleteBtn.enabled = true;
-          deleteBtn.RemoveClass('hide'); deleteBtn.visible = true;
-        }
+        ensureDeleteBtn();
         if (watchBtn && watchBtn.GetParent()) {
           var actionRow = watchBtn.GetParent();
           repairPanel = actionRow.FindChildTraverse('FmRepairStatus');
@@ -553,14 +689,18 @@ R"FMJS(
           repairPanel.style.flowChildren = 'down';
           repairPanel.style.verticalAlign = 'center';
           repairPanel.style.marginRight = '14px';
-          repairPanel.style.width = '420px';
-          // This is the primary compatibility readout, not caption copy. One line of detail keeps the
-          // old footprint; a long message wraps and the panel grows, so it is never cut off.
-          repairPanel.style.minHeight = '50px'; repairPanel.style.height = 'fit-children';
+          repairPanel.style.paddingLeft = '12px'; repairPanel.style.paddingRight = '12px';
+          repairPanel.style.paddingTop = '6px'; repairPanel.style.paddingBottom = '6px';
+          repairPanel.style.borderRadius = '4px';
+          repairPanel.style.backgroundColor = 'rgba(255,255,255,0.03)';
+          repairPanel.style.border = '1px solid rgba(255,255,255,0.08)';
+          repairPanel.style.width = '380px';
+          // Compact single-line height matches the 48px action bar; wraps cleanly on long messages.
+          repairPanel.style.minHeight = '48px'; repairPanel.style.height = 'fit-children';
           repairLbl = repairPanel.FindChildTraverse('FmRepairStatusText');
           if (!repairLbl) repairLbl = mvmLabel(repairPanel, 'FmRepairStatusText', {});
           repairLbl.style.fontFamily = 'Stratum2, "Arial Unicode MS"';
-          repairLbl.style.fontSize = '17px';
+          repairLbl.style.fontSize = '14px';
           repairLbl.style.fontWeight = 'bold';
           repairLbl.style.letterSpacing = '0.5px';
           repairLbl.style.textOverflow = 'ellipsis';
@@ -568,18 +708,20 @@ R"FMJS(
           repairDetailLbl = repairPanel.FindChildTraverse('FmRepairStatusDetail');
           if (!repairDetailLbl) repairDetailLbl = mvmLabel(repairPanel, 'FmRepairStatusDetail', {});
           repairDetailLbl.style.fontFamily = 'Stratum2, "Arial Unicode MS"';
-          repairDetailLbl.style.fontSize = '14px';
+          repairDetailLbl.style.fontSize = '13px';
           repairDetailLbl.style.color = '#aeb8c2ff';
           repairDetailLbl.style.width = '100%';
           repairDetailLbl.style.whiteSpace = 'normal';
           repairTrack = repairPanel.FindChildTraverse('FmRepairProgressTrack');
           if (!repairTrack) repairTrack = $.CreatePanel('Panel', repairPanel, 'FmRepairProgressTrack', {});
-          repairTrack.style.width = '100%'; repairTrack.style.height = '4px';
-          repairTrack.style.marginTop = '4px'; repairTrack.style.overflow = 'clip';
+          repairTrack.style.width = '100%'; repairTrack.style.height = '5px';
+          repairTrack.style.marginTop = '5px'; repairTrack.style.overflow = 'clip';
+          repairTrack.style.borderRadius = '3px';
           repairTrack.style.backgroundColor = 'rgba(240,179,35,0.18)';
           repairFill = repairTrack.FindChildTraverse('FmRepairProgressFill');
           if (!repairFill) repairFill = $.CreatePanel('Panel', repairTrack, 'FmRepairProgressFill', {});
-          repairFill.style.width = '78px'; repairFill.style.height = '4px';
+          repairFill.style.width = '84px'; repairFill.style.height = '5px';
+          repairFill.style.borderRadius = '3px';
           repairFill.style.backgroundColor = '#f0b323ff';
           try { actionRow.MoveChildBefore(repairPanel, watchBtn); } catch (e) {}
           updateRepairStatus();
@@ -765,7 +907,8 @@ R"FMJS(
       setMapIcon(tile.FindChildTraverse('mapicon'), demo.map);
       var modeIcon = tile.FindChildTraverse('modeicon');
       if (modeIcon) { try { modeIcon.SetImage('s2r://panorama/images/icons/ui/competitive.vsvg'); } catch (e) {} }
-      var mapName = tile.FindChildTraverse('mapname'); if (mapName) mapName.text = mapDisplay(demo.map);
+      var mapName = tile.FindChildTraverse('mapname');
+      if (mapName) { mvmFit(mapName); mapName.text = mapDisplay(demo.map); }
 
       var s0 = tile.FindChildTraverse('score_team0');
       var sv = tile.FindChildTraverse('vs');
@@ -790,6 +933,22 @@ R"FMJS(
       }
       var dl = tile.FindChildTraverse('id-download-state'); if (dl) dl.AddClass('downloaded');
       paintCompatibilityBadge(tile, demo);
+      // Explain special compatibility markers on hover (keeps left rail visually uncluttered).
+      var tip = '';
+      if (demo.repairCache === 'repaired') tip = T('VALIDATED REPAIR') + '  \u00b7  ' + T('Ready to watch');
+      else if (demo.compatibility === 'legacy') tip = T('LEGACY DEMO') + '  \u00b7  ' + T('Compatibility has not been checked yet');
+      else if (demo.compatibility === 'unsupported') tip = T('UNSUPPORTED DEMO') + '  \u00b7  ' + T('Build {0} \u00b7 protocol {1}', demo.buildNum || '?', demo.networkProtocol || '?');
+      else if (demo.compatibility === 'csgo') tip = T('CS:GO DEMO') + '  \u00b7  ' + T('Pick a Workshop port or CS2 map before playing');
+      tile.__fmTip = tip;
+      if (!tile.__fmTipWired) {
+        tile.__fmTipWired = true;
+        tile.SetPanelEvent('onmouseover', function () {
+          try { if (tile.__fmTip) UiToolkitAPI.ShowTextTooltipOnPanel(tile, tile.__fmTip); } catch (e) {}
+        });
+        tile.SetPanelEvent('onmouseout', function () {
+          try { UiToolkitAPI.HideTextTooltip(); } catch (e) {}
+        });
+      }
     }
 
     function setCheckedTile(i) { for (var t = 0; t < tilePanels.length; ++t) { try { tilePanels[t].checked = (t === i); } catch (e) {} } }
@@ -894,7 +1053,8 @@ R"FMJS(
 
       if (!(demo.hasScoreboard && demo.players && demo.players.length)) {
         if (ctTable) {
-          var no = mvmLabel(ctTable, '', { text: T('No scoreboard data for this demo.') });
+          var noText = isScanning ? T('Getting ready...') : T('No scoreboard data for this demo.');
+          var no = mvmLabel(ctTable, '', { text: noText });
           no.style.padding = '20px'; no.style.color = '#8b949c';
         }
         if (playerStats) playerStats.AddClass('mi-player-stats__collapse');
@@ -1008,28 +1168,40 @@ R"FMJS(
     }
 
     function selectPlayer(i) {
+      var prev = selPlayer;
       selPlayer = i;
       var demo = demos[sel];
       if (!demo || !demo.players) return;
       var p = demo.players[i];
-      if (playerRowPanels[selPlayer]) { try { playerRowPanels[selPlayer].checked = false; } catch (e) {} }
-      if (playerRowPanels[i]) { try { playerRowPanels[i].checked = true; } catch (e) {} }
+      if (prev >= 0 && prev !== i && playerRowPanels[prev]) {
+        try { playerRowPanels[prev].checked = false; } catch (e) {}
+        try { playerRowPanels[prev].style.backgroundColor = 'rgba(0,0,0,0)'; } catch (e) {}
+      }
+      if (playerRowPanels[i]) {
+        try { playerRowPanels[i].checked = true; } catch (e) {}
+        try { playerRowPanels[i].style.backgroundColor = 'rgba(240,179,35,0.12)'; } catch (e) {}
+      }
       fillRoundStats(p);
     }
 
     function bestPlayerIndex(players) { var b = 0; for (var k = 1; k < players.length; ++k) if ((players[k].score || 0) > (players[b].score || 0)) b = k; return b; }
 
     function startRepairProgress() {
-      if (!repairTrack || !repairFill) return;
+      if (!repairTrack || !repairFill || (repairFill.IsValid && !repairFill.IsValid())) return;
       repairTrack.visible = true;
       if (repairProgressRunning) return;
       repairProgressRunning = true;
       var token = ++repairProgressToken;
-      var x = -78;
+      var x = -84;
       function step() {
-        if (!repairProgressRunning || token !== repairProgressToken || !repairFill) return;
-        x += 8; if (x > 330) x = -78;
-        repairFill.style.position = x + 'px 0px 0px';
+        if (!repairProgressRunning || token !== repairProgressToken || !repairFill || (repairFill.IsValid && !repairFill.IsValid())) {
+          repairProgressRunning = false;
+          return;
+        }
+        var maxX = 356;
+        try { if (repairTrack && repairTrack.actuallayoutwidth > 120) maxX = Math.round(repairTrack.actuallayoutwidth); } catch (e) {}
+        x += 8; if (x > maxX) x = -84;
+        try { repairFill.style.position = x + 'px 0px 0px'; } catch (e) { repairProgressRunning = false; return; }
         $.Schedule(0.035, step);
       }
       step();
@@ -1038,16 +1210,36 @@ R"FMJS(
     function stopRepairProgress() {
       repairProgressRunning = false;
       ++repairProgressToken;
-      if (repairTrack) repairTrack.visible = false;
+      if (repairTrack && (!repairTrack.IsValid || repairTrack.IsValid())) repairTrack.visible = false;
     }
 
-    function showRepairStatus(title, detail, color, progress) {
+    function showRepairStatus(title, detail, color, progress, tone) {
       if (!repairPanel || !repairLbl || !repairDetailLbl) return;
       repairPanel.visible = true;
       repairLbl.text = title;
       repairLbl.style.color = color;
       repairDetailLbl.text = detail || '';
       repairDetailLbl.visible = !!detail;
+      // Keep baseline healthy states quiet so Gold WATCH stays the sole primary focal CTA;
+      // reserve strong tinted cards for actionable/error/progress states.
+      var t = tone || 'calm';
+      if (t === 'warn') {
+        repairPanel.style.backgroundColor = 'rgba(240,179,35,0.10)';
+        repairPanel.style.border = '1px solid rgba(240,179,35,0.45)';
+        repairLbl.style.fontSize = '14px';
+      } else if (t === 'error') {
+        repairPanel.style.backgroundColor = 'rgba(228,91,91,0.14)';
+        repairPanel.style.border = '1px solid rgba(228,91,91,0.55)';
+        repairLbl.style.fontSize = '14px';
+      } else if (t === 'ok') {
+        repairPanel.style.backgroundColor = 'rgba(30,110,66,0.18)';
+        repairPanel.style.border = '1px solid rgba(101,217,149,0.40)';
+        repairLbl.style.fontSize = '14px';
+      } else {
+        repairPanel.style.backgroundColor = 'rgba(255,255,255,0.03)';
+        repairPanel.style.border = '1px solid rgba(255,255,255,0.08)';
+        repairLbl.style.fontSize = '13px';
+      }
       if (progress) startRepairProgress(); else stopRepairProgress();
     }
 
@@ -1058,7 +1250,7 @@ R"FMJS(
       autoPrepared[key] = true;
       autoPreparePendingKey = key;
       setWatchBusy(true);
-      showRepairStatus(T('CHECKING COMPATIBILITY'), T('Checking now; repair starts automatically if required.'), '#f0b323ff', true);
+      showRepairStatus(T('CHECKING COMPATIBILITY'), T('Checking now; repair starts automatically if required.'), '#f0b323ff', true, 'warn');
       api.addCommand('prepare ' + demo.index);
       // If the command cannot begin (for example, the page is being torn down), do not leave a
       // permanently disabled Watch button. A real worker promptly replaces this local pending
@@ -1088,41 +1280,83 @@ R"FMJS(
       setWatchBusy(repairJobBusy || (!!demo && autoPreparePendingKey === tileKey(demo)));
       if (!repairPanel) return;
       if (ownsStatus && state === 1) {
-        showRepairStatus(T('CHECKING COMPATIBILITY'), T('Scanning demo packets; repair is automatic if required.'), '#f0b323ff', true);
+        showRepairStatus(T('CHECKING COMPATIBILITY'), T('Scanning demo packets; repair is automatic if required.'), '#f0b323ff', true, 'warn');
       } else if (ownsStatus && state === 2) {
-        showRepairStatus(T('REPAIRING LEGACY DEMO'), text, '#f0b323ff', true);
+        showRepairStatus(T('REPAIRING LEGACY DEMO'), text, '#f0b323ff', true, 'warn');
       } else if (ownsStatus && state === 4) {
-        showRepairStatus(T('REPAIR FAILED'), text, '#e45b5bff', false);
+        showRepairStatus(T('REPAIR FAILED'), text, '#ff8a8aff', false, 'error');
       } else if (ownsStatus && state === 5) {
-        showRepairStatus(T('UNSUPPORTED DEMO VERSION'), text, '#e0a03aff', false);
+        showRepairStatus(T('UNSUPPORTED DEMO VERSION'), text, '#f09a4aff', false, 'warn');
       } else if (demo && demo.repairCache === 'repaired') {
-        showRepairStatus(T('VALIDATED REPAIR'), T('Ready to watch'), '#65d995ff', false);
+        showRepairStatus(T('VALIDATED REPAIR'), T('Ready to watch'), '#65d995ff', false, 'ok');
       } else if (demo && demo.repairCache === 'clean') {
-        showRepairStatus(T('SUPPORTED'), T('Legacy demo checked; no repair needed'), '#65d995ff', false);
+        showRepairStatus(T('SUPPORTED'), T('Legacy demo checked; no repair needed'), '#8cc8a4ff', false, 'calm');
       } else if (demo && demo.compatibility === 'csgo') {
-        showRepairStatus(T('CS:GO DEMO'), T('Pick a Workshop port or CS2 map before playing'), '#f0b323ff', false);
+        showRepairStatus(T('CS:GO DEMO'), T('Pick a Workshop port or CS2 map before playing'), '#f0b323ff', false, 'warn');
       } else if (demo && demo.compatibility === 'unsupported') {
-        showRepairStatus(T('UNSUPPORTED DEMO'), T('Build {0} · protocol {1}', demo.buildNum || '?', demo.networkProtocol || '?'), '#f09a4aff', false);
+        showRepairStatus(T('UNSUPPORTED DEMO'), T('Build {0} · protocol {1}', demo.buildNum || '?', demo.networkProtocol || '?'), '#f09a4aff', false, 'warn');
       } else if (demo && demo.compatibility === 'legacy') {
-        showRepairStatus(T('LEGACY DEMO'), T('Compatibility has not been checked yet'), '#f0b323ff', false);
+        showRepairStatus(T('LEGACY DEMO'), T('Compatibility has not been checked yet'), '#f0b323ff', false, 'warn');
       } else if (demo && demo.compatibility === 'supported') {
-        showRepairStatus(T('SUPPORTED'), T('Current demo version'), '#65d995ff', false);
+        showRepairStatus(T('SUPPORTED'), T('Current demo version'), '#8cc8a4ff', false, 'calm');
       } else if (demo) {
-        showRepairStatus(T('COMPATIBILITY UNKNOWN'), T('Demo header version unavailable'), '#aeb8c2ff', false);
+        showRepairStatus(T('COMPATIBILITY UNKNOWN'), T('Demo header version unavailable'), '#aeb8c2ff', false, 'calm');
       } else {
         repairPanel.visible = false;
         stopRepairProgress();
       }
       maybeAutoPrepare(demo);
     }
+)FMJS"
+// Split for MSVC's ~16380-byte cap on a single raw string literal (C2026).
+R"FMJS(
+    function paintWatchBtn(hovered) {
+      if (!watchBtn || (watchBtn.IsValid && !watchBtn.IsValid())) return;
+      var ready = !watchBusy && !watchUnavailable;
+      var bg, border, ink, shadow, op;
+      if (watchUnavailable) {
+        bg = '#242a33ff'; border = '1px solid rgba(255,255,255,0.12)';
+        ink = '#8b949cff'; shadow = 'rgba(0,0,0,0) 0px 0px 0px 0px'; op = '0.72';
+      } else if (watchBusy) {
+        bg = '#c7941fff'; border = '1px solid rgba(255,216,122,0.55)';
+        ink = '#14110aff'; shadow = 'rgba(240,179,35,0.20) 0px 0px 10px 0px'; op = '0.80';
+      } else if (hovered) {
+        bg = '#ffc845ff'; border = '1px solid #ffe49cff';
+        ink = '#14110aff'; shadow = 'rgba(240,179,35,0.58) 0px 0px 20px 2px'; op = '1';
+      } else {
+        bg = '#f0b323ff'; border = '1px solid #ffd87aff';
+        ink = '#14110aff'; shadow = 'rgba(240,179,35,0.34) 0px 0px 14px 1px'; op = '1';
+      }
+      try {
+        watchBtn.style.backgroundColor = bg;
+        watchBtn.style.border = border;
+        watchBtn.style.boxShadow = shadow;
+        watchBtn.style.color = ink;
+        watchBtn.style.opacity = op;
+        for (var ci = 0; ci < watchBtn.GetChildCount(); ++ci) {
+          var ch = watchBtn.GetChild(ci);
+          if (!ch) continue;
+          try {
+            ch.style.color = ink;
+            ch.style.fontWeight = 'bold';
+            ch.style.fontSize = '16px';
+            ch.style.letterSpacing = '1px';
+            ch.style.textShadow = 'none';
+            ch.style.washColor = 'none';
+            ch.hittest = false;
+          } catch (e2) {}
+        }
+      } catch (e) {}
+      if (!ready) try { watchBtn.style.transform = 'scale3d(1,1,1)'; } catch (e3) {}
+    }
 
-    // Watch is disabled (and dimmed) while a demo job runs. The neighbouring FmRepairStatus
+    // Watch is disabled (and clearly toned) while a demo job runs. The neighbouring FmRepairStatus
     // label says WHY -- CHECKING / REPAIRING -- so this only has to stop the input.
     function setWatchBusy(busy) {
       watchBusy = busy;
-      if (!watchBtn) return;
+      if (!watchBtn || (watchBtn.IsValid && !watchBtn.IsValid())) return;
       watchBtn.enabled = !busy && !watchUnavailable;
-      watchBtn.style.opacity = (busy || watchUnavailable) ? '0.45' : '1';
+      paintWatchBtn(!!watchBtn.__hovered);
     }
 
 )FMJS"
@@ -1143,6 +1377,48 @@ R"FMJS(
     // looking at a panel we have not already prepared. __fmFolderReady is the marker; it lives on
     // the panel, so a replaced panel arrives without it and is set up again, and an untouched one
     // costs a property read.
+    // Re-assert Watch primary CTA styling (SourceMVM Gold #f0b323 + dark ink) across
+    // matchinfo.xml reloads so it never falls back to Valve's muted dark-olive button.
+    function ensureWatchBtn() {
+      if (!info) return null;
+      var b = info.FindChildTraverse('id-mi-watch');
+      watchBtn = b || null;
+      if (!b || b.__fmWatchReady) return watchBtn;
+      b.__fmWatchReady = true;
+      b.__hovered = false;
+      b.hittestchildren = false;
+      b.style.height = '48px';
+      b.style.minWidth = '148px';
+      b.style.paddingLeft = '22px'; b.style.paddingRight = '22px';
+      b.style.marginRight = '8px';
+      b.style.borderRadius = '4px';
+      b.style.verticalAlign = 'center';
+      b.style.fontFamily = 'Stratum2, "Arial Unicode MS"';
+      b.style.fontSize = '16px';
+      b.style.fontWeight = 'bold';
+      b.style.letterSpacing = '1px';
+      b.style.transitionProperty = 'background-color, box-shadow, transform, opacity';
+      b.style.transitionDuration = '0.12s';
+      b.SetPanelEvent('onmousedown', function () { if (b.enabled) b.style.transform = 'scale3d(0.97,0.97,1)'; });
+      b.SetPanelEvent('onmouseup', function () { b.style.transform = 'scale3d(1,1,1)'; });
+      b.SetPanelEvent('onmouseover', function () {
+        b.__hovered = true;
+        paintWatchBtn(true);
+        if (watchUnavailable || watchBusy) {
+          var tip = watchUnavailable ? T('UNSUPPORTED DEMO') : (repairLbl && repairLbl.text ? repairLbl.text : T('CHECKING COMPATIBILITY'));
+          try { UiToolkitAPI.ShowTextTooltipOnPanel(b, tip); } catch (e) {}
+        }
+      });
+      b.SetPanelEvent('onmouseout', function () {
+        b.__hovered = false;
+        b.style.transform = 'scale3d(1,1,1)';
+        paintWatchBtn(false);
+        try { UiToolkitAPI.HideTextTooltip(); } catch (e) {}
+      });
+      paintWatchBtn(false);
+      return watchBtn;
+    }
+
     function ensureFolderBtn() {
       if (!info) return null;
       var b = info.FindChildTraverse('id-mi-copy');
@@ -1157,43 +1433,91 @@ R"FMJS(
       // never fires. Setting it on the container also covers anything added here later.
       b.hittest = true; b.enabled = true;
       b.hittestchildren = false;
-      b.style.width = '64px'; b.style.height = '48px';
+      b.style.width = '48px'; b.style.height = '48px';
       b.style.marginRight = '8px'; b.style.padding = '0px';
-      b.style.backgroundColor = '#4a5158ff';
-      b.style.transitionProperty = 'transform, background-color';
+      b.style.borderRadius = '4px';
+      b.style.backgroundColor = '#1e242dff';
+      b.style.border = '1px solid rgba(255,255,255,0.16)';
+      b.style.transitionProperty = 'transform, background-color, border';
       b.style.transitionDuration = '0.10s';
-      // An ICON, not the word FOLDER. This sits next to WATCH and a trash can in a row of
-      // 48px-tall square-ish buttons, and it was the only one carrying a word -- which made it
-      // read as a label rather than as one of the actions. popout.vsvg is CS2's own "open this
-      // outside the game" glyph, which is what the button does.
       var icon = $.CreatePanel('Image', b, '', { texturewidth: '20', textureheight: '20' });
       try { icon.SetImage('s2r://panorama/images/icons/ui/popout.vsvg'); } catch (ePop) {}
       icon.style.width = '20px'; icon.style.height = '20px';
       icon.style.horizontalAlign = 'center'; icon.style.verticalAlign = 'center';
-      icon.style.washColor = '#f2f5f7ff';
+      icon.style.washColor = '#dce3ecff';
       icon.hittest = false;
       b.SetPanelEvent('onmousedown', function () { b.style.transform = 'scale3d(0.96,0.96,1)'; });
       b.SetPanelEvent('onmouseup', function () { b.style.transform = 'scale3d(1,1,1)'; });
       b.SetPanelEvent('onmouseover', function () {
-        b.style.backgroundColor = '#626b74ff';
+        b.style.backgroundColor = '#2b3340ff';
+        b.style.border = '1px solid rgba(255,255,255,0.28)';
         try { UiToolkitAPI.ShowTextTooltipOnPanel(b, T('Show demo in Explorer')); } catch (e) {}
       });
       b.SetPanelEvent('onmouseout', function () {
         b.style.transform = 'scale3d(1,1,1)';
-        b.style.backgroundColor = '#4a5158ff';
+        b.style.backgroundColor = '#1e242dff';
+        b.style.border = '1px solid rgba(255,255,255,0.16)';
         try { UiToolkitAPI.HideTextTooltip(); } catch (e) {}
       });
       return folderBtn;
     }
 
+    function ensureDeleteBtn() {
+      if (!info) return null;
+      var b = info.FindChildTraverse('id-mi-delete');
+      deleteBtn = b || null;
+      if (!b || b.__fmDeleteReady) return deleteBtn;
+      b.__fmDeleteReady = true;
+      // matchinfo.xml owns a native delete action. Remove it before installing
+      // our list-only action so a click can never delete the file on disk.
+      try { b.ClearPanelEvent('onactivate'); } catch (e) {}
+      b.style.opacity = '1'; b.hittest = true; b.enabled = true;
+      b.hittestchildren = false;
+      b.RemoveClass('hide'); b.visible = true;
+      b.style.width = '48px'; b.style.height = '48px';
+      b.style.padding = '0px';
+      b.style.borderRadius = '4px';
+      b.style.backgroundColor = '#1e242dff';
+      b.style.border = '1px solid rgba(255,255,255,0.14)';
+      b.style.transitionProperty = 'transform, background-color, border';
+      b.style.transitionDuration = '0.10s';
+      for (var di = 0; di < b.GetChildCount(); ++di) {
+        try {
+          var dc = b.GetChild(di);
+          dc.hittest = false;
+          dc.style.horizontalAlign = 'center';
+          dc.style.verticalAlign = 'center';
+        } catch (eDel) {}
+      }
+      b.SetPanelEvent('onmousedown', function () { b.style.transform = 'scale3d(0.96,0.96,1)'; });
+      b.SetPanelEvent('onmouseup', function () { b.style.transform = 'scale3d(1,1,1)'; });
+      b.SetPanelEvent('onmouseover', function () {
+        b.style.backgroundColor = 'rgba(228,91,91,0.22)';
+        b.style.border = '1px solid rgba(228,91,91,0.72)';
+        try { UiToolkitAPI.ShowTextTooltipOnPanel(b, T('Remove demo?')); } catch (e) {}
+      });
+      b.SetPanelEvent('onmouseout', function () {
+        b.style.transform = 'scale3d(1,1,1)';
+        b.style.backgroundColor = '#1e242dff';
+        b.style.border = '1px solid rgba(255,255,255,0.14)';
+        try { UiToolkitAPI.HideTextTooltip(); } catch (e) {}
+      });
+      return deleteBtn;
+    }
+
     function wireWatch(demo) {
       // Re-resolve first: a matchinfo reload since the last selection would otherwise leave the
-      // handler below on a dead panel.
+      // handlers below on dead panels.
+      ensureWatchBtn();
       ensureFolderBtn();
+      ensureDeleteBtn();
       if (folderBtn) folderBtn.SetPanelEvent('onactivate', (function (idx) {
         return function () { api.addCommand('openfolder ' + idx); };
       })(demo.index));
-      if (watchBtn) watchBtn.text = demo.isCsgo ? T('CHOOSE MAP') : T('WATCH');
+      if (watchBtn) {
+        watchBtn.text = demo.isCsgo ? T('CHOOSE MAP') : T('WATCH');
+        paintWatchBtn(!!watchBtn.__hovered);
+      }
       if (watchBtn) watchBtn.SetPanelEvent('onactivate', (function (idx) {
         return function () {
           // Client-side single flight as well as the engine-side one: a second click before
@@ -1219,8 +1543,19 @@ R"FMJS(
         var mapButton = actionRow.FindChildTraverse('FmWatchMap');
         if (!mapButton) {
           mapButton = csgoPortMakeBtn(actionRow, T('CHOOSE MAP'), false, function () {}, 'FmWatchMap');
-          mapButton.style.height = '36px';
+          mapButton.style.height = '48px';
+          mapButton.style.paddingLeft = '16px'; mapButton.style.paddingRight = '16px';
           mapButton.style.marginRight = '8px';
+          mapButton.style.borderRadius = '4px';
+          mapButton.style.backgroundColor = '#1e242dff';
+          mapButton.style.border = '1px solid rgba(255,255,255,0.16)';
+          if (mapButton.__lbl) { mapButton.__lbl.style.color = '#dce3ecff'; mapButton.__lbl.style.fontSize = '13px'; }
+          mapButton.SetPanelEvent('onmouseover', function () {
+            if (mapButton.enabled) { mapButton.style.backgroundColor = '#2b3340ff'; mapButton.style.border = '1px solid rgba(255,255,255,0.28)'; }
+          });
+          mapButton.SetPanelEvent('onmouseout', function () {
+            mapButton.style.backgroundColor = '#1e242dff'; mapButton.style.border = '1px solid rgba(255,255,255,0.16)';
+          });
           actionRow.MoveChildBefore(mapButton, watchBtn);
         }
         mapButton.visible = !demo.isCsgo && demo.compatibility !== 'unsupported';
@@ -1363,23 +1698,47 @@ R"FMJS(
       else fillRoundStats(null);
     }
 
+    function updateEmptyState() {
+      if (!emptyMsg) return;
+      if (isScanning) {
+        if (emptyTitle) emptyTitle.text = T('LOADING...');
+        if (emptyDetail) emptyDetail.text = T('Getting ready...');
+        if (emptyShowAllBtn) emptyShowAllBtn.visible = false;
+        if (emptyAddFolderBtn && emptyAddFolderBtn.__setPrimary) emptyAddFolderBtn.__setPrimary(false);
+        if (emptyActions) emptyActions.visible = false;
+      } else if (hiddenCount > 0) {
+        if (emptyTitle) emptyTitle.text = T('{0} hidden', hiddenCount);
+        if (emptyDetail) emptyDetail.text = T('No demos found. Use the + button above the list to add a demo folder.');
+        if (emptyShowAllBtn) { emptyShowAllBtn.visible = true; if (emptyShowAllBtn.__setPrimary) emptyShowAllBtn.__setPrimary(true); }
+        if (emptyAddFolderBtn && emptyAddFolderBtn.__setPrimary) emptyAddFolderBtn.__setPrimary(false);
+        if (emptyActions) emptyActions.visible = true;
+      } else {
+        if (emptyTitle) emptyTitle.text = T('Your demos');
+        if (emptyDetail) emptyDetail.text = T('No demos found. Use the + button above the list to add a demo folder.');
+        if (emptyShowAllBtn) emptyShowAllBtn.visible = false;
+        if (emptyAddFolderBtn && emptyAddFolderBtn.__setPrimary) emptyAddFolderBtn.__setPrimary(true);
+        if (emptyActions) emptyActions.visible = true;
+      }
+    }
+
     function renderInto() {
       if (!listPanel) return;
       reconcileList();  // stable: only rebuilds rows when the demo SET changes
+      syncNavButtons();
       if (!demos.length) {
-        if (info) {
-          info.visible = true;
-          var emptyDetail = info.FindChildTraverse('FmMatchInfo'); if (emptyDetail) emptyDetail.visible = false;
-        }
+        // `info` IS FmMatchInfo (reassigned in buildDetailLayout); hide it directly so no
+        // ghost scoreboard or Watch row stays painted behind FmEmptyMsg.
+        if (infoOuter) infoOuter.visible = true;
+        if (info) info.visible = false;
         if (demoTitle) demoTitle.visible = false;
         if (demoTitleEdit) { demoTitleEdit.visible = false; titleRenaming = false; }
-        if (emptyMsg) emptyMsg.visible = true;
+        if (emptyMsg) { updateEmptyState(); emptyMsg.visible = true; }
         selKey = null; sel = -1; detailRendered = false;
         return;
       }
       if (emptyMsg) emptyMsg.visible = false;
+      if (infoOuter) infoOuter.visible = true;
       if (info) info.visible = true;
-      var populatedDetail = info && info.FindChildTraverse('FmMatchInfo'); if (populatedDetail) populatedDetail.visible = true;
       // A rename just landed: adopt the new key so the selection follows the file instead of
       // snapping back to the top of the list. Cleared whether or not the demo turned up -- a
       // failed rename must not leave this armed for the next refresh.
@@ -1401,7 +1760,32 @@ R"FMJS(
 )FMJS"
 // ---- demo search (button -> input + suggestion dropdown) ----
 R"FMJS(
-    var searchWrap = null, searchInput = null, searchResults = null;
+    var searchWrap = null, searchInput = null, searchClearBtn = null, searchResults = null, searchTopKey = null;
+
+    function focusSearchInput() {
+      var tries = 0;
+      function grab() {
+        if (!searchWrap || !searchWrap.visible || !searchInput) return;
+        try {
+          if (searchInput.BHasKeyFocus && searchInput.BHasKeyFocus()) return;
+          searchInput.SetFocus();
+        } catch (e) {}
+        if (++tries < 6) $.Schedule(0.05, grab);
+      }
+      $.Schedule(0.0, grab);
+    }
+
+    function closeSearch() {
+      if (searchWrap && (!searchWrap.IsValid || searchWrap.IsValid())) {
+        searchWrap.visible = false;
+        searchWrap.hittest = false;
+      }
+      try { if (searchInput) searchInput.text = ''; } catch (e) {}
+      if (searchClearBtn && (!searchClearBtn.IsValid || searchClearBtn.IsValid())) searchClearBtn.visible = false;
+      if (searchResults && (!searchResults.IsValid || searchResults.IsValid())) searchResults.visible = false;
+      searchTopKey = null;
+      syncNavButtons();
+    }
 
     // Lazily build the search input + dropdown once, parented to the watch page so it
     // floats below the navbar (right side, clear of the friends rail). Inline-styled so
@@ -1416,7 +1800,7 @@ R"FMJS(
       searchWrap.style.flowChildren = 'down';
       searchWrap.style.horizontalAlign = 'right'; searchWrap.style.verticalAlign = 'top';
       searchWrap.style.marginTop = '62px'; searchWrap.style.marginRight = '72px';
-      searchWrap.style.width = '360px';
+      searchWrap.style.width = '380px';
       // High zIndex so the search floats ABOVE the demo detail (the long match name
       // sits right under here and used to show through / overlap it).
       searchWrap.style.zIndex = '1000';
@@ -1424,24 +1808,53 @@ R"FMJS(
       // otherwise keep eating pointer events over the area it covers.
       searchWrap.visible = false; searchWrap.hittest = false;
 
-      searchInput = $.CreatePanel('TextEntry', searchWrap, 'FmSearchInput', { placeholder: T('Search map, player or demo name') });
-      searchInput.style.width = '100%'; searchInput.style.height = '36px';
-      // OPAQUE fill -- nothing behind the box should be visible through it.
-      searchInput.style.backgroundColor = '#15181dff';
-      searchInput.style.border = '1px solid rgba(255,255,255,0.16)';
-      searchInput.style.borderRadius = '4px'; searchInput.style.color = '#eef2f6ff';
-      searchInput.style.paddingLeft = '11px'; searchInput.style.paddingRight = '11px';
+      var inputRow = $.CreatePanel('Panel', searchWrap, 'FmSearchInputRow', {});
+      inputRow.style.flowChildren = 'right';
+      inputRow.style.width = '100%'; inputRow.style.height = '38px';
+      inputRow.style.backgroundColor = '#15181dff';
+      inputRow.style.border = '1px solid rgba(240,179,35,0.65)';
+      inputRow.style.borderRadius = '4px';
+      inputRow.style.boxShadow = 'rgba(0,0,0,0.55) 0px 8px 22px 0px';
+
+      searchInput = $.CreatePanel('TextEntry', inputRow, 'FmSearchInput', { placeholder: T('Search map, player or demo name') });
+      searchInput.style.width = 'fill-parent-flow(1.0)'; searchInput.style.height = '36px';
+      searchInput.style.backgroundColor = 'rgba(0,0,0,0)';
+      searchInput.style.border = '0px solid rgba(0,0,0,0)';
+      searchInput.style.color = '#eef2f6ff';
+      searchInput.style.paddingLeft = '11px'; searchInput.style.paddingRight = '6px';
       searchInput.style.fontSize = '15px';
-      searchInput.style.boxShadow = 'rgba(0,0,0,0.55) 0px 8px 22px 0px';
       searchInput.SetPanelEvent('ontextentrychange', function () { updateSuggestions(); });
       try { $.RegisterEventHandler('TextEntryChanged', searchInput, function () { updateSuggestions(); }); } catch (e) {}
+      searchInput.SetPanelEvent('oninputsubmit', function () { if (searchTopKey) revealDemo(searchTopKey); });
+      searchInput.SetPanelEvent('oncancel', function () { closeSearch(); });
+
+      searchClearBtn = $.CreatePanel('Button', inputRow, 'FmSearchClearBtn', {});
+      searchClearBtn.style.width = '32px'; searchClearBtn.style.height = '36px';
+      searchClearBtn.style.verticalAlign = 'center';
+      searchClearBtn.style.borderRadius = '3px';
+      searchClearBtn.visible = false;
+      var clearIm = $.CreatePanel('Image', searchClearBtn, '', { src: 's2r://panorama/images/icons/ui/cancel.vsvg', texturewidth: '11', textureheight: '11' });
+      clearIm.style.width = '11px'; clearIm.style.height = '11px';
+      clearIm.style.horizontalAlign = 'center'; clearIm.style.verticalAlign = 'center';
+      clearIm.style.washColor = '#9aa3ad'; clearIm.hittest = false;
+      searchClearBtn.SetPanelEvent('onactivate', function () {
+        try { searchInput.text = ''; } catch (e) {}
+        updateSuggestions();
+        focusSearchInput();
+      });
+      searchClearBtn.SetPanelEvent('onmouseover', function () {
+        try { clearIm.style.washColor = '#eef2f6'; UiToolkitAPI.ShowTextTooltipOnPanel(searchClearBtn, T('Clear')); } catch (e) {}
+      });
+      searchClearBtn.SetPanelEvent('onmouseout', function () {
+        try { clearIm.style.washColor = '#9aa3ad'; UiToolkitAPI.HideTextTooltip(); } catch (e) {}
+      });
 
       searchResults = $.CreatePanel('Panel', searchWrap, 'FmSearchResults', {});
       searchResults.style.flowChildren = 'down'; searchResults.style.width = '100%';
-      searchResults.style.marginTop = '4px'; searchResults.style.maxHeight = '340px';
+      searchResults.style.marginTop = '4px'; searchResults.style.maxHeight = '360px';
       searchResults.style.overflow = 'squish scroll';
       searchResults.style.backgroundColor = '#0e1014ff';   // fully opaque dropdown
-      searchResults.style.border = '1px solid rgba(255,255,255,0.12)';
+      searchResults.style.border = '1px solid rgba(255,255,255,0.14)';
       searchResults.style.borderRadius = '4px';
       searchResults.style.boxShadow = 'rgba(0,0,0,0.6) 0px 10px 26px 0px';
       searchResults.visible = false;
@@ -1450,15 +1863,21 @@ R"FMJS(
     function toggleSearch(page) {
       buildSearch(page);
       if (!searchWrap) return;
-      var show = !searchWrap.visible;
-      searchWrap.visible = show; searchWrap.hittest = show;
-      if (show) { try { searchInput.SetFocus(); } catch (e) {} updateSuggestions(); }
-      else { try { searchInput.text = ''; } catch (e) {} if (searchResults) searchResults.visible = false; }
+      if (searchWrap.visible) {
+        closeSearch();
+        return;
+      }
+      searchWrap.visible = true; searchWrap.hittest = true;
+      syncNavButtons();
+      updateSuggestions();
+      focusSearchInput();
     }
 
     // Return the matched text (for the gray sub-line) if this demo matches q, else null.
     function demoMatches(demo, q) {
-      if (mapDisplay(demo.map).toLowerCase().indexOf(q) >= 0) return T('map: {0}', mapDisplay(demo.map));
+      var disp = mapDisplay(demo.map);
+      if (disp.toLowerCase().indexOf(q) >= 0) return T('map: {0}', disp);
+      if (demo.map && ('' + demo.map).toLowerCase().indexOf(q) >= 0) return T('map: {0}', disp);
       if (demoName(demo).toLowerCase().indexOf(q) >= 0) return T('demo: {0}', demoName(demo));
       var pl = demo.players || [];
       for (var i = 0; i < pl.length; ++i) { var n = pl[i].name || ''; if (n && n.toLowerCase().indexOf(q) >= 0) return T('player: {0}', n); }
@@ -1468,37 +1887,81 @@ R"FMJS(
     function updateSuggestions() {
       if (!searchResults) return;
       searchResults.RemoveAndDeleteChildren();
-      var q = ''; try { q = (searchInput.text || '').toLowerCase().trim(); } catch (e) {}
+      searchTopKey = null;
+      var rawQ = ''; try { rawQ = (searchInput.text || '').trim(); } catch (e) {}
+      var q = rawQ.toLowerCase();
+      if (searchClearBtn) searchClearBtn.visible = !!q;
       if (!q) { searchResults.visible = false; return; }
-      var shown = 0;
-      for (var i = 0; i < demos.length && shown < 12; ++i) {
+      var matches = [];
+      for (var i = 0; i < demos.length; ++i) {
         var why = demoMatches(demos[i], q);
-        if (why == null) continue;
-        (function (demo, why) {
+        if (why != null) matches.push({ demo: demos[i], why: why });
+      }
+      if (!matches.length) {
+        var zero = $.CreatePanel('Panel', searchResults, 'FmSearchEmpty', {});
+        zero.style.flowChildren = 'down'; zero.style.width = '100%';
+        zero.style.padding = '14px 14px';
+        var zMsg = mvmLabel(zero, '', { text: T('No match for \u201c{0}\u201d.', rawQ) });
+        zMsg.style.color = '#c7ced6ff'; zMsg.style.fontSize = '14px';
+        zMsg.style.whiteSpace = 'normal'; zMsg.style.width = '100%';
+        var zClear = $.CreatePanel('Button', zero, 'FmSearchZeroClear', {});
+        zClear.style.marginTop = '10px'; zClear.style.height = '30px';
+        zClear.style.paddingLeft = '12px'; zClear.style.paddingRight = '12px';
+        zClear.style.borderRadius = '4px';
+        zClear.style.backgroundColor = 'rgba(240,179,35,0.16)';
+        zClear.style.border = '1px solid rgba(240,179,35,0.55)';
+        var zLbl = mvmLabel(zClear, '', { text: T('Clear search') });
+        zLbl.style.color = '#ffd766ff'; zLbl.style.fontSize = '13px'; zLbl.style.fontWeight = 'medium';
+        zLbl.style.verticalAlign = 'center'; zLbl.hittest = false;
+        zClear.SetPanelEvent('onactivate', function () {
+          try { searchInput.text = ''; } catch (e) {}
+          updateSuggestions();
+          focusSearchInput();
+        });
+        zClear.SetPanelEvent('onmouseover', function () { try { zClear.style.backgroundColor = '#f0b323ff'; zLbl.style.color = '#14110aff'; } catch (e) {} });
+        zClear.SetPanelEvent('onmouseout', function () { try { zClear.style.backgroundColor = 'rgba(240,179,35,0.16)'; zLbl.style.color = '#ffd766ff'; } catch (e) {} });
+        searchResults.visible = true;
+        return;
+      }
+      var countBar = $.CreatePanel('Panel', searchResults, '', {});
+      countBar.style.width = '100%'; countBar.style.padding = '6px 12px';
+      countBar.style.borderBottom = '1px solid rgba(255,255,255,0.08)';
+      var countLbl = mvmLabel(countBar, '', { text: TN(matches.length, '{1} match', '{1} matches', String(matches.length)) });
+      countLbl.style.color = '#8b949cff'; countLbl.style.fontSize = '12px';
+      countLbl.style.fontFamily = 'Stratum2, "Arial Unicode MS"';
+      countLbl.hittest = false;
+
+      searchTopKey = tileKey(matches[0].demo);
+      var shown = Math.min(matches.length, 12);
+      for (var m = 0; m < shown; ++m) {
+        (function (demo, why, isFirst) {
           var rowBtn = $.CreatePanel('Button', searchResults, '', {});
           rowBtn.style.flowChildren = 'down'; rowBtn.style.width = '100%';
           rowBtn.style.paddingTop = '7px'; rowBtn.style.paddingBottom = '7px';
-          rowBtn.style.paddingLeft = '12px'; rowBtn.style.paddingRight = '12px';
+          rowBtn.style.paddingLeft = '10px'; rowBtn.style.paddingRight = '12px';
+          rowBtn.style.borderLeft = isFirst ? '2px solid #f0b323ff' : '2px solid rgba(0,0,0,0)';
+          rowBtn.style.backgroundColor = isFirst ? 'rgba(240,179,35,0.08)' : 'rgba(0,0,0,0)';
           rowBtn.style.borderBottom = '1px solid rgba(255,255,255,0.05)';
-          // Line 1: map name (accent) + cropped demo name, forced to a single line so a
+          // Line 1: map name + cropped demo name, forced to a single line so a
           // long match730_ name can never wrap or overflow the dropdown width.
-          var t = mvmLabel(rowBtn, '', { text: mapDisplay(demo.map) + '  ·  ' + cropName(demoName(demo)) });
+          var t = mvmLabel(rowBtn, '', { text: mapDisplay(demo.map) + '  \u00b7  ' + cropName(demoName(demo)) });
           t.style.color = '#eef2f6ff'; t.style.fontSize = '14px';
           t.style.whiteSpace = 'nowrap'; t.style.textOverflow = 'ellipsis'; t.style.width = '100%';
+          t.hittest = false;
           var sub = mvmLabel(rowBtn, '', { text: cropName(why, 30, 8) }); // gray hint of WHY it matched
           sub.style.color = '#8a93a0ff'; sub.style.fontSize = '12px';
           sub.style.whiteSpace = 'nowrap'; sub.style.textOverflow = 'ellipsis'; sub.style.width = '100%';
-          rowBtn.SetPanelEvent('onmouseover', (function (r) { return function () { try { r.style.backgroundColor = 'rgba(240,179,35,0.16)'; } catch (e) {} }; })(rowBtn));
-          rowBtn.SetPanelEvent('onmouseout', (function (r) { return function () { try { r.style.backgroundColor = 'rgba(0,0,0,0)'; } catch (e) {} }; })(rowBtn));
+          sub.hittest = false;
+          rowBtn.SetPanelEvent('onmouseover', function () { try { rowBtn.style.backgroundColor = 'rgba(240,179,35,0.18)'; } catch (e) {} });
+          rowBtn.SetPanelEvent('onmouseout', function () { try { rowBtn.style.backgroundColor = isFirst ? 'rgba(240,179,35,0.08)' : 'rgba(0,0,0,0)'; } catch (e) {} });
           rowBtn.SetPanelEvent('onactivate', (function (key) { return function () { revealDemo(key); }; })(tileKey(demo)));
-        })(demos[i], why);
-        ++shown;
+        })(matches[m].demo, matches[m].why, m === 0);
       }
-      searchResults.visible = shown > 0;
+      searchResults.visible = true;
     }
 
     // Jump to a demo from a suggestion: switch to the Downloaded tab, select it, and
-    // scroll its tile into view; then close the search.
+    // scroll its tile into view; then close the search (clearing hittest cleanly).
     function revealDemo(key) {
       var page = watchPage();
       var dlBtn = page && downloadedButton(page);
@@ -1509,9 +1972,7 @@ R"FMJS(
         var idx = indexOfKey(key);
         if (idx >= 0 && tilePanels[idx]) { try { tilePanels[idx].ScrollParentToMakePanelFit(3, false); } catch (e) {} }
       });
-      if (searchWrap) searchWrap.visible = false;
-      try { searchInput.text = ''; } catch (e) {}
-      if (searchResults) searchResults.visible = false;
+      closeSearch();
     }
 )FMJS"
 // ---- demo organiser: rail toolbar, folders, drag-to-file (own fragment) ----
@@ -1535,10 +1996,13 @@ R"FMJS(
       var raw = host.GetAttributeString('demos', '');
       var data = null; if (raw) { try { data = JSON.parse(raw); } catch (e) {} }
       demos = (data && data.demos) || [];
+      isScanning = !!(data && data.scanning);
+      hiddenCount = (data && data.hiddenCount) | 0;
       repairStatus = (data && data.repair) || null;
       if (sel >= demos.length) sel = -1;
       applyWatchEdits();   // builds/keeps content ready; never forces tab visible
       updateRepairStatus();
+      syncNavButtons();
     };
     // Organiser payload (sort mode, folders, last-played). Pushed on its own version gate by
     // FilmmakerMenu::PushOrganizer, independently of the demo scan, so this re-renders the list

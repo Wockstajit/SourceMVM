@@ -232,7 +232,9 @@ void LookSc::AlignRows(PanelCtx& c, Column& col, bool compact) {
 	{
 		const std::string autoLabel = a.autoRunning ? TF("Matching {0}%", (int)std::lround(a.autoProgress * 100.0f)) : std::string(T("Auto align"));
 		const char* labels[3] = { autoLabel.c_str(), T("TURN \xE2\x88\x92" "90\xC2\xB0"), T("TURN +90\xC2\xB0") };
-		const ButtonKind kinds[3] = { ButtonKind::Primary, ButtonKind::Plain, ButtonKind::Plain };
+		// On the Map inspector card, PLAY ON is the sole Primary CTA; compact MapView has no PLAY ON beside it.
+		const ButtonKind autoKind = a.autoRunning ? ButtonKind::Toggled : (compact ? ButtonKind::Primary : ButtonKind::Plain);
+		const ButtonKind kinds[3] = { autoKind, ButtonKind::Plain, ButtonKind::Plain };
 		const bool en[3] = { picking && !a.autoRunning, picking, picking };
 		const char* tips[3] = { T("Finds where the demo's map fits on the new one, from both maps' floors and the paths the players walked. A remake of the same map lines up with no offset."),
 			nullptr, nullptr };
@@ -300,18 +302,22 @@ void LookSceneHeadActions(PanelCtx& c, LookSceneCard card, const Rect& r) {
 	if (card == LookSceneCard::Objects) {
 		const char* add = T("+ Add");
 		const float w = ButtonWidth(add);
-		if (Button("add", Rect(x - w, y, x, y + h), add, ButtonKind::Primary)) OpenAddMenu(c, ImVec2(x - w, y + h + S(4.0f)));
+		// Keep <=1 solid Primary CTA per page: + Add leads on Outliner; Library/Decals have their own Place CTA.
+		const ButtonKind addKind = St().page == 0 ? ButtonKind::Primary : ButtonKind::Plain;
+		if (Button("add", Rect(x - w, y, x, y + h), add, addKind)) OpenAddMenu(c, ImVec2(x - w, y + h + S(4.0f)));
 		Tooltip(T("Adds a light or a camera ahead of the view and selects it. CS2 assets and your meshes come from the Library page."));
 		return;
 	}
 	if (card == LookSceneCard::HeatMap) {
-		bool on = c.m.sceneObjects.heat.on;
+		const SO::HeatMap& hm = c.m.sceneObjects.heat;
+		bool on = hm.on;
 		const float w = S(Metric::SwitchW) + S(6.0f);
 		if (Switch("master", Rect(x - w, r.min.y, x, r.max.y), on)) HeatCmd(c, on ? "on" : "off");
 		Tooltip(T("Paints the floor red around the camera where players walked this round. Brighter means more players. Recordings never show it."));
 		x -= w + gap;
+		const bool heatDirty = hm.on || std::fabs(hm.radius - 1500.0f) > 0.5f || (!hm.teams.empty() && hm.teams != "all");
 		const float rw = ButtonWidth(T("Reset"));
-		if (Button("reset", Rect(x - rw, y, x, y + h), T("Reset"), ButtonKind::Quiet)) {
+		if (Button("reset", Rect(x - rw, y, x, y + h), T("Reset"), ButtonKind::Quiet, heatDirty)) {
 			// Off, 1500 units around the camera, everyone's paths (RoundHeatmapMath.h's defaults).
 			HeatCmd(c, "off");
 			HeatCmd(c, "radius 1500");

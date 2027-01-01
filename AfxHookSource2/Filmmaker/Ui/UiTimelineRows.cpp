@@ -83,7 +83,7 @@ struct Placing {
 void PlacePump(PanelCtx& c) {
 	Placing& p = g_place;
 	if (!p.on) return;
-	if (ImGui::GetTime() > p.until) { p.on = false; return; }
+	if (!c.m.demo.loaded || ImGui::GetTime() > p.until) { p.on = false; SetPendingPlaceTick(-1); return; }
 	if (!p.placed) {
 		// The world has to be there first: the key takes the view you see at that moment.
 		if (!c.m.demo.paused || std::abs(c.m.demo.tick - p.tick) > 1 || c.m.timeline.scrubbing) return;
@@ -98,6 +98,7 @@ void PlacePump(PanelCtx& c) {
 	}
 	if (key < 0) return;
 	p.on = false;
+	SetPendingPlaceTick(-1);
 	if (p.then == Then::AddShake) AddShakeKey(c, key);
 	if (p.then == Then::ShakeMenu) OpenShakeMenu(key, p.at);
 }
@@ -203,22 +204,64 @@ void RowsButton(PanelCtx& c, const Rect& r) {
 	static std::vector<Hidden> hidden;
 	HiddenRows(c, hidden);
 	const bool keyed = FlagSet(c, "tl.onlyKeyed");
+	const bool filtered = keyed || !hidden.empty();
 	const char* cap = T("TRACKS");
 	const float cw = CaptionWidth(cap);
 	const char* note = keyed ? T("Only rows with keys") : !hidden.empty() ? TF("{0} hidden", (int)hidden.size()) : nullptr;
-	const float nw = note ? TextSize(FontRole::Small, note).x + S(8.0f) : 0.0f;
-	const Rect btn(r.min.x + S(6.0f), r.min.y + S(2.0f), r.min.x + S(12.0f) + cw + nw + S(22.0f), r.max.y - S(2.0f));
+	// Leave clear breathing room before the right-aligned VALUE caption in colHead.
+	const float maxRight = std::max(r.min.x + S(52.0f), r.max.x - CaptionWidth(T("VALUE")) - S(20.0f));
+	const float capX = r.min.x + S(12.0f);
+	const float capY = r.Center().y - S(5.5f);
+	const float pillH = std::min(S(20.0f), std::max(S(16.0f), r.H() - S(6.0f)));
+	const float pillY0 = r.Center().y - pillH * 0.5f, pillY1 = pillY0 + pillH;
+
+	// Inline 1-click filter reset pill when filtered (Zero-Filter recovery without opening the menu).
+	float noteRight = capX + cw;
+	bool clearHov = false;
+	Rect pillR, clearR;
+	char noteBuf[128];
+	const char* shownNote = nullptr;
+	if (note) {
+		const float pillX0 = capX + cw + S(6.0f);
+		const float clearW = S(16.0f);
+		const float chevronReserve = S(18.0f);
+		const float maxPillW = maxRight - chevronReserve - pillX0;
+		if (maxPillW >= S(36.0f)) {
+			const float maxTextW = maxPillW - S(10.0f) - clearW;
+			shownNote = Ellipsize(FontRole::Small, note, std::max(0.0f, maxTextW), noteBuf, sizeof(noteBuf));
+			const float tw = TextSize(FontRole::Small, shownNote).x;
+			pillR = Rect(pillX0, pillY0, std::min(maxRight - chevronReserve, pillX0 + S(7.0f) + tw + S(4.0f) + clearW), pillY1);
+			clearR = Rect(pillR.max.x - clearW, pillY0, pillR.max.x, pillY1);
+			noteRight = pillR.max.x;
+			bool clearHeld = false;
+			ImGuiID clearId;
+			if (Hit("rowsclear", clearR, &clearHov, &clearHeld, &clearId) && PressedButton() == 0) {
+				if (keyed) c.Flag("tl.onlyKeyed", false) = false;
+				for (const Hidden& h : hidden) c.Flag(h.key.c_str(), false) = false;
+				c.ui.Touch();
+			}
+		}
+	}
+
+	const Rect btn(r.min.x + S(6.0f), r.min.y + S(1.0f), std::min(maxRight, noteRight + S(18.0f)), r.max.y - S(1.0f));
 	bool hov, held;
 	ImGuiID iid;
 	if (Hit("rows", btn, &hov, &held, &iid) && PressedButton() != 2) OpenMenuAt(RowsMenuId(), ImVec2(btn.min.x, btn.max.y + S(2.0f)));
-	if (hov) {
-		DL()->AddRectFilled(btn.min, btn.max, Surf().controlHover, S(4.0f));
+	if (hov || clearHov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+	if (hov && !clearHov) {
+		DL()->AddRectFilled(btn.min, btn.max, Surf().controlHover, S(Surf().controlRadius));
 		Tooltip(T("Fold, hide and show the rows"));
 	}
-	Caption(DL(), ImVec2(r.min.x + S(12.0f), r.min.y + S(7.0f)), hov ? Ink::Soft : Ink::Faint, cap);
-	const float x = r.min.x + S(12.0f) + cw + S(8.0f);
-	if (note) TextIn(DL(), FontRole::Small, Rect(x, r.min.y, x + nw, r.max.y), Acc().base, note, 0.0f);
-	DrawIcon(DL(), Icon::ChevronDown, ImVec2(btn.max.x - S(9.0f), r.Center().y), S(10.0f), hov ? Ink::Soft : Ink::Faint, 2.4f);
+	Caption(DL(), ImVec2(capX, capY), (hov || filtered) ? Ink::Soft : Ink::Muted, cap);
+	if (shownNote && pillR.Valid()) {
+		const Accent& a = Acc();
+		DL()->AddRectFilled(pillR.min, pillR.max, Fade(a.base, clearHov ? 0.24f : 0.16f), pillH * 0.5f);
+		DL()->AddRect(pillR.min, pillR.max, Fade(a.base, 0.45f), pillH * 0.5f, 0, 1.0f);
+		TextIn(DL(), FontRole::Small, Rect(pillR.min.x + S(7.0f), pillR.min.y, clearR.min.x, pillR.max.y), a.base, shownNote, 0.0f);
+		DrawIcon(DL(), Icon::Close, clearR.Center(), S(9.0f), clearHov ? Ink::Strong : a.base, 2.0f);
+		if (clearHov) Tooltip(T("Show all"));
+	}
+	DrawIcon(DL(), Icon::ChevronDown, ImVec2(btn.max.x - S(9.0f), r.Center().y), S(10.0f), hov ? Ink::Soft : Ink::Muted, 2.2f);
 }
 
 void ShowOnGraph(PanelCtx& c, int row, const SceneRow* sr) {
@@ -255,7 +298,7 @@ double MagnetTick(const PanelCtx& c, const View& v, double t, bool playhead) {
 	const bool step = SnapStep(tl, v) > 0.0;
 	if (io.KeyAlt || (!step && !io.KeyShift)) return t;
 	if (playhead && !io.KeyShift) return SnapTick(tl, v, t);
-	double best = (double)S(7.0f) / std::max(1e-6, (double)(v.x1 - v.x0) / v.Span()), at = -1.0;
+	double best = (double)S(8.0f) / std::max(1e-6, (double)(v.x1 - v.x0) / v.Span()), at = -1.0;
 	auto take = [&](double x) {
 		const double d = std::fabs(x - t);
 		if (d < best) { best = d; at = x; }
@@ -291,6 +334,7 @@ void PlaceCameraKey(PanelCtx& c, int tick, Then then, ImVec2 at) {
 	p.then = then;
 	p.at = at;
 	p.until = ImGui::GetTime() + 6.0;
+	SetPendingPlaceTick(tick);
 	if (KeyAtTick(c.m.path, tick) >= 0) { p.placed = true; return; }
 	if (!c.m.demo.paused) c.act.Run("demo_pause");
 	if ((int)std::lround(PlayheadTick(c)) == tick) {
@@ -413,14 +457,14 @@ bool FieldPopup(ImGuiID id, ImVec2 at, const char* caption, const char* value, b
 	if (ImGui::BeginPopupEx(id, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove
 			| ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
 		const Rect pr(at, ImVec2(at.x + w, at.y + h));
-		Shadow(DL(), pr, S(8.0f), S(14.0f), IM_COL32(0, 0, 0, 0x80));
-		DL()->AddRectFilled(pr.min, pr.max, Rgb(0x1a1d22), S(Surf().controlRadius));
-		DL()->AddRect(pr.min, pr.max, Surf().panelLine, S(Surf().controlRadius), 0, 1.0f);
-		Caption(DL(), ImVec2(pr.min.x + S(12.0f), pr.min.y + S(10.0f)), Ink::Faint, caption);
+		ElevatedSurface(DL(), pr, Surf(), S(Surf().popupRadius));
+		Caption(DL(), ImVec2(pr.min.x + S(12.0f), pr.min.y + S(10.0f)), Ink::Muted, caption);
 		if (frames++ == 0) ImGui::SetKeyboardFocusHere();
 		if (RenderParts::TextField("field", Rect(pr.min.x + S(12.0f), pr.min.y + S(28.0f), pr.max.x - S(12.0f), pr.max.y - S(10.0f)),
 				value, nullptr, numeric, true, typed)) {
 			done = true;
+			ImGui::CloseCurrentPopup();
+		} else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
 			ImGui::CloseCurrentPopup();
 		}
 		ImGui::EndPopup();

@@ -17,8 +17,8 @@ Set-Location $repo
 
 if (-not $KeepGame) {
     if (-not $NoBuild) {
-        Write-Host '[build] AfxHookSource2'
-        cmake --build --preset x64-source2-release --parallel --target AfxHookSource2 2>&1 |
+        Write-Host '[build] AfxHookSource2 + EnvironmentShaderBundle'
+        cmake --build --preset x64-source2-release --parallel --target AfxHookSource2 EnvironmentShaderBundle 2>&1 |
             Where-Object { $_ -match 'error|Error' } | ForEach-Object { Write-Host $_ }
         if ($LASTEXITCODE -ne 0) { throw 'Hook build failed.' }
     }

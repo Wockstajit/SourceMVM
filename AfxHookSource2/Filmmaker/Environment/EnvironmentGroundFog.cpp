@@ -4,10 +4,12 @@
 #include "EnvironmentGroundFogShaders.h"
 #include "EnvironmentCasterMath.h" // the map's water surfaces (VisualCasters::water)
 #include "EnvironmentShaderCompiler.h"
+#include "EnvironmentShaderReachMath.h"
 #include "EnvironmentWeatherCover.h"
 #include "EnvironmentWindFluidMath.h" // WindObstacles: a step too high to flow over is a wall
 #include "../Debug/GpuPassProfiler.h"
 #include "../Debug/MvmDebugLog.h"
+#include "../Render/OwnShaderCreationScope.h"
 #include "../Render/RenderPrivateTextureScope.h"
 #include <wrl/client.h>
 #include <d3dcompiler.h>
@@ -389,10 +391,28 @@ void Dispatch(ID3D11DeviceContext *ctx, Entry entry, ID3D11ShaderResourceView *i
     ctx->CSSetShaderResources(0, 3, noViews);
     ctx->CSSetUnorderedAccessViews(0, 2, noOuts, nullptr);
 }
+const std::string &GroundFogProgramSource(const char *entry) {
+    static const auto programs = [] {
+        const std::string_view whole(GroundFogShader, sizeof(GroundFogShader) - 1);
+        const auto parsed = ParseShaderReach(whole);
+        std::unordered_map<std::string, std::string> texts;
+        auto add = [&](const char *name) {
+            if (auto text = ShaderReachText(parsed, name); !text.empty()) texts.emplace(name, std::move(text));
+        };
+        add("OverlayVS");
+        add("OverlayPS");
+        for (const char *name : GroundFogShaderEntries) add(name);
+        return texts;
+    }();
+    static const std::string fallback(GroundFogShader, sizeof(GroundFogShader) - 1);
+    const auto found = programs.find(entry);
+    return found != programs.end() ? found->second : fallback;
+}
 template <class Shader>
 bool CompileGroundFog(const char *entry, const char *profile, ComPtr<ID3DBlob> &code) {
     ComPtr<ID3DBlob> error;
-    if (SUCCEEDED(CompileEnvironmentShader(GroundFogShader, sizeof(GroundFogShader) - 1, "EnvironmentGroundFog", nullptr, entry, profile,
+    const auto &src = GroundFogProgramSource(entry);
+    if (SUCCEEDED(CompileEnvironmentShader(src.data(), src.size(), "EnvironmentGroundFog", nullptr, entry, profile,
                                            D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, &code, &error)))
         return true;
     MvmDebugLog_LinefAlways("environment.groundfog", "compile=%s error=%s", entry,
@@ -437,14 +457,17 @@ bool PumpGroundFogShaders() {
     CompiledGroundFogShaders compiled;
     try { compiled = state.shaderJob.get(); } catch (...) { return false; }
     if (!compiled.ok) return false;
-    for (int i = 0; i < GroundFogShaderEntryCount; ++i) {
-        if (!compiled.cs[i] ||
-            FAILED(state.device->CreateComputeShader(compiled.cs[i]->GetBufferPointer(), compiled.cs[i]->GetBufferSize(), nullptr, &state.shaders[i])))
-            return false;
-    }
-    if (compiled.overlayVS && compiled.overlayPS) {
-        state.device->CreateVertexShader(compiled.overlayVS->GetBufferPointer(), compiled.overlayVS->GetBufferSize(), nullptr, &state.overlayVS);
-        state.device->CreatePixelShader(compiled.overlayPS->GetBufferPointer(), compiled.overlayPS->GetBufferSize(), nullptr, &state.overlayPS);
+    {
+        Filmmaker::Render::ScopedOwnShaderCreation ownShaderScope;
+        for (int i = 0; i < GroundFogShaderEntryCount; ++i) {
+            if (!compiled.cs[i] ||
+                FAILED(state.device->CreateComputeShader(compiled.cs[i]->GetBufferPointer(), compiled.cs[i]->GetBufferSize(), nullptr, &state.shaders[i])))
+                return false;
+        }
+        if (compiled.overlayVS && compiled.overlayPS) {
+            state.device->CreateVertexShader(compiled.overlayVS->GetBufferPointer(), compiled.overlayVS->GetBufferSize(), nullptr, &state.overlayVS);
+            state.device->CreatePixelShader(compiled.overlayPS->GetBufferPointer(), compiled.overlayPS->GetBufferSize(), nullptr, &state.overlayPS);
+        }
     }
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth = sizeof(StepConstants);

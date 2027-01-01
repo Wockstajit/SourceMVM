@@ -92,23 +92,26 @@ void Ruler(const SE& se, const Rect& r, const Map& m) {
 }
 
 // A track's bar and its cue blocks inside one lane. labels: draw the names where they fit whole.
-void LaneContent(const SE::Track& t, bool sel, const Rect& lane, const Map& m, bool labels) {
+void LaneContent(const SE::Track& t, bool sel, int selCue, int hovHit, const Rect& lane, const Map& m, bool labels) {
 	ImDrawList* dl = Tl::DL();
 	const ImU32 ink = t.enabled ? TrackInk(t) : Ink::Faint;
 	const float x0 = m.X(t.delayTicks);
 	const float x1 = std::max(x0 + S(14.0f), m.X(t.delayTicks + std::max(8, t.durationTicks)));
 	const float h = lane.H();
 	const Rect bar(x0, lane.min.y + h * 0.14f, x1, lane.max.y - h * 0.14f);
-	dl->AddRectFilled(bar.min, bar.max, Fade(ink, 0.27f), S(3.0f));
-	dl->AddRect(bar.min, bar.max, sel ? ink : Wash(0x2a), S(3.0f), 0, 1.0f);
+	dl->AddRectFilled(bar.min, bar.max, Fade(ink, hovHit == -2 ? 0.36f : 0.27f), S(3.0f));
+	dl->AddRect(bar.min, bar.max, sel ? ink : (hovHit == -2 ? Wash(0x4a) : Wash(0x2a)), S(3.0f), 0, 1.0f);
 	// The cue blocks sit inside the bar; a cue's name shows only where it fits whole.
-	const float cy0 = labels ? bar.min.y + S(2.0f) : lane.min.y + h * 0.3f;
-	const float cy1 = labels ? bar.max.y - S(2.0f) : lane.max.y - h * 0.3f;
-	for (const SE::Cue& q : t.cues) {
+	const float cy0 = labels ? bar.min.y + S(2.0f) : lane.min.y + h * 0.28f;
+	const float cy1 = labels ? bar.max.y - S(2.0f) : lane.max.y - h * 0.28f;
+	for (size_t qi = 0; qi < t.cues.size(); ++qi) {
+		const SE::Cue& q = t.cues[qi];
+		const bool qSel = sel && (int)qi == selCue;
+		const bool qHov = (int)qi == hovHit;
 		const float a = m.X(t.delayTicks + q.startTick);
 		const float b = std::max(a + S(10.0f), m.X(t.delayTicks + q.startTick + q.durationTicks));
-		dl->AddRectFilled(ImVec2(a, cy0), ImVec2(b, cy1), Fade(CueInk(), 0.55f), S(2.0f));
-		dl->AddRect(ImVec2(a, cy0), ImVec2(b, cy1), CueInk(), S(2.0f), 0, 1.0f);
+		dl->AddRectFilled(ImVec2(a, cy0), ImVec2(b, cy1), Fade(CueInk(), qSel ? 0.80f : qHov ? 0.70f : 0.55f), S(2.0f));
+		dl->AddRect(ImVec2(a, cy0), ImVec2(b, cy1), qSel ? Ink::Strong : CueInk(), S(2.0f), 0, qSel ? S(1.8f) : 1.0f);
 		if (labels) {
 			const char* name = q.display.empty() ? q.clip.c_str() : q.display.c_str();
 			const ImVec2 ts = TextSize(FontRole::Tiny, name);
@@ -118,10 +121,12 @@ void LaneContent(const SE::Track& t, bool sel, const Rect& lane, const Map& m, b
 	}
 }
 
-// What a press at x on track i's lane grabs: a cue (its index), the bar (-2) or nothing (-1).
-int LaneHit(const SE::Track& t, const Rect& lane, const Map& m, ImVec2 p, bool lowerOnly) {
+// What a press at p on track i's lane grabs: a cue (its index), the bar (-2) or nothing (-1).
+// Tests the cue's full drawn rectangle so clicking its upper half never mis-drags the track delay.
+int LaneHit(const SE::Track& t, const Rect& lane, const Map& m, ImVec2 p, bool /*lowerOnly*/) {
 	const float h = lane.H();
-	if (!lowerOnly || p.y >= lane.min.y + h * 0.42f) {
+	const float barTop = lane.min.y + h * 0.14f, barBot = lane.max.y - h * 0.14f;
+	if (p.y >= barTop && p.y <= barBot) {
 		for (size_t q = 0; q < t.cues.size(); ++q) {
 			const float a = m.X(t.delayTicks + t.cues[q].startTick);
 			const float b = std::max(a + S(10.0f), m.X(t.delayTicks + t.cues[q].startTick + t.cues[q].durationTicks));
@@ -174,11 +179,29 @@ void Pointer(PanelCtx& c, const char* id, const Rect& area, const Rect& ruler, c
 		}
 		return;
 	}
-	if (g_drag.owner != iid || g_drag.kind == Drag::None) return;
+	if (g_drag.owner != iid || g_drag.kind == Drag::None) {
+		if (hov && !scrubOnly && !ruler.Contains(p)) {
+			const int hi = laneAt(p.y);
+			if (hi >= 0 && hi < (int)se.tracks.size()) {
+				const SE::Track& t = se.tracks[(size_t)hi];
+				const int hit = LaneHit(t, laneRect(hi), m, p, lowerOnly);
+				if (hit >= 0 || hit == -2) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+				if (hit >= 0 && hit < (int)t.cues.size()) {
+					const SE::Cue& q = t.cues[(size_t)hit];
+					const double rate = Rate(se);
+					const char* name = q.display.empty() ? q.clip.c_str() : q.display.c_str();
+					Tooltip(Fmt("%s  \xC2\xB7  %.2fs \xE2\x80\x93 %.2fs", name, (double)(t.delayTicks + q.startTick) / rate,
+						(double)(t.delayTicks + q.startTick + q.durationTicks) / rate));
+				}
+			}
+		}
+		return;
+	}
 	if (!held) {
 		g_drag = Drag();
 		return;
 	}
+	if (g_drag.kind == Drag::Track || g_drag.kind == Drag::Cue) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
 	const int cur = m.Tick(p.x);
 	if (g_drag.kind == Drag::Scrub) {
 		if (cur != g_drag.last) c.act.Run("mirv_filmmaker sceneeditor scrub %d", cur);
@@ -269,12 +292,16 @@ void Slim(PanelCtx& c, const Rect& area) {
 	dl->AddRectFilled(strip.min, strip.max, Wash(0x06), S(4.0f));
 	const float laneH = n > 0 ? std::min(S(14.0f), strip.H() / (float)n) : strip.H();
 	auto laneRect = [&](int i) { return Rect(strip.min.x, strip.min.y + laneH * (float)i, strip.max.x, strip.min.y + laneH * (float)(i + 1)); };
+	const ImVec2 mp = ImGui::GetIO().MousePos;
+	const bool stripHov = strip.Contains(mp) && ImGui::IsWindowHovered();
+	const int selCue = SelectedCue(c);
 	dl->PushClipRect(strip.min, strip.max, true);
 	for (int i = 0; i < n; ++i) {
 		const bool sel = se.selKind == SE::Sel::Track && se.selTrack == i;
 		const Rect lane = laneRect(i);
 		if (sel) dl->AddRectFilled(lane.min, lane.max, Acc().tint);
-		LaneContent(se.tracks[(size_t)i], sel, lane, m, false);
+		const int hovHit = (stripHov && lane.Contains(mp)) ? LaneHit(se.tracks[(size_t)i], lane, m, mp, false) : -1;
+		LaneContent(se.tracks[(size_t)i], sel, selCue, hovHit, lane, m, false);
 	}
 	if (n == 0) TextIn(dl, FontRole::Small, strip, Ink::Faint, T("Record a take or add an actor"), 0.5f);
 	dl->PopClipRect();
@@ -294,25 +321,28 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 	const float cy = transport.Center().y;
 	const float bh = S(28.0f);
 
-	// The right cluster: (the card's button) Height | Speed | Yaw | Anim weight, Timeline | Graph.
+	// The right cluster: (the card's button) [Graph channels only in Graph view], Timeline | Graph.
 	float rx = transport.max.x - S(12.0f);
 	if (mode == TimelineMode::Expanded) {
 		rx -= ExpandWidth();
 		ExpandButton(c, Rect(rx, cy - bh * 0.5f, rx + ExpandWidth(), cy + bh * 0.5f));
 		rx -= S(10.0f);
 	}
-	const char* channels[] = { T("Height"), T("Speed"), T("Yaw"), T("Anim weight") };
-	float chW = S(8.0f);
-	for (const char* l : channels) chW += TextSize(FontRole::SmallStrong, l).x + S(20.0f);
-	rx -= chW;
-	int ch = (int)se.channel;
-	if (Segmented("channel", Rect(rx, cy - bh * 0.5f, rx + chW, cy + bh * 0.5f), channels, 4, ch, se.graphView)) {
-		static const char* const words[] = { "z", "speed", "yaw", "anim" };
-		c.act.Run("mirv_filmmaker sceneeditor view graph;mirv_filmmaker sceneeditor channel %s", words[std::clamp(ch, 0, 3)]);
+	if (se.graphView) {
+		const char* channels[] = { T("Height"), T("Speed"), T("Yaw"), T("Anim weight") };
+		float chW = S(8.0f);
+		for (const char* l : channels) chW += TextSize(FontRole::SmallStrong, l).x + S(20.0f);
+		rx -= chW;
+		int ch = (int)se.channel;
+		if (Segmented("channel", Rect(rx, cy - bh * 0.5f, rx + chW, cy + bh * 0.5f), channels, 4, ch, true)) {
+			static const char* const words[] = { "z", "speed", "yaw", "anim" };
+			c.act.Run("mirv_filmmaker sceneeditor view graph;mirv_filmmaker sceneeditor channel %s", words[std::clamp(ch, 0, 3)]);
+		}
+		rx -= S(10.0f);
 	}
 	const char* views[] = { T("Timeline"), T("Graph") };
 	const float vw = TextSize(FontRole::SmallStrong, views[0]).x + TextSize(FontRole::SmallStrong, views[1]).x + S(48.0f);
-	rx -= S(10.0f) + vw;
+	rx -= vw;
 	int view = se.graphView ? 1 : 0;
 	if (Segmented("view", Rect(rx, cy - bh * 0.5f, rx + vw, cy + bh * 0.5f), views, 2, view))
 		c.act.Run("mirv_filmmaker sceneeditor view %s", view ? "graph" : "timeline");
@@ -346,6 +376,9 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 	auto laneRect = [&](int i) { return Rect(lanesX0, top + laneH * (float)i, lanesX1, top + laneH * (float)(i + 1)); };
 
 	if (!se.graphView) {
+		const ImVec2 mp = ImGui::GetIO().MousePos;
+		const bool bodyHov = body.Contains(mp) && ImGui::IsWindowHovered();
+		const int selCue = SelectedCue(c);
 		dl->PushClipRect(body.min, body.max, true);
 		for (int i = 0; i < n; ++i) {
 			const SE::Track& t = se.tracks[(size_t)i];
@@ -371,7 +404,8 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 			const float nameW = left.max.x - S(12.0f) - mw - S(8.0f) - (left.min.x + S(28.0f));
 			TextIn(dl, FontRole::Body, Rect(left.min.x + S(28.0f), lane.min.y, left.max.x - mw - S(20.0f), lane.max.y),
 				sel ? Ink::Strong : (t.enabled ? Ink::Body : Ink::Faint), Ellipsize(FontRole::Body, t.name.c_str(), nameW, nb, sizeof(nb)), 0.0f);
-			LaneContent(t, sel, lane, m, true);
+			const int hovHit = (bodyHov && lane.Contains(mp)) ? LaneHit(t, lane, m, mp, true) : -1;
+			LaneContent(t, sel, selCue, hovHit, lane, m, true);
 		}
 		if (n == 0)
 			TextIn(dl, FontRole::Small, Rect(lanesX0, body.min.y, lanesX1, body.min.y + laneH * 2.0f), Ink::Faint,
@@ -381,7 +415,9 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 		// The selected track's curve over the whole scene.
 		const SE::Graph& g = se.graph;
 		const Rect plot(lanesX0, body.min.y + S(18.0f), lanesX1, body.max.y - S(18.0f));
-		dl->AddLine(ImVec2(lanesX0, (plot.min.y + plot.max.y) * 0.5f), ImVec2(lanesX1, (plot.min.y + plot.max.y) * 0.5f), Wash(0x14), 1.0f);
+		dl->AddLine(ImVec2(lanesX0, plot.min.y + plot.H() * 0.25f), ImVec2(lanesX1, plot.min.y + plot.H() * 0.25f), Wash(0x0a), 1.0f);
+		dl->AddLine(ImVec2(lanesX0, (plot.min.y + plot.max.y) * 0.5f), ImVec2(lanesX1, (plot.min.y + plot.max.y) * 0.5f), Wash(0x16), 1.0f);
+		dl->AddLine(ImVec2(lanesX0, plot.min.y + plot.H() * 0.75f), ImVec2(lanesX1, plot.min.y + plot.H() * 0.75f), Wash(0x0a), 1.0f);
 		if (g.valid && g.samples.size() >= 2) {
 			const float span = std::max(0.001f, g.maxVal - g.minVal);
 			auto P = [&](const SE::Graph::Sample& s) {
@@ -389,6 +425,19 @@ void Docked(PanelCtx& c, const Rect& area, TimelineMode mode) {
 			};
 			dl->PushClipRect(body.min, body.max, true);
 			for (size_t i = 0; i + 1 < g.samples.size(); ++i) dl->AddLine(P(g.samples[i]), P(g.samples[i + 1]), Acc().base, S(2.0f));
+			// Mark the curve's current value at the playhead tick.
+			for (size_t i = 0; i + 1 < g.samples.size(); ++i) {
+				const auto& a = g.samples[i];
+				const auto& b = g.samples[i + 1];
+				if (se.playheadTick >= a.tick && se.playheadTick <= b.tick) {
+					const float t = (b.tick > a.tick) ? (float)(se.playheadTick - a.tick) / (float)(b.tick - a.tick) : 0.0f;
+					const float val = a.value + (b.value - a.value) * t;
+					const ImVec2 pt(m.X(se.playheadTick), plot.min.y + (1.0f - (val - g.minVal) / span) * plot.H());
+					dl->AddCircleFilled(pt, S(4.5f), Acc().base);
+					dl->AddCircle(pt, S(4.5f), Ink::Strong, 0, S(1.5f));
+					break;
+				}
+			}
 			dl->PopClipRect();
 			const char* hi = Tl::Num(g.maxVal, 1);
 			const char* lo = Tl::Num(g.minVal, 1);

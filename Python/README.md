@@ -8,10 +8,10 @@ launcher stay PowerShell or Node in `Automation/`; this folder holds the Python 
 | --- | --- |
 | `lib/` | Shared helpers: the Steam and Deadlock install resolvers (`steam_paths.py`, `deadlock_paths.py`) and the map-cache container reader (`mvm_cache.py`). Reuse these instead of writing a new path guess. |
 | `tests/` | Python tests, one `<name>-tests.py` per area (Blender take, FX pack, Deadlock, debug log archive, and so on). |
-| `verify/` | Offline checks and measurement harnesses: camera clearance (`camera-clear.py`), map-data parity, signature checks for CS2 and Deadlock, lighting and GPU profiling, render pass sync, an estimate of where the eye goes in a UI capture (`ui-attention.py`). |
+| `verify/` | Offline checks and measurement harnesses: camera clearance (`camera-clear.py`), map-data parity, signature checks for CS2 and Deadlock, lighting and GPU profiling, render pass sync, an estimate of where the eye goes in a UI capture (`ui-attention.py`), renderer noise in a still burst (`measure-temporal-noise.py`). |
 | `fx/` | The particle FX pipeline's Python steps: donor extraction, post-processing, layering, validation, VPK packing. The PowerShell driver stays in `FX/tools/` ([FX/README.md](../FX/README.md)). |
 | `blender/` | The Blender take importer (`blender_take.py` and its `blender_take_*.py` modules) and the map reference library builder. Shipped with the launcher. |
-| `cinematics/` | Offline shot planning against map collision (`shotplan.py`, `gpu_mesh.py`). |
+| `cinematics/` | Offline shot planning against map collision (`shotplan.py`, `gpu_mesh.py`), and shooting the plan in a running CS2: stills, takes and matched Before/After pairs (`film.py`). |
 | `cosmetics/` | Cosmetics catalog and skin generators, the weapon skin database, and mesh and moment scanners. |
 | `deadlock/` | Deadlock helpers: hero bone extraction, shader embedding, FPS from logs. |
 | `research/` | Reverse-engineering and probe analysis scripts (signature scanning, shader and shadow research, ragdoll and follow-camera probe analysers). Not part of any build. |

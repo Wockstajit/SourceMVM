@@ -5,7 +5,7 @@
 // real geometry drawn into the scene, depth-tested against it, so they stand ON the ground from any
 // camera angle. They are small, dim and lit by the scene: a splash is seen as a brief grey smudge
 // against what is behind it, not as a white mark. The rings a drop leaves belong to the water: they
-// bend what a puddle mirrors (RainImpulse in ApplyCoatings) and nothing is drawn for them here.
+// bend what a puddle mirrors (RainRipple in ApplyCoatings) and nothing is drawn for them here.
 //
 // WHERE. Impacts live on a world-anchored lattice around the camera, two nested bands (fine near,
 // coarse far). Each cell fires on its own hashed schedule from ABSOLUTE demo time, so a pause
@@ -70,12 +70,11 @@ struct SplashCell {
 };
 // Register & indirect-draw contract for EnvironmentRender.cpp:
 //   - t63 / u3: StructuredBuffer<SplashCell> / RWStructuredBuffer<SplashCell> (stride 32, max 2*SPLASH_GRID*SPLASH_GRID).
-//   - Legacy indexed prepass (weatherReach.w bit 2u): dispatch SplashPrepassCS -> DrawIndexedInstanced(6, kSplashInstanceCount).
 //   - Compacted indirect prepass (weatherReach.w bit 16u): create u3 with D3D11_BUFFER_UAV_FLAG_COUNTER, reset counter to 0,
 //     dispatch SplashCompactPrepassCS -> CopyStructureCount(indirectArgs, 4, u3) with VertexCountPerInstance = 6 * SPLASH_PARTS
 //     -> DrawInstancedIndirect(indirectArgs, 0).
-//   - Both CS paths pre-cull covered cells via WeatherCover before FloorVolumeThrough(hit, 80) and signal info.w = -1 so
-//     SplashPS skips redundant per-pixel WeatherCover.
+//   - SplashCompactPrepassCS pre-culls covered cells via WeatherCover before FloorVolumeThrough(hit) and SplashVS
+//     signals info.w = -1 so SplashPS skips redundant per-pixel WeatherCover.
 StructuredBuffer<SplashCell> splashCells : register(t63);
 RWStructuredBuffer<SplashCell> splashCellsOut : register(u3);
 StructuredBuffer<float> footStepThrough : register(t64);
@@ -109,17 +108,11 @@ SplashCell EvalSplashCell(uint band,uint cell,bool testCover) {
     float weight=fade*nearFade*saturate(CL_particleOpacity*1.6);
     if(weight<=0)return sc;
     if(testCover&&shelterInfo.x>=0&&Hash31(floor(hit*.25)+float3(0,0,weatherParams.w))>=WetReach(WeatherCover(hit,float3(0,0,1))))return sc;
-    weight*=FloorVolumeThrough(hit,80);
+    weight*=FloorVolumeThrough(hit);
     if(weight<=0)return sc;
     sc.hitFade=float4(hit,weight);
     sc.meta=float4(age,sizeScale,pixelWorld,asfloat(en));
     return sc;
-}
-[numthreads(64,1,1)] void SplashPrepassCS(uint3 tid:SV_DispatchThreadID) {
-    const uint cells=SPLASH_GRID*SPLASH_GRID;
-    uint idx=tid.x;
-    if(idx>=2*cells)return;
-    splashCellsOut[idx]=EvalSplashCell(idx/cells,idx%cells,true);
 }
 [numthreads(64,1,1)] void SplashCompactPrepassCS(uint3 tid:SV_DispatchThreadID) {
     const uint cells=SPLASH_GRID*SPLASH_GRID;
@@ -141,27 +134,15 @@ SplashCell EvalSplashCell(uint band,uint cell,bool testCover) {
     float throwScale=.6+.4*impact;
     float life=.9*max(1,throwScale);
     float maxRadius=60.+220.*throwScale*max(1.,throwScale);
-    footStepThroughOut[s]=(age>=0&&age<=life&&SplashSphereInFrustum(landed.xyz,maxRadius))?FloorVolumeThrough(landed.xyz,80):0;
+    footStepThroughOut[s]=(age>=0&&age<=life&&SplashSphereInFrustum(landed.xyz,maxRadius))?FloorVolumeThrough(landed.xyz):0;
 }
 SplashOutput SplashVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
     SplashOutput o=(SplashOutput)0;
     o.position=float4(2,2,2,1);
-    const uint flags=(uint)weatherReach.w;
-    uint part,corner;
-    SplashCell sc=(SplashCell)0;
-    [branch]if((flags&16u)!=0u){
-        part=vertex/6;
-        corner=vertex%6;
-        sc=splashCells[instance];
-    }else{
-        corner=vertex;
-        const uint cells=SPLASH_GRID*SPLASH_GRID;
-        uint band=instance/(cells*SPLASH_PARTS),rem=instance%(cells*SPLASH_PARTS);
-        uint cell=rem/SPLASH_PARTS;
-        part=rem%SPLASH_PARTS;
-        [branch]if((flags&2u)!=0u)sc=splashCells[band*cells+cell];
-        else sc=EvalSplashCell(band,cell,false);
-    }
+    if(((uint)weatherReach.w&16u)==0u)return o;
+    uint part=vertex/6;
+    uint corner=vertex%6;
+    SplashCell sc=splashCells[instance];
     if(sc.hitFade.w<=0)return o;
     const float life=.3;
     float3 hit=sc.hitFade.xyz;
@@ -169,7 +150,7 @@ SplashOutput SplashVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
     uint en=asuint(sc.meta.w);
     float3 eye=camera.xyz-hit;
     float eyeDist=length(eye);
-    float2 corners[6]={float2(-1,-1),float2(-1,1),float2(1,1),float2(-1,-1),float2(1,1),float2(1,-1)};
+    static const float2 corners[6]={float2(-1,-1),float2(-1,1),float2(1,1),float2(-1,-1),float2(1,1),float2(1,-1)};
     float2 uv=corners[corner];
     float3 world;float alpha;float kind;float stage;
     if(part==0){
@@ -212,12 +193,31 @@ SplashOutput SplashVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
     o.position=mul(viewProjection,float4(world,1));
     o.uv=uv;
     o.hit=hit;
-    // info.w = -1 marks rain splashes already shelter-tested by SplashPrepassCS/SplashCompactPrepassCS.
-    o.info=float4(finalAlpha,kind,stage,(flags&(2u|16u))!=0u?-1:0);
+    // info.w = -1 marks rain splashes already shelter-tested by SplashCompactPrepassCS.
+    o.info=float4(finalAlpha,kind,stage,-1);
     return o;
 }
 )HLSL"
 R"HLSL(
+// Standing water at p using a pre-evaluated WeatherCover(hit, float3(0,0,1)) so SplashPS evaluates
+// WeatherCover at most once across foot puddle, powder shelter, rain fringe, and froth checks.
+float SplashPuddleAtWithCover(float3 p,float3 cover) {
+    bool raining=weatherParams.z==1&&weatherColor.w>0;
+    float local=CL_surfaceRadius>0?1-smoothstep(CL_surfaceRadius*.8,CL_surfaceRadius,length(p.xy-float2(CL_surfaceX,CL_surfaceY))):1;
+    float clumps=WeatherClumps(p+float3(31,17,0));
+    float carried=sqrt(smoothstep(.002,.3,cover.y))*(1-.3*smoothstep(.06,.5,cover.z)*(1-cover.x));
+    float reached=max(WetOpen(cover.x,clumps),smoothstep(1-carried-.1,1-carried+.1,clumps)*step(.004,carried));
+    float exposure=raining&&shelterInfo.x>=0?reached*saturate(weatherColor.w*2):0;
+    float puddle=0;
+    if(CL_puddles>0){
+        float basin=Fbm(p*CL_maskScale)-(.8-.62*saturate(CL_puddles));
+        float heightBand=CL_surfaceRadius>0?saturate(1-abs(p.z-CL_puddleHeight)/max(CL_puddleDepth,1)):1;
+        puddle=smoothstep(-.02,.13,basin)*local*heightBand;
+        if(raining)puddle*=smoothstep(.1,.45,exposure);
+    }
+    float pool=smoothstep(.78,.92,clumps+.25*smoothstep(.06,.5,cover.z))*local;
+    return max(puddle,pool*exposure*step(.001,CL_wet+CL_puddles))*(1-saturate(GroundDeposit()*4));
+}
 float4 SplashPS(SplashOutput i,uint sample:SV_SampleIndex):SV_Target {
     if(i.info.w>1.5){
         // The foot view: a cross (green when the foot is down, red when lifted, white in the air)
@@ -236,11 +236,15 @@ float4 SplashPS(SplashOutput i,uint sample:SV_SampleIndex):SV_Target {
     // it kicks up a small puff of powder or dry sand: the same sheets, soft, with no froth.
     bool sandFoot=foot&&SandLies()&&CL_sand>=.25;
     bool powder=foot&&((!SandLies()&&CL_snow>=.25)||sandFoot);
-    if(foot&&!powder&&PuddleAt(i.hit)<.3)discard;
-    if(powder&&(i.info.y<.5||WeatherCover(i.hit,float3(0,0,1)).x<.5))discard;
+    if(powder&&i.info.y<.5)discard;
+    bool needHitCover=foot||(i.info.w>-.5&&shelterInfo.x>=0);
+    float3 hitCover=float3(1,0,0);
+    [branch]if(needHitCover)hitCover=WeatherCover(i.hit,float3(0,0,1));
+    if(foot&&!powder&&SplashPuddleAtWithCover(i.hit,hitCover)<.3)discard;
+    if(powder&&hitCover.x<.5)discard;
     // Partial exposure keeps that share of splashes (one fixed draw per impact point), so the wetted fringe
     // inside a doorway gets a few splashes, thinning out, instead of none or all.
-    if(!foot&&i.info.w>-.5&&shelterInfo.x>=0&&Hash31(floor(i.hit*.25)+float3(0,0,weatherParams.w))>=WetReach(WeatherCover(i.hit,float3(0,0,1))))discard;
+    if(!foot&&i.info.w>-.5&&shelterInfo.x>=0&&Hash31(floor(i.hit*.25)+float3(0,0,weatherParams.w))>=WetReach(hitCover))discard;
     float smoke=SmokeHides(i.position.xy,i.world);
     if(smoke>=.999)discard;
     float a;
@@ -248,7 +252,7 @@ float4 SplashPS(SplashOutput i,uint sample:SV_SampleIndex):SV_Target {
         // Where the boot went in the water is churned for a moment: a ragged patch of froth, only
         // on the water itself.
         float r=length(i.uv);
-        a=pow(saturate(1-r),.7)*smoothstep(.38,.62,Noise3(float3(i.world.xy*.9,i.hit.x*.37)))*smoothstep(.25,.6,PuddleAt(i.world));
+        a=pow(saturate(1-r),.7)*smoothstep(.38,.62,Noise3(float3(i.world.xy*.9,i.hit.x*.37)))*smoothstep(.25,.6,SplashPuddleAtWithCover(i.world,hitCover));
     }else if(foot&&i.info.y>1.5){
         // A sheet of thrown water: whole at first, then it thins, opens into holes and tears into
         // shreds (the noise it is cut from is fixed to the world, so it does not swim).
@@ -293,7 +297,7 @@ float4 SplashPS(SplashOutput i,uint sample:SV_SampleIndex):SV_Target {
 SplashOutput FootSplashVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
     SplashOutput o=(SplashOutput)0;
     o.position=float4(2,2,2,1);
-    float2 corners[6]={float2(-1,-1),float2(-1,1),float2(1,1),float2(-1,-1),float2(1,1),float2(1,-1)};
+    static const float2 corners[6]={float2(-1,-1),float2(-1,1),float2(1,1),float2(-1,-1),float2(1,1),float2(1,-1)};
     float2 uv=corners[vertex];
     [branch]if(instance>=FOOT_STEPS*FOOT_SPLASH_PARTS){
         // THE FOOT VIEW (`environment footview`): a cross on every foot as it is read this frame,
@@ -395,7 +399,7 @@ SplashOutput FootSplashVS(uint vertex:SV_VertexID,uint instance:SV_InstanceID) {
     o.uv=uv;
     o.hit=hit;
     o.info=float4(alpha*nearFade,kind,stage,1);
-    [branch]if(o.info.x>0){[branch]if(((uint)weatherReach.w&4u)!=0u)o.info.x*=footStepThrough[s];else o.info.x*=FloorVolumeThrough(hit,80);}
+    [branch]if(o.info.x>0){[branch]if(((uint)weatherReach.w&4u)!=0u)o.info.x*=footStepThrough[s];else o.info.x*=FloorVolumeThrough(hit);}
     if(o.info.x<=0)o.position=float4(2,2,2,1);
     return o;
 }

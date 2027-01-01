@@ -81,8 +81,10 @@ constexpr ImU32 kGun = Tone::Gun;
 constexpr ImU32 kTeamT = Tone::TeamT;
 constexpr ImU32 kTeamCt = Tone::TeamCt;
 constexpr ImU32 kTeamNone = Tone::TeamNone;
-const ImU32 kHalo = Fade(Ink::OnFill, 0.8f);
-const ImU32 kChip = Fade(Ink::OnFill, 0.94f);
+constexpr ImU32 kHalo = Tone::HudOutline;
+constexpr ImU32 kChip = Tone::HudScrim;
+
+const char* TeamTag(int team) { return team == 3 ? "CT" : team == 2 ? "T" : nullptr; }
 
 enum class HitKind : unsigned char { None, Body, Gun, Player };
 struct Hit {
@@ -215,21 +217,27 @@ void FollowPickerOverlay(PanelCtx& c, const Rect& view) {
 
 	// Name tags over the other players, first so the hover test can use their boxes. Players far off
 	// stand close together on screen: a tag that would cover one already placed goes up above it, so
-	// every name stays readable and clickable.
+	// every name stays readable and clickable, and every tag stays clamped inside `view`.
 	const float tagH = S(24.0f);
+	const float padEdge = S(6.0f);
+	const float bottomKeep = S(52.0f);
 	std::vector<TagBox> tags;
 	for (size_t pi = 0; pi < pk.players.size(); ++pi) {
 		const FollowModel::Picker::PickPlayer& pl = pk.players[pi];
 		if (pl.entity == pk.entity || pl.x < 0.0f) continue;
-		const float tw = std::min(S(180.0f), TextSize(FontRole::BodyBold, pl.name.c_str()).x + S(22.0f));
-		const float tx = pl.x * w;
-		float ty = pl.y * h;
+		const char* teamTag = TeamTag(pl.team);
+		const float badgeW = teamTag ? TextSize(FontRole::Tiny, teamTag).x + S(12.0f) : 0.0f;
+		const float tw = std::min(S(210.0f), badgeW + TextSize(FontRole::BodyBold, pl.name.c_str()).x + S(24.0f));
+		const float tx = std::clamp(pl.x * w, padEdge + tw * 0.5f, std::max(padEdge + tw * 0.5f, w - padEdge - tw * 0.5f));
+		float ty = std::clamp(pl.y * h, padEdge + tagH, std::max(padEdge + tagH, h - bottomKeep));
 		for (size_t lift = 0; lift < pk.players.size(); ++lift) {
 			bool hit = false;
 			for (const TagBox& b : tags)
 				if (tx - tw * 0.5f < b.x1 + 2.0f && tx + tw * 0.5f > b.x0 - 2.0f && ty - tagH < b.y1 + 2.0f && ty > b.y0 - 2.0f) hit = true;
 			if (!hit) break;
-			ty -= tagH + S(3.0f);
+			const float nextTy = ty - (tagH + S(3.0f));
+			if (nextTy - tagH < padEdge) break;
+			ty = nextTy;
 		}
 		tags.push_back({ (int)pi, tx - tw * 0.5f, ty - tagH, tx + tw * 0.5f, ty });
 	}
@@ -239,7 +247,7 @@ void FollowPickerOverlay(PanelCtx& c, const Rect& view) {
 	if (hovered && !dragging) {
 		for (const TagBox& b : tags)
 			if (hover.kind == HitKind::None && lx >= b.x0 && lx <= b.x1 && ly >= b.y0 && ly <= b.y1) hover = { HitKind::Player, b.i };
-		float best = S(16.0f) * S(16.0f);
+		float best = S(18.0f) * S(18.0f);
 		if (hover.kind != HitKind::Player) {
 			for (size_t i = 0; i < pk.bones.size(); ++i) {
 				if (!bodyShown(i)) continue;
@@ -255,8 +263,11 @@ void FollowPickerOverlay(PanelCtx& c, const Rect& view) {
 	}
 	g_ui.hover = hover;
 
-	// Skeleton lines, then the gun's, then dots; the selection and the hover last so they draw on top.
+	// Skeleton lines (with dark contrast casing for bright CS2 sky/sandstone maps), then the gun's,
+	// then dots; the selection and the hover last so they draw on top.
 	const float lineW = S(2.0f);
+	const float caseW = lineW + S(2.0f);
+	const ImU32 caseCol = Fade(Tone::HudOutline, 0.70f);
 	for (const FollowModel::Picker::Bone& b : pk.bones) {
 		if (!b.visible || b.parent < 0 || b.parent >= (int)pk.bones.size()) continue;
 		const FollowModel::Picker::Bone& par = pk.bones[(size_t)b.parent];
@@ -264,12 +275,18 @@ void FollowPickerOverlay(PanelCtx& c, const Rect& view) {
 		if (b.name.size() >= 3 && (b.name[0] == 'w' || b.name[0] == 'W') && (b.name[1] == 'p' || b.name[1] == 'P')
 			&& (b.name[2] == 'n' || b.name[2] == 'N'))
 			continue; // nor along the weapon helpers
-		dl->AddLine(P(par.x, par.y), P(b.x, b.y), Rgb(0xffffff, 0x66), lineW);
+		const ImVec2 p0 = P(par.x, par.y), p1 = P(b.x, b.y);
+		dl->AddLine(p0, p1, caseCol, caseW);
+		dl->AddLine(p0, p1, Wash(0x99), lineW);
 	}
 	for (const FollowModel::Picker::GunPoint& g : pk.gun) {
 		if (!g.visible || g.parent < 0 || g.parent >= (int)pk.gun.size()) continue;
 		const FollowModel::Picker::GunPoint& par = pk.gun[(size_t)g.parent];
-		if (par.visible) dl->AddLine(P(par.x, par.y), P(g.x, g.y), Fade(kGun, 0.4f), lineW);
+		if (par.visible) {
+			const ImVec2 p0 = P(par.x, par.y), p1 = P(g.x, g.y);
+			dl->AddLine(p0, p1, caseCol, caseW);
+			dl->AddLine(p0, p1, Fade(kGun, 0.65f), lineW);
+		}
 	}
 	std::vector<Hit> top;
 	for (size_t i = 0; i < pk.bones.size(); ++i) {
@@ -279,7 +296,7 @@ void FollowPickerOverlay(PanelCtx& c, const Rect& view) {
 		if (sel || (hover.kind == HitKind::Body && hover.i == (int)i)) { top.push_back({ HitKind::Body, (int)i }); continue; }
 		const bool common = boneCommon[i] != 0;
 		const float r = S(common ? 5.5f : 3.5f);
-		dl->AddCircleFilled(P(b.x, b.y), r, common ? Rgb(0xeef2f6, 0xf0) : Rgb(0xc8d3df, 0xbf));
+		dl->AddCircleFilled(P(b.x, b.y), r, common ? Fade(Ink::Strong, 0.94f) : Fade(Ink::Soft, 0.78f));
 		dl->AddCircle(P(b.x, b.y), r, kHalo, 0, S(2.0f));
 	}
 	for (size_t i = 0; i < pk.gun.size(); ++i) {
@@ -300,29 +317,37 @@ void FollowPickerOverlay(PanelCtx& c, const Rect& view) {
 		const ImU32 color = gun ? kGun : Acc().base;
 		const float r = S(sel ? 8.5f : 7.5f);
 		if (gun) {
-			Diamond(dl, P(x, y), r * 1.2f, sel ? color : Rgb(0xffffff), true);
-			Diamond(dl, P(x, y), r * 1.2f, sel ? Rgb(0x0c0e12) : color, false, S(2.0f));
+			Diamond(dl, P(x, y), r * 1.2f, sel ? color : Ink::Strong, true);
+			Diamond(dl, P(x, y), r * 1.2f, sel ? Ink::OnFill : color, false, S(2.0f));
 		} else {
-			dl->AddCircleFilled(P(x, y), r, sel ? color : Rgb(0xffffff));
-			dl->AddCircle(P(x, y), r, sel ? Rgb(0x0c0e12) : color, 0, S(2.0f));
+			dl->AddCircleFilled(P(x, y), r, sel ? color : Ink::Strong);
+			dl->AddCircle(P(x, y), r, sel ? Ink::OnFill : color, 0, S(2.0f));
 		}
 		if (!sel || tagFor.kind == HitKind::None) tagFor = it;
 	}
 
-	// Name tags.
+	// Name tags (team colour + explicit CT/T text cue so identity never relies on colour alone).
 	for (const TagBox& b : tags) {
 		const FollowModel::Picker::PickPlayer& pl = pk.players[(size_t)b.i];
 		const bool hot = hover.kind == HitKind::Player && hover.i == b.i;
 		const ImU32 team = FollowTeamColor(pl.team);
 		const ImVec2 a(view.min.x + b.x0, view.min.y + b.y0), z(view.min.x + b.x1, view.min.y + b.y1);
-		dl->AddRectFilled(a, z, hot ? team : Rgb(0x0c0e12, 0xd9), S(3.0f));
-		dl->AddRect(a, z, hot ? team : Fade(team, 0.6f), S(3.0f), 0, 1.0f);
+		dl->AddRectFilled(a, z, hot ? team : kChip, S(4.0f));
+		dl->AddRect(a, z, hot ? Ink::OnFill : Fade(team, 0.72f), S(4.0f), 0, 1.0f);
+		float tx = a.x + S(7.0f);
+		if (const char* teamTag = TeamTag(pl.team)) {
+			const float bw = TextSize(FontRole::Tiny, teamTag).x + S(6.0f);
+			const Rect tr(tx, a.y + S(4.0f), tx + bw, z.y - S(4.0f));
+			dl->AddRectFilled(tr.min, tr.max, hot ? Fade(Ink::OnFill, 0.22f) : Fade(team, 0.22f), S(2.5f));
+			TextIn(dl, FontRole::Tiny, tr, hot ? Ink::OnFill : team, teamTag, 0.5f);
+			tx = tr.max.x + S(5.0f);
+		}
 		char buf[160];
-		TextIn(dl, FontRole::BodyBold, Rect(a, z), hot ? Rgb(0x0c0e12) : Ink::Strong,
-			Ellipsize(FontRole::BodyBold, pl.name.c_str(), (z.x - a.x) - S(12.0f), buf, sizeof(buf)), 0.5f);
+		TextIn(dl, FontRole::BodyBold, Rect(tx, a.y, z.x - S(6.0f), z.y), hot ? Ink::OnFill : Ink::Strong,
+			Ellipsize(FontRole::BodyBold, pl.name.c_str(), std::max(S(16.0f), z.x - S(6.0f) - tx), buf, sizeof(buf)), 0.0f);
 	}
 
-	// The tag names what the pointer is on, or else the selection, beside its dot.
+	// The tag names what the pointer is on, or else the selection, beside its dot (clamped to view).
 	const Hit tagIt = (hover.kind == HitKind::Body || hover.kind == HitKind::Gun) ? hover : tagFor;
 	if (tagIt.kind == HitKind::Body || tagIt.kind == HitKind::Gun) {
 		const bool gun = tagIt.kind == HitKind::Gun;
@@ -331,23 +356,43 @@ void FollowPickerOverlay(PanelCtx& c, const Rect& view) {
 		const std::string text = gun ? FollowGunPointLabel(pk.gun[(size_t)tagIt.i]) : FollowBoneLabel(pk.bones[(size_t)tagIt.i].name);
 		const ImVec2 sz = TextSize(FontRole::BodyBold, text.c_str());
 		const float tw = sz.x + S(16.0f), th = sz.y + S(8.0f);
-		const float tx = std::min(x * w + S(14.0f), w - tw - S(4.0f)), ty = std::max(0.0f, y * h - S(34.0f));
+		float tx = x * w + S(14.0f);
+		if (tx + tw > w - padEdge) tx = x * w - S(14.0f) - tw;
+		tx = std::clamp(tx, padEdge, std::max(padEdge, w - tw - padEdge));
+		const float ty = std::clamp(y * h - S(34.0f), padEdge, std::max(padEdge, h - th - bottomKeep));
 		const Rect chip(view.min.x + tx, view.min.y + ty, view.min.x + tx + tw, view.min.y + ty + th);
-		dl->AddRectFilled(chip.min, chip.max, kChip, S(3.0f));
-		dl->AddRect(chip.min, chip.max, Fade(gun ? kGun : Acc().base, 0.6f), S(3.0f), 0, 1.0f);
+		dl->AddRectFilled(chip.min, chip.max, kChip, S(4.0f));
+		dl->AddRect(chip.min, chip.max, Fade(gun ? kGun : Acc().base, 0.72f), S(4.0f), 0, 1.0f);
 		TextIn(dl, FontRole::BodyBold, chip, gun ? kGun : Ink::Strong, text.c_str(), 0.5f);
 	}
 
-	// The hint along the bottom edge.
+	// The hint along the bottom edge (wraps cleanly inside narrow Studio viewports).
 	{
 		const char* hint = pk.preview
 			? T("The shot the follow camera will hold. Drag to swing it around the point. Esc or right-click cancels.")
 			: T("Click a dot to mount the camera there  \xC2\xB7  click a name to switch player  \xC2\xB7  drag to circle  \xC2\xB7  scroll to zoom  \xC2\xB7  Esc or right-click cancels");
-		const ImVec2 sz = TextSize(FontRole::Body, hint);
-		const float pw = sz.x + S(28.0f), ph = sz.y + S(14.0f);
-		const Rect chip(view.Center().x - pw * 0.5f, view.max.y - ph - S(14.0f), view.Center().x + pw * 0.5f, view.max.y - S(14.0f));
-		dl->AddRectFilled(chip.min, chip.max, Rgb(0x0c0e12, 0xe0), S(4.0f));
-		TextIn(dl, FontRole::Body, chip, Ink::Soft, hint, 0.5f);
+		const char* starts[4];
+		const char* ends[4];
+		const float maxW = std::max(S(160.0f), w - S(48.0f));
+		const int lines = std::max(1, WrapLines(FontRole::Body, hint, maxW, starts, ends, 4));
+		const float lh = TextSize(FontRole::Body, "Ag").y * 1.25f;
+		float textW = 0.0f;
+		for (int i = 0; i < lines; ++i) textW = std::max(textW, TextSize(FontRole::Body, starts[i], ends[i]).x);
+		const float pw = std::min(w - S(16.0f), textW + S(28.0f)), ph = lh * (float)lines + S(12.0f);
+		const Rect chip(view.Center().x - pw * 0.5f, view.max.y - ph - S(12.0f), view.Center().x + pw * 0.5f, view.max.y - S(12.0f));
+		dl->AddRectFilled(chip.min, chip.max, kChip, S(4.0f));
+		dl->AddRect(chip.min, chip.max, Tone::HudOutline, S(4.0f), 0, 1.0f);
+		for (int i = 0; i < lines; ++i) {
+			const float lw = TextSize(FontRole::Body, starts[i], ends[i]).x;
+			Text(dl, FontRole::Body, ImVec2(chip.Center().x - lw * 0.5f, chip.min.y + S(6.0f) + lh * (float)i),
+				Ink::Body, starts[i], ends[i]);
+		}
+	}
+
+	// Lost-release guard: releasing the pointer outside the window must never leave drag stuck.
+	if (g_ui.pressed && !active && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+		g_ui.pressed = false;
+		g_ui.moved = false;
 	}
 
 	// A right click on the view cancels the pick: the follow camera goes back to what it was.

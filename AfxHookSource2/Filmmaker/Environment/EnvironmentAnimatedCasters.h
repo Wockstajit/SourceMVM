@@ -21,7 +21,15 @@ void NextAnimatedCasterFrame();
 void NoteAnimatedCasterReceiverProjection(const Matrix &worldToClip);
 // Brackets one replay of the ORIGINAL indexed native draw. No rasterization and
 // no mutation of native vertices, poses, constants, movement, or camera state.
-bool BeginAnimatedCasterDraw(ID3D11DeviceContext*, UINT indices, UINT instances);
+// A viewmodel draw requested by RT only captures the close pass, even with raster shadows off.
+struct ViewmodelDrawRange {
+    UINT first = 0;
+    INT baseVertex = 0;
+    UINT firstInstance = 0;
+    bool indexed = false;
+};
+bool BeginAnimatedCasterDraw(ID3D11DeviceContext*, UINT indices, UINT instances,
+                             const ViewmodelDrawRange* rtViewmodel = nullptr);
 // Only verified skinned opaque/alpha-masked depth prepasses; GPU-resident argument counting.
 // The caller replays the original GPU indirect command between Begin/End.
 bool BeginAnimatedCasterIndirectDraw(ID3D11DeviceContext*,ID3D11Buffer*,UINT offset,UINT stride,UINT count,bool indexed);
@@ -62,4 +70,6 @@ struct DynamicCasterStream {
     UINT vertexCount = 0; // non-indexed world-space float3 triangles (stride 12 bytes)
 };
 std::vector<DynamicCasterStream> ActiveAnimatedCasterStreams();
+// Eye-relative positions. Both buffers are borrowed until the next frame boundary.
+bool ViewmodelMotionStreams(DynamicCasterStream& current, DynamicCasterStream& previous);
 }

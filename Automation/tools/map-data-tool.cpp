@@ -5,6 +5,8 @@
 //                                                           %APPDATA%\HLAE\source_mvm\environment\occlusion)
 //   MapDataTool entities <map> [--cs2 <root>]               print the authored lights document
 //   MapDataTool skybox <map> [--cs2 <root>]                 print the referenced 3D skybox transform
+//   MapDataTool model <path.vmdl> [--cs2 <root>]            load a player or weapon model as the
+//                                                           renderer does and print its size
 //   MapDataTool lightmap-uv|skybox-lightmap-uv <map> --out <file> [--cs2 <root>] export triangle UVs
 //   MapDataTool scene-entities <map> [--cs2 <root>]         print the cables and sound entities, with the
 //                                                           sound events they start and their sound files
@@ -24,6 +26,7 @@
 #include "../../AfxHookSource2/Filmmaker/MapData/MapLightmap.h"
 #include "../../AfxHookSource2/Filmmaker/MapData/MapSceneEntities.h"
 #include "../../AfxHookSource2/Filmmaker/MapData/MapSources.h"
+#include "../../AfxHookSource2/Filmmaker/MapData/MapSkinnedModel.h"
 
 #include <chrono>
 #include <cmath>
@@ -39,6 +42,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "usage: MapDataTool extract <map> [--out <dir>] [--cs2 <root>]\n       MapDataTool entities <map> [--cs2 <root>]\n"
                              "       MapDataTool scene-entities <map> [--cs2 <root>]\n"
                              "       MapDataTool skybox <map> [--cs2 <root>]\n"
+                             "       MapDataTool model <path.vmdl> [--cs2 <root>]\n"
                              "       MapDataTool lightmap|lightmap-uv|skybox-lightmap-uv <map> --out <file> [--cs2 <root>]\n");
         return 2;
     }
@@ -194,6 +198,21 @@ int main(int argc, char **argv) {
             if (!file) throw MapDataError("cannot write " + out.u8string());
             std::printf("%s: %zu triangles, atlas %dx%dx%d -> %s\n", resource.c_str(), stats.triangles,
                         stats.atlasWidth, stats.atlasHeight, stats.atlasPages, out.u8string().c_str());
+        } else if (command == "model") {
+            PackageSet packages;
+            MountGamePackages(packages, cs2);
+            const SkinnedModel skinned = LoadSkinnedModel(packages, map);
+            std::array<float, 3> lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
+            for (const SkinnedVertex &v : skinned.vertices) {
+                // Bind pose: each vertex stays where the file put it.
+                for (int k = 0; k < 3; ++k) {
+                    lo[k] = (std::min)(lo[k], v.position[k]);
+                    hi[k] = (std::max)(hi[k], v.position[k]);
+                }
+            }
+            std::printf("%s: %zu vertices, %zu triangles, %zu bones, bounds %.1f %.1f %.1f .. %.1f %.1f %.1f\n", map.c_str(),
+                        skinned.vertices.size(), skinned.indices.size() / 3, skinned.boneNames.size(), lo[0], lo[1], lo[2],
+                        hi[0], hi[1], hi[2]);
         } else {
             throw MapDataError("unknown command: " + command);
         }

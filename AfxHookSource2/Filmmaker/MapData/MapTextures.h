@@ -33,10 +33,10 @@ struct TextureSize {
 TextureSize ReadTextureSize(const std::vector<uint8_t> &compiledTexture);
 
 // Every mip of a plain 2D texture as stored, largest first, with block-compressed formats left
-// compressed: for uploading straight to the GPU. Only DXT1, DXT5, BC7, ATI1N (BC4), RGBA8888 and
-// BGRA8888; anything else, a cube, a volume or an array throws MapDataError.
+// compressed: for uploading straight to the GPU. Only DXT1, DXT5, BC7, ATI1N (BC4), ATI2N (BC5),
+// RGBA8888 and BGRA8888; anything else, a cube, a volume or an array throws MapDataError.
 struct TextureMips {
-    enum class Format { BC1, BC3, BC4, BC7, RGBA8, BGRA8 };
+    enum class Format { BC1, BC3, BC4, BC5, BC7, RGBA8, BGRA8 };
     Format format = Format::RGBA8;
     int width = 0, height = 0;
     std::vector<std::vector<uint8_t>> mips; // [0] is the full size
@@ -44,6 +44,18 @@ struct TextureMips {
     int RowPitch(int level) const;
 };
 TextureMips ReadTextureMips(const std::vector<uint8_t> &compiledTexture);
+
+// Reads a plain 2D texture's mip chain starting at the largest mip whose max(width, height) <= maxDimension
+// (or the smallest mip if all exceed maxDimension; maxDimension <= 0 reads all mips). Supports BC1, BC3,
+// BC4, BC5 (ATI2N), BC7, RGBA8, BGRA8 (and unpacks I8/IA88 to RGBA8). Skips decompressing oversized top mips.
+TextureMips ReadTextureMipsCapped(const std::vector<uint8_t> &compiledTexture, int maxDimension);
+
+// Decoded mip-0 of a 3D volume texture (e.g. CS2 foliage perlin_a_z000_tga_8c53a467.vtex_c).
+struct VolumeTexture3D {
+    int width = 0, height = 0, depth = 0;
+    std::vector<uint8_t> rgba; // width * height * depth * 4
+};
+bool ReadVolumeTexture3D(const std::vector<uint8_t> &compiledTexture, VolumeTexture3D &out);
 
 // CS2's own surface textures the Environment coatings can draw with, read from an install's shared
 // packages (never shipped): the Cobblestone winter snow, found through its material so a texture

@@ -32,6 +32,13 @@ add_executable(JsonParserTests
 target_compile_features(JsonParserTests PRIVATE cxx_std_17)
 add_test(NAME JsonParserTests COMMAND JsonParserTests)
 
+add_executable(AgentWireTests
+    ../Automation/tests/agent-wire-tests.cpp
+    Filmmaker/Platform/AgentWire.h
+)
+target_compile_features(AgentWireTests PRIVATE cxx_std_17)
+add_test(NAME AgentWireTests COMMAND AgentWireTests)
+
 add_executable(DemoHelperProcessTests ../Automation/tests/demo-helper-process-tests.cpp)
 target_compile_features(DemoHelperProcessTests PRIVATE cxx_std_17)
 add_test(NAME DemoHelperProcessTests COMMAND DemoHelperProcessTests)
@@ -56,9 +63,17 @@ add_executable(MapDataTests ../Automation/tests/map-data-tests.cpp)
 target_link_libraries(MapDataTests PRIVATE MapData)
 add_test(NAME MapDataTests COMMAND MapDataTests)
 
+add_executable(MapSkinnedMathTests ../Automation/tests/map-skinned-math-tests.cpp)
+target_compile_features(MapSkinnedMathTests PRIVATE cxx_std_17)
+add_test(NAME MapSkinnedMathTests COMMAND MapSkinnedMathTests)
+
 add_executable(EnvironmentShaderCacheTests ../Automation/tests/environment-shader-cache-tests.cpp)
 target_compile_features(EnvironmentShaderCacheTests PRIVATE cxx_std_17)
 add_test(NAME EnvironmentShaderCacheTests COMMAND EnvironmentShaderCacheTests)
+
+add_executable(EnvironmentShaderReachMathTests ../Automation/tests/environment-shader-reach-math-tests.cpp)
+target_compile_features(EnvironmentShaderReachMathTests PRIVATE cxx_std_17)
+add_test(NAME EnvironmentShaderReachMathTests COMMAND EnvironmentShaderReachMathTests)
 
 add_executable(EnvironmentCacheTests ../Automation/tests/environment-cache-tests.cpp)
 target_compile_features(EnvironmentCacheTests PRIVATE cxx_std_17)
